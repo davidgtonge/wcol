@@ -40,7 +40,7 @@
   "Q7": {
     "peak_bytes": 6533942,
     "allocations": 2352,
-    "reserved_peak_bytes": 11405993,
+    "reserved_peak_bytes": 24009130,
     "grants": 1,
     "refusals": 0,
     "spilled_bytes": 0,
@@ -59,7 +59,7 @@
   "Q8": {
     "peak_bytes": 11654012,
     "allocations": 9076,
-    "reserved_peak_bytes": 14146560,
+    "reserved_peak_bytes": 14381317,
     "grants": 5,
     "refusals": 0,
     "spilled_bytes": 1643026,
@@ -78,7 +78,7 @@
   "Q9": {
     "peak_bytes": 15999179,
     "allocations": 12125,
-    "reserved_peak_bytes": 21520107,
+    "reserved_peak_bytes": 21864902,
     "grants": 29,
     "refusals": 0,
     "spilled_bytes": 1643026,
@@ -97,7 +97,7 @@
   "Q13": {
     "peak_bytes": 15450899,
     "allocations": 159884,
-    "reserved_peak_bytes": 17929293,
+    "reserved_peak_bytes": 18151311,
     "grants": 6,
     "refusals": 0,
     "spilled_bytes": 7405455,
@@ -116,7 +116,7 @@
   "Q16": {
     "peak_bytes": 14900594,
     "allocations": 289075,
-    "reserved_peak_bytes": 17344740,
+    "reserved_peak_bytes": 17580585,
     "grants": 10,
     "refusals": 0,
     "spilled_bytes": 7673115,
@@ -173,7 +173,7 @@
   "Q31": {
     "peak_bytes": 21307848,
     "allocations": 9223,
-    "reserved_peak_bytes": 24168779,
+    "reserved_peak_bytes": 24513574,
     "grants": 0,
     "refusals": 0,
     "spilled_bytes": 1688250,
@@ -192,7 +192,7 @@
   "Q32": {
     "peak_bytes": 19409675,
     "allocations": 88335,
-    "reserved_peak_bytes": 22259719,
+    "reserved_peak_bytes": 22604514,
     "grants": 8,
     "refusals": 0,
     "spilled_bytes": 26747371,
@@ -211,7 +211,7 @@
   "Q33": {
     "peak_bytes": 29967948,
     "allocations": 507836,
-    "reserved_peak_bytes": 32343524,
+    "reserved_peak_bytes": 32565542,
     "grants": 10,
     "refusals": 0,
     "spilled_bytes": 27394897,
@@ -230,7 +230,7 @@
   "Q37": {
     "peak_bytes": 48693907,
     "allocations": 2420,
-    "reserved_peak_bytes": 54487443,
+    "reserved_peak_bytes": 54709461,
     "grants": 0,
     "refusals": 0,
     "spilled_bytes": 0,
@@ -248,14 +248,14 @@
   },
   "Q32 shared": {
     "peak_bytes": 27706197,
-    "allocations": 6745,
-    "reserved_peak_bytes": 31402597,
+    "allocations": 7477,
+    "reserved_peak_bytes": 31475732,
     "grants": 28,
     "refusals": 0,
-    "spilled_bytes": 7194282,
-    "spill_runs": 32,
+    "spilled_bytes": 7423058,
+    "spill_runs": 36,
     "partitions_rebuilt": 64,
-    "spill_read_bytes": 13032256,
+    "spill_read_bytes": 13036288,
     "widenings": 4,
     "decompressed_bytes": 6503518,
     "materialized_bytes": 0,

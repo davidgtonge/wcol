@@ -39,7 +39,6 @@ pub(super) fn chunk(column: u32, row_group: u32, offset: u64, length: u64) -> Ch
         length,
         rows: 10,
         dictionary_in_span: false,
-        dictionary_page: None,
         codec: 0,
         uncompressed: length,
         encodings: None,

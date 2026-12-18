@@ -18,7 +18,10 @@ fn q1_sized_scan_is_one_node_and_a_full_file_uses_several() {
         1,
         "Q1 is about 25 KB and stays on one node"
     );
-    assert_eq!(q1.metrics.logical_bytes, 25_000);
+    assert_eq!(
+        q1.logical_reads.iter().map(|read| read.length).sum::<u64>(),
+        25_000
+    );
     let full = lower_to_physical(
         &sum_column(),
         &catalog(
@@ -48,15 +51,17 @@ fn distributed_aggregate_coalesces_inside_each_node() {
         &PhysicalPlannerConfig::default(),
     )
     .unwrap();
-    assert_eq!(plan.metrics.request_count, 2);
-    assert_eq!(plan.metrics.logical_bytes, 64 * 6);
-    assert_eq!(plan.metrics.fetched_bytes, 264 * 2);
-    assert_eq!(plan.metrics.over_read_bytes, 72 * 2);
-    assert_eq!(plan.metrics.over_read_ppm, 272_727);
+    assert_eq!(plan.fetches.len(), 2);
+    assert_eq!(
+        plan.logical_reads
+            .iter()
+            .map(|read| read.length)
+            .sum::<u64>(),
+        64 * 6
+    );
     assert_eq!(plan.metrics.nodes.len(), 2);
     for node in &plan.metrics.nodes {
         assert_eq!(node.request_count, 1);
-        assert_eq!(node.logical_bytes, 192);
         assert_eq!(node.fetched_bytes, 264);
     }
     for fetch in &plan.fetches {
@@ -64,10 +69,13 @@ fn distributed_aggregate_coalesces_inside_each_node() {
         assert_eq!(fetch.logical_reads.len(), 3);
     }
     for read in &plan.logical_reads {
-        let fetch = &plan.fetches[read.fetch_id as usize];
+        let fetch = plan
+            .fetches
+            .iter()
+            .find(|fetch| fetch.logical_reads.contains(&read.id))
+            .unwrap();
         let end = read.offset + read.length;
         assert!(read.offset >= fetch.offset && end <= fetch.offset + fetch.length);
-        assert!(fetch.logical_reads.contains(&read.id));
     }
 
     let root = &plan.operators[plan.root as usize];
@@ -187,8 +195,11 @@ fn gap_and_request_cap_bound_fetches() {
         &PhysicalPlannerConfig::default(),
     )
     .unwrap();
-    assert_eq!(split.metrics.request_count, 2);
-    assert_eq!(split.metrics.over_read_bytes, 0);
+    assert_eq!(split.fetches.len(), 2);
+    assert_eq!(
+        split.fetches.iter().map(|fetch| fetch.length).sum::<u64>(),
+        128
+    );
 
     let touching = catalog(vec![chunk(0, 0, 0, 64), chunk(0, 1, 64 + 128 * 1024, 64)]);
     let merged = lower_to_physical(
@@ -198,8 +209,8 @@ fn gap_and_request_cap_bound_fetches() {
         &PhysicalPlannerConfig::default(),
     )
     .unwrap();
-    assert_eq!(merged.metrics.request_count, 1);
-    assert_eq!(merged.metrics.over_read_bytes, 128 * 1024);
+    assert_eq!(merged.fetches.len(), 1);
+    assert_eq!(merged.fetches[0].length, 128 * 1024 + 128);
 
     let fat = catalog(vec![
         chunk(0, 0, 0, 1_500_000),
@@ -207,7 +218,7 @@ fn gap_and_request_cap_bound_fetches() {
     ]);
     let capped =
         lower_to_physical(&logical, &fat, &nodes(1), &PhysicalPlannerConfig::default()).unwrap();
-    assert_eq!(capped.metrics.request_count, 2);
+    assert_eq!(capped.fetches.len(), 2);
     assert!(capped
         .fetches
         .iter()
@@ -231,11 +242,10 @@ fn gap_and_request_cap_bound_fetches() {
         3 * 1024 * 1024
     );
     let read = &one.logical_reads[0];
-    assert_eq!(read.pieces.len(), 2);
-    assert_eq!(
-        read.pieces.iter().map(|piece| piece.length).sum::<u64>(),
-        read.length
-    );
+    assert!(one
+        .fetches
+        .iter()
+        .all(|fetch| fetch.logical_reads == [read.id]));
 }
 
 #[test]
@@ -338,7 +348,7 @@ fn dependent_columns_stay_on_the_same_node() {
         &PhysicalPlannerConfig::default(),
     )
     .unwrap();
-    assert_eq!(plan.metrics.request_count, 4);
+    assert_eq!(plan.fetches.len(), 4);
     let mut seen = [0u32, 0];
     for op in &plan.operators {
         let OpKind::Decode { groups } = &op.kind else {
@@ -366,38 +376,12 @@ fn placement_keeps_adjacent_row_groups_and_balances_bytes() {
     .unwrap();
     let groups = decode_row_groups(&plan);
     assert_eq!(groups, vec![vec![0, 1], vec![2, 3]]);
-    assert_eq!(
-        plan.metrics.nodes[0].logical_bytes,
-        plan.metrics.nodes[1].logical_bytes
-    );
-}
-
-#[test]
-fn dictionary_page_outside_the_span_stays_with_its_row_group() {
-    let mut data = chunk(0, 0, 2_000, 100);
-    data.dictionary_page = Some(ByteSpan {
-        offset: 0,
-        length: 40,
-    });
-    (data.uncompressed, data.encodings, data.dictionary_bytes) = (300, Some(0b101), Some(40));
-    let logical = scan(vec![0]);
-    let plan = lower_to_physical(
-        &logical,
-        &catalog(vec![data]),
-        &nodes(2),
-        &PhysicalPlannerConfig::default(),
-    )
-    .unwrap();
-    assert_eq!(plan.logical_reads.len(), 2);
-    assert!(plan.logical_reads.iter().any(|read| read.dictionary));
-    // Both reads carry their chunk's footer fields, so they ingest as one chunk.
-    for read in &plan.logical_reads {
-        let fields = (read.uncompressed, read.encodings, read.dictionary_bytes);
-        assert_eq!(fields, (300, Some(0b101), Some(40)));
-    }
-    assert!(plan.logical_reads.iter().all(|read| read.node == NodeId(0)));
-    assert_eq!(plan.fetches.len(), 1);
-    assert_eq!(plan.fetches[0].offset, 0);
-    assert_eq!(plan.fetches[0].length, 2_100);
-    assert_eq!(plan.metrics.over_read_bytes, 1_960);
+    let bytes = |node| {
+        plan.logical_reads
+            .iter()
+            .filter(|read| read.node == node)
+            .map(|read| read.length)
+            .sum::<u64>()
+    };
+    assert_eq!(bytes(NodeId(0)), bytes(NodeId(1)));
 }

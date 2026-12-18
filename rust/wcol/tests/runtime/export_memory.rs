@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use jobs::footer;
 use wcol::run_native::{check_budget, run_native, Order, Source};
 use wcol_data::OwnedWcolBatch;
-use wcol_parquet::{ParquetEncode, ParquetEncodeConfig};
+use wcol_parquet::{ParquetEncode, ParquetEncodeConfig, ParquetSinkColumn};
 use wcol_plan::plan::job_plan::{job_sources, plan_job, JobPlan};
 
 /// The system allocator, counting the bytes live and the most live since `PEAK` was reset.
@@ -70,12 +70,20 @@ const ROWS: usize = 70_000;
 
 /// A Parquet file of `COLUMNS` BIGINT columns and `ROWS` rows, every value distinct.
 fn wide_file() -> Vec<u8> {
-    let names = (0..COLUMNS).map(|column| format!("c{column}")).collect();
+    let columns = (0..COLUMNS)
+        .map(|column| ParquetSinkColumn {
+            name: format!("c{column}"),
+            optional: false,
+            physical: 2,
+            type_length: 0,
+            date: false,
+        })
+        .collect();
     let config = ParquetEncodeConfig {
         max_row_group_rows: 8192,
         max_row_groups: 64,
     };
-    let mut encode = ParquetEncode::open(names, vec![false; COLUMNS], config).unwrap();
+    let mut encode = ParquetEncode::open_typed(columns, config).unwrap();
     let mut file = Vec::new();
     for start in (0..ROWS).step_by(8192) {
         let rows = (ROWS - start).min(8192);

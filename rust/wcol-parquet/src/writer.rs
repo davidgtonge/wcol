@@ -31,13 +31,6 @@ pub struct ParquetSinkColumn {
     pub date: bool,
 }
 
-struct ColAccum {
-    optional: bool,
-    values: Vec<i64>,
-    /// WCOL null bytes: 1 = present, 0 = null (only when optional).
-    nulls: Vec<u8>,
-}
-
 /// Value bytes a typed row group may hold before it is written, whatever its row count.
 /// Writing one holds its values, page scratch and output at once, about 4-5x the value
 /// bytes: 65,536 Title strings took a reducer's shard export from 46 MiB to 105 MiB of Wasm
@@ -51,7 +44,6 @@ struct RowGroupAccum {
     /// Bytes of the dictionaries copied from input batches. Kept apart from `value_bytes`:
     /// a dictionary is written once per row group, so it does not bring the next flush closer.
     dict_bytes: usize,
-    cols: Vec<ColAccum>,
 }
 
 struct CompletedRowGroup {
@@ -88,8 +80,6 @@ pub struct ParquetEncode {
     pending: Vec<u8>,
     copy: CopyState,
     schema_checked: bool,
-    /// `open` widens every numeric column to INT64. `open_typed` keeps source types.
-    widen_i64: bool,
     typed: Vec<TypedAccum>,
 }
 
@@ -110,7 +100,6 @@ impl Default for ParquetEncodeConfig {
 
 impl ParquetEncodeConfig {
     /// Full-file row sink: larger groups, footer grows up to 1 MiB.
-    /// Numeric values are written as physical INT64 (explicit widening).
     pub const FULL_FILE: Self = Self {
         max_row_group_rows: 65_536,
         max_row_groups: 8_192,
@@ -180,7 +169,7 @@ enum TypedAccum {
 }
 
 impl ParquetEncode {
-    pub fn open(
+    fn open(
         column_names: Vec<String>,
         optional: Vec<bool>,
         config: ParquetEncodeConfig,
@@ -208,14 +197,6 @@ impl ParquetEncode {
                 date: false,
             })
             .collect();
-        let cols = schema
-            .iter()
-            .map(|s| ColAccum {
-                optional: s.optional,
-                values: Vec::new(),
-                nulls: Vec::new(),
-            })
-            .collect();
         Ok(Self {
             schema,
             max_row_group_rows: config.max_row_group_rows,
@@ -226,7 +207,6 @@ impl ParquetEncode {
                 rows: 0,
                 value_bytes: 0,
                 dict_bytes: 0,
-                cols,
             },
             completed: Vec::new(),
             file_offset: 0,
@@ -238,7 +218,6 @@ impl ParquetEncode {
             pending: Vec::new(),
             copy: CopyState::None,
             schema_checked: false,
-            widen_i64: true,
             typed: Vec::new(),
         })
     }
@@ -277,7 +256,6 @@ impl ParquetEncode {
             schema.type_length = column.type_length;
             schema.date = column.date;
         }
-        enc.widen_i64 = false;
         enc.typed = (0..enc.schema.len()).map(|_| TypedAccum::Unset).collect();
         Ok(enc)
     }
@@ -329,224 +307,12 @@ impl ParquetEncode {
                 self.schema.len()
             ));
         }
-        if self.widen_i64 {
-            for col in view.columns.iter() {
-                match col {
-                    WcolColumn::I64 { .. } | WcolColumn::DictId { .. } => {}
-                    WcolColumn::F64 { .. } => {
-                        return Err(
-                            "float columns cannot be encoded to the int64 parquet sink".to_string()
-                        );
-                    }
-                    WcolColumn::Utf8 { .. } => {
-                        return Err(
-                            "utf8 columns cannot be encoded to parquet int64 sink".to_string()
-                        );
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// One selected row as INT64. Dictionary ids are resolved here; the file stores INT64.
-    fn row_i64(col: &WcolColumn<'_>, row: usize) -> Result<(u8, i64), String> {
-        match col {
-            WcolColumn::I64 { values, nulls, .. } => {
-                let present = nulls.get(row).copied().unwrap_or(1);
-                let value = if row < values.len() {
-                    values.get(row)
-                } else {
-                    0
-                };
-                Ok((present, value))
-            }
-            WcolColumn::DictId {
-                ids,
-                nulls,
-                dictionary,
-                ..
-            } => {
-                let present = nulls.get(row).copied().unwrap_or(1);
-                if present == 0 {
-                    return Ok((0, 0));
-                }
-                let id = *ids.get(row).ok_or("dictionary id row missing")?;
-                let value = dictionary
-                    .as_entries()
-                    .int(id as usize)
-                    .ok_or("dictionary entry is not an integer, or out of range")?;
-                Ok((present, value))
-            }
-            WcolColumn::F64 { .. } => Err("float column cannot be encoded as i64".to_string()),
-            WcolColumn::Utf8 { .. } => Err("utf8 column cannot be encoded as i64".to_string()),
-        }
-    }
-
-    fn append_batch(&mut self, batch: &OwnedWcolBatch) -> Result<(), String> {
-        if !self.widen_i64 {
-            return self.append_typed(batch);
-        }
-        if batch.row_count() == 0 {
-            return Ok(());
-        }
-        let mask = batch.effective_selection_mask();
-        let mut col_view = Vec::new();
-        let view = batch.view_with(&mut col_view);
-        let rows = view.row_count;
-        for row in 0..rows {
-            if !mask.is_selected(row) {
-                continue;
-            }
-            for (idx, col) in view.columns.iter().enumerate() {
-                let (present, value) = Self::row_i64(col, row)?;
-                let acc = &mut self.group.cols[idx];
-                if acc.optional {
-                    acc.nulls.push(present);
-                    acc.values.push(value);
-                } else if present == 0 {
-                    return Err("null in required INT64 column".to_string());
-                } else {
-                    acc.values.push(value);
-                }
-            }
-            self.group.rows += 1;
-            if self.group.rows >= self.max_row_group_rows {
-                self.flush_row_group()?;
-            }
-        }
-        Ok(())
-    }
-
-    fn flush_row_group(&mut self) -> Result<(), String> {
-        if !self.widen_i64 {
-            return self.flush_typed();
-        }
-        if self.group.rows == 0 {
-            return Ok(());
-        }
-        if self.completed.len() >= self.max_row_groups {
-            return Err("max_row_groups exceeded".to_string());
-        }
-        let rows = self.group.rows;
-        let num_rows = i64::try_from(rows).map_err(|_| "row count overflow")?;
-        struct EncCol {
-            present: Option<Vec<u8>>,
-            values: Vec<i64>,
-        }
-        let owned_cols: Vec<EncCol> = self
-            .group
-            .cols
-            .iter()
-            .map(|col| {
-                if !col.optional {
-                    return EncCol {
-                        present: None,
-                        values: col.values.clone(),
-                    };
-                }
-                let mut present = vec![0u8; rows.div_ceil(8)];
-                let mut values = Vec::new();
-                for row in 0..rows {
-                    if col.nulls[row] != 0 {
-                        present[row >> 3] |= 1 << (row & 7);
-                        values.push(col.values[row]);
-                    }
-                }
-                EncCol {
-                    present: Some(present),
-                    values,
-                }
-            })
-            .collect();
-        let names: Vec<String> = self.schema.iter().map(|s| s.name.clone()).collect();
-        let codec = self.codec;
-        let encode_cols: Vec<Column<'_>> = names
-            .iter()
-            .zip(&owned_cols)
-            .map(|(name, enc)| Column {
-                name: name.as_str(),
-                rows,
-                codec,
-                present: enc.present.as_deref(),
-                values: ColumnValues::I64(enc.values.as_slice()),
-            })
-            .collect();
-        self.write_encoded_group(num_rows, &encode_cols, vec![false; names.len()])?;
-        for col in &mut self.group.cols {
-            col.values.clear();
-            col.nulls.clear();
-        }
-        self.group.rows = 0;
-        self.group.value_bytes = 0;
-        self.group.dict_bytes = 0;
         Ok(())
     }
 
     fn write_footer_once(&mut self) -> Result<(), String> {
-        self.flush_row_group()?;
-        if !self.widen_i64 {
-            return self.write_typed_footer();
-        }
-        let empty: &[i64] = &[];
-        let schema_cols: Vec<Column<'_>> = self
-            .schema
-            .iter()
-            .map(|schema| Column {
-                name: schema.name.as_str(),
-                rows: 0,
-                codec: self.codec,
-                present: if schema.optional { Some(&[]) } else { None },
-                values: ColumnValues::I64(empty),
-            })
-            .collect();
-        let mut group_col_storage = Vec::with_capacity(self.completed.len());
-        for done in &self.completed {
-            let cols: Vec<Column<'_>> = self
-                .schema
-                .iter()
-                .map(|schema| Column {
-                    name: schema.name.as_str(),
-                    rows: done.num_rows as usize,
-                    codec: self.codec,
-                    present: if schema.optional { Some(&[]) } else { None },
-                    values: ColumnValues::I64(empty),
-                })
-                .collect();
-            group_col_storage.push(cols);
-        }
-        let footers: Vec<RowGroupFooter<'_>> = self
-            .completed
-            .iter()
-            .zip(&group_col_storage)
-            .map(|(done, cols)| RowGroupFooter {
-                num_rows: done.num_rows,
-                columns: cols,
-                places: &done.places,
-            })
-            .collect();
-        let footer_len = loop {
-            match write_footer(&mut self.footer_buf, &schema_cols, &footers) {
-                Ok(n) => break n,
-                Err(EncodeError::OutputFull) if self.footer_buf.len() < 1024 * 1024 => {
-                    let next = self
-                        .footer_buf
-                        .len()
-                        .saturating_mul(2)
-                        .max(self.footer_buf.len() + 4096);
-                    self.footer_buf.resize(next.min(1024 * 1024), 0);
-                }
-                Err(err) => return Err(Self::encode_err(err)),
-            }
-        };
-        let chunk = self.footer_buf[..footer_len].to_vec();
-        self.queue_bytes(&chunk);
-        self.file_offset = self
-            .file_offset
-            .checked_add(footer_len as u64)
-            .ok_or("file size overflow")?;
-        self.phase = Phase::Done;
-        Ok(())
+        self.flush_typed()?;
+        self.write_typed_footer()
     }
 }
 
@@ -1570,12 +1336,12 @@ impl ParquetEncode {
         }
         self.validate_batch(batch)?;
         self.schema_checked = true;
-        self.append_batch(batch)
+        self.append_typed(batch)
     }
 
     /// Write the rows held as a row group now, to release their memory.
     pub fn write_held_rows(&mut self) -> Result<(), String> {
-        self.flush_row_group()
+        self.flush_typed()
     }
 
     /// Write the last row group and the footer.
@@ -1629,7 +1395,7 @@ fn dictionary_bytes(accum: &TypedAccum) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::{used_entries, ParquetEncode, ParquetEncodeConfig};
+    use super::{used_entries, ParquetEncode, ParquetEncodeConfig, ParquetSinkColumn, TypedAccum};
 
     /// One partition's rows use a few entries of their batch's dictionary; writing all of it
     /// made `partitionBy` files five times the size of an unpartitioned export.
@@ -1647,17 +1413,22 @@ mod tests {
     /// a sink sized for a full 65,536-row group then held 7 MiB of a reducer's memory.
     #[test]
     fn opening_a_sink_reserves_no_row_group() {
-        let sink = ParquetEncode::open(
-            vec!["Title".into(), "c".into()],
-            vec![true, false],
+        let column = |name: &str, optional, physical| ParquetSinkColumn {
+            name: name.into(),
+            optional,
+            physical,
+            type_length: 0,
+            date: false,
+        };
+        let sink = ParquetEncode::open_typed(
+            vec![column("Title", true, 6), column("c", false, 2)],
             ParquetEncodeConfig::FULL_FILE,
         )
         .unwrap();
         assert_eq!(sink.page_scratch.capacity(), 0);
         assert!(sink
-            .group
-            .cols
+            .typed
             .iter()
-            .all(|col| col.values.capacity() == 0 && col.nulls.capacity() == 0));
+            .all(|accum| matches!(accum, TypedAccum::Unset)));
     }
 }

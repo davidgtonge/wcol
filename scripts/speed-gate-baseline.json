@@ -1,8 +1,8 @@
 {
   "Q2": {
-    "peak_bytes": 5208443,
+    "peak_bytes": 5208555,
     "allocations": 819,
-    "reserved_peak_bytes": 6478154,
+    "reserved_peak_bytes": 6478178,
     "grants": 0,
     "refusals": 0,
     "spilled_bytes": 0,
@@ -16,12 +16,12 @@
     "keys_hashed": 17,
     "frame_bytes": 144,
     "host_copy_bytes": 0,
-    "instructions": 145311723
+    "instructions": 146637734
   },
   "Q4": {
-    "peak_bytes": 10646405,
+    "peak_bytes": 10647005,
     "allocations": 5699,
-    "reserved_peak_bytes": 13135785,
+    "reserved_peak_bytes": 13135793,
     "grants": 4,
     "refusals": 0,
     "spilled_bytes": 670815,
@@ -35,12 +35,12 @@
     "keys_hashed": 34581,
     "frame_bytes": 865405,
     "host_copy_bytes": 0,
-    "instructions": 213757058
+    "instructions": 209553871
   },
   "Q7": {
-    "peak_bytes": 6533782,
+    "peak_bytes": 6533942,
     "allocations": 2352,
-    "reserved_peak_bytes": 11405985,
+    "reserved_peak_bytes": 11405993,
     "grants": 1,
     "refusals": 0,
     "spilled_bytes": 0,
@@ -54,12 +54,12 @@
     "keys_hashed": 2200,
     "frame_bytes": 400,
     "host_copy_bytes": 0,
-    "instructions": 115664654
+    "instructions": 115246980
   },
   "Q8": {
-    "peak_bytes": 11653412,
+    "peak_bytes": 11654012,
     "allocations": 9076,
-    "reserved_peak_bytes": 14146552,
+    "reserved_peak_bytes": 14146560,
     "grants": 5,
     "refusals": 0,
     "spilled_bytes": 1643026,
@@ -73,12 +73,12 @@
     "keys_hashed": 34676,
     "frame_bytes": 970864,
     "host_copy_bytes": 0,
-    "instructions": 335048770
+    "instructions": 331920266
   },
   "Q9": {
-    "peak_bytes": 15998115,
+    "peak_bytes": 15999179,
     "allocations": 12125,
-    "reserved_peak_bytes": 21520075,
+    "reserved_peak_bytes": 21520107,
     "grants": 29,
     "refusals": 0,
     "spilled_bytes": 1643026,
@@ -92,12 +92,12 @@
     "keys_hashed": 63016,
     "frame_bytes": 1022524,
     "host_copy_bytes": 0,
-    "instructions": 545730489
+    "instructions": 538844545
   },
   "Q13": {
-    "peak_bytes": 15450299,
+    "peak_bytes": 15450899,
     "allocations": 159884,
-    "reserved_peak_bytes": 17929285,
+    "reserved_peak_bytes": 17929293,
     "grants": 6,
     "refusals": 0,
     "spilled_bytes": 7405455,
@@ -111,12 +111,12 @@
     "keys_hashed": 24010,
     "frame_bytes": 2222508,
     "host_copy_bytes": 0,
-    "instructions": 997486565
+    "instructions": 994626633
   },
   "Q16": {
-    "peak_bytes": 14900114,
+    "peak_bytes": 14900594,
     "allocations": 289075,
-    "reserved_peak_bytes": 17344732,
+    "reserved_peak_bytes": 17344740,
     "grants": 10,
     "refusals": 0,
     "spilled_bytes": 7673115,
@@ -130,12 +130,12 @@
     "keys_hashed": 67959,
     "frame_bytes": 3074980,
     "host_copy_bytes": 0,
-    "instructions": 1296595640
+    "instructions": 1294597517
   },
   "Q20": {
-    "peak_bytes": 24609905,
+    "peak_bytes": 24610001,
     "allocations": 776,
-    "reserved_peak_bytes": 25750481,
+    "reserved_peak_bytes": 25750489,
     "grants": 0,
     "refusals": 0,
     "spilled_bytes": 0,
@@ -149,12 +149,12 @@
     "keys_hashed": 5,
     "frame_bytes": 96,
     "host_copy_bytes": 0,
-    "instructions": 504066453
+    "instructions": 479635762
   },
   "Q23": {
-    "peak_bytes": 105460989,
+    "peak_bytes": 105461149,
     "allocations": 82572,
-    "reserved_peak_bytes": 117820463,
+    "reserved_peak_bytes": 117820543,
     "grants": 6,
     "refusals": 0,
     "spilled_bytes": 0,
@@ -168,12 +168,12 @@
     "keys_hashed": 0,
     "frame_bytes": 0,
     "host_copy_bytes": 0,
-    "instructions": 4067406535
+    "instructions": 3972879291
   },
   "Q31": {
-    "peak_bytes": 21307352,
+    "peak_bytes": 21307848,
     "allocations": 9223,
-    "reserved_peak_bytes": 24168755,
+    "reserved_peak_bytes": 24168779,
     "grants": 0,
     "refusals": 0,
     "spilled_bytes": 1688250,
@@ -187,12 +187,12 @@
     "keys_hashed": 63659,
     "frame_bytes": 4835212,
     "host_copy_bytes": 0,
-    "instructions": 622027920
+    "instructions": 599888469
   },
   "Q32": {
-    "peak_bytes": 19409179,
+    "peak_bytes": 19409675,
     "allocations": 88335,
-    "reserved_peak_bytes": 22259695,
+    "reserved_peak_bytes": 22259719,
     "grants": 8,
     "refusals": 0,
     "spilled_bytes": 26747371,
@@ -206,12 +206,12 @@
     "keys_hashed": 341802,
     "frame_bytes": 27292336,
     "host_copy_bytes": 0,
-    "instructions": 2650896014
+    "instructions": 2614214530
   },
   "Q33": {
-    "peak_bytes": 29967468,
+    "peak_bytes": 29967948,
     "allocations": 507836,
-    "reserved_peak_bytes": 32343516,
+    "reserved_peak_bytes": 32343524,
     "grants": 10,
     "refusals": 0,
     "spilled_bytes": 27394897,
@@ -225,12 +225,12 @@
     "keys_hashed": 240951,
     "frame_bytes": 9885276,
     "host_copy_bytes": 0,
-    "instructions": 2630614605
+    "instructions": 2609440328
   },
   "Q37": {
-    "peak_bytes": 48693747,
+    "peak_bytes": 48693907,
     "allocations": 2420,
-    "reserved_peak_bytes": 54487435,
+    "reserved_peak_bytes": 54487443,
     "grants": 0,
     "refusals": 0,
     "spilled_bytes": 0,
@@ -244,12 +244,12 @@
     "keys_hashed": 0,
     "frame_bytes": 0,
     "host_copy_bytes": 0,
-    "instructions": 141042666
+    "instructions": 97209764
   },
   "Q32 shared": {
-    "peak_bytes": 27705701,
+    "peak_bytes": 27706197,
     "allocations": 6745,
-    "reserved_peak_bytes": 31402573,
+    "reserved_peak_bytes": 31402597,
     "grants": 28,
     "refusals": 0,
     "spilled_bytes": 7194282,
@@ -263,12 +263,12 @@
     "keys_hashed": 341802,
     "frame_bytes": 27292336,
     "host_copy_bytes": 0,
-    "instructions": 1818256552
+    "instructions": 1782763150
   },
   "A3 shared": {
-    "peak_bytes": 10116471,
-    "allocations": 2911,
-    "reserved_peak_bytes": 20297843,
+    "peak_bytes": 10116703,
+    "allocations": 2978,
+    "reserved_peak_bytes": 20298019,
     "grants": 24,
     "refusals": 0,
     "spilled_bytes": 0,
@@ -282,6 +282,6 @@
     "keys_hashed": 28340,
     "frame_bytes": 144132,
     "host_copy_bytes": 0,
-    "instructions": 1804052961
+    "instructions": 1801206980
   }
 }

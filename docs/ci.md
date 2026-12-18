@@ -41,8 +41,8 @@ THREADS=4 NODES=4 BUDGET_MIB=384 HINTS='{"hashReducers":4,"targetGroupBytes":655
   rows. A budget alone cannot make it spill while every query still runs. A sweep on both
   runners, at four threads, found:
   - **Floors.** A graph is refused before any task opens if its tasks' floors exceed the budget.
-    The widest are Q22's, whose scans decompress long strings: 344 MiB at four scans, 206 MiB
-    at two and 137 MiB at one. Q23's late read and Q28 follow.
+    The widest are Q22's, which reads URL and Title: 344 MiB at four scans, 206 MiB at two and
+    137 MiB at one. Q23's late read and Q28 follow.
   - **Spill.** The host sizes each reducer's table to its share of the budget. Only at 96 MiB
     and under do any reducers spill on 500k rows, and only those of Q9, Q13, Q14, Q18, Q31 and
     Q32. At 96 MiB and four scans, 9 queries' floors do not fit. At one scan nothing spills
@@ -105,4 +105,19 @@ RUNS=5 THREADS=4 BUDGET_GIB=12 KILL_GIB=13 MIN_FREE_GIB=5 \
 
 ## Durations
 
-…
+Measured on 2026-12-18:
+
+| Job | x86-64 | arm64 |
+| --- | --: | --: |
+| `check` | 10–11 min | |
+| `speed-gate` | 2 min | |
+| `answers` | 1.7 min | 1.7 min |
+| `full hits` | 19.5 min | 17.5 min |
+
+- **`answers`.** The first step builds `native_bench` (about 45 s with the cache). Then the
+  three configurations take about 50, 4 and 15 seconds.
+- **`full hits`.** Downloading the file takes 2.5 minutes; the queries 14–17. WCOL's process
+  runs each query 6 times (one counting, five timed) and DuckDB's 5.
+- **Noise.** Two runs of the same code a few hours apart gave the same geometric mean on arm64
+  (+0.0%; single queries within about 7%, Q40's 30 ms within 15%). On x86-64 it moved 2.9%,
+  and single queries up to 32%: the x86-64 runners' machines vary more from run to run.

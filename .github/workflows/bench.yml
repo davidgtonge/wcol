@@ -5,7 +5,7 @@ name: Bench
 # labelled `bench`. It fails on a wrong answer, a refusal or a crash, never on speed.
 on:
   push:
-    branches: [main, ci-bench]
+    branches: [main]
   workflow_dispatch:
   pull_request:
     types: [opened, synchronize, reopened, labeled]
@@ -83,7 +83,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          run=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow bench.yml --branch ci-bench --status success --limit 1 --json databaseId -q '.[0].databaseId // empty')
+          run=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow bench.yml --branch main --status success --limit 1 --json databaseId -q '.[0].databaseId // empty')
           if [ -n "$run" ] && gh run download "$run" --repo "$GITHUB_REPOSITORY" --name "bench-${{ matrix.arch }}" --dir "$RUNNER_TEMP/previous"; then
             echo "PREVIOUS=$(ls "$RUNNER_TEMP"/previous/*.jsonl | head -1)" >> "$GITHUB_ENV"
           else

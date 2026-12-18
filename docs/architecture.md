@@ -19,7 +19,7 @@ The node Wasm has no planner and the coordinator Wasm has no scan code, so each 
 1. `POST /jobs` reaches the coordinator for that job. A client `idempotencyKey` names the job, so a retried request reaches the same coordinator.
 2. The coordinator Wasm validates the body and lists its sources. The host reads each source's Parquet footer from R2 and pins its etag. A source that changes during the job fails it.
 3. `wcol-plan` parses the SQL and builds a logical plan, then a physical plan: which columns each scan reads, which row groups each statistics check can skip, the requests that fetch them, and the shape that runs after the scans. Every task carries a compiled task program.
-4. The planner picks one of six shapes (`Shape`), and builds the graph by matching on it:
+4. The plan is a footer answer, or scans and one of five shapes (`Shape`) after them. The graph is built by matching on it:
    - **Metadata only.** `COUNT(*)`, or `MIN`/`MAX` of an integer column whose every chunk has statistics: answered from the footer. Nothing is scanned.
    - **Gather.** Scans aggregate their share, and the coordinator merges what they send. This is used when the group state fits in one place.
    - **Hash.** Scans partition their partial aggregates by key hash, and send each partition to its reducer. Reducers merge, and the coordinator's finalizer reads their outputs. The planner chooses a power-of-two reducer count from its estimate of group state.

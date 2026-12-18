@@ -251,13 +251,14 @@ pub(super) fn plan_shape(
         metadata,
         shards,
     )?;
-    let range = range_exchange_for(
-        plan,
-        node_count,
-        sink,
-        source_rows.saturating_mul(16),
-        metadata,
-    )?;
+    let range = match sink {
+        Sink::Parquet { row_group_rows } => {
+            let bytes = source_rows.saturating_mul(16);
+            range_exchange_for(plan, node_count, bytes, metadata)?
+                .map(|splits| (splits, row_group_rows))
+        }
+        Sink::Rows => None,
+    };
     let (sort, limit) = (plan.sort.clone(), plan.limit);
     Ok(match &plan.body {
         Body::Aggregate(aggregate) => {

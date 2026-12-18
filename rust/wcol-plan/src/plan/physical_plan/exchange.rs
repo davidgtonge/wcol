@@ -2,21 +2,16 @@
 
 use super::*;
 
-/// The range exchange of a sorted Parquet export written by one root on two or more nodes: its
-/// split points, and the export's rows per row group. Each range worker sorts and writes one
-/// slice of the answer. Not for an aggregate, nor for a LIMIT or OFFSET, which counts rows from
-/// the start of the whole answer, which no range worker sees: such an export sorts at one root,
-/// as a row top-k does.
+/// The split points of the range exchange of a sorted Parquet export written by one root on
+/// two or more nodes. Each range worker sorts and writes one slice of the answer. Not for an
+/// aggregate, nor for a LIMIT or OFFSET, which counts rows from the start of the whole answer,
+/// which no range worker sees: such an export sorts at one root, as a row top-k does.
 pub(super) fn range_exchange_for(
     plan: &WcolLogicalPlan,
     node_count: usize,
-    sink: Sink,
     estimated_sort_bytes: u64,
     metadata: &ParquetMetadataCatalog,
-) -> Result<Option<(Vec<Vec<Literal>>, u32)>, PlanError> {
-    let Sink::Parquet { row_group_rows } = sink else {
-        return Ok(None);
-    };
+) -> Result<Option<Vec<Vec<Literal>>>, PlanError> {
     if node_count < 2 || plan.aggregate().is_some() || plan.limit.is_some() {
         return Ok(None);
     }
@@ -32,7 +27,7 @@ pub(super) fn range_exchange_for(
     let splits =
         crate::plan::range_sample::boundaries_from_catalog(&plan.sort, partitions, metadata)
             .map_err(PlanError::RangeSort)?;
-    Ok(Some((splits, row_group_rows)))
+    Ok(Some(splits))
 }
 
 /// The one `COUNT(DISTINCT)` column, when every such aggregate counts that same column.

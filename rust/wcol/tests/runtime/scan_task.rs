@@ -418,3 +418,61 @@ fn a_topk_scan_decodes_only_rows_its_bound_keeps() {
         );
     }
 }
+
+/// A row top-k's scan passes over unread each row group its bound leaves no row of, by the
+/// footer bounds of its first key (`ParquetScan::bound`), and keeps DuckDB's rows. The key's
+/// row groups hold 1000..=1999, 0..=999 and 2000..=2999, ten NULLs each; written by DuckDB:
+///
+/// ```sql
+/// COPY (SELECT CASE WHEN i % 211 = 17 THEN NULL
+///                   ELSE [1000, 0, 2000][i // 2048 + 1] + (i * 37) % 1000 END AS e,
+///              's' || ((i * 7919) % 613) AS s, i AS n
+///       FROM range(6144) r(i) ORDER BY i)
+/// TO 'duckdb_ranges.parquet' (FORMAT parquet, ROW_GROUP_SIZE 2048, COMPRESSION snappy)
+/// ```
+///
+/// With one row group queued at a time, the bound the first row group leaves passes over the
+/// third ascending and the second descending: the scan decodes two of the three.
+#[test]
+fn a_topk_scan_passes_over_the_row_groups_its_bound_excludes() {
+    let path = fixture_path("ranges/duckdb_ranges.parquet");
+    let file = std::fs::read(&path).unwrap();
+    let queries: [(&str, &[&str], &str); 3] = [
+        (
+            "SELECT s, n FROM t ORDER BY e LIMIT 5",
+            &["s", "n"],
+            "SELECT s, n FROM t ORDER BY e, 1, 2 LIMIT 5",
+        ),
+        (
+            "SELECT s, e FROM t ORDER BY e DESC LIMIT 4",
+            &["s", "e"],
+            "SELECT s, e FROM t ORDER BY e DESC, 1, 2 LIMIT 4",
+        ),
+        (
+            "SELECT n FROM t WHERE s <> 's1' ORDER BY e LIMIT 3",
+            &["n"],
+            "SELECT n FROM t WHERE s <> 's1' ORDER BY e, 1 LIMIT 3",
+        ),
+    ];
+    let duck: Vec<&str> = queries.iter().map(|(_, _, duck)| *duck).collect();
+    let answers = duckdb_answers(&path, "scan_task_ranges", &duck);
+    let (_, footer) = open_plan(&path).unwrap();
+    for ((sql, names, _), expected) in queries.iter().zip(&answers) {
+        let mut scan = scans(&path, sql, 1).remove(0);
+        scan.program.source.scan.window = 1;
+        let sent = run_task(&file, &scan, PLAIN).unwrap();
+        let columns = sent_columns(&scan.program);
+        let printed: Vec<ResultColumn> = names
+            .iter()
+            .map(|name| columns.iter().find(|c| c.name == *name).unwrap().clone())
+            .collect();
+        let rows = json_rows(&rows_json(&printed, &sent.frames, 0).unwrap(), true);
+        assert_eq!(rows, json_rows(expected, true), "{sql}");
+        let read = footer.rows - footer.row_groups[2];
+        assert!(
+            sent.counters.rows_decoded <= read * scan.program.source.groups[0].chunks.len() as u64,
+            "{sql}: {} rows decoded, of two row groups' {read}",
+            sent.counters.rows_decoded,
+        );
+    }
+}

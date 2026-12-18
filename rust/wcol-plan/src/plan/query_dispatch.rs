@@ -9,12 +9,12 @@ use crate::plan::execution_graph::{
 use crate::plan::logical::WcolLogicalPlan;
 use crate::plan::output_plan::plan_writes_parquet_parts;
 use crate::plan::physical_plan::{
-    lower_to_physical, row_id_column, OpKind, ParquetMetadataCatalog, PhysicalPlannerConfig,
-    SinkKind, WcolPhysicalPlan,
+    lower_to_physical, row_id_column, ChunkMeta, OpKind, ParquetMetadataCatalog,
+    PhysicalPlannerConfig, SinkKind, WcolPhysicalPlan,
 };
 use crate::plan::refusal::Refusal;
 use crate::plan::result::{export_steps, finalize_steps, result_columns, row_frames};
-use crate::plan::scans::{node_groups, node_scans, scan_output};
+use crate::plan::scans::{best_units_first, node_groups, node_scans, scan_output, top_k_ranges};
 use crate::plan::sql_parser::{break_ties_at_limit, parse_sql_v0, plan_query, Column, OutputItem};
 use wcol_data::catalog::CatalogColumn;
 use wcol_data::catalog::ColumnKind;
@@ -460,10 +460,7 @@ pub(crate) fn node_programs(
         .into_iter()
         .map(|scan| {
             let node = scan.node;
-            let work = (!scan.own_units.is_empty()).then(|| TaskWork {
-                group: u32::from(scan.source),
-                own_units: scan.own_units,
-            });
+            let mut own_units = scan.own_units;
             let source = ScanSource {
                 source: scan.source,
                 groups: scan.groups,
@@ -478,7 +475,15 @@ pub(crate) fn node_programs(
                 },
                 claim_units: scan.claim_units,
             };
-            let program = scan_program(plan, node, source, &computed, &catalog, batch_rows, reads)?;
+            let object = usize::from(scan.source);
+            let mut program =
+                scan_program(plan, node, source, &computed, &catalog, batch_rows, reads)?;
+            top_k_ranges(&mut program, object_chunks(&table.metadata, object));
+            best_units_first(&mut own_units, &program);
+            let work = (!own_units.is_empty()).then(|| TaskWork {
+                group: u32::from(scan.source),
+                own_units,
+            });
             let metrics = plan.metrics.nodes.iter().find(|m| m.node == node);
             Ok(NodeProgram {
                 node,
@@ -489,6 +494,14 @@ pub(crate) fn node_programs(
             })
         })
         .collect()
+}
+
+/// The chunks of the `object`th of a table's objects, in job-source order.
+fn object_chunks(metadata: &ParquetMetadataCatalog, object: usize) -> &[ChunkMeta] {
+    let table = metadata.tables.first();
+    table
+        .and_then(|table| table.objects.get(object))
+        .map_or(&[], |object| &object.chunks)
 }
 
 /// The footer's answer as one row: aggregate `i`'s value is column `i`, as in a finaliser's

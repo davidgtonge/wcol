@@ -7,6 +7,9 @@
 # Rows tied at a LIMIT, written by DuckDB (see rust/wcol/tests/runtime/limit_ties.rs). Kept
 # out of the top level, whose files the Parquet decoder's checks each hold goldens for.
 !tests/fixtures/ties/duckdb_ties.parquet
+# Row groups whose sort key ranges do not overlap, written by DuckDB (see
+# rust/wcol/tests/runtime/scan_task.rs).
+!tests/fixtures/ranges/duckdb_ranges.parquet
 # Tiny encoder fixture; several tests read it, so it must not depend on test order.
 !tests/fixtures/flat.parquet
 !tests/fixtures/legacy_encodings.parquet

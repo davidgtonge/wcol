@@ -1284,6 +1284,152 @@ fn page_sizes(file: &file::File, c: usize) -> (usize, usize) {
     )
 }
 
+/// A page whose every row fails its column's predicates is taken unread, its rows dropped after
+/// those passed over: with two filtered columns, the second's dictionary accepting no entry in
+/// some row groups, each row group keeps the rows passing both, every kept row holds what was
+/// written, and every column ends each row group with no row left (as the scanner checks).
+#[test]
+fn pages_failing_every_row_drop_their_rows_after_those_passed_over() {
+    let _watchdog = watchdog();
+    let mut reached = 0;
+    for seed in 1..=200u64 {
+        let mut rng = Rng(seed);
+        let rows = 1 + rng.below(2000) as usize;
+        // The first filter drops a run of rows in three, so the second passes over them.
+        let run = 1 + rng.below(100) as usize;
+        let first = |row: usize| (row / run % 3) as i64;
+        let mut cuts: Vec<usize> = (0..rng.below(4))
+            .map(|_| rng.below(rows as u64) as usize)
+            .collect();
+        cuts.extend([0, rows]);
+        cuts.sort_unstable();
+        cuts.dedup();
+        // The second filter keeps values under 10: in row groups that fail, it has none.
+        let (physical, optional) = match rng.one_in(2) {
+            true => (Physical::Int32, rng.one_in(2)),
+            false => (Physical::Int64, rng.one_in(2)),
+        };
+        let fails: Vec<bool> = cuts.windows(2).map(|_| rng.one_in(2)).collect();
+        let second: Vec<Option<i64>> = cuts
+            .windows(2)
+            .zip(&fails)
+            .flat_map(|(cut, &fails)| {
+                let base = if fails { 10 } else { 0 };
+                (cut[0]..cut[1])
+                    .map(|_| match optional && rng.one_in(5) {
+                        true => None,
+                        false => Some(base + rng.below(20) as i64),
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        let written = |v: i64| match physical {
+            Physical::Int32 => Value::Int32(v as i32),
+            _ => Value::Int64(v),
+        };
+        let mut layouts = vec![(Physical::Int64, false), (physical, optional)];
+        let mut truths: Vec<Vec<Option<Value>>> = vec![
+            (0..rows).map(|r| Some(Value::Int64(first(r)))).collect(),
+            second.iter().map(|v| v.map(written)).collect(),
+        ];
+        for _ in 0..rng.below(3) {
+            let (physical, optional) = (file::physical(&mut rng), rng.one_in(2));
+            layouts.push((physical, optional));
+            truths.push(
+                (0..rows)
+                    .map(|_| match optional && rng.one_in(4) {
+                        true => None,
+                        false => Some(support::value(&mut rng, physical, 50)),
+                    })
+                    .collect(),
+            );
+        }
+        let keep: Vec<bool> = (0..rows)
+            .map(|r| first(r) >= 1 && second[r].is_some_and(|v| v < 10))
+            .collect();
+        let groups = cuts
+            .windows(2)
+            .map(|cut| truths.iter().map(|t| t[cut[0]..cut[1]].to_vec()).collect());
+        let listing = file::listing(&mut rng);
+        let file = file::groups_of(&mut rng, &layouts, groups.collect(), Pages::Random, listing);
+        // Row groups where the second column passes over the first filter's dropped rows into a
+        // dictionary that accepts nothing.
+        reached += (0..cuts.len() - 1)
+            .filter(|&g| fails[g] && file.row_groups[g].chunks[1].dictionary)
+            .filter(|&g| first(cuts[g]) == 0)
+            .count();
+        let mut roles: Vec<ColumnRole> = (0..2)
+            .map(|_| match rng.one_in(2) {
+                true => ColumnRole::FilterMask,
+                false => ColumnRole::Both,
+            })
+            .collect();
+        roles.resize(layouts.len(), ColumnRole::Materialize);
+        let fusion = Fusion {
+            roles: roles.clone(),
+            specs: vec![
+                Predicate::Compare {
+                    column: 0,
+                    op: CmpOp::GtEq,
+                    value: Literal::Int(1),
+                },
+                Predicate::Compare {
+                    column: 1,
+                    op: CmpOp::Lt,
+                    value: Literal::Int(10),
+                },
+            ],
+            rows: None,
+        };
+        let columns: Vec<usize> = (0..layouts.len()).collect();
+        let budgets = footer_budgets(&file.footer, &columns).unwrap();
+        let budgets = (
+            file.group_page_bytes(&columns),
+            budgets.dictionary_bytes,
+            budgets.string_bytes,
+        );
+        let config = config(&mut rng, columns, budgets);
+        let order: Vec<usize> = (0..cuts.len() - 1).collect();
+        let mut got: Vec<Rows> = layouts.iter().map(|&(p, _)| rows::empty(p)).collect();
+        let mut kept = Vec::with_capacity(rows);
+        scan_fused(
+            &file.bytes,
+            file.footer.clone(),
+            config,
+            fusion,
+            &order,
+            &mut rng,
+            &mut Seen::default(),
+            false,
+            |batch| {
+                let words = batch.selection().expect("a fused scan selects");
+                kept.extend((0..batch.rows).map(|r| words[r / 32] >> (r % 32) & 1 == 1));
+                for (k, ours) in got.iter_mut().enumerate() {
+                    if roles[k] != ColumnRole::FilterMask {
+                        rows::append(ours, batch.column(k, k as u32, 0));
+                    }
+                }
+            },
+        )
+        .unwrap_or_else(|error| panic!("seed {seed}: {error:?}"));
+        assert_eq!(kept, keep, "seed {seed}");
+        for (k, &(physical, _)) in layouts.iter().enumerate() {
+            if roles[k] == ColumnRole::FilterMask {
+                continue;
+            }
+            let truth: Vec<Option<Value>> = (0..rows)
+                .filter(|&r| keep[r])
+                .map(|r| truths[k][r].clone())
+                .collect();
+            let want = rows::expected(physical, &truth);
+            if let Some(diff) = first_difference(&kept_rows(&got[k], &keep), &want) {
+                panic!("seed {seed}, column {k} {physical:?}: {diff}");
+            }
+        }
+    }
+    assert!(reached > 50, "{reached} row groups reached");
+}
+
 /// A scan told which rows to keep drops the rest before any column reads them: each kept row
 /// of every type and encoding holds what was written, every column decodes the kept rows and
 /// at most the gaps between them too short to hold `GAP_WORDS` words of dropped rows, and a

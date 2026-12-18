@@ -1151,6 +1151,11 @@ impl Scanner {
             self.fill(total);
             return Ok(());
         }
+        // Every column has read or passed over each of its rows, and dropped each it took unread.
+        debug_assert!(
+            self.columns.iter().all(|c| c.rows_left() == 0),
+            "rows left in a finished row group"
+        );
         self.dictionaries.clear();
         // A column that passed over the row group's last rows may still hold its page.
         (0..self.config.columns.len()).for_each(|slot| self.arena.free(slot));

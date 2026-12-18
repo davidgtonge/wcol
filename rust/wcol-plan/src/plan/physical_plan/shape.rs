@@ -66,9 +66,9 @@ pub enum Sink {
 }
 
 /// Check `plan` before it is placed: an aggregate has keys or aggregates, each aggregate's
-/// column suits it, each computed value reads aggregates or a key, the scan's columns are ascending,
-/// every column an operator reads is scanned, and each sort key names a column, aggregate or
-/// computed value of the body's rows.
+/// column suits it, each computed value reads aggregates or a key, the scan's columns are
+/// ascending, every column the filter, keys, aggregates or projection read is scanned, and each
+/// sort key names a column, aggregate or computed value of the body's rows.
 pub(super) fn check(plan: &WcolLogicalPlan) -> Result<(), PlanError> {
     if plan.columns.windows(2).any(|pair| pair[0] >= pair[1]) {
         return Err(PlanError::Unsupported("scan columns are not ascending"));

@@ -91,8 +91,8 @@ pub(super) struct Moved {
     /// The other end has something it did not: a published buffer or the end for the consumer,
     /// a free buffer for the producer.
     pub wake: bool,
-    /// The consumer's port took a published buffer.
-    pub carried: bool,
+    /// Bytes of the buffer the producer published, or the consumer's port took: 0 for none.
+    pub carried: usize,
 }
 
 /// The transport's half of an edge whose producer is here and consumer in another process: it
@@ -172,6 +172,7 @@ impl Out {
         if let Some((buf, len)) = session.output_take(self.port) {
             send(&self.full, Item::Published(buf, len))?;
             (self.sent, self.empty, moved.any, moved.wake) = (true, true, true, true);
+            moved.carried = len;
         }
         if !self.ended && session.output_done(self.port) == 1 {
             send(&self.full, if self.sent { Item::End } else { Item::Absent })?;
@@ -217,7 +218,7 @@ impl In {
             };
             let given = match item {
                 Item::Published(buf, len) => {
-                    (self.empty, moved.carried) = (false, true);
+                    (self.empty, moved.carried) = (false, len);
                     session.input_give(self.port, buf, len)
                 }
                 Item::End => {

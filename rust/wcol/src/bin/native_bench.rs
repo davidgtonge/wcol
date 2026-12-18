@@ -560,10 +560,14 @@ fn timing(wall: Duration, graphs: &[GraphRun]) -> Value {
     let mut task_table_bytes = Vec::new();
     let mut task_grow_ms = Vec::new();
     let mut task_kind = Vec::new();
+    let mut task_input_bytes: Vec<u64> = Vec::new();
+    let mut task_output_bytes: Vec<u64> = Vec::new();
     let mut spilled_reducers = Vec::new();
     for graph in graphs {
         pipeline.absorb(graph.run.pipeline);
         task_kind.extend(graph.kinds.iter().map(|op| op.to_string()));
+        task_input_bytes.extend(&graph.run.task_input_bytes);
+        task_output_bytes.extend(&graph.run.task_output_bytes);
         for stats in &graph.run.task_pipeline {
             if stats.reduce.spill.spilled.runs > 0 {
                 let mut reducer = spill!(stats.reduce.spill);
@@ -688,6 +692,8 @@ fn timing(wall: Duration, graphs: &[GraphRun]) -> Value {
     out["refusals"] = json!(sum(|memory| memory.refusals));
     out["granted_bytes"] = json!(sum(|memory| memory.granted_bytes));
     out["task_kind"] = json!(task_kind);
+    out["task_input_bytes"] = json!(task_input_bytes);
+    out["task_output_bytes"] = json!(task_output_bytes);
     out["task_combine_bytes"] = json!(task_combine_bytes);
     out["task_reduce_bytes"] = json!(task_reduce_bytes);
     out["task_table_groups"] = json!(task_table_groups);

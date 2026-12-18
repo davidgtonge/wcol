@@ -139,6 +139,11 @@ pub struct NativeRun<W> {
     pub task_held_bytes: Vec<u64>,
     /// Combiner and reducer traffic of each task, in plan order.
     pub task_pipeline: Vec<PipelineStats>,
+    /// Bytes each task's input edges carried to it, in plan order: a root's are what its
+    /// producers sent it.
+    pub task_input_bytes: Vec<u64>,
+    /// Bytes each task published on its output edges, in plan order.
+    pub task_output_bytes: Vec<u64>,
     /// The budget, the floors reserved from it, and the growths granted from the rest.
     pub memory: Memory,
 }
@@ -762,6 +767,8 @@ fn finish_run<W>(
         task_heap_bytes: Vec::with_capacity(tasks.len()),
         task_held_bytes: Vec::with_capacity(tasks.len()),
         task_pipeline: Vec::with_capacity(tasks.len()),
+        task_input_bytes: Vec::with_capacity(tasks.len()),
+        task_output_bytes: Vec::with_capacity(tasks.len()),
         memory,
     };
     for task in tasks {
@@ -777,6 +784,8 @@ fn finish_run<W>(
         run.task_held_bytes.push(task.held);
         run.pipeline.absorb(task.pipeline);
         run.task_pipeline.push(task.pipeline);
+        run.task_input_bytes.push(task.measured.input_bytes);
+        run.task_output_bytes.push(task.measured.output_bytes);
         run.open_time += task.measured.open_time;
         run.step_time.push(task.measured.step_time);
         run.task_open_bytes.push(task.measured.open_bytes);
@@ -830,6 +839,10 @@ struct Measured {
     edge_time: Duration,
     /// Buffers its input ports took.
     edge_moves: u64,
+    /// Bytes of those buffers.
+    input_bytes: u64,
+    /// Bytes of the buffers its output ports published.
+    output_bytes: u64,
     /// Time its spill puts and reads were out, until done.
     spill_wait: Duration,
     /// Heap this session added when it opened.
@@ -1132,6 +1145,7 @@ impl<W: Write> Task<W> {
         for out in &mut self.outs {
             let moved = out.moves(&mut self.session).map_err(fail)?;
             any |= moved.any;
+            self.measured.output_bytes += moved.carried as u64;
             if moved.wake {
                 out.to.tell(wakes);
             }
@@ -1139,7 +1153,8 @@ impl<W: Write> Task<W> {
         for into in &mut self.ins {
             let moved = into.moves(&mut self.session).map_err(fail)?;
             any |= moved.any;
-            self.measured.edge_moves += u64::from(moved.carried);
+            self.measured.edge_moves += u64::from(moved.carried > 0);
+            self.measured.input_bytes += moved.carried as u64;
             if moved.wake {
                 into.from.tell(wakes);
             }

@@ -115,7 +115,7 @@ fn the_end_never_passes_a_published_buffer() {
         let moved = out.moves(&mut producer).unwrap();
         assert!(moved.wake, "a published buffer wakes the consumer");
         // The first buffer reaches the idle consumer; the second waits on the full queue.
-        assert_eq!(into.moves(&mut consumer).unwrap().carried, round == 0);
+        assert_eq!(into.moves(&mut consumer).unwrap().carried > 0, round == 0);
     }
     producer.input_end(0).unwrap();
     assert_ne!(producer.step(100) & STEP_FINISHED, 0);
@@ -160,7 +160,7 @@ fn a_buffer_given_back_wakes_the_producer() {
     consumer.step(100);
     drain(&mut consumer);
     let moved = into.moves(&mut consumer).unwrap();
-    assert!(moved.wake && moved.carried);
+    assert!(moved.wake && moved.carried > 0);
     assert!(out.moves(&mut producer).unwrap().any);
     assert!(!out.empty);
 }
@@ -202,7 +202,7 @@ fn a_consumer_opened_late_gives_its_slot_to_the_edge_on_its_first_pass() {
     assert!(out.empty, "no free buffer before the consumer's first pass");
     assert_two_buffers(&out, &into);
     let moved = into.moves(&mut consumer).unwrap();
-    assert!(moved.wake && moved.carried);
+    assert!(moved.wake && moved.carried > 0);
     assert!(out.moves(&mut producer).unwrap().any);
     assert!(!out.empty && !into.empty);
     assert_two_buffers(&out, &into);

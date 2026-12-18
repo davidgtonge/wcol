@@ -29,7 +29,8 @@ const parquet = path.join(os.tmpdir(), `wcol-direct-rpc-${process.pid}.parquet`)
 const readFileAt = fileRangeReader(parquet);
 
 describe("real wasm direct RPC hash exchange", () => {
-  it("runs 2×2 with a partition that gets no rows and rejects a late edge", async () => {
+  it("runs 2×2 with a partition that gets no rows and rejects a late edge", async (t) => {
+    t.after(() => fs.rmSync(parquet, { force: true }));
     const duck = await (await DuckDBInstance.create(":memory:")).connect();
     await duck.run(
       `COPY (SELECT 7 AS k FROM range(4096)) TO '${parquet.replaceAll("'", "''")}' (FORMAT PARQUET, ROW_GROUP_SIZE 2048)`,
@@ -179,6 +180,5 @@ describe("real wasm direct RPC hash exchange", () => {
       () => session.acceptScanEdge(0, new ReadableStream({ start(c) { c.close(); } })),
       /after seal/,
     );
-    await fs.promises.unlink(parquet).catch(() => undefined);
   });
 });

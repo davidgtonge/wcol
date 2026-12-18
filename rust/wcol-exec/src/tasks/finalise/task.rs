@@ -96,9 +96,10 @@ pub fn config(
 /// each frame is read where it lies in its slot; rows' the slots and the rows they decode
 /// ([`rows_held_bytes`]). A host whose slots cut frames adds up to a frame a port: the carry
 /// allocated the first time a slot's end cuts one. Native slots hold whole frames.
-/// A merge's row tail allocates on top of this, and so do the final values of a merge that
-/// sorts: bounded by its limit and a frame, or by its output when it sorts every group. A
-/// stream's final values are bounded by a frame.
+/// A merge's row tail allocates on top of this. The final values of a merge that sorts hold
+/// groups past a frame: under a limit, room for them but for their text is in the floor
+/// ([`values::sort_room`]); their text, and every group a sort without a limit holds, grow
+/// that room by grants ([`Merge::offer`]). A stream's final values are bounded by a frame.
 pub fn task_bytes(
     program: &FinaliseProgram,
     budget_share: u32,
@@ -109,10 +110,13 @@ pub fn task_bytes(
     match program.input {
         FinaliseInput::Merge { spill_target, .. } => {
             let config = config(program, spill_target, budget_share)?;
-            let values = values::frame_bytes(config.schema.output(), program.computed.len());
+            let (schema, computed) = (config.schema.output(), program.computed.len());
+            let (order, _) = GroupOrder::split(&program.steps).map_err(FinaliseError::Tail)?;
+            let room = values::sort_room(schema, computed, &order).ok_or(too_large.clone())?;
             reduce::task_bytes(&config, slots, parts)
                 .map_err(|e| FinaliseError::Unsupported(Unsupported::Config(e)))?
-                .checked_add(values)
+                .checked_add(values::frame_bytes(schema, computed))
+                .and_then(|bytes| bytes.checked_add(room))
                 .ok_or(too_large)
         }
         FinaliseInput::Stream | FinaliseInput::Rows => {
@@ -160,6 +164,9 @@ pub(crate) struct Merge {
     pub(crate) reduce: ReduceTask,
     /// The groups of the reducer's output frames so far, as final values.
     pub(crate) values: FinalValues,
+    /// Room for what the groups `values` hold past a frame take: what its floor holds for a
+    /// sort under a limit ([`values::sort_room`]), and what its host grants past that.
+    pub(crate) room: Room,
 }
 
 /// A streaming finaliser: its one producer's frames, and each frame's final values.
@@ -254,10 +261,17 @@ impl FinaliseTask {
                 }
                 let config = config(program, spill_target, budget_share)?;
                 let schema = config.schema.output().clone();
+                let room = values::sort_room(&schema, program.computed.len(), &order).ok_or(
+                    FinaliseError::Unsupported(Unsupported::Config(ConfigError::TooLarge)),
+                )?;
                 let values = FinalValues::new(schema, program.computed.clone(), order)
                     .map_err(FinaliseError::Tail)?;
                 let reduce = ReduceTask::new(config, partition, parts)?;
-                Input::Merge(Box::new(Merge { reduce, values }))
+                Input::Merge(Box::new(Merge {
+                    reduce,
+                    values,
+                    room: Room::new(room),
+                }))
             }
             FinaliseInput::Stream => {
                 let schema = schema(&program.group_by, &program.aggregates, &program.catalog)
@@ -296,13 +310,22 @@ impl FinaliseTask {
 impl Merge {
     /// Offer `groups`, the reducer's next output frame, to `values`: whether they took it,
     /// which they do whole or not at all. Not while `tail` holds rows the host has yet to
-    /// write, so the tail holds no more than one take's rows.
+    /// write, so the tail holds no more than one take's rows; nor before `room` holds what the
+    /// groups `values` hold already may take as the frame lands and as they leave
+    /// ([`FinalValues::held_bytes`]), the frame's own share being the floor's: it asks its host
+    /// for more first, and the frame waits for the answer ([`Merge::growth`]).
     pub(crate) fn offer(
         values: &mut FinalValues,
+        room: &mut Room,
         tail: &mut Tail,
         groups: impl frame::Rows,
     ) -> Result<bool, FinaliseError> {
         if tail.sink.pending_port().is_some() {
+            return Ok(false);
+        }
+        let held = values.held_bytes();
+        if held > room.bytes() {
+            room.ask(held);
             return Ok(false);
         }
         values.push_groups(groups).map_err(FinaliseError::Values)?;
@@ -313,6 +336,19 @@ impl Merge {
     /// The reducer has finished: the rows its order keeps, and the end, go to `tail`.
     pub(crate) fn finish(&mut self, tail: &mut Tail) -> Result<(), FinaliseError> {
         send_rest(&mut self.values, tail)
+    }
+
+    /// The growth it waits on its host for, encoded: room for the groups its values hold. No
+    /// reducer op is out then, as the reducer waits for its frame to be taken.
+    pub(crate) fn growth(&self) -> Option<&[u8]> {
+        self.room.asking()
+    }
+
+    /// The host granted the growth asked for, or refused it, which fails the task.
+    pub(crate) fn grown(&mut self, ok: bool) -> Result<(), FinaliseError> {
+        self.room
+            .answer(ok)
+            .map_err(|why| FinaliseError::Values(ValuesError::Refused(why)))
     }
 }
 

@@ -15,7 +15,7 @@ use crate::program::types::{AggExpr, AggKind};
 use crate::tasks::reduce::frames::decode;
 use crate::tasks::scan::combine::testing::scan_stream;
 use crate::transport::spill::{
-    decode_grow, decode_run_put_open, decode_run_read_open, RunParts, RUN_PART_BYTES,
+    decode_grow, decode_run_put_open, decode_run_read_open, GrowPlan, RunParts, RUN_PART_BYTES,
     SPILL_OP_GROW, SPILL_OP_RUN_COMMIT, SPILL_OP_RUN_PUT, SPILL_OP_RUN_READ,
 };
 use crate::transport::stream_pool::{
@@ -157,18 +157,39 @@ pub(crate) fn run_pool_in(
     inputs: &[Vec<u8>],
     serve: impl FnMut(&mut StreamPoolSession),
 ) -> Result<(Vec<u8>, Vec<usize>), String> {
-    let n = inputs.len() as u32;
-    let s = StreamPoolSession::open_graph(program, n, 1, SLOT_BYTES, OUTPUT_SLOT_BYTES, 1, parts)
-        .map_err(|e| e.to_string())?;
+    let s = open_pool(parts, program, inputs.len())?;
     drive_pool(s, inputs, serve)
+}
+
+/// A session of `program` with `inputs` input ports and one output, as [`run_pool_in`] opens
+/// it.
+pub(crate) fn open_pool(
+    parts: RunParts,
+    program: &[u8],
+    inputs: usize,
+) -> Result<StreamPoolSession, String> {
+    let n = inputs as u32;
+    StreamPoolSession::open_graph(program, n, 1, SLOT_BYTES, OUTPUT_SLOT_BYTES, 1, parts)
+        .map_err(|e| e.to_string())
 }
 
 /// Drive open session `s` over `inputs`, as [`run_pool`] does. An empty input is a producer that
 /// never opened its edge: the host seals the task, which marks that port absent.
 pub(crate) fn drive_pool(
+    s: StreamPoolSession,
+    inputs: &[Vec<u8>],
+    serve: impl FnMut(&mut StreamPoolSession),
+) -> Result<(Vec<u8>, Vec<usize>), String> {
+    drive_pool_growing(s, inputs, serve, |_| true)
+}
+
+/// [`drive_pool`], answering each growth the session asks for with `grant`: granted, or
+/// refused.
+pub(crate) fn drive_pool_growing(
     mut s: StreamPoolSession,
     inputs: &[Vec<u8>],
     mut serve: impl FnMut(&mut StreamPoolSession),
+    mut grant: impl FnMut(GrowPlan) -> bool,
 ) -> Result<(Vec<u8>, Vec<usize>), String> {
     let (mut fed, mut ended) = (vec![0; inputs.len()], vec![false; inputs.len()]);
     let (mut out, mut slots) = (Vec::new(), Vec::new());
@@ -212,11 +233,11 @@ pub(crate) fn drive_pool(
             }
         }
         if status & STEP_SPILL_EXEC != 0 {
-            // A growth is granted, as Workers' stream pool grants every one; `serve` serves the
-            // rest.
+            // A growth goes to `grant`, which Workers' stream pool would grant; `serve` serves
+            // the rest.
             if s.spill_op() == SPILL_OP_GROW {
-                decode_grow(s.spill_append_bytes()).unwrap();
-                s.complete_spill(true).unwrap();
+                let plan = decode_grow(s.spill_append_bytes()).unwrap();
+                s.complete_spill(grant(plan)).map_err(|e| e.to_string())?;
             } else {
                 serve(&mut s);
             }

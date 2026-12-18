@@ -1,9 +1,13 @@
 //! Native-typed Parquet sink: every physical type, dictionary pages, and row-group rotation.
 
+#[path = "../common/temp.rs"]
+mod temp;
+
 use std::fs;
 use std::path::Path;
 use std::process::Command;
 
+use temp::TempPath;
 use wcol_data::{DictEntries, DictionaryValues, OwnedWcolBatch, WcolColumn};
 use wcol_parquet::{open_plan, ParquetEncode, ParquetEncodeConfig, ParquetSinkColumn};
 
@@ -305,7 +309,7 @@ fn typed_sink_round_trips_every_physical_type() {
     };
     let mut enc = ParquetEncode::open_typed(schema(), config).unwrap();
     let bytes = encode_file(&mut enc, vec![sample_batch()]).unwrap();
-    let path = std::env::temp_dir().join(format!("wcol-typed-sink-{}.parquet", std::process::id()));
+    let path = TempPath::new("typed-sink.parquet");
     fs::write(&path, &bytes).unwrap();
 
     let (_, plan) = open_plan(&path).unwrap();
@@ -422,7 +426,6 @@ fn typed_sink_round_trips_every_physical_type() {
     } else {
         eprintln!("skip: duckdb is not available for the typed parquet sink");
     }
-    let _ = fs::remove_file(path);
 }
 
 #[test]
@@ -456,10 +459,7 @@ fn a_changed_dictionary_starts_a_new_row_group() {
     second.push_dict_id_column(0, vec![0], vec![1], dict_bytes(0, &[b"two"]));
     second.set_row_count(1).unwrap();
     let bytes = encode_file(&mut enc, vec![first, second]).unwrap();
-    let path = std::env::temp_dir().join(format!(
-        "wcol-typed-dict-flush-{}.parquet",
-        std::process::id()
-    ));
+    let path = TempPath::new("typed-dict-flush.parquet");
     fs::write(&path, &bytes).unwrap();
     let (_, plan) = open_plan(&path).unwrap();
     assert_eq!(plan.rows, 2);
@@ -477,7 +477,6 @@ fn a_changed_dictionary_starts_a_new_row_group() {
             Cell::Bytes(b"two".to_vec())
         ]]
     );
-    let _ = fs::remove_file(path);
 }
 
 /// Long strings end a row group by bytes before its row limit: encoding a group holds its
@@ -500,13 +499,9 @@ fn long_strings_cut_row_groups_by_bytes() {
     batch.push_utf8_column(0, offsets, bytes, vec![1; ROWS]);
     batch.set_row_count(ROWS).unwrap();
     let file = encode_file(&mut enc, vec![batch]).unwrap();
-    let path = std::env::temp_dir().join(format!(
-        "wcol-typed-byte-cut-{}.parquet",
-        std::process::id()
-    ));
+    let path = TempPath::new("typed-byte-cut.parquet");
     fs::write(&path, &file).unwrap();
     let (_, plan) = open_plan(&path).unwrap();
-    let _ = fs::remove_file(path);
     assert_eq!(plan.rows, ROWS as u64);
     // 20,000 KiB of values in groups of at most 2 MiB.
     assert!(plan.chunks.len() >= 10, "{} row groups", plan.chunks.len());

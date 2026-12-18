@@ -8,6 +8,7 @@ use crate::tasks::scan::split_combine::{end_stream, group_rows, reduce};
 use wcol_aggregate::combine::Route;
 use wcol_aggregate::stream::HEADER_BYTES;
 use wcol_data::catalog::{CatalogColumn, ColumnKind};
+use wcol_data::mask::words_for;
 use wcol_data::SelectionMask;
 use wcol_data::{IntValues, WcolBatch, WcolColumn};
 use wcol_predicate::{CmpOp, Literal, Predicate};
@@ -221,6 +222,35 @@ fn a_list_of_row_ids_is_the_rows_the_scanner_keeps() {
     assert_eq!(split.remaining.len(), 3);
     let without = split_fusion(&program, &[1, 2], None).unwrap();
     assert_eq!((without.row_ids, without.remaining.len()), (None, 4));
+}
+
+/// A predicate the scanner does not fuse runs on the batch filter, which holds the mask of the
+/// batch it filters and a byte for each entry of the dictionary it last tested: the scan's floor
+/// counts both, a quarter of the scanner's dictionary room for each such predicate. A fused one
+/// is the scanner's, its acceptance in that room.
+#[test]
+fn a_scans_floor_holds_its_residual_filter() {
+    let listed = Predicate::In {
+        column: 0,
+        values: vec![Literal::Int(1), Literal::Int(2)],
+        negated: false,
+    };
+    let slots = Slots {
+        input: 0,
+        output: 32 << 10,
+    };
+    // Past the program itself, which the floor holds while the task opens.
+    let floor = |filter: Vec<Predicate>| {
+        let program = program(filter, count_by(vec![0], 1));
+        task_bytes(&program, slots, 1).unwrap() - program.heap_bytes()
+    };
+    let none = floor(Vec::new());
+    assert_eq!(floor(vec![gt_zero()]), none);
+    let (dictionaries, batch_rows) = (1 << 20, 512);
+    let residual = dictionaries / 4 + words_for(batch_rows) * size_of::<u32>();
+    assert_eq!(floor(vec![listed.clone()]), none + residual);
+    let two = floor(vec![listed.clone(), listed]);
+    assert_eq!(two, none + residual + dictionaries / 4);
 }
 
 #[test]

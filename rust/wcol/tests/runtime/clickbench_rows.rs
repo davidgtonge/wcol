@@ -4,12 +4,15 @@
 
 #[path = "../common/jobs.rs"]
 mod jobs;
+#[path = "../common/temp.rs"]
+mod temp;
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 
 use jobs::{native, run_finaliser};
+use temp::TempPath;
 use wcol::run_native::Order;
 use wcol_data::wcs::{WCS_HEADER_BYTES, WCS_MAGIC, WCS_MAX_PAYLOAD};
 use wcol_data::{utf8_span, DictEntries, DictionaryValues, Entry, OwnedWcolBatch, WcolColumn};
@@ -425,10 +428,9 @@ fn conflicting_dictionary_scopes_stay_with_their_producer() {
 #[test]
 fn order_by_a_non_output_column_keeps_the_key_through_topk() {
     let bytes = sample_two_column_file();
-    let path = std::env::temp_dir().join(format!("wcol-row-order-{}.parquet", std::process::id()));
+    let path = TempPath::new("row-order.parquet");
     std::fs::write(&path, &bytes).unwrap();
     let got = execute(&path, "SELECT a FROM t ORDER BY b LIMIT 3", 2, Order::Tiers);
-    let _ = std::fs::remove_file(&path);
     assert_eq!(got.rows.len(), 3);
     let mut values: Vec<i64> = got
         .rows

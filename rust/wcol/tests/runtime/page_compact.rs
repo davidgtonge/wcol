@@ -1,12 +1,16 @@
 //! Page-copy concat: every source row group copied into one file without decode.
 
-use std::path::PathBuf;
+#[path = "../common/temp.rs"]
+mod temp;
+
+use std::path::Path;
 
 use compact_parquet_thrift::encode::{
     write_footer, write_magic, write_row_group, ChunkPlace, Column, ColumnValues, RowGroupFooter,
     UNCOMPRESSED,
 };
 use compact_parquet_thrift::parquet::footer_range;
+use temp::TempPath;
 use wcol_exec::transport::spill::RunParts;
 use wcol_exec::transport::stream_pool::{
     StreamPoolSession, STEP_FAILED, STEP_FINISHED, STEP_PROGRESS,
@@ -14,7 +18,7 @@ use wcol_exec::transport::stream_pool::{
 use wcol_parquet::open_plan;
 use wcol_plan::plan::concat_program_from_footers;
 
-fn write_three_row_group_fixture(path: &PathBuf) {
+fn write_three_row_group_fixture(path: &Path) {
     write_fixture(
         path,
         &[Column {
@@ -28,7 +32,7 @@ fn write_three_row_group_fixture(path: &PathBuf) {
 }
 
 /// Three identical row groups of `columns`, uncompressed and without dictionaries.
-fn write_fixture(path: &PathBuf, columns: &[Column<'_>]) {
+fn write_fixture(path: &Path, columns: &[Column<'_>]) {
     let mut scratch = vec![0u8; 4096];
     let mut snappy = [0u32; 4096];
     let mut out = vec![0u8; 64 * 1024];
@@ -114,7 +118,7 @@ fn footer_plan(output: &[u8]) -> wcol_parquet::Plan {
 
 #[test]
 fn page_compact_copies_each_row_group() {
-    let path = std::env::temp_dir().join("wcol-page-compact-src.parquet");
+    let path = TempPath::new("page-compact-src.parquet");
     write_three_row_group_fixture(&path);
     let (output, reads) = compact_file(&path);
     let out_plan = footer_plan(&output);
@@ -135,7 +139,7 @@ fn page_compact_copies_each_row_group() {
 
 #[test]
 fn page_compact_keeps_each_column_type_in_the_built_footer() {
-    let path = std::env::temp_dir().join("wcol-page-compact-typed.parquet");
+    let path = TempPath::new("page-compact-typed.parquet");
     let words: [&[u8]; 4] = [b"a", b"bb", b"ccc", b"dddd"];
     write_fixture(
         &path,

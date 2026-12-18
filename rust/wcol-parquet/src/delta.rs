@@ -9,7 +9,7 @@
 //! As with the other decoders, state is plain data about positions in the page, so decoding
 //! stops and resumes at any value, and nothing allocates.
 
-use crate::bytes::{append, take, uleb128, unpack8, unzigzag};
+use crate::bytes::{append, by_width, take, uleb128, unpack, unzigzag};
 use crate::Malformed;
 
 /// Limits on a DELTA_BINARY_PACKED header, far above what writers use (128 or 1,024 values a
@@ -96,7 +96,7 @@ impl DeltaInts {
             out[0] = from(self.last);
             (self.started, self.left, i) = (true, self.left - 1, 1);
         }
-        let mut deltas = [0u64; 8];
+        let mut deltas = [0u64; 64];
         while i < out.len() {
             if self.miniblock == self.miniblocks {
                 self.start_block(input)?;
@@ -107,14 +107,20 @@ impl DeltaInts {
                 continue;
             }
             let width = self.width(input)?;
-            let (skip, mut group) = (self.taken % 8, self.at + self.taken / 8 * width);
-            unpack8(
-                take(input, &mut group, self.end, width)?,
-                width,
-                &mut deltas,
-            );
-            let n = (8 - skip).min(out.len() - i);
-            for (o, &d) in out[i..i + n].iter_mut().zip(&deltas[skip..]) {
+            let (skip, group) = (self.taken % 8, self.at + self.taken / 8 * width);
+            let n = (self.per_miniblock - self.taken)
+                .min(out.len() - i)
+                .min(deltas.len());
+            // The groups that hold them, checked to lie within the encoding.
+            let mut checked = group;
+            take(
+                input,
+                &mut checked,
+                self.end,
+                (skip + n).div_ceil(8) * width,
+            )?;
+            unpack_deltas(input, group, skip, width, &mut deltas[..n]);
+            for (o, &d) in out[i..i + n].iter_mut().zip(&deltas) {
                 self.last = self
                     .last
                     .wrapping_add(self.min_delta)
@@ -178,6 +184,13 @@ impl DeltaInts {
             w => Err(Malformed::BitWidth(w)),
         }
     }
+}
+
+/// Unpack `out.len()` deltas of `width` bits from a miniblock's groups at byte `group` of
+/// `input`, past the first group's first `skip`: matched once on the width, for up to 64 of a
+/// miniblock's values, so that each width's groups unpack at constant places.
+fn unpack_deltas(input: &[u8], group: usize, skip: usize, width: usize, out: &mut [u64]) {
+    by_width!(64, width, W => unpack::<W, u64>(input, group, skip, out, |d| d));
 }
 
 /// Lengths from a DELTA_BINARY_PACKED encoding, decoded 32 at a time so that one can be looked

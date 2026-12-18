@@ -30,69 +30,66 @@ const parquet = path.join(os.tmpdir(), `wcol-spill-memory-${process.pid}.parquet
 const readFileAt = fileRangeReader(parquet);
 
 describe("reducer spill memory", { concurrency: 1 }, () => {
-  it("stops growing wasm memory after the first spill runs", { timeout: 120_000 }, async () => {
+  it("stops growing wasm memory after the first spill runs", { timeout: 120_000 }, async (t) => {
+    t.after(() => fs.rmSync(parquet, { force: true }));
     const duck = await (await DuckDBInstance.create(":memory:")).connect();
     await duck.run(
       `COPY (
         SELECT printf('user-%d', i) AS k FROM range(${GROUPS}) t(i)
       ) TO '${parquet.replaceAll("'", "''")}' (FORMAT PARQUET)`,
     );
-    try {
-      const node = await loadNodeWasm();
-      const coordinator = await loadCoordinatorWasm();
-      const size = fs.statSync(parquet).size;
-      const footer = await readParquetFooter(readFileAt, size);
-      const planned = planJob(coordinator, {
-        body: JSON.stringify({
-          sources: { t: { key: "http://example.invalid/t.parquet" } },
-          sql: "SELECT k, COUNT(*) AS c FROM t GROUP BY k",
-          output: { format: "json" },
-          hashReducers: 2,
-          groupSpill: true,
-          targetGroupBytes: TARGET_GROUP_BYTES,
-        }),
-        footers: [{ fileSize: size, footer }],
-        maxNodes: 1,
-        batchRows: 128,
-        minBytesPerNode: 1,
+    const node = await loadNodeWasm();
+    const coordinator = await loadCoordinatorWasm();
+    const size = fs.statSync(parquet).size;
+    const footer = await readParquetFooter(readFileAt, size);
+    const planned = planJob(coordinator, {
+      body: JSON.stringify({
+        sources: { t: { key: "http://example.invalid/t.parquet" } },
+        sql: "SELECT k, COUNT(*) AS c FROM t GROUP BY k",
+        output: { format: "json" },
         hashReducers: 2,
-      });
-      if (planned.kind !== "json" || planned.graph.kind !== "graph") {
-        throw new Error("spill query did not plan a graph");
-      }
-      // Each reducer's Wasm memory once each of its runs commits.
-      const memory = new Map<number, number[]>();
-      const { bytes: rows } = await runLocalHashGraph({ node, coordinator }, planned.graph, readFileAt, {
-        onReducerProgress: ({ taskId, spillRuns, wasmMemoryBytes }) => {
-          const runs = memory.get(taskId) ?? [];
-          memory.set(taskId, runs);
-          if (spillRuns !== undefined && spillRuns > 0) runs[spillRuns - 1] = Math.max(runs[spillRuns - 1] ?? 0, wasmMemoryBytes);
-        },
-      });
-      const parsed = JSON.parse(resultJson(coordinator, planned.graph, rows, planned.rowCap)) as { rows?: unknown[][] };
-      assert.ok((parsed.rows?.length ?? 0) > 0, "query returned no rows");
-      assert.ok(parsed.rows?.every((row) => String(row[1]) === "1"), "each key counted once");
-      assert.equal(memory.size, 2, "both reducers reported");
-      for (const [taskId, runs] of memory) {
-        assert.ok(runs.length >= 4, `reducer ${taskId}: expected several spill runs, saw ${runs.length}`);
-        // Wasm memory only grows. After the warm-up, the largest step is the merge blocks.
-        const warm = runs.slice(WARMUP_RUNS - 1);
-        const steps = warm.slice(1).map((bytes, i) => bytes - warm[i]!);
-        const jump = steps.indexOf(Math.max(...steps));
-        const seen = runs.join(",");
-        assert.ok(
-          steps[jump]! <= MERGE_BLOCKS_BYTES + WASM_PAGE_BYTES,
-          `reducer ${taskId}: wasm jumped ${steps[jump]} bytes, more than the merge blocks: ${seen}`,
-        );
-        const other = steps.reduce((sum, step, i) => (i === jump ? sum : sum + step), 0);
-        assert.ok(other < 4 * 1024 * 1024, `reducer ${taskId}: wasm grew ${other} bytes after warm-up besides the merge blocks: ${seen}`);
-        assert.ok(
-          steps.slice(jump + 1).every((step) => step === 0),
-          `reducer ${taskId}: wasm grew after the merge blocks: ${seen}`,
-        );
-      }
-    } finally {
-      await fs.promises.unlink(parquet).catch(() => undefined);
+        groupSpill: true,
+        targetGroupBytes: TARGET_GROUP_BYTES,
+      }),
+      footers: [{ fileSize: size, footer }],
+      maxNodes: 1,
+      batchRows: 128,
+      minBytesPerNode: 1,
+      hashReducers: 2,
+    });
+    if (planned.kind !== "json" || planned.graph.kind !== "graph") {
+      throw new Error("spill query did not plan a graph");
+    }
+    // Each reducer's Wasm memory once each of its runs commits.
+    const memory = new Map<number, number[]>();
+    const { bytes: rows } = await runLocalHashGraph({ node, coordinator }, planned.graph, readFileAt, {
+      onReducerProgress: ({ taskId, spillRuns, wasmMemoryBytes }) => {
+        const runs = memory.get(taskId) ?? [];
+        memory.set(taskId, runs);
+        if (spillRuns !== undefined && spillRuns > 0) runs[spillRuns - 1] = Math.max(runs[spillRuns - 1] ?? 0, wasmMemoryBytes);
+      },
+    });
+    const parsed = JSON.parse(resultJson(coordinator, planned.graph, rows, planned.rowCap)) as { rows?: unknown[][] };
+    assert.ok((parsed.rows?.length ?? 0) > 0, "query returned no rows");
+    assert.ok(parsed.rows?.every((row) => String(row[1]) === "1"), "each key counted once");
+    assert.equal(memory.size, 2, "both reducers reported");
+    for (const [taskId, runs] of memory) {
+      assert.ok(runs.length >= 4, `reducer ${taskId}: expected several spill runs, saw ${runs.length}`);
+      // Wasm memory only grows. After the warm-up, the largest step is the merge blocks.
+      const warm = runs.slice(WARMUP_RUNS - 1);
+      const steps = warm.slice(1).map((bytes, i) => bytes - warm[i]!);
+      const jump = steps.indexOf(Math.max(...steps));
+      const seen = runs.join(",");
+      assert.ok(
+        steps[jump]! <= MERGE_BLOCKS_BYTES + WASM_PAGE_BYTES,
+        `reducer ${taskId}: wasm jumped ${steps[jump]} bytes, more than the merge blocks: ${seen}`,
+      );
+      const other = steps.reduce((sum, step, i) => (i === jump ? sum : sum + step), 0);
+      assert.ok(other < 4 * 1024 * 1024, `reducer ${taskId}: wasm grew ${other} bytes after warm-up besides the merge blocks: ${seen}`);
+      assert.ok(
+        steps.slice(jump + 1).every((step) => step === 0),
+        `reducer ${taskId}: wasm grew after the merge blocks: ${seen}`,
+      );
     }
   });
 });

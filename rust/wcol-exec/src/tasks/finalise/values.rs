@@ -67,6 +67,8 @@ pub enum ValuesError {
     Batch(String),
     /// A computed value that does not fit an `i128`, as an integer sum's state must.
     Aggregate(wcol_aggregate::agg::AggError),
+    /// The host refused room for the groups a sort holds.
+    Refused(String),
 }
 
 /// The rows a merge's groups become: in the plan's sort, its ties in group-key order, as the
@@ -326,6 +328,29 @@ impl FinalValues {
         groups > 0 && !sorts
     }
 
+    /// What the rows held may take until they leave, besides what [`frame_bytes`] counts for
+    /// the frame that lands next: their columns' vectors, which that frame may double, an
+    /// entry a row in the order a pass or the take sorts, and each row again, its text
+    /// included, in the batch the take writes. Only a sort of groups holds rows past a frame:
+    /// an order that streams takes each frame's rows as it lands, and a query without GROUP BY
+    /// has one group, both within what `frame_bytes` counts.
+    pub(crate) fn held_bytes(&self) -> usize {
+        if self.schema.key_parts() == 0 || self.streams() {
+            return 0;
+        }
+        let vectors: usize = self.columns.iter().map(vector_bytes).sum();
+        let text: usize = self
+            .columns
+            .iter()
+            .map(|column| match &column.data {
+                ColData::Bytes { bytes, .. } => bytes.len(),
+                ColData::I64(_) | ColData::F64(_) | ColData::Wide(_) => 0,
+            })
+            .sum();
+        let row = size_of::<usize>() + row_width(&self.kinds, true);
+        vectors + self.rows * row + text
+    }
+
     /// At most how many rows the order keeps: past `skip`, at most `fetch`.
     fn kept(&self) -> Option<usize> {
         self.fetch.map(|fetch| self.skip.saturating_add(fetch))
@@ -489,24 +514,68 @@ const DECIMAL_TEXT: usize = 40;
 /// in rows and text bytes is then largest when every group's key is the shortest, or when one
 /// group's text fills the frame.
 pub(crate) fn frame_bytes(schema: &Schema, computed: usize) -> usize {
-    let width = |out: bool| -> usize {
-        let cell = |kind: &(Resolved, bool)| match (kind.0, out) {
-            (Resolved::I64 | Resolved::F64, _) => 8,
-            (Resolved::Bytes, _) => size_of::<u32>(),
-            (Resolved::Wide, false) => size_of::<i128>(),
-            (Resolved::Wide, true) => size_of::<i128>() + size_of::<u32>() + 2 * DECIMAL_TEXT,
-        };
-        let computed = std::iter::repeat_n((Resolved::Wide, false), computed);
-        let all = kinds(schema).into_iter().chain(computed);
-        all.map(|kind| 1 + cell(&kind)).sum()
-    };
-    let row = 2 * width(false) + size_of::<usize>() + width(true);
+    let row = row_bytes(schema, computed);
     let empty = frame::bytes(schema, 0, 0, 0);
     let per_group = frame::bytes(schema, 1, schema.min_stored_key_bytes(), 0) - empty;
     let room = MAX_PAYLOAD - empty;
     let shortest_keys = (row * room).div_ceil(per_group);
     let longest_text = row + 3 * (room - per_group);
     shortest_keys.max(longest_text)
+}
+
+/// The room a merge whose values sort under a limit starts with, in its floor
+/// ([`Merge::offer`](super::Merge::offer)): what [`FinalValues::held_bytes`] counts of the
+/// rows held between frames, but for their text. Fewer than twice the limit, or [`HELD_ROWS`],
+/// are held then, as a frame that lands past that keeps the best, and their vectors may have
+/// grown, by doubling, to hold a frame's rows more, which [`frame_bytes`] bounds. Their text,
+/// and the groups a sort without a limit holds, grow the room by grants. `None` past what an
+/// address holds.
+pub(crate) fn sort_room(schema: &Schema, computed: usize, order: &GroupOrder) -> Option<usize> {
+    let fetch = match order.fetch {
+        Some(fetch) if schema.key_parts() > 0 && !order.sort.is_empty() => fetch,
+        _ => return Some(0),
+    };
+    let kept = usize::try_from(order.skip.checked_add(fetch)?).ok()?;
+    let held = kept.max(HELD_ROWS).checked_mul(2)?;
+    held.checked_mul(row_bytes(schema, computed))?
+        .checked_add(frame_bytes(schema, computed))
+}
+
+/// What a row of final values of `schema` and `computed` values takes but for its text: on
+/// the columns, twice, as their vectors grow by doubling; its entry in the order a take or a
+/// pass sorts; and in the batch a take writes.
+fn row_bytes(schema: &Schema, computed: usize) -> usize {
+    let mut kinds = kinds(schema);
+    kinds.extend(std::iter::repeat_n((Resolved::Wide, false), computed));
+    2 * row_width(&kinds, false) + size_of::<usize>() + row_width(&kinds, true)
+}
+
+/// The most a row of columns of `kinds` takes but for its text, a byte for its NULL and its
+/// value: on the columns, or (`out`) in the batch a take writes, where a wide SUM may be
+/// decimal text written through a vector that grows by doubling.
+fn row_width(kinds: &[(Resolved, bool)], out: bool) -> usize {
+    let cell = |kind: Resolved| match (kind, out) {
+        (Resolved::I64 | Resolved::F64, _) => 8,
+        (Resolved::Bytes, _) => size_of::<u32>(),
+        (Resolved::Wide, false) => size_of::<i128>(),
+        (Resolved::Wide, true) => size_of::<i128>() + size_of::<u32>() + 2 * DECIMAL_TEXT,
+    };
+    kinds.iter().map(|&(kind, _)| 1 + cell(kind)).sum()
+}
+
+/// What `column`'s vectors may take once more rows land on them: as much as they hold room
+/// for, or, should they grow, by doubling, twice what they hold.
+fn vector_bytes(column: &PlainCol) -> usize {
+    fn most<T>(values: &Vec<T>) -> usize {
+        values.capacity().max(2 * values.len()) * size_of::<T>()
+    }
+    most(&column.nulls)
+        + match &column.data {
+            ColData::I64(values) => most(values),
+            ColData::F64(values) => most(values),
+            ColData::Wide(values) => most(values),
+            ColData::Bytes { offsets, bytes } => most(offsets) + most(bytes),
+        }
 }
 
 /// The value `computed` of the row just pushed onto `states`, the aggregates' columns, onto

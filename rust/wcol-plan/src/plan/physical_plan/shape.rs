@@ -174,11 +174,6 @@ pub(super) fn build_metadata_plan(answer: MetadataAnswer) -> Result<WcolPhysical
         logical_reads: Vec::new(),
         metrics: PlannerMetrics {
             nodes: Vec::new(),
-            request_count: 0,
-            logical_bytes: 0,
-            fetched_bytes: 0,
-            over_read_bytes: 0,
-            over_read_ppm: 0,
             hash_reducers: 1,
             estimated_distinct_groups: 0,
             estimated_group_bytes: 0,

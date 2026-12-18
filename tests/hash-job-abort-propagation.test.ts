@@ -21,8 +21,9 @@ function graphOf(planned: ReturnType<typeof planJob>): Extract<ExecutionPlan, { 
 }
 
 describe("hash job failure propagation", () => {
-  it("scan failure aborts finalizer (no hang)", { timeout: 30_000 }, async () => {
+  it("scan failure aborts finalizer (no hang)", { timeout: 30_000 }, async (t) => {
     const parquet = path.join(os.tmpdir(), `wcol-abort-scan-${process.pid}.parquet`);
+    t.after(() => fs.rmSync(parquet, { force: true }));
     const duck = await (await DuckDBInstance.create(":memory:")).connect();
     await duck.run(
       `COPY (SELECT 1 AS k FROM range(256)) TO '${parquet.replaceAll("'", "''")}' (FORMAT PARQUET)`,
@@ -123,11 +124,12 @@ describe("hash job failure propagation", () => {
     );
   });
 
-  it("finalizer failure aborts remote scans and surfaces its own error", { timeout: 30_000 }, async () => {
+  it("finalizer failure aborts remote scans and surfaces its own error", { timeout: 30_000 }, async (t) => {
     // Cloudflare shape: aborting a reducer does not reach the scan DOs, so a scan
     // stays in flight until the coordinator aborts it. Before, the job waited for
     // the stall watchdog and reported "stalled" instead of the finalizer error.
     const parquet = path.join(os.tmpdir(), `wcol-abort-remote-scan-${process.pid}.parquet`);
+    t.after(() => fs.rmSync(parquet, { force: true }));
     const duck = await (await DuckDBInstance.create(":memory:")).connect();
     await duck.run(
       `COPY (SELECT 1 AS k FROM range(256)) TO '${parquet.replaceAll("'", "''")}' (FORMAT PARQUET)`,
@@ -205,8 +207,9 @@ describe("hash job failure propagation", () => {
     );
   });
 
-  it("finalizer failure aborts reducers (no hang)", { timeout: 60_000 }, async () => {
+  it("finalizer failure aborts reducers (no hang)", { timeout: 60_000 }, async (t) => {
     const parquet = path.join(os.tmpdir(), `wcol-abort-finalizer-${process.pid}.parquet`);
+    t.after(() => fs.rmSync(parquet, { force: true }));
     const duck = await (await DuckDBInstance.create(":memory:")).connect();
     await duck.run(
       `COPY (SELECT printf('user-%d', i) AS k FROM range(4096) t(i)) TO '${parquet.replaceAll("'", "''")}' (FORMAT PARQUET)`,
@@ -251,8 +254,9 @@ describe("hash job failure propagation", () => {
     );
   });
 
-  it("a fatal producer failure cancels the other scan streams", { timeout: 60_000 }, async () => {
+  it("a fatal producer failure cancels the other scan streams", { timeout: 60_000 }, async (t) => {
     const parquet = path.join(os.tmpdir(), `wcol-abort-fatal-${process.pid}.parquet`);
+    t.after(() => fs.rmSync(parquet, { force: true }));
     const duck = await (await DuckDBInstance.create(":memory:")).connect();
     await duck.run(
       `COPY (SELECT i::BIGINT AS k FROM range(4096) t(i)) TO '${parquet.replaceAll("'", "''")}' (FORMAT PARQUET, ROW_GROUP_SIZE 2048)`,
@@ -399,6 +403,5 @@ describe("hash job failure propagation", () => {
       assert.match(error instanceof Error ? error.message : String(error), /dictionary_entry_too_large/);
     }
     assert.equal(streamCancelled, true);
-    await fs.promises.unlink(parquet).catch(() => undefined);
   });
 });

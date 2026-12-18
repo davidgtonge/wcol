@@ -21,7 +21,8 @@ const parquet = path.join(os.tmpdir(), `wcol-dict-memory-${process.pid}.parquet`
 const readFileAt = fileRangeReader(parquet);
 
 describe("high-cardinality dictionary memory", { concurrency: 1 }, () => {
-  it("stays inside the 128 MiB isolate while grouping unique strings", { timeout: 180_000 }, async () => {
+  it("stays inside the 128 MiB isolate while grouping unique strings", { timeout: 180_000 }, async (t) => {
+    t.after(() => fs.rmSync(parquet, { force: true }));
     const duck = await (await DuckDBInstance.create(":memory:")).connect();
     await duck.run(
       `COPY (
@@ -50,29 +51,25 @@ describe("high-cardinality dictionary memory", { concurrency: 1 }, () => {
       throw new Error(`high-cardinality query did not plan a graph (${planned.kind})`);
     }
     const samples: number[] = [];
-    try {
-      const result = await runLocalHashGraph({ node, coordinator }, planned.graph, readFileAt, {
-        onScanProgress: (info) => samples.push(info.wasmMemoryBytes),
-        onReducerProgress: (info) => samples.push(info.wasmMemoryBytes),
-      });
-      const json = JSON.parse(
-        resultJson(coordinator, planned.graph, result.bytes, planned.rowCap),
-      ) as { rows?: unknown[][] };
-      const peakWasm = samples.reduce((max, sample) => Math.max(max, sample), 0);
-      const report = {
-        inputRows: ROWS,
-        resultRows: json.rows?.length ?? 0,
-        reducers: 4,
-        peakWasmLinearBytes: peakWasm,
-        hostLedgerPeakBytes: result.ledgerPeakAdapterBytes,
-        samples: samples.length,
-      };
-      console.log(`dictionary-memory ${JSON.stringify(report)}`);
-      assert.ok((json.rows?.length ?? 0) > 0, "query returned no rows");
-      assert.ok(peakWasm > 0, "wasm linear memory was not observed");
-      assert.ok(peakWasm < ISOLATE_LIMIT, `peak wasm ${peakWasm} exceeds ${ISOLATE_LIMIT}`);
-    } finally {
-      await fs.promises.unlink(parquet).catch(() => undefined);
-    }
+    const result = await runLocalHashGraph({ node, coordinator }, planned.graph, readFileAt, {
+      onScanProgress: (info) => samples.push(info.wasmMemoryBytes),
+      onReducerProgress: (info) => samples.push(info.wasmMemoryBytes),
+    });
+    const json = JSON.parse(
+      resultJson(coordinator, planned.graph, result.bytes, planned.rowCap),
+    ) as { rows?: unknown[][] };
+    const peakWasm = samples.reduce((max, sample) => Math.max(max, sample), 0);
+    const report = {
+      inputRows: ROWS,
+      resultRows: json.rows?.length ?? 0,
+      reducers: 4,
+      peakWasmLinearBytes: peakWasm,
+      hostLedgerPeakBytes: result.ledgerPeakAdapterBytes,
+      samples: samples.length,
+    };
+    console.log(`dictionary-memory ${JSON.stringify(report)}`);
+    assert.ok((json.rows?.length ?? 0) > 0, "query returned no rows");
+    assert.ok(peakWasm > 0, "wasm linear memory was not observed");
+    assert.ok(peakWasm < ISOLATE_LIMIT, `peak wasm ${peakWasm} exceeds ${ISOLATE_LIMIT}`);
   });
 });

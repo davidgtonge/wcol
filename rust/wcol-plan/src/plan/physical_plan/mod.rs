@@ -13,8 +13,7 @@ use std::collections::BTreeMap;
 use thiserror::Error;
 
 use wcol_exec::program::types::{
-    AggExpr, AggKind, ByteSpan, DecodeGroup, FetchPiece, FetchRequest, LogicalRead, NodeId,
-    SortKey, SortTarget,
+    AggExpr, AggKind, DecodeGroup, FetchRequest, LogicalRead, NodeId, SortKey, SortTarget,
 };
 use wcol_predicate::{CmpOp, Literal, Predicate};
 
@@ -145,9 +144,8 @@ pub fn lower_to_physical(
     place(&mut units, nodes);
 
     let logical_reads = number_reads(&mut units, nodes)?;
-    let (fetches, piece_lists) = coalesce(&logical_reads, nodes, config)?;
-    let logical_reads = attach_pieces(logical_reads, piece_lists)?;
-    let metrics = metrics_of(&logical_reads, &fetches, nodes)?;
+    let fetches = coalesce(&logical_reads, nodes, config)?;
+    let metrics = metrics_of(&fetches, nodes)?;
     let source_rows = units
         .iter()
         .fold(0u64, |sum, unit| sum.saturating_add(unit.rows));
@@ -157,15 +155,7 @@ pub fn lower_to_physical(
         .filter(|keys| !keys.is_empty())
         .map(|keys| estimated_distinct_groups(&keys, metadata, source_rows))
         .unwrap_or(0);
-    let (operators, root) = build_ops(
-        logical,
-        &units,
-        nodes,
-        &fetches,
-        config,
-        estimated_groups,
-        metadata,
-    )?;
+    let (operators, root) = build_ops(logical, &units, nodes, config, estimated_groups, metadata)?;
     let mut plan = WcolPhysicalPlan {
         root,
         operators,

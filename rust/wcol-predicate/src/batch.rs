@@ -25,7 +25,9 @@ pub enum CompiledPredicate {
     Text(TextPred),
 }
 
-/// Caller-owned dictionary acceptance: whether each entry of one dictionary passes.
+/// Caller-owned dictionary acceptance: whether each entry of one dictionary passes. Its table
+/// holds a byte for each entry of the largest dictionary it has seen, no more: what a floor
+/// counts for it.
 #[derive(Clone, Debug, Default)]
 pub struct DictScratch {
     dictionary: Option<DictionaryId>,
@@ -61,7 +63,7 @@ impl DictScratch {
     fn fill(&mut self, dictionary: DictRef<'_>, passes: impl Fn(usize) -> bool) -> &[u8] {
         let key = dictionary.id();
         if self.dictionary != Some(key) {
-            self.acceptance.clear();
+            self.empty_for(dictionary.entry_count());
             self.acceptance
                 .extend((0..dictionary.entry_count()).map(|id| u8::from(passes(id))));
             self.dictionary = Some(key);
@@ -69,11 +71,18 @@ impl DictScratch {
         &self.acceptance
     }
 
+    /// Empty the table, with room for `entries` and no more than it held or they take: growing
+    /// by doubling would hold up to twice the largest dictionary.
+    fn empty_for(&mut self, entries: usize) {
+        self.acceptance.clear();
+        self.acceptance.reserve_exact(entries);
+    }
+
     /// A table for `dictionary` whose entries are unknown (`0xFF`) until a row tests them.
     fn lazy(&mut self, dictionary: DictRef<'_>) -> &mut [u8] {
         let key = dictionary.id();
         if self.dictionary != Some(key) {
-            self.acceptance.clear();
+            self.empty_for(dictionary.entry_count());
             self.acceptance.resize(dictionary.entry_count(), 0xFF);
             self.dictionary = Some(key);
         }
@@ -261,4 +270,38 @@ fn retain_text(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wcol_data::{DictEntries, DictionaryValues};
+
+    fn dictionary(scope: u32, entries: usize) -> DictionaryValues {
+        let values: Vec<i64> = (0..entries as i64).collect();
+        DictionaryValues {
+            scope,
+            column: 0,
+            entries: DictEntries::int64(&values),
+        }
+    }
+
+    /// A table filled for a larger dictionary than the last holds its entries, not twice the
+    /// last's: a floor counts a byte for each entry of the largest dictionary.
+    #[test]
+    fn a_table_holds_a_byte_for_each_entry_of_the_largest_dictionary() {
+        for lazy in [false, true] {
+            let mut scratch = DictScratch::default();
+            for (scope, entries) in [(0, 1000), (1, 1500), (2, 600), (3, 1999)] {
+                let held = dictionary(scope, entries);
+                let held = DictRef::Shared(&held);
+                let len = match lazy {
+                    false => scratch.fill(held, |id| id % 2 == 0).len(),
+                    true => scratch.lazy(held).len(),
+                };
+                assert_eq!(len, entries);
+            }
+            assert_eq!(scratch.acceptance.capacity(), 1999, "lazy: {lazy}");
+        }
+    }
 }

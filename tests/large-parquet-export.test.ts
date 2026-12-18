@@ -86,9 +86,11 @@ async function writeInChunks(sink: ParquetUploadSink, bytes: Uint8Array): Promis
 }
 
 describe("large parquet export", () => {
-  it("writes a multi-part object, verifies it, and retries after an upload failure", { timeout: 600_000 }, async () => {
+  it("writes a multi-part object, verifies it, and retries after an upload failure", { timeout: 600_000 }, async (t) => {
     const file = path.join(os.tmpdir(), `wcol-large-src-${process.pid}.parquet`);
+    t.after(() => fs.rmSync(file, { force: true }));
     const out = path.join(os.tmpdir(), `wcol-large-out-${process.pid}.parquet`);
+    t.after(() => fs.rmSync(out, { force: true }));
     const duck = await (await DuckDBInstance.create(":memory:")).connect();
     await duck.run(`
       COPY (
@@ -121,76 +123,71 @@ describe("large parquet export", () => {
     if (planned.kind !== "parquet" || planned.graph.kind !== "graph") {
       throw new Error(`export did not plan parquet (${planned.kind})`);
     }
-    try {
-      const started = performance.now();
-      const bytes = await runGatherGraph(
-        { node, coordinator },
-        planned.graph,
-        (offset, length) => readAt(file, offset, length),
-      );
-      await fs.promises.writeFile(out, bytes);
-      const check = await (await DuckDBInstance.create(":memory:")).connect();
-      const reader = await check.runAndReadAll(
-        `SELECT COUNT(*)::BIGINT AS n, SUM(k)::BIGINT AS total FROM read_parquet('${out.replaceAll("'", "''")}')`,
-      );
-      const gotRows = Number(reader.getRows()[0]?.[0] ?? 0);
-      const gotTotal = Number(reader.getRows()[0]?.[1] ?? 0);
-      const expectedTotal = (ROWS * (ROWS - 1)) / 2;
-      console.log(JSON.stringify({
-        outputBytes: bytes.byteLength,
-        outputMiB: Number((bytes.byteLength / (1024 * 1024)).toFixed(1)),
-        partsAt8MiB: Math.ceil(bytes.byteLength / R2_PART_SIZE),
-        rows: gotRows,
-        wallMs: Math.round(performance.now() - started),
-      }));
-      assert.equal(gotRows, ROWS);
-      assert.equal(gotTotal, expectedTotal);
-      assert.ok(bytes.byteLength >= 192 * 1024 * 1024, `output ${bytes.byteLength} is under 192 MiB`);
+    const started = performance.now();
+    const bytes = await runGatherGraph(
+      { node, coordinator },
+      planned.graph,
+      (offset, length) => readAt(file, offset, length),
+    );
+    await fs.promises.writeFile(out, bytes);
+    const check = await (await DuckDBInstance.create(":memory:")).connect();
+    const reader = await check.runAndReadAll(
+      `SELECT COUNT(*)::BIGINT AS n, SUM(k)::BIGINT AS total FROM read_parquet('${out.replaceAll("'", "''")}')`,
+    );
+    const gotRows = Number(reader.getRows()[0]?.[0] ?? 0);
+    const gotTotal = Number(reader.getRows()[0]?.[1] ?? 0);
+    const expectedTotal = (ROWS * (ROWS - 1)) / 2;
+    console.log(JSON.stringify({
+      outputBytes: bytes.byteLength,
+      outputMiB: Number((bytes.byteLength / (1024 * 1024)).toFixed(1)),
+      partsAt8MiB: Math.ceil(bytes.byteLength / R2_PART_SIZE),
+      rows: gotRows,
+      wallMs: Math.round(performance.now() - started),
+    }));
+    assert.equal(gotRows, ROWS);
+    assert.equal(gotTotal, expectedTotal);
+    assert.ok(bytes.byteLength >= 192 * 1024 * 1024, `output ${bytes.byteLength} is under 192 MiB`);
 
-      const held = new RecordingR2();
-      held.holdPartNumber(2);
-      const heldSink = new ParquetUploadSink(held, "out/large.parquet");
-      let writeSettled = false;
-      const writing = writeInChunks(heldSink, bytes).then(() => {
-        writeSettled = true;
-      });
-      const startedWait = Date.now();
-      while (held.partStarted < 2 && Date.now() - startedWait < 30_000) {
-        await new Promise((resolve) => setTimeout(resolve, 5));
-      }
-      assert.equal(held.partStarted, 2);
-      assert.equal(writeSettled, false);
-      assert.equal(held.bodies.length, 1);
-      held.release();
-      await writing;
-      const receipt = await finishParquetShard(heldSink, "out/large.parquet", 1);
-      assert.equal(receipt.bytes, bytes.byteLength);
-      assert.ok(receipt.parts >= 24, `receipt parts ${receipt.parts}`);
-      assert.ok(held.completed.length === 1);
-      assert.ok(held.bodies.length >= 3);
-      const uploaded = held.bodies.reduce((n, part) => n + part.byteLength, 0);
-      assert.equal(uploaded, bytes.byteLength);
-
-      const failed = new RecordingR2();
-      failed.failPartTimes = 5;
-      const failedSink = new ParquetUploadSink(failed, "out/large.parquet");
-      await assert.rejects(writeInChunks(failedSink, bytes), /injected part failure/);
-      assert.deepEqual(failed.aborted, ["upload:out/large.parquet"]);
-      assert.equal(failed.completed.length, 0);
-      await assert.rejects(finishParquetShard(failedSink, "out/large.parquet", 1));
-
-      const retried = new RecordingR2();
-      const retriedSink = new ParquetUploadSink(retried, "out/large.parquet");
-      await writeInChunks(retriedSink, bytes);
-      const retriedReceipt = await finishParquetShard(retriedSink, "out/large.parquet", 1);
-      assert.equal(retried.aborted.length, 0);
-      assert.equal(retriedReceipt.bytes, bytes.byteLength);
-      assert.equal(retriedReceipt.parts, receipt.parts);
-      assert.equal(retried.completed.length, 1);
-      assert.ok((retried.completed[0]?.length ?? 0) >= 3);
-    } finally {
-      await fs.promises.unlink(file).catch(() => undefined);
-      await fs.promises.unlink(out).catch(() => undefined);
+    const held = new RecordingR2();
+    held.holdPartNumber(2);
+    const heldSink = new ParquetUploadSink(held, "out/large.parquet");
+    let writeSettled = false;
+    const writing = writeInChunks(heldSink, bytes).then(() => {
+      writeSettled = true;
+    });
+    const startedWait = Date.now();
+    while (held.partStarted < 2 && Date.now() - startedWait < 30_000) {
+      await new Promise((resolve) => setTimeout(resolve, 5));
     }
+    assert.equal(held.partStarted, 2);
+    assert.equal(writeSettled, false);
+    assert.equal(held.bodies.length, 1);
+    held.release();
+    await writing;
+    const receipt = await finishParquetShard(heldSink, "out/large.parquet", 1);
+    assert.equal(receipt.bytes, bytes.byteLength);
+    assert.ok(receipt.parts >= 24, `receipt parts ${receipt.parts}`);
+    assert.ok(held.completed.length === 1);
+    assert.ok(held.bodies.length >= 3);
+    const uploaded = held.bodies.reduce((n, part) => n + part.byteLength, 0);
+    assert.equal(uploaded, bytes.byteLength);
+
+    const failed = new RecordingR2();
+    failed.failPartTimes = 5;
+    const failedSink = new ParquetUploadSink(failed, "out/large.parquet");
+    await assert.rejects(writeInChunks(failedSink, bytes), /injected part failure/);
+    assert.deepEqual(failed.aborted, ["upload:out/large.parquet"]);
+    assert.equal(failed.completed.length, 0);
+    await assert.rejects(finishParquetShard(failedSink, "out/large.parquet", 1));
+
+    const retried = new RecordingR2();
+    const retriedSink = new ParquetUploadSink(retried, "out/large.parquet");
+    await writeInChunks(retriedSink, bytes);
+    const retriedReceipt = await finishParquetShard(retriedSink, "out/large.parquet", 1);
+    assert.equal(retried.aborted.length, 0);
+    assert.equal(retriedReceipt.bytes, bytes.byteLength);
+    assert.equal(retriedReceipt.parts, receipt.parts);
+    assert.equal(retried.completed.length, 1);
+    assert.ok((retried.completed[0]?.length ?? 0) >= 3);
   });
 });

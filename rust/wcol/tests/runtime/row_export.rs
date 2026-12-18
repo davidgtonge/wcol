@@ -2,11 +2,14 @@
 //! host (`tests/large-parquet-export.test.ts` writes one end to end); this checks the planning
 //! that depends on our own footers.
 
-use std::io::Write;
-use std::path::PathBuf;
+#[path = "../common/temp.rs"]
+mod temp;
 
+use std::io::Write;
+
+use temp::TempPath;
 use wcol_data::OwnedWcolBatch;
-use wcol_parquet::{open_plan, ParquetEncode, ParquetEncodeConfig};
+use wcol_parquet::{open_plan, ParquetEncode, ParquetEncodeConfig, ParquetSinkColumn};
 use wcol_plan::plan::{plan_query_graph, OpKind, PhysicalPlannerConfig};
 
 fn encode_file(enc: &mut ParquetEncode, batches: Vec<OwnedWcolBatch>) -> Result<Vec<u8>, String> {
@@ -24,9 +27,14 @@ fn source_bytes() -> Vec<u8> {
     let mut batch = OwnedWcolBatch::empty();
     batch.push_i64_column(0, (0..40).collect(), vec![1; 40]);
     batch.set_row_count(40).unwrap();
-    let mut enc = ParquetEncode::open(
-        vec!["a".into()],
-        vec![false],
+    let mut enc = ParquetEncode::open_typed(
+        vec![ParquetSinkColumn {
+            name: "a".into(),
+            optional: false,
+            physical: 2,
+            type_length: 0,
+            date: false,
+        }],
         ParquetEncodeConfig {
             max_row_group_rows: 10,
             max_row_groups: 8,
@@ -36,15 +44,8 @@ fn source_bytes() -> Vec<u8> {
     encode_file(&mut enc, vec![batch]).unwrap()
 }
 
-fn write_temp(name: &str, bytes: &[u8]) -> PathBuf {
-    let path = std::env::temp_dir().join(format!(
-        "wcol-export-{}-{}-{name}.parquet",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
+fn write_temp(name: &str, bytes: &[u8]) -> TempPath {
+    let path = TempPath::new(&format!("export-{name}.parquet"));
     let mut file = std::fs::File::create(&path).unwrap();
     file.write_all(bytes).unwrap();
     path
@@ -77,5 +78,4 @@ fn ordered_export_on_two_nodes_range_partitions_our_own_file() {
     });
     let (partitions, splits) = partitions.expect("no range exchange planned");
     assert_eq!(splits as u32, partitions - 1);
-    let _ = std::fs::remove_file(&source);
 }

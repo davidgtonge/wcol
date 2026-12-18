@@ -6,11 +6,14 @@ use wcol_aggregate::stream::{FrameKind, MAX_PAYLOAD};
 use wcol_aggregate::table::Batch;
 use wcol_data::{utf8_span, OwnedWcolBatch, RowBatchWcsEgress, WcolColumn};
 
-use super::{frame_bytes, push_computed, ColData, FinalValues, GroupOrder, PlainCol, ValuesError};
-use crate::program::types::{AddMultiple, AggKind, GroupValue};
+use super::{
+    frame_bytes, push_computed, sort_room, ColData, FinalValues, GroupOrder, PlainCol, ValuesError,
+};
+use crate::program::types::{AddMultiple, AggKind, GroupValue, SortKey, SortTarget};
+use crate::tasks::finalise::coordinator::CoordinatorStep;
 use crate::tasks::reduce::schema;
 use crate::testutil::{
-    agg, catalog, scan, stream_of, wcs_frames, Query, GROUPS, REGION, URL, USER,
+    agg, aggregates, catalog, scan, stream_of, wcs_frames, Query, GROUPS, REGION, URL, USER,
 };
 
 /// The final values of `payloads`, partial frames of GROUPS, pushed in that order.
@@ -114,6 +117,104 @@ fn a_frames_final_values_stay_within_their_bound() {
             );
         }
     }
+}
+
+/// A sort holds groups across frames, which its floor does not count: once each frame lands,
+/// what its columns hold stays within what they held before ([`FinalValues::held_bytes`]) and
+/// the frame's own bound ([`frame_bytes`]), as does the take with them; with a limit or
+/// without, and whether its passes drop groups or not.
+#[test]
+fn a_sorts_held_groups_stay_within_what_they_held_and_a_frame() {
+    // GROUP BY URL, REGION: about 17,000 groups over many frames.
+    let stream = scan(GROUPS, 0, 8, 20_000);
+    let partials: Vec<&[u8]> = wcs_frames(&stream)
+        .filter(|(kind, _)| *kind == FrameKind::Partial)
+        .map(|(_, payload)| payload)
+        .collect();
+    assert!(partials.len() > 10, "{} frames", partials.len());
+    let schema = schema(GROUPS.group_by, &(GROUPS.aggregates)(), &catalog()).unwrap();
+    let frame = frame_bytes(&schema, 0);
+    let by_count = SortKey {
+        target: SortTarget::Column(2),
+        descending: true,
+        nulls_first: false,
+    };
+    for (skip, fetch) in [(0, None), (1000, Some(10)), (0, Some(5000))] {
+        let steps = [
+            CoordinatorStep::Sort(vec![by_count.clone()]),
+            CoordinatorStep::Limit { skip, fetch },
+        ];
+        let (order, _) = GroupOrder::split(&steps).unwrap();
+        let mut values = FinalValues::new(schema.clone(), Vec::new(), order).unwrap();
+        assert!(!values.streams());
+        let mut before = values.held_bytes();
+        for payload in &partials {
+            values.push(payload).unwrap();
+            let held: usize = values.columns.iter().map(capacity_bytes).sum();
+            assert!(held <= before + frame, "{held} past {before} and {frame}");
+            before = values.held_bytes();
+        }
+        assert!(before > frame, "past a frame: {before}");
+        let held: usize = values.columns.iter().map(capacity_bytes).sum();
+        let ordered = values.rows * size_of::<usize>();
+        let batch = values.take().unwrap();
+        let taken = held + ordered + batch_bytes(&batch);
+        assert!(taken <= before, "{taken} past {before}");
+    }
+}
+
+/// Under a limit, the rows a sort holds between frames, but for their text, stay within the
+/// room its merge's floor starts with ([`sort_room`]): a sort without text asks its host for
+/// none, however many rows its limit holds.
+#[test]
+fn a_limited_sorts_rows_stay_within_the_room_its_floor_holds() {
+    // GROUP BY USER, REGION, with no text: about 17,000 groups over many frames.
+    const NUMBERS: Query = Query {
+        group_by: &[USER, REGION],
+        aggregates,
+    };
+    let stream = scan(NUMBERS, 0, 8, 20_000);
+    let partials: Vec<&[u8]> = wcs_frames(&stream)
+        .filter(|(kind, _)| *kind == FrameKind::Partial)
+        .map(|(_, payload)| payload)
+        .collect();
+    let schema = schema(NUMBERS.group_by, &(NUMBERS.aggregates)(), &catalog()).unwrap();
+    let by_count = SortKey {
+        target: SortTarget::Column(2),
+        descending: true,
+        nulls_first: false,
+    };
+    for (skip, fetch) in [(0, 10), (1000, 10), (6000, 1)] {
+        let steps = [
+            CoordinatorStep::Sort(vec![by_count.clone()]),
+            CoordinatorStep::Limit {
+                skip,
+                fetch: Some(fetch),
+            },
+        ];
+        let (order, _) = GroupOrder::split(&steps).unwrap();
+        let room = sort_room(&schema, 0, &order).unwrap();
+        let mut values = FinalValues::new(schema.clone(), Vec::new(), order).unwrap();
+        let mut most = 0;
+        for payload in &partials {
+            values.push(payload).unwrap();
+            most = most.max(values.held_bytes());
+            assert!(
+                values.held_bytes() <= room,
+                "{skip}: {} past {room}",
+                values.held_bytes()
+            );
+        }
+        if skip == 6000 {
+            assert!(most > frame_bytes(&schema, 0), "held past a frame: {most}");
+        }
+    }
+    let (every, _) = GroupOrder::split(&[CoordinatorStep::Sort(vec![by_count])]).unwrap();
+    assert_eq!(
+        sort_room(&schema, 0, &every),
+        Some(0),
+        "a sort of every group"
+    );
 }
 
 /// `rows` groups of `schema`, every number part 0, the first string part `text` bytes long and

@@ -76,12 +76,16 @@ pub fn node_scans(
             by_object.entry(*source).or_default().push(index);
         }
     }
-    for members in by_object.into_values().filter(|members| members.len() > 1) {
+    for (source, members) in by_object
+        .into_iter()
+        .filter(|(_, members)| members.len() > 1)
+    {
         let units: Vec<Vec<ClaimUnit>> = members
             .iter()
             .map(|&index| claim_units_of(planned[index].1))
             .collect();
-        let queues = deal_by_cost(&members, &planned, &units, chunk_cost);
+        let object = objects[usize::from(source)];
+        let queues = deal_by_cost(object, &members, &planned, &units, chunk_cost);
         let catalog = units.concat();
         for (&index, queue) in members.iter().zip(queues) {
             let scan = &mut scans[index];
@@ -110,9 +114,10 @@ fn source_of(node: NodeId, scan: &Scan, objects: &[&str]) -> Result<Option<u16>,
         .map_err(|_| "more than 65536 source objects".to_string())
 }
 
-/// Every unit of `members` by descending decode cost of its reads (ties by id), dealt to one
-/// queue per scan in snake order: 0, 1, .., n-1, n-1, .., 0, 0, 1, ..
+/// Every unit of `members`, the scans of `object`, by descending decode cost of its reads (ties
+/// by id), dealt to one queue per scan in snake order: 0, 1, .., n-1, n-1, .., 0, 0, 1, ..
 fn deal_by_cost(
+    object: &str,
     members: &[usize],
     planned: &[(NodeId, &Scan)],
     units: &[Vec<ClaimUnit>],
@@ -120,10 +125,8 @@ fn deal_by_cost(
 ) -> Vec<Vec<u32>> {
     let mut costed: Vec<(u64, u32)> = Vec::new();
     for (&index, units) in members.iter().zip(units) {
-        let scan = planned[index].1;
-        let object = scan.object_id.as_deref().unwrap_or_default();
         let mut group_cost: BTreeMap<u32, u64> = BTreeMap::new();
-        for group in &scan.groups {
+        for group in &planned[index].1.groups {
             for chunk in &group.chunks {
                 *group_cost.entry(group.row_group).or_default() +=
                     chunk_cost(object, group.row_group, chunk.column);

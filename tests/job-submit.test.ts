@@ -3,8 +3,10 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, it } from "node:test";
+import { WcolCoordinator } from "../cloudflare/src/coordinator/coordinator.ts";
 import { jobLimits, parseJobRequest } from "../cloudflare/src/coordinator/job-request.ts";
 import { jobKey, type GraphJobContext, type GraphJobRecord } from "../cloudflare/src/coordinator/record.ts";
+import { jobSettings } from "../cloudflare/src/coordinator/settings.ts";
 import { submitGraphJob } from "../cloudflare/src/coordinator/submit.ts";
 import { installCoordinatorWasm } from "../cloudflare/src/wasm.ts";
 import { loadCoordinatorWasm } from "../src/runtime/host/wasm.ts";
@@ -91,8 +93,76 @@ function supersededContext(): GraphJobContext {
     },
     work: new Map(),
     live: new Map(),
+    settings: jobSettings({}),
   } as unknown as GraphJobContext;
 }
+
+/** A coordinator Durable Object over in-memory storage, with `env`'s settings. */
+function coordinator(env: Record<string, string>) {
+  const rows = new Map<string, unknown>();
+  const store = {
+    async get(key: string) {
+      return rows.get(key);
+    },
+    async put(key: string, value: unknown) {
+      rows.set(key, structuredClone(value));
+    },
+    async delete(key: string) {
+      return rows.delete(key);
+    },
+  };
+  const storage = {
+    ...store,
+    async transaction<T>(run: (txn: typeof store) => Promise<T>) {
+      return run(store);
+    },
+    async list() {
+      return new Map(rows);
+    },
+    async setAlarm() {},
+    async getAlarm() {
+      return null;
+    },
+    async deleteAlarm() {},
+  };
+  const state = { storage, waitUntil() {} } as unknown as DurableObjectState;
+  const bindings = { OUTPUT: bucket(), WCOL_NODE: {}, ...env } as unknown as ConstructorParameters<typeof WcolCoordinator>[1];
+  return new WcolCoordinator(state, bindings);
+}
+
+const countJob = (jobId: string) =>
+  new Request("http://coordinator/jobs", {
+    method: "POST",
+    body: JSON.stringify({
+      jobId,
+      sources: { t: { bucket: "output", key: "flat.parquet" } },
+      sql: "SELECT COUNT(*) FROM t",
+      output: { format: "json" },
+    }),
+  });
+
+describe("coordinator settings", () => {
+  it("answers with whole-number settings", async () => {
+    const response = await coordinator({ WCOL_DISPATCH_CONCURRENCY: "4", WCOL_JOB_SYNC_MS: " 30000 " }).fetch(countJob("good"));
+    const text = await response.text();
+    assert.equal(response.status, 200, text);
+    assert.equal(JSON.parse(text).jobId, "good");
+  });
+
+  it("refuses a job when a numeric setting is not a whole number, naming it", async () => {
+    for (const [name, value] of [
+      ["WCOL_DISPATCH_CONCURRENCY", "2.5"],
+      ["WCOL_JOB_SYNC_MS", "soon"],
+      ["WCOL_STALL_MS", "500"],
+      ["WCOL_JSON_MAX_BYTES", "0"],
+    ]) {
+      const response = await coordinator({ [name]: value }).fetch(countJob(`bad-${name}`));
+      const text = await response.text();
+      assert.equal(response.status, 500, `${name}=${value}: ${text}`);
+      assert.match(JSON.parse(text).error, new RegExp(name), text);
+    }
+  });
+});
 
 describe("job submission", () => {
   it("answers a superseded request with where its job stands", async () => {

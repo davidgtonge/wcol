@@ -1,6 +1,6 @@
 import { resultJson } from "../../../src/runtime/coordinator/plan-dispatch.ts";
 import type { GraphPlan } from "../../../src/runtime/coordinator/job-replay.ts";
-import { DEFAULT_LIMITS, type ObjectPart, runHashJob } from "../../../src/runtime/coordinator/run-hash-job.ts";
+import { type ObjectPart, runHashJob } from "../../../src/runtime/coordinator/run-hash-job.ts";
 import { createStageTimeline, type StageSpan } from "../../../src/runtime/coordinator/stage-timeline.ts";
 import { r2Bucket } from "../node/node.ts";
 import { attemptKey, forgetWork, registerWork } from "../../../src/runtime/coordinator/unit-claims.ts";
@@ -116,17 +116,11 @@ async function runAttempt(
     return { jsonText: text, outputs: [] };
   }
   const bucketName = prepared.descriptor.bucket;
-  const numberFrom = (value: string | undefined, fallback: number) => {
-    const parsed = Number(value);
-    return Number.isFinite(parsed) && parsed >= 1 ? parsed : fallback;
-  };
   const limits = {
-    openingConcurrency: numberFrom(ctx.env.WCOL_DISPATCH_CONCURRENCY, DEFAULT_LIMITS.openingConcurrency),
+    openingConcurrency: ctx.settings.dispatchConcurrency,
     maxActiveIngress:
-      job.maxActiveIngress != null && job.maxActiveIngress >= 1
-        ? Math.floor(job.maxActiveIngress)
-        : numberFrom(ctx.env.WCOL_MAX_ACTIVE_INGRESS, DEFAULT_LIMITS.maxActiveIngress),
-    maxActiveScans: numberFrom(ctx.env.WCOL_MAX_ACTIVE_SCANS, DEFAULT_LIMITS.maxActiveScans),
+      job.maxActiveIngress != null && job.maxActiveIngress >= 1 ? Math.floor(job.maxActiveIngress) : ctx.settings.maxActiveIngress,
+    maxActiveScans: ctx.settings.maxActiveScans,
   };
   if (!prepared.graph.edges.some((edge) => edge.partition !== undefined)) {
     // Non-hash plans only: each task output is held in memory until the root runs.

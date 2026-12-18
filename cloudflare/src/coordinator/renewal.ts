@@ -1,6 +1,6 @@
 /** Lease renewal for a running attempt, and the stall watchdog that rides on it. */
 import { createLimiter } from "../../../src/runtime/concurrency.ts";
-import { ALARM_MS, errorMessage, type GraphJobContext, jobKey, LEASE_MS, readJobRecord, RENEW_MS, STALL_MS } from "./record.ts";
+import { ALARM_MS, errorMessage, type GraphJobContext, jobKey, LEASE_MS, readJobRecord, RENEW_MS } from "./record.ts";
 
 /** Progress records read at once; an attempt has one per task. */
 const PROGRESS_READS = 16;
@@ -53,8 +53,7 @@ export function startRenewal(ctx: GraphJobContext, jobId: string, attempt: numbe
     resolveStall = resolve;
   });
   let progressAt = Date.now();
-  const configured = Number(ctx.env.WCOL_STALL_MS);
-  const stallMs = Number.isFinite(configured) && configured >= 1_000 ? configured : STALL_MS;
+  const { stallMs } = ctx.settings;
   const timer = setInterval(() => {
     if (stopped) return;
     const renewed = ctx.transaction(async (txn) => {

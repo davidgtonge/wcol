@@ -15,7 +15,6 @@ import { r2Bucket, type GraphJobSource } from "../node/node.ts";
 import type { R2OutputBucket } from "../r2.ts";
 import type { JobRequest } from "./job-request.ts";
 import {
-  byteCap,
   descriptorKey,
   type GraphJobContext,
   type GraphJobEnv,
@@ -24,6 +23,7 @@ import {
   type PinnedSource,
   toTaskSource,
 } from "./record.ts";
+import type { JobSettings } from "./settings.ts";
 
 /**
  * Pin each source's etag and size, and keep the immutable graph in R2.
@@ -110,7 +110,7 @@ export async function pinSources(env: GraphJobEnv, locations: readonly JobSource
 }
 
 /** Plan `request` over its pinned sources. No I/O beyond loading the planner. */
-export async function planPinned(env: GraphJobEnv, request: JobRequest, pinned: readonly PinnedFooter[], fingerprint: string): Promise<Prepared> {
+export async function planPinned(settings: JobSettings, request: JobRequest, pinned: readonly PinnedFooter[], fingerprint: string): Promise<Prepared> {
   const plan = planJob(await loadWasm(), planRequest(request, pinned.map((item) => ({ fileSize: item.size, footer: item.footer }))));
   const graph = plan.graph.kind === "graph" ? plan.graph : null;
   if (graph) assertNoStreamFanOut(graph);
@@ -118,7 +118,7 @@ export async function planPinned(env: GraphJobEnv, request: JobRequest, pinned: 
     fingerprint,
     sources: pinned.map(({ location, etag, size }) => ({ location, etag, size })),
     rowCap: plan.kind === "json" ? plan.rowCap : 0,
-    byteCap: byteCap(env),
+    byteCap: settings.jsonMaxBytes,
     kind: plan.kind,
     bucket: plan.kind === "parquet" ? plan.bucket : undefined,
     prefix: plan.kind === "parquet" ? plan.prefix : undefined,
@@ -133,10 +133,10 @@ export function unpinned(descriptor: JobDescriptor): boolean {
   return descriptor.sources.some((source) => !source.etag);
 }
 
-export function allowUnpinned(plan: JobPlan, env: GraphJobEnv): boolean {
+export function allowUnpinned(plan: JobPlan, settings: JobSettings): boolean {
   if (plan.kind !== "json" || plan.graph.kind !== "graph") return false;
   if (!isFullyColocated(plan.graph)) return false;
-  return Number(env.WCOL_JOB_SYNC_MS ?? 10_000) > 0;
+  return settings.jobSyncMs > 0;
 }
 
 async function putImmutable(bucket: R2OutputBucket, key: string, bytes: Uint8Array, digest: string): Promise<void> {

@@ -99,6 +99,8 @@ export type GraphJobContext = {
   work: import("../../../src/runtime/coordinator/unit-claims.ts").WorkQueues;
   /** Each job's latest attempt, for the console's live view (in memory on the coordinator). */
   live: Map<string, LiveAttempt>;
+  /** The numeric `WCOL_*` settings, parsed from `env` once. */
+  settings: import("./settings.ts").JobSettings;
 };
 
 /** What the console's live view reads of a running or finished attempt. */
@@ -216,11 +218,6 @@ export function pointerKey(prefix: string): string {
 
 export function errorMessage(error: unknown): string {
   return (error instanceof Error ? error.message : String(error)).slice(0, 500);
-}
-
-export function byteCap(env: GraphJobEnv): number {
-  const n = Number(env.WCOL_JSON_MAX_BYTES ?? JSON_MAX_BYTES);
-  return Number.isFinite(n) && n > 0 ? n : JSON_MAX_BYTES;
 }
 
 export function toTaskSource(location: JobSourceLocation): GraphJobSource {

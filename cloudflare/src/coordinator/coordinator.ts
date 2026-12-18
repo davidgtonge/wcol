@@ -5,6 +5,7 @@ import { liveSnapshot } from "./live-status.ts";
 import { graphJobStatus, isGraphJob, recoverGraphJob, submitGraphJob } from "./submit.ts";
 import { boundStorage, type GraphJobEnv, type JobStore, type LiveAttempt } from "./record.ts";
 import { jobLimits, parseJobRequest } from "./job-request.ts";
+import { jobSettings } from "./settings.ts";
 import { attemptKey, nextUnit, type WorkQueues } from "../../../src/runtime/coordinator/unit-claims.ts";
 
 function json(body: unknown, status = 200): Response {
@@ -73,6 +74,7 @@ export class WcolCoordinator extends DurableObject<ShardCoordinatorEnv> {
       list: (prefix: string) => storage.list({ prefix }),
       work: this.work,
       live: this.live,
+      settings: jobSettings(this.env),
     };
   }
 

@@ -298,12 +298,12 @@ async function planReducers(
   fingerprint: string,
 ): Promise<{ prepared: Prepared; reducers: ReducerChoice }> {
   const planFor = (choice: ReducerChoice) =>
-    planPinned(ctx.env, choice.runtime === "container" ? withContainerReducers(request, choice.instance) : request, pinned, fingerprint);
+    planPinned(ctx.settings, choice.runtime === "container" ? withContainerReducers(request, choice.instance) : request, pinned, fingerprint);
   if (request.reducers.runtime !== "auto") {
     const reducers = chooseReducers(request.reducers, 0);
     return { prepared: await planFor(reducers), reducers };
   }
-  const nodePlan = await planPinned(ctx.env, request, pinned, fingerprint);
+  const nodePlan = await planPinned(ctx.settings, request, pinned, fingerprint);
   const plan = nodePlan.plan;
   const groupBytes = plan.kind === "json" || plan.kind === "parquet" ? (plan.groupBytes ?? 0) : 0;
   const reducers = chooseReducers(request.reducers, groupBytes);
@@ -344,7 +344,7 @@ export async function submitGraphJob(ctx: GraphJobContext, request: JobRequest):
     if (existing) return json({ error: `model ${prepared.plan.name} already exists` }, 409);
   }
   const planSpan: StageSpan = { stage: "plan", startMs: planStartMs, endMs: Date.now(), outcome: "ok" };
-  if (unpinned(prepared.descriptor) && !allowUnpinned(prepared.plan, ctx.env)) {
+  if (unpinned(prepared.descriptor) && !allowUnpinned(prepared.plan, ctx.settings)) {
     return json({ error: "source has no etag; a recoverable job needs a pinned object" }, 400);
   }
   const digest = await sha256Hex(prepared.graphWire);
@@ -396,7 +396,7 @@ export async function submitGraphJob(ctx: GraphJobContext, request: JobRequest):
     // Not retryable: another attempt would commit a job that cannot be recovered either.
     if (failed !== undefined) throw new Error(`${FATAL_TASK_MARK} recovery artefacts not written: ${errorMessage(failed)}`);
   };
-  const deadline = prepared.plan.kind === "json" ? Number(ctx.env.WCOL_JOB_SYNC_MS ?? 10_000) : 0;
+  const deadline = prepared.plan.kind === "json" ? ctx.settings.jobSyncMs : 0;
   // A json job that will not answer on this request must leave its body in R2.
   let deliverInline = prepared.plan.kind === "json" && deadline > 0;
 

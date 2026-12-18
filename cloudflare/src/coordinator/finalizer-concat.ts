@@ -8,7 +8,7 @@ import type { ObjectPart } from "../../../src/runtime/coordinator/run-hash-job.t
 import { planConcatProgram, readParquetFooter } from "../../../src/runtime/coordinator/plan-dispatch.ts";
 import { finalizerObjectKeyJobs } from "../../../src/runtime/host/parquet-attempt-key.ts";
 import { R2RangeSource } from "../../../src/runtime/host/ports/r2-read.ts";
-import { FOOTER_READS, loadWasm, objectHead, outputBucket } from "./plan.ts";
+import { FOOTER_READS, objectHead, outputBucket } from "./plan.ts";
 import type { GraphJobContext } from "./record.ts";
 import { graphNodeStub } from "../node/session.ts";
 
@@ -42,7 +42,7 @@ export async function runQueryConcatFinalizer(
     if (!part) throw new Error(`missing durable shard for task ${taskId}`);
     return part;
   });
-  const wasm = await loadWasm();
+  const wasm = await ctx.wasm.load();
   const bucket = outputBucket(ctx.env);
   // Only each shard's footer is read, a few shards at a time: there can be hundreds.
   const limit = createLimiter(FOOTER_READS);

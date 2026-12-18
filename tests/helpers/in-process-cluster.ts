@@ -185,13 +185,16 @@ function taskState(name: string, container?: unknown): DurableObjectState {
   } as unknown as DurableObjectState;
 }
 
+type CoordinatorClass = new (state: DurableObjectState, env: never) => { fetch(request: Request): Promise<Response> };
+
 /** One coordinator per job id, wired to nodes and reducers by their bindings. */
 export function inProcessCluster(
   output: ReturnType<typeof jobBucket>,
-  options: { env?: Record<string, string>; containers?: ReturnType<typeof nativeContainers> } = {},
+  options: { env?: Record<string, string>; containers?: ReturnType<typeof nativeContainers>; Coordinator?: CoordinatorClass } = {},
 ) {
   const env: Record<string, unknown> = { OUTPUT: output, WCOL_JOB_SYNC_MS: "120000", ...options.env };
-  const coordinators = namespace(() => new WcolCoordinator(coordinatorState(), env as never));
+  const Coordinator = options.Coordinator ?? WcolCoordinator;
+  const coordinators = namespace(() => new Coordinator(coordinatorState(), env as never));
   /** Heartbeat calls on a coordinator from node objects and from container-reducer objects. */
   const beats = { node: 0, reducer: 0 };
   const beatingAs = (kind: keyof typeof beats) => ({

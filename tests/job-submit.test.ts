@@ -8,7 +8,7 @@ import { jobLimits, parseJobRequest } from "../cloudflare/src/coordinator/job-re
 import { jobKey, type GraphJobContext, type GraphJobRecord } from "../cloudflare/src/coordinator/record.ts";
 import { jobSettings } from "../cloudflare/src/coordinator/settings.ts";
 import { submitGraphJob } from "../cloudflare/src/coordinator/submit.ts";
-import { installCoordinatorWasm } from "../cloudflare/src/wasm.ts";
+import { createCoordinatorWasm, installCoordinatorWasm, objectWasm } from "../cloudflare/src/wasm.ts";
 import { loadCoordinatorWasm } from "../src/runtime/host/wasm.ts";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -94,6 +94,7 @@ function supersededContext(): GraphJobContext {
     work: new Map(),
     live: new Map(),
     liveness: new Map(),
+    wasm: objectWasm(createCoordinatorWasm),
     settings: jobSettings({}),
   } as unknown as GraphJobContext;
 }

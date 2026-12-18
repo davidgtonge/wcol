@@ -31,9 +31,23 @@ export function createNodeWasm(): Promise<WcolStreamWasm> {
   return nodeLoader();
 }
 
-export function loadCoordinatorWasm(): Promise<WcolStreamWasm> {
+/** A new coordinator Wasm instance; as with `createNodeWasm`, each object holds its own (`ObjectWasm`). */
+export function createCoordinatorWasm(): Promise<WcolStreamWasm> {
   if (!coordinatorLoader) throw new Error("coordinator wasm is not installed in this worker");
   return coordinatorLoader();
+}
+
+/** One object's Wasm instance: made on first use, used by that object only, dropped by `reset`. */
+export type ObjectWasm = { load(): Promise<WcolStreamWasm>; reset(): void };
+
+export function objectWasm(create: () => Promise<WcolStreamWasm>): ObjectWasm {
+  let instance: Promise<WcolStreamWasm> | null = null;
+  return {
+    load: () => (instance ??= create()),
+    reset: () => {
+      instance = null;
+    },
+  };
 }
 
 /** Instantiate one bundled module and check the exports that role is allowed to have. */

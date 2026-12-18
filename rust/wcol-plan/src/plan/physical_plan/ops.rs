@@ -6,7 +6,6 @@ pub(super) fn build_ops(
     plan: &WcolLogicalPlan,
     units: &[Unit],
     nodes: &[NodeId],
-    fetches: &[FetchRequest],
     config: &PhysicalPlannerConfig,
     estimated_groups: u64,
     metadata: &ParquetMetadataCatalog,
@@ -38,21 +37,6 @@ pub(super) fn build_ops(
     let mut operators = Vec::new();
     let mut producers = Vec::new();
     for node in nodes {
-        let fetch_ids: Vec<u32> = fetches
-            .iter()
-            .filter(|fetch| fetch.node == *node)
-            .map(|fetch| fetch.id)
-            .collect();
-        let fetch_op = if fetch_ids.is_empty() {
-            None
-        } else {
-            Some(push(
-                &mut operators,
-                Some(*node),
-                OpKind::R2Fetch { fetch_ids },
-                Vec::new(),
-            ))
-        };
         let groups = decode_groups(units, *node);
         if groups.is_empty() {
             continue;
@@ -60,7 +44,6 @@ pub(super) fn build_ops(
         let output = lower_fragment(
             &mut operators,
             *node,
-            fetch_op,
             groups,
             plan,
             row_topk.as_ref(),
@@ -75,7 +58,6 @@ pub(super) fn build_ops(
         let output = lower_fragment(
             &mut operators,
             nodes[0],
-            None,
             Vec::new(),
             plan,
             row_topk.as_ref(),
@@ -240,14 +222,12 @@ pub(super) fn export_placement(
 pub(super) fn lower_fragment(
     operators: &mut Vec<Operator>,
     node: NodeId,
-    fetch_op: Option<u32>,
     groups: Vec<DecodeGroup>,
     plan: &WcolLogicalPlan,
     row_topk: Option<&(Vec<SortKey>, u64)>,
     project_on_node: bool,
 ) -> Result<u32, PlanError> {
-    let inputs = fetch_op.into_iter().collect();
-    let mut current = push(operators, Some(node), OpKind::Decode { groups }, inputs);
+    let mut current = push(operators, Some(node), OpKind::Decode { groups }, Vec::new());
     if !plan.filter.is_empty() {
         let predicates = plan.filter.clone();
         current = push(

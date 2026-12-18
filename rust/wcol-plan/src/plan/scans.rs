@@ -11,7 +11,6 @@ use wcol_exec::tasks::scan::program::{
 
 use crate::plan::logical::Limit;
 use crate::plan::physical_plan::{ChunkMeta, HashKeys, Scan, Shape};
-use crate::plan::refusal::Refusal;
 use wcol_aggregate::combine::Route;
 use wcol_exec::program::compute::Computed;
 use wcol_exec::program::types::{AggExpr, ClaimUnit, NodeId, SortKey, SortTarget};
@@ -289,7 +288,7 @@ pub fn scan_output(
     source: &ScanSource,
     computed: &[Computed],
     table_bytes: u64,
-) -> Result<ScanOutput, Refusal> {
+) -> ScanOutput {
     let rows = |project: &Option<Vec<u32>>, top_k, send| {
         ScanOutput::Rows(Rows {
             columns: project
@@ -299,8 +298,7 @@ pub fn scan_output(
             send,
         })
     };
-    Ok(match shape {
-        Shape::Footer { .. } => return Err(Refusal::ScanShape("a footer answer has no scans")),
+    match shape {
         Shape::Parts {
             project,
             row_group_rows,
@@ -339,7 +337,7 @@ pub fn scan_output(
             let parts = scan_computations(group_by, &merge.aggregate.aggregates);
             combines(parts, *partitions, route(*keys), table_bytes)
         }
-    })
+    }
 }
 
 /// The first `skip + fetch` rows by `sort` that a row query keeps, when it keeps a sorted prefix

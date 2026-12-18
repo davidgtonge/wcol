@@ -7,7 +7,7 @@ use wcol_parquet::{open_plan, plan_footer, Plan};
 use wcol_plan::plan::execution_graph::{ExecutionPlan, RootOutputKind, WHOLE_STREAM};
 use wcol_plan::plan::job::{JobRequest, NamedObject, ObjectLocation};
 use wcol_plan::plan::job_plan::{plan_job, JobPlan};
-use wcol_plan::plan::{PhysicalPlannerConfig, Shape, TaskProgram};
+use wcol_plan::plan::{PhysicalPlannerConfig, ScanPlan, Shape, TaskProgram, WcolPhysicalPlan};
 
 fn duckdb_footer() -> Plan {
     let path =
@@ -97,7 +97,13 @@ fn ordered_parquet_scan_plans_range_exchange() {
     let (_, plan) =
         wcol_plan::plan::plan_query_graph(sql, "t.parquet", &footer, 4, 1024, &config).unwrap();
     assert!(
-        matches!(plan.shape, Shape::RangeSort { .. }),
+        matches!(
+            plan,
+            WcolPhysicalPlan::Scans(ScanPlan {
+                shape: Shape::RangeSort { .. },
+                ..
+            })
+        ),
         "multi-node ordered parquet should plan range exchange"
     );
 }

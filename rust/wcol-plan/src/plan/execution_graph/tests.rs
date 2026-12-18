@@ -12,9 +12,17 @@ use wcol_exec::tasks::reduce::program::{HashReducerProgram, SpillTarget};
 use wcol_exec::tasks::scan::program::ScanOutput;
 use wcol_parquet::{open_plan, Plan};
 
+/// The shape of `plan`, which scans.
+fn shape(plan: &WcolPhysicalPlan) -> &Shape {
+    match plan {
+        WcolPhysicalPlan::Scans(plan) => &plan.shape,
+        WcolPhysicalPlan::Footer { values } => panic!("a footer answer: {values:?}"),
+    }
+}
+
 /// The final aggregate of `plan`, which has one.
 fn merge(plan: &WcolPhysicalPlan) -> &Merge {
-    match &plan.shape {
+    match shape(plan) {
         Shape::Gather(merge) | Shape::Hash { merge, .. } => merge,
         other => panic!("{other:?}"),
     }
@@ -191,8 +199,8 @@ fn ordered_parquet_range_graph_has_one_writer_per_partition() {
         &config,
     )
     .unwrap();
-    let Shape::RangeSort { splits, .. } = &plan.shape else {
-        panic!("{:?}", plan.shape);
+    let Shape::RangeSort { splits, .. } = shape(&plan) else {
+        panic!("{plan:?}");
     };
     let partitions = splits.len() + 1;
     let ExecutionPlan::Graph {
@@ -785,7 +793,7 @@ fn a_parquet_export_writes_shards_only_of_groups_having_kept() {
 
 /// The count a hash graph's reducers rank its groups by, and how they order its ties.
 fn rank(plan: &WcolPhysicalPlan) -> Option<(u32, Vec<u32>)> {
-    match &plan.shape {
+    match shape(plan) {
         Shape::Hash { keys, merge, .. } => builders::rank_count_aggregate(*keys, merge),
         other => panic!("{other:?}"),
     }

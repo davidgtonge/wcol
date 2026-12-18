@@ -81,12 +81,34 @@ pub use shape::{HashKeys, Merge, Shape, Sink};
 use units::*;
 use wcol_exec::program::compute::Computed;
 
-/// A placed plan: what each scan node reads and keeps, and the [`Shape`] that runs after
-/// the scans.
+/// A placed plan: the footer's answer, or scans and the [`Shape`] that runs after them.
+// One per job, built once and moved a few times: boxing the scans would save nothing and
+// put a box in every pattern that looks inside them.
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq)]
-pub struct WcolPhysicalPlan {
+pub enum WcolPhysicalPlan {
+    /// The footer answers alone: each aggregate's value, in order. No scan runs.
+    Footer {
+        values: Vec<i64>,
+    },
+    Scans(ScanPlan),
+}
+
+impl WcolPhysicalPlan {
+    /// [`ScanPlan::estimated_group_bytes`]; a footer answer holds no groups.
+    pub fn estimated_group_bytes(&self) -> u64 {
+        match self {
+            Self::Footer { .. } => 0,
+            Self::Scans(plan) => plan.estimated_group_bytes,
+        }
+    }
+}
+
+/// What each scan node reads and keeps, and the [`Shape`] that runs after the scans.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ScanPlan {
     pub shape: Shape,
-    /// Each scan node's reads. A footer answer has no scans.
+    /// Each scan node's reads.
     pub scans: BTreeMap<NodeId, Scan>,
     /// The columns every scan reads, ascending.
     pub columns: Vec<u32>,
@@ -147,14 +169,7 @@ pub fn lower_to_physical(
 
     check(logical)?;
     if let Some(values) = metadata_answer(logical, metadata)? {
-        return Ok(WcolPhysicalPlan {
-            shape: Shape::Footer { values },
-            scans: BTreeMap::new(),
-            columns: Vec::new(),
-            filter: Vec::new(),
-            computed: Vec::new(),
-            estimated_group_bytes: 0,
-        });
+        return Ok(WcolPhysicalPlan::Footer { values });
     }
 
     let mut units = resolve(logical, metadata)?;
@@ -197,7 +212,7 @@ pub fn lower_to_physical(
         config,
         metadata,
     )?;
-    Ok(WcolPhysicalPlan {
+    Ok(WcolPhysicalPlan::Scans(ScanPlan {
         shape,
         scans: scans_by_node(logical, &units, nodes, config)?,
         columns: logical.columns.clone(),
@@ -206,5 +221,5 @@ pub fn lower_to_physical(
         estimated_group_bytes: logical.aggregate().map_or(0, |agg| {
             estimated_groups.saturating_mul(group_state_bytes(&agg.aggregates))
         }),
-    })
+    }))
 }

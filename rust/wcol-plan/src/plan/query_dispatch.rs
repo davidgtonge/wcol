@@ -10,7 +10,7 @@ use crate::plan::execution_graph::{
 use crate::plan::logical::WcolLogicalPlan;
 use crate::plan::physical_plan::{
     lower_to_physical, row_id_column, ChunkMeta, Merge, ParquetMetadataCatalog,
-    PhysicalPlannerConfig, Shape, Sink, WcolPhysicalPlan,
+    PhysicalPlannerConfig, ScanPlan, Shape, Sink, WcolPhysicalPlan,
 };
 use crate::plan::refusal::Refusal;
 use crate::plan::result::{export_steps, finalize_steps, result_columns, row_frames, row_steps};
@@ -171,7 +171,7 @@ pub fn plan_query_job(
     let table = Table::new(&logical.table, objects)?;
     let (logical, output) = derive_keys(logical, output, &table.metadata);
     let plan = lower(&logical, &table, node_count, config)?;
-    let columns = result_columns(&plan.shape, &output)?;
+    let columns = result_columns(&plan, &output)?;
     let exec = plan_graph(&plan, &table, batch_rows, config, &columns)?;
     Ok((exec, plan, columns))
 }
@@ -185,6 +185,19 @@ pub(crate) fn lower(
 ) -> Result<WcolPhysicalPlan, String> {
     let nodes: Vec<NodeId> = (0..node_count).map(NodeId).collect();
     lower_to_physical(logical, &table.metadata, &nodes, config).map_err(|err| err.to_string())
+}
+
+/// `logical`, a row query, placed as [`lower`] places it: the footer answers no row query.
+pub(crate) fn lower_rows(
+    logical: &WcolLogicalPlan,
+    table: &Table<'_>,
+    node_count: u32,
+    config: &PhysicalPlannerConfig,
+) -> Result<ScanPlan, String> {
+    match lower(logical, table, node_count, config)? {
+        WcolPhysicalPlan::Scans(plan) => Ok(plan),
+        WcolPhysicalPlan::Footer { .. } => Err("a row query has no footer answer".to_string()),
+    }
 }
 
 /// `sql` planned against `footer`'s columns: what it asks of its table, and its result columns.
@@ -248,8 +261,8 @@ fn size_groups(
     size_scan(&footer, reads, batch_rows as usize, held, limit)
 }
 
-/// Whether the scanner scans `logical` in one pass with room for each page and dictionary
-/// bound: whether one node scanning every row group it reads gets the footer's bounds within
+/// Whether the scanner scans `logical`, a row query, in one pass with room for each page and
+/// dictionary bound: whether one node scanning every row group it reads gets the footer's bounds within
 /// the limit. A plan over more nodes needs no more on any node, and the node holding the row
 /// group that needs the most needs as much. `false` too when the scanner cannot scan it, which
 /// planning the scan reports.
@@ -259,7 +272,7 @@ pub(crate) fn scans_whole(
     batch_rows: u32,
     config: &PhysicalPlannerConfig,
 ) -> Result<bool, String> {
-    let plan = lower(logical, table, 1, config)?;
+    let plan = lower_rows(logical, table, 1, config)?;
     let reads = scan_reads(config)?;
     // One pass returns rows, and a rows scan copies its dictionaries.
     let held = Dictionaries::Copied;
@@ -280,7 +293,7 @@ pub(crate) const COMBINER_BYTES: u64 = 4 * 1024 * 1024;
 /// A job it cannot run fails here, before its graph is built. The source is sized here: its
 /// output says how it holds its dictionaries, and the output reads the source's columns.
 fn scan_program(
-    plan: &WcolPhysicalPlan,
+    plan: &ScanPlan,
     node: NodeId,
     mut source: ScanSource,
     computed: &[Computed],
@@ -288,8 +301,7 @@ fn scan_program(
     batch_rows: u32,
     reads: Reads,
 ) -> Result<ScanProgram, String> {
-    let output = scan_output(&plan.shape, &source, computed, COMBINER_BYTES)
-        .map_err(|refusal| refusal.to_string())?;
+    let output = scan_output(&plan.shape, &source, computed, COMBINER_BYTES);
     source.scan = size_groups(
         &source.groups,
         row_id_of(computed),
@@ -313,12 +325,29 @@ fn scan_program(
     Ok(program)
 }
 
-/// The graph that runs `plan` over `table`: the footer's answer, or its scans and what the
-/// plan's shape runs after them: nothing for an unordered export, range workers for a sorted
-/// one, reducers and a finaliser for an aggregate, a root for a row query. `columns` are its
-/// result columns, which an aggregate export writes.
-pub(crate) fn plan_graph(
+/// The graph that runs `plan` over `table`: the footer's answer, or its [`scan_graph`].
+/// `columns` are its result columns, which an aggregate export writes.
+fn plan_graph(
     plan: &WcolPhysicalPlan,
+    table: &Table<'_>,
+    batch_rows: u32,
+    config: &PhysicalPlannerConfig,
+    columns: &[ResultColumn],
+) -> Result<ExecutionPlan, String> {
+    match plan {
+        WcolPhysicalPlan::Footer { values } => {
+            Ok(ExecutionPlan::Footer(row_frames(footer_row(values)?)?))
+        }
+        WcolPhysicalPlan::Scans(plan) => scan_graph(plan, table, batch_rows, config, columns),
+    }
+}
+
+/// The graph that runs `plan`'s scans over `table`, then what its shape runs after them:
+/// nothing for an unordered export, range workers for a sorted one, reducers and a finaliser
+/// for an aggregate, a root for a row query. `columns` are its result columns, which an
+/// aggregate export writes.
+pub(crate) fn scan_graph(
+    plan: &ScanPlan,
     table: &Table<'_>,
     batch_rows: u32,
     config: &PhysicalPlannerConfig,
@@ -326,7 +355,6 @@ pub(crate) fn plan_graph(
 ) -> Result<ExecutionPlan, String> {
     let scans = || node_programs(plan, table, batch_rows, config);
     match &plan.shape {
-        Shape::Footer { values } => Ok(ExecutionPlan::Footer(row_frames(footer_row(values)?)?)),
         Shape::Parts { .. } => build_parquet_parts(scans()?),
         // Each range worker sorts the rows its range holds, projects them, then writes them.
         Shape::RangeSort {
@@ -393,7 +421,7 @@ fn merge_steps(
 
 /// The scan program of each node of `plan` over `table`, sized for the scanner.
 pub(crate) fn node_programs(
-    plan: &WcolPhysicalPlan,
+    plan: &ScanPlan,
     table: &Table<'_>,
     batch_rows: u32,
     config: &PhysicalPlannerConfig,

@@ -16,13 +16,15 @@ fn sort_and_limit_run_after_the_final_aggregate() {
         limit,
         ..example()
     };
-    let plan = lower_to_physical(
-        &logical,
-        &catalog(nearby_groups()),
-        &nodes(2),
-        &PhysicalPlannerConfig::default(),
-    )
-    .unwrap();
+    let plan = placed(
+        lower_to_physical(
+            &logical,
+            &catalog(nearby_groups()),
+            &nodes(2),
+            &PhysicalPlannerConfig::default(),
+        )
+        .unwrap(),
+    );
     let Shape::Gather(merge) = &plan.shape else {
         panic!("{plan:?}");
     };
@@ -49,13 +51,15 @@ fn a_sorted_limited_row_scan_runs_on_every_node_then_one_root() {
             .map(|row_group| chunk(0, row_group, u64::from(row_group) * 8_000, 100))
             .collect(),
     );
-    let plan = lower_to_physical(
-        &logical,
-        &meta,
-        &nodes(2),
-        &PhysicalPlannerConfig::default(),
-    )
-    .unwrap();
+    let plan = placed(
+        lower_to_physical(
+            &logical,
+            &meta,
+            &nodes(2),
+            &PhysicalPlannerConfig::default(),
+        )
+        .unwrap(),
+    );
     assert_eq!(
         plan.shape,
         Shape::Rows {

@@ -76,7 +76,6 @@ pub fn default_layout_for_parquet_job(
         Shape::Gather(merge) | Shape::Hash { merge, .. } => {
             !merge.sort.is_empty() || merge.limit.is_some()
         }
-        Shape::Footer { .. } => false,
     };
     if ordered || estimated_output_bytes <= target_file_bytes.max(1) {
         // A sorted or limited result is one writer's: one file.

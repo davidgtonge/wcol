@@ -17,7 +17,7 @@ use crate::plan::execution_graph::{build_row_graph, row_root_program, ExecutionP
 use crate::plan::logical::{Body, Limit, WcolLogicalPlan};
 use crate::plan::physical_plan::PhysicalPlannerConfig;
 use crate::plan::query_dispatch::{
-    lower, node_programs, plan_graph, plan_sql, same_schema, scans_whole, NodeProgram, Table,
+    lower_rows, node_programs, plan_sql, same_schema, scan_graph, scans_whole, NodeProgram, Table,
 };
 use crate::plan::result::{export_columns_of, i64_column_values, row_result_columns};
 use crate::plan::sql_parser::OutputItem;
@@ -245,23 +245,16 @@ pub fn plan_late_pick(
     objects: &[(&str, &Plan)],
     batch_rows: u32,
     config: &PhysicalPlannerConfig,
-) -> Result<
-    Option<(
-        ExecutionPlan,
-        crate::plan::WcolPhysicalPlan,
-        Vec<ResultColumn>,
-    )>,
-    String,
-> {
+) -> Result<Option<(ExecutionPlan, crate::plan::ScanPlan, Vec<ResultColumn>)>, String> {
     let Some((query, _, table)) = late_query(sql, objects, batch_rows, config)? else {
         return Ok(None);
     };
-    let plan = lower(&query.pick(), &table, config.max_nodes, config)?;
+    let plan = lower_rows(&query.pick(), &table, config.max_nodes, config)?;
     let columns = vec![ResultColumn {
         name: "__row_id".to_string(),
         column: query.row_id,
     }];
-    let exec = plan_graph(&plan, &table, batch_rows, config, &columns)?;
+    let exec = scan_graph(&plan, &table, batch_rows, config, &columns)?;
     Ok(Some((exec, plan, columns)))
 }
 
@@ -372,7 +365,7 @@ fn read_back_scans(
     let mut nodes: Vec<NodeProgram> = Vec::new();
     for (index, group) in groups.into_iter().enumerate() {
         let logical = query.read_back(&group, ids);
-        let plan = lower(&logical, &table, holders, &group_config)?;
+        let plan = lower_rows(&logical, &table, holders, &group_config)?;
         let programs = node_programs(&plan, &table, read_back_rows, &group_config)?;
         // Every group plans nodes from 0: shift them so each scan has its own slot. Its scans
         // balance among themselves only: another group's units are not in their catalog.

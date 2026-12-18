@@ -2,13 +2,15 @@ use super::*;
 
 #[test]
 fn aggregate_parquet_sink_follows_final_reduction() {
-    let plan = lower_to_physical(
-        &example(),
-        &catalog(nearby_groups()),
-        &nodes(2),
-        &export_config(false),
-    )
-    .unwrap();
+    let plan = placed(
+        lower_to_physical(
+            &example(),
+            &catalog(nearby_groups()),
+            &nodes(2),
+            &export_config(false),
+        )
+        .unwrap(),
+    );
     let (Shape::Gather(merge) | Shape::Hash { merge, .. }) = &plan.shape else {
         panic!("{plan:?}");
     };
@@ -37,13 +39,15 @@ fn partition_by_sinks_on_each_scan_node() {
         filter: vec![compare(0, CmpOp::Gt, 1)],
         ..scan(vec![0])
     };
-    let plan = lower_to_physical(
-        &logical,
-        &catalog(vec![chunk(0, 0, 0, 64), chunk(0, 1, 10_000, 64)]),
-        &nodes(2),
-        &export_config(true),
-    )
-    .unwrap();
+    let plan = placed(
+        lower_to_physical(
+            &logical,
+            &catalog(vec![chunk(0, 0, 0, 64), chunk(0, 1, 10_000, 64)]),
+            &nodes(2),
+            &export_config(true),
+        )
+        .unwrap(),
+    );
     assert!(!plan.scans.is_empty());
     assert_eq!(
         plan.shape,

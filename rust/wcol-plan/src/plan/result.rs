@@ -7,7 +7,7 @@
 //! or merges anything.
 
 use crate::plan::logical::Limit;
-use crate::plan::physical_plan::{Merge, Shape, Sink};
+use crate::plan::physical_plan::{Merge, Shape, Sink, WcolPhysicalPlan};
 use crate::plan::sql_parser::{OutputItem, OutputSource};
 use wcol_data::catalog::CatalogColumn;
 use wcol_data::{OwnedWcolBatch, RowBatchWcsEgress, RowBatchWcsIngress, WcolColumn};
@@ -16,15 +16,22 @@ use wcol_exec::program::types::{SortKey, SortTarget};
 use wcol_exec::tasks::finalise::coordinator::{CoordinatorStep, ExportColumn};
 use wcol_exec::tasks::finalise::json::ResultColumn;
 
-/// Result columns for a plan of `shape` under the frontend's `SELECT` list `output`. An
-/// aggregate's row holds its keys, then its aggregates; a footer answer's, its aggregates.
-pub fn result_columns(shape: &Shape, output: &[OutputItem]) -> Result<Vec<ResultColumn>, String> {
-    let keys = match shape {
-        Shape::Footer { .. } => 0,
-        Shape::Gather(merge) | Shape::Hash { merge, .. } => merge.aggregate.group_by.len() as u32,
-        Shape::Parts { .. } | Shape::Rows { .. } | Shape::RangeSort { .. } => {
-            return row_result_columns(output)
-        }
+/// Result columns for `plan` under the frontend's `SELECT` list `output`. An aggregate's row
+/// holds its keys, then its aggregates; a footer answer's, its aggregates.
+pub fn result_columns(
+    plan: &WcolPhysicalPlan,
+    output: &[OutputItem],
+) -> Result<Vec<ResultColumn>, String> {
+    let keys = match plan {
+        WcolPhysicalPlan::Footer { .. } => 0,
+        WcolPhysicalPlan::Scans(plan) => match &plan.shape {
+            Shape::Gather(merge) | Shape::Hash { merge, .. } => {
+                merge.aggregate.group_by.len() as u32
+            }
+            Shape::Parts { .. } | Shape::Rows { .. } | Shape::RangeSort { .. } => {
+                return row_result_columns(output)
+            }
+        },
     };
     output
         .iter()

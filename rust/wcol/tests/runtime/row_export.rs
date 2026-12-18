@@ -10,7 +10,7 @@ use std::io::Write;
 use temp::TempPath;
 use wcol_data::OwnedWcolBatch;
 use wcol_parquet::{open_plan, ParquetEncode, ParquetEncodeConfig, ParquetSinkColumn};
-use wcol_plan::plan::{plan_query_graph, PhysicalPlannerConfig, Shape};
+use wcol_plan::plan::{plan_query_graph, PhysicalPlannerConfig, ScanPlan, Shape, WcolPhysicalPlan};
 
 fn encode_file(enc: &mut ParquetEncode, batches: Vec<OwnedWcolBatch>) -> Result<Vec<u8>, String> {
     let mut file = Vec::new();
@@ -70,8 +70,12 @@ fn ordered_export_on_two_nodes_range_partitions_our_own_file() {
         &config,
     )
     .unwrap();
-    let Shape::RangeSort { splits, .. } = &physical.shape else {
-        panic!("no range exchange planned: {:?}", physical.shape);
+    let WcolPhysicalPlan::Scans(ScanPlan {
+        shape: Shape::RangeSort { splits, .. },
+        ..
+    }) = &physical
+    else {
+        panic!("no range exchange planned: {physical:?}");
     };
     assert!(!splits.is_empty());
 }

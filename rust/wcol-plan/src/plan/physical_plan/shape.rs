@@ -8,8 +8,6 @@ use wcol_exec::program::types::{check_aggregates, GroupValue};
 /// matching on it, so no plan has a shape that no graph runs.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Shape {
-    /// The footer answers alone: each aggregate's value, in order. No scan runs.
-    Footer { values: Vec<i64> },
     /// An export with no aggregate, order or limit: each scan writes its own Parquet part of the
     /// rows it keeps, projected to `project`. Each part's files split by `partition_columns`
     /// (output ordinals); the host keeps one object open per distinct value of them.

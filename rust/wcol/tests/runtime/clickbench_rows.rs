@@ -22,8 +22,8 @@ use wcol_exec::tasks::finalise::{encode_finalise_program, FinaliseInput, Finalis
 use wcol_exec::tasks::scan::program::ScanOutput;
 use wcol_parquet::{open_plan, ParquetEncode, ParquetEncodeConfig, ParquetSinkColumn};
 use wcol_plan::plan::{
-    plan_query_graph, CrossSlot, ExecutionPlan, PhysicalPlannerConfig, Shape, Sink, TaskProgram,
-    WcolPhysicalPlan,
+    plan_query_graph, CrossSlot, ExecutionPlan, PhysicalPlannerConfig, ScanPlan, Shape, Sink,
+    TaskProgram, WcolPhysicalPlan,
 };
 
 const BATCH_ROWS: u32 = 8_192;
@@ -170,11 +170,14 @@ fn execute(path: &Path, sql: &str, nodes: u32, order: Order) -> Ran {
     .unwrap();
     assert!(
         matches!(
-            plan.shape,
-            Shape::Rows {
-                sink: Sink::Rows,
+            &plan,
+            WcolPhysicalPlan::Scans(ScanPlan {
+                shape: Shape::Rows {
+                    sink: Sink::Rows,
+                    ..
+                },
                 ..
-            }
+            })
         ),
         "{sql} did not plan as a row query"
     );
@@ -204,14 +207,18 @@ fn assert_sort_key_survives_until_project(
         .position(|leaf| leaf.name == key)
         .unwrap() as u32;
     let by_key = |keys: &[SortKey]| keys.iter().any(|k| k.target == SortTarget::Column(key_id));
-    let Shape::Rows {
-        sort,
-        limit: Some(_),
-        project: Some(project),
+    let WcolPhysicalPlan::Scans(ScanPlan {
+        shape:
+            Shape::Rows {
+                sort,
+                limit: Some(_),
+                project: Some(project),
+                ..
+            },
         ..
-    } = &plan.shape
+    }) = plan
     else {
-        panic!("not a projected row top-k: {:?}", plan.shape);
+        panic!("not a projected row top-k: {plan:?}");
     };
     assert!(by_key(sort), "root sort lost {key}");
     assert!(

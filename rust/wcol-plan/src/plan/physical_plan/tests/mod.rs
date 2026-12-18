@@ -176,7 +176,7 @@ pub(super) fn split_catalog(parts: u32, groups: u32) -> ParquetMetadataCatalog {
 }
 
 /// The object each scan node reads.
-pub(super) fn objects_per_node(plan: &WcolPhysicalPlan) -> BTreeMap<NodeId, &str> {
+pub(super) fn objects_per_node(plan: &ScanPlan) -> BTreeMap<NodeId, &str> {
     plan.scans
         .iter()
         .filter_map(|(node, scan)| Some((*node, scan.object_id.as_deref()?)))
@@ -184,7 +184,7 @@ pub(super) fn objects_per_node(plan: &WcolPhysicalPlan) -> BTreeMap<NodeId, &str
 }
 
 /// Every fetch of `plan`'s scans, in node order.
-pub(super) fn fetches(plan: &WcolPhysicalPlan) -> Vec<&Fetch> {
+pub(super) fn fetches(plan: &ScanPlan) -> Vec<&Fetch> {
     plan.scans.values().flat_map(|scan| &scan.fetches).collect()
 }
 
@@ -198,7 +198,7 @@ pub(super) fn scan_bytes(scan: &Scan) -> u64 {
 }
 
 /// The bytes of the chunks `plan`'s scans read.
-pub(super) fn read_bytes(plan: &WcolPhysicalPlan) -> u64 {
+pub(super) fn read_bytes(plan: &ScanPlan) -> u64 {
     plan.scans.values().map(scan_bytes).sum()
 }
 
@@ -236,15 +236,23 @@ pub(super) fn example_two_columns() -> WcolLogicalPlan {
 }
 
 /// Each scan node's row groups.
-pub(super) fn decode_row_groups(plan: &WcolPhysicalPlan) -> Vec<Vec<u32>> {
+pub(super) fn decode_row_groups(plan: &ScanPlan) -> Vec<Vec<u32>> {
     plan.scans
         .values()
         .map(|scan| scan.groups.iter().map(|group| group.row_group).collect())
         .collect()
 }
 
+/// `plan`'s scans and shape; a footer answer fails the test.
+pub(super) fn placed(plan: WcolPhysicalPlan) -> ScanPlan {
+    match plan {
+        WcolPhysicalPlan::Scans(plan) => plan,
+        WcolPhysicalPlan::Footer { values } => panic!("a footer answer: {values:?}"),
+    }
+}
+
 /// The keys and partitions of `plan`'s hash exchange.
-pub(super) fn hash(plan: &WcolPhysicalPlan) -> Option<(HashKeys, u32)> {
+pub(super) fn hash(plan: &ScanPlan) -> Option<(HashKeys, u32)> {
     match &plan.shape {
         Shape::Hash {
             keys, partitions, ..

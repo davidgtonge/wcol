@@ -2,7 +2,7 @@ use super::*;
 use crate::plan::logical::{Aggregate, Body, Limit, WcolLogicalPlan};
 use crate::plan::physical_plan::{
     lower_to_physical, ChunkMeta, Fetch, Merge, ParquetMetadataCatalog, ParquetObject,
-    PhysicalPlannerConfig, Sink, TableMeta, WcolPhysicalPlan,
+    PhysicalPlannerConfig, ScanPlan, Sink, TableMeta, WcolPhysicalPlan,
 };
 use wcol_exec::program::compute::{ColumnExpr, Computed};
 use wcol_exec::program::types::{AggExpr, AggKind, SortTarget};
@@ -65,7 +65,7 @@ fn agg(kind: AggKind, column: Option<u32>) -> AggExpr {
 }
 
 /// `COUNT(*)` of the rows with column 0 above 3, by column 1, over `nodes`.
-fn grouped_plan(nodes: &[NodeId]) -> WcolPhysicalPlan {
+fn grouped_plan(nodes: &[NodeId]) -> ScanPlan {
     let logical = WcolLogicalPlan {
         table: "hits".into(),
         computed: Vec::new(),
@@ -88,7 +88,12 @@ fn grouped_plan(nodes: &[NodeId]) -> WcolPhysicalPlan {
         }),
     };
     let config = PhysicalPlannerConfig::default();
-    lower_to_physical(&logical, &sample_meta(), nodes, &config).unwrap()
+    let WcolPhysicalPlan::Scans(plan) =
+        lower_to_physical(&logical, &sample_meta(), nodes, &config).unwrap()
+    else {
+        panic!("a footer answer");
+    };
+    plan
 }
 
 fn row_groups(groups: &[IngestGroup]) -> Vec<u32> {
@@ -224,7 +229,7 @@ fn source() -> ScanSource {
     }
 }
 
-fn output(shape: &Shape) -> Result<ScanOutput, Refusal> {
+fn output(shape: &Shape) -> ScanOutput {
     scan_output(shape, &source(), &row_id(), 4096)
 }
 
@@ -267,7 +272,7 @@ fn a_gather_scan_keeps_one_combine() {
     let plan = grouped_plan(&[NodeId(0)]);
     assert_eq!(plan.filter, vec![gt(0, 3)]);
     assert_eq!(
-        output(&plan.shape).unwrap(),
+        output(&plan.shape),
         ScanOutput::Combine(vec![Combine {
             group_by: vec![1],
             aggregates: vec![agg(AggKind::CountStar, None)],
@@ -291,7 +296,7 @@ fn a_hashed_aggregate_splits_its_computations_and_their_table() {
         (HashKeys::GroupsAndValue(0), Route::Key),
         (HashKeys::Groups, Route::Group),
     ] {
-        let output = output(&hashed(keys, vec![1], aggregates.clone())).unwrap();
+        let output = output(&hashed(keys, vec![1], aggregates.clone()));
         let combines = scan_computations(&[1], &aggregates)
             .into_iter()
             .map(|(group_by, aggregates)| Combine {
@@ -310,7 +315,7 @@ fn a_hashed_aggregate_splits_its_computations_and_their_table() {
 #[test]
 fn an_ungrouped_distinct_routes_by_its_value() {
     let aggregates = vec![agg(AggKind::CountDistinct, Some(0))];
-    let Ok(ScanOutput::Combine(combines)) =
+    let ScanOutput::Combine(combines) =
         output(&hashed(HashKeys::GroupsAndValue(0), vec![], aggregates))
     else {
         panic!("an aggregate that does not combine");
@@ -320,7 +325,7 @@ fn an_ungrouped_distinct_routes_by_its_value() {
 
 #[test]
 fn rows_go_where_the_plan_sends_them() {
-    let rows = |shape: Shape| match output(&shape).unwrap() {
+    let rows = |shape: Shape| match output(&shape) {
         ScanOutput::Rows(rows) => rows,
         other => panic!("{other:?}"),
     };
@@ -376,12 +381,6 @@ fn rows_go_where_the_plan_sends_them() {
             splits: split,
         }
     );
-}
-
-#[test]
-fn a_footer_answer_has_no_scan() {
-    let footer = Shape::Footer { values: vec![1] };
-    assert!(matches!(output(&footer), Err(Refusal::ScanShape(_))));
 }
 
 /// A scan of four row groups, units {0}, {1, 2} and {3}, whose rows go to a top-k on `keys`.

@@ -26,8 +26,9 @@ function parseRows(
 }
 
 describe("spill merge correctness", { concurrency: 1 }, () => {
-  it("matches DuckDB when spill forces multi-run R2 merge", { timeout: 300_000 }, async () => {
+  it("matches DuckDB when spill forces multi-run R2 merge", { timeout: 300_000 }, async (t) => {
     const parquet = path.join(os.tmpdir(), `wcol-merge-correct-${process.pid}.parquet`);
+    t.after(() => fs.rmSync(parquet, { force: true }));
     const duck = await (await DuckDBInstance.create(":memory:")).connect();
     await duck.run(
       `COPY (

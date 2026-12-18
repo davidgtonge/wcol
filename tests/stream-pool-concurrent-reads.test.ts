@@ -9,9 +9,10 @@ import { runLocalHashGraph } from "./helpers/run-local-hash-graph.ts";
 import { loadCoordinatorWasm, loadNodeWasm } from "../src/runtime/host/wasm.ts";
 
 describe("stream pool host reads", () => {
-  it("keeps several plan fetches in flight on one scan, bounded by fetch depth", { timeout: 60_000 }, async () => {
+  it("keeps several plan fetches in flight on one scan, bounded by fetch depth", { timeout: 60_000 }, async (t) => {
     // One scan over many row groups: before, each ReadAt was awaited before the next step.
     const parquet = path.join(os.tmpdir(), `wcol-concurrent-reads-${process.pid}.parquet`);
+    t.after(() => fs.rmSync(parquet, { force: true }));
     const duck = await (await DuckDBInstance.create(":memory:")).connect();
     await duck.run(
       // Random values do not compress, so the read column spans many 2 MiB fetches.

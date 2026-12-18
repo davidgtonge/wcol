@@ -1,6 +1,11 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { finalizerInputGuard, isFatalTaskError } from "../src/runtime/coordinator/task-errors.ts";
+import {
+  FINALIZER_INPUT_BYTES_PER_REDUCER,
+  finalizerInputBudget,
+  finalizerInputGuard,
+  isFatalTaskError,
+} from "../src/runtime/coordinator/task-errors.ts";
 
 const chunks = (sizes: number[]) =>
   new ReadableStream<Uint8Array>({
@@ -54,4 +59,12 @@ test("a body that fails names its source", async () => {
     assert.ok(!isFatalTaskError(error), "a lost reducer is retried");
     return true;
   });
+});
+
+test("the budget grows with the reducers, from the 8 MiB it was for any number", () => {
+  const mib = FINALIZER_INPUT_BYTES_PER_REDUCER;
+  assert.equal(mib, 1024 * 1024);
+  assert.equal(finalizerInputBudget(2), 8 * mib);
+  assert.equal(finalizerInputBudget(8), 8 * mib);
+  assert.equal(finalizerInputBudget(128), 128 * mib);
 });

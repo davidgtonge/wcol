@@ -6,7 +6,7 @@
 
 import type { GraphPlan } from "./job-replay.ts";
 import { concatBytes } from "../host/bytes.ts";
-import { FINALIZER_INPUT_BYTES, finalizerInputGuard, isFatalTaskError } from "./task-errors.ts";
+import { finalizerInputBudget, finalizerInputGuard, isFatalTaskError } from "./task-errors.ts";
 import { hashShardedParquetExport, localExportProgram, rangeSortParquetExport } from "./parquet-shard-graph.ts";
 import type { ReadAt } from "./plan-dispatch.ts";
 import { runStreamPool } from "../host/run-stream-pool.ts";
@@ -305,7 +305,7 @@ export async function runHashJob(options: HashJobOptions): Promise<HashJobResult
   const failures = failureLatch();
   const invoked = new Set<number>();
   const finalizerLatch = createPoolInputLatch();
-  const guardFinalizerInput = finalizerInputGuard(FINALIZER_INPUT_BYTES);
+  const guardFinalizerInput = finalizerInputGuard(finalizerInputBudget(reducers.length));
   /** Reducers prepared so far, by task id: the ones an abort reaches through their handle. */
   const preparedHandles = new Map<number, PreparedHashReducer>();
   const activeScans = new Set<Promise<void>>();

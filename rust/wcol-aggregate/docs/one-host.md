@@ -54,7 +54,7 @@ Checked against the code on `reducer-v2` and the fork's worktree (`wcol-phase6`)
   sees partials. Its drain code is private to `GraphHostCore`.
 - **TypeScript's job runner** assumes three tiers: scans, then reducers, then a finaliser on
   the coordinator. It recognises reducers by opcode (`hashReducerOf`: 16 and 18). Root outputs
-  are rows or Parquet; the finaliser's input is capped at 8 MiB.
+  are rows or Parquet; the finaliser's input is capped at 1 MiB a reducer, 8 MiB at least.
 
 ## The host
 

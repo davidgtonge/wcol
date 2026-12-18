@@ -16,14 +16,22 @@ export function isFatalTaskError(error: unknown): boolean {
 }
 
 /**
- * Partial-state bytes the coordinator's finalizer accepts from all reducers together. A JSON
- * answer is capped at 1 MiB, but the finalizer merges everything it receives before it knows
- * the answer's size: `GROUP BY Title` with no LIMIT sent hundreds of MB of groups and ran the
- * coordinator's isolate out of memory, failing every attempt and the jobs after it. Merging
- * expands each group several times over (every key and stat its own allocation), so a 48 MiB
- * budget still ran out of memory; any answer that fits 1 MiB arrives well inside this one.
+ * Partial-state bytes the coordinator's finalizer accepts from each reducer, counted over all of
+ * them together. `GROUP BY Title` with no LIMIT once sent the old engine's finalizer hundreds of
+ * MB of groups, which it expanded in memory until the coordinator's isolate ran out, so the
+ * budget was 8 MiB in all. The finalizer now merges in a table that spills to R2 past its
+ * target, and the budget only stops a job that sends it most of its groups before the
+ * coordinator merges them all. A reducer that cuts its groups to the LIMIT sends far less (Q39's
+ * 1,010 kept groups are 250 KB), so the budget grows with the reducers rather than bounding how
+ * many a plan has; reducers that cannot cut, such as COUNT(DISTINCT)'s pairs, send each group's
+ * partial count (Q9's 128 sent 14 MB on full hits).
  */
-export const FINALIZER_INPUT_BYTES = 8 * 1024 * 1024;
+export const FINALIZER_INPUT_BYTES_PER_REDUCER = 1024 * 1024;
+
+/** The finalizer's input budget for `reducers` reducers: as for 8 at least, the budget before. */
+export function finalizerInputBudget(reducers: number): number {
+  return Math.max(8, reducers) * FINALIZER_INPUT_BYTES_PER_REDUCER;
+}
 
 /**
  * Counts bytes across every stream it wraps. Once the total passes `maxBytes`, each stream

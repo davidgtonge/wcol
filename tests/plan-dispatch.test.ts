@@ -9,7 +9,7 @@ import { claimingReadAt } from "../src/runtime/coordinator/unit-claims.ts";
 import { runStreamPool } from "../src/runtime/host/run-stream-pool.ts";
 import type { WcolStreamWasm } from "../src/runtime/host/wasm-stream.ts";
 import { runLocalGraph } from "./helpers/in-process.ts";
-import { loadCoordinatorWasm, loadNodeWasm } from "../src/runtime/host/wasm-node.ts";
+import { instantiateCoordinatorWasm, instantiateNodeWasm } from "../src/runtime/host/wasm-node.ts";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const hits = path.join(root, "data/hits_subset_500k.parquet");
@@ -92,8 +92,8 @@ function assertNoSqlInProgram(program: Uint8Array): void {
 
 describe("queries run from the physical plan", { skip: !fs.existsSync(hits) && "hits subset missing" }, () => {
   it("node programs carry no SQL and, together, read exactly the planned bytes", async () => {
-    const coordinator = await loadCoordinatorWasm();
-    const node = await loadNodeWasm();
+    const coordinator = await instantiateCoordinatorWasm();
+    const node = await instantiateNodeWasm();
     const reader = fileReader(hits);
     try {
       const footer = await readParquetFooter(reader.read, reader.size);
@@ -117,7 +117,7 @@ describe("queries run from the physical plan", { skip: !fs.existsSync(hits) && "
   });
 
   it("matches across 1, 2 and 4 nodes", async () => {
-    const coordinator = await loadCoordinatorWasm();
+    const coordinator = await instantiateCoordinatorWasm();
     const reader = fileReader(hits);
     try {
       const footer = await readParquetFooter(reader.read, reader.size);

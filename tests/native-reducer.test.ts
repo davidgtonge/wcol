@@ -16,7 +16,7 @@ import { NO_FAILURE, bySlot, rootBytes, runGraph, type GraphRemote, type Prepare
 import { claimingReadAt, localWork } from "../src/runtime/coordinator/unit-claims.ts";
 import { createInProcessRemote } from "../src/runtime/host/in-process.ts";
 import { runScanStreamPool } from "../src/runtime/host/run-scan-stream-pool.ts";
-import { loadCoordinatorWasm, loadNodeWasm, slotWasm } from "../src/runtime/host/wasm-node.ts";
+import { instantiateCoordinatorWasm, instantiateNodeWasm, slotWasm } from "../src/runtime/host/wasm-node.ts";
 import { createMemoryR2SpillBucket } from "./helpers/memory-r2-spill-bucket.ts";
 
 const root = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");
@@ -74,8 +74,8 @@ describe("native hash reducers", { skip: (!fs.existsSync(reducerBin) && "build w
       fs.readSync(fd, out, 0, length, offset);
       return out;
     };
-    const node = await loadNodeWasm();
-    const coordinator = await loadCoordinatorWasm();
+    const node = await instantiateNodeWasm();
+    const coordinator = await instantiateCoordinatorWasm();
     const size = fs.statSync(parquet).size;
     const planned = planJob(coordinator, {
       body: JSON.stringify({

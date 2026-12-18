@@ -10,7 +10,7 @@ import { NO_FAILURE, bySlot, runGraph, type GraphRemote, type PreparedTask } fro
 import { localWork } from "../src/runtime/coordinator/unit-claims.ts";
 import { createInProcessRemote } from "../src/runtime/host/in-process.ts";
 import type { WcolStreamWasm } from "../src/runtime/host/wasm-stream.ts";
-import { instantiateNodeWasm, loadCoordinatorWasm, slotWasm } from "../src/runtime/host/wasm-node.ts";
+import { instantiateNodeWasm, instantiateCoordinatorWasm, slotWasm } from "../src/runtime/host/wasm-node.ts";
 import { runLocalGraph } from "./helpers/in-process.ts";
 
 function graphOf(planned: ReturnType<typeof planJob>): Extract<ExecutionPlan, { kind: "graph" }> {
@@ -56,7 +56,7 @@ describe("hash job failure propagation", () => {
         await fh.close();
       }
     };
-    const coordinator = await loadCoordinatorWasm();
+    const coordinator = await instantiateCoordinatorWasm();
     const size = fs.statSync(parquet).size;
     const footer = await readParquetFooter(readAt, size);
     const planned = planJob(coordinator, {
@@ -109,7 +109,7 @@ describe("hash job failure propagation", () => {
         await fh.close();
       }
     };
-    const coordinator = await loadCoordinatorWasm();
+    const coordinator = await instantiateCoordinatorWasm();
     const size = fs.statSync(parquet).size;
     const footer = await readParquetFooter(readAt, size);
     const planned = planJob(coordinator, {
@@ -190,7 +190,7 @@ describe("hash job failure propagation", () => {
         await fh.close();
       }
     };
-    const coordinator = await loadCoordinatorWasm();
+    const coordinator = await instantiateCoordinatorWasm();
     const size = fs.statSync(parquet).size;
     const footer = await readParquetFooter(readAt, size);
     const planned = planJob(coordinator, {
@@ -237,7 +237,7 @@ describe("hash job failure propagation", () => {
         await fh.close();
       }
     };
-    const coordinator = await loadCoordinatorWasm();
+    const coordinator = await instantiateCoordinatorWasm();
     const size = fs.statSync(parquet).size;
     const footer = await readParquetFooter(readAt, size);
     const planned = planJob(coordinator, {

@@ -9,7 +9,7 @@ import { describe, it } from "node:test";
 import { DuckDBInstance } from "@duckdb/node-api";
 import { planJob, readParquetFooter, resultJson } from "../src/runtime/coordinator/plan-dispatch.ts";
 import { runLocalGraph } from "./helpers/in-process.ts";
-import { loadCoordinatorWasm, loadNodeWasm } from "../src/runtime/host/wasm-node.ts";
+import { instantiateCoordinatorWasm, instantiateNodeWasm } from "../src/runtime/host/wasm-node.ts";
 import { createMemoryR2SpillBucket } from "./helpers/memory-r2-spill-bucket.ts";
 import { createStreamPool } from "../src/runtime/host/stream-pool.ts";
 import { streamFromBytes } from "../src/runtime/host/pool-streams.ts";
@@ -22,7 +22,7 @@ function heapMb(): number {
 
 describe("stream pool local stress", { concurrency: 1 }, () => {
   it("100 attachInput ports with staggered arrival and slow egress", { timeout: 120_000 }, async () => {
-    const wasm = await loadNodeWasm();
+    const wasm = await instantiateNodeWasm();
     const ports = 100;
     const heapBefore = heapMb();
     const pool = createStreamPool({
@@ -85,8 +85,8 @@ describe("stream pool local stress", { concurrency: 1 }, () => {
       }
     };
 
-    const node = await loadNodeWasm();
-    const coordinator = await loadCoordinatorWasm();
+    const node = await instantiateNodeWasm();
+    const coordinator = await instantiateCoordinatorWasm();
     const size = fs.statSync(parquet).size;
     const footer = await readParquetFooter(readAt, size);
     const planned = planJob(coordinator, {

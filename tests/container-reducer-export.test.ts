@@ -18,7 +18,7 @@ import { planJob, readParquetFooter } from "../src/runtime/coordinator/plan-disp
 import { NO_FAILURE, runGraph, sinkObjects, type GraphRemote, type ObjectPart, type PreparedTask, type SinkObject } from "../src/runtime/coordinator/run-graph.ts";
 import { claimingReadAt, localWork } from "../src/runtime/coordinator/unit-claims.ts";
 import { runScanStreamPool } from "../src/runtime/host/run-scan-stream-pool.ts";
-import { instantiateNodeWasm, loadCoordinatorWasm, loadNodeWasm } from "../src/runtime/host/wasm-node.ts";
+import { instantiateCoordinatorWasm, instantiateNodeWasm } from "../src/runtime/host/wasm-node.ts";
 import { createMemoryR2SpillBucket, type MemoryR2SpillBucket } from "./helpers/memory-r2-spill-bucket.ts";
 
 const root = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");
@@ -83,8 +83,8 @@ async function exportWithContainers(sql: string, output: MemoryR2SpillBucket, sp
     return out;
   };
   try {
-    const node = await loadNodeWasm();
-    const coordinator = await loadCoordinatorWasm();
+    const node = await instantiateNodeWasm();
+    const coordinator = await instantiateCoordinatorWasm();
     const size = fs.statSync(parquet).size;
     const planned = planJob(coordinator, {
       body: JSON.stringify({

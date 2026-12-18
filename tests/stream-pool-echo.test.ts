@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
-import { loadNodeWasm } from "../src/runtime/host/wasm-node.ts";
+import { instantiateNodeWasm } from "../src/runtime/host/wasm-node.ts";
 import { createStreamPool, type StreamPool } from "../src/runtime/host/stream-pool.ts";
 import { pumpReadableToWriter } from "../src/runtime/host/pool-streams.ts";
 import { readableFrom } from "./helpers/streams.ts";
@@ -24,7 +24,7 @@ async function shutdownPool(pool: StreamPool): Promise<void> {
 
 describe("stream pool echo", { concurrency: 1 }, () => {
 test("echo pool: 100 streams and stalled output isolation", async () => {
-  const wasm = await loadNodeWasm();
+  const wasm = await instantiateNodeWasm();
   const n = 100;
   const pool = createStreamPool({
     inputs: n,
@@ -51,7 +51,7 @@ test("echo pool: 100 streams and stalled output isolation", async () => {
 });
 
 test("echo pool: write() backpressure until slot frees", async () => {
-  const wasm = await loadNodeWasm();
+  const wasm = await instantiateNodeWasm();
   const pool = createStreamPool({
     inputs: 1,
     inputSize: 64,

@@ -9,13 +9,13 @@ import { describe, it } from "node:test";
 import { DuckDBInstance } from "@duckdb/node-api";
 import { planJob, readParquetFooter, resultJson } from "../src/runtime/coordinator/plan-dispatch.ts";
 import { runLocalGraph } from "./helpers/in-process.ts";
-import { loadCoordinatorWasm, loadNodeWasm } from "../src/runtime/host/wasm-node.ts";
+import { instantiateCoordinatorWasm, instantiateNodeWasm } from "../src/runtime/host/wasm-node.ts";
 import { createMemoryR2SpillBucket } from "./helpers/memory-r2-spill-bucket.ts";
 
 const GROUPS = 50_000;
 
 function parseRows(
-  coordinator: Awaited<ReturnType<typeof loadCoordinatorWasm>>,
+  coordinator: Awaited<ReturnType<typeof instantiateCoordinatorWasm>>,
   planned: Extract<Awaited<ReturnType<typeof planJob>>, { kind: "json" }>,
   bytes: Uint8Array,
 ): (string | null)[][] {
@@ -50,8 +50,8 @@ describe("spill merge correctness", { concurrency: 1 }, () => {
         await fh.close();
       }
     };
-    const node = await loadNodeWasm();
-    const coordinator = await loadCoordinatorWasm();
+    const node = await instantiateNodeWasm();
+    const coordinator = await instantiateCoordinatorWasm();
     const size = fs.statSync(parquet).size;
     const footer = await readParquetFooter(readAt, size);
 

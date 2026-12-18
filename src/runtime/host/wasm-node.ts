@@ -10,46 +10,36 @@ import { instantiateWasm } from "./wasm.ts";
 import type { WcolStreamWasm } from "./wasm-stream.ts";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../..");
-const bytesByFile = new Map<string, Uint8Array>();
+// Only compiled modules are cached, never an instance: an instance's linear memory never
+// shrinks, and it keeps a job's state (the last error, the plan and result outputs) after it.
+const modules = new Map<string, Promise<WebAssembly.Module>>();
 
-function releaseBytes(fileName: "wcol_node.wasm" | "wcol_coordinator.wasm"): Uint8Array {
-  const cached = bytesByFile.get(fileName);
+/** A release build, compiled once: every instance after the first only instantiates. */
+function releaseModule(fileName: "wcol_node.wasm" | "wcol_coordinator.wasm"): Promise<WebAssembly.Module> {
+  const cached = modules.get(fileName);
   if (cached) return cached;
   const override = fileName === "wcol_node.wasm" ? process.env.WCOL_NODE_WASM_FILE : undefined;
   const file = override ?? path.join(ROOT, "rust/target/wasm32-unknown-unknown/release", fileName);
   if (!fs.existsSync(file)) throw new Error(`missing ${override ? `WCOL_NODE_WASM_FILE ${file}` : file}`);
-  const bytes = fs.readFileSync(file);
-  bytesByFile.set(fileName, bytes);
-  return bytes;
+  const compiled = WebAssembly.compile(fs.readFileSync(file));
+  modules.set(fileName, compiled);
+  return compiled;
 }
 
-let nodeWasm: Promise<WcolStreamWasm> | null = null;
-let coordinatorWasm: Promise<WcolStreamWasm> | null = null;
-
-/** One shared node module instance. */
-export function loadNodeWasm(): Promise<WcolStreamWasm> {
-  nodeWasm ??= instantiateWasm(releaseBytes("wcol_node.wasm"));
-  return nodeWasm;
-}
-
-/**
- * A fresh node module instance (one isolate). Spill boundary counters and linear memory are
- * per instance; concurrent reducers must not share one.
- */
+/** A fresh node module instance: a node's tasks, without the planner. */
 export function instantiateNodeWasm(): Promise<WcolStreamWasm> {
-  return instantiateWasm(releaseBytes("wcol_node.wasm"));
+  return releaseModule("wcol_node.wasm").then(instantiateWasm);
 }
 
-/** One shared coordinator module instance: the planner and the stream pool. */
-export function loadCoordinatorWasm(): Promise<WcolStreamWasm> {
-  coordinatorWasm ??= instantiateWasm(releaseBytes("wcol_coordinator.wasm"));
-  return coordinatorWasm;
+/** A fresh coordinator module instance: the planner, and the coordinator slot's tasks. */
+export function instantiateCoordinatorWasm(): Promise<WcolStreamWasm> {
+  return releaseModule("wcol_coordinator.wasm").then(instantiateWasm);
 }
 
 /**
  * A slot's Wasm, as Cloudflare places it: the coordinator module on the coordinator's own slot,
- * a fresh node instance on every other (each its own Durable Object).
+ * the node module on every other (each its own Durable Object).
  */
 export function slotWasm(slot: number): Promise<WcolStreamWasm> {
-  return slot === COORDINATOR_SLOT ? loadCoordinatorWasm() : instantiateNodeWasm();
+  return slot === COORDINATOR_SLOT ? instantiateCoordinatorWasm() : instantiateNodeWasm();
 }

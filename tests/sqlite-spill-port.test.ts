@@ -9,7 +9,7 @@ import { describe, it } from "node:test";
 import { DuckDBInstance } from "@duckdb/node-api";
 import { planJob, readParquetFooter, resultJson } from "../src/runtime/coordinator/plan-dispatch.ts";
 import { runLocalGraph } from "./helpers/in-process.ts";
-import { loadCoordinatorWasm, loadNodeWasm } from "../src/runtime/host/wasm-node.ts";
+import { instantiateCoordinatorWasm, instantiateNodeWasm } from "../src/runtime/host/wasm-node.ts";
 import {
   createMemoryR2SpillBucket,
   type MemoryR2SpillBucket,
@@ -37,8 +37,8 @@ describe("R2 spill byte port", () => {
       }
     };
     const footer = await readParquetFooter(readAt, size);
-    const coordinator = await loadCoordinatorWasm();
-    const node = await loadNodeWasm();
+    const coordinator = await instantiateCoordinatorWasm();
+    const node = await instantiateNodeWasm();
     const sql = `SELECT a, count(*) FROM t GROUP BY a`;
     const planned = planJob(coordinator, {
       body: JSON.stringify({

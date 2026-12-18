@@ -9,7 +9,7 @@ import { describe, it } from "node:test";
 import { planJob, planLateRead, readParquetFooter } from "../src/runtime/coordinator/plan-dispatch.ts";
 import { runJob } from "../src/runtime/coordinator/job-flow.ts";
 import { runLocalGraph } from "./helpers/in-process.ts";
-import { loadCoordinatorWasm } from "../src/runtime/host/wasm-node.ts";
+import { instantiateCoordinatorWasm } from "../src/runtime/host/wasm-node.ts";
 import { expectedSql, oracleFor, rowsMatch } from "../scripts/clickbench-oracle.ts";
 import { asText, localDuckDb } from "../scripts/harness.ts";
 
@@ -39,7 +39,7 @@ async function runSuite(options: {
 }) {
   assert.ok(fs.existsSync(parquet), `missing ${parquet}`);
   const queries = loadQueries();
-  const coordinator = await loadCoordinatorWasm();
+  const coordinator = await instantiateCoordinatorWasm();
   const size = fs.statSync(parquet).size;
   const readAt = async (offset: number, length: number) => {
     const fh = await fs.promises.open(parquet, "r");

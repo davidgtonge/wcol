@@ -6,7 +6,7 @@ import path from "node:path";
 import { DuckDBInstance } from "@duckdb/node-api";
 import { planJob, readParquetFooter } from "../src/runtime/coordinator/plan-dispatch.ts";
 import { runScanStreamPool } from "../src/runtime/host/run-scan-stream-pool.ts";
-import { loadCoordinatorWasm, loadNodeWasm } from "../src/runtime/host/wasm-node.ts";
+import { instantiateCoordinatorWasm, instantiateNodeWasm } from "../src/runtime/host/wasm-node.ts";
 
 describe("hash scan edges", () => {
   it("a refused edge fails the scan instead of blocking it", { timeout: 30_000 }, async (t) => {
@@ -23,7 +23,7 @@ describe("hash scan edges", () => {
     const file = fs.readFileSync(parquet);
     const readAt = (offset: number, length: number) => new Uint8Array(file.subarray(offset, offset + length));
     const footer = await readParquetFooter(async (offset, length) => readAt(offset, length), file.byteLength);
-    const planned = planJob(await loadCoordinatorWasm(), {
+    const planned = planJob(await instantiateCoordinatorWasm(), {
       body: JSON.stringify({
         sources: { t: { key: "http://example.invalid/t.parquet" } },
         sql: "SELECT k, SUM(v) AS s FROM t GROUP BY k",
@@ -46,7 +46,7 @@ describe("hash scan edges", () => {
     const started = Date.now();
     await assert.rejects(
       runScanStreamPool({
-        wasm: await loadNodeWasm(),
+        wasm: await instantiateNodeWasm(),
         program: scan.program,
         partitionCount,
         readAt: async (_source, offset, length) => readAt(Number(offset), length),

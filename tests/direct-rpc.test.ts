@@ -16,7 +16,7 @@ import { rootBytes, runGraph, type PreparedTask } from "../src/runtime/coordinat
 import { planJob, readParquetFooter, resultJson } from "../src/runtime/coordinator/plan-dispatch.ts";
 import { localWork } from "../src/runtime/coordinator/unit-claims.ts";
 import { createInProcessRemote } from "../src/runtime/host/in-process.ts";
-import { loadCoordinatorWasm, slotWasm } from "../src/runtime/host/wasm-node.ts";
+import { instantiateCoordinatorWasm, slotWasm } from "../src/runtime/host/wasm-node.ts";
 import { fileRangeReader } from "./helpers/streams.ts";
 
 const parquet = path.join(os.tmpdir(), `wcol-direct-rpc-${process.pid}.parquet`);
@@ -37,7 +37,7 @@ describe("real wasm direct RPC hash exchange", () => {
       row.map((value) => (value === null ? null : String(value))),
     );
 
-    const coordinator = await loadCoordinatorWasm();
+    const coordinator = await instantiateCoordinatorWasm();
     const size = fs.statSync(parquet).size;
     const footer = await readParquetFooter(readFileAt, size);
     const planned = planJob(coordinator, {

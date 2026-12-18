@@ -6,7 +6,7 @@ import path from "node:path";
 import { DuckDBInstance } from "@duckdb/node-api";
 import { planJob, readParquetFooter } from "../src/runtime/coordinator/plan-dispatch.ts";
 import { runLocalGraph } from "./helpers/in-process.ts";
-import { loadCoordinatorWasm, loadNodeWasm } from "../src/runtime/host/wasm-node.ts";
+import { instantiateCoordinatorWasm, instantiateNodeWasm } from "../src/runtime/host/wasm-node.ts";
 
 describe("stream pool host reads", () => {
   it("keeps several plan fetches in flight on one scan, bounded by fetch depth", { timeout: 60_000 }, async (t) => {
@@ -22,8 +22,8 @@ describe("stream pool host reads", () => {
     const file = fs.readFileSync(parquet);
     const read = (offset: number, length: number) => new Uint8Array(file.subarray(offset, offset + length));
     const footer = await readParquetFooter(async (offset, length) => read(offset, length), file.byteLength);
-    const coordinator = await loadCoordinatorWasm();
-    const node = await loadNodeWasm();
+    const coordinator = await instantiateCoordinatorWasm();
+    const node = await instantiateNodeWasm();
     const planned = planJob(coordinator, {
       body: JSON.stringify({
         sources: { t: { key: "http://example.invalid/t.parquet" } },

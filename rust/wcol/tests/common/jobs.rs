@@ -9,6 +9,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use wcol::run_native::{run_native, Executor, Order, Source, Threads};
+use wcol_data::error::WcolError;
 use wcol_exec::tasks::finalise::json::rows_json;
 use wcol_exec::transport::spill::RunParts;
 use wcol_exec::transport::stream_pool::{StreamPoolSession, STEP_FAILED, STEP_FINISHED};
@@ -55,7 +56,9 @@ pub fn plan(body: &str, files: &[&[u8]], nodes: u32, batch_rows: u32) -> Result<
     let (request, sources) = job_sources(body)?;
     assert_eq!(sources.len(), files.len());
     let footers: Vec<Plan> = files.iter().map(|file| footer(file)).collect();
-    plan_job(&request, &footers, nodes, batch_rows, None, None, body)
+    Ok(plan_job(
+        &request, &footers, nodes, batch_rows, None, None, body,
+    )?)
 }
 
 pub fn job(body: &str, files: &[&[u8]], nodes: u32) -> JobPlan {
@@ -229,7 +232,7 @@ pub fn run_finaliser(program: &[u8], streams: &[Vec<u8>]) -> Result<Vec<u8>, Str
         }
         let status = pool.step(100);
         if status & STEP_FAILED != 0 {
-            return Err(pool.error().unwrap_or("failed").to_string());
+            return Err(pool.error().map_or("failed", WcolError::as_str).to_string());
         }
         let bytes = pool.output(0);
         if !bytes.is_empty() {

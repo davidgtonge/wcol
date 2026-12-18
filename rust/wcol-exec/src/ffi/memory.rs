@@ -17,6 +17,8 @@ use std::ptr;
 
 use std::sync::Mutex;
 
+use wcol_data::error::{ErrorClass, WcolError};
+
 #[no_mangle]
 pub extern "C" fn wcs_alloc(len: u32) -> *mut u8 {
     if len == 0 {
@@ -53,10 +55,20 @@ pub unsafe extern "C" fn wcs_last_error_len() -> u32 {
     last_error_bytes().map(|(_, len)| len).unwrap_or(0)
 }
 
-// The last error a stateless call or a failed open left, for `wcs_last_error_ptr`/`_len`.
+/// The last error's [`ErrorClass::code`]; 0 when there is none.
+#[no_mangle]
+pub extern "C" fn wcs_last_error_class() -> u32 {
+    LAST_ERROR
+        .lock()
+        .ok()
+        .and_then(|guard| guard.as_ref().map(|(class, _)| class.code()))
+        .unwrap_or(0)
+}
+
+// The last error a stateless call or a failed open left, for `wcs_last_error_*`.
 const MAX_ERROR_LEN: usize = 4096;
 
-static LAST_ERROR: Mutex<Option<String>> = Mutex::new(None);
+static LAST_ERROR: Mutex<Option<(ErrorClass, String)>> = Mutex::new(None);
 
 fn truncate_message(mut msg: String) -> String {
     if msg.len() > MAX_ERROR_LEN {
@@ -71,10 +83,11 @@ fn truncate_message(mut msg: String) -> String {
 }
 
 /// Record the most recent error from a stateless FFI call or a failed open.
-pub fn set_last_error(err: wcol_data::error::WcolError) {
-    let msg = truncate_message(err.to_string());
+pub fn set_last_error(err: WcolError) {
+    let class = err.class();
+    let msg = truncate_message(err.into());
     if let Ok(mut guard) = LAST_ERROR.lock() {
-        *guard = Some(msg);
+        *guard = Some((class, msg));
     }
 }
 
@@ -87,7 +100,7 @@ pub fn clear_last_error() {
 /// Pointer and length into the last-error buffer (valid until the next `set_last_error` / successful open).
 pub fn last_error_bytes() -> Option<(*const u8, u32)> {
     let guard = LAST_ERROR.lock().ok()?;
-    guard.as_ref().map(|s| (s.as_ptr(), s.len() as u32))
+    guard.as_ref().map(|(_, s)| (s.as_ptr(), s.len() as u32))
 }
 
 /// Function address kept alive by the cdylib. `*const ()` is not `Sync`.
@@ -110,13 +123,14 @@ unsafe impl Send for FfiSymbol {}
 /// Node and coordinator cdylib exports: allocation and the last error. The stream pool's are
 /// `crate::ffi::pool::STREAM_POOL_FFI`.
 /// Length of [`NODE_EXPORTED_FFI`]; crates that keep the symbols alive size their copy by it.
-pub const NODE_EXPORTED_FFI_LEN: usize = 4;
+pub const NODE_EXPORTED_FFI_LEN: usize = 5;
 
 pub static NODE_EXPORTED_FFI: [FfiSymbol; NODE_EXPORTED_FFI_LEN] = [
     FfiSymbol(wcs_alloc as *const ()),
     FfiSymbol(wcs_dealloc as *const ()),
     FfiSymbol(wcs_last_error_ptr as *const ()),
     FfiSymbol(wcs_last_error_len as *const ()),
+    FfiSymbol(wcs_last_error_class as *const ()),
 ];
 
 #[cfg(test)]

@@ -173,10 +173,12 @@ fn errors_name_the_catalog_column_and_the_file_row_group() {
         row_group: 1,
         problem: Problem::HeaderTooLarge,
     });
+    let described = describe(error, &names, &[40, 41]);
     assert_eq!(
-        describe(error, &names, &[40, 41]),
+        described.as_str(),
         "scanner: column URL in row group 41: HeaderTooLarge"
     );
+    assert_eq!(described.class(), ErrorClass::BadInput);
 }
 
 /// Row groups 0..3 of planned columns 0 and 1, column 1's footer bounds 10..=19, none, and

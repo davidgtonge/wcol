@@ -67,7 +67,7 @@ pub extern "C" fn wcol_result_output_ptr() -> *const u8 {
 }
 
 fn fail(msg: String) -> u32 {
-    set_last_error(WcolError::msg(msg));
+    set_last_error(WcolError::from(msg));
     0
 }
 

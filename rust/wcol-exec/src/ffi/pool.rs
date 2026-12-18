@@ -26,7 +26,7 @@ pub struct StreamPoolHandle(pub StreamPoolSession);
 fn slot_bytes(input_kib: u32, output_kib: u32) -> wcol_data::error::WcolResult<(u32, u32)> {
     let bytes = |kib: u32| {
         kib.checked_mul(1024)
-            .ok_or_else(|| WcolError::msg(format!("stream pool slot of {kib} KiB exceeds 4 GiB")))
+            .ok_or_else(|| WcolError::from(format!("stream pool slot of {kib} KiB exceeds 4 GiB")))
     };
     Ok((bytes(input_kib)?, bytes(output_kib)?))
 }
@@ -393,7 +393,7 @@ pub unsafe extern "C" fn wcs_sp_error_ptr(p: *mut StreamPoolHandle) -> *const u8
         return ptr::null();
     }
     match (*p).0.error() {
-        Some(msg) => msg.as_ptr(),
+        Some(err) => err.as_str().as_ptr(),
         None => ptr::null(),
     }
 }
@@ -403,7 +403,17 @@ pub unsafe extern "C" fn wcs_sp_error_len(p: *mut StreamPoolHandle) -> u32 {
     if p.is_null() {
         return 0;
     }
-    (*p).0.error().map(|msg| msg.len() as u32).unwrap_or(0)
+    (*p).0.error().map_or(0, |err| err.as_str().len() as u32)
+}
+
+/// The session's error's [`ErrorClass::code`](wcol_data::error::ErrorClass::code); 0 when it
+/// has none.
+#[no_mangle]
+pub unsafe extern "C" fn wcs_sp_error_class(p: *mut StreamPoolHandle) -> u32 {
+    if p.is_null() {
+        return 0;
+    }
+    (*p).0.error().map_or(0, |err| err.class().code())
 }
 
 #[no_mangle]
@@ -492,7 +502,7 @@ pub unsafe extern "C" fn wcs_sp_spill_complete(p: *mut StreamPoolHandle, ok: u32
 }
 
 /// Length of [`STREAM_POOL_FFI`]; crates that keep the symbols alive size their copy by it.
-pub const STREAM_POOL_FFI_LEN: usize = 34;
+pub const STREAM_POOL_FFI_LEN: usize = 35;
 
 /// The stream pool's exports, kept alive by the node and coordinator cdylibs beside
 /// `crate::ffi::memory::NODE_EXPORTED_FFI`.
@@ -524,6 +534,7 @@ pub static STREAM_POOL_FFI: [FfiSymbol; STREAM_POOL_FFI_LEN] = [
     FfiSymbol::of(wcs_sp_take_read_at as *const ()),
     FfiSymbol::of(wcs_sp_error_ptr as *const ()),
     FfiSymbol::of(wcs_sp_error_len as *const ()),
+    FfiSymbol::of(wcs_sp_error_class as *const ()),
     FfiSymbol::of(wcs_sp_spill_op as *const ()),
     FfiSymbol::of(wcs_sp_spill_append_len as *const ()),
     FfiSymbol::of(wcs_sp_spill_append_ptr as *const ()),

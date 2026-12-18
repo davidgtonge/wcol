@@ -6,6 +6,7 @@ use wcol_aggregate::agg::{Agg, State};
 use wcol_aggregate::pack::MAX_FIXED;
 use wcol_aggregate::schema::{read_key, Part, Schema};
 use wcol_aggregate::stream::{FrameKind, HEADER_BYTES};
+use wcol_data::error::WcolError;
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap};
@@ -220,7 +221,7 @@ pub(crate) fn drive_pool_growing(
         let free: Vec<u32> = (0..inputs.len() as u32).map(|p| s.input_free(p)).collect();
         let status = s.step(STEP_WORK);
         if status & STEP_FAILED != 0 {
-            return Err(s.error().unwrap_or("failed").to_string());
+            return Err(s.error().map_or("failed", WcolError::as_str).to_string());
         }
         // A host may wait after a step without progress, so a step that frees a slot says so.
         if status & STEP_PROGRESS == 0 {

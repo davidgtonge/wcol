@@ -19,7 +19,7 @@ use wcol_aggregate::stream;
 use wcol_aggregate::stream::StreamState;
 use wcol_aggregate::{Config, ConfigError, Limit};
 
-use wcol_data::error::{WcolError, WcolResult};
+use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_data::RowBatchWcsIngress;
 
 use super::coordinator::CoordinatorStep;
@@ -43,9 +43,6 @@ pub enum FinaliseError {
     /// A streaming finaliser that sorts, limits or joins rows by id: it sees a frame's groups
     /// at a time.
     StreamSortsOrLimits,
-    /// The reducer failed, a spill the host refused included, or wrote bytes that are not
-    /// whole WCS1 frames.
-    Reducer(String),
     /// A producer's stream that is not whole WCS1 frames.
     Stream(String),
     Values(ValuesError),
@@ -55,7 +52,15 @@ pub enum FinaliseError {
 
 impl From<FinaliseError> for WcolError {
     fn from(e: FinaliseError) -> Self {
-        WcolError::msg(format!("finaliser: {e:?}"))
+        let class = match &e {
+            FinaliseError::Unsupported(why) => why.class(),
+            FinaliseError::StreamOfPairs
+            | FinaliseError::StreamSortsOrLimits
+            | FinaliseError::Stream(_)
+            | FinaliseError::Values(_)
+            | FinaliseError::Tail(_) => ErrorClass::Bug,
+        };
+        WcolError::new(class, format!("finaliser: {e:?}"))
     }
 }
 
@@ -234,7 +239,7 @@ impl FinaliseTask {
         parts: RunParts,
     ) -> WcolResult<Self> {
         if program.producer_count != input_ports {
-            return Err(WcolError::msg(format!(
+            return Err(WcolError::from(format!(
                 "finaliser reads {} producers but the pool has {input_ports} input ports",
                 program.producer_count
             )));

@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use wcol_aggregate::agg::Agg;
 use wcol_aggregate::Cut;
+use wcol_data::error::ErrorClass;
 
 use crate::program::stream_program::plan_operator;
 use crate::program::types::AggKind;
@@ -372,11 +373,25 @@ fn a_program_needs_one_input_port_per_scan_and_absent_ports_that_had_no_input() 
     assert_eq!(s.step(STEP_WORK) & STEP_FAILED, 0);
     s.input_absent(0).unwrap();
     assert_eq!(s.step(STEP_WORK) & STEP_FAILED, STEP_FAILED);
-    assert!(
-        s.error().unwrap().contains("AbsentAfterInput"),
-        "{:?}",
-        s.error()
-    );
+    let error = s.error().unwrap();
+    assert!(error.as_str().contains("AbsentAfterInput"), "{error:?}");
+    // A port absent after its input is the host's broken promise, not an input or a lost peer.
+    assert_eq!(error.class(), ErrorClass::Bug);
+}
+
+#[test]
+fn a_reducer_failure_takes_its_class_from_where_it_started() {
+    use wcol_aggregate::stream::StreamError;
+    use wcol_aggregate::Error;
+    let class = |error| crate::tasks::reduce::failure(error).class();
+    let cut_short = Error::Stream {
+        stream: 0,
+        error: StreamError::Truncated,
+    };
+    assert_eq!(class(cut_short), ErrorClass::Retryable);
+    assert_eq!(class(Error::OutOfMemory), ErrorClass::Retryable);
+    assert_eq!(class(Error::KeyTooLong), ErrorClass::BadInput);
+    assert_eq!(class(Error::Internal("broken")), ErrorClass::Bug);
 }
 
 #[test]

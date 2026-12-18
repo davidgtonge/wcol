@@ -198,37 +198,37 @@ enum Driver {
 /// A task that reads from the host and writes to its output ports, stepped by
 /// [`StreamPoolSession::step_reading_ports`]: the scan task, or the page copy.
 trait HostReader {
-    fn step(&mut self) -> Result<TaskAction, String>;
+    fn step(&mut self) -> WcolResult<TaskAction>;
     /// Bytes for `port`, as many as `out` holds; 0 when what waits might not fit.
-    fn write(&mut self, port: u32, out: &mut [u8]) -> Result<usize, String>;
-    fn complete_read(&mut self, ticket: u32, bytes: Vec<u8>) -> Result<(), String>;
+    fn write(&mut self, port: u32, out: &mut [u8]) -> WcolResult<usize>;
+    fn complete_read(&mut self, ticket: u32, bytes: Vec<u8>) -> WcolResult<()>;
 }
 
 impl HostReader for ScanTask {
-    fn step(&mut self) -> Result<TaskAction, String> {
-        ScanTask::step(self).map_err(|err| err.to_string())
+    fn step(&mut self) -> WcolResult<TaskAction> {
+        Ok(ScanTask::step(self)?)
     }
 
-    fn write(&mut self, port: u32, out: &mut [u8]) -> Result<usize, String> {
-        ScanTask::write(self, port, out).map_err(|err| err.to_string())
+    fn write(&mut self, port: u32, out: &mut [u8]) -> WcolResult<usize> {
+        Ok(ScanTask::write(self, port, out)?)
     }
 
-    fn complete_read(&mut self, ticket: u32, bytes: Vec<u8>) -> Result<(), String> {
-        ScanTask::answer_claim(self, ticket, &bytes).map_err(|err| err.to_string())
+    fn complete_read(&mut self, ticket: u32, bytes: Vec<u8>) -> WcolResult<()> {
+        Ok(ScanTask::answer_claim(self, ticket, &bytes)?)
     }
 }
 
 impl HostReader for PageCopy {
-    fn step(&mut self) -> Result<TaskAction, String> {
+    fn step(&mut self) -> WcolResult<TaskAction> {
         Ok(PageCopy::step(self))
     }
 
-    fn write(&mut self, _port: u32, out: &mut [u8]) -> Result<usize, String> {
+    fn write(&mut self, _port: u32, out: &mut [u8]) -> WcolResult<usize> {
         Ok(PageCopy::write(self, out))
     }
 
-    fn complete_read(&mut self, ticket: u32, bytes: Vec<u8>) -> Result<(), String> {
-        PageCopy::complete_read(self, ticket, bytes)
+    fn complete_read(&mut self, ticket: u32, bytes: Vec<u8>) -> WcolResult<()> {
+        Ok(PageCopy::complete_read(self, ticket, bytes)?)
     }
 }
 
@@ -340,10 +340,9 @@ impl StreamPoolSession {
         }
         if op == OP_SCAN {
             let program = decode_scan_program(&mut body)?;
-            let task = ScanTask::open(&program, output_bytes as usize)
-                .map_err(|err| WcolError::msg(err.to_string()))?;
+            let task = ScanTask::open(&program, output_bytes as usize)?;
             if task.ports() > output_ports {
-                return Err(WcolError::msg(format!(
+                return Err(WcolError::from(format!(
                     "the scan writes {} ports but the pool has {output_ports} output ports",
                     task.ports()
                 )));
@@ -360,7 +359,7 @@ impl StreamPoolSession {
             if output_ports == 0 {
                 return Err(WcolError::from("a page copy needs an output port"));
             }
-            let copy = PageCopy::open(&decode_page_copy(&mut body)?).map_err(WcolError::msg)?;
+            let copy = PageCopy::open(&decode_page_copy(&mut body)?).map_err(WcolError::from)?;
             return Self::open(
                 input_ports,
                 output_ports,
@@ -369,7 +368,7 @@ impl StreamPoolSession {
                 Driver::PageCopy(Reading::new(copy)),
             );
         }
-        Err(WcolError::msg(format!(
+        Err(WcolError::from(format!(
             "the stream pool runs no opcode {op}"
         )))
     }
@@ -403,12 +402,12 @@ impl StreamPoolSession {
 
     fn validate_counts(input_ports: u32, output_ports: u32) -> WcolResult<()> {
         if input_ports as usize > MAX_STREAM_INPUT_PORTS {
-            return Err(WcolError::msg(format!(
+            return Err(WcolError::from(format!(
                 "stream pool input port count exceeds {MAX_STREAM_INPUT_PORTS}"
             )));
         }
         if output_ports as usize > MAX_STREAM_OUTPUT_PORTS {
-            return Err(WcolError::msg(format!(
+            return Err(WcolError::from(format!(
                 "stream pool output port count exceeds {MAX_STREAM_OUTPUT_PORTS}"
             )));
         }
@@ -453,8 +452,8 @@ impl StreamPoolSession {
         }
     }
 
-    pub fn error(&self) -> Option<&str> {
-        self.error.as_ref().map(WcolError::as_str)
+    pub fn error(&self) -> Option<&WcolError> {
+        self.error.as_ref()
     }
 
     /// Combiner and reducer counters this session observed. Empty for echo and graph drivers.
@@ -630,7 +629,7 @@ impl StreamPoolSession {
             return Err(WcolError::from("output port already holds a buffer"));
         }
         if buf.len() != size {
-            return Err(WcolError::msg(format!(
+            return Err(WcolError::from(format!(
                 "a {}-byte buffer for a {size}-byte output port",
                 buf.len()
             )));
@@ -652,7 +651,7 @@ impl StreamPoolSession {
             return Err(WcolError::from("input port holds a buffer or has ended"));
         }
         if buf.len() != size || len == 0 || len > size {
-            return Err(WcolError::msg(format!(
+            return Err(WcolError::from(format!(
                 "{len} bytes in a {}-byte buffer for a {size}-byte input port",
                 buf.len()
             )));
@@ -763,7 +762,6 @@ impl StreamPoolSession {
             .resident_mut()
             .ok_or_else(|| WcolError::from("the scan keeps no rows"))?
             .command(kind, bytes)
-            .map_err(WcolError::msg)
     }
 
     fn scan_resident(&self) -> Option<&ResidentExec> {
@@ -785,7 +783,7 @@ impl StreamPoolSession {
         match resident.poll_command() {
             Ok(()) => 1,
             Err(err) => {
-                *error = Some(WcolError::msg(err));
+                *error = Some(err);
                 0
             }
         }
@@ -962,7 +960,7 @@ impl StreamPoolSession {
                     task.finished = true;
                     Ok(true)
                 }
-                Action::Failed(e) => Err(WcolError::msg(format!("the reducer failed: {e:?}"))),
+                Action::Failed(e) => Err(crate::tasks::reduce::failure(e)),
             };
             match result {
                 Ok(true) => work += 1,
@@ -1152,7 +1150,7 @@ impl StreamPoolSession {
         reducer: &mut wcol_aggregate::Reducer,
     ) -> WcolResult<Option<wcol_aggregate::Event>> {
         use wcol_aggregate::{input_lend, input_reclaim, Event};
-        let failed = |err| WcolError::msg(format!("reducer input: {err:?}"));
+        let failed = |err| WcolError::from(format!("reducer input: {err:?}"));
         let mut reclaimed = false;
         for (port, input) in inputs.iter_mut().enumerate() {
             if matches!(input.slot, Slot::Lent) {
@@ -1193,7 +1191,7 @@ impl StreamPoolSession {
             let action = match reading.task.step() {
                 Ok(action) => action,
                 Err(err) => {
-                    *error = Some(WcolError::msg(err));
+                    *error = Some(err);
                     break;
                 }
             };
@@ -1209,7 +1207,7 @@ impl StreamPoolSession {
                 }
                 TaskAction::Write { port } => {
                     let Some(out) = outputs.get_mut(port as usize) else {
-                        *error = Some(WcolError::msg(format!(
+                        *error = Some(WcolError::from(format!(
                             "the task writes port {port}, which the pool lacks"
                         )));
                         break;
@@ -1235,7 +1233,7 @@ impl StreamPoolSession {
                             work += 1;
                         }
                         Err(err) => {
-                            *error = Some(WcolError::msg(err));
+                            *error = Some(err);
                             break;
                         }
                     }
@@ -1273,10 +1271,9 @@ impl StreamPoolSession {
             Driver::PageCopy(copy) => &mut copy.task,
             _ => return Err(WcolError::from("read_at on a session that reads nothing")),
         };
-        reading.complete_read(ticket, bytes).map_err(|message| {
-            self.error = Some(WcolError::msg(message.clone()));
-            WcolError::msg(message)
-        })
+        reading
+            .complete_read(ticket, bytes)
+            .inspect_err(|err| self.error = Some(err.clone()))
     }
 
     /// Where the host writes read `ticket`'s `len` bytes on the session's own thread: the
@@ -1290,10 +1287,7 @@ impl StreamPoolSession {
             Driver::Scan(_) | Driver::PageCopy(_) => return Ok(None),
             _ => return Err(WcolError::from("read_at on a session that reads nothing")),
         };
-        let room = scan
-            .task
-            .read_room(ticket)
-            .map_err(|err| WcolError::msg(err.to_string()))?;
+        let room = scan.task.read_room(ticket)?;
         room.get_mut(..len)
             .map(Some)
             .ok_or_else(|| WcolError::from("a read longer than the room its buffer has left"))
@@ -1309,9 +1303,9 @@ impl StreamPoolSession {
         };
         self.read_copy_bytes += len as u64;
         scan.task.read_landed(ticket, len).map_err(|err| {
-            let message = err.to_string();
-            self.error = Some(WcolError::msg(message.clone()));
-            WcolError::msg(message)
+            let err = WcolError::from(err);
+            self.error = Some(err.clone());
+            err
         })
     }
 
@@ -1327,7 +1321,7 @@ impl StreamPoolSession {
                 .task
                 .lend_read(ticket)
                 .map(Some)
-                .map_err(|err| WcolError::msg(err.to_string())),
+                .map_err(WcolError::from),
             Driver::Scan(_) | Driver::PageCopy(_) => Ok(None),
             _ => Err(WcolError::from("read_at on a session that reads nothing")),
         }
@@ -1343,8 +1337,9 @@ impl StreamPoolSession {
             ));
         };
         scan.task.give_back_read(ticket, buf, len).map_err(|err| {
-            self.error = Some(WcolError::msg(err.to_string()));
-            WcolError::msg(err.to_string())
+            let err = WcolError::from(err);
+            self.error = Some(err.clone());
+            err
         })
     }
 
@@ -1439,10 +1434,7 @@ impl StreamPoolSession {
         let no_spill = || WcolError::from("spill on a session that does not spill");
         match &mut self.driver {
             Driver::Reduce(task) => task.complete_spill(ok),
-            Driver::Scan(scan) => scan
-                .task
-                .grown(ok)
-                .map_err(|err| WcolError::msg(err.to_string())),
+            Driver::Scan(scan) => scan.task.grown(ok).map_err(WcolError::from),
             Driver::Finalise(f) => match &mut f.input {
                 Input::Merge(m) if m.growth().is_some() => m.grown(ok).map_err(WcolError::from),
                 Input::Merge(m) => m.reduce.complete_spill(ok),

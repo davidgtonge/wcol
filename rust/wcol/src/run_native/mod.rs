@@ -47,6 +47,7 @@ use std::os::unix::fs::FileExt;
 use std::time::{Duration, Instant};
 
 use crate::alloc_track;
+use wcol_data::error::WcolError;
 use wcol_exec::program::types::{CLAIM_SOURCE, NO_UNIT};
 use wcol_exec::tasks::reduce::frame_bytes;
 use wcol_exec::tasks::reduce::program::SpillTarget;
@@ -154,6 +155,8 @@ pub struct NativeRun<W> {
 pub enum NativeError {
     /// Not a graph, or one whose edges the ports cannot carry.
     Graph(String),
+    /// The host's own I/O failed: a file, a directory, a thread or a socket it needed.
+    Io(String),
     Open {
         task: u32,
         error: String,
@@ -211,6 +214,7 @@ impl core::fmt::Display for NativeError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::Graph(why) => write!(f, "graph: {why}"),
+            Self::Io(why) => write!(f, "io: {why}"),
             Self::Open { task, error } => write!(f, "task {task} did not open: {error}"),
             Self::Task { task, error } => write!(f, "task {task}: {error}"),
             Self::Stalled { waiting } => write!(f, "stalled: (task, wait) {waiting:?}"),
@@ -858,7 +862,7 @@ fn finish_run<W>(
     memory: Memory,
     spill_dir: SpillDir,
 ) -> Result<NativeRun<W>, NativeError> {
-    spill_dir.remove().map_err(NativeError::Graph)?;
+    spill_dir.remove().map_err(NativeError::Io)?;
     let mut run = NativeRun {
         sinks: Vec::new(),
         spilled_bytes: 0,
@@ -1197,7 +1201,7 @@ impl<W: Write> Task<W> {
             let status = self.measured.heap(|| self.session.step(STEP_WORK));
             self.measured.step_time += stepped.elapsed();
             if status & STEP_FAILED != 0 {
-                let error = self.session.error().unwrap_or("failed").to_string();
+                let error = self.session.error().map_or("failed", WcolError::as_str);
                 return Err(task_error(self.id, error));
             }
             progress |= status & STEP_PROGRESS != 0;

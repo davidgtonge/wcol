@@ -238,7 +238,14 @@ impl std::error::Error for Error {}
 
 impl From<Error> for wcol_data::error::WcolError {
     fn from(value: Error) -> Self {
-        Self::Dynamic(value.to_string())
+        use wcol_data::error::ErrorClass;
+        let class = match value {
+            Error::Io(_) => ErrorClass::Retryable,
+            Error::Message(_) | Error::Detail(_) | Error::Footer(_) | Error::Thrift(_) => {
+                ErrorClass::BadInput
+            }
+        };
+        Self::new(class, value.to_string())
     }
 }
 
@@ -262,11 +269,7 @@ impl From<std::io::Error> for Error {
 
 impl From<wcol_data::error::WcolError> for Error {
     fn from(err: wcol_data::error::WcolError) -> Self {
-        match err {
-            wcol_data::error::WcolError::Static(s) => Error::Message(s),
-            // Any other kind keeps its full message (and so any mark the host matches on).
-            other => Error::Detail(other.to_string()),
-        }
+        Error::Detail(err.to_string())
     }
 }
 

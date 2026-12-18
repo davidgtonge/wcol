@@ -25,7 +25,7 @@ use crate::tasks::reduce::program::{
     decode_hash_reducer_program, encode_hash_reducer_body, HashReducerProgram, SpillTarget,
 };
 use crate::transport::spill::{reducer_spill_session, RunParts};
-use wcol_data::error::{WcolError, WcolResult};
+use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 
 /// The reducer's program: `OP_HASH_REDUCER` and its [`HashReducerProgram`].
 pub fn encode_program(program: &HashReducerProgram) -> Vec<u8> {
@@ -92,13 +92,17 @@ impl ReduceTask {
     ) -> WcolResult<Self> {
         let program = decode_hash_reducer_program(cur)?;
         if program.producer_count != input_ports {
-            return Err(WcolError::msg(format!(
+            return Err(WcolError::from(format!(
                 "the reducer reads {} scans but the pool has {input_ports} input ports",
                 program.producer_count
             )));
         }
-        let unsupported =
-            |e: Unsupported| WcolError::msg(format!("the reducer cannot run this program: {e:?}"));
+        let unsupported = |e: Unsupported| {
+            WcolError::new(
+                e.class(),
+                format!("the reducer cannot run this program: {e:?}"),
+            )
+        };
         let (target, partition) = program.spill.ok_or(unsupported(Unsupported::SpillOff))?;
         if target == SpillTarget::HostShare {
             return Err(unsupported(Unsupported::Unsized));
@@ -110,7 +114,9 @@ impl ReduceTask {
 
     /// A reducer of `config` whose spill runs are `partition`'s session's, in `parts`.
     pub(crate) fn new(config: Config, partition: u32, parts: RunParts) -> WcolResult<Self> {
-        let failed = |e| WcolError::msg(format!("the reducer did not open: {e:?}"));
+        let failed = |e: ConfigError| {
+            WcolError::new(config_class(e), format!("the reducer did not open: {e:?}"))
+        };
         Ok(Self {
             reducer: Reducer::new(config).map_err(failed)?,
             spill: Spill::new(reducer_spill_session(partition), parts),
@@ -123,6 +129,57 @@ impl ReduceTask {
             input_ns: 0,
             output_ns: 0,
         })
+    }
+}
+
+/// A reducer failure's class: wcol-aggregate's errors, classed at the crate boundary.
+pub fn failure(error: wcol_aggregate::Error) -> WcolError {
+    use wcol_aggregate::agg::AggError;
+    use wcol_aggregate::stream::StreamError;
+    use wcol_aggregate::Error;
+    let class = match error {
+        Error::OutOfMemory | Error::Io(_) => ErrorClass::Retryable,
+        // A run read back that does not check: storage gave other bytes than were written.
+        Error::CorruptRun(_) => ErrorClass::Retryable,
+        // A producer's stream that ended early: what a lost producer looks like from here.
+        Error::Stream {
+            error: StreamError::Truncated | StreamError::MissingEnd,
+            ..
+        } => ErrorClass::Retryable,
+        Error::Aggregate(AggError::Overflow | AggError::Unproven | AggError::TooLong)
+        | Error::PassedRowsOverflow
+        | Error::KeyTooLong => ErrorClass::BadInput,
+        Error::Aggregate(AggError::Mismatch | AggError::Full)
+        | Error::Stream { .. }
+        | Error::Decode { .. }
+        | Error::UnexpectedFrame { .. }
+        | Error::NoSuchStream(_)
+        | Error::Internal(_) => ErrorClass::Bug,
+    };
+    WcolError::new(class, format!("the reducer failed: {error:?}"))
+}
+
+/// A config the reducer refuses is the plan's bug, unless the allocator refused it.
+pub fn config_class(error: ConfigError) -> ErrorClass {
+    match error {
+        ConfigError::OutOfMemory => ErrorClass::Retryable,
+        ConfigError::Invalid(_) | ConfigError::TooLarge => ErrorClass::Bug,
+    }
+}
+
+impl Unsupported {
+    /// At run time: the planner refuses what the reducer cannot run, so a program that reaches
+    /// it unsupported is the plan's bug, unless the allocator refused its tables.
+    pub fn class(&self) -> ErrorClass {
+        match self {
+            Self::Config(error) => config_class(*error),
+            Self::NoSuchColumn(_)
+            | Self::NotANumber(_)
+            | Self::SpillOff
+            | Self::Unsized
+            | Self::Invalid(_)
+            | Self::Budget(_) => ErrorClass::Bug,
+        }
     }
 }
 

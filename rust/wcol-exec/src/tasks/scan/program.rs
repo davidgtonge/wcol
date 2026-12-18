@@ -330,7 +330,7 @@ pub fn decode_scan_program(cur: &mut PlanCursor<'_>) -> WcolResult<ScanProgram> 
     if !cur.exhausted() {
         return Err(WcolError::from("trailing bytes after scan program"));
     }
-    let wire = |err: LogicalWireError| WcolError::msg(format!("scan program: {err:?}"));
+    let wire = |err: LogicalWireError| WcolError::from(format!("scan program: {err:?}"));
     if read_u8(&mut body).map_err(wire)? != SCAN_WIRE_VERSION {
         return Err(wire(LogicalWireError::BadVersion));
     }

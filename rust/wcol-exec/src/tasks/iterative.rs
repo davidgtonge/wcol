@@ -3,6 +3,7 @@
 use crate::kernels::kmeans::{
     wire, FeatureMoments, IterativeKernel, KMeansConfig, KMeansKernel, KMeansResident,
 };
+use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_data::{Entry, OwnedWcolBatch, WcolColumn};
 
 enum Data {
@@ -164,7 +165,7 @@ impl ResidentExec {
     }
 
     /// Commands are queued by RPC; the existing graph pump executes them on its next step.
-    pub fn command(&mut self, kind: u32, bytes: &[u8]) -> Result<(), String> {
+    pub fn command(&mut self, kind: u32, bytes: &[u8]) -> WcolResult<()> {
         if kind == 0 {
             if !self.loading() || self.load_peak != 0 || bytes.len() != 8 {
                 return Err("resident memory limit must be configured before loading".into());
@@ -191,7 +192,7 @@ impl ResidentExec {
         Ok(())
     }
 
-    pub fn poll_command(&mut self) -> Result<(), String> {
+    pub fn poll_command(&mut self) -> WcolResult<()> {
         let Some(command) = self.pending.take() else {
             return Ok(());
         };
@@ -269,12 +270,15 @@ impl ResidentExec {
     }
 }
 
-fn check_memory_limit(bytes: usize, limit: usize) -> Result<(), String> {
+/// Rows past the job's memory limit fail the same way on every attempt.
+fn check_memory_limit(bytes: usize, limit: usize) -> WcolResult<()> {
     if bytes > limit {
-        return Err(wcol_data::error::WcolError::fatal(format!(
-            "resident feature memory limit exceeded: required {bytes} bytes, limit {limit} bytes"
-        ))
-        .into());
+        return Err(WcolError::new(
+            ErrorClass::BadInput,
+            format!(
+                "resident feature memory limit exceeded: required {bytes} bytes, limit {limit} bytes"
+            ),
+        ));
     }
     Ok(())
 }
@@ -317,9 +321,11 @@ mod tests {
     #[test]
     fn feature_budget_accounts_for_reallocation_and_normalization() {
         assert_eq!(plan_feature_capacity(0, 100, 1200).unwrap(), (100, 800));
-        assert!(plan_feature_capacity(0, 100, 1199)
-            .unwrap_err()
-            .starts_with(wcol_data::error::FATAL_MARK));
+        assert!(plan_feature_capacity(0, 100, 1199).is_err());
+        assert_eq!(
+            check_memory_limit(1200, 1199).map_err(|err| err.class()),
+            Err(ErrorClass::BadInput)
+        );
         // Doubling is affordable, including old and new buffers during realloc.
         assert_eq!(plan_feature_capacity(100, 101, 2400).unwrap(), (200, 2400));
         // Under a tighter cap, reserve exactly the requested space.

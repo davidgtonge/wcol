@@ -20,6 +20,7 @@ use crate::plan::physical_plan::{
 };
 use crate::plan::query_dispatch::plan_query_job;
 use crate::plan::sql_parser::KMeansOptions;
+use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_exec::tasks::finalise::coordinator::CoordinatorStep;
 use wcol_exec::tasks::finalise::json::{encode_result_columns, ResultColumn};
 use wcol_exec::tasks::scan::program::{RowSend, Rows, ScanOutput};
@@ -73,8 +74,8 @@ pub enum JobPlan {
 }
 
 /// The parsed request and the objects whose footers [`plan_job`] needs, in order.
-pub fn job_sources(body: &str) -> Result<(JobRequest, Vec<ObjectLocation>), String> {
-    let request = parse_job_request(body)?;
+pub fn job_sources(body: &str) -> WcolResult<(JobRequest, Vec<ObjectLocation>)> {
+    let request = parse_job_request(body).map_err(bad_input)?;
     let sources = match &request {
         JobRequest::Json { source, .. }
         | JobRequest::Parquet { source, .. }
@@ -91,21 +92,22 @@ pub fn plan_job(
     min_bytes_per_node: Option<u64>,
     hash_reducers: Option<u32>,
     job_body: &str,
-) -> Result<JobPlan, String> {
+) -> WcolResult<JobPlan> {
     let host_stream_cap = wcol_exec::transport::stream_pool::MAX_STREAM_INPUT_PORTS as u32;
     if max_nodes > host_stream_cap {
-        return Err(format!(
+        return Err(bad_input(format!(
             "max_nodes {max_nodes} exceeds host limit of {host_stream_cap} input streams per node"
-        ));
+        )));
     }
     if let Some(reducers) = hash_reducers {
         if reducers > host_stream_cap {
-            return Err(format!(
+            return Err(bad_input(format!(
                 "hashReducers {reducers} exceeds host limit of {host_stream_cap}"
-            ));
+            )));
         }
     }
-    let config = job_config(max_nodes, min_bytes_per_node, hash_reducers, job_body)?;
+    let config =
+        job_config(max_nodes, min_bytes_per_node, hash_reducers, job_body).map_err(bad_input)?;
     match request {
         JobRequest::CreateModel {
             source,
@@ -114,7 +116,7 @@ pub fn plan_job(
             options,
             ..
         } => {
-            let ids = object_ids(&source.table, footers)?;
+            let ids = object_ids(&source.table, footers).map_err(bad_input)?;
             check_from(query_sql, &source.table)?;
             let (mut exec, plan, columns) = plan_query_job(
                 query_sql,
@@ -124,15 +126,14 @@ pub fn plan_job(
                 &config,
             )?;
             let WcolPhysicalPlan::Scans(plan) = &plan else {
-                return Err("CREATE MODEL query must produce rows".into());
+                return Err(refuse("CREATE MODEL query must produce rows"));
             };
             let unordered_rows =
                 matches!(&plan.shape, Shape::Rows { sort, limit: None, .. } if sort.is_empty());
             if !unordered_rows {
-                return Err(
-                    "CREATE MODEL requires an unordered, unaggregated row query without LIMIT"
-                        .into(),
-                );
+                return Err(refuse(
+                    "CREATE MODEL requires an unordered, unaggregated row query without LIMIT",
+                ));
             }
             if let ExecutionPlan::Graph {
                 tasks,
@@ -174,7 +175,7 @@ pub fn plan_job(
             row_cap,
             ..
         } => {
-            let ids = object_ids(&source.table, footers)?;
+            let ids = object_ids(&source.table, footers).map_err(bad_input)?;
             check_from(sql, &source.table)?;
             let objects = table_objects(&ids, footers);
             if let Some((mut exec, plan, columns)) =
@@ -211,7 +212,7 @@ pub fn plan_job(
             target_row_group_rows,
             ..
         } => {
-            let ids = object_ids(&source.table, footers)?;
+            let ids = object_ids(&source.table, footers).map_err(bad_input)?;
             let footer = &footers[0];
             let sql = export_sql(sql, &source.table);
             check_from(&sql, &source.table)?;
@@ -238,7 +239,7 @@ pub fn plan_job(
             let workers =
                 workers_for_target_file(estimated, *target_file_bytes, max_nodes as usize) as u32;
             let mut config = PhysicalPlannerConfig::for_coordinator(workers.max(1));
-            apply_planner_hints(&mut config, job_body)?;
+            apply_planner_hints(&mut config, job_body).map_err(bad_input)?;
             if let Some(reducers) = hash_reducers {
                 config.hash_aggregate.reducers = Some(reducers);
             }
@@ -250,12 +251,12 @@ pub fn plan_job(
                 // `partitionBy` names output columns, which only the plan knows: plan once to
                 // learn them, then again with the sink told which ordinals split the files.
                 let names: Vec<String> = planned.2.iter().map(|col| col.name.clone()).collect();
-                config.partition_columns = request.bind_partition_by(&names)?;
+                config.partition_columns = request.bind_partition_by(&names).map_err(bad_input)?;
                 planned = plan_query_job(&sql, &objects, config.max_nodes, batch_rows, &config)?;
             }
             let (exec, plan, columns) = planned;
             let WcolPhysicalPlan::Scans(plan) = &plan else {
-                return Err("a footer-only answer has no Parquet export".into());
+                return Err(refuse("a footer-only answer has no Parquet export"));
             };
             let layout = if partition_by.is_empty() {
                 parse_layout_from_job(job_body).unwrap_or_else(|| {
@@ -376,14 +377,26 @@ fn table_objects<'a>(ids: &'a [String], footers: &'a [Plan]) -> Vec<(&'a str, &'
     ids.iter().map(String::as_str).zip(footers).collect()
 }
 
-/// `FROM` must name the table in `sources`.
-fn check_from(sql: &str, table: &str) -> Result<(), String> {
+/// `FROM` must name the table in `sources`. SQL the parser cannot read is refused, as
+/// planning it refuses it.
+fn check_from(sql: &str, table: &str) -> WcolResult<()> {
     let query = crate::plan::sql_parser::parse_sql_v0(sql)
-        .map_err(|err| format!("sql: {} at {}", err.msg, err.at))?;
+        .map_err(|err| refuse(format!("sql: {} at {}", err.msg, err.at)))?;
     if query.from.0 != table {
-        return Err(format!("FROM {} is not a table in sources", query.from.0));
+        return Err(bad_input(format!(
+            "FROM {} is not a table in sources",
+            query.from.0
+        )));
     }
     Ok(())
+}
+
+fn refuse(message: impl Into<std::borrow::Cow<'static, str>>) -> WcolError {
+    WcolError::new(ErrorClass::Refused, message)
+}
+
+fn bad_input(message: impl Into<std::borrow::Cow<'static, str>>) -> WcolError {
+    WcolError::new(ErrorClass::BadInput, message)
 }
 
 /// `{"kind":..,"sources":[{"bucket":..,"key":..} | {"url":..}]}` for the host.
@@ -566,18 +579,19 @@ pub struct PlanRequest<'a> {
 /// Host input: `u32` max nodes, `u32` batch rows, bytes job JSON, `u32` footer count, then
 /// per footer `u64` file size and bytes footer (in [`job_sources`] order). Optional trailing
 /// `u32` min bytes per node; a second trailing `u32` is a hash-reducer override (`0` omits).
-fn parse_plan_request(input: &[u8]) -> Result<PlanRequest<'_>, String> {
+fn parse_plan_request(input: &[u8]) -> WcolResult<PlanRequest<'_>> {
     let mut cur = input;
     let max_nodes = take_u32(&mut cur)?;
     let batch_rows = take_u32(&mut cur)?;
-    let body = std::str::from_utf8(take_bytes(&mut cur)?).map_err(|_| "job is not UTF-8")?;
+    let body =
+        std::str::from_utf8(take_bytes(&mut cur)?).map_err(|_| bad_input("job is not UTF-8"))?;
     let count = take_u32(&mut cur)? as usize;
     let mut footers = Vec::with_capacity(count.min(1024));
     for _ in 0..count {
         let file_size = take_u64(&mut cur)?;
         let footer = take_bytes(&mut cur)?;
         let plan = wcol_parquet::plan_footer(footer, file_size)
-            .map_err(|err| format!("parquet footer: {err:?}"))?;
+            .map_err(|err| WcolError::from(err).context("parquet footer"))?;
         footers.push(plan);
     }
     let min_raw = if cur.is_empty() {
@@ -596,7 +610,7 @@ fn parse_plan_request(input: &[u8]) -> Result<PlanRequest<'_>, String> {
     let min_bytes_per_node = match (min_raw, hash_raw) {
         (None, None) => None,
         (Some(0), Some(_)) => None,
-        (Some(0), None) => return Err("min_bytes_per_node must be at least 1".into()),
+        (Some(0), None) => return Err(bad_input("min_bytes_per_node must be at least 1")),
         (Some(bytes), _) => Some(u64::from(bytes)),
         (None, Some(_)) => None,
     };
@@ -611,7 +625,7 @@ fn parse_plan_request(input: &[u8]) -> Result<PlanRequest<'_>, String> {
 }
 
 /// [`parse_plan_request`] input → [`encode_job_plan`] output.
-pub fn plan_job_wire(input: &[u8]) -> Result<Vec<u8>, String> {
+pub fn plan_job_wire(input: &[u8]) -> WcolResult<Vec<u8>> {
     let request = parse_plan_request(input)?;
     let (job, _) = job_sources(request.body)?;
     Ok(encode_job_plan(&plan_job(
@@ -631,7 +645,7 @@ pub fn plan_job_wire(input: &[u8]) -> Result<Vec<u8>, String> {
 pub fn plan_job_late_read(
     request: &PlanRequest<'_>,
     picked: &[u8],
-) -> Result<(ExecutionPlan, Vec<ResultColumn>), String> {
+) -> WcolResult<(ExecutionPlan, Vec<ResultColumn>)> {
     let (job, _) = job_sources(request.body)?;
     let (source, sql, output) = match &job {
         JobRequest::Json { source, sql, .. } => (source, sql.clone(), LateOutput::Rows),
@@ -649,13 +663,14 @@ pub fn plan_job_late_read(
         ),
         JobRequest::CreateModel { .. } => return Err("a model reads no rows late".into()),
     };
-    let ids = object_ids(&source.table, &request.footers)?;
+    let ids = object_ids(&source.table, &request.footers).map_err(bad_input)?;
     let config = job_config(
         request.max_nodes,
         request.min_bytes_per_node,
         request.hash_reducers,
         request.body,
-    )?;
+    )
+    .map_err(bad_input)?;
     let objects = table_objects(&ids, &request.footers);
     let (mut exec, columns) =
         plan_late_read(&sql, &objects, picked, request.batch_rows, &config, output)?;
@@ -676,7 +691,7 @@ pub fn plan_job_late_read(
 /// The read-back graph of a late job, with its result columns (as [`encode_graph_with_columns`]
 /// writes them). Input: bytes of the pick graph's root row frames, then the job's
 /// [`parse_plan_request`] input.
-pub fn plan_late_read_wire(input: &[u8]) -> Result<Vec<u8>, String> {
+pub fn plan_late_read_wire(input: &[u8]) -> WcolResult<Vec<u8>> {
     let mut cur = input;
     let picked = take_bytes(&mut cur)?;
     let (exec, columns) = plan_job_late_read(&parse_plan_request(cur)?, picked)?;
@@ -723,7 +738,7 @@ fn apply_planner_hints(config: &mut PhysicalPlannerConfig, body: &str) -> Result
 
 /// Host input: `u32` footer count, then per footer `u64` file_size + bytes thrift footer.
 /// Page copy reads only the footers, and each file's size places its footer.
-pub fn concat_program_wire(input: &[u8]) -> Result<Vec<u8>, String> {
+pub fn concat_program_wire(input: &[u8]) -> WcolResult<Vec<u8>> {
     let mut cur = input;
     let count = take_u32(&mut cur)? as usize;
     let mut footers = Vec::with_capacity(count);
@@ -731,10 +746,11 @@ pub fn concat_program_wire(input: &[u8]) -> Result<Vec<u8>, String> {
         let file_size = take_u64(&mut cur)?;
         let footer_bytes = take_bytes(&mut cur)?;
         let plan = wcol_parquet::plan_footer(footer_bytes, file_size)
-            .map_err(|err| format!("footer: {err}"))?;
+            .map_err(|err| WcolError::from(err).context("footer"))?;
         footers.push(plan);
     }
-    crate::plan::parquet_concat::concat_program_from_footers(&footers)
+    // Shards of one export that do not concatenate are the job's data, not the planner's.
+    crate::plan::parquet_concat::concat_program_from_footers(&footers).map_err(bad_input)
 }
 
 /// Host requests' fields: little-endian integers, and bytes after their `u32` length.

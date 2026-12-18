@@ -5,6 +5,7 @@
 use crate::plan::output_plan::{OutputFinalizer, OutputPlan};
 use crate::plan::physical_plan::{CrossSlot, PhysicalPlannerConfig};
 use crate::plan::query_dispatch::NodeProgram;
+use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_exec::tasks::finalise::coordinator::CoordinatorStep;
 use wcol_exec::tasks::finalise::json::{rows_json, ResultColumn};
 use wcol_exec::tasks::finalise::{encode_finalise_program, FinaliseInput, FinaliseProgram};
@@ -12,15 +13,17 @@ use wcol_exec::tasks::reduce::program::{HashReducerProgram, SpillTarget};
 use wcol_exec::tasks::scan::program::{encode_scan_program, ScanProgram};
 use wcol_exec::transport::stream_pool::{MAX_STREAM_INPUT_PORTS, MAX_STREAM_OUTPUT_PORTS};
 
-/// One node isolate may attach at most this many ingress/egress streams (`createStreamPool`).
-fn check_stream_pool_layout(inputs: u32, outputs: u32, role: &str) -> Result<(), String> {
+/// One node isolate may attach at most this many ingress/egress streams (`createStreamPool`):
+/// a graph that needs more is refused.
+fn check_stream_pool_layout(inputs: u32, outputs: u32, role: &str) -> WcolResult<()> {
+    let refuse = |message| Err(WcolError::new(ErrorClass::Refused, message));
     if inputs as usize > MAX_STREAM_INPUT_PORTS {
-        return Err(format!(
+        return refuse(format!(
             "{role} needs {inputs} input streams; host limit is {MAX_STREAM_INPUT_PORTS}"
         ));
     }
     if outputs as usize > MAX_STREAM_OUTPUT_PORTS {
-        return Err(format!(
+        return refuse(format!(
             "{role} needs {outputs} output streams; host limit is {MAX_STREAM_OUTPUT_PORTS}"
         ));
     }
@@ -173,7 +176,7 @@ pub fn attach_output_plan(
     exec: ExecutionPlan,
     output: OutputPlan,
     finalizer: OutputFinalizer,
-) -> Result<ExecutionPlan, String> {
+) -> WcolResult<ExecutionPlan> {
     let ExecutionPlan::Graph {
         tasks,
         edges,
@@ -182,7 +185,10 @@ pub fn attach_output_plan(
         ..
     } = exec
     else {
-        return Err("a footer answer has no output plan".into());
+        return Err(WcolError::new(
+            ErrorClass::Refused,
+            "a footer answer has no output plan",
+        ));
     };
     Ok(ExecutionPlan::Graph {
         tasks,

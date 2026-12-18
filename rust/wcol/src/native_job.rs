@@ -8,6 +8,7 @@ use std::fs::File;
 use std::os::unix::fs::FileExt;
 
 use serde_json::{json, Map, Value};
+use wcol_data::error::WcolResult;
 use wcol_exec::tasks::finalise::json::rows_json;
 use wcol_parquet::{plan_footer, Plan};
 use wcol_plan::plan::execution_graph::result_json;
@@ -92,7 +93,7 @@ pub fn footer(file: &File) -> Result<Plan, String> {
 }
 
 /// Plan `request`'s job.
-pub fn plan(request: &PlanRequest<'_>) -> Result<JobPlan, String> {
+pub fn plan(request: &PlanRequest<'_>) -> WcolResult<JobPlan> {
     let (job, _) = job_sources(request.body)?;
     plan_job(
         &job,

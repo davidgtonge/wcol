@@ -12,7 +12,7 @@
 use std::cell::RefCell;
 use std::slice;
 
-use wcol_data::error::WcolError;
+use wcol_data::error::{ErrorClass, WcolError};
 use wcol_exec::ffi::memory::{clear_last_error, set_last_error};
 
 thread_local! {
@@ -27,13 +27,16 @@ pub unsafe extern "C" fn wcol_job_sources(ptr: *const u8, len: u32) -> u32 {
         return ffi_fail("empty job body");
     }
     let Ok(body) = std::str::from_utf8(slice::from_raw_parts(ptr, len as usize)) else {
-        return ffi_fail("job body is not UTF-8");
+        return fail(WcolError::new(
+            ErrorClass::BadInput,
+            "job body is not UTF-8",
+        ));
     };
     match crate::plan::job_plan::job_sources(body) {
         Ok((request, sources)) => set_plan_output(
             crate::plan::job_plan::job_sources_json(&request, &sources).into_bytes(),
         ),
-        Err(err) => ffi_fail_msg(format!("job: {err}")),
+        Err(err) => fail(err.context("job")),
     }
 }
 
@@ -45,7 +48,7 @@ pub unsafe extern "C" fn wcol_concat_program(ptr: *const u8, len: u32) -> u32 {
     }
     match crate::plan::job_plan::concat_program_wire(slice::from_raw_parts(ptr, len as usize)) {
         Ok(out) => set_plan_output(out),
-        Err(err) => ffi_fail_msg(format!("concat program: {err}")),
+        Err(err) => fail(err.context("concat program")),
     }
 }
 
@@ -58,7 +61,7 @@ pub unsafe extern "C" fn wcol_plan_job(ptr: *const u8, len: u32) -> u32 {
     }
     match crate::plan::job_plan::plan_job_wire(slice::from_raw_parts(ptr, len as usize)) {
         Ok(out) => set_plan_output(out),
-        Err(err) => ffi_fail_msg(format!("plan job: {err}")),
+        Err(err) => fail(err.context("plan job")),
     }
 }
 
@@ -72,7 +75,7 @@ pub unsafe extern "C" fn wcol_plan_late_read(ptr: *const u8, len: u32) -> u32 {
     }
     match crate::plan::job_plan::plan_late_read_wire(slice::from_raw_parts(ptr, len as usize)) {
         Ok(out) => set_plan_output(out),
-        Err(err) => ffi_fail_msg(format!("plan late read: {err}")),
+        Err(err) => fail(err.context("plan late read")),
     }
 }
 
@@ -114,11 +117,10 @@ pub static EXPORTED_FFI: [FfiSymbol; EXPORTED_FFI_LEN] = [
 ];
 
 fn ffi_fail(msg: &'static str) -> u32 {
-    set_last_error(WcolError::from(msg));
-    0
+    fail(WcolError::from(msg))
 }
 
-fn ffi_fail_msg(msg: impl Into<String>) -> u32 {
-    set_last_error(WcolError::msg(msg));
+fn fail(err: WcolError) -> u32 {
+    set_last_error(err);
     0
 }

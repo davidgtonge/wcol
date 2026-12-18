@@ -26,7 +26,7 @@ fn ffi_fail(msg: &'static str) -> u32 {
 }
 
 fn ffi_fail_msg(msg: impl Into<String>) -> u32 {
-    set_last_error(WcolError::msg(msg));
+    set_last_error(WcolError::from(msg.into()));
     0
 }
 

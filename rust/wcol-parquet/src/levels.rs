@@ -9,7 +9,7 @@
 //! [`Hybrid`] is plain data: the decoder's place in its input, which the caller passes again
 //! on each call. So it can be kept between steps, stop at any value, and resume.
 
-use crate::bytes::{le, take, uleb128, unpack8};
+use crate::bytes::{le, take, uleb128};
 use crate::Malformed;
 
 /// Where a hybrid decoder is in its input, and in the run it is part-way through.
@@ -237,20 +237,56 @@ impl Hybrid {
     /// Unpack up to `out.len()` of the run's `left` values, from group `group` past its first
     /// `skip`, a whole group at a time. Returns how many were written.
     fn unpack(&self, input: &[u8], group: usize, left: usize, skip: u8, out: &mut [u32]) -> usize {
-        let width = usize::from(self.width);
         let n = left.min(out.len());
-        let (mut written, mut at, mut skip) = (0, group, usize::from(skip));
-        let mut values = [0u64; 8];
-        while written < n {
-            unpack8(&input[at..at + width], width, &mut values);
-            let take = (8 - skip).min(n - written);
-            for (o, &v) in out[written..written + take].iter_mut().zip(&values[skip..]) {
-                *o = v as u32;
-            }
-            written += take;
-            (at, skip) = (at + width, 0);
+        let (out, skip) = (&mut out[..n], usize::from(skip));
+        macro_rules! by_width {
+            ($($w:literal)*) => {
+                match self.width {
+                    $($w => unpack_groups::<$w>(input, group, skip, out),)*
+                    width => unreachable!("a hybrid width of {width} bits"),
+                }
+            };
         }
+        // Compiled for each width, so each value's place in its group is a constant.
+        by_width!(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32);
         n
+    }
+}
+
+/// Fill `out` with the values of `W` bits packed in groups from byte `group` of `input`, past
+/// the first group's first `skip`.
+#[inline(always)]
+fn unpack_groups<const W: usize>(input: &[u8], group: usize, skip: usize, mut out: &mut [u32]) {
+    let (mut at, mut skip, mut values) = (group, skip, [0u32; 8]);
+    while !out.is_empty() {
+        unpack_group::<W>(input, at, &mut values);
+        let take = (8 - skip).min(out.len());
+        let (head, rest) = out.split_at_mut(take);
+        head.copy_from_slice(&values[skip..skip + take]);
+        (out, at, skip) = (rest, at + W, 0);
+    }
+}
+
+/// The group of 8 values of `W` bits (at most 32) at byte `at` of `input`. Each is read as the
+/// 64-bit word from its first byte, which holds its at most 7 + 32 bits, in place when the
+/// input has the 40 bytes from `at` that the group's words span, as all but its last few
+/// groups do, and from a zero-padded copy otherwise.
+#[inline(always)]
+fn unpack_group<const W: usize>(input: &[u8], at: usize, out: &mut [u32; 8]) {
+    let mut padded = [0u8; 40];
+    let window: &[u8; 40] = match input.get(at..at + 40) {
+        Some(bytes) => bytes.try_into().expect("40 bytes"),
+        None => {
+            let rest = &input[at..];
+            padded[..rest.len()].copy_from_slice(rest);
+            &padded
+        }
+    };
+    let mask = (1u64 << W) - 1;
+    for (i, value) in out.iter_mut().enumerate() {
+        let bit = i * W;
+        let (word, _) = window[bit / 8..].split_first_chunk::<8>().expect("8 bytes");
+        *value = (u64::from_le_bytes(*word) >> (bit % 8) & mask) as u32;
     }
 }
 

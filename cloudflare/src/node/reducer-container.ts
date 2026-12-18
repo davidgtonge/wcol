@@ -11,6 +11,8 @@
 import { DurableObject } from "cloudflare:workers";
 import { DEFAULT_CONTAINER_INSTANCE, type ContainerInstance } from "./containers.ts";
 import { coloOnce } from "../colo.ts";
+import { createNodeWasm } from "../wasm.ts";
+import { exportReducerOutput, reducerExport, type ReducerExport } from "./reducer-export.ts";
 import type { ReducerPlacementFacts } from "./types.ts";
 import type { AcceptScanEdgeParams, GraphTaskEnv, HashAttemptParams, PrepareReducerHandle, PrepareReducerParams } from "./types.ts";
 
@@ -63,9 +65,29 @@ export class WcolReducer extends DurableObject<GraphTaskEnv> {
     this.expectedScans = params.expectedScans;
     this.opened.clear();
     // The output request is opened before scans are let in, so it is waiting when they send.
-    const body = this.output();
+    const output = this.output();
+    const target = reducerExport(params);
+    const body = target ? this.exported(output, target) : output;
     this.started.open();
     return { ready: true, invokedSlots: [params.slot], body };
+  }
+
+  /**
+   * An exporting reducer's body: the part's receipt, once the container's output has been
+   * exported here as a node reducer exports its own (`exportReducerOutput`). The container
+   * has no R2 binding, so its rows are uploaded from this object.
+   */
+  private exported(output: ReadableStream<Uint8Array>, target: ReducerExport): ReadableStream<Uint8Array> {
+    const part = exportReducerOutput(this.env, createNodeWasm, target, (write) =>
+      output.pipeTo(new WritableStream({ write: (chunk) => write(0, chunk) })),
+    );
+    this.ctx.waitUntil(part.catch(() => undefined));
+    return new ReadableStream<Uint8Array>({
+      async pull(controller) {
+        controller.enqueue(new TextEncoder().encode(JSON.stringify({ parquetPart: await part })));
+        controller.close();
+      },
+    });
   }
 
   async placement(): Promise<ReducerPlacementFacts> {

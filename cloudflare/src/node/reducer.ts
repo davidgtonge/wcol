@@ -1,11 +1,8 @@
 /** Hash reducers: hold the ingress session, accept scan edges, and run the reducer program. */
 import { createReducerIngressSession } from "../../../src/runtime/host/scan-edge-session.ts";
-import { runStreamPool } from "../../../src/runtime/host/run-stream-pool.ts";
 import { createHostBytes } from "../../../src/runtime/host/host-bytes.ts";
 import { drainReadable } from "../../../src/runtime/host/ports/rpc.ts";
 import { createPoolInputLatch } from "../../../src/runtime/host/pool-streams.ts";
-import { r2BindingSession } from "../r2.ts";
-import { finishParquetShard, ParquetUploadSink } from "../../../src/runtime/host/parquet-upload-sink.ts";
 import { EDGE_READ_AHEAD, portBytes } from "../../../src/runtime/host/port-budget.ts";
 import {
   releaseHashIngress,
@@ -18,7 +15,8 @@ import {
   type RunTaskParams,
 } from "./types.ts";
 import { admitObjectKey, traceObjectKey } from "./records.ts";
-import { eventLoopYield, outputBucketFor, runProgram, streamed } from "./program.ts";
+import { runProgram, streamed } from "./program.ts";
+import { exportReducerOutput, reducerExport } from "./reducer-export.ts";
 
 function requireHashSession(holder: HashIngressHolder, params: HashAttemptParams) {
   const session = holder.session;
@@ -95,38 +93,9 @@ export async function prepareReducerOnNode(options: PrepareReducerOnNodeOptions)
           poolLayout: { inputs: session.expectedScans, outputs: 1 },
         });
       try {
-        if (params.exportObjectKey && params.exportProgram) {
-          const bucket = outputBucketFor(env, "");
-          const uploadSession = r2BindingSession(bucket, params.exportObjectKey);
-          const sink = new ParquetUploadSink(uploadSession, params.exportObjectKey);
-          const rangeWorker = params.exportProgram === params.program;
-          if (rangeWorker) {
-            await runReducer(sink.writePort);
-          } else {
-            const exportLatch = createPoolInputLatch();
-            const { readable, writable } = new TransformStream<Uint8Array, Uint8Array>();
-            exportLatch.attachInput(0, readable);
-            const wasm = await options.wasm.load();
-            const exportWork = runStreamPool({
-              wasm,
-              plan: params.exportProgram,
-              layout: { inputs: 1, outputs: 1 },
-              inputLatch: exportLatch,
-              host: {
-                writePort: sink.writePort,
-                yield: eventLoopYield,
-              },
-            });
-            await runReducer(async (_port, chunk) => {
-              const writer = writable.getWriter();
-              await writer.write(chunk);
-              writer.releaseLock();
-            });
-            await writable.close();
-            exportLatch.sealInput(0);
-            await exportWork;
-          }
-          const parquetPart = await finishParquetShard(sink, params.exportObjectKey, params.taskId);
+        const target = reducerExport(params);
+        if (target) {
+          const parquetPart = await exportReducerOutput(env, () => options.wasm.load(), target, runReducer);
           await write(new TextEncoder().encode(JSON.stringify({ parquetPart })));
           return;
         }

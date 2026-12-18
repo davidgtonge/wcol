@@ -1,5 +1,5 @@
-//! Checks of a logical plan, and the shape it runs as once placed: a footer-only answer, or
-//! scans and what runs after them.
+//! Checks of a logical plan, its answer from the footer alone when it has one, and otherwise
+//! the shape that runs after its scans.
 
 use super::*;
 use wcol_exec::program::types::{check_aggregates, GroupValue};

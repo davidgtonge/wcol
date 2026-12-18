@@ -88,9 +88,8 @@ use wcol_exec::program::compute::Computed;
 #[derive(Clone, Debug, PartialEq)]
 pub enum WcolPhysicalPlan {
     /// The footer answers alone: each aggregate's value, in order. No scan runs.
-    Footer {
-        values: Vec<i64>,
-    },
+    Footer { values: Vec<i64> },
+    /// Scans, and what runs after them.
     Scans(ScanPlan),
 }
 

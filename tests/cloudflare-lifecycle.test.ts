@@ -1,7 +1,8 @@
 import { strict as assert } from "node:assert";
 import { describe, it } from "node:test";
+import { loadPrepared } from "../cloudflare/src/coordinator/plan.ts";
 import { publishModel, publishParquet, publishedPointerMatches } from "../cloudflare/src/coordinator/publish.ts";
-import { graphObjectKey, type GraphJobRecord } from "../cloudflare/src/coordinator/record.ts";
+import { graphObjectKey, type GraphJobRecord, type JobDescriptor } from "../cloudflare/src/coordinator/record.ts";
 import { abortHashAttemptOnNode, acceptScanEdgeOnNode, refuseScanEdge } from "../cloudflare/src/node/reducer.ts";
 import { destinationForPort } from "../cloudflare/src/node/scan.ts";
 import { createReducerIngressSession } from "../src/runtime/host/scan-edge-session.ts";
@@ -13,6 +14,8 @@ import {
   touchNodeLease,
 } from "../cloudflare/src/node/session.ts";
 import type { HashIngressHolder } from "../cloudflare/src/node/types.ts";
+import { WIRE_TAG_FOOTER_ROWS } from "../src/runtime/coordinator/execution-graph.ts";
+import { createMemoryR2SpillBucket } from "./helpers/memory-r2-spill-bucket.ts";
 
 describe("node execution lease", () => {
   it("rejects a second execution and ignores a stale release", () => {
@@ -162,6 +165,25 @@ describe("job publication", () => {
     await assert.rejects(() => publishModel(collision, record, 1, "segments", {
       centroids: [], features: [], means: [], scales: [], options: {},
     }, { iterations: 1, converged: false, inertia: 0 }), /model segments already exists/);
+  });
+});
+
+describe("job recovery", () => {
+  it("answers a footer job from its stored plan's rows", async () => {
+    const rows = [1, 2, 3];
+    const columns = [9, 8];
+    const wire = new Uint8Array([WIRE_TAG_FOOTER_ROWS, rows.length, 0, 0, 0, ...rows, columns.length, 0, 0, 0, ...columns]);
+    const OUTPUT = createMemoryR2SpillBucket();
+    OUTPUT.objects.set(graphObjectKey("job", "abc"), wire);
+    const descriptor: JobDescriptor = { fingerprint: "f", sources: [], rowCap: 10, byteCap: 100, kind: "json" };
+    const ctx = { env: { OUTPUT } } as unknown as Parameters<typeof loadPrepared>[0];
+    const prepared = await loadPrepared(ctx, "job", descriptor, "abc");
+    assert.equal(prepared.graph, null);
+    assert.deepEqual(prepared.plan.graph, {
+      kind: "footer",
+      rows: new Uint8Array(rows),
+      resultColumns: new Uint8Array(columns),
+    });
   });
 });
 

@@ -206,8 +206,7 @@ export async function pinsMatch(ctx: GraphJobContext, descriptor: JobDescriptor)
   return true;
 }
 
-function storedPlan(descriptor: JobDescriptor, graph: GraphPlan | null, graphWire: Uint8Array): JobPlan {
-  const executable = (graph ?? { kind: "footer", rows: new Uint8Array(), resultColumns: new Uint8Array() }) as ExecutionPlan;
+function storedPlan(descriptor: JobDescriptor, executable: ExecutionPlan, graphWire: Uint8Array): JobPlan {
   if (descriptor.kind === "parquet") {
     return {
       kind: "parquet",
@@ -230,10 +229,9 @@ export async function loadPrepared(ctx: GraphJobContext, jobId: string, descript
   const graphWire = await objectBytes(outputBucket(ctx.env), graphObjectKey(jobId, digest));
   if (!graphWire) throw new Error("job graph missing");
   const decoded = decodeExecutionPlanWire(graphWire);
-  const graph = decoded.kind === "graph" ? decoded : null;
   return {
-    plan: storedPlan(descriptor, graph, graphWire),
-    graph,
+    plan: storedPlan(descriptor, decoded, graphWire),
+    graph: decoded.kind === "graph" ? decoded : null,
     graphWire,
     descriptor,
     sources: descriptor.sources.map((source) => toTaskSource(source.location)),

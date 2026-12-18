@@ -36,6 +36,8 @@ async function runSuite(options: {
   minBytesPerNode?: number;
   requireMultiplex: boolean;
   groupSpill?: boolean;
+  /** The answer's input budget; the runner's default when absent. */
+  finalizerInputBytes?: number;
 }) {
   assert.ok(fs.existsSync(parquet), `missing ${parquet}`);
   const queries = loadQueries();
@@ -105,7 +107,7 @@ async function runSuite(options: {
         coordinator,
         planned,
         {
-          run: (plan) => runLocalGraph(plan, readAt),
+          run: (plan) => runLocalGraph(plan, readAt, { finalizerInputBytes: options.finalizerInputBytes }),
           planReadBack: (picked) => planLateRead(coordinator, request, picked),
         },
         Number.MAX_SAFE_INTEGER,
@@ -136,9 +138,21 @@ const ONE_ROW_GROUP = new Set(["Q36", "Q37", "Q38", "Q39", "Q40", "Q41", "Q42"])
 /** Unbounded GROUP BYs whose exchanged groups pass the JSON answer cap (exports in the ladder). */
 const JSON_TOO_LARGE = new Set(["S7", "S10"]);
 
+/**
+ * With one scan the root takes its partial groups before any LIMIT cuts them: Q18, Q32, Q33,
+ * Q34 and S10 send it 8–26 MiB, past the default 8 MiB. Raised, as the browser raises it to its
+ * memory, every answer here is checked; the guard itself is `finalizer-input-guard.test.ts`'s.
+ */
+const ONE_SCAN_INPUT_BYTES = 64 * 1024 * 1024;
+
 describe("clickbench on the local ABI host", { concurrency: 1 }, () => {
   it("runs every planner-supported query against hits_subset_500k", async () => {
-    const { unsupported, failures, ran } = await runSuite({ maxNodes: 1, hashReducers: 1, requireMultiplex: false });
+    const { unsupported, failures, ran } = await runSuite({
+      maxNodes: 1,
+      hashReducers: 1,
+      requireMultiplex: false,
+      finalizerInputBytes: ONE_SCAN_INPUT_BYTES,
+    });
     assert.deepEqual(unsupported, []);
     assert.ok(ran >= 50, `ran ${ran}`);
     assert.deepEqual(failures, []);

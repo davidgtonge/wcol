@@ -61,11 +61,12 @@ describe("job path boundaries (I11, I12, I14, I15)", () => {
     assert.ok(finish.includes("deleteAlarm"), "finishPrepared must clear the job alarm");
     assert.ok(finish.includes("stopped = true"), "lease renewal must not keep setInterval after stop");
     assert.ok(publish.includes("deleteAlarm"), "complete/fail must clear the job alarm");
-    const complete = publish.slice(publish.indexOf("async function completePublish"));
-    assert.ok(
-      !complete.slice(0, 600).includes("setAlarm"),
-      "completePublish must not re-arm after the job is done",
-    );
+    const sweep = read("cloudflare/src/coordinator/sweep.ts");
+    const at = sweep.indexOf("export async function jobEnded");
+    assert.ok(at >= 0, "jobEnded ends every terminal job");
+    const ended = sweep.slice(at, sweep.indexOf("\n}\n", at));
+    assert.ok(ended.includes("deleteAlarm"), "jobEnded must clear the job alarm");
+    assert.ok(!ended.includes("setAlarm"), "jobEnded must not re-arm after the job is done");
     assert.ok(node.includes("async alarm("), "node DOs need an alarm to abort orphaned hash attempts");
     assert.ok(node.includes("deleteAlarm"), "node DOs must drop the hash lease alarm after work");
   });

@@ -2,5 +2,4 @@
 //! does not change these kernels.
 
 pub mod delta;
-pub mod ids;
 pub mod plain;

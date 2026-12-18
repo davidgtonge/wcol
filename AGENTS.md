@@ -259,6 +259,27 @@ Caches, reservations and recorded positions are state with a lifetime. State the
 - **Reservations derive from the representation.** Size a buffer from what its contents actually need, and write down the bound it relies on. (One acceptance byte per entry, with every entry charged at least 4 bytes, is a quarter of the dictionary room, not all of it.)
 - **Storage does not move while positions into it are outstanding.** Grow or compact only at a boundary where nothing holds an index into it. (A tuple cache that grew mid-segment moved the slots its pending groups were about to fill.)
 
+### 15. State
+
+Every piece of state that outlives one call belongs to one of these areas. Name the area in review.
+
+| Area | Holds | Rule |
+| --- | --- | --- |
+| Plan | graph, task programs, job descriptor | Immutable. Written once, keyed by digest. Placement is part of it. |
+| Ledger | job record, durable task rows, checkpoints | The only execution truth. Every write is a transaction that checks the attempt. |
+| Leases and timers | leases, alarms, heartbeats, deadlines | Liveness only. May start or end an attempt. Never carry or place results. |
+| Outputs | attempt-named R2 objects, manifests, pointer | Immutable. Published once, by one pointer, in the fenced commit. |
+| Attempt state | task state machines and their Wasm instances, spill runs, in-memory run state | Lives and dies with one attempt. Keyed by job, attempt and task. Never shared across jobs. |
+| Transport | ports, slots, edges, pipes | Owned by the session or edge. Bounded. Sized by one function. |
+| Host resources | compiled modules, allocators, colo, isolate registry, thread pools | Derivable. No per-job data. May size work, never decide results. |
+| Telemetry | timings, traces, progress, profiles, live view | Write-only for execution. No decision reads it. |
+
+- **A Wasm instance is attempt state.** Its memory holds sessions, outputs and the last error. Cache the compiled module, give each object its own instance, and drop the instance after the attempt or a trap. (One coordinator instance per isolate let one job's trap fail the next job there.)
+- **Liveness is a heartbeat, not telemetry.** Every kind of task beats for its attempt as it makes progress, at a bounded rate, and the stall watchdog reads only those beats. (A watchdog that read progress telemetry failed working jobs whose scans, container reducers and finalizer wrote none.)
+- **Each fact has one home.** Do not copy a plan fact into the ledger or a ledger fact into a second key, and do not store what the status response can derive.
+- **A flag that changes where a result goes is a state transition.** Record it in the ledger.
+- **A value one host computes and another checks belongs on one side of the FFI.**
+
 ## Acceptance standard
 
 Before considering the work complete, ask:
@@ -271,6 +292,7 @@ Before considering the work complete, ask:
 6. Does the implementation follow the physical graph rather than reconstructing orchestration?
 7. Have obsolete code paths been removed?
 8. Is each byte moved only where it must be: borrowed, retained, or written to its destination?
+9. Does every piece of state live in one named area (section 15)?
 
 **Prefer the smallest coherent implementation that preserves the architecture and satisfies the correctness requirements.**
 

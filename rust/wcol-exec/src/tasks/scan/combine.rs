@@ -868,12 +868,19 @@ impl Keyed {
             0 => NO_GROUP,
             _ => self.ids[0],
         };
-        let kept = &self.kept;
-        for (row, group) in (rows.start..stop).zip(&mut self.groups[rows.start..stop]) {
-            *group = match kept[row >> 5] >> (row & 31) & 1 {
-                0 => NO_GROUP,
-                _ => id,
-            };
+        let (kept, groups) = (&self.kept, &mut self.groups);
+        groups[rows.start..stop].fill(NO_GROUP);
+        // A word of rows at a time: a whole word kept, as an unfiltered scan's are, at once.
+        for (w, bits) in words(rows.start..stop) {
+            let mut rest = kept[w] & bits;
+            if rest == u32::MAX {
+                groups[w << 5..][..32].fill(id);
+                continue;
+            }
+            while rest != 0 {
+                groups[(w << 5) + rest.trailing_zeros() as usize] = id;
+                rest &= rest - 1;
+            }
         }
         stop
     }

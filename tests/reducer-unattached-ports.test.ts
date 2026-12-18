@@ -55,7 +55,8 @@ function withTimeout<T>(work: Promise<T>, ms: number, diagnostics: () => unknown
 }
 
 describe("reducer progresses with unattached scan ports", { concurrency: 1 }, () => {
-  it("finishes the first six scanners before the other ports attach", { timeout: 60_000 }, async () => {
+  it("finishes the first six scanners before the other ports attach", { timeout: 60_000 }, async (t) => {
+    t.after(() => fs.rmSync(parquet, { force: true }));
     const duck = await (await DuckDBInstance.create(":memory:")).connect();
     const totalRows = PLANNED_SCANS * ROWS_PER_SCAN;
     await duck.run(
@@ -273,12 +274,12 @@ describe("reducer progresses with unattached scan ports", { concurrency: 1 }, ()
       const stop = new Error("test finished");
       await Promise.allSettled(aborts.map((abort) => abort(stop)));
       await Promise.allSettled(runningScans);
-      await fs.promises.unlink(parquet).catch(() => undefined);
     }
   });
 
-  it("drains productive streams while idle attached reads stay pending", { timeout: 60_000 }, async () => {
+  it("drains productive streams while idle attached reads stay pending", { timeout: 60_000 }, async (t) => {
     const idleParquet = path.join(os.tmpdir(), `wcol-idle-ports-${process.pid}.parquet`);
+    t.after(() => fs.rmSync(idleParquet, { force: true }));
     const duck = await (await DuckDBInstance.create(":memory:")).connect();
     const totalRows = PLANNED_SCANS * ROWS_PER_SCAN;
     await duck.run(
@@ -433,7 +434,6 @@ describe("reducer progresses with unattached scan ports", { concurrency: 1 }, ()
       await Promise.allSettled(aborts.map((abort) => abort(stop)));
       await Promise.allSettled(engines);
       await Promise.allSettled(running);
-      await fs.promises.unlink(idleParquet).catch(() => undefined);
     }
   });
 });

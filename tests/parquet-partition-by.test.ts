@@ -90,11 +90,13 @@ async function exportPartitioned(
 
 async function sourceFile(sql: string): Promise<Buffer> {
   const file = path.join(os.tmpdir(), `wcol-partition-src-${process.pid}-${Math.random().toString(36).slice(2)}.parquet`);
-  const duck = await (await DuckDBInstance.create(":memory:")).connect();
-  await duck.run(`COPY (${sql}) TO '${file}' (FORMAT PARQUET, ROW_GROUP_SIZE 10000)`);
-  const bytes = fs.readFileSync(file);
-  fs.unlinkSync(file);
-  return bytes;
+  try {
+    const duck = await (await DuckDBInstance.create(":memory:")).connect();
+    await duck.run(`COPY (${sql}) TO '${file}' (FORMAT PARQUET, ROW_GROUP_SIZE 10000)`);
+    return fs.readFileSync(file);
+  } finally {
+    fs.rmSync(file, { force: true });
+  }
 }
 
 /** Write the objects under a temp dir and read them as one Hive-partitioned table. */

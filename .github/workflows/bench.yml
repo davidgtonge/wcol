@@ -1,0 +1,116 @@
+name: Bench
+
+# WCOL natively against DuckDB's CLI on full ClickBench hits, on x86-64 and arm64
+# (docs/ci.md). It downloads about 15 GB, so it runs on main, by hand, and on pull requests
+# labelled `bench`. It fails on a wrong answer, a refusal or a crash, never on speed.
+on:
+  push:
+    branches: [main, ci-bench]
+  workflow_dispatch:
+  pull_request:
+    types: [opened, synchronize, reopened, labeled]
+
+concurrency:
+  group: bench-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  full-hits:
+    name: full hits (${{ matrix.arch }})
+    if: >-
+      github.event_name != 'pull_request' ||
+      (contains(github.event.pull_request.labels.*.name, 'bench') &&
+       (github.event.action != 'labeled' || github.event.label.name == 'bench'))
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: x86-64
+            duckdb: duckdb-cli-linux-amd64.tar.gz
+            duckdb-sha256: b676268be4d39e4e41a904442c9796c9914e645cc085c7505f048f2c992b5eca
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+            duckdb: duckdb-cli-linux-arm64.tar.gz
+            duckdb-sha256: 84e37891fcc45c887e30220f51a4914995cd8174139e87f8efd311ac83c956a7
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 180
+    env:
+      # ClickBench publishes DuckDB 2.0.1.
+      DUCKDB_VERSION: v2.0.1
+      HITS_URL: https://datasets.clickhouse.com/hits_compatible/hits.parquet
+    steps:
+      - uses: actions/checkout@v4
+      - name: Machine
+        run: |
+          nproc; free -g; df -h
+          lscpu | grep -E 'Model name|Vendor ID|Flags' | cut -c1-200
+      - name: Rust toolchain
+        working-directory: rust
+        run: rustup show active-toolchain
+      # The answers job in ci.yml builds the same native_bench.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
+          shared-key: native-bench-${{ matrix.arch }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install
+        run: npm ci
+      - name: Build native_bench
+        working-directory: rust
+        run: cargo build --release -p wcol --features native,alloc-track-native --bin native_bench
+      - name: DuckDB CLI
+        run: |
+          curl -fsSL --retry 5 -o "$RUNNER_TEMP/duckdb.tar.gz" "https://github.com/duckdb/duckdb/releases/download/$DUCKDB_VERSION/${{ matrix.duckdb }}"
+          echo "${{ matrix.duckdb-sha256 }}  $RUNNER_TEMP/duckdb.tar.gz" | sha256sum -c
+          mkdir -p "$RUNNER_TEMP/duckdb"
+          tar -xzf "$RUNNER_TEMP/duckdb.tar.gz" -C "$RUNNER_TEMP/duckdb"
+          ls -la "$RUNNER_TEMP/duckdb"
+          echo "$RUNNER_TEMP/duckdb" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/duckdb/duckdb" --version
+      # The file and both engines' spill go on the disk with the most room.
+      - name: Disk
+        run: |
+          (df --output=avail,target -B1G / /mnt 2>/dev/null || true) | tail -n +2 | sort -n | tee "$RUNNER_TEMP/disks"
+          disk=$(tail -1 "$RUNNER_TEMP/disks" | awk '{print $2}')
+          sudo mkdir -p "$disk/bench"
+          sudo chown "$(id -u):$(id -g)" "$disk/bench"
+          echo "BENCH_DIR=$disk/bench" >> "$GITHUB_ENV"
+      - name: Full hits
+        run: |
+          start=$(date +%s)
+          curl -fsSL --retry 5 --retry-all-errors -o "$BENCH_DIR/hits.parquet" "$HITS_URL"
+          echo "$(stat -c %s "$BENCH_DIR/hits.parquet") bytes in $(( $(date +%s) - start )) s"
+          df -h "$BENCH_DIR"
+      - name: Latest main run
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          run=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow bench.yml --branch main --status success --limit 1 --json databaseId -q '.[0].databaseId // empty')
+          if [ -n "$run" ] && gh run download "$run" --repo "$GITHUB_REPOSITORY" --name "bench-${{ matrix.arch }}" --dir "$RUNNER_TEMP/previous"; then
+            echo "PREVIOUS=$(ls "$RUNNER_TEMP"/previous/*.jsonl | head -1)" >> "$GITHUB_ENV"
+          else
+            echo "no successful main run to compare with"
+          fi
+      # 12 GiB each of the runner's 16 GB, as ClickBench gives DuckDB the machine; a process past
+      # 13 GiB resident is stopped before it can take the runner down.
+      - name: WCOL against DuckDB
+        env:
+          RUNS: 3
+          THREADS: 4
+          BUDGET_GIB: 12
+          KILL_GIB: 13
+          MIN_FREE_GIB: 5
+        run: SPILL_ROOT="$BENCH_DIR/spill" npx tsx scripts/native-vs-duckdb.ts "$BENCH_DIR/hits.parquet"
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: bench-${{ matrix.arch }}
+          path: data/native-vs-duckdb/

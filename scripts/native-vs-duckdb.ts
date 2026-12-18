@@ -5,35 +5,36 @@
  *   npx tsx scripts/native-vs-duckdb.ts <file.parquet>
  *
  * Env: `ONLY` (`Q32,Q33`), `RUNS` (2), `THREADS` (4), `IO_THREADS` (WCOL's I/O pool threads,
- * its default unset), `BUDGET_GIB` (2), `KILL_GIB` (6),
+ * its default unset), `BUDGET_GIB` (2), `KILL_GIB` (6), `MIN_FREE_GIB` (20),
  * `ORACLE_CACHE` (`data/oracle-cache`), `SPILL_ROOT` (a directory in the system's temporary one),
  * `DUCKDB` (`skip` runs WCOL alone, as where DuckDB has not been cleared to run on the file),
  * `NATIVE_BENCH` (a `native_bench` built elsewhere, such as a baseline's, run instead of this
- * checkout's).
+ * checkout's), `PREVIOUS` (an earlier run's results, whose ratios the summary compares).
  *
  * Every engine process is measured the same way, with no allocator environment variables
  * (`Malloc*`, `MALLOC_*`): any inherited ones are dropped, so each engine runs on its own
- * allocator's defaults.
+ * allocator's defaults. The OS's counts are read once the process has exited and before it is
+ * reaped (a reaped pid has none, and a reused one would be another process's), on macOS from
+ * `proc_pid_rusage` and on Linux from `/proc/<pid>/io`.
  * - **footprint peak:** the process's physical footprint at its highest, as the kernel keeps it
  *   (`ri_lifetime_max_phys_footprint`, what `/usr/bin/time -l` prints as peak memory footprint).
  *   This is the process measure: resident pages an allocator has freed stay counted until the
  *   OS reclaims them, so the resident peak of a process that runs a query several times climbs
- *   across the runs, while the footprint drops them;
+ *   across the runs, while the footprint drops them. Linux keeps none: `null` there;
  * - **resident peak:** the process's `ru_maxrss`, beside it; the process is killed past
  *   `KILL_GIB` resident, polled;
  * - **peak temporary bytes:** the bytes allocated under the engine's own spill directory,
  *   polled every `POLL_MS`. Each starts empty: WCOL's is its `TMPDIR`, under which a run makes
  *   its spill directory; DuckDB's is its `temp_directory`;
- * - **bytes written, as the OS counts them:** macOS's counts for the process, from
- *   `proc_pid_rusage` once it has exited and before it is reaped (a reaped pid has none, and a
- *   reused one would be another process's). `ri_logical_writes` counts every byte the process
- *   wrote, file metadata included: on full hits, 1–5% over WCOL's own count of its spill bytes.
- *   `ri_diskio_byteswritten` counts what reached the disk: it misses bytes deleted or
- *   overwritten before they were flushed, so it is lower, much lower for an engine that
+ * - **bytes written, as the OS counts them.** On macOS, `ri_logical_writes` counts every byte
+ *   the process wrote, file metadata included: on full hits, 1–5% over WCOL's own count of its
+ *   spill bytes. `ri_diskio_byteswritten` counts what reached the disk: it misses bytes deleted
+ *   or overwritten before they were flushed, so it is lower, much lower for an engine that
  *   reuses its temporary blocks. On a 1 GiB `dd` the disk count was exact and the logical one
- *   0.8% over. A process runs several executions, so both are divided by them: WCOL's
- *   `native_bench` runs a query once counting allocations, then `RUNS` times timed; DuckDB runs
- *   it `RUNS` times.
+ *   0.8% over. On Linux they are `wchar`, every byte passed to a write, and `write_bytes`, every
+ *   byte sent to the storage layer, counted when its page is dirtied, so deleted spill counts
+ *   too. A process runs several executions, so both are divided by them: WCOL's `native_bench`
+ *   runs a query once counting allocations, then `RUNS` times timed; DuckDB runs it `RUNS` times.
  *
  * WCOL also reports, from its fastest run, its grants and its combiners' and reducers' traffic
  * with the reducers' spill counters, and for each timed run its own count of the bytes it
@@ -43,6 +44,11 @@
  *
  * Disk: a run is stopped, and so is the driver, when free space falls under `MIN_FREE_GIB`.
  * Time it only under the brief's `flock`, at a load under 3; each query's load is recorded.
+ *
+ * It ends with a Markdown table of each query's times, their ratio and WCOL's verdict, and the
+ * ratios' geometric mean, also written to `GITHUB_STEP_SUMMARY` when set. It fails if any
+ * answer differs, any query is refused, or either engine fails or is stopped; never on speed.
+ * CI's `bench` workflow runs it on full hits on x86-64 and arm64 (`docs/ci.md`).
  */
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -60,7 +66,7 @@ const IO_THREADS = process.env.IO_THREADS;
 const BUDGET_GIB = Number(process.env.BUDGET_GIB ?? 2);
 const KILL_GIB = Number(process.env.KILL_GIB ?? 6);
 const DUCKDB = process.env.DUCKDB !== "skip";
-const MIN_FREE_GIB = 20;
+const MIN_FREE_GIB = Number(process.env.MIN_FREE_GIB ?? 20);
 const POLL_MS = 100;
 const TIMEOUT_MS = 15 * 60_000;
 /** The URL `cf-production-jobs.ts` asked DuckDB about when it filled the oracle cache. */
@@ -71,7 +77,7 @@ const SPILL_ROOT = process.env.SPILL_ROOT ?? path.join(os.tmpdir(), "native-vs-d
 /** What the OS counted for a process that has exited. */
 type Usage = {
   status: number;
-  footprintPeakBytes: number;
+  footprintPeakBytes: number | null;
   maxRssBytes: number;
   writtenBytes: number;
   diskWrittenBytes: number;
@@ -88,32 +94,68 @@ type Watched = {
 };
 
 /**
- * Runs a command, waits for it to exit without reaping it, reads its usage with
- * `proc_pid_rusage`, then reaps it and writes the usage as JSON to the path it was given first.
+ * Runs a command, waits for it to exit without reaping it, reads the OS's counts for it, then
+ * reaps it and writes its usage as JSON to the path it was given first.
  */
 const LAUNCH_C = String.raw`
-#include <libproc.h>
 #include <spawn.h>
 #include <stdio.h>
+#include <string.h>
 #include <sys/resource.h>
 #include <sys/wait.h>
+#ifdef __APPLE__
+#include <libproc.h>
+#endif
 extern char **environ;
+
+/* The exited, unreaped pid's footprint peak (-1 where the OS keeps none), and the bytes it
+   wrote, wrote to storage and read from storage. */
+static int counts(pid_t pid, long long *footprint, unsigned long long io[3]) {
+#ifdef __APPLE__
+  struct rusage_info_v4 ri;
+  if (proc_pid_rusage(pid, RUSAGE_INFO_V4, (rusage_info_t *)&ri) != 0) return -1;
+  *footprint = (long long)ri.ri_lifetime_max_phys_footprint;
+  io[0] = ri.ri_logical_writes, io[1] = ri.ri_diskio_byteswritten, io[2] = ri.ri_diskio_bytesread;
+#else
+  char path[64], name[32];
+  unsigned long long value;
+  snprintf(path, sizeof path, "/proc/%d/io", (int)pid);
+  FILE *in = fopen(path, "r");
+  if (!in) return -1;
+  while (fscanf(in, " %31[^:]: %llu", name, &value) == 2) {
+    if (!strcmp(name, "wchar")) io[0] = value;
+    else if (!strcmp(name, "write_bytes")) io[1] = value;
+    else if (!strcmp(name, "read_bytes")) io[2] = value;
+  }
+  fclose(in);
+  *footprint = -1;
+#endif
+  return 0;
+}
+
 int main(int argc, char **argv) {
   if (argc < 3) return 2;
   pid_t pid;
   if (posix_spawnp(&pid, argv[2], NULL, NULL, argv + 2, environ) != 0) { perror("spawn"); return 127; }
   siginfo_t info;
   if (waitid(P_PID, pid, &info, WEXITED | WNOWAIT) != 0) { perror("waitid"); return 127; }
-  struct rusage_info_v4 ri;
-  if (proc_pid_rusage(pid, RUSAGE_INFO_V4, (rusage_info_t *)&ri) != 0) { perror("proc_pid_rusage"); return 127; }
+  long long footprint;
+  unsigned long long io[3] = {0, 0, 0};
+  if (counts(pid, &footprint, io) != 0) { perror("counts"); return 127; }
   int status;
   struct rusage ru;
   if (wait4(pid, &status, 0, &ru) != pid) { perror("wait4"); return 127; }
+#ifdef __APPLE__
+  long long maxRss = ru.ru_maxrss; /* bytes */
+#else
+  long long maxRss = ru.ru_maxrss * 1024LL; /* KiB */
+#endif
+  char peak[24] = "null";
+  if (footprint >= 0) snprintf(peak, sizeof peak, "%lld", footprint);
   FILE *out = fopen(argv[1], "w");
   if (!out) { perror("report"); return 127; }
-  fprintf(out, "{\"status\":%d,\"footprintPeakBytes\":%llu,\"maxRssBytes\":%ld,\"writtenBytes\":%llu,\"diskWrittenBytes\":%llu,\"diskReadBytes\":%llu}\n",
-    WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status), ri.ri_lifetime_max_phys_footprint,
-    ru.ru_maxrss, ri.ri_logical_writes, ri.ri_diskio_byteswritten, ri.ri_diskio_bytesread);
+  fprintf(out, "{\"status\":%d,\"footprintPeakBytes\":%s,\"maxRssBytes\":%lld,\"writtenBytes\":%llu,\"diskWrittenBytes\":%llu,\"diskReadBytes\":%llu}\n",
+    WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status), peak, maxRss, io[0], io[1], io[2]);
   fclose(out);
   return 0;
 }
@@ -214,6 +256,67 @@ function cachedAnswer(oracleSql: string): string[][] | undefined {
   return fs.existsSync(file) ? (JSON.parse(fs.readFileSync(file, "utf8")) as string[][]) : undefined;
 }
 
+/** WCOL's answer against DuckDB's cached one; a members oracle is never cached. */
+type Verdict = "match" | "differs" | "uncached";
+
+/** A query's line of the results, as far as the summary reads it. */
+type Line = {
+  name: string;
+  load: string;
+  wcol: { status: string; why?: string; verdict?: Verdict; ms?: number };
+  duckdb?: { status: string; why: string | null; ms: number | null };
+};
+
+/** WCOL's time over DuckDB's, where both ran. */
+const ratioOf = (line: Line) => (line.wcol.ms !== undefined && line.duckdb?.ms ? line.wcol.ms / line.duckdb.ms : undefined);
+
+/** A line that fails the run: WCOL refused, failed, was stopped, or answered wrongly. DuckDB's
+ * failures are listed but fail nothing: they are not WCOL's to fix. */
+const failed = (line: Line) => line.wcol.status !== "ok" || line.wcol.verdict === "differs";
+
+const geomean = (values: number[]) => Math.exp(values.reduce((sum, value) => sum + Math.log(value), 0) / values.length);
+
+const signed = (fraction: number) => `${fraction >= 0 ? "+" : ""}${(fraction * 100).toFixed(1)}%`;
+
+/** The run as Markdown: each query's times, their ratio, its change from `previous`'s ratio and
+ * WCOL's verdict, then the ratios' geometric mean beside `previous`'s over the same queries. */
+function summary(title: string, lines: Line[], previous: Map<string, number>): string {
+  const ms = (value: number | null | undefined) => (value === null || value === undefined ? "-" : value.toFixed(0));
+  const verdict = (line: Line) => {
+    const wcol = line.wcol.status === "ok" ? (line.wcol.verdict ?? "") : `${line.wcol.status}: ${line.wcol.why ?? ""}`;
+    const duck = line.duckdb && line.duckdb.status !== "ok" ? `; DuckDB ${line.duckdb.status}: ${line.duckdb.why ?? ""}` : "";
+    return `${wcol}${duck}`.replaceAll("|", "\\|").replaceAll("\n", " ").slice(0, 160);
+  };
+  const rows = lines.map((line) => {
+    const ratio = ratioOf(line);
+    const before = previous.get(line.name);
+    const change = ratio === undefined || before === undefined ? "-" : signed(ratio / before - 1);
+    return `| ${line.name} | ${ms(line.wcol.ms)} | ${ms(line.duckdb?.ms)} | ${ratio?.toFixed(2) ?? "-"} | ${change} | ${verdict(line)} |`;
+  });
+  const ratios = lines.flatMap((line) => {
+    const ratio = ratioOf(line);
+    return ratio === undefined ? [] : [{ name: line.name, ratio }];
+  });
+  const paired = ratios.flatMap(({ name, ratio }) => {
+    const before = previous.get(name);
+    return before === undefined ? [] : [{ ratio, before }];
+  });
+  const mean = ratios.length === 0 ? "-" : geomean(ratios.map(({ ratio }) => ratio)).toFixed(3);
+  const versus =
+    paired.length === 0
+      ? ""
+      : `; over the ${paired.length} also in the previous run, ${signed(geomean(paired.map((p) => p.ratio)) / geomean(paired.map((p) => p.before)) - 1)}`;
+  return [
+    title,
+    "",
+    "| query | WCOL ms | DuckDB ms | WCOL/DuckDB | vs previous | answer |",
+    "| --- | --: | --: | --: | --: | --- |",
+    ...rows,
+    "",
+    `Geometric mean of WCOL/DuckDB over ${ratios.length} queries: **${mean}**${versus}.`,
+  ].join("\n");
+}
+
 /** The OS's counts for a process, per execution. */
 function perExecution(usage: Usage | undefined, executions: number) {
   if (!usage || executions === 0) return null;
@@ -245,14 +348,28 @@ const outDir = path.join(ROOT, "data/native-vs-duckdb");
 fs.mkdirSync(outDir, { recursive: true });
 const out = path.join(outDir, `results-${new Date().toISOString().replace(/[:.]/g, "-")}.jsonl`);
 const budgetBytes = BUDGET_GIB * GIB;
+const previous = new Map(
+  (process.env.PREVIOUS ? fs.readFileSync(process.env.PREVIOUS, "utf8").trim().split("\n") : []).flatMap((text) => {
+    const line = JSON.parse(text) as Line;
+    const ratio = ratioOf(line);
+    return ratio === undefined ? [] : [[line.name, ratio] as const];
+  }),
+);
+const lines: Line[] = [];
+const record = (line: Line) => {
+  lines.push(line);
+  fs.appendFileSync(out, JSON.stringify(line) + "\n");
+};
 
 for (const query of queries) {
   const free = freeGib(SPILL_ROOT);
+  const load = os.loadavg()[0]!.toFixed(1);
   if (free < MIN_FREE_GIB) {
-    console.log(`stopped before ${query.name}: free disk ${free.toFixed(1)} GiB under ${MIN_FREE_GIB}`);
+    const why = `free disk ${free.toFixed(1)} GiB under ${MIN_FREE_GIB}`;
+    record({ name: query.name, load, wcol: { status: "stopped", why } });
+    console.log(`stopped before ${query.name}: ${why}`);
     break;
   }
-  const load = os.loadavg()[0]!.toFixed(1);
   const wcol = await watched(
     launch,
     nativeBench,
@@ -268,16 +385,17 @@ for (const query of queries) {
   const line = wcol.stdout.trim().split("\n").filter((l) => l.startsWith("{")).pop();
   const report = line ? (JSON.parse(line) as Record<string, any>) : undefined;
   if (!report || report.status !== "ok") {
-    const why = wcol.killed ?? report?.why ?? wcol.stderr.slice(-300);
-    fs.appendFileSync(out, JSON.stringify({ name: query.name, load, wcol: { status: report?.status ?? "failed", why } }) + "\n");
-    console.log(`${query.name.padEnd(4)} wcol ${report?.status ?? "failed"}: ${String(why).slice(0, 120)}`);
+    const why = String(wcol.killed ?? report?.why ?? wcol.stderr.slice(-300));
+    const status = wcol.killed ? "killed" : (report?.status ?? "failed");
+    record({ name: query.name, load, wcol: { status, why } });
+    console.log(`${query.name.padEnd(4)} wcol ${status}: ${why.slice(0, 120)}`);
     if (wcol.killed?.startsWith("free disk")) break;
     continue;
   }
   // A members oracle names our answer's groups, so it is never cached: such a query is uncached.
   const oracle = oracleFor(query.sql);
   const expected = oracle.kind === "answer" ? cachedAnswer(oracle.sql) : undefined;
-  const verdict = expected === undefined ? "uncached" : rowsMatch(asText(report.answer.rows), expected, oracle) ? "match" : "differs";
+  const verdict: Verdict = expected === undefined ? "uncached" : rowsMatch(asText(report.answer.rows), expected, oracle) ? "match" : "differs";
   type Run = {
     ms: number;
     cpu_ms?: number;
@@ -348,9 +466,11 @@ for (const query of queries) {
       os: duckOs,
     },
   };
-  fs.appendFileSync(out, JSON.stringify(row) + "\n");
+  record(row);
   const memory = (usage: Usage | undefined) =>
-    usage === undefined ? "fp - rss -" : `fp ${mib(usage.footprintPeakBytes).padStart(5)} rss ${mib(usage.maxRssBytes).padStart(5)}`;
+    usage === undefined
+      ? "fp - rss -"
+      : `fp ${(usage.footprintPeakBytes === null ? "-" : mib(usage.footprintPeakBytes)).padStart(5)} rss ${mib(usage.maxRssBytes).padStart(5)}`;
   const os_ = (o: typeof wcolOs) => (o === null ? "-" : `${mib(o.writtenBytes)} (disk ${mib(o.diskWrittenBytes)})`);
   console.log(
     `${query.name.padEnd(4)} load ${load}  wcol ${fastest.ms.toFixed(0).padStart(6)} ms ${memory(wcol.usage)}` +
@@ -362,3 +482,15 @@ for (const query of queries) {
 }
 fs.rmSync(SPILL_ROOT, { recursive: true, force: true });
 console.log(`results: ${out}`);
+
+const duckVersion = DUCKDB ? spawnSync("duckdb", ["--version"], { encoding: "utf8" }).stdout.trim() : "skipped";
+const machine = `${process.platform} ${process.arch}, ${os.cpus().length} CPUs, ${(os.totalmem() / GIB).toFixed(1)} GiB`;
+const title =
+  `### WCOL against DuckDB ${duckVersion} on ${path.basename(file)}\n\n` +
+  `${machine}; ${THREADS} threads and ${BUDGET_GIB} GiB each; fastest of ${RUNS} runs, interleaved by query.`;
+const failures = lines.filter(failed).length + queries.length - lines.length;
+const verdict = failures === 0 ? "" : `\n\n**${failures} of ${queries.length} queries failed**: a wrong answer, a refusal, a crash, a stop, or never run.`;
+const table = summary(title, lines, previous) + verdict;
+console.log(`\n${table}`);
+if (process.env.GITHUB_STEP_SUMMARY) fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, `${table}\n`);
+if (failures > 0) process.exitCode = 1;

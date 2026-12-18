@@ -22,7 +22,7 @@ use wcol_predicate::{CmpOp, Literal, Predicate};
 use super::combine::{self, CombineOutput};
 use super::program::ingest::{IngestGroup, IngestGroupChunk};
 use super::program::{RowSend, Rows, ScanOutput, ScanProgram, ScanSource};
-use super::source::{Next, ParquetScan};
+use super::source::{skipping_bytes, Next, ParquetScan};
 use super::timings::{since, tick, Timings};
 use crate::tasks::reduce::Unsupported;
 use crate::tasks::row_sink::RowSink;
@@ -662,9 +662,10 @@ fn views_bytes(columns: usize) -> usize {
 }
 
 /// What a scan holds of its source as it runs, sized from its parts: its row groups' chunks
-/// and its claim units as its program has them, and the footer it reads them by
+/// and its claim units as its program has them, the footer it reads them by
 /// (`groups_footer`), each row group's chunk of each of its columns: 48 KiB for a scan of one
-/// column of full hits' 226 row groups, 76 KiB for two.
+/// column of full hits' 226 row groups, 76 KiB for two; and their footer bounds, if a bound
+/// may skip row groups by them ([`skipping_bytes`]).
 fn source_bytes(source: &ScanSource, footer: &ScanFooter) -> usize {
     let groups = source.groups.len();
     let chunks: usize = source.groups.iter().map(|group| group.chunks.len()).sum();
@@ -680,7 +681,7 @@ fn source_bytes(source: &ScanSource, footer: &ScanFooter) -> usize {
     // A footer row group's rows and its row group in the file, and its chunks.
     let read = groups * (size_of::<u64>() + size_of::<u32>())
         + groups * footer.columns.len() * size_of::<Chunk>();
-    program + read
+    program + read + skipping_bytes(&source.groups, footer.columns.len())
 }
 
 /// What a rows output holds besides the scanner's, its sink's ([`SINK_BYTES`], and

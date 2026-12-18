@@ -75,45 +75,16 @@ pub(super) fn resolve(
 }
 
 /// No row of the row group whose `chunks` these are can pass every predicate, by the footer
-/// bounds of the columns they test. Only integer comparisons and `IN` lists prune.
+/// bounds of the columns they test ([`Predicate::may_pass_int_range`]).
 pub(super) fn no_row_can_pass(predicates: &[Predicate], chunks: &[&ChunkMeta]) -> bool {
     predicates.iter().any(|predicate| {
         let column = predicate.column();
-        let Some((min, max)) = chunks
+        chunks
             .iter()
             .find(|chunk| chunk.column == column)
             .and_then(|chunk| chunk.int_range)
-        else {
-            return false;
-        };
-        match predicate {
-            Predicate::Compare {
-                op,
-                value: Literal::Int(value),
-                ..
-            } => !int_compare_may_pass(*op, *value, min, max),
-            Predicate::In {
-                values,
-                negated: false,
-                ..
-            } => values
-                .iter()
-                .all(|value| matches!(value, Literal::Int(value) if !(min..=max).contains(value))),
-            _ => false,
-        }
+            .is_some_and(|(min, max)| !predicate.may_pass_int_range(min, max))
     })
-}
-
-/// Some value in `[min, max]` satisfies `value op literal`.
-pub(super) fn int_compare_may_pass(op: CmpOp, literal: i64, min: i64, max: i64) -> bool {
-    match op {
-        CmpOp::Eq => min <= literal && literal <= max,
-        CmpOp::NotEq => !(min == literal && max == literal),
-        CmpOp::Lt => min < literal,
-        CmpOp::LtEq => min <= literal,
-        CmpOp::Gt => max > literal,
-        CmpOp::GtEq => max >= literal,
-    }
 }
 
 pub(super) fn row_group_unit(

@@ -184,6 +184,4 @@ fn row_groups_whose_bounds_exclude_the_filter_are_not_read() {
 fn bounds_across_the_sign_bit_are_not_trusted() {
     assert_eq!(int_range(Some(5), Some(-1)), None);
     assert_eq!(int_range(Some(-3), Some(7)), Some((-3, 7)));
-    assert!(int_compare_may_pass(CmpOp::NotEq, 4, 4, 5));
-    assert!(!int_compare_may_pass(CmpOp::NotEq, 4, 4, 4));
 }

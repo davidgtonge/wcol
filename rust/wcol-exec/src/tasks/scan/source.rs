@@ -21,7 +21,9 @@ use crate::program::types::ClaimUnit;
 use crate::program::types::{CLAIM_SOURCE, CLAIM_TICKETS, NO_UNIT};
 use crate::tasks::scan::program::scanner::{scan_config, Dictionaries};
 use wcol_data::{DictRef, DictionaryValues, IntValues, WcolBatch, WcolColumn};
+use wcol_predicate::Predicate;
 
+use super::program::ingest::IngestGroup;
 use super::program::ScanProgram;
 
 /// The tickets of this scan's reads, apart from claim tickets.
@@ -65,8 +67,88 @@ pub struct ParquetScan {
     reads: Vec<(Op, usize)>,
     finished: VecDeque<Finished>,
     lending: Lending,
+    skipping: Skipping,
     /// What the scan reserved at open; peaks come from its counters.
     reserved: ScanMemory,
+}
+
+/// What passes over a row group unread: the last bound given ([`ParquetScan::bound`]), and
+/// the footer bounds of each row group's planned columns that it tests
+/// ([`int_range`](super::program::ingest::IngestGroupChunk::int_range)).
+struct Skipping {
+    bound: Option<Predicate>,
+    /// Row group major, a range a planned column; empty where no chunk has bounds.
+    ranges: Vec<Option<(i64, i64)>>,
+    columns: usize,
+    /// The scanner's room with no row group queued.
+    window: usize,
+    /// Whether the scan awaits its first bound ([`Skipping::room`]): until one is given, or
+    /// the scanner ends its row group queued without one. Never where no chunk has bounds.
+    awaiting: bool,
+}
+
+impl Skipping {
+    fn new(groups: &[IngestGroup], columns: &[u32], window: usize) -> Self {
+        let range = |group: &IngestGroup, column: u32| {
+            let chunk = group.chunks.iter().find(|chunk| chunk.column == column);
+            chunk.and_then(|chunk| chunk.int_range)
+        };
+        let ranges = match bounded(groups) {
+            true => groups
+                .iter()
+                .flat_map(|group| columns.iter().map(|&column| range(group, column)))
+                .collect(),
+            false => Vec::new(),
+        };
+        Self {
+            bound: None,
+            awaiting: !ranges.is_empty(),
+            ranges,
+            columns: columns.len(),
+            window,
+        }
+    }
+
+    /// How much of the scanner's `room` the scan fills: while it awaits its first bound, all
+    /// but `window - 1`, so that one row group is queued at a time, and the bound it gives
+    /// passes over the rest unread rather than after a window of them. None leaves the ask
+    /// open. A room asked for only grows as the scanner ends row groups, so it never
+    /// overfills.
+    fn room(&self, room: usize) -> usize {
+        match self.awaiting {
+            true => room.saturating_sub(self.window.saturating_sub(1)),
+            false => room,
+        }
+    }
+
+    /// Whether the bound passes no row of footer row group `g`, by its column's footer bounds.
+    fn excludes(&self, g: usize) -> bool {
+        let Some(bound) = &self.bound else {
+            return false;
+        };
+        let at = g * self.columns + bound.column() as usize;
+        self.ranges
+            .get(at)
+            .copied()
+            .flatten()
+            .is_some_and(|(min, max)| !bound.may_pass_int_range(min, max))
+    }
+}
+
+/// What a scan of `groups`, `columns` planned columns, keeps of their footer bounds
+/// ([`Skipping`]).
+pub fn skipping_bytes(groups: &[IngestGroup], columns: usize) -> usize {
+    match bounded(groups) {
+        true => groups.len() * columns * size_of::<Option<(i64, i64)>>(),
+        false => 0,
+    }
+}
+
+/// Whether any chunk of `groups` has footer bounds.
+fn bounded(groups: &[IngestGroup]) -> bool {
+    groups
+        .iter()
+        .any(|group| group.chunks.iter().any(|chunk| chunk.int_range.is_some()))
 }
 
 /// What a lent batch is built from besides the scanner's.
@@ -130,7 +212,8 @@ enum Answer {
     Give(usize),
     NoMore,
     Claim,
-    /// Leave the ask open until the claim in flight is answered.
+    /// Leave the ask open until the claim in flight is answered, or while a row group is
+    /// queued for the first bound ([`Skipping::room`]).
     Hold,
 }
 
@@ -193,6 +276,7 @@ impl ParquetScan {
             }),
             ..ScanMemory::default()
         };
+        let skipping = Skipping::new(&source.groups, &footer.columns, config.queued_row_groups);
         let scanner = Scanner::new(footer.footer, config)
             .map_err(|error| describe(error, &names, &footer.row_groups))?;
         Ok(Self {
@@ -220,6 +304,7 @@ impl ParquetScan {
                 row_ids,
                 roles: Vec::new(),
             },
+            skipping,
             reserved,
         })
     }
@@ -239,8 +324,11 @@ impl ParquetScan {
     }
 
     /// Drop the rows that fail `bound`, a predicate on a planned column, from the next row
-    /// group on ([`Scanner::bound`]).
-    pub fn bound(&mut self, bound: wcol_predicate::Predicate) {
+    /// group on ([`Scanner::bound`]), and pass over unread each row group not yet given to the
+    /// scanner whose column's footer bounds it leaves no row of.
+    pub fn bound(&mut self, bound: Predicate) {
+        self.skipping.bound = Some(bound.clone());
+        self.skipping.awaiting = false;
         self.scanner.bound(bound);
     }
 
@@ -288,7 +376,7 @@ impl ParquetScan {
         let event = match self.finished.pop_front() {
             Some(Finished::Done(op)) => Event::Done(op),
             Some(Finished::Failed(op)) => Event::Failed(op),
-            None => match self.answer() {
+            None => match self.answer_bounded() {
                 Some(Answer::Give(count)) => {
                     self.asked = None;
                     self.given.clear();
@@ -330,9 +418,17 @@ impl ParquetScan {
             }
             Action::Wait => {
                 let more = more(self.claims.as_ref());
-                let answerable = self
-                    .asked
-                    .is_some_and(|room| answer(room, self.ready.len(), more) != Answer::Hold);
+                let room = self.asked.map(|room| self.skipping.room(room));
+                let idle = self.finished.is_empty() && self.reads.is_empty();
+                if room == Some(0) && idle && more != More::Claiming {
+                    // The scanner ended the row group it had queued with no bound from it, so
+                    // the scan reads on as one without bounds.
+                    self.skipping.awaiting = false;
+                    return Ok(Next::Stepped);
+                }
+                let answerable = room.is_some_and(|room| {
+                    room > 0 && answer(room, self.ready.len(), more) != Answer::Hold
+                });
                 if !self.finished.is_empty() || answerable {
                     Ok(Next::Stepped)
                 } else if !self.reads.is_empty() || more == More::Claiming {
@@ -360,8 +456,20 @@ impl ParquetScan {
     }
 
     fn answer(&self) -> Option<Answer> {
-        let more = more(self.claims.as_ref());
-        self.asked.map(|room| answer(room, self.ready.len(), more))
+        match self.skipping.room(self.asked?) {
+            0 => Some(Answer::Hold),
+            room => Some(answer(room, self.ready.len(), more(self.claims.as_ref()))),
+        }
+    }
+
+    /// The answer to the scanner's ask, once the row groups at hand that the bound excludes
+    /// are passed over.
+    fn answer_bounded(&mut self) -> Option<Answer> {
+        if self.asked.is_some() {
+            let skipping = &self.skipping;
+            self.ready.retain(|&g| !skipping.excludes(g));
+        }
+        self.answer()
     }
 
     fn claim(&mut self) -> Result<Next<'static>, String> {

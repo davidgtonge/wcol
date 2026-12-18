@@ -15,7 +15,7 @@ use thiserror::Error;
 use wcol_exec::program::types::{
     AggExpr, AggKind, DecodeGroup, FetchRequest, LogicalRead, NodeId, SortKey, SortTarget,
 };
-use wcol_predicate::{CmpOp, Literal, Predicate};
+use wcol_predicate::{Literal, Predicate};
 
 /// Failure while building a [`WcolPhysicalPlan`].
 #[derive(Debug, Error, PartialEq, Eq)]

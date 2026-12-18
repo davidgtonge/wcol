@@ -26,7 +26,7 @@ use wcol_data::catalog::CatalogColumn;
 use wcol_data::error::{WcolError, WcolResult};
 use wcol_predicate::{Literal, Predicate};
 
-const SCAN_WIRE_VERSION: u8 = 3;
+const SCAN_WIRE_VERSION: u8 = 4;
 
 /// What one scan reads: its object, its row groups' chunks, the settings it was
 /// sized with, and the units of work it may claim.
@@ -373,6 +373,14 @@ fn encode_source(source: &ScanSource, out: &mut Vec<u8>) {
             push_var(out, chunk.uncompressed);
             push_option(out, chunk.encodings);
             push_option(out, chunk.dictionary_bytes);
+            match chunk.int_range {
+                None => out.push(0),
+                Some((min, max)) => {
+                    out.push(1);
+                    push_var_signed(out, min);
+                    push_var_signed(out, max);
+                }
+            }
         }
     }
 }
@@ -401,6 +409,11 @@ fn decode_source(cur: &mut &[u8]) -> Result<ScanSource, LogicalWireError> {
                     uncompressed: read_var(cur)?,
                     encodings: read_option(cur)?,
                     dictionary_bytes: read_option(cur)?,
+                    int_range: match read_u8(cur)? {
+                        0 => None,
+                        1 => Some((read_var_signed(cur)?, read_var_signed(cur)?)),
+                        _ => return Err(LogicalWireError::UnknownTag),
+                    },
                 })
             })?,
         })

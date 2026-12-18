@@ -1,5 +1,6 @@
 use super::*;
 use crate::program::row_id::row_id;
+use crate::tasks::scan::program::ingest::IngestGroupChunk;
 use wcol_data::{DictEntries, Entries};
 use wcol_parquet::column::Problem;
 
@@ -176,4 +177,78 @@ fn errors_name_the_catalog_column_and_the_file_row_group() {
         describe(error, &names, &[40, 41]),
         "scanner: column URL in row group 41: HeaderTooLarge"
     );
+}
+
+/// Row groups 0..3 of planned columns 0 and 1, column 1's footer bounds 10..=19, none, and
+/// 30..=39: a bound on it passes over a row group only where its bounds leave no row. Until
+/// the first bound, the scan fills the scanner's room to one row group.
+#[test]
+fn a_bound_passes_over_the_row_groups_its_column_bounds_exclude() {
+    let chunk = |column, int_range| IngestGroupChunk {
+        column,
+        offset: 0,
+        codec: 0,
+        length: 0,
+        dict_encoded: false,
+        uncompressed: 0,
+        encodings: None,
+        dictionary_bytes: None,
+        int_range,
+    };
+    let groups: Vec<IngestGroup> = [Some((10, 19)), None, Some((30, 39))]
+        .into_iter()
+        .enumerate()
+        .map(|(g, range)| IngestGroup {
+            row_group: g as u32,
+            rows: 10,
+            chunks: vec![chunk(4, None), chunk(7, range)],
+        })
+        .collect();
+    let mut skipping = Skipping::new(&groups, &[4, 7], 8);
+    let at_most = |value| Predicate::Compare {
+        column: 1,
+        op: wcol_predicate::CmpOp::LtEq,
+        value: wcol_predicate::Literal::Int(value),
+    };
+    let excluded =
+        |skipping: &Skipping| -> Vec<usize> { (0..3).filter(|&g| skipping.excludes(g)).collect() };
+    let none: Vec<usize> = Vec::new();
+    assert_eq!(excluded(&skipping), none, "no bound yet");
+    assert_eq!(
+        (skipping.room(8), skipping.room(7)),
+        (1, 0),
+        "one row group queued until the first bound"
+    );
+    skipping.bound = Some(at_most(35));
+    skipping.awaiting = false;
+    assert_eq!(skipping.room(7), 7);
+    assert_eq!(excluded(&skipping), none);
+    skipping.bound = Some(at_most(25));
+    assert_eq!(excluded(&skipping), vec![2]);
+    skipping.bound = Some(at_most(9));
+    assert_eq!(
+        excluded(&skipping),
+        vec![0, 2],
+        "a row group without bounds is read"
+    );
+    skipping.bound = Some(Predicate::Compare {
+        column: 0,
+        op: wcol_predicate::CmpOp::LtEq,
+        value: wcol_predicate::Literal::Int(0),
+    });
+    assert_eq!(excluded(&skipping), none, "column 0 has no bounds");
+    assert_eq!(
+        skipping_bytes(&groups, 2),
+        3 * 2 * size_of::<Option<(i64, i64)>>()
+    );
+    let unbounded_groups: Vec<IngestGroup> = groups
+        .iter()
+        .map(|group| IngestGroup {
+            chunks: vec![chunk(4, None)],
+            ..group.clone()
+        })
+        .collect();
+    let unbounded = Skipping::new(&unbounded_groups, &[4], 8);
+    assert!(unbounded.ranges.is_empty() && unbounded.room(7) == 7);
+    assert_eq!(skipping_bytes(&unbounded_groups, 1), 0);
 }

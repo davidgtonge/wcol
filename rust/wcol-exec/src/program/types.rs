@@ -62,12 +62,6 @@ pub struct SortKey {
     pub nulls_first: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ByteSpan {
-    pub offset: u64,
-    pub length: u64,
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FetchPiece {
     pub fetch_id: u32,

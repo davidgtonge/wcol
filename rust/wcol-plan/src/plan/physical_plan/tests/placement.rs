@@ -371,33 +371,3 @@ fn placement_keeps_adjacent_row_groups_and_balances_bytes() {
         plan.metrics.nodes[1].logical_bytes
     );
 }
-
-#[test]
-fn dictionary_page_outside_the_span_stays_with_its_row_group() {
-    let mut data = chunk(0, 0, 2_000, 100);
-    data.dictionary_page = Some(ByteSpan {
-        offset: 0,
-        length: 40,
-    });
-    (data.uncompressed, data.encodings, data.dictionary_bytes) = (300, Some(0b101), Some(40));
-    let logical = scan(vec![0]);
-    let plan = lower_to_physical(
-        &logical,
-        &catalog(vec![data]),
-        &nodes(2),
-        &PhysicalPlannerConfig::default(),
-    )
-    .unwrap();
-    assert_eq!(plan.logical_reads.len(), 2);
-    assert!(plan.logical_reads.iter().any(|read| read.dictionary));
-    // Both reads carry their chunk's footer fields, so they ingest as one chunk.
-    for read in &plan.logical_reads {
-        let fields = (read.uncompressed, read.encodings, read.dictionary_bytes);
-        assert_eq!(fields, (300, Some(0b101), Some(40)));
-    }
-    assert!(plan.logical_reads.iter().all(|read| read.node == NodeId(0)));
-    assert_eq!(plan.fetches.len(), 1);
-    assert_eq!(plan.fetches[0].offset, 0);
-    assert_eq!(plan.fetches[0].length, 2_100);
-    assert_eq!(plan.metrics.over_read_bytes, 1_960);
-}

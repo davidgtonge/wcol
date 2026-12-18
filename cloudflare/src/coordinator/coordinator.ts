@@ -6,6 +6,7 @@ import { graphJobStatus, isGraphJob, recoverGraphJob, submitGraphJob } from "./s
 import { boundStorage, type GraphJobEnv, type JobStore, type LiveAttempt } from "./record.ts";
 import { jobLimits, parseJobRequest } from "./job-request.ts";
 import { jobSettings } from "./settings.ts";
+import { type Liveness, noteBeat } from "./renewal.ts";
 import { attemptKey, nextUnit, type WorkQueues } from "../../../src/runtime/coordinator/unit-claims.ts";
 
 function json(body: unknown, status = 200): Response {
@@ -31,6 +32,8 @@ export class WcolCoordinator extends DurableObject<ShardCoordinatorEnv> {
   /** Scan work queues for this job's attempts. In memory: an attempt ends if this object restarts. */
   private readonly work: WorkQueues = new Map();
   private readonly live = new Map<string, LiveAttempt>();
+  /** Each running attempt's last heartbeat. In memory: an attempt ends if this object restarts. */
+  private readonly liveness: Liveness = new Map();
 
   constructor(
     private readonly state: DurableObjectState,
@@ -74,6 +77,7 @@ export class WcolCoordinator extends DurableObject<ShardCoordinatorEnv> {
       list: (prefix: string) => storage.list({ prefix }),
       work: this.work,
       live: this.live,
+      liveness: this.liveness,
       settings: jobSettings(this.env),
     };
   }
@@ -81,6 +85,11 @@ export class WcolCoordinator extends DurableObject<ShardCoordinatorEnv> {
   /** A hash scan asks for its next unit of work; `null` when none is left (see unit-claims.ts). */
   nextUnit(params: { jobId: string; attempt: number; taskId: number }): number | null {
     return nextUnit(this.work, attemptKey(params.jobId, params.attempt), params.taskId);
+  }
+
+  /** A task of this job's `attempt` is making progress (`node/heartbeat.ts`); its stall watchdog reads this. */
+  heartbeat(params: { jobId: string; attempt: number }): void {
+    noteBeat(this.liveness, attemptKey(params.jobId, params.attempt));
   }
 
   /** Drop this object's SQLite database and alarm so a recovery alarm cannot restart a job. */

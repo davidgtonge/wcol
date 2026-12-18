@@ -40,6 +40,7 @@ export async function prepareReducerOnNode(options: PrepareReducerOnNodeOptions)
     jobId: params.jobId,
     executionAttempt: params.executionAttempt,
     deployId: params.deployId,
+    heartbeatMs: params.heartbeatMs,
     taskId: params.taskId,
     slot: params.slot,
     program: params.program,

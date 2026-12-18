@@ -183,8 +183,8 @@ export async function runProgram(options: RunProgramOptions): Promise<TaskTiming
     },
     () => nextUnitFromCoordinator(env, params.jobId, params.executionAttempt, params.taskId),
   );
-  // Spill-only progress left 90s gaps after retained-capacity reclaim (few runs).
-  // Heartbeat on every yield so the coordinator stall watchdog sees live work.
+  // Every yield is progress: a reducer merging spilled runs sends nothing else for minutes.
+  // `onActivity` renews the node lease and beats on the coordinator (`node.ts` `progress`).
   const heartbeat = async (): Promise<void> => {
     yieldCount += 1;
     onYield?.();

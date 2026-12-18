@@ -8,6 +8,8 @@
 //! - `GET /output`: the reducer's output stream; ends when the reducer does.
 //! - `GET /status`: `running` (with each open port), `ok` or `error: ...`; the host checks it
 //!   once output ends.
+//! - `GET /progress`: the engine's steps so far (`engine::run`); the host beats for the
+//!   reducer while it rises.
 //! - `POST /stop`: exit now; the container stops with the process.
 //! - `GET /health`: liveness.
 
@@ -51,6 +53,8 @@ struct Job {
     wake: Option<SyncSender<()>>,
     output: Option<Receiver<Vec<u8>>>,
     ports: Arc<Vec<PortStat>>,
+    /// The engine's steps so far, for `/progress`.
+    steps: Arc<AtomicU64>,
 }
 
 /// What one input port has received, for `/status` while the reducer runs.
@@ -134,6 +138,10 @@ fn handle(state: &Arc<State>, request: Request<'_>) -> Reply {
     match (request.method, path) {
         (Method::Get, "/health") => text(200, "ok"),
         (Method::Get, "/status") => text(200, &status_text(state)),
+        (Method::Get, "/progress") => {
+            let steps = state.job.lock().expect("job").steps.load(Ordering::Relaxed);
+            text(200, &steps.to_string())
+        }
         (Method::Post, "/stop") => std::process::exit(0),
         (Method::Post, "/start") => start(state, &url, request.body),
         (Method::Get, "/output") => output(state),
@@ -185,15 +193,17 @@ fn open_job(state: &Arc<State>, inputs: usize, body: &mut dyn Read) -> Result<()
         (0..inputs).map(|_| sync_channel(EDGE_CHUNKS)).unzip();
     let (wake_tx, wake_rx) = sync_channel(1);
     let (out_tx, out_rx) = sync_channel(OUTPUT_CHUNKS);
+    let steps = Arc::new(AtomicU64::new(0));
     *state.job.lock().expect("job") = Job {
         edges: edge_tx.into_iter().map(Some).collect(),
         wake: Some(wake_tx),
         output: Some(out_rx),
         ports: Arc::new((0..inputs).map(|_| PortStat::default()).collect()),
+        steps: Arc::clone(&steps),
     };
     let state = Arc::clone(state);
     thread::spawn(move || {
-        let result = engine::run(&program, edge_rx, &wake_rx, &out_tx, spill);
+        let result = engine::run(&program, edge_rx, &wake_rx, &out_tx, spill, &steps);
         // Dropping the sender ends `GET /output` only after the status is final.
         *state.status.lock().expect("status") = match result {
             Ok(report) => Status::Done(format!(
@@ -379,6 +389,7 @@ mod tests {
             wake: None,
             output: None,
             ports: Arc::new((0..inputs).map(|_| PortStat::default()).collect()),
+            steps: Arc::default(),
         };
         let state = State {
             job: Mutex::new(job),
@@ -416,6 +427,26 @@ mod tests {
                 Err(TryRecvError::Disconnected) => return (items, true),
             }
         }
+    }
+
+    #[test]
+    fn progress_reports_the_engine_steps() {
+        let (state, _edges) = started(1);
+        let progress = || match handle(
+            &state,
+            Request {
+                method: Method::Get,
+                target: "/progress".into(),
+                body: &mut std::io::empty(),
+            },
+        ) {
+            Reply::Text(200, steps) => steps,
+            _ => panic!("/progress did not answer 200"),
+        };
+        assert_eq!(progress(), "0");
+        let steps = Arc::clone(&state.job.lock().unwrap().steps);
+        steps.fetch_add(3, Ordering::Relaxed);
+        assert_eq!(progress(), "3");
     }
 
     #[test]

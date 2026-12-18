@@ -93,6 +93,7 @@ function supersededContext(): GraphJobContext {
     },
     work: new Map(),
     live: new Map(),
+    liveness: new Map(),
     settings: jobSettings({}),
   } as unknown as GraphJobContext;
 }

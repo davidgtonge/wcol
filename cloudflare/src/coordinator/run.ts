@@ -16,7 +16,7 @@ import { type AttemptReport, writeAttemptTiming } from "./attempt-timing.ts";
 import { planReadBack, runGatherPrepared, runParquetGatherPrepared } from "./gather.ts";
 import { runKMeansModel } from "./kmeans.ts";
 import { abortAttempt, createHashRemote } from "./hash-remote.ts";
-import { recordStall } from "./renewal.ts";
+import { beatingYield, recordStall } from "./renewal.ts";
 import { rememberGraphSlots, rememberSlots } from "./slots.ts";
 
 /** What one execution of a prepared graph produced, for `finishPrepared` to commit. */
@@ -168,7 +168,7 @@ async function runAttempt(
     maxActiveScans: limits.maxActiveScans,
     stalled,
     onStall: (reason) => recordStall(ctx, job.jobId, attempt, reason),
-    yieldToEventLoop: undefined,
+    yieldToEventLoop: beatingYield(ctx.liveness, job.jobId, attempt),
     simulateFinalizerError: undefined,
     uploadParquetRoot:
       prepared.plan.kind === "parquet"

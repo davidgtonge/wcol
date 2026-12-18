@@ -16,6 +16,7 @@ import { type GraphJobContext, type GraphJobRecord, jobKey, requireJobRecord } f
 import type { GraphRun } from "./run.ts";
 import type { AttemptReport } from "./attempt-timing.ts";
 import { rememberSlots } from "./slots.ts";
+import { heartbeatMs } from "./renewal.ts";
 
 /** The last committed round. `state` is stored as bytes: a JSON number array is 4x larger. */
 type KMeansCheckpoint = {
@@ -75,6 +76,7 @@ export async function runKMeansModel(
     moments: (await stub.loadResidentKMeans({
       ...common,
       deployId: ctx.env.WCOL_DEPLOY_ID ?? "",
+      heartbeatMs: heartbeatMs(ctx.settings.stallMs),
       taskId: task.id,
       slot,
       program: task.program,

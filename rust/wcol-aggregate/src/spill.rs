@@ -1271,11 +1271,15 @@ fn fold_run(r: &mut Reducer, m: &mut Pass, next: usize) -> Result<usize, Error> 
         m.sink.folded = Some(group);
     }
     let (ws, aggs, counts_only) = (&mut r.ws, schema.aggs(), fold::counts_only(schema));
+    // Each pair is matched to the run's first, whose key lies in the table. An ungrouped
+    // pair's group part is empty, as is `ws.folded.key`, whose pointer dangles: glibc's
+    // AVX-512 memcmp loads from it even for no bytes, which faults, suppressed but slowly.
+    let first = &pair[..group];
     let mut folded = 0;
     for &id in &ws.order[next..table.len()] {
         let (id, pair) = (id as usize, table.key(id as usize));
         let present = match schema.pair_group(pair) {
-            Some((g, present)) if g == group && pair[..g] == ws.folded.key[..g] => present,
+            Some((g, present)) if g == group && pair[..g] == *first => present,
             _ => break,
         };
         if counts_only {

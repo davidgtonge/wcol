@@ -10,7 +10,7 @@
 //! ([`Ties::lead`]) first, and by the whole tie order only when those are equal.
 //!
 //! A COUNT(DISTINCT)'s groups are whole only as a pass over its pair table folds them, one at
-//! a time in key order ([`crate::spill`]). A round [`offer`]s each to a bounded max-heap of
+//! a time ([`crate::spill`]). A round [`offer`]s each to a bounded max-heap of
 //! `keep` groups, which holds their records in an arena ([`arena_bytes`]): each its key after
 //! the key's length, its row's words ([`put_words`]), then its sketches ([`record_len`]). The
 //! records it keeps are output as they are, so a round folds the pairs once.

@@ -327,6 +327,11 @@ impl CombineOutput {
             return Err("a batch is taken while the last one waits to resume".into());
         }
         self.combiner.pass(passed);
+        // A batch whose filters keep no row, as most of a selective filter's are, has none to
+        // take: not walked a row at a time to find so.
+        if passed == 0 {
+            return Ok(());
+        }
         self.keyed.keep_words(words, batch.row_count);
         self.go(batch, 0, false)
     }

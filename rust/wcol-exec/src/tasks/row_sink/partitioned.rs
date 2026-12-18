@@ -18,6 +18,7 @@
 use std::collections::HashMap;
 
 use crate::kernels::project::ProjectOp;
+use crate::tasks::row_sink::PARQUET_HELD_BYTES;
 use wcol_data::{utf8_span, Entry, OwnedWcolBatch, SelectionMask, WcolColumn};
 
 use wcol_parquet::{ParquetEncode, ParquetEncodeConfig, ParquetSinkColumn};
@@ -30,8 +31,6 @@ pub const FRAME_CLOSE: u8 = 3;
 pub const MAX_OPEN_FILES: usize = 8;
 /// Files one task may write. Past this the values are too scattered to export this way.
 pub const MAX_FILES: u32 = 4096;
-/// Rows held across all open files before the largest is written out as a row group.
-const HELD_BUDGET: usize = 16 << 20;
 
 /// One value in a partition path, read from a final output column.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -247,7 +246,7 @@ impl PartitionedParquetEncode {
                 .values()
                 .map(|file| file.encode.held_bytes())
                 .sum();
-            if held <= HELD_BUDGET {
+            if held <= PARQUET_HELD_BYTES {
                 return Ok(());
             }
             let Some((path, slot)) = self

@@ -25,7 +25,7 @@ use super::source::{Next, ParquetScan};
 use super::timings::{since, tick, Timings};
 use crate::tasks::reduce::Unsupported;
 use crate::tasks::row_sink::RowSink;
-use crate::tasks::row_sink::SINK_BYTES;
+use crate::tasks::row_sink::{parquet_sink_bytes, SINK_BYTES};
 use crate::tasks::scan::program::scanner::{
     scan_bytes, scan_config, Dictionaries, ScanFooter, Unscannable,
 };
@@ -660,16 +660,18 @@ fn source_bytes(source: &ScanSource, footer: &ScanFooter) -> usize {
     program + read
 }
 
-/// What a rows output holds besides the scanner's, its sink's state and its room for its
-/// columns' views included. Without a top-k: a batch of selected rows, copied and staged
-/// until its frames are written, with their plain strings. With one of `n`: its own
-/// structures ([`TopKOp::bytes_for`]), the batch it answers with no rows, and the room its
-/// rows start with ([`top_k_room`]). Its rows keep no dictionary, so the scanner lends them
-/// (`ScanOutput::dictionaries`), and rows longer than its room grow it by grants.
+/// What a rows output holds besides the scanner's, its sink's ([`SINK_BYTES`], and
+/// [`parquet_sink_bytes`] of a batch for Parquet) and its room for its columns' views included.
+/// Without a top-k: a batch of selected rows, copied and staged until its frames are written,
+/// with their plain strings. With one of `n`: its own structures ([`TopKOp::bytes_for`]), the
+/// batch it answers with no rows, and the room its rows start with ([`top_k_room`]). Its rows
+/// keep no dictionary, so the scanner lends them (`ScanOutput::dictionaries`), and rows longer
+/// than its room grow it by grants.
 fn row_output_bytes(rows: &Rows, batch_rows: usize, string_bytes: usize) -> Option<usize> {
     let columns = rows.columns.len();
+    let batch = rows_bytes(1, batch_rows, columns)?.checked_add(string_bytes)?;
     let held = match &rows.top_k {
-        None => rows_bytes(1, batch_rows, columns)?.checked_add(string_bytes)?,
+        None => batch,
         Some(top) => {
             let n = usize::try_from(top.n).ok()?;
             TopKOp::bytes_for(n, top.keys.len())?
@@ -677,7 +679,12 @@ fn row_output_bytes(rows: &Rows, batch_rows: usize, string_bytes: usize) -> Opti
                 .checked_add(top_k_room(n, columns)?)?
         }
     };
+    let parquet = match rows.send {
+        RowSend::Parquet { .. } => parquet_sink_bytes(batch)?,
+        RowSend::Coordinator | RowSend::Ranges { .. } | RowSend::Resident(_) => 0,
+    };
     held.checked_add(SINK_BYTES)?
+        .checked_add(parquet)?
         .checked_add(views_bytes(columns))
 }
 

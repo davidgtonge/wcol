@@ -20,6 +20,21 @@ use crate::tasks::scan::program::RowSend;
 /// task's projection, steps and decoded program.
 pub(crate) const SINK_BYTES: usize = 32 << 10;
 
+/// The rows a Parquet sink holds for its row groups before it writes the largest out, whatever
+/// a row group's row count: across every file a partitioned sink has open, or its one file. A
+/// held cell takes about 9 bytes, so a row group of the default 65,536 rows of 105 columns
+/// would hold 60 MiB, and a client may ask for any `u32` of rows.
+pub(crate) const PARQUET_HELD_BYTES: usize = 16 << 20;
+
+/// What a Parquet sink keeps past [`SINK_BYTES`], given batches of at most `batch` bytes. It
+/// writes its held rows out once a batch takes them past [`PARQUET_HELD_BYTES`], so they reach
+/// that and one batch. Writing them holds their columns at up to twice their length, the
+/// encoded row group, and that row group again as it moves to the port: five times the held
+/// bytes, as measured for 105 BIGINT columns (`wcol/tests/runtime/export_memory.rs`).
+pub(crate) fn parquet_sink_bytes(batch: usize) -> Option<usize> {
+    PARQUET_HELD_BYTES.checked_add(batch)?.checked_mul(5)
+}
+
 /// Where rows go (`RowSend`), each holding what waits for its ports.
 pub(crate) enum RowSink {
     /// Row frames on port 0.
@@ -56,9 +71,17 @@ pub(crate) enum ParquetFile {
 }
 
 impl ParquetFile {
+    /// Push `batch`'s rows, then write held rows out past [`PARQUET_HELD_BYTES`]: one file's
+    /// whole row group, as a partitioned sink writes its largest file's.
     fn push_rows(&mut self, batch: &OwnedWcolBatch) -> Result<(), String> {
         match self {
-            Self::One(encode) => encode.push_rows(batch),
+            Self::One(encode) => {
+                encode.push_rows(batch)?;
+                if encode.held_bytes() > PARQUET_HELD_BYTES {
+                    encode.write_held_rows()?;
+                }
+                Ok(())
+            }
             Self::Partitioned(encode) => encode.push_rows(batch),
         }
     }

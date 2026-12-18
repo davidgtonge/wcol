@@ -22,6 +22,7 @@ use wcol_aggregate::{Config, ConfigError, Limit};
 use wcol_data::error::{WcolError, WcolResult};
 use wcol_data::RowBatchWcsIngress;
 
+use super::coordinator::CoordinatorStep;
 use super::tail::{Ended, Tail};
 use super::values;
 use super::values::{FinalValues, GroupOrder, ValuesError};
@@ -29,7 +30,7 @@ use super::{FinaliseInput, FinaliseProgram};
 use crate::tasks::reduce;
 use crate::tasks::reduce::program::SpillTarget;
 use crate::tasks::reduce::{schema, sized_config, Output, ReduceTask, Unsupported};
-use crate::tasks::row_sink::SINK_BYTES;
+use crate::tasks::row_sink::{parquet_sink_bytes, SINK_BYTES};
 use crate::transport::port_budget::Slots;
 use crate::transport::spill::{Room, RunParts};
 
@@ -123,6 +124,7 @@ pub fn task_bytes(
                 .input
                 .checked_mul(program.producer_count as usize)
                 .and_then(|bytes| bytes.checked_add(slots.output)?.checked_add(held?))
+                .and_then(|bytes| bytes.checked_add(parquet_held_bytes(program, slots)?))
                 .ok_or(too_large)
         }
     }
@@ -137,6 +139,20 @@ fn rows_held_bytes(program: &FinaliseProgram, slots: Slots) -> Option<usize> {
         .checked_mul(slots.input)?
         .checked_mul(2)?;
     decoded.checked_add(SINK_BYTES)
+}
+
+/// What a Parquet sink at the end of a streamed or rows finaliser holds past its state
+/// ([`parquet_sink_bytes`], given one slot's rows at a time, decoded), or nothing for another
+/// sink.
+fn parquet_held_bytes(program: &FinaliseProgram, slots: Slots) -> Option<usize> {
+    let parquet = program
+        .steps
+        .iter()
+        .any(|step| matches!(step, CoordinatorStep::Parquet { .. }));
+    match parquet {
+        true => parquet_sink_bytes(slots.input.checked_mul(2)?),
+        false => Some(0),
+    }
 }
 
 /// A merging finaliser: its reducer, and the groups of its output its order keeps.

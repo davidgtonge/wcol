@@ -51,6 +51,9 @@ path = "tests/runtime/parquet_typed_sink.rs"
 name = "row_export"
 path = "tests/runtime/row_export.rs"
 [[test]]
+name = "export_memory"
+path = "tests/runtime/export_memory.rs"
+[[test]]
 name = "parquet_roundtrip"
 path = "tests/parquet/roundtrip.rs"
 [[test]]

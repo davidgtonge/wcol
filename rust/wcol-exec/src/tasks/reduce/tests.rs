@@ -52,6 +52,24 @@ fn reducer_config(query: Query) -> wcol_aggregate::Config {
     super::config(&decoded, 1, wcol_aggregate::stream::MAX_FRAME).unwrap()
 }
 
+/// Every cut reaches the reducer as it was planned, in the one word a rank alone had.
+#[test]
+fn a_cut_decodes_as_it_was_planned_at_one_length() {
+    let planned = program(RESIDENT);
+    let with = |cut| {
+        let (_, mut body) = plan_operator(&planned).unwrap();
+        let mut reducer = decode_hash_reducer_program(&mut body).unwrap();
+        reducer.cut = cut;
+        super::encode_program(&reducer)
+    };
+    for cut in [Cut::None, Cut::Any, Cut::Rank(0), Cut::Rank(3)] {
+        let program = with(cut);
+        assert_eq!(program.len(), planned.len(), "{cut:?}");
+        let (_, mut body) = plan_operator(&program).unwrap();
+        assert_eq!(decode_hash_reducer_program(&mut body).unwrap().cut, cut);
+    }
+}
+
 /// A spill target encodes at one length, sized or not, so a program its host sizes is as long
 /// as its planned one; a reducer whose host did not size its table does not open.
 #[test]

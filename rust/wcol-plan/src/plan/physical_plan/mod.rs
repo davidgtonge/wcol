@@ -58,8 +58,8 @@ pub enum PlanError {
     Aggregates(String),
     #[error("range sort boundary planning failed: {0}")]
     RangeSort(String),
-    #[error("physical plan failed its own consistency check")]
-    Inconsistent,
+    #[error("overlapping column chunks need a fetch over max_request_bytes")]
+    OverlappingChunks,
 }
 
 mod catalog;
@@ -121,21 +121,24 @@ pub struct ScanPlan {
     pub estimated_group_bytes: u64,
 }
 
-/// What one node's scan reads: row groups of one object, and the requests that fetch them.
+/// What one node's scan reads: row groups of one object, and the planner's model of fetching
+/// them.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Scan {
-    /// The object its row groups are in; `None` for the one scan of a table of no row groups.
-    pub object_id: Option<String>,
+    /// The object its row groups are in.
+    pub object_id: String,
     /// Its row groups in placement order, each with a read of every column chunk it decodes.
     pub groups: Vec<IngestGroup>,
-    /// Its reads coalesced into ranged GETs, in offset order: what the host fetches.
+    /// Its reads coalesced into ranged GETs, in offset order, as the scanner coalesces its own
+    /// with the same settings. They join row groups into claim units, and give the node's
+    /// request count and fetched bytes.
     pub fetches: Vec<Fetch>,
 }
 
-/// One ranged GET of a scan's object, and the row groups whose chunks it serves.
+/// One modelled ranged GET of a scan's object: its bytes, and the row groups whose chunks it
+/// serves.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Fetch {
-    pub offset: u64,
     pub length: u64,
     pub row_groups: Vec<u32>,
 }
@@ -174,7 +177,7 @@ pub fn lower_to_physical(
 
     let mut units = resolve(logical, metadata)?;
     for unit in units.iter_mut() {
-        unit.weight = unit_cost(&unit.drafts, config);
+        unit.weight = unit_cost(&unit.chunks, config);
     }
     let planned_bytes = units
         .iter()
@@ -214,7 +217,7 @@ pub fn lower_to_physical(
     )?;
     Ok(WcolPhysicalPlan::Scans(ScanPlan {
         shape,
-        scans: scans_by_node(logical, &units, nodes, config)?,
+        scans: scans_by_node(units, config)?,
         columns: logical.columns.clone(),
         filter: logical.filter.clone(),
         computed: logical.computed.clone(),

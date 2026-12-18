@@ -137,7 +137,7 @@ fn each_scan_reads_its_own_row_groups_then_those_it_may_claim() {
 }
 
 /// A scan of `object`'s row groups `groups`, one chunk each, fetched as `fetches` join them.
-fn scan_of(object: Option<&str>, groups: std::ops::Range<u32>, fetches: &[&[u32]]) -> Scan {
+fn scan_of(object: &str, groups: std::ops::Range<u32>, fetches: &[&[u32]]) -> Scan {
     let chunk = IngestGroupChunk {
         column: 0,
         offset: 0,
@@ -150,7 +150,7 @@ fn scan_of(object: Option<&str>, groups: std::ops::Range<u32>, fetches: &[&[u32]
         int_range: None,
     };
     Scan {
-        object_id: object.map(String::from),
+        object_id: object.to_string(),
         groups: groups
             .map(|row_group| IngestGroup {
                 row_group,
@@ -161,7 +161,6 @@ fn scan_of(object: Option<&str>, groups: std::ops::Range<u32>, fetches: &[&[u32]
         fetches: fetches
             .iter()
             .map(|row_groups| Fetch {
-                offset: 0,
                 length: 10,
                 row_groups: row_groups.to_vec(),
             })
@@ -174,9 +173,19 @@ fn a_scan_reads_one_object_at_its_index_in_the_jobs_objects() {
     let objects = ["t#0", "t#1", "t#2"];
     let source =
         |object, objects: &[&str]| source_of(NodeId(0), &scan_of(object, 0..1, &[]), objects);
-    assert_eq!(source(Some("t#2"), &objects), Ok(Some(2)));
-    assert_eq!(source(None, &objects), Ok(None));
-    assert!(source(Some("t#1"), &objects[..1]).is_err());
+    assert_eq!(source("t#2", &objects), Ok(2));
+    assert!(source("t#1", &objects[..1]).is_err());
+}
+
+#[test]
+fn a_table_of_no_row_groups_scans_nothing_on_the_first_slot() {
+    let scans = node_scans(&BTreeMap::new(), &["t"], &|_, _, _| 0).unwrap();
+    let [scan] = &scans[..] else {
+        panic!("{scans:?}");
+    };
+    assert_eq!(scan.node, NodeId(0));
+    assert!(scan.groups.is_empty() && scan.claim_units.is_empty());
+    assert_eq!((scan.request_count, scan.fetched_bytes), (0, 0));
 }
 
 #[test]
@@ -184,8 +193,8 @@ fn scans_of_one_object_share_a_unit_catalog_and_are_dealt_their_own_by_cost() {
     // Scan 0 holds row groups 0..4; one fetch serves 1 and 2, so they form one unit.
     // Scan 1 holds 4..6.
     let planned = BTreeMap::from([
-        (NodeId(0), scan_of(Some("t"), 0..4, &[&[0], &[1, 2], &[3]])),
-        (NodeId(1), scan_of(Some("t"), 4..6, &[&[4], &[5]])),
+        (NodeId(0), scan_of("t", 0..4, &[&[0], &[1, 2], &[3]])),
+        (NodeId(1), scan_of("t", 4..6, &[&[4], &[5]])),
     ]);
     // By cost: 3 (9), 0 (5), {1, 2} (4), 4 (1), 5 (1). Dealt 0, 1, 1, 0, 0: each scan
     // starts on a heavy unit, though scan 0 planned all three.

@@ -53,7 +53,8 @@ fn distributed_aggregate_coalesces_inside_each_node() {
     assert_eq!(read_bytes(&plan), 64 * 6);
     assert_eq!(plan.scans.len(), 2);
     for scan in plan.scans.values() {
-        // Each node's one row group: its three chunks in one fetch.
+        // Each node's one row group: its three chunks, and the gaps between them, in one
+        // fetch.
         let [fetch] = &scan.fetches[..] else {
             panic!("{scan:?}");
         };
@@ -62,10 +63,6 @@ fn distributed_aggregate_coalesces_inside_each_node() {
             panic!("{scan:?}");
         };
         assert_eq!(fetch.row_groups, [group.row_group]);
-        for chunk in &group.chunks {
-            let end = chunk.offset + u64::from(chunk.length);
-            assert!(chunk.offset >= fetch.offset && end <= fetch.offset + fetch.length);
-        }
     }
 
     let Shape::Gather(merge) = &plan.shape else {
@@ -144,6 +141,17 @@ fn each_scan_node_reads_one_object_of_a_split_table() {
         .unwrap(),
     );
     assert_eq!(objects_per_node(&plan).len(), 3);
+}
+
+#[test]
+fn a_chunk_longer_than_a_scan_reads_is_refused() {
+    let err = lower_to_physical(
+        &scan(vec![0]),
+        &catalog(vec![chunk(0, 0, 0, 1 << 32)]),
+        &nodes(1),
+        &PhysicalPlannerConfig::default(),
+    );
+    assert_eq!(err, Err(PlanError::Overflow));
 }
 
 #[test]

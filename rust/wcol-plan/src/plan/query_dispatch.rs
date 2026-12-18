@@ -497,12 +497,11 @@ pub(crate) fn node_programs(
                 group: u32::from(scan.source),
                 own_units,
             });
-            let fetches = plan.scans.get(&node).map_or(&[][..], |scan| &scan.fetches);
             Ok(NodeProgram {
                 node,
                 program,
-                request_count: fetches.len() as u32,
-                fetched_bytes: fetches.iter().map(|fetch| fetch.length).sum(),
+                request_count: scan.request_count,
+                fetched_bytes: scan.fetched_bytes,
                 work,
             })
         })

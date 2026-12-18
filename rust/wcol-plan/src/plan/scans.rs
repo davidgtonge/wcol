@@ -29,12 +29,17 @@ pub struct NodeScan {
     pub claim_units: Vec<ClaimUnit>,
     /// The ids of the units planned for it, in order: its queue on the coordinator.
     pub own_units: Vec<u32>,
+    /// The ranged GETs the planner expects of its own row groups, and their bytes.
+    pub request_count: u32,
+    pub fetched_bytes: u64,
 }
 
 /// What decoding one column chunk costs, for ordering scan work: `(object, row group, leaf)`.
 pub type ChunkCost<'a> = dyn Fn(&str, u32, u32) -> u64 + 'a;
 
-/// Each node's scan, as `planned`, which reads `objects`, in node order.
+/// Each node's scan, as `planned`, which reads `objects`, in node order. A table of no row
+/// groups has no planned scan: one scan on the first slot, 0, reads nothing, and the query
+/// answers from no rows.
 ///
 /// The scans of one object balance at run time, whatever they feed (hash or range reducers,
 /// the coordinator, Parquet output). Each can run any unit of that object (its groups hold them
@@ -51,29 +56,44 @@ pub fn node_scans(
     chunk_cost: &ChunkCost,
 ) -> Result<Vec<NodeScan>, String> {
     if planned.is_empty() {
-        return Err("plan has no node work".to_string());
+        return Ok(vec![NodeScan {
+            node: NodeId(0),
+            source: 0,
+            groups: Vec::new(),
+            claim_units: Vec::new(),
+            own_units: Vec::new(),
+            request_count: 0,
+            fetched_bytes: 0,
+        }]);
     }
     let planned: Vec<(NodeId, &Scan)> = planned.iter().map(|(&node, scan)| (node, scan)).collect();
     let sources = planned
         .iter()
         .map(|(node, scan)| source_of(*node, scan, objects))
         .collect::<Result<Vec<_>, _>>()?;
-    let mut scans: Vec<NodeScan> = planned
+    let mut scans = planned
         .iter()
         .zip(&sources)
-        .map(|((node, scan), source)| NodeScan {
-            node: *node,
-            source: source.unwrap_or(0),
-            groups: scan.groups.clone(),
-            claim_units: Vec::new(),
-            own_units: Vec::new(),
+        .map(|((node, scan), &source)| {
+            let fetched_bytes = scan
+                .fetches
+                .iter()
+                .try_fold(0u64, |sum, fetch| sum.checked_add(fetch.length))
+                .ok_or_else(|| format!("node {}: fetched bytes overflow", node.0))?;
+            Ok(NodeScan {
+                node: *node,
+                source,
+                groups: scan.groups.clone(),
+                claim_units: Vec::new(),
+                own_units: Vec::new(),
+                request_count: scan.fetches.len() as u32,
+                fetched_bytes,
+            })
         })
-        .collect();
+        .collect::<Result<Vec<_>, String>>()?;
     let mut by_object: BTreeMap<u16, Vec<usize>> = BTreeMap::new();
-    for (index, source) in sources.iter().enumerate() {
-        if let Some(source) = source {
-            by_object.entry(*source).or_default().push(index);
-        }
+    for (index, &source) in sources.iter().enumerate() {
+        by_object.entry(source).or_default().push(index);
     }
     for (source, members) in by_object
         .into_iter()
@@ -98,19 +118,14 @@ pub fn node_scans(
     Ok(scans)
 }
 
-/// The index in `objects` of the object `node`'s `scan` reads. `None` when it reads no row
-/// group.
-fn source_of(node: NodeId, scan: &Scan, objects: &[&str]) -> Result<Option<u16>, String> {
-    let Some(id) = &scan.object_id else {
-        return Ok(None);
-    };
+/// The index in `objects` of the object `node`'s `scan` reads.
+fn source_of(node: NodeId, scan: &Scan, objects: &[&str]) -> Result<u16, String> {
+    let id = &scan.object_id;
     let index = objects
         .iter()
         .position(|object| object == id)
         .ok_or_else(|| format!("node {} reads unknown object {id}", node.0))?;
-    u16::try_from(index)
-        .map(Some)
-        .map_err(|_| "more than 65536 source objects".to_string())
+    u16::try_from(index).map_err(|_| "more than 65536 source objects".to_string())
 }
 
 /// Every unit of `members`, the scans of `object`, by descending decode cost of its reads (ties

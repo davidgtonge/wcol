@@ -14,16 +14,18 @@ pub(super) fn spill(enabled: bool) -> HashAggregateConfig {
     }
 }
 
-pub(super) fn draft(offset: u64, length: u64) -> DraftRead {
-    DraftRead {
+/// A read of column 0's `length` bytes at `offset`.
+pub(super) fn read_at(offset: u64, length: u32) -> IngestGroupChunk {
+    IngestGroupChunk {
         column: 0,
         offset,
-        length,
-        dictionary: false,
         codec: 0,
-        uncompressed: length,
+        length,
+        dict_encoded: false,
+        uncompressed: u64::from(length),
         encodings: None,
         dictionary_bytes: None,
+        int_range: None,
     }
 }
 
@@ -179,7 +181,7 @@ pub(super) fn split_catalog(parts: u32, groups: u32) -> ParquetMetadataCatalog {
 pub(super) fn objects_per_node(plan: &ScanPlan) -> BTreeMap<NodeId, &str> {
     plan.scans
         .iter()
-        .filter_map(|(node, scan)| Some((*node, scan.object_id.as_deref()?)))
+        .map(|(node, scan)| (*node, scan.object_id.as_str()))
         .collect()
 }
 

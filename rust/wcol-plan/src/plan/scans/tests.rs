@@ -17,7 +17,6 @@ fn sample_meta() -> ParquetMetadataCatalog {
         length: 64,
         rows: 10,
         dictionary_in_span: column == 1,
-        dictionary_page: None,
         codec: 1,
         uncompressed: 64,
         encodings: None,
@@ -162,48 +161,37 @@ fn decode(object: &str, row_group: u32, reads: Vec<u32>) -> DecodeGroup {
 }
 
 #[test]
-fn a_dictionary_read_folds_into_its_chunk_and_a_disagreeing_one_is_refused() {
+fn a_group_finds_its_reads_by_id_and_refuses_a_missing_one() {
     let group = decode("t", 5, vec![0, 1]);
     let dictionary = LogicalRead {
         dictionary: true,
         ..read(0, 5, 2, 4900, 100)
     };
-    let pages = read(1, 5, 2, 5000, 1000);
-    let groups = ingest_groups(&[&group], &[&dictionary, &pages]).unwrap();
+    let plain = read(1, 5, 3, 5000, 1000);
+    let groups = ingest_groups(&[&group], &[&dictionary, &plain]).unwrap();
     assert_eq!(
-        ingest_groups(&[&group], &[&pages, &dictionary]).unwrap(),
+        ingest_groups(&[&group], &[&plain, &dictionary]).unwrap(),
         groups,
         "reads are found by id, in whatever order the scan carries them"
     );
+    let chunk = |column, offset, length, dict_encoded| IngestGroupChunk {
+        column,
+        offset,
+        codec: 1,
+        length,
+        dict_encoded,
+        uncompressed: 5000,
+        encodings: Some(1),
+        dictionary_bytes: Some(100),
+    };
     assert_eq!(
         groups,
         vec![IngestGroup {
             row_group: 5,
             rows: 50,
-            chunks: vec![IngestGroupChunk {
-                column: 2,
-                offset: 4900,
-                codec: 1,
-                length: 1100,
-                dict_encoded: true,
-                uncompressed: 5000,
-                encodings: Some(1),
-                dictionary_bytes: Some(100),
-            }],
+            chunks: vec![chunk(2, 4900, 100, true), chunk(3, 5000, 1000, false)],
         }]
     );
-    // A chunk's reads disagreeing on any of its footer fields.
-    let splits: [fn(&mut LogicalRead); 4] = [
-        |read| read.codec = 6,
-        |read| read.uncompressed += 1,
-        |read| read.encodings = None,
-        |read| read.dictionary_bytes = Some(99),
-    ];
-    for split in splits {
-        let mut pages = pages.clone();
-        split(&mut pages);
-        assert!(ingest_groups(&[&group], &[&dictionary, &pages]).is_err());
-    }
     assert!(
         ingest_groups(&[&group], &[&dictionary]).is_err(),
         "a read missing"

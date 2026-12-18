@@ -1,6 +1,5 @@
 //! Cached Parquet footer metadata the planner reads instead of files.
 
-use super::*;
 use wcol_data::catalog::ColumnKind;
 use wcol_exec::program::compute::{ColumnExpr, Computed};
 use wcol_parquet::physical_type;
@@ -15,8 +14,6 @@ pub struct ChunkMeta {
     pub rows: u64,
     /// The data span already contains the dictionary page.
     pub dictionary_in_span: bool,
-    /// Dictionary page that is not covered by [`Self::offset`] and [`Self::length`].
-    pub dictionary_page: Option<ByteSpan>,
     /// Parquet compression codec of the column chunk (a decoder input).
     pub codec: i32,
     /// Its pages' bytes once decompressed, headers included.
@@ -201,7 +198,6 @@ impl ParquetMetadataCatalog {
                                 length: chunk.pages.len,
                                 rows: footer.row_groups[chunk.row_group as usize],
                                 dictionary_in_span: chunk.pages.dictionary.is_some(),
-                                dictionary_page: None,
                                 codec: chunk.pages.codec,
                                 uncompressed: chunk.pages.uncompressed,
                                 encodings: chunk.pages.encodings,

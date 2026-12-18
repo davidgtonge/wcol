@@ -133,71 +133,42 @@ pub(super) fn row_group_unit(
     }
     let mut origin = chunks.iter().map(|chunk| chunk.offset).min().unwrap_or(0);
     let mut drafts = Vec::new();
-    if plan.columns.is_empty() {
-        for chunk in chunks {
-            if let Some(page) = chunk.dictionary_page {
-                origin = origin.min(page.offset);
-            }
-        }
-    } else {
-        // The row id is decoded from the row's position: it has no chunk to read.
-        let read = plan
-            .columns
-            .iter()
-            .filter(|&&column| Some(column) != metadata.row_id_column());
-        for &column in read {
-            let mut matches = chunks.iter().filter(|chunk| chunk.column == column);
-            let Some(chunk) = matches.next() else {
-                return Err(PlanError::MissingColumn {
-                    table: plan.table.clone(),
-                    object: object.object_id.clone(),
-                    row_group,
-                    column,
-                });
-            };
-            if matches.next().is_some() {
-                return Err(PlanError::DuplicateColumn {
-                    object: object.object_id.clone(),
-                    row_group,
-                    column,
-                });
-            }
-            range_end(chunk.offset, chunk.length)?;
-            if chunk.length == 0 {
-                return Err(PlanError::EmptyRange);
-            }
-            let mut dictionary = chunk.dictionary_in_span;
-            if let Some(page) = chunk.dictionary_page {
-                range_end(page.offset, page.length)?;
-                if page.length == 0 {
-                    return Err(PlanError::EmptyRange);
-                }
-                if span_contains(chunk.offset, chunk.length, page)? {
-                    dictionary = true;
-                } else {
-                    drafts.push(DraftRead {
-                        column,
-                        offset: page.offset,
-                        length: page.length,
-                        dictionary: true,
-                        codec: chunk.codec,
-                        uncompressed: chunk.uncompressed,
-                        encodings: chunk.encodings,
-                        dictionary_bytes: chunk.dictionary_bytes,
-                    });
-                }
-            }
-            drafts.push(DraftRead {
+    // The row id is decoded from the row's position: it has no chunk to read.
+    let read = plan
+        .columns
+        .iter()
+        .filter(|&&column| Some(column) != metadata.row_id_column());
+    for &column in read {
+        let mut matches = chunks.iter().filter(|chunk| chunk.column == column);
+        let Some(chunk) = matches.next() else {
+            return Err(PlanError::MissingColumn {
+                table: plan.table.clone(),
+                object: object.object_id.clone(),
+                row_group,
                 column,
-                offset: chunk.offset,
-                length: chunk.length,
-                dictionary,
-                codec: chunk.codec,
-                uncompressed: chunk.uncompressed,
-                encodings: chunk.encodings,
-                dictionary_bytes: chunk.dictionary_bytes,
+            });
+        };
+        if matches.next().is_some() {
+            return Err(PlanError::DuplicateColumn {
+                object: object.object_id.clone(),
+                row_group,
+                column,
             });
         }
+        range_end(chunk.offset, chunk.length)?;
+        if chunk.length == 0 {
+            return Err(PlanError::EmptyRange);
+        }
+        drafts.push(DraftRead {
+            column,
+            offset: chunk.offset,
+            length: chunk.length,
+            dictionary: chunk.dictionary_in_span,
+            codec: chunk.codec,
+            uncompressed: chunk.uncompressed,
+            encodings: chunk.encodings,
+            dictionary_bytes: chunk.dictionary_bytes,
+        });
     }
     drafts.sort_by(|left, right| {
         left.column
@@ -241,12 +212,6 @@ pub(super) fn find_table<'a>(
         }
     }
     found.ok_or_else(|| PlanError::UnknownTable(name.to_string()))
-}
-
-pub(super) fn span_contains(offset: u64, length: u64, inner: ByteSpan) -> Result<bool, PlanError> {
-    let outer_end = range_end(offset, length)?;
-    let inner_end = range_end(inner.offset, inner.length)?;
-    Ok(inner.offset >= offset && inner_end <= outer_end)
 }
 
 pub(super) fn range_end(offset: u64, length: u64) -> Result<u64, PlanError> {

@@ -13,7 +13,7 @@ use std::collections::BTreeMap;
 use thiserror::Error;
 
 use wcol_exec::program::types::{
-    AggExpr, AggKind, ByteSpan, DecodeGroup, FetchPiece, FetchRequest, LogicalRead, NodeId,
+    AggExpr, AggKind, DecodeGroup, FetchPiece, FetchRequest, LogicalRead, NodeId,
     SortKey, SortTarget,
 };
 use wcol_predicate::{CmpOp, Literal, Predicate};

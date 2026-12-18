@@ -424,7 +424,7 @@ the filters keep:
   does, as the column still writes a NULL for it, so a shorter gap is cheaper read: a gap of
   one word made dictionary-id columns slower on the hits subsets. The rows between runs are
   added to its output unread (`Output::pass`), NULL, and counted for its pages to skip
-  (`ChunkReader::skip`). (Until round two it read from the first kept row to the last.) A
+  (`Unread::Skip`). (Until round two it read from the first kept row to the last.) A
   batch's mode is still chosen by its first read row, not by rows passed over.
 - **A scan may be given the only rows to keep** (`Fusion::rows`), by row group, as a late
   read's read-back is: each batch begins with every other row dropped
@@ -437,6 +437,15 @@ the filters keep:
   RLE booleans by their runs, deltas by their lengths, DELTA_BYTE_ARRAY values still built in
   `previous`). A page wholly within the rows passed over is taken unread when its header is
   parsed: never decompressed.
+- **A page whose every row fails is taken unread too.** A dictionary-encoded page whose
+  filter kernel is the dictionary's acceptance, when that accepts no entry (worked out once,
+  as the dictionary loads), fails every row, NULLs included: its rows past those passed over
+  are counted to drop (`Unread::Drop`), and as the column reaches them it clears their bits
+  and passes over them. A column's outputs are ahead of its pages (rows to skip) or behind
+  them (rows to drop), never both. Damage inside such a page, ids past the dictionary or a bad
+  checksum, goes unreported, as in a page wholly within rows passed over. Full hits' UserID
+  has a dictionary in 178 of its 226 row groups, so Q19 (`UserID = 435090932899640449`)
+  leaves unread the ids pages of those that lack the value.
 - **No column loads a page before the batch rule reaches it.** A column the filters leave no
   row to read never decompresses its dictionary or a page; its bytes are still read, as the
   read schedule reads ahead.

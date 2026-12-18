@@ -1281,18 +1281,16 @@ fn fill_acceptance(
     for pred in preds {
         match (pred, entries) {
             (Int { pred, negated }, Entries::Bools(e)) => {
-                and_each(accept, e.iter().map(|&b| i64::from(b)), |v| {
-                    pred.test(v) != *negated
-                })
+                and_ints(accept, e.iter().map(|&b| i64::from(b)), pred, *negated)
             }
             (Int { pred, negated }, Entries::Int32(e)) => {
                 let values = e.as_chunks::<4>().0.iter();
                 let values = values.map(|&b| i64::from(i32::from_le_bytes(b)));
-                and_each(accept, values, |v| pred.test(v) != *negated)
+                and_ints(accept, values, pred, *negated)
             }
             (Int { pred, negated }, Entries::Int64(e)) => {
                 let values = e.as_chunks::<8>().0.iter().map(|&b| i64::from_le_bytes(b));
-                and_each(accept, values, |v| pred.test(v) != *negated)
+                and_ints(accept, values, pred, *negated)
             }
             (Float { pred, negated }, Entries::Float(e)) => {
                 let values = e.as_chunks::<4>().0.iter();
@@ -1314,6 +1312,24 @@ fn fill_acceptance(
             }
             _ => accept.fill(0),
         }
+    }
+}
+
+/// AND each entry's acceptance with whether its integer value passes `pred`, `negated`
+/// inverting it. A range, as `=`, `<` and BETWEEN compile to, is matched once for all the
+/// entries, so its test has no branch and they are tested in vector lanes: a dictionary of
+/// millions, a filter's on an id, costs a few instructions an entry, not a call each.
+fn and_ints(
+    accept: &mut [u8],
+    values: impl Iterator<Item = i64>,
+    pred: &wcol_predicate::IntPred,
+    negated: bool,
+) {
+    match *pred {
+        wcol_predicate::IntPred::Range { lo, hi } => {
+            and_each(accept, values, |v| ((lo <= v) & (v <= hi)) != negated)
+        }
+        _ => and_each(accept, values, |v| pred.test(v) != negated),
     }
 }
 

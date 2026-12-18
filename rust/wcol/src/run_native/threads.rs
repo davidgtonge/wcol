@@ -33,7 +33,7 @@ use std::io::Write;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
-use std::sync::{Condvar, Mutex, MutexGuard, PoisonError, TryLockError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::time::{Duration, Instant};
 
 use wcol_exec::transport::spill::GrowPlan;
@@ -106,9 +106,13 @@ pub enum Probed {
     Quiet { waiting: bool },
 }
 
-/// Where threads outside the executor send it [`Event`]s, until the run is over.
+/// Where threads outside the executor send it [`Event`]s, until the run is over, and how far
+/// it has got.
 #[derive(Clone)]
-pub struct Events(SyncSender<Message>);
+pub struct Events {
+    events: SyncSender<Message>,
+    passes: Arc<AtomicU64>,
+}
 
 /// The executor's side of [`Events`].
 pub struct Outside {
@@ -117,6 +121,7 @@ pub struct Outside {
     own: SyncSender<Message>,
     /// Crossing ends that may still wake a task, each until its [`Event::Release`].
     held: usize,
+    passes: Arc<AtomicU64>,
 }
 
 enum Message {
@@ -129,18 +134,27 @@ enum Message {
 /// ends may each wake a task until released. A full channel makes its sender wait.
 pub fn outside(held: usize, capacity: usize) -> (Events, Outside) {
     let (tx, rx) = sync_channel(capacity.max(1));
+    let passes = Arc::new(AtomicU64::new(0));
     let outside = Outside {
         events: rx,
         own: tx.clone(),
         held,
+        passes: Arc::clone(&passes),
     };
-    (Events(tx), outside)
+    (Events { events: tx, passes }, outside)
 }
 
 impl Events {
     /// Send `event`: `false` once the run is over, when nothing reads it.
     pub fn send(&self, event: Event) -> bool {
-        self.0.send(Message::Event(event)).is_ok()
+        self.events.send(Message::Event(event)).is_ok()
+    }
+
+    /// The tasks' passes so far that made progress: moved data on an edge, took or completed
+    /// I/O, or stepped. It rises while the run works, its spill included, and stops while
+    /// every task waits, or one hangs.
+    pub fn passes(&self) -> u64 {
+        self.passes.load(Ordering::Relaxed)
     }
 }
 
@@ -156,9 +170,14 @@ pub(super) fn run<W: Write + Send>(
 ) -> Result<(Vec<Ended<W>>, Waited, Memory), NativeError> {
     let count = tasks.len();
     let places = threads.io_places.max(1);
-    let (events, own, held) = match outside {
-        Some(Outside { events, own, held }) => (Some(events), Some(own), held),
-        None => (None, None, 0),
+    let (events, own, held, passes) = match outside {
+        Some(Outside {
+            events,
+            own,
+            held,
+            passes,
+        }) => (Some(events), Some(own), held, passes),
+        None => (None, None, 0, Arc::default()),
     };
     let shared = Shared {
         tiers: tasks.iter().map(Slot::tier).collect(),
@@ -184,6 +203,7 @@ pub(super) fn run<W: Write + Send>(
         pending: (0..count).map(|_| AtomicBool::new(false)).collect(),
         cancelled: AtomicBool::new(false),
         lock_wait: AtomicU64::new(0),
+        passes,
         own,
         places,
         sources,
@@ -235,6 +255,8 @@ struct Shared<'a, W> {
     cancelled: AtomicBool,
     /// Nanoseconds threads waited for `state`'s lock, summed: the scheduler's contention.
     lock_wait: AtomicU64,
+    /// Passes that made progress, for [`Events::passes`].
+    passes: Arc<AtomicU64>,
     /// Stops the thread that reads events from outside, if any.
     own: Option<SyncSender<Message>>,
     tiers: Vec<u32>,
@@ -542,6 +564,10 @@ impl<W> Host for Worker<'_, '_, W> {
 
     fn claim(&mut self, task: u32) -> Result<Option<u32>, String> {
         self.shared.lock().claims.next(task)
+    }
+
+    fn progressed(&mut self) {
+        self.shared.passes.fetch_add(1, Ordering::Relaxed);
     }
 
     fn reserve(&mut self, at: usize) -> bool {

@@ -1045,6 +1045,8 @@ trait Host {
     fn wake(&mut self, tasks: &[usize]);
     /// The next unit for scan `task`, `None` when its group has none left.
     fn claim(&mut self, task: u32) -> Result<Option<u32>, String>;
+    /// A task's pass made progress.
+    fn progressed(&mut self);
     /// A place in the I/O submission queue for I/O of task `at`, a read or a spill op, taken
     /// before the op is (§5): `false` when none is free, and the task then waits for room.
     fn reserve(&mut self, at: usize) -> bool;
@@ -1212,6 +1214,9 @@ impl<W: Write> Task<W> {
             if !wakes.is_empty() {
                 host.wake(&wakes);
                 wakes.clear();
+            }
+            if progress {
+                host.progressed();
             }
             // A task with a spill op out holds its session until the op completes.
             if status & STEP_FINISHED != 0 && !self.spill.pending && self.outputs_done() {

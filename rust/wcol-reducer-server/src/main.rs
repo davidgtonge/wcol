@@ -12,6 +12,8 @@
 //!   once the reducer's status is final.
 //! - `GET /status`: `running` (with each open port), `ok ...` or `error: ...`; the host checks
 //!   it once output ends.
+//! - `GET /progress`: the reducer's passes so far that made progress, moving data or serving
+//!   spill ([`Events::passes`]); the host beats for the reducer while it rises.
 //! - `POST /stop`: exit now; the container stops with the process.
 //! - `GET /health`: liveness.
 
@@ -78,6 +80,8 @@ struct Job {
     inputs: Vec<Option<Far<Receiving>>>,
     output: Option<Far<Sending>>,
     ports: Arc<Vec<PortStat>>,
+    /// The run's events, for `/progress`.
+    events: Option<Events>,
 }
 
 /// What one input port has received, for `/status` while the reducer runs.
@@ -187,6 +191,10 @@ fn handle(state: &Arc<State>, request: Request<'_>) -> Reply {
     match (request.method, path) {
         (Method::Get, "/health") => text(200, "ok"),
         (Method::Get, "/status") => text(200, &status_text(state)),
+        (Method::Get, "/progress") => {
+            let passes = state.job().events.as_ref().map_or(0, Events::passes);
+            text(200, &passes.to_string())
+        }
         (Method::Post, "/stop") => std::process::exit(0),
         (Method::Post, "/start") => start(state, &url, request.body),
         (Method::Get, "/output") => output(state),
@@ -266,6 +274,7 @@ fn open_job(state: &Arc<State>, inputs: u32, body: &mut dyn Read) -> Result<(), 
             .collect(),
         output: output.map(|(half, bell)| Far::new(half, bell, &events)),
         ports: Arc::new((0..inputs).map(|_| PortStat::default()).collect()),
+        events: Some(events),
     };
     let prepared = reducer.prepared;
     let state = Arc::clone(state);

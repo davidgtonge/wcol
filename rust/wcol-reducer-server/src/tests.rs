@@ -90,6 +90,22 @@ fn read_output(state: &Arc<State>) -> io::Result<Vec<u8>> {
     send(&mut out).map(|()| out)
 }
 
+fn progress(state: &Arc<State>) -> u64 {
+    match call(state, Method::Get, "/progress", &mut io::empty()) {
+        Reply::Text(200, passes) => passes.parse().unwrap(),
+        _ => panic!("/progress did not answer 200"),
+    }
+}
+
+#[test]
+fn progress_rises_as_the_reducer_works() {
+    assert_eq!(progress(&Arc::new(State::new())), 0);
+    let state = started(1);
+    assert_eq!(put(&state, 0, &mut &ended()[..]), 200);
+    read_output(&state).unwrap();
+    assert!(progress(&state) > 0);
+}
+
 #[test]
 fn each_port_takes_one_edge_or_absence() {
     let state = started(2);

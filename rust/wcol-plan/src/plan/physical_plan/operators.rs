@@ -3,7 +3,7 @@
 use super::*;
 use wcol_aggregate::CountBound;
 use wcol_exec::program::compute::Computed;
-use wcol_exec::program::types::AddMultiple;
+use wcol_exec::program::types::GroupValue;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum OpKind {
@@ -28,7 +28,7 @@ pub enum OpKind {
     FinalAggregate {
         group_by: Vec<u32>,
         aggregates: Vec<AggExpr>,
-        computed: Vec<AddMultiple>,
+        computed: Vec<GroupValue>,
         having: Option<CountBound>,
     },
     Exchange,
@@ -124,8 +124,8 @@ pub struct WcolPhysicalPlan {
 }
 
 impl WcolPhysicalPlan {
-    /// The values its final aggregate computes from its aggregates, numbered after them.
-    pub fn final_computed(&self) -> &[AddMultiple] {
+    /// The values its final aggregate computes for each group, numbered after its aggregates.
+    pub fn final_computed(&self) -> &[GroupValue] {
         self.operators
             .iter()
             .find_map(|op| match &op.kind {

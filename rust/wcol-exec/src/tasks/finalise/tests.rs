@@ -1,5 +1,5 @@
 use super::*;
-use crate::program::types::{AddMultiple, AggKind};
+use crate::program::types::{AddMultiple, AggKind, GroupValue};
 use crate::tasks::reduce::program::{HashReducerProgram, SpillTarget};
 use wcol_data::catalog::ColumnKind;
 
@@ -44,11 +44,14 @@ fn program() -> FinaliseProgram {
             agg(AggKind::Count, Some(1)),
             agg(AggKind::Sum, Some(1)),
         ],
-        computed: vec![AddMultiple {
-            base: 2,
-            times: 1,
-            factor: -3,
-        }],
+        computed: vec![
+            GroupValue::AddMultiple(AddMultiple {
+                base: 2,
+                times: 1,
+                factor: -3,
+            }),
+            GroupValue::KeyPlus { key: 0, delta: -2 },
+        ],
         steps: vec![
             CoordinatorStep::Sort(vec![SortKey {
                 target: SortTarget::Aggregate(1),
@@ -87,6 +90,8 @@ fn a_finaliser_program_round_trips() {
     let no_steps = FinaliseProgram {
         steps: Vec::new(),
         group_by: Vec::new(),
+        // A computed key reads a key: with none, only the computed sum.
+        computed: program.computed[..1].to_vec(),
         ..program
     };
     let decoded = decode_finalise_program(&encode_finalise_program(&no_steps)).unwrap();
@@ -147,16 +152,22 @@ fn a_damaged_finaliser_program_is_refused() {
         ..program()
     });
     assert!(decode_finalise_program(&none).is_err());
-    let past = encode_finalise_program(&FinaliseProgram {
-        computed: vec![AddMultiple {
+    let past = [
+        GroupValue::AddMultiple(AddMultiple {
             base: 3,
             times: 1,
             factor: 1,
-        }],
-        ..program()
-    });
-    let err = decode_finalise_program(&past).unwrap_err();
-    assert!(err.to_string().contains("reads no aggregate"), "{err}");
+        }),
+        GroupValue::KeyPlus { key: 1, delta: 1 },
+    ];
+    for computed in past {
+        let past = encode_finalise_program(&FinaliseProgram {
+            computed: vec![computed],
+            ..program()
+        });
+        let err = decode_finalise_program(&past).unwrap_err();
+        assert!(err.to_string().contains("reads no aggregate"), "{err}");
+    }
 }
 
 #[test]

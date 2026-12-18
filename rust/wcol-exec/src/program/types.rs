@@ -35,6 +35,20 @@ pub struct AddMultiple {
     pub factor: i64,
 }
 
+/// A value computed for each group from its final values, numbered after the aggregates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GroupValue {
+    /// From two aggregates ([`AddMultiple`]).
+    AddMultiple(AddMultiple),
+    /// A key the planner left out of the group key, since the key at position `key` decides
+    /// it: that key's value plus `delta`, NULL where it is. The planner leaves one out only
+    /// where the key's statistics prove no sum passes the key's width, as the scan would have
+    /// checked; a sum past `i64` still fails here.
+    KeyPlus { key: u32, delta: i64 },
+    /// A constant key the planner left out of the group key: the same integer in every group.
+    Constant(i64),
+}
+
 /// Each aggregate but `COUNT(*)` names its column, and `COUNT(*)` names none.
 pub fn check_aggregates(aggregates: &[AggExpr]) -> Result<(), String> {
     match aggregates

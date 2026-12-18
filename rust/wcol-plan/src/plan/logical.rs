@@ -2,7 +2,7 @@
 
 use wcol_aggregate::CountBound;
 use wcol_exec::program::compute::Computed;
-use wcol_exec::program::types::{AddMultiple, AggExpr, SortKey};
+use wcol_exec::program::types::{AggExpr, GroupValue, SortKey};
 use wcol_predicate::Predicate;
 
 /// What a query asks of one table: a scan, its filter, its rows' projection or an aggregate,
@@ -36,8 +36,8 @@ pub enum Body {
 pub struct Aggregate {
     pub group_by: Vec<u32>,
     pub aggregates: Vec<AggExpr>,
-    /// Values computed from the aggregates' final values, numbered after them.
-    pub computed: Vec<AddMultiple>,
+    /// Values computed for each group from its final values, numbered after the aggregates.
+    pub computed: Vec<GroupValue>,
     /// The groups HAVING keeps, before any order or limit.
     pub having: Option<CountBound>,
 }

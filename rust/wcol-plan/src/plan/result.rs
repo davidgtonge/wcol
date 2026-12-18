@@ -9,9 +9,9 @@
 use crate::plan::physical_plan::{OpKind, WcolPhysicalPlan};
 use crate::plan::sql_parser::{OutputItem, OutputSource};
 use wcol_data::{OwnedWcolBatch, RowBatchWcsEgress, RowBatchWcsIngress, WcolColumn};
-use wcol_exec::program::types::{AggExpr, AggKind};
+use wcol_exec::program::types::{AggExpr, AggKind, GroupValue};
 use wcol_exec::program::types::{SortKey, SortTarget};
-use wcol_exec::tasks::finalise::coordinator::CoordinatorStep;
+use wcol_exec::tasks::finalise::coordinator::{CoordinatorStep, ExportColumn};
 use wcol_exec::tasks::finalise::json::ResultColumn;
 
 /// The aggregate under a plan's coordinator operators: group keys and aggregates.
@@ -211,11 +211,25 @@ pub fn export_steps(
             }
         } else {
             let at = index - group_by.len();
-            let base = |at: usize| Some(plan.final_computed().get(at)?.base as usize);
-            let agg = aggregates
-                .get(at)
-                .or_else(|| aggregates.get(base(at - aggregates.len())?))
-                .ok_or_else(|| format!("result column {} is not in the plan", result.name))?;
+            let missing = || format!("result column {} is not in the plan", result.name);
+            let base = match at.checked_sub(aggregates.len()) {
+                None => Some(at),
+                Some(at) => match plan.final_computed().get(at).ok_or_else(missing)? {
+                    GroupValue::AddMultiple(sum) => Some(sum.base as usize),
+                    // A key the group key left out: an integer, as the scan computed it.
+                    GroupValue::KeyPlus { .. } | GroupValue::Constant(_) => None,
+                },
+            };
+            let Some(base) = base else {
+                export.push(ExportColumn {
+                    name: result.name.clone(),
+                    optional: true,
+                    physical: INT64,
+                    type_length: 0,
+                });
+                continue;
+            };
+            let agg = aggregates.get(base).ok_or_else(missing)?;
             match agg.kind {
                 AggKind::CountStar
                 | AggKind::Count
@@ -235,7 +249,7 @@ pub fn export_steps(
                 }
             }
         };
-        export.push(wcol_exec::tasks::finalise::coordinator::ExportColumn {
+        export.push(ExportColumn {
             name: result.name.clone(),
             optional,
             physical,

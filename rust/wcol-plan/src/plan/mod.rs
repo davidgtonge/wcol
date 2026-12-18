@@ -1,6 +1,7 @@
 //! Query planning and placement (Rust-owned).
 
 mod coordinator_fragment;
+mod derived_keys;
 mod distributed;
 pub mod execution_graph;
 pub mod host_ffi;

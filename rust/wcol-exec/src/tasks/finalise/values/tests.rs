@@ -7,7 +7,7 @@ use wcol_aggregate::table::Batch;
 use wcol_data::{utf8_span, OwnedWcolBatch, RowBatchWcsEgress, WcolColumn};
 
 use super::{frame_bytes, push_computed, ColData, FinalValues, GroupOrder, PlainCol, ValuesError};
-use crate::program::types::{AddMultiple, AggKind};
+use crate::program::types::{AddMultiple, AggKind, GroupValue};
 use crate::tasks::reduce::schema;
 use crate::testutil::{
     agg, catalog, scan, stream_of, wcs_frames, Query, GROUPS, REGION, URL, USER,
@@ -192,10 +192,12 @@ fn a_computed_value_adds_a_multiple_of_a_count_to_a_sum() {
     batch.set_row_count(7).unwrap();
     let stream = stream_of(query, [batch].into_iter());
     let schema = schema(query.group_by, &(query.aggregates)(), &catalog()).unwrap();
-    let computed = [3, -1000].map(|factor| AddMultiple {
-        base: 0,
-        times: 1,
-        factor,
+    let computed = [3, -1000].map(|factor| {
+        GroupValue::AddMultiple(AddMultiple {
+            base: 0,
+            times: 1,
+            factor,
+        })
     });
     let mut values = FinalValues::new(schema, computed.to_vec(), GroupOrder::KEYS).unwrap();
     for (_, payload) in wcs_frames(&stream).filter(|(kind, _)| *kind == FrameKind::Partial) {
@@ -234,6 +236,51 @@ fn a_computed_value_adds_a_multiple_of_a_count_to_a_sum() {
             ["2", sum, "2", plus, less],
         ]
     );
+}
+
+/// A key left out of the group key is the key it reads plus an integer, NULL where that key
+/// is; past `i64` it fails, as a sum past `i128` does.
+#[test]
+fn a_computed_key_adds_an_integer_to_its_key() {
+    let count = || vec![agg(AggKind::CountStar, None)];
+    let query = Query {
+        group_by: &[USER],
+        aggregates: count,
+    };
+    let schema = schema(query.group_by, &count(), &catalog()).unwrap();
+    let minus_three = |users: Vec<i64>| {
+        let mut batch = OwnedWcolBatch::empty();
+        let present = users.iter().map(|&u| u8::from(u != 0)).collect();
+        let rows = users.len();
+        batch.push_i64_column(USER, users, present);
+        batch.set_row_count(rows).unwrap();
+        let stream = stream_of(query, [batch].into_iter());
+        let computed = vec![GroupValue::KeyPlus { key: 0, delta: -3 }];
+        let mut values = FinalValues::new(schema.clone(), computed, GroupOrder::KEYS).unwrap();
+        for (_, payload) in wcs_frames(&stream).filter(|(kind, _)| *kind == FrameKind::Partial) {
+            values.push(payload)?;
+        }
+        let batch = values.take()?;
+        let mut storage = Vec::new();
+        let view = batch.view_with(&mut storage);
+        let WcolColumn::I64 { values, nulls, .. } = view.columns[2] else {
+            panic!("a computed key is an integer");
+        };
+        Ok::<_, ValuesError>(
+            (0..view.row_count)
+                .map(|row| (nulls[row] != 0).then(|| values.get(row)))
+                .collect::<Vec<_>>(),
+        )
+    };
+    // User 0 stands for NULL here.
+    assert_eq!(
+        minus_three(vec![7, 0, 7, 2]),
+        Ok(vec![None, Some(-1), Some(4)])
+    );
+    let overflow = ValuesError::Aggregate(AggError::Overflow);
+    assert_eq!(minus_three(vec![7, i64::MIN]), Err(overflow));
+    let bad = vec![GroupValue::KeyPlus { key: 1, delta: 1 }];
+    assert!(FinalValues::new(schema, bad, GroupOrder::KEYS).is_err());
 }
 
 /// A computed value past `i128` is the overflow error a sum's state past it is.

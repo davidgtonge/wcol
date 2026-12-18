@@ -1,0 +1,226 @@
+//! Group keys that the other keys decide: left out of the group key, and computed for each
+//! group once its values are final ([`GroupValue`]).
+
+use wcol_exec::program::compute::ColumnExpr;
+use wcol_exec::program::types::{GroupValue, SortTarget};
+
+use crate::plan::logical::{Body, WcolLogicalPlan};
+use crate::plan::physical_plan::ParquetMetadataCatalog;
+use crate::plan::sql_parser::{OutputItem, OutputSource};
+
+/// `plan` and its `output`, each group key that the other keys decide left out of the group
+/// key and computed for each group after aggregation: a constant, and a key plus an integer of
+/// a key that stays, where `metadata` proves that no row's sum passes the key's width (else
+/// the scan computes it, to fail on the first that does, as DuckDB fails). A group is the same
+/// group either way, so its rows, order and output are too; its key just has fewer parts to
+/// compute, hash, move and compare. At least one key stays, since a query grouped by none has
+/// one row even of no rows.
+pub fn derive_keys(
+    mut plan: WcolLogicalPlan,
+    mut output: Vec<OutputItem>,
+    metadata: &ParquetMetadataCatalog,
+) -> (WcolLogicalPlan, Vec<OutputItem>) {
+    let Body::Aggregate(agg) = &mut plan.body else {
+        return (plan, output);
+    };
+    let ranged = metadata.with_computed(&plan.computed);
+    let computed = &plan.computed;
+    let expr = |id: u32| computed.iter().find(|c| c.id == id).map(|c| &c.expr);
+    let decided = |id: u32| match *expr(id)? {
+        ColumnExpr::Constant(value) => Some(GroupValue::Constant(value)),
+        ColumnExpr::AddInt { column, delta } => {
+            let proven = ranged.leaf_min_i64.get(id as usize).copied().flatten();
+            let derived = matches!(
+                expr(column),
+                Some(ColumnExpr::Constant(_) | ColumnExpr::AddInt { .. })
+            );
+            let key = agg.group_by.iter().position(|&k| k == column)?;
+            (proven.is_some() && !derived).then_some(GroupValue::KeyPlus {
+                key: key as u32,
+                delta,
+            })
+        }
+        _ => None,
+    };
+    // Each key, and its value when the others decide it: a key plus names the key it reads by
+    // its place among all the keys until the kept ones are known.
+    let keys: Vec<(u32, Option<GroupValue>)> =
+        agg.group_by.iter().map(|&id| (id, decided(id))).collect();
+    let kept: Vec<u32> = keys.iter().filter(|k| k.1.is_none()).map(|k| k.0).collect();
+    if kept.len() == keys.len() || kept.is_empty() {
+        return (plan, output);
+    }
+    let values: Option<Vec<GroupValue>> = (keys.iter().filter_map(|k| k.1))
+        .map(|value| match value {
+            GroupValue::KeyPlus { key, delta } => {
+                let at = kept.iter().position(|&k| k == agg.group_by[key as usize])?;
+                Some(GroupValue::KeyPlus {
+                    key: at as u32,
+                    delta,
+                })
+            }
+            value => Some(value),
+        })
+        .collect();
+    let Some(values) = values else {
+        return (plan, output);
+    };
+    let first = agg.aggregates.len() + agg.computed.len();
+    let derived: Vec<u32> = keys.iter().filter(|k| k.1.is_some()).map(|k| k.0).collect();
+    let place = |id: u32| match derived.iter().position(|&d| d == id) {
+        Some(at) => Some(OutputSource::Aggregate((first + at) as u32)),
+        None => kept
+            .iter()
+            .position(|&k| k == id)
+            .map(|at| OutputSource::Key(at as u32)),
+    };
+    for item in &mut output {
+        if let OutputSource::Key(position) = item.source {
+            if let Some(source) = agg
+                .group_by
+                .get(position as usize)
+                .and_then(|&id| place(id))
+            {
+                item.source = source;
+            }
+        }
+    }
+    // A key plus an integer orders as its key does, NULLs too, and a constant orders nothing; a
+    // later sort key on a column an earlier one sorts decides nothing either. So the order
+    // stays on group keys, which a reducer can rank by.
+    for mut key in std::mem::take(&mut plan.sort) {
+        if let SortTarget::Column(id) = key.target {
+            match keys.iter().find(|k| k.0 == id).and_then(|k| k.1) {
+                Some(GroupValue::KeyPlus { key: at, .. }) => {
+                    key.target = SortTarget::Column(agg.group_by[at as usize])
+                }
+                Some(GroupValue::Constant(_)) => continue,
+                Some(GroupValue::AddMultiple(_)) | None => {}
+            }
+        }
+        if plan.sort.iter().all(|earlier| earlier.target != key.target) {
+            plan.sort.push(key);
+        }
+    }
+    let read: Vec<u32> = (agg.aggregates.iter().filter_map(|a| a.column))
+        .chain(computed.iter().flat_map(|c| c.expr.inputs()))
+        .chain(plan.filter.iter().map(|p| p.column()))
+        .collect();
+    let unused = |id: u32| derived.contains(&id) && !read.contains(&id);
+    // The scan no longer computes derived columns nothing else reads, from the last: columns
+    // are numbered in order, so one before another stays.
+    let kept_computed = computed.len() - computed.iter().rev().take_while(|c| unused(c.id)).count();
+    agg.group_by = kept;
+    agg.computed.extend(values);
+    plan.computed.truncate(kept_computed);
+    (plan, output)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::plan::sql_parser::{break_ties_at_limit, parse_sql_v0, plan_query, Column};
+    use wcol_data::catalog::ColumnKind;
+    use wcol_exec::program::types::SortKey;
+    use wcol_parquet::physical_type::{BYTE_ARRAY, INT32};
+
+    /// `ClientIP` (an INT32 of `ip`'s range) and `URL`, planned as a query is.
+    fn derived(sql: &str, ip: Option<(i64, i64)>) -> (WcolLogicalPlan, Vec<OutputItem>) {
+        let columns = [
+            ("ClientIP", ColumnKind::Number, INT32),
+            ("URL", ColumnKind::Text, BYTE_ARRAY),
+        ];
+        let table: Vec<Column> = (columns.iter())
+            .map(|&(name, kind, _)| Column {
+                name,
+                kind,
+                integer: kind == ColumnKind::Number,
+            })
+            .collect();
+        let metadata = ParquetMetadataCatalog {
+            leaf_physical: columns.iter().map(|c| c.2).collect(),
+            leaf_min_i64: vec![ip.map(|r| r.0), None],
+            leaf_max_i64: vec![ip.map(|r| r.1), None],
+            ..ParquetMetadataCatalog::default()
+        };
+        let query = parse_sql_v0(sql).unwrap();
+        let (plan, output) = plan_query(&query, &table).unwrap();
+        let plan = break_ties_at_limit(plan, &output).unwrap();
+        derive_keys(plan, output, &metadata)
+    }
+
+    fn sources(output: &[OutputItem]) -> Vec<OutputSource> {
+        output.iter().map(|item| item.source).collect()
+    }
+
+    fn targets(plan: &WcolLogicalPlan) -> Vec<SortTarget> {
+        plan.sort.iter().map(|key: &SortKey| key.target).collect()
+    }
+
+    /// Keys a kept key plus an integer, or a constant, decides are computed for each group;
+    /// the scan computes none of them, and the order and output read them where they are.
+    #[test]
+    fn keys_the_others_decide_are_computed_after_aggregation() {
+        let sql = "SELECT ClientIP, ClientIP - 1, ClientIP - 2, COUNT(*) AS c FROM hits \
+                   GROUP BY ClientIP, ClientIP - 1, ClientIP - 2 ORDER BY c DESC LIMIT 10";
+        let (plan, output) = derived(sql, Some((-5, 5)));
+        let agg = plan.aggregate().unwrap();
+        assert_eq!(agg.group_by, vec![0]);
+        let plus = |delta| GroupValue::KeyPlus { key: 0, delta };
+        assert_eq!(agg.computed, vec![plus(-1), plus(-2)]);
+        assert!(plan.computed.is_empty(), "{:?}", plan.computed);
+        let (key, at) = (OutputSource::Key, OutputSource::Aggregate);
+        assert_eq!(sources(&output), vec![key(0), at(1), at(2), at(0)]);
+        let (column, by) = (SortTarget::Column, SortTarget::Aggregate);
+        assert_eq!(targets(&plan), vec![by(0), column(0)]);
+        // Ordered by a derived key, the groups order by the key it adds to, which a reducer
+        // ranks by, and once by it.
+        let sql = "SELECT ClientIP - 1, ClientIP, COUNT(*) AS c FROM hits \
+                   GROUP BY ClientIP - 1, ClientIP ORDER BY c DESC LIMIT 10";
+        let (plan, output) = derived(sql, Some((-5, 5)));
+        assert_eq!(plan.aggregate().unwrap().group_by, vec![0]);
+        assert_eq!(sources(&output), vec![at(1), key(0), at(0)]);
+        assert_eq!(targets(&plan), vec![by(0), column(0)]);
+
+        let sql = "SELECT 1, URL, COUNT(*) AS c FROM hits GROUP BY 1, URL ORDER BY c DESC LIMIT 10";
+        let (plan, output) = derived(sql, None);
+        let agg = plan.aggregate().unwrap();
+        assert_eq!(agg.group_by, vec![1]);
+        assert_eq!(agg.computed, vec![GroupValue::Constant(1)]);
+        assert!(plan.computed.is_empty());
+        assert_eq!(sources(&output), vec![at(1), key(0), at(0)]);
+        assert_eq!(targets(&plan), vec![by(0), column(1)]);
+    }
+
+    /// A key plus an integer stays a key, which the scan computes and checks on every row,
+    /// where the statistics leave its sum unproven, or where nothing else stays; a key that
+    /// only a constant would decide stays too, since a query grouped by none has one row.
+    #[test]
+    fn a_key_stays_where_deriving_it_could_change_an_answer() {
+        let sql =
+            "SELECT ClientIP, ClientIP - 1, COUNT(*) FROM hits GROUP BY ClientIP, ClientIP - 1";
+        let near = i64::from(i32::MIN);
+        for ip in [None, Some((near, 0))] {
+            let (plan, output) = derived(sql, ip);
+            assert_eq!(plan.aggregate().unwrap().group_by, vec![0, 3], "{ip:?}");
+            assert_eq!(plan.computed.len(), 1);
+            let (key, at) = (OutputSource::Key, OutputSource::Aggregate);
+            assert_eq!(sources(&output), vec![key(0), key(1), at(0)]);
+        }
+        let sql = "SELECT 1, COUNT(*) FROM hits GROUP BY 1";
+        let (plan, _) = derived(sql, None);
+        assert_eq!(plan.aggregate().unwrap().group_by, vec![3]);
+        // An aggregate of a derived key still reads its column, which the scan computes.
+        let sql = "SELECT ClientIP, ClientIP + 1000, MIN(ClientIP + 1000) FROM hits \
+                   GROUP BY ClientIP, ClientIP + 1000";
+        let (plan, _) = derived(sql, Some((0, 9)));
+        let agg = plan.aggregate().unwrap();
+        assert_eq!(agg.group_by, vec![0]);
+        let plus = GroupValue::KeyPlus {
+            key: 0,
+            delta: 1000,
+        };
+        assert_eq!(agg.computed, vec![plus]);
+        assert_eq!(plan.computed.len(), 1);
+    }
+}

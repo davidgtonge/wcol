@@ -38,7 +38,7 @@ pub enum OutputSource {
 }
 
 use wcol_data::catalog::MAX_GROUP_KEYS;
-use wcol_exec::program::types::AddMultiple;
+use wcol_exec::program::types::{AddMultiple, GroupValue};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum PlanError {
@@ -110,11 +110,11 @@ pub fn plan_query<'a>(
             if let Some((column, offset)) = sum_plus(*func, arg, columns) {
                 let [base, times] =
                     sum_and_count(column).map(|a| add_aggregate(&mut agg.aggregates, a));
-                let computed = AddMultiple {
+                let computed = GroupValue::AddMultiple(AddMultiple {
                     base,
                     times,
                     factor: offset.into(),
-                };
+                });
                 if !agg.computed.contains(&computed) {
                     agg.computed.push(computed);
                 }
@@ -285,11 +285,11 @@ fn aggregate_index(expr: &Expr<'_>, cols: &Columns<'_, '_>, agg: &Aggregate) -> 
     if let Some((column, offset)) = sum_plus(*func, arg, cols.table) {
         let position = |wanted| agg.aggregates.iter().position(|have| *have == wanted);
         let [base, times] = sum_and_count(column).map(position);
-        let wanted = AddMultiple {
+        let wanted = GroupValue::AddMultiple(AddMultiple {
             base: base? as u32,
             times: times? as u32,
             factor: offset.into(),
-        };
+        });
         let at = agg.computed.iter().position(|have| *have == wanted)?;
         return Some((agg.aggregates.len() + at) as u32);
     }
@@ -1428,10 +1428,12 @@ mod tests {
         let aggregate = plan.aggregate().unwrap();
         let (sum, count) = (agg(AggKind::Sum, 1, 0), agg(AggKind::Count, 1, 0));
         assert_eq!(aggregate.aggregates, vec![sum, count]);
-        let computed = [1, -2, 3, 127, -128].map(|factor| AddMultiple {
-            base: 0,
-            times: 1,
-            factor,
+        let computed = [1, -2, 3, 127, -128].map(|factor| {
+            GroupValue::AddMultiple(AddMultiple {
+                base: 0,
+                times: 1,
+                factor,
+            })
         });
         assert_eq!(aggregate.computed, computed);
         let sources: Vec<OutputSource> = output.iter().map(|item| item.source).collect();

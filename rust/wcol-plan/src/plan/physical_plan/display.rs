@@ -2,6 +2,7 @@
 //! tests compare.
 
 use super::*;
+use wcol_exec::program::types::GroupValue;
 
 pub(super) fn fmt_sort_target(target: SortTarget) -> String {
     match target {
@@ -120,7 +121,13 @@ pub(super) fn fmt_kind(kind: &OpKind) -> String {
         } => {
             let computed: String = computed
                 .iter()
-                .map(|c| format!(" agg{}+{}*agg{}", c.base, c.factor, c.times))
+                .map(|c| match c {
+                    GroupValue::AddMultiple(c) => {
+                        format!(" agg{}+{}*agg{}", c.base, c.factor, c.times)
+                    }
+                    GroupValue::KeyPlus { key, delta } => format!(" key{key}+{delta}"),
+                    GroupValue::Constant(value) => format!(" {value}"),
+                })
                 .collect();
             let having = having.map_or(String::new(), |bound| {
                 format!(

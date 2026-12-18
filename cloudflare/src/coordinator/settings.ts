@@ -3,7 +3,7 @@
  * one rule: unset or blank takes the default, and anything else must be a whole number of at
  * least the setting's least value, or the request fails naming the variable. Pure: no I/O.
  */
-import { DEFAULT_LIMITS } from "../../../src/runtime/coordinator/run-hash-job.ts";
+import { DEFAULT_LIMITS } from "../../../src/runtime/coordinator/run-graph.ts";
 import { type GraphJobEnv, JSON_MAX_BYTES, STALL_MS } from "./record.ts";
 
 export type JobSettings = {

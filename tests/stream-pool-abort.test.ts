@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { loadNodeWasm } from "../src/runtime/host/wasm.ts";
+import { instantiateNodeWasm } from "../src/runtime/host/wasm-node.ts";
 import { createStreamPool, type StreamPool } from "../src/runtime/host/stream-pool.ts";
 
 async function shutdownPool(pool: StreamPool): Promise<void> {
@@ -10,7 +10,7 @@ async function shutdownPool(pool: StreamPool): Promise<void> {
 }
 
 test("abort is not EOF", async () => {
-  const wasm = await loadNodeWasm();
+  const wasm = await instantiateNodeWasm();
   const pool = createStreamPool({
     inputs: 1,
     inputSize: 64,

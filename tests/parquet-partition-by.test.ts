@@ -14,7 +14,7 @@ import { exportSink, type ExportObject } from "../src/runtime/host/hive-upload-s
 import { attemptObjectKeyJobs } from "../src/runtime/host/parquet-attempt-key.ts";
 import type { R2MultipartSession } from "../src/runtime/host/ports/r2-write.ts";
 import { runStreamPool } from "../src/runtime/host/run-stream-pool.ts";
-import { loadCoordinatorWasm, loadNodeWasm } from "../src/runtime/host/wasm.ts";
+import { instantiateCoordinatorWasm, instantiateNodeWasm } from "../src/runtime/host/wasm-node.ts";
 
 /** Completed objects by key; multipart parts are joined in part order on complete. */
 function memoryBucket() {
@@ -58,7 +58,7 @@ async function exportPartitioned(
 ): Promise<{ objects: Map<string, Uint8Array>; written: ExportObject[]; layout: string }> {
   const readAt = (offset: number, length: number) => new Uint8Array(file.subarray(offset, offset + length));
   const footer = await readParquetFooter(async (offset, length) => readAt(offset, length), file.byteLength);
-  const planned = planJob(await loadCoordinatorWasm(), {
+  const planned = planJob(await instantiateCoordinatorWasm(), {
     body: JSON.stringify(body),
     footers: [{ fileSize: file.byteLength, footer }],
     maxNodes,
@@ -69,7 +69,7 @@ async function exportPartitioned(
   assert.equal(graph.edges.length, 0, "a partitioned export is scans only");
   const layout = graph.output?.layout ?? "single_file";
   const bucket = memoryBucket();
-  const node = await loadNodeWasm();
+  const node = await instantiateNodeWasm();
   const written: ExportObject[] = [];
   for (const task of graph.tasks) {
     const sink = exportSink(layout, bucket.session, attemptObjectKeyJobs("job", task.id, 1));

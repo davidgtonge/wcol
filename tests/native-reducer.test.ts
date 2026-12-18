@@ -12,10 +12,11 @@ import { describe, it } from "node:test";
 import { DuckDBInstance } from "@duckdb/node-api";
 import type { ExecutionPlan } from "../src/runtime/coordinator/execution-graph.ts";
 import { planJob, readParquetFooter, resultJson } from "../src/runtime/coordinator/plan-dispatch.ts";
-import { runHashJob, type HashRemote, type PreparedHashReducer } from "../src/runtime/coordinator/run-hash-job.ts";
+import { NO_FAILURE, bySlot, rootBytes, runGraph, type GraphRemote, type PreparedTask } from "../src/runtime/coordinator/run-graph.ts";
 import { claimingReadAt, localWork } from "../src/runtime/coordinator/unit-claims.ts";
+import { createInProcessRemote } from "../src/runtime/host/in-process.ts";
 import { runScanStreamPool } from "../src/runtime/host/run-scan-stream-pool.ts";
-import { loadCoordinatorWasm, loadNodeWasm } from "../src/runtime/host/wasm.ts";
+import { instantiateCoordinatorWasm, instantiateNodeWasm, slotWasm } from "../src/runtime/host/wasm-node.ts";
 import { createMemoryR2SpillBucket } from "./helpers/memory-r2-spill-bucket.ts";
 
 const root = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");
@@ -74,8 +75,8 @@ describe("native hash reducers", { skip: (!fs.existsSync(reducerBin) && "build w
       fs.readSync(fd, out, 0, length, offset);
       return out;
     };
-    const node = await loadNodeWasm();
-    const coordinator = await loadCoordinatorWasm();
+    const node = await instantiateNodeWasm();
+    const coordinator = await instantiateCoordinatorWasm();
     const size = fs.statSync(parquet).size;
     const planned = planJob(coordinator, {
       body: JSON.stringify({
@@ -100,12 +101,12 @@ describe("native hash reducers", { skip: (!fs.existsSync(reducerBin) && "build w
     const children: ChildProcess[] = [];
     const statuses: string[] = [];
     // Scans start while reducers are still being prepared: each waits for its reducer.
-    const ready = new Map<number, { promise: Promise<PreparedHashReducer>; resolve: (r: PreparedHashReducer) => void }>();
+    const ready = new Map<number, { promise: Promise<PreparedTask>; resolve: (r: PreparedTask) => void }>();
     const reducerFor = (taskId: number) => {
       let entry = ready.get(taskId);
       if (!entry) {
-        let resolve!: (r: PreparedHashReducer) => void;
-        const promise = new Promise<PreparedHashReducer>((done) => (resolve = done));
+        let resolve!: (r: PreparedTask) => void;
+        const promise = new Promise<PreparedTask>((done) => (resolve = done));
         entry = { promise, resolve };
         ready.set(taskId, entry);
       }
@@ -113,38 +114,44 @@ describe("native hash reducers", { skip: (!fs.existsSync(reducerBin) && "build w
     };
     let port = 20_000 + Math.floor(Math.random() * 20_000);
 
-    const hashRemote: HashRemote = {
-      prepareReducer: async (task, expectedScans, finalizer) => {
+    const reducers: GraphRemote = {
+      prepareTask: async (task, expectedScans, output) => {
         const { base, child } = await startReducer(port++, path.join(spillRoot, String(task.taskId)));
         children.push(child);
         const started = await fetch(`${base}/start?inputs=${expectedScans}`, { method: "POST", body: task.program as Uint8Array<ArrayBuffer> });
         assert.equal(started.status, 200, await started.text());
-        finalizer.attachFinalizerInput(checkedOutput(base, statuses));
+        if (output.kind !== "stream") throw new Error("a native reducer streams to the finalizer");
+        output.attach(checkedOutput(base, statuses));
         const opened = new Set<number>();
         const absent = async (scanIndex: number) => {
           if (opened.has(scanIndex)) return;
           opened.add(scanIndex);
           await fetch(`${base}/absent/${scanIndex}`, { method: "POST" });
         };
-        const reducer: PreparedHashReducer = {
-          waitConsumeReady: async () => undefined,
+        const reducer: PreparedTask = {
+          invokedSlots: [task.slot],
           accept: async (scanIndex: number, stream: ReadableStream<Uint8Array>) => {
             opened.add(scanIndex);
             const put = await fetch(`${base}/input/${scanIndex}`, { method: "PUT", body: stream, duplex: "half" } as RequestInit);
             if (!put.ok) throw new Error(`edge ${scanIndex}: ${await put.text()}`);
           },
-          completeScan: absent,
+          completeInput: absent,
           seal: async () => {
             for (let scan = 0; scan < expectedScans; scan++) await absent(scan);
+            return null;
           },
           abort: async () => {
             await fetch(`${base}/stop`, { method: "POST" }).catch(() => undefined);
           },
+          // A failed reducer fails its output stream, and with it the finalizer.
+          failure: NO_FAILURE,
         };
         reducerFor(task.taskId).resolve(reducer);
         return reducer;
       },
-      runScan: async (task, scanIndex, destinations) => {
+      runScan: async (task, scanIndex, output) => {
+        if (output.kind !== "edges") throw new Error("a hash scan sends edges");
+        const destinations = output.destinations;
         const opened: number[] = [];
         const edges: Promise<void>[] = [];
         await runScanStreamPool({
@@ -159,16 +166,21 @@ describe("native hash reducers", { skip: (!fs.existsSync(reducerBin) && "build w
           },
         });
         await Promise.all(edges);
-        return { openedPartitions: opened, bytes: 0 };
+        return { kind: "edges", openedPartitions: opened, sentBytes: 0, invokedSlots: [task.slot] };
       },
     };
 
     try {
       // The coordinator's finaliser merges the reducers' groups, spilling as a reducer does.
-      const finalizerSpill = { bucket: createMemoryR2SpillBucket(), keyPrefix: "_spill/finalizer/" };
-      const result = await runHashJob({ wasm: { node, coordinator }, plan: graph, readAt, hashRemote, finalizerSpill });
-      if (!result.rows) throw new Error("the graph root produced no rows");
-      const ours = (JSON.parse(resultJson(coordinator, graph, result.rows, planned.rowCap)) as { rows: unknown[][] }).rows
+      const spill = createMemoryR2SpillBucket();
+      const finalizer = createInProcessRemote({
+        instance: slotWasm,
+        readAt: (_source, offset, length) => readAt(offset, length),
+        nextUnit,
+        spill: () => ({ bucket: spill, keyPrefix: "_spill/finalizer/" }),
+      });
+      const result = await runGraph({ plan: graph, remote: bySlot(finalizer, reducers) });
+      const ours = (JSON.parse(resultJson(coordinator, graph, rootBytes(graph, result), planned.rowCap)) as { rows: unknown[][] }).rows
         .map((row) => row.map(String));
       const duck = await (await DuckDBInstance.create(":memory:")).connect();
       const expected = (await duck.runAndReadAll(SQL.replace("FROM hits", `FROM '${parquet}'`))).getRows()

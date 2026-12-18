@@ -11,7 +11,7 @@ import type { StageSpan, StageSummary } from "../../../src/runtime/coordinator/s
 import type { AttemptUsage } from "../../../src/runtime/coordinator/attempt-usage.ts";
 import { FATAL_TASK_MARK, isFatalTaskError } from "../../../src/runtime/coordinator/task-errors.ts";
 import { shouldArmAlarm, sinkTaskIds, sinksToReplay, type GraphPlan } from "../../../src/runtime/coordinator/job-replay.ts";
-import { preferHashFailure, type ObjectPart } from "../../../src/runtime/coordinator/run-hash-job.ts";
+import { preferHashFailure, type ObjectPart } from "../../../src/runtime/coordinator/run-graph.ts";
 import { sha256Hex } from "../digest.ts";
 import { r2Bucket } from "../node/node.ts";
 import type { R2OutputBucket } from "../r2.ts";

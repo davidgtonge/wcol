@@ -101,8 +101,8 @@ test("runStreamPool retains the planned graph through rounds and releases it exp
 /** A model's one task, loaded and run for two rounds that give the same partials. */
 async function residentRun(): Promise<void> {
   const { readFile } = await import("node:fs/promises");
-  const { loadNodeWasm, loadCoordinatorWasm } = await import(
-    "../src/runtime/host/wasm.ts"
+  const { instantiateNodeWasm, instantiateCoordinatorWasm } = await import(
+    "../src/runtime/host/wasm-node.ts"
   );
   const { planJob, readParquetFooter } = await import(
     "../src/runtime/coordinator/plan-dispatch.ts"
@@ -116,8 +116,8 @@ async function residentRun(): Promise<void> {
   const file = new Uint8Array(
     await readFile(new URL("./fixtures/duckdb_nulls.parquet", import.meta.url)),
   );
-  const coordinator = await loadCoordinatorWasm();
-  const node = await loadNodeWasm();
+  const coordinator = await instantiateCoordinatorWasm();
+  const node = await instantiateNodeWasm();
   const footer = await readParquetFooter(
     async (offset, length) => file.slice(offset, offset + length),
     file.byteLength,

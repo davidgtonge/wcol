@@ -1,0 +1,100 @@
+/**
+ * The browser's query path in Node: its profile and admission, its file and URL sources, and
+ * one query through `runBrowserQuery` (the job flow on the in-process adapter).
+ */
+import assert from "node:assert/strict";
+import { openAsBlob } from "node:fs";
+import http from "node:http";
+import type { AddressInfo } from "node:net";
+import path from "node:path";
+import { test } from "node:test";
+import { admit, browserProfile, planRequestFor } from "../src/browser/profile.ts";
+import { runBrowserQuery } from "../src/browser/query.ts";
+import { blobSource, urlSource } from "../src/browser/source.ts";
+import type { QuerySource } from "../src/runtime/coordinator/job-flow.ts";
+import { planJob, readParquetFooter } from "../src/runtime/coordinator/plan-dispatch.ts";
+import { instantiateCoordinatorWasm, instantiateNodeWasm } from "../src/runtime/host/wasm-node.ts";
+import { ROOT } from "../scripts/harness.ts";
+import { rangeServer } from "../scripts/serve-browser.ts";
+
+const SAMPLE = path.join(ROOT, "data/hits_subset_500k.parquet");
+const MIB = 1024 * 1024;
+const wasm = { coordinator: instantiateCoordinatorWasm, node: instantiateNodeWasm };
+const yieldNow = () => new Promise<void>((resolve) => setImmediate(resolve));
+
+async function listening(server: http.Server): Promise<{ url: string; close: () => Promise<void> }> {
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address() as AddressInfo;
+  return { url: `http://127.0.0.1:${port}`, close: () => new Promise((resolve) => server.close(() => resolve())) };
+}
+
+function query(sql: string, source: QuerySource, memoryBytes = 1024 * MIB) {
+  return runBrowserQuery(wasm, browserProfile({ memoryBytes }), { sql, table: "hits", location: { kind: "file", name: "hits.parquet" } }, source, yieldNow);
+}
+
+test("a browser budget is 64 MiB to 4 GiB", () => {
+  assert.equal(browserProfile().memoryBytes, 1024 * MIB);
+  assert.throws(() => browserProfile({ memoryBytes: 32 * MIB }), /64 MiB to 4096 MiB/);
+  assert.throws(() => browserProfile({ memoryBytes: 5 * 1024 * MIB }), /64 MiB to 4096 MiB/);
+});
+
+test("the browser refuses Parquet output before it runs", async () => {
+  const source = blobSource(await openAsBlob(SAMPLE));
+  const request = planRequestFor(browserProfile(), "SELECT RegionID FROM hits", "hits", { kind: "file", name: "hits.parquet" });
+  const body = { ...JSON.parse(request.body), output: { format: "parquet", bucket: "out", prefix: "x/" } };
+  const footer = await readParquetFooter(source.read, source.size);
+  const plan = planJob(await instantiateCoordinatorWasm(), { ...request, body: JSON.stringify(body), footers: [{ fileSize: source.size, footer }] });
+  assert.throws(() => admit(browserProfile(), plan), /Parquet output does not run in the browser/);
+});
+
+test("a query whose groups would spill is refused before it runs", async () => {
+  const source = blobSource(await openAsBlob(SAMPLE));
+  await assert.rejects(
+    query("SELECT WatchID, ClientIP, COUNT(*) AS c FROM hits GROUP BY WatchID, ClientIP ORDER BY c DESC LIMIT 10", source, 64 * MIB),
+    /more than the 32 MiB half of its 64 MiB budget, and the browser does not spill/,
+  );
+});
+
+test("a file and its URL give the same answer, read in ranges", async () => {
+  const served = await listening(rangeServer([{ prefix: "/", dir: path.dirname(SAMPLE) }]));
+  try {
+    const sql = "SELECT RegionID, COUNT(*) AS c FROM hits GROUP BY RegionID ORDER BY c DESC LIMIT 3";
+    const fromFile = await query(sql, blobSource(await openAsBlob(SAMPLE)));
+    const fromUrl = await query(sql, await urlSource(`${served.url}/${path.basename(SAMPLE)}`));
+    assert.deepEqual(JSON.parse(fromFile.text).rows, [[229, 235008], [2, 89540], [1, 21015]]);
+    assert.equal(fromUrl.text, fromFile.text);
+    // The footer and one column's chunks, not the 57 MiB file.
+    assert.ok(fromFile.stats.bytesRead < 1 * MIB, `read ${fromFile.stats.bytesRead} bytes`);
+    assert.ok(fromFile.stats.peakMemoryBytes > 0);
+  } finally {
+    await served.close();
+  }
+});
+
+test("a URL source says what its server lacks", async () => {
+  const bytes = Buffer.from("PAR1 a stand-in for a Parquet file PAR1");
+  // Answers every request whole, as a server without range support does.
+  const whole = await listening(http.createServer((_request, response) => response.end(bytes)));
+  // Answers ranges, but leaves out Content-Range, as a server that does not expose it to
+  // another origin looks: the size comes from a HEAD.
+  const bare = await listening(
+    http.createServer((request, response) => {
+      const match = /bytes=(\d+)-(\d+)/.exec(request.headers.range ?? "");
+      if (request.method === "HEAD" || !match) {
+        response.writeHead(200, { "Content-Length": String(bytes.byteLength) }).end();
+        return;
+      }
+      response.writeHead(206).end(bytes.subarray(Number(match[1]), Number(match[2]) + 1));
+    }),
+  );
+  try {
+    await assert.rejects(urlSource(`${whole.url}/x.parquet`), /whole file \(200\): its server must answer Range requests with 206/);
+    const source = await urlSource(`${bare.url}/x.parquet`);
+    assert.equal(source.size, bytes.byteLength);
+    assert.deepEqual(Buffer.from(await source.read(5, 4)), bytes.subarray(5, 9));
+    await whole.close();
+    await assert.rejects(urlSource(`${whole.url}/x.parquet`), /could not fetch .* CORS/);
+  } finally {
+    await bare.close();
+  }
+});

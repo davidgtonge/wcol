@@ -8,14 +8,14 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { DuckDBInstance } from "@duckdb/node-api";
 import { planJob, readParquetFooter, resultJson } from "../src/runtime/coordinator/plan-dispatch.ts";
-import { runLocalHashGraph } from "./helpers/run-local-hash-graph.ts";
-import { loadCoordinatorWasm, loadNodeWasm } from "../src/runtime/host/wasm.ts";
+import { runLocalGraph } from "./helpers/in-process.ts";
+import { instantiateCoordinatorWasm, instantiateNodeWasm } from "../src/runtime/host/wasm-node.ts";
 import { createMemoryR2SpillBucket } from "./helpers/memory-r2-spill-bucket.ts";
 
 const GROUPS = 50_000;
 
 function parseRows(
-  coordinator: Awaited<ReturnType<typeof loadCoordinatorWasm>>,
+  coordinator: Awaited<ReturnType<typeof instantiateCoordinatorWasm>>,
   planned: Extract<Awaited<ReturnType<typeof planJob>>, { kind: "json" }>,
   bytes: Uint8Array,
 ): (string | null)[][] {
@@ -50,8 +50,8 @@ describe("spill merge correctness", { concurrency: 1 }, () => {
         await fh.close();
       }
     };
-    const node = await loadNodeWasm();
-    const coordinator = await loadCoordinatorWasm();
+    const node = await instantiateNodeWasm();
+    const coordinator = await instantiateCoordinatorWasm();
     const size = fs.statSync(parquet).size;
     const footer = await readParquetFooter(readAt, size);
 
@@ -84,18 +84,11 @@ describe("spill merge correctness", { concurrency: 1 }, () => {
     if (withSpill.kind !== "json" || withSpill.graph.kind !== "graph") throw new Error("bad plan");
 
     const spillR2 = createMemoryR2SpillBucket();
-    const ref = await runLocalHashGraph(
-      { node, coordinator },
-      noSpill.graph,
-      readAt,
-      { reducerEgressPipeBytes: 1024 * 1024 },
-    );
-    const spilled = await runLocalHashGraph(
-      { node, coordinator },
-      withSpill.graph,
-      readAt,
-      { reducerEgressPipeBytes: 1024 * 1024, spillR2Bucket: spillR2 },
-    );
+    const ref = await runLocalGraph(noSpill.graph, readAt, { taskPipeBytes: 1024 * 1024 });
+    const spilled = await runLocalGraph(withSpill.graph, readAt, {
+      taskPipeBytes: 1024 * 1024,
+      spill: () => ({ bucket: spillR2 }),
+    });
 
     assert.ok(spillR2.puts >= 2, `expected multiple spill runs, puts=${spillR2.puts}`);
     assert.ok(spillR2.gets > 0, `expected spill run reads, gets=${spillR2.gets}`);

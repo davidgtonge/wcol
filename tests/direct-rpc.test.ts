@@ -1,8 +1,9 @@
 /**
- * Real node Wasm, 2 scans × 2 hash reducers, every row in one partition. A scan ends every
- * port's stream with an End frame (`docs/scan-task.md`), so the partition with no rows still
- * opens its edges, and its reducer finishes with no groups. A scan that never opens an edge
- * is reported with completeScan, which the reducer sees as an absent producer.
+ * Real node Wasm on the in-process host, 2 scans × 2 hash reducers, every row in one partition.
+ * A scan ends every port's stream with an End frame (`docs/scan-task.md`), so the partition
+ * with no rows still opens its edges, and its reducer finishes with no groups. A scan that
+ * never opens an edge is reported with completeInput, which the reducer sees as an absent
+ * producer.
  */
 import fs from "node:fs";
 import os from "node:os";
@@ -10,18 +11,12 @@ import path from "node:path";
 import { strict as assert } from "node:assert";
 import { describe, it } from "node:test";
 import { DuckDBInstance } from "@duckdb/node-api";
-import { createBoundedBytePipe } from "../src/runtime/host/ports/rpc.ts";
-import { runHashJob, type HashScanDestination, type RunnableTask } from "../src/runtime/coordinator/run-hash-job.ts";
-import { createPoolInputLatch } from "../src/runtime/host/pool-streams.ts";
+import { isHashReducer } from "../src/runtime/coordinator/execution-graph.ts";
+import { rootBytes, runGraph, type PreparedTask } from "../src/runtime/coordinator/run-graph.ts";
 import { planJob, readParquetFooter, resultJson } from "../src/runtime/coordinator/plan-dispatch.ts";
-import { runStreamPool, type WcolHost } from "../src/runtime/host/run-stream-pool.ts";
-import { runScanStreamPool } from "../src/runtime/host/run-scan-stream-pool.ts";
-import { claimingReadAt, localWork } from "../src/runtime/coordinator/unit-claims.ts";
-import {
-  createReducerIngressSession,
-  type ReducerIngressSession,
-} from "../src/runtime/host/scan-edge-session.ts";
-import { loadCoordinatorWasm, loadNodeWasm } from "../src/runtime/host/wasm.ts";
+import { localWork } from "../src/runtime/coordinator/unit-claims.ts";
+import { createInProcessRemote } from "../src/runtime/host/in-process.ts";
+import { instantiateCoordinatorWasm, slotWasm } from "../src/runtime/host/wasm-node.ts";
 import { fileRangeReader } from "./helpers/streams.ts";
 
 const parquet = path.join(os.tmpdir(), `wcol-direct-rpc-${process.pid}.parquet`);
@@ -42,8 +37,7 @@ describe("real wasm direct RPC hash exchange", () => {
       row.map((value) => (value === null ? null : String(value))),
     );
 
-    const node = await loadNodeWasm();
-    const coordinator = await loadCoordinatorWasm();
+    const coordinator = await instantiateCoordinatorWasm();
     const size = fs.statSync(parquet).size;
     const footer = await readParquetFooter(readFileAt, size);
     const planned = planJob(coordinator, {
@@ -69,116 +63,42 @@ describe("real wasm direct RPC hash exchange", () => {
     assert.equal(scanIds.length, 2, `expected 2 scans, got ${scanIds.join(",")}`);
     assert.equal(new Set(partitioned.map((edge) => edge.partition)).size, 2);
 
-    const sessions = new Map<number, ReducerIngressSession>();
-    const latches = new Map<number, ReturnType<typeof createPoolInputLatch>>();
-    const opened: string[] = [];
-    const nextUnit = localWork(plan.tasks);
-
-    const result = await runHashJob({
-      wasm: { node, coordinator },
+    const local = createInProcessRemote({
+      instance: slotWasm,
+      readAt: (_source, offset, length) => readFileAt(offset, length),
+      nextUnit: localWork(plan.tasks),
+    });
+    const handles = new Map<number, PreparedTask>();
+    const opened: number[] = [];
+    const result = await runGraph({
       plan,
-      readAt: readFileAt,
-      hashRemote: {
-        prepareReducer: async (
-          task: RunnableTask,
-          expectedScans: number,
-          finalizer,
-          _exportProgram?: Uint8Array,
-        ) => {
-          const session = createReducerIngressSession({
-            jobId: "engine-2x2",
-            executionAttempt: 1,
-            expectedScans,
-          });
-          sessions.set(task.taskId, session);
-          const inputLatch = createPoolInputLatch();
-          latches.set(task.taskId, inputLatch);
-          session.readyToAccept();
-          const pipe = createBoundedBytePipe(1024 * 1024);
-          finalizer.attachFinalizerInput(pipe.readable);
-          const writer = pipe.writable.getWriter();
-          const host: WcolHost = {
-            writePort: async (_port, chunk) => {
-              await writer.write(chunk);
-            },
-            yield: () => new Promise((resolve) => setTimeout(resolve, 0)),
-          };
-          const running = runStreamPool({
-            wasm: node,
-            plan: task.program,
-            host,
-            layout: { inputs: expectedScans, outputs: 1 },
-            inputLatch,
-          });
-          const done = running.then(
-            () => writer.close(),
-            (error: unknown) => writer.abort(error),
-          );
-          return {
-            invokedSlots: [task.slot],
-            waitConsumeReady: (scanIndex: number) => session.waitConsumeReady(scanIndex),
-            accept: async (scanIndex: number, stream: ReadableStream<Uint8Array>) => {
-              session.acceptScanEdge(scanIndex, stream);
-              inputLatch.attachInput(scanIndex, stream);
-            },
-            completeScan: async (scanIndex: number) => {
-              session.completeScan(scanIndex);
-              inputLatch.sealInput(scanIndex);
-            },
-            seal: async () => {
-              await done;
-              session.seal();
-              for (let index = 0; index < expectedScans; index++) inputLatch.sealInput(index);
-            },
-            abort: async (error: unknown) => {
-              session.abort(error);
-              inputLatch.abort(error);
-            },
-          };
+      remote: {
+        ...local,
+        prepareTask: async (task, inputs, output) => {
+          const handle = await local.prepareTask(task, inputs, output);
+          handles.set(task.taskId, handle);
+          return handle;
         },
-        runScan: async (task: RunnableTask, scanIndex: number, destinations: HashScanDestination[]) => {
-          const openedPartitions: number[] = [];
-          const partitionCount = Math.max(...destinations.map((d) => d.partition)) + 1;
-          await runScanStreamPool({
-            wasm: node,
-            program: task.program,
-            partitionCount,
-            readAt: claimingReadAt(
-              async (_source, offset, length) => readFileAt(Number(offset), length),
-              () => nextUnit(task.taskId),
-            ),
-            onPartitionStream: (port, body) => {
-              const dest = destinations.find((item) => item.partition === port);
-              if (!dest) throw new Error(`scan missing destination ${port}`);
-              const session = sessions.get(dest.taskId);
-              if (!session) throw new Error(`reducer ${dest.taskId} has no session`);
-              openedPartitions.push(port);
-              opened.push(`${scanIndex}:${port}`);
-              session.acceptScanEdge(scanIndex, body);
-              const latch = latches.get(dest.taskId);
-              if (!latch) throw new Error(`reducer ${dest.taskId} has no input latch`);
-              latch.attachInput(scanIndex, body);
-            },
-          });
-          return { openedPartitions, bytes: 0, invokedSlots: [task.slot] };
+        runScan: async (task, scanIndex, output, open) => {
+          const ran = await local.runScan(task, scanIndex, output, open);
+          if (ran.kind === "edges") opened.push(...ran.openedPartitions);
+          return ran;
         },
       },
     });
-
-    assert.ok(result.rows && result.rows.byteLength > 0, "finalizer produced no rows");
+    const rows = rootBytes(plan, result);
+    assert.ok(rows.byteLength > 0, "finalizer produced no rows");
     assert.ok(opened.length > 0, "no partition was opened");
-    const json = JSON.parse(resultJson(coordinator, plan, result.rows, planned.rowCap)) as {
+    const json = JSON.parse(resultJson(coordinator, plan, rows, planned.rowCap)) as {
       rows?: unknown[][];
     };
     const ours = (json.rows ?? []).map((row) =>
       row.map((value) => (value === null ? null : String(value))),
     );
     assert.deepEqual(ours, expectedRows);
-    const session = [...sessions.values()][0];
-    assert.ok(session);
-    assert.throws(
-      () => session.acceptScanEdge(0, new ReadableStream({ start(c) { c.close(); } })),
-      /after seal/,
-    );
+    const reducer = plan.tasks.find((task) => isHashReducer(task.program));
+    const sealed = reducer && handles.get(reducer.id);
+    assert.ok(sealed, "a reducer was prepared");
+    await assert.rejects(sealed.accept(0, new ReadableStream({ start(c) { c.close(); } })), /after seal/);
   });
 });

@@ -15,7 +15,7 @@ import {
   sealReducerOnNode,
   waitConsumeReadyOnNode,
 } from "./reducer.ts";
-import { runGatherTaskOnNode, runResidentTaskOnNode, runConcatTaskOnNode, runParquetShardTaskOnNode } from "./run.ts";
+import { runResidentTaskOnNode, runConcatTaskOnNode, runParquetShardTaskOnNode } from "./run.ts";
 import { runTaskOnNode } from "./scan.ts";
 import { coordinatorHeartbeat } from "./heartbeat.ts";
 import {
@@ -300,24 +300,6 @@ export class WcolNode extends DurableObject {
     } catch (error) {
       this.releaseOwned(execution.id, "runTask failed");
       throw error;
-    }
-  }
-
-  async runGatherTask(params: RunTaskParams) {
-    const rpcAt = Date.now();
-    const execution = await this.claim(params);
-    try {
-      prepareNodeSession(this.sessionLease, this.nodeEnv, params);
-      await this.arm(execution);
-      return await runGatherTaskOnNode({
-        env: this.nodeEnv,
-        wasm: this.wasm,
-        params,
-        rpcAt,
-        onActivity: this.progress(execution, params.heartbeatMs),
-      });
-    } finally {
-      this.releaseOwned(execution.id, "gather finished");
     }
   }
 

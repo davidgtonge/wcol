@@ -6,7 +6,7 @@ import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { DuckDBInstance } from "@duckdb/node-api";
 import { planJob, readParquetFooter } from "../src/runtime/coordinator/plan-dispatch.ts";
-import { loadCoordinatorWasm, loadNodeWasm } from "../src/runtime/host/wasm.ts";
+import { instantiateCoordinatorWasm, instantiateNodeWasm } from "../src/runtime/host/wasm-node.ts";
 import { createStreamPool } from "../src/runtime/host/stream-pool.ts";
 import { fileRangeReader } from "./helpers/streams.ts";
 
@@ -20,7 +20,7 @@ async function reducerOfTwoScans(): Promise<Uint8Array> {
     );
     const size = fs.statSync(parquet).size;
     const footer = await readParquetFooter(fileRangeReader(parquet), size);
-    const planned = planJob(await loadCoordinatorWasm(), {
+    const planned = planJob(await instantiateCoordinatorWasm(), {
       body: JSON.stringify({
         sources: { t: { key: "http://example.invalid/t.parquet" } },
         sql: "SELECT k, COUNT(*) AS c FROM t GROUP BY k",
@@ -52,7 +52,7 @@ test("partial reduce: a sealed absent input waits for the open one", async () =>
     outputs: 1,
     inputSize: 64 * 1024,
     outputSize: 64 * 1024,
-    wasm: await loadNodeWasm(),
+    wasm: await instantiateNodeWasm(),
     graph: { program: await reducerOfTwoScans() },
   });
   const output = pool.outputStreams[0]!.pipeTo(new WritableStream());

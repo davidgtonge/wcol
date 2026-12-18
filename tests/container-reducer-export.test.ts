@@ -15,10 +15,10 @@ import { WcolReducer } from "../cloudflare/src/node/reducer-container.ts";
 import { installNodeWasm } from "../cloudflare/src/wasm.ts";
 import type { ExecutionPlan } from "../src/runtime/coordinator/execution-graph.ts";
 import { planJob, readParquetFooter } from "../src/runtime/coordinator/plan-dispatch.ts";
-import { runHashJob, type HashRemote, type ObjectPart, type PreparedHashReducer } from "../src/runtime/coordinator/run-hash-job.ts";
+import { NO_FAILURE, runGraph, sinkObjects, type GraphRemote, type ObjectPart, type PreparedTask, type SinkObject } from "../src/runtime/coordinator/run-graph.ts";
 import { claimingReadAt, localWork } from "../src/runtime/coordinator/unit-claims.ts";
 import { runScanStreamPool } from "../src/runtime/host/run-scan-stream-pool.ts";
-import { instantiateNodeWasm, loadCoordinatorWasm, loadNodeWasm } from "../src/runtime/host/wasm.ts";
+import { instantiateCoordinatorWasm, instantiateNodeWasm } from "../src/runtime/host/wasm-node.ts";
 import { createMemoryR2SpillBucket, type MemoryR2SpillBucket } from "./helpers/memory-r2-spill-bucket.ts";
 
 const root = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");
@@ -83,8 +83,8 @@ async function exportWithContainers(sql: string, output: MemoryR2SpillBucket, sp
     return out;
   };
   try {
-    const node = await loadNodeWasm();
-    const coordinator = await loadCoordinatorWasm();
+    const node = await instantiateNodeWasm();
+    const coordinator = await instantiateCoordinatorWasm();
     const size = fs.statSync(parquet).size;
     const planned = planJob(coordinator, {
       body: JSON.stringify({
@@ -102,20 +102,20 @@ async function exportWithContainers(sql: string, output: MemoryR2SpillBucket, sp
     if (planned.kind !== "parquet" || planned.graph.kind !== "graph") throw new Error("expected a Parquet graph");
     const graph: Graph = planned.graph;
     const nextUnit = localWork(graph.tasks);
-    const ready = new Map<number, { promise: Promise<PreparedHashReducer>; resolve: (r: PreparedHashReducer) => void }>();
+    const ready = new Map<number, { promise: Promise<PreparedTask>; resolve: (r: PreparedTask) => void }>();
     const reducerFor = (taskId: number) => {
       let entry = ready.get(taskId);
       if (!entry) {
-        let resolve!: (r: PreparedHashReducer) => void;
-        const promise = new Promise<PreparedHashReducer>((done) => (resolve = done));
+        let resolve!: (r: PreparedTask) => void;
+        const promise = new Promise<PreparedTask>((done) => (resolve = done));
         entry = { promise, resolve };
         ready.set(taskId, entry);
       }
       return entry;
     };
-    const hashRemote: HashRemote = {
-      prepareReducer: async (task, expectedScans, _finalizer, exportProgram) => {
-        assert.ok(exportProgram, "every reducer of a Parquet export exports");
+    const containers: GraphRemote = {
+      prepareTask: async (task, expectedScans, out) => {
+        if (out.kind !== "export") throw new Error("every reducer of a Parquet export exports");
         const reducer = containerReducer(path.join(spillRoot, String(task.taskId)), output);
         const attempt = { jobId: "job", executionAttempt: 1 };
         const handle = await reducer.prepareReducer({
@@ -127,31 +127,39 @@ async function exportWithContainers(sql: string, output: MemoryR2SpillBucket, sp
           program: task.program,
           sources: [],
           expectedScans,
-          exportProgram,
-          exportObjectKey: `_jobs/job/a1/t${task.taskId}.parquet`,
+          output: {
+            kind: "parquet",
+            objectKey: `_jobs/job/a1/t${out.taskId}.parquet`,
+            outputBucket: "",
+            layout: graph.output?.layout ?? "single_file",
+            exportProgram: out.program,
+          },
         });
-        const receipt = new Response(handle.body).text().then((text) => (JSON.parse(text) as { parquetPart: ObjectPart }).parquetPart);
+        const receipt = new Response(handle.body).text().then((text) => (JSON.parse(text) as { objects: SinkObject[] }).objects);
         receipt.catch(() => undefined);
-        const prepared: PreparedHashReducer = {
+        const prepared: PreparedTask = {
           invokedSlots: handle.invokedSlots,
-          waitConsumeReady: (scanIndex) => reducer.waitConsumeReady({ ...attempt, scanIndex }),
           accept: async (scanIndex, stream) => {
             await reducer.acceptScanEdge({ ...attempt, scanTaskId: -1, scanIndex, partition: 0, stream });
           },
-          completeScan: (scanIndex) => reducer.completeScan({ ...attempt, scanIndex }),
+          completeInput: (scanIndex) => reducer.completeScan({ ...attempt, scanIndex }),
           seal: async () => {
             await reducer.sealReducer(attempt);
-            prepared.parquetPart = await receipt;
+            return { kind: "objects", objects: await receipt };
           },
           abort: (error) => reducer.abortHashAttempt({ ...attempt, error: String(error) }),
+          // A failed container fails its receipt, which the seal awaits.
+          failure: NO_FAILURE,
         };
         reducerFor(task.taskId).resolve(prepared);
         return prepared;
       },
-      runScan: async (task, scanIndex, destinations) => {
+      runScan: async (task, scanIndex, out) => {
+        if (out.kind !== "edges") throw new Error("a hash scan sends edges");
+        const destinations = out.destinations;
         const opened: number[] = [];
         const edges: Promise<void>[] = [];
-        await runScanStreamPool({
+        const ran = await runScanStreamPool({
           wasm: node,
           program: task.program,
           partitionCount: Math.max(...destinations.map((d) => d.partition)) + 1,
@@ -163,12 +171,10 @@ async function exportWithContainers(sql: string, output: MemoryR2SpillBucket, sp
           },
         });
         await Promise.all(edges);
-        return { openedPartitions: opened, bytes: 0 };
+        return { kind: "edges", openedPartitions: opened, sentBytes: ran.profile.outputBytes, invokedSlots: [task.slot] };
       },
     };
-    const finalizerSpill = { bucket: createMemoryR2SpillBucket(), keyPrefix: "_spill/finalizer/" };
-    const result = await runHashJob({ wasm: { node, coordinator }, plan: graph, readAt, hashRemote, finalizerSpill });
-    return result.outputs;
+    return sinkObjects(await runGraph({ plan: graph, remote: containers }));
   } finally {
     fs.closeSync(fd);
   }

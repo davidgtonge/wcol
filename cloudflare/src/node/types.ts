@@ -25,8 +25,6 @@ export type RunTaskParams = {
   program: Uint8Array;
   sources: GraphJobSource[];
   hashDestinations?: HashScanDestination[];
-  /** Producer outputs for a gather task. Empty means the task reads `sources`. */
-  inputs?: Uint8Array[];
   hashScanIndex?: number;
   failTaskId?: number;
   trace?: boolean;
@@ -98,10 +96,25 @@ export type PrepareReducerParams = {
   failTaskId?: number;
   trace?: boolean;
   etags?: string[];
-  /** Hash shard: finalize program fed by this reducer. Range sort: same as `program`. */
-  exportProgram?: Uint8Array;
-  exportObjectKey?: string;
+  /** Where the task's output goes; its RPC body unless set. */
+  output?: PreparedOutput;
 };
+
+/**
+ * A prepared task's output: its RPC body, or Parquet objects it uploads (through the shard
+ * export the plan puts after it, `exportProgram`, when set); the body then carries only the
+ * receipt, `{ objects }` or `{ error }`.
+ */
+export type PreparedOutput =
+  | { kind: "body" }
+  | {
+      kind: "parquet";
+      objectKey: string;
+      /** R2 binding name for the output bucket; empty uses `OUTPUT`. */
+      outputBucket: string;
+      layout: import("../../../src/runtime/coordinator/execution-graph.ts").OutputLayout;
+      exportProgram?: Uint8Array;
+    };
 
 export type AcceptScanEdgeParams = {
   jobId: string;
@@ -129,9 +142,6 @@ export type PrepareReducerHandle = {
   body: ReadableStream<Uint8Array>;
 };
 
-/** A gather task's output, with what the console shows of it. */
-export type GatherTaskResult = { bytes: Uint8Array; colo: string; sourceReads: number; sourceReadBytes: number };
-
 /** Where a reducer runs, for the console: its data centre and runtime. */
 export type ReducerPlacementFacts =
   | { colo: string; runtime: "node" }
@@ -139,7 +149,6 @@ export type ReducerPlacementFacts =
 
 export type GraphTaskNode = {
   runTask(params: RunTaskParams): Promise<RunTaskHandle>;
-  runGatherTask(params: RunTaskParams): Promise<GatherTaskResult>;
   loadResidentKMeans(params: ResidentKMeansLoadParams): Promise<{ moments: Uint8Array }>;
   normalizeResidentKMeans(params: ResidentKMeansNormalizeParams): Promise<{ ready: true }>;
   runResidentKMeansRound(params: ResidentKMeansRoundParams): Promise<Uint8Array>;
@@ -215,7 +224,7 @@ export type PrepareReducerOnNodeOptions = {
   hooks?: NodeRunHooks;
 };
 
-export type RunGatherTaskOnNodeOptions = {
+export type RunResidentTaskOnNodeOptions = {
   env: GraphTaskEnv;
   wasm: import("./session.ts").NodeWasm;
   params: RunTaskParams;

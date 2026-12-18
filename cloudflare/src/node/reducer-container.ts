@@ -13,8 +13,8 @@ import { DEFAULT_CONTAINER_INSTANCE, type ContainerInstance } from "./containers
 import { coloOnce } from "../colo.ts";
 import { createNodeWasm } from "../wasm.ts";
 import { coordinatorHeartbeat } from "./heartbeat.ts";
-import { exportReducerOutput, reducerExport, type ReducerExport } from "./reducer-export.ts";
-import type { ReducerPlacementFacts } from "./types.ts";
+import { exportReducerOutput } from "./reducer-export.ts";
+import type { PreparedOutput, ReducerPlacementFacts } from "./types.ts";
 import type { AcceptScanEdgeParams, GraphTaskEnv, HashAttemptParams, PrepareReducerHandle, PrepareReducerParams } from "./types.ts";
 
 const REDUCER_PORT = 8080;
@@ -71,25 +71,29 @@ export class WcolReducer extends DurableObject<GraphTaskEnv> {
     this.stopBeating = this.beatWhileRunning(params);
     // The output request is opened before scans are let in, so it is waiting when they send.
     const output = this.output();
-    const target = reducerExport(params);
-    const body = target ? this.exported(output, target) : output;
+    const body = params.output?.kind === "parquet" ? this.exported(output, params.taskId, params.output) : output;
     this.started.open();
     return { ready: true, invokedSlots: [params.slot], body };
   }
 
   /**
-   * An exporting reducer's body: the part's receipt, once the container's output has been
-   * exported here as a node reducer exports its own (`exportReducerOutput`). The container
-   * has no R2 binding, so its rows are uploaded from this object.
+   * An exporting reducer's body: the receipt of the objects it wrote, `{ objects }`, once the
+   * container's output has been exported here as a node reducer exports its own
+   * (`exportReducerOutput`). The container has no R2 binding, so its rows are uploaded from
+   * this object.
    */
-  private exported(output: ReadableStream<Uint8Array>, target: ReducerExport): ReadableStream<Uint8Array> {
-    const part = exportReducerOutput(this.env, createNodeWasm, target, (write) =>
+  private exported(
+    output: ReadableStream<Uint8Array>,
+    taskId: number,
+    target: Extract<PreparedOutput, { kind: "parquet" }>,
+  ): ReadableStream<Uint8Array> {
+    const objects = exportReducerOutput(this.env, createNodeWasm, taskId, target, (write) =>
       output.pipeTo(new WritableStream({ write: (chunk) => write(0, chunk) })),
     );
-    this.ctx.waitUntil(part.catch(() => undefined));
+    this.ctx.waitUntil(objects.catch(() => undefined));
     return new ReadableStream<Uint8Array>({
       async pull(controller) {
-        controller.enqueue(new TextEncoder().encode(JSON.stringify({ parquetPart: await part })));
+        controller.enqueue(new TextEncoder().encode(JSON.stringify({ objects: await objects })));
         controller.close();
       },
     });

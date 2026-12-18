@@ -1,0 +1,114 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>WCOL in the browser</title>
+<style>
+  :root {
+    --bg: #f6f7f9; --panel: #ffffff; --ink: #14171c; --muted: #5d6673; --line: #e2e5ea;
+    --accent: #2563eb; --accent-soft: #dbe6fd; --ok: #15803d; --ok-soft: #dcf2e3;
+    --bad: #c42b2b; --bad-soft: #fbe0e0; --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #0e1116; --panel: #161b22; --ink: #e6e9ee; --muted: #8b95a3; --line: #262d37;
+      --accent: #5b8def; --accent-soft: #1c2a44; --ok: #3fb96d; --ok-soft: #15301f;
+      --bad: #f06a6a; --bad-soft: #3c1a1a;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--ink); font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  header { display: flex; align-items: baseline; gap: 16px; padding: 12px 20px; border-bottom: 1px solid var(--line); background: var(--panel); flex-wrap: wrap; }
+  header h1 { font-size: 16px; margin: 0; }
+  main { display: grid; grid-template-columns: minmax(0, 1fr) 320px; gap: 16px; padding: 16px 20px; max-width: 1400px; margin: 0 auto; }
+  @media (max-width: 1000px) { main { grid-template-columns: minmax(0, 1fr); } }
+  section { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px; min-width: 0; }
+  section + section { margin-top: 16px; }
+  h2 { font-size: 12px; text-transform: uppercase; letter-spacing: .6px; color: var(--muted); margin: 0 0 10px; font-weight: 600; }
+  textarea, input, button { font: inherit; color: var(--ink); }
+  textarea { width: 100%; min-height: 120px; resize: vertical; font-family: var(--mono); font-size: 13px; padding: 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); }
+  input { padding: 6px 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); }
+  .controls { display: flex; flex-wrap: wrap; gap: 10px 14px; align-items: end; margin-top: 10px; }
+  .controls label { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--muted); }
+  .controls label.wide { flex: 1 1 260px; }
+  button { cursor: pointer; }
+  button.run { padding: 8px 18px; border: 0; border-radius: 8px; background: var(--accent); color: #fff; font-weight: 600; }
+  button.run:disabled { opacity: .55; cursor: progress; }
+  button.ghost { padding: 4px 10px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); font-size: 12px; }
+  .drop { border: 1px dashed var(--line); border-radius: 8px; padding: 18px; text-align: center; color: var(--muted); cursor: pointer; }
+  .drop.over { border-color: var(--accent); background: var(--accent-soft); color: var(--accent); }
+  .status { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-top: 10px; }
+  .pill { display: inline-block; padding: 2px 10px; border-radius: 999px; font-size: 12px; font-weight: 600; background: var(--accent-soft); color: var(--accent); }
+  .pill.completed { background: var(--ok-soft); color: var(--ok); }
+  .pill.failed { background: var(--bad-soft); color: var(--bad); }
+  .muted { color: var(--muted); }
+  .mono { font-family: var(--mono); }
+  .small { font-size: 12px; }
+  .error { color: var(--bad); white-space: pre-wrap; font-size: 13px; margin-top: 8px; }
+  .stats { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+  .stat b { display: block; font-size: 18px; font-variant-numeric: tabular-nums; }
+  .stat span { font-size: 12px; color: var(--muted); }
+  .scroll { overflow: auto; max-height: 70vh; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  td, th { padding: 5px 6px; border-bottom: 1px solid var(--line); text-align: left; vertical-align: top; white-space: nowrap; max-width: 420px; overflow: hidden; text-overflow: ellipsis; }
+  th { font-weight: 600; color: var(--muted); font-size: 12px; position: sticky; top: 0; background: var(--panel); }
+  td.num { text-align: right; font-variant-numeric: tabular-nums; }
+</style>
+</head>
+<body>
+<header>
+  <h1>WCOL in the browser</h1>
+  <span class="muted small">SQL over one Parquet file, planned and run in a Web Worker. Nothing leaves this page.</span>
+</header>
+<main>
+  <div>
+    <section>
+      <h2>Source</h2>
+      <div class="drop" id="drop">Drop a Parquet file here, or click to pick one<input type="file" id="file" accept=".parquet" hidden></div>
+      <div class="controls">
+        <label class="wide">or its URL (the server must answer range requests)
+          <input id="url" class="mono" placeholder="https://example.com/hits.parquet">
+        </label>
+        <button class="ghost" id="sample" title="Served by scripts/serve-browser.ts">500k-row sample</button>
+      </div>
+      <div class="controls">
+        <label>Table name <input id="table" value="hits" size="12"></label>
+        <label>Memory (MiB) <input id="memory" type="number" value="1024" min="64" max="4096" step="64" size="6"></label>
+        <label>Row cap <input id="rowcap" type="number" value="1000" min="1" step="100" size="6"></label>
+      </div>
+      <div class="status small"><span class="muted">Reading</span> <span id="source" class="mono">nothing yet</span></div>
+    </section>
+    <section>
+      <h2>Query</h2>
+      <textarea id="sql" spellcheck="false">SELECT RegionID, COUNT(*) AS c FROM hits GROUP BY RegionID ORDER BY c DESC LIMIT 10</textarea>
+      <div class="status">
+        <button class="run" id="run">Run</button>
+        <span class="muted small">Ctrl/Cmd + Enter</span>
+        <span id="state"></span>
+      </div>
+      <div class="error" id="error"></div>
+    </section>
+    <section>
+      <h2>Rows <span id="rowcount" class="muted"></span></h2>
+      <div class="scroll"><table id="rows"></table></div>
+    </section>
+  </div>
+  <div>
+    <section>
+      <h2>Timing</h2>
+      <div class="stats">
+        <div class="stat"><b id="wall">–</b><span>wall ms (from this page)</span></div>
+        <div class="stat"><b id="plan">–</b><span>planning ms</span></div>
+        <div class="stat"><b id="exec">–</b><span>execution ms</span></div>
+        <div class="stat"><b id="bytes">–</b><span>bytes read</span></div>
+        <div class="stat"><b id="reads">–</b><span>range reads</span></div>
+        <div class="stat"><b id="peak">–</b><span>peak Wasm memory</span></div>
+      </div>
+      <p class="muted small">The first query also downloads and compiles the Wasm. Wall time includes it and the trip to the worker.</p>
+    </section>
+  </div>
+</main>
+<script type="module" src="./page.js"></script>
+</body>
+</html>

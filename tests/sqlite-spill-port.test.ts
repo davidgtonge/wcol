@@ -8,9 +8,8 @@ import { strict as assert } from "node:assert";
 import { describe, it } from "node:test";
 import { DuckDBInstance } from "@duckdb/node-api";
 import { planJob, readParquetFooter, resultJson } from "../src/runtime/coordinator/plan-dispatch.ts";
-import { runGatherGraph } from "./helpers/run-local-graph.ts";
-import { runLocalHashGraph } from "./helpers/run-local-hash-graph.ts";
-import { loadCoordinatorWasm, loadNodeWasm } from "../src/runtime/host/wasm.ts";
+import { runLocalGraph } from "./helpers/in-process.ts";
+import { instantiateCoordinatorWasm, instantiateNodeWasm } from "../src/runtime/host/wasm-node.ts";
 import {
   createMemoryR2SpillBucket,
   type MemoryR2SpillBucket,
@@ -38,8 +37,8 @@ describe("R2 spill byte port", () => {
       }
     };
     const footer = await readParquetFooter(readAt, size);
-    const coordinator = await loadCoordinatorWasm();
-    const node = await loadNodeWasm();
+    const coordinator = await instantiateCoordinatorWasm();
+    const node = await instantiateNodeWasm();
     const sql = `SELECT a, count(*) FROM t GROUP BY a`;
     const planned = planJob(coordinator, {
       body: JSON.stringify({
@@ -58,10 +57,7 @@ describe("R2 spill byte port", () => {
     const bucket: MemoryR2SpillBucket = createMemoryR2SpillBucket();
     const graph = planned.graph;
     if (graph.kind !== "graph") throw new Error("expected a graph");
-    const hooks = { spillR2Bucket: bucket };
-    const bytes = graph.edges.some((edge) => edge.partition !== undefined)
-      ? (await runLocalHashGraph({ node, coordinator }, graph, readAt, hooks)).bytes
-      : await runGatherGraph({ node, coordinator }, graph, readAt, bucket);
+    const { bytes } = await runLocalGraph(graph, readAt, { spill: () => ({ bucket }) });
     const parsed = JSON.parse(resultJson(coordinator, planned.graph, bytes, planned.rowCap)) as {
       rows?: unknown[][];
     };

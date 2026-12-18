@@ -1,22 +1,38 @@
-/** The coordinator's side of a hash job: reducer and scan RPCs to node objects. */
+/**
+ * The graph runner's adapter for node objects: each task's RPCs to the Durable Object of its
+ * slot. A scan runs with `runTask`, which pushes its edges straight to the objects that take
+ * them, or, when it sends nothing on, with `runParquetShardTask`; a task that takes edges is
+ * prepared with `prepareReducer`, its output streamed back, or uploaded as Parquet.
+ */
 import { createLimiter } from "../../../src/runtime/concurrency.ts";
 import { COORDINATOR_SLOT, isHashReducer } from "../../../src/runtime/coordinator/execution-graph.ts";
 import type { GraphPlan } from "../../../src/runtime/coordinator/job-replay.ts";
-import type { HashRemote, ObjectPart, PreparedHashReducer } from "../../../src/runtime/coordinator/run-hash-job.ts";
+import {
+  NO_FAILURE,
+  type GraphRemote,
+  type PreparedTask,
+  type RunnableTask,
+  type ScanDestination,
+  type TaskOutput,
+} from "../../../src/runtime/coordinator/run-graph.ts";
 import { concatBytes } from "../../../src/runtime/host/bytes.ts";
+import type { ExportObject } from "../../../src/runtime/host/hive-upload-sink.ts";
 import { attemptObjectKeyJobs } from "../../../src/runtime/host/parquet-attempt-key.ts";
 import { graphNodeStub, type GraphTaskEnv } from "../node/node.ts";
-import { reducerStub } from "../node/session.ts";
+import { reducerStub, type ReducerRuntime } from "../node/session.ts";
+import type { PreparedOutput } from "../node/types.ts";
 import { raceTimeout } from "../timeout.ts";
 import type { AttemptReport } from "./attempt-timing.ts";
 import type { Prepared } from "./plan.ts";
 import type { GraphJobContext, GraphJobRecord } from "./record.ts";
 import { heartbeatMs } from "./renewal.ts";
 
-type HashRemoteContext = {
+type NodeRemoteContext = {
   ctx: GraphJobContext;
   job: GraphJobRecord;
   prepared: Prepared;
+  /** The graph this adapter runs: where its outputs go is its plan's. */
+  graph: GraphPlan;
   attempt: number;
   failTaskId: number | undefined;
   stalled: Promise<string> | undefined;
@@ -120,56 +136,46 @@ function firstRpcRecorder(ctx: GraphJobContext, jobId: string, attempt: number):
   };
 }
 
-/** The reducer calls a hash job makes after `prepareReducer`, each through `callRpc`. */
-function reducerCalls(
-  stub: ReturnType<typeof graphNodeStub>,
-  callRpc: CallRpc,
-  target: RpcTarget,
-  jobId: string,
-  attempt: number,
-): Omit<PreparedHashReducer, "invokedSlots" | "parquetPart"> {
-  return {
-    waitConsumeReady: (scanIndex) =>
-      callRpc("waitConsumeReady", { taskId: null, scanIndex }, target, Date.now(), () =>
-        stub.waitConsumeReady({ jobId, executionAttempt: attempt, scanIndex }),
-      ),
-    accept: async (scanIndex, stream) => {
-      await callRpc("acceptScanEdge", { taskId: null, scanIndex }, target, Date.now(), () =>
-        stub.acceptScanEdge({
-          jobId,
-          executionAttempt: attempt,
-          scanTaskId: target.taskId,
-          scanIndex,
-          partition: 0,
-          stream,
-        }),
-      );
-    },
-    completeScan: async (scanIndex) => {
-      await callRpc("completeScan", { taskId: null, scanIndex }, target, Date.now(), () =>
-        stub.completeScan({ jobId, executionAttempt: attempt, scanIndex }),
-      );
-    },
-    seal: async () => {
-      await callRpc("sealReducer", { taskId: null, scanIndex: null }, target, Date.now(), () =>
-        stub.sealReducer({ jobId, executionAttempt: attempt }),
-      );
-    },
-    abort: async (error) => {
-      await callRpc("abortHashAttempt", { taskId: null, scanIndex: null }, target, Date.now(), () =>
-        stub.abortHashAttempt({ jobId, executionAttempt: attempt, error: message(error) }),
-      );
-    },
-  };
+/** A node's upload receipt: the objects it wrote, or its error. */
+function parseReceipt(bytes: Uint8Array): ExportObject[] {
+  const receipt = JSON.parse(new TextDecoder().decode(bytes)) as { objects?: ExportObject[]; error?: string };
+  if (receipt.error) throw new Error(receipt.error);
+  if (!receipt.objects) throw new Error("parquet upload produced no receipt");
+  return receipt.objects;
 }
 
-export function createHashRemote(context: HashRemoteContext): HashRemote {
-  const { ctx, job, prepared, attempt, failTaskId, stalled, report } = context;
+export function createNodeRemote(context: NodeRemoteContext): GraphRemote {
+  const { ctx, job, prepared, graph, attempt, failTaskId, stalled, report } = context;
   const trace = ctx.env.WCOL_DISPATCH_TRACE === "1";
   const etags = () => prepared.descriptor.sources.map((source) => source.etag);
   const recordFirstRpc = firstRpcRecorder(ctx, job.jobId, attempt);
-  const reducerRuntime = job.reducerRuntime ?? "node";
   const beatMs = heartbeatMs(ctx.settings.stallMs);
+  const outputBucket = prepared.descriptor.bucket ?? "";
+  const layout = graph.output?.layout ?? "single_file";
+  const programs = new Map(graph.tasks.map((task) => [task.id, task.program]));
+  /** Where a scan's destinations take its edges: the job's reducers, or nodes. */
+  const runtimeOf = (destinations: readonly ScanDestination[]): ReducerRuntime =>
+    destinations.some((destination) => isHashReducer(programs.get(destination.taskId) ?? new Uint8Array()))
+      ? (job.reducerRuntime ?? "node")
+      : "node";
+  const parquetOutput = (taskId: number, exportProgram?: Uint8Array): PreparedOutput => ({
+    kind: "parquet",
+    objectKey: attemptObjectKeyJobs(job.jobId, taskId, attempt),
+    outputBucket,
+    layout,
+    ...(exportProgram ? { exportProgram } : {}),
+  });
+  /** A task's output as its node writes it: streamed back, or uploaded when the graph writes Parquet. */
+  const preparedOutput = (task: RunnableTask, output: TaskOutput): PreparedOutput => {
+    switch (output.kind) {
+      case "stream":
+        return { kind: "body" };
+      case "sink":
+        return graph.rootOutput === "parquet" ? parquetOutput(task.taskId) : { kind: "body" };
+      case "export":
+        return parquetOutput(output.taskId, output.program);
+    }
+  };
   const callRpc: CallRpc = async (method, caller, target, started, work) => {
     try {
       return await work();
@@ -186,58 +192,83 @@ export function createHashRemote(context: HashRemoteContext): HashRemote {
       throw error;
     }
   };
-  return {
-    prepareReducer: async (task, expectedScans, finalizer, exportProgram) => {
-      const stub = reducerStub(ctx.env, job.jobId, attempt, task.slot, reducerRuntime);
-      const target = { taskId: task.taskId, slot: task.slot };
-      const exportObjectKey = exportProgram ? attemptObjectKeyJobs(job.jobId, task.taskId, attempt) : undefined;
-      const handle = await callRpc("prepareReducer", { taskId: null, scanIndex: null }, target, Date.now(), () =>
-        stub.prepareReducer({
-          jobId: job.jobId,
-          executionAttempt: attempt,
-          deployId: ctx.env.WCOL_DEPLOY_ID ?? "",
-          heartbeatMs: beatMs,
-          taskId: task.taskId,
-          slot: task.slot,
-          program: task.program,
-          sources: prepared.sources,
-          expectedScans,
-          ...(job.reducerInstance ? { containerInstance: job.reducerInstance } : {}),
-          failTaskId: attempt === 1 ? failTaskId : undefined,
-          trace,
-          etags: etags(),
-          exportProgram,
-          exportObjectKey,
-        }),
-      );
-      // For the console only: where it runs. Off the critical path, and a miss is harmless.
-      void stub.placement().then(
-        (placement) => report.facts.set(task.taskId, { kind: "reducer", reportedAt: Date.now(), ...placement }),
-        () => undefined,
-      );
-      const calls = reducerCalls(stub, callRpc, target, job.jobId, attempt);
-      if (!exportProgram || !exportObjectKey) {
-        finalizer.attachFinalizerInput(handle.body);
-        return { ...calls, invokedSlots: handle.invokedSlots };
-      }
-      // An exporting reducer uploads its own Parquet part; its body carries only the receipt.
-      const receipt = readBytes(handle.body, stalled).then((bytes) => {
-        const parsed = JSON.parse(new TextDecoder().decode(bytes)) as { parquetPart?: ObjectPart; error?: string };
-        if (parsed.error) throw new Error(parsed.error);
-        if (!parsed.parquetPart) throw new Error("partition parquet upload produced no part");
-        return parsed.parquetPart;
-      });
-      void receipt.catch(() => undefined);
-      const ready: PreparedHashReducer = {
+
+  const prepareTask = async (task: RunnableTask, inputs: number, output: TaskOutput): Promise<PreparedTask> => {
+    const stub = taskStub(ctx.env, job, attempt, task);
+    const target = { taskId: task.taskId, slot: task.slot };
+    const nodeOutput = preparedOutput(task, output);
+    const handle = await callRpc("prepareReducer", { taskId: null, scanIndex: null }, target, Date.now(), () =>
+      stub.prepareReducer({
+        jobId: job.jobId,
+        executionAttempt: attempt,
+        deployId: ctx.env.WCOL_DEPLOY_ID ?? "",
+        heartbeatMs: beatMs,
+        taskId: task.taskId,
+        slot: task.slot,
+        program: task.program,
+        sources: prepared.sources,
+        expectedScans: inputs,
+        ...(job.reducerInstance ? { containerInstance: job.reducerInstance } : {}),
+        failTaskId: attempt === 1 ? failTaskId : undefined,
+        trace,
+        etags: etags(),
+        output: nodeOutput,
+      }),
+    );
+    // For the console only: where it runs. Off the critical path, and a miss is harmless.
+    void stub.placement().then(
+      (placement) => report.facts.set(task.taskId, { kind: "reducer", reportedAt: Date.now(), ...placement }),
+      () => undefined,
+    );
+    const rpc = <T>(method: string, work: () => Promise<T>) =>
+      callRpc(method, { taskId: null, scanIndex: null }, target, Date.now(), work);
+    const attemptParams = { jobId: job.jobId, executionAttempt: attempt };
+    const calls = {
+      invokedSlots: handle.invokedSlots,
+      accept: async (input: number, stream: ReadableStream<Uint8Array>) => {
+        await rpc("acceptScanEdge", () =>
+          stub.acceptScanEdge({ ...attemptParams, scanTaskId: task.taskId, scanIndex: input, partition: 0, stream }),
+        );
+      },
+      completeInput: async (input: number) => {
+        await rpc("completeScan", () => stub.completeScan({ ...attemptParams, scanIndex: input }));
+      },
+      abort: async (error: unknown) => {
+        await rpc("abortHashAttempt", () => stub.abortHashAttempt({ ...attemptParams, error: message(error) }));
+      },
+    };
+    const seal = () => rpc("sealReducer", () => stub.sealReducer(attemptParams));
+    if (output.kind === "stream") {
+      // A failed task fails its body, and with it the task that body streams into.
+      output.attach(handle.body);
+      return {
         ...calls,
-        invokedSlots: handle.invokedSlots,
+        failure: NO_FAILURE,
         seal: async () => {
-          await calls.seal();
-          ready.parquetPart = await receipt;
+          await seal();
+          return null;
         },
       };
-      return ready;
-    },
+    }
+    // The body is the task's rows, or the receipt for what it uploaded.
+    const body = readBytes(handle.body, stalled);
+    const written = body.then((bytes) =>
+      nodeOutput.kind === "body"
+        ? { kind: "bytes" as const, bytes }
+        : { kind: "objects" as const, objects: parseReceipt(bytes) },
+    );
+    return {
+      ...calls,
+      failure: written.then(() => NO_FAILURE, (error: unknown) => error),
+      seal: async () => {
+        await seal();
+        return await written;
+      },
+    };
+  };
+
+  return {
+    prepareTask,
     abortTask: async (task, error) => {
       await callRpc("abortHashAttempt", { taskId: null, scanIndex: null }, { taskId: task.taskId, slot: task.slot }, Date.now(), () =>
         taskStub(ctx.env, job, attempt, task).abortHashAttempt({
@@ -247,24 +278,40 @@ export function createHashRemote(context: HashRemoteContext): HashRemote {
         }),
       );
     },
-    runScan: async (task, scanIndex, destinations) => {
+    // The scan RPCs return as soon as a node has its task, so they are not held to `open`'s limit.
+    runScan: async (task, scanIndex, output) => {
       const started = Date.now();
-      const handle = await callRpc("runTask", { taskId: null, scanIndex }, { taskId: task.taskId, slot: task.slot }, started, () =>
-        graphNodeStub(ctx.env, job.jobId, attempt, task.slot).runTask({
-          jobId: job.jobId,
-          executionAttempt: attempt,
-          reducerRuntime,
-          deployId: ctx.env.WCOL_DEPLOY_ID ?? "",
-          heartbeatMs: beatMs,
-          taskId: task.taskId,
-          slot: task.slot,
-          program: task.program,
-          sources: prepared.sources,
-          hashDestinations: destinations,
+      const target = { taskId: task.taskId, slot: task.slot };
+      const node = graphNodeStub(ctx.env, job.jobId, attempt, task.slot);
+      const params = {
+        jobId: job.jobId,
+        executionAttempt: attempt,
+        deployId: ctx.env.WCOL_DEPLOY_ID ?? "",
+        heartbeatMs: beatMs,
+        taskId: task.taskId,
+        slot: task.slot,
+        program: task.program,
+        sources: prepared.sources,
+        failTaskId: attempt === 1 ? failTaskId : undefined,
+        trace,
+        etags: etags(),
+      };
+      if (output.kind === "sink") {
+        if (graph.rootOutput !== "parquet") {
+          throw new Error(`scan ${task.taskId} on slot ${task.slot} sends its rows nowhere: a node streams rows to the task it feeds`);
+        }
+        const objectKey = attemptObjectKeyJobs(job.jobId, task.taskId, attempt);
+        const uploaded = await callRpc("runParquetShardTask", { taskId: null, scanIndex }, target, started, () =>
+          node.runParquetShardTask({ ...params, objectKey, outputBucket, layout }),
+        );
+        return { kind: "sink", output: { kind: "objects", objects: uploaded.objects }, invokedSlots: [task.slot] };
+      }
+      const handle = await callRpc("runTask", { taskId: null, scanIndex }, target, started, () =>
+        node.runTask({
+          ...params,
+          reducerRuntime: runtimeOf(output.destinations),
+          hashDestinations: [...output.destinations],
           hashScanIndex: scanIndex,
-          failTaskId: attempt === 1 ? failTaskId : undefined,
-          trace,
-          etags: etags(),
         }),
       );
       try {
@@ -294,8 +341,9 @@ export function createHashRemote(context: HashRemoteContext): HashRemote {
           outputBytes: receipt.bytes ?? 0,
         });
         return {
+          kind: "edges",
           openedPartitions: receipt.openedPartitions ?? [],
-          bytes: receipt.bytes ?? 0,
+          sentBytes: receipt.bytes ?? 0,
           invokedSlots: [...handle.invokedSlots, ...(receipt.invokedSlots ?? [])],
         };
       } catch (error) {

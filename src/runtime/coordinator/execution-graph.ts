@@ -21,6 +21,18 @@ export function isHashReducer(program: Uint8Array): boolean {
   return program[5] === OP_HASH_REDUCER;
 }
 
+/** Rust `OP_FINALISE`: the finaliser, a range's rows included. */
+const OP_FINALISE = 20;
+/** Byte of a finaliser program after its header and producer count: its input's kind. */
+const FINALISE_INPUT_AT = 10;
+/** Rust `FinaliseInput::Stream`: one reducer's final groups, streamed. Only a shard export reads it. */
+const FINALISE_INPUT_STREAM = 1;
+
+/** Whether `program` writes one reducer's final groups as they come: a shard export. */
+export function isShardExport(program: Uint8Array): boolean {
+  return program[5] === OP_FINALISE && program[FINALISE_INPUT_AT] === FINALISE_INPUT_STREAM;
+}
+
 export type EdgeTransport = "in_process" | "do_rpc_wcs" | "do_fetch_wcs" | "colocated";
 
 /** Task wire: a task without run-time work carries this group. */

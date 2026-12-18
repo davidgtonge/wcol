@@ -3,8 +3,8 @@
  * does not contain the coordinator planner, and the other way around.
  */
 
-import { streamWasmExports, type WcolStreamWasm } from "../../src/runtime/host/wasm-stream.ts";
-import { streamWasmImports } from "../../src/runtime/host/wasm-imports.ts";
+import { instantiateWasm } from "../../src/runtime/host/wasm.ts";
+import type { WcolStreamWasm } from "../../src/runtime/host/wasm-stream.ts";
 
 type WasmLoader = () => Promise<WcolStreamWasm>;
 
@@ -55,9 +55,7 @@ export async function instantiateWorkerWasm(
   wasmModule: WebAssembly.Module,
   role: "node" | "coordinator",
 ): Promise<WcolStreamWasm> {
-  const bind: { memory?: WebAssembly.Memory } = {};
-  const exports = streamWasmExports(await WebAssembly.instantiate(wasmModule, streamWasmImports(bind)));
-  bind.memory = exports.memory;
+  const exports = await instantiateWasm(wasmModule);
   if (!exports.wcs_sp_open_graph) {
     throw new Error(`${role} wasm is missing wcs_sp_open_graph`);
   }

@@ -1,67 +1,22 @@
 import { streamWasmExports, type PoolWasm, type WcolStreamWasm } from "./wasm-stream.ts";
 import { streamWasmImports } from "./wasm-imports.ts";
 
-function nodeSpecifier(name: string): string {
-  return ["node", name].join(":");
-}
-
-let nodeWasmPromise: Promise<WcolStreamWasm> | null = null;
-let coordinatorWasmPromise: Promise<WcolStreamWasm> | null = null;
-let nodeWasmModuleBytes: Uint8Array | null = null;
-let coordinatorWasmModuleBytes: Uint8Array | null = null;
-
-async function readReleaseWasmBytes(fileName: string): Promise<Uint8Array> {
-  const fs = (await import(nodeSpecifier("fs"))) as {
-    existsSync(path: string): boolean;
-    readFileSync(path: string): Uint8Array;
-  };
-  const path = (await import(nodeSpecifier("path"))) as {
-    join(...parts: string[]): string;
-    resolve(...parts: string[]): string;
-    dirname(path: string): string;
-  };
-  const url = (await import(nodeSpecifier("url"))) as {
-    fileURLToPath(url: string): string;
-  };
-  const root = path.resolve(path.dirname(url.fileURLToPath(import.meta.url)), "../../..");
-  const override = fileName === "wcol_node.wasm" ? process.env.WCOL_NODE_WASM_FILE : undefined;
-  if (override) {
-    if (!fs.existsSync(override)) throw new Error(`missing WCOL_NODE_WASM_FILE ${override}`);
-    return fs.readFileSync(override);
-  }
-  const found = path.join(root, "rust/target/wasm32-unknown-unknown/release", fileName);
-  if (!fs.existsSync(found)) {
-    throw new Error(`missing ${found}`);
-  }
-  return fs.readFileSync(found);
-}
-
-async function instantiateRelease(fileName: string): Promise<WcolStreamWasm> {
-  const bytes =
-    fileName === "wcol_node.wasm"
-      ? (nodeWasmModuleBytes ??= await readReleaseWasmBytes(fileName))
-      : (coordinatorWasmModuleBytes ??= await readReleaseWasmBytes(fileName));
-  return instantiateWithTrace(bytes);
-}
-
-/** Node fragment Wasm (`npm run build:node-wasm`). */
-export function loadNodeWasm(): Promise<WcolStreamWasm> {
-  nodeWasmPromise ??= instantiateRelease("wcol_node.wasm");
-  return nodeWasmPromise;
-}
-
 /**
- * Fresh node Wasm instance (one isolate). Spill boundary counters and linear memory
- * are per-module; hash jobs must not share a singleton across concurrent reducers.
+ * Instantiate a WCOL module from its compiled module or its bytes. Fetching or reading the
+ * module is the entry point's: Node reads the release build (`wasm-node.ts`), a browser
+ * compiles what it fetched, a Worker gets it bundled.
  */
-export function instantiateNodeWasm(): Promise<WcolStreamWasm> {
-  return instantiateRelease("wcol_node.wasm");
-}
-
-/** Coordinator Wasm (`npm run build:coordinator-wasm`). */
-export function loadCoordinatorWasm(): Promise<WcolStreamWasm> {
-  coordinatorWasmPromise ??= instantiateRelease("wcol_coordinator.wasm");
-  return coordinatorWasmPromise;
+export async function instantiateWasm(source: WebAssembly.Module | Uint8Array): Promise<WcolStreamWasm> {
+  // Memory is filled in after instantiate. The trace import reads it synchronously.
+  const bind: { memory?: WebAssembly.Memory } = {};
+  const imports = streamWasmImports(bind);
+  const instance =
+    source instanceof WebAssembly.Module
+      ? await WebAssembly.instantiate(source, imports)
+      : (await WebAssembly.instantiate(source as Uint8Array<ArrayBuffer>, imports)).instance;
+  const exports = streamWasmExports(instance);
+  bind.memory = exports.memory;
+  return exports;
 }
 
 /** Wasm32 linear-memory offsets from FFI are unsigned; JS number can look negative above 2GiB. */
@@ -84,16 +39,6 @@ export function wasmMemoryU8(wasm: Pick<PoolWasm, "memory">, ptr: number, byteLe
 function decodeWasmUtf8(wasm: PoolWasm, ptr: number, len: number): string {
   if (!ptr || !len) return "";
   return new TextDecoder().decode(wasmMemoryU8(wasm, ptr, len));
-}
-
-/** Memory is filled in after instantiate. The trace import reads it synchronously. */
-async function instantiateWithTrace(source: Uint8Array): Promise<WcolStreamWasm> {
-  const bind: { memory?: WebAssembly.Memory } = {};
-  const imports = streamWasmImports(bind);
-  const { instance } = await WebAssembly.instantiate(source as Uint8Array<ArrayBuffer>, imports);
-  const exports = streamWasmExports(instance);
-  bind.memory = exports.memory;
-  return exports;
 }
 
 /** Last error from a stateless Wasm FFI call (planner, result JSON, stream-pool open). */

@@ -4,7 +4,7 @@
  */
 
 import { createLimiter } from "../../../src/runtime/concurrency.ts";
-import type { ObjectPart } from "../../../src/runtime/coordinator/run-hash-job.ts";
+import type { ObjectPart } from "../../../src/runtime/coordinator/run-graph.ts";
 import { planConcatProgram, readParquetFooter } from "../../../src/runtime/coordinator/plan-dispatch.ts";
 import { finalizerObjectKeyJobs } from "../../../src/runtime/host/parquet-attempt-key.ts";
 import { R2RangeSource } from "../../../src/runtime/host/ports/r2-read.ts";

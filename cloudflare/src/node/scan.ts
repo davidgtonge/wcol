@@ -4,9 +4,7 @@ import { coloOnce, isolateId } from "../colo.ts";
 import { sha256Hex } from "../digest.ts";
 import { runScanStreamPool } from "../../../src/runtime/host/run-scan-stream-pool.ts";
 import { createIsolatePeak, joinIsolate } from "./isolate-load.ts";
-import { type BoundedBytePipe, createBoundedBytePipe } from "../../../src/runtime/host/ports/rpc.ts";
-import { createSharedBytePool } from "../../../src/runtime/host/shared-byte-pool.ts";
-import { pumpReadableToWriter } from "../../../src/runtime/host/pool-streams.ts";
+import { createScanEdges } from "../../../src/runtime/host/scan-edges.ts";
 import { type PoolStats } from "../../../src/runtime/host/stream-pool.ts";
 import { reducerStub, type ReducerRuntime } from "./session.ts";
 import { type GraphTaskEnv, type RunTaskHandle, type RunTaskOnNodeOptions } from "./types.ts";
@@ -19,17 +17,6 @@ export function destinationForPort<T extends { partition: number }>(destinations
   if (!dest) throw new Error(`hash scan missing destination ${port}`);
   return dest;
 }
-
-/**
- * JS buffering one hash scan may hold across all its partition pipes, shared rather than
- * split. Split evenly, 64 partitions got 128 KiB each: whenever one reducer stopped reading
- * (a sync spill), its pipe filled at once and the whole scan stalled on that one port while
- * the other reducers sat idle. On Q33 that was most of each scan's time. Shared, a stalled
- * partition absorbs up to `SCAN_PIPE_CAP_BYTES` while the others keep flowing, and the
- * pool bounds the total. (A fixed 2 MiB per pipe was once 128 MiB, the whole isolate.)
- */
-const SCAN_PIPE_BUDGET_BYTES = 16 * 1024 * 1024;
-const SCAN_PIPE_CAP_BYTES = 2 * 1024 * 1024;
 
 async function acceptHashPartition(
   env: GraphTaskEnv,
@@ -62,48 +49,32 @@ export async function runTaskOnNode(options: RunTaskOnNodeOptions): Promise<RunT
   if (destinations.length === 0) {
     throw new Error("node runTask requires hash destinations");
   }
-  const openedPartitions: number[] = [];
   // Asked now so the answer is in hand when the scan reports; one fetch per isolate.
   const colo = coloOnce();
-  const pushing: Promise<void>[] = [];
   const admits: { partition: number; waitMs: number; sentAt: number }[] = [];
   let bytes = 0;
   const owns = hooks?.ownsSession ?? (() => true);
-  // A refused or broken edge must fail the scan now. Otherwise its pipe fills, the scan
-  // pool blocks on that port, and the failure in `pushing` is never reached.
   const scanAbort = new AbortController();
   hooks?.signal?.addEventListener("abort", () => scanAbort.abort(hooks.signal?.reason), { once: true });
-  const watch = (work: Promise<void>): void => {
-    pushing.push(
-      work.catch((error: unknown) => {
-        scanAbort.abort(error);
-        throw error;
-      }),
-    );
-  };
-  const pushPartition = (port: number, stream: ReadableStream<Uint8Array>): void => {
+  const sendPartition = (port: number, stream: ReadableStream<Uint8Array>): Promise<void> => {
     const dest = destinationForPort(destinations, port);
     const sentAt = Date.now();
-    watch(
-      acceptHashPartition(env, {
-        jobId: params.jobId,
-        executionAttempt: params.executionAttempt,
-        scanTaskId: params.taskId,
-        scanIndex: params.hashScanIndex ?? 0,
-        dest,
-        partition: port,
-        stream,
-        reducerRuntime: params.reducerRuntime ?? "node",
-      }).then(
-        () => {
-          admits.push({ partition: port, waitMs: Date.now() - sentAt, sentAt });
-        },
-        (error) => {
-          admits.push({ partition: port, waitMs: Date.now() - sentAt, sentAt });
-          throw error;
-        },
-      ),
-    );
+    const admitted = () => {
+      admits.push({ partition: port, waitMs: Date.now() - sentAt, sentAt });
+    };
+    return acceptHashPartition(env, {
+      jobId: params.jobId,
+      executionAttempt: params.executionAttempt,
+      scanTaskId: params.taskId,
+      scanIndex: params.hashScanIndex ?? 0,
+      dest,
+      partition: port,
+      stream,
+      reducerRuntime: params.reducerRuntime ?? "node",
+    }).then(admitted, (error: unknown) => {
+      admitted();
+      throw error;
+    });
   };
   const runScan = async (write: (chunk: Uint8Array) => Promise<void>): Promise<void> => {
     const rpcAt = Date.now();
@@ -118,24 +89,14 @@ export async function runTaskOnNode(options: RunTaskOnNodeOptions): Promise<RunT
     const wasm = await options.wasm.load();
     const wasmAt = Date.now();
     const partitionCount = Math.max(...destinations.map((d) => d.partition)) + 1;
-    const pipePool = createSharedBytePool(SCAN_PIPE_BUDGET_BYTES);
+    // A reducer holds each accept open until its stream ends, so a pipe left open would keep
+    // that call, and the reducer's isolate, alive after the attempt is gone.
+    const edges = createScanEdges(`scan-${params.taskId}`, scanAbort, sendPartition);
     const leaveIsolate = joinIsolate("scan", params.taskId, () => ({
       wasmBytes: wasm.memory.buffer.byteLength,
-      hostBytes: pipePool.used,
+      hostBytes: edges.pool.used,
     }));
     const isolatePeak = createIsolatePeak();
-    const pipes: BoundedBytePipe[] = [];
-    // A pump waiting for pool bytes held by a dead edge would never wake. Every edge ends
-    // too: a reducer holds each accept open until its stream ends, so a pipe left open
-    // keeps that call, and the reducer's isolate, alive after the attempt is gone.
-    scanAbort.signal.addEventListener(
-      "abort",
-      () => {
-        pipePool.abort(scanAbort.signal.reason);
-        for (const pipe of pipes) pipe.abort(scanAbort.signal.reason);
-      },
-      { once: true },
-    );
     const readers = params.sources.map((source, index) => sourceReader(env, source, params.etags?.[index]));
     const claims = { asked: 0, granted: 0 };
     let pool: PoolStats | undefined;
@@ -164,32 +125,16 @@ export async function runTaskOnNode(options: RunTaskOnNodeOptions): Promise<RunT
           hooks?.onActivity?.();
           return eventLoopYield();
         },
-        onPartitionStream: (partition, body) => {
-          openedPartitions.push(partition);
-          // Decouple scan production from acceptScanEdge. A direct streamed RPC
-          // body deadlocks when the reducer is inside sync Wasm (accept queued,
-          // scan blocked on the unread body). The local pipe draws on the scan's
-          // shared buffer pool while accept is in flight or the reducer is busy.
-          const pipe = createBoundedBytePipe({
-            maxBufferedBytes: SCAN_PIPE_CAP_BYTES,
-            pool: pipePool,
-            owner: `scan-${params.taskId}-p${partition}`,
-          });
-          pipes.push(pipe);
-          pushPartition(partition, pipe.readable);
-          watch(pumpReadableToWriter(body, pipe.writable.getWriter()));
-        },
+        onPartitionStream: edges.open,
       }).catch((error: unknown) => {
         scanAbort.abort(error);
         throw error;
       });
       poolDoneAt = Date.now();
       bytes = pool.profile.outputBytes;
-      await Promise.all(pushing);
+      await edges.settled();
     } finally {
       leaveIsolate();
-      // Observe every push, also when the scan failed first.
-      void Promise.allSettled(pushing);
     }
     // PROFILE: one line per scan. Wasm finished producing at `poolDoneAt`; reducers had
     // consumed every partition at `endAt`. Logs only: no billed writes.
@@ -203,7 +148,7 @@ export async function runTaskOnNode(options: RunTaskOnNodeOptions): Promise<RunT
       wasmAt,
       poolDoneAt,
       endAt: Date.now(),
-      partitions: openedPartitions.length,
+      partitions: edges.opened().length,
       claims,
       profile: pool?.profile,
       steps: pool?.steps,
@@ -212,7 +157,7 @@ export async function runTaskOnNode(options: RunTaskOnNodeOptions): Promise<RunT
       // Linear memory never shrinks, so this is the scan's peak.
       wasmMemoryBytes: wasm.memory.buffer.byteLength,
       // Edge bytes buffered in this scan's pipes: its host bytes outside Wasm.
-      pipePeakBytes: pipePool.peakUsed,
+      pipePeakBytes: edges.pool.peakUsed,
       isolatePeak: isolatePeak.peak(),
     };
     // Off the critical path: the colo lookup is one fetch per isolate.
@@ -220,10 +165,10 @@ export async function runTaskOnNode(options: RunTaskOnNodeOptions): Promise<RunT
     await write(
       new TextEncoder().encode(
         JSON.stringify({
-          openedPartitions,
+          openedPartitions: edges.opened(),
           bytes,
           // Bytes each opened partition sent to its reducer, by partition.
-          partitionBytes: Object.fromEntries(openedPartitions.map((partition, i) => [partition, pipes[i]?.metrics().bytesWritten ?? 0])),
+          partitionBytes: edges.partitionBytes(),
           colo: await colo,
           invokedSlots: [params.slot],
           admits,

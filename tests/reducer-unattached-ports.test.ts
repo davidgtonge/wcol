@@ -15,10 +15,10 @@ import { planJob, readParquetFooter, resultJson } from "../src/runtime/coordinat
 import { runStreamPool, type WcolHost } from "../src/runtime/host/run-stream-pool.ts";
 import { runScanStreamPool } from "../src/runtime/host/run-scan-stream-pool.ts";
 import { createReducerIngressSession, type ReducerIngressSession } from "../src/runtime/host/scan-edge-session.ts";
-import { loadCoordinatorWasm, loadNodeWasm } from "../src/runtime/host/wasm.ts";
+import { instantiateCoordinatorWasm, instantiateNodeWasm } from "../src/runtime/host/wasm-node.ts";
 import type { ExecutionPlan } from "../src/runtime/coordinator/execution-graph.ts";
 import { claimingReadAt, localWork } from "../src/runtime/coordinator/unit-claims.ts";
-import type { HashScanDestination, RunnableTask } from "../src/runtime/coordinator/run-hash-job.ts";
+import type { ScanDestination, RunnableTask } from "../src/runtime/coordinator/run-graph.ts";
 import { fileRangeReader } from "./helpers/streams.ts";
 
 type HostWaitNotice = {
@@ -62,8 +62,8 @@ describe("reducer progresses with unattached scan ports", { concurrency: 1 }, ()
     await duck.run(
       `COPY (SELECT 1::BIGINT AS k FROM range(${totalRows})) TO '${parquet.replaceAll("'", "''")}' (FORMAT PARQUET, ROW_GROUP_SIZE ${ROWS_PER_SCAN})`,
     );
-    const node = await loadNodeWasm();
-    const coordinator = await loadCoordinatorWasm();
+    const node = await instantiateNodeWasm();
+    const coordinator = await instantiateCoordinatorWasm();
     const size = fs.statSync(parquet).size;
     const footer = await readParquetFooter(readFileAt, size);
     const planned = planJob(coordinator, {
@@ -107,7 +107,7 @@ describe("reducer progresses with unattached scan ports", { concurrency: 1 }, ()
       const task = taskOf(id);
       return { taskId: id, slot: task.slot, program: task.program };
     };
-    const destinations: HashScanDestination[] = reducers.map((reducer) => ({
+    const destinations: ScanDestination[] = reducers.map((reducer) => ({
       partition: reducer.partition,
       slot: taskOf(reducer.id).slot,
       taskId: reducer.id,
@@ -297,8 +297,8 @@ describe("reducer progresses with unattached scan ports", { concurrency: 1 }, ()
         await fh.close();
       }
     };
-    const node = await loadNodeWasm();
-    const coordinator = await loadCoordinatorWasm();
+    const node = await instantiateNodeWasm();
+    const coordinator = await instantiateCoordinatorWasm();
     const size = fs.statSync(idleParquet).size;
     const footer = await readParquetFooter(readAt, size);
     const planned = planJob(coordinator, {

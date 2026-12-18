@@ -7,6 +7,7 @@ import { boundStorage, type GraphJobEnv, type JobStore, type LiveAttempt } from 
 import { jobLimits, parseJobRequest } from "./job-request.ts";
 import { jobSettings } from "./settings.ts";
 import { type Liveness, noteBeat } from "./renewal.ts";
+import { createCoordinatorWasm, objectWasm } from "../wasm.ts";
 import { attemptKey, nextUnit, type WorkQueues } from "../../../src/runtime/coordinator/unit-claims.ts";
 
 function json(body: unknown, status = 200): Response {
@@ -34,6 +35,8 @@ export class WcolCoordinator extends DurableObject<ShardCoordinatorEnv> {
   private readonly live = new Map<string, LiveAttempt>();
   /** Each running attempt's last heartbeat. In memory: an attempt ends if this object restarts. */
   private readonly liveness: Liveness = new Map();
+  /** Never the isolate's: its memory holds this job's sessions, outputs and last error. */
+  private readonly wasm = objectWasm(createCoordinatorWasm);
 
   constructor(
     private readonly state: DurableObjectState,
@@ -78,6 +81,7 @@ export class WcolCoordinator extends DurableObject<ShardCoordinatorEnv> {
       work: this.work,
       live: this.live,
       liveness: this.liveness,
+      wasm: this.wasm,
       settings: jobSettings(this.env),
     };
   }

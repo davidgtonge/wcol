@@ -1,8 +1,9 @@
 /** CREATE MODEL: K-means over resident scan partitions, checkpointed per round. */
+import type { WcolStreamWasm } from "../../../src/runtime/host/wasm-stream.ts";
 import { COORDINATOR_SLOT } from "../../../src/runtime/coordinator/execution-graph.ts";
 import { createLimiter } from "../../../src/runtime/concurrency.ts";
 import { graphNodeStub } from "../node/node.ts";
-import { loadWasm, type Prepared } from "./plan.ts";
+import type { Prepared } from "./plan.ts";
 import { runIterativeExec } from "../../../src/runtime/coordinator/iterative-exec.ts";
 import {
   decodeResidentKMeansNormalization,
@@ -33,7 +34,7 @@ export async function runKMeansModel(
   prepared: Prepared,
   attempt: number,
   report: AttemptReport,
-  coordinatorWasm: Awaited<ReturnType<typeof loadWasm>>,
+  coordinatorWasm: WcolStreamWasm,
 ): Promise<GraphRun> {
   if (prepared.plan.kind !== "model" || prepared.plan.graph.kind !== "graph" || !prepared.graph) throw new Error("invalid model plan");
   const plan = prepared.plan.graph;

@@ -4,6 +4,7 @@ import type { ReducerRuntime } from "../node/session.ts";
 import type { JobSourceLocation } from "../../../src/runtime/coordinator/plan-dispatch.ts";
 import type { GraphJobSource, GraphTaskEnv } from "../node/node.ts";
 import type { R2OutputBucket } from "../r2.ts";
+import type { ObjectWasm } from "../wasm.ts";
 import type { Liveness } from "./renewal.ts";
 
 /** Durable Object values stay small. Payloads move on the WCS stream, not in storage. */
@@ -102,6 +103,8 @@ export type GraphJobContext = {
   live: Map<string, LiveAttempt>;
   /** When each running attempt last heard from a task (in memory on the coordinator). */
   liveness: Liveness;
+  /** This object's coordinator Wasm: planning and the attempt's coordinator tasks. Dropped after each attempt. */
+  wasm: ObjectWasm;
   /** The numeric `WCOL_*` settings, parsed from `env` once. */
   settings: import("./settings.ts").JobSettings;
 };

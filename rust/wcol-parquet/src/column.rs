@@ -564,6 +564,10 @@ pub struct ChunkReader {
     /// Rows its outputs passed over that its pages have yet to: skipped in the page being read,
     /// and pages wholly within them are never decompressed.
     skip: u64,
+    /// Rows of pages taken unread, every one failing the column's predicates, that its outputs
+    /// have yet to drop ([`Self::fails_every_row`]). They come before any page's rows, so its
+    /// outputs pass over them before `skip` grows: while there are any, `skip` is 0.
+    failed: u64,
     dictionary: Option<Dictionary>,
     phase: Phase,
 }
@@ -618,6 +622,7 @@ impl ChunkReader {
             rows,
             paged: 0,
             skip: 0,
+            failed: 0,
             dictionary: None,
             phase: match rows {
                 0 => Phase::Done,
@@ -637,7 +642,7 @@ impl ChunkReader {
             Phase::Reading(page) => u64::from(page.reader.rows_left()),
             _ => 0,
         };
-        self.rows - self.paged + in_page - self.skip
+        self.rows - self.paged + in_page + self.failed - self.skip
     }
 
     /// Its dictionary's entries, which the ids of an output filled in ids mode index.
@@ -752,6 +757,15 @@ impl ChunkReader {
                 self.skip -= u64::from(data.rows);
                 return self.end_page(cx.arena);
             }
+            // So is a page whose every row fails: its rows past those passed over are dropped as
+            // they are filled.
+            Kind::Data(data) if self.fails_every_row(data, cx) => {
+                self.next += header.stored as u64;
+                self.paged += u64::from(data.rows);
+                self.failed += u64::from(data.rows) - self.skip;
+                self.skip = 0;
+                return self.end_page(cx.arena);
+            }
             // A DELTA_BYTE_ARRAY page keeps its previous value beside it.
             Kind::Data(data) => match data.encoding {
                 Encoding::DeltaByteArray => header.size.saturating_mul(2),
@@ -764,6 +778,20 @@ impl ChunkReader {
         header.start(cx.decompressor);
         self.phase = Phase::Body { header, fed: 0 };
         Ok(())
+    }
+
+    /// Whether every row of a data page of `data` fails the column's predicates: its ids would
+    /// be checked against its dictionary's acceptance, which accepts no entry, and a NULL fails
+    /// too.
+    fn fails_every_row(&self, data: page::Data, cx: &Context<'_>) -> bool {
+        let (physical, optional) = (self.column.physical, self.column.optional);
+        let kernel = crate::state::PageKernel::select(physical, data.encoding, optional, cx.plan);
+        match (kernel, self.dictionary) {
+            (crate::state::PageKernel::DictFilter { .. }, Some(d)) => {
+                !cx.dictionaries.accept(d).contains(&1)
+            }
+            _ => false,
+        }
     }
 
     /// Feed the page the stored bytes of it that `bytes` holds, the `fed` before them already
@@ -869,6 +897,14 @@ impl ChunkReader {
             if out.rows >= rows {
                 return Ok(Fill::Reached);
             }
+            if self.failed > 0 {
+                let n = (to - out.rows).min(usize::try_from(self.failed).unwrap_or(usize::MAX));
+                if let Some(selection) = cx.selection.as_deref_mut() {
+                    crate::predicate::and_dict_run(selection, out.rows, n as u32, false);
+                }
+                self.pass(out, n);
+                continue;
+            }
             match self.phase {
                 Phase::Reading(page) if self.skip > 0 => {
                     let started = crate::clock::tick();
@@ -902,10 +938,13 @@ impl ChunkReader {
         }
     }
 
-    /// Add `n` rows to `out` unread, for its pages to skip.
+    /// Add `n` rows to `out` unread: rows of pages that failed them, then rows for its pages to
+    /// skip.
     fn pass(&mut self, out: &mut Output, n: usize) {
         out.pass(n);
-        self.skip += n as u64;
+        let failed = self.failed.min(n as u64);
+        self.failed -= failed;
+        self.skip += n as u64 - failed;
     }
 
     /// Skip what it can of the rows passed over in the page being read.

@@ -1101,8 +1101,9 @@ fn fused_predicates_keep_the_rows_that_pass_all_of_them() {
 /// unread, and pages wholly within them are never decompressed, as are gaps between the runs
 /// of rows it keeps that hold `GAP_WORDS` words of dropped rows. A filter that keeps no row
 /// leaves the other columns untouched: the scan decodes and decompresses what a scan of the
-/// filtered column alone does. Row groups end with pages passed over in part, and the next
-/// ones' pages still fit.
+/// filtered column alone does, which, its dictionaries accepting no entry, reads none of its
+/// pages of ids. Row groups end with pages passed over in part, and the next ones' pages still
+/// fit.
 #[test]
 fn columns_after_the_filters_read_only_the_rows_they_keep() {
     let _watchdog = watchdog();
@@ -1236,11 +1237,17 @@ fn columns_after_the_filters_read_only_the_rows_they_keep() {
             let alone = fused(&mut rng, 1, &mut |_| {});
             let read = |c: Counters| (c.rows_decoded, c.decompressed_bytes);
             assert_eq!(read(counters), read(alone), "seed {seed}");
-            assert_eq!(counters.rows_decoded, rows as u64, "seed {seed}");
+            let (pages, ids) = page_sizes(&file, 0);
+            assert_eq!(
+                alone.decompressed_bytes,
+                (pages - ids) as u64,
+                "seed {seed}"
+            );
+            assert_eq!(alone.dict_id_rows + alone.rle_run_rows, 0, "seed {seed}");
             none += 1;
         }
-        // The filtered column reads every row; the others, the kept rows and at most the gaps
-        // between them too short to hold `GAP_WORDS` whole words of dropped rows.
+        // The filtered column reads at most every row; the others, the kept rows and at most
+        // the gaps between them too short to hold `GAP_WORDS` whole words of dropped rows.
         let kept_rows = keep.iter().filter(|&&k| k).count();
         let kept_at: Vec<usize> = (0..rows).filter(|&r| keep[r]).collect();
         let short_gaps: usize = kept_at
@@ -1261,6 +1268,20 @@ fn columns_after_the_filters_read_only_the_rows_they_keep() {
         none > 50 && decoded < every * 3 / 4,
         "{none}, {decoded} of {every}"
     );
+}
+
+/// Column `c`'s pages' decompressed bytes in `file`, and those of its pages of dictionary ids.
+fn page_sizes(file: &file::File, c: usize) -> (usize, usize) {
+    let chunks = file.row_groups.iter().map(|g| &g.chunks[c]);
+    let pages = chunks.flat_map(|k| k.encodings.iter().zip(&k.sizes));
+    let ids = |&(&(kind, encoding), _): &(&(i32, i32), &usize)| {
+        kind != support::DICTIONARY_PAGE && matches!(encoding, 2 | 8)
+    };
+    let bytes = |(_, &size): (&(i32, i32), &usize)| size;
+    (
+        pages.clone().map(bytes).sum(),
+        pages.filter(ids).map(bytes).sum(),
+    )
 }
 
 /// A scan told which rows to keep drops the rest before any column reads them: each kept row

@@ -18,7 +18,7 @@ import { createReducerIngressSession, type ReducerIngressSession } from "../src/
 import { loadCoordinatorWasm, loadNodeWasm } from "../src/runtime/host/wasm-node.ts";
 import type { ExecutionPlan } from "../src/runtime/coordinator/execution-graph.ts";
 import { claimingReadAt, localWork } from "../src/runtime/coordinator/unit-claims.ts";
-import type { HashScanDestination, RunnableTask } from "../src/runtime/coordinator/run-hash-job.ts";
+import type { ScanDestination, RunnableTask } from "../src/runtime/coordinator/run-graph.ts";
 import { fileRangeReader } from "./helpers/streams.ts";
 
 type HostWaitNotice = {
@@ -107,7 +107,7 @@ describe("reducer progresses with unattached scan ports", { concurrency: 1 }, ()
       const task = taskOf(id);
       return { taskId: id, slot: task.slot, program: task.program };
     };
-    const destinations: HashScanDestination[] = reducers.map((reducer) => ({
+    const destinations: ScanDestination[] = reducers.map((reducer) => ({
       partition: reducer.partition,
       slot: taskOf(reducer.id).slot,
       taskId: reducer.id,

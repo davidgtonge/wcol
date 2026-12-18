@@ -1,86 +1,40 @@
 /**
- * A hash reducer's Parquet export, wherever the reducer runs: in this object's Wasm
- * (`reducer.ts`) or in a container (`reducer-container.ts`), whose output is the reducer's.
+ * A reducer's Parquet output, wherever the reducer runs: in this object's Wasm (`reducer.ts`)
+ * or in a container (`reducer-container.ts`), whose output this object uploads (the container
+ * has no R2 binding). Its objects go to R2 as the plan lays them out, through the shard export
+ * after the reducer when the plan has one (`exportTaskOutput`, as every host exports).
  */
-import { runStreamPool } from "../../../src/runtime/host/run-stream-pool.ts";
-import { createPoolInputLatch } from "../../../src/runtime/host/pool-streams.ts";
-import { finishParquetShard, ParquetUploadSink, type ParquetShardPart } from "../../../src/runtime/host/parquet-upload-sink.ts";
+import type { SinkObject } from "../../../src/runtime/coordinator/run-graph.ts";
+import { exportSink } from "../../../src/runtime/host/hive-upload-sink.ts";
+import { exportTaskOutput } from "../../../src/runtime/host/task-export.ts";
 import type { WcolStreamWasm } from "../../../src/runtime/host/wasm-stream.ts";
 import { r2BindingSession } from "../r2.ts";
 import { eventLoopYield, outputBucketFor } from "./program.ts";
-import type { GraphTaskEnv, PrepareReducerParams } from "./types.ts";
+import type { GraphTaskEnv, PreparedOutput } from "./types.ts";
 
-/** What an exporting reducer writes: its program's rows through `program`, to `objectKey`. */
-export type ReducerExport = {
-  readonly taskId: number;
-  readonly objectKey: string;
-  /** A range worker's own program writes Parquet; a hash shard's rows go through this one. */
-  readonly program: Uint8Array;
-  readonly rangeWorker: boolean;
-};
+/** What a reducer may have written that its shard export has yet to read. */
+const SHARD_EXPORT_PIPE_BYTES = 1024 * 1024;
 
-/** The export a reducer was prepared with, if any. */
-export function reducerExport(params: PrepareReducerParams): ReducerExport | undefined {
-  const { exportProgram, exportObjectKey } = params;
-  if (!exportProgram || !exportObjectKey) return undefined;
-  return { taskId: params.taskId, objectKey: exportObjectKey, program: exportProgram, rangeWorker: exportProgram === params.program };
-}
-
-/** A port the reducer writes its output to. */
-type WritePort = (port: number, chunk: Uint8Array) => Promise<void>;
-
-/**
- * Run the reducer (`run`) into its export and upload the Parquet part, returning its receipt.
- * A range worker writes Parquet itself, straight to the upload; a hash shard's rows go
- * through the export program, run on `wasm`. A failure on either side ends the other, and
- * aborts the upload, before it is thrown.
- */
+/** Run the reducer (`run`) into its Parquet output; resolves with the objects it uploaded. */
 export async function exportReducerOutput(
   env: GraphTaskEnv,
   wasm: () => Promise<WcolStreamWasm>,
-  target: ReducerExport,
-  run: (write: WritePort) => Promise<unknown>,
-): Promise<ParquetShardPart> {
-  const sink = new ParquetUploadSink(r2BindingSession(outputBucketFor(env, ""), target.objectKey), target.objectKey);
-  try {
-    if (target.rangeWorker) await run(sink.writePort);
-    else await throughExportProgram(await wasm(), target.program, sink.writePort, run);
-    return await finishParquetShard(sink, target.objectKey, target.taskId);
-  } catch (error) {
-    await sink.abort(error).catch(() => undefined);
-    throw error;
-  }
-}
-
-/** Run the reducer with its output piped into a pool of `program` that writes to `write`. */
-async function throughExportProgram(
-  wasm: WcolStreamWasm,
-  program: Uint8Array,
-  write: WritePort,
-  run: (write: WritePort) => Promise<unknown>,
-): Promise<void> {
-  const latch = createPoolInputLatch();
-  const rows = new TransformStream<Uint8Array, Uint8Array>();
-  latch.attachInput(0, rows.readable);
-  const writer = rows.writable.getWriter();
-  const exported = runStreamPool({
-    wasm,
-    plan: program,
-    layout: { inputs: 1, outputs: 1 },
-    inputLatch: latch,
-    host: { writePort: write, yield: eventLoopYield },
-  });
-  // A failed export fails the reducer's next write rather than leaving it waiting.
-  exported.catch((error: unknown) => writer.abort(error)).catch(() => undefined);
-  try {
-    await run((_port, chunk) => writer.write(chunk));
-    await writer.close();
-    latch.sealInput(0);
-  } catch (error) {
-    await writer.abort(error).catch(() => undefined);
-    latch.abort(error);
-    await exported.catch(() => undefined);
-    throw error;
-  }
-  await exported;
+  taskId: number,
+  output: Extract<PreparedOutput, { kind: "parquet" }>,
+  run: (write: (port: number, chunk: Uint8Array) => Promise<void>) => Promise<unknown>,
+): Promise<SinkObject[]> {
+  const bucket = outputBucketFor(env, output.outputBucket);
+  const sink = exportSink(output.layout, (key) => r2BindingSession(bucket, key), output.objectKey);
+  const through = output.exportProgram && {
+    wasm: await wasm(),
+    program: output.exportProgram,
+    pipe: { maxBufferedBytes: SHARD_EXPORT_PIPE_BYTES, owner: `task-${taskId}-export` },
+    yieldNow: eventLoopYield,
+  };
+  // The Hive sink's methods are on its prototype: called through it, not taken off it.
+  return exportTaskOutput(
+    { writePort: (port, chunk) => sink.writePort(port, chunk), finish: () => sink.finish(), abort: (error) => sink.abort(error) },
+    through,
+    run,
+  );
 }

@@ -1,23 +1,31 @@
-import { resultJson } from "../../../src/runtime/coordinator/plan-dispatch.ts";
 import type { GraphPlan } from "../../../src/runtime/coordinator/job-replay.ts";
-import { type ObjectPart, runHashJob } from "../../../src/runtime/coordinator/run-hash-job.ts";
+import { runJob } from "../../../src/runtime/coordinator/job-flow.ts";
+import {
+  bySlot,
+  runGraph,
+  type GraphRemote,
+  type GraphResult,
+  type ObjectPart,
+  type RunnableTask,
+} from "../../../src/runtime/coordinator/run-graph.ts";
 import { createStageTimeline, type StageSpan } from "../../../src/runtime/coordinator/stage-timeline.ts";
 import { r2Bucket } from "../node/node.ts";
-import { attemptKey, forgetWork, registerWork } from "../../../src/runtime/coordinator/unit-claims.ts";
+import { attemptKey, forgetWork, nextUnit, registerWork } from "../../../src/runtime/coordinator/unit-claims.ts";
 import { coloOnce } from "../colo.ts";
-import { outputBucket, type Prepared, readSources } from "./plan.ts";
+import { outputBucket, planReadBack, type Prepared, readSources } from "./plan.ts";
+import { exportSink } from "../../../src/runtime/host/hive-upload-sink.ts";
+import { createInProcessRemote, type TaskSink } from "../../../src/runtime/host/in-process.ts";
+import type { WcolStreamWasm } from "../../../src/runtime/host/wasm-stream.ts";
 import { attemptObjectKeyJobs } from "../../../src/runtime/host/parquet-attempt-key.ts";
-import { uploadParquetBuffer } from "../../../src/runtime/host/parquet-upload-sink.ts";
 import { r2BindingSession } from "../r2.ts";
 import { type GraphJobContext, type GraphJobRecord, type LiveAttempt } from "./record.ts";
 import { liveGraph } from "./live.ts";
 import { isHashReducer } from "../../../src/runtime/coordinator/execution-graph.ts";
 import { type AttemptReport, writeAttemptTiming } from "./attempt-timing.ts";
-import { planReadBack, runGatherPrepared, runParquetGatherPrepared } from "./gather.ts";
 import { runKMeansModel } from "./kmeans.ts";
-import { abortAttempt, createHashRemote } from "./hash-remote.ts";
+import { abortAttempt, createNodeRemote } from "./node-remote.ts";
 import { beatingYield, recordStall } from "./renewal.ts";
-import { rememberGraphSlots, rememberSlots } from "./slots.ts";
+import { rememberSlots } from "./slots.ts";
 
 /** What one execution of a prepared graph produced, for `finishPrepared` to commit. */
 export type GraphRun = {
@@ -92,6 +100,43 @@ export async function runPrepared(
   }
 }
 
+/**
+ * The tasks a graph puts on the coordinator's own slot, run here on this object's Wasm: a
+ * colocated scan and its root, a finalizer, a late read's lone root. They read the job's
+ * sources, spill as a node's tasks do (`node/program.ts`), write a Parquet graph's output to
+ * R2, and beat for the attempt at each yield, as a node's tasks beat on this coordinator.
+ */
+function coordinatorRemote(
+  ctx: GraphJobContext,
+  job: GraphJobRecord,
+  prepared: Prepared,
+  graph: GraphPlan,
+  attempt: number,
+  wasm: WcolStreamWasm,
+): GraphRemote {
+  const bucketName = prepared.descriptor.bucket;
+  const bucket = bucketName ? r2Bucket(ctx.env, bucketName) : outputBucket(ctx.env);
+  const layout = graph.output?.layout ?? "single_file";
+  const work = attemptKey(job.jobId, attempt);
+  const spillBucket = ctx.env.OUTPUT;
+  const parquetSink = (task: RunnableTask): TaskSink => {
+    const sink = exportSink(layout, (key) => r2BindingSession(bucket, key), attemptObjectKeyJobs(job.jobId, task.taskId, attempt));
+    return {
+      writePort: sink.writePort,
+      finish: async () => ({ kind: "objects", objects: await sink.finish() }),
+      abort: (error) => sink.abort(error),
+    };
+  };
+  return createInProcessRemote({
+    instance: async () => wasm,
+    readAt: readSources(ctx.env, prepared.descriptor.sources),
+    nextUnit: (taskId) => nextUnit(ctx.work, work, taskId),
+    openSink: graph.rootOutput === "parquet" ? parquetSink : undefined,
+    spill: spillBucket ? (task) => ({ bucket: spillBucket, keyPrefix: `_jobs/${job.jobId}/a${attempt}/t${task.taskId}/` }) : undefined,
+    yieldToEventLoop: beatingYield(ctx.liveness, job.jobId, attempt),
+  });
+}
+
 async function runAttempt(
   ctx: GraphJobContext,
   job: GraphJobRecord,
@@ -102,122 +147,47 @@ async function runAttempt(
   report: AttemptReport,
 ): Promise<GraphRun> {
   const wasm = await ctx.wasm.load();
-  if (prepared.plan.kind === "model") {
-    if (!prepared.graph || prepared.plan.graph.kind !== "graph") throw new Error("CREATE MODEL requires a row execution graph");
+  const plan = prepared.plan;
+  if (plan.kind === "model") {
+    if (!prepared.graph || plan.graph.kind !== "graph") throw new Error("CREATE MODEL requires a row execution graph");
     const run = () => runKMeansModel(ctx, job, prepared, attempt, report, wasm);
     return await report.timeline.span("iterativeModel", {}, run);
   }
-  if (!prepared.graph) {
-    if (prepared.plan.kind !== "json" || prepared.plan.graph.kind !== "footer") {
-      throw new Error("job has no graph");
-    }
-    const text = resultJson(wasm, prepared.plan.graph, prepared.plan.graph.rows, prepared.plan.rowCap);
-    assertJsonSize(text, prepared.descriptor.byteCap);
-    return { jsonText: text, outputs: [] };
-  }
-  const bucketName = prepared.descriptor.bucket;
   const limits = {
     openingConcurrency: ctx.settings.dispatchConcurrency,
     maxActiveIngress:
       job.maxActiveIngress != null && job.maxActiveIngress >= 1 ? Math.floor(job.maxActiveIngress) : ctx.settings.maxActiveIngress,
     maxActiveScans: ctx.settings.maxActiveScans,
   };
-  if (!prepared.graph.edges.some((edge) => edge.partition !== undefined)) {
-    // Non-hash plans only: each task output is held in memory until the root runs.
-    // Hash-partitioned jobs must use runHashJob (streaming scan → reducer → finalizer).
-    const gather = (graph: GraphPlan, failing: number | undefined) =>
-      runGatherPrepared(ctx, job, prepared, graph, wasm, attempt, failing, report.timeline, limits.maxActiveScans, report.facts);
-    /** A late job's read-back graph, planned once its pick graph has printed the rows. */
-    const readBack = async (pick: GraphPlan) => {
-      const graph = await planReadBack(ctx, prepared, wasm, await gather(pick, failTaskId));
-      // The read-back's scans balance their units too. The pick graph has finished, so its
-      // queues give way to these under the same attempt.
-      registerWork(ctx.work, attemptKey(job.jobId, attempt), graph.tasks);
-      return graph;
-    };
-    if (prepared.plan.kind === "parquet") {
-      const [graph, failing] = prepared.plan.late ? [await readBack(prepared.graph), undefined] : [prepared.graph, failTaskId];
-      const outputs = await runParquetGatherPrepared(ctx, job, prepared, graph, wasm, attempt, failing, limits.maxActiveScans, report.facts);
-      await rememberGraphSlots(ctx, job.jobId, prepared.graph);
-      return { outputs };
-    }
-    if (prepared.plan.kind !== "json") throw new Error("non-hash parquet output is not published by this host");
-    if (prepared.plan.late) {
-      const graph = await readBack(prepared.graph);
-      await rememberGraphSlots(ctx, job.jobId, prepared.graph);
-      const text = resultJson(wasm, graph, await gather(graph, undefined), prepared.plan.rowCap);
-      assertJsonSize(text, prepared.descriptor.byteCap);
-      return { jsonText: text, outputs: [] };
-    }
-    const bytes = await gather(prepared.graph, failTaskId);
-    await rememberGraphSlots(ctx, job.jobId, prepared.graph);
-    if (bytes.byteLength > prepared.descriptor.byteCap) {
-      throw new Error(`json result exceeds ${prepared.descriptor.byteCap} bytes`);
-    }
-    const text = resultJson(wasm, prepared.plan.graph, bytes, prepared.plan.rowCap);
-    assertJsonSize(text, prepared.descriptor.byteCap);
-    return { jsonText: text, outputs: [] };
-  }
-  const result = await runHashJob({
-    timeline: report.timeline,
-    wasm: { node: wasm, coordinator: wasm },
-    plan: prepared.graph,
-    readSources: readSources(ctx.env, prepared.descriptor.sources),
-    openingConcurrency: limits.openingConcurrency,
-    maxActiveIngress: limits.maxActiveIngress,
-    maxActiveScans: limits.maxActiveScans,
-    stalled,
-    onStall: (reason) => recordStall(ctx, job.jobId, attempt, reason),
-    yieldToEventLoop: beatingYield(ctx.liveness, job.jobId, attempt),
-    simulateFinalizerError: undefined,
-    uploadParquetRoot:
-      prepared.plan.kind === "parquet"
-        ? async (bytes, rootTaskId) => {
-            const key = attemptObjectKeyJobs(job.jobId, rootTaskId, attempt);
-            const bucket = bucketName ? r2Bucket(ctx.env, bucketName) : outputBucket(ctx.env);
-            const written = await uploadParquetBuffer(r2BindingSession(bucket, key), key, bytes);
-            return {
-              objectKey: key,
-              partitionValues: [],
-              bytes: written,
-              parts: 1,
-              taskId: rootTaskId,
-            };
-          }
-        : undefined,
-    hashRemote: createHashRemote({ ctx, job, prepared, attempt, failTaskId, stalled, report }),
-    // As a node's tasks spill (`node/program.ts`): only with an output bucket bound.
-    finalizerSpill: ctx.env.OUTPUT
-      ? { bucket: ctx.env.OUTPUT, keyPrefix: `_jobs/${job.jobId}/a${attempt}/t${prepared.graph.rootTaskId}/` }
-      : undefined,
-  });
-  await rememberSlots(ctx, job.jobId, result.invokedSlots);
-  report.schedule = result.timing;
-  // Logs only: how close each job comes to the finalizer's input budget.
-  console.log(JSON.stringify({
-    event: "finalizer_input",
-    jobId: job.jobId,
-    bytes: result.timing.finalizerInputBytes,
-  }));
-  const bucket = bucketName ? r2Bucket(ctx.env, bucketName) : outputBucket(ctx.env);
-  for (const part of result.outputs) {
-    if (part.localBytes) await bucket.put(part.objectKey, part.localBytes);
-  }
-  if (prepared.plan.kind === "json") {
-    const rows = result.rows;
-    if (!rows) throw new Error("graph root produced no rows");
-    if (rows.byteLength > prepared.descriptor.byteCap) {
-      throw new Error(`json result exceeds ${prepared.descriptor.byteCap} bytes`);
-    }
-    const text = resultJson(wasm, prepared.plan.graph, rows, prepared.plan.rowCap);
-    assertJsonSize(text, prepared.descriptor.byteCap);
-    return { jsonText: text, outputs: [] };
-  }
-  return { outputs: result.outputs };
-}
-
-function assertJsonSize(text: string, max: number): void {
-  if (new TextEncoder().encode(text).byteLength > max) {
-    throw new Error(`json result exceeds ${max} bytes`);
-  }
+  const invoked: number[] = [];
+  let graphsRun = 0;
+  const run = async (graph: GraphPlan): Promise<GraphResult> => {
+    // A late job's read-back runs under the same attempt once its pick graph has finished:
+    // its scans' units take over the attempt's queues, and a test failure is the first graph's.
+    if (graphsRun > 0) registerWork(ctx.work, attemptKey(job.jobId, attempt), graph.tasks);
+    const failing = graphsRun === 0 ? failTaskId : undefined;
+    graphsRun += 1;
+    const nodes = createNodeRemote({ ctx, job, prepared, graph, attempt, failTaskId: failing, stalled, report });
+    const result = await runGraph({
+      plan: graph,
+      remote: bySlot(coordinatorRemote(ctx, job, prepared, graph, attempt, wasm), nodes),
+      ...limits,
+      stalled,
+      onStall: (reason) => recordStall(ctx, job.jobId, attempt, reason),
+      timeline: report.timeline,
+    });
+    invoked.push(...result.invokedSlots);
+    report.schedule = result.timing;
+    // Logs only: how close each job comes to the finalizer's input budget.
+    console.log(JSON.stringify({ event: "finalizer_input", jobId: job.jobId, bytes: result.timing.finalizerInputBytes }));
+    return result;
+  };
+  const answer = await runJob(
+    wasm,
+    plan,
+    { run, planReadBack: (picked) => planReadBack(ctx, prepared, picked) },
+    prepared.descriptor.byteCap,
+  );
+  await rememberSlots(ctx, job.jobId, invoked);
+  return answer.kind === "json" ? { jsonText: answer.text, outputs: [] } : { outputs: answer.outputs };
 }

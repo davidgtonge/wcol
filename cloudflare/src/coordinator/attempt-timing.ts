@@ -1,6 +1,6 @@
 /** The attempt report and its `timing.json`: stage spans, reducer records and usage. */
 import type { GraphPlan } from "../../../src/runtime/coordinator/job-replay.ts";
-import { type HashJobTiming } from "../../../src/runtime/coordinator/run-hash-job.ts";
+import { type GraphTiming } from "../../../src/runtime/coordinator/run-graph.ts";
 import {
   summarizeStages,
   type StageSpan,
@@ -17,7 +17,7 @@ import type { TaskFacts } from "./live.ts";
 /** What one attempt reports besides its outputs; persisted even when the attempt fails. */
 export type AttemptReport = {
   readonly timeline: StageTimeline;
-  schedule?: HashJobTiming;
+  schedule?: GraphTiming;
   /**
    * What tasks reported: each scan's reads, location and partition bytes from its receipt
    * (scans write no timing record), each reducer's placement. The live view reads it too.

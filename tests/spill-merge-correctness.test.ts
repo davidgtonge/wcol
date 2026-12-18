@@ -8,7 +8,7 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { DuckDBInstance } from "@duckdb/node-api";
 import { planJob, readParquetFooter, resultJson } from "../src/runtime/coordinator/plan-dispatch.ts";
-import { runLocalHashGraph } from "./helpers/run-local-hash-graph.ts";
+import { runLocalGraph } from "./helpers/in-process.ts";
 import { loadCoordinatorWasm, loadNodeWasm } from "../src/runtime/host/wasm-node.ts";
 import { createMemoryR2SpillBucket } from "./helpers/memory-r2-spill-bucket.ts";
 
@@ -84,18 +84,11 @@ describe("spill merge correctness", { concurrency: 1 }, () => {
     if (withSpill.kind !== "json" || withSpill.graph.kind !== "graph") throw new Error("bad plan");
 
     const spillR2 = createMemoryR2SpillBucket();
-    const ref = await runLocalHashGraph(
-      { node, coordinator },
-      noSpill.graph,
-      readAt,
-      { reducerEgressPipeBytes: 1024 * 1024 },
-    );
-    const spilled = await runLocalHashGraph(
-      { node, coordinator },
-      withSpill.graph,
-      readAt,
-      { reducerEgressPipeBytes: 1024 * 1024, spillR2Bucket: spillR2 },
-    );
+    const ref = await runLocalGraph(noSpill.graph, readAt, { taskPipeBytes: 1024 * 1024 });
+    const spilled = await runLocalGraph(withSpill.graph, readAt, {
+      taskPipeBytes: 1024 * 1024,
+      spill: () => ({ bucket: spillR2 }),
+    });
 
     assert.ok(spillR2.puts >= 2, `expected multiple spill runs, puts=${spillR2.puts}`);
     assert.ok(spillR2.gets > 0, `expected spill run reads, gets=${spillR2.gets}`);

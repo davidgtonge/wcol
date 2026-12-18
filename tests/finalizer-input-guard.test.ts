@@ -1,9 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { runGatherPrepared } from "../cloudflare/src/coordinator/gather.ts";
-import { jobSettings } from "../cloudflare/src/coordinator/settings.ts";
 import type { GraphPlan } from "../src/runtime/coordinator/job-replay.ts";
-import { createStageTimeline } from "../src/runtime/coordinator/stage-timeline.ts";
+import { runGraph, type GraphRemote } from "../src/runtime/coordinator/run-graph.ts";
 import {
   FINALIZER_INPUT_BYTES_PER_REDUCER,
   finalizerInputBudget,
@@ -73,22 +71,10 @@ test("the budget grows with the reducers, from the 8 MiB it was for any number",
   assert.equal(finalizerInputBudget(128), 128 * mib);
 });
 
-test("a gather root's inputs share the budget, checked before the root runs", async () => {
+test("a gather root's inputs share the budget, checked before the root answers", async () => {
   const MiB = 1 << 20;
   const ran: number[] = [];
-  const node = {
-    async runGatherTask(params: { taskId: number }) {
-      ran.push(params.taskId);
-      const bytes = new Uint8Array(params.taskId === 2 ? 1 : 5 * MiB);
-      return { bytes, colo: "test", sourceReads: 0, sourceReadBytes: 0 };
-    },
-  };
-  const ctx = {
-    env: { WCOL_NODE: { idFromName: (name: string) => name, get: () => node } },
-    work: new Map(),
-    settings: jobSettings({}),
-  } as unknown as Parameters<typeof runGatherPrepared>[0];
-  const prepared = { sources: [], descriptor: { sources: [] } } as unknown as Parameters<typeof runGatherPrepared>[2];
+  let sealed = false;
   const task = (id: number) => ({ id, slot: id, program: new Uint8Array(), requestCount: 0, fetchedBytes: 0 });
   const plan: GraphPlan = {
     kind: "graph",
@@ -102,13 +88,30 @@ test("a gather root's inputs share the budget, checked before the root runs", as
     finalizer: { kind: "none" },
     resultColumns: new Uint8Array(),
   };
-  const job = { jobId: "job" } as Parameters<typeof runGatherPrepared>[1];
-  const wasm = {} as Parameters<typeof runGatherPrepared>[4];
-  const gathered = runGatherPrepared(ctx, job, prepared, plan, wasm, 1, undefined, createStageTimeline(), 2, new Map());
-  await assert.rejects(gathered, (error: unknown) => {
+  // Each scan sends its 5 MiB to the root directly, as node scans do; the runner learns what it
+  // sent from the scan's receipt.
+  const remote: GraphRemote = {
+    prepareTask: async () => ({
+      accept: async () => undefined,
+      completeInput: async () => undefined,
+      seal: async () => {
+        sealed = true;
+        return { kind: "bytes", bytes: new Uint8Array(1) };
+      },
+      abort: async () => undefined,
+      failure: new Promise<unknown>(() => undefined),
+      invokedSlots: [2],
+    }),
+    runScan: async (scan) => {
+      ran.push(scan.taskId);
+      return { kind: "edges", openedPartitions: [0], sentBytes: 5 * MiB, invokedSlots: [scan.slot] };
+    },
+  };
+  await assert.rejects(runGraph({ plan, remote, maxActiveScans: 2 }), (error: unknown) => {
     assert.ok(isFatalTaskError(error), "a too-large result must not be retried");
     assert.match(String(error), /too large for a JSON response/);
     return true;
   });
-  assert.deepEqual(ran.sort(), [0, 1], "the root never runs");
+  assert.deepEqual(ran.sort(), [0, 1]);
+  assert.equal(sealed, false, "the root never answers");
 });

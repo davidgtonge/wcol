@@ -10,7 +10,7 @@ import { strict as assert } from "node:assert";
 import { describe, it, type TestContext } from "node:test";
 import { DuckDBInstance } from "@duckdb/node-api";
 import { planJob, readParquetFooter, resultJson } from "../src/runtime/coordinator/plan-dispatch.ts";
-import { runLocalHashGraph } from "./helpers/run-local-hash-graph.ts";
+import { runLocalGraph } from "./helpers/in-process.ts";
 import { loadCoordinatorWasm, loadNodeWasm } from "../src/runtime/host/wasm-node.ts";
 
 const ROWS_PER_GROUP = 200_000;
@@ -60,8 +60,9 @@ async function scanOnce(t: TestContext, rowGroups: number): Promise<ScanRun> {
       throw new Error("hash query did not plan a graph");
     }
     const scan = { outputBytes: 0, peakWasmBytes: 0 };
-    const { bytes } = await runLocalHashGraph({ node, coordinator }, planned.graph, readFileAt, {
-      onScanProgress: (info) => {
+    const { bytes } = await runLocalGraph(planned.graph, readFileAt, {
+      onProgress: (info) => {
+        if (info.scanIndex === undefined) return;
         scan.outputBytes += info.outputBytes;
         scan.peakWasmBytes = Math.max(scan.peakWasmBytes, info.wasmMemoryBytes);
       },

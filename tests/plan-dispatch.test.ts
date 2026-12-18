@@ -3,10 +3,12 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { strict as assert } from "node:assert";
 import { describe, it } from "node:test";
-import type { ExecutionPlan } from "../src/runtime/coordinator/execution-graph.ts";
-import { planJob, readParquetFooter, resultJson } from "../src/runtime/coordinator/plan-dispatch.ts";
+import { edgesInto, type ExecutionPlan } from "../src/runtime/coordinator/execution-graph.ts";
+import { planJob, readParquetFooter, resultJson, type ReadAt } from "../src/runtime/coordinator/plan-dispatch.ts";
+import { claimingReadAt } from "../src/runtime/coordinator/unit-claims.ts";
+import { runStreamPool } from "../src/runtime/host/run-stream-pool.ts";
 import type { WcolStreamWasm } from "../src/runtime/host/wasm-stream.ts";
-import { runNodeProgram, runPlannedQuery } from "./helpers/run-local-graph.ts";
+import { runLocalGraph } from "./helpers/in-process.ts";
 import { loadCoordinatorWasm, loadNodeWasm } from "../src/runtime/host/wasm-node.ts";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -43,6 +45,21 @@ function fileReader(file: string) {
     },
     close: () => fs.closeSync(fd),
   };
+}
+
+/** One scan program on its own, its output dropped: with no other scan to steal from, it runs exactly its own units. */
+async function runScanAlone(wasm: WcolStreamWasm, program: Uint8Array, readAt: ReadAt, ownUnits: readonly number[] = []): Promise<void> {
+  const units = [...ownUnits];
+  await runStreamPool({
+    wasm,
+    plan: program,
+    layout: { inputs: 0, outputs: 1 },
+    host: {
+      readAt: claimingReadAt((_source, offset, length) => readAt(offset, length), () => units.shift() ?? null),
+      writePort: async () => {},
+      yield: () => new Promise((resolve) => setTimeout(resolve, 0)),
+    },
+  });
 }
 
 /** A JSON job's graph over the hits subset, planned for at most `maxNodes` scan slots. */
@@ -89,7 +106,7 @@ describe("queries run from the physical plan", { skip: !fs.existsSync(hits) && "
       // Scans deal their units by cost at plan time, so one scan's reads need not match the
       // figures planned for it; all of them together read every planned byte once.
       reader.reset();
-      for (const task of workers) await runNodeProgram(node, task.program, reader.read, task.work?.ownUnits);
+      for (const task of workers) await runScanAlone(node, task.program, reader.read, task.work?.ownUnits);
       const sum = (pick: (task: (typeof workers)[number]) => number) => workers.reduce((total, task) => total + pick(task), 0);
       assert.deepEqual(reader.stats(), { calls: sum((task) => task.requestCount), bytes: sum((task) => task.fetchedBytes) });
       const count = planHits(coordinator, QUERIES[0]!, { size: reader.size, footer }, 2);
@@ -100,12 +117,12 @@ describe("queries run from the physical plan", { skip: !fs.existsSync(hits) && "
   });
 
   it("matches across 1, 2 and 4 nodes", async () => {
-    const wasm = { node: await loadNodeWasm(), coordinator: await loadCoordinatorWasm() };
+    const coordinator = await loadCoordinatorWasm();
     const reader = fileReader(hits);
     try {
       const footer = await readParquetFooter(reader.read, reader.size);
       for (const sql of QUERIES) {
-        const planned = planHits(wasm.coordinator, sql, { size: reader.size, footer }, 2);
+        const planned = planHits(coordinator, sql, { size: reader.size, footer }, 2);
         if (planned.kind === "graph") {
           for (const task of planned.tasks) assertNoSqlInProgram(task.program);
         }
@@ -113,13 +130,14 @@ describe("queries run from the physical plan", { skip: !fs.existsSync(hits) && "
         for (const nodeCount of [1, 2, 4]) {
           reader.reset();
           // Each node count places its root apart, so each result is read with its own plan.
-          const plan = planHits(wasm.coordinator, sql, { size: reader.size, footer }, nodeCount);
-          const result = await runPlannedQuery(wasm, plan, reader.read);
-          const json = resultJson(wasm.coordinator, plan, result.rows);
+          const plan = planHits(coordinator, sql, { size: reader.size, footer }, nodeCount);
+          const rows = plan.kind === "footer" ? plan.rows : (await runLocalGraph(plan, reader.read)).bytes;
+          const json = resultJson(coordinator, plan, rows);
           if (!expected) expected = json;
           assert.equal(json, expected, `${sql} on ${nodeCount} nodes`);
-          assert.equal(reader.stats().calls, result.plannedRequests, `${sql}: reads made`);
-          assert.equal(reader.stats().bytes, result.plannedBytes, `${sql}: bytes read`);
+          const scans = plan.kind === "graph" ? plan.tasks.filter((task) => edgesInto(task.id, plan.edges).length === 0) : [];
+          assert.equal(reader.stats().calls, scans.reduce((n, task) => n + task.requestCount, 0), `${sql}: reads made`);
+          assert.equal(reader.stats().bytes, scans.reduce((n, task) => n + task.fetchedBytes, 0), `${sql}: bytes read`);
         }
       }
     } finally {

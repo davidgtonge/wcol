@@ -8,7 +8,7 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { DuckDBInstance } from "@duckdb/node-api";
 import { planJob, readParquetFooter, resultJson } from "../src/runtime/coordinator/plan-dispatch.ts";
-import { runLocalHashGraph } from "./helpers/run-local-hash-graph.ts";
+import { runLocalGraph } from "./helpers/in-process.ts";
 import { loadCoordinatorWasm, loadNodeWasm } from "../src/runtime/host/wasm-node.ts";
 import { createMemoryR2SpillBucket } from "./helpers/memory-r2-spill-bucket.ts";
 import { createStreamPool } from "../src/runtime/host/stream-pool.ts";
@@ -112,11 +112,11 @@ describe("stream pool local stress", { concurrency: 1 }, () => {
     // The most runs any reducer committed.
     let runs = 0;
     const heapBefore = heapMb();
-    const { bytes: rows } = await runLocalHashGraph({ node, coordinator }, planned.graph, readAt, {
-      spillR2Bucket: spillR2,
-      reducerEgressPipeBytes: 1024 * 1024,
-      onReducerProgress: (info) => {
-        runs = Math.max(runs, info.spillRuns ?? 0);
+    const { bytes: rows } = await runLocalGraph(planned.graph, readAt, {
+      spill: () => ({ bucket: spillR2 }),
+      taskPipeBytes: 1024 * 1024,
+      onProgress: (info) => {
+        runs = Math.max(runs, info.spillRuns);
       },
     });
     const parsed = JSON.parse(resultJson(coordinator, planned.graph, rows, planned.rowCap)) as {

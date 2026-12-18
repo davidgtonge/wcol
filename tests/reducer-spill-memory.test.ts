@@ -10,7 +10,8 @@ import { strict as assert } from "node:assert";
 import { describe, it } from "node:test";
 import { DuckDBInstance } from "@duckdb/node-api";
 import { planJob, readParquetFooter, resultJson } from "../src/runtime/coordinator/plan-dispatch.ts";
-import { runLocalHashGraph } from "./helpers/run-local-hash-graph.ts";
+import { runLocalGraph } from "./helpers/in-process.ts";
+import { isHashReducer } from "../src/runtime/coordinator/execution-graph.ts";
 import { loadCoordinatorWasm, loadNodeWasm } from "../src/runtime/host/wasm-node.ts";
 import { fileRangeReader } from "./helpers/streams.ts";
 
@@ -62,11 +63,13 @@ describe("reducer spill memory", { concurrency: 1 }, () => {
     }
     // Each reducer's Wasm memory once each of its runs commits.
     const memory = new Map<number, number[]>();
-    const { bytes: rows } = await runLocalHashGraph({ node, coordinator }, planned.graph, readFileAt, {
-      onReducerProgress: ({ taskId, spillRuns, wasmMemoryBytes }) => {
+    const reducers = new Set(planned.graph.tasks.filter((task) => isHashReducer(task.program)).map((task) => task.id));
+    const { bytes: rows } = await runLocalGraph(planned.graph, readFileAt, {
+      onProgress: ({ taskId, spillRuns, wasmMemoryBytes }) => {
+        if (!reducers.has(taskId)) return;
         const runs = memory.get(taskId) ?? [];
         memory.set(taskId, runs);
-        if (spillRuns !== undefined && spillRuns > 0) runs[spillRuns - 1] = Math.max(runs[spillRuns - 1] ?? 0, wasmMemoryBytes);
+        if (spillRuns > 0) runs[spillRuns - 1] = Math.max(runs[spillRuns - 1] ?? 0, wasmMemoryBytes);
       },
     });
     const parsed = JSON.parse(resultJson(coordinator, planned.graph, rows, planned.rowCap)) as { rows?: unknown[][] };

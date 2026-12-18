@@ -1,15 +1,15 @@
 /**
- * Every ClickBench query of the ladder on hits_subset_500k, through the ABI v1 host, checked
- * against DuckDB by the ladder's own oracle (`scripts/clickbench-oracle.ts`).
+ * Every ClickBench query of the ladder on hits_subset_500k, through the shared job flow and the
+ * in-process host, checked against DuckDB by the ladder's own oracle (`scripts/clickbench-oracle.ts`).
  */
 import fs from "node:fs";
 import path from "node:path";
 import { strict as assert } from "node:assert";
 import { describe, it } from "node:test";
-import { planJob, planLateRead, readParquetFooter, resultJson } from "../src/runtime/coordinator/plan-dispatch.ts";
-import { runGatherGraph } from "./helpers/run-local-graph.ts";
-import { runLocalHashGraph } from "./helpers/run-local-hash-graph.ts";
-import { loadCoordinatorWasm, loadNodeWasm } from "../src/runtime/host/wasm-node.ts";
+import { planJob, planLateRead, readParquetFooter } from "../src/runtime/coordinator/plan-dispatch.ts";
+import { runJob } from "../src/runtime/coordinator/job-flow.ts";
+import { runLocalGraph } from "./helpers/in-process.ts";
+import { loadCoordinatorWasm } from "../src/runtime/host/wasm-node.ts";
 import { expectedSql, oracleFor, rowsMatch } from "../scripts/clickbench-oracle.ts";
 import { asText, localDuckDb } from "../scripts/harness.ts";
 
@@ -39,7 +39,6 @@ async function runSuite(options: {
 }) {
   assert.ok(fs.existsSync(parquet), `missing ${parquet}`);
   const queries = loadQueries();
-  const node = await loadNodeWasm();
   const coordinator = await loadCoordinatorWasm();
   const size = fs.statSync(parquet).size;
   const readAt = async (offset: number, length: number) => {
@@ -92,9 +91,7 @@ async function runSuite(options: {
     }
     try {
       const graph = planned.graph;
-      let bytes: Uint8Array;
-      if (graph.kind === "footer") bytes = graph.rows;
-      else if (graph.edges.some((edge) => edge.partition !== undefined)) {
+      if (graph.kind === "graph" && graph.edges.some((edge) => edge.partition !== undefined)) {
         const parts = graph.edges.filter((edge) => edge.partition !== undefined);
         const scans = new Set(parts.map((edge) => edge.from)).size;
         const reducers = new Set(parts.map((edge) => edge.partition)).size;
@@ -102,16 +99,19 @@ async function runSuite(options: {
         if (options.requireMultiplex && (scans < wantScans || reducers < 2)) {
           failures.push(`${label} hash exchange is ${scans} scan(s) × ${reducers} reducer(s)`);
         } else multiplexed.push(`${label} ${scans}×${reducers}`);
-        bytes = (await runLocalHashGraph({ node, coordinator }, graph, readAt)).bytes;
-      } else bytes = await runGatherGraph({ node, coordinator }, graph, readAt);
-      let json: string;
-      if (planned.late && graph.kind === "graph") {
-        // The graph picked the rows by id; a read-back graph reads them in its order (as
-        // `run.ts` does).
-        const read = planLateRead(coordinator, request, bytes);
-        if (read.kind !== "graph") throw new Error(`${label}: a late read plans no graph`);
-        json = resultJson(coordinator, read, await runGatherGraph({ node, coordinator }, read, readAt), planned.rowCap);
-      } else json = resultJson(coordinator, graph, bytes, planned.rowCap);
+      }
+      // A late job's graph picks the rows by id; its read-back reads them in that order.
+      const answer = await runJob(
+        coordinator,
+        planned,
+        {
+          run: (plan) => runLocalGraph(plan, readAt),
+          planReadBack: (picked) => planLateRead(coordinator, request, picked),
+        },
+        Number.MAX_SAFE_INTEGER,
+      );
+      if (answer.kind !== "json") throw new Error(`${label}: answered ${answer.kind}`);
+      const json = answer.text;
       const parsed = JSON.parse(json) as { rows?: unknown[][]; truncated?: boolean };
       const ours = asText(parsed.rows ?? []);
       const oracle = oracleFor(sql);

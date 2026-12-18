@@ -5,19 +5,37 @@ import os from "node:os";
 import path from "node:path";
 import { DuckDBInstance } from "@duckdb/node-api";
 import { planJob, readParquetFooter } from "../src/runtime/coordinator/plan-dispatch.ts";
-import type { ExecutionPlan } from "../src/runtime/coordinator/execution-graph.ts";
-import { runHashJob, type RunnableTask } from "../src/runtime/coordinator/run-hash-job.ts";
-import { runLocalHashGraph } from "./helpers/run-local-hash-graph.ts";
-import { createBoundedBytePipe } from "../src/runtime/host/ports/rpc.ts";
-import { createPoolInputLatch } from "../src/runtime/host/pool-streams.ts";
-import { runStreamPool, type WcolHost } from "../src/runtime/host/run-stream-pool.ts";
-import { createReducerIngressSession } from "../src/runtime/host/scan-edge-session.ts";
-import { instantiateNodeWasm, loadCoordinatorWasm, loadNodeWasm } from "../src/runtime/host/wasm-node.ts";
+import { COORDINATOR_SLOT, type ExecutionPlan } from "../src/runtime/coordinator/execution-graph.ts";
+import { NO_FAILURE, bySlot, runGraph, type GraphRemote, type PreparedTask } from "../src/runtime/coordinator/run-graph.ts";
+import { localWork } from "../src/runtime/coordinator/unit-claims.ts";
+import { createInProcessRemote } from "../src/runtime/host/in-process.ts";
+import type { WcolStreamWasm } from "../src/runtime/host/wasm-stream.ts";
+import { instantiateNodeWasm, loadCoordinatorWasm, slotWasm } from "../src/runtime/host/wasm-node.ts";
+import { runLocalGraph } from "./helpers/in-process.ts";
 
 function graphOf(planned: ReturnType<typeof planJob>): Extract<ExecutionPlan, { kind: "graph" }> {
   const graph = planned.kind === "json" ? planned.graph : undefined;
   if (graph?.kind !== "graph") throw new Error("bad plan");
   return graph;
+}
+
+/** The in-process host for `graph`, reading `readAt`. */
+function inProcess(graph: Extract<ExecutionPlan, { kind: "graph" }>, readAt: (offset: number, length: number) => Promise<Uint8Array>) {
+  return createInProcessRemote({
+    instance: slotWasm,
+    readAt: (_source, offset, length) => readAt(offset, length),
+    nextUnit: localWork(graph.tasks),
+  });
+}
+
+/** The coordinator module, except that its first output take throws `error`. */
+function failingFinalizerWasm(wasm: WcolStreamWasm, error: Error): WcolStreamWasm {
+  return {
+    ...wasm,
+    wcs_sp_out_ptr: () => {
+      throw error;
+    },
+  };
 }
 
 describe("hash job failure propagation", () => {
@@ -38,7 +56,6 @@ describe("hash job failure propagation", () => {
         await fh.close();
       }
     };
-    const node = await loadNodeWasm();
     const coordinator = await loadCoordinatorWasm();
     const size = fs.statSync(parquet).size;
     const footer = await readParquetFooter(readAt, size);
@@ -56,65 +73,13 @@ describe("hash job failure propagation", () => {
     });
     const graph = graphOf(planned);
 
+    const local = inProcess(graph, readAt);
     await assert.rejects(
       () =>
-        runHashJob({
-          wasm: { node, coordinator },
+        runGraph({
           plan: graph,
-          readAt,
-          hashRemote: {
-            prepareReducer: async (
-              task: RunnableTask,
-              expectedScans: number,
-              finalizer,
-              _exportProgram?: Uint8Array,
-            ) => {
-              const session = createReducerIngressSession({
-                jobId: "abort-test",
-                executionAttempt: 1,
-                expectedScans,
-              });
-              const inputLatch = createPoolInputLatch();
-              session.readyToAccept();
-              const pipe = createBoundedBytePipe(64 * 1024);
-              finalizer.attachFinalizerInput(pipe.readable);
-              const writer = pipe.writable.getWriter();
-              const host: WcolHost = {
-                writePort: async (_port, chunk) => {
-                  await writer.write(chunk);
-                },
-                yield: () => new Promise((r) => setTimeout(r, 0)),
-              };
-              void runStreamPool({
-                wasm: node,
-                plan: task.program,
-                host,
-                layout: { inputs: expectedScans, outputs: 1 },
-                inputLatch,
-              }).then(
-                () => writer.close(),
-                (error: unknown) => writer.abort(error),
-              ).catch(() => undefined);
-              return {
-                invokedSlots: [task.slot],
-                waitConsumeReady: (scanIndex: number) => session.waitConsumeReady(scanIndex),
-                accept: async (scanIndex, stream) => {
-                  session.acceptScanEdge(scanIndex, stream);
-                  inputLatch.attachInput(scanIndex, stream);
-                },
-                completeScan: async (scanIndex) => {
-                  session.completeScan(scanIndex);
-                  inputLatch.sealInput(scanIndex);
-                },
-                seal: async () => {
-                  session.seal();
-                },
-                abort: async (error) => {
-                  session.abort(error);
-                  inputLatch.abort(error);
-                },
-              };
-            },
+          remote: {
+            ...local,
             runScan: async () => {
               throw new Error("scan failed");
             },
@@ -165,26 +130,27 @@ describe("hash job failure propagation", () => {
     const abortedTasks: number[] = [];
     await assert.rejects(
       () =>
-        runHashJob({
-          wasm: { node: coordinator, coordinator },
+        runGraph({
           plan: graph,
-          readAt,
-          hashRemote: {
-            prepareReducer: async (task, _expectedScans, finalizer) => {
-              finalizer.attachFinalizerInput(
-                new ReadableStream<Uint8Array>({
-                  start(controller) {
-                    setTimeout(() => controller.error(new Error("reducer egress lost")), 20);
-                  },
-                }),
-              );
+          // The finalizer runs here; the reducers and scans are remote ones that never finish.
+          remote: bySlot(inProcess(graph, readAt), {
+            prepareTask: async (task, _inputs, output) => {
+              if (output.kind === "stream") {
+                output.attach(
+                  new ReadableStream<Uint8Array>({
+                    start(controller) {
+                      setTimeout(() => controller.error(new Error("reducer egress lost")), 20);
+                    },
+                  }),
+                );
+              }
               return {
                 invokedSlots: [task.slot],
-                waitConsumeReady: async () => undefined,
                 accept: async () => undefined,
-                completeScan: async () => undefined,
-                seal: async () => undefined,
+                completeInput: async () => undefined,
+                seal: async () => null,
                 abort: async () => undefined,
+                failure: NO_FAILURE,
               };
             },
             runScan: (task) =>
@@ -195,7 +161,7 @@ describe("hash job failure propagation", () => {
               abortedTasks.push(task.taskId);
               scanAborts.get(task.taskId)?.();
             },
-          },
+          }),
         }),
       /reducer egress lost/,
     );
@@ -224,7 +190,6 @@ describe("hash job failure propagation", () => {
         await fh.close();
       }
     };
-    const node = await loadNodeWasm();
     const coordinator = await loadCoordinatorWasm();
     const size = fs.statSync(parquet).size;
     const footer = await readParquetFooter(readAt, size);
@@ -246,9 +211,10 @@ describe("hash job failure propagation", () => {
 
     await assert.rejects(
       () =>
-        runLocalHashGraph({ node, coordinator }, graph, readAt, {
-          reducerEgressPipeBytes: 64 * 1024,
-          simulateFinalizerError: new Error("finalizer failed"),
+        runLocalGraph(graph, readAt, {
+          taskPipeBytes: 64 * 1024,
+          instance: async (slot) =>
+            slot === COORDINATOR_SLOT ? failingFinalizerWasm(coordinator, new Error("finalizer failed")) : instantiateNodeWasm(),
         }),
       /finalizer failed/,
     );
@@ -271,7 +237,6 @@ describe("hash job failure propagation", () => {
         await fh.close();
       }
     };
-    const node = await loadNodeWasm();
     const coordinator = await loadCoordinatorWasm();
     const size = fs.statSync(parquet).size;
     const footer = await readParquetFooter(readAt, size);
@@ -307,95 +272,53 @@ describe("hash job failure propagation", () => {
     const attached = new Promise<void>((resolve) => {
       markAttached = resolve;
     });
-    const handles: Array<{ accept: (scanIndex: number, stream: ReadableStream<Uint8Array>) => Promise<void> }> = [];
+    const handles: PreparedTask[] = [];
     // Scans may start before reducers are prepared: wait for the first one.
     let firstHandleReady: () => void = () => undefined;
     const firstHandle = new Promise<void>((resolve) => {
       firstHandleReady = resolve;
     });
+    const local = inProcess(graph, readAt);
+    const remote: GraphRemote = {
+      ...local,
+      prepareTask: async (task, inputs, output) => {
+        const handle = await local.prepareTask(task, inputs, output);
+        if (task.slot === COORDINATOR_SLOT) return handle;
+        const reducer: PreparedTask = {
+          ...handle,
+          abort: async (error) => {
+            aborted.push(error);
+            releaseScan1(error);
+            await handle.abort(error);
+          },
+        };
+        handles.push(reducer);
+        firstHandleReady();
+        return reducer;
+      },
+      runScan: async (task, scanIndex) => {
+        if (scanIndex === 0) {
+          await attached;
+          throw fatal;
+        }
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(new Uint8Array([1, 2, 3, 4]));
+          },
+          cancel() {
+            streamCancelled = true;
+          },
+        });
+        await firstHandle;
+        await handles[0]!.accept(scanIndex, stream);
+        markAttached();
+        await scan1Gate;
+        return { kind: "edges", openedPartitions: [], sentBytes: 0, invokedSlots: [task.slot] };
+      },
+    };
 
     await assert.rejects(
-      () =>
-        runHashJob({
-          wasm: { node, coordinator },
-          plan: graph,
-          readAt,
-          maxActiveScans: 2,
-          hashRemote: {
-            prepareReducer: async (task, expectedScans, finalizer) => {
-              const session = createReducerIngressSession({
-                jobId: "fatal-abort",
-                executionAttempt: 1,
-                expectedScans,
-              });
-              const inputLatch = createPoolInputLatch();
-              session.readyToAccept();
-              const pipe = createBoundedBytePipe(64 * 1024);
-              finalizer.attachFinalizerInput(pipe.readable);
-              const writer = pipe.writable.getWriter();
-              const host: WcolHost = {
-                writePort: async (_port, chunk) => {
-                  await writer.write(chunk);
-                },
-                yield: () => new Promise((resolve) => setTimeout(resolve, 0)),
-              };
-              const reducerWasm = await instantiateNodeWasm();
-              void runStreamPool({
-                wasm: reducerWasm,
-                plan: task.program,
-                host,
-                layout: { inputs: expectedScans, outputs: 1 },
-                inputLatch,
-              }).then(
-                () => writer.close(),
-                (error: unknown) => writer.abort(error),
-              ).catch(() => undefined);
-              const handle = {
-                invokedSlots: [task.slot],
-                waitConsumeReady: (scanIndex: number) => session.waitConsumeReady(scanIndex),
-                accept: async (scanIndex: number, stream: ReadableStream<Uint8Array>) => {
-                  session.acceptScanEdge(scanIndex, stream);
-                  inputLatch.attachInput(scanIndex, stream);
-                },
-                completeScan: async (scanIndex: number) => {
-                  session.completeScan(scanIndex);
-                  inputLatch.sealInput(scanIndex);
-                },
-                seal: async () => {
-                  session.seal();
-                },
-                abort: async (error: unknown) => {
-                  aborted.push(error);
-                  releaseScan1(error);
-                  session.abort(error);
-                  inputLatch.abort(error);
-                },
-              };
-              handles.push(handle);
-              firstHandleReady();
-              return handle;
-            },
-            runScan: async (_task, scanIndex) => {
-              if (scanIndex === 0) {
-                await attached;
-                throw fatal;
-              }
-              const stream = new ReadableStream<Uint8Array>({
-                start(controller) {
-                  controller.enqueue(new Uint8Array([1, 2, 3, 4]));
-                },
-                cancel() {
-                  streamCancelled = true;
-                },
-              });
-              await firstHandle;
-              await handles[0]!.accept(scanIndex, stream);
-              markAttached();
-              await scan1Gate;
-              return { openedPartitions: [], bytes: 0 };
-            },
-          },
-        }),
+      () => runGraph({ plan: graph, remote, maxActiveScans: 2 }),
       /wcol-fatal: wcs: dictionary_entry_too_large/,
     );
     assert.ok(aborted.length >= 2, `reducers aborted ${aborted.length}`);

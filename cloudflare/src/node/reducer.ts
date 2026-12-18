@@ -1,4 +1,7 @@
-/** Hash reducers: hold the ingress session, accept scan edges, and run the reducer program. */
+/**
+ * Tasks that take edges (hash reducers, range workers, a gather's root): hold the ingress
+ * session, accept scan edges, and run the program into the task's output.
+ */
 import { createReducerIngressSession } from "../../../src/runtime/host/scan-edge-session.ts";
 import { createHostBytes } from "../../../src/runtime/host/host-bytes.ts";
 import { drainReadable } from "../../../src/runtime/host/ports/rpc.ts";
@@ -16,7 +19,7 @@ import {
 } from "./types.ts";
 import { admitObjectKey, traceObjectKey } from "./records.ts";
 import { runProgram, streamed } from "./program.ts";
-import { exportReducerOutput, reducerExport } from "./reducer-export.ts";
+import { exportReducerOutput } from "./reducer-export.ts";
 
 function requireHashSession(holder: HashIngressHolder, params: HashAttemptParams) {
   const session = holder.session;
@@ -94,13 +97,13 @@ export async function prepareReducerOnNode(options: PrepareReducerOnNodeOptions)
           poolLayout: { inputs: session.expectedScans, outputs: 1 },
         });
       try {
-        const target = reducerExport(params);
-        if (target) {
-          const parquetPart = await exportReducerOutput(env, () => options.wasm.load(), target, runReducer);
-          await write(new TextEncoder().encode(JSON.stringify({ parquetPart })));
+        const output = params.output ?? { kind: "body" };
+        if (output.kind === "body") {
+          await runReducer(async (_port, chunk) => write(chunk));
           return;
         }
-        await runReducer(async (_port, chunk) => write(chunk));
+        const objects = await exportReducerOutput(env, () => options.wasm.load(), params.taskId, output, runReducer);
+        await write(new TextEncoder().encode(JSON.stringify({ objects })));
       } finally {
         if (env.OUTPUT) {
           await env.OUTPUT.put(

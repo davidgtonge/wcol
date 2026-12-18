@@ -11,7 +11,7 @@ import { strict as assert } from "node:assert";
 import { describe, it } from "node:test";
 import { DuckDBInstance } from "@duckdb/node-api";
 import { planJob, readParquetFooter } from "../src/runtime/coordinator/plan-dispatch.ts";
-import { runGatherGraph } from "./helpers/run-local-graph.ts";
+import { runLocalGraph } from "./helpers/in-process.ts";
 import { finishParquetShard, ParquetUploadSink } from "../src/runtime/host/parquet-upload-sink.ts";
 import { R2_PART_SIZE, type R2MultipartSession, type R2UploadedPart } from "../src/runtime/host/ports/r2-write.ts";
 import { loadCoordinatorWasm, loadNodeWasm } from "../src/runtime/host/wasm-node.ts";
@@ -124,11 +124,7 @@ describe("large parquet export", () => {
       throw new Error(`export did not plan parquet (${planned.kind})`);
     }
     const started = performance.now();
-    const bytes = await runGatherGraph(
-      { node, coordinator },
-      planned.graph,
-      (offset, length) => readAt(file, offset, length),
-    );
+    const { bytes } = await runLocalGraph(planned.graph, (offset, length) => readAt(file, offset, length));
     await fs.promises.writeFile(out, bytes);
     const check = await (await DuckDBInstance.create(":memory:")).connect();
     const reader = await check.runAndReadAll(

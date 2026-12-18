@@ -1,5 +1,5 @@
 import type { OutputLayout } from "../../../src/runtime/coordinator/execution-graph.ts";
-import type { ObjectPart } from "../../../src/runtime/coordinator/run-hash-job.ts";
+import type { ObjectPart } from "../../../src/runtime/coordinator/run-graph.ts";
 import { r2Bucket } from "../node/node.ts";
 import { jobEnded } from "./sweep.ts";
 import {

@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { DuckDBInstance } from "@duckdb/node-api";
 import { planJob, readParquetFooter } from "../src/runtime/coordinator/plan-dispatch.ts";
-import { runLocalHashGraph } from "./helpers/run-local-hash-graph.ts";
+import { runLocalGraph } from "./helpers/in-process.ts";
 import { loadCoordinatorWasm, loadNodeWasm } from "../src/runtime/host/wasm-node.ts";
 
 describe("stream pool host reads", () => {
@@ -49,7 +49,7 @@ describe("stream pool host reads", () => {
       inFlight -= 1;
       return read(offset, length);
     };
-    await runLocalHashGraph({ node, coordinator }, planned.graph, slowReadAt);
+    await runLocalGraph(planned.graph, slowReadAt);
     assert.ok(reads > 8, `expected many fetches, got ${reads}`);
     assert.ok(peak > 1, `reads never overlapped (peak ${peak})`);
     assert.ok(peak <= 8, `more reads in flight than the plan's fetch depth (peak ${peak})`);

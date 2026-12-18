@@ -9,7 +9,7 @@ import { strict as assert } from "node:assert";
 import { describe, it } from "node:test";
 import { DuckDBInstance } from "@duckdb/node-api";
 import { planJob, readParquetFooter, resultJson } from "../src/runtime/coordinator/plan-dispatch.ts";
-import { runLocalHashGraph } from "./helpers/run-local-hash-graph.ts";
+import { runLocalGraph } from "./helpers/in-process.ts";
 import { loadCoordinatorWasm, loadNodeWasm } from "../src/runtime/host/wasm-node.ts";
 import { fileRangeReader } from "./helpers/streams.ts";
 
@@ -51,9 +51,8 @@ describe("high-cardinality dictionary memory", { concurrency: 1 }, () => {
       throw new Error(`high-cardinality query did not plan a graph (${planned.kind})`);
     }
     const samples: number[] = [];
-    const result = await runLocalHashGraph({ node, coordinator }, planned.graph, readFileAt, {
-      onScanProgress: (info) => samples.push(info.wasmMemoryBytes),
-      onReducerProgress: (info) => samples.push(info.wasmMemoryBytes),
+    const result = await runLocalGraph(planned.graph, readFileAt, {
+      onProgress: (info) => samples.push(info.wasmMemoryBytes),
     });
     const json = JSON.parse(
       resultJson(coordinator, planned.graph, result.bytes, planned.rowCap),
@@ -64,7 +63,7 @@ describe("high-cardinality dictionary memory", { concurrency: 1 }, () => {
       resultRows: json.rows?.length ?? 0,
       reducers: 4,
       peakWasmLinearBytes: peakWasm,
-      hostLedgerPeakBytes: result.ledgerPeakAdapterBytes,
+      hostLedgerPeakBytes: result.peakPipeBytes,
       samples: samples.length,
     };
     console.log(`dictionary-memory ${JSON.stringify(report)}`);

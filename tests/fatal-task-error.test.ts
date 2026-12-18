@@ -1,6 +1,6 @@
 import { strict as assert } from "node:assert";
 import { describe, it } from "node:test";
-import { preferHashFailure } from "../src/runtime/coordinator/run-hash-job.ts";
+import { preferHashFailure } from "../src/runtime/coordinator/run-graph.ts";
 import { isFatalTaskError } from "../src/runtime/coordinator/task-errors.ts";
 
 describe("fatal task errors", () => {

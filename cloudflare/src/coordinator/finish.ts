@@ -1,6 +1,6 @@
 /** Commit one attempt: record outputs, then publish JSON, Parquet or a model. */
 import type { GraphPlan } from "../../../src/runtime/coordinator/job-replay.ts";
-import { type ObjectPart } from "../../../src/runtime/coordinator/run-hash-job.ts";
+import { type ObjectPart } from "../../../src/runtime/coordinator/run-graph.ts";
 import { outputBucket, type Prepared } from "./plan.ts";
 import { publishModel, publishParquet } from "./publish.ts";
 import { runQueryConcatFinalizer } from "./finalizer-concat.ts";

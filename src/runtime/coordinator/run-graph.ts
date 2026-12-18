@@ -1,0 +1,546 @@
+/**
+ * The graph runner: every graph the planner makes for a query job, through one narrow adapter
+ * per host (`GraphRemote`). Scans (tasks without inputs) run in a window and open their own
+ * edges; the tasks they feed (reducers, range workers, a gather's root) are prepared to take
+ * those edges; a finalizer fed by those tasks takes their output streams through the runner.
+ * What each task runs and where its output goes is the plan's; where a task runs and how an
+ * edge moves its bytes is the adapter's.
+ */
+
+import { COORDINATOR_SLOT, isShardExport } from "./execution-graph.ts";
+import type { GraphPlan } from "./job-replay.ts";
+import { finalizerInputBudget, finalizerInputGuard, isFatalTaskError } from "./task-errors.ts";
+import { createStageTimeline, type StageTimeline } from "./stage-timeline.ts";
+import { createLimiter } from "../concurrency.ts";
+
+/**
+ * A job's opening and fan-in limits when nothing sets them (`WCOL_DISPATCH_CONCURRENCY`,
+ * `WCOL_MAX_ACTIVE_INGRESS`, `WCOL_MAX_ACTIVE_SCANS` on Cloudflare).
+ */
+export const DEFAULT_LIMITS = { openingConcurrency: 6, maxActiveIngress: 8, maxActiveScans: 16 } as const;
+/** How long an abort may take before the job reports its failure anyway. */
+const ABORT_BOUND_MS = 5_000;
+
+function failureText(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+/** Stall and overload are the cause. Transport EOF and RPC cancel are what the abort does afterwards. */
+export function preferHashFailure(current: unknown, next: unknown): unknown {
+  if (!current) return next;
+  const rank = (error: unknown) => {
+    const message = failureText(error);
+    if (isFatalTaskError(message)) return 0;
+    if (message.includes("stalled:")) return 0;
+    if (message.includes("Durable Object is overloaded")) return 0;
+    if (
+      message.includes("transport EOF")
+      || message.includes("disconnected prematurely")
+      || message.includes("closed bounded pipe")
+    ) {
+      return 2;
+    }
+    return 1;
+  };
+  return rank(next) < rank(current) ? next : current;
+}
+
+/** Wait for `work` to settle, at most `ms`; never rejects. A stuck isolate must not hold the job. */
+function settleWithin(work: Promise<unknown>, ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    const timer = setTimeout(resolve, ms);
+    void work.then(
+      () => undefined,
+      () => undefined,
+    ).finally(() => {
+      clearTimeout(timer);
+      resolve();
+    });
+  });
+}
+
+export type RunnableTask = {
+  taskId: number;
+  slot: number;
+  program: Uint8Array;
+};
+
+/** One of a scan's edges: its output port `partition` (0 for a whole stream) into `taskId` on `slot`. */
+export type ScanDestination = { partition: number; slot: number; taskId: number };
+
+/** One object a sink uploaded. */
+export type SinkObject = {
+  objectKey: string;
+  /** Encoded `partitionBy` values in the object's Hive path; empty when unpartitioned. */
+  partitionValues: string[];
+  bytes: number;
+  /** Rows in the object, when the writer counted them. */
+  rows?: number;
+};
+
+/** An object of a job's output, as the job records it. */
+export type ObjectPart = SinkObject & { parts: number; taskId?: number };
+
+/** What a task whose output leaves the graph wrote: bytes this host holds, or objects it uploaded. */
+export type SinkOutput = { kind: "bytes"; bytes: Uint8Array } | { kind: "objects"; objects: SinkObject[] };
+
+/** Where a scan's output goes: along its edges, which the scan's host opens, or into its sink. */
+export type ScanOutput = { kind: "edges"; destinations: readonly ScanDestination[] } | { kind: "sink" };
+
+export type ScanResult =
+  /** `sentBytes`: what the scan sent along all its edges. */
+  | { kind: "edges"; openedPartitions: number[]; sentBytes: number; invokedSlots: number[] }
+  | { kind: "sink"; output: SinkOutput; invokedSlots: number[] };
+
+/**
+ * Where a prepared task's output goes: to the finalizer, as a stream the runner attaches; into
+ * its sink; or through the shard export the plan puts after it on its slot, into that export's
+ * sink (task `taskId`).
+ */
+export type TaskOutput =
+  | { kind: "stream"; attach(body: ReadableStream<Uint8Array>): void }
+  | { kind: "sink" }
+  | { kind: "export"; taskId: number; program: Uint8Array };
+
+/** A task that takes edges. Input `i` is scan `i`'s edge, or for the finalizer its `i`th producer's. */
+export type PreparedTask = {
+  accept(input: number, stream: ReadableStream<Uint8Array>): Promise<void>;
+  /** Input `input` carries nothing. */
+  completeInput(input: number): Promise<void>;
+  /** No more inputs come. Resolves once the output is settled: with what a sink wrote, else null. */
+  seal(): Promise<SinkOutput | null>;
+  abort(error: unknown): Promise<void>;
+  /**
+   * Resolves with the task's error once it fails, also before it is sealed: a task nothing
+   * waits on yet (a finalizer, a sink) must still fail the attempt. Never resolves otherwise.
+   */
+  failure: Promise<unknown>;
+  invokedSlots: number[];
+};
+
+/** A `failure` for a task whose failures reach the runner another way. */
+export const NO_FAILURE: Promise<unknown> = new Promise(() => undefined);
+
+/** Bounds tasks being opened. A scan opens inside it and runs outside it. */
+export type OpenLimit = <T>(open: () => Promise<T>) => Promise<T>;
+
+/** Where a host runs a graph's tasks: one adapter, whatever the graph's shape. */
+export type GraphRemote = {
+  /** Make `task` ready to take `inputs` edges, its output going to `output`. */
+  prepareTask: (task: RunnableTask, inputs: number, output: TaskOutput) => Promise<PreparedTask>;
+  /**
+   * Run a task without inputs to its end. Its opening goes through `open`, which bounds how
+   * many open at once; `maxActiveScans` bounds how many run.
+   */
+  runScan: (task: RunnableTask, scanIndex: number, output: ScanOutput, open: OpenLimit) => Promise<ScanResult>;
+  /** Best-effort. The caller bounds the wait; a stuck isolate must not hold the job. */
+  abortTask?: (task: RunnableTask, error: unknown) => Promise<void>;
+};
+
+/**
+ * One adapter from two: `here` runs the tasks the plan puts on the coordinator's own slot,
+ * `nodes` every other. No host carries an edge from one side's scan to the other's task, and
+ * the plans have none.
+ */
+export function bySlot(here: GraphRemote, nodes: GraphRemote): GraphRemote {
+  const side = (task: { slot: number }) => (task.slot === COORDINATOR_SLOT ? here : nodes);
+  return {
+    prepareTask: (task, inputs, output) => side(task).prepareTask(task, inputs, output),
+    runScan: async (task, scanIndex, output, open) => {
+      if (output.kind === "edges" && output.destinations.some((destination) => side(destination) !== side(task))) {
+        throw new Error(`scan ${task.taskId} on slot ${task.slot} sends to another host's task`);
+      }
+      return side(task).runScan(task, scanIndex, output, open);
+    },
+    abortTask: async (task, error) => {
+      await side(task).abortTask?.(task, error);
+    },
+  };
+}
+
+export type GraphTiming = {
+  reducerOpenMs: number;
+  scanPhaseMs: number;
+  peakSimultaneousScans: number;
+  openedEdges: number;
+  finalizerMs: number;
+  /** Bytes the task that answers took before it answered (`finalizerInputBytes`). */
+  finalizerInputBytes: number;
+};
+
+export type GraphResult = {
+  /** What each task whose output leaves the graph wrote, in task order. */
+  sinks: { taskId: number; output: SinkOutput }[];
+  invokedSlots: number[];
+  timing: GraphTiming;
+};
+
+export type GraphRunOptions = {
+  plan: GraphPlan;
+  remote: GraphRemote;
+  /** Tasks being opened at once. */
+  openingConcurrency?: number;
+  /** Scan start window: a scan starts only within this many of the oldest unfinished one. */
+  maxActiveIngress?: number;
+  /** Scans running at once. */
+  maxActiveScans?: number;
+  /**
+   * Bytes the task that answers may take before it answers: the finalizer from the tasks
+   * streaming into it, or a gather's root from its scans. `finalizerInputBudget` of its inputs
+   * unless set.
+   */
+  finalizerInputBytes?: number;
+  /** Resolves when the attempt has had no task progress. Independent of the scan promises. */
+  stalled?: Promise<string>;
+  onStall?: (reason: string) => Promise<void>;
+  /** Stops the job: it aborts the attempt and rejects with the signal's reason. */
+  signal?: AbortSignal;
+  /** Stage spans for this attempt; the caller persists them. */
+  timeline?: StageTimeline;
+};
+
+type Scan = { task: RunnableTask; output: ScanOutput };
+/** A task fed by every scan; `port` is its input on the finalizer when it streams there. */
+type Consumer = {
+  task: RunnableTask;
+  output: { kind: "finalizer"; port: number } | { kind: "sink" } | { kind: "export"; taskId: number; program: Uint8Array };
+};
+type GraphShape = { scans: Scan[]; consumers: Consumer[]; finalizer: { task: RunnableTask; inputs: number } | null };
+
+/**
+ * The graph as the runner drives it, read once from the plan. Pure. Scans are the tasks
+ * without inputs, in task order. A consumer takes one edge from every scan, input `i` from scan
+ * `i`. A task fed by consumers is a shard export on its producer's slot, run there as that
+ * producer's output, or the one finalizer, taking each producer's stream on the port of its
+ * edge. Any other shape is refused: no host here runs it.
+ */
+export function graphShape(plan: GraphPlan): GraphShape {
+  const byId = new Map(plan.tasks.map((task) => [task.id, task]));
+  const runnable = (id: number): RunnableTask => {
+    const task = byId.get(id);
+    if (!task) throw new Error(`graph missing task ${id}`);
+    return { taskId: id, slot: task.slot, program: task.program };
+  };
+  const into = (id: number) => plan.edges.filter((edge) => edge.to === id);
+  const outOf = (id: number) => plan.edges.filter((edge) => edge.from === id);
+  const ids = plan.tasks.map((task) => task.id).sort((left, right) => left - right);
+  const scanIds = ids.filter((id) => into(id).length === 0);
+  const scanSet = new Set(scanIds);
+  const consumerIds = ids.filter((id) => !scanSet.has(id) && into(id).every((edge) => scanSet.has(edge.from)));
+  for (const id of consumerIds) {
+    const from = new Set(into(id).map((edge) => edge.from));
+    if (into(id).length !== scanIds.length || from.size !== scanIds.length) {
+      throw new Error(`task ${id} takes ${into(id).length} edges from ${scanIds.length} scans; a consumer takes one from each`);
+    }
+  }
+  const consumerSet = new Set(consumerIds);
+  const exports = new Map<number, { taskId: number; program: Uint8Array }>();
+  let finalizer: GraphShape["finalizer"] = null;
+  for (const id of ids.filter((item) => !scanSet.has(item) && !consumerSet.has(item))) {
+    const edges = into(id);
+    if (outOf(id).length > 0 || edges.some((edge) => !consumerSet.has(edge.from))) {
+      throw new Error(`task ${id} is deeper than scans, the tasks they feed and one finalizer`);
+    }
+    const task = runnable(id);
+    if (isShardExport(task.program)) {
+      const producer = edges.length === 1 ? byId.get(edges[0]!.from) : undefined;
+      if (!producer || producer.slot !== task.slot) {
+        throw new Error(`shard export ${id} takes ${edges.length} producers; it must take one, on its own slot`);
+      }
+      exports.set(producer.id, { taskId: id, program: task.program });
+      continue;
+    }
+    if (finalizer) throw new Error(`graph has two finalizers: tasks ${finalizer.task.taskId} and ${id}`);
+    finalizer = { task, inputs: edges.length };
+  }
+  const finalizerEdges = finalizer ? into(finalizer.task.taskId) : [];
+  const scans = scanIds.map((id): Scan => {
+    const edges = outOf(id);
+    if (edges.length === 0) return { task: runnable(id), output: { kind: "sink" } };
+    if (edges.length > 1 && edges.some((edge) => edge.partition === undefined)) {
+      throw new Error(`task ${id} streams to ${edges.length} tasks; a whole stream has one consumer`);
+    }
+    const destinations = edges.map((edge) => ({ partition: edge.partition ?? 0, slot: runnable(edge.to).slot, taskId: edge.to }));
+    return { task: runnable(id), output: { kind: "edges", destinations } };
+  });
+  const consumers = consumerIds.map((id): Consumer => {
+    const shard = exports.get(id);
+    if (shard) return { task: runnable(id), output: { kind: "export", ...shard } };
+    const port = finalizerEdges.findIndex((edge) => edge.from === id);
+    if (port >= 0) return { task: runnable(id), output: { kind: "finalizer", port } };
+    return { task: runnable(id), output: { kind: "sink" } };
+  });
+  return { scans, consumers, finalizer };
+}
+
+/** The best failure seen so far (see `preferHashFailure`), and a promise that wakes on the first. */
+function failureLatch(): { note(error: unknown): void; current(): unknown; failed: Promise<void> } {
+  let failure: unknown = null;
+  let wake!: () => void;
+  const failed = new Promise<void>((resolve) => {
+    wake = resolve;
+  });
+  return {
+    note(error) {
+      failure = preferHashFailure(failure, error ?? new Error("graph job failed"));
+      wake();
+    },
+    current: () => failure,
+    failed,
+  };
+}
+
+/** A sink's output, or an error naming the task: a sink must say what it wrote. */
+function sinkOf(taskId: number, output: SinkOutput | null): { taskId: number; output: SinkOutput } {
+  if (!output) throw new Error(`task ${taskId} wrote nothing out of the graph`);
+  return { taskId, output };
+}
+
+/**
+ * Run `plan` on `remote`. Any failure (a scan, a prepared task, the finalizer, a stall or
+ * `signal`) aborts the whole attempt, bounded, before the best failure is thrown.
+ */
+export async function runGraph(options: GraphRunOptions): Promise<GraphResult> {
+  const { plan, remote } = options;
+  const timeline = options.timeline ?? createStageTimeline();
+  const { scans, consumers, finalizer } = graphShape(plan);
+  const openLimit = createLimiter(options.openingConcurrency ?? DEFAULT_LIMITS.openingConcurrency);
+  // The window bounds the inputs a consumer has open at once; scans that send nothing on have none.
+  const scanWindow = consumers.length > 0 || finalizer ? Math.max(1, options.maxActiveIngress ?? DEFAULT_LIMITS.maxActiveIngress) : scans.length;
+  const maxActiveScans = Math.max(1, options.maxActiveScans ?? DEFAULT_LIMITS.maxActiveScans);
+  const failures = failureLatch();
+  const invoked = new Set<number>();
+  // The inputs of the task that answers a JSON query, before it answers, share one budget, a
+  // share for each: the finalizer's streams, which pass through here, or a gather root's scans,
+  // which send to it directly and are counted as each reports what it sent. Past the budget the
+  // attempt fails fatally (another attempt sends the same), before the root's answer is taken.
+  const rootTakesScans = !finalizer && plan.rootOutput !== "parquet" && consumers.some((consumer) => consumer.task.taskId === plan.rootTaskId);
+  const answerInputs = finalizer ? finalizer.inputs : rootTakesScans ? scans.length : 0;
+  const guardFinalizerInput = finalizerInputGuard(options.finalizerInputBytes ?? finalizerInputBudget(answerInputs));
+  /** Tasks prepared so far, by task id: the ones an abort reaches through their handle. */
+  const preparedHandles = new Map<number, PreparedTask>();
+  const activeScans = new Set<Promise<void>>();
+  const sinks: { taskId: number; output: SinkOutput }[] = [];
+  /** Producer streams being handed to the finalizer; all are in before it is sealed. */
+  const attaching: Promise<void>[] = [];
+
+  const onAbort = () => failures.note(options.signal?.reason ?? new Error("graph job aborted"));
+  if (options.signal?.aborted) onAbort();
+  options.signal?.addEventListener("abort", onAbort, { once: true });
+
+  /** `work`, unless the attempt fails or stalls first: then the attempt's failure. */
+  const gate = async <T>(work: Promise<T>): Promise<T> => {
+    const winner = await Promise.race([
+      work.then(
+        (value) => ({ kind: "value" as const, value }),
+        (error: unknown) => ({ kind: "error" as const, error }),
+      ),
+      failures.failed.then(() => ({ kind: "failed" as const })),
+      ...(options.stalled ? [options.stalled.then((reason) => ({ kind: "stall" as const, reason }))] : []),
+    ]);
+    switch (winner.kind) {
+      case "value":
+        return winner.value;
+      case "error":
+        throw winner.error;
+      case "failed":
+        throw failures.current();
+      case "stall":
+        await options.onStall?.(winner.reason);
+        throw new Error(winner.reason);
+    }
+  };
+
+  /** Prepare `task`; once it is up an abort reaches it, also one that came while it opened. */
+  const prepare = async (task: RunnableTask, inputs: number, output: TaskOutput): Promise<PreparedTask> => {
+    const handle = await timeline.span("prepareReducer", { taskId: task.taskId }, () => remote.prepareTask(task, inputs, output));
+    for (const slot of handle.invokedSlots) invoked.add(slot);
+    preparedHandles.set(task.taskId, handle);
+    void handle.failure.then((error) => failures.note(error));
+    const failure = failures.current();
+    if (failure) await settleWithin(handle.abort(failure), ABORT_BOUND_MS);
+    return handle;
+  };
+
+  // The finalizer first: the tasks streaming into it attach as they come up.
+  const finalizerStartedAt = performance.now();
+  const finalizerHandle = finalizer ? prepare(finalizer.task, finalizer.inputs, { kind: "sink" }) : undefined;
+  void finalizerHandle?.catch((error: unknown) => failures.note(error));
+
+  /** A consumer's output stream, guarded, into the finalizer's port `port`. */
+  const attachToFinalizer = (task: RunnableTask, port: number) => (body: ReadableStream<Uint8Array>) => {
+    const guarded = guardFinalizerInput.wrap(body, `task ${task.taskId}`);
+    const attached = (async () => {
+      if (!finalizerHandle) throw new Error(`task ${task.taskId} streams to a finalizer the graph does not have`);
+      await (await finalizerHandle).accept(port, guarded);
+    })().catch((error: unknown) => {
+      void guarded.cancel(error).catch(() => undefined);
+      failures.note(error);
+    });
+    attaching.push(attached);
+  };
+
+  const outputOf = (consumer: Consumer): TaskOutput => {
+    switch (consumer.output.kind) {
+      case "finalizer":
+        return { kind: "stream", attach: attachToFinalizer(consumer.task, consumer.output.port) };
+      case "sink":
+        return { kind: "sink" };
+      case "export":
+        return { kind: "export", taskId: consumer.output.taskId, program: consumer.output.program };
+    }
+  };
+
+  // Every consumer at once (the plan bounds the count, at most 64), right after the first
+  // wave of scans is sent: scans are the critical path, and a consumer holds an early edge
+  // until its session is ready. Sent first, 64 prepares delayed the scans' arrival.
+  let reducerOpenMs = 0;
+  let preparing: Promise<PreparedTask[]> | undefined;
+  const prepareConsumers = (): Promise<PreparedTask[]> => {
+    if (preparing) return preparing;
+    const openStarted = performance.now();
+    preparing = Promise.all(consumers.map((consumer) => prepare(consumer.task, scans.length, outputOf(consumer))));
+    preparing.then(
+      () => {
+        reducerOpenMs = performance.now() - openStarted;
+      },
+      (error: unknown) => failures.note(error),
+    );
+    return preparing;
+  };
+
+  /** Prepared tasks through their handles; scans, and tasks with no handle yet, through `abortTask`. */
+  const abortAttempt = async (error: unknown): Promise<void> => {
+    const abortTask = remote.abortTask;
+    const others = [...scans.map((scan) => scan.task), ...consumers.map((consumer) => consumer.task), ...(finalizer ? [finalizer.task] : [])]
+      .filter((task) => !preparedHandles.has(task.taskId));
+    await Promise.all([
+      ...[...preparedHandles.values()].map((handle) => settleWithin(handle.abort(error), ABORT_BOUND_MS)),
+      ...(abortTask ? others.map((task) => settleWithin(abortTask(task, error), ABORT_BOUND_MS)) : []),
+    ]);
+    // Tasks still preparing abort themselves as they come up; scans on a stuck isolate may
+    // never settle. Wait for both, bounded, so the original failure still surfaces.
+    if (preparing) await settleWithin(preparing, ABORT_BOUND_MS);
+    if (finalizerHandle) await settleWithin(finalizerHandle, ABORT_BOUND_MS);
+    await settleWithin(Promise.allSettled(activeScans), ABORT_BOUND_MS);
+  };
+
+  /** One scan: run it, then complete the consumers it sent nothing to. Failures are noted, not thrown. */
+  const runScan = async (scanIndex: number): Promise<{ openedEdges: number }> => {
+    const scan = scans[scanIndex]!;
+    const ids = { taskId: scan.task.taskId, scanIndex };
+    const queuedAt = timeline.now();
+    // Time between entering the scan window and getting an opening permit.
+    const open: OpenLimit = (work) => openLimit(() => {
+      timeline.record({ stage: "scanWait", ...ids, startMs: queuedAt, endMs: timeline.now(), outcome: "ok" });
+      return work();
+    });
+    try {
+      const ran = await timeline.span("scan", ids, () => remote.runScan(scan.task, scanIndex, scan.output, open));
+      for (const slot of ran.invokedSlots) invoked.add(slot);
+      if (ran.kind === "sink") {
+        sinks.push({ taskId: scan.task.taskId, output: ran.output });
+        return { openedEdges: 0 };
+      }
+      if (scan.output.kind !== "edges") throw new Error(`scan ${scan.task.taskId} reported edges it does not have`);
+      if (rootTakesScans) guardFinalizerInput.count(ran.sentBytes);
+      const opened = new Set(ran.openedPartitions);
+      const empty = scan.output.destinations.filter((destination) => !opened.has(destination.partition));
+      if (empty.length > 0) {
+        const handles = await prepareConsumers();
+        const handleOf = (taskId: number) => handles[consumers.findIndex((consumer) => consumer.task.taskId === taskId)]!;
+        await timeline.span("completeScan", ids, () =>
+          Promise.all(empty.map((destination) => handleOf(destination.taskId).completeInput(scanIndex))),
+        );
+      }
+      return { openedEdges: ran.openedPartitions.length };
+    } catch (error) {
+      if (failureText(error).includes("stalled:")) await options.onStall?.(failureText(error));
+      failures.note(error);
+      return { openedEdges: 0 };
+    }
+  };
+
+  /**
+   * Scans in order: each starts within `scanWindow` of the oldest unfinished one, at most
+   * `maxActiveScans` at once. Returns when all finished; a failure throws through `gate`.
+   */
+  const scheduleScans = async (): Promise<{ peakSimultaneous: number; openedEdges: number }> => {
+    const closed = new Array<boolean>(scans.length).fill(false);
+    let oldest = 0;
+    let next = 0;
+    let peakSimultaneous = 0;
+    let openedEdges = 0;
+    while (oldest < scans.length && !failures.current()) {
+      while (next < scans.length && next < oldest + scanWindow && activeScans.size < maxActiveScans) {
+        const scanIndex = next;
+        next += 1;
+        const task = runScan(scanIndex).then((result) => {
+          openedEdges += result.openedEdges;
+          closed[scanIndex] = true;
+          while (oldest < scans.length && closed[oldest]) oldest += 1;
+          activeScans.delete(task);
+        });
+        activeScans.add(task);
+        peakSimultaneous = Math.max(peakSimultaneous, activeScans.size);
+      }
+      void prepareConsumers();
+      if (activeScans.size === 0) break;
+      await gate(Promise.race(activeScans));
+    }
+    const failure = failures.current();
+    if (failure) throw failure;
+    return { peakSimultaneous, openedEdges };
+  };
+
+  try {
+    const scanStartedAt = performance.now();
+    const scheduled = await scheduleScans();
+    const prepared = await gate(prepareConsumers());
+    const sealed = await gate(timeline.span("seal", {}, () => Promise.all(prepared.map((handle) => handle.seal()))));
+    consumers.forEach((consumer, index) => {
+      if (consumer.output.kind === "sink") sinks.push(sinkOf(consumer.task.taskId, sealed[index] ?? null));
+      if (consumer.output.kind === "export") sinks.push(sinkOf(consumer.output.taskId, sealed[index] ?? null));
+    });
+    if (finalizer && finalizerHandle) {
+      // The finalizer ran alongside the scans; this is the drain after the last seal.
+      const handle = await gate(finalizerHandle);
+      await gate(Promise.all(attaching));
+      const output = await gate(timeline.span("finalize", { taskId: finalizer.task.taskId }, () => handle.seal()));
+      sinks.push(sinkOf(finalizer.task.taskId, output));
+    }
+    const timing: GraphTiming = {
+      reducerOpenMs,
+      scanPhaseMs: performance.now() - scanStartedAt,
+      peakSimultaneousScans: scheduled.peakSimultaneous,
+      openedEdges: scheduled.openedEdges,
+      finalizerMs: finalizer ? performance.now() - finalizerStartedAt : 0,
+      finalizerInputBytes: guardFinalizerInput.bytes(),
+    };
+    sinks.sort((left, right) => left.taskId - right.taskId);
+    return { sinks, invokedSlots: [...invoked], timing };
+  } catch (error) {
+    failures.note(error);
+    const failure = failures.current();
+    await abortAttempt(failure);
+    throw failure;
+  } finally {
+    options.signal?.removeEventListener("abort", onAbort);
+  }
+}
+
+/** The bytes the plan's root wrote: a query's rows, or a late job's picked rows. */
+export function rootBytes(plan: GraphPlan, result: GraphResult): Uint8Array {
+  const root = result.sinks.find((sink) => sink.taskId === plan.rootTaskId);
+  if (!root) throw new Error(`graph root ${plan.rootTaskId} wrote nothing`);
+  if (root.output.kind !== "bytes") throw new Error(`graph root ${plan.rootTaskId} wrote objects, not bytes`);
+  return root.output.bytes;
+}
+
+/** Every object the graph's sinks uploaded, each tagged with the task that wrote it. */
+export function sinkObjects(result: GraphResult): ObjectPart[] {
+  return result.sinks.flatMap((sink) => {
+    if (sink.output.kind !== "objects") throw new Error(`task ${sink.taskId} kept its output in memory; an export uploads it`);
+    return sink.output.objects.map((object) => ({ ...object, parts: 1, taskId: sink.taskId }));
+  });
+}

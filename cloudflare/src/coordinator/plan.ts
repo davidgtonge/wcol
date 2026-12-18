@@ -5,6 +5,7 @@ import {
   type JobPlanRequest,
   type JobSourceLocation,
   planJob,
+  planLateRead,
   readParquetFooter,
 } from "../../../src/runtime/coordinator/plan-dispatch.ts";
 import { decodeExecutionPlanWire, type ExecutionPlan } from "../../../src/runtime/coordinator/execution-graph.ts";
@@ -14,7 +15,7 @@ import { R2RangeSource } from "../../../src/runtime/host/ports/r2-read.ts";
 import { sha256Hex } from "../digest.ts";
 import { r2Bucket, type GraphJobSource } from "../node/node.ts";
 import type { R2OutputBucket } from "../r2.ts";
-import type { JobRequest } from "./job-request.ts";
+import { jobLimits, parseJobRequest, type JobRequest } from "./job-request.ts";
 import {
   descriptorKey,
   type GraphJobContext,
@@ -280,4 +281,14 @@ export async function pinnedFooters(
     if (read.etag !== sources[index]!.etag) throw new Error("a job source changed while the job ran");
     return { fileSize: read.size, footer: read.footer };
   });
+}
+
+/** The read-back graph of a late row job, planned from the rows its pick graph `picked`. */
+export async function planReadBack(ctx: GraphJobContext, prepared: Prepared, picked: Uint8Array): Promise<ExecutionPlan> {
+  const { lateBody } = prepared.descriptor;
+  if (lateBody == null) throw new Error("not a late row job");
+  const late = parseJobRequest(lateBody, jobLimits(ctx.env));
+  if (late.kind === "invalid") throw new Error(`stored late row request is invalid: ${late.error}`);
+  const footers = await pinnedFooters(ctx.env, prepared.descriptor.sources);
+  return planLateRead(await ctx.wasm.load(), planRequest(late.request, footers), picked);
 }

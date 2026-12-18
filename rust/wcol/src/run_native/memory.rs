@@ -309,7 +309,7 @@ mod tests {
             aggregates: vec![agg(AggKind::CountStar, None), agg(AggKind::Sum, Some(3))],
             skip: 0,
             fetch: None,
-            rank: None,
+            cut: wcol_aggregate::Cut::None,
             ties: Vec::new(),
             having: None,
             spill: Some((target, 0)),

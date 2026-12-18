@@ -103,7 +103,7 @@ pub fn config(
     let limit = Limit {
         skip: program.skip,
         fetch: program.fetch,
-        rank: program.rank.map(|aggregate| aggregate as usize),
+        cut: program.cut,
         ties: program.ties.iter().map(|&part| part as usize).collect(),
         having: program.having,
     };

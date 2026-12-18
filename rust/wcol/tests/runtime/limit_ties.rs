@@ -26,8 +26,12 @@ mod duckdb;
 mod jobs;
 
 use duckdb::duckdb_answers;
-use jobs::{executors, fixture_path, hits_subset_path, json_job, json_rows, native_answer};
-use wcol::run_native::{run_native, Source};
+use jobs::{
+    capped_json_body, executors, fixture_path, hits_subset_path, job, json_job, json_rows,
+    native_answer,
+};
+use wcol::run_native::{run_native, Executor, Order, Source};
+use wcol_aggregate::Cut;
 use wcol_exec::program::types::{SortKey, SortTarget};
 use wcol_plan::plan::job_plan::JobPlan;
 use wcol_plan::plan::late_rows::plan_late_pick;
@@ -193,12 +197,12 @@ fn a_ranked_count_keeps_the_same_tied_groups_resident_or_spilled() {
                 panic!("expected a json graph");
             };
             let ranks = tasks.iter().filter_map(|task| match &task.program {
-                TaskProgram::Reducer(reducer) => Some((reducer.rank, reducer.ties.clone())),
+                TaskProgram::Reducer(reducer) => Some((reducer.cut, reducer.ties.clone())),
                 _ => None,
             });
             ranks.collect::<Vec<_>>()
         };
-        let ranked = vec![(Some(0), ties.to_vec()); 2];
+        let ranked = vec![(Cut::Rank(0), ties.to_vec()); 2];
         assert_eq!(ranks(&json_job(&file, sql, 3, SPILLED)), ranked, "{sql}");
     }
     let resident = r#","hashReducers":2"#;
@@ -215,6 +219,55 @@ fn a_ranked_count_keeps_the_same_tied_groups_resident_or_spilled() {
         }
     }
     check("limit_ties_ranked", &RANKED, &[(3, resident), (3, SPILLED)]);
+}
+
+/// A LIMIT with no ORDER BY may keep any of the groups: each reducer, holding its groups whole,
+/// sends the root only `skip + fetch` of them, resident or spilled, each as the whole query has
+/// it.
+#[test]
+fn an_unordered_limit_sends_the_root_only_as_many_whole_groups() {
+    let file = std::fs::read(fixture_path(TIES)).unwrap();
+    let grouped = "SELECT k, v, COUNT(*) AS c FROM t GROUP BY k, v";
+    let whole = job(&capped_json_body(grouped, 100_000), &[&file], 3);
+    let all = json_rows(&native_answer(&file, &whole, Order::Tiers), false);
+    let root_bytes = |plan: &JobPlan, executor| {
+        let JobPlan::Json { exec, .. } = plan else {
+            panic!("expected a json plan");
+        };
+        let ExecutionPlan::Graph {
+            tasks,
+            root_task_id,
+            ..
+        } = exec
+        else {
+            panic!("expected a graph");
+        };
+        let run = run_native(exec, &[Source::Memory(&file)], executor, u64::MAX, |_| {
+            Vec::new()
+        })
+        .unwrap();
+        let root = tasks.iter().position(|task| task.id == *root_task_id);
+        (run.task_input_bytes[root.unwrap()], run.spilled_bytes > 0)
+    };
+    let sql = format!("{grouped} LIMIT 4 OFFSET 3");
+    let resident = r#","hashReducers":2"#;
+    for (hints, spills) in [(resident, false), (SPILLED, true)] {
+        let (every, _) = root_bytes(
+            &json_job(&file, grouped, 3, hints),
+            Executor::from(Order::Tiers),
+        );
+        let plan = json_job(&file, &sql, 3, hints);
+        for executor in executors() {
+            let case = format!("{hints}, {executor:?}");
+            let rows = json_rows(&native_answer(&file, &plan, executor), false);
+            assert_eq!(rows.len(), 4, "{case}");
+            assert!(rows.iter().all(|row| all.contains(row)), "{case}: {rows:?}");
+            let (bytes, spilled) = root_bytes(&plan, executor);
+            assert_eq!(spilled, spills, "{case}");
+            // Two reducers send 7 groups each, of the fixture's thousands.
+            assert!(bytes * 50 < every, "{case}: {bytes} of {every} bytes");
+        }
+    }
 }
 
 /// A late read picks its rows by the query's own ORDER BY keys and reads back the rest. Its pick

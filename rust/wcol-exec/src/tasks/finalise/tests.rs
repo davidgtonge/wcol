@@ -168,7 +168,7 @@ fn another_program_is_not_a_finaliser() {
         aggregates: vec![agg(AggKind::CountStar, None)],
         skip: 0,
         fetch: None,
-        rank: None,
+        cut: wcol_aggregate::Cut::None,
         ties: Vec::new(),
         spill: None,
         emit_aggregates: None,

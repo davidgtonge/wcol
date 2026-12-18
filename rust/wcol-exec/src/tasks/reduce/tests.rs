@@ -6,6 +6,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use wcol_aggregate::agg::Agg;
+use wcol_aggregate::Cut;
 
 use crate::program::stream_program::plan_operator;
 use crate::program::types::AggKind;
@@ -34,7 +35,7 @@ fn program(run: Run) -> Vec<u8> {
         aggregates: (run.query.aggregates)(),
         skip: 0,
         fetch: run.fetch,
-        rank: run.rank,
+        cut: run.rank.map_or(Cut::None, |rank| Cut::Rank(rank as usize)),
         ties: Vec::new(),
         spill: Some((SpillTarget::Bytes(run.spill), 2)),
         emit_aggregates: None,

@@ -1,6 +1,6 @@
 use wcol_aggregate::frame::open;
 use wcol_aggregate::stream::MAX_FRAME;
-use wcol_aggregate::Invalid;
+use wcol_aggregate::{Cut, Invalid};
 
 use super::*;
 use crate::program::types::{AggExpr, AggKind as Kind};
@@ -54,7 +54,7 @@ fn program(group_by: &[u32], aggregates: Vec<AggExpr>) -> HashReducerProgram {
         aggregates,
         skip: 0,
         fetch: None,
-        rank: None,
+        cut: Cut::None,
         ties: Vec::new(),
         spill: Some((SpillTarget::Bytes(16 << 20), 0)),
         emit_aggregates: None,
@@ -418,7 +418,7 @@ fn a_tiny_target_with_string_keys_plans_the_string_floor_and_a_longest_key_on_to
 #[test]
 fn the_limit_and_sizes_come_from_the_program() {
     let mut program = program(&[REGION], vec![agg(Kind::CountStar, None)]);
-    (program.skip, program.fetch, program.rank) = (5, Some(10), Some(0));
+    (program.skip, program.fetch, program.cut) = (5, Some(10), Cut::Rank(0));
     program.ties = vec![0];
     let c = config(&program, 1, MAX_FRAME).unwrap();
     assert_eq!(
@@ -426,7 +426,7 @@ fn the_limit_and_sizes_come_from_the_program() {
         Limit {
             skip: 5,
             fetch: Some(10),
-            rank: Some(0),
+            cut: Cut::Rank(0),
             ties: vec![0],
             having: None,
         }
@@ -495,7 +495,7 @@ fn programs_the_reducer_cannot_run_are_rejected() {
     assert_eq!(reject(spill_off), Unsupported::SpillOff);
     // A rank must name a COUNT.
     let mut rank_sum = program(&[REGION], vec![agg(Kind::Sum, Some(USER))]);
-    (rank_sum.fetch, rank_sum.rank) = (Some(10), Some(0));
+    (rank_sum.fetch, rank_sum.cut) = (Some(10), Cut::Rank(0));
     assert!(matches!(reject(rank_sum), Unsupported::Config(_)));
 }
 

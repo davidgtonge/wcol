@@ -8,7 +8,9 @@ use wcol_aggregate::pack::MAX_FIXED;
 use wcol_aggregate::schema::Schema;
 use wcol_aggregate::stream;
 use wcol_aggregate::stream::{write_header, FrameKind, HEADER_BYTES, MAX_FRAME};
-use wcol_aggregate::{input_lend, input_reclaim, step, Action, Event, Limit, ReduceStats, Reducer};
+use wcol_aggregate::{
+    input_lend, input_reclaim, step, Action, Cut, Event, Limit, ReduceStats, Reducer,
+};
 
 use crate::tasks::reduce;
 
@@ -37,7 +39,7 @@ pub fn reduce(
     let limit = Limit {
         skip,
         fetch,
-        rank,
+        cut: rank.map_or(Cut::None, Cut::Rank),
         ties: Vec::new(),
         having: None,
     };

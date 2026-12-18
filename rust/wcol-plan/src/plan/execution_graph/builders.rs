@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::plan::refusal::Refusal;
-use wcol_aggregate::CountBound;
+use wcol_aggregate::{CountBound, Cut};
 use wcol_exec::program::types::{AddMultiple, AggExpr, AggKind, SortKey, SortTarget};
 
 /// `programs` as tasks `0..` in order, each on its node's slot, or all on the coordinator's
@@ -235,7 +235,7 @@ pub(super) fn hash_reducer(
         return Ok(reducer);
     }
     let unranked = HashReducerProgram {
-        rank: None,
+        cut: Cut::None,
         ties: Vec::new(),
         ..reducer
     };
@@ -298,14 +298,16 @@ pub(crate) fn build_hash_graph(
     // A reducer holds whole groups when one family's scans partition by the group keys, and
     // applies HAVING; otherwise the finaliser's merge does, and no reducer may rank what HAVING
     // has yet to drop. Complementary families each count part of a group: no reducer holds a
-    // whole count.
+    // whole count. A reducer of whole groups cuts them to the LIMIT's `skip + fetch`: the top
+    // by count, or any when nothing orders them. The finaliser applies the LIMIT to the rest.
     let having = final_having(plan);
     let whole = family_count == 1 && keys == aggregate.0;
-    let (rank, ties) = match rank_count_aggregate(plan) {
+    let (cut, ties) = match rank_count_aggregate(plan) {
         Some((aggregate, ties)) if family_count == 1 && (whole || having.is_none()) => {
-            (Some(aggregate), ties)
+            (Cut::Rank(aggregate as usize), ties)
         }
-        _ => (None, Vec::new()),
+        None if whole && unordered_limit(plan) => (Cut::Any, Vec::new()),
+        _ => (Cut::None, Vec::new()),
     };
     let target = crate::plan::physical_plan::reducer_target(&config.hash_aggregate);
     let spill = config.hash_aggregate.group_spill_enabled;
@@ -326,7 +328,7 @@ pub(crate) fn build_hash_graph(
                 aggregates: aggregates.clone(),
                 skip,
                 fetch,
-                rank,
+                cut,
                 ties: ties.clone(),
                 having: having.filter(|_| whole),
                 spill: spill.then_some((target, 0)),
@@ -472,6 +474,29 @@ pub(crate) fn build_row_graph(
         work: None,
     });
     Ok(execution_graph(tasks, edges, coord_id, root_output))
+}
+
+/// Whether the query takes any `skip + fetch` of its groups: a LIMIT, and after the final
+/// aggregate nothing that orders or drops them. Not of a COUNT(DISTINCT), whose groups a reducer
+/// folds from pairs only as it outputs them.
+pub(super) fn unordered_limit(plan: &WcolPhysicalPlan) -> bool {
+    let mut fetch = None;
+    for op in plan.operators.iter().filter(|op| op.node.is_none()) {
+        match &op.kind {
+            OpKind::Limit { fetch: n, .. } => fetch = *n,
+            OpKind::FinalAggregate { aggregates, .. } => {
+                if aggregates
+                    .iter()
+                    .any(|agg| agg.kind == AggKind::CountDistinct)
+                {
+                    return false;
+                }
+            }
+            OpKind::HashExchange { .. } | OpKind::Project { .. } | OpKind::Sink { .. } => {}
+            _ => return false,
+        }
+    }
+    fetch.is_some()
 }
 
 /// The count aggregate a final top-k orders by, and the group-by positions that order the

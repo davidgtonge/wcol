@@ -14,6 +14,8 @@ records remain only for a COUNT(DISTINCT)'s groups, folded one at a time by a pa
 pair table (`rank::offer`, `spill::end_pass`). Where what follows says "the final merge", "the
 runs" or "run records", it is the record of the design before.
 
+Extended 2026-12-18: a LIMIT with no ORDER BY cuts too ([any groups](#any-groups-under-an-unordered-limit)).
+
 ## Why
 
 v2 rejects every partial whose header has a limit, an offset or flag bit 1. Every grouped
@@ -150,6 +152,17 @@ ones, shorter strings first, and a NULL in the first key part before a NULL in t
 - Inputs carrying limits, offsets and bit 1 are accepted; unknown flag bits are not.
 - The rank kernel alone: threshold and ties against a sort-based reference over random counts.
 - The benchmark gains ranked shapes, compared with the engine's hash reducer modulo ties.
+
+## Any groups under an unordered LIMIT
+
+`Limit::cut` is `None`, `Any` or `Rank(aggregate)`. A query with a LIMIT and no ORDER BY, as
+ClickBench's Q17, may return any `skip + fetch` groups. A reducer whose groups are whole outputs
+the first `skip + fetch` it reaches and no more (`spill::output_table`): `Reducer::owed` counts
+down across partitions, and once it is 0 the reducer closes, leaving its other spilled partitions
+unread. Without it, Q17 sent the finaliser every group: 1.48 GB on full hits, which it spilled
+again. `Any` is refused for pairs, which fold only as they are output, and for an ungrouped
+query; the planner gives it only to a reducer of whole groups with nothing after the final
+aggregate that orders or drops them.
 
 ## Not in scope
 

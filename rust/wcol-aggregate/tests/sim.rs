@@ -33,8 +33,8 @@ use wcol_aggregate::stream;
 use wcol_aggregate::stream::{FrameKind, StreamError, HEADER_BYTES, MAX_FRAME, MAX_PAYLOAD};
 use wcol_aggregate::table::{Batch, Bytes};
 use wcol_aggregate::{
-    input_carried, input_lend, input_reclaim, step, Action, Config, ConfigError, CountBound, Error,
-    Event, Invalid, Limit, Op, OutputFrame, Reducer, Widths,
+    input_carried, input_lend, input_reclaim, step, Action, Config, ConfigError, CountBound, Cut,
+    Error, Event, Invalid, Limit, Op, OutputFrame, Reducer, Widths,
 };
 use wcol_data::wcs::{encode_frame, FRAME_DATA_BATCH, FRAME_END, FRAME_PARTIAL};
 
@@ -445,7 +445,7 @@ fn oracle(aggs: &[Agg], payloads: &[PartialSnapshot]) -> (Summary, u64) {
 /// bytes), then the smaller canonical key.
 fn ranked(keys: Keys, all: &Summary, limit: &Limit) -> Summary {
     let clamp = |n: u64| u64::from(u32::try_from(n).unwrap_or(u32::MAX));
-    let (Some(rank), Some(fetch)) = (limit.rank, limit.fetch.map(clamp)) else {
+    let (Cut::Rank(rank), Some(fetch)) = (limit.cut, limit.fetch.map(clamp)) else {
         return all.clone();
     };
     let keep = clamp(limit.skip) + fetch;
@@ -1492,7 +1492,7 @@ fn output_frames_carry_each_groups_hash_resident_or_spilled() {
     }
     let top = Limit {
         fetch: Some(10),
-        rank: Some(0),
+        cut: Cut::Rank(0),
         ..Limit::default()
     };
     for pairs in [Pairs::Ungrouped, Pairs::Numeric, Pairs::Strings] {
@@ -1504,7 +1504,7 @@ fn output_frames_carry_each_groups_hash_resident_or_spilled() {
             (40, Limit::default()),
             (40, top.clone()),
         ] {
-            if limit.rank.is_some() && pairs.groups().is_none() {
+            if matches!(limit.cut, Cut::Rank(_)) && pairs.groups().is_none() {
                 continue;
             }
             let c = Config {
@@ -1689,20 +1689,20 @@ fn producers_labels_are_ignored_and_the_output_carries_the_configured_one() {
     let aggs = grouped_aggs();
     let (expect, expect_passed) = oracle(&aggs, &payloads);
     let bytes: Vec<Vec<u8>> = streams.into_iter().map(|(b, _)| b).collect();
-    let limit = |skip, fetch, rank| Limit {
+    let limit = |skip, fetch, cut| Limit {
         skip,
         fetch,
-        rank,
+        cut,
         ties: Vec::new(),
         having: None,
     };
     let cases = [
         (Limit::default(), NO_LABEL),
-        (limit(1000, Some(10), Some(0)), (10, 1000, true)),
-        (limit(0, None, Some(0)), (u32::MAX, 0, true)),
+        (limit(1000, Some(10), Cut::Rank(0)), (10, 1000, true)),
+        (limit(0, None, Cut::Rank(0)), (u32::MAX, 0, true)),
         // Counts past `u32` saturate.
         (
-            limit(1 << 32, Some(1 << 32), None),
+            limit(1 << 32, Some(1 << 32), Cut::None),
             (u32::MAX, u32::MAX, false),
         ),
     ];
@@ -1732,7 +1732,7 @@ fn producers_labels_are_ignored_and_the_output_carries_the_configured_one() {
     let mut end = vec![0; HEADER_BYTES];
     encode_frame(FRAME_END, 0, &[], &mut end).unwrap();
     let mut c = config(grouped_schema(), 1, 10, 0);
-    c.limit = limit(3, Some(5), Some(0));
+    c.limit = limit(3, Some(5), Cut::Rank(0));
     let (out, _) = run(c, vec![end], 1, 9, NEVER).unwrap();
     assert_eq!(output_labels(&grouped_schema(), &out), vec![(5, 3, true)]);
 }
@@ -1742,7 +1742,7 @@ fn a_ranked_query_outputs_the_top_groups_resident_or_spilled() {
     let limit = |skip, fetch| Limit {
         skip,
         fetch,
-        rank: Some(0),
+        cut: Cut::Rank(0),
         ties: Vec::new(),
         having: None,
     };
@@ -1810,6 +1810,88 @@ fn a_ranked_query_outputs_the_top_groups_resident_or_spilled() {
 }
 
 #[test]
+fn a_cut_to_any_outputs_as_many_whole_groups_and_reads_no_partition_past_them() {
+    let any = |skip, fetch| Limit {
+        skip,
+        fetch,
+        cut: Cut::Any,
+        ..Limit::default()
+    };
+    for (seed, keys) in [Keys::Numeric, Keys::Strings].into_iter().enumerate() {
+        let frame_rows = frame::max_rows(&keys.schema(), MAX_PAYLOAD);
+        let mut rng = Rng(70 + seed as u64);
+        let streams: Vec<_> = (0..3)
+            .map(|_| input(&mut rng, keys, 3, frame_rows, 3 * frame_rows))
+            .collect();
+        let payloads: Vec<PartialSnapshot> = streams.iter().flat_map(|(_, p)| p.clone()).collect();
+        let (all, expect_passed) = oracle(&grouped_aggs(), &payloads);
+        let bytes: Vec<Vec<u8>> = streams.into_iter().map(|(b, _)| b).collect();
+        let n = all.len() as u64;
+        // (groups, io): resident; spilled; spilled into partitions that split.
+        for (groups, io) in [(100_000, 64), (300, 7), (40, 1)] {
+            let c = config(keys.schema(), 3, groups, io);
+            let (_, uncut) = run(c.clone(), bytes.clone(), 1, 3_000, NEVER).unwrap();
+            // None, a few past an offset, some spanning frames, all of them, and no limit.
+            for (i, (limit, kept)) in [
+                (any(0, Some(0)), 0),
+                (any(7, Some(3)), 10),
+                (
+                    any(0, Some(2 * frame_rows as u64 + 1)),
+                    2 * frame_rows as u64 + 1,
+                ),
+                (any(0, Some(n + 5)), n),
+                (any(5, None), n),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let c = Config {
+                    limit: limit.clone(),
+                    ..c.clone()
+                };
+                let (out, stats) = run(c, bytes.clone(), i as u64 + 2, 3_000, NEVER).unwrap();
+                let (got, passed, _) = read_output(&keys.schema(), &out);
+                let case = format!("{keys:?}, {limit:?}, {groups} groups");
+                let wrong = got.iter().filter(|(k, v)| all.get(*k) != Some(*v)).count();
+                assert_eq!(wrong, 0, "{case}: groups not whole");
+                assert_eq!(got.len() as u64, kept.min(n), "{case}");
+                assert_eq!(passed, expect_passed, "{case}");
+                assert_eq!(stats.reads > 0, uncut.reads > 0, "{case}: spilled alike");
+                // Once it has output them, it rebuilds no more partitions.
+                assert!(stats.rebuilt <= uncut.rebuilt, "{case}");
+                if kept <= 10 && uncut.rebuilt > 1 {
+                    assert!(stats.rebuilt < uncut.rebuilt, "{case}: {stats:?}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_cut_to_any_is_of_a_grouped_query_s_groups_not_pairs() {
+    let ungrouped = Schema::new(
+        0,
+        0,
+        0,
+        vec![AggSpec {
+            kind: 0,
+            column: u32::MAX,
+            agg: Agg::Count,
+        }],
+    )
+    .unwrap();
+    for schema in [ungrouped, Pairs::Numeric.schema()] {
+        let mut c = config(schema, 1, 10, 0);
+        c.limit.cut = Cut::Any;
+        let why = Invalid::Cut;
+        assert_eq!(Reducer::bytes_for(&c), Err(ConfigError::Invalid(why)));
+    }
+    let mut c = config(grouped_schema(), 1, 10, 0);
+    c.limit.cut = Cut::Any;
+    assert!(Reducer::new(c).is_ok());
+}
+
+#[test]
 fn a_tie_waiting_for_room_in_a_frame_is_kept_once() {
     // Every group ties, and more are kept than a frame holds: ties keep arriving at full frames
     // and must wait for the flush.
@@ -1826,7 +1908,7 @@ fn a_tie_waiting_for_room_in_a_frame_is_kept_once() {
     let limit = Limit {
         skip: 0,
         fetch: Some(keep as u64),
-        rank: Some(0),
+        cut: Cut::Rank(0),
         ties: vec![0, 1],
         having: None,
     };
@@ -1858,7 +1940,7 @@ fn a_rank_of_long_tied_keys_keeps_the_top_resident_or_spilled() {
     let limit = |fetch| Limit {
         skip: 0,
         fetch: Some(fetch),
-        rank: Some(0),
+        cut: Cut::Rank(0),
         ties: vec![2, 0, 1],
         having: None,
     };
@@ -1909,7 +1991,7 @@ fn the_rank_reads_its_own_counts_wherever_they_are_in_the_row() {
     let limit = Limit {
         skip: 4,
         fetch: Some(20),
-        rank: Some(1),
+        cut: Cut::Rank(1),
         ties: Vec::new(),
         having: None,
     };
@@ -1941,12 +2023,12 @@ fn a_rank_must_name_a_count_of_a_grouped_query() {
         (ungrouped, 0),
     ] {
         let mut c = config(schema, 1, 10, 0);
-        c.limit.rank = Some(rank);
-        let why = Invalid::Rank;
+        c.limit.cut = Cut::Rank(rank);
+        let why = Invalid::Cut;
         assert_eq!(Reducer::bytes_for(&c), Err(ConfigError::Invalid(why)));
     }
     let mut c = config(grouped_schema(), 1, 10, 0);
-    c.limit.rank = Some(0);
+    c.limit.cut = Cut::Rank(0);
     assert!(Reducer::new(c).is_ok());
 }
 
@@ -1975,11 +2057,11 @@ fn having_drops_groups_before_the_rank_resident_or_spilled() {
             min,
             max,
         });
-        for rank in [None, Some(0)] {
+        for cut in [Cut::None, Cut::Rank(0)] {
             let limit = Limit {
                 skip: 0,
                 fetch: Some(5),
-                rank,
+                cut,
                 ties: vec![0, 1],
                 having,
             };
@@ -2503,7 +2585,7 @@ fn count_distinct_matches_the_oracle_resident_spilled_and_ranked() {
     let top = Limit {
         skip: 3,
         fetch: Some(10),
-        rank: Some(0),
+        cut: Cut::Rank(0),
         ties: vec![1, 0],
         having: None,
     };
@@ -2543,7 +2625,7 @@ fn count_distinct_matches_the_oracle_resident_spilled_and_ranked() {
                 assert_eq!(passed, expect_passed, "{case}");
                 assert_eq!(groups < all_pairs, stats.reads > 0, "{case}: spilled?");
                 // Folded counts are stamped with no limit and no offset.
-                let label = (u32::MAX, 0, limit.rank.is_some());
+                let label = (u32::MAX, 0, matches!(limit.cut, Cut::Rank(_)));
                 assert!(
                     output_labels(&schema, &out).iter().all(|&l| l == label),
                     "{case}"
@@ -2883,7 +2965,7 @@ fn a_spilled_rank_reads_its_runs_once_and_outputs_whole_rows() {
         c.limit = Limit {
             skip: 0,
             fetch,
-            rank: fetch.map(|_| 1),
+            cut: fetch.map_or(Cut::None, |_| Cut::Rank(1)),
             ties: Vec::new(),
             having: None,
         };
@@ -2912,19 +2994,50 @@ fn a_spilled_rank_reads_its_runs_once_and_outputs_whole_rows() {
 }
 
 #[test]
+fn a_cut_to_any_keeps_whole_rows_and_sketches_resident_or_spilled() {
+    // SUM, COUNT(*), AVG and a sketch: the groups a cut to any keeps are as the uncut output has
+    // them, and spilled, it reads fewer runs.
+    let shape = Approx::A3;
+    let mut rng = Rng(32);
+    let snaps = (0..3).map(|_| sketch_snapshot(&mut rng, shape, 60, 30));
+    let (bytes, _) = stream_of(&shape.schema(), snaps.collect());
+    let output = |groups, cut, fetch| {
+        let mut c = config(shape.schema(), 1, groups, 7);
+        c.limit = Limit {
+            fetch: Some(fetch),
+            cut,
+            ..Limit::default()
+        };
+        let (out, stats) = run(c, vec![bytes.clone()], 2, 5_000, NEVER).unwrap();
+        (approx_output(shape, &out).0, stats)
+    };
+    for groups in [1_000, 10] {
+        let (all, uncut) = output(groups, Cut::None, 5);
+        assert_eq!(groups == 10, uncut.reads > 0, "spilled?");
+        let (kept, stats) = output(groups, Cut::Any, 5);
+        assert_eq!(kept.len(), 5, "{groups}");
+        assert!(kept.iter().all(|(k, v)| all.get(k) == Some(v)), "{groups}");
+        assert!(stats.reads <= uncut.reads, "{groups}");
+        if uncut.reads > 0 {
+            assert!(stats.reads < uncut.reads, "{stats:?} against {uncut:?}");
+        }
+    }
+}
+
+#[test]
 fn a_rank_cannot_name_an_approx_distinct() {
     let mut c = config(Approx::A3.schema(), 1, 10, 0);
     let rank = |rank| Limit {
         skip: 0,
         fetch: Some(10),
-        rank: Some(rank),
+        cut: Cut::Rank(rank),
         ties: Vec::new(),
         having: None,
     };
     c.limit = rank(1);
     assert!(Reducer::bytes_for(&c).is_ok());
     c.limit = rank(3);
-    let invalid = Err(ConfigError::Invalid(Invalid::Rank));
+    let invalid = Err(ConfigError::Invalid(Invalid::Cut));
     assert_eq!(Reducer::bytes_for(&c).map(drop), invalid);
 }
 
@@ -2967,7 +3080,9 @@ fn a_reducer_opens_below_bytes_for_and_a_full_one_holds_all_of_it() {
             c.limit = Limit {
                 skip: 9,
                 fetch,
-                rank: count.filter(|_| schema.grouped()),
+                cut: count
+                    .filter(|_| schema.grouped())
+                    .map_or(Cut::None, Cut::Rank),
                 ties: Vec::new(),
                 having: None,
             };
@@ -3592,7 +3707,7 @@ fn every_group_of_pairs_is_output_once_however_its_pairs_split() {
     let top = Limit {
         skip: 0,
         fetch: Some(3),
-        rank: Some(0),
+        cut: Cut::Rank(0),
         ties: vec![0],
         having: None,
     };
@@ -3624,11 +3739,14 @@ fn every_group_of_pairs_is_output_once_however_its_pairs_split() {
                         let case = format!(
                             "{shape:?}, {order}, {hashing}, {groups} pairs, {limit:?}: {stats:?}"
                         );
-                        match (limit.rank, shape.groups()) {
-                            (None, _) => assert_same(&got, &expect, &case),
-                            (Some(_), Some(keys)) => assert_top(keys, &got, &expect, &limit, &case),
+                        match (limit.cut, shape.groups()) {
+                            (Cut::None, _) => assert_same(&got, &expect, &case),
+                            (Cut::Any, _) => unreachable!("pairs take no cut to any"),
+                            (Cut::Rank(_), Some(keys)) => {
+                                assert_top(keys, &got, &expect, &limit, &case)
+                            }
                             // Groups 0, 1 and 2 hold the most values, and rank first.
-                            (Some(_), None) => {
+                            (Cut::Rank(_), None) => {
                                 let mut heavy: Vec<_> = expect.iter().collect();
                                 heavy.sort_by_key(|(_, stats)| std::cmp::Reverse(stats[0].0));
                                 let kept = heavy[..3].iter().all(|(k, v)| got.get(*k) == Some(*v));

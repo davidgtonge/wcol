@@ -26,7 +26,7 @@ use wcol_aggregate::pack::CANONICAL;
 use wcol_aggregate::schema::{put_key, AggSpec, Part, Schema};
 use wcol_aggregate::stream::{write_header, FrameKind, HEADER_BYTES, MAX_FRAME};
 use wcol_aggregate::table::Batch;
-use wcol_aggregate::{Limit, ReduceStats};
+use wcol_aggregate::{Cut, Limit, ReduceStats};
 
 const RUNS: usize = 3;
 
@@ -297,7 +297,7 @@ fn main() {
             config.limit = Limit {
                 skip: 0,
                 fetch: Some(keep),
-                rank: Some(0),
+                cut: Cut::Rank(0),
                 ties: Vec::new(),
                 having: None,
             };

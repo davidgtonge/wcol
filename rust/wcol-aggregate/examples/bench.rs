@@ -30,7 +30,7 @@ use wcol_aggregate::stream::{HEADER_BYTES, MAX_FRAME};
 use wcol_data::wcs::{encode_frame, FRAME_END, FRAME_PARTIAL};
 
 use host::{mib, run, Rng};
-use wcol_aggregate::{Limit, Reducer};
+use wcol_aggregate::{Cut, Limit, Reducer};
 
 const RUNS: usize = 3;
 
@@ -279,7 +279,7 @@ fn shapes(scale: usize) -> Vec<Shape> {
     let top = |skip, fetch| Limit {
         skip,
         fetch: Some(fetch),
-        rank: Some(0),
+        cut: Cut::Rank(0),
         ties: Vec::new(),
         having: None,
     };
@@ -440,10 +440,10 @@ fn main() {
             stats.reads,
             output_groups(&schema, &out),
         );
-        if shape.limit.rank.is_some() {
+        if matches!(shape.limit.cut, Cut::Rank(_)) {
             let uncut = wcol_aggregate::Config {
                 limit: Limit {
-                    rank: None,
+                    cut: Cut::None,
                     ..shape.limit.clone()
                 },
                 ..config.clone()

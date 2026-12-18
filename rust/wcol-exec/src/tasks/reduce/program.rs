@@ -6,7 +6,7 @@ use crate::program::codec::{
 };
 use crate::program::stream_program::PlanCursor;
 use crate::program::types::AggExpr;
-use wcol_aggregate::CountBound;
+use wcol_aggregate::{CountBound, Cut};
 use wcol_data::catalog::CatalogColumn;
 use wcol_data::error::{WcolError, WcolResult};
 
@@ -20,7 +20,7 @@ pub fn encode_hash_reducer_body(program: &HashReducerProgram, out: &mut Vec<u8>)
         aggregates,
         skip,
         fetch,
-        rank,
+        cut,
         ties,
         having,
         spill,
@@ -36,7 +36,7 @@ pub fn encode_hash_reducer_body(program: &HashReducerProgram, out: &mut Vec<u8>)
         }
         None => out.push(0),
     }
-    push_u32(out, rank.unwrap_or(u32::MAX));
+    push_u32(out, encode_cut(*cut));
     push_u32(out, ties.len() as u32);
     for &part in ties {
         push_u32(out, part);
@@ -71,7 +71,8 @@ pub struct HashReducerProgram {
     pub aggregates: Vec<AggExpr>,
     pub skip: u64,
     pub fetch: Option<u64>,
-    pub rank: Option<u32>,
+    /// Which groups it outputs under the LIMIT: a cut only where its groups are whole.
+    pub cut: Cut,
     /// The group-by positions that order groups tied on the rank's count, each ascending with
     /// NULLs last ([`wcol_aggregate::Limit::ties`]).
     pub ties: Vec<u32>,
@@ -97,10 +98,7 @@ pub fn decode_hash_reducer_program(cur: &mut PlanCursor<'_>) -> WcolResult<HashR
         0 => None,
         _ => Some(cur.u64()?),
     };
-    let rank = match cur.u32()? {
-        u32::MAX => None,
-        rank => Some(rank),
-    };
+    let cut = decode_cut(cur.u32()?);
     let ties = (0..cur.u32()?)
         .map(|_| cur.u32())
         .collect::<WcolResult<Vec<u32>>>()?;
@@ -133,12 +131,33 @@ pub fn decode_hash_reducer_program(cur: &mut PlanCursor<'_>) -> WcolResult<HashR
         aggregates,
         skip,
         fetch,
-        rank,
+        cut,
         ties,
         having,
         spill,
         emit_aggregates,
     })
+}
+
+/// A cut is one `u32` on the wire, as a rank alone was: the rank's aggregate, or one of these,
+/// which no aggregate's index is.
+const CUT_NONE: u32 = u32::MAX;
+const CUT_ANY: u32 = u32::MAX - 1;
+
+fn encode_cut(cut: Cut) -> u32 {
+    match cut {
+        Cut::None => CUT_NONE,
+        Cut::Any => CUT_ANY,
+        Cut::Rank(aggregate) => aggregate as u32,
+    }
+}
+
+fn decode_cut(word: u32) -> Cut {
+    match word {
+        CUT_NONE => Cut::None,
+        CUT_ANY => Cut::Any,
+        aggregate => Cut::Rank(aggregate as usize),
+    }
 }
 
 /// A table's spill target: bytes the plan fixed, or none of the plan's own, the host sizing the

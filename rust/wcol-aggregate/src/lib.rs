@@ -137,13 +137,27 @@ pub struct Config {
 pub struct Limit {
     pub skip: u64,
     pub fetch: Option<u64>,
-    /// An index into the schema's aggregates, which must be a COUNT or COUNT(DISTINCT) of a
-    /// grouped query.
-    pub rank: Option<usize>,
+    pub cut: Cut,
     /// The output's key parts that order groups of one count, each ascending with NULLs last,
     /// as the query's ORDER BY does; groups they leave tied go by canonical key.
     pub ties: Vec<usize>,
     pub having: Option<CountBound>,
+}
+
+/// Which groups a reducer outputs under a LIMIT. A cut drops groups, so the planner gives one
+/// only to a reducer whose groups are whole.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Cut {
+    /// Every group: the LIMIT only labels the frames.
+    #[default]
+    None,
+    /// Any `skip + fetch` groups, as an unordered LIMIT may return: the first the reducer
+    /// outputs, after which it reads no more of its spilled partitions. Only a grouped query's
+    /// groups, not pairs, which fold as they are output.
+    Any,
+    /// The first `skip + fetch` groups by the count of an aggregate, an index into the schema's
+    /// aggregates, which must be a COUNT or COUNT(DISTINCT) of a grouped query: the rank.
+    Rank(usize),
 }
 
 /// A HAVING over one COUNT of a grouped query, which has no COUNT(DISTINCT): the groups whose
@@ -443,8 +457,9 @@ pub enum Invalid {
     Groups,
     /// `start_groups` is outside `1..=groups`.
     StartGroups,
-    /// The rank names something other than a COUNT of a grouped query.
-    Rank,
+    /// The rank names something other than a COUNT of a grouped query, or a cut to any groups
+    /// is of an ungrouped query's or of pairs.
+    Cut,
     /// The tie order names a part past the output's key parts.
     Ties,
     /// A HAVING over something other than a COUNT of a grouped query, or with a COUNT(DISTINCT),
@@ -604,6 +619,8 @@ pub struct Reducer {
     /// left for the next (its key this many bytes, in `ws.folded`).
     fold: spill::Fold,
     carried: Option<usize>,
+    /// The groups a cut to any may still output ([`Cut::Any`]).
+    owed: Option<usize>,
     /// The host has taken an output frame, so later ones carry no `passed_rows`.
     frame_sent: bool,
     phase: Phase,
@@ -664,6 +681,8 @@ struct Dims {
     sink_sketches: usize,
     /// The cut to the top groups, when the query ranks them.
     rank: Option<Rank>,
+    /// The groups a cut to any outputs at most.
+    any: Option<usize>,
 }
 
 /// Output only the `keep` first groups in rank order, the count being word `word` of a row;
@@ -1039,6 +1058,7 @@ impl Reducer {
             rebuild: None,
             fold: spill::Fold::Ends,
             carried: None,
+            owed: dims.any,
             frame_sent: false,
             phase: Phase::Receiving,
             pending: None,
@@ -1554,10 +1574,13 @@ fn dims(config: &Config) -> Result<Dims, ConfigError> {
         return Err(invalid(Invalid::SketchBytes));
     }
     let limit = &config.limit;
-    if let Some(rank) = limit.rank {
-        if !out.grouped() || out.aggs().get(rank) != Some(&agg::Agg::Count) {
-            return Err(invalid(Invalid::Rank));
-        }
+    let cuts = match limit.cut {
+        Cut::None => true,
+        Cut::Any => out.grouped() && !s.pairs(),
+        Cut::Rank(rank) => out.grouped() && out.aggs().get(rank) == Some(&agg::Agg::Count),
+    };
+    if !cuts {
+        return Err(invalid(Invalid::Cut));
     }
     if limit.ties.iter().any(|&part| part >= out.key_parts()) {
         return Err(invalid(Invalid::Ties));
@@ -1594,14 +1617,19 @@ fn dims(config: &Config) -> Result<Dims, ConfigError> {
             .fetch
             .map_or(u32::MAX, |n| u32::try_from(n).unwrap_or(u32::MAX)),
         offset: u32::try_from(limit.skip).unwrap_or(u32::MAX),
-        ranked: limit.rank.is_some(),
+        ranked: matches!(limit.cut, Cut::Rank(_)),
     };
     // A cut only under a limit below `u32::MAX`, to the label's `offset + limit`
-    // groups, and not at all when that is 0.
-    let rank = match limit.rank {
-        Some(agg) if label.limit != u32::MAX => {
-            let keep = u64::from(label.offset) + u64::from(label.limit);
-            let keep = usize::try_from(keep).map_err(|_| ConfigError::TooLarge)?;
+    // groups; a rank not at all when that is 0.
+    let keep = match label.limit {
+        u32::MAX => None,
+        n => Some(
+            usize::try_from(u64::from(label.offset) + u64::from(n))
+                .map_err(|_| ConfigError::TooLarge)?,
+        ),
+    };
+    let rank = match (limit.cut, keep) {
+        (Cut::Rank(agg), Some(keep)) => {
             let word = agg::row_words(&s.aggs()[..agg]);
             let arena = rank::arena_bytes(out, row_words, s.max_sketch_bytes(), keep)
                 .ok_or(ConfigError::TooLarge)?;
@@ -1609,6 +1637,7 @@ fn dims(config: &Config) -> Result<Dims, ConfigError> {
         }
         _ => None,
     };
+    let any = keep.filter(|_| limit.cut == Cut::Any);
     let (label, folded_key) = match s.keys() {
         Keys::Groups(_) => (label, None),
         // Folded COUNT(DISTINCT)s are stamped with no limit or offset: a group's values
@@ -1634,6 +1663,7 @@ fn dims(config: &Config) -> Result<Dims, ConfigError> {
         folded_key,
         sink_sketches: if written.sketches() > 0 { payload } else { 0 },
         rank,
+        any,
     })
 }
 

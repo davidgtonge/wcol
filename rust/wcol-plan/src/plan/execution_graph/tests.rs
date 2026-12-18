@@ -2,6 +2,7 @@ use super::*;
 use crate::plan::refusal::Refusal;
 use crate::plan::{plan_query_graph, CrossSlot, PhysicalPlannerConfig, Tables};
 use std::path::PathBuf;
+use wcol_aggregate::Cut;
 use wcol_exec::program::stream_program::{OP_FINALISE, OP_HASH_REDUCER, OP_SCAN, PROGRAM_TAG};
 use wcol_exec::program::types::NodeId;
 use wcol_exec::tasks::finalise::FinaliseInput;
@@ -331,7 +332,7 @@ fn count_by_a(spill: Option<(u64, u32)>) -> HashReducerProgram {
         }],
         skip: 0,
         fetch: Some(10),
-        rank: Some(0),
+        cut: Cut::Rank(0),
         ties: vec![0],
         spill: spill.map(|(target, partition)| (SpillTarget::Bytes(target), partition)),
         emit_aggregates: None,
@@ -360,9 +361,9 @@ fn a_reducer_ranks_only_what_fits() {
         ..count_by_a(Some((1 << 20, 0)))
     };
     let big = hash_reducer(big, true).unwrap();
-    assert_eq!((big.rank, big.ties), (None, vec![]));
+    assert_eq!((big.cut, big.ties), (Cut::None, vec![]));
     let small = hash_reducer(count_by_a(Some((1 << 20, 0))), true).unwrap();
-    assert_eq!((small.rank, small.ties), (Some(0), vec![0]));
+    assert_eq!((small.cut, small.ties), (Cut::Rank(0), vec![0]));
 }
 
 #[test]
@@ -377,7 +378,7 @@ fn each_partitions_reducer_spills_to_its_own_session() {
     .unwrap();
     assert_eq!(decoded.spill, Some((SpillTarget::Bytes(1 << 20), 3)));
     assert_eq!(decoded.group_by, reducer.group_by);
-    assert_eq!(decoded.rank, reducer.rank);
+    assert_eq!(decoded.cut, reducer.cut);
     assert_eq!(decoded.ties, reducer.ties);
 }
 
@@ -672,7 +673,9 @@ fn having_goes_where_groups_are_whole() {
     let (exec, _) = built(&sql, 2, None);
     let on = reducers(&exec);
     assert_eq!(on.len(), 2);
-    assert!(on.iter().all(|r| r.having == bound && r.rank == Some(0)));
+    assert!(on
+        .iter()
+        .all(|r| r.having == bound && r.cut == Cut::Rank(0)));
     assert_eq!(merging(&exec), None);
     // Two families each hold part of a group: only the finaliser's merge sees it whole, and no
     // reducer ranks what HAVING has yet to drop.
@@ -683,7 +686,7 @@ fn having_goes_where_groups_are_whole() {
     let (exec, _) = built(&sql, 2, None);
     let on = reducers(&exec);
     assert_eq!(on.len(), 4);
-    assert!(on.iter().all(|r| r.having.is_none() && r.rank.is_none()));
+    assert!(on.iter().all(|r| r.having.is_none() && r.cut == Cut::None));
     assert_eq!(merging(&exec), bound);
     // A gather's finaliser merges the scans' partials into whole groups.
     let (exec, _) = built(
@@ -693,6 +696,54 @@ fn having_goes_where_groups_are_whole() {
     );
     assert_eq!(opcodes(&exec), [OP_SCAN, OP_FINALISE]);
     assert_eq!(merging(&exec), bound);
+}
+
+#[test]
+fn reducers_of_whole_groups_cut_them_to_any_under_an_unordered_limit() {
+    let cuts = |sql: &str| -> Vec<(Cut, u64, Option<u64>)> {
+        let (exec, _) = built(sql, 2, None);
+        graph_tasks(&exec)
+            .iter()
+            .filter_map(|task| match &task.program {
+                TaskProgram::Reducer(r) => Some((r.cut, r.skip, r.fetch)),
+                _ => None,
+            })
+            .collect()
+    };
+    let any = |skip, fetch| vec![(Cut::Any, skip, Some(fetch)); 2];
+    let none = |skip, fetch| vec![(Cut::None, skip, fetch); 2];
+    for (sql, expect) in [
+        // No order: any `skip + fetch` groups, HAVING dropping groups first on the reducer.
+        ("SELECT a, COUNT(*) FROM flat GROUP BY a LIMIT 3", any(0, 3)),
+        (
+            "SELECT b, SUM(a) FROM flat GROUP BY b LIMIT 3 OFFSET 2",
+            any(2, 3),
+        ),
+        (
+            "SELECT a, COUNT(*) FROM flat GROUP BY a HAVING COUNT(*) > 2 LIMIT 3",
+            any(0, 3),
+        ),
+        // An order the reducers cannot rank by, no LIMIT, and pairs, which a reducer folds
+        // only as it outputs them: every group.
+        (
+            "SELECT b, SUM(a) AS s FROM flat GROUP BY b ORDER BY s LIMIT 3",
+            none(0, Some(3)),
+        ),
+        (
+            "SELECT a, COUNT(*) FROM flat GROUP BY a ORDER BY a LIMIT 3",
+            none(0, Some(3)),
+        ),
+        ("SELECT a, COUNT(*) FROM flat GROUP BY a", none(0, None)),
+        (
+            "SELECT a, COUNT(DISTINCT b) FROM flat GROUP BY a LIMIT 3",
+            none(0, Some(3)),
+        ),
+    ] {
+        assert_eq!(cuts(sql), expect, "{sql}");
+    }
+    // Two families each hold part of a group: no reducer may drop one.
+    let mixed = cuts("SELECT a, COUNT(*), COUNT(DISTINCT b) FROM flat GROUP BY a LIMIT 3");
+    assert_eq!(mixed, vec![(Cut::None, 0, Some(3)); 4]);
 }
 
 #[test]
@@ -961,7 +1012,9 @@ fn every_clickbench_count_by_a_limit_ranks_with_its_keys() {
     };
     let mut ranked: Vec<&str> = reducers
         .iter()
-        .filter(|(_, reducer)| hash_reducer(reducer.clone(), true).is_ok_and(|r| r.rank.is_some()))
+        .filter(|(_, reducer)| {
+            hash_reducer(reducer.clone(), true).is_ok_and(|r| matches!(r.cut, Cut::Rank(_)))
+        })
         .map(|(label, _)| label.as_str())
         .collect();
     ranked.sort_unstable();

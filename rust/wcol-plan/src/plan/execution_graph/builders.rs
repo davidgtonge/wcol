@@ -1,11 +1,11 @@
 //! Execution graphs per plan shape: aggregate, hash, row, Parquet parts and range sort.
 
 use super::*;
-use crate::plan::logical::Aggregate;
-use crate::plan::physical_plan::Merge;
+use crate::plan::physical_plan::{Merge, Sink};
 use crate::plan::refusal::Refusal;
 use wcol_aggregate::Cut;
 use wcol_exec::program::types::{AggExpr, AggKind, GroupValue, SortKey, SortTarget};
+use wcol_exec::tasks::scan::program::scan_computations;
 
 /// `programs` as tasks `0..` in order, each on its node's slot, or all on the coordinator's
 /// when `colocated`.
@@ -52,11 +52,20 @@ fn edges_to_root(
         .collect()
 }
 
+/// What a root running `steps` sends on: Parquet when they write it.
 fn root_output(steps: &[CoordinatorStep]) -> RootOutputKind {
     if exports_parquet(steps) {
         RootOutputKind::Parquet
     } else {
         RootOutputKind::Rows
+    }
+}
+
+/// What a finaliser sends on to `sink`.
+fn sink_output(sink: Sink) -> RootOutputKind {
+    match sink {
+        Sink::Rows => RootOutputKind::Rows,
+        Sink::Parquet { .. } => RootOutputKind::Parquet,
     }
 }
 
@@ -74,7 +83,6 @@ pub(crate) fn build_aggregate_graph(
     let producer_count = programs.len() as u32;
     check_stream_pool_layout(0, 1, "gather scan")?;
     check_stream_pool_layout(producer_count, 1, "gather finalizer")?;
-    let root_output = root_output(&steps);
     // A gather's scans send their partials straight to the finaliser.
     let aggregate = &merge.aggregate;
     let catalog = first.program.catalog.clone();
@@ -107,22 +115,12 @@ pub(crate) fn build_aggregate_graph(
         fetched_bytes: 0,
         work: None,
     });
-    Ok(execution_graph(tasks, edges, reduce_id, root_output))
-}
-
-/// Computations the scans actually combine. The graph follows the scan program: each
-/// `Combine` of its scans, or the aggregate's one.
-fn scan_families(programs: &[NodeProgram], aggregate: &Aggregate) -> Vec<(Vec<u32>, Vec<AggExpr>)> {
-    let combines = programs
-        .first()
-        .map_or(&[][..], |scan| scan.program.output.combines());
-    if combines.is_empty() {
-        return vec![(aggregate.group_by.clone(), aggregate.aggregates.clone())];
-    }
-    combines
-        .iter()
-        .map(|c| (c.group_by.clone(), c.aggregates.clone()))
-        .collect()
+    Ok(execution_graph(
+        tasks,
+        edges,
+        reduce_id,
+        sink_output(merge.sink),
+    ))
 }
 
 /// The task at the root of `producer_count` streams of row frames, a row query's, a late
@@ -223,7 +221,8 @@ pub(crate) fn build_hash_graph(
     let scan_count = programs.len() as u32;
     let catalog = first.program.catalog.clone();
     let aggregate = &merge.aggregate;
-    let families = scan_families(&programs, aggregate);
+    // The computations each scan combines, one output port per partition each.
+    let families = scan_computations(&aggregate.group_by, &aggregate.aggregates);
     let family_count = families.len() as u32;
     let scan_ports = partitions.saturating_mul(family_count);
     check_stream_pool_layout(0, scan_ports, "hash scan")?;
@@ -284,7 +283,7 @@ pub(crate) fn build_hash_graph(
             });
         }
     }
-    let root_output = root_output(&steps);
+    let root_output = sink_output(merge.sink);
     let mut edges =
         Vec::with_capacity(scan_count as usize * scan_ports as usize + scan_ports as usize);
     for scan in &tasks[..scan_count as usize] {
@@ -318,8 +317,7 @@ pub(crate) fn build_hash_graph(
     // ungrouped COUNT(DISTINCT)'s one count is spread over every partition: its counts are
     // added by the one merging finaliser below. So is a HAVING the reducers cannot apply, as
     // only that finaliser sees each group whole.
-    let shards = keys == aggregate.group_by && (whole || having.is_none());
-    if hash_parquet_shard_export(&steps, root_output) && shards {
+    if merge.shards() && keys == aggregate.group_by && (whole || having.is_none()) {
         let export_base = tasks.len() as u32;
         for partition in 0..partitions {
             let program = v2_finaliser(family_count, FinaliseInput::Stream)?;
@@ -427,7 +425,7 @@ pub(super) fn unordered_limit(merge: &Merge) -> bool {
 /// Only a descending `Count` or `CountStar` first, with a limit, its ties ordered by group
 /// keys, and no `COUNT(DISTINCT)` hiding in the same aggregate. Anything else still emits every
 /// group.
-pub(crate) fn rank_count_aggregate(keys: &[u32], merge: &Merge) -> Option<(u32, Vec<u32>)> {
+pub(super) fn rank_count_aggregate(keys: &[u32], merge: &Merge) -> Option<(u32, Vec<u32>)> {
     let group_by = merge.aggregate.group_by.as_slice();
     // A distinct count is final on a reducer only when the exchange kept each group whole.
     let groups_whole = !group_by.is_empty() && keys == group_by;

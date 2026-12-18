@@ -27,8 +27,9 @@ pub enum Shape {
         project: Option<Vec<u32>>,
         sink: Sink,
     },
-    /// A sorted export on two or more nodes: the scans split their rows by `sort` at `splits`,
-    /// and each of `splits.len() + 1` range workers sorts its range, projects it and writes it.
+    /// A sorted export without LIMIT or OFFSET on two or more nodes: the scans split their rows
+    /// by `sort` at `splits`, and each of `splits.len() + 1` range workers sorts its range,
+    /// projects it and writes it.
     RangeSort {
         sort: Vec<SortKey>,
         splits: Vec<Vec<Literal>>,
@@ -54,6 +55,14 @@ pub struct Merge {
     pub sort: Vec<SortKey>,
     pub limit: Option<Limit>,
     pub sink: Sink,
+}
+
+impl Merge {
+    /// Whether the groups may go out as a Parquet shard per hash partition: an export without
+    /// ORDER BY or LIMIT, which no one writer needs to see whole.
+    pub fn shards(&self) -> bool {
+        matches!(self.sink, Sink::Parquet { .. }) && self.sort.is_empty() && self.limit.is_none()
+    }
 }
 
 /// Where a graph's root sends the rows it finishes.
@@ -224,43 +233,24 @@ pub(super) fn plan_shape(
 ) -> Result<Shape, PlanError> {
     let ordered = !plan.sort.is_empty() || plan.limit.is_some();
     let written = config.parquet_row_group_rows;
-    let parts = written.filter(|_| plan.aggregate().is_none() && !ordered);
     if !config.partition_columns.is_empty() {
         if written.is_none() {
             return Err(PlanError::Unsupported(
                 "partitionBy requires a parquet sink",
             ));
         }
-        if parts.is_none() {
+        if plan.aggregate().is_some() || ordered {
             return Err(PlanError::Unsupported(
                 "partitionBy is only supported on scan, filter, and projection",
             ));
         }
     }
-    let sink = match written.filter(|_| parts.is_none()) {
+    let sink = match written {
         Some(row_group_rows) => Sink::Parquet { row_group_rows },
         None => Sink::Rows,
     };
-    // An aggregate written without ORDER BY or LIMIT goes out as a shard per partition.
-    let shards = sink != Sink::Rows && !ordered;
-    let hash = hash_exchange_for(
-        plan,
-        &config.hash_aggregate,
-        estimated_groups,
-        source_rows,
-        metadata,
-        shards,
-    )?;
-    let range = match sink {
-        Sink::Parquet { row_group_rows } => {
-            let bytes = source_rows.saturating_mul(16);
-            range_exchange_for(plan, node_count, bytes, metadata)?
-                .map(|splits| (splits, row_group_rows))
-        }
-        Sink::Rows => None,
-    };
     let (sort, limit) = (plan.sort.clone(), plan.limit);
-    Ok(match &plan.body {
+    let project = match &plan.body {
         Body::Aggregate(aggregate) => {
             let merge = Merge {
                 aggregate: aggregate.clone(),
@@ -268,33 +258,55 @@ pub(super) fn plan_shape(
                 limit,
                 sink,
             };
-            match hash {
+            let hash = hash_exchange_for(
+                plan,
+                &config.hash_aggregate,
+                estimated_groups,
+                source_rows,
+                metadata,
+                merge.shards(),
+            )?;
+            return Ok(match hash {
                 Some((keys, partitions)) => Shape::Hash {
                     keys,
                     partitions,
                     merge,
                 },
                 None => Shape::Gather(merge),
-            }
+            });
         }
-        Body::Rows { project } => match (parts, range) {
-            (Some(row_group_rows), _) => Shape::Parts {
-                project: project.clone(),
-                row_group_rows,
-                partition_columns: config.partition_columns.clone(),
-            },
-            (None, Some((splits, row_group_rows))) => Shape::RangeSort {
+        Body::Rows { project } => project.clone(),
+    };
+    let Sink::Parquet { row_group_rows } = sink else {
+        return Ok(Shape::Rows {
+            sort,
+            limit,
+            project,
+            sink,
+        });
+    };
+    if !ordered {
+        return Ok(Shape::Parts {
+            project,
+            row_group_rows,
+            partition_columns: config.partition_columns.clone(),
+        });
+    }
+    let bytes = source_rows.saturating_mul(16);
+    Ok(
+        match range_exchange_for(plan, node_count, bytes, metadata)? {
+            Some(splits) => Shape::RangeSort {
                 sort,
                 splits,
-                project: project.clone(),
+                project,
                 row_group_rows,
             },
-            (None, None) => Shape::Rows {
+            None => Shape::Rows {
                 sort,
                 limit,
-                project: project.clone(),
+                project,
                 sink,
             },
         },
-    })
+    )
 }

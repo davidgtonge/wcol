@@ -298,16 +298,6 @@ pub fn parquet_export_shard_task_ids(tasks: &[ExecutionTask], edges: &[Execution
     ids
 }
 
-fn hash_parquet_shard_export(steps: &[CoordinatorStep], root_output: RootOutputKind) -> bool {
-    root_output == RootOutputKind::Parquet
-        && !steps.iter().any(|step| {
-            matches!(
-                step,
-                CoordinatorStep::Sort { .. } | CoordinatorStep::Limit { .. }
-            )
-        })
-}
-
 mod builders;
 #[cfg(test)]
 mod tests;

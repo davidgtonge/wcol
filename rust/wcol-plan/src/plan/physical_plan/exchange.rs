@@ -2,20 +2,17 @@
 
 use super::*;
 
-/// The split points of the range exchange of a sorted Parquet export written by one root on
-/// two or more nodes. Each range worker sorts and writes one slice of the answer. Not for an
-/// aggregate, nor for a LIMIT or OFFSET, which counts rows from the start of the whole answer,
-/// which no range worker sees: such an export sorts at one root, as a row top-k does.
+/// The split points of the range exchange of a sorted Parquet export of rows on two or more
+/// nodes. Each range worker sorts and writes one slice of the answer. Not for a LIMIT or
+/// OFFSET, which counts rows from the start of the whole answer, which no range worker sees:
+/// such an export sorts at one root, as a row top-k does.
 pub(super) fn range_exchange_for(
     plan: &WcolLogicalPlan,
     node_count: usize,
     estimated_sort_bytes: u64,
     metadata: &ParquetMetadataCatalog,
 ) -> Result<Option<Vec<Vec<Literal>>>, PlanError> {
-    if node_count < 2 || plan.aggregate().is_some() || plan.limit.is_some() {
-        return Ok(None);
-    }
-    if plan.sort.is_empty() {
+    if node_count < 2 || plan.limit.is_some() {
         return Ok(None);
     }
     let partitions = crate::plan::range_sort::partition_count_for_sort(

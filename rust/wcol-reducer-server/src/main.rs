@@ -1,8 +1,10 @@
 //! A hash reducer served over HTTP: one reducer per process (one per container).
 //!
 //! - `POST /start?inputs=N`: body is the reducer program; opens the reducer.
-//! - `PUT /input/{i}`: a scan edge's stream, streamed in; its end ends port `i`.
+//! - `PUT /input/{i}`: a scan edge's stream, streamed in; its end ends port `i`, and a read
+//!   error fails the reducer.
 //! - `POST /absent/{i}`: scan `i` finished without opening this partition.
+//! - Each port takes one `PUT /input/{i}` or one `POST /absent/{i}`; a second gets 409.
 //! - `GET /output`: the reducer's output stream; ends when the reducer does.
 //! - `GET /status`: `running` (with each open port), `ok` or `error: ...`; the host checks it
 //!   once output ends.
@@ -43,6 +45,8 @@ enum Status {
 
 #[derive(Default)]
 struct Job {
+    /// Each port's sender until a request claims it: the claim owns it, and drops it when its
+    /// edge ends or breaks, so the engine sees a broken edge as one that closed unended.
     edges: Vec<Option<SyncSender<Edge>>>,
     wake: Option<SyncSender<()>>,
     output: Option<Receiver<Vec<u8>>>,
@@ -133,13 +137,10 @@ fn handle(state: &Arc<State>, request: Request<'_>) -> Reply {
         (Method::Post, "/stop") => std::process::exit(0),
         (Method::Post, "/start") => start(state, &url, request.body),
         (Method::Get, "/output") => output(state),
-        (Method::Put, route) if route.starts_with("/input/") => {
-            input(state, port_of(route), request.body)
-        }
-        (Method::Post, route) if route.starts_with("/absent/") => {
-            send(state, port_of(route), Edge::Absent)
-                .map_or_else(|e| text(400, &e), |()| text(200, "ok"))
-        }
+        (Method::Put, route) if route.starts_with("/input/") => claim(state, port_of(route))
+            .map_or_else(|refused| refused, |port| input(&port, request.body)),
+        (Method::Post, route) if route.starts_with("/absent/") => claim(state, port_of(route))
+            .map_or_else(|refused| refused, |port| sent(port.send(Edge::Absent))),
         _ => text(404, "not found"),
     }
 }
@@ -209,58 +210,79 @@ fn open_job(state: &Arc<State>, inputs: usize, body: &mut dyn Read) -> Result<()
     Ok(())
 }
 
-fn input(state: &State, port: Option<usize>, reader: &mut dyn Read) -> Reply {
-    let Some(port) = port else {
-        return text(400, "bad input port");
-    };
-    if let Some(stat) = state.job.lock().expect("job").ports.get(port) {
-        stat.set(PortState::Opened);
-    }
+/// An input port a request has claimed: its sender, the engine's wake, and its stat.
+struct Claimed {
+    port: usize,
+    sender: SyncSender<Edge>,
+    wake: Option<SyncSender<()>>,
+    ports: Arc<Vec<PortStat>>,
+}
+
+/// Claim input port `port` for one request: its edge's stream or its absence. A port is
+/// claimed once; a second request for it, a retried edge included, gets 409 rather than
+/// being appended to the first or dropped after it.
+fn claim(state: &State, port: Option<usize>) -> Result<Claimed, Reply> {
+    let port = port.ok_or_else(|| text(400, "bad input port"))?;
+    let mut job = state.job.lock().expect("job");
+    let sender = job
+        .edges
+        .get_mut(port)
+        .ok_or_else(|| text(400, &format!("no input port {port}")))?
+        .take()
+        .ok_or_else(|| text(409, &format!("input port {port} was already claimed")))?;
+    Ok(Claimed {
+        port,
+        sender,
+        wake: job.wake.clone(),
+        ports: Arc::clone(&job.ports),
+    })
+}
+
+/// Stream an edge into its claimed port. A read error drops the port's sender before its end,
+/// which fails the reducer: "scan edge i closed before it ended".
+fn input(edge: &Claimed, reader: &mut dyn Read) -> Reply {
+    edge.ports[edge.port].set(PortState::Opened);
     let mut buf = vec![0u8; READ_CHUNK];
     loop {
         match reader.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => {
-                if let Err(e) = send(state, Some(port), Edge::Bytes(buf[..n].to_vec())) {
+                if let Err(e) = edge.send(Edge::Bytes(buf[..n].to_vec())) {
                     return text(409, &e);
                 }
             }
-            Err(e) => return text(400, &format!("edge {port} read: {e}")),
+            Err(e) => return text(400, &format!("edge {} read: {e}", edge.port)),
         }
     }
-    send(state, Some(port), Edge::End).map_or_else(|e| text(409, &e), |()| text(200, "ok"))
+    sent(edge.send(Edge::End))
 }
 
-/// Deliver to port `i`'s edge and wake the engine. Blocks while the edge is full.
-fn send(state: &State, port: Option<usize>, edge: Edge) -> Result<(), String> {
-    let port = port.ok_or("bad port")?;
-    let (sender, wake, ports) = {
-        let job = state.job.lock().expect("job");
-        let sender = job
-            .edges
-            .get(port)
-            .and_then(Clone::clone)
-            .ok_or_else(|| format!("no input port {port}"))?;
-        (sender, job.wake.clone(), Arc::clone(&job.ports))
-    };
-    let stat = &ports[port];
-    let after = match &edge {
-        Edge::Bytes(bytes) => {
-            stat.bytes.fetch_add(bytes.len() as u64, Ordering::Relaxed);
-            PortState::Receiving
+fn sent(result: Result<(), String>) -> Reply {
+    result.map_or_else(|e| text(409, &e), |()| text(200, "ok"))
+}
+
+impl Claimed {
+    /// Deliver to the port's edge and wake the engine. Blocks while the edge is full.
+    fn send(&self, edge: Edge) -> Result<(), String> {
+        let stat = &self.ports[self.port];
+        let after = match &edge {
+            Edge::Bytes(bytes) => {
+                stat.bytes.fetch_add(bytes.len() as u64, Ordering::Relaxed);
+                PortState::Receiving
+            }
+            Edge::End => PortState::Ended,
+            Edge::Absent => PortState::Absent,
+        };
+        stat.set(PortState::Blocked);
+        self.sender
+            .send(edge)
+            .map_err(|_| "reducer is not running".to_string())?;
+        stat.set(after);
+        if let Some(wake) = &self.wake {
+            let _ = wake.try_send(());
         }
-        Edge::End => PortState::Ended,
-        Edge::Absent => PortState::Absent,
-    };
-    stat.set(PortState::Blocked);
-    sender
-        .send(edge)
-        .map_err(|_| "reducer is not running".to_string())?;
-    stat.set(after);
-    if let Some(wake) = wake {
-        let _ = wake.try_send(());
+        Ok(())
     }
-    Ok(())
 }
 
 fn output(state: &State) -> Reply {
@@ -345,6 +367,109 @@ fn text(code: u16, body: &str) -> Reply {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::mpsc::TryRecvError;
+
+    /// A started reducer's state with `inputs` ports, as `open_job` leaves it, and the
+    /// engine's end of each port's edge.
+    fn started(inputs: usize) -> (Arc<State>, Vec<Receiver<Edge>>) {
+        let (edges, receivers): (Vec<_>, Vec<_>) =
+            (0..inputs).map(|_| sync_channel(EDGE_CHUNKS)).unzip();
+        let job = Job {
+            edges: edges.into_iter().map(Some).collect(),
+            wake: None,
+            output: None,
+            ports: Arc::new((0..inputs).map(|_| PortStat::default()).collect()),
+        };
+        let state = State {
+            job: Mutex::new(job),
+            status: Mutex::new(Status::Running),
+            spill_dir: PathBuf::new(),
+        };
+        (Arc::new(state), receivers)
+    }
+
+    /// `method target` with `body`, answered: its status code.
+    fn call(state: &Arc<State>, method: Method, target: &str, body: &mut dyn Read) -> u16 {
+        let target = target.to_string();
+        match handle(
+            state,
+            Request {
+                method,
+                target,
+                body,
+            },
+        ) {
+            Reply::Text(code, _) => code,
+            Reply::Stream(_) => 200,
+        }
+    }
+
+    /// The engine's view of an edge: each item it holds, then whether its sender is gone.
+    fn received(edge: &Receiver<Edge>) -> (Vec<String>, bool) {
+        let mut items = Vec::new();
+        loop {
+            match edge.try_recv() {
+                Ok(Edge::Bytes(bytes)) => items.push(String::from_utf8(bytes).unwrap()),
+                Ok(Edge::End) => items.push("end".into()),
+                Ok(Edge::Absent) => items.push("absent".into()),
+                Err(TryRecvError::Empty) => return (items, false),
+                Err(TryRecvError::Disconnected) => return (items, true),
+            }
+        }
+    }
+
+    #[test]
+    fn each_port_takes_one_edge_or_absence() {
+        let (state, edges) = started(2);
+        let put = |port: usize, body: &str| {
+            call(
+                &state,
+                Method::Put,
+                &format!("/input/{port}"),
+                &mut body.as_bytes(),
+            )
+        };
+        let absent = |port: usize| {
+            call(
+                &state,
+                Method::Post,
+                &format!("/absent/{port}"),
+                &mut std::io::empty(),
+            )
+        };
+        assert_eq!(put(0, "frames"), 200);
+        assert_eq!(put(0, "again"), 409);
+        assert_eq!(absent(0), 409);
+        assert_eq!(absent(1), 200);
+        assert_eq!(put(1, "late"), 409);
+        assert_eq!(put(2, "none"), 400);
+        assert_eq!(
+            received(&edges[0]),
+            (vec!["frames".into(), "end".into()], true)
+        );
+        assert_eq!(received(&edges[1]), (vec!["absent".into()], true));
+    }
+
+    /// An edge's stream that breaks after its bytes.
+    struct Broken(Option<&'static [u8]>);
+
+    impl Read for Broken {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let Some(bytes) = self.0.take() else {
+                return Err(std::io::ErrorKind::ConnectionReset.into());
+            };
+            buf[..bytes.len()].copy_from_slice(bytes);
+            Ok(bytes.len())
+        }
+    }
+
+    #[test]
+    fn a_broken_edge_closes_its_port_unended() {
+        let (state, edges) = started(1);
+        let code = call(&state, Method::Put, "/input/0", &mut Broken(Some(b"half")));
+        assert_eq!(code, 400);
+        assert_eq!(received(&edges[0]), (vec!["half".into()], true));
+    }
 
     #[test]
     fn port_states_round_trip_through_the_atomic() {

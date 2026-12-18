@@ -86,7 +86,7 @@ impl Threads {
 }
 
 /// What a thread outside the executor tells it.
-pub(crate) enum Event {
+pub enum Event {
     /// An edge end of task `at` moved: wake it.
     Wake(usize),
     /// A crossing end can wake no task again.
@@ -99,7 +99,7 @@ pub(crate) enum Event {
 
 /// How a probe from outside finds the executor.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Probed {
+pub enum Probed {
     /// A task runs or is ready, or a read is outstanding.
     Busy,
     /// Nothing moves until an event from outside: whether a task is still unfinished.
@@ -108,10 +108,10 @@ pub(crate) enum Probed {
 
 /// Where threads outside the executor send it [`Event`]s, until the run is over.
 #[derive(Clone)]
-pub(crate) struct Events(SyncSender<Message>);
+pub struct Events(SyncSender<Message>);
 
 /// The executor's side of [`Events`].
-pub(crate) struct Outside {
+pub struct Outside {
     events: Receiver<Message>,
     /// For the executor to stop the thread that reads `events` once the run is over.
     own: SyncSender<Message>,
@@ -127,7 +127,7 @@ enum Message {
 
 /// A channel of `capacity` events from outside the executor, for a run whose `held` crossing
 /// ends may each wake a task until released. A full channel makes its sender wait.
-pub(crate) fn outside(held: usize, capacity: usize) -> (Events, Outside) {
+pub fn outside(held: usize, capacity: usize) -> (Events, Outside) {
     let (tx, rx) = sync_channel(capacity.max(1));
     let outside = Outside {
         events: rx,

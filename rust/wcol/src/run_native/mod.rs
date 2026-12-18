@@ -42,7 +42,7 @@ mod wiring;
 
 use std::collections::VecDeque;
 use std::fs::File;
-use std::io::{ErrorKind, Write};
+use std::io::{self, ErrorKind, Write};
 use std::os::unix::fs::FileExt;
 use std::time::{Duration, Instant};
 
@@ -59,19 +59,21 @@ use wcol_exec::transport::spill::{
 use wcol_exec::transport::stream_pool::{
     PipelineStats, StreamPoolSession, STEP_FAILED, STEP_FINISHED, STEP_PROGRESS, STEP_SPILL_EXEC,
 };
-use wcol_plan::plan::execution_graph::{ExecutionPlan, ExecutionTask, TaskProgram};
+use wcol_plan::plan::execution_graph::{
+    decode_task_program, ExecutionPlan, ExecutionTask, SlotId, TaskProgram,
+};
 
 use claims::Claims;
 use edge::{In, Out};
-pub(crate) use edge::{Item, Receiving, Ring, Sending};
+pub use edge::{Item, Receiving, Ring, Sending};
 pub use memory::Memory;
 use memory::{Floor, Pool, Unsizable};
 pub use run::{BadTransition, Run};
 pub use single::Order;
 use spill::{Lent, Spill, SpillDir, SpillIo};
-pub(crate) use threads::{outside, Event, Events, Outside, Probed};
+pub use threads::{outside, Event, Events, Outside, Probed};
 pub use threads::{Threads, IO_PLACES};
-use wiring::{wire, TaskPorts, Wiring};
+use wiring::{least_frame, wire, TaskPorts, Wiring};
 
 /// Workers' work per step.
 const STEP_WORK: u32 = 100;
@@ -318,7 +320,7 @@ pub fn run_native<W: Write + Send>(
 
 /// Run `prepared` on the threaded executor, its crossing edges' events coming from `outside`:
 /// what it measured, once every task has ended.
-pub(crate) fn run_threads<W: Write + Send>(
+pub fn run_threads<W: Write + Send>(
     prepared: Prepared<W>,
     sources: &[Source<'_>],
     threads: Threads,
@@ -393,12 +395,24 @@ fn reserve(
     executor: Executor,
     budget: u64,
 ) -> Result<(Vec<Vec<u8>>, Pool), NativeError> {
-    let mine: Vec<usize> = (0..tasks.len()).filter(|&at| here(at)).collect();
     let edges = wiring
         .wires
         .iter()
         .filter(|wire| here(wire.from) || here(wire.to))
         .count();
+    reserve_edges(tasks, wiring, here, edges, executor, budget)
+}
+
+/// [`reserve`], the host holding the channels of `edges` edges.
+fn reserve_edges(
+    tasks: &[ExecutionTask],
+    wiring: &Wiring,
+    here: impl Fn(usize) -> bool,
+    edges: usize,
+    executor: Executor,
+    budget: u64,
+) -> Result<(Vec<Vec<u8>>, Pool), NativeError> {
+    let mine: Vec<usize> = (0..tasks.len()).filter(|&at| here(at)).collect();
     let opened = |at: usize| {
         move |error| NativeError::Open {
             task: tasks[at].id,
@@ -579,7 +593,7 @@ fn floor(program: &TaskProgram, ports: &TaskPorts, slots: Slots) -> Result<usize
 /// The tasks one process runs, none open yet, with its scans' claim queues, the pool left once
 /// the host's structures and every task's floor are reserved, and the directory their spill
 /// runs go to.
-pub(crate) struct Prepared<W> {
+pub struct Prepared<W> {
     tasks: Vec<Slot<W>>,
     claims: Claims,
     pool: Pool,
@@ -602,7 +616,7 @@ pub(crate) enum Part<'a> {
 
 /// Which end of a crossing edge is in this process.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Here {
+pub enum Here {
     Producer,
     Consumer,
 }
@@ -740,6 +754,99 @@ pub(crate) fn prepare<W: Write>(
         spill_dir,
     };
     Ok((prepared, crossings))
+}
+
+/// A task alone in this process, each of its edges crossing to another: the container reducer
+/// (`wcol-reducer-server`), whose scans and finaliser run elsewhere. It runs on the threaded
+/// executor as a placed part of a graph does ([`run_threads`]), its transport waking it from
+/// outside ([`outside`]) as it moves each edge's far half.
+pub struct Alone {
+    pub prepared: Prepared<io::Sink>,
+    /// Each input port's far half, by port: the transport publishes what the port's producer
+    /// sends into the buffers it gives back.
+    pub inputs: Vec<Receiving>,
+    /// Each output port's far half, by port: the transport sends what the task publishes, and
+    /// gives each buffer back.
+    pub outputs: Vec<Sending>,
+}
+
+/// Task `program`, as [`TaskProgram::encode`] encodes it, alone with `inputs` input and
+/// `outputs` output ports, each an edge to another process whose transport `ring` gives a
+/// doorbell, by the end here and its port: reserved from `budget` as [`prepare`] reserves a
+/// part's tasks. No edge within this process sizes its ports, so they are its share of the
+/// port budget ([`Slots::for_ports`]), an output at least its longest whole frame, as an
+/// edge's is ([`edge_bytes`]); what reaches an input comes cut, however its producer framed
+/// it, and the task carries the frames cut.
+///
+/// [`edge_bytes`]: wcol_exec::transport::port_budget::edge_bytes
+pub fn alone(
+    program: &[u8],
+    inputs: u32,
+    outputs: u32,
+    budget: u64,
+    executor: Executor,
+    mut ring: impl FnMut(Here, u32) -> Ring,
+) -> Result<Alone, NativeError> {
+    let graph = |error: String| NativeError::Graph(error);
+    let task = ExecutionTask {
+        id: 0,
+        slot: SlotId(0),
+        program: decode_task_program(program).map_err(|err| graph(err.to_string()))?,
+        request_count: 0,
+        fetched_bytes: 0,
+        work: None,
+    };
+    let ports = TaskPorts {
+        inputs,
+        outputs,
+        sink: false,
+        tier: 0,
+    };
+    let share = Slots::for_ports(inputs as usize, outputs as usize);
+    let slots = Slots {
+        input: share.input,
+        output: share.output.max(least_frame(&task).map_err(graph)?),
+    };
+    let wiring = Wiring {
+        tasks: vec![ports.clone()],
+        wires: Vec::new(),
+        slots: vec![slots],
+    };
+    let tasks = std::slice::from_ref(&task);
+    let edges = (inputs + outputs) as usize;
+    let (programs, pool) = reserve_edges(tasks, &wiring, |_| true, edges, executor, budget)?;
+    let program = programs
+        .into_iter()
+        .next()
+        .ok_or_else(|| graph("no program reserved for the task".into()))?;
+    let (far_inputs, ins) = (0..inputs)
+        .map(|port| edge::receiving(port, ring(Here::Consumer, port)))
+        .unzip();
+    let (outs, far_outputs) = (0..outputs)
+        .map(|port| edge::sending(port, ring(Here::Producer, port)))
+        .unzip();
+    let spill_dir = SpillDir::new();
+    let unopened = Unopened {
+        id: task.id,
+        program,
+        ports,
+        slots,
+        outs,
+        ins,
+        spill: spill_dir.spill(task.id),
+        sink: None,
+    };
+    let prepared = Prepared {
+        tasks: vec![Slot::Unopened(unopened)],
+        claims: Claims::new(tasks),
+        pool,
+        spill_dir,
+    };
+    Ok(Alone {
+        prepared,
+        inputs: far_inputs,
+        outputs: far_outputs,
+    })
 }
 
 /// What the run measured, from its tasks' ends in plan order, and each sink's writer, once its

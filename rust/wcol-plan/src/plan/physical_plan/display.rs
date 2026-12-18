@@ -3,6 +3,7 @@
 
 use super::*;
 use wcol_exec::program::types::GroupValue;
+use wcol_predicate::CmpOp;
 
 pub(super) fn fmt_sort_target(target: SortTarget) -> String {
     match target {

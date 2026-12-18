@@ -181,6 +181,7 @@ fn a_group_finds_its_reads_by_id_and_refuses_a_missing_one() {
         uncompressed: 5000,
         encodings: Some(1),
         dictionary_bytes: Some(100),
+        int_range: None,
     };
     assert_eq!(
         groups,
@@ -494,4 +495,117 @@ fn a_scan_the_v2_task_cannot_express_is_refused() {
     // Another node's steps are not this scan's.
     let elsewhere = [op(Some(1), count()), op(Some(1), project())];
     assert!(output(&elsewhere).is_ok());
+}
+
+/// A scan of four row groups, units {0}, {1, 2} and {3}, whose rows go to a top-k on `keys`.
+fn top_k_scan(keys: Vec<SortKey>) -> ScanProgram {
+    let chunk = |column| IngestGroupChunk {
+        column,
+        offset: 0,
+        codec: 1,
+        length: 64,
+        dict_encoded: false,
+        uncompressed: 64,
+        encodings: None,
+        dictionary_bytes: None,
+        int_range: None,
+    };
+    let groups = (0..4)
+        .map(|row_group| IngestGroup {
+            row_group,
+            rows: 10,
+            chunks: vec![chunk(0), chunk(1)],
+        })
+        .collect();
+    let unit = |id, row_groups: &[u32]| ClaimUnit {
+        id,
+        row_groups: row_groups.to_vec(),
+    };
+    ScanProgram {
+        batch_rows: 1024,
+        catalog: Vec::new(),
+        source: ScanSource {
+            source: 0,
+            groups,
+            scan: SIZED,
+            claim_units: vec![unit(0, &[0]), unit(1, &[1, 2]), unit(3, &[3])],
+        },
+        computed: Vec::new(),
+        filter: Vec::new(),
+        output: ScanOutput::Rows(Rows {
+            columns: vec![0, 1],
+            top_k: Some(TopK { keys, n: 5 }),
+            send: RowSend::Coordinator,
+        }),
+    }
+}
+
+/// Column 1's footer bounds by row group: 50..=59, 10..=19, none, and 30..=39.
+fn bounded_chunks() -> Vec<ChunkMeta> {
+    let chunk = |column, row_group, int_range| ChunkMeta {
+        column,
+        row_group,
+        offset: 0,
+        length: 64,
+        rows: 10,
+        dictionary_in_span: false,
+        codec: 1,
+        uncompressed: 64,
+        encodings: None,
+        dictionary_bytes: None,
+        int_range,
+    };
+    let ranges = [Some((50, 59)), Some((10, 19)), None, Some((30, 39))];
+    (0..4)
+        .flat_map(|g| [chunk(0, g, Some((0, 9))), chunk(1, g, ranges[g as usize])])
+        .collect()
+}
+
+#[test]
+fn a_top_k_scan_carries_its_first_keys_bounds_and_claims_its_best_units_first() {
+    let ranges_of = |program: &ScanProgram, column| -> Vec<Option<(i64, i64)>> {
+        program
+            .source
+            .groups
+            .iter()
+            .flat_map(|group| group.chunks.iter().filter(|c| c.column == column))
+            .map(|chunk| chunk.int_range)
+            .collect()
+    };
+    let mut ascending = top_k_scan(vec![key(1), key(0)]);
+    top_k_ranges(&mut ascending, &bounded_chunks());
+    assert_eq!(
+        ranges_of(&ascending, 1),
+        [Some((50, 59)), Some((10, 19)), None, Some((30, 39))]
+    );
+    assert_eq!(ranges_of(&ascending, 0), [None; 4], "only the first key's");
+    // Unit 1 holds a row group of no bounds, so it may hold anything: it goes last.
+    let mut units = vec![0, 1, 3];
+    best_units_first(&mut units, &ascending);
+    assert_eq!(units, [3, 0, 1]);
+    let mut descending = top_k_scan(vec![SortKey {
+        descending: true,
+        ..key(1)
+    }]);
+    top_k_ranges(&mut descending, &bounded_chunks());
+    let mut units = vec![3, 1, 0];
+    best_units_first(&mut units, &descending);
+    assert_eq!(units, [0, 3, 1]);
+    // NULLs first leave no bound to test them by.
+    let mut nulls_first = top_k_scan(vec![SortKey {
+        nulls_first: true,
+        ..key(1)
+    }]);
+    top_k_ranges(&mut nulls_first, &bounded_chunks());
+    assert_eq!(ranges_of(&nulls_first, 1), [None; 4]);
+    // A scan with no top-k keeps its units in order, and carries no bounds.
+    let mut rows = top_k_scan(vec![key(1)]);
+    if let ScanOutput::Rows(rows) = &mut rows.output {
+        rows.top_k = None;
+    }
+    top_k_ranges(&mut rows, &bounded_chunks());
+    assert_eq!(ranges_of(&rows, 1), [None; 4]);
+    let mut units = vec![0, 1, 3];
+    best_units_first(&mut units, &rows);
+    assert_eq!(units, [0, 1, 3]);
 }

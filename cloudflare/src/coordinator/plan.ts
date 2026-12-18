@@ -1,3 +1,4 @@
+import type { WcolStreamWasm } from "../../../src/runtime/host/wasm-stream.ts";
 import { createLimiter } from "../../../src/runtime/concurrency.ts";
 import {
   type JobPlan,
@@ -44,11 +45,6 @@ export type Prepared = {
 export function outputBucket(env: GraphJobEnv): R2OutputBucket {
   if (!env.OUTPUT) throw new Error("R2 output binding is missing");
   return env.OUTPUT;
-}
-
-export async function loadWasm() {
-  const { loadCoordinatorWasm } = await import("../wasm.ts");
-  return loadCoordinatorWasm();
 }
 
 /** An R2 object's size and etag, or null when it does not exist. */
@@ -110,8 +106,14 @@ export async function pinSources(env: GraphJobEnv, locations: readonly JobSource
 }
 
 /** Plan `request` over its pinned sources. No I/O beyond loading the planner. */
-export async function planPinned(settings: JobSettings, request: JobRequest, pinned: readonly PinnedFooter[], fingerprint: string): Promise<Prepared> {
-  const plan = planJob(await loadWasm(), planRequest(request, pinned.map((item) => ({ fileSize: item.size, footer: item.footer }))));
+export async function planPinned(
+  wasm: WcolStreamWasm,
+  settings: JobSettings,
+  request: JobRequest,
+  pinned: readonly PinnedFooter[],
+  fingerprint: string,
+): Promise<Prepared> {
+  const plan = planJob(wasm, planRequest(request, pinned.map((item) => ({ fileSize: item.size, footer: item.footer }))));
   const graph = plan.graph.kind === "graph" ? plan.graph : null;
   if (graph) assertNoStreamFanOut(graph);
   const descriptor: JobDescriptor = {

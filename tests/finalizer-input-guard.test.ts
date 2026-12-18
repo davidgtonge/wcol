@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { runGatherPrepared } from "../cloudflare/src/coordinator/gather.ts";
+import { jobSettings } from "../cloudflare/src/coordinator/settings.ts";
 import type { GraphPlan } from "../src/runtime/coordinator/job-replay.ts";
 import { createStageTimeline } from "../src/runtime/coordinator/stage-timeline.ts";
 import {
@@ -85,6 +86,7 @@ test("a gather root's inputs share the budget, checked before the root runs", as
   const ctx = {
     env: { WCOL_NODE: { idFromName: (name: string) => name, get: () => node } },
     work: new Map(),
+    settings: jobSettings({}),
   } as unknown as Parameters<typeof runGatherPrepared>[0];
   const prepared = { sources: [], descriptor: { sources: [] } } as unknown as Parameters<typeof runGatherPrepared>[2];
   const task = (id: number) => ({ id, slot: id, program: new Uint8Array(), requestCount: 0, fetchedBytes: 0 });

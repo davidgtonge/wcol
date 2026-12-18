@@ -161,7 +161,8 @@ fn decode_task(cur: &mut PlanCursor<'_>) -> WcolResult<ExecutionTask> {
     })
 }
 
-fn decode_task_program(program: &[u8]) -> WcolResult<TaskProgram> {
+/// The task program [`TaskProgram::encode`] encoded as `program`.
+pub fn decode_task_program(program: &[u8]) -> WcolResult<TaskProgram> {
     let (op, mut body) = plan_operator(program)?;
     match op {
         OP_SCAN => Ok(TaskProgram::Scan(decode_scan_program(&mut body)?)),

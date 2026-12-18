@@ -1,4 +1,5 @@
 /** Gather (non-hash) graphs: run ready tasks wave by wave, on nodes or here. */
+import type { WcolStreamWasm } from "../../../src/runtime/host/wasm-stream.ts";
 import { planLateRead } from "../../../src/runtime/coordinator/plan-dispatch.ts";
 import { COORDINATOR_SLOT, edgesInto } from "../../../src/runtime/coordinator/execution-graph.ts";
 import type { GraphPlan } from "../../../src/runtime/coordinator/job-replay.ts";
@@ -14,15 +15,15 @@ import type { SourceReadAt } from "../../../src/runtime/host/stream-pool.ts";
 import { graphNodeStub, r2Bucket } from "../node/node.ts";
 import { eventLoopYield } from "../node/program.ts";
 import { jobLimits, parseJobRequest } from "./job-request.ts";
-import { loadWasm, outputBucket, pinnedFooters, planRequest, type Prepared, readSources } from "./plan.ts";
+import { outputBucket, pinnedFooters, planRequest, type Prepared, readSources } from "./plan.ts";
 import { attemptObjectKeyJobs } from "../../../src/runtime/host/parquet-attempt-key.ts";
 import { exportSink, type ExportObject } from "../../../src/runtime/host/hive-upload-sink.ts";
 import { r2BindingSession } from "../r2.ts";
 import { type GraphJobContext, type GraphJobRecord } from "./record.ts";
+import { heartbeatMs } from "./renewal.ts";
 import type { TaskFacts } from "./live.ts";
 
 type GraphTask = GraphPlan["tasks"][number];
-type Wasm = Awaited<ReturnType<typeof loadWasm>>;
 
 /** Pending tasks whose producers have all finished. A graph with none left is broken. */
 function readyTasks(plan: GraphPlan, pending: ReadonlySet<number>, outputs: ReadonlyMap<number, Uint8Array>): GraphTask[] {
@@ -74,7 +75,7 @@ function gatherTask(
   ctx: GraphJobContext,
   job: GraphJobRecord,
   prepared: Prepared,
-  wasm: Wasm,
+  wasm: WcolStreamWasm,
   attempt: number,
   failTaskId: number | undefined,
   facts: Map<number, TaskFacts>,
@@ -104,6 +105,7 @@ async function runRemoteGather(
     jobId: job.jobId,
     executionAttempt: attempt,
     deployId: ctx.env.WCOL_DEPLOY_ID ?? "",
+    heartbeatMs: heartbeatMs(ctx.settings.stallMs),
     taskId: task.id,
     slot: task.slot,
     program: task.program,
@@ -132,7 +134,7 @@ export async function runParquetGatherPrepared(
   job: GraphJobRecord,
   prepared: Prepared,
   plan: GraphPlan,
-  wasm: Wasm,
+  wasm: WcolStreamWasm,
   attempt: number,
   failTaskId: number | undefined,
   maxActiveTasks: number,
@@ -151,6 +153,7 @@ export async function runParquetGatherPrepared(
         jobId: job.jobId,
         executionAttempt: attempt,
         deployId: ctx.env.WCOL_DEPLOY_ID ?? "",
+        heartbeatMs: heartbeatMs(ctx.settings.stallMs),
         taskId,
         slot,
         program,
@@ -213,7 +216,7 @@ export async function runParquetGatherPrepared(
 }
 
 /** The read-back graph of a late row job, planned from the rows its pick graph `picked`. */
-export async function planReadBack(ctx: GraphJobContext, prepared: Prepared, wasm: Wasm, picked: Uint8Array): Promise<GraphPlan> {
+export async function planReadBack(ctx: GraphJobContext, prepared: Prepared, wasm: WcolStreamWasm, picked: Uint8Array): Promise<GraphPlan> {
   const { lateBody } = prepared.descriptor;
   if (lateBody == null) throw new Error("not a late row job");
   const late = parseJobRequest(lateBody, jobLimits(ctx.env));
@@ -229,7 +232,7 @@ export async function runGatherPrepared(
   job: GraphJobRecord,
   prepared: Prepared,
   plan: GraphPlan,
-  wasm: Wasm,
+  wasm: WcolStreamWasm,
   attempt: number,
   failTaskId: number | undefined,
   timeline: StageTimeline,
@@ -254,7 +257,7 @@ export async function runGatherPrepared(
 }
 
 async function runGatherLocal(
-  wasm: Wasm,
+  wasm: WcolStreamWasm,
   program: Uint8Array,
   inputs: Uint8Array[],
   readAt: SourceReadAt,

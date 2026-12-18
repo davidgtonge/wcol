@@ -179,6 +179,9 @@ impl Host for Sched<'_> {
     }
 
     /// One thread has no submission queue to fill.
+    // Nothing outside a run on one thread reads how far it has got.
+    fn progressed(&mut self) {}
+
     fn reserve(&mut self, _at: usize) -> bool {
         true
     }

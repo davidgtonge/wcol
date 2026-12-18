@@ -23,7 +23,7 @@ The node Wasm has no planner and the coordinator Wasm has no scan code, so each 
    - **Metadata only.** `COUNT(*)`, or `MIN`/`MAX` of an integer column whose every chunk has statistics: answered from the footer. Nothing is scanned.
    - **Gather.** Scans aggregate their share, and the coordinator merges what they send. This is used when the group state fits in one place.
    - **Hash.** Scans partition their partial aggregates by key hash, and send each partition to its reducer. Reducers merge, and the coordinator's finalizer reads their outputs. The planner chooses a power-of-two reducer count from its estimate of group state.
-5. The coordinator runs the graph. Scans claim row groups at run time. The planner deals each scan a queue of units by cost, heaviest first, and every claim hands out the front of the fullest queue in the scan's group (its own on a tie). Heavy units start early on whichever scan has room, and the last units handed out are the lightest, so a slow scan finishes on light work.
+5. The coordinator runs the graph. Scans claim row groups at run time. The planner deals each scan a queue of units by cost, heaviest first, and every claim hands out the front of the fullest queue in the scan's group (its own on a tie). Heavy units start early on whichever scan has room, and the last units handed out are the lightest, so a slow scan finishes on light work. A row top-k's scan instead queues its units by the best first key their footer statistics allow, best first, and gives its scanner one row group until its first bound: the bound tightens on its first units, and the scan passes over unread every later row group whose statistics leave no row the bound keeps.
 6. The finalizer sorts, limits and formats. A `json` job answers inline if it finishes within the sync budget, and otherwise stores the result in R2 for `GET /jobs/{id}`. Parquet output is committed by publishing a manifest.
 
 ## Inside a task
@@ -57,7 +57,7 @@ rust/
   wcol-plan/       plan/sql_parser, plan/logical, plan/physical_plan, plan/job_plan
   wcol/            run_native, the bench and CLI binaries, the end-to-end tests
   wcol-node-wasm, wcol-coordinator-wasm   the two cdylibs
-  wcol-reducer-server/  the container reducer: http.rs, engine.rs (its session loop), spill.rs
+  wcol-reducer-server/  the container reducer: a reducer alone on run_native, its edges over HTTP
 src/runtime/
   host/          Wasm loading and imports, stream pools, ports, R2 spill driver
   coordinator/   plan dispatch, local graph runners, run-time work claims, attempt replay

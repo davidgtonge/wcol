@@ -5,7 +5,7 @@ import { createStageTimeline, type StageSpan } from "../../../src/runtime/coordi
 import { r2Bucket } from "../node/node.ts";
 import { attemptKey, forgetWork, registerWork } from "../../../src/runtime/coordinator/unit-claims.ts";
 import { coloOnce } from "../colo.ts";
-import { loadWasm, outputBucket, type Prepared, readSources } from "./plan.ts";
+import { outputBucket, type Prepared, readSources } from "./plan.ts";
 import { attemptObjectKeyJobs } from "../../../src/runtime/host/parquet-attempt-key.ts";
 import { uploadParquetBuffer } from "../../../src/runtime/host/parquet-upload-sink.ts";
 import { r2BindingSession } from "../r2.ts";
@@ -16,7 +16,7 @@ import { type AttemptReport, writeAttemptTiming } from "./attempt-timing.ts";
 import { planReadBack, runGatherPrepared, runParquetGatherPrepared } from "./gather.ts";
 import { runKMeansModel } from "./kmeans.ts";
 import { abortAttempt, createHashRemote } from "./hash-remote.ts";
-import { recordStall } from "./renewal.ts";
+import { beatingYield, recordStall } from "./renewal.ts";
 import { rememberGraphSlots, rememberSlots } from "./slots.ts";
 
 /** What one execution of a prepared graph produced, for `finishPrepared` to commit. */
@@ -101,7 +101,7 @@ async function runAttempt(
   stalled: Promise<string> | undefined,
   report: AttemptReport,
 ): Promise<GraphRun> {
-  const wasm = await loadWasm();
+  const wasm = await ctx.wasm.load();
   if (prepared.plan.kind === "model") {
     if (!prepared.graph || prepared.plan.graph.kind !== "graph") throw new Error("CREATE MODEL requires a row execution graph");
     const run = () => runKMeansModel(ctx, job, prepared, attempt, report, wasm);
@@ -168,7 +168,7 @@ async function runAttempt(
     maxActiveScans: limits.maxActiveScans,
     stalled,
     onStall: (reason) => recordStall(ctx, job.jobId, attempt, reason),
-    yieldToEventLoop: undefined,
+    yieldToEventLoop: beatingYield(ctx.liveness, job.jobId, attempt),
     simulateFinalizerError: undefined,
     uploadParquetRoot:
       prepared.plan.kind === "parquet"

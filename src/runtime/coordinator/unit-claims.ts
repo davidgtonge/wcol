@@ -5,8 +5,9 @@
  * the fullest queue in its group (its own on a tie): about the heaviest work left, whoever
  * it was dealt to. Heavy units start early on whichever scan has room, and the last units
  * handed out are the lightest, so a slow scan finishes on light work instead of the heavy
- * front of its own queue. The queues live on the job's coordinator, per attempt: a new
- * attempt starts from the plan again.
+ * front of its own queue. A row top-k's queues are ordered best first instead (`best_units_first`
+ * in `wcol-plan`), so its bound tightens early. The queues live on the job's coordinator, per
+ * attempt: a new attempt starts from the plan again.
  */
 
 import type { SourceReadAt } from "../host/stream-pool.ts";

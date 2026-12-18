@@ -17,6 +17,10 @@ pub struct IngestGroupChunk {
     /// Its chunk's dictionary page's bytes on disk, header included: from the chunk's start to
     /// its first data page; `None` without one. The same on every read of the chunk.
     pub dictionary_bytes: Option<u64>,
+    /// The footer's integer `(min, max)` of the chunk's values, where its scan may skip the
+    /// row group by them: a top-k's first key's, which its bound tests
+    /// (`ParquetScan::bound`). `None` elsewhere.
+    pub int_range: Option<(i64, i64)>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

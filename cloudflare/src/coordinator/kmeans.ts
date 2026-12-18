@@ -1,8 +1,9 @@
 /** CREATE MODEL: K-means over resident scan partitions, checkpointed per round. */
+import type { WcolStreamWasm } from "../../../src/runtime/host/wasm-stream.ts";
 import { COORDINATOR_SLOT } from "../../../src/runtime/coordinator/execution-graph.ts";
 import { createLimiter } from "../../../src/runtime/concurrency.ts";
 import { graphNodeStub } from "../node/node.ts";
-import { loadWasm, type Prepared } from "./plan.ts";
+import type { Prepared } from "./plan.ts";
 import { runIterativeExec } from "../../../src/runtime/coordinator/iterative-exec.ts";
 import {
   decodeResidentKMeansNormalization,
@@ -16,6 +17,7 @@ import { type GraphJobContext, type GraphJobRecord, jobKey, requireJobRecord } f
 import type { GraphRun } from "./run.ts";
 import type { AttemptReport } from "./attempt-timing.ts";
 import { rememberSlots } from "./slots.ts";
+import { heartbeatMs } from "./renewal.ts";
 
 /** The last committed round. `state` is stored as bytes: a JSON number array is 4x larger. */
 type KMeansCheckpoint = {
@@ -32,7 +34,7 @@ export async function runKMeansModel(
   prepared: Prepared,
   attempt: number,
   report: AttemptReport,
-  coordinatorWasm: Awaited<ReturnType<typeof loadWasm>>,
+  coordinatorWasm: WcolStreamWasm,
 ): Promise<GraphRun> {
   if (prepared.plan.kind !== "model" || prepared.plan.graph.kind !== "graph" || !prepared.graph) throw new Error("invalid model plan");
   const plan = prepared.plan.graph;
@@ -75,6 +77,7 @@ export async function runKMeansModel(
     moments: (await stub.loadResidentKMeans({
       ...common,
       deployId: ctx.env.WCOL_DEPLOY_ID ?? "",
+      heartbeatMs: heartbeatMs(ctx.settings.stallMs),
       taskId: task.id,
       slot,
       program: task.program,

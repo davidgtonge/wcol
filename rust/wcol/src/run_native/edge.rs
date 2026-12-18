@@ -28,14 +28,16 @@ use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TryRecvError, TrySendE
 
 use wcol_exec::transport::stream_pool::StreamPoolSession;
 
-pub(crate) enum Item {
+/// What an edge's full queue carries, in order: each published buffer with the bytes it holds,
+/// then the stream's end, `Absent` when it carried none.
+pub enum Item {
     Published(Box<[u8]>, usize),
     End,
     Absent,
 }
 
 /// A transport's doorbell for one end of an edge that crosses to another process.
-pub(crate) type Ring = Box<dyn FnMut() + Send>;
+pub type Ring = Box<dyn FnMut() + Send>;
 
 /// Who an end tells when the other end has something new.
 pub(crate) enum Peer {
@@ -97,7 +99,7 @@ pub(super) struct Moved {
 
 /// The transport's half of an edge whose producer is here and consumer in another process: it
 /// takes what the producer publishes, and gives back each buffer once its bytes are sent.
-pub(crate) struct Sending {
+pub struct Sending {
     full: Receiver<Item>,
     free: SyncSender<Box<[u8]>>,
 }
@@ -105,7 +107,7 @@ pub(crate) struct Sending {
 /// The transport's half of an edge whose consumer is here and producer in another process: it
 /// takes each buffer the consumer gives back, and publishes it again once it holds the next
 /// bytes.
-pub(crate) struct Receiving {
+pub struct Receiving {
     full: SyncSender<Item>,
     free: Receiver<Box<[u8]>>,
 }

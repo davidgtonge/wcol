@@ -1,11 +1,8 @@
 import coordinatorModule from "./wcol_coordinator.wasm";
 import { installCoordinatorWasm, instantiateWorkerWasm } from "../wasm.ts";
 
-let coordinatorWasm: Promise<Awaited<ReturnType<typeof instantiateWorkerWasm>>> | null = null;
-installCoordinatorWasm(() => {
-  coordinatorWasm ??= instantiateWorkerWasm(coordinatorModule, "coordinator");
-  return coordinatorWasm;
-});
+// The bundled module is compiled once per isolate; each coordinator object instantiates its own.
+installCoordinatorWasm(() => instantiateWorkerWasm(coordinatorModule, "coordinator"));
 
 export { WcolCoordinator } from "../worker.ts";
 export { default } from "../worker.ts";

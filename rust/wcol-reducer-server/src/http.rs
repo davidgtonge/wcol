@@ -6,7 +6,8 @@
 //! closed, about 5 s after that edge ended.
 //!
 //! It speaks what the reducer's one client (its Durable Object) sends: request bodies with a
-//! length or chunked, keep-alive, and replies that are short text or a chunked stream.
+//! length or chunked, keep-alive, and replies that are short text or a chunked stream, written
+//! from the caller's own buffers.
 
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -15,7 +16,8 @@ use std::thread;
 
 const MAX_HEAD_BYTES: usize = 64 * 1024;
 const MAX_HEADERS: usize = 32;
-const STREAM_CHUNK: usize = 64 * 1024;
+/// The read buffer of a connection, which a request body is read through.
+const READ_BUFFER: usize = 64 * 1024;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Method {
@@ -34,9 +36,12 @@ pub struct Request<'a> {
 
 pub enum Reply {
     Text(u16, String),
-    /// Sent chunked as it is read; the reply ends when the reader does.
-    Stream(Box<dyn Read + Send>),
+    Stream(Writes),
 }
+
+/// A streamed reply's body: sent chunked as the closure writes it, each write one chunk sent
+/// as it is written; the reply ends when the closure returns.
+pub type Writes = Box<dyn FnOnce(&mut dyn Write) -> io::Result<()> + Send>;
 
 /// Serve `handler` on `addr`, each connection on its own thread.
 pub fn serve<F>(addr: &str, handler: F) -> io::Result<()>
@@ -58,7 +63,7 @@ where
 fn connection(stream: TcpStream, handler: &dyn Fn(Request<'_>) -> Reply) -> io::Result<()> {
     stream.set_nodelay(true)?;
     let mut writer = BufWriter::new(stream.try_clone()?);
-    let mut reader = BufReader::with_capacity(STREAM_CHUNK, stream);
+    let mut reader = BufReader::with_capacity(READ_BUFFER, stream);
     while let Some(head) = read_head(&mut reader)? {
         let head = Head::parse(&head)?;
         if head.expect_continue {
@@ -216,24 +221,34 @@ fn write_reply(writer: &mut impl Write, reply: Reply) -> io::Result<()> {
                 body.len()
             )?;
         }
-        Reply::Stream(mut source) => {
+        Reply::Stream(source) => {
             writer.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")?;
             writer.flush()?;
-            let mut chunk = vec![0u8; STREAM_CHUNK];
-            loop {
-                let n = source.read(&mut chunk)?;
-                if n == 0 {
-                    break;
-                }
-                write!(writer, "{n:x}\r\n")?;
-                writer.write_all(&chunk[..n])?;
-                writer.write_all(b"\r\n")?;
-                writer.flush()?;
-            }
+            source(&mut ChunkedWriter(&mut *writer))?;
             writer.write_all(b"0\r\n\r\n")?;
         }
     }
     writer.flush()
+}
+
+/// A chunked reply's body: each write is one chunk, sent from the caller's bytes.
+struct ChunkedWriter<W>(W);
+
+impl<W: Write> Write for ChunkedWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        write!(self.0, "{:x}\r\n", buf.len())?;
+        self.0.write_all(buf)?;
+        self.0.write_all(b"\r\n")?;
+        self.0.flush()?;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.0.flush()
+    }
 }
 
 fn invalid(message: &str) -> io::Error {

@@ -561,6 +561,9 @@ version = "0.1.0"
 dependencies = [
  "dlmalloc",
  "httparse",
+ "wcol",
+ "wcol-aggregate",
+ "wcol-data",
  "wcol-exec",
 ]
 

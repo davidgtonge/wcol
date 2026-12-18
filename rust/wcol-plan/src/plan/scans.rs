@@ -5,15 +5,16 @@
 use std::collections::BTreeMap;
 
 use wcol_exec::tasks::scan::program::{
-    lent_columns, scan_computations, Combine, RowSend, Rows, ScanOutput, ScanSource, TopK,
+    lent_columns, scan_computations, Combine, RowSend, Rows, ScanOutput, ScanProgram, ScanSource,
+    TopK,
 };
 
-use crate::plan::physical_plan::{OpKind, Operator, SinkKind, WcolPhysicalPlan};
+use crate::plan::physical_plan::{ChunkMeta, OpKind, Operator, SinkKind, WcolPhysicalPlan};
 use crate::plan::refusal::Refusal;
 use wcol_aggregate::combine::Route;
 use wcol_exec::program::compute::Computed;
 use wcol_exec::program::types::{
-    ClaimUnit, DecodeGroup, FetchRequest, LogicalRead, NodeId, SortKey,
+    ClaimUnit, DecodeGroup, FetchRequest, LogicalRead, NodeId, SortKey, SortTarget,
 };
 use wcol_exec::tasks::scan::program::ingest::{IngestGroup, IngestGroupChunk};
 use wcol_predicate::{Literal, Predicate};
@@ -202,6 +203,7 @@ fn ingest_groups(
                 uncompressed: read.uncompressed,
                 encodings: read.encodings,
                 dictionary_bytes: read.dictionary_bytes,
+                int_range: None,
             });
         }
         out.push(IngestGroup {
@@ -292,6 +294,90 @@ fn claim_units_of(part: &Part<'_>) -> Vec<ClaimUnit> {
         .collect();
     units.sort_by_key(|unit| unit.id);
     units
+}
+
+/// The footer bounds of a top-k scan's first key, on each of its chunks of that column, by
+/// which its bound passes over row groups unread (`ParquetScan::bound`): `chunks` are those of
+/// the object it reads. Other scans carry none.
+pub fn top_k_ranges(program: &mut ScanProgram, chunks: &[ChunkMeta]) {
+    let Some((column, _)) = first_key(program) else {
+        return;
+    };
+    let ranges: BTreeMap<u32, (i64, i64)> = chunks
+        .iter()
+        .filter(|chunk| chunk.column == column)
+        .filter_map(|chunk| Some((chunk.row_group, chunk.int_range?)))
+        .collect();
+    for group in &mut program.source.groups {
+        let range = ranges.get(&group.row_group).copied();
+        for chunk in group
+            .chunks
+            .iter_mut()
+            .filter(|chunk| chunk.column == column)
+        {
+            chunk.int_range = range;
+        }
+    }
+}
+
+/// A top-k scan's `units` in the order they may hold its best rows, by its first key's footer
+/// bounds ([`top_k_ranges`]): the least key any of a unit's row groups may hold first, or the
+/// greatest descending; a unit with a row group of no bounds last, and ties in their order.
+/// Its bound then tightens on its first units and passes over those after them unread. Other
+/// scans' units keep their order.
+pub fn best_units_first(units: &mut [u32], program: &ScanProgram) {
+    let Some((column, descending)) = first_key(program) else {
+        return;
+    };
+    let ranges: BTreeMap<u32, Option<(i64, i64)>> = program
+        .source
+        .groups
+        .iter()
+        .map(|group| {
+            let chunk = group.chunks.iter().find(|chunk| chunk.column == column);
+            (group.row_group, chunk.and_then(|chunk| chunk.int_range))
+        })
+        .collect();
+    // A unit's best key, as a key that sorts best first: negated descending, in i128 so that
+    // no key overflows.
+    let best: BTreeMap<u32, Option<i128>> = program
+        .source
+        .claim_units
+        .iter()
+        .map(|unit| {
+            let keys = unit.row_groups.iter().map(|group| {
+                let (min, max) = ranges.get(group).copied().flatten()?;
+                Some(match descending {
+                    true => -i128::from(max),
+                    false => i128::from(min),
+                })
+            });
+            let least = keys
+                .collect::<Option<Vec<i128>>>()
+                .and_then(|keys| keys.into_iter().min());
+            (unit.id, least)
+        })
+        .collect();
+    units.sort_by_key(|id| {
+        let key = best.get(id).copied().flatten();
+        (key.is_none(), key)
+    });
+}
+
+/// The column of a top-k scan's first key, and whether it descends; `None` where the key
+/// sorts NULLs first, since no bound comes then (`TopKOp::bound`).
+fn first_key(program: &ScanProgram) -> Option<(u32, bool)> {
+    let ScanOutput::Rows(Rows {
+        top_k: Some(top), ..
+    }) = &program.output
+    else {
+        return None;
+    };
+    let key = top.keys.first()?;
+    match key.target {
+        SortTarget::Column(column) if !key.nulls_first => Some((column, key.descending)),
+        _ => None,
+    }
 }
 
 /// What picks a COUNT(DISTINCT) pair's reducer, as the hash exchange on `keys` partitions: by

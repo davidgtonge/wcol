@@ -4,6 +4,8 @@ import type { ReducerRuntime } from "../node/session.ts";
 import type { JobSourceLocation } from "../../../src/runtime/coordinator/plan-dispatch.ts";
 import type { GraphJobSource, GraphTaskEnv } from "../node/node.ts";
 import type { R2OutputBucket } from "../r2.ts";
+import type { ObjectWasm } from "../wasm.ts";
+import type { Liveness } from "./renewal.ts";
 
 /** Durable Object values stay small. Payloads move on the WCS stream, not in storage. */
 export const MAX_DO_VALUE_BYTES = 64 * 1024;
@@ -75,7 +77,7 @@ export type GraphJobEnv = GraphTaskEnv & {
   WCOL_MAX_ACTIVE_SCANS?: string;
   WCOL_JSON_MAX_BYTES?: string;
   WCOL_DISPATCH_TRACE?: string;
-  /** No task-progress object newer than this is a stalled attempt. Default 90s. */
+  /** An attempt no task has beaten for this long is stalled (`renewal.ts`). Default 90s. */
   WCOL_STALL_MS?: string;
 };
 
@@ -99,6 +101,10 @@ export type GraphJobContext = {
   work: import("../../../src/runtime/coordinator/unit-claims.ts").WorkQueues;
   /** Each job's latest attempt, for the console's live view (in memory on the coordinator). */
   live: Map<string, LiveAttempt>;
+  /** When each running attempt last heard from a task (in memory on the coordinator). */
+  liveness: Liveness;
+  /** This object's coordinator Wasm: planning and the attempt's coordinator tasks. Dropped after each attempt. */
+  wasm: ObjectWasm;
   /** The numeric `WCOL_*` settings, parsed from `env` once. */
   settings: import("./settings.ts").JobSettings;
 };
@@ -180,7 +186,7 @@ export const LEASE_MS = 120_000;
 export const RENEW_MS = 30_000;
 export const ALARM_MS = 45_000;
 export const MAX_ATTEMPTS = 3;
-/** Attempt with no newer task progress object. Longer than the 2s progress throttle. */
+/** An attempt no task has beaten for this long is stalled (`renewal.ts`). */
 export const STALL_MS = 90_000;
 export const JSON_MAX_BYTES = 1_048_576;
 

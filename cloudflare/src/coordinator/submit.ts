@@ -20,7 +20,6 @@ import {
   allowUnpinned,
   loadDescriptor,
   loadPrepared,
-  loadWasm,
   pinSources,
   pinsMatch,
   planPinned,
@@ -117,6 +116,8 @@ async function runClaimedAttempt(
     return await finishPrepared(ctx, after, prepared, ran, attempt, options.deliverInline());
   } finally {
     renewal.stop();
+    // The attempt's coordinator sessions die with it, and a trap must not reach the next one.
+    ctx.wasm.reset();
   }
 }
 
@@ -297,13 +298,14 @@ async function planReducers(
   pinned: readonly PinnedFooter[],
   fingerprint: string,
 ): Promise<{ prepared: Prepared; reducers: ReducerChoice }> {
+  const wasm = await ctx.wasm.load();
   const planFor = (choice: ReducerChoice) =>
-    planPinned(ctx.settings, choice.runtime === "container" ? withContainerReducers(request, choice.instance) : request, pinned, fingerprint);
+    planPinned(wasm, ctx.settings, choice.runtime === "container" ? withContainerReducers(request, choice.instance) : request, pinned, fingerprint);
   if (request.reducers.runtime !== "auto") {
     const reducers = chooseReducers(request.reducers, 0);
     return { prepared: await planFor(reducers), reducers };
   }
-  const nodePlan = await planPinned(ctx.settings, request, pinned, fingerprint);
+  const nodePlan = await planPinned(wasm, ctx.settings, request, pinned, fingerprint);
   const plan = nodePlan.plan;
   const groupBytes = plan.kind === "json" || plan.kind === "parquet" ? (plan.groupBytes ?? 0) : 0;
   const reducers = chooseReducers(request.reducers, groupBytes);
@@ -315,8 +317,9 @@ export async function submitGraphJob(ctx: GraphJobContext, request: JobRequest):
   const { jobId } = request;
   let sources: JobSources;
   try {
-    sources = jobSources(await loadWasm(), request.body);
+    sources = jobSources(await ctx.wasm.load(), request.body);
   } catch (error) {
+    ctx.wasm.reset();
     return json({ error: errorMessage(error) }, 400);
   }
   const refused = refuseUrlSources(sources.sources, jobLimits(ctx.env));
@@ -337,6 +340,7 @@ export async function submitGraphJob(ctx: GraphJobContext, request: JobRequest):
     const pinned = await pinSources(ctx.env, sources.sources);
     ({ prepared, reducers } = await planReducers(ctx, request, pinned, fingerprint));
   } catch (error) {
+    ctx.wasm.reset();
     return json({ error: errorMessage(error) }, 400);
   }
   if (prepared.plan.kind === "model") {

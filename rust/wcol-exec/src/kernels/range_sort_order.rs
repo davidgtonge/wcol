@@ -12,7 +12,7 @@ use crate::kernels::sort::sort_rows;
 use crate::kernels::sort::RowSortKey;
 use crate::program::types::{SortKey, SortTarget};
 use wcol_data::{OwnedWcolBatch, WcolColumn};
-use wcol_parquet::{ParquetEncode, ParquetEncodeConfig};
+use wcol_parquet::{ParquetEncode, ParquetEncodeConfig, ParquetSinkColumn};
 use wcol_predicate::Literal;
 
 type Cell = Option<i64>;
@@ -309,9 +309,15 @@ struct DecodedShard {
 }
 
 fn encode_shard(batch: &OwnedWcolBatch) -> Vec<u8> {
-    let mut enc = ParquetEncode::open(
-        vec!["a".to_string(), "b".to_string()],
-        vec![true, true],
+    let column = |name: &str| ParquetSinkColumn {
+        name: name.to_string(),
+        optional: true,
+        physical: 2,
+        type_length: 0,
+        date: false,
+    };
+    let mut enc = ParquetEncode::open_typed(
+        vec![column("a"), column("b")],
         ParquetEncodeConfig {
             max_row_group_rows: 8,
             max_row_groups: 64,

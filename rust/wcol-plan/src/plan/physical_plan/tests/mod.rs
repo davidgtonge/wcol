@@ -244,11 +244,11 @@ pub(super) fn decode_row_groups(plan: &WcolPhysicalPlan) -> Vec<Vec<u32>> {
 }
 
 /// The keys and partitions of `plan`'s hash exchange.
-pub(super) fn hash(plan: &WcolPhysicalPlan) -> Option<(Vec<u32>, u32)> {
+pub(super) fn hash(plan: &WcolPhysicalPlan) -> Option<(HashKeys, u32)> {
     match &plan.shape {
         Shape::Hash {
             keys, partitions, ..
-        } => Some((keys.clone(), *partitions)),
+        } => Some((*keys, *partitions)),
         _ => None,
     }
 }

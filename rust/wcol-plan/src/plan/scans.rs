@@ -10,7 +10,7 @@ use wcol_exec::tasks::scan::program::{
 };
 
 use crate::plan::logical::Limit;
-use crate::plan::physical_plan::{ChunkMeta, Scan, Shape};
+use crate::plan::physical_plan::{ChunkMeta, HashKeys, Scan, Shape};
 use crate::plan::refusal::Refusal;
 use wcol_aggregate::combine::Route;
 use wcol_exec::program::compute::Computed;
@@ -275,10 +275,10 @@ fn first_key(program: &ScanProgram) -> Option<(u32, bool)> {
 /// its group alone when the keys are the GROUP BY (each reducer then holds whole groups and can
 /// rank their counts), else by the whole (group, value) pair, so one large group's values
 /// spread over the reducers. A computation without pairs goes to the same reducer either way.
-fn route(keys: &[u32], group_by: &[u32]) -> Route {
-    match !group_by.is_empty() && keys == group_by {
-        true => Route::Group,
-        false => Route::Key,
+fn route(keys: HashKeys) -> Route {
+    match keys {
+        HashKeys::Groups => Route::Group,
+        HashKeys::GroupsAndValue(_) => Route::Key,
     }
 }
 
@@ -337,7 +337,7 @@ pub fn scan_output(
         } => {
             let group_by = &merge.aggregate.group_by;
             let parts = scan_computations(group_by, &merge.aggregate.aggregates);
-            combines(parts, *partitions, route(keys, group_by), table_bytes)
+            combines(parts, *partitions, route(*keys), table_bytes)
         }
     })
 }

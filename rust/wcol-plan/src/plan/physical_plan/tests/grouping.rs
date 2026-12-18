@@ -60,7 +60,11 @@ fn grouped_count_distinct_hashes_on_group_keys() {
         &config,
     )
     .unwrap();
-    assert_eq!(hash(&plan), Some((vec![0, 1], 4)), "{plan:?}");
+    assert_eq!(
+        hash(&plan),
+        Some((HashKeys::GroupsAndValue(1), 4)),
+        "{plan:?}"
+    );
 }
 
 #[test]
@@ -73,7 +77,11 @@ fn global_count_distinct_hashes_on_the_value() {
         &config,
     )
     .unwrap();
-    assert_eq!(hash(&plan), Some((vec![1], 4)), "{plan:?}");
+    assert_eq!(
+        hash(&plan),
+        Some((HashKeys::GroupsAndValue(1), 4)),
+        "{plan:?}"
+    );
 }
 
 #[test]
@@ -86,7 +94,11 @@ fn mixed_distinct_and_count_hash_on_the_group_and_the_value() {
         &config,
     )
     .unwrap();
-    assert_eq!(hash(&plan), Some((vec![0, 1], 4)), "{plan:?}");
+    assert_eq!(
+        hash(&plan),
+        Some((HashKeys::GroupsAndValue(1), 4)),
+        "{plan:?}"
+    );
 }
 
 #[test]
@@ -100,8 +112,8 @@ fn a_small_dictionary_keeps_the_value_in_the_keys() {
             .unwrap();
         hash(&plan).unwrap().0
     };
-    assert_eq!(keys_for(829), vec![0, 1]);
-    assert_eq!(keys_for(600_000), vec![0]);
+    assert_eq!(keys_for(829), HashKeys::GroupsAndValue(1));
+    assert_eq!(keys_for(600_000), HashKeys::Groups);
 }
 
 #[test]
@@ -122,8 +134,8 @@ fn a_distinct_written_as_shards_partitions_on_the_group_alone() {
         .unwrap();
         hash(&plan).unwrap().0
     };
-    assert_eq!(keys_for(None), vec![0, 1]);
-    assert_eq!(keys_for(Some(4096)), vec![0]);
+    assert_eq!(keys_for(None), HashKeys::GroupsAndValue(1));
+    assert_eq!(keys_for(Some(4096)), HashKeys::Groups);
 }
 
 #[test]
@@ -139,7 +151,7 @@ fn many_groups_partition_a_distinct_on_the_group_alone() {
             &config,
         )
         .unwrap();
-        assert_eq!(hash(&plan), Some((vec![0], 4)), "{plan:?}");
+        assert_eq!(hash(&plan), Some((HashKeys::Groups, 4)), "{plan:?}");
     }
 }
 
@@ -156,7 +168,7 @@ fn mixed_distinct_partitions_when_the_value_has_no_bound() {
         lower_to_physical(&grouped_distinct(vec![0], true), &meta, &nodes(1), &config).unwrap();
     let (keys, partitions) = hash(&plan).unwrap();
     assert!(partitions > 1);
-    assert_eq!(keys, vec![0, 1]);
+    assert_eq!(keys, HashKeys::GroupsAndValue(1));
 }
 
 #[test]

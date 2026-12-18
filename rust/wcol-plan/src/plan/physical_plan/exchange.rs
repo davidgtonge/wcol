@@ -96,9 +96,9 @@ pub(super) fn group_state_bytes(aggregates: &[AggExpr]) -> u64 {
     ESTIMATED_GROUP_BYTES + sketches * wcol_aggregate::agg::REGISTERS as u64
 }
 
-/// The hash exchange of an aggregate: its keys and partitions, or `None` for the gather plan.
-/// `shards`: the result is written as one Parquet shard per partition, so a partition must hold
-/// whole groups.
+/// The hash exchange of an aggregate: its keys and partitions, at least two, or `None` for the
+/// gather plan. `shards`: the result is written as one Parquet shard per partition, so a
+/// partition must hold whole groups.
 pub(super) fn hash_exchange_for(
     plan: &WcolLogicalPlan,
     hash: &HashAggregateConfig,
@@ -106,7 +106,7 @@ pub(super) fn hash_exchange_for(
     source_rows: u64,
     metadata: &ParquetMetadataCatalog,
     shards: bool,
-) -> Result<Option<(Vec<u32>, u32)>, PlanError> {
+) -> Result<Option<(HashKeys, u32)>, PlanError> {
     let leaf_physical = metadata.leaf_physical.as_slice();
     let Some(agg) = plan.aggregate() else {
         return Ok(None);
@@ -181,10 +181,9 @@ pub(super) fn hash_exchange_for(
             >= u64::from(reducers).saturating_mul(GROUP_ONLY_DISTINCT_MIN_GROUPS);
     let group_only =
         keys.len() > agg.group_by.len() && !agg.group_by.is_empty() && (shards || many_groups);
-    let keys = if group_only {
-        agg.group_by.clone()
-    } else {
-        keys
+    let keys = match keys.get(agg.group_by.len()) {
+        Some(&value) if !group_only => HashKeys::GroupsAndValue(value),
+        _ => HashKeys::Groups,
     };
     Ok(Some((keys, reducers)))
 }

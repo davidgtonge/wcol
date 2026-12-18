@@ -77,7 +77,7 @@ pub use config::*;
 pub use exchange::*;
 use fetch::*;
 use shape::*;
-pub use shape::{Merge, Shape, Sink};
+pub use shape::{HashKeys, Merge, Shape, Sink};
 use units::*;
 use wcol_exec::program::compute::Computed;
 

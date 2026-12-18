@@ -244,7 +244,7 @@ fn key(column: u32) -> SortKey {
 }
 
 /// `aggregates` by `group_by`, partitioned by `keys` over four reducers.
-fn hashed(keys: Vec<u32>, group_by: Vec<u32>, aggregates: Vec<AggExpr>) -> Shape {
+fn hashed(keys: HashKeys, group_by: Vec<u32>, aggregates: Vec<AggExpr>) -> Shape {
     Shape::Hash {
         keys,
         partitions: 4,
@@ -287,7 +287,10 @@ fn a_hashed_aggregate_splits_its_computations_and_their_table() {
         agg(AggKind::CountStar, None),
         agg(AggKind::CountDistinct, Some(0)),
     ];
-    for (keys, route) in [(vec![1, 0], Route::Key), (vec![1], Route::Group)] {
+    for (keys, route) in [
+        (HashKeys::GroupsAndValue(0), Route::Key),
+        (HashKeys::Groups, Route::Group),
+    ] {
         let output = output(&hashed(keys, vec![1], aggregates.clone())).unwrap();
         let combines = scan_computations(&[1], &aggregates)
             .into_iter()
@@ -307,7 +310,9 @@ fn a_hashed_aggregate_splits_its_computations_and_their_table() {
 #[test]
 fn an_ungrouped_distinct_routes_by_its_value() {
     let aggregates = vec![agg(AggKind::CountDistinct, Some(0))];
-    let Ok(ScanOutput::Combine(combines)) = output(&hashed(vec![0], vec![], aggregates)) else {
+    let Ok(ScanOutput::Combine(combines)) =
+        output(&hashed(HashKeys::GroupsAndValue(0), vec![], aggregates))
+    else {
         panic!("an aggregate that does not combine");
     };
     assert_eq!(combines[0].route, Route::Key);

@@ -549,7 +549,7 @@ fn full_hits_footer() -> wcol_parquet::Plan {
     plan_footer(&bytes, u64::MAX).unwrap()
 }
 
-fn hits_exchange_keys(sql: &str) -> Vec<u32> {
+fn hits_exchange_keys(sql: &str) -> wcol_plan::plan::HashKeys {
     use wcol_plan::plan::{plan_query_job, PhysicalPlannerConfig, Shape};
     let path =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data/hits_subset_500k.parquet");
@@ -565,15 +565,19 @@ fn hits_exchange_keys(sql: &str) -> Vec<u32> {
 
 #[test]
 fn distinct_keeps_many_groups_whole_and_spreads_few() {
+    use wcol_plan::plan::HashKeys;
     // Q13: SearchPhrase has no footer bound, so each phrase stays on one reducer, its count is
     // final there, and reducers rank before the finalizer.
     let q13 = "SELECT SearchPhrase, COUNT(DISTINCT UserID) AS u FROM hits \
                WHERE SearchPhrase <> '' GROUP BY SearchPhrase ORDER BY u DESC LIMIT 10";
-    assert_eq!(hits_exchange_keys(q13).len(), 1);
+    assert_eq!(hits_exchange_keys(q13), HashKeys::Groups);
     // Q8: RegionID's range is small; one region's users must spread over the reducers.
     let q8 = "SELECT RegionID, COUNT(DISTINCT UserID) AS u FROM hits \
               GROUP BY RegionID ORDER BY u DESC LIMIT 10";
-    assert_eq!(hits_exchange_keys(q8).len(), 2);
+    assert!(matches!(
+        hits_exchange_keys(q8),
+        HashKeys::GroupsAndValue(_)
+    ));
 }
 
 /// Each node's scan is sized at dispatch, from the node's own chunks and the planner's reads;
@@ -721,14 +725,14 @@ fn wide_rows_are_read_late_when_one_pass_does_not_fit() {
 #[test]
 #[ignore = "needs data/hits.footer.bin (full ClickBench footer, gitignored)"]
 fn full_hits_distinct_exchange_keys() {
-    use wcol_plan::plan::{plan_query_job, PhysicalPlannerConfig, Shape};
+    use wcol_plan::plan::{plan_query_job, HashKeys, PhysicalPlannerConfig, Shape};
     let footer = full_hits_footer();
     let mut config = PhysicalPlannerConfig::for_coordinator(32);
     config.hash_aggregate.reducers = Some(64);
     let keys = |sql: &str| {
         let (_, plan, _) = plan_query_job(sql, &[("hits", &footer)], 32, 1024, &config).unwrap();
         match plan.shape {
-            Shape::Hash { keys, .. } => keys.len(),
+            Shape::Hash { keys, .. } => keys,
             other => panic!("no hash exchange: {other:?}"),
         }
     };
@@ -738,24 +742,24 @@ fn full_hits_distinct_exchange_keys() {
             "SELECT SearchPhrase, COUNT(DISTINCT UserID) AS u FROM hits \
               WHERE SearchPhrase <> '' GROUP BY SearchPhrase ORDER BY u DESC LIMIT 10"
         ),
-        1
+        HashKeys::Groups
     );
     // Q10/Q11: a few hundred models (dictionary pages under 1 KB), so users spread too.
-    assert_eq!(
+    assert!(matches!(
         keys(
             "SELECT MobilePhoneModel, COUNT(DISTINCT UserID) AS u FROM hits \
               WHERE MobilePhoneModel <> '' GROUP BY MobilePhoneModel ORDER BY u DESC LIMIT 10"
         ),
-        2
-    );
-    assert_eq!(
+        HashKeys::GroupsAndValue(_)
+    ));
+    assert!(matches!(
         keys(
             "SELECT MobilePhone, MobilePhoneModel, COUNT(DISTINCT UserID) AS u FROM hits \
               WHERE MobilePhoneModel <> '' GROUP BY MobilePhone, MobilePhoneModel \
               ORDER BY u DESC LIMIT 10"
         ),
-        3
-    );
+        HashKeys::GroupsAndValue(_)
+    ));
 }
 
 /// Q23 prints all 105 columns of its ten rows: on the full hits footer it picks rows from

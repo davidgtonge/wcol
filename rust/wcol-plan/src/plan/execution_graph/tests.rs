@@ -786,8 +786,7 @@ fn a_parquet_export_writes_shards_only_of_groups_having_kept() {
 /// The count a hash graph's reducers rank its groups by, and how they order its ties.
 fn rank(plan: &WcolPhysicalPlan) -> Option<(u32, Vec<u32>)> {
     match &plan.shape {
-        Shape::Hash { keys, merge, .. } => builders::rank_count_aggregate(keys, merge),
-        Shape::Gather(merge) => builders::rank_count_aggregate(&[], merge),
+        Shape::Hash { keys, merge, .. } => builders::rank_count_aggregate(*keys, merge),
         other => panic!("{other:?}"),
     }
 }

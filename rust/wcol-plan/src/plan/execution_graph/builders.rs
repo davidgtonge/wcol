@@ -1,7 +1,7 @@
 //! Execution graphs per plan shape: aggregate, hash, row, Parquet parts and range sort.
 
 use super::*;
-use crate::plan::physical_plan::{Merge, Sink};
+use crate::plan::physical_plan::{HashKeys, Merge, Sink};
 use crate::plan::refusal::Refusal;
 use wcol_aggregate::Cut;
 use wcol_exec::program::types::{AggExpr, AggKind, GroupValue, SortKey, SortTarget};
@@ -206,7 +206,7 @@ pub(super) fn hash_reducer_program(reducer: &HashReducerProgram, partition: u32)
 /// rows.
 pub(crate) fn build_hash_graph(
     programs: Vec<NodeProgram>,
-    keys: &[u32],
+    keys: HashKeys,
     partitions: u32,
     merge: &Merge,
     config: &PhysicalPlannerConfig,
@@ -237,7 +237,7 @@ pub(crate) fn build_hash_graph(
     // whole count. A reducer of whole groups cuts them to the LIMIT's `skip + fetch`: the top
     // by count, or any when nothing orders them. The finaliser applies the LIMIT to the rest.
     let having = aggregate.having;
-    let whole = family_count == 1 && keys == aggregate.group_by;
+    let whole = family_count == 1 && keys == HashKeys::Groups;
     let (cut, ties) = match rank_count_aggregate(keys, merge) {
         Some((aggregate, ties)) if family_count == 1 && (whole || having.is_none()) => {
             (Cut::Rank(aggregate as usize), ties)
@@ -317,7 +317,7 @@ pub(crate) fn build_hash_graph(
     // ungrouped COUNT(DISTINCT)'s one count is spread over every partition: its counts are
     // added by the one merging finaliser below. So is a HAVING the reducers cannot apply, as
     // only that finaliser sees each group whole.
-    if merge.shards() && keys == aggregate.group_by && (whole || having.is_none()) {
+    if merge.shards() && keys == HashKeys::Groups && (whole || having.is_none()) {
         let export_base = tasks.len() as u32;
         for partition in 0..partitions {
             let program = v2_finaliser(family_count, FinaliseInput::Stream)?;
@@ -425,10 +425,10 @@ pub(super) fn unordered_limit(merge: &Merge) -> bool {
 /// Only a descending `Count` or `CountStar` first, with a limit, its ties ordered by group
 /// keys, and no `COUNT(DISTINCT)` hiding in the same aggregate. Anything else still emits every
 /// group.
-pub(super) fn rank_count_aggregate(keys: &[u32], merge: &Merge) -> Option<(u32, Vec<u32>)> {
+pub(super) fn rank_count_aggregate(keys: HashKeys, merge: &Merge) -> Option<(u32, Vec<u32>)> {
     let group_by = merge.aggregate.group_by.as_slice();
     // A distinct count is final on a reducer only when the exchange kept each group whole.
-    let groups_whole = !group_by.is_empty() && keys == group_by;
+    let groups_whole = keys == HashKeys::Groups;
     let (first, ties) = merge.sort.split_first()?;
     if merge.limit?.fetch.is_none() || !first.descending {
         return None;

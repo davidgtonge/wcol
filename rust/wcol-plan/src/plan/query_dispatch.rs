@@ -366,7 +366,7 @@ pub(crate) fn plan_graph(
         } => {
             let programs = scans()?;
             let steps = merge_steps(merge, columns, catalog(&programs))?;
-            build_hash_graph(programs, keys, *partitions, merge, config, steps)
+            build_hash_graph(programs, *keys, *partitions, merge, config, steps)
         }
     }
 }

@@ -39,12 +39,23 @@ pub enum Shape {
     /// The scans combine, and send their partials to one finaliser.
     Gather(Merge),
     /// The scans combine, and partition their partials by `keys` over `partitions` reducers,
-    /// which a finaliser, or one for each partition's shard of an export, merges.
+    /// at least two (one reducer's aggregate is a gather), which a finaliser, or one for each
+    /// partition's shard of an export, merges.
     Hash {
-        keys: Vec<u32>,
+        keys: HashKeys,
         partitions: u32,
         merge: Merge,
     },
+}
+
+/// What a hash exchange partitions an aggregate's partials by.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HashKeys {
+    /// Its GROUP BY keys, of which it has at least one: each reducer holds whole groups.
+    Groups,
+    /// Its GROUP BY keys, if any, and the one column its COUNT(DISTINCT)s count: each (group,
+    /// value) pair is on one reducer, so one large group's values spread over the reducers.
+    GroupsAndValue(u32),
 }
 
 /// What an aggregate's finaliser makes of its partials: `aggregate`'s groups, in `sort`'s order,

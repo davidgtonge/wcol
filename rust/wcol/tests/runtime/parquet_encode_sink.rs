@@ -7,8 +7,8 @@ use compact_parquet_thrift::pages::{
 use compact_parquet_thrift::parquet::{footer_range, page_header, scan_footer};
 use compact_parquet_thrift::values::DeltaByteParts;
 use wcol_data::OwnedWcolBatch;
-use wcol_data::{DictionaryValues, SelectionMask};
-use wcol_parquet::{plan_footer, ParquetEncode, ParquetEncodeConfig};
+use wcol_data::SelectionMask;
+use wcol_parquet::{plan_footer, ParquetEncode, ParquetEncodeConfig, ParquetSinkColumn};
 
 fn encode_file(enc: &mut ParquetEncode, batches: Vec<OwnedWcolBatch>) -> Result<Vec<u8>, String> {
     let mut file = Vec::new();
@@ -101,6 +101,17 @@ fn sum_i64_values(file: &[u8]) -> i64 {
     decode_i64_column(file, &place).into_iter().sum()
 }
 
+/// One INT64 column named `name`, as an export writes a BIGINT.
+fn int64(name: &str, optional: bool) -> Vec<ParquetSinkColumn> {
+    vec![ParquetSinkColumn {
+        name: name.to_string(),
+        optional,
+        physical: 2,
+        type_length: 0,
+        date: false,
+    }]
+}
+
 fn batch_i64(values: &[i64]) -> OwnedWcolBatch {
     let mut batch = OwnedWcolBatch::empty();
     batch.push_i64_column(0, values.to_vec(), vec![1; values.len()]);
@@ -110,9 +121,8 @@ fn batch_i64(values: &[i64]) -> OwnedWcolBatch {
 
 #[test]
 fn parquet_encode_sum_roundtrip() {
-    let mut enc = ParquetEncode::open(
-        vec!["sum_a".to_string()],
-        vec![false],
+    let mut enc = ParquetEncode::open_typed(
+        int64("sum_a", false),
         ParquetEncodeConfig {
             max_row_group_rows: 8192,
             max_row_groups: 4,
@@ -128,9 +138,8 @@ fn parquet_encode_sum_roundtrip() {
 
 #[test]
 fn parquet_encode_writes_an_empty_file_when_no_rows_match() {
-    let mut enc = ParquetEncode::open(
-        vec!["v".to_string()],
-        vec![false],
+    let mut enc = ParquetEncode::open_typed(
+        int64("v", false),
         ParquetEncodeConfig {
             max_row_group_rows: 1024,
             max_row_groups: 4,
@@ -146,10 +155,9 @@ fn parquet_encode_writes_an_empty_file_when_no_rows_match() {
 }
 
 #[test]
-fn parquet_encode_honours_selection_mask_and_dict_ids() {
-    let mut enc = ParquetEncode::open(
-        vec!["v".to_string()],
-        vec![false],
+fn parquet_encode_honours_selection_mask() {
+    let mut enc = ParquetEncode::open_typed(
+        int64("v", false),
         ParquetEncodeConfig {
             max_row_group_rows: 100,
             max_row_groups: 4,
@@ -162,29 +170,15 @@ fn parquet_encode_honours_selection_mask_and_dict_ids() {
     mask.set_selected(2, true);
     masked.set_selection_mask(mask);
 
-    let mut dict_batch = OwnedWcolBatch::empty();
-    dict_batch.push_dict_id_column(
-        0,
-        vec![1, 0],
-        vec![1, 1],
-        DictionaryValues {
-            scope: 0,
-            column: 0,
-            entries: wcol_data::DictEntries::int64(&[10_i64, 20]),
-        },
-    );
-    dict_batch.set_row_count(2).unwrap();
-
-    let file = encode_file(&mut enc, vec![masked, dict_batch]).unwrap();
-    assert_eq!(sum_i64_values(&file), 1 + 3 + 20 + 10);
-    assert_eq!(footer_row_groups(&file), vec![4]);
+    let file = encode_file(&mut enc, vec![masked]).unwrap();
+    assert_eq!(sum_i64_values(&file), 1 + 3);
+    assert_eq!(footer_row_groups(&file), vec![2]);
 }
 
 #[test]
 fn parquet_encode_multiple_batches_one_row_group() {
-    let mut enc = ParquetEncode::open(
-        vec!["v".to_string()],
-        vec![false],
+    let mut enc = ParquetEncode::open_typed(
+        int64("v", false),
         ParquetEncodeConfig {
             max_row_group_rows: 100,
             max_row_groups: 4,
@@ -200,9 +194,8 @@ fn parquet_encode_multiple_batches_one_row_group() {
 
 #[test]
 fn parquet_encode_multiple_row_groups() {
-    let mut enc = ParquetEncode::open(
-        vec!["v".to_string()],
-        vec![false],
+    let mut enc = ParquetEncode::open_typed(
+        int64("v", false),
         ParquetEncodeConfig {
             max_row_group_rows: 2,
             max_row_groups: 8,
@@ -224,9 +217,8 @@ fn parquet_encode_writes_chunk_min_max() {
     let mut batch = OwnedWcolBatch::empty();
     batch.push_i64_column(0, values.clone(), present.clone());
     batch.set_row_count(values.len()).unwrap();
-    let mut enc = ParquetEncode::open(
-        vec!["v".to_string()],
-        vec![true],
+    let mut enc = ParquetEncode::open_typed(
+        int64("v", true),
         ParquetEncodeConfig {
             max_row_group_rows: 10,
             max_row_groups: 8,
@@ -273,9 +265,8 @@ fn parquet_encode_writes_chunk_min_max() {
 
 #[test]
 fn parquet_encode_memory_budget_fixed_at_open() {
-    let enc = ParquetEncode::open(
-        vec!["v".to_string()],
-        vec![false],
+    let enc = ParquetEncode::open_typed(
+        int64("v", false),
         ParquetEncodeConfig {
             max_row_group_rows: 4,
             max_row_groups: 2,

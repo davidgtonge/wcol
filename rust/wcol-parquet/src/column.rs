@@ -116,6 +116,10 @@ struct Dictionary {
     entries: u32,
     at: usize,
     accept_at: usize,
+    /// Whether every row of its ids pages fails the column's predicates: they are filtered by
+    /// its acceptance ([`crate::state::PageKernel::DictFilter`]), which accepts no entry.
+    /// Worked out once, as it loads.
+    fails_ids: bool,
 }
 
 impl Dictionaries {
@@ -192,6 +196,7 @@ impl Dictionaries {
             entries,
             at,
             accept_at,
+            fails_ids: false,
         })
     }
 
@@ -205,16 +210,17 @@ impl Dictionaries {
         entries_in(&self.bytes, &self.ends, dictionary, physical)
     }
 
-    /// Whether each of `dictionary`'s entries passes every one of `preds`.
+    /// Whether each of `dictionary`'s entries passes every one of `preds`, and whether any does.
     fn accept_entries(
         &mut self,
         dictionary: Dictionary,
         physical: Physical,
         preds: &[wcol_predicate::CompiledPredicate],
-    ) {
+    ) -> bool {
         let entries = entries_in(&self.bytes, &self.ends, dictionary, physical);
         let accept = &mut self.accept[dictionary.accept_at..][..dictionary.entries as usize];
         fill_acceptance(accept, entries, preds);
+        accept.contains(&1)
     }
 }
 
@@ -766,11 +772,11 @@ impl ChunkReader {
             }
             // So is a page whose every row fails: its rows past those passed over are dropped as
             // they are filled.
-            (Kind::Data(data), Unread::Skip(n)) if self.fails_every_row(data, cx) => {
+            (Kind::Data(data), Unread::Skip(n)) if self.fails_every_row(data) => {
                 let drop = Unread::Drop(u64::from(data.rows) - n);
                 return self.take_unread(header, data, drop, cx.arena);
             }
-            (Kind::Data(data), Unread::Drop(n)) if self.fails_every_row(data, cx) => {
+            (Kind::Data(data), Unread::Drop(n)) if self.fails_every_row(data) => {
                 let drop = Unread::Drop(n + u64::from(data.rows));
                 return self.take_unread(header, data, drop, cx.arena);
             }
@@ -788,18 +794,19 @@ impl ChunkReader {
         Ok(())
     }
 
-    /// Whether every row of a data page of `data` fails the column's predicates: its ids would
-    /// be checked against its dictionary's acceptance, which accepts no entry, and a NULL fails
-    /// too.
-    fn fails_every_row(&self, data: page::Data, cx: &Context<'_>) -> bool {
+    /// Whether the column's ids pages are filtered by their dictionary's acceptance, as its
+    /// type and predicates decide.
+    fn filters_ids(&self, plan: &ColumnPlan) -> bool {
         let (physical, optional) = (self.column.physical, self.column.optional);
-        let kernel = crate::state::PageKernel::select(physical, data.encoding, optional, cx.plan);
-        match (kernel, self.dictionary) {
-            (crate::state::PageKernel::DictFilter { .. }, Some(d)) => {
-                !cx.dictionaries.accept(d).contains(&1)
-            }
-            _ => false,
-        }
+        let kernel =
+            crate::state::PageKernel::select(physical, Encoding::Dictionary, optional, plan);
+        matches!(kernel, crate::state::PageKernel::DictFilter { .. })
+    }
+
+    /// Whether every row of a data page of `data` fails the column's predicates: it holds ids
+    /// of a dictionary that fails them all ([`Dictionary::fails_ids`]), and a NULL fails too.
+    fn fails_every_row(&self, data: page::Data) -> bool {
+        data.encoding == Encoding::Dictionary && self.dictionary.is_some_and(|d| d.fails_ids)
     }
 
     /// Take a data page's stored bytes unread, its rows then `unread`. Nothing in them is
@@ -855,12 +862,13 @@ impl ChunkReader {
             Kind::Dictionary { entries } => {
                 let added = cx.dictionaries.add(page, self.column.physical, entries);
                 cx.arena.free(self.slot);
-                let added = added?;
-                self.dictionary = Some(added);
+                let mut added = added?;
                 if !cx.plan.preds.is_empty() {
-                    cx.dictionaries
-                        .accept_entries(added, self.column.physical, &cx.plan.preds);
+                    let (physical, preds) = (self.column.physical, &cx.plan.preds);
+                    let any = cx.dictionaries.accept_entries(added, physical, preds);
+                    added.fails_ids = !any && self.filters_ids(cx.plan);
                 }
+                self.dictionary = Some(added);
                 self.phase = Phase::Between;
             }
             Kind::Data(data) => {

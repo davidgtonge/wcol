@@ -113,13 +113,17 @@ jobs:
         run: |
           awk -F'\t' '$1 ~ /^Q[0-9]+$/' scripts/clickbench-queries.tsv \
             | jq -R -c 'split("\t") | {name: .[0], sql: (.[1] | sub(";\\s*$"; ""))}' > "$RUNNER_TEMP/q.jsonl"
-          wc -l "$RUNNER_TEMP/q.jsonl"
-          for mib in 8 12 16 24 32 48 64 96 128 256; do
-            echo "== $mib MiB: queries that spilled or did not run"
-            rust/target/release/native_bench data/hits_subset_500k.parquet --runs 1 --nodes 4 --threads 4 --memory $((mib << 20)) < "$RUNNER_TEMP/q.jsonl" \
-              | jq -r '[.name, .status, (.runs[0].spilled_bytes // "-"), (.runs[0].grants // "-"), (.runs[0].refusals // "-"), ((.why // "")[0:120])] | @tsv' \
-              | awk -F'\t' '$2 != "ok" || $3 != 0'
+          sweep() {
+            rust/target/release/native_bench data/hits_subset_500k.parquet --runs 1 --threads 4 "$@" < "$RUNNER_TEMP/q.jsonl" \
+              | jq -s -r --arg cfg "$*" '"\($cfg): spilled " + ([.[] | select(.status == "ok" and .runs[0].spilled_bytes > 0) | "\(.name)=\(.runs[0].spilled_bytes)"] | join(",")) + " | not run " + ([.[] | select(.status != "ok") | "\(.name)=\(((.why // "") | capture("are (?<f>[0-9]+) bytes").f) // .status)"] | join(","))'
+          }
+          for nodes in 1 2; do
+            for mib in 24 32 48 64 96 128 192 384; do sweep --nodes $nodes --memory $((mib << 20)); done
           done
+          sweep --nodes 4 --memory $((384 << 20))
+          sweep --nodes 4 --hints '{"hashReducers":4,"targetGroupBytes":65536}'
+          sweep --nodes 4 --hints '{"hashReducers":4,"targetGroupBytes":65536}' --memory $((384 << 20))
+          sweep --nodes 4 --hints '{"hashReducers":4}' --memory $((96 << 20))
       - name: Four threads
         if: ${{ !cancelled() }}
         env:

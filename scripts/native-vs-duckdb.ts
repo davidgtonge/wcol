@@ -46,8 +46,8 @@
  * Time it only under the brief's `flock`, at a load under 3; each query's load is recorded.
  *
  * It ends with a Markdown table of each query's times, their ratio and WCOL's verdict, and the
- * ratios' geometric mean, also written to `GITHUB_STEP_SUMMARY` when set. It fails if any
- * answer differs, any query is refused, or either engine fails or is stopped; never on speed.
+ * ratios' geometric mean, also written to `GITHUB_STEP_SUMMARY` when set. It fails if any of
+ * WCOL's answers differs, or WCOL refuses a query, fails or is stopped; never on speed.
  * CI's `bench` workflow runs it on full hits on x86-64 and arm64 (`docs/ci.md`).
  */
 import { execFileSync, spawn, spawnSync } from "node:child_process";

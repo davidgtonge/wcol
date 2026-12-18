@@ -66,12 +66,8 @@ pub enum PlanError {
 mod audit;
 mod catalog;
 mod config;
-#[cfg(test)]
-mod display;
 mod exchange;
 mod fetch;
-mod operators;
-mod ops;
 mod shape;
 #[cfg(test)]
 mod tests;
@@ -83,10 +79,44 @@ pub use catalog::*;
 pub use config::*;
 pub use exchange::*;
 use fetch::*;
-pub use operators::*;
-use ops::*;
 use shape::*;
+pub use shape::{Merge, Shape, Sink};
 use units::*;
+use wcol_exec::program::compute::Computed;
+
+/// A placed plan: what each scan node decodes and keeps, and the [`Shape`] that runs after
+/// the scans.
+#[derive(Clone, Debug, PartialEq)]
+pub struct WcolPhysicalPlan {
+    pub shape: Shape,
+    /// Each scan node's row groups. A footer answer has no scans.
+    pub scans: BTreeMap<NodeId, Vec<DecodeGroup>>,
+    /// The columns every scan reads, ascending.
+    pub columns: Vec<u32>,
+    /// The rows every scan keeps: those that pass each predicate.
+    pub filter: Vec<Predicate>,
+    /// The columns its scans compute from those they decode ([`Computed`]).
+    pub computed: Vec<Computed>,
+    pub fetches: Vec<FetchRequest>,
+    pub logical_reads: Vec<LogicalRead>,
+    pub metrics: PlannerMetrics,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NodeMetrics {
+    pub node: NodeId,
+    pub fetched_bytes: u64,
+    pub request_count: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlannerMetrics {
+    pub nodes: Vec<NodeMetrics>,
+    /// Distinct-group upper bound used to size a hash exchange's reducers.
+    pub estimated_distinct_groups: u64,
+    /// That bound times the bytes a group's state is charged: the aggregate's memory need.
+    pub estimated_group_bytes: u64,
+}
 
 pub fn lower_to_physical(
     logical: &WcolLogicalPlan,
@@ -116,8 +146,21 @@ pub fn lower_to_physical(
     }
 
     check(logical)?;
-    if let Some(answer) = metadata_answer(logical, metadata)? {
-        return build_metadata_plan(answer);
+    if let Some(values) = metadata_answer(logical, metadata)? {
+        return Ok(WcolPhysicalPlan {
+            shape: Shape::Footer { values },
+            scans: BTreeMap::new(),
+            columns: Vec::new(),
+            filter: Vec::new(),
+            computed: Vec::new(),
+            fetches: Vec::new(),
+            logical_reads: Vec::new(),
+            metrics: PlannerMetrics {
+                nodes: Vec::new(),
+                estimated_distinct_groups: 0,
+                estimated_group_bytes: 0,
+            },
+        });
     }
 
     let mut units = resolve(0, logical, metadata)?;
@@ -145,7 +188,7 @@ pub fn lower_to_physical(
 
     let logical_reads = number_reads(&mut units, nodes)?;
     let fetches = coalesce(&logical_reads, nodes, config)?;
-    let metrics = metrics_of(&fetches, nodes)?;
+    let node_metrics = metrics_of(&fetches, nodes)?;
     let source_rows = units
         .iter()
         .fold(0u64, |sum, unit| sum.saturating_add(unit.rows));
@@ -155,25 +198,31 @@ pub fn lower_to_physical(
         .filter(|keys| !keys.is_empty())
         .map(|keys| estimated_distinct_groups(&keys, metadata, source_rows))
         .unwrap_or(0);
-    let (operators, root) = build_ops(logical, &units, nodes, config, estimated_groups, metadata)?;
-    let mut plan = WcolPhysicalPlan {
-        root,
-        operators,
+    let shape = plan_shape(
+        logical,
+        nodes.len(),
+        source_rows,
+        estimated_groups,
+        config,
+        metadata,
+    )?;
+    let scans = scans_by_node(logical, &units, nodes)?;
+    let plan = WcolPhysicalPlan {
+        shape,
+        scans,
+        columns: logical.columns.clone(),
+        filter: logical.filter.clone(),
         computed: logical.computed.clone(),
         fetches,
         logical_reads,
-        metrics,
+        metrics: PlannerMetrics {
+            nodes: node_metrics,
+            estimated_distinct_groups: estimated_groups,
+            estimated_group_bytes: logical.aggregate().map_or(0, |agg| {
+                estimated_groups.saturating_mul(group_state_bytes(&agg.aggregates))
+            }),
+        },
     };
-    plan.metrics.estimated_distinct_groups = estimated_groups;
-    plan.metrics.estimated_group_bytes = logical.aggregate().map_or(0, |agg| {
-        estimated_groups.saturating_mul(group_state_bytes(&agg.aggregates))
-    });
-    if let Some(partitions) = plan.operators.iter().find_map(|op| match &op.kind {
-        OpKind::HashExchange { partitions, .. } => Some(*partitions),
-        _ => None,
-    }) {
-        plan.metrics.hash_reducers = partitions;
-    }
     audit(&plan, config)?;
     Ok(plan)
 }

@@ -17,11 +17,7 @@ fn unknown_cardinality_uses_source_rows() {
     assert_eq!(plan.metrics.estimated_distinct_groups, 1_000_000);
     // 1M groups at ESTIMATED_GROUP_BYTES (384) over the 16 MiB default target need 23
     // reducers, rounded up to a power of two.
-    assert_eq!(plan.metrics.hash_reducers, 32);
-    assert!(plan
-        .operators
-        .iter()
-        .any(|op| matches!(op.kind, OpKind::HashExchange { partitions: 32, .. })));
+    assert_eq!(hash(&plan).map(|(_, partitions)| partitions), Some(32));
 }
 
 #[test]
@@ -37,15 +33,7 @@ fn small_domain_product_stays_on_gather() {
     )
     .unwrap();
     assert_eq!(plan.metrics.estimated_distinct_groups, 1_000);
-    assert_eq!(plan.metrics.hash_reducers, 1);
-    assert!(plan
-        .operators
-        .iter()
-        .all(|op| !matches!(op.kind, OpKind::HashExchange { .. })));
-    assert!(plan
-        .operators
-        .iter()
-        .any(|op| matches!(op.kind, OpKind::Exchange)));
+    assert!(matches!(plan.shape, Shape::Gather(_)), "{plan:?}");
 }
 
 #[test]
@@ -61,11 +49,7 @@ fn boolean_key_is_a_known_small_domain() {
         &PhysicalPlannerConfig::default(),
     )
     .unwrap();
-    assert_eq!(plan.metrics.hash_reducers, 1);
-    assert!(plan
-        .operators
-        .iter()
-        .all(|op| !matches!(op.kind, OpKind::HashExchange { .. })));
+    assert!(matches!(plan.shape, Shape::Gather(_)), "{plan:?}");
 }
 
 #[test]
@@ -78,14 +62,7 @@ fn grouped_count_distinct_hashes_on_group_keys() {
         &config,
     )
     .unwrap();
-    assert!(
-        plan.operators.iter().any(|op| matches!(
-            &op.kind,
-            OpKind::HashExchange { keys, partitions: 4, .. } if keys == &vec![0, 1]
-        )),
-        "{}",
-        plan.canonical_text()
-    );
+    assert_eq!(hash(&plan), Some((vec![0, 1], 4)), "{plan:?}");
 }
 
 #[test]
@@ -98,14 +75,7 @@ fn global_count_distinct_hashes_on_the_value() {
         &config,
     )
     .unwrap();
-    assert!(
-        plan.operators.iter().any(|op| matches!(
-            &op.kind,
-            OpKind::HashExchange { keys, partitions: 4, .. } if keys == &vec![1]
-        )),
-        "{}",
-        plan.canonical_text()
-    );
+    assert_eq!(hash(&plan), Some((vec![1], 4)), "{plan:?}");
 }
 
 #[test]
@@ -118,14 +88,7 @@ fn mixed_distinct_and_count_hash_on_the_group_and_the_value() {
         &config,
     )
     .unwrap();
-    assert!(
-        plan.operators.iter().any(|op| matches!(
-            &op.kind,
-            OpKind::HashExchange { keys, partitions: 4, .. } if keys == &vec![0, 1]
-        )),
-        "{}",
-        plan.canonical_text()
-    );
+    assert_eq!(hash(&plan), Some((vec![0, 1], 4)), "{plan:?}");
 }
 
 #[test]
@@ -137,13 +100,7 @@ fn a_small_dictionary_keeps_the_value_in_the_keys() {
         meta.leaf_dictionary_bytes = vec![Some(dictionary), Some(dictionary)];
         let plan = lower_to_physical(&grouped_distinct(vec![0], false), &meta, &nodes(1), &config)
             .unwrap();
-        plan.operators
-            .iter()
-            .find_map(|op| match &op.kind {
-                OpKind::HashExchange { keys, .. } => Some(keys.clone()),
-                _ => None,
-            })
-            .unwrap()
+        hash(&plan).unwrap().0
     };
     assert_eq!(keys_for(829), vec![0, 1]);
     assert_eq!(keys_for(600_000), vec![0]);
@@ -165,13 +122,7 @@ fn a_distinct_written_as_shards_partitions_on_the_group_alone() {
             &config,
         )
         .unwrap();
-        plan.operators
-            .iter()
-            .find_map(|op| match &op.kind {
-                OpKind::HashExchange { keys, .. } => Some(keys.clone()),
-                _ => None,
-            })
-            .unwrap()
+        hash(&plan).unwrap().0
     };
     assert_eq!(keys_for(None), vec![0, 1]);
     assert_eq!(keys_for(Some(4096)), vec![0]);
@@ -190,14 +141,7 @@ fn many_groups_partition_a_distinct_on_the_group_alone() {
             &config,
         )
         .unwrap();
-        assert!(
-            plan.operators.iter().any(|op| matches!(
-                &op.kind,
-                OpKind::HashExchange { keys, partitions: 4, .. } if keys == &vec![0]
-            )),
-            "{}",
-            plan.canonical_text()
-        );
+        assert_eq!(hash(&plan), Some((vec![0], 4)), "{plan:?}");
     }
 }
 
@@ -212,11 +156,9 @@ fn mixed_distinct_partitions_when_the_value_has_no_bound() {
     };
     let plan =
         lower_to_physical(&grouped_distinct(vec![0], true), &meta, &nodes(1), &config).unwrap();
-    assert!(plan.metrics.hash_reducers > 1);
-    assert!(plan.operators.iter().any(|op| matches!(
-        &op.kind,
-        OpKind::HashExchange { keys, .. } if keys == &vec![0, 1]
-    )));
+    let (keys, partitions) = hash(&plan).unwrap();
+    assert!(partitions > 1);
+    assert_eq!(keys, vec![0, 1]);
 }
 
 #[test]
@@ -229,11 +171,7 @@ fn small_mixed_distinct_stays_on_gather() {
     };
     let plan =
         lower_to_physical(&grouped_distinct(vec![0], true), &meta, &nodes(1), &config).unwrap();
-    assert_eq!(plan.metrics.hash_reducers, 1);
-    assert!(plan
-        .operators
-        .iter()
-        .all(|op| !matches!(op.kind, OpKind::HashExchange { .. })));
+    assert!(matches!(plan.shape, Shape::Gather(_)), "{plan:?}");
 }
 
 #[test]
@@ -243,10 +181,7 @@ fn string_group_key_uses_hash_exchange() {
     let mut config = PhysicalPlannerConfig::default();
     config.hash_aggregate.reducers = Some(2);
     let plan = lower_to_physical(&grouped_count(vec![0]), &meta, &nodes(1), &config).unwrap();
-    assert!(plan
-        .operators
-        .iter()
-        .any(|op| matches!(op.kind, OpKind::HashExchange { partitions: 2, .. })));
+    assert_eq!(hash(&plan).map(|(_, partitions)| partitions), Some(2));
 }
 
 fn four_nodes_four_reducers() -> PhysicalPlannerConfig {

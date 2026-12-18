@@ -9,22 +9,15 @@ fn aggregate_parquet_sink_follows_final_reduction() {
         &export_config(false),
     )
     .unwrap();
-    let sink = &plan.operators[plan.root as usize];
-    assert!(matches!(
-        sink.kind,
-        OpKind::Sink {
-            kind: SinkKind::Parquet { .. }
+    let (Shape::Gather(merge) | Shape::Hash { merge, .. }) = &plan.shape else {
+        panic!("{plan:?}");
+    };
+    assert_eq!(
+        merge.sink,
+        Sink::Parquet {
+            row_group_rows: 1024
         }
-    ));
-    assert!(sink.node.is_none());
-    assert!(matches!(
-        plan.operators[sink.inputs[0] as usize].kind,
-        OpKind::FinalAggregate { .. }
-    ));
-    assert!(plan
-        .operators
-        .iter()
-        .all(|op| { op.node.is_none() || !matches!(op.kind, OpKind::Sink { .. }) }));
+    );
 }
 
 #[test]
@@ -51,31 +44,13 @@ fn partition_by_sinks_on_each_scan_node() {
         &export_config(true),
     )
     .unwrap();
-    let node_sinks = plan
-        .operators
-        .iter()
-        .filter(|op| {
-            op.node.is_some()
-                && matches!(
-                    op.kind,
-                    OpKind::Sink {
-                        kind: SinkKind::Parquet { .. }
-                    }
-                )
-        })
-        .count();
-    assert!(node_sinks >= 1);
-    assert!(plan.operators.iter().any(|op| matches!(
-        &op.kind,
-        OpKind::Sink {
-            kind: SinkKind::Parquet {
-                partition_columns,
-                ..
-            }
-        } if partition_columns == &[0]
-    )));
-    assert!(plan
-        .operators
-        .iter()
-        .all(|op| op.node.is_some() || !matches!(op.kind, OpKind::Sink { .. })));
+    assert!(!plan.scans.is_empty());
+    assert_eq!(
+        plan.shape,
+        Shape::Parts {
+            project: None,
+            row_group_rows: 1024,
+            partition_columns: vec![0],
+        }
+    );
 }

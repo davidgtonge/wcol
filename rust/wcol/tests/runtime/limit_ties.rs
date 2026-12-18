@@ -35,8 +35,7 @@ use wcol_aggregate::Cut;
 use wcol_exec::program::types::{SortKey, SortTarget};
 use wcol_plan::plan::job_plan::JobPlan;
 use wcol_plan::plan::late_rows::plan_late_pick;
-use wcol_plan::plan::physical_plan::OpKind;
-use wcol_plan::plan::{ExecutionPlan, PhysicalPlannerConfig, TaskProgram};
+use wcol_plan::plan::{ExecutionPlan, PhysicalPlannerConfig, Shape, TaskProgram};
 
 const TIES: &str = "ties/duckdb_ties.parquet";
 
@@ -299,26 +298,16 @@ fn a_late_read_picks_by_the_querys_own_keys_then_row_id() {
         ascending(column("EventTime") as u32),
         ascending(columns[0].column),
     ];
-    let mut sorts = 0;
-    for op in &plan.operators {
-        match &op.kind {
-            OpKind::Sort { keys } | OpKind::TopK { keys, .. } => {
-                assert_eq!(keys, &picked_by, "{:?}", op.kind);
-                sorts += 1;
-            }
-            OpKind::Decode { groups } => {
-                let mut decoded: Vec<&str> = groups
-                    .iter()
-                    .flat_map(|group| &group.columns)
-                    .filter(|&&leaf| leaf != columns[0].column)
-                    .map(|&leaf| footer.leaves[leaf as usize].name.as_str())
-                    .collect();
-                decoded.sort_unstable();
-                decoded.dedup();
-                assert_eq!(decoded, ["EventTime", "URL"]);
-            }
-            _ => {}
-        }
-    }
-    assert!(sorts > 0, "the pick sorts");
+    let Shape::Rows { sort, .. } = &plan.shape else {
+        panic!("the pick sorts: {:?}", plan.shape);
+    };
+    assert_eq!(sort, &picked_by);
+    let mut decoded: Vec<&str> = plan
+        .columns
+        .iter()
+        .filter(|&&leaf| leaf != columns[0].column)
+        .map(|&leaf| footer.leaves[leaf as usize].name.as_str())
+        .collect();
+    decoded.sort_unstable();
+    assert_eq!(decoded, ["EventTime", "URL"]);
 }

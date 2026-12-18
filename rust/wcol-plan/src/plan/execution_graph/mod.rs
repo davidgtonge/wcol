@@ -3,7 +3,7 @@
 //! The host runs this graph; it does not re-derive placement or HTTP vs RPC.
 
 use crate::plan::output_plan::{OutputFinalizer, OutputPlan};
-use crate::plan::physical_plan::{CrossSlot, OpKind, PhysicalPlannerConfig, WcolPhysicalPlan};
+use crate::plan::physical_plan::{CrossSlot, PhysicalPlannerConfig};
 use crate::plan::query_dispatch::NodeProgram;
 use wcol_exec::tasks::finalise::coordinator::CoordinatorStep;
 use wcol_exec::tasks::finalise::json::{rows_json, ResultColumn};
@@ -268,14 +268,6 @@ pub fn edge_transport(from: SlotId, to: SlotId, config: &PhysicalPlannerConfig) 
         CrossSlot::DoFetchWcs => EdgeTransport::DoFetchWcs,
         CrossSlot::Thread => EdgeTransport::Thread,
     }
-}
-
-/// The partitions of a range shuffle on a row scan (global sort parquet export).
-pub fn plan_range_exchange(plan: &WcolPhysicalPlan) -> Option<u32> {
-    plan.operators.iter().find_map(|op| match &op.kind {
-        OpKind::RangeExchange { partitions, .. } => Some(*partitions),
-        _ => None,
-    })
 }
 
 /// Whether `program` is a finaliser that writes Parquet from merged groups or rows: not a hash

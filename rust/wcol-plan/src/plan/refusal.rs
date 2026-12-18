@@ -15,8 +15,6 @@ pub enum Refusal {
     Reducer(Unsupported),
     /// The finaliser cannot read the job's partials.
     Finaliser(Unsupported),
-    /// A scan sends rows, not partials; the planner combines in every scan.
-    ScansSendRows,
 }
 
 impl core::fmt::Display for Refusal {
@@ -29,7 +27,6 @@ impl core::fmt::Display for Refusal {
             Self::Finaliser(why) => {
                 write!(f, "the finaliser cannot read its partials ({why:?})")
             }
-            Self::ScansSendRows => f.write_str("a scan sends rows to the reducer"),
         }
     }
 }

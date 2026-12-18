@@ -15,7 +15,7 @@ use crate::plan::output_plan::{
     concat_finalizer_for_graph_tasks, default_layout_for_parquet_job, parse_layout_from_job,
     OutputFinalizer, OutputLayout, OutputPlan,
 };
-use crate::plan::physical_plan::{CrossSlot, OpKind, PhysicalPlannerConfig, Tables};
+use crate::plan::physical_plan::{CrossSlot, PhysicalPlannerConfig, Shape, Tables};
 use crate::plan::query_dispatch::plan_query_job;
 use crate::plan::sql_parser::KMeansOptions;
 use wcol_exec::tasks::finalise::coordinator::CoordinatorStep;
@@ -124,12 +124,9 @@ pub fn plan_job(
             if matches!(exec, ExecutionPlan::Footer(_)) {
                 return Err("CREATE MODEL query must produce rows".into());
             }
-            if plan.operators.iter().any(|op| {
-                matches!(
-                    op.kind,
-                    OpKind::FinalAggregate { .. } | OpKind::Sort { .. } | OpKind::Limit { .. }
-                )
-            }) {
+            let unordered_rows =
+                matches!(&plan.shape, Shape::Rows { sort, limit: None, .. } if sort.is_empty());
+            if !unordered_rows {
                 return Err(
                     "CREATE MODEL requires an unordered, unaggregated row query without LIMIT"
                         .into(),
@@ -258,16 +255,9 @@ pub fn plan_job(
             if matches!(exec, ExecutionPlan::Footer(_)) {
                 return Err("a footer-only answer has no Parquet export".into());
             }
-            if !plan
-                .operators
-                .iter()
-                .any(|op| matches!(op.kind, OpKind::Sink { .. } | OpKind::FinalAggregate { .. }))
-            {
-                return Err("export plan has no sink".into());
-            }
             let layout = if partition_by.is_empty() {
                 parse_layout_from_job(job_body).unwrap_or_else(|| {
-                    default_layout_for_parquet_job(&plan, estimated, *target_file_bytes)
+                    default_layout_for_parquet_job(&plan.shape, estimated, *target_file_bytes)
                 })
             } else {
                 OutputLayout::Hive

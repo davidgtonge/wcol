@@ -1,13 +1,13 @@
 use super::*;
 use crate::plan::logical::{Aggregate, Body, Limit, WcolLogicalPlan};
 use crate::plan::physical_plan::{
-    lower_to_physical, ChunkMeta, ParquetMetadataCatalog, ParquetObject, PhysicalPlannerConfig,
-    TableMeta,
+    lower_to_physical, ChunkMeta, Merge, ParquetMetadataCatalog, ParquetObject,
+    PhysicalPlannerConfig, Sink, TableMeta,
 };
 use wcol_exec::program::compute::{ColumnExpr, Computed};
 use wcol_exec::program::types::{AggExpr, AggKind, SortTarget};
 use wcol_exec::tasks::scan::program::scanner::ScannerSettings;
-use wcol_predicate::CmpOp;
+use wcol_predicate::{CmpOp, Literal, Predicate};
 
 fn sample_meta() -> ParquetMetadataCatalog {
     let chunk = |column, row_group, offset| ChunkMeta {
@@ -302,21 +302,8 @@ fn source() -> ScanSource {
     }
 }
 
-fn op(node: Option<u32>, kind: OpKind) -> Operator {
-    Operator {
-        id: 0,
-        node: node.map(NodeId),
-        kind,
-        inputs: Vec::new(),
-    }
-}
-
-fn on_node(kinds: Vec<OpKind>) -> Vec<Operator> {
-    kinds.into_iter().map(|kind| op(Some(0), kind)).collect()
-}
-
-fn output(operators: &[Operator]) -> Result<(Vec<Predicate>, ScanOutput), Refusal> {
-    scan_output(operators, NodeId(0), &source(), &row_id(), 4096)
+fn output(shape: &Shape) -> Result<ScanOutput, Refusal> {
+    scan_output(shape, &source(), &row_id(), 4096)
 }
 
 fn row_id() -> [Computed; 1] {
@@ -334,49 +321,31 @@ fn key(column: u32) -> SortKey {
     }
 }
 
-fn partial(group_by: Vec<u32>, aggregates: Vec<AggExpr>) -> OpKind {
-    OpKind::PartialAggregate {
-        group_by,
-        aggregates,
-    }
-}
-
-fn hash(partitions: u32) -> Operator {
-    hash_on(vec![1], partitions)
-}
-
-fn hash_on(keys: Vec<u32>, partitions: u32) -> Operator {
-    op(None, OpKind::HashExchange { keys, partitions })
-}
-
-fn ranges(partitions: u32, splits: Vec<Vec<Literal>>) -> Operator {
-    op(
-        None,
-        OpKind::RangeExchange {
-            keys: vec![key(0)],
-            partitions,
-            splits,
-        },
-    )
-}
-
-fn parquet() -> OpKind {
-    OpKind::Sink {
-        kind: SinkKind::Parquet {
-            target_row_group_rows: 100,
-            partition_columns: vec![1],
+/// `aggregates` by `group_by`, partitioned by `keys` over four reducers.
+fn hashed(keys: Vec<u32>, group_by: Vec<u32>, aggregates: Vec<AggExpr>) -> Shape {
+    Shape::Hash {
+        keys,
+        partitions: 4,
+        merge: Merge {
+            aggregate: Aggregate {
+                group_by,
+                aggregates,
+                computed: Vec::new(),
+                having: None,
+            },
+            sort: Vec::new(),
+            limit: None,
+            sink: Sink::Rows,
         },
     }
 }
 
 #[test]
-fn a_gather_scan_keeps_its_filter_and_one_combine() {
+fn a_gather_scan_keeps_one_combine() {
     let plan = grouped_plan(&[NodeId(0)]);
-    let (filter, output) =
-        scan_output(&plan.operators, NodeId(0), &source(), &row_id(), 4096).unwrap();
-    assert_eq!(filter, vec![gt(0, 3)]);
+    assert_eq!(plan.filter, vec![gt(0, 3)]);
     assert_eq!(
-        output,
+        output(&plan.shape).unwrap(),
         ScanOutput::Combine(vec![Combine {
             group_by: vec![1],
             aggregates: vec![agg(AggKind::CountStar, None)],
@@ -397,9 +366,7 @@ fn a_hashed_aggregate_splits_its_computations_and_their_table() {
         agg(AggKind::CountDistinct, Some(0)),
     ];
     for (keys, route) in [(vec![1, 0], Route::Key), (vec![1], Route::Group)] {
-        let mut operators = on_node(vec![partial(vec![1], aggregates.clone())]);
-        operators.push(hash_on(keys, 4));
-        let (_, output) = output(&operators).unwrap();
+        let output = output(&hashed(keys, vec![1], aggregates.clone())).unwrap();
         let combines = scan_computations(&[1], &aggregates)
             .into_iter()
             .map(|(group_by, aggregates)| Combine {
@@ -418,9 +385,7 @@ fn a_hashed_aggregate_splits_its_computations_and_their_table() {
 #[test]
 fn an_ungrouped_distinct_routes_by_its_value() {
     let aggregates = vec![agg(AggKind::CountDistinct, Some(0))];
-    let mut operators = on_node(vec![partial(vec![], aggregates)]);
-    operators.push(hash_on(vec![0], 4));
-    let (_, ScanOutput::Combine(combines)) = output(&operators).unwrap() else {
+    let Ok(ScanOutput::Combine(combines)) = output(&hashed(vec![0], vec![], aggregates)) else {
         panic!("an aggregate that does not combine");
     };
     assert_eq!(combines[0].route, Route::Key);
@@ -428,24 +393,25 @@ fn an_ungrouped_distinct_routes_by_its_value() {
 
 #[test]
 fn rows_go_where_the_plan_sends_them() {
-    let rows = |operators: &[Operator]| match output(operators).unwrap().1 {
+    let rows = |shape: Shape| match output(&shape).unwrap() {
         ScanOutput::Rows(rows) => rows,
         other => panic!("{other:?}"),
     };
-    // Without a projection, every column the scan lends.
-    let all = rows(&[]);
+    let at_root = |sort: Vec<SortKey>, limit| Shape::Rows {
+        sort,
+        limit,
+        project: Some(vec![1]),
+        sink: Sink::Rows,
+    };
+    // Every column the scan lends: the root sorts by them before it projects.
+    let all = rows(at_root(Vec::new(), None));
     assert_eq!(
         (all.columns, all.top_k, all.send),
         (vec![0, 1, 2], None, RowSend::Coordinator)
     );
-    let top = rows(&on_node(vec![
-        OpKind::Project { columns: vec![1] },
-        OpKind::TopK {
-            keys: vec![key(1)],
-            n: 3,
-        },
-    ]));
-    assert_eq!(top.columns, [1]);
+    // Each scan keeps the first `skip + fetch` rows a sorted LIMIT takes.
+    let limit = |skip, fetch| Some(Limit { skip, fetch });
+    let top = rows(at_root(vec![key(1)], limit(1, Some(2))));
     assert_eq!(
         top.top_k,
         Some(TopK {
@@ -453,7 +419,14 @@ fn rows_go_where_the_plan_sends_them() {
             n: 3
         })
     );
-    let written = rows(&on_node(vec![parquet()]));
+    assert_eq!(rows(at_root(vec![key(1)], limit(1, None))).top_k, None);
+    assert_eq!(rows(at_root(Vec::new(), limit(0, Some(2)))).top_k, None);
+    let written = rows(Shape::Parts {
+        project: Some(vec![1]),
+        row_group_rows: 100,
+        partition_columns: vec![1],
+    });
+    assert_eq!(written.columns, [1]);
     assert_eq!(
         written.send,
         RowSend::Parquet {
@@ -462,8 +435,15 @@ fn rows_go_where_the_plan_sends_them() {
         }
     );
     let split = vec![vec![Literal::Int(10)]];
+    let ranged = rows(Shape::RangeSort {
+        sort: vec![key(0)],
+        splits: split.clone(),
+        project: Some(vec![1]),
+        row_group_rows: 100,
+    });
+    assert_eq!(ranged.columns, [0, 1, 2]);
     assert_eq!(
-        rows(&[ranges(2, split.clone())]).send,
+        ranged.send,
         RowSend::Ranges {
             keys: vec![key(0)],
             splits: split,
@@ -472,29 +452,9 @@ fn rows_go_where_the_plan_sends_them() {
 }
 
 #[test]
-fn a_scan_the_v2_task_cannot_express_is_refused() {
-    let count = || partial(vec![1], vec![agg(AggKind::CountStar, None)]);
-    let project = || OpKind::Project { columns: vec![1] };
-    let refused = [
-        on_node(vec![count(), project()]),
-        vec![op(Some(0), count()), ranges(2, vec![vec![Literal::Int(1)]])],
-        vec![hash(4)],
-        vec![
-            op(Some(0), parquet()),
-            ranges(2, vec![vec![Literal::Int(1)]]),
-        ],
-        vec![ranges(3, vec![vec![Literal::Int(1)]])],
-        on_node(vec![project(), project()]),
-    ];
-    for operators in refused {
-        assert!(
-            matches!(output(&operators), Err(Refusal::ScanShape(_))),
-            "{operators:?}"
-        );
-    }
-    // Another node's steps are not this scan's.
-    let elsewhere = [op(Some(1), count()), op(Some(1), project())];
-    assert!(output(&elsewhere).is_ok());
+fn a_footer_answer_has_no_scan() {
+    let footer = Shape::Footer { values: vec![1] };
+    assert!(matches!(output(&footer), Err(Refusal::ScanShape(_))));
 }
 
 /// A scan of four row groups, units {0}, {1, 2} and {3}, whose rows go to a top-k on `keys`.

@@ -9,15 +9,15 @@ use wcol_exec::tasks::scan::program::{
     TopK,
 };
 
-use crate::plan::physical_plan::{ChunkMeta, OpKind, Operator, SinkKind, WcolPhysicalPlan};
+use crate::plan::logical::Limit;
+use crate::plan::physical_plan::{ChunkMeta, Shape, WcolPhysicalPlan};
 use crate::plan::refusal::Refusal;
 use wcol_aggregate::combine::Route;
 use wcol_exec::program::compute::Computed;
 use wcol_exec::program::types::{
-    ClaimUnit, DecodeGroup, FetchRequest, LogicalRead, NodeId, SortKey, SortTarget,
+    AggExpr, ClaimUnit, DecodeGroup, FetchRequest, LogicalRead, NodeId, SortKey, SortTarget,
 };
 use wcol_exec::tasks::scan::program::ingest::{IngestGroup, IngestGroupChunk};
-use wcol_predicate::{Literal, Predicate};
 
 /// What one node's scan reads, before the job sizes it.
 #[derive(Clone, Debug, PartialEq)]
@@ -74,24 +74,15 @@ pub fn node_groups(plan: &WcolPhysicalPlan) -> Result<Vec<Vec<IngestGroup>>, Str
 
 /// Each node's decode groups, reads and fetches, in node order.
 fn parts(plan: &WcolPhysicalPlan) -> Result<Vec<Part<'_>>, String> {
-    let mut decode: BTreeMap<NodeId, Vec<&DecodeGroup>> = BTreeMap::new();
-    for op in &plan.operators {
-        let Some(node) = op.node else {
-            continue;
-        };
-        let groups = decode.entry(node).or_default();
-        if let OpKind::Decode { groups: decoded } = &op.kind {
-            groups.extend(decoded);
-        }
-    }
-    if decode.is_empty() {
+    if plan.scans.is_empty() {
         return Err("plan has no node work".to_string());
     }
-    Ok(decode
-        .into_iter()
-        .map(|(node, decode)| Part {
+    Ok(plan
+        .scans
+        .iter()
+        .map(|(&node, groups)| Part {
             node,
-            decode,
+            decode: groups.iter().collect(),
             reads: plan
                 .logical_reads
                 .iter()
@@ -391,153 +382,102 @@ fn route(keys: &[u32], group_by: &[u32]) -> Route {
     }
 }
 
-/// Where a plan's exchange sends the scans' output.
-enum Exchange<'p> {
-    Hash {
-        keys: &'p [u32],
-        partitions: u32,
-    },
-    Range {
-        keys: &'p [SortKey],
-        partitions: u32,
-        splits: &'p [Vec<Literal>],
-    },
-}
-
-/// What `node`'s scan makes of the rows it keeps, from the plan's `operators`: the predicates
-/// they pass, and its output. `source` is what it reads; its combiners, if it aggregates, hold
-/// `table_bytes` between them.
+/// What a scan of a plan of `shape` makes of the rows it keeps. `source` is what it reads; its
+/// combiners, if it aggregates, hold `table_bytes` between them.
 pub fn scan_output(
-    operators: &[Operator],
-    node: NodeId,
+    shape: &Shape,
     source: &ScanSource,
     computed: &[Computed],
     table_bytes: u64,
-) -> Result<(Vec<Predicate>, ScanOutput), Refusal> {
-    fn once<T>(slot: &mut Option<T>, value: T) -> Result<(), Refusal> {
-        match slot.replace(value) {
-            Some(_) => Err(Refusal::ScanShape("a step repeated")),
-            None => Ok(()),
+) -> Result<ScanOutput, Refusal> {
+    let rows = |project: &Option<Vec<u32>>, top_k, send| {
+        ScanOutput::Rows(Rows {
+            columns: project
+                .clone()
+                .unwrap_or_else(|| lent_columns(&source.groups, computed)),
+            top_k,
+            send,
+        })
+    };
+    Ok(match shape {
+        Shape::Footer { .. } => return Err(Refusal::ScanShape("a footer answer has no scans")),
+        Shape::Parts {
+            project,
+            row_group_rows,
+            partition_columns,
+        } => rows(
+            project,
+            None,
+            RowSend::Parquet {
+                row_group_rows: *row_group_rows,
+                partition_columns: partition_columns.clone(),
+            },
+        ),
+        // Sort keys must reach the root, which projects after it sorts.
+        Shape::Rows { sort, limit, .. } => rows(&None, top_k(sort, *limit), RowSend::Coordinator),
+        Shape::RangeSort { sort, splits, .. } => rows(
+            &None,
+            None,
+            RowSend::Ranges {
+                keys: sort.clone(),
+                splits: splits.clone(),
+            },
+        ),
+        // A gather scan has one port to the finaliser, so it keeps a single combine.
+        Shape::Gather(merge) => {
+            let aggregate = &merge.aggregate;
+            let parts = vec![(aggregate.group_by.clone(), aggregate.aggregates.clone())];
+            combines(parts, 1, Route::Key, table_bytes)
         }
-    }
-    let mut filter = Vec::new();
-    let (mut project, mut aggregate, mut top_k, mut parquet) = (None, None, None, None);
-    for op in operators.iter().filter(|op| op.node == Some(node)) {
-        match &op.kind {
-            OpKind::Filter { predicates } => filter.extend(predicates.iter().cloned()),
-            OpKind::Project { columns } => once(&mut project, columns)?,
-            OpKind::PartialAggregate {
-                group_by,
-                aggregates,
-            } => once(&mut aggregate, (group_by, aggregates))?,
-            OpKind::TopK { keys, n } => once(
-                &mut top_k,
-                TopK {
-                    keys: keys.clone(),
-                    n: *n,
-                },
-            )?,
-            OpKind::Sink {
-                kind:
-                    SinkKind::Parquet {
-                        target_row_group_rows,
-                        partition_columns,
-                    },
-            } => once(
-                &mut parquet,
-                RowSend::Parquet {
-                    row_group_rows: *target_row_group_rows,
-                    partition_columns: partition_columns.clone(),
-                },
-            )?,
-            _ => {}
-        }
-    }
-    let exchange = operators.iter().find_map(|op| match &op.kind {
-        OpKind::HashExchange { keys, partitions } => Some(Exchange::Hash {
-            keys,
-            partitions: *partitions,
-        }),
-        OpKind::RangeExchange {
+        // Several computations need several output ports.
+        Shape::Hash {
             keys,
             partitions,
-            splits,
-        } => Some(Exchange::Range {
-            keys,
-            partitions: *partitions,
-            splits,
-        }),
-        _ => None,
-    });
-    let refuse = |why| Err(Refusal::ScanShape(why));
-    let ranges = matches!(exchange, Some(Exchange::Range { .. }));
-    let output = match (aggregate, exchange) {
-        (Some(_), _) if project.is_some() || top_k.is_some() || parquet.is_some() || ranges => {
-            return refuse("a partial aggregate with a row step");
+            merge,
+        } => {
+            let group_by = &merge.aggregate.group_by;
+            let parts = scan_computations(group_by, &merge.aggregate.aggregates);
+            combines(parts, *partitions, route(keys, group_by), table_bytes)
         }
-        (Some((group_by, aggregates)), hash) => {
-            let (partitions, route) = match hash {
-                Some(Exchange::Hash { keys, partitions }) => (partitions, route(keys, group_by)),
-                _ => (1, Route::Key),
-            };
-            // Several computations need several output ports. A gather scan has one port to
-            // the finaliser, so it keeps a single combine.
-            let parts = if partitions > 1 {
-                scan_computations(group_by, aggregates)
-            } else {
-                vec![(group_by.clone(), aggregates.clone())]
-            };
-            let each = (table_bytes / parts.len() as u64).max(1);
-            ScanOutput::Combine(
-                parts
-                    .into_iter()
-                    .map(|(group_by, aggregates)| Combine {
-                        group_by,
-                        aggregates,
-                        partitions,
-                        route,
-                        table_bytes: each,
-                    })
-                    .collect(),
-            )
-        }
-        (None, Some(Exchange::Hash { .. })) => {
-            return refuse("raw rows hashed to reducers; scans combine");
-        }
-        (None, ranges) => {
-            let send = match (parquet, ranges) {
-                (Some(_), Some(_)) => {
-                    return refuse("rows sent both to Parquet and to range workers");
-                }
-                (Some(parquet), None) => parquet,
-                (
-                    None,
-                    Some(Exchange::Range {
-                        keys,
-                        partitions,
-                        splits,
-                    }),
-                ) => {
-                    if splits.len().checked_add(1) != Some(partitions as usize) {
-                        return refuse("a range partition's splits do not match its partitions");
-                    }
-                    RowSend::Ranges {
-                        keys: keys.to_vec(),
-                        splits: splits.to_vec(),
-                    }
-                }
-                (None, _) => RowSend::Coordinator,
-            };
-            ScanOutput::Rows(Rows {
-                columns: project
-                    .cloned()
-                    .unwrap_or_else(|| lent_columns(&source.groups, computed)),
-                top_k,
-                send,
-            })
-        }
+    })
+}
+
+/// The first `skip + fetch` rows by `sort` that a row query keeps, when it keeps a sorted prefix
+/// of its rows: each scan's top-k is then all the root needs of it.
+fn top_k(sort: &[SortKey], limit: Option<Limit>) -> Option<TopK> {
+    let Limit {
+        skip,
+        fetch: Some(fetch),
+    } = limit?
+    else {
+        return None;
     };
-    Ok((filter, output))
+    (!sort.is_empty()).then(|| TopK {
+        keys: sort.to_vec(),
+        n: skip.saturating_add(fetch),
+    })
+}
+
+/// A combine of each of `parts` into `partitions`, sharing `table_bytes`.
+fn combines(
+    parts: Vec<(Vec<u32>, Vec<AggExpr>)>,
+    partitions: u32,
+    route: Route,
+    table_bytes: u64,
+) -> ScanOutput {
+    let each = (table_bytes / parts.len() as u64).max(1);
+    ScanOutput::Combine(
+        parts
+            .into_iter()
+            .map(|(group_by, aggregates)| Combine {
+                group_by,
+                aggregates,
+                partitions,
+                route,
+                table_bytes: each,
+            })
+            .collect(),
+    )
 }
 
 #[cfg(test)]

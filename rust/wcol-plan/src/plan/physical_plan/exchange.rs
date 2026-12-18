@@ -1,47 +1,38 @@
-//! Hash, range and gather exchanges between fragments.
+//! Hash and range exchanges between the scans and the tasks after them.
 
 use super::*;
 
-pub(super) fn is_exchange(kind: &OpKind) -> bool {
-    matches!(
-        kind,
-        OpKind::Exchange | OpKind::HashExchange { .. } | OpKind::RangeExchange { .. }
-    )
-}
-
-/// `(sort keys, partitions, split points)` of a range exchange.
-pub(super) type RangeExchange = (Vec<SortKey>, u32, Vec<Vec<Literal>>);
-
-/// The range exchange of a sorted Parquet export written at the coordinator on two or more
-/// nodes: each range worker sorts and writes one slice of the answer. Not for an aggregate, nor
-/// for a LIMIT or OFFSET, which counts rows from the start of the whole answer, which no range
-/// worker sees: such an export sorts at one root, as a row top-k does.
+/// The range exchange of a sorted Parquet export written by one root on two or more nodes: its
+/// split points, and the export's rows per row group. Each range worker sorts and writes one
+/// slice of the answer. Not for an aggregate, nor for a LIMIT or OFFSET, which counts rows from
+/// the start of the whole answer, which no range worker sees: such an export sorts at one root,
+/// as a row top-k does.
 pub(super) fn range_exchange_for(
     plan: &WcolLogicalPlan,
     node_count: usize,
-    coordinator_parquet: bool,
+    sink: Sink,
     estimated_sort_bytes: u64,
     metadata: &ParquetMetadataCatalog,
-) -> Result<Option<RangeExchange>, PlanError> {
-    if node_count < 2 {
+) -> Result<Option<(Vec<Vec<Literal>>, u32)>, PlanError> {
+    let Sink::Parquet { row_group_rows } = sink else {
         return Ok(None);
-    }
-    if plan.aggregate().is_some() || plan.limit.is_some() || !coordinator_parquet {
+    };
+    if node_count < 2 || plan.aggregate().is_some() || plan.limit.is_some() {
         return Ok(None);
     }
     if plan.sort.is_empty() {
         return Ok(None);
     }
-    let keys = plan.sort.clone();
     let partitions = crate::plan::range_sort::partition_count_for_sort(
         estimated_sort_bytes.max(1),
         wcol_exec::transport::stream_pool::MAX_STREAM_OUTPUT_PORTS as u32,
     );
     crate::plan::range_sort::refuse_if_exceeds_sort_capacity(estimated_sort_bytes, partitions, 0.9)
         .map_err(|_| PlanError::Unsupported("sort working set exceeds partition memory budget"))?;
-    let splits = crate::plan::range_sample::boundaries_from_catalog(&keys, partitions, metadata)
-        .map_err(PlanError::RangeSort)?;
-    Ok(Some((keys, partitions, splits)))
+    let splits =
+        crate::plan::range_sample::boundaries_from_catalog(&plan.sort, partitions, metadata)
+            .map_err(PlanError::RangeSort)?;
+    Ok(Some((splits, row_group_rows)))
 }
 
 /// The one `COUNT(DISTINCT)` column, when every such aggregate counts that same column.
@@ -204,27 +195,4 @@ pub(super) fn hash_exchange_for(
         keys
     };
     Ok(Some((keys, reducers)))
-}
-
-pub(super) fn gather(operators: &mut Vec<Operator>, producers: &[u32]) -> Result<u32, PlanError> {
-    if producers.is_empty() {
-        return Err(PlanError::Inconsistent);
-    }
-    Ok(push(operators, None, OpKind::Exchange, producers.to_vec()))
-}
-
-pub(super) fn push(
-    operators: &mut Vec<Operator>,
-    node: Option<NodeId>,
-    kind: OpKind,
-    inputs: Vec<u32>,
-) -> u32 {
-    let id = operators.len() as u32;
-    operators.push(Operator {
-        id,
-        node,
-        kind,
-        inputs,
-    });
-    id
 }

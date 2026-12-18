@@ -1,8 +1,69 @@
-//! Checks of a logical plan, and the answers its shape alone decides: a footer-only answer,
-//! and a row top-k.
+//! Checks of a logical plan, and the shape it runs as once placed: a footer-only answer, or
+//! scans and what runs after them.
 
 use super::*;
 use wcol_exec::program::types::{check_aggregates, GroupValue};
+
+/// What runs after a plan's scans, decided once by [`lower_to_physical`]. Each graph is built by
+/// matching on it, so no plan has a shape that no graph runs.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Shape {
+    /// The footer answers alone: each aggregate's value, in order. No scan runs.
+    Footer { values: Vec<i64> },
+    /// An export with no aggregate, order or limit: each scan writes its own Parquet part of the
+    /// rows it keeps, projected to `project`. Each part's files split by `partition_columns`
+    /// (output ordinals); the host keeps one object open per distinct value of them.
+    Parts {
+        project: Option<Vec<u32>>,
+        row_group_rows: u32,
+        partition_columns: Vec<u32>,
+    },
+    /// The scans send their rows to one root, which sorts them, limits them, projects them and
+    /// sends them to `sink`. Under a sorted LIMIT each scan sends only its first `skip + fetch`
+    /// rows, all the root needs of them.
+    Rows {
+        sort: Vec<SortKey>,
+        limit: Option<Limit>,
+        project: Option<Vec<u32>>,
+        sink: Sink,
+    },
+    /// A sorted export on two or more nodes: the scans split their rows by `sort` at `splits`,
+    /// and each of `splits.len() + 1` range workers sorts its range, projects it and writes it.
+    RangeSort {
+        sort: Vec<SortKey>,
+        splits: Vec<Vec<Literal>>,
+        project: Option<Vec<u32>>,
+        row_group_rows: u32,
+    },
+    /// The scans combine, and send their partials to one finaliser.
+    Gather(Merge),
+    /// The scans combine, and partition their partials by `keys` over `partitions` reducers,
+    /// which a finaliser, or one for each partition's shard of an export, merges.
+    Hash {
+        keys: Vec<u32>,
+        partitions: u32,
+        merge: Merge,
+    },
+}
+
+/// What an aggregate's finaliser makes of its partials: `aggregate`'s groups, in `sort`'s order,
+/// those `limit` keeps, sent to `sink`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Merge {
+    pub aggregate: Aggregate,
+    pub sort: Vec<SortKey>,
+    pub limit: Option<Limit>,
+    pub sink: Sink,
+}
+
+/// Where a graph's root sends the rows it finishes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sink {
+    /// Row frames, for a JSON answer.
+    Rows,
+    /// One Parquet object, its row groups at most `row_group_rows` rows.
+    Parquet { row_group_rows: u32 },
+}
 
 /// Check `plan` before it is placed: an aggregate has keys or aggregates, each aggregate's
 /// column suits it, each computed value reads aggregates or a key, the scan's columns are ascending,
@@ -79,19 +140,13 @@ pub(super) fn check(plan: &WcolLogicalPlan) -> Result<(), PlanError> {
     Ok(())
 }
 
-/// What a footer-only plan answers: each aggregate's value.
-pub(super) struct MetadataAnswer {
-    aggregates: Vec<AggExpr>,
-    values: Vec<i64>,
-}
-
-/// An ungrouped, unfiltered aggregate the footer answers alone: `COUNT(*)` from row counts,
-/// `MIN`/`MAX` of an integer column from every chunk's statistics. A column with any chunk
-/// lacking trustworthy bounds (see [`int_range`]) is read instead.
+/// Each aggregate's value, when the footer answers an ungrouped, unfiltered aggregate alone:
+/// `COUNT(*)` from row counts, `MIN`/`MAX` of an integer column from every chunk's statistics.
+/// A column with any chunk lacking trustworthy bounds (see [`int_range`]) is read instead.
 pub(super) fn metadata_answer(
     plan: &WcolLogicalPlan,
     metadata: &ParquetMetadataCatalog,
-) -> Result<Option<MetadataAnswer>, PlanError> {
+) -> Result<Option<Vec<i64>>, PlanError> {
     let Some(agg) = plan.aggregate() else {
         return Ok(None);
     };
@@ -137,10 +192,7 @@ pub(super) fn metadata_answer(
         };
         values.push(value);
     }
-    Ok(Some(MetadataAnswer {
-        aggregates: agg.aggregates.clone(),
-        values,
-    }))
+    Ok(Some(values))
 }
 
 /// `column`'s integer `(min, max)` over the whole table, when every chunk of it has bounds.
@@ -157,44 +209,118 @@ fn table_int_range(table: &TableMeta, column: u32) -> Option<(i64, i64)> {
     })
 }
 
-pub(super) fn build_metadata_plan(answer: MetadataAnswer) -> Result<WcolPhysicalPlan, PlanError> {
-    let plan = WcolPhysicalPlan {
-        root: 0,
-        computed: Vec::new(),
-        operators: vec![Operator {
-            id: 0,
-            node: None,
-            kind: OpKind::MetadataAggregate {
-                aggregates: answer.aggregates,
-                values: answer.values,
-            },
-            inputs: Vec::new(),
-        }],
-        fetches: Vec::new(),
-        logical_reads: Vec::new(),
-        metrics: PlannerMetrics {
-            nodes: Vec::new(),
-            hash_reducers: 1,
-            estimated_distinct_groups: 0,
-            estimated_group_bytes: 0,
-        },
+/// The shape `plan` runs as on `node_count` nodes, reading `source_rows` rows.
+///
+/// A Parquet export of scanned, filtered or projected rows is written by every scan; one with an
+/// aggregate, `ORDER BY` or `LIMIT` by one root, after that last step. `partitionBy` splits the
+/// scans' parts. A sorted export without a LIMIT on two or more nodes sorts by ranges.
+pub(super) fn plan_shape(
+    plan: &WcolLogicalPlan,
+    node_count: usize,
+    source_rows: u64,
+    estimated_groups: u64,
+    config: &PhysicalPlannerConfig,
+    metadata: &ParquetMetadataCatalog,
+) -> Result<Shape, PlanError> {
+    let ordered = !plan.sort.is_empty() || plan.limit.is_some();
+    let written = config.parquet_row_group_rows;
+    let parts = written.filter(|_| plan.aggregate().is_none() && !ordered);
+    if !config.partition_columns.is_empty() {
+        if written.is_none() {
+            return Err(PlanError::Unsupported(
+                "partitionBy requires a parquet sink",
+            ));
+        }
+        if parts.is_none() {
+            return Err(PlanError::Unsupported(
+                "partitionBy is only supported on scan, filter, and projection",
+            ));
+        }
+    }
+    let sink = match written.filter(|_| parts.is_none()) {
+        Some(row_group_rows) => Sink::Parquet { row_group_rows },
+        None => Sink::Rows,
     };
-    audit(&plan, &PhysicalPlannerConfig::default())?;
-    Ok(plan)
+    // An aggregate written without ORDER BY or LIMIT goes out as a shard per partition.
+    let shards = sink != Sink::Rows && !ordered;
+    let hash = hash_exchange_for(
+        plan,
+        &config.hash_aggregate,
+        estimated_groups,
+        source_rows,
+        metadata,
+        shards,
+    )?;
+    let range = range_exchange_for(
+        plan,
+        node_count,
+        sink,
+        source_rows.saturating_mul(16),
+        metadata,
+    )?;
+    let (sort, limit) = (plan.sort.clone(), plan.limit);
+    Ok(match &plan.body {
+        Body::Aggregate(aggregate) => {
+            let merge = Merge {
+                aggregate: aggregate.clone(),
+                sort,
+                limit,
+                sink,
+            };
+            match hash {
+                Some((keys, partitions)) => Shape::Hash {
+                    keys,
+                    partitions,
+                    merge,
+                },
+                None => Shape::Gather(merge),
+            }
+        }
+        Body::Rows { project } => match (parts, range) {
+            (Some(row_group_rows), _) => Shape::Parts {
+                project: project.clone(),
+                row_group_rows,
+                partition_columns: config.partition_columns.clone(),
+            },
+            (None, Some((splits, row_group_rows))) => Shape::RangeSort {
+                sort,
+                splits,
+                project: project.clone(),
+                row_group_rows,
+            },
+            (None, None) => Shape::Rows {
+                sort,
+                limit,
+                project: project.clone(),
+                sink,
+            },
+        },
+    })
 }
 
-/// A row query's sort keys and how many of its first rows it keeps, when it keeps a sorted
-/// prefix of rows: each node's top-k is then all the coordinator needs.
-pub(super) fn row_topk_spec(plan: &WcolLogicalPlan) -> Option<(Vec<SortKey>, u64)> {
-    // A node's rows are final only for a row query: below an aggregate a per-node top-k
-    // would drop rows that still have to be grouped.
-    let Some(Limit {
-        skip,
-        fetch: Some(fetch),
-    }) = plan.limit
-    else {
-        return None;
-    };
-    let rows = plan.aggregate().is_none() && !plan.sort.is_empty();
-    rows.then(|| (plan.sort.clone(), skip.saturating_add(fetch)))
+/// The row groups each of `nodes` scans: those of `units` placed on it. A node with none runs
+/// no scan, but a table of no row groups is scanned once, on the first node, to answer from no
+/// rows.
+pub(super) fn scans_by_node(
+    plan: &WcolLogicalPlan,
+    units: &[Unit],
+    nodes: &[NodeId],
+) -> Result<BTreeMap<NodeId, Vec<DecodeGroup>>, PlanError> {
+    let mut scans: BTreeMap<NodeId, Vec<DecodeGroup>> = BTreeMap::new();
+    for unit in units {
+        scans.entry(unit.node).or_default().push(DecodeGroup {
+            object_id: unit.object_id.clone(),
+            row_group: unit.row_group,
+            rows: unit.rows,
+            columns: unit.columns.clone(),
+            reads: unit.read_ids.clone(),
+        });
+    }
+    if scans.is_empty() {
+        if !plan.columns.is_empty() {
+            return Err(PlanError::Inconsistent);
+        }
+        scans.insert(nodes[0], Vec::new());
+    }
+    Ok(scans)
 }

@@ -550,21 +550,17 @@ fn full_hits_footer() -> wcol_parquet::Plan {
 }
 
 fn hits_exchange_keys(sql: &str) -> Vec<u32> {
-    use wcol_plan::plan::physical_plan::OpKind;
-    use wcol_plan::plan::{plan_query_job, PhysicalPlannerConfig};
+    use wcol_plan::plan::{plan_query_job, PhysicalPlannerConfig, Shape};
     let path =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data/hits_subset_500k.parquet");
     let (_, footer) = wcol_parquet::open_plan(&path).unwrap();
     let mut config = PhysicalPlannerConfig::for_coordinator(32);
     config.hash_aggregate.reducers = Some(4);
     let (_, plan, _) = plan_query_job(sql, &[("hits", &footer)], 32, 1024, &config).unwrap();
-    plan.operators
-        .iter()
-        .find_map(|op| match &op.kind {
-            OpKind::HashExchange { keys, .. } => Some(keys.clone()),
-            _ => None,
-        })
-        .unwrap_or_else(|| panic!("{sql}: no hash exchange\n{:#?}", plan.operators))
+    match plan.shape {
+        Shape::Hash { keys, .. } => keys,
+        other => panic!("{sql}: no hash exchange\n{other:#?}"),
+    }
 }
 
 #[test]
@@ -725,20 +721,16 @@ fn wide_rows_are_read_late_when_one_pass_does_not_fit() {
 #[test]
 #[ignore = "needs data/hits.footer.bin (full ClickBench footer, gitignored)"]
 fn full_hits_distinct_exchange_keys() {
-    use wcol_plan::plan::physical_plan::OpKind;
-    use wcol_plan::plan::{plan_query_job, PhysicalPlannerConfig};
+    use wcol_plan::plan::{plan_query_job, PhysicalPlannerConfig, Shape};
     let footer = full_hits_footer();
     let mut config = PhysicalPlannerConfig::for_coordinator(32);
     config.hash_aggregate.reducers = Some(64);
     let keys = |sql: &str| {
         let (_, plan, _) = plan_query_job(sql, &[("hits", &footer)], 32, 1024, &config).unwrap();
-        plan.operators
-            .iter()
-            .find_map(|op| match &op.kind {
-                OpKind::HashExchange { keys, .. } => Some(keys.len()),
-                _ => None,
-            })
-            .expect("hash exchange")
+        match plan.shape {
+            Shape::Hash { keys, .. } => keys.len(),
+            other => panic!("no hash exchange: {other:?}"),
+        }
     };
     // Q13: millions of phrases, each kept whole on one reducer so reducers can rank.
     assert_eq!(
@@ -776,7 +768,6 @@ fn full_hits_wide_topk_reads_rows_late() {
     use wcol_data::RowBatchWcsEgress;
     use wcol_exec::program::row_id::{row_id, RowPosition};
     use wcol_plan::plan::late_rows::{plan_late_pick, plan_late_read, LateOutput};
-    use wcol_plan::plan::physical_plan::OpKind;
     use wcol_plan::plan::PhysicalPlannerConfig;
     let footer = full_hits_footer();
     let objects = [("hits", &footer)];
@@ -786,15 +777,8 @@ fn full_hits_wide_topk_reads_rows_late() {
         .unwrap()
         .expect("Q23 reads its rows late");
     let row_id_column = columns[0].column;
-    let decoded = plan
-        .operators
-        .iter()
-        .find_map(|op| match &op.kind {
-            OpKind::Decode { groups } => groups.first().map(|group| group.columns.clone()),
-            _ => None,
-        })
-        .unwrap();
-    let names: Vec<&str> = decoded
+    let names: Vec<&str> = plan
+        .columns
         .iter()
         .filter(|&&column| column != row_id_column)
         .map(|&column| footer.leaves[column as usize].name.as_str())
@@ -855,12 +839,15 @@ fn full_hits_wide_topk_reads_rows_late() {
 #[test]
 #[ignore = "needs data/hits.footer.bin (full ClickBench footer, gitignored)"]
 fn full_hits_grouped_sketches_partition_by_size() {
-    use wcol_plan::plan::{plan_query_job, PhysicalPlannerConfig};
+    use wcol_plan::plan::{plan_query_job, PhysicalPlannerConfig, Shape};
     let footer = full_hits_footer();
     let config = PhysicalPlannerConfig::for_coordinator(32);
     let reducers = |sql: &str| {
         let (_, plan, _) = plan_query_job(sql, &[("hits", &footer)], 32, 1024, &config).unwrap();
-        plan.metrics.hash_reducers
+        match plan.shape {
+            Shape::Hash { partitions, .. } => partitions,
+            _ => 1,
+        }
     };
     assert!(
         reducers(

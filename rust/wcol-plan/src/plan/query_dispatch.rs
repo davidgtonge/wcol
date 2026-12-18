@@ -1,20 +1,19 @@
 //! SQL + a table's Parquet footers → the execution graph the coordinator runs: one scan program
 //! per node slot and the tasks the plan's shape runs after them, or (for a footer-only count)
-//! the finished answer. Placement, reads and operators all come from [`lower_to_physical`].
+//! the finished answer. Placement, reads and the shape all come from [`lower_to_physical`].
 
 use crate::plan::derived_keys::derive_keys;
 use crate::plan::execution_graph::{
     build_aggregate_graph, build_hash_graph, build_parquet_parts, build_range_sort_graph,
-    build_row_graph, plan_hash, plan_range_exchange, row_root_program, ExecutionPlan, TaskWork,
+    build_row_graph, row_root_program, ExecutionPlan, TaskWork,
 };
 use crate::plan::logical::WcolLogicalPlan;
-use crate::plan::output_plan::plan_writes_parquet_parts;
 use crate::plan::physical_plan::{
-    lower_to_physical, row_id_column, ChunkMeta, OpKind, ParquetMetadataCatalog,
-    PhysicalPlannerConfig, SinkKind, WcolPhysicalPlan,
+    lower_to_physical, row_id_column, ChunkMeta, Merge, ParquetMetadataCatalog,
+    PhysicalPlannerConfig, Shape, Sink, WcolPhysicalPlan,
 };
 use crate::plan::refusal::Refusal;
-use crate::plan::result::{export_steps, finalize_steps, result_columns, row_frames};
+use crate::plan::result::{export_steps, finalize_steps, result_columns, row_frames, row_steps};
 use crate::plan::scans::{best_units_first, node_groups, node_scans, scan_output, top_k_ranges};
 use crate::plan::sql_parser::{break_ties_at_limit, parse_sql_v0, plan_query, Column, OutputItem};
 use wcol_data::catalog::CatalogColumn;
@@ -22,7 +21,7 @@ use wcol_data::catalog::ColumnKind;
 use wcol_data::OwnedWcolBatch;
 use wcol_exec::program::compute::{ColumnExpr, Computed};
 use wcol_exec::program::types::NodeId;
-use wcol_exec::tasks::finalise::coordinator::{CoordinatorStep, ExportColumn};
+use wcol_exec::tasks::finalise::coordinator::CoordinatorStep;
 use wcol_exec::tasks::finalise::json::ResultColumn;
 use wcol_exec::tasks::scan::program::ingest::IngestGroup;
 use wcol_exec::tasks::scan::program::scanner::{
@@ -172,7 +171,7 @@ pub fn plan_query_job(
     let table = Table::new(&logical.table, objects)?;
     let (logical, output) = derive_keys(logical, output, &table.metadata);
     let plan = lower(&logical, &table, node_count, config)?;
-    let columns = result_columns(&plan, &output)?;
+    let columns = result_columns(&plan.shape, &output)?;
     let exec = plan_graph(&plan, &table, batch_rows, config, &columns)?;
     Ok((exec, plan, columns))
 }
@@ -288,7 +287,7 @@ fn scan_program(
     batch_rows: u32,
     reads: Reads,
 ) -> Result<ScanProgram, String> {
-    let (filter, output) = scan_output(&plan.operators, node, &source, computed, COMBINER_BYTES)
+    let output = scan_output(&plan.shape, &source, computed, COMBINER_BYTES)
         .map_err(|refusal| refusal.to_string())?;
     source.scan = size_groups(
         &source.groups,
@@ -305,7 +304,7 @@ fn scan_program(
         catalog: catalog.to_vec(),
         source,
         computed: computed.to_vec(),
-        filter,
+        filter: plan.filter.clone(),
         output,
     };
     wcol_exec::tasks::scan::task::check(&program)
@@ -314,8 +313,9 @@ fn scan_program(
 }
 
 /// The graph that runs `plan` over `table`: the footer's answer, or its scans and what the
-/// plan's shape runs after them. `columns` are its result columns, which an aggregate export
-/// writes.
+/// plan's shape runs after them: nothing for an unordered export, range workers for a sorted
+/// one, reducers and a finaliser for an aggregate, a root for a row query. `columns` are its
+/// result columns, which an aggregate export writes.
 pub(crate) fn plan_graph(
     plan: &WcolPhysicalPlan,
     table: &Table<'_>,
@@ -323,84 +323,71 @@ pub(crate) fn plan_graph(
     config: &PhysicalPlannerConfig,
     columns: &[ResultColumn],
 ) -> Result<ExecutionPlan, String> {
-    if let Some(values) = plan.operators.iter().find_map(|op| match &op.kind {
-        OpKind::MetadataAggregate { values, .. } => Some(values),
-        _ => None,
-    }) {
-        return Ok(ExecutionPlan::Footer(row_frames(footer_row(values)?)?));
+    let scans = || node_programs(plan, table, batch_rows, config);
+    match &plan.shape {
+        Shape::Footer { values } => Ok(ExecutionPlan::Footer(row_frames(footer_row(values)?)?)),
+        Shape::Parts { .. } => build_parquet_parts(scans()?),
+        // Each range worker sorts the rows its range holds, projects them, then writes them.
+        Shape::RangeSort {
+            sort,
+            splits,
+            project,
+            row_group_rows,
+        } => {
+            let programs = scans()?;
+            let sink = Sink::Parquet {
+                row_group_rows: *row_group_rows,
+            };
+            let steps = row_steps(sort, None, project, sink, &plan.columns, catalog(&programs))?;
+            build_range_sort_graph(programs, config, steps, splits.len() as u32 + 1)
+        }
+        Shape::Rows {
+            sort,
+            limit,
+            project,
+            sink,
+        } => {
+            let programs = scans()?;
+            let catalog = catalog(&programs);
+            let steps = row_steps(sort, *limit, project, *sink, &plan.columns, catalog)?;
+            let root = row_root_program(programs.len() as u32, steps);
+            build_row_graph(programs, root, config)
+        }
+        Shape::Gather(merge) => {
+            let programs = scans()?;
+            let steps = merge_steps(merge, columns, catalog(&programs))?;
+            build_aggregate_graph(programs, merge, config, steps)
+        }
+        Shape::Hash {
+            keys,
+            partitions,
+            merge,
+        } => {
+            let programs = scans()?;
+            let steps = merge_steps(merge, columns, catalog(&programs))?;
+            build_hash_graph(programs, keys, *partitions, merge, config, steps)
+        }
     }
-    let programs = node_programs(plan, table, batch_rows, config)?;
-    graph(plan, programs, config, columns)
 }
 
-/// The graph that runs `programs`, `plan`'s scans, then what the plan's shape runs after them:
-/// nothing for an unordered export, range workers for a sorted one, reducers and a finaliser
-/// for an aggregate, a root for a row query.
-fn graph(
-    plan: &WcolPhysicalPlan,
-    programs: Vec<NodeProgram>,
-    config: &PhysicalPlannerConfig,
-    columns: &[ResultColumn],
-) -> Result<ExecutionPlan, String> {
-    if plan_writes_parquet_parts(plan) {
-        return build_parquet_parts(programs);
-    }
-    let catalog = programs
+/// The catalog the scans read, with their row id and computed columns.
+fn catalog(programs: &[NodeProgram]) -> &[CatalogColumn] {
+    programs
         .first()
-        .map_or(&[][..], |scan| scan.program.catalog.as_slice());
-    if let Some(partitions) = plan_range_exchange(plan) {
-        // Each range worker runs the plan's coordinator steps over the rows its range holds:
-        // it sorts them, projects them, then writes them.
-        let mut steps = crate::plan::coordinator_fragment::coordinator_steps(plan);
-        let parquet = parquet_step(plan, catalog)?;
-        steps.push(parquet.ok_or("range-sort parquet export needs export steps")?);
-        return build_range_sort_graph(programs, config, steps, partitions);
-    }
-    if plan
-        .operators
-        .iter()
-        .any(|op| matches!(op.kind, OpKind::FinalAggregate { .. }))
-    {
-        let steps = match coordinator_parquet_rows(plan) {
-            Some(rows) => export_steps(plan, columns, catalog, rows)?,
-            None => finalize_steps(plan).ok_or("aggregate plan has no aggregate operator")??,
-        };
-        return if plan_hash(plan).is_some() {
-            build_hash_graph(programs, plan, config, steps)
-        } else {
-            build_aggregate_graph(programs, plan, config, steps)
-        };
-    }
-    let row_sink = plan.operators.iter().any(|op| {
-        matches!(
-            op.kind,
-            OpKind::Sink {
-                kind: SinkKind::Rows
-            }
-        )
-    });
-    if row_sink || coordinator_parquet_rows(plan).is_some() {
-        let mut steps = crate::plan::coordinator_fragment::coordinator_steps(plan);
-        steps.extend(parquet_step(plan, catalog)?);
-        let root = row_root_program(programs.len() as u32, steps);
-        return build_row_graph(programs, root, config);
-    }
-    Err("plan has no aggregate, row sink or export".into())
+        .map_or(&[][..], |scan| scan.program.catalog.as_slice())
 }
 
-/// The Parquet export a row query's root writes, when the plan exports one at the coordinator.
-fn parquet_step(
-    plan: &WcolPhysicalPlan,
+/// An aggregate finaliser's steps: its order and limit, then any Parquet file of `columns` it
+/// writes.
+fn merge_steps(
+    merge: &Merge,
+    columns: &[ResultColumn],
     catalog: &[CatalogColumn],
-) -> Result<Option<CoordinatorStep>, String> {
-    coordinator_parquet_rows(plan)
-        .map(|target_row_group_rows| {
-            Ok(CoordinatorStep::Parquet {
-                target_row_group_rows,
-                columns: export_columns(plan, catalog)?,
-            })
-        })
-        .transpose()
+) -> Result<Vec<CoordinatorStep>, String> {
+    match merge.sink {
+        Sink::Rows => finalize_steps(merge),
+        Sink::Parquet { row_group_rows } => export_steps(merge, columns, catalog, row_group_rows),
+    }
 }
 
 /// The scan program of each node of `plan` over `table`, sized for the scanner.
@@ -412,12 +399,7 @@ pub(crate) fn node_programs(
 ) -> Result<Vec<NodeProgram>, String> {
     let objects = table.objects;
     let mut catalog = table.catalog.clone();
-    let row_id = row_id_column(catalog.len()).filter(|column| {
-        plan.operators.iter().any(|op| match &op.kind {
-            OpKind::Decode { groups } => groups.iter().any(|group| group.columns.contains(column)),
-            _ => false,
-        })
-    });
+    let row_id = row_id_column(catalog.len()).filter(|column| plan.columns.contains(column));
     // Computed columns are numbered after the row id, which keeps its place without them.
     if row_id.is_some() || !plan.computed.is_empty() {
         catalog.push(row_id_catalog_column());
@@ -515,58 +497,4 @@ fn footer_row(values: &[i64]) -> Result<OwnedWcolBatch, String> {
     }
     row.set_row_count(1).map_err(|err| err.to_string())?;
     Ok(row)
-}
-
-fn coordinator_parquet_rows(plan: &WcolPhysicalPlan) -> Option<u32> {
-    plan.operators.iter().find_map(|op| match &op.kind {
-        OpKind::Sink {
-            kind:
-                SinkKind::Parquet {
-                    target_row_group_rows,
-                    ..
-                },
-        } if op.node.is_none() => Some(*target_row_group_rows),
-        _ => None,
-    })
-}
-
-fn export_columns(
-    plan: &WcolPhysicalPlan,
-    catalog: &[CatalogColumn],
-) -> Result<Vec<ExportColumn>, String> {
-    let ids = plan
-        .operators
-        .iter()
-        .find_map(|op| match &op.kind {
-            OpKind::Project { columns } if op.node.is_none() => Some(columns.clone()),
-            _ => None,
-        })
-        .or_else(|| {
-            plan.operators.iter().find_map(|op| match &op.kind {
-                OpKind::Decode { groups } => groups.first().map(|group| group.columns.clone()),
-                _ => None,
-            })
-        })
-        .ok_or_else(|| "parquet export has no output columns".to_string())?;
-    export_columns_of(&ids, catalog)
-}
-
-/// The Parquet columns of catalog columns `ids`, in order, under their catalog names.
-pub(crate) fn export_columns_of(
-    ids: &[u32],
-    catalog: &[CatalogColumn],
-) -> Result<Vec<ExportColumn>, String> {
-    ids.iter()
-        .map(|id| {
-            let column = catalog
-                .get(*id as usize)
-                .ok_or_else(|| format!("export column {id} is not in the catalog"))?;
-            Ok(ExportColumn {
-                name: column.name.clone(),
-                optional: column.max_def > 0,
-                physical: column.physical,
-                type_length: column.type_length,
-            })
-        })
-        .collect()
 }

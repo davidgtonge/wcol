@@ -78,31 +78,18 @@ fn distributed_aggregate_coalesces_inside_each_node() {
         assert!(read.offset >= fetch.offset && end <= fetch.offset + fetch.length);
     }
 
-    let root = &plan.operators[plan.root as usize];
-    let OpKind::FinalAggregate {
-        group_by,
-        aggregates,
-        ..
-    } = &root.kind
-    else {
-        panic!("root is not the final aggregate");
+    let Shape::Gather(merge) = &plan.shape else {
+        panic!("{plan:?}");
     };
-    assert_eq!(group_by, &vec![0]);
-    assert_eq!(aggregates[0].kind, AggKind::Avg);
-    let exchange = &plan.operators[root.inputs[0] as usize];
-    assert!(matches!(exchange.kind, OpKind::Exchange));
-    assert_eq!(exchange.inputs.len(), 2);
-    for input in &exchange.inputs {
-        assert!(chain_has(plan.operators.as_slice(), *input, |kind| {
-            matches!(kind, OpKind::PartialAggregate { .. })
-        }));
-        assert!(chain_has(plan.operators.as_slice(), *input, |kind| {
-            matches!(kind, OpKind::Filter { .. })
-        }));
-        assert!(chain_has(plan.operators.as_slice(), *input, |kind| {
-            matches!(kind, OpKind::Decode { groups } if groups.iter().all(|group| group.columns == vec![0, 1, 2]))
-        }));
-    }
+    assert_eq!(merge.aggregate.group_by, vec![0]);
+    assert_eq!(merge.aggregate.aggregates[0].kind, AggKind::Avg);
+    assert_eq!(plan.filter, logical.filter);
+    assert_eq!(plan.scans.len(), 2);
+    assert!(plan
+        .scans
+        .values()
+        .flatten()
+        .all(|group| group.columns == vec![0, 1, 2]));
 
     let again = lower_to_physical(
         &logical,
@@ -111,7 +98,7 @@ fn distributed_aggregate_coalesces_inside_each_node() {
         &PhysicalPlannerConfig::default(),
     )
     .unwrap();
-    assert_eq!(plan.canonical_text(), again.canonical_text());
+    assert_eq!(plan, again);
     let mut reversed = nearby_groups();
     reversed.reverse();
     let shuffled = lower_to_physical(
@@ -264,11 +251,8 @@ fn metadata_count_star_without_columns_is_footer_only() {
         &PhysicalPlannerConfig::default(),
     )
     .unwrap();
-    assert_eq!(plan.operators.len(), 1);
-    assert!(matches!(
-        &plan.operators[0].kind,
-        OpKind::MetadataAggregate { values, .. } if values == &[20]
-    ));
+    assert_eq!(plan.shape, Shape::Footer { values: vec![20] });
+    assert!(plan.scans.is_empty());
     assert!(plan.fetches.is_empty());
 }
 
@@ -304,17 +288,16 @@ fn min_max_need_bounds_on_every_chunk() {
         .unwrap()
     };
     let both = plan_with([Some((5, 9)), Some((-3, 7))]);
-    assert!(matches!(
-        &both.operators[0].kind,
-        OpKind::MetadataAggregate { values, .. } if values == &[-3, 9]
-    ));
+    assert_eq!(
+        both.shape,
+        Shape::Footer {
+            values: vec![-3, 9]
+        }
+    );
     assert!(both.fetches.is_empty());
     // One chunk without bounds may hold anything: read the column.
     let partial = plan_with([Some((5, 9)), None]);
-    assert!(!partial
-        .operators
-        .iter()
-        .any(|op| matches!(op.kind, OpKind::MetadataAggregate { .. })));
+    assert!(matches!(partial.shape, Shape::Gather(_)), "{partial:?}");
     assert!(!partial.fetches.is_empty());
 }
 
@@ -350,10 +333,7 @@ fn dependent_columns_stay_on_the_same_node() {
     .unwrap();
     assert_eq!(plan.fetches.len(), 4);
     let mut seen = [0u32, 0];
-    for op in &plan.operators {
-        let OpKind::Decode { groups } = &op.kind else {
-            continue;
-        };
+    for groups in plan.scans.values() {
         assert_eq!(groups.len(), 1);
         assert_eq!(groups[0].columns, vec![0, 1]);
         seen[groups[0].row_group as usize] += 1;

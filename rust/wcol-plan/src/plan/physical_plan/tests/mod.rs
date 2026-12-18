@@ -215,14 +215,22 @@ pub(super) fn example_two_columns() -> WcolLogicalPlan {
     }
 }
 
+/// Each scan node's row groups.
 pub(super) fn decode_row_groups(plan: &WcolPhysicalPlan) -> Vec<Vec<u32>> {
-    plan.operators
-        .iter()
-        .filter_map(|op| match &op.kind {
-            OpKind::Decode { groups } => Some(groups.iter().map(|group| group.row_group).collect()),
-            _ => None,
-        })
+    plan.scans
+        .values()
+        .map(|groups| groups.iter().map(|group| group.row_group).collect())
         .collect()
+}
+
+/// The keys and partitions of `plan`'s hash exchange.
+pub(super) fn hash(plan: &WcolPhysicalPlan) -> Option<(Vec<u32>, u32)> {
+    match &plan.shape {
+        Shape::Hash {
+            keys, partitions, ..
+        } => Some((keys.clone(), *partitions)),
+        _ => None,
+    }
 }
 
 pub(super) fn export_config(partitioned: bool) -> PhysicalPlannerConfig {
@@ -230,19 +238,6 @@ pub(super) fn export_config(partitioned: bool) -> PhysicalPlannerConfig {
         parquet_row_group_rows: Some(1024),
         partition_columns: if partitioned { vec![0] } else { Vec::new() },
         ..PhysicalPlannerConfig::default()
-    }
-}
-
-pub(super) fn chain_has(ops: &[Operator], mut id: u32, pred: impl Fn(&OpKind) -> bool) -> bool {
-    loop {
-        let op = &ops[id as usize];
-        if pred(&op.kind) {
-            return true;
-        }
-        if op.inputs.is_empty() {
-            return false;
-        }
-        id = op.inputs[0];
     }
 }
 

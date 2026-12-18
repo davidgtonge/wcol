@@ -17,10 +17,9 @@ use crate::plan::execution_graph::{build_row_graph, row_root_program, ExecutionP
 use crate::plan::logical::{Body, Limit, WcolLogicalPlan};
 use crate::plan::physical_plan::PhysicalPlannerConfig;
 use crate::plan::query_dispatch::{
-    export_columns_of, lower, node_programs, plan_graph, plan_sql, same_schema, scans_whole,
-    NodeProgram, Table,
+    lower, node_programs, plan_graph, plan_sql, same_schema, scans_whole, NodeProgram, Table,
 };
-use crate::plan::result::{i64_column_values, row_result_columns};
+use crate::plan::result::{export_columns_of, i64_column_values, row_result_columns};
 use crate::plan::sql_parser::OutputItem;
 use wcol_exec::program::row_id::{row_position, MAX_GROUP_ROWS, MAX_ROW_GROUPS, MAX_SOURCES};
 use wcol_exec::program::types::{SortKey, SortTarget};

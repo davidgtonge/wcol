@@ -1,6 +1,6 @@
 //! Query output layout and post-graph finalisation (concat, manifest).
 
-use crate::plan::physical_plan::{OpKind, SinkKind, WcolPhysicalPlan};
+use crate::plan::physical_plan::Shape;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OutputFormat {
@@ -62,41 +62,24 @@ impl OutputPlan {
     }
 }
 
-/// Whether the physical plan has a global sort or limit after exchange.
-pub fn plan_has_global_sort_or_limit(plan: &WcolPhysicalPlan) -> bool {
-    plan.operators.iter().any(|op| {
-        op.node.is_none() && matches!(op.kind, OpKind::Sort { .. } | OpKind::Limit { .. })
-    })
-}
-
-/// Whether each scan of `plan` writes its own Parquet part: an unordered export, with no
-/// edges.
-pub fn plan_writes_parquet_parts(plan: &WcolPhysicalPlan) -> bool {
-    plan.operators.iter().any(|op| {
-        op.node.is_some()
-            && matches!(
-                op.kind,
-                OpKind::Sink {
-                    kind: SinkKind::Parquet { .. }
-                }
-            )
-    })
-}
-
 /// Pick layout when the job body did not specify one.
 pub fn default_layout_for_parquet_job(
-    plan: &WcolPhysicalPlan,
+    shape: &Shape,
     estimated_output_bytes: u64,
     target_file_bytes: u64,
 ) -> OutputLayout {
-    if plan_writes_parquet_parts(plan) {
-        return OutputLayout::Partitioned;
-    }
-    if plan_has_global_sort_or_limit(plan) {
-        // The coordinator gathers a sorted or limited result: one writer, one file.
-        return OutputLayout::SingleFile;
-    }
-    if estimated_output_bytes <= target_file_bytes.max(1) {
+    let ordered = match shape {
+        // Each scan writes its own part.
+        Shape::Parts { .. } => return OutputLayout::Partitioned,
+        Shape::RangeSort { .. } => true,
+        Shape::Rows { sort, limit, .. } => !sort.is_empty() || limit.is_some(),
+        Shape::Gather(merge) | Shape::Hash { merge, .. } => {
+            !merge.sort.is_empty() || merge.limit.is_some()
+        }
+        Shape::Footer { .. } => false,
+    };
+    if ordered || estimated_output_bytes <= target_file_bytes.max(1) {
+        // A sorted or limited result is one writer's: one file.
         OutputLayout::SingleFile
     } else {
         OutputLayout::Partitioned
@@ -128,36 +111,16 @@ pub fn parse_layout_from_job(body: &str) -> Option<OutputLayout> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::plan::physical_plan::PlannerMetrics;
 
     #[test]
     fn unordered_export_defaults_partitioned() {
-        let sink = crate::plan::physical_plan::Operator {
-            id: 0,
-            node: Some(wcol_exec::program::types::NodeId(0)),
-            kind: OpKind::Sink {
-                kind: SinkKind::Parquet {
-                    target_row_group_rows: 1,
-                    partition_columns: Vec::new(),
-                },
-            },
-            inputs: Vec::new(),
-        };
-        let plan = WcolPhysicalPlan {
-            root: 0,
-            operators: vec![sink],
-            computed: Vec::new(),
-            fetches: vec![],
-            logical_reads: vec![],
-            metrics: PlannerMetrics {
-                nodes: vec![],
-                hash_reducers: 1,
-                estimated_distinct_groups: 0,
-                estimated_group_bytes: 0,
-            },
+        let shape = Shape::Parts {
+            project: None,
+            row_group_rows: 1,
+            partition_columns: Vec::new(),
         };
         assert!(matches!(
-            default_layout_for_parquet_job(&plan, 1, 1),
+            default_layout_for_parquet_job(&shape, 1, 1),
             OutputLayout::Partitioned
         ));
     }

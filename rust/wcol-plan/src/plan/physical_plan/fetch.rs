@@ -126,7 +126,7 @@ pub(super) fn finish_fetch(id: u32, group: OpenFetch) -> Result<FetchRequest, Pl
 pub(super) fn metrics_of(
     fetches: &[FetchRequest],
     nodes: &[NodeId],
-) -> Result<PlannerMetrics, PlanError> {
+) -> Result<Vec<NodeMetrics>, PlanError> {
     let mut node_metrics = Vec::new();
     for node in nodes {
         let mine: Vec<_> = fetches.iter().filter(|fetch| fetch.node == *node).collect();
@@ -143,10 +143,5 @@ pub(super) fn metrics_of(
             request_count: mine.len() as u32,
         });
     }
-    Ok(PlannerMetrics {
-        nodes: node_metrics,
-        hash_reducers: 1,
-        estimated_distinct_groups: 0,
-        estimated_group_bytes: 0,
-    })
+    Ok(node_metrics)
 }

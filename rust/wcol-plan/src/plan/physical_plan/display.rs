@@ -80,7 +80,6 @@ pub(super) fn fmt_agg_body(agg: &AggExpr) -> String {
 
 pub(super) fn fmt_kind(kind: &OpKind) -> String {
     match kind {
-        OpKind::R2Fetch { fetch_ids } => format!("r2_fetch {fetch_ids:?}"),
         OpKind::Decode { groups } => {
             let body = groups
                 .iter()
@@ -228,14 +227,8 @@ impl WcolPhysicalPlan {
             ));
         }
         for read in &self.logical_reads {
-            let pieces = read
-                .pieces
-                .iter()
-                .map(|piece| format!("f{}@{}+{}", piece.fetch_id, piece.read_offset, piece.length))
-                .collect::<Vec<_>>()
-                .join(",");
             out.push_str(&format!(
-                "read {} scan={} node={} object={:?} row_group={} column={} offset={} length={} dictionary={} codec={} fetch={} pieces=[{pieces}]\n",
+                "read {} scan={} node={} object={:?} row_group={} column={} offset={} length={} dictionary={} codec={}\n",
                 read.id,
                 read.scan,
                 read.node.0,
@@ -245,8 +238,7 @@ impl WcolPhysicalPlan {
                 read.offset,
                 read.length,
                 u8::from(read.dictionary),
-                read.codec,
-                read.fetch_id
+                read.codec
             ));
         }
         for op in &self.operators {
@@ -263,18 +255,10 @@ impl WcolPhysicalPlan {
         }
         for node in &self.metrics.nodes {
             out.push_str(&format!(
-                "metric node={} logical={} fetched={} requests={}\n",
-                node.node.0, node.logical_bytes, node.fetched_bytes, node.request_count
+                "metric node={} fetched={} requests={}\n",
+                node.node.0, node.fetched_bytes, node.request_count
             ));
         }
-        out.push_str(&format!(
-            "metric requests={} logical={} fetched={} over_read={} over_read_ppm={}\n",
-            self.metrics.request_count,
-            self.metrics.logical_bytes,
-            self.metrics.fetched_bytes,
-            self.metrics.over_read_bytes,
-            self.metrics.over_read_ppm
-        ));
         out
     }
 }

@@ -63,16 +63,6 @@ pub struct SortKey {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct FetchPiece {
-    pub fetch_id: u32,
-    /// Byte offset within the coalesced fetch (`fetch.offset + fetch_offset`).
-    pub fetch_offset: u64,
-    /// Byte offset within this logical read.
-    pub read_offset: u64,
-    pub length: u64,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LogicalRead {
     pub id: u32,
     pub scan: u32,
@@ -94,9 +84,6 @@ pub struct LogicalRead {
     /// Its chunk's dictionary page's bytes on disk, header included: from the chunk's start to
     /// its first data page; `None` without one. The same on every read of the chunk.
     pub dictionary_bytes: Option<u64>,
-    /// Primary fetch (first piece). Prefer [`Self::pieces`] for byte coverage.
-    pub fetch_id: u32,
-    pub pieces: Vec<FetchPiece>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

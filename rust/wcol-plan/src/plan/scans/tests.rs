@@ -145,8 +145,6 @@ fn read(id: u32, row_group: u32, column: u32, offset: u64, length: u64) -> Logic
         uncompressed: 5000,
         encodings: Some(1),
         dictionary_bytes: Some(100),
-        fetch_id: id,
-        pieces: Vec::new(),
     }
 }
 

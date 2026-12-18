@@ -430,8 +430,6 @@ pub(super) fn number_reads(
                 uncompressed: draft.uncompressed,
                 encodings: draft.encodings,
                 dictionary_bytes: draft.dictionary_bytes,
-                fetch_id: 0,
-                pieces: Vec::new(),
             });
         }
         unit.read_ids = ids;

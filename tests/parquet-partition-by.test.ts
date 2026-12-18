@@ -14,7 +14,7 @@ import { exportSink, type ExportObject } from "../src/runtime/host/hive-upload-s
 import { attemptObjectKeyJobs } from "../src/runtime/host/parquet-attempt-key.ts";
 import type { R2MultipartSession } from "../src/runtime/host/ports/r2-write.ts";
 import { runStreamPool } from "../src/runtime/host/run-stream-pool.ts";
-import { loadCoordinatorWasm, loadNodeWasm } from "../src/runtime/host/wasm.ts";
+import { loadCoordinatorWasm, loadNodeWasm } from "../src/runtime/host/wasm-node.ts";
 
 /** Completed objects by key; multipart parts are joined in part order on complete. */
 function memoryBucket() {

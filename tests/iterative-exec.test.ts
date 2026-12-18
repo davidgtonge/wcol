@@ -102,7 +102,7 @@ test("runStreamPool retains the planned graph through rounds and releases it exp
 async function residentRun(): Promise<void> {
   const { readFile } = await import("node:fs/promises");
   const { loadNodeWasm, loadCoordinatorWasm } = await import(
-    "../src/runtime/host/wasm.ts"
+    "../src/runtime/host/wasm-node.ts"
   );
   const { planJob, readParquetFooter } = await import(
     "../src/runtime/coordinator/plan-dispatch.ts"

@@ -21,7 +21,7 @@ import {
   createReducerIngressSession,
   type ReducerIngressSession,
 } from "../src/runtime/host/scan-edge-session.ts";
-import { loadCoordinatorWasm, loadNodeWasm } from "../src/runtime/host/wasm.ts";
+import { loadCoordinatorWasm, loadNodeWasm } from "../src/runtime/host/wasm-node.ts";
 import { fileRangeReader } from "./helpers/streams.ts";
 
 const parquet = path.join(os.tmpdir(), `wcol-direct-rpc-${process.pid}.parquet`);

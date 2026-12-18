@@ -15,7 +15,7 @@ import { planJob, readParquetFooter, resultJson } from "../src/runtime/coordinat
 import { runStreamPool, type WcolHost } from "../src/runtime/host/run-stream-pool.ts";
 import { runScanStreamPool } from "../src/runtime/host/run-scan-stream-pool.ts";
 import { createReducerIngressSession, type ReducerIngressSession } from "../src/runtime/host/scan-edge-session.ts";
-import { loadCoordinatorWasm, loadNodeWasm } from "../src/runtime/host/wasm.ts";
+import { loadCoordinatorWasm, loadNodeWasm } from "../src/runtime/host/wasm-node.ts";
 import type { ExecutionPlan } from "../src/runtime/coordinator/execution-graph.ts";
 import { claimingReadAt, localWork } from "../src/runtime/coordinator/unit-claims.ts";
 import type { HashScanDestination, RunnableTask } from "../src/runtime/coordinator/run-hash-job.ts";

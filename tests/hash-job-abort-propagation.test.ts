@@ -12,7 +12,7 @@ import { createBoundedBytePipe } from "../src/runtime/host/ports/rpc.ts";
 import { createPoolInputLatch } from "../src/runtime/host/pool-streams.ts";
 import { runStreamPool, type WcolHost } from "../src/runtime/host/run-stream-pool.ts";
 import { createReducerIngressSession } from "../src/runtime/host/scan-edge-session.ts";
-import { instantiateNodeWasm, loadCoordinatorWasm, loadNodeWasm } from "../src/runtime/host/wasm.ts";
+import { instantiateNodeWasm, loadCoordinatorWasm, loadNodeWasm } from "../src/runtime/host/wasm-node.ts";
 
 function graphOf(planned: ReturnType<typeof planJob>): Extract<ExecutionPlan, { kind: "graph" }> {
   const graph = planned.kind === "json" ? planned.graph : undefined;

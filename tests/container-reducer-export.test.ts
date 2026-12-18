@@ -18,7 +18,7 @@ import { planJob, readParquetFooter } from "../src/runtime/coordinator/plan-disp
 import { runHashJob, type HashRemote, type ObjectPart, type PreparedHashReducer } from "../src/runtime/coordinator/run-hash-job.ts";
 import { claimingReadAt, localWork } from "../src/runtime/coordinator/unit-claims.ts";
 import { runScanStreamPool } from "../src/runtime/host/run-scan-stream-pool.ts";
-import { instantiateNodeWasm, loadCoordinatorWasm, loadNodeWasm } from "../src/runtime/host/wasm.ts";
+import { instantiateNodeWasm, loadCoordinatorWasm, loadNodeWasm } from "../src/runtime/host/wasm-node.ts";
 import { createMemoryR2SpillBucket, type MemoryR2SpillBucket } from "./helpers/memory-r2-spill-bucket.ts";
 
 const root = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");

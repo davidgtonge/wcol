@@ -14,7 +14,7 @@ import { planJob, readParquetFooter } from "../src/runtime/coordinator/plan-disp
 import { runGatherGraph } from "./helpers/run-local-graph.ts";
 import { finishParquetShard, ParquetUploadSink } from "../src/runtime/host/parquet-upload-sink.ts";
 import { R2_PART_SIZE, type R2MultipartSession, type R2UploadedPart } from "../src/runtime/host/ports/r2-write.ts";
-import { loadCoordinatorWasm, loadNodeWasm } from "../src/runtime/host/wasm.ts";
+import { loadCoordinatorWasm, loadNodeWasm } from "../src/runtime/host/wasm-node.ts";
 
 const ROWS = 2_000_000;
 

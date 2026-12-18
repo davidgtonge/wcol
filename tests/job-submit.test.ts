@@ -9,7 +9,7 @@ import { jobKey, type GraphJobContext, type GraphJobRecord } from "../cloudflare
 import { jobSettings } from "../cloudflare/src/coordinator/settings.ts";
 import { submitGraphJob } from "../cloudflare/src/coordinator/submit.ts";
 import { createCoordinatorWasm, installCoordinatorWasm, objectWasm } from "../cloudflare/src/wasm.ts";
-import { loadCoordinatorWasm } from "../src/runtime/host/wasm.ts";
+import { loadCoordinatorWasm } from "../src/runtime/host/wasm-node.ts";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const flat = new Uint8Array(fs.readFileSync(path.join(root, "tests/fixtures/flat.parquet")));

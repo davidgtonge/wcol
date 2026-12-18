@@ -7,7 +7,7 @@ import type { ExecutionPlan } from "../src/runtime/coordinator/execution-graph.t
 import { planJob, readParquetFooter, resultJson } from "../src/runtime/coordinator/plan-dispatch.ts";
 import type { WcolStreamWasm } from "../src/runtime/host/wasm-stream.ts";
 import { runNodeProgram, runPlannedQuery } from "./helpers/run-local-graph.ts";
-import { loadCoordinatorWasm, loadNodeWasm } from "../src/runtime/host/wasm.ts";
+import { loadCoordinatorWasm, loadNodeWasm } from "../src/runtime/host/wasm-node.ts";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const hits = path.join(root, "data/hits_subset_500k.parquet");

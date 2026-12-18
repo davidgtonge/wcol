@@ -12,7 +12,7 @@ import { DuckDBInstance } from "@duckdb/node-api";
 import { planJob, readParquetFooter, resultJson } from "../src/runtime/coordinator/plan-dispatch.ts";
 import { runGatherGraph } from "./helpers/run-local-graph.ts";
 import { runLocalHashGraph } from "./helpers/run-local-hash-graph.ts";
-import { loadCoordinatorWasm, loadNodeWasm } from "../src/runtime/host/wasm.ts";
+import { loadCoordinatorWasm, loadNodeWasm } from "../src/runtime/host/wasm-node.ts";
 
 function heapMb(): number {
   return process.memoryUsage().heapUsed / (1024 * 1024);

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { loadNodeWasm } from "../src/runtime/host/wasm.ts";
+import { loadNodeWasm } from "../src/runtime/host/wasm-node.ts";
 import { createStreamPool, type StreamPool } from "../src/runtime/host/stream-pool.ts";
 
 async function shutdownPool(pool: StreamPool): Promise<void> {

@@ -9,7 +9,7 @@ import { describe, it } from "node:test";
 import { planJob, planLateRead, readParquetFooter, resultJson } from "../src/runtime/coordinator/plan-dispatch.ts";
 import { runGatherGraph } from "./helpers/run-local-graph.ts";
 import { runLocalHashGraph } from "./helpers/run-local-hash-graph.ts";
-import { loadCoordinatorWasm, loadNodeWasm } from "../src/runtime/host/wasm.ts";
+import { loadCoordinatorWasm, loadNodeWasm } from "../src/runtime/host/wasm-node.ts";
 import { expectedSql, oracleFor, rowsMatch } from "../scripts/clickbench-oracle.ts";
 import { asText, localDuckDb } from "../scripts/harness.ts";
 

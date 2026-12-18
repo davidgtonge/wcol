@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { loadNodeWasm } from "../src/runtime/host/wasm.ts";
+import { loadNodeWasm } from "../src/runtime/host/wasm-node.ts";
 import { createStreamPool } from "../src/runtime/host/stream-pool.ts";
 import { pumpReadableToWriter } from "../src/runtime/host/pool-streams.ts";
 import { readableFrom } from "./helpers/streams.ts";

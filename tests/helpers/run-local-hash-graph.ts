@@ -20,7 +20,7 @@ import { createPoolInputLatch, streamFromBytes } from "../../src/runtime/host/po
 import { createReducerIngressSession } from "../../src/runtime/host/scan-edge-session.ts";
 import { type ReadAt } from "../../src/runtime/coordinator/plan-dispatch.ts";
 import { claimingReadAt, localWork } from "../../src/runtime/coordinator/unit-claims.ts";
-import { instantiateNodeWasm } from "../../src/runtime/host/wasm.ts";
+import { instantiateNodeWasm } from "../../src/runtime/host/wasm-node.ts";
 import type { GraphWasm, WcolStreamWasm } from "../../src/runtime/host/wasm-stream.ts";
 import { createMemoryR2SpillBucket } from "./memory-r2-spill-bucket.ts";
 

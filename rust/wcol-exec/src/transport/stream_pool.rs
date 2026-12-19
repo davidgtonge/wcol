@@ -1083,7 +1083,7 @@ impl StreamPoolSession {
     /// were any, or the stream gave back the buffer it was lent, which it does first, since it
     /// needs bytes. A host may wait after a step without progress, so a freed slot is progress.
     fn feed_stream(inputs: &mut [InPort], stream: &mut StreamState) -> Result<bool, FinaliseError> {
-        let failed = |e| FinaliseError::Stream(format!("{e:?}"));
+        let failed = FinaliseError::Stream;
         let input = &mut inputs[0];
         let mut reclaimed = false;
         if matches!(input.slot, Slot::Lent) {

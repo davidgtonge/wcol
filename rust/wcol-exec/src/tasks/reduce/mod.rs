@@ -18,6 +18,7 @@ pub(crate) use spill::{Next, Spill};
 /// refused.
 pub use wcol_aggregate::{Config, ConfigError};
 
+use wcol_aggregate::stream::StreamError;
 use wcol_aggregate::{Event, Op, Reducer};
 
 use crate::program::stream_program::{plan_header, PlanCursor, OP_HASH_REDUCER};
@@ -135,28 +136,44 @@ impl ReduceTask {
 /// A reducer failure's class: wcol-aggregate's errors, classed at the crate boundary.
 pub fn failure(error: wcol_aggregate::Error) -> WcolError {
     use wcol_aggregate::agg::AggError;
-    use wcol_aggregate::stream::StreamError;
     use wcol_aggregate::Error;
-    let class = match error {
+    let class = match &error {
         Error::OutOfMemory | Error::Io(_) => ErrorClass::Retryable,
-        // A run read back that does not check: storage gave other bytes than were written.
-        Error::CorruptRun(_) => ErrorClass::Retryable,
-        // A producer's stream that ended early: what a lost producer looks like from here.
-        Error::Stream {
-            error: StreamError::Truncated | StreamError::MissingEnd,
-            ..
-        } => ErrorClass::Retryable,
+        Error::Stream { error, .. } => stream_class(error),
         Error::Aggregate(AggError::Overflow | AggError::Unproven | AggError::TooLong)
         | Error::PassedRowsOverflow
         | Error::KeyTooLong => ErrorClass::BadInput,
-        Error::Aggregate(AggError::Mismatch | AggError::Full)
-        | Error::Stream { .. }
+        // A run read back that does not check: storage verifies what it returns, so the
+        // reducer wrote or read it wrong.
+        Error::CorruptRun(_)
+        | Error::Aggregate(AggError::Mismatch | AggError::Full)
         | Error::Decode { .. }
         | Error::UnexpectedFrame { .. }
         | Error::NoSuchStream(_)
         | Error::Internal(_) => ErrorClass::Bug,
     };
     WcolError::new(class, format!("the reducer failed: {error:?}"))
+}
+
+/// A producer's stream's failure's class, wherever it is read. One that ended early is what a
+/// lost producer looks like from here, and the carry for a cut frame is memory; anything else
+/// is a producer or host breaking the WCS1 contract.
+pub fn stream_class(error: &StreamError) -> ErrorClass {
+    match error {
+        StreamError::Truncated | StreamError::MissingEnd | StreamError::OutOfMemory => {
+            ErrorClass::Retryable
+        }
+        StreamError::BadMagic
+        | StreamError::BadVersion(_)
+        | StreamError::PayloadTooLarge(_)
+        | StreamError::UnknownFrame(_)
+        | StreamError::EndWithPayload
+        | StreamError::DataAfterEnd
+        | StreamError::Overfilled
+        | StreamError::InputAfterEof
+        | StreamError::AbsentAfterInput
+        | StreamError::StillLent => ErrorClass::Bug,
+    }
 }
 
 /// A config the reducer refuses is the plan's bug, unless the allocator refused it.

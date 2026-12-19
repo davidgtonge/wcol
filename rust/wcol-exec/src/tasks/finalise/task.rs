@@ -16,7 +16,7 @@
 
 use wcol_aggregate::frame;
 use wcol_aggregate::stream;
-use wcol_aggregate::stream::StreamState;
+use wcol_aggregate::stream::{StreamError, StreamState};
 use wcol_aggregate::{Config, ConfigError, Limit};
 
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
@@ -43,8 +43,10 @@ pub enum FinaliseError {
     /// A streaming finaliser that sorts, limits or joins rows by id: it sees a frame's groups
     /// at a time.
     StreamSortsOrLimits,
-    /// A producer's stream that is not whole WCS1 frames.
-    Stream(String),
+    /// A streaming finaliser's producer's stream that is not whole WCS1 frames.
+    Stream(StreamError),
+    /// A row finaliser's producer's row frames that are not whole, or do not decode.
+    Rows(WcolError),
     Values(ValuesError),
     /// A tail step or its sink failed.
     Tail(String),
@@ -54,9 +56,10 @@ impl From<FinaliseError> for WcolError {
     fn from(e: FinaliseError) -> Self {
         let class = match &e {
             FinaliseError::Unsupported(why) => why.class(),
+            FinaliseError::Stream(why) => reduce::stream_class(why),
+            FinaliseError::Rows(why) => return why.clone().context("finaliser"),
             FinaliseError::StreamOfPairs
             | FinaliseError::StreamSortsOrLimits
-            | FinaliseError::Stream(_)
             | FinaliseError::Values(_)
             | FinaliseError::Tail(_) => ErrorClass::Bug,
         };
@@ -398,7 +401,7 @@ impl Stream {
             stream::StreamStatus::Ended => {
                 send_rest(&mut self.values, tail).map(|()| Streamed::Ended)
             }
-            stream::StreamStatus::Invalid(e) => Err(FinaliseError::Stream(format!("{e:?}"))),
+            stream::StreamStatus::Invalid(e) => Err(FinaliseError::Stream(e)),
         }
     }
 }
@@ -456,19 +459,17 @@ impl Rows {
             *state = RowPort::Reading(RowBatchWcsIngress::new());
         }
         let RowPort::Reading(ingress) = state else {
-            return Err(FinaliseError::Stream("row frames after their end".into()));
+            return Err(FinaliseError::Rows("row frames after their end".into()));
         };
         // Each frame is read where it lies in the slot; one after the end frame fails.
-        ingress
-            .feed(bytes)
-            .map_err(|e| FinaliseError::Stream(e.as_str().to_string()))?;
+        ingress.feed(bytes).map_err(FinaliseError::Rows)?;
         for mut rows in ingress.take_batches() {
             let arrived = (port, rows.dict_scope());
             let left = match *scope {
                 Some((from, left)) if from == arrived => left,
                 Some((_, left)) => left
                     .checked_add(1)
-                    .ok_or_else(|| FinaliseError::Stream("more scopes than a u32 holds".into()))?,
+                    .ok_or_else(|| FinaliseError::Rows("more scopes than a u32 holds".into()))?,
                 None => 0,
             };
             *scope = Some((arrived, left));
@@ -494,14 +495,11 @@ impl Rows {
         let state = std::mem::replace(&mut self.ports[port], RowPort::Ended);
         match state {
             RowPort::Waiting => {}
-            RowPort::Reading(ingress) if ingress.finish_feed().is_ok() => {
+            RowPort::Reading(ingress) => {
+                ingress.finish_feed().map_err(FinaliseError::Rows)?;
                 self.copied += ingress.copied();
             }
-            RowPort::Reading(_) | RowPort::Ended => {
-                return Err(FinaliseError::Stream(
-                    "row frames ended without their end".into(),
-                ));
-            }
+            RowPort::Ended => return Err(FinaliseError::Rows("row frames ended twice".into())),
         }
         match self.ports_ended() {
             true => self.end_tail(tail),

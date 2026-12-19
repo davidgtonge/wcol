@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use wcol_aggregate::agg::Agg;
 use wcol_aggregate::Cut;
-use wcol_data::error::ErrorClass;
+use wcol_data::error::{ErrorClass, WcolError};
 
 use crate::program::stream_program::plan_operator;
 use crate::program::types::AggKind;
@@ -101,7 +101,11 @@ fn a_spill_target_keeps_its_length_and_an_host_sharereducer_does_not_open() {
 }
 
 /// Run `program` over `inputs`, `host` serving its spill and keeping its slots.
-fn run_pool(program: &[u8], inputs: &[Vec<u8>], host: &mut SpillHost) -> Result<Vec<u8>, String> {
+fn run_pool(
+    program: &[u8],
+    inputs: &[Vec<u8>],
+    host: &mut SpillHost,
+) -> Result<Vec<u8>, WcolError> {
     let (out, slots) = testutil::run_pool(program, inputs, |s| host.serve(s))?;
     host.slots = slots;
     Ok(out)
@@ -335,7 +339,8 @@ fn a_failed_spill_operation_fails_the_pool() {
     };
     let inputs = scans(GROUPS, 2, 6000);
     let error = run_pool(&program(SPILLED), &inputs, &mut host).unwrap_err();
-    assert!(error.contains("Io("), "{error}");
+    assert!(error.as_str().contains("Io("), "{error}");
+    assert_eq!(error.class(), ErrorClass::Retryable);
 }
 
 #[test]
@@ -346,7 +351,9 @@ fn a_corrupt_run_fails_the_pool() {
     };
     let inputs = scans(GROUPS, 2, 6000);
     let error = run_pool(&program(SPILLED), &inputs, &mut host).unwrap_err();
-    assert!(error.contains("CorruptRun"), "{error}");
+    assert!(error.as_str().contains("CorruptRun"), "{error}");
+    // Storage checks what it returns: a run that does not check was written or read wrong here.
+    assert_eq!(error.class(), ErrorClass::Bug);
 }
 
 #[test]

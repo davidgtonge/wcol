@@ -560,13 +560,20 @@ impl RowBatchWcsIngress {
         })
     }
 
-    /// Whether the stream has ended whole: its END frame, and nothing cut after it.
+    /// Whether the stream has ended whole: its END frame, and nothing cut after it. One cut
+    /// short is what a lost producer looks like from here.
     pub fn finish_feed(&self) -> WcolResult<()> {
         if !self.stream_complete {
-            return Err(WcolError::from("WCS stream ended without END frame"));
+            return Err(WcolError::new(
+                ErrorClass::Retryable,
+                "WCS stream ended without END frame",
+            ));
         }
         if !self.carry.is_empty() {
-            return Err(WcolError::from("WCS stream ended mid-frame"));
+            return Err(WcolError::new(
+                ErrorClass::Retryable,
+                "WCS stream ended mid-frame",
+            ));
         }
         Ok(())
     }

@@ -1468,32 +1468,33 @@ pub(crate) const ORDER_WORDS: usize = 2;
 
 /// Put the table's pair ids at the start of `order`, which holds [`ORDER_WORDS`] a pair, so
 /// that each group's pairs are adjacent, as folding them needs ([`fold_run`]). Each pair sorts
-/// as one word with its id in the low bits the ids need, so comparing two reads no key: on a
-/// table larger than the cache, reading two keys is two misses. The word is the key's first 8
-/// bytes where a group part packs into the bytes above the ids, which so name the group; else
-/// its group's hash ([`group_hash`]), whose ties are one group's pairs but where hashes
-/// collide there ([`part_collisions`]).
+/// as one word with its id in the low bits the ids need, so sorting reads no key: on a table
+/// larger than the cache, reading a key is a miss. The word is the bytes of the key's group
+/// part where they pack into the bytes above the ids, which so name the group; else its group's
+/// hash ([`group_hash`]), whose ties are one group's pairs but where hashes collide there
+/// ([`part_collisions`]). Only the groups need be apart, so the words sort by the bits above
+/// the ids alone ([`radix_sort`]), a group's pairs in no order.
 fn sort_pairs(t: &GroupTable, s: &Schema, order: &mut [u32]) {
     let n = t.len();
     let ids = u64::MAX >> (u64::BITS - (usize::BITS - (n.max(2) - 1).leading_zeros()));
+    // The bytes of a packed pair's group part, when they lie above the ids.
     let named = match s.packing() {
-        Packing::Fixed(fixed) => {
-            fixed.start(fixed.mask_field(1)) <= (ids.leading_zeros() / 8) as usize
-        }
-        Packing::Canonical => false,
+        Packing::Fixed(fixed) => Some(fixed.start(fixed.mask_field(1)))
+            .filter(|&group| group <= (ids.leading_zeros() / 8) as usize),
+        Packing::Canonical => None,
     };
     let (words, _) = order[..ORDER_WORDS * n].as_chunks_mut::<ORDER_WORDS>();
     for (id, word) in words.iter_mut().enumerate() {
         let key = t.key(id);
         let w = match named {
-            true => prefix(key),
-            false => group_hash(s, key),
+            Some(group) => prefix(&key[..group]),
+            None => group_hash(s, key),
         };
         let w = (w & !ids) | id as u64;
         *word = [(w >> 32) as u32, w as u32];
     }
-    words.sort_unstable_by_key(sort_word);
-    if !named {
+    radix_sort(words, !ids);
+    if named.is_none() {
         part_collisions(t, s, words, ids);
     }
     // Id `i` lands in word `i / 2`, which step `i / 2` has already read.
@@ -1511,6 +1512,77 @@ fn prefix(key: &[u8]) -> u64 {
 
 fn sort_word(w: &[u32; ORDER_WORDS]) -> u64 {
     (u64::from(w[0]) << 32) | u64::from(w[1])
+}
+
+/// Buckets of at most this many words are sorted by comparison, not split by their next byte:
+/// a split walks its 256 buckets three times, which costs more than sorting so few.
+const RADIX_SMALL: usize = 256;
+
+/// Sort `words` by their bits in `keep`, ties in no order, in place: by each byte from the
+/// highest where two words differ to the lowest, a bucket of words that tie on the bytes before
+/// put in order by the next byte, its words swapped along cycles, then each of its buckets by
+/// the byte after (an in-place MSD radix sort). A pair table's words take a few bytes to tell
+/// its groups apart, where a comparison sort reads every word at each of `log n` levels.
+fn radix_sort(words: &mut [[u32; ORDER_WORDS]], keep: u64) {
+    let Some(first) = words.first().map(|w| sort_word(w) & keep) else {
+        return;
+    };
+    let differ = words
+        .iter()
+        .fold(0, |differ, w| differ | ((sort_word(w) & keep) ^ first));
+    if differ != 0 {
+        let (high, low) = (63 - differ.leading_zeros(), differ.trailing_zeros());
+        sort_bytes(words, keep, high / 8 * 8, low / 8 * 8);
+    }
+}
+
+/// [`radix_sort`] of `words`, which tie on their bytes above `shift`, by their byte at `shift`
+/// and then each lower one to `last`.
+fn sort_bytes(words: &mut [[u32; ORDER_WORDS]], keep: u64, shift: u32, last: u32) {
+    if words.len() <= RADIX_SMALL {
+        words.sort_unstable_by_key(|w| sort_word(w) & keep);
+        return;
+    }
+    let digit = |w: &[u32; ORDER_WORDS]| ((sort_word(w) & keep) >> shift) as u8 as usize;
+    // Each bucket's end, then its start; the words fit `u32` ids.
+    let mut ends = [0u32; 256];
+    for w in words.iter() {
+        ends[digit(w)] += 1;
+    }
+    let mut starts = [0u32; 256];
+    let mut at = 0;
+    for (start, end) in starts.iter_mut().zip(&mut ends) {
+        (*start, at) = (at, at + *end);
+        *end = at;
+    }
+    // Each bucket's next word out of place: the word there goes to its own bucket's next, and
+    // the word that was there on along the cycle, until one is of this bucket.
+    let mut next = starts;
+    for b in 0..256 {
+        while next[b] < ends[b] {
+            let mut w = words[next[b] as usize];
+            let mut d = digit(&w);
+            while d != b {
+                core::mem::swap(&mut w, &mut words[next[d] as usize]);
+                next[d] += 1;
+                d = digit(&w);
+            }
+            words[next[b] as usize] = w;
+            next[b] += 1;
+        }
+    }
+    if shift > last {
+        for (&start, &end) in starts.iter().zip(&ends) {
+            if end - start > 1 {
+                sort_bytes(
+                    &mut words[start as usize..end as usize],
+                    keep,
+                    shift - 8,
+                    last,
+                );
+            }
+        }
+    }
 }
 
 /// Of `words`, sorted, those that tie above the `ids` bits and hold pairs of more than one
@@ -1632,6 +1704,40 @@ mod tests {
             }
             assert_groups_adjacent(&strings, &texts);
             assert_groups_adjacent(&packed, &integers);
+        }
+    }
+
+    /// Words sort by their kept bits as a comparison sort orders them, ties in any order and
+    /// every word kept: none, one, few kept values and many, and bytes that never differ.
+    #[test]
+    fn radix_sort_orders_words_by_their_kept_bits() {
+        let mut rng = Rng::new(9);
+        let sizes = [
+            (0, 1),
+            (1, 1),
+            (257, 2),
+            (1000, 3),
+            (5000, 300),
+            (100_000, 1 << 40),
+        ];
+        for (n, values) in sizes {
+            for keep in [u64::MAX << 16, 0xff00_ff00_0000_0000] {
+                let words: Vec<[u32; ORDER_WORDS]> = (0..n)
+                    .map(|id| {
+                        let value = rng.below(values).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                        let w = (value & keep) | id;
+                        [(w >> 32) as u32, w as u32]
+                    })
+                    .collect();
+                let mut sorted = words.clone();
+                radix_sort(&mut sorted, keep);
+                let kept = |w: &[u32; ORDER_WORDS]| sort_word(w) & keep;
+                let ordered = sorted.windows(2).all(|p| kept(&p[0]) <= kept(&p[1]));
+                assert!(ordered, "{n} words of {values} values, kept {keep:x}");
+                let (mut all, mut back) = (words, sorted);
+                (all.sort_unstable(), back.sort_unstable());
+                assert_eq!(all, back, "{n} words of {values} values: every word once");
+            }
         }
     }
 

@@ -109,6 +109,10 @@ name = "limit_ties"
 path = "tests/runtime/limit_ties.rs"
 
 [[test]]
+name = "duckdb_parquet"
+path = "tests/runtime/duckdb_parquet.rs"
+
+[[test]]
 name = "parquet_testing"
 path = "tests/runtime/parquet_testing.rs"
 

@@ -18,6 +18,7 @@ use jobs::{
     same_answer, thread_counts,
 };
 use wcol::run_native::{check_budget, run_native, Executor, NativeError, Order, Source, Threads};
+use wcol_data::error::ErrorClass;
 use wcol_exec::tasks::finalise::coordinator::CoordinatorStep;
 use wcol_exec::tasks::finalise::json::rows_json;
 use wcol_exec::tasks::scan::program::ScanProgram;
@@ -652,9 +653,12 @@ fn scans_are_sized_at_dispatch_or_refused() {
     let q23 = "SELECT * FROM hits WHERE URL LIKE '%google%' ORDER BY EventTime LIMIT 10";
     let refused = plan_query_job(q23, &[("hits", &footer)], 32, 65_536, &config).unwrap_err();
     assert!(
-        refused.contains("resource limit: the scanner needs"),
+        refused
+            .as_str()
+            .contains("resource limit: the scanner needs"),
         "{refused}"
     );
+    assert_eq!(refused.class(), ErrorClass::Refused);
 }
 
 /// A wide row top-k is read late when one pass does not fit the scanner whole, and its rows are
@@ -1963,7 +1967,10 @@ fn a_native_plan_moves_edges_between_slots_on_threads() {
     let mars = body.replacen('{', r#"{"host":"mars","#, 1);
     let (request, _) = job_sources(&mars).unwrap();
     let refused = plan_job(&request, &[footer(&file)], 3, 1024, Some(1), None, &mars);
-    assert!(matches!(refused, Err(why) if why.contains("unknown host")));
+    assert!(matches!(
+        refused,
+        Err(why) if why.as_str().contains("unknown host") && why.class() == ErrorClass::BadInput
+    ));
 }
 
 /// A reducer's frames are cut to its output edge, which narrows with the finaliser's fan-in:

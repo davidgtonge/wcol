@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use wcol_data::catalog::{CatalogColumn, ColumnKind};
 use wcol_data::emptied_views;
+use wcol_data::error::{WcolError, WcolResult};
 use wcol_data::mask::{for_each_set, words_for};
 
 use wcol_data::{
@@ -167,9 +168,9 @@ impl Computing {
         computed
             .iter()
             .map(|column| match &column.expr {
-                ColumnExpr::MinuteOfHour { .. } | ColumnExpr::ByteLength { .. } => {
-                    ints + 2 * dictionary_bytes + dictionary
-                }
+                ColumnExpr::MinuteOfHour { .. }
+                | ColumnExpr::ByteLength { .. }
+                | ColumnExpr::CharLength { .. } => ints + 2 * dictionary_bytes + dictionary,
                 ColumnExpr::RowId
                 | ColumnExpr::Constant(_)
                 | ColumnExpr::AddInt { .. }
@@ -232,10 +233,12 @@ impl Computing {
     pub fn with<T>(
         &mut self,
         batch: &WcolBatch<'_>,
-        f: impl FnOnce(&WcolBatch<'_>) -> Result<T, String>,
-    ) -> Result<T, String> {
+        f: impl FnOnce(&WcolBatch<'_>) -> WcolResult<T>,
+    ) -> WcolResult<T> {
         let mut room = emptied_views(mem::take(&mut self.room));
-        let result = lend(&self.columns, batch, &mut room).and_then(|batch| f(&batch));
+        let result = lend(&self.columns, batch, &mut room)
+            .map_err(WcolError::from)
+            .and_then(|batch| f(&batch));
         self.room = emptied_views(room);
         result
     }
@@ -356,6 +359,7 @@ impl Ints {
                 self.map_int(column, input, rows, |seconds| seconds.rem_euclid(3600) / 60)
             }
             (ColumnExpr::ByteLength { .. }, Some(input)) => self.byte_length(column, input, rows),
+            (ColumnExpr::CharLength { .. }, Some(input)) => self.char_length(column, input, rows),
             (ColumnExpr::RegexpReplace { .. } | ColumnExpr::Case { .. }, _) => {
                 Err(format!("computed column {id} is text"))
             }
@@ -466,6 +470,54 @@ impl Ints {
         }
     }
 
+    /// Each row's characters ([`char_count`]). A row whose span lies outside its bytes, as one
+    /// the scanner left unset may, counts none.
+    fn char_length(
+        &mut self,
+        Out { id, nulls }: Out<'_>,
+        input: WcolColumn<'_>,
+        rows: usize,
+    ) -> Result<(), String> {
+        match input {
+            WcolColumn::Utf8 {
+                offsets,
+                lengths,
+                bytes,
+                nulls: present,
+                ..
+            } => {
+                let out = &mut self.values[..rows];
+                let count = |span: Option<&[u8]>| span.map_or(0, char_count);
+                match lengths {
+                    Some(lengths) => out.iter_mut().zip(offsets.iter().zip(lengths)).for_each(
+                        |(o, (&start, &len))| {
+                            let span = bytes.get(start as usize..);
+                            *o = count(span.and_then(|rest| rest.get(..len as usize)));
+                        },
+                    ),
+                    None => out
+                        .iter_mut()
+                        .zip(offsets.windows(2))
+                        .for_each(|(o, ends)| {
+                            *o = count(bytes.get(ends[0] as usize..ends[1] as usize));
+                        }),
+                }
+                nulls[..rows].copy_from_slice(&present[..rows]);
+                self.held = Held::Plain;
+                Ok(())
+            }
+            WcolColumn::DictId { dictionary, .. } => self.derive(id, dictionary, |entries, at| {
+                entries
+                    .bytes(at)
+                    .map(char_count)
+                    .ok_or("a text dictionary entry")
+            }),
+            WcolColumn::I64 { .. } | WcolColumn::F64 { .. } => {
+                Err(format!("computed column {id} needs text"))
+            }
+        }
+    }
+
     /// Hold the rows as `dictionary`'s ids over its entries mapped by `entry`, computed once
     /// for each dictionary. The last one's goes first, so at most one is held.
     fn derive(
@@ -496,6 +548,12 @@ impl Ints {
         }
         Ok(())
     }
+}
+
+/// The characters of UTF-8 `bytes`, as DuckDB's `length` counts them: Unicode code points,
+/// the bytes that do not continue one (`0b10xx_xxxx`), counted in one loop without decoding.
+fn char_count(bytes: &[u8]) -> i64 {
+    bytes.iter().filter(|&&byte| (byte as i8) >= -0x40).count() as i64
 }
 
 /// A column's id and the nulls its rows write.

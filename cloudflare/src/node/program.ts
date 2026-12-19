@@ -1,4 +1,5 @@
 /** Run one node program on the stream-pool engine, and stream its bytes back over RPC. */
+import { errorReceipt } from "../../../src/runtime/error-class.ts";
 import { HttpRangeSource } from "../../../src/runtime/host/ports/http-range.ts";
 import { R2RangeSource } from "../../../src/runtime/host/ports/r2-read.ts";
 import { runStreamPool } from "../../../src/runtime/host/run-stream-pool.ts";
@@ -97,11 +98,10 @@ export function streamed(
   )
     .then(() => writer.close())
     .catch(async (error) => {
-      const message = error instanceof Error ? error.message : String(error);
       const admits = (error as { admits?: unknown }).admits;
       await recordTaskError(meta.env, meta.jobId, meta.attempt, meta.taskId, meta.slot, "stream", error, admits).catch(() => undefined);
       if (deliverError) {
-        const body = new TextEncoder().encode(JSON.stringify({ error: message, admits: admits ?? [] }));
+        const body = new TextEncoder().encode(JSON.stringify({ ...errorReceipt(error), admits: admits ?? [] }));
         await writer.write(body).catch(() => undefined);
         await writer.close().catch(() => writer.abort(error));
         return;

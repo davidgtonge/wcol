@@ -3,10 +3,10 @@ use wcol_data::catalog::ColumnKind;
 use wcol_data::{IntValues, OwnedWcolBatch, WcolColumn};
 use wcol_predicate::{CmpOp, Literal, Predicate};
 
-fn selected_rows(mask: &SelectionMask) -> Vec<usize> {
-    (0..mask.rows())
-        .filter(|&row| mask.is_selected(row))
-        .collect()
+fn selected_rows(mask: &[u32]) -> Vec<usize> {
+    let mut rows = Vec::new();
+    wcol_data::mask::for_each_set(mask, |row| rows.push(row));
+    rows
 }
 
 fn text_col(name: &str) -> CatalogColumn {
@@ -53,6 +53,7 @@ fn conjunction_keeps_rows_that_survive_the_cheaper_compare() {
             },
         ],
         &catalog,
+        8,
     )
     .unwrap()
     .unwrap();
@@ -80,13 +81,13 @@ fn conjunction_keeps_rows_that_survive_the_cheaper_compare() {
     batch.set_row_count(5).unwrap();
     let mut columns = Vec::new();
     let view = batch.view_with(&mut columns);
-    let selected = filter.selection(&view).unwrap();
-    let hits = selected_rows(&selected);
+    let hits = selected_rows(filter.select(&view, None).unwrap());
     assert_eq!(hits, vec![0, 4]);
+    assert_eq!(selected_rows(filter.mask()), vec![0, 4]);
 }
 
 #[test]
-fn and_words_keeps_already_cleared_bits() {
+fn select_keeps_already_cleared_bits() {
     let catalog = vec![text_col("Title")];
     let mut filter = BatchFilter::from_predicates(
         &[Predicate::Compare {
@@ -95,6 +96,7 @@ fn and_words_keeps_already_cleared_bits() {
             value: Literal::Text("Google".into()),
         }],
         &catalog,
+        8,
     )
     .unwrap()
     .unwrap();
@@ -105,8 +107,7 @@ fn and_words_keeps_already_cleared_bits() {
     let mut columns = Vec::new();
     let view = batch.view_with(&mut columns);
     let fused = vec![0b001u32];
-    let selected = filter.and_words(&view, &fused).unwrap();
-    let hits = selected_rows(&selected);
+    let hits = selected_rows(filter.select(&view, Some(&fused)).unwrap());
     assert_eq!(hits, vec![0]);
 }
 
@@ -131,6 +132,7 @@ fn each_row_groups_dictionary_is_tested_afresh() {
             value: Literal::Int(3),
         }],
         &[number],
+        4,
     )
     .unwrap()
     .unwrap();
@@ -151,8 +153,7 @@ fn each_row_groups_dictionary_is_tested_afresh() {
         );
         batch.set_row_count(4).unwrap();
         let mut columns = Vec::new();
-        let selected = filter.selection(&batch.view_with(&mut columns)).unwrap();
-        let hits = selected_rows(&selected);
+        let hits = selected_rows(filter.select(&batch.view_with(&mut columns), None).unwrap());
         let want: Vec<usize> = if base == 0 { vec![0, 1, 2] } else { vec![] };
         assert_eq!(hits, want, "row group {scope}");
     }
@@ -199,7 +200,7 @@ fn number_filters_keep_the_same_rows_at_every_width() {
         ];
         for values in widths {
             let mut filter =
-                BatchFilter::from_predicates(std::slice::from_ref(&predicate), &catalog)
+                BatchFilter::from_predicates(std::slice::from_ref(&predicate), &catalog, 5)
                     .unwrap()
                     .unwrap();
             let columns = [WcolColumn::I64 {
@@ -212,9 +213,8 @@ fn number_filters_keep_the_same_rows_at_every_width() {
                 dict_scope: 0,
                 columns: &columns,
             };
-            let selected = filter.selection(&batch).unwrap();
             assert_eq!(
-                selected_rows(&selected),
+                selected_rows(filter.select(&batch, None).unwrap()),
                 kept,
                 "{predicate:?} on {values:?}"
             );

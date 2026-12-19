@@ -2,21 +2,26 @@
 //! per dictionary entry, so the filter knows nothing about the source format.
 
 use wcol_data::catalog::{CatalogColumn, ColumnKind};
-use wcol_data::mask::{clear_tail, full_mask, words_for};
-use wcol_data::{SelectionMask, WcolBatch};
+use wcol_data::mask::{clear_tail, words_for};
+use wcol_data::WcolBatch;
 use wcol_predicate::{ColumnMeta, DictScratch, Filter, Predicate};
 
 /// `WHERE` predicates as packed masks.
 pub struct BatchFilter {
     filters: Vec<Filter>,
     scratch: Vec<DictScratch>,
+    /// The rows of the last batch [`Self::select`] marked, mask words over its rows: room for
+    /// one batch, kept from batch to batch, so marking one allocates nothing.
+    mask: Vec<u32>,
 }
 
 impl BatchFilter {
-    /// `Ok(None)` means the predicates are valid but use a shape these kernels do not run.
+    /// `Ok(None)` means the predicates are valid but use a shape these kernels do not run. Its
+    /// mask has room for a batch of `batch_rows`, what its owner's floor counts for it.
     pub fn from_predicates(
         predicates: &[Predicate],
         catalog: &[CatalogColumn],
+        batch_rows: usize,
     ) -> Result<Option<Self>, String> {
         reject_unsupported_predicates(predicates, catalog)?;
         let columns: Vec<ColumnMeta> = catalog.iter().map(ColumnMeta::of).collect();
@@ -24,6 +29,7 @@ impl BatchFilter {
             wcol_predicate::compile(predicates, &columns).map(|filters| Self {
                 scratch: wcol_predicate::scratch_for(&filters),
                 filters,
+                mask: Vec::with_capacity(words_for(batch_rows)),
             }),
         )
     }
@@ -32,42 +38,40 @@ impl BatchFilter {
         self.filters.is_empty()
     }
 
-    pub fn selection(&mut self, batch: &WcolBatch<'_>) -> Result<SelectionMask, String> {
-        let rows = batch.row_count;
-        if self.filters.is_empty() {
-            return Ok(SelectionMask::all(rows));
-        }
-        let mut mask = full_mask(rows);
-        wcol_predicate::evaluate_conjunction(&self.filters, &mut self.scratch, batch, &mut mask)?;
-        Ok(SelectionMask::from_words(rows, mask))
-    }
-
-    /// Clear the rows of `mask`, words over `batch`'s rows, on which a predicate fails.
-    pub fn retain(&mut self, batch: &WcolBatch<'_>, mask: &mut [u32]) -> Result<(), String> {
-        wcol_predicate::evaluate_conjunction(&self.filters, &mut self.scratch, batch, mask)
-    }
-
-    /// AND these predicates onto fused bits `words` (partial fusion: fused bits first), in the
-    /// one mask this makes.
-    pub fn and_words(
+    /// Mark the rows of `batch` that `selected` keeps (mask words over its rows; all without)
+    /// and every predicate holds on: its mask, which [`Self::mask`] gives until the next
+    /// batch. A word `selected` lacks keeps no row.
+    pub fn select(
         &mut self,
         batch: &WcolBatch<'_>,
-        words: &[u32],
-    ) -> Result<SelectionMask, String> {
+        selected: Option<&[u32]>,
+    ) -> Result<&[u32], String> {
         let rows = batch.row_count;
-        let mut mask = vec![0; words_for(rows)];
-        let fused = words.len().min(mask.len());
-        mask[..fused].copy_from_slice(&words[..fused]);
-        clear_tail(&mut mask, rows);
-        if !self.filters.is_empty() {
-            wcol_predicate::evaluate_conjunction(
-                &self.filters,
-                &mut self.scratch,
-                batch,
-                &mut mask,
-            )?;
+        let words = words_for(rows);
+        self.mask.clear();
+        // Exact, as a floor counts one batch's words: none for a batch that fits.
+        self.mask.reserve_exact(words);
+        match selected {
+            Some(selected) => {
+                self.mask
+                    .extend_from_slice(&selected[..selected.len().min(words)]);
+                self.mask.resize(words, 0);
+            }
+            None => self.mask.resize(words, u32::MAX),
         }
-        Ok(SelectionMask::from_words(rows, mask))
+        clear_tail(&mut self.mask, rows);
+        wcol_predicate::evaluate_conjunction(
+            &self.filters,
+            &mut self.scratch,
+            batch,
+            &mut self.mask,
+        )?;
+        Ok(&self.mask)
+    }
+
+    /// The rows of the last batch [`Self::select`] marked.
+    pub fn mask(&self) -> &[u32] {
+        &self.mask
     }
 }
 

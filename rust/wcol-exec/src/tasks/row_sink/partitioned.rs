@@ -19,6 +19,7 @@ use std::collections::HashMap;
 
 use crate::kernels::project::ProjectOp;
 use crate::tasks::row_sink::PARQUET_HELD_BYTES;
+use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_data::{utf8_span, Entry, OwnedWcolBatch, SelectionMask, WcolColumn};
 
 use wcol_parquet::{ParquetEncode, ParquetEncodeConfig, ParquetSinkColumn};
@@ -94,16 +95,16 @@ impl PartitionedParquetEncode {
         ids: &[u32],
         partition: &[u32],
         config: ParquetEncodeConfig,
-    ) -> Result<Self, String> {
+    ) -> WcolResult<Self> {
         if columns.len() != ids.len() {
-            return Err("partitioned sink columns and ids differ in length".to_string());
+            return Err("partitioned sink columns and ids differ in length".into());
         }
         let partition: Vec<usize> = partition.iter().map(|&p| p as usize).collect();
         if partition.is_empty() || partition.iter().any(|&p| p >= columns.len()) {
-            return Err("partitionBy names no output column".to_string());
+            return Err("partitionBy names no output column".into());
         }
         if partition.len() >= columns.len() {
-            return Err("partitionBy leaves no column to write".to_string());
+            return Err("partitionBy leaves no column to write".into());
         }
         let keep: Vec<usize> = (0..columns.len())
             .filter(|i| !partition.contains(i))
@@ -131,7 +132,7 @@ impl PartitionedParquetEncode {
 
     /// Append the batch's selected rows to their partitions' files, opening and closing
     /// files as needed. Their frames wait for [`Self::take_output`].
-    pub fn push_rows(&mut self, batch: &OwnedWcolBatch) -> Result<(), String> {
+    pub fn push_rows(&mut self, batch: &OwnedWcolBatch) -> WcolResult<()> {
         let rows = batch.row_count();
         if rows == 0 {
             return Ok(());
@@ -166,7 +167,7 @@ impl PartitionedParquetEncode {
     }
 
     /// Each selected row's partition path; `None` for a row the batch does not select.
-    fn row_paths(&self, batch: &OwnedWcolBatch) -> Result<Vec<Option<String>>, String> {
+    fn row_paths(&self, batch: &OwnedWcolBatch) -> WcolResult<Vec<Option<String>>> {
         let mask = batch.effective_selection_mask();
         let mut col_view = Vec::new();
         let view = batch.view_with(&mut col_view);
@@ -200,7 +201,7 @@ impl PartitionedParquetEncode {
     }
 
     /// The open file for `path`, opening one (and closing the least recently used) if needed.
-    fn file_for(&mut self, path: &str) -> Result<&mut OpenFile, String> {
+    fn file_for(&mut self, path: &str) -> WcolResult<&mut OpenFile> {
         self.clock += 1;
         if !self.open.contains_key(path) {
             if self.open.len() >= MAX_OPEN_FILES {
@@ -213,8 +214,11 @@ impl PartitionedParquetEncode {
                 self.close(&oldest)?;
             }
             if self.next_slot >= MAX_FILES {
-                return Err(format!(
-                    "partitionBy needs more than {MAX_FILES} files on one task: its values are too scattered"
+                return Err(WcolError::new(
+                    ErrorClass::Refused,
+                    format!(
+                        "partitionBy needs more than {MAX_FILES} files on one task: its values are too scattered"
+                    ),
                 ));
             }
             let slot = self.next_slot;
@@ -239,7 +243,7 @@ impl PartitionedParquetEncode {
     }
 
     /// While the open files hold more than the budget, write the largest one's rows out.
-    fn release_held(&mut self) -> Result<(), String> {
+    fn release_held(&mut self) -> WcolResult<()> {
         loop {
             let held: usize = self
                 .open
@@ -264,7 +268,7 @@ impl PartitionedParquetEncode {
         }
     }
 
-    fn close(&mut self, path: &str) -> Result<(), String> {
+    fn close(&mut self, path: &str) -> WcolResult<()> {
         let Some(mut file) = self.open.remove(path) else {
             return Ok(());
         };
@@ -276,7 +280,7 @@ impl PartitionedParquetEncode {
     }
 
     /// Close every open file, in slot order. Nothing may be pushed after.
-    pub fn finish(&mut self) -> Result<(), String> {
+    pub fn finish(&mut self) -> WcolResult<()> {
         self.close_all()?;
         self.finished = true;
         Ok(())
@@ -289,7 +293,7 @@ impl PartitionedParquetEncode {
         self.sent = 0;
     }
 
-    fn close_all(&mut self) -> Result<(), String> {
+    fn close_all(&mut self) -> WcolResult<()> {
         let mut paths: Vec<(u32, String)> = self
             .open
             .iter()
@@ -329,7 +333,7 @@ impl PartitionedParquetEncode {
         self.frames.extend_from_slice(&slot.to_le_bytes());
     }
 
-    fn frame_bytes(&mut self, bytes: &[u8]) -> Result<(), String> {
+    fn frame_bytes(&mut self, bytes: &[u8]) -> WcolResult<()> {
         let len = u32::try_from(bytes.len()).map_err(|_| "partition path too long")?;
         self.frames.extend_from_slice(&len.to_le_bytes());
         self.frames.extend_from_slice(bytes);
@@ -337,7 +341,7 @@ impl PartitionedParquetEncode {
     }
 }
 
-fn cell<'a>(col: &WcolColumn<'a>, row: usize) -> Result<PartitionValue<'a>, String> {
+fn cell<'a>(col: &WcolColumn<'a>, row: usize) -> WcolResult<PartitionValue<'a>> {
     let present = |nulls: &[u8]| nulls.get(row).copied().unwrap_or(1) != 0;
     match *col {
         WcolColumn::I64 { values, nulls, .. } => Ok(if present(nulls) {
@@ -377,15 +381,18 @@ fn cell<'a>(col: &WcolColumn<'a>, row: usize) -> Result<PartitionValue<'a>, Stri
             {
                 Entry::Int(value) => Ok(PartitionValue::Int(value)),
                 Entry::Bytes(bytes) => Ok(PartitionValue::Bytes(bytes)),
-                Entry::Float(_) => {
-                    Err("partitionBy on a floating-point column is not supported".to_string())
-                }
+                Entry::Float(_) => Err(floats_refused()),
             }
         }
-        WcolColumn::F64 { .. } => {
-            Err("partitionBy on a floating-point column is not supported".to_string())
-        }
+        WcolColumn::F64 { .. } => Err(floats_refused()),
     }
+}
+
+fn floats_refused() -> WcolError {
+    WcolError::new(
+        ErrorClass::Refused,
+        "partitionBy on a floating-point column is not supported",
+    )
 }
 
 #[cfg(test)]

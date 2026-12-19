@@ -48,6 +48,8 @@ pub enum PlanError {
     UnknownColumn,
     #[error("a text literal is compared with a numeric column")]
     TextForNumber,
+    #[error("a number literal is compared with a text column")]
+    NumberForText,
 }
 
 /// Plan `query` against `columns`: what it asks of its table, and its result columns, named by
@@ -160,10 +162,11 @@ pub fn plan_query<'a>(
                 // Every key must be a plain column: dropping one would return rows in the
                 // wrong order.
                 let expr = order_by_target(&item.expr, &query.select)?;
-                let column = expr_to_col_id(expr, columns).ok_or(PlanError::Unsupported(
+                SortTarget::Column(row_column(
+                    expr,
+                    columns,
                     "ORDER BY on a row query needs a column",
-                ))?;
-                SortTarget::Column(column)
+                )?)
             };
             sort.push(SortKey {
                 target,
@@ -332,8 +335,10 @@ fn output_items<'a>(
             }
             continue;
         } else {
-            OutputSource::Column(expr_to_col_id(&item.expr, columns).ok_or(
-                PlanError::Unsupported("selected expression is not a column"),
+            OutputSource::Column(row_column(
+                &item.expr,
+                columns,
+                "selected expression is not a column",
             )?)
         };
         let name = match item.alias {
@@ -452,7 +457,11 @@ impl<'q, 'a> Columns<'q, 'a> {
                         seconds: self.resolve_kind(seconds, ColumnKind::Number)?,
                     }
                 }
-                ("length" | "strlen", [text]) => ColumnExpr::ByteLength {
+                // DuckDB's `length` counts characters; its `strlen`, bytes.
+                ("length", [text]) => ColumnExpr::CharLength {
+                    text: self.resolve_kind(text, ColumnKind::Text)?,
+                },
+                ("strlen", [text]) => ColumnExpr::ByteLength {
                     text: self.resolve_kind(text, ColumnKind::Text)?,
                 },
                 ("regexp_replace", [text, Expr::Str(pattern), Expr::Str(replacement)]) => {
@@ -552,6 +561,17 @@ fn expr_to_col_name<'a>(expr: &'a Expr<'a>) -> Option<&'a str> {
         Expr::Ident(Ident(name)) => Some(*name),
         _ => None,
     }
+}
+
+/// The table column a row query's `expr` names: a name the table lacks is the request's;
+/// any other expression, `computed`, is one a row query does not compute.
+fn row_column(
+    expr: &Expr<'_>,
+    columns: &[Column<'_>],
+    computed: &'static str,
+) -> Result<u32, PlanError> {
+    let name = expr_to_col_name(expr).ok_or(PlanError::Unsupported(computed))?;
+    find_column(name, columns).ok_or(PlanError::UnknownColumn)
 }
 
 fn expr_to_col_id(expr: &Expr, columns: &[Column<'_>]) -> Option<u32> {
@@ -896,24 +916,27 @@ fn collect_filters_impl<'a>(
     Ok(())
 }
 
-/// `a < b` is `b > a`.
-/// A `'YYYY-MM-DD'` literal against a numeric column means days since 1970-01-01, the
-/// storage of Parquet `DATE` (and ClickBench `EventDate`). `'NaN'` and `'inf'` pass through
-/// for float columns. Any other text against a number is refused: the executor cannot
-/// compare them, and would otherwise match nothing.
+/// `value` as column `column` compares with it. A `'YYYY-MM-DD'` literal against a numeric
+/// column means days since 1970-01-01, the storage of Parquet `DATE` (and ClickBench
+/// `EventDate`). `'NaN'` and `'inf'` pass through for float columns. Any other text against a
+/// number, and any number against text, is refused: DuckDB casts one to the other's type, or
+/// refuses, and the executor compares neither.
 fn literal_for_column(
     value: Literal,
     column: u32,
     columns: &[Column<'_>],
 ) -> Result<Literal, PlanError> {
-    match &value {
-        Literal::Text(text) if column_kind(column, columns) == Some(ColumnKind::Number) => {
+    match (&value, column_kind(column, columns)) {
+        (Literal::Text(text), Some(ColumnKind::Number)) => {
             if float_text_literal(text).is_some() {
                 return Ok(value);
             }
             date_days(text)
                 .map(Literal::Int)
                 .ok_or(PlanError::TextForNumber)
+        }
+        (Literal::Int(_) | Literal::Float(_), Some(ColumnKind::Text)) => {
+            Err(PlanError::NumberForText)
         }
         _ => Ok(value),
     }
@@ -1005,7 +1028,7 @@ mod tests {
     fn expressions_become_computed_columns_once_each() {
         let plan = plan(
             "SELECT 1, Income - 1, DATE_TRUNC('minute', toDateTime(CounterID)) AS m, \
-             AVG(length(URL)), COUNT(*) FROM hits \
+             AVG(length(URL)), AVG(strlen(URL)), COUNT(*) FROM hits \
              GROUP BY 1, Income - 1, DATE_TRUNC('minute', toDateTime(CounterID)) \
              ORDER BY DATE_TRUNC('minute', toDateTime(CounterID)), Income - 1",
         )
@@ -1023,7 +1046,8 @@ mod tests {
                     }
                 ),
                 computed(6, ColumnExpr::TruncMinute { seconds: 0 }),
-                computed(7, ColumnExpr::ByteLength { text: 2 }),
+                computed(7, ColumnExpr::CharLength { text: 2 }),
+                computed(8, ColumnExpr::ByteLength { text: 2 }),
             ]
         );
         assert_eq!(plan.columns, vec![0, 1, 2]);
@@ -1154,7 +1178,7 @@ mod tests {
             then: 2,
             otherwise: Some(String::new()),
         };
-        let length = ColumnExpr::ByteLength { text: 4 };
+        let length = ColumnExpr::CharLength { text: 4 };
         assert_eq!(texts.computed, vec![computed(4, case), computed(5, length)]);
         assert_eq!(texts.columns, vec![0, 1, 2]);
         assert_eq!(texts.aggregate().unwrap().group_by, vec![4]);
@@ -1233,6 +1257,79 @@ mod tests {
         ] {
             assert_eq!(plan(sql).err(), Some(PlanError::TextForNumber), "{sql}");
         }
+    }
+
+    /// Text functions that cut, pad, search, reverse or case-fold text by characters are
+    /// refused as planned, wherever a query names one, rather than run over bytes: the scan
+    /// computes `length`, `strlen` and `REGEXP_REPLACE` of text, and no other function.
+    #[test]
+    fn other_text_functions_are_refused() {
+        for call in [
+            "substring(URL, 2, 3)",
+            "substr(URL, 2)",
+            "left(URL, 2)",
+            "right(URL, 2)",
+            "strpos(URL, 'a')",
+            "instr(URL, 'a')",
+            "lower(URL)",
+            "upper(URL)",
+            "reverse(URL)",
+            "lpad(URL, 8, '*')",
+            "rpad(URL, 8, '*')",
+            "char_length(URL)",
+            "length_grapheme(URL)",
+            "octet_length(URL)",
+            "trim(URL)",
+            "replace(URL, 'a', 'b')",
+            "split_part(URL, '/', 3)",
+            "regexp_extract(URL, '.', 0)",
+            "concat(URL, 'a')",
+        ] {
+            for sql in [
+                format!("SELECT {call} AS k, COUNT(*) FROM hits GROUP BY k"),
+                format!("SELECT MAX({call}) FROM hits"),
+                format!("SELECT COUNT(*) FROM hits WHERE {call} = 'a'"),
+            ] {
+                assert!(
+                    matches!(plan(&sql), Err(PlanError::Unsupported(_))),
+                    "{sql}"
+                );
+            }
+        }
+    }
+
+    /// A number against a text column is refused as text against a number is: DuckDB casts
+    /// the text to a number (`'05' = 5`), or refuses a range, and WCOL compares no text with
+    /// a number. Wherever a comparison is planned: a filter's, its IN lists', or a CASE's.
+    #[test]
+    fn a_number_against_text_is_refused() {
+        for sql in [
+            "SELECT COUNT(*) FROM hits WHERE URL = 5",
+            "SELECT COUNT(*) FROM hits WHERE URL <> 5",
+            "SELECT COUNT(*) FROM hits WHERE URL > 5",
+            "SELECT COUNT(*) FROM hits WHERE URL <= -5",
+            "SELECT COUNT(*) FROM hits WHERE URL = 5.5",
+            "SELECT COUNT(*) FROM hits WHERE 5 = URL",
+            "SELECT COUNT(*) FROM hits WHERE CounterID = 1 AND URL >= 1e3",
+            "SELECT COUNT(*) FROM hits WHERE URL IN (5, 7)",
+            "SELECT COUNT(*) FROM hits WHERE URL IN ('5', 5)",
+            "SELECT COUNT(*) FROM hits WHERE URL NOT IN (5)",
+            "SELECT CASE WHEN URL = 5 THEN URL END AS s, COUNT(*) FROM hits GROUP BY s",
+            "SELECT CASE WHEN URL IN (5) THEN URL ELSE '' END AS s, COUNT(*) FROM hits \
+             GROUP BY s",
+        ] {
+            assert_eq!(plan(sql).err(), Some(PlanError::NumberForText), "{sql}");
+        }
+        assert_eq!(
+            plan("SELECT COUNT(*) FROM hits WHERE URL IN ('5', '7')")
+                .unwrap()
+                .filter,
+            vec![Predicate::In {
+                column: 2,
+                values: vec![Literal::Text("5".into()), Literal::Text("7".into())],
+                negated: false,
+            }]
+        );
     }
 
     #[test]
@@ -1458,7 +1555,7 @@ mod tests {
         assert_eq!(aggregate.aggregates, sums);
         let adds: Vec<ColumnExpr> = plan.computed.iter().map(|c| c.expr.clone()).collect();
         let add = |column, delta| ColumnExpr::AddInt { column, delta };
-        let length = ColumnExpr::ByteLength { text: 2 };
+        let length = ColumnExpr::CharLength { text: 2 };
         assert_eq!(adds, [add(1, 128), add(1, -129), length, add(6, 1)]);
     }
 

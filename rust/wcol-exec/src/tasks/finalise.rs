@@ -122,7 +122,7 @@ pub fn decode_finalise_program(program: &[u8]) -> WcolResult<FinaliseProgram> {
         STREAM if producer_count == 1 => FinaliseInput::Stream,
         STREAM => return Err(WcolError::from("a streaming finaliser reads one producer")),
         ROWS => FinaliseInput::Rows,
-        tag => return Err(WcolError::msg(format!("finaliser input {tag}"))),
+        tag => return Err(WcolError::from(format!("finaliser input {tag}"))),
     };
     if producer_count == 0 && input != FinaliseInput::Rows {
         return Err(WcolError::from("finaliser has no producers"));
@@ -139,7 +139,7 @@ pub fn decode_finalise_program(program: &[u8]) -> WcolResult<FinaliseProgram> {
                 })),
                 KEY_PLUS => Ok(GroupValue::KeyPlus { key: a, delta: c }),
                 CONSTANT => Ok(GroupValue::Constant(c)),
-                tag => Err(WcolError::msg(format!("computed value {tag}"))),
+                tag => Err(WcolError::from(format!("computed value {tag}"))),
             }
         })
         .collect::<WcolResult<Vec<_>>>()?;
@@ -159,7 +159,7 @@ pub fn decode_finalise_program(program: &[u8]) -> WcolResult<FinaliseProgram> {
     }
     let steps_bytes = cur.u32()? as usize;
     let steps = decode_coordinator_steps(cur.bytes(steps_bytes)?)
-        .map_err(|err| WcolError::msg(format!("finaliser steps: {err:?}")))?;
+        .map_err(|err| WcolError::from(format!("finaliser steps: {err:?}")))?;
     if !cur.exhausted() {
         return Err(WcolError::from("trailing bytes after finaliser"));
     }

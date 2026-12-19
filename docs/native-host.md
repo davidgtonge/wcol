@@ -603,9 +603,11 @@ row on the subsets, the worst spiller) is the case to measure first.
   1. **Floors are reserved at open,** as above. A plan whose floors exceed the budget is a
      typed error. The rest of the budget is the pool.
   2. **A reducer whose table fills sends `Grow` before it spills,** beside `Write`, `Read` and
-     `Seal`. A table at its planned size spills without asking. On the native host that size
-     is the table's share of the pool, sized when the host opens the graph (built 2026-12-12,
-     step 2 of the reducer memory plan):
+     `Seal`. A table at its planned size spills without asking, except before a receiving
+     reducer's first spill and in a rebuild, when it asks to grow past that size into what its
+     blocks kept in memory leave (`table_room` in `wcol-aggregate`). On the native host that
+     size is the table's share of the pool, sized when the host opens the graph (built
+     2026-12-12, step 2 of the reducer memory plan):
      - **Share** = (budget − floors − host − moves) ÷ tables, a pure function
        (`memory::share`) of the planned floors, the host's own bytes, room for moves and the
        count of tables, each reducer's and a merging finaliser's. A table's floor counts its

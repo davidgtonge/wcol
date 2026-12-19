@@ -6,8 +6,8 @@ import {
   FINALIZER_INPUT_BYTES_PER_REDUCER,
   finalizerInputBudget,
   finalizerInputGuard,
-  isFatalTaskError,
 } from "../src/runtime/coordinator/task-errors.ts";
+import { classOf } from "../src/runtime/error-class.ts";
 
 const chunks = (sizes: number[]) =>
   new ReadableStream<Uint8Array>({
@@ -35,7 +35,7 @@ test("streams under the shared budget pass through unchanged", async () => {
   assert.equal(guard.bytes(), 100);
 });
 
-test("the budget is shared: the stream that passes it fails fatally", async () => {
+test("the budget is shared: the stream that passes it fails as bad input", async () => {
   const guard = finalizerInputGuard(100);
   assert.equal(await drain(guard.wrap(chunks([60]), "r0")), 60);
   let cancelled = false;
@@ -44,7 +44,7 @@ test("the budget is shared: the stream that passes it fails fatally", async () =
     cancel: () => void (cancelled = true),
   });
   await assert.rejects(drain(guard.wrap(source, "r1")), (error: unknown) => {
-    assert.ok(isFatalTaskError(error), "a too-large result must not be retried");
+    assert.equal(classOf(error), "bad_input", "a too-large result must not be retried");
     assert.match(String(error), /too large for a JSON response/);
     return true;
   });
@@ -58,7 +58,7 @@ test("a body that fails names its source", async () => {
   await assert.rejects(drain(guard.wrap(source, "reducer 44 (partition 12)")), (error: unknown) => {
     assert.ok(error instanceof Error);
     assert.equal(error.message, "reducer 44 (partition 12): ReadableStream received over RPC disconnected prematurely.");
-    assert.ok(!isFatalTaskError(error), "a lost reducer is retried");
+    assert.equal(classOf(error), "retryable", "a lost reducer is retried");
     return true;
   });
 });
@@ -108,7 +108,7 @@ test("a gather root's inputs share the budget, checked before the root answers",
     },
   };
   await assert.rejects(runGraph({ plan, remote, maxActiveScans: 2 }), (error: unknown) => {
-    assert.ok(isFatalTaskError(error), "a too-large result must not be retried");
+    assert.equal(classOf(error), "bad_input", "a too-large result must not be retried");
     assert.match(String(error), /too large for a JSON response/);
     return true;
   });

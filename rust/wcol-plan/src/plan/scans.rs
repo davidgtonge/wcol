@@ -10,7 +10,7 @@ use wcol_exec::tasks::scan::program::{
 };
 
 use crate::plan::logical::Limit;
-use crate::plan::physical_plan::{ChunkMeta, HashKeys, Scan, Shape};
+use crate::plan::physical_plan::{ChunkMeta, HashKeys, Merge, Scan, Shape};
 use wcol_aggregate::combine::Route;
 use wcol_exec::program::compute::Computed;
 use wcol_exec::program::types::{AggExpr, ClaimUnit, NodeId, SortKey, SortTarget};
@@ -272,13 +272,24 @@ pub fn best_units_first(units: &mut [u32], program: &ScanProgram) {
 /// The column of a top-k scan's first key, and whether it descends; `None` where the key
 /// sorts NULLs first, since no bound comes then (`TopKOp::bound`).
 fn first_key(program: &ScanProgram) -> Option<(u32, bool)> {
-    let ScanOutput::Rows(Rows {
-        top_k: Some(top), ..
-    }) = &program.output
-    else {
-        return None;
+    let key = match &program.output {
+        ScanOutput::Rows(Rows {
+            top_k: Some(top), ..
+        }) => top.keys.first()?,
+        // Only the smallest groups by key: the least first key part is best.
+        ScanOutput::Combine(combines) => {
+            let [Combine {
+                group_by,
+                smallest: Some(_),
+                ..
+            }] = combines.as_slice()
+            else {
+                return None;
+            };
+            return Some((*group_by.first()?, false));
+        }
+        ScanOutput::Rows(_) => return None,
     };
-    let key = top.keys.first()?;
     match key.target {
         SortTarget::Column(column) if !key.nulls_first => Some((column, key.descending)),
         _ => None,
@@ -340,7 +351,7 @@ pub fn scan_output(
         Shape::Gather(merge) => {
             let aggregate = &merge.aggregate;
             let parts = vec![(aggregate.group_by.clone(), aggregate.aggregates.clone())];
-            combines(parts, 1, Route::Key, table_bytes)
+            combines(parts, 1, Route::Key, table_bytes, smallest(merge))
         }
         // Several computations need several output ports.
         Shape::Hash {
@@ -350,9 +361,29 @@ pub fn scan_output(
         } => {
             let group_by = &merge.aggregate.group_by;
             let parts = scan_computations(group_by, &merge.aggregate.aggregates);
-            combines(parts, *partitions, route(*keys), table_bytes)
+            let smallest = smallest(merge).filter(|_| parts.len() == 1);
+            combines(parts, *partitions, route(*keys), table_bytes, smallest)
         }
     }
+}
+
+/// The groups a grouped scan keeps when only the smallest by key are wanted
+/// ([`Combine::smallest`]): the LIMIT's `skip + fetch`, when the first sort key is the first
+/// group key, ascending with NULLs last, and HAVING drops no group first. Groups tied on it are
+/// all kept, so later sort keys may order them any way.
+fn smallest(merge: &Merge) -> Option<u64> {
+    let Limit {
+        skip,
+        fetch: Some(fetch),
+    } = merge.limit?
+    else {
+        return None;
+    };
+    let first = merge.sort.first()?;
+    let key = *merge.aggregate.group_by.first()?;
+    let ascending = !first.descending && !first.nulls_first;
+    (ascending && first.target == SortTarget::Column(key) && merge.aggregate.having.is_none())
+        .then(|| skip.saturating_add(fetch))
 }
 
 /// The first `skip + fetch` rows by `sort` that a row query keeps, when it keeps a sorted prefix
@@ -377,6 +408,7 @@ fn combines(
     partitions: u32,
     route: Route,
     table_bytes: u64,
+    smallest: Option<u64>,
 ) -> ScanOutput {
     let each = (table_bytes / parts.len() as u64).max(1);
     ScanOutput::Combine(
@@ -388,6 +420,7 @@ fn combines(
                 partitions,
                 route,
                 table_bytes: each,
+                smallest,
             })
             .collect(),
     )

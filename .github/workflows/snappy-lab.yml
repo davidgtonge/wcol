@@ -78,7 +78,8 @@ jobs:
           "$RUNNER_TEMP/lab" extract "$RUNNER_TEMP/hits.parquet" "$RUNNER_TEMP/pages" "$COLUMNS" "$GROUPS"
           rm "$RUNNER_TEMP/hits.parquet"
       - name: Stats
-        run: "$RUNNER_TEMP/lab" stats "$RUNNER_TEMP/pages" "$COLUMNS" | tee lab-out/stats.jsonl
+        run: |
+          "$RUNNER_TEMP/lab" stats "$RUNNER_TEMP/pages" "$COLUMNS" | tee lab-out/stats.jsonl
       # Every decoder must give every page's bytes before any is timed.
       - name: Time (GB/s per core, decoders interleaved)
         run: |

@@ -764,7 +764,9 @@ fn count_kept(groups: &[u32], present: Option<&[u8]>) -> Ints {
 
 /// Whether every row is kept and, if `present` is given, present, as a keyless scan's of a
 /// column without NULLs are: checked sixteen rows at a time without a branch, as [`sole_run`]
-/// checks, so a run that drops rows stops at its first sixteen that do.
+/// checks, so a run that drops rows stops at its first sixteen that do. A run of fewer than
+/// sixteen rows is said not to be, unchecked: its rows cost no more tested as they fold, and a
+/// keyed scan of many groups, whose runs are mostly of a row, would pay for a check every row.
 fn all_kept(groups: &[u32], present: Option<&[u8]>) -> bool {
     fn all<T: Copy>(values: &[T], keep: impl Fn(T) -> bool) -> bool {
         let (chunks, rest) = values.as_chunks::<16>();
@@ -773,7 +775,9 @@ fn all_kept(groups: &[u32], present: Option<&[u8]>) -> bool {
             .all(|chunk| chunk.iter().fold(true, |all, &v| all & keep(v)))
             && rest.iter().all(|&v| keep(v))
     }
-    all(groups, |g| g != NO_GROUP) && present.is_none_or(|present| all(present, |p| p != 0))
+    groups.len() >= 16
+        && all(groups, |g| g != NO_GROUP)
+        && present.is_none_or(|present| all(present, |p| p != 0))
 }
 
 /// The [`Ints`] of a run, `groups` and `present` its rows' and `value(&raw[i])` its row `i`'s:

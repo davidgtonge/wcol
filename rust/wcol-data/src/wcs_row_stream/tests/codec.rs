@@ -193,6 +193,54 @@ fn a_scope_left_is_forgotten_at_both_ends_and_may_return() {
     }
 }
 
+/// A column chunk NULL in every row may come with an empty dictionary, against which the
+/// receiver decodes its ids: it goes once a run of its scope, as a frame of no entries, on a
+/// single stream and on a partition's, beside a scope whose dictionary has entries.
+#[test]
+fn an_empty_dictionary_goes_as_a_frame_of_no_entries() {
+    let batch = |scope: u32, entries: &[&[u8]], nulls: Vec<u8>| {
+        let rows = nulls.len();
+        let mut batch = OwnedWcolBatch::empty();
+        batch.set_scope(scope);
+        batch.push_dict_id_column(0, vec![0; rows], nulls, dict_bytes(scope, 0, entries));
+        batch.set_row_count(rows).unwrap();
+        batch
+    };
+    let sent = [
+        batch(1, &[], vec![0, 0]),
+        batch(1, &[], vec![0]),
+        batch(2, &[b"a"], vec![1, 0]),
+        batch(3, &[], vec![0]),
+    ];
+    let mut egress = RowBatchWcsEgress::new();
+    for batch in &sent {
+        egress.push_batch(batch.clone()).unwrap();
+    }
+    egress.push_end().unwrap();
+    let mut dictionaries = 0;
+    let wire = egress.drain_to_vec().unwrap();
+    crate::wcs_frame::feed(&mut Default::default(), &wire, |frame_type, _| {
+        dictionaries += usize::from(frame_type == FRAME_DICTIONARY);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(dictionaries, 3, "one a scope");
+    for (sent, back) in sent.iter().zip(&round_trip(&sent)) {
+        assert_same_batch(sent, back);
+    }
+
+    let mut egress = RowBatchWcsEgress::new();
+    for batch in &sent {
+        egress.push_batch_partition(batch.clone(), 0).unwrap();
+    }
+    egress.push_end_partition(0).unwrap();
+    let back = decode_partition(&egress.drain_to_vec().unwrap());
+    assert_eq!(back.len(), sent.len());
+    for (sent, back) in sent.iter().zip(&back) {
+        assert_eq!(dict_values(back), dict_values(sent));
+    }
+}
+
 /// Rows go as plain values until they would number as many as the dictionary's
 /// entries; then the dictionary goes once and later rows send ids.
 #[test]

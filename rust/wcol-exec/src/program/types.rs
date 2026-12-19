@@ -47,6 +47,155 @@ pub enum GroupValue {
     KeyPlus { key: u32, delta: i64 },
     /// A constant key the planner left out of the group key: the same integer in every group.
     Constant(i64),
+    /// An expression over the group's keys and final values ([`Apply`]).
+    Apply(Apply),
+}
+
+/// `left op right` of a group, NULL where a side is, but for AND and OR, which follow SQL's
+/// three-valued logic. Integers stay exact, failing past `i128`; a comparison, AND or OR is a
+/// truth, 1 or 0.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Apply {
+    pub op: ValueOp,
+    pub left: Operand,
+    pub right: Operand,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ValueOp {
+    Add,
+    Sub,
+    Mul,
+    /// A float, of integers too, as DuckDB's `/` is: by zero, an infinity or NaN.
+    Div,
+    /// `left` to `right` decimal places, `right` an integer of at least 0, half away from zero:
+    /// a float's as DuckDB's `round` does it; an integer is itself.
+    Round,
+    Compare(wcol_predicate::CmpOp),
+    And,
+    Or,
+}
+
+/// What an [`Apply`] reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Operand {
+    /// The group key's part at this position.
+    Key(u32),
+    /// An index into the aggregates.
+    Aggregate(u32),
+    /// An index into the computed values before the one reading it.
+    Computed(u32),
+    Int(i64),
+    /// An `f64`, by its bits.
+    Float(u64),
+}
+
+/// A number an [`Apply`] reads or gives.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Num {
+    Int(i128),
+    Float(f64),
+}
+
+impl Num {
+    fn float(self) -> f64 {
+        match self {
+            Num::Int(value) => value as f64,
+            Num::Float(value) => value,
+        }
+    }
+}
+
+impl Apply {
+    /// Its value for a group whose keys, aggregates and earlier values `read` gives, `None`
+    /// for NULL. An integer past `i128` overflows.
+    pub fn eval(
+        self,
+        read: impl Fn(Operand) -> Option<Num>,
+    ) -> Result<Option<Num>, wcol_aggregate::agg::AggError> {
+        use Num::{Float, Int};
+        let value = |operand| match operand {
+            Operand::Int(value) => Some(Int(value.into())),
+            Operand::Float(bits) => Some(Float(f64::from_bits(bits))),
+            operand => read(operand),
+        };
+        let (left, right) = (value(self.left), value(self.right));
+        let (a, b) = match (left, right) {
+            (Some(a), Some(b)) => (a, b),
+            // A side that is false decides an AND, and one that is true an OR.
+            _ => {
+                let is = |want: bool| [left, right].contains(&Some(Int(want.into())));
+                return Ok(match self.op {
+                    ValueOp::And => is(false).then_some(Int(0)),
+                    ValueOp::Or => is(true).then_some(Int(1)),
+                    _ => None,
+                });
+            }
+        };
+        let int = |value: Option<i128>| {
+            value
+                .map(Int)
+                .ok_or(wcol_aggregate::agg::AggError::Overflow)
+        };
+        Ok(Some(match (self.op, a, b) {
+            (ValueOp::Add, Int(a), Int(b)) => int(a.checked_add(b))?,
+            (ValueOp::Sub, Int(a), Int(b)) => int(a.checked_sub(b))?,
+            (ValueOp::Mul, Int(a), Int(b)) => int(a.checked_mul(b))?,
+            (ValueOp::Add, a, b) => Float(a.float() + b.float()),
+            (ValueOp::Sub, a, b) => Float(a.float() - b.float()),
+            (ValueOp::Mul, a, b) => Float(a.float() * b.float()),
+            (ValueOp::Div, a, b) => Float(a.float() / b.float()),
+            (ValueOp::Round, Int(a), _) => Int(a),
+            (ValueOp::Round, Float(x), places) => {
+                let scale = 10f64.powf(places.float());
+                let rounded = (x * scale).round() / scale;
+                Float(if rounded.is_finite() { rounded } else { x })
+            }
+            (ValueOp::Compare(op), a, b) => {
+                use wcol_predicate::CmpOp;
+                let order = match (a, b) {
+                    (Int(a), Int(b)) => a.cmp(&b),
+                    // NaN is above every number and equal to itself, as DuckDB orders floats.
+                    (a, b) => (a.float().partial_cmp(&b.float()))
+                        .unwrap_or_else(|| a.float().is_nan().cmp(&b.float().is_nan())),
+                };
+                Int(i128::from(match op {
+                    CmpOp::Eq => order.is_eq(),
+                    CmpOp::NotEq => order.is_ne(),
+                    CmpOp::Lt => order.is_lt(),
+                    CmpOp::LtEq => order.is_le(),
+                    CmpOp::Gt => order.is_gt(),
+                    CmpOp::GtEq => order.is_ge(),
+                }))
+            }
+            (ValueOp::And, a, b) => Int(i128::from(a != Int(0) && b != Int(0))),
+            (ValueOp::Or, a, b) => Int(i128::from(a != Int(0) || b != Int(0))),
+        }))
+    }
+}
+
+/// Whether each of `computed` reads only keys below `keys`, aggregates below `aggregates`, and
+/// values computed before it, and rounds to a literal number of places.
+pub fn check_values(computed: &[GroupValue], keys: usize, aggregates: usize) -> bool {
+    let aggregate = |index: u32| (index as usize) < aggregates;
+    (0..).zip(computed).all(|(at, value)| {
+        let reads = |operand| match operand {
+            Operand::Key(key) => (key as usize) < keys,
+            Operand::Aggregate(index) => aggregate(index),
+            Operand::Computed(index) => index < at,
+            Operand::Int(_) | Operand::Float(_) => true,
+        };
+        match *value {
+            GroupValue::AddMultiple(m) => aggregate(m.base) && aggregate(m.times),
+            GroupValue::KeyPlus { key, .. } => (key as usize) < keys,
+            GroupValue::Constant(_) => true,
+            GroupValue::Apply(Apply { op, left, right }) => {
+                reads(left)
+                    && (op != ValueOp::Round || matches!(right, Operand::Int(0..)))
+                    && reads(right)
+            }
+        }
+    })
 }
 
 /// Each aggregate but `COUNT(*)` names its column, and `COUNT(*)` names none.
@@ -90,3 +239,75 @@ pub const CLAIM_SOURCE: u16 = u16::MAX;
 pub const NO_UNIT: u32 = u32::MAX;
 /// A scan's claim tickets, apart from its read tickets.
 pub const CLAIM_TICKETS: std::ops::Range<u32> = 0x2000_0000..0x4000_0000;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wcol_predicate::CmpOp;
+
+    fn eval(op: ValueOp, left: Option<Num>, right: Option<Num>) -> Option<Num> {
+        let apply = Apply {
+            op,
+            left: Operand::Computed(0),
+            right: Operand::Computed(1),
+        };
+        let read = |operand| [left, right][usize::from(operand == Operand::Computed(1))];
+        apply.eval(read).unwrap()
+    }
+
+    /// As DuckDB computes them: NULL where a side is, but for AND and OR; `/` a float, an
+    /// infinity or NaN by zero; integers exact, an error past `i128`; a float rounded half away
+    /// from zero; NaN equal to itself and above every number, and -0 equal to 0.
+    #[test]
+    fn a_value_computes_as_duckdb_does() {
+        use Num::{Float, Int};
+        let (yes, no, null) = (Some(Int(1)), Some(Int(0)), None);
+        assert_eq!(eval(ValueOp::And, null, no), no);
+        assert_eq!(eval(ValueOp::And, null, yes), null);
+        assert_eq!(eval(ValueOp::Or, yes, null), yes);
+        assert_eq!(eval(ValueOp::Or, no, null), null);
+        assert_eq!(eval(ValueOp::Add, null, yes), null);
+        assert_eq!(
+            eval(ValueOp::Div, Some(Int(7)), Some(Int(2))),
+            Some(Float(3.5))
+        );
+        let by_zero = |n| eval(ValueOp::Div, Some(Int(n)), Some(Int(0)));
+        assert_eq!(by_zero(-1), Some(Float(f64::NEG_INFINITY)));
+        assert!(matches!(by_zero(0), Some(Float(x)) if x.is_nan()));
+        let max = Some(Int(i64::MAX.into()));
+        let twice = Some(Int(2 * i128::from(i64::MAX)));
+        assert_eq!(eval(ValueOp::Add, max, max), twice);
+        assert_eq!(
+            eval(ValueOp::Mul, max, Some(Float(0.5))),
+            Some(Float(i64::MAX as f64 / 2.0))
+        );
+        let past = Apply {
+            op: ValueOp::Mul,
+            left: Operand::Computed(0),
+            right: Operand::Int(2),
+        };
+        let overflow = past.eval(|_| Some(Int(i128::MAX)));
+        assert_eq!(overflow, Err(wcol_aggregate::agg::AggError::Overflow));
+        let round = |x: f64, places| eval(ValueOp::Round, Some(Float(x)), Some(Int(places)));
+        assert_eq!(round(2.5, 0), Some(Float(3.0)));
+        assert_eq!(round(-2.5, 0), Some(Float(-3.0)));
+        assert_eq!(round(1601.941292, 2), Some(Float(1601.94)));
+        assert_eq!(round(f64::MAX, 2), Some(Float(f64::MAX)));
+        assert_eq!(eval(ValueOp::Round, max, Some(Int(2))), max);
+        let compare =
+            |op, a: f64, b: f64| eval(ValueOp::Compare(op), Some(Float(a)), Some(Float(b)));
+        assert_eq!(compare(CmpOp::Eq, f64::NAN, f64::NAN), yes);
+        assert_eq!(compare(CmpOp::Gt, f64::NAN, f64::INFINITY), yes);
+        assert_eq!(compare(CmpOp::Eq, -0.0, 0.0), yes);
+        assert_eq!(compare(CmpOp::Lt, 1.0, 0.5), no);
+        let big = Some(Int(i128::from(u64::MAX) + 1));
+        assert_eq!(
+            eval(
+                ValueOp::Compare(CmpOp::Gt),
+                big,
+                Some(Int(i128::from(u64::MAX)))
+            ),
+            yes
+        );
+    }
+}

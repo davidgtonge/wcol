@@ -92,7 +92,7 @@ fn row_topk(plan: &WcolLogicalPlan, row_id: u32) -> Option<LateQuery> {
         };
         narrow.insert(column);
     }
-    narrow.extend(plan.filter.iter().map(Predicate::column));
+    narrow.extend(plan.filter.iter().flat_map(Predicate::columns));
     let mut seen = BTreeSet::new();
     let projection = project
         .as_deref()

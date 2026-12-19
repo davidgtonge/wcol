@@ -154,7 +154,9 @@ impl ParquetMetadataCatalog {
             ColumnExpr::MinuteOfHour { seconds } => {
                 (min_known(column(seconds).1, Some(60)), Some((0, 59)))
             }
-            ColumnExpr::ByteLength { text } => (column(text).1, None),
+            ColumnExpr::ByteLength { text } | ColumnExpr::CharLength { text } => {
+                (column(text).1, None)
+            }
             ColumnExpr::RegexpReplace { text, .. } => (column(text).1, None),
             ColumnExpr::Case { then, .. } => (column(then).1.map(|n| n.saturating_add(1)), None),
         };

@@ -941,38 +941,40 @@ pub(crate) fn floats(
 
 /// Row `i`'s value of `input` as a sketch hashes it, `None` when NULL: an integer as it is, a
 /// float by its order key. `Mismatch` for an input with no values.
+///
+/// A NULL's value is not read: a dictionary's id for it need not be an entry's, and a chunk
+/// NULL in every row has an empty dictionary.
 pub(crate) fn sketched(input: Input, i: usize) -> Result<Option<i64>, AggError> {
     use Input::*;
-    let (present, value) = match input {
-        Int { values, present } => (present, values.get(i)),
+    Ok(match input {
+        Int { values, present } => (present[i] != 0).then(|| values.get(i)),
         IntDict {
             ids,
             entries,
             present,
-        } => (present, entries.get(ids[i] as usize)),
-        Float { values, present } => (present, float_key(values.get(i)) as i64),
+        } => (present[i] != 0).then(|| entries.get(ids[i] as usize)),
+        Float { values, present } => (present[i] != 0).then(|| float_key(values.get(i)) as i64),
         FloatDict {
             ids,
             entries,
             present,
-        } => (present, float_key(entries.get(ids[i] as usize)) as i64),
+        } => (present[i] != 0).then(|| float_key(entries.get(ids[i] as usize)) as i64),
         Rows | Present(_) | Text { .. } | TextDict { .. } => return Err(AggError::Mismatch),
-    };
-    Ok((present[i] != 0).then_some(value))
+    })
 }
 
-/// Row `i`'s text value of `input`, `None` when NULL. `Mismatch` for an input that is not text.
+/// Row `i`'s text value of `input`, `None` when NULL, not read, as in [`sketched`]. `Mismatch`
+/// for an input that is not text.
 pub(crate) fn text_at<'a>(input: Input<'a>, i: usize) -> Result<Option<&'a [u8]>, AggError> {
-    let (present, value) = match input {
-        Input::Text { values, present } => (present, values.get(i)),
+    Ok(match input {
+        Input::Text { values, present } => (present[i] != 0).then(|| values.get(i)),
         Input::TextDict {
             ids,
             entries,
             present,
-        } => (present, entries.get(ids[i] as usize)),
+        } => (present[i] != 0).then(|| entries.get(ids[i] as usize)),
         _ => return Err(AggError::Mismatch),
-    };
-    Ok((present[i] != 0).then_some(value))
+    })
 }
 
 /// Bytes merging held state `s`, its bytes in `sketches`, into `d`, its bytes in `arena`,
@@ -2254,6 +2256,33 @@ mod tests {
             held(dict)[0],
             [(2, Some(b"xyzw".to_vec())), (2, Some(b"a".to_vec()))]
         );
+    }
+
+    #[test]
+    fn a_null_reads_no_entry_of_an_empty_dictionary() {
+        // The one row is NULL, its id 0, and the dictionary of a chunk NULL in every row empty.
+        let (ids, present) = ([0], [0]);
+        let ints = Input::IntDict {
+            ids: &ids,
+            entries: IntEntries::Int64(&[]),
+            present: &present,
+        };
+        let floats = Input::FloatDict {
+            ids: &ids,
+            entries: FloatEntries::Double(&[]),
+            present: &present,
+        };
+        let text = Input::TextDict {
+            ids: &ids,
+            entries: TextEntries {
+                ends: &[],
+                bytes: &[],
+            },
+            present: &present,
+        };
+        assert_eq!(sketched(ints, 0), Ok(None));
+        assert_eq!(sketched(floats, 0), Ok(None));
+        assert_eq!(text_at(text, 0), Ok(None));
     }
 
     #[test]

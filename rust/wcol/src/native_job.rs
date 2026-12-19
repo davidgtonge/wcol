@@ -133,7 +133,7 @@ pub fn run_job_on<G: RanGraph>(
             row_cap,
             ..
         } => Ok(JobRun {
-            json: rows_json(columns, rows, *row_cap)?,
+            json: rows_json(columns, rows, *row_cap).map_err(|why| why.to_string())?,
             graphs: Vec::new(),
         }),
         JobPlan::Json {
@@ -143,7 +143,8 @@ pub fn run_job_on<G: RanGraph>(
             ..
         } => {
             let graph = run_graph(exec)?;
-            let json = result_json(exec, columns, sink(&graph)?, *row_cap)?;
+            let json = result_json(exec, columns, sink(&graph)?, *row_cap)
+                .map_err(|why| why.to_string())?;
             Ok(JobRun {
                 json,
                 graphs: vec![graph],
@@ -154,7 +155,8 @@ pub fn run_job_on<G: RanGraph>(
             let (exec, columns) =
                 plan_job_late_read(request, sink(&pick)?).map_err(|e| e.to_string())?;
             let read = run_graph(&exec)?;
-            let json = result_json(&exec, &columns, sink(&read)?, *row_cap)?;
+            let json = result_json(&exec, &columns, sink(&read)?, *row_cap)
+                .map_err(|why| why.to_string())?;
             Ok(JobRun {
                 json,
                 graphs: vec![pick, read],

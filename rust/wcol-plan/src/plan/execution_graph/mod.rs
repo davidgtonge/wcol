@@ -250,12 +250,12 @@ pub fn result_json(
     columns: &[ResultColumn],
     root: &[u8],
     row_cap: u32,
-) -> Result<String, String> {
+) -> WcolResult<String> {
     match exec {
         ExecutionPlan::Graph {
             root_output: RootOutputKind::Json,
             ..
-        } => String::from_utf8(root.to_vec()).map_err(|err| err.to_string()),
+        } => Ok(String::from_utf8(root.to_vec()).map_err(|err| err.to_string())?),
         ExecutionPlan::Graph {
             root_output: RootOutputKind::Rows,
             ..

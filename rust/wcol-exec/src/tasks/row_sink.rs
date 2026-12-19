@@ -74,7 +74,7 @@ pub(crate) enum ParquetFile {
 impl ParquetFile {
     /// Push `batch`'s rows, then write held rows out past [`PARQUET_HELD_BYTES`]: one file's
     /// whole row group, as a partitioned sink writes its largest file's.
-    fn push_rows(&mut self, batch: &OwnedWcolBatch) -> Result<(), String> {
+    fn push_rows(&mut self, batch: &OwnedWcolBatch) -> WcolResult<()> {
         match self {
             Self::One(encode) => {
                 encode.push_rows(batch)?;
@@ -87,9 +87,9 @@ impl ParquetFile {
         }
     }
 
-    fn finish(&mut self) -> Result<(), String> {
+    fn finish(&mut self) -> WcolResult<()> {
         match self {
-            Self::One(encode) => encode.finish_file(),
+            Self::One(encode) => Ok(encode.finish_file()?),
             Self::Partitioned(encode) => encode.finish(),
         }
     }
@@ -174,12 +174,15 @@ impl RowSink {
                 if partition_columns.is_empty() {
                     return Self::parquet(sink, *row_group_rows);
                 }
-                let file = ParquetFile::Partitioned(PartitionedParquetEncode::open(
-                    sink,
-                    columns,
-                    partition_columns,
-                    config(*row_group_rows),
-                )?);
+                let file = ParquetFile::Partitioned(
+                    PartitionedParquetEncode::open(
+                        sink,
+                        columns,
+                        partition_columns,
+                        config(*row_group_rows),
+                    )
+                    .map_err(|why| why.to_string())?,
+                );
                 Self::Parquet {
                     file,
                     bytes: Vec::new(),

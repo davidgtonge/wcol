@@ -62,3 +62,29 @@ fn a_row_no_frame_holds_keeps_its_class() {
     assert!(error.as_str().contains("single_row_too_large"), "{error}");
     assert_eq!(error.class(), wcol_data::error::ErrorClass::BadInput);
 }
+
+#[test]
+fn a_partition_column_wcol_cannot_split_on_is_refused() {
+    let column = |name: &str, physical: i32| ParquetSinkColumn {
+        name: name.into(),
+        optional: false,
+        physical,
+        type_length: 0,
+        date: false,
+    };
+    // `p` is a DOUBLE, `v` an INT64.
+    let columns = vec![column("p", 5), column("v", 2)];
+    let file = PartitionedParquetEncode::open(columns, &[0, 1], &[0], config(4)).unwrap();
+    let mut sink = RowSink::Parquet {
+        file: ParquetFile::Partitioned(file),
+        bytes: Vec::new(),
+        sent: 0,
+    };
+    let mut batch = OwnedWcolBatch::empty();
+    batch.push_f64_column(0, vec![1.5], vec![1]);
+    batch.push_i64_column(1, vec![7], vec![1]);
+    batch.set_row_count(1).unwrap();
+    let error = sink.push(batch).unwrap_err();
+    assert!(error.as_str().contains("floating-point"), "{error}");
+    assert_eq!(error.class(), wcol_data::error::ErrorClass::Refused);
+}

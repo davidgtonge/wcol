@@ -386,9 +386,21 @@ impl<'a> Parser<'a> {
                 negated: neg,
             });
         }
+        // BETWEEN / NOT BETWEEN: its AND is its own, so its bounds are expressions.
+        if self.eat(TokKind::KwBetween)? {
+            let low = self.parse_expr_bp(0)?;
+            self.expect(TokKind::KwAnd)?;
+            let high = self.parse_expr_bp(0)?;
+            return Ok(Expr::Between {
+                left: Box::new(left),
+                low: Box::new(low),
+                high: Box::new(high),
+                negated: neg,
+            });
+        }
         if neg {
             return Err(ParseError {
-                msg: "expected LIKE or IN after NOT",
+                msg: "expected LIKE, IN or BETWEEN after NOT",
                 at: self.cur.start,
             });
         }

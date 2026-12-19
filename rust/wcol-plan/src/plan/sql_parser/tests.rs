@@ -596,3 +596,23 @@ fn or_binds_looser_than_and_and_not_tighter() {
         assert!(parse_sql_v0(sql).is_err(), "accepted {sql}");
     }
 }
+
+#[test]
+fn between_takes_expressions_and_its_own_and() {
+    let q = parse_sql_v0("SELECT COUNT(*) FROM t WHERE a NOT BETWEEN 1 + 1 AND b - 2 AND c = 3")
+        .unwrap();
+    let Some(Expr::And(between, _)) = &q.where_ else {
+        panic!("expected AND, got {:?}", q.where_)
+    };
+    let Expr::Between { low, negated, .. } = between.as_ref() else {
+        panic!("expected BETWEEN, got {between:?}")
+    };
+    assert!(*negated && matches!(low.as_ref(), Expr::Binary { .. }));
+    for sql in [
+        "SELECT COUNT(*) FROM t WHERE a BETWEEN 1",
+        "SELECT COUNT(*) FROM t WHERE a BETWEEN 1 OR 2",
+        "SELECT COUNT(*) FROM t WHERE a BETWEEN AND 2",
+    ] {
+        assert!(parse_sql_v0(sql).is_err(), "accepted {sql}");
+    }
+}

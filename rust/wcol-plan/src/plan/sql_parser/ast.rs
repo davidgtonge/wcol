@@ -111,6 +111,14 @@ pub enum Expr<'a> {
         args: Vec<Expr<'a>>,
     },
 
+    /// `left [NOT] BETWEEN low AND high`, which planning lowers to comparisons.
+    Between {
+        left: Box<Expr<'a>>,
+        low: Box<Expr<'a>>,
+        high: Box<Expr<'a>>,
+        negated: bool,
+    },
+
     /// IN (list) and NOT IN (list), e.g. col IN (-1, 6)
     In {
         left: Box<Expr<'a>>,

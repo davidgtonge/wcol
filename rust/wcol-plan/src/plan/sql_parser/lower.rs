@@ -3,10 +3,12 @@
 //! NULLs included, in a form the planner already runs: no rewrite adds work per row.
 
 use super::{AggFn, Expr, Ident, OrderItem, PlanError, Query, SelectItem};
+use wcol_predicate::CmpOp;
 
 /// `query` rewritten:
 /// - a column named with its table is the column alone;
 /// - `COUNT` of a constant that is not NULL is `COUNT(*)`;
+/// - `x BETWEEN a AND b` is `x >= a AND x <= b`, and `NOT BETWEEN` its negation;
 /// - `NOT p` is pushed into `p` ([`negate`]).
 pub(super) fn lower<'a>(query: &Query<'a>) -> Result<Query<'a>, PlanError> {
     let table = query.alias.unwrap_or(query.from);
@@ -88,6 +90,28 @@ fn lower_expr<'a>(expr: &Expr<'a>, table: Ident<'a>) -> Result<Expr<'a>, PlanErr
         },
         Expr::And(left, right) => Expr::And(boxed(left)?, boxed(right)?),
         Expr::Or(left, right) => Expr::Or(boxed(left)?, boxed(right)?),
+        Expr::Between {
+            left,
+            low,
+            high,
+            negated,
+        } => {
+            let bound = |op, bound| -> Result<_, PlanError> {
+                Ok(Expr::Compare {
+                    op,
+                    left: boxed(left)?,
+                    right: boxed(bound)?,
+                })
+            };
+            let between = Expr::And(
+                Box::new(bound(CmpOp::GtEq, low)?),
+                Box::new(bound(CmpOp::LtEq, high)?),
+            );
+            match negated {
+                true => negate(between),
+                false => between,
+            }
+        }
         Expr::Not(negated) => negate(lower(negated)?),
         Expr::Call { name, args } => Expr::Call {
             name: *name,
@@ -213,6 +237,25 @@ mod tests {
             let query = |predicate| format!("SELECT COUNT(*) FROM t WHERE {predicate}");
             let (sql, pushed) = (query(sql), query(pushed));
             assert_eq!(lowered(&sql), lowered(&pushed), "{sql}");
+        }
+    }
+
+    /// BETWEEN is its two bounds, and NOT BETWEEN either bound's opposite.
+    #[test]
+    fn between_is_its_bounds() {
+        for (sql, bounds) in [
+            ("a BETWEEN 1 AND 2", "a >= 1 AND a <= 2"),
+            ("a NOT BETWEEN 1 AND 2", "a < 1 OR a > 2"),
+            ("NOT a BETWEEN -1 AND b + 1", "a < -1 OR a > b + 1"),
+            ("NOT a NOT BETWEEN 'x' AND 'y'", "a >= 'x' AND a <= 'y'"),
+            (
+                "a BETWEEN 1 AND 2 AND b = 3",
+                "(a >= 1 AND a <= 2) AND b = 3",
+            ),
+        ] {
+            let query = |predicate| format!("SELECT COUNT(*) FROM t WHERE {predicate}");
+            let (sql, bounds) = (query(sql), query(bounds));
+            assert_eq!(lowered(&sql), lowered(&bounds), "{sql}");
         }
     }
 

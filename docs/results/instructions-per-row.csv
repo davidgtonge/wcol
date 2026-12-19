@@ -1,0 +1,13 @@
+date,machine,wcol_commit,duckdb,budget_gib,cores,query,engine,executions,instructions,cycles,instructions_per_row,instructions_per_cycle,source
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",a2a62a3,1.3.2,8,4,Q4,wcol,4,276022802077,106292711575,690,2.60,gcp/c4n-a2a-perf/wcol-bench-c4n-standard-48-lssd-143541 (median of 3 rounds)
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",a2a62a3,1.3.2,8,4,Q4,duckdb,3,74620531757,30195914957,249,2.47,gcp/c4n-a2a-perf/wcol-bench-c4n-standard-48-lssd-143541 (median of 3 rounds)
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",a2a62a3,1.3.2,8,4,Q15,wcol,4,240647250091,81051003833,602,2.97,gcp/c4n-a2a-perf/wcol-bench-c4n-standard-48-lssd-143541 (median of 3 rounds)
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",a2a62a3,1.3.2,8,4,Q15,duckdb,3,78693136050,31935270904,262,2.46,gcp/c4n-a2a-perf/wcol-bench-c4n-standard-48-lssd-143541 (median of 3 rounds)
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",a2a62a3,1.3.2,8,4,Q32,wcol,4,1362968044601,400194503953,3408,3.41,gcp/c4n-a2a-perf/wcol-bench-c4n-standard-48-lssd-143541 (median of 3 rounds)
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",a2a62a3,1.3.2,8,4,Q32,duckdb,3,315715773447,166400837654,1052,1.90,gcp/c4n-a2a-perf/wcol-bench-c4n-standard-48-lssd-143541 (median of 3 rounds)
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",a2a62a3,1.3.2,8,24,Q4,wcol,4,286026860459,128529972800,715,2.23,gcp/c4n-a2a-perf/wcol-bench-c4n-standard-48-lssd-143541 (median of 3 rounds)
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",a2a62a3,1.3.2,8,24,Q4,duckdb,3,70523474734,33697035060,235,2.09,gcp/c4n-a2a-perf/wcol-bench-c4n-standard-48-lssd-143541 (median of 3 rounds)
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",a2a62a3,1.3.2,8,24,Q15,wcol,4,250710204683,104287329184,627,2.40,gcp/c4n-a2a-perf/wcol-bench-c4n-standard-48-lssd-143541 (median of 3 rounds)
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",a2a62a3,1.3.2,8,24,Q15,duckdb,3,84598532496,39776608426,282,2.13,gcp/c4n-a2a-perf/wcol-bench-c4n-standard-48-lssd-143541 (median of 3 rounds)
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",a2a62a3,1.3.2,8,24,Q32,wcol,4,1391916147728,495459802959,3480,2.81,gcp/c4n-a2a-perf/wcol-bench-c4n-standard-48-lssd-143541 (median of 3 rounds)
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",a2a62a3,1.3.2,8,24,Q32,duckdb,3,293742948453,198057984976,979,1.48,gcp/c4n-a2a-perf/wcol-bench-c4n-standard-48-lssd-143541 (median of 3 rounds)

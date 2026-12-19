@@ -1,0 +1,397 @@
+date,machine,threads,budget_gib,wcol_commit,duckdb,timing,source,query,wcol_ms,duckdb_ms,wcol_result,duckdb_result,wcol_temp_peak_mib,duckdb_temp_peak_mib
+2026-12-14,"MacBook Air M4 (Mac16,12), 24 GB",4,1,e91c6ba,1.3.2,one run,native-vs-duckdb/results-2026-12-14T15-21-41-637Z.jsonl,Q0,0.008,22,match,ok,0,0
+2026-12-14,"MacBook Air M4 (Mac16,12), 24 GB",4,1,e91c6ba,1.3.2,one run,native-vs-duckdb/results-2026-12-14T15-21-41-637Z.jsonl,Q1,25,39,match,ok,0,0
+2026-12-14,"MacBook Air M4 (Mac16,12), 24 GB",4,1,e91c6ba,1.3.2,one run,native-vs-duckdb/results-2026-12-14T15-21-41-637Z.jsonl,Q2,128,78,match,ok,0,0
+2026-12-14,"MacBook Air M4 (Mac16,12), 24 GB",4,1,e91c6ba,1.3.2,one run,native-vs-duckdb/results-2026-12-14T15-21-41-637Z.jsonl,Q3,78,94,match,ok,0,0
+2026-12-14,"MacBook Air M4 (Mac16,12), 24 GB",4,1,e91c6ba,1.3.2,one run,native-vs-duckdb/results-2026-12-14T15-21-41-637Z.jsonl,Q4,1157,430,match,ok,0,0
+2026-12-14,"MacBook Air M4 (Mac16,12), 24 GB",4,1,e91c6ba,1.3.2,one run,native-vs-duckdb/results-2026-12-14T15-21-41-637Z.jsonl,Q5,831,838,match,ok,0,219
+2026-12-14,"MacBook Air M4 (Mac16,12), 24 GB",4,1,e91c6ba,1.3.2,one run,native-vs-duckdb/results-2026-12-14T15-21-41-637Z.jsonl,Q6,0.008,50,match,ok,0,0
+2026-12-14,"MacBook Air M4 (Mac16,12), 24 GB",4,1,e91c6ba,1.3.2,one run,native-vs-duckdb/results-2026-12-14T15-21-41-637Z.jsonl,Q7,24,40,match,ok,0,0
+2026-12-14,"MacBook Air M4 (Mac16,12), 24 GB",4,1,e91c6ba,1.3.2,one run,native-vs-duckdb/results-2026-12-14T15-21-41-637Z.jsonl,Q8,1659,539,match,ok,0,0
+2026-12-14,"MacBook Air M4 (Mac16,12), 24 GB",4,1,e91c6ba,1.3.2,one run,native-vs-duckdb/results-2026-12-14T15-21-41-637Z.jsonl,Q9,2267,802,match,ok,217,0
+2026-12-14,"MacBook Air M4 (Mac16,12), 24 GB",4,1,e91c6ba,1.3.2,one run,native-vs-duckdb/results-2026-12-14T15-21-41-637Z.jsonl,Q10,206,150,match,ok,0,0
+2026-12-14,"MacBook Air M4 (Mac16,12), 24 GB",4,1,e91c6ba,1.3.2,one run,native-vs-duckdb/results-2026-12-14T15-21-41-637Z.jsonl,Q11,243,177,match,ok,0,0
+2026-12-14,"MacBook Air M4 (Mac16,12), 24 GB",4,1,e91c6ba,1.3.2,one run,native-vs-duckdb/results-2026-12-14T15-21-41-637Z.jsonl,Q12,793,946,match,ok,152,204
+2026-12-14,"MacBook Air M4 (Mac16,12), 24 GB",4,1,e91c6ba,1.3.2,one run,native-vs-duckdb/results-2026-12-14T15-21-41-637Z.jsonl,Q13,1652,1836,match,ok,549,643
+2026-12-14,"MacBook Air M4 (Mac16,12), 24 GB",4,1,e91c6ba,1.3.2,one run,native-vs-duckdb/results-2026-12-14T15-21-41-637Z.jsonl,Q14,1032,852,match,ok,240,210
+2026-12-14,"MacBook Air M4 (Mac16,12), 24 GB",4,1,e91c6ba,1.3.2,one run,native-vs-duckdb/results-2026-12-14T15-21-41-637Z.jsonl,Q15,1063,568,match,ok,0,7
+2026-12-14,"MacBook Air M4 (Mac16,12), 24 GB",4,1,e91c6ba,1.3.2,one run,native-vs-duckdb/results-2026-12-14T15-21-41-637Z.jsonl,Q16,3549,2674,match,ok,1096,1448
+2026-12-14,"MacBook Air M4 (Mac16,12), 24 GB",4,1,e91c6ba,1.3.2,one run,native-vs-duckdb/results-2026-12-14T15-21-41-637Z.jsonl,Q19,56,40,match,ok,0,0
+2026-12-14,"MacBook Air M4 (Mac16,12), 24 GB",4,1,e91c6ba,1.3.2,one run,native-vs-duckdb/results-2026-12-14T15-21-41-637Z.jsonl,Q20,1127,1463,match,ok,0,0
+2026-12-14,"MacBook Air M4 (Mac16,12), 24 GB",4,1,e91c6ba,1.3.2,one run,native-vs-duckdb/results-2026-12-14T15-21-41-637Z.jsonl,Q23,678,542,match,ok,0,0
+2026-12-14,"MacBook Air M4 (Mac16,12), 24 GB",4,1,e91c6ba,1.3.2,one run,native-vs-duckdb/results-2026-12-14T15-21-41-637Z.jsonl,Q24,280,171,match,ok,0,0
+2026-12-14,"MacBook Air M4 (Mac16,12), 24 GB",4,1,e91c6ba,1.3.2,one run,native-vs-duckdb/results-2026-12-14T15-21-41-637Z.jsonl,Q25,288,363,match,ok,0,0
+2026-12-14,"MacBook Air M4 (Mac16,12), 24 GB",4,1,e91c6ba,1.3.2,one run,native-vs-duckdb/results-2026-12-14T15-21-41-637Z.jsonl,Q26,255,141,match,ok,0,0
+2026-12-14,"MacBook Air M4 (Mac16,12), 24 GB",4,1,e91c6ba,1.3.2,one run,native-vs-duckdb/results-2026-12-14T15-21-41-637Z.jsonl,Q29,212,66,match,ok,0,0
+2026-12-14,"MacBook Air M4 (Mac16,12), 24 GB",4,1,e91c6ba,1.3.2,one run,native-vs-duckdb/results-2026-12-14T15-21-41-637Z.jsonl,Q30,1109,673,match,ok,0,0
+2026-12-14,"MacBook Air M4 (Mac16,12), 24 GB",4,1,e91c6ba,1.3.2,one run,native-vs-duckdb/results-2026-12-14T15-21-41-637Z.jsonl,Q31,1114,862,match,ok,0,27
+2026-12-14,"MacBook Air M4 (Mac16,12), 24 GB",4,1,e91c6ba,1.3.2,one run,native-vs-duckdb/results-2026-12-14T15-21-41-637Z.jsonl,Q32,6366,8263,match,ok,2122,4731
+2026-12-14,"MacBook Air M4 (Mac16,12), 24 GB",4,1,e91c6ba,1.3.2,one run,native-vs-duckdb/results-2026-12-14T15-21-41-637Z.jsonl,Q33,11262,7978,match,ok,4598,4792
+2026-12-14,"MacBook Air M4 (Mac16,12), 24 GB",4,1,e91c6ba,1.3.2,one run,native-vs-duckdb/results-2026-12-14T15-21-41-637Z.jsonl,Q36,66,72,match,ok,0,0
+2026-12-14,"MacBook Air M4 (Mac16,12), 24 GB",4,1,e91c6ba,1.3.2,one run,native-vs-duckdb/results-2026-12-14T15-21-41-637Z.jsonl,Q37,41,63,match,ok,0,0
+2026-12-14,"MacBook Air M4 (Mac16,12), 24 GB",4,1,e91c6ba,1.3.2,one run,native-vs-duckdb/results-2026-12-14T15-21-41-637Z.jsonl,Q38,45,39,match,ok,0,0
+2026-12-14,"MacBook Air M4 (Mac16,12), 24 GB",4,1,e91c6ba,1.3.2,one run,native-vs-duckdb/results-2026-12-14T15-21-41-637Z.jsonl,Q40,22,33,match,ok,0,0
+2026-12-14,"MacBook Air M4 (Mac16,12), 24 GB",4,1,e91c6ba,1.3.2,one run,native-vs-duckdb/results-2026-12-14T15-21-41-637Z.jsonl,Q41,20,29,match,ok,0,0
+2026-12-14,"MacBook Air M4 (Mac16,12), 24 GB",4,2,e91c6ba,1.3.2,one run,native-vs-duckdb/results-2026-12-14T15-18-15-569Z.jsonl,Q0,0.007,23,match,ok,0,0
+2026-12-14,"MacBook Air M4 (Mac16,12), 24 GB",4,2,e91c6ba,1.3.2,one run,native-vs-duckdb/results-2026-12-14T15-18-15-569Z.jsonl,Q1,25,40,match,ok,0,0
+2026-12-14,"MacBook Air M4 (Mac16,12), 24 GB",4,2,e91c6ba,1.3.2,one run,native-vs-duckdb/results-2026-12-14T15-18-15-569Z.jsonl,Q2,128,76,match,ok,0,0
+2026-12-14,"MacBook Air M4 (Mac16,12), 24 GB",4,2,e91c6ba,1.3.2,one run,native-vs-duckdb/results-2026-12-14T15-18-15-569Z.jsonl,Q3,80,94,match,ok,0,0
+2026-12-14,"MacBook Air M4 (Mac16,12), 24 GB",4,2,e91c6ba,1.3.2,one run,native-vs-duckdb/results-2026-12-14T15-18-15-569Z.jsonl,Q4,1236,461,match,ok,0,0
+2026-12-14,"MacBook Air M4 (Mac16,12), 24 GB",4,2,e91c6ba,1.3.2,one run,native-vs-duckdb/results-2026-12-14T15-18-15-569Z.jsonl,Q5,867,674,match,ok,0,0
+2026-12-14,"MacBook Air M4 (Mac16,12), 24 GB",4,2,e91c6ba,1.3.2,one run,native-vs-duckdb/results-2026-12-14T15-18-15-569Z.jsonl,Q6,0.008,56,match,ok,0,0
+2026-12-14,"MacBook Air M4 (Mac16,12), 24 GB",4,2,e91c6ba,1.3.2,one run,native-vs-duckdb/results-2026-12-14T15-18-15-569Z.jsonl,Q7,24,39,match,ok,0,0
+2026-12-14,"MacBook Air M4 (Mac16,12), 24 GB",4,2,e91c6ba,1.3.2,one run,native-vs-duckdb/results-2026-12-14T15-18-15-569Z.jsonl,Q8,1715,532,match,ok,0,0
+2026-12-14,"MacBook Air M4 (Mac16,12), 24 GB",4,2,e91c6ba,1.3.2,one run,native-vs-duckdb/results-2026-12-14T15-18-15-569Z.jsonl,Q9,2203,722,match,ok,0,0
+2026-12-14,"MacBook Air M4 (Mac16,12), 24 GB",4,2,e91c6ba,1.3.2,one run,native-vs-duckdb/results-2026-12-14T15-18-15-569Z.jsonl,Q10,194,146,match,ok,0,0
+2026-12-14,"MacBook Air M4 (Mac16,12), 24 GB",4,2,e91c6ba,1.3.2,one run,native-vs-duckdb/results-2026-12-14T15-18-15-569Z.jsonl,Q11,228,175,match,ok,0,0
+2026-12-14,"MacBook Air M4 (Mac16,12), 24 GB",4,2,e91c6ba,1.3.2,one run,native-vs-duckdb/results-2026-12-14T15-18-15-569Z.jsonl,Q12,744,631,match,ok,0,0
+2026-12-14,"MacBook Air M4 (Mac16,12), 24 GB",4,2,e91c6ba,1.3.2,one run,native-vs-duckdb/results-2026-12-14T15-18-15-569Z.jsonl,Q13,1480,952,match,ok,0,0
+2026-12-14,"MacBook Air M4 (Mac16,12), 24 GB",4,2,e91c6ba,1.3.2,one run,native-vs-duckdb/results-2026-12-14T15-18-15-569Z.jsonl,Q14,907,714,match,ok,0,0
+2026-12-14,"MacBook Air M4 (Mac16,12), 24 GB",4,2,e91c6ba,1.3.2,one run,native-vs-duckdb/results-2026-12-14T15-18-15-569Z.jsonl,Q15,1139,529,match,ok,0,0
+2026-12-14,"MacBook Air M4 (Mac16,12), 24 GB",4,2,e91c6ba,1.3.2,one run,native-vs-duckdb/results-2026-12-14T15-18-15-569Z.jsonl,Q16,2034,1436,match,ok,213,260
+2026-12-14,"MacBook Air M4 (Mac16,12), 24 GB",4,2,e91c6ba,1.3.2,one run,native-vs-duckdb/results-2026-12-14T15-18-15-569Z.jsonl,Q19,55,39,match,ok,0,0
+2026-12-14,"MacBook Air M4 (Mac16,12), 24 GB",4,2,e91c6ba,1.3.2,one run,native-vs-duckdb/results-2026-12-14T15-18-15-569Z.jsonl,Q20,1093,1425,match,ok,0,0
+2026-12-14,"MacBook Air M4 (Mac16,12), 24 GB",4,2,e91c6ba,1.3.2,one run,native-vs-duckdb/results-2026-12-14T15-18-15-569Z.jsonl,Q23,624,582,match,ok,0,0
+2026-12-14,"MacBook Air M4 (Mac16,12), 24 GB",4,2,e91c6ba,1.3.2,one run,native-vs-duckdb/results-2026-12-14T15-18-15-569Z.jsonl,Q24,260,169,match,ok,0,0
+2026-12-14,"MacBook Air M4 (Mac16,12), 24 GB",4,2,e91c6ba,1.3.2,one run,native-vs-duckdb/results-2026-12-14T15-18-15-569Z.jsonl,Q25,308,367,match,ok,0,0
+2026-12-14,"MacBook Air M4 (Mac16,12), 24 GB",4,2,e91c6ba,1.3.2,one run,native-vs-duckdb/results-2026-12-14T15-18-15-569Z.jsonl,Q26,238,139,match,ok,0,0
+2026-12-14,"MacBook Air M4 (Mac16,12), 24 GB",4,2,e91c6ba,1.3.2,one run,native-vs-duckdb/results-2026-12-14T15-18-15-569Z.jsonl,Q29,208,67,match,ok,0,0
+2026-12-14,"MacBook Air M4 (Mac16,12), 24 GB",4,2,e91c6ba,1.3.2,one run,native-vs-duckdb/results-2026-12-14T15-18-15-569Z.jsonl,Q30,966,672,match,ok,0,0
+2026-12-14,"MacBook Air M4 (Mac16,12), 24 GB",4,2,e91c6ba,1.3.2,one run,native-vs-duckdb/results-2026-12-14T15-18-15-569Z.jsonl,Q31,1115,757,match,ok,0,0
+2026-12-14,"MacBook Air M4 (Mac16,12), 24 GB",4,2,e91c6ba,1.3.2,one run,native-vs-duckdb/results-2026-12-14T15-18-15-569Z.jsonl,Q32,5346,7347,match,ok,1268,2992
+2026-12-14,"MacBook Air M4 (Mac16,12), 24 GB",4,2,e91c6ba,1.3.2,one run,native-vs-duckdb/results-2026-12-14T15-18-15-569Z.jsonl,Q33,6192,6739,match,ok,2943,3391
+2026-12-14,"MacBook Air M4 (Mac16,12), 24 GB",4,2,e91c6ba,1.3.2,one run,native-vs-duckdb/results-2026-12-14T15-18-15-569Z.jsonl,Q36,75,67,match,ok,0,0
+2026-12-14,"MacBook Air M4 (Mac16,12), 24 GB",4,2,e91c6ba,1.3.2,one run,native-vs-duckdb/results-2026-12-14T15-18-15-569Z.jsonl,Q37,41,62,match,ok,0,0
+2026-12-14,"MacBook Air M4 (Mac16,12), 24 GB",4,2,e91c6ba,1.3.2,one run,native-vs-duckdb/results-2026-12-14T15-18-15-569Z.jsonl,Q38,45,41,match,ok,0,0
+2026-12-14,"MacBook Air M4 (Mac16,12), 24 GB",4,2,e91c6ba,1.3.2,one run,native-vs-duckdb/results-2026-12-14T15-18-15-569Z.jsonl,Q40,21,34,match,ok,0,0
+2026-12-14,"MacBook Air M4 (Mac16,12), 24 GB",4,2,e91c6ba,1.3.2,one run,native-vs-duckdb/results-2026-12-14T15-18-15-569Z.jsonl,Q41,19,30,match,ok,0,0
+2026-12-14,"MacBook Air M4 (Mac16,12), 24 GB",4,4,e91c6ba,1.3.2,one run,native-vs-duckdb/results-2026-12-14T15-16-15-894Z.jsonl,Q0,0.010,22,match,ok,0,0
+2026-12-14,"MacBook Air M4 (Mac16,12), 24 GB",4,4,e91c6ba,1.3.2,one run,native-vs-duckdb/results-2026-12-14T15-16-15-894Z.jsonl,Q1,25,40,match,ok,0,0
+2026-12-14,"MacBook Air M4 (Mac16,12), 24 GB",4,4,e91c6ba,1.3.2,one run,native-vs-duckdb/results-2026-12-14T15-16-15-894Z.jsonl,Q2,126,76,match,ok,0,0
+2026-12-14,"MacBook Air M4 (Mac16,12), 24 GB",4,4,e91c6ba,1.3.2,one run,native-vs-duckdb/results-2026-12-14T15-16-15-894Z.jsonl,Q3,77,96,match,ok,0,0
+2026-12-14,"MacBook Air M4 (Mac16,12), 24 GB",4,4,e91c6ba,1.3.2,one run,native-vs-duckdb/results-2026-12-14T15-16-15-894Z.jsonl,Q4,1177,443,match,ok,0,0
+2026-12-14,"MacBook Air M4 (Mac16,12), 24 GB",4,4,e91c6ba,1.3.2,one run,native-vs-duckdb/results-2026-12-14T15-16-15-894Z.jsonl,Q5,803,644,match,ok,0,0
+2026-12-14,"MacBook Air M4 (Mac16,12), 24 GB",4,4,e91c6ba,1.3.2,one run,native-vs-duckdb/results-2026-12-14T15-16-15-894Z.jsonl,Q6,0.010,58,match,ok,0,0
+2026-12-14,"MacBook Air M4 (Mac16,12), 24 GB",4,4,e91c6ba,1.3.2,one run,native-vs-duckdb/results-2026-12-14T15-16-15-894Z.jsonl,Q7,24,41,match,ok,0,0
+2026-12-14,"MacBook Air M4 (Mac16,12), 24 GB",4,4,e91c6ba,1.3.2,one run,native-vs-duckdb/results-2026-12-14T15-16-15-894Z.jsonl,Q8,1505,559,match,ok,0,0
+2026-12-14,"MacBook Air M4 (Mac16,12), 24 GB",4,4,e91c6ba,1.3.2,one run,native-vs-duckdb/results-2026-12-14T15-16-15-894Z.jsonl,Q9,2163,786,match,ok,0,0
+2026-12-14,"MacBook Air M4 (Mac16,12), 24 GB",4,4,e91c6ba,1.3.2,one run,native-vs-duckdb/results-2026-12-14T15-16-15-894Z.jsonl,Q10,201,151,match,ok,0,0
+2026-12-14,"MacBook Air M4 (Mac16,12), 24 GB",4,4,e91c6ba,1.3.2,one run,native-vs-duckdb/results-2026-12-14T15-16-15-894Z.jsonl,Q11,236,181,match,ok,0,0
+2026-12-14,"MacBook Air M4 (Mac16,12), 24 GB",4,4,e91c6ba,1.3.2,one run,native-vs-duckdb/results-2026-12-14T15-16-15-894Z.jsonl,Q12,715,680,match,ok,0,0
+2026-12-14,"MacBook Air M4 (Mac16,12), 24 GB",4,4,e91c6ba,1.3.2,one run,native-vs-duckdb/results-2026-12-14T15-16-15-894Z.jsonl,Q13,1631,1041,match,ok,0,0
+2026-12-14,"MacBook Air M4 (Mac16,12), 24 GB",4,4,e91c6ba,1.3.2,one run,native-vs-duckdb/results-2026-12-14T15-16-15-894Z.jsonl,Q14,839,743,match,ok,0,0
+2026-12-14,"MacBook Air M4 (Mac16,12), 24 GB",4,4,e91c6ba,1.3.2,one run,native-vs-duckdb/results-2026-12-14T15-16-15-894Z.jsonl,Q15,1093,548,match,ok,0,0
+2026-12-14,"MacBook Air M4 (Mac16,12), 24 GB",4,4,e91c6ba,1.3.2,one run,native-vs-duckdb/results-2026-12-14T15-16-15-894Z.jsonl,Q16,2048,1381,match,ok,0,0
+2026-12-14,"MacBook Air M4 (Mac16,12), 24 GB",4,4,e91c6ba,1.3.2,one run,native-vs-duckdb/results-2026-12-14T15-16-15-894Z.jsonl,Q19,61,43,match,ok,0,0
+2026-12-14,"MacBook Air M4 (Mac16,12), 24 GB",4,4,e91c6ba,1.3.2,one run,native-vs-duckdb/results-2026-12-14T15-16-15-894Z.jsonl,Q20,1153,1589,match,ok,0,0
+2026-12-14,"MacBook Air M4 (Mac16,12), 24 GB",4,4,e91c6ba,1.3.2,one run,native-vs-duckdb/results-2026-12-14T15-16-15-894Z.jsonl,Q23,719,529,match,ok,0,0
+2026-12-14,"MacBook Air M4 (Mac16,12), 24 GB",4,4,e91c6ba,1.3.2,one run,native-vs-duckdb/results-2026-12-14T15-16-15-894Z.jsonl,Q24,244,177,match,ok,0,0
+2026-12-14,"MacBook Air M4 (Mac16,12), 24 GB",4,4,e91c6ba,1.3.2,one run,native-vs-duckdb/results-2026-12-14T15-16-15-894Z.jsonl,Q25,290,369,match,ok,0,0
+2026-12-14,"MacBook Air M4 (Mac16,12), 24 GB",4,4,e91c6ba,1.3.2,one run,native-vs-duckdb/results-2026-12-14T15-16-15-894Z.jsonl,Q26,250,141,match,ok,0,0
+2026-12-14,"MacBook Air M4 (Mac16,12), 24 GB",4,4,e91c6ba,1.3.2,one run,native-vs-duckdb/results-2026-12-14T15-16-15-894Z.jsonl,Q29,213,68,match,ok,0,0
+2026-12-14,"MacBook Air M4 (Mac16,12), 24 GB",4,4,e91c6ba,1.3.2,one run,native-vs-duckdb/results-2026-12-14T15-16-15-894Z.jsonl,Q30,1072,689,match,ok,0,0
+2026-12-14,"MacBook Air M4 (Mac16,12), 24 GB",4,4,e91c6ba,1.3.2,one run,native-vs-duckdb/results-2026-12-14T15-16-15-894Z.jsonl,Q31,1213,805,match,ok,0,0
+2026-12-14,"MacBook Air M4 (Mac16,12), 24 GB",4,4,e91c6ba,1.3.2,one run,native-vs-duckdb/results-2026-12-14T15-16-15-894Z.jsonl,Q32,4492,5723,match,ok,0,1420
+2026-12-14,"MacBook Air M4 (Mac16,12), 24 GB",4,4,e91c6ba,1.3.2,one run,native-vs-duckdb/results-2026-12-14T15-16-15-894Z.jsonl,Q33,4757,4617,match,ok,1279,1317
+2026-12-14,"MacBook Air M4 (Mac16,12), 24 GB",4,4,e91c6ba,1.3.2,one run,native-vs-duckdb/results-2026-12-14T15-16-15-894Z.jsonl,Q36,75,68,match,ok,0,0
+2026-12-14,"MacBook Air M4 (Mac16,12), 24 GB",4,4,e91c6ba,1.3.2,one run,native-vs-duckdb/results-2026-12-14T15-16-15-894Z.jsonl,Q37,37,62,match,ok,0,0
+2026-12-14,"MacBook Air M4 (Mac16,12), 24 GB",4,4,e91c6ba,1.3.2,one run,native-vs-duckdb/results-2026-12-14T15-16-15-894Z.jsonl,Q38,39,39,match,ok,0,0
+2026-12-14,"MacBook Air M4 (Mac16,12), 24 GB",4,4,e91c6ba,1.3.2,one run,native-vs-duckdb/results-2026-12-14T15-16-15-894Z.jsonl,Q40,21,33,match,ok,0,0
+2026-12-14,"MacBook Air M4 (Mac16,12), 24 GB",4,4,e91c6ba,1.3.2,one run,native-vs-duckdb/results-2026-12-14T15-16-15-894Z.jsonl,Q41,20,30,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",2,8,a2a62a3,1.3.2,"median of 2 rounds, each the fastest of 3 runs",gcp/c4n-a2a-scale/wcol-bench-c4n-standard-48-lssd-143423,Q0,0.001,28,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",2,8,a2a62a3,1.3.2,"median of 2 rounds, each the fastest of 3 runs",gcp/c4n-a2a-scale/wcol-bench-c4n-standard-48-lssd-143423,Q1,72,90,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",2,8,a2a62a3,1.3.2,"median of 2 rounds, each the fastest of 3 runs",gcp/c4n-a2a-scale/wcol-bench-c4n-standard-48-lssd-143423,Q2,365,204,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",2,8,a2a62a3,1.3.2,"median of 2 rounds, each the fastest of 3 runs",gcp/c4n-a2a-scale/wcol-bench-c4n-standard-48-lssd-143423,Q3,272,193,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",2,8,a2a62a3,1.3.2,"median of 2 rounds, each the fastest of 3 runs",gcp/c4n-a2a-scale/wcol-bench-c4n-standard-48-lssd-143423,Q4,3285,1782,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",2,8,a2a62a3,1.3.2,"median of 2 rounds, each the fastest of 3 runs",gcp/c4n-a2a-scale/wcol-bench-c4n-standard-48-lssd-143423,Q5,2378,1998,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",2,8,a2a62a3,1.3.2,"median of 2 rounds, each the fastest of 3 runs",gcp/c4n-a2a-scale/wcol-bench-c4n-standard-48-lssd-143423,Q6,0.001,131,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",2,8,a2a62a3,1.3.2,"median of 2 rounds, each the fastest of 3 runs",gcp/c4n-a2a-scale/wcol-bench-c4n-standard-48-lssd-143423,Q7,58,94,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",2,8,a2a62a3,1.3.2,"median of 2 rounds, each the fastest of 3 runs",gcp/c4n-a2a-scale/wcol-bench-c4n-standard-48-lssd-143423,Q8,3765,2082,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",2,8,a2a62a3,1.3.2,"median of 2 rounds, each the fastest of 3 runs",gcp/c4n-a2a-scale/wcol-bench-c4n-standard-48-lssd-143423,Q9,5184,2514,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",2,8,a2a62a3,1.3.2,"median of 2 rounds, each the fastest of 3 runs",gcp/c4n-a2a-scale/wcol-bench-c4n-standard-48-lssd-143423,Q10,541,388,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",2,8,a2a62a3,1.3.2,"median of 2 rounds, each the fastest of 3 runs",gcp/c4n-a2a-scale/wcol-bench-c4n-standard-48-lssd-143423,Q11,650,475,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",2,8,a2a62a3,1.3.2,"median of 2 rounds, each the fastest of 3 runs",gcp/c4n-a2a-scale/wcol-bench-c4n-standard-48-lssd-143423,Q12,1893,1951,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",2,8,a2a62a3,1.3.2,"median of 2 rounds, each the fastest of 3 runs",gcp/c4n-a2a-scale/wcol-bench-c4n-standard-48-lssd-143423,Q13,4257,3204,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",2,8,a2a62a3,1.3.2,"median of 2 rounds, each the fastest of 3 runs",gcp/c4n-a2a-scale/wcol-bench-c4n-standard-48-lssd-143423,Q14,2191,2224,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",2,8,a2a62a3,1.3.2,"median of 2 rounds, each the fastest of 3 runs",gcp/c4n-a2a-scale/wcol-bench-c4n-standard-48-lssd-143423,Q15,2507,1950,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",2,8,a2a62a3,1.3.2,"median of 2 rounds, each the fastest of 3 runs",gcp/c4n-a2a-scale/wcol-bench-c4n-standard-48-lssd-143423,Q16,5813,4508,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",2,8,a2a62a3,1.3.2,"median of 2 rounds, each the fastest of 3 runs",gcp/c4n-a2a-scale/wcol-bench-c4n-standard-48-lssd-143423,Q19,190,60,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",2,8,a2a62a3,1.3.2,"median of 2 rounds, each the fastest of 3 runs",gcp/c4n-a2a-scale/wcol-bench-c4n-standard-48-lssd-143423,Q20,2856,4756,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",2,8,a2a62a3,1.3.2,"median of 2 rounds, each the fastest of 3 runs",gcp/c4n-a2a-scale/wcol-bench-c4n-standard-48-lssd-143423,Q23,1746,1546,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",2,8,a2a62a3,1.3.2,"median of 2 rounds, each the fastest of 3 runs",gcp/c4n-a2a-scale/wcol-bench-c4n-standard-48-lssd-143423,Q24,749,430,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",2,8,a2a62a3,1.3.2,"median of 2 rounds, each the fastest of 3 runs",gcp/c4n-a2a-scale/wcol-bench-c4n-standard-48-lssd-143423,Q25,758,1164,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",2,8,a2a62a3,1.3.2,"median of 2 rounds, each the fastest of 3 runs",gcp/c4n-a2a-scale/wcol-bench-c4n-standard-48-lssd-143423,Q26,761,386,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",2,8,a2a62a3,1.3.2,"median of 2 rounds, each the fastest of 3 runs",gcp/c4n-a2a-scale/wcol-bench-c4n-standard-48-lssd-143423,Q29,552,167,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",2,8,a2a62a3,1.3.2,"median of 2 rounds, each the fastest of 3 runs",gcp/c4n-a2a-scale/wcol-bench-c4n-standard-48-lssd-143423,Q30,2755,2189,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",2,8,a2a62a3,1.3.2,"median of 2 rounds, each the fastest of 3 runs",gcp/c4n-a2a-scale/wcol-bench-c4n-standard-48-lssd-143423,Q31,3244,2798,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",2,8,a2a62a3,1.3.2,"median of 2 rounds, each the fastest of 3 runs",gcp/c4n-a2a-scale/wcol-bench-c4n-standard-48-lssd-143423,Q32,12515,11516,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",2,8,a2a62a3,1.3.2,"median of 2 rounds, each the fastest of 3 runs",gcp/c4n-a2a-scale/wcol-bench-c4n-standard-48-lssd-143423,Q33,10313,8553,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",2,8,a2a62a3,1.3.2,"median of 2 rounds, each the fastest of 3 runs",gcp/c4n-a2a-scale/wcol-bench-c4n-standard-48-lssd-143423,Q36,127,114,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",2,8,a2a62a3,1.3.2,"median of 2 rounds, each the fastest of 3 runs",gcp/c4n-a2a-scale/wcol-bench-c4n-standard-48-lssd-143423,Q37,76,96,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",2,8,a2a62a3,1.3.2,"median of 2 rounds, each the fastest of 3 runs",gcp/c4n-a2a-scale/wcol-bench-c4n-standard-48-lssd-143423,Q38,76,72,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",2,8,a2a62a3,1.3.2,"median of 2 rounds, each the fastest of 3 runs",gcp/c4n-a2a-scale/wcol-bench-c4n-standard-48-lssd-143423,Q40,41,41,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",2,8,a2a62a3,1.3.2,"median of 2 rounds, each the fastest of 3 runs",gcp/c4n-a2a-scale/wcol-bench-c4n-standard-48-lssd-143423,Q41,36,40,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",4,8,a2a62a3,1.3.2,"median of 2 rounds, each the fastest of 3 runs",gcp/c4n-a2a-scale/wcol-bench-c4n-standard-48-lssd-143423,Q0,0.001,28,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",4,8,a2a62a3,1.3.2,"median of 2 rounds, each the fastest of 3 runs",gcp/c4n-a2a-scale/wcol-bench-c4n-standard-48-lssd-143423,Q1,38,60,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",4,8,a2a62a3,1.3.2,"median of 2 rounds, each the fastest of 3 runs",gcp/c4n-a2a-scale/wcol-bench-c4n-standard-48-lssd-143423,Q2,187,118,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",4,8,a2a62a3,1.3.2,"median of 2 rounds, each the fastest of 3 runs",gcp/c4n-a2a-scale/wcol-bench-c4n-standard-48-lssd-143423,Q3,147,112,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",4,8,a2a62a3,1.3.2,"median of 2 rounds, each the fastest of 3 runs",gcp/c4n-a2a-scale/wcol-bench-c4n-standard-48-lssd-143423,Q4,1686,642,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",4,8,a2a62a3,1.3.2,"median of 2 rounds, each the fastest of 3 runs",gcp/c4n-a2a-scale/wcol-bench-c4n-standard-48-lssd-143423,Q5,1208,1018,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",4,8,a2a62a3,1.3.2,"median of 2 rounds, each the fastest of 3 runs",gcp/c4n-a2a-scale/wcol-bench-c4n-standard-48-lssd-143423,Q6,0.001,80,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",4,8,a2a62a3,1.3.2,"median of 2 rounds, each the fastest of 3 runs",gcp/c4n-a2a-scale/wcol-bench-c4n-standard-48-lssd-143423,Q7,30,62,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",4,8,a2a62a3,1.3.2,"median of 2 rounds, each the fastest of 3 runs",gcp/c4n-a2a-scale/wcol-bench-c4n-standard-48-lssd-143423,Q8,1942,811,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",4,8,a2a62a3,1.3.2,"median of 2 rounds, each the fastest of 3 runs",gcp/c4n-a2a-scale/wcol-bench-c4n-standard-48-lssd-143423,Q9,2646,1023,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",4,8,a2a62a3,1.3.2,"median of 2 rounds, each the fastest of 3 runs",gcp/c4n-a2a-scale/wcol-bench-c4n-standard-48-lssd-143423,Q10,291,232,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",4,8,a2a62a3,1.3.2,"median of 2 rounds, each the fastest of 3 runs",gcp/c4n-a2a-scale/wcol-bench-c4n-standard-48-lssd-143423,Q11,343,277,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",4,8,a2a62a3,1.3.2,"median of 2 rounds, each the fastest of 3 runs",gcp/c4n-a2a-scale/wcol-bench-c4n-standard-48-lssd-143423,Q12,995,1008,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",4,8,a2a62a3,1.3.2,"median of 2 rounds, each the fastest of 3 runs",gcp/c4n-a2a-scale/wcol-bench-c4n-standard-48-lssd-143423,Q13,2170,1551,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",4,8,a2a62a3,1.3.2,"median of 2 rounds, each the fastest of 3 runs",gcp/c4n-a2a-scale/wcol-bench-c4n-standard-48-lssd-143423,Q14,1151,1098,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",4,8,a2a62a3,1.3.2,"median of 2 rounds, each the fastest of 3 runs",gcp/c4n-a2a-scale/wcol-bench-c4n-standard-48-lssd-143423,Q15,1288,678,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",4,8,a2a62a3,1.3.2,"median of 2 rounds, each the fastest of 3 runs",gcp/c4n-a2a-scale/wcol-bench-c4n-standard-48-lssd-143423,Q16,2988,1862,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",4,8,a2a62a3,1.3.2,"median of 2 rounds, each the fastest of 3 runs",gcp/c4n-a2a-scale/wcol-bench-c4n-standard-48-lssd-143423,Q19,107,45,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",4,8,a2a62a3,1.3.2,"median of 2 rounds, each the fastest of 3 runs",gcp/c4n-a2a-scale/wcol-bench-c4n-standard-48-lssd-143423,Q20,1450,2399,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",4,8,a2a62a3,1.3.2,"median of 2 rounds, each the fastest of 3 runs",gcp/c4n-a2a-scale/wcol-bench-c4n-standard-48-lssd-143423,Q23,1002,876,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",4,8,a2a62a3,1.3.2,"median of 2 rounds, each the fastest of 3 runs",gcp/c4n-a2a-scale/wcol-bench-c4n-standard-48-lssd-143423,Q24,406,262,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",4,8,a2a62a3,1.3.2,"median of 2 rounds, each the fastest of 3 runs",gcp/c4n-a2a-scale/wcol-bench-c4n-standard-48-lssd-143423,Q25,395,602,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",4,8,a2a62a3,1.3.2,"median of 2 rounds, each the fastest of 3 runs",gcp/c4n-a2a-scale/wcol-bench-c4n-standard-48-lssd-143423,Q26,408,220,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",4,8,a2a62a3,1.3.2,"median of 2 rounds, each the fastest of 3 runs",gcp/c4n-a2a-scale/wcol-bench-c4n-standard-48-lssd-143423,Q29,281,100,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",4,8,a2a62a3,1.3.2,"median of 2 rounds, each the fastest of 3 runs",gcp/c4n-a2a-scale/wcol-bench-c4n-standard-48-lssd-143423,Q30,1414,1096,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",4,8,a2a62a3,1.3.2,"median of 2 rounds, each the fastest of 3 runs",gcp/c4n-a2a-scale/wcol-bench-c4n-standard-48-lssd-143423,Q31,1652,1188,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",4,8,a2a62a3,1.3.2,"median of 2 rounds, each the fastest of 3 runs",gcp/c4n-a2a-scale/wcol-bench-c4n-standard-48-lssd-143423,Q32,6356,3500,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",4,8,a2a62a3,1.3.2,"median of 2 rounds, each the fastest of 3 runs",gcp/c4n-a2a-scale/wcol-bench-c4n-standard-48-lssd-143423,Q33,5281,4332,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",4,8,a2a62a3,1.3.2,"median of 2 rounds, each the fastest of 3 runs",gcp/c4n-a2a-scale/wcol-bench-c4n-standard-48-lssd-143423,Q36,101,114,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",4,8,a2a62a3,1.3.2,"median of 2 rounds, each the fastest of 3 runs",gcp/c4n-a2a-scale/wcol-bench-c4n-standard-48-lssd-143423,Q37,76,102,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",4,8,a2a62a3,1.3.2,"median of 2 rounds, each the fastest of 3 runs",gcp/c4n-a2a-scale/wcol-bench-c4n-standard-48-lssd-143423,Q38,69,74,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",4,8,a2a62a3,1.3.2,"median of 2 rounds, each the fastest of 3 runs",gcp/c4n-a2a-scale/wcol-bench-c4n-standard-48-lssd-143423,Q40,43,42,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",4,8,a2a62a3,1.3.2,"median of 2 rounds, each the fastest of 3 runs",gcp/c4n-a2a-scale/wcol-bench-c4n-standard-48-lssd-143423,Q41,36,41,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",8,8,a2a62a3,1.3.2,"median of 2 rounds, each the fastest of 3 runs",gcp/c4n-a2a-scale/wcol-bench-c4n-standard-48-lssd-143423,Q0,0.001,28,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",8,8,a2a62a3,1.3.2,"median of 2 rounds, each the fastest of 3 runs",gcp/c4n-a2a-scale/wcol-bench-c4n-standard-48-lssd-143423,Q1,20,44,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",8,8,a2a62a3,1.3.2,"median of 2 rounds, each the fastest of 3 runs",gcp/c4n-a2a-scale/wcol-bench-c4n-standard-48-lssd-143423,Q2,98,74,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",8,8,a2a62a3,1.3.2,"median of 2 rounds, each the fastest of 3 runs",gcp/c4n-a2a-scale/wcol-bench-c4n-standard-48-lssd-143423,Q3,88,74,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",8,8,a2a62a3,1.3.2,"median of 2 rounds, each the fastest of 3 runs",gcp/c4n-a2a-scale/wcol-bench-c4n-standard-48-lssd-143423,Q4,923,362,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",8,8,a2a62a3,1.3.2,"median of 2 rounds, each the fastest of 3 runs",gcp/c4n-a2a-scale/wcol-bench-c4n-standard-48-lssd-143423,Q5,644,543,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",8,8,a2a62a3,1.3.2,"median of 2 rounds, each the fastest of 3 runs",gcp/c4n-a2a-scale/wcol-bench-c4n-standard-48-lssd-143423,Q6,0.001,56,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",8,8,a2a62a3,1.3.2,"median of 2 rounds, each the fastest of 3 runs",gcp/c4n-a2a-scale/wcol-bench-c4n-standard-48-lssd-143423,Q7,17,46,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",8,8,a2a62a3,1.3.2,"median of 2 rounds, each the fastest of 3 runs",gcp/c4n-a2a-scale/wcol-bench-c4n-standard-48-lssd-143423,Q8,1009,452,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",8,8,a2a62a3,1.3.2,"median of 2 rounds, each the fastest of 3 runs",gcp/c4n-a2a-scale/wcol-bench-c4n-standard-48-lssd-143423,Q9,1370,562,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",8,8,a2a62a3,1.3.2,"median of 2 rounds, each the fastest of 3 runs",gcp/c4n-a2a-scale/wcol-bench-c4n-standard-48-lssd-143423,Q10,163,140,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",8,8,a2a62a3,1.3.2,"median of 2 rounds, each the fastest of 3 runs",gcp/c4n-a2a-scale/wcol-bench-c4n-standard-48-lssd-143423,Q11,187,162,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",8,8,a2a62a3,1.3.2,"median of 2 rounds, each the fastest of 3 runs",gcp/c4n-a2a-scale/wcol-bench-c4n-standard-48-lssd-143423,Q12,542,541,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",8,8,a2a62a3,1.3.2,"median of 2 rounds, each the fastest of 3 runs",gcp/c4n-a2a-scale/wcol-bench-c4n-standard-48-lssd-143423,Q13,1133,826,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",8,8,a2a62a3,1.3.2,"median of 2 rounds, each the fastest of 3 runs",gcp/c4n-a2a-scale/wcol-bench-c4n-standard-48-lssd-143423,Q14,617,590,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",8,8,a2a62a3,1.3.2,"median of 2 rounds, each the fastest of 3 runs",gcp/c4n-a2a-scale/wcol-bench-c4n-standard-48-lssd-143423,Q15,734,373,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",8,8,a2a62a3,1.3.2,"median of 2 rounds, each the fastest of 3 runs",gcp/c4n-a2a-scale/wcol-bench-c4n-standard-48-lssd-143423,Q16,1573,986,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",8,8,a2a62a3,1.3.2,"median of 2 rounds, each the fastest of 3 runs",gcp/c4n-a2a-scale/wcol-bench-c4n-standard-48-lssd-143423,Q19,67,39,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",8,8,a2a62a3,1.3.2,"median of 2 rounds, each the fastest of 3 runs",gcp/c4n-a2a-scale/wcol-bench-c4n-standard-48-lssd-143423,Q20,749,1234,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",8,8,a2a62a3,1.3.2,"median of 2 rounds, each the fastest of 3 runs",gcp/c4n-a2a-scale/wcol-bench-c4n-standard-48-lssd-143423,Q23,680,520,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",8,8,a2a62a3,1.3.2,"median of 2 rounds, each the fastest of 3 runs",gcp/c4n-a2a-scale/wcol-bench-c4n-standard-48-lssd-143423,Q24,241,167,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",8,8,a2a62a3,1.3.2,"median of 2 rounds, each the fastest of 3 runs",gcp/c4n-a2a-scale/wcol-bench-c4n-standard-48-lssd-143423,Q25,224,322,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",8,8,a2a62a3,1.3.2,"median of 2 rounds, each the fastest of 3 runs",gcp/c4n-a2a-scale/wcol-bench-c4n-standard-48-lssd-143423,Q26,241,132,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",8,8,a2a62a3,1.3.2,"median of 2 rounds, each the fastest of 3 runs",gcp/c4n-a2a-scale/wcol-bench-c4n-standard-48-lssd-143423,Q29,147,67,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",8,8,a2a62a3,1.3.2,"median of 2 rounds, each the fastest of 3 runs",gcp/c4n-a2a-scale/wcol-bench-c4n-standard-48-lssd-143423,Q30,743,584,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",8,8,a2a62a3,1.3.2,"median of 2 rounds, each the fastest of 3 runs",gcp/c4n-a2a-scale/wcol-bench-c4n-standard-48-lssd-143423,Q31,938,650,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",8,8,a2a62a3,1.3.2,"median of 2 rounds, each the fastest of 3 runs",gcp/c4n-a2a-scale/wcol-bench-c4n-standard-48-lssd-143423,Q32,3253,1786,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",8,8,a2a62a3,1.3.2,"median of 2 rounds, each the fastest of 3 runs",gcp/c4n-a2a-scale/wcol-bench-c4n-standard-48-lssd-143423,Q33,2802,2180,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",8,8,a2a62a3,1.3.2,"median of 2 rounds, each the fastest of 3 runs",gcp/c4n-a2a-scale/wcol-bench-c4n-standard-48-lssd-143423,Q36,108,112,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",8,8,a2a62a3,1.3.2,"median of 2 rounds, each the fastest of 3 runs",gcp/c4n-a2a-scale/wcol-bench-c4n-standard-48-lssd-143423,Q37,78,104,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",8,8,a2a62a3,1.3.2,"median of 2 rounds, each the fastest of 3 runs",gcp/c4n-a2a-scale/wcol-bench-c4n-standard-48-lssd-143423,Q38,67,77,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",8,8,a2a62a3,1.3.2,"median of 2 rounds, each the fastest of 3 runs",gcp/c4n-a2a-scale/wcol-bench-c4n-standard-48-lssd-143423,Q40,47,42,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",8,8,a2a62a3,1.3.2,"median of 2 rounds, each the fastest of 3 runs",gcp/c4n-a2a-scale/wcol-bench-c4n-standard-48-lssd-143423,Q41,36,41,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,8,a2a62a3,1.3.2,"median of 2 rounds, each the fastest of 3 runs",gcp/c4n-a2a-scale/wcol-bench-c4n-standard-48-lssd-143423,Q0,0.001,28,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,8,a2a62a3,1.3.2,"median of 2 rounds, each the fastest of 3 runs",gcp/c4n-a2a-scale/wcol-bench-c4n-standard-48-lssd-143423,Q1,14,38,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,8,a2a62a3,1.3.2,"median of 2 rounds, each the fastest of 3 runs",gcp/c4n-a2a-scale/wcol-bench-c4n-standard-48-lssd-143423,Q2,59,56,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,8,a2a62a3,1.3.2,"median of 2 rounds, each the fastest of 3 runs",gcp/c4n-a2a-scale/wcol-bench-c4n-standard-48-lssd-143423,Q3,78,55,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,8,a2a62a3,1.3.2,"median of 2 rounds, each the fastest of 3 runs",gcp/c4n-a2a-scale/wcol-bench-c4n-standard-48-lssd-143423,Q4,552,222,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,8,a2a62a3,1.3.2,"median of 2 rounds, each the fastest of 3 runs",gcp/c4n-a2a-scale/wcol-bench-c4n-standard-48-lssd-143423,Q5,367,310,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,8,a2a62a3,1.3.2,"median of 2 rounds, each the fastest of 3 runs",gcp/c4n-a2a-scale/wcol-bench-c4n-standard-48-lssd-143423,Q6,0.001,44,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,8,a2a62a3,1.3.2,"median of 2 rounds, each the fastest of 3 runs",gcp/c4n-a2a-scale/wcol-bench-c4n-standard-48-lssd-143423,Q7,15,38,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,8,a2a62a3,1.3.2,"median of 2 rounds, each the fastest of 3 runs",gcp/c4n-a2a-scale/wcol-bench-c4n-standard-48-lssd-143423,Q8,602,275,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,8,a2a62a3,1.3.2,"median of 2 rounds, each the fastest of 3 runs",gcp/c4n-a2a-scale/wcol-bench-c4n-standard-48-lssd-143423,Q9,752,344,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,8,a2a62a3,1.3.2,"median of 2 rounds, each the fastest of 3 runs",gcp/c4n-a2a-scale/wcol-bench-c4n-standard-48-lssd-143423,Q10,109,98,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,8,a2a62a3,1.3.2,"median of 2 rounds, each the fastest of 3 runs",gcp/c4n-a2a-scale/wcol-bench-c4n-standard-48-lssd-143423,Q11,123,110,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,8,a2a62a3,1.3.2,"median of 2 rounds, each the fastest of 3 runs",gcp/c4n-a2a-scale/wcol-bench-c4n-standard-48-lssd-143423,Q12,365,316,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,8,a2a62a3,1.3.2,"median of 2 rounds, each the fastest of 3 runs",gcp/c4n-a2a-scale/wcol-bench-c4n-standard-48-lssd-143423,Q13,678,476,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,8,a2a62a3,1.3.2,"median of 2 rounds, each the fastest of 3 runs",gcp/c4n-a2a-scale/wcol-bench-c4n-standard-48-lssd-143423,Q14,422,342,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,8,a2a62a3,1.3.2,"median of 2 rounds, each the fastest of 3 runs",gcp/c4n-a2a-scale/wcol-bench-c4n-standard-48-lssd-143423,Q15,448,236,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,8,a2a62a3,1.3.2,"median of 2 rounds, each the fastest of 3 runs",gcp/c4n-a2a-scale/wcol-bench-c4n-standard-48-lssd-143423,Q16,908,586,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,8,a2a62a3,1.3.2,"median of 2 rounds, each the fastest of 3 runs",gcp/c4n-a2a-scale/wcol-bench-c4n-standard-48-lssd-143423,Q19,61,35,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,8,a2a62a3,1.3.2,"median of 2 rounds, each the fastest of 3 runs",gcp/c4n-a2a-scale/wcol-bench-c4n-standard-48-lssd-143423,Q20,422,692,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,8,a2a62a3,1.3.2,"median of 2 rounds, each the fastest of 3 runs",gcp/c4n-a2a-scale/wcol-bench-c4n-standard-48-lssd-143423,Q23,506,386,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,8,a2a62a3,1.3.2,"median of 2 rounds, each the fastest of 3 runs",gcp/c4n-a2a-scale/wcol-bench-c4n-standard-48-lssd-143423,Q24,176,136,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,8,a2a62a3,1.3.2,"median of 2 rounds, each the fastest of 3 runs",gcp/c4n-a2a-scale/wcol-bench-c4n-standard-48-lssd-143423,Q25,154,198,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,8,a2a62a3,1.3.2,"median of 2 rounds, each the fastest of 3 runs",gcp/c4n-a2a-scale/wcol-bench-c4n-standard-48-lssd-143423,Q26,182,102,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,8,a2a62a3,1.3.2,"median of 2 rounds, each the fastest of 3 runs",gcp/c4n-a2a-scale/wcol-bench-c4n-standard-48-lssd-143423,Q29,92,51,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,8,a2a62a3,1.3.2,"median of 2 rounds, each the fastest of 3 runs",gcp/c4n-a2a-scale/wcol-bench-c4n-standard-48-lssd-143423,Q30,456,354,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,8,a2a62a3,1.3.2,"median of 2 rounds, each the fastest of 3 runs",gcp/c4n-a2a-scale/wcol-bench-c4n-standard-48-lssd-143423,Q31,569,392,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,8,a2a62a3,1.3.2,"median of 2 rounds, each the fastest of 3 runs",gcp/c4n-a2a-scale/wcol-bench-c4n-standard-48-lssd-143423,Q32,1955,1070,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,8,a2a62a3,1.3.2,"median of 2 rounds, each the fastest of 3 runs",gcp/c4n-a2a-scale/wcol-bench-c4n-standard-48-lssd-143423,Q33,1690,1302,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,8,a2a62a3,1.3.2,"median of 2 rounds, each the fastest of 3 runs",gcp/c4n-a2a-scale/wcol-bench-c4n-standard-48-lssd-143423,Q36,120,118,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,8,a2a62a3,1.3.2,"median of 2 rounds, each the fastest of 3 runs",gcp/c4n-a2a-scale/wcol-bench-c4n-standard-48-lssd-143423,Q37,76,104,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,8,a2a62a3,1.3.2,"median of 2 rounds, each the fastest of 3 runs",gcp/c4n-a2a-scale/wcol-bench-c4n-standard-48-lssd-143423,Q38,74,74,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,8,a2a62a3,1.3.2,"median of 2 rounds, each the fastest of 3 runs",gcp/c4n-a2a-scale/wcol-bench-c4n-standard-48-lssd-143423,Q40,46,44,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,8,a2a62a3,1.3.2,"median of 2 rounds, each the fastest of 3 runs",gcp/c4n-a2a-scale/wcol-bench-c4n-standard-48-lssd-143423,Q41,38,42,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,2,a2a62a3,1.3.2,one run,gcp/c4n-budgets/wcol-bench-c4n-standard-48-lssd-160010,Q0,0.004,34,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,2,a2a62a3,1.3.2,one run,gcp/c4n-budgets/wcol-bench-c4n-standard-48-lssd-160010,Q1,15,54,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,2,a2a62a3,1.3.2,one run,gcp/c4n-budgets/wcol-bench-c4n-standard-48-lssd-160010,Q2,61,63,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,2,a2a62a3,1.3.2,one run,gcp/c4n-budgets/wcol-bench-c4n-standard-48-lssd-160010,Q3,72,59,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,2,a2a62a3,1.3.2,one run,gcp/c4n-budgets/wcol-bench-c4n-standard-48-lssd-160010,Q4,552,240,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,2,a2a62a3,1.3.2,one run,gcp/c4n-budgets/wcol-bench-c4n-standard-48-lssd-160010,Q5,391,336,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,2,a2a62a3,1.3.2,one run,gcp/c4n-budgets/wcol-bench-c4n-standard-48-lssd-160010,Q6,0.005,49,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,2,a2a62a3,1.3.2,one run,gcp/c4n-budgets/wcol-bench-c4n-standard-48-lssd-160010,Q7,18,47,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,2,a2a62a3,1.3.2,one run,gcp/c4n-budgets/wcol-bench-c4n-standard-48-lssd-160010,Q8,633,307,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,2,a2a62a3,1.3.2,one run,gcp/c4n-budgets/wcol-bench-c4n-standard-48-lssd-160010,Q9,813,367,match,ok,106,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,2,a2a62a3,1.3.2,one run,gcp/c4n-budgets/wcol-bench-c4n-standard-48-lssd-160010,Q10,110,103,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,2,a2a62a3,1.3.2,one run,gcp/c4n-budgets/wcol-bench-c4n-standard-48-lssd-160010,Q11,125,113,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,2,a2a62a3,1.3.2,one run,gcp/c4n-budgets/wcol-bench-c4n-standard-48-lssd-160010,Q12,429,348,match,ok,148,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,2,a2a62a3,1.3.2,one run,gcp/c4n-budgets/wcol-bench-c4n-standard-48-lssd-160010,Q13,764,951,match,ok,655,578
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,2,a2a62a3,1.3.2,one run,gcp/c4n-budgets/wcol-bench-c4n-standard-48-lssd-160010,Q14,445,367,match,ok,210,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,2,a2a62a3,1.3.2,one run,gcp/c4n-budgets/wcol-bench-c4n-standard-48-lssd-160010,Q15,460,264,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,2,a2a62a3,1.3.2,one run,gcp/c4n-budgets/wcol-bench-c4n-standard-48-lssd-160010,Q16,883,1752,match,ok,946,2223
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,2,a2a62a3,1.3.2,one run,gcp/c4n-budgets/wcol-bench-c4n-standard-48-lssd-160010,Q19,57,41,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,2,a2a62a3,1.3.2,one run,gcp/c4n-budgets/wcol-bench-c4n-standard-48-lssd-160010,Q20,436,719,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,2,a2a62a3,1.3.2,one run,gcp/c4n-budgets/wcol-bench-c4n-standard-48-lssd-160010,Q23,529,406,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,2,a2a62a3,1.3.2,one run,gcp/c4n-budgets/wcol-bench-c4n-standard-48-lssd-160010,Q24,,148,"refused: the tasks' floors and the host's structures are 2202874816 bytes, over the host's budget of 2147483648",ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,2,a2a62a3,1.3.2,one run,gcp/c4n-budgets/wcol-bench-c4n-standard-48-lssd-160010,Q25,,195,"refused: the tasks' floors and the host's structures are 2312174736 bytes, over the host's budget of 2147483648",ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,2,a2a62a3,1.3.2,one run,gcp/c4n-budgets/wcol-bench-c4n-standard-48-lssd-160010,Q26,,107,"refused: the tasks' floors and the host's structures are 2202874816 bytes, over the host's budget of 2147483648",ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,2,a2a62a3,1.3.2,one run,gcp/c4n-budgets/wcol-bench-c4n-standard-48-lssd-160010,Q29,92,56,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,2,a2a62a3,1.3.2,one run,gcp/c4n-budgets/wcol-bench-c4n-standard-48-lssd-160010,Q30,462,359,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,2,a2a62a3,1.3.2,one run,gcp/c4n-budgets/wcol-bench-c4n-standard-48-lssd-160010,Q31,533,398,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,2,a2a62a3,1.3.2,one run,gcp/c4n-budgets/wcol-bench-c4n-standard-48-lssd-160010,Q32,1939,19881,match,ok,1793,5830
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,2,a2a62a3,1.3.2,one run,gcp/c4n-budgets/wcol-bench-c4n-standard-48-lssd-160010,Q33,13629,,match,failed: Out of Memory Error: failed to pin block of size 256.0 KiB (1.9 GiB/2.0 GiB used),4642,2229
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,2,a2a62a3,1.3.2,one run,gcp/c4n-budgets/wcol-bench-c4n-standard-48-lssd-160010,Q36,135,126,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,2,a2a62a3,1.3.2,one run,gcp/c4n-budgets/wcol-bench-c4n-standard-48-lssd-160010,Q37,83,108,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,2,a2a62a3,1.3.2,one run,gcp/c4n-budgets/wcol-bench-c4n-standard-48-lssd-160010,Q38,84,81,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,2,a2a62a3,1.3.2,one run,gcp/c4n-budgets/wcol-bench-c4n-standard-48-lssd-160010,Q40,47,50,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,2,a2a62a3,1.3.2,one run,gcp/c4n-budgets/wcol-bench-c4n-standard-48-lssd-160010,Q41,41,49,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,8,a2a62a3,1.3.2,one run,gcp/c4n-budgets/wcol-bench-c4n-standard-48-lssd-160010,Q0,0.005,30,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,8,a2a62a3,1.3.2,one run,gcp/c4n-budgets/wcol-bench-c4n-standard-48-lssd-160010,Q1,15,40,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,8,a2a62a3,1.3.2,one run,gcp/c4n-budgets/wcol-bench-c4n-standard-48-lssd-160010,Q2,60,56,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,8,a2a62a3,1.3.2,one run,gcp/c4n-budgets/wcol-bench-c4n-standard-48-lssd-160010,Q3,66,60,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,8,a2a62a3,1.3.2,one run,gcp/c4n-budgets/wcol-bench-c4n-standard-48-lssd-160010,Q4,558,238,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,8,a2a62a3,1.3.2,one run,gcp/c4n-budgets/wcol-bench-c4n-standard-48-lssd-160010,Q5,386,347,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,8,a2a62a3,1.3.2,one run,gcp/c4n-budgets/wcol-bench-c4n-standard-48-lssd-160010,Q6,0.005,46,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,8,a2a62a3,1.3.2,one run,gcp/c4n-budgets/wcol-bench-c4n-standard-48-lssd-160010,Q7,16,42,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,8,a2a62a3,1.3.2,one run,gcp/c4n-budgets/wcol-bench-c4n-standard-48-lssd-160010,Q8,640,316,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,8,a2a62a3,1.3.2,one run,gcp/c4n-budgets/wcol-bench-c4n-standard-48-lssd-160010,Q9,774,357,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,8,a2a62a3,1.3.2,one run,gcp/c4n-budgets/wcol-bench-c4n-standard-48-lssd-160010,Q10,111,101,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,8,a2a62a3,1.3.2,one run,gcp/c4n-budgets/wcol-bench-c4n-standard-48-lssd-160010,Q11,127,112,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,8,a2a62a3,1.3.2,one run,gcp/c4n-budgets/wcol-bench-c4n-standard-48-lssd-160010,Q12,374,344,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,8,a2a62a3,1.3.2,one run,gcp/c4n-budgets/wcol-bench-c4n-standard-48-lssd-160010,Q13,666,516,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,8,a2a62a3,1.3.2,one run,gcp/c4n-budgets/wcol-bench-c4n-standard-48-lssd-160010,Q14,423,362,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,8,a2a62a3,1.3.2,one run,gcp/c4n-budgets/wcol-bench-c4n-standard-48-lssd-160010,Q15,462,251,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,8,a2a62a3,1.3.2,one run,gcp/c4n-budgets/wcol-bench-c4n-standard-48-lssd-160010,Q16,919,636,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,8,a2a62a3,1.3.2,one run,gcp/c4n-budgets/wcol-bench-c4n-standard-48-lssd-160010,Q19,57,42,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,8,a2a62a3,1.3.2,one run,gcp/c4n-budgets/wcol-bench-c4n-standard-48-lssd-160010,Q20,435,701,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,8,a2a62a3,1.3.2,one run,gcp/c4n-budgets/wcol-bench-c4n-standard-48-lssd-160010,Q23,542,401,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,8,a2a62a3,1.3.2,one run,gcp/c4n-budgets/wcol-bench-c4n-standard-48-lssd-160010,Q24,173,148,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,8,a2a62a3,1.3.2,one run,gcp/c4n-budgets/wcol-bench-c4n-standard-48-lssd-160010,Q25,163,206,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,8,a2a62a3,1.3.2,one run,gcp/c4n-budgets/wcol-bench-c4n-standard-48-lssd-160010,Q26,185,105,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,8,a2a62a3,1.3.2,one run,gcp/c4n-budgets/wcol-bench-c4n-standard-48-lssd-160010,Q29,93,56,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,8,a2a62a3,1.3.2,one run,gcp/c4n-budgets/wcol-bench-c4n-standard-48-lssd-160010,Q30,450,365,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,8,a2a62a3,1.3.2,one run,gcp/c4n-budgets/wcol-bench-c4n-standard-48-lssd-160010,Q31,556,413,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,8,a2a62a3,1.3.2,one run,gcp/c4n-budgets/wcol-bench-c4n-standard-48-lssd-160010,Q32,1944,1126,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,8,a2a62a3,1.3.2,one run,gcp/c4n-budgets/wcol-bench-c4n-standard-48-lssd-160010,Q33,1660,1401,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,8,a2a62a3,1.3.2,one run,gcp/c4n-budgets/wcol-bench-c4n-standard-48-lssd-160010,Q36,113,128,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,8,a2a62a3,1.3.2,one run,gcp/c4n-budgets/wcol-bench-c4n-standard-48-lssd-160010,Q37,81,111,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,8,a2a62a3,1.3.2,one run,gcp/c4n-budgets/wcol-bench-c4n-standard-48-lssd-160010,Q38,72,83,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,8,a2a62a3,1.3.2,one run,gcp/c4n-budgets/wcol-bench-c4n-standard-48-lssd-160010,Q40,48,48,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,8,a2a62a3,1.3.2,one run,gcp/c4n-budgets/wcol-bench-c4n-standard-48-lssd-160010,Q41,38,45,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,16,a2a62a3,1.3.2,one run,gcp/c4n-budgets/wcol-bench-c4n-standard-48-lssd-160010,Q0,0.004,30,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,16,a2a62a3,1.3.2,one run,gcp/c4n-budgets/wcol-bench-c4n-standard-48-lssd-160010,Q1,18,41,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,16,a2a62a3,1.3.2,one run,gcp/c4n-budgets/wcol-bench-c4n-standard-48-lssd-160010,Q2,58,60,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,16,a2a62a3,1.3.2,one run,gcp/c4n-budgets/wcol-bench-c4n-standard-48-lssd-160010,Q3,75,57,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,16,a2a62a3,1.3.2,one run,gcp/c4n-budgets/wcol-bench-c4n-standard-48-lssd-160010,Q4,542,235,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,16,a2a62a3,1.3.2,one run,gcp/c4n-budgets/wcol-bench-c4n-standard-48-lssd-160010,Q5,388,338,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,16,a2a62a3,1.3.2,one run,gcp/c4n-budgets/wcol-bench-c4n-standard-48-lssd-160010,Q6,0.004,47,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,16,a2a62a3,1.3.2,one run,gcp/c4n-budgets/wcol-bench-c4n-standard-48-lssd-160010,Q7,17,40,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,16,a2a62a3,1.3.2,one run,gcp/c4n-budgets/wcol-bench-c4n-standard-48-lssd-160010,Q8,632,308,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,16,a2a62a3,1.3.2,one run,gcp/c4n-budgets/wcol-bench-c4n-standard-48-lssd-160010,Q9,806,371,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,16,a2a62a3,1.3.2,one run,gcp/c4n-budgets/wcol-bench-c4n-standard-48-lssd-160010,Q10,112,104,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,16,a2a62a3,1.3.2,one run,gcp/c4n-budgets/wcol-bench-c4n-standard-48-lssd-160010,Q11,127,113,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,16,a2a62a3,1.3.2,one run,gcp/c4n-budgets/wcol-bench-c4n-standard-48-lssd-160010,Q12,377,345,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,16,a2a62a3,1.3.2,one run,gcp/c4n-budgets/wcol-bench-c4n-standard-48-lssd-160010,Q13,689,507,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,16,a2a62a3,1.3.2,one run,gcp/c4n-budgets/wcol-bench-c4n-standard-48-lssd-160010,Q14,433,373,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,16,a2a62a3,1.3.2,one run,gcp/c4n-budgets/wcol-bench-c4n-standard-48-lssd-160010,Q15,423,261,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,16,a2a62a3,1.3.2,one run,gcp/c4n-budgets/wcol-bench-c4n-standard-48-lssd-160010,Q16,800,615,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,16,a2a62a3,1.3.2,one run,gcp/c4n-budgets/wcol-bench-c4n-standard-48-lssd-160010,Q19,61,41,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,16,a2a62a3,1.3.2,one run,gcp/c4n-budgets/wcol-bench-c4n-standard-48-lssd-160010,Q20,431,728,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,16,a2a62a3,1.3.2,one run,gcp/c4n-budgets/wcol-bench-c4n-standard-48-lssd-160010,Q23,524,402,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,16,a2a62a3,1.3.2,one run,gcp/c4n-budgets/wcol-bench-c4n-standard-48-lssd-160010,Q24,182,149,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,16,a2a62a3,1.3.2,one run,gcp/c4n-budgets/wcol-bench-c4n-standard-48-lssd-160010,Q25,157,200,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,16,a2a62a3,1.3.2,one run,gcp/c4n-budgets/wcol-bench-c4n-standard-48-lssd-160010,Q26,177,106,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,16,a2a62a3,1.3.2,one run,gcp/c4n-budgets/wcol-bench-c4n-standard-48-lssd-160010,Q29,89,55,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,16,a2a62a3,1.3.2,one run,gcp/c4n-budgets/wcol-bench-c4n-standard-48-lssd-160010,Q30,448,369,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,16,a2a62a3,1.3.2,one run,gcp/c4n-budgets/wcol-bench-c4n-standard-48-lssd-160010,Q31,602,416,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,16,a2a62a3,1.3.2,one run,gcp/c4n-budgets/wcol-bench-c4n-standard-48-lssd-160010,Q32,1832,1079,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,16,a2a62a3,1.3.2,one run,gcp/c4n-budgets/wcol-bench-c4n-standard-48-lssd-160010,Q33,1800,1300,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,16,a2a62a3,1.3.2,one run,gcp/c4n-budgets/wcol-bench-c4n-standard-48-lssd-160010,Q36,130,126,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,16,a2a62a3,1.3.2,one run,gcp/c4n-budgets/wcol-bench-c4n-standard-48-lssd-160010,Q37,76,109,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,16,a2a62a3,1.3.2,one run,gcp/c4n-budgets/wcol-bench-c4n-standard-48-lssd-160010,Q38,73,80,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,16,a2a62a3,1.3.2,one run,gcp/c4n-budgets/wcol-bench-c4n-standard-48-lssd-160010,Q40,46,49,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,16,a2a62a3,1.3.2,one run,gcp/c4n-budgets/wcol-bench-c4n-standard-48-lssd-160010,Q41,41,45,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,32,a2a62a3,1.3.2,one run,gcp/c4n-budgets/wcol-bench-c4n-standard-48-lssd-160010,Q0,0.005,30,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,32,a2a62a3,1.3.2,one run,gcp/c4n-budgets/wcol-bench-c4n-standard-48-lssd-160010,Q1,15,41,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,32,a2a62a3,1.3.2,one run,gcp/c4n-budgets/wcol-bench-c4n-standard-48-lssd-160010,Q2,63,56,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,32,a2a62a3,1.3.2,one run,gcp/c4n-budgets/wcol-bench-c4n-standard-48-lssd-160010,Q3,64,59,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,32,a2a62a3,1.3.2,one run,gcp/c4n-budgets/wcol-bench-c4n-standard-48-lssd-160010,Q4,516,238,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,32,a2a62a3,1.3.2,one run,gcp/c4n-budgets/wcol-bench-c4n-standard-48-lssd-160010,Q5,382,338,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,32,a2a62a3,1.3.2,one run,gcp/c4n-budgets/wcol-bench-c4n-standard-48-lssd-160010,Q6,0.005,46,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,32,a2a62a3,1.3.2,one run,gcp/c4n-budgets/wcol-bench-c4n-standard-48-lssd-160010,Q7,17,44,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,32,a2a62a3,1.3.2,one run,gcp/c4n-budgets/wcol-bench-c4n-standard-48-lssd-160010,Q8,647,301,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,32,a2a62a3,1.3.2,one run,gcp/c4n-budgets/wcol-bench-c4n-standard-48-lssd-160010,Q9,788,377,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,32,a2a62a3,1.3.2,one run,gcp/c4n-budgets/wcol-bench-c4n-standard-48-lssd-160010,Q10,110,107,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,32,a2a62a3,1.3.2,one run,gcp/c4n-budgets/wcol-bench-c4n-standard-48-lssd-160010,Q11,119,112,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,32,a2a62a3,1.3.2,one run,gcp/c4n-budgets/wcol-bench-c4n-standard-48-lssd-160010,Q12,384,348,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,32,a2a62a3,1.3.2,one run,gcp/c4n-budgets/wcol-bench-c4n-standard-48-lssd-160010,Q13,682,510,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,32,a2a62a3,1.3.2,one run,gcp/c4n-budgets/wcol-bench-c4n-standard-48-lssd-160010,Q14,433,361,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,32,a2a62a3,1.3.2,one run,gcp/c4n-budgets/wcol-bench-c4n-standard-48-lssd-160010,Q15,421,255,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,32,a2a62a3,1.3.2,one run,gcp/c4n-budgets/wcol-bench-c4n-standard-48-lssd-160010,Q16,830,621,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,32,a2a62a3,1.3.2,one run,gcp/c4n-budgets/wcol-bench-c4n-standard-48-lssd-160010,Q19,63,41,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,32,a2a62a3,1.3.2,one run,gcp/c4n-budgets/wcol-bench-c4n-standard-48-lssd-160010,Q20,437,717,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,32,a2a62a3,1.3.2,one run,gcp/c4n-budgets/wcol-bench-c4n-standard-48-lssd-160010,Q23,520,399,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,32,a2a62a3,1.3.2,one run,gcp/c4n-budgets/wcol-bench-c4n-standard-48-lssd-160010,Q24,180,148,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,32,a2a62a3,1.3.2,one run,gcp/c4n-budgets/wcol-bench-c4n-standard-48-lssd-160010,Q25,150,196,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,32,a2a62a3,1.3.2,one run,gcp/c4n-budgets/wcol-bench-c4n-standard-48-lssd-160010,Q26,179,105,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,32,a2a62a3,1.3.2,one run,gcp/c4n-budgets/wcol-bench-c4n-standard-48-lssd-160010,Q29,92,55,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,32,a2a62a3,1.3.2,one run,gcp/c4n-budgets/wcol-bench-c4n-standard-48-lssd-160010,Q30,458,364,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,32,a2a62a3,1.3.2,one run,gcp/c4n-budgets/wcol-bench-c4n-standard-48-lssd-160010,Q31,541,421,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,32,a2a62a3,1.3.2,one run,gcp/c4n-budgets/wcol-bench-c4n-standard-48-lssd-160010,Q32,1875,1103,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,32,a2a62a3,1.3.2,one run,gcp/c4n-budgets/wcol-bench-c4n-standard-48-lssd-160010,Q33,1650,1313,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,32,a2a62a3,1.3.2,one run,gcp/c4n-budgets/wcol-bench-c4n-standard-48-lssd-160010,Q36,132,127,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,32,a2a62a3,1.3.2,one run,gcp/c4n-budgets/wcol-bench-c4n-standard-48-lssd-160010,Q37,83,110,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,32,a2a62a3,1.3.2,one run,gcp/c4n-budgets/wcol-bench-c4n-standard-48-lssd-160010,Q38,72,80,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,32,a2a62a3,1.3.2,one run,gcp/c4n-budgets/wcol-bench-c4n-standard-48-lssd-160010,Q40,47,51,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,32,a2a62a3,1.3.2,one run,gcp/c4n-budgets/wcol-bench-c4n-standard-48-lssd-160010,Q41,41,47,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,64,a2a62a3,1.3.2,one run,gcp/c4n-budgets/wcol-bench-c4n-standard-48-lssd-160010,Q0,0.004,29,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,64,a2a62a3,1.3.2,one run,gcp/c4n-budgets/wcol-bench-c4n-standard-48-lssd-160010,Q1,15,39,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,64,a2a62a3,1.3.2,one run,gcp/c4n-budgets/wcol-bench-c4n-standard-48-lssd-160010,Q2,60,60,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,64,a2a62a3,1.3.2,one run,gcp/c4n-budgets/wcol-bench-c4n-standard-48-lssd-160010,Q3,62,59,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,64,a2a62a3,1.3.2,one run,gcp/c4n-budgets/wcol-bench-c4n-standard-48-lssd-160010,Q4,533,241,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,64,a2a62a3,1.3.2,one run,gcp/c4n-budgets/wcol-bench-c4n-standard-48-lssd-160010,Q5,373,339,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,64,a2a62a3,1.3.2,one run,gcp/c4n-budgets/wcol-bench-c4n-standard-48-lssd-160010,Q6,0.005,46,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,64,a2a62a3,1.3.2,one run,gcp/c4n-budgets/wcol-bench-c4n-standard-48-lssd-160010,Q7,15,42,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,64,a2a62a3,1.3.2,one run,gcp/c4n-budgets/wcol-bench-c4n-standard-48-lssd-160010,Q8,631,297,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,64,a2a62a3,1.3.2,one run,gcp/c4n-budgets/wcol-bench-c4n-standard-48-lssd-160010,Q9,798,375,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,64,a2a62a3,1.3.2,one run,gcp/c4n-budgets/wcol-bench-c4n-standard-48-lssd-160010,Q10,112,104,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,64,a2a62a3,1.3.2,one run,gcp/c4n-budgets/wcol-bench-c4n-standard-48-lssd-160010,Q11,125,115,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,64,a2a62a3,1.3.2,one run,gcp/c4n-budgets/wcol-bench-c4n-standard-48-lssd-160010,Q12,386,356,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,64,a2a62a3,1.3.2,one run,gcp/c4n-budgets/wcol-bench-c4n-standard-48-lssd-160010,Q13,675,515,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,64,a2a62a3,1.3.2,one run,gcp/c4n-budgets/wcol-bench-c4n-standard-48-lssd-160010,Q14,432,375,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,64,a2a62a3,1.3.2,one run,gcp/c4n-budgets/wcol-bench-c4n-standard-48-lssd-160010,Q15,420,254,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,64,a2a62a3,1.3.2,one run,gcp/c4n-budgets/wcol-bench-c4n-standard-48-lssd-160010,Q16,853,621,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,64,a2a62a3,1.3.2,one run,gcp/c4n-budgets/wcol-bench-c4n-standard-48-lssd-160010,Q19,70,42,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,64,a2a62a3,1.3.2,one run,gcp/c4n-budgets/wcol-bench-c4n-standard-48-lssd-160010,Q20,420,704,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,64,a2a62a3,1.3.2,one run,gcp/c4n-budgets/wcol-bench-c4n-standard-48-lssd-160010,Q23,506,401,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,64,a2a62a3,1.3.2,one run,gcp/c4n-budgets/wcol-bench-c4n-standard-48-lssd-160010,Q24,170,144,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,64,a2a62a3,1.3.2,one run,gcp/c4n-budgets/wcol-bench-c4n-standard-48-lssd-160010,Q25,156,196,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,64,a2a62a3,1.3.2,one run,gcp/c4n-budgets/wcol-bench-c4n-standard-48-lssd-160010,Q26,187,108,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,64,a2a62a3,1.3.2,one run,gcp/c4n-budgets/wcol-bench-c4n-standard-48-lssd-160010,Q29,95,54,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,64,a2a62a3,1.3.2,one run,gcp/c4n-budgets/wcol-bench-c4n-standard-48-lssd-160010,Q30,443,366,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,64,a2a62a3,1.3.2,one run,gcp/c4n-budgets/wcol-bench-c4n-standard-48-lssd-160010,Q31,560,417,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,64,a2a62a3,1.3.2,one run,gcp/c4n-budgets/wcol-bench-c4n-standard-48-lssd-160010,Q32,1914,1155,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,64,a2a62a3,1.3.2,one run,gcp/c4n-budgets/wcol-bench-c4n-standard-48-lssd-160010,Q33,1606,1309,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,64,a2a62a3,1.3.2,one run,gcp/c4n-budgets/wcol-bench-c4n-standard-48-lssd-160010,Q36,135,133,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,64,a2a62a3,1.3.2,one run,gcp/c4n-budgets/wcol-bench-c4n-standard-48-lssd-160010,Q37,79,109,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,64,a2a62a3,1.3.2,one run,gcp/c4n-budgets/wcol-bench-c4n-standard-48-lssd-160010,Q38,74,80,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,64,a2a62a3,1.3.2,one run,gcp/c4n-budgets/wcol-bench-c4n-standard-48-lssd-160010,Q40,46,51,match,ok,0,0
+2026-12-15,"GCP c4n-standard-48-lssd, Xeon Platinum 8581C",16,64,a2a62a3,1.3.2,one run,gcp/c4n-budgets/wcol-bench-c4n-standard-48-lssd-160010,Q41,41,53,match,ok,0,0

@@ -1117,7 +1117,6 @@ impl Scanner {
             split(self.config.string_bytes, shares, &mut self.regions);
             // Each column asks for its first page when the batch rule reaches it, after the
             // filters: one whose rows they drop is never decompressed.
-            self.queue.clear();
             self.done = 0;
             self.fill(rows);
             return Ok(());
@@ -1151,11 +1150,19 @@ impl Scanner {
             self.fill(total);
             return Ok(());
         }
+        // Every column has read or passed over each of its rows, and dropped each it took unread.
+        debug_assert!(
+            self.columns.iter().all(|c| c.rows_left() == 0),
+            "rows left in a finished row group"
+        );
         self.dictionaries.clear();
         // A column that passed over the row group's last rows may still hold its page.
         (0..self.config.columns.len()).for_each(|slot| self.arena.free(slot));
         self.row_groups.remove(0);
         self.chunks.drain(..self.config.columns.len());
+        // A column can reach the row group's last rows still queued for a page: one that took
+        // pages unread as every row failed, and then only dropped rows and passed over them.
+        self.queue.clear();
         self.begin()
     }
 

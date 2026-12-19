@@ -4,7 +4,7 @@
 use std::ops::Range;
 use std::sync::Arc;
 
-use crate::error::{WcolError, WcolResult};
+use crate::error::{ErrorClass, WcolError, WcolResult};
 use crate::{DictEntries, DictionaryValues, Entries};
 
 /// Type tag at byte 12. Tags 0 and 1 were whole-dictionary payloads nothing sends any more.
@@ -36,11 +36,15 @@ pub fn dictionary_chunk(
     if from == total {
         return Ok(None);
     }
+    // An entry no frame holds is WCOL's limit on valid data.
     let too_large = || {
-        WcolError::fatal(format!(
+        WcolError::new(
+            ErrorClass::Refused,
+            format!(
             "wcs: dictionary_entry_too_large (scope={} column={} index={from} max={max_payload})",
             dict.scope, dict.column
-        ))
+        ),
+        )
     };
     let entries = dict.as_entries();
     let (end, bytes) = match numeric(entries) {

@@ -5,7 +5,7 @@
  */
 
 import { decodeExecutionPlanWire, type ExecutionPlan } from "./execution-graph.ts";
-import { readWasmLastError, wasmMemoryOffset, wasmMemoryU8 } from "../host/wasm.ts";
+import { wasmLastError, wasmMemoryOffset, wasmMemoryU8 } from "../host/wasm.ts";
 import { plannerWasm, type PlannerWasm, type WcolStreamWasm } from "../host/wasm-stream.ts";
 
 /** Range reads of one object. */
@@ -48,7 +48,7 @@ export function resultJson(
     mem.set(bytes, plan.resultColumns.byteLength);
     const columnsLen = plan.resultColumns.byteLength;
     const n = wasm.wcol_result_json(ptr, columnsLen, wasmMemoryOffset(ptr) + columnsLen, bytes.byteLength, rowCap);
-    if (!n) throw new Error(readWasmLastError(wasm, "result json failed"));
+    if (!n) throw wasmLastError(wasm, "result json failed");
     return new TextDecoder().decode(wasmMemoryU8(wasm, wasm.wcol_result_output_ptr(), n));
   } finally {
     wasm.wcs_dealloc(ptr, total);
@@ -97,7 +97,7 @@ function callPlanner(module: WcolStreamWasm, call: PlannerCall, input: Uint8Arra
   try {
     wasmMemoryU8(wasm, ptr, input.byteLength).set(input);
     const n = wasm[call](ptr, input.byteLength);
-    if (!n) throw new Error(readWasmLastError(wasm, `${call} failed`));
+    if (!n) throw wasmLastError(wasm, `${call} failed`);
     return wasmMemoryU8(wasm, wasm.wcol_plan_output_ptr(), n).slice();
   } finally {
     wasm.wcs_dealloc(ptr, input.byteLength);

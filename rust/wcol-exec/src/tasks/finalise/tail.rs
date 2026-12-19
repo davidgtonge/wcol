@@ -90,7 +90,7 @@ impl Tail {
         streamed: bool,
         slot_bytes: usize,
     ) -> Result<Self, FinaliseError> {
-        let failed = FinaliseError::Tail;
+        let failed = FinaliseError::tail;
         let mut tail = Self {
             steps: Vec::with_capacity(steps.len()),
             sink: RowSink::rows(slot_bytes),
@@ -169,7 +169,7 @@ impl Tail {
                     counted.insert(dictionary.entries.place())
                 });
             }
-            match step.take(batch).map_err(FinaliseError::Tail)? {
+            match step.take(batch).map_err(FinaliseError::tail)? {
                 Some(rows) => batch = rows,
                 None => return Ok(()),
             }
@@ -177,7 +177,7 @@ impl Tail {
         if batch.row_count() == 0 {
             return Ok(());
         }
-        self.sink.push(batch).map_err(FinaliseError::Tail)
+        self.sink.push(batch).map_err(FinaliseError::tail)
     }
 
     /// The rows have all been pushed: each sort and join, in plan order, sends what it holds
@@ -203,7 +203,7 @@ impl Tail {
                 }
                 Step::Project(_) | Step::Limit { .. } => continue,
             }
-            .map_err(FinaliseError::Tail)?;
+            .map_err(FinaliseError::tail)?;
             // The batches it held are gone, and a new dictionary may take a place one had: a
             // later step counts its own anew. `held` keeps what the released ones needed.
             self.counted.clear();
@@ -226,7 +226,7 @@ impl Tail {
             next: self.steps.len(),
             waiting: None,
         };
-        self.sink.end().map_err(FinaliseError::Tail)?;
+        self.sink.end().map_err(FinaliseError::tail)?;
         Ok(Ended::Done)
     }
 

@@ -169,7 +169,9 @@ impl Ids {
         if self.hybrid.decode(input, out)? < out.len() {
             return Err(Malformed::Truncated);
         }
-        self.check(out.iter().max().copied())?;
+        // Compared as values: `max` over references keeps a pointer to the largest, one id at
+        // a time, where values reduce in vector lanes.
+        self.check(out.iter().copied().max())?;
         Ok(())
     }
 
@@ -194,7 +196,7 @@ impl Ids {
             }
             let max = match op {
                 crate::levels::RunEmit::Repeat { value, .. } => Some(value),
-                crate::levels::RunEmit::Packed(ids) => ids.iter().max().copied(),
+                crate::levels::RunEmit::Packed(ids) => ids.iter().copied().max(),
             };
             if let Some(id) = max {
                 if id >= entries {

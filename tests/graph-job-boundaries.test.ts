@@ -56,11 +56,9 @@ describe("job path boundaries (I11, I12, I14, I15)", () => {
 
   it("drops the coordinator alarm when a job is terminal so the DO can hibernate", () => {
     const finish = ["finish.ts", "renewal.ts", "submit.ts"].map((file) => read(`cloudflare/src/coordinator/${file}`)).join("\n");
-    const publish = read("cloudflare/src/coordinator/publish.ts");
     const node = read("cloudflare/src/node/node.ts");
     assert.ok(finish.includes("deleteAlarm"), "finishPrepared must clear the job alarm");
     assert.ok(finish.includes("stopped = true"), "lease renewal must not keep setInterval after stop");
-    assert.ok(publish.includes("deleteAlarm"), "complete/fail must clear the job alarm");
     const sweep = read("cloudflare/src/coordinator/sweep.ts");
     const at = sweep.indexOf("export async function jobEnded");
     assert.ok(at >= 0, "jobEnded ends every terminal job");

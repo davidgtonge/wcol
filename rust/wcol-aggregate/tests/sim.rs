@@ -3837,14 +3837,41 @@ fn every_group_of_pairs_is_output_once_however_its_pairs_split() {
                 let payloads: Vec<_> = streams.iter().flat_map(|(_, p)| p.clone()).collect();
                 let (expect, expect_passed) = shape.expect(&payloads);
                 let bytes: Vec<Vec<u8>> = streams.into_iter().map(|(b, _)| b).collect();
-                // Blocks kept in memory: none, a few, then all of them.
-                const ALL_BLOCKS: usize = 1 << 16;
-                let configs = [(3, 1, 0usize), (8, 64, 3), (40, 7, ALL_BLOCKS)];
-                for (seed, (groups, io, blocks)) in configs.into_iter().enumerate() {
+                let at = |groups, io, blocks: usize| {
+                    let mut c = config(schema.clone(), bytes.len(), groups, io);
+                    c.block_memory = blocks * c.io_bytes;
+                    c
+                };
+                // Arenas at their least, so keys and sketches grow past the config's size too.
+                let least = |c: Config| Config {
+                    key_bytes: c.schema.max_key_bytes(),
+                    sketch_bytes: Config::min_sketch_bytes(&c.schema),
+                    ..c
+                };
+                let (_, all) =
+                    run(least(at(40, 7, 1 << 16)), bytes.clone(), 3, 2_000, NEVER).unwrap();
+                assert_eq!(all.spills, 0, "{shape:?}, {order}, {hashing}: {all:?}");
+                // Blocks kept in memory: none, a few, then twice the bytes of a table holding
+                // every pair. The receiving table grows into half of what it and the blocks
+                // share, too little for every pair, and spills; a rebuild's grows into what the
+                // blocks leave, enough for a partition's pairs.
+                let twice = Config {
+                    block_memory: 2 * all.table.live as usize,
+                    ..least(at(40, 7, 0))
+                };
+                let configs = [at(3, 1, 0), at(8, 64, 3), twice];
+                // Except string pairs whose heaviest group comes last: their partition's first
+                // segment holds few of its pairs, so a rebuild that weighs the partition by it
+                // (`spill::projected`) splits rather than grow.
+                let heavy_last_strings = matches!(shape, Distinct::Exact(Pairs::Strings))
+                    && *order == "the rest, then one group";
+                for (seed, planned) in configs.iter().enumerate() {
                     for limit in [Limit::default(), top.clone()] {
-                        let mut c = config(schema.clone(), bytes.len(), groups, io);
-                        c.block_memory = blocks.saturating_mul(c.io_bytes);
-                        c.limit = limit.clone();
+                        let groups = planned.groups;
+                        let c = Config {
+                            limit: limit.clone(),
+                            ..planned.clone()
+                        };
                         let (out, stats) =
                             run(c, bytes.clone(), seed as u64 + 1, 2_000, NEVER).unwrap();
                         let (got, passed) = shape.output(&out);
@@ -3868,10 +3895,13 @@ fn every_group_of_pairs_is_output_once_however_its_pairs_split() {
                         }
                         assert_eq!(passed, expect_passed, "{case}");
                         // A rebuild grows its table into the blocks' budget rather than split:
-                        // with none, it splits; with room for every block, it never does.
-                        match blocks {
+                        // with none, it splits; with room for a partition, it does not.
+                        match seed {
                             0 => assert!(stats.split > 0, "{case}"),
-                            ALL_BLOCKS => assert_eq!(stats.split, 0, "{case}"),
+                            2 => {
+                                assert!(stats.spills > 0, "{case}");
+                                assert!(heavy_last_strings || stats.split == 0, "{case}");
+                            }
                             _ => {}
                         }
                     }
@@ -3963,7 +3993,9 @@ fn a_rebuild_grows_its_table_into_the_blocks_budget_before_it_splits() {
     let room = run(at(1536), bytes.clone(), 1, 5_000, NEVER).unwrap();
     let (room, case) = checked(room, "room for a partition");
     assert_eq!(room.split, 0, "{case}");
-    assert!(room.grows > none.grows, "{case}");
+    // Every group spills, and some one of the sixteen partitions holds more than 64 of them:
+    // rebuilt without a split, its table grew past the config's size.
+    assert!(expect.len() > 16 * 64, "{case}");
     // The host grants nothing past the floor: the table neither grows nor keeps a block.
     let refused = run_granting(at(1 << 16), bytes, 1, 5_000, 0);
     let (refused, case) = checked(refused, "every growth refused");
@@ -3971,44 +4003,68 @@ fn a_rebuild_grows_its_table_into_the_blocks_budget_before_it_splits() {
 }
 
 /// Before its first spill, a receiving table grows past the config's size into half of what it
-/// and the blocks share, so groups that fit there never spill. Groups that do not spill once
+/// and the blocks share, so groups that fit there never spill. Groups that do not fit spill once
 /// from there, and that spill gives the blocks what the table held past the config's size: the
 /// table spills at the config's size after it, and with room for those blocks, as here, nothing
-/// reaches the host. Every step holds within `bytes_for` and what was granted ([`host_run`]'s
-/// check).
+/// reaches the host. So it goes for packed keys, for string keys and for sketches, whose arenas
+/// start at their least and grow past the config's size too. Every step holds within
+/// `bytes_for` and what was granted ([`host_run`]'s check).
 #[test]
 fn a_receiving_table_grows_into_the_blocks_budget_until_its_first_spill() {
     let mut rng = Rng(37);
-    let streams: Vec<_> = (0..2)
-        .map(|_| input(&mut rng, Keys::Numeric, 3, 400, 1_000_000))
-        .collect();
-    let payloads: Vec<PartialSnapshot> = streams.iter().flat_map(|(_, p)| p.clone()).collect();
-    let (expect, expect_passed) = oracle(&grouped_aggs(), &payloads);
-    let bytes: Vec<Vec<u8>> = streams.into_iter().map(|(b, _)| b).collect();
-    // Some 2,400 groups in a table of 64: some 250 KB of table, 200 KB of blocks.
-    let at = |block_memory: usize| {
-        let mut c = config(grouped_schema(), 2, 64, 1 << 10);
-        c.block_memory = block_memory;
-        c
+    let keyed = |rng: &mut Rng, keys: Keys| {
+        let streams = (0..2).map(|_| input(rng, keys, 3, 400, 1_000_000));
+        let streams: Vec<_> = streams.collect();
+        (keys.schema(), grouped_aggs().to_vec(), streams)
     };
-    let checked = |block_memory: usize| {
-        let (out, stats) = run(at(block_memory), bytes.clone(), 1, 5_000, NEVER).unwrap();
-        let (got, passed, _) = read_output(&grouped_schema(), &out);
-        let case = format!("{block_memory} bytes of blocks: {stats:?}");
-        assert_same(&got, &expect, &case);
-        assert_eq!(passed, expect_passed, "{case}");
-        (stats, case)
+    let sketched = |rng: &mut Rng| {
+        let (shape, mut streams) = (Approx::A3, Vec::new());
+        for _ in 0..2 {
+            let snaps = (0..3).map(|_| sketch_snapshot(rng, shape, 400, 1_000_000));
+            streams.push(stream_of(&shape.schema(), snaps.collect()));
+        }
+        (shape.schema(), shape.aggs(), streams)
     };
-    let (none, case) = checked(0);
-    assert!(none.spills > 0 && none.writes > 0, "{case}");
-    let (some, case) = checked(300 << 10);
-    assert!(some.spills > 0 && some.spills < none.spills, "{case}");
-    assert!(
-        some.writes + some.reads == 0 && some.in_memory > 0,
-        "{case}"
-    );
-    let (all, case) = checked(1 << 20);
-    assert_eq!(all.spills, 0, "{case}");
+    // Some 2,400 groups in a table of 64.
+    let inputs = [
+        keyed(&mut rng, Keys::Numeric),
+        keyed(&mut rng, Keys::Strings),
+        sketched(&mut rng),
+    ];
+    for (schema, aggs, streams) in inputs {
+        let payloads: Vec<PartialSnapshot> = streams.iter().flat_map(|(_, p)| p.clone()).collect();
+        let (expect, expect_passed) = oracle(&aggs, &payloads);
+        let bytes: Vec<Vec<u8>> = streams.into_iter().map(|(b, _)| b).collect();
+        let checked = |block_memory: usize| {
+            let c = Config {
+                key_bytes: schema.max_key_bytes(),
+                sketch_bytes: Config::min_sketch_bytes(&schema),
+                block_memory,
+                ..config(schema.clone(), 2, 64, 1 << 10)
+            };
+            let (out, stats) = run(c, bytes.clone(), 1, 5_000, NEVER).unwrap();
+            let (got, passed, _) = read_output(&schema, &out);
+            let case = format!("{aggs:?}, {block_memory} bytes of blocks: {stats:?}");
+            assert_same(&got, &expect, &case);
+            assert_eq!(passed, expect_passed, "{case}");
+            (stats, case)
+        };
+        let (none, case) = checked(0);
+        assert!(none.spills > 0 && none.writes > 0, "{case}");
+        let (all, case) = checked(1 << 30);
+        assert_eq!(all.spills, 0, "{case}");
+        // Half again the bytes of the table that holds every group: the blocks hold every spill
+        // but the receiving table, which grows into half of what it and they share, does not
+        // hold every group. Before its first spill it holds more than a quarter of that table's
+        // bytes, where at the config's size it would hold 64 of the 2,400 groups.
+        let (some, case) = checked(all.table.live as usize * 3 / 2);
+        assert!(some.spills > 0 && some.spills < none.spills, "{case}");
+        assert!(
+            some.writes + some.reads == 0 && some.in_memory > 0,
+            "{case}"
+        );
+        assert!(4 * some.table.live > all.table.live, "{case}, all: {all:?}");
+    }
 }
 
 /// An ungrouped distinct count's pairs split by their own hash from the first spill: its one

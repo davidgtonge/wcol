@@ -9,6 +9,7 @@
 
 use compact_parquet_thrift::parquet::{page_header, PageHeader};
 use compact_parquet_thrift::Error as Thrift;
+use compact_parquet_thrift::{Reader, WireType};
 
 use crate::codec::{Codec, Decompressor};
 use crate::decode;
@@ -58,6 +59,8 @@ pub struct Data {
     /// Rows in the page, NULLs included.
     pub rows: u32,
     pub encoding: Encoding,
+    /// The least and greatest of its values, if its header's statistics give them.
+    pub bounds: Option<(i64, i64)>,
     physical: Physical,
     levels: Levels,
 }
@@ -68,6 +71,7 @@ impl Data {
         Self {
             rows,
             encoding: Encoding::Plain,
+            bounds: None,
             physical: Physical::Int32,
             levels: Levels::None,
         }
@@ -88,10 +92,69 @@ enum Levels {
 /// The page header at the start of `bytes`, and its length; `None` if `bytes` ends before it.
 pub fn header(bytes: &[u8], column: ColumnType) -> Result<Option<(Header, usize)>, Malformed> {
     match page_header(bytes) {
-        Ok((parsed, len)) => Ok(Some((check(parsed, column)?, len))),
+        Ok((parsed, len)) => {
+            let mut header = check(parsed, column)?;
+            if let Kind::Data(data) = &mut header.kind {
+                data.bounds = bounds(&bytes[..len], column.physical);
+            }
+            Ok(Some((header, len)))
+        }
         Err(Thrift::EndOfInput) => Ok(None),
         Err(_) => Err(Malformed::Header),
     }
+}
+
+/// The least and greatest of an INT32 or INT64 data page's values, as its header's statistics
+/// give them (`min_value` and `max_value`, which current writers set): `None` if they are
+/// missing or not of the column's width. A pair ordered unsigned, as for an unsigned logical
+/// type, still bounds the values read as signed when both have the same sign; a least above the
+/// greatest says nothing.
+fn bounds(header: &[u8], physical: Physical) -> Option<(i64, i64)> {
+    let int = |bytes: &[u8]| match physical {
+        Physical::Int32 => Some(i64::from(i32::from_le_bytes(bytes.try_into().ok()?))),
+        Physical::Int64 => Some(i64::from_le_bytes(bytes.try_into().ok()?)),
+        _ => None,
+    };
+    if !matches!(physical, Physical::Int32 | Physical::Int64) {
+        return None;
+    }
+    let (min, max) = statistics(header).ok()??;
+    let (min, max) = (int(min)?, int(max)?);
+    (min <= max).then_some((min, max))
+}
+
+/// A page's least and greatest values, as its header's statistics store them.
+type MinMax<'a> = (&'a [u8], &'a [u8]);
+
+/// A data page header's statistics' `min_value` and `max_value`, if it gives both: a V1 page's
+/// are in field 5 of its field 5, a V2 page's in field 8 of its field 8.
+fn statistics(header: &[u8]) -> Result<Option<MinMax<'_>>, Thrift> {
+    let mut reader = Reader::new(header);
+    let mut root = reader.structure()?;
+    while let Some(field) = root.next_field()? {
+        if !matches!(field.id, 5 | 8) || field.kind != WireType::Struct {
+            root.skip(field.kind)?;
+            continue;
+        }
+        let mut page = root.structure()?;
+        while let Some(inner) = page.next_field()? {
+            if inner.id != field.id || inner.kind != WireType::Struct {
+                page.skip(inner.kind)?;
+                continue;
+            }
+            let (mut min, mut max) = (None, None);
+            let mut stats = page.structure()?;
+            while let Some(stat) = stats.next_field()? {
+                match (stat.id, stat.kind) {
+                    (5, WireType::Binary) => max = Some(stats.binary()?),
+                    (6, WireType::Binary) => min = Some(stats.binary()?),
+                    _ => stats.skip(stat.kind)?,
+                }
+            }
+            return Ok(min.zip(max));
+        }
+    }
+    Ok(None)
 }
 
 /// Check a parsed header against its column, so that only pages this module decodes get past
@@ -111,6 +174,7 @@ fn check(h: PageHeader, column: ColumnType) -> Result<Header, Malformed> {
         Kind::Data(Data {
             rows,
             encoding,
+            bounds: None,
             physical: column.physical,
             levels,
         })

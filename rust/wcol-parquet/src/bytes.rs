@@ -75,22 +75,84 @@ pub fn unzigzag(v: u64) -> i64 {
     (v >> 1) as i64 ^ -((v & 1) as i64)
 }
 
-/// Unpack a group of 8 values of `width` bits (at most 64), packed least-significant bit first
-/// into the group's `width` bytes, as the hybrid and delta encodings both store them. The bytes
-/// are copied into a zero-padded buffer, so every value is one unaligned 128-bit read.
-pub fn unpack8(group: &[u8], width: usize, out: &mut [u64; 8]) {
+/// Unpack the group of 8 values of `W` bits (at most 64) at byte `at` of `input`, packed
+/// least-significant bit first into the group's `W` bytes, as the hybrid and delta encodings
+/// both store them. Each value is read as the little-endian word from its first byte, which
+/// holds its at most 7 + `W` bits: 64 bits wide while they fit, else 128. The words are read in
+/// place when `input` has the bytes from `at` that they span, as all but a page's last few
+/// groups do, and from a zero-padded copy otherwise. The group's own bytes must be in `input`.
+#[inline(always)]
+pub fn unpack8<const W: usize>(input: &[u8], at: usize, out: &mut [u64; 8]) {
+    const { assert!(W <= 64, "a packed value has at most 64 bits") };
+    let narrow = 7 + W <= 64;
+    // The last value's word starts at byte 7W / 8.
+    let span = 7 * W / 8 + if narrow { 8 } else { 16 };
     let mut padded = [0u8; 72];
-    padded[..width].copy_from_slice(group);
-    let mask = match width {
-        64 => u64::MAX,
-        w => (1u64 << w) - 1,
+    let window = match input.get(at..at + span) {
+        Some(bytes) => bytes,
+        None => {
+            let rest = &input[at..];
+            padded[..rest.len()].copy_from_slice(rest);
+            &padded[..span]
+        }
     };
+    let mask = u64::MAX.checked_shr(64 - W as u32).unwrap_or(0);
     for (i, value) in out.iter_mut().enumerate() {
-        let bit = i * width;
-        let word = u128::from_le_bytes(array(&padded, bit / 8));
-        *value = (word >> (bit % 8)) as u64 & mask;
+        let (byte, shift) = (i * W / 8, i * W % 8);
+        let word = match narrow {
+            true => u64::from_le_bytes(array(window, byte)) >> shift,
+            false => (u128::from_le_bytes(array(window, byte)) >> shift) as u64,
+        };
+        *value = word & mask;
     }
 }
+
+/// Unpack values of `W` bits into `out`, each through `put`, from the groups at byte `group` of
+/// `input` on, past the first group's first `skip`: a whole group at a time ([`unpack8`]).
+#[inline(always)]
+pub fn unpack<const W: usize, T>(
+    input: &[u8],
+    mut group: usize,
+    mut skip: usize,
+    mut out: &mut [T],
+    mut put: impl FnMut(u64) -> T,
+) {
+    let mut values = [0u64; 8];
+    while !out.is_empty() {
+        unpack8::<W>(input, group, &mut values);
+        let take = (8 - skip).min(out.len());
+        let (head, rest) = out.split_at_mut(take);
+        for (o, &v) in head.iter_mut().zip(&values[skip..]) {
+            *o = put(v);
+        }
+        (out, group, skip) = (rest, group + W, 0);
+    }
+}
+
+/// `$body` with `$w` a constant, the bit width `$width` (at most `$max`, 32 or 64): matched once
+/// for a run of groups, so that [`unpack`] is compiled for each width, and each value's place
+/// in its group is a constant.
+macro_rules! by_width {
+    (32, $width:expr, $w:ident => $body:expr) => {
+        $crate::bytes::by_width!(@ $width, $w => $body; 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16
+            17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32)
+    };
+    (64, $width:expr, $w:ident => $body:expr) => {
+        $crate::bytes::by_width!(@ $width, $w => $body; 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16
+            17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40 41 42 43 44
+            45 46 47 48 49 50 51 52 53 54 55 56 57 58 59 60 61 62 63 64)
+    };
+    (@ $width:expr, $w:ident => $body:expr; $($n:literal)*) => {
+        match $width {
+            $($n => {
+                const $w: usize = $n;
+                $body
+            })*
+            width => unreachable!("a bit width of {width}, past its decoder's"),
+        }
+    };
+}
+pub(crate) use by_width;
 
 #[cfg(test)]
 mod tests {
@@ -181,9 +243,14 @@ mod tests {
                     }
                 }
             }
-            let mut got = [0u64; 8];
-            unpack8(&group, width, &mut got);
-            assert_eq!(got, want, "width {width}");
+            // Alone, the group is read from a padded copy; followed by other bytes, in place.
+            let mut followed = group.clone();
+            followed.extend([0xa5; 72]);
+            for input in [&group, &followed] {
+                let mut got = [0u64; 8];
+                by_width!(64, width, W => unpack8::<W>(input, 0, &mut got));
+                assert_eq!(got, want, "width {width}, {} bytes", input.len());
+            }
         }
     }
 

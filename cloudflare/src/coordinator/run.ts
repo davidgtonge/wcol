@@ -191,6 +191,6 @@ async function runAttempt(
     { run, planReadBack: (picked) => planReadBack(ctx, prepared, picked) },
     prepared.descriptor.byteCap,
   );
-  await rememberSlots(ctx, job.jobId, invoked);
+  await rememberSlots(ctx, job.jobId, attempt, invoked);
   return answer.kind === "json" ? { jsonText: answer.text, outputs: [] } : { outputs: answer.outputs };
 }

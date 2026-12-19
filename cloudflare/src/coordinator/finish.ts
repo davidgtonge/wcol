@@ -4,6 +4,7 @@ import { type ObjectPart } from "../../../src/runtime/coordinator/run-graph.ts";
 import { outputBucket, type Prepared } from "./plan.ts";
 import { publishModel, publishParquet } from "./publish.ts";
 import { runQueryConcatFinalizer } from "./finalizer-concat.ts";
+import { updateAttempt } from "./ledger.ts";
 import { jobEnded } from "./sweep.ts";
 import {
   type CommittedObject,
@@ -17,9 +18,12 @@ import {
 } from "./record.ts";
 import type { GraphRun } from "./run.ts";
 
-/** Record the attempt's outputs: their list in R2, then each writing task as durable. */
-async function rememberOutputs(ctx: GraphJobContext, job: GraphJobRecord, graph: GraphPlan, outputs: ObjectPart[], attempt: number): Promise<void> {
-  if (outputs.length === 0) return;
+/**
+ * Record the attempt's outputs: their list in R2, then each writing task as durable, while the
+ * attempt holds the job. Whether it still did.
+ */
+async function rememberOutputs(ctx: GraphJobContext, job: GraphJobRecord, graph: GraphPlan, outputs: ObjectPart[], attempt: number): Promise<boolean> {
+  if (outputs.length === 0) return true;
   const key = outputsKey(job.jobId, attempt);
   const committed: CommittedObject[] = outputs.map(({ taskId, objectKey, bytes, rows, partitionValues }) => ({
     taskId: taskId ?? -1,
@@ -29,19 +33,22 @@ async function rememberOutputs(ctx: GraphJobContext, job: GraphJobRecord, graph:
     partitionValues,
   }));
   await outputBucket(ctx.env).put(key, JSON.stringify(committed));
-  for (const taskId of new Set(committed.map((object) => object.taskId))) {
-    const task = graph.tasks.find((item) => item.id === taskId);
-    const row: DurableTaskRow = {
-      taskId,
-      slot: task?.slot,
-      state: "durable",
-      executionAttempt: attempt,
-      requestCount: task?.requestCount ?? 0,
-      fetchedBytes: task?.fetchedBytes ?? 0,
-      outputsKey: key,
-    };
-    await ctx.store.put(taskKey(job.jobId, taskId), row);
-  }
+  const held = await updateAttempt(ctx, job.jobId, attempt, async (_record, txn) => {
+    for (const taskId of new Set(committed.map((object) => object.taskId))) {
+      const task = graph.tasks.find((item) => item.id === taskId);
+      const row: DurableTaskRow = {
+        taskId,
+        slot: task?.slot,
+        state: "durable",
+        executionAttempt: attempt,
+        requestCount: task?.requestCount ?? 0,
+        fetchedBytes: task?.fetchedBytes ?? 0,
+        outputsKey: key,
+      };
+      await txn.put(taskKey(job.jobId, taskId), row);
+    }
+  });
+  return held !== undefined;
 }
 
 /**
@@ -63,7 +70,7 @@ export async function finishPrepared(
 ): Promise<Committed> {
   const latest = requireJobRecord(await ctx.store.get(jobKey(job.jobId)));
   if (latest.executionAttempt !== attempt) return SUPERSEDED;
-  if (prepared.graph) await rememberOutputs(ctx, job, prepared.graph, ran.outputs, attempt);
+  if (prepared.graph && !(await rememberOutputs(ctx, job, prepared.graph, ran.outputs, attempt))) return SUPERSEDED;
   if (prepared.plan.kind === "model") {
     if (!ran.model) throw new Error("iterative model execution returned no model artifact");
     await publishModel(ctx, job, attempt, prepared.plan.name, ran.model.artifact, ran.model.summary);
@@ -74,17 +81,12 @@ export async function finishPrepared(
     if (text === undefined) throw new Error("json job execution returned no result");
     const key = `_jobs/${job.jobId}/result.json`;
     if (!sync) await outputBucket(ctx.env).put(key, text);
-    let committed = false;
-    await ctx.transaction(async (txn) => {
-      const record = requireJobRecord(await txn.get(jobKey(job.jobId)));
-      if (record.executionAttempt !== attempt || record.state === "completed" || record.state === "failed") return;
+    const committed = await updateAttempt(ctx, job.jobId, attempt, (record) => {
       record.state = "completed";
       delete record.error;
+      delete record.errorClass;
       if (!sync) record.resultKey = key;
       record.leaseUntil = 0;
-      record.updatedAt = Date.now();
-      await txn.put(jobKey(job.jobId), record);
-      committed = true;
     });
     if (!committed) return SUPERSEDED;
     await jobEnded(ctx, job.jobId, []);

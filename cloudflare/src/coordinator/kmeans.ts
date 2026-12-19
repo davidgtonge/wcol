@@ -70,7 +70,7 @@ export async function runKMeansModel(
     stub: graphNodeStub(ctx.env, job.jobId, attempt, slots[index]!),
   }));
   const releaseResidents = () => Promise.allSettled(residentNodes.map(({ stub }) => opening(() => stub.releaseResidentKMeans(common))));
-  await rememberSlots(ctx, job.jobId, slots);
+  await rememberSlots(ctx, job.jobId, attempt, slots);
   const loadedResults = await report.timeline.span("iterativeLoad", {}, () => Promise.allSettled(residentNodes.map(({ task, slot, stub }) => opening(async () => ({
     slot,
     taskId: task.id,

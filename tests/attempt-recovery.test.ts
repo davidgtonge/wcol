@@ -1,8 +1,9 @@
 import { strict as assert } from "node:assert";
 import { describe, it } from "node:test";
-import { recordFailure, updateAttempt } from "../cloudflare/src/coordinator/ledger.ts";
+import { recordFailure } from "../cloudflare/src/coordinator/ledger.ts";
 import { finishPublication, publishParquet } from "../cloudflare/src/coordinator/publish.ts";
 import { decideRetry, type GraphJobContext, type GraphJobRecord, jobKey, MAX_ATTEMPTS } from "../cloudflare/src/coordinator/record.ts";
+import { rememberSlots } from "../cloudflare/src/coordinator/slots.ts";
 import { inlineDelivery } from "../cloudflare/src/coordinator/submit.ts";
 import { WcolError } from "../src/runtime/error-class.ts";
 
@@ -89,7 +90,7 @@ const part = { objectKey: "out/part.parquet", bytes: 3, taskId: 1, parts: 1, par
 describe("an attempt's writes to its job", () => {
   it("change nothing once a later attempt holds the job", async () => {
     const { ctx, job } = coordinator(record({ executionAttempt: 2, nodeCount: 4 }));
-    assert.equal(await updateAttempt(ctx, "job", 1, (job) => void (job.nodeCount = 2)), undefined);
+    await rememberSlots(ctx, "job", 1, [0, 1]);
     assert.equal(job().nodeCount, 4);
     assert.deepEqual(await recordFailure(ctx, "job", 1, new Error("late")), { kind: "superseded" });
     assert.equal(job().failedAttempts, 0);

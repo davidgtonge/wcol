@@ -9,9 +9,9 @@ import { createLimiter } from "../../../src/runtime/concurrency.ts";
 import { jobSources, type JobSources } from "../../../src/runtime/coordinator/plan-dispatch.ts";
 import type { StageSpan, StageSummary } from "../../../src/runtime/coordinator/stage-timeline.ts";
 import type { AttemptUsage } from "../../../src/runtime/coordinator/attempt-usage.ts";
-import { FATAL_TASK_MARK, isFatalTaskError } from "../../../src/runtime/coordinator/task-errors.ts";
 import { shouldArmAlarm, sinkTaskIds, sinksToReplay, type GraphPlan } from "../../../src/runtime/coordinator/job-replay.ts";
-import { preferHashFailure, type ObjectPart } from "../../../src/runtime/coordinator/run-graph.ts";
+import type { ObjectPart } from "../../../src/runtime/coordinator/run-graph.ts";
+import { classOf, WcolError } from "../../../src/runtime/error-class.ts";
 import { sha256Hex } from "../digest.ts";
 import { r2Bucket } from "../node/node.ts";
 import type { R2OutputBucket } from "../r2.ts";
@@ -28,21 +28,23 @@ import {
   unpinned,
   writeImmutable,
 } from "./plan.ts";
-import { failJob } from "./publish.ts";
+import { finishPublication } from "./publish.ts";
 import { type Committed, finishPrepared, SUPERSEDED } from "./finish.ts";
+import { recordFailure, updateAttempt } from "./ledger.ts";
 import { startRenewal } from "./renewal.ts";
 import { runPrepared } from "./run.ts";
 import {
   ALARM_MS,
   type CommittedObject,
+  decideRetry,
   readDurableRow,
   errorMessage,
   type GraphJobContext,
   type GraphJobRecord,
   idempotencyKey,
+  jobHasEnded,
   jobKey,
   LEASE_MS,
-  MAX_ATTEMPTS,
   readJobRecord,
   requireJobRecord,
   taskKey,
@@ -65,16 +67,16 @@ function jsonText(body: string, status = 200): Response {
 
 /**
  * Claim `attempt`, fenced on the previous one still being current: an alarm and an in-process
- * retry cannot both claim the same attempt. `failed`: the previous attempt failed here, and
- * counts against the job; `lost`: its coordinator went away mid-run, which does not.
+ * retry cannot both claim the same attempt. A failed attempt was counted when its failure was
+ * recorded (`recordFailure`); a lost one, whose coordinator went away mid-run, is not. A job
+ * whose publication began is finished by publishing, not by another attempt.
  */
-async function claimAttempt(ctx: GraphJobContext, jobId: string, attempt: number, previous: "failed" | "lost"): Promise<boolean> {
+async function claimAttempt(ctx: GraphJobContext, jobId: string, attempt: number): Promise<boolean> {
   return ctx.transaction(async (txn) => {
     const current = requireJobRecord(await txn.get(jobKey(jobId)));
-    if (current.executionAttempt !== attempt - 1 || current.state === "completed" || current.state === "failed") return false;
+    if (current.executionAttempt !== attempt - 1 || jobHasEnded(current) || current.publishing !== undefined) return false;
     current.executionAttempt = attempt;
     current.state = "running";
-    if (previous === "failed") current.failedAttempts += 1;
     current.leaseUntil = Date.now() + LEASE_MS;
     current.updatedAt = Date.now();
     await txn.put(jobKey(jobId), current);
@@ -103,17 +105,14 @@ async function runClaimedAttempt(
 ): Promise<Committed> {
   const renewal = startRenewal(ctx, jobId, attempt);
   try {
-    const latest = requireJobRecord(await ctx.store.get(jobKey(jobId)));
-    if (latest.executionAttempt !== attempt) return SUPERSEDED;
-    latest.state = "running";
-    latest.leaseUntil = Date.now() + LEASE_MS;
-    latest.updatedAt = Date.now();
-    await ctx.store.put(jobKey(jobId), latest);
+    const latest = await updateAttempt(ctx, jobId, attempt, (record) => {
+      record.state = "running";
+      record.leaseUntil = Date.now() + LEASE_MS;
+    });
+    if (!latest) return SUPERSEDED;
     const ran = await runPrepared(ctx, latest, prepared, attempt, options.failTaskId, renewal.stalled, options.planSpan);
     await options.beforeCommit?.();
-    const after = requireJobRecord(await ctx.store.get(jobKey(jobId)));
-    if (after.executionAttempt !== attempt) return SUPERSEDED;
-    return await finishPrepared(ctx, after, prepared, ran, attempt, options.deliverInline());
+    return await finishPrepared(ctx, latest, prepared, ran, attempt, options.deliverInline());
   } finally {
     renewal.stop();
     // The attempt's coordinator sessions die with it, and a trap must not reach the next one.
@@ -181,14 +180,17 @@ async function publishSurvivors(ctx: GraphJobContext, record: GraphJobRecord, pr
   const outputs: ObjectPart[] = sinkTaskIds(graph).flatMap((taskId) => (survivors.get(taskId) ?? []).map((object) => ({ ...object, parts: 1 })));
   await finishPrepared(ctx, record, prepared, { outputs }, record.executionAttempt, false);
   const terminal = requireJobRecord(await ctx.store.get(jobKey(record.jobId)));
-  if (terminal.state === "completed" || terminal.state === "failed") await ctx.deleteAlarm().catch(() => {});
+  if (jobHasEnded(terminal)) await ctx.deleteAlarm().catch(() => {});
   return true;
 }
 
-/** Alarm entry: continue a job whose attempt was lost. Reschedules itself after a recoverable failure. */
+/**
+ * Alarm entry: continue a job whose attempt was lost, as `decideRetry` decides for a lost
+ * attempt: finish the publication it began, claim the next attempt, or fail the job.
+ */
 export async function recoverGraphJob(ctx: GraphJobContext): Promise<void> {
   const record = await storedJob(ctx);
-  if (!record || record.state === "completed" || record.state === "failed") {
+  if (!record || jobHasEnded(record)) {
     await ctx.deleteAlarm().catch(() => {});
     return;
   }
@@ -196,58 +198,48 @@ export async function recoverGraphJob(ctx: GraphJobContext): Promise<void> {
     await arm(ctx, record.leaseUntil);
     return;
   }
+  const lost = record.executionAttempt;
   try {
-    if (!record.graphDigest) {
-      await failJob(ctx, record.jobId, "job record has no graph digest");
-      return;
-    }
+    if (!record.graphDigest) throw new WcolError("bug", "job record has no graph digest");
     const descriptor = await loadDescriptor(ctx, record.jobId, record.graphDigest);
     if (!(await pinsMatch(ctx, descriptor))) {
-      await failJob(ctx, record.jobId, "source object changed since the job was planned");
+      throw new WcolError("bad_input", "source object changed since the job was planned");
+    }
+    const next = decideRetry(record, "retryable");
+    if (next.kind === "publish") {
+      if (!descriptor.bucket || descriptor.prefix === undefined) throw new WcolError("bug", "publishing job has no output location");
+      await finishPublication(ctx, record, descriptor.prefix, descriptor.bucket);
       return;
     }
+    // Outputs that all survived are published whatever the attempts left.
     const prepared = await loadPrepared(ctx, record.jobId, descriptor, record.graphDigest);
     if (await publishSurvivors(ctx, record, prepared)) return;
-    if (record.error && isFatalTaskError(record.error)) {
-      await failJob(ctx, record.jobId, record.error);
+    if (next.kind === "fail") {
+      await recordFailure(ctx, record.jobId, lost, new WcolError("retryable", `attempt ${lost} was lost`));
       return;
     }
-    const attempt = record.executionAttempt + 1;
-    if (attempt > MAX_ATTEMPTS) {
-      await failJob(ctx, record.jobId, `failed after ${MAX_ATTEMPTS} attempts`);
-      return;
-    }
-    if (!(await claimAttempt(ctx, record.jobId, attempt, "lost"))) return;
+    const attempt = lost + 1;
+    if (!(await claimAttempt(ctx, record.jobId, attempt))) return;
     // The alarm invocation itself is limited to 15 minutes. The attempt keeps running
     // on waitUntil, and the durable alarm the claim set fires again if that invocation is cut.
     ctx.waitUntil(
       runClaimedAttempt(ctx, record.jobId, prepared, attempt, { deliverInline: () => false }).catch((error) =>
-        recordRecoveryFailure(ctx, record.jobId, error),
+        recoveryFailed(ctx, record.jobId, attempt, error),
       ),
     );
   } catch (error) {
-    await recordRecoveryFailure(ctx, record.jobId, error);
+    await recoveryFailed(ctx, record.jobId, lost, error);
   }
 }
 
 /**
- * Note a failed recovery and re-arm the alarm, or fail the job. Counting here matters: a
- * failure before an attempt is claimed (a missing descriptor, an unreachable source) never
- * advances `executionAttempt`, so the attempt limit alone would re-arm forever.
+ * Record a failed recovery, and re-arm the alarm unless the job failed. A failure before an
+ * attempt is claimed (a missing descriptor, an unreachable source) counts against the lost
+ * attempt: it never advances `executionAttempt`, so the attempt limit alone would re-arm forever.
  */
-async function recordRecoveryFailure(ctx: GraphJobContext, jobId: string, error: unknown): Promise<void> {
-  const current = readJobRecord(await ctx.store.get(jobKey(jobId)));
-  if (!current || current.state === "completed" || current.state === "failed") return;
-  const message = errorMessage(error);
-  if (isFatalTaskError(message) || current.failedAttempts + 1 >= MAX_ATTEMPTS) {
-    await failJob(ctx, jobId, isFatalTaskError(message) ? message : `failed after ${MAX_ATTEMPTS} attempts: ${message}`);
-    return;
-  }
-  current.error = message;
-  current.failedAttempts += 1;
-  current.updatedAt = Date.now();
-  await ctx.store.put(jobKey(jobId), current);
-  await arm(ctx);
+async function recoveryFailed(ctx: GraphJobContext, jobId: string, attempt: number, error: unknown): Promise<void> {
+  const next = await recordFailure(ctx, jobId, attempt, error);
+  if (next.kind === "attempt" || next.kind === "publish") await arm(ctx);
 }
 
 // --- submission --------------------------------------------------------------------------------
@@ -320,7 +312,7 @@ export async function submitGraphJob(ctx: GraphJobContext, request: JobRequest):
     sources = jobSources(await ctx.wasm.load(), request.body);
   } catch (error) {
     ctx.wasm.reset();
-    return json({ error: errorMessage(error) }, 400);
+    return json({ error: errorMessage(error), errorClass: classOf(error) }, 400);
   }
   const refused = refuseUrlSources(sources.sources, jobLimits(ctx.env));
   if (refused) return json({ error: refused }, 400);
@@ -341,7 +333,7 @@ export async function submitGraphJob(ctx: GraphJobContext, request: JobRequest):
     ({ prepared, reducers } = await planReducers(ctx, request, pinned, fingerprint));
   } catch (error) {
     ctx.wasm.reset();
-    return json({ error: errorMessage(error) }, 400);
+    return json({ error: errorMessage(error), errorClass: classOf(error) }, 400);
   }
   if (prepared.plan.kind === "model") {
     const existing = await ctx.env.OUTPUT?.get(`_models/${prepared.plan.name}/model.json`);
@@ -389,79 +381,115 @@ export async function submitGraphJob(ctx: GraphJobContext, request: JobRequest):
     const status = await graphJobStatus(ctx, existingId);
     return json({ ...status, idempotent: true });
   }
-  // Descriptor + graph in R2 exist only for recovery. Write them beside the first
-  // attempt rather than before it; the attempt waits for them only before it commits.
-  const immutable = writeImmutable(ctx.env, jobId, prepared, digest).then(
-    () => undefined,
-    (error: unknown) => error,
-  );
-  const recoverable = async (): Promise<void> => {
-    const failed = await immutable;
-    // Not retryable: another attempt would commit a job that cannot be recovered either.
-    if (failed !== undefined) throw new Error(`${FATAL_TASK_MARK} recovery artefacts not written: ${errorMessage(failed)}`);
+  // Descriptor + graph in R2 exist only for recovery. Write them beside the first attempt
+  // rather than before it; an attempt waits for them only before it commits, and writes them
+  // again (they are create-once) when they were not written.
+  const writeArtefacts = (): Promise<void> => {
+    const written = writeImmutable(ctx.env, jobId, prepared, digest);
+    written.catch(() => undefined);
+    return written;
   };
-  const deadline = prepared.plan.kind === "json" ? ctx.settings.jobSyncMs : 0;
-  // A json job that will not answer on this request must leave its body in R2.
-  let deliverInline = prepared.plan.kind === "json" && deadline > 0;
+  let artefacts = writeArtefacts();
+  const recoverable = async (): Promise<void> => {
+    try {
+      await artefacts;
+    } catch (error) {
+      artefacts = writeArtefacts();
+      throw new Error(`recovery artefacts not written: ${errorMessage(error)}`);
+    }
+  };
+  const delivery = inlineDelivery(prepared.plan.kind === "json" ? ctx.settings.jobSyncMs : 0);
 
   const finished = (async (): Promise<Committed> => {
-    let last: unknown;
-    for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+    for (let attempt = 1; ; attempt++) {
       try {
         // The alarm may have claimed a later attempt, or ended the job, meanwhile.
-        if (attempt > 1 && !(await claimAttempt(ctx, jobId, attempt, "failed"))) return SUPERSEDED;
+        if (attempt > 1 && !(await claimAttempt(ctx, jobId, attempt))) return SUPERSEDED;
         return await runClaimedAttempt(ctx, jobId, prepared, attempt, {
           failTaskId: request.failTaskId,
           planSpan: attempt === 1 ? planSpan : undefined,
           beforeCommit: recoverable,
-          deliverInline: () => deliverInline,
+          deliverInline: delivery.answerInline,
         });
       } catch (error) {
-        last = preferHashFailure(last, error);
-        const message = errorMessage(last);
-        if (isFatalTaskError(message) || message.includes("stalled:") || attempt >= MAX_ATTEMPTS) {
-          const terminal = isFatalTaskError(message) || message.includes("stalled:")
-            ? message
-            : `failed after ${MAX_ATTEMPTS} attempts: ${message}`;
-          await failJob(ctx, jobId, terminal);
-          throw last;
+        delivery.attemptFailed();
+        const next = await recordFailure(ctx, jobId, attempt, error);
+        switch (next.kind) {
+          case "attempt":
+            continue;
+          case "publish":
+            // Recovery finishes the publication the attempt began.
+            await arm(ctx, Date.now());
+            return SUPERSEDED;
+          case "superseded":
+            return SUPERSEDED;
+          case "fail":
+            throw error;
         }
       }
     }
-    throw last;
   })();
 
   if (prepared.plan.kind !== "json") {
-    ctx.waitUntil(finished.catch((error) => settleBackground(ctx, jobId, error)));
+    ctx.waitUntil(finished.catch((error) => settleBackground(jobId, error)));
     return json({ jobId, kind: prepared.plan.kind, state: "accepted" }, 202);
   }
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const timeout = new Promise<"timeout">((resolve) => {
-    if (deadline <= 0) resolve("timeout");
-    else {
-      timer = setTimeout(() => {
-        deliverInline = false;
-        resolve("timeout");
-      }, deadline);
-    }
-  });
   try {
-    const outcome = await Promise.race([timeout, finished]);
+    const outcome = await Promise.race([delivery.timedOut, finished]);
     if (outcome !== "timeout") return jsonAnswer(requireJobRecord(await ctx.store.get(jobKey(jobId))), outcome);
   } catch (error) {
-    return json({ jobId, error: errorMessage(error) }, 500);
+    return json({ jobId, error: errorMessage(error), errorClass: classOf(error) }, 500);
   } finally {
-    clearTimeout(timer);
+    delivery.stop();
   }
-  // The deadline can pass after the attempt chose to answer inline, so it may finish with the
-  // rows only in memory: keep them for `GET /jobs/:id`.
-  const settled = finished.then(
-    (outcome) => (outcome.kind === "json" ? keepInlineResult(ctx, jobId, outcome.text) : undefined),
-    (error) => settleBackground(ctx, jobId, error),
-  );
-  ctx.waitUntil(settled);
+  ctx.waitUntil(finished.catch((error) => settleBackground(jobId, error)));
   if (record.syncOnly) return json({ jobId, error: "unpinned source cannot be recovered" }, 500);
   return json({ jobId, kind: "json", state: "running" }, 202);
+}
+
+/**
+ * Whether a JSON job's rows are answered on its request. An attempt's commit asks, and from
+ * then the request waits for that attempt, past its deadline; once the deadline passes with no
+ * attempt answering, every commit stores its rows in R2 first. So a job is never completed with
+ * its rows only in memory and no request waiting for them.
+ */
+export function inlineDelivery(deadlineMs: number): {
+  /** At a commit: whether this request answers the rows. */
+  answerInline: () => boolean;
+  /** The attempt that asked failed: the next one asks again. */
+  attemptFailed: () => void;
+  /** Resolves once the deadline passed with no attempt answering inline. */
+  timedOut: Promise<"timeout">;
+  stop: () => void;
+} {
+  let choice: "open" | "inline" | "stored" = "open";
+  let deadlinePassed = false;
+  let resolveTimedOut: (value: "timeout") => void = () => undefined;
+  const timedOut = new Promise<"timeout">((resolve) => (resolveTimedOut = resolve));
+  const store = (): void => {
+    if (choice !== "open") return;
+    choice = "stored";
+    resolveTimedOut("timeout");
+  };
+  const passDeadline = (): void => {
+    deadlinePassed = true;
+    store();
+  };
+  const timer = deadlineMs > 0 ? setTimeout(passDeadline, deadlineMs) : undefined;
+  if (deadlineMs <= 0) passDeadline();
+  return {
+    answerInline: () => {
+      if (choice === "open") choice = "inline";
+      return choice === "inline";
+    },
+    attemptFailed: () => {
+      if (choice !== "inline") return;
+      choice = "open";
+      if (deadlinePassed) store();
+    },
+    timedOut,
+    stop: () => clearTimeout(timer),
+  };
 }
 
 /**
@@ -483,25 +511,12 @@ function jsonAnswer(record: GraphJobRecord, outcome: Committed): Response {
   }
 }
 
-/** Store a completed JSON result that was meant for the request, unless it is stored already. */
-async function keepInlineResult(ctx: GraphJobContext, jobId: string, text: string): Promise<void> {
-  const current = readJobRecord(await ctx.store.get(jobKey(jobId)));
-  if (!current || current.state !== "completed" || current.resultKey || !ctx.env.OUTPUT) return;
-  const key = `_jobs/${jobId}/result.json`;
-  await ctx.env.OUTPUT.put(key, text);
-  await ctx.transaction(async (txn) => {
-    const record = requireJobRecord(await txn.get(jobKey(jobId)));
-    if (record.state !== "completed" || record.resultKey) return;
-    record.resultKey = key;
-    record.updatedAt = Date.now();
-    await txn.put(jobKey(jobId), record);
-  });
-}
-
-async function settleBackground(ctx: GraphJobContext, jobId: string, error: unknown): Promise<void> {
-  const current = readJobRecord(await ctx.store.get(jobKey(jobId)));
-  if (!current || current.state === "completed" || current.state === "failed") return;
-  await failJob(ctx, jobId, errorMessage(error));
+/**
+ * A job's attempts ended without answering a request. Each failure was recorded on the job, or
+ * recording it failed: then the job keeps its lease, and alarm recovery takes it when that ends.
+ */
+function settleBackground(jobId: string, error: unknown): void {
+  console.warn(JSON.stringify({ event: "job_settled_in_background", jobId, error: errorMessage(error), errorClass: classOf(error) }));
 }
 
 /** `GET /jobs/:id`. A live lease with no alarm is not treated as stranded. */

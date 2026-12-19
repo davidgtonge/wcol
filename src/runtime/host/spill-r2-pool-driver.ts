@@ -3,7 +3,7 @@ import type { PoolWasm } from "./wasm-stream.ts";
 import type { WcolHost } from "./host-types.ts";
 import type { R2MultipartUpload, R2OutputBucket, R2UploadedPart } from "./ports/r2-bucket.ts";
 import { decodeRunPutOpen, decodeRunReadOpen, type RunPutPart } from "./ports/r2-spill-put.ts";
-import { readWasmLastError } from "./wasm.ts";
+import { wasmLastError } from "./wasm.ts";
 import { createLimiter } from "../concurrency.ts";
 
 export const SPILL_OP_RUN_PUT = 5;
@@ -365,7 +365,7 @@ export function createPoolSpillDriver(
           // Write into the pool's reused read buffer: a fresh Wasm allocation per read
           // fragmented linear memory during the merge. Fill it before any other Wasm call.
           const slot = wasm.wcs_sp_spill_read_slot(handle, bytes.byteLength);
-          if (!slot) throw new Error(readWasmLastError(wasm, "spill read slot failed"));
+          if (!slot) throw wasmLastError(wasm, "spill read slot failed");
           viewAt(wasm.memory, slot, bytes.byteLength).set(bytes);
           completeSpill(wasm, handle, true);
         } catch (error) {

@@ -1,0 +1,176 @@
+import { strict as assert } from "node:assert";
+import { describe, it } from "node:test";
+import { recordFailure, updateAttempt } from "../cloudflare/src/coordinator/ledger.ts";
+import { finishPublication, publishParquet } from "../cloudflare/src/coordinator/publish.ts";
+import { decideRetry, type GraphJobContext, type GraphJobRecord, jobKey, MAX_ATTEMPTS } from "../cloudflare/src/coordinator/record.ts";
+import { inlineDelivery } from "../cloudflare/src/coordinator/submit.ts";
+import { WcolError } from "../src/runtime/error-class.ts";
+
+function record(change: Partial<GraphJobRecord> = {}): GraphJobRecord {
+  return {
+    jobId: "job",
+    kind: "parquet",
+    state: "running",
+    executionAttempt: 1,
+    failedAttempts: 0,
+    nodeCount: 1,
+    createdAt: 1,
+    updatedAt: 1,
+    ...change,
+  };
+}
+
+describe("decideRetry", () => {
+  it("fails at once on a failure that another attempt would meet again", () => {
+    for (const errorClass of ["refused", "bad_input", "bug"] as const) {
+      assert.deepEqual(decideRetry(record(), errorClass), { kind: "fail", exhausted: false });
+    }
+  });
+
+  it("retries an infrastructure failure until the attempts run out", () => {
+    assert.deepEqual(decideRetry(record({ failedAttempts: 1 }), "retryable"), { kind: "attempt" });
+    assert.deepEqual(decideRetry(record({ failedAttempts: MAX_ATTEMPTS }), "retryable"), { kind: "fail", exhausted: true });
+    assert.deepEqual(decideRetry(record({ executionAttempt: MAX_ATTEMPTS }), "retryable"), { kind: "fail", exhausted: true });
+  });
+
+  it("finishes a publication that began rather than running another attempt", () => {
+    assert.deepEqual(decideRetry(record({ executionAttempt: MAX_ATTEMPTS, publishing: MAX_ATTEMPTS }), "retryable"), {
+      kind: "publish",
+    });
+  });
+});
+
+/** Coordinator storage in memory, and one R2 bucket, `output`, whose `put` may be made to fail. */
+function coordinator(initial: GraphJobRecord) {
+  const rows = new Map<string, unknown>([[jobKey(initial.jobId), structuredClone(initial)]]);
+  const objects = new Map<string, string>();
+  const store = {
+    async get(key: string) {
+      return structuredClone(rows.get(key));
+    },
+    async put(key: string, value: unknown) {
+      rows.set(key, structuredClone(value));
+    },
+  };
+  const io = { failPut: (_key: string): boolean => false, alarms: 0 };
+  const bucket = {
+    async put(key: string, body: string, options?: { onlyIf?: { etagDoesNotMatch?: string } }) {
+      if (options?.onlyIf && objects.has(key)) return null;
+      objects.set(key, body);
+      // The write landed; only its answer is lost.
+      if (io.failPut(key)) throw new Error(`network connection lost putting ${key}`);
+      return { etag: key };
+    },
+    async get(key: string) {
+      const body = objects.get(key);
+      return body === undefined ? null : { body: new Uint8Array(), text: async () => body };
+    },
+    async list() {
+      return { objects: [], truncated: false };
+    },
+    async delete() {},
+  };
+  const ctx = {
+    env: { OUTPUT: bucket },
+    store,
+    transaction: async <T>(run: (txn: typeof store) => Promise<T>) => run(store),
+    async setAlarm() {
+      io.alarms += 1;
+    },
+    async deleteAlarm() {},
+    waitUntil() {},
+  } as unknown as GraphJobContext;
+  const job = () => rows.get(jobKey(initial.jobId)) as GraphJobRecord;
+  return { ctx, job, objects, io };
+}
+
+const part = { objectKey: "out/part.parquet", bytes: 3, taskId: 1, parts: 1, partitionValues: [] as [] };
+
+describe("an attempt's writes to its job", () => {
+  it("change nothing once a later attempt holds the job", async () => {
+    const { ctx, job } = coordinator(record({ executionAttempt: 2, nodeCount: 4 }));
+    assert.equal(await updateAttempt(ctx, "job", 1, (job) => void (job.nodeCount = 2)), undefined);
+    assert.equal(job().nodeCount, 4);
+    assert.deepEqual(await recordFailure(ctx, "job", 1, new Error("late")), { kind: "superseded" });
+    assert.equal(job().failedAttempts, 0);
+    assert.equal(job().error, undefined);
+  });
+
+  it("count each failure once, and fail the job when the attempts run out", async () => {
+    const { ctx, job } = coordinator(record({ executionAttempt: MAX_ATTEMPTS, failedAttempts: MAX_ATTEMPTS - 1 }));
+    const next = await recordFailure(ctx, "job", MAX_ATTEMPTS, new Error("connection reset"));
+    assert.deepEqual(next, { kind: "fail", exhausted: true });
+    assert.equal(job().state, "failed");
+    assert.equal(job().failedAttempts, MAX_ATTEMPTS);
+    assert.equal(job().error, `failed after ${MAX_ATTEMPTS} attempts: connection reset`);
+    assert.equal(job().errorClass, "retryable");
+  });
+
+  it("fail the job at once on a stall, whoever records it", async () => {
+    const stall = new WcolError("bug", "stalled: no task progress for 1000ms");
+    const { ctx, job } = coordinator(record());
+    assert.deepEqual(await recordFailure(ctx, "job", 1, stall), { kind: "fail", exhausted: false });
+    // The attempt's abort then fails it again: the job stays failed with the stall.
+    assert.deepEqual(await recordFailure(ctx, "job", 1, new Error("transport EOF")), { kind: "fail", exhausted: false });
+    assert.equal(job().state, "failed");
+    assert.equal(job().error, stall.message);
+    assert.equal(job().errorClass, "bug");
+  });
+});
+
+describe("Parquet publication", () => {
+  it("completes after a failure past the pointer write, by publishing that attempt's manifest", async () => {
+    const { ctx, job, objects, io } = coordinator(record({ executionAttempt: MAX_ATTEMPTS, failedAttempts: 0 }));
+    io.failPut = (key) => key === "out/_manifest.json";
+    const lost = await publishParquet(ctx, job(), "out/", "output", [part], MAX_ATTEMPTS).catch((error: unknown) => error);
+    assert.ok(lost instanceof Error);
+    assert.equal(job().state, "running");
+    assert.equal(job().publishing, MAX_ATTEMPTS);
+    assert.ok(objects.has("out/_manifest.json"));
+
+    assert.deepEqual(await recordFailure(ctx, "job", MAX_ATTEMPTS, lost), { kind: "publish" });
+    io.failPut = () => false;
+    await finishPublication(ctx, job(), "out/", "output");
+    assert.equal(job().state, "completed");
+    assert.equal(job().manifestKey, `_jobs/job/a${MAX_ATTEMPTS}/manifest.json`);
+    assert.equal(job().outputObjects, 1);
+    assert.equal(job().outputBytes, 3);
+    assert.equal(job().publishing, undefined);
+  });
+
+  it("fails for good when the pointer names another job's result", async () => {
+    const { ctx, job, objects } = coordinator(record());
+    objects.set("out/_manifest.json", JSON.stringify({ jobId: "other", parts: [{ attempt: 1, objectKey: "old", bytes: 1 }] }));
+    const error = await publishParquet(ctx, job(), "out/", "output", [part], 1).catch((failure: unknown) => failure);
+    assert.match(String(error), /published pointer out\/_manifest.json already exists/);
+    assert.deepEqual(await recordFailure(ctx, "job", 1, error), { kind: "fail", exhausted: false });
+    assert.equal(job().state, "failed");
+  });
+});
+
+describe("inline JSON delivery", () => {
+  const passed = (ms: number) => new Promise<"passed">((resolve) => setTimeout(() => resolve("passed"), ms));
+
+  it("keeps waiting for an attempt that chose to answer inline when the deadline passes", async () => {
+    const delivery = inlineDelivery(5);
+    assert.equal(delivery.answerInline(), true);
+    assert.equal(await Promise.race([delivery.timedOut, passed(30)]), "passed");
+    assert.equal(delivery.answerInline(), true);
+    delivery.stop();
+  });
+
+  it("stores the rows of every attempt after the deadline once the inline one failed", async () => {
+    const delivery = inlineDelivery(5);
+    assert.equal(delivery.answerInline(), true);
+    await passed(20);
+    delivery.attemptFailed();
+    assert.equal(await delivery.timedOut, "timeout");
+    assert.equal(delivery.answerInline(), false);
+  });
+
+  it("stores the rows when the request does not wait", async () => {
+    const delivery = inlineDelivery(0);
+    assert.equal(await delivery.timedOut, "timeout");
+    assert.equal(delivery.answerInline(), false);
+  });
+});

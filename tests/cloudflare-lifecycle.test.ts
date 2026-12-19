@@ -127,7 +127,7 @@ describe("job publication", () => {
     );
     await assert.rejects(
       () => publishParquet(ctx, record, "out/", "output", [part()], 1),
-      /published pointer already exists/,
+      /published pointer out\/_manifest.json already exists/,
     );
     assert.equal(stored.state, "running");
   });
@@ -145,7 +145,7 @@ describe("job publication", () => {
     assert.equal(publishedPointerMatches(JSON.stringify(manifest), "job", 1), true);
     await publishParquet(ctx, record, "out/", "output", [part()], 1);
     assert.equal(stored.state, "completed");
-    assert.equal(stored.manifestKey, "_jobs/job/manifest.json");
+    assert.equal(stored.manifestKey, "_jobs/job/a1/manifest.json");
   });
 
   it("publishes model artifacts create-once and records status metadata", async () => {

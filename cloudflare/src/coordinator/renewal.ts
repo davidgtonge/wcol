@@ -5,6 +5,7 @@
  * `beatingYield` for work on this coordinator); no telemetry.
  */
 import { attemptKey } from "../../../src/runtime/coordinator/unit-claims.ts";
+import { WcolError } from "../../../src/runtime/error-class.ts";
 import { eventLoopYield } from "../node/program.ts";
 import { ALARM_MS, errorMessage, type GraphJobContext, jobKey, LEASE_MS, readJobRecord, RENEW_MS } from "./record.ts";
 
@@ -41,12 +42,16 @@ export function untilStall(lastBeat: number, now: number, stallMs: number): numb
   return Math.max(0, lastBeat + stallMs - now);
 }
 
-export type Renewal = { stop: () => void; stalled: Promise<string> };
+/**
+ * `stalled` resolves when no task has beaten for a stall window. A stall is a bug, never
+ * retried: an attempt whose infrastructure failed fails that RPC instead of going quiet.
+ */
+export type Renewal = { stop: () => void; stalled: Promise<WcolError> };
 
 export function startRenewal(ctx: GraphJobContext, jobId: string, attempt: number): Renewal {
   let stopped = false;
-  let resolveStall: (reason: string) => void = () => undefined;
-  const stalled = new Promise<string>((resolve) => {
+  let resolveStall: (stall: WcolError) => void = () => undefined;
+  const stalled = new Promise<WcolError>((resolve) => {
     resolveStall = resolve;
   });
   const { stallMs } = ctx.settings;
@@ -61,7 +66,7 @@ export function startRenewal(ctx: GraphJobContext, jobId: string, attempt: numbe
       watchdog = setTimeout(watch, left);
       return;
     }
-    resolveStall(`stalled: no task progress for ${stallMs}ms`);
+    resolveStall(new WcolError("bug", `stalled: no task progress for ${stallMs}ms`));
   };
   let watchdog = setTimeout(watch, stallMs);
   const timer = setInterval(() => {
@@ -94,14 +99,3 @@ export function startRenewal(ctx: GraphJobContext, jobId: string, attempt: numbe
   };
 }
 
-export async function recordStall(ctx: GraphJobContext, jobId: string, attempt: number, reason: string): Promise<void> {
-  await ctx.transaction(async (txn) => {
-    const current = readJobRecord(await txn.get(jobKey(jobId)));
-    if (!current || current.executionAttempt !== attempt) return;
-    if (current.state === "completed" || current.state === "failed") return;
-    if (current.error?.includes("stalled:")) return;
-    current.error = reason;
-    current.updatedAt = Date.now();
-    await txn.put(jobKey(jobId), current);
-  });
-}

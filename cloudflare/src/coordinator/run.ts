@@ -16,6 +16,7 @@ import { outputBucket, planReadBack, type Prepared, readSources } from "./plan.t
 import { exportSink } from "../../../src/runtime/host/hive-upload-sink.ts";
 import { createInProcessRemote, type TaskSink } from "../../../src/runtime/host/in-process.ts";
 import type { WcolStreamWasm } from "../../../src/runtime/host/wasm-stream.ts";
+import type { WcolError } from "../../../src/runtime/error-class.ts";
 import { attemptObjectKeyJobs } from "../../../src/runtime/host/parquet-attempt-key.ts";
 import { r2BindingSession } from "../r2.ts";
 import { type GraphJobContext, type GraphJobRecord, type LiveAttempt } from "./record.ts";
@@ -24,7 +25,8 @@ import { isHashReducer } from "../../../src/runtime/coordinator/execution-graph.
 import { type AttemptReport, writeAttemptTiming } from "./attempt-timing.ts";
 import { runKMeansModel } from "./kmeans.ts";
 import { abortAttempt, createNodeRemote } from "./node-remote.ts";
-import { beatingYield, recordStall } from "./renewal.ts";
+import { recordFailure } from "./ledger.ts";
+import { beatingYield } from "./renewal.ts";
 import { rememberSlots } from "./slots.ts";
 
 /** What one execution of a prepared graph produced, for `finishPrepared` to commit. */
@@ -67,7 +69,7 @@ export async function runPrepared(
   prepared: Prepared,
   attempt: number,
   failTaskId: number | undefined,
-  stalled?: Promise<string>,
+  stalled?: Promise<WcolError>,
   planSpan?: StageSpan,
 ): Promise<GraphRun> {
   // Retry and recovery both arrive here: stop the attempt this one supersedes first.
@@ -143,7 +145,7 @@ async function runAttempt(
   prepared: Prepared,
   attempt: number,
   failTaskId: number | undefined,
-  stalled: Promise<string> | undefined,
+  stalled: Promise<WcolError> | undefined,
   report: AttemptReport,
 ): Promise<GraphRun> {
   const wasm = await ctx.wasm.load();
@@ -173,7 +175,8 @@ async function runAttempt(
       remote: bySlot(coordinatorRemote(ctx, job, prepared, graph, attempt, wasm), nodes),
       ...limits,
       stalled,
-      onStall: (reason) => recordStall(ctx, job.jobId, attempt, reason),
+      // Recorded as the attempt's failure at once: it fails the job before the abort ends.
+      onStall: async (stall) => void (await recordFailure(ctx, job.jobId, attempt, stall)),
       timeline: report.timeline,
     });
     invoked.push(...result.invokedSlots);

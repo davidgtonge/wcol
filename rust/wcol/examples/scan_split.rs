@@ -12,7 +12,7 @@ use std::time::Instant;
 use wcol_aggregate::CombineStats;
 use wcol_exec::program::types::{CLAIM_SOURCE, NO_UNIT};
 use wcol_exec::tasks::scan::program::{ScanOutput, ScanProgram};
-use wcol_exec::tasks::scan::task::{Action, ScanTask};
+use wcol_exec::tasks::scan::task::{Action, ScanTask, Written};
 use wcol_exec::tasks::scan::timings::Timings;
 use wcol_exec::transport::port_budget::{port_bytes, OUTPUT_SLOTS};
 use wcol_parquet::Counters;
@@ -152,7 +152,8 @@ fn run(file: &[u8], scan: &ScanProgram, units: &[u32]) -> (u64, Timings, Counter
     let started = Instant::now();
     let mut task = ScanTask::open(scan, slot_bytes).unwrap();
     let mut units: VecDeque<u32> = units.iter().copied().collect();
-    let mut slot = vec![0; slot_bytes];
+    // Each port's slot: a frame left open in one stays there until it closes.
+    let mut slots = vec![vec![0; slot_bytes]; ports];
     loop {
         match task.step().unwrap() {
             Action::Read {
@@ -171,8 +172,12 @@ fn run(file: &[u8], scan: &ScanProgram, units: &[u32]) -> (u64, Timings, Counter
                 }
             }
             Action::Write { port } => {
-                let n = task.write(port, &mut slot).unwrap();
-                assert!(n > 0, "a write to an empty slot took nothing");
+                let written = task.write(port, &mut slots[port as usize]).unwrap();
+                assert_ne!(
+                    written,
+                    Written::Bytes(0),
+                    "a write to an empty slot took nothing"
+                );
             }
             Action::Progress => {}
             Action::Wait => panic!("the scan waits, but every read was answered"),

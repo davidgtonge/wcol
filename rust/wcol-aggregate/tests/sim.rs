@@ -2641,7 +2641,7 @@ fn count_distinct_matches_the_oracle_resident_spilled_and_ranked() {
 #[test]
 fn a_distinct_only_combiner_sends_counts_of_0_that_fold_to_the_rows_distinct_values() {
     use wcol_aggregate::agg::Input;
-    use wcol_aggregate::combine::{CombineMode, Combiner, CombinerConfig, Route};
+    use wcol_aggregate::combine::{CombineMode, Combiner, CombinerConfig, Route, Wrote};
     const ROWS: usize = 3000;
     for (seed, pairs) in [Pairs::Ungrouped, Pairs::Numeric].into_iter().enumerate() {
         let schema = pairs.schema_of(ALONE);
@@ -2704,7 +2704,8 @@ fn a_distinct_only_combiner_sends_counts_of_0_that_fold_to_the_rows_distinct_val
         let (mut sent, mut nulls) = (0, 0);
         let mut send = |c: &mut Combiner, stream: &mut Vec<u8>| {
             c.flush();
-            while let Some((_, len)) = c.next_frame_into(&mut slot, None).unwrap() {
+            // A table's frames go whole.
+            while let Some(Wrote::Frame { len, .. }) = c.next_frame_into(&mut slot, None).unwrap() {
                 let snap = snapshot_of(&schema, &slot[HEADER_BYTES..len]).unwrap();
                 for pair in &snap.groups {
                     assert_eq!(pair.stats[0].count, 0, "{pairs:?}: {:?} counted", pair.key);

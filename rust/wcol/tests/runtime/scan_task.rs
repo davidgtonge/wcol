@@ -15,7 +15,7 @@ use wcol_exec::program::row_id::{row_id, RowPosition};
 use wcol_exec::program::types::{CLAIM_SOURCE, NO_UNIT};
 use wcol_exec::tasks::finalise::json::{rows_json, ResultColumn};
 use wcol_exec::tasks::scan::program::{ScanOutput, ScanProgram};
-use wcol_exec::tasks::scan::task::{Action, ScanTask};
+use wcol_exec::tasks::scan::task::{Action, ScanTask, Written};
 use wcol_parquet::open_plan;
 use wcol_plan::plan::{plan_query_job, ExecutionPlan, PhysicalPlannerConfig, TaskProgram};
 
@@ -154,7 +154,10 @@ fn run_task(file: &[u8], scan: &Scan, mut host: Host) -> Result<Sent, String> {
             Action::Write { port } => {
                 // Frames not yet taken hold the scan: one batch's frames at most.
                 assert_eq!(task.step(), Ok(Action::Write { port }));
-                let n = task.write(port, &mut slot).map_err(|err| err.to_string())?;
+                let written = task.write(port, &mut slot).map_err(|err| err.to_string())?;
+                let Written::Bytes(n) = written else {
+                    panic!("rows go whole, never held")
+                };
                 assert!(n > 0, "a write with nothing to write");
                 bytes += n;
                 run += n;

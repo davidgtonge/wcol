@@ -14,7 +14,7 @@ use crate::tasks::page_copy::PageCopy;
 use crate::tasks::reduce::ReduceTask;
 use crate::tasks::row_sink::RowSink;
 use crate::tasks::scan::program::decode_scan_program;
-use crate::tasks::scan::task::{Action as TaskAction, ScanTask};
+use crate::tasks::scan::task::{Action as TaskAction, ScanTask, Written};
 use crate::tasks::scan::timings::{since, tick, Timings};
 use crate::tasks::scan::KeyingStats;
 use crate::transport::spill::GrowPlan;
@@ -211,8 +211,8 @@ enum Driver {
 /// [`StreamPoolSession::step_reading_ports`]: the scan task, or the page copy.
 trait HostReader {
     fn step(&mut self) -> Result<TaskAction, String>;
-    /// Bytes for `port`, as many as `out` holds; 0 when what waits might not fit.
-    fn write(&mut self, port: u32, out: &mut [u8]) -> Result<usize, String>;
+    /// Bytes for `port`, as many as `out` holds; none when what waits might not fit.
+    fn write(&mut self, port: u32, out: &mut [u8]) -> Result<Written, String>;
     fn complete_read(&mut self, ticket: u32, bytes: Vec<u8>) -> Result<(), String>;
 }
 
@@ -221,7 +221,7 @@ impl HostReader for ScanTask {
         ScanTask::step(self).map_err(|err| err.to_string())
     }
 
-    fn write(&mut self, port: u32, out: &mut [u8]) -> Result<usize, String> {
+    fn write(&mut self, port: u32, out: &mut [u8]) -> Result<Written, String> {
         ScanTask::write(self, port, out).map_err(|err| err.to_string())
     }
 
@@ -235,8 +235,8 @@ impl HostReader for PageCopy {
         Ok(PageCopy::step(self))
     }
 
-    fn write(&mut self, _port: u32, out: &mut [u8]) -> Result<usize, String> {
-        Ok(PageCopy::write(self, out))
+    fn write(&mut self, _port: u32, out: &mut [u8]) -> Result<Written, String> {
+        Ok(Written::Bytes(PageCopy::write(self, out)))
     }
 
     fn complete_read(&mut self, ticket: u32, bytes: Vec<u8>) -> Result<(), String> {
@@ -1292,17 +1292,23 @@ impl StreamPoolSession {
                     match reading.task.write(port, room) {
                         // A frame that may not fit what is left goes in the next slot, as
                         // the reducer's do.
-                        Ok(0) if written > 0 => {
+                        Ok(Written::Bytes(0)) if written > 0 => {
                             out.full = true;
                             break;
                         }
-                        Ok(0) => {
+                        Ok(Written::Bytes(0)) => {
                             *error =
                                 Some(WcolError::from("the task wrote nothing to an empty slot"));
                             break;
                         }
-                        Ok(n) => {
+                        Ok(Written::Bytes(n)) => {
                             out.len += n;
+                            work += 1;
+                        }
+                        // The slot keeps the frame open in it, after what it holds, so it
+                        // is not published until the frame closes.
+                        Ok(Written::Held) => {
+                            *touched &= !(1 << port);
                             work += 1;
                         }
                         Err(err) => {
@@ -1576,6 +1582,53 @@ mod tests {
         ));
         let close = std::str::from_utf8(&out.buf.as_ref().unwrap()[..out.len]).unwrap();
         assert!(close.ends_with(",\"truncated\":true}"), "{close}");
+    }
+
+    /// A task that makes `writes` to port 0, then waits.
+    struct Writes(Vec<Written>);
+
+    impl HostReader for Writes {
+        fn step(&mut self) -> Result<TaskAction, String> {
+            Ok(match self.0.is_empty() {
+                true => TaskAction::Wait,
+                false => TaskAction::Write { port: 0 },
+            })
+        }
+
+        fn write(&mut self, _port: u32, _out: &mut [u8]) -> Result<Written, String> {
+            Ok(self.0.remove(0))
+        }
+
+        fn complete_read(&mut self, _ticket: u32, _bytes: Vec<u8>) -> Result<(), String> {
+            Err("no reads".into())
+        }
+    }
+
+    /// A slot whose last write held rows in a frame left open in it goes nowhere, even with a
+    /// frame before it, until the open frame closes.
+    #[test]
+    fn a_slot_holding_an_open_frame_is_not_published() {
+        let mut outputs = [OutPort::new(64)];
+        let (mut error, mut touched) = (None, 0);
+        let mut reading = Reading::new(Writes(vec![Written::Bytes(10), Written::Held]));
+        let work = StreamPoolSession::step_reading_ports(
+            &mut outputs,
+            &mut error,
+            &mut reading,
+            100,
+            &mut touched,
+        );
+        assert_eq!((work, touched, outputs[0].len), (2, 0, 10), "held");
+        reading.task.0.push(Written::Bytes(20));
+        StreamPoolSession::step_reading_ports(
+            &mut outputs,
+            &mut error,
+            &mut reading,
+            100,
+            &mut touched,
+        );
+        assert_eq!((touched, outputs[0].len), (1, 30), "closed, so published");
+        assert!(error.is_none());
     }
 
     #[test]

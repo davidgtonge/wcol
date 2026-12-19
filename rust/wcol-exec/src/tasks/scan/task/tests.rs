@@ -454,10 +454,12 @@ fn tiny_write(
             combines
                 .write(port, &mut slot[..HEADER_BYTES - 1], lent)
                 .unwrap(),
-            0,
+            Written::Bytes(0),
             "a frame does not fit a buffer smaller than a header"
         );
-        let n = combines.write(port, slot, lent).unwrap();
+        let Written::Bytes(n) = combines.write(port, slot, lent).unwrap() else {
+            panic!("a table's frames go whole");
+        };
         assert!(n >= HEADER_BYTES);
         if n > HEADER_BYTES {
             frames[port as usize].extend_from_slice(&slot[..n]);

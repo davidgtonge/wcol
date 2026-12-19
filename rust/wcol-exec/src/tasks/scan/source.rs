@@ -44,8 +44,10 @@ pub enum Next<'s> {
     Rows(WcolBatch<'s>, Option<&'s [u32]>),
     /// The scan moved on, with nothing for the host.
     Stepped,
-    /// Reads or a claim are in flight, and nothing else can be done.
-    Wait,
+    /// Reads are in flight, and nothing else can be done until one completes.
+    Reading,
+    /// A claim is in flight, and no read: no rows come until it is answered.
+    Claiming,
     Done,
 }
 
@@ -431,8 +433,10 @@ impl ParquetScan {
                 });
                 if !self.finished.is_empty() || answerable {
                     Ok(Next::Stepped)
-                } else if !self.reads.is_empty() || more == More::Claiming {
-                    Ok(Next::Wait)
+                } else if !self.reads.is_empty() {
+                    Ok(Next::Reading)
+                } else if more == More::Claiming {
+                    Ok(Next::Claiming)
                 } else {
                     Err("the scanner waits with no read or claim in flight".to_string())
                 }

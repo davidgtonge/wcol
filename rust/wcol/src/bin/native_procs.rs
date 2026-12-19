@@ -20,6 +20,7 @@
 use std::fs::File;
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
@@ -139,7 +140,7 @@ fn bench(args: &Args) -> Result<(), String> {
 /// Plan `sql`, run it `args.runs` times on `args.host`, and report: its answer and each run.
 fn run_query(
     file: &File,
-    footer: &Plan,
+    footer: &Arc<Plan>,
     sql: &str,
     worker: &std::path::Path,
     args: &Args,

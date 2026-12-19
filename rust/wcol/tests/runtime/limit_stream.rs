@@ -9,6 +9,7 @@ mod jobs;
 use std::collections::HashSet;
 use std::fs::File;
 use std::path::Path;
+use std::sync::Arc;
 
 use jobs::{hits_subset_path, BATCH_ROWS};
 use serde_json::{Map, Value};
@@ -27,7 +28,7 @@ const GROUPS: &str = "SELECT UserID, COUNT(*), SUM(ResolutionWidth) FROM hits GR
 
 const NODES: u32 = 4;
 
-fn request<'a>(body: &'a str, footer: &Plan) -> PlanRequest<'a> {
+fn request<'a>(body: &'a str, footer: &Arc<Plan>) -> PlanRequest<'a> {
     PlanRequest {
         max_nodes: NODES,
         batch_rows: BATCH_ROWS,

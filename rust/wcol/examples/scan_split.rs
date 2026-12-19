@@ -7,6 +7,7 @@
 //! merge and write, summed over the job's scans.
 
 use std::collections::VecDeque;
+use std::sync::Arc;
 use std::time::Instant;
 
 use wcol_aggregate::CombineStats;
@@ -189,8 +190,8 @@ fn run(file: &[u8], scan: &ScanProgram, units: &[u32]) -> (u64, Timings, Counter
     (ns, task.timings(), task.counters(), task.combine_stats())
 }
 
-fn footer(file: &[u8]) -> wcol_parquet::Plan {
+fn footer(file: &[u8]) -> Arc<wcol_parquet::Plan> {
     let n = file.len();
     let len = u32::from_le_bytes(file[n - 8..n - 4].try_into().unwrap()) as usize;
-    wcol_parquet::plan_footer(&file[n - 8 - len..n - 8], n as u64).unwrap()
+    Arc::new(wcol_parquet::plan_footer(&file[n - 8 - len..n - 8], n as u64).unwrap())
 }

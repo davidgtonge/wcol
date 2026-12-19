@@ -378,7 +378,10 @@ fn finaliser_concat_copies_every_input_into_one_file() {
     // Page copy needs plain pages: export the plain BIGINT column first.
     let (_, parts) = export(&file, Some("SELECT p FROM t"), 1);
     let input = parts[0].as_slice();
-    let plans: Vec<_> = [input, input].iter().map(|file| footer(file)).collect();
+    let plans: Vec<_> = [input, input]
+        .iter()
+        .map(|file| (*footer(file)).clone())
+        .collect();
     let program = wcol_plan::plan::parquet_concat::concat_program_from_footers(&plans).unwrap();
     // Both inputs are the same file, so one file answers every source's reads.
     let merged = run_pool(input, &program, &[], 1).remove(0);

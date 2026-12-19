@@ -1,16 +1,17 @@
 /**
  * The query worker: WCOL's coordinator and node Wasm in one Web Worker. It compiles both
  * modules once, streamed beside this script, and runs one query at a time on fresh instances
- * of them (`runBrowserQuery`).
+ * of them (`runBrowserQuery`), keeping URLs' footers between queries (`footerCache`).
  */
 
 import { instantiateWasm } from "../runtime/host/wasm.ts";
 import type { QueryAnswer, QueryMessage, ReplyMessage } from "./protocol.ts";
 import { browserProfile } from "./profile.ts";
 import { runBrowserQuery, type QueryWasm } from "./query.ts";
-import { blobSource, urlSource } from "./source.ts";
+import { blobSource, footerCache, FOOTER_CACHE_BYTES, urlSource } from "./source.ts";
 
 let modules: Promise<QueryWasm> | undefined;
+const footers = footerCache(FOOTER_CACHE_BYTES);
 
 /** Both modules, compiled once while they download; each query instantiates its own. */
 function compiledWasm(): Promise<QueryWasm> {
@@ -51,7 +52,7 @@ async function answer(message: QueryMessage): Promise<QueryAnswer> {
     message.source.kind === "file"
       ? { source: blobSource(message.source.file), location: { kind: "file", name: message.source.name } as const }
       : { source: await urlSource(message.source.url), location: { kind: "url", url: message.source.url } as const };
-  const { text, stats } = await runBrowserQuery(wasm, profile, { sql: message.sql, table: message.table, location }, source, yieldNow);
+  const { text, stats } = await runBrowserQuery(wasm, profile, { sql: message.sql, table: message.table, location }, source, footers, yieldNow);
   const parsed = JSON.parse(text) as { columns: string[]; rows: unknown[][]; truncated?: boolean };
   return { columns: parsed.columns, rows: parsed.rows, truncated: parsed.truncated === true, stats };
 }

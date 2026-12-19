@@ -11,6 +11,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { browserProfile } from "../src/browser/profile.ts";
 import { runBrowserQuery } from "../src/browser/query.ts";
+import { footerCache, FOOTER_CACHE_BYTES } from "../src/browser/source.ts";
 import { instantiateCoordinatorWasm, instantiateNodeWasm } from "../src/runtime/host/wasm-node.ts";
 import { clickbenchQueries } from "./clickbench-catalog.ts";
 import { expectedSql, oracleFor, rowsMatch } from "./clickbench-oracle.ts";
@@ -33,6 +34,8 @@ const source = {
 };
 const wasm = { coordinator: instantiateCoordinatorWasm, node: instantiateNodeWasm };
 const yieldNow = () => new Promise<void>((resolve) => setImmediate(resolve));
+// As the worker keeps them; a local file names no version, so each query reads its footer.
+const footers = footerCache(FOOTER_CACHE_BYTES);
 const duckRows = await localDuckDb(parquet);
 
 const failures: string[] = [];
@@ -41,7 +44,7 @@ try {
   for (const { name, sql } of queries) {
     let line: Record<string, unknown>;
     try {
-      const { text, stats } = await runBrowserQuery(wasm, profile, { sql, table: "hits", location: { kind: "file", name: path.basename(parquet) } }, source, yieldNow);
+      const { text, stats } = await runBrowserQuery(wasm, profile, { sql, table: "hits", location: { kind: "file", name: path.basename(parquet) } }, source, footers, yieldNow);
       const answer = JSON.parse(text) as { rows: unknown[][]; truncated?: boolean };
       const ours = asText(answer.rows);
       const oracle = oracleFor(sql);

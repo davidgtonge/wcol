@@ -10,7 +10,7 @@ use wcol_exec::tasks::scan::program::{
 };
 
 use crate::plan::logical::Limit;
-use crate::plan::physical_plan::{ChunkMeta, HashKeys, Merge, Scan, Shape};
+use crate::plan::physical_plan::{smallest_groups, ChunkMeta, HashKeys, Merge, Scan, Shape};
 use wcol_aggregate::combine::Route;
 use wcol_exec::program::compute::Computed;
 use wcol_exec::program::types::{AggExpr, ClaimUnit, NodeId, SortKey, SortTarget};
@@ -368,22 +368,17 @@ pub fn scan_output(
 }
 
 /// The groups a grouped scan keeps when only the smallest by key are wanted
-/// ([`Combine::smallest`]): the LIMIT's `skip + fetch`, when the first sort key is the first
+/// ([`Combine::smallest`]): the LIMIT's `skip + fetch`, if few enough
+/// ([`smallest_groups`]), when the first sort key is the first
 /// group key, ascending with NULLs last, and HAVING drops no group first. Groups tied on it are
 /// all kept, so later sort keys may order them any way.
 fn smallest(merge: &Merge) -> Option<u64> {
-    let Limit {
-        skip,
-        fetch: Some(fetch),
-    } = merge.limit?
-    else {
-        return None;
-    };
+    let n = smallest_groups(merge.limit?)?;
     let first = merge.sort.first()?;
     let key = *merge.aggregate.group_by.first()?;
     let ascending = !first.descending && !first.nulls_first;
     (ascending && first.target == SortTarget::Column(key) && merge.aggregate.having.is_none())
-        .then(|| skip.saturating_add(fetch))
+        .then_some(n)
 }
 
 /// The first `skip + fetch` rows by `sort` that a row query keeps, when it keeps a sorted prefix

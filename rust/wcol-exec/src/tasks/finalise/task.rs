@@ -61,12 +61,10 @@ impl FinaliseError {
 
 impl From<FinaliseError> for WcolError {
     fn from(e: FinaliseError) -> Self {
-        let class = match &e {
-            FinaliseError::Unsupported(why) => why.class(),
-            FinaliseError::Stream(why) => reduce::stream_class(why),
-            FinaliseError::Rows(why) | FinaliseError::Tail(why) => {
-                return why.clone().context("finaliser");
-            }
+        let class = match e {
+            FinaliseError::Rows(why) | FinaliseError::Tail(why) => return why.context("finaliser"),
+            FinaliseError::Unsupported(ref why) => why.class(),
+            FinaliseError::Stream(ref why) => reduce::stream_class(why),
             FinaliseError::StreamOfPairs
             | FinaliseError::StreamSortsOrLimits
             | FinaliseError::Values(_) => ErrorClass::Bug,

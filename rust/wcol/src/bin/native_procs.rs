@@ -32,6 +32,12 @@ use wcol_parquet::Plan;
 use wcol_plan::plan::job_plan::PlanRequest;
 use wcol_plan::plan::ExecutionPlan;
 
+/// mimalloc, which `native_bench` measures; built with `alloc-track-native`, the counting
+/// allocator that wraps it (`wcol::alloc_track`) is the global one instead.
+#[cfg(not(feature = "alloc-track-native"))]
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 /// Workers' batch rows (`plan-dispatch.ts`).
 const BATCH_ROWS: u32 = 32_768;
 /// Rows an answer may hold, as `native_bench` checks them.

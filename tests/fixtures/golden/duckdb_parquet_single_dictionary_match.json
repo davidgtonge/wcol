@@ -1,0 +1,32 @@
+{
+  "SELECT k, COUNT(*), SUM(id), MIN(id), MAX(id) FROM t WHERE k LIKE 'accepted%' GROUP BY k ORDER BY k": [
+    [
+      "accepted-long-string-a",
+      2482,
+      5082267,
+      1,
+      4094
+    ],
+    [
+      "accepted-long-string-b",
+      2482,
+      15247992,
+      4096,
+      8191
+    ],
+    [
+      "accepted-long-string-c",
+      1864,
+      21000192,
+      8192,
+      14338
+    ],
+    [
+      "accepted-long-string-d",
+      1862,
+      20977668,
+      8197,
+      14339
+    ]
+  ]
+}

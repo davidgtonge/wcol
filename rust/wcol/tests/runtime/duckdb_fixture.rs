@@ -332,7 +332,8 @@ fn a_text_column_against_a_number_is_refused_as_planned() {
             .err()
             .unwrap_or_else(|| panic!("{sql} was planned"));
         assert!(
-            err.as_str().contains("a number literal is compared with a text column"),
+            err.as_str()
+                .contains("a number literal is compared with a text column"),
             "{sql}: {err}"
         );
     }

@@ -39,7 +39,7 @@ pub enum OutputSource {
 }
 
 use wcol_data::catalog::MAX_GROUP_KEYS;
-use wcol_exec::program::types::{AddMultiple, GroupValue};
+use wcol_exec::program::types::{AddMultiple, Apply, GroupValue, Operand, ValueOp};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum PlanError {
@@ -95,6 +95,7 @@ fn plan_lowered<'a>(
         aggregates: Vec::new(),
         computed: Vec::new(),
         having: None,
+        keep: None,
     };
     for expr in &query.group_by {
         // `GROUP BY 1` names the first SELECT item, and `GROUP BY m` the one aliased `m` when
@@ -119,87 +120,108 @@ fn plan_lowered<'a>(
     }
 
     let grouped = !agg.group_by.is_empty();
+    let aggregate_query = grouped || query.select.iter().any(|item| has_aggregate(&item.expr));
+    // What each SELECT item, HAVING and each ORDER BY key read of a group. An aggregate's
+    // index among the aggregates and values is known once every one of them has joined.
+    let mut selected = Vec::new();
     let mut select = Vec::new();
     for item in &query.select {
-        if let Expr::Agg {
-            func,
-            arg,
-            distinct,
-        } = &item.expr
-        {
-            if let Some((column, offset)) = sum_plus(*func, arg, columns) {
-                let [base, times] =
-                    sum_and_count(column).map(|a| add_aggregate(&mut agg.aggregates, a));
-                let computed = GroupValue::AddMultiple(AddMultiple {
-                    base,
-                    times,
-                    factor: offset.into(),
-                });
-                if !agg.computed.contains(&computed) {
-                    agg.computed.push(computed);
-                }
-            } else {
-                add_aggregate(
-                    &mut agg.aggregates,
-                    aggregate_of(*func, arg, *distinct, &mut cols)?,
-                );
-            }
-        } else if !grouped {
-            let ids = match item.expr {
-                Expr::Star => 0..columns.len() as u32,
-                _ => match expr_to_col_id(&item.expr, columns) {
-                    Some(id) => id..id + 1,
-                    None => 0..0,
-                },
-            };
-            for id in ids {
-                if !select.contains(&id) {
-                    select.push(id);
-                }
+        if aggregate_query {
+            selected.push(group_operand(&item.expr, &[], &mut cols, &mut agg)?);
+            continue;
+        }
+        let ids = match item.expr {
+            Expr::Star => 0..columns.len() as u32,
+            _ => match expr_to_col_id(&item.expr, columns) {
+                Some(id) => id..id + 1,
+                None => 0..0,
+            },
+        };
+        for id in ids {
+            if !select.contains(&id) {
+                select.push(id);
             }
         }
     }
-    agg.having = match &query.having {
-        None => None,
+    match &query.having {
+        None => {}
         Some(_) if !grouped => return Err(PlanError::Unsupported("HAVING without GROUP BY")),
         Some(having) => {
-            let mut bound = None;
-            count_bound(having, &mut cols, &mut agg.aggregates, &mut bound)?;
-            bound
-        }
-    };
-    let aggregate_query = grouped || !agg.aggregates.is_empty();
-
-    // An ungrouped aggregate is one row: its ORDER BY is a no-op.
-    let mut sort = Vec::new();
-    if grouped || !aggregate_query {
-        for item in &query.order_by {
-            let target = if grouped {
-                group_order(&item.expr, &cols, &query.select, &agg)?
-            } else {
-                // Every key must be a plain column: dropping one would return rows in the
-                // wrong order.
-                let expr = order_by_target(&item.expr, &query.select)?;
-                SortTarget::Column(row_column(
-                    expr,
-                    columns,
-                    "ORDER BY on a row query needs a column",
-                )?)
-            };
-            sort.push(SortKey {
-                target,
-                descending: item.desc,
-                nulls_first: false,
-            });
+            let (mut bounded, mut aggregates, mut bound) =
+                (cols.clone(), agg.aggregates.clone(), None);
+            match count_bound(having, &mut bounded, &mut aggregates, &mut bound) {
+                Ok(()) => (cols, agg.aggregates, agg.having) = (bounded, aggregates, bound),
+                // Any other HAVING keeps a group by its truth, once the group's values are final.
+                Err(PlanError::Unsupported(_)) => {
+                    agg.keep = match group_operand(having, &query.select, &mut cols, &mut agg)? {
+                        Operand::Computed(at) => Some(at),
+                        _ => return Err(PlanError::Unsupported("HAVING is not a comparison")),
+                    };
+                }
+                Err(other) => return Err(other),
+            }
         }
     }
 
-    let output = output_items(
-        &query.select,
-        written,
-        &cols,
-        aggregate_query.then_some(&agg),
-    )?;
+    // An ungrouped aggregate is one row: its ORDER BY is a no-op.
+    let order_by = match aggregate_query && !grouped {
+        true => &[][..],
+        false => &query.order_by[..],
+    };
+    let mut sort = Vec::new();
+    let mut ordered = Vec::new();
+    for item in order_by {
+        if grouped {
+            // An ordinal names a SELECT item, and a name an alias before a column.
+            let (expr, aliases) = match &item.expr {
+                Expr::Int(ordinal) => (&select_ordinal(*ordinal, &query.select)?.expr, &[][..]),
+                expr => (expr, &query.select[..]),
+            };
+            ordered.push((
+                group_operand(expr, aliases, &mut cols, &mut agg)?,
+                item.desc,
+            ));
+            continue;
+        }
+        // Every key must be a plain column: dropping one would return rows in the wrong order.
+        let expr = order_by_target(&item.expr, &query.select)?;
+        let column = row_column(expr, columns, "ORDER BY on a row query needs a column")?;
+        sort.push(SortKey {
+            target: SortTarget::Column(column),
+            descending: item.desc,
+            nulls_first: false,
+        });
+    }
+    let aggregates = agg.aggregates.len() as u32;
+    let source = |operand| match operand {
+        Operand::Key(at) => Some(OutputSource::Key(at)),
+        Operand::Aggregate(at) => Some(OutputSource::Aggregate(at)),
+        Operand::Computed(at) => Some(OutputSource::Aggregate(aggregates + at)),
+        Operand::Int(_) | Operand::Float(_) => None,
+    };
+    for (operand, descending) in ordered {
+        let target = match source(operand) {
+            Some(OutputSource::Key(at)) => SortTarget::Column(agg.group_by[at as usize]),
+            Some(OutputSource::Aggregate(at)) => SortTarget::Aggregate(at),
+            _ => return Err(PlanError::Unsupported("ORDER BY a constant")),
+        };
+        sort.push(SortKey {
+            target,
+            descending,
+            nulls_first: false,
+        });
+    }
+    let selected = aggregate_query
+        .then(|| {
+            let not_grouped =
+                PlanError::Unsupported("selected column is neither a key nor an aggregate");
+            selected
+                .into_iter()
+                .map(|operand| source(operand).ok_or(not_grouped))
+                .collect()
+        })
+        .transpose()?;
+    let output = output_items(&query.select, written, columns, selected)?;
     let mut scanned: Vec<u32> = filter.iter().flat_map(Predicate::columns).collect();
     scanned.extend(&agg.group_by);
     scanned.extend(agg.aggregates.iter().filter_map(|agg| agg.column));
@@ -298,59 +320,22 @@ fn order_by_target<'q, 'a>(
     })
 }
 
-/// The index of aggregate call `expr` among `agg`'s aggregates, then its computed values.
-fn aggregate_index(expr: &Expr<'_>, cols: &Columns<'_, '_>, agg: &Aggregate) -> Option<u32> {
-    let Expr::Agg {
-        func,
-        arg,
-        distinct,
-    } = expr
-    else {
-        return None;
-    };
-    if let Some((column, offset)) = sum_plus(*func, arg, cols.table) {
-        let position = |wanted| agg.aggregates.iter().position(|have| *have == wanted);
-        let [base, times] = sum_and_count(column).map(position);
-        let wanted = GroupValue::AddMultiple(AddMultiple {
-            base: base? as u32,
-            times: times? as u32,
-            factor: offset.into(),
-        });
-        let at = agg.computed.iter().position(|have| *have == wanted)?;
-        return Some((agg.aggregates.len() + at) as u32);
-    }
-    agg.aggregates
-        .iter()
-        .position(|aggregate| aggregate_matches_expr(*func, arg, *distinct, aggregate, cols))
-        .map(|index| index as u32)
-}
-
-/// Result columns for the `SELECT` list, named as `written` names them. A grouped or aggregate
-/// query may only select group keys and aggregates; a row query selects source columns (`*`
-/// expands to all of them).
+/// Result columns for the `SELECT` list, named as `written` names them: an aggregate query's
+/// from `grouped`, each item's key or value; a row query's source columns (`*` expands to all
+/// of them).
 fn output_items<'a>(
     select: &[super::SelectItem<'a>],
     written: &[super::SelectItem<'_>],
-    cols: &Columns<'_, 'a>,
-    aggregate: Option<&Aggregate>,
+    columns: &[Column<'a>],
+    grouped: Option<Vec<OutputSource>>,
 ) -> Result<Vec<OutputItem>, PlanError> {
-    let columns = cols.table;
+    let mut grouped = grouped.map(Vec::into_iter);
     let mut out = Vec::with_capacity(select.len());
     for (item, written) in select.iter().zip(written) {
-        let source = if let Some(agg) = aggregate {
-            if let Some(index) = aggregate_index(&item.expr, cols, agg) {
-                OutputSource::Aggregate(index)
-            } else {
-                let not_grouped =
-                    PlanError::Unsupported("selected column is neither a key nor an aggregate");
-                let id = cols.find(&item.expr).ok_or(not_grouped)?;
-                let key = agg
-                    .group_by
-                    .iter()
-                    .position(|&column| column == id)
-                    .ok_or(not_grouped)?;
-                OutputSource::Key(key as u32)
-            }
+        let source = if let Some(sources) = &mut grouped {
+            sources
+                .next()
+                .ok_or(PlanError::Unsupported("a SELECT item has no value"))?
         } else if matches!(item.expr, Expr::Star) {
             for (id, column) in columns.iter().enumerate() {
                 out.push(OutputItem {
@@ -421,8 +406,14 @@ fn output_name(expr: &Expr<'_>) -> String {
             let op = match op {
                 BinOp::Add => "+",
                 BinOp::Sub => "-",
+                BinOp::Mul => "*",
+                BinOp::Div => "/",
             };
             format!("({} {op} {})", output_name(left), output_name(right))
+        }
+        Expr::Call { name, args } => {
+            let args: Vec<String> = args.iter().map(output_name).collect();
+            format!("{}({})", name.0.to_ascii_lowercase(), args.join(", "))
         }
         _ => "?column?".to_string(),
     }
@@ -726,7 +717,7 @@ fn count_bound(
             "HAVING over an aggregate other than COUNT",
         ));
     }
-    let index = add_aggregate(aggregates, aggregate) as usize;
+    let index = add_new(aggregates, aggregate) as usize;
     let (min, max) = counts_where(op, value)?;
     *bound = Some(match *bound {
         None => CountBound {
@@ -761,12 +752,12 @@ fn counts_where(op: CmpOp, value: i64) -> Result<(u64, u64), PlanError> {
     })
 }
 
-/// Adds `aggregate` to `aggregates` if it is new; its index there.
-fn add_aggregate(aggregates: &mut Vec<AggExpr>, aggregate: AggExpr) -> u32 {
-    let index = aggregates.iter().position(|have| *have == aggregate);
+/// Adds `item` to `items` if it is new; its index there.
+fn add_new<T: PartialEq>(items: &mut Vec<T>, item: T) -> u32 {
+    let index = items.iter().position(|have| *have == item);
     let index = index.unwrap_or_else(|| {
-        aggregates.push(aggregate);
-        aggregates.len() - 1
+        items.push(item);
+        items.len() - 1
     });
     index as u32
 }
@@ -823,54 +814,135 @@ fn offset_arg(expr: &Expr, columns: &[Column<'_>]) -> Option<(u32, i8)> {
     }
 }
 
-/// A grouped `ORDER BY` key: a SELECT alias, ordinal or expression, an aggregate, or a
-/// `GROUP BY` column.
-fn group_order<'a>(
-    order_expr: &Expr<'a>,
-    cols: &Columns<'_, 'a>,
-    select: &[super::SelectItem<'a>],
-    agg: &Aggregate,
-) -> Result<SortTarget, PlanError> {
-    let expr = order_by_target(order_expr, select)?;
-    if let Some(index) = aggregate_index(expr, cols, agg) {
-        return Ok(SortTarget::Aggregate(index));
+/// What a grouped query's `expr` reads of each group: a key, an aggregate, a number, or a
+/// value computed from them ([`Apply`]), its aggregates and values joining `agg` if new. A
+/// name is an alias among `aliases` before it is a column: the alias's expression, whose own
+/// names are columns.
+fn group_operand(
+    expr: &Expr<'_>,
+    aliases: &[super::SelectItem<'_>],
+    cols: &mut Columns<'_, '_>,
+    agg: &mut Aggregate,
+) -> Result<Operand, PlanError> {
+    match expr {
+        Expr::Agg {
+            func,
+            arg,
+            distinct,
+        } => {
+            let Some((column, offset)) = sum_plus(*func, arg, cols.table) else {
+                let aggregate = aggregate_of(*func, arg, *distinct, cols)?;
+                return Ok(Operand::Aggregate(add_new(&mut agg.aggregates, aggregate)));
+            };
+            let [base, times] = sum_and_count(column).map(|a| add_new(&mut agg.aggregates, a));
+            let value = GroupValue::AddMultiple(AddMultiple {
+                base,
+                times,
+                factor: offset.into(),
+            });
+            return Ok(Operand::Computed(add_new(&mut agg.computed, value)));
+        }
+        Expr::Ident(Ident(name)) => {
+            let alias =
+                |item: &&super::SelectItem| item.alias.is_some_and(|a| same_name(a.0, name));
+            if let Some(item) = aliases.iter().find(alias) {
+                return group_operand(&item.expr, &[], cols, agg);
+            }
+        }
+        _ => {}
     }
-    let not_grouped = PlanError::Unsupported("ORDER BY is neither a key nor an aggregate");
-    let id = cols.find(expr).ok_or(not_grouped)?;
-    if agg.group_by.contains(&id) {
-        Ok(SortTarget::Column(id))
-    } else {
-        Err(not_grouped)
+    if let Some(key) = (cols.find(expr)).and_then(|id| agg.group_by.iter().position(|&k| k == id)) {
+        return Ok(Operand::Key(key as u32));
     }
+    match expr_to_literal(expr) {
+        Some(Literal::Int(value)) => return Ok(Operand::Int(value)),
+        Some(Literal::Float(bits)) => return Ok(Operand::Float(bits)),
+        Some(_) => {
+            return Err(PlanError::Unsupported(
+                "text in an expression over aggregates",
+            ))
+        }
+        None => {}
+    }
+    let (op, left, right) = match expr {
+        Expr::Binary { op, left, right } => {
+            let op = match op {
+                BinOp::Add => ValueOp::Add,
+                BinOp::Sub => ValueOp::Sub,
+                BinOp::Mul => ValueOp::Mul,
+                BinOp::Div => ValueOp::Div,
+            };
+            (op, left, right)
+        }
+        Expr::Compare { op, left, right } => (ValueOp::Compare(*op), left, right),
+        Expr::And(left, right) => (ValueOp::And, left, right),
+        Expr::Or(left, right) => (ValueOp::Or, left, right),
+        Expr::Call { name, args } if name.0.eq_ignore_ascii_case("round") => {
+            let (value, places) = match &args[..] {
+                [value] => (value, 0),
+                [value, Expr::Int(places @ 0..)] => (value, *places),
+                _ => {
+                    return Err(PlanError::Unsupported(
+                        "ROUND to places but a whole number >= 0",
+                    ))
+                }
+            };
+            let value = group_operand(value, aliases, cols, agg)?;
+            return apply(ValueOp::Round, value, Operand::Int(places), cols, agg);
+        }
+        Expr::Ident(_) => {
+            return Err(PlanError::Unsupported(
+                "selected column is neither a key nor an aggregate",
+            ))
+        }
+        _ => {
+            return Err(PlanError::Unsupported(
+                "an expression over aggregates WCOL cannot compute",
+            ))
+        }
+    };
+    let left = group_operand(left, aliases, cols, agg)?;
+    let right = group_operand(right, aliases, cols, agg)?;
+    apply(op, left, right, cols, agg)
 }
 
-fn aggregate_matches_expr(
-    func: AggFn,
-    arg: &Expr<'_>,
-    distinct: bool,
-    aggregate: &AggExpr,
+/// `left op right` as a value of `agg`'s groups, added if new. The parser reads comparisons,
+/// AND and OR only in HAVING, so a truth is never a number's operand nor a number a truth's.
+fn apply(
+    op: ValueOp,
+    left: Operand,
+    right: Operand,
     cols: &Columns<'_, '_>,
-) -> bool {
-    if matches!((func, arg), (AggFn::Count, Expr::Star)) {
-        return aggregate.kind == AggKind::CountStar;
-    }
-    let found = offset_arg(arg, cols.table).or_else(|| cols.find(arg).map(|id| (id, 0)));
-    let Some((column, offset)) = found else {
-        return false;
+    agg: &mut Aggregate,
+) -> Result<Operand, PlanError> {
+    let text = |column: Option<u32>| column.and_then(|id| cols.kind(id)) == Some(ColumnKind::Text);
+    let is_text = |operand| match operand {
+        Operand::Key(at) => text(agg.group_by.get(at as usize).copied()),
+        Operand::Aggregate(at) => (agg.aggregates.get(at as usize))
+            .is_some_and(|a| matches!(a.kind, AggKind::Min | AggKind::Max) && text(a.column)),
+        Operand::Computed(_) | Operand::Int(_) | Operand::Float(_) => false,
     };
-    if aggregate.column != Some(column) || aggregate.offset != offset {
-        return false;
+    if is_text(left) || is_text(right) {
+        return Err(PlanError::Unsupported(
+            "text in an expression over aggregates",
+        ));
     }
-    matches!(
-        (func, distinct, aggregate.kind),
-        (AggFn::Count, true, AggKind::CountDistinct)
-            | (AggFn::Count, false, AggKind::Count)
-            | (AggFn::Sum, _, AggKind::Sum)
-            | (AggFn::Avg, _, AggKind::Avg)
-            | (AggFn::Min, _, AggKind::Min)
-            | (AggFn::Max, _, AggKind::Max)
-            | (AggFn::ApproxDistinct, _, AggKind::ApproxDistinct)
-    )
+    let value = GroupValue::Apply(Apply { op, left, right });
+    Ok(Operand::Computed(add_new(&mut agg.computed, value)))
+}
+
+/// Whether `expr` aggregates: a SELECT item that does is a value of the one group of an
+/// aggregate without GROUP BY.
+fn has_aggregate(expr: &Expr<'_>) -> bool {
+    match expr {
+        Expr::Agg { .. } => true,
+        Expr::Binary { left, right, .. }
+        | Expr::Compare { left, right, .. }
+        | Expr::And(left, right)
+        | Expr::Or(left, right) => has_aggregate(left) || has_aggregate(right),
+        Expr::Call { args, .. } => args.iter().any(has_aggregate),
+        _ => false,
+    }
 }
 
 /// `pred` as a conjunction of predicates.
@@ -1500,6 +1572,8 @@ mod tests {
         assert!(plan(shadowed).is_err());
     }
 
+    /// A HAVING that bounds one count runs on the reducers ([`CountBound`]); any other keeps a
+    /// group by a truth computed once its values are final.
     #[test]
     fn having_bounds_one_count() {
         let having = |sql: &str| {
@@ -1533,12 +1607,25 @@ mod tests {
         let sql = "SELECT CounterID, SUM(Income) FROM hits GROUP BY CounterID \
                    HAVING COUNT(Income) >= 2";
         assert_eq!(having(sql), Ok((bound(1, 2, u64::MAX), 2)));
+        for condition in [
+            "SUM(Income) > 1",
+            "COUNT(*) <> 3",
+            "COUNT(*) > 1 AND COUNT(Income) > 1",
+            "COUNT(*) > 1.5",
+            "COUNT(DISTINCT Income) > 1",
+            "COUNT(*) > 10 OR COUNT(*) = 1",
+        ] {
+            let plan = plan(&q(condition)).unwrap();
+            let agg = plan.aggregate().unwrap();
+            assert_eq!(
+                (agg.having, agg.keep.is_some()),
+                (None, true),
+                "{condition}"
+            );
+        }
         let refused = [
-            q("SUM(Income) > 1"),
-            q("COUNT(*) <> 3"),
-            q("COUNT(*) > 1 AND COUNT(Income) > 1"),
-            q("COUNT(*) > 1.5"),
-            q("COUNT(DISTINCT Income) > 1"),
+            q("COUNT(*) IN (1, 2)"),
+            q("MIN(URL) > 1"),
             "SELECT COUNT(*) FROM hits HAVING COUNT(*) > 1".into(),
         ];
         for sql in refused {
@@ -1996,6 +2083,7 @@ mod tests {
                 }],
                 computed: Vec::new(),
                 having: None,
+                keep: None,
             })
         );
     }
@@ -2094,9 +2182,101 @@ mod tests {
             let targets: Vec<SortTarget> = plan.sort.iter().map(|key| key.target).collect();
             assert_eq!(targets, [SortTarget::Aggregate(2)], "{order}");
         }
-        assert!(
-            plan("SELECT CounterID FROM hits GROUP BY CounterID ORDER BY SUM(Income + 5)").is_err()
-        );
+        let unselected = "SELECT CounterID FROM hits GROUP BY CounterID ORDER BY SUM(Income + 5)";
+        let targets: Vec<SortTarget> = (plan(unselected).unwrap().sort.iter())
+            .map(|key| key.target)
+            .collect();
+        assert_eq!(targets, [SortTarget::Aggregate(2)]);
+    }
+
+    /// SELECT, HAVING and ORDER BY read values computed for each group from its keys and
+    /// aggregates, numbered after the aggregates: HAVING and ORDER BY by alias too, and ORDER
+    /// BY of aggregates the SELECT list lacks.
+    #[test]
+    fn expressions_over_aggregates_are_values_of_each_group() {
+        let query = parse_sql_v0(
+            "SELECT CounterID, SUM(Income) / COUNT(*) AS m, round(AVG(Income), 2) FROM hits \
+             GROUP BY CounterID HAVING m > 7 OR CounterID + 1 = 3 \
+             ORDER BY MAX(Income) - MIN(Income) DESC, m LIMIT 3",
+        )
+        .unwrap();
+        let (logical, output) = plan_query(&query, &columns()).unwrap();
+        let agg = logical.aggregate().unwrap();
+        let of = |kind, column| AggExpr {
+            kind,
+            column,
+            offset: 0,
+        };
+        let income = Some(1);
+        let aggregates = [
+            of(AggKind::Sum, income),
+            of(AggKind::CountStar, None),
+            of(AggKind::Avg, income),
+            of(AggKind::Max, income),
+            of(AggKind::Min, income),
+        ];
+        assert_eq!(agg.aggregates, aggregates);
+        let apply = |op, left, right| GroupValue::Apply(Apply { op, left, right });
+        let (a, c) = (Operand::Aggregate, Operand::Computed);
+        let computed = [
+            apply(ValueOp::Div, a(0), a(1)),
+            apply(ValueOp::Round, a(2), Operand::Int(2)),
+            apply(ValueOp::Compare(CmpOp::Gt), c(0), Operand::Int(7)),
+            apply(ValueOp::Add, Operand::Key(0), Operand::Int(1)),
+            apply(ValueOp::Compare(CmpOp::Eq), c(3), Operand::Int(3)),
+            apply(ValueOp::Or, c(2), c(4)),
+            apply(ValueOp::Sub, a(3), a(4)),
+        ];
+        assert_eq!(agg.computed, computed);
+        assert_eq!((agg.having, agg.keep), (None, Some(5)));
+        let targets: Vec<_> = logical
+            .sort
+            .iter()
+            .map(|k| (k.target, k.descending))
+            .collect();
+        let values = |at: u32| SortTarget::Aggregate(5 + at);
+        assert_eq!(targets, [(values(6), true), (values(0), false)]);
+        let sources: Vec<_> = output.iter().map(|item| item.source).collect();
+        let values = |at: u32| OutputSource::Aggregate(5 + at);
+        assert_eq!(sources, [OutputSource::Key(0), values(0), values(1)]);
+        let names: Vec<_> = output.iter().map(|item| item.name.as_str()).collect();
+        assert_eq!(names, ["CounterID", "m", "round(avg(Income), 2)"]);
+        // Without GROUP BY, the one group's values.
+        let ungrouped = plan("SELECT COUNT(*) + 1, SUM(Income) * 2.5 FROM hits").unwrap();
+        assert_eq!(ungrouped.aggregate().unwrap().computed.len(), 2);
+    }
+
+    /// What the finaliser cannot compute as DuckDB does is refused: text, rounding to tens, a
+    /// column neither grouped nor aggregated, and CASE over aggregates.
+    #[test]
+    fn an_expression_over_aggregates_it_cannot_compute_is_refused() {
+        for sql in [
+            "SELECT CounterID FROM hits GROUP BY CounterID HAVING MIN(URL) = MAX(URL)",
+            "SELECT URL, COUNT(*) FROM hits GROUP BY URL HAVING URL > 1",
+            "SELECT CounterID, COUNT(*) + 'a' FROM hits GROUP BY CounterID",
+            "SELECT CounterID, round(AVG(Income), -1) FROM hits GROUP BY CounterID",
+            "SELECT CounterID, COUNT(*) / Income FROM hits GROUP BY CounterID",
+            "SELECT COUNT(*) + 1, URL FROM hits",
+            "SELECT CounterID, CASE WHEN COUNT(*) > 1 THEN 1 ELSE 0 END FROM hits \
+              GROUP BY CounterID",
+        ] {
+            assert!(
+                matches!(plan(sql), Err(PlanError::Unsupported(_))),
+                "{sql}: {:?}",
+                plan(sql)
+            );
+        }
+    }
+
+    /// The largest HAVING the parser reads plans on half of Wasm's stack, as the largest
+    /// WHERE does.
+    #[test]
+    fn the_largest_having_plans_on_half_the_wasm_stack() {
+        let terms = vec!["SUM(Income) > 1"; 1000].join(" AND ");
+        let sql = format!("SELECT CounterID FROM hits GROUP BY CounterID HAVING {terms}");
+        let small = std::thread::Builder::new().stack_size(512 << 10);
+        let planned = small.spawn(move || plan(&sql).map(|_| ()));
+        assert_eq!(planned.unwrap().join().unwrap(), Ok(()));
     }
 
     #[test]

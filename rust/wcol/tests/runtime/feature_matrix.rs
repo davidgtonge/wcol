@@ -38,26 +38,15 @@ use wcol_parquet::codec::Codec;
 const KNOWN_GAPS: &[(&str, &[&str])] = &[
     ("a table named in another case", &["X02"]),
     (
-        "HAVING with OR: a count in one of several ranges, which one count bound is not",
-        &["G20"],
-    ),
-    (
         "regular expressions with the classes the regex build leaves out: \\d, \\w, \\s, \\b \
          and \\p",
         &["F44f"],
     ),
     ("LIKE with ESCAPE", &["F41"]),
     (
-        "expressions over aggregates, HAVING beyond a COUNT, and ORDER BY an unselected one",
-        &[
-            "E38", "E39", "E40", "G15", "G16", "G17", "G18", "G19", "O07",
-        ],
-    ),
-    (
         "arithmetic but a column plus an integer",
         &[
             "E02", "E03", "E04", "E05", "E41", "F14", "F15", "F16", "F17", "F18", "A45", "O03",
-            "O04",
         ],
     ),
     (
@@ -149,18 +138,7 @@ const KNOWN_WRONG: &[(&str, &[&str])] = &[
 ];
 
 /// Cases the test does not run, each failing with an error that is not a refusal.
-const NOT_RUN: &[(&str, &[&str])] = &[
-    (
-        "a scan of no column fails on the footer's schema: COUNT(*) with a LIMIT, which the \
-         footer does not answer",
-        &["O20"],
-    ),
-    (
-        "a row query of a dictionary column whose every value is NULL fails in the finaliser: \
-         its dictionary frame is missing",
-        &["A21d"],
-    ),
-];
+const NOT_RUN: &[(&str, &[&str])] = &[];
 
 /// Longer than any case takes in a debug build, many times over.
 const TIMEOUT: Duration = Duration::from_secs(600);

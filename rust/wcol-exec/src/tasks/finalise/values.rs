@@ -5,9 +5,11 @@
 //! finaliser, hold them):
 //!
 //! - keys at columns `0..k`, then each aggregate's SQL value at `k + i`, then each computed
-//!   value ([`GroupValue`]) after them: a sum's of its base's type, a key's an integer key's;
-//! - rows in the plan's [order](GroupOrder): its sort, then group-key order (NULL first, then
-//!   by value), so the result does not depend on how groups were split across frames. An order
+//!   value ([`GroupValue`]) after them: a sum's of its base's type, a key's an integer key's,
+//!   an expression's ([`Apply`]) a float where it divides or reads one, else an exact integer;
+//! - rows of the groups the plan's keep keeps, as HAVING does, in its [order](GroupOrder): its
+//!   sort, then group-key order (NULL first, then by value), so the result does not depend on
+//!   how groups were split across frames. An order
 //!   with no sort streams instead: each take is a frame's rows, in group-key order within it,
 //!   and under a limit, the groups within it as they land: a LIMIT without ORDER BY may return
 //!   any rows (see [`FinalValues::streams`] for how its columns are typed);
@@ -45,7 +47,7 @@ use crate::kernels::sort::{
 use crate::tasks::finalise::coordinator::CoordinatorStep;
 use wcol_data::OwnedWcolBatch;
 
-use crate::program::types::{AddMultiple, GroupValue};
+use crate::program::types::{AddMultiple, Apply, GroupValue, Num, Operand, ValueOp};
 use crate::tasks::reduce::frames;
 
 const SUM: u8 = 2;
@@ -71,9 +73,11 @@ pub enum ValuesError {
     Refused(String),
 }
 
-/// The rows a merge's groups become: in the plan's sort, its ties in group-key order, as the
-/// stable sort over rows in that order broke them; then those past `skip`, at most `fetch`.
+/// The rows a merge's groups become: those whose truth in column `keep` is true, as HAVING
+/// keeps them; in the plan's sort, its ties in group-key order, as the stable sort over rows in
+/// that order broke them; then those past `skip`, at most `fetch`.
 pub(crate) struct GroupOrder {
+    keep: Option<u32>,
     sort: Vec<RowSortKey>,
     skip: u64,
     fetch: Option<u64>,
@@ -82,14 +86,15 @@ pub(crate) struct GroupOrder {
 impl GroupOrder {
     /// Every group, in group-key order.
     pub(crate) const KEYS: Self = Self {
+        keep: None,
         sort: Vec::new(),
         skip: 0,
         fetch: None,
     };
 
     /// The order a merge's final values take from `steps`, and the steps left to its tail: the
-    /// first sort and the first limit, with only projections before them. A projection keeps
-    /// its columns' ids and the rows' order, so it may run after them.
+    /// first keep, the first sort and the first limit, with only projections before them. A
+    /// projection keeps its columns' ids and the rows' order, so it may run after them.
     pub(crate) fn split(
         steps: &[CoordinatorStep],
     ) -> Result<(Self, Vec<&CoordinatorStep>), String> {
@@ -98,6 +103,7 @@ impl GroupOrder {
         for (at, step) in steps.iter().enumerate() {
             match step {
                 CoordinatorStep::Project(_) => rest.push(step),
+                CoordinatorStep::Keep(column) if order.keep.is_none() => order.keep = Some(*column),
                 CoordinatorStep::Sort(keys) if order.sort.is_empty() => {
                     if keys.is_empty() {
                         return Err("sort needs a key".to_string());
@@ -147,6 +153,9 @@ pub(crate) struct FinalValues {
     fetch: Option<usize>,
     /// The groups a streaming order has seen: it keeps those at `skip..skip + fetch`.
     landed: usize,
+    /// The column of the truth that keeps a group, if any: a group it does not keep is dropped
+    /// as it lands, before any order or limit sees it.
+    keep: Option<usize>,
     /// The worst row the last pass kept: a group that lands behind it is dropped as it lands.
     /// `None` before a pass, and after a take.
     worst: Option<usize>,
@@ -155,32 +164,24 @@ pub(crate) struct FinalValues {
 
 impl FinalValues {
     /// No groups yet, of frames of `schema`, the reducer's output schema, with the values
-    /// `computed` for each group, to become rows in `order`, whose sort must be on its
-    /// columns. Each computed value adds a multiple of a count to an integer SUM, or an
-    /// integer to an integer key.
+    /// `computed` for each group, to become rows in `order`, whose keep and sort must be on its
+    /// columns, its keep a truth's.
     pub(crate) fn new(
         schema: Schema,
         computed: Vec<GroupValue>,
         order: GroupOrder,
     ) -> Result<Self, String> {
         let mut kinds = kinds(&schema);
-        let parts = schema.key_parts();
-        let aggregate = |index: u32| kinds[parts..].get(index as usize).map(|kind| kind.0);
-        let key = |index: u32| kinds[..parts].get(index as usize).map(|kind| kind.0);
-        if let Some(bad) = computed.iter().find(|c| match **c {
-            GroupValue::AddMultiple(m) => {
-                aggregate(m.base) != Some(Resolved::Wide)
-                    || aggregate(m.times) != Some(Resolved::I64)
-            }
-            GroupValue::KeyPlus { key: at, .. } => key(at) != Some(Resolved::I64),
-            GroupValue::Constant(_) => false,
-        }) {
-            return Err(format!("{bad:?} adds to no integer aggregate or key"));
+        let (parts, aggregates) = (schema.key_parts(), schema.aggs().len());
+        for &value in &computed {
+            let kind = value_kind(value, &kinds, parts, aggregates)
+                .ok_or_else(|| format!("{value:?} reads no number of its group"))?;
+            kinds.push(kind);
         }
-        kinds.extend(computed.iter().map(|c| match c {
-            GroupValue::AddMultiple(_) => (Resolved::Wide, false),
-            GroupValue::KeyPlus { .. } | GroupValue::Constant(_) => (Resolved::I64, true),
-        }));
+        let keep = order.keep.map(|column| column as usize);
+        if keep.is_some_and(|column| kinds.get(column).map(|kind| kind.0) != Some(Resolved::I64)) {
+            return Err(format!("keep column {keep:?} is not a truth"));
+        }
         if let Some(key) = order
             .sort
             .iter()
@@ -207,6 +208,7 @@ impl FinalValues {
             skip: at_most(order.skip),
             fetch: order.fetch.map(at_most),
             landed: 0,
+            keep,
             worst: None,
             schema,
             computed,
@@ -224,7 +226,10 @@ impl FinalValues {
     /// output frame. Their keys are as the schema's tables store them.
     pub(crate) fn push_groups(&mut self, mut groups: impl Rows) -> Result<(), ValuesError> {
         let (rw, mut canonical) = (self.schema.row_words(), [0; MAX_FIXED]);
-        let rows = if self.streams() {
+        let streams = self.streams();
+        // Under a keep, which groups land within a streaming limit is known as each is kept.
+        let window = streams && self.keep.is_none();
+        let rows = if window {
             let window = |at: usize| at.saturating_sub(self.landed).min(groups.count());
             let rows = window(self.skip)..window(self.kept().unwrap_or(usize::MAX));
             self.landed = self.landed.saturating_add(groups.count());
@@ -245,22 +250,47 @@ impl FinalValues {
             for (((g, span), spec), column) in cells.zip(states.iter_mut()) {
                 push_state(column, g, spec.kind, &words[span], sketches)?;
             }
-            for (&value, column) in self.computed.iter().zip(computed) {
+            for (at, &value) in self.computed.iter().enumerate() {
+                let (earlier, rest) = computed.split_at_mut(at);
+                let column = &mut rest[0];
                 match value {
                     GroupValue::AddMultiple(m) => push_computed(column, m, states)?,
                     GroupValue::KeyPlus { key, delta } => {
                         push_key_plus(column, &keys[key as usize], delta)?
                     }
                     GroupValue::Constant(value) => push_constant(column, value)?,
+                    GroupValue::Apply(apply) => {
+                        let read = |operand| match operand {
+                            Operand::Key(at) => keys.get(at as usize).and_then(last_number),
+                            Operand::Aggregate(at) => states.get(at as usize).and_then(last_number),
+                            Operand::Computed(at) => earlier.get(at as usize).and_then(last_number),
+                            Operand::Int(_) | Operand::Float(_) => None,
+                        };
+                        let value = apply.eval(read).map_err(ValuesError::Aggregate)?;
+                        push_number(column, value)?;
+                    }
                 }
             }
             self.rows += 1;
             let last = self.rows - 1;
-            if self
+            let kept = self.keep.is_none_or(|column| {
+                last_number(&self.columns[column]).is_some_and(|truth| truth != Num::Int(0))
+            });
+            let dropped = if !kept {
+                true
+            } else if streams && !window {
+                self.landed += 1;
+                self.landed <= self.skip || self.kept().is_some_and(|n| self.landed > n)
+            } else if self
                 .worst
                 .is_some_and(|worst| cmp_rows(&self.columns, &self.order, last, worst).is_ge())
             {
                 self.note(last..self.rows);
+                true
+            } else {
+                false
+            };
+            if dropped {
                 self.rows = last;
                 for column in &mut self.columns {
                     truncate(column, last);
@@ -629,6 +659,79 @@ fn push_key_plus(column: &mut PlainCol, key: &PlainCol, delta: i64) -> Result<()
     };
     values.push(sum);
     column.nulls.push(present);
+    Ok(())
+}
+
+/// The column a computed `value` is, after columns of `kinds`: keys at `..parts`, then
+/// `aggregates` aggregates, then the values computed before it. `None` where it reads a column
+/// it cannot: past them, of text, or not the integers a sum or key adds to.
+fn value_kind(
+    value: GroupValue,
+    kinds: &[(Resolved, bool)],
+    parts: usize,
+    aggregates: usize,
+) -> Option<(Resolved, bool)> {
+    let (keys, rest) = kinds.split_at(parts);
+    let (aggregates, values) = rest.split_at(aggregates.min(rest.len()));
+    let kind = |kinds: &[(Resolved, bool)], at: u32| kinds.get(at as usize).map(|kind| kind.0);
+    let number = |operand| {
+        match operand {
+            Operand::Key(at) => kind(keys, at),
+            Operand::Aggregate(at) => kind(aggregates, at),
+            Operand::Computed(at) => kind(values, at),
+            Operand::Int(_) => Some(Resolved::I64),
+            Operand::Float(_) => Some(Resolved::F64),
+        }
+        .filter(|kind| *kind != Resolved::Bytes)
+    };
+    let (wide, int) = (Some(Resolved::Wide), Some(Resolved::I64));
+    match value {
+        GroupValue::AddMultiple(m) => (kind(aggregates, m.base) == wide
+            && kind(aggregates, m.times) == int)
+            .then_some((Resolved::Wide, false)),
+        GroupValue::KeyPlus { key, .. } => {
+            (kind(keys, key) == int).then_some((Resolved::I64, true))
+        }
+        GroupValue::Constant(_) => Some((Resolved::I64, true)),
+        GroupValue::Apply(Apply { op, left, right }) => {
+            let (left, right) = (number(left)?, number(right)?);
+            let float = left == Resolved::F64 || (op != ValueOp::Round && right == Resolved::F64);
+            let kind = match op {
+                ValueOp::Compare(_) | ValueOp::And | ValueOp::Or => Resolved::I64,
+                ValueOp::Div => Resolved::F64,
+                _ if float => Resolved::F64,
+                _ => Resolved::Wide,
+            };
+            Some((kind, false))
+        }
+    }
+}
+
+/// The value of the row just pushed onto `column`, `None` where it is NULL or text.
+fn last_number(column: &PlainCol) -> Option<Num> {
+    if *column.nulls.last()? == 0 {
+        return None;
+    }
+    match &column.data {
+        ColData::I64(values) => values.last().map(|&value| Num::Int(value.into())),
+        ColData::Wide(values) => values.last().map(|&value| Num::Int(value)),
+        ColData::F64(values) => values.last().map(|&value| Num::Float(value)),
+        ColData::Bytes { .. } => None,
+    }
+}
+
+/// A computed `value` onto `column`, of the type [`value_kind`] gave it.
+fn push_number(column: &mut PlainCol, value: Option<Num>) -> Result<(), ValuesError> {
+    let Some(value) = value else {
+        return push_resolved_null(column).map_err(ValuesError::Batch);
+    };
+    match (&mut column.data, value) {
+        (ColData::Wide(values), Num::Int(value)) => values.push(value),
+        (ColData::I64(values), Num::Int(value @ (0 | 1))) => values.push(value as i64),
+        (ColData::F64(values), Num::Float(value)) => values.push(value),
+        _ => return Err(ValuesError::Batch("a computed value's types".into())),
+    }
+    column.nulls.push(1);
     Ok(())
 }
 

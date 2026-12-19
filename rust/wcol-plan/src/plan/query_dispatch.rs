@@ -21,7 +21,7 @@ use wcol_data::catalog::ColumnKind;
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_data::OwnedWcolBatch;
 use wcol_exec::program::compute::{ColumnExpr, Computed};
-use wcol_exec::program::types::NodeId;
+use wcol_exec::program::types::{GroupValue, NodeId, Num, Operand};
 use wcol_exec::tasks::finalise::coordinator::CoordinatorStep;
 use wcol_exec::tasks::finalise::json::ResultColumn;
 use wcol_exec::tasks::scan::program::ingest::IngestGroup;
@@ -361,8 +361,16 @@ fn plan_graph(
     columns: &[ResultColumn],
 ) -> WcolResult<ExecutionPlan> {
     match plan {
-        WcolPhysicalPlan::Footer { values } => {
-            Ok(ExecutionPlan::Footer(row_frames(footer_row(values)?)?))
+        WcolPhysicalPlan::Footer {
+            values,
+            computed,
+            limit,
+        } => {
+            // The aggregate's one row, unless its limit drops it.
+            let rows = limit.map_or(1, |limit| limit.kept(1)) as usize;
+            Ok(ExecutionPlan::Footer(row_frames(footer_rows(
+                values, computed, rows,
+            )?)?))
         }
         WcolPhysicalPlan::Scans(plan) => scan_graph(plan, table, batch_rows, config, columns),
     }
@@ -544,13 +552,44 @@ fn object_chunks(metadata: &ParquetMetadataCatalog, object: usize) -> &[ChunkMet
         .map_or(&[], |object| &object.chunks)
 }
 
-/// The footer's answer as one row: aggregate `i`'s value is column `i`, as in a finaliser's
-/// result row.
-fn footer_row(values: &[i64]) -> Result<OwnedWcolBatch, String> {
-    let mut row = OwnedWcolBatch::empty();
-    for (column, &value) in values.iter().enumerate() {
-        row.push_i64_column(column as u32, vec![value], vec![1]);
+/// The footer's answer as `rows` rows, its one or none: aggregate `i`'s value is column `i`, then
+/// the values `computed` from them, as in a finaliser's result row.
+fn footer_rows(
+    values: &[i64],
+    computed: &[GroupValue],
+    rows: usize,
+) -> Result<OwnedWcolBatch, String> {
+    let mut numbers: Vec<Option<Num>> = values.iter().map(|&v| Some(Num::Int(v.into()))).collect();
+    for value in computed {
+        let GroupValue::Apply(apply) = value else {
+            return Err(format!("a footer answer computes {value:?}"));
+        };
+        let read = |operand| match operand {
+            Operand::Aggregate(at) => numbers.get(at as usize).copied().flatten(),
+            Operand::Computed(at) => numbers.get(values.len() + at as usize).copied().flatten(),
+            Operand::Key(_) | Operand::Int(_) | Operand::Float(_) => None,
+        };
+        let number = apply.eval(read).map_err(|err| format!("{err:?}"))?;
+        numbers.push(number);
     }
-    row.set_row_count(1).map_err(|err| err.to_string())?;
-    Ok(row)
+    let mut batch = OwnedWcolBatch::empty();
+    for (column, number) in (0..).zip(numbers) {
+        match number {
+            None => batch.push_i64_column(column, vec![0; rows], vec![0; rows]),
+            Some(Num::Float(value)) => {
+                batch.push_f64_column(column, vec![value; rows], vec![1; rows])
+            }
+            Some(Num::Int(value)) => match i64::try_from(value) {
+                Ok(value) => batch.push_i64_column(column, vec![value; rows], vec![1; rows]),
+                // Exact decimal text past `i64`, as a finaliser writes a sum that outgrew it.
+                Err(_) => {
+                    let text = value.to_string().into_bytes();
+                    let offsets = (0..=rows).map(|row| (row * text.len()) as u32).collect();
+                    batch.push_utf8_column(column, offsets, text.repeat(rows), vec![1; rows]);
+                }
+            },
+        }
+    }
+    batch.set_row_count(rows).map_err(|err| err.to_string())?;
+    Ok(batch)
 }

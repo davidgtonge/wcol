@@ -452,7 +452,11 @@ impl<'q, 'a> Columns<'q, 'a> {
                         seconds: self.resolve_kind(seconds, ColumnKind::Number)?,
                     }
                 }
-                ("length" | "strlen", [text]) => ColumnExpr::ByteLength {
+                // DuckDB's `length` counts characters; its `strlen`, bytes.
+                ("length", [text]) => ColumnExpr::CharLength {
+                    text: self.resolve_kind(text, ColumnKind::Text)?,
+                },
+                ("strlen", [text]) => ColumnExpr::ByteLength {
                     text: self.resolve_kind(text, ColumnKind::Text)?,
                 },
                 ("regexp_replace", [text, Expr::Str(pattern), Expr::Str(replacement)]) => {
@@ -1005,7 +1009,7 @@ mod tests {
     fn expressions_become_computed_columns_once_each() {
         let plan = plan(
             "SELECT 1, Income - 1, DATE_TRUNC('minute', toDateTime(CounterID)) AS m, \
-             AVG(length(URL)), COUNT(*) FROM hits \
+             AVG(length(URL)), AVG(strlen(URL)), COUNT(*) FROM hits \
              GROUP BY 1, Income - 1, DATE_TRUNC('minute', toDateTime(CounterID)) \
              ORDER BY DATE_TRUNC('minute', toDateTime(CounterID)), Income - 1",
         )
@@ -1023,7 +1027,8 @@ mod tests {
                     }
                 ),
                 computed(6, ColumnExpr::TruncMinute { seconds: 0 }),
-                computed(7, ColumnExpr::ByteLength { text: 2 }),
+                computed(7, ColumnExpr::CharLength { text: 2 }),
+                computed(8, ColumnExpr::ByteLength { text: 2 }),
             ]
         );
         assert_eq!(plan.columns, vec![0, 1, 2]);
@@ -1154,7 +1159,7 @@ mod tests {
             then: 2,
             otherwise: Some(String::new()),
         };
-        let length = ColumnExpr::ByteLength { text: 4 };
+        let length = ColumnExpr::CharLength { text: 4 };
         assert_eq!(texts.computed, vec![computed(4, case), computed(5, length)]);
         assert_eq!(texts.columns, vec![0, 1, 2]);
         assert_eq!(texts.aggregate().unwrap().group_by, vec![4]);
@@ -1458,7 +1463,7 @@ mod tests {
         assert_eq!(aggregate.aggregates, sums);
         let adds: Vec<ColumnExpr> = plan.computed.iter().map(|c| c.expr.clone()).collect();
         let add = |column, delta| ColumnExpr::AddInt { column, delta };
-        let length = ColumnExpr::ByteLength { text: 2 };
+        let length = ColumnExpr::CharLength { text: 2 };
         assert_eq!(adds, [add(1, 128), add(1, -129), length, add(6, 1)]);
     }
 

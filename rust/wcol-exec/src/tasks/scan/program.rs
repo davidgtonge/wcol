@@ -150,7 +150,8 @@ fn expr_bytes(expr: &ColumnExpr) -> usize {
         | ColumnExpr::AddInt { .. }
         | ColumnExpr::TruncMinute { .. }
         | ColumnExpr::MinuteOfHour { .. }
-        | ColumnExpr::ByteLength { .. } => 0,
+        | ColumnExpr::ByteLength { .. }
+        | ColumnExpr::CharLength { .. } => 0,
     }
 }
 

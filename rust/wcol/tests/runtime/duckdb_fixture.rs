@@ -9,6 +9,9 @@
 //! `tests/fixtures/duckdb_nulls.parquet` is the same shape with real NULLs: `d` is NULL on
 //! every 17th row and `p` on every 23rd, so definition levels are mixed.
 //!
+//! `tests/fixtures/text/duckdb_text.parquet` holds non-ASCII text ([`TEXT`]), in a folder of
+//! its own.
+//!
 //! `tests/fixtures/limits/duckdb_limits.parquet` holds integers at their limits ([`limits`]),
 //! in a folder of its own, as the Parquet crate checks every page of the files beside it.
 
@@ -19,6 +22,23 @@ use jobs::{fixture_path, json_body, native_answer, plan};
 use serde_json::{json, Value};
 use wcol::run_native::{run_native, Order, Source};
 use wcol_plan::plan::job_plan::JobPlan;
+
+/// Written by DuckDB 1.3.2, 12 rows in one row group:
+///
+/// ```sql
+/// COPY (SELECT i::BIGINT AS i,
+///   ['apple', '', NULL, 'Äpfel', 'naïve café', 'Москва', '日本語', '😀 ok', 'e' || chr(769),
+///    chr(233), 'apple', 'Äpfel'][i + 1] AS d,
+///   ['apple', '', NULL, 'Äpfel', 'naïve café', 'Москва', '日本語', '😀 ok', 'e' || chr(769),
+///    chr(233), 'ÄÖÜ äöü ß', '𝄞 clef'][i + 1] AS p,
+///   ['5', '05', '7', NULL][i % 4 + 1] AS code
+/// FROM range(12) t(i)) TO 'duckdb_text.parquet' (FORMAT PARQUET, DICTIONARY_SIZE_LIMIT 10);
+/// ```
+///
+/// Its text is ASCII, and characters of two, three and four bytes; `chr(769)` is a combining
+/// accent, a character of its own, after an `e`, and `chr(233)` is `é` as one. `d` repeats nine
+/// values and is dictionary-encoded; `p` holds eleven and is PLAIN.
+const TEXT: &str = "text/duckdb_text.parquet";
 
 const LIMITS: &str = "limits/duckdb_limits.parquet";
 
@@ -127,6 +147,58 @@ fn a_computed_column_is_null_where_its_input_is() {
             [json!([9411, 230628 + 9411, 436796, 4294646784i64])],
             "batch {batch_rows}"
         );
+    }
+}
+
+/// `length` counts characters (code points) and `strlen` bytes, as DuckDB's do, over a
+/// dictionary and plain rows, grouped, filtered and counted distinct.
+#[test]
+fn a_length_counts_characters_and_a_strlen_bytes() {
+    let cases = [
+        (
+            "SELECT SUM(length(d)), SUM(strlen(d)), SUM(length(p)), SUM(strlen(p)), \
+             COUNT(length(p)) FROM t",
+            vec![json!([46, 67, 51, 81, 11])],
+        ),
+        (
+            "SELECT d, MAX(length(d)) AS n, MAX(strlen(d)) AS b, COUNT(*) AS c FROM t \
+             GROUP BY d ORDER BY d",
+            vec![
+                json!(["", 0, 0, 1]),
+                json!(["apple", 5, 5, 2]),
+                json!(["e\u{301}", 2, 3, 1]),
+                json!(["naïve café", 10, 12, 1]),
+                json!(["Äpfel", 5, 6, 2]),
+                json!(["\u{e9}", 1, 2, 1]),
+                json!(["Москва", 6, 12, 1]),
+                json!(["日本語", 3, 9, 1]),
+                json!(["😀 ok", 4, 7, 1]),
+                json!([null, null, null, 1]),
+            ],
+        ),
+        (
+            "SELECT length(p) AS n, COUNT(*) AS c FROM t GROUP BY n ORDER BY n",
+            [0, 1, 2, 3, 4, 5, 6, 9, 10]
+                .map(|n| json!([n, if n == 5 || n == 6 { 2 } else { 1 }]))
+                .into_iter()
+                .chain([json!([null, 1])])
+                .collect(),
+        ),
+        (
+            "SELECT MIN(length(p)), MAX(length(p)), AVG(length(d)), SUM(length(d)) FROM t \
+             WHERE i > 2",
+            vec![json!([1, 10, 41.0 / 9.0, 41])],
+        ),
+        ("SELECT COUNT(DISTINCT length(d)) FROM t", vec![json!([8])]),
+    ];
+    for (sql, expected) in cases {
+        for batch_rows in [5, 1024] {
+            assert_eq!(
+                rows(TEXT, sql, batch_rows),
+                expected,
+                "{sql}, batch {batch_rows}"
+            );
+        }
     }
 }
 

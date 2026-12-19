@@ -27,8 +27,10 @@ pub enum ColumnExpr {
     TruncMinute { seconds: u32 },
     /// The minute of the hour, 0 to 59, of seconds since the epoch, UTC.
     MinuteOfHour { seconds: u32 },
-    /// The bytes of a text column.
+    /// The bytes of a text column: DuckDB's `strlen`.
     ByteLength { text: u32 },
+    /// The characters (Unicode code points) of a text column: DuckDB's `length`.
+    CharLength { text: u32 },
     /// A text column with the first match of `pattern` replaced by `replacement`, as DuckDB's
     /// `REGEXP_REPLACE` (RE2) does: `\0` to `\9` in it are the match and its groups, `\\` a
     /// backslash. A value with no match is itself.
@@ -61,7 +63,9 @@ impl ColumnExpr {
             Self::RowId | Self::Constant(_) => None,
             Self::AddInt { column, .. } => Some(column),
             Self::TruncMinute { seconds } | Self::MinuteOfHour { seconds } => Some(seconds),
-            Self::ByteLength { text } | Self::RegexpReplace { text, .. } => Some(text),
+            Self::ByteLength { text }
+            | Self::CharLength { text }
+            | Self::RegexpReplace { text, .. } => Some(text),
             Self::Case { then, .. } => Some(then),
         }
     }
@@ -86,7 +90,8 @@ impl ColumnExpr {
             | Self::AddInt { .. }
             | Self::TruncMinute { .. }
             | Self::MinuteOfHour { .. }
-            | Self::ByteLength { .. } => ColumnKind::Number,
+            | Self::ByteLength { .. }
+            | Self::CharLength { .. } => ColumnKind::Number,
         }
     }
 }
@@ -99,6 +104,7 @@ const MINUTE_OF_HOUR: u8 = 4;
 const BYTE_LENGTH: u8 = 5;
 const CASE: u8 = 6;
 const REGEXP_REPLACE: u8 = 7;
+const CHAR_LENGTH: u8 = 8;
 
 pub fn encode_computed(computed: &Computed, out: &mut Vec<u8>) {
     push_var(out, u64::from(computed.id));
@@ -123,6 +129,10 @@ pub fn encode_computed(computed: &Computed, out: &mut Vec<u8>) {
         }
         &ColumnExpr::ByteLength { text } => {
             out.push(BYTE_LENGTH);
+            push_var(out, u64::from(text));
+        }
+        &ColumnExpr::CharLength { text } => {
+            out.push(CHAR_LENGTH);
             push_var(out, u64::from(text));
         }
         ColumnExpr::RegexpReplace {
@@ -175,6 +185,9 @@ pub fn decode_computed(cur: &mut &[u8]) -> Result<Computed, LogicalWireError> {
         BYTE_LENGTH => ColumnExpr::ByteLength {
             text: read_var_u32(cur)?,
         },
+        CHAR_LENGTH => ColumnExpr::CharLength {
+            text: read_var_u32(cur)?,
+        },
         REGEXP_REPLACE => ColumnExpr::RegexpReplace {
             text: read_var_u32(cur)?,
             pattern: read_str(cur)?,
@@ -204,6 +217,7 @@ mod tests {
     #[test]
     fn text_expressions_round_trip() {
         let exprs = [
+            ColumnExpr::CharLength { text: 3 },
             ColumnExpr::RegexpReplace {
                 text: 3,
                 pattern: r"^https?://([^/]+)/.*$".into(),

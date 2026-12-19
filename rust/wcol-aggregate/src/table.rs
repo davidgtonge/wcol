@@ -426,9 +426,10 @@ impl Slots<'_> {
     /// The group of the first slot of `hash`'s first group of eight whose tag is `hash`'s: the
     /// key [`Slots::find`] compares first, mostly the one it finds.
     fn candidate(&self, hash: u64) -> Option<usize> {
-        let at = (hash as usize & (self.tags.len() / 8 - 1)) * 8;
-        let found = matching(le_u64(self.tags, at), tag_of(hash));
-        (found != 0).then(|| self.ids[at + found.trailing_zeros() as usize / 8] as usize)
+        let groups = self.tags.as_chunks::<8>().0;
+        let group = hash as usize & (groups.len() - 1);
+        let found = matching(u64::from_le_bytes(groups[group]), tag_of(hash));
+        (found != 0).then(|| self.ids[group * 8 + found.trailing_zeros() as usize / 8] as usize)
     }
 
     fn put(&mut self, slot: usize, hash: u64, id: usize) {
@@ -970,8 +971,10 @@ fn resolve<S: KeyStore>(
     // While a run of keys is found, the runs after it are fetched, a read a run, each read
     // finding the one before it in cache: the run `lead` ahead, its index slots; where a fetch
     // does not wait, each run between, the next read of the stored key its tag points to, a
-    // candidate ([`Slots::candidate`]) found once and kept for its second read.
-    let (warm, n) = (warms(slots.tags.len()), ids.len());
+    // candidate ([`Slots::candidate`]) found once and kept for its second read. Only after a
+    // run that found a key held: where none are, as in a batch of new keys, finding candidates
+    // would only cost instructions.
+    let (warm, n, mut held) = (warms(slots.tags.len()), ids.len(), true);
     let lead = if PREFETCHES { S::READS + 1 } else { 1 };
     let run = |r: usize| &keys.hashes[(r * PROBE_AHEAD).min(n)..((r + 1) * PROBE_AHEAD).min(n)];
     if warm {
@@ -989,14 +992,15 @@ fn resolve<S: KeyStore>(
                     behind.iter().flatten().for_each(|&id| s.warm(id, 1));
                     behind.fill(None);
                 }
-                for (id, &hash) in behind.iter_mut().zip(run(c + S::READS)) {
+                let candidates = if held { run(c + S::READS) } else { &[] };
+                for (id, &hash) in behind.iter_mut().zip(candidates) {
                     *id = slots.candidate(hash);
                     if let Some(id) = *id {
                         s.warm(id, 0);
                     }
                 }
             }
-            let rows = keys.offsets[at..].windows(2).zip(chunk);
+            let (rows, before) = (keys.offsets[at..].windows(2).zip(chunk), new);
             for (j, (ends, &hash)) in rows.enumerate() {
                 let key = &keys.bytes[ends[0] as usize..ends[1] as usize];
                 let slot = match slots.find(hash, |id| s.key(id) == key) {
@@ -1024,6 +1028,7 @@ fn resolve<S: KeyStore>(
                 ids[at + j] = id as u32;
                 new += 1;
             }
+            held = new - before < chunk.len();
         }
         (ids.len(), None)
     };

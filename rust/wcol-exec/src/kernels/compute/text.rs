@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use regex_automata::nfa::thompson::backtrack::{self, BoundedBacktracker};
 use regex_automata::nfa::thompson::pikevm::{self, PikeVM};
-use regex_automata::nfa::thompson::{self, NFA};
+use regex_automata::nfa::thompson::{self, WhichCaptures, NFA};
 use regex_automata::util::primitives::NonMaxUsize;
 use regex_automata::{Input, PatternID};
 use wcol_aggregate::Fold;
@@ -43,12 +43,84 @@ const VISITED_BYTES: usize = 4 * 1024;
 pub const REGEX_BYTES: usize =
     PATTERN_BYTES + 512 * (PATTERN_BYTES / 16) + 3 * (VISITED_BYTES + 8 * VISITED_BYTES * 16);
 
-/// `REGEXP_REPLACE(text, pattern, replacement)`: the first match replaced, as RE2 rewrites it.
-pub struct Replace {
+/// A pattern compiled once for a task: its NFA, which the bounded backtracker runs on a value
+/// its visited set holds and the PikeVM on a longer one, each with its cache.
+pub struct Regex {
     backtracker: BoundedBacktracker,
     backtracker_cache: backtrack::Cache,
     pikevm: PikeVM,
     pikevm_cache: pikevm::Cache,
+}
+
+impl Regex {
+    /// `pattern` compiled to find whether a value has a match, not where its groups are.
+    pub fn new(pattern: &str) -> Result<Self, String> {
+        Self::compiled(pattern, WhichCaptures::Implicit)
+    }
+
+    /// `pattern` compiled with the groups `captures` names. A pattern `regex-automata` cannot
+    /// compile is an error, as is one past [`PATTERN_BYTES`]. Built without Unicode's classes,
+    /// the compiler refuses `\w`, `\d`, `\s` and `\b`, which RE2 reads as ASCII and those
+    /// classes would read as Unicode; `.` matches a codepoint and `(?i)` folds Unicode's simple
+    /// case, as in RE2. The caches are made here; their stacks and the backtracker's visited
+    /// set grow, doubling, to what the longest value searched needs, within [`REGEX_BYTES`].
+    fn compiled(pattern: &str, captures: WhichCaptures) -> Result<Self, String> {
+        let error = |err: thompson::BuildError| format!("regular expression {pattern:?}: {err}");
+        let nfa = NFA::compiler()
+            .configure(
+                thompson::Config::new()
+                    .nfa_size_limit(Some(PATTERN_BYTES))
+                    .which_captures(captures),
+            )
+            .build(pattern)
+            .map_err(error)?;
+        let backtracker = BoundedBacktracker::builder()
+            .configure(backtrack::Config::new().visited_capacity(VISITED_BYTES))
+            .build_from_nfa(nfa.clone())
+            .map_err(error)?;
+        let pikevm = PikeVM::new_from_nfa(nfa).map_err(error)?;
+        Ok(Self {
+            backtracker_cache: backtracker.create_cache(),
+            backtracker,
+            pikevm_cache: pikevm.create_cache(),
+            pikevm,
+        })
+    }
+
+    /// Whether `value` has a match: the search stops at the first.
+    pub fn is_match(&mut self, value: &[u8]) -> bool {
+        self.search(&Input::new(value).earliest(true), &mut [])
+            .is_some()
+    }
+
+    /// The first match in `input`'s value, if any; `slots` then hold its groups.
+    fn search(
+        &mut self,
+        input: &Input<'_>,
+        slots: &mut [Option<NonMaxUsize>],
+    ) -> Option<PatternID> {
+        if input.haystack().len() <= self.backtracker.max_haystack_len() {
+            self.backtracker
+                .try_search_slots(&mut self.backtracker_cache, input, slots)
+                .expect("the backtracker searches a value up to its max_haystack_len")
+        } else {
+            self.pikevm
+                .search_slots(&mut self.pikevm_cache, input, slots)
+        }
+    }
+}
+
+/// Whether `pattern` is a regular expression: one that is not, DuckDB refuses too, where one
+/// [`Regex::new`] refuses may use a class this build leaves out, as `\d` and `\pL`.
+pub fn parses(pattern: &str) -> bool {
+    regex_syntax::ast::parse::Parser::new()
+        .parse(pattern)
+        .is_ok()
+}
+
+/// `REGEXP_REPLACE(text, pattern, replacement)`: the first match replaced, as RE2 rewrites it.
+pub struct Replace {
+    regex: Regex,
     /// The match's and its groups' starts and ends, two slots a group.
     slots: Box<[Option<NonMaxUsize>]>,
     rewrite: Vec<Part>,
@@ -91,40 +163,24 @@ impl Growth {
 }
 
 impl Replace {
-    /// Compile `pattern` and parse `replacement`. A pattern `regex-automata` cannot compile is
-    /// an error, as is one past [`PATTERN_BYTES`] or [`MAX_GROUPS`], so it holds at most
-    /// [`REGEX_BYTES`]. So is a rewrite naming a group the pattern does not have, or a
-    /// backslash before anything but a digit or a backslash: DuckDB then leaves every value as
-    /// it is, and a replacement that does nothing is refused rather than run. Built without
-    /// Unicode's classes, the compiler refuses `\w`, `\d`, `\s` and `\b`, which RE2 reads as
-    /// ASCII and those classes would read as Unicode; `.` matches a codepoint and `(?i)` folds
-    /// Unicode's simple case, as in RE2. The caches are made here; their stacks and the
-    /// backtracker's visited set grow, doubling, to what the longest value searched needs,
-    /// within [`REGEX_BYTES`].
+    /// Compile `pattern` ([`Regex`]) and parse `replacement`. A pattern past [`MAX_GROUPS`] is
+    /// an error, so it holds at most [`REGEX_BYTES`]. So is a rewrite naming a group the
+    /// pattern does not have, or a backslash before anything but a digit or a backslash:
+    /// DuckDB then leaves every value as it is, and a replacement that does nothing is refused
+    /// rather than run.
     pub fn new(pattern: &str, replacement: &str) -> Result<Self, String> {
-        let error = |err: thompson::BuildError| format!("REGEXP_REPLACE pattern: {err}");
-        let nfa = NFA::compiler()
-            .configure(thompson::Config::new().nfa_size_limit(Some(PATTERN_BYTES)))
-            .build(pattern)
-            .map_err(error)?;
-        let groups = nfa.group_info().group_len(PatternID::ZERO);
+        let regex = Regex::compiled(pattern, WhichCaptures::All)?;
+        let info = regex.pikevm.get_nfa().group_info();
+        let (groups, slots) = (info.group_len(PatternID::ZERO), info.slot_len());
         if groups > MAX_GROUPS {
             return Err(format!(
                 "REGEXP_REPLACE pattern with more than {} groups",
                 MAX_GROUPS - 1
             ));
         }
-        let backtracker = BoundedBacktracker::builder()
-            .configure(backtrack::Config::new().visited_capacity(VISITED_BYTES))
-            .build_from_nfa(nfa.clone())
-            .map_err(error)?;
-        let pikevm = PikeVM::new_from_nfa(nfa.clone()).map_err(error)?;
         Ok(Self {
-            backtracker_cache: backtracker.create_cache(),
-            backtracker,
-            pikevm_cache: pikevm.create_cache(),
-            pikevm,
-            slots: vec![None; nfa.group_info().slot_len()].into(),
+            regex,
+            slots: vec![None; slots].into(),
             rewrite: rewrite(replacement, groups)?,
             growth: Growth::of(replacement),
         })
@@ -132,15 +188,7 @@ impl Replace {
 
     /// Where the first match in `value` lies, if any; `slots` then hold its groups.
     fn find(&mut self, value: &str) -> Option<(usize, usize)> {
-        let input = Input::new(value);
-        let found = if value.len() <= self.backtracker.max_haystack_len() {
-            self.backtracker
-                .try_search_slots(&mut self.backtracker_cache, &input, &mut self.slots)
-                .expect("the backtracker searches a value up to its max_haystack_len")
-        } else {
-            self.pikevm
-                .search_slots(&mut self.pikevm_cache, &input, &mut self.slots)
-        };
+        let found = self.regex.search(&Input::new(value), &mut self.slots);
         found.and_then(|_| self.group(0))
     }
 

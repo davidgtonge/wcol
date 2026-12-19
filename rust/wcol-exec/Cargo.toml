@@ -13,9 +13,12 @@ wcol-predicate = { path = "../wcol-predicate" }
 wcol-parquet = { path = "../wcol-parquet", default-features = false }
 # The Parquet concat's footer.
 compact-parquet-thrift = "0.4.0"
-# `REGEXP_REPLACE`: regex's NFA, bounded backtracker and PikeVM, and simple case folding for
-# `(?i)`; its Unicode classes stay out, so `\w`, `\d`, `\s` and `\b` are refused, not Unicode.
+# `REGEXP_REPLACE` and regex filters: regex's NFA, bounded backtracker and PikeVM, and simple
+# case folding for `(?i)`; its Unicode classes stay out, so `\w`, `\d`, `\s` and `\b` are
+# refused, not Unicode. Its parser, already built for it, tells a pattern refused from one that
+# is no regular expression.
 regex-automata = { version = "0.4.18", default-features = false, features = ["syntax", "nfa-backtrack", "nfa-pikevm", "unicode-case"] }
+regex-syntax = { version = "0.8.11", default-features = false }
 
 [features]
 default = []

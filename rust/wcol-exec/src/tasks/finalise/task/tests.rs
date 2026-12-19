@@ -21,13 +21,14 @@ use crate::transport::stream_pool::StreamPoolSession;
 use wcol_aggregate::stream::{FrameKind, HEADER_BYTES};
 use wcol_data::error::{ErrorClass, WcolError};
 
+use crate::kernels::sort::SORT_ROW_BYTES;
 use crate::program::types::{AggExpr, AggKind, SortKey, SortTarget};
 use crate::tasks::finalise::coordinator::CoordinatorStep;
 use crate::tasks::finalise::coordinator::ExportColumn;
 use crate::transport::spill::{Room, RunParts, RUN_PART_BYTES};
 use wcol_data::wcs::{encode_frame, FRAME_END};
 use wcol_data::{utf8_span, DictEntries, DictionaryValues, IntValues, OwnedWcolBatch, WcolColumn};
-use wcol_data::{RowBatchWcsEgress, RowBatchWcsIngress};
+use wcol_data::{RowBatchWcsEgress, RowBatchWcsIngress, DECODED_PER_FRAME_BYTE};
 
 /// Workers' runs, in R2's equal parts.
 const R2: RunParts = RunParts::Equal(RUN_PART_BYTES);
@@ -1147,15 +1148,25 @@ fn a_streamed_finaliser_whose_producer_is_cut_off_may_be_retried() {
     }
 }
 
+/// A row finaliser reads a slot at a time, whatever its inputs, and sends its rows on before
+/// the next: its floor holds its slots, one slot's rows decoded and copied once, and its
+/// sink's state, client JSON's text among it.
 #[test]
-fn a_row_finalisers_floor_is_its_slots_and_the_rows_it_decodes() {
+fn a_row_finalisers_floor_is_its_slots_and_one_slot_s_rows_decoded() {
     let slots = Slots::for_ports(INPUTS, 1);
     let floor = task_bytes(&rows_program(INPUTS, Vec::new()), 1, slots, R2).unwrap();
-    let decoded = 2 * INPUTS * slots.input;
-    assert_eq!(
-        floor,
-        INPUTS * slots.input + slots.output + decoded + SINK_BYTES
-    );
+    let decoded = 2 * DECODED_PER_FRAME_BYTE * slots.input;
+    let slots_bytes = INPUTS * slots.input + slots.output;
+    assert_eq!(floor, slots_bytes + decoded + SINK_BYTES);
+    #[cfg(feature = "coordinator")]
+    {
+        let json = CoordinatorStep::Json {
+            columns: Vec::new(),
+            row_cap: 0,
+        };
+        let printing = task_bytes(&rows_program(INPUTS, vec![json]), 1, slots, R2).unwrap();
+        assert_eq!(printing, floor + 2 * slots.output);
+    }
 }
 
 /// A sort holds its rows until the end, past a row finaliser's floor: it asks its host for
@@ -1183,7 +1194,9 @@ fn a_row_finaliser_asks_room_for_the_rows_its_sort_holds_and_fails_if_refused() 
         let mut ingress = RowBatchWcsIngress::new();
         ingress.feed(first).unwrap();
         let batches = ingress.take_batches();
-        let hold = |batch: &OwnedWcolBatch| batch.heap_bytes() + 2 * batch.plain_bytes();
+        let hold = |batch: &OwnedWcolBatch| {
+            batch.heap_bytes() + 2 * batch.plain_bytes() + batch.row_count() * SORT_ROW_BYTES
+        };
         assert_eq!(held, batches.iter().map(hold).sum::<usize>());
         match granted {
             true => {
@@ -1210,8 +1223,10 @@ fn a_sort_holds_a_dictionary_its_batches_share_once() {
     let first = dictionary_batch(0, 300, (0..1000).collect());
     let shared = first.clone();
     let own = dictionary_batch(0, 300, (0..1000).collect());
-    let hold = |batch: &OwnedWcolBatch| batch.heap_bytes() + 2 * batch.plain_bytes();
-    let unshared = shared.heap_bytes_counting(|_| false) + 2 * shared.plain_bytes();
+    let order = |batch: &OwnedWcolBatch| batch.row_count() * SORT_ROW_BYTES;
+    let hold = |batch: &OwnedWcolBatch| batch.heap_bytes() + 2 * batch.plain_bytes() + order(batch);
+    let unshared =
+        shared.heap_bytes_counting(|_| false) + 2 * shared.plain_bytes() + order(&shared);
     assert!(
         unshared + 8000 < hold(&shared),
         "the entries are most of it"

@@ -3,6 +3,7 @@
 use crate::kernels::kmeans::{
     wire, FeatureMoments, IterativeKernel, KMeansConfig, KMeansKernel, KMeansResident,
 };
+use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_data::{Entry, OwnedWcolBatch, WcolColumn};
 
 enum Data {
@@ -60,7 +61,7 @@ impl ResidentExec {
         &self.response
     }
 
-    pub fn load_batch(&mut self, batch: &OwnedWcolBatch) -> Result<(), String> {
+    pub fn load_batch(&mut self, batch: &OwnedWcolBatch) -> WcolResult<()> {
         let Data::Loading(raw) = &mut self.data else {
             return Err("resident graph already loaded".into());
         };
@@ -84,7 +85,12 @@ impl ResidentExec {
         let (capacity, load_peak) =
             plan_feature_capacity(raw.capacity(), values, self.memory_limit)?;
         raw.try_reserve_exact(capacity.saturating_sub(raw.len()))
-            .map_err(|e| format!("resident feature allocation: {e}"))?;
+            .map_err(|e| {
+                WcolError::new(
+                    ErrorClass::Retryable,
+                    format!("resident feature allocation: {e}"),
+                )
+            })?;
         self.load_peak = self.load_peak.max(load_peak);
         for row in 0..view.row_count {
             if batch
@@ -139,7 +145,7 @@ impl ResidentExec {
         Ok(())
     }
 
-    pub fn finish_load(&mut self) -> Result<(), String> {
+    pub fn finish_load(&mut self) -> WcolResult<()> {
         let Data::Loading(raw) = &self.data else {
             return Err("resident graph already loaded".into());
         };
@@ -152,7 +158,7 @@ impl ResidentExec {
             }
         } else {
             FeatureMoments::from_nullable_rows(raw, dims)
-                .map_err(|e| format!("resident moments: {e:?}"))?
+                .map_err(|e| WcolError::from(format!("resident moments: {e:?}")))?
         };
         self.response = wire::encode_kmeans_moments(&moments, &raw[..raw.len().min(dims * 4096)]);
         let Data::Loading(raw) = std::mem::replace(&mut self.data, Data::Loading(Vec::new()))
@@ -164,7 +170,7 @@ impl ResidentExec {
     }
 
     /// Commands are queued by RPC; the existing graph pump executes them on its next step.
-    pub fn command(&mut self, kind: u32, bytes: &[u8]) -> Result<(), String> {
+    pub fn command(&mut self, kind: u32, bytes: &[u8]) -> WcolResult<()> {
         if kind == 0 {
             if !self.loading() || self.load_peak != 0 || bytes.len() != 8 {
                 return Err("resident memory limit must be configured before loading".into());
@@ -191,7 +197,7 @@ impl ResidentExec {
         Ok(())
     }
 
-    pub fn poll_command(&mut self) -> Result<(), String> {
+    pub fn poll_command(&mut self) -> WcolResult<()> {
         let Some(command) = self.pending.take() else {
             return Ok(());
         };
@@ -269,12 +275,15 @@ impl ResidentExec {
     }
 }
 
-fn check_memory_limit(bytes: usize, limit: usize) -> Result<(), String> {
+/// Rows past the job's memory limit fail the same way on every attempt: WCOL refuses them.
+fn check_memory_limit(bytes: usize, limit: usize) -> WcolResult<()> {
     if bytes > limit {
-        return Err(wcol_data::error::WcolError::fatal(format!(
-            "resident feature memory limit exceeded: required {bytes} bytes, limit {limit} bytes"
-        ))
-        .into());
+        return Err(WcolError::new(
+            ErrorClass::Refused,
+            format!(
+                "resident feature memory limit exceeded: required {bytes} bytes, limit {limit} bytes"
+            ),
+        ));
     }
     Ok(())
 }
@@ -284,7 +293,7 @@ fn plan_feature_capacity(
     current: usize,
     values: usize,
     limit: usize,
-) -> Result<(usize, usize), String> {
+) -> WcolResult<(usize, usize)> {
     let peak = |capacity: usize| -> Option<(usize, usize)> {
         let raw = capacity.checked_mul(size_of::<f64>())?;
         let loading = if capacity > current {
@@ -317,9 +326,10 @@ mod tests {
     #[test]
     fn feature_budget_accounts_for_reallocation_and_normalization() {
         assert_eq!(plan_feature_capacity(0, 100, 1200).unwrap(), (100, 800));
-        assert!(plan_feature_capacity(0, 100, 1199)
-            .unwrap_err()
-            .starts_with(wcol_data::error::FATAL_MARK));
+        assert_eq!(
+            plan_feature_capacity(0, 100, 1199).map_err(|err| err.class()),
+            Err(ErrorClass::Refused)
+        );
         // Doubling is affordable, including old and new buffers during realloc.
         assert_eq!(plan_feature_capacity(100, 101, 2400).unwrap(), (200, 2400));
         // Under a tighter cap, reserve exactly the requested space.

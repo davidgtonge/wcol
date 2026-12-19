@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use wcol_aggregate::agg::Agg;
 use wcol_aggregate::Cut;
+use wcol_data::error::{ErrorClass, WcolError};
 
 use crate::program::stream_program::plan_operator;
 use crate::program::types::AggKind;
@@ -100,7 +101,11 @@ fn a_spill_target_keeps_its_length_and_an_host_sharereducer_does_not_open() {
 }
 
 /// Run `program` over `inputs`, `host` serving its spill and keeping its slots.
-fn run_pool(program: &[u8], inputs: &[Vec<u8>], host: &mut SpillHost) -> Result<Vec<u8>, String> {
+fn run_pool(
+    program: &[u8],
+    inputs: &[Vec<u8>],
+    host: &mut SpillHost,
+) -> Result<Vec<u8>, WcolError> {
     let (out, slots) = testutil::run_pool(program, inputs, |s| host.serve(s))?;
     host.slots = slots;
     Ok(out)
@@ -334,7 +339,8 @@ fn a_failed_spill_operation_fails_the_pool() {
     };
     let inputs = scans(GROUPS, 2, 6000);
     let error = run_pool(&program(SPILLED), &inputs, &mut host).unwrap_err();
-    assert!(error.contains("Io("), "{error}");
+    assert!(error.as_str().contains("Io("), "{error}");
+    assert_eq!(error.class(), ErrorClass::Retryable);
 }
 
 #[test]
@@ -345,7 +351,9 @@ fn a_corrupt_run_fails_the_pool() {
     };
     let inputs = scans(GROUPS, 2, 6000);
     let error = run_pool(&program(SPILLED), &inputs, &mut host).unwrap_err();
-    assert!(error.contains("CorruptRun"), "{error}");
+    assert!(error.as_str().contains("CorruptRun"), "{error}");
+    // Storage checks what it returns: a run that does not check was written or read wrong here.
+    assert_eq!(error.class(), ErrorClass::Bug);
 }
 
 #[test]
@@ -372,11 +380,35 @@ fn a_program_needs_one_input_port_per_scan_and_absent_ports_that_had_no_input() 
     assert_eq!(s.step(STEP_WORK) & STEP_FAILED, 0);
     s.input_absent(0).unwrap();
     assert_eq!(s.step(STEP_WORK) & STEP_FAILED, STEP_FAILED);
-    assert!(
-        s.error().unwrap().contains("AbsentAfterInput"),
-        "{:?}",
-        s.error()
+    let error = s.error().unwrap();
+    assert!(error.as_str().contains("AbsentAfterInput"), "{error:?}");
+    // A port absent after its input is the host's broken promise, not an input or a lost peer.
+    assert_eq!(error.class(), ErrorClass::Bug);
+}
+
+#[test]
+fn a_reducer_failure_takes_its_class_from_where_it_started() {
+    use wcol_aggregate::agg::AggError;
+    use wcol_aggregate::stream::StreamError;
+    use wcol_aggregate::Error;
+    let class = |error| crate::tasks::reduce::failure(error).class();
+    let cut_short = Error::Stream {
+        stream: 0,
+        error: StreamError::Truncated,
+    };
+    assert_eq!(class(cut_short), ErrorClass::Retryable);
+    assert_eq!(class(Error::OutOfMemory), ErrorClass::Retryable);
+    // A key or text longer than WCOL holds is its limit on a valid request.
+    assert_eq!(class(Error::KeyTooLong), ErrorClass::Refused);
+    assert_eq!(
+        class(Error::Aggregate(AggError::TooLong)),
+        ErrorClass::Refused
     );
+    assert_eq!(
+        class(Error::Aggregate(AggError::Overflow)),
+        ErrorClass::BadInput
+    );
+    assert_eq!(class(Error::Internal("broken")), ErrorClass::Bug);
 }
 
 #[test]

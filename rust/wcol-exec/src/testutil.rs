@@ -6,6 +6,7 @@ use wcol_aggregate::agg::{Agg, State};
 use wcol_aggregate::pack::MAX_FIXED;
 use wcol_aggregate::schema::{read_key, Part, Schema};
 use wcol_aggregate::stream::{FrameKind, HEADER_BYTES};
+use wcol_data::error::WcolError;
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap};
@@ -146,7 +147,7 @@ pub(crate) fn run_pool(
     program: &[u8],
     inputs: &[Vec<u8>],
     serve: impl FnMut(&mut StreamPoolSession),
-) -> Result<(Vec<u8>, Vec<usize>), String> {
+) -> Result<(Vec<u8>, Vec<usize>), WcolError> {
     run_pool_in(RunParts::Equal(RUN_PART_BYTES), program, inputs, serve)
 }
 
@@ -156,7 +157,7 @@ pub(crate) fn run_pool_in(
     program: &[u8],
     inputs: &[Vec<u8>],
     serve: impl FnMut(&mut StreamPoolSession),
-) -> Result<(Vec<u8>, Vec<usize>), String> {
+) -> Result<(Vec<u8>, Vec<usize>), WcolError> {
     let s = open_pool(parts, program, inputs.len())?;
     drive_pool(s, inputs, serve)
 }
@@ -167,10 +168,9 @@ pub(crate) fn open_pool(
     parts: RunParts,
     program: &[u8],
     inputs: usize,
-) -> Result<StreamPoolSession, String> {
+) -> Result<StreamPoolSession, WcolError> {
     let n = inputs as u32;
     StreamPoolSession::open_graph(program, n, 1, SLOT_BYTES, OUTPUT_SLOT_BYTES, 1, parts)
-        .map_err(|e| e.to_string())
 }
 
 /// Drive open session `s` over `inputs`, as [`run_pool`] does. An empty input is a producer that
@@ -179,7 +179,7 @@ pub(crate) fn drive_pool(
     s: StreamPoolSession,
     inputs: &[Vec<u8>],
     serve: impl FnMut(&mut StreamPoolSession),
-) -> Result<(Vec<u8>, Vec<usize>), String> {
+) -> Result<(Vec<u8>, Vec<usize>), WcolError> {
     drive_pool_growing(s, inputs, serve, |_| true)
 }
 
@@ -190,7 +190,7 @@ pub(crate) fn drive_pool_growing(
     inputs: &[Vec<u8>],
     mut serve: impl FnMut(&mut StreamPoolSession),
     mut grant: impl FnMut(GrowPlan) -> bool,
-) -> Result<(Vec<u8>, Vec<usize>), String> {
+) -> Result<(Vec<u8>, Vec<usize>), WcolError> {
     let (mut fed, mut ended) = (vec![0; inputs.len()], vec![false; inputs.len()]);
     let (mut out, mut slots) = (Vec::new(), Vec::new());
     loop {
@@ -220,7 +220,7 @@ pub(crate) fn drive_pool_growing(
         let free: Vec<u32> = (0..inputs.len() as u32).map(|p| s.input_free(p)).collect();
         let status = s.step(STEP_WORK);
         if status & STEP_FAILED != 0 {
-            return Err(s.error().unwrap_or("failed").to_string());
+            return Err(s.error().cloned().unwrap_or_else(|| "failed".into()));
         }
         // A host may wait after a step without progress, so a step that frees a slot says so.
         if status & STEP_PROGRESS == 0 {
@@ -237,7 +237,7 @@ pub(crate) fn drive_pool_growing(
             // the rest.
             if s.spill_op() == SPILL_OP_GROW {
                 let plan = decode_grow(s.spill_append_bytes()).unwrap();
-                s.complete_spill(grant(plan)).map_err(|e| e.to_string())?;
+                s.complete_spill(grant(plan))?;
             } else {
                 serve(&mut s);
             }

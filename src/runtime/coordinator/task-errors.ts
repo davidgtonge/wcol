@@ -1,19 +1,4 @@
-/** Prefix Rust puts on input errors that will fail again with the same bytes. */
-export const FATAL_TASK_MARK = "wcol-fatal:";
-
-/**
- * A task error the coordinator must not retry.
- * `dictionary_entry_too_large` and `single_row_too_large` are fatal even if a
- * host dropped the prefix, because another attempt reads the same values.
- */
-export function isFatalTaskError(error: unknown): boolean {
-  const message = error instanceof Error ? error.message : String(error);
-  return (
-    message.includes(FATAL_TASK_MARK) ||
-    message.includes("dictionary_entry_too_large") ||
-    message.includes("single_row_too_large")
-  );
-}
+import { classOf, WcolError } from "../error-class.ts";
 
 /**
  * Partial-state bytes the coordinator's finalizer accepts from each reducer, counted over all of
@@ -35,10 +20,10 @@ export function finalizerInputBudget(reducers: number): number {
 
 /**
  * Counts bytes across every stream it wraps, and every input it is told of. Once the total
- * passes `maxBytes`, each stream errors, and `count` throws, with a fatal error (not retried:
+ * passes `maxBytes`, each stream errors, and `count` throws, as bad input (not retried:
  * another attempt sends the same groups). A failure of the wrapped body itself is prefixed
- * with `source`: the runtime's "ReadableStream received over RPC disconnected prematurely"
- * does not say which reducer went away.
+ * with `source`, keeping its class: the runtime's "ReadableStream received over RPC
+ * disconnected prematurely" does not say which reducer went away.
  */
 export function finalizerInputGuard(maxBytes: number): {
   wrap: (body: ReadableStream<Uint8Array>, source: string) => ReadableStream<Uint8Array>;
@@ -51,8 +36,9 @@ export function finalizerInputGuard(maxBytes: number): {
   const count = (bytes: number) => {
     total += bytes;
     if (total > maxBytes) {
-      throw new Error(
-        `${FATAL_TASK_MARK} the result is too large for a JSON response ` +
+      throw new WcolError(
+        "bad_input",
+        "the result is too large for a JSON response " +
           `(its tasks sent more than ${maxBytes} bytes to the finalizer): add a LIMIT, or ask for Parquet output`,
       );
     }
@@ -66,7 +52,7 @@ export function finalizerInputGuard(maxBytes: number): {
           next = await reader.read();
         } catch (error) {
           const message = error instanceof Error ? error.message : String(error);
-          throw new Error(`${source}: ${message}`);
+          throw new WcolError(classOf(error), `${source}: ${message}`);
         }
         if (next.done) {
           controller.close();

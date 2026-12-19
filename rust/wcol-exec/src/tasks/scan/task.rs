@@ -60,6 +60,17 @@ pub enum Action {
     Finished,
 }
 
+/// What [`ScanTask::write`] put in a port's slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Written {
+    /// Bytes that go with the slot: none when what waits for the port might not fit what is
+    /// left of it, which then goes as it is.
+    Bytes(usize),
+    /// Rows joined a frame left open in the slot: the slot goes nowhere, and is lent to the
+    /// port again, until the frame closes ([`wcol_aggregate::combine::Wrote::Held`]).
+    Held,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ScanTaskError {
     /// A combine that cannot run: its schema, or a combiner its budget or slots cannot hold.
@@ -332,7 +343,18 @@ impl ScanTask {
                             Ok(Action::Progress)
                         }
                         Next::Stepped => Ok(Action::Progress),
-                        Next::Wait => Ok(Action::Wait),
+                        // A read completes whatever the scan's consumers do, and its rows join
+                        // the frames left open.
+                        Next::Reading => Ok(Action::Wait),
+                        Next::Claiming => {
+                            // Rows that joined a frame left open are not held back while the
+                            // scan waits for work.
+                            output.close();
+                            match output.pending_port() {
+                                Some(_) => Ok(Action::Progress),
+                                None => Ok(Action::Wait),
+                            }
+                        }
                         Next::Done => {
                             *phase = Phase::Scanned;
                             Ok(Action::Progress)
@@ -410,11 +432,12 @@ impl ScanTask {
     }
 
     /// Write what waits for `port` into `out`: rows as much as fits, the rest waiting; a
-    /// combine's frame whole, or nothing when `out` might not hold it.
-    pub fn write(&mut self, port: u32, out: &mut [u8]) -> Result<usize, ScanTaskError> {
+    /// combine's frame whole, or nothing when `out` might not hold it; or forwarded rows into
+    /// the frame open in `out`, which must be the slot the port was lent last.
+    pub fn write(&mut self, port: u32, out: &mut [u8]) -> Result<Written, ScanTaskError> {
         let started = tick();
         let written = match &mut self.output {
-            Output::Rows(rows) => rows.sink.write(port, out),
+            Output::Rows(rows) => rows.sink.write(port, out).map(Written::Bytes),
             Output::Combine(combines) => {
                 // Forwarded rows are read where they lie: the batch is still lent.
                 let mut views = emptied_views(mem::take(&mut self.views));
@@ -825,6 +848,14 @@ impl Output {
         }
     }
 
+    /// Close the frames a combine left open for more forwarded rows.
+    fn close(&mut self) {
+        match self {
+            Output::Rows(_) => {}
+            Output::Combine(combines) => combines.close(),
+        }
+    }
+
     fn bound(&self) -> Option<Predicate> {
         match self {
             Output::Rows(rows) => rows.bound(),
@@ -889,13 +920,19 @@ impl Combines {
         port: u32,
         out: &mut [u8],
         batch: Option<&WcolBatch<'_>>,
-    ) -> WcolResult<usize> {
+    ) -> WcolResult<Written> {
         self.item(port)?.write(port, out, batch)
     }
 
     fn end(&mut self) {
         for item in &mut self.items {
             item.end();
+        }
+    }
+
+    fn close(&mut self) {
+        for item in &mut self.items {
+            item.close();
         }
     }
 

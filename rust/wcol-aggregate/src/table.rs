@@ -702,8 +702,8 @@ impl GroupTable {
     ) -> usize {
         let of = &self.keys.hashes;
         match &self.keys.store {
-            Store::Fixed(s) => put_keyed(ids.map(|id| (s.key(id), of[id])), ends, bytes, hashes),
-            Store::Var(s) => put_keyed(ids.map(|id| (s.key(id), of[id])), ends, bytes, hashes),
+            Store::Fixed(s) => put_keyed(ids.map(|id| (s.key(id), of[id])), ends, bytes, 0, hashes),
+            Store::Var(s) => put_keyed(ids.map(|id| (s.key(id), of[id])), ends, bytes, 0, hashes),
         }
     }
 

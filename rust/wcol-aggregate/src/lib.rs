@@ -30,8 +30,9 @@
 //! when the host grants them, and spills when the host refuses or the part is already at that
 //! size. Before its first spill it may grow past that size, into half of what it and the blocks
 //! share, so that groups that fit them never spill; that spill gives the blocks what it held
-//! past it. A rebuild may grow it past that size, into what the blocks kept in memory leave of
-//! [`Config::block_memory`], rather than split a partition. A host that grants every growth
+//! past it. A rebuild opens it again at its opening size, and grows it as its partitions need:
+//! past that size, into what the blocks kept in memory leave of [`Config::block_memory`],
+//! rather than split a partition. A host that grants every growth
 //! sees the spills of a reducer opened at full size. The
 //! spill block and the list of partitions are allocated at the first spill, and the read buffer
 //! at the first rebuild.
@@ -1432,6 +1433,28 @@ pub(crate) fn give_back(r: &mut Reducer) -> Result<(), Error> {
     reopen(r, sizes)
 }
 
+/// The receiving reducer's input has all spilled, and its table is empty: open it again at its
+/// opening size when it holds more, so that each partition is rebuilt in a table of about the
+/// partition's size, nearer the cache, rather than in one sized for a filling of the whole
+/// input. The rebuild grows it as its partitions need ([`ask_to_grow`]), within the bytes the
+/// reducer already holds.
+pub(crate) fn reopen_for_rebuild(r: &mut Reducer) -> Result<(), Error> {
+    let (opening, t) = (opening(&r.config, &r.config.schema), &r.table);
+    let now = (
+        t.capacity(Part::Groups),
+        t.capacity(Part::Keys),
+        t.capacity(Part::Sketches),
+    );
+    let held = |sizes| {
+        held(&r.config, sizes, t.states().group_bytes())
+            .map_err(|_| Error::Internal("a table's size"))
+    };
+    match held(now)? > held(opening)? {
+        true => reopen(r, opening),
+        false => Ok(()),
+    }
+}
+
 /// Release the empty table and open it again at `sizes`: groups, key bytes and sketch bytes.
 fn reopen(r: &mut Reducer, sizes: (usize, usize, usize)) -> Result<(), Error> {
     let oom = |_| Error::OutOfMemory;
@@ -2223,7 +2246,10 @@ fn finish(r: &mut Reducer) -> Result<(), Error> {
     match (r.target, r.table.is_empty()) {
         (None, _) => spill::output_table(r),
         (Some(_), false) => spill::start_spill(r, Then::Finish, None)?,
-        (Some(_), true) => spill::next_partition(r),
+        (Some(_), true) => {
+            reopen_for_rebuild(r)?;
+            spill::next_partition(r);
+        }
     }
     Ok(())
 }

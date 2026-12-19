@@ -76,8 +76,9 @@ use crate::table::{
     clear, retain_counts, retain_ids, upsert, Batch, Consumed, Find, GroupTable, Part,
 };
 use crate::{
-    filled, give_back, issue, make_room, output, refit, table_rows, upserted, vec_with, Charge,
-    Error, Group, Growth, Io, Pass, Phase, Reducer, Run, Sink, Source, Stage, Then,
+    filled, give_back, issue, make_room, output, refit, reopen_for_rebuild, table_rows, upserted,
+    vec_with, Charge, Error, Group, Growth, Io, Pass, Phase, Reducer, Run, Sink, Source, Stage,
+    Then,
 };
 
 /// What a reducer's spill moved, counted as each write and read is issued: a failed one fails
@@ -681,10 +682,13 @@ pub(crate) fn sealed(
         end = offset;
     }
     clear(&mut r.table);
-    // Only the receiving reducer's first spill gives anything back: from it on, a receiving
-    // table grows no further than `most_held` (`receiving_room`).
-    if let Then::Receive = then {
-        give_back(r)?;
+    match then {
+        // Only the receiving reducer's first spill gives anything back: from it on, a receiving
+        // table grows no further than `most_held` (`receiving_room`).
+        Then::Receive => give_back(r)?,
+        // The input's last groups, not a splitting partition's: the rebuild starts.
+        Then::Finish if r.rebuild.is_none() => reopen_for_rebuild(r)?,
+        Then::Finish | Then::Rebuild => {}
     }
     if let Some(w) = widen {
         refit(r, w)?;

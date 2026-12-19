@@ -292,6 +292,26 @@ and Q34's 1.6 (CI counters, arm64).
   little at its opening size (`give_back`'s last case), and grow a key arena that cannot double
   to the largest a table indexes rather than fail.
 
+## A rebuild's table opens at its opening size
+
+A reducer that spilled reached the rebuild with the table of its last filling, at the config's
+size: on CI at 12 GiB, before the previous section, 734K groups a reducer for Q32, an index of
+about 1M slots, for partitions of about 49K groups. Each partition's inserts probed that whole
+index, and each partition's output cleared all of its tags.
+
+- When the input's last groups have spilled (`finish`, or the spill it starts), the empty table
+  opens again at its opening size, `start_groups`, if it holds more (`reopen_for_rebuild`). A
+  splitting partition's spill does not reopen it: the table is already a partition's size.
+- The rebuild grows it through the usual steps (`ask_to_grow`), on the first partitions,
+  within the bytes the reducer already holds: the host grants such a growth its old buffer and
+  nothing more. A partition is about a sixteenth of the input's groups, so the table stays near
+  a partition's size, and nearer the cache.
+- Nothing else changes: the same spills, splits, partitions and output as before, as
+  `bytes_for`, the floor and the grants. The rebuild's growths are counted as grants.
+- Tests: `a_rebuild_opens_its_table_again_at_its_opening_size` (a table of 1,024 groups
+  rebuilds partitions of about 150 in a table a quarter its size, spilling and outputting as
+  one opened at full size). It fails without the reopen.
+
 ## Left for later steps
 
 - Each rebuilt partition flushes its own last output frame, about one part-full frame more a

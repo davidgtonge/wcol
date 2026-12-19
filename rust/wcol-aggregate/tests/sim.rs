@@ -4067,6 +4067,39 @@ fn a_receiving_table_grows_into_the_blocks_budget_until_its_first_spill() {
     }
 }
 
+/// The input's last spill leaves a table sized for a filling of the whole input, but each
+/// partition holds about a sixteenth of the groups: the rebuild opens the table again at its
+/// opening size and grows it to a partition's groups. It spills and outputs as a reducer
+/// opened at full size does ([`run_grown`]), which has no smaller size to open again at.
+#[test]
+fn a_rebuild_opens_its_table_again_at_its_opening_size() {
+    let mut rng = Rng(53);
+    let streams: Vec<_> = (0..2)
+        .map(|_| input(&mut rng, Keys::Numeric, 3, 400, 1_000_000))
+        .collect();
+    let payloads: Vec<PartialSnapshot> = streams.iter().flat_map(|(_, p)| p.clone()).collect();
+    let (expect, expect_passed) = oracle(&grouped_aggs(), &payloads);
+    let bytes: Vec<Vec<u8>> = streams.into_iter().map(|(b, _)| b).collect();
+    // Some 2,400 groups through a table of 1,024: partitions of some 150.
+    let mut c = config(grouped_schema(), 2, 1024, 1 << 10);
+    c.start_groups = 16;
+    let full = Config {
+        start_groups: c.groups,
+        ..c.clone()
+    };
+    let (out, grown) = run_grown(c, bytes.clone(), 1, 5_000);
+    let (_, opened_full) = run(full, bytes, 1, 5_000, NEVER).unwrap();
+    let (got, passed, _) = read_output(&grouped_schema(), &out);
+    let case = format!("{grown:?} against {opened_full:?}");
+    assert_same(&got, &expect, &case);
+    assert_eq!(passed, expect_passed, "{case}");
+    assert!(grown.spills > 1 && grown.rebuilt > 1, "{case}");
+    assert!(
+        4 * grown.table.allocated <= opened_full.table.allocated,
+        "{case}"
+    );
+}
+
 /// An ungrouped distinct count's pairs split by their own hash from the first spill: its one
 /// group folds across all of them, ended by the last rebuilt, wherever the empty ones fall. A
 /// few values in a table of three leave most of the sixteen empty.

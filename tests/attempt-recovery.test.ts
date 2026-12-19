@@ -1,7 +1,7 @@
 import { strict as assert } from "node:assert";
 import { describe, it } from "node:test";
 import { recordFailure } from "../cloudflare/src/coordinator/ledger.ts";
-import { finishPublication, publishParquet } from "../cloudflare/src/coordinator/publish.ts";
+import { finishPublication, publishModel, publishParquet } from "../cloudflare/src/coordinator/publish.ts";
 import { decideRetry, type GraphJobContext, type GraphJobRecord, jobKey, MAX_ATTEMPTS } from "../cloudflare/src/coordinator/record.ts";
 import { rememberSlots } from "../cloudflare/src/coordinator/slots.ts";
 import { inlineDelivery } from "../cloudflare/src/coordinator/submit.ts";
@@ -55,18 +55,20 @@ function coordinator(initial: GraphJobRecord) {
       rows.set(key, structuredClone(value));
     },
   };
+  const metadata = new Map<string, Record<string, string>>();
   const io = { failPut: (_key: string): boolean => false, alarms: 0 };
   const bucket = {
-    async put(key: string, body: string, options?: { onlyIf?: { etagDoesNotMatch?: string } }) {
+    async put(key: string, body: string, options?: { onlyIf?: { etagDoesNotMatch?: string }; customMetadata?: Record<string, string> }) {
       if (options?.onlyIf && objects.has(key)) return null;
       objects.set(key, body);
+      if (options?.customMetadata) metadata.set(key, options.customMetadata);
       // The write landed; only its answer is lost.
       if (io.failPut(key)) throw new Error(`network connection lost putting ${key}`);
       return { etag: key };
     },
     async get(key: string) {
       const body = objects.get(key);
-      return body === undefined ? null : { body: new Uint8Array(), text: async () => body };
+      return body === undefined ? null : { body: new Uint8Array(), customMetadata: metadata.get(key), text: async () => body };
     },
     async list() {
       return { objects: [], truncated: false };
@@ -88,6 +90,7 @@ function coordinator(initial: GraphJobRecord) {
 }
 
 const part = { objectKey: "out/part.parquet", bytes: 3, taskId: 1, parts: 1, partitionValues: [] as [] };
+const output = { kind: "parquet", bucket: "output", prefix: "out/" } as const;
 
 describe("an attempt's writes to its job", () => {
   it("change nothing once a later attempt holds the job", async () => {
@@ -132,7 +135,7 @@ describe("Parquet publication", () => {
     // Every earlier attempt failed: the last one's publication must still finish.
     const { ctx, job, objects, io } = coordinator(record({ executionAttempt: MAX_ATTEMPTS, failedAttempts: MAX_ATTEMPTS - 1 }));
     io.failPut = (key) => key === "out/_manifest.json";
-    const lost = await publishParquet(ctx, job(), "out/", "output", [part], MAX_ATTEMPTS).catch((error: unknown) => error);
+    const lost = await publishParquet(ctx, job(), output, [part], MAX_ATTEMPTS).catch((error: unknown) => error);
     assert.ok(lost instanceof Error);
     assert.equal(job().state, "running");
     assert.equal(job().publishing, MAX_ATTEMPTS);
@@ -140,7 +143,7 @@ describe("Parquet publication", () => {
 
     assert.deepEqual(await recordFailure(ctx, "job", MAX_ATTEMPTS, lost), { kind: "publish" });
     io.failPut = () => false;
-    await finishPublication(ctx, job(), "out/", "output");
+    await finishPublication(ctx, job(), output);
     assert.equal(job().state, "completed");
     assert.equal(job().manifestKey, `_jobs/job/a${MAX_ATTEMPTS}/manifest.json`);
     assert.equal(job().outputObjects, 1);
@@ -149,13 +152,71 @@ describe("Parquet publication", () => {
     assert.equal(job().error, undefined);
   });
 
+  it("reuses the body an attempt staged first", async () => {
+    const { ctx, job, objects } = coordinator(record());
+    objects.set("_jobs/job/a1/manifest.json", JSON.stringify({ jobId: "job", parts: [{ attempt: 1, objectKey: "first", bytes: 7 }] }));
+    assert.equal(await publishParquet(ctx, job(), output, [part], 1), true);
+    assert.equal(job().outputBytes, 7);
+    assert.equal(objects.get("out/_manifest.json"), objects.get("_jobs/job/a1/manifest.json"));
+  });
+
+  it("completes from the published pointer when the staged manifest is gone, if the pointer is this attempt's", async () => {
+    const { ctx, job, objects, io } = coordinator(record());
+    io.failPut = (key) => key === "out/_manifest.json";
+    await publishParquet(ctx, job(), output, [part], 1).catch(() => undefined);
+    objects.delete("_jobs/job/a1/manifest.json");
+    io.failPut = () => false;
+    assert.equal(await finishPublication(ctx, job(), output), true);
+    assert.equal(job().state, "completed");
+    assert.ok(objects.has("_jobs/job/a1/manifest.json"), "staged again from the pointer");
+  });
+
+  it("is a bug, not retried, when neither the staged manifest nor this attempt's pointer is there", async () => {
+    const { ctx, job, objects, io } = coordinator(record());
+    io.failPut = (key) => key === "out/_manifest.json";
+    await publishParquet(ctx, job(), output, [part], 1).catch(() => undefined);
+    objects.delete("_jobs/job/a1/manifest.json");
+    objects.delete("out/_manifest.json");
+    const error = await finishPublication(ctx, job(), output).catch((failure: unknown) => failure);
+    assert.ok(error instanceof WcolError);
+    assert.equal(error.errorClass, "bug");
+  });
+
   it("fails for good when the pointer names another job's result", async () => {
     const { ctx, job, objects } = coordinator(record());
     objects.set("out/_manifest.json", JSON.stringify({ jobId: "other", parts: [{ attempt: 1, objectKey: "old", bytes: 1 }] }));
-    const error = await publishParquet(ctx, job(), "out/", "output", [part], 1).catch((failure: unknown) => failure);
+    const error = await publishParquet(ctx, job(), output, [part], 1).catch((failure: unknown) => failure);
     assert.match(String(error), /published pointer out\/_manifest.json already exists/);
     assert.deepEqual(await recordFailure(ctx, "job", 1, error), { kind: "fail", exhausted: false });
     assert.equal(job().state, "failed");
+  });
+});
+
+describe("model publication", () => {
+  const model = { kind: "model", name: "segments" } as const;
+  const artifact = { centroids: [0.5], features: ["x"], means: [1], scales: [1], options: { numClusters: 1 } };
+  const summary = { iterations: 2, converged: true, inertia: 0.5 };
+
+  it("completes after the model's write landed but its answer was lost", async () => {
+    const { ctx, job, objects, io } = coordinator(record({ kind: "model" }));
+    io.failPut = (key) => key === "_models/segments/model.json";
+    const lost = await publishModel(ctx, job(), 1, model, artifact, summary).catch((error: unknown) => error);
+    assert.ok(lost instanceof Error);
+    assert.ok(objects.has("_models/segments/model.json"));
+    assert.deepEqual(await recordFailure(ctx, "job", 1, lost), { kind: "publish" });
+    io.failPut = () => false;
+    assert.equal(await finishPublication(ctx, job(), model), true);
+    assert.equal(job().state, "completed");
+    assert.equal(job().modelKey, "_models/segments/model.json");
+    assert.deepEqual(job().modelSummary, summary);
+  });
+
+  it("fails for good when another job published a model of that name", async () => {
+    const { ctx, job, objects } = coordinator(record({ kind: "model" }));
+    objects.set("_models/segments/model.json", "{}");
+    const error = await publishModel(ctx, job(), 1, model, artifact, summary).catch((failure: unknown) => failure);
+    assert.match(String(error), /model segments already exists/);
+    assert.deepEqual(await recordFailure(ctx, "job", 1, error), { kind: "fail", exhausted: false });
   });
 });
 

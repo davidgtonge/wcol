@@ -28,7 +28,7 @@ import {
   unpinned,
   writeImmutable,
 } from "./plan.ts";
-import { finishPublication } from "./publish.ts";
+import { finishPublication, publicationOf } from "./publish.ts";
 import { type Committed, finishPrepared, SUPERSEDED } from "./finish.ts";
 import { recordFailure, updateAttempt } from "./ledger.ts";
 import { startRenewal } from "./renewal.ts";
@@ -207,8 +207,7 @@ export async function recoverGraphJob(ctx: GraphJobContext): Promise<void> {
     }
     const next = decideRetry(record, "retryable");
     if (next.kind === "publish") {
-      if (!descriptor.bucket || descriptor.prefix === undefined) throw new WcolError("bug", "publishing job has no output location");
-      await finishPublication(ctx, record, descriptor.prefix, descriptor.bucket);
+      await finishPublication(ctx, record, publicationOf(descriptor));
       return;
     }
     // Outputs that all survived are published whatever the attempts left.

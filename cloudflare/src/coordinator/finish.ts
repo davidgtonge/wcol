@@ -53,7 +53,7 @@ async function rememberOutputs(ctx: GraphJobContext, job: GraphJobRecord, graph:
 
 /**
  * How an attempt's commit ended. `superseded`: a newer attempt, or the job's end, came first,
- * and this attempt committed nothing. `json`: the attempt completed a JSON job with `text`.
+ * and this attempt completed nothing. `json`: the attempt completed a JSON job with `text`.
  * `published`: it published a Parquet export or a model.
  */
 export type Committed = { kind: "superseded" } | { kind: "json"; text: string } | { kind: "published" };
@@ -73,8 +73,8 @@ export async function finishPrepared(
   if (prepared.graph && !(await rememberOutputs(ctx, job, prepared.graph, ran.outputs, attempt))) return SUPERSEDED;
   if (prepared.plan.kind === "model") {
     if (!ran.model) throw new Error("iterative model execution returned no model artifact");
-    await publishModel(ctx, job, attempt, prepared.plan.name, ran.model.artifact, ran.model.summary);
-    return { kind: "published" };
+    const published = await publishModel(ctx, job, attempt, { kind: "model", name: prepared.plan.name }, ran.model.artifact, ran.model.summary);
+    return published ? { kind: "published" } : SUPERSEDED;
   }
   if (prepared.plan.kind === "json") {
     const text = ran.jsonText;
@@ -110,16 +110,9 @@ export async function finishPrepared(
       );
       outputs = [finalPart];
     }
-    await publishParquet(
-      ctx,
-      job,
-      prepared.plan.prefix,
-      prepared.plan.bucket,
-      outputs,
-      attempt,
-      graph?.output?.layout,
-    );
-    return { kind: "published" };
+    const publication = { kind: "parquet", bucket: prepared.plan.bucket, prefix: prepared.plan.prefix } as const;
+    const published = await publishParquet(ctx, job, publication, outputs, attempt, graph?.output?.layout);
+    return published ? { kind: "published" } : SUPERSEDED;
   }
   throw new Error("unsupported job kind at finish");
 }

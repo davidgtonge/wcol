@@ -74,6 +74,9 @@ struct Args {
     executor: Executor,
     hints: Map<String, Value>,
     budget: Option<u64>,
+    /// `--cold`: no counted run, and each run's time includes planning, the first run's also
+    /// the footer's read and parse: a query as a fresh process, or a server's first, sees it.
+    cold: bool,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -85,6 +88,7 @@ fn parse_args() -> Result<Args, String> {
     let mut io = None;
     let mut hints = Map::new();
     let mut budget = None;
+    let mut cold = false;
     let number = |value: Option<String>, flag: &str| {
         value
             .and_then(|v| v.parse().ok())
@@ -97,6 +101,7 @@ fn parse_args() -> Result<Args, String> {
             "--threads" => workers = number(args.next(), "--threads")?,
             "--io" => io = Some(number(args.next(), "--io")?),
             "--memory" => budget = Some(number(args.next(), "--memory")? as u64),
+            "--cold" => cold = true,
             "--hints" => {
                 hints = args
                     .next()
@@ -131,6 +136,7 @@ fn parse_args() -> Result<Args, String> {
         executor,
         hints,
         budget,
+        cold,
     })
 }
 
@@ -143,6 +149,9 @@ fn main() {
         eprintln!("{}: {err}", args.path);
         std::process::exit(2);
     });
+    if args.cold {
+        return cold_main(&file, &args);
+    }
     let footer = footer(&file).unwrap_or_else(|why| {
         eprintln!("{}: {why}", args.path);
         std::process::exit(2);
@@ -169,6 +178,99 @@ fn main() {
         report.insert("name".into(), json!(query.name));
         writeln!(out, "{}", line(report, answer.as_deref())).expect("stdout");
         out.flush().expect("stdout");
+    }
+}
+
+/// `--cold`: each query's runs, timed from before its plan, the first from before the footer's
+/// read; the footer is then kept for the process's later runs and queries, as a server would.
+fn cold_main(file: &File, args: &Args) {
+    alloc_track::stop_counting();
+    let mut kept: Option<Plan> = None;
+    let mut out = std::io::stdout().lock();
+    for input in std::io::stdin().lock().lines() {
+        let input = input.expect("stdin");
+        if input.trim().is_empty() {
+            continue;
+        }
+        let query: Query = serde_json::from_str(&input).expect("a {name, sql} line");
+        let (mut report, answer) = cold_runs(file, &mut kept, &query.sql, args);
+        report.insert("name".into(), json!(query.name));
+        writeln!(out, "{}", line(report, answer.as_deref())).expect("stdout");
+        out.flush().expect("stdout");
+    }
+}
+
+fn cold_runs(
+    file: &File,
+    kept: &mut Option<Plan>,
+    sql: &str,
+    args: &Args,
+) -> (Map<String, Value>, Option<String>) {
+    let body = json_body("hits", sql, ROW_CAP, &args.hints);
+    let mut runs = Vec::with_capacity(args.runs);
+    let mut answer = None;
+    for _ in 0..args.runs {
+        let (started, at) = (Instant::now(), Rusage::now());
+        if kept.is_none() {
+            match footer(file) {
+                Ok(footer) => *kept = Some(footer),
+                Err(why) => return (report("run failed", why), None),
+            }
+        }
+        let footer_ms = ms(started.elapsed());
+        let request = request(&body, kept.as_ref().expect("read above"), args);
+        let job = match plan(&request) {
+            Ok(job) => job,
+            Err(why) => return (report("plan failed", why.to_string()), None),
+        };
+        let plan_ms = ms(started.elapsed()) - footer_ms;
+        let ran = match run_job(
+            &[Source::File(file)],
+            &request,
+            &job,
+            args.executor,
+            args.budget,
+        ) {
+            Ok(ran) => ran,
+            Err(why) => return (report("run failed", why), None),
+        };
+        let mut timed = timing(started.elapsed(), &ran.graphs);
+        timed["footer_ms"] = json!(footer_ms);
+        timed["plan_ms"] = json!(plan_ms);
+        timed["rusage"] = Rusage::now().since(&at);
+        answer = Some(ran.json);
+        runs.push(timed);
+    }
+    let mut done = Map::new();
+    done.insert("status".into(), json!("ok"));
+    done.insert("runs".into(), Value::Array(runs));
+    (done, answer)
+}
+
+/// This process's CPU time by mode, page faults and context switches (`getrusage`).
+struct Rusage(libc::rusage);
+
+impl Rusage {
+    fn now() -> Self {
+        // SAFETY: `getrusage` only writes the struct it is given, and zeroes are a valid one.
+        Rusage(unsafe {
+            let mut usage: libc::rusage = std::mem::zeroed();
+            libc::getrusage(libc::RUSAGE_SELF, &mut usage);
+            usage
+        })
+    }
+
+    fn since(&self, at: &Rusage) -> Value {
+        let t = |v: libc::timeval| v.tv_sec as f64 * 1e3 + v.tv_usec as f64 / 1e3;
+        let (a, b) = (&at.0, &self.0);
+        json!({
+            "user_ms": t(b.ru_utime) - t(a.ru_utime),
+            "sys_ms": t(b.ru_stime) - t(a.ru_stime),
+            "minflt": b.ru_minflt - a.ru_minflt,
+            "majflt": b.ru_majflt - a.ru_majflt,
+            "nvcsw": b.ru_nvcsw - a.ru_nvcsw,
+            "nivcsw": b.ru_nivcsw - a.ru_nivcsw,
+        })
     }
 }
 

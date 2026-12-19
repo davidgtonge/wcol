@@ -1,0 +1,116 @@
+name: Hot lab
+
+# Experiment, not for merge: ClickBench's cold/hot protocol for ClickHouse (server), DuckDB (a
+# process per try) and WCOL (a process for three tries, and a process per try) on one runner.
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+  workflow_dispatch:
+
+concurrency:
+  group: hot-lab-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  hot:
+    name: hot lab (${{ matrix.arch }})
+    if: github.event_name == 'workflow_dispatch' || github.head_ref == 'hot-queries-lab'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: x86-64
+            duckdb: duckdb-cli-linux-amd64.tar.gz
+            duckdb-sha256: b676268be4d39e4e41a904442c9796c9914e645cc085c7505f048f2c992b5eca
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+            duckdb: duckdb-cli-linux-arm64.tar.gz
+            duckdb-sha256: 84e37891fcc45c887e30220f51a4914995cd8174139e87f8efd311ac83c956a7
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+    env:
+      DUCKDB_VERSION: v2.0.1
+      HITS_URL: https://datasets.clickhouse.com/hits_compatible/hits.parquet
+      # ClickBench at the commit whose scripts the report quotes.
+      CB: https://raw.githubusercontent.com/ClickHouse/ClickBench/02db0414c11dc80c7cdacdfd8825e830b7662b73
+    steps:
+      - uses: actions/checkout@v4
+      - name: Machine
+        run: |
+          mkdir -p hot-out
+          { nproc; free -g; df -h "$RUNNER_TEMP"; lscpu; uname -a; cat /sys/kernel/mm/transparent_hugepage/enabled; } | tee hot-out/machine.txt
+          lscpu | grep 'Model name'
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
+          shared-key: native-bench-${{ matrix.arch }}
+      - name: Build native_bench
+        working-directory: rust
+        run: cargo build --release -p wcol --features native,alloc-track-native --bin native_bench
+      - name: DuckDB CLI
+        run: |
+          curl -fsSL --retry 5 -o "$RUNNER_TEMP/duckdb.tar.gz" "https://github.com/duckdb/duckdb/releases/download/$DUCKDB_VERSION/${{ matrix.duckdb }}"
+          echo "${{ matrix.duckdb-sha256 }}  $RUNNER_TEMP/duckdb.tar.gz" | sha256sum -c
+          mkdir -p "$RUNNER_TEMP/duckdb"
+          tar -xzf "$RUNNER_TEMP/duckdb.tar.gz" -C "$RUNNER_TEMP/duckdb"
+          "$RUNNER_TEMP/duckdb/duckdb" --version | tee -a hot-out/versions.txt
+      - name: Full hits
+        run: |
+          curl -fsSL --retry 5 --retry-all-errors -o "$RUNNER_TEMP/hits.parquet" "$HITS_URL"
+          stat -c %s "$RUNNER_TEMP/hits.parquet"
+      - name: ClickHouse (as ClickBench's clickhouse-parquet)
+        run: |
+          mkdir -p "$RUNNER_TEMP/ch" && cd "$RUNNER_TEMP/ch"
+          curl -fsSL --retry 10 --retry-delay 30 --retry-all-errors https://clickhouse.com/ | sh
+          ./clickhouse --version | tee -a "$GITHUB_WORKSPACE/hot-out/versions.txt"
+          for f in config.yaml users.yaml create.sql queries.sql; do curl -fsSL "$CB/clickhouse-parquet/$f" -o "$f"; done
+          mkdir -p server-data/user_files
+          ln -sf "$RUNNER_TEMP/hits.parquet" server-data/user_files/hits.parquet
+          setsid nohup ./clickhouse server --config-file=config.yaml --pid-file=server-data/clickhouse.pid > server-data/stdout.log 2>&1 < /dev/null &
+          for i in $(seq 1 300); do ./clickhouse client --query "SELECT 1" >/dev/null 2>&1 && break; sleep 0.5; done
+          ./clickhouse client < create.sql
+          ./clickhouse client --query "SELECT count() FROM hits"
+          pid=$(cat server-data/clickhouse.pid); kill "$pid"
+          while kill -0 "$pid" 2>/dev/null; do sleep 0.5; done
+          rm -f server-data/clickhouse.pid
+      - name: DuckDB database (as ClickBench's duckdb-parquet)
+        run: |
+          mkdir -p "$RUNNER_TEMP/duck" && cd "$RUNNER_TEMP/duck"
+          for f in create.sql queries.sql; do curl -fsSL "$CB/duckdb-parquet/$f" -o "$f"; done
+          ln -sf "$RUNNER_TEMP/hits.parquet" hits.parquet
+          "$RUNNER_TEMP/duckdb/duckdb" -no-agent hits.db -f create.sql
+      - name: Filter-result ceiling (DuckDB)
+        if: ${{ !cancelled() }}
+        run: |
+          cd "$RUNNER_TEMP/duck"
+          "$RUNNER_TEMP/duckdb/duckdb" -no-agent < "$GITHUB_WORKSPACE/scripts/hot-lab/granules.sql"
+          cp granules.csv row-groups.csv row-group-matches.csv topk-rows.csv "$GITHUB_WORKSPACE/hot-out/"
+      - name: Warm filter-result cache, simulated (WCOL A/B)
+        if: ${{ !cancelled() }}
+        env:
+          HITS: ${{ runner.temp }}/hits.parquet
+          NB: ${{ github.workspace }}/rust/target/release/native_bench
+          WCOL_QUERIES: scripts/clickbench-queries.tsv
+          DIR: hot-out
+          OUT: hot-out/qcc.jsonl
+        run: python3 scripts/hot-lab/qcc.py
+      - name: Hot lab
+        if: ${{ !cancelled() }}
+        env:
+          HITS: ${{ runner.temp }}/hits.parquet
+          NB: ${{ github.workspace }}/rust/target/release/native_bench
+          CH: ${{ runner.temp }}/ch
+          DUCK_DIR: ${{ runner.temp }}/duck
+          DUCKDB: ${{ runner.temp }}/duckdb/duckdb
+          WCOL_QUERIES: scripts/clickbench-queries.tsv
+          OUT: hot-out/results.jsonl
+        run: python3 scripts/hot-lab/run.py
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: hot-${{ matrix.arch }}
+          path: hot-out/

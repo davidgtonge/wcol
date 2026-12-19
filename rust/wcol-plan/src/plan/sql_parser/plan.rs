@@ -1,5 +1,6 @@
 //! Query planning against a column list. No file format, dictionaries, or execution state.
 
+use super::lower::lower;
 use super::{AggFn, BinOp, Expr, Ident, Query};
 use crate::plan::logical::{Aggregate, Body, Limit, WcolLogicalPlan};
 use wcol_aggregate::CountBound;
@@ -50,12 +51,26 @@ pub enum PlanError {
     TextForNumber,
     #[error("a number literal is compared with a text column")]
     NumberForText,
+    #[error("a column is named with a table the query does not read")]
+    UnknownTable,
+    #[error("more than one column has this name in some case")]
+    AmbiguousColumn,
 }
 
 /// Plan `query` against `columns`: what it asks of its table, and its result columns, named by
 /// alias or by the expression as DuckDB prints it.
-pub fn plan_query<'a>(
+pub fn plan_query(
+    query: &Query<'_>,
+    columns: &[Column<'_>],
+) -> Result<(WcolLogicalPlan, Vec<OutputItem>), PlanError> {
+    plan_lowered(&lower(query)?, &query.select, columns)
+}
+
+/// [`plan_query`] of a query in the forms [`lower`] gives, whose result columns are named as
+/// `written`, its SELECT list before lowering, names them.
+fn plan_lowered<'a>(
     query: &'a Query<'a>,
+    written: &[super::SelectItem<'_>],
     columns: &[Column<'a>],
 ) -> Result<(WcolLogicalPlan, Vec<OutputItem>), PlanError> {
     let row_count = |value: u64| {
@@ -83,10 +98,10 @@ pub fn plan_query<'a>(
         // no column is named so.
         let expr = match expr {
             Expr::Int(ordinal) => &select_ordinal(*ordinal, &query.select)?.expr,
-            Expr::Ident(Ident(name)) if find_column(name, columns).is_none() => query
+            Expr::Ident(Ident(name)) if find_column(name, columns).is_err() => query
                 .select
                 .iter()
-                .find(|item| item.alias.is_some_and(|alias| alias.0 == *name))
+                .find(|item| item.alias.is_some_and(|alias| same_name(alias.0, name)))
                 .map_or(expr, |item| &item.expr),
             other => other,
         };
@@ -176,7 +191,12 @@ pub fn plan_query<'a>(
         }
     }
 
-    let output = output_items(&query.select, &cols, aggregate_query.then_some(&agg))?;
+    let output = output_items(
+        &query.select,
+        written,
+        &cols,
+        aggregate_query.then_some(&agg),
+    )?;
     let mut scanned: Vec<u32> = filter.iter().map(Predicate::column).collect();
     scanned.extend(&agg.group_by);
     scanned.extend(agg.aggregates.iter().filter_map(|agg| agg.column));
@@ -269,7 +289,7 @@ fn order_by_target<'q, 'a>(
         Expr::Int(ordinal) => &select_ordinal(*ordinal, select)?.expr,
         Expr::Ident(Ident(name)) => select
             .iter()
-            .find(|item| item.alias.is_some_and(|alias| alias.0 == *name))
+            .find(|item| item.alias.is_some_and(|alias| same_name(alias.0, name)))
             .map_or(order_expr, |item| &item.expr),
         other => other,
     })
@@ -302,16 +322,18 @@ fn aggregate_index(expr: &Expr<'_>, cols: &Columns<'_, '_>, agg: &Aggregate) -> 
         .map(|index| index as u32)
 }
 
-/// Result columns for the `SELECT` list. A grouped or aggregate query may only select group
-/// keys and aggregates; a row query selects source columns (`*` expands to all of them).
+/// Result columns for the `SELECT` list, named as `written` names them. A grouped or aggregate
+/// query may only select group keys and aggregates; a row query selects source columns (`*`
+/// expands to all of them).
 fn output_items<'a>(
     select: &[super::SelectItem<'a>],
+    written: &[super::SelectItem<'_>],
     cols: &Columns<'_, 'a>,
     aggregate: Option<&Aggregate>,
 ) -> Result<Vec<OutputItem>, PlanError> {
     let columns = cols.table;
     let mut out = Vec::with_capacity(select.len());
-    for item in select {
+    for (item, written) in select.iter().zip(written) {
         let source = if let Some(agg) = aggregate {
             if let Some(index) = aggregate_index(&item.expr, cols, agg) {
                 OutputSource::Aggregate(index)
@@ -341,9 +363,20 @@ fn output_items<'a>(
                 "selected expression is not a column",
             )?)
         };
-        let name = match item.alias {
-            Some(alias) => alias.0.to_string(),
-            None => output_name(&item.expr),
+        let name = match (written.alias, &written.expr) {
+            (Some(alias), _) => alias.0.to_string(),
+            // A column is named as the table names it, however the query spells it.
+            (
+                None,
+                Expr::Ident(Ident(name))
+                | Expr::Qualified {
+                    column: Ident(name),
+                    ..
+                },
+            ) => find_column(name, columns)
+                .map_or(*name, |id| columns[id as usize].name)
+                .to_string(),
+            (None, expr) => output_name(expr),
         };
         out.push(OutputItem { name, source });
     }
@@ -356,6 +389,7 @@ fn output_name(expr: &Expr<'_>) -> String {
     match expr {
         Expr::Star => "*".to_string(),
         Expr::Ident(Ident(name)) => name.to_string(),
+        Expr::Qualified { table, column } => format!("{}.{}", table.0, column.0),
         Expr::Int(value) => value.to_string(),
         Expr::Number(value) => value.to_string(),
         Expr::Str(value) => format!("'{value}'"),
@@ -417,9 +451,7 @@ impl<'q, 'a> Columns<'q, 'a> {
     /// The column `expr` is: a table column, or the column computing it, added if new.
     fn resolve(&mut self, expr: &Expr<'_>) -> Result<u32, PlanError> {
         let computed = match expr {
-            Expr::Ident(Ident(name)) => {
-                return find_column(name, self.table).ok_or(PlanError::UnknownColumn)
-            }
+            Expr::Ident(Ident(name)) => return find_column(name, self.table),
             Expr::Int(value) => ColumnExpr::Constant(*value),
             Expr::Binary { op, left, right } => {
                 let (column, delta) = match (op, left.as_ref(), right.as_ref()) {
@@ -549,11 +581,23 @@ fn column_kind(id: u32, columns: &[Column<'_>]) -> Option<ColumnKind> {
     columns.get(id as usize).map(|column| column.kind)
 }
 
-fn find_column(name: &str, columns: &[Column<'_>]) -> Option<u32> {
-    columns
-        .iter()
-        .position(|column| column.name == name)
-        .map(|id| id as u32)
+/// The table column `name` names, as DuckDB names columns: in its own spelling or with any of
+/// its ASCII letters in the other case. A name more than one column answers to is the request's
+/// mistake, though one of them is spelt so: DuckDB renames the later one as it reads the file.
+fn find_column(name: &str, columns: &[Column<'_>]) -> Result<u32, PlanError> {
+    let mut named = (0..)
+        .zip(columns)
+        .filter(|(_, column)| same_name(column.name, name));
+    match (named.next(), named.next()) {
+        (Some((id, _)), None) => Ok(id),
+        (None, _) => Err(PlanError::UnknownColumn),
+        (Some(_), Some(_)) => Err(PlanError::AmbiguousColumn),
+    }
+}
+
+/// Whether two names are one: SQL names columns and aliases in either case of ASCII letters.
+fn same_name(a: &str, b: &str) -> bool {
+    a.eq_ignore_ascii_case(b)
 }
 
 fn expr_to_col_name<'a>(expr: &'a Expr<'a>) -> Option<&'a str> {
@@ -571,11 +615,11 @@ fn row_column(
     computed: &'static str,
 ) -> Result<u32, PlanError> {
     let name = expr_to_col_name(expr).ok_or(PlanError::Unsupported(computed))?;
-    find_column(name, columns).ok_or(PlanError::UnknownColumn)
+    find_column(name, columns)
 }
 
 fn expr_to_col_id(expr: &Expr, columns: &[Column<'_>]) -> Option<u32> {
-    find_column(expr_to_col_name(expr)?, columns)
+    find_column(expr_to_col_name(expr)?, columns).ok()
 }
 
 /// A literal, kept exact: an integer above 2^53 must not round through `f64`.
@@ -862,7 +906,7 @@ fn collect_filters_impl<'a>(
                     ))
                 }
             };
-            let column = find_column(name, columns).ok_or(PlanError::UnknownColumn)?;
+            let column = find_column(name, columns)?;
             out.push(Predicate::Compare {
                 column,
                 op,
@@ -876,7 +920,7 @@ fn collect_filters_impl<'a>(
         } => {
             let name =
                 expr_to_col_name(left).ok_or(PlanError::Unsupported("IN on an expression"))?;
-            let column = find_column(name, columns).ok_or(PlanError::UnknownColumn)?;
+            let column = find_column(name, columns)?;
             let values = values
                 .iter()
                 .map(|value| {
@@ -902,13 +946,26 @@ fn collect_filters_impl<'a>(
                     "LIKE needs a column and a string pattern",
                 ));
             };
-            let column = find_column(name, columns).ok_or(PlanError::UnknownColumn)?;
+            let column = find_column(name, columns)?;
+            // DuckDB has no LIKE of a number, and no kernel runs one.
+            if column_kind(column, columns) != Some(ColumnKind::Text) {
+                return Err(PlanError::TextForNumber);
+            }
             out.push(Predicate::Like {
                 column,
                 pattern: pattern.to_string(),
                 negated: *negated,
             });
         }
+        Expr::IsNull { left, negated } => {
+            let name =
+                expr_to_col_name(left).ok_or(PlanError::Unsupported("IS NULL of an expression"))?;
+            out.push(Predicate::IsNull {
+                column: find_column(name, columns)?,
+                negated: *negated,
+            });
+        }
+        Expr::Or(..) => return Err(PlanError::Unsupported("OR")),
         // Anything else (functions, arithmetic, bare columns) is not a predicate we can run;
         // dropping it would silently widen the result.
         _ => return Err(PlanError::Unsupported("predicate")),
@@ -1004,6 +1061,136 @@ mod tests {
     fn plan(sql: &str) -> Result<WcolLogicalPlan, PlanError> {
         let query = parse_sql_v0(sql).unwrap();
         plan_query(&query, &columns()).map(|(logical, _)| logical)
+    }
+
+    /// LIKE of a number is the request's mistake, as DuckDB has it, when the query is planned.
+    #[test]
+    fn like_of_a_number_is_refused() {
+        for sql in [
+            "SELECT COUNT(*) FROM hits WHERE CounterID LIKE '3%'",
+            "SELECT COUNT(*) FROM hits WHERE Income NOT LIKE '%'",
+        ] {
+            assert_eq!(plan(sql), Err(PlanError::TextForNumber), "{sql}");
+        }
+    }
+
+    /// IS NULL and IS NOT NULL test a column's validity, NOT included; of an expression they
+    /// are refused.
+    #[test]
+    fn is_null_tests_a_column() {
+        let planned =
+            plan("SELECT COUNT(*) FROM hits WHERE url IS NULL AND NOT Income IS NOT NULL").unwrap();
+        let null = |column| Predicate::IsNull {
+            column,
+            negated: false,
+        };
+        assert_eq!(planned.filter, vec![null(2), null(1)]);
+        assert_eq!(planned.columns, vec![1, 2]);
+        assert_eq!(
+            plan("SELECT URL FROM hits WHERE URL IS NOT NULL")
+                .unwrap()
+                .filter,
+            vec![Predicate::IsNull {
+                column: 2,
+                negated: true
+            }]
+        );
+        assert_eq!(
+            plan("SELECT COUNT(*) FROM hits WHERE Income + 1 IS NULL"),
+            Err(PlanError::Unsupported("IS NULL of an expression"))
+        );
+    }
+
+    /// SELECT DISTINCT plans as grouping by its list, with no aggregate.
+    #[test]
+    fn distinct_plans_as_a_grouping() {
+        assert_eq!(
+            plan("SELECT DISTINCT URL, CounterID FROM hits WHERE Income > 0 ORDER BY 2 LIMIT 3"),
+            plan("SELECT URL, CounterID FROM hits WHERE Income > 0 GROUP BY URL, CounterID ORDER BY 2 LIMIT 3"),
+        );
+    }
+
+    /// NOT is planned as the predicate it negates; OR is refused, as no filter runs one.
+    #[test]
+    fn not_is_its_opposite_and_or_is_refused() {
+        assert_eq!(
+            plan("SELECT COUNT(*) FROM hits WHERE NOT (CounterID = 1 OR URL LIKE '%x%')"),
+            plan("SELECT COUNT(*) FROM hits WHERE CounterID <> 1 AND URL NOT LIKE '%x%'"),
+        );
+        for sql in [
+            "SELECT COUNT(*) FROM hits WHERE CounterID = 1 OR Income = 2",
+            "SELECT COUNT(*) FROM hits WHERE NOT (CounterID = 1 AND Income = 2)",
+        ] {
+            assert_eq!(plan(sql), Err(PlanError::Unsupported("OR")), "{sql}");
+        }
+    }
+
+    /// Lowering walks a chain in a loop, and planning takes a frame a link of the chains the
+    /// parser bounds: the largest conjunction it reads, negated or not, plans on a thread with
+    /// half of Wasm's 1 MiB stack, built for debugging as for release.
+    #[test]
+    fn the_largest_conjunction_plans_on_half_the_wasm_stack() {
+        let terms = vec!["CounterID = 1"; 1000].join(" AND ");
+        let planned = |sql: String| {
+            let small = std::thread::Builder::new().stack_size(512 << 10);
+            small
+                .spawn(move || plan(&sql).map(|_| ()))
+                .unwrap()
+                .join()
+                .unwrap()
+        };
+        let query = |predicate: &str| format!("SELECT COUNT(*) FROM hits WHERE {predicate}");
+        assert_eq!(planned(query(&terms)), Ok(()));
+        let negated = planned(query(&format!("NOT ({terms})")));
+        assert_eq!(negated, Err(PlanError::Unsupported("OR")));
+    }
+
+    /// A query runs as lowered, and its result columns are named as written, as DuckDB names
+    /// them: `count(1)` though it counts rows, and a column by its own name.
+    #[test]
+    fn results_are_named_as_written() {
+        let query =
+            parse_sql_v0("SELECT COUNT(1), h.url, SUM(h.Income) FROM hits h GROUP BY h.URL")
+                .unwrap();
+        let (logical, output) = plan_query(&query, &columns()).unwrap();
+        let names: Vec<_> = output.iter().map(|item| item.name.as_str()).collect();
+        assert_eq!(names, ["count(1)", "URL", "sum(h.Income)"]);
+        let plain = plan("SELECT COUNT(*), URL, SUM(Income) FROM hits GROUP BY URL").unwrap();
+        assert_eq!(logical, plain);
+    }
+
+    /// A column is named in either case of its ASCII letters, as DuckDB names columns, and so
+    /// is an alias; a bare column keeps its own name in the result. A name two columns answer
+    /// to is refused.
+    #[test]
+    fn a_column_is_named_in_any_case() {
+        let exact = plan(
+            "SELECT URL, COUNT(*) AS c FROM hits WHERE CounterID = 1 GROUP BY URL ORDER BY c DESC",
+        );
+        let other = plan(
+            "select url, count(*) as c from hits where counterid = 1 group by Url order by C desc",
+        );
+        assert_eq!(exact, other);
+        let query = parse_sql_v0("SELECT url, income AS i FROM hits").unwrap();
+        let (_, output) = plan_query(&query, &columns()).unwrap();
+        let names: Vec<_> = output.iter().map(|item| item.name.as_str()).collect();
+        assert_eq!(names, ["URL", "i"]);
+
+        let table = ["a", "A"].map(|name| Column {
+            name,
+            kind: ColumnKind::Number,
+            integer: true,
+        });
+        for sql in [
+            "SELECT a FROM t",
+            "SELECT COUNT(*) FROM t WHERE A = 1",
+            "SELECT a, COUNT(*) FROM t GROUP BY a",
+            "SELECT SUM(a) FROM t",
+        ] {
+            let query = parse_sql_v0(sql).unwrap();
+            let planned = plan_query(&query, &table).map(|_| ());
+            assert_eq!(planned, Err(PlanError::AmbiguousColumn), "{sql}");
+        }
     }
 
     fn compare(column: u32, op: CmpOp, value: Literal) -> Predicate {

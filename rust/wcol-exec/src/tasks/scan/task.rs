@@ -14,7 +14,7 @@ use crate::program::compute::{ColumnExpr, Computed};
 use crate::program::types::{ClaimUnit, SortTarget};
 use crate::tasks::iterative::ResidentExec;
 use wcol_data::catalog::CatalogColumn;
-use wcol_data::error::{WcolError, WcolResult};
+use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_data::mask::words_for;
 use wcol_data::{emptied_views, OwnedWcolBatch, WcolBatch, WcolColumn};
 use wcol_predicate::{CmpOp, Literal, Predicate};
@@ -231,9 +231,12 @@ impl ScanTask {
                     BatchFilter::from_predicates(&split.remaining, catalog, batch_rows)
                         .map_err(ScanTaskError::open)?
                         .ok_or_else(|| {
-                            ScanTaskError::open(
+                            // A predicate no kernel runs, such as a text range: what the
+                            // filters do not run is refused, as the planner refuses it.
+                            ScanTaskError::open(WcolError::new(
+                                ErrorClass::Refused,
                                 "the remaining filter is not supported by the batch kernel",
-                            )
+                            ))
                         })?,
                 )
             }

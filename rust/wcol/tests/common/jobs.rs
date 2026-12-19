@@ -123,30 +123,46 @@ pub fn query(file: &[u8], sql: &str, nodes: u32) -> String {
 /// The budget [`file_answer`] runs a job within.
 pub const FILE_BUDGET: u64 = 256 << 20;
 
+/// How [`table_answer`] runs a query over one Parquet file: the table's name, its batches'
+/// rows, its scans, the executor and the budget each graph runs within (none: no limit).
+pub struct FileRun<'a> {
+    pub table: &'a str,
+    pub batch_rows: u32,
+    pub nodes: u32,
+    pub executor: Executor,
+    pub budget: Option<u64>,
+}
+
 /// The answer to `sql` over the Parquet file at `path` (table `t`) as `native_run` gives it, or
 /// why it is refused: the footer read from the file, one scan of `batch_rows`-row batches, run
 /// by the single-thread executor in tier order within [`FILE_BUDGET`].
 pub fn file_answer(path: &Path, sql: &str, batch_rows: u32) -> Result<String, String> {
-    let file = File::open(path).map_err(|err| err.to_string())?;
-    let body = native_job::json_body("t", sql, 100_000, &serde_json::Map::new());
-    let request = PlanRequest {
-        max_nodes: 1,
+    let run = FileRun {
+        table: "t",
         batch_rows,
+        nodes: 1,
+        executor: Executor::Single(Order::Tiers),
+        budget: Some(FILE_BUDGET),
+    };
+    table_answer(path, sql, &run).map_err(|err| err.as_str().to_owned())
+}
+
+/// The answer to `sql` over the Parquet file at `path` as `native_run` gives it, run as `run`
+/// says, or why it failed, with the failure's class: planning's, or a task's.
+pub fn table_answer(path: &Path, sql: &str, run: &FileRun<'_>) -> WcolResult<String> {
+    let file = File::open(path).map_err(|err| err.to_string())?;
+    let body = native_job::json_body(run.table, sql, 100_000, &serde_json::Map::new());
+    let request = PlanRequest {
+        max_nodes: run.nodes,
+        batch_rows: run.batch_rows,
         body: &body,
         footers: vec![native_job::footer(&file)?],
         min_bytes_per_node: None,
         hash_reducers: None,
     };
-    let job = native_job::plan(&request).map_err(|err| err.as_str().to_owned())?;
-    let executor = Executor::Single(Order::Tiers);
-    let run = run_job(
-        &[Source::File(&file)],
-        &request,
-        &job,
-        executor,
-        Some(FILE_BUDGET),
-    )?;
-    Ok(run.json)
+    let job = native_job::plan(&request)?;
+    let sources = [Source::File(&file)];
+    Ok(run_job(&sources, &request, &job, run.executor, run.budget)?.json)
 }
 
 /// `run_native`'s orders: tier priority, and seeds that pick tasks and delay I/O at random.

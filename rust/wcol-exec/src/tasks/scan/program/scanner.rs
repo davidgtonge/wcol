@@ -159,6 +159,7 @@ pub fn groups_footer(
                 name: column.name.clone(),
                 physical: column.physical,
                 type_length: Some(column.type_length),
+                logical: column.logical,
                 max_def: column.max_def,
                 max_rep: column.max_rep,
             })

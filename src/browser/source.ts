@@ -1,9 +1,40 @@
 /**
  * A query's Parquet source in a browser: a file the page holds, read by slicing it, or a URL,
- * read with HTTP range requests. Each read asks for exactly its bytes.
+ * read with HTTP range requests. Each read asks for exactly its bytes. The worker keeps the
+ * footers of URLs whose version it can name between queries.
  */
 
 import type { QuerySource } from "../runtime/coordinator/job-flow.ts";
+import { readParquetFooter } from "../runtime/coordinator/plan-dispatch.ts";
+
+/** The footer bytes a worker keeps: full hits' footer is 2.4 MB. */
+export const FOOTER_CACHE_BYTES = 32 * 1024 * 1024;
+
+/**
+ * Footers kept between queries by their sources' versions, so that a warm query of a URL reads
+ * none; the planner still parses each, in the query's own coordinator instance. At most
+ * `maxBytes` are kept, the oldest going first. A file names no version: two picked files may
+ * share a name, size and time, and its footer is a local read.
+ */
+export function footerCache(maxBytes: number): (source: QuerySource) => Promise<Uint8Array> {
+  const kept = new Map<string, Uint8Array>();
+  let held = 0;
+  return async (source) => {
+    const version = source.version;
+    const hit = version === undefined ? undefined : kept.get(version);
+    if (hit) return hit;
+    const footer = await readParquetFooter(source.read, source.size);
+    if (version === undefined || footer.byteLength > maxBytes) return footer;
+    for (const [old, bytes] of kept) {
+      if (held + footer.byteLength <= maxBytes) break;
+      kept.delete(old);
+      held -= bytes.byteLength;
+    }
+    kept.set(version, footer);
+    held += footer.byteLength;
+    return footer;
+  };
+}
 
 /** A dropped or picked file: each read slices it, so the file is never read whole. */
 export function blobSource(blob: Blob): QuerySource {
@@ -16,12 +47,14 @@ export function blobSource(blob: Blob): QuerySource {
 /**
  * A Parquet file at `url`, read with `Range` requests. Its server must answer them with 206
  * Partial Content and, from another origin, allow this page with CORS; both are checked here
- * with an error that says which is missing.
+ * with an error that says which is missing. Its version is its size and strong `ETag`, where
+ * the server exposes one: a weak one may name other bytes.
  */
 export async function urlSource(url: string): Promise<QuerySource> {
-  const size = await urlSize(url);
+  const { size, etag } = await urlHead(url);
   return {
     size,
+    version: etag === undefined ? undefined : `${size} ${etag} ${url}`,
     read: async (offset, length) => {
       const response = await rangeFetch(url, offset, offset + length - 1);
       const bytes = new Uint8Array(await response.arrayBuffer());
@@ -33,13 +66,17 @@ export async function urlSource(url: string): Promise<QuerySource> {
   };
 }
 
-/** The file's size: from the first byte's `Content-Range`, else a HEAD's `Content-Length`. */
-async function urlSize(url: string): Promise<number> {
+/**
+ * The file's size, from the first byte's `Content-Range`, else a HEAD's `Content-Length`, and
+ * its strong `ETag` from the same answer.
+ */
+async function urlHead(url: string): Promise<{ size: number; etag: string | undefined }> {
+  const strongEtag = (response: Response) => response.headers.get("ETag")?.match(/^"[^"]*"$/)?.[0];
   const first = await rangeFetch(url, 0, 0);
   await first.body?.cancel();
   // `Content-Range` reaches a page from another origin only if the server exposes it.
   const total = /\/(\d+)\s*$/.exec(first.headers.get("Content-Range") ?? "");
-  if (total) return Number(total[1]);
+  if (total) return { size: Number(total[1]), etag: strongEtag(first) };
   const head = await explainedFetch(url, { method: "HEAD" });
   const length = Number(head.headers.get("Content-Length"));
   if (!head.ok || !Number.isSafeInteger(length) || length <= 0) {
@@ -47,7 +84,7 @@ async function urlSize(url: string): Promise<number> {
       `${url} gives no file size: it must expose Content-Range on range requests, or answer HEAD with Content-Length`,
     );
   }
-  return length;
+  return { size: length, etag: strongEtag(head) };
 }
 
 /** `bytes=start-end` of `url`, which must answer 206; a server that sends the whole file is cut off. */

@@ -39,11 +39,18 @@
  * WCOL also reports, from its fastest run, its grants and its combiners' and reducers' traffic
  * with the reducers' spill counters, and for each timed run its own count of the bytes it
  * spilled (its spill files' bytes). Time is the fastest of `RUNS` executions, and each execution
- * includes reading the file's metadata and planning, for both engines: DuckDB 2.0.1 keeps no
- * Parquet metadata between executions by default (`parquet_metadata_cache` is off, and its
- * external file cache skips local files), so each of WCOL's timed runs reads the footer and
- * plans too. WCOL's answer is checked against DuckDB's cached answers (`ORACLE_CACHE`, keyed as `cf-production-jobs.ts`
- * keys them); DuckDB's own is only timed.
+ * plans the query. Both engines keep the file's parsed metadata between their executions, as a
+ * server that stays up between queries does, and as ClickBench's hot runs allow:
+ * - **DuckDB** runs with `parquet_metadata_cache` set (2.0.1 leaves it off, and its external
+ *   file cache skips local files). Its first execution reads and parses the footer; later ones
+ *   reuse it while the file's device, inode, size and modification time are unchanged.
+ * - **WCOL's `native_bench`** reads and parses the footer once, before its counted run, and its
+ *   timed runs take it from its footer cache (`native_job::FooterCache`).
+ *
+ * So with `RUNS` of 2 or more the fastest execution is a warm one for both; with 1, DuckDB's
+ * only execution reads its metadata and WCOL's does not. WCOL's answer is checked against
+ * DuckDB's cached answers (`ORACLE_CACHE`, keyed as `cf-production-jobs.ts` keys them); DuckDB's
+ * own is only timed.
  *
  * Disk: a run is stopped, and so is the driver, when free space falls under `MIN_FREE_GIB`.
  * Time it only under the brief's `flock`, at a load under 3; each query's load is recorded.
@@ -422,6 +429,8 @@ for (const query of queries) {
 
   const script = [
     `SET memory_limit='${BUDGET_GIB}GiB'; SET threads=${THREADS}; SET temp_directory='${fresh(duckTemp)}'; SET max_temp_directory_size='25GiB';`,
+    // Its executions share the file's metadata, as WCOL's runs share its footer.
+    "SET parquet_metadata_cache=true;",
     `CREATE VIEW hits AS SELECT * FROM read_parquet('${file}');`,
     ".timer on",
     ".mode csv",

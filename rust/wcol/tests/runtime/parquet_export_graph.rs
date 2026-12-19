@@ -1,6 +1,7 @@
 //! Execution graph shape for hash shard export and range-sort parquet.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 use wcol_aggregate::combine::Route;
 use wcol_exec::tasks::finalise::FinaliseInput;
 use wcol_parquet::{open_plan, plan_footer, Plan};
@@ -9,13 +10,13 @@ use wcol_plan::plan::job::{JobRequest, NamedObject, ObjectLocation};
 use wcol_plan::plan::job_plan::{plan_job, JobPlan};
 use wcol_plan::plan::{PhysicalPlannerConfig, ScanPlan, Shape, TaskProgram, WcolPhysicalPlan};
 
-fn duckdb_footer() -> Plan {
+fn duckdb_footer() -> Arc<Plan> {
     let path =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/duckdb_nulls.parquet");
     let file = std::fs::read(&path).unwrap();
     let n = file.len();
     let len = u32::from_le_bytes(file[n - 8..n - 4].try_into().unwrap()) as usize;
-    plan_footer(&file[n - 8 - len..n - 8], n as u64).unwrap()
+    Arc::new(plan_footer(&file[n - 8 - len..n - 8], n as u64).unwrap())
 }
 
 /// `sql` over the NULL fixture, written as Parquet through two hash reducers.

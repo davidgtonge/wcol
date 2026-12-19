@@ -155,7 +155,7 @@
     "peak_bytes": 105461149,
     "allocations": 82572,
     "reserved_peak_bytes": 117820543,
-    "grants": 6,
+    "grants": 7,
     "refusals": 0,
     "spilled_bytes": 0,
     "spill_runs": 0,

@@ -160,21 +160,18 @@ enum Phase {
 /// where the program says.
 struct RowOutput {
     columns: ProjectOp,
-    top_k: Option<Kept>,
+    top_k: Option<TopKOp>,
+    /// What the rows it holds may take past their floor, which grows as its host grants it: a
+    /// top-k's kept rows, or else the text of the batch it copies ([`row_output_bytes`]).
+    room: Room,
+    /// The row of the lent batch it stopped at for room, which it goes on from there: a top-k
+    /// offers it next, and a copy, which takes the batch whole, starts it again.
+    stopped: Option<usize>,
     /// The planned column the top-k's bound filters in the scanner ([`bound_column`]).
     bounded: Option<u32>,
     sink: RowSink,
     /// Room for the program's columns of each batch, as [`ScanTask`]'s for the batch's.
     views: Vec<WcolColumn<'static>>,
-}
-
-/// A top-k, and the room its kept rows may take, which grows as its host grants it.
-struct Kept {
-    op: TopKOp,
-    room: Room,
-    /// The row of the lent batch it stopped at for room, which it offers next once it goes on
-    /// there.
-    stopped: Option<usize>,
 }
 
 // A worker thread of the native host may run the task next (`docs/native-host.md`).
@@ -194,8 +191,10 @@ impl ScanTask {
         let output = match &program.output {
             ScanOutput::Rows(rows) => {
                 let bounded = bound_column(rows, catalog, source.planned_columns());
+                let strings = usize::try_from(program.source.scan.string_bytes)
+                    .map_err(|_| ScanTaskError::open("the string buffer does not fit"))?;
                 Output::Rows(Box::new(RowOutput::open(
-                    rows, catalog, slot_bytes, bounded,
+                    rows, catalog, slot_bytes, strings, bounded,
                 )?))
             }
             ScanOutput::Combine(combines) => Output::Combine(Box::new(
@@ -375,7 +374,8 @@ impl ScanTask {
     }
 
     /// The growth the task waits on its host for, encoded ([`crate::transport::spill`]): room
-    /// for the rows its top-k keeps. Until it is answered the task does nothing.
+    /// for the rows its top-k keeps, or for a batch's text. Until it is answered the task does
+    /// nothing.
     pub fn growth(&self) -> Option<&[u8]> {
         match &self.output {
             Output::Rows(rows) => rows.growing(),
@@ -385,14 +385,10 @@ impl ScanTask {
 
     /// The host granted the growth the task asked for, or refused it, which fails the task.
     pub fn grown(&mut self, ok: bool) -> Result<(), ScanTaskError> {
-        let kept = match &mut self.output {
-            Output::Rows(rows) => rows.top_k.as_mut(),
-            Output::Combine(_) => None,
-        };
-        kept.ok_or_else(|| ScanTaskError::scan("a growth answered with none asked for"))?
-            .room
-            .answer(ok)
-            .map_err(ScanTaskError::scan)
+        match &mut self.output {
+            Output::Rows(rows) => rows.room.answer(ok).map_err(ScanTaskError::scan),
+            Output::Combine(_) => Err(ScanTaskError::scan("a growth answered with none asked for")),
+        }
     }
 
     /// The host's answer to claim `ticket`: a unit's id, or `NO_UNIT`, in 4 bytes.
@@ -725,10 +721,12 @@ fn source_bytes(source: &ScanSource, footer: &ScanFooter) -> usize {
 /// What a rows output holds besides the scanner's, its sink's ([`SINK_BYTES`], and
 /// [`parquet_sink_bytes`] of a batch for Parquet) and its room for its columns' views included.
 /// Without a top-k: a batch of selected rows, copied and staged until its frames are written,
-/// with their plain strings. With one of `n`: its own structures ([`TopKOp::bytes_for`]), the
-/// batch it answers with no rows, and the room its rows start with ([`top_k_room`]). Its rows
-/// keep no dictionary, so the scanner lends them (`ScanOutput::dictionaries`), and rows longer
-/// than its room grow it by grants.
+/// and the room its text starts with, `string_bytes`. The text a batch lends is the footer's
+/// to bound only by its pages, many times a batch's, so a batch whose text needs more grows
+/// that room by grants before it is copied ([`RowOutput::take`]). With a top-k of `n`: its own
+/// structures ([`TopKOp::bytes_for`]), the batch it answers with no rows, and the room its rows
+/// start with ([`top_k_room`]). Its rows keep no dictionary, so the scanner lends them
+/// (`ScanOutput::dictionaries`), and rows longer than its room grow it by grants.
 fn row_output_bytes(rows: &Rows, batch_rows: usize, string_bytes: usize) -> Option<usize> {
     let columns = rows.columns.len();
     let batch = rows_bytes(1, batch_rows, columns)?.checked_add(string_bytes)?;
@@ -1155,39 +1153,39 @@ fn bound_column(rows: &Rows, catalog: &[CatalogColumn], planned: &[u32]) -> Opti
 }
 
 impl RowOutput {
+    /// Open `rows`, its frames at most `slot_bytes`; a batch's text has `string_bytes` of room
+    /// before it asks for more, as its floor counts.
     fn open(
         rows: &Rows,
         catalog: &[CatalogColumn],
         slot_bytes: usize,
+        string_bytes: usize,
         bounded: Option<u32>,
     ) -> Result<Self, ScanTaskError> {
         let columns = ProjectOp::from_columns(rows.columns.clone()).map_err(ScanTaskError::open)?;
-        let top_k = rows
-            .top_k
-            .as_ref()
-            .map(|top| {
+        let (top_k, room) = match &rows.top_k {
+            None => (None, string_bytes),
+            Some(top) => {
                 let keys = top
                     .keys
                     .iter()
                     .map(RowSortKey::of)
-                    .collect::<Result<Vec<_>, _>>()?;
-                let n =
-                    usize::try_from(top.n).map_err(|_| format!("top-k {} does not fit", top.n))?;
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(ScanTaskError::open)?;
+                let n = usize::try_from(top.n)
+                    .map_err(|_| ScanTaskError::open(format!("top-k {} does not fit", top.n)))?;
                 let room = top_k_room(n, rows.columns.len())
-                    .ok_or_else(|| format!("top-k {n} does not fit"))?;
-                Ok::<_, String>(Kept {
-                    op: TopKOp::new(keys, n),
-                    room: Room::new(room),
-                    stopped: None,
-                })
-            })
-            .transpose()
-            .map_err(ScanTaskError::open)?;
+                    .ok_or_else(|| ScanTaskError::open(format!("top-k {n} does not fit")))?;
+                (Some(TopKOp::new(keys, n)), room)
+            }
+        };
         let sink = RowSink::open(&rows.send, &rows.columns, catalog, slot_bytes)
             .map_err(ScanTaskError::open)?;
         Ok(Self {
             columns,
             top_k,
+            room: Room::new(room),
+            stopped: None,
             bounded,
             sink,
             views: Vec::new(),
@@ -1197,69 +1195,68 @@ impl RowOutput {
     /// The top-k's bound on its planned column, for the scanner to drop the rows that fail it.
     fn bound(&self) -> Option<Predicate> {
         let column = self.bounded?;
-        let mut bound = self.top_k.as_ref()?.op.bound()?;
+        let mut bound = self.top_k.as_ref()?.bound()?;
         bound.set_column(column);
         Some(bound)
     }
 
-    /// The growth the top-k waits for, encoded.
+    /// The growth it waits for, encoded.
     fn growing(&self) -> Option<&[u8]> {
-        self.top_k.as_ref()?.room.asking()
+        self.room.asking()
     }
 
-    /// Whether the top-k stopped in the lent batch for room, and goes on in it.
+    /// Whether it stopped in the lent batch for room, and goes on in it.
     fn holding(&self) -> bool {
-        self.top_k
-            .as_ref()
-            .is_some_and(|kept| kept.stopped.is_some())
+        self.stopped.is_some()
     }
 
     /// The program's columns of `batch`'s rows that `selected` keeps (mask words; all
     /// without): to the top-k, which copies those it keeps, or copied once and queued as
     /// frames.
     fn take(&mut self, batch: &WcolBatch<'_>, selected: Option<&[u32]>) -> WcolResult<()> {
-        match self.top_k.as_mut() {
-            Some(_) => self.offer_from(batch, selected, 0),
-            None => {
-                let mut columns = emptied_views(mem::take(&mut self.views));
-                let rows = self
-                    .columns
-                    .select(batch, &mut columns)
-                    .and_then(|view| OwnedWcolBatch::from_view(&view, selected));
-                self.views = emptied_views(columns);
-                self.send(rows?)
-            }
-        }
+        self.offer_from(batch, selected, 0)
     }
 
-    /// Offer the top-k the rest of `batch`, where it stopped in it for room, by the same
-    /// `selected` as it took the batch.
+    /// Go on in `batch`, where it stopped in it for room, by the same `selected` as it took the
+    /// batch.
     fn offer(&mut self, batch: &WcolBatch<'_>, selected: Option<&[u32]>) -> WcolResult<()> {
-        let kept = self.top_k.as_mut().ok_or("rows offered with no top-k")?;
-        let from = kept.stopped.take().ok_or("no batch to go on in")?;
+        let from = self.stopped.take().ok_or("no batch to go on in")?;
         self.offer_from(batch, selected, from)
     }
 
-    /// Offer `batch`'s rows that `selected` keeps to the top-k from row `from`: it stops,
-    /// asking its host for room, where a row it keeps needs more than it has.
+    /// Take `batch`'s rows that `selected` keeps from row `from`, or stop there, asking its
+    /// host for room: a top-k where a row it keeps needs more than it has, and a copy before
+    /// it copies text its room cannot hold ([`OwnedWcolBatch::text_bytes`], as many times
+    /// over as its sink holds it, [`RowSink::text_copies`]).
     fn offer_from(
         &mut self,
         batch: &WcolBatch<'_>,
         selected: Option<&[u32]>,
         from: usize,
     ) -> WcolResult<()> {
-        let kept = self.top_k.as_mut().ok_or("rows offered with no top-k")?;
+        let (top_k, room) = (&mut self.top_k, self.room.bytes());
+        let copies = self.sink.text_copies();
         let mut columns = emptied_views(mem::take(&mut self.views));
         let offered = self
             .columns
             .select(batch, &mut columns)
-            .and_then(|view| kept.op.push_batch(&view, selected, kept.room.bytes(), from));
+            .and_then(|view| match top_k {
+                Some(op) => op
+                    .push_batch(&view, selected, room, from)
+                    .map(|offered| (offered, None)),
+                None => match OwnedWcolBatch::text_bytes(&view, selected).saturating_mul(copies) {
+                    bytes if bytes > room => Ok((Offered::Needs { bytes, row: 0 }, None)),
+                    _ => OwnedWcolBatch::from_view(&view, selected)
+                        .map(|rows| (Offered::All, Some(rows))),
+                },
+            });
         self.views = emptied_views(columns);
-        if let Offered::Needs { bytes, row } = offered? {
-            kept.room.ask(bytes);
-            kept.stopped = Some(row);
+        let (offered, copied) = offered?;
+        if let Offered::Needs { bytes, row } = offered {
+            self.room.ask(bytes);
+            self.stopped = Some(row);
         }
-        Ok(())
+        copied.map_or(Ok(()), |rows| self.send(rows))
     }
 
     /// The top-k's rows, if any, then the end of every stream.
@@ -1267,7 +1264,7 @@ impl RowOutput {
         if let Some(batch) = self
             .top_k
             .as_mut()
-            .map(|kept| kept.op.finish())
+            .map(TopKOp::finish)
             .transpose()?
             .flatten()
         {

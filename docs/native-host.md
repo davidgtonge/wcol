@@ -518,12 +518,22 @@ fail first at an end gone (`Slot::take_task`,
     (`combine::keying_bytes`) or its row output's rows (`row_output_bytes`), and its output
     slots. A top-k's floor is its own structures and room for its rows with no strings
     (`top_k_room`); it copies each row it keeps out of its dictionaries, so the scanner lends
-    them rather than copying them, and asks a grant when its rows' strings outgrow its room;
+    them rather than copying them, and asks a grant when its rows' strings outgrow its room.
+    Without a top-k, the floor holds a batch of rows with the scanner's string buffer for
+    their text; a batch's text is bounded only by the pages that lend it, many batches'
+    worth, so a batch whose text needs more asks a grant before it is copied
+    (`OwnedWcolBatch::text_bytes`, `RowOutput::take`), counting a dictionary column's entries
+    too, as the row stream may send them as plain values, and as many times over as its sink
+    holds it (`RowSink::text_copies`);
   - the finaliser: `finalise::task_bytes`, a merging one's reducer floored as a reducer's, a
-    rows one's rows decoded from its slots and its sink (`rows_held_bytes`), and its slots.
-    A rows finaliser's program does not carry its rows' width, so the rows a sort or a late
-    read's join holds past those, and the two copies it makes of them at the end, are
-    granted as they arrive (`Tail::held`): it reads on only once they fit.
+    rows one's slots, the rows of one slot decoded and copied once by a step
+    (`rows_held_bytes`, at most `DECODED_PER_FRAME_BYTE`, nine, times the slot), and its
+    sink, client JSON's text among it (two output slots). It reads a slot at a time and
+    sends its rows on before the next. A rows finaliser's program carries neither its rows'
+    width nor its producers' dictionaries, so the rows a sort or a late read's join holds past
+    those, the two copies it makes of them and its order of them at the end, and twice the
+    dictionaries its ports keep for rows to come (a table's room, `dictionary_bytes`), are
+    granted as they arrive (`Rows::held`): it reads on only once they fit.
   Rows have nowhere to spill, so a refused grant for them fails the task (`spill::Room`).
 - **Edges are not counted again.** An edge's two buffers are its producer's output slot and its
   consumer's input slot, already in those tasks' sums. A host's spill part buffers, where it

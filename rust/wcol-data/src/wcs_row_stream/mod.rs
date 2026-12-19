@@ -496,6 +496,13 @@ fn single_row_body_len(view: WcolBatch<'_>, row: usize) -> WcolResult<usize> {
 }
 
 /// Decode one WCS1 row-batch stream.
+/// The most a reader of row frames allocates decoding them, per byte of their payloads: a
+/// row frame's one-byte integer becomes an `i64` and its present flag, nine bytes, and nothing
+/// else takes more. A dictionary frame's entries take at most their payload while they join
+/// their table, which grows past twice its entries by at most twice them
+/// ([`RowBatchWcsIngress::dictionary_bytes`]).
+pub const DECODED_PER_FRAME_BYTE: usize = 9;
+
 pub struct RowBatchWcsIngress {
     carry: Carry,
     stream_complete: bool,
@@ -540,6 +547,17 @@ impl RowBatchWcsIngress {
 
     pub fn take_batches(&mut self) -> Vec<OwnedWcolBatch> {
         std::mem::take(&mut self.batches)
+    }
+
+    /// The bytes of the dictionaries it keeps for the rows to come. Each table's room is at
+    /// most twice them ([`merge_dictionary_chunk`](crate::dictionary_frame::merge_dictionary_chunk)),
+    /// so a reader that holds room for twice them before the next frames arrive needs at most
+    /// twice those frames' entries more as they join.
+    pub fn dictionary_bytes(&self) -> usize {
+        self.dicts
+            .values()
+            .map(|dictionary| dictionary.entries.byte_len())
+            .sum()
     }
 
     /// Decode the frames `input` completes, each read where it lies in `input`.

@@ -53,17 +53,25 @@ pub(crate) struct PlainCol {
 }
 
 impl PlainCol {
-    /// Room for `rows` more rows, their bytes aside.
-    fn reserve(&mut self, rows: usize) {
+    /// Room for `rows` more rows, and for `text` more bytes of a string column's: all at once,
+    /// so a copy holds what [`OwnedWcolBatch::plain_bytes`] counts, not its doubling.
+    fn reserve(&mut self, rows: usize, text: usize) {
         self.nulls.reserve(rows);
         match &mut self.data {
             ColData::I64(values) => values.reserve(rows),
             ColData::F64(values) => values.reserve(rows),
             ColData::Wide(values) => values.reserve(rows),
-            ColData::Bytes { offsets, .. } => offsets.reserve(rows),
+            ColData::Bytes { offsets, bytes } => {
+                offsets.reserve(rows);
+                bytes.reserve_exact(text);
+            }
         }
     }
 }
+
+/// What a sort holds for each row besides its rows and their plain copies: its place in the
+/// order, whether it is selected, and its bit of the sorted rows' mask, rounded up to a byte.
+pub const SORT_ROW_BYTES: usize = size_of::<usize>() + size_of::<bool>() + 1;
 
 pub fn sort_rows(
     batches: &[OwnedWcolBatch],
@@ -161,10 +169,21 @@ fn plain_rows<'a>(
         .into_iter()
         .map(|(id, kind)| plain_col(id, kind))
         .collect();
-    columns.iter_mut().for_each(|col| col.reserve(rows));
+    let mut view_buf = Vec::new();
+    let mut text = vec![0; columns.len()];
+    for batch in batches.clone() {
+        let view = batch.view_with(&mut view_buf);
+        for (bytes, col) in text.iter_mut().zip(view.columns) {
+            *bytes += (0..view.row_count)
+                .map(|row| col.text(row).len())
+                .sum::<usize>();
+        }
+    }
+    for (col, &text) in columns.iter_mut().zip(&text) {
+        col.reserve(rows, text);
+    }
     let mut selected = Vec::with_capacity(rows);
     let mut scope = 0u32;
-    let mut view_buf = Vec::new();
     for batch in batches {
         scope = batch.dict_scope();
         let view = batch.view_with(&mut view_buf);

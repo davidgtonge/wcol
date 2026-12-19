@@ -462,9 +462,10 @@ export function createStreamPool(options: CreateStreamPoolOptions): StreamPool {
 
         // Granted, whatever it asks: a Durable Object keeps no byte count to grant from. A
         // reducer's table grows past the size it was planned at only into its blocks' budget,
-        // within the bytes it was planned with, but a top-k's kept rows and the rows a row
-        // finaliser's sort or join holds grow past theirs, so here only the isolate's memory
-        // bounds them; the native pool refuses a growth its budget lacks.
+        // within the bytes it was planned with, but a top-k's kept rows, the text a scan's rows
+        // copy, and the rows a row finaliser's sort or join holds and its producers'
+        // dictionaries grow past theirs, so here only the isolate's memory bounds them; the
+        // native pool refuses a growth its budget lacks.
         // Answered here, so growing needs no spill bucket.
         if (status & STEP_SPILL_EXEC && wasm.wcs_sp_spill_op(handle) === SPILL_OP_GROW) {
           if (wasm.wcs_sp_spill_complete(handle, 1) !== 0) throw wasmLastError(wasm, "wcs_sp_spill_complete failed");

@@ -164,12 +164,20 @@ pub(super) struct Least {
     values: Vec<i64>,
 }
 
+/// What a combine wanting only its `n` smallest groups holds for their least first key parts,
+/// allocated once ([`Least`]): a scan's floor counts it.
+pub fn least_bytes(n: u64) -> usize {
+    usize::try_from(n)
+        .unwrap_or(usize::MAX)
+        .saturating_mul(size_of::<i64>())
+}
+
 impl Least {
     fn new(n: u64) -> Self {
         let n = usize::try_from(n).unwrap_or(usize::MAX).max(1);
         Self {
             n,
-            values: Vec::with_capacity(n.min(1 << 16)),
+            values: Vec::with_capacity(n),
         }
     }
 

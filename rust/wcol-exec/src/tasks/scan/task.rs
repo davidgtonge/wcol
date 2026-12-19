@@ -581,9 +581,10 @@ pub fn least_frame_bytes(program: &ScanProgram) -> Result<usize, ScanTaskError> 
 /// slots: its source ([`source_bytes`]) and its room for a batch's column views
 /// ([`views_bytes`]); the scanner's ([`scan_bytes`]: its reads, pages, dictionaries and
 /// strings, and a rows output's dictionary copy and row ids); its residual filter's
-/// ([`residual_bytes`]); each combine's table ([`Combiner::bytes_for`]) and keying
-/// ([`combine::keying_bytes`]); or a rows output's rows ([`row_output_bytes`]); and the decoded
-/// program itself, held while the task opens ([`ScanProgram::heap_bytes`]).
+/// ([`residual_bytes`]); each combine's table ([`Combiner::bytes_for`]), keying
+/// ([`combine::keying_bytes`]) and least first key parts ([`combine::least_bytes`]); or a rows
+/// output's rows ([`row_output_bytes`]); and the decoded program itself, held while the task
+/// opens ([`ScanProgram::heap_bytes`]).
 pub fn task_bytes(
     program: &ScanProgram,
     slots: Slots,
@@ -630,8 +631,10 @@ pub fn task_bytes(
             let table = Combiner::bytes_for(&config)
                 .map_err(|err| ScanTaskError::Combine(Unsupported::Config(err)))?;
             let keying = combine::keying_bytes(&config, program.batch_rows as usize);
+            let least = combine.smallest.map_or(0, combine::least_bytes);
             sum.checked_add(table)
                 .and_then(|sum| sum.checked_add(keying))
+                .and_then(|sum| sum.checked_add(least))
                 .ok_or_else(too_large)
         })?;
     slots

@@ -1,5 +1,6 @@
 //! Query planning against a column list. No file format, dictionaries, or execution state.
 
+use super::lower::lower;
 use super::{AggFn, BinOp, Expr, Ident, Query};
 use crate::plan::logical::{Aggregate, Body, Limit, WcolLogicalPlan};
 use wcol_aggregate::CountBound;
@@ -50,11 +51,21 @@ pub enum PlanError {
     TextForNumber,
     #[error("a number literal is compared with a text column")]
     NumberForText,
+    #[error("a column is named with a table the query does not read")]
+    UnknownTable,
 }
 
 /// Plan `query` against `columns`: what it asks of its table, and its result columns, named by
 /// alias or by the expression as DuckDB prints it.
-pub fn plan_query<'a>(
+pub fn plan_query(
+    query: &Query<'_>,
+    columns: &[Column<'_>],
+) -> Result<(WcolLogicalPlan, Vec<OutputItem>), PlanError> {
+    plan_lowered(&lower(query)?, columns)
+}
+
+/// [`plan_query`] of a query in the forms [`lower`] gives.
+fn plan_lowered<'a>(
     query: &'a Query<'a>,
     columns: &[Column<'a>],
 ) -> Result<(WcolLogicalPlan, Vec<OutputItem>), PlanError> {

@@ -539,3 +539,29 @@ fn bang_equals_is_not_equal() {
         assert!(parse_sql_v0(sql).is_err(), "accepted {sql}");
     }
 }
+
+#[test]
+fn a_table_alias_and_columns_named_with_a_table() {
+    let q = parse_sql_v0("SELECT h.URL FROM hits AS h").unwrap();
+    assert_eq!((q.from, q.alias), (Ident("hits"), Some(Ident("h"))));
+    assert_eq!(
+        q.select[0].expr,
+        Expr::Qualified {
+            table: Ident("h"),
+            column: Ident("URL")
+        }
+    );
+    let q = parse_sql_v0("SELECT COUNT(*) FROM hits h WHERE \"h\".\"a\" = 1 LIMIT 1").unwrap();
+    assert_eq!(q.alias, Some(Ident("h")));
+    let q = parse_sql_v0("SELECT COUNT(*) FROM hits WHERE a = 1").unwrap();
+    assert_eq!(q.alias, None);
+    for sql in [
+        "SELECT h. FROM hits h",
+        "SELECT COUNT(*) FROM hits AS",
+        "SELECT a.b.c FROM t",
+        "SELECT COUNT(*) FROM hits h k",
+        "SELECT h.* FROM hits h",
+    ] {
+        assert!(parse_sql_v0(sql).is_err(), "accepted {sql}");
+    }
+}

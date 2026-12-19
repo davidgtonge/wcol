@@ -47,7 +47,8 @@ impl From<sql_parser::PlanError> for WcolError {
             sql_parser::PlanError::Unsupported(_) => ErrorClass::Refused,
             sql_parser::PlanError::UnknownColumn
             | sql_parser::PlanError::TextForNumber
-            | sql_parser::PlanError::NumberForText => ErrorClass::BadInput,
+            | sql_parser::PlanError::NumberForText
+            | sql_parser::PlanError::UnknownTable => ErrorClass::BadInput,
         };
         WcolError::new(class, error.to_string())
     }

@@ -10,6 +10,7 @@ pub(super) enum TokKind {
     LParen,
     RParen,
     Comma,
+    Dot,
     Semi,
     Star,
 
@@ -144,6 +145,7 @@ impl<'a> Lexer<'a> {
             b'(' => TokKind::LParen,
             b')' => TokKind::RParen,
             b',' => TokKind::Comma,
+            b'.' => TokKind::Dot,
             b';' => TokKind::Semi,
             b'*' => TokKind::Star,
             b'+' => TokKind::Plus,

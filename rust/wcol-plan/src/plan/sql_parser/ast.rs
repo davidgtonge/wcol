@@ -6,6 +6,8 @@ use std::borrow::Cow;
 pub struct Query<'a> {
     pub select: Vec<SelectItem<'a>>,
     pub from: Ident<'a>,
+    /// The name `FROM t AS a` gives the table: columns are named `a.c`, and no longer `t.c`.
+    pub alias: Option<Ident<'a>>,
     pub where_: Option<Expr<'a>>,
     pub group_by: Vec<Expr<'a>>,
     pub having: Option<Expr<'a>>,
@@ -63,6 +65,11 @@ pub struct Ident<'a>(pub &'a str);
 pub enum Expr<'a> {
     Star,
     Ident(Ident<'a>),
+    /// `t.c`, a column named with its table, which planning lowers to `c`.
+    Qualified {
+        table: Ident<'a>,
+        column: Ident<'a>,
+    },
     Int(i64),
     Number(f64),
     /// A string literal's value: the SQL text's, unless a `''` in it is unescaped.

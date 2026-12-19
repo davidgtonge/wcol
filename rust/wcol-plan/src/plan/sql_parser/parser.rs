@@ -87,6 +87,11 @@ impl<'a> Parser<'a> {
 
         self.expect(TokKind::KwFrom)?;
         let from = self.parse_ident()?;
+        let alias = if self.eat(TokKind::KwAs)? || self.cur.kind == TokKind::Ident {
+            Some(self.parse_ident()?)
+        } else {
+            None
+        };
 
         // Optional clauses
         let where_ = if self.cur.kind == TokKind::KwWhere {
@@ -135,6 +140,7 @@ impl<'a> Parser<'a> {
         Ok(Query {
             select,
             from,
+            alias,
             where_,
             group_by,
             having,
@@ -486,6 +492,11 @@ impl<'a> Parser<'a> {
                     };
                     self.expect(TokKind::RParen)?;
                     Ok(Expr::Call { name: id, args })
+                } else if self.eat(TokKind::Dot)? {
+                    Ok(Expr::Qualified {
+                        table: id,
+                        column: self.parse_ident()?,
+                    })
                 } else {
                     Ok(Expr::Ident(id))
                 }

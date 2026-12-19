@@ -13,8 +13,14 @@
 //! their groups upserted as an input frame's are, with the hashes they carry, and the table
 //! output as one that never spilled is ([`output_table`]). Every group of a partition is
 //! complete, its every spill being in that partition, so each group is output once. A table
-//! that appended rows ([`crate::bypass`]) holds a key in several groups, which spill to the
-//! same partition and so combine in its rebuild, which always finds groups by key.
+//! that staged keys ([`crate::table::Find::ByKey`]) holds a key in several groups, which spill
+//! to the same partition and so combine in its rebuild, which indexes every group.
+//!
+//! A receiving table that fills spills only its staged groups, the ones past those its index
+//! holds, and keeps the rest, which go on taking their keys' rows: no key the index holds is
+//! staged, so it is in no partition until the table spills whole, once the streams end. A spill
+//! for sketch room or a wider column spills every group, as no arena or column can be cut back
+//! to the indexed groups' part.
 //!
 //! A partition may hold more groups than the table. Its rebuild then fills the table, which
 //! grows as a receiving table does and then past the config's size, into what the kept blocks
@@ -61,7 +67,6 @@
 //! a block) fails the job before any of its groups is used.
 
 use crate::agg::{self, merge_row, Agg, AggError};
-use crate::bypass;
 use crate::bytes::copy_short;
 use crate::columns::Widen;
 use crate::fold;
@@ -73,11 +78,11 @@ use crate::run::{self, Next, Segment, Shape};
 use crate::schema::{folded_key_hash, group_hash, Keys, Schema};
 use crate::stream::HEADER_BYTES;
 use crate::table::{
-    clear, retain_counts, retain_ids, upsert, Batch, Consumed, Find, GroupTable, Part,
+    clear, drop_staged, retain_counts, retain_ids, upsert, Batch, Consumed, Find, GroupTable, Part,
 };
 use crate::{
-    filled, give_back, issue, make_room, output, refit, table_rows, upserted, vec_with, Charge,
-    Error, Group, Growth, Io, Pass, Phase, Reducer, Run, Sink, Source, Stage, Then,
+    filled, issue, make_room, output, refit, table_rows, upserted, vec_with, Charge, Error, Group,
+    Growth, Io, Pass, Phase, Reducer, Run, Sink, Source, Stage, Then,
 };
 
 /// What a reducer's spill moved, counted as each write and read is issued: a failed one fails
@@ -313,14 +318,17 @@ impl Shared {
     }
 }
 
-/// The table has no room in `part` for its next row, and gets none: spill it, and go on as
-/// `then`. One group out of sketch room drops its dead sketch bytes instead: spilled, its
-/// contributions would meet again in one partition, which no split parts. `sketch_bytes` holds
-/// a row's longest sketches twice, so the group then takes any row.
+/// The table has no room in `part` for its next row, and gets none: spill its staged groups, or
+/// all of them when it staged none or ran out of sketch room, and go on as `then`. One group out
+/// of sketch room drops its dead sketch bytes instead: spilled, its contributions would meet
+/// again in one partition, which no split parts. `sketch_bytes` holds a row's longest sketches
+/// twice, so the group then takes any row.
 pub(crate) fn no_room(r: &mut Reducer, part: Part, then: Then) -> Result<(), Error> {
+    let indexed = r.table.indexed();
     match (part, r.table.len()) {
         (Part::Sketches, 1) if repack(r)? => Ok(()),
-        _ => start_spill(r, then, None),
+        (Part::Groups | Part::Keys, len) if indexed < len => start_spill(r, then, None, indexed),
+        _ => start_spill(r, then, None, 0),
     }
 }
 
@@ -408,10 +416,15 @@ fn receiving(s: &Schema) -> Split {
     Split { by, level: 1 }
 }
 
-/// Start a spill of the resident groups, which then goes on as `then`, once the emptied table
-/// widens the column `widen`, when the spill is for it. The first spill of the receiving
-/// reducer, or of a partition's rebuild, first creates the partitions it writes.
-pub(crate) fn start_spill(r: &mut Reducer, then: Then, widen: Option<Widen>) -> Result<(), Error> {
+/// Start a spill of the resident groups from group `from`, which then goes on as `then`, once
+/// the emptied table widens the column `widen`, when the spill is for it. The first spill of the
+/// receiving reducer, or of a partition's rebuild, first creates the partitions it writes.
+pub(crate) fn start_spill(
+    r: &mut Reducer,
+    then: Then,
+    widen: Option<Widen>,
+    from: usize,
+) -> Result<(), Error> {
     // The first spill allocates the spill block and the list of partitions: a reducer that
     // never spills never holds them.
     if r.ws.spill.is_empty() {
@@ -426,7 +439,7 @@ pub(crate) fn start_spill(r: &mut Reducer, then: Then, widen: Option<Widen>) -> 
         Some(target) => target.split,
         None => open_partitions(r)?,
     };
-    order_by_partition(r, split);
+    order_by_partition(r, split, from);
     let (columns, ws) = (r.config.schema.columns().columns(), &mut r.ws);
     r.table
         .states()
@@ -496,15 +509,16 @@ fn group_of<'a>(s: &Schema, stored: &'a [u8], out: &'a mut [u8; MAX_FIXED]) -> &
     &pair[..s.group_layout().len_of(pair)]
 }
 
-/// Put the resident group ids in `ws.order` by partition, each partition's in table order, and
-/// where each partition's start in `ws.bounds`, and what its pairs share in `ws.shared`; each
-/// id's digit is held after them meanwhile.
-fn order_by_partition(r: &mut Reducer, split: Split) {
+/// Put the ids of the resident groups from `from` in `ws.order` by partition, each partition's
+/// in table order, and where each partition's start in `ws.bounds`, which so ends at the groups
+/// the spill writes, and what its pairs share in `ws.shared`; each id's digit is held after them
+/// meanwhile.
+fn order_by_partition(r: &mut Reducer, split: Split, from: usize) {
     let (t, s, ws) = (&r.table, &r.config.schema, &mut r.ws);
-    let n = t.len();
+    let n = t.len() - from;
     let (ids, digits) = ws.order[..2 * n].split_at_mut(n);
     let (mut bounds, mut shared) = ([0; FAN + 1], [Shared::Empty; FAN]);
-    for (id, digit) in digits.iter_mut().enumerate() {
+    for (id, digit) in (from..).zip(digits.iter_mut()) {
         let (d, group) = partition_of(t, s, id, split);
         (*digit, bounds[d + 1]) = (d as u32, bounds[d + 1] + 1);
         shared[d] = shared[d].with(group);
@@ -514,7 +528,7 @@ fn order_by_partition(r: &mut Reducer, split: Split) {
         bounds[p + 1] += bounds[p];
     }
     let mut at = bounds;
-    for (id, &digit) in digits.iter().enumerate() {
+    for (id, &digit) in (from..).zip(digits.iter()) {
         ids[at[digit as usize]] = id as u32;
         at[digit as usize] += 1;
     }
@@ -567,8 +581,7 @@ pub(crate) fn spill(
     then: Then,
     widen: Option<Widen>,
 ) -> Result<(), Error> {
-    let len = r.table.len();
-    if written == len {
+    if written == r.ws.bounds[FAN] {
         // A run the host holds nothing of has nothing to seal.
         match run.memory == run.bytes {
             true => sealed(r, run, then, widen)?,
@@ -657,7 +670,8 @@ pub(crate) fn spill(
 const NO_TARGET: Error = Error::Internal("a spill with no partitions");
 
 /// `run` is sealed: make each partition's segment of it the partition's newest, release the
-/// groups it holds, and go on.
+/// groups it holds, the staged ones or all, and go on. A table that spilled every group finds
+/// every key once it rebuilds or outputs.
 pub(crate) fn sealed(
     r: &mut Reducer,
     run: Run,
@@ -680,23 +694,13 @@ pub(crate) fn sealed(
         partition.shared = partition.shared.and(r.ws.shared[p]);
         end = offset;
     }
-    clear(&mut r.table);
-    // Only the receiving reducer's first spill gives anything back: from it on, a receiving
-    // table grows no further than `most_held` (`receiving_room`).
-    if let Then::Receive = then {
-        give_back(r)?;
+    match bounds[FAN] < r.table.len() {
+        true => drop_staged(&mut r.table),
+        false => clear(&mut r.table),
     }
     if let Some(w) = widen {
         refit(r, w)?;
     }
-    let find = match then {
-        Then::Receive => {
-            r.intake = bypass::next(r.intake, bypass::RECEIVING);
-            r.intake.find()
-        }
-        Then::Rebuild | Then::Finish => Find::ByKey,
-    };
-    r.table.set_find(find);
     match then {
         Then::Receive => r.phase = Phase::Receiving,
         Then::Rebuild => r.phase = Phase::Rebuilding,
@@ -731,6 +735,8 @@ pub(crate) fn next_partition(r: &mut Reducer) {
             decoded: (0, 0),
             next: 0,
         });
+        // A rebuild combines what the receiving table staged: it indexes every group.
+        r.table.set_find(Find::ALL);
         r.phase = Phase::Rebuilding;
         return;
     }
@@ -831,7 +837,7 @@ pub(crate) fn projected(r: &Reducer, held: usize) -> usize {
 /// rest of them to its children too.
 fn end_rebuild(r: &mut Reducer) -> Result<(), Error> {
     match (r.target, r.table.is_empty()) {
-        (Some(_), false) => start_spill(r, Then::Finish, None),
+        (Some(_), false) => start_spill(r, Then::Finish, None, 0),
         (Some(_), true) => {
             next_partition(r);
             Ok(())

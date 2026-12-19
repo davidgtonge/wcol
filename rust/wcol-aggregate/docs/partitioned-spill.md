@@ -139,27 +139,26 @@ within a segment. Each block's check is therefore bound to its offset in the seg
 - The rebuild table was the receiving table, capped alike: kept blocks freed as partitions
   were rebuilt, but the table did not grow into them. Round seven lets it (below).
 
-## Bypass (step 6)
+## Staging (replaces the reducer's bypass of step 6)
 
-- A receiving table's filling, from empty to spilled, counts the bytes its rows brought and
-  those of the rows that found a group already in it, which its spill so did not write
-  (`bypass.rs`). A key's bytes count, not rows: a repeated URL saves more than a repeated
-  number. One saving under 1% has the next 8 fillings append each row as a group of its own
-  (`table::Find::Append`): no probe, nothing indexed. Then a filling finds groups by key again,
-  and measures. One forwarding path: the appended rows take the table's columns, its spill and
-  its partitions as found rows do, and the rebuild combines a key's groups.
-- A filling's rows meet only its groups, so it measures what finding groups saves at the
-  table's size. A key repeating across the input but not within a filling saves nothing there
-  either: its repeats meet only in the rebuild, appended or not.
-- An appending table holds a key in several groups, so it must never output. Only a reducer
-  that has spilled appends, and such a reducer spills every receiving table at the end. A
-  rebuild always finds by key: the mode is set as each spill empties the table.
-- The table is the one find-or-insert (`table::group`); appending skips its probe and index
-  put. The index stays empty while a table appends, so a growth does not rebuild it.
-- Tests: `bypass::tests` (the policy and the byte count), and
-  `rows_that_hardly_repeat_bypass_the_lookup_and_rebuild_alike` (unique keys bypass; keys
-  repeating within a filling do not; unique turning to repeating is found by key again; every
-  group checked against the oracle).
+- A receiving table's index holds its first groups, at most a window (`lib::window`: half the
+  receiving table, 24,576 groups once the config's table holds four times that). A key the
+  index does not find past them is staged: appended as a group of its own, unindexed
+  (`table::Find::ByKey { indexes }`). Hits on the indexed groups update them in place, so the
+  index stays near the cache however many groups the reducer gets.
+- The receiving table holds twice the window (`lib::receiving_groups`). Full, it spills only
+  its staged groups, by partition, and truncates to the indexed ones (`table::drop_staged`):
+  keys that came first and repeat are written once, when the table spills whole at the end of
+  input. A spill for sketch room or a wider column spills every group, as no arena or column
+  is cut back to the indexed groups.
+- A staged key is in as many groups as it came, all in its partition, which the rebuild
+  combines: a rebuild indexes every group (`Find::ALL`). A table that never staged and never
+  spilled outputs directly, as before: fewer groups than the window never spill.
+- The scan's combiner keeps its bypass (`bypass.rs`): a filling that saves under one byte in
+  20 has the next 8 append every key.
+- Tests: `a_receiving_table_spills_what_it_stages_and_keeps_what_it_indexes` (hot keys first
+  are spilled once; fewer groups than the window never spill; every group checked against the
+  oracle).
 
 ## Rebuild and rank cost (step 7)
 
@@ -260,37 +259,13 @@ a reducer prefers, near the cache; its target, which `bytes_for` counts, is the 
   config's table, a refusing host splits); the sim checks every step against `bytes_for`, the
   floor and the grants.
 
-## A receiving table grows into the blocks' budget until its first spill
+## A receiving table grew into the blocks' budget until its first spill (removed)
 
-On full hits at 12 GiB the big GROUP BYs inserted groups about twice as often as there were
-groups. Each reducer's table, a quarter of its target, filled, spilled into blocks kept in
-memory, and the end of input spilled the rest, so the rebuild inserted every group again:
-Q32's reducers each held some 781K groups in a table of 734K, Q18's 2.2 tables' worth, Q33's
-and Q34's 1.6 (CI counters, arm64).
-
-- Before its first spill, a receiving table grows past the config's size, doubling, into half
-  of what it and the blocks share (`receiving_room`): with `TABLE_PART` 4, half the target.
-  Groups that fit never spill.
-- Groups that do not fit spill once from there. A spill writes fewer bytes than the table holds
-  (no index or slack: Q32 about 24 bytes a group spilled, 31 in the table), so the blocks keep
-  that spill. The spill gives the blocks what the table held past the config's size, and the
-  table reopens at that size (`give_back`): later fillings spill as before, and the blocks hold
-  the first spill and those after it. `bytes_for`, the floor and the host's grants are
-  unchanged; the grant moves from the table to the blocks.
-- The cost: when the groups do not fit, the rows of the larger first filling are found by key
-  where, after a spill at the config's size, they would have been appended (`bypass`), and are
-  inserted again in the rebuild.
-- Also tried: a room sized so the first spill's estimated bytes just fit the blocks, rather
-  than half. It grew the table further, for the same counters at 12 GiB and more memory.
-- Tests: `a_receiving_table_grows_into_the_blocks_budget_until_its_first_spill`, for packed
-  keys, string keys and sketches, their arenas at their least (no budget spills; a budget that
-  the groups' blocks fit but the table does not spills, its table past a quarter of the one
-  that holds every group, with nothing on the host; room for every group never spills). It
-  fails without the growth, and without the give-back, whose blocks then reach the host; a
-  give-back that moves the grant but keeps the grown table fails the sim's check of
-  `bytes_for`. Unit tests reopen a table whose widest columns leave the config's arenas too
-  little at its opening size (`give_back`'s last case), and grow a key arena that cannot double
-  to the largest a table indexes rather than fail.
+Round seven let a receiving table grow past the config's size into half of what it and the
+blocks share before its first spill, and gave the blocks back what it held past that size at
+that spill (`receiving_room`, `give_back`). Staging replaces it: the receiving table stays at
+twice its window, and what it stages goes to the blocks, which keep it in memory as their grants
+allow; the rebuild's table still grows into what they leave.
 
 ## Left for later steps
 

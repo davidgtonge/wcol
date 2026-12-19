@@ -2623,7 +2623,8 @@ fn count_distinct_matches_the_oracle_resident_spilled_and_ranked() {
                     None => assert_same(&got, &all, &case),
                 }
                 assert_eq!(passed, expect_passed, "{case}");
-                assert_eq!(groups < all_pairs, stats.reads > 0, "{case}: spilled?");
+                // A table indexes half its groups, and spills the pairs it stages past them.
+                assert_eq!(groups / 2 < all_pairs, stats.reads > 0, "{case}: spilled?");
                 // Folded counts are stamped with no limit and no offset.
                 let label = (u32::MAX, 0, matches!(limit.cut, Cut::Rank(_)));
                 assert!(
@@ -3009,7 +3010,12 @@ fn small_sketches_fill_output_frames() {
         let (got, passed, frames) = read_output(&shape.schema(), &out);
         assert_same(&got, &expect, &format!("{groups} groups"));
         assert_eq!(passed, expect_passed);
-        assert_eq!(groups < held, stats.reads > 0, "{groups} groups: spilled?");
+        // A table indexes half its groups, and spills the groups it stages past them.
+        assert_eq!(
+            groups / 2 < held,
+            stats.reads > 0,
+            "{groups} groups: spilled?"
+        );
         // Each partition a spilled reducer rebuilt ends on a frame of its own, part full.
         let packed = held.div_ceil(most)..=held.div_ceil(least) + stats.rebuilt as usize;
         assert!(packed.contains(&frames), "{groups} groups: {frames} frames");
@@ -3849,13 +3855,13 @@ fn every_group_of_pairs_is_output_once_however_its_pairs_split() {
                     sketch_bytes: Config::min_sketch_bytes(&c.schema),
                     ..c
                 };
-                let (_, all) =
-                    run(least(at(40, 7, 1 << 16)), bytes.clone(), 3, 2_000, NEVER).unwrap();
+                // A table that indexes every pair, which never spills.
+                let (_, all) = run(at(1 << 16, 7, 0), bytes.clone(), 3, 2_000, NEVER).unwrap();
                 assert_eq!(all.spills, 0, "{shape:?}, {order}, {hashing}: {all:?}");
                 // Blocks kept in memory: none, a few, then twice the bytes of a table holding
-                // every pair. The receiving table grows into half of what it and the blocks
-                // share, too little for every pair, and spills; a rebuild's grows into what the
-                // blocks leave, enough for a partition's pairs.
+                // every pair. The receiving table indexes 20 pairs and spills what it stages; a
+                // rebuild's table grows into what the blocks leave, enough for a partition's
+                // pairs.
                 let twice = Config {
                     block_memory: 2 * all.table.live as usize,
                     ..least(at(40, 7, 0))
@@ -4003,71 +4009,6 @@ fn a_rebuild_grows_its_table_into_the_blocks_budget_before_it_splits() {
     assert!(refused.split > 0 && refused.refused > 0, "{case}");
 }
 
-/// Before its first spill, a receiving table grows past the config's size into half of what it
-/// and the blocks share, so groups that fit there never spill. Groups that do not fit spill once
-/// from there, and that spill gives the blocks what the table held past the config's size: the
-/// table spills at the config's size after it, and with room for those blocks, as here, nothing
-/// reaches the host. So it goes for packed keys, for string keys and for sketches, whose arenas
-/// start at their least and grow past the config's size too. Every step holds within
-/// `bytes_for` and what was granted ([`host_run`]'s check).
-#[test]
-fn a_receiving_table_grows_into_the_blocks_budget_until_its_first_spill() {
-    let mut rng = Rng(37);
-    let keyed = |rng: &mut Rng, keys: Keys| {
-        let streams = (0..2).map(|_| input(rng, keys, 3, 400, 1_000_000));
-        let streams: Vec<_> = streams.collect();
-        (keys.schema(), grouped_aggs().to_vec(), streams)
-    };
-    let sketched = |rng: &mut Rng| {
-        let (shape, mut streams) = (Approx::A3, Vec::new());
-        for _ in 0..2 {
-            let snaps = (0..3).map(|_| sketch_snapshot(rng, shape, 400, 1_000_000));
-            streams.push(stream_of(&shape.schema(), snaps.collect()));
-        }
-        (shape.schema(), shape.aggs(), streams)
-    };
-    // Some 2,400 groups in a table of 64.
-    let inputs = [
-        keyed(&mut rng, Keys::Numeric),
-        keyed(&mut rng, Keys::Strings),
-        sketched(&mut rng),
-    ];
-    for (schema, aggs, streams) in inputs {
-        let payloads: Vec<PartialSnapshot> = streams.iter().flat_map(|(_, p)| p.clone()).collect();
-        let (expect, expect_passed) = oracle(&aggs, &payloads);
-        let bytes: Vec<Vec<u8>> = streams.into_iter().map(|(b, _)| b).collect();
-        let checked = |block_memory: usize| {
-            let c = Config {
-                key_bytes: schema.max_key_bytes(),
-                sketch_bytes: Config::min_sketch_bytes(&schema),
-                block_memory,
-                ..config(schema.clone(), 2, 64, 1 << 10)
-            };
-            let (out, stats) = run(c, bytes.clone(), 1, 5_000, NEVER).unwrap();
-            let (got, passed, _) = read_output(&schema, &out);
-            let case = format!("{aggs:?}, {block_memory} bytes of blocks: {stats:?}");
-            assert_same(&got, &expect, &case);
-            assert_eq!(passed, expect_passed, "{case}");
-            (stats, case)
-        };
-        let (none, case) = checked(0);
-        assert!(none.spills > 0 && none.writes > 0, "{case}");
-        let (all, case) = checked(1 << 30);
-        assert_eq!(all.spills, 0, "{case}");
-        // Half again the bytes of the table that holds every group: the blocks hold every spill
-        // but the receiving table, which grows into half of what it and they share, does not
-        // hold every group. Before its first spill it holds more than a quarter of that table's
-        // bytes, where at the config's size it would hold 64 of the 2,400 groups.
-        let (some, case) = checked(all.table.live as usize * 3 / 2);
-        assert!(some.spills > 0 && some.spills < none.spills, "{case}");
-        assert!(
-            some.writes + some.reads == 0 && some.in_memory > 0,
-            "{case}"
-        );
-        assert!(4 * some.table.live > all.table.live, "{case}, all: {all:?}");
-    }
-}
-
 /// An ungrouped distinct count's pairs split by their own hash from the first spill: its one
 /// group folds across all of them, ended by the last rebuilt, wherever the empty ones fall. A
 /// few values in a table of three leave most of the sixteen empty.
@@ -4163,7 +4104,7 @@ fn a_group_whose_parts_sum_past_their_width_is_rebuilt() {
 /// Blocks kept in memory and blocks on the host are one format, rebuilt alike: any share of a
 /// spill's blocks kept in memory, none to all, the host granting the bytes or refusing some,
 /// gives the groups the oracle has, within the bytes granted (each step's check). With room
-/// for every group, the table grows to hold them and never spills.
+/// for every group's blocks, nothing reaches the host.
 #[test]
 fn spilled_blocks_in_memory_or_on_the_host_rebuild_alike() {
     let mut rng = Rng(91);
@@ -4194,7 +4135,9 @@ fn spilled_blocks_in_memory_or_on_the_host_rebuild_alike() {
                             stats.in_memory > 0 && stats.writes > 0 && stats.reads > 0,
                             "{case}"
                         ),
-                        (EVERY_GROUP, isize::MAX) => assert_eq!(stats.spills, 0, "{case}"),
+                        (EVERY_GROUP, isize::MAX) => {
+                            assert!(stats.writes + stats.reads == 0, "{case}")
+                        }
                         _ => assert!(stats.spills > 0, "{case}"),
                     }
                 }
@@ -4203,12 +4146,12 @@ fn spilled_blocks_in_memory_or_on_the_host_rebuild_alike() {
     }
 }
 
-/// Rows whose keys hardly repeat within a filling of the table skip its lookup, each a group of
-/// its own until spilled, and the rebuild combines them as the oracle does. Keys that repeat
-/// within a filling are found by key, and input that turns from unique to repeating is found
-/// by key again once the appended fillings end.
+/// A receiving table's index holds its first groups, and the table stages keys past them, a group
+/// of its own each time they come, spilling only those: keys that came first and repeat are
+/// spilled once, at the end, and the rebuild combines what was staged as the oracle does. Fewer
+/// groups than the index holds never spill.
 #[test]
-fn rows_that_hardly_repeat_bypass_the_lookup_and_rebuild_alike() {
+fn a_receiving_table_spills_what_it_stages_and_keeps_what_it_indexes() {
     let mut rng = Rng(97);
     for keys in [Keys::Numeric, Keys::Strings] {
         let schema = keys.schema();
@@ -4217,37 +4160,36 @@ fn rows_that_hardly_repeat_bypass_the_lookup_and_rebuild_alike() {
                 .map(|_| snapshot(&mut rng, keys, rows, distinct))
                 .collect()
         };
-        // Frames of 10 rows of 50 keys repeat within a 40-group table's filling.
-        let unique = snaps(6, 150, 1 << 30);
-        let repeating = snaps(60, 10, 50);
-        let mut turning = snaps(3, 150, 1 << 30);
-        let unique_rows = turning.iter().map(|s| s.groups.len()).sum::<usize>();
-        turning.extend(snaps(60, 10, 50));
-        let cases = [(0, unique), (1, repeating), (2, turning)];
-        for (shape, input) in cases {
+        // Every hot key first, then frames of unique keys, each followed by hot ones. A table
+        // of 64 groups indexes 32, more than the hot keys.
+        let mut hot = snaps(31, 10, 3);
+        hot[0] = snaps(1, 200, 3).remove(0);
+        let unique = snaps(30, 40, 1 << 30);
+        let unique_rows = unique.iter().map(|s| s.groups.len()).sum::<usize>();
+        let mut mixed = vec![hot.remove(0)];
+        mixed.extend(unique.into_iter().zip(hot).flat_map(|(u, h)| [u, h]));
+        let few = snaps(20, 10, 3);
+        for (shape, input) in [(0, mixed), (1, few)] {
             let (stream, payloads) = stream_of(&schema, input);
             let (expect, expect_passed) = oracle(&grouped_aggs(), &payloads);
-            let rows = payloads.iter().map(|p| p.groups.len()).sum::<usize>();
-            for (seed, (groups, io)) in [(8, 64), (40, 7)].into_iter().enumerate() {
-                let c = config(schema.clone(), 1, groups, io);
-                let (out, stats) =
-                    run_granting(c, vec![stream.clone()], seed as u64 + 1, 700, isize::MAX);
-                let (got, passed, _) = read_output(&schema, &out);
-                let case = format!("{keys:?} shape {shape}, {groups} groups: {stats:?}");
-                assert_same(&got, &expect, &case);
-                assert_eq!(passed, expect_passed, "{case}");
-                let appended = stats.appended as usize;
-                match (shape, groups) {
-                    (0, _) => assert!(appended > 0 && appended < rows, "{case}"),
-                    (1, 40) => assert!(stats.spills > 0 && appended == 0, "{case}"),
-                    // An 8-group filling of the repeating rows seldom repeats: they may append.
-                    (2, 8) => assert!(appended > 0, "{case}"),
-                    (2, _) => assert!(
-                        appended > 0 && appended <= unique_rows + 8 * groups,
-                        "{case}"
-                    ),
-                    _ => {}
-                }
+            // Blocks enough that no rebuild splits, which would spill groups again.
+            let c = Config {
+                block_memory: 1 << 24,
+                ..config(schema.clone(), 1, 64, 64)
+            };
+            let (out, stats) = run_granting(c, vec![stream], 1, 700, isize::MAX);
+            let (got, passed, _) = read_output(&schema, &out);
+            let case = format!("{keys:?} shape {shape}: {stats:?}");
+            assert_same(&got, &expect, &case);
+            assert_eq!(passed, expect_passed, "{case}");
+            match shape {
+                0 => assert!(
+                    stats.spills > 1
+                        && stats.appended > 0
+                        && stats.spilled_groups as usize <= unique_rows + 32,
+                    "{case}"
+                ),
+                _ => assert!(stats.spills == 0 && stats.appended == 0, "{case}"),
             }
         }
     }

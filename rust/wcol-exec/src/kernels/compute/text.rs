@@ -11,7 +11,9 @@ use regex_automata::nfa::thompson::backtrack::{self, BoundedBacktracker};
 use regex_automata::nfa::thompson::pikevm::{self, PikeVM};
 use regex_automata::nfa::thompson::{self, WhichCaptures, NFA};
 use regex_automata::util::primitives::NonMaxUsize;
+use regex_automata::util::syntax;
 use regex_automata::{Input, PatternID};
+use regex_syntax::hir::{Dot, Hir, HirKind, Look, Repetition};
 use wcol_aggregate::Fold;
 use wcol_data::catalog::CatalogColumn;
 use wcol_data::mask::is_set;
@@ -29,19 +31,21 @@ const PATTERN_BYTES: usize = 16 * 1024;
 /// The most groups a pattern has, the match included: those a rewrite can name, `\0` to `\9`.
 const MAX_GROUPS: usize = 10;
 /// The backtracker's visited set: a bit for each state and position of the value it searches,
-/// so it searches values of up to `8 * VISITED_BYTES / states` bytes (818 for ClickBench Q28's
-/// 40 states) and the PikeVM, whose memory does not grow with the value, the longer ones.
-/// `regex` sets 256 KiB, with which one 40 KB value took a 25 MB stack.
+/// so it searches values of up to `8 * VISITED_BYTES / states` bytes (1,091 for the 30 states of
+/// ClickBench Q28's pattern without its `.*$`) and the PikeVM, whose memory does not grow with
+/// the value, the longer ones. `regex` sets 256 KiB, with which one 40 KB value took a 25 MB
+/// stack.
 const VISITED_BYTES: usize = 4 * 1024;
-/// The most a compiled pattern holds. Its NFA, at most [`PATTERN_BYTES`]. The PikeVM's cache:
-/// two sets of states, each 8 bytes and a slot table of 8 bytes a slot (two a group) for each
-/// state, and a stack of at most two 16-byte frames a state, so under 512 bytes a state. The
-/// backtracker's visited set, and its stack of at most a 16-byte frame for each of the set's
-/// bits: a frame holds a union's other branch, itself a state, or a group's old slot, each
-/// pushed at most once a position. A buffer that grows doubles and holds its old one while it
-/// copies, so the backtracker's are counted three times.
+/// The most a compiled pattern holds. Its NFAs, at most [`PATTERN_BYTES`] each: the pattern's
+/// and, where it ends in `.*$`, the backtracker's of the rest ([`before_dot_star_end`]). The
+/// PikeVM's cache: two sets of states, each 8 bytes and a slot table of 8 bytes a slot (two a
+/// group) for each state, and a stack of at most two 16-byte frames a state, so under 512 bytes
+/// a state. The backtracker's visited set, and its stack of at most a 16-byte frame for each of
+/// the set's bits: a frame holds a union's other branch, itself a state, or a group's old slot,
+/// each pushed at most once a position. A buffer that grows doubles and holds its old one while
+/// it copies, so the backtracker's are counted three times.
 pub const REGEX_BYTES: usize =
-    PATTERN_BYTES + 512 * (PATTERN_BYTES / 16) + 3 * (VISITED_BYTES + 8 * VISITED_BYTES * 16);
+    2 * PATTERN_BYTES + 512 * (PATTERN_BYTES / 16) + 3 * (VISITED_BYTES + 8 * VISITED_BYTES * 16);
 
 /// A pattern compiled once for a task: its NFA, which the bounded backtracker runs on a value
 /// its visited set holds and the PikeVM on a longer one, each with its cache.
@@ -50,6 +54,9 @@ pub struct Regex {
     backtracker_cache: backtrack::Cache,
     pikevm: PikeVM,
     pikevm_cache: pikevm::Cache,
+    /// The pattern ends in `.*$`, which the backtracker's NFA leaves out: on a value with no
+    /// line break its match runs on to the value's end.
+    to_end: bool,
 }
 
 impl Regex {
@@ -65,25 +72,33 @@ impl Regex {
     /// case, as in RE2. The caches are made here; their stacks and the backtracker's visited
     /// set grow, doubling, to what the longest value searched needs, within [`REGEX_BYTES`].
     fn compiled(pattern: &str, captures: WhichCaptures) -> Result<Self, String> {
-        let error = |err: thompson::BuildError| format!("regular expression {pattern:?}: {err}");
-        let nfa = NFA::compiler()
-            .configure(
-                thompson::Config::new()
-                    .nfa_size_limit(Some(PATTERN_BYTES))
-                    .which_captures(captures),
-            )
-            .build(pattern)
-            .map_err(error)?;
+        let error = |err: &dyn std::fmt::Display| format!("regular expression {pattern:?}: {err}");
+        let hir = syntax::parse(pattern).map_err(|err| error(&err))?;
+        let config = (thompson::Config::new())
+            .nfa_size_limit(Some(PATTERN_BYTES))
+            .which_captures(captures);
+        let nfa_of = |hir: &Hir| {
+            (NFA::compiler().configure(config.clone()))
+                .build_from_hir(hir)
+                .map_err(|err| error(&err))
+        };
+        let nfa = nfa_of(&hir)?;
+        let head = before_dot_star_end(&hir);
+        let backtracked = match &head {
+            Some(head) => nfa_of(head)?,
+            None => nfa.clone(),
+        };
         let backtracker = BoundedBacktracker::builder()
             .configure(backtrack::Config::new().visited_capacity(VISITED_BYTES))
-            .build_from_nfa(nfa.clone())
-            .map_err(error)?;
-        let pikevm = PikeVM::new_from_nfa(nfa).map_err(error)?;
+            .build_from_nfa(backtracked)
+            .map_err(|err| error(&err))?;
+        let pikevm = PikeVM::new_from_nfa(nfa).map_err(|err| error(&err))?;
         Ok(Self {
             backtracker_cache: backtracker.create_cache(),
             backtracker,
             pikevm_cache: pikevm.create_cache(),
             pikevm,
+            to_end: head.is_some(),
         })
     }
 
@@ -99,15 +114,53 @@ impl Regex {
         input: &Input<'_>,
         slots: &mut [Option<NonMaxUsize>],
     ) -> Option<PatternID> {
-        if input.haystack().len() <= self.backtracker.max_haystack_len() {
-            self.backtracker
-                .try_search_slots(&mut self.backtracker_cache, input, slots)
-                .expect("the backtracker searches a value up to its max_haystack_len")
-        } else {
-            self.pikevm
-                .search_slots(&mut self.pikevm_cache, input, slots)
+        let value = input.haystack();
+        if value.len() > self.backtracker.max_haystack_len() {
+            return self
+                .pikevm
+                .search_slots(&mut self.pikevm_cache, input, slots);
         }
+        let found = self
+            .backtracker
+            .try_search_slots(&mut self.backtracker_cache, input, slots)
+            .expect("the backtracker searches a value up to its max_haystack_len");
+        if !self.to_end || found.is_none() {
+            return found;
+        }
+        // Where the rest matches, `.*$` runs on to the end, unless a line break stops `.`: the
+        // whole pattern decides then. Where it does not, neither does the pattern.
+        if value.contains(&b'\n') {
+            return self
+                .pikevm
+                .search_slots(&mut self.pikevm_cache, input, slots);
+        }
+        if let Some(end) = slots.get_mut(1) {
+            *end = NonMaxUsize::new(value.len());
+        }
+        found
     }
+}
+
+/// `hir` without the `.*$` it ends in, outside any group, with `.` any codepoint but a line
+/// break and `$` the value's end, as by default. Its groups are `hir`'s, and on a value with no
+/// line break its first match is `hir`'s up to where `.*$` takes over, since `.*$` then matches
+/// all that follows: the backtracker need not step through it a codepoint at a time. A value is
+/// UTF-8 text, each of whose codepoints `.` takes. Under `s` `.` takes a line break, and under
+/// `m` `$` ends a line: a pattern that sets either keeps its `.*$`.
+fn before_dot_star_end(hir: &Hir) -> Option<Hir> {
+    let HirKind::Concat(parts) = hir.kind() else {
+        return None;
+    };
+    let [head @ .., dot_star, end] = parts.as_slice() else {
+        return None;
+    };
+    let any = Hir::repetition(Repetition {
+        min: 0,
+        max: None,
+        greedy: true,
+        sub: Box::new(Hir::dot(Dot::AnyCharExceptLF)),
+    });
+    (*dot_star == any && *end == Hir::look(Look::End)).then(|| Hir::concat(head.to_vec()))
 }
 
 /// Whether `pattern` is a regular expression: one that is not, DuckDB refuses too, where one

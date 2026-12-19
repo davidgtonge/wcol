@@ -151,4 +151,5 @@ times WCOL against DuckDB on 100M rows on both architectures.
 - **Rewrite the whole baseline** when any of these change:
   - the script's queries, hints or counters;
   - `rust/rust-toolchain.toml`;
-  - the runner image's valgrind or glibc.
+  - the runner image's valgrind or glibc;
+  - the `mimalloc` crate, whose code every allocation runs.

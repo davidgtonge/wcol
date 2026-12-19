@@ -18,6 +18,12 @@ use wcol::native_job::{footer, json_body, plan, run_job};
 use wcol::run_native::{Executor, Order, Source, Threads};
 use wcol_plan::plan::job_plan::PlanRequest;
 
+/// mimalloc, which `native_bench` measures; built with `alloc-track-native`, the counting
+/// allocator that wraps it (`wcol::alloc_track`) is the global one instead.
+#[cfg(not(feature = "alloc-track-native"))]
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 /// Workers' batch rows (`plan-dispatch.ts`).
 const BATCH_ROWS: u32 = 32_768;
 /// Rows an answer may hold before it is cut short and marked truncated.

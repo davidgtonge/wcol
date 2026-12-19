@@ -562,6 +562,16 @@ fail first at an end gone (`Slot::take_task`,
   touched). Resident pages are reported beside it, with the reclaimable pages at their peak,
   resident less footprint: on macOS resident does not fall when the engine frees, because the
   allocator marks freed pages reclaimable and the OS takes them back only when it needs them.
+- **The allocator is mimalloc.** `native_run` and `native_procs` declare it, and the counting
+  allocator (`alloc-track-native`) wraps it, so `native_bench` times and counts the allocator
+  the binaries run. It keeps the pages it frees for its next allocations, where glibc's malloc
+  unmaps a large block on free and faults fresh pages in for the next. Engine memory and every
+  count of work are unchanged to the byte, so the budget's grants, refusals and spill are
+  too; process memory is higher. On arm64 Linux, at four threads (2026-12-19, mimalloc 3.3):
+  - on the 2M sample within 2 GiB, peak resident went from 76 to 208 MiB (geometric mean over
+    the 43 queries);
+  - on full hits within 4 GiB, by 14–54% on Q4, Q8, Q9, Q13 and Q16: Q4 from 1.16 to
+    1.78 GiB, Q16 from 2.44 to 3.06 GiB, against engine peaks of 1.33 and 2.55 GiB.
 - **Spill is on disk, not in engine memory.** It is reported as bytes spilled, apart from the
   budget.
 - **A task's memory goes when it ends.** Its session, edge ends and spill file are dropped, and

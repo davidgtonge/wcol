@@ -903,6 +903,10 @@ fn collect_filters_impl<'a>(
                 ));
             };
             let column = find_column(name, columns).ok_or(PlanError::UnknownColumn)?;
+            // DuckDB has no LIKE of a number, and no kernel runs one.
+            if column_kind(column, columns) != Some(ColumnKind::Text) {
+                return Err(PlanError::TextForNumber);
+            }
             out.push(Predicate::Like {
                 column,
                 pattern: pattern.to_string(),
@@ -1004,6 +1008,17 @@ mod tests {
     fn plan(sql: &str) -> Result<WcolLogicalPlan, PlanError> {
         let query = parse_sql_v0(sql).unwrap();
         plan_query(&query, &columns()).map(|(logical, _)| logical)
+    }
+
+    /// LIKE of a number is the request's mistake, as DuckDB has it, when the query is planned.
+    #[test]
+    fn like_of_a_number_is_refused() {
+        for sql in [
+            "SELECT COUNT(*) FROM hits WHERE CounterID LIKE '3%'",
+            "SELECT COUNT(*) FROM hits WHERE Income NOT LIKE '%'",
+        ] {
+            assert_eq!(plan(sql), Err(PlanError::TextForNumber), "{sql}");
+        }
     }
 
     fn compare(column: u32, op: CmpOp, value: Literal) -> Predicate {

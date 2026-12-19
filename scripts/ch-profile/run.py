@@ -17,7 +17,7 @@ Then Q17: ClickHouse's ten groups, and their exact counts from full scans in bot
 (its GROUP BY top-k off) and DuckDB.
 
 Env: HITS, NB, CH, DUCK_DIR, DUCKDB, WCOL_QUERIES, OUT (dir), QUERIES, optional NB_BASE (a
-second native_bench, profiled the same way under the name "wcol_base"), ENGINES.
+second native_bench, profiled the same way under the name "wcol_base"), ENGINES, WCOL_PRELOADS.
 """
 import collections, json, os, re, subprocess, sys, time
 
@@ -27,6 +27,9 @@ NB, NB_BASE = os.environ.get("NB"), os.environ.get("NB_BASE")
 CH, DUCK_DIR, DUCKDB = os.environ.get("CH"), os.environ.get("DUCK_DIR"), os.environ.get("DUCKDB")
 QUERIES = os.environ["QUERIES"].split(",")
 ENGINES = set(os.environ.get("ENGINES", "clickhouse,wcol,duckdb,q17").split(","))
+# The branch's native_bench again under each allocator preloaded in place of glibc's malloc:
+# "name=path,..." (WCOL_PRELOADS).
+PRELOADS = [tuple(p.split("=", 1)) for p in os.environ.get("WCOL_PRELOADS", "").split(",") if "=" in p]
 THREADS, MEM = "4", str(12 * 2**30)
 ROWS = 99_997_497
 CORE = "cycles,instructions,cycles:u,instructions:u,branch-misses,task-clock,page-faults,context-switches"
@@ -264,11 +267,12 @@ def nb_report(out):
     return json.loads(lines[-1]) if lines else None
 
 
-def wcol(engine, binary, name, sql):
+def wcol(engine, binary, name, sql, preload=None):
     q = json.dumps({"name": name, "sql": sql}) + "\n"
-    rec = {"engine": engine, "name": name}
-    one, _, out1, err1, wall1 = stat(f"{name}-{engine}-core1", CORE, nb_cmd(binary, 1), stdin=q)
-    three, _, out3, err3, wall3 = stat(f"{name}-{engine}-core3", CORE, nb_cmd(binary, 3), stdin=q)
+    rec = {"engine": engine, "name": name, "preload": preload}
+    env = {**os.environ, "LD_PRELOAD": preload} if preload else None
+    one, _, out1, err1, wall1 = stat(f"{name}-{engine}-core1", CORE, nb_cmd(binary, 1), stdin=q, env=env)
+    three, _, out3, err3, wall3 = stat(f"{name}-{engine}-core3", CORE, nb_cmd(binary, 3), stdin=q, env=env)
     rec["core"] = {k: (three[k] - one[k]) / 2 for k in three if k in one}
     rec["core_wall"] = (wall3 - wall1) / 2
     report = nb_report(out3) or {"why": err3[-500:]}
@@ -278,8 +282,8 @@ def wcol(engine, binary, name, sql):
     rec["status"] = report.get("status"), report.get("why")
     if name == "Q17":
         rec["answer"] = answer
-    rec["memory"], *_ = stat(f"{name}-{engine}-memory", MEMORY, nb_cmd(binary, 1), stdin=q)
-    data, *_ = record(f"{name}-{engine}", nb_cmd(binary, 2), stdin=q)
+    rec["memory"], *_ = stat(f"{name}-{engine}-memory", MEMORY, nb_cmd(binary, 1), stdin=q, env=env)
+    data, *_ = record(f"{name}-{engine}", nb_cmd(binary, 2), stdin=q, env=env)
     rec["samples"] = fold_samples(data, f"{name}-{engine}", binary=binary)
     emit(rec)
 
@@ -372,6 +376,8 @@ def main():
             wcol("wcol", NB, name, sql)
             if NB_BASE:
                 wcol("wcol_base", NB_BASE, name, sql)
+            for engine, preload in PRELOADS:
+                wcol(engine, NB, name, sql, preload)
     if "duckdb" in ENGINES:
         for name in QUERIES:
             duckdb(name, dq[index(name)])

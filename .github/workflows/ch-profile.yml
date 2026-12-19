@@ -38,7 +38,10 @@ jobs:
       DUCKDB_VERSION: v2.0.1
       HITS_URL: https://datasets.clickhouse.com/hits_compatible/hits.parquet
       CB: https://raw.githubusercontent.com/ClickHouse/ClickBench/02db0414c11dc80c7cdacdfd8825e830b7662b73
-      QUERIES: Q28,Q32,Q18,Q33,Q34,Q17,Q16,Q8,Q9,Q20
+      QUERIES: Q32,Q18,Q16,Q33,Q8,Q9,Q17,Q28
+      # This round: WCOL alone, the branch against main and under two allocators that keep
+      # freed pages, preloaded in place of glibc's malloc.
+      ENGINES: wcol
     steps:
       - uses: actions/checkout@v4
         with:
@@ -56,6 +59,13 @@ jobs:
           sudo sysctl -w kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0
           perf --version | tee -a prof-out/versions.txt
           perf stat -e cycles,instructions,cache-misses,dTLB-load-misses -- true 2>&1 | tee prof-out/perf-check.txt
+      - name: Allocators
+        run: |
+          sudo apt-get install -y -qq libjemalloc2 || true
+          sudo apt-get install -y -qq libmimalloc2.0 || true
+          je=$(dpkg -L libjemalloc2 2>/dev/null | grep 'libjemalloc.so.2$' || true)
+          mi=$(dpkg -L libmimalloc2.0 2>/dev/null | grep -E 'libmimalloc.so.2(\.[0-9]+)*$' | head -1 || true)
+          echo "WCOL_PRELOADS=${je:+wcol_jemalloc=$je},${mi:+wcol_mimalloc=$mi}" | tee -a "$GITHUB_ENV"
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: rust

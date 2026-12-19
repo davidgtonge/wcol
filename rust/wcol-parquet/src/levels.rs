@@ -9,7 +9,7 @@
 //! [`Hybrid`] is plain data: the decoder's place in its input, which the caller passes again
 //! on each call. So it can be kept between steps, stop at any value, and resume.
 
-use crate::bytes::{le, take, uleb128, unpack8};
+use crate::bytes::{by_width, le, take, uleb128, unpack};
 use crate::Malformed;
 
 /// Where a hybrid decoder is in its input, and in the run it is part-way through.
@@ -237,19 +237,11 @@ impl Hybrid {
     /// Unpack up to `out.len()` of the run's `left` values, from group `group` past its first
     /// `skip`, a whole group at a time. Returns how many were written.
     fn unpack(&self, input: &[u8], group: usize, left: usize, skip: u8, out: &mut [u32]) -> usize {
-        let width = usize::from(self.width);
         let n = left.min(out.len());
-        let (mut written, mut at, mut skip) = (0, group, usize::from(skip));
-        let mut values = [0u64; 8];
-        while written < n {
-            unpack8(&input[at..at + width], width, &mut values);
-            let take = (8 - skip).min(n - written);
-            for (o, &v) in out[written..written + take].iter_mut().zip(&values[skip..]) {
-                *o = v as u32;
-            }
-            written += take;
-            (at, skip) = (at + width, 0);
-        }
+        let (out, skip) = (&mut out[..n], usize::from(skip));
+        // A hybrid value has at most 32 bits.
+        let put = |v| v as u32;
+        by_width!(32, usize::from(self.width), W => unpack::<W, u32>(input, group, skip, out, put));
         n
     }
 }

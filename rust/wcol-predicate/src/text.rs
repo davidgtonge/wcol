@@ -10,7 +10,6 @@ use crate::spec::CmpOp;
 #[derive(Clone, Debug)]
 pub enum TextPred {
     Never,
-    AnyValid,
     Eq(Arc<[u8]>),
     Ne(Arc<[u8]>),
     /// `true`: length 0; `false`: length > 0.
@@ -160,7 +159,6 @@ fn segment_of(part: &str) -> Segment {
 pub fn test_bytes(pred: &TextPred, slice: &[u8]) -> bool {
     match pred {
         TextPred::Never => false,
-        TextPred::AnyValid => true,
         TextPred::Eq(want) => slice == want.as_ref(),
         TextPred::Ne(want) => slice != want.as_ref(),
         TextPred::Empty(is_empty) => slice.is_empty() == *is_empty,
@@ -189,7 +187,6 @@ pub fn retain_slices<'a>(
                 *word = 0;
             }
         }
-        TextPred::AnyValid => crate::mask::retain(mask, |row| slice_of(row).is_some()),
         TextPred::Eq(want) => {
             let want = want.as_ref();
             crate::mask::retain(mask, |row| slice_of(row).is_some_and(|s| s == want));

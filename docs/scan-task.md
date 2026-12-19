@@ -949,7 +949,7 @@ the v2 host the model's scans keep their rows instead of sending them:
 
 An expression a query groups, aggregates or orders by (`ClientIP - 1`, `1`,
 `DATE_TRUNC('minute', toDateTime(EventTime))`, `extract(minute FROM toDateTime(EventTime))`,
-`length(URL)`) is a column the scan computes:
+`strlen(URL)`) is a column the scan computes:
 `ScanProgram::computed`, a list of `Computed { id, expr: ColumnExpr }`, numbered after the
 table's columns and the row id, each read from columns before it. The planner makes one for
 each distinct expression (`Columns::resolve` in `sql_parser/plan.rs`) and gives it statistics
@@ -975,6 +975,10 @@ exchanges as for any column. Scan wire version 3.
   in seconds too, and `extract(minute FROM ...)` the minute of the hour, 0 to 59. The oracle
   reads them in DuckDB as `make_timestamp(seconds * 1e6)`.
 - A `GROUP BY` may name a `SELECT` alias that no column has (Q18's `m`).
+- `strlen(text)` counts bytes and `length(text)` characters, as DuckDB's do: Unicode code
+  points, the bytes that do not continue one, counted in a loop over the bytes without
+  decoding. ClickBench's Q27 and Q28 write `strlen`, as DuckDB's own ClickBench queries do
+  (ClickHouse's `length` counts bytes).
 - A text column is computed from a text column of the table (`kernels/compute/text.rs`).
   `REGEXP_REPLACE(text, 'pattern', 'rewrite')` (Q28) replaces the first match as DuckDB's
   RE2 does (`\0` to `\9` the match and its groups, `\\` a backslash, no match the value

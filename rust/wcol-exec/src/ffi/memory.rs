@@ -13,9 +13,10 @@
 
 use std::alloc::{alloc, dealloc, handle_alloc_error, Layout};
 
+use std::cell::RefCell;
 use std::ptr;
 
-use std::sync::Mutex;
+use wcol_data::error::{ErrorClass, WcolError};
 
 #[no_mangle]
 pub extern "C" fn wcs_alloc(len: u32) -> *mut u8 {
@@ -53,10 +54,20 @@ pub unsafe extern "C" fn wcs_last_error_len() -> u32 {
     last_error_bytes().map(|(_, len)| len).unwrap_or(0)
 }
 
-// The last error a stateless call or a failed open left, for `wcs_last_error_ptr`/`_len`.
+/// The last error's [`ErrorClass::code`]; 0 when there is none.
+#[no_mangle]
+pub extern "C" fn wcs_last_error_class() -> u32 {
+    LAST_ERROR.with_borrow(|last| last.as_ref().map_or(0, |(class, _)| class.code()))
+}
+
+// The last error a stateless call or a failed open left, for `wcs_last_error_*`.
 const MAX_ERROR_LEN: usize = 4096;
 
-static LAST_ERROR: Mutex<Option<String>> = Mutex::new(None);
+thread_local! {
+    // Per thread, as errno is: a caller reads the error its own call left, and no other
+    // thread's call may replace it in between. The Wasm host has the one thread.
+    static LAST_ERROR: RefCell<Option<(ErrorClass, String)>> = const { RefCell::new(None) };
+}
 
 fn truncate_message(mut msg: String) -> String {
     if msg.len() > MAX_ERROR_LEN {
@@ -71,23 +82,20 @@ fn truncate_message(mut msg: String) -> String {
 }
 
 /// Record the most recent error from a stateless FFI call or a failed open.
-pub fn set_last_error(err: wcol_data::error::WcolError) {
+pub fn set_last_error(err: WcolError) {
+    let class = err.class();
     let msg = truncate_message(err.to_string());
-    if let Ok(mut guard) = LAST_ERROR.lock() {
-        *guard = Some(msg);
-    }
+    LAST_ERROR.set(Some((class, msg)));
 }
 
 pub fn clear_last_error() {
-    if let Ok(mut guard) = LAST_ERROR.lock() {
-        *guard = None;
-    }
+    LAST_ERROR.set(None);
 }
 
-/// Pointer and length into the last-error buffer (valid until the next `set_last_error` / successful open).
+/// Pointer and length into this thread's last-error buffer (valid until its next
+/// `set_last_error` / successful open).
 pub fn last_error_bytes() -> Option<(*const u8, u32)> {
-    let guard = LAST_ERROR.lock().ok()?;
-    guard.as_ref().map(|s| (s.as_ptr(), s.len() as u32))
+    LAST_ERROR.with_borrow(|last| last.as_ref().map(|(_, s)| (s.as_ptr(), s.len() as u32)))
 }
 
 /// Function address kept alive by the cdylib. `*const ()` is not `Sync`.
@@ -110,13 +118,14 @@ unsafe impl Send for FfiSymbol {}
 /// Node and coordinator cdylib exports: allocation and the last error. The stream pool's are
 /// `crate::ffi::pool::STREAM_POOL_FFI`.
 /// Length of [`NODE_EXPORTED_FFI`]; crates that keep the symbols alive size their copy by it.
-pub const NODE_EXPORTED_FFI_LEN: usize = 4;
+pub const NODE_EXPORTED_FFI_LEN: usize = 5;
 
 pub static NODE_EXPORTED_FFI: [FfiSymbol; NODE_EXPORTED_FFI_LEN] = [
     FfiSymbol(wcs_alloc as *const ()),
     FfiSymbol(wcs_dealloc as *const ()),
     FfiSymbol(wcs_last_error_ptr as *const ()),
     FfiSymbol(wcs_last_error_len as *const ()),
+    FfiSymbol(wcs_last_error_class as *const ()),
 ];
 
 #[cfg(test)]
@@ -129,5 +138,20 @@ mod tests {
         let out = truncate_message(msg);
         assert!(out.len() <= MAX_ERROR_LEN + '…'.len_utf8());
         assert!(out.ends_with('…'));
+    }
+
+    #[test]
+    fn a_call_reads_its_own_threads_error_not_anothers() {
+        set_last_error(WcolError::new(ErrorClass::BadInput, "this thread's"));
+        std::thread::spawn(|| {
+            set_last_error(WcolError::new(ErrorClass::Retryable, "another thread's"))
+        })
+        .join()
+        .unwrap();
+        assert_eq!(wcs_last_error_class(), ErrorClass::BadInput.code());
+        let (ptr, len) = last_error_bytes().unwrap();
+        // SAFETY: the bytes stay put until this thread records or clears another error.
+        let message = unsafe { std::slice::from_raw_parts(ptr, len as usize) };
+        assert_eq!(message, b"this thread's");
     }
 }

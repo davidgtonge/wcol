@@ -1,6 +1,7 @@
 import type { HostBytes } from "./host-bytes.ts";
 import type { PoolWasm } from "./wasm-stream.ts";
-import { readWasmLastError } from "./wasm.ts";
+import { errorClassOfCode, WcolError } from "../error-class.ts";
+import { wasmLastError } from "./wasm.ts";
 import { pumpReadableToWriter } from "./pool-streams.ts";
 
 const MAX_INPUT_PORTS = 128;
@@ -148,7 +149,8 @@ export function createStreamPool(options: CreateStreamPoolOptions): StreamPool {
   const slotBytes = inputSize * 1024;
   let handle = openPool(options, inputSize, outputSize);
   if (!handle) {
-    throw new Error(`wcs_sp_open failed: ${readWasmLastError(wasm, "no reason recorded")}`);
+    const error = wasmLastError(wasm, "no reason recorded");
+    throw new WcolError(error.errorClass, `wcs_sp_open failed: ${error.message}`);
   }
 
   const resident = wasm.wcs_sp_is_resident(handle) === 1;
@@ -157,13 +159,13 @@ export function createStreamPool(options: CreateStreamPoolOptions): StreamPool {
     let ptr = 0;
     try {
       if (!Number.isSafeInteger(limit) || limit <= 0 || limit > 0xffff_ffff) {
-        throw new Error("wcol-fatal: resident memory limit must be a positive 32-bit byte count");
+        throw new WcolError("bad_input", "resident memory limit must be a positive 32-bit byte count");
       }
       ptr = wasm.wcs_alloc(8);
       if (!ptr) throw new Error("resident limit allocation failed");
       new DataView(wasm.memory.buffer).setBigUint64(ptr, BigInt(limit), true);
       if (!wasm.wcs_sp_command(handle, 0, ptr, 8)) {
-        throw new Error(readWasmLastError(wasm, "resident memory limit rejected"));
+        throw wasmLastError(wasm, "resident memory limit rejected");
       }
     } catch (error) {
       wasm.wcs_sp_close(handle);
@@ -247,11 +249,12 @@ export function createStreamPool(options: CreateStreamPoolOptions): StreamPool {
     else finishReject(error);
   };
 
-  const poolError = (): Error => {
+  const poolError = (): WcolError => {
     const ptr = wasm.wcs_sp_error_ptr(handle);
     const len = wasm.wcs_sp_error_len(handle);
-    const message = ptr && len ? new TextDecoder().decode(viewAt(wasm.memory, ptr, len)) : "";
-    return new Error(message || readWasmLastError(wasm, "stream pool failed"));
+    if (!ptr || !len) return wasmLastError(wasm, "stream pool failed");
+    const message = new TextDecoder().decode(viewAt(wasm.memory, ptr, len));
+    return new WcolError(errorClassOfCode(wasm.wcs_sp_error_class(handle)), message);
   };
 
   const inputFree = (port: number): boolean => wasm.wcs_sp_in_free(handle, port) === 1;
@@ -345,7 +348,7 @@ export function createStreamPool(options: CreateStreamPoolOptions): StreamPool {
     // A scan's read is written straight into the scan's own read buffer (copy 1).
     const room = wasm.wcs_sp_read_room(handle, ticket, length);
     if (!room && wasm.wcs_last_error_len()) {
-      throw new Error(readWasmLastError(wasm, `ReadAt ticket ${ticket} has no room`));
+      throw wasmLastError(wasm, `ReadAt ticket ${ticket} has no room`);
     }
     let ok: number;
     if (room) {
@@ -355,7 +358,7 @@ export function createStreamPool(options: CreateStreamPoolOptions): StreamPool {
       ok = giveRead(ticket, bytes);
     }
     profile.completeMs += performance.now() - started;
-    if (!ok) throw new Error(readWasmLastError(wasm, `ReadAt ticket ${ticket} rejected`));
+    if (!ok) throw wasmLastError(wasm, `ReadAt ticket ${ticket} rejected`);
     requestAdvance();
   };
 
@@ -458,12 +461,13 @@ export function createStreamPool(options: CreateStreamPoolOptions): StreamPool {
         }
 
         // Granted, whatever it asks: a Durable Object keeps no byte count to grant from. A
-        // reducer's table grows only up to the size it was planned at, but a top-k's kept rows
-        // and the rows a row finaliser's sort or join holds grow past theirs, so here only the
-        // isolate's memory bounds them; the native pool refuses a growth its budget lacks.
+        // reducer's table grows past the size it was planned at only into its blocks' budget,
+        // within the bytes it was planned with, but a top-k's kept rows and the rows a row
+        // finaliser's sort or join holds grow past theirs, so here only the isolate's memory
+        // bounds them; the native pool refuses a growth its budget lacks.
         // Answered here, so growing needs no spill bucket.
         if (status & STEP_SPILL_EXEC && wasm.wcs_sp_spill_op(handle) === SPILL_OP_GROW) {
-          if (wasm.wcs_sp_spill_complete(handle, 1) !== 0) throw new Error("wcs_sp_spill_complete failed");
+          if (wasm.wcs_sp_spill_complete(handle, 1) !== 0) throw wasmLastError(wasm, "wcs_sp_spill_complete failed");
           madeProgress = true;
           continue;
         }
@@ -631,7 +635,7 @@ export function createStreamPool(options: CreateStreamPoolOptions): StreamPool {
         try {
           if (bytes.byteLength) viewAt(wasm.memory, ptr, bytes.byteLength).set(bytes);
           if (!wasm.wcs_sp_command(handle, kind, ptr, bytes.byteLength)) {
-            throw new Error(readWasmLastError(wasm, "resident command rejected"));
+            throw wasmLastError(wasm, "resident command rejected");
           }
         } finally {
           if (ptr) wasm.wcs_dealloc(ptr, bytes.byteLength);

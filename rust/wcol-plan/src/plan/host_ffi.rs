@@ -12,7 +12,7 @@
 use std::cell::RefCell;
 use std::slice;
 
-use wcol_data::error::WcolError;
+use wcol_data::error::{ErrorClass, WcolError};
 use wcol_exec::ffi::memory::{clear_last_error, set_last_error};
 
 thread_local! {
@@ -24,16 +24,19 @@ thread_local! {
 #[no_mangle]
 pub unsafe extern "C" fn wcol_job_sources(ptr: *const u8, len: u32) -> u32 {
     if ptr.is_null() || len == 0 {
-        return ffi_fail("empty job body");
+        return fail(WcolError::new(ErrorClass::BadInput, "empty job body"));
     }
     let Ok(body) = std::str::from_utf8(slice::from_raw_parts(ptr, len as usize)) else {
-        return ffi_fail("job body is not UTF-8");
+        return fail(WcolError::new(
+            ErrorClass::BadInput,
+            "job body is not UTF-8",
+        ));
     };
     match crate::plan::job_plan::job_sources(body) {
         Ok((request, sources)) => set_plan_output(
             crate::plan::job_plan::job_sources_json(&request, &sources).into_bytes(),
         ),
-        Err(err) => ffi_fail_msg(format!("job: {err}")),
+        Err(err) => fail(err.context("job")),
     }
 }
 
@@ -41,11 +44,11 @@ pub unsafe extern "C" fn wcol_job_sources(ptr: *const u8, len: u32) -> u32 {
 #[no_mangle]
 pub unsafe extern "C" fn wcol_concat_program(ptr: *const u8, len: u32) -> u32 {
     if ptr.is_null() || len == 0 {
-        return ffi_fail("empty concat program request");
+        return fail("empty concat program request");
     }
     match crate::plan::job_plan::concat_program_wire(slice::from_raw_parts(ptr, len as usize)) {
         Ok(out) => set_plan_output(out),
-        Err(err) => ffi_fail_msg(format!("concat program: {err}")),
+        Err(err) => fail(err.context("concat program")),
     }
 }
 
@@ -54,11 +57,11 @@ pub unsafe extern "C" fn wcol_concat_program(ptr: *const u8, len: u32) -> u32 {
 #[no_mangle]
 pub unsafe extern "C" fn wcol_plan_job(ptr: *const u8, len: u32) -> u32 {
     if ptr.is_null() || len == 0 {
-        return ffi_fail("empty job plan request");
+        return fail("empty job plan request");
     }
     match crate::plan::job_plan::plan_job_wire(slice::from_raw_parts(ptr, len as usize)) {
         Ok(out) => set_plan_output(out),
-        Err(err) => ffi_fail_msg(format!("plan job: {err}")),
+        Err(err) => fail(err.context("plan job")),
     }
 }
 
@@ -68,11 +71,11 @@ pub unsafe extern "C" fn wcol_plan_job(ptr: *const u8, len: u32) -> u32 {
 #[no_mangle]
 pub unsafe extern "C" fn wcol_plan_late_read(ptr: *const u8, len: u32) -> u32 {
     if ptr.is_null() || len == 0 {
-        return ffi_fail("empty late read request");
+        return fail("empty late read request");
     }
     match crate::plan::job_plan::plan_late_read_wire(slice::from_raw_parts(ptr, len as usize)) {
         Ok(out) => set_plan_output(out),
-        Err(err) => ffi_fail_msg(format!("plan late read: {err}")),
+        Err(err) => fail(err.context("plan late read")),
     }
 }
 
@@ -83,7 +86,7 @@ fn set_plan_output(out: Vec<u8>) -> u32 {
             clear_last_error();
             n
         }
-        Err(_) => ffi_fail("plan output exceeds 4 GiB"),
+        Err(_) => fail("plan output exceeds 4 GiB"),
     }
 }
 
@@ -113,12 +116,22 @@ pub static EXPORTED_FFI: [FfiSymbol; EXPORTED_FFI_LEN] = [
     FfiSymbol(wcol_plan_late_read as *const ()),
 ];
 
-fn ffi_fail(msg: &'static str) -> u32 {
-    set_last_error(WcolError::from(msg));
+/// Record `error`, a bare message a bug, and answer the failure.
+fn fail(error: impl Into<WcolError>) -> u32 {
+    set_last_error(error.into());
     0
 }
 
-fn ffi_fail_msg(msg: impl Into<String>) -> u32 {
-    set_last_error(WcolError::msg(msg));
-    0
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wcol_exec::ffi::memory::wcs_last_error_class;
+
+    #[test]
+    fn an_empty_job_body_is_the_requests_failure() {
+        // SAFETY: a null body is what the call checks for.
+        let answered = unsafe { wcol_job_sources(std::ptr::null(), 0) };
+        assert_eq!(answered, 0);
+        assert_eq!(wcs_last_error_class(), ErrorClass::BadInput.code());
+    }
 }

@@ -1,3 +1,4 @@
+import { errorClassOfCode, WcolError } from "../error-class.ts";
 import { streamWasmExports, type PoolWasm, type WcolStreamWasm } from "./wasm-stream.ts";
 import { streamWasmImports } from "./wasm-imports.ts";
 
@@ -41,7 +42,8 @@ function decodeWasmUtf8(wasm: PoolWasm, ptr: number, len: number): string {
   return new TextDecoder().decode(wasmMemoryU8(wasm, ptr, len));
 }
 
-/** Last error from a stateless Wasm FFI call (planner, result JSON, stream-pool open). */
-export function readWasmLastError(wasm: PoolWasm, fallback: string): string {
-  return decodeWasmUtf8(wasm, wasm.wcs_last_error_ptr(), wasm.wcs_last_error_len()) || fallback;
+/** Last error from a stateless Wasm FFI call (planner, result JSON, stream-pool open), with its class. */
+export function wasmLastError(wasm: PoolWasm, fallback: string): WcolError {
+  const message = decodeWasmUtf8(wasm, wasm.wcs_last_error_ptr(), wasm.wcs_last_error_len());
+  return new WcolError(errorClassOfCode(wasm.wcs_last_error_class()), message || fallback);
 }

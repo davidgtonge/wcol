@@ -103,7 +103,7 @@ struct Sent {
 fn task_rows(file: &[u8], scan: &Scan, host: Host) -> Result<Vec<String>, String> {
     let sent = run_task(file, scan, host)?;
     Ok(json_rows(
-        &rows_json(&sent_columns(&scan.program), &sent.frames, 0)?,
+        &rows_json(&sent_columns(&scan.program), &sent.frames, 0).map_err(|why| why.to_string())?,
         true,
     ))
 }

@@ -1091,25 +1091,28 @@ impl Columns {
                 return Ok(());
             }
             for (a, (&agg, &(input, offset))) in aggs.iter().zip(inputs).enumerate() {
-                let floats = |rows: &mut [u64], value: &dyn Fn(usize) -> f64, present| {
-                    let k = f64::from(offset);
-                    agg::floats(agg, rows, at_words, groups, runs, present, |i| value(i) + k)
-                };
                 match layout.places[a] {
                     Place::Words(_) if agg.held().is_some() => {}
                     Place::Words(c) => {
                         let Store::Words(rows) = &mut stores[c] else {
                             return Err(AggError::Mismatch);
                         };
+                        // The input's width is matched once, so each width's loop reads its
+                        // values directly.
+                        let (k, at) = (f64::from(offset), at_words);
                         match input {
                             Float { values, present } => agg::by_width!(FloatRows, values, |v| {
-                                floats(rows, &|i| f64::from(v[i]), present)
+                                let value = |i: usize| f64::from(v[i]) + k;
+                                agg::floats(agg, rows, at, groups, runs, present, value)
                             })?,
                             FloatDict {
                                 ids,
                                 entries,
                                 present,
-                            } => floats(rows, &|i| entries.get(ids[i] as usize), present)?,
+                            } => agg::by_width!(FloatEntries, entries, |entry| {
+                                let value = |i: usize| entry(ids[i] as usize) + k;
+                                agg::floats(agg, rows, at, groups, runs, present, value)
+                            })?,
                             _ => return Err(AggError::Mismatch),
                         }
                     }

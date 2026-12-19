@@ -391,8 +391,8 @@ pub enum FloatRows<'a> {
 /// `$body` with `$v` bound to the slice an [`IntRows`] or [`FloatRows`] holds, whatever its
 /// width: one match outside a loop, so the loop is compiled for each width rather than
 /// matching each row. The body reads a row as `i64::from(v[i])` or `f64::from(v[i])`, which is
-/// no conversion at all for the 64-bit widths. For [`IntEntries`], `$v` is a function reading
-/// entry `id` as an `i64`, at the dictionary's width.
+/// no conversion at all for the 64-bit widths. For [`IntEntries`] and [`FloatEntries`], `$v` is
+/// a function reading entry `id` as an `i64` or `f64`, at the dictionary's width.
 macro_rules! by_width {
     (IntRows, $rows:expr, |$v:ident| $body:expr) => {
         match $rows {
@@ -423,6 +423,20 @@ macro_rules! by_width {
             IntEntries::Int64(e) => {
                 let (e, _) = e.as_chunks::<8>();
                 let $v = |id: usize| i64::from_le_bytes(e[id]);
+                $body
+            }
+        }
+    };
+    (FloatEntries, $entries:expr, |$v:ident| $body:expr) => {
+        match $entries {
+            $crate::agg::FloatEntries::Float(e) => {
+                let (e, _) = e.as_chunks::<4>();
+                let $v = |id: usize| f64::from(f32::from_le_bytes(e[id]));
+                $body
+            }
+            $crate::agg::FloatEntries::Double(e) => {
+                let (e, _) = e.as_chunks::<8>();
+                let $v = |id: usize| f64::from_le_bytes(e[id]);
                 $body
             }
         }
@@ -506,10 +520,7 @@ impl FloatEntries<'_> {
     /// Entry `id`. Panics past the last, as a slice index does.
     #[inline]
     pub fn get(&self, id: usize) -> f64 {
-        match *self {
-            FloatEntries::Float(e) => f64::from(f32::from_le_bytes(fixed(e, id))),
-            FloatEntries::Double(e) => f64::from_le_bytes(fixed(e, id)),
-        }
+        by_width!(FloatEntries, *self, |entry| entry(id))
     }
 
     fn same(self, other: Self) -> bool {
@@ -562,12 +573,6 @@ impl<'a> TextEntries<'a> {
         };
         &self.bytes[start..self.ends[id] as usize]
     }
-}
-
-/// The `N` bytes of fixed-width entry `id`.
-#[inline]
-fn fixed<const N: usize>(entries: &[u8], id: usize) -> [u8; N] {
-    entries[id * N..id * N + N].try_into().expect("N bytes")
 }
 
 /// The group of a row that updates nothing: one the scan's filter dropped.
@@ -1890,11 +1895,7 @@ mod tests {
         let wide: Vec<f64> = float32.iter().map(|&v| v.into()).collect();
         let float_aggs = [Agg::SumFloat, Agg::MinFloat, Agg::MaxFloat, Agg::Sketch];
         let rw = row_words(&float_aggs);
-        let rows = |values| {
-            let input = Input::Float {
-                values,
-                present: &present,
-            };
+        let rows = |input: Input| {
             let inputs: Vec<_> = [0, 1, -1, 0].iter().map(|&k| (input, k)).collect();
             let mut rows = vec![0; rw * 3];
             let mut arena = Arena::new(1 << 16).unwrap();
@@ -1903,7 +1904,21 @@ mod tests {
             assert_eq!(done.unwrap(), n);
             (rows, arena.bytes().to_vec())
         };
-        assert_eq!(rows(FloatRows::F32(&float32)), rows(FloatRows::F64(&wide)));
+        let plain = |values| Input::Float {
+            values,
+            present: &present,
+        };
+        let wide_rows = rows(plain(FloatRows::F64(&wide)));
+        assert_eq!(rows(plain(FloatRows::F32(&float32))), wide_rows);
+        // A FLOAT dictionary's entries read at their width too, each row its own entry here.
+        let ids: Vec<u32> = (0..n as u32).collect();
+        let entries: Vec<u8> = float32.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let dict = Input::FloatDict {
+            ids: &ids,
+            entries: FloatEntries::Float(&entries),
+            present: &present,
+        };
+        assert_eq!(rows(dict), wide_rows);
     }
 
     #[test]

@@ -76,8 +76,8 @@ use crate::table::{
     clear, retain_counts, retain_ids, upsert, Batch, Consumed, Find, GroupTable, Part,
 };
 use crate::{
-    filled, issue, make_room, output, refit, table_rows, upserted, vec_with, Charge, Error, Group,
-    Growth, Io, Pass, Phase, Reducer, Run, Sink, Source, Stage, Then,
+    filled, give_back, issue, make_room, output, refit, table_rows, upserted, vec_with, Charge,
+    Error, Group, Growth, Io, Pass, Phase, Reducer, Run, Sink, Source, Stage, Then,
 };
 
 /// What a reducer's spill moved, counted as each write and read is issued: a failed one fails
@@ -680,6 +680,9 @@ pub(crate) fn sealed(
         end = offset;
     }
     clear(&mut r.table);
+    if let Then::Receive = then {
+        give_back(r)?;
+    }
     if let Some(w) = widen {
         refit(r, w)?;
     }

@@ -3958,14 +3958,57 @@ fn a_rebuild_grows_its_table_into_the_blocks_budget_before_it_splits() {
         "no blocks",
     );
     assert!(none.split > 0, "{case}");
-    let room = run(at(1 << 16), bytes.clone(), 1, 5_000, NEVER).unwrap();
-    let (room, case) = checked(room, "room for every block");
+    // Room for a partition's groups in the rebuild's table, not for every group in the
+    // receiving one, which grows into half of what it and the blocks share.
+    let room = run(at(1536), bytes.clone(), 1, 5_000, NEVER).unwrap();
+    let (room, case) = checked(room, "room for a partition");
     assert_eq!(room.split, 0, "{case}");
     assert!(room.grows > none.grows, "{case}");
     // The host grants nothing past the floor: the table neither grows nor keeps a block.
     let refused = run_granting(at(1 << 16), bytes, 1, 5_000, 0);
     let (refused, case) = checked(refused, "every growth refused");
     assert!(refused.split > 0 && refused.refused > 0, "{case}");
+}
+
+/// Before its first spill, a receiving table grows past the config's size into half of what it
+/// and the blocks share, so groups that fit there never spill. Groups that do not spill once
+/// from there, and that spill gives the blocks what the table held past the config's size: the
+/// table spills at the config's size after it, and with room for those blocks, as here, nothing
+/// reaches the host. Every step holds within `bytes_for` and what was granted ([`host_run`]'s
+/// check).
+#[test]
+fn a_receiving_table_grows_into_the_blocks_budget_until_its_first_spill() {
+    let mut rng = Rng(37);
+    let streams: Vec<_> = (0..2)
+        .map(|_| input(&mut rng, Keys::Numeric, 3, 400, 1_000_000))
+        .collect();
+    let payloads: Vec<PartialSnapshot> = streams.iter().flat_map(|(_, p)| p.clone()).collect();
+    let (expect, expect_passed) = oracle(&grouped_aggs(), &payloads);
+    let bytes: Vec<Vec<u8>> = streams.into_iter().map(|(b, _)| b).collect();
+    // Some 2,400 groups in a table of 64: some 250 KB of table, 200 KB of blocks.
+    let at = |block_memory: usize| {
+        let mut c = config(grouped_schema(), 2, 64, 1 << 10);
+        c.block_memory = block_memory;
+        c
+    };
+    let checked = |block_memory: usize| {
+        let (out, stats) = run(at(block_memory), bytes.clone(), 1, 5_000, NEVER).unwrap();
+        let (got, passed, _) = read_output(&grouped_schema(), &out);
+        let case = format!("{block_memory} bytes of blocks: {stats:?}");
+        assert_same(&got, &expect, &case);
+        assert_eq!(passed, expect_passed, "{case}");
+        (stats, case)
+    };
+    let (none, case) = checked(0);
+    assert!(none.spills > 0 && none.writes > 0, "{case}");
+    let (some, case) = checked(300 << 10);
+    assert!(some.spills > 0 && some.spills < none.spills, "{case}");
+    assert!(
+        some.writes + some.reads == 0 && some.in_memory > 0,
+        "{case}"
+    );
+    let (all, case) = checked(1 << 20);
+    assert_eq!(all.spills, 0, "{case}");
 }
 
 /// An ungrouped distinct count's pairs split by their own hash from the first spill: its one
@@ -4062,8 +4105,8 @@ fn a_group_whose_parts_sum_past_their_width_is_rebuilt() {
 
 /// Blocks kept in memory and blocks on the host are one format, rebuilt alike: any share of a
 /// spill's blocks kept in memory, none to all, the host granting the bytes or refusing some,
-/// gives the groups the oracle has, within the bytes granted (each step's check). A run kept
-/// whole in memory never reaches the host.
+/// gives the groups the oracle has, within the bytes granted (each step's check). With room
+/// for every group, the table grows to hold them and never spills.
 #[test]
 fn spilled_blocks_in_memory_or_on_the_host_rebuild_alike() {
     let mut rng = Rng(91);
@@ -4073,7 +4116,8 @@ fn spilled_blocks_in_memory_or_on_the_host_rebuild_alike() {
         let (expect, expect_passed) = oracle(&grouped_aggs(), &payloads);
         let bytes: Vec<Vec<u8>> = streams.into_iter().map(|(b, _)| b).collect();
         for (seed, (groups, io)) in [(3, 1), (8, 64), (40, 7)].into_iter().enumerate() {
-            for blocks in [0usize, 2, 5, 1 << 16] {
+            const EVERY_GROUP: usize = 1 << 16;
+            for blocks in [0usize, 2, 3, EVERY_GROUP] {
                 let mut c = config(keys.schema(), 3, groups, io);
                 c.block_memory = blocks.saturating_mul(c.io_bytes);
                 // Every growth granted, or a pool of a few blocks that refuses most.
@@ -4086,19 +4130,15 @@ fn spilled_blocks_in_memory_or_on_the_host_rebuild_alike() {
                         format!("{keys:?} {groups} groups, {blocks} blocks, {pool}: {stats:?}");
                     assert_same(&got, &expect, &case);
                     assert_eq!(passed, expect_passed, "{case}");
-                    assert!(stats.spills > 0, "{case}");
-                    let all = stats.in_memory as usize + stats.spilled_bytes;
                     match (blocks, pool) {
-                        (0, _) => assert_eq!(stats.in_memory, 0, "{case}"),
+                        (0, _) => assert!(stats.spills > 0 && stats.in_memory == 0, "{case}"),
                         (2, isize::MAX) => assert!(stats.in_memory > 0, "{case}"),
-                        (5, isize::MAX) => assert!(
+                        (3, isize::MAX) => assert!(
                             stats.in_memory > 0 && stats.writes > 0 && stats.reads > 0,
                             "{case}"
                         ),
-                        (_, isize::MAX) => {
-                            assert!(stats.writes + stats.reads == 0 && all > 0, "{case}")
-                        }
-                        _ => {}
+                        (EVERY_GROUP, isize::MAX) => assert_eq!(stats.spills, 0, "{case}"),
+                        _ => assert!(stats.spills > 0, "{case}"),
                     }
                 }
             }

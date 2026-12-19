@@ -220,7 +220,8 @@ split, and was written and read twice. Recursive partitioning should be a fallba
 memory, not for a table past its preferred size. The config's table size is now the working set
 a reducer prefers, near the cache; its target, which `bytes_for` counts, is the hard limit.
 
-- While receiving, nothing changes: the table grows to the config's size and spills there.
+- While receiving, the table grows to the config's size and spills there (but see the next
+  section, for before its first spill).
 - In a rebuild, a part at the config's size asks to grow past it, to double, or to
   the largest size that fits, into what the kept blocks leave of `block_memory`
   (`table_room`). The other parts count at least at their config's size, so a part grows only
@@ -252,8 +253,35 @@ a reducer prefers, near the cache; its target, which `bytes_for` counts, is the 
   changes: a native pool refuses what it does not have, and a Durable Object grants within the
   target it reserved.
 - Tests: `a_rebuild_grows_its_table_into_the_blocks_budget_before_it_splits` (no budget
-  splits, room for every block never splits, a refusing host splits); the sim checks every
+  splits, room for a partition never splits, a refusing host splits); the sim checks every
   step against `bytes_for`, the floor and the grants.
+
+## A receiving table grows into the blocks' budget until its first spill
+
+On full hits at 12 GiB the big GROUP BYs inserted groups about twice as often as there were
+groups. Each reducer's table, a quarter of its target, filled, spilled into blocks kept in
+memory, and the end of input spilled the rest, so the rebuild inserted every group again:
+Q32's reducers each held some 781K groups in a table of 734K, Q18's 2.2 tables' worth, Q33's
+and Q34's 1.6 (CI counters, arm64).
+
+- Before its first spill, a receiving table grows past the config's size, doubling, into half
+  of what it and the blocks share (`receiving_room`): with `TABLE_PART` 4, half the target.
+  Groups that fit never spill.
+- Groups that do not spill once from there. A spill writes fewer bytes than the table holds
+  (no index or slack: Q32 about 24 bytes a group spilled, 31 in the table), so the blocks keep
+  that spill. The spill gives the blocks what the table held past the config's size, and the
+  table reopens at that size (`give_back`): later fillings spill as before, and the blocks hold
+  the first spill and those after it. `bytes_for`, the floor and the host's grants are
+  unchanged; the grant moves from the table to the blocks.
+- The cost: when the groups do not fit, the rows of the larger first filling are found by key
+  where, after a spill at the config's size, they would have been appended (`bypass`), and are
+  inserted again in the rebuild.
+- Also tried: a room sized so the first spill's estimated bytes just fit the blocks, rather
+  than half. It grew the table further, for the same counters at 12 GiB and more memory.
+- Tests: `a_receiving_table_grows_into_the_blocks_budget_until_its_first_spill` (no budget
+  spills; a budget that the groups' blocks fit but the table does not spills, with nothing on
+  the host; room for every group never spills). It fails without either the growth or the
+  give-back; without the give-back, the sim's check of grants fails too.
 
 ## Left for later steps
 

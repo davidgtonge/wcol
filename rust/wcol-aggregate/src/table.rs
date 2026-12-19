@@ -968,12 +968,13 @@ fn resolve<S: KeyStore>(
         .extend_from_slice(&keys.hashes[..ids.len().min(g.room)]);
     let (hashes, mut slots) = (&mut g.hashes[g.held..], g.index.slots());
     let (mut new, mut end) = (0, used);
-    // While a run of keys is found, the runs after it are fetched, a read a run, each read
-    // finding the one before it in cache: the run `lead` ahead, its index slots; where a fetch
-    // does not wait, each run between, the next read of the stored key its tag points to, a
-    // candidate ([`Slots::candidate`]) found once and kept for its second read. Only after a
-    // run that found a key held: where none are, as in a batch of new keys, finding candidates
-    // would only cost instructions.
+    // While a run of keys is found, what later runs read is fetched, one read a run, so that
+    // each fetch finds the read before it in cache: the run `lead` ahead, its index slots; and
+    // natively, where a fetch does not wait, each run between, the next read of the stored key
+    // its tag points to, from a candidate ([`Slots::candidate`]) found once and kept in
+    // `behind` for its second read. Candidates are found only after a run that found a key
+    // held: in a run of new keys, as in a GROUP BY of distinct keys, they only cost
+    // instructions.
     let (warm, n, mut held) = (warms(slots.tags.len()), ids.len(), true);
     let lead = if PREFETCHES { S::READS + 1 } else { 1 };
     let run = |r: usize| &keys.hashes[(r * PROBE_AHEAD).min(n)..((r + 1) * PROBE_AHEAD).min(n)];

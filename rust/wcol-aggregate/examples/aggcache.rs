@@ -173,6 +173,18 @@ fn run(
     // Wall time is read on CI runners only: never on a busy machine.
     let start = std::time::Instant::now();
     let sent = pipe::scan(work, scan, ports, &mut t);
+    if let Some(path) = opts.get("arrivals") {
+        // Each port's arriving hashes: a u64 count, then the hashes, little-endian.
+        let mut out = Vec::new();
+        for port in 0..ports as usize {
+            let hashes = pipe::arrivals(&work.schema, &sent, port);
+            out.extend_from_slice(&(hashes.len() as u64).to_le_bytes());
+            hashes
+                .iter()
+                .for_each(|h| out.extend_from_slice(&h.to_le_bytes()));
+        }
+        std::fs::write(path, out).expect("arrivals written");
+    }
     let scan_ns = start.elapsed().as_nanos();
     let outputs = match stage {
         "all" => {

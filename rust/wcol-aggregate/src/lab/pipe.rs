@@ -749,6 +749,47 @@ fn whole_frames(bytes: &[u8], room: usize) -> usize {
     at
 }
 
+/// The hashes of the rows reaching `port`'s reducer from the scans' streams `sent`, a frame
+/// from each scan in turn: the arrivals a reducer's decision to partition sees.
+pub fn arrivals(schema: &Schema, sent: &[Ports], port: usize) -> Vec<u64> {
+    let (mut key_offsets, mut hashes, mut rows) = (Vec::new(), Vec::new(), Vec::new());
+    let mut at = vec![0; sent.len()];
+    let mut out = Vec::new();
+    while sent.iter().zip(&at).any(|(s, &a)| a < s[port].len()) {
+        for (s, a) in sent.iter().zip(at.iter_mut()) {
+            let stream = &s[port];
+            if *a >= stream.len() {
+                continue;
+            }
+            let header: &[u8; HEADER_BYTES] =
+                stream[*a..*a + HEADER_BYTES].try_into().expect("a header");
+            let whole = wcol_data::wcs_frame::read_header(header)
+                .expect("a frame")
+                .whole();
+            let payload = &stream[*a + HEADER_BYTES..*a + whole];
+            *a += whole;
+            if payload.is_empty() {
+                continue;
+            }
+            let f = frame::open(payload, schema).expect("a scan's frame");
+            key_offsets.resize(f.rows + 1, 0);
+            hashes.resize(f.rows, 0);
+            rows.resize(f.rows * schema.row_words(), 0);
+            frame::decode_rows(
+                payload,
+                schema,
+                &f,
+                0..f.rows,
+                &mut key_offsets,
+                &mut hashes,
+                &mut rows,
+            );
+            out.extend_from_slice(&hashes);
+        }
+    }
+    out
+}
+
 // --- Checking --------------------------------------------------------------------------------
 
 /// Check the reducers' `outputs` against `work`'s rows: every group once, with its states.

@@ -1,6 +1,6 @@
 {
   "Q2": {
-    "peak_bytes": 5209099,
+    "peak_bytes": 5209131,
     "allocations": 829,
     "reserved_peak_bytes": 6478698,
     "grants": 0,
@@ -16,10 +16,10 @@
     "keys_hashed": 17,
     "frame_bytes": 144,
     "host_copy_bytes": 0,
-    "instructions": 91141422
+    "instructions": 86553108
   },
   "Q4": {
-    "peak_bytes": 10638065,
+    "peak_bytes": 10638097,
     "allocations": 5702,
     "reserved_peak_bytes": 13133690,
     "grants": 0,
@@ -35,10 +35,10 @@
     "keys_hashed": 34581,
     "frame_bytes": 865405,
     "host_copy_bytes": 0,
-    "instructions": 183655614
+    "instructions": 178575268
   },
   "Q7": {
-    "peak_bytes": 6534838,
+    "peak_bytes": 6534870,
     "allocations": 2382,
     "reserved_peak_bytes": 24009362,
     "grants": 1,
@@ -54,10 +54,10 @@
     "keys_hashed": 2200,
     "frame_bytes": 400,
     "host_copy_bytes": 0,
-    "instructions": 108120679
+    "instructions": 102655207
   },
   "Q8": {
-    "peak_bytes": 11646360,
+    "peak_bytes": 11646392,
     "allocations": 9087,
     "reserved_peak_bytes": 14379668,
     "grants": 1,
@@ -73,10 +73,10 @@
     "keys_hashed": 34676,
     "frame_bytes": 970864,
     "host_copy_bytes": 0,
-    "instructions": 294355464
+    "instructions": 289638170
   },
   "Q9": {
-    "peak_bytes": 15992439,
+    "peak_bytes": 15992479,
     "allocations": 12145,
     "reserved_peak_bytes": 21866038,
     "grants": 25,
@@ -92,10 +92,10 @@
     "keys_hashed": 63016,
     "frame_bytes": 1022524,
     "host_copy_bytes": 0,
-    "instructions": 460777706
+    "instructions": 451654621
   },
   "Q13": {
-    "peak_bytes": 15451859,
+    "peak_bytes": 15451891,
     "allocations": 159912,
     "reserved_peak_bytes": 18151839,
     "grants": 6,
@@ -111,10 +111,10 @@
     "keys_hashed": 24010,
     "frame_bytes": 2222508,
     "host_copy_bytes": 0,
-    "instructions": 962721830
+    "instructions": 929968982
   },
   "Q16": {
-    "peak_bytes": 14902650,
+    "peak_bytes": 14902682,
     "allocations": 289096,
     "reserved_peak_bytes": 17581117,
     "grants": 10,
@@ -130,10 +130,10 @@
     "keys_hashed": 67960,
     "frame_bytes": 3074980,
     "host_copy_bytes": 0,
-    "instructions": 1289275809
+    "instructions": 1235026480
   },
   "Q20": {
-    "peak_bytes": 24610377,
+    "peak_bytes": 24610409,
     "allocations": 799,
     "reserved_peak_bytes": 25750721,
     "grants": 0,
@@ -149,11 +149,11 @@
     "keys_hashed": 5,
     "frame_bytes": 96,
     "host_copy_bytes": 0,
-    "instructions": 375750855
+    "instructions": 366852275
   },
   "Q23": {
-    "peak_bytes": 105466733,
-    "allocations": 39015,
+    "peak_bytes": 105466781,
+    "allocations": 38637,
     "reserved_peak_bytes": 118884239,
     "grants": 7,
     "refusals": 0,
@@ -168,10 +168,10 @@
     "keys_hashed": 0,
     "frame_bytes": 0,
     "host_copy_bytes": 0,
-    "instructions": 2591503950
+    "instructions": 2564491276
   },
   "Q31": {
-    "peak_bytes": 21308752,
+    "peak_bytes": 21308784,
     "allocations": 9248,
     "reserved_peak_bytes": 24514766,
     "grants": 0,
@@ -187,10 +187,10 @@
     "keys_hashed": 63661,
     "frame_bytes": 4835212,
     "host_copy_bytes": 0,
-    "instructions": 563715858
+    "instructions": 554736601
   },
   "Q32": {
-    "peak_bytes": 19410579,
+    "peak_bytes": 19410611,
     "allocations": 88323,
     "reserved_peak_bytes": 22605466,
     "grants": 8,
@@ -206,10 +206,10 @@
     "keys_hashed": 341832,
     "frame_bytes": 27290425,
     "host_copy_bytes": 0,
-    "instructions": 2605266618
+    "instructions": 2588718906
   },
   "Q33": {
-    "peak_bytes": 29968820,
+    "peak_bytes": 29968852,
     "allocations": 507818,
     "reserved_peak_bytes": 32565742,
     "grants": 10,
@@ -225,10 +225,10 @@
     "keys_hashed": 240969,
     "frame_bytes": 9884997,
     "host_copy_bytes": 0,
-    "instructions": 2552168877
+    "instructions": 2463189039
   },
   "Q37": {
-    "peak_bytes": 48694771,
+    "peak_bytes": 48694803,
     "allocations": 2456,
     "reserved_peak_bytes": 54709661,
     "grants": 0,
@@ -244,10 +244,10 @@
     "keys_hashed": 0,
     "frame_bytes": 0,
     "host_copy_bytes": 0,
-    "instructions": 79761199
+    "instructions": 47342826
   },
   "Q32 shared": {
-    "peak_bytes": 27403137,
+    "peak_bytes": 27403169,
     "allocations": 7217,
     "reserved_peak_bytes": 31476264,
     "grants": 32,
@@ -263,10 +263,10 @@
     "keys_hashed": 341832,
     "frame_bytes": 27290425,
     "host_copy_bytes": 0,
-    "instructions": 1790164191
+    "instructions": 1783792684
   },
   "A3 shared": {
-    "peak_bytes": 10118127,
+    "peak_bytes": 10118159,
     "allocations": 2997,
     "reserved_peak_bytes": 20299139,
     "grants": 24,
@@ -282,6 +282,6 @@
     "keys_hashed": 28340,
     "frame_bytes": 144132,
     "host_copy_bytes": 0,
-    "instructions": 1754238682
+    "instructions": 1748380385
   }
 }

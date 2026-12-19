@@ -7,13 +7,15 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::agg::{Agg, NO_GROUP};
-use crate::combine::{route, CombineMode, CombineStats, Combiner, CombinerConfig, Forwarded, Route};
+use crate::combine::{
+    route, CombineMode, CombineStats, Combiner, CombinerConfig, Forwarded, Route,
+};
 use crate::frame::{self, Label, Rows};
 use crate::schema::Schema;
 use crate::stream::{write_header, FrameKind, HEADER_BYTES, MAX_FRAME};
 use crate::table;
-use crate::{input_lend, input_reclaim, step, Action, Config, Event, Limit, ReduceStats, Reducer};
 use crate::{columns::Widths, pack::Packing};
+use crate::{input_lend, input_reclaim, step, Action, Config, Event, Limit, ReduceStats, Reducer};
 
 use super::cache::{Cache, CacheConfig, CacheStats, Evicted};
 use super::work::{Column, Keyed, Work};
@@ -78,7 +80,12 @@ pub struct Totals {
 type Ports = Vec<Vec<u8>>;
 
 /// The bytes of a combiner config: the most groups `budget` holds ([`Combiner::bytes_for`]).
-pub fn combiner_config(schema: &Schema, budget: usize, ports: u32, mode: CombineMode) -> CombinerConfig {
+pub fn combiner_config(
+    schema: &Schema,
+    budget: usize,
+    ports: u32,
+    mode: CombineMode,
+) -> CombinerConfig {
     let mut c = CombinerConfig {
         schema: schema.clone(),
         groups: 1,
@@ -116,9 +123,23 @@ fn key_bytes(schema: &Schema, groups: usize) -> usize {
 
 /// A reducer of `schema` reading `inputs` streams, its table `table` bytes and its blocks the
 /// rest of `target`, at most `blocks_cap`.
-pub fn reducer_config(schema: &Schema, inputs: usize, table: usize, target: usize, blocks_cap: usize) -> Config {
+pub fn reducer_config(
+    schema: &Schema,
+    inputs: usize,
+    table: usize,
+    target: usize,
+    blocks_cap: usize,
+) -> Config {
     let narrowest = schema.state_bytes(Widths::Narrowest);
-    let bytes = |g| table::bytes_for(g, key_bytes(schema, g), Config::min_sketch_bytes(schema), narrowest, schema.packing());
+    let bytes = |g| {
+        table::bytes_for(
+            g,
+            key_bytes(schema, g),
+            Config::min_sketch_bytes(schema),
+            narrowest,
+            schema.packing(),
+        )
+    };
     let (mut lo, mut hi) = (64usize, 1usize << 30);
     while lo < hi {
         let mid = lo + (hi - lo).div_ceil(2);
@@ -146,7 +167,10 @@ pub fn reducer_config(schema: &Schema, inputs: usize, table: usize, target: usiz
 /// Each scan's frames for each of `ports` ports: the scans in turn, each by `scan`.
 pub fn scan(work: &Work, scan: Scan, ports: u32, t: &mut Totals) -> Vec<Ports> {
     t.rows = work.rows();
-    let sent = work.scans.iter().map(|batches| scan_one(work, batches, scan, ports, t));
+    let sent = work
+        .scans
+        .iter()
+        .map(|batches| scan_one(work, batches, scan, ports, t));
     sent.collect()
 }
 
@@ -172,12 +196,22 @@ pub fn reduce(
                 let config = reducer_config(s, n, target / 4, target, 3 * target / 4);
                 reduce_one(&streams, config, grant)
             }
-            Reduce::Window { target, window } => {
-                reduce_one(&streams, reducer_config(s, n, window, target, target), grant)
-            }
-            Reduce::Cache { target, window, cache } => {
+            Reduce::Window { target, window } => reduce_one(
+                &streams,
+                reducer_config(s, n, window, target, target),
+                grant,
+            ),
+            Reduce::Cache {
+                target,
+                window,
+                cache,
+            } => {
                 let stream = front(&fronted[p], cache, t);
-                reduce_one(&[&stream], reducer_config(s, 1, window, target, target), grant)
+                reduce_one(
+                    &[&stream],
+                    reducer_config(s, 1, window, target, target),
+                    grant,
+                )
             }
         };
         t.reduce.absorb(stats);
@@ -194,7 +228,9 @@ fn scan_one(work: &Work, batches: &[Keyed], scan: Scan, ports: u32, t: &mut Tota
     match scan {
         Scan::Combiner { mode, budget } => {
             let config = combiner_config(&work.schema, budget, ports, mode);
-            t.scan_bytes = t.scan_bytes.max(Combiner::bytes_for(&config).expect("a config"));
+            t.scan_bytes = t
+                .scan_bytes
+                .max(Combiner::bytes_for(&config).expect("a config"));
             let mut c = Combiner::new(config).expect("a combiner");
             let all: Vec<u32> = (0..rows as u32).collect();
             for b in batches {
@@ -391,7 +427,14 @@ impl Cached {
             + 4 * (sort.order.capacity() + 2 * sort.starts.capacity() + self.cold.capacity())
     }
 
-    fn batch(&mut self, work: &Work, b: &Keyed, out: &mut Out, ids: &mut [u32], groups: &mut [u32]) {
+    fn batch(
+        &mut self,
+        work: &Work,
+        b: &Keyed,
+        out: &mut Out,
+        ids: &mut [u32],
+        groups: &mut [u32],
+    ) {
         self.cold.clear();
         let n = b.keys();
         let mut k = 0;
@@ -403,7 +446,8 @@ impl Cached {
                 }
             }
             let ids = &mut ids[keys.clone()];
-            self.cache.find(b, keys.clone(), ids, &mut self.evicted, &mut self.runs);
+            self.cache
+                .find(b, keys.clone(), ids, &mut self.evicted, &mut self.runs);
             self.cache.take_states(&mut self.evicted);
             let rows = b.heads[k] as usize..end_of(b, keys.end);
             for r in rows.clone() {
@@ -415,7 +459,9 @@ impl Cached {
             }
             let inputs = work.inputs(b, rows.clone());
             let cache = &mut self.cache;
-            cache.update(&groups[rows], &inputs, ids, &mut self.runs).expect("an update");
+            cache
+                .update(&groups[rows], &inputs, ids, &mut self.runs)
+                .expect("an update");
             k = keys.end;
         }
         if !self.cold.is_empty() {
@@ -471,9 +517,16 @@ impl Sort {
         for p in 0..self.ports as usize {
             let mut ids = &self.order[starts[p] as usize..starts[p + 1] as usize];
             while !ids.is_empty() {
-                let mut rows = Staged { ev: buf, ids, rw: schema.row_words() };
+                let mut rows = Staged {
+                    ev: buf,
+                    ids,
+                    rw: schema.row_words(),
+                };
                 let (fit, _) = frame::fitting(schema, payload, &mut rows);
-                let rows = Staged { ids: &ids[..fit], ..rows };
+                let rows = Staged {
+                    ids: &ids[..fit],
+                    ..rows
+                };
                 let len = frame::encode(&mut out.scratch, schema, Label::NONE, 0, rows);
                 out.put(p, len, fit, false);
                 ids = &ids[fit..];
@@ -680,8 +733,11 @@ pub fn reduce_one(inputs: &[&[u8]], config: Config, grant: bool) -> (Vec<u8>, Re
 fn whole_frames(bytes: &[u8], room: usize) -> usize {
     let mut at = 0;
     while at + HEADER_BYTES <= bytes.len() {
-        let header: &[u8; HEADER_BYTES] = bytes[at..at + HEADER_BYTES].try_into().expect("a header");
-        let whole = wcol_data::wcs_frame::read_header(header).expect("a frame").whole();
+        let header: &[u8; HEADER_BYTES] =
+            bytes[at..at + HEADER_BYTES].try_into().expect("a header");
+        let whole = wcol_data::wcs_frame::read_header(header)
+            .expect("a frame")
+            .whole();
         if at + whole > room {
             break;
         }
@@ -703,7 +759,8 @@ pub fn check(work: &Work, outputs: &[Vec<u8>]) -> Result<u64, String> {
     for stream in outputs {
         let mut at = 0;
         while at < stream.len() {
-            let header: &[u8; HEADER_BYTES] = stream[at..at + HEADER_BYTES].try_into().expect("a header");
+            let header: &[u8; HEADER_BYTES] =
+                stream[at..at + HEADER_BYTES].try_into().expect("a header");
             let h = wcol_data::wcs_frame::read_header(header).map_err(|e| format!("{e:?}"))?;
             let payload = &stream[at + HEADER_BYTES..at + h.whole()];
             at += h.whole();
@@ -714,7 +771,15 @@ pub fn check(work: &Work, outputs: &[Vec<u8>]) -> Result<u64, String> {
             key_offsets.resize(f.rows + 1, 0);
             hashes.resize(f.rows, 0);
             rows.resize(f.rows * rw, 0);
-            frame::decode_rows(payload, out_schema, &f, 0..f.rows, &mut key_offsets, &mut hashes, &mut rows);
+            frame::decode_rows(
+                payload,
+                out_schema,
+                &f,
+                0..f.rows,
+                &mut key_offsets,
+                &mut hashes,
+                &mut rows,
+            );
             let keys = f.keys(payload);
             for i in 0..f.rows {
                 let key = keys[key_offsets[i] as usize..key_offsets[i + 1] as usize].to_vec();
@@ -747,7 +812,10 @@ pub fn check(work: &Work, outputs: &[Vec<u8>]) -> Result<u64, String> {
         for (group, values) in &want {
             let row = got.get(group).ok_or("a group missing")?;
             if row.iter().any(|&count| count != values.len() as u64) {
-                return Err(format!("group {group:?}: {row:?}, expected {}", values.len()));
+                return Err(format!(
+                    "group {group:?}: {row:?}, expected {}",
+                    values.len()
+                ));
             }
         }
         return Ok(got.len() as u64);
@@ -782,7 +850,10 @@ pub fn check(work: &Work, outputs: &[Vec<u8>]) -> Result<u64, String> {
         for (&agg, &(count, sum)) in schema.aggs().iter().zip(acc) {
             let ok = match agg {
                 Agg::Count => row[w] == count,
-                Agg::SumInt => row[w] == count && (row[w + 1] as u128 | (row[w + 2] as u128) << 64) as i128 == sum,
+                Agg::SumInt => {
+                    row[w] == count
+                        && (row[w + 1] as u128 | (row[w + 2] as u128) << 64) as i128 == sum
+                }
                 _ => false,
             };
             if !ok {

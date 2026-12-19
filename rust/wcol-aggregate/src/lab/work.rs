@@ -172,7 +172,9 @@ pub enum Dist {
     /// Rank `r` of the groups with weight `1 / r^s`.
     Zipf(f64),
     /// One row in `1 - card` from `hot` keys, uniformly; the rest each a key of its own.
-    Mixed { hot: usize },
+    Mixed {
+        hot: usize,
+    },
 }
 
 /// How drawn keys are ordered.
@@ -470,7 +472,11 @@ impl Query {
             .fold(0u32, |m, (p, _)| m | 1 << p);
         let proofs = Proofs {
             // A string part's width is not read.
-            key_widths: self.parts.iter().map(|&w| if w == 0 { 8 } else { w }).collect(),
+            key_widths: self
+                .parts
+                .iter()
+                .map(|&w| if w == 0 { 8 } else { w })
+                .collect(),
             nullable_keys: (1u32 << self.parts.len()) - 1,
             counts_rows: self.aggs.iter().map(|&(kind, _)| kind == 0).collect(),
         };
@@ -507,7 +513,9 @@ pub fn import(query: &Query, csv: impl io::BufRead, mut out: impl Write) -> io::
                 let hex = field.as_bytes();
                 for pair in hex.chunks_exact(2) {
                     let digit = |c: u8| (c as char).to_digit(16).map(|d| d as u8);
-                    bytes[p].push(digit(pair[0]).ok_or_else(bad)? << 4 | digit(pair[1]).ok_or_else(bad)?);
+                    bytes[p].push(
+                        digit(pair[0]).ok_or_else(bad)? << 4 | digit(pair[1]).ok_or_else(bad)?,
+                    );
                 }
             }
         }
@@ -545,7 +553,10 @@ pub fn read_capture(mut file: impl Read, scans: usize, group: usize) -> io::Resu
     if all.len() < 8 || &all[..8] != MAGIC {
         return Err(bad("not a capture"));
     }
-    let end = all[8..].iter().position(|&b| b == b'\n').ok_or_else(|| bad("no name"))?;
+    let end = all[8..]
+        .iter()
+        .position(|&b| b == b'\n')
+        .ok_or_else(|| bad("no name"))?;
     let name = core::str::from_utf8(&all[8..8 + end]).map_err(|_| bad("name"))?;
     let query = Query::named(name).ok_or_else(|| bad("an unknown query"))?;
     let schema = query.schema();

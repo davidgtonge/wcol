@@ -43,7 +43,8 @@ fn main() {
     let num = |k: &str, d: &str| -> usize { parse_bytes(&get(k, d)) };
     match command.as_str() {
         "import" => {
-            let query = work::Query::named(&get("query", "")).expect("--query Q4|Q8|Q9|Q15|Q16|Q32|Q33");
+            let query =
+                work::Query::named(&get("query", "")).expect("--query Q4|Q8|Q9|Q15|Q16|Q32|Q33");
             let csv = BufReader::new(File::open(get("csv", "")).expect("--csv"));
             let out = BufWriter::new(File::create(get("out", "")).expect("--out"));
             let rows = work::import(query, csv, out).expect("an import");
@@ -98,7 +99,10 @@ fn main() {
     let stage = get("stage", "all");
     let keys: usize = work.scans.iter().flatten().map(|b| b.keys()).sum();
     if stage == "gen" {
-        println!("{{\"stage\":\"gen\",\"rows\":{},\"keys\":{keys}}}", work.rows());
+        println!(
+            "{{\"stage\":\"gen\",\"rows\":{},\"keys\":{keys}}}",
+            work.rows()
+        );
         return;
     }
     let ports = num("ports", "16") as u32;
@@ -129,7 +133,14 @@ fn main() {
                 let front = num("front-budget", "1048576");
                 let cache = cache_setup(&work, &shape, &num, front, 1);
                 let scan = combiner(CombineMode::PartitionForward, budget);
-                (scan, Reduce::Cache { target, window, cache })
+                (
+                    scan,
+                    Reduce::Cache {
+                        target,
+                        window,
+                        cache,
+                    },
+                )
             }
             s => panic!("--scan {s}"),
         };
@@ -153,7 +164,10 @@ fn run(
         _ => Vec::new(),
     };
     if stage == "split" {
-        println!("{{\"stage\":\"split\",\"rows\":{},\"keys\":{keys}}}", work.rows());
+        println!(
+            "{{\"stage\":\"split\",\"rows\":{},\"keys\":{keys}}}",
+            work.rows()
+        );
         return;
     }
     // Wall time is read on CI runners only: never on a busy machine.
@@ -166,7 +180,14 @@ fn run(
                 Reduce::Cache { .. } => &[],
                 _ => &sent,
             };
-            pipe::reduce(work, fed, &fronted, reduce, !opts.contains_key("refuse"), &mut t)
+            pipe::reduce(
+                work,
+                fed,
+                &fronted,
+                reduce,
+                !opts.contains_key("refuse"),
+                &mut t,
+            )
         }
         _ => Vec::new(),
     };
@@ -292,7 +313,11 @@ fn cache_setup(
             Admit::All => 0,
             Admit::TwoHit(n) => 2 * n,
         };
-        fixed + sets * ways * Cache::slot_bytes(schema, &c) + filter + (sets * ways).div_ceil(64) * 8 + sets
+        fixed
+            + sets * ways * Cache::slot_bytes(schema, &c)
+            + filter
+            + (sets * ways).div_ceil(64) * 8
+            + sets
     };
     let (mut sets, mut hi) = (1usize, budget);
     while sets < hi {
@@ -317,5 +342,7 @@ fn parse_bytes(s: &str) -> usize {
         Some('G') | Some('g') => (&s[..s.len() - 1], 1 << 30),
         _ => (s, 1),
     };
-    n.parse::<usize>().unwrap_or_else(|_| panic!("a number: {s}")) * mul
+    n.parse::<usize>()
+        .unwrap_or_else(|_| panic!("a number: {s}"))
+        * mul
 }

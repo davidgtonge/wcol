@@ -362,7 +362,9 @@ impl Cache {
         let way = match self.policy {
             Policy::Fifo => {
                 let hand = usize::from(self.hands[set]);
-                let way = (0..ways).map(|i| (hand + i) & (ways - 1)).find(|&w| free(self, w));
+                let way = (0..ways)
+                    .map(|i| (hand + i) & (ways - 1))
+                    .find(|&w| free(self, w));
                 if let Some(w) = way {
                     self.hands[set] = ((w + 1) & (ways - 1)) as u8;
                 }
@@ -371,7 +373,9 @@ impl Cache {
             Policy::Rotate => {
                 self.rotate = self.rotate.wrapping_add(1);
                 let hand = self.rotate;
-                (0..ways).map(|i| (hand + i) & (ways - 1)).find(|&w| free(self, w))
+                (0..ways)
+                    .map(|i| (hand + i) & (ways - 1))
+                    .find(|&w| free(self, w))
             }
             Policy::Clock => {
                 let mut hand = usize::from(self.hands[set]);

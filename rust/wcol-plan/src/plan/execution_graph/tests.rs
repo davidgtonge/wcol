@@ -463,6 +463,7 @@ fn scans_keep_only_the_smallest_groups_under_a_limit_by_key() {
         "SELECT a, COUNT(DISTINCT b) FROM flat GROUP BY a LIMIT 3",
         "SELECT a, COUNT(*) AS c FROM flat GROUP BY a ORDER BY c LIMIT 3",
         "SELECT a, COUNT(*) FROM flat GROUP BY a",
+        "SELECT a, COUNT(*) FROM flat GROUP BY a LIMIT 1025",
     ] {
         assert!(every(sql), "{sql}");
     }

@@ -227,6 +227,17 @@ fn table_int_range(table: &TableMeta, column: u32) -> Option<(i64, i64)> {
     })
 }
 
+/// The most groups a scan keeps only the smallest of, by key: it keeps their least first key
+/// parts in order, inserting each lower one (ClickHouse's GROUP BY top-k stops at 1000 too).
+pub(crate) const SMALLEST_GROUPS: u64 = 1024;
+
+/// The groups a LIMIT wants, `skip + fetch`, when few enough for the scans to keep only the
+/// smallest by key ([`SMALLEST_GROUPS`]).
+pub(crate) fn smallest_groups(limit: Limit) -> Option<u64> {
+    let n = limit.skip.saturating_add(limit.fetch?);
+    (n <= SMALLEST_GROUPS).then_some(n)
+}
+
 /// The order a grouped LIMIT with no ORDER BY gives its groups. Any groups are a right answer,
 /// and the smallest by key can be found without the rest: when the first group key is an
 /// integer column, each scan keeps only the rows of groups that can be among the smallest
@@ -237,7 +248,7 @@ fn smallest_groups_first(
     limit: Option<Limit>,
     metadata: &ParquetMetadataCatalog,
 ) -> Vec<SortKey> {
-    let fetched = limit.is_some_and(|limit| limit.fetch.is_some());
+    let fetched = limit.and_then(smallest_groups).is_some();
     let distinct = aggregate
         .aggregates
         .iter()

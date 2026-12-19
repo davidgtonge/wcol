@@ -36,7 +36,8 @@
 //! spill block and the list of partitions are allocated at the first spill, and the read buffer
 //! at the first rebuild.
 //! `bytes_for` counts the old buffer a growing part holds beside its new one.
-#![forbid(unsafe_code)]
+// Denied, not forbidden, for one exception: the prefetch hint `table::prefetch`.
+#![deny(unsafe_code)]
 
 pub mod agg;
 pub mod arena;

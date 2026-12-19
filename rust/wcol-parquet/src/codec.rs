@@ -349,32 +349,47 @@ fn elements(
     out: &mut [u8],
 ) -> Result<(usize, Snappy), Malformed> {
     let (mut rest, mut pos) = (input, *written);
+    // With `SLOP` bytes of input after the tag and of page after `pos`, any element but a long
+    // literal moves in whole pieces with no other check (see `SLOP`).
+    while rest.len() > SLOP && out.len() - pos >= SLOP {
+        let tag = rest[0];
+        let form = usize::from(TAGS[usize::from(tag)]);
+        let n = form >> 11;
+        let value = u32::from_le_bytes([rest[1], rest[2], rest[3], rest[4]]) & mask(n);
+        let len = form & 0xff;
+        if tag & 3 != 0 {
+            let offset = form & 0x700 | value as usize;
+            if offset.wrapping_sub(1) >= pos {
+                return Err(Malformed::Snappy);
+            }
+            copy_back(out, pos, offset, len);
+            (pos, rest) = (pos + len, &rest[1 + n..]);
+        } else if len != 0 {
+            out[pos..pos + 32].copy_from_slice(&rest[1..33]);
+            if len > 32 {
+                out[pos + 32..pos + 64].copy_from_slice(&rest[33..65]);
+            }
+            (pos, rest) = (pos + len, &rest[1 + len..]);
+        } else {
+            // A literal whose length follows its tag, moved exactly, if the piece holds it all.
+            let Element::Literal(len) = element(tag, value, pos, out)? else {
+                unreachable!("a literal's tag")
+            };
+            let Some(bytes) = rest.get(1 + n..1 + n + len) else {
+                break;
+            };
+            out[pos..pos + len].copy_from_slice(bytes);
+            (pos, rest) = (pos + len, &rest[1 + n + len..]);
+        }
+    }
+    // Nearer either end, exactly. A tag and the four bytes after it, read at once, whatever
+    // the element needs of them; the last few bytes of a piece are left to the stages.
     let mut next = Snappy::Tag;
-    // A tag and the four bytes after it, read at once, whatever the element needs of them;
-    // the last few bytes of a piece are left to the stages.
     while let &[tag, b1, b2, b3, b4, ..] = rest {
         let n = extra(tag);
         let value = u32::from_le_bytes([b1, b2, b3, b4]) & mask(n);
         rest = &rest[1 + n..];
         match element(tag, value, pos, out)? {
-            // A short literal with room for its whole pieces in input and page: copied a piece
-            // at a time, past its end (see `PIECE`); one piece, the commonest, with no loop.
-            Element::Literal(len)
-                if len <= PIECE && PIECE <= rest.len() && pos + PIECE <= out.len() =>
-            {
-                out[pos..pos + PIECE].copy_from_slice(&rest[..PIECE]);
-                (pos, rest) = (pos + len, &rest[len..]);
-            }
-            Element::Literal(len)
-                if len <= 4 * PIECE
-                    && len.next_multiple_of(PIECE) <= rest.len()
-                    && pos + len.next_multiple_of(PIECE) <= out.len() =>
-            {
-                for k in (0..len).step_by(PIECE) {
-                    out[pos + k..pos + k + PIECE].copy_from_slice(&rest[k..k + PIECE]);
-                }
-                (pos, rest) = (pos + len, &rest[len..]);
-            }
             Element::Literal(len) => {
                 let n = len.min(rest.len());
                 out[pos..pos + n].copy_from_slice(&rest[..n]);
@@ -452,26 +467,34 @@ fn element(tag: u8, value: u32, written: usize, out: &mut [u8]) -> Result<Elemen
     if offset == 0 || offset > written || len > room {
         return Err(Malformed::Snappy);
     }
-    copy_back(out, written, offset, len);
+    copy_back_exact(out, written, offset, len);
     Ok(Element::Copied(len))
 }
 
-/// Bytes a short literal or copy moves at once: a fixed-size copy the compiler inlines, where a
-/// copy of the element's own length is a call to `memmove`. A piece may write past the
-/// element's end, into bytes of the page no element has written yet: the elements after it
-/// write them, and nothing reads a page before it is whole.
+/// Bytes of input after an element's tag, and of the page after where it starts, that let
+/// [`elements`] move it in whole pieces, past its end: a literal of up to 64 bytes in pieces of
+/// 32, and a copy of up to 64 in pieces of 32, 16 or 8, or its pattern doubled, each writing
+/// fewer than 16 bytes past what the copy moves. The bytes past an element's end are bytes of the
+/// page no element has written yet: the elements after it write them, and nothing reads a page
+/// before it is whole.
+const SLOP: usize = 80;
+
+/// Pieces of an overlapping copy: of 16 or 8 bytes from at least that far back.
 const PIECE: usize = 16;
 
-/// Copy `len` bytes from `offset` back in `out` to `pos`, repeating the last `offset` bytes
-/// when the copy overlaps what it writes. With room in the page for the fewer than `PIECE`
-/// bytes any way writes past its end, it moves in pieces (see `PIECE`): of 16 or 8 bytes from
-/// at least that far back, and from nearer, its pattern doubled first. Nearer the page's end,
-/// exactly.
+/// Copy `len` bytes, at most 64, from `offset` back in `out` to `pos`, with [`SLOP`] bytes of
+/// the page from `pos`, repeating the last `offset` bytes when the copy overlaps what it
+/// writes. Without overlap, 32 bytes at once, or 64: bytes read past where the copy reads are
+/// written only past where it writes. With overlap, in pieces of 16 or 8 from at least that far
+/// back, or from nearer, its pattern doubled first.
 #[inline(always)]
 fn copy_back(out: &mut [u8], pos: usize, offset: usize, len: usize) {
     let from = pos - offset;
-    if pos + len + (PIECE - 1) > out.len() {
-        copy_back_exact(out, pos, offset, len);
+    if offset >= len {
+        out.copy_within(from..from + 32, pos);
+        if len > 32 {
+            out.copy_within(from + 32..from + 64, pos + 32);
+        }
     } else if offset >= PIECE {
         forward::<PIECE>(out, pos, from, len);
     } else if offset >= PIECE / 2 {

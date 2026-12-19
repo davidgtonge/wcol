@@ -232,14 +232,23 @@ impl<'a> Parser<'a> {
     }
 
     pub(super) fn expect_ident_word(&mut self, word: &str) -> PResult<()> {
-        if self.cur.kind == TokKind::Ident && self.cur.lex.eq_ignore_ascii_case(word) {
-            self.bump()
+        if self.eat_ident_word(word)? {
+            Ok(())
         } else {
             Err(ParseError {
                 msg: "unexpected token",
                 at: self.cur.start,
             })
         }
+    }
+
+    /// Whether the token is `word`, an identifier in any case, which is then consumed.
+    fn eat_ident_word(&mut self, word: &str) -> PResult<bool> {
+        let found = self.cur.kind == TokKind::Ident && self.cur.lex.eq_ignore_ascii_case(word);
+        if found {
+            self.bump()?;
+        }
+        Ok(found)
     }
 
     pub(super) fn parse_u32_value(&mut self) -> PResult<u32> {
@@ -409,9 +418,35 @@ impl<'a> Parser<'a> {
                 negated: neg,
             });
         }
+        // ILIKE, GLOB, SIMILAR TO and `~` (`!~` its NOT), as the functions DuckDB names them.
+        let function = if self.eat_ident_word("ilike")? {
+            Some("~~*")
+        } else if self.eat_ident_word("glob")? {
+            Some("~~~")
+        } else if self.eat_ident_word("similar")? {
+            self.expect_ident_word("to")?;
+            Some("regexp_full_match")
+        } else if !neg && matches!(self.cur.kind, TokKind::Tilde | TokKind::NotTilde) {
+            neg = self.cur.kind == TokKind::NotTilde;
+            self.bump()?;
+            Some("regexp_full_match")
+        } else {
+            None
+        };
+        if let Some(name) = function {
+            let args = vec![left, self.parse_expr_bp(0)?];
+            let call = Expr::Call {
+                name: Ident(name),
+                args,
+            };
+            return Ok(match neg {
+                true => Expr::Not(Box::new(call)),
+                false => call,
+            });
+        }
         if neg {
             return Err(ParseError {
-                msg: "expected LIKE, IN or BETWEEN after NOT",
+                msg: "expected LIKE, ILIKE, GLOB, SIMILAR TO, IN or BETWEEN after NOT",
                 at: self.cur.start,
             });
         }
@@ -424,6 +459,8 @@ impl<'a> Parser<'a> {
             TokKind::Le => CmpOp::LtEq,
             TokKind::Gt => CmpOp::Gt,
             TokKind::Ge => CmpOp::GtEq,
+            // A call no operator follows is a predicate of its own: `regexp_matches(URL, 'x')`.
+            _ if matches!(left, Expr::Call { .. }) => return Ok(left),
             _ => {
                 return Err(ParseError {
                     msg: "expected comparison operator",
@@ -453,6 +490,9 @@ impl<'a> Parser<'a> {
             self.parse_or_predicate()
                 .and_then(|predicate| self.expect(TokKind::RParen).map(|_| predicate))
                 .ok()
+                // A call alone may be an operand, as in `(length(URL)) > 2`: it is read as an
+                // expression, a predicate where no operator follows it.
+                .filter(|predicate| !matches!(predicate, Expr::Call { .. }))
         };
         self.depth = depth;
         if nested.is_none() {

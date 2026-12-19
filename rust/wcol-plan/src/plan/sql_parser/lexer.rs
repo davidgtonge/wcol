@@ -23,6 +23,9 @@ pub(super) enum TokKind {
     Le,
     Gt,
     Ge,
+    /// `~`, and `!~` its negation: DuckDB's regular expression matching the whole text.
+    Tilde,
+    NotTilde,
 
     // literals / id
     Ident,
@@ -162,6 +165,11 @@ impl<'a> Lexer<'a> {
                 self.i += 1;
                 TokKind::Ne
             }
+            b'!' if self.peek_byte() == Some(b'~') => {
+                self.i += 1;
+                TokKind::NotTilde
+            }
+            b'~' => TokKind::Tilde,
             b'<' => {
                 if self.peek_byte() == Some(b'=') {
                     self.i += 1;

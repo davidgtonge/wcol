@@ -4,7 +4,7 @@ use super::lower::lower;
 use super::{AggFn, BinOp, Expr, Ident, Query};
 use crate::plan::logical::{Aggregate, Body, Limit, WcolLogicalPlan};
 use wcol_aggregate::CountBound;
-use wcol_exec::kernels::compute::Replace;
+use wcol_exec::kernels::compute::{parses, Regex, Replace};
 use wcol_exec::program::compute::{ColumnExpr, Computed};
 use wcol_exec::program::types::{AggExpr, AggKind, SortKey, SortTarget};
 use wcol_predicate::float_key::float_text_literal;
@@ -55,6 +55,9 @@ pub enum PlanError {
     UnknownTable,
     #[error("more than one column has this name in some case")]
     AmbiguousColumn,
+    /// SQL DuckDB refuses too, such as a regular expression that does not parse.
+    #[error("invalid sql: {0}")]
+    Invalid(&'static str),
 }
 
 /// Plan `query` against `columns`: what it asks of its table, and its result columns, named by
@@ -940,19 +943,11 @@ fn collect_filters_impl<'a>(
             pattern,
             negated,
         } => {
-            let (Some(name), Expr::Str(pattern)) = (expr_to_col_name(left), pattern.as_ref())
-            else {
-                return Err(PlanError::Unsupported(
-                    "LIKE needs a column and a string pattern",
-                ));
+            let Expr::Str(pattern) = pattern.as_ref() else {
+                return Err(PlanError::Unsupported("LIKE needs a string pattern"));
             };
-            let column = find_column(name, columns)?;
-            // DuckDB has no LIKE of a number, and no kernel runs one.
-            if column_kind(column, columns) != Some(ColumnKind::Text) {
-                return Err(PlanError::TextForNumber);
-            }
             out.push(Predicate::Like {
-                column,
+                column: text_column(left, columns)?,
                 pattern: pattern.to_string(),
                 negated: *negated,
             });
@@ -966,11 +961,156 @@ fn collect_filters_impl<'a>(
             });
         }
         Expr::Or(..) => out.push(disjunction(pred, columns)?),
+        Expr::Call { .. } => out.push(matching(pred, false, columns)?),
+        // NOT of a pattern's match, NULL on NULL as the match is.
+        Expr::Not(call) => out.push(matching(call, true, columns)?),
         // Anything else (functions, arithmetic, bare columns) is not a predicate we can run;
         // dropping it would silently widen the result.
         _ => return Err(PlanError::Unsupported("predicate")),
     }
     Ok(())
+}
+
+/// The text column `expr` names, which a pattern tests: DuckDB tests no number, and no kernel
+/// runs one.
+fn text_column(expr: &Expr<'_>, columns: &[Column<'_>]) -> Result<u32, PlanError> {
+    let name =
+        expr_to_col_name(expr).ok_or(PlanError::Unsupported("a pattern of an expression"))?;
+    let column = find_column(name, columns)?;
+    match column_kind(column, columns) {
+        Some(ColumnKind::Text) => Ok(column),
+        _ => Err(PlanError::TextForNumber),
+    }
+}
+
+/// A text column matching a string pattern, by DuckDB's function of it: `regexp_matches` finds a
+/// regular expression in the text, and `regexp_full_match` (`~`, SIMILAR TO) matches all of it,
+/// each with DuckDB's options; `~~*` is ILIKE and `~~~` GLOB. NULL on NULL, so `negated` keeps no
+/// NULL either. A pattern LIKE's kernels run is planned as LIKE, which the scan fuses. Any other
+/// is a regular expression, parsed as written, since a full match's wrapping could close what
+/// it leaves open, and compiled as wrapped, so that one the executor cannot run fails planning.
+fn matching(
+    call: &Expr<'_>,
+    negated: bool,
+    columns: &[Column<'_>],
+) -> Result<Predicate, PlanError> {
+    let Expr::Call { name, args } = call else {
+        return Err(PlanError::Unsupported("predicate"));
+    };
+    let (text, pattern, options) = match &args[..] {
+        [text, Expr::Str(pattern)] => (text, pattern.as_ref(), ""),
+        [text, Expr::Str(pattern), Expr::Str(options)] => {
+            (text, pattern.as_ref(), options.as_ref())
+        }
+        _ => return Err(PlanError::Unsupported("a function that is not a predicate")),
+    };
+    let name = name.0.to_ascii_lowercase();
+    let full = name != "regexp_matches";
+    let (pattern, flags) = match (name.as_str(), options) {
+        ("regexp_matches" | "regexp_full_match", _) => regex_options(pattern, options)?,
+        ("~~*", "") => (like_regex(pattern), "(?is)"),
+        // GLOB's `*` is LIKE's `%`; its `?`, `[` and `\` match bytes and sets LIKE has not.
+        ("~~~", "") if !pattern.contains(['?', '[', '\\', '%', '_']) => {
+            return Ok(Predicate::Like {
+                column: text_column(text, columns)?,
+                pattern: pattern.replace('*', "%"),
+                negated,
+            });
+        }
+        ("~~~", "") => {
+            return Err(PlanError::Unsupported(
+                "GLOB with ?, [ or \\, or LIKE's % or _",
+            ))
+        }
+        _ => return Err(PlanError::Unsupported("a function that is not a predicate")),
+    };
+    let column = text_column(text, columns)?;
+    if !parses(&pattern) {
+        return Err(PlanError::Invalid(
+            "a regular expression that does not parse",
+        ));
+    }
+    if !flags.contains('i') {
+        if let Some(pattern) = like_of(&pattern, full) {
+            return Ok(Predicate::Like {
+                column,
+                pattern,
+                negated,
+            });
+        }
+    }
+    let pattern = match full {
+        true => format!("{flags}^(?:{pattern})$"),
+        false => format!("{flags}{pattern}"),
+    };
+    Regex::new(&pattern).map_err(|_| {
+        PlanError::Unsupported("a regular expression the scan cannot run as RE2 does")
+    })?;
+    Ok(Predicate::Regex {
+        column,
+        pattern,
+        negated,
+    })
+}
+
+/// `pattern` with DuckDB's regex `options`, and the flags they set: `i` ignores case and `c`
+/// does not; `s` lets `.` match a line break and `m`, `n` and `p` do not, the last of each
+/// winning; `l` reads the pattern as text, each character itself. `g` is REGEXP_REPLACE's alone.
+fn regex_options(pattern: &str, options: &str) -> Result<(String, &'static str), PlanError> {
+    let (mut fold, mut dot_newline, mut literal) = (false, false, false);
+    for option in options.chars() {
+        match option {
+            'i' | 'c' => fold = option == 'i',
+            's' | 'm' | 'n' | 'p' => dot_newline = option == 's',
+            'l' => literal = true,
+            ' ' | '\t' | '\n' => {}
+            _ => return Err(PlanError::Invalid("a regex option DuckDB does not know")),
+        }
+    }
+    let flags = match (fold, dot_newline) {
+        (false, false) => "",
+        (true, false) => "(?i)",
+        (false, true) => "(?s)",
+        (true, true) => "(?is)",
+    };
+    let pattern = match literal {
+        true => escaped(pattern),
+        false => pattern.to_string(),
+    };
+    Ok((pattern, flags))
+}
+
+/// `text` as a regular expression matching itself: each character one gives a meaning escaped.
+fn escaped(text: &str) -> String {
+    let mut out = String::with_capacity(2 * text.len());
+    for c in text.chars() {
+        if "\\.+*?()|[]{}^$#&-~".contains(c) {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// LIKE's `pattern` as a regular expression of the whole text: `%` any run of characters, `_` one.
+fn like_regex(pattern: &str) -> String {
+    let part = |part: &str| part.split('_').map(escaped).collect::<Vec<_>>().join(".");
+    pattern.split('%').map(part).collect::<Vec<_>>().join(".*")
+}
+
+/// The LIKE pattern a regular expression is when it is plain text but for a leading `^` and a
+/// trailing `$`, which LIKE's kernels run without a regex: `^http://` is `http://%`, and of all
+/// the text (`full`) `http://`. None for any other, or for text with LIKE's own `%` or `_`.
+fn like_of(pattern: &str, full: bool) -> Option<String> {
+    let (start, rest) = pattern
+        .strip_prefix('^')
+        .map_or((full, pattern), |rest| (true, rest));
+    let (end, text) = rest
+        .strip_suffix('$')
+        .map_or((full, rest), |text| (true, text));
+    let plain = !text.contains(|c| "\\.+*?()|[]{}^$%_".contains(c));
+    let any = |anchored| if anchored { "" } else { "%" };
+    plain.then(|| format!("{}{text}{}", any(start), any(end)))
 }
 
 /// An OR chain as one predicate, each of its terms a branch. The parser builds the chain
@@ -1618,6 +1758,80 @@ mod tests {
     fn literal_on_the_left_mirrors_the_comparison() {
         let plan = plan("SELECT COUNT(*) FROM hits WHERE 5 < CounterID").unwrap();
         assert_eq!(plan.filter, vec![compare(0, CmpOp::Gt, Literal::Int(5))]);
+    }
+
+    /// A pattern's functions and operators plan as DuckDB reads them: as LIKE where the
+    /// pattern is plain text, else as a regex of the text, or of all of it, with the options'
+    /// flags. A pattern that does not parse, or an option DuckDB does not know, is the request's
+    /// mistake; one the engine has no class for, or a GLOB LIKE cannot run, is refused.
+    #[test]
+    fn patterns_plan_as_like_where_they_can_else_as_a_regex() {
+        let filter = |sql: &str| plan(&format!("SELECT COUNT(*) FROM hits WHERE {sql}"));
+        let like = |pattern: &str, negated| Predicate::Like {
+            column: 2,
+            pattern: pattern.into(),
+            negated,
+        };
+        let regex = |pattern: &str, negated| Predicate::Regex {
+            column: 2,
+            pattern: pattern.into(),
+            negated,
+        };
+        for (sql, want) in [
+            ("regexp_matches(URL, 'google')", like("%google%", false)),
+            (
+                "NOT regexp_matches(URL, '^http://')",
+                like("http://%", true),
+            ),
+            ("URL ~ 'abc'", like("abc", false)),
+            ("URL !~ '^abc$'", like("abc", true)),
+            ("URL GLOB '*google*'", like("%google%", false)),
+            ("regexp_matches(URL, 'a.c', 'l')", regex(r"a\.c", false)),
+            ("regexp_matches(URL, 'a.c', ' i ')", regex("(?i)a.c", false)),
+            ("regexp_matches(URL, 'a', 'ic')", like("%a%", false)),
+            (
+                "regexp_full_match(URL, 'a.c', 'ism')",
+                regex("(?i)^(?:a.c)$", false),
+            ),
+            ("URL SIMILAR TO 'a|b'", regex("^(?:a|b)$", false)),
+            ("URL NOT SIMILAR TO 'a|b'", regex("^(?:a|b)$", true)),
+            (
+                "URL ILIKE '%goo_le.%'",
+                regex(r"(?is)^(?:.*goo.le\..*)$", false),
+            ),
+            ("URL NOT ILIKE 'a%'", regex("(?is)^(?:a.*)$", true)),
+            ("NOT URL !~ 'a.'", regex("^(?:a.)$", false)),
+        ] {
+            assert_eq!(filter(sql).map(|plan| plan.filter), Ok(vec![want]), "{sql}");
+        }
+        for sql in [
+            "regexp_matches(URL, 'google(')",
+            "URL ~ 'a)|(b'",
+            "regexp_matches(URL, 'a', 'g')",
+            "regexp_full_match(URL, 'a', 'x')",
+        ] {
+            assert!(matches!(filter(sql), Err(PlanError::Invalid(_))), "{sql}");
+        }
+        for sql in [
+            r"regexp_matches(URL, '\d+')",
+            r"regexp_matches(URL, '\pL')",
+            "URL GLOB 'a?b'",
+            "regexp_matches(URL, 'a', URL)",
+            "strpos(URL, 'a')",
+            "NOT length(URL)",
+        ] {
+            assert!(
+                matches!(filter(sql), Err(PlanError::Unsupported(_))),
+                "{sql}"
+            );
+        }
+        for sql in [
+            "regexp_matches(CounterID, '1')",
+            "Income ~ '1'",
+            "Income ILIKE '1'",
+        ] {
+            assert_eq!(filter(sql).err(), Some(PlanError::TextForNumber), "{sql}");
+        }
     }
 
     #[test]

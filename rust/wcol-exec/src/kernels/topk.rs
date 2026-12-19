@@ -11,7 +11,8 @@ use std::collections::BinaryHeap;
 
 use wcol_data::mask::is_set;
 use wcol_data::{
-    utf8_span, Entry, EntryKind, OwnedWcolBatch, SelectionMask, WcolBatch, WcolColumn,
+    emptied_views, utf8_span, Entry, EntryKind, OwnedWcolBatch, SelectionMask, WcolBatch,
+    WcolColumn,
 };
 use wcol_predicate::float_key::float_key;
 use wcol_predicate::{CmpOp, Literal, Predicate};
@@ -33,6 +34,8 @@ pub struct TopKOp {
     seq: u64,
     /// Bytes the kept rows and their keys hold on the heap ([`slot_bytes`]).
     held: usize,
+    /// Room for a batch's key columns, found again for each batch it is offered.
+    key_columns: Vec<WcolColumn<'static>>,
 }
 
 /// How far offering a batch got.
@@ -55,6 +58,7 @@ impl TopKOp {
             heap: BinaryHeap::new(),
             seq: 0,
             held: 0,
+            key_columns: Vec::new(),
         }
     }
 
@@ -93,19 +97,32 @@ impl TopKOp {
         if self.n == 0 {
             return Ok(Offered::All);
         }
-        let key_columns = self
-            .keys
-            .iter()
-            .map(|key| {
-                view.columns
-                    .iter()
-                    .find(|col| col.column() == key.column)
-                    .ok_or_else(|| format!("topk column {} was not decoded", key.column))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+        let mut key_columns = emptied_views(std::mem::take(&mut self.key_columns));
+        let offered = self.offer_rows(view, &mut key_columns, selected, room, from);
+        self.key_columns = emptied_views(key_columns);
+        offered
+    }
+
+    /// [`Self::push_batch`] with `key_columns`, its room for the batch's key columns.
+    fn offer_rows<'a>(
+        &mut self,
+        view: &WcolBatch<'a>,
+        key_columns: &mut Vec<WcolColumn<'a>>,
+        selected: Option<&[u32]>,
+        room: usize,
+        from: usize,
+    ) -> Result<Offered, String> {
+        for key in &self.keys {
+            let column = view
+                .columns
+                .iter()
+                .find(|col| col.column() == key.column)
+                .ok_or_else(|| format!("topk column {} was not decoded", key.column))?;
+            key_columns.push(*column);
+        }
         for row in from..view.row_count {
             if selected.is_none_or(|words| is_set(words, row)) {
-                if let Some(bytes) = self.offer(view, &key_columns, row, room)? {
+                if let Some(bytes) = self.offer(view, key_columns, row, room)? {
                     return Ok(Offered::Needs { bytes, row });
                 }
             }
@@ -114,11 +131,13 @@ impl TopKOp {
     }
 
     /// What a top-k of `n` rows on `keys` keys holds besides its kept rows: its vectors of
-    /// rows and of heap items, each at most twice `n` as it grows, and each row's key.
+    /// rows and of heap items, each at most twice `n` as it grows, each row's key, and its
+    /// room for a batch's key columns.
     pub fn bytes_for(n: usize, keys: usize) -> Option<usize> {
         let piece = keys.checked_mul(size_of::<Piece>())?;
         let row = size_of::<OwnedWcolBatch>() + size_of::<HeapItem>() + piece;
-        n.checked_mul(2)?.checked_mul(row)
+        let key_columns = keys.checked_mul(size_of::<WcolColumn<'static>>())?;
+        n.checked_mul(2)?.checked_mul(row)?.checked_add(key_columns)
     }
 
     /// Keep `row` if it is among the best `n` so far and what it needs fits `room`; the
@@ -127,7 +146,7 @@ impl TopKOp {
     fn offer(
         &mut self,
         view: &WcolBatch<'_>,
-        key_columns: &[&WcolColumn<'_>],
+        key_columns: &[WcolColumn<'_>],
         row: usize,
         room: usize,
     ) -> Result<Option<usize>, String> {
@@ -232,7 +251,7 @@ fn slot_bytes(row: &OwnedWcolBatch, parts: &[Piece]) -> usize {
 }
 
 /// The string bytes of `row`'s key cells, which a kept row copies besides its columns.
-fn key_bytes(key_columns: &[&WcolColumn<'_>], row: usize) -> Result<usize, String> {
+fn key_bytes(key_columns: &[WcolColumn<'_>], row: usize) -> Result<usize, String> {
     key_columns.iter().try_fold(0, |sum, col| {
         Ok(sum
             + match cell_part(col, row)? {
@@ -353,11 +372,7 @@ impl Ord for HeapItem {
 }
 
 /// `row` of `key_columns` against a kept row's key, ignoring arrival.
-fn cmp_row(
-    key_columns: &[&WcolColumn<'_>],
-    row: usize,
-    kept: &[Piece],
-) -> Result<Ordering, String> {
+fn cmp_row(key_columns: &[WcolColumn<'_>], row: usize, kept: &[Piece]) -> Result<Ordering, String> {
     for (col, piece) in key_columns.iter().zip(kept) {
         let ord = cmp_part(cell_part(col, row)?, piece.cell.part(), &piece.key);
         if ord != Ordering::Equal {

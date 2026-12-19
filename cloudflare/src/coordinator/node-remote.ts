@@ -15,6 +15,7 @@ import {
   type ScanDestination,
   type TaskOutput,
 } from "../../../src/runtime/coordinator/run-graph.ts";
+import { receiptError, type WcolError } from "../../../src/runtime/error-class.ts";
 import { concatBytes } from "../../../src/runtime/host/bytes.ts";
 import type { ExportObject } from "../../../src/runtime/host/hive-upload-sink.ts";
 import { attemptObjectKeyJobs } from "../../../src/runtime/host/parquet-attempt-key.ts";
@@ -35,7 +36,7 @@ type NodeRemoteContext = {
   graph: GraphPlan;
   attempt: number;
   failTaskId: number | undefined;
-  stalled: Promise<string> | undefined;
+  stalled: Promise<WcolError> | undefined;
   report: AttemptReport;
 };
 
@@ -83,13 +84,13 @@ type FirstRpcFailure = {
   message: string;
 };
 
-/** Read a node's response body to its end; a stall cancels the read and fails it with the reason. */
-export async function readBytes(stream: ReadableStream<Uint8Array>, stalled?: Promise<string>): Promise<Uint8Array> {
+/** Read a node's response body to its end; a stall cancels the read and fails it with the stall. */
+export async function readBytes(stream: ReadableStream<Uint8Array>, stalled?: Promise<WcolError>): Promise<Uint8Array> {
   const parts: Uint8Array[] = [];
   const reader = stream.getReader();
-  const cancelOnStall = stalled?.then((reason) => {
-    void reader.cancel(reason).catch(() => undefined);
-    return reason;
+  const cancelOnStall = stalled?.then((stall) => {
+    void reader.cancel(stall).catch(() => undefined);
+    return stall;
   });
   try {
     for (;;) {
@@ -97,10 +98,10 @@ export async function readBytes(stream: ReadableStream<Uint8Array>, stalled?: Pr
       const read = cancelOnStall
         ? await Promise.race([
             pending.then((result) => ({ kind: "read" as const, result })),
-            cancelOnStall.then((reason) => ({ kind: "stall" as const, reason })),
+            cancelOnStall.then((stall) => ({ kind: "stall" as const, stall })),
           ])
         : { kind: "read" as const, result: await pending };
-      if (read.kind === "stall") throw new Error(read.reason);
+      if (read.kind === "stall") throw read.stall;
       if (read.result.done) break;
       if (read.result.value) parts.push(read.result.value);
     }
@@ -138,8 +139,9 @@ function firstRpcRecorder(ctx: GraphJobContext, jobId: string, attempt: number):
 
 /** A node's upload receipt: the objects it wrote, or its error. */
 function parseReceipt(bytes: Uint8Array): ExportObject[] {
-  const receipt = JSON.parse(new TextDecoder().decode(bytes)) as { objects?: ExportObject[]; error?: string };
-  if (receipt.error) throw new Error(receipt.error);
+  const receipt = JSON.parse(new TextDecoder().decode(bytes)) as { objects?: ExportObject[]; error?: string; errorClass?: unknown };
+  const failed = receiptError(receipt);
+  if (failed) throw failed;
   if (!receipt.objects) throw new Error("parquet upload produced no receipt");
   return receipt.objects;
 }
@@ -320,6 +322,7 @@ export function createNodeRemote(context: NodeRemoteContext): GraphRemote {
           bytes?: number;
           invokedSlots?: number[];
           error?: string;
+          errorClass?: unknown;
           sourceReads?: number;
           sourceReadBytes?: number;
           partitionBytes?: Record<string, number>;
@@ -327,7 +330,8 @@ export function createNodeRemote(context: NodeRemoteContext): GraphRemote {
           /** Each edge's send, and how long its reducer took to accept all of it. */
           admits?: { partition: number; waitMs: number; sentAt: number }[];
         };
-        if (receipt.error) throw new Error(receipt.error);
+        const failed = receiptError(receipt);
+        if (failed) throw failed;
         report.facts.set(task.taskId, {
           kind: "scan",
           reportedAt: Date.now(),

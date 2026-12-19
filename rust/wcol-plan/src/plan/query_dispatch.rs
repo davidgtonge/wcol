@@ -20,6 +20,7 @@ use crate::plan::result::{
 use crate::plan::scans::{best_units_first, node_scans, scan_output, top_k_ranges};
 use crate::plan::sql_parser::{break_ties_at_limit, parse_sql_v0, plan_query, Column, OutputItem};
 use wcol_data::catalog::{CatalogColumn, ColumnKind, Logical};
+use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_data::OwnedWcolBatch;
 use wcol_exec::program::compute::{ColumnExpr, Computed};
 use wcol_exec::program::types::NodeId;
@@ -86,7 +87,7 @@ pub(crate) struct Table<'a> {
 
 impl<'a> Table<'a> {
     /// Table `name`, backed by `objects`, which share one schema.
-    pub fn new(name: &str, objects: &'a [(&'a str, &'a Plan)]) -> Result<Self, String> {
+    pub fn new(name: &str, objects: &'a [(&'a str, &'a Plan)]) -> WcolResult<Self> {
         same_schema(objects)?;
         Ok(Self {
             objects,
@@ -147,7 +148,7 @@ pub fn plan_query_graph(
     node_count: u32,
     batch_rows: u32,
     config: &PhysicalPlannerConfig,
-) -> Result<(ExecutionPlan, WcolPhysicalPlan), String> {
+) -> WcolResult<(ExecutionPlan, WcolPhysicalPlan)> {
     plan_query_job(sql, &[(object_id, footer)], node_count, batch_rows, config)
         .map(|(exec, plan, _)| (exec, plan))
 }
@@ -166,12 +167,15 @@ pub fn plan_query_job(
     node_count: u32,
     batch_rows: u32,
     config: &PhysicalPlannerConfig,
-) -> Result<(ExecutionPlan, WcolPhysicalPlan, Vec<ResultColumn>), String> {
+) -> WcolResult<(ExecutionPlan, WcolPhysicalPlan, Vec<ResultColumn>)> {
     if node_count == 0 {
-        return Err("query needs at least one node slot".to_string());
+        return Err("query needs at least one node slot".into());
     }
-    let (logical, output) = plan_sql(sql, objects).map_err(|err| format!("sql: {err}"))?;
-    let logical = break_ties_at_limit(logical, &output).map_err(|err| format!("sql: {err}"))?;
+    let footer = same_schema(objects)?;
+    let (logical, output) = plan_sql(sql, footer).map_err(|err| err.context("sql"))?;
+    check_read(&logical.columns, objects)?;
+    let logical =
+        break_ties_at_limit(logical, &output).map_err(|err| WcolError::from(err).context("sql"))?;
     let table = Table::new(&logical.table, objects)?;
     let (logical, output) = derive_keys(logical, output, &table.metadata);
     let plan = lower(&logical, &table, node_count, config)?;
@@ -186,9 +190,9 @@ pub(crate) fn lower(
     table: &Table<'_>,
     node_count: u32,
     config: &PhysicalPlannerConfig,
-) -> Result<WcolPhysicalPlan, String> {
+) -> WcolResult<WcolPhysicalPlan> {
     let nodes: Vec<NodeId> = (0..node_count).map(NodeId).collect();
-    lower_to_physical(logical, &table.metadata, &nodes, config).map_err(|err| err.to_string())
+    Ok(lower_to_physical(logical, &table.metadata, &nodes, config)?)
 }
 
 /// `logical`, a row query, placed as [`lower`] places it: the footer answers no row query.
@@ -197,24 +201,22 @@ pub(crate) fn lower_rows(
     table: &Table<'_>,
     node_count: u32,
     config: &PhysicalPlannerConfig,
-) -> Result<ScanPlan, String> {
+) -> WcolResult<ScanPlan> {
     match lower(logical, table, node_count, config)? {
         WcolPhysicalPlan::Scans(plan) => Ok(plan),
-        WcolPhysicalPlan::Footer { .. } => Err("a row query has no footer answer".to_string()),
+        WcolPhysicalPlan::Footer { .. } => Err("a row query has no footer answer".into()),
     }
 }
 
-/// `sql` planned against the columns of `objects`, one table's: what it asks of its table, and
-/// its result columns. A query reading a column WCOL does not read as its files mean it is
-/// refused here, before the footer can answer it.
-pub fn plan_sql(
-    sql: &str,
-    objects: &[(&str, &Plan)],
-) -> Result<(WcolLogicalPlan, Vec<OutputItem>), String> {
-    let footer = same_schema(objects)?;
-    let unsupported = |err: String| format!("sql is not supported by the planner: {err}");
-    let query =
-        parse_sql_v0(sql).map_err(|err| unsupported(format!("{} at {}", err.msg, err.at)))?;
+/// `sql` planned against `footer`'s columns: what it asks of its table, and its result columns.
+pub fn plan_sql(sql: &str, footer: &Plan) -> WcolResult<(WcolLogicalPlan, Vec<OutputItem>)> {
+    let unsupported = "sql is not supported by the planner";
+    let query = parse_sql_v0(sql).map_err(|err| {
+        WcolError::new(
+            ErrorClass::Refused,
+            format!("{unsupported}: {} at {}", err.msg, err.at),
+        )
+    })?;
     let columns: Vec<Column<'_>> = footer
         .leaves
         .iter()
@@ -229,23 +231,31 @@ pub fn plan_sql(
             print: print(leaf.logical),
         })
         .collect();
-    let (logical, output) =
-        plan_query(&query, &columns).map_err(|err| unsupported(err.to_string()))?;
-    check_read(&logical.columns, objects).map_err(|refusal| refusal.to_string())?;
-    Ok((logical, output))
+    // Only what the planner does not run is unsupported: a column the table lacks is the request's.
+    plan_query(&query, &columns).map_err(|err| {
+        let error = WcolError::from(err);
+        match error.class() {
+            ErrorClass::Refused => error.context(unsupported),
+            ErrorClass::BadInput | ErrorClass::Retryable | ErrorClass::Bug => error,
+        }
+    })
 }
 
 /// The schema every object shares: the first footer's, once each object's columns match it.
-pub(crate) fn same_schema<'a>(objects: &[(&str, &'a Plan)]) -> Result<&'a Plan, String> {
+pub(crate) fn same_schema<'a>(objects: &[(&str, &'a Plan)]) -> WcolResult<&'a Plan> {
     let [(_, first), rest @ ..] = objects else {
-        return Err("a table needs at least one object".to_string());
+        return Err(WcolError::new(
+            ErrorClass::BadInput,
+            "a table needs at least one object",
+        ));
     };
     if let Some((id, _)) = rest
         .iter()
         .find(|(_, footer)| footer.leaves != first.leaves)
     {
-        return Err(format!(
-            "object {id} has a different schema from the table's first object"
+        return Err(WcolError::new(
+            ErrorClass::BadInput,
+            format!("object {id} has a different schema from the table's first object"),
         ));
     }
     Ok(first)
@@ -285,7 +295,7 @@ pub(crate) fn scans_whole(
     table: &Table<'_>,
     batch_rows: u32,
     config: &PhysicalPlannerConfig,
-) -> Result<bool, String> {
+) -> WcolResult<bool> {
     let plan = lower_rows(logical, table, 1, config)?;
     let reads = scan_reads(config)?;
     // One pass returns rows, and a rows scan copies its dictionaries.
@@ -314,7 +324,7 @@ fn scan_program(
     catalog: &[CatalogColumn],
     batch_rows: u32,
     reads: Reads,
-) -> Result<ScanProgram, String> {
+) -> WcolResult<ScanProgram> {
     let output = scan_output(&plan.shape, &source, computed, COMBINER_BYTES);
     source.scan = size_groups(
         &source.groups,
@@ -325,7 +335,17 @@ fn scan_program(
         output.dictionaries(),
         SCAN_BYTES_LIMIT,
     )
-    .map_err(|err| format!("node {}: {err}", node.0))?;
+    .map_err(|err| {
+        // The planner sized the scan from footers it checked: what is left is what the scanner
+        // cannot scan.
+        let class = match err {
+            Unscannable::Scanner(_) | Unscannable::TooLarge { .. } => ErrorClass::Refused,
+            Unscannable::MissingChunk { .. }
+            | Unscannable::UnknownColumn(_)
+            | Unscannable::Footer(_) => ErrorClass::Bug,
+        };
+        WcolError::new(class, format!("node {}: {err}", node.0))
+    })?;
     let program = ScanProgram {
         batch_rows,
         catalog: catalog.to_vec(),
@@ -334,8 +354,7 @@ fn scan_program(
         filter: plan.filter.clone(),
         output,
     };
-    wcol_exec::tasks::scan::task::check(&program)
-        .map_err(|err| Refusal::ScanTask(err).to_string())?;
+    wcol_exec::tasks::scan::task::check(&program).map_err(Refusal::ScanTask)?;
     Ok(program)
 }
 
@@ -347,7 +366,7 @@ fn plan_graph(
     batch_rows: u32,
     config: &PhysicalPlannerConfig,
     columns: &[ResultColumn],
-) -> Result<ExecutionPlan, String> {
+) -> WcolResult<ExecutionPlan> {
     match plan {
         WcolPhysicalPlan::Footer { values } => {
             Ok(ExecutionPlan::Footer(row_frames(footer_row(values)?)?))
@@ -366,7 +385,7 @@ pub(crate) fn scan_graph(
     batch_rows: u32,
     config: &PhysicalPlannerConfig,
     columns: &[ResultColumn],
-) -> Result<ExecutionPlan, String> {
+) -> WcolResult<ExecutionPlan> {
     let scans = || node_programs(plan, table, batch_rows, config);
     match &plan.shape {
         Shape::Parts { .. } => {
@@ -434,9 +453,9 @@ fn merge_steps(
     merge: &Merge,
     columns: &[ResultColumn],
     catalog: &[CatalogColumn],
-) -> Result<Vec<CoordinatorStep>, String> {
+) -> WcolResult<Vec<CoordinatorStep>> {
     match merge.sink {
-        Sink::Rows => finalize_steps(merge),
+        Sink::Rows => Ok(finalize_steps(merge)?),
         Sink::Parquet { row_group_rows } => export_steps(merge, columns, catalog, row_group_rows),
     }
 }
@@ -447,7 +466,7 @@ pub(crate) fn node_programs(
     table: &Table<'_>,
     batch_rows: u32,
     config: &PhysicalPlannerConfig,
-) -> Result<Vec<NodeProgram>, String> {
+) -> WcolResult<Vec<NodeProgram>> {
     let objects = table.objects;
     let mut catalog = table.catalog.clone();
     let row_id = row_id_column(catalog.len()).filter(|column| plan.columns.contains(column));

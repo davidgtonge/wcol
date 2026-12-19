@@ -4,7 +4,7 @@
 
 use std::collections::TryReserveError;
 
-use crate::error::{WcolError, WcolResult};
+use crate::error::{ErrorClass, WcolError, WcolResult};
 use crate::wcs::{WCS_HEADER_BYTES, WCS_MAGIC, WCS_MAX_PAYLOAD, WCS_VERSION};
 
 /// The longest frame, header included.
@@ -147,9 +147,9 @@ pub(crate) fn feed(
         input = &input[header.whole()..];
     }
     if !input.is_empty() {
-        carry
-            .keep(input)
-            .map_err(|_| WcolError::from("out of memory"))?;
+        carry.keep(input).map_err(|_| {
+            WcolError::new(ErrorClass::Retryable, "out of memory for a cut WCS frame")
+        })?;
     }
     Ok(())
 }

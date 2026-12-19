@@ -573,11 +573,12 @@ fn element<'a>(reader: &mut Reader<'a>) -> Result<Element<'a>, FooterError> {
 }
 
 /// A `ConvertedType` by its code, with a DECIMAL's precision and scale. Its TIME and TIMESTAMP
-/// are adjusted to UTC, as the format says of them.
+/// are local, as DuckDB reads them, though the format calls them adjusted to UTC: the same
+/// values, printed without an offset.
 fn converted(code: i32, precision: Option<i32>, scale: Option<i32>) -> Logical {
     let integer = |bits, signed| Logical::Integer { bits, signed };
-    let time = |unit| Logical::Time { unit, utc: true };
-    let timestamp = |unit| Logical::Timestamp { unit, utc: true };
+    let time = |unit| Logical::Time { unit, utc: false };
+    let timestamp = |unit| Logical::Timestamp { unit, utc: false };
     match code {
         0 => Logical::String,
         1 | 2 => Logical::Other(2),
@@ -1302,7 +1303,7 @@ mod tests {
     #[test]
     fn every_converted_type_is_read() {
         use Logical as L;
-        let utc = true;
+        let utc = false;
         let integer = |bits, signed| L::Integer { bits, signed };
         let expected = [
             (0, L::String),
@@ -1422,7 +1423,7 @@ mod tests {
                     7 => L::Time { unit, utc },
                     _ => L::Timestamp { unit, utc },
                 };
-                // Before it, a converted TIMESTAMP_MICROS, adjusted to UTC.
+                // Before it, a converted TIMESTAMP_MICROS, local.
                 let both = |w: &mut Writer<SliceSink<'_>>| {
                     w.field_i32(6, 10)?;
                     time(w)

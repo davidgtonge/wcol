@@ -213,6 +213,11 @@ fn parse_parquet(
     if prefix.is_empty() {
         return Err("output.prefix is empty".into());
     }
+    // The export is published at `{prefix}/_manifest.json`, and an R2 key holds 1024 bytes.
+    let longest = 1024 - "/_manifest.json".len();
+    if prefix.len() > longest {
+        return Err(format!("output.prefix is longer than {longest} bytes"));
+    }
     let partition_by = match output.get("partitionBy") {
         None => Vec::new(),
         Some(Value::Array(items)) => items
@@ -393,6 +398,19 @@ mod tests {
         assert!(parse_job_request(r#"{"sources":{"a":{"bucket":"b","key":"a"},"c":{"bucket":"b","key":"c"}},"sql":"select 1","output":{"format":"json"}}"#).is_err());
         assert!(parse_job_request(r#"{"sources":{"hits":{"bucket":"in","key":"hits/*"}},"output":{"format":"parquet","bucket":"out","prefix":"hits/"}}"#).is_err());
         assert!(parse_job_request(r#"{"output":{"format":"concat","bucket":"out","key":"merged.parquet"},"inputs":[{"bucket":"out","key":"a.parquet"}]}"#).is_err());
+    }
+
+    #[test]
+    fn an_output_prefix_whose_manifest_key_r2_cannot_hold_is_rejected() {
+        let body = |prefix: &str| {
+            format!(
+                r#"{{"sources":{{"hits":{{"bucket":"in","key":"hits.parquet"}}}},"sql":"select * from hits","output":{{"format":"parquet","bucket":"out","prefix":"{prefix}"}}}}"#
+            )
+        };
+        let longest = "p".repeat(1024 - "/_manifest.json".len());
+        assert!(parse_job_request(&body(&longest)).is_ok());
+        let err = parse_job_request(&body(&format!("{longest}p"))).unwrap_err();
+        assert!(err.contains("output.prefix"), "{err}");
     }
 
     #[test]

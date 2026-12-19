@@ -103,7 +103,7 @@ export type PrepareReducerParams = {
 /**
  * A prepared task's output: its RPC body, or Parquet objects it uploads (through the shard
  * export the plan puts after it, `exportProgram`, when set); the body then carries only the
- * receipt, `{ objects }` or `{ error }`.
+ * receipt, `{ objects }` or `{ error, errorClass }` (`errorReceipt`).
  */
 export type PreparedOutput =
   | { kind: "body" }

@@ -60,12 +60,12 @@ A query reads each column as its Parquet file declares it. WCOL reads flat colum
 | an unsigned INT(32) or INT(64) whose row groups' statistics show every value below 2^31 or 2^63 | INT32, INT64 | a number, as above |
 | none, STRING, ENUM, JSON | BYTE_ARRAY | text |
 | DATE | INT32 | `"2020-01-02"` |
-| TIME (MILLIS in INT32; MICROS or NANOS in INT64) | INT32, INT64 | `"12:30:00.5"`, trailing zeros dropped |
+| TIME (MILLIS in INT32; MICROS or NANOS in INT64) | INT32, INT64 | `"12:30:00.5"`, trailing zeros dropped; isAdjustedToUTC, `"12:30:00.5+00"` |
 | TIMESTAMP (MILLIS, MICROS or NANOS) | INT64 | `"2020-01-02 12:30:00.5"`; isAdjustedToUTC in UTC, `"2020-01-02 12:30:00.5+00"` |
 | DECIMAL of up to 18 digits | INT32, INT64 | a number, `1.15`; a string past ±(2^53 − 1) unscaled |
 | UUID | FIXED_LEN_BYTE_ARRAY(16) | `"cfcd2084-95d5-65ef-66e7-dff9f98764da"` |
 
-These print as DuckDB casts them to text, and a DECIMAL as DuckDB's JSON prints it, except that a year before 1 prints astronomically: 1 BC is `0000`, which DuckDB prints `0001 (BC)`.
+These print as DuckDB casts them to text, and a DECIMAL as DuckDB's JSON prints it: a year before 1 as `"0001-12-31 (BC)"`. A TIME or TIMESTAMP that only a legacy converted type annotates prints without `+00`, as DuckDB reads it. A TIME outside a day fails the query as bad input.
 
 - A literal compared with a typed column is read as its type: `'2020-01-02'` for a DATE; `'12:30:00.5'` for a TIME; `'2020-01-02 12:30:00.5'` or `'2020-01-02T12:30:00.5'` for a TIMESTAMP, with an offset (`Z`, `+01`, `-05:30`) only for one adjusted to UTC, in which no offset means UTC; a number for a DECIMAL. One between two stored values compares exactly: `dec = 1.155` on a DECIMAL(4, 2) matches no row, `dec > 1.155` the rows above 1.15. A literal of another type is a planning error.
 - MIN, MAX, COUNT, COUNT(DISTINCT), GROUP BY and ORDER BY take any of them; SUM and AVG a DECIMAL, its AVG computed in a double. Arithmetic, functions, `LIKE`, SUM or AVG of another typed column, and comparing a UUID with a literal are planning errors.
@@ -119,8 +119,8 @@ Trains k-means over numeric columns. Each scan loads its partition once and keep
 
 Each attempt writes under `_jobs/<jobId>/...`, keyed by task and attempt, so a retry never overwrites the attempt before it. Publishing the result record or the manifest is the commit. Readers should read the manifest rather than list `_jobs/`.
 
-When a job completes or fails, the coordinator sweeps its scratch in the background. It deletes every attempt output the published result does not name (earlier attempts' files, and the shards a single-file export concatenated), and any spill runs a failed task left. The job's records stay: plan, timing, result and manifest. A sweep that fails is logged and leaves only objects no reader is pointed at.
+When a job completes or fails, the coordinator sweeps its scratch in the background. It deletes every attempt output the published result does not name (earlier attempts' files, and the shards a single-file export concatenated), and any spill runs a failed task left. A job that fails while publishing keeps the files its staged manifest names, as its pointer may name them. The job's records stay: plan, timing, result and manifest. A sweep that fails is logged and leaves only objects no reader is pointed at.
 
 ## Errors
 
-Planning errors (unsupported SQL, an unknown table or column, an invalid body) return `400` with `{ "error": ... }`, and the job is not retried. A reused `idempotencyKey` or `jobId` with a different body, or a `CREATE MODEL` whose model already exists, returns `409`. A failed task fails its attempt, and the job runs again as a new attempt, up to three attempts in all. A fatal error (one that would recur on the same bytes, such as a result too large for a JSON answer) or a stall (an attempt that makes no progress) fails the job at once. A job that fails reports `failed` with the last error; a synchronous `json` request that fails gets `500` with `{ "jobId", "error" }`.
+Every error carries an `errorClass`: `refused` (WCOL cannot run the job, such as unsupported SQL, or a key, value or row longer than it holds), `bad_input` (the request or its data is invalid, such as an unknown column or a result too large for a JSON answer), `retryable` (infrastructure failed), or `bug` (an invariant of WCOL broke). Planning errors return `400` with `{ "error", "errorClass" }`, and the job is not retried. A reused `idempotencyKey` or `jobId` with a different body, or a `CREATE MODEL` whose model already exists, returns `409`. A failed task fails its attempt. Only a `retryable` failure runs the job again as a new attempt, up to three attempts in all; any other, and a stall (an attempt that makes no progress, a `bug`), fails the job at once. A job that fails reports `failed` with the last error and its `errorClass`; a synchronous `json` request that fails gets `500` with `{ "jobId", "error", "errorClass" }`.

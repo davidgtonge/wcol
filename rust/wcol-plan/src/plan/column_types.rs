@@ -109,7 +109,7 @@ pub(crate) fn print(logical: Logical) -> Print {
             u8::try_from(scale).map_or(Print::Plain, |scale| Print::Decimal { scale })
         }
         Logical::Date => Print::Date,
-        Logical::Time { unit, .. } => Print::Time(unit),
+        Logical::Time { unit, utc } => Print::Time { unit, utc },
         Logical::Timestamp { unit, utc } => Print::Timestamp { unit, utc },
         Logical::Uuid => Print::Uuid,
         _ => Print::Plain,

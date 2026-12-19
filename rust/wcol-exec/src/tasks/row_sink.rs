@@ -9,6 +9,7 @@ use crate::tasks::finalise::json::{JsonSink, ResultColumn};
 use crate::tasks::iterative::ResidentExec;
 use crate::tasks::row_sink::partitioned::PartitionedParquetEncode;
 use wcol_data::catalog::CatalogColumn;
+use wcol_data::error::WcolResult;
 use wcol_data::OwnedWcolBatch;
 use wcol_data::RowBatchWcsEgress;
 use wcol_parquet::{sink_columns, ParquetEncode, ParquetEncodeConfig, ParquetSinkColumn};
@@ -73,7 +74,7 @@ pub(crate) enum ParquetFile {
 impl ParquetFile {
     /// Push `batch`'s rows, then write held rows out past [`PARQUET_HELD_BYTES`]: one file's
     /// whole row group, as a partitioned sink writes its largest file's.
-    fn push_rows(&mut self, batch: &OwnedWcolBatch) -> Result<(), String> {
+    fn push_rows(&mut self, batch: &OwnedWcolBatch) -> WcolResult<()> {
         match self {
             Self::One(encode) => {
                 encode.push_rows(batch)?;
@@ -86,9 +87,9 @@ impl ParquetFile {
         }
     }
 
-    fn finish(&mut self) -> Result<(), String> {
+    fn finish(&mut self) -> WcolResult<()> {
         match self {
-            Self::One(encode) => encode.finish_file(),
+            Self::One(encode) => Ok(encode.finish_file()?),
             Self::Partitioned(encode) => encode.finish(),
         }
     }
@@ -173,12 +174,15 @@ impl RowSink {
                 if partition_columns.is_empty() {
                     return Self::parquet(sink, *row_group_rows);
                 }
-                let file = ParquetFile::Partitioned(PartitionedParquetEncode::open(
-                    sink,
-                    columns,
-                    partition_columns,
-                    config(*row_group_rows),
-                )?);
+                let file = ParquetFile::Partitioned(
+                    PartitionedParquetEncode::open(
+                        sink,
+                        columns,
+                        partition_columns,
+                        config(*row_group_rows),
+                    )
+                    .map_err(|why| why.to_string())?,
+                );
                 Self::Parquet {
                     file,
                     bytes: Vec::new(),
@@ -220,9 +224,9 @@ impl RowSink {
         }
     }
 
-    pub(crate) fn push(&mut self, batch: OwnedWcolBatch) -> Result<(), String> {
+    pub(crate) fn push(&mut self, batch: OwnedWcolBatch) -> WcolResult<()> {
         match self {
-            Self::Coordinator(egress) => egress.push_batch(batch).map_err(|err| err.to_string()),
+            Self::Coordinator(egress) => egress.push_batch(batch),
             Self::Ranges { plan, ports } => {
                 for (part, (rows, port)) in split_owned_batch(plan, &batch)?
                     .into_iter()
@@ -232,9 +236,7 @@ impl RowSink {
                     if rows.row_count() == 0 {
                         continue;
                     }
-                    port.egress
-                        .push_batch_partition(rows, part as u32)
-                        .map_err(|err| err.to_string())?;
+                    port.egress.push_batch_partition(rows, part as u32)?;
                     port.opened = true;
                 }
                 Ok(())
@@ -253,15 +255,13 @@ impl RowSink {
         }
     }
 
-    pub(crate) fn end(&mut self) -> Result<(), String> {
+    pub(crate) fn end(&mut self) -> WcolResult<()> {
         match self {
-            Self::Coordinator(egress) => egress.push_end().map_err(|err| err.to_string()),
+            Self::Coordinator(egress) => egress.push_end(),
             Self::Ranges { ports, .. } => {
                 for (part, port) in ports.iter_mut().enumerate() {
                     if port.opened {
-                        port.egress
-                            .push_end_partition(part as u32)
-                            .map_err(|err| err.to_string())?;
+                        port.egress.push_end_partition(part as u32)?;
                     }
                 }
                 Ok(())
@@ -295,15 +295,12 @@ impl RowSink {
         }
     }
 
-    pub(crate) fn write(&mut self, port: u32, out: &mut [u8]) -> Result<usize, String> {
+    pub(crate) fn write(&mut self, port: u32, out: &mut [u8]) -> WcolResult<usize> {
         match self {
-            Self::Coordinator(egress) if port == 0 => {
-                egress.poll_write(out).map_err(|err| err.to_string())
+            Self::Coordinator(egress) if port == 0 => egress.poll_write(out),
+            Self::Ranges { ports, .. } if (port as usize) < ports.len() => {
+                ports[port as usize].egress.poll_write(out)
             }
-            Self::Ranges { ports, .. } if (port as usize) < ports.len() => ports[port as usize]
-                .egress
-                .poll_write(out)
-                .map_err(|err| err.to_string()),
             Self::Parquet { bytes, sent, .. } if port == 0 => {
                 let n = (bytes.len() - *sent).min(out.len());
                 out[..n].copy_from_slice(&bytes[*sent..*sent + n]);
@@ -316,7 +313,7 @@ impl RowSink {
             }
             #[cfg(feature = "coordinator")]
             Self::Json(json) if port == 0 => json.write(out),
-            _ => Err(format!("the scan sends no port {port}")),
+            _ => Err(format!("the scan sends no port {port}").into()),
         }
     }
 }

@@ -92,7 +92,7 @@ pub fn decode_page_copy(cur: &mut PlanCursor<'_>) -> WcolResult<PageCopyProgram>
 /// an input, hold a chunk per column, and end where a `u64` can say.
 fn check(program: &PageCopyProgram) -> WcolResult<()> {
     if !(1..=MAX_COPY_INPUTS).contains(&program.inputs) {
-        return Err(WcolError::msg(format!(
+        return Err(WcolError::from(format!(
             "a page copy reads 1 to {MAX_COPY_INPUTS} inputs, not {}",
             program.inputs
         )));
@@ -108,7 +108,7 @@ fn check(program: &PageCopyProgram) -> WcolResult<()> {
             || !group.chunks.iter().all(ends)
     };
     match program.row_groups.iter().position(malformed) {
-        Some(at) => Err(WcolError::msg(format!(
+        Some(at) => Err(WcolError::from(format!(
             "page copy row group {at} is malformed"
         ))),
         None => Ok(()),

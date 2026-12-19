@@ -127,7 +127,10 @@ fn each_type_read_prints_as_it_means() {
                 unit: TimeUnit::Millis,
                 utc: true,
             },
-            Print::Time(TimeUnit::Millis),
+            Print::Time {
+                unit: TimeUnit::Millis,
+                utc: true,
+            },
         ),
         (
             timestamp,

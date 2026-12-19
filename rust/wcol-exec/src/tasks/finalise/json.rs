@@ -9,6 +9,7 @@ use std::collections::VecDeque;
 use std::fmt::Write;
 
 use wcol_data::catalog::TimeUnit;
+use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_data::{utf8_span, Entry, OwnedWcolBatch, RowBatchWcsIngress, WcolColumn};
 
 use crate::program::codec::{
@@ -33,10 +34,12 @@ pub enum Print {
     /// integer is within ±(2^53 − 1), as plain integers are, else a string. A float (an
     /// average) is divided by 10^scale.
     Decimal { scale: u8 },
-    /// Days since 1970-01-01, as `"YYYY-MM-DD"`.
+    /// Days since 1970-01-01, as `"YYYY-MM-DD"`, and a year before 1 as DuckDB prints it,
+    /// `"0001-12-31 (BC)"`.
     Date,
-    /// Time since midnight in its unit, as `"HH:MM:SS"` and any fraction of a second.
-    Time(TimeUnit),
+    /// Time since midnight in its unit, as `"HH:MM:SS"` and any fraction of a second; one
+    /// adjusted to UTC (`utc`) with `+00` after it. A time outside a day is the file's error.
+    Time { unit: TimeUnit, utc: bool },
     /// Time since 1970-01-01 00:00 in its unit, as `"YYYY-MM-DD HH:MM:SS"` and any fraction
     /// of a second; an instant (`utc`) with `+00` after it.
     Timestamp { unit: TimeUnit, utc: bool },
@@ -50,10 +53,11 @@ fn push_print(out: &mut Vec<u8>, print: Print) {
         Print::Plain => [0, 0],
         Print::Decimal { scale } => [1, scale],
         Print::Date => [2, 0],
-        Print::Time(unit) => [3, unit.digits()],
+        Print::Time { unit, utc: false } => [3, unit.digits()],
         Print::Timestamp { unit, utc: false } => [4, unit.digits()],
         Print::Timestamp { unit, utc: true } => [5, unit.digits()],
         Print::Uuid => [6, 0],
+        Print::Time { unit, utc: true } => [7, unit.digits()],
     });
 }
 
@@ -64,7 +68,10 @@ fn read_print(bytes: &mut &[u8]) -> Result<Print, LogicalWireError> {
         (0, 0) => Print::Plain,
         (1, scale) => Print::Decimal { scale },
         (2, 0) => Print::Date,
-        (3, _) => Print::Time(unit()?),
+        (3 | 7, _) => Print::Time {
+            unit: unit()?,
+            utc: tag == 7,
+        },
         (4 | 5, _) => Print::Timestamp {
             unit: unit()?,
             utc: tag == 5,
@@ -151,7 +158,7 @@ impl JsonRows {
         from: usize,
         out: &mut String,
         budget: usize,
-    ) -> Result<usize, String> {
+    ) -> WcolResult<usize> {
         let mut storage = Vec::new();
         let view = batch.view_with(&mut storage);
         if self.truncated {
@@ -249,7 +256,7 @@ impl JsonSink {
     }
 
     /// Send what fits in `out`, printing more once what was printed has gone: how many bytes.
-    pub(crate) fn write(&mut self, out: &mut [u8]) -> Result<usize, String> {
+    pub(crate) fn write(&mut self, out: &mut [u8]) -> WcolResult<usize> {
         if self.sent == self.text.len() {
             self.text.clear();
             self.sent = 0;
@@ -263,7 +270,7 @@ impl JsonSink {
 
     /// Print staged rows until `text` holds `budget` bytes, then the body's close once the
     /// rows have all arrived and printed.
-    fn print(&mut self, budget: usize) -> Result<(), String> {
+    fn print(&mut self, budget: usize) -> WcolResult<()> {
         while self.text.len() < budget {
             let Some((batch, from)) = self.staged.front_mut() else {
                 if self.ended && !self.closed {
@@ -287,12 +294,13 @@ const FEED_BYTES: usize = 64 * 1024;
 
 /// The client JSON of `wcs`, a root's WCS1 row frames, which must end: a root on a node, or a
 /// footer answer.
-pub fn rows_json(columns: &[ResultColumn], wcs: &[u8], row_cap: u32) -> Result<String, String> {
+pub fn rows_json(columns: &[ResultColumn], wcs: &[u8], row_cap: u32) -> WcolResult<String> {
     let mut out = String::new();
     let mut json = JsonRows::open(columns.to_vec(), row_cap, &mut out);
     let mut ingress = RowBatchWcsIngress::new();
     for chunk in wcs.chunks(FEED_BYTES) {
-        ingress.feed(chunk).map_err(|err| err.to_string())?;
+        // The frames' decoder classes what it meets: rows cut off by a lost producer are retryable.
+        ingress.feed(chunk)?;
         for batch in ingress.take_batches() {
             json.write(&batch, 0, &mut out, usize::MAX)?;
         }
@@ -301,7 +309,7 @@ pub fn rows_json(columns: &[ResultColumn], wcs: &[u8], row_cap: u32) -> Result<S
         }
     }
     if !json.truncated {
-        ingress.finish_feed().map_err(|err| err.to_string())?;
+        ingress.finish_feed()?;
     }
     json.end(&mut out);
     Ok(out)
@@ -312,7 +320,7 @@ fn write_cell(
     column: &WcolColumn<'_>,
     row: usize,
     print: Print,
-) -> Result<(), String> {
+) -> WcolResult<()> {
     let value = match column {
         WcolColumn::I64 { values, nulls, .. } => {
             (nulls[row] != 0).then(|| Entry::Int(values.get(row)))
@@ -349,7 +357,7 @@ fn write_cell(
 }
 
 /// One value, printed as `print` says.
-fn write_value(out: &mut String, value: Entry<'_>, print: Print) -> Result<(), String> {
+fn write_value(out: &mut String, value: Entry<'_>, print: Print) -> WcolResult<()> {
     match (print, value) {
         (Print::Plain, Entry::Int(value)) => write_i64(out, value),
         (Print::Plain, Entry::Float(value)) => write_f64(out, value),
@@ -368,7 +376,7 @@ fn write_value(out: &mut String, value: Entry<'_>, print: Print) -> Result<(), S
                 None => (false, text),
             };
             if digits.is_empty() || !digits.iter().all(u8::is_ascii_digit) {
-                return Err(format!("{value:?} is not an integer's digits"));
+                return Err(format!("{value:?} is not an integer's digits").into());
             }
             // Only ASCII digits: valid UTF-8.
             let digits = std::str::from_utf8(digits).map_err(|err| err.to_string())?;
@@ -379,13 +387,21 @@ fn write_value(out: &mut String, value: Entry<'_>, print: Print) -> Result<(), S
             write_date(out, days);
             out.push('"');
         }
-        (Print::Time(unit), Entry::Int(value)) => {
+        (Print::Time { unit, utc }, Entry::Int(value)) => {
+            // DuckDB prints a time past 24:00:00, or before midnight, as garbage.
+            if !(0..=ticks_per_day(unit)).contains(&value) {
+                let why = format!("TIME {value} in {unit} is not a time of day");
+                return Err(WcolError::new(ErrorClass::BadInput, why));
+            }
             out.push('"');
             write_time_of_day(out, value, unit);
+            if utc {
+                out.push_str("+00");
+            }
             out.push('"');
         }
         (Print::Timestamp { unit, utc }, Entry::Int(value)) => {
-            let per_day = 86_400 * 10i64.pow(u32::from(unit.digits()));
+            let per_day = ticks_per_day(unit);
             out.push('"');
             write_date(out, value.div_euclid(per_day));
             out.push(' ');
@@ -405,9 +421,14 @@ fn write_value(out: &mut String, value: Entry<'_>, print: Print) -> Result<(), S
             }
             out.push('"');
         }
-        (print, value) => return Err(format!("{value:?} cannot print as {print:?}")),
+        (print, value) => return Err(format!("{value:?} cannot print as {print:?}").into()),
     }
     Ok(())
+}
+
+/// A day in `unit`.
+fn ticks_per_day(unit: TimeUnit) -> i64 {
+    86_400 * 10i64.pow(u32::from(unit.digits()))
 }
 
 /// The decimal of an integer, `negative` and of `digits`, counting units of 10^-scale: its
@@ -440,8 +461,8 @@ fn write_decimal(
     }
 }
 
-/// `YYYY-MM-DD`, `days` after 1970-01-01 (Howard Hinnant's civil-from-days). DuckDB prints a
-/// year before 1 as its absolute value and `(BC)`; this prints its astronomical number.
+/// `YYYY-MM-DD`, `days` after 1970-01-01 (Howard Hinnant's civil-from-days), and as DuckDB
+/// prints a year before 1, its count back from 1 BC and ` (BC)`.
 fn write_date(out: &mut String, days: i64) {
     let z = days + 719_468;
     let era = z.div_euclid(146_097);
@@ -452,9 +473,12 @@ fn write_date(out: &mut String, days: i64) {
     let day = doy - (153 * mp + 2) / 5 + 1;
     let month = if mp < 10 { mp + 3 } else { mp - 9 };
     let year = yoe + era * 400 + i64::from(month <= 2);
-    // A year before 1 prints astronomically, its sign before four digits: 1 BC is 0000.
-    let sign = if year < 0 { "-" } else { "" };
-    let _ = write!(out, "{sign}{:04}-{month:02}-{day:02}", year.abs());
+    let (year, era) = if year < 1 {
+        (1 - year, " (BC)")
+    } else {
+        (year, "")
+    };
+    let _ = write!(out, "{year:04}-{month:02}-{day:02}{era}");
 }
 
 /// `HH:MM:SS`, then the fraction of a second without its trailing zeros, of `value`, a time
@@ -531,7 +555,14 @@ mod tests {
             Print::Plain,
             Print::Decimal { scale: 18 },
             Print::Date,
-            Print::Time(TimeUnit::Nanos),
+            Print::Time {
+                unit: TimeUnit::Nanos,
+                utc: false,
+            },
+            Print::Time {
+                unit: TimeUnit::Millis,
+                utc: true,
+            },
             Print::Timestamp {
                 unit: TimeUnit::Millis,
                 utc: false,
@@ -553,7 +584,7 @@ mod tests {
         let mut wire = encode_result_columns(&columns);
         assert_eq!(decode_result_columns(&wire).unwrap(), columns);
         // A time's digits of a second are 3, 6 or 9.
-        let instant = [5, 0, 0, 0, 5, 6];
+        let instant = [6, 0, 0, 0, 5, 6];
         let at = wire.windows(6).position(|w| w == instant).unwrap();
         wire[at + 5] = 7;
         assert!(decode_result_columns(&wire).is_err());
@@ -565,6 +596,7 @@ mod tests {
     fn typed_values_print_as_their_type_says() {
         use TimeUnit::{Micros, Millis, Nanos};
         let decimal = |scale| Print::Decimal { scale };
+        let time = |unit, utc| Print::Time { unit, utc };
         let timestamp = |unit, utc| Print::Timestamp { unit, utc };
         let uuid = [
             0xcf, 0xcd, 0x20, 0x84, 0x95, 0xd5, 0x65, 0xef, 0x66, 0xe7, 0xdf, 0xf9, 0xf9, 0x87,
@@ -584,15 +616,30 @@ mod tests {
             ),
             (Entry::Int(-6), Print::Date, r#""1969-12-26""#),
             (Entry::Int(18_263), Print::Date, r#""2020-01-02""#),
-            (Entry::Int(-719_528), Print::Date, r#""0000-01-01""#),
-            (Entry::Int(-719_529), Print::Date, r#""-0001-12-31""#),
+            (Entry::Int(-719_528), Print::Date, r#""0001-01-01 (BC)""#),
+            (Entry::Int(-719_529), Print::Date, r#""0002-12-31 (BC)""#),
+            (
+                Entry::Int(-2_147_483_648),
+                Print::Date,
+                r#""5877642-06-23 (BC)""#,
+            ),
+            (
+                Entry::Int(-62_135_596_801_000),
+                timestamp(Millis, true),
+                r#""0001-12-31 (BC) 23:59:59+00""#,
+            ),
             (
                 Entry::Int(2_017_013_001),
-                Print::Time(Micros),
+                time(Micros, false),
                 r#""00:33:37.013001""#,
             ),
-            (Entry::Int(1), Print::Time(Nanos), r#""00:00:00.000000001""#),
-            (Entry::Int(86_400_000), Print::Time(Millis), r#""24:00:00""#),
+            (Entry::Int(1), time(Nanos, false), r#""00:00:00.000000001""#),
+            (Entry::Int(86_400_000), time(Millis, false), r#""24:00:00""#),
+            (
+                Entry::Int(43_200_000),
+                time(Millis, true),
+                r#""12:00:00+00""#,
+            ),
             (
                 Entry::Int(-1_500_000),
                 timestamp(Micros, false),
@@ -624,7 +671,13 @@ mod tests {
             (Entry::Int(1), Print::Uuid),
             (Entry::Bytes(b"x"), Print::Date),
         ] {
-            assert!(write_value(&mut String::new(), value, print).is_err());
+            let err = write_value(&mut String::new(), value, print).unwrap_err();
+            assert_eq!(err.class(), ErrorClass::Bug, "{value:?} as {print:?}");
+        }
+        // A time outside a day is the file's.
+        for value in [-1, 86_400_001] {
+            let err = write_value(&mut String::new(), Entry::Int(value), time(Millis, false));
+            assert_eq!(err.unwrap_err().class(), ErrorClass::BadInput, "{value}");
         }
     }
 

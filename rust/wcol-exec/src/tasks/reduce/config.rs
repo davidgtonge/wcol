@@ -44,7 +44,8 @@ const MIN_TARGET: u64 = 64 * 1024;
 /// keeps in memory the others ([`Config::block_memory`]): a table that stays nearer the cache,
 /// whose spills stay in memory until the target is used (`wcol-aggregate/docs/partitioned-spill.md`,
 /// step 5). The spill lab found a quarter-size table with its partitions in memory 2–3× faster
-/// than one table taking the whole target and spilling to files.
+/// than one table taking the whole target and spilling to files. Before its first spill the
+/// table may grow past its part, into half of the target, so groups that fit there never spill.
 const TABLE_PART: u64 = 4;
 
 /// A task's spill budget when `budget_share` tasks share its isolate's memory. The runtime can

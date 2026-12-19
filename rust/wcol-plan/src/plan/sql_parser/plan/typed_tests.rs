@@ -5,6 +5,11 @@ use super::*;
 use crate::plan::sql_parser::parse_sql_v0;
 use wcol_data::catalog::TimeUnit;
 
+const TIME: Print = Print::Time {
+    unit: TimeUnit::Millis,
+    utc: false,
+};
+
 const DEC: u32 = 0;
 const D: u32 = 1;
 const T: u32 = 2;
@@ -24,7 +29,7 @@ fn columns() -> Vec<Column<'static>> {
     vec![
         column("dec", number, Print::Decimal { scale: 2 }),
         column("d", number, Print::Date),
-        column("t", number, Print::Time(TimeUnit::Millis)),
+        column("t", number, TIME),
         column(
             "ts",
             number,
@@ -193,7 +198,7 @@ fn a_result_prints_as_the_column_it_holds_or_aggregates() {
             decimal,
             decimal,
             decimal,
-            Print::Time(TimeUnit::Millis),
+            TIME,
             Print::Plain,
             Print::Plain,
             Print::Uuid,
@@ -203,8 +208,5 @@ fn a_result_prints_as_the_column_it_holds_or_aggregates() {
         prints("SELECT u, n FROM t")[..],
         [Print::Uuid, Print::Plain]
     );
-    assert_eq!(
-        prints("SELECT * FROM t")[..3],
-        [decimal, Print::Date, Print::Time(TimeUnit::Millis)]
-    );
+    assert_eq!(prints("SELECT * FROM t")[..3], [decimal, Print::Date, TIME]);
 }

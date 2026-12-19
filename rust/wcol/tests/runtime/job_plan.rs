@@ -18,6 +18,7 @@ use jobs::{
     same_answer, thread_counts,
 };
 use wcol::run_native::{check_budget, run_native, Executor, NativeError, Order, Source, Threads};
+use wcol_data::error::ErrorClass;
 use wcol_exec::tasks::finalise::coordinator::CoordinatorStep;
 use wcol_exec::tasks::finalise::json::rows_json;
 use wcol_exec::tasks::scan::program::ScanProgram;
@@ -415,7 +416,9 @@ fn a_date_exports_as_a_date_and_other_typed_columns_are_refused() {
         let err = plan_job(&request, &[footer(&file)], 2, 1024, None, None, &body)
             .err()
             .unwrap_or_else(|| panic!("{sql} was planned"));
-        assert!(err.contains("cannot export"), "{sql}: {err}");
+        let message = err.as_str();
+        assert_eq!(err.class(), ErrorClass::Refused, "{sql}: {message}");
+        assert!(message.contains("cannot export"), "{sql}: {message}");
     }
     // A Hive path would hold a DATE's days.
     let body = for_native(
@@ -423,7 +426,7 @@ fn a_date_exports_as_a_date_and_other_typed_columns_are_refused() {
     );
     let (request, _) = job_sources(&body).unwrap();
     let err = plan_job(&request, &[footer(&file)], 2, 1024, None, None, &body).err();
-    assert!(err.is_some_and(|err| err.contains("partitionBy d is a DATE")));
+    assert!(err.is_some_and(|err| err.as_str().contains("partitionBy d is a DATE")));
 }
 
 #[test]
@@ -707,9 +710,12 @@ fn scans_are_sized_at_dispatch_or_refused() {
     let q23 = "SELECT * FROM hits WHERE URL LIKE '%google%' ORDER BY EventTime LIMIT 10";
     let refused = plan_query_job(q23, &[("hits", &footer)], 32, 65_536, &config).unwrap_err();
     assert!(
-        refused.contains("resource limit: the scanner needs"),
+        refused
+            .as_str()
+            .contains("resource limit: the scanner needs"),
         "{refused}"
     );
+    assert_eq!(refused.class(), ErrorClass::Refused);
 }
 
 /// A wide row top-k is read late when one pass does not fit the scanner whole, and its rows are
@@ -2019,7 +2025,10 @@ fn a_native_plan_moves_edges_between_slots_on_threads() {
     let mars = body.replacen('{', r#"{"host":"mars","#, 1);
     let (request, _) = job_sources(&mars).unwrap();
     let refused = plan_job(&request, &[footer(&file)], 3, 1024, Some(1), None, &mars);
-    assert!(matches!(refused, Err(why) if why.contains("unknown host")));
+    assert!(matches!(
+        refused,
+        Err(why) if why.as_str().contains("unknown host") && why.class() == ErrorClass::BadInput
+    ));
 }
 
 /// A reducer's frames are cut to its output edge, which narrows with the finaliser's fan-in:

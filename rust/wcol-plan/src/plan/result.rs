@@ -11,6 +11,7 @@ use crate::plan::logical::Limit;
 use crate::plan::physical_plan::{Merge, Shape, Sink, WcolPhysicalPlan};
 use crate::plan::sql_parser::{OutputItem, OutputSource};
 use wcol_data::catalog::CatalogColumn;
+use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_data::{OwnedWcolBatch, RowBatchWcsEgress, RowBatchWcsIngress, WcolColumn};
 use wcol_exec::program::types::{AggKind, GroupValue};
 use wcol_exec::program::types::{SortKey, SortTarget};
@@ -87,7 +88,7 @@ pub fn row_steps(
     sink: Sink,
     columns: &[u32],
     catalog: &[CatalogColumn],
-) -> Result<Vec<CoordinatorStep>, String> {
+) -> WcolResult<Vec<CoordinatorStep>> {
     let mut steps = order_steps(sort.to_vec(), limit);
     steps.extend(project.map(|project| CoordinatorStep::Project(project.to_vec())));
     if let Sink::Parquet { row_group_rows } = sink {
@@ -135,7 +136,7 @@ pub fn export_steps(
     columns: &[ResultColumn],
     catalog: &[CatalogColumn],
     target_row_group_rows: u32,
-) -> Result<Vec<CoordinatorStep>, String> {
+) -> WcolResult<Vec<CoordinatorStep>> {
     let (group_by, aggregates) = (&merge.aggregate.group_by, &merge.aggregate.aggregates);
     let mut steps = finalize_steps(merge)?;
     let leaf = |column: u32| {
@@ -193,7 +194,10 @@ pub fn export_steps(
                     } else if physical_type::is_integer(source.physical) {
                         (INT64, 0, true)
                     } else {
-                        return Err(format!("cannot export {} of a text column", result.name));
+                        return Err(WcolError::new(
+                            ErrorClass::Refused,
+                            format!("cannot export {} of a text column", result.name),
+                        ));
                     }
                 }
             }
@@ -220,7 +224,7 @@ pub fn export_steps(
 pub(crate) fn export_columns_of(
     ids: &[u32],
     catalog: &[CatalogColumn],
-) -> Result<Vec<ExportColumn>, String> {
+) -> WcolResult<Vec<ExportColumn>> {
     ids.iter()
         .map(|id| {
             let column = catalog
@@ -239,12 +243,13 @@ pub(crate) fn export_columns_of(
 
 /// Whether a column printing as `print` exports as a DATE. The Parquet writer annotates no
 /// other logical type, so a column printing any other way of its own cannot export.
-pub(crate) fn exports_date(name: &str, print: Print) -> Result<bool, String> {
+pub(crate) fn exports_date(name: &str, print: Print) -> WcolResult<bool> {
     match print {
         Print::Plain => Ok(false),
         Print::Date => Ok(true),
-        _ => Err(format!(
-            "cannot export {name}: WCOL writes Parquet's DATE and no other logical type"
+        _ => Err(WcolError::new(
+            ErrorClass::Refused,
+            format!("cannot export {name}: WCOL writes Parquet's DATE and no other logical type"),
         )),
     }
 }

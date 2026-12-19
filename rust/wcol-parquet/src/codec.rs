@@ -339,6 +339,10 @@ fn snappy(
 /// Decompress the whole elements at the start of `input`, and what it holds of a literal after
 /// them, straight from `input`: the bytes used, and the stage they end in. The common case,
 /// kept free of the stages, which take the last few bytes of a piece.
+// Out of line, once a piece, so that the scanner's step it would be inlined into cannot take
+// its registers: on x86-64, a ZSTD arm in `feed` put `pos` on the stack, at 0.37 instructions
+// more per decompressed byte.
+#[inline(never)]
 fn elements(
     input: &[u8],
     written: &mut usize,

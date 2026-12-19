@@ -8,8 +8,8 @@
 //! WCOL's SQL has no IS NULL (asked here as COUNT(*) beside COUNT(c)), OR, NULL or NaN literals,
 //! hash(), coalesce(), isnan(), signbit(), EXCEPT ALL, vector_type(), parquet_metadata(),
 //! EXPLAIN ANALYZE or settings, and reads no nested column, encrypted file, or logical type
-//! (DECIMAL, TIMESTAMP and the rest read as their physical values): what of each test needs
-//! those is not ported.
+//! beyond text and integers (it refuses DATE, DECIMAL, TIMESTAMP and the rest): what of each
+//! test needs those is not ported.
 
 #[path = "../common/duckdb.rs"]
 mod duckdb;
@@ -280,10 +280,12 @@ fn all_null_columns() {
     );
 
     let name = "written/all_null_types.parquet";
-    let counts = "SELECT COUNT(i), COUNT(s), COUNT(d), COUNT(dt) FROM t";
-    assert_rows(name, counts, &batches, json!([[5000, 0, 0, 0]]));
-    let row = "SELECT s, d, dt FROM t WHERE i = 42";
-    assert_rows(name, row, &batches, json!([[null, null, null]]));
+    let counts = "SELECT COUNT(i), COUNT(s), COUNT(d) FROM t";
+    assert_rows(name, counts, &batches, json!([[5000, 0, 0]]));
+    let row = "SELECT s, d FROM t WHERE i = 42";
+    assert_rows(name, row, &batches, json!([[null, null]]));
+    let date = rows(name, "SELECT COUNT(dt) FROM t", 1024);
+    assert!(date.is_err_and(|err| err.contains("column dt is DATE")));
     let groups = "SELECT s, COUNT(*) FROM t GROUP BY s";
     assert_rows(name, groups, &batches, json!([[null, 5000]]));
 }
@@ -380,13 +382,11 @@ fn corrupt_statistics() {
     // `KNOWN_WRONG` in `parquet_testing.rs`. COUNT has the column scanned.
     let range = "SELECT MIN(hcol0), MAX(hcol0), COUNT(hcol0) FROM t";
     assert_rows(name, range, &[1024], json!([[255, 255, 1]]));
-    // 2021-01-01 12:00:00 in milliseconds, as WCOL reads a TIMESTAMP. Its chunks begin with a
-    // dictionary page that their footer does not give (no dictionary offset, and no dictionary
-    // encoding listed), and WCOL sizes dictionaries from the footer, so with ZSTD built it
-    // refuses the dictionary as too large for the none it planned.
+    // WCOL does not read a TIMESTAMP yet: the planner refuses column A before a scan meets its
+    // ZSTD pages or their unlisted dictionary.
     let name = "parquet-testing/corrupt_stats.parquet";
     let groups = "SELECT A, COUNT(*) FROM t GROUP BY A";
-    let refusals = ["NotBuilt(Zstd)", "DictionaryTooLarge"];
+    let refusals = ["column A is TIMESTAMP(MILLIS, local)"];
     assert_rows_or_refused(name, groups, json!([[1609502400000i64, 5]]), &refusals);
 }
 
@@ -553,11 +553,16 @@ fn text_min_max_over_an_empty_dictionary() {
 }
 
 /// As [`text_min_max_over_an_empty_dictionary`], for the values `approx_count_distinct`
-/// sketches: `cancelled_at` (INT64) and `location_id` (DOUBLE) are 187 NULL rows each.
+/// sketches: `location_id` (DOUBLE) is 187 NULL rows. `cancelled_at`, a TIMESTAMP, is refused.
 #[test]
 fn approx_count_distinct_over_an_empty_dictionary() {
     let name = "parquet-testing/bug14120-dict-nulls-only.parquet";
-    let sql = "SELECT COUNT(*), COUNT(cancelled_at), approx_count_distinct(cancelled_at), \
-               approx_count_distinct(location_id) FROM t";
-    assert_rows(name, sql, &[7, 1024], json!([[187, 0, 0, 0]]));
+    let sql = "SELECT COUNT(*), COUNT(location_id), approx_count_distinct(location_id) FROM t";
+    assert_rows(name, sql, &[7, 1024], json!([[187, 0, 0]]));
+    let timestamp = rows(
+        name,
+        "SELECT approx_count_distinct(cancelled_at) FROM t",
+        1024,
+    );
+    assert!(timestamp.is_err_and(|err| err.contains("column cancelled_at is TIMESTAMP")));
 }

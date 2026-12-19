@@ -102,6 +102,7 @@ fn catalog(leaves: &[Leaf]) -> Vec<CatalogColumn> {
             kind: ColumnKind::Number,
             physical: leaf.physical,
             type_length: leaf.type_length.unwrap_or(-1),
+            logical: leaf.logical,
             max_def: leaf.max_def,
             max_rep: leaf.max_rep,
             // Page copy decodes no value.

@@ -112,6 +112,15 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
     ),
     ("a keyword as an alias", &["X12"]),
     ("LIST and STRUCT columns", &["P12", "P13"]),
+    (
+        "DATE, TIMESTAMP, TIME, DECIMAL and UUID columns, which the planner refuses",
+        &["T01", "T02", "T03", "T04", "T07", "T08"],
+    ),
+    (
+        "unsigned 32- and 64-bit columns whose statistics do not prove every value fits the \
+         signed type, which the planner refuses rather than widen",
+        &["T05", "T06"],
+    ),
     ("LZ4_RAW and Brotli pages", &["P05", "P06"]),
     ("BYTE_STREAM_SPLIT floats", &["P10b"]),
     (
@@ -132,17 +141,10 @@ const REFUSED: &[(&str, &[&str])] = &[(
 )];
 
 /// Cases WCOL answers other than DuckDB today, and why.
-const KNOWN_WRONG: &[(&str, &[&str])] = &[
-    (
-        "WCOL reads a logical type's physical values: a DATE's days, a TIMESTAMP's or TIME's \
-         ticks, a DECIMAL's unscaled integer, an unsigned integer as signed, a UUID's bytes",
-        &["T01", "T02", "T03", "T05", "T06", "T07", "T08"],
-    ),
-    (
-        "DuckDB cannot read Hadoop's LZ4 framing; WCOL answers from the footer alone",
-        &["P07"],
-    ),
-];
+const KNOWN_WRONG: &[(&str, &[&str])] = &[(
+    "DuckDB cannot read Hadoop's LZ4 framing; WCOL answers from the footer alone",
+    &["P07"],
+)];
 
 /// Cases the test does not run, each failing with an error that is not a refusal.
 const NOT_RUN: &[(&str, &[&str])] = &[

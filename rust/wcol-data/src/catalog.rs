@@ -7,6 +7,97 @@ pub enum ColumnKind {
     Text,
 }
 
+/// What a column's values mean beyond their physical type: its Parquet annotation, the
+/// `LogicalType` a writer gives or else the older `ConvertedType`, read once from the footer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Logical {
+    /// No annotation: the physical type alone.
+    None,
+    String,
+    Enum,
+    Json,
+    Bson,
+    Uuid,
+    Float16,
+    /// UNKNOWN: every value is NULL.
+    Null,
+    /// INTERVAL, a `ConvertedType` only: months, days and milliseconds.
+    Interval,
+    Integer {
+        bits: u8,
+        signed: bool,
+    },
+    /// As the footer gives them: whether they fit the physical type is for the reader to check.
+    Decimal {
+        precision: i32,
+        scale: i32,
+    },
+    Date,
+    Time {
+        unit: TimeUnit,
+        utc: bool,
+    },
+    Timestamp {
+        unit: TimeUnit,
+        utc: bool,
+    },
+    /// One WCOL does not know or cannot read, as its `LogicalType` member's field id: MAP and
+    /// LIST on a leaf, VARIANT, GEOMETRY, GEOGRAPHY, a newer member, or one missing what it
+    /// needs. 0 for a `ConvertedType` the format does not define.
+    Other(i16),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TimeUnit {
+    Millis,
+    Micros,
+    Nanos,
+}
+
+impl core::fmt::Display for TimeUnit {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(match self {
+            Self::Millis => "MILLIS",
+            Self::Micros => "MICROS",
+            Self::Nanos => "NANOS",
+        })
+    }
+}
+
+impl core::fmt::Display for Logical {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let zone = |utc: bool| if utc { "UTC" } else { "local" };
+        match *self {
+            Self::None => f.write_str("no logical type"),
+            Self::String => f.write_str("STRING"),
+            Self::Enum => f.write_str("ENUM"),
+            Self::Json => f.write_str("JSON"),
+            Self::Bson => f.write_str("BSON"),
+            Self::Uuid => f.write_str("UUID"),
+            Self::Float16 => f.write_str("FLOAT16"),
+            Self::Null => f.write_str("UNKNOWN"),
+            Self::Interval => f.write_str("INTERVAL"),
+            Self::Integer { bits, signed } => {
+                let sign = if signed { "signed" } else { "unsigned" };
+                write!(f, "INT({bits}, {sign})")
+            }
+            Self::Decimal { precision, scale } => write!(f, "DECIMAL({precision}, {scale})"),
+            Self::Date => f.write_str("DATE"),
+            Self::Time { unit, utc } => write!(f, "TIME({unit}, {})", zone(utc)),
+            Self::Timestamp { unit, utc } => write!(f, "TIMESTAMP({unit}, {})", zone(utc)),
+            Self::Other(member) => match member {
+                2 => f.write_str("MAP"),
+                3 => f.write_str("LIST"),
+                16 => f.write_str("VARIANT"),
+                17 => f.write_str("GEOMETRY"),
+                18 => f.write_str("GEOGRAPHY"),
+                0 => f.write_str("an unknown converted type"),
+                id => write!(f, "logical type {id}"),
+            },
+        }
+    }
+}
+
 /// One catalog column. `physical` is the Parquet physical type tag.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CatalogColumn {
@@ -14,6 +105,7 @@ pub struct CatalogColumn {
     pub kind: ColumnKind,
     pub physical: i32,
     pub type_length: i32,
+    pub logical: Logical,
     pub max_def: u8,
     pub max_rep: u8,
     /// Whether the footers' statistics count no NULL in any row group of the column. A claim of

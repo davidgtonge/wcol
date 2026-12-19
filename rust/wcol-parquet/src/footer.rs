@@ -12,6 +12,7 @@ use std::ops::Range;
 
 use compact_parquet_thrift::parquet::{footer_range, scan_footer, ColumnChunkInfo};
 use compact_parquet_thrift::{Error as Thrift, Reader, WireType};
+use wcol_data::catalog::{Logical, TimeUnit};
 
 use crate::codec::Codec;
 use crate::encoding::{Encoding, Physical};
@@ -26,7 +27,8 @@ pub enum FooterError {
     Thrift(Thrift),
     /// The schema is missing, empty or not a tree; or an element has a repetition the format
     /// does not define, a leaf has no physical type, a FIXED_LEN_BYTE_ARRAY no positive length,
-    /// or a name is not UTF-8.
+    /// a name is not UTF-8, a logical type is no member of its union, or the leaves' paths
+    /// outgrow the metadata ([`path_budget`]).
     Schema,
     /// A row group without exactly one chunk per column, in schema order, or without a row
     /// count.
@@ -63,19 +65,27 @@ pub enum Unsupported {
 /// A leaf column, as the schema declares it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Leaf {
-    /// The leaf's own name, not its path.
+    /// Its path: the names of the groups above it and its own, joined by dots. A top-level
+    /// column's is its name.
     pub name: String,
     /// Its physical type's Thrift code.
     pub physical: i32,
     /// A FIXED_LEN_BYTE_ARRAY's width.
     pub type_length: Option<i32>,
+    /// What its values mean beyond their physical type.
+    pub logical: Logical,
     /// Its maximum definition and repetition levels. They saturate: only 0, 1 and more matter.
     pub max_def: u8,
     pub max_rep: u8,
 }
 
 impl Leaf {
-    /// A flat leaf of `physical`, optional or not.
+    /// Whether the scanner reads its levels: not repeated, and at most one optional level.
+    pub fn is_flat(&self) -> bool {
+        self.max_rep == 0 && self.max_def <= 1
+    }
+
+    /// A flat leaf of `physical`, optional or not, without a logical type.
     pub fn flat(name: &str, physical: Physical, optional: bool) -> Self {
         let (physical, type_length) = match physical {
             Physical::Boolean => (0, None),
@@ -90,6 +100,7 @@ impl Leaf {
             name: name.to_owned(),
             physical,
             type_length,
+            logical: Logical::None,
             max_def: optional.into(),
             max_rep: 0,
         }
@@ -120,7 +131,7 @@ fn layout(leaf: &Leaf) -> Result<Result<Layout, Unsupported>, FooterError> {
         },
         code => return Ok(Err(Unsupported::Physical(code))),
     };
-    if leaf.max_rep > 0 || leaf.max_def > 1 {
+    if !leaf.is_flat() {
         return Ok(Err(Unsupported::Nested));
     }
     Ok(Ok(Layout {
@@ -392,11 +403,19 @@ fn schema(metadata: &[u8]) -> Result<Vec<Leaf>, FooterError> {
         if list.element != WireType::Struct || leaves.is_some() {
             return Err(FooterError::Schema);
         }
-        leaves = Some(flatten(&mut root, list.len)?);
+        leaves = Some(flatten(&mut root, list.len, path_budget(metadata.len()))?);
     }
     leaves
         .filter(|leaves| !leaves.is_empty())
         .ok_or(FooterError::Schema)
+}
+
+/// The most bytes a schema's leaf paths may take together, for metadata of `len` bytes. Every
+/// row group names each leaf's path again in its chunks' metadata, so a file's paths fit in
+/// its metadata; a file of no row groups gets 1 MiB. Past that, a schema nesting many leaves
+/// deep would cost the square of its size.
+fn path_budget(len: usize) -> usize {
+    len.max(1 << 20)
 }
 
 /// A group whose children are still to come.
@@ -406,16 +425,26 @@ struct Group {
     /// ones. They saturate: only 0, 1 and more matter.
     def: u8,
     rep: u8,
+    /// The length of the path before the group's name, which its last child cuts it back to.
+    path: usize,
 }
 
-/// Walk the schema's elements, a depth-first tree, to its leaves. Iterative, so a hostile
-/// footer's deep nesting cannot overflow the stack: the open groups are a vector that grows
-/// with the metadata's size.
-fn flatten(reader: &mut Reader<'_>, elements: u32) -> Result<Vec<Leaf>, FooterError> {
+/// Walk the schema's elements, a depth-first tree, to its leaves, naming each by its path in
+/// at most `budget` bytes in all. Iterative, so a hostile footer's deep nesting cannot overflow
+/// the stack: the open groups are a vector that grows with the metadata's size.
+fn flatten(
+    reader: &mut Reader<'_>,
+    elements: u32,
+    budget: usize,
+) -> Result<Vec<Leaf>, FooterError> {
     let mut leaves = Vec::new();
     let mut open: Vec<Group> = Vec::new();
+    // The open groups' names below the root, joined by dots.
+    let mut path = String::new();
+    let mut named = 0usize;
     for index in 0..elements {
         let element = element(reader)?;
+        let name = std::str::from_utf8(element.name).map_err(|_| FooterError::Schema)?;
         let children =
             u32::try_from(element.num_children.unwrap_or(0)).map_err(|_| FooterError::Schema)?;
         let (def, rep) = match open.last_mut() {
@@ -434,17 +463,30 @@ fn flatten(reader: &mut Reader<'_>, elements: u32) -> Result<Vec<Leaf>, FooterEr
                 }
             }
         };
+        let before = path.len();
+        if index > 0 {
+            if !path.is_empty() {
+                path.push('.');
+            }
+            path.push_str(name);
+        }
         if children > 0 {
             open.push(Group {
                 left: children,
                 def,
                 rep,
+                path: before,
             });
         } else {
-            leaves.push(leaf(&element, def, rep)?);
+            named = named.saturating_add(path.len());
+            if named > budget {
+                return Err(FooterError::Schema);
+            }
+            leaves.push(leaf(&element, path.clone(), def, rep)?);
+            path.truncate(before);
         }
-        while open.last().is_some_and(|group| group.left == 0) {
-            open.pop();
+        while let Some(group) = open.pop_if(|group| group.left == 0) {
+            path.truncate(group.path);
         }
     }
     if !open.is_empty() {
@@ -453,12 +495,23 @@ fn flatten(reader: &mut Reader<'_>, elements: u32) -> Result<Vec<Leaf>, FooterEr
     Ok(leaves)
 }
 
-fn leaf(element: &Element<'_>, max_def: u8, max_rep: u8) -> Result<Leaf, FooterError> {
-    let name = std::str::from_utf8(element.name).map_err(|_| FooterError::Schema)?;
+fn leaf(
+    element: &Element<'_>,
+    name: String,
+    max_def: u8,
+    max_rep: u8,
+) -> Result<Leaf, FooterError> {
+    let logical = match element.logical {
+        Some(logical) => logical,
+        None => element.converted.map_or(Logical::None, |code| {
+            converted(code, element.precision, element.scale)
+        }),
+    };
     Ok(Leaf {
-        name: name.to_owned(),
+        name,
         physical: element.physical.ok_or(FooterError::Schema)?,
         type_length: element.type_length,
+        logical,
         max_def,
         max_rep,
     })
@@ -471,6 +524,12 @@ struct Element<'a> {
     type_length: Option<i32>,
     repetition: Option<i32>,
     num_children: Option<i32>,
+    /// Its `ConvertedType`, and a DECIMAL's scale and precision.
+    converted: Option<i32>,
+    scale: Option<i32>,
+    precision: Option<i32>,
+    /// Its `LogicalType`, which readers take over the converted type.
+    logical: Option<Logical>,
 }
 
 fn element<'a>(reader: &mut Reader<'a>) -> Result<Element<'a>, FooterError> {
@@ -481,6 +540,10 @@ fn element<'a>(reader: &mut Reader<'a>) -> Result<Element<'a>, FooterError> {
         type_length: None,
         repetition: None,
         num_children: None,
+        converted: None,
+        scale: None,
+        precision: None,
+        logical: None,
     };
     while let Some(field) = fields.next_field()? {
         let slot = match field.id {
@@ -488,9 +551,17 @@ fn element<'a>(reader: &mut Reader<'a>) -> Result<Element<'a>, FooterError> {
             2 => &mut element.type_length,
             3 => &mut element.repetition,
             5 => &mut element.num_children,
+            6 => &mut element.converted,
+            7 => &mut element.scale,
+            8 => &mut element.precision,
             4 => {
                 field.expect(WireType::Binary)?;
                 element.name = fields.binary()?;
+                continue;
+            }
+            10 => {
+                field.expect(WireType::Struct)?;
+                element.logical = Some(logical_type(&mut fields)?);
                 continue;
             }
             _ => {
@@ -502,6 +573,144 @@ fn element<'a>(reader: &mut Reader<'a>) -> Result<Element<'a>, FooterError> {
         *slot = Some(fields.i32()?);
     }
     Ok(element)
+}
+
+/// A `ConvertedType` by its code, with a DECIMAL's precision and scale. Its TIME and TIMESTAMP
+/// are adjusted to UTC, as the format says of them.
+fn converted(code: i32, precision: Option<i32>, scale: Option<i32>) -> Logical {
+    let integer = |bits, signed| Logical::Integer { bits, signed };
+    let time = |unit| Logical::Time { unit, utc: true };
+    let timestamp = |unit| Logical::Timestamp { unit, utc: true };
+    match code {
+        0 => Logical::String,
+        1 | 2 => Logical::Other(2),
+        3 => Logical::Other(3),
+        4 => Logical::Enum,
+        // A missing precision is no precision a DECIMAL can have.
+        5 => Logical::Decimal {
+            precision: precision.unwrap_or(0),
+            scale: scale.unwrap_or(0),
+        },
+        6 => Logical::Date,
+        7 => time(TimeUnit::Millis),
+        8 => time(TimeUnit::Micros),
+        9 => timestamp(TimeUnit::Millis),
+        10 => timestamp(TimeUnit::Micros),
+        11 => integer(8, false),
+        12 => integer(16, false),
+        13 => integer(32, false),
+        14 => integer(64, false),
+        15 => integer(8, true),
+        16 => integer(16, true),
+        17 => integer(32, true),
+        18 => integer(64, true),
+        19 => Logical::Json,
+        20 => Logical::Bson,
+        21 => Logical::Interval,
+        _ => Logical::Other(0),
+    }
+}
+
+/// A `LogicalType` union: its member, each a struct. A member WCOL does not know, or one
+/// missing what it needs, is [`Logical::Other`]; a union of no member, malformed.
+fn logical_type(reader: &mut Reader<'_>) -> Result<Logical, FooterError> {
+    let mut union = reader.structure()?;
+    let mut logical = None;
+    while let Some(field) = union.next_field()? {
+        field.expect(WireType::Struct)?;
+        let member = match field.id {
+            5 => decimal(&mut union)?,
+            7 | 8 => time(&mut union)?.map(|(unit, utc)| match field.id {
+                7 => Logical::Time { unit, utc },
+                _ => Logical::Timestamp { unit, utc },
+            }),
+            10 => integer(&mut union)?,
+            id => {
+                union.skip(WireType::Struct)?;
+                Some(match id {
+                    1 => Logical::String,
+                    4 => Logical::Enum,
+                    6 => Logical::Date,
+                    11 => Logical::Null,
+                    12 => Logical::Json,
+                    13 => Logical::Bson,
+                    14 => Logical::Uuid,
+                    15 => Logical::Float16,
+                    _ => Logical::Other(id),
+                })
+            }
+        };
+        logical = Some(member.unwrap_or(Logical::Other(field.id)));
+    }
+    logical.ok_or(FooterError::Schema)
+}
+
+/// A DECIMAL's scale (1) and precision (2).
+fn decimal(reader: &mut Reader<'_>) -> Result<Option<Logical>, FooterError> {
+    let mut fields = reader.structure()?;
+    let (mut scale, mut precision) = (None, None);
+    while let Some(field) = fields.next_field()? {
+        let slot = match field.id {
+            1 => &mut scale,
+            2 => &mut precision,
+            _ => {
+                fields.skip(field.kind)?;
+                continue;
+            }
+        };
+        field.expect(WireType::I32)?;
+        *slot = Some(fields.i32()?);
+    }
+    Ok(precision
+        .zip(scale)
+        .map(|(precision, scale)| Logical::Decimal { precision, scale }))
+}
+
+/// A TIME's or TIMESTAMP's unit (2, a union of empty structs) and whether it is adjusted to
+/// UTC (1).
+fn time(reader: &mut Reader<'_>) -> Result<Option<(TimeUnit, bool)>, FooterError> {
+    let mut fields = reader.structure()?;
+    let (mut unit, mut utc) = (None, None);
+    while let Some(field) = fields.next_field()? {
+        match field.id {
+            1 => utc = Some(field.bool_value()?),
+            2 => {
+                field.expect(WireType::Struct)?;
+                let mut units = fields.structure()?;
+                while let Some(member) = units.next_field()? {
+                    member.expect(WireType::Struct)?;
+                    units.skip(WireType::Struct)?;
+                    unit = match member.id {
+                        1 => Some(TimeUnit::Millis),
+                        2 => Some(TimeUnit::Micros),
+                        3 => Some(TimeUnit::Nanos),
+                        _ => None,
+                    };
+                }
+            }
+            _ => fields.skip(field.kind)?,
+        }
+    }
+    Ok(unit.zip(utc))
+}
+
+/// An INTEGER's width in bits (1) and whether it is signed (2).
+fn integer(reader: &mut Reader<'_>) -> Result<Option<Logical>, FooterError> {
+    let mut fields = reader.structure()?;
+    let (mut bits, mut signed) = (None, None);
+    while let Some(field) = fields.next_field()? {
+        match field.id {
+            1 => {
+                field.expect(WireType::Byte)?;
+                bits = u8::try_from(fields.i8()?).ok();
+            }
+            2 => signed = Some(field.bool_value()?),
+            _ => fields.skip(field.kind)?,
+        }
+    }
+    Ok(bits
+        .zip(signed)
+        .map(|(bits, signed)| Logical::Integer { bits, signed }))
 }
 
 #[cfg(test)]
@@ -837,6 +1046,16 @@ mod tests {
             layouts(&footer),
             [int32, required, int32, nested, nested, nested, int32]
         );
+        // Each leaf is named by its path, so no two share a name.
+        let names: Vec<_> = footer.leaves().iter().map(|c| c.name.as_str()).collect();
+        let paths = [
+            "required.a",
+            "required.b",
+            "optional.c",
+            "optional.d",
+            "list.e",
+        ];
+        assert_eq!(names, [&paths[..], &["f", "g"]].concat());
         assert_eq!(footer.column_type(0, 3), Err(Unsupported::Nested));
     }
 
@@ -996,34 +1215,244 @@ mod tests {
         }
     }
 
+    /// File metadata of only `schema` and no row group, built in a buffer large enough for
+    /// schemas too large for [`metadata`]'s.
+    fn schema_only(schema: &[El]) -> Vec<u8> {
+        let mut buffer = vec![0u8; 4 << 20];
+        let mut w = Writer::new(SliceSink::new(&mut buffer));
+        w.structure(|w| {
+            w.field_header(2, WireType::List)?;
+            w.list_header(WireType::Struct, schema.len() as u32)?;
+            for &(name, physical, _, repetition, children) in schema {
+                w.structure(|w| {
+                    physical.map_or(Ok(()), |v| w.field_i32(1, v))?;
+                    repetition.map_or(Ok(()), |v| w.field_i32(3, v))?;
+                    w.field_binary(4, name.as_bytes())?;
+                    children.map_or(Ok(()), |v| w.field_i32(5, v))
+                })?;
+            }
+            w.field_i64(3, 0)
+        })
+        .unwrap();
+        w.into_inner().as_written().to_vec()
+    }
+
     #[test]
     fn deep_nesting_does_not_overflow_the_stack() {
         let depth = 200_000;
         let mut schema = vec![group("schema", 0, 1)];
         schema.extend((0..depth).map(|_| group("g", 0, 1)));
         schema.push(leaf("a", 1, 1));
-        let bytes = {
-            let mut buffer = vec![0u8; 4 << 20];
-            let mut w = Writer::new(SliceSink::new(&mut buffer));
-            // The metadata builder's buffer is too small for this schema: written here.
-            w.structure(|w| {
-                w.field_header(2, WireType::List)?;
-                w.list_header(WireType::Struct, schema.len() as u32)?;
-                for &(name, physical, _, repetition, children) in &schema {
-                    w.structure(|w| {
-                        physical.map_or(Ok(()), |v| w.field_i32(1, v))?;
-                        repetition.map_or(Ok(()), |v| w.field_i32(3, v))?;
-                        w.field_binary(4, name.as_bytes())?;
-                        children.map_or(Ok(()), |v| w.field_i32(5, v))
-                    })?;
-                }
-                w.field_i64(3, 0)
-            })
-            .unwrap();
-            w.into_inner().as_written().to_vec()
-        };
-        let footer = read(&bytes, END).unwrap();
+        let footer = read(&schema_only(&schema), END).unwrap();
         assert_eq!(layouts(&footer), [optional(Physical::Int32)]);
+        assert_eq!(footer.leaves()[0].name.len(), 2 * depth + 1);
+    }
+
+    /// Many leaves deep in a small footer would cost the square of its size to name: past the
+    /// footer's size, or 1 MiB, the schema is refused; within it, read.
+    #[test]
+    fn leaf_paths_are_bounded_by_the_footer() {
+        let nested = |depth: usize, leaves: usize| {
+            let mut schema = vec![group("schema", 0, 1)];
+            schema.extend((1..depth).map(|_| group("g", 0, 1)));
+            schema.push(group("g", 0, leaves as i32));
+            schema.extend((0..leaves).map(|_| leaf("a", 1, 1)));
+            schema_only(&schema)
+        };
+        let footer = read(&nested(300, 300), END).unwrap();
+        assert_eq!(footer.leaves().len(), 300);
+        assert!(footer.leaves().iter().all(|leaf| leaf.name.len() == 601));
+        assert_eq!(read(&nested(1000, 1000), END), Err(FooterError::Schema));
+    }
+
+    /// File metadata of a root and one INT32 leaf `c`, with what `annotate` writes after its
+    /// other fields.
+    fn annotated(
+        annotate: impl FnOnce(&mut Writer<SliceSink<'_>>) -> Result<(), Thrift>,
+    ) -> Result<Vec<Leaf>, FooterError> {
+        let mut buffer = vec![0u8; 1 << 10];
+        let mut w = Writer::new(SliceSink::new(&mut buffer));
+        w.structure(|w| {
+            w.field_header(2, WireType::List)?;
+            w.list_header(WireType::Struct, 2)?;
+            w.structure(|w| {
+                w.field_binary(4, b"schema")?;
+                w.field_i32(5, 1)
+            })?;
+            w.structure(|w| {
+                w.field_i32(1, 1)?;
+                w.field_i32(3, 1)?;
+                w.field_binary(4, b"c")?;
+                annotate(w)
+            })
+        })
+        .unwrap();
+        schema(w.into_inner().as_written())
+    }
+
+    /// A `LogicalType` union of one member, `id`, whose struct `member` writes.
+    fn union(
+        id: i16,
+        member: impl FnOnce(&mut Writer<SliceSink<'_>>) -> Result<(), Thrift>,
+    ) -> impl FnOnce(&mut Writer<SliceSink<'_>>) -> Result<(), Thrift> {
+        move |w| w.field_struct(10, |w| w.field_struct(id, member))
+    }
+
+    fn logical(annotate: impl FnOnce(&mut Writer<SliceSink<'_>>) -> Result<(), Thrift>) -> Logical {
+        annotated(annotate).unwrap()[0].logical
+    }
+
+    #[test]
+    fn every_converted_type_is_read() {
+        use Logical as L;
+        let utc = true;
+        let integer = |bits, signed| L::Integer { bits, signed };
+        let expected = [
+            (0, L::String),
+            (1, L::Other(2)),
+            (2, L::Other(2)),
+            (3, L::Other(3)),
+            (4, L::Enum),
+            (6, L::Date),
+            (
+                7,
+                L::Time {
+                    unit: TimeUnit::Millis,
+                    utc,
+                },
+            ),
+            (
+                8,
+                L::Time {
+                    unit: TimeUnit::Micros,
+                    utc,
+                },
+            ),
+            (
+                9,
+                L::Timestamp {
+                    unit: TimeUnit::Millis,
+                    utc,
+                },
+            ),
+            (
+                10,
+                L::Timestamp {
+                    unit: TimeUnit::Micros,
+                    utc,
+                },
+            ),
+            (11, integer(8, false)),
+            (12, integer(16, false)),
+            (13, integer(32, false)),
+            (14, integer(64, false)),
+            (15, integer(8, true)),
+            (16, integer(16, true)),
+            (17, integer(32, true)),
+            (18, integer(64, true)),
+            (19, L::Json),
+            (20, L::Bson),
+            (21, L::Interval),
+            (22, L::Other(0)),
+        ];
+        for (code, want) in expected {
+            assert_eq!(logical(|w| w.field_i32(6, code)), want, "{code}");
+        }
+        let decimal = |w: &mut Writer<SliceSink<'_>>| {
+            w.field_i32(6, 5)?;
+            w.field_i32(7, 2)?;
+            w.field_i32(8, 9)
+        };
+        let want = L::Decimal {
+            precision: 9,
+            scale: 2,
+        };
+        assert_eq!(logical(decimal), want);
+        assert_eq!(logical(|_| Ok(())), L::None);
+    }
+
+    #[test]
+    fn every_logical_type_is_read_and_wins_over_the_converted_type() {
+        use Logical as L;
+        let empty = |_: &mut Writer<SliceSink<'_>>| Ok(());
+        for (id, want) in [
+            (1, L::String),
+            (2, L::Other(2)),
+            (3, L::Other(3)),
+            (4, L::Enum),
+            (6, L::Date),
+            (11, L::Null),
+            (12, L::Json),
+            (13, L::Bson),
+            (14, L::Uuid),
+            (15, L::Float16),
+            (16, L::Other(16)),
+            (17, L::Other(17)),
+            (99, L::Other(99)),
+        ] {
+            assert_eq!(logical(union(id, empty)), want, "{id}");
+        }
+        let decimal = union(5, |w| {
+            w.field_i32(1, 3)?;
+            w.field_i32(2, 18)
+        });
+        let want = L::Decimal {
+            precision: 18,
+            scale: 3,
+        };
+        assert_eq!(logical(decimal), want);
+        let integer = union(10, |w| {
+            w.field_header(1, WireType::Byte)?;
+            w.i8(16)?;
+            w.field_bool(2, false)
+        });
+        let want = L::Integer {
+            bits: 16,
+            signed: false,
+        };
+        assert_eq!(logical(integer), want);
+        for (id, unit, code) in [
+            (7, TimeUnit::Millis, 1),
+            (8, TimeUnit::Micros, 2),
+            (8, TimeUnit::Nanos, 3),
+        ] {
+            for utc in [false, true] {
+                let time = union(id, |w| {
+                    w.field_bool(1, utc)?;
+                    w.field_struct(2, |w| w.field_struct(code, |_| Ok(())))
+                });
+                let want = match id {
+                    7 => L::Time { unit, utc },
+                    _ => L::Timestamp { unit, utc },
+                };
+                // Before it, a converted TIMESTAMP_MICROS, adjusted to UTC.
+                let both = |w: &mut Writer<SliceSink<'_>>| {
+                    w.field_i32(6, 10)?;
+                    time(w)
+                };
+                assert_eq!(logical(both), want);
+            }
+        }
+    }
+
+    #[test]
+    fn a_logical_type_missing_what_it_needs_is_other_and_one_of_no_member_malformed() {
+        let integer = union(10, |w| {
+            w.field_header(1, WireType::Byte)?;
+            w.i8(32)
+        });
+        assert_eq!(logical(integer), Logical::Other(10));
+        let time = union(8, |w| w.field_bool(1, true));
+        assert_eq!(logical(time), Logical::Other(8));
+        let unit = union(7, |w| {
+            w.field_bool(1, true)?;
+            w.field_struct(2, |w| w.field_struct(9, |_| Ok(())))
+        });
+        assert_eq!(logical(unit), Logical::Other(7));
+        let decimal = union(5, |w| w.field_i32(1, 2));
+        assert_eq!(logical(decimal), Logical::Other(5));
+        let none = |w: &mut Writer<SliceSink<'_>>| w.field_struct(10, |_| Ok(()));
+        assert_eq!(annotated(none), Err(FooterError::Schema));
     }
 
     #[test]

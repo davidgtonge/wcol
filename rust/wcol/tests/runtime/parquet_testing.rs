@@ -6,10 +6,10 @@
 //! a panic, a hang or unbounded allocation. Where DuckDB refuses, as it refuses the files of a
 //! `broken` folder, WCOL must refuse too.
 //!
-//! WCOL reads a column by its physical type and ignores logical types, so some columns it
-//! answers wrongly today: [`KNOWN_WRONG`] lists each with why. An entry whose column no longer
-//! answers wrongly fails the test, so the list only shrinks. Refusing a codec, an encoding or a
-//! filter WCOL does not have is a pass.
+//! WCOL refuses a column whose logical type it does not read as the file means it. Some columns
+//! it answers wrongly today: [`KNOWN_WRONG`] lists each with why. An entry whose column no
+//! longer answers wrongly fails the test, so the list only shrinks. Refusing a codec, an
+//! encoding, a logical type or a filter WCOL does not have is a pass.
 
 #[path = "../common/counting.rs"]
 mod counting;
@@ -22,7 +22,7 @@ use std::time::Duration;
 
 use serde::Deserialize;
 use serde_json::{json, Value};
-use Why::{Footer, Logical, Statistics, Utf8};
+use Why::{Footer, Statistics, Utf8};
 
 /// DuckDB's answer to one query over one file: a line of `answers.jsonl`.
 #[derive(Deserialize)]
@@ -39,11 +39,6 @@ struct Answer {
 /// Why WCOL's answers for a column differ from DuckDB's, which decides the queries it excuses.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Why {
-    /// WCOL reads the physical values of a logical type: a DECIMAL's unscaled integer or bytes
-    /// (and one wider than 38 digits, which DuckDB reads as DOUBLE), a DATE's days, a TIME's or
-    /// TIMESTAMP's ticks, an INTERVAL's bytes, an unsigned integer as signed, a FLOAT16's two
-    /// bytes. Its counts must still be DuckDB's.
-    Logical,
     /// DuckDB refuses the file's schema or data (an invalid converted type, a codec, encoding
     /// or page it cannot read); WCOL answers from the footer alone, the row count or a lone
     /// MIN and MAX from statistics, without reading a page.
@@ -81,51 +76,8 @@ fn query(sql: &str) -> Query {
 /// Each file's columns WCOL answers wrongly today, by the file's path in `parquet-testing` and
 /// DuckDB's names for its columns ("" for the file's row count), and why.
 const KNOWN_WRONG: &[(&str, &[&str], Why)] = &[
-    ("afl/1.parquet", &["d"], Footer),
-    ("afl/2.parquet", &["d"], Footer),
-    ("afl/3.parquet", &["d"], Footer),
-    ("afl/4.parquet", &["d"], Footer),
-    ("afl/5.parquet", &["d"], Footer),
-    ("afl/6.parquet", &["d"], Footer),
-    ("afl/7.parquet", &["d"], Footer),
-    ("afl/8.parquet", &["d"], Footer),
-    ("arrow/byte_array_decimal.parquet", &["value"], Logical),
-    ("arrow/fixed_length_decimal.parquet", &["value"], Logical),
-    (
-        "arrow/fixed_length_decimal_legacy.parquet",
-        &["value"],
-        Logical,
-    ),
     ("arrow/hadoop_lz4_compressed.parquet", &["c0"], Footer),
-    ("arrow/int32_decimal.parquet", &["value"], Logical),
-    ("arrow/int64_decimal.parquet", &["value"], Logical),
-    (
-        "arrow/lineitem-arrow.parquet",
-        &["l_extendedprice", "l_discount", "l_tax"],
-        Logical,
-    ),
-    (
-        "arrow/lineitem-arrow.parquet",
-        &["l_shipdate", "l_commitdate", "l_receiptdate"],
-        Logical,
-    ),
     ("arrow/non_hadoop_lz4_compressed.parquet", &["c0"], Footer),
-    (
-        "aws1.snappy.parquet",
-        &["bill_billing_period_start_date"],
-        Logical,
-    ),
-    (
-        "aws1.snappy.parquet",
-        &["bill_billing_period_end_date"],
-        Logical,
-    ),
-    (
-        "aws1.snappy.parquet",
-        &["line_item_usage_start_date", "line_item_usage_end_date"],
-        Logical,
-    ),
-    ("bigdecimal.parquet", &["bigdec"], Logical),
     ("broken/broken_bigint.parquet", &[""], Footer),
     ("broken/broken_date.parquet", &[""], Footer),
     ("broken/broken_int.parquet", &[""], Footer),
@@ -142,120 +94,17 @@ const KNOWN_WRONG: &[(&str, &[&str], Why)] = &[
     // its ZSTD pages.
     #[cfg(feature = "zstd")]
     ("broken/dbp_empty_miniblock.parquet", &["location"], Utf8),
-    ("broken/interval_converted_type.parquet", &["i"], Logical),
     (
         "broken/issue22325_datapage_v2_zero_compressed_size.parquet",
         &["b"],
         Footer,
     ),
-    ("broken-arrow.parquet", &["column02", "column03"], Logical),
-    (
-        "bug10148-wide-decimal-stats.parquet",
-        &["CDCONO", "CDYMD8", "CDCYP2"],
-        Logical,
-    ),
     ("bug10747.parquet", &["s"], Utf8),
-    ("bug4442.parquet", &["call_date"], Logical),
-    ("bug4859.parquet", &["observed_at"], Logical),
     ("byte_stream_split.parquet", &["ints", "longs"], Footer),
-    (
-        "byte_stream_split_flba.parquet",
-        &["dec_7_3_plain", "dec_19_4_plain"],
-        Logical,
-    ),
-    (
-        "byte_stream_split_flba.parquet",
-        &["dec_38_10_plain", "float16_plain"],
-        Logical,
-    ),
-    (
-        "corrupt/decimal_stats_signed_overflow.parquet",
-        &["val"],
-        Logical,
-    ),
-    ("corrupt/interval_statistics.parquet", &["iv"], Logical),
-    (
-        "corrupt/wide_decimal_reversed_statistics.parquet",
-        &["x"],
-        Logical,
-    ),
-    (
-        "corrupt/wide_decimal_stats_overflow.parquet",
-        &["val"],
-        Logical,
-    ),
-    ("corrupt_stats.parquet", &["A", "B"], Statistics),
-    ("data-types.parquet", &["decimalval", "dateval"], Logical),
-    (
-        "date-with-timezone-int64.parquet",
-        &["COL_DATE", "COL_TIME"],
-        Logical,
-    ),
-    ("date.parquet", &["d"], Logical),
-    (
-        "date_stats.parquet",
-        &["date_val", "time_val", "timestamp_val", "timestamps_val"],
-        Logical,
-    ),
-    (
-        "date_stats.parquet",
-        &["timestampms_val", "timestampns_val"],
-        Logical,
-    ),
-    ("dbp_int32_unwrapped_deltas.parquet", &["u", "d"], Logical),
-    ("decimal/byte_array_decimal.parquet", &["value"], Logical),
-    (
-        "decimal/byte_array_decimal_empty_value.parquet",
-        &["value"],
-        Logical,
-    ),
-    ("decimal/byte_array_decimal_gt38.parquet", &["x"], Logical),
-    ("decimal/fixed_length_decimal.parquet", &["value"], Logical),
-    ("decimal/fixed_length_decimal_gt38.parquet", &["x"], Logical),
-    (
-        "decimal/fixed_length_decimal_gt38_len21.parquet",
-        &["x"],
-        Logical,
-    ),
-    (
-        "decimal/fixed_length_decimal_gt38_row_groups.parquet",
-        &["x"],
-        Logical,
-    ),
-    (
-        "decimal/fixed_length_decimal_legacy.parquet",
-        &["value"],
-        Logical,
-    ),
-    ("decimal/int32_decimal.parquet", &["value"], Logical),
-    ("decimal/int64_decimal.parquet", &["value"], Logical),
-    (
-        "decimal/int_decimal_gt38.parquet",
-        &["d32", "d64", "dict32"],
-        Logical,
-    ),
-    (
-        "decimal/pandas_decimal.parquet",
-        &["value0", "value1", "value2", "value3"],
-        Logical,
-    ),
-    ("decimal/pandas_decimal.parquet", &["value4"], Logical),
-    ("decimal_stats.parquet", &["dec4", "dec9", "dec18"], Logical),
-    ("decimals.parquet", &["l1", "l2", "l3", "l4"], Logical),
-    ("float16.parquet", &["x"], Logical),
-    ("interval_bloom_saturated_main.parquet", &["iv"], Logical),
-    ("interval_bloom_saturated_v2_0.parquet", &["iv"], Logical),
     ("invalid.parquet", &["", "X1"], Utf8),
     ("invalid_decimal/dec4_stats.parquet", &[""], Footer),
-    ("invalid_decimal/dec4_stats.parquet", &["d"], Logical),
     ("invalid_decimal/dec_pneg.parquet", &[""], Footer),
-    ("invalid_decimal/dec_s20.parquet", &["d"], Logical),
-    ("invalid_decimal/dec_s63.parquet", &["d"], Logical),
     ("invalid_decimal/dec_sneg.parquet", &[""], Footer),
-    ("invalid_time/time_h100.parquet", &["t", "tn"], Logical),
-    ("invalid_time/time_huge.parquet", &["t", "tn"], Logical),
-    ("invalid_time/time_neg.parquet", &["t", "tn"], Logical),
-    ("invalid_time/timens_h100.parquet", &["t", "tn"], Logical),
     ("invalid_utf8_dba.parquet", &["", "X1"], Utf8),
     ("invalid_utf8_dictionary.parquet", &["", "X1"], Utf8),
     ("invalid_utf8_dlba.parquet", &["", "X1"], Utf8),
@@ -267,79 +116,15 @@ const KNOWN_WRONG: &[(&str, &[&str], Why)] = &[
         &["location", "sentiment_assessment_text", "tenant_code"],
         Utf8,
     ),
-    (
-        "issue6630_1.parquet",
-        &["timestamp", "actual_time"],
-        Logical,
-    ),
-    (
-        "issue6630_2.parquet",
-        &["timestamp", "actual_time"],
-        Logical,
-    ),
-    (
-        "issue9417.parquet",
-        &["record_date", "reporting_date"],
-        Logical,
-    ),
-    (
-        "issue_5533_timestamp_ms_stats.parquet",
-        &["timestamp"],
-        Logical,
-    ),
-    ("json_convertedtype.parquet", &["BLOCK_TIMESTAMP"], Logical),
-    (
-        "negative-timetz.parquet",
-        &["col12", "col32", "col33", "col34", "col35"],
-        Logical,
-    ),
     ("oob_gzip/half_footer.parquet", &["i"], Footer),
     ("oob_gzip/no_footer.parquet", &["i"], Footer),
     ("oob_gzip/one_byte_footer.parquet", &["i"], Footer),
     ("out_of_range_stats.parquet", &["hcol0"], Statistics),
     (
-        "page_index/arrow_row_groups_v2.parquet",
-        &["dec", "ts"],
-        Logical,
-    ),
-    ("page_index/arrow_sorted.parquet", &["dec", "ts"], Logical),
-    (
-        "page_index/corrupt_offset_index_other_column.parquet",
-        &["ts"],
-        Logical,
-    ),
-    (
-        "page_index/corrupt_offset_index_swapped.parquet",
-        &["ts"],
-        Logical,
-    ),
-    ("page_index/spark_row_groups_v2.parquet", &["dt"], Logical),
-    (
-        "page_index/spark_sorted.parquet",
-        &["dt", "ts", "dec"],
-        Logical,
-    ),
-    ("pandas-date.parquet", &["foo"], Logical),
-    (
         "partition_key_understated_stats.parquet",
         &["p"],
         Statistics,
     ),
-    (
-        "spark-store.parquet",
-        &["s_rec_start_date", "s_rec_end_date", "s_gmt_offset"],
-        Logical,
-    ),
-    ("spark-store.parquet", &["s_tax_precentage"], Logical),
-    ("time-millis.parquet", &["t"], Logical),
-    ("timestamp-ms.parquet", &["Time"], Logical),
-    ("timestamp.parquet", &["Time"], Logical),
-    ("timetz-nanos.parquet", &["arbeits_beginn"], Logical),
-    ("timetz.parquet", &["tt"], Logical),
-    ("timetz_4byte_stats.parquet", &["col1", "col2"], Logical),
-    ("tz.parquet", &["TimeRecStart"], Logical),
-    ("unsigned.parquet", &["d"], Logical),
-    ("unsigned_stats.parquet", &["ubig"], Logical),
 ];
 
 /// Longer than any query takes in a debug build, many times over.
@@ -406,21 +191,10 @@ fn verdict(answer: &Answer, ours: &Result<String, String>) -> Verdict {
     }
 }
 
-/// The counts that a [`Query::Scan`] answer begins with.
-fn counts(json: &str) -> Option<Value> {
-    let answer: Value = serde_json::from_str(json).ok()?;
-    let row = answer["rows"].get(0)?.as_array()?;
-    Some(Value::Array(row.get(..2)?.to_vec()))
-}
-
-/// Whether `why` excuses WCOL's answer `json` to `answer`'s query.
-fn excused(why: Why, answer: &Answer, json: &str) -> bool {
+/// Whether `why` excuses WCOL's answer to `answer`'s query.
+fn excused(why: Why, answer: &Answer) -> bool {
     let asked = query(&answer.sql);
     match (why, &answer.rows) {
-        (Logical, Some(rows)) if asked == Query::Scan => {
-            counts(json) == counts(&json!({ "rows": rows }).to_string())
-        }
-        (Logical, _) => true,
         (Footer, None) => matches!(asked, Query::Rows | Query::Range),
         (Utf8, None) => true,
         (Statistics, Some(_)) => asked == Query::Range,
@@ -462,7 +236,7 @@ fn every_file_matches_duckdb_or_is_refused() {
         match (verdict(&answer, &ours), why, &ours) {
             (Verdict::Agrees, _, _) => agreed += 1,
             (Verdict::Refused, _, _) => refused += 1,
-            (Verdict::Wrong(_), Some(why), Ok(json)) if excused(why, &answer, json) => {
+            (Verdict::Wrong(_), Some(why), Ok(_)) if excused(why, &answer) => {
                 known += 1;
                 wrong_listed.push((answer.file.clone(), column.to_string()));
             }

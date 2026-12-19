@@ -1,6 +1,6 @@
 //! Task programs: opcodes, cursor, catalog encoding.
 
-use wcol_data::catalog::CatalogColumn;
+use wcol_data::catalog::{CatalogColumn, Logical, TimeUnit};
 use wcol_data::error::{WcolError, WcolResult};
 
 /// The first byte of every task program.
@@ -109,6 +109,51 @@ impl<'a> PlanCursor<'a> {
         crate::program::codec::exact(count, || item(self))
     }
 
+    /// A logical type as [`encode_logical`] writes it.
+    fn logical(&mut self) -> WcolResult<Logical> {
+        let flag = |byte: u8| match byte {
+            0 => Ok(false),
+            1 => Ok(true),
+            _ => Err(WcolError::from("logical type flag is invalid")),
+        };
+        let unit = |byte: u8| match byte {
+            0 => Ok(TimeUnit::Millis),
+            1 => Ok(TimeUnit::Micros),
+            2 => Ok(TimeUnit::Nanos),
+            _ => Err(WcolError::from("time unit is invalid")),
+        };
+        Ok(match self.u8()? {
+            0 => Logical::None,
+            1 => Logical::String,
+            2 => Logical::Enum,
+            3 => Logical::Json,
+            4 => Logical::Bson,
+            5 => Logical::Uuid,
+            6 => Logical::Float16,
+            7 => Logical::Null,
+            8 => Logical::Interval,
+            9 => Logical::Date,
+            10 => Logical::Integer {
+                bits: self.u8()?,
+                signed: flag(self.u8()?)?,
+            },
+            11 => Logical::Decimal {
+                precision: i32::from_le_bytes(self.array()?),
+                scale: i32::from_le_bytes(self.array()?),
+            },
+            12 => Logical::Time {
+                unit: unit(self.u8()?)?,
+                utc: flag(self.u8()?)?,
+            },
+            13 => Logical::Timestamp {
+                unit: unit(self.u8()?)?,
+                utc: flag(self.u8()?)?,
+            },
+            14 => Logical::Other(i16::from_le_bytes(self.array()?)),
+            _ => return Err(WcolError::from("logical type is invalid")),
+        })
+    }
+
     pub fn catalog(&mut self) -> WcolResult<Vec<CatalogColumn>> {
         use wcol_data::catalog::ColumnKind;
         self.list(|cur| {
@@ -126,6 +171,7 @@ impl<'a> PlanCursor<'a> {
                 1 => true,
                 _ => return Err(WcolError::from("column null proof is invalid")),
             };
+            let logical = cur.logical()?;
             let name_len = u16::from_le_bytes(cur.array()?) as usize;
             let name_bytes = cur.bytes(name_len)?;
             let name = std::str::from_utf8(name_bytes)
@@ -136,11 +182,47 @@ impl<'a> PlanCursor<'a> {
                 kind,
                 physical,
                 type_length,
+                logical,
                 max_def,
                 max_rep,
                 null_free,
             })
         })
+    }
+}
+
+/// A column's logical type: a tag, then what its kind needs.
+fn encode_logical(out: &mut Vec<u8>, logical: Logical) {
+    let unit = |unit| match unit {
+        TimeUnit::Millis => 0u8,
+        TimeUnit::Micros => 1,
+        TimeUnit::Nanos => 2,
+    };
+    match logical {
+        Logical::None => out.push(0),
+        Logical::String => out.push(1),
+        Logical::Enum => out.push(2),
+        Logical::Json => out.push(3),
+        Logical::Bson => out.push(4),
+        Logical::Uuid => out.push(5),
+        Logical::Float16 => out.push(6),
+        Logical::Null => out.push(7),
+        Logical::Interval => out.push(8),
+        Logical::Date => out.push(9),
+        Logical::Integer { bits, signed } => out.extend_from_slice(&[10, bits, u8::from(signed)]),
+        Logical::Decimal { precision, scale } => {
+            out.push(11);
+            out.extend_from_slice(&precision.to_le_bytes());
+            out.extend_from_slice(&scale.to_le_bytes());
+        }
+        Logical::Time { unit: u, utc } => out.extend_from_slice(&[12, unit(u), u8::from(utc)]),
+        Logical::Timestamp { unit: u, utc } => {
+            out.extend_from_slice(&[13, unit(u), u8::from(utc)]);
+        }
+        Logical::Other(member) => {
+            out.push(14);
+            out.extend_from_slice(&member.to_le_bytes());
+        }
     }
 }
 
@@ -157,6 +239,7 @@ pub fn encode_catalog(out: &mut Vec<u8>, catalog: &[CatalogColumn]) {
         out.push(column.max_def);
         out.push(column.max_rep);
         out.push(u8::from(column.null_free));
+        encode_logical(out, column.logical);
         let name = column.name.as_bytes();
         out.extend_from_slice(&(name.len() as u16).to_le_bytes());
         out.extend_from_slice(name);
@@ -184,4 +267,64 @@ pub fn plan_header(op: u8) -> Vec<u8> {
     out.extend_from_slice(&1u32.to_le_bytes());
     out.push(op);
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wcol_data::catalog::ColumnKind;
+
+    #[test]
+    fn the_catalog_carries_every_logical_type() {
+        let column = |logical| CatalogColumn {
+            name: "a.b".into(),
+            kind: ColumnKind::Number,
+            physical: 1,
+            type_length: 0,
+            logical,
+            max_def: 1,
+            max_rep: 0,
+            null_free: false,
+        };
+        let catalog: Vec<_> = [
+            Logical::None,
+            Logical::String,
+            Logical::Enum,
+            Logical::Json,
+            Logical::Bson,
+            Logical::Uuid,
+            Logical::Float16,
+            Logical::Null,
+            Logical::Interval,
+            Logical::Date,
+            Logical::Integer {
+                bits: 32,
+                signed: false,
+            },
+            Logical::Decimal {
+                precision: 18,
+                scale: -3,
+            },
+            Logical::Time {
+                unit: TimeUnit::Nanos,
+                utc: true,
+            },
+            Logical::Timestamp {
+                unit: TimeUnit::Millis,
+                utc: false,
+            },
+            Logical::Other(-2),
+        ]
+        .into_iter()
+        .map(column)
+        .collect();
+        let mut wire = Vec::new();
+        encode_catalog(&mut wire, &catalog);
+        assert_eq!(PlanCursor::new(&wire).catalog().unwrap(), catalog);
+        // A unit past NANOS is no unit.
+        let timestamp = [13, 0, 0, 3, 0, b'a', b'.', b'b'];
+        let at = wire.windows(8).position(|w| w == timestamp).unwrap();
+        wire[at + 1] = 3;
+        assert!(PlanCursor::new(&wire).catalog().is_err());
+    }
 }

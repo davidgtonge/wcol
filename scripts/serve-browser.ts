@@ -49,7 +49,7 @@ export function rangeServer(roots: readonly Root[]): http.Server {
   return http.createServer((request, response) => {
     response.setHeader("Access-Control-Allow-Origin", "*");
     response.setHeader("Access-Control-Allow-Headers", "Range");
-    response.setHeader("Access-Control-Expose-Headers", "Content-Range, Content-Length, Accept-Ranges");
+    response.setHeader("Access-Control-Expose-Headers", "Content-Range, Content-Length, Accept-Ranges, ETag");
     response.setHeader("Cache-Control", "no-store");
     if (request.method === "OPTIONS") {
       response.writeHead(204).end();
@@ -64,8 +64,10 @@ export function rangeServer(roots: readonly Root[]): http.Server {
       response.writeHead(404).end("not found");
       return;
     }
-    const size = fs.statSync(file).size;
+    const { size, ino, mtimeMs } = fs.statSync(file);
     response.setHeader("Accept-Ranges", "bytes");
+    // The file's version, which the worker keeps its footer under.
+    response.setHeader("ETag", `"${ino}-${size}-${mtimeMs}"`);
     response.setHeader("Content-Type", TYPES[path.extname(file)] ?? "application/octet-stream");
     const header = request.headers.range;
     const range = header === undefined ? { start: 0, end: size - 1 } : rangeOf(header, size);

@@ -581,6 +581,7 @@ version = "0.1.0"
 dependencies = [
  "compact-parquet-thrift",
  "regex-automata",
+ "regex-syntax",
  "wcol-aggregate",
  "wcol-data",
  "wcol-parquet",

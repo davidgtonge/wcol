@@ -4,7 +4,8 @@ use wcol_parquet::codec::Codec;
 use wcol_parquet::encoding::Physical;
 use wcol_parquet::footer::Unsupported;
 
-const ZSTD: i32 = 6;
+/// LZ4_RAW: a codec no build decodes.
+const LZ4_RAW: i32 = 7;
 
 fn reads() -> Reads {
     Reads {
@@ -50,12 +51,12 @@ fn the_footer_says_which_columns_and_chunks_the_scanner_cannot_scan() {
 
     let mut groups = two_row_groups();
     for chunk in groups.iter_mut().flat_map(|group| &mut group.chunks) {
-        chunk.codec = ZSTD;
+        chunk.codec = LZ4_RAW;
     }
     let footer = groups_footer(&groups, None, &catalog()).unwrap();
     assert_eq!(
         footer.footer.column_type(1, 0),
-        Err(Unsupported::Codec(ZSTD))
+        Err(Unsupported::Codec(LZ4_RAW))
     );
 }
 
@@ -256,15 +257,15 @@ fn share_what_the_limit_leaves(held: Dictionaries) {
 
 #[test]
 fn a_scan_that_scanner_v2_cannot_run_is_an_error() {
-    let mut zstd = two_row_groups();
-    zstd[1].chunks[0].codec = ZSTD;
-    let footer = groups_footer(&zstd, None, &catalog()).unwrap();
+    let mut lz4 = two_row_groups();
+    lz4[1].chunks[0].codec = LZ4_RAW;
+    let footer = groups_footer(&lz4, None, &catalog()).unwrap();
     assert!(matches!(
         size_scan(&footer, reads(), 1024, Dictionaries::Lent, SCAN_BYTES_LIMIT),
         Err(Unscannable::Scanner(Error::Unsupported {
             column: 1,
             row_group: Some(1),
-            why: Unsupported::Codec(ZSTD),
+            why: Unsupported::Codec(LZ4_RAW),
         }))
     ));
 }

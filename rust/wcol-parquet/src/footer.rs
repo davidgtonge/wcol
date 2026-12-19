@@ -846,12 +846,12 @@ mod tests {
             schema[1] = leaf("time", 3, 0);
             groups[0].1[0].physical = Some(3);
             groups[1].1[0].physical = Some(3);
-            groups[1].1[2].codec = Some(6);
+            groups[1].1[2].codec = Some(7);
         })
         .unwrap();
         assert_eq!(footer.layout(0), Err(Unsupported::Physical(3)));
         assert_eq!(footer.column_type(0, 0), Err(Unsupported::Physical(3)));
-        assert_eq!(footer.column_type(1, 2), Err(Unsupported::Codec(6)));
+        assert_eq!(footer.column_type(1, 2), Err(Unsupported::Codec(7)));
         assert!(footer.column_type(0, 2).is_ok());
     }
 

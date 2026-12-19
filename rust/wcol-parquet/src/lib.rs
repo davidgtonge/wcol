@@ -712,6 +712,7 @@ impl Zeroable for u8 {}
 impl Zeroable for u32 {}
 impl Zeroable for i32 {}
 impl Zeroable for i64 {}
+impl Zeroable for u64 {}
 impl Zeroable for f32 {}
 impl Zeroable for f64 {}
 
@@ -1388,6 +1389,9 @@ pub enum Malformed {
     PageSize,
     /// A gzip member with a bad header, corrupt DEFLATE data, or bytes after it.
     Gzip,
+    /// A ZSTD frame libzstd rejects: a bad header or block, a window larger than the format
+    /// allows, or bytes after the last frame that are not one.
+    Zstd,
     /// A checksum that does not match its data.
     Checksum,
     /// A page header that does not parse, lacks a field, or contradicts itself or its column.

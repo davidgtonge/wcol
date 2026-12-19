@@ -908,10 +908,10 @@ fn unsupported_columns_and_chunks_are_errors() {
                 file::Unreadable::Codec {
                     row_group,
                     column,
-                    code: 6,
+                    code: 7,
                 },
                 Some(row_group),
-                Unsupported::Codec(6),
+                Unsupported::Codec(7),
             ),
         ];
         for (unreadable, row_group, why) in cases {

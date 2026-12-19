@@ -6,6 +6,7 @@
 
 use std::fs::File;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use std::time::Duration;
 
@@ -42,8 +43,8 @@ pub fn footer_bytes(file: &[u8]) -> &[u8] {
     &file[n - 8 - len..n - 8]
 }
 
-pub fn footer(file: &[u8]) -> Plan {
-    plan_footer(footer_bytes(file), file.len() as u64).unwrap()
+pub fn footer(file: &[u8]) -> Arc<Plan> {
+    Arc::new(plan_footer(footer_bytes(file), file.len() as u64).unwrap())
 }
 
 /// `body` planned for the native host, whose edges between slots move between threads.
@@ -59,7 +60,7 @@ pub fn plan(body: &str, files: &[&[u8]], nodes: u32, batch_rows: u32) -> WcolRes
     let body = &for_native(body);
     let (request, sources) = job_sources(body)?;
     assert_eq!(sources.len(), files.len());
-    let footers: Vec<Plan> = files.iter().map(|file| footer(file)).collect();
+    let footers: Vec<_> = files.iter().map(|file| footer(file)).collect();
     plan_job(&request, &footers, nodes, batch_rows, None, None, body)
 }
 

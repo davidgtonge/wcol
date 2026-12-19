@@ -40,6 +40,7 @@ function counted(source: QuerySource): QuerySource & { reads(): number; bytes():
   let bytes = 0;
   return {
     size: source.size,
+    version: source.version,
     read: async (offset, length) => {
       const out = await source.read(offset, length);
       reads += 1;
@@ -51,12 +52,13 @@ function counted(source: QuerySource): QuerySource & { reads(): number; bytes():
   };
 }
 
-/** Run `request` over `source`; resolves with the answer's JSON text. */
+/** Run `request` over `source`, its footer from `footer`; resolves with the answer's JSON text. */
 export async function runBrowserQuery(
   wasm: QueryWasm,
   profile: BrowserProfile,
   request: QueryRequest,
   source: QuerySource,
+  footer: (source: QuerySource) => Promise<Uint8Array>,
   yieldNow: () => Promise<void>,
 ): Promise<{ text: string; stats: QueryStats }> {
   const reader = counted(source);
@@ -78,6 +80,7 @@ export async function runBrowserQuery(
     await yieldNow();
   };
   const host: QueryHost = {
+    footer,
     admit: (plan) => admit(profile, plan),
     run: (graph) => {
       running = [coordinator];

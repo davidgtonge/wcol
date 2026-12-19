@@ -77,13 +77,15 @@ export function asText(rows: readonly unknown[][]): string[][] {
 
 /**
  * DuckDB over one local Parquet file as `hits`. Capped: an uncapped DuckDB oracle on full
- * hits once exhausted the machine. `threads` fixes its thread count, as a benchmark does.
+ * hits once exhausted the machine. `threads` fixes its thread count, as a benchmark does. It
+ * keeps the file's Parquet metadata between queries, as WCOL's native hosts keep its footer.
  */
 export async function localDuckDb(file: string, threads?: number): Promise<(sql: string) => Promise<string[][]>> {
   const { DuckDBInstance } = await import("@duckdb/node-api");
   const duck = await (await DuckDBInstance.create(":memory:")).connect();
   await duck.run(`SET memory_limit='${process.env.ORACLE_MEMORY ?? "4GB"}'`);
   if (threads !== undefined) await duck.run(`SET threads=${threads}`);
+  await duck.run("SET parquet_metadata_cache=true");
   await duck.run(`CREATE VIEW hits AS SELECT * FROM read_parquet('${file.replaceAll("'", "''")}')`);
   return async (sql) => asText((await duck.runAndReadAll(sql)).getRows() as unknown[][]);
 }

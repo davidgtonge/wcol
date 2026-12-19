@@ -277,6 +277,16 @@ pub unsafe extern "C" fn wcs_sp_out_done(p: *mut StreamPoolHandle, port: u32) ->
     (*p).0.output_done(port)
 }
 
+/// The next output port with news, or -1 for none: the only ports whose waits the host checks
+/// ([`StreamPoolSession::changed_output`]).
+#[no_mangle]
+pub unsafe extern "C" fn wcs_sp_out_changed(p: *mut StreamPoolHandle) -> i32 {
+    if p.is_null() {
+        return -1;
+    }
+    (*p).0.changed_output().map_or(-1, |port| port as i32)
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn wcs_sp_read_at_ticket(p: *mut StreamPoolHandle) -> u32 {
     if p.is_null() {
@@ -512,7 +522,7 @@ pub unsafe extern "C" fn wcs_sp_spill_complete(p: *mut StreamPoolHandle, ok: u32
 }
 
 /// Length of [`STREAM_POOL_FFI`]; crates that keep the symbols alive size their copy by it.
-pub const STREAM_POOL_FFI_LEN: usize = 35;
+pub const STREAM_POOL_FFI_LEN: usize = 36;
 
 /// The stream pool's exports, kept alive by the node and coordinator cdylibs beside
 /// `crate::ffi::memory::NODE_EXPORTED_FFI`.
@@ -534,6 +544,7 @@ pub static STREAM_POOL_FFI: [FfiSymbol; STREAM_POOL_FFI_LEN] = [
     FfiSymbol::of(wcs_sp_out_ptr as *const ()),
     FfiSymbol::of(wcs_sp_out_release as *const ()),
     FfiSymbol::of(wcs_sp_out_done as *const ()),
+    FfiSymbol::of(wcs_sp_out_changed as *const ()),
     FfiSymbol::of(wcs_sp_read_at_ticket as *const ()),
     FfiSymbol::of(wcs_sp_read_at_source as *const ()),
     FfiSymbol::of(wcs_sp_read_at_offset as *const ()),

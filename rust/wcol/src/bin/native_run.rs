@@ -93,7 +93,8 @@ fn run(args: &Args) -> Result<String, String> {
         &job,
         executor,
         args.budget,
-    )?;
+    )
+    .map_err(|why| why.to_string())?;
     let tasks: usize = ran.graphs.iter().map(|graph| graph.kinds.len()).sum();
     let on = match args.threads {
         0 => "one thread".to_string(),

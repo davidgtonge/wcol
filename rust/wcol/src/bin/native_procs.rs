@@ -191,8 +191,9 @@ fn run_on_procs(
     let ran = run_job_on(request, job, |exec| {
         let ran = run_procs(exec, &sources, &procs, budget).map_err(|err| err.to_string())?;
         graphs.push(procs_graph(exec, &ran));
-        Ok::<ProcsRun, String>(ran)
-    })?;
+        Ok(ran)
+    })
+    .map_err(|err| err.to_string())?;
     let mut run = Map::new();
     run.insert("coordinator_cpu_ms".into(), json!(ms(usage().cpu - cpu)));
     run.insert("graphs".into(), Value::Array(graphs));
@@ -266,7 +267,8 @@ fn run_on_threads(
         job,
         Executor::Threads(Threads::new(workers)),
         args.budget,
-    )?;
+    )
+    .map_err(|why| why.to_string())?;
     let graphs: Vec<Value> = ran.graphs.iter().map(threads_graph).collect();
     let mut run = Map::new();
     let usage = usage();

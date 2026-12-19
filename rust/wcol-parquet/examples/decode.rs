@@ -17,7 +17,7 @@ use std::hint::black_box;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use wcol_parquet::codec::Decompressor;
+use wcol_parquet::codec::{Codec, Decompressor};
 use wcol_parquet::encoding::{Encoding, Physical};
 use wcol_parquet::page;
 use wcol_parquet::page::{ColumnType, DataPage, Kind, Out};
@@ -204,7 +204,12 @@ fn main() {
         .max()
         .unwrap();
     let mut buffers = Buffers::new(largest as usize);
-    let mut decompressor = Decompressor::default();
+    let codecs = file
+        .plan
+        .chunks
+        .iter()
+        .map(|c| Codec::from_code(c.pages.codec).unwrap());
+    let mut decompressor = Decompressor::new(codecs).unwrap();
     let mut totals: BTreeMap<String, Duration> = BTreeMap::new();
     for (leaf, spec) in file.plan.leaves.iter().enumerate() {
         let chunks: Vec<_> = file.chunks(leaf).collect();

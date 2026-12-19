@@ -109,7 +109,7 @@ impl File {
 /// A file of 1 to 4 row groups, some perhaps of no rows, of 1 to 4 columns of random types,
 /// each chunk with a codec of its own.
 pub fn file(rng: &mut Rng) -> File {
-    let codecs = [Codec::Uncompressed, Codec::Snappy, Codec::Gzip];
+    let codecs = [Codec::Uncompressed, Codec::Snappy, Codec::Gzip, Codec::Zstd];
     let layouts: Vec<(Physical, bool)> = (0..1 + rng.below(4))
         .map(|_| (physical(rng), !rng.one_in(4)))
         .collect();
@@ -132,7 +132,7 @@ pub fn file(rng: &mut Rng) -> File {
             let column = ColumnType {
                 physical,
                 optional,
-                codec: codecs[rng.below(3) as usize],
+                codec: codecs[rng.below(4) as usize],
             };
             let nulls = match optional {
                 true => [0, 1, 3, 10, 100][rng.below(5) as usize],
@@ -375,7 +375,7 @@ fn metadata(
             column,
             code,
         }) if (row_group, column) == (g, c) => code,
-        _ => codec as i32,
+        _ => codec.code(),
     };
     let mut buffer = vec![0u8; 1 << 16];
     let mut w = Writer::new(SliceSink::new(&mut buffer));

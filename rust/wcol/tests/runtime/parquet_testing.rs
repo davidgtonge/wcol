@@ -103,6 +103,10 @@ const KNOWN_WRONG: &[(&str, &[&str], Why)] = &[
     ("broken/broken_usmallint.parquet", &[""], Footer),
     ("broken/broken_utinyint.parquet", &[""], Footer),
     ("broken/dbp_empty_miniblock.parquet", &[""], Utf8),
+    // Its statistics cut UTF-8 short, and DuckDB refuses them; WCOL reads its text whole from
+    // its ZSTD pages.
+    #[cfg(feature = "zstd")]
+    ("broken/dbp_empty_miniblock.parquet", &["location"], Utf8),
     (
         "broken/issue22325_datapage_v2_zero_compressed_size.parquet",
         &["b"],
@@ -123,6 +127,13 @@ const KNOWN_WRONG: &[(&str, &[&str], Why)] = &[
     ("invalid_utf8_dictionary.parquet", &["", "X1"], Utf8),
     ("invalid_utf8_dlba.parquet", &["", "X1"], Utf8),
     ("invalid_utf8_stats.parquet", &[""], Utf8),
+    // As `dbp_empty_miniblock.parquet`: DuckDB refuses the statistics' cut UTF-8.
+    #[cfg(feature = "zstd")]
+    (
+        "invalid_utf8_stats.parquet",
+        &["location", "sentiment_assessment_text", "tenant_code"],
+        Utf8,
+    ),
     ("oob_gzip/half_footer.parquet", &["i"], Footer),
     ("oob_gzip/no_footer.parquet", &["i"], Footer),
     ("oob_gzip/one_byte_footer.parquet", &["i"], Footer),

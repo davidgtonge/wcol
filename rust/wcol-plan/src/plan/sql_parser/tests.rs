@@ -1,4 +1,5 @@
 use super::*;
+use wcol_predicate::CmpOp;
 
 #[test]
 fn parse_simple_count() {
@@ -325,7 +326,7 @@ fn parse_case_when() {
     assert_eq!(branches.len(), 1);
     assert!(matches!(branches[0].0, Expr::And(..)));
     assert_eq!(branches[0].1, Expr::Ident(Ident("Referer")));
-    assert_eq!(otherwise.as_deref(), Some(&Expr::Str("")));
+    assert_eq!(otherwise.as_deref(), Some(&Expr::Str("".into())));
     assert_eq!(q.select[0].alias, Some(Ident("Src")));
 
     let q =
@@ -392,7 +393,7 @@ fn date_literal_is_its_string() {
     let Some(Expr::Compare { right, .. }) = &q.where_ else {
         panic!("expected comparison")
     };
-    assert_eq!(right.as_ref(), &Expr::Str("2013-07-01"));
+    assert_eq!(right.as_ref(), &Expr::Str("2013-07-01".into()));
 }
 
 #[test]
@@ -401,12 +402,55 @@ fn rejects_malformed_string_literals() {
         "SELECT COUNT(*) FROM hits WHERE URL = 'abc",
         "SELECT COUNT(*) FROM hits WHERE URL = 'é",
         "SELECT COUNT(*) FROM hits WHERE URL = '",
-        "SELECT COUNT(*) FROM hits WHERE Title = 'it''s'",
+        "SELECT COUNT(*) FROM hits WHERE Title = 'it''s",
     ] {
         assert!(parse_sql_v0(sql).is_err(), "accepted {sql}");
     }
     let q = parse_sql_v0("SELECT COUNT(*) FROM hits WHERE URL = 'é'").unwrap();
     assert!(q.where_.is_some());
+}
+
+#[test]
+fn a_doubled_quote_in_a_string_is_one_quote() {
+    for (sql, value) in [
+        ("SELECT COUNT(*) FROM t WHERE s = 'it''s'", "it's"),
+        ("SELECT COUNT(*) FROM t WHERE s = ''''", "'"),
+        ("SELECT COUNT(*) FROM t WHERE s = 'a''''b'", "a''b"),
+        ("SELECT COUNT(*) FROM t WHERE s = ''", ""),
+    ] {
+        let q = parse_sql_v0(sql).unwrap();
+        let Some(Expr::Compare { right, .. }) = &q.where_ else {
+            panic!("{sql}: expected comparison")
+        };
+        assert_eq!(right.as_ref(), &Expr::Str(value.into()), "{sql}");
+    }
+}
+
+#[test]
+fn a_quoted_identifier_is_a_name_and_never_a_keyword() {
+    let q = parse_sql_v0(
+        "SELECT \"CounterID\", \"count\", \"Search Phrase\" AS \"from\" FROM \"hits\" \
+         WHERE \"select\" = 1",
+    )
+    .unwrap();
+    let names: Vec<_> = q.select.iter().map(|item| item.expr.clone()).collect();
+    assert_eq!(
+        names,
+        ["CounterID", "count", "Search Phrase"].map(|name| Expr::Ident(Ident(name)))
+    );
+    assert_eq!(q.select[2].alias, Some(Ident("from")));
+    assert_eq!(q.from, Ident("hits"));
+    let Some(Expr::Compare { left, .. }) = &q.where_ else {
+        panic!("expected comparison")
+    };
+    assert_eq!(left.as_ref(), &Expr::Ident(Ident("select")));
+    for sql in [
+        "SELECT \"a FROM t",
+        "SELECT \"\" FROM t",
+        "SELECT \"a\"\"b\" FROM t",
+    ] {
+        assert!(parse_sql_v0(sql).is_err(), "accepted {sql}");
+    }
 }
 
 #[test]
@@ -441,4 +485,171 @@ fn rejects_oversized_and_deeply_nested_sql() {
         "x".repeat(70_000)
     );
     assert!(parse_sql_v0(&long).is_err());
+}
+
+#[test]
+fn comments_are_whitespace() {
+    for sql in [
+        "SELECT COUNT(*) FROM hits -- every row",
+        "SELECT COUNT(*) FROM hits WHERE CounterID = 38 --1",
+        "SELECT /* all */ COUNT(*) FROM hits",
+        "SELECT COUNT(*) /* a -- b */ FROM hits /**/",
+        "-- leading\nSELECT COUNT(*)\n-- between\nFROM hits --",
+    ] {
+        let q = parse_sql_v0(sql).unwrap_or_else(|err| panic!("{sql}: {err:?}"));
+        assert_eq!(q.from.0, "hits", "{sql}");
+    }
+    // A comment ends a token, and `-` before a number is still a minus.
+    let q = parse_sql_v0("SELECT SUM(ResolutionWidth --100\n) FROM hits").unwrap();
+    assert!(
+        matches!(&q.select[0].expr, Expr::Agg { arg, .. } if **arg == Expr::Ident(Ident("ResolutionWidth")))
+    );
+    let q = parse_sql_v0("SELECT COUNT(*) FROM t WHERE a = - 1").unwrap();
+    assert!(matches!(q.where_, Some(Expr::Compare { .. })));
+    for sql in [
+        "SELECT COUNT(*) FROM hits /* open",
+        "SELECT COUNT(*) FROM hits /*/",
+    ] {
+        assert!(parse_sql_v0(sql).is_err(), "accepted {sql}");
+    }
+}
+
+#[test]
+fn bang_equals_is_not_equal() {
+    for sql in [
+        "SELECT COUNT(*) FROM t WHERE a != 0",
+        "SELECT COUNT(*) FROM t WHERE a<>0",
+    ] {
+        let q = parse_sql_v0(sql).unwrap();
+        assert!(
+            matches!(
+                q.where_,
+                Some(Expr::Compare {
+                    op: CmpOp::NotEq,
+                    ..
+                })
+            ),
+            "{sql}"
+        );
+    }
+    for sql in [
+        "SELECT COUNT(*) FROM t WHERE a ! = 0",
+        "SELECT COUNT(*) FROM t WHERE !a",
+    ] {
+        assert!(parse_sql_v0(sql).is_err(), "accepted {sql}");
+    }
+}
+
+#[test]
+fn a_table_alias_and_columns_named_with_a_table() {
+    let q = parse_sql_v0("SELECT h.URL FROM hits AS h").unwrap();
+    assert_eq!((q.from, q.alias), (Ident("hits"), Some(Ident("h"))));
+    assert_eq!(
+        q.select[0].expr,
+        Expr::Qualified {
+            table: Ident("h"),
+            column: Ident("URL")
+        }
+    );
+    let q = parse_sql_v0("SELECT COUNT(*) FROM hits h WHERE \"h\".\"a\" = 1 LIMIT 1").unwrap();
+    assert_eq!(q.alias, Some(Ident("h")));
+    let q = parse_sql_v0("SELECT COUNT(*) FROM hits WHERE a = 1").unwrap();
+    assert_eq!(q.alias, None);
+    for sql in [
+        "SELECT h. FROM hits h",
+        "SELECT COUNT(*) FROM hits AS",
+        "SELECT a.b.c FROM t",
+        "SELECT COUNT(*) FROM hits h k",
+        "SELECT h.* FROM hits h",
+    ] {
+        assert!(parse_sql_v0(sql).is_err(), "accepted {sql}");
+    }
+}
+
+#[test]
+fn or_binds_looser_than_and_and_not_tighter() {
+    let q = parse_sql_v0("SELECT COUNT(*) FROM t WHERE a = 1 AND b = 2 OR NOT c = 3 AND d = 4")
+        .unwrap();
+    let Some(Expr::Or(left, right)) = &q.where_ else {
+        panic!("expected OR, got {:?}", q.where_)
+    };
+    assert!(matches!(left.as_ref(), Expr::And(..)));
+    let Expr::And(not, _) = right.as_ref() else {
+        panic!("expected AND, got {right:?}")
+    };
+    assert!(matches!(not.as_ref(), Expr::Not(_)));
+    let q = parse_sql_v0("SELECT COUNT(*) FROM t WHERE NOT (a = 1 OR b = 2)").unwrap();
+    assert!(matches!(&q.where_, Some(Expr::Not(inner)) if matches!(**inner, Expr::Or(..))));
+    let q = parse_sql_v0("SELECT CASE WHEN a = 1 OR b = 2 THEN c END FROM t HAVING x = 1 OR y = 2")
+        .unwrap();
+    assert!(matches!(q.having, Some(Expr::Or(..))));
+    let nots = format!(
+        "SELECT COUNT(*) FROM t WHERE {}a = 1",
+        "NOT ".repeat(10_000)
+    );
+    assert!(parse_sql_v0(&nots).is_err());
+    for sql in [
+        "SELECT COUNT(*) FROM t WHERE a = 1 OR",
+        "SELECT COUNT(*) FROM t WHERE NOT",
+        "SELECT COUNT(*) FROM t WHERE OR a = 1",
+    ] {
+        assert!(parse_sql_v0(sql).is_err(), "accepted {sql}");
+    }
+}
+
+#[test]
+fn between_takes_expressions_and_its_own_and() {
+    let q = parse_sql_v0("SELECT COUNT(*) FROM t WHERE a NOT BETWEEN 1 + 1 AND b - 2 AND c = 3")
+        .unwrap();
+    let Some(Expr::And(between, _)) = &q.where_ else {
+        panic!("expected AND, got {:?}", q.where_)
+    };
+    let Expr::Between { low, negated, .. } = between.as_ref() else {
+        panic!("expected BETWEEN, got {between:?}")
+    };
+    assert!(*negated && matches!(low.as_ref(), Expr::Binary { .. }));
+    for sql in [
+        "SELECT COUNT(*) FROM t WHERE a BETWEEN 1",
+        "SELECT COUNT(*) FROM t WHERE a BETWEEN 1 OR 2",
+        "SELECT COUNT(*) FROM t WHERE a BETWEEN AND 2",
+    ] {
+        assert!(parse_sql_v0(sql).is_err(), "accepted {sql}");
+    }
+}
+
+#[test]
+fn is_null_and_is_not_null() {
+    for (sql, negated) in [
+        ("SELECT COUNT(*) FROM t WHERE a IS NULL", false),
+        ("SELECT COUNT(*) FROM t WHERE a is not null", true),
+    ] {
+        let q = parse_sql_v0(sql).unwrap();
+        assert!(
+            matches!(&q.where_, Some(Expr::IsNull { negated: n, .. }) if *n == negated),
+            "{sql}"
+        );
+    }
+    for sql in [
+        "SELECT COUNT(*) FROM t WHERE a IS",
+        "SELECT COUNT(*) FROM t WHERE a IS NOT",
+        "SELECT COUNT(*) FROM t WHERE a IS 1",
+        "SELECT COUNT(*) FROM t WHERE a NOT IS NULL",
+    ] {
+        assert!(parse_sql_v0(sql).is_err(), "accepted {sql}");
+    }
+}
+
+#[test]
+fn select_distinct() {
+    let q = parse_sql_v0("SELECT DISTINCT a, b FROM t").unwrap();
+    assert!(q.distinct);
+    assert_eq!(q.select.len(), 2);
+    assert!(!parse_sql_v0("SELECT a FROM t").unwrap().distinct);
+    // DISTINCT inside COUNT is the aggregate's.
+    assert!(
+        !parse_sql_v0("SELECT COUNT(DISTINCT a) FROM t")
+            .unwrap()
+            .distinct
+    );
+    assert!(parse_sql_v0("SELECT DISTINCT FROM t").is_err());
 }

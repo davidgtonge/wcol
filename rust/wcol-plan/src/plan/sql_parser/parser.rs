@@ -1,6 +1,7 @@
 //! Recursive-descent parser from tokens to the syntax tree.
 
 use super::*;
+use std::borrow::Cow;
 use wcol_predicate::CmpOp;
 
 /// SQL arrives over HTTP, and the parser and planner recurse over the tree, so input size,
@@ -82,15 +83,21 @@ impl<'a> Parser<'a> {
 
     pub(super) fn parse_select(&mut self) -> PResult<Query<'a>> {
         self.expect(TokKind::KwSelect)?;
+        let distinct = self.eat(TokKind::KwDistinct)?;
         let select = self.parse_select_list()?;
 
         self.expect(TokKind::KwFrom)?;
         let from = self.parse_ident()?;
+        let alias = if self.eat(TokKind::KwAs)? || self.cur.kind == TokKind::Ident {
+            Some(self.parse_ident()?)
+        } else {
+            None
+        };
 
         // Optional clauses
         let where_ = if self.cur.kind == TokKind::KwWhere {
             self.bump()?;
-            Some(self.parse_and_predicate()?)
+            Some(self.parse_or_predicate()?)
         } else {
             None
         };
@@ -104,7 +111,7 @@ impl<'a> Parser<'a> {
 
         let having = if self.cur.kind == TokKind::KwHaving {
             self.bump()?;
-            Some(self.parse_and_predicate()?)
+            Some(self.parse_or_predicate()?)
         } else {
             None
         };
@@ -132,8 +139,10 @@ impl<'a> Parser<'a> {
         }
 
         Ok(Query {
+            distinct,
             select,
             from,
+            alias,
             where_,
             group_by,
             having,
@@ -167,7 +176,7 @@ impl<'a> Parser<'a> {
                 "model_type" => {
                     let value = self.expect(TokKind::Str)?;
                     saw_model_type = true;
-                    if !unquote(value.lex).eq_ignore_ascii_case("kmeans") {
+                    if !string_value(value.lex).eq_ignore_ascii_case("kmeans") {
                         return Err(ParseError {
                             msg: "only model_type 'kmeans' is supported",
                             at: value.start,
@@ -313,6 +322,17 @@ impl<'a> Parser<'a> {
         Ok(xs)
     }
 
+    /// `p [OR p ...]`, each `p` a conjunction: AND binds tighter than OR.
+    pub(super) fn parse_or_predicate(&mut self) -> PResult<Expr<'a>> {
+        let mut left = self.parse_and_predicate()?;
+        while self.eat(TokKind::KwOr)? {
+            self.grow()?;
+            let right = self.parse_and_predicate()?;
+            left = Expr::Or(Box::new(left), Box::new(right));
+        }
+        Ok(left)
+    }
+
     pub(super) fn parse_and_predicate(&mut self) -> PResult<Expr<'a>> {
         let mut left = self.parse_predicate()?;
         while self.cur.kind == TokKind::KwAnd {
@@ -325,13 +345,28 @@ impl<'a> Parser<'a> {
     }
 
     pub(super) fn parse_predicate(&mut self) -> PResult<Expr<'a>> {
+        // `NOT p` binds tighter than AND: `NOT a = 1 AND b = 2` negates only `a = 1`.
+        if self.eat(TokKind::KwNot)? {
+            self.grow()?;
+            let negated = self.deeper(Self::parse_predicate)?;
+            return Ok(Expr::Not(Box::new(negated)));
+        }
         if self.cur.kind == TokKind::LParen {
             if let Some(nested) = self.parse_nested_predicate()? {
                 return Ok(nested);
             }
         }
-        // <expr> then [NOT] LIKE <pat> | [NOT] IN (list) | <cmp> <expr>
+        // <expr> then [NOT] LIKE <pat> | [NOT] IN (list) | [NOT] BETWEEN | IS [NOT] NULL | <cmp> <expr>
         let left = self.parse_expr_bp(0)?;
+
+        if self.eat(TokKind::KwIs)? {
+            let negated = self.eat(TokKind::KwNot)?;
+            self.expect(TokKind::KwNull)?;
+            return Ok(Expr::IsNull {
+                left: Box::new(left),
+                negated,
+            });
+        }
 
         let mut neg = false;
         if self.cur.kind == TokKind::KwNot {
@@ -362,9 +397,21 @@ impl<'a> Parser<'a> {
                 negated: neg,
             });
         }
+        // BETWEEN / NOT BETWEEN: its AND is its own, so its bounds are expressions.
+        if self.eat(TokKind::KwBetween)? {
+            let low = self.parse_expr_bp(0)?;
+            self.expect(TokKind::KwAnd)?;
+            let high = self.parse_expr_bp(0)?;
+            return Ok(Expr::Between {
+                left: Box::new(left),
+                low: Box::new(low),
+                high: Box::new(high),
+                negated: neg,
+            });
+        }
         if neg {
             return Err(ParseError {
-                msg: "expected LIKE or IN after NOT",
+                msg: "expected LIKE, IN or BETWEEN after NOT",
                 at: self.cur.start,
             });
         }
@@ -403,7 +450,7 @@ impl<'a> Parser<'a> {
             None
         } else {
             self.bump()?;
-            self.parse_and_predicate()
+            self.parse_or_predicate()
                 .and_then(|predicate| self.expect(TokKind::RParen).map(|_| predicate))
                 .ok()
         };
@@ -415,16 +462,21 @@ impl<'a> Parser<'a> {
     }
 
     pub(super) fn parse_expr_bp(&mut self, min_bp: u8) -> PResult<Expr<'a>> {
-        self.depth += 1;
-        if self.depth > MAX_EXPR_DEPTH {
+        self.deeper(|parser| parser.parse_binary(min_bp))
+    }
+
+    /// `parse`, one level deeper, refused past [`MAX_EXPR_DEPTH`] levels.
+    fn deeper<T>(&mut self, parse: impl FnOnce(&mut Self) -> PResult<T>) -> PResult<T> {
+        if self.depth >= MAX_EXPR_DEPTH {
             return Err(ParseError {
                 msg: "expression is nested too deeply",
                 at: self.cur.start,
             });
         }
-        let expr = self.parse_binary(min_bp);
+        self.depth += 1;
+        let parsed = parse(self);
         self.depth -= 1;
-        expr
+        parsed
     }
 
     // Pratt parser with only + and - binary ops (left-assoc)
@@ -485,6 +537,11 @@ impl<'a> Parser<'a> {
                     };
                     self.expect(TokKind::RParen)?;
                     Ok(Expr::Call { name: id, args })
+                } else if self.eat(TokKind::Dot)? {
+                    Ok(Expr::Qualified {
+                        table: id,
+                        column: self.parse_ident()?,
+                    })
                 } else {
                     Ok(Expr::Ident(id))
                 }
@@ -510,16 +567,7 @@ impl<'a> Parser<'a> {
             TokKind::Str => {
                 let t = self.cur;
                 self.bump()?;
-                // The lexer only returns closed literals, so both quotes are present.
-                let inner = &t.lex[1..t.lex.len() - 1];
-                // Literals borrow the SQL text, so an escaped quote cannot be unescaped in place.
-                if inner.contains("''") {
-                    return Err(ParseError {
-                        msg: "quotes inside string literals are not supported",
-                        at: t.start,
-                    });
-                }
-                Ok(Expr::Str(inner))
+                Ok(Expr::Str(string_value(t.lex)))
             }
 
             // Aggregates as keywords
@@ -619,7 +667,7 @@ impl<'a> Parser<'a> {
         let mut branches = Vec::new();
         while self.eat(TokKind::KwWhen)? {
             self.grow()?;
-            let when = self.parse_and_predicate()?;
+            let when = self.parse_or_predicate()?;
             self.expect(TokKind::KwThen)?;
             branches.push((when, self.parse_expr_bp(0)?));
         }
@@ -646,7 +694,7 @@ impl<'a> Parser<'a> {
     fn parse_extract_args(&mut self) -> PResult<Vec<Expr<'a>>> {
         let unit = self.parse_ident()?;
         self.expect(TokKind::KwFrom)?;
-        Ok(vec![Expr::Str(unit.0), self.parse_expr_bp(0)?])
+        Ok(vec![Expr::Str(unit.0.into()), self.parse_expr_bp(0)?])
     }
 
     pub(super) fn parse_ident(&mut self) -> PResult<Ident<'a>> {
@@ -679,9 +727,13 @@ impl<'a> Parser<'a> {
     }
 }
 
-pub(super) fn unquote(value: &str) -> String {
-    value
-        .get(1..value.len().saturating_sub(1))
-        .unwrap_or("")
-        .replace("''", "'")
+/// The value of string literal `lex`, quotes and all: the text between them, with each `''`
+/// a quote. The lexer returns only closed literals.
+fn string_value(lex: &str) -> Cow<'_, str> {
+    let inner = &lex[1..lex.len() - 1];
+    if inner.contains("''") {
+        Cow::Owned(inner.replace("''", "'"))
+    } else {
+        Cow::Borrowed(inner)
+    }
 }

@@ -240,7 +240,7 @@ fn counted(
         );
         (ran, before, alloc_track::snapshot())
     });
-    let ran = ran.map_err(|why| report("run failed", why))?;
+    let ran = ran.map_err(|why| report("run failed", why.to_string()))?;
     let per_task = |field: fn(&NativeRun<Vec<u8>>) -> &Vec<u64>| -> Vec<u64> {
         ran.graphs
             .iter()
@@ -291,7 +291,7 @@ fn timed(
             args.budget,
         ) {
             Ok(ran) => ran,
-            Err(why) => return (report("run failed", why), None),
+            Err(why) => return (report("run failed", why.to_string()), None),
         };
         let (wall, cpu) = (started.elapsed(), usage().cpu.saturating_sub(cpu));
         let mut timed = timing(wall, &ran.graphs);
@@ -722,6 +722,7 @@ fn scan_memory(m: &wcol_exec::tasks::scan::ScanMemory, scanner: &wcol_parquet::C
         "header": part(r.header, None),
         "row_ids": part(m.row_ids_reserved, None),
         "bookkeeping": part(r.bookkeeping, None),
+        "decompressor": part(r.decompressor, None),
     })
 }
 

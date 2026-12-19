@@ -35,7 +35,7 @@ use std::collections::TryReserveError;
 use std::ops::Range;
 
 use arena::Arena;
-use codec::Decompressor;
+use codec::{Codec, Decompressor};
 use column::{
     ChunkReader, ColumnError, Context, Dictionaries, Fill, IdRoom, Load, Output, Problem,
 };
@@ -329,6 +329,8 @@ pub struct Reservation {
     pub header: usize,
     /// Per-column and per-row-group state.
     pub bookkeeping: usize,
+    /// The decompressor's ZSTD stream, if a chunk is ZSTD.
+    pub decompressor: usize,
 }
 
 impl Reservation {
@@ -341,6 +343,7 @@ impl Reservation {
             self.reads,
             self.header,
             self.bookkeeping,
+            self.decompressor,
         ]
         .into_iter()
         .fold(0, usize::saturating_add)
@@ -385,6 +388,7 @@ pub fn reservation(footer: &Footer, config: &Config) -> Result<Reservation, Erro
             bytes::<Chunk>(n.saturating_mul(config.queued_row_groups)),
             bytes::<usize>(config.queued_row_groups),
         ]),
+        decompressor: Decompressor::bytes_for(codecs(footer, &config.columns)),
     })
 }
 
@@ -650,18 +654,27 @@ fn check(footer: &Footer, config: &Config) -> Result<(), Error> {
 fn check_decodes(footer: &Footer, columns: &[usize]) -> Result<(), Error> {
     for row_group in 0..footer.row_groups.len() {
         for &column in columns {
-            if let Some(codec) = codec::Codec::from_code(footer.chunk(row_group, column).codec) {
-                if !codec.decodes() {
-                    return Err(Error::Unsupported {
-                        column,
-                        row_group: Some(row_group),
-                        why: Unsupported::Codec(codec.code()),
-                    });
-                }
+            let codec = chunk_codec(footer, row_group, column);
+            if !codec.decodes() {
+                return Err(Error::Unsupported {
+                    column,
+                    row_group: Some(row_group),
+                    why: Unsupported::NotBuilt(codec),
+                });
             }
         }
     }
     Ok(())
+}
+
+/// The codecs of `columns`' chunks, which [`check_columns`] passed, in every row group.
+fn codecs<'a>(footer: &'a Footer, columns: &'a [usize]) -> impl Iterator<Item = Codec> + 'a {
+    let row_groups = 0..footer.row_groups.len();
+    row_groups.flat_map(move |g| columns.iter().map(move |&c| chunk_codec(footer, g, c)))
+}
+
+fn chunk_codec(footer: &Footer, row_group: usize, column: usize) -> Codec {
+    Codec::from_code(footer.chunk(row_group, column).codec).expect("checked")
 }
 
 /// Check that `columns` are ascending, in the file, and can be decoded in some build, with
@@ -712,6 +725,7 @@ impl Zeroable for u8 {}
 impl Zeroable for u32 {}
 impl Zeroable for i32 {}
 impl Zeroable for i64 {}
+impl Zeroable for u64 {}
 impl Zeroable for f32 {}
 impl Zeroable for f64 {}
 
@@ -773,7 +787,7 @@ impl Scanner {
             queue: room(n)?,
             arena: Arena::new(config.page_bytes, n)?,
             dictionaries: Dictionaries::new(config.dictionary_bytes)?,
-            decompressor: Decompressor::default(),
+            decompressor: Decompressor::new(codecs(&footer, &config.columns))?,
             header: zeroed(config.header_bytes)?,
             buffers: filled(config.window, Buffer::Free)?,
             data: read_buffers(config.window, config.read_bytes)?,
@@ -1155,6 +1169,9 @@ impl Scanner {
             self.columns.iter().all(|c| c.rows_left() == 0),
             "rows left in a finished row group"
         );
+        for column in &mut self.columns {
+            column.end_row_group(&mut self.arena)?;
+        }
         self.dictionaries.clear();
         // A column that passed over the row group's last rows may still hold its page.
         (0..self.config.columns.len()).for_each(|slot| self.arena.free(slot));
@@ -1385,6 +1402,9 @@ pub enum Malformed {
     PageSize,
     /// A gzip member with a bad header, corrupt DEFLATE data, or bytes after it.
     Gzip,
+    /// A ZSTD frame libzstd rejects: a bad header or block, a window larger than the format
+    /// allows, or bytes after the last frame that are not one.
+    Zstd,
     /// A checksum that does not match its data.
     Checksum,
     /// A page header that does not parse, lacks a field, or contradicts itself or its column.

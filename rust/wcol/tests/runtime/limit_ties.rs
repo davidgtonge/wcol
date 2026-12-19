@@ -222,36 +222,19 @@ fn a_ranked_count_keeps_the_same_tied_groups_resident_or_spilled() {
 
 /// A LIMIT with no ORDER BY may keep any of the groups: each reducer, holding its groups whole,
 /// sends the root only `skip + fetch` of them, resident or spilled, each as the whole query has
-/// it.
+/// it. Its first group key is text: under an integer one the scans keep the smallest groups
+/// instead (the next test).
 #[test]
 fn an_unordered_limit_sends_the_root_only_as_many_whole_groups() {
     let file = std::fs::read(fixture_path(TIES)).unwrap();
-    let grouped = "SELECT k, v, COUNT(*) AS c FROM t GROUP BY k, v";
+    let grouped = "SELECT v, k, COUNT(*) AS c FROM t GROUP BY v, k";
     let whole = job(&capped_json_body(grouped, 100_000), &[&file], 3);
     let all = json_rows(&native_answer(&file, &whole, Order::Tiers), false);
-    let root_bytes = |plan: &JobPlan, executor| {
-        let JobPlan::Json { exec, .. } = plan else {
-            panic!("expected a json plan");
-        };
-        let ExecutionPlan::Graph {
-            tasks,
-            root_task_id,
-            ..
-        } = exec
-        else {
-            panic!("expected a graph");
-        };
-        let run = run_native(exec, &[Source::Memory(&file)], executor, u64::MAX, |_| {
-            Vec::new()
-        })
-        .unwrap();
-        let root = tasks.iter().position(|task| task.id == *root_task_id);
-        (run.task_input_bytes[root.unwrap()], run.spilled_bytes > 0)
-    };
     let sql = format!("{grouped} LIMIT 4 OFFSET 3");
     let resident = r#","hashReducers":2"#;
     for (hints, spills) in [(resident, false), (SPILLED, true)] {
         let (every, _) = root_bytes(
+            &file,
             &json_job(&file, grouped, 3, hints),
             Executor::from(Order::Tiers),
         );
@@ -261,10 +244,102 @@ fn an_unordered_limit_sends_the_root_only_as_many_whole_groups() {
             let rows = json_rows(&native_answer(&file, &plan, executor), false);
             assert_eq!(rows.len(), 4, "{case}");
             assert!(rows.iter().all(|row| all.contains(row)), "{case}: {rows:?}");
-            let (bytes, spilled) = root_bytes(&plan, executor);
+            let (bytes, spilled) = root_bytes(&file, &plan, executor);
             assert_eq!(spilled, spills, "{case}");
             // Two reducers send 7 groups each, of the fixture's thousands.
             assert!(bytes * 50 < every, "{case}: {bytes} of {every} bytes");
+        }
+    }
+}
+
+/// The bytes `plan`'s root reads, run on `file`, and whether a reducer spilled.
+fn root_bytes(file: &[u8], plan: &JobPlan, executor: Executor) -> (u64, bool) {
+    let JobPlan::Json { exec, .. } = plan else {
+        panic!("expected a json plan");
+    };
+    let ExecutionPlan::Graph {
+        tasks,
+        root_task_id,
+        ..
+    } = exec
+    else {
+        panic!("expected a graph");
+    };
+    let run = run_native(exec, &[Source::Memory(file)], executor, u64::MAX, |_| {
+        Vec::new()
+    })
+    .unwrap();
+    let root = tasks.iter().position(|task| task.id == *root_task_id);
+    (run.task_input_bytes[root.unwrap()], run.spilled_bytes > 0)
+}
+
+/// A LIMIT by group keys keeps the least groups by them, NULLs last, and each reducer, holding
+/// its groups whole, sends the root only its `skip + fetch` least, resident or spilled. Under no
+/// ORDER BY and an integer first key it orders the groups so: each scan also drops the rows of
+/// groups past its `skip + fetch` least first key parts. The fixture ties groups on the first
+/// key and holds NULLs in both.
+#[test]
+fn a_limit_by_group_keys_keeps_the_least_whole_groups() {
+    let file = std::fs::read(fixture_path(TIES)).unwrap();
+    // The 4 groups after the 3 least, each part NULLs last: `k` first, or `v` first.
+    let least = |grouped: &str, k_first: bool| {
+        let whole = job(&capped_json_body(grouped, 100_000), &[&file], 3);
+        let mut all: Vec<serde_json::Value> =
+            json_rows(&native_answer(&file, &whole, Order::Tiers), false)
+                .iter()
+                .map(|row| serde_json::from_str(row).unwrap())
+                .collect();
+        let (at_k, at_v) = if k_first { (0, 1) } else { (1, 0) };
+        let k = |row: &serde_json::Value| {
+            let k = row[at_k]
+                .as_i64()
+                .or_else(|| row[at_k].as_str()?.parse().ok());
+            (k.is_none(), k)
+        };
+        let v = |row: &serde_json::Value| {
+            let v = row[at_v].as_str().map(str::to_owned);
+            (v.is_none(), v)
+        };
+        all.sort_by(|a, b| match k_first {
+            true => k(a).cmp(&k(b)).then_with(|| v(a).cmp(&v(b))),
+            false => v(a).cmp(&v(b)).then_with(|| k(a).cmp(&k(b))),
+        });
+        let rows: Vec<String> = all[3..7].iter().map(|row| row.to_string()).collect();
+        rows
+    };
+    let by_k = "SELECT k, v, COUNT(*) AS c FROM t GROUP BY k, v";
+    let by_v = "SELECT v, k, COUNT(*) AS c FROM t GROUP BY v, k";
+    for (grouped, order) in [
+        (by_k, ""),
+        (by_k, " ORDER BY k, v"),
+        (by_v, " ORDER BY v, k"),
+    ] {
+        let expect = least(grouped, grouped == by_k);
+        let sql = format!("{grouped}{order} LIMIT 4 OFFSET 3");
+        for (hints, spills) in [(r#","hashReducers":2"#, false), (SPILLED, true)] {
+            let (every, _) = root_bytes(
+                &file,
+                &json_job(&file, grouped, 3, hints),
+                Executor::from(Order::Tiers),
+            );
+            let plan = json_job(&file, &sql, 3, hints);
+            for executor in executors() {
+                let case = format!("{sql}, {hints}, {executor:?}");
+                let rows = json_rows(&native_answer(&file, &plan, executor), false);
+                assert_eq!(rows, expect, "{case}");
+                let (bytes, spilled) = root_bytes(&file, &plan, executor);
+                // Under an integer first key the scans keep too few rows to spill. Two
+                // reducers send at most 7 groups each, of the fixture's thousands; one that
+                // spilled, 7 of each partition it rebuilt.
+                let cut = match grouped == by_v && spills {
+                    true => bytes < every,
+                    false => bytes * 50 < every,
+                };
+                assert!(cut, "{case}: {bytes} of {every} bytes");
+                if grouped == by_v {
+                    assert_eq!(spilled, spills, "{case}");
+                }
+            }
         }
     }
 }

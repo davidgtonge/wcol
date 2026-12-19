@@ -76,6 +76,7 @@ pub use catalog::*;
 pub use config::*;
 pub use exchange::*;
 use fetch::*;
+pub(crate) use shape::smallest_groups;
 use shape::*;
 pub use shape::{HashKeys, Merge, Shape, Sink};
 use units::*;

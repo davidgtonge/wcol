@@ -240,7 +240,7 @@ fn source() -> ScanSource {
 }
 
 fn output(shape: &Shape) -> ScanOutput {
-    scan_output(shape, &source(), &row_id(), 4096)
+    scan_output(shape, &source(), &row_id(), &[], 4096)
 }
 
 fn row_id() -> [Computed; 1] {
@@ -290,6 +290,7 @@ fn a_gather_scan_keeps_one_combine() {
             partitions: 1,
             route: Route::Key,
             table_bytes: 4096,
+            smallest: None,
         }])
     );
 }
@@ -316,6 +317,7 @@ fn a_hashed_aggregate_splits_its_computations_and_their_table() {
                 partitions: 4,
                 route,
                 table_bytes: 2048,
+                smallest: None,
             })
             .collect::<Vec<_>>();
         assert_eq!(combines.len(), 2);

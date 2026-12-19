@@ -223,6 +223,48 @@ fn table_int_range(table: &TableMeta, column: u32) -> Option<(i64, i64)> {
     })
 }
 
+/// The most groups a scan keeps only the smallest of, by key: it keeps their least first key
+/// parts in order, inserting each lower one (ClickHouse's GROUP BY top-k stops at 1000 too).
+pub(crate) const SMALLEST_GROUPS: u64 = 1024;
+
+/// The groups a LIMIT wants, `skip + fetch`, when few enough for the scans to keep only the
+/// smallest by key ([`SMALLEST_GROUPS`]).
+pub(crate) fn smallest_groups(limit: Limit) -> Option<u64> {
+    let n = limit.skip.saturating_add(limit.fetch?);
+    (n <= SMALLEST_GROUPS).then_some(n)
+}
+
+/// The order a grouped LIMIT with no ORDER BY gives its groups. Any groups are a right answer,
+/// and the smallest by key can be found without the rest: when the first group key is an
+/// integer column, each scan keeps only the rows of groups that can be among the smallest
+/// (`Combine::smallest`), and passes over row groups whose statistics hold none. So such a
+/// LIMIT orders by the group keys, ascending; any other keeps no order.
+fn smallest_groups_first(
+    aggregate: &Aggregate,
+    limit: Option<Limit>,
+    metadata: &ParquetMetadataCatalog,
+) -> Vec<SortKey> {
+    let fetched = limit.and_then(smallest_groups).is_some();
+    let distinct = aggregate
+        .aggregates
+        .iter()
+        .any(|agg| agg.kind == AggKind::CountDistinct);
+    let first_int = aggregate
+        .group_by
+        .first()
+        .is_some_and(|&key| matches!(metadata.leaf_physical.get(key as usize), Some(1 | 2)));
+    let having = aggregate.having.is_some() || aggregate.keep.is_some();
+    if !fetched || distinct || having || !first_int {
+        return Vec::new();
+    }
+    let ascending = |&key| SortKey {
+        target: SortTarget::Column(key),
+        descending: false,
+        nulls_first: false,
+    };
+    aggregate.group_by.iter().map(ascending).collect()
+}
+
 /// The shape `plan` runs as on `node_count` nodes, reading `source_rows` rows.
 ///
 /// A Parquet export of scanned, filtered or projected rows is written by every scan; one with an
@@ -257,6 +299,10 @@ pub(super) fn plan_shape(
     let (sort, limit) = (plan.sort.clone(), plan.limit);
     let project = match &plan.body {
         Body::Aggregate(aggregate) => {
+            let sort = match sort.is_empty() {
+                true => smallest_groups_first(aggregate, limit, metadata),
+                false => sort,
+            };
             let merge = Merge {
                 aggregate: aggregate.clone(),
                 sort,

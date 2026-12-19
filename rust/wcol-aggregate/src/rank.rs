@@ -221,11 +221,12 @@ fn observe(heap: &mut [u64], len: usize, count: u64) -> usize {
 /// groups above the threshold, and the first of those tied at it in `ties` order.
 ///
 /// Ties are chosen with a bounded heap of `ties` ids, not by collecting every tied group.
-/// When every ranking value is identical, pass A is enough to select the `keep` first keys.
+/// When every ranking value is identical, pass A is enough to select the `keep` first keys,
+/// and with no count (a cut to the least) every group ties.
 /// `heap` holds `keep` counts, `ids` at least the table's groups, and `last` a longest key.
 pub(crate) fn cut_table(
     t: &mut GroupTable,
-    word: usize,
+    word: Option<usize>,
     ties: Ties,
     heap: &mut [u64],
     ids: &mut [u32],
@@ -235,6 +236,14 @@ pub(crate) fn cut_table(
     if k == 0 || n <= k {
         return;
     }
+    let Some(word) = word else {
+        let mut chosen = First::default();
+        for id in 0..n {
+            chosen = consider_first(t, ties, &mut ids[..k], chosen, last, id);
+        }
+        retain_ids(t, &mut ids[..k]);
+        return;
+    };
     let (mut first, mut all_equal) = (None, true);
     let (mut obs, mut chosen) = (0, First::default());
     t.each_count(word, |id, count| {
@@ -916,10 +925,24 @@ mod tests {
             let mut t = table(&groups);
             let (mut heap, mut ids, mut last) = (vec![0; keep], vec![0; n], vec![0; 64]);
             let ties = Ties::new(&schema, order, &CANONICAL);
-            cut_table(&mut t, 0, ties, &mut heap, &mut ids, &mut last);
+            cut_table(&mut t, Some(0), ties, &mut heap, &mut ids, &mut last);
             let mut got: Vec<_> = (0..t.len()).map(|id| t.key(id).to_vec()).collect();
             got.sort();
             assert_eq!(got, expect, "case {case} keep {keep}");
+            // With no count, the cut keeps the least keys, as a sort of equal counts does.
+            let tied: Vec<_> = groups
+                .iter()
+                .map(|(_, v, k)| (0, v.clone(), k.clone()))
+                .collect();
+            let mut t = table(&groups);
+            cut_table(&mut t, None, ties, &mut heap, &mut ids, &mut last);
+            let mut got: Vec<_> = (0..t.len()).map(|id| t.key(id).to_vec()).collect();
+            got.sort();
+            assert_eq!(
+                got,
+                sorted(order, &tied, keep),
+                "case {case} keep {keep}, least"
+            );
         }
     }
 }

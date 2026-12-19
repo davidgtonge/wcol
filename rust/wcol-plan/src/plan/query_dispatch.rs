@@ -318,7 +318,7 @@ fn scan_program(
     batch_rows: u32,
     reads: Reads,
 ) -> WcolResult<ScanProgram> {
-    let output = scan_output(&plan.shape, &source, computed, COMBINER_BYTES);
+    let output = scan_output(&plan.shape, &source, computed, catalog, COMBINER_BYTES);
     source.scan = size_groups(
         &source.groups,
         row_id_of(computed),

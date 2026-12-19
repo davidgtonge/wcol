@@ -1377,7 +1377,10 @@ fn put(r: &mut Reducer, m: &mut Pass, which: Held) -> Result<bool, Error> {
     let put = match &mut m.sink.stage {
         Stage::Counts { round } => {
             // A rank's round runs only under a rank.
-            let count = d.rank.map_or(0, |rank| row[rank.word]);
+            let count = d
+                .rank
+                .and_then(|rank| rank.word)
+                .map_or(0, |word| row[word]);
             let mut top = rank::Top {
                 kept: &mut ws.kept,
                 arena: &mut ws.arena,

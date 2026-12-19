@@ -1,0 +1,83 @@
+{
+  "SELECT COUNT(*), COUNT(c_birth_country), COUNT(DISTINCT c_birth_country), MIN(c_birth_country), MAX(c_birth_country) FROM t": [
+    [
+      1000,
+      969,
+      210,
+      "AFGHANISTAN",
+      "ZIMBABWE"
+    ]
+  ],
+  "SELECT COUNT(*), COUNT(c_customer_id), COUNT(DISTINCT c_customer_id), MIN(c_customer_id), MAX(c_customer_id) FROM t": [
+    [
+      1000,
+      1000,
+      1000,
+      "AAAAAAAAAABAAAAA",
+      "AAAAAAAAPPCAAAAA"
+    ]
+  ],
+  "SELECT COUNT(*), COUNT(c_email_address), COUNT(DISTINCT c_email_address), MIN(c_email_address), MAX(c_email_address) FROM t": [
+    [
+      1000,
+      969,
+      969,
+      "Aaron.Browder@iUpddkHI9z8.org",
+      "Zachary.Parsons@hHmnLrbKsfY.com"
+    ]
+  ],
+  "SELECT COUNT(*), COUNT(c_first_name), COUNT(DISTINCT c_first_name), MIN(c_first_name), MAX(c_first_name) FROM t": [
+    [
+      1000,
+      968,
+      517,
+      "Aaron",
+      "Zachary"
+    ]
+  ],
+  "SELECT COUNT(*), COUNT(c_last_name), COUNT(DISTINCT c_last_name), MIN(c_last_name), MAX(c_last_name) FROM t": [
+    [
+      1000,
+      976,
+      667,
+      "Adams",
+      "Zamora"
+    ]
+  ],
+  "SELECT COUNT(*), COUNT(c_last_review_date), COUNT(DISTINCT c_last_review_date), MIN(c_last_review_date), MAX(c_last_review_date) FROM t": [
+    [
+      1000,
+      975,
+      343,
+      "2452283",
+      "2452648"
+    ]
+  ],
+  "SELECT COUNT(*), COUNT(c_login), COUNT(DISTINCT c_login), MIN(c_login), MAX(c_login) FROM t": [
+    [
+      1000,
+      0,
+      0,
+      null,
+      null
+    ]
+  ],
+  "SELECT COUNT(*), COUNT(c_preferred_cust_flag), COUNT(DISTINCT c_preferred_cust_flag), MIN(c_preferred_cust_flag), MAX(c_preferred_cust_flag) FROM t": [
+    [
+      1000,
+      971,
+      2,
+      "N",
+      "Y"
+    ]
+  ],
+  "SELECT COUNT(*), COUNT(c_salutation), COUNT(DISTINCT c_salutation), MIN(c_salutation), MAX(c_salutation) FROM t": [
+    [
+      1000,
+      970,
+      6,
+      "Dr.",
+      "Sir"
+    ]
+  ]
+}

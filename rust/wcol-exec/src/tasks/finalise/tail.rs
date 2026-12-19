@@ -13,7 +13,7 @@ use std::collections::HashSet;
 
 use crate::kernels::project::ProjectOp;
 use crate::kernels::sort::RowSortKey;
-use crate::kernels::sort::{rows_by_id, sort_rows};
+use crate::kernels::sort::{rows_by_id, sort_rows, SORT_ROW_BYTES};
 use crate::tasks::finalise::coordinator::export_sink_columns;
 use crate::tasks::finalise::coordinator::CoordinatorStep;
 use wcol_data::{DictionaryValues, OwnedWcolBatch};
@@ -35,9 +35,9 @@ pub(crate) struct Tail {
 
 /// What holding `batch` until the end adds: the batch, the dictionaries `new` says the
 /// batches held do not share, and the two plain copies a sort or a join makes of its rows
-/// before it lets them go.
+/// before it lets them go, with a sort's order of them ([`SORT_ROW_BYTES`]).
 fn hold_bytes(batch: &OwnedWcolBatch, new: impl FnMut(&DictionaryValues) -> bool) -> usize {
-    batch.heap_bytes_counting(new) + 2 * batch.plain_bytes()
+    batch.heap_bytes_counting(new) + 2 * batch.plain_bytes() + batch.row_count() * SORT_ROW_BYTES
 }
 
 /// How far [`Tail::end`] has got.

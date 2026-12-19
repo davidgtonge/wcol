@@ -191,7 +191,10 @@ fn high_cardinality_streams_bound_frames_and_retain_dictionaries() {
         ingresses.push(ingress);
     }
     drop(egresses);
-    let per_stream: Vec<usize> = ingresses.iter().map(retained_dictionary_bytes).collect();
+    let per_stream: Vec<usize> = ingresses
+        .iter()
+        .map(RowBatchWcsIngress::dictionary_bytes)
+        .collect();
     let total: usize = per_stream.iter().sum();
     eprintln!(
         "dict_streams={STREAMS} entries={ENTRIES} dict_bytes_per_stream={} dict_bytes_total={total} peak_frame_bytes={peak_frame} frame_cap={frame_cap}",
@@ -199,4 +202,101 @@ fn high_cardinality_streams_bound_frames_and_retain_dictionaries() {
     );
     assert!(per_stream.iter().all(|bytes| *bytes > 80_000));
     assert_eq!(per_stream.iter().min(), per_stream.iter().max());
+}
+
+/// The frames of `batch`, at most `frame` bytes each, and its rows decoded from them: the
+/// heap the decoder allocated for them.
+fn decoded_from(batch: OwnedWcolBatch, frame: usize) -> (usize, usize) {
+    let mut egress = RowBatchWcsEgress::with_frame_bytes(frame);
+    egress.push_batch(batch).unwrap();
+    egress.push_end().unwrap();
+    let wire = egress.drain_to_vec().unwrap();
+    let mut ingress = RowBatchWcsIngress::new();
+    ingress.feed(&wire).unwrap();
+    let heap = ingress
+        .take_batches()
+        .iter()
+        .map(OwnedWcolBatch::heap_bytes)
+        .sum();
+    (wire.len(), heap)
+}
+
+/// What a reader of row frames allocates for their rows is at most
+/// [`DECODED_PER_FRAME_BYTE`] times the frames' bytes, at the widest they decode: one-byte
+/// integers, a row of many columns, empty strings, and one-byte dictionary ids.
+#[test]
+fn row_frames_decode_to_at_most_nine_times_their_bytes() {
+    const ROWS: usize = 4096;
+    let small = || (0..ROWS as i64).map(|row| row % 100).collect::<Vec<_>>();
+    let mut ints = OwnedWcolBatch::empty();
+    ints.push_i64_column(0, small(), vec![1; ROWS]);
+    let mut wide = OwnedWcolBatch::empty();
+    (0..105).for_each(|column| wide.push_i64_column(column, vec![1], vec![1]));
+    let mut empty = OwnedWcolBatch::empty();
+    empty.push_utf8_column(0, vec![0; ROWS + 1], Vec::new(), vec![1; ROWS]);
+    let mut ids = OwnedWcolBatch::empty();
+    let entries = vec![&b"a"[..]; 200];
+    let ids_of = (0..ROWS as u32).map(|row| row % 200).collect();
+    ids.push_dict_id_column(0, ids_of, vec![1; ROWS], dict_bytes(0, 0, &entries));
+    for (name, mut batch, rows) in [
+        ("integers", ints, ROWS),
+        ("a wide row", wide, 1),
+        ("empty strings", empty, ROWS),
+        ("dictionary ids", ids, ROWS),
+    ] {
+        batch.set_row_count(rows).unwrap();
+        let (wire, heap) = decoded_from(batch, 16 << 10);
+        assert!(
+            heap <= DECODED_PER_FRAME_BYTE * wire,
+            "{name}: {heap} bytes decoded from {wire}"
+        );
+    }
+    // The bound is tight: one-byte integers decode to nearly nine times their frames.
+    let mut ints = OwnedWcolBatch::empty();
+    ints.push_i64_column(0, small(), vec![1; ROWS]);
+    ints.set_row_count(ROWS).unwrap();
+    let (wire, heap) = decoded_from(ints, 16 << 10);
+    assert!(
+        heap > (DECODED_PER_FRAME_BYTE - 1) * wire,
+        "{heap} from {wire}"
+    );
+}
+
+/// A dictionary sent in many chunks grows its reader's table to at most twice its entries,
+/// whatever the chunks, so a reader holding room for twice what it keeps needs only twice a
+/// slot's chunks more as they arrive.
+#[test]
+fn a_dictionary_s_table_holds_at_most_twice_its_entries() {
+    const ENTRIES: usize = 3000;
+    let values: Vec<Vec<u8>> = (0..ENTRIES)
+        .map(|entry| format!("entry-{entry}").into_bytes())
+        .collect();
+    let values: Vec<&[u8]> = values.iter().map(Vec::as_slice).collect();
+    let mut batch = OwnedWcolBatch::empty();
+    // As many rows as entries: the dictionary pays, and goes whole, a chunk a frame.
+    let ids = (0..ENTRIES as u32).collect();
+    batch.push_dict_id_column(0, ids, vec![1; ENTRIES], dict_bytes(0, 0, &values));
+    batch.set_row_count(ENTRIES).unwrap();
+    let mut egress = RowBatchWcsEgress::with_frame_bytes(1 << 10);
+    egress.push_batch(batch).unwrap();
+    let mut ingress = RowBatchWcsIngress::new();
+    let mut slot = vec![0u8; 1 << 10];
+    let mut chunks = 0;
+    while egress.has_pending_output() {
+        let n = egress.poll_write(&mut slot).unwrap();
+        ingress.feed(&slot[..n]).unwrap();
+        chunks += 1;
+        for table in ingress.dicts.values() {
+            let DictEntries::Bytes { ends, bytes } = &table.entries else {
+                panic!("byte entries");
+            };
+            assert!(bytes.capacity() <= 2 * bytes.len().max(1));
+            assert!(ends.capacity() <= 2 * ends.len().max(1));
+        }
+    }
+    assert!(chunks > 10, "{chunks} frames");
+    assert!(
+        ingress.dictionary_bytes() > 0,
+        "the table is kept for rows to come"
+    );
 }

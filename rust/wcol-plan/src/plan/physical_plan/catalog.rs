@@ -182,7 +182,8 @@ impl ParquetMetadataCatalog {
             .flat_map(|(_, footer)| &footer.chunks)
             .collect();
         let (leaf_min_i64, leaf_max_i64) = leaf_int_bounds(leaves, &chunks);
-        let (leaf_min_bytes, leaf_max_bytes) = leaf_byte_bounds(leaves, &chunks);
+        let plans: Vec<&wcol_parquet::Plan> = objects.iter().map(|(_, footer)| *footer).collect();
+        let (leaf_min_bytes, leaf_max_bytes) = leaf_byte_bounds(leaves.len(), &plans);
         Self {
             tables: vec![TableMeta {
                 table: table.to_string(),

@@ -202,6 +202,116 @@ fn a_length_counts_characters_and_a_strlen_bytes() {
     }
 }
 
+/// WCOL's other operations on text match DuckDB's on non-ASCII text: LIKE's `_` is one
+/// character and REGEXP_REPLACE's `.` one code point, as in DuckDB, and `=`, `IN`, MIN, MAX,
+/// ORDER BY and CASE compare and copy bytes, as DuckDB does with no collation. Functions that
+/// cut, pad, search or case-fold text by characters are refused as planned (`plan.rs`).
+#[test]
+fn text_operations_match_duckdb_on_non_ascii_text() {
+    for (filter, count) in [
+        ("p LIKE '_pfel'", 1),
+        ("p LIKE '%\u{e9}'", 2),
+        ("p LIKE '__'", 1),
+        ("d LIKE '_'", 1),
+        ("d LIKE '%_ _%'", 2),
+        ("p NOT LIKE '%ö%'", 10),
+        ("p = 'Москва'", 1),
+        ("d IN ('日本語', '\u{e9}', 'x')", 2),
+    ] {
+        let sql = format!("SELECT COUNT(*) FROM t WHERE {filter}");
+        for batch_rows in [5, 1024] {
+            assert_eq!(rows(TEXT, &sql, batch_rows), [json!([count])], "{sql}");
+        }
+    }
+    let cases = [
+        (
+            "SELECT REGEXP_REPLACE(p, '^(.).*$', '\\1') AS k, COUNT(*) AS c FROM t \
+             GROUP BY k ORDER BY k",
+            vec![
+                json!(["", 1]),
+                json!(["a", 1]),
+                json!(["e", 1]),
+                json!(["n", 1]),
+                json!(["Ä", 2]),
+                json!(["\u{e9}", 1]),
+                json!(["М", 1]),
+                json!(["日", 1]),
+                json!(["𝄞", 1]),
+                json!(["😀", 1]),
+                json!([null, 1]),
+            ],
+        ),
+        (
+            "SELECT REGEXP_REPLACE(d, '(.)$', '<\\1>') AS k, COUNT(*) AS c FROM t \
+             GROUP BY k ORDER BY k",
+            vec![
+                json!(["", 1]),
+                json!(["<\u{e9}>", 1]),
+                json!(["appl<e>", 2]),
+                json!(["e<\u{301}>", 1]),
+                json!(["naïve caf<é>", 1]),
+                json!(["Äpfe<l>", 2]),
+                json!(["Москв<а>", 1]),
+                json!(["日本<語>", 1]),
+                json!(["😀 o<k>", 1]),
+                json!([null, 1]),
+            ],
+        ),
+        (
+            "SELECT p FROM t ORDER BY p LIMIT 12",
+            [
+                "",
+                "apple",
+                "e\u{301}",
+                "naïve café",
+                "Äpfel",
+                "ÄÖÜ äöü ß",
+                "\u{e9}",
+                "Москва",
+                "日本語",
+                "𝄞 clef",
+                "😀 ok",
+            ]
+            .map(|p| json!([p]))
+            .into_iter()
+            .chain([json!([null])])
+            .collect(),
+        ),
+        (
+            "SELECT CASE WHEN i > 5 THEN p ELSE 'ø' END AS k, COUNT(*) AS c FROM t \
+             GROUP BY k ORDER BY k",
+            vec![
+                json!(["e\u{301}", 1]),
+                json!(["ÄÖÜ äöü ß", 1]),
+                json!(["\u{e9}", 1]),
+                json!(["ø", 6]),
+                json!(["日本語", 1]),
+                json!(["𝄞 clef", 1]),
+                json!(["😀 ok", 1]),
+            ],
+        ),
+    ];
+    for (sql, expected) in cases {
+        for batch_rows in [5, 1024] {
+            assert_eq!(
+                rows(TEXT, sql, batch_rows),
+                expected,
+                "{sql}, batch {batch_rows}"
+            );
+        }
+    }
+    for column in ["p", "d"] {
+        let sql = format!("SELECT MIN({column}), MAX({column}) FROM t");
+        for batch_rows in [5, 1024] {
+            assert_eq!(
+                rows(TEXT, &sql, batch_rows),
+                [json!(["", "😀 ok"])],
+                "{sql}"
+            );
+        }
+    }
+}
+
 /// A text column compared with a number is refused as it is planned, as a number column
 /// compared with text is. DuckDB casts the text (`code = 5` holds for '5' and '05', 6 rows;
 /// `code <> 5` for 3; `code IN (5, 7)` for 9) or refuses a range; WCOL compares no text with a

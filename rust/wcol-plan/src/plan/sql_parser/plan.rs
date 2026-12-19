@@ -1245,6 +1245,45 @@ mod tests {
         }
     }
 
+    /// Text functions that cut, pad, search, reverse or case-fold text by characters are
+    /// refused as planned, wherever a query names one, rather than run over bytes: the scan
+    /// computes `length`, `strlen` and `REGEXP_REPLACE` of text, and no other function.
+    #[test]
+    fn other_text_functions_are_refused() {
+        for call in [
+            "substring(URL, 2, 3)",
+            "substr(URL, 2)",
+            "left(URL, 2)",
+            "right(URL, 2)",
+            "strpos(URL, 'a')",
+            "instr(URL, 'a')",
+            "lower(URL)",
+            "upper(URL)",
+            "reverse(URL)",
+            "lpad(URL, 8, '*')",
+            "rpad(URL, 8, '*')",
+            "char_length(URL)",
+            "length_grapheme(URL)",
+            "octet_length(URL)",
+            "trim(URL)",
+            "replace(URL, 'a', 'b')",
+            "split_part(URL, '/', 3)",
+            "regexp_extract(URL, '.', 0)",
+            "concat(URL, 'a')",
+        ] {
+            for sql in [
+                format!("SELECT {call} AS k, COUNT(*) FROM hits GROUP BY k"),
+                format!("SELECT MAX({call}) FROM hits"),
+                format!("SELECT COUNT(*) FROM hits WHERE {call} = 'a'"),
+            ] {
+                assert!(
+                    matches!(plan(&sql), Err(PlanError::Unsupported(_))),
+                    "{sql}"
+                );
+            }
+        }
+    }
+
     /// A number against a text column is refused as text against a number is: DuckDB casts
     /// the text to a number (`'05' = 5`), or refuses a range, and WCOL compares no text with
     /// a number. Wherever a comparison is planned: a filter's, its IN lists', or a CASE's.

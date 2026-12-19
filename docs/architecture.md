@@ -12,7 +12,7 @@ WCOL runs a SQL query over Parquet in R2 as a graph of tasks spread over Durable
 | Container reducers | `WcolReducer` DO and container, `rust/wcol-reducer-server` | A hash reducer with the instance's memory and local-disk spill, for large group state |
 | R2 | one bucket, bound as `OUTPUT` | Source Parquet, spill runs, async results, Parquet output and manifests |
 
-The node Wasm has no planner and the coordinator Wasm has no scan code, so each stays small (the default node module is about 875 KB, 345 KB gzipped). The build script fails if the node Wasm grows past its budget or exports a planner symbol.
+The node Wasm has no planner and the coordinator Wasm has no scan code, so each stays small. The build script (`scripts/build-split-wasm.mjs`) fails if the default node Wasm grows past 1,784,000 bytes or 647,000 gzipped, or exports a planner symbol.
 
 ## A query, end to end
 
@@ -35,7 +35,7 @@ Every task is a `StreamPoolSession` (in `wcol-exec`) running one program: a scan
 
 - **Decode.** The scanner (`wcol-parquet`) decodes Parquet pages into batches it lends to the filter and combiner in place, until its next step. Dictionary-encoded strings stay as dictionary indexes for as long as possible. A top-k over wide rows reads its output-only columns in a second pass, for the winning rows only.
 - **Transport.** An edge between tasks is a stream of WCS frames, WCOL's wire format for batches and partial frames, carried over Durable Object RPC. Fan-in is pulled per edge, with at most one pending read and one ready chunk per port, so a slow consumer applies backpressure all the way to the R2 reads.
-- **Memory.** A node reducer keeps its group table within a target (16 MiB by default), and a hard limit that is twice that. Past the target it flushes a sorted run to R2, and at the end it merges its runs. A Durable Object's isolate has 128 MB, shared with the Wasm's buffers, so these limits are deliberately small. Container reducers run the same reducer with a larger budget and local-disk runs.
+- **Memory.** A node reducer has a target, 16 MiB by default: a quarter of it for its group table, and the rest for spilled groups kept in memory. When the table fills, its groups spill in 16 partitions by hash, held in memory up to the target and written to R2 past it, and at the end the reducer rebuilds each partition in turn ([partitioned spill](../rust/wcol-aggregate/docs/partitioned-spill.md)). A Durable Object's isolate has 128 MB, shared with the Wasm's buffers, so this target is deliberately small. Container reducers run the same reducer with a larger budget, and spill to local disk.
 
 ## Attempts and recovery
 

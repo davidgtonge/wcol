@@ -1250,7 +1250,9 @@ fn ask_to_grow(r: &mut Reducer, part: Part) -> Result<(), Error> {
         .map_err(|_| Error::Internal("a growth's size"))?;
     let room = table_room(r, temporary)?;
     let size = |to| held_at(r, part, to, past).map_err(|_| Error::Internal("a growth's size"));
-    let fits = |to| Ok::<_, Error>(size(to)? <= room);
+    // A size the table cannot represent, past the most groups or arena bytes it indexes, does
+    // not fit: the table spills there rather than fail.
+    let fits = |to| Ok::<_, Error>(size(to).is_ok_and(|held| held <= room));
     let to = match (past, fits(to)?) {
         // Past the config's size, grow only when the room holds the partition at the rate its
         // groups have filled the table: a growth that holds less only takes what kept blocks
@@ -2461,5 +2463,40 @@ mod tests {
                 have = to;
             }
         }
+    }
+
+    /// A key arena past half the most a canonical key's offset reaches cannot double: it grows
+    /// to the largest arena the table can hold, not to a size it cannot represent, which would
+    /// fail the job rather than spill. Only the arena's capacity is reserved, never touched.
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn a_key_arena_that_cannot_double_grows_to_the_largest_it_can() {
+        let schema = Schema::new(1, 0, 1, Vec::new()).unwrap();
+        let key_bytes = (u32::MAX as usize).div_ceil(2) + 1;
+        let config = Config {
+            schema: schema.clone(),
+            inputs: 1,
+            frame_bytes: MAX_FRAME,
+            emit: None,
+            groups: 2,
+            start_groups: 2,
+            key_bytes,
+            sketch_bytes: 0,
+            io_bytes: Config::min_io_bytes(&schema),
+            // Room past the config's size, so the arena would double before the first spill.
+            block_memory: 8 * key_bytes,
+            limit: Limit::default(),
+        };
+        let mut r = Reducer::new(config).unwrap();
+        assert_eq!(r.table.capacity(Part::Keys), key_bytes);
+        ask_to_grow(&mut r, Part::Keys).unwrap();
+        let Some((_, Io::Grow { growth, .. })) = r.pending else {
+            panic!("no growth");
+        };
+        let Growth::Table { part, to } = growth else {
+            panic!("not the table's growth");
+        };
+        assert!(matches!(part, Part::Keys));
+        assert_eq!(to, u32::MAX as usize);
     }
 }

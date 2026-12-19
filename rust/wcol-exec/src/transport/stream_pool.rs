@@ -86,6 +86,18 @@ pub const STEP_FAILED: u32 = 8;
 pub const STEP_SPILL_EXEC: u32 = 16;
 pub const STEP_RESIDENT_READY: u32 = 32;
 
+/// A set of output ports, a bit a port.
+type Ports = u128;
+const _: () = assert!(MAX_STREAM_OUTPUT_PORTS <= Ports::BITS as usize);
+
+/// The first `n` ports.
+fn first_ports(n: usize) -> Ports {
+    match n {
+        0 => 0,
+        n => Ports::MAX >> (Ports::BITS as usize - n),
+    }
+}
+
 /// What an input port holds. On Workers a port keeps the buffer it opened with, which the host
 /// writes and commits; a native host moves edge buffers in and out of it instead
 /// (`docs/native-host.md` §4).
@@ -263,6 +275,10 @@ pub struct StreamPoolSession {
     error: Option<WcolError>,
     /// Bytes copied from host read buffers into a scan's: [`PipelineStats`].
     read_copy_bytes: u64,
+    /// Output ports with news the host has not been told ([`Self::changed_output`]).
+    changed: Ports,
+    /// Whether every port's end is told: once the task has finished.
+    ends_told: bool,
 }
 
 /// A threaded native host moves a session between workers (`docs/native-host.md` decision 9),
@@ -398,6 +414,8 @@ impl StreamPoolSession {
             driver,
             error: None,
             read_copy_bytes: 0,
+            changed: 0,
+            ends_told: false,
         })
     }
 
@@ -584,6 +602,23 @@ impl StreamPoolSession {
         Ok(())
     }
 
+    /// The next output port with news since the host last asked, each once: what the task
+    /// published, every port once the task has finished, for its end, and, natively, a port the
+    /// task would write that holds no buffer. A host moves only these ports: the others have
+    /// nothing to move.
+    pub fn changed_output(&mut self) -> Option<u32> {
+        if !self.ends_told && self.is_finished() {
+            self.ends_told = true;
+            self.changed |= first_ports(self.outputs.len());
+        }
+        if self.changed == 0 {
+            return None;
+        }
+        let port = self.changed.trailing_zeros();
+        self.changed &= self.changed - 1;
+        Some(port)
+    }
+
     pub fn output_done(&self, port: u32) -> u32 {
         let Some(out) = self.outputs.get(port as usize) else {
             return 0;
@@ -680,6 +715,11 @@ impl StreamPoolSession {
         if self.error.is_some() {
             return STEP_FAILED;
         }
+        // The ports the step wrote, or would have: a reducer's and a finaliser's, port 0.
+        let mut touched: Ports = match self.driver {
+            Driver::Reduce(_) | Driver::Finalise(_) => 1,
+            Driver::Echo { .. } | Driver::Scan(_) | Driver::PageCopy(_) => 0,
+        };
         let (processed, spill_exec) = match &mut self.driver {
             Driver::Echo { cursor } => (
                 Self::step_echo_ports(
@@ -688,6 +728,7 @@ impl StreamPoolSession {
                     &mut self.error,
                     max_work as usize,
                     cursor,
+                    &mut touched,
                 ),
                 false,
             ),
@@ -706,15 +747,27 @@ impl StreamPoolSession {
                 max_work as usize,
             ),
             Driver::Scan(scan) => (
-                Self::step_reading_ports(&mut self.outputs, &mut self.error, scan, max_work)
-                    + Self::step_resident(&mut self.error, scan),
+                Self::step_reading_ports(
+                    &mut self.outputs,
+                    &mut self.error,
+                    scan,
+                    max_work,
+                    &mut touched,
+                ) + Self::step_resident(&mut self.error, scan),
                 scan.task.growth().is_some(),
             ),
             Driver::PageCopy(copy) => (
-                Self::step_reading_ports(&mut self.outputs, &mut self.error, copy, max_work),
+                Self::step_reading_ports(
+                    &mut self.outputs,
+                    &mut self.error,
+                    copy,
+                    max_work,
+                    &mut touched,
+                ),
                 false,
             ),
         };
+        self.publish(touched);
         let mut status = 0;
         if spill_exec {
             status |= STEP_SPILL_EXEC;
@@ -732,6 +785,22 @@ impl StreamPoolSession {
             status |= STEP_RUNNABLE;
         }
         status
+    }
+
+    /// Publish what a step wrote on the `touched` ports, and note each with news for the host:
+    /// bytes to read or take, or, natively, no buffer to write into.
+    fn publish(&mut self, mut touched: Ports) {
+        while touched != 0 {
+            let port = touched.trailing_zeros() as usize;
+            touched &= touched - 1;
+            let Some(out) = self.outputs.get_mut(port) else {
+                continue;
+            };
+            out.publish();
+            if out.full || out.buf.is_none() {
+                self.changed |= 1 << port;
+            }
+        }
     }
 
     pub fn is_resident(&self) -> bool {
@@ -810,6 +879,7 @@ impl StreamPoolSession {
         error: &mut Option<WcolError>,
         max_work: usize,
         cursor: &mut usize,
+        touched: &mut Ports,
     ) -> u32 {
         let count = inputs.len();
         if count == 0 {
@@ -826,10 +896,12 @@ impl StreamPoolSession {
             let Slot::Full(buf, len) = &input.slot else {
                 continue;
             };
-            if !outputs.is_empty()
-                && !Self::publish_output(outputs, port % outputs.len(), &buf[..*len], error)
-            {
-                continue;
+            if !outputs.is_empty() {
+                let to = port % outputs.len();
+                *touched |= 1 << to;
+                if !Self::publish_output(outputs, to, &buf[..*len], error) {
+                    continue;
+                }
             }
             input.release();
             processed += 1;
@@ -868,10 +940,8 @@ impl StreamPoolSession {
             out.full = out.len == out.cap();
             Ok(true)
         };
-        let stepped = Self::step_reduce(inputs, error, task, max_work, to_port);
-        // The reducer waits on the host, so the frames it has written go now.
-        outputs[0].publish();
-        stepped
+        // The reducer waits on the host, so the frames it has written go when the step ends.
+        Self::step_reduce(inputs, error, task, max_work, to_port)
     }
 
     /// Step `task` until it waits, spills or has done `max_work`, each output frame to `output`:
@@ -1050,8 +1120,7 @@ impl StreamPoolSession {
                 Err(e) => *error = Some(e),
             }
         }
-        // The rows written so far go now.
-        outputs[0].publish();
+        // The rows written so far go when the step ends.
         (work as u32, spill)
     }
 
@@ -1179,13 +1248,14 @@ impl StreamPoolSession {
     }
 
     /// Step the scan task until it waits on the host: for a read it offers, one in flight, or
-    /// room in the output slot. Its frames are packed into port 0's slot while they fit, and
-    /// whatever the slot holds is published when the step ends.
+    /// room in a port's slot. Its frames are packed into each port's slot while they fit, and
+    /// the ports it wrote are published when the step ends ([`Self::publish`]).
     fn step_reading_ports<T: HostReader>(
         outputs: &mut [OutPort],
         error: &mut Option<WcolError>,
         reading: &mut Reading<T>,
         max_work: u32,
+        touched: &mut Ports,
     ) -> u32 {
         let mut work = 0;
         // An offered read stays offered until the host takes it (`take_read_at`).
@@ -1214,6 +1284,7 @@ impl StreamPoolSession {
                         )));
                         break;
                     };
+                    *touched |= 1 << port;
                     let written = out.len;
                     let Some(room) = out.room().filter(|room| !room.is_empty()) else {
                         break;
@@ -1246,7 +1317,6 @@ impl StreamPoolSession {
                 TaskAction::Finished => reading.finished = true,
             }
         }
-        outputs.iter_mut().for_each(OutPort::publish);
         work
     }
 
@@ -1535,6 +1605,51 @@ mod tests {
         assert_ne!(s.step(10) & STEP_PROGRESS, 0);
         assert_eq!(s.output_len(1), 1);
         assert!(s.outputs[0].full);
+    }
+
+    fn changed(s: &mut StreamPoolSession) -> Vec<u32> {
+        std::iter::from_fn(|| s.changed_output()).collect()
+    }
+
+    /// A host moves only the ports with news: each port once it is published, and every port
+    /// once the task has finished, for its end.
+    #[test]
+    fn a_host_is_told_only_the_ports_with_news() {
+        let mut s = StreamPoolSession::open_echo(4, 4, 64, 64).unwrap();
+        s.step(10);
+        assert_eq!(changed(&mut s), [], "nothing written");
+        commit(&mut s, 2, &[1]);
+        s.step(10);
+        assert_eq!(changed(&mut s), [2]);
+        assert_eq!(changed(&mut s), [], "told once");
+        s.output_release(2).unwrap();
+        for port in 0..4 {
+            s.input_end(port).unwrap();
+        }
+        s.step(10);
+        assert_eq!(changed(&mut s), [0, 1, 2, 3], "every port's end");
+        assert!((0..4).all(|port| s.output_done(port) == 1));
+        assert_eq!(changed(&mut s), [], "each end told once");
+    }
+
+    /// A native host gives a port a buffer only once its task would write there.
+    #[cfg(feature = "native")]
+    #[test]
+    fn a_port_without_a_buffer_has_news_once_its_task_would_write_there() {
+        let mut s = StreamPoolSession::open_echo(1, 1, 64, 64).unwrap();
+        commit(&mut s, 0, &[1]);
+        s.step(10);
+        assert_eq!(changed(&mut s), [0]);
+        let (buf, _) = s.output_take(0).unwrap();
+        s.step(10);
+        assert_eq!(changed(&mut s), [], "nothing to write");
+        commit(&mut s, 0, &[2]);
+        s.step(10);
+        assert_eq!(changed(&mut s), [0], "its task waits for a buffer");
+        s.output_give(0, buf).unwrap();
+        s.step(10);
+        assert_eq!(changed(&mut s), [0]);
+        assert_eq!(s.output(0), [2]);
     }
 
     /// An edge's two buffers go round Free → Writing → Published → Reading → Free between two

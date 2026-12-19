@@ -188,6 +188,8 @@ export function createStreamPool(options: CreateStreamPoolOptions): StreamPool {
   let advanceChain: Promise<void> = Promise.resolve();
   const inputReaders = new Set<ReadableStreamDefaultReader<Uint8Array>>();
   const waits: WaitEntry[] = [];
+  /** Each output port's pull, waiting for news on its port (`wcs_sp_out_changed`). */
+  const outputWaits: (WaitEntry | undefined)[] = Array.from({ length: outputs }, () => undefined);
   let steps = 0;
   let maxStepMs = 0;
   let maxSyncMs = 0;
@@ -263,6 +265,15 @@ export function createStreamPool(options: CreateStreamPoolOptions): StreamPool {
         entry.resolve();
       }
     }
+    // Only output ports with news can go on: the others are left unread.
+    for (let port = wasm.wcs_sp_out_changed(handle); port >= 0; port = wasm.wcs_sp_out_changed(handle)) {
+      const entry = outputWaits[port];
+      if (entry?.when()) {
+        abortController.signal.removeEventListener("abort", entry.onAbort);
+        outputWaits[port] = undefined;
+        entry.resolve();
+      }
+    }
   };
 
   const fail = (error: unknown): void => {
@@ -274,6 +285,10 @@ export function createStreamPool(options: CreateStreamPoolOptions): StreamPool {
     }
     inputReaders.clear();
     const pending = waits.splice(0);
+    for (const [port, entry] of outputWaits.entries()) {
+      if (entry) pending.push(entry);
+      outputWaits[port] = undefined;
+    }
     for (const entry of pending) {
       abortController.signal.removeEventListener("abort", entry.onAbort);
       entry.reject(error);
@@ -298,6 +313,26 @@ export function createStreamPool(options: CreateStreamPoolOptions): StreamPool {
         reject(abortController.signal.reason ?? new Error("stream pool aborted"));
       };
       waits.push({ when, resolve, reject, onAbort });
+      abortController.signal.addEventListener("abort", onAbort);
+    });
+  };
+
+  /** Output `port` holds bytes, or has ended: checked again only on news for the port. */
+  const outputReady = (port: number): boolean =>
+    wasm.wcs_sp_out_len(handle, port) > 0 || wasm.wcs_sp_out_done(handle, port) === 1;
+
+  const waitOutput = (port: number): Promise<void> => {
+    const when = (): boolean => outputReady(port);
+    if (when()) return Promise.resolve();
+    if (abortController.signal.aborted) {
+      return Promise.reject(abortController.signal.reason ?? new Error("stream pool aborted"));
+    }
+    return new Promise((resolve, reject) => {
+      const onAbort = (): void => {
+        outputWaits[port] = undefined;
+        reject(abortController.signal.reason ?? new Error("stream pool aborted"));
+      };
+      outputWaits[port] = { when, resolve, reject, onAbort };
       abortController.signal.addEventListener("abort", onAbort);
     });
   };
@@ -555,9 +590,7 @@ export function createStreamPool(options: CreateStreamPoolOptions): StreamPool {
     return new ReadableStream<Uint8Array>(
       {
         async pull(controller) {
-          await waitWhen(
-            () => wasm.wcs_sp_out_len(handle, port) > 0 || wasm.wcs_sp_out_done(handle, port) === 1,
-          );
+          await waitOutput(port);
           const len = wasm.wcs_sp_out_len(handle, port);
           if (len === 0) {
             controller.close();

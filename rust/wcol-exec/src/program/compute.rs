@@ -78,7 +78,7 @@ impl ColumnExpr {
         };
         self.input()
             .into_iter()
-            .chain(tested.iter().map(Predicate::column))
+            .chain(tested.iter().flat_map(Predicate::columns))
     }
 
     /// What its rows are: text for a replacement or a `CASE`, else integers.

@@ -9,9 +9,12 @@ use crate::text::{compile_like, compile_text_compare, compile_text_in, TextPred}
 use wcol_data::catalog::ColumnKind;
 
 /// Compile plan filters. `None` means a filter shape these kernels do not run.
-pub fn compile(predicates: &[Predicate], columns: &[ColumnMeta]) -> Option<Vec<Filter>> {
+pub fn compile<'a>(
+    predicates: impl IntoIterator<Item = &'a Predicate>,
+    columns: &[ColumnMeta],
+) -> Option<Vec<Filter>> {
     let mut filters: Vec<Filter> = predicates
-        .iter()
+        .into_iter()
         .map(|predicate| compile_one(predicate, columns))
         .collect::<Option<_>>()?;
     merge_int_predicates(&mut filters);
@@ -104,6 +107,8 @@ fn compile_one(filter: &Predicate, columns: &[ColumnMeta]) -> Option<Filter> {
                 pred: CompiledPredicate::Null { negated: *negated },
             })
         }
+        // A kernel tests one column: an OR's caller filters by each branch and joins their rows.
+        Predicate::Or(_) => None,
     }
 }
 

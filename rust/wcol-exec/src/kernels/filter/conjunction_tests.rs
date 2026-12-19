@@ -221,3 +221,111 @@ fn number_filters_keep_the_same_rows_at_every_width() {
         }
     }
 }
+
+fn number_col(name: &str) -> CatalogColumn {
+    CatalogColumn {
+        kind: ColumnKind::Number,
+        physical: 2,
+        ..text_col(name)
+    }
+}
+
+/// The rows `filter` keeps of a batch of `numbers` and `texts` (`None` a NULL), columns 0
+/// and 1, of those `selected` keeps.
+fn kept(
+    filter: &mut BatchFilter,
+    numbers: &[Option<i64>],
+    texts: &[Option<&str>],
+    selected: Option<&[u32]>,
+) -> Vec<usize> {
+    let (offsets, bytes, _) = utf8(&texts.iter().map(|t| t.unwrap_or("")).collect::<Vec<_>>());
+    let mut batch = OwnedWcolBatch::empty();
+    let values = numbers.iter().map(|n| n.unwrap_or(0)).collect();
+    let present = numbers.iter().map(|n| u8::from(n.is_some())).collect();
+    batch.push_i64_column(0, values, present);
+    let present = texts.iter().map(|t| u8::from(t.is_some())).collect();
+    batch.push_utf8_column(1, offsets, bytes, present);
+    batch.set_row_count(numbers.len()).unwrap();
+    let mut columns = Vec::new();
+    selected_rows(
+        filter
+            .select(&batch.view_with(&mut columns), selected)
+            .unwrap(),
+    )
+}
+
+fn or_filter(branches: Vec<Vec<Predicate>>) -> BatchFilter {
+    let catalog = [number_col("n"), text_col("t")];
+    BatchFilter::from_predicates(&[Predicate::Or(branches)], &catalog, 8)
+        .unwrap()
+        .unwrap()
+}
+
+fn number(op: CmpOp, value: i64) -> Predicate {
+    Predicate::Compare {
+        column: 0,
+        op,
+        value: Literal::Int(value),
+    }
+}
+
+fn text(op: CmpOp, value: &str) -> Predicate {
+    Predicate::Compare {
+        column: 1,
+        op,
+        value: Literal::Text(value.into()),
+    }
+}
+
+/// An OR keeps a row where a branch holds: NULL OR TRUE is TRUE, but NULL OR FALSE is NULL,
+/// and the row is dropped. Its negation by De Morgan's laws drops the rows NULL on either side
+/// of the AND it negates.
+#[test]
+fn an_or_keeps_the_rows_a_branch_holds_on() {
+    let numbers = [Some(1), None, None, Some(2), None, Some(2), Some(1)];
+    let texts = [Some("y"), Some("x"), Some("y"), None, None, Some("x"), None];
+    let mut either = or_filter(vec![vec![number(CmpOp::Eq, 1)], vec![text(CmpOp::Eq, "x")]]);
+    assert_eq!(kept(&mut either, &numbers, &texts, None), [0, 1, 5, 6]);
+    let mut neither = or_filter(vec![
+        vec![number(CmpOp::NotEq, 1)],
+        vec![text(CmpOp::NotEq, "x")],
+    ]);
+    assert_eq!(kept(&mut neither, &numbers, &texts, None), [0, 2, 3, 5]);
+}
+
+/// A branch is a conjunction and may hold an OR of its own; an OR beside other predicates
+/// tests only the rows they keep, and the rows selected before it.
+#[test]
+fn an_or_nests_under_an_and() {
+    let numbers = [Some(1), Some(5), Some(7), Some(9), Some(12)];
+    let texts = [Some("a"), Some("b"), Some("a"), Some("c"), Some("a")];
+    let inner = Predicate::Or(vec![vec![text(CmpOp::Eq, "a")], vec![text(CmpOp::Eq, "c")]]);
+    let predicates = [
+        number(CmpOp::Lt, 10),
+        Predicate::Or(vec![
+            vec![number(CmpOp::Eq, 1)],
+            vec![number(CmpOp::Gt, 4), inner],
+        ]),
+    ];
+    let catalog = [number_col("n"), text_col("t")];
+    let mut filter = BatchFilter::from_predicates(&predicates, &catalog, 8)
+        .unwrap()
+        .unwrap();
+    assert_eq!(kept(&mut filter, &numbers, &texts, None), [0, 2, 3]);
+    assert_eq!(kept(&mut filter, &numbers, &texts, Some(&[0b11010])), [3]);
+}
+
+/// A branch left untested, as the branches before it kept every row, holds an older batch's
+/// rows: they are not the OR's.
+#[test]
+fn a_branch_left_untested_keeps_no_row() {
+    let mut filter = or_filter(vec![
+        vec![number(CmpOp::Lt, 10)],
+        vec![number(CmpOp::Gt, 100)],
+    ]);
+    let texts = [Some("t"); 3];
+    let numbers = [Some(50), Some(60), Some(200)];
+    assert_eq!(kept(&mut filter, &numbers, &texts, None), [2]);
+    let numbers = [Some(1), Some(2), Some(300)];
+    assert_eq!(kept(&mut filter, &numbers, &texts, Some(&[0b011])), [0, 1]);
+}

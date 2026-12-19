@@ -126,7 +126,9 @@ Checked in `wcol-phase6`:
      ids (`scan_bytes`), and for Combine the combiner (`Combiner::bytes_for`) and the
      one-row-state scratch.
    - **Rows outputs** allocate as the old path does: the top-k heap, Parquet's held row group,
-     and the egress queue. This change doesn't bound them further.
+     and the egress queue. This change doesn't bound them further. (Changed 2026-12-19: a
+     batch's copied text, which PLAIN pages lend without a string buffer, asks a grant
+     before it is copied, as a top-k's rows do: `docs/native-host.md` section 6.)
    - The planner sizes the task as `scan_bytes` plus the output's bytes.
 6. **The step-4 wiring is reverted now (changed 2026-12-06).** The design kept it until the
    task's equivalence tests replaced it. Instead it is reverted at once, and v2 rows are

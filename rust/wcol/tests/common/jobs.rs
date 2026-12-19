@@ -13,8 +13,10 @@ use wcol::native_job::{self, run_job};
 use wcol::run_native::{run_native, Executor, Order, Source, Threads};
 use wcol_data::error::{WcolError, WcolResult};
 use wcol_exec::tasks::finalise::json::rows_json;
-use wcol_exec::transport::spill::RunParts;
-use wcol_exec::transport::stream_pool::{StreamPoolSession, STEP_FAILED, STEP_FINISHED};
+use wcol_exec::transport::spill::{RunParts, SPILL_OP_GROW};
+use wcol_exec::transport::stream_pool::{
+    StreamPoolSession, STEP_FAILED, STEP_FINISHED, STEP_SPILL_EXEC,
+};
 use wcol_parquet::{plan_footer, Plan};
 use wcol_plan::plan::execution_graph::result_json;
 use wcol_plan::plan::job_plan::{job_sources, plan_job, JobPlan, PlanRequest};
@@ -246,7 +248,8 @@ pub fn same_answer(a: &str, b: &str, ordered: bool) -> bool {
 }
 
 /// Run finaliser `program` in a stream pool, as Workers and `run_native` do, over `streams`, one
-/// input port each, every stream ended once fed: its rows, or its error.
+/// input port each, every stream ended once fed: its rows, or its error. Every growth it asks
+/// for is granted, as Workers grant them.
 pub fn run_finaliser(program: &[u8], streams: &[Vec<u8>]) -> Result<Vec<u8>, String> {
     const SLOT: usize = 64 << 10;
     let ports = streams.len() as u32;
@@ -278,6 +281,10 @@ pub fn run_finaliser(program: &[u8], streams: &[Vec<u8>]) -> Result<Vec<u8>, Str
         let status = pool.step(100);
         if status & STEP_FAILED != 0 {
             return Err(pool.error().map_or("failed", WcolError::as_str).to_string());
+        }
+        if status & STEP_SPILL_EXEC != 0 && pool.spill_op() == SPILL_OP_GROW {
+            pool.complete_spill(true).map_err(|err| err.to_string())?;
+            continue;
         }
         let bytes = pool.output(0);
         if !bytes.is_empty() {

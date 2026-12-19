@@ -541,7 +541,7 @@ pub fn decode_projection(
     if col_count > (body.len() - 16) / 16 {
         return Err(WcolError::from("truncated projection header"));
     }
-    let mut out = OwnedWcolBatch::empty();
+    let mut out = OwnedWcolBatch::with_columns(col_count);
     for index in 0..col_count {
         let cursor = 16 + index * 16;
         let col_id = u32::from_le_bytes(body[cursor..cursor + 4].try_into().unwrap());

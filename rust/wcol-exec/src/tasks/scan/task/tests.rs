@@ -290,7 +290,7 @@ fn a_rows_output_builds_every_batch_s_column_views_in_one_room() {
     let ScanOutput::Rows(rows) = top_k(3) else {
         unreachable!("a top-k is a rows output")
     };
-    let mut output = RowOutput::open(&rows, &catalog(), SLOT, None).unwrap();
+    let mut output = RowOutput::open(&rows, &catalog(), SLOT, 0, None).unwrap();
     let values: Vec<i64> = (0..64).rev().collect();
     let present = vec![1u8; values.len()];
     let columns = [0, 1, 2].map(|column| WcolColumn::I64 {
@@ -338,30 +338,82 @@ fn a_top_k_short_of_room_holds_its_batch_until_its_host_grants_more() {
     (54..64).for_each(|row| residual.set_selected(row, true));
     let residual = residual.words();
     for granted in [true, false] {
-        let mut output = RowOutput::open(&rows, &catalog(), SLOT, None).unwrap();
-        output.top_k.as_mut().unwrap().room = Room::new(0);
+        let mut output = RowOutput::open(&rows, &catalog(), SLOT, 0, None).unwrap();
+        output.room = Room::new(0);
         output.take(&batch, residual).unwrap();
         let plan = decode_grow(output.growing().expect("the first row asks")).unwrap();
         assert!(plan.extra_bytes > 0);
         assert!(output.holding());
-        let kept = output.top_k.as_mut().unwrap();
         if !granted {
-            assert!(kept.room.answer(false).unwrap_err().contains("refused"));
+            assert!(output.room.answer(false).unwrap_err().contains("refused"));
             continue;
         }
-        kept.room.answer(true).unwrap();
+        output.room.answer(true).unwrap();
         while output.holding() {
             output.offer(&batch, residual).unwrap();
             if output.growing().is_some() {
-                output.top_k.as_mut().unwrap().room.answer(true).unwrap();
+                output.room.answer(true).unwrap();
             }
         }
-        let best = output.top_k.as_mut().unwrap().op.finish().unwrap().unwrap();
+        let best = output.top_k.as_mut().unwrap().finish().unwrap().unwrap();
         let mut room = Vec::new();
         let WcolColumn::I64 { values, .. } = best.view_with(&mut room).columns[0] else {
             panic!("column 0 is integers");
         };
         assert_eq!(values, IntValues::I64(&[0, 1, 2]));
+    }
+}
+
+/// A rows output copies a batch's text only once it has room for it: short of room, it asks
+/// its host for room for the batch's text and holds the batch until the host answers; granted,
+/// it copies the batch, and refused, it fails. A batch that fits the room is copied at once.
+#[test]
+fn a_rows_output_asks_room_for_a_batch_s_text_before_it_copies_it() {
+    use crate::transport::spill::decode_grow;
+    let ScanOutput::Rows(rows) = rows(RowSend::Coordinator) else {
+        unreachable!("a rows output")
+    };
+    // Lent from a page: "one" and "two-three".
+    let page = b"one-two-three";
+    let (starts, lengths) = ([0u32, 4], [3u32, 9]);
+    let present = [1u8, 1];
+    let numbers = [7i64, 8];
+    let columns = [
+        WcolColumn::Utf8 {
+            column: 0,
+            offsets: &starts,
+            lengths: Some(&lengths),
+            bytes: page,
+            nulls: &present,
+        },
+        WcolColumn::I64 {
+            column: 2,
+            values: IntValues::I64(&numbers),
+            nulls: &present,
+        },
+    ];
+    let batch = WcolBatch {
+        row_count: 2,
+        dict_scope: 0,
+        columns: &columns,
+    };
+    for granted in [true, false] {
+        let mut output = RowOutput::open(&rows, &catalog(), SLOT, 0, None).unwrap();
+        output.take(&batch, None).unwrap();
+        let plan = decode_grow(output.growing().expect("its text asks")).unwrap();
+        assert!(plan.extra_bytes >= 12, "{plan:?}");
+        assert!(output.holding());
+        assert_eq!(output.sink.pending_port(), None, "nothing is copied yet");
+        if !granted {
+            assert!(output.room.answer(false).unwrap_err().contains("refused"));
+            continue;
+        }
+        output.room.answer(true).unwrap();
+        output.offer(&batch, None).unwrap();
+        assert!(!output.holding());
+        assert_eq!(output.sink.pending_port(), Some(0));
+        output.take(&batch, None).unwrap();
+        assert!(output.growing().is_none() && !output.holding());
     }
 }
 

@@ -565,3 +565,34 @@ fn a_table_alias_and_columns_named_with_a_table() {
         assert!(parse_sql_v0(sql).is_err(), "accepted {sql}");
     }
 }
+
+#[test]
+fn or_binds_looser_than_and_and_not_tighter() {
+    let q = parse_sql_v0("SELECT COUNT(*) FROM t WHERE a = 1 AND b = 2 OR NOT c = 3 AND d = 4")
+        .unwrap();
+    let Some(Expr::Or(left, right)) = &q.where_ else {
+        panic!("expected OR, got {:?}", q.where_)
+    };
+    assert!(matches!(left.as_ref(), Expr::And(..)));
+    let Expr::And(not, _) = right.as_ref() else {
+        panic!("expected AND, got {right:?}")
+    };
+    assert!(matches!(not.as_ref(), Expr::Not(_)));
+    let q = parse_sql_v0("SELECT COUNT(*) FROM t WHERE NOT (a = 1 OR b = 2)").unwrap();
+    assert!(matches!(&q.where_, Some(Expr::Not(inner)) if matches!(**inner, Expr::Or(..))));
+    let q = parse_sql_v0("SELECT CASE WHEN a = 1 OR b = 2 THEN c END FROM t HAVING x = 1 OR y = 2")
+        .unwrap();
+    assert!(matches!(q.having, Some(Expr::Or(..))));
+    let nots = format!(
+        "SELECT COUNT(*) FROM t WHERE {}a = 1",
+        "NOT ".repeat(10_000)
+    );
+    assert!(parse_sql_v0(&nots).is_err());
+    for sql in [
+        "SELECT COUNT(*) FROM t WHERE a = 1 OR",
+        "SELECT COUNT(*) FROM t WHERE NOT",
+        "SELECT COUNT(*) FROM t WHERE OR a = 1",
+    ] {
+        assert!(parse_sql_v0(sql).is_err(), "accepted {sql}");
+    }
+}

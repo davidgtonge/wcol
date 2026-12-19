@@ -38,7 +38,6 @@ use wcol_parquet::codec::Codec;
 const KNOWN_GAPS: &[(&str, &[&str])] = &[
     ("a table named in another case", &["X02"]),
     ("BETWEEN", &["F25"]),
-    ("NOT before a predicate", &["F21"]),
     ("IS NULL and IS NOT NULL", &["F23", "F24"]),
     ("SELECT DISTINCT", &["G24", "G25"]),
     ("OR, and NOT BETWEEN, which is one", &["F20", "F26", "G20"]),

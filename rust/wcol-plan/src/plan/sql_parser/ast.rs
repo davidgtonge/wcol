@@ -101,6 +101,9 @@ pub enum Expr<'a> {
         negated: bool,
     },
     And(Box<Expr<'a>>, Box<Expr<'a>>),
+    Or(Box<Expr<'a>>, Box<Expr<'a>>),
+    /// `NOT p`, which planning pushes into `p` where it can ([`super::lower`]).
+    Not(Box<Expr<'a>>),
 
     /// Function call: name(args...), e.g. length(URL), DATE_TRUNC('minute', EventTime)
     Call {

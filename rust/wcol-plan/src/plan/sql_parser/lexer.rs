@@ -46,6 +46,7 @@ pub(super) enum TokKind {
     KwAs,
     KwDistinct,
     KwAnd,
+    KwOr,
     KwNot,
     KwLike,
     KwIn,
@@ -351,6 +352,8 @@ pub(super) fn keyword_kind(lex: &str) -> Option<TokKind> {
         TokKind::KwDistinct
     } else if eq_kw(lex, "and") {
         TokKind::KwAnd
+    } else if eq_kw(lex, "or") {
+        TokKind::KwOr
     } else if eq_kw(lex, "not") {
         TokKind::KwNot
     } else if eq_kw(lex, "like") {

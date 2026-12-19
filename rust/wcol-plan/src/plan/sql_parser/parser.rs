@@ -96,7 +96,7 @@ impl<'a> Parser<'a> {
         // Optional clauses
         let where_ = if self.cur.kind == TokKind::KwWhere {
             self.bump()?;
-            Some(self.parse_and_predicate()?)
+            Some(self.parse_or_predicate()?)
         } else {
             None
         };
@@ -110,7 +110,7 @@ impl<'a> Parser<'a> {
 
         let having = if self.cur.kind == TokKind::KwHaving {
             self.bump()?;
-            Some(self.parse_and_predicate()?)
+            Some(self.parse_or_predicate()?)
         } else {
             None
         };
@@ -320,6 +320,17 @@ impl<'a> Parser<'a> {
         Ok(xs)
     }
 
+    /// `p [OR p ...]`, each `p` a conjunction: AND binds tighter than OR.
+    pub(super) fn parse_or_predicate(&mut self) -> PResult<Expr<'a>> {
+        let mut left = self.parse_and_predicate()?;
+        while self.eat(TokKind::KwOr)? {
+            self.grow()?;
+            let right = self.parse_and_predicate()?;
+            left = Expr::Or(Box::new(left), Box::new(right));
+        }
+        Ok(left)
+    }
+
     pub(super) fn parse_and_predicate(&mut self) -> PResult<Expr<'a>> {
         let mut left = self.parse_predicate()?;
         while self.cur.kind == TokKind::KwAnd {
@@ -332,6 +343,12 @@ impl<'a> Parser<'a> {
     }
 
     pub(super) fn parse_predicate(&mut self) -> PResult<Expr<'a>> {
+        // `NOT p` binds tighter than AND: `NOT a = 1 AND b = 2` negates only `a = 1`.
+        if self.eat(TokKind::KwNot)? {
+            self.grow()?;
+            let negated = self.deeper(Self::parse_predicate)?;
+            return Ok(Expr::Not(Box::new(negated)));
+        }
         if self.cur.kind == TokKind::LParen {
             if let Some(nested) = self.parse_nested_predicate()? {
                 return Ok(nested);
@@ -410,7 +427,7 @@ impl<'a> Parser<'a> {
             None
         } else {
             self.bump()?;
-            self.parse_and_predicate()
+            self.parse_or_predicate()
                 .and_then(|predicate| self.expect(TokKind::RParen).map(|_| predicate))
                 .ok()
         };
@@ -422,16 +439,21 @@ impl<'a> Parser<'a> {
     }
 
     pub(super) fn parse_expr_bp(&mut self, min_bp: u8) -> PResult<Expr<'a>> {
-        self.depth += 1;
-        if self.depth > MAX_EXPR_DEPTH {
+        self.deeper(|parser| parser.parse_binary(min_bp))
+    }
+
+    /// `parse`, one level deeper, refused past [`MAX_EXPR_DEPTH`] levels.
+    fn deeper<T>(&mut self, parse: impl FnOnce(&mut Self) -> PResult<T>) -> PResult<T> {
+        if self.depth >= MAX_EXPR_DEPTH {
             return Err(ParseError {
                 msg: "expression is nested too deeply",
                 at: self.cur.start,
             });
         }
-        let expr = self.parse_binary(min_bp);
+        self.depth += 1;
+        let parsed = parse(self);
         self.depth -= 1;
-        expr
+        parsed
     }
 
     // Pratt parser with only + and - binary ops (left-assoc)
@@ -622,7 +644,7 @@ impl<'a> Parser<'a> {
         let mut branches = Vec::new();
         while self.eat(TokKind::KwWhen)? {
             self.grow()?;
-            let when = self.parse_and_predicate()?;
+            let when = self.parse_or_predicate()?;
             self.expect(TokKind::KwThen)?;
             branches.push((when, self.parse_expr_bp(0)?));
         }

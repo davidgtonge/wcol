@@ -957,6 +957,7 @@ fn collect_filters_impl<'a>(
                 negated: *negated,
             });
         }
+        Expr::Or(..) => return Err(PlanError::Unsupported("OR")),
         // Anything else (functions, arithmetic, bare columns) is not a predicate we can run;
         // dropping it would silently widen the result.
         _ => return Err(PlanError::Unsupported("predicate")),
@@ -1063,6 +1064,40 @@ mod tests {
         ] {
             assert_eq!(plan(sql), Err(PlanError::TextForNumber), "{sql}");
         }
+    }
+
+    /// NOT is planned as the predicate it negates; OR is refused, as no filter runs one.
+    #[test]
+    fn not_is_its_opposite_and_or_is_refused() {
+        assert_eq!(
+            plan("SELECT COUNT(*) FROM hits WHERE NOT (CounterID = 1 OR URL LIKE '%x%')"),
+            plan("SELECT COUNT(*) FROM hits WHERE CounterID <> 1 AND URL NOT LIKE '%x%'"),
+        );
+        for sql in [
+            "SELECT COUNT(*) FROM hits WHERE CounterID = 1 OR Income = 2",
+            "SELECT COUNT(*) FROM hits WHERE NOT (CounterID = 1 AND Income = 2)",
+        ] {
+            assert_eq!(plan(sql), Err(PlanError::Unsupported("OR")), "{sql}");
+        }
+    }
+
+    /// Lowering and planning recurse over the tree, whose size the parser bounds: the largest
+    /// conjunction it reads, negated or not, plans on a thread with half of Wasm's 1 MiB stack.
+    #[test]
+    fn the_largest_conjunction_plans_on_half_the_wasm_stack() {
+        let terms = vec!["CounterID = 1"; 1000].join(" AND ");
+        let planned = |sql: String| {
+            let small = std::thread::Builder::new().stack_size(512 << 10);
+            small
+                .spawn(move || plan(&sql).map(|_| ()))
+                .unwrap()
+                .join()
+                .unwrap()
+        };
+        let query = |predicate: &str| format!("SELECT COUNT(*) FROM hits WHERE {predicate}");
+        assert_eq!(planned(query(&terms)), Ok(()));
+        let negated = planned(query(&format!("NOT ({terms})")));
+        assert_eq!(negated, Err(PlanError::Unsupported("OR")));
     }
 
     /// A query runs as lowered, and its result columns are named as written, as DuckDB names

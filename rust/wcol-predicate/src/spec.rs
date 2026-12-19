@@ -49,6 +49,20 @@ impl CmpOp {
             Self::GtEq => Self::LtEq,
         }
     }
+
+    /// The comparison that holds where this one fails: `NOT a < b` is `a >= b`. Both are NULL
+    /// where a side is NULL, and floats are ordered with NaN above every number, as DuckDB
+    /// orders them, so that no value is on neither side.
+    pub fn negated(self) -> Self {
+        match self {
+            Self::Eq => Self::NotEq,
+            Self::NotEq => Self::Eq,
+            Self::Lt => Self::GtEq,
+            Self::LtEq => Self::Gt,
+            Self::Gt => Self::LtEq,
+            Self::GtEq => Self::Lt,
+        }
+    }
 }
 
 /// A value: a predicate's literal, or a range split's bound. Integers stay exact, not rounded

@@ -6,7 +6,8 @@ use super::{AggFn, Expr, Ident, OrderItem, PlanError, Query, SelectItem};
 
 /// `query` rewritten:
 /// - a column named with its table is the column alone;
-/// - `COUNT` of a constant that is not NULL is `COUNT(*)`.
+/// - `COUNT` of a constant that is not NULL is `COUNT(*)`;
+/// - `NOT p` is pushed into `p` ([`negate`]).
 pub(super) fn lower<'a>(query: &Query<'a>) -> Result<Query<'a>, PlanError> {
     let table = query.alias.unwrap_or(query.from);
     let expr = |expr: &Expr<'a>| lower_expr(expr, table);
@@ -86,6 +87,8 @@ fn lower_expr<'a>(expr: &Expr<'a>, table: Ident<'a>) -> Result<Expr<'a>, PlanErr
             negated: *negated,
         },
         Expr::And(left, right) => Expr::And(boxed(left)?, boxed(right)?),
+        Expr::Or(left, right) => Expr::Or(boxed(left)?, boxed(right)?),
+        Expr::Not(negated) => negate(lower(negated)?),
         Expr::Call { name, args } => Expr::Call {
             name: *name,
             args: all(args)?,
@@ -109,6 +112,43 @@ fn lower_expr<'a>(expr: &Expr<'a>, table: Ident<'a>) -> Result<Expr<'a>, PlanErr
             otherwise: otherwise.as_deref().map(boxed).transpose()?,
         },
     })
+}
+
+/// `NOT predicate`, pushed into it as far as SQL's three-valued logic lets it go: a comparison
+/// is its opposite, LIKE and IN are negated, and De Morgan's laws turn AND into OR and back,
+/// as they hold for NULL as for TRUE and FALSE. What is not a predicate stays `NOT`, for the
+/// planner to refuse.
+fn negate<'a>(predicate: Expr<'a>) -> Expr<'a> {
+    let not = |predicate: Box<Expr<'a>>| Box::new(negate(*predicate));
+    match predicate {
+        Expr::Compare { op, left, right } => Expr::Compare {
+            op: op.negated(),
+            left,
+            right,
+        },
+        Expr::Like {
+            left,
+            pattern,
+            negated,
+        } => Expr::Like {
+            left,
+            pattern,
+            negated: !negated,
+        },
+        Expr::In {
+            left,
+            values,
+            negated,
+        } => Expr::In {
+            left,
+            values,
+            negated: !negated,
+        },
+        Expr::And(left, right) => Expr::Or(not(left), not(right)),
+        Expr::Or(left, right) => Expr::And(not(left), not(right)),
+        Expr::Not(predicate) => *predicate,
+        other => Expr::Not(Box::new(other)),
+    }
 }
 
 #[cfg(test)]
@@ -147,6 +187,32 @@ mod tests {
             "SELECT COUNT(*) FROM hits h HAVING COUNT(x.a) > 1",
         ] {
             assert_eq!(lowered(sql), Err(PlanError::UnknownTable), "{sql}");
+        }
+    }
+
+    /// NOT goes into the predicate it negates, through AND and OR by De Morgan's laws.
+    #[test]
+    fn not_is_pushed_into_its_predicate() {
+        for (sql, pushed) in [
+            ("NOT a = 1", "a <> 1"),
+            ("NOT (a <> 1)", "a = 1"),
+            ("NOT a < 1 AND NOT a <= 2", "a >= 1 AND a > 2"),
+            ("NOT (a > 1)", "a <= 1"),
+            ("NOT a >= 1", "a < 1"),
+            ("NOT NOT a = 1", "a = 1"),
+            ("NOT (a = 1 AND b LIKE 'x%')", "a <> 1 OR b NOT LIKE 'x%'"),
+            (
+                "NOT (a IN (1, 2) OR b NOT IN (3))",
+                "a NOT IN (1, 2) AND b IN (3)",
+            ),
+            (
+                "NOT (a = 1 AND (b = 2 OR NOT c = 3))",
+                "a <> 1 OR (b <> 2 AND c = 3)",
+            ),
+        ] {
+            let query = |predicate| format!("SELECT COUNT(*) FROM t WHERE {predicate}");
+            let (sql, pushed) = (query(sql), query(pushed));
+            assert_eq!(lowered(&sql), lowered(&pushed), "{sql}");
         }
     }
 

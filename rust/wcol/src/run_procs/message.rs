@@ -122,6 +122,7 @@ impl Cause {
             NativeError::Peer { .. } => Cause::Link,
             NativeError::Closed { .. } => Cause::Closed,
             NativeError::Graph(_)
+            | NativeError::Host(_)
             | NativeError::Open { .. }
             | NativeError::Task { .. }
             | NativeError::Stalled { .. }

@@ -155,6 +155,9 @@ pub struct NativeRun<W> {
 pub enum NativeError {
     /// Not a graph, or one whose edges the ports cannot carry.
     Graph(String),
+    /// The host could not do what the run needs of it: open a source, start a thread,
+    /// remove its spill directory.
+    Host(String),
     Open {
         task: u32,
         error: String,
@@ -212,6 +215,7 @@ impl core::fmt::Display for NativeError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::Graph(why) => write!(f, "graph: {why}"),
+            Self::Host(why) => write!(f, "host: {why}"),
             Self::Open { task, error } => write!(f, "task {task} did not open: {error}"),
             Self::Task { task, error } => write!(f, "task {task}: {error}"),
             Self::Stalled { waiting } => write!(f, "stalled: (task, wait) {waiting:?}"),
@@ -859,7 +863,7 @@ fn finish_run<W>(
     memory: Memory,
     spill_dir: SpillDir,
 ) -> Result<NativeRun<W>, NativeError> {
-    spill_dir.remove().map_err(NativeError::Graph)?;
+    spill_dir.remove().map_err(NativeError::Host)?;
     let mut run = NativeRun {
         sinks: Vec::new(),
         spilled_bytes: 0,

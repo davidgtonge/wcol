@@ -120,3 +120,8 @@ path = "tests/runtime/parquet_testing.rs"
 name = "limit_stream"
 path = "tests/runtime/limit_stream.rs"
 required-features = ["native"]
+
+[[test]]
+name = "row_memory"
+path = "tests/runtime/row_memory.rs"
+required-features = ["native", "alloc-track-native"]

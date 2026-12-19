@@ -991,7 +991,39 @@ fn disjunction<'a>(pred: &'a Expr<'a>, columns: &[Column<'a>]) -> Result<Predica
             _ => branches.push(branch),
         }
     }
-    Ok(Predicate::Or(branches))
+    Ok(one_list(&branches).unwrap_or(Predicate::Or(branches)))
+}
+
+/// An OR of equalities and IN lists on one column, as one IN list of their values, which one
+/// kernel runs: `x = 1 OR x IN (2, 3)` is `x IN (1, 2, 3)`, NULL where they all are.
+fn one_list(branches: &[Vec<Predicate>]) -> Option<Predicate> {
+    let mut list: Option<(u32, Vec<Literal>)> = None;
+    for branch in branches {
+        let (column, values) = match branch.as_slice() {
+            [Predicate::Compare {
+                column,
+                op: CmpOp::Eq,
+                value,
+            }] => (*column, std::slice::from_ref(value)),
+            [Predicate::In {
+                column,
+                values,
+                negated: false,
+            }] => (*column, values.as_slice()),
+            _ => return None,
+        };
+        let (listed, all) = list.get_or_insert_with(|| (column, Vec::new()));
+        if *listed != column {
+            return None;
+        }
+        all.extend_from_slice(values);
+    }
+    let (column, values) = list?;
+    Some(Predicate::In {
+        column,
+        values,
+        negated: false,
+    })
 }
 
 /// `value` as column `column` compares with it. A `'YYYY-MM-DD'` literal against a numeric
@@ -1164,6 +1196,26 @@ mod tests {
         ]);
         assert_eq!(planned.filter, vec![int(1, CmpOp::Gt, 0), or]);
         assert_eq!(planned.columns, vec![0, 1, 2]);
+    }
+
+    /// An OR of equalities and IN lists on one column is one IN list of their values; one on
+    /// two columns, or with another test, stays an OR.
+    #[test]
+    fn an_or_of_equalities_on_one_column_is_its_list() {
+        let count = |predicate| plan(&format!("SELECT COUNT(*) FROM hits WHERE {predicate}"));
+        assert_eq!(
+            count("CounterID = 1 OR CounterID IN (2, 3) OR 4 = CounterID"),
+            count("CounterID IN (1, 2, 3, 4)"),
+        );
+        for predicate in [
+            "CounterID = 1 OR Income = 1",
+            "CounterID = 1 OR CounterID > 5",
+            "CounterID = 1 OR CounterID NOT IN (2)",
+            "CounterID = 1 OR CounterID = 2 AND Income = 3",
+        ] {
+            let filter = count(predicate).unwrap().filter;
+            assert!(matches!(filter[..], [Predicate::Or(_)]), "{predicate}");
+        }
     }
 
     /// Lowering walks a chain in a loop, and planning takes a frame a link of an AND chain and

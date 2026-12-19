@@ -79,6 +79,8 @@ pub struct RowBatchWcsEgress {
     views: Vec<WcolColumn<'static>>,
     /// Room for each column's size as a frame's rows are laid out, a few bytes a column.
     sizes: Vec<ColumnSize>,
+    /// Room for the columns of a batch sent as plain values ([`Self::push_batch`]).
+    plain: Vec<u32>,
 }
 
 impl RowBatchWcsEgress {
@@ -104,6 +106,7 @@ impl RowBatchWcsEgress {
             sparse_ids: HashMap::new(),
             views: Vec::new(),
             sizes: Vec::new(),
+            plain: Vec::new(),
         }
     }
 }
@@ -165,7 +168,7 @@ impl RowBatchWcsEgress {
     /// Expand each dictionary column of `batch` that is not yet worth sending whole.
     fn plain_until_dictionary_pays(&mut self, batch: &mut OwnedWcolBatch) -> WcolResult<()> {
         let rows = batch.row_count();
-        let mut plain = Vec::new();
+        self.plain.clear();
         let mut columns = mem::take(&mut self.views);
         for col in batch.view_with(&mut columns).columns {
             let WcolColumn::DictId {
@@ -180,12 +183,12 @@ impl RowBatchWcsEgress {
             let sent = self.plain_rows.entry(*column).or_default();
             if *sent + rows < dictionary.entry_count() {
                 *sent += rows;
-                plain.push(*column);
+                self.plain.push(*column);
             }
         }
         self.views = emptied_views(columns);
-        if !plain.is_empty() {
-            batch.expand_dicts(&plain).map_err(WcolError::msg)?;
+        if !self.plain.is_empty() {
+            batch.expand_dicts(&self.plain).map_err(WcolError::msg)?;
         }
         Ok(())
     }

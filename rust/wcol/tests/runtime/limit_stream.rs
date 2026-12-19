@@ -96,7 +96,7 @@ fn a_limit_without_order_ends_its_producers_cleanly_on_threads_and_processes() {
         }
         let on_procs = run_job_on(&request, &job, |exec| {
             run_procs(exec, std::slice::from_ref(&path), &procs, budget)
-                .map_err(|err| err.to_string())
+                .map_err(|err| err.to_string().into())
         })
         .unwrap();
         for process in on_procs.graphs.iter().flat_map(|graph| &graph.processes) {

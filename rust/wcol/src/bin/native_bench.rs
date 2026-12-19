@@ -240,7 +240,7 @@ fn counted(
         );
         (ran, before, alloc_track::snapshot())
     });
-    let ran = ran.map_err(|why| report("run failed", why))?;
+    let ran = ran.map_err(|why| report("run failed", why.to_string()))?;
     let per_task = |field: fn(&NativeRun<Vec<u8>>) -> &Vec<u64>| -> Vec<u64> {
         ran.graphs
             .iter()
@@ -291,7 +291,7 @@ fn timed(
             args.budget,
         ) {
             Ok(ran) => ran,
-            Err(why) => return (report("run failed", why), None),
+            Err(why) => return (report("run failed", why.to_string()), None),
         };
         let (wall, cpu) = (started.elapsed(), usage().cpu.saturating_sub(cpu));
         let mut timed = timing(wall, &ran.graphs);

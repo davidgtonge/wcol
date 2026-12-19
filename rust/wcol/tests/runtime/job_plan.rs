@@ -1897,7 +1897,7 @@ fn run_native_fails_a_graph_missing_a_producer() {
         }) {
             Err(NativeError::Open { task, error }) => {
                 assert!(reducers.contains(&task), "{order:?}: task {task}");
-                assert!(error.contains("input ports"), "{order:?}: {error}");
+                assert!(error.as_str().contains("input ports"), "{order:?}: {error}");
             }
             other => panic!("{order:?}: {other:?}"),
         }
@@ -2097,7 +2097,7 @@ fn assert_long_keys(limit: usize, hints: &str, refused: &str) {
         );
         match group_long_key(fits + 1, hints, executor) {
             Err(NativeError::Task { error, .. }) => {
-                assert!(error.contains(refused), "{executor:?}: {error}")
+                assert!(error.as_str().contains(refused), "{executor:?}: {error}")
             }
             other => panic!("{executor:?}: a key over the edge gave {other:?}"),
         }
@@ -2269,7 +2269,10 @@ fn a_threaded_run_fails_with_reads_in_flight() {
             Vec::new()
         }) {
             Err(NativeError::Task { error, .. }) => {
-                assert!(error.contains("out of range"), "{threads:?}: {error}")
+                assert!(
+                    error.as_str().contains("out of range"),
+                    "{threads:?}: {error}"
+                )
             }
             other => panic!("{threads:?}: {other:?}"),
         }

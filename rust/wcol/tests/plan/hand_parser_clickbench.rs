@@ -34,8 +34,10 @@ fn hand_parser_lowers_clickbench_queries_to_physical_plans() {
             continue;
         };
         let sql = sql.trim().trim_end_matches(';');
-        let logical = match plan_sql(sql, &footer) {
+        let logical = match plan_sql(sql, &[("hits", &footer)]) {
             Ok((logical, _)) => logical,
+            // Every column ClickBench reads has a type WCOL reads, `EventDate`'s UINT16 too.
+            Err(err) if err.contains("WCOL cannot run this job") => panic!("{sql}: {err}"),
             Err(_) => {
                 skipped += 1;
                 continue;

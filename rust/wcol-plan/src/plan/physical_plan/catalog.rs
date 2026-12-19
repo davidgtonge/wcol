@@ -26,11 +26,9 @@ pub struct ChunkMeta {
     pub int_range: Option<(i64, i64)>,
 }
 
-/// A chunk's integer bounds, read as signed, as the scanner widens INT32 and INT64. A writer
-/// that orders an unsigned column unsigned gives a max below the min when the chunk mixes
-/// values either side of the sign bit; such bounds are dropped. Otherwise the two orders
-/// agree on the chunk's values.
-pub(super) fn int_range(min: Option<i64>, max: Option<i64>) -> Option<(i64, i64)> {
+/// A chunk's integer bounds, read as signed, as the scanner widens INT32 and INT64: `None`
+/// when the footer lacks one, or gives a max below the min.
+pub(crate) fn int_range(min: Option<i64>, max: Option<i64>) -> Option<(i64, i64)> {
     match (min, max) {
         (Some(min), Some(max)) if min <= max => Some((min, max)),
         _ => None,

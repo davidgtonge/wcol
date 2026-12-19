@@ -2,6 +2,7 @@
 //! per node slot and the tasks the plan's shape runs after them, or (for a footer-only count)
 //! the finished answer. Placement, reads and the shape all come from [`lower_to_physical`].
 
+use crate::plan::column_types::check_read;
 use crate::plan::derived_keys::derive_keys;
 use crate::plan::execution_graph::{
     build_aggregate_graph, build_hash_graph, build_parquet_parts, build_range_sort_graph,
@@ -167,8 +168,7 @@ pub fn plan_query_job(
     if node_count == 0 {
         return Err("query needs at least one node slot".to_string());
     }
-    let footer = same_schema(objects)?;
-    let (logical, output) = plan_sql(sql, footer).map_err(|err| format!("sql: {err}"))?;
+    let (logical, output) = plan_sql(sql, objects).map_err(|err| format!("sql: {err}"))?;
     let logical = break_ties_at_limit(logical, &output).map_err(|err| format!("sql: {err}"))?;
     let table = Table::new(&logical.table, objects)?;
     let (logical, output) = derive_keys(logical, output, &table.metadata);
@@ -202,8 +202,14 @@ pub(crate) fn lower_rows(
     }
 }
 
-/// `sql` planned against `footer`'s columns: what it asks of its table, and its result columns.
-pub fn plan_sql(sql: &str, footer: &Plan) -> Result<(WcolLogicalPlan, Vec<OutputItem>), String> {
+/// `sql` planned against the columns of `objects`, one table's: what it asks of its table, and
+/// its result columns. A query reading a column WCOL does not read as its files mean it is
+/// refused here, before the footer can answer it.
+pub fn plan_sql(
+    sql: &str,
+    objects: &[(&str, &Plan)],
+) -> Result<(WcolLogicalPlan, Vec<OutputItem>), String> {
+    let footer = same_schema(objects)?;
     let unsupported = |err: String| format!("sql is not supported by the planner: {err}");
     let query =
         parse_sql_v0(sql).map_err(|err| unsupported(format!("{} at {}", err.msg, err.at)))?;
@@ -220,7 +226,10 @@ pub fn plan_sql(sql: &str, footer: &Plan) -> Result<(WcolLogicalPlan, Vec<Output
             integer: wcol_parquet::physical_type::is_integer(leaf.physical),
         })
         .collect();
-    plan_query(&query, &columns).map_err(|err| unsupported(err.to_string()))
+    let (logical, output) =
+        plan_query(&query, &columns).map_err(|err| unsupported(err.to_string()))?;
+    check_read(&logical.columns, objects).map_err(|refusal| refusal.to_string())?;
+    Ok((logical, output))
 }
 
 /// The schema every object shares: the first footer's, once each object's columns match it.

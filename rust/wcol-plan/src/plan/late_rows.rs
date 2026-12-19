@@ -169,7 +169,7 @@ fn late_query<'a>(
     config: &PhysicalPlannerConfig,
 ) -> Result<Option<Late<'a>>, String> {
     let footer = same_schema(objects)?;
-    let (logical, output) = plan_sql(sql, footer)?;
+    let (logical, output) = plan_sql(sql, objects)?;
     let row_id = footer.leaves.len() as u32;
     let Some(query) = row_topk(&logical, row_id) else {
         return Ok(None);

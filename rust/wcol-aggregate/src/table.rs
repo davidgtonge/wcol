@@ -31,9 +31,11 @@
 //! [`group`] is the one find-or-insert: [`upsert`] merges partials into the groups it gives,
 //! and the scan's combiner updates them with raw values. Neither allocates: each reports the
 //! [`Part`] that ran out, or the column that must widen, instead of growing, and its owner then
-//! [`grow`]s that part or [`widen`]s that column, spills or flushes. A table may instead take
-//! each key as a group of its own, never looked up or indexed ([`Find::Append`]): it then holds
-//! a key in as many groups as it came, which only a spill reads, and a rebuild combines.
+//! [`grow`]s that part or [`widen`]s that column, spills or flushes. An index may hold only its
+//! table's first groups ([`Find::ByKey`]): a key it does not find is then staged, appended as a
+//! group of its own and not indexed, and a table may instead stage every key, never looked up
+//! ([`Find::Append`]). A table then holds a staged key in as many groups as it came, which only
+//! a spill reads, and a rebuild combines; its indexed groups go on taking their keys' rows.
 //!
 //! A reducer's worker serves many tables, a frame of a few hundred rows at a time, so the frame
 //! often finds its table's index out of cache. [`group`] therefore takes [`PROBE_AHEAD`] keys'
@@ -286,11 +288,19 @@ const HIGH: u64 = 0x8080_8080_8080_8080;
 /// How [`group`] gives each key its group.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Find {
-    /// The table's group of the key, or one inserted for it: a key is in one group.
-    ByKey,
+    /// The table's group of the key, or one inserted for it, indexed while the index holds
+    /// fewer than `indexes` groups and staged after: a key the index holds is in one group.
+    ByKey { indexes: usize },
     /// One inserted for it, unindexed, the index left empty: the probe a new key starts with,
     /// which a nearly unique key gains nothing from, is skipped.
     Append,
+}
+
+impl Find {
+    /// Every key in one group.
+    pub(crate) const ALL: Find = Find::ByKey {
+        indexes: usize::MAX,
+    };
 }
 
 /// Seven bits of a key's hash that choose neither its reducer nor its slot ([`crate::key::Fold`]):
@@ -631,7 +641,7 @@ impl GroupTable {
         )?;
         Ok(Self {
             len: 0,
-            find: Find::ByKey,
+            find: Find::ALL,
             groups,
             keys: Keys::new(groups, key_bytes, packing)?,
             states: Columns::new(layout, groups, widths)?,
@@ -741,6 +751,14 @@ impl GroupTable {
         );
         self.find = find;
     }
+
+    /// Its groups the index holds: its first ones.
+    pub(crate) fn indexed(&self) -> usize {
+        match self.find {
+            Find::ByKey { indexes } => self.len.min(indexes),
+            Find::Append => 0,
+        }
+    }
 }
 
 /// Bytes [`GroupTable::new`] allocates. [`Invalid::Groups`] when `groups` is outside
@@ -841,8 +859,8 @@ pub(crate) fn group(t: &mut GroupTable, keys: KeyBatch, ids: &mut [u32]) -> (usi
         room: t.groups - t.len,
     };
     let (grouped, new, part) = match (&mut t.keys.store, t.find) {
-        (Store::Fixed(s), Find::ByKey) => resolve(s, groups, keys, ids),
-        (Store::Var(s), Find::ByKey) => resolve(s, groups, keys, ids),
+        (Store::Fixed(s), Find::ByKey { indexes }) => resolve(s, groups, keys, ids, indexes),
+        (Store::Var(s), Find::ByKey { indexes }) => resolve(s, groups, keys, ids, indexes),
         (Store::Fixed(s), Find::Append) => append(s, groups, keys, ids),
         (Store::Var(s), Find::Append) => append(s, groups, keys, ids),
     };
@@ -860,8 +878,8 @@ struct Groups<'t> {
 }
 
 /// [`group`] by key: each key's group, found by its hash, or inserted for it while the groups
-/// and the store have room. Returns the keys grouped, the groups inserted, and the [`Part`]
-/// that had no room for the next key.
+/// and the store have room, indexed while fewer than `indexes` groups are. Returns the keys
+/// grouped, the groups inserted, and the [`Part`] that had no room for the next key.
 ///
 /// Before any key is looked up, the batch's keys and hashes are copied to where the table's
 /// end, as many as it has room for; after, what new groups did not take is given back. While every
@@ -873,6 +891,7 @@ fn resolve<S: KeyStore>(
     g: Groups,
     keys: KeyBatch,
     ids: &mut [u32],
+    indexes: usize,
 ) -> (usize, usize, Option<Part>) {
     let (used, span) = (s.bytes().len(), keys.span(ids.len()));
     let limit = used + span.len().min(s.room());
@@ -908,7 +927,9 @@ fn resolve<S: KeyStore>(
                 end += key.len();
                 s.ended(std::iter::once(end));
                 let id = g.held + new;
-                slots.put(slot, hash, id);
+                if id < indexes {
+                    slots.put(slot, hash, id);
+                }
                 // Ids are below `u32::MAX` ([`bytes_for`]).
                 ids[at + j] = id as u32;
                 new += 1;
@@ -957,10 +978,7 @@ fn append<S: KeyStore>(
 /// Take back the groups from `from` on, the last first: no key inserted since one of them
 /// probed past its slot, so emptying the slot leaves every other key where a probe finds it.
 fn forget_from(t: &mut GroupTable, from: usize) {
-    let indexed = match t.find {
-        Find::ByKey => t.len,
-        Find::Append => from,
-    };
+    let indexed = t.indexed().max(from);
     let slots = t.index.slots();
     for id in (from..indexed).rev() {
         let slot = slots.find(t.keys.hash(id), |other| other == id);
@@ -1182,6 +1200,12 @@ fn compact_len(t: &mut GroupTable, kept: usize) {
     t.states.truncate(kept);
 }
 
+/// Drop the staged groups, which a spill has written, keeping those the index holds: staged
+/// after them, their keys are past theirs too. Their sketches stay in the arena, unreachable.
+pub(crate) fn drop_staged(t: &mut GroupTable) {
+    compact_len(t, t.indexed());
+}
+
 /// Grow `part` to hold `to` groups or bytes, at least what it holds. Key, row and hash buffers
 /// reserve capacity without zeroing unused slots. Growing the groups rebuilds the index, whose
 /// size follows them, from stored hashes. A refusal before the index leaves
@@ -1284,12 +1308,9 @@ pub(crate) fn largest_buffer(
     largest().ok_or(ConfigError::TooLarge)
 }
 
-/// Index the groups again, unless they are appended, which leaves the index empty.
+/// Index the groups the index holds again.
 fn reindex(t: &mut GroupTable) {
-    let indexed = match t.find {
-        Find::ByKey => t.len,
-        Find::Append => 0,
-    };
+    let indexed = t.indexed();
     let keys = &t.keys;
     t.index.rebuild(indexed, |id| keys.hash(id));
 }

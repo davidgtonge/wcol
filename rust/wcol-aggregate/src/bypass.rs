@@ -1,33 +1,29 @@
-//! The adaptive aggregation bypass: a table whose fillings combine almost nothing stops looking
-//! rows' keys up. A reducer's receiving table and a scan's combiner each have their own.
+//! The adaptive aggregation bypass: a scan's combiner whose fillings combine almost nothing
+//! stops looking rows' keys up. (A reducer stages the keys its index does not hold instead:
+//! `table::Find::ByKey`.)
 //!
-//! A filling of the table, from empty to spilled or flushed, finds each row's group by key
+//! A filling of the table, from empty to flushed, finds each row's group by key
 //! ([`Find::ByKey`]), counting the bytes its rows brought and those of the rows that found a
-//! group, which its spill or its frames so did not carry. A saving under one byte in its
-//! table's threshold ([`RECEIVING`], `combine::COMBINING`) has the next [`APPENDED`] fillings
-//! take each row as a group of its own ([`Find::Append`]): they skip the probe every new key
-//! starts with, and send their rows on as they came, which the partitions' rebuild, or the
-//! reducers, combine. The filling after them finds groups by key again, and measures.
+//! group, which its frames so did not carry. A saving under one byte in the combiner's
+//! threshold (`combine::COMBINING`) has the next [`APPENDED`] fillings take each row as a group
+//! of its own ([`Find::Append`]): they skip the probe every new key starts with, and send their
+//! rows on as they came, which the reducers combine. The filling after them finds groups by key
+//! again, and measures.
 //!
 //! Bytes count, not rows: a repeated long key saves more than a repeated short one. A row's
 //! bytes are its key's and [`fixed`]'s, its sketches aside. A filling's rows meet only that
 //! filling's groups, so it measures what finding groups saves at the table's size, however
 //! often keys repeat across the whole input.
 //!
-//! An appending table holds a key in as many groups as it came, so it must spill rather than
-//! output: only a reducer that has spilled appends, and such a reducer spills every table it
-//! receives into. A combiner's frames are partials, which may repeat a key.
+//! An appending table holds a key in as many groups as it came; a combiner's frames are
+//! partials, which may repeat a key.
 
 use crate::table::Find;
-
-/// A reducer's receiving filling that saves under one byte in this many has the next fillings
-/// append: 1%. What it appends it spills, and a rebuild combines it again.
-pub(crate) const RECEIVING: u64 = 100;
 
 /// Fillings appended before one finds groups by key again.
 const APPENDED: u32 = 8;
 
-/// How a filling of the receiving table takes rows.
+/// How a filling of the combiner's table takes rows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Intake {
     /// By key: the bytes its rows brought, and those of the rows that found a group.
@@ -44,7 +40,7 @@ impl Intake {
 
     pub(crate) fn find(self) -> Find {
         match self {
-            Intake::ByKey { .. } => Find::ByKey,
+            Intake::ByKey { .. } => Find::ALL,
             Intake::Append { .. } => Find::Append,
         }
     }
@@ -92,15 +88,15 @@ mod tests {
     #[test]
     fn a_filling_saving_under_one_percent_appends_the_next_eight_then_measures_again() {
         let by_key = |brought, saved| Intake::ByKey { brought, saved };
-        let mut i = next(by_key(10_000, 99), RECEIVING);
+        let mut i = next(by_key(10_000, 99), 100);
         let mut appended = 0;
         while i.find() == Find::Append {
             appended += 1;
-            i = next(i, RECEIVING);
+            i = next(i, 100);
         }
         assert_eq!((appended, i), (APPENDED, Intake::FIRST));
-        assert_eq!(next(by_key(10_000, 100), RECEIVING), Intake::FIRST);
-        assert_eq!(next(Intake::FIRST, RECEIVING), Intake::FIRST);
+        assert_eq!(next(by_key(10_000, 100), 100), Intake::FIRST);
+        assert_eq!(next(Intake::FIRST, 100), Intake::FIRST);
         // Another threshold: a tenth.
         assert_eq!(next(by_key(10_000, 999), 10).find(), Find::Append);
         assert_eq!(next(by_key(10_000, 1_000), 10), Intake::FIRST);

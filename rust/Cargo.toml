@@ -13,11 +13,6 @@ members = [
 ]
 resolver = "2"
 
-# compact-parquet-thrift 0.4.2 (faster footer scans) from its PR's commit until 0.4.2 is published;
-# then this goes and Cargo.lock takes 0.4.2 from crates.io.
-[patch.crates-io]
-compact-parquet-thrift = { git = "https://github.com/davidgtonge/compact-parquet-thrift", rev = "b245026ac46ff4f161f9042dae7b481c5bce0962" }
-
 # Shipped Wasm (Cloudflare worker) and native CLI benchmarks: whole-program optimisation.
 [profile.release]
 lto = "fat"

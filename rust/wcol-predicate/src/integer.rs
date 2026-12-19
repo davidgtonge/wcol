@@ -24,11 +24,19 @@ pub enum IntPred {
     InSet(FxHashSet<i64>),
 }
 
+/// Whether `v` is within `lo..=hi`: both bounds tested without a branch, so a loop over values
+/// tests them in vector lanes. [`IntPred::test`] is too large to inline into such a loop, so a
+/// caller testing many values against a range matches it once and calls this.
+#[inline(always)]
+pub fn in_range(lo: i64, hi: i64, v: i64) -> bool {
+    (lo <= v) & (v <= hi)
+}
+
 impl IntPred {
     #[inline]
     pub fn test(&self, v: i64) -> bool {
         match self {
-            IntPred::Range { lo, hi } => v >= *lo && v <= *hi,
+            IntPred::Range { lo, hi } => in_range(*lo, *hi, v),
             IntPred::NotEq(x) => v != *x,
             IntPred::AnyValid => true,
             IntPred::Never => false,

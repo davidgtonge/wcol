@@ -334,6 +334,8 @@ pub struct Chunk {
     pub pages: [usize; 7],
     /// Each page's type and encoding, by their Thrift codes, in order.
     pub encodings: Vec<(i32, i32)>,
+    /// Each page's decompressed size, in the same order.
+    pub sizes: Vec<usize>,
     /// Bytes of byte-array values on pages of values rather than dictionary ids.
     pub value_bytes: usize,
 }
@@ -396,10 +398,12 @@ pub fn chunk_with(
         dictionary_room: 0,
         pages: [0; 7],
         encodings: Vec::new(),
+        sizes: Vec::new(),
         value_bytes: 0,
     };
     let add = |out: &mut Chunk, header: Vec<u8>, body: Vec<u8>, size: usize, room: usize| {
         out.uncompressed += header.len() + size;
+        out.sizes.push(size);
         out.largest = out.largest.max(room);
         out.bytes.extend(header);
         out.bytes.extend(body);

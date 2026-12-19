@@ -283,6 +283,7 @@ fn empty_chunk() -> Chunk {
         dictionary_room: 0,
         pages: [0; 7],
         encodings: vec![(super::DATA_PAGE, 0)],
+        sizes: vec![0],
         value_bytes: 0,
     }
 }

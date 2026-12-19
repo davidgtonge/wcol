@@ -695,9 +695,8 @@ pub(crate) fn fold(
         }),
         Int { values, present } => by_width!(IntRows, values, |v| {
             fold_runs(runs, folds, |rows| {
-                let v = &v[rows.clone()];
-                let groups = &groups[rows.clone()];
-                fold_needed(need, groups, &present[rows], |i| i64::from(v[i]))
+                let (groups, present) = (&groups[rows.clone()], &present[rows.clone()]);
+                fold_needed(need, groups, present, &v[rows], |&v| i64::from(v))
             })
         }),
         IntDict {
@@ -706,9 +705,8 @@ pub(crate) fn fold(
             present,
         } => by_width!(IntEntries, entries, |entry| {
             fold_runs(runs, folds, |rows| {
-                let ids = &ids[rows.clone()];
-                let groups = &groups[rows.clone()];
-                fold_needed(need, groups, &present[rows], |i| entry(ids[i] as usize))
+                let (groups, present) = (&groups[rows.clone()], &present[rows.clone()]);
+                fold_needed(need, groups, present, &ids[rows], |&id| entry(id as usize))
             })
         }),
     }
@@ -722,12 +720,18 @@ fn fold_runs(runs: &[Run], folds: &mut [(usize, Ints)], fold: impl Fn(Range<usiz
     }
 }
 
-fn fold_needed(need: Need, groups: &[u32], present: &[u8], value: impl Fn(usize) -> i64) -> Ints {
+fn fold_needed<T>(
+    need: Need,
+    groups: &[u32],
+    present: &[u8],
+    raw: &[T],
+    value: impl Fn(&T) -> i64,
+) -> Ints {
     match (need.sum, need.min_max) {
         (false, false) => count_kept(groups, Some(present)),
-        (true, false) => fold_ints::<true, false>(groups, present, value),
-        (false, true) => fold_ints::<false, true>(groups, present, value),
-        (true, true) => fold_ints::<true, true>(groups, present, value),
+        (true, false) => fold_ints::<true, false, T>(groups, present, raw, value),
+        (false, true) => fold_ints::<false, true, T>(groups, present, raw, value),
+        (true, true) => fold_ints::<true, true, T>(groups, present, raw, value),
     }
 }
 
@@ -744,6 +748,7 @@ pub(crate) const NO_INTS: Ints = Ints {
 /// is mostly dropped rows.
 fn count_kept(groups: &[u32], present: Option<&[u8]>) -> Ints {
     let count = match present {
+        _ if all_kept(groups, present) => groups.len(),
         None => groups.iter().filter(|&&g| g != NO_GROUP).count(),
         Some(present) => groups
             .iter()
@@ -757,20 +762,55 @@ fn count_kept(groups: &[u32], present: Option<&[u8]>) -> Ints {
     }
 }
 
-/// The [`Ints`] of a run, `groups` and `present` its rows' and `value(i)` its row `i`'s: the
-/// count, the sum if `SUM`, the least and greatest if `MIN_MAX`.
-fn fold_ints<const SUM: bool, const MIN_MAX: bool>(
+/// Whether every row is kept and, if `present` is given, present, as a keyless scan's of a
+/// column without NULLs are: checked sixteen rows at a time without a branch, as [`sole_run`]
+/// checks, so a run that drops rows stops at its first sixteen that do. A run of fewer than
+/// sixteen rows is said not to be, unchecked: its rows cost no more tested as they fold, and a
+/// keyed scan of many groups, whose runs are mostly of a row, would pay for a check every row.
+fn all_kept(groups: &[u32], present: Option<&[u8]>) -> bool {
+    fn all<T: Copy>(values: &[T], keep: impl Fn(T) -> bool) -> bool {
+        let (chunks, rest) = values.as_chunks::<16>();
+        chunks
+            .iter()
+            .all(|chunk| chunk.iter().fold(true, |all, &v| all & keep(v)))
+            && rest.iter().all(|&v| keep(v))
+    }
+    groups.len() >= 16
+        && all(groups, |g| g != NO_GROUP)
+        && present.is_none_or(|present| all(present, |p| p != 0))
+}
+
+/// The [`Ints`] of a run, `groups` and `present` its rows' and `value(&raw[i])` its row `i`'s:
+/// the count, the sum if `SUM`, the least and greatest if `MIN_MAX`. A run whose every row is
+/// kept and present folds without testing a row.
+fn fold_ints<const SUM: bool, const MIN_MAX: bool, T>(
     groups: &[u32],
     present: &[u8],
-    value: impl Fn(usize) -> i64,
+    raw: &[T],
+    value: impl Fn(&T) -> i64,
+) -> Ints {
+    match all_kept(groups, Some(present)) {
+        true => fold_kept::<SUM, MIN_MAX, _>(raw.iter().map(|r| (true, r)), value),
+        false => {
+            let keep = |(&g, &p)| (g != NO_GROUP) & (p != 0);
+            let rows = groups.iter().zip(present).map(keep).zip(raw);
+            fold_kept::<SUM, MIN_MAX, _>(rows, value)
+        }
+    }
+}
+
+/// The count of `rows` that are kept, and the sum and the least and greatest of their values.
+#[inline(always)]
+fn fold_kept<const SUM: bool, const MIN_MAX: bool, R>(
+    rows: impl Iterator<Item = (bool, R)>,
+    value: impl Fn(R) -> i64,
 ) -> Ints {
     let mut f = NO_INTS;
     // A batch has fewer than 2^64 rows, so its sum of `i64`s fits `i128`.
-    for (i, (&g, &p)) in groups.iter().zip(present).enumerate() {
-        let keep = (g != NO_GROUP) & (p != 0);
+    for (keep, r) in rows {
         f.count += u64::from(keep);
         // A NULL's value is not read: a dictionary's id for it need not be an entry's.
-        let v = if keep { value(i) } else { 0 };
+        let v = if keep { value(r) } else { 0 };
         if SUM {
             f.sum += i128::from(v);
         }

@@ -116,6 +116,10 @@ struct Dictionary {
     entries: u32,
     at: usize,
     accept_at: usize,
+    /// Whether every row of its ids pages fails the column's predicates: they are filtered by
+    /// its acceptance ([`crate::state::PageKernel::DictFilter`]), which accepts no entry.
+    /// Worked out once, as it loads.
+    fails_ids: bool,
 }
 
 impl Dictionaries {
@@ -192,6 +196,7 @@ impl Dictionaries {
             entries,
             at,
             accept_at,
+            fails_ids: false,
         })
     }
 
@@ -205,16 +210,17 @@ impl Dictionaries {
         entries_in(&self.bytes, &self.ends, dictionary, physical)
     }
 
-    /// Whether each of `dictionary`'s entries passes every one of `preds`.
+    /// Whether each of `dictionary`'s entries passes every one of `preds`, and whether any does.
     fn accept_entries(
         &mut self,
         dictionary: Dictionary,
         physical: Physical,
         preds: &[wcol_predicate::CompiledPredicate],
-    ) {
+    ) -> bool {
         let entries = entries_in(&self.bytes, &self.ends, dictionary, physical);
         let accept = &mut self.accept[dictionary.accept_at..][..dictionary.entries as usize];
         fill_acceptance(accept, entries, preds);
+        accept.contains(&1)
     }
 }
 
@@ -561,11 +567,21 @@ pub struct ChunkReader {
     /// The row group's rows, and those its pages so far hold.
     rows: u64,
     paged: u64,
-    /// Rows its outputs passed over that its pages have yet to: skipped in the page being read,
-    /// and pages wholly within them are never decompressed.
-    skip: u64,
+    unread: Unread,
     dictionary: Option<Dictionary>,
     phase: Phase,
+}
+
+/// Rows that a column's outputs and its pages have not both reached: one or the other is ahead.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Unread {
+    /// Rows its outputs passed over that its pages have yet to: skipped in the page being read,
+    /// and pages wholly within them are never decompressed.
+    Skip(u64),
+    /// Rows of pages taken unread, every one failing the column's predicates
+    /// ([`ChunkReader::fails_every_row`]), that its outputs have yet to reach: they drop them,
+    /// as they pass over rows, before reading the next page's.
+    Drop(u64),
 }
 
 /// Where a column is in its chunk's pages.
@@ -617,7 +633,7 @@ impl ChunkReader {
             next: 0,
             rows,
             paged: 0,
-            skip: 0,
+            unread: Unread::Skip(0),
             dictionary: None,
             phase: match rows {
                 0 => Phase::Done,
@@ -637,7 +653,11 @@ impl ChunkReader {
             Phase::Reading(page) => u64::from(page.reader.rows_left()),
             _ => 0,
         };
-        self.rows - self.paged + in_page - self.skip
+        let rows = self.rows - self.paged + in_page;
+        match self.unread {
+            Unread::Skip(n) => rows - n,
+            Unread::Drop(n) => rows + n,
+        }
     }
 
     /// Its dictionary's entries, which the ids of an output filled in ids mode index.
@@ -738,22 +758,30 @@ impl ChunkReader {
         if header.stored as u64 > self.chunk.len - self.next {
             return Err(Malformed::Truncated.into());
         }
-        let room = match header.kind {
-            Kind::Dictionary { .. } if start != 0 => return Err(Problem::DictionaryOrder),
-            Kind::Dictionary { .. } => header.size,
-            Kind::Data(data) if u64::from(data.rows) > self.rows - self.paged => {
+        let room = match (header.kind, self.unread) {
+            (Kind::Dictionary { .. }, _) if start != 0 => return Err(Problem::DictionaryOrder),
+            (Kind::Dictionary { .. }, _) => header.size,
+            (Kind::Data(data), _) if u64::from(data.rows) > self.rows - self.paged => {
                 return Err(Problem::Rows)
             }
             // A page wholly within rows passed over is not decompressed: its bytes are taken
             // unread.
-            Kind::Data(data) if u64::from(data.rows) <= self.skip => {
-                self.next += header.stored as u64;
-                self.paged += u64::from(data.rows);
-                self.skip -= u64::from(data.rows);
-                return self.end_page(cx.arena);
+            (Kind::Data(data), Unread::Skip(n)) if u64::from(data.rows) <= n => {
+                let left = Unread::Skip(n - u64::from(data.rows));
+                return self.take_unread(header, data, left, cx.arena);
+            }
+            // So is a page whose every row fails: its rows past those passed over are dropped as
+            // they are filled.
+            (Kind::Data(data), Unread::Skip(n)) if self.fails_every_row(data) => {
+                let drop = Unread::Drop(u64::from(data.rows) - n);
+                return self.take_unread(header, data, drop, cx.arena);
+            }
+            (Kind::Data(data), Unread::Drop(n)) if self.fails_every_row(data) => {
+                let drop = Unread::Drop(n + u64::from(data.rows));
+                return self.take_unread(header, data, drop, cx.arena);
             }
             // A DELTA_BYTE_ARRAY page keeps its previous value beside it.
-            Kind::Data(data) => match data.encoding {
+            (Kind::Data(data), _) => match data.encoding {
                 Encoding::DeltaByteArray => header.size.saturating_mul(2),
                 _ => header.size,
             },
@@ -764,6 +792,37 @@ impl ChunkReader {
         header.start(cx.decompressor);
         self.phase = Phase::Body { header, fed: 0 };
         Ok(())
+    }
+
+    /// Whether the column's ids pages are filtered by their dictionary's acceptance, as its
+    /// type and predicates decide.
+    fn filters_ids(&self, plan: &ColumnPlan) -> bool {
+        let (physical, optional) = (self.column.physical, self.column.optional);
+        let kernel =
+            crate::state::PageKernel::select(physical, Encoding::Dictionary, optional, plan);
+        matches!(kernel, crate::state::PageKernel::DictFilter { .. })
+    }
+
+    /// Whether every row of a data page of `data` fails the column's predicates: it holds ids
+    /// of a dictionary that fails them all ([`Dictionary::fails_ids`]), and a NULL fails too.
+    fn fails_every_row(&self, data: page::Data) -> bool {
+        data.encoding == Encoding::Dictionary && self.dictionary.is_some_and(|d| d.fails_ids)
+    }
+
+    /// Take a data page's stored bytes unread, its rows then `unread`. Nothing in them is
+    /// checked: damage inside such a page, such as an id past its dictionary or a bad checksum,
+    /// goes unreported, as it does in a page wholly within rows passed over.
+    fn take_unread(
+        &mut self,
+        header: page::Header,
+        data: page::Data,
+        unread: Unread,
+        arena: &mut Arena,
+    ) -> Result<(), Problem> {
+        self.next += header.stored as u64;
+        self.paged += u64::from(data.rows);
+        self.unread = unread;
+        self.end_page(arena)
     }
 
     /// Feed the page the stored bytes of it that `bytes` holds, the `fed` before them already
@@ -803,12 +862,13 @@ impl ChunkReader {
             Kind::Dictionary { entries } => {
                 let added = cx.dictionaries.add(page, self.column.physical, entries);
                 cx.arena.free(self.slot);
-                let added = added?;
-                self.dictionary = Some(added);
+                let mut added = added?;
                 if !cx.plan.preds.is_empty() {
-                    cx.dictionaries
-                        .accept_entries(added, self.column.physical, &cx.plan.preds);
+                    let (physical, preds) = (self.column.physical, &cx.plan.preds);
+                    let any = cx.dictionaries.accept_entries(added, physical, preds);
+                    added.fails_ids = !any && self.filters_ids(cx.plan);
                 }
+                self.dictionary = Some(added);
                 self.phase = Phase::Between;
             }
             Kind::Data(data) => {
@@ -836,7 +896,9 @@ impl ChunkReader {
     /// Read rows from the loaded page into `out` until it holds `rows`, or say the page has
     /// run out. Rows the batch's selection has already dropped are passed over, not read: a
     /// column filled after its batch's filters reads only the runs of rows they keep
-    /// ([`Selection::run`]), and needs no page for rows past those.
+    /// ([`Selection::run`]), and needs no page for rows past those. Rows of pages taken unread
+    /// because every one fails the column's predicates ([`Unread::Drop`]) are dropped from the
+    /// selection and passed over as they are reached.
     pub fn fill(
         &mut self,
         rows: usize,
@@ -869,16 +931,23 @@ impl ChunkReader {
             if out.rows >= rows {
                 return Ok(Fill::Reached);
             }
-            match self.phase {
-                Phase::Reading(page) if self.skip > 0 => {
+            match (self.phase, self.unread) {
+                (_, Unread::Drop(d)) => {
+                    let n = (to - out.rows).min(usize::try_from(d).unwrap_or(usize::MAX));
+                    if let Some(selection) = cx.selection.as_deref_mut() {
+                        crate::predicate::and_dict_run(selection, out.rows, n as u32, false);
+                    }
+                    self.pass(out, n);
+                }
+                (Phase::Reading(page), Unread::Skip(n)) if n > 0 => {
                     let started = crate::clock::tick();
-                    let skipped = self.skip_rows(page, cx);
+                    let skipped = self.skip_rows(page, n, cx);
                     if let Some(ns) = cx.source_ns.as_mut() {
                         ns.decode += crate::clock::since(started);
                     }
                     skipped.map_err(|problem| self.error(problem))?;
                 }
-                Phase::Reading(page) => {
+                (Phase::Reading(page), _) => {
                     let started = crate::clock::tick();
                     let read = self.read(page, to - out.rows, out, cx);
                     if let Some(ns) = cx.source_ns.as_mut() {
@@ -894,30 +963,36 @@ impl ChunkReader {
                         }
                     }
                 }
-                Phase::Done => return Ok(Fill::Reached),
-                Phase::Between | Phase::Header { .. } | Phase::Body { .. } => {
+                (Phase::Done, _) => return Ok(Fill::Reached),
+                (Phase::Between | Phase::Header { .. } | Phase::Body { .. }, _) => {
                     return Ok(Fill::NeedPage)
                 }
             }
         }
     }
 
-    /// Add `n` rows to `out` unread, for its pages to skip.
+    /// Add `n` rows to `out` unread: first those of pages taken unread, then rows for its pages
+    /// to skip.
     fn pass(&mut self, out: &mut Output, n: usize) {
         out.pass(n);
-        self.skip += n as u64;
+        let n = n as u64;
+        self.unread = match self.unread {
+            Unread::Drop(d) if d > n => Unread::Drop(d - n),
+            Unread::Drop(d) => Unread::Skip(n - d),
+            Unread::Skip(s) => Unread::Skip(s + n),
+        };
     }
 
-    /// Skip what it can of the rows passed over in the page being read.
-    fn skip_rows(&mut self, mut page: Page, cx: &mut Context<'_>) -> Result<(), Problem> {
+    /// Skip what it can of the `n` rows passed over in the page being read.
+    fn skip_rows(&mut self, mut page: Page, n: u64, cx: &mut Context<'_>) -> Result<(), Problem> {
         let room = cx
             .arena
             .page_mut(self.slot)
             .expect("a column's page is in its slot");
         let (bytes, previous) = room.split_at_mut(page.size);
-        let rows = usize::try_from(self.skip).unwrap_or(usize::MAX);
+        let rows = usize::try_from(n).unwrap_or(usize::MAX);
         let skipped = page.reader.skip(bytes, rows, previous)?;
-        self.skip -= skipped as u64;
+        self.unread = Unread::Skip(n - skipped as u64);
         self.phase = Phase::Reading(page);
         Ok(())
     }
@@ -1281,18 +1356,16 @@ fn fill_acceptance(
     for pred in preds {
         match (pred, entries) {
             (Int { pred, negated }, Entries::Bools(e)) => {
-                and_each(accept, e.iter().map(|&b| i64::from(b)), |v| {
-                    pred.test(v) != *negated
-                })
+                and_ints(accept, e.iter().map(|&b| i64::from(b)), pred, *negated)
             }
             (Int { pred, negated }, Entries::Int32(e)) => {
                 let values = e.as_chunks::<4>().0.iter();
                 let values = values.map(|&b| i64::from(i32::from_le_bytes(b)));
-                and_each(accept, values, |v| pred.test(v) != *negated)
+                and_ints(accept, values, pred, *negated)
             }
             (Int { pred, negated }, Entries::Int64(e)) => {
                 let values = e.as_chunks::<8>().0.iter().map(|&b| i64::from_le_bytes(b));
-                and_each(accept, values, |v| pred.test(v) != *negated)
+                and_ints(accept, values, pred, *negated)
             }
             (Float { pred, negated }, Entries::Float(e)) => {
                 let values = e.as_chunks::<4>().0.iter();
@@ -1314,6 +1387,24 @@ fn fill_acceptance(
             }
             _ => accept.fill(0),
         }
+    }
+}
+
+/// AND each entry's acceptance with whether its integer value passes `pred`, `negated`
+/// inverting it. A range, as `=`, `<` and BETWEEN compile to, is matched once for all the
+/// entries, so its test has no branch and they are tested in vector lanes: a dictionary of
+/// millions, a filter's on an id, costs a few instructions an entry, not a call each.
+fn and_ints(
+    accept: &mut [u8],
+    values: impl Iterator<Item = i64>,
+    pred: &wcol_predicate::IntPred,
+    negated: bool,
+) {
+    match *pred {
+        wcol_predicate::IntPred::Range { lo, hi } => and_each(accept, values, |v| {
+            wcol_predicate::integer::in_range(lo, hi, v) != negated
+        }),
+        _ => and_each(accept, values, |v| pred.test(v) != negated),
     }
 }
 

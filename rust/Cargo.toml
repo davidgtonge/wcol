@@ -13,11 +13,6 @@ members = [
 ]
 resolver = "2"
 
-# compact-parquet-thrift 0.4.1 (`scan_footer_with`) from its PR's commit until 0.4.1 is published;
-# then this goes and the crates require 0.4.1.
-[patch.crates-io]
-compact-parquet-thrift = { git = "https://github.com/davidgtonge/compact-parquet-thrift", rev = "8a60415ec6afc9793032fc389d6b0b641cbb73c6" }
-
 # Shipped Wasm (Cloudflare worker) and native CLI benchmarks: whole-program optimisation.
 [profile.release]
 lto = "fat"

@@ -63,12 +63,14 @@ pub fn plan_query(
     query: &Query<'_>,
     columns: &[Column<'_>],
 ) -> Result<(WcolLogicalPlan, Vec<OutputItem>), PlanError> {
-    plan_lowered(&lower(query)?, columns)
+    plan_lowered(&lower(query)?, &query.select, columns)
 }
 
-/// [`plan_query`] of a query in the forms [`lower`] gives.
+/// [`plan_query`] of a query in the forms [`lower`] gives, whose result columns are named as
+/// `written`, its SELECT list before lowering, names them.
 fn plan_lowered<'a>(
     query: &'a Query<'a>,
+    written: &[super::SelectItem<'_>],
     columns: &[Column<'a>],
 ) -> Result<(WcolLogicalPlan, Vec<OutputItem>), PlanError> {
     let row_count = |value: u64| {
@@ -189,7 +191,12 @@ fn plan_lowered<'a>(
         }
     }
 
-    let output = output_items(&query.select, &cols, aggregate_query.then_some(&agg))?;
+    let output = output_items(
+        &query.select,
+        written,
+        &cols,
+        aggregate_query.then_some(&agg),
+    )?;
     let mut scanned: Vec<u32> = filter.iter().map(Predicate::column).collect();
     scanned.extend(&agg.group_by);
     scanned.extend(agg.aggregates.iter().filter_map(|agg| agg.column));
@@ -315,16 +322,18 @@ fn aggregate_index(expr: &Expr<'_>, cols: &Columns<'_, '_>, agg: &Aggregate) -> 
         .map(|index| index as u32)
 }
 
-/// Result columns for the `SELECT` list. A grouped or aggregate query may only select group
-/// keys and aggregates; a row query selects source columns (`*` expands to all of them).
+/// Result columns for the `SELECT` list, named as `written` names them. A grouped or aggregate
+/// query may only select group keys and aggregates; a row query selects source columns (`*`
+/// expands to all of them).
 fn output_items<'a>(
     select: &[super::SelectItem<'a>],
+    written: &[super::SelectItem<'_>],
     cols: &Columns<'_, 'a>,
     aggregate: Option<&Aggregate>,
 ) -> Result<Vec<OutputItem>, PlanError> {
     let columns = cols.table;
     let mut out = Vec::with_capacity(select.len());
-    for item in select {
+    for (item, written) in select.iter().zip(written) {
         let source = if let Some(agg) = aggregate {
             if let Some(index) = aggregate_index(&item.expr, cols, agg) {
                 OutputSource::Aggregate(index)
@@ -354,10 +363,17 @@ fn output_items<'a>(
                 "selected expression is not a column",
             )?)
         };
-        let name = match (item.alias, &item.expr) {
+        let name = match (written.alias, &written.expr) {
             (Some(alias), _) => alias.0.to_string(),
             // A column is named as the table names it, however the query spells it.
-            (None, Expr::Ident(Ident(name))) => find_column(name, columns)
+            (
+                None,
+                Expr::Ident(Ident(name))
+                | Expr::Qualified {
+                    column: Ident(name),
+                    ..
+                },
+            ) => find_column(name, columns)
                 .map_or(*name, |id| columns[id as usize].name)
                 .to_string(),
             (None, expr) => output_name(expr),
@@ -373,6 +389,7 @@ fn output_name(expr: &Expr<'_>) -> String {
     match expr {
         Expr::Star => "*".to_string(),
         Expr::Ident(Ident(name)) => name.to_string(),
+        Expr::Qualified { table, column } => format!("{}.{}", table.0, column.0),
         Expr::Int(value) => value.to_string(),
         Expr::Number(value) => value.to_string(),
         Expr::Str(value) => format!("'{value}'"),
@@ -1046,6 +1063,20 @@ mod tests {
         ] {
             assert_eq!(plan(sql), Err(PlanError::TextForNumber), "{sql}");
         }
+    }
+
+    /// A query runs as lowered, and its result columns are named as written, as DuckDB names
+    /// them: `count(1)` though it counts rows, and a column by its own name.
+    #[test]
+    fn results_are_named_as_written() {
+        let query =
+            parse_sql_v0("SELECT COUNT(1), h.url, SUM(h.Income) FROM hits h GROUP BY h.URL")
+                .unwrap();
+        let (logical, output) = plan_query(&query, &columns()).unwrap();
+        let names: Vec<_> = output.iter().map(|item| item.name.as_str()).collect();
+        assert_eq!(names, ["count(1)", "URL", "sum(h.Income)"]);
+        let plain = plan("SELECT COUNT(*), URL, SUM(Income) FROM hits GROUP BY URL").unwrap();
+        assert_eq!(logical, plain);
     }
 
     /// A column is named in either case of its ASCII letters, as DuckDB names columns, and so

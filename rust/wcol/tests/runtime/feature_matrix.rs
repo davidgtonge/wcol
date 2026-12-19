@@ -151,9 +151,9 @@ const KNOWN_WRONG: &[(&str, &[&str])] = &[
 /// Cases the test does not run, each failing with an error that is not a refusal.
 const NOT_RUN: &[(&str, &[&str])] = &[
     (
-        "a scan of no column fails on the footer's schema: COUNT(1) alone, and COUNT(*) with a \
-         LIMIT, which the footer does not answer",
-        &["A03", "O20"],
+        "a scan of no column fails on the footer's schema: COUNT(*) with a LIMIT, which the \
+         footer does not answer",
+        &["O20"],
     ),
     (
         "a row query of a dictionary column whose every value is NULL fails in the finaliser: \

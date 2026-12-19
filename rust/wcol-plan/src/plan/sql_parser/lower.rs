@@ -1,9 +1,12 @@
 //! The parsed query in the forms the planner runs, before it plans: one pass over its
-//! syntax, which knows nothing of the table's columns.
+//! syntax, which knows nothing of the table's columns. Each rewrite gives what the query asked,
+//! NULLs included, in a form the planner already runs: no rewrite adds work per row.
 
-use super::{Expr, Ident, OrderItem, PlanError, Query, SelectItem};
+use super::{AggFn, Expr, Ident, OrderItem, PlanError, Query, SelectItem};
 
-/// `query` rewritten: each column named with its table is the column alone.
+/// `query` rewritten:
+/// - a column named with its table is the column alone;
+/// - `COUNT` of a constant that is not NULL is `COUNT(*)`.
 pub(super) fn lower<'a>(query: &Query<'a>) -> Result<Query<'a>, PlanError> {
     let table = query.alias.unwrap_or(query.from);
     let expr = |expr: &Expr<'a>| lower_expr(expr, table);
@@ -45,6 +48,15 @@ fn lower_expr<'a>(expr: &Expr<'a>, table: Ident<'a>) -> Result<Expr<'a>, PlanErr
         } if named.0.eq_ignore_ascii_case(table.0) => Expr::Ident(*column),
         Expr::Qualified { .. } => return Err(PlanError::UnknownTable),
         Expr::Star | Expr::Ident(_) | Expr::Int(_) | Expr::Number(_) | Expr::Str(_) => expr.clone(),
+        Expr::Agg {
+            func: AggFn::Count,
+            distinct: false,
+            arg,
+        } if matches!(**arg, Expr::Int(_) | Expr::Number(_) | Expr::Str(_)) => Expr::Agg {
+            func: AggFn::Count,
+            distinct: false,
+            arg: Box::new(Expr::Star),
+        },
         Expr::Agg {
             func,
             distinct,
@@ -135,6 +147,27 @@ mod tests {
             "SELECT COUNT(*) FROM hits h HAVING COUNT(x.a) > 1",
         ] {
             assert_eq!(lowered(sql), Err(PlanError::UnknownTable), "{sql}");
+        }
+    }
+
+    /// `COUNT` of a constant counts every row, as `COUNT(*)` does; `COUNT(DISTINCT 1)` is 1 and
+    /// stays as written, as does a count of a column or an expression.
+    #[test]
+    fn a_count_of_a_constant_counts_rows() {
+        let star = lowered("SELECT COUNT(*) FROM t WHERE a = 1 GROUP BY b HAVING COUNT(*) > 2");
+        for sql in [
+            "SELECT COUNT(1) FROM t WHERE a = 1 GROUP BY b HAVING COUNT(1) > 2",
+            "SELECT COUNT('x') FROM t WHERE a = 1 GROUP BY b HAVING COUNT(2.5) > 2",
+        ] {
+            assert_eq!(lowered(sql), star, "{sql}");
+        }
+        for sql in [
+            "SELECT COUNT(DISTINCT 1) FROM t",
+            "SELECT COUNT(a) FROM t",
+            "SELECT COUNT(a + 1) FROM t",
+            "SELECT SUM(1) FROM t",
+        ] {
+            assert_eq!(lowered(sql), Ok(parse_sql_v0(sql).unwrap()), "{sql}");
         }
     }
 }

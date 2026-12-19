@@ -50,6 +50,17 @@ These are optional. Without them, the planner and the coordinator decide.
 
 With `"reducers": "auto"`, the coordinator compares the planner's estimate of group state with what node reducers can hold in memory (128 of them × 16 MiB). It sends larger aggregates to 64 `basic` containers.
 
+## Column types
+
+A query reads each column as its Parquet file declares it. WCOL reads flat columns that are:
+
+- of no logical type (a BYTE_ARRAY of none is text);
+- STRING, ENUM or JSON, as text;
+- a signed INT of any width, or an unsigned INT(8) or INT(16);
+- an unsigned INT(32) or INT(64) whose row groups' statistics show every value below 2^31 or 2^63, so that its stored integer is its value.
+
+A query that reads any other column (another logical type, a nested column, or an unsigned integer its statistics do not prove) fails as it is planned, naming the column and its type, even where the footer alone would answer it. A column the query does not read may be of any type. A `'YYYY-MM-DD'` literal compared with an integer column means days since 1970-01-01.
+
 ## Outputs
 
 ### `json`

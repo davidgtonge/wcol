@@ -352,12 +352,14 @@ fn elements(
 ) -> Result<(usize, Snappy), Malformed> {
     let (mut rest, mut pos) = (input, *written);
     // With `SLOP` bytes of input after the tag and of page after `pos`, a literal the tag
-    // holds, or a copy from at least 64 bytes back, moves as one piece of 64 bytes past its end
-    // (see `SLOP`), from the input or the page before `pos`. Neither which source, nor where the
-    // next tag is, takes a branch: hits' string pages switch between literal and copy at about
-    // three elements in five, which no predictor learns. A literal's offset, from the table, is
-    // 64, so its unchosen source is in the page too; the next tag's place comes from the tag
-    // alone, not the table, to keep the chain from tag to tag short.
+    // holds, or a copy from at least as far back as its piece, moves as one piece of 32 bytes,
+    // or 64, past its end (see `SLOP`), from the input or the page before `pos`. Neither which
+    // source, nor where the next tag is, takes a branch: hits' string pages switch between
+    // literal and copy at about three elements in five, which no predictor learns. A literal's
+    // offset, from the table, is its piece, so its unchosen source is in the page too; the next
+    // tag's place comes from the tag alone, not the table, to keep the chain from tag to tag
+    // short. A piece of 64 for every element is faster on arm64, but slower on x86-64, where it
+    // is four 16-byte loads and four stores.
     while rest.len() > SLOP {
         let (done, room) = out.split_at_mut(pos);
         if room.len() < SLOP {
@@ -370,12 +372,14 @@ fn elements(
         let offset = form >> 8 | (word & MASKS[t & 3]) as usize;
         let len = form & 0xff;
         let literal = tag & 3 == 0;
-        if offset >= 64 && offset <= pos {
+        if len <= 32 && offset >= 32 && offset <= pos {
+            let from: &[u8; 32] = done[pos - offset..][..32].try_into().unwrap();
+            let bytes: &[u8; 32] = rest[1..33].try_into().unwrap();
+            room[..32].copy_from_slice(select_unpredictable(literal, bytes, from));
+        } else if offset >= 64 && offset <= pos {
             let from: &[u8; 64] = done[pos - offset..][..64].try_into().unwrap();
             let bytes: &[u8; 64] = rest[1..65].try_into().unwrap();
             room[..64].copy_from_slice(select_unpredictable(literal, bytes, from));
-        } else if len <= 32 && offset >= 32 && offset <= pos {
-            room[..32].copy_from_slice(&done[pos - offset..][..32]);
         } else if literal || offset == 0 {
             // Exactly: a literal whose length follows its tag, or near the page's start; a
             // four-byte copy, whose offset the fast loop does not take; or a copy of offset 0.
@@ -431,8 +435,8 @@ fn elements(
 const MASKS: [u32; 4] = [0, 0xff, 0xffff, 0];
 
 /// What each tag says to the fast loop: its length (bits 0 to 7; 0 for a literal whose length
-/// follows), and an offset (from bit 8): a one-byte copy's high bits, in place, and 64 for a
-/// literal the tag holds, so that its unchosen source is in the page.
+/// follows), and an offset (from bit 8): a one-byte copy's high bits, in place, and a short
+/// literal's piece, 32 or 64 bytes, so that its unchosen source is in the page.
 const FAST: [u32; 256] = {
     let mut fast = [0; 256];
     let mut i = 0;
@@ -441,6 +445,7 @@ const FAST: [u32; 256] = {
         let len = form & 0xff;
         let base = match i & 3 {
             0 if len == 0 => 0,
+            0 if len <= 32 => 32,
             0 => 64,
             _ => form & 0x700,
         };
@@ -517,7 +522,7 @@ fn element(tag: u8, value: u32, written: usize, out: &mut [u8]) -> Result<Elemen
 
 /// Bytes of input after an element's tag, and of the page from where it starts, that let
 /// [`elements`] move it in whole pieces, past its end: a literal the tag holds, or a copy, in
-/// one piece of 64 bytes or 32, and a copy from nearer than its piece in pieces of 16 or 8, or
+/// one piece of 32 bytes or 64, and a copy from nearer than its piece in pieces of 16 or 8, or
 /// its pattern doubled, which write fewer than 16 bytes past it. Pieces of a fixed size are
 /// copies the compiler inlines, where a copy of the element's own length is a call to
 /// `memmove`. The bytes past an element's end are bytes of the page no element has written

@@ -37,6 +37,9 @@ jobs:
       HITS_URL: https://datasets.clickhouse.com/hits_compatible/hits.parquet
       # ClickBench at the commit whose scripts the report quotes.
       CB: https://raw.githubusercontent.com/ClickHouse/ClickBench/02db0414c11dc80c7cdacdfd8825e830b7662b73
+      # Which measurements this run makes: protocol (three engines, ClickBench's protocol),
+      # qcc (a warm filter-result cache, simulated), plan-ab (the planning change against base).
+      STEPS: qcc,plan-ab
     steps:
       - uses: actions/checkout@v4
       - name: Machine
@@ -50,7 +53,16 @@ jobs:
           shared-key: native-bench-${{ matrix.arch }}
       - name: Build native_bench
         working-directory: rust
-        run: cargo build --release -p wcol --features native,alloc-track-native --bin native_bench
+        run: |
+          cargo build --release -p wcol --features native,alloc-track-native --bin native_bench
+          cp target/release/native_bench "$RUNNER_TEMP/nb"
+      - name: Build native_bench without the planning change (base)
+        if: contains(env.STEPS, 'plan-ab')
+        run: |
+          git apply -R scripts/hot-lab/linear-helpers.patch
+          (cd rust && cargo build --release -p wcol --features native,alloc-track-native --bin native_bench)
+          cp rust/target/release/native_bench "$RUNNER_TEMP/nb-base"
+          git apply scripts/hot-lab/linear-helpers.patch
       - name: DuckDB CLI
         run: |
           curl -fsSL --retry 5 -o "$RUNNER_TEMP/duckdb.tar.gz" "https://github.com/duckdb/duckdb/releases/download/$DUCKDB_VERSION/${{ matrix.duckdb }}"
@@ -63,6 +75,7 @@ jobs:
           curl -fsSL --retry 5 --retry-all-errors -o "$RUNNER_TEMP/hits.parquet" "$HITS_URL"
           stat -c %s "$RUNNER_TEMP/hits.parquet"
       - name: ClickHouse (as ClickBench's clickhouse-parquet)
+        if: contains(env.STEPS, 'protocol')
         run: |
           mkdir -p "$RUNNER_TEMP/ch" && cd "$RUNNER_TEMP/ch"
           curl -fsSL --retry 10 --retry-delay 30 --retry-all-errors https://clickhouse.com/ | sh
@@ -84,25 +97,35 @@ jobs:
           ln -sf "$RUNNER_TEMP/hits.parquet" hits.parquet
           "$RUNNER_TEMP/duckdb/duckdb" -no-agent hits.db -f create.sql
       - name: Filter-result ceiling (DuckDB)
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && contains(env.STEPS, 'qcc') }}
         run: |
           cd "$RUNNER_TEMP/duck"
           "$RUNNER_TEMP/duckdb/duckdb" -no-agent < "$GITHUB_WORKSPACE/scripts/hot-lab/granules.sql"
           cp granules.csv row-groups.csv row-group-matches.csv topk-rows.csv "$GITHUB_WORKSPACE/hot-out/"
       - name: Warm filter-result cache, simulated (WCOL A/B)
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && contains(env.STEPS, 'qcc') }}
         env:
           HITS: ${{ runner.temp }}/hits.parquet
-          NB: ${{ github.workspace }}/rust/target/release/native_bench
+          NB: ${{ runner.temp }}/nb
           WCOL_QUERIES: scripts/clickbench-queries.tsv
           DIR: hot-out
           OUT: hot-out/qcc.jsonl
         run: python3 scripts/hot-lab/qcc.py
-      - name: Hot lab
-        if: ${{ !cancelled() }}
+      - name: Planning A/B (per-leaf footer helpers in one pass)
+        if: ${{ !cancelled() && contains(env.STEPS, 'plan-ab') }}
         env:
           HITS: ${{ runner.temp }}/hits.parquet
-          NB: ${{ github.workspace }}/rust/target/release/native_bench
+          A: ${{ runner.temp }}/nb-base
+          B: ${{ runner.temp }}/nb
+          WCOL_QUERIES: scripts/clickbench-queries.tsv
+          QUERIES: Q0,Q1,Q2,Q6,Q7,Q19,Q24,Q26,Q41
+          OUT: hot-out/plan-ab.jsonl
+        run: python3 scripts/hot-lab/ab.py
+      - name: Hot lab
+        if: ${{ !cancelled() && contains(env.STEPS, 'protocol') }}
+        env:
+          HITS: ${{ runner.temp }}/hits.parquet
+          NB: ${{ runner.temp }}/nb
           CH: ${{ runner.temp }}/ch
           DUCK_DIR: ${{ runner.temp }}/duck
           DUCKDB: ${{ runner.temp }}/duckdb/duckdb

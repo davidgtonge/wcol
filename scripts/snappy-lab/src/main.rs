@@ -41,6 +41,9 @@ mod v3;
 #[allow(dead_code, unexpected_cfgs, clippy::all)]
 #[path = "v4.rs"]
 mod v4;
+#[allow(dead_code, unexpected_cfgs, clippy::all)]
+#[path = "v5.rs"]
+mod v5;
 
 /// What `base` takes from the crate's private `bytes` module.
 mod bytes {
@@ -73,7 +76,7 @@ fn main() {
             arg(5) != Some("nocheck"),
         ),
         Some("decoders") => {
-            let names = ["none", "wcol-main", "wcol", "v1", "v2", "v3", "v4", "snap"].into_iter().chain(CPP.iter().map(|c| c.0));
+            let names = ["none", "wcol-main", "wcol", "v1", "v2", "v3", "v4", "v5", "snap"].into_iter().chain(CPP.iter().map(|c| c.0));
             println!("{}", names.collect::<Vec<_>>().join(","));
             Ok(())
         }
@@ -199,6 +202,7 @@ enum Decoder {
     V2,
     V3,
     V4,
+    V5,
     Snap,
     Cpp(unsafe extern "C" fn(*const u8, usize, *mut u8) -> i32),
 }
@@ -212,6 +216,7 @@ fn decoder(name: &str) -> Res<Decoder> {
         "v2" => Ok(Decoder::V2),
         "v3" => Ok(Decoder::V3),
         "v4" => Ok(Decoder::V4),
+        "v5" => Ok(Decoder::V5),
         "snap" => Ok(Decoder::Snap),
         _ => CPP.iter().find(|c| c.0 == name).map(|c| Decoder::Cpp(c.1)).ok_or(format!("no decoder {name}")),
     }
@@ -224,6 +229,7 @@ struct State {
     v2: v2::Decompressor,
     v3: v3::Decompressor,
     v4: v4::Decompressor,
+    v5: v5::Decompressor,
     wcol: Decompressor,
     snap: snap::raw::Decoder,
 }
@@ -236,6 +242,7 @@ fn decode(decoder: Decoder, state: &mut State, input: &[u8], out: &mut [u8]) -> 
         Decoder::V2 => state.v2.decompress(v2::Codec::Snappy, input, out).map_err(|w| format!("v2: {w:?}")),
         Decoder::V3 => state.v3.decompress(v3::Codec::Snappy, input, out).map_err(|w| format!("v3: {w:?}")),
         Decoder::V4 => state.v4.decompress(v4::Codec::Snappy, input, out).map_err(|w| format!("v4: {w:?}")),
+        Decoder::V5 => state.v5.decompress(v5::Codec::Snappy, input, out).map_err(|w| format!("v5: {w:?}")),
         Decoder::Wcol => state.wcol.decompress(Codec::Snappy, input, out).map_err(|w| format!("wcol: {w:?}")),
         Decoder::Snap => match state.snap.decompress(input, out) {
             Ok(n) if n == out.len() => Ok(()),
@@ -267,6 +274,7 @@ fn run(dir: &Path, columns: &[String], names: &[String], reps: usize, check: boo
         v2: v2::Decompressor::default(),
         v3: v3::Decompressor::default(),
         v4: v4::Decompressor::default(),
+        v5: v5::Decompressor::default(),
         wcol: Decompressor::default(),
         snap: snap::raw::Decoder::new(),
     };

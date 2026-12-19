@@ -21,7 +21,7 @@ env:
   COLUMNS: URL,Referer,Title,SearchPhrase,UserID,EventTime,WatchID,ClientIP,RegionID
   # Row groups, spread evenly over the file's 226.
   GROUPS: 8
-  DECODERS: wcol-main,v1,v2,v3,v4,snap,cpp-gcc,cpp-gcc-native,cpp-clang,cpp-clang-native
+  DECODERS: wcol-main,v1,v2,v3,v4,v5,snap,cpp-gcc,cpp-gcc-native,cpp-clang,cpp-clang-native
   PERF_COLUMNS: URL Referer Title SearchPhrase EventTime
 
 jobs:
@@ -70,7 +70,8 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/pages
-          key: snappy-pages-v1-${{ env.GROUPS }}-${{ env.COLUMNS }}
+          # Bump with COLUMNS or GROUPS.
+          key: snappy-pages-v1-g8-9cols
       - name: Pages from full hits
         if: steps.pages.outputs.cache-hit != 'true'
         run: |

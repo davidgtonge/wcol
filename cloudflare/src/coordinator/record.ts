@@ -268,6 +268,9 @@ export function manifestKey(jobId: string, attempt: number): string {
   return `_jobs/${jobId}/a${attempt}/manifest.json`;
 }
 
+/** Where a model is published: create-once, so a name is one model. */
+export const modelKey = (name: string) => `_models/${name}/model.json`;
+
 /** A Parquet manifest's parts: the objects its pointer names, once published. */
 export type ManifestPart = { objectKey: string; bytes: number };
 

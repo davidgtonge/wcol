@@ -45,6 +45,7 @@ import {
   jobHasEnded,
   jobKey,
   LEASE_MS,
+  modelKey,
   readJobRecord,
   requireJobRecord,
   taskKey,
@@ -336,7 +337,7 @@ export async function submitGraphJob(ctx: GraphJobContext, request: JobRequest):
     return json({ error: errorMessage(error), errorClass: classOf(error) }, 400);
   }
   if (prepared.plan.kind === "model") {
-    const existing = await ctx.env.OUTPUT?.get(`_models/${prepared.plan.name}/model.json`);
+    const existing = await ctx.env.OUTPUT?.get(modelKey(prepared.plan.name));
     if (existing) return json({ error: `model ${prepared.plan.name} already exists` }, 409);
   }
   const planSpan: StageSpan = { stage: "plan", startMs: planStartMs, endMs: Date.now(), outcome: "ok" };

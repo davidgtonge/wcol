@@ -2,7 +2,7 @@
 import type { GraphPlan } from "../../../src/runtime/coordinator/job-replay.ts";
 import { type ObjectPart } from "../../../src/runtime/coordinator/run-graph.ts";
 import { outputBucket, type Prepared } from "./plan.ts";
-import { publishModel, publishParquet } from "./publish.ts";
+import { publicationOf, publishModel, publishParquet } from "./publish.ts";
 import { runQueryConcatFinalizer } from "./finalizer-concat.ts";
 import { updateAttempt } from "./ledger.ts";
 import { jobEnded } from "./sweep.ts";
@@ -71,11 +71,6 @@ export async function finishPrepared(
   const latest = requireJobRecord(await ctx.store.get(jobKey(job.jobId)));
   if (latest.executionAttempt !== attempt) return SUPERSEDED;
   if (prepared.graph && !(await rememberOutputs(ctx, job, prepared.graph, ran.outputs, attempt))) return SUPERSEDED;
-  if (prepared.plan.kind === "model") {
-    if (!ran.model) throw new Error("iterative model execution returned no model artifact");
-    const published = await publishModel(ctx, job, attempt, { kind: "model", name: prepared.plan.name }, ran.model.artifact, ran.model.summary);
-    return published ? { kind: "published" } : SUPERSEDED;
-  }
   if (prepared.plan.kind === "json") {
     const text = ran.jsonText;
     if (text === undefined) throw new Error("json job execution returned no result");
@@ -93,27 +88,23 @@ export async function finishPrepared(
     await jobEnded(ctx, job.jobId, async () => []);
     return { kind: "json", text };
   }
-  if (prepared.plan.kind === "parquet") {
-    let outputs = ran.outputs;
-    const graph = prepared.graph;
-    if (
-      graph &&
-      graph.finalizer?.kind === "concat_parquet" &&
-      graph.output?.layout === "single_file"
-    ) {
-      const finalPart = await runQueryConcatFinalizer(
-        ctx,
-        job.jobId,
-        attempt,
-        outputs,
-        { bucket: prepared.plan.bucket, prefix: prepared.plan.prefix },
-        graph.finalizer.partitionOrder,
-      );
-      outputs = [finalPart];
+  // From the descriptor, as recovery publishes it.
+  const publication = publicationOf(prepared.descriptor);
+  switch (publication.kind) {
+    case "model": {
+      if (!ran.model) throw new Error("iterative model execution returned no model artifact");
+      const published = await publishModel(ctx, job, attempt, publication, ran.model.artifact, ran.model.summary);
+      return published ? { kind: "published" } : SUPERSEDED;
     }
-    const publication = { kind: "parquet", bucket: prepared.plan.bucket, prefix: prepared.plan.prefix } as const;
-    const published = await publishParquet(ctx, job, publication, outputs, attempt, graph?.output?.layout);
-    return published ? { kind: "published" } : SUPERSEDED;
+    case "parquet": {
+      let outputs = ran.outputs;
+      const graph = prepared.graph;
+      if (graph && graph.finalizer?.kind === "concat_parquet" && graph.output?.layout === "single_file") {
+        const finalPart = await runQueryConcatFinalizer(ctx, job.jobId, attempt, outputs, publication, graph.finalizer.partitionOrder);
+        outputs = [finalPart];
+      }
+      const published = await publishParquet(ctx, job, publication, outputs, attempt, graph?.output?.layout);
+      return published ? { kind: "published" } : SUPERSEDED;
+    }
   }
-  throw new Error("unsupported job kind at finish");
 }

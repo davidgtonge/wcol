@@ -19,6 +19,7 @@ import {
   type JobDescriptor,
   manifestKey,
   manifestParts,
+  modelKey,
   type ModelTrainingSummary,
   pointerKey,
 } from "./record.ts";
@@ -47,7 +48,6 @@ export function publishedPointerMatches(body: string, jobId: string, attempt: nu
   }
 }
 
-const modelKey = (name: string) => `_models/${name}/model.json`;
 const stagedModelKey = (jobId: string, attempt: number) => `_jobs/${jobId}/a${attempt}/model.json`;
 
 /** Whether `attempt` completed the job by publishing `outputs` as a Parquet export. */

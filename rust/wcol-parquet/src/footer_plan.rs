@@ -1,6 +1,8 @@
 //! The footer plan the planner reads: the scanner's checked footer, and what each column
 //! chunk's footer entry says beside where its pages are.
 
+use std::cmp::Ordering;
+
 use crate::footer;
 pub use crate::footer::Leaf;
 use compact_parquet_thrift::parquet::ColumnChunkInfo;
@@ -18,9 +20,6 @@ pub struct Chunk {
     pub min_i64: Option<i64>,
     /// Integer max from column chunk statistics, when the physical type is BOOLEAN/INT32/INT64.
     pub max_i64: Option<i64>,
-    /// Raw min/max statistic bytes (FLOAT, DOUBLE, BYTE_ARRAY, …) when the footer provides them.
-    pub min_bytes: Option<Vec<u8>>,
-    pub max_bytes: Option<Vec<u8>>,
     /// Footer `distinct_count` for this chunk, when present and non-negative.
     pub distinct_count: Option<u64>,
     /// Footer `null_count` for this chunk, when present and non-negative.
@@ -33,7 +32,13 @@ pub struct Plan {
     pub leaves: Vec<Leaf>,
     /// Each row group's rows.
     pub row_groups: Vec<u64>,
+    /// In the footer's order: by row group, then by leaf.
     pub chunks: Vec<Chunk>,
+    /// Each leaf's lexicographic min and max over its chunks' raw statistic bytes (FLOAT,
+    /// DOUBLE, BYTE_ARRAY, …), where any chunk has them. Kept per leaf rather than per chunk,
+    /// as only the leaf's bounds are read: a footer of many row groups would copy each chunk's.
+    pub min_bytes: LeafByteBounds,
+    pub max_bytes: LeafByteBounds,
 }
 
 /// The plan of the metadata of a file of `file_size` bytes, checked as the scanner reads it. The
@@ -44,21 +49,56 @@ pub fn plan_footer(metadata: &[u8], file_size: u64) -> Result<Plan, Error> {
         .and_then(|end| end.checked_sub(metadata.len() as u64))
         .ok_or(footer::FooterError::Trailer)?;
     let mut chunks = Vec::new();
+    let (mut min_bytes, mut max_bytes) = (Vec::new(), Vec::new());
     let footer = footer::read_each(metadata, data_end, |info, pages| {
+        let leaf = info.index as usize;
+        if leaf >= min_bytes.len() {
+            min_bytes.resize(leaf + 1, None);
+            max_bytes.resize(leaf + 1, None);
+        }
+        let (min, max) = stat_bytes(info);
+        if let Some(min) = min.filter(|value| !value.is_empty()) {
+            narrow(&mut min_bytes[leaf], min, Ordering::Less);
+        }
+        if let Some(max) = max.filter(|value| !value.is_empty()) {
+            narrow(&mut max_bytes[leaf], max, Ordering::Greater);
+        }
         chunks.push(chunk(info, *pages));
     })?;
     let rows = footer.rows();
     let (leaves, row_groups, _) = footer.into_parts();
+    min_bytes.resize(leaves.len(), None);
+    max_bytes.resize(leaves.len(), None);
     Ok(Plan {
         rows,
         leaves,
         row_groups,
         chunks,
+        min_bytes,
+        max_bytes,
     })
 }
 
+/// Move `bound` to `value` when `value` sorts `past` it (before it for a min, after it for a
+/// max), reusing the bound's buffer.
+fn narrow(bound: &mut Option<Vec<u8>>, value: &[u8], past: Ordering) {
+    match bound {
+        Some(current) if value.cmp(current) == past => {
+            current.clear();
+            current.extend_from_slice(value);
+        }
+        Some(_) => {}
+        None => *bound = Some(value.to_vec()),
+    }
+}
+
+/// A chunk's raw min and max statistics: the current fields, else the deprecated ones.
+fn stat_bytes<'a>(info: &ColumnChunkInfo<'a>) -> (Option<&'a [u8]>, Option<&'a [u8]>) {
+    (info.min_value.or(info.min), info.max_value.or(info.max))
+}
+
 fn chunk(info: &ColumnChunkInfo<'_>, pages: footer::Chunk) -> Chunk {
-    let (min, max) = (info.min_value.or(info.min), info.max_value.or(info.max));
+    let (min, max) = stat_bytes(info);
     Chunk {
         leaf: info.index,
         row_group: info.row_group,
@@ -68,19 +108,11 @@ fn chunk(info: &ColumnChunkInfo<'_>, pages: footer::Chunk) -> Chunk {
             || info.bloom_filter_offset.is_some(),
         min_i64: int_stat(info.physical_type, min),
         max_i64: int_stat(info.physical_type, max),
-        min_bytes: owned_stat_bytes(min),
-        max_bytes: owned_stat_bytes(max),
         distinct_count: info
             .distinct_count
             .and_then(|count| u64::try_from(count).ok()),
         null_count: info.null_count.and_then(|count| u64::try_from(count).ok()),
     }
-}
-
-fn owned_stat_bytes(bytes: Option<&[u8]>) -> Option<Vec<u8>> {
-    bytes
-        .filter(|value| !value.is_empty())
-        .map(|value| value.to_vec())
 }
 
 fn int_stat(physical: Option<i32>, bytes: Option<&[u8]>) -> Option<i64> {
@@ -129,27 +161,24 @@ pub fn leaf_null_free(leaves: &[Leaf], chunks: &[&Chunk]) -> Vec<bool> {
 /// One optional byte bound per leaf.
 pub type LeafByteBounds = Vec<Option<Vec<u8>>>;
 
-/// Global lexicographic min/max per leaf from footer chunk statistics, when present. Each
-/// bound is copied once, when every chunk has been seen.
-pub fn leaf_byte_bounds(leaves: &[Leaf], chunks: &[&Chunk]) -> (LeafByteBounds, LeafByteBounds) {
-    let count = leaves.len();
-    let mut mins: Vec<Option<&[u8]>> = vec![None; count];
-    let mut maxs: Vec<Option<&[u8]>> = vec![None; count];
-    for chunk in chunks {
-        let index = chunk.leaf as usize;
-        if index >= count {
-            continue;
-        }
-        if let Some(value) = chunk.min_bytes.as_deref() {
-            mins[index] = Some(mins[index].map_or(value, |current| current.min(value)));
-        }
-        if let Some(value) = chunk.max_bytes.as_deref() {
-            maxs[index] = Some(maxs[index].map_or(value, |current| current.max(value)));
-        }
-    }
-    let owned =
-        |bounds: Vec<Option<&[u8]>>| bounds.into_iter().map(|b| b.map(<[u8]>::to_vec)).collect();
-    (owned(mins), owned(maxs))
+/// Global lexicographic min/max of each of `leaves` leaves over a table's footers. Each bound is
+/// copied once per footer that moves it.
+pub fn leaf_byte_bounds(leaves: usize, plans: &[&Plan]) -> (LeafByteBounds, LeafByteBounds) {
+    let fold = |of: fn(&Plan) -> &LeafByteBounds, past| {
+        (0..leaves)
+            .map(|leaf| {
+                let mut bound = None;
+                for value in plans.iter().filter_map(|plan| of(plan).get(leaf)?.as_deref()) {
+                    narrow(&mut bound, value, past);
+                }
+                bound
+            })
+            .collect()
+    };
+    (
+        fold(|plan| &plan.min_bytes, Ordering::Less),
+        fold(|plan| &plan.max_bytes, Ordering::Greater),
+    )
 }
 
 /// Largest dictionary page of each leaf, header included, or `None` when a chunk has none. A

@@ -480,21 +480,17 @@ pub(crate) fn node_programs(
         .chain(plan.computed.iter().cloned())
         .collect();
     let object_ids: Vec<&str> = objects.iter().map(|(id, _)| *id).collect();
-    // Uncompressed bytes are the decode work; compressed sizes hide dense string columns.
-    let uncompressed: std::collections::HashMap<(&str, u32, u32), u64> = objects
-        .iter()
-        .flat_map(|(id, footer)| {
-            footer
-                .chunks
-                .iter()
-                .map(move |chunk| ((*id, chunk.row_group, chunk.leaf), chunk.pages.uncompressed))
-        })
-        .collect();
+    // Uncompressed bytes are the decode work; compressed sizes hide dense string columns. Found
+    // by search, as a footer's chunks are in row group and leaf order: only the scanned chunks
+    // are looked up, where a map of every chunk took most of a small query's plan.
     let scans = node_scans(&plan.scans, &object_ids, &|object, row_group, leaf| {
-        uncompressed
-            .get(&(object, row_group, leaf))
-            .copied()
-            .unwrap_or(0)
+        let Some((_, footer)) = objects.iter().find(|(id, _)| *id == object) else {
+            return 0;
+        };
+        footer
+            .chunks
+            .binary_search_by_key(&(row_group, leaf), |chunk| (chunk.row_group, chunk.leaf))
+            .map_or(0, |at| footer.chunks[at].pages.uncompressed)
     })?;
     let reads = scan_reads(config)?;
     scans

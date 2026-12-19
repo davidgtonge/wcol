@@ -110,12 +110,12 @@ trait KeyStore {
     /// Keys put in its bytes end at `ends`: an arena's offsets.
     fn ended(&mut self, ends: impl Iterator<Item = usize>);
 
-    /// Reads after the index's that comparing a key waits on, each for the one before: the
-    /// key's bytes, or its offset in the arena, then its bytes.
-    const LINKS: usize;
+    /// Reads after the index's that comparing a key waits on, each for the one before: one, the
+    /// key's bytes, or two, its offset in the arena, then its bytes.
+    const READS: usize;
 
-    /// Fetch ([`fetch`]) read `link` of comparing key `id`, those before it already in cache.
-    fn warm(&self, id: usize, link: usize);
+    /// Prefetch read `read` of comparing key `id`, those before it already in cache.
+    fn warm(&self, id: usize, read: usize);
 }
 
 impl KeyStore for Packed {
@@ -134,13 +134,14 @@ impl KeyStore for Packed {
 
     fn ended(&mut self, _: impl Iterator<Item = usize>) {}
 
-    const LINKS: usize = 1;
+    const READS: usize = 1;
 
     fn warm(&self, id: usize, _: usize) {
-        // An empty key has no bytes.
-        if let Some(byte) = self.bytes.get(id * self.packing.key_len()) {
-            fetch(byte);
-        }
+        prefetch(
+            self.bytes
+                .as_ptr()
+                .wrapping_add(id * self.packing.key_len()),
+        );
     }
 }
 
@@ -162,14 +163,13 @@ impl KeyStore for Canonical {
         self.offsets.extend(ends.map(|end| end as u32));
     }
 
-    const LINKS: usize = 2;
+    const READS: usize = 2;
 
-    fn warm(&self, id: usize, link: usize) {
-        match link {
-            0 => fetch(&self.offsets[id]),
-            // An empty key at the arena's end has no bytes.
-            _ => self.bytes.get(self.offsets[id] as usize).map_or(0, fetch),
-        };
+    fn warm(&self, id: usize, read: usize) {
+        match read {
+            0 => prefetch(self.offsets.as_ptr().wrapping_add(id)),
+            _ => prefetch(self.bytes.as_ptr().wrapping_add(self.offsets[id] as usize)),
+        }
     }
 }
 
@@ -401,20 +401,23 @@ impl Slots<'_> {
         }
     }
 
-    /// Fetch the slots where each hash's probe starts, tags and ids ([`fetch`]): [`Slots::find`]
-    /// then finds them in cache, and the fetches' misses overlap. Where a fetch waits for its
-    /// line, its value is kept from the optimizer, which would otherwise drop it. Where it does
-    /// not, it also fetches the group's last id: a group's ids may end in the next cache line,
-    /// where a new key's slot mostly is once the index fills.
+    /// Fetch the slots where each hash's probe starts, tags and ids: [`Slots::find`] then finds
+    /// them in cache, and the fetches' misses overlap. Natively each is a [`prefetch`], which
+    /// also takes the group's last id: a group's ids may end in the next cache line, where a new
+    /// key's slot mostly is once the index fills. wasm32 reads them instead, waiting for each
+    /// line, and keeps what it read from the optimizer, which would otherwise drop the reads.
     fn warm(&self, hashes: &[u64]) {
         let mask = self.tags.len() / 8 - 1;
         let mut read = 0;
         for &hash in hashes {
             let at = (hash as usize & mask) * 8;
-            let ids = &self.ids[at..at + 8];
-            read ^= fetch(&self.tags[at]) ^ fetch(&ids[0]);
             if PREFETCHES {
-                fetch(&ids[7]);
+                let ids = self.ids.as_ptr().wrapping_add(at);
+                prefetch(self.tags.as_ptr().wrapping_add(at));
+                prefetch(ids);
+                prefetch(ids.wrapping_add(7));
+            } else {
+                read ^= le_u64(self.tags, at) ^ u64::from(self.ids[at]);
             }
         }
         std::hint::black_box(read);
@@ -435,40 +438,33 @@ impl Slots<'_> {
     }
 }
 
-/// Whether a fetch ([`fetch`]) is a prefetch, which does not wait for its line.
+/// Whether the target has a [`prefetch`]: natively. wasm32 has none.
 const PREFETCHES: bool = cfg!(any(target_arch = "x86_64", target_arch = "aarch64"));
 
-/// Start bringing `x`'s cache line into the cache. Native, a prefetch: a hint, which returns at
-/// once and reads nothing the program sees; it gives 0. wasm32 has none, so a read stands in:
-/// it waits for the line, but reads issued together still overlap; it gives the value read.
+/// Start bringing the cache line at `p` into the cache, and return at once: a hint, which reads
+/// nothing the program sees. A target without one ([`PREFETCHES`]) does nothing.
 #[allow(unsafe_code)]
 #[inline(always)]
-fn fetch<T: Copy + Into<u64>>(x: &T) -> u64 {
+fn prefetch<T>(p: *const T) {
+    // SAFETY: a prefetch never faults, whatever its address, and changes no state the program
+    // can read.
     #[cfg(target_arch = "x86_64")]
-    {
+    unsafe {
         use core::arch::x86_64::{_mm_prefetch, _MM_HINT_T0};
-        // SAFETY: a prefetch never faults and changes no state the program can read; `x` is
-        // a live reference besides.
-        unsafe { _mm_prefetch::<_MM_HINT_T0>((x as *const T).cast()) };
-        0
-    }
+        _mm_prefetch::<_MM_HINT_T0>(p.cast())
+    };
+    // SAFETY: as on x86-64; the instruction reads only its address's register, and writes no
+    // register, memory or flag.
     #[cfg(target_arch = "aarch64")]
-    {
-        // SAFETY: as on x86-64; the instruction reads no register but its address and writes
-        // none, nor memory, the stack or the flags.
-        unsafe {
-            core::arch::asm!(
-                "prfm pldl1keep, [{0}]",
-                in(reg) x as *const T,
-                options(nostack, readonly, preserves_flags),
-            )
-        };
-        0
-    }
+    unsafe {
+        core::arch::asm!(
+            "prfm pldl1keep, [{0}]",
+            in(reg) p,
+            options(nostack, readonly, preserves_flags),
+        )
+    };
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-    {
-        (*x).into()
-    }
+    let _ = p;
 }
 
 /// Whether [`group`] fetches a batch's index slots ahead ([`Slots::warm`]): only from an index of
@@ -973,23 +969,31 @@ fn resolve<S: KeyStore>(
     let (mut new, mut end) = (0, used);
     // While a run of keys is found, the runs after it are fetched, a read a run, each read
     // finding the one before it in cache: the run `lead` ahead, its index slots; where a fetch
-    // does not wait, each run between, the next read of the stored key its tag points to.
+    // does not wait, each run between, the next read of the stored key its tag points to, a
+    // candidate ([`Slots::candidate`]) found once and kept for its second read.
     let (warm, n) = (warms(slots.tags.len()), ids.len());
-    let lead = if PREFETCHES { S::LINKS + 1 } else { 1 };
+    let lead = if PREFETCHES { S::READS + 1 } else { 1 };
     let run = |r: usize| &keys.hashes[(r * PROBE_AHEAD).min(n)..((r + 1) * PROBE_AHEAD).min(n)];
     if warm {
         (0..lead).for_each(|r| slots.warm(run(r)));
     }
+    let mut behind = [None; PROBE_AHEAD];
     let (grouped, part) = 'rows: {
         for (c, chunk) in keys.hashes[..n].chunks(PROBE_AHEAD).enumerate() {
             let at = c * PROBE_AHEAD;
             if warm {
                 slots.warm(run(c + lead));
-                for link in (0..S::LINKS).filter(|_| PREFETCHES) {
-                    let candidates = run(c + S::LINKS - link).iter();
-                    candidates
-                        .filter_map(|&hash| slots.candidate(hash))
-                        .for_each(|id| s.warm(id, link));
+            }
+            if warm && PREFETCHES {
+                if S::READS == 2 {
+                    behind.iter().flatten().for_each(|&id| s.warm(id, 1));
+                    behind.fill(None);
+                }
+                for (id, &hash) in behind.iter_mut().zip(run(c + S::READS)) {
+                    *id = slots.candidate(hash);
+                    if let Some(id) = *id {
+                        s.warm(id, 0);
+                    }
                 }
             }
             let rows = keys.offsets[at..].windows(2).zip(chunk);

@@ -137,6 +137,7 @@ describe("Parquet publication", () => {
     assert.equal(job().outputObjects, 1);
     assert.equal(job().outputBytes, 3);
     assert.equal(job().publishing, undefined);
+    assert.equal(job().error, undefined);
   });
 
   it("fails for good when the pointer names another job's result", async () => {

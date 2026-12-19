@@ -106,6 +106,8 @@ export async function finishPublication(
     current.state = "completed";
     current.leaseUntil = 0;
     delete current.publishing;
+    delete current.error;
+    delete current.errorClass;
   });
   if (committed) await jobEnded(ctx, jobId, parts.map((part) => part.objectKey));
 }

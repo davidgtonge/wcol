@@ -1231,8 +1231,8 @@ fn next_size(part: Part, have: usize, most: usize) -> usize {
 }
 
 /// Ask the host for the bytes to grow the table's `part`, which ran out, to its [`next_size`],
-/// or past the config's size, to double: in a rebuild, when the room is likely to hold the
-/// partition ([`spill::projected`]), and before the receiving reducer's first spill; or to the
+/// or past the config's size, to double: when its [`room`] reaches past that size, and in a
+/// rebuild, when the room is likely to hold the partition ([`spill::projected`]); or to the
 /// largest size short of it that the table and `ws.order` hold in [`table_room`]. Spill when it
 /// cannot grow, and only a spill makes room.
 /// A part past the config's size counts the others at least at theirs: it grows into room past
@@ -1240,11 +1240,7 @@ fn next_size(part: Part, have: usize, most: usize) -> usize {
 /// table that grew and one opened at full size grow alike.
 fn ask_to_grow(r: &mut Reducer, part: Part) -> Result<(), Error> {
     let (have, most) = (r.table.capacity(part), most(&r.config, part));
-    let past = have >= most
-        && match r.phase {
-            Phase::Rebuilding => true,
-            _ => receiving_room(r) > r.dims.most_held,
-        };
+    let past = have >= most && room(r) > r.dims.most_held;
     let to = match past {
         true => have.saturating_mul(2),
         false => next_size(part, have, most),
@@ -1277,20 +1273,24 @@ fn ask_to_grow(r: &mut Reducer, part: Part) -> Result<(), Error> {
 }
 
 /// The most bytes the table and `ws.order` may hold while a growth holds `temporary` bytes of
-/// old buffer beside them: while receiving, [`receiving_room`]. A rebuild may take the table
-/// past [`most_held`], rather than split its partition, into what the blocks kept in memory
-/// leave ([`spill::block_budget`]): the blocks it reads free theirs. A growth's old buffer past
-/// [`growth_bytes`] comes out of that room too, so the table, its move and the blocks stay
-/// within [`Reducer::bytes_for`]; a split is left for when they do not fit.
+/// old buffer beside them: their [`room`], less the old buffer past [`growth_bytes`], so the
+/// table, its move and the blocks stay within [`Reducer::bytes_for`]; a split is left for when
+/// they do not fit.
 fn table_room(r: &Reducer, temporary: usize) -> Result<usize, Error> {
-    let room = match r.phase {
+    let growth = growth_bytes(&r.config).map_err(|_| Error::Internal("a growth's size"))?;
+    Ok(room(r).saturating_sub(temporary.saturating_sub(growth)))
+}
+
+/// The most bytes the table and `ws.order` may hold: while receiving, [`receiving_room`]. A
+/// rebuild may take the table past [`most_held`], rather than split its partition, into what
+/// the blocks kept in memory leave ([`spill::block_budget`]): the blocks it reads free theirs.
+fn room(r: &Reducer) -> usize {
+    match r.phase {
         Phase::Rebuilding => {
             r.dims.most_held + spill::block_budget(r, spill::blocks_bytes(&r.blocks))
         }
         _ => receiving_room(r),
-    };
-    let growth = growth_bytes(&r.config).map_err(|_| Error::Internal("a growth's size"))?;
-    Ok(room.saturating_sub(temporary.saturating_sub(growth)))
+    }
 }
 
 /// The most bytes a receiving table and `ws.order` may hold: [`most_held`], the config's size,
@@ -1385,17 +1385,13 @@ fn widened_held(r: &Reducer, w: Widen, groups: usize) -> Result<usize, Error> {
 pub(crate) fn refit(r: &mut Reducer, w: Widen) -> Result<(), Error> {
     let have = r.table.capacity(Part::Groups);
     let fits = |groups| Ok::<_, Error>(widened_held(r, w, groups)? <= r.held);
-    if fits(have)? {
+    let groups = most_groups(&r.config, have, fits)?;
+    if groups == Some(have) {
         return widen(r, w);
     }
-    let (least, ..) = opening(&r.config, &r.config.schema);
-    let shrunk = match least < have && fits(least)? {
-        true => Some(largest(least, have, fits)?),
-        false => None,
-    };
     r.stats.refits += 1;
     r.charge(Charge::Release);
-    match shrunk {
+    match groups {
         Some(groups) => {
             let oom = |_| Error::OutOfMemory;
             table::shrink_groups(&mut r.table, groups).map_err(oom)?;
@@ -1424,13 +1420,27 @@ pub(crate) fn give_back(r: &mut Reducer) -> Result<(), Error> {
         let held = held(&r.config, (groups, keys, sketches), state_bytes);
         Ok::<_, Error>(held.is_ok_and(|held| held <= r.held))
     };
-    let (least, ..) = opening(&r.config, &r.config.schema);
-    let sizes = match (fits(groups)?, fits(least)?) {
-        (true, _) => (groups, keys, sketches),
-        (false, true) => (largest(least, groups, fits)?, keys, sketches),
-        (false, false) => opening(&r.config, &r.config.schema),
+    let sizes = match most_groups(&r.config, groups, fits)? {
+        Some(groups) => (groups, keys, sketches),
+        None => opening(&r.config, &r.config.schema),
     };
     reopen(r, sizes)
+}
+
+/// The most groups, up to `most`, that `fits`: `most`, else the largest short of it down to
+/// the opening groups ([`opening`]); `None` when not even those fit, and the table opens at its
+/// opening size.
+fn most_groups(
+    config: &Config,
+    most: usize,
+    fits: impl Fn(usize) -> Result<bool, Error>,
+) -> Result<Option<usize>, Error> {
+    let (least, ..) = opening(config, &config.schema);
+    match fits(most)? {
+        true => Ok(Some(most)),
+        false if least < most && fits(least)? => largest(least, most, fits).map(Some),
+        false => Ok(None),
+    }
 }
 
 /// The receiving reducer's input has all spilled, and its table is empty: open it again at its
@@ -1472,13 +1482,14 @@ fn reopen(r: &mut Reducer, sizes: (usize, usize, usize)) -> Result<(), Error> {
     Ok(())
 }
 
-/// The largest of `fit..over` that `fits`, given that `fit` does and `over` does not.
+/// The largest of `fit..over` that `fits`, given that `fit` does and `over` does not: `fit`
+/// when `over` is no larger.
 fn largest(
     mut fit: usize,
     mut over: usize,
     fits: impl Fn(usize) -> Result<bool, Error>,
 ) -> Result<usize, Error> {
-    while over - fit > 1 {
+    while fit + 1 < over {
         let mid = fit + (over - fit) / 2;
         *(if fits(mid)? { &mut fit } else { &mut over }) = mid;
     }
@@ -2565,5 +2576,16 @@ mod tests {
             opening.1 < keys,
             "the floor holds the opening arena, not the config's"
         );
+    }
+
+    /// A rebuild whose blocks leave no room grows no part past the config's size, so one grown
+    /// past it for an earlier partition asks for a size below what it has, and stays there.
+    #[test]
+    fn the_largest_that_fits_is_at_least_what_fits() {
+        let below = |most: usize| move |n: usize| Ok::<_, Error>(n <= most);
+        assert_eq!(largest(4, 100, below(37)).unwrap(), 37);
+        assert_eq!(largest(4, 5, below(37)).unwrap(), 4);
+        assert_eq!(largest(40, 37, below(30)).unwrap(), 40);
+        assert_eq!(largest(40, 40, below(30)).unwrap(), 40);
     }
 }

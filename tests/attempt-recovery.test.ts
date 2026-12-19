@@ -94,12 +94,19 @@ function coordinator(initial: GraphJobRecord) {
       const body = objects.get(key);
       if (body === undefined) return null;
       const bytes = typeof body === "string" ? new TextEncoder().encode(body) : body;
+      // An R2 body is a stream: it can be read once.
+      let used = false;
+      const read = () => {
+        if (used) throw new TypeError("Body is unusable");
+        used = true;
+        return bytes;
+      };
       return {
         body: new Uint8Array(),
         size: bytes.byteLength,
         customMetadata: metadata.get(key),
-        text: async () => new TextDecoder().decode(bytes),
-        arrayBuffer: async () => bytes.slice().buffer,
+        text: async () => new TextDecoder().decode(read()),
+        arrayBuffer: async () => read().slice().buffer,
       };
     },
     async head(key: string) {

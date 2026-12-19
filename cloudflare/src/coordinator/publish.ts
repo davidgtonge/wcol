@@ -134,7 +134,7 @@ async function finishParquet(
   const key = manifestKey(jobId, attempt);
   const pointer = pointerKey(prefix);
   const ours = (text: string) => publishedPointerMatches(text, jobId, attempt);
-  const body = staged ?? (await stagedBody(bucket, key, pointer, async (published) => ours(await published.text())));
+  const body = staged ?? (await stagedBody(bucket, key, pointer, (_published, text) => ours(text)));
   const created = await bucket.put(pointer, body, { onlyIf: { etagDoesNotMatch: "*" } });
   if (created == null) {
     const existing = await bucket.get(pointer);
@@ -165,7 +165,7 @@ async function finishModel(
 ): Promise<boolean> {
   const bucket = outputBucket(ctx.env);
   const key = modelKey(name);
-  const ours = async (published: { customMetadata?: Record<string, string> }) => published.customMetadata?.wcolJobId === jobId;
+  const ours = (published: { customMetadata?: Record<string, string> }) => published.customMetadata?.wcolJobId === jobId;
   const body = staged ?? (await stagedBody(bucket, stagedModelKey(jobId, attempt), key, ours));
   const created = await bucket.put(key, body, {
     onlyIf: { etagDoesNotMatch: "*" },
@@ -174,7 +174,7 @@ async function finishModel(
   });
   if (created == null) {
     const existing = await bucket.get(key);
-    if (!existing || !(await ours(existing))) throw new WcolError("bad_input", `model ${name} already exists`);
+    if (!existing || !ours(existing)) throw new WcolError("bad_input", `model ${name} already exists`);
   }
   const { training } = JSON.parse(body) as { training: ModelTrainingSummary };
   return complete(
@@ -221,19 +221,21 @@ async function putOnce(bucket: R2OutputBucket, key: string, body: string): Promi
 /**
  * The body staged at `staged`. A publishing job's staged body is never deleted, so when it is
  * missing only the published object, if it is this attempt's, can stand in: it is staged
- * again from that. Anything else is a bug, which no retry mends.
+ * again from that. Anything else is a bug, which no retry mends. `ours` is given the published
+ * object's body as read: an R2 body is read once.
  */
 async function stagedBody(
   bucket: R2OutputBucket,
   staged: string,
   published: string,
-  ours: (published: { customMetadata?: Record<string, string>; text(): Promise<string> }) => Promise<boolean>,
+  ours: (published: { customMetadata?: Record<string, string> }, body: string) => boolean,
 ): Promise<string> {
   const found = await bucket.get(staged);
   if (found && found.body != null) return found.text();
   const existing = await bucket.get(published);
-  if (!existing || existing.body == null || !(await ours(existing))) {
+  const body = existing && existing.body != null ? await existing.text() : undefined;
+  if (!existing || body === undefined || !ours(existing, body)) {
     throw new WcolError("bug", `staged ${staged} is missing, and ${published} is not its publication`);
   }
-  return putOnce(bucket, staged, await existing.text());
+  return putOnce(bucket, staged, body);
 }

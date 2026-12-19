@@ -46,6 +46,8 @@ mod fold;
 pub mod frame;
 mod heap;
 mod key;
+#[cfg(feature = "lab")]
+pub mod lab;
 pub mod pack;
 mod rank;
 mod raw;

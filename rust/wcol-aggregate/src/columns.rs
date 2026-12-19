@@ -673,6 +673,23 @@ impl Columns {
         }
     }
 
+    /// Lab only: give groups `ids` empty states again, as [`Columns::extend`] gives new ones.
+    #[cfg(feature = "lab")]
+    pub(crate) fn reset(&mut self, ids: &[u32]) {
+        for (store, &op) in self.stores.iter_mut().zip(&self.layout.ops) {
+            match store {
+                Store::Values(v) => each!(v, v => for &id in ids {
+                    v[id as usize] = Value::identity(op);
+                }),
+                Store::Words(w) => {
+                    for &id in ids {
+                        w[at_words(id as usize)].fill(0);
+                    }
+                }
+            }
+        }
+    }
+
     pub(crate) fn truncate(&mut self, len: usize) {
         for store in &mut self.stores {
             match store {

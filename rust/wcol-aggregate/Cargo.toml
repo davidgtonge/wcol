@@ -14,3 +14,12 @@ xxhash-rust = { version = "0.8", features = ["xxh3"] }
 
 [dev-dependencies]
 wcol-predicate = { path = "../wcol-predicate" }
+
+# Lab only (branch agg-cache-lab): the cache-aware aggregation experiment, `src/lab`. Off in
+# every production build.
+[features]
+lab = []
+
+[[example]]
+name = "aggcache"
+required-features = ["lab"]

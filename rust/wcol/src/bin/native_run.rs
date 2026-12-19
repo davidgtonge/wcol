@@ -112,6 +112,7 @@ fn run(args: &Args) -> Result<String, String> {
 }
 
 fn main() {
+    wcol::alloc_track::keep_freed_memory();
     let answer = parse_args().and_then(|args| run(&args));
     match answer {
         Ok(json) => println!("{json}"),

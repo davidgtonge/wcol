@@ -137,6 +137,7 @@ fn parse_args() -> Result<Args, String> {
 }
 
 fn main() {
+    wcol::alloc_track::keep_freed_memory();
     let args = parse_args().unwrap_or_else(|why| {
         eprintln!("{why}");
         std::process::exit(2);

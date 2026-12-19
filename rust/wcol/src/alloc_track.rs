@@ -13,7 +13,8 @@
 //! flag no thread writes again.
 //!
 //! mimalloc is the native binaries' allocator: `native_run` and `native_procs` declare it, and
-//! the counting allocator wraps it, so the bench and the speed gate measure what they run.
+//! the counting allocator wraps it, so the bench and the speed gate measure what they run. Each
+//! binary keeps what it frees ([`keep_freed_memory`]).
 
 #[cfg(not(feature = "alloc-track-native"))]
 mod tracking {
@@ -226,4 +227,22 @@ pub fn snapshot() -> MemorySnapshot {
         peak_bytes: tracking::peak(),
         allocations: tracking::allocations(),
     }
+}
+
+/// Keep what mimalloc frees for the rest of the process, rather than handing it back to the OS
+/// a second later (its default `purge_delay`). A reducer's table grows through the whole of a
+/// query, each step freeing buffers whose memory later, bigger ones reuse: handed back, that
+/// memory faults in again a small page at a time, where it had been in huge ones. Over the full
+/// hits, six executions of Q32 fault 3.1 million times with the default and 3 thousand with
+/// this, for a resident peak 4% higher. A native process runs a job or a benchmark, then exits.
+#[cfg(feature = "native")]
+pub fn keep_freed_memory() {
+    /// `mi_option_purge_delay` in mimalloc 3's `mimalloc.h`, which `libmimalloc-sys` leaves
+    /// unnamed.
+    const PURGE_DELAY: std::ffi::c_int = 15;
+    extern "C" {
+        fn mi_option_set(option: std::ffi::c_int, value: std::ffi::c_long);
+    }
+    // SAFETY: mimalloc's options may be set from any thread at any time.
+    unsafe { mi_option_set(PURGE_DELAY, -1) }
 }

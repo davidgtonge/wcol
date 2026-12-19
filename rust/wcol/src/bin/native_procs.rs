@@ -106,6 +106,7 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
 }
 
 fn main() {
+    wcol::alloc_track::keep_freed_memory();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let done = match args.first().map(String::as_str) {
         Some("--worker") => serve(&args[1..]),

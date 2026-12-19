@@ -442,3 +442,30 @@ fn rejects_oversized_and_deeply_nested_sql() {
     );
     assert!(parse_sql_v0(&long).is_err());
 }
+
+#[test]
+fn comments_are_whitespace() {
+    for sql in [
+        "SELECT COUNT(*) FROM hits -- every row",
+        "SELECT COUNT(*) FROM hits WHERE CounterID = 38 --1",
+        "SELECT /* all */ COUNT(*) FROM hits",
+        "SELECT COUNT(*) /* a -- b */ FROM hits /**/",
+        "-- leading\nSELECT COUNT(*)\n-- between\nFROM hits --",
+    ] {
+        let q = parse_sql_v0(sql).unwrap_or_else(|err| panic!("{sql}: {err:?}"));
+        assert_eq!(q.from.0, "hits", "{sql}");
+    }
+    // A comment ends a token, and `-` before a number is still a minus.
+    let q = parse_sql_v0("SELECT SUM(ResolutionWidth --100\n) FROM hits").unwrap();
+    assert!(
+        matches!(&q.select[0].expr, Expr::Agg { arg, .. } if **arg == Expr::Ident(Ident("ResolutionWidth")))
+    );
+    let q = parse_sql_v0("SELECT COUNT(*) FROM t WHERE a = - 1").unwrap();
+    assert!(matches!(q.where_, Some(Expr::Compare { .. })));
+    for sql in [
+        "SELECT COUNT(*) FROM hits /* open",
+        "SELECT COUNT(*) FROM hits /*/",
+    ] {
+        assert!(parse_sql_v0(sql).is_err(), "accepted {sql}");
+    }
+}

@@ -36,7 +36,6 @@ use wcol_parquet::codec::Codec;
 
 /// Cases WCOL refuses today and should one day run, by what each needs.
 const KNOWN_GAPS: &[(&str, &[&str])] = &[
-    ("comments", &["X06", "X07", "X08", "X11", "X13", "X14"]),
     ("quoted identifiers, and '' in a string", &["X03", "X05"]),
     ("!= for <>", &["F65"]),
     (

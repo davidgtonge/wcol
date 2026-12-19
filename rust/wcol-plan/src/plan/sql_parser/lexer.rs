@@ -107,18 +107,29 @@ impl<'a> Lexer<'a> {
         }
     }
 
-    pub(super) fn skip_ws(&mut self) {
-        while let Some(c) = self.peek_byte() {
-            if c == b' ' || c == b'\n' || c == b'\r' || c == b'\t' {
-                self.i += 1;
-            } else {
-                break;
+    /// Skips whitespace, `-- ...` to the end of its line, and `/* ... */`.
+    pub(super) fn skip_ws(&mut self) -> PResult<()> {
+        loop {
+            match (self.peek_byte(), self.b.get(self.i + 1)) {
+                (Some(b' ' | b'\n' | b'\r' | b'\t'), _) => self.i += 1,
+                (Some(b'-'), Some(b'-')) => {
+                    let line = self.b[self.i..].iter().position(|&c| c == b'\n');
+                    self.i = line.map_or(self.len, |at| self.i + at);
+                }
+                (Some(b'/'), Some(b'*')) => {
+                    let close = self.s[self.i + 2..].find("*/").ok_or(ParseError {
+                        msg: "unterminated comment",
+                        at: self.i,
+                    })?;
+                    self.i += 2 + close + 2;
+                }
+                _ => return Ok(()),
             }
         }
     }
 
     pub(super) fn next(&mut self) -> PResult<Tok<'a>> {
-        self.skip_ws();
+        self.skip_ws()?;
         let start = self.i;
         let Some(c) = self.bump() else {
             return Ok(Tok {

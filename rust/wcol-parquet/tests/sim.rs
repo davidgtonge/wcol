@@ -608,6 +608,48 @@ fn rows_the_pages_do_not_hold_are_errors() {
     );
 }
 
+/// A page wholly past the footer's rows is `Bytes` even when the batch ending on the page
+/// before it lends that page's values, which keeps the page until its row group ends.
+#[test]
+fn a_page_past_the_rows_after_lent_values_is_an_error() {
+    let _watchdog = watchdog();
+    let mut rng = Rng(43);
+    let truth: Vec<Option<Value>> = (0..40)
+        .map(|i| Some(Value::Bytes(format!("value {i}").into_bytes())))
+        .collect();
+    let layouts = [(Physical::ByteArray, false)];
+    let pages = Pages::Fixed(&[(39, PLAIN), (1, PLAIN)]);
+    let file = file::file_of(&mut rng, &layouts, vec![truth], pages);
+    let budgets = (
+        file.page_bytes(),
+        file.dictionary_bytes(),
+        file.string_bytes(&[0], 0),
+    );
+    let mut footer = file.footer.clone();
+    footer.row_groups[0] = 39;
+    let config = Config {
+        batch_rows: 1000,
+        ..config(&mut rng, vec![0], budgets)
+    };
+    let mut seen = Seen::default();
+    let scanned = scan(
+        &file.bytes,
+        footer,
+        config,
+        &[0],
+        &mut rng,
+        &mut seen,
+        false,
+        |_| {},
+    );
+    let bytes = Error::Column(ColumnError {
+        column: 0,
+        row_group: 0,
+        problem: Problem::Bytes,
+    });
+    assert_eq!(scanned, Err(bytes));
+}
+
 /// One optional byte-array column of 40 non-empty values, every fifth NULL, in `pages`, its
 /// footer listing `listing`, scanned in batches of up to 1000 rows, so a batch crosses pages:
 /// how the scan ended, the rows it gave before that, and the values it was written from. A

@@ -1155,6 +1155,9 @@ impl Scanner {
             self.columns.iter().all(|c| c.rows_left() == 0),
             "rows left in a finished row group"
         );
+        for column in &mut self.columns {
+            column.end_row_group(&mut self.arena)?;
+        }
         self.dictionaries.clear();
         // A column that passed over the row group's last rows may still hold its page.
         (0..self.config.columns.len()).for_each(|slot| self.arena.free(slot));

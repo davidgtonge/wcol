@@ -460,6 +460,8 @@ fn scans_keep_only_the_smallest_groups_under_a_limit_by_key() {
         "SELECT b, COUNT(*) FROM flat GROUP BY b LIMIT 3",
         "SELECT a, COUNT(*) FROM flat GROUP BY a ORDER BY a DESC LIMIT 3",
         "SELECT a, COUNT(*) FROM flat GROUP BY a HAVING COUNT(*) > 2 LIMIT 3",
+        "SELECT a, COUNT(*) FROM flat GROUP BY a HAVING COUNT(*) > 2 OR SUM(a) = 1 LIMIT 3",
+        "SELECT a, COUNT(*) FROM flat GROUP BY a HAVING SUM(a) > 2 ORDER BY a LIMIT 3",
         "SELECT a, COUNT(DISTINCT b) FROM flat GROUP BY a LIMIT 3",
         "SELECT a, COUNT(*) AS c FROM flat GROUP BY a ORDER BY c LIMIT 3",
         "SELECT a, COUNT(*) FROM flat GROUP BY a",
@@ -820,6 +822,10 @@ fn reducers_of_whole_groups_cut_them_to_a_limit_s_groups() {
         // finaliser: a reducer cuts none, ranked or not.
         (
             "SELECT a, COUNT(*) FROM flat GROUP BY a HAVING SUM(a) > 2 LIMIT 3",
+            none(0, Some(3)),
+        ),
+        (
+            "SELECT a, COUNT(*) FROM flat GROUP BY a HAVING SUM(a) > 2 ORDER BY a LIMIT 3",
             none(0, Some(3)),
         ),
         (

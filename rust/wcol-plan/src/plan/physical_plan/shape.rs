@@ -253,7 +253,8 @@ fn smallest_groups_first(
         .group_by
         .first()
         .is_some_and(|&key| matches!(metadata.leaf_physical.get(key as usize), Some(1 | 2)));
-    if !fetched || distinct || aggregate.having.is_some() || !first_int {
+    let having = aggregate.having.is_some() || aggregate.keep.is_some();
+    if !fetched || distinct || having || !first_int {
         return Vec::new();
     }
     let ascending = |&key| SortKey {

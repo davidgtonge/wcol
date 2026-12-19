@@ -4,64 +4,16 @@
 //! every allocation itself, so it holds this one test: another running beside it would count
 //! too.
 
+#[path = "../common/counting.rs"]
+mod counting;
 #[path = "../common/jobs.rs"]
 mod jobs;
-
-use std::alloc::{GlobalAlloc, Layout, System};
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 use jobs::footer;
 use wcol::run_native::{check_budget, run_native, Order, Source};
 use wcol_data::OwnedWcolBatch;
 use wcol_parquet::{ParquetEncode, ParquetEncodeConfig, ParquetSinkColumn};
 use wcol_plan::plan::job_plan::{job_sources, plan_job, JobPlan};
-
-/// The system allocator, counting the bytes live and the most live since `PEAK` was reset.
-struct Counting;
-
-static LIVE: AtomicUsize = AtomicUsize::new(0);
-static PEAK: AtomicUsize = AtomicUsize::new(0);
-
-fn grew(bytes: usize) {
-    let live = LIVE.fetch_add(bytes, Ordering::Relaxed) + bytes;
-    PEAK.fetch_max(live, Ordering::Relaxed);
-}
-
-// SAFETY: every call goes to `System` as asked; the counters only observe it.
-unsafe impl GlobalAlloc for Counting {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        let ptr = unsafe { System.alloc(layout) };
-        if !ptr.is_null() {
-            grew(layout.size());
-        }
-        ptr
-    }
-
-    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        let ptr = unsafe { System.alloc_zeroed(layout) };
-        if !ptr.is_null() {
-            grew(layout.size());
-        }
-        ptr
-    }
-
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        unsafe { System.dealloc(ptr, layout) };
-        LIVE.fetch_sub(layout.size(), Ordering::Relaxed);
-    }
-
-    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
-        let moved = unsafe { System.realloc(ptr, layout, size) };
-        if !moved.is_null() {
-            LIVE.fetch_sub(layout.size(), Ordering::Relaxed);
-            grew(size);
-        }
-        moved
-    }
-}
-
-#[global_allocator]
-static ALLOCATOR: Counting = Counting;
 
 /// Columns of the wide table: ClickBench's hits has 105.
 const COLUMNS: usize = 105;
@@ -107,17 +59,16 @@ fn wide_file() -> Vec<u8> {
 /// the floors the host reserves for it.
 fn peak_and_floors(exec: &wcol_plan::plan::ExecutionPlan, file: &[u8]) -> (usize, u64) {
     let floors = check_budget(exec, Order::Tiers, u64::MAX).unwrap();
-    let before = LIVE.load(Ordering::Relaxed);
-    PEAK.store(before, Ordering::Relaxed);
-    let run = run_native(
-        exec,
-        &[Source::Memory(file)],
-        Order::Tiers,
-        u64::MAX,
-        |_| std::io::sink(),
-    )
-    .unwrap();
-    let peak = PEAK.load(Ordering::Relaxed) - before;
+    let (run, peak) = counting::peak_of(|| {
+        run_native(
+            exec,
+            &[Source::Memory(file)],
+            Order::Tiers,
+            u64::MAX,
+            |_| std::io::sink(),
+        )
+        .unwrap()
+    });
     drop(run);
     (peak, floors)
 }

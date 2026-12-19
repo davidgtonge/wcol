@@ -4,17 +4,19 @@
 // Each test crate that includes this module uses part of it.
 #![allow(dead_code)]
 
-use std::path::PathBuf;
+use std::fs::File;
+use std::path::{Path, PathBuf};
 
 use std::time::Duration;
 
+use wcol::native_job::{self, run_job};
 use wcol::run_native::{run_native, Executor, Order, Source, Threads};
 use wcol_exec::tasks::finalise::json::rows_json;
 use wcol_exec::transport::spill::RunParts;
 use wcol_exec::transport::stream_pool::{StreamPoolSession, STEP_FAILED, STEP_FINISHED};
 use wcol_parquet::{plan_footer, Plan};
 use wcol_plan::plan::execution_graph::result_json;
-use wcol_plan::plan::job_plan::{job_sources, plan_job, JobPlan};
+use wcol_plan::plan::job_plan::{job_sources, plan_job, JobPlan, PlanRequest};
 use wcol_plan::plan::ExecutionPlan;
 
 /// The rows of a scan's batch, as jobs read them unless a test says otherwise.
@@ -115,6 +117,35 @@ pub fn native_answer(file: &[u8], plan: &JobPlan, executor: impl Into<Executor>)
 /// The answer to `sql` over `file` (table `t`) on at most `nodes` scans, in tier order.
 pub fn query(file: &[u8], sql: &str, nodes: u32) -> String {
     native_answer(file, &json_job(file, sql, nodes, ""), Order::Tiers)
+}
+
+/// The budget [`file_answer`] runs a job within.
+pub const FILE_BUDGET: u64 = 256 << 20;
+
+/// The answer to `sql` over the Parquet file at `path` (table `t`) as `native_run` gives it, or
+/// why it is refused: the footer read from the file, one scan of `batch_rows`-row batches, run
+/// by the single-thread executor in tier order within [`FILE_BUDGET`].
+pub fn file_answer(path: &Path, sql: &str, batch_rows: u32) -> Result<String, String> {
+    let file = File::open(path).map_err(|err| err.to_string())?;
+    let body = native_job::json_body("t", sql, 100_000, &serde_json::Map::new());
+    let request = PlanRequest {
+        max_nodes: 1,
+        batch_rows,
+        body: &body,
+        footers: vec![native_job::footer(&file)?],
+        min_bytes_per_node: None,
+        hash_reducers: None,
+    };
+    let job = native_job::plan(&request)?;
+    let executor = Executor::Single(Order::Tiers);
+    let run = run_job(
+        &[Source::File(&file)],
+        &request,
+        &job,
+        executor,
+        Some(FILE_BUDGET),
+    )?;
+    Ok(run.json)
 }
 
 /// `run_native`'s orders: tier priority, and seeds that pick tasks and delay I/O at random.

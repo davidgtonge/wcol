@@ -248,23 +248,26 @@ fn a_scans_floor_holds_its_residual_filter() {
     let none = floor(Vec::new());
     assert_eq!(floor(vec![gt_zero()]), none);
     let (dictionaries, batch_rows) = (1 << 20, 512);
-    let residual = dictionaries / 4 + words_for(batch_rows) * size_of::<u32>();
+    let mask = words_for(batch_rows) * size_of::<u32>();
+    let residual = dictionaries / 4 + mask;
     assert_eq!(floor(vec![listed.clone()]), none + residual);
-    let two = floor(vec![listed.clone(), listed]);
+    let two = floor(vec![listed.clone(), listed.clone()]);
     assert_eq!(two, none + residual + dictionaries / 4);
+    // An OR's branches are filters of their own, each with its mask.
+    let or = Predicate::Or(vec![vec![gt_zero()], vec![listed]]);
+    assert_eq!(floor(vec![or]), none + mask + 2 * residual);
 }
 
 #[test]
 fn remaining_predicates_stay_on_the_batch_filter() {
-    let filter = vec![
-        gt_zero(),
-        Predicate::Like {
-            column: 2,
-            pattern: "%x%".into(),
-            negated: false,
-        },
-    ];
-    opened(filter, rows(RowSend::Coordinator)).unwrap();
+    let like = Predicate::Like {
+        column: 2,
+        pattern: "%x%".into(),
+        negated: false,
+    };
+    let or = Predicate::Or(vec![vec![gt_zero()], vec![like.clone()]]);
+    opened(vec![gt_zero(), like], rows(RowSend::Coordinator)).unwrap();
+    opened(vec![or], rows(RowSend::Coordinator)).unwrap();
 }
 
 #[test]
@@ -505,10 +508,12 @@ fn tiny_write(
             combines
                 .write(port, &mut slot[..HEADER_BYTES - 1], lent)
                 .unwrap(),
-            0,
+            Written::Bytes(0),
             "a frame does not fit a buffer smaller than a header"
         );
-        let n = combines.write(port, slot, lent).unwrap();
+        let Written::Bytes(n) = combines.write(port, slot, lent).unwrap() else {
+            panic!("a table's frames go whole");
+        };
         assert!(n >= HEADER_BYTES);
         if n > HEADER_BYTES {
             frames[port as usize].extend_from_slice(&slot[..n]);

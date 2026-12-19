@@ -247,23 +247,35 @@ fn metadata_count_star_without_columns_is_footer_only() {
         column: None,
         offset: 0,
     };
-    let logical = grouped(Vec::new(), Vec::new(), vec![count]);
     let meta = catalog(vec![chunk(0, 0, 0, 64), chunk(0, 1, 10_000, 64)]);
-    let plan = lower_to_physical(
-        &logical,
-        &meta,
-        &nodes(2),
-        &PhysicalPlannerConfig::default(),
-    )
-    .unwrap();
-    let computed = Vec::new();
-    assert_eq!(
-        plan,
-        WcolPhysicalPlan::Footer {
-            values: vec![20],
-            computed
-        }
-    );
+    // The one row a limit keeps or drops is still the footer's: a scan of no column has no
+    // rows to count.
+    for limit in [
+        None,
+        Some(Limit {
+            skip: 0,
+            fetch: Some(0),
+        }),
+    ] {
+        let logical = WcolLogicalPlan {
+            limit,
+            ..grouped(Vec::new(), Vec::new(), vec![count])
+        };
+        let plan = lower_to_physical(
+            &logical,
+            &meta,
+            &nodes(2),
+            &PhysicalPlannerConfig::default(),
+        )
+        .unwrap();
+        let (values, computed) = (vec![20], Vec::new());
+        let footer = WcolPhysicalPlan::Footer {
+            values,
+            computed,
+            limit,
+        };
+        assert_eq!(plan, footer);
+    }
 }
 
 #[test]
@@ -303,6 +315,7 @@ fn min_max_need_bounds_on_every_chunk() {
         WcolPhysicalPlan::Footer {
             values: vec![-3, 9],
             computed: Vec::new(),
+            limit: None,
         }
     );
     // One chunk without bounds may hold anything: read the column.

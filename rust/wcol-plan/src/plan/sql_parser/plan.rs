@@ -219,7 +219,7 @@ fn plan_lowered<'a>(
         })
         .transpose()?;
     let output = output_items(&query.select, written, columns, selected)?;
-    let mut scanned: Vec<u32> = filter.iter().map(Predicate::column).collect();
+    let mut scanned: Vec<u32> = filter.iter().flat_map(Predicate::columns).collect();
     scanned.extend(&agg.group_by);
     scanned.extend(agg.aggregates.iter().filter_map(|agg| agg.column));
     scanned.extend(cols.computed.iter().flat_map(|column| column.expr.inputs()));
@@ -1037,12 +1037,65 @@ fn collect_filters_impl<'a>(
                 negated: *negated,
             });
         }
-        Expr::Or(..) => return Err(PlanError::Unsupported("OR")),
+        Expr::Or(..) => out.push(disjunction(pred, columns)?),
         // Anything else (functions, arithmetic, bare columns) is not a predicate we can run;
         // dropping it would silently widen the result.
         _ => return Err(PlanError::Unsupported("predicate")),
     }
     Ok(())
+}
+
+/// An OR chain as one predicate, each of its terms a branch. The parser builds the chain
+/// left-deep, so it is walked in a loop, and a term that is an OR gives its own branches.
+fn disjunction<'a>(pred: &'a Expr<'a>, columns: &[Column<'a>]) -> Result<Predicate, PlanError> {
+    let mut terms = Vec::new();
+    let mut rest = pred;
+    while let Expr::Or(left, right) = rest {
+        terms.push(right.as_ref());
+        rest = left;
+    }
+    terms.push(rest);
+    let mut branches = Vec::with_capacity(terms.len());
+    for term in terms.into_iter().rev() {
+        let mut branch = collect_filters(term, columns)?;
+        match branch.as_mut_slice() {
+            [Predicate::Or(inner)] => branches.append(inner),
+            _ => branches.push(branch),
+        }
+    }
+    Ok(one_list(&branches).unwrap_or(Predicate::Or(branches)))
+}
+
+/// An OR of equalities and IN lists on one column, as one IN list of their values, which one
+/// kernel runs: `x = 1 OR x IN (2, 3)` is `x IN (1, 2, 3)`, NULL where they all are.
+fn one_list(branches: &[Vec<Predicate>]) -> Option<Predicate> {
+    let mut list: Option<(u32, Vec<Literal>)> = None;
+    for branch in branches {
+        let (column, values) = match branch.as_slice() {
+            [Predicate::Compare {
+                column,
+                op: CmpOp::Eq,
+                value,
+            }] => (*column, std::slice::from_ref(value)),
+            [Predicate::In {
+                column,
+                values,
+                negated: false,
+            }] => (*column, values.as_slice()),
+            _ => return None,
+        };
+        let (listed, all) = list.get_or_insert_with(|| (column, Vec::new()));
+        if *listed != column {
+            return None;
+        }
+        all.extend_from_slice(values);
+    }
+    let (column, values) = list?;
+    Some(Predicate::In {
+        column,
+        values,
+        negated: false,
+    })
 }
 
 /// `value` as column `column` compares with it. A `'YYYY-MM-DD'` literal against a numeric
@@ -1182,27 +1235,68 @@ mod tests {
         );
     }
 
-    /// NOT is planned as the predicate it negates; OR is refused, as no filter runs one.
+    /// NOT is planned as the predicate it negates, and OR as one predicate of its branches,
+    /// each a conjunction, a parenthesized OR's spliced in; the scan reads every column it tests.
     #[test]
-    fn not_is_its_opposite_and_or_is_refused() {
+    fn not_is_its_opposite_and_or_holds_its_branches() {
+        let count = |predicate| plan(&format!("SELECT COUNT(*) FROM hits WHERE {predicate}"));
         assert_eq!(
-            plan("SELECT COUNT(*) FROM hits WHERE NOT (CounterID = 1 OR URL LIKE '%x%')"),
-            plan("SELECT COUNT(*) FROM hits WHERE CounterID <> 1 AND URL NOT LIKE '%x%'"),
+            count("NOT (CounterID = 1 OR URL LIKE '%x%')"),
+            count("CounterID <> 1 AND URL NOT LIKE '%x%'"),
         );
-        for sql in [
-            "SELECT COUNT(*) FROM hits WHERE CounterID = 1 OR Income = 2",
-            "SELECT COUNT(*) FROM hits WHERE NOT (CounterID = 1 AND Income = 2)",
+        assert_eq!(
+            count("NOT (CounterID = 1 AND Income = 2)"),
+            count("CounterID <> 1 OR Income <> 2"),
+        );
+        let planned = count(
+            "Income > 0 AND (CounterID = 1 OR URL = 'a' AND Income < 9 OR (CounterID = 2 OR \
+             Income IS NULL))",
+        )
+        .unwrap();
+        let int = |column, op, value| compare(column, op, Literal::Int(value));
+        let or = Predicate::Or(vec![
+            vec![int(0, CmpOp::Eq, 1)],
+            vec![
+                compare(2, CmpOp::Eq, Literal::Text("a".into())),
+                int(1, CmpOp::Lt, 9),
+            ],
+            vec![int(0, CmpOp::Eq, 2)],
+            vec![Predicate::IsNull {
+                column: 1,
+                negated: false,
+            }],
+        ]);
+        assert_eq!(planned.filter, vec![int(1, CmpOp::Gt, 0), or]);
+        assert_eq!(planned.columns, vec![0, 1, 2]);
+    }
+
+    /// An OR of equalities and IN lists on one column is one IN list of their values; one on
+    /// two columns, or with another test, stays an OR.
+    #[test]
+    fn an_or_of_equalities_on_one_column_is_its_list() {
+        let count = |predicate| plan(&format!("SELECT COUNT(*) FROM hits WHERE {predicate}"));
+        assert_eq!(
+            count("CounterID = 1 OR CounterID IN (2, 3) OR 4 = CounterID"),
+            count("CounterID IN (1, 2, 3, 4)"),
+        );
+        for predicate in [
+            "CounterID = 1 OR Income = 1",
+            "CounterID = 1 OR CounterID > 5",
+            "CounterID = 1 OR CounterID NOT IN (2)",
+            "CounterID = 1 OR CounterID = 2 AND Income = 3",
         ] {
-            assert_eq!(plan(sql), Err(PlanError::Unsupported("OR")), "{sql}");
+            let filter = count(predicate).unwrap().filter;
+            assert!(matches!(filter[..], [Predicate::Or(_)]), "{predicate}");
         }
     }
 
-    /// Lowering walks a chain in a loop, and planning takes a frame a link of the chains the
-    /// parser bounds: the largest conjunction it reads, negated or not, plans on a thread with
-    /// half of Wasm's 1 MiB stack, built for debugging as for release.
+    /// Lowering walks a chain in a loop, and planning takes a frame a link of an AND chain and
+    /// walks an OR chain in a loop: the largest conjunction or disjunction the parser reads,
+    /// negated or not, plans on a thread with half of Wasm's 1 MiB stack, built for debugging
+    /// as for release.
     #[test]
     fn the_largest_conjunction_plans_on_half_the_wasm_stack() {
-        let terms = vec!["CounterID = 1"; 1000].join(" AND ");
+        let terms = |joint| ["CounterID = 1", "Income = 2"].repeat(500).join(joint);
         let planned = |sql: String| {
             let small = std::thread::Builder::new().stack_size(512 << 10);
             small
@@ -1212,9 +1306,10 @@ mod tests {
                 .unwrap()
         };
         let query = |predicate: &str| format!("SELECT COUNT(*) FROM hits WHERE {predicate}");
-        assert_eq!(planned(query(&terms)), Ok(()));
-        let negated = planned(query(&format!("NOT ({terms})")));
-        assert_eq!(negated, Err(PlanError::Unsupported("OR")));
+        for terms in [terms(" AND "), terms(" OR ")] {
+            assert_eq!(planned(query(&terms)), Ok(()));
+            assert_eq!(planned(query(&format!("NOT ({terms})"))), Ok(()));
+        }
     }
 
     /// A query runs as lowered, and its result columns are named as written, as DuckDB names

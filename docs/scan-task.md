@@ -34,7 +34,8 @@ Checked in `wcol-phase6`:
   dictionaries, row ids, and batches lent as `WcolBatch` views. Its decisions are pure
   functions (`answer`, `read_ticket`, `column_view`, `fill_row_ids`).
 - **The filter:** the scanner evaluates the predicates it can fuse; `BatchFilter` evaluates the
-  rest into the lent batch's selection. No copy.
+  rest into the lent batch's selection. No copy. The scanner fuses no OR: `BatchFilter` runs a
+  filter for each branch, each on the rows the branches before it left, and keeps their union.
 - **Rows:**
   - `ProjectOp::project` is "the one copy of a lent batch's rows".
   - `TopKOp` keeps a bounded heap. Its `push_batch` and `finish` are private and become
@@ -112,9 +113,17 @@ Checked in `wcol-phase6`:
      Batch → Group table → Partition order → Frame; forwarding goes Batch → Partition order →
      Frame, through the same sort and drain. A forwarded drain reads each row's key and values
      where they lie, so the batch, and the keyed segment the drain sorted, stay lent until
-     its last frame is taken: the task lends the batch again for each write. A frame holds at
-     most one batch's rows for its partition, so frames shrink once a batch's rows per
-     partition are fewer than a frame holds.
+     its rows are put in their frames: the task lends the batch again for each write.
+   - **A partition's Raw frame fills across batches (2026-12-19).** At many ports a batch has
+     few rows of each partition, and a frame of each cost its slot, its edge and its reducer's
+     step for a handful of rows. The frame stays open in its port's slot, which goes nowhere
+     until the frame closes (`Written::Held`): when it is full, when a batch's rows need a
+     presence column it does not send, when the scan waits for work (`Next::Claiming`), and
+     at the end. A scan waiting for a read keeps its frames open: the read completes whatever
+     the reducers do, so no frame is held back for good. Its
+     parts are laid out for as many rows as fit, keys sized by its first rows' average, and
+     closing moves each part down to where a frame of what it holds has it, so the frame's
+     format, and the reducers, are unchanged. No memory is added: the slot is the buffer.
    - **Frames are capped at the slot's size (changed 2026-12-06, the user's choice (b)).**
      - The task passes its output slot size to the combiner as a frame cap. On Workers that is
        `port_bytes(OUTPUT_SLOTS, outputs)`; natively, at stage 5, the edge's `edge_bytes`.

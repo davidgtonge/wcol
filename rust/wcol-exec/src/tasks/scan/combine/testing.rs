@@ -11,6 +11,7 @@ use wcol_data::{OwnedWcolBatch, WcolBatch};
 
 use super::{config, CombineOutput};
 use crate::tasks::scan::program::Combine;
+use crate::tasks::scan::task::Written;
 
 /// A scan's combiner: enough for a batch's groups, a small part of a stream's.
 const TABLE_BYTES: u64 = 1 << 20;
@@ -53,8 +54,7 @@ pub(crate) fn scan_stream(
     output.end();
     drain(&mut output, None, &mut slot, &mut stream);
     while let Some(port) = output.pending_port() {
-        let n = output.write(port, &mut slot, None).unwrap();
-        stream.extend_from_slice(&slot[..n]);
+        send(&mut output, port, None, &mut slot, &mut stream);
     }
     (schema, stream)
 }
@@ -67,7 +67,20 @@ fn drain(
     stream: &mut Vec<u8>,
 ) {
     while let Some(port) = output.combiner.next_partition() {
-        let n = output.write(port, slot, lent).unwrap();
-        stream.extend_from_slice(&slot[..n]);
+        send(output, port, lent, slot, stream);
+    }
+}
+
+/// Write `port`'s next frame into `slot`, the one port's, onto `stream` once it closes.
+fn send(
+    output: &mut CombineOutput,
+    port: u32,
+    lent: Option<&WcolBatch<'_>>,
+    slot: &mut [u8],
+    stream: &mut Vec<u8>,
+) {
+    match output.write(port, slot, lent).unwrap() {
+        Written::Bytes(n) => stream.extend_from_slice(&slot[..n]),
+        Written::Held => {}
     }
 }

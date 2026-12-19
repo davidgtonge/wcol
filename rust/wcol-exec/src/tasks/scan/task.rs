@@ -15,7 +15,6 @@ use crate::program::types::{ClaimUnit, SortTarget};
 use crate::tasks::iterative::ResidentExec;
 use wcol_data::catalog::CatalogColumn;
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
-use wcol_data::mask::words_for;
 use wcol_data::{emptied_views, OwnedWcolBatch, WcolBatch, WcolColumn};
 use wcol_predicate::{CmpOp, Literal, Predicate};
 
@@ -58,6 +57,17 @@ pub enum Action {
     Grow,
     /// Every byte the task sends has been taken.
     Finished,
+}
+
+/// What [`ScanTask::write`] put in a port's slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Written {
+    /// Bytes that go with the slot: none when what waits for the port might not fit what is
+    /// left of it, which then goes as it is.
+    Bytes(usize),
+    /// Rows joined a frame left open in the slot: the slot goes nowhere, and is lent to the
+    /// port again, until the frame closes ([`wcol_aggregate::combine::Wrote::Held`]).
+    Held,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -214,13 +224,11 @@ impl ScanTask {
             if !fused.specs.is_empty() || fused.rows.is_some() {
                 source.set_fusion(fused).map_err(ScanTaskError::open)?;
             }
-            if let Some(predicate) = split.remaining.iter().find(|predicate| {
-                let column = predicate.column();
-                computing.as_ref().is_some_and(|c| c.computes(column))
-            }) {
+            let computed = |column: &u32| computing.as_ref().is_some_and(|c| c.computes(*column));
+            let mut tested = split.remaining.iter().flat_map(Predicate::columns);
+            if let Some(column) = tested.find(computed) {
                 return Err(ScanTaskError::open(format!(
-                    "a filter on computed column {}",
-                    predicate.column()
+                    "a filter on computed column {column}"
                 )));
             }
             if split.remaining.is_empty() {
@@ -332,7 +340,18 @@ impl ScanTask {
                             Ok(Action::Progress)
                         }
                         Next::Stepped => Ok(Action::Progress),
-                        Next::Wait => Ok(Action::Wait),
+                        // A read completes whatever the scan's consumers do, and its rows join
+                        // the frames left open.
+                        Next::Reading => Ok(Action::Wait),
+                        Next::Claiming => {
+                            // Rows that joined a frame left open are not held back while the
+                            // scan waits for work.
+                            output.close();
+                            match output.pending_port() {
+                                Some(_) => Ok(Action::Progress),
+                                None => Ok(Action::Wait),
+                            }
+                        }
                         Next::Done => {
                             *phase = Phase::Scanned;
                             Ok(Action::Progress)
@@ -410,11 +429,12 @@ impl ScanTask {
     }
 
     /// Write what waits for `port` into `out`: rows as much as fits, the rest waiting; a
-    /// combine's frame whole, or nothing when `out` might not hold it.
-    pub fn write(&mut self, port: u32, out: &mut [u8]) -> Result<usize, ScanTaskError> {
+    /// combine's frame whole, or nothing when `out` might not hold it; or forwarded rows into
+    /// the frame open in `out`, which must be the slot the port was lent last.
+    pub fn write(&mut self, port: u32, out: &mut [u8]) -> Result<Written, ScanTaskError> {
         let started = tick();
         let written = match &mut self.output {
-            Output::Rows(rows) => rows.sink.write(port, out),
+            Output::Rows(rows) => rows.sink.write(port, out).map(Written::Bytes),
             Output::Combine(combines) => {
                 // Forwarded rows are read where they lie: the batch is still lent.
                 let mut views = emptied_views(mem::take(&mut self.views));
@@ -647,10 +667,9 @@ fn computed_bytes(program: &ScanProgram, footer: &ScanFooter) -> Result<usize, S
 }
 
 /// What a scan's residual filter holds, the predicates its scanner does not fuse
-/// ([`split_fusion`]): its mask, room for a batch's words, which holds the last batch's until
-/// the next; and, as a `CASE`'s predicates do ([`Computing::bytes_for`]), a byte for each
-/// entry of the dictionary each predicate last tested. The scanner charges a dictionary of `n`
-/// entries at least `4n` bytes of its room.
+/// ([`split_fusion`]), as a `CASE`'s do ([`BatchFilter::bytes_for`]): its masks, and a byte
+/// for each entry of the dictionary each predicate last tested. The scanner charges a
+/// dictionary of `n` entries at least `4n` bytes of its room.
 fn residual_bytes(program: &ScanProgram, footer: &ScanFooter) -> Result<usize, ScanTaskError> {
     let split =
         split_fusion(program, &footer.columns, footer.row_id).map_err(ScanTaskError::open)?;
@@ -659,11 +678,12 @@ fn residual_bytes(program: &ScanProgram, footer: &ScanFooter) -> Result<usize, S
     }
     let batch_rows = program.batch_rows as usize;
     let config = scan_config(&program.source.scan, footer.columns.len(), batch_rows);
-    let entries = split
-        .remaining
-        .len()
-        .saturating_mul(config.dictionary_bytes / 4);
-    Ok(entries.saturating_add(words_for(batch_rows) * size_of::<u32>()))
+    let entries = config.dictionary_bytes / 4;
+    Ok(BatchFilter::bytes_for(
+        &split.remaining,
+        batch_rows,
+        entries,
+    ))
 }
 
 /// What a room for column views holds once it has held `columns` views ([`ScanTask`]'s
@@ -825,6 +845,14 @@ impl Output {
         }
     }
 
+    /// Close the frames a combine left open for more forwarded rows.
+    fn close(&mut self) {
+        match self {
+            Output::Rows(_) => {}
+            Output::Combine(combines) => combines.close(),
+        }
+    }
+
     fn bound(&self) -> Option<Predicate> {
         match self {
             Output::Rows(rows) => rows.bound(),
@@ -889,13 +917,19 @@ impl Combines {
         port: u32,
         out: &mut [u8],
         batch: Option<&WcolBatch<'_>>,
-    ) -> WcolResult<usize> {
+    ) -> WcolResult<Written> {
         self.item(port)?.write(port, out, batch)
     }
 
     fn end(&mut self) {
         for item in &mut self.items {
             item.end();
+        }
+    }
+
+    fn close(&mut self) {
+        for item in &mut self.items {
+            item.close();
         }
     }
 
@@ -987,11 +1021,18 @@ fn split_fusion(
     let mut remaining = Vec::new();
     let mut row_ids = None;
     for (i, predicate) in program.filter.iter().enumerate() {
+        let mut tested = predicate.columns();
+        if let Some(column) = tested.find(|&id| program.catalog.get(id as usize).is_none()) {
+            return Err(format!("filter column {column} is not in the catalog"));
+        }
+        // No scanner kernel runs an OR: it stays on the batch, over every column it tests.
+        if let Predicate::Or(_) = predicate {
+            needed.extend(predicate.columns());
+            remaining.push(predicate.clone());
+            continue;
+        }
         let mut spec = predicate.clone();
         let catalog_id = spec.column();
-        if program.catalog.get(catalog_id as usize).is_none() {
-            return Err(format!("filter column {catalog_id} is not in the catalog"));
-        }
         if row_ids.is_none() && row_id == Some(catalog_id) {
             if let Some(ids) = listed_ids(predicate) {
                 row_ids = Some(ids);

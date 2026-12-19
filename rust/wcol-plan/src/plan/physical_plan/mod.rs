@@ -88,10 +88,12 @@ use wcol_exec::program::compute::Computed;
 #[derive(Clone, Debug, PartialEq)]
 pub enum WcolPhysicalPlan {
     /// The footer answers alone: each aggregate's value, in order, and the values `computed`
-    /// from them. No scan runs.
+    /// from them, as the one row of an ungrouped aggregate, which `limit` keeps or drops. No
+    /// scan runs.
     Footer {
         values: Vec<i64>,
         computed: Vec<GroupValue>,
+        limit: Option<Limit>,
     },
     /// Scans, and what runs after them.
     Scans(ScanPlan),
@@ -179,6 +181,7 @@ pub fn lower_to_physical(
         return Ok(WcolPhysicalPlan::Footer {
             values,
             computed: computed.unwrap_or_default(),
+            limit: logical.limit,
         });
     }
 

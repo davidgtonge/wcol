@@ -61,9 +61,15 @@ pub(super) fn resolve(
 }
 
 /// No row of the row group whose `chunks` these are can pass every predicate, by the footer
-/// bounds of the columns they test ([`Predicate::may_pass_int_range`]).
+/// bounds of the columns they test ([`Predicate::may_pass_int_range`]): an OR, none of its
+/// branches.
 pub(super) fn no_row_can_pass(predicates: &[Predicate], chunks: &[&ChunkMeta]) -> bool {
     predicates.iter().any(|predicate| {
+        if let Predicate::Or(branches) = predicate {
+            return branches
+                .iter()
+                .all(|branch| no_row_can_pass(branch, chunks));
+        }
         let column = predicate.column();
         chunks
             .iter()

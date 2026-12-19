@@ -361,9 +361,17 @@ fn plan_graph(
     columns: &[ResultColumn],
 ) -> WcolResult<ExecutionPlan> {
     match plan {
-        WcolPhysicalPlan::Footer { values, computed } => Ok(ExecutionPlan::Footer(row_frames(
-            footer_row(values, computed)?,
-        )?)),
+        WcolPhysicalPlan::Footer {
+            values,
+            computed,
+            limit,
+        } => {
+            // The aggregate's one row, unless its limit drops it.
+            let rows = limit.map_or(1, |limit| limit.kept(1)) as usize;
+            Ok(ExecutionPlan::Footer(row_frames(footer_rows(
+                values, computed, rows,
+            )?)?))
+        }
         WcolPhysicalPlan::Scans(plan) => scan_graph(plan, table, batch_rows, config, columns),
     }
 }
@@ -544,9 +552,13 @@ fn object_chunks(metadata: &ParquetMetadataCatalog, object: usize) -> &[ChunkMet
         .map_or(&[], |object| &object.chunks)
 }
 
-/// The footer's answer as one row: aggregate `i`'s value is column `i`, then the values
-/// `computed` from them, as in a finaliser's result row.
-fn footer_row(values: &[i64], computed: &[GroupValue]) -> Result<OwnedWcolBatch, String> {
+/// The footer's answer as `rows` rows, its one or none: aggregate `i`'s value is column `i`, then
+/// the values `computed` from them, as in a finaliser's result row.
+fn footer_rows(
+    values: &[i64],
+    computed: &[GroupValue],
+    rows: usize,
+) -> Result<OwnedWcolBatch, String> {
     let mut numbers: Vec<Option<Num>> = values.iter().map(|&v| Some(Num::Int(v.into()))).collect();
     for value in computed {
         let GroupValue::Apply(apply) = value else {
@@ -560,22 +572,24 @@ fn footer_row(values: &[i64], computed: &[GroupValue]) -> Result<OwnedWcolBatch,
         let number = apply.eval(read).map_err(|err| format!("{err:?}"))?;
         numbers.push(number);
     }
-    let mut row = OwnedWcolBatch::empty();
+    let mut batch = OwnedWcolBatch::empty();
     for (column, number) in (0..).zip(numbers) {
         match number {
-            None => row.push_i64_column(column, vec![0], vec![0]),
-            Some(Num::Float(value)) => row.push_f64_column(column, vec![value], vec![1]),
+            None => batch.push_i64_column(column, vec![0; rows], vec![0; rows]),
+            Some(Num::Float(value)) => {
+                batch.push_f64_column(column, vec![value; rows], vec![1; rows])
+            }
             Some(Num::Int(value)) => match i64::try_from(value) {
-                Ok(value) => row.push_i64_column(column, vec![value], vec![1]),
+                Ok(value) => batch.push_i64_column(column, vec![value; rows], vec![1; rows]),
                 // Exact decimal text past `i64`, as a finaliser writes a sum that outgrew it.
                 Err(_) => {
                     let text = value.to_string().into_bytes();
-                    let offsets = vec![0, text.len() as u32];
-                    row.push_utf8_column(column, offsets, text, vec![1]);
+                    let offsets = (0..=rows).map(|row| (row * text.len()) as u32).collect();
+                    batch.push_utf8_column(column, offsets, text.repeat(rows), vec![1; rows]);
                 }
             },
         }
     }
-    row.set_row_count(1).map_err(|err| err.to_string())?;
-    Ok(row)
+    batch.set_row_count(rows).map_err(|err| err.to_string())?;
+    Ok(batch)
 }

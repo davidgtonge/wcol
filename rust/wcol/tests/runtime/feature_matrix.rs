@@ -37,7 +37,6 @@ use wcol_parquet::codec::Codec;
 /// Cases WCOL refuses today and should one day run, by what each needs.
 const KNOWN_GAPS: &[(&str, &[&str])] = &[
     ("a table named in another case", &["X02"]),
-    ("OR, and NOT BETWEEN, which is one", &["F20", "F26"]),
     (
         "regular expressions, SIMILAR TO and GLOB in WHERE",
         &["F42", "F43", "F44", "F45", "F46", "F47", "F48", "F49"],
@@ -138,18 +137,7 @@ const KNOWN_WRONG: &[(&str, &[&str])] = &[
 ];
 
 /// Cases the test does not run, each failing with an error that is not a refusal.
-const NOT_RUN: &[(&str, &[&str])] = &[
-    (
-        "a scan of no column fails on the footer's schema: COUNT(*) with a LIMIT, which the \
-         footer does not answer",
-        &["O20"],
-    ),
-    (
-        "a row query of a dictionary column whose every value is NULL fails in the finaliser: \
-         its dictionary frame is missing",
-        &["A21d"],
-    ),
-];
+const NOT_RUN: &[(&str, &[&str])] = &[];
 
 /// Longer than any case takes in a debug build, many times over.
 const TIMEOUT: Duration = Duration::from_secs(600);

@@ -8,9 +8,11 @@
 //! time over the segment ([`build`]): packed when no part is a string, canonical otherwise. The combiner gives each key its group ([`Combiner::group_ids`]), then
 //! updates the rows' groups from their values, an aggregate at a time ([`Combiner::update`]), by
 //! these rules for a row: COUNT(*) counts a row; every other aggregate skips a NULL input;
-//! COUNT and COUNT(DISTINCT) count a present value, the distinct value being the key's last part;
-//! SUM, AVG, MIN and MAX take the value plus the aggregate's offset (`SUM(c + 3)`); approx distinct
-//! sketches a number, a float by its order key.
+//! COUNT counts a present value; COUNT(DISTINCT)'s value is the key's last part, and its state
+//! is never read: the reducer counts a pair once when its value is present, so a combiner of
+//! COUNT(DISTINCT)s alone updates nothing and sends counts of 0; SUM, AVG, MIN and MAX take the
+//! value plus the aggregate's offset (`SUM(c + 3)`); approx distinct sketches a number, a float
+//! by its order key.
 //!
 //! With no key, every kept row is in the one group, of the empty key: no row is keyed, and
 //! the rows take their group from the selection in one pass.
@@ -328,6 +330,11 @@ impl CombineOutput {
             return Err("a batch is taken while the last one waits to resume".into());
         }
         self.combiner.pass(passed);
+        // A batch whose filters keep no row, as most of a selective filter's are, has none to
+        // take: not walked a row at a time to find so.
+        if passed == 0 {
+            return Ok(());
+        }
         self.keyed.keep_words(words, batch.row_count);
         self.go(batch, 0, false)
     }
@@ -885,12 +892,19 @@ impl Keyed {
             0 => NO_GROUP,
             _ => self.ids[0],
         };
-        let kept = &self.kept;
-        for (row, group) in (rows.start..stop).zip(&mut self.groups[rows.start..stop]) {
-            *group = match kept[row >> 5] >> (row & 31) & 1 {
-                0 => NO_GROUP,
-                _ => id,
-            };
+        let (kept, groups) = (&self.kept, &mut self.groups);
+        groups[rows.start..stop].fill(NO_GROUP);
+        // A word of rows at a time: a whole word kept, as an unfiltered scan's are, at once.
+        for (w, bits) in words(rows.start..stop) {
+            let mut rest = kept[w] & bits;
+            if rest == u32::MAX {
+                groups[w << 5..][..32].fill(id);
+                continue;
+            }
+            while rest != 0 {
+                groups[(w << 5) + rest.trailing_zeros() as usize] = id;
+                rest &= rest - 1;
+            }
         }
         stop
     }

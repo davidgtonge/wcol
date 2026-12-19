@@ -24,16 +24,37 @@ pub enum IntPred {
     InSet(FxHashSet<i64>),
 }
 
+/// Whether `v` is within `lo..=hi`: both bounds tested without a branch, so a loop over values
+/// tests them in vector lanes. [`IntPred::test`] is too large to inline into such a loop, so a
+/// caller testing many values against a range matches it once and calls this.
+#[inline(always)]
+pub fn in_range(lo: i64, hi: i64, v: i64) -> bool {
+    (lo <= v) & (v <= hi)
+}
+
 impl IntPred {
     #[inline]
     pub fn test(&self, v: i64) -> bool {
         match self {
-            IntPred::Range { lo, hi } => v >= *lo && v <= *hi,
+            IntPred::Range { lo, hi } => in_range(*lo, *hi, v),
             IntPred::NotEq(x) => v != *x,
             IntPred::AnyValid => true,
             IntPred::Never => false,
             IntPred::InSmall(values) => values.contains(&v),
             IntPred::InSet(values) => values.contains(&v),
+        }
+    }
+
+    /// Whether no value in `min..=max` passes: so that rows whose values are known to lie there,
+    /// as a footer or a page header bounds them, all fail unread. A NULL passes no predicate.
+    pub fn excludes(&self, min: i64, max: i64) -> bool {
+        match self {
+            IntPred::Range { lo, hi } => *hi < min || max < *lo,
+            IntPred::NotEq(x) => min == *x && max == *x,
+            IntPred::AnyValid => false,
+            IntPred::Never => true,
+            IntPred::InSmall(values) => !values.iter().any(|&v| in_range(min, max, v)),
+            IntPred::InSet(values) => !values.iter().any(|&v| in_range(min, max, v)),
         }
     }
 
@@ -247,6 +268,31 @@ fn from_values(values: impl IntoIterator<Item = i64>) -> IntPred {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A predicate excludes a range exactly when none of its values passes, for every kind of
+    /// predicate, over every small range.
+    #[test]
+    fn a_range_is_excluded_when_none_of_its_values_passes() {
+        let preds = [
+            range(2, 4),
+            range(i64::MIN, 0),
+            range(5, i64::MAX),
+            IntPred::NotEq(3),
+            IntPred::AnyValid,
+            IntPred::Never,
+            from_values([-1, 4, 6]),
+            from_values(-6..4),
+        ];
+        assert!(matches!(preds[7], IntPred::InSet(_)));
+        for pred in &preds {
+            for min in -8..8 {
+                for max in min..8 {
+                    let none = !(min..=max).any(|v| pred.test(v));
+                    assert_eq!(pred.excludes(min, max), none, "{pred:?} {min}..={max}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn float_literals_fold_to_integer_bounds() {

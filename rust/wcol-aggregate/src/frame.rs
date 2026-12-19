@@ -7,7 +7,7 @@
 //! aggregates' inputs sent as the scan's columns hold them ([`crate::raw`]).
 //!
 //! ```text
-//! header     "V2PF", version 4, flags (bit 0: ranked, bit 1: raw), 2 zero bytes, the schema's
+//! header     "V2PF", version 5, flags (bit 0: ranked, bit 1: raw), 2 zero bytes, the schema's
 //!            fingerprint u64, LIMIT u32 (u32::MAX for none), OFFSET u32, passed rows u64,
 //!            rows u32, key bytes u32, held bytes u32 (Raw: input bytes), 4 zero bytes
 //! rows       States only: rows × row_words u64, as `agg` lays them out; a held state's slot
@@ -44,7 +44,9 @@ use crate::stream::{write_header, FrameKind, HEADER_BYTES, MAX_PAYLOAD};
 use crate::table::Batch;
 
 const MAGIC: &[u8; 4] = b"V2PF";
-const VERSION: u8 = 4;
+/// 5 since a pair's COUNT(DISTINCT) state stopped being read: a combiner of COUNT(DISTINCT)s
+/// alone sends counts of 0, which a reducer of version 4 would count as no values.
+const VERSION: u8 = 5;
 const RANKED: u8 = 1;
 const RAW: u8 = 2;
 /// Header bytes: a multiple of 8, so rows start 8-aligned in a payload.

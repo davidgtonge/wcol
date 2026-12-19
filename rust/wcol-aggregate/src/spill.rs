@@ -1241,7 +1241,7 @@ fn output_done(r: &mut Reducer) {
 /// another group, none, having put the folded group in the sink's buffer, or sent the buffer
 /// when it does not fit ([`put`]). With no group folded, the pair at `next` starts one, empty.
 /// A pair's contribution merges into it ([`fold::contribute`]); when every aggregate is a
-/// COUNT(DISTINCT), that is adding up its counts' contributions, read from the table's columns.
+/// COUNT(DISTINCT), that is counting the run's present values, reading no state.
 ///
 /// A pair folds by its key as stored: its group part is its group's key as the output holds it
 /// ([`Schema::pair_group`]), so a packed pair is never unpacked.
@@ -1252,7 +1252,7 @@ fn fold_run(r: &mut Reducer, m: &mut Pass, next: usize) -> Result<usize, Error> 
         "a pass over the table holds groups, not pairs",
     ))?;
     let folding = m.sink.folded;
-    if folding != Some(group) || r.ws.folded.key[..group] != pair[..group] {
+    if folding != Some(group) || !same_group(&r.ws.folded.key[..group], &pair[..group]) {
         if let Some(folded) = folding {
             if r.fold == Fold::Continues {
                 return Err(Error::Internal("pairs split by their hash hold two groups"));
@@ -1270,19 +1270,18 @@ fn fold_run(r: &mut Reducer, m: &mut Pass, next: usize) -> Result<usize, Error> 
         g.sketches.clear();
         m.sink.folded = Some(group);
     }
-    let (ws, aggs, counts_only) = (&mut r.ws, schema.aggs(), fold::counts_only(schema));
-    let mut folded = 0;
+    let (ws, aggs, counts_only) = (&mut r.ws, schema.aggs(), schema.counts_only());
+    // Each pair is matched to the run's first, whose group part is the folded group's.
+    let first = &pair[..group];
+    let (mut folded, mut values) = (0, 0);
     for &id in &ws.order[next..table.len()] {
         let (id, pair) = (id as usize, table.key(id as usize));
         let present = match schema.pair_group(pair) {
-            Some((g, present)) if g == group && pair[..g] == ws.folded.key[..g] => present,
+            Some((g, present)) if g == group && same_group(&pair[..g], first) => present,
             _ => break,
         };
         if counts_only {
-            // Word `a` is aggregate `a`'s count, read where it lies rather than as a row.
-            for (a, count) in ws.folded.row.iter_mut().enumerate() {
-                *count += fold::counted(present, table.count(a, id));
-            }
+            values += u64::from(present);
         } else {
             table.row(id, &mut ws.record);
             fold::contribute(schema, present, &mut ws.record);
@@ -1290,7 +1289,19 @@ fn fold_run(r: &mut Reducer, m: &mut Pass, next: usize) -> Result<usize, Error> 
         }
         folded += 1;
     }
+    // Each word, a COUNT(DISTINCT), counts the run's present values.
+    if counts_only {
+        ws.folded.row.iter_mut().for_each(|count| *count += values);
+    }
     Ok(folded)
+}
+
+/// Whether `a` and `b`, the group parts of pairs, are one group's. Empty parts, those of
+/// ungrouped pairs, are not compared: the folded group's key then has no bytes and its pointer
+/// dangles, and glibc's AVX-512 memcmp loads from its pointers even for no bytes, which faults,
+/// suppressed but slowly; and a run's pairs skip a call each.
+fn same_group(a: &[u8], b: &[u8]) -> bool {
+    a.is_empty() && b.is_empty() || a == b
 }
 
 /// Start `g` afresh on `row`, whose sketches are in `sketches`, its key's hash `hash`; the

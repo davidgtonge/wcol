@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 
 use compact_parquet_thrift::parquet::page_header;
 use oracle::{planned, Column, Values};
-use support::{compress, uleb, v1_header, v2_header, Rng};
+use support::{compress, uleb, v1_header, v1_header_with, v2_header, v2_header_with, Rng};
 use wcol_parquet::codec::{Codec, Decompressor};
 use wcol_parquet::encoding::{Encoding, Physical};
 use wcol_parquet::levels::Hybrid;
@@ -273,6 +273,12 @@ fn decode(
                             cap *= 2;
                         }
                     }
+                    // Its header's statistics, if any, bound the values it holds.
+                    if let (Some((min, max)), Values::Int(v)) = (data.bounds, &values) {
+                        let held = (first..present.len()).filter(|&r| present[r] != 0);
+                        let outside = held.map(|r| v[r]).find(|v| !(min..=max).contains(v));
+                        assert_eq!(outside, None, "{}: {min}..={max}", err(chunk.row_group));
+                    }
                     // The page again, passing over rows at random between reads: each row read
                     // after rows passed over is the row read straight through.
                     let (mut reader, mut row) = (new().unwrap(), first);
@@ -462,4 +468,39 @@ fn rewrite(column: ColumnType, bytes: &[u8], counts: &mut Rewritten) -> Vec<u8> 
         out.extend([header, body].concat());
     }
     out
+}
+
+/// A data page's header bounds its values only for an integer column, and only with a least and
+/// a greatest of the column's width, the least not above the greatest; in V1 and V2 headers.
+#[test]
+fn page_statistics_bound_only_integers_of_the_column_width() {
+    let bounds = |physical, header: Vec<u8>| {
+        let column = ColumnType {
+            physical,
+            optional: true,
+            codec: Codec::Uncompressed,
+        };
+        match page::header(&header, column).unwrap().unwrap().0.kind {
+            Kind::Data(data) => data.bounds,
+            kind => panic!("{kind:?}"),
+        }
+    };
+    let v1 = |min: &[u8], max: &[u8]| v1_header_with(8, 8, 2, 0, Some((min, max)));
+    let v2 =
+        |min: &[u8], max: &[u8]| v2_header_with(8, 8, [2, 0, 2, 0, 1, 0], true, Some((min, max)));
+    let (lo32, hi32) = ((-5i32).to_le_bytes(), 9i32.to_le_bytes());
+    let (lo64, hi64) = ((-5i64).to_le_bytes(), 9i64.to_le_bytes());
+    for header in [v1, v2] {
+        assert_eq!(bounds(Physical::Int32, header(&lo32, &hi32)), Some((-5, 9)));
+        assert_eq!(bounds(Physical::Int64, header(&lo64, &hi64)), Some((-5, 9)));
+        // Not of the column's width, ordered the other way, or not an integer column.
+        assert_eq!(bounds(Physical::Int32, header(&lo64, &hi64)), None);
+        assert_eq!(bounds(Physical::Int64, header(&lo32, &hi32)), None);
+        assert_eq!(bounds(Physical::Int32, header(&hi32, &lo32)), None);
+        assert_eq!(bounds(Physical::Double, header(&lo64, &hi64)), None);
+    }
+    // An unsigned order's least and greatest of different signs, as read here, say nothing.
+    let (small, large) = (1i64.to_le_bytes(), (-1i64).to_le_bytes());
+    assert_eq!(bounds(Physical::Int64, v1(&small, &large)), None);
+    assert_eq!(bounds(Physical::Int64, v1_header(8, 8, 2, 0)), None);
 }

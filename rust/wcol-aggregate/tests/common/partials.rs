@@ -244,7 +244,7 @@ pub fn finalize_groups(snap: &PartialSnapshot) -> Result<Vec<PartialGroup>, Stri
             for (i, (agg, stat)) in snap.aggs.iter().zip(&group.stats).enumerate() {
                 if agg.kind != COUNT_DISTINCT {
                     merge_stat(&mut stats[i], stat)?;
-                } else if *last != PartialKeyPart::Null && stat.count > 0 {
+                } else if *last != PartialKeyPart::Null {
                     counts[i] += 1;
                 }
             }
@@ -481,7 +481,7 @@ pub fn snapshot_of(schema: &Schema, payload: &[u8]) -> Result<PartialSnapshot, S
     })
 }
 
-fn key_part(part: &PartialKeyPart) -> Result<Part<'_>, String> {
+pub fn key_part(part: &PartialKeyPart) -> Result<Part<'_>, String> {
     Ok(match part {
         PartialKeyPart::Null => Part::Null,
         PartialKeyPart::Int(v) => Part::Int(i64::try_from(*v).map_err(|_| "a key past i64")?),

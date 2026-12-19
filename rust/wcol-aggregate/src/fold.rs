@@ -1,8 +1,10 @@
 //! COUNT(DISTINCT): folding (group, value) pairs into their groups.
 //!
-//! Each pair contributes to its group: 1 to each COUNT(DISTINCT) when its value is present and
-//! it counted a row, else 0, and its other aggregates as they are. Merging the contributions of
-//! a group's pairs with [`crate::agg::merge_row`] gives the group.
+//! Each pair contributes to its group: 1 to each COUNT(DISTINCT) when its value is present,
+//! else 0, and its other aggregates as they are. Merging the contributions of a group's pairs
+//! with [`crate::agg::merge_row`] gives the group. A pair's COUNT(DISTINCT) state is never
+//! read: its key says all it counts, so a combiner whose every aggregate is a COUNT(DISTINCT)
+//! updates no state ([`crate::Combiner::update`]).
 //!
 //! A pair must be complete before it contributes: the same pair in two spill runs is one value,
 //! but its two records would contribute twice. So only a final pass folds.
@@ -16,30 +18,16 @@ pub(crate) fn contribute(schema: &Schema, present: bool, row: &mut [u64]) {
     for (spec, (_, span)) in schema.specs().iter().zip(spans) {
         if spec.kind == COUNT_DISTINCT {
             // A count's state is its one word.
-            row[span.start] = counted(present, row[span.start]);
+            row[span.start] = u64::from(present);
         }
     }
-}
-
-/// A pair's contribution to a COUNT(DISTINCT) of its group, its value `present` or not and its
-/// count `count`.
-pub(crate) fn counted(present: bool, count: u64) -> u64 {
-    u64::from(present && count > 0)
-}
-
-/// Whether every aggregate of `schema` is a COUNT(DISTINCT): its row is a count a word, and a
-/// group's row the sum of its pairs' contributions ([`counted`]), with nothing else to merge.
-pub(crate) fn counts_only(schema: &Schema) -> bool {
-    schema
-        .specs()
-        .iter()
-        .all(|spec| spec.kind == COUNT_DISTINCT)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::agg::{merge_row, Agg};
+    use crate::pack::CANONICAL;
     use crate::schema::AggSpec;
 
     /// GROUP BY an int: COUNT(DISTINCT) of an int, COUNT(*) and SUM.
@@ -53,13 +41,17 @@ mod tests {
         Schema::new(2, 0, 0, specs).unwrap()
     }
 
-    /// The key of the pair (`group`, `value`), with `None` for NULL.
+    /// The key of the pair (`group`, `value`), with `None` for NULL, as `schema()`'s tables
+    /// store it.
     fn pair(group: i64, value: Option<i64>) -> Vec<u8> {
         let mut key = 0u32.to_be_bytes().to_vec();
         key.extend(group.to_be_bytes());
         key.extend(u32::from(value.is_none()).to_be_bytes());
         key.extend(value.unwrap_or(0).to_be_bytes());
-        key
+        let packing = schema().packing().clone();
+        let mut stored = vec![0; packing.stored_len(&CANONICAL, &key)];
+        packing.store(&CANONICAL, &key, &mut stored);
+        stored
     }
 
     /// A pair's row: `values` non-NULL values over `rows` rows, summing to `sum`.
@@ -68,12 +60,12 @@ mod tests {
     }
 
     #[test]
-    fn a_group_counts_its_present_values_that_counted_a_row_and_merges_the_rest() {
+    fn a_group_counts_its_present_values_and_merges_the_rest() {
         let s = schema();
         let pairs = [
             (pair(5, Some(1)), row(2, 2, 10)),
             (pair(5, Some(2)), row(1, 3, 20)),
-            // Counted no row of the value: a stat merged from partials that saw none.
+            // Its count is not read: its value is present, so it counts.
             (pair(5, Some(3)), row(0, 1, 30)),
             (pair(5, None), row(0, 4, 40)),
         ];
@@ -96,8 +88,8 @@ mod tests {
         }
         assert_eq!(
             group,
-            Some(row(2, 10, 100)),
-            "two values, every row and the whole sum"
+            Some(row(3, 10, 100)),
+            "three values, every row and the whole sum"
         );
     }
 

@@ -420,12 +420,21 @@ the filters keep:
   their bits, for the next batch, as before.
 - **A column passes over rows the selection dropped.** It reads only the runs of rows the
   selection keeps (`Selection::run`): from a kept row to the last before `GAP_WORDS` (8) whole
-  words of 32 dropped rows, through shorter gaps. Skipping a row costs about what reading it
-  does, as the column still writes a NULL for it, so a shorter gap is cheaper read: a gap of
-  one word made dictionary-id columns slower on the hits subsets. The rows between runs are
-  added to its output unread (`Output::pass`), NULL, and counted for its pages to skip
-  (`ChunkReader::skip`). (Until round two it read from the first kept row to the last.) A
-  batch's mode is still chosen by its first read row, not by rows passed over.
+  words of 32 dropped rows, through shorter gaps. A shorter gap is cheaper read: a gap of one
+  word made dictionary-id columns slower on the hits subsets, when skipping a row still wrote
+  a NULL in every form (see below). The rows between runs are added to its output unread
+  (`Output::pass`), NULL, and counted for its pages to skip (`Unread::Skip`). (Until round
+  two it read from the first kept row to the last.) A batch's mode is still chosen by its
+  first read row, not by rows passed over.
+- **A row passed over is NULL, and nothing else** (2026-12-19). `Output::pass` writes its
+  `present` byte, and a packed byte array's offsets, each at `used`, as the view, the next
+  row read and `keep_from` take them; its ids, numbers, lengths and lent starts keep what they
+  held. No reader takes a dropped row's value: filters, computed columns, the combiner,
+  top-k and row sinks read only kept rows, or mask what they read of the others. Zeroing
+  every form cost an INT64 column with ids 13 bytes a row passed over; it now costs 1. Debug
+  builds scribble over what `pass` leaves (`Output::scribble`), so a reader relying on it
+  fails the tests. A column only filtered, switching from ids to values, no longer resolves
+  the ids read so far: its kernel writes none, and nothing reads its values.
 - **A scan may be given the only rows to keep** (`Fusion::rows`), by row group, as a late
   read's read-back is: each batch begins with every other row dropped
   (`Selection::keep_only`), so every column, filtered or not, reads only those rows' runs, and
@@ -437,6 +446,20 @@ the filters keep:
   RLE booleans by their runs, deltas by their lengths, DELTA_BYTE_ARRAY values still built in
   `previous`). A page wholly within the rows passed over is taken unread when its header is
   parsed: never decompressed.
+- **A page whose every row fails is taken unread too.** A dictionary-encoded page whose
+  filter kernel is the dictionary's acceptance, when that accepts no entry (worked out once,
+  as the dictionary loads), fails every row, NULLs included: its rows past those passed over
+  are counted to drop (`Unread::Drop`), and as the column reaches them it clears their bits
+  and passes over them. A column's outputs are ahead of its pages (rows to skip) or behind
+  them (rows to drop), never both. Damage inside such a page, ids past the dictionary or a bad
+  checksum, goes unreported, as in a page wholly within rows passed over. Full hits' UserID
+  has a dictionary in 178 of its 226 row groups, so Q19 (`UserID = 435090932899640449`)
+  leaves unread the ids pages of those that lack the value. So too an INT32 or INT64 page
+  whose header's statistics (`min_value`, `max_value`; `page::Data::bounds`) lie where one of
+  the column's predicates passes no value (`IntPred::excludes`, which the footer's row-group
+  pruning uses too). All 369 of full hits' UserID pages carry them: 59 of its 92 PLAIN
+  pages and 48 of its 277 pages of ids lie away from Q19's value. The smaller filtered
+  columns have one page a row group, whose bounds the footer's already gave.
 - **No column loads a page before the batch rule reaches it.** A column the filters leave no
   row to read never decompresses its dictionary or a page; its bytes are still read, as the
   read schedule reads ahead.

@@ -122,6 +122,81 @@ fn a_regex_finds_a_match_in_short_and_long_values() {
     assert!(!parses("google(") && !parses("a{2,1}") && !parses("*"));
 }
 
+/// A pattern ending in `.*$` matches as the same pattern ending in `.*?$` does, through which
+/// the backtracker steps: on to the value's end, its groups as they were, and past a line
+/// break, where `.` stops, as the whole pattern does. Only `.*$` outside any group, with `.` any
+/// codepoint but a line break and `$` the value's end, is left to run on to the end.
+#[test]
+fn a_trailing_dot_star_end_matches_as_stepping_through_it_does() {
+    let long = format!("http://a.com/{}", "é".repeat(2000));
+    let values = [
+        "",
+        "abc",
+        "xbcy",
+        "http://www.a.com/b/c",
+        "http://a.com/x\ny",
+        "a\nb",
+        "ab\n",
+        "bc\nbx",
+        "\nab",
+        "é/bé",
+        &long,
+    ];
+    for (pattern, replacement) in [
+        (HOST, r"\1"),
+        ("b(c)?.*$", r"[\0\1]"),
+        (".*$", "X"),
+        ("(a|b).*$", r"<\1>"),
+        ("(?i)^(?:A.*)$", "X"),
+    ] {
+        let mut trimmed = Replace::new(pattern, replacement).unwrap();
+        assert!(trimmed.regex.to_end, "{pattern}");
+        let stepping = pattern.replace(".*$", ".*?$").replace(".*)$", ".*?)$");
+        let mut stepped = Replace::new(&stepping, replacement).unwrap();
+        assert!(!stepped.regex.to_end, "{stepping}");
+        let (mut found, mut stepped_found) =
+            (Regex::new(pattern).unwrap(), Regex::new(&stepping).unwrap());
+        for value in values {
+            let (mut a, mut b) = (Vec::new(), Vec::new());
+            trimmed.replace_into(value, &mut a);
+            stepped.replace_into(value, &mut b);
+            assert_eq!(a, b, "{pattern} on {value:?}");
+            let matched = found.is_match(value.as_bytes());
+            assert_eq!(
+                matched,
+                stepped_found.is_match(value.as_bytes()),
+                "{pattern} on {value:?}"
+            );
+        }
+    }
+    for pattern in [
+        "(.*$)", "(?m)a.*$", "(?s)a.*$", "a.*", "a.+$", "a.*?$", "(?U)a.*$", "a|b.*$",
+    ] {
+        assert!(
+            !Replace::new(pattern, "").unwrap().regex.to_end,
+            "{pattern}"
+        );
+    }
+}
+
+/// `.` takes a line break only under `s`, and `$` ends a line only under `m`, as DuckDB 1.5.3
+/// answers: with the trailing `.*$` trimmed or not.
+#[test]
+fn a_line_break_ends_dot_but_for_s_and_dollar_under_m() {
+    let broken = "xa\nb";
+    assert_eq!(replaced_text("a.*$", "X", broken), broken);
+    assert_eq!(replaced_text("(?s)a.*$", "X", broken), "xX");
+    assert_eq!(replaced_text("(?m)a.*$", "X", broken), "xX\nb");
+    let found =
+        |pattern: &str, value: &str| Regex::new(pattern).unwrap().is_match(value.as_bytes());
+    assert!(!found("^x.*$", broken));
+    assert!(found("(?s)^x.*$", broken));
+    assert!(found("(?m)^x.*$", broken));
+    assert!(!found("^(?:x.*)$", broken));
+    assert!(found("(?s)^(?:x.*)$", broken));
+    assert!(found("x.*$", "b\nxa"));
+}
+
 /// What [`REGEX_BYTES`] counts on: at most `PATTERN_BYTES / 16` states, a visited set within
 /// [`VISITED_BYTES`] that takes values up to `8 * VISITED_BYTES / states` bytes, and a PikeVM
 /// cache within 512 bytes a state, for patterns heavy in groups and branches.
@@ -130,10 +205,12 @@ fn a_pattern_holds_within_its_bound() {
     assert!(Replace::new(".{100}", "").is_err());
     for pattern in [HOST, "((a)|(b)|(c)|(d)|(e)|(f)|(g)|(h))*z", "(?:a?){40}z"] {
         let mut replace = Replace::new(pattern, "").unwrap();
-        let states = replace.regex.backtracker.get_nfa().states().len();
+        let states = replace.regex.pikevm.get_nfa().states().len();
         assert!(states <= PATTERN_BYTES / 16, "{pattern}");
+        let backtracked = replace.regex.backtracker.get_nfa().states().len();
+        assert!(backtracked <= states, "{pattern}");
         let longest = replace.regex.backtracker.max_haystack_len();
-        assert_eq!(longest, 8 * VISITED_BYTES / states - 1, "{pattern}");
+        assert_eq!(longest, 8 * VISITED_BYTES / backtracked - 1, "{pattern}");
         for len in [longest, 4 * longest] {
             assert_eq!(replace.find(&"a".repeat(len)), None);
             // With no match the stack is empty: the visited set alone.

@@ -9,8 +9,11 @@
 //! Counting costs: with every thread updating the same three counters, an allocation and free
 //! takes about 1.1 µs on each of ten threads at once, against 22 to 39 ns uncounted
 //! (`docs/native-host.md` stage 4). So a benchmark counts one run, then calls [`stop_counting`]
-//! and times the others: from then on each allocation goes to the system allocator, after one
-//! read of a flag no thread writes again.
+//! and times the others: from then on each allocation goes to mimalloc, after one read of a
+//! flag no thread writes again.
+//!
+//! mimalloc is the native binaries' allocator: `native_run` and `native_procs` declare it, and
+//! the counting allocator wraps it, so the bench and the speed gate measure what they run.
 
 #[cfg(not(feature = "alloc-track-native"))]
 mod tracking {
@@ -52,6 +55,8 @@ mod tracking {
     use std::alloc::{GlobalAlloc, Layout};
     use std::cell::Cell;
     use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+
+    use mimalloc::MiMalloc;
 
     /// Counting from the process's start, until [`stop_counting`]: never again after, since
     /// the frees of what it did not count would make live bytes wrong.
@@ -139,7 +144,7 @@ mod tracking {
 
     unsafe impl GlobalAlloc for Track {
         unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-            let ptr = std::alloc::System.alloc(layout);
+            let ptr = MiMalloc.alloc(layout);
             if !ptr.is_null() && counting() {
                 add(layout.size());
             }
@@ -147,14 +152,14 @@ mod tracking {
         }
 
         unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-            std::alloc::System.dealloc(ptr, layout);
+            MiMalloc.dealloc(ptr, layout);
             if counting() {
                 sub(layout.size());
             }
         }
 
         unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-            let ptr = std::alloc::System.alloc_zeroed(layout);
+            let ptr = MiMalloc.alloc_zeroed(layout);
             if !ptr.is_null() && counting() {
                 add(layout.size());
             }
@@ -164,7 +169,7 @@ mod tracking {
         // Forwarded so a growing buffer can grow in place, as on Wasm: the default copies,
         // which slows what a benchmark times and counts old and new together at the peak.
         unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-            let grown = std::alloc::System.realloc(ptr, layout, new_size);
+            let grown = MiMalloc.realloc(ptr, layout, new_size);
             if !grown.is_null() && counting() {
                 sub(layout.size());
                 add(new_size);

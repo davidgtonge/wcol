@@ -461,6 +461,8 @@ fn scans_keep_only_the_smallest_groups_under_a_limit_by_key() {
         "SELECT a, COUNT(*) FROM flat GROUP BY a ORDER BY a DESC LIMIT 3",
         "SELECT a, COUNT(*) FROM flat GROUP BY a HAVING COUNT(*) > 2 LIMIT 3",
         "SELECT a, COUNT(*) FROM flat GROUP BY a HAVING COUNT(*) > 2 OR SUM(a) = 1 LIMIT 3",
+        "SELECT b, COUNT(*) FROM flat GROUP BY b ORDER BY b LIMIT 3",
+        "SELECT a + 1 AS x, COUNT(*) FROM flat GROUP BY a + 1 ORDER BY x LIMIT 3",
         "SELECT a, COUNT(*) FROM flat GROUP BY a HAVING SUM(a) > 2 ORDER BY a LIMIT 3",
         "SELECT a, COUNT(DISTINCT b) FROM flat GROUP BY a LIMIT 3",
         "SELECT a, COUNT(*) AS c FROM flat GROUP BY a ORDER BY c LIMIT 3",

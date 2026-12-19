@@ -240,7 +240,7 @@ fn source() -> ScanSource {
 }
 
 fn output(shape: &Shape) -> ScanOutput {
-    scan_output(shape, &source(), &row_id(), 4096)
+    scan_output(shape, &source(), &row_id(), &[], 4096)
 }
 
 fn row_id() -> [Computed; 1] {

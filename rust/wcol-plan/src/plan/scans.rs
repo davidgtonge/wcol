@@ -12,9 +12,11 @@ use wcol_exec::tasks::scan::program::{
 use crate::plan::logical::Limit;
 use crate::plan::physical_plan::{smallest_groups, ChunkMeta, HashKeys, Merge, Scan, Shape};
 use wcol_aggregate::combine::Route;
+use wcol_data::catalog::CatalogColumn;
 use wcol_exec::program::compute::Computed;
 use wcol_exec::program::types::{AggExpr, ClaimUnit, NodeId, SortKey, SortTarget};
 use wcol_exec::tasks::scan::program::ingest::IngestGroup;
+use wcol_parquet::physical_type::{INT32, INT64};
 
 /// What one node's scan reads, before the job sizes it.
 #[derive(Clone, Debug, PartialEq)]
@@ -307,12 +309,14 @@ fn route(keys: HashKeys) -> Route {
     }
 }
 
-/// What a scan of a plan of `shape` makes of the rows it keeps. `source` is what it reads; its
-/// combiners, if it aggregates, hold `table_bytes` between them.
+/// What a scan of a plan of `shape` makes of the rows it keeps. `source` is what it reads, of
+/// `catalog`'s columns, and it computes `computed`; its combiners, if it aggregates, hold
+/// `table_bytes` between them.
 pub fn scan_output(
     shape: &Shape,
     source: &ScanSource,
     computed: &[Computed],
+    catalog: &[CatalogColumn],
     table_bytes: u64,
 ) -> ScanOutput {
     let rows = |project: &Option<Vec<u32>>, top_k, send| {
@@ -351,7 +355,8 @@ pub fn scan_output(
         Shape::Gather(merge) => {
             let aggregate = &merge.aggregate;
             let parts = vec![(aggregate.group_by.clone(), aggregate.aggregates.clone())];
-            combines(parts, 1, Route::Key, table_bytes, smallest(merge))
+            let smallest = smallest(merge, catalog, computed);
+            combines(parts, 1, Route::Key, table_bytes, smallest)
         }
         // Several computations need several output ports.
         Shape::Hash {
@@ -361,7 +366,7 @@ pub fn scan_output(
         } => {
             let group_by = &merge.aggregate.group_by;
             let parts = scan_computations(group_by, &merge.aggregate.aggregates);
-            let smallest = smallest(merge).filter(|_| parts.len() == 1);
+            let smallest = smallest(merge, catalog, computed).filter(|_| parts.len() == 1);
             combines(parts, *partitions, route(*keys), table_bytes, smallest)
         }
     }
@@ -372,13 +377,21 @@ pub fn scan_output(
 /// ([`smallest_groups`]), when the first sort key is the first
 /// group key, ascending with NULLs last, and no HAVING drops a group first. Groups tied on it
 /// are all kept, so later sort keys may order them any way.
-fn smallest(merge: &Merge) -> Option<u64> {
+///
+/// The key must be an integer column the scan reads, whose bound the scanner applies as it
+/// decodes and checks against row groups' statistics. A key it computes gains no such skip,
+/// and finding its bound row by row cost Q42 more than grouping its few minutes saved.
+fn smallest(merge: &Merge, catalog: &[CatalogColumn], computed: &[Computed]) -> Option<u64> {
     let n = smallest_groups(merge.limit?)?;
     let first = merge.sort.first()?;
     let (key, aggregate) = (*merge.aggregate.group_by.first()?, &merge.aggregate);
     let ascending = !first.descending && !first.nulls_first;
     let having = aggregate.having.is_some() || aggregate.keep.is_some();
-    (ascending && first.target == SortTarget::Column(key) && !having).then_some(n)
+    let read = !computed.iter().any(|column| column.id == key);
+    let int = catalog
+        .get(key as usize)
+        .is_some_and(|column| matches!(column.physical, INT32 | INT64));
+    (ascending && first.target == SortTarget::Column(key) && !having && read && int).then_some(n)
 }
 
 /// The first `skip + fetch` rows by `sort` that a row query keeps, when it keeps a sorted prefix

@@ -178,6 +178,19 @@ describe("an attempt's writes to its job", () => {
     assert.equal(job().errorClass, "retryable");
   });
 
+  it("drop the job's alarm when they end it, completed or failed, so its object can hibernate", async () => {
+    const failing = coordinator(record());
+    await recordFailure(failing.ctx, "job", 1, new WcolError("bad_input", "unknown column"));
+    assert.equal(failing.io.alarmsDropped, 1);
+    const publishing = coordinator(record());
+    await publishParquet(publishing.ctx, publishing.job(), output, [part], 1);
+    assert.equal(publishing.io.alarmsDropped, 1);
+    // A retry left running keeps it.
+    const retrying = coordinator(record());
+    await recordFailure(retrying.ctx, "job", 1, new Error("connection reset"));
+    assert.equal(retrying.io.alarmsDropped, 0);
+  });
+
   it("keep a long failure's message small, as the record must stay", async () => {
     const { ctx, job } = coordinator(record());
     await recordFailure(ctx, "job", 1, new WcolError("bad_input", "x".repeat(100_000)));

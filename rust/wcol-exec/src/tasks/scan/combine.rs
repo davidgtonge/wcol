@@ -145,6 +145,102 @@ pub(super) struct CombineOutput {
     /// Exclusive nanoseconds of the combine's key, lookup, update, flush and resume steps.
     /// Lookup includes insertion, and, forwarding, routing.
     timings: Timings,
+    /// When only the smallest groups are wanted ([`Combine::smallest`]), the least first key
+    /// parts kept so far.
+    least: Option<Least>,
+}
+
+/// The `n` least distinct values of a combine's first key part among the rows it kept, in
+/// order, when only its `n` smallest groups by key are wanted ([`Combine::smallest`]).
+///
+/// A group among the `n` smallest has fewer than `n` groups below it, so fewer than `n`
+/// distinct first key parts below its own. Every scan's `n`-th least value is therefore at
+/// least that group's first key part, from its first `n` values to its end, and a row whose
+/// first key part is greater, or NULL (last, ascending), is of no group that can be output:
+/// dropping it leaves every such group's rows, and its aggregates, whole.
+#[derive(Debug)]
+pub(super) struct Least {
+    n: usize,
+    values: Vec<i64>,
+}
+
+impl Least {
+    fn new(n: u64) -> Self {
+        let n = usize::try_from(n).unwrap_or(usize::MAX).max(1);
+        Self {
+            n,
+            values: Vec::with_capacity(n.min(1 << 16)),
+        }
+    }
+
+    /// The `n`-th least value: no later row past it is wanted. `None` until `n` are known.
+    pub(super) fn bound(&self) -> Option<i64> {
+        (self.values.len() == self.n).then(|| self.values[self.n - 1])
+    }
+
+    fn offer(&mut self, value: i64) {
+        if self.bound().is_some_and(|bound| value >= bound) {
+            return;
+        }
+        if let Err(at) = self.values.binary_search(&value) {
+            self.values.truncate(self.n - 1);
+            self.values.insert(at, value);
+        }
+    }
+
+    /// Offer the first key part of each of `rows` rows of `column` that `kept` keeps, then
+    /// clear the kept bits of the rows past the bound: whether any row is still kept.
+    fn keep(&mut self, column: &WcolColumn<'_>, kept: &mut [u32], rows: usize) -> bool {
+        for row in kept_rows(kept, rows) {
+            if let Some(value) = int_at(column, row) {
+                self.offer(value);
+            }
+        }
+        let Some(bound) = self.bound() else {
+            return true;
+        };
+        let mut any = false;
+        for (w, mask) in words(0..rows) {
+            let mut bits = kept[w] & mask;
+            while bits != 0 {
+                let bit = bits.trailing_zeros();
+                bits &= bits - 1;
+                if int_at(column, w * 32 + bit as usize).is_none_or(|value| value > bound) {
+                    kept[w] &= !(1 << bit);
+                }
+            }
+            any |= kept[w] & mask != 0;
+        }
+        any
+    }
+}
+
+/// The rows of `0..rows` that `kept` keeps.
+fn kept_rows(kept: &[u32], rows: usize) -> impl Iterator<Item = usize> + '_ {
+    words(0..rows).flat_map(move |(w, mask)| {
+        let mut bits = kept[w] & mask;
+        std::iter::from_fn(move || {
+            let bit = (bits != 0).then(|| bits.trailing_zeros() as usize)?;
+            bits &= bits - 1;
+            Some(w * 32 + bit)
+        })
+    })
+}
+
+/// Row `row`'s integer, `None` when it is NULL or the column holds no integers.
+fn int_at(column: &WcolColumn<'_>, row: usize) -> Option<i64> {
+    match column {
+        WcolColumn::I64 { values, nulls, .. } => (nulls[row] != 0).then(|| values.get(row)),
+        WcolColumn::DictId {
+            ids,
+            nulls,
+            dictionary,
+            ..
+        } => (nulls[row] != 0)
+            .then(|| dictionary.as_entries().int(ids[row] as usize))
+            .flatten(),
+        _ => None,
+    }
 }
 
 /// A segment of the lent batch's rows, keyed: each distinct key once, and each row's key.
@@ -276,7 +372,13 @@ impl CombineOutput {
             partitions: combine.partitions,
             port_base: 0,
             timings: Timings::default(),
+            least: combine.smallest.map(Least::new),
         })
+    }
+
+    /// The bound its smallest groups put on the first key part, if they do.
+    pub(super) fn least(&self) -> Option<&Least> {
+        self.least.as_ref()
     }
 
     pub(super) fn ports(&self) -> u32 {
@@ -337,6 +439,14 @@ impl CombineOutput {
             return Ok(());
         }
         self.keyed.keep_words(words, batch.row_count);
+        if let Some(least) = &mut self.least {
+            place(&mut self.places, &self.inputs, batch)?;
+            let column = &batch.columns[self.places.keys[0]];
+            let kept = &mut self.keyed.kept[..batch.row_count.div_ceil(32)];
+            if !least.keep(column, kept, batch.row_count) {
+                return Ok(());
+            }
+        }
         self.go(batch, 0, false)
     }
 

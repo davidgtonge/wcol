@@ -65,6 +65,7 @@ fn combine(group_by: Vec<u32>, aggregates: Vec<AggExpr>, table_bytes: u64) -> Co
         partitions: 2,
         route: Route::Key,
         table_bytes,
+        smallest: None,
     }
 }
 
@@ -1919,4 +1920,38 @@ fn pair_routing_spreads_a_skewed_distinct_column_that_group_routing_concentrates
         pair_load.iter().filter(|&&n| n > 0).count() >= 4,
         "pair routing uses several reducers: {pair_load:?}"
     );
+}
+
+/// Only the smallest groups by key: a scan's `n`-th least first key part bounds the rows it
+/// keeps from then on; a greater value, or a NULL, is dropped once `n` are known, and a value
+/// equal to the bound is kept.
+#[test]
+fn least_keeps_the_rows_of_the_least_first_key_parts() {
+    let mut least = super::Least::new(2);
+    let values = [5i64, 3, 9, 3, 1, 7];
+    let column = WcolColumn::I64 {
+        column: 0,
+        values: IntValues::I64(&values),
+        nulls: &[1; 6],
+    };
+    // A selection of every row, as the scan gives it: bits past the batch's rows are set.
+    let mut kept = [u32::MAX];
+    assert!(least.keep(&column, &mut kept, 6));
+    assert_eq!(least.bound(), Some(3));
+    assert_eq!(kept[0] & 0b11_1111, 0b1_1010);
+
+    let values = [4i64, 0, 2, 3];
+    let column = WcolColumn::I64 {
+        column: 0,
+        values: IntValues::I64(&values),
+        nulls: &[1, 0, 1, 1],
+    };
+    let mut kept = [0b1111];
+    assert!(least.keep(&column, &mut kept, 4));
+    assert_eq!(least.bound(), Some(2));
+    assert_eq!(kept[0], 0b0100);
+    // A batch none of whose kept rows is at most the bound keeps none.
+    let mut kept = [0b1001];
+    assert!(!least.keep(&column, &mut kept, 4));
+    assert_eq!(kept[0], 0);
 }

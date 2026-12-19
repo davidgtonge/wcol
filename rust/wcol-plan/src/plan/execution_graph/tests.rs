@@ -422,6 +422,52 @@ fn a_v2_aggregate_jobs_scans_combine_in_the_planned_combiner_budget() {
     }
 }
 
+/// A LIMIT that wants only the smallest groups by an integer first key, with no ORDER BY or
+/// by the group keys: each scan keeps the rows of its `skip + fetch` least first key parts
+/// and queues its units by that key's footer bounds. A string first key, a descending order,
+/// HAVING or a COUNT(DISTINCT) keep every row.
+#[test]
+fn scans_keep_only_the_smallest_groups_under_a_limit_by_key() {
+    let smallest = |sql: &str| -> Vec<Option<u64>> {
+        let (exec, _) = built(sql, 2, None);
+        scans(&exec)
+            .iter()
+            .flat_map(|scan| match &scan.output {
+                ScanOutput::Combine(combines) => combines.iter().map(|c| c.smallest).collect(),
+                ScanOutput::Rows(_) => vec![],
+            })
+            .collect()
+    };
+    let every = |sql: &str| smallest(sql).iter().all(Option::is_none);
+    for (sql, n) in [
+        ("SELECT a, COUNT(*) FROM flat GROUP BY a LIMIT 3", 3),
+        (
+            "SELECT a, b, COUNT(*) FROM flat GROUP BY a, b LIMIT 3 OFFSET 2",
+            5,
+        ),
+        (
+            "SELECT a, SUM(a) FROM flat GROUP BY a ORDER BY a LIMIT 4",
+            4,
+        ),
+    ] {
+        let kept = smallest(sql);
+        assert!(
+            !kept.is_empty() && kept.iter().all(|&k| k == Some(n)),
+            "{sql}: {kept:?}"
+        );
+    }
+    for sql in [
+        "SELECT b, COUNT(*) FROM flat GROUP BY b LIMIT 3",
+        "SELECT a, COUNT(*) FROM flat GROUP BY a ORDER BY a DESC LIMIT 3",
+        "SELECT a, COUNT(*) FROM flat GROUP BY a HAVING COUNT(*) > 2 LIMIT 3",
+        "SELECT a, COUNT(DISTINCT b) FROM flat GROUP BY a LIMIT 3",
+        "SELECT a, COUNT(*) AS c FROM flat GROUP BY a ORDER BY c LIMIT 3",
+        "SELECT a, COUNT(*) FROM flat GROUP BY a",
+    ] {
+        assert!(every(sql), "{sql}");
+    }
+}
+
 #[test]
 fn a_v2_mixed_distinct_scan_feeds_two_reducer_families() {
     use wcol_exec::program::types::AggKind;
@@ -730,8 +776,12 @@ fn reducers_of_whole_groups_cut_them_to_any_under_an_unordered_limit() {
     let any = |skip, fetch| vec![(Cut::Any, skip, Some(fetch)); 2];
     let none = |skip, fetch| vec![(Cut::None, skip, fetch); 2];
     for (sql, expect) in [
-        // No order: any `skip + fetch` groups, HAVING dropping groups first on the reducer.
-        ("SELECT a, COUNT(*) FROM flat GROUP BY a LIMIT 3", any(0, 3)),
+        // No order: any `skip + fetch` groups, HAVING dropping groups first on the reducer;
+        // under an integer first key, the smallest groups by key, which the scans find.
+        (
+            "SELECT a, COUNT(*) FROM flat GROUP BY a LIMIT 3",
+            none(0, Some(3)),
+        ),
         (
             "SELECT b, SUM(a) FROM flat GROUP BY b LIMIT 3 OFFSET 2",
             any(2, 3),

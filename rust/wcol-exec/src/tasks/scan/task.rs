@@ -145,6 +145,9 @@ struct Combines {
     items: Vec<CombineOutput>,
     /// Computation currently consuming the lent batch.
     active: usize,
+    /// The planned column the smallest groups' bound filters in the scanner: their first key
+    /// part's ([`bound_slot`]), when one computation wants only its smallest groups.
+    bounded: Option<u32>,
 }
 
 /// Where the task is: the source sends batches, then the output ends, then its last bytes go.
@@ -196,10 +199,18 @@ impl ScanTask {
                     rows, catalog, slot_bytes, strings, bounded,
                 )?))
             }
-            ScanOutput::Combine(combines) => Output::Combine(Box::new(
-                Combines::open(combines, catalog, slot_bytes, batch_rows)
-                    .map_err(ScanTaskError::Combine)?,
-            )),
+            ScanOutput::Combine(combines) => {
+                let mut open = Combines::open(combines, catalog, slot_bytes, batch_rows)
+                    .map_err(ScanTaskError::Combine)?;
+                open.bounded = match combines.as_slice() {
+                    [one] if one.smallest.is_some() => one
+                        .group_by
+                        .first()
+                        .and_then(|&key| bound_slot(key, catalog, source.planned_columns())),
+                    _ => None,
+                };
+                Output::Combine(Box::new(open))
+            }
         };
         let after = computed_after_filter(program)?;
         let computing = if after.is_empty() {
@@ -856,7 +867,7 @@ impl Output {
     fn bound(&self) -> Option<Predicate> {
         match self {
             Output::Rows(rows) => rows.bound(),
-            Output::Combine(_) => None,
+            Output::Combine(combines) => combines.bound(),
         }
     }
 }
@@ -881,7 +892,22 @@ impl Combines {
             base += combine.partitions;
             items.push(item);
         }
-        Ok(Self { items, active: 0 })
+        Ok(Self {
+            items,
+            active: 0,
+            bounded: None,
+        })
+    }
+
+    /// The smallest groups' bound on their first key part, for the scanner to drop the rows
+    /// past it ([`super::combine::Least`]).
+    fn bound(&self) -> Option<Predicate> {
+        let value = self.items.first()?.least()?.bound()?;
+        Some(Predicate::Compare {
+            column: self.bounded?,
+            op: CmpOp::LtEq,
+            value: Literal::Int(value),
+        })
     }
 
     /// Whether the current batch is still lent: `items[active]` stopped in it, and it and the
@@ -1143,6 +1169,12 @@ fn bound_column(rows: &Rows, catalog: &[CatalogColumn], planned: &[u32]) -> Opti
     let SortTarget::Column(column) = rows.top_k.as_ref()?.keys.first()?.target else {
         return None;
     };
+    bound_slot(column, catalog, planned)
+}
+
+/// Column `column`'s planned slot, when the scanner fuses an integer comparison on it, for a
+/// bound to drop rows there.
+fn bound_slot(column: u32, catalog: &[CatalogColumn], planned: &[u32]) -> Option<u32> {
     let slot = planned.iter().position(|&id| id == column)?;
     let meta = wcol_predicate::ColumnMeta::of(catalog.get(column as usize)?);
     let probe = Predicate::Compare {

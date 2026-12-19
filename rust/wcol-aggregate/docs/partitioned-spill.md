@@ -334,15 +334,26 @@ aggregated two to five times faster partitioned first, then each partition in a 
   section), so both the window and the rebuild's table stay near the cache.
 - **Memory.** Nothing in the accounting changes: the table holds less, and the blocks the rest,
   within the same grants and `bytes_for`. A window spills every row rather than every group,
-  which pays only while the blocks stay in memory: the first block `place` sends to the host
-  turns the window off for good, and the table then grows to the config's size as before.
+  which pays only while the blocks stay in memory: the table stays at its window only while the
+  blocks kept in memory hold its next spill, by `place`'s rule, counted at twice the bytes the
+  table holds (`spill::window_fits`; a window's records take about two thirds). Once they do
+  not, the table grows to the config's size as before. So no window's spill goes to the host.
+  The spills after it may: a reducer that has spilled spills its last table too, so a host that
+  keeps no spill (a test's in-process host) can be asked to keep one where, without the window,
+  the groups would have fit the table.
+- **Known cost.** Blocks filled by windows' rows leave less room for the spills after them: at
+  256 MiB with 4 reducers on the 2M sample, Q33 and Q34 wrote 20–33% more to the host than
+  main, and on full hits at 4 GiB Q33 and Q18 15–17% more. Elsewhere the counters show no
+  more. Q16's reducers insert each group twice, in a window and in the rebuild (+10.6%
+  instructions at 2M with 4 reducers).
 - **Not for held states.** A reducer whose groups hold sketches or text values never stays at
   a window: every filling's spill would copy them again.
 - Tests: `bypass::tests` (the decision at two, four and eight windows of groups);
   `rows_that_hardly_repeat_stay_at_the_window_and_rebuild_alike` (numeric and string keys,
   fragmented, and pairs: every group checked against the oracle, nothing on the host); and
-  `rows_that_repeat_sketches_and_blocks_on_the_host_grow_past_the_window`. Each fails with its
-  piece removed.
+  `rows_that_repeat_sketches_and_blocks_on_the_host_grow_past_the_window` (repeating rows,
+  blocks with no room or room for a few windows, and sketches). Each fails with its piece
+  removed.
 
 ## Left for later steps
 

@@ -19,6 +19,7 @@ import { instantiateCoordinatorWasm, instantiateNodeWasm } from "../src/runtime/
 import type { ExecutionPlan } from "../src/runtime/coordinator/execution-graph.ts";
 import { claimingReadAt, localWork } from "../src/runtime/coordinator/unit-claims.ts";
 import type { ScanDestination, RunnableTask } from "../src/runtime/coordinator/run-graph.ts";
+import { createMemoryR2SpillBucket } from "./helpers/memory-r2-spill-bucket.ts";
 import { fileRangeReader } from "./helpers/streams.ts";
 
 type HostWaitNotice = {
@@ -149,11 +150,13 @@ describe("reducer progresses with unattached scan ports", { concurrency: 1 }, ()
           const pipe = createBoundedBytePipe(1024 * 1024);
           finalizerLatch.attachInput(reducerIndex, pipe.readable);
           const writer = pipe.writable.getWriter();
+          // A reducer whose rows hardly repeat spills by choice, at its window: somewhere to.
           const host: WcolHost = {
             writePort: async (_port, chunk) => {
               await writer.write(chunk);
             },
             yield: () => new Promise((resolve) => setTimeout(resolve, 0)),
+            spillR2Bucket: createMemoryR2SpillBucket(),
           };
           const running = runStreamPool({
             wasm: node,
@@ -351,6 +354,7 @@ describe("reducer progresses with unattached scan ports", { concurrency: 1 }, ()
           host: {
             writePort: async (_port, chunk) => writer.write(chunk),
             yield: () => new Promise((resolve) => setTimeout(resolve, 0)),
+            spillR2Bucket: createMemoryR2SpillBucket(),
           },
         });
         engines.push(running);

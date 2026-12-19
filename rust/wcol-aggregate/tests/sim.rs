@@ -4170,8 +4170,8 @@ fn rows_that_hardly_repeat_stay_at_the_window_and_rebuild_alike() {
 }
 
 /// The table grows past its window when its rows repeat there, when its groups hold sketches,
-/// or once a block of its window's spill reaches the host: then it spills at the config's size,
-/// as without a window.
+/// or when the blocks kept in memory have no room for its spill: then it spills at the config's
+/// size, as without a window, and no spill of its window reaches the host.
 #[test]
 fn rows_that_repeat_sketches_and_blocks_on_the_host_grow_past_the_window() {
     let mut rng = Rng(67);
@@ -4203,13 +4203,22 @@ fn rows_that_repeat_sketches_and_blocks_on_the_host_grow_past_the_window() {
     let (bytes, expect) = streams(&mut rng, 60, 20, 33);
     let (repeating, case) = checked(at(4 << 20), &bytes, &expect, "repeating");
     assert!(repeating.at_window == 0 && repeating.spills == 0, "{case}");
-    // No block stays in memory: the first window's spill reaches the host, and the table then
-    // grows to the config's size.
+    // No block stays in memory: the table never stays at its window, and spills to the host at
+    // the config's size.
     let (bytes, expect) = streams(&mut rng, 3, 400, 1 << 30);
     let (host, case) = checked(at(0), &bytes, &expect, "on the host");
     assert!(
-        host.at_window == 1 && host.at_size > 0 && host.writes > 0,
+        host.at_window == 0 && host.at_size > 0 && host.writes > 0,
         "{case}"
+    );
+    // Blocks with room for a few windows' spills: the table stays while they hold the next,
+    // then grows.
+    let (few, case) = checked(at(96 << 10), &bytes, &expect, "a few windows");
+    let (many, _) = checked(at(4 << 20), &bytes, &expect, "many windows");
+    assert!(
+        few.at_window > 0 && few.at_window < many.at_window && few.at_size > 0,
+        "{case}, {} with room for every window",
+        many.at_window
     );
     // Sketches: many groups' sketches, which every window's spill would copy, never stay.
     let shape = Approx::A3;

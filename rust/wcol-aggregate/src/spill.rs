@@ -61,7 +61,7 @@
 //! a block) fails the job before any of its groups is used.
 
 use crate::agg::{self, merge_row, Agg, AggError};
-use crate::bypass::{self, Window};
+use crate::bypass;
 use crate::bytes::copy_short;
 use crate::columns::Widen;
 use crate::fold;
@@ -259,6 +259,19 @@ fn place(r: &Reducer) -> Place {
         true => Place::Memory,
         false => Place::Ask(b.granted.max(io).min(most - b.granted)),
     }
+}
+
+/// Whether the blocks kept in memory hold the spill of a receiving table at its window, by
+/// [`place`]'s rule: its records at twice the bytes the table holds, a bound with room to
+/// spare (they take about two thirds), and a spill block more. A table at its window spills
+/// every row rather than every group, which pays only while no block goes to the host; and a
+/// host may keep no spill (a test's in-process host), where a reducer whose groups fit its
+/// table must not spill to it.
+pub(crate) fn window_fits(r: &Reducer) -> bool {
+    let b = &r.blocks;
+    let spill = r.held.saturating_mul(2).saturating_add(r.config.io_bytes);
+    let most = block_budget(r, r.held.saturating_sub(r.dims.most_held));
+    !b.refused && blocks_bytes(b).saturating_add(spill) <= most
 }
 
 /// The bytes the kept blocks and their list hold.
@@ -581,11 +594,6 @@ pub(crate) fn spill(
         return Ok(());
     }
     let goes = place(r);
-    // A table at its window spills every row rather than every group: worth it only while the
-    // blocks stay in memory.
-    if let (Place::Host, Window::Partition) = (goes, r.window) {
-        r.window = Window::Off;
-    }
     if let Place::Ask(extra) = goes {
         let growth = Growth::Blocks;
         issue(

@@ -80,11 +80,11 @@ pub(crate) const WINDOW: u64 = 8;
 pub(crate) enum Window {
     /// Not reached: the first growth past it decides ([`at_window`]).
     Open,
-    /// The table stays at the window, and spills each filling into the partitions.
+    /// The table stays at the window, and spills each filling into the partitions, while the
+    /// blocks kept in memory hold its spill.
     Partition,
-    /// The table grows past it as its groups need: its rows repeat, its groups hold states in an
-    /// arena, which every filling's spill would copy again, or its blocks reach the host, where
-    /// spilling every row rather than every group costs writes.
+    /// The table grows past it as its groups need: its rows repeat, or its groups hold states in
+    /// an arena, which every filling's spill would copy again.
     Off,
 }
 

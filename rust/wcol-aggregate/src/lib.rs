@@ -1290,13 +1290,14 @@ fn ask_to_grow(r: &mut Reducer, part: Part) -> Result<(), Error> {
 
 /// Whether the receiving table stays at its window rather than grow to hold `need` bytes, past
 /// [`Config::window_bytes`]: the first such growth decides, by what its filling saved
-/// ([`bypass::at_window`]).
+/// ([`bypass::at_window`]), and each stays only while the blocks kept in memory hold its spill
+/// ([`spill::window_fits`]).
 fn stays_at_window(r: &mut Reducer, need: usize) -> bool {
     let past = need > r.config.window_bytes && matches!(r.phase, Phase::Receiving);
     if past && r.window == bypass::Window::Open {
         r.window = bypass::at_window(r.intake);
     }
-    past && r.window == bypass::Window::Partition
+    past && r.window == bypass::Window::Partition && spill::window_fits(r)
 }
 
 /// The most bytes the table and `ws.order` may hold while a growth holds `temporary` bytes of

@@ -61,7 +61,7 @@
 //! a block) fails the job before any of its groups is used.
 
 use crate::agg::{self, merge_row, Agg, AggError};
-use crate::bypass;
+use crate::bypass::{self, Window};
 use crate::bytes::copy_short;
 use crate::columns::Widen;
 use crate::fold;
@@ -95,6 +95,8 @@ pub struct SpillStats {
     /// `spilled.runs` are the groups resident once the streams end, or once a partition that
     /// split is read.
     pub at_size: Triggers,
+    /// Spills started because the receiving table stays at its window ([`crate::Config::window_bytes`]).
+    pub at_window: u64,
     /// Bytes of spilled blocks kept in memory rather than written to the host, within
     /// `spilled.bytes`.
     pub in_memory: u64,
@@ -153,6 +155,7 @@ impl SpillStats {
         self.read.absorb(other.read);
         self.refused.absorb(other.refused);
         self.at_size.absorb(other.at_size);
+        self.at_window += other.at_window;
         self.in_memory += other.in_memory;
         self.rebuilt += other.rebuilt;
         self.split += other.split;
@@ -578,6 +581,11 @@ pub(crate) fn spill(
         return Ok(());
     }
     let goes = place(r);
+    // A table at its window spills every row rather than every group: worth it only while the
+    // blocks stay in memory.
+    if let (Place::Host, Window::Partition) = (goes, r.window) {
+        r.window = Window::Off;
+    }
     if let Place::Ask(extra) = goes {
         let growth = Growth::Blocks;
         issue(

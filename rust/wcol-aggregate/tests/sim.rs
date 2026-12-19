@@ -571,6 +571,8 @@ struct Stats {
     /// written to them.
     spills: u64,
     at_size: u64,
+    /// Runs spilled because the receiving table stayed at its window.
+    at_window: u64,
     spilled_groups: u64,
     /// What the reducer's table allocated, and its groups used, as it reported at the end.
     table: Bytes,
@@ -986,6 +988,7 @@ fn host_run(
                     (stats.rebuilt, stats.split) = (spill.rebuilt, spill.split);
                     stats.segments = spill.read.runs;
                     (stats.spills, stats.at_size) = (spill.spilled.runs, spill.at_size.total());
+                    stats.at_window = spill.at_window;
                     stats.spilled_groups = spill.spilled.records;
                     stats.table = r.stats().table.total();
                     stats.widenings = r.stats().widenings;
@@ -1128,6 +1131,8 @@ fn config(schema: Schema, inputs: usize, groups: usize, io: usize) -> Config {
         sketch_bytes: arena(max_sketches, 2 * max_sketches),
         io_bytes: least.saturating_add(io),
         block_memory: 0,
+        // No window: a test of one sets it.
+        window_bytes: usize::MAX,
         limit: Limit::default(),
         schema,
     }
@@ -4098,6 +4103,133 @@ fn a_rebuild_opens_its_table_again_at_its_opening_size() {
         4 * grown.table.allocated <= opened_full.table.allocated,
         "{case}"
     );
+}
+
+/// A window of some 16 KiB of table and order: about 150 groups of [`grouped_schema`].
+const WINDOW: usize = 16 << 10;
+
+/// Rows that hardly repeat leave the receiving table at its window: each filling spills into the
+/// partitions, in memory, and the rebuild gives the groups the oracle has, as a table that grows
+/// does, whatever the keys, fragmentation and pairs. Without a window the table grows into what
+/// it and the blocks share, and spills less.
+#[test]
+fn rows_that_hardly_repeat_stay_at_the_window_and_rebuild_alike() {
+    let mut rng = Rng(61);
+    let unique = |rng: &mut Rng, keys: Keys| {
+        let streams: Vec<_> = (0..2).map(|_| input(rng, keys, 3, 400, 1 << 30)).collect();
+        let payloads: Vec<PartialSnapshot> = streams.iter().flat_map(|(_, p)| p.clone()).collect();
+        let (expect, _) = oracle(&grouped_aggs(), &payloads);
+        let bytes: Vec<Vec<u8>> = streams.into_iter().map(|(b, _)| b).collect();
+        (keys.schema(), bytes, expect)
+    };
+    for keys in [Keys::Numeric, Keys::Strings] {
+        let (schema, bytes, expect) = unique(&mut rng, keys);
+        for (seed, chunk) in [(1, 5_000), (2, 700)] {
+            let at = |window_bytes| Config {
+                window_bytes,
+                block_memory: 4 << 20,
+                ..config(schema.clone(), 2, 1_024, 1 << 10)
+            };
+            let (out, windowed) = run(at(WINDOW), bytes.clone(), seed, chunk, NEVER).unwrap();
+            let case = format!("{keys:?}, chunk {chunk}: {windowed:?}");
+            assert_same(&read_output(&schema, &out).0, &expect, &case);
+            assert!(windowed.at_window > 2, "{case}");
+            assert!(windowed.writes == 0 && windowed.in_memory > 0, "{case}");
+            let (out, grown) = run(at(usize::MAX), bytes.clone(), seed, chunk, NEVER).unwrap();
+            let case = format!("{keys:?}, chunk {chunk}, no window: {grown:?}");
+            assert_same(&read_output(&schema, &out).0, &expect, &case);
+            assert!(
+                grown.at_window == 0 && grown.spills < windowed.spills,
+                "{case}"
+            );
+        }
+    }
+    // Pairs of a COUNT(DISTINCT), mostly of their own group and value, split by group.
+    let pairs = Pairs::Numeric;
+    let schema = pairs.schema_of(DISTINCT_KINDS.len());
+    let snaps = |rng: &mut Rng| {
+        let snaps =
+            (0..3).map(|_| distinct_snapshot(rng, pairs, DISTINCT_KINDS.len(), 400, 2_000, 1_000));
+        stream_of(&schema, snaps.collect())
+    };
+    let streams: Vec<_> = (0..2).map(|_| snaps(&mut rng)).collect();
+    let payloads: Vec<PartialSnapshot> = streams.iter().flat_map(|(_, p)| p.clone()).collect();
+    let (expect, expect_passed, _) = distinct_oracle(&payloads);
+    let bytes: Vec<Vec<u8>> = streams.into_iter().map(|(b, _)| b).collect();
+    let c = Config {
+        window_bytes: WINDOW,
+        block_memory: 4 << 20,
+        ..config(schema.clone(), 2, 1_024, 1 << 10)
+    };
+    let (out, stats) = run(c, bytes, 3, 2_000, NEVER).unwrap();
+    let (got, passed, _) = read_output(&schema, &out);
+    let case = format!("pairs: {stats:?}");
+    assert_same(&got, &expect, &case);
+    assert_eq!(passed, expect_passed, "{case}");
+    assert!(stats.at_window > 2 && stats.writes == 0, "{case}");
+}
+
+/// The table grows past its window when its rows repeat there, when its groups hold sketches,
+/// or once a block of its window's spill reaches the host: then it spills at the config's size,
+/// as without a window.
+#[test]
+fn rows_that_repeat_sketches_and_blocks_on_the_host_grow_past_the_window() {
+    let mut rng = Rng(67);
+    let schema = grouped_schema();
+    let at = |block_memory| Config {
+        window_bytes: WINDOW,
+        block_memory,
+        ..config(schema.clone(), 2, 1_024, 1 << 10)
+    };
+    let checked = |c: Config, bytes: &[Vec<u8>], expect: &Summary, what: &str| {
+        let (out, stats) = run(c, bytes.to_vec(), 1, 5_000, NEVER).unwrap();
+        let case = format!("{what}: {stats:?}");
+        assert_same(&read_output(&schema, &out).0, expect, &case);
+        (stats, case)
+    };
+    let streams = |rng: &mut Rng, frames, rows, distinct| {
+        let streams: Vec<_> = (0..2)
+            .map(|_| input(rng, Keys::Numeric, frames, rows, distinct))
+            .collect();
+        let payloads: Vec<PartialSnapshot> = streams.iter().flat_map(|(_, p)| p.clone()).collect();
+        let (expect, _) = oracle(&grouped_aggs(), &payloads);
+        (
+            streams.into_iter().map(|(b, _)| b).collect::<Vec<_>>(),
+            expect,
+        )
+    };
+    // Some 200 keys (33 integers, each with one of six floats), about two windows, in frames of
+    // 20 rows, each a partial of distinct keys: a window's filling saves about a quarter.
+    let (bytes, expect) = streams(&mut rng, 60, 20, 33);
+    let (repeating, case) = checked(at(4 << 20), &bytes, &expect, "repeating");
+    assert!(repeating.at_window == 0 && repeating.spills == 0, "{case}");
+    // No block stays in memory: the first window's spill reaches the host, and the table then
+    // grows to the config's size.
+    let (bytes, expect) = streams(&mut rng, 3, 400, 1 << 30);
+    let (host, case) = checked(at(0), &bytes, &expect, "on the host");
+    assert!(
+        host.at_window == 1 && host.at_size > 0 && host.writes > 0,
+        "{case}"
+    );
+    // Sketches: many groups' sketches, which every window's spill would copy, never stay.
+    let shape = Approx::A3;
+    let snaps = |rng: &mut Rng| {
+        let snaps = (0..3).map(|_| sketch_snapshot(rng, shape, 400, 100_000));
+        stream_of(&shape.schema(), snaps.collect())
+    };
+    let streams: Vec<_> = (0..2).map(|_| snaps(&mut rng)).collect();
+    let payloads: Vec<PartialSnapshot> = streams.iter().flat_map(|(_, p)| p.clone()).collect();
+    let (expect, _, _) = approx_oracle(shape, &payloads);
+    let bytes: Vec<Vec<u8>> = streams.into_iter().map(|(b, _)| b).collect();
+    let c = Config {
+        window_bytes: WINDOW,
+        block_memory: 4 << 20,
+        ..config(shape.schema(), 2, 1_024, 1 << 10)
+    };
+    let (out, stats) = run(c, bytes, 1, 5_000, NEVER).unwrap();
+    let case = format!("sketches: {stats:?}");
+    assert_same(&approx_output(shape, &out).0, &expect, &case);
+    assert_eq!(stats.at_window, 0, "{case}");
 }
 
 /// An ungrouped distinct count's pairs split by their own hash from the first spill: its one

@@ -312,6 +312,38 @@ index, and each partition's output cleared all of its tags.
   rebuilds partitions of about 150 in a table a quarter its size, spilling and outputting as
   one opened at full size). It fails without the reopen.
 
+## A receiving table stays at a window when its rows hardly repeat
+
+A table that grows to hold all of a high-cardinality reducer's groups leaves the cache: with the
+previous sections, Q32's reducers at 12 GiB insert every row into a table growing to some 781K
+groups, Q16's to 188K, each probe a likely miss. The radix lab measured the same groups
+aggregated two to five times faster partitioned first, then each partition in a table of
+4K–16K rows. The spill already partitions; what it lacked was a reason to start early.
+
+- **The window.** `Config::window_bytes` is the receiving table's (and `ws.order`'s) size past
+  which it grows only if its rows repeat: 1 MiB (`WINDOW_BYTES` in the exec's reduce config),
+  about a core's L2 on CI's runners. Bytes, not groups, so long keys stay in it too.
+- **The decision.** The first growth past the window decides, by the bypass's measurement of
+  the filling so far (`bypass::at_window`). A filling that saved under one byte in eight
+  (`WINDOW`) stays at the window: with uniform keys that is an input of more than about four
+  windows of groups. Otherwise the table grows as before, and never decides again. A table that
+  never reaches its window never decides: low-cardinality reducers are unchanged.
+- **At the window.** Each full window spills into the 16 partitions (`at_window` counts these
+  spills), and the bypass then appends or finds by key at the window's size, as after any spill.
+  The rebuild combines a partition at a time in a table opened at its opening size (previous
+  section), so both the window and the rebuild's table stay near the cache.
+- **Memory.** Nothing in the accounting changes: the table holds less, and the blocks the rest,
+  within the same grants and `bytes_for`. A window spills every row rather than every group,
+  which pays only while the blocks stay in memory: the first block `place` sends to the host
+  turns the window off for good, and the table then grows to the config's size as before.
+- **Not for held states.** A reducer whose groups hold sketches or text values never stays at
+  a window: every filling's spill would copy them again.
+- Tests: `bypass::tests` (the decision at two, four and eight windows of groups);
+  `rows_that_hardly_repeat_stay_at_the_window_and_rebuild_alike` (numeric and string keys,
+  fragmented, and pairs: every group checked against the oracle, nothing on the host); and
+  `rows_that_repeat_sketches_and_blocks_on_the_host_grow_past_the_window`. Each fails with its
+  piece removed.
+
 ## Left for later steps
 
 - Each rebuilt partition flushes its own last output frame, about one part-full frame more a

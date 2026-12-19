@@ -120,6 +120,12 @@ pub struct Config {
     /// receiving table may take half of what they and the config's table add up to, when that
     /// is more than the config's table ([`receiving_room`]).
     pub block_memory: usize,
+    /// Bytes of the receiving table and `ws.order`, about what a cache holds, past which the
+    /// table grows only if its rows repeat ([`bypass::Window`]): the first growth past them
+    /// decides, by what the filling saved. A table whose rows hardly repeat stays at this size
+    /// and spills each filling, while the host keeps its blocks in memory; the rebuild then
+    /// combines a partition at a time, in a table of about the partition's size.
+    pub window_bytes: usize,
     /// The query's LIMIT, from the reducer's spec.
     pub limit: Limit,
 }
@@ -615,6 +621,8 @@ pub struct Reducer {
     /// How the receiving table's filling takes rows: by key, or appended once fillings combine
     /// almost nothing ([`bypass`]).
     intake: bypass::Intake,
+    /// Whether the receiving table grows past [`Config::window_bytes`].
+    window: bypass::Window,
     next_run: u64,
     /// Partitions spilled and not yet output, the next to rebuild last: allocated at its most at
     /// the first spill ([`spill::most_partitions`]).
@@ -1060,6 +1068,10 @@ impl Reducer {
             held: floor_held(&config)?,
             blocks: spill::Blocks::default(),
             intake: bypass::Intake::FIRST,
+            window: match config.schema.sketches() {
+                0 => bypass::Window::Open,
+                _ => bypass::Window::Off,
+            },
             next_run: 0,
             partitions: Vec::new(),
             target: None,
@@ -1268,8 +1280,23 @@ fn ask_to_grow(r: &mut Reducer, part: Part) -> Result<(), Error> {
         return spill::no_room(r, part, resume(r));
     }
     let need = size(to)?;
+    if stays_at_window(r, need) {
+        r.stats.spill.at_window += 1;
+        return spill::no_room(r, part, resume(r));
+    }
     ask_for_table(r, Growth::Table { part, to }, need, temporary);
     Ok(())
+}
+
+/// Whether the receiving table stays at its window rather than grow to hold `need` bytes, past
+/// [`Config::window_bytes`]: the first such growth decides, by what its filling saved
+/// ([`bypass::at_window`]).
+fn stays_at_window(r: &mut Reducer, need: usize) -> bool {
+    let past = need > r.config.window_bytes && matches!(r.phase, Phase::Receiving);
+    if past && r.window == bypass::Window::Open {
+        r.window = bypass::at_window(r.intake);
+    }
+    past && r.window == bypass::Window::Partition
 }
 
 /// The most bytes the table and `ws.order` may hold while a growth holds `temporary` bytes of
@@ -2443,6 +2470,7 @@ mod tests {
                             sketch_bytes: 2 * sketch * arena,
                             io_bytes: Config::min_io_bytes(&schema),
                             block_memory: 0,
+                            window_bytes: usize::MAX,
                             limit: Limit::default(),
                         };
                         let full = Config {
@@ -2526,6 +2554,7 @@ mod tests {
             io_bytes: Config::min_io_bytes(&schema),
             // Room past the config's size, so the arena would double before the first spill.
             block_memory: 8 * key_bytes,
+            window_bytes: usize::MAX,
             limit: Limit::default(),
         };
         let mut r = Reducer::new(config).unwrap();
@@ -2559,6 +2588,7 @@ mod tests {
             sketch_bytes: 0,
             io_bytes: Config::min_io_bytes(&schema),
             block_memory: 1 << 20,
+            window_bytes: usize::MAX,
             limit: Limit::default(),
         };
         let mut r = Reducer::new(config).unwrap();

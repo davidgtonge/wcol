@@ -17,6 +17,13 @@
 //! An appending table holds a key in as many groups as it came, so it must spill rather than
 //! output: only a reducer that has spilled appends, and such a reducer spills every table it
 //! receives into. A combiner's frames are partials, which may repeat a key.
+//!
+//! The same measurement decides how large a reducer's receiving table grows ([`Window`]). The
+//! first growth past its window ([`crate::Config::window_bytes`], about a cache's worth) looks
+//! at what the filling saved so far. Under one byte in [`WINDOW`], its rows hardly repeat at a
+//! size the cache holds: the table stays at the window, and each filling spills into the
+//! partitions, which the rebuild combines a partition at a time, each in a table about its
+//! size. Otherwise the table grows as its groups need, so that its rows find their groups.
 
 use crate::table::Find;
 
@@ -62,6 +69,34 @@ pub(crate) fn next(filled: Intake, saves_under: u64) -> Intake {
     }
 }
 
+/// A receiving table whose filling saved under one byte in this many by the time it reached its
+/// window stays there ([`Window::Partition`]). Were keys uniform, a filling from empty that saves
+/// this little meets an input of more than about four windows of groups: the table would grow
+/// out of the cache.
+pub(crate) const WINDOW: u64 = 8;
+
+/// Whether a reducer's receiving table grows past its window ([`crate::Config::window_bytes`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Window {
+    /// Not reached: the first growth past it decides ([`at_window`]).
+    Open,
+    /// The table stays at the window, and spills each filling into the partitions.
+    Partition,
+    /// The table grows past it as its groups need: its rows repeat, its groups hold states in an
+    /// arena, which every filling's spill would copy again, or its blocks reach the host, where
+    /// spilling every row rather than every group costs writes.
+    Off,
+}
+
+/// Whether a table that took rows as `filling` until it reached its window stays there: when the
+/// filling saved under one byte in [`WINDOW`].
+pub(crate) fn at_window(filling: Intake) -> Window {
+    match filling {
+        Intake::ByKey { brought, saved } if saved.saturating_mul(WINDOW) >= brought => Window::Off,
+        Intake::ByKey { .. } | Intake::Append { .. } => Window::Partition,
+    }
+}
+
 /// A row's bytes besides its key's: its hash and its partial's `row_words`.
 pub(crate) fn fixed(row_words: usize) -> u64 {
     8 * (1 + row_words as u64)
@@ -104,6 +139,23 @@ mod tests {
         // Another threshold: a tenth.
         assert_eq!(next(by_key(10_000, 999), 10).find(), Find::Append);
         assert_eq!(next(by_key(10_000, 1_000), 10), Intake::FIRST);
+    }
+
+    /// A filling of uniform keys over `groups` that reaches `window` groups has brought about
+    /// `-groups * ln(1 - window / groups)` rows: about 1.15 windows of rows when the input has
+    /// four windows of groups, 1.39 when it has two.
+    #[test]
+    fn a_filling_saving_under_one_eighth_at_the_window_stays_there() {
+        let by_key = |brought, saved| Intake::ByKey { brought, saved };
+        // Two windows of groups: 1 - 1 / 1.39 saved, 28%.
+        assert_eq!(at_window(by_key(1_386, 386)), Window::Off);
+        // Four windows: 13%, just over an eighth.
+        assert_eq!(at_window(by_key(1_150, 150)), Window::Off);
+        assert_eq!(at_window(by_key(800, 100)), Window::Off);
+        assert_eq!(at_window(by_key(801, 100)), Window::Partition);
+        // Eight windows: 6%.
+        assert_eq!(at_window(by_key(1_067, 67)), Window::Partition);
+        assert_eq!(at_window(Intake::FIRST), Window::Off);
     }
 
     #[test]

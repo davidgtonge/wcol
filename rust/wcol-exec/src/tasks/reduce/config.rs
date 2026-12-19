@@ -47,6 +47,10 @@ const MIN_TARGET: u64 = 64 * 1024;
 /// than one table taking the whole target and spilling to files. Before its first spill the
 /// table may grow past its part, into half of the target, so groups that fit there never spill.
 const TABLE_PART: u64 = 4;
+/// Bytes of a receiving table past which it grows only if its rows repeat
+/// ([`Config::window_bytes`]): about a core's L2 on CI's runners, less than the M-series Macs
+/// the radix lab ran on, where 4K–16K rows a partition aggregated fastest.
+const WINDOW_BYTES: usize = 1 << 20;
 
 /// A task's spill budget when `budget_share` tasks share its isolate's memory. The runtime can
 /// place several Durable Objects in one isolate; the planned budget assumes the isolate is the
@@ -153,6 +157,7 @@ pub(crate) fn sized_config(
     let config = Config {
         io_bytes: IO_BYTES.max(Config::min_io_bytes(&schema)),
         block_memory,
+        window_bytes: WINDOW_BYTES,
         schema,
         inputs,
         frame_bytes: output.frame_bytes,

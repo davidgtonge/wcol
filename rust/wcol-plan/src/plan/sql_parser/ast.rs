@@ -1,5 +1,7 @@
 //! Syntax tree of the hand-written SQL subset.
 
+use std::borrow::Cow;
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Query<'a> {
     pub select: Vec<SelectItem<'a>>,
@@ -63,7 +65,8 @@ pub enum Expr<'a> {
     Ident(Ident<'a>),
     Int(i64),
     Number(f64),
-    Str(&'a str),
+    /// A string literal's value: the SQL text's, unless a `''` in it is unescaped.
+    Str(Cow<'a, str>),
 
     // Aggregates
     Agg {

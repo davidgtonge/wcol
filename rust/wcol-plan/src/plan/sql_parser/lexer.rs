@@ -171,6 +171,7 @@ impl<'a> Lexer<'a> {
                     TokKind::Gt
                 }
             }
+            b'"' => return self.quoted_ident(start),
             b'\'' => {
                 // String literal; `''` is a quote inside it.
                 let mut closed = false;
@@ -273,6 +274,29 @@ impl<'a> Lexer<'a> {
             start,
             end,
             lex,
+        })
+    }
+
+    /// `"name"`, from just past its opening quote: an identifier, never a keyword, whose name
+    /// is between the quotes. Names borrow the SQL text, so one with a `""` in it is refused.
+    fn quoted_ident(&mut self, start: usize) -> PResult<Tok<'a>> {
+        let error = |msg| ParseError { msg, at: start };
+        let close = self.s[self.i..]
+            .find('"')
+            .ok_or(error("unterminated quoted identifier"))?;
+        let name = &self.s[self.i..self.i + close];
+        self.i += close + 1;
+        if self.peek_byte() == Some(b'"') {
+            return Err(error("quotes inside quoted identifiers are not supported"));
+        }
+        if name.is_empty() {
+            return Err(error("empty quoted identifier"));
+        }
+        Ok(Tok {
+            kind: TokKind::Ident,
+            start,
+            end: self.i,
+            lex: name,
         })
     }
 }

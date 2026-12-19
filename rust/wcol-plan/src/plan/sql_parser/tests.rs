@@ -325,7 +325,7 @@ fn parse_case_when() {
     assert_eq!(branches.len(), 1);
     assert!(matches!(branches[0].0, Expr::And(..)));
     assert_eq!(branches[0].1, Expr::Ident(Ident("Referer")));
-    assert_eq!(otherwise.as_deref(), Some(&Expr::Str("")));
+    assert_eq!(otherwise.as_deref(), Some(&Expr::Str("".into())));
     assert_eq!(q.select[0].alias, Some(Ident("Src")));
 
     let q =
@@ -392,7 +392,7 @@ fn date_literal_is_its_string() {
     let Some(Expr::Compare { right, .. }) = &q.where_ else {
         panic!("expected comparison")
     };
-    assert_eq!(right.as_ref(), &Expr::Str("2013-07-01"));
+    assert_eq!(right.as_ref(), &Expr::Str("2013-07-01".into()));
 }
 
 #[test]
@@ -401,12 +401,55 @@ fn rejects_malformed_string_literals() {
         "SELECT COUNT(*) FROM hits WHERE URL = 'abc",
         "SELECT COUNT(*) FROM hits WHERE URL = 'é",
         "SELECT COUNT(*) FROM hits WHERE URL = '",
-        "SELECT COUNT(*) FROM hits WHERE Title = 'it''s'",
+        "SELECT COUNT(*) FROM hits WHERE Title = 'it''s",
     ] {
         assert!(parse_sql_v0(sql).is_err(), "accepted {sql}");
     }
     let q = parse_sql_v0("SELECT COUNT(*) FROM hits WHERE URL = 'é'").unwrap();
     assert!(q.where_.is_some());
+}
+
+#[test]
+fn a_doubled_quote_in_a_string_is_one_quote() {
+    for (sql, value) in [
+        ("SELECT COUNT(*) FROM t WHERE s = 'it''s'", "it's"),
+        ("SELECT COUNT(*) FROM t WHERE s = ''''", "'"),
+        ("SELECT COUNT(*) FROM t WHERE s = 'a''''b'", "a''b"),
+        ("SELECT COUNT(*) FROM t WHERE s = ''", ""),
+    ] {
+        let q = parse_sql_v0(sql).unwrap();
+        let Some(Expr::Compare { right, .. }) = &q.where_ else {
+            panic!("{sql}: expected comparison")
+        };
+        assert_eq!(right.as_ref(), &Expr::Str(value.into()), "{sql}");
+    }
+}
+
+#[test]
+fn a_quoted_identifier_is_a_name_and_never_a_keyword() {
+    let q = parse_sql_v0(
+        "SELECT \"CounterID\", \"count\", \"Search Phrase\" AS \"from\" FROM \"hits\" \
+         WHERE \"select\" = 1",
+    )
+    .unwrap();
+    let names: Vec<_> = q.select.iter().map(|item| item.expr.clone()).collect();
+    assert_eq!(
+        names,
+        ["CounterID", "count", "Search Phrase"].map(|name| Expr::Ident(Ident(name)))
+    );
+    assert_eq!(q.select[2].alias, Some(Ident("from")));
+    assert_eq!(q.from, Ident("hits"));
+    let Some(Expr::Compare { left, .. }) = &q.where_ else {
+        panic!("expected comparison")
+    };
+    assert_eq!(left.as_ref(), &Expr::Ident(Ident("select")));
+    for sql in [
+        "SELECT \"a FROM t",
+        "SELECT \"\" FROM t",
+        "SELECT \"a\"\"b\" FROM t",
+    ] {
+        assert!(parse_sql_v0(sql).is_err(), "accepted {sql}");
+    }
 }
 
 #[test]

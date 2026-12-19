@@ -1,6 +1,7 @@
 //! Recursive-descent parser from tokens to the syntax tree.
 
 use super::*;
+use std::borrow::Cow;
 use wcol_predicate::CmpOp;
 
 /// SQL arrives over HTTP, and the parser and planner recurse over the tree, so input size,
@@ -167,7 +168,7 @@ impl<'a> Parser<'a> {
                 "model_type" => {
                     let value = self.expect(TokKind::Str)?;
                     saw_model_type = true;
-                    if !unquote(value.lex).eq_ignore_ascii_case("kmeans") {
+                    if !string_value(value.lex).eq_ignore_ascii_case("kmeans") {
                         return Err(ParseError {
                             msg: "only model_type 'kmeans' is supported",
                             at: value.start,
@@ -510,16 +511,7 @@ impl<'a> Parser<'a> {
             TokKind::Str => {
                 let t = self.cur;
                 self.bump()?;
-                // The lexer only returns closed literals, so both quotes are present.
-                let inner = &t.lex[1..t.lex.len() - 1];
-                // Literals borrow the SQL text, so an escaped quote cannot be unescaped in place.
-                if inner.contains("''") {
-                    return Err(ParseError {
-                        msg: "quotes inside string literals are not supported",
-                        at: t.start,
-                    });
-                }
-                Ok(Expr::Str(inner))
+                Ok(Expr::Str(string_value(t.lex)))
             }
 
             // Aggregates as keywords
@@ -646,7 +638,7 @@ impl<'a> Parser<'a> {
     fn parse_extract_args(&mut self) -> PResult<Vec<Expr<'a>>> {
         let unit = self.parse_ident()?;
         self.expect(TokKind::KwFrom)?;
-        Ok(vec![Expr::Str(unit.0), self.parse_expr_bp(0)?])
+        Ok(vec![Expr::Str(unit.0.into()), self.parse_expr_bp(0)?])
     }
 
     pub(super) fn parse_ident(&mut self) -> PResult<Ident<'a>> {
@@ -679,9 +671,13 @@ impl<'a> Parser<'a> {
     }
 }
 
-pub(super) fn unquote(value: &str) -> String {
-    value
-        .get(1..value.len().saturating_sub(1))
-        .unwrap_or("")
-        .replace("''", "'")
+/// The value of string literal `lex`, quotes and all: the text between them, with each `''`
+/// a quote. The lexer returns only closed literals.
+fn string_value(lex: &str) -> Cow<'_, str> {
+    let inner = &lex[1..lex.len() - 1];
+    if inner.contains("''") {
+        Cow::Owned(inner.replace("''", "'"))
+    } else {
+        Cow::Borrowed(inner)
+    }
 }

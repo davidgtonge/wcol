@@ -99,7 +99,7 @@ impl Default for HashAggregateConfig {
             // Up to the stream limit. The estimate picks more than 64 only for groups that do
             // not fit in 64: those spill whatever the count, and 128 reducers spread the spill
             // and its merge (Q32 at 32 x 128: 18-24 s against 37-44 s at 32 x 64).
-            max_reducers: wcol_exec::transport::stream_pool::MAX_STREAM_OUTPUT_PORTS as u32,
+            max_reducers: 64,
             shuffle_buffer_bytes: 1024 * 1024,
             reducers: None,
             group_spill_enabled: true,

@@ -133,11 +133,12 @@ impl Predicate {
         }
     }
 
-    /// Every column it tests, an OR's branch by branch: walked with a stack, not recursion.
+    /// Every column it tests, an OR's branch by branch: walked with a stack, not recursion, which
+    /// only an OR allocates, as a scan opens with each of its predicates' columns.
     pub fn columns(&self) -> impl Iterator<Item = u32> + '_ {
-        let mut stack = vec![self];
+        let (mut next, mut stack) = (Some(self), Vec::new());
         std::iter::from_fn(move || loop {
-            match stack.pop()? {
+            match next.take().or_else(|| stack.pop())? {
                 Self::Or(branches) => stack.extend(branches.iter().flatten().rev()),
                 test => return Some(test.column()),
             }

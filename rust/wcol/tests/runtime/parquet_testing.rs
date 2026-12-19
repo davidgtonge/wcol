@@ -331,18 +331,6 @@ const KNOWN_WRONG: &[(&str, &[&str], Why)] = &[
     ("unsigned_stats.parquet", &["ubig"], Logical),
 ];
 
-/// Queries that panic today, each a bug, by file and column.
-/// Each file's column whose queries panic today: bugs, not wrong answers, each reproduced by an
-/// ignored test that fails until it is fixed. An entry that no longer panics fails this test.
-const PANICS: &[(&str, &str)] = &[
-    // MIN and MAX of text over an empty dictionary: `duckdb_parquet.rs`,
-    // `text_min_max_over_an_empty_dictionary`.
-    (
-        "parquet-testing/date-with-timezone-int64.parquet",
-        "COL_VARIANT",
-    ),
-];
-
 /// Longer than any query takes in a debug build, many times over.
 const TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -434,7 +422,6 @@ fn every_file_matches_duckdb_or_is_refused() {
     let dir = fixtures();
     let mut failures = Vec::new();
     let mut wrong_listed = Vec::new();
-    let mut panicked_listed = Vec::new();
     let (mut agreed, mut refused, mut known) = (0, 0, 0);
     for answer in answers() {
         let column = answer.column.as_deref().unwrap_or("");
@@ -444,13 +431,8 @@ fn every_file_matches_duckdb_or_is_refused() {
             answer.kind.as_deref().unwrap_or(""),
             answer.sql
         );
-        let listed = |list: &[(&str, &str)]| list.contains(&(answer.file.as_str(), column));
         let (ours, peak) = match run(&dir.join(&answer.file), &answer.sql) {
             Ran::Ended(ours, peak) => (ours, peak),
-            Ran::Panicked if listed(PANICS) => {
-                panicked_listed.push((answer.file.clone(), column.to_string()));
-                continue;
-            }
             Ran::Panicked => {
                 failures.push(format!("PANIC\t{at}"));
                 continue;
@@ -482,11 +464,6 @@ fn every_file_matches_duckdb_or_is_refused() {
             if !wrong_listed.contains(&(file.clone(), column.to_string())) {
                 failures.push(format!("STALE\t{file}\t{column}\t{why:?}: no longer wrong"));
             }
-        }
-    }
-    for (file, column) in PANICS {
-        if !panicked_listed.contains(&(file.to_string(), column.to_string())) {
-            failures.push(format!("STALE\t{file}\t{column}\tno longer panics"));
         }
     }
     let tally = format!("{agreed} agree, {refused} refused, {known} known wrong");

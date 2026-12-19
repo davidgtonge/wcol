@@ -536,14 +536,22 @@ fn rle_booleans() {
     assert_rows_or_refused(name, sql, expected, &refusals);
 }
 
-/// A bug, not a DuckDB test: MIN or MAX of a dictionary-encoded text column whose dictionary is
-/// empty, as a writer gives a column chunk that is NULL in every row, panics in the scan
-/// instead of answering NULL. `COL_VARIANT` is one NULL row over an empty dictionary page; the
-/// same query is in `PANICS` in `parquet_testing.rs`.
+/// Not a DuckDB test: a NULL row's dictionary id is never read. A writer gives a column chunk
+/// that is NULL in every row an empty dictionary page, past whose end any id would be.
+/// `COL_VARIANT` is one NULL row of text.
 #[test]
-#[ignore = "bug: TextEntries::get indexes an empty dictionary (wcol-aggregate agg.rs)"]
 fn text_min_max_over_an_empty_dictionary() {
     let name = "parquet-testing/date-with-timezone-int64.parquet";
-    let sql = "SELECT COUNT(*), COUNT(COL_VARIANT), MIN(COL_VARIANT) FROM t";
-    assert_rows(name, sql, &[1024], json!([[1, 0, null]]));
+    let sql = "SELECT COUNT(*), COUNT(COL_VARIANT), MIN(COL_VARIANT), MAX(COL_VARIANT) FROM t";
+    assert_rows(name, sql, &[1024], json!([[1, 0, null, null]]));
+}
+
+/// As [`text_min_max_over_an_empty_dictionary`], for the values `approx_count_distinct`
+/// sketches: `cancelled_at` (INT64) and `location_id` (DOUBLE) are 187 NULL rows each.
+#[test]
+fn approx_count_distinct_over_an_empty_dictionary() {
+    let name = "parquet-testing/bug14120-dict-nulls-only.parquet";
+    let sql = "SELECT COUNT(*), COUNT(cancelled_at), approx_count_distinct(cancelled_at), \
+               approx_count_distinct(location_id) FROM t";
+    assert_rows(name, sql, &[7, 1024], json!([[187, 0, 0, 0]]));
 }

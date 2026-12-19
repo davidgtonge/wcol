@@ -247,6 +247,50 @@ fn every_text_compare_in_and_like_shape() {
     assert_eq!(eval_text(like("a_c"), values), vec![4]);
 }
 
+/// A number is no text column's value: such a comparison does not compile, rather than match
+/// nothing (or, for `<>`, every row), where DuckDB would cast the text to a number.
+#[test]
+fn a_number_against_a_text_column_does_not_compile() {
+    let compare = |op, value| Predicate::Compare {
+        column: 0,
+        op,
+        value,
+    };
+    let ops = [
+        CmpOp::Eq,
+        CmpOp::NotEq,
+        CmpOp::Lt,
+        CmpOp::LtEq,
+        CmpOp::Gt,
+        CmpOp::GtEq,
+    ];
+    for op in ops {
+        for value in [Literal::Int(5), Literal::float(5.5)] {
+            let spec = compare(op, value);
+            assert!(
+                compile(std::slice::from_ref(&spec), &[text_meta()]).is_none(),
+                "{spec:?}"
+            );
+        }
+    }
+    for negated in [false, true] {
+        for values in [
+            vec![Literal::Int(5), Literal::Int(7)],
+            vec![Literal::Text("5".into()), Literal::Int(5)],
+        ] {
+            let spec = Predicate::In {
+                column: 0,
+                values,
+                negated,
+            };
+            assert!(
+                compile(std::slice::from_ref(&spec), &[text_meta()]).is_none(),
+                "{spec:?}"
+            );
+        }
+    }
+}
+
 #[test]
 fn compiled_int_pred_variants_cover_the_enum() {
     assert!(matches!(

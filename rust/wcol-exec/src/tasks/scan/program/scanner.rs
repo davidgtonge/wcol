@@ -100,7 +100,8 @@ pub enum Unscannable {
     /// A read of a column the catalog does not have.
     UnknownColumn(u32),
     Footer(FooterError),
-    /// A column or chunk the scanner cannot scan, such as a zstd chunk; or settings it refuses.
+    /// A column or chunk the scanner cannot scan, such as an LZ4 chunk, or a gzip or ZSTD chunk in
+    /// a build without its decoder; or settings it refuses.
     Scanner(Error),
     /// A scan that needs `bytes`, its limit or more, before it has room for any page or
     /// dictionary.

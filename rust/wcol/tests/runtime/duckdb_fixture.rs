@@ -9,6 +9,9 @@
 //! `tests/fixtures/duckdb_nulls.parquet` is the same shape with real NULLs: `d` is NULL on
 //! every 17th row and `p` on every 23rd, so definition levels are mixed.
 //!
+//! `tests/fixtures/text/duckdb_text.parquet` holds non-ASCII text ([`TEXT`]), in a folder of
+//! its own.
+//!
 //! `tests/fixtures/limits/duckdb_limits.parquet` holds integers at their limits ([`limits`]),
 //! in a folder of its own, as the Parquet crate checks every page of the files beside it.
 
@@ -19,6 +22,23 @@ use jobs::{fixture_path, json_body, native_answer, plan};
 use serde_json::{json, Value};
 use wcol::run_native::{run_native, Order, Source};
 use wcol_plan::plan::job_plan::JobPlan;
+
+/// Written by DuckDB 1.3.2, 12 rows in one row group:
+///
+/// ```sql
+/// COPY (SELECT i::BIGINT AS i,
+///   ['apple', '', NULL, 'Äpfel', 'naïve café', 'Москва', '日本語', '😀 ok', 'e' || chr(769),
+///    chr(233), 'apple', 'Äpfel'][i + 1] AS d,
+///   ['apple', '', NULL, 'Äpfel', 'naïve café', 'Москва', '日本語', '😀 ok', 'e' || chr(769),
+///    chr(233), 'ÄÖÜ äöü ß', '𝄞 clef'][i + 1] AS p,
+///   ['5', '05', '7', NULL][i % 4 + 1] AS code
+/// FROM range(12) t(i)) TO 'duckdb_text.parquet' (FORMAT PARQUET, DICTIONARY_SIZE_LIMIT 10);
+/// ```
+///
+/// Its text is ASCII, and characters of two, three and four bytes; `chr(769)` is a combining
+/// accent, a character of its own, after an `e`, and `chr(233)` is `é` as one. `d` repeats nine
+/// values and is dictionary-encoded; `p` holds eleven and is PLAIN.
+const TEXT: &str = "text/duckdb_text.parquet";
 
 const LIMITS: &str = "limits/duckdb_limits.parquet";
 
@@ -128,6 +148,197 @@ fn a_computed_column_is_null_where_its_input_is() {
             "batch {batch_rows}"
         );
     }
+}
+
+/// `length` counts characters (code points) and `strlen` bytes, as DuckDB's do, over a
+/// dictionary and plain rows, grouped, filtered and counted distinct.
+#[test]
+fn a_length_counts_characters_and_a_strlen_bytes() {
+    let cases = [
+        (
+            "SELECT SUM(length(d)), SUM(strlen(d)), SUM(length(p)), SUM(strlen(p)), \
+             COUNT(length(p)) FROM t",
+            vec![json!([46, 67, 51, 81, 11])],
+        ),
+        (
+            "SELECT d, MAX(length(d)) AS n, MAX(strlen(d)) AS b, COUNT(*) AS c FROM t \
+             GROUP BY d ORDER BY d",
+            vec![
+                json!(["", 0, 0, 1]),
+                json!(["apple", 5, 5, 2]),
+                json!(["e\u{301}", 2, 3, 1]),
+                json!(["naïve café", 10, 12, 1]),
+                json!(["Äpfel", 5, 6, 2]),
+                json!(["\u{e9}", 1, 2, 1]),
+                json!(["Москва", 6, 12, 1]),
+                json!(["日本語", 3, 9, 1]),
+                json!(["😀 ok", 4, 7, 1]),
+                json!([null, null, null, 1]),
+            ],
+        ),
+        (
+            "SELECT length(p) AS n, COUNT(*) AS c FROM t GROUP BY n ORDER BY n",
+            [0, 1, 2, 3, 4, 5, 6, 9, 10]
+                .map(|n| json!([n, if n == 5 || n == 6 { 2 } else { 1 }]))
+                .into_iter()
+                .chain([json!([null, 1])])
+                .collect(),
+        ),
+        (
+            "SELECT MIN(length(p)), MAX(length(p)), AVG(length(d)), SUM(length(d)) FROM t \
+             WHERE i > 2",
+            vec![json!([1, 10, 41.0 / 9.0, 41])],
+        ),
+        ("SELECT COUNT(DISTINCT length(d)) FROM t", vec![json!([8])]),
+    ];
+    for (sql, expected) in cases {
+        for batch_rows in [5, 1024] {
+            assert_eq!(
+                rows(TEXT, sql, batch_rows),
+                expected,
+                "{sql}, batch {batch_rows}"
+            );
+        }
+    }
+}
+
+/// WCOL's other operations on text match DuckDB's on non-ASCII text: LIKE's `_` is one
+/// character and REGEXP_REPLACE's `.` one code point, as in DuckDB, and `=`, `IN`, MIN, MAX,
+/// ORDER BY and CASE compare and copy bytes, as DuckDB does with no collation. Functions that
+/// cut, pad, search or case-fold text by characters are refused as planned (`plan.rs`).
+#[test]
+fn text_operations_match_duckdb_on_non_ascii_text() {
+    for (filter, count) in [
+        ("p LIKE '_pfel'", 1),
+        ("p LIKE '%\u{e9}'", 2),
+        ("p LIKE '__'", 1),
+        ("d LIKE '_'", 1),
+        ("d LIKE '%_ _%'", 2),
+        ("p NOT LIKE '%ö%'", 10),
+        ("p = 'Москва'", 1),
+        ("d IN ('日本語', '\u{e9}', 'x')", 2),
+    ] {
+        let sql = format!("SELECT COUNT(*) FROM t WHERE {filter}");
+        for batch_rows in [5, 1024] {
+            assert_eq!(rows(TEXT, &sql, batch_rows), [json!([count])], "{sql}");
+        }
+    }
+    let cases = [
+        (
+            "SELECT REGEXP_REPLACE(p, '^(.).*$', '\\1') AS k, COUNT(*) AS c FROM t \
+             GROUP BY k ORDER BY k",
+            vec![
+                json!(["", 1]),
+                json!(["a", 1]),
+                json!(["e", 1]),
+                json!(["n", 1]),
+                json!(["Ä", 2]),
+                json!(["\u{e9}", 1]),
+                json!(["М", 1]),
+                json!(["日", 1]),
+                json!(["𝄞", 1]),
+                json!(["😀", 1]),
+                json!([null, 1]),
+            ],
+        ),
+        (
+            "SELECT REGEXP_REPLACE(d, '(.)$', '<\\1>') AS k, COUNT(*) AS c FROM t \
+             GROUP BY k ORDER BY k",
+            vec![
+                json!(["", 1]),
+                json!(["<\u{e9}>", 1]),
+                json!(["appl<e>", 2]),
+                json!(["e<\u{301}>", 1]),
+                json!(["naïve caf<é>", 1]),
+                json!(["Äpfe<l>", 2]),
+                json!(["Москв<а>", 1]),
+                json!(["日本<語>", 1]),
+                json!(["😀 o<k>", 1]),
+                json!([null, 1]),
+            ],
+        ),
+        (
+            "SELECT p FROM t ORDER BY p LIMIT 12",
+            [
+                "",
+                "apple",
+                "e\u{301}",
+                "naïve café",
+                "Äpfel",
+                "ÄÖÜ äöü ß",
+                "\u{e9}",
+                "Москва",
+                "日本語",
+                "𝄞 clef",
+                "😀 ok",
+            ]
+            .map(|p| json!([p]))
+            .into_iter()
+            .chain([json!([null])])
+            .collect(),
+        ),
+        (
+            "SELECT CASE WHEN i > 5 THEN p ELSE 'ø' END AS k, COUNT(*) AS c FROM t \
+             GROUP BY k ORDER BY k",
+            vec![
+                json!(["e\u{301}", 1]),
+                json!(["ÄÖÜ äöü ß", 1]),
+                json!(["\u{e9}", 1]),
+                json!(["ø", 6]),
+                json!(["日本語", 1]),
+                json!(["𝄞 clef", 1]),
+                json!(["😀 ok", 1]),
+            ],
+        ),
+    ];
+    for (sql, expected) in cases {
+        for batch_rows in [5, 1024] {
+            assert_eq!(
+                rows(TEXT, sql, batch_rows),
+                expected,
+                "{sql}, batch {batch_rows}"
+            );
+        }
+    }
+    for column in ["p", "d"] {
+        let sql = format!("SELECT MIN({column}), MAX({column}) FROM t");
+        for batch_rows in [5, 1024] {
+            assert_eq!(
+                rows(TEXT, &sql, batch_rows),
+                [json!(["", "😀 ok"])],
+                "{sql}"
+            );
+        }
+    }
+}
+
+/// A text column compared with a number is refused as it is planned, as a number column
+/// compared with text is. DuckDB casts the text (`code = 5` holds for '5' and '05', 6 rows;
+/// `code <> 5` for 3; `code IN (5, 7)` for 9) or refuses a range; WCOL compares no text with a
+/// number, and answered 0, 3 and 0 before. Text against text runs.
+#[test]
+fn a_text_column_against_a_number_is_refused_as_planned() {
+    let file = std::fs::read(fixture_path(TEXT)).unwrap();
+    for sql in [
+        "SELECT COUNT(*) FROM t WHERE code = 5",
+        "SELECT COUNT(*) FROM t WHERE code <> 5",
+        "SELECT COUNT(*) FROM t WHERE code IN (5, 7)",
+        "SELECT COUNT(*) FROM t WHERE code NOT IN (5)",
+        "SELECT COUNT(*) FROM t WHERE code > 5",
+        "SELECT COUNT(*) FROM t WHERE 5.0 = code",
+        "SELECT CASE WHEN code = 5 THEN p END AS k, COUNT(*) FROM t GROUP BY k",
+    ] {
+        let err = plan(&json_body(sql, ""), &[&file], 1, 1024)
+            .err()
+            .unwrap_or_else(|| panic!("{sql} was planned"));
+        assert!(
+            err.as_str()
+                .contains("a number literal is compared with a text column"),
+            "{sql}: {err}"
+        );
+    }
+    let sql = "SELECT COUNT(*) FROM t WHERE code = '5'";
+    assert_eq!(rows(TEXT, sql, 1024), [json!([3])]);
 }
 
 /// `duckdb_limits.parquet`'s rows, written by DuckDB from `range(30)`: for each `i`, `g` is

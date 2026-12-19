@@ -59,7 +59,7 @@ batch are unchanged.
 | Uncompressed | Copy into the arena. | None. |
 | Snappy | `codec.rs`, as now. | None. |
 | GZIP | Parse the gzip header in `codec.rs`; inflate the DEFLATE stream with `miniz_oxide`'s core decoder into the page; check the trailer's length and CRC-32. | None per page: the decoder's 10.5 KB of state is allocated once and reset per page. |
-| ZSTD | Undecided; see below. | |
+| ZSTD | libzstd's streaming decoder (`codec/zstd.rs`), its context static in a workspace the scanner allocates, writing straight into the page. | None per page: the stream's 232 KiB are allocated when the scanner is built, only for a scan with ZSTD chunks, and counted in `bytes_for`. |
 
 **GZIP via `miniz_oxide`.** It is pure Rust and `#![forbid(unsafe_code)]`, and its core
 `inflate::core::decompress` writes into a buffer it is given, with no `Vec` or `Box`. Given the
@@ -73,20 +73,33 @@ those instruction paths. Skipping the check would accept corrupt pages. A page m
 member, as the engine requires: some writers' multi-member pages, which arrow-rs reads, are
 rejected as `Gzip`. Reading them would be a small loop over members if a file ever needs it.
 
-**ZSTD has no allocation-free decoder at hand:**
+**ZSTD through libzstd** (decided 2026-12-19). When this was first written no decoder was at
+hand that allocates nothing: `ruzstd` decodes into a growing ring buffer and copies every byte
+twice, and the C library needed a C toolchain, which the repository had avoided. A decoder of
+v2's own was recommended. Measured since, with cachegrind on every page of the hits subset
+written as ZSTD, per decompressed byte: libzstd 4.0 instructions, Snappy 3.8, `ruzstd` 13.4,
+gzip 8.7; a pure Rust decoder that writes into the page (`zrip`) 5.0. libzstd is close to
+Snappy, so the C toolchain was accepted, and libzstd is used through `zstd-sys` (no wrapper):
 
-1. **`ruzstd`** (the engine's): decodes each frame into its own growing ring buffer, then
-   copies out, so it allocates during decoding and copies every byte twice. Its buffer code uses
-   `unsafe` directly. It cannot meet "`step` never allocates" or an exact `bytes_for`.
-2. **The C library**, through `zstd-safe`: its one-shot decode into a caller buffer allocates
-   nothing once its context exists, and is the fastest option. But it needs a C toolchain,
-   including for the Wasm build, which the repository has so far avoided.
-3. **A decoder of v2's own** (recommended): pure safe Rust, writing straight into the page
-   buffer, with fixed tables (FSE, Huffman, a 128 KiB literals buffer) allocated once. The format
-   is fully specified (RFC 8878). It is a substantial piece, roughly 1,500 to 2,500 lines, tested
-   against `ruzstd` on generated data and on real zstd Parquet files. Since the output buffer is
-   the whole page, it needs no window buffer, which removes the hardest part of a streaming
-   decoder.
+- **A static context.** `ZSTD_initStaticDStream` lays libzstd's state out in a workspace the
+  decompressor owns, 232 KiB: the context (96 KB in libzstd 1.6.0) and a block of input
+  (128 KiB), where a block cut between pieces is gathered. A static context never allocates. It
+  cannot decode pre-1.0 (legacy) frames, so `zstd-sys` is built without them.
+- **A stable output buffer.** With `ZSTD_d_stableOutBuffer` libzstd writes straight into the page
+  and reads matches back from it, so it keeps no window of its own, and a frame of any window
+  needs no more memory. libzstd keeps the page's address between pieces, which holds since only
+  placing a page moves others (`arena.rs`); it checks the buffer at every call, so a moved page
+  would be an error, never a read of where it was.
+- **The largest window.** libzstd checks a frame's window against its limit only when it decodes
+  in more than one call: a frame that arrives whole is decoded in one pass, unchecked. So that
+  whether a frame decodes does not depend on how reads cut it, the limit is the format's
+  largest, 2^31 (2^30 on wasm32), not libzstd's default 2^27; with the page as the window it
+  costs nothing.
+- **Checksums** are verified when a frame has one (DuckDB writes none), as `Checksum`. A frame
+  of another size than its page is `PageSize`; anything else libzstd rejects is `Zstd`. After an
+  error libzstd's state is undefined, so it is not called again until the next page resets it.
+- **One feature,** `zstd`, as gzip is: on by default in the crate and in native builds, opt-in for
+  the node Wasm, whose C needs a clang with the WebAssembly backend (`README.md`).
 
 ## Decisions for review
 
@@ -94,8 +107,8 @@ rejected as `Gzip`. Reading them would be a small loop over members if a file ev
    from row-group sizes (or page sizes when the file has a page index).
 2. **GZIP through `miniz_oxide`'s core decoder**, with v2 parsing the gzip header and checking
    the CRC-32.
-3. **ZSTD through a decoder of v2's own** (recommended), built as its own file after the column
-   phase, or through the C library if a C toolchain is acceptable.
+3. **ZSTD through libzstd's C** (decided 2026-12-19, after the measurements above), a static
+   streaming context with a stable output buffer, behind the `zstd` feature.
 
 ## Tests
 
@@ -103,5 +116,8 @@ rejected as `Gzip`. Reading them would be a small loop over members if a file ev
   move; a page too large for the arena fails with its size.
 - GZIP: pages from real gzip Parquet files (generated by DuckDB) against the engine's `gzip`
   feature; a corrupted CRC-32 and length; truncation at every byte; no allocation per page.
-- ZSTD (if built): generated data at every compression level and frame shape against `ruzstd`;
-  real zstd Parquet pages; truncation; no allocation per page.
+- ZSTD: frames of every shape (every block kind, blocks gathered across pieces, several frames,
+  skippable frames, no content size, a window above libzstd's default) whole and cut anywhere;
+  every byte corrupted; checksums; frames of another size than the page; a page moved between
+  pieces; DuckDB's ZSTD pages against libzstd's one-shot decoder and the goldens; synthetic
+  multi-page chunks with checksums through the simulated host; no allocation per page.

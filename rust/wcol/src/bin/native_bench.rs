@@ -723,6 +723,7 @@ fn scan_memory(m: &wcol_exec::tasks::scan::ScanMemory, scanner: &wcol_parquet::C
         "header": part(r.header, None),
         "row_ids": part(m.row_ids_reserved, None),
         "bookkeeping": part(r.bookkeeping, None),
+        "decompressor": part(r.decompressor, None),
     })
 }
 

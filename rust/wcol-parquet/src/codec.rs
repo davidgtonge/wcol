@@ -6,16 +6,18 @@
 //! element or header the piece cut. No compressed page is ever held whole.
 //!
 //! [`Codec`] holds only codecs the scanner decodes in some build, so a footer describes a gzip
-//! chunk whatever the build, and a planner without gzip can size its scan. Every other codec is
-//! rejected where its code is read. gzip decodes only with the `gzip` feature: without it,
-//! [`Codec::decodes`] is false, and a scan of a gzip chunk is refused when it starts, so it never
-//! reaches a [`Decompressor`].
+//! or ZSTD chunk whatever the build, and a planner without their decoders can size its scan.
+//! Every other codec is rejected where its code is read. gzip decodes only with the `gzip`
+//! feature, and ZSTD only with `zstd`: without it, [`Codec::decodes`] is false, and a scan of
+//! such a chunk is refused when it starts, so it never reaches a [`Decompressor`].
 
 use crate::bytes::le;
-use crate::Malformed;
+use crate::{Error, Malformed};
 
 #[cfg(feature = "gzip")]
 mod gzip;
+#[cfg(feature = "zstd")]
+mod zstd;
 
 /// A column chunk's compression.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -23,16 +25,18 @@ pub enum Codec {
     Uncompressed,
     Snappy,
     Gzip,
+    Zstd,
 }
 
 impl Codec {
-    /// `None` for a code the scanner decodes in no build: LZO (3), BROTLI (4), LZ4 (5), ZSTD (6),
-    /// LZ4_RAW (7), or none at all.
+    /// `None` for a code the scanner decodes in no build: LZO (3), BROTLI (4), LZ4 (5), LZ4_RAW
+    /// (7), or none at all.
     pub fn from_code(code: i32) -> Option<Self> {
         match code {
             0 => Some(Self::Uncompressed),
             1 => Some(Self::Snappy),
             2 => Some(Self::Gzip),
+            6 => Some(Self::Zstd),
             _ => None,
         }
     }
@@ -43,36 +47,49 @@ impl Codec {
             Self::Uncompressed => 0,
             Self::Snappy => 1,
             Self::Gzip => 2,
+            Self::Zstd => 6,
         }
     }
 
     /// The most bytes `compressed` bytes of a page can decompress to, or `None` if no useful
     /// bound is known. Snappy's densest element is a copy of 64 bytes in 3; deflate's matches
-    /// expand over a thousand times, so a bound would be no use.
+    /// expand over a thousand times, and ZSTD's blocks of repeats more, so a bound would be no
+    /// use.
     pub fn most_decompressed(self, compressed: u64) -> Option<u64> {
         match self {
             Self::Uncompressed => Some(compressed),
             Self::Snappy => Some(compressed.saturating_mul(64).div_ceil(3)),
-            Self::Gzip => None,
+            Self::Gzip | Self::Zstd => None,
         }
     }
 
-    /// Whether this build decodes it: gzip only with the `gzip` feature.
+    /// Whether this build decodes it: gzip only with the `gzip` feature, ZSTD with `zstd`.
     pub fn decodes(self) -> bool {
         match self {
             Self::Uncompressed | Self::Snappy => true,
             Self::Gzip => cfg!(feature = "gzip"),
+            Self::Zstd => cfg!(feature = "zstd"),
         }
     }
 }
 
+/// A ZSTD stream's state, allocated once for a scan with ZSTD chunks: libzstd's decompression
+/// context (95,968 bytes in libzstd 1.6.0, 95,808 on wasm32) and one block of input (128 KiB),
+/// where a block cut between pieces is gathered, with room for the context to grow in later
+/// versions. A test checks that libzstd needs no more.
+pub const ZSTD_STREAM_BYTES: usize = 232 << 10;
+
 /// A page being decompressed from its stored bytes, given in pieces of any size, in order:
 /// what it keeps between pieces, and, with the `gzip` feature, the gzip decoder's tables
-/// (10.5 KB), held by value so that decompressing never allocates. One page at a time.
+/// (10.5 KB), held by value so that decompressing never allocates; with `zstd`, for a scan of
+/// ZSTD chunks, a ZSTD stream ([`ZSTD_STREAM_BYTES`]), allocated when it is made. One page at a
+/// time. The default decompresses every codec but ZSTD.
 #[derive(Default)]
 pub struct Decompressor {
     #[cfg(feature = "gzip")]
     inflate: miniz_oxide::inflate::core::DecompressorOxide,
+    #[cfg(feature = "zstd")]
+    zstd: Option<zstd::Stream>,
     stage: Stage,
     /// Bytes of the page written.
     written: usize,
@@ -89,6 +106,8 @@ enum Stage {
     Snappy(Snappy),
     #[cfg(feature = "gzip")]
     Gzip(gzip::Stage),
+    #[cfg(feature = "zstd")]
+    Zstd(zstd::Frame),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -117,7 +136,32 @@ struct Held {
 }
 
 impl Decompressor {
-    /// Begin a page of `codec`. Panics if this build does not decode it ([`Codec::decodes`]).
+    /// The bytes [`Self::new`] allocates for chunks of `codecs`: a ZSTD stream's if they include
+    /// ZSTD, and none otherwise.
+    pub fn bytes_for(codecs: impl IntoIterator<Item = Codec>) -> usize {
+        match codecs.into_iter().any(|codec| codec == Codec::Zstd) {
+            true => ZSTD_STREAM_BYTES,
+            false => 0,
+        }
+    }
+
+    /// One for chunks of `codecs`, which this build decodes ([`Codec::decodes`]), allocating
+    /// exactly [`Self::bytes_for`] them.
+    pub fn new(codecs: impl IntoIterator<Item = Codec>) -> Result<Self, Error> {
+        let stream = Self::bytes_for(codecs) > 0;
+        assert!(
+            cfg!(feature = "zstd") || !stream,
+            "a scan refuses ZSTD chunks without the zstd feature"
+        );
+        Ok(Self {
+            #[cfg(feature = "zstd")]
+            zstd: stream.then(zstd::Stream::new).transpose()?,
+            ..Self::default()
+        })
+    }
+
+    /// Begin a page of `codec`. Panics if this build does not decode it ([`Codec::decodes`]), or
+    /// if it is ZSTD and this decompressor was not made for it.
     pub fn start(&mut self, codec: Codec) {
         self.stage = match codec {
             Codec::Uncompressed => Stage::Copy,
@@ -126,6 +170,14 @@ impl Decompressor {
             Codec::Gzip => Stage::Gzip(gzip::Stage::Header),
             #[cfg(not(feature = "gzip"))]
             Codec::Gzip => unreachable!("a scan refuses gzip chunks without the gzip feature"),
+            #[cfg(feature = "zstd")]
+            Codec::Zstd => {
+                let stream = self.zstd.as_mut();
+                stream.expect("a decompressor for ZSTD chunks").start();
+                Stage::Zstd(zstd::Frame::Open)
+            }
+            #[cfg(not(feature = "zstd"))]
+            Codec::Zstd => unreachable!("a scan refuses ZSTD chunks without the zstd feature"),
         };
         self.written = 0;
         self.held.len = 0;
@@ -148,10 +200,16 @@ impl Decompressor {
             Stage::Snappy(stage) => snappy(stage, held, written, input, out),
             #[cfg(feature = "gzip")]
             Stage::Gzip(stage) => gzip::feed(stage, &mut self.inflate, held, written, input, out),
+            #[cfg(feature = "zstd")]
+            Stage::Zstd(frame) => {
+                let stream = self.zstd.as_mut().expect("a page of ZSTD started");
+                stream.feed(frame, written, input, out)
+            }
         }
     }
 
-    /// Check the page is whole: every byte of it written and, for gzip, its trailer read.
+    /// Check the page is whole: every byte of it written and, for gzip, its trailer read; for
+    /// ZSTD, its last frame ended, having filled it.
     pub fn finish(&mut self, out: &[u8]) -> Result<(), Malformed> {
         let whole = match std::mem::take(&mut self.stage) {
             Stage::Idle => unreachable!("a page is started before it is finished"),
@@ -159,6 +217,12 @@ impl Decompressor {
             Stage::Snappy(_) => false,
             #[cfg(feature = "gzip")]
             Stage::Gzip(stage) => stage == gzip::Stage::End,
+            #[cfg(feature = "zstd")]
+            Stage::Zstd(zstd::Frame::Ended) if self.written != out.len() => {
+                return Err(Malformed::PageSize)
+            }
+            #[cfg(feature = "zstd")]
+            Stage::Zstd(frame) => frame == zstd::Frame::Ended,
         };
         whole.then_some(()).ok_or(Malformed::Truncated)
     }
@@ -275,6 +339,10 @@ fn snappy(
 /// Decompress the whole elements at the start of `input`, and what it holds of a literal after
 /// them, straight from `input`: the bytes used, and the stage they end in. The common case,
 /// kept free of the stages, which take the last few bytes of a piece.
+// Out of line, once a piece, so that the scanner's step it would be inlined into cannot take
+// its registers: on x86-64, a ZSTD arm in `feed` put `pos` on the stack, at 0.37 instructions
+// more per decompressed byte.
+#[inline(never)]
 fn elements(
     input: &[u8],
     written: &mut usize,
@@ -709,7 +777,7 @@ mod tests {
         len: usize,
     ) -> Result<Vec<u8>, Malformed> {
         let mut out = vec![0; len];
-        let mut d = Decompressor::default();
+        let mut d = Decompressor::new([codec]).unwrap();
         d.start(codec);
         let mut from = 0;
         for &cut in cuts.iter().chain([&input.len()]) {
@@ -720,7 +788,9 @@ mod tests {
         Ok(out)
     }
 
-    /// Small pages of each codec, with every Snappy element form and every gzip header field.
+    /// Small pages of each codec, with every Snappy element form, every gzip header field, and
+    /// every part of a ZSTD frame: its header with the content size, a compressed block, a raw
+    /// one and a repeated byte, and a checksum.
     fn small_pages() -> Vec<(Codec, Vec<u8>, Vec<u8>)> {
         let data: Vec<u8> = (0..400u32).map(|i| (i % 13) as u8).collect();
         let mut want = data[..200].to_vec();
@@ -746,6 +816,11 @@ mod tests {
                 gzip::tests::with_header_crc(&data),
                 data.clone(),
             ),
+            #[cfg(feature = "zstd")]
+            {
+                let (frame, page) = zstd::tests::every_block_kind();
+                (Codec::Zstd, frame, page)
+            },
             (Codec::Uncompressed, data.clone(), data),
         ]
     }
@@ -778,10 +853,12 @@ mod tests {
         let mut want = vec![None; 10];
         (want[1], want[2]) = (Some(Codec::Uncompressed), Some(Codec::Snappy));
         want[3] = Some(Codec::Gzip);
+        want[7] = Some(Codec::Zstd);
         assert_eq!(codes, want);
         for codec in codes.into_iter().flatten() {
             assert_eq!(Codec::from_code(codec.code()), Some(codec));
         }
         assert_eq!(Codec::Gzip.decodes(), cfg!(feature = "gzip"));
+        assert_eq!(Codec::Zstd.decodes(), cfg!(feature = "zstd"));
     }
 }

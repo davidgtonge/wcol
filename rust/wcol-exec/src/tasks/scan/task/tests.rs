@@ -303,18 +303,18 @@ fn a_rows_output_builds_every_batch_s_column_views_in_one_room() {
         dict_scope: 0,
         columns: &columns,
     };
-    output.take(&batch, None, None).unwrap();
+    output.take(&batch, None).unwrap();
     let room = (output.views.as_ptr(), output.views.capacity());
     assert!(room.1 >= 2, "the first batch built two views there");
     for _ in 0..3 {
-        output.take(&batch, None, None).unwrap();
+        output.take(&batch, None).unwrap();
         assert_eq!((output.views.as_ptr(), output.views.capacity()), room);
     }
 }
 
-/// A top-k whose rows outgrow its room asks its host for more and holds the batch, its
-/// residual filter's mask kept, until the host answers; granted, it goes on in the batch from
-/// the row it stopped at, and refused, it fails.
+/// A top-k whose rows outgrow its room asks its host for more and holds the batch until the
+/// host answers; granted, it goes on in the batch from the row it stopped at, by the residual
+/// filter's mask of it, and refused, it fails.
 #[test]
 fn a_top_k_short_of_room_holds_its_batch_until_its_host_grants_more() {
     use crate::transport::spill::decode_grow;
@@ -334,15 +334,13 @@ fn a_top_k_short_of_room_holds_its_batch_until_its_host_grants_more() {
         columns: &columns,
     };
     // Rows of values 0 to 9 pass the residual filter: the batch's last ten.
-    let residual = || {
-        let mut mask = SelectionMask::with_rows(values.len());
-        (54..64).for_each(|row| mask.set_selected(row, true));
-        mask
-    };
+    let mut residual = SelectionMask::with_rows(values.len());
+    (54..64).for_each(|row| residual.set_selected(row, true));
+    let residual = residual.words();
     for granted in [true, false] {
         let mut output = RowOutput::open(&rows, &catalog(), SLOT, None).unwrap();
         output.top_k.as_mut().unwrap().room = Room::new(0);
-        output.take(&batch, None, Some(residual())).unwrap();
+        output.take(&batch, residual).unwrap();
         let plan = decode_grow(output.growing().expect("the first row asks")).unwrap();
         assert!(plan.extra_bytes > 0);
         assert!(output.holding());
@@ -353,7 +351,7 @@ fn a_top_k_short_of_room_holds_its_batch_until_its_host_grants_more() {
         }
         kept.room.answer(true).unwrap();
         while output.holding() {
-            output.offer(&batch, None).unwrap();
+            output.offer(&batch, residual).unwrap();
             if output.growing().is_some() {
                 output.top_k.as_mut().unwrap().room.answer(true).unwrap();
             }
@@ -525,7 +523,7 @@ fn two_computations_resume_without_missing_or_duplicating_rows() {
         let mut frames = vec![Vec::new(); 4];
         let mut slot = vec![0; SLOT];
         let mut takes = 0u32;
-        combines.begin(&batch, selection.words(), None).unwrap();
+        combines.begin(&batch, selection.words()).unwrap();
         takes += 1;
         tiny_write(&mut combines, Some(&batch), &mut frames, &mut slot);
         while combines.holding() {
@@ -614,7 +612,7 @@ fn a_text_min_too_long_to_hold_is_refused() {
     };
     let min = computation(vec![0], vec![agg(AggKind::Min, Some(1))], 1, 4 << 20);
     let mut combines = Combines::open(&[min], &catalog, SLOT, 1).unwrap();
-    let error = combines.begin(&batch, None, None).unwrap_err();
+    let error = combines.begin(&batch, None).unwrap_err();
     assert!(error.as_str().contains("never cut"), "{error}");
     assert_eq!(error.class(), ErrorClass::Refused);
 }

@@ -113,31 +113,54 @@ pub enum Predicate {
     },
     /// `IS NULL`, or `IS NOT NULL` when negated: the one predicate a NULL passes.
     IsNull { column: u32, negated: bool },
+    /// SQL's OR: the rows any branch keeps, each branch a conjunction. A branch NULL on a row
+    /// does not keep it, so a row is kept only where a branch holds. The planner splices a
+    /// branch that is itself one OR into this one, so ORs nest only under an AND, as deep as
+    /// the query's parentheses.
+    Or(Vec<Vec<Predicate>>),
 }
 
 impl Predicate {
+    /// The column a predicate tests: an OR's first, as [`Self::columns`] gives each one it
+    /// tests, and `u32::MAX`, past any catalog, for an OR of nothing, which nothing builds.
     pub fn column(&self) -> u32 {
         match self {
             Self::Compare { column, .. }
             | Self::In { column, .. }
             | Self::Like { column, .. }
             | Self::IsNull { column, .. } => *column,
+            Self::Or(_) => self.columns().next().unwrap_or(u32::MAX),
         }
     }
 
-    /// Remap the catalog column id to a planned (scan) index.
+    /// Every column it tests, an OR's branch by branch: walked with a stack, not recursion.
+    pub fn columns(&self) -> impl Iterator<Item = u32> + '_ {
+        let mut stack = vec![self];
+        std::iter::from_fn(move || loop {
+            match stack.pop()? {
+                Self::Or(branches) => stack.extend(branches.iter().flatten().rev()),
+                test => return Some(test.column()),
+            }
+        })
+    }
+
+    /// Remap the catalog column id to a planned (scan) index: an OR's every column.
     pub fn set_column(&mut self, column: u32) {
         match self {
             Self::Compare { column: c, .. }
             | Self::In { column: c, .. }
             | Self::Like { column: c, .. }
             | Self::IsNull { column: c, .. } => *c = column,
+            Self::Or(branches) => {
+                (branches.iter_mut().flatten()).for_each(|p| p.set_column(column))
+            }
         }
     }
 
     /// Whether a value in `[min, max]` may pass: `false` only where none can, so that rows
     /// whose column a footer bounds by them are skipped unread. A NULL passes no predicate this
-    /// says `false` of. Only integer comparisons and `IN` lists of integers say `false`.
+    /// says `false` of. Only integer comparisons and `IN` lists of integers say `false`; an
+    /// OR's branches may test other columns than the one bounded.
     pub fn may_pass_int_range(&self, min: i64, max: i64) -> bool {
         match self {
             Self::Compare {
@@ -152,9 +175,11 @@ impl Predicate {
             } => values
                 .iter()
                 .any(|value| !matches!(value, Literal::Int(value) if !(min..=max).contains(value))),
-            Self::Compare { .. } | Self::In { .. } | Self::Like { .. } | Self::IsNull { .. } => {
-                true
-            }
+            Self::Compare { .. }
+            | Self::In { .. }
+            | Self::Like { .. }
+            | Self::IsNull { .. }
+            | Self::Or(_) => true,
         }
     }
 }
@@ -204,5 +229,25 @@ mod tests {
         for negated in [false, true] {
             assert!(may(Predicate::IsNull { column: 0, negated }));
         }
+        // An OR's branches may test other columns than the one bounded.
+        assert!(may(Predicate::Or(vec![vec![compare(CmpOp::Eq, 9)]])));
+    }
+
+    /// An OR tests every column of its branches, nested ORs' too, in order.
+    #[test]
+    fn an_or_tests_each_column_of_its_branches() {
+        let on = |column| Predicate::IsNull {
+            column,
+            negated: false,
+        };
+        let nested = Predicate::Or(vec![vec![on(1)], vec![on(4), on(1)]]);
+        let mut or = Predicate::Or(vec![vec![on(3), nested], vec![on(5)]]);
+        assert_eq!(or.columns().collect::<Vec<_>>(), [3, 1, 4, 1, 5]);
+        assert_eq!(
+            (or.column(), on(9).columns().collect::<Vec<_>>()),
+            (3, vec![9])
+        );
+        or.set_column(2);
+        assert!(or.columns().all(|column| column == 2));
     }
 }

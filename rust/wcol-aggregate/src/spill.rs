@@ -1271,13 +1271,13 @@ fn fold_run(r: &mut Reducer, m: &mut Pass, next: usize) -> Result<usize, Error> 
         m.sink.folded = Some(group);
     }
     let (ws, aggs, counts_only) = (&mut r.ws, schema.aggs(), schema.counts_only());
+    // Each pair is matched to the run's first, whose group part is the folded group's.
+    let first = &pair[..group];
     let (mut folded, mut values) = (0, 0);
     for &id in &ws.order[next..table.len()] {
         let (id, pair) = (id as usize, table.key(id as usize));
         let present = match schema.pair_group(pair) {
-            Some((g, present)) if g == group && same_group(&pair[..g], &ws.folded.key[..g]) => {
-                present
-            }
+            Some((g, present)) if g == group && same_group(&pair[..g], first) => present,
             _ => break,
         };
         if counts_only {
@@ -1299,7 +1299,7 @@ fn fold_run(r: &mut Reducer, m: &mut Pass, next: usize) -> Result<usize, Error> 
 /// Whether `a` and `b`, the group parts of pairs, are one group's. Empty parts, those of
 /// ungrouped pairs, are not compared: the folded group's key then has no bytes and its pointer
 /// dangles, and glibc's AVX-512 memcmp loads from its pointers even for no bytes, which faults,
-/// suppressed but slowly, once a pair.
+/// suppressed but slowly; and a run's pairs skip a call each.
 fn same_group(a: &[u8], b: &[u8]) -> bool {
     a.is_empty() && b.is_empty() || a == b
 }

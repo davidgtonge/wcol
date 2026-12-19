@@ -239,6 +239,11 @@ pub fn encode_predicate(predicate: &Predicate, out: &mut Vec<u8>) {
                 encode_literal(value, out);
             }
         }
+        Predicate::IsNull { column, negated } => {
+            out.push(6);
+            push_u32(out, *column);
+            out.push(u8::from(*negated));
+        }
     }
 }
 
@@ -272,6 +277,12 @@ pub fn decode_predicate(cur: &mut &[u8]) -> Result<Predicate, LogicalWireError> 
                 values,
                 negated,
             }
+        }
+        6 => {
+            let column = read_u32(cur)?;
+            let negated = *cur.first().ok_or(LogicalWireError::UnexpectedEnd)? != 0;
+            *cur = &cur[1..];
+            Predicate::IsNull { column, negated }
         }
         _ => return Err(LogicalWireError::UnknownTag),
     })

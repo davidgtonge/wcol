@@ -309,6 +309,15 @@ impl OwnedWcolBatch {
         Self::default()
     }
 
+    /// An empty batch with room for exactly `columns` columns, as a decoder that knows how
+    /// many it reads makes one.
+    pub fn with_columns(columns: usize) -> Self {
+        Self {
+            columns: Vec::with_capacity(columns),
+            ..Self::default()
+        }
+    }
+
     pub fn clear(&mut self) {
         self.row_count = 0;
         self.columns.clear();
@@ -697,6 +706,32 @@ impl OwnedWcolBatch {
                 };
                 size_of::<OwnedColumn>() + LEAST_ROOM_BYTES + string
             })
+            .sum()
+    }
+
+    /// The text of the rows of `view` that `selected` selects (mask words of its rows; all
+    /// without): each string column's values, and each byte dictionary column's entries. What
+    /// a copy of them ([`Self::from_view`]) holds past their offsets, ids and nulls, or holds
+    /// once a row stream sends their ids as plain values ([`Self::expand_dicts`]). Computed
+    /// before the copy, so its room can be asked for first.
+    pub fn text_bytes(view: &WcolBatch<'_>, selected: Option<&[u32]>) -> usize {
+        let rows = view.row_count;
+        let text = |col: &WcolColumn<'_>| -> usize {
+            match selected {
+                None => (0..rows).map(|row| col.text(row).len()).sum(),
+                Some(words) => {
+                    let mut sum = 0;
+                    for_each_set(words, |row| {
+                        sum += if row < rows { col.text(row).len() } else { 0 }
+                    });
+                    sum
+                }
+            }
+        };
+        view.columns
+            .iter()
+            .filter(|col| matches!(col, WcolColumn::Utf8 { .. } | WcolColumn::DictId { .. }))
+            .map(text)
             .sum()
     }
 
@@ -1122,6 +1157,54 @@ mod tests {
             DictRef::Lent { .. } => panic!("an owned batch shares its dictionaries"),
         };
         assert_eq!(bytes(kept), bytes(dictionary));
+    }
+
+    /// The text of a view's selected rows, counted before they are copied, is what their copy
+    /// holds of strings, exactly, lent from a page or packed, and what expanding its dictionary
+    /// ids to plain values adds.
+    #[test]
+    fn a_copy_holds_exactly_the_text_counted_before_it() {
+        let page = b"https://example.com/onetwothree";
+        let (starts, lengths) = ([0u32, 8, 20, 0], [8u32, 12, 11, 0]);
+        let nulls = [1u8, 1, 1, 0];
+        let dictionary = DictionaryValues {
+            scope: 0,
+            column: 1,
+            entries: DictEntries::byte_arrays(&[&b"short"[..], &b"a longer entry"[..]]),
+        };
+        // A NULL row's id indexes nothing.
+        let ids = [1u32, 0, 1, 7];
+        let columns = [
+            WcolColumn::Utf8 {
+                column: 0,
+                offsets: &starts,
+                lengths: Some(&lengths),
+                bytes: page,
+                nulls: &nulls,
+            },
+            WcolColumn::DictId {
+                column: 1,
+                ids: &ids,
+                nulls: &nulls,
+                dictionary: DictRef::Shared(&dictionary),
+            },
+        ];
+        let view = WcolBatch {
+            row_count: 4,
+            dict_scope: 0,
+            columns: &columns,
+        };
+        let strings = |batch: &OwnedWcolBatch, at: usize| match &batch.columns[at] {
+            OwnedColumn::Utf8 { bytes, .. } => (bytes.len(), bytes.capacity()),
+            _ => panic!("a string column"),
+        };
+        for (selected, text, entries) in [(None, 31, 33), (Some(&[0b0110][..]), 23, 19)] {
+            assert_eq!(OwnedWcolBatch::text_bytes(&view, selected), text + entries);
+            let mut copy = OwnedWcolBatch::from_view(&view, selected).unwrap();
+            assert_eq!(strings(&copy, 0), (text, text));
+            copy.expand_dicts(&[1]).unwrap();
+            assert_eq!(strings(&copy, 1), (entries, entries));
+        }
     }
 
     /// A refilled batch holds only its new rows, under their dictionary and scope. A column of

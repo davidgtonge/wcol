@@ -62,9 +62,10 @@ fn procs_answer(
 ) -> Result<String, String> {
     let sources = [path.to_path_buf()];
     run_job_on(request, job, |exec| {
-        run_procs(exec, &sources, procs, u64::MAX).map_err(|err| err.to_string())
+        run_procs(exec, &sources, procs, u64::MAX).map_err(|err| err.to_string().into())
     })
     .map(|ran| ran.json)
+    .map_err(|err| err.to_string())
 }
 
 /// The graph of a JSON job.
@@ -340,7 +341,7 @@ fn each_process_runs_its_share_of_every_tier_within_its_share_of_the_budget() {
     );
     let threads = Executor::Threads(Threads::new(4));
     let expected = run_job(&[Source::File(&file)], &request, &job, threads, None).unwrap();
-    let answer = run_job_on(&request, &job, |_| Ok::<_, String>(ran.clone())).unwrap();
+    let answer = run_job_on(&request, &job, |_| Ok(ran.clone())).unwrap();
     assert!(same_answer(&answer.json, &expected.json, false));
 }
 

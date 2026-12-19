@@ -177,7 +177,11 @@ pub fn merge_dictionary_chunk(
     if start != current {
         return Err(WcolError::from("wcs: dictionary chunk gap"));
     }
-    let append = |into: &mut Arc<Vec<u8>>, from: &[u8]| Arc::make_mut(into).extend_from_slice(from);
+    let append = |into: &mut Arc<Vec<u8>>, from: &[u8]| {
+        let into = Arc::make_mut(into);
+        reserve_doubling(into, from.len());
+        into.extend_from_slice(from);
+    };
     match (&mut existing.entries, &chunk.entries) {
         (DictEntries::Bools(into), DictEntries::Bools(from))
         | (DictEntries::Int32(into), DictEntries::Int32(from))
@@ -193,6 +197,7 @@ pub fn merge_dictionary_chunk(
         ) => {
             let base = u32::try_from(bytes.len()).map_err(|_| "dictionary too large")?;
             let ends = Arc::make_mut(ends);
+            reserve_doubling(ends, chunk_ends.len());
             for &end in chunk_ends.iter() {
                 ends.push(base.checked_add(end).ok_or("dictionary too large")?);
             }
@@ -201,6 +206,16 @@ pub fn merge_dictionary_chunk(
         _ => return Err(WcolError::from("dictionary chunk type mismatch")),
     }
     Ok(())
+}
+
+/// Room in `table` for `more` entries: twice its room, or exactly enough if that is more. As
+/// `Vec` grows, but stated, so a table's room is at most twice what it holds, which its reader
+/// counts ([`crate::RowBatchWcsIngress::dictionary_bytes`]).
+fn reserve_doubling<T>(table: &mut Vec<T>, more: usize) {
+    let needed = table.len() + more;
+    if needed > table.capacity() {
+        table.reserve_exact(needed.max(2 * table.capacity()) - table.len());
+    }
 }
 
 pub fn decode_dictionary_chunk(payload: &[u8]) -> WcolResult<DictionaryChunk> {

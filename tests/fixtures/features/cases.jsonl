@@ -1,0 +1,344 @@
+{"id":"F01","group":"1. Filters (WHERE)","feature":"= column vs integer literal","file":"data/hits_subset_500k.parquet","sql":"SELECT COUNT(*) FROM hits WHERE CounterID = 38"}
+{"id":"F02","group":"1. Filters (WHERE)","feature":"<> column vs integer literal","file":"data/hits_subset_500k.parquet","sql":"SELECT COUNT(*) FROM hits WHERE AdvEngineID <> 0"}
+{"id":"F03","group":"1. Filters (WHERE)","feature":"< and >= column vs literal","file":"data/hits_subset_500k.parquet","sql":"SELECT COUNT(*) FROM hits WHERE ResolutionWidth < 1000 AND RegionID >= 100"}
+{"id":"F04","group":"1. Filters (WHERE)","feature":"literal on the left","file":"data/hits_subset_500k.parquet","sql":"SELECT COUNT(*) FROM hits WHERE 1000 > ResolutionWidth"}
+{"id":"F05","group":"1. Filters (WHERE)","feature":"negative literal","file":"data/hits_subset_500k.parquet","sql":"SELECT COUNT(*) FROM hits WHERE TraficSourceID = -1"}
+{"id":"F06","group":"1. Filters (WHERE)","feature":"integer column vs float literal","file":"data/hits_subset_500k.parquet","sql":"SELECT COUNT(*) FROM hits WHERE ResolutionWidth > 1365.5"}
+{"id":"F07","group":"1. Filters (WHERE)","feature":"integer column = float literal","file":"data/hits_subset_500k.parquet","sql":"SELECT COUNT(*) FROM hits WHERE ResolutionWidth = 1368.0"}
+{"id":"F08","group":"1. Filters (WHERE)","feature":"exponent literal","file":"data/hits_subset_500k.parquet","sql":"SELECT COUNT(*) FROM hits WHERE ResolutionWidth > 1e3"}
+{"id":"F09","group":"1. Filters (WHERE)","feature":"64-bit literal","file":"data/hits_subset_500k.parquet","sql":"SELECT COUNT(*) FROM hits WHERE UserID = 5705194083846317709"}
+{"id":"F10","group":"1. Filters (WHERE)","feature":"text = literal","file":"data/hits_subset_500k.parquet","sql":"SELECT COUNT(*) FROM hits WHERE MobilePhoneModel = 'iPad'"}
+{"id":"F11","group":"1. Filters (WHERE)","feature":"text <> ''","file":"data/hits_subset_500k.parquet","sql":"SELECT COUNT(*) FROM hits WHERE SearchPhrase <> ''"}
+{"id":"F12","group":"1. Filters (WHERE)","feature":"text range (>, <)","file":"data/hits_subset_500k.parquet","sql":"SELECT COUNT(*) FROM hits WHERE SearchPhrase > 'в' AND SearchPhrase < 'г'"}
+{"id":"F13","group":"1. Filters (WHERE)","feature":"integer column vs numeric text literal ('38')","file":"data/hits_subset_500k.parquet","sql":"SELECT COUNT(*) FROM hits WHERE CounterID = '38'"}
+{"id":"F14","group":"1. Filters (WHERE)","feature":"column vs column","file":"data/hits_subset_500k.parquet","sql":"SELECT COUNT(*) FROM hits WHERE ResolutionWidth > WindowClientWidth"}
+{"id":"F15","group":"1. Filters (WHERE)","feature":"arithmetic: column + literal in WHERE","file":"data/hits_subset_500k.parquet","sql":"SELECT COUNT(*) FROM hits WHERE ResolutionWidth + 1 > 1000"}
+{"id":"F16","group":"1. Filters (WHERE)","feature":"arithmetic: column - column in WHERE","file":"data/hits_subset_500k.parquet","sql":"SELECT COUNT(*) FROM hits WHERE ResolutionWidth - WindowClientWidth > 100"}
+{"id":"F17","group":"1. Filters (WHERE)","feature":"arithmetic: * in WHERE","file":"data/hits_subset_500k.parquet","sql":"SELECT COUNT(*) FROM hits WHERE ResolutionWidth * 2 > 2000"}
+{"id":"F18","group":"1. Filters (WHERE)","feature":"arithmetic: % in WHERE","file":"data/hits_subset_500k.parquet","sql":"SELECT COUNT(*) FROM hits WHERE UserID % 2 = 0"}
+{"id":"F19","group":"1. Filters (WHERE)","feature":"AND of several","file":"data/hits_subset_500k.parquet","sql":"SELECT COUNT(*) FROM hits WHERE CounterID = 38 AND IsRefresh = 0 AND DontCountHits = 0 AND URL <> ''"}
+{"id":"F20","group":"1. Filters (WHERE)","feature":"OR","file":"data/hits_subset_500k.parquet","sql":"SELECT COUNT(*) FROM hits WHERE AdvEngineID = 2 OR SearchEngineID = 3"}
+{"id":"F21","group":"1. Filters (WHERE)","feature":"NOT (prefix)","file":"data/hits_subset_500k.parquet","sql":"SELECT COUNT(*) FROM hits WHERE NOT (AdvEngineID = 0)"}
+{"id":"F22","group":"1. Filters (WHERE)","feature":"parenthesised AND","file":"data/hits_subset_500k.parquet","sql":"SELECT COUNT(*) FROM hits WHERE (CounterID = 38 AND (IsRefresh = 0 AND AdvEngineID = 0))"}
+{"id":"F23","group":"1. Filters (WHERE)","feature":"IS NULL","file":"tests/fixtures/features/tiny.parquet","sql":"SELECT COUNT(*) FROM hits WHERE n IS NULL"}
+{"id":"F24","group":"1. Filters (WHERE)","feature":"IS NOT NULL","file":"tests/fixtures/features/tiny.parquet","sql":"SELECT COUNT(*) FROM hits WHERE s IS NOT NULL"}
+{"id":"F25","group":"1. Filters (WHERE)","feature":"BETWEEN","file":"data/hits_subset_500k.parquet","sql":"SELECT COUNT(*) FROM hits WHERE RegionID BETWEEN 100 AND 200"}
+{"id":"F26","group":"1. Filters (WHERE)","feature":"NOT BETWEEN","file":"data/hits_subset_500k.parquet","sql":"SELECT COUNT(*) FROM hits WHERE RegionID NOT BETWEEN 100 AND 200"}
+{"id":"F27","group":"1. Filters (WHERE)","feature":"IN integer list","file":"data/hits_subset_500k.parquet","sql":"SELECT COUNT(*) FROM hits WHERE TraficSourceID IN (-1, 6)"}
+{"id":"F28","group":"1. Filters (WHERE)","feature":"NOT IN integer list","file":"data/hits_subset_500k.parquet","sql":"SELECT COUNT(*) FROM hits WHERE TraficSourceID NOT IN (-1, 6)"}
+{"id":"F29","group":"1. Filters (WHERE)","feature":"IN text list","file":"data/hits_subset_500k.parquet","sql":"SELECT COUNT(*) FROM hits WHERE MobilePhoneModel IN ('iPad', 'iPhone')"}
+{"id":"F30","group":"1. Filters (WHERE)","feature":"IN text list over 8 items","file":"data/hits_subset_500k.parquet","sql":"SELECT COUNT(*) FROM hits WHERE MobilePhoneModel IN ('iPad','iPhone','N8-00','a','b','c','d','e','f','g')"}
+{"id":"F31","group":"1. Filters (WHERE)","feature":"NOT IN text list","file":"data/hits_subset_500k.parquet","sql":"SELECT COUNT(*) FROM hits WHERE MobilePhoneModel NOT IN ('iPad', '')"}
+{"id":"F32","group":"1. Filters (WHERE)","feature":"IN (subquery)","file":"data/hits_subset_500k.parquet","sql":"SELECT COUNT(*) FROM hits WHERE UserID IN (SELECT UserID FROM hits WHERE MobilePhoneModel = 'iPhone')"}
+{"id":"F33","group":"1. Filters (WHERE)","feature":"LIKE '%x%' (contains)","file":"data/hits_subset_500k.parquet","sql":"SELECT COUNT(*) FROM hits WHERE URL LIKE '%google%'"}
+{"id":"F34","group":"1. Filters (WHERE)","feature":"LIKE 'x%' (prefix)","file":"data/hits_subset_500k.parquet","sql":"SELECT COUNT(*) FROM hits WHERE URL LIKE 'http://kinopoisk%'"}
+{"id":"F35","group":"1. Filters (WHERE)","feature":"LIKE '%x' (suffix)","file":"data/hits_subset_500k.parquet","sql":"SELECT COUNT(*) FROM hits WHERE URL LIKE '%.html'"}
+{"id":"F36","group":"1. Filters (WHERE)","feature":"LIKE with _ and several %","file":"data/hits_subset_500k.parquet","sql":"SELECT COUNT(*) FROM hits WHERE URL LIKE 'http://_%.ru/%film%'"}
+{"id":"F37","group":"1. Filters (WHERE)","feature":"LIKE _ over multi-byte UTF-8","file":"data/hits_subset_500k.parquet","sql":"SELECT COUNT(*) FROM hits WHERE SearchPhrase LIKE '___'"}
+{"id":"F38","group":"1. Filters (WHERE)","feature":"NOT LIKE","file":"data/hits_subset_500k.parquet","sql":"SELECT COUNT(*) FROM hits WHERE URL NOT LIKE '%.ru%'"}
+{"id":"F39","group":"1. Filters (WHERE)","feature":"ILIKE","file":"data/hits_subset_500k.parquet","sql":"SELECT COUNT(*) FROM hits WHERE Title ILIKE '%google%'"}
+{"id":"F40","group":"1. Filters (WHERE)","feature":"NOT ILIKE","file":"data/hits_subset_500k.parquet","sql":"SELECT COUNT(*) FROM hits WHERE Title NOT ILIKE '%google%'"}
+{"id":"F41","group":"1. Filters (WHERE)","feature":"LIKE ... ESCAPE","file":"data/hits_subset_500k.parquet","sql":"SELECT COUNT(*) FROM hits WHERE URL LIKE '%\\_%' ESCAPE '\\'"}
+{"id":"F42","group":"1. Filters (WHERE)","feature":"SIMILAR TO","file":"data/hits_subset_500k.parquet","sql":"SELECT COUNT(*) FROM hits WHERE URL SIMILAR TO 'http://.*google.*'"}
+{"id":"F43","group":"1. Filters (WHERE)","feature":"GLOB","file":"data/hits_subset_500k.parquet","sql":"SELECT COUNT(*) FROM hits WHERE URL GLOB '*google*'"}
+{"id":"F44","group":"1. Filters (WHERE)","feature":"regexp_matches(col, re)","file":"data/hits_subset_500k.parquet","sql":"SELECT COUNT(*) FROM hits WHERE regexp_matches(URL, 'google\\.(com|ru)')"}
+{"id":"F45","group":"1. Filters (WHERE)","feature":"regexp_matches with 'i' flag","file":"data/hits_subset_500k.parquet","sql":"SELECT COUNT(*) FROM hits WHERE regexp_matches(Title, 'GOOGLE', 'i')"}
+{"id":"F46","group":"1. Filters (WHERE)","feature":"~ (regex full match)","file":"data/hits_subset_500k.parquet","sql":"SELECT COUNT(*) FROM hits WHERE URL ~ 'http://.*google.*'"}
+{"id":"F47","group":"1. Filters (WHERE)","feature":"!~","file":"data/hits_subset_500k.parquet","sql":"SELECT COUNT(*) FROM hits WHERE URL !~ 'http://.*google.*'"}
+{"id":"F48","group":"1. Filters (WHERE)","feature":"regexp_full_match","file":"data/hits_subset_500k.parquet","sql":"SELECT COUNT(*) FROM hits WHERE regexp_full_match(URL, 'https?://[^/]+/')"}
+{"id":"F49","group":"1. Filters (WHERE)","feature":"NOT regexp_matches","file":"data/hits_subset_500k.parquet","sql":"SELECT COUNT(*) FROM hits WHERE NOT regexp_matches(URL, 'google')"}
+{"id":"F50","group":"1. Filters (WHERE)","feature":"lower() in WHERE","file":"data/hits_subset_500k.parquet","sql":"SELECT COUNT(*) FROM hits WHERE lower(Title) LIKE '%google%'"}
+{"id":"F51","group":"1. Filters (WHERE)","feature":"upper() in WHERE","file":"data/hits_subset_500k.parquet","sql":"SELECT COUNT(*) FROM hits WHERE upper(MobilePhoneModel) = 'IPAD'"}
+{"id":"F52","group":"1. Filters (WHERE)","feature":"starts_with()","file":"data/hits_subset_500k.parquet","sql":"SELECT COUNT(*) FROM hits WHERE starts_with(URL, 'http://kinopoisk')"}
+{"id":"F53","group":"1. Filters (WHERE)","feature":"contains()","file":"data/hits_subset_500k.parquet","sql":"SELECT COUNT(*) FROM hits WHERE contains(URL, 'google')"}
+{"id":"F54","group":"1. Filters (WHERE)","feature":"length() in WHERE","file":"data/hits_subset_500k.parquet","sql":"SELECT COUNT(*) FROM hits WHERE length(URL) > 100"}
+{"id":"F55","group":"1. Filters (WHERE)","feature":"strpos() in WHERE","file":"data/hits_subset_500k.parquet","sql":"SELECT COUNT(*) FROM hits WHERE strpos(URL, 'google') > 0"}
+{"id":"F56","group":"1. Filters (WHERE)","feature":"CASE in WHERE","file":"data/hits_subset_500k.parquet","sql":"SELECT COUNT(*) FROM hits WHERE CASE WHEN AdvEngineID = 0 THEN 1 ELSE 0 END = 1"}
+{"id":"F57","group":"1. Filters (WHERE)","feature":"'YYYY-MM-DD' literal on a day-number column (ClickBench EventDate)","file":"data/hits_subset_500k.parquet","sql":"SELECT COUNT(*) FROM hits WHERE EventDate >= '2013-07-15' AND EventDate <= '2013-07-31'","duckdb":"SELECT COUNT(*) FROM hits WHERE EventDate >= 15901 AND EventDate <= 15917"}
+{"id":"F58","group":"1. Filters (WHERE)","feature":"DATE 'YYYY-MM-DD' literal","file":"data/hits_subset_500k.parquet","sql":"SELECT COUNT(*) FROM hits WHERE EventDate = DATE '2013-07-15'","duckdb":"SELECT COUNT(*) FROM hits WHERE EventDate = 15901"}
+{"id":"F59","group":"1. Filters (WHERE)","feature":"date_trunc() in WHERE","file":"data/hits_subset_500k.parquet","sql":"SELECT COUNT(*) FROM hits WHERE date_trunc('hour', to_timestamp(EventTime)) = TIMESTAMPTZ '2013-07-15 12:00:00+00'"}
+{"id":"F60","group":"1. Filters (WHERE)","feature":"extract() in WHERE","file":"data/hits_subset_500k.parquet","sql":"SELECT COUNT(*) FROM hits WHERE extract(hour FROM to_timestamp(EventTime)) = 12"}
+{"id":"F61","group":"1. Filters (WHERE)","feature":"timestamp + INTERVAL in WHERE","file":"data/hits_subset_500k.parquet","sql":"SELECT COUNT(*) FROM hits WHERE to_timestamp(EventTime) > TIMESTAMPTZ '2013-07-15 00:00:00+00' + INTERVAL 6 HOUR"}
+{"id":"F62","group":"1. Filters (WHERE)","feature":"timestamp string vs integer seconds","file":"data/hits_subset_500k.parquet","sql":"SELECT COUNT(*) FROM hits WHERE EventTime >= epoch(TIMESTAMP '2013-07-15 06:00:00')"}
+{"id":"F63","group":"1. Filters (WHERE)","feature":"CAST in WHERE","file":"data/hits_subset_500k.parquet","sql":"SELECT COUNT(*) FROM hits WHERE CAST(ResolutionWidth AS BIGINT) > 1000"}
+{"id":"F64","group":"1. Filters (WHERE)","feature":":: cast in WHERE","file":"data/hits_subset_500k.parquet","sql":"SELECT COUNT(*) FROM hits WHERE ResolutionWidth::BIGINT > 1000"}
+{"id":"F65","group":"1. Filters (WHERE)","feature":"!= operator","file":"data/hits_subset_500k.parquet","sql":"SELECT COUNT(*) FROM hits WHERE AdvEngineID != 0"}
+{"id":"F66","group":"1. Filters (WHERE)","feature":"= NULL (always unknown)","file":"tests/fixtures/features/tiny.parquet","sql":"SELECT COUNT(*) FROM hits WHERE n = NULL"}
+{"id":"F67","group":"1. Filters (WHERE)","feature":"comparisons skip NULLs","file":"tests/fixtures/features/tiny.parquet","sql":"SELECT COUNT(*) FROM hits WHERE n > 15"}
+{"id":"F68","group":"1. Filters (WHERE)","feature":"<> skips NULLs","file":"tests/fixtures/features/tiny.parquet","sql":"SELECT COUNT(*) FROM hits WHERE n <> 10"}
+{"id":"F69","group":"1. Filters (WHERE)","feature":"text <> skips NULLs","file":"tests/fixtures/features/tiny.parquet","sql":"SELECT COUNT(*) FROM hits WHERE s <> 'apple'"}
+{"id":"F70","group":"1. Filters (WHERE)","feature":"NOT LIKE skips NULLs","file":"tests/fixtures/features/tiny.parquet","sql":"SELECT COUNT(*) FROM hits WHERE s NOT LIKE '%a%'"}
+{"id":"F71","group":"1. Filters (WHERE)","feature":"NOT IN skips NULLs","file":"tests/fixtures/features/tiny.parquet","sql":"SELECT COUNT(*) FROM hits WHERE n NOT IN (10, 30)"}
+{"id":"F72","group":"1. Filters (WHERE)","feature":"NOT IN with a NULL in the list","file":"tests/fixtures/features/tiny.parquet","sql":"SELECT COUNT(*) FROM hits WHERE n NOT IN (10, NULL)"}
+{"id":"F73","group":"1. Filters (WHERE)","feature":"float column > (NaN sorts above all in DuckDB)","file":"tests/fixtures/features/tiny.parquet","sql":"SELECT COUNT(*) FROM hits WHERE d > 2"}
+{"id":"F74","group":"1. Filters (WHERE)","feature":"float = 0 matches -0.0","file":"tests/fixtures/features/tiny.parquet","sql":"SELECT COUNT(*) FROM hits WHERE f = 0"}
+{"id":"F75","group":"1. Filters (WHERE)","feature":"float = 'NaN'","file":"tests/fixtures/features/tiny.parquet","sql":"SELECT COUNT(*) FROM hits WHERE d = 'NaN'"}
+{"id":"F76","group":"1. Filters (WHERE)","feature":"boolean column as predicate","file":"tests/fixtures/features/tiny.parquet","sql":"SELECT COUNT(*) FROM hits WHERE b"}
+{"id":"F77","group":"1. Filters (WHERE)","feature":"boolean = true","file":"tests/fixtures/features/tiny.parquet","sql":"SELECT COUNT(*) FROM hits WHERE b = true"}
+{"id":"F78","group":"1. Filters (WHERE)","feature":"float literal against a large BIGINT","file":"data/hits_subset_500k.parquet","sql":"SELECT COUNT(*) FROM hits WHERE UserID > 4.35e17"}
+{"id":"F79","group":"1. Filters (WHERE)","feature":"IN list mixing float and int","file":"data/hits_subset_500k.parquet","sql":"SELECT COUNT(*) FROM hits WHERE ResolutionWidth IN (1368.0, 1638)"}
+{"id":"F80","group":"1. Filters (WHERE)","feature":"contradictory filters","file":"data/hits_subset_500k.parquet","sql":"SELECT COUNT(*) FROM hits WHERE CounterID = 38 AND CounterID = 17"}
+{"id":"F81","group":"1. Filters (WHERE)","feature":"IN list with duplicates","file":"data/hits_subset_500k.parquet","sql":"SELECT COUNT(*) FROM hits WHERE TraficSourceID IN (3, 3, 3)"}
+{"id":"F82","group":"1. Filters (WHERE)","feature":"text = with non-ASCII literal","file":"data/hits_subset_500k.parquet","sql":"SELECT COUNT(*) FROM hits WHERE SearchPhrase = 'ведомосквы вместу'"}
+{"id":"F83","group":"1. Filters (WHERE)","feature":"LIKE on an integer column","file":"data/hits_subset_500k.parquet","sql":"SELECT COUNT(*) FROM hits WHERE CounterID LIKE '3%'"}
+{"id":"F84","group":"1. Filters (WHERE)","feature":"WHERE TRUE","file":"data/hits_subset_500k.parquet","sql":"SELECT COUNT(*) FROM hits WHERE true"}
+{"id":"F85","group":"1. Filters (WHERE)","feature":"filter on a row-group-pruned value (no row passes)","file":"data/hits_subset_500k.parquet","sql":"SELECT COUNT(*), SUM(ResolutionWidth) FROM hits WHERE CounterID = -5"}
+{"id":"E01","group":"2. Expressions in SELECT","feature":"column + integer, grouped","file":"data/hits_subset_500k.parquet","sql":"SELECT ResolutionWidth + 1 AS w, COUNT(*) AS c FROM hits GROUP BY w ORDER BY c DESC, w LIMIT 5"}
+{"id":"E02","group":"2. Expressions in SELECT","feature":"column + integer in a row query","file":"data/hits_subset_500k.parquet","sql":"SELECT WatchID, ResolutionWidth + 1 FROM hits ORDER BY WatchID LIMIT 5"}
+{"id":"E03","group":"2. Expressions in SELECT","feature":"column - column","file":"data/hits_subset_500k.parquet","sql":"SELECT ResolutionWidth - WindowClientWidth AS d, COUNT(*) AS c FROM hits GROUP BY d ORDER BY c DESC, d LIMIT 5"}
+{"id":"E04","group":"2. Expressions in SELECT","feature":"column * integer","file":"data/hits_subset_500k.parquet","sql":"SELECT ResolutionWidth * 2 AS w, COUNT(*) AS c FROM hits GROUP BY w ORDER BY c DESC, w LIMIT 5"}
+{"id":"E05","group":"2. Expressions in SELECT","feature":"integer division and modulo","file":"data/hits_subset_500k.parquet","sql":"SELECT UserID % 10 AS k, COUNT(*) AS c FROM hits GROUP BY k ORDER BY k"}
+{"id":"E06","group":"2. Expressions in SELECT","feature":"column + large integer (past the column's width)","file":"data/hits_subset_500k.parquet","sql":"SELECT ClientIP + 3000000000 AS k, COUNT(*) AS c FROM hits GROUP BY k ORDER BY c DESC, k LIMIT 3"}
+{"id":"E07","group":"2. Expressions in SELECT","feature":"column - integer (ClickBench Q35 form)","file":"data/hits_subset_500k.parquet","sql":"SELECT ClientIP, ClientIP - 1, ClientIP - 2, COUNT(*) AS c FROM hits GROUP BY ClientIP, ClientIP - 1, ClientIP - 2 ORDER BY c DESC, ClientIP LIMIT 5"}
+{"id":"E08","group":"2. Expressions in SELECT","feature":"constant select item","file":"data/hits_subset_500k.parquet","sql":"SELECT 1, URL, COUNT(*) AS c FROM hits GROUP BY 1, URL ORDER BY c DESC, URL LIMIT 5"}
+{"id":"E09","group":"2. Expressions in SELECT","feature":"text constant select item","file":"data/hits_subset_500k.parquet","sql":"SELECT 'x' AS tag, COUNT(*) FROM hits"}
+{"id":"E10","group":"2. Expressions in SELECT","feature":"substring()","file":"data/hits_subset_500k.parquet","sql":"SELECT substring(URL, 1, 10) AS p, COUNT(*) AS c FROM hits GROUP BY p ORDER BY c DESC, p LIMIT 5"}
+{"id":"E11","group":"2. Expressions in SELECT","feature":"concat / ||","file":"data/hits_subset_500k.parquet","sql":"SELECT MobilePhoneModel || '!' AS m, COUNT(*) AS c FROM hits GROUP BY m ORDER BY c DESC, m LIMIT 3"}
+{"id":"E12","group":"2. Expressions in SELECT","feature":"replace()","file":"data/hits_subset_500k.parquet","sql":"SELECT replace(MobilePhoneModel, 'i', 'I') AS m, COUNT(*) AS c FROM hits GROUP BY m ORDER BY c DESC, m LIMIT 3"}
+{"id":"E13","group":"2. Expressions in SELECT","feature":"regexp_replace() (ClickBench Q28)","file":"data/hits_subset_500k.parquet","sql":"SELECT REGEXP_REPLACE(Referer, '^https?://(?:www\\.)?([^/]+)/.*$', '\\1') AS k, AVG(STRLEN(Referer)) AS l, COUNT(*) AS c, MIN(Referer) FROM hits WHERE Referer <> '' GROUP BY k HAVING COUNT(*) > 1000 ORDER BY l DESC LIMIT 25"}
+{"id":"E14","group":"2. Expressions in SELECT","feature":"regexp_replace() with 'g' flag","file":"data/hits_subset_500k.parquet","sql":"SELECT regexp_replace(MobilePhoneModel, 'i', 'I', 'g') AS m, COUNT(*) AS c FROM hits GROUP BY m ORDER BY c DESC, m LIMIT 3"}
+{"id":"E15","group":"2. Expressions in SELECT","feature":"regexp_replace() of \\d (Unicode class refused)","file":"data/hits_subset_500k.parquet","sql":"SELECT regexp_replace(URL, '\\d+', 'N') AS u, COUNT(*) AS c FROM hits GROUP BY u ORDER BY c DESC, u LIMIT 3"}
+{"id":"E16","group":"2. Expressions in SELECT","feature":"regexp_replace() in a row query","file":"data/hits_subset_500k.parquet","sql":"SELECT regexp_replace(URL, 'http://', '') FROM hits ORDER BY WatchID LIMIT 3"}
+{"id":"E17","group":"2. Expressions in SELECT","feature":"regexp_extract()","file":"data/hits_subset_500k.parquet","sql":"SELECT regexp_extract(Referer, '^https?://([^/]+)', 1) AS h, COUNT(*) AS c FROM hits GROUP BY h ORDER BY c DESC, h LIMIT 5"}
+{"id":"E18","group":"2. Expressions in SELECT","feature":"split_part()","file":"data/hits_subset_500k.parquet","sql":"SELECT split_part(URL, '/', 3) AS h, COUNT(*) AS c FROM hits GROUP BY h ORDER BY c DESC, h LIMIT 5"}
+{"id":"E19","group":"2. Expressions in SELECT","feature":"lower()/upper() in SELECT","file":"data/hits_subset_500k.parquet","sql":"SELECT lower(MobilePhoneModel) AS m, COUNT(*) AS c FROM hits GROUP BY m ORDER BY c DESC, m LIMIT 3"}
+{"id":"E20","group":"2. Expressions in SELECT","feature":"CASE one WHEN, text (ClickBench Q39)","file":"data/hits_subset_500k.parquet","sql":"SELECT TraficSourceID, CASE WHEN (SearchEngineID = 0 AND AdvEngineID = 0) THEN Referer ELSE '' END AS Src, COUNT(*) AS c FROM hits GROUP BY TraficSourceID, Src ORDER BY c DESC, TraficSourceID, Src LIMIT 5"}
+{"id":"E21","group":"2. Expressions in SELECT","feature":"CASE several WHENs","file":"data/hits_subset_500k.parquet","sql":"SELECT CASE WHEN ResolutionWidth < 1000 THEN 'small' WHEN ResolutionWidth < 1500 THEN 'mid' ELSE 'big' END AS r, COUNT(*) FROM hits GROUP BY r"}
+{"id":"E22","group":"2. Expressions in SELECT","feature":"CASE returning numbers","file":"data/hits_subset_500k.parquet","sql":"SELECT SUM(CASE WHEN IsRefresh = 1 THEN 1 ELSE 0 END) FROM hits"}
+{"id":"E23","group":"2. Expressions in SELECT","feature":"CASE without ELSE (NULL)","file":"data/hits_subset_500k.parquet","sql":"SELECT CASE WHEN AdvEngineID = 2 THEN URL END AS u, COUNT(*) AS c FROM hits GROUP BY u ORDER BY c DESC, u LIMIT 3"}
+{"id":"E24","group":"2. Expressions in SELECT","feature":"CASE x WHEN v (simple form)","file":"data/hits_subset_500k.parquet","sql":"SELECT CASE TraficSourceID WHEN -1 THEN 'none' ELSE 'some' END AS t, COUNT(*) FROM hits GROUP BY t"}
+{"id":"E25","group":"2. Expressions in SELECT","feature":"COALESCE","file":"tests/fixtures/features/tiny.parquet","sql":"SELECT coalesce(n, 0) AS n0, COUNT(*) FROM hits GROUP BY n0"}
+{"id":"E26","group":"2. Expressions in SELECT","feature":"NULLIF","file":"tests/fixtures/features/tiny.parquet","sql":"SELECT COUNT(nullif(s, '')) FROM hits"}
+{"id":"E27","group":"2. Expressions in SELECT","feature":"DATE_TRUNC('minute', toDateTime()) (ClickBench Q43)","file":"data/hits_subset_500k.parquet","sql":"SELECT DATE_TRUNC('minute', toDateTime(EventTime)) AS M, COUNT(*) AS c FROM hits GROUP BY M ORDER BY M LIMIT 5","duckdb":"SELECT CAST(epoch(date_trunc('minute', make_timestamp(EventTime * 1000000))) AS BIGINT) AS M, COUNT(*) AS c FROM hits GROUP BY M ORDER BY M LIMIT 5"}
+{"id":"E28","group":"2. Expressions in SELECT","feature":"extract(minute FROM toDateTime()) (ClickBench Q19)","file":"data/hits_subset_500k.parquet","sql":"SELECT extract(minute FROM toDateTime(EventTime)) AS m, COUNT(*) AS c FROM hits GROUP BY m ORDER BY m","duckdb":"SELECT extract(minute FROM make_timestamp(EventTime * 1000000)) AS m, COUNT(*) AS c FROM hits GROUP BY m ORDER BY m"}
+{"id":"E29","group":"2. Expressions in SELECT","feature":"date_trunc('hour', ...)","file":"data/hits_subset_500k.parquet","sql":"SELECT date_trunc('hour', to_timestamp(EventTime)) AS h, COUNT(*) AS c FROM hits GROUP BY h ORDER BY h LIMIT 5"}
+{"id":"E30","group":"2. Expressions in SELECT","feature":"extract(hour FROM ...)","file":"data/hits_subset_500k.parquet","sql":"SELECT extract(hour FROM to_timestamp(EventTime)) AS h, COUNT(*) AS c FROM hits GROUP BY h ORDER BY h"}
+{"id":"E31","group":"2. Expressions in SELECT","feature":"date_trunc('minute', to_timestamp()) (DuckDB spelling)","file":"data/hits_subset_500k.parquet","sql":"SELECT date_trunc('minute', to_timestamp(EventTime)) AS m, COUNT(*) AS c FROM hits GROUP BY m ORDER BY m LIMIT 5"}
+{"id":"E32","group":"2. Expressions in SELECT","feature":"strftime()","file":"data/hits_subset_500k.parquet","sql":"SELECT strftime(to_timestamp(EventTime), '%H') AS h, COUNT(*) AS c FROM hits GROUP BY h ORDER BY h"}
+{"id":"E33","group":"2. Expressions in SELECT","feature":"CAST in SELECT","file":"data/hits_subset_500k.parquet","sql":"SELECT CAST(ResolutionWidth AS VARCHAR) AS w, COUNT(*) AS c FROM hits GROUP BY w ORDER BY c DESC, w LIMIT 3"}
+{"id":"E34","group":"2. Expressions in SELECT","feature":"hash()","file":"data/hits_subset_500k.parquet","sql":"SELECT hash(URL) AS h, COUNT(*) AS c FROM hits GROUP BY h ORDER BY c DESC, h LIMIT 3"}
+{"id":"E35","group":"2. Expressions in SELECT","feature":"length() of text (DuckDB counts characters)","file":"data/hits_subset_500k.parquet","sql":"SELECT SUM(length(Title)) FROM hits"}
+{"id":"E36","group":"2. Expressions in SELECT","feature":"strlen() (bytes)","file":"data/hits_subset_500k.parquet","sql":"SELECT SUM(strlen(Title)), AVG(strlen(URL)) FROM hits"}
+{"id":"E37","group":"2. Expressions in SELECT","feature":"length() of ASCII text","file":"data/hits_subset_500k.parquet","sql":"SELECT CounterID, AVG(length(URL)) AS l, COUNT(*) AS c FROM hits WHERE URL <> '' GROUP BY CounterID HAVING COUNT(*) > 5 ORDER BY l DESC LIMIT 5"}
+{"id":"E38","group":"2. Expressions in SELECT","feature":"expression over aggregates (/)","file":"data/hits_subset_500k.parquet","sql":"SELECT SUM(ResolutionWidth) / COUNT(*) FROM hits"}
+{"id":"E39","group":"2. Expressions in SELECT","feature":"expression over aggregates (+)","file":"data/hits_subset_500k.parquet","sql":"SELECT COUNT(*) + 1 FROM hits"}
+{"id":"E40","group":"2. Expressions in SELECT","feature":"function of an aggregate (round)","file":"data/hits_subset_500k.parquet","sql":"SELECT round(AVG(ResolutionWidth), 2) FROM hits"}
+{"id":"E41","group":"2. Expressions in SELECT","feature":"unary minus on a column","file":"data/hits_subset_500k.parquet","sql":"SELECT -ResolutionWidth AS w, COUNT(*) AS c FROM hits GROUP BY w ORDER BY c DESC, w LIMIT 3"}
+{"id":"E42","group":"2. Expressions in SELECT","feature":"abs()","file":"data/hits_subset_500k.parquet","sql":"SELECT abs(TraficSourceID) AS t, COUNT(*) AS c FROM hits GROUP BY t ORDER BY t"}
+{"id":"E43","group":"2. Expressions in SELECT","feature":"SELECT * row query","file":"data/hits_subset_500k.parquet","sql":"SELECT * FROM hits WHERE URL LIKE '%google%' ORDER BY EventTime, WatchID LIMIT 3"}
+{"id":"E44","group":"2. Expressions in SELECT","feature":"column alias in a row query","file":"data/hits_subset_500k.parquet","sql":"SELECT URL AS u, WatchID AS w FROM hits ORDER BY w LIMIT 3"}
+{"id":"E45","group":"2. Expressions in SELECT","feature":"duplicate select items","file":"data/hits_subset_500k.parquet","sql":"SELECT CounterID, CounterID, COUNT(*), COUNT(*) FROM hits GROUP BY CounterID ORDER BY CounterID"}
+{"id":"A01","group":"3. Aggregates","feature":"COUNT(*)","file":"data/hits_subset_500k.parquet","sql":"SELECT COUNT(*) FROM hits"}
+{"id":"A02","group":"3. Aggregates","feature":"COUNT(col) skips NULLs","file":"tests/fixtures/features/tiny.parquet","sql":"SELECT COUNT(n), COUNT(s), COUNT(*) FROM hits"}
+{"id":"A03","group":"3. Aggregates","feature":"COUNT(1)","file":"data/hits_subset_500k.parquet","sql":"SELECT COUNT(1) FROM hits"}
+{"id":"A04","group":"3. Aggregates","feature":"COUNT(DISTINCT col)","file":"data/hits_subset_500k.parquet","sql":"SELECT COUNT(DISTINCT UserID) FROM hits"}
+{"id":"A05","group":"3. Aggregates","feature":"COUNT(DISTINCT text)","file":"data/hits_subset_500k.parquet","sql":"SELECT COUNT(DISTINCT SearchPhrase) FROM hits"}
+{"id":"A06","group":"3. Aggregates","feature":"two COUNT(DISTINCT) in one query","file":"data/hits_subset_500k.parquet","sql":"SELECT COUNT(DISTINCT UserID), COUNT(DISTINCT SearchPhrase) FROM hits"}
+{"id":"A07","group":"3. Aggregates","feature":"COUNT(DISTINCT) beside other aggregates, grouped (Q10)","file":"data/hits_subset_500k.parquet","sql":"SELECT RegionID, SUM(AdvEngineID), COUNT(*) AS c, AVG(ResolutionWidth), COUNT(DISTINCT UserID) FROM hits GROUP BY RegionID ORDER BY c DESC LIMIT 10"}
+{"id":"A08","group":"3. Aggregates","feature":"two COUNT(DISTINCT) grouped","file":"data/hits_subset_500k.parquet","sql":"SELECT RegionID, COUNT(DISTINCT UserID), COUNT(DISTINCT URL) FROM hits GROUP BY RegionID ORDER BY RegionID LIMIT 10"}
+{"id":"A09","group":"3. Aggregates","feature":"COUNT(DISTINCT) skips NULLs","file":"tests/fixtures/features/tiny.parquet","sql":"SELECT COUNT(DISTINCT n), COUNT(DISTINCT s), COUNT(DISTINCT g) FROM hits"}
+{"id":"A10","group":"3. Aggregates","feature":"SUM, AVG, MIN, MAX of integers","file":"data/hits_subset_500k.parquet","sql":"SELECT SUM(ResolutionWidth), AVG(ResolutionWidth), MIN(ResolutionWidth), MAX(ResolutionWidth) FROM hits"}
+{"id":"A11","group":"3. Aggregates","feature":"AVG of a 64-bit column","file":"data/hits_subset_500k.parquet","sql":"SELECT AVG(UserID) FROM hits"}
+{"id":"A12","group":"3. Aggregates","feature":"SUM past INT64","file":"data/hits_subset_500k.parquet","sql":"SELECT SUM(WatchID) FROM hits"}
+{"id":"A13","group":"3. Aggregates","feature":"MIN/MAX of text","file":"data/hits_subset_500k.parquet","sql":"SELECT MIN(URL), MAX(URL), MIN(SearchPhrase) FROM hits"}
+{"id":"A14","group":"3. Aggregates","feature":"MIN/MAX from the footer (Q6)","file":"data/hits_subset_500k.parquet","sql":"SELECT MIN(EventDate), MAX(EventDate) FROM hits"}
+{"id":"A15","group":"3. Aggregates","feature":"SUM/AVG/MIN/MAX of a float column with NULLs","file":"tests/fixtures/features/tiny.parquet","sql":"SELECT SUM(f), AVG(f), MIN(f), MAX(f) FROM hits"}
+{"id":"A16","group":"3. Aggregates","feature":"MIN/MAX of floats with NaN","file":"tests/fixtures/features/tiny.parquet","sql":"SELECT MIN(d), MAX(d) FROM hits"}
+{"id":"A17","group":"3. Aggregates","feature":"SUM/AVG of NULL-holding BIGINT","file":"tests/fixtures/features/tiny.parquet","sql":"SELECT SUM(n), AVG(n), MIN(n), MAX(n) FROM hits"}
+{"id":"A18","group":"3. Aggregates","feature":"aggregates over no rows","file":"data/hits_subset_500k.parquet","sql":"SELECT COUNT(*), COUNT(URL), SUM(ResolutionWidth), MIN(URL), AVG(ResolutionWidth) FROM hits WHERE CounterID = 999999"}
+{"id":"A19","group":"3. Aggregates","feature":"aggregates over an all-NULL column","file":"tests/fixtures/features/allnull.parquet","sql":"SELECT COUNT(z), SUM(z), MIN(z), MAX(z), COUNT(*) FROM hits"}
+{"id":"A20","group":"3. Aggregates","feature":"MIN/MAX of an all-NULL text column","file":"tests/fixtures/features/allnull.parquet","sql":"SELECT MIN(t), MAX(t), COUNT(t) FROM hits"}
+{"id":"A21","group":"3. Aggregates","feature":"MIN/MAX of an all-NULL text column with an empty dictionary","file":"tests/fixtures/duckdb/parquet-testing/date-with-timezone-int64.parquet","sql":"SELECT COUNT(*), COUNT(COL_VARIANT), MIN(COL_VARIANT), MAX(COL_VARIANT) FROM hits"}
+{"id":"A22","group":"3. Aggregates","feature":"any_value()","file":"data/hits_subset_500k.parquet","sql":"SELECT CounterID, any_value(CounterID) FROM hits GROUP BY CounterID ORDER BY CounterID"}
+{"id":"A23","group":"3. Aggregates","feature":"arg_max()","file":"data/hits_subset_500k.parquet","sql":"SELECT arg_max(WatchID, WatchID) FROM hits"}
+{"id":"A24","group":"3. Aggregates","feature":"arg_min()","file":"data/hits_subset_500k.parquet","sql":"SELECT arg_min(WatchID, WatchID) FROM hits"}
+{"id":"A25","group":"3. Aggregates","feature":"approx_count_distinct()","file":"data/hits_subset_500k.parquet","sql":"SELECT approx_count_distinct(UserID), approx_count_distinct(URL) FROM hits"}
+{"id":"A26","group":"3. Aggregates","feature":"approx_count_distinct() grouped","file":"data/hits_subset_500k.parquet","sql":"SELECT RegionID, approx_count_distinct(UserID) AS u FROM hits GROUP BY RegionID ORDER BY RegionID LIMIT 10"}
+{"id":"A27","group":"3. Aggregates","feature":"median()","file":"data/hits_subset_500k.parquet","sql":"SELECT median(ResolutionWidth) FROM hits"}
+{"id":"A28","group":"3. Aggregates","feature":"quantile_cont()","file":"data/hits_subset_500k.parquet","sql":"SELECT quantile_cont(ResolutionWidth, 0.9) FROM hits"}
+{"id":"A29","group":"3. Aggregates","feature":"quantile_disc()","file":"data/hits_subset_500k.parquet","sql":"SELECT quantile_disc(ResolutionWidth, 0.9) FROM hits"}
+{"id":"A30","group":"3. Aggregates","feature":"approx_quantile()","file":"data/hits_subset_500k.parquet","sql":"SELECT approx_quantile(ResolutionWidth, 0.5) FROM hits","check":"count"}
+{"id":"A31","group":"3. Aggregates","feature":"stddev_samp()","file":"data/hits_subset_500k.parquet","sql":"SELECT stddev_samp(ResolutionWidth) FROM hits"}
+{"id":"A32","group":"3. Aggregates","feature":"var_pop()","file":"data/hits_subset_500k.parquet","sql":"SELECT var_pop(ResolutionWidth) FROM hits"}
+{"id":"A33","group":"3. Aggregates","feature":"string_agg()","file":"tests/fixtures/features/tiny.parquet","sql":"SELECT string_agg(s, ',' ORDER BY id) FROM hits"}
+{"id":"A34","group":"3. Aggregates","feature":"list()","file":"tests/fixtures/features/tiny.parquet","sql":"SELECT list(id ORDER BY id) FROM hits"}
+{"id":"A35","group":"3. Aggregates","feature":"bool_and() / bool_or()","file":"tests/fixtures/features/tiny.parquet","sql":"SELECT bool_and(b), bool_or(b) FROM hits"}
+{"id":"A36","group":"3. Aggregates","feature":"FILTER clause","file":"data/hits_subset_500k.parquet","sql":"SELECT COUNT(*) FILTER (WHERE IsRefresh = 1), COUNT(*) FROM hits"}
+{"id":"A37","group":"3. Aggregates","feature":"SUM(col + k), small k (Q29)","file":"data/hits_subset_500k.parquet","sql":"SELECT SUM(ResolutionWidth), SUM(ResolutionWidth + 1), SUM(ResolutionWidth + 89) FROM hits"}
+{"id":"A38","group":"3. Aggregates","feature":"SUM(col + k) with NULLs","file":"tests/fixtures/features/tiny.parquet","sql":"SELECT SUM(n + 1), SUM(n - 3) FROM hits"}
+{"id":"A39","group":"3. Aggregates","feature":"SUM(col + k), large k","file":"data/hits_subset_500k.parquet","sql":"SELECT SUM(ResolutionWidth + 1000), SUM(ResolutionWidth - 200) FROM hits"}
+{"id":"A40","group":"3. Aggregates","feature":"COUNT(col + k)","file":"tests/fixtures/features/tiny.parquet","sql":"SELECT COUNT(id + 1), COUNT(n + 5) FROM hits"}
+{"id":"A41","group":"3. Aggregates","feature":"MIN/MAX/AVG(col + k)","file":"data/hits_subset_500k.parquet","sql":"SELECT MIN(ResolutionWidth + 5), MAX(ResolutionWidth - 5), AVG(ResolutionWidth + 2) FROM hits"}
+{"id":"A42","group":"3. Aggregates","feature":"SUM/AVG/MIN of float col + k","file":"tests/fixtures/features/tiny.parquet","sql":"SELECT SUM(f + 1), AVG(f + 1), MIN(f + 1), MAX(f - 1) FROM hits"}
+{"id":"A43","group":"3. Aggregates","feature":"COUNT(DISTINCT col + k)","file":"data/hits_subset_500k.parquet","sql":"SELECT COUNT(DISTINCT ResolutionWidth + 1), COUNT(DISTINCT ResolutionWidth) FROM hits"}
+{"id":"A44","group":"3. Aggregates","feature":"AVG(length(col)) (bytes)","file":"data/hits_subset_500k.parquet","sql":"SELECT AVG(strlen(URL)) FROM hits"}
+{"id":"A45","group":"3. Aggregates","feature":"SUM(col * k)","file":"data/hits_subset_500k.parquet","sql":"SELECT SUM(ResolutionWidth * 2) FROM hits"}
+{"id":"A46","group":"3. Aggregates","feature":"SUM(DISTINCT col)","file":"data/hits_subset_500k.parquet","sql":"SELECT SUM(DISTINCT ResolutionWidth) FROM hits"}
+{"id":"A47","group":"3. Aggregates","feature":"AVG(DISTINCT col)","file":"data/hits_subset_500k.parquet","sql":"SELECT AVG(DISTINCT ResolutionWidth) FROM hits"}
+{"id":"A48","group":"3. Aggregates","feature":"COUNT(DISTINCT expression)","file":"data/hits_subset_500k.parquet","sql":"SELECT COUNT(DISTINCT strlen(URL)) FROM hits"}
+{"id":"A49","group":"3. Aggregates","feature":"COUNT(DISTINCT float) with NaN and -0.0","file":"tests/fixtures/features/tiny.parquet","sql":"SELECT COUNT(DISTINCT f), COUNT(DISTINCT d) FROM hits"}
+{"id":"A50","group":"3. Aggregates","feature":"SUM of text","file":"data/hits_subset_500k.parquet","sql":"SELECT SUM(URL) FROM hits"}
+{"id":"A51","group":"3. Aggregates","feature":"first() / last()","file":"tests/fixtures/features/tiny.parquet","sql":"SELECT first(id ORDER BY id), last(id ORDER BY id) FROM hits"}
+{"id":"A52","group":"3. Aggregates","feature":"SUM of a 64-bit column whose sum fits","file":"data/hits_subset_500k.parquet","sql":"SELECT SUM(EventTime - 1373832000) FROM hits"}
+{"id":"G01","group":"4. Grouping","feature":"GROUP BY one integer column","file":"data/hits_subset_500k.parquet","sql":"SELECT AdvEngineID, COUNT(*) FROM hits WHERE AdvEngineID <> 0 GROUP BY AdvEngineID ORDER BY COUNT(*) DESC"}
+{"id":"G02","group":"4. Grouping","feature":"GROUP BY two columns","file":"data/hits_subset_500k.parquet","sql":"SELECT MobilePhone, MobilePhoneModel, COUNT(DISTINCT UserID) AS u FROM hits WHERE MobilePhoneModel <> '' GROUP BY MobilePhone, MobilePhoneModel ORDER BY u DESC LIMIT 10"}
+{"id":"G03","group":"4. Grouping","feature":"GROUP BY text column","file":"data/hits_subset_500k.parquet","sql":"SELECT SearchPhrase, COUNT(*) AS c FROM hits WHERE SearchPhrase <> '' GROUP BY SearchPhrase ORDER BY c DESC LIMIT 10"}
+{"id":"G04","group":"4. Grouping","feature":"GROUP BY expression","file":"data/hits_subset_500k.parquet","sql":"SELECT strlen(MobilePhoneModel) AS l, COUNT(*) FROM hits GROUP BY strlen(MobilePhoneModel) ORDER BY l"}
+{"id":"G05","group":"4. Grouping","feature":"GROUP BY ordinal","file":"data/hits_subset_500k.parquet","sql":"SELECT TraficSourceID, COUNT(*) FROM hits GROUP BY 1 ORDER BY 1"}
+{"id":"G06","group":"4. Grouping","feature":"GROUP BY ALL","file":"data/hits_subset_500k.parquet","sql":"SELECT TraficSourceID, COUNT(*) FROM hits GROUP BY ALL ORDER BY 1"}
+{"id":"G07","group":"4. Grouping","feature":"GROUP BY alias","file":"data/hits_subset_500k.parquet","sql":"SELECT TraficSourceID AS t, COUNT(*) FROM hits GROUP BY t ORDER BY t"}
+{"id":"G08","group":"4. Grouping","feature":"GROUP BY a column not selected","file":"data/hits_subset_500k.parquet","sql":"SELECT COUNT(*) AS c FROM hits GROUP BY TraficSourceID ORDER BY c"}
+{"id":"G09","group":"4. Grouping","feature":"GROUP BY without aggregates (distinct keys)","file":"data/hits_subset_500k.parquet","sql":"SELECT TraficSourceID FROM hits GROUP BY TraficSourceID ORDER BY TraficSourceID"}
+{"id":"G10","group":"4. Grouping","feature":"GROUP BY with NULL keys","file":"tests/fixtures/features/tiny.parquet","sql":"SELECT g, COUNT(*), SUM(n) FROM hits GROUP BY g ORDER BY g"}
+{"id":"G11","group":"4. Grouping","feature":"GROUP BY float with NaN and -0.0","file":"tests/fixtures/features/tiny.parquet","sql":"SELECT f, COUNT(*) FROM hits GROUP BY f ORDER BY f"}
+{"id":"G12","group":"4. Grouping","feature":"GROUP BY boolean","file":"tests/fixtures/features/tiny.parquet","sql":"SELECT b, COUNT(*) FROM hits GROUP BY b ORDER BY b"}
+{"id":"G13","group":"4. Grouping","feature":"HAVING COUNT(*) > n","file":"data/hits_subset_500k.parquet","sql":"SELECT RegionID, COUNT(*) AS c FROM hits GROUP BY RegionID HAVING COUNT(*) > 10000 ORDER BY RegionID"}
+{"id":"G14","group":"4. Grouping","feature":"HAVING COUNT(*) range","file":"data/hits_subset_500k.parquet","sql":"SELECT RegionID, COUNT(*) AS c FROM hits GROUP BY RegionID HAVING COUNT(*) >= 100 AND COUNT(*) < 1000 ORDER BY RegionID"}
+{"id":"G15","group":"4. Grouping","feature":"HAVING on an alias","file":"data/hits_subset_500k.parquet","sql":"SELECT RegionID, COUNT(*) AS c FROM hits GROUP BY RegionID HAVING c > 10000 ORDER BY RegionID"}
+{"id":"G16","group":"4. Grouping","feature":"HAVING SUM(...) > n","file":"data/hits_subset_500k.parquet","sql":"SELECT RegionID, SUM(IsRefresh) AS r FROM hits GROUP BY RegionID HAVING SUM(IsRefresh) > 100 ORDER BY RegionID"}
+{"id":"G17","group":"4. Grouping","feature":"HAVING AVG(...)","file":"data/hits_subset_500k.parquet","sql":"SELECT RegionID, AVG(ResolutionWidth) AS w FROM hits GROUP BY RegionID HAVING AVG(ResolutionWidth) > 1500 ORDER BY RegionID"}
+{"id":"G18","group":"4. Grouping","feature":"HAVING COUNT(*) <> n","file":"data/hits_subset_500k.parquet","sql":"SELECT RegionID, COUNT(*) AS c FROM hits GROUP BY RegionID HAVING COUNT(*) <> 1 ORDER BY RegionID LIMIT 5"}
+{"id":"G19","group":"4. Grouping","feature":"HAVING COUNT(DISTINCT ...)","file":"data/hits_subset_500k.parquet","sql":"SELECT RegionID, COUNT(DISTINCT UserID) AS u FROM hits GROUP BY RegionID HAVING COUNT(DISTINCT UserID) > 1000 ORDER BY RegionID"}
+{"id":"G20","group":"4. Grouping","feature":"HAVING with OR","file":"data/hits_subset_500k.parquet","sql":"SELECT RegionID, COUNT(*) AS c FROM hits GROUP BY RegionID HAVING COUNT(*) > 10000 OR COUNT(*) = 1 ORDER BY RegionID LIMIT 5"}
+{"id":"G21","group":"4. Grouping","feature":"GROUPING SETS","file":"data/hits_subset_500k.parquet","sql":"SELECT TraficSourceID, IsRefresh, COUNT(*) FROM hits GROUP BY GROUPING SETS ((TraficSourceID), (IsRefresh)) ORDER BY 1, 2"}
+{"id":"G22","group":"4. Grouping","feature":"ROLLUP","file":"data/hits_subset_500k.parquet","sql":"SELECT TraficSourceID, IsRefresh, COUNT(*) FROM hits GROUP BY ROLLUP (TraficSourceID, IsRefresh) ORDER BY 1, 2"}
+{"id":"G23","group":"4. Grouping","feature":"CUBE","file":"data/hits_subset_500k.parquet","sql":"SELECT TraficSourceID, IsRefresh, COUNT(*) FROM hits GROUP BY CUBE (TraficSourceID, IsRefresh) ORDER BY 1, 2"}
+{"id":"G24","group":"4. Grouping","feature":"SELECT DISTINCT","file":"data/hits_subset_500k.parquet","sql":"SELECT DISTINCT TraficSourceID FROM hits ORDER BY TraficSourceID"}
+{"id":"G25","group":"4. Grouping","feature":"SELECT DISTINCT two columns","file":"data/hits_subset_500k.parquet","sql":"SELECT DISTINCT TraficSourceID, IsRefresh FROM hits ORDER BY 1, 2"}
+{"id":"G26","group":"4. Grouping","feature":"DISTINCT ON","file":"data/hits_subset_500k.parquet","sql":"SELECT DISTINCT ON (TraficSourceID) TraficSourceID, WatchID FROM hits ORDER BY TraficSourceID, WatchID"}
+{"id":"G27","group":"4. Grouping","feature":"GROUP BY UserID (high cardinality, Q16)","file":"data/hits_subset_500k.parquet","sql":"SELECT UserID, COUNT(*) FROM hits GROUP BY UserID ORDER BY COUNT(*) DESC LIMIT 10"}
+{"id":"G28","group":"4. Grouping","feature":"GROUP BY with LIMIT and no ORDER BY","file":"data/hits_subset_500k.parquet","sql":"SELECT UserID, SearchPhrase, COUNT(*) FROM hits GROUP BY UserID, SearchPhrase LIMIT 10","check":"count"}
+{"id":"G29","group":"4. Grouping","feature":"GROUP BY CASE expression (alias)","file":"data/hits_subset_500k.parquet","sql":"SELECT CASE WHEN AdvEngineID = 0 THEN URL ELSE '' END AS u, COUNT(*) AS c FROM hits GROUP BY u ORDER BY c DESC, u LIMIT 3"}
+{"id":"O01","group":"5. Ordering","feature":"ORDER BY several keys (row query)","file":"data/hits_subset_500k.parquet","sql":"SELECT SearchPhrase FROM hits WHERE SearchPhrase <> '' ORDER BY EventTime, SearchPhrase LIMIT 10"}
+{"id":"O02","group":"5. Ordering","feature":"ORDER BY DESC text (row query)","file":"data/hits_subset_500k.parquet","sql":"SELECT SearchPhrase FROM hits WHERE SearchPhrase <> '' ORDER BY SearchPhrase DESC LIMIT 5"}
+{"id":"O03","group":"5. Ordering","feature":"ORDER BY expression (row query)","file":"data/hits_subset_500k.parquet","sql":"SELECT WatchID FROM hits ORDER BY WatchID + 1 LIMIT 5"}
+{"id":"O04","group":"5. Ordering","feature":"ORDER BY expression (grouped)","file":"data/hits_subset_500k.parquet","sql":"SELECT ResolutionWidth, COUNT(*) AS c FROM hits GROUP BY ResolutionWidth ORDER BY ResolutionWidth + 1 LIMIT 5"}
+{"id":"O05","group":"5. Ordering","feature":"ORDER BY alias","file":"data/hits_subset_500k.parquet","sql":"SELECT URL AS u FROM hits ORDER BY u LIMIT 5"}
+{"id":"O06","group":"5. Ordering","feature":"ORDER BY ordinal","file":"data/hits_subset_500k.parquet","sql":"SELECT URL, WatchID FROM hits ORDER BY 2 DESC LIMIT 5"}
+{"id":"O07","group":"5. Ordering","feature":"ORDER BY an aggregate not selected","file":"data/hits_subset_500k.parquet","sql":"SELECT RegionID FROM hits GROUP BY RegionID ORDER BY COUNT(*) DESC, RegionID LIMIT 5"}
+{"id":"O08","group":"5. Ordering","feature":"ORDER BY a column not selected","file":"data/hits_subset_500k.parquet","sql":"SELECT URL FROM hits WHERE URL <> '' ORDER BY EventTime LIMIT 5"}
+{"id":"O09","group":"5. Ordering","feature":"default NULL order (ASC)","file":"tests/fixtures/features/tiny.parquet","sql":"SELECT id, n FROM hits ORDER BY n, id"}
+{"id":"O10","group":"5. Ordering","feature":"default NULL order (DESC)","file":"tests/fixtures/features/tiny.parquet","sql":"SELECT id, n FROM hits ORDER BY n DESC, id"}
+{"id":"O11","group":"5. Ordering","feature":"NULLS FIRST","file":"tests/fixtures/features/tiny.parquet","sql":"SELECT id, n FROM hits ORDER BY n NULLS FIRST, id"}
+{"id":"O12","group":"5. Ordering","feature":"NULLS LAST on DESC","file":"tests/fixtures/features/tiny.parquet","sql":"SELECT id, n FROM hits ORDER BY n DESC NULLS LAST, id"}
+{"id":"O13","group":"5. Ordering","feature":"ORDER BY text with NULLs (grouped)","file":"tests/fixtures/features/tiny.parquet","sql":"SELECT s, COUNT(*) FROM hits GROUP BY s ORDER BY s DESC"}
+{"id":"O14","group":"5. Ordering","feature":"ORDER BY float with NaN and -0.0","file":"tests/fixtures/features/tiny.parquet","sql":"SELECT id, d FROM hits ORDER BY d, id"}
+{"id":"O15","group":"5. Ordering","feature":"LIMIT without ORDER BY","file":"data/hits_subset_500k.parquet","sql":"SELECT URL FROM hits LIMIT 5","check":"count"}
+{"id":"O16","group":"5. Ordering","feature":"LIMIT ... OFFSET","file":"data/hits_subset_500k.parquet","sql":"SELECT URL, COUNT(*) AS c FROM hits GROUP BY URL ORDER BY c DESC, URL LIMIT 5 OFFSET 100"}
+{"id":"O17","group":"5. Ordering","feature":"OFFSET ... LIMIT (either order)","file":"data/hits_subset_500k.parquet","sql":"SELECT URL, COUNT(*) AS c FROM hits GROUP BY URL ORDER BY c DESC, URL OFFSET 100 LIMIT 5","duckdb":"SELECT URL, COUNT(*) AS c FROM hits GROUP BY URL ORDER BY c DESC, URL LIMIT 5 OFFSET 100"}
+{"id":"O18","group":"5. Ordering","feature":"OFFSET without LIMIT","file":"data/hits_subset_500k.parquet","sql":"SELECT TraficSourceID, COUNT(*) AS c FROM hits GROUP BY TraficSourceID ORDER BY TraficSourceID OFFSET 5"}
+{"id":"O19","group":"5. Ordering","feature":"LIMIT 0","file":"data/hits_subset_500k.parquet","sql":"SELECT URL FROM hits ORDER BY URL LIMIT 0"}
+{"id":"O20","group":"5. Ordering","feature":"LIMIT 0 on an aggregate","file":"data/hits_subset_500k.parquet","sql":"SELECT COUNT(*) FROM hits LIMIT 0"}
+{"id":"O21","group":"5. Ordering","feature":"top-k with ties at the cut","file":"data/hits_subset_500k.parquet","sql":"SELECT TraficSourceID, IsRefresh, COUNT(*) AS c FROM hits GROUP BY TraficSourceID, IsRefresh ORDER BY c DESC LIMIT 3"}
+{"id":"O22","group":"5. Ordering","feature":"top-k rows by a 64-bit key","file":"data/hits_subset_500k.parquet","sql":"SELECT WatchID, URL FROM hits ORDER BY WatchID DESC LIMIT 5"}
+{"id":"O23","group":"5. Ordering","feature":"ORDER BY in an ungrouped aggregate","file":"data/hits_subset_500k.parquet","sql":"SELECT SUM(ResolutionWidth) FROM hits ORDER BY 1 LIMIT 5"}
+{"id":"O24","group":"5. Ordering","feature":"ORDER BY without LIMIT, grouped (all groups)","file":"data/hits_subset_500k.parquet","sql":"SELECT RegionID, COUNT(*) AS c FROM hits GROUP BY RegionID ORDER BY c DESC, RegionID"}
+{"id":"O25","group":"5. Ordering","feature":"large OFFSET past the end","file":"data/hits_subset_500k.parquet","sql":"SELECT URL FROM hits ORDER BY WatchID LIMIT 5 OFFSET 600000"}
+{"id":"S01","group":"6. Query shapes","feature":"subquery in FROM","file":"data/hits_subset_500k.parquet","sql":"SELECT COUNT(*) FROM (SELECT * FROM hits WHERE AdvEngineID <> 0) t"}
+{"id":"S02","group":"6. Query shapes","feature":"scalar subquery","file":"data/hits_subset_500k.parquet","sql":"SELECT COUNT(*) FROM hits WHERE ResolutionWidth > (SELECT AVG(ResolutionWidth) FROM hits)"}
+{"id":"S03","group":"6. Query shapes","feature":"CTE (WITH)","file":"data/hits_subset_500k.parquet","sql":"WITH t AS (SELECT RegionID, COUNT(*) AS c FROM hits GROUP BY RegionID) SELECT COUNT(*) FROM t WHERE c > 100"}
+{"id":"S04","group":"6. Query shapes","feature":"INNER JOIN (self-join)","file":"data/hits_subset_500k.parquet","sql":"SELECT COUNT(*) FROM hits a JOIN hits b ON a.WatchID = b.WatchID"}
+{"id":"S05","group":"6. Query shapes","feature":"LEFT JOIN","file":"data/hits_subset_500k.parquet","sql":"SELECT COUNT(*) FROM hits a LEFT JOIN (SELECT DISTINCT RegionID FROM hits WHERE RegionID < 100) b ON a.RegionID = b.RegionID"}
+{"id":"S06","group":"6. Query shapes","feature":"RIGHT / FULL OUTER JOIN","file":"data/hits_subset_500k.parquet","sql":"SELECT COUNT(*) FROM (SELECT DISTINCT RegionID FROM hits) a FULL OUTER JOIN (SELECT DISTINCT RegionID FROM hits WHERE RegionID < 100) b ON a.RegionID = b.RegionID"}
+{"id":"S07","group":"6. Query shapes","feature":"CROSS JOIN","file":"data/hits_subset_500k.parquet","sql":"SELECT COUNT(*) FROM (SELECT DISTINCT TraficSourceID FROM hits) a CROSS JOIN (SELECT DISTINCT IsRefresh FROM hits) b"}
+{"id":"S08","group":"6. Query shapes","feature":"SEMI / ANTI JOIN","file":"data/hits_subset_500k.parquet","sql":"SELECT COUNT(*) FROM hits a SEMI JOIN (SELECT UserID FROM hits WHERE MobilePhoneModel = 'iPhone') b ON a.UserID = b.UserID"}
+{"id":"S09","group":"6. Query shapes","feature":"UNION ALL","file":"data/hits_subset_500k.parquet","sql":"SELECT COUNT(*) FROM hits WHERE AdvEngineID = 2 UNION ALL SELECT COUNT(*) FROM hits WHERE AdvEngineID = 0"}
+{"id":"S10","group":"6. Query shapes","feature":"UNION / INTERSECT / EXCEPT","file":"data/hits_subset_500k.parquet","sql":"SELECT TraficSourceID FROM hits WHERE IsRefresh = 1 INTERSECT SELECT TraficSourceID FROM hits WHERE AdvEngineID <> 0 ORDER BY 1"}
+{"id":"S11","group":"6. Query shapes","feature":"window function (ROW_NUMBER)","file":"data/hits_subset_500k.parquet","sql":"SELECT RegionID, c, row_number() OVER (ORDER BY c DESC, RegionID) AS r FROM (SELECT RegionID, COUNT(*) AS c FROM hits GROUP BY RegionID) ORDER BY r LIMIT 5"}
+{"id":"S12","group":"6. Query shapes","feature":"window over a GROUP BY (RANK)","file":"data/hits_subset_500k.parquet","sql":"SELECT RegionID, COUNT(*) AS c, rank() OVER (ORDER BY COUNT(*) DESC) AS r FROM hits GROUP BY RegionID ORDER BY r, RegionID LIMIT 5"}
+{"id":"S13","group":"6. Query shapes","feature":"QUALIFY","file":"data/hits_subset_500k.parquet","sql":"SELECT RegionID, UserID, COUNT(*) AS c FROM hits GROUP BY RegionID, UserID QUALIFY row_number() OVER (PARTITION BY RegionID ORDER BY COUNT(*) DESC, UserID) = 1 ORDER BY RegionID LIMIT 5"}
+{"id":"S14","group":"6. Query shapes","feature":"PIVOT","file":"data/hits_subset_500k.parquet","sql":"PIVOT (SELECT TraficSourceID, IsRefresh FROM hits) ON IsRefresh USING COUNT(*) ORDER BY TraficSourceID"}
+{"id":"S15","group":"6. Query shapes","feature":"USING SAMPLE","file":"data/hits_subset_500k.parquet","sql":"SELECT COUNT(*) FROM hits USING SAMPLE 10%","check":"count"}
+{"id":"S16","group":"6. Query shapes","feature":"SELECT * EXCLUDE","file":"data/hits_subset_500k.parquet","sql":"SELECT * EXCLUDE (Title, URL) FROM hits ORDER BY WatchID LIMIT 2"}
+{"id":"S17","group":"6. Query shapes","feature":"SELECT * REPLACE","file":"data/hits_subset_500k.parquet","sql":"SELECT * REPLACE (ResolutionWidth + 1 AS ResolutionWidth) FROM hits ORDER BY WatchID LIMIT 2"}
+{"id":"S18","group":"6. Query shapes","feature":"COLUMNS(...)","file":"data/hits_subset_500k.parquet","sql":"SELECT MAX(COLUMNS('Resolution.*')) FROM hits"}
+{"id":"S19","group":"6. Query shapes","feature":"SELECT without FROM","file":"data/hits_subset_500k.parquet","sql":"SELECT 1"}
+{"id":"S20","group":"6. Query shapes","feature":"read_parquet() in FROM","file":"data/hits_subset_500k.parquet","sql":"SELECT COUNT(*) FROM read_parquet('/Users/addmaple/sites/dtonge/wcol-matrix/data/hits_subset_500k.parquet')"}
+{"id":"S21","group":"6. Query shapes","feature":"table alias (FROM hits h)","file":"data/hits_subset_500k.parquet","sql":"SELECT COUNT(*) FROM hits h WHERE h.AdvEngineID <> 0"}
+{"id":"S22","group":"6. Query shapes","feature":"FROM hits AS h","file":"data/hits_subset_500k.parquet","sql":"SELECT COUNT(*) FROM hits AS h"}
+{"id":"S23","group":"6. Query shapes","feature":"LATERAL / UNNEST","file":"data/hits_subset_500k.parquet","sql":"SELECT COUNT(*) FROM (SELECT unnest([1, 2, 3]) AS x)"}
+{"id":"S24","group":"6. Query shapes","feature":"EXISTS subquery","file":"data/hits_subset_500k.parquet","sql":"SELECT COUNT(*) FROM hits a WHERE EXISTS (SELECT 1 FROM hits b WHERE b.UserID = a.UserID AND b.MobilePhoneModel = 'iPhone')"}
+{"id":"T01","group":"7. Types and NULLs","feature":"DATE column (Parquet DATE)","file":"tests/fixtures/features/types.parquet","sql":"SELECT MIN(dt), MAX(dt) FROM hits"}
+{"id":"T02","group":"7. Types and NULLs","feature":"TIMESTAMP column","file":"tests/fixtures/features/types.parquet","sql":"SELECT MIN(ts), MAX(ts) FROM hits"}
+{"id":"T03","group":"7. Types and NULLs","feature":"DECIMAL in INT64","file":"tests/fixtures/features/types.parquet","sql":"SELECT SUM(dec), MIN(dec) FROM hits"}
+{"id":"T04","group":"7. Types and NULLs","feature":"DECIMAL filter with a fractional literal","file":"tests/fixtures/features/types.parquet","sql":"SELECT COUNT(*) FROM hits WHERE dec > 10.5"}
+{"id":"T05","group":"7. Types and NULLs","feature":"UBIGINT above 2^63","file":"tests/fixtures/features/types.parquet","sql":"SELECT MAX(ub), MIN(ub) FROM hits"}
+{"id":"T06","group":"7. Types and NULLs","feature":"UINTEGER above 2^31","file":"tests/fixtures/features/types.parquet","sql":"SELECT MAX(ui) FROM hits"}
+{"id":"T07","group":"7. Types and NULLs","feature":"UUID column","file":"tests/fixtures/features/types.parquet","sql":"SELECT MIN(uu) FROM hits"}
+{"id":"T08","group":"7. Types and NULLs","feature":"TIME column","file":"tests/fixtures/features/types.parquet","sql":"SELECT MAX(tm) FROM hits"}
+{"id":"T09","group":"7. Types and NULLs","feature":"BOOLEAN printed","file":"tests/fixtures/features/tiny.parquet","sql":"SELECT id, b FROM hits ORDER BY id"}
+{"id":"T10","group":"7. Types and NULLs","feature":"DOUBLE printed (NaN, -0.0, 1e300)","file":"tests/fixtures/features/tiny.parquet","sql":"SELECT id, d FROM hits ORDER BY id"}
+{"id":"T11","group":"7. Types and NULLs","feature":"text with NULL and '' printed","file":"tests/fixtures/features/tiny.parquet","sql":"SELECT id, s FROM hits ORDER BY id"}
+{"id":"T12","group":"7. Types and NULLs","feature":"NULL literal in SELECT","file":"tests/fixtures/features/tiny.parquet","sql":"SELECT NULL AS x, COUNT(*) FROM hits"}
+{"id":"T13","group":"7. Types and NULLs","feature":"row query over many row groups with NULL filter column","file":"tests/fixtures/features/tiny.parquet","sql":"SELECT id FROM hits WHERE n > 20 ORDER BY id"}
+{"id":"P01","group":"8. Files","feature":"uncompressed pages","file":"tests/fixtures/features/codec_uncompressed.parquet","sql":"SELECT COUNT(*), SUM(CounterID), COUNT(DISTINCT URL), MAX(Title) FROM hits"}
+{"id":"P02","group":"8. Files","feature":"Snappy","file":"tests/fixtures/features/codec_snappy.parquet","sql":"SELECT COUNT(*), SUM(CounterID), COUNT(DISTINCT URL), MAX(Title) FROM hits"}
+{"id":"P03","group":"8. Files","feature":"Gzip (default build)","file":"tests/fixtures/features/codec_gzip.parquet","sql":"SELECT COUNT(*), SUM(CounterID), COUNT(DISTINCT URL), MAX(Title) FROM hits"}
+{"id":"P04","group":"8. Files","feature":"ZSTD","file":"tests/fixtures/features/codec_zstd.parquet","sql":"SELECT COUNT(*), SUM(CounterID), COUNT(DISTINCT URL), MAX(Title) FROM hits"}
+{"id":"P05","group":"8. Files","feature":"LZ4_RAW","file":"tests/fixtures/features/codec_lz4.parquet","sql":"SELECT COUNT(*), SUM(CounterID), COUNT(DISTINCT URL), MAX(Title) FROM hits"}
+{"id":"P06","group":"8. Files","feature":"Brotli","file":"tests/fixtures/features/codec_brotli.parquet","sql":"SELECT COUNT(*), SUM(CounterID), COUNT(DISTINCT URL), MAX(Title) FROM hits"}
+{"id":"P07","group":"8. Files","feature":"Hadoop LZ4 (parquet-testing)","file":"tests/fixtures/duckdb/parquet-testing/arrow/hadoop_lz4_compressed.parquet","sql":"SELECT COUNT(*), MIN(c0) FROM hits"}
+{"id":"P08","group":"8. Files","feature":"Parquet V2 writer (DELTA_BINARY_PACKED)","file":"tests/fixtures/features/codec_v2.parquet","sql":"SELECT COUNT(*), SUM(EventTime - 1373832000), COUNT(DISTINCT URL), MAX(Title) FROM hits"}
+{"id":"P09","group":"8. Files","feature":"data page V2 (parquet-testing)","file":"tests/fixtures/duckdb/parquet-testing/arrow/datapage_v2.snappy.parquet","sql":"SELECT COUNT(*), COUNT(a), MIN(a), MAX(b), SUM(c), SUM(d) FROM hits"}
+{"id":"P10","group":"8. Files","feature":"BYTE_STREAM_SPLIT","file":"tests/fixtures/duckdb/parquet-testing/byte_stream_split.parquet","sql":"SELECT COUNT(*), MIN(floats), MAX(doubles), SUM(ints), MAX(longs) FROM hits"}
+{"id":"P11","group":"8. Files","feature":"flat columns of a file with nested columns","file":"tests/fixtures/features/nested.parquet","sql":"SELECT COUNT(*), SUM(id) FROM hits"}
+{"id":"P12","group":"8. Files","feature":"a LIST column","file":"tests/fixtures/features/nested.parquet","sql":"SELECT id, l FROM hits ORDER BY id"}
+{"id":"P13","group":"8. Files","feature":"a STRUCT field","file":"tests/fixtures/features/nested.parquet","sql":"SELECT st.a FROM hits ORDER BY id"}
+{"id":"P14","group":"8. Files","feature":"COUNT(*) from the footer only","file":"tests/fixtures/features/nested.parquet","sql":"SELECT COUNT(*) FROM hits"}
+{"id":"P15","group":"8. Files","feature":"row-group pruning by statistics (500k, several row groups)","file":"data/hits_subset_500k.parquet","sql":"SELECT COUNT(*), MIN(WatchID) FROM hits WHERE WatchID < 4700000000000000000"}
+{"id":"X01","group":"9. Syntax","feature":"lower-case column names","file":"data/hits_subset_500k.parquet","sql":"SELECT COUNT(*) FROM hits WHERE counterid = 38"}
+{"id":"X02","group":"9. Syntax","feature":"upper-case table name","file":"data/hits_subset_500k.parquet","sql":"SELECT COUNT(*) FROM HITS"}
+{"id":"X03","group":"9. Syntax","feature":"double-quoted identifier","file":"data/hits_subset_500k.parquet","sql":"SELECT COUNT(*) FROM hits WHERE \"CounterID\" = 38"}
+{"id":"X04","group":"9. Syntax","feature":"qualified column (hits.col)","file":"data/hits_subset_500k.parquet","sql":"SELECT COUNT(*) FROM hits WHERE hits.CounterID = 38"}
+{"id":"X05","group":"9. Syntax","feature":"escaped quote in a literal","file":"data/hits_subset_500k.parquet","sql":"SELECT COUNT(*) FROM hits WHERE SearchPhrase = 'it''s'"}
+{"id":"X06","group":"9. Syntax","feature":"-- comment at the end","file":"data/hits_subset_500k.parquet","sql":"SELECT COUNT(*) FROM hits -- every row"}
+{"id":"X07","group":"9. Syntax","feature":"-- comment that starts with a number","file":"data/hits_subset_500k.parquet","sql":"SELECT COUNT(*) FROM hits WHERE CounterID = 38 --1"}
+{"id":"X08","group":"9. Syntax","feature":"/* block comment */","file":"data/hits_subset_500k.parquet","sql":"SELECT /* all */ COUNT(*) FROM hits"}
+{"id":"X09","group":"9. Syntax","feature":"trailing semicolon","file":"data/hits_subset_500k.parquet","sql":"SELECT COUNT(*) FROM hits;"}
+{"id":"X10","group":"9. Syntax","feature":"lower-case keywords and functions","file":"data/hits_subset_500k.parquet","sql":"select count(*), sum(ResolutionWidth) from hits where AdvEngineID <> 0"}
+{"id":"X11","group":"9. Syntax","feature":"-- comment then a column name","file":"data/hits_subset_500k.parquet","sql":"SELECT COUNT(*) FROM hits WHERE ResolutionWidth > 1000 --ResolutionWidth\n"}
+{"id":"X12","group":"9. Syntax","feature":"count(*) aliased with a keyword-like name","file":"data/hits_subset_500k.parquet","sql":"SELECT COUNT(*) AS count FROM hits"}
+{"id":"F12b","group":"1. Filters (WHERE)","feature":"text > alone","file":"data/hits_subset_500k.parquet","sql":"SELECT COUNT(*) FROM hits WHERE SearchPhrase > 'в'"}
+{"id":"F29b","group":"1. Filters (WHERE)","feature":"IN text list skips NULLs","file":"tests/fixtures/features/tiny.parquet","sql":"SELECT COUNT(*) FROM hits WHERE s IN ('apple', '')"}
+{"id":"F31b","group":"1. Filters (WHERE)","feature":"NOT IN text list, one value","file":"data/hits_subset_500k.parquet","sql":"SELECT COUNT(*) FROM hits WHERE MobilePhoneModel NOT IN ('iPad')"}
+{"id":"F31c","group":"1. Filters (WHERE)","feature":"NOT IN text list over 8 values","file":"data/hits_subset_500k.parquet","sql":"SELECT COUNT(*) FROM hits WHERE MobilePhoneModel NOT IN ('iPad','iPhone','N8-00','a','b','c','d','e','f','g')"}
+{"id":"F31d","group":"1. Filters (WHERE)","feature":"NOT IN text list on a NULL-holding column","file":"tests/fixtures/features/tiny.parquet","sql":"SELECT COUNT(*) FROM hits WHERE s NOT IN ('apple', '')"}
+{"id":"F70b","group":"1. Filters (WHERE)","feature":"NOT LIKE '%' (no row)","file":"tests/fixtures/features/tiny.parquet","sql":"SELECT COUNT(*) FROM hits WHERE s NOT LIKE '%'"}
+{"id":"F70c","group":"1. Filters (WHERE)","feature":"LIKE '' (empty exact)","file":"tests/fixtures/features/tiny.parquet","sql":"SELECT COUNT(*) FROM hits WHERE s LIKE ''"}
+{"id":"F86","group":"1. Filters (WHERE)","feature":"text = on a NULL-holding column","file":"tests/fixtures/features/tiny.parquet","sql":"SELECT COUNT(*) FROM hits WHERE g = 'a'"}
+{"id":"F87","group":"1. Filters (WHERE)","feature":"filter on a float column with NULLs and -0.0","file":"tests/fixtures/features/tiny.parquet","sql":"SELECT COUNT(*) FROM hits WHERE f < 0.15"}
+{"id":"A06b","group":"3. Aggregates","feature":"COUNT(DISTINCT x) twice on one column","file":"data/hits_subset_500k.parquet","sql":"SELECT COUNT(DISTINCT UserID), COUNT(*), COUNT(DISTINCT UserID) FROM hits"}
+{"id":"A09b","group":"3. Aggregates","feature":"COUNT(DISTINCT) of a NULL-holding integer","file":"tests/fixtures/features/tiny.parquet","sql":"SELECT COUNT(DISTINCT n) FROM hits"}
+{"id":"A09c","group":"3. Aggregates","feature":"COUNT(DISTINCT) of text with NULL and ''","file":"tests/fixtures/features/tiny.parquet","sql":"SELECT COUNT(DISTINCT s) FROM hits"}
+{"id":"A09d","group":"3. Aggregates","feature":"COUNT(DISTINCT) grouped with NULL keys and values","file":"tests/fixtures/features/tiny.parquet","sql":"SELECT g, COUNT(DISTINCT n) FROM hits GROUP BY g ORDER BY g"}
+{"id":"A13b","group":"3. Aggregates","feature":"MIN/MAX of text with NULL and ''","file":"tests/fixtures/features/tiny.parquet","sql":"SELECT MIN(s), MAX(s), COUNT(s) FROM hits"}
+{"id":"A25b","group":"3. Aggregates","feature":"approx_count_distinct() of text, ungrouped","file":"data/hits_subset_500k.parquet","sql":"SELECT approx_count_distinct(URL) FROM hits"}
+{"id":"A25c","group":"3. Aggregates","feature":"approx_count_distinct() of an integer, ungrouped","file":"data/hits_subset_500k.parquet","sql":"SELECT approx_count_distinct(UserID) FROM hits"}
+{"id":"A25d","group":"3. Aggregates","feature":"approx_count_distinct() of text, grouped","file":"data/hits_subset_500k.parquet","sql":"SELECT TraficSourceID, approx_count_distinct(URL) FROM hits GROUP BY TraficSourceID ORDER BY TraficSourceID"}
+{"id":"A49b","group":"3. Aggregates","feature":"COUNT(DISTINCT float) with NaN","file":"tests/fixtures/features/tiny.parquet","sql":"SELECT COUNT(DISTINCT d) FROM hits"}
+{"id":"A49c","group":"3. Aggregates","feature":"COUNT(DISTINCT float) with 0.0 and -0.0","file":"tests/fixtures/features/tiny.parquet","sql":"SELECT COUNT(DISTINCT f) FROM hits"}
+{"id":"A53","group":"3. Aggregates","feature":"COUNT(1) with a filter","file":"data/hits_subset_500k.parquet","sql":"SELECT COUNT(1) FROM hits WHERE AdvEngineID <> 0"}
+{"id":"G30","group":"4. Grouping","feature":"GROUP BY two NULL-holding keys","file":"tests/fixtures/features/tiny.parquet","sql":"SELECT g, b, COUNT(*) FROM hits GROUP BY g, b ORDER BY g, b"}
+{"id":"G31","group":"4. Grouping","feature":"GROUP BY key and key + k (derived key)","file":"data/hits_subset_500k.parquet","sql":"SELECT ClientIP, ClientIP + 1, COUNT(*) AS c FROM hits GROUP BY ClientIP, ClientIP + 1 ORDER BY c DESC, ClientIP LIMIT 5"}
+{"id":"G32","group":"4. Grouping","feature":"GROUP BY text with ORDER BY key DESC and NULL","file":"tests/fixtures/features/tiny.parquet","sql":"SELECT g, COUNT(*) FROM hits GROUP BY g ORDER BY g DESC"}
+{"id":"A21b","group":"3. Aggregates","feature":"MIN alone of the empty-dictionary column","file":"tests/fixtures/duckdb/parquet-testing/date-with-timezone-int64.parquet","sql":"SELECT MIN(COL_VARIANT) FROM hits"}
+{"id":"A21c","group":"3. Aggregates","feature":"GROUP BY the empty-dictionary column","file":"tests/fixtures/duckdb/parquet-testing/date-with-timezone-int64.parquet","sql":"SELECT COL_VARIANT, COUNT(*) FROM hits GROUP BY COL_VARIANT"}
+{"id":"A21d","group":"3. Aggregates","feature":"row query of the empty-dictionary column","file":"tests/fixtures/duckdb/parquet-testing/date-with-timezone-int64.parquet","sql":"SELECT COL_VARIANT FROM hits"}
+{"id":"A21e","group":"3. Aggregates","feature":"filter on the empty-dictionary column","file":"tests/fixtures/duckdb/parquet-testing/date-with-timezone-int64.parquet","sql":"SELECT COUNT(*) FROM hits WHERE COL_VARIANT = 'x'"}
+{"id":"A21f","group":"3. Aggregates","feature":"COUNT(DISTINCT) of the empty-dictionary column","file":"tests/fixtures/duckdb/parquet-testing/date-with-timezone-int64.parquet","sql":"SELECT COUNT(DISTINCT COL_VARIANT) FROM hits"}
+{"id":"E35b","group":"2. Expressions in SELECT","feature":"length() of non-ASCII text, tiny","file":"tests/fixtures/features/tiny.parquet","sql":"SELECT SUM(length(s)) FROM hits"}
+{"id":"F88","group":"1. Filters (WHERE)","feature":"integer column = non-integral float","file":"data/hits_subset_500k.parquet","sql":"SELECT COUNT(*) FROM hits WHERE CounterID = 38.5"}
+{"id":"F89","group":"1. Filters (WHERE)","feature":"integer column <> non-integral float","file":"data/hits_subset_500k.parquet","sql":"SELECT COUNT(*) FROM hits WHERE ResolutionWidth <> 1366.5"}
+{"id":"F90","group":"1. Filters (WHERE)","feature":"text column = integer literal (DuckDB casts the text)","file":"tests/fixtures/features/numtext.parquet","sql":"SELECT COUNT(*) FROM hits WHERE code = 5"}
+{"id":"F91","group":"1. Filters (WHERE)","feature":"text column <> integer literal","file":"tests/fixtures/features/numtext.parquet","sql":"SELECT COUNT(*) FROM hits WHERE code <> 5"}
+{"id":"F92","group":"1. Filters (WHERE)","feature":"text column IN integer list","file":"tests/fixtures/features/numtext.parquet","sql":"SELECT COUNT(*) FROM hits WHERE code IN (5, 7)"}
+{"id":"F93","group":"1. Filters (WHERE)","feature":"text column > integer literal","file":"tests/fixtures/features/numtext.parquet","sql":"SELECT COUNT(*) FROM hits WHERE code > 5"}
+{"id":"P07b","group":"8. Files","feature":"Hadoop LZ4 pages decoded","file":"tests/fixtures/duckdb/parquet-testing/arrow/hadoop_lz4_compressed.parquet","sql":"SELECT SUM(v11), MAX(c1) FROM hits"}
+{"id":"P10b","group":"8. Files","feature":"BYTE_STREAM_SPLIT floats and doubles","file":"tests/fixtures/duckdb/parquet-testing/byte_stream_split.parquet","sql":"SELECT COUNT(*), MIN(floats), MAX(doubles), COUNT(nullable_floats) FROM hits"}
+{"id":"O15b","group":"5. Ordering","feature":"LIMIT without ORDER BY, narrow column","file":"data/hits_subset_500k.parquet","sql":"SELECT WatchID FROM hits LIMIT 5","check":"count"}
+{"id":"O15c","group":"5. Ordering","feature":"LIMIT without ORDER BY, with a filter","file":"data/hits_subset_500k.parquet","sql":"SELECT URL FROM hits WHERE URL LIKE '%google%' LIMIT 5","check":"count"}
+{"id":"X13","group":"9. Syntax","feature":"-- comment that is a number, after a grouped key","file":"data/hits_subset_500k.parquet","sql":"SELECT ResolutionWidth --1\n AS w, COUNT(*) AS c FROM hits GROUP BY w ORDER BY c DESC, w LIMIT 3"}
+{"id":"X14","group":"9. Syntax","feature":"-- comment that is a number, after an aggregate argument","file":"data/hits_subset_500k.parquet","sql":"SELECT SUM(ResolutionWidth --100\n) FROM hits"}
+{"id":"O25b","group":"5. Ordering","feature":"ORDER BY ... LIMIT on a text column, no OFFSET","file":"data/hits_subset_500k.parquet","sql":"SELECT URL FROM hits ORDER BY WatchID LIMIT 5"}
+{"id":"A03b","group":"3. Aggregates","feature":"COUNT(1) grouped","file":"data/hits_subset_500k.parquet","sql":"SELECT TraficSourceID, COUNT(1) FROM hits GROUP BY TraficSourceID ORDER BY TraficSourceID"}
+{"id":"A03c","group":"3. Aggregates","feature":"COUNT(1) beside another aggregate","file":"data/hits_subset_500k.parquet","sql":"SELECT COUNT(1), SUM(AdvEngineID) FROM hits"}

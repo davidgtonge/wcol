@@ -125,11 +125,3 @@ pub(super) fn assert_same_batch(left: &OwnedWcolBatch, right: &OwnedWcolBatch) {
     assert_eq!(left.dict_scope(), right.dict_scope());
     assert_eq!(cells(left), cells(right));
 }
-
-pub(super) fn retained_dictionary_bytes(ingress: &RowBatchWcsIngress) -> usize {
-    ingress
-        .dicts
-        .values()
-        .map(|dict| dict.entries.byte_len())
-        .sum()
-}

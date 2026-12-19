@@ -268,8 +268,13 @@ fn metadata_count_star_without_columns_is_footer_only() {
             &PhysicalPlannerConfig::default(),
         )
         .unwrap();
-        let values = vec![20];
-        assert_eq!(plan, WcolPhysicalPlan::Footer { values, limit });
+        let (values, computed) = (vec![20], Vec::new());
+        let footer = WcolPhysicalPlan::Footer {
+            values,
+            computed,
+            limit,
+        };
+        assert_eq!(plan, footer);
     }
 }
 
@@ -309,6 +314,7 @@ fn min_max_need_bounds_on_every_chunk() {
         both,
         WcolPhysicalPlan::Footer {
             values: vec![-3, 9],
+            computed: Vec::new(),
             limit: None,
         }
     );

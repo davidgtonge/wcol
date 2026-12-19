@@ -406,24 +406,28 @@ pub(crate) fn build_row_graph(
 }
 
 /// Whether the query takes any `skip + fetch` of its groups: a LIMIT, and after the final
-/// aggregate nothing that orders them. Not of a COUNT(DISTINCT), whose groups a reducer folds
-/// from pairs only as it outputs them.
+/// aggregate nothing that orders or keeps them. Not of a COUNT(DISTINCT), whose groups a reducer
+/// folds from pairs only as it outputs them.
 pub(super) fn unordered_limit(merge: &Merge) -> bool {
     let distinct = merge
         .aggregate
         .aggregates
         .iter()
         .any(|agg| agg.kind == AggKind::CountDistinct);
-    merge.sort.is_empty() && !distinct && merge.limit.is_some_and(|limit| limit.fetch.is_some())
+    let limit = merge.limit.is_some_and(|limit| limit.fetch.is_some());
+    merge.sort.is_empty() && merge.aggregate.keep.is_none() && !distinct && limit
 }
 
 /// The count aggregate a final top-k orders by, and the group-by positions that order the
 /// groups tied on it ([`tie_parts`]), of a hash exchange on `keys`.
 ///
 /// Only a descending `Count` or `CountStar` first, with a limit, its ties ordered by group
-/// keys, and no `COUNT(DISTINCT)` hiding in the same aggregate. Anything else still emits every
-/// group.
+/// keys, no `COUNT(DISTINCT)` hiding in the same aggregate, and no HAVING but a count's bound,
+/// which a reducer runs before it ranks. Anything else still emits every group.
 pub(super) fn rank_count_aggregate(keys: HashKeys, merge: &Merge) -> Option<(u32, Vec<u32>)> {
+    if merge.aggregate.keep.is_some() {
+        return None;
+    }
     let group_by = merge.aggregate.group_by.as_slice();
     // A distinct count is final on a reducer only when the exchange kept each group whole.
     let groups_whole = keys == HashKeys::Groups;

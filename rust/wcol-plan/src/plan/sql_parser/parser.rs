@@ -479,7 +479,7 @@ impl<'a> Parser<'a> {
         parsed
     }
 
-    // Pratt parser with only + and - binary ops (left-assoc)
+    // Pratt parser of + and -, then * and /, which bind tighter (left-assoc)
     fn parse_binary(&mut self, min_bp: u8) -> PResult<Expr<'a>> {
         let mut lhs = self.parse_primary()?;
 
@@ -487,6 +487,8 @@ impl<'a> Parser<'a> {
             let (op, l_bp, r_bp) = match self.cur.kind {
                 TokKind::Plus => (BinOp::Add, 1, 2),
                 TokKind::Minus => (BinOp::Sub, 1, 2),
+                TokKind::Star => (BinOp::Mul, 3, 4),
+                TokKind::Slash => (BinOp::Div, 3, 4),
                 _ => break,
             };
             if l_bp < min_bp {

@@ -17,6 +17,7 @@ pub(super) enum TokKind {
     // operators
     Plus,
     Minus,
+    Slash,
     Eq,
     Ne, // <> or !=
     Lt,
@@ -152,6 +153,7 @@ impl<'a> Lexer<'a> {
             b'.' => TokKind::Dot,
             b';' => TokKind::Semi,
             b'*' => TokKind::Star,
+            b'/' => TokKind::Slash,
             b'+' => TokKind::Plus,
             b'-' => {
                 // could be negative int; we treat '-' as token, parser can handle unary if desired

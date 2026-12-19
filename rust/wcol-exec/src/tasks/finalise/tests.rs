@@ -1,5 +1,5 @@
 use super::*;
-use crate::program::types::{AddMultiple, AggKind, GroupValue};
+use crate::program::types::{AddMultiple, AggKind, Apply, GroupValue, Operand, ValueOp};
 use crate::tasks::reduce::program::{HashReducerProgram, SpillTarget};
 use wcol_data::catalog::ColumnKind;
 
@@ -51,8 +51,19 @@ fn program() -> FinaliseProgram {
                 factor: -3,
             }),
             GroupValue::KeyPlus { key: 0, delta: -2 },
+            GroupValue::Apply(Apply {
+                op: ValueOp::Div,
+                left: Operand::Aggregate(2),
+                right: Operand::Computed(0),
+            }),
+            GroupValue::Apply(Apply {
+                op: ValueOp::Compare(wcol_predicate::CmpOp::GtEq),
+                left: Operand::Int(-7),
+                right: Operand::Float(1.5f64.to_bits()),
+            }),
         ],
         steps: vec![
+            CoordinatorStep::Keep(7),
             CoordinatorStep::Sort(vec![SortKey {
                 target: SortTarget::Aggregate(1),
                 descending: true,
@@ -103,6 +114,22 @@ fn a_finaliser_program_round_trips() {
     };
     let decoded = decode_finalise_program(&encode_finalise_program(&stream)).unwrap();
     assert_eq!(format!("{decoded:?}"), format!("{stream:?}"));
+}
+
+#[test]
+fn every_operation_of_a_value_round_trips() {
+    for op in OPS {
+        let apply = FinaliseProgram {
+            computed: vec![GroupValue::Apply(Apply {
+                op,
+                left: Operand::Key(0),
+                right: Operand::Int(2),
+            })],
+            ..program()
+        };
+        let decoded = decode_finalise_program(&encode_finalise_program(&apply)).unwrap();
+        assert_eq!(decoded.computed, apply.computed);
+    }
 }
 
 #[test]
@@ -159,6 +186,17 @@ fn a_damaged_finaliser_program_is_refused() {
             factor: 1,
         }),
         GroupValue::KeyPlus { key: 1, delta: 1 },
+        // A value reads only those computed before it, and rounds to a whole number of places.
+        GroupValue::Apply(Apply {
+            op: ValueOp::Add,
+            left: Operand::Computed(0),
+            right: Operand::Int(1),
+        }),
+        GroupValue::Apply(Apply {
+            op: ValueOp::Round,
+            left: Operand::Aggregate(0),
+            right: Operand::Int(-1),
+        }),
     ];
     for computed in past {
         let past = encode_finalise_program(&FinaliseProgram {

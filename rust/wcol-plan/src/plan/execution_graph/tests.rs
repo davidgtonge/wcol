@@ -755,6 +755,17 @@ fn reducers_of_whole_groups_cut_them_to_any_under_an_unordered_limit() {
             "SELECT a, COUNT(DISTINCT b) FROM flat GROUP BY a LIMIT 3",
             none(0, Some(3)),
         ),
+        // A HAVING no count bounds keeps groups only once their values are final, on the
+        // finaliser: a reducer cuts none, ranked or not.
+        (
+            "SELECT a, COUNT(*) FROM flat GROUP BY a HAVING SUM(a) > 2 LIMIT 3",
+            none(0, Some(3)),
+        ),
+        (
+            "SELECT a, COUNT(*) AS c FROM flat GROUP BY a HAVING SUM(a) > 2 \
+             ORDER BY c DESC LIMIT 3",
+            none(0, Some(3)),
+        ),
     ] {
         assert_eq!(cuts(sql), expect, "{sql}");
     }
@@ -789,6 +800,13 @@ fn a_parquet_export_writes_shards_only_of_groups_having_kept() {
         exports[0].input,
         FinaliseInput::Merge { having, .. } if having == bound
     ));
+    // A HAVING no count bounds: one finaliser merges the groups, keeps them by its truth, the
+    // value after the key and both aggregates, and writes them.
+    let kept = "SELECT a, COUNT(*) FROM flat GROUP BY a HAVING SUM(a) > 2";
+    let (exec, _) = built(kept, 2, Some(4096));
+    let exports = finalisers(&exec);
+    assert_eq!(exports.len(), 1);
+    assert_eq!(exports[0].steps.first(), Some(&CoordinatorStep::Keep(3)));
 }
 
 /// The count a hash graph's reducers rank its groups by, and how they order its ties.

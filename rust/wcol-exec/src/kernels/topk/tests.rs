@@ -152,16 +152,13 @@ fn rows_the_bound_drops_are_never_kept() {
         for rows in &batches {
             let mut room = Vec::new();
             let view = rows.view_with(&mut room);
-            let passed = match bounded.bound() {
-                Some(bound) => {
-                    let mut filter = BatchFilter::from_predicates(&[bound], &catalog)
-                        .unwrap()
-                        .unwrap();
-                    Some(filter.selection(&view).unwrap())
-                }
-                None => None,
-            };
-            let words = passed.as_ref().and_then(SelectionMask::words);
+            let passed = bounded.bound().map(|bound| {
+                let mut filter = BatchFilter::from_predicates(&[bound], &catalog, view.row_count)
+                    .unwrap()
+                    .unwrap();
+                filter.select(&view, None).unwrap().to_vec()
+            });
+            let words = passed.as_deref();
             let kept = words.map_or(view.row_count, |w| {
                 w.iter().map(|word| word.count_ones() as usize).sum()
             });

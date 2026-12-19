@@ -14,9 +14,8 @@ use crate::program::compute::{ColumnExpr, Computed};
 use crate::program::types::{ClaimUnit, SortTarget};
 use crate::tasks::iterative::ResidentExec;
 use wcol_data::catalog::CatalogColumn;
-use wcol_data::error::{WcolError, WcolResult};
+use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_data::mask::words_for;
-use wcol_data::SelectionMask;
 use wcol_data::{emptied_views, OwnedWcolBatch, WcolBatch, WcolColumn};
 use wcol_predicate::{CmpOp, Literal, Predicate};
 
@@ -117,6 +116,9 @@ impl std::error::Error for ScanTaskError {}
 
 pub struct ScanTask {
     source: ParquetScan,
+    /// The predicates the scanner does not fuse. Its mask is the lent batch's selection until
+    /// the next batch: an output that stopped in the batch goes on in it by that mask, and the
+    /// filter does not run again ([`lent_selection`]).
     filter: Option<BatchFilter>,
     output: Output,
     phase: Phase,
@@ -144,9 +146,6 @@ struct Combines {
     items: Vec<CombineOutput>,
     /// Computation currently consuming the lent batch.
     active: usize,
-    /// Residual batch-filter mask for the held batch. Fused bits stay in the scanner;
-    /// `None` here means feed uses the lent fused slice, or every row when that is also `None`.
-    selection: Option<SelectionMask>,
 }
 
 /// Where the task is: the source sends batches, then the output ends, then its last bytes go.
@@ -173,16 +172,9 @@ struct RowOutput {
 struct Kept {
     op: TopKOp,
     room: Room,
-    /// Where it stopped in the lent batch for room, until it goes on there.
-    stopped: Option<Stopped>,
-}
-
-/// Where a top-k is in a batch: the row it offers next, and the residual filter's mask of the
-/// batch, kept while it waits for room: fused bits stay in the scanner, and the filter does
-/// not run again.
-struct Stopped {
-    row: usize,
-    selection: Option<SelectionMask>,
+    /// The row of the lent batch it stopped at for room, which it offers next once it goes on
+    /// there.
+    stopped: Option<usize>,
 }
 
 // A worker thread of the native host may run the task next (`docs/native-host.md`).
@@ -247,12 +239,15 @@ impl ScanTask {
                 None
             } else {
                 Some(
-                    BatchFilter::from_predicates(&split.remaining, catalog)
+                    BatchFilter::from_predicates(&split.remaining, catalog, batch_rows)
                         .map_err(ScanTaskError::open)?
                         .ok_or_else(|| {
-                            ScanTaskError::open(
+                            // A predicate no kernel runs, such as a text range: what the
+                            // filters do not run is refused, as the planner refuses it.
+                            ScanTaskError::open(WcolError::new(
+                                ErrorClass::Refused,
                                 "the remaining filter is not supported by the batch kernel",
-                            )
+                            ))
                         })?,
                 )
             }
@@ -305,7 +300,8 @@ impl ScanTask {
                                 .lent(&mut views)
                                 .map_err(ScanTaskError::scan)?
                                 .ok_or(ScanTaskError::scan("a held batch is no longer lent"))?;
-                            with_computed(&batch, computing, |batch| rows.offer(batch, fused))
+                            let selected = lent_selection(filter.as_ref(), fused);
+                            with_computed(&batch, computing, |batch| rows.offer(batch, selected))
                                 .map_err(ScanTaskError::scan)?;
                             break 'scan Ok(Action::Progress);
                         }
@@ -316,11 +312,12 @@ impl ScanTask {
                                 .lent(&mut views)
                                 .map_err(ScanTaskError::scan)?
                                 .ok_or(ScanTaskError::scan("a cut batch is no longer lent"))?;
-                            // The filter is not run again: residual bits are kept, fused bits
-                            // stay pinned in the scanner, and computations before `active`
-                            // have already consumed this batch.
-                            with_computed(&batch, computing, |batch| combines.feed(batch, fused))
-                                .map_err(ScanTaskError::scan)?;
+                            // Computations before `active` have already consumed this batch.
+                            let selected = lent_selection(filter.as_ref(), fused);
+                            with_computed(&batch, computing, |batch| {
+                                combines.feed(batch, selected)
+                            })
+                            .map_err(ScanTaskError::scan)?;
                             break 'scan Ok(Action::Progress);
                         }
                     }
@@ -677,10 +674,10 @@ fn computed_bytes(program: &ScanProgram, footer: &ScanFooter) -> Result<usize, S
 }
 
 /// What a scan's residual filter holds, the predicates its scanner does not fuse
-/// ([`split_fusion`]): the mask of the batch it filters, kept while its output holds the batch,
-/// and, as a `CASE`'s predicates do ([`Computing::bytes_for`]), a byte for each entry of the
-/// dictionary each predicate last tested. The scanner charges a dictionary of `n` entries at
-/// least `4n` bytes of its room.
+/// ([`split_fusion`]): its mask, room for a batch's words, which holds the last batch's until
+/// the next; and, as a `CASE`'s predicates do ([`Computing::bytes_for`]), a byte for each
+/// entry of the dictionary each predicate last tested. The scanner charges a dictionary of `n`
+/// entries at least `4n` bytes of its room.
 fn residual_bytes(program: &ScanProgram, footer: &ScanFooter) -> Result<usize, ScanTaskError> {
     let split =
         split_fusion(program, &footer.columns, footer.row_id).map_err(ScanTaskError::open)?;
@@ -761,8 +758,8 @@ fn top_k_room(n: usize, columns: usize) -> Option<usize> {
 }
 
 /// `batch`'s rows that `filter` keeps, to `output`. A row output's time counts as build; a
-/// combine counts its own. Fused bits are borrowed from the scanner; a residual filter
-/// materializes one mask, the AND of those bits and its predicates.
+/// combine counts its own. Fused bits are borrowed from the scanner; a residual filter marks
+/// the AND of those bits and its predicates in its own mask.
 fn take(
     batch: &WcolBatch<'_>,
     fused_words: Option<&[u32]>,
@@ -772,32 +769,36 @@ fn take(
     output: &mut Output,
 ) -> Result<(), ScanTaskError> {
     let started = tick();
-    let residual = match filter {
-        None => None,
-        Some(filter) => Some(match fused_words {
-            Some(words) => filter
-                .and_words(batch, words)
+    let selected = match filter {
+        None => fused_words,
+        Some(filter) => Some(
+            filter
+                .select(batch, fused_words)
                 .map_err(ScanTaskError::scan)?,
-            None => filter.selection(batch).map_err(ScanTaskError::scan)?,
-        }),
+        ),
     };
     timings.filter += since(started);
     let started = tick();
     if let Some(computing) = computing.as_mut() {
-        let selected = residual
-            .as_ref()
-            .and_then(SelectionMask::words)
-            .or(fused_words);
         computing
             .fill(batch, selected)
             .map_err(ScanTaskError::scan)?;
     }
     let taken = with_computed(batch, computing, |batch| match output {
-        Output::Rows(rows) => rows.take(batch, fused_words, residual),
-        Output::Combine(combines) => combines.begin(batch, fused_words, residual),
+        Output::Rows(rows) => rows.take(batch, selected),
+        Output::Combine(combines) => combines.begin(batch, selected),
     });
     timings.build += since(started);
     taken.map_err(ScanTaskError::scan)
+}
+
+/// The rows of the lent batch its outputs take: those the residual filter marked in it, which
+/// its mask holds until the next batch, or else the scanner's fused bits, or all of them.
+fn lent_selection<'a>(
+    filter: Option<&'a BatchFilter>,
+    fused: Option<&'a [u32]>,
+) -> Option<&'a [u32]> {
+    filter.map(BatchFilter::mask).or(fused)
 }
 
 /// `f` of `batch` with the columns `computing` last filled for it: of `batch` itself when the
@@ -885,11 +886,7 @@ impl Combines {
             base += combine.partitions;
             items.push(item);
         }
-        Ok(Self {
-            items,
-            active: 0,
-            selection: None,
-        })
+        Ok(Self { items, active: 0 })
     }
 
     /// Whether the current batch is still lent: `items[active]` stopped in it, and it and the
@@ -965,23 +962,14 @@ impl Combines {
         timings
     }
 
-    fn begin(
-        &mut self,
-        batch: &WcolBatch<'_>,
-        fused: Option<&[u32]>,
-        residual: Option<SelectionMask>,
-    ) -> WcolResult<()> {
+    /// Feed `batch`'s rows that `words` selects (mask words; all without) to every computation.
+    fn begin(&mut self, batch: &WcolBatch<'_>, words: Option<&[u32]>) -> WcolResult<()> {
         self.active = 0;
-        self.selection = residual;
-        self.feed(batch, fused)
+        self.feed(batch, words)
     }
 
-    fn feed(&mut self, batch: &WcolBatch<'_>, fused: Option<&[u32]>) -> WcolResult<()> {
-        let words = self
-            .selection
-            .as_ref()
-            .and_then(SelectionMask::words)
-            .or(fused);
+    /// Feed `batch`, by the same `words` as it began with, to `items[active]` and those after.
+    fn feed(&mut self, batch: &WcolBatch<'_>, words: Option<&[u32]>) -> WcolResult<()> {
         let passed = match words {
             None => batch.row_count as u64,
             Some(w) => w.iter().map(|word| u64::from(word.count_ones())).sum(),
@@ -998,7 +986,6 @@ impl Combines {
             }
             if self.active + 1 >= self.items.len() {
                 self.active = 0;
-                self.selection = None;
                 return Ok(());
             }
             self.active += 1;
@@ -1227,25 +1214,13 @@ impl RowOutput {
             .is_some_and(|kept| kept.stopped.is_some())
     }
 
-    /// The program's columns of `batch`'s rows that `residual` or else `fused` keeps (mask
-    /// words; all without): to the top-k, which copies those it keeps, or copied once and
-    /// queued as frames.
-    fn take(
-        &mut self,
-        batch: &WcolBatch<'_>,
-        fused: Option<&[u32]>,
-        residual: Option<SelectionMask>,
-    ) -> WcolResult<()> {
+    /// The program's columns of `batch`'s rows that `selected` keeps (mask words; all
+    /// without): to the top-k, which copies those it keeps, or copied once and queued as
+    /// frames.
+    fn take(&mut self, batch: &WcolBatch<'_>, selected: Option<&[u32]>) -> WcolResult<()> {
         match self.top_k.as_mut() {
-            Some(_) => {
-                let from = Stopped {
-                    row: 0,
-                    selection: residual,
-                };
-                self.offer_from(batch, fused, from)
-            }
+            Some(_) => self.offer_from(batch, selected, 0),
             None => {
-                let selected = residual.as_ref().map_or(fused, SelectionMask::words);
                 let mut columns = emptied_views(mem::take(&mut self.views));
                 let rows = self
                     .columns
@@ -1257,35 +1232,32 @@ impl RowOutput {
         }
     }
 
-    /// Offer the top-k the rest of `batch`, where it stopped in it for room.
-    fn offer(&mut self, batch: &WcolBatch<'_>, fused: Option<&[u32]>) -> WcolResult<()> {
+    /// Offer the top-k the rest of `batch`, where it stopped in it for room, by the same
+    /// `selected` as it took the batch.
+    fn offer(&mut self, batch: &WcolBatch<'_>, selected: Option<&[u32]>) -> WcolResult<()> {
         let kept = self.top_k.as_mut().ok_or("rows offered with no top-k")?;
         let from = kept.stopped.take().ok_or("no batch to go on in")?;
-        self.offer_from(batch, fused, from)
+        self.offer_from(batch, selected, from)
     }
 
-    /// Offer `batch`'s selected rows to the top-k from `from`: it stops, asking its host for
-    /// room, where a row it keeps needs more than it has.
+    /// Offer `batch`'s rows that `selected` keeps to the top-k from row `from`: it stops,
+    /// asking its host for room, where a row it keeps needs more than it has.
     fn offer_from(
         &mut self,
         batch: &WcolBatch<'_>,
-        fused: Option<&[u32]>,
-        from: Stopped,
+        selected: Option<&[u32]>,
+        from: usize,
     ) -> WcolResult<()> {
         let kept = self.top_k.as_mut().ok_or("rows offered with no top-k")?;
-        let selected = from.selection.as_ref().map_or(fused, SelectionMask::words);
         let mut columns = emptied_views(mem::take(&mut self.views));
-        let offered = self.columns.select(batch, &mut columns).and_then(|view| {
-            kept.op
-                .push_batch(&view, selected, kept.room.bytes(), from.row)
-        });
+        let offered = self
+            .columns
+            .select(batch, &mut columns)
+            .and_then(|view| kept.op.push_batch(&view, selected, kept.room.bytes(), from));
         self.views = emptied_views(columns);
         if let Offered::Needs { bytes, row } = offered? {
             kept.room.ask(bytes);
-            kept.stopped = Some(Stopped {
-                row,
-                selection: from.selection,
-            });
+            kept.stopped = Some(row);
         }
         Ok(())
     }

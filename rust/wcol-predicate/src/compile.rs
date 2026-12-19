@@ -23,7 +23,9 @@ fn predicate_rank(filter: &Filter) -> u8 {
     match &filter.pred {
         CompiledPredicate::Text(TextPred::Like { .. }) => 2,
         CompiledPredicate::Text(_) => 1,
-        CompiledPredicate::Int { .. } | CompiledPredicate::Float { .. } => 0,
+        CompiledPredicate::Int { .. }
+        | CompiledPredicate::Float { .. }
+        | CompiledPredicate::Null { .. } => 0,
     }
 }
 
@@ -94,6 +96,13 @@ fn compile_one(filter: &Predicate, columns: &[ColumnMeta]) -> Option<Filter> {
                 return None;
             }
             Some(text_filter(*column, compile_like(pattern, *negated)))
+        }
+        Predicate::IsNull { column, negated } => {
+            columns.get(*column as usize)?;
+            Some(Filter {
+                column: *column,
+                pred: CompiledPredicate::Null { negated: *negated },
+            })
         }
     }
 }

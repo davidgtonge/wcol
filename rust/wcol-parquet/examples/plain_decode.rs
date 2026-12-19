@@ -39,7 +39,7 @@ fn main() {
     let column = file.column_type(file.chunks(leaf).next().expect("URL chunk"));
     assert_eq!(column.physical, Physical::ByteArray);
 
-    let mut decompressor = Decompressor::default();
+    let mut decompressor = Decompressor::new([column.codec]).unwrap();
     let mut pages: Vec<(u32, Vec<u8>)> = Vec::new();
     let mut compressed = 0usize;
     let mut stored_pages = 0usize;

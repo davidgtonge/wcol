@@ -49,6 +49,20 @@ impl CmpOp {
             Self::GtEq => Self::LtEq,
         }
     }
+
+    /// The comparison that holds where this one fails: `NOT a < b` is `a >= b`. Both are NULL
+    /// where a side is NULL, and floats are ordered with NaN above every number, as DuckDB
+    /// orders them, so that no value is on neither side.
+    pub fn negated(self) -> Self {
+        match self {
+            Self::Eq => Self::NotEq,
+            Self::NotEq => Self::Eq,
+            Self::Lt => Self::GtEq,
+            Self::LtEq => Self::Gt,
+            Self::Gt => Self::LtEq,
+            Self::GtEq => Self::Lt,
+        }
+    }
 }
 
 /// A value: a predicate's literal, or a range split's bound. Integers stay exact, not rounded
@@ -97,14 +111,17 @@ pub enum Predicate {
         pattern: String,
         negated: bool,
     },
+    /// `IS NULL`, or `IS NOT NULL` when negated: the one predicate a NULL passes.
+    IsNull { column: u32, negated: bool },
 }
 
 impl Predicate {
     pub fn column(&self) -> u32 {
         match self {
-            Self::Compare { column, .. } | Self::In { column, .. } | Self::Like { column, .. } => {
-                *column
-            }
+            Self::Compare { column, .. }
+            | Self::In { column, .. }
+            | Self::Like { column, .. }
+            | Self::IsNull { column, .. } => *column,
         }
     }
 
@@ -113,7 +130,8 @@ impl Predicate {
         match self {
             Self::Compare { column: c, .. }
             | Self::In { column: c, .. }
-            | Self::Like { column: c, .. } => *c = column,
+            | Self::Like { column: c, .. }
+            | Self::IsNull { column: c, .. } => *c = column,
         }
     }
 
@@ -134,7 +152,9 @@ impl Predicate {
             } => values
                 .iter()
                 .any(|value| !matches!(value, Literal::Int(value) if !(min..=max).contains(value))),
-            Self::Compare { .. } | Self::In { .. } | Self::Like { .. } => true,
+            Self::Compare { .. } | Self::In { .. } | Self::Like { .. } | Self::IsNull { .. } => {
+                true
+            }
         }
     }
 }
@@ -180,5 +200,9 @@ mod tests {
             negated: false,
         };
         assert!(may(text) && may(like));
+        // Statistics bound the values, not where the NULLs are.
+        for negated in [false, true] {
+            assert!(may(Predicate::IsNull { column: 0, negated }));
+        }
     }
 }

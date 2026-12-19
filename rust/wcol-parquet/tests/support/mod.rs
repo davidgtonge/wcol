@@ -62,7 +62,7 @@ pub fn uleb(mut v: usize) -> Vec<u8> {
 }
 
 /// `data` compressed with `codec`. Snappy as literals only, in pieces that use each of its
-/// literal length forms.
+/// literal length forms; ZSTD with a checksum, which DuckDB's frames lack.
 pub fn compress(codec: Codec, data: &[u8]) -> Vec<u8> {
     match codec {
         Codec::Uncompressed => data.to_vec(),
@@ -83,6 +83,14 @@ pub fn compress(codec: Codec, data: &[u8]) -> Vec<u8> {
             let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
             gzip.write_all(data).unwrap();
             gzip.finish().unwrap()
+        }
+        Codec::Zstd => {
+            let mut zstd = zstd_safe::CCtx::create();
+            let checksum = zstd_safe::CParameter::ChecksumFlag(true);
+            zstd.set_parameter(checksum).unwrap();
+            let mut frame = Vec::with_capacity(zstd_safe::compress_bound(data.len()));
+            zstd.compress2(&mut frame, data).unwrap();
+            frame
         }
     }
 }

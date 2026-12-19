@@ -1,7 +1,8 @@
 # Scanner v2: plan
 
 Status: approved 2026-12-04. Phases 1 to 5 are built and signed off; phase 5's measurements
-are in `docs/baseline.md`. Zstd pages do not decode yet. Where the build departs from this plan,
+are in `docs/baseline.md`. Zstd pages decode through libzstd since 2026-12-19, not a decoder of
+v2's own (`pages-and-codecs.md`). Where the build departs from this plan,
 `docs/scanner.md` says so.
 
 Scanner v2 replaces the Parquet decode path in `wcol-engine/src/formats/parquet` (about 8,800

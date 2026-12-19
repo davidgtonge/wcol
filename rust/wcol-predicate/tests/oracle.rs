@@ -448,3 +448,68 @@ fn numeric_dictionary_skips_null_ids() {
     apply(&filters, view, &mut mask);
     assert_eq!(selected(&mask), vec![0]);
 }
+
+/// IS NULL keeps the rows the presence vector marks NULL and IS NOT NULL the others, whatever
+/// the column holds, and the rows an earlier predicate cleared stay cleared.
+#[test]
+fn is_null_keeps_the_rows_marked_null_and_is_not_null_the_rest() {
+    let nulls = [1u8, 0, 1, 0, 0];
+    let (ints, floats, ids) = (
+        [5i64, 0, 7, 0, 0],
+        [0.5f64, 0.0, f64::NAN, 0.0, 0.0],
+        [1u32, 0, 0, 0, 0],
+    );
+    let (offsets, bytes) = ([0u32, 1, 1, 3, 3, 3], b"abc");
+    let dictionary = DictionaryValues {
+        scope: 0,
+        column: 0,
+        entries: DictEntries::int64(&[7, 8]),
+    };
+    let columns = [
+        (
+            int_meta(),
+            WcolColumn::I64 {
+                column: 0,
+                values: IntValues::I64(&ints),
+                nulls: &nulls,
+            },
+        ),
+        (
+            float_meta(),
+            WcolColumn::F64 {
+                column: 0,
+                values: FloatValues::F64(&floats),
+                nulls: &nulls,
+            },
+        ),
+        (
+            int_meta(),
+            WcolColumn::DictId {
+                column: 0,
+                ids: &ids,
+                nulls: &nulls,
+                dictionary: DictRef::Shared(&dictionary),
+            },
+        ),
+        (
+            text_meta(),
+            WcolColumn::Utf8 {
+                column: 0,
+                offsets: &offsets,
+                lengths: None,
+                bytes,
+                nulls: &nulls,
+            },
+        ),
+    ];
+    for (meta, column) in columns {
+        for (negated, kept) in [(false, vec![1, 3]), (true, vec![2])] {
+            let spec = Predicate::IsNull { column: 0, negated };
+            let filters = compile(&[spec], &[meta]).unwrap();
+            let mut mask = full_mask(nulls.len());
+            mask[0] &= !(1 << 0 | 1 << 4);
+            apply(&filters, column, &mut mask);
+            assert_eq!(selected(&mask), kept, "{column:?} negated: {negated}");
+        }
+    }
+}

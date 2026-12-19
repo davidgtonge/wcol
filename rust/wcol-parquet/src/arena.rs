@@ -5,6 +5,9 @@
 //! moved to the front, in order, and it goes after them. Decoder state holds offsets within its
 //! page, so a move changes nothing in it. A move costs at most the live bytes, and happens only
 //! when the end is reached. See `docs/pages-and-codecs.md`.
+//!
+//! Only placing a page moves pages, so the page being decompressed, the one placed last, stays
+//! where it is until it is whole: libzstd keeps its address between pieces (`codec/zstd.rs`).
 
 use std::ops::Range;
 

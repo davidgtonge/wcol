@@ -14,7 +14,7 @@ use regex_automata::util::primitives::NonMaxUsize;
 use regex_automata::{Input, PatternID};
 use wcol_aggregate::Fold;
 use wcol_data::catalog::CatalogColumn;
-use wcol_data::mask::{clear_tail, is_set, words_for};
+use wcol_data::mask::is_set;
 use wcol_data::{
     utf8_span, DictEntries, DictionaryId, DictionaryValues, Entries, WcolBatch, WcolColumn,
 };
@@ -215,26 +215,14 @@ fn rewrite(replacement: &str, groups: usize) -> Result<Vec<Part>, String> {
     Ok(parts)
 }
 
-/// `CASE WHEN when THEN ... ELSE otherwise END`: its predicates, the rows on which they all
-/// held in the last batch, and its `ELSE`.
+/// `CASE WHEN when THEN ... ELSE otherwise END`: its predicates, whose mask marks the rows on
+/// which they all held in the last batch, and its `ELSE`.
 struct Case {
     when: BatchFilter,
-    mask: Vec<u32>,
     otherwise: Option<Box<[u8]>>,
 }
 
 impl Case {
-    /// Mark the rows `selected` keeps (all without) on which every predicate holds.
-    fn mark(&mut self, batch: &WcolBatch<'_>, selected: Option<&[u32]>) -> Result<(), String> {
-        let mask = &mut self.mask[..words_for(batch.row_count)];
-        match selected {
-            Some(words) => mask.copy_from_slice(&words[..mask.len()]),
-            None => mask.fill(u32::MAX),
-        }
-        clear_tail(mask, batch.row_count);
-        self.when.retain(batch, mask)
-    }
-
     fn otherwise(&self) -> &[u8] {
         self.otherwise.as_deref().unwrap_or_default()
     }
@@ -243,7 +231,7 @@ impl Case {
     fn nulls(&self, present: &[u8], out: &mut [u8]) {
         let otherwise = u8::from(self.otherwise.is_some());
         for (row, null) in out.iter_mut().enumerate() {
-            *null = if is_set(&self.mask, row) {
+            *null = if is_set(self.when.mask(), row) {
                 present[row]
             } else {
                 otherwise
@@ -323,11 +311,10 @@ impl Text {
         catalog: &[CatalogColumn],
         batch_rows: usize,
     ) -> Result<Self, String> {
-        let when = BatchFilter::from_predicates(when, catalog)?
+        let when = BatchFilter::from_predicates(when, catalog, batch_rows)?
             .ok_or("a CASE predicate the batch kernel does not run")?;
         let case = Case {
             when,
-            mask: vec![0; words_for(batch_rows)],
             otherwise: otherwise.map(|text| text.as_bytes().into()),
         };
         Ok(Self::with(Rule::Case(case), batch_rows, batch_rows, 0))
@@ -372,7 +359,7 @@ impl Text {
     ) -> Result<(), String> {
         let rows = batch.row_count;
         if let Rule::Case(case) = &mut self.rule {
-            case.mark(batch, selected)?;
+            case.when.select(batch, selected)?;
         }
         match input {
             WcolColumn::DictId {
@@ -405,7 +392,7 @@ impl Text {
                         // The `ELSE` is the entry after the input's.
                         let otherwise = entries.len() as u32;
                         for (row, id) in self.ids[..rows].iter_mut().enumerate() {
-                            *id = if is_set(&case.mask, row) {
+                            *id = if is_set(case.when.mask(), row) {
                                 ids[row]
                             } else {
                                 otherwise
@@ -460,7 +447,7 @@ impl Text {
                         nulls[..rows].copy_from_slice(&present[..rows]);
                     }
                     Rule::Case(case) => {
-                        let (mask, otherwise) = (&case.mask, case.otherwise());
+                        let (mask, otherwise) = (case.when.mask(), case.otherwise());
                         let value = |row: usize| match is_set(mask, row) {
                             true => span(row),
                             false => otherwise,

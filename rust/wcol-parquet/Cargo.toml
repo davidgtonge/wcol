@@ -6,12 +6,13 @@ license = "MIT"
 description = "Parquet read and write: the sans-I/O scanner, the footer plan, and the encoder"
 publish = false
 
-# gzip pages, on by default so that the crate's own tests cover them. `wcol-exec` turns the
-# default off and asks for gzip with its own `gzip` feature, so the default node Wasm stays
-# Snappy only; without it, gzip chunks are unsupported, an error when a scan opens.
+# gzip and ZSTD pages, on by default so that the crate's own tests cover them. `wcol-exec` turns
+# the default off and asks for each with a feature of its own, so the default node Wasm stays
+# Snappy only; without one, its chunks are unsupported, an error when a scan opens.
 [features]
-default = ["gzip"]
+default = ["gzip", "zstd"]
 gzip = ["dep:miniz_oxide", "dep:crc32fast"]
+zstd = ["dep:zstd-sys"]
 # Portable SIMD kernels in wcol-predicate. Requires nightly-2026-05-01.
 simd = ["wcol-predicate/simd"]
 
@@ -23,6 +24,11 @@ miniz_oxide = { version = "0.8.9", default-features = false, optional = true }
 # 1.2 GB/s for a safe table method, measured on 236 MB). Its `unsafe` is confined to those
 # instruction paths; elsewhere, Wasm included, it uses a table.
 crc32fast = { version = "1.5", optional = true }
+# ZSTD pages: libzstd's decoder, C built by `cc`, so a build with it needs a C compiler for its
+# target (for wasm32, a clang with the WebAssembly backend). Its experimental API gives a static
+# context, which never allocates, and a stable output buffer, which needs no window. No legacy
+# formats: a static context cannot decode them.
+zstd-sys = { version = "2.2", default-features = false, features = ["experimental"], optional = true }
 # Page headers and the footer: an allocation-free Thrift Compact reader.
 compact-parquet-thrift = "0.4.0"
 wcol-predicate = { path = "../wcol-predicate" }
@@ -32,24 +38,26 @@ wcol-data = { path = "../wcol-data" }
 [dev-dependencies]
 # gzip members to test against, with the optional header fields set.
 flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
+# ZSTD frames of every shape to test against.
+zstd-safe = { version = "8.4", default-features = false, features = ["std"] }
 
-# The tests that read the gzip test files, or make gzip pages. `gzip_feature` checks the build
-# without it.
+# The tests that read the gzip and ZSTD test files, or make their pages. `codec_feature` checks
+# the builds without them.
 [[test]]
 name = "codec_check"
-required-features = ["gzip"]
+required-features = ["gzip", "zstd"]
 [[test]]
 name = "column_check"
-required-features = ["gzip"]
+required-features = ["gzip", "zstd"]
 [[test]]
 name = "footer_check"
-required-features = ["gzip"]
+required-features = ["gzip", "zstd"]
 [[test]]
 name = "no_alloc"
-required-features = ["gzip"]
+required-features = ["gzip", "zstd"]
 [[test]]
 name = "page_check"
-required-features = ["gzip"]
+required-features = ["gzip", "zstd"]
 [[test]]
 name = "sim"
-required-features = ["gzip"]
+required-features = ["gzip", "zstd"]

@@ -92,10 +92,11 @@ RUNS=5 THREADS=4 BUDGET_GIB=12 KILL_GIB=13 MIN_FREE_GIB=5 \
     parses the footer, as a process started for each run would.
 
   So the fastest of 5 is a warm run for both. From PR #36 until this timing, both read and
-  parsed the footer in every run, and WCOL's Q0 and Q6, which only plan, took 12–20 ms.
+  parsed the footer in every run: at efd5f8cb WCOL's Q0 and Q6, which only plan, took 7–8 ms
+  on full hits, and DuckDB's Q0 47 ms.
 - **Ratios.** Each query's ratio is WCOL's time over DuckDB's, with 10 ms added to both first,
-  as ClickBench computes its ratios. WCOL answers Q0 and Q6 from the footer in its planning
-  time, a few milliseconds: their raw ratios alone would move the geometric mean of 43 a lot.
+  as ClickBench computes its ratios. WCOL answers Q0 and Q6 from the footer, in its planning
+  time: their raw ratios alone would move the geometric mean of 43 a lot.
 - **Guards.** A process past 13 GiB resident is killed, as is one past 15 minutes, before it
   can take the runner down; the query's result is then `killed`, with the reason, not a lower
   budget. Both runners have one 145 GB disk with 85 GB or more free (and no `/mnt`), so the

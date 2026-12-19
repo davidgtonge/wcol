@@ -29,6 +29,7 @@ impl ScanMemory {
                 reads: a.reads.max(b.reads),
                 header: a.header.max(b.header),
                 bookkeeping: a.bookkeeping.max(b.bookkeeping),
+                decompressor: a.decompressor.max(b.decompressor),
             },
             dictionary_copy_reserved: self
                 .dictionary_copy_reserved

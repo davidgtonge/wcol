@@ -6,7 +6,7 @@ use wcol_data::SelectionMask;
 use crate::program::aggregates::text_hash;
 use crate::program::types::{AggExpr, AggKind};
 use wcol_aggregate::canonical_key_hash;
-use wcol_aggregate::combine::Route;
+use wcol_aggregate::combine::{CombineMode, Route};
 use wcol_aggregate::pack::{Packing, CANONICAL, MAX_FIXED};
 use wcol_aggregate::schema::{put_key, read_key, Part};
 use wcol_aggregate::stream::MAX_FRAME;
@@ -259,6 +259,54 @@ fn unique_keys_switch_to_forward_from_the_scan() {
     }
     assert_eq!(by_key.len(), n);
     assert!(by_key.values().all(|&c| c == 2), "{by_key:?}");
+}
+
+/// Forwarded rows join their port's frame, left open in its slot, batch after batch; closing
+/// it, as a scan that waits does, sends what it holds, each row once.
+#[test]
+fn forwarded_rows_wait_in_open_frames_until_closed() {
+    let n = 80;
+    let catalog = catalog();
+    let job = combine(vec![0], vec![agg(AggKind::CountStar, None, 0)], 4 << 20);
+    let schema = config(&job, &catalog, SLOT).unwrap().schema;
+    let mut output = CombineOutput::open(&job, &catalog, SLOT, n).unwrap();
+    output.combiner = Combiner::new(CombinerConfig {
+        mode: CombineMode::PartitionForward,
+        ..config(&job, &catalog, SLOT).unwrap()
+    })
+    .unwrap();
+    let ints: Vec<i64> = (0..n as i64).collect();
+    let nulls = vec![1u8; n];
+    let columns = [WcolColumn::I64 {
+        column: 0,
+        values: IntValues::I64(&ints),
+        nulls: &nulls,
+    }];
+    let batch = WcolBatch {
+        row_count: n,
+        dict_scope: 0,
+        columns: &columns,
+    };
+    let mut slots = vec![vec![0; SLOT]; 2];
+    for _ in 0..3 {
+        output.take_words(&batch, None, n as u64).unwrap();
+        while let Some(port) = output.pending_port() {
+            let slot = &mut slots[port as usize];
+            assert_eq!(output.write(port, slot, Some(&batch)), Ok(Written::Held));
+        }
+    }
+    output.close();
+    let mut rows = 0;
+    let mut closed = Vec::new();
+    while let Some(port) = output.pending_port() {
+        let slot = &mut slots[port as usize];
+        let Ok(Written::Bytes(len)) = output.write(port, slot, None) else {
+            panic!("a closing frame goes whole");
+        };
+        rows += groups_of(&schema, &slot[HEADER_BYTES..len]).len();
+        closed.push(port);
+    }
+    assert_eq!((closed, rows), (vec![0, 1], 3 * n));
 }
 
 #[test]
@@ -948,16 +996,24 @@ fn run(
     times: usize,
 ) -> (Vec<(u32, Vec<u8>)>, usize) {
     let mut frames = Vec::new();
-    let mut slot = vec![0; SLOT];
+    // Each port's slot: a frame left open in one stays there until it closes.
+    let mut slots = vec![vec![0; SLOT]; 2];
     let mut drain = |output: &mut CombineOutput, lent: Option<&WcolBatch<'_>>| {
         while let Some(port) = output.combiner.next_partition() {
             assert_eq!(output.pending_port(), Some(port));
-            assert_eq!(output.write(port, &mut slot[..SLOT - 1], lent), Ok(0));
-            let n = output.write(port, &mut slot, lent).unwrap();
-            assert!((1..=SLOT).contains(&n));
-            frames.push((port, slot[HEADER_BYTES..n].to_vec()));
+            let slot = &mut slots[port as usize];
+            let short = output.write(port, &mut slot[..SLOT - 1], lent);
+            assert_eq!(short, Ok(Written::Bytes(0)));
+            match output.write(port, slot, lent).unwrap() {
+                Written::Bytes(n) => {
+                    assert!((1..=SLOT).contains(&n));
+                    frames.push((port, slot[HEADER_BYTES..n].to_vec()));
+                }
+                Written::Held => {}
+            }
         }
     };
+    let mut slot = vec![0; SLOT];
     let mut takes = 0;
     for _ in 0..times {
         output
@@ -981,9 +1037,12 @@ fn run(
     while let Some(port) = output.pending_port() {
         assert_eq!(
             output.write(port, &mut slot[..HEADER_BYTES - 1], None),
-            Ok(0)
+            Ok(Written::Bytes(0))
         );
-        assert_eq!(output.write(port, &mut slot, None), Ok(HEADER_BYTES));
+        assert_eq!(
+            output.write(port, &mut slot, None),
+            Ok(Written::Bytes(HEADER_BYTES))
+        );
         assert_eq!(slot[5], 5, "an End frame");
         ended.push(port);
     }
@@ -1551,7 +1610,9 @@ fn two_keyless_partials_merge_to_the_full_fold() {
     let mut frames = Vec::new();
     let mut slot = vec![0; SLOT];
     while let Some(port) = output.combiner.next_partition() {
-        let n = output.write(port, &mut slot, None).unwrap();
+        let Written::Bytes(n) = output.write(port, &mut slot, None).unwrap() else {
+            panic!("a table's frames go whole");
+        };
         frames.push((port, slot[HEADER_BYTES..n].to_vec()));
     }
     let merged = merge_frames(&schema, &frames);
@@ -1578,17 +1639,19 @@ fn run_tiny(
     times: usize,
 ) -> (Vec<u8>, usize) {
     let mut frames = Vec::new();
-    let mut slot = vec![0; SLOT];
+    // Each port's slot: a frame left open in one stays there until it closes.
+    let mut slots = vec![vec![0; SLOT]; output.ports() as usize];
     let mut drain = |output: &mut CombineOutput, lent: Option<&WcolBatch<'_>>| {
         while let Some(port) = output.pending_port() {
+            let slot = &mut slots[port as usize];
             assert_eq!(
                 output.write(port, &mut slot[..HEADER_BYTES - 1], lent),
-                Ok(0)
+                Ok(Written::Bytes(0))
             );
-            let n = output.write(port, &mut slot, lent).unwrap();
-            assert!(n >= HEADER_BYTES);
-            if n > HEADER_BYTES {
-                frames.extend_from_slice(&slot[..n]);
+            match output.write(port, slot, lent).unwrap() {
+                Written::Bytes(n) if n > HEADER_BYTES => frames.extend_from_slice(&slot[..n]),
+                Written::Bytes(n) => assert_eq!(n, HEADER_BYTES, "an End frame"),
+                Written::Held => {}
             }
         }
     };

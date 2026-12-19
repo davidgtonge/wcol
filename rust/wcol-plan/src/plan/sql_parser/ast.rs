@@ -1,9 +1,15 @@
 //! Syntax tree of the hand-written SQL subset.
 
+use std::borrow::Cow;
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Query<'a> {
+    /// `SELECT DISTINCT`, which planning lowers to grouping by the SELECT list.
+    pub distinct: bool,
     pub select: Vec<SelectItem<'a>>,
     pub from: Ident<'a>,
+    /// The name `FROM t AS a` gives the table: columns are named `a.c`, and no longer `t.c`.
+    pub alias: Option<Ident<'a>>,
     pub where_: Option<Expr<'a>>,
     pub group_by: Vec<Expr<'a>>,
     pub having: Option<Expr<'a>>,
@@ -61,9 +67,15 @@ pub struct Ident<'a>(pub &'a str);
 pub enum Expr<'a> {
     Star,
     Ident(Ident<'a>),
+    /// `t.c`, a column named with its table, which planning lowers to `c`.
+    Qualified {
+        table: Ident<'a>,
+        column: Ident<'a>,
+    },
     Int(i64),
     Number(f64),
-    Str(&'a str),
+    /// A string literal's value: the SQL text's, unless a `''` in it is unescaped.
+    Str(Cow<'a, str>),
 
     // Aggregates
     Agg {
@@ -91,11 +103,28 @@ pub enum Expr<'a> {
         negated: bool,
     },
     And(Box<Expr<'a>>, Box<Expr<'a>>),
+    Or(Box<Expr<'a>>, Box<Expr<'a>>),
+    /// `NOT p`, which planning pushes into `p` where it can ([`super::lower`]).
+    Not(Box<Expr<'a>>),
 
     /// Function call: name(args...), e.g. length(URL), DATE_TRUNC('minute', EventTime)
     Call {
         name: Ident<'a>,
         args: Vec<Expr<'a>>,
+    },
+
+    /// `left IS NULL`, or `left IS NOT NULL` when negated.
+    IsNull {
+        left: Box<Expr<'a>>,
+        negated: bool,
+    },
+
+    /// `left [NOT] BETWEEN low AND high`, which planning lowers to comparisons.
+    Between {
+        left: Box<Expr<'a>>,
+        low: Box<Expr<'a>>,
+        high: Box<Expr<'a>>,
+        negated: bool,
     },
 
     /// IN (list) and NOT IN (list), e.g. col IN (-1, 6)

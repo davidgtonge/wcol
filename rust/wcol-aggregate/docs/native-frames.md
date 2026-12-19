@@ -80,8 +80,10 @@ inputs     Raw: slots u8; per aggregate its slot (u8, 255 for COUNT(*)) and its 
   values as the scan read them: Q32's is 8 + 12 + 8 = 28, its COUNT(*) reading nothing and its two
   SUMs four bytes each. A column several aggregates read (`SUM(c)`, `SUM(c + 1)`) travels once;
   a column's presence travels only when one of the batch's rows is NULL. The scan lays out a
-  batch's frames once (`raw::Shape::fill`), so writing each frame is copying its rows'
-  values.
+  batch's rows once (`raw::Shape::fill`), so writing them is copying their values. A
+  partition's frame stays open in its slot across batches, each part with room for as many
+  rows as fit, and closes to this layout (`frame::close_raw`); a batch with a NULL where the
+  open frame sends no presence closes it.
 - **A reducer reads a Raw row as a group of that row alone** (`raw::decode`, called by
   `decode_rows`), the states a one-row partial would have carried, so merging, spilling, the
   append bypass and the finaliser treat both kinds alike. The design had a reducer fold raw

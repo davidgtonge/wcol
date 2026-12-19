@@ -189,7 +189,8 @@ fn decode(
     let physical = file.column_type(file.chunks(leaf).next().unwrap()).physical;
     let mut values = empty(physical);
     let mut present = Vec::new();
-    let mut decompressor = Decompressor::default();
+    let codecs = file.chunks(leaf).map(|chunk| file.column_type(chunk).codec);
+    let mut decompressor = Decompressor::new(codecs).unwrap();
     let err = |row_group| format!("{} row group {row_group}", spec.name);
     let mut rewritten = rewritten;
     for chunk in file.chunks(leaf) {
@@ -349,7 +350,7 @@ fn fixtures() -> Vec<PathBuf> {
         .map(|entry| entry.unwrap().path())
         .filter(|path| path.extension().is_some_and(|e| e == "parquet"))
         .collect();
-    assert_eq!(files.len(), 7);
+    assert_eq!(files.len(), 8);
     files
 }
 
@@ -371,7 +372,7 @@ fn rewritten_fixture_pages_match_their_goldens() {
         v2, raw_v2, rle, ..
     } = rewritten;
     assert!(
-        v2[1] >= 20 && v2[2] >= 15 && raw_v2 >= 30 && rle >= 20,
+        v2[1] >= 20 && v2[2] >= 15 && v2[3] >= 15 && raw_v2 >= 30 && rle >= 20,
         "{rewritten:?}"
     );
 }
@@ -389,8 +390,8 @@ fn every_hits_column_matches_its_goldens() {
 /// Pages rewritten, by kind.
 #[derive(Debug, Default)]
 struct Rewritten {
-    /// V2 pages with compressed values, by codec: uncompressed, Snappy, gzip.
-    v2: [usize; 3],
+    /// V2 pages with compressed values, by codec: uncompressed, Snappy, gzip, ZSTD.
+    v2: [usize; 4],
     /// V2 pages that say their values are not compressed, in a compressed chunk.
     raw_v2: usize,
     /// PLAIN boolean pages made RLE.
@@ -405,7 +406,7 @@ struct Rewritten {
 /// raw, its values compressed again with the chunk's codec or, every fourth page, left
 /// uncompressed.
 fn rewrite(column: ColumnType, bytes: &[u8], counts: &mut Rewritten) -> Vec<u8> {
-    let mut decompressor = Decompressor::default();
+    let mut decompressor = Decompressor::new([column.codec]).unwrap();
     let (mut out, mut at) = (Vec::new(), 0);
     while at < bytes.len() {
         let (h, len) = page_header(&bytes[at..]).unwrap();

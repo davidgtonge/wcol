@@ -1,4 +1,4 @@
-//! Decoding pages allocates nothing. Every page of every fixture, Snappy, gzip and
+//! Decoding pages allocates nothing. Every page of every fixture, Snappy, gzip, ZSTD and
 //! uncompressed, V1 and V2, is taken from its header through decompression into the page arena
 //! to its rows, with one [`Decompressor`] and buffers allocated beforehand, and a counting
 //! allocator sees no allocation while that happens. The arena is small enough that its pages
@@ -188,8 +188,8 @@ fn decoding_pages_allocates_nothing() {
         "{total} bytes of pages, largest {largest}"
     );
     let mut buffers = Buffers::new();
-    let mut decompressor = Decompressor::default();
-    let (mut pages, mut gzip) = (0, 0);
+    let mut decompressor = Decompressor::new([Codec::Zstd]).unwrap();
+    let (mut pages, mut gzip, mut zstd) = (0, 0, 0);
     let before = allocs();
     for (index, (column, bytes)) in chunks.iter().enumerate() {
         let slot = index % SLOTS;
@@ -219,10 +219,12 @@ fn decoding_pages_allocates_nothing() {
             }
             pages += 1;
             gzip += usize::from(column.codec == Codec::Gzip);
+            zstd += usize::from(column.codec == Codec::Zstd);
         }
     }
     assert_eq!(allocs(), before, "decoding {} pages allocated", pages);
-    assert!(pages > 200 && gzip > 50, "{pages} pages, {gzip} gzip");
+    let counts = format!("{pages} pages, {gzip} gzip, {zstd} ZSTD");
+    assert!(pages > 200 && gzip > 50 && zstd > 50, "{counts}");
 }
 
 /// Sorted: a directory lists its files in an order its filesystem picks, and the seeded draws

@@ -516,7 +516,8 @@ curl -X POST "$WCOL_BASE_URL/jobs" \
 - A query reads one table: joins and window functions are not supported.
 - `WHERE` takes comparisons, `LIKE` and `IN`, and `NOT LIKE` and `NOT IN`, joined by `AND`. It does not take `OR`, `NOT` of a condition, or `IS NULL`.
 - Parquet's logical types, such as dates, timestamps and decimals, are not read yet: a column is its physical type, so a date is its number of days, and a `'YYYY-MM-DD'` literal compared with a number column is read as one.
-- Default builds, native and Wasm, decode uncompressed and Snappy pages. Gzip pages need the `gzip` feature: `npm run build:node-wasm:gzip` for the node Wasm, or `--features gzip` for the native binaries. The Common Crawl URL index uses gzip through CC-MAIN-2025-33. Zstd pages, which Common Crawl uses from CC-MAIN-2026-30, do not decode yet.
+- Default builds decode uncompressed and Snappy pages, and native builds (`wcol`'s `native` feature) ZSTD pages too; the reducer server does not scan, and leaves ZSTD off. Gzip pages need the `gzip` feature: `npm run build:node-wasm:gzip` for the node Wasm, or `--features gzip` for the native binaries. `npm run build:node-wasm:zstd` builds the node Wasm with ZSTD, and `node scripts/build-split-wasm.mjs node gzip,zstd` with both; the default node Wasm is Snappy-only, which keeps it inside its size budget. The Common Crawl URL index uses gzip through CC-MAIN-2025-33 and ZSTD from CC-MAIN-2026-30.
+- ZSTD is libzstd, C that the `cc` crate compiles, so a build with it needs a C compiler for its target: natively the system's; for the Wasm a clang with the WebAssembly backend, which Apple's lacks (on macOS `brew install llvm`, which the build script then uses; on Ubuntu `apt-get install clang llvm`; elsewhere set `CC_wasm32_unknown_unknown` and `AR_wasm32_unknown_unknown` to a clang and its llvm-ar).
 - The browser does not spill, and answers JSON only.
 
 ## Repository layout

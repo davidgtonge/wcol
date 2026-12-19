@@ -391,8 +391,10 @@ impl Writer {
                 self.traffic.bytes_sent + len as u64,
             );
             out.credit = false;
-            out.sending.give_back(buf).map_err(refuse)?;
-            tell(&self.events, &mut self.traffic, Event::Wake(out.task));
+            // The producer is woken only if it waits for its buffer back (`edge.rs`).
+            if out.sending.give_back(buf).map_err(refuse)? {
+                tell(&self.events, &mut self.traffic, Event::Wake(out.task));
+            }
         }
         Ok(())
     }

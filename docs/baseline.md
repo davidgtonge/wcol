@@ -72,6 +72,15 @@ The node budgets have since been raised, with the user's approval on 2026-12-17,
 engines in `REGEXP_REPLACE`: to 1,784,000 / 647,000, and 1,829,000 / 676,000 with gzip pages
 (`scripts/build-split-wasm.mjs`).
 
+ZSTD pages (libzstd, opt-in like gzip) were added on 2026-12-19, measured then:
+
+| Build | Bytes | Gzipped | Budget (bytes / gzipped) |
+|---|---:|---:|---:|
+| Node | 1,520,239 | 568,852 | 1,784,000 / 647,000 |
+| Node with gzip pages | 1,555,397 | 592,706 | 1,829,000 / 676,000 |
+| Node with ZSTD pages | 1,624,326 | 604,299 | 1,912,000 / 690,000 |
+| Node with gzip and ZSTD pages | 1,659,660 | 629,504 | 1,958,000 / 719,000 |
+
 ## Native bench
 
 Summed over all 33 queries:

@@ -21,6 +21,8 @@ regex-automata = { version = "0.4.18", default-features = false, features = ["sy
 default = []
 # Decode Parquet gzip pages (Common Crawl URL index through CC-MAIN-2025-33).
 gzip = ["wcol-parquet/gzip"]
+# Decode Parquet ZSTD pages (Common Crawl from CC-MAIN-2026-30), with libzstd's C.
+zstd = ["wcol-parquet/zstd"]
 # The coordinator build's exports: K-means, and the client JSON writer with its export. The
 # node cdylib leaves this off.
 coordinator = []

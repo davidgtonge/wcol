@@ -48,7 +48,8 @@ const KIND_MIN: u8 = 4;
 const KIND_MAX: u8 = 5;
 /// `approx_count_distinct(col)`: count of non-null rows plus an HLL sketch of their values.
 pub const KIND_APPROX_DISTINCT: u8 = 6;
-/// `COUNT(DISTINCT col)`: in a partial, a count of non-null rows per (groups.., col) key.
+/// `COUNT(DISTINCT col)`: in a partial, a state per (groups.., col) pair that nothing reads: a
+/// pair counts once when its value is present.
 pub const KIND_COUNT_DISTINCT: u8 = 7;
 
 pub fn kind_tag(kind: AggKind) -> u8 {

@@ -37,8 +37,9 @@ Checked in `wcol-engine` and `wcol-plan`:
   key part: each row of a partial is one (group, value) pair. The header's key count includes
   it, and its float and string bits describe it. The grouped flag says whether there are group
   parts: Q4's partials have one key part and are ungrouped.
-- **The distinct aggregate (wire kind 7) is a count** of the pair's non-NULL rows. The pair's
-  other aggregates are ordinary partial stats. Every kind 7 aggregate counts the same column
+- **The distinct aggregate (wire kind 7) is a count nothing reads.** A pair counts once when
+  its value is present, so a combiner of COUNT(DISTINCT)s alone leaves it 0. The pair's other
+  aggregates are ordinary partial stats. Every kind 7 aggregate counts the same column
   (`distinct_column`).
 - **A global distinct of a text column hashes it.** When there are no group parts, every
   aggregate is COUNT(DISTINCT) and the column is text, the scan's partial keys the 64-bit hash

@@ -156,10 +156,11 @@ pub fn leaf_byte_bounds(leaves: &[Leaf], chunks: &[&Chunk]) -> (LeafByteBounds, 
 /// cardinality signal for keys without statistics: a few hundred distinct strings fit a small
 /// page, millions fill the writer's dictionary limit.
 pub fn leaf_dictionary_bytes(leaves: &[Leaf], chunks: &[&Chunk]) -> Vec<Option<u64>> {
-    (0..leaves.len())
-        .map(|index| {
+    by_leaf(leaves, chunks)
+        .into_iter()
+        .map(|chunks| {
             let mut largest = None;
-            for chunk in chunks.iter().filter(|chunk| chunk.leaf as usize == index) {
+            for chunk in chunks {
                 largest = Some(largest.unwrap_or(0).max(chunk.pages.dictionary?));
             }
             largest
@@ -167,18 +168,25 @@ pub fn leaf_dictionary_bytes(leaves: &[Leaf], chunks: &[&Chunk]) -> Vec<Option<u
         .collect()
 }
 
+/// Each leaf's chunks, in footer order: one pass over a table's chunks, where a pass for each
+/// leaf took most of a plan's time on a footer of many row groups.
+fn by_leaf<'a>(leaves: &[Leaf], chunks: &[&'a Chunk]) -> Vec<Vec<&'a Chunk>> {
+    let mut grouped = vec![Vec::new(); leaves.len()];
+    for &chunk in chunks {
+        if let Some(group) = grouped.get_mut(chunk.leaf as usize) {
+            group.push(chunk);
+        }
+    }
+    grouped
+}
+
 /// Tightest safe distinct-count upper bound per leaf, from footer statistics. `None` means
 /// that leaf has no bound the planner should trust.
 pub fn leaf_distinct_upper(leaves: &[Leaf], chunks: &[&Chunk]) -> Vec<Option<u64>> {
     leaves
         .iter()
-        .enumerate()
-        .map(|(index, leaf)| {
-            let chunks: Vec<&Chunk> = chunks
-                .iter()
-                .copied()
-                .filter(|chunk| chunk.leaf as usize == index)
-                .collect();
+        .zip(by_leaf(leaves, chunks))
+        .map(|(leaf, chunks)| {
             if chunks.is_empty() {
                 return None;
             }

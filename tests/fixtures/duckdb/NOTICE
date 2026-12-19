@@ -1,0 +1,21 @@
+Parquet test data from DuckDB and Apache Parquet
+
+The files in this folder come from DuckDB (https://github.com/duckdb/duckdb), commit
+7a68f047540d2ffe0d48695daedbecb4da108a69, for the tests ported from DuckDB's Parquet tests:
+rust/wcol/tests/runtime/duckdb_parquet.rs and rust/wcol/tests/runtime/parquet_testing.rs.
+
+- parquet-testing/: DuckDB's data/parquet-testing, every Parquet file under 1 MiB. Many of them
+  come from Apache Parquet's test data (https://github.com/apache/parquet-testing). Licensed
+  under the Apache License, Version 2.0: see parquet-testing/LICENSE.txt.
+- test/: files from DuckDB's test/sql/copy/parquet. Copyright 2018-2026 Stichting DuckDB
+  Foundation, licensed under the MIT License: see LICENSE.
+- written/: files written by DuckDB 1.3.2 with the COPY statements of DuckDB's tests, as
+  written.sql gives them, ported from DuckDB's tests (MIT License: see LICENSE).
+
+duckdb_answers.py rewrites written/ and DuckDB's cached answers (answers.jsonl and
+tests/fixtures/golden/duckdb_parquet_*.json), so CI needs no DuckDB. Run it from the repository
+root with the duckdb CLI on the PATH:
+
+    python3 -I tests/fixtures/duckdb/duckdb_answers.py
+
+Its docstring says what it writes and how DuckDB is run.

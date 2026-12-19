@@ -1102,8 +1102,8 @@ fn fused_predicates_keep_the_rows_that_pass_all_of_them() {
 /// of rows it keeps that hold `GAP_WORDS` words of dropped rows. A filter that keeps no row
 /// leaves the other columns untouched: the scan decodes and decompresses what a scan of the
 /// filtered column alone does, which, its dictionaries accepting no entry, reads none of its
-/// pages of ids. Row groups end with pages passed over in part, and the next ones' pages still
-/// fit.
+/// pages of ids, nor of the pages whose headers bound their values. Row groups end with pages
+/// passed over in part, and the next ones' pages still fit.
 #[test]
 fn columns_after_the_filters_read_only_the_rows_they_keep() {
     let _watchdog = watchdog();
@@ -1237,10 +1237,10 @@ fn columns_after_the_filters_read_only_the_rows_they_keep() {
             let alone = fused(&mut rng, 1, &mut |_| {});
             let read = |c: Counters| (c.rows_decoded, c.decompressed_bytes);
             assert_eq!(read(counters), read(alone), "seed {seed}");
-            let (pages, ids) = page_sizes(&file, 0);
+            let (pages, unread) = page_sizes(&file, 0);
             assert_eq!(
                 alone.decompressed_bytes,
-                (pages - ids) as u64,
+                (pages - unread) as u64,
                 "seed {seed}"
             );
             assert_eq!(alone.dict_id_rows + alone.rle_run_rows, 0, "seed {seed}");
@@ -1270,17 +1270,20 @@ fn columns_after_the_filters_read_only_the_rows_they_keep() {
     );
 }
 
-/// Column `c`'s pages' decompressed bytes in `file`, and those of its pages of dictionary ids.
+/// Column `c`'s pages' decompressed bytes in `file`, and those of the pages a filter keeping
+/// none of their rows leaves unread when its predicates' range lies past every value: pages of
+/// dictionary ids, and pages whose headers bound their values.
 fn page_sizes(file: &file::File, c: usize) -> (usize, usize) {
     let chunks = file.row_groups.iter().map(|g| &g.chunks[c]);
-    let pages = chunks.flat_map(|k| k.encodings.iter().zip(&k.sizes));
-    let ids = |&(&(kind, encoding), _): &(&(i32, i32), &usize)| {
-        kind != support::DICTIONARY_PAGE && matches!(encoding, 2 | 8)
+    let pages = chunks.flat_map(|k| k.encodings.iter().zip(&k.sizes).zip(&k.bounds));
+    let unread = |&((&(kind, encoding), _), bounds): &((&(i32, i32), &usize), _)| {
+        let ids = kind != support::DICTIONARY_PAGE && matches!(encoding, 2 | 8);
+        ids || Option::is_some(bounds)
     };
-    let bytes = |(_, &size): (&(i32, i32), &usize)| size;
+    let bytes = |((_, &size), _)| size;
     (
         pages.clone().map(bytes).sum(),
-        pages.filter(ids).map(bytes).sum(),
+        pages.filter(unread).map(bytes).sum(),
     )
 }
 

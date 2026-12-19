@@ -45,6 +45,19 @@ impl IntPred {
         }
     }
 
+    /// Whether no value in `min..=max` passes: so that rows whose values are known to lie there,
+    /// as a footer or a page header bounds them, all fail unread. A NULL passes no predicate.
+    pub fn excludes(&self, min: i64, max: i64) -> bool {
+        match self {
+            IntPred::Range { lo, hi } => *hi < min || max < *lo,
+            IntPred::NotEq(x) => min == *x && max == *x,
+            IntPred::AnyValid => false,
+            IntPred::Never => true,
+            IntPred::InSmall(values) => !values.iter().any(|&v| in_range(min, max, v)),
+            IntPred::InSet(values) => !values.iter().any(|&v| in_range(min, max, v)),
+        }
+    }
+
     /// Drop thresholds that an INT32 column can never produce.
     pub fn narrow_i32(self) -> Self {
         const LO: i64 = i32::MIN as i64;
@@ -255,6 +268,31 @@ fn from_values(values: impl IntoIterator<Item = i64>) -> IntPred {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A predicate excludes a range exactly when none of its values passes, for every kind of
+    /// predicate, over every small range.
+    #[test]
+    fn a_range_is_excluded_when_none_of_its_values_passes() {
+        let preds = [
+            range(2, 4),
+            range(i64::MIN, 0),
+            range(5, i64::MAX),
+            IntPred::NotEq(3),
+            IntPred::AnyValid,
+            IntPred::Never,
+            from_values([-1, 4, 6]),
+            from_values(-6..4),
+        ];
+        assert!(matches!(preds[7], IntPred::InSet(_)));
+        for pred in &preds {
+            for min in -8..8 {
+                for max in min..8 {
+                    let none = !(min..=max).any(|v| pred.test(v));
+                    assert_eq!(pred.excludes(min, max), none, "{pred:?} {min}..={max}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn float_literals_fold_to_integer_bounds() {

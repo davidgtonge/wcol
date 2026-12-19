@@ -772,11 +772,11 @@ impl ChunkReader {
             }
             // So is a page whose every row fails: its rows past those passed over are dropped as
             // they are filled.
-            (Kind::Data(data), Unread::Skip(n)) if self.fails_every_row(data) => {
+            (Kind::Data(data), Unread::Skip(n)) if self.fails_every_row(data, cx.plan) => {
                 let drop = Unread::Drop(u64::from(data.rows) - n);
                 return self.take_unread(header, data, drop, cx.arena);
             }
-            (Kind::Data(data), Unread::Drop(n)) if self.fails_every_row(data) => {
+            (Kind::Data(data), Unread::Drop(n)) if self.fails_every_row(data, cx.plan) => {
                 let drop = Unread::Drop(n + u64::from(data.rows));
                 return self.take_unread(header, data, drop, cx.arena);
             }
@@ -803,10 +803,22 @@ impl ChunkReader {
         matches!(kernel, crate::state::PageKernel::DictFilter { .. })
     }
 
-    /// Whether every row of a data page of `data` fails the column's predicates: it holds ids
-    /// of a dictionary that fails them all ([`Dictionary::fails_ids`]), and a NULL fails too.
-    fn fails_every_row(&self, data: page::Data) -> bool {
-        data.encoding == Encoding::Dictionary && self.dictionary.is_some_and(|d| d.fails_ids)
+    /// Whether every row of a data page of `data` fails the column's predicates `plan`, a NULL
+    /// failing too: it holds ids of a dictionary that fails them all ([`Dictionary::fails_ids`]),
+    /// or its header bounds its values where one of them passes none
+    /// ([`wcol_predicate::IntPred::excludes`]).
+    fn fails_every_row(&self, data: page::Data, plan: &ColumnPlan) -> bool {
+        let ids =
+            data.encoding == Encoding::Dictionary && self.dictionary.is_some_and(|d| d.fails_ids);
+        ids || data.bounds.is_some_and(|(min, max)| {
+            plan.preds.iter().any(|pred| match pred {
+                wcol_predicate::CompiledPredicate::Int {
+                    pred,
+                    negated: false,
+                } => pred.excludes(min, max),
+                _ => false,
+            })
+        })
     }
 
     /// Take a data page's stored bytes unread, its rows then `unread`. Nothing in them is

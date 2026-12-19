@@ -341,11 +341,13 @@ aggregated two to five times faster partitioned first, then each partition in a 
   The spills after it may: a reducer that has spilled spills its last table too, so a host that
   keeps no spill (a test's in-process host) can be asked to keep one where, without the window,
   the groups would have fit the table.
-- **Known cost.** Blocks filled by windows' rows leave less room for the spills after them: at
-  256 MiB with 4 reducers on the 2M sample, Q33 and Q34 wrote 20–33% more to the host than
-  main, and on full hits at 4 GiB Q33 and Q18 15–17% more. Elsewhere the counters show no
-  more. Q16's reducers insert each group twice, in a window and in the rebuild (+10.6%
-  instructions at 2M with 4 reducers).
+- **Known cost.** Blocks filled by windows' rows leave less room for the spills after them, so
+  a reducer whose groups outgrow its blocks writes more to the host. Against main: on the 2M
+  sample at 256 MiB with 4 reducers, Q33 2% and Q34 11% more (20% and 33% before a window's
+  spill had to fit the blocks); on full hits at 4 GiB, 4 nodes and 4 threads, Q33 13% and Q18
+  7% more. Elsewhere the counters show no more. And a reducer whose rows hardly repeat inserts
+  each group twice, in a window and in the rebuild: Q16 took 10.6% more instructions on the 2M
+  sample with 4 reducers.
 - **Not for held states.** A reducer whose groups hold sketches or text values never stays at
   a window: every filling's spill would copy them again.
 - Tests: `bypass::tests` (the decision at two, four and eight windows of groups);

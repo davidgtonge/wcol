@@ -412,7 +412,11 @@ export async function submitGraphJob(ctx: GraphJobContext, request: JobRequest):
         });
       } catch (error) {
         delivery.attemptFailed();
-        const next = await recordFailure(ctx, jobId, attempt, error);
+        // Unrecorded, the job keeps its lease and alarm recovery takes it; the answer is the cause.
+        const next = await recordFailure(ctx, jobId, attempt, error).catch((unrecorded: unknown) => {
+          console.warn(JSON.stringify({ event: "failure_not_recorded", jobId, attempt, error: errorMessage(unrecorded) }));
+          throw error;
+        });
         switch (next.kind) {
           case "attempt":
             continue;

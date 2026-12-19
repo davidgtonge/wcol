@@ -5,6 +5,8 @@ import { finishPublication, publishParquet } from "../cloudflare/src/coordinator
 import { decideRetry, type GraphJobContext, type GraphJobRecord, jobKey, MAX_ATTEMPTS } from "../cloudflare/src/coordinator/record.ts";
 import { rememberSlots } from "../cloudflare/src/coordinator/slots.ts";
 import { inlineDelivery } from "../cloudflare/src/coordinator/submit.ts";
+import type { GraphPlan } from "../src/runtime/coordinator/job-replay.ts";
+import { runGraph, type GraphRemote } from "../src/runtime/coordinator/run-graph.ts";
 import { WcolError } from "../src/runtime/error-class.ts";
 
 function record(change: Partial<GraphJobRecord> = {}): GraphJobRecord {
@@ -174,5 +176,62 @@ describe("inline JSON delivery", () => {
     const delivery = inlineDelivery(0);
     assert.equal(await delivery.timedOut, "timeout");
     assert.equal(delivery.answerInline(), false);
+  });
+});
+
+describe("a stall", () => {
+  const task = (id: number) => ({ id, slot: id, program: new Uint8Array(), requestCount: 0, fetchedBytes: 0 });
+  const plan: GraphPlan = {
+    kind: "graph",
+    tasks: [task(0), task(1)],
+    edges: [{ from: 0, to: 1, transport: "do_rpc_wcs" }],
+    rootTaskId: 1,
+    rootOutput: "rows",
+    finalizer: { kind: "none" },
+    resultColumns: new Uint8Array(),
+  };
+  /** A graph of one scan to a root; the scan waits for `scanned`. */
+  const remote = (scanned: Promise<void>): GraphRemote => ({
+    prepareTask: async () => ({
+      accept: async () => undefined,
+      completeInput: async () => undefined,
+      seal: async () => ({ kind: "bytes", bytes: new Uint8Array(1) }),
+      abort: async () => undefined,
+      failure: new Promise<unknown>(() => undefined),
+      invokedSlots: [1],
+    }),
+    runScan: async (scan) => {
+      await scanned;
+      return { kind: "edges", openedPartitions: [0], sentBytes: 1, invokedSlots: [scan.slot] };
+    },
+  });
+  const stall = new WcolError("bug", "stalled: no task progress for 1000ms");
+
+  it("fails the running graph with itself, told first", async () => {
+    const told: WcolError[] = [];
+    const run = runGraph({
+      plan,
+      remote: remote(new Promise(() => undefined)),
+      maxActiveScans: 1,
+      stalled: Promise.resolve(stall),
+      onStall: async (reason) => void told.push(reason),
+    });
+    await assert.rejects(run, (error: unknown) => error === stall);
+    assert.deepEqual(told, [stall]);
+  });
+
+  it("is not the attempt's once its graph has run: its commit beats no task", async () => {
+    let stallNow: (stall: WcolError) => void = () => undefined;
+    const told: WcolError[] = [];
+    await runGraph({
+      plan,
+      remote: remote(Promise.resolve()),
+      maxActiveScans: 1,
+      stalled: new Promise((resolve) => (stallNow = resolve)),
+      onStall: async (reason) => void told.push(reason),
+    });
+    stallNow(stall);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.deepEqual(told, []);
   });
 });

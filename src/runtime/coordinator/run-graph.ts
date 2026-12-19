@@ -332,7 +332,10 @@ export async function runGraph(options: GraphRunOptions): Promise<GraphResult> {
   const onAbort = () => failures.note(options.signal?.reason ?? new Error("graph job aborted"));
   if (options.signal?.aborted) onAbort();
   options.signal?.addEventListener("abort", onAbort, { once: true });
+  // A stall fails the attempt only while its graph runs: the commit after it beats no task.
+  let running = true;
   void options.stalled?.then(async (stall) => {
+    if (!running) return;
     await options.onStall?.(stall).catch(() => undefined);
     failures.note(stall);
   });
@@ -529,6 +532,7 @@ export async function runGraph(options: GraphRunOptions): Promise<GraphResult> {
     // A cause can arrive while the attempt aborts, such as a stall a lost read was waiting on.
     throw failures.current();
   } finally {
+    running = false;
     options.signal?.removeEventListener("abort", onAbort);
   }
 }

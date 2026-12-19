@@ -380,11 +380,14 @@ fn corrupt_statistics() {
     // `KNOWN_WRONG` in `parquet_testing.rs`. COUNT has the column scanned.
     let range = "SELECT MIN(hcol0), MAX(hcol0), COUNT(hcol0) FROM t";
     assert_rows(name, range, &[1024], json!([[255, 255, 1]]));
-    // 2021-01-01 12:00:00 in milliseconds, as WCOL reads a TIMESTAMP; ZSTD (codec 6) is not
-    // a WCOL codec yet.
+    // 2021-01-01 12:00:00 in milliseconds, as WCOL reads a TIMESTAMP. Its chunks begin with a
+    // dictionary page that their footer does not give (no dictionary offset, and no dictionary
+    // encoding listed), and WCOL sizes dictionaries from the footer, so with ZSTD built it
+    // refuses the dictionary as too large for the none it planned.
     let name = "parquet-testing/corrupt_stats.parquet";
     let groups = "SELECT A, COUNT(*) FROM t GROUP BY A";
-    assert_rows_or_refused(name, groups, json!([[1609502400000i64, 5]]), &["Codec(6)"]);
+    let refusals = ["NotBuilt(Zstd)", "DictionaryTooLarge"];
+    assert_rows_or_refused(name, groups, json!([[1609502400000i64, 5]]), &refusals);
 }
 
 /// many_pages_per_chunk.test: more than 32,767 pages in one column chunk. DuckDB 1.3.2 cannot
@@ -442,11 +445,14 @@ fn delta_byte_arrays() {
         &[7, 1024],
     );
 
-    // ZSTD (codec 6) is not a WCOL codec yet.
+    // ZSTD pages, which a build without the `zstd` feature refuses.
     let name = "parquet-testing/delta_length_byte_array.parquet";
     let fruit = "SELECT COUNT(*), COUNT(DISTINCT FRUIT), MIN(FRUIT), MAX(FRUIT) FROM t";
     let expected = json!([[1000, 1000, "apple_banana_mango0", "apple_banana_mango99856"]]);
-    assert_rows_or_refused(name, fruit, expected, &["Codec(6)"]);
+    match cfg!(feature = "zstd") {
+        true => assert_rows(name, fruit, &[7, 1024], expected),
+        false => assert_rows_or_refused(name, fruit, expected, &["NotBuilt(Zstd)"]),
+    }
 
     let ids: Vec<i64> = (0..4096).collect();
     let strings: Vec<Vec<u8>> = ids
@@ -526,13 +532,13 @@ fn rle_booleans() {
         ["abc", 5, 2, 1]
     ]);
     assert_rows(name, sql, &[1, 1024], expected);
-    // GZIP (codec 2) is a WCOL feature that a build may leave out; with it, WCOL refuses this
-    // file's one page as malformed today.
+    // GZIP (codec 2) is a WCOL feature that a build may leave out (`NotBuilt(Gzip)`); with it,
+    // WCOL refuses this file's one page as malformed today.
     let name = "parquet-testing/rle_boolean_encoding.parquet";
     let sql = "SELECT datatype_boolean, COUNT(*) FROM t GROUP BY datatype_boolean \
                ORDER BY datatype_boolean";
     let expected = json!([[0, 26], [1, 36], [null, 6]]);
-    let refusals = ["Codec(2)", "Malformed(Header)"];
+    let refusals = ["NotBuilt(Gzip)", "Malformed(Header)"];
     assert_rows_or_refused(name, sql, expected, &refusals);
 }
 

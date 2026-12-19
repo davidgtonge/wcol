@@ -1,6 +1,7 @@
-//! Every compressed page of the test files (Snappy and gzip) decompresses to the same bytes
-//! whole and given in pieces of random sizes; a gzip page to what flate2 gives. That a Snappy
-//! page's bytes are right is checked by the values decoded from them (`page_check`).
+//! Every compressed page of the test files (Snappy, gzip and ZSTD) decompresses to the same bytes
+//! whole and given in pieces of random sizes; a gzip page to what flate2 gives, and a ZSTD page
+//! to what libzstd's one-shot decoder gives. That a Snappy page's bytes are right is checked by
+//! the values decoded from them (`page_check`).
 
 // Only the file loader is used here; the rest serves the oracle tests.
 #[allow(dead_code)]
@@ -20,11 +21,12 @@ fn every_compressed_page_decompresses_the_same_whole_and_in_pieces() {
         here.join("../../data/hits_subset_500k.parquet"),
         here.join("tests/fixtures/nulls_v1.parquet"),
         here.join("tests/fixtures/nulls_gzip.parquet"),
+        here.join("tests/fixtures/nulls_zstd.parquet"),
         here.join("../../tests/fixtures/flat.parquet"),
         here.join("../../tests/fixtures/legacy_encodings.parquet"),
     ];
-    let (mut pages, mut gzip, mut pieces) = (0, 0, 0);
-    let mut decompressor = Decompressor::default();
+    let (mut pages, mut gzip, mut zstd, mut pieces) = (0, 0, 0, 0);
+    let mut decompressor = Decompressor::new([Codec::Zstd]).unwrap();
     let mut rng = 0x5eed_u64;
     let mut below = |n: usize| {
         rng ^= rng << 13;
@@ -38,7 +40,7 @@ fn every_compressed_page_decompresses_the_same_whole_and_in_pieces() {
             .plan
             .chunks
             .iter()
-            .filter(|c| matches!(c.pages.codec, 1 | 2))
+            .filter(|c| matches!(c.pages.codec, 1 | 2 | 6))
         {
             let codec = Codec::from_code(chunk.pages.codec).unwrap();
             let leaf = &file.plan.leaves[chunk.leaf as usize];
@@ -70,6 +72,11 @@ fn every_compressed_page_decompresses_the_same_whole_and_in_pieces() {
                         .unwrap();
                     assert_eq!(whole, flate2, "{}", place());
                 }
+                if codec == Codec::Zstd {
+                    let mut libzstd = Vec::with_capacity(whole.len());
+                    zstd_safe::decompress(&mut libzstd, body).unwrap();
+                    assert_eq!(whole, libzstd, "{}", place());
+                }
                 // Again in pieces, most short enough to cut headers and elements.
                 let mut reassembled = vec![0; whole.len()];
                 decompressor.start(codec);
@@ -84,12 +91,14 @@ fn every_compressed_page_decompresses_the_same_whole_and_in_pieces() {
                 assert_eq!(reassembled, whole, "{} in pieces", place());
                 pages += 1;
                 gzip += usize::from(codec == Codec::Gzip);
+                zstd += usize::from(codec == Codec::Zstd);
             }
         }
     }
-    println!("{pages} pages, {gzip} gzip, {pieces} pieces");
+    let counts = format!("{pages} pages, {gzip} gzip, {zstd} ZSTD, in {pieces} pieces");
+    println!("{counts}");
     assert!(
-        pages > 500 && gzip > 50 && pieces > 8000,
-        "only {pages} pages compared, {gzip} of them gzip, in {pieces} pieces"
+        pages > 500 && gzip > 50 && zstd > 50 && pieces > 8000,
+        "{counts}"
     );
 }

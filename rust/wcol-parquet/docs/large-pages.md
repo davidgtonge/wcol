@@ -262,7 +262,9 @@ whole in memory.
   - DELTA_LENGTH_BYTE_ARRAY and DELTA_BYTE_ARRAY put every length before the bytes, so they
     would need a length buffer.
   - v2 does not decode BYTE_STREAM_SPLIT at all.
-- **zstd,** which v2 does not decode yet.
+- **zstd.** It decodes since this was written (`codec/zstd.rs`), into a whole page, using the page
+  as its window; a slid window would need libzstd's own window buffer, as large as a frame's
+  window, which may be the whole page.
 - **What a scan needs before its pages:** reads, strings and dictionaries. Q23 needs 63.0 MiB of
   that on the 500k subset, so streaming alone does not make it fit.
 - **Full hits,** whose pages already fit.

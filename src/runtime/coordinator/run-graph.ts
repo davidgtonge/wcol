@@ -9,7 +9,8 @@
 
 import { COORDINATOR_SLOT, isShardExport } from "./execution-graph.ts";
 import type { GraphPlan } from "./job-replay.ts";
-import { finalizerInputBudget, finalizerInputGuard, isFatalTaskError } from "./task-errors.ts";
+import { finalizerInputBudget, finalizerInputGuard } from "./task-errors.ts";
+import { classOf, type WcolError } from "../error-class.ts";
 import { createStageTimeline, type StageTimeline } from "./stage-timeline.ts";
 import { createLimiter } from "../concurrency.ts";
 
@@ -25,13 +26,16 @@ function failureText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-/** Stall and overload are the cause. Transport EOF and RPC cancel are what the abort does afterwards. */
+/**
+ * The failure that caused the others: one WCOL classed as not retryable (a stall among them),
+ * or an overload. Transport EOF and RPC cancel are what the abort does afterwards. The
+ * platform's own messages are matched as text: they carry nothing else.
+ */
 export function preferHashFailure(current: unknown, next: unknown): unknown {
   if (!current) return next;
   const rank = (error: unknown) => {
+    if (classOf(error) !== "retryable") return 0;
     const message = failureText(error);
-    if (isFatalTaskError(message)) return 0;
-    if (message.includes("stalled:")) return 0;
     if (message.includes("Durable Object is overloaded")) return 0;
     if (
       message.includes("transport EOF")
@@ -191,8 +195,9 @@ export type GraphRunOptions = {
    */
   finalizerInputBytes?: number;
   /** Resolves when the attempt has had no task progress. Independent of the scan promises. */
-  stalled?: Promise<string>;
-  onStall?: (reason: string) => Promise<void>;
+  stalled?: Promise<WcolError>;
+  /** Told of a stall before the attempt aborts with it. */
+  onStall?: (stall: WcolError) => Promise<void>;
   /** Stops the job: it aborts the attempt and rejects with the signal's reason. */
   signal?: AbortSignal;
   /** Stage spans for this attempt; the caller persists them. */
@@ -327,8 +332,15 @@ export async function runGraph(options: GraphRunOptions): Promise<GraphResult> {
   const onAbort = () => failures.note(options.signal?.reason ?? new Error("graph job aborted"));
   if (options.signal?.aborted) onAbort();
   options.signal?.addEventListener("abort", onAbort, { once: true });
+  // A stall fails the attempt only while its graph runs: the commit after it beats no task.
+  let running = true;
+  void options.stalled?.then(async (stall) => {
+    if (!running) return;
+    await options.onStall?.(stall).catch(() => undefined);
+    failures.note(stall);
+  });
 
-  /** `work`, unless the attempt fails or stalls first: then the attempt's failure. */
+  /** `work`, unless the attempt fails (or stalls) first: then the attempt's failure. */
   const gate = async <T>(work: Promise<T>): Promise<T> => {
     const winner = await Promise.race([
       work.then(
@@ -336,7 +348,6 @@ export async function runGraph(options: GraphRunOptions): Promise<GraphResult> {
         (error: unknown) => ({ kind: "error" as const, error }),
       ),
       failures.failed.then(() => ({ kind: "failed" as const })),
-      ...(options.stalled ? [options.stalled.then((reason) => ({ kind: "stall" as const, reason }))] : []),
     ]);
     switch (winner.kind) {
       case "value":
@@ -345,9 +356,6 @@ export async function runGraph(options: GraphRunOptions): Promise<GraphResult> {
         throw winner.error;
       case "failed":
         throw failures.current();
-      case "stall":
-        await options.onStall?.(winner.reason);
-        throw new Error(winner.reason);
     }
   };
 
@@ -455,7 +463,6 @@ export async function runGraph(options: GraphRunOptions): Promise<GraphResult> {
       }
       return { openedEdges: ran.openedPartitions.length };
     } catch (error) {
-      if (failureText(error).includes("stalled:")) await options.onStall?.(failureText(error));
       failures.note(error);
       return { openedEdges: 0 };
     }
@@ -521,10 +528,11 @@ export async function runGraph(options: GraphRunOptions): Promise<GraphResult> {
     return { sinks, invokedSlots: [...invoked], timing };
   } catch (error) {
     failures.note(error);
-    const failure = failures.current();
-    await abortAttempt(failure);
-    throw failure;
+    await abortAttempt(failures.current());
+    // A cause can arrive while the attempt aborts, such as a stall a lost read was waiting on.
+    throw failures.current();
   } finally {
+    running = false;
     options.signal?.removeEventListener("abort", onAbort);
   }
 }

@@ -1,4 +1,4 @@
-import { readWasmLastError, wasmMemoryU8 } from "./wasm.ts";
+import { wasmLastError, wasmMemoryU8 } from "./wasm.ts";
 import { plannerWasm, type WcolStreamWasm } from "./wasm-stream.ts";
 
 export type KMeansWireConfig = {
@@ -42,7 +42,7 @@ export function mergeResidentKMeansMoments(
   const fn = plannerWasm(wasm, "wcol_iterative_kmeans_merge_moments").wcol_iterative_kmeans_merge_moments;
   return withWasmInput(wasm, [left, right], (ptr, lengths) => {
     const length = fn(ptr, lengths[0]!, ptr + lengths[0]!, lengths[1]!, dimensions);
-    if (!length) throw new Error(readWasmLastError(wasm, "K-means moments merge failed"));
+    if (!length) throw wasmLastError(wasm, "K-means moments merge failed");
     return copyWasmOutput(wasm, length);
   });
 }
@@ -58,7 +58,7 @@ export function prepareResidentKMeans(
       ptr, length!, config.dimensions, config.clusters, config.maxIterations,
       config.tolerance, BigInt(Math.trunc(config.seed)),
     );
-    if (!outputLength) throw new Error(readWasmLastError(wasm, "K-means preparation failed"));
+    if (!outputLength) throw wasmLastError(wasm, "K-means preparation failed");
     const packed = copyWasmOutput(wasm, outputLength);
     const view = new DataView(packed.buffer, packed.byteOffset, packed.byteLength);
     if (packed.byteLength < 12 || new TextDecoder().decode(packed.subarray(0, 4)) !== "WKP1") {
@@ -103,7 +103,7 @@ export function mergeResidentKMeansPartials(
       config.tolerance,
     );
     if (!length)
-      throw new Error(readWasmLastError(wasm, "K-means partial merge failed"));
+      throw wasmLastError(wasm, "K-means partial merge failed");
     return copyWasmOutput(wasm, length);
   });
 }
@@ -124,7 +124,7 @@ export function updateResidentKMeans(
       config.tolerance,
     );
     if (!length)
-      throw new Error(readWasmLastError(wasm, "K-means global update failed"));
+      throw wasmLastError(wasm, "K-means global update failed");
     const bytes = copyWasmOutput(wasm, length);
     if (
       bytes.byteLength < 17 ||
@@ -151,7 +151,7 @@ export function residentKMeansCentroids(
   const fn = plannerWasm(wasm, "wcol_iterative_kmeans_centroids_json").wcol_iterative_kmeans_centroids_json;
   return withWasmInput(wasm, [state], (ptr, [length]) => {
     const outputLength = fn(ptr, length!, config.dimensions, config.clusters, config.maxIterations, config.tolerance);
-    if (!outputLength) throw new Error(readWasmLastError(wasm, "K-means artifact serialization failed"));
+    if (!outputLength) throw wasmLastError(wasm, "K-means artifact serialization failed");
     const artifact = JSON.parse(new TextDecoder().decode(copyWasmOutput(wasm, outputLength))) as { centroids?: unknown };
     if (!Array.isArray(artifact.centroids) || !artifact.centroids.every((value) => typeof value === "number" && Number.isFinite(value))) {
       throw new Error("invalid K-means centroid artifact");

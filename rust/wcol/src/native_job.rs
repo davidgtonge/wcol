@@ -8,6 +8,7 @@ use std::fs::File;
 use std::os::unix::fs::FileExt;
 
 use serde_json::{json, Map, Value};
+use wcol_data::error::WcolResult;
 use wcol_exec::tasks::finalise::json::rows_json;
 use wcol_parquet::{plan_footer, Plan};
 use wcol_plan::plan::execution_graph::result_json;
@@ -92,7 +93,7 @@ pub fn footer(file: &File) -> Result<Plan, String> {
 }
 
 /// Plan `request`'s job.
-pub fn plan(request: &PlanRequest<'_>) -> Result<JobPlan, String> {
+pub fn plan(request: &PlanRequest<'_>) -> WcolResult<JobPlan> {
     let (job, _) = job_sources(request.body)?;
     plan_job(
         &job,
@@ -132,7 +133,7 @@ pub fn run_job_on<G: RanGraph>(
             row_cap,
             ..
         } => Ok(JobRun {
-            json: rows_json(columns, rows, *row_cap)?,
+            json: rows_json(columns, rows, *row_cap).map_err(|why| why.to_string())?,
             graphs: Vec::new(),
         }),
         JobPlan::Json {
@@ -142,7 +143,8 @@ pub fn run_job_on<G: RanGraph>(
             ..
         } => {
             let graph = run_graph(exec)?;
-            let json = result_json(exec, columns, sink(&graph)?, *row_cap)?;
+            let json = result_json(exec, columns, sink(&graph)?, *row_cap)
+                .map_err(|why| why.to_string())?;
             Ok(JobRun {
                 json,
                 graphs: vec![graph],
@@ -150,9 +152,11 @@ pub fn run_job_on<G: RanGraph>(
         }
         JobPlan::LateJson { exec, row_cap, .. } => {
             let pick = run_graph(exec)?;
-            let (exec, columns) = plan_job_late_read(request, sink(&pick)?)?;
+            let (exec, columns) =
+                plan_job_late_read(request, sink(&pick)?).map_err(|e| e.to_string())?;
             let read = run_graph(&exec)?;
-            let json = result_json(&exec, &columns, sink(&read)?, *row_cap)?;
+            let json = result_json(&exec, &columns, sink(&read)?, *row_cap)
+                .map_err(|why| why.to_string())?;
             Ok(JobRun {
                 json,
                 graphs: vec![pick, read],

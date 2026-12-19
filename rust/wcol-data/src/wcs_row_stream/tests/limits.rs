@@ -128,6 +128,8 @@ fn oversized_dictionary_entry_fails_before_a_frame_is_queued() {
     let err = egress.push_batch(batch.clone()).unwrap_err();
     assert!(err.as_str().contains("dictionary_entry_too_large"), "{err}");
     assert!(err.as_str().contains("index=0"), "{err}");
+    // An entry no frame holds is WCOL's limit on valid data.
+    assert_eq!(err.class(), crate::error::ErrorClass::Refused);
     assert!(!egress.has_pending_output());
 }
 

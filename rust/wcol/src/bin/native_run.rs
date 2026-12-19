@@ -86,7 +86,7 @@ fn run(args: &Args) -> Result<String, String> {
         workers => Executor::Threads(Threads::new(workers)),
     };
     let started = Instant::now();
-    let job = plan(&request)?;
+    let job = plan(&request).map_err(|why| why.to_string())?;
     let ran = run_job(
         &[Source::File(&file)],
         &request,

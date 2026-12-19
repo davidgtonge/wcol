@@ -38,16 +38,17 @@ export async function sweepJob(bucket: R2OutputBucket, jobId: string, keep: read
 }
 
 /**
- * A job just became terminal: drop its alarm, then sweep its scratch in the background.
- * Cleanup never changes the result, so a failed sweep is logged rather than raised; the
- * objects it left are under `_jobs/` and named by attempt, so no reader mistakes them.
+ * A job just became terminal: drop its alarm, then sweep its scratch in the background, but
+ * for what `keep` reads. Cleanup never changes the result, so a failed sweep, or a `keep` that
+ * cannot be read, is logged rather than raised; the objects left are under `_jobs/` and named
+ * by attempt, so no reader mistakes them.
  */
-export async function jobEnded(ctx: GraphJobContext, jobId: string, keep: readonly string[]): Promise<void> {
+export async function jobEnded(ctx: GraphJobContext, jobId: string, keep: () => Promise<readonly string[]>): Promise<void> {
   await ctx.deleteAlarm().catch(() => undefined);
   const bucket = ctx.env.OUTPUT;
   if (!bucket) return;
   ctx.waitUntil(
-    sweepJob(bucket, jobId, keep).catch((error: unknown) => {
+    (async () => sweepJob(bucket, jobId, await keep()))().catch((error: unknown) => {
       console.warn(JSON.stringify({ event: "sweep failed", jobId, error: String(error) }));
     }),
   );

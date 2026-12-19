@@ -18,15 +18,11 @@ use std::slice;
 
 use crate::kernels::kmeans::{IterativeKernel, KMeansConfig, KMeansKernel};
 
-use wcol_data::error::WcolError;
+use wcol_data::error::{ErrorClass, WcolError};
 
-fn ffi_fail(msg: &'static str) -> u32 {
-    set_last_error(WcolError::from(msg));
-    0
-}
-
-fn ffi_fail_msg(msg: impl Into<String>) -> u32 {
-    set_last_error(WcolError::msg(msg));
+/// Record `error`, a bare message a bug, and answer the failure.
+fn fail(error: impl Into<WcolError>) -> u32 {
+    set_last_error(error.into());
     0
 }
 
@@ -48,21 +44,21 @@ pub unsafe extern "C" fn wcol_iterative_kmeans_merge_moments(
     dimensions: u32,
 ) -> u32 {
     if left_ptr.is_null() || right_ptr.is_null() || dimensions == 0 {
-        return ffi_fail("invalid K-means moments merge request");
+        return fail("invalid K-means moments merge request");
     }
     let dims = dimensions as usize;
     let (mut left, mut left_sample) =
         match decode_kmeans_moments(slice::from_raw_parts(left_ptr, left_len as usize), dims) {
             Ok(value) => value,
-            Err(error) => return ffi_fail_msg(error),
+            Err(error) => return fail(error),
         };
     let (right, right_sample) =
         match decode_kmeans_moments(slice::from_raw_parts(right_ptr, right_len as usize), dims) {
             Ok(value) => value,
-            Err(error) => return ffi_fail_msg(error),
+            Err(error) => return fail(error),
         };
     if let Err(error) = left.merge(&right) {
-        return ffi_fail_msg(format!("iterative moments merge: {error:?}"));
+        return fail(format!("iterative moments merge: {error:?}"));
     }
     let remaining_rows = 4096usize.saturating_sub(left_sample.len() / dims);
     left_sample.extend(right_sample.into_iter().take(dims * remaining_rows));
@@ -86,7 +82,7 @@ pub unsafe extern "C" fn wcol_iterative_kmeans_prepare(
         || clusters == 0
         || max_iterations == 0
     {
-        return ffi_fail("invalid K-means prepare request");
+        return fail("invalid K-means prepare request");
     }
     let dims = dimensions as usize;
     let (moments, sample) = match decode_kmeans_moments(
@@ -94,10 +90,14 @@ pub unsafe extern "C" fn wcol_iterative_kmeans_prepare(
         dims,
     ) {
         Ok(value) => value,
-        Err(error) => return ffi_fail_msg(error),
+        Err(error) => return fail(error),
     };
+    // No rows to train on: the query selected none.
     if sample.is_empty() {
-        return ffi_fail("K-means initialization sample is empty");
+        return fail(WcolError::new(
+            ErrorClass::BadInput,
+            "K-means initialization sample is empty",
+        ));
     }
     let (means, scales) = kmeans_normalization(&moments);
     let normalized: Vec<f32> = sample
@@ -125,7 +125,7 @@ pub unsafe extern "C" fn wcol_iterative_kmeans_prepare(
         .and_then(|state| kernel.encode_state(&state))
     {
         Ok(bytes) => bytes,
-        Err(error) => return ffi_fail_msg(format!("iterative centroid seed: {error:?}")),
+        Err(error) => return fail(format!("iterative centroid seed: {error:?}")),
     };
     let normalization = encode_kmeans_normalization(&means, &scales);
     let mut output = Vec::with_capacity(12 + state.len() + normalization.len());
@@ -157,7 +157,7 @@ pub unsafe extern "C" fn wcol_iterative_kmeans_merge(
         || clusters == 0
         || max_iterations == 0
     {
-        return ffi_fail("invalid iterative partial merge request");
+        return fail("invalid iterative partial merge request");
     }
     let kernel = KMeansKernel {
         config: KMeansConfig {
@@ -169,18 +169,18 @@ pub unsafe extern "C" fn wcol_iterative_kmeans_merge(
     };
     let left = match kernel.decode_partial(slice::from_raw_parts(left_ptr, left_len as usize)) {
         Ok(partial) => partial,
-        Err(error) => return ffi_fail_msg(format!("iterative partial decode: {error:?}")),
+        Err(error) => return fail(format!("iterative partial decode: {error:?}")),
     };
     let right = match kernel.decode_partial(slice::from_raw_parts(right_ptr, right_len as usize)) {
         Ok(partial) => partial,
-        Err(error) => return ffi_fail_msg(format!("iterative partial decode: {error:?}")),
+        Err(error) => return fail(format!("iterative partial decode: {error:?}")),
     };
     match kernel
         .merge(left, right)
         .and_then(|partial| kernel.encode_partial(&partial))
     {
         Ok(output) => store_iterative_output(output),
-        Err(error) => ffi_fail_msg(format!("iterative partial merge: {error:?}")),
+        Err(error) => fail(format!("iterative partial merge: {error:?}")),
     }
 }
 
@@ -205,7 +205,7 @@ pub unsafe extern "C" fn wcol_iterative_kmeans_update(
         || clusters == 0
         || max_iterations == 0
     {
-        return ffi_fail("invalid iterative global update request");
+        return fail("invalid iterative global update request");
     }
     let kernel = KMeansKernel {
         config: KMeansConfig {
@@ -218,21 +218,21 @@ pub unsafe extern "C" fn wcol_iterative_kmeans_update(
     let mut state = match kernel.decode_state(slice::from_raw_parts(state_ptr, state_len as usize))
     {
         Ok(state) => state,
-        Err(error) => return ffi_fail_msg(format!("iterative state decode: {error:?}")),
+        Err(error) => return fail(format!("iterative state decode: {error:?}")),
     };
     let partial =
         match kernel.decode_partial(slice::from_raw_parts(partial_ptr, partial_len as usize)) {
             Ok(partial) => partial,
-            Err(error) => return ffi_fail_msg(format!("iterative partial decode: {error:?}")),
+            Err(error) => return fail(format!("iterative partial decode: {error:?}")),
         };
     let inertia = partial.inertia;
     let converged = match kernel.update(&mut state, partial) {
         Ok(converged) => converged,
-        Err(error) => return ffi_fail_msg(format!("iterative state update: {error:?}")),
+        Err(error) => return fail(format!("iterative state update: {error:?}")),
     };
     let state = match kernel.encode_state(&state) {
         Ok(state) => state,
-        Err(error) => return ffi_fail_msg(format!("iterative state encode: {error:?}")),
+        Err(error) => return fail(format!("iterative state encode: {error:?}")),
     };
     let mut output = Vec::with_capacity(17 + state.len());
     output.extend_from_slice(b"WKR1");
@@ -254,7 +254,7 @@ pub unsafe extern "C" fn wcol_iterative_kmeans_centroids_json(
     tolerance: f64,
 ) -> u32 {
     if state_ptr.is_null() || state_len == 0 || dimensions == 0 || clusters == 0 {
-        return ffi_fail("invalid iterative state serialization request");
+        return fail("invalid iterative state serialization request");
     }
     let kernel = KMeansKernel {
         config: KMeansConfig {
@@ -266,7 +266,7 @@ pub unsafe extern "C" fn wcol_iterative_kmeans_centroids_json(
     };
     let state = match kernel.decode_state(slice::from_raw_parts(state_ptr, state_len as usize)) {
         Ok(state) => state,
-        Err(error) => return ffi_fail_msg(format!("iterative state decode: {error:?}")),
+        Err(error) => return fail(format!("iterative state decode: {error:?}")),
     };
     let values = state
         .centroids
@@ -284,7 +284,7 @@ fn store_iterative_output(output: Vec<u8>) -> u32 {
             clear_last_error();
             len
         }
-        Err(_) => ffi_fail("iterative output exceeds 4 GiB"),
+        Err(_) => fail("iterative output exceeds 4 GiB"),
     }
 }
 
@@ -302,3 +302,26 @@ pub static ITERATIVE_COORDINATOR_FFI: [FfiSymbol; 6] = [
     FfiSymbol::of(wcol_iterative_kmeans_update as *const ()),
     FfiSymbol::of(wcol_iterative_kmeans_centroids_json as *const ()),
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ffi::memory::wcs_last_error_class;
+    use crate::kernels::kmeans::FeatureMoments;
+
+    #[test]
+    fn training_on_no_rows_is_the_requests_failure() {
+        let moments = FeatureMoments {
+            counts: vec![0],
+            sums: vec![0.0],
+            sum_squares: vec![0.0],
+        };
+        let bytes = encode_kmeans_moments(&moments, &[]);
+        // SAFETY: `bytes` is live for the call.
+        let answered = unsafe {
+            wcol_iterative_kmeans_prepare(bytes.as_ptr(), bytes.len() as u32, 1, 2, 10, 0.0, 42)
+        };
+        assert_eq!(answered, 0);
+        assert_eq!(wcs_last_error_class(), ErrorClass::BadInput.code());
+    }
+}

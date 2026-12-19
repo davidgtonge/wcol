@@ -432,6 +432,40 @@ fn a_replacement_writes_plain_rows() {
     assert_eq!(got(&mut computing), [s(""), s(""), None, s(""), s("c.net")]);
 }
 
+/// A batch of empty values still lends its bytes from an allocation, though removing a match
+/// from them takes no room: comparing two rows' values reads from their address even for no
+/// bytes, and an unallocated buffer's dangles.
+#[test]
+fn a_batch_of_empty_values_lends_allocated_bytes() {
+    let columns = [text_column(0, &[0, 0, 0], b"", &[1, 1])];
+    let batch = WcolBatch {
+        row_count: 2,
+        dict_scope: 0,
+        columns: &columns,
+    };
+    let remove = Computed {
+        id: 10,
+        expr: ColumnExpr::RegexpReplace {
+            text: 0,
+            pattern: HOST.into(),
+            replacement: String::new(),
+        },
+    };
+    let mut computing = Computing::open(&[remove], &catalog(), |id| id == 0, 8).unwrap();
+    computing.fill(&batch, None).unwrap();
+    let dangling = std::ptr::NonNull::<u8>::dangling().as_ptr().cast_const();
+    computing
+        .with(&batch, |lent| {
+            let WcolColumn::Utf8 { bytes, .. } = lent.columns[1] else {
+                panic!("plain rows");
+            };
+            assert_eq!(bytes, b"");
+            assert_ne!(bytes.as_ptr(), dangling);
+            Ok(())
+        })
+        .unwrap();
+}
+
 /// Plain rows that repeat a value copy what its first row wrote: in a batch of few values,
 /// each row is what replacing it alone writes, whichever rows the filter keeps or are NULL,
 /// and a row the filter drops is no value's first.

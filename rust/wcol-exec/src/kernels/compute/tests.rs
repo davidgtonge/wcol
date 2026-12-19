@@ -208,6 +208,93 @@ fn a_minute_past_int64_fails_and_a_wide_integer_widens() {
     assert_eq!(got[1], sums.map(Some));
 }
 
+/// A text column's length is its characters (code points), and its strlen its bytes, over
+/// packed rows, rows lent from a page, and a dictionary's entries: ASCII, two-, three- and
+/// four-byte characters, and an `e` with a combining accent, two characters. The last row is
+/// NULL, its span past the bytes, as a row the scanner left unset may be.
+#[test]
+fn a_length_counts_characters_and_a_strlen_bytes() {
+    let texts = [
+        "apple",
+        "\u{c4}pfel",
+        "\u{65e5}\u{672c}",
+        "\u{1f600} ok",
+        "e\u{301}",
+    ];
+    let chars = [5, 5, 2, 4, 2];
+    let present = [1, 1, 1, 1, 1, 0];
+    let lengths = |column: WcolColumn<'_>| {
+        let exprs = [
+            computed(9, ColumnExpr::CharLength { text: 2 }),
+            computed(10, ColumnExpr::ByteLength { text: 2 }),
+        ];
+        let mut computing = Computing::open(&exprs, &[], |id| id == 2, 6).unwrap();
+        let columns = [column];
+        let batch = WcolBatch {
+            row_count: 6,
+            dict_scope: 0,
+            columns: &columns,
+        };
+        computing.fill(&batch, None).unwrap();
+        let lent = computing.with(&batch, |lent| {
+            Ok([ints(&lent.columns[1]), ints(&lent.columns[2])])
+        });
+        lent.unwrap()
+    };
+    // The lengths of the texts at `at`, then NULL.
+    let expected = |at: [usize; 5]| {
+        let of = |f: &dyn Fn(usize) -> i64| {
+            let values = at.iter().map(|&at| Some(f(at)));
+            values.chain([None]).collect::<Vec<_>>()
+        };
+        [of(&|at| chars[at]), of(&|at| texts[at].len() as i64)]
+    };
+    let in_order = [0, 1, 2, 3, 4];
+
+    let bytes = texts.concat();
+    let mut ends = vec![0];
+    for text in texts {
+        ends.push(ends[ends.len() - 1] + text.len() as u32);
+    }
+    let starts: Vec<u32> = ends[..5].iter().copied().chain([99]).collect();
+    ends.push(120);
+    let packed = WcolColumn::Utf8 {
+        column: 2,
+        offsets: &ends,
+        lengths: None,
+        bytes: bytes.as_bytes(),
+        nulls: &present,
+    };
+    assert_eq!(lengths(packed), expected(in_order));
+    let sizes: Vec<u32> = texts
+        .iter()
+        .map(|text| text.len() as u32)
+        .chain([7])
+        .collect();
+    let lent = WcolColumn::Utf8 {
+        column: 2,
+        offsets: &starts,
+        lengths: Some(&sizes),
+        bytes: bytes.as_bytes(),
+        nulls: &present,
+    };
+    assert_eq!(lengths(lent), expected(in_order));
+
+    let words = DictionaryValues {
+        scope: 0,
+        column: 2,
+        entries: DictEntries::byte_arrays(&texts.map(str::as_bytes)),
+    };
+    let ids = [4, 3, 2, 1, 0, 0];
+    let dictionary = WcolColumn::DictId {
+        column: 2,
+        ids: &ids,
+        nulls: &present,
+        dictionary: DictRef::Shared(&words),
+    };
+    assert_eq!(lengths(dictionary), expected([4, 3, 2, 1, 0]));
+}
+
 /// A computed column's input is read, or computed before it, and its id is new.
 #[test]
 fn a_computed_column_reads_only_what_comes_before_it() {

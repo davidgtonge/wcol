@@ -216,7 +216,6 @@ pub fn leaf_distinct_upper(leaves: &[Leaf], chunks: &[&Chunk]) -> Vec<Option<u64
 #[derive(Debug)]
 pub enum Error {
     Message(&'static str),
-    Detail(String),
     Footer(crate::footer::FooterError),
     Io(std::io::Error),
     Thrift(compact_parquet_thrift::Error),
@@ -226,7 +225,6 @@ impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Error::Message(message) => f.write_str(message),
-            Error::Detail(message) => f.write_str(message),
             Error::Footer(err) => write!(f, "parquet footer {err:?}"),
             Error::Io(err) => write!(f, "{err}"),
             Error::Thrift(err) => write!(f, "thrift {err:?}"),
@@ -241,9 +239,7 @@ impl From<Error> for wcol_data::error::WcolError {
         use wcol_data::error::ErrorClass;
         let class = match value {
             Error::Io(_) => ErrorClass::Retryable,
-            Error::Message(_) | Error::Detail(_) | Error::Footer(_) | Error::Thrift(_) => {
-                ErrorClass::BadInput
-            }
+            Error::Message(_) | Error::Footer(_) | Error::Thrift(_) => ErrorClass::BadInput,
         };
         Self::new(class, value.to_string())
     }
@@ -264,12 +260,6 @@ impl From<crate::footer::FooterError> for Error {
 impl From<std::io::Error> for Error {
     fn from(err: std::io::Error) -> Self {
         Error::Io(err)
-    }
-}
-
-impl From<wcol_data::error::WcolError> for Error {
-    fn from(err: wcol_data::error::WcolError) -> Self {
-        Error::Detail(err.to_string())
     }
 }
 

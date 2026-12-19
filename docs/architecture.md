@@ -18,11 +18,14 @@ The node Wasm has no planner and the coordinator Wasm has no scan code, so each 
 
 1. `POST /jobs` reaches the coordinator for that job. A client `idempotencyKey` names the job, so a retried request reaches the same coordinator.
 2. The coordinator Wasm validates the body and lists its sources. The host reads each source's Parquet footer from R2 and pins its etag. A source that changes during the job fails it.
-3. `wcol-plan` parses the SQL and builds a logical plan, then a physical plan: which columns each scan reads, which row groups each statistics check can skip, where each operator runs, and how rows move between tasks. Every task carries a compiled task program.
-4. The planner picks one of three shapes:
+3. `wcol-plan` parses the SQL and builds a logical plan, then a physical plan: which columns each scan reads, which row groups each statistics check can skip, the requests that fetch them, and the shape that runs after the scans. Every task carries a compiled task program.
+4. The plan is a footer answer, or scans and one of five shapes (`Shape`) after them. The graph is built by matching on it:
    - **Metadata only.** `COUNT(*)`, or `MIN`/`MAX` of an integer column whose every chunk has statistics: answered from the footer. Nothing is scanned.
    - **Gather.** Scans aggregate their share, and the coordinator merges what they send. This is used when the group state fits in one place.
    - **Hash.** Scans partition their partial aggregates by key hash, and send each partition to its reducer. Reducers merge, and the coordinator's finalizer reads their outputs. The planner chooses a power-of-two reducer count from its estimate of group state.
+   - **Rows.** Scans send their rows to one root, which sorts, limits and projects them. Under a sorted `LIMIT` each scan sends only its first rows.
+   - **Parts.** An unordered Parquet export: each scan writes its own part.
+   - **Range sort.** A sorted Parquet export on several nodes: scans split their rows by key range, and each range's worker sorts and writes its slice.
 5. The coordinator runs the graph. Scans claim row groups at run time. The planner deals each scan a queue of units by cost, heaviest first, and every claim hands out the front of the fullest queue in the scan's group (its own on a tie). Heavy units start early on whichever scan has room, and the last units handed out are the lightest, so a slow scan finishes on light work. A row top-k's scan instead queues its units by the best first key their footer statistics allow, best first, and gives its scanner one row group until its first bound: the bound tightens on its first units, and the scan passes over unread every later row group whose statistics leave no row the bound keeps.
 6. The finalizer sorts, limits and formats. A `json` job answers inline if it finishes within the sync budget, and otherwise stores the result in R2 for `GET /jobs/{id}`. Parquet output is committed by publishing a manifest.
 

@@ -1,6 +1,8 @@
 use super::*;
 use crate::plan::refusal::Refusal;
-use crate::plan::{plan_query_graph, CrossSlot, PhysicalPlannerConfig, Tables};
+use crate::plan::{
+    plan_query_graph, CrossSlot, Merge, PhysicalPlannerConfig, Shape, Tables, WcolPhysicalPlan,
+};
 use std::path::PathBuf;
 use wcol_aggregate::Cut;
 use wcol_exec::program::stream_program::{OP_FINALISE, OP_HASH_REDUCER, OP_SCAN, PROGRAM_TAG};
@@ -9,6 +11,22 @@ use wcol_exec::tasks::finalise::FinaliseInput;
 use wcol_exec::tasks::reduce::program::{HashReducerProgram, SpillTarget};
 use wcol_exec::tasks::scan::program::ScanOutput;
 use wcol_parquet::{open_plan, Plan};
+
+/// The shape of `plan`, which scans.
+fn shape(plan: &WcolPhysicalPlan) -> &Shape {
+    match plan {
+        WcolPhysicalPlan::Scans(plan) => &plan.shape,
+        WcolPhysicalPlan::Footer { values } => panic!("a footer answer: {values:?}"),
+    }
+}
+
+/// The final aggregate of `plan`, which has one.
+fn merge(plan: &WcolPhysicalPlan) -> &Merge {
+    match shape(plan) {
+        Shape::Gather(merge) | Shape::Hash { merge, .. } => merge,
+        other => panic!("{other:?}"),
+    }
+}
 
 fn graph_tasks(exec: &ExecutionPlan) -> &[ExecutionTask] {
     let ExecutionPlan::Graph { tasks, .. } = exec else {
@@ -127,8 +145,8 @@ fn several_nodes_use_do_rpc() {
             work: None,
         })
         .collect();
-    let steps = crate::plan::result::finalize_steps(&plan).unwrap().unwrap();
-    let exec = build_aggregate_graph(programs, &plan, &config, steps).unwrap();
+    let steps = crate::plan::result::finalize_steps(merge(&plan)).unwrap();
+    let exec = build_aggregate_graph(programs, merge(&plan), &config, steps).unwrap();
     let ExecutionPlan::Graph { tasks, edges, .. } = exec else {
         panic!("expected graph");
     };
@@ -181,7 +199,10 @@ fn ordered_parquet_range_graph_has_one_writer_per_partition() {
         &config,
     )
     .unwrap();
-    let partitions = plan_range_exchange(&plan).expect("range exchange");
+    let Shape::RangeSort { splits, .. } = shape(&plan) else {
+        panic!("{plan:?}");
+    };
+    let partitions = splits.len() + 1;
     let ExecutionPlan::Graph {
         tasks, mut edges, ..
     } = exec
@@ -191,7 +212,7 @@ fn ordered_parquet_range_graph_has_one_writer_per_partition() {
     let shards = parquet_export_shard_task_ids(&tasks, &edges);
     assert_eq!(
         shards.len(),
-        partitions as usize,
+        partitions,
         "expected one parquet shard writer per range partition"
     );
     // A writer that sends on is not a sink, so not a shard: no planned graph has one today.
@@ -301,7 +322,7 @@ fn the_reducer_accepts_every_clickbench_reducer() {
     };
     let mut accepted: Vec<&str> = reducers
         .iter()
-        .filter(|(_, reducer)| hash_reducer(reducer.clone(), true).is_ok())
+        .filter(|(_, reducer)| hash_reducer(reducer.clone()).is_ok())
         .map(|(label, _)| label.as_str())
         .collect();
     accepted.sort_unstable();
@@ -343,13 +364,9 @@ fn count_by_a(spill: Option<(u64, u32)>) -> HashReducerProgram {
 #[test]
 fn a_reducer_v2_cannot_run_is_refused() {
     let spill_on = count_by_a(Some((1 << 20, 0)));
-    assert!(hash_reducer(spill_on.clone(), true).is_ok());
+    assert!(hash_reducer(spill_on).is_ok());
     assert_eq!(
-        hash_reducer(spill_on.clone(), false).unwrap_err(),
-        Refusal::ScansSendRows
-    );
-    assert_eq!(
-        hash_reducer(count_by_a(None), true).unwrap_err(),
+        hash_reducer(count_by_a(None)).unwrap_err(),
         Refusal::Reducer(wcol_exec::tasks::reduce::Unsupported::SpillOff)
     );
 }
@@ -360,9 +377,9 @@ fn a_reducer_ranks_only_what_fits() {
         fetch: Some(1 << 20),
         ..count_by_a(Some((1 << 20, 0)))
     };
-    let big = hash_reducer(big, true).unwrap();
+    let big = hash_reducer(big).unwrap();
     assert_eq!((big.cut, big.ties), (Cut::None, vec![]));
-    let small = hash_reducer(count_by_a(Some((1 << 20, 0))), true).unwrap();
+    let small = hash_reducer(count_by_a(Some((1 << 20, 0)))).unwrap();
     assert_eq!((small.cut, small.ties), (Cut::Rank(0), vec![0]));
 }
 
@@ -514,7 +531,7 @@ fn built(
     config.hash_aggregate.reducers = Some(reducers);
     config.parquet_row_group_rows = export_rows;
     let (exec, plan) = plan_query_graph(sql, "flat", &flat_footer(), 2, 8, &config).unwrap();
-    let steps = crate::plan::result::finalize_steps(&plan).unwrap().unwrap();
+    let steps = crate::plan::result::finalize_steps(merge(&plan)).unwrap();
     (exec, steps)
 }
 
@@ -774,6 +791,14 @@ fn a_parquet_export_writes_shards_only_of_groups_having_kept() {
     ));
 }
 
+/// The count a hash graph's reducers rank its groups by, and how they order its ties.
+fn rank(plan: &WcolPhysicalPlan) -> Option<(u32, Vec<u32>)> {
+    match shape(plan) {
+        Shape::Hash { keys, merge, .. } => builders::rank_count_aggregate(*keys, merge),
+        other => panic!("{other:?}"),
+    }
+}
+
 #[test]
 fn whole_group_distinct_is_ranked_on_reducers() {
     // Q13 on the hits sample: each phrase is whole on one reducer, so the reducers rank its
@@ -791,7 +816,7 @@ fn whole_group_distinct_is_ranked_on_reducers() {
             .iter()
             .flat_map(|scan| scan.output.combines().iter().map(|c| c.route))
             .collect();
-        (builders::rank_count_aggregate(&plan), routes)
+        (rank(&plan), routes)
     };
     let (rank, routes) = plan(
         "SELECT SearchPhrase, COUNT(DISTINCT UserID) AS u FROM hits \
@@ -820,9 +845,9 @@ fn a_count_is_ranked_when_its_limits_ties_go_by_group_keys() {
     let footer = open_plan(&path).unwrap().1;
     let mut config = PhysicalPlannerConfig::for_coordinator(32);
     config.hash_aggregate.reducers = Some(4);
-    let rank = |sql: &str| {
+    let ranked = |sql: &str| {
         let (_, plan) = plan_query_graph(sql, "hits", &footer, 32, 1024, &config).unwrap();
-        builders::rank_count_aggregate(&plan)
+        rank(&plan)
     };
     for (sql, count, ties) in [
         (
@@ -858,7 +883,7 @@ fn a_count_is_ranked_when_its_limits_ties_go_by_group_keys() {
             vec![1],
         ),
     ] {
-        assert_eq!(rank(sql), Some((count, ties)), "{sql}");
+        assert_eq!(ranked(sql), Some((count, ties)), "{sql}");
     }
     for sql in [
         "SELECT SearchPhrase, COUNT(*) AS c FROM hits GROUP BY SearchPhrase \
@@ -868,7 +893,7 @@ fn a_count_is_ranked_when_its_limits_ties_go_by_group_keys() {
         "SELECT SUM(AdvEngineID), RegionID, COUNT(*) AS c FROM hits GROUP BY RegionID \
           ORDER BY c DESC LIMIT 10",
     ] {
-        assert_eq!(rank(sql), None, "{sql}");
+        assert_eq!(ranked(sql), None, "{sql}");
     }
 }
 
@@ -891,8 +916,8 @@ fn only_a_root_on_the_coordinators_slot_writes_the_json() {
             work: None,
         })
         .collect();
-    let steps = crate::plan::result::finalize_steps(&plan).unwrap().unwrap();
-    let mut on_node = build_aggregate_graph(programs, &plan, &config, steps).unwrap();
+    let steps = crate::plan::result::finalize_steps(merge(&plan)).unwrap();
+    let mut on_node = build_aggregate_graph(programs, merge(&plan), &config, steps).unwrap();
     let node_wire = encode_execution_plan_wire(&on_node);
     write_json_at_root(&mut on_node, &columns, 5).unwrap();
     assert_eq!(
@@ -1013,7 +1038,7 @@ fn every_clickbench_count_by_a_limit_ranks_with_its_keys() {
     let mut ranked: Vec<&str> = reducers
         .iter()
         .filter(|(_, reducer)| {
-            hash_reducer(reducer.clone(), true).is_ok_and(|r| matches!(r.cut, Cut::Rank(_)))
+            hash_reducer(reducer.clone()).is_ok_and(|r| matches!(r.cut, Cut::Rank(_)))
         })
         .map(|(label, _)| label.as_str())
         .collect();

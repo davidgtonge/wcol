@@ -1,47 +1,30 @@
-//! Hash, range and gather exchanges between fragments.
+//! Hash and range exchanges between the scans and the tasks after them.
 
 use super::*;
 
-pub(super) fn is_exchange(kind: &OpKind) -> bool {
-    matches!(
-        kind,
-        OpKind::Exchange | OpKind::HashExchange { .. } | OpKind::RangeExchange { .. }
-    )
-}
-
-/// `(sort keys, partitions, split points)` of a range exchange.
-pub(super) type RangeExchange = (Vec<SortKey>, u32, Vec<Vec<Literal>>);
-
-/// The range exchange of a sorted Parquet export written at the coordinator on two or more
-/// nodes: each range worker sorts and writes one slice of the answer. Not for an aggregate, nor
-/// for a LIMIT or OFFSET, which counts rows from the start of the whole answer, which no range
-/// worker sees: such an export sorts at one root, as a row top-k does.
+/// The split points of the range exchange of a sorted Parquet export of rows on two or more
+/// nodes. Each range worker sorts and writes one slice of the answer. Not for a LIMIT or
+/// OFFSET, which counts rows from the start of the whole answer, which no range worker sees:
+/// such an export sorts at one root, as a row top-k does.
 pub(super) fn range_exchange_for(
     plan: &WcolLogicalPlan,
     node_count: usize,
-    coordinator_parquet: bool,
     estimated_sort_bytes: u64,
     metadata: &ParquetMetadataCatalog,
-) -> Result<Option<RangeExchange>, PlanError> {
-    if node_count < 2 {
+) -> Result<Option<Vec<Vec<Literal>>>, PlanError> {
+    if node_count < 2 || plan.limit.is_some() {
         return Ok(None);
     }
-    if plan.aggregate().is_some() || plan.limit.is_some() || !coordinator_parquet {
-        return Ok(None);
-    }
-    if plan.sort.is_empty() {
-        return Ok(None);
-    }
-    let keys = plan.sort.clone();
     let partitions = crate::plan::range_sort::partition_count_for_sort(
         estimated_sort_bytes.max(1),
         wcol_exec::transport::stream_pool::MAX_STREAM_OUTPUT_PORTS as u32,
     );
     crate::plan::range_sort::refuse_if_exceeds_sort_capacity(estimated_sort_bytes, partitions, 0.9)
         .map_err(|_| PlanError::Unsupported("sort working set exceeds partition memory budget"))?;
-    let splits = crate::plan::range_sample::boundaries_from_catalog(&keys, partitions, metadata)
-        .map_err(PlanError::RangeSort)?;
-    Ok(Some((keys, partitions, splits)))
+    let splits =
+        crate::plan::range_sample::boundaries_from_catalog(&plan.sort, partitions, metadata)
+            .map_err(PlanError::RangeSort)?;
+    Ok(Some(splits))
 }
 
 /// The one `COUNT(DISTINCT)` column, when every such aggregate counts that same column.
@@ -113,9 +96,9 @@ pub(super) fn group_state_bytes(aggregates: &[AggExpr]) -> u64 {
     ESTIMATED_GROUP_BYTES + sketches * wcol_aggregate::agg::REGISTERS as u64
 }
 
-/// The hash exchange of an aggregate: its keys and partitions, or `None` for the gather plan.
-/// `shards`: the result is written as one Parquet shard per partition, so a partition must hold
-/// whole groups.
+/// The hash exchange of an aggregate: its keys and partitions, at least two, or `None` for the
+/// gather plan. `shards`: the result is written as one Parquet shard per partition, so a
+/// partition must hold whole groups.
 pub(super) fn hash_exchange_for(
     plan: &WcolLogicalPlan,
     hash: &HashAggregateConfig,
@@ -123,7 +106,7 @@ pub(super) fn hash_exchange_for(
     source_rows: u64,
     metadata: &ParquetMetadataCatalog,
     shards: bool,
-) -> Result<Option<(Vec<u32>, u32)>, PlanError> {
+) -> Result<Option<(HashKeys, u32)>, PlanError> {
     let leaf_physical = metadata.leaf_physical.as_slice();
     let Some(agg) = plan.aggregate() else {
         return Ok(None);
@@ -198,33 +181,9 @@ pub(super) fn hash_exchange_for(
             >= u64::from(reducers).saturating_mul(GROUP_ONLY_DISTINCT_MIN_GROUPS);
     let group_only =
         keys.len() > agg.group_by.len() && !agg.group_by.is_empty() && (shards || many_groups);
-    let keys = if group_only {
-        agg.group_by.clone()
-    } else {
-        keys
+    let keys = match keys.get(agg.group_by.len()) {
+        Some(&value) if !group_only => HashKeys::GroupsAndValue(value),
+        _ => HashKeys::Groups,
     };
     Ok(Some((keys, reducers)))
-}
-
-pub(super) fn gather(operators: &mut Vec<Operator>, producers: &[u32]) -> Result<u32, PlanError> {
-    if producers.is_empty() {
-        return Err(PlanError::Inconsistent);
-    }
-    Ok(push(operators, None, OpKind::Exchange, producers.to_vec()))
-}
-
-pub(super) fn push(
-    operators: &mut Vec<Operator>,
-    node: Option<NodeId>,
-    kind: OpKind,
-    inputs: Vec<u32>,
-) -> u32 {
-    let id = operators.len() as u32;
-    operators.push(Operator {
-        id,
-        node,
-        kind,
-        inputs,
-    });
-    id
 }

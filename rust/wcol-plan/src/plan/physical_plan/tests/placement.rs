@@ -6,37 +6,34 @@ fn q1_sized_scan_is_one_node_and_a_full_file_uses_several() {
     assert_eq!(planned_node_slots(25_000, &config), 1);
     assert!(planned_node_slots(256 * 1024, &config) > 1);
     let allowed: Vec<NodeId> = (0..32).map(NodeId).collect();
-    let q1 = lower_to_physical(
-        &sum_column(),
-        &catalog(vec![chunk(0, 0, 0, 25_000)]),
-        &allowed,
-        &config,
-    )
-    .unwrap();
-    assert_eq!(
-        q1.metrics.nodes.len(),
-        1,
-        "Q1 is about 25 KB and stays on one node"
+    let q1 = placed(
+        lower_to_physical(
+            &sum_column(),
+            &catalog(vec![chunk(0, 0, 0, 25_000)]),
+            &allowed,
+            &config,
+        )
+        .unwrap(),
     );
-    assert_eq!(
-        q1.logical_reads.iter().map(|read| read.length).sum::<u64>(),
-        25_000
+    assert_eq!(q1.scans.len(), 1, "Q1 is about 25 KB and stays on one node");
+    assert_eq!(read_bytes(&q1), 25_000);
+    let full = placed(
+        lower_to_physical(
+            &sum_column(),
+            &catalog(
+                (0..8)
+                    .map(|row_group| chunk(0, row_group, u64::from(row_group) * 200_000, 64 * 1024))
+                    .collect(),
+            ),
+            &allowed,
+            &config,
+        )
+        .unwrap(),
     );
-    let full = lower_to_physical(
-        &sum_column(),
-        &catalog(
-            (0..8)
-                .map(|row_group| chunk(0, row_group, u64::from(row_group) * 200_000, 64 * 1024))
-                .collect(),
-        ),
-        &allowed,
-        &config,
-    )
-    .unwrap();
     assert!(
-        full.metrics.nodes.len() > 1,
+        full.scans.len() > 1,
         "full file planned {} nodes",
-        full.metrics.nodes.len()
+        full.scans.len()
     );
 }
 
@@ -44,83 +41,64 @@ fn q1_sized_scan_is_one_node_and_a_full_file_uses_several() {
 fn distributed_aggregate_coalesces_inside_each_node() {
     let logical = example();
     let meta = catalog(nearby_groups());
-    let plan = lower_to_physical(
-        &logical,
-        &meta,
-        &nodes(2),
-        &PhysicalPlannerConfig::default(),
-    )
-    .unwrap();
-    assert_eq!(plan.fetches.len(), 2);
-    assert_eq!(
-        plan.logical_reads
-            .iter()
-            .map(|read| read.length)
-            .sum::<u64>(),
-        64 * 6
+    let plan = placed(
+        lower_to_physical(
+            &logical,
+            &meta,
+            &nodes(2),
+            &PhysicalPlannerConfig::default(),
+        )
+        .unwrap(),
     );
-    assert_eq!(plan.metrics.nodes.len(), 2);
-    for node in &plan.metrics.nodes {
-        assert_eq!(node.request_count, 1);
-        assert_eq!(node.fetched_bytes, 264);
-    }
-    for fetch in &plan.fetches {
-        assert!(fetch.length <= PhysicalPlannerConfig::default().max_request_bytes);
-        assert_eq!(fetch.logical_reads.len(), 3);
-    }
-    for read in &plan.logical_reads {
-        let fetch = plan
-            .fetches
-            .iter()
-            .find(|fetch| fetch.logical_reads.contains(&read.id))
-            .unwrap();
-        let end = read.offset + read.length;
-        assert!(read.offset >= fetch.offset && end <= fetch.offset + fetch.length);
+    assert_eq!(read_bytes(&plan), 64 * 6);
+    assert_eq!(plan.scans.len(), 2);
+    for scan in plan.scans.values() {
+        // Each node's one row group: its three chunks, and the gaps between them, in one
+        // fetch.
+        let [fetch] = &scan.fetches[..] else {
+            panic!("{scan:?}");
+        };
+        assert_eq!(fetch.length, 264);
+        let [group] = &scan.groups[..] else {
+            panic!("{scan:?}");
+        };
+        assert_eq!(fetch.row_groups, [group.row_group]);
     }
 
-    let root = &plan.operators[plan.root as usize];
-    let OpKind::FinalAggregate {
-        group_by,
-        aggregates,
-        ..
-    } = &root.kind
-    else {
-        panic!("root is not the final aggregate");
+    let Shape::Gather(merge) = &plan.shape else {
+        panic!("{plan:?}");
     };
-    assert_eq!(group_by, &vec![0]);
-    assert_eq!(aggregates[0].kind, AggKind::Avg);
-    let exchange = &plan.operators[root.inputs[0] as usize];
-    assert!(matches!(exchange.kind, OpKind::Exchange));
-    assert_eq!(exchange.inputs.len(), 2);
-    for input in &exchange.inputs {
-        assert!(chain_has(plan.operators.as_slice(), *input, |kind| {
-            matches!(kind, OpKind::PartialAggregate { .. })
-        }));
-        assert!(chain_has(plan.operators.as_slice(), *input, |kind| {
-            matches!(kind, OpKind::Filter { .. })
-        }));
-        assert!(chain_has(plan.operators.as_slice(), *input, |kind| {
-            matches!(kind, OpKind::Decode { groups } if groups.iter().all(|group| group.columns == vec![0, 1, 2]))
-        }));
-    }
+    assert_eq!(merge.aggregate.group_by, vec![0]);
+    assert_eq!(merge.aggregate.aggregates[0].kind, AggKind::Avg);
+    assert_eq!(plan.filter, logical.filter);
+    assert_eq!(plan.scans.len(), 2);
+    assert!(plan
+        .scans
+        .values()
+        .flat_map(|scan| &scan.groups)
+        .all(|group| columns(group) == [0, 1, 2]));
 
-    let again = lower_to_physical(
-        &logical,
-        &meta,
-        &nodes(2),
-        &PhysicalPlannerConfig::default(),
-    )
-    .unwrap();
-    assert_eq!(plan.canonical_text(), again.canonical_text());
+    let again = placed(
+        lower_to_physical(
+            &logical,
+            &meta,
+            &nodes(2),
+            &PhysicalPlannerConfig::default(),
+        )
+        .unwrap(),
+    );
+    assert_eq!(plan, again);
     let mut reversed = nearby_groups();
     reversed.reverse();
-    let shuffled = lower_to_physical(
-        &logical,
-        &catalog(reversed),
-        &nodes(2),
-        &PhysicalPlannerConfig::default(),
-    )
-    .unwrap();
+    let shuffled = placed(
+        lower_to_physical(
+            &logical,
+            &catalog(reversed),
+            &nodes(2),
+            &PhysicalPlannerConfig::default(),
+        )
+        .unwrap(),
+    );
     assert_eq!(plan, shuffled);
 }
 
@@ -141,29 +119,39 @@ fn each_scan_node_reads_one_object_of_a_split_table() {
         ..PhysicalPlannerConfig::for_coordinator(16)
     };
     // More nodes than objects: objects split across nodes, never shared by one.
-    let plan = lower_to_physical(&logical, &split_catalog(3, 4), &nodes(6), &config).unwrap();
-    let placed = objects_per_node(&plan);
-    assert_eq!(placed.len(), 6);
-    assert!(
-        placed.values().all(|objects| objects.len() == 1),
-        "{placed:?}"
-    );
-    let rows: u64 = plan.logical_reads.len() as u64;
-    assert_eq!(rows, 12);
+    let plan =
+        placed(lower_to_physical(&logical, &split_catalog(3, 4), &nodes(6), &config).unwrap());
+    assert_eq!(objects_per_node(&plan).len(), 6);
+    let groups: usize = plan.scans.values().map(|scan| scan.groups.len()).sum();
+    assert_eq!(groups, 12);
     // As many nodes as objects: one each.
-    let plan = lower_to_physical(&logical, &split_catalog(4, 2), &nodes(4), &config).unwrap();
-    assert!(objects_per_node(&plan)
-        .values()
-        .all(|objects| objects.len() == 1));
+    let plan =
+        placed(lower_to_physical(&logical, &split_catalog(4, 2), &nodes(4), &config).unwrap());
+    let by_node = objects_per_node(&plan);
+    let objects: std::collections::BTreeSet<_> = by_node.values().collect();
+    assert_eq!((by_node.len(), objects.len()), (4, 4), "{by_node:?}");
     // A tiny table still gets a node per object.
-    let plan = lower_to_physical(
-        &logical,
-        &split_catalog(3, 1),
-        &nodes(8),
-        &PhysicalPlannerConfig::for_coordinator(16),
-    )
-    .unwrap();
+    let plan = placed(
+        lower_to_physical(
+            &logical,
+            &split_catalog(3, 1),
+            &nodes(8),
+            &PhysicalPlannerConfig::for_coordinator(16),
+        )
+        .unwrap(),
+    );
     assert_eq!(objects_per_node(&plan).len(), 3);
+}
+
+#[test]
+fn a_chunk_longer_than_a_scan_reads_is_refused() {
+    let err = lower_to_physical(
+        &scan(vec![0]),
+        &catalog(vec![chunk(0, 0, 0, 1 << 32)]),
+        &nodes(1),
+        &PhysicalPlannerConfig::default(),
+    );
+    assert_eq!(err, Err(PlanError::Overflow));
 }
 
 #[test]
@@ -188,64 +176,68 @@ fn gap_and_request_cap_bound_fetches() {
         chunk(0, 0, 0, 64),
         chunk(0, 1, 64 + 128 * 1024 + 1, 64),
     ]);
-    let split = lower_to_physical(
-        &logical,
-        &wide,
-        &nodes(1),
-        &PhysicalPlannerConfig::default(),
-    )
-    .unwrap();
-    assert_eq!(split.fetches.len(), 2);
+    let split = placed(
+        lower_to_physical(
+            &logical,
+            &wide,
+            &nodes(1),
+            &PhysicalPlannerConfig::default(),
+        )
+        .unwrap(),
+    );
+    assert_eq!(fetches(&split).len(), 2);
     assert_eq!(
-        split.fetches.iter().map(|fetch| fetch.length).sum::<u64>(),
+        fetches(&split)
+            .iter()
+            .map(|fetch| fetch.length)
+            .sum::<u64>(),
         128
     );
 
     let touching = catalog(vec![chunk(0, 0, 0, 64), chunk(0, 1, 64 + 128 * 1024, 64)]);
-    let merged = lower_to_physical(
-        &logical,
-        &touching,
-        &nodes(1),
-        &PhysicalPlannerConfig::default(),
-    )
-    .unwrap();
-    assert_eq!(merged.fetches.len(), 1);
-    assert_eq!(merged.fetches[0].length, 128 * 1024 + 128);
+    let merged = placed(
+        lower_to_physical(
+            &logical,
+            &touching,
+            &nodes(1),
+            &PhysicalPlannerConfig::default(),
+        )
+        .unwrap(),
+    );
+    let merged = fetches(&merged);
+    assert_eq!(merged.len(), 1);
+    assert_eq!(merged[0].length, 128 * 1024 + 128);
+    assert_eq!(merged[0].row_groups, [0, 1]);
 
     let fat = catalog(vec![
         chunk(0, 0, 0, 1_500_000),
         chunk(0, 1, 1_500_000 + 100, 1_500_000),
     ]);
-    let capped =
-        lower_to_physical(&logical, &fat, &nodes(1), &PhysicalPlannerConfig::default()).unwrap();
-    assert_eq!(capped.fetches.len(), 2);
-    assert!(capped
-        .fetches
-        .iter()
-        .all(|fetch| fetch.length <= 2 * 1024 * 1024));
+    let capped = placed(
+        lower_to_physical(&logical, &fat, &nodes(1), &PhysicalPlannerConfig::default()).unwrap(),
+    );
+    let capped = fetches(&capped);
+    assert_eq!(capped.len(), 2);
+    assert!(capped.iter().all(|fetch| fetch.length <= 2 * 1024 * 1024));
 
     let huge = catalog(vec![chunk(0, 0, 0, 3 * 1024 * 1024)]);
-    let one = lower_to_physical(
-        &logical,
-        &huge,
-        &nodes(1),
-        &PhysicalPlannerConfig::default(),
-    )
-    .unwrap();
-    assert_eq!(one.fetches.len(), 2);
-    assert!(one
-        .fetches
-        .iter()
-        .all(|fetch| fetch.length <= 2 * 1024 * 1024));
+    let one = placed(
+        lower_to_physical(
+            &logical,
+            &huge,
+            &nodes(1),
+            &PhysicalPlannerConfig::default(),
+        )
+        .unwrap(),
+    );
+    let one = fetches(&one);
+    assert_eq!(one.len(), 2);
+    assert!(one.iter().all(|fetch| fetch.length <= 2 * 1024 * 1024));
     assert_eq!(
-        one.fetches.iter().map(|fetch| fetch.length).sum::<u64>(),
+        one.iter().map(|fetch| fetch.length).sum::<u64>(),
         3 * 1024 * 1024
     );
-    let read = &one.logical_reads[0];
-    assert!(one
-        .fetches
-        .iter()
-        .all(|fetch| fetch.logical_reads == [read.id]));
+    assert!(one.iter().all(|fetch| fetch.row_groups == [0]));
 }
 
 #[test]
@@ -264,12 +256,7 @@ fn metadata_count_star_without_columns_is_footer_only() {
         &PhysicalPlannerConfig::default(),
     )
     .unwrap();
-    assert_eq!(plan.operators.len(), 1);
-    assert!(matches!(
-        &plan.operators[0].kind,
-        OpKind::MetadataAggregate { values, .. } if values == &[20]
-    ));
-    assert!(plan.fetches.is_empty());
+    assert_eq!(plan, WcolPhysicalPlan::Footer { values: vec![20] });
 }
 
 #[test]
@@ -304,18 +291,16 @@ fn min_max_need_bounds_on_every_chunk() {
         .unwrap()
     };
     let both = plan_with([Some((5, 9)), Some((-3, 7))]);
-    assert!(matches!(
-        &both.operators[0].kind,
-        OpKind::MetadataAggregate { values, .. } if values == &[-3, 9]
-    ));
-    assert!(both.fetches.is_empty());
+    assert_eq!(
+        both,
+        WcolPhysicalPlan::Footer {
+            values: vec![-3, 9]
+        }
+    );
     // One chunk without bounds may hold anything: read the column.
-    let partial = plan_with([Some((5, 9)), None]);
-    assert!(!partial
-        .operators
-        .iter()
-        .any(|op| matches!(op.kind, OpKind::MetadataAggregate { .. })));
-    assert!(!partial.fetches.is_empty());
+    let partial = placed(plan_with([Some((5, 9)), None]));
+    assert!(matches!(partial.shape, Shape::Gather(_)), "{partial:?}");
+    assert!(!fetches(&partial).is_empty());
 }
 
 #[test]
@@ -341,22 +326,23 @@ fn dependent_columns_stay_on_the_same_node() {
         chunks.push(chunk(0, row_group, base, 32));
         chunks.push(chunk(1, row_group, base + 5_000_000, 32));
     }
-    let plan = lower_to_physical(
-        &example_two_columns(),
-        &catalog(chunks),
-        &nodes(2),
-        &PhysicalPlannerConfig::default(),
-    )
-    .unwrap();
-    assert_eq!(plan.fetches.len(), 4);
+    let plan = placed(
+        lower_to_physical(
+            &example_two_columns(),
+            &catalog(chunks),
+            &nodes(2),
+            &PhysicalPlannerConfig::default(),
+        )
+        .unwrap(),
+    );
+    assert_eq!(fetches(&plan).len(), 4);
     let mut seen = [0u32, 0];
-    for op in &plan.operators {
-        let OpKind::Decode { groups } = &op.kind else {
-            continue;
+    for scan in plan.scans.values() {
+        let [group] = &scan.groups[..] else {
+            panic!("{scan:?}");
         };
-        assert_eq!(groups.len(), 1);
-        assert_eq!(groups[0].columns, vec![0, 1]);
-        seen[groups[0].row_group as usize] += 1;
+        assert_eq!(columns(group), [0, 1]);
+        seen[group.row_group as usize] += 1;
     }
     assert_eq!(seen, [1, 1]);
 }
@@ -367,21 +353,17 @@ fn placement_keeps_adjacent_row_groups_and_balances_bytes() {
         .map(|row_group| chunk(0, row_group, u64::from(row_group) * 10_000, 100))
         .collect();
     let logical = scan(vec![0]);
-    let plan = lower_to_physical(
-        &logical,
-        &catalog(chunks),
-        &nodes(2),
-        &PhysicalPlannerConfig::default(),
-    )
-    .unwrap();
+    let plan = placed(
+        lower_to_physical(
+            &logical,
+            &catalog(chunks),
+            &nodes(2),
+            &PhysicalPlannerConfig::default(),
+        )
+        .unwrap(),
+    );
     let groups = decode_row_groups(&plan);
     assert_eq!(groups, vec![vec![0, 1], vec![2, 3]]);
-    let bytes = |node| {
-        plan.logical_reads
-            .iter()
-            .filter(|read| read.node == node)
-            .map(|read| read.length)
-            .sum::<u64>()
-    };
-    assert_eq!(bytes(NodeId(0)), bytes(NodeId(1)));
+    let bytes: Vec<u64> = plan.scans.values().map(scan_bytes).collect();
+    assert_eq!(bytes[0], bytes[1]);
 }

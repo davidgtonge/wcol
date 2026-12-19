@@ -1,13 +1,14 @@
 use super::*;
 use crate::plan::logical::{Aggregate, Body, Limit, WcolLogicalPlan};
 use crate::plan::physical_plan::{
-    lower_to_physical, ChunkMeta, ParquetMetadataCatalog, ParquetObject, PhysicalPlannerConfig,
-    TableMeta,
+    lower_to_physical, ChunkMeta, Fetch, Merge, ParquetMetadataCatalog, ParquetObject,
+    PhysicalPlannerConfig, ScanPlan, Sink, TableMeta, WcolPhysicalPlan,
 };
 use wcol_exec::program::compute::{ColumnExpr, Computed};
 use wcol_exec::program::types::{AggExpr, AggKind, SortTarget};
+use wcol_exec::tasks::scan::program::ingest::IngestGroupChunk;
 use wcol_exec::tasks::scan::program::scanner::ScannerSettings;
-use wcol_predicate::CmpOp;
+use wcol_predicate::{CmpOp, Literal, Predicate};
 
 fn sample_meta() -> ParquetMetadataCatalog {
     let chunk = |column, row_group, offset| ChunkMeta {
@@ -64,7 +65,7 @@ fn agg(kind: AggKind, column: Option<u32>) -> AggExpr {
 }
 
 /// `COUNT(*)` of the rows with column 0 above 3, by column 1, over `nodes`.
-fn grouped_plan(nodes: &[NodeId]) -> WcolPhysicalPlan {
+fn grouped_plan(nodes: &[NodeId]) -> ScanPlan {
     let logical = WcolLogicalPlan {
         table: "hits".into(),
         computed: Vec::new(),
@@ -87,7 +88,12 @@ fn grouped_plan(nodes: &[NodeId]) -> WcolPhysicalPlan {
         }),
     };
     let config = PhysicalPlannerConfig::default();
-    lower_to_physical(&logical, &sample_meta(), nodes, &config).unwrap()
+    let WcolPhysicalPlan::Scans(plan) =
+        lower_to_physical(&logical, &sample_meta(), nodes, &config).unwrap()
+    else {
+        panic!("a footer answer");
+    };
+    plan
 }
 
 fn row_groups(groups: &[IngestGroup]) -> Vec<u32> {
@@ -97,7 +103,7 @@ fn row_groups(groups: &[IngestGroup]) -> Vec<u32> {
 #[test]
 fn each_scan_reads_its_own_row_groups_then_those_it_may_claim() {
     let plan = grouped_plan(&[NodeId(0), NodeId(1)]);
-    let own = node_groups(&plan).unwrap();
+    let own: Vec<&[IngestGroup]> = plan.scans.values().map(|scan| &scan.groups[..]).collect();
     assert_eq!(own.len(), 2, "one scan per node");
     for groups in &own {
         assert_eq!(groups.len(), 1);
@@ -106,7 +112,7 @@ fn each_scan_reads_its_own_row_groups_then_those_it_may_claim() {
             assert_eq!(chunk.dict_encoded, chunk.column == 1);
         }
     }
-    let scans = node_scans(&plan, &["other", "hits.parquet"], &|_, _, _| 0).unwrap();
+    let scans = node_scans(&plan.scans, &["other", "hits.parquet"], &|_, _, _| 0).unwrap();
     assert_eq!(scans.len(), 2);
     let units = vec![
         ClaimUnit {
@@ -127,143 +133,73 @@ fn each_scan_reads_its_own_row_groups_then_those_it_may_claim() {
         (row_groups(&scans[0].groups), row_groups(&scans[1].groups)),
         (vec![0, 1], vec![1, 0])
     );
-    assert!(node_scans(&plan, &["other"], &|_, _, _| 0).is_err());
+    assert!(node_scans(&plan.scans, &["other"], &|_, _, _| 0).is_err());
 }
 
-fn read(id: u32, row_group: u32, column: u32, offset: u64, length: u64) -> LogicalRead {
-    LogicalRead {
-        id,
-        scan: 0,
-        node: NodeId(0),
-        object_id: "t".into(),
-        row_group,
-        column,
-        offset,
-        length,
-        dictionary: false,
+/// A scan of `object`'s row groups `groups`, one chunk each, fetched as `fetches` join them.
+fn scan_of(object: &str, groups: std::ops::Range<u32>, fetches: &[&[u32]]) -> Scan {
+    let chunk = IngestGroupChunk {
+        column: 0,
+        offset: 0,
         codec: 1,
-        uncompressed: 5000,
-        encodings: Some(1),
-        dictionary_bytes: Some(100),
-    }
-}
-
-fn decode(object: &str, row_group: u32, reads: Vec<u32>) -> DecodeGroup {
-    DecodeGroup {
-        object_id: object.into(),
-        row_group,
-        rows: 50,
-        columns: vec![2],
-        reads,
-    }
-}
-
-#[test]
-fn a_group_finds_its_reads_by_id_and_refuses_a_missing_one() {
-    let group = decode("t", 5, vec![0, 1]);
-    let dictionary = LogicalRead {
-        dictionary: true,
-        ..read(0, 5, 2, 4900, 100)
-    };
-    let plain = read(1, 5, 3, 5000, 1000);
-    let groups = ingest_groups(&[&group], &[&dictionary, &plain]).unwrap();
-    assert_eq!(
-        ingest_groups(&[&group], &[&plain, &dictionary]).unwrap(),
-        groups,
-        "reads are found by id, in whatever order the scan carries them"
-    );
-    let chunk = |column, offset, length, dict_encoded| IngestGroupChunk {
-        column,
-        offset,
-        codec: 1,
-        length,
-        dict_encoded,
-        uncompressed: 5000,
-        encodings: Some(1),
-        dictionary_bytes: Some(100),
+        length: 10,
+        dict_encoded: false,
+        uncompressed: 10,
+        encodings: None,
+        dictionary_bytes: None,
         int_range: None,
     };
-    assert_eq!(
-        groups,
-        vec![IngestGroup {
-            row_group: 5,
-            rows: 50,
-            chunks: vec![chunk(2, 4900, 100, true), chunk(3, 5000, 1000, false)],
-        }]
-    );
-    assert!(
-        ingest_groups(&[&group], &[&dictionary]).is_err(),
-        "a read missing"
-    );
-}
-
-fn part<'p>(node: u32, decode: Vec<&'p DecodeGroup>) -> Part<'p> {
-    Part {
-        node: NodeId(node),
-        decode,
-        reads: Vec::new(),
-        fetches: Vec::new(),
+    Scan {
+        object_id: object.to_string(),
+        groups: groups
+            .map(|row_group| IngestGroup {
+                row_group,
+                rows: 50,
+                chunks: vec![chunk.clone()],
+            })
+            .collect(),
+        fetches: fetches
+            .iter()
+            .map(|row_groups| Fetch {
+                length: 10,
+                row_groups: row_groups.to_vec(),
+            })
+            .collect(),
     }
 }
 
 #[test]
 fn a_scan_reads_one_object_at_its_index_in_the_jobs_objects() {
     let objects = ["t#0", "t#1", "t#2"];
-    let (zero, one, two) = (
-        decode("t#0", 0, vec![]),
-        decode("t#1", 0, vec![]),
-        decode("t#2", 0, vec![]),
-    );
-    assert_eq!(source_of(&part(0, vec![&two]), &objects), Ok(Some(2)));
-    assert_eq!(
-        source_of(&part(1, vec![&zero, &zero]), &objects),
-        Ok(Some(0))
-    );
-    assert_eq!(source_of(&part(2, Vec::new()), &objects), Ok(None));
-    assert!(source_of(&part(3, vec![&zero, &one]), &objects).is_err());
-    assert!(source_of(&part(4, vec![&one]), &objects[..1]).is_err());
+    let source =
+        |object, objects: &[&str]| source_of(NodeId(0), &scan_of(object, 0..1, &[]), objects);
+    assert_eq!(source("t#2", &objects), Ok(2));
+    assert!(source("t#1", &objects[..1]).is_err());
+}
+
+#[test]
+fn a_table_of_no_row_groups_scans_nothing_on_the_first_slot() {
+    let scans = node_scans(&BTreeMap::new(), &["t"], &|_, _, _| 0).unwrap();
+    let [scan] = &scans[..] else {
+        panic!("{scans:?}");
+    };
+    assert_eq!(scan.node, NodeId(0));
+    assert!(scan.groups.is_empty() && scan.claim_units.is_empty());
+    assert_eq!((scan.request_count, scan.fetched_bytes), (0, 0));
 }
 
 #[test]
 fn scans_of_one_object_share_a_unit_catalog_and_are_dealt_their_own_by_cost() {
-    let fetch = |id: u32, logical_reads: Vec<u32>| FetchRequest {
-        id,
-        node: NodeId(0),
-        object_id: "t".into(),
-        offset: 0,
-        length: 10,
-        logical_reads,
-    };
-    let reads: Vec<LogicalRead> = (0..6)
-        .map(|group| read(group, group, 0, u64::from(group) * 100, 10))
-        .collect();
-    let decode: Vec<DecodeGroup> = (0..6)
-        .map(|group| decode("t", group, vec![group]))
-        .collect();
     // Scan 0 holds row groups 0..4; one fetch serves 1 and 2, so they form one unit.
     // Scan 1 holds 4..6.
-    let fetches = [
-        fetch(10, vec![0]),
-        fetch(11, vec![1, 2]),
-        fetch(12, vec![3]),
-        fetch(13, vec![4]),
-        fetch(14, vec![5]),
-    ];
-    let scan = |node: u32, groups: std::ops::Range<usize>, fetches| Part {
-        node: NodeId(node),
-        decode: decode[groups.clone()].iter().collect(),
-        reads: reads[groups].iter().collect(),
-        fetches,
-    };
-    let (first, second) = fetches.split_at(3);
-    let parts = [
-        scan(0, 0..4, first.iter().collect()),
-        scan(1, 4..6, second.iter().collect()),
-    ];
+    let planned = BTreeMap::from([
+        (NodeId(0), scan_of("t", 0..4, &[&[0], &[1, 2], &[3]])),
+        (NodeId(1), scan_of("t", 4..6, &[&[4], &[5]])),
+    ]);
     // By cost: 3 (9), 0 (5), {1, 2} (4), 4 (1), 5 (1). Dealt 0, 1, 1, 0, 0: each scan
     // starts on a heavy unit, though scan 0 planned all three.
     let cost = |_: &str, row_group: u32, _: u32| [5, 2, 2, 9, 1, 1][row_group as usize];
-    let scans = scans_of(&parts, &["t"], &cost).unwrap();
+    let scans = node_scans(&planned, &["t"], &cost).unwrap();
     let units = |scan: &NodeScan| -> Vec<Vec<u32>> {
         scan.claim_units
             .iter()
@@ -296,27 +232,14 @@ fn source() -> ScanSource {
     let plan = grouped_plan(&[NodeId(0)]);
     ScanSource {
         source: 0,
-        groups: node_groups(&plan).unwrap().remove(0)[..1].to_vec(),
+        groups: plan.scans[&NodeId(0)].groups[..1].to_vec(),
         scan: SIZED,
         claim_units: Vec::new(),
     }
 }
 
-fn op(node: Option<u32>, kind: OpKind) -> Operator {
-    Operator {
-        id: 0,
-        node: node.map(NodeId),
-        kind,
-        inputs: Vec::new(),
-    }
-}
-
-fn on_node(kinds: Vec<OpKind>) -> Vec<Operator> {
-    kinds.into_iter().map(|kind| op(Some(0), kind)).collect()
-}
-
-fn output(operators: &[Operator]) -> Result<(Vec<Predicate>, ScanOutput), Refusal> {
-    scan_output(operators, NodeId(0), &source(), &row_id(), 4096)
+fn output(shape: &Shape) -> ScanOutput {
+    scan_output(shape, &source(), &row_id(), 4096)
 }
 
 fn row_id() -> [Computed; 1] {
@@ -334,49 +257,31 @@ fn key(column: u32) -> SortKey {
     }
 }
 
-fn partial(group_by: Vec<u32>, aggregates: Vec<AggExpr>) -> OpKind {
-    OpKind::PartialAggregate {
-        group_by,
-        aggregates,
-    }
-}
-
-fn hash(partitions: u32) -> Operator {
-    hash_on(vec![1], partitions)
-}
-
-fn hash_on(keys: Vec<u32>, partitions: u32) -> Operator {
-    op(None, OpKind::HashExchange { keys, partitions })
-}
-
-fn ranges(partitions: u32, splits: Vec<Vec<Literal>>) -> Operator {
-    op(
-        None,
-        OpKind::RangeExchange {
-            keys: vec![key(0)],
-            partitions,
-            splits,
-        },
-    )
-}
-
-fn parquet() -> OpKind {
-    OpKind::Sink {
-        kind: SinkKind::Parquet {
-            target_row_group_rows: 100,
-            partition_columns: vec![1],
+/// `aggregates` by `group_by`, partitioned by `keys` over four reducers.
+fn hashed(keys: HashKeys, group_by: Vec<u32>, aggregates: Vec<AggExpr>) -> Shape {
+    Shape::Hash {
+        keys,
+        partitions: 4,
+        merge: Merge {
+            aggregate: Aggregate {
+                group_by,
+                aggregates,
+                computed: Vec::new(),
+                having: None,
+            },
+            sort: Vec::new(),
+            limit: None,
+            sink: Sink::Rows,
         },
     }
 }
 
 #[test]
-fn a_gather_scan_keeps_its_filter_and_one_combine() {
+fn a_gather_scan_keeps_one_combine() {
     let plan = grouped_plan(&[NodeId(0)]);
-    let (filter, output) =
-        scan_output(&plan.operators, NodeId(0), &source(), &row_id(), 4096).unwrap();
-    assert_eq!(filter, vec![gt(0, 3)]);
+    assert_eq!(plan.filter, vec![gt(0, 3)]);
     assert_eq!(
-        output,
+        output(&plan.shape),
         ScanOutput::Combine(vec![Combine {
             group_by: vec![1],
             aggregates: vec![agg(AggKind::CountStar, None)],
@@ -396,10 +301,11 @@ fn a_hashed_aggregate_splits_its_computations_and_their_table() {
         agg(AggKind::CountStar, None),
         agg(AggKind::CountDistinct, Some(0)),
     ];
-    for (keys, route) in [(vec![1, 0], Route::Key), (vec![1], Route::Group)] {
-        let mut operators = on_node(vec![partial(vec![1], aggregates.clone())]);
-        operators.push(hash_on(keys, 4));
-        let (_, output) = output(&operators).unwrap();
+    for (keys, route) in [
+        (HashKeys::GroupsAndValue(0), Route::Key),
+        (HashKeys::Groups, Route::Group),
+    ] {
+        let output = output(&hashed(keys, vec![1], aggregates.clone()));
         let combines = scan_computations(&[1], &aggregates)
             .into_iter()
             .map(|(group_by, aggregates)| Combine {
@@ -418,9 +324,9 @@ fn a_hashed_aggregate_splits_its_computations_and_their_table() {
 #[test]
 fn an_ungrouped_distinct_routes_by_its_value() {
     let aggregates = vec![agg(AggKind::CountDistinct, Some(0))];
-    let mut operators = on_node(vec![partial(vec![], aggregates)]);
-    operators.push(hash_on(vec![0], 4));
-    let (_, ScanOutput::Combine(combines)) = output(&operators).unwrap() else {
+    let ScanOutput::Combine(combines) =
+        output(&hashed(HashKeys::GroupsAndValue(0), vec![], aggregates))
+    else {
         panic!("an aggregate that does not combine");
     };
     assert_eq!(combines[0].route, Route::Key);
@@ -428,24 +334,25 @@ fn an_ungrouped_distinct_routes_by_its_value() {
 
 #[test]
 fn rows_go_where_the_plan_sends_them() {
-    let rows = |operators: &[Operator]| match output(operators).unwrap().1 {
+    let rows = |shape: Shape| match output(&shape) {
         ScanOutput::Rows(rows) => rows,
         other => panic!("{other:?}"),
     };
-    // Without a projection, every column the scan lends.
-    let all = rows(&[]);
+    let at_root = |sort: Vec<SortKey>, limit| Shape::Rows {
+        sort,
+        limit,
+        project: Some(vec![1]),
+        sink: Sink::Rows,
+    };
+    // Every column the scan lends: the root sorts by them before it projects.
+    let all = rows(at_root(Vec::new(), None));
     assert_eq!(
         (all.columns, all.top_k, all.send),
         (vec![0, 1, 2], None, RowSend::Coordinator)
     );
-    let top = rows(&on_node(vec![
-        OpKind::Project { columns: vec![1] },
-        OpKind::TopK {
-            keys: vec![key(1)],
-            n: 3,
-        },
-    ]));
-    assert_eq!(top.columns, [1]);
+    // Each scan keeps the first `skip + fetch` rows a sorted LIMIT takes.
+    let limit = |skip, fetch| Some(Limit { skip, fetch });
+    let top = rows(at_root(vec![key(1)], limit(1, Some(2))));
     assert_eq!(
         top.top_k,
         Some(TopK {
@@ -453,7 +360,14 @@ fn rows_go_where_the_plan_sends_them() {
             n: 3
         })
     );
-    let written = rows(&on_node(vec![parquet()]));
+    assert_eq!(rows(at_root(vec![key(1)], limit(1, None))).top_k, None);
+    assert_eq!(rows(at_root(Vec::new(), limit(0, Some(2)))).top_k, None);
+    let written = rows(Shape::Parts {
+        project: Some(vec![1]),
+        row_group_rows: 100,
+        partition_columns: vec![1],
+    });
+    assert_eq!(written.columns, [1]);
     assert_eq!(
         written.send,
         RowSend::Parquet {
@@ -462,39 +376,20 @@ fn rows_go_where_the_plan_sends_them() {
         }
     );
     let split = vec![vec![Literal::Int(10)]];
+    let ranged = rows(Shape::RangeSort {
+        sort: vec![key(0)],
+        splits: split.clone(),
+        project: Some(vec![1]),
+        row_group_rows: 100,
+    });
+    assert_eq!(ranged.columns, [0, 1, 2]);
     assert_eq!(
-        rows(&[ranges(2, split.clone())]).send,
+        ranged.send,
         RowSend::Ranges {
             keys: vec![key(0)],
             splits: split,
         }
     );
-}
-
-#[test]
-fn a_scan_the_v2_task_cannot_express_is_refused() {
-    let count = || partial(vec![1], vec![agg(AggKind::CountStar, None)]);
-    let project = || OpKind::Project { columns: vec![1] };
-    let refused = [
-        on_node(vec![count(), project()]),
-        vec![op(Some(0), count()), ranges(2, vec![vec![Literal::Int(1)]])],
-        vec![hash(4)],
-        vec![
-            op(Some(0), parquet()),
-            ranges(2, vec![vec![Literal::Int(1)]]),
-        ],
-        vec![ranges(3, vec![vec![Literal::Int(1)]])],
-        on_node(vec![project(), project()]),
-    ];
-    for operators in refused {
-        assert!(
-            matches!(output(&operators), Err(Refusal::ScanShape(_))),
-            "{operators:?}"
-        );
-    }
-    // Another node's steps are not this scan's.
-    let elsewhere = [op(Some(1), count()), op(Some(1), project())];
-    assert!(output(&elsewhere).is_ok());
 }
 
 /// A scan of four row groups, units {0}, {1, 2} and {3}, whose rows go to a top-k on `keys`.

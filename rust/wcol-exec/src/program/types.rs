@@ -76,40 +76,6 @@ pub struct SortKey {
     pub nulls_first: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct LogicalRead {
-    pub id: u32,
-    pub scan: u32,
-    pub node: NodeId,
-    pub object_id: String,
-    pub row_group: u32,
-    pub column: u32,
-    pub offset: u64,
-    pub length: u64,
-    pub dictionary: bool,
-    /// Parquet compression codec of the column chunk this read belongs to.
-    pub codec: i32,
-    /// The column chunk's pages once decompressed, headers included: the same on every read of
-    /// the chunk. The scanner sizes its page arena from it.
-    pub uncompressed: u64,
-    /// The encodings the chunk's data pages may use, as the scanner's footer has them
-    /// (`wcol_parquet::footer::Chunk::encodings`): the same on every read of the chunk.
-    pub encodings: Option<u64>,
-    /// Its chunk's dictionary page's bytes on disk, header included: from the chunk's start to
-    /// its first data page; `None` without one. The same on every read of the chunk.
-    pub dictionary_bytes: Option<u64>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct FetchRequest {
-    pub id: u32,
-    pub node: NodeId,
-    pub object_id: String,
-    pub offset: u64,
-    pub length: u64,
-    pub logical_reads: Vec<u32>,
-}
-
 /// Scan work one scan claims at run time: row groups whose fetches serve no other unit.
 /// A claimed unit is decoded by exactly that scan; the others skip it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -124,12 +90,3 @@ pub const CLAIM_SOURCE: u16 = u16::MAX;
 pub const NO_UNIT: u32 = u32::MAX;
 /// A scan's claim tickets, apart from its read tickets.
 pub const CLAIM_TICKETS: std::ops::Range<u32> = 0x2000_0000..0x4000_0000;
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct DecodeGroup {
-    pub object_id: String,
-    pub row_group: u32,
-    pub rows: u64,
-    pub columns: Vec<u32>,
-    pub reads: Vec<u32>,
-}

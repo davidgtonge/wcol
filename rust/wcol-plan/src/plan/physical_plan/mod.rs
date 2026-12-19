@@ -12,9 +12,8 @@ use std::collections::BTreeMap;
 
 use thiserror::Error;
 
-use wcol_exec::program::types::{
-    AggExpr, AggKind, DecodeGroup, FetchRequest, LogicalRead, NodeId, SortKey, SortTarget,
-};
+use wcol_exec::program::types::{AggExpr, AggKind, NodeId, SortKey, SortTarget};
+use wcol_exec::tasks::scan::program::ingest::{IngestGroup, IngestGroupChunk};
 use wcol_predicate::{Literal, Predicate};
 
 /// Failure while building a [`WcolPhysicalPlan`].
@@ -59,34 +58,89 @@ pub enum PlanError {
     Aggregates(String),
     #[error("range sort boundary planning failed: {0}")]
     RangeSort(String),
-    #[error("physical plan failed its own consistency check")]
-    Inconsistent,
+    #[error("overlapping column chunks need a fetch over max_request_bytes")]
+    OverlappingChunks,
 }
 
-mod audit;
 mod catalog;
 mod config;
-#[cfg(test)]
-mod display;
 mod exchange;
 mod fetch;
-mod operators;
-mod ops;
 mod shape;
 #[cfg(test)]
 mod tests;
 mod units;
 
 use crate::plan::logical::*;
-use audit::*;
 pub use catalog::*;
 pub use config::*;
 pub use exchange::*;
 use fetch::*;
-pub use operators::*;
-use ops::*;
 use shape::*;
+pub use shape::{HashKeys, Merge, Shape, Sink};
 use units::*;
+use wcol_exec::program::compute::Computed;
+
+/// A placed plan: the footer's answer, or scans and the [`Shape`] that runs after them.
+// One per job, built once and moved a few times: boxing the scans would save nothing and
+// put a box in every pattern that looks inside them.
+#[allow(clippy::large_enum_variant)]
+#[derive(Clone, Debug, PartialEq)]
+pub enum WcolPhysicalPlan {
+    /// The footer answers alone: each aggregate's value, in order. No scan runs.
+    Footer { values: Vec<i64> },
+    /// Scans, and what runs after them.
+    Scans(ScanPlan),
+}
+
+impl WcolPhysicalPlan {
+    /// [`ScanPlan::estimated_group_bytes`]; a footer answer holds no groups.
+    pub fn estimated_group_bytes(&self) -> u64 {
+        match self {
+            Self::Footer { .. } => 0,
+            Self::Scans(plan) => plan.estimated_group_bytes,
+        }
+    }
+}
+
+/// What each scan node reads and keeps, and the [`Shape`] that runs after the scans.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ScanPlan {
+    pub shape: Shape,
+    /// Each scan node's reads.
+    pub scans: BTreeMap<NodeId, Scan>,
+    /// The columns every scan reads, ascending.
+    pub columns: Vec<u32>,
+    /// The rows every scan keeps: those that pass each predicate.
+    pub filter: Vec<Predicate>,
+    /// The columns its scans compute from those they decode ([`Computed`]).
+    pub computed: Vec<Computed>,
+    /// The aggregate's memory need: its distinct-group bound, which sizes a hash exchange's
+    /// reducers, times the bytes a group's state is charged.
+    pub estimated_group_bytes: u64,
+}
+
+/// What one node's scan reads: row groups of one object, and the planner's model of fetching
+/// them.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Scan {
+    /// The object its row groups are in.
+    pub object_id: String,
+    /// Its row groups in placement order, each with a read of every column chunk it decodes.
+    pub groups: Vec<IngestGroup>,
+    /// Its reads coalesced into ranged GETs, in offset order, as the scanner coalesces its own
+    /// with the same settings. They join row groups into claim units, and give the node's
+    /// request count and fetched bytes.
+    pub fetches: Vec<Fetch>,
+}
+
+/// One modelled ranged GET of a scan's object: its bytes, and the row groups whose chunks it
+/// serves.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Fetch {
+    pub length: u64,
+    pub row_groups: Vec<u32>,
+}
 
 pub fn lower_to_physical(
     logical: &WcolLogicalPlan,
@@ -116,13 +170,13 @@ pub fn lower_to_physical(
     }
 
     check(logical)?;
-    if let Some(answer) = metadata_answer(logical, metadata)? {
-        return build_metadata_plan(answer);
+    if let Some(values) = metadata_answer(logical, metadata)? {
+        return Ok(WcolPhysicalPlan::Footer { values });
     }
 
-    let mut units = resolve(0, logical, metadata)?;
+    let mut units = resolve(logical, metadata)?;
     for unit in units.iter_mut() {
-        unit.weight = unit_cost(&unit.drafts, config);
+        unit.weight = unit_cost(&unit.chunks, config);
     }
     let planned_bytes = units
         .iter()
@@ -143,9 +197,6 @@ pub fn lower_to_physical(
     let nodes = placed.as_slice();
     place(&mut units, nodes);
 
-    let logical_reads = number_reads(&mut units, nodes)?;
-    let fetches = coalesce(&logical_reads, nodes, config)?;
-    let metrics = metrics_of(&fetches, nodes)?;
     let source_rows = units
         .iter()
         .fold(0u64, |sum, unit| sum.saturating_add(unit.rows));
@@ -155,25 +206,22 @@ pub fn lower_to_physical(
         .filter(|keys| !keys.is_empty())
         .map(|keys| estimated_distinct_groups(&keys, metadata, source_rows))
         .unwrap_or(0);
-    let (operators, root) = build_ops(logical, &units, nodes, config, estimated_groups, metadata)?;
-    let mut plan = WcolPhysicalPlan {
-        root,
-        operators,
+    let shape = plan_shape(
+        logical,
+        nodes.len(),
+        source_rows,
+        estimated_groups,
+        config,
+        metadata,
+    )?;
+    Ok(WcolPhysicalPlan::Scans(ScanPlan {
+        shape,
+        scans: scans_by_node(units, config)?,
+        columns: logical.columns.clone(),
+        filter: logical.filter.clone(),
         computed: logical.computed.clone(),
-        fetches,
-        logical_reads,
-        metrics,
-    };
-    plan.metrics.estimated_distinct_groups = estimated_groups;
-    plan.metrics.estimated_group_bytes = logical.aggregate().map_or(0, |agg| {
-        estimated_groups.saturating_mul(group_state_bytes(&agg.aggregates))
-    });
-    if let Some(partitions) = plan.operators.iter().find_map(|op| match &op.kind {
-        OpKind::HashExchange { partitions, .. } => Some(*partitions),
-        _ => None,
-    }) {
-        plan.metrics.hash_reducers = partitions;
-    }
-    audit(&plan, config)?;
-    Ok(plan)
+        estimated_group_bytes: logical.aggregate().map_or(0, |agg| {
+            estimated_groups.saturating_mul(group_state_bytes(&agg.aggregates))
+        }),
+    }))
 }

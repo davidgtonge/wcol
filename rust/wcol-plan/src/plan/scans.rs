@@ -9,15 +9,12 @@ use wcol_exec::tasks::scan::program::{
     TopK,
 };
 
-use crate::plan::physical_plan::{ChunkMeta, OpKind, Operator, SinkKind, WcolPhysicalPlan};
-use crate::plan::refusal::Refusal;
+use crate::plan::logical::Limit;
+use crate::plan::physical_plan::{ChunkMeta, HashKeys, Scan, Shape};
 use wcol_aggregate::combine::Route;
 use wcol_exec::program::compute::Computed;
-use wcol_exec::program::types::{
-    ClaimUnit, DecodeGroup, FetchRequest, LogicalRead, NodeId, SortKey, SortTarget,
-};
-use wcol_exec::tasks::scan::program::ingest::{IngestGroup, IngestGroupChunk};
-use wcol_predicate::{Literal, Predicate};
+use wcol_exec::program::types::{AggExpr, ClaimUnit, NodeId, SortKey, SortTarget};
+use wcol_exec::tasks::scan::program::ingest::IngestGroup;
 
 /// What one node's scan reads, before the job sizes it.
 #[derive(Clone, Debug, PartialEq)]
@@ -32,20 +29,17 @@ pub struct NodeScan {
     pub claim_units: Vec<ClaimUnit>,
     /// The ids of the units planned for it, in order: its queue on the coordinator.
     pub own_units: Vec<u32>,
+    /// The ranged GETs the planner expects of its own row groups, and their bytes.
+    pub request_count: u32,
+    pub fetched_bytes: u64,
 }
 
 /// What decoding one column chunk costs, for ordering scan work: `(object, row group, leaf)`.
 pub type ChunkCost<'a> = dyn Fn(&str, u32, u32) -> u64 + 'a;
 
-/// One node's part of a plan's scan, as the plan places it.
-struct Part<'p> {
-    node: NodeId,
-    decode: Vec<&'p DecodeGroup>,
-    reads: Vec<&'p LogicalRead>,
-    fetches: Vec<&'p FetchRequest>,
-}
-
-/// Each node's scan of `plan`, which reads `objects`, in node order.
+/// Each node's scan, as `planned`, which reads `objects`, in node order. A table of no row
+/// groups has no planned scan: one scan on the first slot, 0, reads nothing, and the query
+/// answers from no rows.
 ///
 /// The scans of one object balance at run time, whatever they feed (hash or range reducers,
 /// the coordinator, Parquet output). Each can run any unit of that object (its groups hold them
@@ -57,97 +51,65 @@ struct Part<'p> {
 /// and the last units handed out are the cheapest. No scan starts a long unit once the others
 /// are idle, and a slow scan does not keep the heavy units its plan held.
 pub fn node_scans(
-    plan: &WcolPhysicalPlan,
+    planned: &BTreeMap<NodeId, Scan>,
     objects: &[&str],
     chunk_cost: &ChunkCost,
 ) -> Result<Vec<NodeScan>, String> {
-    scans_of(&parts(plan)?, objects, chunk_cost)
-}
-
-/// Each node's own row groups' chunks, in node order, whatever objects it reads.
-pub fn node_groups(plan: &WcolPhysicalPlan) -> Result<Vec<Vec<IngestGroup>>, String> {
-    parts(plan)?
-        .iter()
-        .map(|part| ingest_groups(&part.decode, &part.reads))
-        .collect()
-}
-
-/// Each node's decode groups, reads and fetches, in node order.
-fn parts(plan: &WcolPhysicalPlan) -> Result<Vec<Part<'_>>, String> {
-    let mut decode: BTreeMap<NodeId, Vec<&DecodeGroup>> = BTreeMap::new();
-    for op in &plan.operators {
-        let Some(node) = op.node else {
-            continue;
-        };
-        let groups = decode.entry(node).or_default();
-        if let OpKind::Decode { groups: decoded } = &op.kind {
-            groups.extend(decoded);
-        }
-    }
-    if decode.is_empty() {
-        return Err("plan has no node work".to_string());
-    }
-    Ok(decode
-        .into_iter()
-        .map(|(node, decode)| Part {
-            node,
-            decode,
-            reads: plan
-                .logical_reads
-                .iter()
-                .filter(|read| read.node == node)
-                .collect(),
-            fetches: plan
-                .fetches
-                .iter()
-                .filter(|fetch| fetch.node == node)
-                .collect(),
-        })
-        .collect())
-}
-
-fn scans_of(
-    parts: &[Part<'_>],
-    objects: &[&str],
-    chunk_cost: &ChunkCost,
-) -> Result<Vec<NodeScan>, String> {
-    let own = parts
-        .iter()
-        .map(|part| ingest_groups(&part.decode, &part.reads))
-        .collect::<Result<Vec<_>, _>>()?;
-    let sources = parts
-        .iter()
-        .map(|part| source_of(part, objects))
-        .collect::<Result<Vec<_>, _>>()?;
-    let mut scans: Vec<NodeScan> = parts
-        .iter()
-        .zip(&own)
-        .zip(&sources)
-        .map(|((part, groups), source)| NodeScan {
-            node: part.node,
-            source: source.unwrap_or(0),
-            groups: groups.clone(),
+    if planned.is_empty() {
+        return Ok(vec![NodeScan {
+            node: NodeId(0),
+            source: 0,
+            groups: Vec::new(),
             claim_units: Vec::new(),
             own_units: Vec::new(),
-        })
-        .collect();
-    let mut by_object: BTreeMap<u16, Vec<usize>> = BTreeMap::new();
-    for (index, source) in sources.iter().enumerate() {
-        if let Some(source) = source {
-            by_object.entry(*source).or_default().push(index);
-        }
+            request_count: 0,
+            fetched_bytes: 0,
+        }]);
     }
-    for members in by_object.into_values().filter(|members| members.len() > 1) {
+    let planned: Vec<(NodeId, &Scan)> = planned.iter().map(|(&node, scan)| (node, scan)).collect();
+    let sources = planned
+        .iter()
+        .map(|(node, scan)| source_of(*node, scan, objects))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut scans = planned
+        .iter()
+        .zip(&sources)
+        .map(|((node, scan), &source)| {
+            let fetched_bytes = scan
+                .fetches
+                .iter()
+                .try_fold(0u64, |sum, fetch| sum.checked_add(fetch.length))
+                .ok_or_else(|| format!("node {}: fetched bytes overflow", node.0))?;
+            Ok(NodeScan {
+                node: *node,
+                source,
+                groups: scan.groups.clone(),
+                claim_units: Vec::new(),
+                own_units: Vec::new(),
+                request_count: scan.fetches.len() as u32,
+                fetched_bytes,
+            })
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    let mut by_object: BTreeMap<u16, Vec<usize>> = BTreeMap::new();
+    for (index, &source) in sources.iter().enumerate() {
+        by_object.entry(source).or_default().push(index);
+    }
+    for (source, members) in by_object
+        .into_iter()
+        .filter(|(_, members)| members.len() > 1)
+    {
         let units: Vec<Vec<ClaimUnit>> = members
             .iter()
-            .map(|&index| claim_units_of(&parts[index]))
+            .map(|&index| claim_units_of(planned[index].1))
             .collect();
-        let queues = deal_by_cost(&members, parts, &units, chunk_cost);
+        let object = objects[usize::from(source)];
+        let queues = deal_by_cost(object, &members, &planned, &units, chunk_cost);
         let catalog = units.concat();
         for (&index, queue) in members.iter().zip(queues) {
             let scan = &mut scans[index];
             for &other in members.iter().filter(|&&other| other != index) {
-                scan.groups.extend(own[other].iter().cloned());
+                scan.groups.extend(planned[other].1.groups.iter().cloned());
             }
             scan.claim_units = catalog.clone();
             scan.own_units = queue;
@@ -156,79 +118,33 @@ fn scans_of(
     Ok(scans)
 }
 
-/// The index in `objects` of the object every group of `part` reads; a node reads one object.
-/// `None` when it reads no row group.
-fn source_of(part: &Part<'_>, objects: &[&str]) -> Result<Option<u16>, String> {
-    let mut ids = part.decode.iter().map(|group| group.object_id.as_str());
-    let Some(first) = ids.next() else {
-        return Ok(None);
-    };
-    let node = part.node.0;
-    if ids.any(|id| id != first) {
-        return Err(format!("node {node} reads more than one object"));
-    }
+/// The index in `objects` of the object `node`'s `scan` reads.
+fn source_of(node: NodeId, scan: &Scan, objects: &[&str]) -> Result<u16, String> {
+    let id = &scan.object_id;
     let index = objects
         .iter()
-        .position(|id| *id == first)
-        .ok_or_else(|| format!("node {node} reads unknown object {first}"))?;
-    u16::try_from(index)
-        .map(Some)
-        .map_err(|_| "more than 65536 source objects".to_string())
+        .position(|object| object == id)
+        .ok_or_else(|| format!("node {} reads unknown object {id}", node.0))?;
+    u16::try_from(index).map_err(|_| "more than 65536 source objects".to_string())
 }
 
-/// The scan's [`IngestGroup`]s, one chunk per column per row group.
-fn ingest_groups(
-    decode: &[&DecodeGroup],
-    reads: &[&LogicalRead],
-) -> Result<Vec<IngestGroup>, String> {
-    // A `SELECT *` late read lowers every column of every row group: some 24K reads.
-    let mut by_id = reads.to_vec();
-    by_id.sort_by_key(|read| read.id);
-    let mut out = Vec::with_capacity(decode.len());
-    for group in decode {
-        let mut chunks: Vec<IngestGroupChunk> = Vec::with_capacity(group.reads.len());
-        for read_id in &group.reads {
-            let at = by_id.partition_point(|read| read.id < *read_id);
-            let read = by_id
-                .get(at)
-                .filter(|read| read.id == *read_id)
-                .ok_or_else(|| format!("the scan does not carry logical read {read_id}"))?;
-            let length = u32::try_from(read.length).unwrap_or(u32::MAX);
-            chunks.push(IngestGroupChunk {
-                column: read.column,
-                offset: read.offset,
-                codec: read.codec,
-                length,
-                dict_encoded: read.dictionary,
-                uncompressed: read.uncompressed,
-                encodings: read.encodings,
-                dictionary_bytes: read.dictionary_bytes,
-                int_range: None,
-            });
-        }
-        out.push(IngestGroup {
-            row_group: group.row_group,
-            rows: group.rows,
-            chunks,
-        });
-    }
-    Ok(out)
-}
-
-/// Every unit of `members` by descending decode cost of its reads (ties by id), dealt to one
-/// queue per scan in snake order: 0, 1, .., n-1, n-1, .., 0, 0, 1, ..
+/// Every unit of `members`, the scans of `object`, by descending decode cost of its reads (ties
+/// by id), dealt to one queue per scan in snake order: 0, 1, .., n-1, n-1, .., 0, 0, 1, ..
 fn deal_by_cost(
+    object: &str,
     members: &[usize],
-    parts: &[Part<'_>],
+    planned: &[(NodeId, &Scan)],
     units: &[Vec<ClaimUnit>],
     chunk_cost: &ChunkCost,
 ) -> Vec<Vec<u32>> {
     let mut costed: Vec<(u64, u32)> = Vec::new();
     for (&index, units) in members.iter().zip(units) {
         let mut group_cost: BTreeMap<u32, u64> = BTreeMap::new();
-        for read in &parts[index].reads {
-            *group_cost.entry(read.row_group).or_default() +=
-                chunk_cost(&read.object_id, read.row_group, read.column);
+        for group in &planned[index].1.groups {
+            for chunk in &group.chunks {
+                *group_cost.entry(group.row_group).or_default() +=
+                    chunk_cost(object, group.row_group, chunk.column);
+            }
         }
         costed.extend(units.iter().map(|unit| {
             let cost = unit
@@ -249,28 +165,17 @@ fn deal_by_cost(
     queues
 }
 
-/// One part's row groups, joined where a fetch serves several, in row-group order.
-fn claim_units_of(part: &Part<'_>) -> Vec<ClaimUnit> {
-    let mut units: Vec<Vec<u32>> = part
-        .decode
+/// A scan's row groups, joined where a fetch serves several, in row-group order.
+fn claim_units_of(scan: &Scan) -> Vec<ClaimUnit> {
+    let mut units: Vec<Vec<u32>> = scan
+        .groups
         .iter()
         .map(|group| vec![group.row_group])
         .collect();
-    let group_of = |read: u32| {
-        part.reads
-            .iter()
-            .find(|r| r.id == read)
-            .map(|r| r.row_group)
-    };
-    for fetch in &part.fetches {
-        let groups: Vec<u32> = fetch
-            .logical_reads
-            .iter()
-            .filter_map(|read| group_of(*read))
-            .collect();
+    for fetch in &scan.fetches {
         let mut joined: Vec<u32> = Vec::new();
         units.retain(|unit| {
-            if unit.iter().any(|group| groups.contains(group)) {
+            if unit.iter().any(|group| fetch.row_groups.contains(group)) {
                 joined.extend(unit);
                 false
             } else {
@@ -384,160 +289,108 @@ fn first_key(program: &ScanProgram) -> Option<(u32, bool)> {
 /// its group alone when the keys are the GROUP BY (each reducer then holds whole groups and can
 /// rank their counts), else by the whole (group, value) pair, so one large group's values
 /// spread over the reducers. A computation without pairs goes to the same reducer either way.
-fn route(keys: &[u32], group_by: &[u32]) -> Route {
-    match !group_by.is_empty() && keys == group_by {
-        true => Route::Group,
-        false => Route::Key,
+fn route(keys: HashKeys) -> Route {
+    match keys {
+        HashKeys::Groups => Route::Group,
+        HashKeys::GroupsAndValue(_) => Route::Key,
     }
 }
 
-/// Where a plan's exchange sends the scans' output.
-enum Exchange<'p> {
-    Hash {
-        keys: &'p [u32],
-        partitions: u32,
-    },
-    Range {
-        keys: &'p [SortKey],
-        partitions: u32,
-        splits: &'p [Vec<Literal>],
-    },
-}
-
-/// What `node`'s scan makes of the rows it keeps, from the plan's `operators`: the predicates
-/// they pass, and its output. `source` is what it reads; its combiners, if it aggregates, hold
-/// `table_bytes` between them.
+/// What a scan of a plan of `shape` makes of the rows it keeps. `source` is what it reads; its
+/// combiners, if it aggregates, hold `table_bytes` between them.
 pub fn scan_output(
-    operators: &[Operator],
-    node: NodeId,
+    shape: &Shape,
     source: &ScanSource,
     computed: &[Computed],
     table_bytes: u64,
-) -> Result<(Vec<Predicate>, ScanOutput), Refusal> {
-    fn once<T>(slot: &mut Option<T>, value: T) -> Result<(), Refusal> {
-        match slot.replace(value) {
-            Some(_) => Err(Refusal::ScanShape("a step repeated")),
-            None => Ok(()),
+) -> ScanOutput {
+    let rows = |project: &Option<Vec<u32>>, top_k, send| {
+        ScanOutput::Rows(Rows {
+            columns: project
+                .clone()
+                .unwrap_or_else(|| lent_columns(&source.groups, computed)),
+            top_k,
+            send,
+        })
+    };
+    match shape {
+        Shape::Parts {
+            project,
+            row_group_rows,
+            partition_columns,
+        } => rows(
+            project,
+            None,
+            RowSend::Parquet {
+                row_group_rows: *row_group_rows,
+                partition_columns: partition_columns.clone(),
+            },
+        ),
+        // Sort keys must reach the root, which projects after it sorts.
+        Shape::Rows { sort, limit, .. } => rows(&None, top_k(sort, *limit), RowSend::Coordinator),
+        Shape::RangeSort { sort, splits, .. } => rows(
+            &None,
+            None,
+            RowSend::Ranges {
+                keys: sort.clone(),
+                splits: splits.clone(),
+            },
+        ),
+        // A gather scan has one port to the finaliser, so it keeps a single combine.
+        Shape::Gather(merge) => {
+            let aggregate = &merge.aggregate;
+            let parts = vec![(aggregate.group_by.clone(), aggregate.aggregates.clone())];
+            combines(parts, 1, Route::Key, table_bytes)
         }
-    }
-    let mut filter = Vec::new();
-    let (mut project, mut aggregate, mut top_k, mut parquet) = (None, None, None, None);
-    for op in operators.iter().filter(|op| op.node == Some(node)) {
-        match &op.kind {
-            OpKind::Filter { predicates } => filter.extend(predicates.iter().cloned()),
-            OpKind::Project { columns } => once(&mut project, columns)?,
-            OpKind::PartialAggregate {
-                group_by,
-                aggregates,
-            } => once(&mut aggregate, (group_by, aggregates))?,
-            OpKind::TopK { keys, n } => once(
-                &mut top_k,
-                TopK {
-                    keys: keys.clone(),
-                    n: *n,
-                },
-            )?,
-            OpKind::Sink {
-                kind:
-                    SinkKind::Parquet {
-                        target_row_group_rows,
-                        partition_columns,
-                    },
-            } => once(
-                &mut parquet,
-                RowSend::Parquet {
-                    row_group_rows: *target_row_group_rows,
-                    partition_columns: partition_columns.clone(),
-                },
-            )?,
-            _ => {}
-        }
-    }
-    let exchange = operators.iter().find_map(|op| match &op.kind {
-        OpKind::HashExchange { keys, partitions } => Some(Exchange::Hash {
-            keys,
-            partitions: *partitions,
-        }),
-        OpKind::RangeExchange {
+        // Several computations need several output ports.
+        Shape::Hash {
             keys,
             partitions,
-            splits,
-        } => Some(Exchange::Range {
-            keys,
-            partitions: *partitions,
-            splits,
-        }),
-        _ => None,
-    });
-    let refuse = |why| Err(Refusal::ScanShape(why));
-    let ranges = matches!(exchange, Some(Exchange::Range { .. }));
-    let output = match (aggregate, exchange) {
-        (Some(_), _) if project.is_some() || top_k.is_some() || parquet.is_some() || ranges => {
-            return refuse("a partial aggregate with a row step");
+            merge,
+        } => {
+            let group_by = &merge.aggregate.group_by;
+            let parts = scan_computations(group_by, &merge.aggregate.aggregates);
+            combines(parts, *partitions, route(*keys), table_bytes)
         }
-        (Some((group_by, aggregates)), hash) => {
-            let (partitions, route) = match hash {
-                Some(Exchange::Hash { keys, partitions }) => (partitions, route(keys, group_by)),
-                _ => (1, Route::Key),
-            };
-            // Several computations need several output ports. A gather scan has one port to
-            // the finaliser, so it keeps a single combine.
-            let parts = if partitions > 1 {
-                scan_computations(group_by, aggregates)
-            } else {
-                vec![(group_by.clone(), aggregates.clone())]
-            };
-            let each = (table_bytes / parts.len() as u64).max(1);
-            ScanOutput::Combine(
-                parts
-                    .into_iter()
-                    .map(|(group_by, aggregates)| Combine {
-                        group_by,
-                        aggregates,
-                        partitions,
-                        route,
-                        table_bytes: each,
-                    })
-                    .collect(),
-            )
-        }
-        (None, Some(Exchange::Hash { .. })) => {
-            return refuse("raw rows hashed to reducers; scans combine");
-        }
-        (None, ranges) => {
-            let send = match (parquet, ranges) {
-                (Some(_), Some(_)) => {
-                    return refuse("rows sent both to Parquet and to range workers");
-                }
-                (Some(parquet), None) => parquet,
-                (
-                    None,
-                    Some(Exchange::Range {
-                        keys,
-                        partitions,
-                        splits,
-                    }),
-                ) => {
-                    if splits.len().checked_add(1) != Some(partitions as usize) {
-                        return refuse("a range partition's splits do not match its partitions");
-                    }
-                    RowSend::Ranges {
-                        keys: keys.to_vec(),
-                        splits: splits.to_vec(),
-                    }
-                }
-                (None, _) => RowSend::Coordinator,
-            };
-            ScanOutput::Rows(Rows {
-                columns: project
-                    .cloned()
-                    .unwrap_or_else(|| lent_columns(&source.groups, computed)),
-                top_k,
-                send,
-            })
-        }
+    }
+}
+
+/// The first `skip + fetch` rows by `sort` that a row query keeps, when it keeps a sorted prefix
+/// of its rows: each scan's top-k is then all the root needs of it.
+fn top_k(sort: &[SortKey], limit: Option<Limit>) -> Option<TopK> {
+    let Limit {
+        skip,
+        fetch: Some(fetch),
+    } = limit?
+    else {
+        return None;
     };
-    Ok((filter, output))
+    (!sort.is_empty()).then(|| TopK {
+        keys: sort.to_vec(),
+        n: skip.saturating_add(fetch),
+    })
+}
+
+/// A combine of each of `parts` into `partitions`, sharing `table_bytes`.
+fn combines(
+    parts: Vec<(Vec<u32>, Vec<AggExpr>)>,
+    partitions: u32,
+    route: Route,
+    table_bytes: u64,
+) -> ScanOutput {
+    let each = (table_bytes / parts.len() as u64).max(1);
+    ScanOutput::Combine(
+        parts
+            .into_iter()
+            .map(|(group_by, aggregates)| Combine {
+                group_by,
+                aggregates,
+                partitions,
+                route,
+                table_bytes: each,
+            })
+            .collect(),
+    )
 }
 
 #[cfg(test)]

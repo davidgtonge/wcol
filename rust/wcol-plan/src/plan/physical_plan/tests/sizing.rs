@@ -6,24 +6,24 @@ fn estimated_requests_follow_coalescing() {
     let config = PhysicalPlannerConfig::default();
     // Within the 128 KiB gap: one request.
     assert_eq!(
-        estimated_requests(&[draft(0, 1000), draft(64 * 1024, 1000)], &config),
+        estimated_requests(&[read_at(0, 1000), read_at(64 * 1024, 1000)], &config),
         1
     );
     // Far apart: two.
     assert_eq!(
-        estimated_requests(&[draft(0, 1000), draft(10 << 20, 1000)], &config),
+        estimated_requests(&[read_at(0, 1000), read_at(10 << 20, 1000)], &config),
         2
     );
     // 5 MiB chunk: split at the 2 MiB request cap.
-    assert_eq!(estimated_requests(&[draft(0, 5 << 20)], &config), 3);
+    assert_eq!(estimated_requests(&[read_at(0, 5 << 20)], &config), 3);
     assert_eq!(estimated_requests(&[], &config), 0);
 }
 
 #[test]
 fn tiny_chunks_cost_their_requests_not_just_their_bytes() {
     let config = PhysicalPlannerConfig::default();
-    let tiny = unit_cost(&[draft(0, 100)], &config);
-    let big = unit_cost(&[draft(0, 2 << 20)], &config);
+    let tiny = unit_cost(&[read_at(0, 100)], &config);
+    let big = unit_cost(&[read_at(0, 2 << 20)], &config);
     // A 100-byte read still costs a request: within 2x of a full 2 MiB fetch.
     assert!(
         tiny >= REQUEST_COST_BYTES && big < 4 * tiny,
@@ -45,7 +45,7 @@ fn tiny_chunks_cost_their_requests_not_just_their_bytes() {
     let by_cost = requests_per_node(
         &sizes
             .iter()
-            .map(|&n| unit_cost(&[draft(0, n)], &config))
+            .map(|&n| unit_cost(&[read_at(0, u32::try_from(n).unwrap())], &config))
             .collect::<Vec<_>>(),
     );
     assert!(

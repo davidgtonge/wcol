@@ -1,45 +1,40 @@
 use super::*;
 
 #[test]
-fn sort_and_limit_run_after_exchange() {
+fn sort_and_limit_run_after_the_final_aggregate() {
+    let sort = vec![SortKey {
+        target: SortTarget::Column(0),
+        descending: true,
+        nulls_first: false,
+    }];
+    let limit = Some(Limit {
+        skip: 5,
+        fetch: Some(10),
+    });
     let logical = WcolLogicalPlan {
-        sort: vec![SortKey {
-            target: SortTarget::Column(0),
-            descending: true,
-            nulls_first: false,
-        }],
-        limit: Some(Limit {
-            skip: 5,
-            fetch: Some(10),
-        }),
+        sort: sort.clone(),
+        limit,
         ..example()
     };
-    let plan = lower_to_physical(
-        &logical,
-        &catalog(nearby_groups()),
-        &nodes(2),
-        &PhysicalPlannerConfig::default(),
-    )
-    .unwrap();
-    let limit = &plan.operators[plan.root as usize];
-    assert!(matches!(
-        limit.kind,
-        OpKind::Limit {
-            skip: 5,
-            fetch: Some(10)
-        }
-    ));
-    let sort = &plan.operators[limit.inputs[0] as usize];
-    assert!(matches!(sort.kind, OpKind::Sort { .. }));
-    assert!(matches!(
-        plan.operators[sort.inputs[0] as usize].kind,
-        OpKind::FinalAggregate { .. }
-    ));
+    let plan = placed(
+        lower_to_physical(
+            &logical,
+            &catalog(nearby_groups()),
+            &nodes(2),
+            &PhysicalPlannerConfig::default(),
+        )
+        .unwrap(),
+    );
+    let Shape::Gather(merge) = &plan.shape else {
+        panic!("{plan:?}");
+    };
+    assert_eq!((&merge.sort, merge.limit), (&sort, limit));
+    assert_eq!(merge.sink, Sink::Rows);
 }
 
 #[test]
-fn topk_only_runs_on_nodes_for_plain_row_scans() {
-    let top = |input: WcolLogicalPlan| WcolLogicalPlan {
+fn a_sorted_limited_row_scan_runs_on_every_node_then_one_root() {
+    let logical = WcolLogicalPlan {
         sort: vec![SortKey {
             target: SortTarget::Column(0),
             descending: true,
@@ -49,58 +44,34 @@ fn topk_only_runs_on_nodes_for_plain_row_scans() {
             skip: 2,
             fetch: Some(3),
         }),
-        ..input
-    };
-    let topk_nodes = |plan: &WcolPhysicalPlan| -> Vec<(Option<NodeId>, u64)> {
-        plan.operators
-            .iter()
-            .filter_map(|op| match &op.kind {
-                OpKind::TopK { n, .. } => Some((op.node, *n)),
-                _ => None,
-            })
-            .collect()
+        ..scan(vec![0])
     };
     let meta = catalog(
         (0..4)
             .map(|row_group| chunk(0, row_group, u64::from(row_group) * 8_000, 100))
             .collect(),
     );
-    let lower = |logical: &WcolLogicalPlan| {
-        lower_to_physical(logical, &meta, &nodes(2), &PhysicalPlannerConfig::default()).unwrap()
-    };
-
-    // Plain rows: each node keeps skip + fetch rows; the coordinator still sorts and limits.
-    let rows = lower(&top(scan(vec![0])));
-    assert_eq!(
-        topk_nodes(&rows),
-        vec![(Some(NodeId(0)), 5), (Some(NodeId(1)), 5)]
+    let plan = placed(
+        lower_to_physical(
+            &logical,
+            &meta,
+            &nodes(2),
+            &PhysicalPlannerConfig::default(),
+        )
+        .unwrap(),
     );
-    let sink = &rows.operators[rows.root as usize];
-    assert!(matches!(
-        sink.kind,
-        OpKind::Sink {
-            kind: SinkKind::Rows
+    assert_eq!(
+        plan.shape,
+        Shape::Rows {
+            sort: logical.sort.clone(),
+            limit: logical.limit,
+            project: None,
+            sink: Sink::Rows,
         }
-    ));
-    assert!(matches!(
-        rows.operators[sink.inputs[0] as usize].kind,
-        OpKind::Limit {
-            skip: 2,
-            fetch: Some(3)
-        }
-    ));
-
-    // Aggregate over a scan, ordered by its group column.
-    let count = AggExpr {
-        kind: AggKind::CountStar,
-        column: None,
-        offset: 0,
-    };
-    let scan_grouped = lower(&top(grouped(vec![0], vec![0], vec![count])));
-    assert!(
-        topk_nodes(&scan_grouped).is_empty(),
-        "{}",
-        scan_grouped.canonical_text()
+    );
+    assert_eq!(
+        plan.scans.keys().copied().collect::<Vec<_>>(),
+        vec![NodeId(0), NodeId(1)]
     );
 }
 

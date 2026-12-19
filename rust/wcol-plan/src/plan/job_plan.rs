@@ -15,7 +15,9 @@ use crate::plan::output_plan::{
     concat_finalizer_for_graph_tasks, default_layout_for_parquet_job, parse_layout_from_job,
     OutputFinalizer, OutputLayout, OutputPlan,
 };
-use crate::plan::physical_plan::{CrossSlot, OpKind, PhysicalPlannerConfig, Tables};
+use crate::plan::physical_plan::{
+    CrossSlot, PhysicalPlannerConfig, Shape, Tables, WcolPhysicalPlan,
+};
 use crate::plan::query_dispatch::plan_query_job;
 use crate::plan::sql_parser::KMeansOptions;
 use wcol_exec::tasks::finalise::coordinator::CoordinatorStep;
@@ -121,15 +123,12 @@ pub fn plan_job(
                 batch_rows,
                 &config,
             )?;
-            if matches!(exec, ExecutionPlan::Footer(_)) {
+            let WcolPhysicalPlan::Scans(plan) = &plan else {
                 return Err("CREATE MODEL query must produce rows".into());
-            }
-            if plan.operators.iter().any(|op| {
-                matches!(
-                    op.kind,
-                    OpKind::FinalAggregate { .. } | OpKind::Sort { .. } | OpKind::Limit { .. }
-                )
-            }) {
+            };
+            let unordered_rows =
+                matches!(&plan.shape, Shape::Rows { sort, limit: None, .. } if sort.is_empty());
+            if !unordered_rows {
                 return Err(
                     "CREATE MODEL requires an unordered, unaggregated row query without LIMIT"
                         .into(),
@@ -186,7 +185,7 @@ pub fn plan_job(
                     exec,
                     columns,
                     row_cap: *row_cap,
-                    group_bytes: plan.metrics.estimated_group_bytes,
+                    group_bytes: plan.estimated_group_bytes,
                 });
             }
             let (mut exec, plan, columns) =
@@ -199,7 +198,7 @@ pub fn plan_job(
                 exec,
                 columns,
                 row_cap: *row_cap,
-                group_bytes: plan.metrics.estimated_group_bytes,
+                group_bytes: plan.estimated_group_bytes(),
             })
         }
         JobRequest::Parquet {
@@ -229,7 +228,7 @@ pub fn plan_job(
                         columns,
                         bucket: bucket.clone(),
                         prefix: prefix.clone(),
-                        group_bytes: plan.metrics.estimated_group_bytes,
+                        group_bytes: plan.estimated_group_bytes,
                     });
                 }
             }
@@ -255,19 +254,12 @@ pub fn plan_job(
                 planned = plan_query_job(&sql, &objects, config.max_nodes, batch_rows, &config)?;
             }
             let (exec, plan, columns) = planned;
-            if matches!(exec, ExecutionPlan::Footer(_)) {
+            let WcolPhysicalPlan::Scans(plan) = &plan else {
                 return Err("a footer-only answer has no Parquet export".into());
-            }
-            if !plan
-                .operators
-                .iter()
-                .any(|op| matches!(op.kind, OpKind::Sink { .. } | OpKind::FinalAggregate { .. }))
-            {
-                return Err("export plan has no sink".into());
-            }
+            };
             let layout = if partition_by.is_empty() {
                 parse_layout_from_job(job_body).unwrap_or_else(|| {
-                    default_layout_for_parquet_job(&plan, estimated, *target_file_bytes)
+                    default_layout_for_parquet_job(&plan.shape, estimated, *target_file_bytes)
                 })
             } else {
                 OutputLayout::Hive
@@ -280,7 +272,7 @@ pub fn plan_job(
                 columns,
                 bucket: bucket.clone(),
                 prefix: prefix.clone(),
-                group_bytes: plan.metrics.estimated_group_bytes,
+                group_bytes: plan.estimated_group_bytes,
             })
         }
     }
@@ -491,7 +483,8 @@ fn push_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
 /// - `5` late parquet: as `1`, its graph the pick.
 ///
 /// Kinds `0`, `1`, `4` and `5` end with `u64` estimated group-state bytes (see
-/// [`PlannerMetrics::estimated_group_bytes`]), which the host uses to pick where reducers run.
+/// [`crate::plan::WcolPhysicalPlan::estimated_group_bytes`]), which the host uses to pick where
+/// reducers run.
 pub fn encode_job_plan(plan: &JobPlan) -> Vec<u8> {
     let mut out = Vec::new();
     match plan {

@@ -2,33 +2,19 @@
 
 use super::*;
 
-pub(super) struct DraftRead {
-    pub(super) column: u32,
-    pub(super) offset: u64,
-    pub(super) length: u64,
-    pub(super) dictionary: bool,
-    pub(super) codec: i32,
-    pub(super) uncompressed: u64,
-    pub(super) encodings: Option<u64>,
-    pub(super) dictionary_bytes: Option<u64>,
-}
-
+/// A row group the plan reads, and the node it is placed on.
 pub(super) struct Unit {
-    pub(super) scan: u32,
-    pub(super) slot: usize,
     pub(super) node: NodeId,
     pub(super) object_id: String,
     pub(super) row_group: u32,
     pub(super) rows: u64,
-    pub(super) columns: Vec<u32>,
-    pub(super) drafts: Vec<DraftRead>,
-    pub(super) read_ids: Vec<u32>,
+    /// A read of each column chunk it decodes, as its scan reads them.
+    pub(super) chunks: Vec<IngestGroupChunk>,
     pub(super) origin: u64,
     pub(super) weight: u64,
 }
 
 pub(super) fn resolve(
-    scan: u32,
     plan: &WcolLogicalPlan,
     metadata: &ParquetMetadataCatalog,
 ) -> Result<Vec<Unit>, PlanError> {
@@ -65,7 +51,7 @@ pub(super) fn resolve(
     let units = kept
         .into_iter()
         .map(|(object, row_group, chunks)| {
-            row_group_unit(scan, plan, metadata, object, *row_group, chunks)
+            row_group_unit(plan, metadata, object, *row_group, chunks)
         })
         .collect::<Result<Vec<_>, _>>()?;
     if units.is_empty() && !plan.columns.is_empty() {
@@ -88,7 +74,6 @@ pub(super) fn no_row_can_pass(predicates: &[Predicate], chunks: &[&ChunkMeta]) -
 }
 
 pub(super) fn row_group_unit(
-    scan: u32,
     plan: &WcolLogicalPlan,
     metadata: &ParquetMetadataCatalog,
     object: &ParquetObject,
@@ -103,7 +88,7 @@ pub(super) fn row_group_unit(
         });
     }
     let mut origin = chunks.iter().map(|chunk| chunk.offset).min().unwrap_or(0);
-    let mut drafts = Vec::new();
+    let mut reads = Vec::new();
     // The row id is decoded from the row's position: it has no chunk to read.
     let read = plan
         .columns
@@ -130,40 +115,39 @@ pub(super) fn row_group_unit(
         if chunk.length == 0 {
             return Err(PlanError::EmptyRange);
         }
-        drafts.push(DraftRead {
+        reads.push(IngestGroupChunk {
             column,
             offset: chunk.offset,
-            length: chunk.length,
-            dictionary: chunk.dictionary_in_span,
             codec: chunk.codec,
+            length: u32::try_from(chunk.length).map_err(|_| PlanError::Overflow)?,
+            dict_encoded: chunk.dictionary_in_span,
             uncompressed: chunk.uncompressed,
             encodings: chunk.encodings,
             dictionary_bytes: chunk.dictionary_bytes,
+            int_range: None,
         });
     }
-    drafts.sort_by(|left, right| {
+    reads.sort_by(|left, right| {
         left.column
             .cmp(&right.column)
             .then(left.offset.cmp(&right.offset))
-            .then(u8::from(left.dictionary).cmp(&u8::from(right.dictionary)))
+            .then(u8::from(left.dict_encoded).cmp(&u8::from(right.dict_encoded)))
     });
-    if let Some(first) = drafts.iter().map(|draft| draft.offset).min() {
+    if let Some(first) = reads.iter().map(|read| read.offset).min() {
         origin = first;
     }
     let mut bytes = 0u64;
-    for draft in &drafts {
-        bytes = bytes.checked_add(draft.length).ok_or(PlanError::Overflow)?;
+    for read in &reads {
+        bytes = bytes
+            .checked_add(u64::from(read.length))
+            .ok_or(PlanError::Overflow)?;
     }
     Ok(Unit {
-        scan,
-        slot: 0,
         node: NodeId(0),
         object_id: object.object_id.clone(),
         row_group,
         rows,
-        columns: plan.columns.clone(),
-        drafts,
-        read_ids: Vec::new(),
+        chunks: reads,
         origin,
         weight: bytes.max(1),
     })
@@ -195,12 +179,15 @@ pub(super) fn range_end(offset: u64, length: u64) -> Result<u64, PlanError> {
 /// with many tiny chunks from piling onto one node.
 pub const REQUEST_COST_BYTES: u64 = 1024 * 1024;
 
-/// Fetches one unit will need: its reads merged the way [`coalesce`] merges them
+/// Fetches one unit will need: its reads merged the way `coalesce` merges them
 /// (gap at most `max_gap_bytes`, size at most `max_request_bytes`), then split at that cap.
-pub(super) fn estimated_requests(drafts: &[DraftRead], config: &PhysicalPlannerConfig) -> u64 {
-    let mut spans: Vec<(u64, u64)> = drafts
+pub(super) fn estimated_requests(
+    chunks: &[IngestGroupChunk],
+    config: &PhysicalPlannerConfig,
+) -> u64 {
+    let mut spans: Vec<(u64, u64)> = chunks
         .iter()
-        .map(|draft| (draft.offset, draft.length))
+        .map(|chunk| (chunk.offset, u64::from(chunk.length)))
         .collect();
     spans.sort_unstable();
     let cap = config.max_request_bytes.max(1);
@@ -229,12 +216,12 @@ pub(super) fn estimated_requests(drafts: &[DraftRead], config: &PhysicalPlannerC
 }
 
 /// Scan cost of one unit: its bytes plus its requests at [`REQUEST_COST_BYTES`] each.
-pub(super) fn unit_cost(drafts: &[DraftRead], config: &PhysicalPlannerConfig) -> u64 {
-    let bytes = drafts
-        .iter()
-        .fold(0u64, |sum, draft| sum.saturating_add(draft.length));
+pub(super) fn unit_cost(chunks: &[IngestGroupChunk], config: &PhysicalPlannerConfig) -> u64 {
+    let bytes = chunks.iter().fold(0u64, |sum, chunk| {
+        sum.saturating_add(u64::from(chunk.length))
+    });
     bytes
-        .saturating_add(estimated_requests(drafts, config).saturating_mul(REQUEST_COST_BYTES))
+        .saturating_add(estimated_requests(chunks, config).saturating_mul(REQUEST_COST_BYTES))
         .max(1)
 }
 
@@ -271,7 +258,6 @@ pub(super) fn place(units: &mut [Unit], nodes: &[NodeId]) {
     for (run, share) in runs.into_iter().zip(shares) {
         let weights: Vec<u64> = units[run.clone()].iter().map(|unit| unit.weight).collect();
         for (unit, slot) in units[run].iter_mut().zip(assign(&weights, share)) {
-            unit.slot = base + slot;
             unit.node = nodes[base + slot];
         }
         base += share;
@@ -362,48 +348,4 @@ pub(super) fn greedy_slots(weights: &[u64], cap: u64, node_count: usize) -> Vec<
         used = used.saturating_add(weight);
     }
     out
-}
-
-pub(super) fn number_reads(
-    units: &mut [Unit],
-    nodes: &[NodeId],
-) -> Result<Vec<LogicalRead>, PlanError> {
-    let mut order: Vec<usize> = (0..units.len()).collect();
-    order.sort_by(|&left, &right| {
-        units[left]
-            .scan
-            .cmp(&units[right].scan)
-            .then(units[left].slot.cmp(&units[right].slot))
-            .then(units[left].object_id.cmp(&units[right].object_id))
-            .then(units[left].row_group.cmp(&units[right].row_group))
-    });
-    let mut reads = Vec::new();
-    for index in order {
-        let unit = &mut units[index];
-        if nodes.iter().all(|node| *node != unit.node) && !unit.drafts.is_empty() {
-            return Err(PlanError::Inconsistent);
-        }
-        let mut ids = Vec::with_capacity(unit.drafts.len());
-        for draft in &unit.drafts {
-            let id = reads.len() as u32;
-            ids.push(id);
-            reads.push(LogicalRead {
-                id,
-                scan: unit.scan,
-                node: unit.node,
-                object_id: unit.object_id.clone(),
-                row_group: unit.row_group,
-                column: draft.column,
-                offset: draft.offset,
-                length: draft.length,
-                dictionary: draft.dictionary,
-                codec: draft.codec,
-                uncompressed: draft.uncompressed,
-                encodings: draft.encodings,
-                dictionary_bytes: draft.dictionary_bytes,
-            });
-        }
-        unit.read_ids = ids;
-    }
-    Ok(reads)
 }

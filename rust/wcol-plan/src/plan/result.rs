@@ -6,36 +6,33 @@
 //! them under these names ([`wcol_exec::tasks::finalise::json`]). Nothing here orders, windows
 //! or merges anything.
 
-use crate::plan::physical_plan::{OpKind, WcolPhysicalPlan};
+use crate::plan::logical::Limit;
+use crate::plan::physical_plan::{Merge, Shape, Sink, WcolPhysicalPlan};
 use crate::plan::sql_parser::{OutputItem, OutputSource};
+use wcol_data::catalog::CatalogColumn;
 use wcol_data::{OwnedWcolBatch, RowBatchWcsEgress, RowBatchWcsIngress, WcolColumn};
-use wcol_exec::program::types::{AggExpr, AggKind, GroupValue};
+use wcol_exec::program::types::{AggKind, GroupValue};
 use wcol_exec::program::types::{SortKey, SortTarget};
 use wcol_exec::tasks::finalise::coordinator::{CoordinatorStep, ExportColumn};
 use wcol_exec::tasks::finalise::json::ResultColumn;
 
-/// The aggregate under a plan's coordinator operators: group keys and aggregates.
-fn plan_aggregate(plan: &WcolPhysicalPlan) -> Option<(&[u32], &[AggExpr])> {
-    plan.operators.iter().find_map(|op| match &op.kind {
-        OpKind::FinalAggregate {
-            group_by,
-            aggregates,
-            ..
-        } => Some((group_by.as_slice(), aggregates.as_slice())),
-        OpKind::MetadataAggregate { aggregates, .. } => Some((&[][..], aggregates.as_slice())),
-        _ => None,
-    })
-}
-
-/// Result columns for `plan` under the frontend's `SELECT` list `output`.
+/// Result columns for `plan` under the frontend's `SELECT` list `output`. An aggregate's row
+/// holds its keys, then its aggregates; a footer answer's, its aggregates.
 pub fn result_columns(
     plan: &WcolPhysicalPlan,
     output: &[OutputItem],
 ) -> Result<Vec<ResultColumn>, String> {
-    let Some((group_by, _)) = plan_aggregate(plan) else {
-        return row_result_columns(output);
+    let keys = match plan {
+        WcolPhysicalPlan::Footer { .. } => 0,
+        WcolPhysicalPlan::Scans(plan) => match &plan.shape {
+            Shape::Gather(merge) | Shape::Hash { merge, .. } => {
+                merge.aggregate.group_by.len() as u32
+            }
+            Shape::Parts { .. } | Shape::Rows { .. } | Shape::RangeSort { .. } => {
+                return row_result_columns(output)
+            }
+        },
     };
-    let keys = group_by.len() as u32;
     output
         .iter()
         .map(|item| {
@@ -70,41 +67,59 @@ fn misfit(item: &OutputItem) -> String {
     format!("result column {} does not fit the plan", item.name)
 }
 
-/// The finalizer's steps for an aggregate plan: the plan's coordinator sort and limit, with
-/// sort targets moved onto the finalized row columns. `None` for a plan with no aggregate.
-pub fn finalize_steps(plan: &WcolPhysicalPlan) -> Option<Result<Vec<CoordinatorStep>, String>> {
-    let (group_by, _) = plan_aggregate(plan)?;
+/// A sort, when `sort` orders anything, then a limit, when there is one.
+fn order_steps(sort: Vec<SortKey>, limit: Option<Limit>) -> Vec<CoordinatorStep> {
+    let sort = (!sort.is_empty()).then_some(CoordinatorStep::Sort(sort));
+    let limit = limit.map(|Limit { skip, fetch }| CoordinatorStep::Limit { skip, fetch });
+    sort.into_iter().chain(limit).collect()
+}
+
+/// A row root's steps: `sort`, `limit` and `project` over the rows it gathers, then for a
+/// Parquet `sink` the file of the projected columns, or of every scanned column of `columns`
+/// without a projection, as `catalog` types them.
+pub fn row_steps(
+    sort: &[SortKey],
+    limit: Option<Limit>,
+    project: Option<&[u32]>,
+    sink: Sink,
+    columns: &[u32],
+    catalog: &[CatalogColumn],
+) -> Result<Vec<CoordinatorStep>, String> {
+    let mut steps = order_steps(sort.to_vec(), limit);
+    steps.extend(project.map(|project| CoordinatorStep::Project(project.to_vec())));
+    if let Sink::Parquet { row_group_rows } = sink {
+        steps.push(CoordinatorStep::Parquet {
+            target_row_group_rows: row_group_rows,
+            columns: export_columns_of(project.unwrap_or(columns), catalog)?,
+        });
+    }
+    Ok(steps)
+}
+
+/// The finalizer's steps for an aggregate: its sort, with sort targets moved onto the finalized
+/// row columns, and its limit.
+pub fn finalize_steps(merge: &Merge) -> Result<Vec<CoordinatorStep>, String> {
+    let group_by = &merge.aggregate.group_by;
     let keys = group_by.len() as u32;
-    let steps = crate::plan::coordinator_fragment::coordinator_steps(plan)
-        .into_iter()
-        .filter_map(|step| match step {
-            CoordinatorStep::Sort(sort) => Some(
-                sort.into_iter()
-                    .map(|key| {
-                        let column = match key.target {
-                            SortTarget::Aggregate(index) => keys + index,
-                            SortTarget::Column(column) => {
-                                group_by.iter().position(|&c| c == column).ok_or_else(|| {
-                                    format!("sort column {column} is not a group key")
-                                })? as u32
-                            }
-                        };
-                        Ok(SortKey {
-                            target: SortTarget::Column(column),
-                            ..key
-                        })
-                    })
-                    .collect::<Result<Vec<_>, String>>()
-                    .map(CoordinatorStep::Sort),
-            ),
-            step @ CoordinatorStep::Limit { .. } => Some(Ok(step)),
-            CoordinatorStep::Project(_)
-            | CoordinatorStep::Parquet { .. }
-            | CoordinatorStep::RowsById { .. }
-            | CoordinatorStep::Json { .. } => None,
+    let sort = merge
+        .sort
+        .iter()
+        .map(|key| {
+            let column = match key.target {
+                SortTarget::Aggregate(index) => keys + index,
+                SortTarget::Column(column) => group_by
+                    .iter()
+                    .position(|&c| c == column)
+                    .ok_or_else(|| format!("sort column {column} is not a group key"))?
+                    as u32,
+            };
+            Ok(SortKey {
+                target: SortTarget::Column(column),
+                ..key.clone()
+            })
         })
-        .collect();
-    Some(steps)
+        .collect::<Result<Vec<_>, String>>()?;
+    Ok(order_steps(sort, merge.limit))
 }
 
 /// An aggregate export's finalizer steps: [`finalize_steps`], then the result columns in
@@ -113,13 +128,13 @@ pub fn finalize_steps(plan: &WcolPhysicalPlan) -> Option<Result<Vec<CoordinatorS
 /// `SUM` / `MIN` / `MAX` are INT64; `AVG` and float aggregates are DOUBLE. A computed value is
 /// typed as its base.
 pub fn export_steps(
-    plan: &WcolPhysicalPlan,
+    merge: &Merge,
     columns: &[ResultColumn],
-    catalog: &[wcol_data::catalog::CatalogColumn],
+    catalog: &[CatalogColumn],
     target_row_group_rows: u32,
 ) -> Result<Vec<CoordinatorStep>, String> {
-    let (group_by, aggregates) = plan_aggregate(plan).ok_or("export plan has no aggregate")?;
-    let mut steps = finalize_steps(plan).ok_or("export plan has no aggregate")??;
+    let (group_by, aggregates) = (&merge.aggregate.group_by, &merge.aggregate.aggregates);
+    let mut steps = finalize_steps(merge)?;
     let leaf = |column: u32| {
         catalog
             .get(column as usize)
@@ -143,7 +158,7 @@ pub fn export_steps(
             let missing = || format!("result column {} is not in the plan", result.name);
             let base = match at.checked_sub(aggregates.len()) {
                 None => Some(at),
-                Some(at) => match plan.final_computed().get(at).ok_or_else(missing)? {
+                Some(at) => match merge.aggregate.computed.get(at).ok_or_else(missing)? {
                     GroupValue::AddMultiple(sum) => Some(sum.base as usize),
                     // A key the group key left out: an integer, as the scan computed it.
                     GroupValue::KeyPlus { .. } | GroupValue::Constant(_) => None,
@@ -193,6 +208,26 @@ pub fn export_steps(
         columns: export,
     });
     Ok(steps)
+}
+
+/// The Parquet columns of catalog columns `ids`, in order, under their catalog names.
+pub(crate) fn export_columns_of(
+    ids: &[u32],
+    catalog: &[CatalogColumn],
+) -> Result<Vec<ExportColumn>, String> {
+    ids.iter()
+        .map(|id| {
+            let column = catalog
+                .get(*id as usize)
+                .ok_or_else(|| format!("export column {id} is not in the catalog"))?;
+            Ok(ExportColumn {
+                name: column.name.clone(),
+                optional: column.max_def > 0,
+                physical: column.physical,
+                type_length: column.type_length,
+            })
+        })
+        .collect()
 }
 
 /// `batch` as the WCS1 row frames a root task sends, ended.

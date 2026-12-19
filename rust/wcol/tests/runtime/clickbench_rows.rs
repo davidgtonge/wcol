@@ -17,12 +17,13 @@ use wcol::run_native::Order;
 use wcol_data::wcs::{WCS_HEADER_BYTES, WCS_MAGIC, WCS_MAX_PAYLOAD};
 use wcol_data::{utf8_span, DictEntries, DictionaryValues, Entry, OwnedWcolBatch, WcolColumn};
 use wcol_data::{RowBatchWcsEgress, RowBatchWcsIngress};
-use wcol_exec::program::types::SortTarget;
+use wcol_exec::program::types::{SortKey, SortTarget};
 use wcol_exec::tasks::finalise::{encode_finalise_program, FinaliseInput, FinaliseProgram};
+use wcol_exec::tasks::scan::program::ScanOutput;
 use wcol_parquet::{open_plan, ParquetEncode, ParquetEncodeConfig, ParquetSinkColumn};
 use wcol_plan::plan::{
-    plan_query_graph, CrossSlot, ExecutionPlan, OpKind, PhysicalPlannerConfig, SinkKind,
-    WcolPhysicalPlan,
+    plan_query_graph, CrossSlot, ExecutionPlan, PhysicalPlannerConfig, ScanPlan, Shape, Sink,
+    TaskProgram, WcolPhysicalPlan,
 };
 
 const BATCH_ROWS: u32 = 8_192;
@@ -168,16 +169,20 @@ fn execute(path: &Path, sql: &str, nodes: u32, order: Order) -> Ran {
     )
     .unwrap();
     assert!(
-        plan.operators.iter().any(|op| matches!(
-            op.kind,
-            OpKind::Sink {
-                kind: SinkKind::Rows
-            }
-        )),
+        matches!(
+            &plan,
+            WcolPhysicalPlan::Scans(ScanPlan {
+                shape: Shape::Rows {
+                    sink: Sink::Rows,
+                    ..
+                },
+                ..
+            })
+        ),
         "{sql} did not plan as a row query"
     );
     if sql.contains("ORDER BY EventTime LIMIT 10") && sql.contains("SearchPhrase FROM") {
-        assert_sort_key_survives_until_project(&plan, "EventTime");
+        assert_sort_key_survives_until_project(&plan, &exec, "EventTime");
     }
     let ExecutionPlan::Graph { tasks, .. } = &exec else {
         panic!("{sql}: a graph");
@@ -190,49 +195,55 @@ fn execute(path: &Path, sql: &str, nodes: u32, order: Order) -> Ran {
     }
 }
 
-fn assert_sort_key_survives_until_project(plan: &WcolPhysicalPlan, key: &str) {
+fn assert_sort_key_survives_until_project(
+    plan: &WcolPhysicalPlan,
+    exec: &ExecutionPlan,
+    key: &str,
+) {
     let (_file_ignored, footer) = open_plan(&hits_path()).unwrap();
     let key_id = footer
         .leaves
         .iter()
         .position(|leaf| leaf.name == key)
         .unwrap() as u32;
-    assert!(
-        plan.operators.iter().any(|op| {
-            op.node.is_some()
-                && matches!(&op.kind, OpKind::TopK { keys, .. } if keys.iter().any(|k| k.target == SortTarget::Column(key_id)))
-        }),
-        "node top-k dropped {key}"
-    );
-    assert!(
-        !plan
-            .operators
-            .iter()
-            .any(|op| op.node.is_some() && matches!(op.kind, OpKind::Project { .. })),
-        "node projected before the exchange"
-    );
-    let project = plan
-        .operators
-        .iter()
-        .find(|op| op.node.is_none() && matches!(op.kind, OpKind::Project { .. }))
-        .unwrap();
-    let OpKind::Project { columns } = &project.kind else {
-        unreachable!()
+    let by_key = |keys: &[SortKey]| keys.iter().any(|k| k.target == SortTarget::Column(key_id));
+    let WcolPhysicalPlan::Scans(ScanPlan {
+        shape:
+            Shape::Rows {
+                sort,
+                limit: Some(_),
+                project: Some(project),
+                ..
+            },
+        ..
+    }) = plan
+    else {
+        panic!("not a projected row top-k: {plan:?}");
     };
+    assert!(by_key(sort), "root sort lost {key}");
     assert!(
-        !columns.contains(&key_id),
+        !project.contains(&key_id),
         "{key} leaked into the final projection"
     );
-    let limit = &plan.operators[project.inputs[0] as usize];
-    assert!(
-        matches!(limit.kind, OpKind::Limit { .. }),
-        "project must follow limit"
-    );
-    let sort = &plan.operators[limit.inputs[0] as usize];
-    assert!(
-        matches!(&sort.kind, OpKind::Sort { keys } if keys.iter().any(|k| k.target == SortTarget::Column(key_id))),
-        "coordinator sort lost {key}"
-    );
+    let ExecutionPlan::Graph { tasks, .. } = exec else {
+        panic!("a graph");
+    };
+    for task in tasks {
+        let TaskProgram::Scan(scan) = &task.program else {
+            continue;
+        };
+        let ScanOutput::Rows(rows) = &scan.output else {
+            panic!("a row scan combines");
+        };
+        assert!(
+            rows.top_k.as_ref().is_some_and(|top| by_key(&top.keys)),
+            "scan top-k dropped {key}"
+        );
+        assert!(
+            rows.columns.contains(&key_id),
+            "scan projected {key} away before the root sorts"
+        );
+    }
 }
 
 fn parse_csv(text: &str) -> Vec<Vec<String>> {

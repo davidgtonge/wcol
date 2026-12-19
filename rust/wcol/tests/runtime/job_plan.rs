@@ -988,6 +988,21 @@ fn min_and_max_come_from_the_footer_and_match_a_scan() {
             "{footer}"
         );
     }
+    // An ungrouped aggregate is one row, which a limit keeps or drops: the footer's still.
+    let none = r#"{"columns":["count_star()"],"rows":[]}"#;
+    for (sql, answer) in [
+        ("SELECT COUNT(*) FROM t LIMIT 0", none),
+        ("SELECT COUNT(*) FROM t LIMIT 5 OFFSET 1", none),
+        (
+            "SELECT MIN(d), COUNT(*) FROM t LIMIT 1",
+            r#"{"columns":["min(d)","count_star()"],"rows":[[0,10000]]}"#,
+        ),
+    ] {
+        assert!(footer_only(sql), "{sql}");
+        for nodes in [1, 4] {
+            assert_eq!(query(&file, sql, nodes), answer, "{sql} on {nodes} nodes");
+        }
+    }
     // Anything the footer cannot answer still reads rows.
     assert!(!footer_only("SELECT SUM(d) FROM t"));
     assert!(!footer_only("SELECT MIN(d) FROM t WHERE p > 3"));

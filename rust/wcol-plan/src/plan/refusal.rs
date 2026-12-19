@@ -45,9 +45,9 @@ impl From<sql_parser::PlanError> for WcolError {
     fn from(error: sql_parser::PlanError) -> Self {
         let class = match error {
             sql_parser::PlanError::Unsupported(_) => ErrorClass::Refused,
-            sql_parser::PlanError::UnknownColumn | sql_parser::PlanError::TextForNumber => {
-                ErrorClass::BadInput
-            }
+            sql_parser::PlanError::UnknownColumn
+            | sql_parser::PlanError::TextForNumber
+            | sql_parser::PlanError::NumberForText => ErrorClass::BadInput,
         };
         WcolError::new(class, error.to_string())
     }

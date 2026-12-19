@@ -83,6 +83,7 @@ impl<'a> Parser<'a> {
 
     pub(super) fn parse_select(&mut self) -> PResult<Query<'a>> {
         self.expect(TokKind::KwSelect)?;
+        let distinct = self.eat(TokKind::KwDistinct)?;
         let select = self.parse_select_list()?;
 
         self.expect(TokKind::KwFrom)?;
@@ -138,6 +139,7 @@ impl<'a> Parser<'a> {
         }
 
         Ok(Query {
+            distinct,
             select,
             from,
             alias,

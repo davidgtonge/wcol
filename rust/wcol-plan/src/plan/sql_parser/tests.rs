@@ -638,3 +638,18 @@ fn is_null_and_is_not_null() {
         assert!(parse_sql_v0(sql).is_err(), "accepted {sql}");
     }
 }
+
+#[test]
+fn select_distinct() {
+    let q = parse_sql_v0("SELECT DISTINCT a, b FROM t").unwrap();
+    assert!(q.distinct);
+    assert_eq!(q.select.len(), 2);
+    assert!(!parse_sql_v0("SELECT a FROM t").unwrap().distinct);
+    // DISTINCT inside COUNT is the aggregate's.
+    assert!(
+        !parse_sql_v0("SELECT COUNT(DISTINCT a) FROM t")
+            .unwrap()
+            .distinct
+    );
+    assert!(parse_sql_v0("SELECT DISTINCT FROM t").is_err());
+}

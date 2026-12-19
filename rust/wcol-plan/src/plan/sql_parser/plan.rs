@@ -1101,6 +1101,15 @@ mod tests {
         );
     }
 
+    /// SELECT DISTINCT plans as grouping by its list, with no aggregate.
+    #[test]
+    fn distinct_plans_as_a_grouping() {
+        assert_eq!(
+            plan("SELECT DISTINCT URL, CounterID FROM hits WHERE Income > 0 ORDER BY 2 LIMIT 3"),
+            plan("SELECT URL, CounterID FROM hits WHERE Income > 0 GROUP BY URL, CounterID ORDER BY 2 LIMIT 3"),
+        );
+    }
+
     /// NOT is planned as the predicate it negates; OR is refused, as no filter runs one.
     #[test]
     fn not_is_its_opposite_and_or_is_refused() {

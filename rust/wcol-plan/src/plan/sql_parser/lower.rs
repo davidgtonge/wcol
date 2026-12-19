@@ -9,7 +9,8 @@ use wcol_predicate::CmpOp;
 /// - a column named with its table is the column alone;
 /// - `COUNT` of a constant that is not NULL is `COUNT(*)`;
 /// - `x BETWEEN a AND b` is `x >= a AND x <= b`, and `NOT BETWEEN` its negation;
-/// - `NOT p` is pushed into `p` ([`negate`]).
+/// - `NOT p` is pushed into `p` ([`negate`]);
+/// - `SELECT DISTINCT` groups by each item of the SELECT list ([`distinct_keys`]).
 pub(super) fn lower<'a>(query: &Query<'a>) -> Result<Query<'a>, PlanError> {
     let table = query.alias.unwrap_or(query.from);
     let expr = |expr: &Expr<'a>| lower_expr(expr, table);
@@ -26,17 +27,40 @@ pub(super) fn lower<'a>(query: &Query<'a>) -> Result<Query<'a>, PlanError> {
             desc: item.desc,
         })
     });
+    let group_by = match query.distinct {
+        true => distinct_keys(query)?,
+        false => exprs(&query.group_by)?,
+    };
     Ok(Query {
+        distinct: false,
         select: select.collect::<Result<_, PlanError>>()?,
         from: query.from,
         alias: query.alias,
         where_: query.where_.as_ref().map(expr).transpose()?,
-        group_by: exprs(&query.group_by)?,
+        group_by,
         having: query.having.as_ref().map(expr).transpose()?,
         order_by: order_by.collect::<Result<_, PlanError>>()?,
         offset: query.offset,
         limit: query.limit,
     })
+}
+
+/// The GROUP BY of a `SELECT DISTINCT`: each SELECT item, by its ordinal, so that a group is
+/// a distinct row, with ORDER BY and LIMIT as written. DISTINCT of aggregates, of `*`, or with
+/// GROUP BY or HAVING of its own is not a grouping by the list, and is refused.
+fn distinct_keys<'a>(query: &Query<'a>) -> Result<Vec<Expr<'a>>, PlanError> {
+    let refused = |what| Err(PlanError::Unsupported(what));
+    if !query.group_by.is_empty() || query.having.is_some() {
+        return refused("SELECT DISTINCT with GROUP BY or HAVING");
+    }
+    for item in &query.select {
+        match item.expr {
+            Expr::Agg { .. } => return refused("SELECT DISTINCT of an aggregate"),
+            Expr::Star => return refused("SELECT DISTINCT *"),
+            _ => {}
+        }
+    }
+    Ok((1..=query.select.len() as i64).map(Expr::Int).collect())
 }
 
 /// `expr` rewritten, in a query whose table is named `table`.
@@ -268,6 +292,30 @@ mod tests {
             let query = |predicate| format!("SELECT COUNT(*) FROM t WHERE {predicate}");
             let (sql, bounds) = (query(sql), query(bounds));
             assert_eq!(lowered(&sql), lowered(&bounds), "{sql}");
+        }
+    }
+
+    /// SELECT DISTINCT groups by its list, by ordinal, keeping ORDER BY and LIMIT; one that is
+    /// no grouping by its list is refused.
+    #[test]
+    fn distinct_groups_by_the_select_list() {
+        assert_eq!(
+            lowered("SELECT DISTINCT a, b + 1 AS c FROM t WHERE d = 1 ORDER BY c DESC LIMIT 5"),
+            lowered(
+                "SELECT a, b + 1 AS c FROM t WHERE d = 1 GROUP BY 1, 2 ORDER BY c DESC LIMIT 5"
+            ),
+        );
+        for sql in [
+            "SELECT DISTINCT COUNT(*) FROM t",
+            "SELECT DISTINCT a, SUM(b) FROM t",
+            "SELECT DISTINCT * FROM t",
+            "SELECT DISTINCT a FROM t GROUP BY a",
+            "SELECT DISTINCT a FROM t HAVING COUNT(*) > 1",
+        ] {
+            assert!(
+                matches!(lowered(sql), Err(PlanError::Unsupported(_))),
+                "{sql}"
+            );
         }
     }
 

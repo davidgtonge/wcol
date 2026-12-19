@@ -4,6 +4,8 @@ use std::borrow::Cow;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Query<'a> {
+    /// `SELECT DISTINCT`, which planning lowers to grouping by the SELECT list.
+    pub distinct: bool,
     pub select: Vec<SelectItem<'a>>,
     pub from: Ident<'a>,
     /// The name `FROM t AS a` gives the table: columns are named `a.c`, and no longer `t.c`.

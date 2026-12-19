@@ -65,7 +65,6 @@ pub struct CacheStats {
     /// Keys (runs) looked up, and those that found their group.
     pub keys: u64,
     pub hits: u64,
-    pub hit_rows: u64,
     /// Keys given a slot, and the groups those slots held.
     pub admitted: u64,
     pub evicted: u64,
@@ -77,8 +76,7 @@ pub struct CacheStats {
     pub cold_rows: u64,
     pub runs: u64,
     pub run_rows: u64,
-    /// Slots whose hash was compared, and keys compared because their hashes matched.
-    pub probes: u64,
+    /// Keys compared because their hashes matched.
     pub compares: u64,
     /// Groups sent when the scan ended.
     pub flushed: u64,
@@ -295,9 +293,7 @@ impl Cache {
                 }
             }
             if let Some(s) = hit {
-                self.stats.probes += (s - base + 1) as u64;
                 self.stats.hits += 1;
-                self.stats.hit_rows += batch.rows_of(k).len() as u64;
                 if self.policy == Policy::Clock {
                     self.counters[s] = (self.counters[s] + 1).min(3);
                 }
@@ -305,7 +301,6 @@ impl Cache {
                 *id = s as u32;
                 continue;
             }
-            self.stats.probes += ways as u64;
             *id = match self.take(hash, base, key.len()) {
                 Err(cold) => {
                     *cold += 1;

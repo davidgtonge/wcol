@@ -23,7 +23,7 @@ use std::fs::File;
 use std::io::{BufReader, BufWriter};
 
 use wcol_aggregate::combine::{CombineMode, Combiner};
-use wcol_aggregate::lab::cache::{Admit, Cache, CacheConfig, Policy};
+use wcol_aggregate::lab::cache::{Admit, Cache, CacheConfig, CacheStats, Policy};
 use wcol_aggregate::lab::pipe::{self, CacheSetup, Reduce, Scan};
 use wcol_aggregate::lab::work::{self, Dist, KeyKind, Order, Synth, Work};
 
@@ -188,14 +188,19 @@ fn run(
     };
     let c = &t.cache;
     let f = &t.front;
+    // Rows that updated a slot: neither forwarded raw nor folded as a cold run.
+    let cached = |s: &CacheStats| match s.keys {
+        0 => 0,
+        _ => t.rows - s.cold_rows - s.run_rows,
+    };
     let r = &t.reduce;
     let sp = &r.spill;
     let budget = opts.get("budget").map_or("4194304", String::as_str);
     println!(
         "{{\"stage\":\"{stage}\",\"scan\":\"{name}\",\"reduce\":\"{}\",\"rows\":{},\"keys\":{keys},\
 \"budget\":{budget},\"scan_bytes\":{},\"slots\":{slots},\"front_bytes\":{},\
-\"c_keys\":{},\"c_hits\":{},\"c_hit_rows\":{},\"c_admitted\":{},\"c_evicted\":{},\"c_cold\":{},\"c_pinned\":{},\"c_long\":{},\"c_cold_rows\":{},\"c_runs\":{},\"c_run_rows\":{},\"c_probes\":{},\"c_compares\":{},\"c_flushed\":{},\
-\"f_keys\":{},\"f_hits\":{},\"f_hit_rows\":{},\"f_admitted\":{},\"f_evicted\":{},\"f_cold\":{},\"f_cold_rows\":{},\"f_runs\":{},\"f_flushed\":{},\
+\"c_keys\":{},\"c_hits\":{},\"c_cached_rows\":{},\"c_admitted\":{},\"c_evicted\":{},\"c_cold\":{},\"c_pinned\":{},\"c_long\":{},\"c_cold_rows\":{},\"c_runs\":{},\"c_run_rows\":{},\"c_compares\":{},\"c_flushed\":{},\
+\"f_keys\":{},\"f_hits\":{},\"f_cached_rows\":{},\"f_admitted\":{},\"f_evicted\":{},\"f_cold\":{},\"f_cold_rows\":{},\"f_runs\":{},\"f_flushed\":{},\
 \"comb_inserted\":{},\"comb_updated\":{},\"comb_appended\":{},\"comb_flushes\":{},\
 \"states_frames\":{},\"states_rows\":{},\"states_bytes\":{},\"raw_frames\":{},\"raw_rows\":{},\"raw_bytes\":{},\
 \"front_frames\":{},\"front_rows\":{},\"front_bytes_sent\":{},\"r_taken_rows\":{},\"r_taken_bytes\":{},\"r_new\":{},\"r_old\":{},\"r_appended\":{},\
@@ -205,8 +210,8 @@ fn run(
         t.rows,
         t.scan_bytes,
         t.front_bytes,
-        c.keys, c.hits, c.hit_rows, c.admitted, c.evicted, c.cold, c.pinned, c.long, c.cold_rows, c.runs, c.run_rows, c.probes, c.compares, c.flushed,
-        f.keys, f.hits, f.hit_rows, f.admitted, f.evicted, f.cold, f.cold_rows, f.runs, f.flushed,
+        c.keys, c.hits, cached(c), c.admitted, c.evicted, c.cold, c.pinned, c.long, c.cold_rows, c.runs, c.run_rows, c.compares, c.flushed,
+        f.keys, f.hits, cached(f), f.admitted, f.evicted, f.cold, f.cold_rows, f.runs, f.flushed,
         t.combine.inserted, t.combine.updated, t.combine.appended, t.combine.flushes,
         t.states.frames, t.states.rows, t.states.bytes, t.raw.frames, t.raw.rows, t.raw.bytes,
         t.front_states.frames, t.front_states.rows, t.front_states.bytes,

@@ -519,7 +519,6 @@ impl Rows for Staged<'_> {
 fn absorb_cache(t: &mut CacheStats, s: CacheStats) {
     t.keys += s.keys;
     t.hits += s.hits;
-    t.hit_rows += s.hit_rows;
     t.admitted += s.admitted;
     t.evicted += s.evicted;
     t.cold += s.cold;
@@ -528,7 +527,6 @@ fn absorb_cache(t: &mut CacheStats, s: CacheStats) {
     t.cold_rows += s.cold_rows;
     t.runs += s.runs;
     t.run_rows += s.run_rows;
-    t.probes += s.probes;
     t.compares += s.compares;
     t.flushed += s.flushed;
 }

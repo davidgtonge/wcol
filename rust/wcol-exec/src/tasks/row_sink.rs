@@ -326,7 +326,7 @@ impl RowSink {
                 Ok(n)
             }
             #[cfg(feature = "coordinator")]
-            Self::Json(json) if port == 0 => Ok(json.write(out)?),
+            Self::Json(json) if port == 0 => json.write(out),
             _ => Err(format!("the scan sends no port {port}").into()),
         }
     }

@@ -113,10 +113,6 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
     ("a keyword as an alias", &["X12"]),
     ("LIST and STRUCT columns", &["P12", "P13"]),
     (
-        "DATE, TIMESTAMP, TIME, DECIMAL and UUID columns, which the planner refuses",
-        &["T01", "T02", "T03", "T04", "T07", "T08"],
-    ),
-    (
         "unsigned 32- and 64-bit columns whose statistics do not prove every value fits the \
          signed type, which the planner refuses rather than widen",
         &["T05", "T06"],

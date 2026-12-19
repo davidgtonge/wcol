@@ -558,11 +558,11 @@ impl<'a> Parser<'a> {
             TokKind::Num => {
                 let t = self.cur;
                 self.bump()?;
-                let v = t.lex.parse::<f64>().map_err(|_| ParseError {
+                t.lex.parse::<f64>().map_err(|_| ParseError {
                     msg: "bad number",
                     at: t.start,
                 })?;
-                Ok(Expr::Number(v))
+                Ok(Expr::Number(t.lex))
             }
             TokKind::Str => {
                 let t = self.cur;

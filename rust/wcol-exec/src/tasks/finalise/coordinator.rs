@@ -13,7 +13,8 @@ use crate::program::types::SortKey;
 #[cfg(feature = "coordinator")]
 use crate::tasks::finalise::json::{push_result_columns, read_result_columns, ResultColumn};
 
-const COORDINATOR_WIRE_VERSION: u8 = 1;
+/// 2: each export column says whether it is a DATE, and each result column how it prints.
+const COORDINATOR_WIRE_VERSION: u8 = 2;
 
 /// One column of a coordinator Parquet sink, in output order.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -22,6 +23,8 @@ pub struct ExportColumn {
     pub optional: bool,
     pub physical: i32,
     pub type_length: i32,
+    /// An INT32 of days, annotated DATE.
+    pub date: bool,
 }
 
 /// The sink columns a coordinator's Parquet step names, in order.
@@ -33,7 +36,7 @@ pub fn export_sink_columns(columns: &[ExportColumn]) -> Vec<wcol_parquet::Parque
             optional: column.optional,
             physical: column.physical,
             type_length: column.type_length,
-            date: false,
+            date: column.date,
         })
         .collect()
 }
@@ -109,6 +112,7 @@ pub fn encode_coordinator_steps(steps: &[CoordinatorStep]) -> Vec<u8> {
                     out.push(u8::from(column.optional));
                     out.extend_from_slice(&column.physical.to_le_bytes());
                     out.extend_from_slice(&column.type_length.to_le_bytes());
+                    out.push(u8::from(column.date));
                 }
             }
             CoordinatorStep::RowsById { row_id, ids } => {
@@ -169,6 +173,7 @@ fn decode_coordinator_step(bytes: &mut &[u8]) -> Result<CoordinatorStep, Logical
                     optional: read_u8(bytes)? != 0,
                     physical: read_i32(bytes)?,
                     type_length: read_i32(bytes)?,
+                    date: read_u8(bytes)? != 0,
                 })
             })?;
             CoordinatorStep::Parquet {
@@ -207,6 +212,7 @@ mod tests {
         let columns = vec![ResultColumn {
             name: "count_star()".into(),
             column: 3,
+            print: crate::tasks::finalise::json::Print::Plain,
         }];
         let steps = vec![
             CoordinatorStep::Limit {

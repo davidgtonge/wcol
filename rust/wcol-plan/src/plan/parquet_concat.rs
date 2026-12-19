@@ -2,7 +2,7 @@
 //! row groups, in shard order, into one file without decoding a page.
 
 use wcol_data::catalog::CatalogColumn;
-use wcol_data::catalog::ColumnKind;
+use wcol_data::catalog::{ColumnKind, Logical};
 use wcol_exec::tasks::page_copy::program::{
     encode_page_copy, CopiedChunk, CopiedRowGroup, PageCopyProgram,
 };
@@ -33,6 +33,19 @@ fn validate(footers: &[Plan]) -> Result<(), String> {
     let Some(first) = footers.first() else {
         return Err("concat requires at least one footer".to_string());
     };
+    // Page copy writes a footer of its own, which annotates a DATE and text alone.
+    let annotated = |leaf: &&Leaf| {
+        !matches!(
+            leaf.logical,
+            Logical::None | Logical::String | Logical::Date
+        )
+    };
+    if let Some(leaf) = first.leaves.iter().find(annotated) {
+        return Err(format!(
+            "column {} is {}, which page copy cannot annotate",
+            leaf.name, leaf.logical
+        ));
+    }
     for (index, plan) in footers.iter().enumerate() {
         if plan.leaves != first.leaves {
             return Err(format!("input {index} schema differs from input 0"));

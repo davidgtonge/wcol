@@ -143,11 +143,13 @@ pub fn decode_hash_reducer_program(cur: &mut PlanCursor<'_>) -> WcolResult<HashR
 /// which no aggregate's index is.
 const CUT_NONE: u32 = u32::MAX;
 const CUT_ANY: u32 = u32::MAX - 1;
+const CUT_LEAST: u32 = u32::MAX - 2;
 
 fn encode_cut(cut: Cut) -> u32 {
     match cut {
         Cut::None => CUT_NONE,
         Cut::Any => CUT_ANY,
+        Cut::Least => CUT_LEAST,
         Cut::Rank(aggregate) => aggregate as u32,
     }
 }
@@ -156,6 +158,7 @@ fn decode_cut(word: u32) -> Cut {
     match word {
         CUT_NONE => Cut::None,
         CUT_ANY => Cut::Any,
+        CUT_LEAST => Cut::Least,
         aggregate => Cut::Rank(aggregate as usize),
     }
 }

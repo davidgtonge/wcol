@@ -63,7 +63,7 @@ fn a_cut_decodes_as_it_was_planned_at_one_length() {
         reducer.cut = cut;
         super::encode_program(&reducer)
     };
-    for cut in [Cut::None, Cut::Any, Cut::Rank(0), Cut::Rank(3)] {
+    for cut in [Cut::None, Cut::Any, Cut::Least, Cut::Rank(0), Cut::Rank(3)] {
         let program = with(cut);
         assert_eq!(program.len(), planned.len(), "{cut:?}");
         let (_, mut body) = plan_operator(&program).unwrap();

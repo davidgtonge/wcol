@@ -763,7 +763,7 @@ fn having_goes_where_groups_are_whole() {
 }
 
 #[test]
-fn reducers_of_whole_groups_cut_them_to_any_under_an_unordered_limit() {
+fn reducers_of_whole_groups_cut_them_to_a_limit_s_groups() {
     let cuts = |sql: &str| -> Vec<(Cut, u64, Option<u64>)> {
         let (exec, _) = built(sql, 2, None);
         graph_tasks(&exec)
@@ -775,13 +775,14 @@ fn reducers_of_whole_groups_cut_them_to_any_under_an_unordered_limit() {
             .collect()
     };
     let any = |skip, fetch| vec![(Cut::Any, skip, Some(fetch)); 2];
+    let least = |skip, fetch| vec![(Cut::Least, skip, Some(fetch)); 2];
     let none = |skip, fetch| vec![(Cut::None, skip, fetch); 2];
     for (sql, expect) in [
         // No order: any `skip + fetch` groups, HAVING dropping groups first on the reducer;
-        // under an integer first key, the smallest groups by key, which the scans find.
+        // under an integer first key, the least groups by key, which the scans find too.
         (
             "SELECT a, COUNT(*) FROM flat GROUP BY a LIMIT 3",
-            none(0, Some(3)),
+            least(0, 3),
         ),
         (
             "SELECT b, SUM(a) FROM flat GROUP BY b LIMIT 3 OFFSET 2",
@@ -791,6 +792,15 @@ fn reducers_of_whole_groups_cut_them_to_any_under_an_unordered_limit() {
             "SELECT a, COUNT(*) FROM flat GROUP BY a HAVING COUNT(*) > 2 LIMIT 3",
             any(0, 3),
         ),
+        // Ordered by group keys alone: the least by them.
+        (
+            "SELECT a, COUNT(*) FROM flat GROUP BY a ORDER BY a LIMIT 3",
+            least(0, 3),
+        ),
+        (
+            "SELECT b, SUM(a) FROM flat GROUP BY b ORDER BY b LIMIT 3 OFFSET 2",
+            least(2, 3),
+        ),
         // An order the reducers cannot rank by, no LIMIT, and pairs, which a reducer folds
         // only as it outputs them: every group.
         (
@@ -798,7 +808,7 @@ fn reducers_of_whole_groups_cut_them_to_any_under_an_unordered_limit() {
             none(0, Some(3)),
         ),
         (
-            "SELECT a, COUNT(*) FROM flat GROUP BY a ORDER BY a LIMIT 3",
+            "SELECT a, COUNT(*) FROM flat GROUP BY a ORDER BY a DESC LIMIT 3",
             none(0, Some(3)),
         ),
         ("SELECT a, COUNT(*) FROM flat GROUP BY a", none(0, None)),

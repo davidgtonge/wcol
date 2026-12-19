@@ -4,7 +4,9 @@
 //!
 //! A key that misses is admitted ([`Admit`]) into a way its set's [`Policy`] picks, whose group,
 //! if any, is evicted: its key, hash and states go to an [`Evicted`] buffer, which the caller
-//! sends on as a States frame's rows. A key not admitted is cold: its rows are forwarded raw.
+//! sends on as a States frame's rows. A key not admitted is cold. A cold key's run of one row
+//! is forwarded raw; a longer run folds into a spare entry of the states, past the slots, and
+//! goes on as one state, as a run's rows do in the combiner, so no run is sent row by row.
 //!
 //! Keys are found a segment at a time ([`Cache::find`]), then the segment's rows update their
 //! slots' states with the batch kernels ([`Columns::update`]). A slot that a key of the segment
@@ -47,7 +49,8 @@ pub enum Admit {
 
 #[derive(Clone, Copy, Debug)]
 pub struct CacheConfig {
-    /// Sets, a power of two, and ways a set, 1, 2, 4 or 8.
+    /// Sets, and ways a set, 1, 2, 4 or 8. A key's set is its hash's low 32 bits times `sets`,
+    /// over 2^32, so any count of sets fills a budget.
     pub sets: usize,
     pub ways: usize,
     pub policy: Policy,
@@ -66,11 +69,14 @@ pub struct CacheStats {
     /// Keys given a slot, and the groups those slots held.
     pub admitted: u64,
     pub evicted: u64,
-    /// Keys forwarded raw: not admitted, every way pinned, or too long; and their rows.
+    /// Keys not cached: not admitted, every way pinned, or too long or of hash [`EMPTY`]; the
+    /// rows forwarded raw; and the runs of two rows or more sent as states, and their rows.
     pub cold: u64,
     pub pinned: u64,
     pub long: u64,
     pub cold_rows: u64,
+    pub runs: u64,
+    pub run_rows: u64,
     /// Slots whose hash was compared, and keys compared because their hashes matched.
     pub probes: u64,
     pub compares: u64,
@@ -96,6 +102,9 @@ pub struct Cache {
     hands: Vec<u8>,
     /// Clock: each slot's hits, at most 3.
     counters: Vec<u8>,
+    /// Spare entries of `states`, past the slots: the next free, and how many.
+    spare: usize,
+    spares: usize,
     rotate: usize,
     filter: Vec<u16>,
     pinned: Vec<u64>,
@@ -179,13 +188,16 @@ impl Cache {
         8 + config.key_room + lens + counter + schema.state_bytes(Widths::Widest)
     }
 
-    pub fn new(schema: &Schema, config: CacheConfig) -> Self {
-        assert!(config.sets.is_power_of_two() && config.ways.is_power_of_two());
-        assert!(config.ways <= 8);
+    /// A cache of `config`, with `spares` spare entries for cold runs: at least the keys a
+    /// [`Cache::find`] is given.
+    pub fn new(schema: &Schema, config: CacheConfig, spares: usize) -> Self {
+        assert!(config.sets > 0 && config.ways.is_power_of_two() && config.ways <= 8);
+        assert!(config.sets * config.ways < u32::MAX as usize - spares);
         let slots = config.sets * config.ways;
         let fixed = schema.string_parts() == 0;
-        let mut states = Columns::new(schema.columns(), slots, Widths::Widest).expect("room");
-        states.extend(slots);
+        let entries = slots + spares;
+        let mut states = Columns::new(schema.columns(), entries, Widths::Widest).expect("room");
+        states.extend(entries);
         let filter = match config.admit {
             Admit::All => Vec::new(),
             Admit::TwoHit(n) => {
@@ -213,6 +225,8 @@ impl Cache {
             counts_only: schema.counts_only(),
             hands,
             counters,
+            spare: slots,
+            spares,
             rotate: 0,
             filter,
             pinned: vec![0; slots.div_ceil(64)],
@@ -236,14 +250,24 @@ impl Cache {
         self.hashes.len()
     }
 
-    /// Give `batch`'s keys `keys` their slots in `ids`, a key at a time in order, or
-    /// [`NO_GROUP`] for a key whose rows go raw. A key that takes an occupied slot evicts its
-    /// group into `evicted`, which has room for one a key.
-    pub fn find(&mut self, batch: &Keyed, keys: Range<usize>, ids: &mut [u32], out: &mut Evicted) {
-        debug_assert!(out.room() >= keys.len());
+    /// Give `batch`'s keys `keys` their entries in `ids`, a key at a time in order: a slot, a
+    /// spare entry for a cold run of two rows or more, whose key goes into `runs`, or
+    /// [`NO_GROUP`] for a cold row, which goes raw. A key that takes an occupied slot evicts
+    /// its group into `evicted`. Both buffers have room for one a key, and `keys` are at most
+    /// the spares.
+    pub fn find(
+        &mut self,
+        batch: &Keyed,
+        keys: Range<usize>,
+        ids: &mut [u32],
+        evicted: &mut Evicted,
+        runs: &mut Evicted,
+    ) {
+        debug_assert!(evicted.room() >= keys.len() && runs.room() >= keys.len());
+        debug_assert!(keys.len() <= self.spares);
         match self.lens.is_empty() {
-            true => self.find_keys::<true>(batch, keys, ids, out),
-            false => self.find_keys::<false>(batch, keys, ids, out),
+            true => self.find_keys::<true>(batch, keys, ids, evicted, runs),
+            false => self.find_keys::<false>(batch, keys, ids, evicted, runs),
         }
     }
 
@@ -252,13 +276,14 @@ impl Cache {
         batch: &Keyed,
         keys: Range<usize>,
         ids: &mut [u32],
-        out: &mut Evicted,
+        evicted: &mut Evicted,
+        runs: &mut Evicted,
     ) {
-        let (ways, mask) = (self.ways, self.sets - 1);
+        let (ways, sets) = (self.ways, self.sets as u64);
         self.stats.keys += keys.len() as u64;
         for (k, id) in keys.zip(ids.iter_mut()) {
             let (hash, key) = (batch.hashes[k], batch.key(k));
-            let base = (hash as usize & mask) * ways;
+            let base = (((hash & 0xffff_ffff) * sets) >> 32) as usize * ways;
             let mut hit = None;
             for s in base..base + ways {
                 if self.hashes[s] == hash {
@@ -281,15 +306,28 @@ impl Cache {
                 continue;
             }
             self.stats.probes += ways as u64;
-            *id = match self.take(hash, key.len()) {
+            *id = match self.take(hash, base, key.len()) {
                 Err(cold) => {
                     *cold += 1;
-                    self.stats.cold_rows += batch.rows_of(k).len() as u64;
-                    NO_GROUP
+                    let rows = batch.rows_of(k).len() as u64;
+                    match rows > 1 && key.len() <= self.room {
+                        true => {
+                            let spare = self.spare;
+                            self.spare += 1;
+                            runs.push(key, hash, spare);
+                            self.stats.runs += 1;
+                            self.stats.run_rows += rows;
+                            spare as u32
+                        }
+                        false => {
+                            self.stats.cold_rows += rows;
+                            NO_GROUP
+                        }
+                    }
                 }
                 Ok(s) => {
                     if self.hashes[s] != EMPTY {
-                        out.push(self.key::<FIXED>(s), self.hashes[s], s);
+                        evicted.push(self.key::<FIXED>(s), self.hashes[s], s);
                         self.stats.evicted += 1;
                     }
                     self.hashes[s] = hash;
@@ -315,17 +353,16 @@ impl Cache {
         &self.keys[s * self.room..][..len]
     }
 
-    /// The slot a key of `hash`, `len` bytes long, that missed takes, or the count of why it
-    /// takes none.
-    fn take(&mut self, hash: u64, len: usize) -> Result<usize, &mut u64> {
+    /// The slot a key of `hash`, `len` bytes long, that missed in the set at `base` takes, or
+    /// the count of why it takes none.
+    fn take(&mut self, hash: u64, base: usize, len: usize) -> Result<usize, &mut u64> {
         if hash == EMPTY || len > self.room {
             return Err(&mut self.stats.long);
         }
         if !self.admit(hash) {
             return Err(&mut self.stats.cold);
         }
-        let (ways, set) = (self.ways, hash as usize & (self.sets - 1));
-        let base = set * ways;
+        let (ways, set) = (self.ways, base / self.ways);
         let free = |c: &Self, w: usize| !c.pinned(base + w);
         let way = match self.policy {
             Policy::Fifo => {
@@ -378,9 +415,10 @@ impl Cache {
         if self.filter.is_empty() {
             return true;
         }
-        // Bits the set index and the reducer's route do not use.
-        let at = (hash >> 20) as usize & (self.filter.len() - 1);
-        let print = (hash >> 40) as u16 | 1;
+        // Bits the set and, within a reducer's keys, the route leave free: the set is the low
+        // word's top bits, the route the high word's.
+        let at = (hash >> 36) as usize & (self.filter.len() - 1);
+        let print = (hash >> 8) as u16 | 1;
         match self.filter[at] == print {
             true => true,
             false => {
@@ -412,19 +450,24 @@ impl Cache {
         out.slots.clear();
     }
 
-    /// Update the slots `groups` gives each row with the row's `inputs`, then unpin them.
+    /// Update the entries `groups` gives each row with the row's `inputs`, then unpin the slots
+    /// and read the spare entries' states into `runs`, freeing them.
     pub fn update(
         &mut self,
         groups: &[u32],
         inputs: &[(crate::agg::Input, i8)],
         ids: &[u32],
+        runs: &mut Evicted,
     ) -> Result<(), crate::agg::AggError> {
         if !self.counts_only {
             self.states.update(groups, inputs)?;
         }
-        for &id in ids.iter().filter(|&&id| id != NO_GROUP) {
+        let slots = self.slots();
+        for &id in ids.iter().filter(|&&id| (id as usize) < slots) {
             self.pinned[id as usize >> 6] &= !(1 << (id & 63));
         }
+        self.take_states(runs);
+        self.spare = slots;
         Ok(())
     }
 

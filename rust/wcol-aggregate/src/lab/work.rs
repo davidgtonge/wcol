@@ -494,7 +494,8 @@ pub fn import(query: &Query, csv: impl io::BufRead, mut out: impl Write) -> io::
     out.write_all(b"\n")?;
     for line in csv.lines() {
         let line = line?;
-        let fields: Vec<&str> = line.split(',').collect();
+        // DuckDB quotes an empty string, to tell it from NULL.
+        let fields: Vec<&str> = line.split(',').map(|f| f.trim_matches('"')).collect();
         let bad = || io::Error::new(io::ErrorKind::InvalidData, format!("row {rows}: {line}"));
         if fields.len() != query.parts.len() + query.columns.len() {
             return Err(bad());

@@ -337,17 +337,15 @@ impl Out {
     }
 }
 
-/// A scan's cache, the combiner forwarding its cold rows, and the evicted groups on their way.
+/// A scan's cache, the combiner forwarding its cold rows, and the states on their way: evicted
+/// groups, and cold runs folded.
 struct Cached {
     cache: Cache,
     forward: Combiner,
     evicted: Evicted,
+    runs: Evicted,
+    sort: Sort,
     segment: usize,
-    ports: u32,
-    /// The counting sort of evicted groups by port.
-    order: Vec<u32>,
-    starts: Vec<u32>,
-    next: Vec<u32>,
     cold: Vec<u32>,
     schema: Schema,
     forward_bytes: usize,
@@ -363,28 +361,34 @@ impl Cached {
         };
         let staged = setup.staged.max(setup.segment);
         let forward_bytes = Combiner::bytes_for(&forward).expect("a config");
+        let (room, rw) = (setup.config.key_room, schema.row_words());
         Self {
             forward_bytes,
-            cache: Cache::new(&schema, setup.config),
+            cache: Cache::new(&schema, setup.config, setup.segment),
             forward: Combiner::new(forward).expect("a forwarding combiner"),
-            evicted: Evicted::new(staged, setup.config.key_room, schema.row_words()),
+            evicted: Evicted::new(staged, room, rw),
+            runs: Evicted::new(staged, room, rw),
+            sort: Sort {
+                order: vec![0; staged],
+                starts: vec![0; ports as usize + 1],
+                next: vec![0; ports as usize + 1],
+                ports,
+            },
             segment: setup.segment,
-            ports,
-            order: vec![0; staged],
-            starts: vec![0; ports as usize + 1],
-            next: vec![0; ports as usize + 1],
             cold: Vec::with_capacity(work.batch_rows()),
             schema,
         }
     }
 
-    /// Bytes it holds: the cache, the forwarding combiner's sort, the buffer of evicted
-    /// groups and its sort, and the cold rows' list.
+    /// Bytes it holds: the cache, the forwarding combiner's sort, the buffers of states and
+    /// their sort, and the cold rows' list.
     fn bytes(&self) -> usize {
+        let sort = &self.sort;
         self.cache.bytes()
             + self.forward_bytes
             + self.evicted.bytes()
-            + 4 * (self.order.capacity() + 2 * self.starts.capacity() + self.cold.capacity())
+            + self.runs.bytes()
+            + 4 * (sort.order.capacity() + 2 * sort.starts.capacity() + self.cold.capacity())
     }
 
     fn batch(&mut self, work: &Work, b: &Keyed, out: &mut Out, ids: &mut [u32], groups: &mut [u32]) {
@@ -393,23 +397,25 @@ impl Cached {
         let mut k = 0;
         while k < n {
             let keys = k..(k + self.segment).min(n);
-            if self.evicted.room() < keys.len() {
-                self.send(out);
+            for buf in [&mut self.evicted, &mut self.runs] {
+                if buf.room() < keys.len() {
+                    self.sort.send(buf, &self.schema, out);
+                }
             }
-            self.cache.find(b, keys.clone(), &mut ids[keys.clone()], &mut self.evicted);
+            let ids = &mut ids[keys.clone()];
+            self.cache.find(b, keys.clone(), ids, &mut self.evicted, &mut self.runs);
             self.cache.take_states(&mut self.evicted);
             let rows = b.heads[k] as usize..end_of(b, keys.end);
             for r in rows.clone() {
-                let id = ids[b.refs[r] as usize];
+                let id = ids[b.refs[r] as usize - k];
                 groups[r] = id;
                 if id == NO_GROUP {
                     self.cold.push(r as u32);
                 }
             }
             let inputs = work.inputs(b, rows.clone());
-            self.cache
-                .update(&groups[rows], &inputs, &ids[keys.clone()])
-                .expect("an update");
+            let cache = &mut self.cache;
+            cache.update(&groups[rows], &inputs, ids, &mut self.runs).expect("an update");
             k = keys.end;
         }
         if !self.cold.is_empty() {
@@ -419,36 +425,44 @@ impl Cached {
         }
     }
 
-    /// Send every cached group, then whatever is evicted.
+    /// Send every cached group, then whatever waits.
     fn finish(&mut self, out: &mut Out) {
         let mut s = 0;
         while s < self.cache.slots() {
             if self.evicted.room() == 0 {
-                self.send(out);
+                self.sort.send(&mut self.evicted, &self.schema, out);
             }
             s = self.cache.flush(s, &mut self.evicted);
         }
-        self.send(out);
+        self.sort.send(&mut self.evicted, &self.schema, out);
+        self.sort.send(&mut self.runs, &self.schema, out);
     }
+}
 
-    /// Send the evicted groups in States frames, each to its port.
-    fn send(&mut self, out: &mut Out) {
-        let ev = &self.evicted;
-        let n = ev.len();
-        if n == 0 {
+/// The counting sort of waiting states by port.
+struct Sort {
+    order: Vec<u32>,
+    starts: Vec<u32>,
+    next: Vec<u32>,
+    ports: u32,
+}
+
+impl Sort {
+    /// Send the states waiting in `buf` in States frames, each to its port, and empty it.
+    fn send(&mut self, buf: &mut Evicted, schema: &Schema, out: &mut Out) {
+        if buf.is_empty() {
             return;
         }
-        let starts = &mut self.starts;
+        let (starts, next) = (&mut self.starts, &mut self.next);
         starts.fill(0);
-        for &h in &ev.hashes {
+        for &h in &buf.hashes {
             starts[route(h, self.ports) as usize + 1] += 1;
         }
         for p in 1..starts.len() {
             starts[p] += starts[p - 1];
         }
-        let next = &mut self.next;
         next.copy_from_slice(starts);
-        for (i, &h) in ev.hashes.iter().enumerate() {
+        for (i, &h) in buf.hashes.iter().enumerate() {
             let p = route(h, self.ports) as usize;
             self.order[next[p] as usize] = i as u32;
             next[p] += 1;
@@ -457,15 +471,15 @@ impl Cached {
         for p in 0..self.ports as usize {
             let mut ids = &self.order[starts[p] as usize..starts[p + 1] as usize];
             while !ids.is_empty() {
-                let mut rows = Staged { ev, ids, rw: self.schema.row_words() };
-                let (fit, _) = frame::fitting(&self.schema, payload, &mut rows);
+                let mut rows = Staged { ev: buf, ids, rw: schema.row_words() };
+                let (fit, _) = frame::fitting(schema, payload, &mut rows);
                 let rows = Staged { ids: &ids[..fit], ..rows };
-                let len = frame::encode(&mut out.scratch, &self.schema, Label::NONE, 0, rows);
+                let len = frame::encode(&mut out.scratch, schema, Label::NONE, 0, rows);
                 out.put(p, len, fit, false);
                 ids = &ids[fit..];
             }
         }
-        self.evicted.clear();
+        buf.clear();
     }
 }
 
@@ -512,6 +526,8 @@ fn absorb_cache(t: &mut CacheStats, s: CacheStats) {
     t.pinned += s.pinned;
     t.long += s.long;
     t.cold_rows += s.cold_rows;
+    t.runs += s.runs;
+    t.run_rows += s.run_rows;
     t.probes += s.probes;
     t.compares += s.compares;
     t.flushed += s.flushed;

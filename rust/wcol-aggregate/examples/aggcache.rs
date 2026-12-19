@@ -194,8 +194,8 @@ fn run(
     println!(
         "{{\"stage\":\"{stage}\",\"scan\":\"{name}\",\"reduce\":\"{}\",\"rows\":{},\"keys\":{keys},\
 \"budget\":{budget},\"scan_bytes\":{},\"slots\":{slots},\"front_bytes\":{},\
-\"c_keys\":{},\"c_hits\":{},\"c_hit_rows\":{},\"c_admitted\":{},\"c_evicted\":{},\"c_cold\":{},\"c_pinned\":{},\"c_long\":{},\"c_cold_rows\":{},\"c_probes\":{},\"c_compares\":{},\"c_flushed\":{},\
-\"f_keys\":{},\"f_hits\":{},\"f_hit_rows\":{},\"f_admitted\":{},\"f_evicted\":{},\"f_cold\":{},\"f_cold_rows\":{},\"f_flushed\":{},\
+\"c_keys\":{},\"c_hits\":{},\"c_hit_rows\":{},\"c_admitted\":{},\"c_evicted\":{},\"c_cold\":{},\"c_pinned\":{},\"c_long\":{},\"c_cold_rows\":{},\"c_runs\":{},\"c_run_rows\":{},\"c_probes\":{},\"c_compares\":{},\"c_flushed\":{},\
+\"f_keys\":{},\"f_hits\":{},\"f_hit_rows\":{},\"f_admitted\":{},\"f_evicted\":{},\"f_cold\":{},\"f_cold_rows\":{},\"f_runs\":{},\"f_flushed\":{},\
 \"comb_inserted\":{},\"comb_updated\":{},\"comb_appended\":{},\"comb_flushes\":{},\
 \"states_frames\":{},\"states_rows\":{},\"states_bytes\":{},\"raw_frames\":{},\"raw_rows\":{},\"raw_bytes\":{},\
 \"front_frames\":{},\"front_rows\":{},\"front_bytes_sent\":{},\"r_taken_rows\":{},\"r_taken_bytes\":{},\"r_new\":{},\"r_old\":{},\"r_appended\":{},\
@@ -205,8 +205,8 @@ fn run(
         t.rows,
         t.scan_bytes,
         t.front_bytes,
-        c.keys, c.hits, c.hit_rows, c.admitted, c.evicted, c.cold, c.pinned, c.long, c.cold_rows, c.probes, c.compares, c.flushed,
-        f.keys, f.hits, f.hit_rows, f.admitted, f.evicted, f.cold, f.cold_rows, f.flushed,
+        c.keys, c.hits, c.hit_rows, c.admitted, c.evicted, c.cold, c.pinned, c.long, c.cold_rows, c.runs, c.run_rows, c.probes, c.compares, c.flushed,
+        f.keys, f.hits, f.hit_rows, f.admitted, f.evicted, f.cold, f.cold_rows, f.runs, f.flushed,
         t.combine.inserted, t.combine.updated, t.combine.appended, t.combine.flushes,
         t.states.frames, t.states.rows, t.states.bytes, t.raw.frames, t.raw.rows, t.raw.bytes,
         t.front_states.frames, t.front_states.rows, t.front_states.bytes,
@@ -255,7 +255,7 @@ fn cache_setup(
     let filter = num("filter", "1");
     // What the cache holds besides its slots and filter scales with its budget, at most a
     // sixteenth for each: the forwarding combiner's sort (8 bytes a cold row it sorts at once),
-    // and the buffer of evicted groups, its sort and route.
+    // and each buffer of waiting states, with its sort.
     let segment = num("segment", "256");
     let rows = work.batch_rows();
     let forward_rows = (budget / 16 / 8).clamp(1024, rows.max(1024));
@@ -277,7 +277,10 @@ fn cache_setup(
         ..forward
     })
     .expect("a config");
-    let fixed = forward + staged * group_bytes + 4 * rows + 4 * (ports as usize + 1);
+    // Two buffers of waiting states, evicted groups and folded cold runs, and the spare
+    // entries the runs fold in.
+    let spares = segment * schema.state_bytes(wcol_aggregate::Widths::Widest);
+    let fixed = forward + 2 * staged * group_bytes + spares + 4 * rows + 8 * (ports as usize + 1);
     let bytes = |sets: usize| {
         let c = config(sets);
         let filter = match c.admit {
@@ -286,9 +289,13 @@ fn cache_setup(
         };
         fixed + sets * ways * Cache::slot_bytes(schema, &c) + filter + (sets * ways).div_ceil(64) * 8 + sets
     };
-    let mut sets = 1;
-    while bytes(sets * 2) <= budget {
-        sets *= 2;
+    let (mut sets, mut hi) = (1usize, budget);
+    while sets < hi {
+        let mid = sets + (hi - sets).div_ceil(2);
+        match bytes(mid) <= budget {
+            true => sets = mid,
+            false => hi = mid - 1,
+        }
     }
     CacheSetup {
         config: config(sets),

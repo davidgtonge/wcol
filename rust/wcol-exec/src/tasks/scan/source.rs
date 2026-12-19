@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::mem::size_of;
 use std::ops::Range;
 
-use wcol_parquet::column::ColumnError;
+use wcol_parquet::column::{ColumnError, Problem};
 use wcol_parquet::schedule::Op;
 use wcol_parquet::{reservation, Action, Batch, Error, Event, Scanner};
 
@@ -783,12 +783,28 @@ fn lent_slot(roles: &[wcol_parquet::ColumnRole], k: usize) -> bool {
         .materialize()
 }
 
+/// A column chunk's problem's class: one past what the scan's buffers hold is WCOL's limit on a
+/// valid file; any other, the file is invalid.
+fn problem_class(problem: Problem) -> ErrorClass {
+    match problem {
+        Problem::PageTooLarge(_)
+        | Problem::DictionaryTooLarge { .. }
+        | Problem::HeaderTooLarge
+        | Problem::ValueTooLong => ErrorClass::Refused,
+        Problem::Malformed(_)
+        | Problem::UndeclaredIds
+        | Problem::Rows
+        | Problem::Bytes
+        | Problem::DictionaryOrder => ErrorClass::BadInput,
+    }
+}
+
 /// A scan error naming the column, by its catalog name, and the row group in the file; classed
 /// at the crate boundary.
 fn describe(error: Error, names: &[String], row_groups: &[u32]) -> WcolError {
     let class = match error {
         Error::OutOfMemory | Error::Read(_) => ErrorClass::Retryable,
-        Error::Column(_) => ErrorClass::BadInput,
+        Error::Column(ColumnError { problem, .. }) => problem_class(problem),
         Error::Unsupported { .. } => ErrorClass::Refused,
         Error::Config(_) | Error::RowGroups => ErrorClass::Bug,
     };

@@ -1,0 +1,113 @@
+name: ClickHouse profile
+
+# Experiment, not for merge: ClickHouse (server, as ClickBench's clickhouse-parquet), WCOL
+# (native_bench, 4 threads) and DuckDB on one runner, hot, under perf: counters per query
+# (perf stat), samples by function (perf record), ClickHouse's own query_log, processors
+# profile and trace_log, and a check of ClickHouse's Q17 counts against full scans.
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+  workflow_dispatch:
+
+concurrency:
+  group: ch-profile-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  profile:
+    name: profile (${{ matrix.arch }})
+    if: github.event_name == 'workflow_dispatch' || github.head_ref == 'ch-profile'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: x86-64
+            duckdb: duckdb-cli-linux-amd64.tar.gz
+            duckdb-sha256: b676268be4d39e4e41a904442c9796c9914e645cc085c7505f048f2c992b5eca
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+            duckdb: duckdb-cli-linux-arm64.tar.gz
+            duckdb-sha256: 84e37891fcc45c887e30220f51a4914995cd8174139e87f8efd311ac83c956a7
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 150
+    env:
+      DUCKDB_VERSION: v2.0.1
+      HITS_URL: https://datasets.clickhouse.com/hits_compatible/hits.parquet
+      CB: https://raw.githubusercontent.com/ClickHouse/ClickBench/02db0414c11dc80c7cdacdfd8825e830b7662b73
+      QUERIES: Q28,Q32,Q18,Q33,Q34,Q17,Q16,Q8,Q9
+    steps:
+      - uses: actions/checkout@v4
+      - name: Machine
+        run: |
+          mkdir -p prof-out
+          { nproc; free -g; df -h "$RUNNER_TEMP"; lscpu; uname -a; } | tee prof-out/machine.txt
+          lscpu | grep 'Model name'
+      - name: perf
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq linux-tools-common "linux-tools-$(uname -r)" || sudo apt-get install -y -qq linux-tools-common linux-tools-generic
+          sudo sysctl -w kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0
+          perf --version | tee -a prof-out/versions.txt
+          perf stat -e cycles,instructions,cache-misses,dTLB-load-misses -- true 2>&1 | tee prof-out/perf-check.txt
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
+          shared-key: ch-profile-${{ matrix.arch }}
+      # Line tables and symbols for perf's sample attribution; codegen is the release build's.
+      - name: Build native_bench
+        working-directory: rust
+        env:
+          CARGO_PROFILE_RELEASE_STRIP: "false"
+          CARGO_PROFILE_RELEASE_DEBUG: line-tables-only
+        run: |
+          cargo build --release -p wcol --features native,alloc-track-native --bin native_bench
+          cp target/release/native_bench "$RUNNER_TEMP/nb"
+      - name: DuckDB CLI
+        run: |
+          curl -fsSL --retry 5 -o "$RUNNER_TEMP/duckdb.tar.gz" "https://github.com/duckdb/duckdb/releases/download/$DUCKDB_VERSION/${{ matrix.duckdb }}"
+          echo "${{ matrix.duckdb-sha256 }}  $RUNNER_TEMP/duckdb.tar.gz" | sha256sum -c
+          mkdir -p "$RUNNER_TEMP/duckdb"
+          tar -xzf "$RUNNER_TEMP/duckdb.tar.gz" -C "$RUNNER_TEMP/duckdb"
+          "$RUNNER_TEMP/duckdb/duckdb" --version | tee -a prof-out/versions.txt
+      - name: Full hits
+        run: |
+          curl -fsSL --retry 5 --retry-all-errors -o "$RUNNER_TEMP/hits.parquet" "$HITS_URL"
+          stat -c %s "$RUNNER_TEMP/hits.parquet"
+      - name: ClickHouse (as ClickBench's clickhouse-parquet)
+        run: |
+          mkdir -p "$RUNNER_TEMP/ch" && cd "$RUNNER_TEMP/ch"
+          curl -fsSL --retry 10 --retry-delay 30 --retry-all-errors https://clickhouse.com/ | sh
+          ./clickhouse --version | tee -a "$GITHUB_WORKSPACE/prof-out/versions.txt"
+          for f in config.yaml users.yaml create.sql queries.sql; do curl -fsSL "$CB/clickhouse-parquet/$f" -o "$f"; done
+          mkdir -p server-data/user_files
+          ln -sf "$RUNNER_TEMP/hits.parquet" server-data/user_files/hits.parquet
+          setsid nohup ./clickhouse server --config-file=config.yaml --pid-file=server-data/clickhouse.pid > server-data/stdout.log 2>&1 < /dev/null &
+          for i in $(seq 1 300); do ./clickhouse client --query "SELECT 1" >/dev/null 2>&1 && break; sleep 0.5; done
+          ./clickhouse client < create.sql
+          ./clickhouse client --query "SELECT count() FROM hits"
+          readelf -SW ./clickhouse | grep -E 'symtab|debug' | tee -a "$GITHUB_WORKSPACE/prof-out/versions.txt" || true
+      - name: DuckDB database (as ClickBench's duckdb-parquet)
+        run: |
+          mkdir -p "$RUNNER_TEMP/duck" && cd "$RUNNER_TEMP/duck"
+          for f in create.sql queries.sql; do curl -fsSL "$CB/duckdb-parquet/$f" -o "$f"; done
+          ln -sf "$RUNNER_TEMP/hits.parquet" hits.parquet
+          "$RUNNER_TEMP/duckdb/duckdb" -no-agent hits.db -f create.sql
+      - name: Profile
+        env:
+          HITS: ${{ runner.temp }}/hits.parquet
+          NB: ${{ runner.temp }}/nb
+          CH: ${{ runner.temp }}/ch
+          DUCK_DIR: ${{ runner.temp }}/duck
+          DUCKDB: ${{ runner.temp }}/duckdb/duckdb
+          WCOL_QUERIES: scripts/clickbench-queries.tsv
+          OUT: prof-out
+        run: python3 scripts/ch-profile/run.py
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: prof-${{ matrix.arch }}
+          path: prof-out/

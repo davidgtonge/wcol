@@ -10,7 +10,7 @@ use crate::error::{WcolError, WcolResult};
 use super::wcs_projection::owned_batch_from_projection_body_with_dicts;
 use crate::dictionary_frame::{apply_dictionary_payload, dictionary_chunk, write_dictionary_chunk};
 use crate::projection::{
-    max_rows_for_body_budget, projection_body_byte_len, write_projection, ColumnSize,
+    max_rows_for_body_budget, projection_body_byte_len, write_projection, FrameSizes,
 };
 use crate::wcs;
 use crate::wcs::{
@@ -77,8 +77,8 @@ pub struct RowBatchWcsEgress {
     /// Room for a batch's column views, each frame's layout and write building them there.
     /// A view borrows a batch the egress owns, so only the room is kept, empty.
     views: Vec<WcolColumn<'static>>,
-    /// Room for each column's size as a frame's rows are laid out, a few bytes a column.
-    sizes: Vec<ColumnSize>,
+    /// Room for sizing a frame's rows, a few bytes a column.
+    sizes: FrameSizes,
     /// Room for the columns of a batch sent as plain values ([`Self::push_batch`]).
     plain: Vec<u32>,
 }
@@ -105,7 +105,7 @@ impl RowBatchWcsEgress {
             plain_rows: HashMap::new(),
             sparse_ids: HashMap::new(),
             views: Vec::new(),
-            sizes: Vec::new(),
+            sizes: FrameSizes::default(),
             plain: Vec::new(),
         }
     }
@@ -426,7 +426,7 @@ fn lay_out_rows(
     start: usize,
     max_payload: usize,
     views: &mut Vec<WcolColumn<'static>>,
-    sizes: &mut Vec<ColumnSize>,
+    sizes: &mut FrameSizes,
 ) -> WcolResult<Next> {
     let mut columns = mem::take(views);
     let view = batch.view_with(&mut columns);
@@ -469,7 +469,7 @@ fn row_span(
     view: WcolBatch<'_>,
     start: usize,
     max_payload: usize,
-    sizes: &mut Vec<ColumnSize>,
+    sizes: &mut FrameSizes,
 ) -> WcolResult<(usize, usize)> {
     let budget = max_payload.saturating_sub(DATA_BATCH_PREFIX);
     match max_rows_for_body_budget(view, start, budget, sizes) {

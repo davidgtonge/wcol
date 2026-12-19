@@ -1,5 +1,6 @@
 //! `WCOLpjv1` columnar projection blobs (WCOL wire / batch columns).
 
+use std::mem;
 use std::ops::Range;
 
 use crate::batch::{FloatValues, IntValues, WcolBatch, WcolColumn};
@@ -21,14 +22,10 @@ pub const PROJ_NULL_BITMAP: u8 = 1;
 pub const PROJ_NULL_ALL_VALID: u8 = 2;
 
 fn dict_id_value_width(ids: &[u32]) -> u8 {
-    dict_id_width(ids.iter().copied().max().unwrap_or(0))
-}
-
-/// The width that holds dictionary id `id`, and every smaller one.
-fn dict_id_width(id: u32) -> u8 {
-    if id <= u8::MAX as u32 {
+    let max = ids.iter().copied().max().unwrap_or(0);
+    if max <= u8::MAX as u32 {
         1
-    } else if id <= u16::MAX as u32 {
+    } else if max <= u16::MAX as u32 {
         2
     } else {
         4
@@ -45,15 +42,10 @@ fn int_value_width(values: IntValues<'_>) -> u8 {
     }
 }
 
+/// The widest of `values` is the wider of the least and the greatest ([`int_width`]).
 fn i64_value_width(values: impl Iterator<Item = i64>) -> u8 {
-    let mut width = 1u8;
-    for v in values {
-        width = width.max(int_width(v));
-        if width == 8 {
-            break;
-        }
-    }
-    width
+    let (least, greatest) = values.fold((0, 0), |(lo, hi), v| (v.min(lo), v.max(hi)));
+    int_width(least).max(int_width(greatest))
 }
 
 /// The narrowest width, 1, 2, 4 or 8 bytes, that holds `v` sign-extended. Each width holds an
@@ -235,23 +227,17 @@ pub fn projection_body_byte_len(batch: WcolBatch<'_>, rows: Range<usize>) -> Wco
     })
 }
 
-/// What one column adds to a body as rows join it ([`max_rows_for_body_budget`]): its values'
-/// width so far, the widest's, and whether a row so far is null. Whoever sizes frame after
-/// frame keeps a room of these, one a column.
-#[derive(Clone, Copy, Debug)]
-pub struct ColumnSize {
+/// Rows a frame's sizing reads a column at a time ([`max_rows_for_body_budget`]): enough that
+/// a step's per-column work is a tight loop, few enough that the step past the budget, read
+/// again in halves, costs little.
+const SIZING_STEP: usize = 256;
+
+/// What a column of a body is so far as rows join it ([`max_rows_for_body_budget`]): its
+/// values' width, the widest's, and whether a row is null.
+#[derive(Clone, Copy)]
+struct ColumnSize {
     width: u8,
     null: bool,
-}
-
-/// What a body's length is made of past its fixed bytes, as rows join it: the bytes each row
-/// takes at its columns' widths so far, the columns that need a null bitmap, and the string
-/// bytes.
-#[derive(Default)]
-struct Grown {
-    row_width: usize,
-    bitmaps: usize,
-    strings: usize,
 }
 
 impl ColumnSize {
@@ -266,47 +252,37 @@ impl ColumnSize {
         Self { width, null: false }
     }
 
-    /// Row `row` of `column` joins the body, `grown` by what it adds. Strings are checked as
-    /// [`Section::of`] checks a range's.
-    #[inline]
-    fn take(&mut self, column: &WcolColumn<'_>, row: usize, grown: &mut Grown) -> WcolResult<()> {
-        let width = match *column {
-            WcolColumn::I64 {
-                values: IntValues::I64(v),
-                ..
-            } => int_width(v[row]),
-            WcolColumn::I64 {
-                values: IntValues::I32(v),
-                ..
-            } => int_width(i64::from(v[row])),
-            WcolColumn::I64 {
-                values: IntValues::Bools(_),
-                ..
-            }
-            | WcolColumn::F64 { .. } => self.width,
-            WcolColumn::DictId { ids, .. } => dict_id_width(ids[row]),
+    /// The size once rows `rows` of `column` join, and their string bytes. Strings are checked
+    /// as [`Section::of`] checks them.
+    fn after(self, column: &WcolColumn<'_>, rows: Range<usize>) -> WcolResult<(Self, usize)> {
+        let null = self.null || column.nulls()[rows.clone()].contains(&0);
+        let (width, strings) = match *column {
+            WcolColumn::I64 { values, .. } => (int_value_width(values.slice(rows)), 0),
+            WcolColumn::F64 { .. } => (8, 0),
+            WcolColumn::DictId { ids, .. } => (dict_id_value_width(&ids[rows]), 0),
             WcolColumn::Utf8 { offsets, bytes, .. } => {
-                let (start, end) = (offsets[row], offsets[row + 1]);
-                if end < start {
-                    return Err(WcolError::from("utf8 offsets are not monotonic"));
-                }
-                if end as usize > bytes.len() {
+                let offsets = &offsets[rows.start..=rows.end];
+                let (base, end) = (offsets[0] as usize, offsets[offsets.len() - 1] as usize);
+                if end < base || end > bytes.len() {
                     return Err(WcolError::from("utf8 offsets out of range"));
                 }
-                grown.strings += (end - start) as usize;
-                self.width
+                if offsets.windows(2).any(|pair| pair[1] < pair[0]) {
+                    return Err(WcolError::from("utf8 offsets are not monotonic"));
+                }
+                (4, end - base)
             }
         };
-        if width > self.width {
-            grown.row_width += usize::from(width - self.width);
-            self.width = width;
-        }
-        if !self.null && column.nulls()[row] == 0 {
-            self.null = true;
-            grown.bitmaps += 1;
-        }
-        Ok(())
+        let width = self.width.max(width);
+        Ok((Self { width, null }, strings))
     }
+}
+
+/// The room a frame's sizing keeps, a few bytes a column, so that sizing frame after frame
+/// allocates nothing: each column's size with the rows that fit, and with the next step's.
+#[derive(Default)]
+pub struct FrameSizes {
+    fit: Vec<ColumnSize>,
+    ahead: Vec<ColumnSize>,
 }
 
 /// The rows `column` holds for a body, or why it cannot be projected ([`rows_of`]'s rules).
@@ -327,18 +303,26 @@ fn rows_held(column: &WcolColumn<'_>) -> WcolResult<usize> {
     Ok(values.min(column.nulls().len()))
 }
 
+/// The length of a body of `rows` rows whose columns are `sizes`, past its `fixed` bytes and
+/// its `strings`: each row at its columns' widths, and a bitmap for each column with a null.
+fn body_len(fixed: usize, rows: usize, sizes: &[ColumnSize], strings: usize) -> usize {
+    sizes.iter().fold(fixed + strings, |len, size| {
+        let bitmap = if size.null { rows.div_ceil(8) } else { 0 };
+        len + rows * usize::from(size.width) + bitmap
+    })
+}
+
 /// The most rows from `row_start` whose body fits `body_budget` bytes, and that body's length
-/// ([`projection_body_byte_len`]), in one pass over those rows and the one past them. A
-/// body's length is not a sum of its rows' (a column's width is its widest row's, and its
-/// nulls a bitmap once a row is null), but it grows with each row: a row updates each
-/// column's [`ColumnSize`] in `sizes`, the caller's room, and the body so far is its fixed
-/// bytes, its rows at their columns' widths, a bitmap for each column with a null, and its
-/// strings.
+/// ([`projection_body_byte_len`]). A body's length is not a sum of its rows' (a column's width
+/// is its widest row's, and its nulls a bitmap once a row is null), but it grows with each
+/// row, so rows join [`SIZING_STEP`] at a time, a column at a time, while the body fits; past
+/// the budget the step halves down to a row. Each row is read once, and those of the last
+/// step about twice. `room` is the caller's, kept from frame to frame.
 pub fn max_rows_for_body_budget(
     view: WcolBatch<'_>,
     row_start: usize,
     body_budget: usize,
-    sizes: &mut Vec<ColumnSize>,
+    room: &mut FrameSizes,
 ) -> WcolResult<(usize, usize)> {
     if row_start >= view.row_count {
         return Ok((0, 0));
@@ -347,33 +331,39 @@ pub fn max_rows_for_body_budget(
     if body_budget <= fixed {
         return Err(WcolError::from("projection body budget too small"));
     }
-    sizes.clear();
-    let mut grown = Grown::default();
-    let mut held = view.row_count;
+    let FrameSizes { fit, ahead } = room;
+    fit.clear();
     for column in view.columns {
-        held = held.min(rows_held(column)?);
-        let size = ColumnSize::of(column);
-        grown.row_width += usize::from(size.width);
+        if rows_held(column)? < view.row_count {
+            return Err(WcolError::from("projection columns differ in length"));
+        }
         if let WcolColumn::Utf8 { .. } = column {
             // The strings' length and their first offset.
             fixed += 8;
         }
-        sizes.push(size);
+        fit.push(ColumnSize::of(column));
     }
+    let (mut at, mut strings, mut step) = (row_start, 0, SIZING_STEP);
     let mut fits = (0, 0);
-    for row in row_start..view.row_count {
-        if row >= held {
-            return Err(WcolError::from("projection columns differ in length"));
+    while at < view.row_count {
+        let end = (at + step).min(view.row_count);
+        ahead.clear();
+        let mut more = strings;
+        for (column, size) in view.columns.iter().zip(fit.iter()) {
+            let (size, bytes) = size.after(column, at..end)?;
+            ahead.push(size);
+            more += bytes;
         }
-        for (column, size) in view.columns.iter().zip(sizes.iter_mut()) {
-            size.take(column, row, &mut grown)?;
-        }
-        let rows = row + 1 - row_start;
-        let len = fixed + rows * grown.row_width + grown.bitmaps * rows.div_ceil(8) + grown.strings;
-        if len > body_budget {
+        let rows = end - row_start;
+        let len = body_len(fixed, rows, ahead, more);
+        if len <= body_budget {
+            mem::swap(fit, ahead);
+            (at, strings, fits) = (end, more, (rows, len));
+        } else if step > 1 {
+            step /= 2;
+        } else {
             break;
         }
-        fits = (rows, len);
     }
     if fits.0 == 0 {
         return Err(WcolError::from("single projection row exceeds body budget"));
@@ -794,7 +784,8 @@ mod tests {
             };
             for budget in budgets {
                 let (most, body) =
-                    max_rows_for_body_budget(batch, rows.start, budget, &mut Vec::new()).unwrap();
+                    max_rows_for_body_budget(batch, rows.start, budget, &mut FrameSizes::default())
+                        .unwrap();
                 let fits = |n| projection_body_byte_len(batch, rows.start..rows.start + n);
                 assert!(body <= budget && fits(most).unwrap() == body, "{rows:?}");
                 if rows.start + most < 5 {
@@ -809,7 +800,7 @@ mod tests {
         assert!(projection_body_byte_len(batch, 4..6).is_err());
     }
 
-    /// The binary search the one-pass sizing replaced: the most rows whose body, sized whole
+    /// The binary search the stepped sizing replaced: the most rows whose body, sized whole
     /// for each probe, fits.
     fn searched(
         view: WcolBatch<'_>,
@@ -935,14 +926,15 @@ mod tests {
     }
 
     /// On random batches of every column kind, from random rows, for random budgets and for
-    /// budgets on and just under a range's length, sizing in one pass finds the rows and body
-    /// the search found, or the same error.
+    /// budgets on and just under a range's length, sizing by steps finds the rows and body the
+    /// search found, or the same error. Batches run to a few steps, so frames end in a first
+    /// step, a later one, and at the batch's end.
     #[test]
-    fn one_pass_sizing_finds_what_the_search_found() {
+    fn stepped_sizing_finds_what_the_search_found() {
         let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
-        let mut sizes = Vec::new();
-        for _ in 0..400 {
-            let rows = 1 + rng.below(300) as usize;
+        let mut room = FrameSizes::default();
+        for _ in 0..300 {
+            let rows = 1 + rng.below(4 * SIZING_STEP as u64) as usize;
             let data: Vec<_> = (0..1 + rng.below(6))
                 .map(|_| random_column(&mut rng, rows))
                 .collect();
@@ -962,7 +954,7 @@ mod tests {
                 let some = start + rng.below((rows - start) as u64 + 1) as usize;
                 let some = projection_body_byte_len(view, start..some).unwrap();
                 for budget in [1 + rng.below(whole as u64 + 64) as usize, some, some - 1] {
-                    let found = max_rows_for_body_budget(view, start, budget, &mut sizes);
+                    let found = max_rows_for_body_budget(view, start, budget, &mut room);
                     let want = searched(view, start, budget);
                     assert_eq!(
                         found.map_err(String::from),

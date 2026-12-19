@@ -87,8 +87,12 @@ use wcol_exec::program::compute::Computed;
 #[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq)]
 pub enum WcolPhysicalPlan {
-    /// The footer answers alone: each aggregate's value, in order. No scan runs.
-    Footer { values: Vec<i64> },
+    /// The footer answers alone: each aggregate's value, in order, as the one row of an
+    /// ungrouped aggregate, which `limit` keeps or drops. No scan runs.
+    Footer {
+        values: Vec<i64>,
+        limit: Option<Limit>,
+    },
     /// Scans, and what runs after them.
     Scans(ScanPlan),
 }
@@ -171,7 +175,8 @@ pub fn lower_to_physical(
 
     check(logical)?;
     if let Some(values) = metadata_answer(logical, metadata)? {
-        return Ok(WcolPhysicalPlan::Footer { values });
+        let limit = logical.limit;
+        return Ok(WcolPhysicalPlan::Footer { values, limit });
     }
 
     let mut units = resolve(logical, metadata)?;

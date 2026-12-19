@@ -183,11 +183,6 @@ impl Shape {
         Ok(())
     }
 
-    /// The bytes the inputs of `rows` rows of `aggs` aggregates take.
-    pub(crate) fn bytes(&self, aggs: usize, rows: usize) -> usize {
-        1 + 2 * aggs + self.n + rows * self.row_bytes()
-    }
-
     /// The bytes a row adds: each slot's value and, when sent, its presence.
     pub(crate) fn row_bytes(&self) -> usize {
         self.kinds[..self.n]
@@ -196,31 +191,97 @@ impl Shape {
             .sum()
     }
 
-    /// Write `rows` of `inputs`, laid out by [`Shape::fill`] from them, at the start of `out`,
-    /// which holds [`Shape::bytes`] of them. Returns the bytes written.
-    pub(crate) fn write(&self, out: &mut [u8], inputs: &[(Input, i8)], rows: &[u32]) -> usize {
+    /// The bytes of the inputs' header, for `aggs` aggregates: the slots, each aggregate's slot
+    /// and constant, and each slot's kind.
+    pub(crate) fn head_bytes(&self, aggs: usize) -> usize {
+        1 + 2 * aggs + self.n
+    }
+
+    /// Write the header of `inputs`, laid out by [`Shape::fill`] from them, at the start of
+    /// `out`. Returns its bytes.
+    pub(crate) fn put_head(&self, out: &mut [u8], inputs: &[(Input, i8)]) -> usize {
         let (aggs, n) = (inputs.len(), self.n);
         out[0] = n as u8;
         for (a, &(_, offset)) in inputs.iter().enumerate() {
             out[1 + 2 * a] = self.slots[a];
             out[2 + 2 * a] = offset as u8;
         }
-        let mut at = 1 + 2 * aggs;
-        out[at..at + n].copy_from_slice(&self.kinds[..n]);
-        at += n;
-        for slot in 0..n {
-            let (kind, input) = (self.kinds[slot], inputs[self.sources[slot]].0);
-            // Without NULLS, no row of the batch is NULL there.
-            let present = present_of(input).filter(|_| kind & NULLS != 0);
-            if let Some(present) = present {
-                at += gather(&mut out[at..], rows, |row| [present[row]]);
-            }
-            if Kind::of(kind) != Some(Kind::Presence) {
-                at += put_values(&mut out[at..], input, present, rows);
-            }
-        }
-        at
+        out[1 + 2 * aggs..][..n].copy_from_slice(&self.kinds[..n]);
+        self.head_bytes(aggs)
     }
+
+    /// Whether rows of `inputs`, laid out by [`Shape::fill`] from them, can join the inputs
+    /// whose header is at the start of `head` ([`Shape::put_head`]): its slots and kinds, but
+    /// with a slot's presence sent there wherever one of these rows is NULL.
+    pub(crate) fn joins(&self, head: &[u8], inputs: &[(Input, i8)]) -> bool {
+        let (aggs, n) = (inputs.len(), self.n);
+        if head.len() < self.head_bytes(aggs) || usize::from(head[0]) != n {
+            return false;
+        }
+        let same_slots = inputs.iter().enumerate().all(|(a, &(_, offset))| {
+            head[1 + 2 * a] == self.slots[a] && head[2 + 2 * a] == offset as u8
+        });
+        let kinds = &head[1 + 2 * aggs..][..n];
+        same_slots
+            && kinds.iter().zip(&self.kinds[..n]).all(|(&sent, &kind)| {
+                sent & !NULLS == kind & !NULLS && (kind & NULLS == 0 || sent & NULLS != 0)
+            })
+    }
+
+    /// Write `rows` of `inputs`, which [`Shape::joins`] the inputs `section` starts with, as
+    /// its rows `at..`: each column has room for `cap` rows, and is laid out as the header says.
+    pub(crate) fn put_rows(
+        &self,
+        section: &mut [u8],
+        cap: usize,
+        at: usize,
+        inputs: &[(Input, i8)],
+        rows: &[u32],
+    ) {
+        let kinds = 1 + 2 * inputs.len();
+        let mut column = self.head_bytes(inputs.len());
+        for slot in 0..self.n {
+            let (kind, input) = (section[kinds + slot], inputs[self.sources[slot]].0);
+            // Without NULLS, no row of the frame is NULL there.
+            let present = present_of(input).filter(|_| kind & NULLS != 0);
+            let mut part = column;
+            if let Some(present) = present {
+                gather(&mut section[part + at..], rows, |row| [present[row]]);
+                part += cap;
+            }
+            if let Some(kind) = Kind::of(kind).filter(|&kind| kind != Kind::Presence) {
+                put_values(
+                    &mut section[part + at * kind.width()..],
+                    input,
+                    present,
+                    rows,
+                );
+            }
+            column += column_bytes(section[kinds + slot], cap);
+        }
+    }
+}
+
+/// Move the columns of the inputs `section` of `aggs` aggregates, each with room for `cap`
+/// rows ([`Shape::put_rows`]), to where inputs of `rows` rows have them. Returns the bytes
+/// those inputs take.
+pub(crate) fn compact(section: &mut [u8], aggs: usize, cap: usize, rows: usize) -> usize {
+    let head = 1 + 2 * aggs + usize::from(section[0]);
+    let kinds = 1 + 2 * aggs..head;
+    let (mut from, mut to) = (head, head);
+    for slot in kinds {
+        let kind = section[slot];
+        let width = Kind::of(kind).map_or(0, Kind::width);
+        let parts = [(kind & NULLS != 0, 1), (width > 0, width)];
+        for (_, width) in parts.into_iter().filter(|&(sent, _)| sent) {
+            // Each part moves down, or stays when the frame is full.
+            if from != to {
+                section.copy_within(from..from + rows * width, to);
+            }
+            (from, to) = (from + cap * width, to + rows * width);
+        }
+    }
+    to
 }
 
 /// The bytes a slot of kind byte `kind` takes for `rows` rows.

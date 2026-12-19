@@ -16,7 +16,7 @@ use wcol_parquet::{open_plan, Plan};
 fn shape(plan: &WcolPhysicalPlan) -> &Shape {
     match plan {
         WcolPhysicalPlan::Scans(plan) => &plan.shape,
-        WcolPhysicalPlan::Footer { values } => panic!("a footer answer: {values:?}"),
+        WcolPhysicalPlan::Footer { values, .. } => panic!("a footer answer: {values:?}"),
     }
 }
 

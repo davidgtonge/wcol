@@ -361,8 +361,12 @@ fn plan_graph(
     columns: &[ResultColumn],
 ) -> WcolResult<ExecutionPlan> {
     match plan {
-        WcolPhysicalPlan::Footer { values } => {
-            Ok(ExecutionPlan::Footer(row_frames(footer_row(values)?)?))
+        WcolPhysicalPlan::Footer { values, limit } => {
+            // The aggregate's one row, unless its limit drops it.
+            let rows = limit.map_or(1, |limit| limit.kept(1)) as usize;
+            Ok(ExecutionPlan::Footer(row_frames(footer_rows(
+                values, rows,
+            )?)?))
         }
         WcolPhysicalPlan::Scans(plan) => scan_graph(plan, table, batch_rows, config, columns),
     }
@@ -544,13 +548,13 @@ fn object_chunks(metadata: &ParquetMetadataCatalog, object: usize) -> &[ChunkMet
         .map_or(&[], |object| &object.chunks)
 }
 
-/// The footer's answer as one row: aggregate `i`'s value is column `i`, as in a finaliser's
-/// result row.
-fn footer_row(values: &[i64]) -> Result<OwnedWcolBatch, String> {
-    let mut row = OwnedWcolBatch::empty();
+/// The footer's answer as `rows` rows, its one or none: aggregate `i`'s value is column `i`, as
+/// in a finaliser's result row.
+fn footer_rows(values: &[i64], rows: usize) -> Result<OwnedWcolBatch, String> {
+    let mut batch = OwnedWcolBatch::empty();
     for (column, &value) in values.iter().enumerate() {
-        row.push_i64_column(column as u32, vec![value], vec![1]);
+        batch.push_i64_column(column as u32, vec![value; rows], vec![1; rows]);
     }
-    row.set_row_count(1).map_err(|err| err.to_string())?;
-    Ok(row)
+    batch.set_row_count(rows).map_err(|err| err.to_string())?;
+    Ok(batch)
 }

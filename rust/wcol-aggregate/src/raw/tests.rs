@@ -1,12 +1,27 @@
 use super::*;
 use crate::agg::NO_GROUP;
 use crate::columns::{Columns, Layout, Widths};
-use crate::frame::{self, DecodeError};
+use crate::frame::{self, DecodeError, RawRows};
 use crate::pack::Packing;
 use crate::schema::{Proofs, Schema};
 use crate::testutil::spec;
 
 type Edit = Box<dyn Fn(&mut Vec<u8>)>;
+
+impl Shape {
+    /// The bytes the inputs of `rows` rows of `aggs` aggregates take.
+    fn bytes(&self, aggs: usize, rows: usize) -> usize {
+        self.head_bytes(aggs) + rows * self.row_bytes()
+    }
+
+    /// Write `rows` of `inputs` at the start of `out` as the inputs of a frame of as many rows.
+    /// Returns their bytes.
+    fn write(&self, out: &mut [u8], inputs: &[(Input, i8)], rows: &[u32]) -> usize {
+        self.put_head(out, inputs);
+        self.put_rows(out, rows.len(), 0, inputs, rows);
+        self.bytes(inputs.len(), rows.len())
+    }
+}
 
 /// `rows` of `inputs` written as a Raw frame's inputs, checked, and decoded, in slices of
 /// `slice` rows: their states, a row of `aggs`' words each.
@@ -306,17 +321,36 @@ fn a_q32_row_is_28_bytes_and_opens_to_its_states() {
     let bytes = |n| frame::raw_bytes(&s, n, 12 * n, shape.bytes(3, n));
     assert_eq!(bytes(n) - bytes(0), 28 * n);
     let keys: Vec<[u8; 12]> = (0..n).map(|i| [i as u8; 12]).collect();
-    let mut out = vec![0; crate::stream::HEADER_BYTES + bytes(n)];
-    let len = frame::encode_raw(
-        &mut out,
-        &s,
-        9,
-        [n, 12 * n, shape.bytes(3, n)],
-        |i| (&keys[i][..], i as u64),
-        |p| shape.write(p, &inputs, &rows),
-    );
-    assert_eq!(len, out.len());
-    let payload = &out[crate::stream::HEADER_BYTES..];
+    // Opened with room for twice its rows, which join it in two parts, a frame closes to the
+    // frame of what it holds.
+    let room = RawRows {
+        rows: 2 * n,
+        key_bytes: 24 * n,
+    };
+    let mut out = vec![0; crate::stream::HEADER_BYTES + bytes(2 * n)];
+    let section = frame::raw_parts(&s, room)[3];
+    shape.put_head(&mut out[section..], &inputs);
+    let mut held = RawRows::default();
+    for part in [0..2, 2..n] {
+        let keyed = part.clone().map(|i| (&keys[i][..], i as u64));
+        let joined = frame::put_raw_keys(&mut out, &s, room, held, keyed);
+        shape.put_rows(
+            &mut out[section..],
+            room.rows,
+            held.rows,
+            &inputs,
+            &rows[part],
+        );
+        held = joined;
+    }
+    let full = RawRows {
+        rows: n,
+        key_bytes: 12 * n,
+    };
+    assert_eq!(held, full);
+    let len = frame::close_raw(&mut out, &s, room, held, 9);
+    assert_eq!(len, crate::stream::HEADER_BYTES + bytes(n));
+    let payload = &out[crate::stream::HEADER_BYTES..len];
     let header = frame::open(payload, &s).unwrap();
     assert_eq!((header.rows, header.passed_rows), (n, 9));
     assert!(header.sketches(payload).is_empty());

@@ -313,7 +313,7 @@ pub trait Rows {
     /// a store at a time. Returns the key bytes.
     fn put_keys(&self, ends: &mut [u8], bytes: &mut [u8], hashes: &mut [u8]) -> usize {
         let keyed = (0..self.count()).map(|i| (self.key(i), self.hash(i)));
-        put_keyed(keyed, ends, bytes, hashes)
+        put_keyed(keyed, ends, bytes, 0, hashes)
     }
 }
 
@@ -511,16 +511,18 @@ fn put_keys(
     8 * n + offsets_bytes(schema, n) + key_bytes
 }
 
-/// Put `keyed`'s keys end to end in `bytes`, each one's end after it, a little-endian `u32`, in
-/// `ends` while it has room, and each one's hash, little-endian, in `hashes`: how a frame and a
-/// spill block lay keys out. Returns the key bytes.
+/// Put `keyed`'s keys end to end in `bytes`, after the `held` bytes of keys there, each one's
+/// end after it, a little-endian `u32`, in `ends` while it has room, and each one's hash,
+/// little-endian, in `hashes`: how a frame and a spill block lay keys out. Returns the key
+/// bytes.
 pub(crate) fn put_keyed<'k>(
     keyed: impl Iterator<Item = (&'k [u8], u64)>,
     ends: &mut [u8],
     bytes: &mut [u8],
+    held: usize,
     hashes: &mut [u8],
 ) -> usize {
-    let (mut end, mut ends) = (0, ends.chunks_exact_mut(4));
+    let (mut end, mut ends) = (held, ends.chunks_exact_mut(4));
     for ((key, hash), to) in keyed.zip(hashes.chunks_exact_mut(8)) {
         to.copy_from_slice(&hash.to_le_bytes());
         copy_short(&mut bytes[end..end + key.len()], key);
@@ -533,29 +535,123 @@ pub(crate) fn put_keyed<'k>(
     end
 }
 
-/// Write the forwarded rows a Raw frame of `schema` holds at the start of `out`: `counts` are
-/// its rows, their keys' bytes and their inputs' bytes; `keyed(i)` is key `i`, as `schema`
-/// stores it, and its hash, and `inputs` writes the inputs ([`crate::raw::Shape::write`]).
-/// Returns its length.
-pub(crate) fn encode_raw<'k>(
+/// A Raw frame's rows and their keys' bytes: what one holds, or has room for while it is open
+/// in its slot, filling with forwarded rows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct RawRows {
+    pub rows: usize,
+    pub key_bytes: usize,
+}
+
+/// Where a Raw frame of `schema` with room for `rows` has its parts, from the start of its
+/// slot: its keys' hashes, their offsets, the keys and the inputs. A frame that holds as many
+/// rows has them there too.
+pub(crate) fn raw_parts(schema: &Schema, rows: RawRows) -> [usize; 4] {
+    let hashes = HEADER_BYTES + HEADER;
+    let offsets = hashes + 8 * rows.rows;
+    let keys = offsets + offsets_bytes(schema, rows.rows);
+    [hashes, offsets, keys, keys + rows.key_bytes]
+}
+
+/// The room a Raw frame of `schema` opened in `payload` bytes leaves for rows whose inputs'
+/// header is `head` bytes and whose inputs take `row` bytes a row, keys `key_len` bytes on
+/// average: as many rows as fit, and the rest for keys. `None` when not one row fits.
+pub(crate) fn raw_room(
+    schema: &Schema,
+    payload: usize,
+    head: usize,
+    row: usize,
+    key_len: usize,
+) -> Option<RawRows> {
+    let free = payload.checked_sub(HEADER + offsets_bytes(schema, 0) + head)?;
+    let row = 8 + offsets_bytes(schema, 1) - offsets_bytes(schema, 0) + row;
+    let rows = (free / (row + key_len)).max(1);
+    let key_bytes = match schema.packing() {
+        Packing::Fixed(fixed) => rows * fixed.key_len(),
+        Packing::Canonical => free.checked_sub(rows * row)?,
+    };
+    Some(RawRows { rows, key_bytes }).filter(|_| rows * row + key_bytes <= free)
+}
+
+/// Add `keyed`'s keys, each as `schema` stores it, and their hashes, to the open Raw frame in
+/// `out`, which has room for `room` and holds `held`, as many as fit. Returns what it then
+/// holds.
+pub(crate) fn put_raw_keys<'k>(
     out: &mut [u8],
     schema: &Schema,
-    passed: u64,
-    counts: [usize; 3],
-    keyed: impl Fn(usize) -> (&'k [u8], u64),
-    inputs: impl FnOnce(&mut [u8]) -> usize,
-) -> usize {
-    let [n, key_bytes, input_bytes] = counts;
-    let len = raw_bytes(schema, n, key_bytes, input_bytes);
-    debug_assert!(len <= MAX_PAYLOAD);
-    let p = &mut out[HEADER_BYTES..][..len];
-    put_header(p, schema, RAW, Label::NONE, passed, counts);
-    let keys = |ends: &mut [u8], bytes: &mut [u8], hashes: &mut [u8]| {
-        put_keyed((0..n).map(keyed), ends, bytes, hashes)
+    room: RawRows,
+    held: RawRows,
+    keyed: impl ExactSizeIterator<Item = (&'k [u8], u64)> + Clone,
+) -> RawRows {
+    let rows = keyed.len().min(room.rows - held.rows);
+    let n = match schema.packing() {
+        // The room has a key's bytes for each row.
+        Packing::Fixed(_) => rows,
+        Packing::Canonical => {
+            let free = room.key_bytes - held.key_bytes;
+            let mut bytes = 0;
+            keyed
+                .clone()
+                .take(rows)
+                .take_while(|(key, _)| {
+                    bytes += key.len();
+                    bytes <= free
+                })
+                .count()
+        }
     };
-    let at = HEADER + put_keys(&mut p[HEADER..], schema, [n, key_bytes], keys);
-    let written = inputs(&mut p[at..]);
-    debug_assert_eq!(written, input_bytes);
+    let [hashes, offsets, keys, _] = raw_parts(schema, room);
+    let (head, bytes) = out.split_at_mut(keys);
+    let (head, ends) = head.split_at_mut(offsets);
+    let ends = match offsets_bytes(schema, 0) {
+        0 => &mut [][..],
+        _ => {
+            if held.rows == 0 {
+                ends[..4].fill(0);
+            }
+            &mut ends[4 * (held.rows + 1)..][..4 * n]
+        }
+    };
+    let hashes = &mut head[hashes + 8 * held.rows..][..8 * n];
+    let bytes = &mut bytes[..room.key_bytes];
+    RawRows {
+        rows: held.rows + n,
+        // `hashes` has room for `n`, so the first `n` are put.
+        key_bytes: put_keyed(keyed, ends, bytes, held.key_bytes, hashes),
+    }
+}
+
+/// Close the open Raw frame of `schema` in `out`, which has room for `room` and holds `held`:
+/// move each part down to where a frame of what it holds has it, and head it, with `passed`
+/// rows. Returns its length.
+pub(crate) fn close_raw(
+    out: &mut [u8],
+    schema: &Schema,
+    room: RawRows,
+    held: RawRows,
+    passed: u64,
+) -> usize {
+    let (from, to) = (raw_parts(schema, room), raw_parts(schema, held));
+    let aggs = schema.aggs().len();
+    let inputs = raw::compact(&mut out[from[3]..], aggs, room.rows, held.rows);
+    let lens = [offsets_bytes(schema, held.rows), held.key_bytes, inputs];
+    // Each part moves down, after the one before it, so none is written over before it moves.
+    for ((from, to), len) in from[1..].iter().zip(&to[1..]).zip(lens) {
+        if from != to {
+            out.copy_within(*from..from + len, *to);
+        }
+    }
+    let len = raw_bytes(schema, held.rows, held.key_bytes, inputs);
+    debug_assert!(len <= MAX_PAYLOAD);
+    let counts = [held.rows, held.key_bytes, inputs];
+    put_header(
+        &mut out[HEADER_BYTES..],
+        schema,
+        RAW,
+        Label::NONE,
+        passed,
+        counts,
+    );
     write_header(out, FrameKind::Partial, len);
     HEADER_BYTES + len
 }

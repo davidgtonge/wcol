@@ -48,6 +48,8 @@ pub enum PlanError {
     UnknownColumn,
     #[error("a text literal is compared with a numeric column")]
     TextForNumber,
+    #[error("a number literal is compared with a text column")]
+    NumberForText,
 }
 
 /// Plan `query` against `columns`: what it asks of its table, and its result columns, named by
@@ -900,24 +902,27 @@ fn collect_filters_impl<'a>(
     Ok(())
 }
 
-/// `a < b` is `b > a`.
-/// A `'YYYY-MM-DD'` literal against a numeric column means days since 1970-01-01, the
-/// storage of Parquet `DATE` (and ClickBench `EventDate`). `'NaN'` and `'inf'` pass through
-/// for float columns. Any other text against a number is refused: the executor cannot
-/// compare them, and would otherwise match nothing.
+/// `value` as column `column` compares with it. A `'YYYY-MM-DD'` literal against a numeric
+/// column means days since 1970-01-01, the storage of Parquet `DATE` (and ClickBench
+/// `EventDate`). `'NaN'` and `'inf'` pass through for float columns. Any other text against a
+/// number, and any number against text, is refused: DuckDB casts one to the other's type, or
+/// refuses, and the executor compares neither.
 fn literal_for_column(
     value: Literal,
     column: u32,
     columns: &[Column<'_>],
 ) -> Result<Literal, PlanError> {
-    match &value {
-        Literal::Text(text) if column_kind(column, columns) == Some(ColumnKind::Number) => {
+    match (&value, column_kind(column, columns)) {
+        (Literal::Text(text), Some(ColumnKind::Number)) => {
             if float_text_literal(text).is_some() {
                 return Ok(value);
             }
             date_days(text)
                 .map(Literal::Int)
                 .ok_or(PlanError::TextForNumber)
+        }
+        (Literal::Int(_) | Literal::Float(_), Some(ColumnKind::Text)) => {
+            Err(PlanError::NumberForText)
         }
         _ => Ok(value),
     }
@@ -1238,6 +1243,40 @@ mod tests {
         ] {
             assert_eq!(plan(sql).err(), Some(PlanError::TextForNumber), "{sql}");
         }
+    }
+
+    /// A number against a text column is refused as text against a number is: DuckDB casts
+    /// the text to a number (`'05' = 5`), or refuses a range, and WCOL compares no text with
+    /// a number. Wherever a comparison is planned: a filter's, its IN lists', or a CASE's.
+    #[test]
+    fn a_number_against_text_is_refused() {
+        for sql in [
+            "SELECT COUNT(*) FROM hits WHERE URL = 5",
+            "SELECT COUNT(*) FROM hits WHERE URL <> 5",
+            "SELECT COUNT(*) FROM hits WHERE URL > 5",
+            "SELECT COUNT(*) FROM hits WHERE URL <= -5",
+            "SELECT COUNT(*) FROM hits WHERE URL = 5.5",
+            "SELECT COUNT(*) FROM hits WHERE 5 = URL",
+            "SELECT COUNT(*) FROM hits WHERE CounterID = 1 AND URL >= 1e3",
+            "SELECT COUNT(*) FROM hits WHERE URL IN (5, 7)",
+            "SELECT COUNT(*) FROM hits WHERE URL IN ('5', 5)",
+            "SELECT COUNT(*) FROM hits WHERE URL NOT IN (5)",
+            "SELECT CASE WHEN URL = 5 THEN URL END AS s, COUNT(*) FROM hits GROUP BY s",
+            "SELECT CASE WHEN URL IN (5) THEN URL ELSE '' END AS s, COUNT(*) FROM hits \
+             GROUP BY s",
+        ] {
+            assert_eq!(plan(sql).err(), Some(PlanError::NumberForText), "{sql}");
+        }
+        assert_eq!(
+            plan("SELECT COUNT(*) FROM hits WHERE URL IN ('5', '7')")
+                .unwrap()
+                .filter,
+            vec![Predicate::In {
+                column: 2,
+                values: vec![Literal::Text("5".into()), Literal::Text("7".into())],
+                negated: false,
+            }]
+        );
     }
 
     #[test]

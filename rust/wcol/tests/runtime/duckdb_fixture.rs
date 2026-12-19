@@ -202,6 +202,34 @@ fn a_length_counts_characters_and_a_strlen_bytes() {
     }
 }
 
+/// A text column compared with a number is refused as it is planned, as a number column
+/// compared with text is. DuckDB casts the text (`code = 5` holds for '5' and '05', 6 rows;
+/// `code <> 5` for 3; `code IN (5, 7)` for 9) or refuses a range; WCOL compares no text with a
+/// number, and answered 0, 3 and 0 before. Text against text runs.
+#[test]
+fn a_text_column_against_a_number_is_refused_as_planned() {
+    let file = std::fs::read(fixture_path(TEXT)).unwrap();
+    for sql in [
+        "SELECT COUNT(*) FROM t WHERE code = 5",
+        "SELECT COUNT(*) FROM t WHERE code <> 5",
+        "SELECT COUNT(*) FROM t WHERE code IN (5, 7)",
+        "SELECT COUNT(*) FROM t WHERE code NOT IN (5)",
+        "SELECT COUNT(*) FROM t WHERE code > 5",
+        "SELECT COUNT(*) FROM t WHERE 5.0 = code",
+        "SELECT CASE WHEN code = 5 THEN p END AS k, COUNT(*) FROM t GROUP BY k",
+    ] {
+        let err = plan(&json_body(sql, ""), &[&file], 1, 1024)
+            .err()
+            .unwrap_or_else(|| panic!("{sql} was planned"));
+        assert!(
+            err.contains("a number literal is compared with a text column"),
+            "{sql}: {err}"
+        );
+    }
+    let sql = "SELECT COUNT(*) FROM t WHERE code = '5'";
+    assert_eq!(rows(TEXT, sql, 1024), [json!([3])]);
+}
+
 /// `duckdb_limits.parquet`'s rows, written by DuckDB from `range(30)`: for each `i`, `g` is
 /// `i % 3` (BIGINT); `s` (SMALLINT) is 32767 for even `i` and -32768 for odd, NULL where `g`
 /// is 2; `b` (BIGINT) is `i64::MAX - i` for even `i` and `i64::MIN + i` for odd, NULL where

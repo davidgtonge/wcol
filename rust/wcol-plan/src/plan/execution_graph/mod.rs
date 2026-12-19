@@ -16,15 +16,18 @@ use wcol_exec::transport::stream_pool::{MAX_STREAM_INPUT_PORTS, MAX_STREAM_OUTPU
 /// One node isolate may attach at most this many ingress/egress streams (`createStreamPool`):
 /// a graph that needs more is refused.
 fn check_stream_pool_layout(inputs: u32, outputs: u32, role: &str) -> WcolResult<()> {
-    let refuse = |message| Err(WcolError::new(ErrorClass::Refused, message));
     if inputs as usize > MAX_STREAM_INPUT_PORTS {
-        return refuse(format!(
-            "{role} needs {inputs} input streams; host limit is {MAX_STREAM_INPUT_PORTS}"
+        return Err(WcolError::new(
+            ErrorClass::Refused,
+            format!("{role} needs {inputs} input streams; host limit is {MAX_STREAM_INPUT_PORTS}"),
         ));
     }
     if outputs as usize > MAX_STREAM_OUTPUT_PORTS {
-        return refuse(format!(
-            "{role} needs {outputs} output streams; host limit is {MAX_STREAM_OUTPUT_PORTS}"
+        return Err(WcolError::new(
+            ErrorClass::Refused,
+            format!(
+                "{role} needs {outputs} output streams; host limit is {MAX_STREAM_OUTPUT_PORTS}"
+            ),
         ));
     }
     Ok(())

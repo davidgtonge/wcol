@@ -126,6 +126,10 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
     ("LIST and STRUCT columns", &["P12", "P13"]),
     ("LZ4_RAW and Brotli pages", &["P05", "P06"]),
     ("BYTE_STREAM_SPLIT floats", &["P10b"]),
+    (
+        "a text range or a text NOT IN the scan's fused filter does not run",
+        &["F12", "F12b", "F31", "F31b", "F31c", "F31d"],
+    ),
 ];
 
 /// Cases of pages a build decodes only with one of `wcol-parquet`'s codec features, a known gap
@@ -154,11 +158,6 @@ const KNOWN_WRONG: &[(&str, &[&str])] = &[
 
 /// Cases the test does not run, each failing with an error that is not a refusal.
 const NOT_RUN: &[(&str, &[&str])] = &[
-    (
-        "the batch kernel cannot run a text range or a text NOT IN left after the fused \
-         filter, and the scan fails to open with an unclassed error",
-        &["F12", "F12b", "F31", "F31b", "F31c", "F31d"],
-    ),
     (
         "LIKE on a number fails when the scan opens, unclassed",
         &["F83"],

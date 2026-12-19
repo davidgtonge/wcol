@@ -957,8 +957,8 @@ mod tests {
                     let found = max_rows_for_body_budget(view, start, budget, &mut room);
                     let want = searched(view, start, budget);
                     assert_eq!(
-                        found.map_err(String::from),
-                        want.map_err(String::from),
+                        found.map_err(|err| err.as_str().to_owned()),
+                        want.map_err(|err| err.as_str().to_owned()),
                         "rows {start}..{rows}, budget {budget}"
                     );
                 }

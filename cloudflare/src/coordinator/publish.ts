@@ -1,46 +1,68 @@
+/**
+ * Publishing an attempt's result, the job's commit, as a recoverable state transition. The
+ * attempt stages its result under its own key, marks the job `publishing` it, then writes the
+ * published object create-once and completes the job. From the mark on, the job's result is
+ * that staged body: a retry or recovery finishes publishing it (`finishPublication`) rather
+ * than running another attempt, whose result could never match what may already be published.
+ */
 import type { OutputLayout } from "../../../src/runtime/coordinator/execution-graph.ts";
 import type { ObjectPart } from "../../../src/runtime/coordinator/run-graph.ts";
+import { WcolError } from "../../../src/runtime/error-class.ts";
 import { r2Bucket } from "../node/node.ts";
+import type { R2OutputBucket } from "../r2.ts";
+import { updateAttempt } from "./ledger.ts";
+import { outputBucket } from "./plan.ts";
 import { jobEnded } from "./sweep.ts";
 import {
-  authoritativeManifestKey,
   type GraphJobContext,
   type GraphJobRecord,
+  type JobDescriptor,
+  manifestKey,
+  manifestParts,
+  modelKey,
   type ModelTrainingSummary,
-  jobKey,
   pointerKey,
-  requireJobRecord,
 } from "./record.ts";
 
-/** Create-once pointer: the existing body is this attempt's manifest, or it belongs to someone else. */
+/** Where a job publishes its result: from its descriptor, so recovery publishes to the same place. */
+export type Publication = { kind: "parquet"; bucket: string; prefix: string } | { kind: "model"; name: string };
+
+export function publicationOf(descriptor: JobDescriptor): Publication {
+  if (descriptor.kind === "parquet" && descriptor.bucket && descriptor.prefix !== undefined) {
+    return { kind: "parquet", bucket: descriptor.bucket, prefix: descriptor.prefix };
+  }
+  if (descriptor.kind === "model" && descriptor.modelName) return { kind: "model", name: descriptor.modelName };
+  throw new WcolError("bug", `a ${descriptor.kind} job has no publication`);
+}
+
+/**
+ * Create-once pointer: the existing body is this attempt's manifest, or it belongs to someone
+ * else. The manifest names its attempt itself: an export of no parts has no part to name it.
+ */
 export function publishedPointerMatches(body: string, jobId: string, attempt: number): boolean {
   try {
-    const parsed = JSON.parse(body) as { jobId?: string; parts?: { attempt?: number }[] };
-    return (
-      parsed.jobId === jobId &&
-      Array.isArray(parsed.parts) &&
-      parsed.parts.length > 0 &&
-      parsed.parts.every((part) => part.attempt === attempt)
-    );
+    const parsed = JSON.parse(body) as { jobId?: string; attempt?: number };
+    return parsed.jobId === jobId && parsed.attempt === attempt;
   } catch {
     return false;
   }
 }
 
+const stagedModelKey = (jobId: string, attempt: number) => `_jobs/${jobId}/a${attempt}/model.json`;
+
+/** Whether `attempt` completed the job by publishing `outputs` as a Parquet export. */
 export async function publishParquet(
   ctx: GraphJobContext,
   job: GraphJobRecord,
-  prefix: string,
-  bucketName: string,
+  publication: Extract<Publication, { kind: "parquet" }>,
   outputs: ObjectPart[],
   attempt: number,
   layout?: OutputLayout,
   resultKey?: string,
-): Promise<void> {
-  const current = requireJobRecord(await ctx.store.get(jobKey(job.jobId)));
-  if (current.executionAttempt !== attempt || current.state === "completed" || current.state === "failed") return;
+): Promise<boolean> {
   const manifest = {
     jobId: job.jobId,
+    attempt,
     publishedAt: new Date().toISOString(),
     format: "parquet" as const,
     layout: layout ?? (outputs.length > 1 ? "partitioned" : "single_file"),
@@ -54,94 +76,171 @@ export async function publishParquet(
       attempt,
     })),
   };
-  const key = authoritativeManifestKey(job.jobId);
-  const bucket = r2Bucket(ctx.env, bucketName);
-  const body = JSON.stringify(manifest);
-  await bucket.put(key, body);
-  const pointer = pointerKey(prefix);
-  const created = await bucket.put(pointer, body, { onlyIf: { etagDoesNotMatch: "*" } });
-  if (created == null) {
-    const existing = await bucket.get(pointer);
-    const text = existing && existing.body != null ? await existing.text() : "";
-    if (!publishedPointerMatches(text, job.jobId, attempt)) {
-      throw new Error("published pointer already exists for a different result");
-    }
-  }
-  let committed = false;
-  await ctx.transaction(async (txn) => {
-    const record = requireJobRecord(await txn.get(jobKey(job.jobId)));
-    if (record.executionAttempt !== attempt || record.state === "completed" || record.state === "failed") return;
-    record.manifestKey = key;
-    record.outputObjects = outputs.length;
-    record.outputBytes = outputs.reduce((n, part) => n + part.bytes, 0);
-    record.state = "completed";
-    record.leaseUntil = 0;
-    record.updatedAt = Date.now();
-    await txn.put(jobKey(job.jobId), record);
-    committed = true;
-  });
-  if (committed) await jobEnded(ctx, job.jobId, outputs.map((part) => part.objectKey));
+  const bucket = r2Bucket(ctx.env, publication.bucket);
+  const staged = await putOnce(bucket, manifestKey(job.jobId, attempt), JSON.stringify(manifest));
+  return publish(ctx, job.jobId, attempt, publication, staged);
 }
 
+/** Whether `attempt` completed the job by publishing its model. */
 export async function publishModel(
   ctx: GraphJobContext,
   job: GraphJobRecord,
   attempt: number,
-  name: string,
+  publication: Extract<Publication, { kind: "model" }>,
   artifact: { centroids: number[]; features: string[]; means: number[]; scales: number[]; options: Record<string, number> },
   summary: ModelTrainingSummary,
-): Promise<void> {
-  if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) throw new Error("invalid model name");
+): Promise<boolean> {
+  if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(publication.name)) throw new WcolError("bad_input", "invalid model name");
   if (!Number.isInteger(summary.iterations) || summary.iterations < 0 || !Number.isFinite(summary.inertia) || summary.inertia < 0) {
-    throw new Error("invalid model training summary");
+    throw new WcolError("bug", "invalid model training summary");
   }
-  const current = requireJobRecord(await ctx.store.get(jobKey(job.jobId)));
-  if (current.executionAttempt !== attempt || current.state === "completed" || current.state === "failed") return;
-  const key = `_models/${name}/model.json`;
   const body = JSON.stringify({ formatVersion: 1, ...artifact, training: summary, jobId: job.jobId });
-  const bucket = ctx.env.OUTPUT;
-  if (!bucket) throw new Error("R2 output binding is missing");
+  const staged = await putOnce(outputBucket(ctx.env), stagedModelKey(job.jobId, attempt), body);
+  return publish(ctx, job.jobId, attempt, publication, staged);
+}
+
+/** Mark the job publishing `attempt`'s staged body, then publish it. Whether the job completed. */
+async function publish(ctx: GraphJobContext, jobId: string, attempt: number, publication: Publication, staged: string): Promise<boolean> {
+  const marked = await updateAttempt(ctx, jobId, attempt, (record) => {
+    record.publishing = attempt;
+  });
+  return marked !== undefined && (await finishPublication(ctx, marked, publication, staged));
+}
+
+/**
+ * Publish the body the job's `publishing` attempt staged, then complete the job. Idempotent:
+ * the published object is create-once and must already be this attempt's, and the completion
+ * is fenced on the attempt. Whether the job completed.
+ */
+export async function finishPublication(
+  ctx: GraphJobContext,
+  record: GraphJobRecord,
+  publication: Publication,
+  staged?: string,
+): Promise<boolean> {
+  const attempt = record.publishing;
+  if (attempt === undefined) throw new WcolError("bug", `job ${record.jobId} is not publishing`);
+  switch (publication.kind) {
+    case "parquet":
+      return finishParquet(ctx, record.jobId, attempt, publication, staged);
+    case "model":
+      return finishModel(ctx, record.jobId, attempt, publication, staged);
+  }
+}
+
+async function finishParquet(
+  ctx: GraphJobContext,
+  jobId: string,
+  attempt: number,
+  { bucket: name, prefix }: Extract<Publication, { kind: "parquet" }>,
+  staged: string | undefined,
+): Promise<boolean> {
+  const bucket = r2Bucket(ctx.env, name);
+  const key = manifestKey(jobId, attempt);
+  const pointer = pointerKey(prefix);
+  const ours = (text: string) => publishedPointerMatches(text, jobId, attempt);
+  const body = staged ?? (await stagedBody(bucket, key, pointer, (_published, text) => ours(text)));
+  const created = await bucket.put(pointer, body, { onlyIf: { etagDoesNotMatch: "*" } });
+  if (created == null) {
+    const existing = await bucket.get(pointer);
+    if (!ours(existing && existing.body != null ? await existing.text() : "")) {
+      throw new WcolError("bad_input", `published pointer ${pointer} already exists for a different result`);
+    }
+  }
+  const parts = manifestParts(body);
+  return complete(
+    ctx,
+    jobId,
+    attempt,
+    (record) => {
+      record.manifestKey = key;
+      record.outputObjects = parts.length;
+      record.outputBytes = parts.reduce((n, part) => n + part.bytes, 0);
+    },
+    parts.map((part) => part.objectKey),
+  );
+}
+
+async function finishModel(
+  ctx: GraphJobContext,
+  jobId: string,
+  attempt: number,
+  { name }: Extract<Publication, { kind: "model" }>,
+  staged: string | undefined,
+): Promise<boolean> {
+  const bucket = outputBucket(ctx.env);
+  const key = modelKey(name);
+  const ours = (published: { customMetadata?: Record<string, string> }) => published.customMetadata?.wcolJobId === jobId;
+  const body = staged ?? (await stagedBody(bucket, stagedModelKey(jobId, attempt), key, ours));
   const created = await bucket.put(key, body, {
     onlyIf: { etagDoesNotMatch: "*" },
-    customMetadata: { wcolJobId: job.jobId, modelFormatVersion: "1" },
+    customMetadata: { wcolJobId: jobId, modelFormatVersion: "1" },
     httpMetadata: { contentType: "application/json" },
   });
   if (created == null) {
     const existing = await bucket.get(key);
-    if (existing?.customMetadata?.wcolJobId !== job.jobId) {
-      throw new Error(`model ${name} already exists`);
-    }
+    if (!existing || !ours(existing)) throw new WcolError("bad_input", `model ${name} already exists`);
   }
-  let committed = false;
-  await ctx.transaction(async (txn) => {
-    const record = requireJobRecord(await txn.get(jobKey(job.jobId)));
-    if (record.executionAttempt !== attempt || record.state === "completed" || record.state === "failed") return;
-    record.modelName = name;
-    record.modelKey = key;
-    record.modelSummary = summary;
-    record.state = "completed";
-    record.leaseUntil = 0;
-    record.updatedAt = Date.now();
-    delete record.error;
-    await txn.put(jobKey(job.jobId), record);
-    committed = true;
-  });
-  if (committed) await jobEnded(ctx, job.jobId, []);
+  const { training } = JSON.parse(body) as { training: ModelTrainingSummary };
+  return complete(
+    ctx,
+    jobId,
+    attempt,
+    (record) => {
+      record.modelName = name;
+      record.modelKey = key;
+      record.modelSummary = training;
+    },
+    [],
+  );
 }
 
-export async function failJob(ctx: GraphJobContext, jobId: string, message: string): Promise<void> {
-  let failed = false;
-  await ctx.transaction(async (txn) => {
-    const current = (await txn.get(jobKey(jobId))) as GraphJobRecord | undefined;
-    if (!current || current.state === "completed") return;
-    failed = current.state !== "failed";
-    current.state = "failed";
-    current.error = message.slice(0, 500);
-    current.updatedAt = Date.now();
-    current.leaseUntil = 0;
-    await txn.put(jobKey(jobId), current);
+/** Complete the job as `attempt`, which holds it, and end it keeping `outputs`. Whether it did. */
+async function complete(
+  ctx: GraphJobContext,
+  jobId: string,
+  attempt: number,
+  result: (record: GraphJobRecord) => void,
+  outputs: string[],
+): Promise<boolean> {
+  const completed = await updateAttempt(ctx, jobId, attempt, (record) => {
+    result(record);
+    record.state = "completed";
+    record.leaseUntil = 0;
+    delete record.publishing;
+    delete record.error;
+    delete record.errorClass;
   });
-  // Sweep only on the transition: a completed job's outputs are its result.
-  if (failed) await jobEnded(ctx, jobId, []);
-  else await ctx.deleteAlarm().catch(() => {});
+  if (completed) await jobEnded(ctx, jobId, async () => outputs);
+  return completed !== undefined;
+}
+
+/** Put `body` at `key` unless something is there; the body there. */
+async function putOnce(bucket: R2OutputBucket, key: string, body: string): Promise<string> {
+  if ((await bucket.put(key, body, { onlyIf: { etagDoesNotMatch: "*" } })) != null) return body;
+  const existing = await bucket.get(key);
+  if (!existing || existing.body == null) throw new Error(`${key} is missing after a create-once put found it`);
+  return existing.text();
+}
+
+/**
+ * The body staged at `staged`. A publishing job's staged body is never deleted, so when it is
+ * missing only the published object, if it is this attempt's, can stand in: it is staged
+ * again from that. Anything else is a bug, which no retry mends. `ours` is given the published
+ * object's body as read: an R2 body is read once.
+ */
+async function stagedBody(
+  bucket: R2OutputBucket,
+  staged: string,
+  published: string,
+  ours: (published: { customMetadata?: Record<string, string> }, body: string) => boolean,
+): Promise<string> {
+  const found = await bucket.get(staged);
+  if (found && found.body != null) return found.text();
+  const existing = await bucket.get(published);
+  const body = existing && existing.body != null ? await existing.text() : undefined;
+  if (!existing || body === undefined || !ours(existing, body)) {
+    throw new WcolError("bug", `staged ${staged} is missing, and ${published} is not its publication`);
+  }
+  return putOnce(bucket, staged, body);
 }

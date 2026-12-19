@@ -151,9 +151,9 @@ fn run_part(
     let files = job
         .sources
         .iter()
-        .map(|path| File::open(path).map_err(|err| format!("{}: {err}", path.display())))
+        .map(|path| File::open(path).map_err(|err| format!("opening {}: {err}", path.display())))
         .collect::<Result<Vec<File>, String>>()
-        .map_err(NativeError::Graph)?;
+        .map_err(NativeError::Host)?;
     let sources: Vec<Source> = files.iter().map(Source::File).collect();
     let bells: Vec<Arc<Bell>> = peers
         .iter()
@@ -190,7 +190,7 @@ fn run_part(
     std::thread::Builder::new()
         .name("probes".into())
         .spawn(move || answer(probes, events, watched))
-        .map_err(|err| NativeError::Graph(format!("starting probes: {err}")))?;
+        .map_err(|err| NativeError::Host(format!("starting probes: {err}")))?;
     for crossing in crossings {
         let process = crossing.process;
         links
@@ -204,7 +204,7 @@ fn run_part(
         .flatten()
         .map(Link::start)
         .collect::<Result<Vec<_>, _>>()
-        .map_err(|err| NativeError::Graph(format!("starting a link: {err}")))?;
+        .map_err(|err| NativeError::Host(format!("starting a link: {err}")))?;
     let run = run_threads(prepared, &sources, threads, Some(outside))?;
     for bell in &bells {
         bell.over();
@@ -216,7 +216,7 @@ fn run_part(
     {
         let link = thread
             .join()
-            .map_err(|_| NativeError::Graph("a link's thread panicked".into()))?;
+            .map_err(|_| NativeError::Host("a link's thread panicked".into()))?;
         traffic.absorb(link?);
     }
     for bell in &bells {

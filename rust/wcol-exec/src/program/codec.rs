@@ -466,7 +466,7 @@ pub fn decode_schema_inputs(
     let agg_bytes = cur.u32()? as usize;
     let mut agg_cur = cur.bytes(agg_bytes)?;
     let aggregates = read_list(&mut agg_cur, decode_agg)
-        .map_err(|err| WcolError::msg(format!("aggregate: {err:?}")))?;
+        .map_err(|err| WcolError::from(format!("aggregate: {err:?}")))?;
     if !agg_cur.is_empty() {
         return Err(WcolError::from("trailing bytes in aggregates"));
     }
@@ -499,6 +499,6 @@ pub fn decode_count_bound(cur: &mut PlanCursor<'_>) -> WcolResult<Option<CountBo
             min: cur.u64()?,
             max: cur.u64()?,
         }),
-        tag => return Err(WcolError::msg(format!("count bound tag {tag}"))),
+        tag => return Err(WcolError::from(format!("count bound tag {tag}"))),
     })
 }

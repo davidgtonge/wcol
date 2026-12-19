@@ -23,7 +23,7 @@ pub fn owned_batch_from_projection_body_with_dicts(
     }
     let mut batch = decode_projection(&body[13..13 + body_len], |id| {
         dicts.get(&(scope, id)).cloned().ok_or_else(|| {
-            WcolError::msg(format!(
+            WcolError::from(format!(
                 "dictionary frame missing for column {id} in scope {scope}"
             ))
         })

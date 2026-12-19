@@ -5,7 +5,7 @@ use std::mem;
 use std::ops::Range;
 
 use crate::batch::emptied_views;
-use crate::error::{WcolError, WcolResult};
+use crate::error::{ErrorClass, WcolError, WcolResult};
 
 use super::wcs_projection::owned_batch_from_projection_body_with_dicts;
 use crate::dictionary_frame::{apply_dictionary_payload, dictionary_chunk, write_dictionary_chunk};
@@ -188,7 +188,7 @@ impl RowBatchWcsEgress {
         }
         self.views = emptied_views(columns);
         if !self.plain.is_empty() {
-            batch.expand_dicts(&self.plain).map_err(WcolError::msg)?;
+            batch.expand_dicts(&self.plain).map_err(WcolError::from)?;
         }
         Ok(())
     }
@@ -243,7 +243,7 @@ impl RowBatchWcsEgress {
                 }
             }
             if !added.is_empty() {
-                let chunk = dict.subset(&added).map_err(WcolError::msg)?;
+                let chunk = dict.subset(&added).map_err(WcolError::from)?;
                 chunks.push((chunk, base));
             }
             Ok(())
@@ -437,7 +437,7 @@ fn lay_out_rows(
     *views = emptied_views(columns);
     let payload = DATA_BATCH_PREFIX + body;
     if payload > max_payload {
-        return Err(WcolError::msg(format!(
+        return Err(WcolError::from(format!(
             "wcs: row_frame_exceeds_payload (rows={rows} encoded={payload} max={max_payload})"
         )));
     }
@@ -478,10 +478,14 @@ fn row_span(
         // Decided from the row itself, not the error text: one row that cannot fit any
         // frame fails the same way on every retry.
         Err(err) if start < view.row_count && single_row_body_len(view, start)? > budget => {
-            Err(WcolError::fatal(format!(
-                "wcs: single_row_too_large (dict_scope={} rows=1 max={max_payload}): {err}",
-                view.dict_scope
-            )))
+            // A row no frame holds is WCOL's limit on valid data.
+            Err(WcolError::new(
+                ErrorClass::Refused,
+                format!(
+                    "wcs: single_row_too_large (dict_scope={} rows=1 max={max_payload}): {err}",
+                    view.dict_scope
+                ),
+            ))
         }
         Err(err) => Err(err),
     }
@@ -572,13 +576,20 @@ impl RowBatchWcsIngress {
         })
     }
 
-    /// Whether the stream has ended whole: its END frame, and nothing cut after it.
+    /// Whether the stream has ended whole: its END frame, and nothing cut after it. One cut
+    /// short is what a lost producer looks like from here.
     pub fn finish_feed(&self) -> WcolResult<()> {
         if !self.stream_complete {
-            return Err(WcolError::from("WCS stream ended without END frame"));
+            return Err(WcolError::new(
+                ErrorClass::Retryable,
+                "WCS stream ended without END frame",
+            ));
         }
         if !self.carry.is_empty() {
-            return Err(WcolError::from("WCS stream ended mid-frame"));
+            return Err(WcolError::new(
+                ErrorClass::Retryable,
+                "WCS stream ended mid-frame",
+            ));
         }
         Ok(())
     }

@@ -322,14 +322,13 @@ impl Index {
         }
     }
 
-    /// Put groups `0..len` back by their hashes into an emptied index. Every key is distinct,
-    /// so each goes in the first empty slot of its probe.
-    fn rebuild(&mut self, len: usize, hash: impl Fn(usize) -> u64) {
+    /// Put the groups whose hashes are `hashes`, in id order, back into an emptied index. Every
+    /// key is distinct, so each goes in the first empty slot of its probe ([`Slots::vacant`]).
+    fn rebuild(&mut self, hashes: &[u64]) {
         self.tags.fill(EMPTY);
         let mut slots = self.slots();
-        for id in 0..len {
-            let hash = hash(id);
-            let slot = slots.find(hash, |_| false).expect_err("distinct keys");
+        for (id, &hash) in hashes.iter().enumerate() {
+            let slot = slots.vacant(hash);
             slots.put(slot, hash, id);
         }
     }
@@ -366,6 +365,22 @@ impl Slots<'_> {
             let empty = word & HIGH;
             if empty != 0 {
                 return Err(at + empty.trailing_zeros() as usize / 8);
+            }
+            step += 1;
+            group = (group + step) & mask;
+        }
+    }
+
+    /// The first empty slot of `hash`'s probe: where [`Slots::find`] ends for a key the index
+    /// does not hold, without matching tags on the way, which a rebuild does not need.
+    fn vacant(&self, hash: u64) -> usize {
+        let mask = self.tags.len() / 8 - 1;
+        let (mut group, mut step) = (hash as usize & mask, 0);
+        loop {
+            let at = group * 8;
+            let empty = le_u64(self.tags, at) & HIGH;
+            if empty != 0 {
+                return at + empty.trailing_zeros() as usize / 8;
             }
             step += 1;
             group = (group + step) & mask;
@@ -1290,8 +1305,7 @@ fn reindex(t: &mut GroupTable) {
         Find::ByKey => t.len,
         Find::Append => 0,
     };
-    let keys = &t.keys;
-    t.index.rebuild(indexed, |id| keys.hash(id));
+    t.index.rebuild(&t.keys.hashes[..indexed]);
 }
 
 /// How `keys` are stored.
@@ -1846,6 +1860,20 @@ mod tests {
             let full = index_full(n).unwrap();
             assert!(full >= n && slot_count(full) == Some(slots), "{n}");
             assert!(slot_count(full + 1).unwrap() > slots, "{n}");
+        }
+    }
+
+    /// A rebuild puts each group where a lookup's probe finds it, however far the probe runs:
+    /// these 36 groups share one home, so theirs run through five groups of slots.
+    #[test]
+    fn a_rebuilt_index_finds_groups_whose_probes_run_far() {
+        let hashes: Vec<u64> = (0..36).map(|tag| (tag << 32) | 3).collect();
+        let mut index = Index::new(64).unwrap();
+        index.rebuild(&hashes);
+        let slots = index.slots();
+        for (id, &hash) in hashes.iter().enumerate() {
+            let slot = slots.find(hash, |other| other == id);
+            assert_eq!(slot.map(|slot| slots.ids[slot] as usize), Ok(id), "{id}");
         }
     }
 

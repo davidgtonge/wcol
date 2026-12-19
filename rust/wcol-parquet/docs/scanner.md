@@ -445,7 +445,12 @@ the filters keep:
   them (rows to drop), never both. Damage inside such a page, ids past the dictionary or a bad
   checksum, goes unreported, as in a page wholly within rows passed over. Full hits' UserID
   has a dictionary in 178 of its 226 row groups, so Q19 (`UserID = 435090932899640449`)
-  leaves unread the ids pages of those that lack the value.
+  leaves unread the ids pages of those that lack the value. So too an INT32 or INT64 page
+  whose header's statistics (`min_value`, `max_value`; `page::Data::bounds`) lie where one of
+  the column's predicates passes no value (`IntPred::excludes`, which the footer's row-group
+  pruning uses too). All 369 of full hits' UserID pages carry them: 59 of its 92 PLAIN
+  pages and 48 of its 277 pages of ids lie away from Q19's value. The smaller filtered
+  columns have one page a row group, whose bounds the footer's already gave.
 - **No column loads a page before the batch rule reaches it.** A column the filters leave no
   row to read never decompresses its dictionary or a page; its bytes are still read, as the
   read schedule reads ahead.

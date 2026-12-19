@@ -95,7 +95,7 @@ pub fn thrift_header(
     id: i16,
     kind: impl FnOnce(&mut Writer<SliceSink<'_>>) -> compact_parquet_thrift::Result<()>,
 ) -> Vec<u8> {
-    let mut buffer = [0u8; 64];
+    let mut buffer = [0u8; 96];
     let mut w = Writer::new(SliceSink::new(&mut buffer));
     w.structure(|w| {
         w.field_i32(1, page_type)?;
@@ -108,21 +108,62 @@ pub fn thrift_header(
 }
 
 pub fn v1_header(size: i32, stored: i32, rows: i32, encoding: i32) -> Vec<u8> {
+    v1_header_with(size, stored, rows, encoding, None)
+}
+
+/// [`v1_header`] with statistics: the PLAIN least and greatest value, if `bounds` gives them.
+pub fn v1_header_with(
+    size: i32,
+    stored: i32,
+    rows: i32,
+    encoding: i32,
+    bounds: Option<(&[u8], &[u8])>,
+) -> Vec<u8> {
     thrift_header(0, size, stored, 5, |w| {
         w.field_i32(1, rows)?;
         w.field_i32(2, encoding)?;
         w.field_i32(3, 3)?;
-        w.field_i32(4, 3)
+        w.field_i32(4, 3)?;
+        statistics(w, 5, bounds)
     })
 }
 
 /// `fields`: values, NULLs, rows, encoding, and definition and repetition level bytes.
 pub fn v2_header(size: i32, stored: i32, fields: [i32; 6], compressed: bool) -> Vec<u8> {
+    v2_header_with(size, stored, fields, compressed, None)
+}
+
+/// [`v2_header`] with statistics, as [`v1_header_with`].
+pub fn v2_header_with(
+    size: i32,
+    stored: i32,
+    fields: [i32; 6],
+    compressed: bool,
+    bounds: Option<(&[u8], &[u8])>,
+) -> Vec<u8> {
     thrift_header(3, size, stored, 8, |w| {
         for (id, value) in (1..).zip(fields) {
             w.field_i32(id, value)?;
         }
-        w.field_bool(7, compressed)
+        w.field_bool(7, compressed)?;
+        statistics(w, 8, bounds)
+    })
+}
+
+/// A data page header's statistics, as field `id`: `min_value` and `max_value`, with a null
+/// count between them, as writers put more there.
+fn statistics(
+    w: &mut Writer<SliceSink<'_>>,
+    id: i16,
+    bounds: Option<(&[u8], &[u8])>,
+) -> compact_parquet_thrift::Result<()> {
+    let Some((min, max)) = bounds else {
+        return Ok(());
+    };
+    w.field_struct(id, |w| {
+        w.field_i64(3, 0)?;
+        w.field_binary(5, max)?;
+        w.field_binary(6, min)
     })
 }
 
@@ -336,6 +377,8 @@ pub struct Chunk {
     pub encodings: Vec<(i32, i32)>,
     /// Each page's decompressed size, in the same order.
     pub sizes: Vec<usize>,
+    /// Each page's least and greatest value, if its header gives them, in the same order.
+    pub bounds: Vec<Option<(i64, i64)>>,
     /// Bytes of byte-array values on pages of values rather than dictionary ids.
     pub value_bytes: usize,
 }
@@ -399,11 +442,13 @@ pub fn chunk_with(
         pages: [0; 7],
         encodings: Vec::new(),
         sizes: Vec::new(),
+        bounds: Vec::new(),
         value_bytes: 0,
     };
-    let add = |out: &mut Chunk, header: Vec<u8>, body: Vec<u8>, size: usize, room: usize| {
+    let add = |out: &mut Chunk, (header, body): (Vec<u8>, Vec<u8>), size, room, bounds| {
         out.uncompressed += header.len() + size;
         out.sizes.push(size);
+        out.bounds.push(bounds);
         out.largest = out.largest.max(room);
         out.bytes.extend(header);
         out.bytes.extend(body);
@@ -423,7 +468,7 @@ pub fn chunk_with(
         out.dictionary_room = page.len().max(4 * entries.len());
         out.pages[0] += 1;
         out.encodings.push((DICTIONARY_PAGE, encoding));
-        add(&mut out, header, stored, page.len(), page.len());
+        add(&mut out, (header, stored), page.len(), page.len(), None);
     }
     let most = 1 + rng.below(200) as usize;
     let mut fixed = match pages {
@@ -514,6 +559,24 @@ pub fn chunk_with(
         }] += 1;
         let levels: Vec<u32> = page_rows.iter().map(|r| u32::from(r.is_some())).collect();
         let nulls = (n - present.len()) as i32;
+        // Integer pages of an odd number of rows carry statistics, as writers' pages mostly do.
+        let ints = present.iter().filter_map(|v| match v {
+            Value::Int32(x) => Some(i64::from(*x)),
+            Value::Int64(x) => Some(*x),
+            _ => None,
+        });
+        let bounds = match n % 2 {
+            1 => ints.clone().min().zip(ints.max()),
+            _ => None,
+        };
+        let plain_bound = |v: i64| match physical {
+            Physical::Int32 => (v as i32).to_le_bytes().to_vec(),
+            _ => v.to_le_bytes().to_vec(),
+        };
+        let stats = bounds.map(|(min, max)| (plain_bound(min), plain_bound(max)));
+        let stats = stats
+            .as_ref()
+            .map(|(min, max)| (min.as_slice(), max.as_slice()));
         let v1 = rng.one_in(2);
         out.encodings
             .push((if v1 { DATA_PAGE } else { DATA_PAGE_V2 }, encoding));
@@ -528,7 +591,8 @@ pub fn chunk_with(
             };
             let page = [levels, values].concat();
             let stored = compress(column.codec, &page);
-            let header = v1_header(page.len() as i32, stored.len() as i32, n as i32, encoding);
+            let (size, rows) = (page.len() as i32, n as i32);
+            let header = v1_header_with(size, stored.len() as i32, rows, encoding, stats);
             (header, stored, page.len())
         } else {
             // V2: levels raw, then values, compressed or not.
@@ -545,7 +609,7 @@ pub fn chunk_with(
             let fields = [n as i32, nulls, n as i32, encoding, levels.len() as i32, 0];
             let body = [levels, stored].concat();
             (
-                v2_header(size, body.len() as i32, fields, compressed),
+                v2_header_with(size, body.len() as i32, fields, compressed, stats),
                 body,
                 size as usize,
             )
@@ -555,7 +619,7 @@ pub fn chunk_with(
         } else {
             size
         };
-        add(&mut out, header, body, size, room);
+        add(&mut out, (header, body), size, room, bounds);
     }
     out
 }

@@ -68,9 +68,11 @@ pub struct Merge {
 
 impl Merge {
     /// Whether the groups may go out as a Parquet shard per hash partition: an export without
-    /// ORDER BY or LIMIT, which no one writer needs to see whole.
+    /// ORDER BY or LIMIT, which no one writer needs to see whole, or a HAVING only a merge's
+    /// final values keep by.
     pub fn shards(&self) -> bool {
-        matches!(self.sink, Sink::Parquet { .. }) && self.sort.is_empty() && self.limit.is_none()
+        let unordered = self.sort.is_empty() && self.limit.is_none();
+        matches!(self.sink, Sink::Parquet { .. }) && unordered && self.aggregate.keep.is_none()
     }
 }
 
@@ -121,7 +123,8 @@ pub(super) fn check(plan: &WcolLogicalPlan) -> Result<(), PlanError> {
             }
             check_aggregates(&agg.aggregates).map_err(PlanError::Aggregates)?;
             let (keys, aggregates) = (agg.group_by.len(), agg.aggregates.len());
-            if !check_values(&agg.computed, keys, aggregates) {
+            let kept = agg.keep.is_none_or(|at| (at as usize) < agg.computed.len());
+            if !check_values(&agg.computed, keys, aggregates) || !kept {
                 return Err(PlanError::Unsupported(
                     "a computed value reads no aggregate or key",
                 ));

@@ -2,7 +2,7 @@
 //! group once its values are final ([`GroupValue`]).
 
 use wcol_exec::program::compute::ColumnExpr;
-use wcol_exec::program::types::{GroupValue, SortTarget};
+use wcol_exec::program::types::{GroupValue, Operand, SortTarget};
 
 use crate::plan::logical::{Body, WcolLogicalPlan};
 use crate::plan::physical_plan::ParquetMetadataCatalog;
@@ -47,7 +47,14 @@ pub fn derive_keys(
     let keys: Vec<(u32, Option<GroupValue>)> =
         agg.group_by.iter().map(|&id| (id, decided(id))).collect();
     let kept: Vec<u32> = keys.iter().filter(|k| k.1.is_none()).map(|k| k.0).collect();
-    if kept.len() == keys.len() || kept.is_empty() {
+    // A value over the keys reads one by its place among them all, which leaving keys out moves.
+    let reads_key = |value: &GroupValue| {
+        let GroupValue::Apply(apply) = value else {
+            return false;
+        };
+        matches!(apply.left, Operand::Key(_)) || matches!(apply.right, Operand::Key(_))
+    };
+    if kept.len() == keys.len() || kept.is_empty() || agg.computed.iter().any(reads_key) {
         return (plan, output);
     }
     let values: Option<Vec<GroupValue>> = (keys.iter().filter_map(|k| k.1))

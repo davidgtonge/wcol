@@ -256,7 +256,14 @@ fn metadata_count_star_without_columns_is_footer_only() {
         &PhysicalPlannerConfig::default(),
     )
     .unwrap();
-    assert_eq!(plan, WcolPhysicalPlan::Footer { values: vec![20] });
+    let computed = Vec::new();
+    assert_eq!(
+        plan,
+        WcolPhysicalPlan::Footer {
+            values: vec![20],
+            computed
+        }
+    );
 }
 
 #[test]
@@ -294,7 +301,8 @@ fn min_max_need_bounds_on_every_chunk() {
     assert_eq!(
         both,
         WcolPhysicalPlan::Footer {
-            values: vec![-3, 9]
+            values: vec![-3, 9],
+            computed: Vec::new(),
         }
     );
     // One chunk without bounds may hold anything: read the column.

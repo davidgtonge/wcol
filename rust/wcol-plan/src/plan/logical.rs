@@ -38,8 +38,10 @@ pub struct Aggregate {
     pub aggregates: Vec<AggExpr>,
     /// Values computed for each group from its final values, numbered after the aggregates.
     pub computed: Vec<GroupValue>,
-    /// The groups HAVING keeps, before any order or limit.
+    /// The groups HAVING keeps, before any order or limit, when it bounds one count.
     pub having: Option<CountBound>,
+    /// Otherwise the computed value, a truth, by which HAVING keeps a group.
+    pub keep: Option<u32>,
 }
 
 /// Rows `skip..skip + fetch` of the body's, in its order; to the end without `fetch`.

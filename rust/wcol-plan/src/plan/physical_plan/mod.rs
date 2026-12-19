@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 
 use thiserror::Error;
 
-use wcol_exec::program::types::{AggExpr, AggKind, NodeId, SortKey, SortTarget};
+use wcol_exec::program::types::{AggExpr, AggKind, GroupValue, NodeId, SortKey, SortTarget};
 use wcol_exec::tasks::scan::program::ingest::{IngestGroup, IngestGroupChunk};
 use wcol_predicate::{Literal, Predicate};
 
@@ -87,8 +87,12 @@ use wcol_exec::program::compute::Computed;
 #[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq)]
 pub enum WcolPhysicalPlan {
-    /// The footer answers alone: each aggregate's value, in order. No scan runs.
-    Footer { values: Vec<i64> },
+    /// The footer answers alone: each aggregate's value, in order, and the values `computed`
+    /// from them. No scan runs.
+    Footer {
+        values: Vec<i64>,
+        computed: Vec<GroupValue>,
+    },
     /// Scans, and what runs after them.
     Scans(ScanPlan),
 }
@@ -171,7 +175,11 @@ pub fn lower_to_physical(
 
     check(logical)?;
     if let Some(values) = metadata_answer(logical, metadata)? {
-        return Ok(WcolPhysicalPlan::Footer { values });
+        let computed = logical.aggregate().map(|agg| agg.computed.clone());
+        return Ok(WcolPhysicalPlan::Footer {
+            values,
+            computed: computed.unwrap_or_default(),
+        });
     }
 
     let mut units = resolve(logical, metadata)?;

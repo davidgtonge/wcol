@@ -96,7 +96,7 @@ Trains k-means over numeric columns. Each scan loads its partition once and keep
 
 Each attempt writes under `_jobs/<jobId>/...`, keyed by task and attempt, so a retry never overwrites the attempt before it. Publishing the result record or the manifest is the commit. Readers should read the manifest rather than list `_jobs/`.
 
-When a job completes or fails, the coordinator sweeps its scratch in the background. It deletes every attempt output the published result does not name (earlier attempts' files, and the shards a single-file export concatenated), and any spill runs a failed task left. The job's records stay: plan, timing, result and manifest. A sweep that fails is logged and leaves only objects no reader is pointed at.
+When a job completes or fails, the coordinator sweeps its scratch in the background. It deletes every attempt output the published result does not name (earlier attempts' files, and the shards a single-file export concatenated), and any spill runs a failed task left. A job that fails while publishing keeps the files its staged manifest names, as its pointer may name them. The job's records stay: plan, timing, result and manifest. A sweep that fails is logged and leaves only objects no reader is pointed at.
 
 ## Errors
 

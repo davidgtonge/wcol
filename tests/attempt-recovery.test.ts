@@ -57,6 +57,12 @@ describe("decideRetry", () => {
     assert.deepEqual(decideRetry(record({ executionAttempt: MAX_ATTEMPTS }), "retryable"), exhausted);
   });
 
+  it("tries to finish a publication as many times as an attempt, then fails", () => {
+    const publishing = (publishFailures: number) => record({ publishing: 1, publishFailures });
+    assert.deepEqual(decideRetry(publishing(MAX_ATTEMPTS - 1), "retryable"), { kind: "publish" });
+    assert.deepEqual(decideRetry(publishing(MAX_ATTEMPTS), "retryable"), { kind: "exhausted", of: "publication" });
+  });
+
   it("finishes a publication that began, whatever the attempts used, rather than running another", () => {
     // The last attempt's failure, counted: publishing runs no task and is idempotent.
     const counted = record({ executionAttempt: MAX_ATTEMPTS, failedAttempts: MAX_ATTEMPTS, publishing: MAX_ATTEMPTS });
@@ -81,10 +87,11 @@ function coordinator(initial: GraphJobRecord) {
     },
   };
   const metadata = new Map<string, Record<string, string>>();
-  const io = { failPut: (_key: string): boolean => false, alarms: 0, alarmsDropped: 0 };
+  const io = { failPut: (_key: string): boolean => false, refusePut: (_key: string): boolean => false, alarms: 0, alarmsDropped: 0 };
   const bucket = {
     async put(key: string, body: string | Uint8Array, options?: { onlyIf?: { etagDoesNotMatch?: string }; customMetadata?: Record<string, string> }) {
       if (options?.onlyIf && objects.has(key)) return null;
+      if (io.refusePut(key)) throw new Error(`R2 refused ${key}`);
       objects.set(key, body);
       if (options?.customMetadata) metadata.set(key, options.customMetadata);
       // The write landed; only its answer is lost.
@@ -114,10 +121,12 @@ function coordinator(initial: GraphJobRecord) {
       const body = objects.get(key);
       return body === undefined ? null : { size: typeof body === "string" ? new TextEncoder().encode(body).byteLength : body.byteLength };
     },
-    async list() {
-      return { objects: [], truncated: false };
+    async list({ prefix }: { prefix: string }) {
+      return { objects: [...objects.keys()].filter((key) => key.startsWith(prefix)).map((key) => ({ key })), truncated: false };
     },
-    async delete() {},
+    async delete(keys: string[]) {
+      for (const key of keys) objects.delete(key);
+    },
   };
   const ctx = {
     env: { OUTPUT: bucket },
@@ -448,6 +457,24 @@ describe("alarm recovery", () => {
     await Promise.all(pending);
     assert.equal(job().state, "completed");
     assert.equal(job().manifestKey, "_jobs/job/a1/manifest.json");
+  });
+
+  it("fails a publication that never lands once its tries run out, keeping what its manifest names", async () => {
+    const { ctx, job, objects, io, pending } = coordinator(record({ graphDigest: "d", leaseUntil: 0 }));
+    objects.set(descriptorKey("job", "d"), JSON.stringify(descriptor));
+    const named = { ...part, objectKey: "_jobs/job/0000000000000001/1/part.parquet" };
+    const stray = "_jobs/job/0000000000000002/1/part.parquet";
+    objects.set(named.objectKey, "abc");
+    objects.set(stray, "abc");
+    io.refusePut = (key) => key === "out/_manifest.json";
+    const failed = await publishParquet(ctx, job(), output, [named], 1).catch((error: unknown) => error);
+    assert.deepEqual(await recordFailure(ctx, "job", 1, failed), { kind: "publish" });
+    for (let alarm = 0; alarm < 2 * MAX_ATTEMPTS && job().state === "running"; alarm++) await recoverGraphJob(ctx);
+    await Promise.all(pending);
+    assert.equal(job().state, "failed");
+    assert.equal(job().error, `publishing failed ${MAX_ATTEMPTS} times: R2 refused out/_manifest.json`);
+    assert.ok(objects.has(named.objectKey), "its pointer may name it");
+    assert.ok(!objects.has(stray));
   });
 
   it("commits outputs that survived a lost attempt as the next attempt, which it claims", async () => {

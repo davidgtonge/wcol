@@ -13,6 +13,8 @@ import {
   jobHasEnded,
   jobKey,
   type JobStore,
+  manifestKey,
+  manifestParts,
   MAX_ATTEMPTS,
   type NextStep,
   readJobRecord,
@@ -50,26 +52,45 @@ export type AfterFailure = NextStep | { kind: "superseded" };
 export async function recordFailure(ctx: GraphJobContext, jobId: string, attempt: number, error: unknown): Promise<AfterFailure> {
   const errorClass = classOf(error);
   const message = errorMessage(error);
-  const decided: { step?: NextStep } = {};
+  const decided: { step?: NextStep; publishing?: number } = {};
   await updateAttempt(ctx, jobId, attempt, (record) => {
     record.failedAttempts += 1;
+    if (record.publishing !== undefined) record.publishFailures = (record.publishFailures ?? 0) + 1;
     const step = decideRetry(record, errorClass);
     // The record stays a small Durable Object value, as `MAX_DO_VALUE_BYTES` asks.
-    record.error = (step.kind === "exhausted" ? `failed after ${MAX_ATTEMPTS} attempts: ${message}` : message).slice(0, 500);
+    record.error = failureMessage(step, message).slice(0, 500);
     record.errorClass = errorClass;
     // The attempt runs nothing more: recovery may take the job at once.
     if (step.kind !== "attempt") record.leaseUntil = 0;
     if (endsJob(step)) record.state = "failed";
     decided.step = step;
+    decided.publishing = record.publishing;
   });
-  const { step } = decided;
+  const { step, publishing } = decided;
   if (!step) {
     const current = readJobRecord(await ctx.store.get(jobKey(jobId)));
     return current?.state === "failed" ? { kind: "fail" } : { kind: "superseded" };
   }
-  // Sweep only on the transition: a completed job's outputs are its result.
-  if (endsJob(step)) await jobEnded(ctx, jobId, []);
+  // Sweep only on the transition: a completed job's outputs are its result. A publication's
+  // pointer may have landed, naming what its staged manifest names: those stay.
+  if (endsJob(step)) await jobEnded(ctx, jobId, async () => (publishing === undefined ? [] : stagedOutputs(ctx, jobId, publishing)));
   return step;
+}
+
+function failureMessage(step: NextStep, message: string): string {
+  if (step.kind !== "exhausted") return message;
+  switch (step.of) {
+    case "attempts":
+      return `failed after ${MAX_ATTEMPTS} attempts: ${message}`;
+    case "publication":
+      return `publishing failed ${MAX_ATTEMPTS} times: ${message}`;
+  }
+}
+
+/** The objects `attempt`'s staged Parquet manifest names; none when it staged none. */
+async function stagedOutputs(ctx: GraphJobContext, jobId: string, attempt: number): Promise<string[]> {
+  const staged = await ctx.env.OUTPUT?.get(manifestKey(jobId, attempt));
+  return staged && staged.body != null ? manifestParts(await staged.text()).map((part) => part.objectKey) : [];
 }
 
 /** Whether `step` fails the job. */

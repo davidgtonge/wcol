@@ -90,7 +90,7 @@ export async function finishPrepared(
       record.leaseUntil = 0;
     });
     if (!committed) return SUPERSEDED;
-    await jobEnded(ctx, job.jobId, []);
+    await jobEnded(ctx, job.jobId, async () => []);
     return { kind: "json", text };
   }
   if (prepared.plan.kind === "parquet") {

@@ -13,7 +13,15 @@ import type { R2OutputBucket } from "../r2.ts";
 import { updateAttempt } from "./ledger.ts";
 import { outputBucket } from "./plan.ts";
 import { jobEnded } from "./sweep.ts";
-import { type GraphJobContext, type GraphJobRecord, type JobDescriptor, manifestKey, type ModelTrainingSummary, pointerKey } from "./record.ts";
+import {
+  type GraphJobContext,
+  type GraphJobRecord,
+  type JobDescriptor,
+  manifestKey,
+  manifestParts,
+  type ModelTrainingSummary,
+  pointerKey,
+} from "./record.ts";
 
 /** Where a job publishes its result: from its descriptor, so recovery publishes to the same place. */
 export type Publication = { kind: "parquet"; bucket: string; prefix: string } | { kind: "model"; name: string };
@@ -38,8 +46,6 @@ export function publishedPointerMatches(body: string, jobId: string, attempt: nu
     return false;
   }
 }
-
-type ManifestPart = { objectKey: string; bytes: number };
 
 const modelKey = (name: string) => `_models/${name}/model.json`;
 const stagedModelKey = (jobId: string, attempt: number) => `_jobs/${jobId}/a${attempt}/model.json`;
@@ -141,7 +147,7 @@ async function finishParquet(
       throw new WcolError("bad_input", `published pointer ${pointer} already exists for a different result`);
     }
   }
-  const parts = (JSON.parse(body) as { parts: ManifestPart[] }).parts;
+  const parts = manifestParts(body);
   return complete(
     ctx,
     jobId,
@@ -205,7 +211,7 @@ async function complete(
     delete record.error;
     delete record.errorClass;
   });
-  if (completed) await jobEnded(ctx, jobId, outputs);
+  if (completed) await jobEnded(ctx, jobId, async () => outputs);
   return completed !== undefined;
 }
 

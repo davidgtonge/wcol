@@ -148,6 +148,8 @@ export type GraphJobRecord = {
    * job completes by publishing that manifest (`finishPublication`), never by another attempt.
    */
   publishing?: number;
+  /** Failed tries to finish the publication: capped as an attempt's failures are. */
+  publishFailures?: number;
   outputObjects?: number;
   outputBytes?: number;
   outputKey?: string;
@@ -225,24 +227,30 @@ export function jobHasEnded(record: GraphJobRecord): boolean {
  * job. `exhausted`: it was retryable, but its retries ran out. `publish`: finish publishing the
  * manifest `publishing` names.
  */
-export type NextStep = { kind: "fail" } | { kind: "exhausted"; of: "attempts" } | { kind: "attempt" } | { kind: "publish" };
+export type NextStep = { kind: "fail" } | { kind: "exhausted"; of: "attempts" | "publication" } | { kind: "attempt" } | { kind: "publish" };
 
 /**
  * What follows a failure of class `errorClass` of `record`'s attempt, already counted in
- * `failedAttempts` (a lost attempt, which no one counted, is a retryable failure). Only an
- * infrastructure failure is retried, at most `MAX_ATTEMPTS` times. An attempt that began
- * publishing is retried by finishing its publication, whatever the attempts used: that runs no
- * task and is idempotent, and failing the job instead would sweep the outputs its pointer may
- * already name. Pure: the request's own retries and alarm recovery both decide here.
+ * `failedAttempts` and, while publishing, `publishFailures` (a lost attempt, which no one
+ * counted, is a retryable failure). Only an infrastructure failure is retried, at most
+ * `MAX_ATTEMPTS` times. An attempt that began publishing is retried by finishing its
+ * publication, whatever the attempts used: that runs no task and is idempotent. Its tries are
+ * capped too, as a failure no retry mends would otherwise keep the job running for good.
+ * Pure: the request's own retries and alarm recovery both decide here.
  */
-export function decideRetry(record: Pick<GraphJobRecord, "executionAttempt" | "failedAttempts" | "publishing">, errorClass: ErrorClass): NextStep {
+export function decideRetry(
+  record: Pick<GraphJobRecord, "executionAttempt" | "failedAttempts" | "publishing" | "publishFailures">,
+  errorClass: ErrorClass,
+): NextStep {
   switch (errorClass) {
     case "refused":
     case "bad_input":
     case "bug":
       return { kind: "fail" };
     case "retryable":
-      if (record.publishing !== undefined) return { kind: "publish" };
+      if (record.publishing !== undefined) {
+        return (record.publishFailures ?? 0) >= MAX_ATTEMPTS ? { kind: "exhausted", of: "publication" } : { kind: "publish" };
+      }
       if (record.failedAttempts >= MAX_ATTEMPTS || record.executionAttempt >= MAX_ATTEMPTS) return { kind: "exhausted", of: "attempts" };
       return { kind: "attempt" };
   }
@@ -258,6 +266,13 @@ export const descriptorKey = (jobId: string, digest: string) => `_jobs/${jobId}/
 /** Where `attempt` stages its Parquet manifest before it publishes it: create-once per attempt. */
 export function manifestKey(jobId: string, attempt: number): string {
   return `_jobs/${jobId}/a${attempt}/manifest.json`;
+}
+
+/** A Parquet manifest's parts: the objects its pointer names, once published. */
+export type ManifestPart = { objectKey: string; bytes: number };
+
+export function manifestParts(manifest: string): ManifestPart[] {
+  return (JSON.parse(manifest) as { parts: ManifestPart[] }).parts;
 }
 
 export function pointerKey(prefix: string): string {

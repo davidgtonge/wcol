@@ -113,6 +113,14 @@ pub enum Predicate {
     },
     /// `IS NULL`, or `IS NOT NULL` when negated: the one predicate a NULL passes.
     IsNull { column: u32, negated: bool },
+    /// A regular expression found in the column's text, or when negated not found; NULL on
+    /// NULL. The planner writes a match of the whole text and DuckDB's options into `pattern`,
+    /// which the executor's regex engine compiles: no kernel here runs it.
+    Regex {
+        column: u32,
+        pattern: String,
+        negated: bool,
+    },
     /// SQL's OR: the rows any branch keeps, each branch a conjunction. A branch NULL on a row
     /// does not keep it, so a row is kept only where a branch holds. The planner splices a
     /// branch that is itself one OR into this one, so ORs nest only under an AND, as deep as
@@ -128,7 +136,8 @@ impl Predicate {
             Self::Compare { column, .. }
             | Self::In { column, .. }
             | Self::Like { column, .. }
-            | Self::IsNull { column, .. } => *column,
+            | Self::IsNull { column, .. }
+            | Self::Regex { column, .. } => *column,
             Self::Or(_) => self.columns().next().unwrap_or(u32::MAX),
         }
     }
@@ -151,7 +160,8 @@ impl Predicate {
             Self::Compare { column: c, .. }
             | Self::In { column: c, .. }
             | Self::Like { column: c, .. }
-            | Self::IsNull { column: c, .. } => *c = column,
+            | Self::IsNull { column: c, .. }
+            | Self::Regex { column: c, .. } => *c = column,
             Self::Or(branches) => {
                 (branches.iter_mut().flatten()).for_each(|p| p.set_column(column))
             }
@@ -180,6 +190,7 @@ impl Predicate {
             | Self::In { .. }
             | Self::Like { .. }
             | Self::IsNull { .. }
+            | Self::Regex { .. }
             | Self::Or(_) => true,
         }
     }

@@ -38,10 +38,11 @@ use wcol_parquet::codec::Codec;
 const KNOWN_GAPS: &[(&str, &[&str])] = &[
     ("a table named in another case", &["X02"]),
     (
-        "regular expressions, SIMILAR TO and GLOB in WHERE",
-        &["F42", "F43", "F44", "F45", "F46", "F47", "F48", "F49"],
+        "regular expressions with the classes the regex build leaves out: \\d, \\w, \\s, \\b \
+         and \\p",
+        &["F44f"],
     ),
-    ("ILIKE, and LIKE with ESCAPE", &["F39", "F40", "F41"]),
+    ("LIKE with ESCAPE", &["F41"]),
     (
         "arithmetic but a column plus an integer",
         &[

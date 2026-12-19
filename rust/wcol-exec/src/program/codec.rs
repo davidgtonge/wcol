@@ -227,8 +227,16 @@ pub fn encode_predicate(predicate: &Predicate, out: &mut Vec<u8>) {
             column,
             pattern,
             negated,
+        }
+        | Predicate::Regex {
+            column,
+            pattern,
+            negated,
         } => {
-            out.push(4);
+            out.push(match predicate {
+                Predicate::Like { .. } => 4,
+                _ => 8,
+            });
             push_u32(out, *column);
             push_str(out, pattern);
             out.push(u8::from(*negated));
@@ -278,15 +286,23 @@ fn decode_nested(cur: &mut &[u8], depth: usize) -> Result<Predicate, LogicalWire
             op: decode_cmp(cur)?,
             value: decode_literal(cur)?,
         },
-        4 => {
+        // LIKE, and a regular expression: a column, a pattern and whether it is negated.
+        4 | 8 => {
             let column = read_u32(cur)?;
             let pattern = read_str(cur)?;
             let negated = *cur.first().ok_or(LogicalWireError::UnexpectedEnd)? != 0;
             *cur = &cur[1..];
-            Predicate::Like {
-                column,
-                pattern,
-                negated,
+            match tag {
+                4 => Predicate::Like {
+                    column,
+                    pattern,
+                    negated,
+                },
+                _ => Predicate::Regex {
+                    column,
+                    pattern,
+                    negated,
+                },
             }
         }
         5 => {
@@ -473,6 +489,29 @@ mod predicate_tests {
             assert_eq!(read(depth), Ok((nested(depth), 0)));
         }
         assert_eq!(read(MAX_OR_DEPTH + 1), Err(LogicalWireError::TooDeep));
+    }
+
+    /// A regular expression and LIKE share a layout under their own tags, each read back as
+    /// itself.
+    #[test]
+    fn a_regex_and_a_like_round_trip_as_themselves() {
+        let like = |negated| Predicate::Like {
+            column: 3,
+            pattern: "%é%".into(),
+            negated,
+        };
+        let regex = |negated| Predicate::Regex {
+            column: 3,
+            pattern: "(?i)^(?:é+)$".into(),
+            negated,
+        };
+        for predicate in [like(false), like(true), regex(false), regex(true)] {
+            let mut wire = Vec::new();
+            encode_predicate(&predicate, &mut wire);
+            let mut cur = wire.as_slice();
+            assert_eq!(decode_predicate(&mut cur), Ok(predicate));
+            assert!(cur.is_empty());
+        }
     }
 }
 

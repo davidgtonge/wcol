@@ -127,7 +127,7 @@ fn predicate_bytes(predicate: &Predicate) -> usize {
     match predicate {
         Predicate::Compare { value, .. } => literal_bytes(value),
         Predicate::In { values, .. } => literals_bytes(values),
-        Predicate::Like { pattern, .. } => pattern.len(),
+        Predicate::Like { pattern, .. } | Predicate::Regex { pattern, .. } => pattern.len(),
         Predicate::IsNull { .. } => 0,
         Predicate::Or(branches) => {
             let branch = |branch: &Vec<Predicate>| {

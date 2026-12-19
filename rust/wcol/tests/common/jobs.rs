@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use wcol::run_native::{run_native, Executor, Order, Source, Threads};
-use wcol_data::error::WcolError;
+use wcol_data::error::{WcolError, WcolResult};
 use wcol_exec::tasks::finalise::json::rows_json;
 use wcol_exec::transport::spill::RunParts;
 use wcol_exec::transport::stream_pool::{StreamPoolSession, STEP_FAILED, STEP_FINISHED};
@@ -51,14 +51,12 @@ pub fn for_native(body: &str) -> String {
 
 /// `body`'s plan over `files` for the native host, one file per source, on at most `nodes`
 /// scans of `batch_rows` rows.
-pub fn plan(body: &str, files: &[&[u8]], nodes: u32, batch_rows: u32) -> Result<JobPlan, String> {
+pub fn plan(body: &str, files: &[&[u8]], nodes: u32, batch_rows: u32) -> WcolResult<JobPlan> {
     let body = &for_native(body);
     let (request, sources) = job_sources(body)?;
     assert_eq!(sources.len(), files.len());
     let footers: Vec<Plan> = files.iter().map(|file| footer(file)).collect();
-    Ok(plan_job(
-        &request, &footers, nodes, batch_rows, None, None, body,
-    )?)
+    plan_job(&request, &footers, nodes, batch_rows, None, None, body)
 }
 
 pub fn job(body: &str, files: &[&[u8]], nodes: u32) -> JobPlan {

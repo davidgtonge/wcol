@@ -225,7 +225,7 @@ fn counted(
                 ErrorClass::Refused => "refused",
                 ErrorClass::BadInput | ErrorClass::Retryable | ErrorClass::Bug => "plan failed",
             };
-            return Err(report(status, why.into()));
+            return Err(report(status, why.to_string()));
         }
     };
     let ((ran, before, after), process) = sampled(|| {

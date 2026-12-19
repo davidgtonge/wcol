@@ -85,7 +85,7 @@ fn truncate_message(mut msg: String) -> String {
 /// Record the most recent error from a stateless FFI call or a failed open.
 pub fn set_last_error(err: WcolError) {
     let class = err.class();
-    let msg = truncate_message(err.into());
+    let msg = truncate_message(err.to_string());
     if let Ok(mut guard) = LAST_ERROR.lock() {
         *guard = Some((class, msg));
     }

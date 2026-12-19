@@ -149,7 +149,7 @@ fn run_query(
     };
     let job = match plan(&request) {
         Ok(job) => job,
-        Err(why) => return status("not planned", why.into()),
+        Err(why) => return status("not planned", why.to_string()),
     };
     let mut line = status("ok", String::new());
     let mut runs = Vec::with_capacity(args.runs);

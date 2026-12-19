@@ -151,7 +151,8 @@ pub fn run_job_on<G: RanGraph>(
         }
         JobPlan::LateJson { exec, row_cap, .. } => {
             let pick = run_graph(exec)?;
-            let (exec, columns) = plan_job_late_read(request, sink(&pick)?)?;
+            let (exec, columns) =
+                plan_job_late_read(request, sink(&pick)?).map_err(|e| e.to_string())?;
             let read = run_graph(&exec)?;
             let json = result_json(&exec, &columns, sink(&read)?, *row_cap)?;
             Ok(JobRun {

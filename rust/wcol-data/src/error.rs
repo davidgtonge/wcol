@@ -78,12 +78,6 @@ impl From<String> for WcolError {
     }
 }
 
-impl From<WcolError> for String {
-    fn from(value: WcolError) -> Self {
-        value.message.into_owned()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

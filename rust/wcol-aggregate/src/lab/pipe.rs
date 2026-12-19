@@ -450,6 +450,7 @@ impl Cached {
                 .find(b, keys.clone(), ids, &mut self.evicted, &mut self.runs);
             self.cache.take_states(&mut self.evicted);
             let rows = b.heads[k] as usize..end_of(b, keys.end);
+            let cold = self.cold.len();
             for r in rows.clone() {
                 let id = ids[b.refs[r] as usize - k];
                 groups[r] = id;
@@ -457,11 +458,13 @@ impl Cached {
                     self.cold.push(r as u32);
                 }
             }
-            let inputs = work.inputs(b, rows.clone());
-            let cache = &mut self.cache;
-            cache
-                .update(&groups[rows], &inputs, ids, &mut self.runs)
-                .expect("an update");
+            // A segment of cold rows alone, as unique keys give, updates nothing.
+            if self.cold.len() - cold < rows.len() {
+                let inputs = work.inputs(b, rows.clone());
+                let cache = &mut self.cache;
+                cache.update(&groups[rows], &inputs).expect("an update");
+            }
+            self.cache.release(ids, &mut self.runs);
             k = keys.end;
         }
         if !self.cold.is_empty() {

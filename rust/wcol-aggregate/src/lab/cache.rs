@@ -449,25 +449,27 @@ impl Cache {
         out.slots.clear();
     }
 
-    /// Update the entries `groups` gives each row with the row's `inputs`, then unpin the slots
-    /// and read the spare entries' states into `runs`, freeing them.
+    /// Update the entries `groups` gives each row with the row's `inputs`.
     pub fn update(
         &mut self,
         groups: &[u32],
         inputs: &[(crate::agg::Input, i8)],
-        ids: &[u32],
-        runs: &mut Evicted,
     ) -> Result<(), crate::agg::AggError> {
-        if !self.counts_only {
-            self.states.update(groups, inputs)?;
+        match self.counts_only {
+            true => Ok(()),
+            false => self.states.update(groups, inputs),
         }
+    }
+
+    /// End a segment of keys `ids`, its rows applied: unpin their slots, and read the spare
+    /// entries' states into `runs`, freeing them.
+    pub fn release(&mut self, ids: &[u32], runs: &mut Evicted) {
         let slots = self.slots();
         for &id in ids.iter().filter(|&&id| (id as usize) < slots) {
             self.pinned[id as usize >> 6] &= !(1 << (id & 63));
         }
         self.take_states(runs);
         self.spare = slots;
-        Ok(())
     }
 
     /// Move every cached group, from slot `from` on, into `out` while it has room. Returns the

@@ -36,7 +36,6 @@ use wcol_parquet::codec::Codec;
 
 /// Cases WCOL refuses today and should one day run, by what each needs.
 const KNOWN_GAPS: &[(&str, &[&str])] = &[
-    ("a column named in another case", &["X01"]),
     ("a table named in another case", &["X02"]),
     ("BETWEEN", &["F25"]),
     ("NOT before a predicate", &["F21"]),

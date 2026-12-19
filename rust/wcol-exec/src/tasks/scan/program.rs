@@ -128,6 +128,7 @@ fn predicate_bytes(predicate: &Predicate) -> usize {
         Predicate::Compare { value, .. } => literal_bytes(value),
         Predicate::In { values, .. } => literals_bytes(values),
         Predicate::Like { pattern, .. } => pattern.len(),
+        Predicate::IsNull { .. } => 0,
     }
 }
 

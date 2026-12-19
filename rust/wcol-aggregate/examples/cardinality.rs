@@ -9,7 +9,7 @@
 use std::time::Instant;
 
 use wcol_aggregate::agg::{write, Agg, Input, IntRows, State, NO_GROUP};
-use wcol_aggregate::combine::{CombineMode, Combiner, CombinerConfig, Forwarded, Route};
+use wcol_aggregate::combine::{CombineMode, Combiner, CombinerConfig, Forwarded, Route, Wrote};
 use wcol_aggregate::frame;
 use wcol_aggregate::frame::Label;
 use wcol_aggregate::pack::CANONICAL;
@@ -60,17 +60,20 @@ fn partition(schema: &Schema, key: &[u8]) -> u32 {
     (((hash >> 32) * u64::from(PARTITIONS)) >> 32) as u32
 }
 
-/// Take every waiting frame into `slot`, as a host lends it, and keep its bytes.
-fn take(c: &mut Combiner, rows: Option<&Forwarded>, slot: &mut [u8], sink: &mut Vec<u8>) {
-    while c.next_partition().is_some() {
-        let (_, len) = c.next_frame_into(slot, rows).unwrap().unwrap();
-        sink.extend_from_slice(&slot[..len]);
+/// Take every waiting frame into its partition's slot, as a host lends it, and keep its
+/// bytes: a frame left open in a slot stays there until it closes.
+fn take(c: &mut Combiner, rows: Option<&Forwarded>, slots: &mut [Vec<u8>], sink: &mut Vec<u8>) {
+    while let Some(p) = c.next_partition() {
+        let slot = &mut slots[p as usize];
+        if let Wrote::Frame { len, .. } = c.next_frame_into(slot, rows).unwrap().unwrap() {
+            sink.extend_from_slice(&slot[..len]);
+        }
     }
 }
 
-fn drain(c: &mut Combiner, slot: &mut [u8], sink: &mut Vec<u8>) {
+fn drain(c: &mut Combiner, slots: &mut [Vec<u8>], sink: &mut Vec<u8>) {
     c.flush();
-    take(c, None, slot, sink);
+    take(c, None, slots, sink);
 }
 
 fn combiner(
@@ -90,7 +93,7 @@ fn combiner(
     let mut refs = vec![0u32; BATCH];
     let mut hashes = vec![0u64; BATCH];
     let mut sink = Vec::with_capacity(ROWS * 32);
-    let mut slot = vec![0; MAX_FRAME];
+    let mut slots = vec![vec![0; MAX_FRAME]; PARTITIONS as usize];
     let started = Instant::now();
     let mut row = 0;
     while row < ROWS {
@@ -140,7 +143,7 @@ fn combiner(
             let mut from = Some(0);
             while let Some(at) = from {
                 from = c.forward(&rows, &all[at as usize..]).unwrap();
-                take(&mut c, Some(&rows), &mut slot, &mut sink);
+                take(&mut c, Some(&rows), &mut slots, &mut sink);
             }
         } else {
             let mut at = 0;
@@ -149,7 +152,7 @@ fn combiner(
                     .group_ids(&offsets[at..=n], &key_buf, &hashes[at..n], &mut ids[at..n])
                     .unwrap();
                 if given == 0 {
-                    drain(&mut c, &mut slot, &mut sink);
+                    drain(&mut c, &mut slots, &mut sink);
                     continue;
                 }
                 groups[at..at + given].copy_from_slice(&ids[at..at + given]);
@@ -174,13 +177,13 @@ fn combiner(
                 c.update(&groups[at..at + given], &inputs).unwrap();
                 at += given;
                 if at < n {
-                    drain(&mut c, &mut slot, &mut sink);
+                    drain(&mut c, &mut slots, &mut sink);
                 }
             }
         }
         row += n;
     }
-    drain(&mut c, &mut slot, &mut sink);
+    drain(&mut c, &mut slots, &mut sink);
     (started.elapsed().as_nanos(), sink.len())
 }
 

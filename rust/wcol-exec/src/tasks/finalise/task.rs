@@ -20,7 +20,7 @@ use wcol_aggregate::stream::{StreamError, StreamState};
 use wcol_aggregate::{Config, ConfigError, Limit};
 
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
-use wcol_data::RowBatchWcsIngress;
+use wcol_data::{RowBatchWcsIngress, DECODED_PER_FRAME_BYTE};
 
 use super::coordinator::CoordinatorStep;
 use super::tail::{Ended, Tail};
@@ -108,8 +108,9 @@ pub fn config(
 /// runs take `parts` ([`reduce::task_bytes`]) and one frame's final values
 /// ([`values::frame_bytes`]), all a merge with no sort holds of them; a stream's the slots, as
 /// each frame is read where it lies in its slot; rows' the slots and the rows they decode
-/// ([`rows_held_bytes`]). A host whose slots cut frames adds up to a frame a port: the carry
-/// allocated the first time a slot's end cuts one. Native slots hold whole frames.
+/// ([`rows_held_bytes`]); and a stream's or rows' sink ([`sink_held_bytes`]). A host whose
+/// slots cut frames adds up to a frame a port: the carry allocated the first time a slot's end
+/// cuts one. Native slots hold whole frames.
 /// A merge's row tail allocates on top of this. The final values of a merge that sorts hold
 /// groups past a frame: under a limit, room for them but for their text is in the floor
 /// ([`values::sort_room`]); their text, and every group a sort without a limit holds, grow
@@ -135,43 +136,60 @@ pub fn task_bytes(
         }
         FinaliseInput::Stream | FinaliseInput::Rows => {
             let held = match program.input {
-                FinaliseInput::Rows => rows_held_bytes(program, slots),
+                FinaliseInput::Rows => rows_held_bytes(slots),
                 _ => Some(0),
             };
             slots
                 .input
                 .checked_mul(program.producer_count as usize)
                 .and_then(|bytes| bytes.checked_add(slots.output)?.checked_add(held?))
-                .and_then(|bytes| bytes.checked_add(parquet_held_bytes(program, slots)?))
+                .and_then(|bytes| bytes.checked_add(sink_held_bytes(program, slots)?))
                 .ok_or(too_large)
         }
     }
 }
 
-/// What a rows finaliser holds besides its slots that its program bounds: each port's rows
-/// decoded from its slot, at most twice the slot, and its sink's state. The rows a sort or a
-/// late read's join holds until the end, past those, grow its room by grants ([`Rows`]), as
-/// its program does not carry the rows' width (its catalog is empty).
-fn rows_held_bytes(program: &FinaliseProgram, slots: Slots) -> Option<usize> {
-    let decoded = (program.producer_count as usize)
-        .checked_mul(slots.input)?
-        .checked_mul(2)?;
-    decoded.checked_add(SINK_BYTES)
+/// What a rows finaliser holds besides its slots that its program bounds: the rows of the one
+/// slot it reads at a time, decoded ([`decoded_bytes`]) and copied once by a step, and its
+/// sink's state. Its rows go to port 0 before it reads the next slot. The rows a sort or a late
+/// read's join holds until the end, past those, and the dictionaries its ports keep for rows
+/// to come grow its room by grants ([`Rows`]), as its program carries neither the rows' width
+/// (its catalog is empty) nor its producers' dictionaries.
+fn rows_held_bytes(slots: Slots) -> Option<usize> {
+    decoded_bytes(slots)?
+        .checked_mul(2)?
+        .checked_add(SINK_BYTES)
 }
 
-/// What a Parquet sink at the end of a streamed or rows finaliser holds past its state
-/// ([`parquet_sink_bytes`], given one slot's rows at a time, decoded), or nothing for another
-/// sink.
-fn parquet_held_bytes(program: &FinaliseProgram, slots: Slots) -> Option<usize> {
-    let parquet = program
+/// The most a slot's row frames decode to ([`DECODED_PER_FRAME_BYTE`]).
+fn decoded_bytes(slots: Slots) -> Option<usize> {
+    slots.input.checked_mul(DECODED_PER_FRAME_BYTE)
+}
+
+/// What a stream's or rows' sink holds past [`SINK_BYTES`]: a Parquet sink's held rows, given
+/// batches of a slot's rows decoded ([`parquet_sink_bytes`]), and client JSON's printed text
+/// ([`JSON_TEXT_SLOTS`]).
+fn sink_held_bytes(program: &FinaliseProgram, slots: Slots) -> Option<usize> {
+    program
         .steps
         .iter()
-        .any(|step| matches!(step, CoordinatorStep::Parquet { .. }));
-    match parquet {
-        true => parquet_sink_bytes(slots.input.checked_mul(2)?),
-        false => Some(0),
-    }
+        .try_fold(0usize, |bytes, step| match step {
+            CoordinatorStep::Parquet { .. } => {
+                bytes.checked_add(parquet_sink_bytes(decoded_bytes(slots)?)?)
+            }
+            #[cfg(feature = "coordinator")]
+            CoordinatorStep::Json { .. } => {
+                bytes.checked_add(slots.output.checked_mul(JSON_TEXT_SLOTS)?)
+            }
+            _ => Some(bytes),
+        })
 }
+
+/// Client JSON's text, in output slots: each write prints rows until the text fills the slot
+/// it goes to, so it reaches a slot and a row past it, and its room doubles once past a slot.
+/// A row longer than a slot takes more: no bound here holds it.
+#[cfg(feature = "coordinator")]
+const JSON_TEXT_SLOTS: usize = 2;
 
 /// A merging finaliser: its reducer, and the groups of its output its order keeps.
 pub(crate) struct Merge {
@@ -189,9 +207,9 @@ pub(crate) struct Stream {
     pub(crate) stream: StreamState,
 }
 
-/// A row finaliser: each producer's stream, the scope its rows leave in, and the room for the
-/// rows its tail holds, which its host grants as they arrive: it reads no more, and does not
-/// end, until what they need ([`Tail::held`]) fits.
+/// A row finaliser: each producer's stream, the scope its rows leave in, and the room for what
+/// it holds past a slot's rows, which its host grants as they arrive: it reads no more, and
+/// does not end, until what they need fits ([`Rows::held`]).
 pub(crate) struct Rows {
     ports: Vec<RowPort>,
     room: Room,
@@ -423,9 +441,24 @@ impl Rows {
         self.room.answer(ok).map_err(FinaliseError::tail)
     }
 
-    /// Ask for room for what `tail` holds, if it holds more than its room.
+    /// Ask for room for what it holds past a slot's rows, if it is more than its room.
     fn ask(&mut self, tail: &Tail) {
-        self.ask_for(tail.held());
+        self.ask_for(self.held(tail));
+    }
+
+    /// What it holds past a slot's rows, decoded, that the next slot's must find room beside:
+    /// the rows `tail` holds ([`Tail::held`]), and twice the dictionaries its ports keep, the
+    /// room their tables may have grown to ([`RowBatchWcsIngress::dictionary_bytes`]).
+    fn held(&self, tail: &Tail) -> usize {
+        let dictionaries: usize = self
+            .ports
+            .iter()
+            .map(|port| match port {
+                RowPort::Reading(ingress) => ingress.dictionary_bytes(),
+                RowPort::Waiting | RowPort::Ended => 0,
+            })
+            .sum();
+        tail.held().saturating_add(dictionaries.saturating_mul(2))
     }
 
     /// Ask for room for `bytes`, if they are more than its room.

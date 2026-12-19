@@ -47,7 +47,7 @@ use std::os::unix::fs::FileExt;
 use std::time::{Duration, Instant};
 
 use crate::alloc_track;
-use wcol_data::error::WcolError;
+use wcol_data::error::{ErrorClass, WcolError};
 use wcol_exec::program::types::{CLAIM_SOURCE, NO_UNIT};
 use wcol_exec::tasks::reduce::frame_bytes;
 use wcol_exec::tasks::reduce::program::SpillTarget;
@@ -158,14 +158,15 @@ pub enum NativeError {
     /// The host could not do what the run needs of it: open a source, start a thread,
     /// remove its spill directory.
     Host(String),
+    /// A task did not open: its own error, or its host's (a host's is unclassed, a [`ErrorClass::Bug`]).
     Open {
         task: u32,
-        error: String,
+        error: WcolError,
     },
-    /// A task failed, or its host answered it wrongly.
+    /// A task failed, or its host answered it wrongly: as [`Self::Open`].
     Task {
         task: u32,
-        error: String,
+        error: WcolError,
     },
     /// Tasks are unfinished, but none is runnable and no I/O is outstanding.
     Stalled {
@@ -232,6 +233,27 @@ impl core::fmt::Display for NativeError {
                 write!(f, "process {process}: {error}")
             }
         }
+    }
+}
+
+impl NativeError {
+    /// What the failure means for the job: a task's error keeps the class it was given.
+    pub fn class(&self) -> ErrorClass {
+        match self {
+            Self::Open { error, .. } | Self::Task { error, .. } => error.class(),
+            // The same graph's floors exceed the same budget again.
+            Self::OverBudget { .. } => ErrorClass::Refused,
+            Self::Host(_) | Self::Peer { .. } | Self::Closed { .. } => ErrorClass::Retryable,
+            Self::Graph(_) | Self::Stalled { .. } | Self::Scheduler(_) | Self::OverHeld { .. } => {
+                ErrorClass::Bug
+            }
+        }
+    }
+}
+
+impl From<NativeError> for WcolError {
+    fn from(error: NativeError) -> Self {
+        WcolError::new(error.class(), error.to_string())
     }
 }
 
@@ -419,9 +441,9 @@ fn reserve_edges(
 ) -> Result<(Vec<Vec<u8>>, Pool), NativeError> {
     let mine: Vec<usize> = (0..tasks.len()).filter(|&at| here(at)).collect();
     let opened = |at: usize| {
-        move |error| NativeError::Open {
+        move |error: String| NativeError::Open {
             task: tasks[at].id,
-            error,
+            error: error.into(),
         }
     };
     let floor_of = |at: usize, program: &TaskProgram| {
@@ -1100,17 +1122,19 @@ impl<W> Unopened<W> {
                     RUN_PARTS,
                 )
             })
-            .map_err(|err| NativeError::Open {
+            .map_err(|error| NativeError::Open {
                 task: self.id,
-                error: err.to_string(),
+                error,
             })?;
         measured.open_time = opening.elapsed();
         measured.open_bytes = measured.heap.max(0) as u64;
         Ok((session, measured))
     }
 
-    /// The task, with its session open.
-    fn opened(self, (session, measured): (StreamPoolSession, Measured)) -> Task<W> {
+    /// The task, with its session open, and its edges' producer ends in port order: each port
+    /// has one ([`wiring`]).
+    fn opened(mut self, (session, measured): (StreamPoolSession, Measured)) -> Task<W> {
+        self.outs.sort_unstable_by_key(|out| out.port);
         Task {
             id: self.id,
             session,
@@ -1202,8 +1226,8 @@ impl<W: Write> Task<W> {
             let status = self.measured.heap(|| self.session.step(STEP_WORK));
             self.measured.step_time += stepped.elapsed();
             if status & STEP_FAILED != 0 {
-                let error = self.session.error().map_or("failed", WcolError::as_str);
-                return Err(task_error(self.id, error));
+                let error = self.session.error().cloned();
+                return Err(task_error(self.id, error.unwrap_or("failed".into())));
             }
             progress |= status & STEP_PROGRESS != 0;
             // A granted growth is done in the step after its answer is applied.
@@ -1253,13 +1277,21 @@ impl<W: Write> Task<W> {
         Ok(applied)
     }
 
-    /// Move buffers on each of the task's edge ends, noting each other end that has something
-    /// new in `wakes`, and write a sink's output to its writer.
+    /// Move buffers on the task's edge ends, noting each other end that has something new in
+    /// `wakes`, and write a sink's output to its writer. Only output ports with news move
+    /// ([`StreamPoolSession::changed_output`]): the others have nothing to move.
     fn move_edges(&mut self, wakes: &mut Vec<usize>) -> Result<bool, NativeError> {
         let moving = Instant::now();
         let mut any = false;
-        let fail = |error: String| task_error(self.id, error);
-        for out in &mut self.outs {
+        let id = self.id;
+        let fail = |error: String| task_error(id, error);
+        while let Some(port) = self.session.changed_output() {
+            // `outs` is in port order ([`Unopened::opened`]); a sink's port 0 has none.
+            let Ok(at) = self.outs.binary_search_by_key(&port, |out| out.port) else {
+                any |= self.write_sink(port)?;
+                continue;
+            };
+            let out = &mut self.outs[at];
             let moved = out.moves(&mut self.session).map_err(fail)?;
             any |= moved.any;
             self.measured.output_bytes += moved.carried as u64;
@@ -1277,18 +1309,26 @@ impl<W: Write> Task<W> {
             }
         }
         self.measured.edge_time += moving.elapsed();
-        if let Some(sink) = &mut self.sink {
-            let bytes = self.session.output(0);
-            if !bytes.is_empty() {
-                sink.write_all(bytes)
-                    .map_err(|err| fail(format!("sink: {err}")))?;
-                self.session
-                    .output_release(0)
-                    .map_err(|err| fail(err.to_string()))?;
-                any = true;
-            }
-        }
         Ok(any)
+    }
+
+    /// Write what a sink's `port` holds to its writer: whether there was anything. A port with
+    /// neither an edge nor a sink keeps what it holds, and its task waits ([`Self::wait`]).
+    fn write_sink(&mut self, port: u32) -> Result<bool, NativeError> {
+        let fail = |error: String| task_error(self.id, error);
+        let Some(sink) = self.sink.as_mut().filter(|_| port == 0) else {
+            return Ok(false);
+        };
+        let bytes = self.session.output(port);
+        if bytes.is_empty() {
+            return Ok(false);
+        }
+        sink.write_all(bytes)
+            .map_err(|err| fail(format!("sink: {err}")))?;
+        self.session
+            .output_release(port)
+            .map_err(|err| task_error(self.id, err))?;
+        Ok(true)
     }
 
     /// Take the read the task offers: a claim is answered at once, a source read submitted
@@ -1306,7 +1346,7 @@ impl<W: Write> Task<W> {
             let session = &mut self.session;
             self.measured
                 .heap(|| session.complete_read_at(ticket, bytes))
-                .map_err(|err| fail(err.to_string()))?;
+                .map_err(|err| task_error(self.id, err))?;
             return Ok(true);
         }
         // A reserved place is filled by this read's `submit` and freed by its completion. The
@@ -1320,7 +1360,7 @@ impl<W: Write> Task<W> {
         let into = match self.session.read_lend(ticket) {
             Ok(Some(buf)) => buf,
             Ok(None) => return Err(fail("a read with no buffer of its own to land in".into())),
-            Err(err) => return Err(fail(err.to_string())),
+            Err(err) => return Err(task_error(self.id, err)),
         };
         let read = Read {
             ticket,
@@ -1381,7 +1421,7 @@ impl<W: Write> Task<W> {
                 let len = read.length as usize;
                 let slot = session
                     .spill_run_read_slot(len)
-                    .map_err(|err| fail(err.to_string()))?;
+                    .map_err(|err| task_error(id, err))?;
                 let into = Lent::new(slot, len).map_err(fail)?;
                 spill
                     .read(&read.object_key, read.offset, into)
@@ -1395,9 +1435,11 @@ impl<W: Write> Task<W> {
         Ok(true)
     }
 
+    /// Every stream's end sent, and a sink's output written: an edge's end is sent only once
+    /// its port is done.
     fn outputs_done(&self) -> bool {
-        (0..self.ports.outputs).all(|port| self.session.output_done(port) == 1)
-            && self.outs.iter().all(|out| out.ended)
+        let sunk = self.sink.is_none() || self.session.output_done(0) == 1;
+        sunk && self.outs.iter().all(|out| out.ended)
     }
 
     fn wait(&self) -> Wait {
@@ -1452,10 +1494,10 @@ fn read(sources: &[Source], read: Read) -> Completion {
     }
 }
 
-fn task_error(task: u32, err: impl core::fmt::Display) -> NativeError {
+fn task_error(task: u32, error: impl Into<WcolError>) -> NativeError {
     NativeError::Task {
         task,
-        error: err.to_string(),
+        error: error.into(),
     }
 }
 

@@ -17,7 +17,7 @@ pub(super) enum TokKind {
     Plus,
     Minus,
     Eq,
-    Ne, // <>
+    Ne, // <> or !=
     Lt,
     Le,
     Gt,
@@ -152,6 +152,10 @@ impl<'a> Lexer<'a> {
                 TokKind::Minus
             }
             b'=' => TokKind::Eq,
+            b'!' if self.peek_byte() == Some(b'=') => {
+                self.i += 1;
+                TokKind::Ne
+            }
             b'<' => {
                 if self.peek_byte() == Some(b'=') {
                     self.i += 1;

@@ -36,7 +36,6 @@ use wcol_parquet::codec::Codec;
 
 /// Cases WCOL refuses today and should one day run, by what each needs.
 const KNOWN_GAPS: &[(&str, &[&str])] = &[
-    ("!= for <>", &["F65"]),
     (
         "a table alias, and columns named with their table",
         &["X04", "S21", "S22"],

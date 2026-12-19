@@ -1,4 +1,5 @@
 use super::*;
+use wcol_predicate::CmpOp;
 
 #[test]
 fn parse_simple_count() {
@@ -508,6 +509,32 @@ fn comments_are_whitespace() {
     for sql in [
         "SELECT COUNT(*) FROM hits /* open",
         "SELECT COUNT(*) FROM hits /*/",
+    ] {
+        assert!(parse_sql_v0(sql).is_err(), "accepted {sql}");
+    }
+}
+
+#[test]
+fn bang_equals_is_not_equal() {
+    for sql in [
+        "SELECT COUNT(*) FROM t WHERE a != 0",
+        "SELECT COUNT(*) FROM t WHERE a<>0",
+    ] {
+        let q = parse_sql_v0(sql).unwrap();
+        assert!(
+            matches!(
+                q.where_,
+                Some(Expr::Compare {
+                    op: CmpOp::NotEq,
+                    ..
+                })
+            ),
+            "{sql}"
+        );
+    }
+    for sql in [
+        "SELECT COUNT(*) FROM t WHERE a ! = 0",
+        "SELECT COUNT(*) FROM t WHERE !a",
     ] {
         assert!(parse_sql_v0(sql).is_err(), "accepted {sql}");
     }

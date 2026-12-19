@@ -13,7 +13,8 @@ fn echo() -> StreamPoolSession {
 fn pair() -> (StreamPoolSession, StreamPoolSession, Out, In) {
     let (producer, mut consumer) = (echo(), echo());
     let (out, mut into) = edge(0, 0, 1, 0);
-    assert!(into.moves(&mut consumer).unwrap().wake);
+    let moved = into.moves(&mut consumer).unwrap();
+    assert!(moved.any && !moved.wake, "the producer waits for no buffer");
     (producer, consumer, out, into)
 }
 
@@ -146,9 +147,11 @@ fn an_edge_that_carried_nothing_ends_absent() {
     assert!(consumer.input_absent(0).is_ok());
 }
 
-/// A consumer that gives back the buffer it read wakes the producer, whose port has none.
+/// A consumer that gives back the buffer it read wakes the producer only once the producer
+/// waits for one: its task would write to its port, which has none. Until then the buffer
+/// waits on the free queue, and a producer woken for it would only step again for nothing.
 #[test]
-fn a_buffer_given_back_wakes_the_producer() {
+fn a_buffer_given_back_wakes_the_producer_only_once_it_waits_for_one() {
     let (mut producer, mut consumer, mut out, mut into) = pair();
     for byte in [1u8, 2] {
         feed(&mut producer, &[byte; 10]);
@@ -160,9 +163,39 @@ fn a_buffer_given_back_wakes_the_producer() {
     consumer.step(100);
     drain(&mut consumer);
     let moved = into.moves(&mut consumer).unwrap();
-    assert!(moved.wake && moved.carried > 0);
+    assert!(
+        moved.carried > 0 && !moved.wake,
+        "the producer waits for nothing"
+    );
+    feed(&mut producer, &[3; 10]);
+    producer.step(100);
+    assert!(
+        out.moves(&mut producer).unwrap().any,
+        "taken once it would write"
+    );
+    producer.step(100);
+    out.moves(&mut producer).unwrap();
+    feed(&mut producer, &[4; 10]);
+    producer.step(100);
+    out.moves(&mut producer).unwrap();
+    assert!(
+        out.empty,
+        "both buffers are published again, and the producer waits"
+    );
+    consumer.step(100);
+    drain(&mut consumer);
+    assert!(into.moves(&mut consumer).unwrap().wake);
     assert!(out.moves(&mut producer).unwrap().any);
     assert!(!out.empty);
+    producer.step(100);
+    out.moves(&mut producer).unwrap();
+    let mut got = Vec::new();
+    for _ in 0..4 {
+        into.moves(&mut consumer).unwrap();
+        consumer.step(100);
+        got.extend(drain(&mut consumer));
+    }
+    assert_eq!(got, [[3u8; 10], [4; 10]].concat());
 }
 
 /// A producer that ends with its last buffer still with the consumer: the consumer reads it,
@@ -202,7 +235,10 @@ fn a_consumer_opened_late_gives_its_slot_to_the_edge_on_its_first_pass() {
     assert!(out.empty, "no free buffer before the consumer's first pass");
     assert_two_buffers(&out, &into);
     let moved = into.moves(&mut consumer).unwrap();
-    assert!(moved.wake && moved.carried > 0);
+    assert!(
+        moved.carried > 0 && !moved.wake,
+        "the producer waits for no buffer"
+    );
     assert!(out.moves(&mut producer).unwrap().any);
     assert!(!out.empty && !into.empty);
     assert_two_buffers(&out, &into);

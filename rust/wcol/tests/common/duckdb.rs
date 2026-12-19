@@ -72,9 +72,11 @@ fn duckdb_rows(path: &Path, sql: &str) -> Value {
     Value::Array(rows)
 }
 
-/// `value` as a job's JSON prints it: integers past JavaScript's exact range as strings.
+/// `value` as a job's JSON prints it: integers past JavaScript's exact range as strings, and
+/// booleans as 0 and 1.
 fn as_printed(value: Value) -> Value {
     match value {
+        Value::Bool(value) => Value::from(u8::from(value)),
         Value::Number(n)
             if n.as_i64()
                 .is_some_and(|v| !(-MAX_SAFE_INTEGER..=MAX_SAFE_INTEGER).contains(&v)) =>

@@ -13,6 +13,7 @@
 
 use std::path::Path;
 
+use wcol_data::error::WcolResult;
 use wcol_data::OwnedWcolBatch;
 use wcol_data::RowBatchWcsEgress;
 use wcol_exec::program::row_id::{row_id, RowPosition};
@@ -84,7 +85,7 @@ fn node_programs(
     footer: &Plan,
     nodes: u32,
     config: &PhysicalPlannerConfig,
-) -> Result<(Vec<ScanProgram>, bool), String> {
+) -> WcolResult<(Vec<ScanProgram>, bool)> {
     let objects = [("hits", footer)];
     let Some((pick, _, columns)) = plan_late_pick(sql, &objects, BATCH_ROWS, config)? else {
         let (exec, _, _) = plan_query_job(sql, &objects, nodes, BATCH_ROWS, config)?;

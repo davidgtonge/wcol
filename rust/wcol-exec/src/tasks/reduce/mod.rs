@@ -17,6 +17,7 @@ pub(crate) use spill::{Next, Spill};
 /// refused.
 pub use wcol_aggregate::{Config, ConfigError};
 
+use wcol_aggregate::stream::StreamError;
 use wcol_aggregate::{Event, Op, Reducer};
 
 use crate::program::stream_program::{plan_header, PlanCursor, OP_HASH_REDUCER};
@@ -24,7 +25,7 @@ use crate::tasks::reduce::program::{
     decode_hash_reducer_program, encode_hash_reducer_body, HashReducerProgram, SpillTarget,
 };
 use crate::transport::spill::{reducer_spill_session, RunParts};
-use wcol_data::error::{WcolError, WcolResult};
+use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 
 /// The reducer's program: `OP_HASH_REDUCER` and its [`HashReducerProgram`].
 pub fn encode_program(program: &HashReducerProgram) -> Vec<u8> {
@@ -91,13 +92,17 @@ impl ReduceTask {
     ) -> WcolResult<Self> {
         let program = decode_hash_reducer_program(cur)?;
         if program.producer_count != input_ports {
-            return Err(WcolError::msg(format!(
+            return Err(WcolError::from(format!(
                 "the reducer reads {} scans but the pool has {input_ports} input ports",
                 program.producer_count
             )));
         }
-        let unsupported =
-            |e: Unsupported| WcolError::msg(format!("the reducer cannot run this program: {e:?}"));
+        let unsupported = |e: Unsupported| {
+            WcolError::new(
+                e.class(),
+                format!("the reducer cannot run this program: {e:?}"),
+            )
+        };
         let (target, partition) = program.spill.ok_or(unsupported(Unsupported::SpillOff))?;
         if target == SpillTarget::HostShare {
             return Err(unsupported(Unsupported::Unsized));
@@ -109,7 +114,9 @@ impl ReduceTask {
 
     /// A reducer of `config` whose spill runs are `partition`'s session's, in `parts`.
     pub(crate) fn new(config: Config, partition: u32, parts: RunParts) -> WcolResult<Self> {
-        let failed = |e| WcolError::msg(format!("the reducer did not open: {e:?}"));
+        let failed = |e: ConfigError| {
+            WcolError::new(config_class(e), format!("the reducer did not open: {e:?}"))
+        };
         Ok(Self {
             reducer: Reducer::new(config).map_err(failed)?,
             spill: Spill::new(reducer_spill_session(partition), parts),
@@ -122,6 +129,75 @@ impl ReduceTask {
             input_ns: 0,
             output_ns: 0,
         })
+    }
+}
+
+/// A reducer failure's class: wcol-aggregate's errors, classed at the crate boundary.
+pub fn failure(error: wcol_aggregate::Error) -> WcolError {
+    use wcol_aggregate::agg::AggError;
+    use wcol_aggregate::Error;
+    let class = match &error {
+        Error::OutOfMemory | Error::Io(_) => ErrorClass::Retryable,
+        Error::Stream { error, .. } => stream_class(error),
+        // A key or text longer than WCOL holds is its limit on a valid request.
+        Error::Aggregate(AggError::TooLong) | Error::KeyTooLong => ErrorClass::Refused,
+        Error::Aggregate(AggError::Overflow | AggError::Unproven) | Error::PassedRowsOverflow => {
+            ErrorClass::BadInput
+        }
+        // A run read back that does not check: storage verifies what it returns, so the
+        // reducer wrote or read it wrong.
+        Error::CorruptRun(_)
+        | Error::Aggregate(AggError::Mismatch | AggError::Full)
+        | Error::Decode { .. }
+        | Error::UnexpectedFrame { .. }
+        | Error::NoSuchStream(_)
+        | Error::Internal(_) => ErrorClass::Bug,
+    };
+    WcolError::new(class, format!("the reducer failed: {error:?}"))
+}
+
+/// A producer's stream's failure's class, wherever it is read. One that ended early is what a
+/// lost producer looks like from here, and the carry for a cut frame is memory; anything else
+/// is a producer or host breaking the WCS1 contract.
+pub fn stream_class(error: &StreamError) -> ErrorClass {
+    match error {
+        StreamError::Truncated | StreamError::MissingEnd | StreamError::OutOfMemory => {
+            ErrorClass::Retryable
+        }
+        StreamError::BadMagic
+        | StreamError::BadVersion(_)
+        | StreamError::PayloadTooLarge(_)
+        | StreamError::UnknownFrame(_)
+        | StreamError::EndWithPayload
+        | StreamError::DataAfterEnd
+        | StreamError::Overfilled
+        | StreamError::InputAfterEof
+        | StreamError::AbsentAfterInput
+        | StreamError::StillLent => ErrorClass::Bug,
+    }
+}
+
+/// A config the reducer refuses is the plan's bug, unless the allocator refused it.
+pub fn config_class(error: ConfigError) -> ErrorClass {
+    match error {
+        ConfigError::OutOfMemory => ErrorClass::Retryable,
+        ConfigError::Invalid(_) | ConfigError::TooLarge => ErrorClass::Bug,
+    }
+}
+
+impl Unsupported {
+    /// At run time: the planner refuses what the reducer cannot run, so a program that reaches
+    /// it unsupported is the plan's bug, unless the allocator refused its tables.
+    pub fn class(&self) -> ErrorClass {
+        match self {
+            Self::Config(error) => config_class(*error),
+            Self::NoSuchColumn(_)
+            | Self::NotANumber(_)
+            | Self::SpillOff
+            | Self::Unsized
+            | Self::Invalid(_)
+            | Self::Budget(_) => ErrorClass::Bug,
+        }
     }
 }
 

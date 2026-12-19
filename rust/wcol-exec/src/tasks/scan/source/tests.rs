@@ -173,9 +173,21 @@ fn errors_name_the_catalog_column_and_the_file_row_group() {
         row_group: 1,
         problem: Problem::HeaderTooLarge,
     });
+    let described = describe(error, &names, &[40, 41]);
     assert_eq!(
-        describe(error, &names, &[40, 41]),
+        described.as_str(),
         "scanner: column URL in row group 41: HeaderTooLarge"
+    );
+    // Past the scan's buffers: WCOL's limit on a valid file.
+    assert_eq!(described.class(), ErrorClass::Refused);
+    let invalid = Error::Column(ColumnError {
+        column: 0,
+        row_group: 0,
+        problem: Problem::Rows,
+    });
+    assert_eq!(
+        describe(invalid, &names, &[40]).class(),
+        ErrorClass::BadInput
     );
 }
 

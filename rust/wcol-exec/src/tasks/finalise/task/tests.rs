@@ -20,7 +20,8 @@ use crate::testutil::{
 use crate::transport::port_budget::Slots;
 use crate::transport::stream_pool::StreamPoolSession;
 use wcol_aggregate::frame;
-use wcol_aggregate::stream::FrameKind;
+use wcol_aggregate::stream::{FrameKind, HEADER_BYTES};
+use wcol_data::error::{ErrorClass, WcolError};
 
 use crate::program::types::{AggExpr, AggKind, SortKey, SortTarget};
 use crate::tasks::finalise::coordinator::CoordinatorStep;
@@ -61,12 +62,12 @@ fn v2_rows_of(
     p: &FinaliseProgram,
     inputs: &[Vec<u8>],
     serve: impl FnMut(&mut StreamPoolSession),
-) -> Result<Vec<u8>, String> {
+) -> Result<Vec<u8>, WcolError> {
     run_pool(&encode_finalise_program(p), inputs, serve).map(|(rows, _)| rows)
 }
 
 /// A merging finaliser's rows for `query` over `inputs`, or its error.
-fn v2_rows(query: Query, inputs: &[Vec<u8>]) -> Result<Vec<u8>, String> {
+fn v2_rows(query: Query, inputs: &[Vec<u8>]) -> Result<Vec<u8>, WcolError> {
     v2_rows_of(&program(query), inputs, no_spill)
 }
 
@@ -258,7 +259,7 @@ fn a_finaliser_on_the_wrong_ports_is_refused() {
         &vec![Vec::new(); INPUTS],
         no_spill,
     );
-    assert!(error.unwrap_err().contains("input ports"));
+    assert!(error.unwrap_err().as_str().contains("input ports"));
 }
 
 /// A merging finaliser's output for `query` over `inputs`, then `steps`: the bytes recorded as
@@ -626,7 +627,7 @@ fn a_merge_that_sorts_asks_room_for_the_groups_it_holds_and_fails_if_refused() {
     };
     assert_eq!(cells(&run(true).unwrap().0), expected);
     let error = run(false).map(|_| "rows").unwrap_err();
-    assert!(error.contains("refused"), "{error}");
+    assert!(error.as_str().contains("refused"), "{error}");
 }
 
 #[test]
@@ -784,7 +785,7 @@ fn a_streamed_finaliser_that_sorts_or_limits_is_refused() {
             ..stream_program(GROUPS)
         };
         let error = v2_rows_of(&p, &[Vec::new()], no_spill).unwrap_err();
-        assert!(error.contains("StreamSortsOrLimits"), "{error}");
+        assert!(error.as_str().contains("StreamSortsOrLimits"), "{error}");
     }
 }
 
@@ -834,7 +835,7 @@ fn a_host_that_refuses_spill_fails_the_merge() {
     let error = v2_rows_of(&p, &inputs, |s| s.complete_spill(false).unwrap());
     let error = error.unwrap_err();
     // The reducer's typed I/O error: the spill's first operation, refused.
-    assert!(error.contains("Io(Op("), "{error}");
+    assert!(error.as_str().contains("Io(Op("), "{error}");
 }
 
 /// A streaming finaliser: one producer, a reducer's final groups.
@@ -936,7 +937,7 @@ fn a_stream_of_no_groups_is_the_end_alone() {
 fn a_stream_of_count_distinct_pairs_is_refused() {
     let q = query(&[REGION], || vec![agg(AggKind::CountDistinct, Some(USER))]);
     let error = v2_rows_of(&stream_program(q), &[Vec::new()], no_spill).unwrap_err();
-    assert!(error.contains("StreamOfPairs"), "{error}");
+    assert!(error.as_str().contains("StreamOfPairs"), "{error}");
 }
 
 #[test]
@@ -1136,7 +1137,22 @@ fn a_producer_that_sends_nothing_has_ended_and_one_cut_off_fails() {
     let cut = whole[..whole.len() - 32].to_vec();
     let program = encode_finalise_program(&rows_program(1, Vec::new()));
     let error = run_pool(&program, &[cut], no_spill).unwrap_err();
-    assert!(error.contains("without their end"), "{error}");
+    assert!(error.as_str().contains("without END frame"), "{error}");
+    // What a lost producer looks like: another attempt may get all of it.
+    assert_eq!(error.class(), ErrorClass::Retryable);
+    let cut = whole[..whole.len() - 1].to_vec();
+    let error = run_pool(&program, &[cut], no_spill).unwrap_err();
+    assert_eq!(error.class(), ErrorClass::Retryable, "{error}");
+}
+
+#[test]
+fn a_streamed_finaliser_whose_producer_is_cut_off_may_be_retried() {
+    let q = query(&[USER], || vec![agg(AggKind::CountStar, None)]);
+    let whole = stream_of(q, std::iter::once(batch(300, |r| Some(r as i64))));
+    for cut in [whole.len() - 1, whole.len() - HEADER_BYTES] {
+        let error = v2_rows_of(&stream_program(q), &[whole[..cut].to_vec()], no_spill).unwrap_err();
+        assert_eq!(error.class(), ErrorClass::Retryable, "{error}");
+    }
 }
 
 #[test]
@@ -1186,7 +1202,9 @@ fn a_row_finaliser_asks_room_for_the_rows_its_sort_holds_and_fails_if_refused() 
             }
             false => {
                 let error = rows.grown(false).unwrap_err();
-                assert!(matches!(&error, FinaliseError::Tail(why) if why.contains("refused")));
+                assert!(
+                    matches!(&error, FinaliseError::Tail(why) if why.as_str().contains("refused"))
+                );
             }
         }
     }
@@ -1295,7 +1313,10 @@ fn a_late_reads_column_groups_join_in_the_picks_order() {
     // A picked row a group did not read back fails the task.
     let program = encode_finalise_program(&rows_program(inputs.len(), vec![join(vec![4, 9])]));
     let error = run_pool(&program, &inputs, no_spill).unwrap_err();
-    assert!(error.contains("row 9 was not read back"), "{error}");
+    assert!(
+        error.as_str().contains("row 9 was not read back"),
+        "{error}"
+    );
 }
 
 #[test]

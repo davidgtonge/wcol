@@ -13,6 +13,8 @@
 # Tiny encoder fixture; several tests read it, so it must not depend on test order.
 !tests/fixtures/flat.parquet
 !tests/fixtures/legacy_encodings.parquet
+# DuckDB's Parquet test files (see tests/fixtures/duckdb/NOTICE); written.sql is let in below.
+!tests/fixtures/duckdb/**/*.parquet
 /data/*
 # ClickBench sample the tests and `clickbench:local` read (500k rows of hits).
 !/data/hits_subset_500k.parquet
@@ -63,6 +65,7 @@ docs/thread-engine-v3.md
 
 # Scratch SQL at repo root
 *.sql
+!tests/fixtures/duckdb/written.sql
 next-steps.md
 
 # Container reducer build outputs

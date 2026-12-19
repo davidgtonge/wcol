@@ -111,7 +111,7 @@ fn decode_plan(cur: &mut PlanCursor<'_>) -> WcolResult<ExecutionPlan> {
         WIRE_TAG_EXECUTION_GRAPH_V1 => (false, false),
         WIRE_TAG_EXECUTION_GRAPH_V2 => (true, false),
         WIRE_TAG_EXECUTION_GRAPH_V3 => (true, true),
-        tag => return Err(WcolError::msg(format!("wire tag {tag}"))),
+        tag => return Err(WcolError::from(format!("wire tag {tag}"))),
     };
     let tasks = cur.list(decode_task)?;
     let edges = cur.list(|cur| decode_edge(cur, partitioned))?;
@@ -120,7 +120,7 @@ fn decode_plan(cur: &mut PlanCursor<'_>) -> WcolResult<ExecutionPlan> {
         0 => RootOutputKind::Rows,
         1 => RootOutputKind::Parquet,
         2 => RootOutputKind::Json,
-        kind => return Err(WcolError::msg(format!("root output {kind}"))),
+        kind => return Err(WcolError::from(format!("root output {kind}"))),
     };
     let (output, finalizer) = if trailer {
         decode_output_trailer(cur)?
@@ -170,7 +170,7 @@ pub fn decode_task_program(program: &[u8]) -> WcolResult<TaskProgram> {
             &mut body,
         )?)),
         OP_FINALISE => Ok(TaskProgram::Finaliser(decode_finalise_program(program)?)),
-        op => Err(WcolError::msg(format!("task program operator {op}"))),
+        op => Err(WcolError::from(format!("task program operator {op}"))),
     }
 }
 
@@ -183,7 +183,7 @@ fn decode_edge(cur: &mut PlanCursor<'_>, partitioned: bool) -> WcolResult<Execut
         2 => EdgeTransport::DoFetchWcs,
         3 => EdgeTransport::Colocated,
         4 => EdgeTransport::Thread,
-        byte => return Err(WcolError::msg(format!("edge transport {byte}"))),
+        byte => return Err(WcolError::from(format!("edge transport {byte}"))),
     };
     let partition = if partitioned {
         cur.u32()?
@@ -204,7 +204,7 @@ fn decode_output_trailer(
     let output = match cur.u8()? {
         0 => None,
         1 => Some(decode_output_plan(cur)?),
-        tag => return Err(WcolError::msg(format!("output plan tag {tag}"))),
+        tag => return Err(WcolError::from(format!("output plan tag {tag}"))),
     };
     let finalizer = match cur.u8()? {
         0 => OutputFinalizer::None,
@@ -214,7 +214,7 @@ fn decode_output_trailer(
         2 => OutputFinalizer::ConcatJson {
             partition_order: cur.list(|cur| cur.u32())?,
         },
-        tag => return Err(WcolError::msg(format!("output finaliser {tag}"))),
+        tag => return Err(WcolError::from(format!("output finaliser {tag}"))),
     };
     Ok((output, finalizer))
 }
@@ -223,20 +223,20 @@ fn decode_output_plan(cur: &mut PlanCursor<'_>) -> WcolResult<OutputPlan> {
     let format = match cur.u8()? {
         0 => OutputFormat::Json,
         1 => OutputFormat::Parquet,
-        tag => return Err(WcolError::msg(format!("output format {tag}"))),
+        tag => return Err(WcolError::from(format!("output format {tag}"))),
     };
     let layout = match cur.u8()? {
         0 => OutputLayout::SingleFile,
         1 => OutputLayout::Partitioned,
         2 => OutputLayout::Hive,
-        tag => return Err(WcolError::msg(format!("output layout {tag}"))),
+        tag => return Err(WcolError::from(format!("output layout {tag}"))),
     };
     let bucket = cur.str()?.to_owned();
     let prefix = cur.str()?.to_owned();
     let object_key = match cur.u8()? {
         0 => None,
         1 => Some(cur.str()?.to_owned()),
-        tag => return Err(WcolError::msg(format!("object key tag {tag}"))),
+        tag => return Err(WcolError::from(format!("object key tag {tag}"))),
     };
     Ok(OutputPlan {
         format,

@@ -169,15 +169,6 @@ impl IntVec {
         true
     }
 
-    /// Zero rows `rows`: a NULL's value.
-    pub fn zero(&mut self, rows: Range<usize>) {
-        match self {
-            Self::I64(v) => v[rows].fill(0),
-            Self::I32(v) => v[rows].fill(0),
-            Self::Bools(v) => v[rows].fill(0),
-        }
-    }
-
     /// Move rows `rows` to row `to`, as [`slice::copy_within`].
     pub fn copy_within(&mut self, rows: Range<usize>, to: usize) {
         match self {
@@ -257,13 +248,6 @@ impl FloatVec {
             _ => return false,
         }
         true
-    }
-
-    pub fn zero(&mut self, rows: Range<usize>) {
-        match self {
-            Self::F64(v) => v[rows].fill(0.0),
-            Self::F32(v) => v[rows].fill(0.0),
-        }
     }
 
     pub fn copy_within(&mut self, rows: Range<usize>, to: usize) {

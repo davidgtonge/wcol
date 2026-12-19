@@ -126,17 +126,7 @@ impl Predicate {
                 op,
                 value: Literal::Int(value),
                 ..
-            } => {
-                let value = *value;
-                match op {
-                    CmpOp::Eq => min <= value && value <= max,
-                    CmpOp::NotEq => !(min == value && max == value),
-                    CmpOp::Lt => min < value,
-                    CmpOp::LtEq => min <= value,
-                    CmpOp::Gt => max > value,
-                    CmpOp::GtEq => max >= value,
-                }
-            }
+            } => !crate::integer::int_pred(*op, *value).excludes(min, max),
             Self::In {
                 values,
                 negated: false,

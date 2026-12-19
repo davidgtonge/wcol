@@ -1,10 +1,26 @@
 import { strict as assert } from "node:assert";
+import fs from "node:fs";
 import { describe, it } from "node:test";
 import { recordFailure } from "../cloudflare/src/coordinator/ledger.ts";
 import { finishPublication, publishModel, publishParquet } from "../cloudflare/src/coordinator/publish.ts";
-import { decideRetry, type GraphJobContext, type GraphJobRecord, jobKey, MAX_ATTEMPTS } from "../cloudflare/src/coordinator/record.ts";
+import {
+  decideRetry,
+  descriptorKey,
+  graphObjectKey,
+  type GraphJobContext,
+  type GraphJobRecord,
+  type JobDescriptor,
+  jobKey,
+  MAX_ATTEMPTS,
+  outputsKey,
+  taskKey,
+} from "../cloudflare/src/coordinator/record.ts";
+import { jobSettings } from "../cloudflare/src/coordinator/settings.ts";
 import { rememberSlots } from "../cloudflare/src/coordinator/slots.ts";
-import { inlineDelivery } from "../cloudflare/src/coordinator/submit.ts";
+import { inlineDelivery, recoverGraphJob } from "../cloudflare/src/coordinator/submit.ts";
+import { planJob, readParquetFooter } from "../src/runtime/coordinator/plan-dispatch.ts";
+import { sinkTaskIds } from "../src/runtime/coordinator/job-replay.ts";
+import { instantiateCoordinatorWasm } from "../src/runtime/host/wasm-node.ts";
 import type { GraphPlan } from "../src/runtime/coordinator/job-replay.ts";
 import { runGraph, type GraphRemote } from "../src/runtime/coordinator/run-graph.ts";
 import { WcolError } from "../src/runtime/error-class.ts";
@@ -43,10 +59,14 @@ describe("decideRetry", () => {
   });
 });
 
-/** Coordinator storage in memory, and one R2 bucket, `output`, whose `put` may be made to fail. */
+/**
+ * A coordinator over storage in memory, with one R2 bucket, `output`, whose `put` may be made
+ * to fail. `pending` holds what it was asked to keep running.
+ */
 function coordinator(initial: GraphJobRecord) {
   const rows = new Map<string, unknown>([[jobKey(initial.jobId), structuredClone(initial)]]);
-  const objects = new Map<string, string>();
+  const objects = new Map<string, string | Uint8Array>();
+  const pending: Promise<unknown>[] = [];
   const store = {
     async get(key: string) {
       return structuredClone(rows.get(key));
@@ -56,9 +76,9 @@ function coordinator(initial: GraphJobRecord) {
     },
   };
   const metadata = new Map<string, Record<string, string>>();
-  const io = { failPut: (_key: string): boolean => false, alarms: 0 };
+  const io = { failPut: (_key: string): boolean => false, alarms: 0, alarmsDropped: 0 };
   const bucket = {
-    async put(key: string, body: string, options?: { onlyIf?: { etagDoesNotMatch?: string }; customMetadata?: Record<string, string> }) {
+    async put(key: string, body: string | Uint8Array, options?: { onlyIf?: { etagDoesNotMatch?: string }; customMetadata?: Record<string, string> }) {
       if (options?.onlyIf && objects.has(key)) return null;
       objects.set(key, body);
       if (options?.customMetadata) metadata.set(key, options.customMetadata);
@@ -68,7 +88,19 @@ function coordinator(initial: GraphJobRecord) {
     },
     async get(key: string) {
       const body = objects.get(key);
-      return body === undefined ? null : { body: new Uint8Array(), customMetadata: metadata.get(key), text: async () => body };
+      if (body === undefined) return null;
+      const bytes = typeof body === "string" ? new TextEncoder().encode(body) : body;
+      return {
+        body: new Uint8Array(),
+        size: bytes.byteLength,
+        customMetadata: metadata.get(key),
+        text: async () => new TextDecoder().decode(bytes),
+        arrayBuffer: async () => bytes.slice().buffer,
+      };
+    },
+    async head(key: string) {
+      const body = objects.get(key);
+      return body === undefined ? null : { size: typeof body === "string" ? new TextEncoder().encode(body).byteLength : body.byteLength };
     },
     async list() {
       return { objects: [], truncated: false };
@@ -82,11 +114,26 @@ function coordinator(initial: GraphJobRecord) {
     async setAlarm() {
       io.alarms += 1;
     },
-    async deleteAlarm() {},
-    waitUntil() {},
+    async getAlarm() {
+      return null;
+    },
+    async deleteAlarm() {
+      io.alarmsDropped += 1;
+    },
+    waitUntil(promise: Promise<unknown>) {
+      pending.push(promise);
+    },
+    async list(prefix: string) {
+      return new Map([...rows].filter(([key]) => key.startsWith(prefix)));
+    },
+    wasm: { reset() {} },
+    liveness: new Map(),
+    live: new Map(),
+    work: new Map(),
+    settings: jobSettings({}),
   } as unknown as GraphJobContext;
   const job = () => rows.get(jobKey(initial.jobId)) as GraphJobRecord;
-  return { ctx, job, objects, io };
+  return { ctx, job, objects, io, rows, pending };
 }
 
 const part = { objectKey: "out/part.parquet", bytes: 3, taskId: 1, parts: 1, partitionValues: [] as [] };
@@ -301,5 +348,67 @@ describe("a stall", () => {
     stallNow(stall);
     await new Promise((resolve) => setTimeout(resolve, 0));
     assert.deepEqual(told, []);
+  });
+});
+
+describe("alarm recovery", () => {
+  const flat = new Uint8Array(fs.readFileSync(new URL("./fixtures/flat.parquet", import.meta.url)));
+  const descriptor: JobDescriptor = {
+    fingerprint: "f",
+    sources: [{ location: { bucket: "output", key: "flat.parquet" }, etag: "v1", size: flat.byteLength }],
+    rowCap: 10,
+    byteCap: 1 << 20,
+    bucket: "output",
+    prefix: "out/",
+    kind: "parquet",
+  };
+
+  it("finishes a publication whose pointer landed, though a source changed since", async () => {
+    const { ctx, job, objects, io, pending } = coordinator(record({ failedAttempts: 1, graphDigest: "d", leaseUntil: 0 }));
+    objects.set(descriptorKey("job", "d"), JSON.stringify(descriptor));
+    io.failPut = (key) => key === "out/_manifest.json";
+    await publishParquet(ctx, job(), output, [part], 1).catch(() => undefined);
+    io.failPut = () => false;
+    // The coordinator went away before it recorded the failure; `flat.parquet` is gone.
+    await recoverGraphJob(ctx);
+    await Promise.all(pending);
+    assert.equal(job().state, "completed");
+    assert.equal(job().manifestKey, "_jobs/job/a1/manifest.json");
+  });
+
+  it("commits outputs that survived a lost attempt as the next attempt, which it claims", async () => {
+    const coordinatorWasm = await instantiateCoordinatorWasm();
+    const footer = await readParquetFooter(async (offset, length) => flat.subarray(offset, offset + length), flat.byteLength);
+    const planned = planJob(coordinatorWasm, {
+      body: JSON.stringify({
+        sources: { t: { bucket: "output", key: "flat.parquet" } },
+        sql: "SELECT * FROM t",
+        output: { format: "parquet", bucket: "output", prefix: "out/" },
+      }),
+      footers: [{ fileSize: flat.byteLength, footer }],
+      maxNodes: 1,
+      minBytesPerNode: 1,
+    });
+    assert.equal(planned.kind, "parquet");
+    assert.equal(planned.graph.kind, "graph");
+    if (planned.graph.kind !== "graph") return;
+    const { ctx, job, objects, rows, pending } = coordinator(record({ failedAttempts: 0, graphDigest: "d", leaseUntil: 0 }));
+    objects.set("flat.parquet", flat);
+    objects.set(descriptorKey("job", "d"), JSON.stringify(descriptor));
+    objects.set(graphObjectKey("job", "d"), planned.graphWire);
+    // Attempt 1 recorded every sink's output, then was lost before it published.
+    const sinks = sinkTaskIds(planned.graph);
+    objects.set(outputsKey("job", 1), JSON.stringify(sinks.map((taskId) => ({ taskId, objectKey: `out/${taskId}.parquet`, bytes: 3, partitionValues: [] }))));
+    for (const taskId of sinks) {
+      objects.set(`out/${taskId}.parquet`, "abc");
+      rows.set(taskKey("job", taskId), { taskId, state: "durable", executionAttempt: 1, requestCount: 0, fetchedBytes: 0, outputsKey: outputsKey("job", 1) });
+    }
+    await recoverGraphJob(ctx);
+    await Promise.all(pending);
+    assert.equal(job().state, "completed");
+    assert.equal(job().executionAttempt, 2);
+    assert.equal(job().manifestKey, "_jobs/job/a2/manifest.json");
+    const manifest = JSON.parse(String(objects.get("out/_manifest.json"))) as { parts: { attempt: number; objectKey: string }[] };
+    assert.deepEqual(manifest.parts.map((part) => [part.attempt, part.objectKey]), sinks.map((taskId) => [2, `out/${taskId}.parquet`]));
   });
 });

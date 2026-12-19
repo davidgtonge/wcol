@@ -32,7 +32,7 @@ import { finishPublication, publicationOf } from "./publish.ts";
 import { type Committed, finishPrepared, SUPERSEDED } from "./finish.ts";
 import { recordFailure, updateAttempt } from "./ledger.ts";
 import { startRenewal } from "./renewal.ts";
-import { runPrepared } from "./run.ts";
+import { type GraphRun, runPrepared } from "./run.ts";
 import {
   ALARM_MS,
   type CommittedObject,
@@ -110,7 +110,9 @@ async function runClaimedAttempt(
       record.leaseUntil = Date.now() + LEASE_MS;
     });
     if (!latest) return SUPERSEDED;
-    const ran = await runPrepared(ctx, latest, prepared, attempt, options.failTaskId, renewal.stalled, options.planSpan);
+    const ran =
+      (await survivingRun(ctx, jobId, prepared)) ??
+      (await runPrepared(ctx, latest, prepared, attempt, options.failTaskId, renewal.stalled, options.planSpan));
     await options.beforeCommit?.();
     return await finishPrepared(ctx, latest, prepared, ran, attempt, options.deliverInline());
   } finally {
@@ -167,26 +169,23 @@ async function verifiedOutputs(bucket: R2OutputBucket, outputs: ReadonlyMap<numb
 }
 
 /**
- * A Parquet job whose every sink output survived the lost attempt is committed through the
- * normal finish, so a single-file export is concatenated and published exactly as the first
- * attempt would. True when that happened.
+ * The run that earlier attempts' outputs make up, when they hold every sink of a Parquet graph
+ * and are still in R2 at their recorded size: the attempt commits them, through the same
+ * finish, rather than running the graph again.
  */
-async function publishSurvivors(ctx: GraphJobContext, record: GraphJobRecord, prepared: Prepared): Promise<boolean> {
-  const { graph, descriptor } = prepared;
-  if (!graph || !descriptor.bucket || prepared.plan.kind !== "parquet") return false;
-  const bucket = r2Bucket(ctx.env, descriptor.bucket);
-  const survivors = await verifiedOutputs(bucket, await durableOutputs(ctx, record.jobId, graph, bucket));
-  if (sinksToReplay(graph, new Set(survivors.keys())).length > 0) return false;
-  const outputs: ObjectPart[] = sinkTaskIds(graph).flatMap((taskId) => (survivors.get(taskId) ?? []).map((object) => ({ ...object, parts: 1 })));
-  await finishPrepared(ctx, record, prepared, { outputs }, record.executionAttempt, false);
-  const terminal = requireJobRecord(await ctx.store.get(jobKey(record.jobId)));
-  if (jobHasEnded(terminal)) await ctx.deleteAlarm().catch(() => {});
-  return true;
+async function survivingRun(ctx: GraphJobContext, jobId: string, prepared: Prepared): Promise<GraphRun | undefined> {
+  const { graph, plan } = prepared;
+  if (!graph || plan.kind !== "parquet") return undefined;
+  const bucket = r2Bucket(ctx.env, plan.bucket);
+  const survivors = await verifiedOutputs(bucket, await durableOutputs(ctx, jobId, graph, bucket));
+  if (sinksToReplay(graph, new Set(survivors.keys())).length > 0) return undefined;
+  return { outputs: sinkTaskIds(graph).flatMap((taskId) => (survivors.get(taskId) ?? []).map((object) => ({ ...object, parts: 1 }))) };
 }
 
 /**
  * Alarm entry: continue a job whose attempt was lost, as `decideRetry` decides for a lost
- * attempt: finish the publication it began, claim the next attempt, or fail the job.
+ * attempt: finish the publication it began, fail the job, or claim the next attempt, which
+ * commits what survived or runs the graph again.
  */
 export async function recoverGraphJob(ctx: GraphJobContext): Promise<void> {
   const record = await storedJob(ctx);
@@ -202,21 +201,22 @@ export async function recoverGraphJob(ctx: GraphJobContext): Promise<void> {
   try {
     if (!record.graphDigest) throw new WcolError("bug", "job record has no graph digest");
     const descriptor = await loadDescriptor(ctx, record.jobId, record.graphDigest);
+    const next = decideRetry(record, "retryable");
+    switch (next.kind) {
+      case "publish":
+        // Before the sources are checked: publishing reads none, and its result may be out.
+        await finishPublication(ctx, record, publicationOf(descriptor));
+        return;
+      case "fail":
+        await recordFailure(ctx, record.jobId, lost, new WcolError("retryable", `attempt ${lost} was lost`));
+        return;
+      case "attempt":
+        break;
+    }
     if (!(await pinsMatch(ctx, descriptor))) {
       throw new WcolError("bad_input", "source object changed since the job was planned");
     }
-    const next = decideRetry(record, "retryable");
-    if (next.kind === "publish") {
-      await finishPublication(ctx, record, publicationOf(descriptor));
-      return;
-    }
-    // Outputs that all survived are published whatever the attempts left.
     const prepared = await loadPrepared(ctx, record.jobId, descriptor, record.graphDigest);
-    if (await publishSurvivors(ctx, record, prepared)) return;
-    if (next.kind === "fail") {
-      await recordFailure(ctx, record.jobId, lost, new WcolError("retryable", `attempt ${lost} was lost`));
-      return;
-    }
     const attempt = lost + 1;
     if (!(await claimAttempt(ctx, record.jobId, attempt))) return;
     // The alarm invocation itself is limited to 15 minutes. The attempt keeps running

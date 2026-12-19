@@ -76,7 +76,7 @@ pub(crate) fn build_aggregate_graph(
     merge: &Merge,
     config: &PhysicalPlannerConfig,
     steps: Vec<CoordinatorStep>,
-) -> Result<ExecutionPlan, String> {
+) -> WcolResult<ExecutionPlan> {
     let Some(first) = programs.first() else {
         return Err("aggregate graph has no worker programs".into());
     };
@@ -103,8 +103,7 @@ pub(crate) fn build_aggregate_graph(
         aggregate.aggregates.clone(),
         aggregate.computed.clone(),
         steps,
-    )
-    .map_err(|refusal| refusal.to_string())?;
+    )?;
     let reduce_id = tasks.len() as u32;
     let edges = edges_to_root(&tasks, reduce_id, reduce_slot, config);
     tasks.push(ExecutionTask {
@@ -211,7 +210,7 @@ pub(crate) fn build_hash_graph(
     merge: &Merge,
     config: &PhysicalPlannerConfig,
     steps: Vec<CoordinatorStep>,
-) -> Result<ExecutionPlan, String> {
+) -> WcolResult<ExecutionPlan> {
     let Some(first) = programs.first() else {
         return Err("hash graph has no scans or reducers".into());
     };
@@ -267,8 +266,7 @@ pub(crate) fn build_hash_graph(
             having: having.filter(|_| whole),
             spill: spill.then_some((target, 0)),
             emit_aggregates: emit_aggregates.clone(),
-        })
-        .map_err(|refusal| refusal.to_string())?;
+        })?;
         reducer_catalog = reducer.catalog.clone();
         reducer_group_by = reducer.group_by.clone();
         for partition in 0..partitions {
@@ -311,7 +309,7 @@ pub(crate) fn build_hash_graph(
             steps.clone(),
         )
         .map(TaskProgram::Finaliser)
-        .map_err(|refusal| refusal.to_string())
+        .map_err(WcolError::from)
     };
     // A shard per partition, written from that partition alone, needs whole groups there. An
     // ungrouped COUNT(DISTINCT)'s one count is spread over every partition: its counts are
@@ -387,7 +385,7 @@ pub(crate) fn build_row_graph(
     nodes: Vec<NodeProgram>,
     root: FinaliseProgram,
     config: &PhysicalPlannerConfig,
-) -> Result<ExecutionPlan, String> {
+) -> WcolResult<ExecutionPlan> {
     let producer_count = nodes.len() as u32;
     check_stream_pool_layout(0, 1, "row scan")?;
     check_stream_pool_layout(producer_count, 1, "row coordinator")?;
@@ -477,7 +475,7 @@ fn tie_parts(ties: &[SortKey], group_by: &[u32]) -> Option<Vec<u32>> {
     Some(parts)
 }
 
-pub(crate) fn build_parquet_parts(nodes: Vec<NodeProgram>) -> Result<ExecutionPlan, String> {
+pub(crate) fn build_parquet_parts(nodes: Vec<NodeProgram>) -> WcolResult<ExecutionPlan> {
     if nodes.is_empty() {
         return Err("parquet export has no parts".into());
     }
@@ -496,7 +494,7 @@ pub(crate) fn build_range_sort_graph(
     config: &PhysicalPlannerConfig,
     steps: Vec<CoordinatorStep>,
     partitions: u32,
-) -> Result<ExecutionPlan, String> {
+) -> WcolResult<ExecutionPlan> {
     if programs.is_empty() || partitions < 2 {
         return Err("range sort graph requires scans and at least two partitions".into());
     }

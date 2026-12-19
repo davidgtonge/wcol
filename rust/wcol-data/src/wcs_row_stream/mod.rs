@@ -5,11 +5,13 @@ use std::mem;
 use std::ops::Range;
 
 use crate::batch::emptied_views;
-use crate::error::{WcolError, WcolResult};
+use crate::error::{ErrorClass, WcolError, WcolResult};
 
 use super::wcs_projection::owned_batch_from_projection_body_with_dicts;
 use crate::dictionary_frame::{apply_dictionary_payload, dictionary_chunk, write_dictionary_chunk};
-use crate::projection::{max_rows_for_body_budget, projection_body_byte_len, write_projection};
+use crate::projection::{
+    max_rows_for_body_budget, projection_body_byte_len, write_projection, FrameSizes,
+};
 use crate::wcs;
 use crate::wcs::{
     DATA_BATCH_PREFIX, FRAME_DATA_BATCH, FRAME_DICTIONARY, FRAME_END, MAX_WCS_PAYLOAD,
@@ -75,6 +77,10 @@ pub struct RowBatchWcsEgress {
     /// Room for a batch's column views, each frame's layout and write building them there.
     /// A view borrows a batch the egress owns, so only the room is kept, empty.
     views: Vec<WcolColumn<'static>>,
+    /// Room for sizing a frame's rows, a few bytes a column.
+    sizes: FrameSizes,
+    /// Room for the columns of a batch sent as plain values ([`Self::push_batch`]).
+    plain: Vec<u32>,
 }
 
 impl RowBatchWcsEgress {
@@ -99,6 +105,8 @@ impl RowBatchWcsEgress {
             plain_rows: HashMap::new(),
             sparse_ids: HashMap::new(),
             views: Vec::new(),
+            sizes: FrameSizes::default(),
+            plain: Vec::new(),
         }
     }
 }
@@ -160,7 +168,7 @@ impl RowBatchWcsEgress {
     /// Expand each dictionary column of `batch` that is not yet worth sending whole.
     fn plain_until_dictionary_pays(&mut self, batch: &mut OwnedWcolBatch) -> WcolResult<()> {
         let rows = batch.row_count();
-        let mut plain = Vec::new();
+        self.plain.clear();
         let mut columns = mem::take(&mut self.views);
         for col in batch.view_with(&mut columns).columns {
             let WcolColumn::DictId {
@@ -175,12 +183,12 @@ impl RowBatchWcsEgress {
             let sent = self.plain_rows.entry(*column).or_default();
             if *sent + rows < dictionary.entry_count() {
                 *sent += rows;
-                plain.push(*column);
+                self.plain.push(*column);
             }
         }
         self.views = emptied_views(columns);
-        if !plain.is_empty() {
-            batch.expand_dicts(&plain).map_err(WcolError::msg)?;
+        if !self.plain.is_empty() {
+            batch.expand_dicts(&self.plain).map_err(WcolError::from)?;
         }
         Ok(())
     }
@@ -235,7 +243,7 @@ impl RowBatchWcsEgress {
                 }
             }
             if !added.is_empty() {
-                let chunk = dict.subset(&added).map_err(WcolError::msg)?;
+                let chunk = dict.subset(&added).map_err(WcolError::from)?;
                 chunks.push((chunk, base));
             }
             Ok(())
@@ -333,6 +341,7 @@ impl RowBatchWcsEgress {
                     *next_row,
                     self.payload,
                     &mut self.views,
+                    &mut self.sizes,
                 )?),
             };
             match next {
@@ -417,17 +426,18 @@ fn lay_out_rows(
     start: usize,
     max_payload: usize,
     views: &mut Vec<WcolColumn<'static>>,
+    sizes: &mut FrameSizes,
 ) -> WcolResult<Next> {
     let mut columns = mem::take(views);
     let view = batch.view_with(&mut columns);
     let (rows, body) = match view.row_count {
         0 => (0, projection_body_byte_len(view, 0..0)?),
-        _ => row_span(view, start, max_payload)?,
+        _ => row_span(view, start, max_payload, sizes)?,
     };
     *views = emptied_views(columns);
     let payload = DATA_BATCH_PREFIX + body;
     if payload > max_payload {
-        return Err(WcolError::msg(format!(
+        return Err(WcolError::from(format!(
             "wcs: row_frame_exceeds_payload (rows={rows} encoded={payload} max={max_payload})"
         )));
     }
@@ -455,18 +465,27 @@ fn write_rows(
 }
 
 /// The most rows from `start` whose frame fits `max_payload`, and their projection body's length.
-fn row_span(view: WcolBatch<'_>, start: usize, max_payload: usize) -> WcolResult<(usize, usize)> {
+fn row_span(
+    view: WcolBatch<'_>,
+    start: usize,
+    max_payload: usize,
+    sizes: &mut FrameSizes,
+) -> WcolResult<(usize, usize)> {
     let budget = max_payload.saturating_sub(DATA_BATCH_PREFIX);
-    match max_rows_for_body_budget(view, start, budget) {
+    match max_rows_for_body_budget(view, start, budget, sizes) {
         Ok((rows, body)) if rows > 0 => Ok((rows, body)),
         Ok(_) => Err(WcolError::from("projection row range produced no rows")),
         // Decided from the row itself, not the error text: one row that cannot fit any
         // frame fails the same way on every retry.
         Err(err) if start < view.row_count && single_row_body_len(view, start)? > budget => {
-            Err(WcolError::fatal(format!(
-                "wcs: single_row_too_large (dict_scope={} rows=1 max={max_payload}): {err}",
-                view.dict_scope
-            )))
+            // A row no frame holds is WCOL's limit on valid data.
+            Err(WcolError::new(
+                ErrorClass::Refused,
+                format!(
+                    "wcs: single_row_too_large (dict_scope={} rows=1 max={max_payload}): {err}",
+                    view.dict_scope
+                ),
+            ))
         }
         Err(err) => Err(err),
     }
@@ -557,13 +576,20 @@ impl RowBatchWcsIngress {
         })
     }
 
-    /// Whether the stream has ended whole: its END frame, and nothing cut after it.
+    /// Whether the stream has ended whole: its END frame, and nothing cut after it. One cut
+    /// short is what a lost producer looks like from here.
     pub fn finish_feed(&self) -> WcolResult<()> {
         if !self.stream_complete {
-            return Err(WcolError::from("WCS stream ended without END frame"));
+            return Err(WcolError::new(
+                ErrorClass::Retryable,
+                "WCS stream ended without END frame",
+            ));
         }
         if !self.carry.is_empty() {
-            return Err(WcolError::from("WCS stream ended mid-frame"));
+            return Err(WcolError::new(
+                ErrorClass::Retryable,
+                "WCS stream ended mid-frame",
+            ));
         }
         Ok(())
     }

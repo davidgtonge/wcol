@@ -13,6 +13,7 @@
 
 use std::collections::BTreeSet;
 
+use crate::plan::column_types::check_read;
 use crate::plan::execution_graph::{build_row_graph, row_root_program, ExecutionPlan, TaskWork};
 use crate::plan::logical::{Body, Limit, WcolLogicalPlan};
 use crate::plan::physical_plan::PhysicalPlannerConfig;
@@ -21,6 +22,7 @@ use crate::plan::query_dispatch::{
 };
 use crate::plan::result::{export_columns_of, i64_column_values, row_result_columns};
 use crate::plan::sql_parser::OutputItem;
+use wcol_data::error::WcolResult;
 use wcol_exec::program::row_id::{row_position, MAX_GROUP_ROWS, MAX_ROW_GROUPS, MAX_SOURCES};
 use wcol_exec::program::types::{SortKey, SortTarget};
 use wcol_exec::program::NodeId;
@@ -120,7 +122,7 @@ fn worth_reading_late(
     table: &Table<'_>,
     batch_rows: u32,
     config: &PhysicalPlannerConfig,
-) -> Result<bool, String> {
+) -> WcolResult<bool> {
     let objects = table.objects;
     let wide: Vec<u32> = query
         .projection
@@ -167,9 +169,10 @@ fn late_query<'a>(
     objects: &'a [(&'a str, &'a Plan)],
     batch_rows: u32,
     config: &PhysicalPlannerConfig,
-) -> Result<Option<Late<'a>>, String> {
+) -> WcolResult<Option<Late<'a>>> {
     let footer = same_schema(objects)?;
-    let (logical, output) = plan_sql(sql, objects)?;
+    let (logical, output) = plan_sql(sql, footer)?;
+    check_read(&logical.columns, objects)?;
     let row_id = footer.leaves.len() as u32;
     let Some(query) = row_topk(&logical, row_id) else {
         return Ok(None);
@@ -245,7 +248,7 @@ pub fn plan_late_pick(
     objects: &[(&str, &Plan)],
     batch_rows: u32,
     config: &PhysicalPlannerConfig,
-) -> Result<Option<(ExecutionPlan, crate::plan::ScanPlan, Vec<ResultColumn>)>, String> {
+) -> WcolResult<Option<(ExecutionPlan, crate::plan::ScanPlan, Vec<ResultColumn>)>> {
     let Some((query, _, table)) = late_query(sql, objects, batch_rows, config)? else {
         return Ok(None);
     };
@@ -279,7 +282,7 @@ pub fn plan_late_read(
     batch_rows: u32,
     config: &PhysicalPlannerConfig,
     output: LateOutput,
-) -> Result<(ExecutionPlan, Vec<ResultColumn>), String> {
+) -> WcolResult<(ExecutionPlan, Vec<ResultColumn>)> {
     let (query, items, table) = late_query(sql, objects, batch_rows, config)?
         .ok_or("this query does not read its rows late")?;
     let columns = row_result_columns(&items)?;
@@ -313,7 +316,7 @@ fn read_back_scans(
     ids: &[i64],
     batch_rows: u32,
     config: &PhysicalPlannerConfig,
-) -> Result<Vec<NodeProgram>, String> {
+) -> WcolResult<Vec<NodeProgram>> {
     if ids.is_empty() {
         return Ok(Vec::new());
     }

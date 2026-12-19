@@ -1,0 +1,35 @@
+date,commit,run,query,reducers,nodes,wall_ms,spilled_mib,spill_reads,scans_end_ms,reducers_finish_end_ms,result
+2026-12-14,59245c5,run1-q8-smoke,Q8,node DOs,,,,,,,"failed: wcol-fatal: the result is too large for a JSON response (reducers sent more than 8388608 bytes of groups): add a LIMIT, or ask for Parquet output"
+2026-12-14,59245c5,run2-spill,Q13,node DOs,160,13023,57.7,887,6597,11189,matched DuckDB
+2026-12-14,59245c5,run2-spill,Q16,node DOs,160,17389,97.8,1848,9272,16003,matched DuckDB
+2026-12-14,59245c5,run2-spill,Q33,node DOs,160,32019,2727.8,17422,8686,30384,matched DuckDB
+2026-12-14,59245c5,run2-spill,Q32,node DOs,160,21928,859.8,7094,8931,20800,matched DuckDB
+2026-12-14,59245c5,run3-gate,Q2,node DOs,33,4268,0,0,,,matched DuckDB
+2026-12-14,59245c5,run3-gate,Q4,node DOs,160,6771,0,0,5721,5979,matched DuckDB
+2026-12-14,59245c5,run3-gate,Q37,node DOs,66,3828,0,0,2851,3149,matched DuckDB
+2026-12-14,59245c5,run3-gate,Q7,node DOs,33,3312,0,0,,,matched DuckDB
+2026-12-14,59245c5,run3-gate,Q9,node DOs,,,,,,,"failed: wcol-fatal: the result is too large for a JSON response (reducers sent more than 8388608 bytes of groups): add a LIMIT, or ask for Parquet output"
+2026-12-14,59245c5,run3-gate,Q20,node DOs,33,3952,0,0,,,matched DuckDB
+2026-12-14,59245c5,run3-gate,Q31,node DOs,160,8381,0,0,7147,7409,matched DuckDB
+2026-12-14,59245c5,run3-gate,Q23,node DOs,33,7297,0,0,,,matched DuckDB
+2026-12-14,59245c5,run4-spill-repeat,Q13,node DOs,160,9911,23.8,382,6191,9161,matched DuckDB
+2026-12-14,59245c5,run4-spill-repeat,Q16,node DOs,160,13639,100.1,1983,5979,12406,matched DuckDB
+2026-12-14,59245c5,run4-spill-repeat,Q33,node DOs,160,40118,2768.5,18259,12164,38864,matched DuckDB
+2026-12-14,59245c5,run4-spill-repeat,Q32,node DOs,160,26413,978,9446,9892,25233,matched DuckDB
+2026-12-14,59245c5,run5-q8-q9-64reducers,Q8,64 node DOs,96,11512,32,442,4673,9793,matched DuckDB
+2026-12-14,59245c5,run5-q8-q9-64reducers,Q9,64 node DOs,,,,,,,"failed: wcol-fatal: the result is too large for a JSON response (reducers sent more than 8388608 bytes of groups): add a LIMIT, or ask for Parquet output"
+2026-12-14,59245c5,run6-q9-32reducers,Q9,32 node DOs,,,,,,,"failed: Error: job k-7038364d9328055ff4f6f8ecd5b177f1 failed: wcol-fatal: the result is too large for a JSON response (reducers sent more than 8388608 bytes of groups): add a LIMIT, or ask for Parquet output"
+2026-12-14,fc9a2f2,run1-node-spill-a,Q13,node DOs,160,8898,29.2,458,6642,8195,matched DuckDB
+2026-12-14,fc9a2f2,run1-node-spill-a,Q16,node DOs,160,12453,73.9,1448,5772,11403,matched DuckDB
+2026-12-14,fc9a2f2,run1-node-spill-a,Q33,node DOs,160,41059,2762.5,17830,9613,39151,matched DuckDB
+2026-12-14,fc9a2f2,run1-node-spill-a,Q32,node DOs,160,23093,908.8,7933,9792,21503,matched DuckDB
+2026-12-14,fc9a2f2,run2-node-spill-b,Q13,node DOs,160,11568,60,966,5009,10404,matched DuckDB
+2026-12-14,fc9a2f2,run2-node-spill-b,Q16,node DOs,160,21369,138.3,2914,6441,19936,matched DuckDB
+2026-12-14,fc9a2f2,run2-node-spill-b,Q33,node DOs,160,44945,2749.3,17679,10344,43262,matched DuckDB
+2026-12-14,fc9a2f2,run2-node-spill-b,Q32,node DOs,160,19707,872.9,7351,8517,18316,matched DuckDB
+2026-12-14,fc9a2f2,run3-container-spill,Q13,64 basic containers,96,5134,,0,4665,,matched DuckDB
+2026-12-14,fc9a2f2,run3-container-spill,Q16,64 basic containers,96,4111,,0,3778,,matched DuckDB
+2026-12-14,fc9a2f2,run3-container-spill,Q33,64 basic containers,96,6363,,0,6054,,matched DuckDB
+2026-12-14,fc9a2f2,run3-container-spill,Q32,64 basic containers,96,6402,,0,5952,,matched DuckDB
+2026-12-14,fc9a2f2,run4-node-q8-q9,Q8,node DOs,,,,,,,"failed: wcol-fatal: the result is too large for a JSON response (reducers sent more than 8388608 bytes of groups): add a LIMIT, or ask for Parquet output"
+2026-12-14,fc9a2f2,run4-node-q8-q9,Q9,node DOs,,,,,,,"failed: wcol-fatal: the result is too large for a JSON response (reducers sent more than 8388608 bytes of groups): add a LIMIT, or ask for Parquet output"

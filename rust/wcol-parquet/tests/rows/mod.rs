@@ -71,9 +71,11 @@ pub fn append(rows: &mut Rows, column: WcolColumn) {
                 bytes: b,
             },
         ) => {
-            for row in 0..present.len() {
-                let slice = wcol_data::utf8_span(offsets, lengths, bytes, row);
-                b.extend_from_slice(slice);
+            // A NULL row's span is not read: one the selection dropped may hold any.
+            for (row, &p) in present.iter().enumerate() {
+                if p != 0 {
+                    b.extend_from_slice(wcol_data::utf8_span(offsets, lengths, bytes, row));
+                }
                 o.push(b.len() as u32);
             }
         }

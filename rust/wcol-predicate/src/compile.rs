@@ -4,7 +4,7 @@ use crate::batch::{CompiledPredicate, Filter};
 use crate::float as float_pred;
 use crate::integer as int_pred;
 use crate::integer::IntPred;
-use crate::spec::{CmpOp, ColumnMeta, Literal, Predicate};
+use crate::spec::{ColumnMeta, Literal, Predicate};
 use crate::text::{compile_like, compile_text_compare, compile_text_in, TextPred};
 use wcol_data::catalog::ColumnKind;
 
@@ -32,14 +32,11 @@ fn compile_one(filter: &Predicate, columns: &[ColumnMeta]) -> Option<Filter> {
         Predicate::Compare { column, op, value } => {
             let meta = *columns.get(*column as usize)?;
             if meta.kind == ColumnKind::Text {
-                let pred = match value {
-                    Literal::Text(text) => compile_text_compare(*op, text)?,
-                    Literal::Int(_) | Literal::Float(_) => match op {
-                        CmpOp::NotEq => TextPred::AnyValid,
-                        _ => TextPred::Never,
-                    },
+                // No kernel compares text with a number, which DuckDB casts; the planner refuses it.
+                let Literal::Text(text) = value else {
+                    return None;
                 };
-                Some(text_filter(*column, pred))
+                Some(text_filter(*column, compile_text_compare(*op, text)?))
             } else if meta.is_float() {
                 Some(float_filter(
                     *column,
@@ -62,16 +59,16 @@ fn compile_one(filter: &Predicate, columns: &[ColumnMeta]) -> Option<Filter> {
         } => {
             let meta = *columns.get(*column as usize)?;
             if meta.kind == ColumnKind::Text {
-                let strings: Vec<&str> = values
-                    .iter()
-                    .filter_map(|v| match v {
-                        Literal::Text(s) => Some(s.as_str()),
-                        _ => None,
-                    })
-                    .collect();
                 if *negated {
                     return None;
                 }
+                let strings: Vec<&str> = values
+                    .iter()
+                    .map(|v| match v {
+                        Literal::Text(s) => Some(s.as_str()),
+                        Literal::Int(_) | Literal::Float(_) => None,
+                    })
+                    .collect::<Option<_>>()?;
                 Some(text_filter(*column, compile_text_in(&strings)))
             } else if meta.is_float() {
                 Some(float_filter(

@@ -47,7 +47,7 @@ export class WcolCoordinator extends DurableObject<ShardCoordinatorEnv> {
     const ctx = this.router;
     ctx.post("/jobs", async (request) => {
       const parsed = parseJobRequest(await request.text(), jobLimits(this.env));
-      if (parsed.kind === "invalid") return json({ error: parsed.error }, 400);
+      if (parsed.kind === "invalid") return json({ error: parsed.error, errorClass: "bad_input" }, 400);
       return submitGraphJob(this.context(), parsed.request);
     });
     ctx.get("/jobs", async (_request, url) => {

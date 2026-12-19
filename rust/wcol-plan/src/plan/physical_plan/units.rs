@@ -17,6 +17,7 @@ pub(super) struct Unit {
 pub(super) fn resolve(
     plan: &WcolLogicalPlan,
     metadata: &ParquetMetadataCatalog,
+    known_empty: &[u32],
 ) -> Result<Vec<Unit>, PlanError> {
     let table = find_table(metadata, &plan.table)?;
     let mut objects = table.objects.clone();
@@ -42,6 +43,7 @@ pub(super) fn resolve(
     let mut kept: Vec<_> = groups
         .iter()
         .filter(|(_, _, chunks)| !no_row_can_pass(&plan.filter, chunks))
+        .filter(|(_, row_group, _)| plan.filter.is_empty() || !known_empty.contains(row_group))
         .collect();
     if kept.is_empty() {
         // Every row group was pruned. Keep one so the plan still has a scan, and the query

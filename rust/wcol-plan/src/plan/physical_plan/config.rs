@@ -32,6 +32,10 @@ pub struct PhysicalPlannerConfig {
     pub hash_aggregate: HashAggregateConfig,
     /// When a row top-k reads its printed columns in a second pass.
     pub late_rows: crate::plan::late_rows::LateRowsConfig,
+    /// Experiment (hot-queries-lab): row groups an earlier run of the same filter over the same
+    /// file found no row to pass, as a filter-result cache would remember them. A scan with a
+    /// filter skips them.
+    pub known_empty: Vec<u32>,
 }
 
 /// How the planner's edges between different slots move: between Durable Objects on Workers,
@@ -87,6 +91,7 @@ impl Default for PhysicalPlannerConfig {
             max_nodes: wcol_exec::transport::stream_pool::MAX_STREAM_INPUT_PORTS as u32,
             hash_aggregate: HashAggregateConfig::default(),
             late_rows: crate::plan::late_rows::LateRowsConfig::default(),
+            known_empty: Vec::new(),
         }
     }
 }

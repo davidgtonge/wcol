@@ -86,7 +86,7 @@ pub(super) fn pruned_scan(predicates: Vec<Predicate>, chunks: Vec<ChunkMeta>) ->
         filter: predicates,
         ..scan(vec![0, 1])
     };
-    resolve(&plan, &catalog(chunks))
+    resolve(&plan, &catalog(chunks), &[])
         .unwrap()
         .iter()
         .map(|unit| unit.row_group)

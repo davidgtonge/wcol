@@ -174,7 +174,7 @@ pub fn lower_to_physical(
         return Ok(WcolPhysicalPlan::Footer { values });
     }
 
-    let mut units = resolve(logical, metadata)?;
+    let mut units = resolve(logical, metadata, &config.known_empty)?;
     for unit in units.iter_mut() {
         unit.weight = unit_cost(&unit.chunks, config);
     }

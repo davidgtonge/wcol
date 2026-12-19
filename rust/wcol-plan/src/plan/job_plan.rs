@@ -752,6 +752,12 @@ fn apply_planner_hints(config: &mut PhysicalPlannerConfig, body: &str) -> Result
             config.hash_aggregate.reducers = Some(reducers as u32);
         }
     }
+    if let Some(groups) = value.get("knownEmptyRowGroups").and_then(|v| v.as_array()) {
+        config.known_empty = groups
+            .iter()
+            .filter_map(|group| group.as_u64().and_then(|g| u32::try_from(g).ok()))
+            .collect();
+    }
     Ok(())
 }
 

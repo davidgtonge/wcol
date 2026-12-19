@@ -5,13 +5,16 @@
 //! ```text
 //! cargo run --release -p wcol --features native,alloc-track-native --bin native_bench -- \
 //!     data/hits_subset_500k.parquet --runs 3 --nodes 1 [--threads 4] [--io 2] \
-//!     [--hints '{"hashReducers": 4}'] [--memory BYTES]
+//!     [--hints '{"hashReducers": 4}'] [--memory BYTES] [--footer-cache BYTES]
 //! ```
 //! `--threads N` runs the threaded executor on N workers, its reads and spill ops on `--io`
 //! I/O threads (the executor's default without it); without `--threads`, or with 0, the
 //! single-thread executor runs. `--hints` adds planner hints to each job's body, as a job
 //! request would carry them. With `--memory`, a graph runs within it: refused before any task
 //! opens if its tasks' floors exceed it, and its reducers grow from the rest or spill.
+//! `--footer-cache` sizes the parsed footers the process keeps, as a long-lived host does
+//! (`native_job::FooterCache`, [`FOOTER_CACHE_BYTES`] unless set); with 0 it keeps none, and
+//! every run reads and parses the footer again, as a process started for each run would.
 //! Queries come on stdin, one `{"name": …, "sql": …}` a line, and each prints one JSON line:
 //! its answer, the refusal, or the error that stopped it.
 //!
@@ -34,22 +37,24 @@
 //! - **`runs`, each timed with counting off:** its time, the process's CPU time, floors, the
 //!   most the host reserved, growths granted and refused, spilled bytes, the time tasks waited
 //!   on their spill puts and reads, workers' idle time,
-//!   and where the time went: reading the footer and planning, opening the sessions, steps by
+//!   and where the time went: taking the footer and planning, opening the sessions, steps by
 //!   task kind, the host's copies on edges, and the rest (scheduling, reads, spill, sinks).
-//!   Each run reads the footer and plans, as each of DuckDB's executions does: DuckDB 2.0.1
-//!   keeps no Parquet metadata between them unless `parquet_metadata_cache` is set.
+//!   Each run plans, and takes the footer from the cache, which the process filled when it
+//!   started: the footer was read and parsed once, before any run, as DuckDB's executions in
+//!   one process share their Parquet metadata under `parquet_metadata_cache`.
 //!
 //! `scripts/native-bench.ts` checks the answers against DuckDB and times it.
 
 use std::fs::File;
 use std::io::{BufRead, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use wcol::alloc_track;
-use wcol::native_job::{footer, json_body, plan, run_job, GraphRun};
+use wcol::native_job::{json_body, plan, run_job, FooterCache, GraphRun, FOOTER_CACHE_BYTES};
 use wcol::run_native::{Executor, Memory, NativeRun, Order, Source, Threads};
 use wcol::usage::usage;
 use wcol_data::error::ErrorClass;
@@ -76,6 +81,7 @@ struct Args {
     executor: Executor,
     hints: Map<String, Value>,
     budget: Option<u64>,
+    footer_cache: u64,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -87,6 +93,7 @@ fn parse_args() -> Result<Args, String> {
     let mut io = None;
     let mut hints = Map::new();
     let mut budget = None;
+    let mut footer_cache = FOOTER_CACHE_BYTES;
     let number = |value: Option<String>, flag: &str| {
         value
             .and_then(|v| v.parse().ok())
@@ -99,6 +106,7 @@ fn parse_args() -> Result<Args, String> {
             "--threads" => workers = number(args.next(), "--threads")?,
             "--io" => io = Some(number(args.next(), "--io")?),
             "--memory" => budget = Some(number(args.next(), "--memory")? as u64),
+            "--footer-cache" => footer_cache = number(args.next(), "--footer-cache")? as u64,
             "--hints" => {
                 hints = args
                     .next()
@@ -114,7 +122,7 @@ fn parse_args() -> Result<Args, String> {
     }
     let path = path.ok_or(
         "usage: native_bench <file.parquet> [--runs N] [--nodes N] [--threads N] [--io N] \
-         [--hints JSON] [--memory BYTES]",
+         [--hints JSON] [--memory BYTES] [--footer-cache BYTES]",
     )?;
     let executor = match workers {
         0 => Executor::Single(Order::Tiers),
@@ -133,6 +141,7 @@ fn parse_args() -> Result<Args, String> {
         executor,
         hints,
         budget,
+        footer_cache,
     })
 }
 
@@ -145,10 +154,11 @@ fn main() {
         eprintln!("{}: {err}", args.path);
         std::process::exit(2);
     });
-    let footer = footer(&file).unwrap_or_else(|why| {
+    let mut footers = FooterCache::new(args.footer_cache);
+    if let Err(why) = footers.footer(&file) {
         eprintln!("{}: {why}", args.path);
         std::process::exit(2);
-    });
+    }
     let queries: Vec<Query> = std::io::stdin()
         .lock()
         .lines()
@@ -159,13 +169,13 @@ fn main() {
     // Every query's counted run comes first: once counting stops, it cannot start again.
     let counted: Vec<_> = queries
         .iter()
-        .map(|query| counted(&file, &footer, &query.sql, &args))
+        .map(|query| counted(&file, &mut footers, &query.sql, &args))
         .collect();
     alloc_track::stop_counting();
     let mut out = std::io::stdout().lock();
     for (query, counted) in queries.iter().zip(counted) {
         let (mut report, answer) = match counted {
-            Ok(counted) => timed(&file, counted, &args),
+            Ok(counted) => timed(&file, &mut footers, counted, &args),
             Err(report) => (report, None),
         };
         report.insert("name".into(), json!(query.name));
@@ -194,26 +204,29 @@ struct Counted {
 }
 
 /// The plan request for a job `body` over the file whose footer is `footer`.
-fn request<'a>(body: &'a str, footer: &Plan, args: &Args) -> PlanRequest<'a> {
+fn request<'a>(body: &'a str, footer: Arc<Plan>, args: &Args) -> PlanRequest<'a> {
     PlanRequest {
         max_nodes: args.nodes,
         batch_rows: BATCH_ROWS,
         body,
-        footers: vec![footer.clone()],
+        footers: vec![footer],
         min_bytes_per_node: None,
         hash_reducers: None,
     }
 }
 
-/// Plan `sql` over `file`, whose footer is `footer`, and run it once, counting its
+/// Plan `sql` over `file`, whose footer `footers` keeps, and run it once, counting its
 /// allocations; or the report of why it did not run.
 fn counted(
     file: &File,
-    footer: &Plan,
+    footers: &mut FooterCache,
     sql: &str,
     args: &Args,
 ) -> Result<Counted, Map<String, Value>> {
     let body = json_body("hits", sql, ROW_CAP, &args.hints);
+    let footer = footers
+        .footer(file)
+        .map_err(|why| report("run failed", why))?;
     let request = request(&body, footer, args);
     let planning = Instant::now();
     let planned = plan(&request);
@@ -272,17 +285,22 @@ fn counted(
     })
 }
 
-/// Run a counted query `args.runs` times more, counting off, each run reading the footer and
-/// planning: the report, and the answer's JSON.
-fn timed(file: &File, counted: Counted, args: &Args) -> (Map<String, Value>, Option<String>) {
+/// Run a counted query `args.runs` times more, counting off, each run taking the footer from
+/// `footers` and planning: the report, and the answer's JSON.
+fn timed(
+    file: &File,
+    footers: &mut FooterCache,
+    counted: Counted,
+    args: &Args,
+) -> (Map<String, Value>, Option<String>) {
     let mut runs = Vec::with_capacity(args.runs);
     for _ in 0..args.runs {
         let (started, cpu, paged) = (Instant::now(), usage().cpu, paging());
-        let footer = match footer(file) {
+        let footer = match footers.footer(file) {
             Ok(footer) => footer,
             Err(why) => return (report("run failed", why), None),
         };
-        let request = request(&counted.body, &footer, args);
+        let request = request(&counted.body, footer, args);
         let job = match plan(&request) {
             Ok(job) => job,
             Err(why) => return (report("plan failed", why.to_string()), None),
@@ -534,7 +552,7 @@ macro_rules! spill {
     }};
 }
 
-/// A run's time, spill, and split: reading the footer and planning (`planned`), opening the
+/// A run's time, spill, and split: taking the footer and planning (`planned`), opening the
 /// sessions, each task kind's steps, the host's copies on edges, and the rest of the wall time.
 fn timing(wall: Duration, planned: Duration, graphs: &[GraphRun]) -> Value {
     let mut split = Map::new();

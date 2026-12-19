@@ -3,14 +3,15 @@
  * one query through `runBrowserQuery` (the job flow on the in-process adapter).
  */
 import assert from "node:assert/strict";
-import { openAsBlob } from "node:fs";
+import fs, { openAsBlob } from "node:fs";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
+import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import { admit, browserProfile, planRequestFor } from "../src/browser/profile.ts";
 import { runBrowserQuery } from "../src/browser/query.ts";
-import { blobSource, urlSource } from "../src/browser/source.ts";
+import { blobSource, footerCache, urlSource } from "../src/browser/source.ts";
 import type { QuerySource } from "../src/runtime/coordinator/job-flow.ts";
 import { planJob, readParquetFooter } from "../src/runtime/coordinator/plan-dispatch.ts";
 import { instantiateCoordinatorWasm, instantiateNodeWasm } from "../src/runtime/host/wasm-node.ts";
@@ -28,8 +29,8 @@ async function listening(server: http.Server): Promise<{ url: string; close: () 
   return { url: `http://127.0.0.1:${port}`, close: () => new Promise((resolve) => server.close(() => resolve())) };
 }
 
-function query(sql: string, source: QuerySource, memoryBytes = 1024 * MIB) {
-  return runBrowserQuery(wasm, browserProfile({ memoryBytes }), { sql, table: "hits", location: { kind: "file", name: "hits.parquet" } }, source, yieldNow);
+function query(sql: string, source: QuerySource, memoryBytes = 1024 * MIB, footers = footerCache(0)) {
+  return runBrowserQuery(wasm, browserProfile({ memoryBytes }), { sql, table: "hits", location: { kind: "file", name: "hits.parquet" } }, source, footers, yieldNow);
 }
 
 test("a browser budget is 64 MiB to 4 GiB", () => {
@@ -68,6 +69,26 @@ test("a file and its URL give the same answer, read in ranges", async () => {
     assert.ok(fromFile.stats.peakMemoryBytes > 0);
   } finally {
     await served.close();
+  }
+});
+
+test("a warm query of a URL reads no footer, until its file changes", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "wcol-footers-"));
+  const file = path.join(dir, "t.parquet");
+  fs.copyFileSync(path.join(ROOT, "tests/fixtures/duckdb_nulls.parquet"), file);
+  const served = await listening(rangeServer([{ prefix: "/", dir }]));
+  const footers = footerCache(MIB);
+  const reads = async () => (await query("SELECT COUNT(*) FROM hits", await urlSource(`${served.url}/t.parquet`), 1024 * MIB, footers)).stats.reads;
+  try {
+    const cold = await reads();
+    // The footer's two reads, its length and magic and then the footer, are the warm query's saving.
+    assert.equal(cold - (await reads()), 2);
+    const later = new Date(fs.statSync(file).mtimeMs + 1000);
+    fs.utimesSync(file, later, later);
+    assert.equal(await reads(), cold, "a file with another ETag is read again");
+  } finally {
+    await served.close();
+    fs.rmSync(dir, { recursive: true });
   }
 });
 

@@ -2,7 +2,7 @@
 //! syntax, which knows nothing of the table's columns. Each rewrite gives what the query asked,
 //! NULLs included, in a form the planner already runs: no rewrite adds work per row.
 
-use super::{AggFn, Expr, Ident, OrderItem, PlanError, Query, SelectItem};
+use super::{AggFn, BinOp, Expr, Ident, OrderItem, PlanError, Query, SelectItem};
 use wcol_predicate::CmpOp;
 
 /// `query` rewritten:
@@ -63,8 +63,51 @@ fn distinct_keys<'a>(query: &Query<'a>) -> Result<Vec<Expr<'a>>, PlanError> {
     Ok((1..=query.select.len() as i64).map(Expr::Int).collect())
 }
 
-/// `expr` rewritten, in a query whose table is named `table`.
+/// `expr` rewritten, in a query whose table is named `table`. The parser builds AND, OR and
+/// arithmetic left-deep, a link for each node it reads: their left sides are walked in a loop,
+/// so a long chain takes the stack of its deepest term rather than a frame a link.
 fn lower_expr<'a>(expr: &Expr<'a>, table: Ident<'a>) -> Result<Expr<'a>, PlanError> {
+    let lower = |right: &Expr<'a>| lower_expr(right, table).map(Box::new);
+    let mut links = Vec::new();
+    let mut first = expr;
+    while let Some((link, left)) = link(first) {
+        links.push(link);
+        first = left;
+    }
+    let first = lower_term(first, table)?;
+    links.into_iter().rev().try_fold(first, |left, link| {
+        let left = Box::new(left);
+        Ok(match link {
+            Link::And(right) => Expr::And(left, lower(right)?),
+            Link::Or(right) => Expr::Or(left, lower(right)?),
+            Link::Binary(op, right) => Expr::Binary {
+                op,
+                left,
+                right: lower(right)?,
+            },
+        })
+    })
+}
+
+/// A link of a left-deep chain: its operation, with its right side.
+enum Link<'e, 'a> {
+    And(&'e Expr<'a>),
+    Or(&'e Expr<'a>),
+    Binary(BinOp, &'e Expr<'a>),
+}
+
+/// `expr` as a link of a chain, with the left side it continues to; `None` for a term.
+fn link<'e, 'a>(expr: &'e Expr<'a>) -> Option<(Link<'e, 'a>, &'e Expr<'a>)> {
+    match expr {
+        Expr::And(left, right) => Some((Link::And(right), left)),
+        Expr::Or(left, right) => Some((Link::Or(right), left)),
+        Expr::Binary { op, left, right } => Some((Link::Binary(*op, right), left)),
+        _ => None,
+    }
+}
+
+/// [`lower_expr`] of what is not a link of a chain.
+fn lower_term<'a>(expr: &Expr<'a>, table: Ident<'a>) -> Result<Expr<'a>, PlanError> {
     let lower = |expr: &Expr<'a>| lower_expr(expr, table);
     let boxed = |expr: &Expr<'a>| lower(expr).map(Box::new);
     let all = |exprs: &[Expr<'a>]| exprs.iter().map(lower).collect::<Result<Vec<_>, _>>();
@@ -93,11 +136,7 @@ fn lower_expr<'a>(expr: &Expr<'a>, table: Ident<'a>) -> Result<Expr<'a>, PlanErr
             distinct: *distinct,
             arg: boxed(arg)?,
         },
-        Expr::Binary { op, left, right } => Expr::Binary {
-            op: *op,
-            left: boxed(left)?,
-            right: boxed(right)?,
-        },
+        Expr::And(..) | Expr::Or(..) | Expr::Binary { .. } => lower(expr)?,
         Expr::Compare { op, left, right } => Expr::Compare {
             op: *op,
             left: boxed(left)?,
@@ -112,8 +151,6 @@ fn lower_expr<'a>(expr: &Expr<'a>, table: Ident<'a>) -> Result<Expr<'a>, PlanErr
             pattern: boxed(pattern)?,
             negated: *negated,
         },
-        Expr::And(left, right) => Expr::And(boxed(left)?, boxed(right)?),
-        Expr::Or(left, right) => Expr::Or(boxed(left)?, boxed(right)?),
         Expr::IsNull { left, negated } => Expr::IsNull {
             left: boxed(left)?,
             negated: *negated,
@@ -123,23 +160,7 @@ fn lower_expr<'a>(expr: &Expr<'a>, table: Ident<'a>) -> Result<Expr<'a>, PlanErr
             low,
             high,
             negated,
-        } => {
-            let bound = |op, bound| -> Result<_, PlanError> {
-                Ok(Expr::Compare {
-                    op,
-                    left: boxed(left)?,
-                    right: boxed(bound)?,
-                })
-            };
-            let between = Expr::And(
-                Box::new(bound(CmpOp::GtEq, low)?),
-                Box::new(bound(CmpOp::LtEq, high)?),
-            );
-            match negated {
-                true => negate(between),
-                false => between,
-            }
-        }
+        } => between(lower(left)?, lower(low)?, lower(high)?, *negated),
         Expr::Not(negated) => negate(lower(negated)?),
         Expr::Call { name, args } => Expr::Call {
             name: *name,
@@ -164,6 +185,23 @@ fn lower_expr<'a>(expr: &Expr<'a>, table: Ident<'a>) -> Result<Expr<'a>, PlanErr
             otherwise: otherwise.as_deref().map(boxed).transpose()?,
         },
     })
+}
+
+/// `left BETWEEN low AND high`, its two bounds, negated by [`negate`] for `NOT BETWEEN`.
+fn between<'a>(left: Expr<'a>, low: Expr<'a>, high: Expr<'a>, negated: bool) -> Expr<'a> {
+    let bound = |op, right| Expr::Compare {
+        op,
+        left: Box::new(left.clone()),
+        right: Box::new(right),
+    };
+    let between = Expr::And(
+        Box::new(bound(CmpOp::GtEq, low)),
+        Box::new(bound(CmpOp::LtEq, high)),
+    );
+    match negated {
+        true => negate(between),
+        false => between,
+    }
 }
 
 /// `NOT predicate`, pushed into it as far as SQL's three-valued logic lets it go: a comparison

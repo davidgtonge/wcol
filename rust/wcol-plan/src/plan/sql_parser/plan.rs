@@ -1125,8 +1125,9 @@ mod tests {
         }
     }
 
-    /// Lowering and planning recurse over the tree, whose size the parser bounds: the largest
-    /// conjunction it reads, negated or not, plans on a thread with half of Wasm's 1 MiB stack.
+    /// Lowering walks a chain in a loop, and planning takes a frame a link of the chains the
+    /// parser bounds: the largest conjunction it reads, negated or not, plans on a thread with
+    /// half of Wasm's 1 MiB stack, built for debugging as for release.
     #[test]
     fn the_largest_conjunction_plans_on_half_the_wasm_stack() {
         let terms = vec!["CounterID = 1"; 1000].join(" AND ");

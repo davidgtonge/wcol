@@ -47,7 +47,9 @@ pub enum Reduce {
     /// memory, at most three tables' worth (`wcol-exec`'s `split`).
     Table { target: usize },
     /// The production reducer with a table of `window` bytes and the rest of the target its
-    /// blocks: #20's window, forced.
+    /// blocks. Before main's #15 (this branch up to f5c760fb) that is #20's window, forced; since
+    /// #15 a receiving table may grow to half of table and blocks before its first spill, so it
+    /// is main's reducer at a small starting size.
     Window { target: usize, window: usize },
     /// A cache in front of a window reducer, on the rows routed to the port.
     Cache {

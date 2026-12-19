@@ -57,8 +57,10 @@ stat() { # stat <file> <cmd...>: perf stat's counters as JSON fields
 }
 for rep in $(seq 1 "$reps"); do
   for w in "${works[@]}"; do
-    name=${w%%|*} args=${w#*|}
-    for s in $strategies; do
+    name=${w%%|*} rest=${w#*|}
+    args=${rest%%|*} ss=$strategies
+    [ "$rest" != "$args" ] && ss=${rest#*|}
+    for s in $ss; do
       line=$("$bin" $args --scan "$s" | tail -1)
       echo "{\"work\":\"$name\",\"rep\":$rep,${line#\{}" >> "$out/wall.jsonl"
       if [ "$perf_ok" = 1 ] && [ "$rep" = 1 ]; then

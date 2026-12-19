@@ -391,15 +391,21 @@ pub fn utf8_span<'a>(
     }
 }
 
-/// Copy `rows` of a Utf8 column into packed offsets and bytes. Keepers retain this.
+/// Copy `rows` of a Utf8 column into packed offsets and bytes. Keepers retain this. Both are
+/// allocated exactly, so a copy holds its strings' bytes, as its owner counts them, not a
+/// doubling.
 pub fn pack_utf8(
     offsets: &[u32],
     lengths: Option<&[u32]>,
     bytes: &[u8],
     rows: usize,
 ) -> (Vec<u32>, Vec<u8>) {
+    let len = match lengths {
+        None => (offsets[rows] - offsets[0]) as usize,
+        Some(lengths) => lengths[..rows].iter().map(|&len| len as usize).sum(),
+    };
     let mut packed_off = Vec::with_capacity(rows + 1);
-    let mut packed = Vec::new();
+    let mut packed = Vec::with_capacity(len);
     packed_off.push(0);
     for row in 0..rows {
         packed.extend_from_slice(utf8_span(offsets, lengths, bytes, row));
@@ -426,6 +432,29 @@ impl<'a> WcolColumn<'a> {
             | Self::F64 { nulls, .. }
             | Self::DictId { nulls, .. }
             | Self::Utf8 { nulls, .. } => nulls,
+        }
+    }
+
+    /// Row `row`'s text: a string's bytes, or its byte dictionary entry's. Empty for a NULL, a
+    /// number, or an id past its dictionary's entries.
+    pub fn text(&self, row: usize) -> &'a [u8] {
+        match *self {
+            Self::Utf8 {
+                offsets,
+                lengths,
+                bytes,
+                ..
+            } => utf8_span(offsets, lengths, bytes, row),
+            Self::DictId {
+                ids,
+                nulls,
+                dictionary,
+                ..
+            } if nulls[row] != 0 => dictionary
+                .as_entries()
+                .bytes(ids[row] as usize)
+                .unwrap_or_default(),
+            Self::DictId { .. } | Self::I64 { .. } | Self::F64 { .. } => &[],
         }
     }
 }

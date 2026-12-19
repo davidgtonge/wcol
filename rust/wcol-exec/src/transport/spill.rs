@@ -30,9 +30,10 @@ impl GrowPlan {
 const ROOM_STEP: u64 = 64 << 10;
 
 /// What a task may keep past its step that its host grants as it grows ([`SPILL_OP_GROW`]),
-/// as a reducer's table grows: a top-k's kept rows, or the rows a row finaliser's sort or join
-/// holds. Rows have nowhere to spill, so a refused growth fails the task: memory stays bounded
-/// and counted, but a run may be refused while it runs, not only before it opens.
+/// as a reducer's table grows: a top-k's kept rows, a rows output's batch of text, or the rows
+/// a row finaliser's sort or join holds and the dictionaries its ports keep. Rows have nowhere
+/// to spill, so a refused growth fails the task: memory stays bounded and counted, but a run
+/// may be refused while it runs, not only before it opens.
 #[derive(Debug)]
 pub(crate) struct Room {
     /// What the task may keep: its floor's part, and each growth granted.

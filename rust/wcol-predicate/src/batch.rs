@@ -20,9 +20,19 @@ pub struct Filter {
 /// Compiled computation, with no dictionary buffers or other execution state.
 #[derive(Clone, Debug)]
 pub enum CompiledPredicate {
-    Int { pred: IntPred, negated: bool },
-    Float { pred: FloatPred, negated: bool },
+    Int {
+        pred: IntPred,
+        negated: bool,
+    },
+    Float {
+        pred: FloatPred,
+        negated: bool,
+    },
     Text(TextPred),
+    /// Keeps the rows whose value is NULL, or when negated those whose value is not.
+    Null {
+        negated: bool,
+    },
 }
 
 /// Caller-owned dictionary acceptance: whether each entry of one dictionary passes. Its table
@@ -54,6 +64,11 @@ impl Filter {
                 retain_float(pred, *negated, scratch, col, mask)
             }
             CompiledPredicate::Text(pred) => retain_text(pred, scratch, col, mask),
+            CompiledPredicate::Null { negated } => {
+                let nulls = col.nulls();
+                mask::retain(mask, |row| (nulls[row] == 0) != *negated);
+                Ok(())
+            }
         }
     }
 }

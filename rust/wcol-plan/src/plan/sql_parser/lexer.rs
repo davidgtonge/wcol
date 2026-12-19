@@ -10,6 +10,7 @@ pub(super) enum TokKind {
     LParen,
     RParen,
     Comma,
+    Dot,
     Semi,
     Star,
 
@@ -17,7 +18,7 @@ pub(super) enum TokKind {
     Plus,
     Minus,
     Eq,
-    Ne, // <>
+    Ne, // <> or !=
     Lt,
     Le,
     Gt,
@@ -45,9 +46,13 @@ pub(super) enum TokKind {
     KwAs,
     KwDistinct,
     KwAnd,
+    KwOr,
     KwNot,
     KwLike,
     KwIn,
+    KwIs,
+    KwNull,
+    KwBetween,
     KwCase,
     KwWhen,
     KwThen,
@@ -107,18 +112,29 @@ impl<'a> Lexer<'a> {
         }
     }
 
-    pub(super) fn skip_ws(&mut self) {
-        while let Some(c) = self.peek_byte() {
-            if c == b' ' || c == b'\n' || c == b'\r' || c == b'\t' {
-                self.i += 1;
-            } else {
-                break;
+    /// Skips whitespace, `-- ...` to the end of its line, and `/* ... */`.
+    pub(super) fn skip_ws(&mut self) -> PResult<()> {
+        loop {
+            match (self.peek_byte(), self.b.get(self.i + 1)) {
+                (Some(b' ' | b'\n' | b'\r' | b'\t'), _) => self.i += 1,
+                (Some(b'-'), Some(b'-')) => {
+                    let line = self.b[self.i..].iter().position(|&c| c == b'\n');
+                    self.i = line.map_or(self.len, |at| self.i + at);
+                }
+                (Some(b'/'), Some(b'*')) => {
+                    let close = self.s[self.i + 2..].find("*/").ok_or(ParseError {
+                        msg: "unterminated comment",
+                        at: self.i,
+                    })?;
+                    self.i += 2 + close + 2;
+                }
+                _ => return Ok(()),
             }
         }
     }
 
     pub(super) fn next(&mut self) -> PResult<Tok<'a>> {
-        self.skip_ws();
+        self.skip_ws()?;
         let start = self.i;
         let Some(c) = self.bump() else {
             return Ok(Tok {
@@ -133,6 +149,7 @@ impl<'a> Lexer<'a> {
             b'(' => TokKind::LParen,
             b')' => TokKind::RParen,
             b',' => TokKind::Comma,
+            b'.' => TokKind::Dot,
             b';' => TokKind::Semi,
             b'*' => TokKind::Star,
             b'+' => TokKind::Plus,
@@ -141,6 +158,10 @@ impl<'a> Lexer<'a> {
                 TokKind::Minus
             }
             b'=' => TokKind::Eq,
+            b'!' if self.peek_byte() == Some(b'=') => {
+                self.i += 1;
+                TokKind::Ne
+            }
             b'<' => {
                 if self.peek_byte() == Some(b'=') {
                     self.i += 1;
@@ -160,6 +181,7 @@ impl<'a> Lexer<'a> {
                     TokKind::Gt
                 }
             }
+            b'"' => return self.quoted_ident(start),
             b'\'' => {
                 // String literal; `''` is a quote inside it.
                 let mut closed = false;
@@ -264,6 +286,29 @@ impl<'a> Lexer<'a> {
             lex,
         })
     }
+
+    /// `"name"`, from just past its opening quote: an identifier, never a keyword, whose name
+    /// is between the quotes. Names borrow the SQL text, so one with a `""` in it is refused.
+    fn quoted_ident(&mut self, start: usize) -> PResult<Tok<'a>> {
+        let error = |msg| ParseError { msg, at: start };
+        let close = self.s[self.i..]
+            .find('"')
+            .ok_or(error("unterminated quoted identifier"))?;
+        let name = &self.s[self.i..self.i + close];
+        self.i += close + 1;
+        if self.peek_byte() == Some(b'"') {
+            return Err(error("quotes inside quoted identifiers are not supported"));
+        }
+        if name.is_empty() {
+            return Err(error("empty quoted identifier"));
+        }
+        Ok(Tok {
+            kind: TokKind::Ident,
+            start,
+            end: self.i,
+            lex: name,
+        })
+    }
 }
 
 pub(super) fn is_ident_start(c: u8) -> bool {
@@ -310,12 +355,20 @@ pub(super) fn keyword_kind(lex: &str) -> Option<TokKind> {
         TokKind::KwDistinct
     } else if eq_kw(lex, "and") {
         TokKind::KwAnd
+    } else if eq_kw(lex, "or") {
+        TokKind::KwOr
     } else if eq_kw(lex, "not") {
         TokKind::KwNot
     } else if eq_kw(lex, "like") {
         TokKind::KwLike
     } else if eq_kw(lex, "in") {
         TokKind::KwIn
+    } else if eq_kw(lex, "is") {
+        TokKind::KwIs
+    } else if eq_kw(lex, "null") {
+        TokKind::KwNull
+    } else if eq_kw(lex, "between") {
+        TokKind::KwBetween
     } else if eq_kw(lex, "case") {
         TokKind::KwCase
     } else if eq_kw(lex, "when") {

@@ -5,7 +5,11 @@
 //! Local aggregation is optional. [`CombineMode::PartitionForward`] sorts a lent batch's kept
 //! rows by partition and writes them into Raw frames, their keys and their aggregates' inputs
 //! gathered a column at a time from the batch where it lies ([`crate::raw`]): the batch stays
-//! lent until its frames are taken. Both paths share one partition order and one drain:
+//! lent until its rows are taken. A partition's Raw frame stays open in its slot across
+//! batches, filling until it is full, the rows' layout changes, or [`Combiner::close`] closes it:
+//! a batch's rows of one partition are few when there are many partitions, and a frame of each
+//! would cost its slot, its edge and its reducer's step for little. Both paths share one
+//! partition order and one drain:
 //! Batch → Group table → Partition order → States frame, or Batch → Partition order → Raw
 //! frame. A reducer reads a Raw frame's rows as the states of groups of a row each, so it
 //! applies either kind alike.
@@ -32,7 +36,7 @@
 use crate::agg::{AggError, Input};
 use crate::bypass::{self, Intake};
 use crate::columns::Widths;
-use crate::frame::{self, FrameStats, Label, Rows};
+use crate::frame::{self, FrameStats, Label, RawRows, Rows};
 use crate::pack::Packing;
 use crate::raw::{self, Shape};
 use crate::schema::{group_hash, key_hash, Schema};
@@ -180,6 +184,8 @@ pub struct Combiner {
     row: Box<[u64]>,
     /// How a Raw frame's inputs are laid out, for the forwarded rows it holds.
     shape: Shape,
+    /// Each partition's Raw frame left open in its slot, if any.
+    open: Box<[Option<Open>]>,
     stats: CombineStats,
     /// How this filling finds keys' groups, and what finding them saved.
     intake: Intake,
@@ -211,6 +217,28 @@ enum Drain {
         /// Passed rows to put on the next frame (zero after the first).
         passed: u64,
     },
+    /// The open Raw frames wait to be closed, `partition`'s first.
+    Close {
+        partition: u32,
+    },
+}
+
+/// A partition's Raw frame, open in its slot for more forwarded rows: its room, and what it
+/// holds.
+#[derive(Clone, Copy)]
+struct Open {
+    room: RawRows,
+    held: RawRows,
+}
+
+/// What [`Combiner::next_frame_into`] did with the slot it was lent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Wrote {
+    /// `partition`'s frame, `len` bytes of it, header included, is closed: it goes.
+    Frame { partition: u32, len: usize },
+    /// Forwarded rows joined `partition`'s frame, open in the slot: the slot keeps it, and is
+    /// lent for the partition again until it closes.
+    Held { partition: u32 },
 }
 
 impl Drain {
@@ -289,34 +317,6 @@ impl Rows for Run<'_> {
     }
 }
 
-/// How many of `rows`, rows of `forwarded` whose inputs are laid out as `shape`, one Raw frame
-/// of `schema` holds in `payload` bytes, and their keys' bytes.
-fn raw_fitting(
-    schema: &Schema,
-    payload: usize,
-    forwarded: &Forwarded,
-    rows: &[u32],
-    shape: &Shape,
-) -> (usize, usize) {
-    let aggs = schema.aggs().len();
-    if let Packing::Fixed(fixed) = schema.packing() {
-        let empty = frame::raw_bytes(schema, 0, 0, shape.bytes(aggs, 0));
-        let row = 8 + fixed.key_len() + shape.row_bytes();
-        let n = (payload.saturating_sub(empty) / row).min(rows.len());
-        return (n, n * fixed.key_len());
-    }
-    let mut keys = 0;
-    for (n, &row) in rows.iter().enumerate() {
-        let k = forwarded.refs[row as usize] as usize;
-        let key = forwarded.key(k).map_or(0, <[u8]>::len);
-        if frame::raw_bytes(schema, n + 1, keys + key, shape.bytes(aggs, n + 1)) > payload {
-            return (n, keys);
-        }
-        keys += key;
-    }
-    (rows.len(), keys)
-}
-
 /// A counting sort of `items` by `partition`, item `j`'s, into `order`, keeping their order
 /// within each partition. Afterwards `starts[p]` is the end of partition `p`'s run.
 fn sort_by_partition(
@@ -369,6 +369,7 @@ impl Combiner {
         payload(config)?;
         let (s, rw) = (&config.schema, config.schema.row_words());
         let shape = Shape::bytes_for(s.aggs().len());
+        let open = (config.partitions as usize).checked_mul(size_of::<Option<Open>>());
         let table = match starts_forward(config) {
             true => 0,
             false => table::bytes_for(
@@ -394,7 +395,8 @@ impl Combiner {
                 .checked_add(ids)?
                 .checked_add(rw.checked_mul(8)?)?
                 .checked_add(columns)?
-                .checked_add(shape)
+                .checked_add(shape)?
+                .checked_add(open?)
         })()
         .ok_or(ConfigError::TooLarge)
     }
@@ -421,6 +423,7 @@ impl Combiner {
             drain: Drain::None,
             row: filled(rw, 0)?,
             shape: Shape::new(config.schema.aggs().len())?,
+            open: filled(config.partitions as usize, None)?,
             stats: CombineStats::default(),
             intake: Intake::FIRST,
             adapt_seen: 0,
@@ -469,10 +472,9 @@ impl Combiner {
     }
 
     /// Forward `rows`' batch rows `kept`, in batch order, in Raw frames: sort them by
-    /// partition, and take their frames with [`Self::next_frame_into`], lending `rows`
+    /// partition, and put them in their frames with [`Self::next_frame_into`], lending `rows`
     /// again for each, until [`Self::next_partition`] is `None`. Returns the first row not
-    /// taken, `None` when every one was: the caller forwards the rest once the frames are
-    /// taken.
+    /// taken, `None` when every one was: the caller forwards the rest once they are put.
     pub fn forward(&mut self, rows: &Forwarded, kept: &[u32]) -> Result<Option<u32>, CombineError> {
         if self.drain.busy() {
             return Err(CombineError::Flushing);
@@ -515,12 +517,13 @@ impl Combiner {
         self.stats.flushes += 1;
         self.stats.inserted += n as u64;
         self.stats.rows += n as u64;
+        // Passed rows go on the next frame to close.
         self.drain = Drain::Frames {
             source: Source::Forwarded,
             next: 0,
             end: n,
             partition: run_at(&self.starts, 0),
-            passed: core::mem::take(&mut self.passed),
+            passed: 0,
         };
         Ok(kept.get(n).copied())
     }
@@ -647,9 +650,11 @@ impl Combiner {
         }
     }
 
-    /// Whether the table holds no groups, and no frames wait.
+    /// Whether the table holds no groups, no frames wait, and none is open.
     pub fn is_empty(&self) -> bool {
-        self.table.as_ref().is_none_or(GroupTable::is_empty) && !self.drain.busy()
+        self.table.as_ref().is_none_or(GroupTable::is_empty)
+            && !self.drain.busy()
+            && self.open.iter().all(Option::is_none)
     }
 
     /// The partition `key`, as the schema's tables store it, goes to, as every scan of the job
@@ -659,16 +664,16 @@ impl Combiner {
     }
 
     /// Start sending the table on: take frames with [`Combiner::next_frame_into`]. An empty
-    /// combiner sends nothing, its passed rows dropped. Forwarding holds nothing between
-    /// batches to send.
+    /// combiner sends nothing, its passed rows dropped. Forwarding closes its open frames
+    /// ([`Combiner::close`]).
     pub fn flush(&mut self) {
         if self.drain.busy() {
             return;
         }
-        let passed = core::mem::take(&mut self.passed);
         let Some(table) = self.table.as_ref() else {
-            return;
+            return self.close();
         };
+        let passed = core::mem::take(&mut self.passed);
         let n = table.len();
         if n == 0 {
             return;
@@ -696,6 +701,24 @@ impl Combiner {
             partition: run_at(&self.starts, 0),
             passed,
         };
+    }
+
+    /// Start closing the Raw frames left open for more forwarded rows: take them with
+    /// [`Combiner::next_frame_into`], lending each its partition's slot. A scan that waits
+    /// for work closes them, so rows that joined one are not held back while it waits, and one
+    /// that ends does ([`Combiner::flush`]).
+    pub fn close(&mut self) {
+        if self.drain.busy() {
+            return;
+        }
+        if let Some(partition) = self.open_from(0) {
+            self.drain = Drain::Close { partition };
+        }
+    }
+
+    /// The first partition from `from` with an open frame.
+    fn open_from(&self, from: u32) -> Option<u32> {
+        (from..self.config.partitions).find(|&p| self.open[p as usize].is_some())
     }
 
     /// One-way: local combining that saved no bytes over [`ADAPT_WINDOW`] rows becomes
@@ -740,72 +763,67 @@ impl Combiner {
     pub fn next_partition(&self) -> Option<u32> {
         match self.drain {
             Drain::None => None,
-            Drain::Frames { partition, .. } => Some(partition),
+            Drain::Frames { partition, .. } | Drain::Close { partition } => Some(partition),
         }
     }
 
-    /// Encode the next frame (header and payload) into `out`. Returns its partition and
-    /// length; the last frame ends the flush, the table empty again, and `None` when no flush
-    /// has frames left. An `out` shorter than `frame_bytes` is backpressure: nothing encoded,
-    /// drain unchanged. A forwarded drain reads its rows from `rows`, the [`Forwarded`] given
-    /// to [`Self::forward`].
+    /// Write the next frame into `out`, the slot of its partition ([`Self::next_partition`]):
+    /// the table's groups, or a frame closing, go whole; forwarded rows join their partition's
+    /// Raw frame, open in the slot until it is full or closed. The last frame ends the flush,
+    /// the table empty again; `None` when no flush has frames left. An `out` shorter than
+    /// `frame_bytes` is backpressure: nothing written, drain unchanged. A forwarded drain
+    /// reads its rows from `rows`, the [`Forwarded`] given to [`Self::forward`].
+    ///
+    /// An open frame is the bytes of the slot it was opened in: the caller lends that slot,
+    /// none of it sent, each time the partition is next, until the frame closes.
     pub fn next_frame_into(
         &mut self,
         out: &mut [u8],
         rows: Option<&Forwarded>,
-    ) -> Result<Option<(u32, usize)>, CombineError> {
+    ) -> Result<Option<Wrote>, CombineError> {
         if out.len() < self.config.frame_bytes {
             return Ok(None);
         }
-        let Drain::Frames {
-            source,
-            next,
-            end,
-            partition,
-            passed,
-        } = self.drain
-        else {
-            return Ok(None);
+        let (source, next, end, partition, passed) = match self.drain {
+            Drain::None => return Ok(None),
+            Drain::Close { partition } => {
+                let wrote = self.closed(out, partition)?;
+                self.drain = match self.open_from(partition + 1) {
+                    Some(partition) => Drain::Close { partition },
+                    None => Drain::None,
+                };
+                return Ok(Some(wrote));
+            }
+            Drain::Frames {
+                source,
+                next,
+                end,
+                partition,
+                passed,
+            } => (source, next, end, partition, passed),
         };
-        let (schema, payload) = (&self.config.schema, self.config.frame_bytes - HEADER_BYTES);
-        let ids = &self.order[next..self.starts[partition as usize] as usize];
-        let empty = || CombineError::Internal("a group does not fit an empty frame");
-        let (n, len) = match (source, rows) {
+        let (n, wrote) = match (source, rows) {
             (Source::Table { .. }, _) => {
+                let (schema, payload) =
+                    (&self.config.schema, self.config.frame_bytes - HEADER_BYTES);
                 let mut run = Run {
                     table: self.table.as_ref().expect("a table drain has its table"),
-                    ids,
+                    ids: &self.order[next..self.starts[partition as usize] as usize],
                     scratch: &mut self.row,
                 };
                 let (n, _) = frame::fitting(schema, payload, &mut run);
                 if n == 0 {
-                    return Err(empty());
+                    return Err(no_room());
                 }
-                (
-                    n,
-                    frame::encode(out, schema, Label::NONE, passed, run.take(n)),
-                )
+                let len = frame::encode(out, schema, Label::NONE, passed, run.take(n));
+                self.stats.sent.note(len, n);
+                (n, Wrote::Frame { partition, len })
             }
-            (Source::Forwarded, Some(rows)) => {
-                // The inputs `forward` laid the frames out by.
-                if rows.inputs.len() != schema.aggs().len() {
-                    return Err(CombineError::Internal("an input for each aggregate"));
-                }
-                let (n, key_bytes) = raw_fitting(schema, payload, rows, ids, &self.shape);
-                if n == 0 {
-                    return Err(empty());
-                }
-                let rows_n = &ids[..n];
-                (
-                    n,
-                    write_raw(out, schema, passed, rows, rows_n, key_bytes, &self.shape),
-                )
-            }
+            (Source::Forwarded, Some(rows)) => self.join(out, rows, partition, next)?,
             (Source::Forwarded, None) => {
                 return Err(CombineError::Internal("a forwarded drain without its rows"));
             }
         };
-        self.stats.sent.note(len, n);
         let next = next + n;
         if next < end {
             self.drain = Drain::Frames {
@@ -815,7 +833,7 @@ impl Combiner {
                 partition: run_at(&self.starts, next),
                 passed: 0,
             };
-            return Ok(Some((partition, len)));
+            return Ok(Some(wrote));
         }
         // The table stays whole until its groups are written.
         self.drain = Drain::None;
@@ -826,51 +844,124 @@ impl Combiner {
             table.set_find(self.intake.find());
             self.maybe_adapt(rows, end, self.stats.sent.bytes - sent);
         }
-        Ok(Some((partition, len)))
+        Ok(Some(wrote))
+    }
+
+    /// Put `partition`'s forwarded rows, its run of the order from `next`, in its frame open in
+    /// `out`, opening one there if it has none, as many as fit; then close the frame if it is
+    /// full, or these rows cannot join it. Returns how many rows went in, and what was written.
+    // Kept out of `next_frame_into`, so the row-at-a-time key reads are inlined into the loop
+    // that writes them.
+    #[inline(never)]
+    fn join(
+        &mut self,
+        out: &mut [u8],
+        rows: &Forwarded,
+        partition: u32,
+        next: usize,
+    ) -> Result<(usize, Wrote), CombineError> {
+        let schema = &self.config.schema;
+        // The inputs `forward` laid the rows out by.
+        if rows.inputs.len() != schema.aggs().len() {
+            return Err(CombineError::Internal("an input for each aggregate"));
+        }
+        let p = partition as usize;
+        let ids = &self.order[next..self.starts[p] as usize];
+        let keyed = keyed(schema, rows);
+        let open = match self.open[p] {
+            Some(open) => {
+                let head = &out[frame::raw_parts(schema, open.room)[3]..];
+                if !self.shape.joins(head, rows.inputs) {
+                    return Ok((0, self.closed(out, partition)?));
+                }
+                open
+            }
+            None => {
+                let key_len = match schema.packing() {
+                    Packing::Fixed(fixed) => fixed.key_len(),
+                    // Room for keys as long as these on average, and for the first.
+                    Packing::Canonical => {
+                        let lens = ids.iter().map(|&row| keyed(row).0.len());
+                        let first = lens.clone().next().unwrap_or(0);
+                        lens.sum::<usize>().div_ceil(ids.len().max(1)).max(first)
+                    }
+                };
+                let (head, row) = (
+                    self.shape.head_bytes(rows.inputs.len()),
+                    self.shape.row_bytes(),
+                );
+                let payload = self.config.frame_bytes - HEADER_BYTES;
+                let room =
+                    frame::raw_room(schema, payload, head, row, key_len).ok_or_else(no_room)?;
+                let inputs = frame::raw_parts(schema, room)[3];
+                self.shape.put_head(&mut out[inputs..], rows.inputs);
+                Open {
+                    room,
+                    held: RawRows::default(),
+                }
+            }
+        };
+        let keys = ids.iter().map(
+            #[inline(always)]
+            |&row| keyed(row),
+        );
+        let held = frame::put_raw_keys(out, schema, open.room, open.held, keys);
+        if held.rows == 0 {
+            return Err(no_room());
+        }
+        let n = held.rows - open.held.rows;
+        let inputs = frame::raw_parts(schema, open.room)[3];
+        let (cap, at) = (open.room.rows, open.held.rows);
+        let section = &mut out[inputs..];
+        self.shape
+            .put_rows(section, cap, at, rows.inputs, &ids[..n]);
+        self.open[p] = Some(Open { held, ..open });
+        if n < ids.len() || held.rows == cap {
+            return Ok((n, self.closed(out, partition)?));
+        }
+        Ok((n, Wrote::Held { partition }))
+    }
+
+    /// Close `partition`'s open frame in `out`, with the passed rows not yet sent.
+    fn closed(&mut self, out: &mut [u8], partition: u32) -> Result<Wrote, CombineError> {
+        let Open { room, held } = self.open[partition as usize]
+            .take()
+            .ok_or(CombineError::Internal("a frame closed that is not open"))?;
+        let passed = core::mem::take(&mut self.passed);
+        let len = frame::close_raw(out, &self.config.schema, room, held, passed);
+        self.stats.sent.note(len, held.rows);
+        Ok(Wrote::Frame { partition, len })
     }
 }
 
-/// Write forwarded rows `rows` of `forwarded`, their keys `key_bytes` long and their inputs
-/// laid out as `shape`, as a Raw frame of `schema` at the start of `out`, with `passed` rows.
-/// Returns its length.
-fn write_raw(
-    out: &mut [u8],
-    schema: &Schema,
-    passed: u64,
-    forwarded: &Forwarded,
-    rows: &[u32],
-    key_bytes: usize,
-    shape: &Shape,
-) -> usize {
-    let counts = [
-        rows.len(),
-        key_bytes,
-        shape.bytes(schema.aggs().len(), rows.len()),
-    ];
+fn no_room() -> CombineError {
+    CombineError::Internal("a group does not fit an empty frame")
+}
+
+/// Each of `rows`' batch rows' key, as `schema` stores it, and its hash.
+fn keyed<'a>(schema: &Schema, rows: &Forwarded<'a>) -> impl Fn(u32) -> (&'a [u8], u64) + 'a {
     let Forwarded {
         key_offsets,
         keys,
         hashes,
         refs,
-        inputs,
-    } = *forwarded;
+        ..
+    } = *rows;
     // A packed key's place follows from its number ([`Combiner::check_keys`]).
     let packed = match schema.packing() {
         Packing::Fixed(fixed) => Some((key_offsets[0] as usize, fixed.key_len())),
         Packing::Canonical => None,
     };
-    // Each row's key is read once, its hash with it.
-    let keyed = |i: usize| {
-        let k = refs[rows[i] as usize] as usize;
+    // Called a row at a time where keys are written, so it is inlined there.
+    #[inline(always)]
+    move |row| {
+        let k = refs[row as usize] as usize;
         let key = match packed {
             Some((first, len)) => &keys[first + k * len..][..len],
             None => &keys[key_offsets[k] as usize..key_offsets[k + 1] as usize],
         };
         (key, hashes[k])
-    };
-    frame::encode_raw(out, schema, passed, counts, keyed, |out: &mut [u8]| {
-        shape.write(out, inputs, rows)
-    })
+    }
 }
 
 /// How a combiner routes a key to its partition, decided once for its keys: by the key's hash,

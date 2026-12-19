@@ -37,23 +37,16 @@ use wcol_parquet::codec::Codec;
 /// Cases WCOL refuses today and should one day run, by what each needs.
 const KNOWN_GAPS: &[(&str, &[&str])] = &[
     ("a table named in another case", &["X02"]),
-    ("OR, and NOT BETWEEN, which is one", &["F20", "F26", "G20"]),
+    ("OR, and NOT BETWEEN, which is one", &["F20", "F26"]),
     (
         "regular expressions, SIMILAR TO and GLOB in WHERE",
         &["F42", "F43", "F44", "F45", "F46", "F47", "F48", "F49"],
     ),
     ("ILIKE, and LIKE with ESCAPE", &["F39", "F40", "F41"]),
     (
-        "expressions over aggregates, HAVING beyond a COUNT, and ORDER BY an unselected one",
-        &[
-            "E38", "E39", "E40", "G15", "G16", "G17", "G18", "G19", "O07",
-        ],
-    ),
-    (
         "arithmetic but a column plus an integer",
         &[
             "E02", "E03", "E04", "E05", "E41", "F14", "F15", "F16", "F17", "F18", "A45", "O03",
-            "O04",
         ],
     ),
     (

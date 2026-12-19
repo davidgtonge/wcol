@@ -420,12 +420,21 @@ the filters keep:
   their bits, for the next batch, as before.
 - **A column passes over rows the selection dropped.** It reads only the runs of rows the
   selection keeps (`Selection::run`): from a kept row to the last before `GAP_WORDS` (8) whole
-  words of 32 dropped rows, through shorter gaps. Skipping a row costs about what reading it
-  does, as the column still writes a NULL for it, so a shorter gap is cheaper read: a gap of
-  one word made dictionary-id columns slower on the hits subsets. The rows between runs are
-  added to its output unread (`Output::pass`), NULL, and counted for its pages to skip
-  (`Unread::Skip`). (Until round two it read from the first kept row to the last.) A
-  batch's mode is still chosen by its first read row, not by rows passed over.
+  words of 32 dropped rows, through shorter gaps. A shorter gap is cheaper read: a gap of one
+  word made dictionary-id columns slower on the hits subsets, when skipping a row still wrote
+  a NULL in every form (see below). The rows between runs are added to its output unread
+  (`Output::pass`), NULL, and counted for its pages to skip (`Unread::Skip`). (Until round
+  two it read from the first kept row to the last.) A batch's mode is still chosen by its
+  first read row, not by rows passed over.
+- **A row passed over is NULL, and nothing else** (2026-12-19). `Output::pass` writes its
+  `present` byte, and a packed byte array's offsets, each at `used`, as the view, the next
+  row read and `keep_from` take them; its ids, numbers, lengths and lent starts keep what they
+  held. No reader takes a dropped row's value: filters, computed columns, the combiner,
+  top-k and row sinks read only kept rows, or mask what they read of the others. Zeroing
+  every form cost an INT64 column with ids 13 bytes a row passed over; it now costs 1. Debug
+  builds scribble over what `pass` leaves (`Output::scribble`), so a reader relying on it
+  fails the tests. A column only filtered, switching from ids to values, no longer resolves
+  the ids read so far: its kernel writes none, and nothing reads its values.
 - **A scan may be given the only rows to keep** (`Fusion::rows`), by row group, as a late
   read's read-back is: each batch begins with every other row dropped
   (`Selection::keep_only`), so every column, filtered or not, reads only those rows' runs, and

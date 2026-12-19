@@ -277,11 +277,13 @@ pub struct Output {
     present: Vec<u8>,
     mode: Mode,
     values: Values,
-    /// Each row's dictionary id, in ids mode; 0 for a NULL row. Empty without [`IdRoom::Rows`].
+    /// Each row's dictionary id, in ids mode; a NULL row's is not read. Empty without
+    /// [`IdRoom::Rows`].
     ids: Vec<u32>,
     rows: usize,
     /// How many of its first rows were passed over ([`Self::pass`]) rather than read: NULL in
-    /// every mode, so the first read after them still chooses the batch's mode.
+    /// every mode, as only `present` says so, and the first read after them still chooses the
+    /// batch's mode.
     passed: usize,
 }
 
@@ -301,7 +303,8 @@ pub enum IdRoom {
 }
 
 /// A batch column's values, in values mode: numbers at their physical width, and byte arrays
-/// as offsets. NULL rows hold zero, or an empty byte array.
+/// as offsets. A NULL row's value is not read: rows read hold zero or an empty byte array
+/// there, rows passed over ([`Output::pass`]) whatever was left.
 enum Values {
     /// Booleans, INT32 and INT64.
     Ints(IntVec),
@@ -457,9 +460,11 @@ impl Output {
         matches!(self.values, Values::Bytes { .. })
     }
 
-    /// Add `n` rows that its batch's selection dropped, unread: NULL in the form the rows before
-    /// them take, and in every form when no row before them was read. A column whose pages have
-    /// given no row yet has no dictionary, so passed rows begin in values.
+    /// Add `n` rows that its batch's selection dropped, unread: NULL, which only `present`
+    /// says. Their ids, numbers and byte arrays' lengths and lent starts keep whatever they
+    /// held, as no reader takes a dropped row's value; a packed byte array's end at `used`, as
+    /// the view, the next row read and `keep_from` take their offsets. A column whose pages
+    /// have given no row yet has no dictionary, so passed rows begin in values.
     fn pass(&mut self, n: usize) {
         let (from, to) = (self.rows, self.rows + n);
         if self.passed == from {
@@ -469,33 +474,24 @@ impl Output {
             }
         }
         self.present[from..to].fill(0);
-        if let Some(ids) = self.ids.get_mut(from..to) {
-            ids.fill(0);
-        }
-        match &mut self.values {
-            Values::Ints(v) => v.zero(from..to),
-            Values::Floats(v) => v.zero(from..to),
-            // Packed, a NULL ends where the row before it does, at `used`; lent, `used` is 0,
-            // and any start holds a value of no bytes.
-            Values::Bytes {
-                offsets,
-                used,
-                lengths,
-                ..
-            } => {
-                offsets[from..=to].fill(*used as u32);
-                lengths[from..to].fill(0);
-            }
+        if let Values::Bytes {
+            offsets,
+            used,
+            lent: false,
+            ..
+        } = &mut self.values
+        {
+            offsets[from..=to].fill(*used as u32);
         }
         #[cfg(debug_assertions)]
         self.scribble(from..to);
         self.rows = to;
     }
 
-    /// Debug builds: garbage over every slot of `rows` but `present`, and a packed byte
-    /// array's offsets, so that a test fails if a reader relies on a dropped row's value. Ids
-    /// lie past any dictionary, numbers at their extremes, booleans are neither 0 nor 1,
-    /// floats NaN or the largest, and byte arrays' lengths and lent starts past any page.
+    /// Debug builds: garbage over what [`Self::pass`] leaves, so that a test fails if a reader
+    /// relies on a dropped row's value. Ids lie past any dictionary, numbers at their
+    /// extremes, booleans are neither 0 nor 1, floats NaN or the largest, and byte arrays'
+    /// lengths and lent starts past any page.
     #[cfg(debug_assertions)]
     fn scribble(&mut self, rows: Range<usize>) {
         fn alternate<T: Copy>(slots: &mut [T], rows: Range<usize>, even: T, odd: T) {

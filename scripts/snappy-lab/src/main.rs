@@ -53,6 +53,15 @@ mod v8;
 #[allow(dead_code, unexpected_cfgs, clippy::all)]
 #[path = "v9.rs"]
 mod v9;
+#[allow(dead_code, unexpected_cfgs, clippy::all)]
+#[path = "v10.rs"]
+mod v10;
+#[allow(dead_code, unexpected_cfgs, clippy::all)]
+#[path = "v11.rs"]
+mod v11;
+#[allow(dead_code, unexpected_cfgs, clippy::all)]
+#[path = "v12.rs"]
+mod v12;
 
 /// What `base` takes from the crate's private `bytes` module.
 mod bytes {
@@ -85,7 +94,7 @@ fn main() {
             arg(5) != Some("nocheck"),
         ),
         Some("decoders") => {
-            let names = ["none", "wcol-main", "wcol", "v1", "v2", "v3", "v4", "v5", "v7", "v8", "v9", "snap"].into_iter().chain(CPP.iter().map(|c| c.0));
+            let names = ["none", "wcol-main", "wcol", "v1", "v2", "v3", "v4", "v5", "v7", "v8", "v9", "v10", "v11", "v12", "snap"].into_iter().chain(CPP.iter().map(|c| c.0));
             println!("{}", names.collect::<Vec<_>>().join(","));
             Ok(())
         }
@@ -215,6 +224,9 @@ enum Decoder {
     V7,
     V8,
     V9,
+    V10,
+    V11,
+    V12,
     Snap,
     Cpp(unsafe extern "C" fn(*const u8, usize, *mut u8) -> i32),
 }
@@ -232,6 +244,9 @@ fn decoder(name: &str) -> Res<Decoder> {
         "v7" => Ok(Decoder::V7),
         "v8" => Ok(Decoder::V8),
         "v9" => Ok(Decoder::V9),
+        "v10" => Ok(Decoder::V10),
+        "v11" => Ok(Decoder::V11),
+        "v12" => Ok(Decoder::V12),
         "snap" => Ok(Decoder::Snap),
         _ => CPP.iter().find(|c| c.0 == name).map(|c| Decoder::Cpp(c.1)).ok_or(format!("no decoder {name}")),
     }
@@ -248,6 +263,9 @@ struct State {
     v7: v7::Decompressor,
     v8: v8::Decompressor,
     v9: v9::Decompressor,
+    v10: v10::Decompressor,
+    v11: v11::Decompressor,
+    v12: v12::Decompressor,
     wcol: Decompressor,
     snap: snap::raw::Decoder,
 }
@@ -264,6 +282,9 @@ fn decode(decoder: Decoder, state: &mut State, input: &[u8], out: &mut [u8]) -> 
         Decoder::V7 => state.v7.decompress(v7::Codec::Snappy, input, out).map_err(|w| format!("v7: {w:?}")),
         Decoder::V8 => state.v8.decompress(v8::Codec::Snappy, input, out).map_err(|w| format!("v8: {w:?}")),
         Decoder::V9 => state.v9.decompress(v9::Codec::Snappy, input, out).map_err(|w| format!("v9: {w:?}")),
+        Decoder::V10 => state.v10.decompress(v10::Codec::Snappy, input, out).map_err(|w| format!("v10: {w:?}")),
+        Decoder::V11 => state.v11.decompress(v11::Codec::Snappy, input, out).map_err(|w| format!("v11: {w:?}")),
+        Decoder::V12 => state.v12.decompress(v12::Codec::Snappy, input, out).map_err(|w| format!("v12: {w:?}")),
         Decoder::Wcol => state.wcol.decompress(Codec::Snappy, input, out).map_err(|w| format!("wcol: {w:?}")),
         Decoder::Snap => match state.snap.decompress(input, out) {
             Ok(n) if n == out.len() => Ok(()),
@@ -299,6 +320,9 @@ fn run(dir: &Path, columns: &[String], names: &[String], reps: usize, check: boo
         v7: v7::Decompressor::default(),
         v8: v8::Decompressor::default(),
         v9: v9::Decompressor::default(),
+        v10: v10::Decompressor::default(),
+        v11: v11::Decompressor::default(),
+        v12: v12::Decompressor::default(),
         wcol: Decompressor::default(),
         snap: snap::raw::Decoder::new(),
     };

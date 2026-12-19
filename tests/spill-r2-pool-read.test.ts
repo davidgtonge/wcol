@@ -7,6 +7,7 @@ import {
   deleteSpillRuns,
 } from "../src/runtime/host/spill-r2-pool-driver.ts";
 import type { WcolStreamWasm } from "../src/runtime/host/wasm-stream.ts";
+import { WcolError } from "../src/runtime/error-class.ts";
 
 const READ_SLOT = 65536;
 
@@ -116,6 +117,24 @@ test("RUN_READ fails spill complete on short read", async () => {
   };
   await assert.rejects(() => createPoolSpillDriver(wasm, 1, host).advance(), /Short spill read/);
   assert.equal(completeOk, 0);
+});
+
+test("a spill the engine cannot complete fails with the reason and class it recorded", async () => {
+  const bucket = createMemoryR2SpillBucket();
+  bucket.objects.set("runs/x.bin", new Uint8Array([1, 2]));
+  const wasm = makeWasm({ op: SPILL_OP_RUN_READ, append: encodeRunReadOpen("runs/x.bin", 2, 0, 2) });
+  const reason = new TextEncoder().encode("spill run is out of order");
+  new Uint8Array(wasm.memory.buffer, 4096, reason.byteLength).set(reason);
+  Object.assign(wasm, {
+    wcs_sp_spill_complete: () => -2,
+    wcs_last_error_ptr: () => 4096,
+    wcs_last_error_len: () => reason.byteLength,
+    wcs_last_error_class: () => 4,
+  });
+  const error = await createPoolSpillDriver(wasm, 1, { spillR2Bucket: bucket }).advance().catch((failure: unknown) => failure);
+  assert.ok(error instanceof WcolError);
+  assert.equal(error.errorClass, "bug");
+  assert.equal(error.message, "spill run is out of order");
 });
 
 test("RUN_READ scopes the Rust run name by the host spill key prefix", async () => {

@@ -6,6 +6,7 @@ import type { GraphJobSource, GraphTaskEnv } from "../node/node.ts";
 import type { R2OutputBucket } from "../r2.ts";
 import type { ObjectWasm } from "../wasm.ts";
 import type { Liveness } from "./renewal.ts";
+import type { ErrorClass } from "../../../src/runtime/error-class.ts";
 
 /** Durable Object values stay small. Payloads move on the WCS stream, not in storage. */
 export const MAX_DO_VALUE_BYTES = 64 * 1024;
@@ -140,13 +141,22 @@ export type GraphJobRecord = {
   leaseUntil?: number;
   /** `json` that outlived the request: its body in R2 (`OUTPUT`). */
   resultKey?: string;
-  /** Authoritative parquet manifest, `_jobs/{jobId}/manifest.json`. */
+  /** Authoritative parquet manifest, `_jobs/{jobId}/a{attempt}/manifest.json`. */
   manifestKey?: string;
+  /**
+   * The attempt whose Parquet manifest is being published: its pointer may exist already. The
+   * job completes by publishing that manifest (`finishPublication`), never by another attempt.
+   */
+  publishing?: number;
+  /** Failed tries to finish the publication: capped as an attempt's failures are. */
+  publishFailures?: number;
   outputObjects?: number;
   outputBytes?: number;
   outputKey?: string;
   outputEtag?: string;
   error?: string;
+  /** What `error` means for the job: only a `retryable` one is retried. */
+  errorClass?: ErrorClass;
   /** Set when a source has no etag and this job must not become a 202. */
   syncOnly?: boolean;
   /** Host fan-in cap for this job (`maxActiveIngress`). Omit to use `WCOL_MAX_ACTIVE_INGRESS`. */
@@ -207,6 +217,45 @@ export function requireJobRecord(value: unknown): GraphJobRecord {
   return record;
 }
 
+/** Whether the job has ended: nothing changes its record after. */
+export function jobHasEnded(record: GraphJobRecord): boolean {
+  return record.state === "completed" || record.state === "failed";
+}
+
+/**
+ * What follows a failed attempt. `fail`: the failure is the request's, or a bug, and fails the
+ * job. `exhausted`: it was retryable, but its retries ran out. `publish`: finish publishing the
+ * manifest `publishing` names.
+ */
+export type NextStep = { kind: "fail" } | { kind: "exhausted"; of: "attempts" | "publication" } | { kind: "attempt" } | { kind: "publish" };
+
+/**
+ * What follows a failure of class `errorClass` of `record`'s attempt, already counted in
+ * `failedAttempts` and, while publishing, `publishFailures` (a lost attempt, which no one
+ * counted, is a retryable failure). Only an infrastructure failure is retried, at most
+ * `MAX_ATTEMPTS` times. An attempt that began publishing is retried by finishing its
+ * publication, whatever the attempts used: that runs no task and is idempotent. Its tries are
+ * capped too, as a failure no retry mends would otherwise keep the job running for good.
+ * Pure: the request's own retries and alarm recovery both decide here.
+ */
+export function decideRetry(
+  record: Pick<GraphJobRecord, "executionAttempt" | "failedAttempts" | "publishing" | "publishFailures">,
+  errorClass: ErrorClass,
+): NextStep {
+  switch (errorClass) {
+    case "refused":
+    case "bad_input":
+    case "bug":
+      return { kind: "fail" };
+    case "retryable":
+      if (record.publishing !== undefined) {
+        return (record.publishFailures ?? 0) >= MAX_ATTEMPTS ? { kind: "exhausted", of: "publication" } : { kind: "publish" };
+      }
+      if (record.failedAttempts >= MAX_ATTEMPTS || record.executionAttempt >= MAX_ATTEMPTS) return { kind: "exhausted", of: "attempts" };
+      return { kind: "attempt" };
+  }
+}
+
 export const jobKey = (jobId: string) => `graph-job:${jobId}`;
 export const idempotencyKey = (key: string) => `graph-job-idempotency:${key}`;
 export const taskKey = (jobId: string, taskId: number) => `graph-job-task:${jobId}:${taskId}`;
@@ -214,8 +263,19 @@ export const taskKey = (jobId: string, taskId: number) => `graph-job-task:${jobI
 export const graphObjectKey = (jobId: string, digest: string) => `_jobs/${jobId}/graph-${digest}.bin`;
 export const descriptorKey = (jobId: string, digest: string) => `_jobs/${jobId}/descriptor-${digest}.json`;
 
-export function authoritativeManifestKey(jobId: string): string {
-  return `_jobs/${jobId}/manifest.json`;
+/** Where `attempt` stages its Parquet manifest before it publishes it: create-once per attempt. */
+export function manifestKey(jobId: string, attempt: number): string {
+  return `_jobs/${jobId}/a${attempt}/manifest.json`;
+}
+
+/** Where a model is published: create-once, so a name is one model. */
+export const modelKey = (name: string) => `_models/${name}/model.json`;
+
+/** A Parquet manifest's parts: the objects its pointer names, once published. */
+export type ManifestPart = { objectKey: string; bytes: number };
+
+export function manifestParts(manifest: string): ManifestPart[] {
+  return (JSON.parse(manifest) as { parts: ManifestPart[] }).parts;
 }
 
 export function pointerKey(prefix: string): string {

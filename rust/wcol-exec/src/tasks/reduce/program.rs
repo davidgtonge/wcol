@@ -113,7 +113,7 @@ pub fn decode_hash_reducer_program(cur: &mut PlanCursor<'_>) -> WcolResult<HashR
             let agg_bytes = cur.u32()? as usize;
             let mut agg_cur = cur.bytes(agg_bytes)?;
             let aggs = read_list(&mut agg_cur, decode_agg)
-                .map_err(|err| WcolError::msg(format!("emit aggregate: {err:?}")))?;
+                .map_err(|err| WcolError::from(format!("emit aggregate: {err:?}")))?;
             if !agg_cur.is_empty() {
                 return Err(WcolError::from("trailing bytes in emit aggregates"));
             }
@@ -187,6 +187,6 @@ pub(crate) fn decode_target(cur: &mut PlanCursor<'_>) -> WcolResult<SpillTarget>
     match (cur.u8()?, cur.u64()?) {
         (TARGET_BYTES, bytes) => Ok(SpillTarget::Bytes(bytes)),
         (TARGET_HOST_SHARE, 0) => Ok(SpillTarget::HostShare),
-        (tag, bytes) => Err(WcolError::msg(format!("spill target {tag}: {bytes}"))),
+        (tag, bytes) => Err(WcolError::from(format!("spill target {tag}: {bytes}"))),
     }
 }

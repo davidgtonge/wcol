@@ -8,6 +8,7 @@ use crate::tasks::scan::split_combine::{end_stream, group_rows, reduce};
 use wcol_aggregate::combine::Route;
 use wcol_aggregate::stream::HEADER_BYTES;
 use wcol_data::catalog::{CatalogColumn, ColumnKind};
+use wcol_data::error::ErrorClass;
 use wcol_data::mask::words_for;
 use wcol_data::SelectionMask;
 use wcol_data::{IntValues, WcolBatch, WcolColumn};
@@ -575,4 +576,45 @@ fn two_computations_resume_without_missing_or_duplicating_rows() {
         counts(&large_frames, &dist_schema, 2..4),
         "COUNT(DISTINCT) after resume"
     );
+}
+
+/// A text MIN's value longer than a state holds fails as the reducer's does: the request's.
+#[test]
+fn a_text_min_too_long_to_hold_is_refused() {
+    let mut catalog = numbers(&["g"]);
+    catalog.push(CatalogColumn {
+        name: "s".into(),
+        kind: ColumnKind::Text,
+        physical: 6,
+        type_length: 0,
+        max_def: 1,
+        max_rep: 0,
+        null_free: false,
+    });
+    let long = vec![b'x'; wcol_aggregate::text::MAX_TEXT + 1];
+    let (g, present, offsets) = ([1i64], [1u8], [0, long.len() as u32]);
+    let columns = [
+        WcolColumn::I64 {
+            column: 0,
+            values: IntValues::I64(&g),
+            nulls: &present,
+        },
+        WcolColumn::Utf8 {
+            column: 1,
+            offsets: &offsets,
+            lengths: None,
+            bytes: &long,
+            nulls: &present,
+        },
+    ];
+    let batch = WcolBatch {
+        row_count: 1,
+        dict_scope: 0,
+        columns: &columns,
+    };
+    let min = computation(vec![0], vec![agg(AggKind::Min, Some(1))], 1, 4 << 20);
+    let mut combines = Combines::open(&[min], &catalog, SLOT, 1).unwrap();
+    let error = combines.begin(&batch, None, None).unwrap_err();
+    assert!(error.as_str().contains("never cut"), "{error}");
+    assert_eq!(error.class(), ErrorClass::Refused);
 }

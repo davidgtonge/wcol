@@ -51,7 +51,7 @@ fn main() {
         let request = match job_sources(&body) {
             Ok((request, _)) => request,
             Err(error) => {
-                skip(&error);
+                skip(error.as_str());
                 continue;
             }
         };
@@ -65,7 +65,7 @@ fn main() {
                 continue;
             }
             Err(error) => {
-                skip(&error);
+                skip(error.as_str());
                 continue;
             }
         };

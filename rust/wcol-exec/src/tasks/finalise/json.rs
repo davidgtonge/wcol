@@ -8,6 +8,7 @@
 use std::collections::VecDeque;
 use std::fmt::Write;
 
+use wcol_data::error::WcolResult;
 use wcol_data::{utf8_span, Entry, OwnedWcolBatch, RowBatchWcsIngress, WcolColumn};
 
 use crate::program::codec::{push_str, push_u32, read_list, read_str, read_u32, LogicalWireError};
@@ -229,12 +230,13 @@ const FEED_BYTES: usize = 64 * 1024;
 
 /// The client JSON of `wcs`, a root's WCS1 row frames, which must end: a root on a node, or a
 /// footer answer.
-pub fn rows_json(columns: &[ResultColumn], wcs: &[u8], row_cap: u32) -> Result<String, String> {
+pub fn rows_json(columns: &[ResultColumn], wcs: &[u8], row_cap: u32) -> WcolResult<String> {
     let mut out = String::new();
     let mut json = JsonRows::open(columns.to_vec(), row_cap, &mut out);
     let mut ingress = RowBatchWcsIngress::new();
     for chunk in wcs.chunks(FEED_BYTES) {
-        ingress.feed(chunk).map_err(|err| err.to_string())?;
+        // The frames' decoder classes what it meets: rows cut off by a lost producer are retryable.
+        ingress.feed(chunk)?;
         for batch in ingress.take_batches() {
             json.write(&batch, 0, &mut out, usize::MAX)?;
         }
@@ -243,7 +245,7 @@ pub fn rows_json(columns: &[ResultColumn], wcs: &[u8], row_cap: u32) -> Result<S
         }
     }
     if !json.truncated {
-        ingress.finish_feed().map_err(|err| err.to_string())?;
+        ingress.finish_feed()?;
     }
     json.end(&mut out);
     Ok(out)

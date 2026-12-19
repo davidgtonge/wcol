@@ -50,6 +50,7 @@ use wcol::alloc_track;
 use wcol::native_job::{footer, json_body, plan, run_job, GraphRun};
 use wcol::run_native::{Executor, Memory, NativeRun, Order, Source, Threads};
 use wcol::usage::usage;
+use wcol_data::error::ErrorClass;
 use wcol_parquet::Plan;
 use wcol_plan::plan::job_plan::{JobPlan, PlanRequest};
 
@@ -57,8 +58,6 @@ use wcol_plan::plan::job_plan::{JobPlan, PlanRequest};
 const BATCH_ROWS: u32 = 32_768;
 /// Rows an answer may hold, so a checked answer is never cut short (the ladder's oracle cap).
 const ROW_CAP: u32 = 100_000;
-/// How a `Refusal` begins: a query WCOL refuses is listed, not failed.
-const REFUSAL: &str = "WCOL cannot run this job";
 /// How often the counted run samples the process's memory.
 const SAMPLE_EVERY: Duration = Duration::from_millis(1);
 
@@ -220,8 +219,14 @@ fn counted(
     let plan_ms = ms(planning.elapsed());
     let job = match planned {
         Ok(job) => job,
-        Err(why) if why.starts_with(REFUSAL) => return Err(report("refused", why)),
-        Err(why) => return Err(report("plan failed", why)),
+        // A query WCOL refuses is listed, not failed.
+        Err(why) => {
+            let status = match why.class() {
+                ErrorClass::Refused => "refused",
+                ErrorClass::BadInput | ErrorClass::Retryable | ErrorClass::Bug => "plan failed",
+            };
+            return Err(report(status, why.to_string()));
+        }
     };
     let ((ran, before, after), process) = sampled(|| {
         alloc_track::reset_peak();

@@ -126,8 +126,8 @@ describe("job publication", () => {
       JSON.stringify({ jobId: "other", parts: [{ attempt: 1, objectKey: "old", bytes: 1 }] }),
     );
     await assert.rejects(
-      () => publishParquet(ctx, record, "out/", "output", [part()], 1),
-      /published pointer already exists/,
+      () => publishParquet(ctx, record, { kind: "parquet", bucket: "output", prefix: "out/" }, [part()], 1),
+      /published pointer out\/_manifest.json already exists/,
     );
     assert.equal(stored.state, "running");
   });
@@ -137,22 +137,23 @@ describe("job publication", () => {
     let stored = record;
     const manifest = {
       jobId: "job",
+      attempt: 1,
       parts: [{ attempt: 1, objectKey: "out/part.parquet", bytes: 3, taskId: 1 }],
     };
     const ctx = fakeCtx(stored, (next) => {
       stored = next;
     }, async () => null, async () => JSON.stringify(manifest));
     assert.equal(publishedPointerMatches(JSON.stringify(manifest), "job", 1), true);
-    await publishParquet(ctx, record, "out/", "output", [part()], 1);
+    await publishParquet(ctx, record, { kind: "parquet", bucket: "output", prefix: "out/" }, [part()], 1);
     assert.equal(stored.state, "completed");
-    assert.equal(stored.manifestKey, "_jobs/job/manifest.json");
+    assert.equal(stored.manifestKey, "_jobs/job/a1/manifest.json");
   });
 
   it("publishes model artifacts create-once and records status metadata", async () => {
     const record: GraphJobRecord = { ...runningRecord(), kind: "model" };
     let stored = record;
     const created = fakeCtx(stored, (next) => { stored = next; }, async () => ({ etag: "model" }), async () => "");
-    await publishModel(created, record, 1, "segments", {
+    await publishModel(created, record, 1, { kind: "model", name: "segments" }, {
       centroids: [0.5, 1.5], features: ["income", "spending"], means: [10, 20], scales: [2, 4],
       options: { numClusters: 1, seed: 42 },
     }, { iterations: 3, converged: true, inertia: 0.25 });
@@ -162,7 +163,7 @@ describe("job publication", () => {
 
     const collisionRecord = { ...runningRecord(), kind: "model" as const };
     const collision = fakeCtx(collisionRecord, () => undefined, async () => null, async () => "");
-    await assert.rejects(() => publishModel(collision, record, 1, "segments", {
+    await assert.rejects(() => publishModel(collision, record, 1, { kind: "model", name: "segments" }, {
       centroids: [], features: [], means: [], scales: [], options: {},
     }, { iterations: 1, converged: false, inertia: 0 }), /model segments already exists/);
   });

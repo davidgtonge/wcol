@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::mem::size_of;
 use std::ops::Range;
 
-use wcol_parquet::column::ColumnError;
+use wcol_parquet::column::{ColumnError, Problem};
 use wcol_parquet::schedule::Op;
 use wcol_parquet::{reservation, Action, Batch, Error, Event, Scanner};
 
@@ -20,6 +20,7 @@ use crate::program::row_id::{row_position, RowPosition};
 use crate::program::types::ClaimUnit;
 use crate::program::types::{CLAIM_SOURCE, CLAIM_TICKETS, NO_UNIT};
 use crate::tasks::scan::program::scanner::{scan_config, Dictionaries};
+use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_data::{DictRef, DictionaryValues, IntValues, WcolBatch, WcolColumn};
 use wcol_predicate::Predicate;
 
@@ -245,7 +246,7 @@ pub type Lent<'s> = (WcolBatch<'s>, Option<&'s [u32]>);
 impl ParquetScan {
     /// Open a scan of `source` with the settings its planner sized: its claim units if it has
     /// any, else its row groups in order.
-    pub fn open(program: &ScanProgram, dictionaries: Dictionaries) -> Result<Self, String> {
+    pub fn open(program: &ScanProgram, dictionaries: Dictionaries) -> WcolResult<Self> {
         let (source, catalog) = (&program.source, &program.catalog);
         let batch_rows = program.batch_rows as usize;
         let footer = program.footer().map_err(|err| err.to_string())?;
@@ -310,7 +311,7 @@ impl ParquetScan {
     }
 
     /// Compile fused filters. `specs` use planned column indexes (footer order).
-    pub fn set_fusion(&mut self, fusion: wcol_parquet::Fusion) -> Result<(), String> {
+    pub fn set_fusion(&mut self, fusion: wcol_parquet::Fusion) -> WcolResult<()> {
         let roles = fusion.roles.clone();
         let fused = !fusion.specs.is_empty() || fusion.rows.is_some();
         self.scanner
@@ -369,10 +370,7 @@ impl ParquetScan {
 
     /// Make at most one scanner step: tell it a finished read or the answer to its ask, and
     /// say what it needs. `views` holds a lent batch's columns.
-    pub fn next<'s, 'v>(
-        &'s mut self,
-        views: &'v mut Vec<WcolColumn<'s>>,
-    ) -> Result<Next<'v>, String> {
+    pub fn next<'s, 'v>(&'s mut self, views: &'v mut Vec<WcolColumn<'s>>) -> WcolResult<Next<'v>> {
         let event = match self.finished.pop_front() {
             Some(Finished::Done(op)) => Event::Done(op),
             Some(Finished::Failed(op)) => Event::Failed(op),
@@ -387,7 +385,7 @@ impl ParquetScan {
                     self.asked = None;
                     Event::NoMoreRowGroups
                 }
-                Some(Answer::Claim) => return self.claim(),
+                Some(Answer::Claim) => return Ok(self.claim()?),
                 Some(Answer::Hold) | None => Event::Poll,
             },
         };
@@ -410,7 +408,7 @@ impl ParquetScan {
                     return Err("fused predicates produced no selection".into());
                 }
                 let selection = batch.selection();
-                lend(batch, &self.lending, views).map(|rows| Next::Rows(rows, selection))
+                Ok(lend(batch, &self.lending, views).map(|rows| Next::Rows(rows, selection))?)
             }
             Action::NeedRowGroups { room } => {
                 self.asked = Some(room);
@@ -434,7 +432,7 @@ impl ParquetScan {
                 } else if !self.reads.is_empty() || more == More::Claiming {
                     Ok(Next::Wait)
                 } else {
-                    Err("the scanner waits with no read or claim in flight".to_string())
+                    Err("the scanner waits with no read or claim in flight".into())
                 }
             }
             Action::Done => Ok(Next::Done),
@@ -785,11 +783,34 @@ fn lent_slot(roles: &[wcol_parquet::ColumnRole], k: usize) -> bool {
         .materialize()
 }
 
-/// A scan error naming the column, by its catalog name, and the row group in the file.
-fn describe(error: Error, names: &[String], row_groups: &[u32]) -> String {
+/// A column chunk's problem's class: one past what the scan's buffers hold is WCOL's limit on a
+/// valid file; any other, the file is invalid.
+fn problem_class(problem: Problem) -> ErrorClass {
+    match problem {
+        Problem::PageTooLarge(_)
+        | Problem::DictionaryTooLarge { .. }
+        | Problem::HeaderTooLarge
+        | Problem::ValueTooLong => ErrorClass::Refused,
+        Problem::Malformed(_)
+        | Problem::UndeclaredIds
+        | Problem::Rows
+        | Problem::Bytes
+        | Problem::DictionaryOrder => ErrorClass::BadInput,
+    }
+}
+
+/// A scan error naming the column, by its catalog name, and the row group in the file; classed
+/// at the crate boundary.
+fn describe(error: Error, names: &[String], row_groups: &[u32]) -> WcolError {
+    let class = match error {
+        Error::OutOfMemory | Error::Read(_) => ErrorClass::Retryable,
+        Error::Column(ColumnError { problem, .. }) => problem_class(problem),
+        Error::Unsupported { .. } => ErrorClass::Refused,
+        Error::Config(_) | Error::RowGroups => ErrorClass::Bug,
+    };
     let column = |k: usize| names.get(k).map_or("?", String::as_str);
     let row_group = |g: usize| row_groups.get(g).map_or(-1, |&group| i64::from(group));
-    match error {
+    let message = match error {
         Error::Column(ColumnError {
             column: k,
             row_group: g,
@@ -814,7 +835,8 @@ fn describe(error: Error, names: &[String], row_groups: &[u32]) -> String {
             why,
         } => format!("the scanner cannot scan column {}: {why:?}", column(k)),
         other => format!("scanner: {other:?}"),
-    }
+    };
+    WcolError::new(class, message)
 }
 
 #[cfg(test)]

@@ -10,6 +10,7 @@ use crate::plan::logical::Limit;
 use crate::plan::physical_plan::{Merge, Shape, Sink, WcolPhysicalPlan};
 use crate::plan::sql_parser::{OutputItem, OutputSource};
 use wcol_data::catalog::CatalogColumn;
+use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_data::{OwnedWcolBatch, RowBatchWcsEgress, RowBatchWcsIngress, WcolColumn};
 use wcol_exec::program::types::{AggKind, GroupValue};
 use wcol_exec::program::types::{SortKey, SortTarget};
@@ -132,7 +133,7 @@ pub fn export_steps(
     columns: &[ResultColumn],
     catalog: &[CatalogColumn],
     target_row_group_rows: u32,
-) -> Result<Vec<CoordinatorStep>, String> {
+) -> WcolResult<Vec<CoordinatorStep>> {
     let (group_by, aggregates) = (&merge.aggregate.group_by, &merge.aggregate.aggregates);
     let mut steps = finalize_steps(merge)?;
     let leaf = |column: u32| {
@@ -188,7 +189,10 @@ pub fn export_steps(
                     } else if physical_type::is_integer(source.physical) {
                         (INT64, 0, true)
                     } else {
-                        return Err(format!("cannot export {} of a text column", result.name));
+                        return Err(WcolError::new(
+                            ErrorClass::Refused,
+                            format!("cannot export {} of a text column", result.name),
+                        ));
                     }
                 }
             }

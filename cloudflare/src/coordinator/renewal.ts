@@ -5,8 +5,10 @@
  * `beatingYield` for work on this coordinator); no telemetry.
  */
 import { attemptKey } from "../../../src/runtime/coordinator/unit-claims.ts";
+import { WcolError } from "../../../src/runtime/error-class.ts";
 import { eventLoopYield } from "../node/program.ts";
-import { ALARM_MS, errorMessage, type GraphJobContext, jobKey, LEASE_MS, readJobRecord, RENEW_MS } from "./record.ts";
+import { updateAttempt } from "./ledger.ts";
+import { ALARM_MS, errorMessage, type GraphJobContext, LEASE_MS, RENEW_MS } from "./record.ts";
 
 /**
  * When each running attempt of this job last heard from one of its tasks, by `attemptKey`.
@@ -41,41 +43,55 @@ export function untilStall(lastBeat: number, now: number, stallMs: number): numb
   return Math.max(0, lastBeat + stallMs - now);
 }
 
-export type Renewal = { stop: () => void; stalled: Promise<string> };
+/**
+ * A watch over one graph run of an attempt: `stalled` resolves when none of its tasks has
+ * beaten for a stall window. A stall is a bug, never retried: an attempt whose infrastructure
+ * failed fails that RPC instead of going quiet. Only a running graph's tasks beat, so the
+ * attempt's other work (verifying what survived, planning a late read-back, its commit) is
+ * not watched: each run starts its own watch, and stops it when it ends.
+ */
+export type StallWatch = { stalled: Promise<WcolError>; stop: () => void };
 
-export function startRenewal(ctx: GraphJobContext, jobId: string, attempt: number): Renewal {
-  let stopped = false;
-  let resolveStall: (reason: string) => void = () => undefined;
-  const stalled = new Promise<string>((resolve) => {
+export function watchStall(ctx: GraphJobContext, jobId: string, attempt: number): StallWatch {
+  let resolveStall: (stall: WcolError) => void = () => undefined;
+  const stalled = new Promise<WcolError>((resolve) => {
     resolveStall = resolve;
   });
   const { stallMs } = ctx.settings;
   const key = attemptKey(jobId, attempt);
-  // The attempt's start is its first beat.
+  // The run's start is its first beat.
   ctx.liveness.set(key, Date.now());
   const watch = (): void => {
     const lastBeat = ctx.liveness.get(key);
-    if (stopped || lastBeat === undefined) return;
+    if (lastBeat === undefined) return;
     const left = untilStall(lastBeat, Date.now(), stallMs);
     if (left > 0) {
       watchdog = setTimeout(watch, left);
       return;
     }
-    resolveStall(`stalled: no task progress for ${stallMs}ms`);
+    resolveStall(new WcolError("bug", `stalled: no task progress for ${stallMs}ms`));
   };
   let watchdog = setTimeout(watch, stallMs);
+  return {
+    stalled,
+    stop() {
+      clearTimeout(watchdog);
+      ctx.liveness.delete(key);
+    },
+  };
+}
+
+export type Renewal = { stop: () => void };
+
+/** Keep renewing `attempt`'s lease, and the job's alarm, until stopped. */
+export function startRenewal(ctx: GraphJobContext, jobId: string, attempt: number): Renewal {
+  let stopped = false;
   const timer = setInterval(() => {
     if (stopped) return;
-    const renewed = ctx.transaction(async (txn) => {
+    const renewed = updateAttempt(ctx, jobId, attempt, async (record, txn) => {
+      // Stopped meanwhile: the attempt's failure may have released the lease for recovery.
       if (stopped) return;
-      const current = readJobRecord(await txn.get(jobKey(jobId)));
-      if (stopped) return;
-      if (!current || current.executionAttempt !== attempt) return;
-      if (current.state === "completed" || current.state === "failed") return;
-      current.leaseUntil = Date.now() + LEASE_MS;
-      current.updatedAt = Date.now();
-      await txn.put(jobKey(jobId), current);
-      if (stopped) return;
+      record.leaseUntil = Date.now() + LEASE_MS;
       await txn.setAlarm?.(Date.now() + ALARM_MS);
     });
     // A missed renewal is retried on the next tick; the lease outlasts several of them.
@@ -84,24 +100,10 @@ export function startRenewal(ctx: GraphJobContext, jobId: string, attempt: numbe
     });
   }, RENEW_MS);
   return {
-    stalled,
     stop() {
       stopped = true;
       clearInterval(timer);
-      clearTimeout(watchdog);
-      ctx.liveness.delete(key);
     },
   };
 }
 
-export async function recordStall(ctx: GraphJobContext, jobId: string, attempt: number, reason: string): Promise<void> {
-  await ctx.transaction(async (txn) => {
-    const current = readJobRecord(await txn.get(jobKey(jobId)));
-    if (!current || current.executionAttempt !== attempt) return;
-    if (current.state === "completed" || current.state === "failed") return;
-    if (current.error?.includes("stalled:")) return;
-    current.error = reason;
-    current.updatedAt = Date.now();
-    await txn.put(jobKey(jobId), current);
-  });
-}

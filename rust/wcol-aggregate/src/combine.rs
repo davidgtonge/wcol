@@ -9,8 +9,9 @@
 //! Batch → Group table → Partition order → States frame, or Batch → Partition order → Raw
 //! frame. A reducer reads a Raw frame's rows as the states of groups of a row each, so it
 //! applies either kind alike.
-//! [`CombineMode::Adaptive`] starts local and, after a flush whose groups are most of the rows
-//! that went in, switches to forwarding for the rest of the scan.
+//! [`CombineMode::Adaptive`] starts local and, once its flushes' States frames take as many
+//! bytes as the rows that went in would in Raw frames, switches to forwarding for the rest of
+//! the scan.
 //!
 //! Local combining is two reductions. The scan gives a run of rows with equal keys one key
 //! (`wcol-exec`'s keying), which folds the run into one group without a lookup. The table then
@@ -54,8 +55,9 @@ pub enum Route {
 /// through as they are, in Raw frames.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum CombineMode {
-    /// Start local. After a flush, if the table emitted nearly as many groups as rows that
-    /// went in, switch to forwarding for the rest of the scan. Held states stay local.
+    /// Start local. After a flush, if the table's States frames took as many bytes as the rows
+    /// that went in would in Raw frames, switch to forwarding for the rest of the scan. Held
+    /// states stay local.
     Adaptive,
     /// Always hash-aggregate in the scanner.
     #[default]
@@ -143,15 +145,15 @@ fn starts_forward(c: &CombinerConfig) -> bool {
     c.mode == CombineMode::PartitionForward && can_forward(c)
 }
 
-/// Switch when flushed groups are at least four fifths of the rows that produced them,
-/// after this many input rows. A single table-full of unique keys is not enough: Q33's
-/// first flush looks unique even though the scan as a whole compresses.
+/// Switch when flushed groups' States frames took at least the bytes the rows that produced
+/// them would take in Raw frames, after this many input rows: a group's states are often
+/// wider than a row's inputs, so local combining that halves the rows can still send more.
+/// A single table-full of unique keys is not enough: Q33's first flush looks unique even
+/// though the scan as a whole compresses.
 #[cfg(test)]
 const ADAPT_WINDOW: u64 = 32;
 #[cfg(not(test))]
 const ADAPT_WINDOW: u64 = 1 << 18;
-const ADAPT_GROUPS: u64 = 4;
-const ADAPT_ROWS: u64 = 5;
 
 /// A filling whose keys found groups for under one byte in this many has the next fillings
 /// append ([`crate::bypass`]): a twentieth. A key the table finds saves a pair the reducer would
@@ -184,14 +186,16 @@ pub struct Combiner {
     /// The rows applied at the last flush, so Adaptive sees this filling's rows.
     adapt_seen: u64,
     adapt_in: u64,
-    adapt_out: u64,
+    /// The bytes Raw frames of the rows flushed would take, less those their States frames took.
+    adapt_saved: i64,
 }
 
 /// What `order` holds, while its frames are taken.
 #[derive(Clone, Copy)]
 enum Source {
-    /// A flush's group ids; `rows` went into them, for Adaptive.
-    Table { rows: u64 },
+    /// A flush's group ids; `rows` went into them, and `sent` bytes of frames went before them,
+    /// for Adaptive.
+    Table { rows: u64, sent: u64 },
     /// A lent batch's rows, which the caller lends again for each frame.
     Forwarded,
 }
@@ -421,7 +425,7 @@ impl Combiner {
             intake: Intake::FIRST,
             adapt_seen: 0,
             adapt_in: 0,
-            adapt_out: 0,
+            adapt_saved: 0,
             config,
         })
     }
@@ -588,6 +592,10 @@ impl Combiner {
         if inputs.len() != aggs.len() {
             return Err(CombineError::Internal("an input for each aggregate"));
         }
+        if self.config.mode == CombineMode::Adaptive && can_forward(&self.config) {
+            // The Raw frames' layout these rows would take forwarded, which Adaptive weighs.
+            self.shape.fill(aggs, inputs).map_err(CombineError::Agg)?;
+        }
         let (states, arena) = self
             .table
             .as_mut()
@@ -675,7 +683,10 @@ impl Combiner {
             &mut self.starts,
         );
         self.drain = Drain::Frames {
-            source: Source::Table { rows },
+            source: Source::Table {
+                rows,
+                sent: self.stats.sent.bytes,
+            },
             next: 0,
             end: n,
             partition: run_at(&self.starts, 0),
@@ -683,21 +694,25 @@ impl Combiner {
         };
     }
 
-    /// One-way: local combining that did not shrink over [`ADAPT_WINDOW`] rows becomes
-    /// forwarding.
-    fn maybe_adapt(&mut self, rows: u64, groups: usize) {
+    /// One-way: local combining that saved no bytes over [`ADAPT_WINDOW`] rows becomes
+    /// forwarding. A flush's `groups` took `states` bytes of frames; a Raw row takes a group's
+    /// key, hash and offset, the flushed groups' on average, and its inputs in place of states.
+    fn maybe_adapt(&mut self, rows: u64, groups: usize, states: u64) {
         if self.config.mode != CombineMode::Adaptive
             || self.forwarding()
             || !can_forward(&self.config)
         {
             return;
         }
+        let keyed =
+            (states / groups as u64).saturating_sub(8 * self.config.schema.row_words() as u64);
+        let raw = rows.saturating_mul(keyed + self.shape.row_bytes() as u64);
         self.adapt_in += rows;
-        self.adapt_out += groups as u64;
+        self.adapt_saved = self.adapt_saved.saturating_add(raw as i64 - states as i64);
         if self.adapt_in < ADAPT_WINDOW {
             return;
         }
-        if self.adapt_out.saturating_mul(ADAPT_ROWS) >= self.adapt_in.saturating_mul(ADAPT_GROUPS) {
+        if self.adapt_saved <= 0 {
             if let Some(table) = self.table.take() {
                 self.stats.table = self.table_memory(&table);
             }
@@ -800,12 +815,12 @@ impl Combiner {
         }
         // The table stays whole until its groups are written.
         self.drain = Drain::None;
-        if let Source::Table { rows } = source {
+        if let Source::Table { rows, sent } = source {
             let table = self.table.as_mut().expect("a table drain has its table");
             clear(table);
             self.intake = bypass::next(self.intake, COMBINING);
             table.set_find(self.intake.find());
-            self.maybe_adapt(rows, end);
+            self.maybe_adapt(rows, end, self.stats.sent.bytes - sent);
         }
         Ok(Some((partition, len)))
     }

@@ -1187,6 +1187,113 @@ fn forwarded_nulls_match_local_update() {
     );
 }
 
+/// COUNT(*) and SUM of a 32-bit column over `parts` key parts, those in `strings` strings.
+fn counted(parts: usize, strings: u32) -> Schema {
+    Schema::new(
+        parts,
+        0,
+        strings,
+        vec![spec(0, Agg::Count), spec(2, Agg::SumInt)],
+    )
+    .unwrap()
+}
+
+/// Adaptive over a row of each of `keys`, 50 a batch and a table of 64 groups, until it
+/// switches: whether it did, the groups it sent, and the rows that went into them.
+fn adapt(s: &Schema, keys: &[Vec<Part>]) -> (bool, u64, u64) {
+    let mut input = Groups::of(s);
+    let mut key = vec![0; s.max_key_bytes()];
+    for parts in keys {
+        let len = put_key(s, parts, &mut key).unwrap();
+        input.push(&key[..len], &vec![0; s.row_words()]);
+    }
+    let stored = input.stored(s.packing());
+    let mut c = Combiner::new(CombinerConfig {
+        schema: s.clone(),
+        key_bytes: 64 * s.max_key_bytes(),
+        sketch_bytes: s.max_sketch_bytes(),
+        groups: 64,
+        partitions: 4,
+        route: Route::Key,
+        frame_bytes: MAX_FRAME,
+        mode: CombineMode::Adaptive,
+    })
+    .unwrap();
+    let (ones, present, mut ids) = (vec![1i32; 50], vec![1u8; 50], vec![0; 50]);
+    let (mut sent, mut at) = (Vec::new(), 0);
+    while at < keys.len() && !c.forwarding() {
+        let end = (at + 50).min(keys.len());
+        let batch = stored.batch(at..end);
+        let n = c
+            .group_ids(batch.key_offsets, batch.keys, batch.hashes, &mut ids)
+            .unwrap();
+        let sum = Input::Int {
+            values: IntRows::I32(&ones[..n]),
+            present: &present[..n],
+        };
+        c.update(&ids[..n], &[(Input::Rows, 0), (sum, 0)]).unwrap();
+        at += n;
+        if at < end {
+            c.flush();
+            take_frames(&mut c, None, &mut sent);
+        }
+    }
+    // A switch follows a flush; a combiner still local sends its last groups too.
+    if !c.forwarding() {
+        drain(&mut c, &mut sent);
+    }
+    let groups = sent
+        .iter()
+        .map(|(_, f)| open(f, s).unwrap().rows as u64)
+        .sum();
+    (c.forwarding(), groups, c.stats().rows)
+}
+
+/// Mixed hot and unique keys, a hot key in every `hot`: half or a third of the rows.
+fn mixed(n: usize, hot: usize, key: impl Fn(i64) -> Vec<Part<'static>>) -> Vec<Vec<Part<'static>>> {
+    let mut rng = Rng::new(5);
+    (0..n)
+        .map(|i| match i % hot {
+            0 => key(rng.below(8) as i64),
+            _ => key(1000 + i as i64),
+        })
+        .collect()
+}
+
+/// Groups of a COUNT and a SUM take more bytes than the rows they fold when half the keys or
+/// more are new: Adaptive forwards then, though the groups are under four fifths of the rows.
+#[test]
+fn mixed_number_keys_forward_once_states_outweigh_rows() {
+    for (s, keys) in [
+        (counted(1, 0), mixed(2000, 2, |k| vec![Part::Int(k)])),
+        (
+            counted(2, 0),
+            mixed(2000, 3, |k| vec![Part::Int(k % 7), Part::Int(k)]),
+        ),
+    ] {
+        let (forwarding, groups, rows) = adapt(&s, &keys);
+        assert!(forwarding, "{groups} groups of {rows} rows");
+        assert!(5 * groups < 4 * rows, "{groups} groups of {rows} rows");
+    }
+}
+
+/// Keys in runs fold to few groups, and a long text key costs a Raw row as much as a group:
+/// Adaptive stays local for both.
+#[test]
+fn runs_and_text_keys_stay_local() {
+    const LONG: &[u8] = b"a text key as long as a typical URL's path and its query string";
+    let runs: Vec<Vec<Part>> = (0..2000).map(|i| vec![Part::Int(i / 8)]).collect();
+    let (forwarding, groups, rows) = adapt(&counted(1, 0), &runs);
+    assert!(
+        !forwarding && 8 * groups == rows,
+        "{groups} groups of {rows} rows"
+    );
+    let text = mixed(2000, 2, |k| vec![Part::Int(k), Part::Bytes(LONG)]);
+    let (forwarding, groups, rows) = adapt(&counted(2, 0b10), &text);
+    assert!(!forwarding, "{groups} groups of {rows} rows");
+    assert!(2 * groups > rows, "{groups} groups of {rows} rows");
+}
+
 /// Equal keys in long runs: Adaptive sees updates in the first window and stays local;
 /// forced forward still merges to the same groups.
 #[test]

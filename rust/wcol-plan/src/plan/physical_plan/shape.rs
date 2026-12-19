@@ -2,7 +2,7 @@
 //! the shape that runs after its scans.
 
 use super::*;
-use wcol_exec::program::types::{check_aggregates, GroupValue};
+use wcol_exec::program::types::{check_aggregates, check_values};
 
 /// What runs after a plan's scans, decided once by [`lower_to_physical`]. Each graph is built by
 /// matching on it, so no plan has a shape that no graph runs.
@@ -120,12 +120,8 @@ pub(super) fn check(plan: &WcolLogicalPlan) -> Result<(), PlanError> {
                 return Err(PlanError::Unsupported("empty aggregate"));
             }
             check_aggregates(&agg.aggregates).map_err(PlanError::Aggregates)?;
-            let reads = |index: u32| (index as usize) < agg.aggregates.len();
-            if !agg.computed.iter().all(|c| match *c {
-                GroupValue::AddMultiple(m) => reads(m.base) && reads(m.times),
-                GroupValue::KeyPlus { key, .. } => (key as usize) < agg.group_by.len(),
-                GroupValue::Constant(_) => true,
-            }) {
+            let (keys, aggregates) = (agg.group_by.len(), agg.aggregates.len());
+            if !check_values(&agg.computed, keys, aggregates) {
                 return Err(PlanError::Unsupported(
                     "a computed value reads no aggregate or key",
                 ));

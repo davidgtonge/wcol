@@ -163,6 +163,15 @@ pub fn export_steps(
                     GroupValue::AddMultiple(sum) => Some(sum.base as usize),
                     // A key the group key left out: an integer, as the scan computed it.
                     GroupValue::KeyPlus { .. } | GroupValue::Constant(_) => None,
+                    GroupValue::Apply(_) => {
+                        return Err(WcolError::new(
+                            ErrorClass::Refused,
+                            format!(
+                                "cannot export {}, an expression over aggregates",
+                                result.name
+                            ),
+                        ))
+                    }
                 },
             };
             let Some(base) = base else {

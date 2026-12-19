@@ -21,13 +21,17 @@ pub use values::ValuesError;
 use crate::program::codec::{
     decode_count_bound, decode_schema_inputs, encode_count_bound, encode_schema_inputs,
 };
+use crate::program::stream_program::PlanCursor;
 use crate::program::stream_program::{plan_header, plan_operator, OP_FINALISE};
-use crate::program::types::{AddMultiple, AggExpr, GroupValue};
+use crate::program::types::{
+    check_values, AddMultiple, AggExpr, Apply, GroupValue, Operand, ValueOp,
+};
 use crate::tasks::reduce::program::{decode_target, encode_target, SpillTarget};
 use coordinator::{decode_coordinator_steps, encode_coordinator_steps, CoordinatorStep};
 use wcol_aggregate::CountBound;
 use wcol_data::catalog::CatalogColumn;
 use wcol_data::error::{WcolError, WcolResult};
+use wcol_predicate::CmpOp;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct FinaliseProgram {
@@ -69,6 +73,90 @@ pub enum FinaliseInput {
 const ADD_MULTIPLE: u8 = 0;
 const KEY_PLUS: u8 = 1;
 const CONSTANT: u8 = 2;
+const APPLY: u8 = 3;
+
+/// The operations of an [`Apply`], tagged by place.
+const OPS: [ValueOp; 13] = [
+    ValueOp::Add,
+    ValueOp::Sub,
+    ValueOp::Mul,
+    ValueOp::Div,
+    ValueOp::Round,
+    ValueOp::And,
+    ValueOp::Or,
+    ValueOp::Compare(CmpOp::Eq),
+    ValueOp::Compare(CmpOp::NotEq),
+    ValueOp::Compare(CmpOp::Lt),
+    ValueOp::Compare(CmpOp::LtEq),
+    ValueOp::Compare(CmpOp::Gt),
+    ValueOp::Compare(CmpOp::GtEq),
+];
+
+fn encode_value(value: GroupValue, out: &mut Vec<u8>) {
+    let (tag, a, b, c) = match value {
+        GroupValue::AddMultiple(AddMultiple {
+            base,
+            times,
+            factor,
+        }) => (ADD_MULTIPLE, base, times, factor),
+        GroupValue::KeyPlus { key, delta } => (KEY_PLUS, key, 0, delta),
+        GroupValue::Constant(value) => (CONSTANT, 0, 0, value),
+        GroupValue::Apply(Apply { op, left, right }) => {
+            let op = OPS.iter().position(|o| *o == op).unwrap_or(OPS.len());
+            out.extend([APPLY, op as u8]);
+            for operand in [left, right] {
+                let (kind, value) = match operand {
+                    Operand::Key(at) => (0, u64::from(at)),
+                    Operand::Aggregate(at) => (1, u64::from(at)),
+                    Operand::Computed(at) => (2, u64::from(at)),
+                    Operand::Int(value) => (3, value as u64),
+                    Operand::Float(bits) => (4, bits),
+                };
+                out.push(kind);
+                out.extend_from_slice(&value.to_le_bytes());
+            }
+            return;
+        }
+    };
+    out.push(tag);
+    out.extend_from_slice(&a.to_le_bytes());
+    out.extend_from_slice(&b.to_le_bytes());
+    out.extend_from_slice(&c.to_le_bytes());
+}
+
+fn decode_value(cur: &mut PlanCursor<'_>) -> WcolResult<GroupValue> {
+    let tag = cur.u8()?;
+    if tag == APPLY {
+        let op = *OPS
+            .get(usize::from(cur.u8()?))
+            .ok_or_else(|| WcolError::from("computed value operation"))?;
+        let mut operand = || {
+            let (kind, value) = (cur.u8()?, cur.u64()?);
+            let at = || u32::try_from(value).map_err(|_| WcolError::from("computed value operand"));
+            Ok::<_, WcolError>(match kind {
+                0 => Operand::Key(at()?),
+                1 => Operand::Aggregate(at()?),
+                2 => Operand::Computed(at()?),
+                3 => Operand::Int(value as i64),
+                4 => Operand::Float(value),
+                kind => return Err(WcolError::from(format!("computed value operand {kind}"))),
+            })
+        };
+        let (left, right) = (operand()?, operand()?);
+        return Ok(GroupValue::Apply(Apply { op, left, right }));
+    }
+    let (a, b, c) = (cur.u32()?, cur.u32()?, cur.i64()?);
+    match tag {
+        ADD_MULTIPLE => Ok(GroupValue::AddMultiple(AddMultiple {
+            base: a,
+            times: b,
+            factor: c,
+        })),
+        KEY_PLUS => Ok(GroupValue::KeyPlus { key: a, delta: c }),
+        CONSTANT => Ok(GroupValue::Constant(c)),
+        tag => Err(WcolError::from(format!("computed value {tag}"))),
+    }
+}
 
 const MERGE: u8 = 0;
 const STREAM: u8 = 1;
@@ -86,19 +174,7 @@ pub fn encode_finalise_program(program: &FinaliseProgram) -> Vec<u8> {
     );
     out.extend_from_slice(&(program.computed.len() as u32).to_le_bytes());
     for computed in &program.computed {
-        let (tag, a, b, c) = match *computed {
-            GroupValue::AddMultiple(AddMultiple {
-                base,
-                times,
-                factor,
-            }) => (ADD_MULTIPLE, base, times, factor),
-            GroupValue::KeyPlus { key, delta } => (KEY_PLUS, key, 0, delta),
-            GroupValue::Constant(value) => (CONSTANT, 0, 0, value),
-        };
-        out.push(tag);
-        out.extend_from_slice(&a.to_le_bytes());
-        out.extend_from_slice(&b.to_le_bytes());
-        out.extend_from_slice(&c.to_le_bytes());
+        encode_value(*computed, &mut out);
     }
     let steps = encode_coordinator_steps(&program.steps);
     out.extend_from_slice(&(steps.len() as u32).to_le_bytes());
@@ -129,26 +205,9 @@ pub fn decode_finalise_program(program: &[u8]) -> WcolResult<FinaliseProgram> {
     }
     let (catalog, group_by, aggregates) = decode_schema_inputs(&mut cur)?;
     let computed = (0..cur.u32()?)
-        .map(|_| {
-            let (tag, a, b, c) = (cur.u8()?, cur.u32()?, cur.u32()?, cur.i64()?);
-            match tag {
-                ADD_MULTIPLE => Ok(GroupValue::AddMultiple(AddMultiple {
-                    base: a,
-                    times: b,
-                    factor: c,
-                })),
-                KEY_PLUS => Ok(GroupValue::KeyPlus { key: a, delta: c }),
-                CONSTANT => Ok(GroupValue::Constant(c)),
-                tag => Err(WcolError::from(format!("computed value {tag}"))),
-            }
-        })
+        .map(|_| decode_value(&mut cur))
         .collect::<WcolResult<Vec<_>>>()?;
-    let reads = |index: u32| (index as usize) < aggregates.len();
-    if !computed.iter().all(|c| match *c {
-        GroupValue::AddMultiple(m) => reads(m.base) && reads(m.times),
-        GroupValue::KeyPlus { key, .. } => (key as usize) < group_by.len(),
-        GroupValue::Constant(_) => true,
-    }) {
+    if !check_values(&computed, group_by.len(), aggregates.len()) {
         return Err(WcolError::from(
             "a computed value reads no aggregate or key",
         ));

@@ -95,7 +95,7 @@ pub fn derive_keys(
                     key.target = SortTarget::Column(agg.group_by[at as usize])
                 }
                 Some(GroupValue::Constant(_)) => continue,
-                Some(GroupValue::AddMultiple(_)) | None => {}
+                Some(GroupValue::AddMultiple(_) | GroupValue::Apply(_)) | None => {}
             }
         }
         if plan.sort.iter().all(|earlier| earlier.target != key.target) {

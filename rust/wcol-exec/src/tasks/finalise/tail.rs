@@ -127,6 +127,11 @@ impl Tail {
                     skip: *skip,
                     fetch: *fetch,
                 }),
+                CoordinatorStep::Keep(_) => {
+                    return Err(FinaliseError::tail(
+                        "only a merge's final values keep groups",
+                    ));
+                }
                 CoordinatorStep::Parquet {
                     target_row_group_rows,
                     columns,

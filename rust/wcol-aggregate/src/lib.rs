@@ -163,6 +163,9 @@ pub enum Cut {
     /// The first `skip + fetch` groups by the count of an aggregate, an index into the schema's
     /// aggregates, which must be a COUNT or COUNT(DISTINCT) of a grouped query: the rank.
     Rank(usize),
+    /// The first `skip + fetch` groups in the tie order alone, as an ORDER BY of group keys has
+    /// them: a rank whose every count is equal. Only a grouped query's groups, not pairs.
+    Least,
 }
 
 /// A HAVING over one COUNT of a grouped query, which has no COUNT(DISTINCT): the groups whose
@@ -696,7 +699,9 @@ struct Dims {
 /// spilled, their records are held in an arena of `arena` bytes.
 #[derive(Clone, Copy)]
 struct Rank {
-    word: usize,
+    /// The row word of the count that ranks groups, highest first; none for a cut to the
+    /// least, whose groups all tie.
+    word: Option<usize>,
     keep: usize,
     arena: usize,
 }
@@ -1630,7 +1635,7 @@ fn dims(config: &Config) -> Result<Dims, ConfigError> {
     let limit = &config.limit;
     let cuts = match limit.cut {
         Cut::None => true,
-        Cut::Any => out.grouped() && !s.pairs(),
+        Cut::Any | Cut::Least => out.grouped() && !s.pairs(),
         Cut::Rank(rank) => out.grouped() && out.aggs().get(rank) == Some(&agg::Agg::Count),
     };
     if !cuts {
@@ -1683,8 +1688,11 @@ fn dims(config: &Config) -> Result<Dims, ConfigError> {
         ),
     };
     let rank = match (limit.cut, keep) {
-        (Cut::Rank(agg), Some(keep)) => {
-            let word = agg::row_words(&s.aggs()[..agg]);
+        (Cut::Rank(_) | Cut::Least, Some(keep)) => {
+            let word = match limit.cut {
+                Cut::Rank(agg) => Some(agg::row_words(&s.aggs()[..agg])),
+                _ => None,
+            };
             let arena = rank::arena_bytes(out, row_words, s.max_sketch_bytes(), keep)
                 .ok_or(ConfigError::TooLarge)?;
             (keep > 0).then_some(Rank { word, keep, arena })

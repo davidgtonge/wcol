@@ -108,7 +108,8 @@ fn compile_one(filter: &Predicate, columns: &[ColumnMeta]) -> Option<Filter> {
             })
         }
         // A kernel tests one column: an OR's caller filters by each branch and joins their rows.
-        Predicate::Or(_) => None,
+        // A regular expression is the executor's, with its regex engine.
+        Predicate::Or(_) | Predicate::Regex { .. } => None,
     }
 }
 

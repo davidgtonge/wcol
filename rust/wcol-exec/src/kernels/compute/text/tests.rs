@@ -89,7 +89,7 @@ fn ignoring_case_folds_unicode_simple_case() {
 #[test]
 fn a_long_value_matches_as_a_short_one_does() {
     let mut replace = Replace::new(HOST, r"\1").unwrap();
-    let longest = replace.backtracker.max_haystack_len();
+    let longest = replace.regex.backtracker.max_haystack_len();
     for len in [longest - 1, longest, longest + 1, 8 * longest] {
         let value = format!("https://www.example.com/{}", "a".repeat(len - 24));
         assert_eq!(value.len(), len);
@@ -97,6 +97,29 @@ fn a_long_value_matches_as_a_short_one_does() {
         replace.replace_into(&value, &mut out);
         assert_eq!(out, b"example.com", "{len}");
     }
+}
+
+/// A regex finds a match anywhere in a value, as `regexp_matches` does, short or past what the
+/// backtracker's visited set holds. A class this build leaves out is refused though it parses;
+/// what does not parse is no regular expression.
+#[test]
+fn a_regex_finds_a_match_in_short_and_long_values() {
+    let mut regex = Regex::new(r"google\.(com|ru)").unwrap();
+    let longest = regex.backtracker.max_haystack_len();
+    for len in [0, longest, longest + 1, 4 * longest] {
+        let pad = "a".repeat(len);
+        assert!(
+            regex.is_match(format!("{pad}google.ru").as_bytes()),
+            "{len}"
+        );
+        assert!(
+            !regex.is_match(format!("{pad}google.de").as_bytes()),
+            "{len}"
+        );
+    }
+    assert!(Regex::new("[а-я]+").unwrap().is_match("фильм".as_bytes()));
+    assert!(Regex::new(r"\d").is_err() && parses(r"\d") && parses(r"\pL"));
+    assert!(!parses("google(") && !parses("a{2,1}") && !parses("*"));
 }
 
 /// What [`REGEX_BYTES`] counts on: at most `PATTERN_BYTES / 16` states, a visited set within
@@ -107,15 +130,15 @@ fn a_pattern_holds_within_its_bound() {
     assert!(Replace::new(".{100}", "").is_err());
     for pattern in [HOST, "((a)|(b)|(c)|(d)|(e)|(f)|(g)|(h))*z", "(?:a?){40}z"] {
         let mut replace = Replace::new(pattern, "").unwrap();
-        let states = replace.backtracker.get_nfa().states().len();
+        let states = replace.regex.backtracker.get_nfa().states().len();
         assert!(states <= PATTERN_BYTES / 16, "{pattern}");
-        let longest = replace.backtracker.max_haystack_len();
+        let longest = replace.regex.backtracker.max_haystack_len();
         assert_eq!(longest, 8 * VISITED_BYTES / states - 1, "{pattern}");
         for len in [longest, 4 * longest] {
             assert_eq!(replace.find(&"a".repeat(len)), None);
             // With no match the stack is empty: the visited set alone.
-            assert!(replace.backtracker_cache.memory_usage() <= VISITED_BYTES);
-            assert!(replace.pikevm_cache.memory_usage() <= 512 * states);
+            assert!(replace.regex.backtracker_cache.memory_usage() <= VISITED_BYTES);
+            assert!(replace.regex.pikevm_cache.memory_usage() <= 512 * states);
         }
     }
 }

@@ -329,3 +329,97 @@ fn a_branch_left_untested_keeps_no_row() {
     let numbers = [Some(1), Some(2), Some(300)];
     assert_eq!(kept(&mut filter, &numbers, &texts, Some(&[0b011])), [0, 1]);
 }
+
+fn regex(pattern: &str, negated: bool) -> Predicate {
+    Predicate::Regex {
+        column: 1,
+        pattern: pattern.into(),
+        negated,
+    }
+}
+
+/// A regular expression keeps the rows whose text has a match, or negated those with none; a
+/// NULL is in neither. It runs after the other predicates, on the rows they keep, and in an
+/// OR's branch.
+#[test]
+fn a_regex_keeps_the_rows_it_matches_and_no_null() {
+    let catalog = [number_col("n"), text_col("t")];
+    let numbers = [Some(1), Some(2), Some(3), Some(4), Some(5)];
+    let texts = [
+        Some("google.ru"),
+        Some("Google.com"),
+        None,
+        Some(""),
+        Some("ya.ru"),
+    ];
+    let filter = |predicates: &[Predicate]| {
+        BatchFilter::from_predicates(predicates, &catalog, 8)
+            .unwrap()
+            .unwrap()
+    };
+    let found = regex(r"(?i)google\.(com|ru)", false);
+    assert_eq!(
+        kept(
+            &mut filter(std::slice::from_ref(&found)),
+            &numbers,
+            &texts,
+            None
+        ),
+        [0, 1]
+    );
+    let missing = regex(r"(?i)google\.(com|ru)", true);
+    assert_eq!(
+        kept(&mut filter(&[missing]), &numbers, &texts, None),
+        [3, 4]
+    );
+    let both = [number(CmpOp::Gt, 1), found.clone()];
+    assert_eq!(kept(&mut filter(&both), &numbers, &texts, None), [1]);
+    let either = Predicate::Or(vec![vec![found], vec![number(CmpOp::Eq, 4)]]);
+    assert_eq!(
+        kept(&mut filter(&[either]), &numbers, &texts, None),
+        [0, 1, 3]
+    );
+    assert!(BatchFilter::from_predicates(&[regex("(", false)], &catalog, 8).is_err());
+    let on_number = Predicate::Regex {
+        column: 0,
+        pattern: "1".into(),
+        negated: false,
+    };
+    assert!(BatchFilter::from_predicates(&[on_number], &catalog, 8).is_err());
+}
+
+/// A dictionary's entries are each tested once for the rows that have them, NULL rows kept
+/// by none, and a new dictionary tested afresh.
+#[test]
+fn a_regex_tests_a_dictionarys_entries() {
+    use wcol_data::DictionaryValues;
+    let catalog = [text_col("t")];
+    let predicate = Predicate::Regex {
+        column: 0,
+        pattern: "^(?:a.*)$".into(),
+        negated: true,
+    };
+    let mut filter = BatchFilter::from_predicates(&[predicate], &catalog, 8)
+        .unwrap()
+        .unwrap();
+    for (scope, entries, want) in [
+        (0, ["apple", "banana"], vec![1, 3]),
+        (1, ["cherry", "avocado"], vec![0, 2]),
+    ] {
+        let mut batch = OwnedWcolBatch::empty();
+        batch.push_dict_id_column(
+            0,
+            vec![0, 1, 0, 1, 1],
+            vec![1, 1, 1, 1, 0],
+            DictionaryValues {
+                scope,
+                column: 0,
+                entries: wcol_data::DictEntries::byte_arrays(&entries),
+            },
+        );
+        batch.set_row_count(5).unwrap();
+        let mut columns = Vec::new();
+        let hits = selected_rows(filter.select(&batch.view_with(&mut columns), None).unwrap());
+        assert_eq!(hits, want, "dictionary {scope}");
+    }
+}

@@ -48,6 +48,16 @@
 {"id":"F47","rows":[[499998]]}
 {"id":"F48","rows":[[519]]}
 {"id":"F49","rows":[[499988]]}
+{"id":"F44b","ordered":true,"rows":[["iPad",10409],["iPhone",743]]}
+{"id":"F44c","rows":[[131]]}
+{"id":"F44d","rows":[[50]]}
+{"id":"F44e","rows":[[19444]]}
+{"id":"F44f","rows":[[153455]]}
+{"id":"F44g","error":"Invalid Input Error: missing ): google("}
+{"id":"F45b","error":"Invalid Input Error: Option 'g' (global replace) is only valid for regexp_replace"}
+{"id":"F45c","ordered":true,"rows":[[4],[7],[8]]}
+{"id":"F48b","ordered":true,"rows":[[4],[5],[7]]}
+{"id":"F49b","ordered":true,"rows":[["",1],["Banana",1],["cherry pie",1],["naïve café",1],["word",3],["Äpfel",1]]}
 {"id":"F50","rows":[[1703]]}
 {"id":"F51","rows":[[10409]]}
 {"id":"F52","rows":[[50]]}

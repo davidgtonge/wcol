@@ -21,8 +21,8 @@ use crate::program::compute::{ColumnExpr, Computed};
 use crate::program::row_id::{row_id, RowPosition};
 
 mod text;
-use text::{seen_bytes, Text, TextView, REGEX_BYTES};
-pub use text::{Growth, Replace};
+pub use text::{parses, Growth, Regex, Replace, REGEX_BYTES};
+use text::{seen_bytes, Text, TextView};
 
 /// An `Arc<Vec<u8>>`'s block: its counts and the vector.
 const ARC_BYTES: usize = 2 * size_of::<usize>() + size_of::<Vec<u8>>();

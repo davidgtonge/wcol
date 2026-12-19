@@ -13,8 +13,10 @@ import {
   jobKey,
   MAX_ATTEMPTS,
   outputsKey,
+  RENEW_MS,
   taskKey,
 } from "../cloudflare/src/coordinator/record.ts";
+import { startRenewal } from "../cloudflare/src/coordinator/renewal.ts";
 import { finishPrepared } from "../cloudflare/src/coordinator/finish.ts";
 import type { Prepared } from "../cloudflare/src/coordinator/plan.ts";
 import { jobSettings } from "../cloudflare/src/coordinator/settings.ts";
@@ -149,6 +151,21 @@ describe("an attempt's writes to its job", () => {
     assert.deepEqual(await recordFailure(ctx, "job", 1, new Error("late")), { kind: "superseded" });
     assert.equal(job().failedAttempts, 0);
     assert.equal(job().error, undefined);
+  });
+
+  it("renew the lease of the attempt that holds the job, and of no other", async (t) => {
+    t.mock.timers.enable({ apis: ["setInterval", "setTimeout"] });
+    const { ctx, job } = coordinator(record({ executionAttempt: 2, leaseUntil: 5 }));
+    const superseded = startRenewal(ctx, "job", 1);
+    t.mock.timers.tick(RENEW_MS);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    superseded.stop();
+    assert.equal(job().leaseUntil, 5);
+    const holding = startRenewal(ctx, "job", 2);
+    t.mock.timers.tick(RENEW_MS);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    holding.stop();
+    assert.ok((job().leaseUntil ?? 0) > Date.now());
   });
 
   it("count each failure once, and fail the job when the attempts run out", async () => {

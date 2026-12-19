@@ -1735,7 +1735,8 @@ mod tests {
                 let ordered = sorted.windows(2).all(|p| kept(&p[0]) <= kept(&p[1]));
                 assert!(ordered, "{n} words of {values} values, kept {keep:x}");
                 let (mut all, mut back) = (words, sorted);
-                (all.sort_unstable(), back.sort_unstable());
+                all.sort_unstable();
+                back.sort_unstable();
                 assert_eq!(all, back, "{n} words of {values} values: every word once");
             }
         }

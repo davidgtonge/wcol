@@ -463,8 +463,9 @@ fn row_span(view: WcolBatch<'_>, start: usize, max_payload: usize) -> WcolResult
         // Decided from the row itself, not the error text: one row that cannot fit any
         // frame fails the same way on every retry.
         Err(err) if start < view.row_count && single_row_body_len(view, start)? > budget => {
+            // A row no frame holds is WCOL's limit on valid data.
             Err(WcolError::new(
-                ErrorClass::BadInput,
+                ErrorClass::Refused,
                 format!(
                     "wcs: single_row_too_large (dict_scope={} rows=1 max={max_payload}): {err}",
                     view.dict_scope

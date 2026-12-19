@@ -275,11 +275,11 @@ impl ResidentExec {
     }
 }
 
-/// Rows past the job's memory limit fail the same way on every attempt.
+/// Rows past the job's memory limit fail the same way on every attempt: WCOL refuses them.
 fn check_memory_limit(bytes: usize, limit: usize) -> WcolResult<()> {
     if bytes > limit {
         return Err(WcolError::new(
-            ErrorClass::BadInput,
+            ErrorClass::Refused,
             format!(
                 "resident feature memory limit exceeded: required {bytes} bytes, limit {limit} bytes"
             ),
@@ -328,7 +328,7 @@ mod tests {
         assert_eq!(plan_feature_capacity(0, 100, 1200).unwrap(), (100, 800));
         assert_eq!(
             plan_feature_capacity(0, 100, 1199).map_err(|err| err.class()),
-            Err(ErrorClass::BadInput)
+            Err(ErrorClass::Refused)
         );
         // Doubling is affordable, including old and new buffers during realloc.
         assert_eq!(plan_feature_capacity(100, 101, 2400).unwrap(), (200, 2400));

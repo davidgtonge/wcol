@@ -25,7 +25,7 @@ describe("error classes", () => {
   });
 
   it("keep the failure that caused an abort over the cancels the abort caused", () => {
-    const cause = new WcolError("bad_input", "wcs: dictionary_entry_too_large (scope=1 column=2 index=0 encoded=90000 max=65523)");
+    const cause = new WcolError("refused", "wcs: dictionary_entry_too_large (scope=1 column=2 index=0 encoded=90000 max=65523)");
     const cancel = new Error("transport EOF before FRAME_END");
     const overload = new Error("Durable Object is overloaded");
     assert.equal(preferHashFailure(cancel, cause), cause);

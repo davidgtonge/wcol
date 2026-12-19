@@ -140,9 +140,11 @@ pub fn failure(error: wcol_aggregate::Error) -> WcolError {
     let class = match &error {
         Error::OutOfMemory | Error::Io(_) => ErrorClass::Retryable,
         Error::Stream { error, .. } => stream_class(error),
-        Error::Aggregate(AggError::Overflow | AggError::Unproven | AggError::TooLong)
-        | Error::PassedRowsOverflow
-        | Error::KeyTooLong => ErrorClass::BadInput,
+        // A key or text longer than WCOL holds is its limit on a valid request.
+        Error::Aggregate(AggError::TooLong) | Error::KeyTooLong => ErrorClass::Refused,
+        Error::Aggregate(AggError::Overflow | AggError::Unproven) | Error::PassedRowsOverflow => {
+            ErrorClass::BadInput
+        }
         // A run read back that does not check: storage verifies what it returns, so the
         // reducer wrote or read it wrong.
         Error::CorruptRun(_)

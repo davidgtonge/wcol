@@ -580,7 +580,7 @@ fn two_computations_resume_without_missing_or_duplicating_rows() {
 
 /// A text MIN's value longer than a state holds fails as the reducer's does: the request's.
 #[test]
-fn a_text_min_too_long_to_hold_is_the_requests_failure() {
+fn a_text_min_too_long_to_hold_is_refused() {
     let mut catalog = numbers(&["g"]);
     catalog.push(CatalogColumn {
         name: "s".into(),
@@ -616,5 +616,5 @@ fn a_text_min_too_long_to_hold_is_the_requests_failure() {
     let mut combines = Combines::open(&[min], &catalog, SLOT, 1).unwrap();
     let error = combines.begin(&batch, None, None).unwrap_err();
     assert!(error.as_str().contains("never cut"), "{error}");
-    assert_eq!(error.class(), ErrorClass::BadInput);
+    assert_eq!(error.class(), ErrorClass::Refused);
 }

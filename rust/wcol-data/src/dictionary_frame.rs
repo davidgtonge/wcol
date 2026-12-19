@@ -36,9 +36,10 @@ pub fn dictionary_chunk(
     if from == total {
         return Ok(None);
     }
+    // An entry no frame holds is WCOL's limit on valid data.
     let too_large = || {
         WcolError::new(
-            ErrorClass::BadInput,
+            ErrorClass::Refused,
             format!(
             "wcs: dictionary_entry_too_large (scope={} column={} index={from} max={max_payload})",
             dict.scope, dict.column

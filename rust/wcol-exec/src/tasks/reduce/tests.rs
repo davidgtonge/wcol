@@ -388,6 +388,7 @@ fn a_program_needs_one_input_port_per_scan_and_absent_ports_that_had_no_input() 
 
 #[test]
 fn a_reducer_failure_takes_its_class_from_where_it_started() {
+    use wcol_aggregate::agg::AggError;
     use wcol_aggregate::stream::StreamError;
     use wcol_aggregate::Error;
     let class = |error| crate::tasks::reduce::failure(error).class();
@@ -397,7 +398,16 @@ fn a_reducer_failure_takes_its_class_from_where_it_started() {
     };
     assert_eq!(class(cut_short), ErrorClass::Retryable);
     assert_eq!(class(Error::OutOfMemory), ErrorClass::Retryable);
-    assert_eq!(class(Error::KeyTooLong), ErrorClass::BadInput);
+    // A key or text longer than WCOL holds is its limit on a valid request.
+    assert_eq!(class(Error::KeyTooLong), ErrorClass::Refused);
+    assert_eq!(
+        class(Error::Aggregate(AggError::TooLong)),
+        ErrorClass::Refused
+    );
+    assert_eq!(
+        class(Error::Aggregate(AggError::Overflow)),
+        ErrorClass::BadInput
+    );
     assert_eq!(class(Error::Internal("broken")), ErrorClass::Bug);
 }
 

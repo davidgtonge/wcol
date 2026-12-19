@@ -535,15 +535,16 @@ fn place(places: &mut Places, inputs: &Inputs, batch: &WcolBatch<'_>) -> Result<
 /// ([`crate::tasks::reduce::failure`]).
 fn combine_error(error: CombineError, inputs: &Inputs) -> WcolError {
     match error {
+        // Longer than WCOL holds: its limit on a valid request.
         CombineError::KeyTooLong => WcolError::new(
-            ErrorClass::BadInput,
+            ErrorClass::Refused,
             format!(
                 "a group key of columns {:?} is longer than a frame holds",
                 inputs.keys
             ),
         ),
         CombineError::Agg(AggError::TooLong) => WcolError::new(
-            ErrorClass::BadInput,
+            ErrorClass::Refused,
             format!(
                 "a text MIN or MAX's value is longer than {MAX_TEXT} bytes: it is refused, never cut"
             ),

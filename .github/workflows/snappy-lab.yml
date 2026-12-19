@@ -21,7 +21,7 @@ env:
   COLUMNS: URL,Referer,Title,SearchPhrase,UserID,EventTime,WatchID,ClientIP,RegionID
   # Row groups, spread evenly over the file's 226.
   GROUPS: 8
-  DECODERS: wcol-main,v1,v2,v3,v4,v5,snap,cpp-gcc,cpp-gcc-native,cpp-clang,cpp-clang-native
+  DECODERS: wcol-main,wcol,v4,v5,v9,snap,cpp-gcc,cpp-clang
   PERF_COLUMNS: URL Referer Title SearchPhrase EventTime
 
 jobs:

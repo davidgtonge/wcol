@@ -111,6 +111,12 @@ pub enum Expr<'a> {
         args: Vec<Expr<'a>>,
     },
 
+    /// `left IS NULL`, or `left IS NOT NULL` when negated.
+    IsNull {
+        left: Box<Expr<'a>>,
+        negated: bool,
+    },
+
     /// `left [NOT] BETWEEN low AND high`, which planning lowers to comparisons.
     Between {
         left: Box<Expr<'a>>,

@@ -616,3 +616,25 @@ fn between_takes_expressions_and_its_own_and() {
         assert!(parse_sql_v0(sql).is_err(), "accepted {sql}");
     }
 }
+
+#[test]
+fn is_null_and_is_not_null() {
+    for (sql, negated) in [
+        ("SELECT COUNT(*) FROM t WHERE a IS NULL", false),
+        ("SELECT COUNT(*) FROM t WHERE a is not null", true),
+    ] {
+        let q = parse_sql_v0(sql).unwrap();
+        assert!(
+            matches!(&q.where_, Some(Expr::IsNull { negated: n, .. }) if *n == negated),
+            "{sql}"
+        );
+    }
+    for sql in [
+        "SELECT COUNT(*) FROM t WHERE a IS",
+        "SELECT COUNT(*) FROM t WHERE a IS NOT",
+        "SELECT COUNT(*) FROM t WHERE a IS 1",
+        "SELECT COUNT(*) FROM t WHERE a NOT IS NULL",
+    ] {
+        assert!(parse_sql_v0(sql).is_err(), "accepted {sql}");
+    }
+}

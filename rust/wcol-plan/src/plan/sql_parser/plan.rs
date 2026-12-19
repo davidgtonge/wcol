@@ -957,6 +957,14 @@ fn collect_filters_impl<'a>(
                 negated: *negated,
             });
         }
+        Expr::IsNull { left, negated } => {
+            let name =
+                expr_to_col_name(left).ok_or(PlanError::Unsupported("IS NULL of an expression"))?;
+            out.push(Predicate::IsNull {
+                column: find_column(name, columns)?,
+                negated: *negated,
+            });
+        }
         Expr::Or(..) => return Err(PlanError::Unsupported("OR")),
         // Anything else (functions, arithmetic, bare columns) is not a predicate we can run;
         // dropping it would silently widen the result.
@@ -1064,6 +1072,33 @@ mod tests {
         ] {
             assert_eq!(plan(sql), Err(PlanError::TextForNumber), "{sql}");
         }
+    }
+
+    /// IS NULL and IS NOT NULL test a column's validity, NOT included; of an expression they
+    /// are refused.
+    #[test]
+    fn is_null_tests_a_column() {
+        let planned =
+            plan("SELECT COUNT(*) FROM hits WHERE url IS NULL AND NOT Income IS NOT NULL").unwrap();
+        let null = |column| Predicate::IsNull {
+            column,
+            negated: false,
+        };
+        assert_eq!(planned.filter, vec![null(2), null(1)]);
+        assert_eq!(planned.columns, vec![1, 2]);
+        assert_eq!(
+            plan("SELECT URL FROM hits WHERE URL IS NOT NULL")
+                .unwrap()
+                .filter,
+            vec![Predicate::IsNull {
+                column: 2,
+                negated: true
+            }]
+        );
+        assert_eq!(
+            plan("SELECT COUNT(*) FROM hits WHERE Income + 1 IS NULL"),
+            Err(PlanError::Unsupported("IS NULL of an expression"))
+        );
     }
 
     /// NOT is planned as the predicate it negates; OR is refused, as no filter runs one.

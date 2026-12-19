@@ -354,8 +354,17 @@ impl<'a> Parser<'a> {
                 return Ok(nested);
             }
         }
-        // <expr> then [NOT] LIKE <pat> | [NOT] IN (list) | <cmp> <expr>
+        // <expr> then [NOT] LIKE <pat> | [NOT] IN (list) | [NOT] BETWEEN | IS [NOT] NULL | <cmp> <expr>
         let left = self.parse_expr_bp(0)?;
+
+        if self.eat(TokKind::KwIs)? {
+            let negated = self.eat(TokKind::KwNot)?;
+            self.expect(TokKind::KwNull)?;
+            return Ok(Expr::IsNull {
+                left: Box::new(left),
+                negated,
+            });
+        }
 
         let mut neg = false;
         if self.cur.kind == TokKind::KwNot {

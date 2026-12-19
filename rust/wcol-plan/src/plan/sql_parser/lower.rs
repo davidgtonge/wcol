@@ -90,6 +90,10 @@ fn lower_expr<'a>(expr: &Expr<'a>, table: Ident<'a>) -> Result<Expr<'a>, PlanErr
         },
         Expr::And(left, right) => Expr::And(boxed(left)?, boxed(right)?),
         Expr::Or(left, right) => Expr::Or(boxed(left)?, boxed(right)?),
+        Expr::IsNull { left, negated } => Expr::IsNull {
+            left: boxed(left)?,
+            negated: *negated,
+        },
         Expr::Between {
             left,
             low,
@@ -139,9 +143,9 @@ fn lower_expr<'a>(expr: &Expr<'a>, table: Ident<'a>) -> Result<Expr<'a>, PlanErr
 }
 
 /// `NOT predicate`, pushed into it as far as SQL's three-valued logic lets it go: a comparison
-/// is its opposite, LIKE and IN are negated, and De Morgan's laws turn AND into OR and back,
-/// as they hold for NULL as for TRUE and FALSE. What is not a predicate stays `NOT`, for the
-/// planner to refuse.
+/// is its opposite, LIKE, IN and IS NULL are negated, and De Morgan's laws turn AND into OR and
+/// back, as they hold for NULL as for TRUE and FALSE. What is not a predicate stays `NOT`, for
+/// the planner to refuse.
 fn negate<'a>(predicate: Expr<'a>) -> Expr<'a> {
     let not = |predicate: Box<Expr<'a>>| Box::new(negate(*predicate));
     match predicate {
@@ -166,6 +170,10 @@ fn negate<'a>(predicate: Expr<'a>) -> Expr<'a> {
         } => Expr::In {
             left,
             values,
+            negated: !negated,
+        },
+        Expr::IsNull { left, negated } => Expr::IsNull {
+            left,
             negated: !negated,
         },
         Expr::And(left, right) => Expr::Or(not(left), not(right)),
@@ -228,6 +236,10 @@ mod tests {
             (
                 "NOT (a IN (1, 2) OR b NOT IN (3))",
                 "a NOT IN (1, 2) AND b IN (3)",
+            ),
+            (
+                "NOT a IS NULL AND NOT b IS NOT NULL",
+                "a IS NOT NULL AND b IS NULL",
             ),
             (
                 "NOT (a = 1 AND (b = 2 OR NOT c = 3))",

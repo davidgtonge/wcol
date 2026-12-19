@@ -50,6 +50,8 @@ pub(super) enum TokKind {
     KwNot,
     KwLike,
     KwIn,
+    KwIs,
+    KwNull,
     KwBetween,
     KwCase,
     KwWhen,
@@ -361,6 +363,10 @@ pub(super) fn keyword_kind(lex: &str) -> Option<TokKind> {
         TokKind::KwLike
     } else if eq_kw(lex, "in") {
         TokKind::KwIn
+    } else if eq_kw(lex, "is") {
+        TokKind::KwIs
+    } else if eq_kw(lex, "null") {
+        TokKind::KwNull
     } else if eq_kw(lex, "between") {
         TokKind::KwBetween
     } else if eq_kw(lex, "case") {

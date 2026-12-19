@@ -10,12 +10,13 @@ use std::sync::Arc;
 use wcol_data::catalog::{CatalogColumn, ColumnKind};
 use wcol_data::emptied_views;
 use wcol_data::error::{WcolError, WcolResult};
-use wcol_data::mask::{for_each_set, words_for};
+use wcol_data::mask::for_each_set;
 
 use wcol_data::{
     DictEntries, DictRef, DictionaryId, DictionaryValues, Entries, IntValues, WcolBatch, WcolColumn,
 };
 
+use crate::kernels::filter::BatchFilter;
 use crate::program::compute::{ColumnExpr, Computed};
 use crate::program::row_id::{row_id, RowPosition};
 
@@ -191,11 +192,9 @@ impl Computing {
                     let rows = text_bytes.saturating_add(batch_rows.saturating_mul(otherwise));
                     let chosen = batch_rows * size_of::<u32>()
                         + (dictionary_bytes + size_of::<u32>() + otherwise + dictionary);
-                    let mask = words_for(batch_rows) * size_of::<u32>();
                     texts
                         .saturating_add(rows.max(chosen))
-                        .saturating_add(mask)
-                        .saturating_add(when.len().saturating_mul(entries))
+                        .saturating_add(BatchFilter::bytes_for(when, batch_rows, entries))
                 }
             })
             .fold(0, usize::saturating_add)

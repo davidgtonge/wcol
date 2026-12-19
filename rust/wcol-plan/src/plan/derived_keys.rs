@@ -3,6 +3,7 @@
 
 use wcol_exec::program::compute::ColumnExpr;
 use wcol_exec::program::types::{GroupValue, SortTarget};
+use wcol_predicate::Predicate;
 
 use crate::plan::logical::{Body, WcolLogicalPlan};
 use crate::plan::physical_plan::ParquetMetadataCatalog;
@@ -104,7 +105,7 @@ pub fn derive_keys(
     }
     let read: Vec<u32> = (agg.aggregates.iter().filter_map(|a| a.column))
         .chain(computed.iter().flat_map(|c| c.expr.inputs()))
-        .chain(plan.filter.iter().map(|p| p.column()))
+        .chain(plan.filter.iter().flat_map(Predicate::columns))
         .collect();
     let unused = |id: u32| derived.contains(&id) && !read.contains(&id);
     // The scan no longer computes derived columns nothing else reads, from the last: columns

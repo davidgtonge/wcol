@@ -249,7 +249,7 @@ pub(super) fn decode_row_groups(plan: &ScanPlan) -> Vec<Vec<u32>> {
 pub(super) fn placed(plan: WcolPhysicalPlan) -> ScanPlan {
     match plan {
         WcolPhysicalPlan::Scans(plan) => plan,
-        WcolPhysicalPlan::Footer { values } => panic!("a footer answer: {values:?}"),
+        WcolPhysicalPlan::Footer { values, .. } => panic!("a footer answer: {values:?}"),
     }
 }
 

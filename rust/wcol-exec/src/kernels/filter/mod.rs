@@ -2,7 +2,7 @@
 //! per dictionary entry, so the filter knows nothing about the source format.
 
 use wcol_data::catalog::{CatalogColumn, ColumnKind};
-use wcol_data::mask::{clear_tail, words_for};
+use wcol_data::mask::{clear_tail, is_zero, words_for};
 use wcol_data::WcolBatch;
 use wcol_predicate::{ColumnMeta, DictScratch, Filter, Predicate};
 
@@ -10,6 +10,8 @@ use wcol_predicate::{ColumnMeta, DictScratch, Filter, Predicate};
 pub struct BatchFilter {
     filters: Vec<Filter>,
     scratch: Vec<DictScratch>,
+    /// Each OR among the predicates: a filter for each of its branches, run after `filters`.
+    any: Vec<Vec<BatchFilter>>,
     /// The rows of the last batch [`Self::select`] marked, mask words over its rows: room for
     /// one batch, kept from batch to batch, so marking one allocates nothing.
     mask: Vec<u32>,
@@ -17,25 +19,52 @@ pub struct BatchFilter {
 
 impl BatchFilter {
     /// `Ok(None)` means the predicates are valid but use a shape these kernels do not run. Its
-    /// mask has room for a batch of `batch_rows`, what its owner's floor counts for it.
+    /// mask has room for a batch of `batch_rows`, what its owner's floor counts for it
+    /// ([`Self::bytes_for`]).
     pub fn from_predicates(
         predicates: &[Predicate],
         catalog: &[CatalogColumn],
         batch_rows: usize,
     ) -> Result<Option<Self>, String> {
         reject_unsupported_predicates(predicates, catalog)?;
+        let mut any = Vec::new();
+        for predicate in predicates {
+            if let Predicate::Or(branches) = predicate {
+                let branches = (branches.iter())
+                    .map(|branch| Self::from_predicates(branch, catalog, batch_rows))
+                    .collect::<Result<Option<_>, _>>()?;
+                let Some(branches) = branches else {
+                    return Ok(None);
+                };
+                any.push(branches);
+            }
+        }
         let columns: Vec<ColumnMeta> = catalog.iter().map(ColumnMeta::of).collect();
+        let tests = predicates.iter().filter(|p| !matches!(p, Predicate::Or(_)));
         Ok(
-            wcol_predicate::compile(predicates, &columns).map(|filters| Self {
+            wcol_predicate::compile(tests, &columns).map(|filters| Self {
                 scratch: wcol_predicate::scratch_for(&filters),
                 filters,
+                any,
                 mask: Vec::with_capacity(words_for(batch_rows)),
             }),
         )
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.filters.is_empty()
+    /// What a filter of `predicates` holds over batches of `batch_rows` rows: its mask, room
+    /// for a batch's words; a byte for each of `entries` entries of the dictionary each
+    /// predicate last tested; and each OR's branches' own.
+    pub fn bytes_for(predicates: &[Predicate], batch_rows: usize, entries: usize) -> usize {
+        let mask = words_for(batch_rows) * size_of::<u32>();
+        predicates.iter().fold(mask, |bytes, predicate| {
+            let held = match predicate {
+                Predicate::Or(branches) => (branches.iter())
+                    .map(|branch| Self::bytes_for(branch, batch_rows, entries))
+                    .fold(0, usize::saturating_add),
+                _ => entries,
+            };
+            bytes.saturating_add(held)
+        })
     }
 
     /// Mark the rows of `batch` that `selected` keeps (mask words over its rows; all without)
@@ -66,6 +95,9 @@ impl BatchFilter {
             batch,
             &mut self.mask,
         )?;
+        for branches in &mut self.any {
+            keep_any(branches, batch, &mut self.mask)?;
+        }
         Ok(&self.mask)
     }
 
@@ -73,6 +105,30 @@ impl BatchFilter {
     pub fn mask(&self) -> &[u32] {
         &self.mask
     }
+}
+
+/// Clear the rows of `mask` that no filter of `branches` keeps, an OR's: a row its branches
+/// are all FALSE or NULL on is dropped, as SQL's OR is NULL there. Each branch tests only the
+/// rows no branch before it kept, which `mask` holds as they go.
+fn keep_any(
+    branches: &mut [BatchFilter],
+    batch: &WcolBatch<'_>,
+    mask: &mut [u32],
+) -> Result<(), String> {
+    let mut tested = 0;
+    while tested < branches.len() && !is_zero(mask) {
+        let kept = branches[tested].select(batch, Some(mask))?;
+        mask.iter_mut()
+            .zip(kept)
+            .for_each(|(row, kept)| *row &= !kept);
+        tested += 1;
+    }
+    // The branches' masks hold the rows kept, each once; any not tested hold an older batch's.
+    mask.fill(0);
+    for branch in &branches[..tested] {
+        (mask.iter_mut().zip(branch.mask())).for_each(|(row, kept)| *row |= kept);
+    }
+    Ok(())
 }
 
 /// `LIKE` compares strings; on a numeric column it is an error when the filter is built.

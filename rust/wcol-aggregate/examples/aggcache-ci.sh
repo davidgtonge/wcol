@@ -30,16 +30,17 @@ done
 
 # Workloads: name and aggcache arguments.
 works=(
-  "mixed-0.1|synth --rows 8000000 --card 0.1 --dist mixed --order random --key int"
-  "mixed-0.5|synth --rows 8000000 --card 0.5 --dist mixed --order random --key int"
-  "zipf-0.5|synth --rows 8000000 --card 0.5 --dist zipf --order random --key int"
-  "uniform-0.01|synth --rows 8000000 --card 0.01 --dist uniform --order random --key int"
-  "uniform-1.0|synth --rows 8000000 --card 1.0 --dist uniform --order random --key int"
-  "pair-mixed-0.5|synth --rows 8000000 --card 0.5 --dist mixed --order random --key pair"
-  "text-zipf-0.5|synth --rows 4000000 --card 0.5 --dist zipf --order random --key text"
+  "mixed-0.1|synth --rows 4000000 --card 0.1 --dist mixed --order random --key int"
+  "mixed-0.5|synth --rows 4000000 --card 0.5 --dist mixed --order random --key int"
+  "zipf-0.1|synth --rows 4000000 --card 0.1 --dist zipf --order random --key int"
+  "uniform-0.1|synth --rows 4000000 --card 0.1 --dist uniform --order random --key int"
+  "uniform-0.01|synth --rows 4000000 --card 0.01 --dist uniform --order random --key int"
+  "uniform-1.0|synth --rows 4000000 --card 1.0 --dist uniform --order random --key int"
+  "pair-mixed-0.5|synth --rows 4000000 --card 0.5 --dist mixed --order random --key pair"
+  "text-zipf-0.1|synth --rows 2000000 --card 0.1 --dist zipf --order random --key text"
 )
 for q in Q4 Q8 Q15 Q16 Q32 Q33; do works+=("$q|cap --file $out/$q.cap"); done
-strategies=${STRATEGIES:-"adaptive local forward cache:4:fifo:twohit cache:4:clock:twohit cache:1:fifo:twohit cache:8:clock:twohit cache:4:fifo:all front:4:clock:twohit"}
+strategies=${STRATEGIES:-"adaptive local forward cache:1:fifo:twohit cache:4:fifo:twohit cache:8:clock:twohit cache:8:clock:all front:1:fifo:twohit"}
 
 perf_ok=0
 perf stat -e instructions true >/dev/null 2>&1 && perf_ok=1

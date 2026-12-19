@@ -16,8 +16,11 @@ const flat = new Uint8Array(fs.readFileSync(path.join(root, "tests/fixtures/flat
 
 installCoordinatorWasm(instantiateCoordinatorWasm);
 
-/** One R2 object, `flat.parquet`, with an etag; other writes are kept and read back. */
-function bucket() {
+/**
+ * One R2 object, `flat.parquet`, with an etag; other writes are kept and read back, except
+ * those `failPut` fails.
+ */
+function bucket(failPut: (key: string) => boolean = () => false) {
   const objects = new Map<string, Uint8Array>([["flat.parquet", flat]]);
   const read = (bytes: Uint8Array) => ({
     body: new Uint8Array(),
@@ -38,6 +41,7 @@ function bucket() {
       return read(range ? bytes.subarray(range.offset, range.offset + range.length) : bytes);
     },
     async put(key: string, value: string | Uint8Array) {
+      if (failPut(key)) throw new Error(`R2 refused ${key}`);
       objects.set(key, typeof value === "string" ? new TextEncoder().encode(value) : value);
       return { etag: "v1" };
     },
@@ -99,14 +103,21 @@ function supersededContext(): GraphJobContext {
   } as unknown as GraphJobContext;
 }
 
-/** A coordinator Durable Object over in-memory storage, with `env`'s settings. */
-function coordinator(env: Record<string, string>) {
+/**
+ * A coordinator Durable Object over in-memory storage, with `env`'s settings. `faults` fail
+ * R2 writes, and storage writes of the values they name.
+ */
+function coordinator(
+  env: Record<string, string>,
+  faults: { put?: (key: string) => boolean; store?: (value: unknown) => boolean } = {},
+) {
   const rows = new Map<string, unknown>();
   const store = {
     async get(key: string) {
       return rows.get(key);
     },
     async put(key: string, value: unknown) {
+      if (faults.store?.(value)) throw new Error("storage is unavailable");
       rows.set(key, structuredClone(value));
     },
     async delete(key: string) {
@@ -128,7 +139,7 @@ function coordinator(env: Record<string, string>) {
     async deleteAlarm() {},
   };
   const state = { storage, waitUntil() {} } as unknown as DurableObjectState;
-  const bindings = { OUTPUT: bucket(), WCOL_NODE: {}, ...env } as unknown as ConstructorParameters<typeof WcolCoordinator>[1];
+  const bindings = { OUTPUT: bucket(faults.put), WCOL_NODE: {}, ...env } as unknown as ConstructorParameters<typeof WcolCoordinator>[1];
   return new WcolCoordinator(state, bindings);
 }
 
@@ -167,6 +178,20 @@ describe("coordinator settings", () => {
 });
 
 describe("job submission", () => {
+  it("answers a failed attempt with its own cause when recording it fails too", async () => {
+    const job = coordinator(
+      {},
+      {
+        put: (key) => key.startsWith("_jobs/graph-failure/descriptor-"),
+        store: (value) => (value as Partial<GraphJobRecord>).failedAttempts === 1,
+      },
+    );
+    const response = await job.fetch(countJob("graph-failure"));
+    const text = await response.text();
+    assert.equal(response.status, 500, text);
+    assert.match(JSON.parse(text).error, /recovery artefacts not written: R2 refused/, text);
+  });
+
   it("answers a superseded request with where its job stands", async () => {
     const body = JSON.stringify({
       jobId: "job",

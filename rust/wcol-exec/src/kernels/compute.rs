@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use wcol_data::catalog::{CatalogColumn, ColumnKind};
 use wcol_data::emptied_views;
+use wcol_data::error::{WcolError, WcolResult};
 use wcol_data::mask::{for_each_set, words_for};
 
 use wcol_data::{
@@ -232,10 +233,12 @@ impl Computing {
     pub fn with<T>(
         &mut self,
         batch: &WcolBatch<'_>,
-        f: impl FnOnce(&WcolBatch<'_>) -> Result<T, String>,
-    ) -> Result<T, String> {
+        f: impl FnOnce(&WcolBatch<'_>) -> WcolResult<T>,
+    ) -> WcolResult<T> {
         let mut room = emptied_views(mem::take(&mut self.room));
-        let result = lend(&self.columns, batch, &mut room).and_then(|batch| f(&batch));
+        let result = lend(&self.columns, batch, &mut room)
+            .map_err(WcolError::from)
+            .and_then(|batch| f(&batch));
         self.room = emptied_views(room);
         result
     }

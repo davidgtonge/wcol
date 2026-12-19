@@ -162,10 +162,11 @@ pub fn plan_query<'a>(
                 // Every key must be a plain column: dropping one would return rows in the
                 // wrong order.
                 let expr = order_by_target(&item.expr, &query.select)?;
-                let column = expr_to_col_id(expr, columns).ok_or(PlanError::Unsupported(
+                SortTarget::Column(row_column(
+                    expr,
+                    columns,
                     "ORDER BY on a row query needs a column",
-                ))?;
-                SortTarget::Column(column)
+                )?)
             };
             sort.push(SortKey {
                 target,
@@ -334,8 +335,10 @@ fn output_items<'a>(
             }
             continue;
         } else {
-            OutputSource::Column(expr_to_col_id(&item.expr, columns).ok_or(
-                PlanError::Unsupported("selected expression is not a column"),
+            OutputSource::Column(row_column(
+                &item.expr,
+                columns,
+                "selected expression is not a column",
             )?)
         };
         let name = match item.alias {
@@ -558,6 +561,17 @@ fn expr_to_col_name<'a>(expr: &'a Expr<'a>) -> Option<&'a str> {
         Expr::Ident(Ident(name)) => Some(*name),
         _ => None,
     }
+}
+
+/// The table column a row query's `expr` names: a name the table lacks is the request's;
+/// any other expression, `computed`, is one a row query does not compute.
+fn row_column(
+    expr: &Expr<'_>,
+    columns: &[Column<'_>],
+    computed: &'static str,
+) -> Result<u32, PlanError> {
+    let name = expr_to_col_name(expr).ok_or(PlanError::Unsupported(computed))?;
+    find_column(name, columns).ok_or(PlanError::UnknownColumn)
 }
 
 fn expr_to_col_id(expr: &Expr, columns: &[Column<'_>]) -> Option<u32> {

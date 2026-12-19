@@ -18,7 +18,7 @@ use crate::transport::spill::{
     RunPutPlan, RunReadPlan, SPILL_OP_GROW, SPILL_OP_RUN_COMMIT, SPILL_OP_RUN_PUT,
     SPILL_OP_RUN_READ,
 };
-use wcol_data::error::{WcolError, WcolResult};
+use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 
 pub(crate) struct Spill {
     session: u64,
@@ -116,7 +116,7 @@ impl Spill {
         let writing = match self.writing {
             Some(w) if w.run == run => w,
             Some(w) => {
-                return Err(WcolError::msg(format!(
+                return Err(WcolError::from(format!(
                     "the reducer wrote run {run} while run {} was unsealed",
                     w.run
                 )))
@@ -142,7 +142,7 @@ impl Spill {
         if self.part.capacity() < size {
             self.part
                 .try_reserve_exact(size)
-                .map_err(|_| WcolError::from("no memory for a spill part"))?;
+                .map_err(|_| WcolError::new(ErrorClass::Retryable, "no memory for a spill part"))?;
         }
         if self.part.len() == size {
             self.put(writing, size, Then::Write)?;
@@ -167,7 +167,7 @@ impl Spill {
                 self.expose(SPILL_OP_RUN_COMMIT, Vec::new(), Then::Sealed);
                 Ok(())
             }
-            _ => Err(WcolError::msg(format!(
+            _ => Err(WcolError::from(format!(
                 "the reducer sealed run {run}, which it is not writing"
             ))),
         }
@@ -177,7 +177,7 @@ impl Spill {
     /// bounds a read by the run's object.
     pub(crate) fn read(&mut self, run: u64, offset: u64, len: usize, until: u64) -> WcolResult<()> {
         if self.writing.is_some_and(|w| w.run == run) {
-            return Err(WcolError::msg(format!(
+            return Err(WcolError::from(format!(
                 "the reducer read run {run}, not sealed"
             )));
         }
@@ -187,7 +187,7 @@ impl Spill {
             offset,
             length: u32::try_from(len).map_err(|_| WcolError::from("run read over 4 GiB"))?,
         })
-        .map_err(WcolError::msg)?;
+        .map_err(WcolError::from)?;
         self.expose(SPILL_OP_RUN_READ, plan, Then::Filled);
         Ok(())
     }
@@ -251,7 +251,7 @@ impl Spill {
             // Only R2 metadata, and the reducer does not count a run's records.
             record_count: 0,
         })
-        .map_err(WcolError::msg)?;
+        .map_err(WcolError::from)?;
         self.expose(SPILL_OP_RUN_PUT, plan, then);
         Ok(())
     }

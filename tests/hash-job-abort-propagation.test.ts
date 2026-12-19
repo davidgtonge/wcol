@@ -8,6 +8,7 @@ import { planJob, readParquetFooter } from "../src/runtime/coordinator/plan-disp
 import { COORDINATOR_SLOT, type ExecutionPlan } from "../src/runtime/coordinator/execution-graph.ts";
 import { NO_FAILURE, bySlot, runGraph, type GraphRemote, type PreparedTask } from "../src/runtime/coordinator/run-graph.ts";
 import { localWork } from "../src/runtime/coordinator/unit-claims.ts";
+import { WcolError } from "../src/runtime/error-class.ts";
 import { createInProcessRemote } from "../src/runtime/host/in-process.ts";
 import type { WcolStreamWasm } from "../src/runtime/host/wasm-stream.ts";
 import { instantiateNodeWasm, instantiateCoordinatorWasm, slotWasm } from "../src/runtime/host/wasm-node.ts";
@@ -259,8 +260,9 @@ describe("hash job failure propagation", () => {
     );
     assert.ok(scans.size >= 2, `expected at least two scans, got ${scans.size}`);
 
-    const fatal = new Error(
-      "wcol-fatal: wcs: dictionary_entry_too_large (scope=0 column=0 index=0 encoded=80 max=64)",
+    const fatal = new WcolError(
+      "bad_input",
+      "wcs: dictionary_entry_too_large (scope=0 column=0 index=0 encoded=80 max=64)",
     );
     const aborted: unknown[] = [];
     let streamCancelled = false;
@@ -319,7 +321,7 @@ describe("hash job failure propagation", () => {
 
     await assert.rejects(
       () => runGraph({ plan: graph, remote, maxActiveScans: 2 }),
-      /wcol-fatal: wcs: dictionary_entry_too_large/,
+      /wcs: dictionary_entry_too_large/,
     );
     assert.ok(aborted.length >= 2, `reducers aborted ${aborted.length}`);
     for (const error of aborted) {

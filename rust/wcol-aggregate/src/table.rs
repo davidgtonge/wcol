@@ -36,10 +36,12 @@
 //! a key in as many groups as it came, which only a spill reads, and a rebuild combines.
 //!
 //! A reducer's worker serves many tables, a frame of a few hundred rows at a time, so the frame
-//! often finds its table's index out of cache. [`group`] therefore takes keys [`PROBE_AHEAD`] at
-//! a time, and while it looks up one run, fetches the first index slots of the next: their cache
-//! misses overlap with each other and, natively, where a fetch is a prefetch, with the lookups.
-//! An index a first-level cache holds is not fetched ahead ([`warms`]).
+//! often finds its table's index, and the keys a probe compares, out of cache. [`group`]
+//! therefore takes keys [`PROBE_AHEAD`] at a time, and while it looks up one run, fetches what
+//! later runs will read: their first index slots and, natively, where a fetch is a prefetch,
+//! the stored keys their tags point to. The misses overlap with each other and with the lookups
+//! instead of following one another. An index a first-level cache holds is not fetched ahead
+//! ([`warms`]).
 
 use crate::agg::AggError;
 use crate::arena::Arena;
@@ -107,6 +109,13 @@ trait KeyStore {
 
     /// Keys put in its bytes end at `ends`: an arena's offsets.
     fn ended(&mut self, ends: impl Iterator<Item = usize>);
+
+    /// Reads after the index's that comparing a key waits on, each for the one before: the
+    /// key's bytes, or its offset in the arena, then its bytes.
+    const LINKS: usize;
+
+    /// Fetch ([`fetch`]) read `link` of comparing key `id`, those before it already in cache.
+    fn warm(&self, id: usize, link: usize);
 }
 
 impl KeyStore for Packed {
@@ -124,6 +133,15 @@ impl KeyStore for Packed {
     }
 
     fn ended(&mut self, _: impl Iterator<Item = usize>) {}
+
+    const LINKS: usize = 1;
+
+    fn warm(&self, id: usize, _: usize) {
+        // An empty key has no bytes.
+        if let Some(byte) = self.bytes.get(id * self.packing.key_len()) {
+            fetch(byte);
+        }
+    }
 }
 
 impl KeyStore for Canonical {
@@ -142,6 +160,16 @@ impl KeyStore for Canonical {
     fn ended(&mut self, ends: impl Iterator<Item = usize>) {
         // Within the arena, whose length fits a `u32`.
         self.offsets.extend(ends.map(|end| end as u32));
+    }
+
+    const LINKS: usize = 2;
+
+    fn warm(&self, id: usize, link: usize) {
+        match link {
+            0 => fetch(&self.offsets[id]),
+            // An empty key at the arena's end has no bytes.
+            _ => self.bytes.get(self.offsets[id] as usize).map_or(0, fetch),
+        };
     }
 }
 
@@ -390,6 +418,14 @@ impl Slots<'_> {
             }
         }
         std::hint::black_box(read);
+    }
+
+    /// The group of the first slot of `hash`'s first group of eight whose tag is `hash`'s: the
+    /// key [`Slots::find`] compares first, mostly the one it finds.
+    fn candidate(&self, hash: u64) -> Option<usize> {
+        let at = (hash as usize & (self.tags.len() / 8 - 1)) * 8;
+        let found = matching(le_u64(self.tags, at), tag_of(hash));
+        (found != 0).then(|| self.ids[at + found.trailing_zeros() as usize / 8] as usize)
     }
 
     fn put(&mut self, slot: usize, hash: u64, id: usize) {
@@ -935,17 +971,26 @@ fn resolve<S: KeyStore>(
         .extend_from_slice(&keys.hashes[..ids.len().min(g.room)]);
     let (hashes, mut slots) = (&mut g.hashes[g.held..], g.index.slots());
     let (mut new, mut end) = (0, used);
-    // Each run of keys fetches the next run's slots, which then arrive while it is found.
+    // While a run of keys is found, the runs after it are fetched, a read a run, each read
+    // finding the one before it in cache: the run `lead` ahead, its index slots; where a fetch
+    // does not wait, each run between, the next read of the stored key its tag points to.
     let (warm, n) = (warms(slots.tags.len()), ids.len());
-    let ahead = |from: usize| &keys.hashes[from.min(n)..(from + PROBE_AHEAD).min(n)];
+    let lead = if PREFETCHES { S::LINKS + 1 } else { 1 };
+    let run = |r: usize| &keys.hashes[(r * PROBE_AHEAD).min(n)..((r + 1) * PROBE_AHEAD).min(n)];
     if warm {
-        slots.warm(ahead(0));
+        (0..lead).for_each(|r| slots.warm(run(r)));
     }
     let (grouped, part) = 'rows: {
         for (c, chunk) in keys.hashes[..n].chunks(PROBE_AHEAD).enumerate() {
             let at = c * PROBE_AHEAD;
             if warm {
-                slots.warm(ahead(at + PROBE_AHEAD));
+                slots.warm(run(c + lead));
+                for link in (0..S::LINKS).filter(|_| PREFETCHES) {
+                    let candidates = run(c + S::LINKS - link).iter();
+                    candidates
+                        .filter_map(|&hash| slots.candidate(hash))
+                        .for_each(|id| s.warm(id, link));
+                }
             }
             let rows = keys.offsets[at..].windows(2).zip(chunk);
             for (j, (ends, &hash)) in rows.enumerate() {
@@ -1434,18 +1479,27 @@ mod tests {
         t.keys.used()
     }
 
+    /// An index past [`WARM_FROM`] bytes fetches slots and keys ahead, for either store.
     #[test]
-    fn a_table_that_fetches_slots_ahead_matches_a_reference() {
+    fn a_table_that_fetches_ahead_matches_a_reference() {
         let (distinct, n) = (12_000, 40_000);
         assert!(warms(slot_count(distinct).unwrap()));
         assert!(!warms(slot_count(300).unwrap()));
+        let apply = |t: &mut GroupTable, rows: &Groups| {
+            for start in (0..n).step_by(777) {
+                let batch = rows.batch(start..(start + 777).min(n));
+                assert_eq!(upsert(t, batch), Ok(Consumed::All));
+            }
+        };
         let rows = input(5, n, distinct as u64);
         let mut t = open(distinct, distinct * 14, 0, &AGGS, &CANONICAL).unwrap();
-        for start in (0..n).step_by(777) {
-            let batch = rows.batch(start..(start + 777).min(n));
-            assert_eq!(upsert(&mut t, batch), Ok(Consumed::All));
-        }
+        apply(&mut t, &rows);
         assert_eq!(groups(&t), reference(rows.all()));
+
+        let (rows, packing) = (canonical_input(5, n, distinct as u64), packed());
+        let mut t = open(distinct, 0, 0, &AGGS, &packing).unwrap();
+        apply(&mut t, &rows.stored(&packing));
+        assert_eq!(unpacked(&t, &packing), reference(rows.all()));
     }
 
     #[test]

@@ -15,6 +15,8 @@ pair table (`rank::offer`, `spill::end_pass`). Where what follows says "the fina
 runs" or "run records", it is the record of the design before.
 
 Extended 2026-12-18: a LIMIT with no ORDER BY cuts too ([any groups](#any-groups-under-an-unordered-limit)).
+Extended 2026-12-19: a LIMIT ordered by group keys alone cuts to the least groups by them
+([the least groups](#the-least-groups-under-a-limit-by-key)).
 
 ## Why
 
@@ -155,14 +157,28 @@ ones, shorter strings first, and a NULL in the first key part before a NULL in t
 
 ## Any groups under an unordered LIMIT
 
-`Limit::cut` is `None`, `Any` or `Rank(aggregate)`. A query with a LIMIT and no ORDER BY, as
-ClickBench's Q17, may return any `skip + fetch` groups. A reducer whose groups are whole outputs
+`Limit::cut` is `None`, `Any`, `Least` or `Rank(aggregate)`. A query with a LIMIT and no ORDER
+BY may return any `skip + fetch` groups. A reducer whose groups are whole outputs
 the first `skip + fetch` it reaches and no more (`spill::output_table`): `Reducer::owed` counts
 down across partitions, and once it is 0 the reducer closes, leaving its other spilled partitions
 unread. Without it, Q17 sent the finaliser every group: 1.48 GB on full hits, which it spilled
 again. `Any` is refused for pairs, which fold only as they are output, and for an ungrouped
 query; the planner gives it only to a reducer of whole groups with nothing after the final
 aggregate that orders or drops them.
+
+## The least groups under a LIMIT by key
+
+`Cut::Least` keeps the first `skip + fetch` groups in the tie order alone, which the planner
+sets to the ORDER BY's group keys, each ascending with NULLs last: a rank whose every count is
+equal. `rank::cut_table` then takes its equal-counts pass, one heap of `keep` table ids in tie
+order, and a reducer that spilled cuts each partition so, as a rank does. It holds what a rank
+holds and is planned under the same budget (`rank_bytes`). Like `Any`, it is refused for pairs
+and for an ungrouped query; the planner gives it only to a reducer of whole groups when nothing
+after the final aggregate drops them but a count's HAVING, which the reducer runs first.
+
+The planner orders an unordered LIMIT of at most 1024 groups whose first key is an integer by
+its group keys, and its scans then drop rows past the least first keys (ClickBench's Q17).
+Without this cut every reducer sent the finaliser every group it held.
 
 ## Not in scope
 

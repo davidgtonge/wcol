@@ -119,9 +119,8 @@ checksum = "1c133bc6a41be0d194c306b5506d15e6feeea7b1d6604bd3f8310dfb2ca96486"
 
 [[package]]
 name = "compact-parquet-thrift"
-version = "0.4.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bc1c0f0a4f6853f9feae0fe75e3c0ccb3e3c377e3da65e42fe6c8afa8a923447"
+version = "0.4.2"
+source = "git+https://github.com/davidgtonge/compact-parquet-thrift?rev=b245026ac46ff4f161f9042dae7b481c5bce0962#b245026ac46ff4f161f9042dae7b481c5bce0962"
 
 [[package]]
 name = "crc32fast"

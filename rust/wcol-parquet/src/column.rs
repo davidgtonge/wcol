@@ -487,7 +487,45 @@ impl Output {
                 lengths[from..to].fill(0);
             }
         }
+        #[cfg(debug_assertions)]
+        self.scribble(from..to);
         self.rows = to;
+    }
+
+    /// Debug builds: garbage over every slot of `rows` but `present`, and a packed byte
+    /// array's offsets, so that a test fails if a reader relies on a dropped row's value. Ids
+    /// lie past any dictionary, numbers at their extremes, booleans are neither 0 nor 1,
+    /// floats NaN or the largest, and byte arrays' lengths and lent starts past any page.
+    #[cfg(debug_assertions)]
+    fn scribble(&mut self, rows: Range<usize>) {
+        fn alternate<T: Copy>(slots: &mut [T], rows: Range<usize>, even: T, odd: T) {
+            for (r, slot) in rows.clone().zip(&mut slots[rows]) {
+                *slot = if r % 2 == 0 { even } else { odd };
+            }
+        }
+        if let Some(ids) = self.ids.get_mut(rows.clone()) {
+            for (r, id) in rows.clone().zip(ids) {
+                *id = u32::MAX - r as u32 % 1024;
+            }
+        }
+        match &mut self.values {
+            Values::Ints(IntVec::I64(v)) => alternate(v, rows, i64::MAX, i64::MIN),
+            Values::Ints(IntVec::I32(v)) => alternate(v, rows, i32::MAX, i32::MIN),
+            Values::Ints(IntVec::Bools(v)) => v[rows].fill(0xA5),
+            Values::Floats(FloatVec::F64(v)) => alternate(v, rows, f64::NAN, f64::MAX),
+            Values::Floats(FloatVec::F32(v)) => alternate(v, rows, f32::NAN, f32::MAX),
+            Values::Bytes {
+                offsets,
+                lengths,
+                lent,
+                ..
+            } => {
+                lengths[rows.clone()].fill(u32::MAX);
+                if *lent {
+                    offsets[rows].fill(u32::MAX);
+                }
+            }
+        }
     }
 
     /// Start the next batch with the rows from `row` on, moved to the front: the rows a column

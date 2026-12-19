@@ -36,6 +36,7 @@ Checked in `wcol-phase6`:
 - **The filter:** the scanner evaluates the predicates it can fuse; `BatchFilter` evaluates the
   rest into the lent batch's selection. No copy. The scanner fuses no OR: `BatchFilter` runs a
   filter for each branch, each on the rows the branches before it left, and keeps their union.
+  Nor a regular expression: `BatchFilter` runs it last, on each dictionary entry once.
 - **Rows:**
   - `ProjectOp::project` is "the one copy of a lent batch's rows".
   - `TopKOp` keeps a bounded heap. Its `push_batch` and `finish` are private and become

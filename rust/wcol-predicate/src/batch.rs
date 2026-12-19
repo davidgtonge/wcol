@@ -245,45 +245,68 @@ fn retain_text(
     col: &WcolColumn<'_>,
     mask: &mut [u32],
 ) -> Result<(), String> {
-    match *col {
-        WcolColumn::Utf8 {
-            offsets,
-            lengths,
-            bytes,
-            nulls,
-            ..
-        } => {
-            retain_slices(pred, mask, |row| {
-                (nulls[row] != 0).then(|| utf8_span(offsets, lengths, bytes, row))
-            });
-        }
-        WcolColumn::DictId {
-            ids,
-            nulls,
-            dictionary,
-            ..
-        } => {
-            let entries = dictionary.as_entries();
-            if entries.kind() != EntryKind::Bytes {
-                return Err("string filter on numeric column".to_string());
-            }
-            let table = scratch.lazy(dictionary);
-            mask::retain(mask, |row| {
-                if nulls[row] == 0 {
-                    return false;
-                }
-                let id = ids[row] as usize;
-                if table[id] == 0xFF {
-                    let entry = entries.bytes(id).unwrap_or_default();
-                    table[id] = u8::from(test_bytes(pred, entry));
-                }
-                table[id] != 0
-            });
-        }
-        WcolColumn::I64 { .. } | WcolColumn::F64 { .. } => {
-            return Err("string filter on numeric column".to_string());
-        }
+    if let WcolColumn::Utf8 {
+        offsets,
+        lengths,
+        bytes,
+        nulls,
+        ..
+    } = *col
+    {
+        retain_slices(pred, mask, |row| {
+            (nulls[row] != 0).then(|| utf8_span(offsets, lengths, bytes, row))
+        });
+        return Ok(());
     }
+    retain_text_by(scratch, col, mask, |entry| test_bytes(pred, entry))
+}
+
+/// Clear the rows of `mask` whose text in `col` fails `test`, or is NULL: a test no
+/// [`TextPred`] is, such as the executor's regular expressions. A dictionary's entries are
+/// each tested once, as a row first has it, and kept in `scratch` while batches have it.
+pub fn retain_text_by(
+    scratch: &mut DictScratch,
+    col: &WcolColumn<'_>,
+    mask: &mut [u32],
+    mut test: impl FnMut(&[u8]) -> bool,
+) -> Result<(), String> {
+    if let WcolColumn::Utf8 {
+        offsets,
+        lengths,
+        bytes,
+        nulls,
+        ..
+    } = *col
+    {
+        mask::retain(mask, |row| {
+            nulls[row] != 0 && test(utf8_span(offsets, lengths, bytes, row))
+        });
+        return Ok(());
+    }
+    let WcolColumn::DictId {
+        ids,
+        nulls,
+        dictionary,
+        ..
+    } = *col
+    else {
+        return Err("string filter on numeric column".to_string());
+    };
+    let entries = dictionary.as_entries();
+    if entries.kind() != EntryKind::Bytes {
+        return Err("string filter on numeric column".to_string());
+    }
+    let table = scratch.lazy(dictionary);
+    mask::retain(mask, |row| {
+        if nulls[row] == 0 {
+            return false;
+        }
+        let id = ids[row] as usize;
+        if table[id] == 0xFF {
+            table[id] = u8::from(test(entries.bytes(id).unwrap_or_default()));
+        }
+        table[id] != 0
+    });
     Ok(())
 }
 

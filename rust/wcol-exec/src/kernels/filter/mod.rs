@@ -6,12 +6,16 @@ use wcol_data::mask::{clear_tail, is_zero, words_for};
 use wcol_data::WcolBatch;
 use wcol_predicate::{ColumnMeta, DictScratch, Filter, Predicate};
 
+use crate::kernels::compute::{Regex, REGEX_BYTES};
+
 /// `WHERE` predicates as packed masks.
 pub struct BatchFilter {
     filters: Vec<Filter>,
     scratch: Vec<DictScratch>,
     /// Each OR among the predicates: a filter for each of its branches, run after `filters`.
     any: Vec<Vec<BatchFilter>>,
+    /// Each regular expression among them, run last: they cost the most a row.
+    matching: Vec<Matching>,
     /// The rows of the last batch [`Self::select`] marked, mask words over its rows: room for
     /// one batch, kept from batch to batch, so marking one allocates nothing.
     mask: Vec<u32>,
@@ -27,25 +31,40 @@ impl BatchFilter {
         batch_rows: usize,
     ) -> Result<Option<Self>, String> {
         reject_unsupported_predicates(predicates, catalog)?;
-        let mut any = Vec::new();
+        let (mut any, mut matching) = (Vec::new(), Vec::new());
         for predicate in predicates {
-            if let Predicate::Or(branches) = predicate {
-                let branches = (branches.iter())
-                    .map(|branch| Self::from_predicates(branch, catalog, batch_rows))
-                    .collect::<Result<Option<_>, _>>()?;
-                let Some(branches) = branches else {
-                    return Ok(None);
-                };
-                any.push(branches);
+            match predicate {
+                Predicate::Or(branches) => {
+                    let branches = (branches.iter())
+                        .map(|branch| Self::from_predicates(branch, catalog, batch_rows))
+                        .collect::<Result<Option<_>, _>>()?;
+                    let Some(branches) = branches else {
+                        return Ok(None);
+                    };
+                    any.push(branches);
+                }
+                Predicate::Regex {
+                    column,
+                    pattern,
+                    negated,
+                } => matching.push(Matching {
+                    column: *column,
+                    regex: Regex::new(pattern)?,
+                    negated: *negated,
+                    scratch: DictScratch::default(),
+                }),
+                _ => {}
             }
         }
         let columns: Vec<ColumnMeta> = catalog.iter().map(ColumnMeta::of).collect();
-        let tests = predicates.iter().filter(|p| !matches!(p, Predicate::Or(_)));
+        let tests = (predicates.iter())
+            .filter(|p| !matches!(p, Predicate::Or(_) | Predicate::Regex { .. }));
         Ok(
             wcol_predicate::compile(tests, &columns).map(|filters| Self {
                 scratch: wcol_predicate::scratch_for(&filters),
                 filters,
                 any,
+                matching,
                 mask: Vec::with_capacity(words_for(batch_rows)),
             }),
         )
@@ -53,7 +72,8 @@ impl BatchFilter {
 
     /// What a filter of `predicates` holds over batches of `batch_rows` rows: its mask, room
     /// for a batch's words; a byte for each of `entries` entries of the dictionary each
-    /// predicate last tested; and each OR's branches' own.
+    /// predicate last tested; each regular expression's [`REGEX_BYTES`]; and each OR's
+    /// branches' own.
     pub fn bytes_for(predicates: &[Predicate], batch_rows: usize, entries: usize) -> usize {
         let mask = words_for(batch_rows) * size_of::<u32>();
         predicates.iter().fold(mask, |bytes, predicate| {
@@ -61,6 +81,7 @@ impl BatchFilter {
                 Predicate::Or(branches) => (branches.iter())
                     .map(|branch| Self::bytes_for(branch, batch_rows, entries))
                     .fold(0, usize::saturating_add),
+                Predicate::Regex { .. } => entries.saturating_add(REGEX_BYTES),
                 _ => entries,
             };
             bytes.saturating_add(held)
@@ -98,12 +119,37 @@ impl BatchFilter {
         for branches in &mut self.any {
             keep_any(branches, batch, &mut self.mask)?;
         }
+        for matching in &mut self.matching {
+            matching.retain(batch, &mut self.mask)?;
+        }
         Ok(&self.mask)
     }
 
     /// The rows of the last batch [`Self::select`] marked.
     pub fn mask(&self) -> &[u32] {
         &self.mask
+    }
+}
+
+/// A regular expression's predicate: the rows whose text in `column` it finds a match in, or
+/// when `negated` none; NULL in neither.
+struct Matching {
+    column: u32,
+    regex: Regex,
+    negated: bool,
+    /// Whether each entry of the dictionary last tested matches.
+    scratch: DictScratch,
+}
+
+impl Matching {
+    fn retain(&mut self, batch: &WcolBatch<'_>, mask: &mut [u32]) -> Result<(), String> {
+        let column = (batch.columns.iter())
+            .find(|col| col.column() == self.column)
+            .ok_or("filter column was not decoded")?;
+        let (regex, negated) = (&mut self.regex, self.negated);
+        wcol_predicate::retain_text_by(&mut self.scratch, column, mask, |text| {
+            regex.is_match(text) != negated
+        })
     }
 }
 
@@ -131,15 +177,16 @@ fn keep_any(
     Ok(())
 }
 
-/// `LIKE` compares strings; on a numeric column it is an error when the filter is built.
+/// `LIKE` and a regular expression test strings; on a numeric column each is an error when the
+/// filter is built.
 pub fn reject_unsupported_predicates(
     predicates: &[Predicate],
     catalog: &[CatalogColumn],
 ) -> Result<(), String> {
     for predicate in predicates {
-        if let Predicate::Like { column, .. } = predicate {
+        if let Predicate::Like { column, .. } | Predicate::Regex { column, .. } = predicate {
             if catalog.get(*column as usize).map(|c| c.kind) != Some(ColumnKind::Text) {
-                return Err("LIKE needs a text column".to_string());
+                return Err("LIKE and regular expressions need a text column".to_string());
             }
         }
     }

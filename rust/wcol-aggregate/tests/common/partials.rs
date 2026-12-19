@@ -481,7 +481,7 @@ pub fn snapshot_of(schema: &Schema, payload: &[u8]) -> Result<PartialSnapshot, S
     })
 }
 
-fn key_part(part: &PartialKeyPart) -> Result<Part<'_>, String> {
+pub fn key_part(part: &PartialKeyPart) -> Result<Part<'_>, String> {
     Ok(match part {
         PartialKeyPart::Null => Part::Null,
         PartialKeyPart::Int(v) => Part::Int(i64::try_from(*v).map_err(|_| "a key past i64")?),

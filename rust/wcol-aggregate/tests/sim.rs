@@ -20,8 +20,8 @@ mod partials;
 use partials::hll::Hll;
 use partials::{
     canonical_hash, canonical_keys, distinct_counts_snapshot, finalize_groups, frames_hashed,
-    frames_of, merge_partial_snapshots, snapshot_of, PartialAggSpec, PartialGroup, PartialKeyPart,
-    PartialSnapshot, PartialStat, INT_FLAGS,
+    frames_of, key_part, merge_partial_snapshots, snapshot_of, PartialAggSpec, PartialGroup,
+    PartialKeyPart, PartialSnapshot, PartialStat, INT_FLAGS,
 };
 use wcol_aggregate::agg::{Agg, AggError, IntRows};
 use wcol_aggregate::frame;
@@ -2525,11 +2525,11 @@ fn distinct_snapshot(
         let count = 1 + rng.below(4) as u64;
         let v = rng.below(2000) as i64 - 1000;
         let min = [f64::NAN, -0.0, 0.5, v as f64][rng.below(4)];
-        // A COUNT(DISTINCT) counts the rows whose value is not NULL. Of grouped pairs, every
-        // eleventh value counted none, as a stat merged from partials that saw none of its
-        // rows; the oracle counts an ungrouped one's values whatever their counts.
+        // A pair's COUNT(DISTINCT) state is never read: it counts once when its value is
+        // present. A scan counts the rows whose value is not NULL, but every eleventh value
+        // counts none, as a combiner of COUNT(DISTINCT)s alone sends them all.
         let distinct = match value {
-            Some(v) if pairs.groups().is_none() || v % 11 != 10 => count,
+            Some(v) if v % 11 != 10 => count,
             _ => 0,
         };
         let mut stats = vec![
@@ -2631,6 +2631,118 @@ fn count_distinct_matches_the_oracle_resident_spilled_and_ranked() {
                     "{case}"
                 );
             }
+        }
+    }
+}
+
+/// A combiner of COUNT(DISTINCT)s alone updates no state: every pair it sends counts 0, the
+/// pairs of NULL values among them, and the reducer counts each group's present values,
+/// resident or spilled, as the rows hold them. Ungrouped, as Q4, and grouped, as Q8.
+#[test]
+fn a_distinct_only_combiner_sends_counts_of_0_that_fold_to_the_rows_distinct_values() {
+    use wcol_aggregate::agg::Input;
+    use wcol_aggregate::combine::{CombineMode, Combiner, CombinerConfig, Route};
+    const ROWS: usize = 3000;
+    for (seed, pairs) in [Pairs::Ungrouped, Pairs::Numeric].into_iter().enumerate() {
+        let schema = pairs.schema_of(ALONE);
+        // Group `a`'s parts: for `Pairs::Numeric`, an int, now and then NULL, and a float.
+        let group = |a: usize| match pairs.groups() {
+            None => Vec::new(),
+            Some(_) => {
+                let int = match a % 7 {
+                    0 => PartialKeyPart::Null,
+                    _ => PartialKeyPart::Int(a as i128 - 20),
+                };
+                vec![int, PartialKeyPart::Float(((a % 3) as f64 + 0.5).to_bits())]
+            }
+        };
+        // 3000 rows over 40 groups and 200 values, an eighth of them NULL; and each group's
+        // values, as the reducer must count them.
+        let mut rng = Rng(90 + seed as u64);
+        let (mut offsets, mut keys, mut hashes, mut present) =
+            (vec![0u32], Vec::new(), Vec::new(), Vec::new());
+        let mut values: BTreeMap<Vec<PartialKeyPart>, Vec<usize>> = BTreeMap::new();
+        let mut key = vec![0; schema.max_key_bytes()];
+        for _ in 0..ROWS {
+            let (a, value) = (rng.below(40), (rng.below(8) != 0).then(|| rng.below(200)));
+            let seen = values.entry(group(a)).or_default();
+            seen.extend(value);
+            let mut parts = group(a);
+            parts.push(value.map_or(PartialKeyPart::Null, |v| PartialKeyPart::Int(v as i128)));
+            let parts: Vec<_> = parts.iter().map(|p| key_part(p).unwrap()).collect();
+            let len = schema::put_key(&schema, &parts, &mut key).unwrap();
+            let key = &key[..len];
+            // Stored as the schema's tables store it, hashed canonical.
+            let (packing, at) = (schema.packing(), keys.len());
+            keys.resize(at + packing.stored_len(&CANONICAL, key), 0);
+            packing.store(&CANONICAL, key, &mut keys[at..]);
+            offsets.push(keys.len() as u32);
+            hashes.push(canonical_hash(&schema, key));
+            present.push(u8::from(value.is_some()));
+        }
+        let expect: Summary = values
+            .into_iter()
+            .map(|(group, mut seen)| {
+                seen.sort_unstable();
+                seen.dedup();
+                (group, vec![(seen.len() as u64, None)])
+            })
+            .collect();
+        // A table of 64 groups, so the pairs go in many flushes.
+        let mut c = Combiner::new(CombinerConfig {
+            key_bytes: schema.max_key_bytes(),
+            sketch_bytes: 0,
+            schema: schema.clone(),
+            groups: 64,
+            partitions: 1,
+            route: Route::Group,
+            frame_bytes: MAX_FRAME,
+            mode: CombineMode::LocalAggregate,
+        })
+        .unwrap();
+        let (mut ids, mut slot, mut stream) = (vec![0; ROWS], vec![0; MAX_FRAME], Vec::new());
+        let (mut sent, mut nulls) = (0, 0);
+        let mut send = |c: &mut Combiner, stream: &mut Vec<u8>| {
+            c.flush();
+            while let Some((_, len)) = c.next_frame_into(&mut slot, None).unwrap() {
+                let snap = snapshot_of(&schema, &slot[HEADER_BYTES..len]).unwrap();
+                for pair in &snap.groups {
+                    assert_eq!(pair.stats[0].count, 0, "{pairs:?}: {:?} counted", pair.key);
+                    nulls += usize::from(pair.key.last() == Some(&PartialKeyPart::Null));
+                }
+                sent += snap.groups.len();
+                stream.extend_from_slice(&slot[..len]);
+            }
+        };
+        c.pass(ROWS as u64);
+        let mut at = 0;
+        while at < ROWS {
+            let n = c
+                .group_ids(&offsets[at..], &keys, &hashes[at..], &mut ids)
+                .unwrap();
+            at += c
+                .update(&ids[..n], &[(Input::Present(&present[at..at + n]), 0)])
+                .unwrap();
+            if at < ROWS {
+                send(&mut c, &mut stream);
+            }
+        }
+        send(&mut c, &mut stream);
+        assert!(
+            sent > 64 && nulls > 0,
+            "{pairs:?}: {sent} pairs, {nulls} of NULL"
+        );
+        let mut end = vec![0; HEADER_BYTES];
+        encode_frame(FRAME_END, 0, &[], &mut end).unwrap();
+        stream.extend_from_slice(&end);
+        // Resident, and spilled.
+        for (groups, io) in [(100_000, 64), (12, 1)] {
+            let c = config(schema.clone(), 1, groups, io);
+            let (out, stats) = run(c, vec![stream.clone()], 1, 2_000, NEVER).unwrap();
+            let case = format!("{pairs:?}, {groups} groups");
+            let (got, passed, _) = read_output(&schema, &out);
+            assert_eq!((got, passed), (expect.clone(), ROWS as u64), "{case}");
+            assert_eq!(groups == 12, stats.reads > 0, "{case}: spilled?");
         }
     }
 }

@@ -1,11 +1,14 @@
 //! The scanner's footer of every fixture and the hits subset: its chunks list the encodings their
-//! pages use. Then the same metadata damaged, truncated or with bytes changed, which must be an
+//! pages use, and the planner's footer plan keeps its chunks in order and each leaf's statistic
+//! bounds. Then the same metadata damaged, truncated or with bytes changed, which must be an
 //! error or a footer, never a panic.
 
 use std::path::PathBuf;
 
+use compact_parquet_thrift::parquet::scan_footer;
 use wcol_parquet::encoding::Encoding;
 use wcol_parquet::footer;
+use wcol_parquet::footer_plan::{self, leaf_byte_bounds, plan_footer, LeafByteBounds};
 use wcol_parquet::page;
 use wcol_parquet::page::Kind;
 
@@ -86,6 +89,53 @@ fn survives(metadata: &[u8], data_end: u64) -> bool {
     }
     footer.rows();
     true
+}
+
+/// A footer plan's chunks are in row group and then leaf order, which the planner searches by,
+/// and each leaf's byte bounds are the least and greatest raw statistic of its chunks. A table's
+/// bounds over several footers are the extremes of theirs.
+#[test]
+fn footer_plans_keep_chunk_order_and_leaf_byte_bounds() {
+    let mut bounded = 0;
+    for path in files() {
+        let bytes = std::fs::read(&path).unwrap();
+        let (metadata, _) = metadata(&bytes);
+        let plan = plan_footer(metadata, bytes.len() as u64).unwrap();
+        let place = |chunk: &footer_plan::Chunk| (chunk.row_group, chunk.leaf);
+        assert!(plan.chunks.windows(2).all(|w| place(&w[0]) < place(&w[1])));
+        let leaves = plan.leaves.len();
+        let mut min: Vec<Option<&[u8]>> = vec![None; leaves];
+        let mut max = min.clone();
+        scan_footer(metadata, |info| {
+            let leaf = info.index as usize;
+            let (least, most) = (info.min_value.or(info.min), info.max_value.or(info.max));
+            if let Some(value) = least.filter(|value| !value.is_empty()) {
+                min[leaf] = Some(min[leaf].map_or(value, |least| least.min(value)));
+            }
+            if let Some(value) = most.filter(|value| !value.is_empty()) {
+                max[leaf] = Some(max[leaf].map_or(value, |most| most.max(value)));
+            }
+            Ok(())
+        })
+        .unwrap();
+        let owned = |bounds: Vec<Option<&[u8]>>| -> LeafByteBounds {
+            bounds
+                .into_iter()
+                .map(|bound| bound.map(<[u8]>::to_vec))
+                .collect()
+        };
+        assert_eq!(plan.min_bytes, owned(min), "{}", path.display());
+        assert_eq!(plan.max_bytes, owned(max), "{}", path.display());
+        bounded += plan.min_bytes.iter().flatten().count();
+
+        let mut wider = plan.clone();
+        wider.min_bytes = vec![Some(Vec::new()); leaves];
+        wider.max_bytes = vec![None; leaves];
+        let (least, most) = leaf_byte_bounds(leaves, &[&plan, &wider]);
+        assert_eq!(least, wider.min_bytes);
+        assert_eq!(most, plan.max_bytes);
+    }
+    assert!(bounded > 50, "{bounded} leaves with byte bounds");
 }
 
 #[test]

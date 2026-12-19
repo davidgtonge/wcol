@@ -123,7 +123,14 @@ impl SelectionMask {
 
     pub fn set_selected(&mut self, row: usize, selected: bool) {
         assert!(row < self.rows);
-        self.all_selected = false;
+        if self.all_selected {
+            // A full mask holds no words: selecting is a no-op, clearing gives it its words.
+            if selected {
+                return;
+            }
+            self.words = full_mask(self.rows);
+            self.all_selected = false;
+        }
         let word = row >> 5;
         let bit = row & 31;
         if selected {
@@ -186,5 +193,17 @@ mod tests {
         mask.set_selected(69, true);
         assert_eq!(mask.words().unwrap(), &[1, 1 << 5, 1 << 5]);
         assert_eq!(mask.selected_count(), 3);
+    }
+
+    #[test]
+    fn clearing_a_row_of_a_full_mask_keeps_the_others() {
+        let mut mask = SelectionMask::all(100);
+        mask.set_selected(5, true);
+        assert!(mask.all_selected());
+        mask.set_selected(5, false);
+        assert_eq!(mask.selected_count(), 99);
+        assert!(!mask.is_selected(5));
+        assert!(mask.is_selected(4) && mask.is_selected(99));
+        assert_eq!(mask.words().unwrap()[3], (1 << 4) - 1);
     }
 }

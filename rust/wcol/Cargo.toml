@@ -27,7 +27,10 @@ compact-parquet-thrift = "0.4.0"
 default = []
 alloc-track-native = []
 gzip = ["wcol-exec/gzip"]
-native = []
+# Parquet ZSTD pages, libzstd's C. On in every native build, which has a C compiler at hand; the
+# reducer server, built for musl from no features, leaves it off.
+zstd = ["wcol-exec/zstd"]
+native = ["zstd"]
 # Portable SIMD in scanner v2. Requires nightly-2026-05-01.
 simd = ["wcol-exec/simd"]
 

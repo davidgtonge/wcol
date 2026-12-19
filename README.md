@@ -59,7 +59,9 @@ npm run lint:rust      # rustfmt and clippy
 
 `npm run build:browser` builds a demo page into `dist/browser` (after `npm run build:wasm`): drop a Parquet file on it or give its URL, and it plans and runs SQL in a Web Worker with the same planner, runner and Wasm, within a memory budget it does not spill past. `npm run serve:browser` serves it at http://localhost:8790/, with `data/` at `/data/`. `npm run clickbench:browser` runs the ClickBench queries the same way in Node and checks them against DuckDB.
 
-`npm run build:node-wasm:gzip` builds the scan Wasm with Parquet gzip pages (codec 2, Common Crawl URL index through CC-MAIN-2025-33). The default node Wasm is Snappy-only, which is what keeps it inside its size budget. The decoder is the `gzip` feature of `wcol-parquet`, on by default there: `cargo test -p wcol-parquet` tests it, and `--no-default-features` tests without it. Zstd pages (codec 6, Common Crawl from CC-MAIN-2026-30) do not decode yet.
+`npm run build:node-wasm:gzip` builds the scan Wasm with Parquet gzip pages (codec 2, Common Crawl URL index through CC-MAIN-2025-33), and `npm run build:node-wasm:zstd` with ZSTD pages (codec 6, Common Crawl from CC-MAIN-2026-30); `node scripts/build-split-wasm.mjs node gzip,zstd` builds both. The default node Wasm is Snappy-only, which is what keeps it inside its size budget. The decoders are the `gzip` and `zstd` features of `wcol-parquet`, on by default there: `cargo test -p wcol-parquet` tests them, and `--no-default-features` tests without them. Native builds (`wcol`'s `native` feature) decode ZSTD too; the reducer server does not scan, and leaves it off.
+
+ZSTD is libzstd, C that the `cc` crate compiles, so a build with it needs a C compiler for its target. Natively that is the system's. For the Wasm it is a clang with the WebAssembly backend, which Apple's lacks: on macOS, `brew install llvm`, which the build script then uses; on Ubuntu, `apt-get install clang llvm`. Elsewhere, set `CC_wasm32_unknown_unknown` and `AR_wasm32_unknown_unknown` to a clang and its llvm-ar.
 
 ## Deploy to Cloudflare
 

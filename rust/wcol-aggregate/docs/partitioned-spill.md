@@ -69,7 +69,10 @@ partitioning never changes which partition outputs a group.
   ungrouped `an_ungrouped_distinct_count_is_output_once_from_partitions_mostly_empty`), they
   cover:
   - a heavy group arriving first, last, and spread over three streams;
-  - tables of 3, 8 and 40 pairs;
+  - tables of 3, 8 and 40 pairs, the last with arenas at their least and blocks of twice the
+    bytes a table of every pair holds: the receiving table spills, and no rebuild splits but
+    the string pairs' whose heavy group comes last, weighed by a first segment that holds few
+    of its pairs (`spill::projected`);
   - real hashes, and one hash for every key;
   - medium groups whose pairs leave most children empty;
   - unranked, and ranked by the distinct count.
@@ -253,8 +256,9 @@ a reducer prefers, near the cache; its target, which `bytes_for` counts, is the 
   changes: a native pool refuses what it does not have, and a Durable Object grants within the
   target it reserved.
 - Tests: `a_rebuild_grows_its_table_into_the_blocks_budget_before_it_splits` (no budget
-  splits, room for a partition never splits, a refusing host splits); the sim checks every
-  step against `bytes_for`, the floor and the grants.
+  splits, room for a partition never splits though a partition holds more groups than the
+  config's table, a refusing host splits); the sim checks every step against `bytes_for`, the
+  floor and the grants.
 
 ## A receiving table grows into the blocks' budget until its first spill
 
@@ -267,7 +271,7 @@ and Q34's 1.6 (CI counters, arm64).
 - Before its first spill, a receiving table grows past the config's size, doubling, into half
   of what it and the blocks share (`receiving_room`): with `TABLE_PART` 4, half the target.
   Groups that fit never spill.
-- Groups that do not spill once from there. A spill writes fewer bytes than the table holds
+- Groups that do not fit spill once from there. A spill writes fewer bytes than the table holds
   (no index or slack: Q32 about 24 bytes a group spilled, 31 in the table), so the blocks keep
   that spill. The spill gives the blocks what the table held past the config's size, and the
   table reopens at that size (`give_back`): later fillings spill as before, and the blocks hold
@@ -278,10 +282,15 @@ and Q34's 1.6 (CI counters, arm64).
   inserted again in the rebuild.
 - Also tried: a room sized so the first spill's estimated bytes just fit the blocks, rather
   than half. It grew the table further, for the same counters at 12 GiB and more memory.
-- Tests: `a_receiving_table_grows_into_the_blocks_budget_until_its_first_spill` (no budget
-  spills; a budget that the groups' blocks fit but the table does not spills, with nothing on
-  the host; room for every group never spills). It fails without either the growth or the
-  give-back; without the give-back, the sim's check of grants fails too.
+- Tests: `a_receiving_table_grows_into_the_blocks_budget_until_its_first_spill`, for packed
+  keys, string keys and sketches, their arenas at their least (no budget spills; a budget that
+  the groups' blocks fit but the table does not spills, its table past a quarter of the one
+  that holds every group, with nothing on the host; room for every group never spills). It
+  fails without the growth, and without the give-back, whose blocks then reach the host; a
+  give-back that moves the grant but keeps the grown table fails the sim's check of
+  `bytes_for`. Unit tests reopen a table whose widest columns leave the config's arenas too
+  little at its opening size (`give_back`'s last case), and grow a key arena that cannot double
+  to the largest a table indexes rather than fail.
 
 ## Left for later steps
 

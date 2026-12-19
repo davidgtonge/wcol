@@ -115,8 +115,9 @@ pub struct Config {
     /// write to the host: a run's blocks stay in memory while these hold one more, and the rest
     /// of the run goes to the host. A rebuild reads a block in memory where it lies, as it reads
     /// one the host fills. 0 writes every block to the host. A rebuild's table may take what
-    /// the blocks leave of these bytes, past the config's size, and a receiving table half of
-    /// them before its first spill.
+    /// the blocks leave of these bytes, past the config's size; before its first spill, a
+    /// receiving table may take half of what they and the config's table add up to, when that
+    /// is more than the config's table ([`receiving_room`]).
     pub block_memory: usize,
     /// The query's LIMIT, from the reducer's spec.
     pub limit: Limit,
@@ -604,7 +605,9 @@ pub struct Reducer {
     passed_rows: u64,
     table: GroupTable,
     /// Bytes the table and `ws.order` may hold: the floor's, the table at its opening size with
-    /// every column at its widest, and the extra bytes of every growth the host granted.
+    /// every column at its widest, and the extra bytes of every growth, granted by the host or,
+    /// in a rebuild, moved from the blocks' grant; less what the first spill gave the blocks
+    /// ([`give_back`]).
     held: usize,
     /// Spilled blocks kept in memory.
     blocks: spill::Blocks,
@@ -1254,9 +1257,10 @@ fn ask_to_grow(r: &mut Reducer, part: Part) -> Result<(), Error> {
     // not fit: the table spills there rather than fail.
     let fits = |to| Ok::<_, Error>(size(to).is_ok_and(|held| held <= room));
     let to = match (past, fits(to)?) {
-        // Past the config's size, grow only when the room holds the partition at the rate its
-        // groups have filled the table: a growth that holds less only takes what kept blocks
-        // free, which the split then writes to the host instead.
+        // Past the config's size, a rebuild grows only when the room holds the partition at the
+        // rate its groups have filled the table: a growth that holds less only takes what kept
+        // blocks free, which the split then writes to the host instead. A receiving table has
+        // no partition to project: this holds its size against its room.
         (true, _) if spill::projected(r, size(have)?) > room => have,
         (_, true) => to,
         // The table at `have` fits.

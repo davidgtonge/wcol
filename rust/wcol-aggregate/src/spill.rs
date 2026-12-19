@@ -225,9 +225,10 @@ enum Place {
     Ask(usize),
 }
 
-/// [`Config::block_memory`] is shared by the blocks kept in memory and a rebuild's table past
-/// the config's size (`most_held`), so that the two stay within [`Reducer::bytes_for`]
-/// together: what it leaves the one when the other holds `taken`.
+/// [`Config::block_memory`] is shared by the blocks kept in memory and a table past the
+/// config's size (`most_held`), a rebuild's or a receiving one's before its first spill, so
+/// that the two stay within [`Reducer::bytes_for`] together: what it leaves the one when the
+/// other holds `taken`.
 ///
 /// [`Config::block_memory`]: crate::Config::block_memory
 pub(crate) fn block_budget(r: &Reducer, taken: usize) -> usize {
@@ -236,7 +237,7 @@ pub(crate) fn block_budget(r: &Reducer, taken: usize) -> usize {
 
 /// Where a run's next block goes: memory, while the bytes granted hold a spill block more and
 /// the list's room for it ([`list_bytes`]); short of them, ask the host for twice what it
-/// granted, as the table grows, up to what [`block_budget`] leaves past a rebuild's table;
+/// granted, as the table grows, up to what [`block_budget`] leaves past the table;
 /// past that, or refused, the host. Nothing a spill does frees a kept block, and a refusal
 /// holds for the rest of the run, so once a block goes to the host the rest of its run does:
 /// the host holds a suffix of each run.
@@ -680,6 +681,8 @@ pub(crate) fn sealed(
         end = offset;
     }
     clear(&mut r.table);
+    // Only the receiving reducer's first spill gives anything back: from it on, a receiving
+    // table grows no further than `most_held` (`receiving_room`).
     if let Then::Receive = then {
         give_back(r)?;
     }

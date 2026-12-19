@@ -99,6 +99,47 @@ fn a_long_value_matches_as_a_short_one_does() {
     }
 }
 
+/// A pattern ending in `.*$` matches as the same pattern ending in `.*?$` does, through
+/// which the backtracker steps: on to the value's end, its groups as they were, and past a
+/// line break, where `.` stops, as the whole pattern does. Only `.*$` outside any group, with
+/// `.` any codepoint but a line break, is left to run on to the end.
+#[test]
+fn a_trailing_dot_star_end_matches_as_stepping_through_it_does() {
+    let long = format!("http://a.com/{}", "é".repeat(2000));
+    let values = [
+        "",
+        "abc",
+        "xbcy",
+        "http://www.a.com/b/c",
+        "http://a.com/x\ny",
+        "a\nb",
+        "ab\n",
+        "\nab",
+        "é/bé",
+        &long,
+    ];
+    for (pattern, replacement) in [
+        (HOST, r"\1"),
+        ("b(c)?.*$", r"[\0\1]"),
+        (".*$", "X"),
+        ("(a|b).*$", r"<\1>"),
+    ] {
+        let mut trimmed = Replace::new(pattern, replacement).unwrap();
+        assert!(trimmed.to_end, "{pattern}");
+        let mut stepped = Replace::new(&pattern.replace(".*$", ".*?$"), replacement).unwrap();
+        assert!(!stepped.to_end, "{pattern}");
+        for value in values {
+            let (mut a, mut b) = (Vec::new(), Vec::new());
+            trimmed.replace_into(value, &mut a);
+            stepped.replace_into(value, &mut b);
+            assert_eq!(a, b, "{pattern} on {value:?}");
+        }
+    }
+    for pattern in ["(.*$)", "(?m)a.*$", "(?s)a.*$", "a.*", "a.+$", "a.*?$"] {
+        assert!(!Replace::new(pattern, "").unwrap().to_end, "{pattern}");
+    }
+}
+
 /// What [`REGEX_BYTES`] counts on: at most `PATTERN_BYTES / 16` states, a visited set within
 /// [`VISITED_BYTES`] that takes values up to `8 * VISITED_BYTES / states` bytes, and a PikeVM
 /// cache within 512 bytes a state, for patterns heavy in groups and branches.
@@ -107,10 +148,12 @@ fn a_pattern_holds_within_its_bound() {
     assert!(Replace::new(".{100}", "").is_err());
     for pattern in [HOST, "((a)|(b)|(c)|(d)|(e)|(f)|(g)|(h))*z", "(?:a?){40}z"] {
         let mut replace = Replace::new(pattern, "").unwrap();
-        let states = replace.backtracker.get_nfa().states().len();
+        let states = replace.pikevm.get_nfa().states().len();
         assert!(states <= PATTERN_BYTES / 16, "{pattern}");
+        let backtracked = replace.backtracker.get_nfa().states().len();
+        assert!(backtracked <= states, "{pattern}");
         let longest = replace.backtracker.max_haystack_len();
-        assert_eq!(longest, 8 * VISITED_BYTES / states - 1, "{pattern}");
+        assert_eq!(longest, 8 * VISITED_BYTES / backtracked - 1, "{pattern}");
         for len in [longest, 4 * longest] {
             assert_eq!(replace.find(&"a".repeat(len)), None);
             // With no match the stack is empty: the visited set alone.

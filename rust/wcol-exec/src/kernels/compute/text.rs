@@ -12,6 +12,7 @@ use regex_automata::nfa::thompson::pikevm::{self, PikeVM};
 use regex_automata::nfa::thompson::{self, NFA};
 use regex_automata::util::primitives::NonMaxUsize;
 use regex_automata::{Input, PatternID};
+use regex_syntax::hir::{Dot, Hir, HirKind, Look, Repetition};
 use wcol_aggregate::Fold;
 use wcol_data::catalog::CatalogColumn;
 use wcol_data::mask::is_set;
@@ -33,7 +34,8 @@ const MAX_GROUPS: usize = 10;
 /// 40 states) and the PikeVM, whose memory does not grow with the value, the longer ones.
 /// `regex` sets 256 KiB, with which one 40 KB value took a 25 MB stack.
 const VISITED_BYTES: usize = 4 * 1024;
-/// The most a compiled pattern holds. Its NFA, at most [`PATTERN_BYTES`]. The PikeVM's cache:
+/// The most a compiled pattern holds. Its NFAs, at most [`PATTERN_BYTES`] each: the pattern's,
+/// and, when it ends in `.*$`, the backtracker's of the rest ([`Replace::to_end`]). The PikeVM's cache:
 /// two sets of states, each 8 bytes and a slot table of 8 bytes a slot (two a group) for each
 /// state, and a stack of at most two 16-byte frames a state, so under 512 bytes a state. The
 /// backtracker's visited set, and its stack of at most a 16-byte frame for each of the set's
@@ -41,7 +43,7 @@ const VISITED_BYTES: usize = 4 * 1024;
 /// pushed at most once a position. A buffer that grows doubles and holds its old one while it
 /// copies, so the backtracker's are counted three times.
 pub const REGEX_BYTES: usize =
-    PATTERN_BYTES + 512 * (PATTERN_BYTES / 16) + 3 * (VISITED_BYTES + 8 * VISITED_BYTES * 16);
+    2 * PATTERN_BYTES + 512 * (PATTERN_BYTES / 16) + 3 * (VISITED_BYTES + 8 * VISITED_BYTES * 16);
 
 /// `REGEXP_REPLACE(text, pattern, replacement)`: the first match replaced, as RE2 rewrites it.
 pub struct Replace {
@@ -53,6 +55,10 @@ pub struct Replace {
     slots: Box<[Option<NonMaxUsize>]>,
     rewrite: Vec<Part>,
     growth: Growth,
+    /// The pattern ends in `.*$`, which the backtracker's NFA leaves out: on a value with no
+    /// line break, `.*$` matches all that follows the rest's match, so the match runs on to the
+    /// value's end, and stepping through it a codepoint at a time would find only that.
+    to_end: bool,
 }
 
 /// A piece of a rewrite: text as written, or a group of the match (0 is the whole match).
@@ -114,9 +120,17 @@ impl Replace {
                 MAX_GROUPS - 1
             ));
         }
+        let head = before_dot_star_end(pattern);
+        let backtracked = match &head {
+            Some(head) => NFA::compiler()
+                .configure(thompson::Config::new().nfa_size_limit(Some(PATTERN_BYTES)))
+                .build_from_hir(head)
+                .map_err(error)?,
+            None => nfa.clone(),
+        };
         let backtracker = BoundedBacktracker::builder()
             .configure(backtrack::Config::new().visited_capacity(VISITED_BYTES))
-            .build_from_nfa(nfa.clone())
+            .build_from_nfa(backtracked)
             .map_err(error)?;
         let pikevm = PikeVM::new_from_nfa(nfa.clone()).map_err(error)?;
         Ok(Self {
@@ -127,16 +141,24 @@ impl Replace {
             slots: vec![None; nfa.group_info().slot_len()].into(),
             rewrite: rewrite(replacement, groups)?,
             growth: Growth::of(replacement),
+            to_end: head.is_some(),
         })
     }
 
     /// Where the first match in `value` lies, if any; `slots` then hold its groups.
     fn find(&mut self, value: &str) -> Option<(usize, usize)> {
         let input = Input::new(value);
-        let found = if value.len() <= self.backtracker.max_haystack_len() {
-            self.backtracker
+        let backtracks = value.len() <= self.backtracker.max_haystack_len()
+            && !(self.to_end && value.as_bytes().contains(&b'\n'));
+        let found = if backtracks {
+            let found = self
+                .backtracker
                 .try_search_slots(&mut self.backtracker_cache, &input, &mut self.slots)
-                .expect("the backtracker searches a value up to its max_haystack_len")
+                .expect("the backtracker searches a value up to its max_haystack_len");
+            if self.to_end && found.is_some() {
+                self.slots[1] = NonMaxUsize::new(value.len());
+            }
+            found
         } else {
             self.pikevm
                 .search_slots(&mut self.pikevm_cache, &input, &mut self.slots)
@@ -173,6 +195,26 @@ impl Replace {
         }
         out.extend_from_slice(&bytes[end..]);
     }
+}
+
+/// `pattern` without the `.*$` it ends in, outside any group, with `.` any codepoint but a line
+/// break, as by default. Its groups are the pattern's, and on a value with no line break its
+/// first match is the pattern's, up to where `.*$` takes over.
+fn before_dot_star_end(pattern: &str) -> Option<Hir> {
+    let hir = regex_automata::util::syntax::parse(pattern).ok()?;
+    let HirKind::Concat(parts) = hir.kind() else {
+        return None;
+    };
+    let [head @ .., dot_star, end] = parts.as_slice() else {
+        return None;
+    };
+    let any = Hir::repetition(Repetition {
+        min: 0,
+        max: None,
+        greedy: true,
+        sub: Box::new(Hir::dot(Dot::AnyCharExceptLF)),
+    });
+    (*dot_star == any && *end == Hir::look(Look::End)).then(|| Hir::concat(head.to_vec()))
 }
 
 /// `replacement` as RE2 reads a rewrite: `\0` to `\9` name the match and its groups, of which

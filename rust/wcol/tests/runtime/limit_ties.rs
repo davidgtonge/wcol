@@ -222,11 +222,12 @@ fn a_ranked_count_keeps_the_same_tied_groups_resident_or_spilled() {
 
 /// A LIMIT with no ORDER BY may keep any of the groups: each reducer, holding its groups whole,
 /// sends the root only `skip + fetch` of them, resident or spilled, each as the whole query has
-/// it.
+/// it. Its first group key is text: under an integer one the scans keep the smallest groups
+/// instead (the next test).
 #[test]
 fn an_unordered_limit_sends_the_root_only_as_many_whole_groups() {
     let file = std::fs::read(fixture_path(TIES)).unwrap();
-    let grouped = "SELECT k, v, COUNT(*) AS c FROM t GROUP BY k, v";
+    let grouped = "SELECT v, k, COUNT(*) AS c FROM t GROUP BY v, k";
     let whole = job(&capped_json_body(grouped, 100_000), &[&file], 3);
     let all = json_rows(&native_answer(&file, &whole, Order::Tiers), false);
     let root_bytes = |plan: &JobPlan, executor| {
@@ -265,6 +266,40 @@ fn an_unordered_limit_sends_the_root_only_as_many_whole_groups() {
             assert_eq!(spilled, spills, "{case}");
             // Two reducers send 7 groups each, of the fixture's thousands.
             assert!(bytes * 50 < every, "{case}: {bytes} of {every} bytes");
+        }
+    }
+}
+
+/// A LIMIT with no ORDER BY whose first group key is an integer keeps the smallest groups by
+/// key, NULLs last, as a LIMIT under ORDER BY the group keys does: each scan drops the rows of
+/// groups past its `skip + fetch` least first key parts, and the groups kept are whole, resident
+/// or spilled. The fixture ties groups on the first key and holds NULLs in both.
+#[test]
+fn an_unordered_limit_by_an_integer_key_keeps_the_smallest_whole_groups() {
+    let file = std::fs::read(fixture_path(TIES)).unwrap();
+    let grouped = "SELECT k, v, COUNT(*) AS c FROM t GROUP BY k, v";
+    let whole = job(&capped_json_body(grouped, 100_000), &[&file], 3);
+    let mut all: Vec<serde_json::Value> =
+        json_rows(&native_answer(&file, &whole, Order::Tiers), false)
+            .iter()
+            .map(|row| serde_json::from_str(row).unwrap())
+            .collect();
+    all.sort_by_key(|row| {
+        let k = row[0].as_i64().or_else(|| row[0].as_str()?.parse().ok());
+        let v = row[1].as_str().map(str::to_owned);
+        (k.is_none(), k, v.is_none(), v)
+    });
+    let smallest: Vec<String> = all[3..7].iter().map(|row| row.to_string()).collect();
+    for sql in [
+        format!("{grouped} LIMIT 4 OFFSET 3"),
+        format!("{grouped} ORDER BY k, v LIMIT 4 OFFSET 3"),
+    ] {
+        for hints in [r#","hashReducers":2"#, SPILLED] {
+            let plan = json_job(&file, &sql, 3, hints);
+            for executor in executors() {
+                let rows = json_rows(&native_answer(&file, &plan, executor), false);
+                assert_eq!(rows, smallest, "{sql}, {hints}, {executor:?}");
+            }
         }
     }
 }

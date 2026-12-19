@@ -72,6 +72,7 @@ fn count_by(column: u32, partitions: u32) -> ScanOutput {
         partitions,
         route: Route::Key,
         table_bytes: 4 << 20,
+        smallest: None,
     }])
 }
 
@@ -150,6 +151,7 @@ fn every_output_round_trips() {
             partitions: 4,
             route: Route::Group,
             table_bytes: 2 << 20,
+            smallest: None,
         })
         .collect(),
     );

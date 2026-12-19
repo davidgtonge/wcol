@@ -137,7 +137,7 @@ pub fn file_answer(path: &Path, sql: &str, batch_rows: u32) -> Result<String, St
         min_bytes_per_node: None,
         hash_reducers: None,
     };
-    let job = native_job::plan(&request)?;
+    let job = native_job::plan(&request).map_err(|err| err.as_str().to_owned())?;
     let executor = Executor::Single(Order::Tiers);
     let run = run_job(
         &[Source::File(&file)],

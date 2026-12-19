@@ -73,7 +73,9 @@ impl Regex {
     /// set grow, doubling, to what the longest value searched needs, within [`REGEX_BYTES`].
     fn compiled(pattern: &str, captures: WhichCaptures) -> Result<Self, String> {
         let error = |err: &dyn std::fmt::Display| format!("regular expression {pattern:?}: {err}");
-        let hir = syntax::parse(pattern).map_err(|err| error(&err))?;
+        // Worded as the NFA compiler words it: formatting the syntax error itself links its
+        // notation, about 17 KB of each Wasm.
+        let hir = syntax::parse(pattern).map_err(|_| error(&"error parsing pattern"))?;
         let config = (thompson::Config::new())
             .nfa_size_limit(Some(PATTERN_BYTES))
             .which_captures(captures);
@@ -115,29 +117,25 @@ impl Regex {
         slots: &mut [Option<NonMaxUsize>],
     ) -> Option<PatternID> {
         let value = input.haystack();
-        if value.len() > self.backtracker.max_haystack_len() {
-            return self
-                .pikevm
-                .search_slots(&mut self.pikevm_cache, input, slots);
+        if value.len() <= self.backtracker.max_haystack_len() {
+            let found = self
+                .backtracker
+                .try_search_slots(&mut self.backtracker_cache, input, slots)
+                .expect("the backtracker searches a value up to its max_haystack_len");
+            // Where the rest matches, `.*$` runs on to the end unless a line break stops `.`:
+            // the whole pattern decides then. Where the rest does not, neither does the pattern.
+            if !self.to_end || found.is_none() {
+                return found;
+            }
+            if !value.contains(&b'\n') {
+                if let Some(end) = slots.get_mut(1) {
+                    *end = NonMaxUsize::new(value.len());
+                }
+                return found;
+            }
         }
-        let found = self
-            .backtracker
-            .try_search_slots(&mut self.backtracker_cache, input, slots)
-            .expect("the backtracker searches a value up to its max_haystack_len");
-        if !self.to_end || found.is_none() {
-            return found;
-        }
-        // Where the rest matches, `.*$` runs on to the end, unless a line break stops `.`: the
-        // whole pattern decides then. Where it does not, neither does the pattern.
-        if value.contains(&b'\n') {
-            return self
-                .pikevm
-                .search_slots(&mut self.pikevm_cache, input, slots);
-        }
-        if let Some(end) = slots.get_mut(1) {
-            *end = NonMaxUsize::new(value.len());
-        }
-        found
+        self.pikevm
+            .search_slots(&mut self.pikevm_cache, input, slots)
     }
 }
 

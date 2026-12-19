@@ -46,14 +46,14 @@ function record(change: Partial<GraphJobRecord> = {}): GraphJobRecord {
 describe("decideRetry", () => {
   it("fails at once on a failure that another attempt would meet again", () => {
     for (const errorClass of ["refused", "bad_input", "bug"] as const) {
-      assert.deepEqual(decideRetry(record(), errorClass), { kind: "fail", exhausted: false });
+      assert.deepEqual(decideRetry(record(), errorClass), { kind: "fail" });
     }
   });
 
   it("retries an infrastructure failure until the attempts run out", () => {
     assert.deepEqual(decideRetry(record({ failedAttempts: 1 }), "retryable"), { kind: "attempt" });
-    assert.deepEqual(decideRetry(record({ failedAttempts: MAX_ATTEMPTS }), "retryable"), { kind: "fail", exhausted: true });
-    assert.deepEqual(decideRetry(record({ executionAttempt: MAX_ATTEMPTS }), "retryable"), { kind: "fail", exhausted: true });
+    assert.deepEqual(decideRetry(record({ failedAttempts: MAX_ATTEMPTS }), "retryable"), { kind: "fail" });
+    assert.deepEqual(decideRetry(record({ executionAttempt: MAX_ATTEMPTS }), "retryable"), { kind: "fail" });
   });
 
   it("finishes a publication that began, whatever the attempts used, rather than running another", () => {
@@ -171,7 +171,7 @@ describe("an attempt's writes to its job", () => {
   it("count each failure once, and fail the job when the attempts run out", async () => {
     const { ctx, job } = coordinator(record({ executionAttempt: MAX_ATTEMPTS, failedAttempts: MAX_ATTEMPTS - 1 }));
     const next = await recordFailure(ctx, "job", MAX_ATTEMPTS, new Error("connection reset"));
-    assert.deepEqual(next, { kind: "fail", exhausted: true });
+    assert.deepEqual(next, { kind: "fail" });
     assert.equal(job().state, "failed");
     assert.equal(job().failedAttempts, MAX_ATTEMPTS);
     assert.equal(job().error, `failed after ${MAX_ATTEMPTS} attempts: connection reset`);
@@ -195,14 +195,18 @@ describe("an attempt's writes to its job", () => {
     const { ctx, job } = coordinator(record());
     await recordFailure(ctx, "job", 1, new WcolError("bad_input", "x".repeat(100_000)));
     assert.equal(job().error?.length, 500);
+    const last = coordinator(record({ executionAttempt: MAX_ATTEMPTS, failedAttempts: MAX_ATTEMPTS - 1 }));
+    await recordFailure(last.ctx, "job", MAX_ATTEMPTS, new Error("x".repeat(100_000)));
+    assert.equal(last.job().error?.length, 500);
+    assert.match(last.job().error ?? "", /^failed after 3 attempts: x/);
   });
 
   it("fail the job at once on a stall, whoever records it", async () => {
     const stall = new WcolError("bug", "stalled: no task progress for 1000ms");
     const { ctx, job } = coordinator(record());
-    assert.deepEqual(await recordFailure(ctx, "job", 1, stall), { kind: "fail", exhausted: false });
+    assert.deepEqual(await recordFailure(ctx, "job", 1, stall), { kind: "fail" });
     // The attempt's abort then fails it again: the job stays failed with the stall.
-    assert.deepEqual(await recordFailure(ctx, "job", 1, new Error("transport EOF")), { kind: "fail", exhausted: false });
+    assert.deepEqual(await recordFailure(ctx, "job", 1, new Error("transport EOF")), { kind: "fail" });
     assert.equal(job().state, "failed");
     assert.equal(job().error, stall.message);
     assert.equal(job().errorClass, "bug");
@@ -266,7 +270,7 @@ describe("Parquet publication", () => {
     objects.set("out/_manifest.json", JSON.stringify({ jobId: "other", parts: [{ attempt: 1, objectKey: "old", bytes: 1 }] }));
     const error = await publishParquet(ctx, job(), output, [part], 1).catch((failure: unknown) => failure);
     assert.match(String(error), /published pointer out\/_manifest.json already exists/);
-    assert.deepEqual(await recordFailure(ctx, "job", 1, error), { kind: "fail", exhausted: false });
+    assert.deepEqual(await recordFailure(ctx, "job", 1, error), { kind: "fail" });
     assert.equal(job().state, "failed");
   });
 });
@@ -295,17 +299,25 @@ describe("model publication", () => {
     objects.set("_models/segments/model.json", "{}");
     const error = await publishModel(ctx, job(), 1, model, artifact, summary).catch((failure: unknown) => failure);
     assert.match(String(error), /model segments already exists/);
-    assert.deepEqual(await recordFailure(ctx, "job", 1, error), { kind: "fail", exhausted: false });
+    assert.deepEqual(await recordFailure(ctx, "job", 1, error), { kind: "fail" });
   });
 });
 
-describe("a JSON commit", () => {
+describe("an attempt's commit", () => {
   it("stores the rows it does not answer under its own attempt, so a superseded one cannot replace them", async () => {
     const { ctx, job, objects } = coordinator(record({ kind: "json", executionAttempt: 2 }));
     const prepared = { plan: { kind: "json" }, graph: null } as unknown as Prepared;
     assert.deepEqual(await finishPrepared(ctx, job(), prepared, { outputs: [], jsonText: "[1]" }, 2, false), { kind: "json", text: "[1]" });
     assert.equal(job().resultKey, "_jobs/job/a2/result.json");
     assert.equal(objects.get("_jobs/job/a2/result.json"), "[1]");
+  });
+
+  it("answers superseded, not published, when a newer attempt holds the job", async () => {
+    const { ctx, job, objects } = coordinator(record({ executionAttempt: 2 }));
+    const prepared = { plan: { kind: "parquet", bucket: "output", prefix: "out/" }, graph: null } as unknown as Prepared;
+    assert.deepEqual(await finishPrepared(ctx, job(), prepared, { outputs: [part] }, 1, false), { kind: "superseded" });
+    assert.equal(job().state, "running");
+    assert.ok(!objects.has("out/_manifest.json"));
   });
 });
 

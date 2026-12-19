@@ -221,7 +221,7 @@ export function jobHasEnded(record: GraphJobRecord): boolean {
 }
 
 /** What follows a failed attempt. `publish`: finish publishing the manifest `publishing` names. */
-export type NextStep = { kind: "fail"; exhausted: boolean } | { kind: "attempt" } | { kind: "publish" };
+export type NextStep = { kind: "fail" } | { kind: "attempt" } | { kind: "publish" };
 
 /**
  * What follows a failure of class `errorClass` of `record`'s attempt, already counted in
@@ -236,10 +236,10 @@ export function decideRetry(record: Pick<GraphJobRecord, "executionAttempt" | "f
     case "refused":
     case "bad_input":
     case "bug":
-      return { kind: "fail", exhausted: false };
+      return { kind: "fail" };
     case "retryable":
       if (record.publishing !== undefined) return { kind: "publish" };
-      if (record.failedAttempts >= MAX_ATTEMPTS || record.executionAttempt >= MAX_ATTEMPTS) return { kind: "fail", exhausted: true };
+      if (record.failedAttempts >= MAX_ATTEMPTS || record.executionAttempt >= MAX_ATTEMPTS) return { kind: "fail" };
       return { kind: "attempt" };
   }
 }

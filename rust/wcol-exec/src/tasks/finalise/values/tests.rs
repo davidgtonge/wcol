@@ -504,7 +504,7 @@ fn values_over_aggregates_compute_and_keep_groups_before_the_limit() {
     let nan = ["1", "NULL", "0", "NULL", "NULL", "NaN", "0"];
     assert_eq!(rows(&[]), [first, nan, last]);
     let keep = CoordinatorStep::Keep(6);
-    assert_eq!(rows(&[keep.clone()]), [first, last]);
+    assert_eq!(rows(std::slice::from_ref(&keep)), [first, last]);
     // The second group kept, though the first that landed is dropped.
     let limit = CoordinatorStep::Limit {
         skip: 1,

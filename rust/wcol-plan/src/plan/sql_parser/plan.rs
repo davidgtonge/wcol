@@ -1937,8 +1937,8 @@ mod tests {
         assert_eq!(ungrouped.aggregate().unwrap().computed.len(), 2);
     }
 
-    /// What the finaliser cannot compute as DuckDB does is refused: text, rounding to tens, and
-    /// a column neither grouped nor aggregated.
+    /// What the finaliser cannot compute as DuckDB does is refused: text, rounding to tens, a
+    /// column neither grouped nor aggregated, and CASE over aggregates.
     #[test]
     fn an_expression_over_aggregates_it_cannot_compute_is_refused() {
         for sql in [
@@ -1948,6 +1948,8 @@ mod tests {
             "SELECT CounterID, round(AVG(Income), -1) FROM hits GROUP BY CounterID",
             "SELECT CounterID, COUNT(*) / Income FROM hits GROUP BY CounterID",
             "SELECT COUNT(*) + 1, URL FROM hits",
+            "SELECT CounterID, CASE WHEN COUNT(*) > 1 THEN 1 ELSE 0 END FROM hits \
+              GROUP BY CounterID",
         ] {
             assert!(
                 matches!(plan(sql), Err(PlanError::Unsupported(_))),

@@ -121,10 +121,10 @@ pub struct Config {
     /// is more than the config's table ([`receiving_room`]).
     pub block_memory: usize,
     /// Bytes of the receiving table and `ws.order`, about what a cache holds, past which the
-    /// table grows only if its rows repeat ([`bypass::Window`]): the first growth past them
-    /// decides, by what the filling saved. A table whose rows hardly repeat stays at this size
-    /// and spills each filling, while the host keeps its blocks in memory; the rebuild then
-    /// combines a partition at a time, in a table of about the partition's size.
+    /// table grows only once its keys repeat ([`bypass::Seen`]): each growth past them decides.
+    /// A table whose keys hardly repeat stays at this size and spills each filling, while the
+    /// host keeps its blocks in memory; the rebuild then combines a partition at a time, in a
+    /// table of about the partition's size.
     pub window_bytes: usize,
     /// The query's LIMIT, from the reducer's spec.
     pub limit: Limit,
@@ -621,8 +621,10 @@ pub struct Reducer {
     /// How the receiving table's filling takes rows: by key, or appended once fillings combine
     /// almost nothing ([`bypass`]).
     intake: bypass::Intake,
-    /// Whether the receiving table grows past [`Config::window_bytes`].
-    window: bypass::Window,
+    /// The prints by which the receiving table stays at [`Config::window_bytes`]; `None` once
+    /// it grows past them for good, or where it never reaches them or its groups hold states
+    /// in an arena, which every filling's spill would copy again ([`windowed`]).
+    window: Option<bypass::Seen>,
     next_run: u64,
     /// Partitions spilled and not yet output, the next to rebuild last: allocated at its most at
     /// the first spill ([`spill::most_partitions`]).
@@ -1068,9 +1070,9 @@ impl Reducer {
             held: floor_held(&config)?,
             blocks: spill::Blocks::default(),
             intake: bypass::Intake::FIRST,
-            window: match config.schema.sketches() {
-                0 => bypass::Window::Open,
-                _ => bypass::Window::Off,
+            window: match windowed(&config, &dims) {
+                true => Some(bypass::Seen::new(filled(bypass::PRINTS, 0)?)),
+                false => None,
             },
             next_run: 0,
             partitions: Vec::new(),
@@ -1296,15 +1298,19 @@ fn ask_to_grow(r: &mut Reducer, part: Part) -> Result<(), Error> {
 }
 
 /// Whether the receiving table stays at its window rather than grow to hold `need` bytes, past
-/// [`Config::window_bytes`]: the first such growth decides, by what its filling saved
-/// ([`bypass::at_window`]), and each stays only while the blocks kept in memory hold its spill
-/// ([`spill::window_fits`]).
+/// [`Config::window_bytes`]: each such growth decides, by the keys seen since the last
+/// ([`bypass::Seen::partition`]), and from the first whose keys repeat the table grows for
+/// good; it stays only while the blocks kept in memory hold its spill ([`spill::window_fits`]).
 fn stays_at_window(r: &mut Reducer, need: usize) -> bool {
     let past = need > r.config.window_bytes && matches!(r.phase, Phase::Receiving);
-    if past && r.window == bypass::Window::Open {
-        r.window = bypass::at_window(r.intake);
+    let stays = match (&mut r.window, past) {
+        (Some(seen), true) => seen.partition(),
+        _ => return false,
+    };
+    if !stays {
+        r.window = None;
     }
-    past && r.window == bypass::Window::Partition && spill::window_fits(r)
+    stays && spill::window_fits(r)
 }
 
 /// The most bytes the table and `ws.order` may hold while a growth holds `temporary` bytes of
@@ -1335,11 +1341,23 @@ fn room(r: &Reducer) -> usize {
 /// than the table holds; that spill gives back what the table held past [`most_held`]
 /// ([`give_back`]).
 fn receiving_room(r: &Reducer) -> usize {
-    let most = r.dims.most_held;
     match r.target {
-        None => most.max(most.saturating_add(r.config.block_memory) / 2),
-        Some(_) => most,
+        None => first_room(&r.config, &r.dims),
+        Some(_) => r.dims.most_held,
     }
+}
+
+/// [`receiving_room`] before the first spill, the most it reaches.
+fn first_room(config: &Config, d: &Dims) -> usize {
+    let most = d.most_held;
+    most.max(most.saturating_add(config.block_memory) / 2)
+}
+
+/// Whether a receiving table of `config` may stay at its window ([`Config::window_bytes`]): its
+/// groups hold no states in an arena, and its room reaches past the window. Only then does it
+/// keep [`bypass::Seen`]'s prints, within [`Reducer::floor_bytes`].
+fn windowed(config: &Config, d: &Dims) -> bool {
+    config.schema.sketches() == 0 && first_room(config, d) > config.window_bytes
 }
 
 /// Ask for the bytes the table needs to hold `need` for `growth`, while it holds `temporary`
@@ -1655,6 +1673,11 @@ fn bytes(config: &Config, d: &Dims, held: usize, growth: usize) -> Result<usize,
         (d.rank.map_or(0, |rank| rank.keep), size_of::<u64>()),
         (d.rank.map_or(0, |rank| rank.keep), size_of::<rank::Kept>()),
         (1, d.rank.map_or(0, |rank| rank.arena)),
+        // The prints by which the receiving table stays at its window.
+        (
+            usize::from(windowed(config, d)),
+            bypass::PRINTS * size_of::<u16>(),
+        ),
         (1, growth),
     ];
     let total = parts
@@ -2192,6 +2215,9 @@ fn apply_slice(r: &mut Reducer, f: PendingFrame) -> Result<(), Error> {
     let before = r.table.len();
     let consumed = upsert(&mut r.table, batch, &mut r.ws.ids).map_err(Error::Aggregate)?;
     let applied = upserted(r, consumed, before, to - from)?;
+    if let Some(seen) = &mut r.window {
+        seen.note(&r.ws.hashes[from..from + applied]);
+    }
     match &mut r.intake {
         bypass::Intake::ByKey { brought, saved } => {
             let ends = &r.ws.key_offsets[from..=from + applied];

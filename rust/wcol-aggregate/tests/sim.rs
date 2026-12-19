@@ -4241,6 +4241,58 @@ fn rows_that_repeat_sketches_and_blocks_on_the_host_grow_past_the_window() {
     assert_eq!(stats.at_window, 0, "{case}");
 }
 
+/// `passes` passes over `keys` keys, each once in a pass and in order, 200 to a partial: a
+/// key repeats only `keys` rows apart.
+fn passes_over(rng: &mut Rng, keys: usize, passes: usize) -> (Vec<u8>, Vec<PartialSnapshot>) {
+    let order: Vec<usize> = (0..passes).flat_map(|_| 0..keys).collect();
+    let snaps = order.chunks(200).map(|chunk| {
+        let mut snap = snapshot(rng, Keys::Numeric, chunk.len(), 1 << 30);
+        let stats: Vec<_> = snap.groups.iter().map(|g| g.stats.clone()).collect();
+        snap.groups = (chunk.iter().zip(stats.iter().cycle()))
+            .map(|(&a, stats)| PartialGroup {
+                key: vec![
+                    PartialKeyPart::Int(a as i128),
+                    PartialKeyPart::Float(0.5f64.to_bits()),
+                ],
+                stats: stats.clone(),
+            })
+            .collect();
+        snap
+    });
+    stream_of(&grouped_schema(), snaps.collect())
+}
+
+/// Keys that repeat further apart than the window holds: the table stays at its window through
+/// the first pass over them, as for keys that never repeat, and grows once they come again, so
+/// that their rows find their groups; the output is exact either way.
+#[test]
+fn keys_that_repeat_far_apart_stop_the_window_once_they_repeat() {
+    let mut rng = Rng(71);
+    let schema = grouped_schema();
+    let c = Config {
+        window_bytes: WINDOW,
+        block_memory: 4 << 20,
+        ..config(schema.clone(), 1, 1_024, 1 << 10)
+    };
+    let mut checked = |keys, passes| {
+        let (bytes, payloads) = passes_over(&mut rng, keys, passes);
+        let (expect, expect_passed) = oracle(&grouped_aggs(), &payloads);
+        let (out, stats) = run(c.clone(), vec![bytes], 1, 5_000, NEVER).unwrap();
+        let (got, passed, _) = read_output(&schema, &out);
+        let case = format!("{keys} keys, {passes} passes: {stats:?}");
+        assert_same(&got, &expect, &case);
+        assert_eq!(passed, expect_passed, "{case}");
+        (stats, case)
+    };
+    let (once, _) = checked(3_600, 1);
+    let (again, case) = checked(600, 6);
+    assert!(
+        again.at_window > 0 && 3 * again.at_window < once.at_window,
+        "{case}, {} at the window once",
+        once.at_window
+    );
+}
+
 /// An ungrouped distinct count's pairs split by their own hash from the first spill: its one
 /// group folds across all of them, ended by the last rebuilt, wherever the empty ones fall. A
 /// few values in a table of three leave most of the sixteen empty.

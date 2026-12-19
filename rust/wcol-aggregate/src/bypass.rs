@@ -18,12 +18,11 @@
 //! output: only a reducer that has spilled appends, and such a reducer spills every table it
 //! receives into. A combiner's frames are partials, which may repeat a key.
 //!
-//! The same measurement decides how large a reducer's receiving table grows ([`Window`]). The
-//! first growth past its window ([`crate::Config::window_bytes`], about a cache's worth) looks
-//! at what the filling saved so far. Under one byte in [`WINDOW`], its rows hardly repeat at a
-//! size the cache holds: the table stays at the window, and each filling spills into the
-//! partitions, which the rebuild combines a partition at a time, each in a table about its
-//! size. Otherwise the table grows as its groups need, so that its rows find their groups.
+//! A reducer's receiving table also stays at a window ([`crate::Config::window_bytes`], about a
+//! cache's worth) while its keys hardly repeat, by the prints of those it saw ([`Seen`]),
+//! which reach across fillings: each filling spills into the partitions, which the rebuild
+//! combines a partition at a time, each in a table about its size. From the first filling whose
+//! keys repeat, the table grows as its groups need, so that its rows find their groups.
 
 use crate::table::Find;
 
@@ -69,31 +68,60 @@ pub(crate) fn next(filled: Intake, saves_under: u64) -> Intake {
     }
 }
 
-/// A receiving table whose filling saved under one byte in this many by the time it reached its
-/// window stays there ([`Window::Partition`]). Were keys uniform, a filling from empty that saves
-/// this little meets an input of more than about four windows of groups: the table would grow
-/// out of the cache.
+/// A receiving table stays at its window while under one in this many of the keys it saw since
+/// its last filling there repeat one it saw before ([`Seen::partition`]). Were keys uniform, a
+/// filling meets as few repeats only in an input of more than about four windows of groups:
+/// the table would grow out of the cache.
 pub(crate) const WINDOW: u64 = 8;
 
-/// Whether a reducer's receiving table grows past its window ([`crate::Config::window_bytes`]).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Window {
-    /// Not reached: the first growth past it decides ([`at_window`]).
-    Open,
-    /// The table stays at the window, and spills each filling into the partitions, while the
-    /// blocks kept in memory hold its spill.
-    Partition,
-    /// The table grows past it as its groups need: its rows repeat, or its groups hold states in
-    /// an arena, which every filling's spill would copy again.
-    Off,
+/// Slots of [`Seen`]: 128 KiB of prints, one of each of the latest some 64K keys sampled, so
+/// some 512K rows apart.
+pub(crate) const PRINTS: usize = 1 << 16;
+
+/// [`Seen`] samples a key when these bits of its hash, past the slot's and the print's, are 0:
+/// one in eight.
+const SAMPLED: u64 = 7 << 40;
+
+/// A direct-mapped table of 16-bit prints of the hashes of the keys a receiving table saw, one
+/// in eight sampled, which tell its window ([`WINDOW`]) whether keys repeat, across fillings
+/// and further apart than its groups. A print of another key the slot held counts a repeat
+/// that is not, and a print another key overwrote misses one: either only changes where the
+/// table spills, never what it outputs.
+pub(crate) struct Seen {
+    prints: Box<[u16]>,
+    /// Keys sampled since the last filling at the window, and those whose print the table held.
+    sampled: u64,
+    repeated: u64,
 }
 
-/// Whether a table that took rows as `filling` until it reached its window stays there: when the
-/// filling saved under one byte in [`WINDOW`].
-pub(crate) fn at_window(filling: Intake) -> Window {
-    match filling {
-        Intake::ByKey { brought, saved } if saved.saturating_mul(WINDOW) >= brought => Window::Off,
-        Intake::ByKey { .. } | Intake::Append { .. } => Window::Partition,
+impl Seen {
+    /// Prints of [`PRINTS`] slots, all empty: no print is 0.
+    pub(crate) fn new(prints: Box<[u16]>) -> Self {
+        debug_assert_eq!(prints.len(), PRINTS);
+        Seen {
+            prints,
+            sampled: 0,
+            repeated: 0,
+        }
+    }
+
+    /// Note the keys of rows hashed `hashes`.
+    pub(crate) fn note(&mut self, hashes: &[u64]) {
+        for &hash in hashes.iter().filter(|&&hash| hash & SAMPLED == 0) {
+            let slot = (hash >> 16) as usize & (PRINTS - 1);
+            let print = hash as u16 | 1;
+            self.repeated += u64::from(self.prints[slot] == print);
+            self.prints[slot] = print;
+            self.sampled += 1;
+        }
+    }
+
+    /// At a filling of the window: whether the table stays there, as under one in [`WINDOW`] of
+    /// the keys sampled since the last repeated one seen before; and count from here.
+    pub(crate) fn partition(&mut self) -> bool {
+        let stays = self.repeated.saturating_mul(WINDOW) < self.sampled.max(1);
+        (self.sampled, self.repeated) = (0, 0);
+        stays
     }
 }
 
@@ -141,21 +169,72 @@ mod tests {
         assert_eq!(next(by_key(10_000, 1_000), 10), Intake::FIRST);
     }
 
-    /// A filling of uniform keys over `groups` that reaches `window` groups has brought about
-    /// `-groups * ln(1 - window / groups)` rows: about 1.15 windows of rows when the input has
-    /// four windows of groups, 1.39 when it has two.
+    /// A sampled hash of print `print` in slot `slot`.
+    fn sampled(slot: u64, print: u64) -> u64 {
+        slot << 16 | print
+    }
+
+    fn seen() -> Seen {
+        Seen::new(vec![0; PRINTS].into_boxed_slice())
+    }
+
+    /// Each filling decides by the keys sampled since the last: the table stays while under an
+    /// eighth repeat, and keys it does not sample count for nothing.
     #[test]
-    fn a_filling_saving_under_one_eighth_at_the_window_stays_there() {
-        let by_key = |brought, saved| Intake::ByKey { brought, saved };
-        // Two windows of groups: 1 - 1 / 1.39 saved, 28%.
-        assert_eq!(at_window(by_key(1_386, 386)), Window::Off);
-        // Four windows: 13%, just over an eighth.
-        assert_eq!(at_window(by_key(1_150, 150)), Window::Off);
-        assert_eq!(at_window(by_key(800, 100)), Window::Off);
-        assert_eq!(at_window(by_key(801, 100)), Window::Partition);
-        // Eight windows: 6%.
-        assert_eq!(at_window(by_key(1_067, 67)), Window::Partition);
-        assert_eq!(at_window(Intake::FIRST), Window::Off);
+    fn the_window_stays_while_under_an_eighth_of_the_keys_since_its_last_filling_repeat() {
+        let mut s = seen();
+        let first: Vec<u64> = (0..800).map(|i| sampled(i, 0x1234)).collect();
+        s.note(&first);
+        assert!(s.partition(), "800 new keys");
+        // 99 of 800 repeat: the table stays.
+        let repeats = |n: u64, from: u64| {
+            (0..800).map(move |i| match i < n {
+                true => sampled(i, 0x1234),
+                false => sampled(from + i, 0x1234),
+            })
+        };
+        s.note(&repeats(99, 1_000).collect::<Vec<_>>());
+        assert!(s.partition(), "99 of 800 repeat");
+        // 100 of 800, an eighth: it grows. Unsampled keys, repeats or not, change nothing.
+        s.note(&repeats(100, 2_000).collect::<Vec<_>>());
+        let unsampled: Vec<u64> = first.iter().map(|h| h | 1 << 40).collect();
+        s.note(&unsampled);
+        s.note(&unsampled);
+        assert!(!s.partition(), "100 of 800 repeat");
+        // No key sampled since the last filling: nothing repeated.
+        assert!(s.partition());
+        // A repeat of a key whose slot another key's print took since is missed.
+        s.note(&[
+            sampled(9_000, 0x1234),
+            sampled(9_000, 0x5678),
+            sampled(9_000, 0x1234),
+        ]);
+        assert!(s.partition());
+    }
+
+    /// Distinct keys' prints match another key's in the same slot about once in 2^15: of a
+    /// million keys, some 4 of the 125K sampled, far from the eighth that would decide.
+    #[test]
+    fn distinct_keys_seldom_repeat_a_print() {
+        let mut s = seen();
+        let mut x = 0x9e37_79b9_7f4a_7c15_u64;
+        let hashes: Vec<u64> = (0..1_000_000)
+            .map(|_| {
+                // SplitMix64.
+                x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+                let z = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                let z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+                z ^ (z >> 31)
+            })
+            .collect();
+        s.note(&hashes);
+        let (sampled, repeated) = (s.sampled, s.repeated);
+        assert!((120_000..130_000).contains(&sampled), "{sampled} sampled");
+        assert!(
+            repeated * 4_096 < sampled,
+            "{repeated} of {sampled} repeated"
+        );
+        assert!(s.partition());
     }
 
     #[test]

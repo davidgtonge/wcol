@@ -323,17 +323,27 @@ aggregated two to five times faster partitioned first, then each partition in a 
 - **The window.** `Config::window_bytes` is the receiving table's (and `ws.order`'s) size past
   which it grows only if its rows repeat: 1 MiB (`WINDOW_BYTES` in the exec's reduce config),
   about a core's L2 on CI's runners. Bytes, not groups, so long keys stay in it too.
-- **The decision.** The first growth past the window decides, by the bypass's measurement of
-  the filling so far (`bypass::at_window`). A filling that saved under one byte in eight
-  (`WINDOW`) stays at the window: with uniform keys that is an input of more than about four
-  windows of groups. Otherwise the table grows as before, and never decides again. A table that
-  never reaches its window never decides: low-cardinality reducers are unchanged.
+- **The decision.** Every growth past the window decides again, by the keys the table saw since
+  the last (`bypass::Seen`): a direct-mapped table of 16-bit prints of their hashes, one key in
+  eight sampled by hash bits, 64K slots in 128 KiB. While under one in eight (`WINDOW`) of the
+  keys sampled since the last decision repeat one whose print the slot holds, the table stays
+  at the window: with uniform keys, an input of more than about four windows of groups. From
+  the first decision that sees more, the table grows as before, for good. The prints reach
+  some 512K rows back, across windows, so keys that come again further apart than a window
+  stop the window, where the filling's own repeats would not: on a stand-in whose keys each
+  come four times far apart, a replay re-emitted 0.18 groups a group rather than 3.8. A print
+  that matches another key's, or one overwritten before its key came again, only moves where
+  the table spills; the rebuild combines whatever it spilled. A reducer whose room never
+  reaches past its window keeps no prints and never decides (`windowed`): low-cardinality
+  reducers are unchanged.
 - **At the window.** Each full window spills into the 16 partitions (`at_window` counts these
   spills), and the bypass then appends or finds by key at the window's size, as after any spill.
   The rebuild combines a partition at a time in a table opened at its opening size (previous
   section), so both the window and the rebuild's table stay near the cache.
-- **Memory.** Nothing in the accounting changes: the table holds less, and the blocks the rest,
-  within the same grants and `bytes_for`. A window spills every row rather than every group,
+- **Memory.** The prints, 128 KiB, count in the floor and `bytes_for` of a reducer that keeps
+  them (`windowed`), and are allocated once with it: nothing a row. Otherwise the table holds
+  less, and the blocks the rest, within the same grants. A window spills every row rather than
+  every group,
   which pays only while the blocks stay in memory: the table stays at its window only while the
   blocks kept in memory hold its next spill, by `place`'s rule, counted at twice the bytes the
   table holds (`spill::window_fits`; a window's records take about two thirds). Once they do
@@ -350,7 +360,10 @@ aggregated two to five times faster partitioned first, then each partition in a 
   sample with 4 reducers.
 - **Not for held states.** A reducer whose groups hold sketches or text values never stays at
   a window: every filling's spill would copy them again.
-- Tests: `bypass::tests` (the decision at two, four and eight windows of groups);
+- Tests: `bypass::tests` (each decision on the keys since the last, at an eighth; a missed
+  repeat; distinct keys' false repeats under 1 in 4096);
+  `keys_that_repeat_far_apart_stop_the_window_once_they_repeat` (exact output, the window
+  stopped in the second pass);
   `rows_that_hardly_repeat_stay_at_the_window_and_rebuild_alike` (numeric and string keys,
   fragmented, and pairs: every group checked against the oracle, nothing on the host); and
   `rows_that_repeat_sketches_and_blocks_on_the_host_grow_past_the_window` (repeating rows,

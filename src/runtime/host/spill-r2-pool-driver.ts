@@ -28,7 +28,7 @@ function readSpillAppend(wasm: PoolWasm, handle: number): Uint8Array {
 
 function completeSpill(wasm: PoolWasm, handle: number, ok: boolean): void {
   const rc = wasm.wcs_sp_spill_complete(handle, ok ? 1 : 0);
-  if (rc !== 0) throw new Error("wcs_sp_spill_complete failed");
+  if (rc !== 0) throw wasmLastError(wasm, "wcs_sp_spill_complete failed");
 }
 
 /** Spill run key in the bucket: the Rust run name under the task's prefix. */

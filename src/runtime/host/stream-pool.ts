@@ -431,7 +431,7 @@ export function createStreamPool(options: CreateStreamPoolOptions): StreamPool {
         // isolate's memory bounds them; the native pool refuses a growth its budget lacks.
         // Answered here, so growing needs no spill bucket.
         if (status & STEP_SPILL_EXEC && wasm.wcs_sp_spill_op(handle) === SPILL_OP_GROW) {
-          if (wasm.wcs_sp_spill_complete(handle, 1) !== 0) throw new Error("wcs_sp_spill_complete failed");
+          if (wasm.wcs_sp_spill_complete(handle, 1) !== 0) throw wasmLastError(wasm, "wcs_sp_spill_complete failed");
           madeProgress = true;
           continue;
         }

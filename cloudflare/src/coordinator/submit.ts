@@ -112,7 +112,7 @@ async function runClaimedAttempt(
     if (!latest) return SUPERSEDED;
     const ran =
       (await survivingRun(ctx, jobId, prepared)) ??
-      (await runPrepared(ctx, latest, prepared, attempt, options.failTaskId, renewal.stalled, options.planSpan));
+      (await runPrepared(ctx, latest, prepared, attempt, options.failTaskId, options.planSpan));
     await options.beforeCommit?.();
     return await finishPrepared(ctx, latest, prepared, ran, attempt, options.deliverInline());
   } finally {

@@ -44,24 +44,26 @@ export function untilStall(lastBeat: number, now: number, stallMs: number): numb
 }
 
 /**
- * `stalled` resolves when no task has beaten for a stall window. A stall is a bug, never
- * retried: an attempt whose infrastructure failed fails that RPC instead of going quiet.
+ * A watch over one graph run of an attempt: `stalled` resolves when none of its tasks has
+ * beaten for a stall window. A stall is a bug, never retried: an attempt whose infrastructure
+ * failed fails that RPC instead of going quiet. Only a running graph's tasks beat, so the
+ * attempt's other work (verifying what survived, planning a late read-back, its commit) is
+ * not watched: each run starts its own watch, and stops it when it ends.
  */
-export type Renewal = { stop: () => void; stalled: Promise<WcolError> };
+export type StallWatch = { stalled: Promise<WcolError>; stop: () => void };
 
-export function startRenewal(ctx: GraphJobContext, jobId: string, attempt: number): Renewal {
-  let stopped = false;
+export function watchStall(ctx: GraphJobContext, jobId: string, attempt: number): StallWatch {
   let resolveStall: (stall: WcolError) => void = () => undefined;
   const stalled = new Promise<WcolError>((resolve) => {
     resolveStall = resolve;
   });
   const { stallMs } = ctx.settings;
   const key = attemptKey(jobId, attempt);
-  // The attempt's start is its first beat.
+  // The run's start is its first beat.
   ctx.liveness.set(key, Date.now());
   const watch = (): void => {
     const lastBeat = ctx.liveness.get(key);
-    if (stopped || lastBeat === undefined) return;
+    if (lastBeat === undefined) return;
     const left = untilStall(lastBeat, Date.now(), stallMs);
     if (left > 0) {
       watchdog = setTimeout(watch, left);
@@ -70,6 +72,20 @@ export function startRenewal(ctx: GraphJobContext, jobId: string, attempt: numbe
     resolveStall(new WcolError("bug", `stalled: no task progress for ${stallMs}ms`));
   };
   let watchdog = setTimeout(watch, stallMs);
+  return {
+    stalled,
+    stop() {
+      clearTimeout(watchdog);
+      ctx.liveness.delete(key);
+    },
+  };
+}
+
+export type Renewal = { stop: () => void };
+
+/** Keep renewing `attempt`'s lease, and the job's alarm, until stopped. */
+export function startRenewal(ctx: GraphJobContext, jobId: string, attempt: number): Renewal {
+  let stopped = false;
   const timer = setInterval(() => {
     if (stopped) return;
     const renewed = updateAttempt(ctx, jobId, attempt, async (record, txn) => {
@@ -84,12 +100,9 @@ export function startRenewal(ctx: GraphJobContext, jobId: string, attempt: numbe
     });
   }, RENEW_MS);
   return {
-    stalled,
     stop() {
       stopped = true;
       clearInterval(timer);
-      clearTimeout(watchdog);
-      ctx.liveness.delete(key);
     },
   };
 }

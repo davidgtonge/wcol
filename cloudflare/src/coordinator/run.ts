@@ -16,7 +16,6 @@ import { outputBucket, planReadBack, type Prepared, readSources } from "./plan.t
 import { exportSink } from "../../../src/runtime/host/hive-upload-sink.ts";
 import { createInProcessRemote, type TaskSink } from "../../../src/runtime/host/in-process.ts";
 import type { WcolStreamWasm } from "../../../src/runtime/host/wasm-stream.ts";
-import type { WcolError } from "../../../src/runtime/error-class.ts";
 import { attemptObjectKeyJobs } from "../../../src/runtime/host/parquet-attempt-key.ts";
 import { r2BindingSession } from "../r2.ts";
 import { type GraphJobContext, type GraphJobRecord, type LiveAttempt } from "./record.ts";
@@ -26,7 +25,7 @@ import { type AttemptReport, writeAttemptTiming } from "./attempt-timing.ts";
 import { runKMeansModel } from "./kmeans.ts";
 import { abortAttempt, createNodeRemote } from "./node-remote.ts";
 import { recordFailure } from "./ledger.ts";
-import { beatingYield } from "./renewal.ts";
+import { beatingYield, watchStall } from "./renewal.ts";
 import { rememberSlots } from "./slots.ts";
 
 /** What one execution of a prepared graph produced, for `finishPrepared` to commit. */
@@ -69,7 +68,6 @@ export async function runPrepared(
   prepared: Prepared,
   attempt: number,
   failTaskId: number | undefined,
-  stalled?: Promise<WcolError>,
   planSpan?: StageSpan,
 ): Promise<GraphRun> {
   // Retry and recovery both arrive here: stop the attempt this one supersedes first.
@@ -83,7 +81,7 @@ export async function runPrepared(
   registerLive(ctx, job.jobId, attempt, prepared, report);
   let failure: unknown;
   try {
-    return await runAttempt(ctx, job, prepared, attempt, failTaskId, stalled, report);
+    return await runAttempt(ctx, job, prepared, attempt, failTaskId, report);
   } catch (error) {
     failure = error;
     throw error;
@@ -145,7 +143,6 @@ async function runAttempt(
   prepared: Prepared,
   attempt: number,
   failTaskId: number | undefined,
-  stalled: Promise<WcolError> | undefined,
   report: AttemptReport,
 ): Promise<GraphRun> {
   const wasm = await ctx.wasm.load();
@@ -169,16 +166,22 @@ async function runAttempt(
     if (graphsRun > 0) registerWork(ctx.work, attemptKey(job.jobId, attempt), graph.tasks);
     const failing = graphsRun === 0 ? failTaskId : undefined;
     graphsRun += 1;
-    const nodes = createNodeRemote({ ctx, job, prepared, graph, attempt, failTaskId: failing, stalled, report });
-    const result = await runGraph({
-      plan: graph,
-      remote: bySlot(coordinatorRemote(ctx, job, prepared, graph, attempt, wasm), nodes),
-      ...limits,
-      stalled,
-      // Recorded as the attempt's failure at once: it fails the job before the abort ends.
-      onStall: async (stall) => void (await recordFailure(ctx, job.jobId, attempt, stall)),
-      timeline: report.timeline,
-    });
+    const watch = watchStall(ctx, job.jobId, attempt);
+    let result: GraphResult;
+    try {
+      const nodes = createNodeRemote({ ctx, job, prepared, graph, attempt, failTaskId: failing, stalled: watch.stalled, report });
+      result = await runGraph({
+        plan: graph,
+        remote: bySlot(coordinatorRemote(ctx, job, prepared, graph, attempt, wasm), nodes),
+        ...limits,
+        stalled: watch.stalled,
+        // Recorded as the attempt's failure at once: it fails the job before the abort ends.
+        onStall: async (stall) => void (await recordFailure(ctx, job.jobId, attempt, stall)),
+        timeline: report.timeline,
+      });
+    } finally {
+      watch.stop();
+    }
     invoked.push(...result.invokedSlots);
     report.schedule = result.timing;
     // Logs only: how close each job comes to the finalizer's input budget.

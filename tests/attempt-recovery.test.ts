@@ -16,7 +16,8 @@ import {
   RENEW_MS,
   taskKey,
 } from "../cloudflare/src/coordinator/record.ts";
-import { startRenewal } from "../cloudflare/src/coordinator/renewal.ts";
+import { noteBeat, startRenewal, watchStall } from "../cloudflare/src/coordinator/renewal.ts";
+import { attemptKey } from "../src/runtime/coordinator/unit-claims.ts";
 import { finishPrepared } from "../cloudflare/src/coordinator/finish.ts";
 import type { Prepared } from "../cloudflare/src/coordinator/plan.ts";
 import { jobSettings } from "../cloudflare/src/coordinator/settings.ts";
@@ -431,6 +432,26 @@ describe("a stall", () => {
     stallNow(stall);
     await new Promise((resolve) => setTimeout(resolve, 0));
     assert.deepEqual(told, []);
+  });
+});
+
+describe("a stall watch", () => {
+  const ctx = { settings: { stallMs: 30 }, liveness: new Map() } as unknown as GraphJobContext;
+  const sleep = (ms: number) => new Promise<"waiting">((resolve) => setTimeout(() => resolve("waiting"), ms));
+
+  it("watches one graph run from its start, so the attempt's work before or between runs is no stall", async () => {
+    // Before the run: what survived is verified, or a late read-back is planned.
+    await sleep(60);
+    const watch = watchStall(ctx, "job", 1);
+    try {
+      assert.equal(await Promise.race([watch.stalled, sleep(10)]), "waiting");
+      noteBeat(ctx.liveness, attemptKey("job", 1));
+      assert.equal(await Promise.race([watch.stalled, sleep(25)]), "waiting");
+      assert.match((await watch.stalled).message, /^stalled: no task progress for 30ms/);
+    } finally {
+      watch.stop();
+    }
+    assert.equal(ctx.liveness.size, 0);
   });
 });
 

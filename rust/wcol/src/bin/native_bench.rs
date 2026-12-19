@@ -1,6 +1,6 @@
 //! ClickBench natively (`docs/native-host.md` stages 0 and 4): each query planned for the
 //! native host and run through `run_native` (`wcol::native_job`), its scans reading the file by
-//! byte range, on one thread in tier order or on a pool of workers. The footer is read once.
+//! byte range, on one thread in tier order or on a pool of workers.
 //!
 //! ```text
 //! cargo run --release -p wcol --features native,alloc-track-native --bin native_bench -- \
@@ -34,8 +34,10 @@
 //! - **`runs`, each timed with counting off:** its time, the process's CPU time, floors, the
 //!   most the host reserved, growths granted and refused, spilled bytes, the time tasks waited
 //!   on their spill puts and reads, workers' idle time,
-//!   and where the time went: opening the sessions, steps by task kind, the host's copies on
-//!   edges, and the rest (scheduling, reads, spill, sinks).
+//!   and where the time went: reading the footer and planning, opening the sessions, steps by
+//!   task kind, the host's copies on edges, and the rest (scheduling, reads, spill, sinks).
+//!   Each run reads the footer and plans, as each of DuckDB's executions does: DuckDB 2.0.1
+//!   keeps no Parquet metadata between them unless `parquet_metadata_cache` is set.
 //!
 //! `scripts/native-bench.ts` checks the answers against DuckDB and times it.
 
@@ -52,7 +54,7 @@ use wcol::run_native::{Executor, Memory, NativeRun, Order, Source, Threads};
 use wcol::usage::usage;
 use wcol_data::error::ErrorClass;
 use wcol_parquet::Plan;
-use wcol_plan::plan::job_plan::{JobPlan, PlanRequest};
+use wcol_plan::plan::job_plan::PlanRequest;
 
 /// Workers' batch rows (`plan-dispatch.ts`).
 const BATCH_ROWS: u32 = 32_768;
@@ -163,7 +165,7 @@ fn main() {
     let mut out = std::io::stdout().lock();
     for (query, counted) in queries.iter().zip(counted) {
         let (mut report, answer) = match counted {
-            Ok(counted) => timed(&file, &footer, counted, &args),
+            Ok(counted) => timed(&file, counted, &args),
             Err(report) => (report, None),
         };
         report.insert("name".into(), json!(query.name));
@@ -187,7 +189,6 @@ fn line(report: Map<String, Value>, answer: Option<&str>) -> String {
 struct Counted {
     body: String,
     plan_ms: f64,
-    job: JobPlan,
     memory: Value,
     answer: String,
 }
@@ -266,27 +267,31 @@ fn counted(
     Ok(Counted {
         body,
         plan_ms,
-        job,
         memory,
         answer: ran.json,
     })
 }
 
-/// Run a counted query `args.runs` times more, counting off: the report, and the answer's JSON.
-fn timed(
-    file: &File,
-    footer: &Plan,
-    counted: Counted,
-    args: &Args,
-) -> (Map<String, Value>, Option<String>) {
-    let request = request(&counted.body, footer, args);
+/// Run a counted query `args.runs` times more, counting off, each run reading the footer and
+/// planning: the report, and the answer's JSON.
+fn timed(file: &File, counted: Counted, args: &Args) -> (Map<String, Value>, Option<String>) {
     let mut runs = Vec::with_capacity(args.runs);
     for _ in 0..args.runs {
         let (started, cpu, paged) = (Instant::now(), usage().cpu, paging());
+        let footer = match footer(file) {
+            Ok(footer) => footer,
+            Err(why) => return (report("run failed", why), None),
+        };
+        let request = request(&counted.body, &footer, args);
+        let job = match plan(&request) {
+            Ok(job) => job,
+            Err(why) => return (report("plan failed", why.to_string()), None),
+        };
+        let planned = started.elapsed();
         let ran = match run_job(
             &[Source::File(file)],
             &request,
-            &counted.job,
+            &job,
             args.executor,
             args.budget,
         ) {
@@ -294,7 +299,7 @@ fn timed(
             Err(why) => return (report("run failed", why), None),
         };
         let (wall, cpu) = (started.elapsed(), usage().cpu.saturating_sub(cpu));
-        let mut timed = timing(wall, &ran.graphs);
+        let mut timed = timing(wall, planned, &ran.graphs);
         timed["cpu_ms"] = json!(ms(cpu));
         timed["paging"] = paged
             .zip(paging())
@@ -529,9 +534,9 @@ macro_rules! spill {
     }};
 }
 
-/// A run's time, spill, and split: opening the sessions, each task kind's steps, the host's
-/// copies on edges, and the rest of the wall time.
-fn timing(wall: Duration, graphs: &[GraphRun]) -> Value {
+/// A run's time, spill, and split: reading the footer and planning (`planned`), opening the
+/// sessions, each task kind's steps, the host's copies on edges, and the rest of the wall time.
+fn timing(wall: Duration, planned: Duration, graphs: &[GraphRun]) -> Value {
     let mut split = Map::new();
     let mut counted = Duration::ZERO;
     let mut add = |name: String, time: Duration| {
@@ -539,6 +544,7 @@ fn timing(wall: Duration, graphs: &[GraphRun]) -> Value {
         let at = split.entry(name).or_insert(json!(0.0));
         *at = json!(at.as_f64().unwrap_or(0.0) + ms(time));
     };
+    add("plan".into(), planned);
     for graph in graphs {
         for (op, time) in graph.kinds.iter().zip(&graph.run.step_time) {
             add(op.to_string(), *time);

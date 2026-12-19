@@ -2499,4 +2499,41 @@ mod tests {
         assert!(matches!(part, Part::Keys));
         assert_eq!(to, u32::MAX as usize);
     }
+
+    /// The receiving reducer's first spill finds its table past the config's size, every column
+    /// at its widest: the config's arenas at those widths leave too little for even the opening
+    /// groups, so the table reopens at its opening size, which the floor holds at any widths.
+    /// What it held past the config's size goes to the blocks either way.
+    #[test]
+    fn a_first_spill_at_the_widest_widths_reopens_the_table_at_its_opening_size() {
+        let schema = Schema::new(1, 0, 1, vec![spec(2, Agg::SumInt); 4]).unwrap();
+        let config = Config {
+            schema: schema.clone(),
+            inputs: 1,
+            frame_bytes: MAX_FRAME,
+            emit: None,
+            groups: 2,
+            start_groups: 1,
+            key_bytes: 4 * schema.max_key_bytes(),
+            sketch_bytes: 0,
+            io_bytes: Config::min_io_bytes(&schema),
+            block_memory: 1 << 20,
+            limit: Limit::default(),
+        };
+        let mut r = Reducer::new(config).unwrap();
+        let (groups, keys, _) = full(&r.config);
+        let widest = (schema.columns(), Widths::Widest);
+        r.table = GroupTable::new(2 * groups, keys, 0, widest, schema.packing()).unwrap();
+        let past = 1_000;
+        r.held = r.dims.most_held + past;
+        give_back(&mut r).unwrap();
+        assert_eq!((r.held, r.blocks.granted), (r.dims.most_held, past));
+        let opening = opening(&r.config, &schema);
+        let sizes = [Part::Groups, Part::Keys, Part::Sketches].map(|p| r.table.capacity(p));
+        assert_eq!(sizes, [opening.0, opening.1, opening.2]);
+        assert!(
+            opening.1 < keys,
+            "the floor holds the opening arena, not the config's"
+        );
+    }
 }

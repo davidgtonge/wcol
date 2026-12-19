@@ -49,7 +49,8 @@ export type AfterFailure = NextStep | { kind: "superseded" };
  */
 export async function recordFailure(ctx: GraphJobContext, jobId: string, attempt: number, error: unknown): Promise<AfterFailure> {
   const errorClass = classOf(error);
-  const message = errorMessage(error);
+  // The record stays a small Durable Object value, as `MAX_DO_VALUE_BYTES` asks.
+  const message = errorMessage(error).slice(0, 500);
   const decided: { step?: NextStep } = {};
   await updateAttempt(ctx, jobId, attempt, (record) => {
     record.failedAttempts += 1;

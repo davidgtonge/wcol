@@ -109,6 +109,12 @@ describe("an attempt's writes to its job", () => {
     assert.equal(job().errorClass, "retryable");
   });
 
+  it("keep a long failure's message small, as the record must stay", async () => {
+    const { ctx, job } = coordinator(record());
+    await recordFailure(ctx, "job", 1, new WcolError("bad_input", "x".repeat(100_000)));
+    assert.equal(job().error?.length, 500);
+  });
+
   it("fail the job at once on a stall, whoever records it", async () => {
     const stall = new WcolError("bug", "stalled: no task progress for 1000ms");
     const { ctx, job } = coordinator(record());

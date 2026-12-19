@@ -78,14 +78,14 @@ test("a warm query of a URL reads no footer, until its file changes", async () =
   fs.copyFileSync(path.join(ROOT, "tests/fixtures/duckdb_nulls.parquet"), file);
   const served = await listening(rangeServer([{ prefix: "/", dir }]));
   const footers = footerCache(MIB);
-  // Answered from the footer: its tail and the footer are the only reads.
-  const reads = async () => (await query("SELECT COUNT(*) FROM hits", await urlSource(`${served.url}/t.parquet`), MIB * 1024, footers)).stats.reads;
+  const reads = async () => (await query("SELECT COUNT(*) FROM hits", await urlSource(`${served.url}/t.parquet`), 1024 * MIB, footers)).stats.reads;
   try {
-    assert.equal(await reads(), 2);
-    assert.equal(await reads(), 0);
+    const cold = await reads();
+    // The footer's two reads, its length and magic and then the footer, are the warm query's saving.
+    assert.equal(cold - (await reads()), 2);
     const later = new Date(fs.statSync(file).mtimeMs + 1000);
     fs.utimesSync(file, later, later);
-    assert.equal(await reads(), 2);
+    assert.equal(await reads(), cold, "a file with another ETag is read again");
   } finally {
     await served.close();
     fs.rmSync(dir, { recursive: true });

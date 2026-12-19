@@ -29,14 +29,15 @@
 //! hold, every held state valid, of its aggregate's kind and in its place, and every input one
 //! its aggregates read.
 //! Hashes are not checked: that would cost the hashing they save. A wrong one splits its key's
-//! group in two, and harms nothing else. [`decode_rows`] reads a Raw frame's rows as the states
-//! of groups of a row each, so a reducer applies either kind as it applies a States frame.
+//! group in two, and harms nothing else. A reducer merges either kind's rows where they lie
+//! ([`Header::partials`]): a Raw frame's, each the states of its own values alone.
 
 use core::ops::Range;
 
 use crate::agg::{self, Agg, MAX_COUNT};
 use crate::arena::{self, Arena, Slot};
 use crate::bytes::{copy_short, le_u32, le_u64};
+use crate::columns::Partials;
 use crate::pack::{Fixed, Packing};
 use crate::raw;
 use crate::schema::{fnv, is_canonical_key, packed_key_check, Schema};
@@ -106,6 +107,29 @@ impl Header {
         match self.kind {
             Kind::States => &payload[self.tail.0..self.tail.1],
             Kind::Raw => &[],
+        }
+    }
+
+    /// A Raw frame's inputs, of `schema`'s aggregates; `None` for a States frame.
+    pub fn inputs<'a>(&self, payload: &'a [u8], schema: &Schema) -> Option<raw::Inputs<'a>> {
+        let section = &payload[self.tail.0..self.tail.1];
+        let inputs = raw::Inputs::new(section, self.rows, schema.aggs().len());
+        (self.kind == Kind::Raw).then_some(inputs)
+    }
+
+    /// The states of the frame's rows from `from` on, where they lie: a States frame's rows of
+    /// words, or a Raw frame's inputs, `all` a presence of every row at least as long as the
+    /// rows a merge reads.
+    pub(crate) fn partials<'a>(
+        &self,
+        payload: &'a [u8],
+        schema: &Schema,
+        from: usize,
+        all: &'a [u8],
+    ) -> Partials<'a> {
+        match self.inputs(payload, schema) {
+            None => Partials::Frame(&payload[HEADER + 8 * schema.row_words() * from..self.hashes]),
+            Some(inputs) => Partials::Raw { inputs, from, all },
         }
     }
 }
@@ -764,20 +788,17 @@ fn held_end(
     }
 }
 
-/// Copy rows `rows` of `payload`, which [`open`] accepted as `header`: their key offsets into
-/// the frame's keys ([`Header::keys`]) to `key_offsets`, their keys' hashes to `hashes`, and
-/// their states to `out`: a Raw frame's rows as the states of groups of a row each
-/// ([`raw::decode`]).
-pub fn decode_rows(
+/// Copy rows `rows`' key offsets into the frame's keys ([`Header::keys`]) to `key_offsets`,
+/// and their keys' hashes to `hashes`, from `payload`, which [`open`] accepted as `header`.
+/// Their states are read where they lie ([`Header::partials`]).
+pub fn decode_keys(
     payload: &[u8],
     schema: &Schema,
     header: &Header,
     rows: Range<usize>,
     key_offsets: &mut [u32],
     hashes: &mut [u64],
-    out: &mut [u64],
 ) {
-    let rw = schema.row_words();
     let hash_bytes = &payload[header.hashes + 8 * rows.start..][..8 * rows.len()];
     for (h, b) in hashes.iter_mut().zip(hash_bytes.chunks_exact(8)) {
         *h = le_u64(b, 0);
@@ -799,17 +820,79 @@ pub fn decode_rows(
         // `open` refuses canonical keys without their offsets.
         (None, Packing::Canonical) => {}
     }
-    match header.kind {
-        Kind::States => {
-            let words = &payload[HEADER + 8 * rw * rows.start..][..8 * rw * rows.len()];
-            for (w, b) in out.iter_mut().zip(words.chunks_exact(8)) {
-                *w = le_u64(b, 0);
+}
+
+/// A frame's groups read where they lie, from a frame [`open`] accepted: each key and hash in
+/// place, and a States frame's row read into `row` when asked ([`Rows::row`]).
+pub struct Groups<'a> {
+    payload: &'a [u8],
+    header: Header,
+    /// A packed key's length; `None` when the frame holds its keys' offsets.
+    key_len: Option<usize>,
+    row: &'a mut [u64],
+}
+
+impl<'a> Groups<'a> {
+    /// The groups of `payload`, a States frame of `schema` that [`open`] accepted as `header`,
+    /// a row read into `row`, which holds one; `None` for a Raw frame, whose rows are inputs
+    /// ([`Header::inputs`]).
+    pub fn new(
+        payload: &'a [u8],
+        schema: &Schema,
+        header: Header,
+        row: &'a mut [u64],
+    ) -> Option<Self> {
+        let key_len = match (header.offsets, schema.packing()) {
+            (None, Packing::Fixed(fixed)) => Some(fixed.key_len()),
+            _ => None,
+        };
+        (header.kind == Kind::States).then_some(Self {
+            payload,
+            header,
+            key_len,
+            row,
+        })
+    }
+
+    fn rows(&self) -> &'a [u8] {
+        &self.payload[HEADER..self.header.hashes]
+    }
+}
+
+impl Rows for Groups<'_> {
+    fn count(&self) -> usize {
+        self.header.rows
+    }
+
+    fn key(&self, i: usize) -> &[u8] {
+        let keys = self.header.keys(self.payload);
+        match (self.key_len, self.header.offsets) {
+            (Some(len), _) => &keys[i * len..][..len],
+            (None, Some(at)) => {
+                let end = |i: usize| le_u32(self.payload, at + 4 * i) as usize;
+                &keys[end(i)..end(i + 1)]
             }
+            // `open` refuses canonical keys without their offsets.
+            (None, None) => &[],
         }
-        Kind::Raw => {
-            let inputs = &payload[header.tail.0..header.tail.1];
-            raw::decode(inputs, header.rows, schema.aggs(), rows, out);
+    }
+
+    fn hash(&self, i: usize) -> u64 {
+        le_u64(self.payload, self.header.hashes + 8 * i)
+    }
+
+    fn row(&mut self, i: usize, words: usize) -> (&[u64], &[u8]) {
+        let bytes = &self.rows()[8 * words * i..][..8 * words];
+        for (w, b) in self.row[..words].iter_mut().zip(bytes.chunks_exact(8)) {
+            *w = le_u64(b, 0);
         }
+        (&self.row[..words], self.header.sketches(self.payload))
+    }
+
+    fn put_rows(&mut self, words: usize, out: &mut [u8]) {
+        let rows = self.rows();
+        out[..rows.len()].copy_from_slice(rows);
+        debug_assert_eq!(rows.len(), 8 * words * self.header.rows);
     }
 }
 

@@ -82,12 +82,15 @@ inputs     Raw: slots u8; per aggregate its slot (u8, 255 for COUNT(*)) and its 
   a column's presence travels only when one of the batch's rows is NULL. The scan lays out a
   batch's frames once (`raw::Shape::fill`), so writing each frame is copying its rows'
   values.
-- **A reducer reads a Raw row as a group of that row alone** (`raw::decode`, called by
-  `decode_rows`), the states a one-row partial would have carried, so merging, spilling, the
-  append bypass and the finaliser treat both kinds alike. The design had a reducer fold raw
-  values into its table with the scan's `Columns::update`; that kernel writes only the widest
-  columns, and a reducer's columns are as narrow as their values allow and widen, so it was not
-  reused. Folding raw values directly is the step to take if profiles show the decode.
+- **A reducer merges a Raw frame's inputs where they lie.** Its table groups the frame's keys,
+  and its columns' merge reads each aggregate's input with the kernels that merge a States
+  frame's words (`columns::Partials`): a row's value plus its constant, counted once, NULL
+  nothing, and COUNT(*) every row, at the width the reducer's column has, stopping to widen as
+  a States frame's values do. Which source and width a column reads is decided once a column a
+  merge, never a row. Each row so merges as the states a one-row partial would have carried,
+  which nothing builds. The reducer first decoded each row to those states and merged them;
+  the scan's `Columns::update` was not reused, as it writes only the widest columns and a
+  reducer's are as narrow as their values allow.
 - **Packed keys carry no offsets.** Every packed key is its packing's length, so the offsets
   said nothing; they cost Q32 4 bytes a row in both kinds.
 - **A Raw frame refuses a sketch.** APPROX_COUNT_DISTINCT has no raw input, so a schema with one
@@ -106,11 +109,13 @@ inputs     Raw: slots u8; per aggregate its slot (u8, 255 for COUNT(*)) and its 
   bits and tags by the high half's lowest seven, so no reducer hashes a key again, and its keys,
   which share the bits that chose it, still spread over its slots. A frame a reducer stages from
   a spill run hashes its keys again, as runs keep no hash.
-- **Decoding copies the row words and offsets, and borrows the keys and sketches.** This differs
-  from decision 4 as written. Words are copied, so frame alignment does not matter and no
-  `unsafe` is needed, which was the decision's reason. Keys and sketches are bytes, so borrowing
-  them needs neither; the table reads them from the frame in place, as it read them from PWCL's
-  payload, and copying them first would add a copy for nothing.
+- **Frames are read where they lie.** A reducer merges a States frame's row words from the
+  payload, each read little-endian, and copies only a slice's key offsets and hashes
+  (`decode_keys`); a reader of a frame's groups, such as the finaliser, reads a row into a row
+  of words when it asks for it (`frame::Groups`). This differs from decision 4 as written: words
+  are read, not cast, so frame alignment does not matter and no `unsafe` is needed, which was
+  the decision's reason. Keys and sketches are bytes, so the table reads them from the frame in
+  place, as it read them from PWCL's payload.
 - **Rows per frame** is arithmetic (`frame::bytes`, `fits`, `max_rows`, `raw_bytes`): header +
   8·row_words + 8 per row for States, 8 plus the inputs' row bytes for Raw, 4 more per row when
   keys carry offsets, plus each key's and its non-empty sketches' bytes. A schema's limits

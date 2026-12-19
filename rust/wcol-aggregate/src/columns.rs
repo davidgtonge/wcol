@@ -18,11 +18,11 @@
 //! as a row holds it ([`Columns::row`]): empty, every word zero, when its count is 0.
 
 use core::ops::Range;
-use core::slice::ChunksExact;
 
 use crate::agg::{self, Agg, AggError, Input, MAX_COUNT, NO_GROUP};
 use crate::arena::{self, Arena, Kind, HEAD};
 use crate::bytes::le_u64;
+use crate::raw;
 use crate::sketch;
 use crate::table::States;
 use crate::text::MAX_TEXT;
@@ -218,6 +218,12 @@ impl Layout {
             + self.held.len() * size_of::<(usize, usize, Kind)>()
     }
 
+    /// The aggregate column `c` takes a partial's values from: the one whose state starts at
+    /// the word it feeds from.
+    fn source(&self, c: usize) -> usize {
+        self.at.partition_point(|&w| w < self.feeds[c])
+    }
+
     /// Whether aggregate `a` adds to its count column: it has one of its own, or feeds the
     /// shared one.
     fn feeds_count(&self, a: usize) -> bool {
@@ -235,10 +241,6 @@ trait Value: Copy + Ord {
     fn fit(v: i128) -> Option<Self>;
     /// This value little-endian, over `out`, which is its width.
     fn put_le(self, out: &mut [u8]);
-    /// What a column of this type adds from a partial `row` whose state starts at word `w`: an
-    /// unsigned column is a count ([`Values::new`]), and takes the count; a signed one a SUM,
-    /// and takes the sum ([`value_at`]).
-    fn addend(row: &[u64], w: usize) -> i128;
 
     /// What a state of `op` that has seen no values holds.
     fn identity(op: Op) -> Self {
@@ -251,7 +253,7 @@ trait Value: Copy + Ord {
 }
 
 macro_rules! values {
-    ($addend:ident: $($t:ty),*) => {$(
+    ($($t:ty),*) => {$(
         impl Value for $t {
             const ZERO: Self = 0;
             const LEAST: Self = <$t>::MIN;
@@ -268,16 +270,11 @@ macro_rules! values {
             fn put_le(self, out: &mut [u8]) {
                 out.copy_from_slice(&self.to_le_bytes());
             }
-            #[inline]
-            fn addend(row: &[u64], w: usize) -> i128 {
-                $addend(row, w)
-            }
         }
     )*};
 }
 
-values!(count_at: u8, u16, u32);
-values!(value_at: i8, i16, i32, i64, i128);
+values!(u8, u16, u32, i8, i16, i32, i64, i128);
 
 /// Only counts are `u64`, and none passes [`MAX_COUNT`]: partials carry counts as `i64`.
 impl Value for u64 {
@@ -295,27 +292,6 @@ impl Value for u64 {
     #[inline]
     fn put_le(self, out: &mut [u8]) {
         out.copy_from_slice(&self.to_le_bytes());
-    }
-    #[inline]
-    fn addend(row: &[u64], w: usize) -> i128 {
-        count_at(row, w)
-    }
-}
-
-/// A partial row's count at word `w`.
-#[inline]
-fn count_at(row: &[u64], w: usize) -> i128 {
-    i128::from(row[w])
-}
-
-/// A partial row's integer value, in the state whose count is at word `w`: 0 when the state is
-/// empty, whose words may be stale.
-#[inline]
-fn value_at(row: &[u64], w: usize) -> i128 {
-    let s = &row[w..w + 3];
-    match s[0] {
-        0 => 0,
-        _ => agg::int_at(s),
     }
 }
 
@@ -509,88 +485,271 @@ impl Words for [u8] {
 /// when it overflows `i128`.
 struct Halt(usize, Option<i128>);
 
-/// Partials laid out as rows of `rw` words, an aggregate's state at its words in each.
+/// A batch's partial states, where the batch holds them: rows of words, as a table, a spill
+/// run or a test lays them out ([`agg::spans`]); a States frame's rows in its payload, each word
+/// little-endian; or a Raw frame's inputs from row `from` on, each row the states of its own
+/// values alone. A merge reads them a column at a time ([`Feed`]), so none is copied first.
 #[derive(Clone, Copy)]
-struct Partials<'a> {
-    words: &'a [u64],
-    rw: usize,
+pub(crate) enum Partials<'a> {
+    Words(&'a [u64]),
+    Frame(&'a [u8]),
+    Raw {
+        inputs: raw::Inputs<'a>,
+        from: usize,
+        /// A presence of every row present, at least as long as the batch: COUNT(*)'s, and a
+        /// slot's that no NULL sent its own.
+        all: &'a [u8],
+    },
+}
+
+/// One aggregate's states in a batch, as [`Partials`] holds them: what a column's loop reads,
+/// matched once a column by [`counts!`], [`ints!`] and [`floats!`].
+#[derive(Clone, Copy)]
+enum Feed<'a> {
+    /// Rows of `rw` words, the state's at word `w` of each.
+    Words {
+        words: &'a [u64],
+        rw: usize,
+        w: usize,
+    },
+    /// The same, each word little-endian.
+    Frame {
+        bytes: &'a [u8],
+        rw: usize,
+        w: usize,
+    },
+    Raw {
+        column: raw::Column<'a>,
+        all: &'a [u8],
+    },
 }
 
 impl<'a> Partials<'a> {
-    /// Rows `rows`, each its `rw` words: a column's loop walks them beside their groups' ids,
-    /// with no index to compute or check.
-    fn rows(self, rows: Range<usize>) -> ChunksExact<'a, u64> {
-        self.words[rows.start * self.rw..rows.end * self.rw].chunks_exact(self.rw)
-    }
-
-    fn state(&self, i: usize, w: usize) -> &[u64] {
-        &self.words[i * self.rw + w..][..2]
+    /// Aggregate `a`'s states.
+    fn feed(self, layout: &Layout, a: usize) -> Feed<'a> {
+        let (rw, w) = (layout.row_words(), layout.at[a]);
+        match self {
+            Partials::Words(words) => Feed::Words { words, rw, w },
+            Partials::Frame(bytes) => Feed::Frame { bytes, rw, w },
+            Partials::Raw { inputs, from, all } => Feed::Raw {
+                column: inputs.column(a, from),
+                all,
+            },
+        }
     }
 }
 
-/// Add row `i`'s addend from word `w` ([`Value::addend`]) of `p` into its group `ids[i]`, for
-/// each `i`, in row order, stopping before the first whose total `T` does not hold. The first
-/// `fresh` rows each start a group of their own, `ids[0] + i`, still empty: its total is the
-/// addend, set without reading the group or adding.
+/// `$body` with `$it` bound to an iterator of a [`Feed`]'s counts on rows `$rows`, as `i128`s:
+/// the feed is matched once, outside the loop the body runs, so each kind's loop is compiled for
+/// it. A Raw row counts 1 when its value is present.
+macro_rules! counts {
+    ($feed:expr, $rows:expr, |$it:ident| $body:expr) => {{
+        let rows: Range<usize> = $rows;
+        match $feed {
+            Feed::Words { words, rw, w } => {
+                let rows = words[rows.start * rw..rows.end * rw].chunks_exact(rw);
+                let $it = rows.map(move |row| i128::from(row[w]));
+                $body
+            }
+            Feed::Frame { bytes, rw, w } => {
+                let rows = bytes[8 * rw * rows.start..8 * rw * rows.end].chunks_exact(8 * rw);
+                let $it = rows.map(move |row| i128::from(le_u64(row, 8 * w)));
+                $body
+            }
+            Feed::Raw { column, all } => {
+                let present = &column.present.unwrap_or(all)[rows];
+                let $it = present.iter().map(|&p| i128::from(p != 0));
+                $body
+            }
+        }
+    }};
+}
+
+/// As [`counts!`], each row's integer value: `None` when its state is empty, or its Raw value
+/// NULL. A Raw value adds its offset.
+macro_rules! ints {
+    ($feed:expr, $rows:expr, |$it:ident| $body:expr) => {{
+        let rows: Range<usize> = $rows;
+        match $feed {
+            Feed::Words { words, rw, w } => {
+                let rows = words[rows.start * rw..rows.end * rw].chunks_exact(rw);
+                let $it = rows.map(move |row| (row[w] != 0).then(|| agg::int_at(&row[w..w + 3])));
+                $body
+            }
+            Feed::Frame { bytes, rw, w } => {
+                let rows = bytes[8 * rw * rows.start..8 * rw * rows.end].chunks_exact(8 * rw);
+                let $it = rows.map(move |row| {
+                    let word = |k: usize| le_u64(row, 8 * (w + k));
+                    (word(0) != 0).then(|| agg::int_at(&[word(0), word(1), word(2)]))
+                });
+                $body
+            }
+            Feed::Raw { column, all } => {
+                let present = &column.present.unwrap_or(all)[rows.clone()];
+                let k = i128::from(column.offset);
+                raw::ints!(column.values, rows, |v| {
+                    let $it = v
+                        .zip(present)
+                        .map(move |(v, &p)| (p != 0).then(|| i128::from(v) + k));
+                    $body
+                })
+            }
+        }
+    }};
+}
+
+/// As [`counts!`], each row's float state of `$agg`, its two words: a Raw value with its offset
+/// as a SUM holds it, or a MIN or MAX its order key ([`agg::float_key`]).
+macro_rules! floats {
+    ($feed:expr, $agg:expr, $rows:expr, |$it:ident| $body:expr) => {{
+        let rows: Range<usize> = $rows;
+        match $feed {
+            Feed::Words { words, rw, w } => {
+                let rows = words[rows.start * rw..rows.end * rw].chunks_exact(rw);
+                let $it = rows.map(move |row| [row[w], row[w + 1]]);
+                $body
+            }
+            Feed::Frame { bytes, rw, w } => {
+                let rows = bytes[8 * rw * rows.start..8 * rw * rows.end].chunks_exact(8 * rw);
+                let $it = rows.map(move |row| [le_u64(row, 8 * w), le_u64(row, 8 * w + 8)]);
+                $body
+            }
+            Feed::Raw { column, all } => {
+                let present = &column.present.unwrap_or(all)[rows.clone()];
+                let k = f64::from(column.offset);
+                let state = |p: u8, bits: u64| if p != 0 { [1, bits] } else { [0, 0] };
+                raw::floats!(column.values, rows, |v| match $agg {
+                    Agg::SumFloat => {
+                        let $it = v
+                            .zip(present)
+                            .map(move |(v, &p)| state(p, (v + k).to_bits()));
+                        $body
+                    }
+                    _ => {
+                        let keys = v.zip(present);
+                        let $it = keys.map(move |(v, &p)| state(p, agg::float_key(v + k)));
+                        $body
+                    }
+                })
+            }
+        }
+    }};
+}
+
+/// As [`counts!`], what an adding column of `$op` adds from each row: a count its count, a
+/// SUM its value, 0 when empty.
+macro_rules! addends {
+    ($op:expr, $feed:expr, $rows:expr, |$it:ident| $body:expr) => {
+        match $op {
+            Op::Count => counts!($feed, $rows, |$it| $body),
+            _ => ints!($feed, $rows, |it| {
+                let $it = it.map(|v| v.unwrap_or(0));
+                $body
+            }),
+        }
+    };
+}
+
+/// Set the groups from `first` on, each still empty, to `addends` in turn, stopping before the
+/// first that `T` does not hold: a group a row starts takes its addend without reading the
+/// group or adding.
+fn set_rows<T: Value>(
+    col: &mut [T],
+    first: usize,
+    addends: impl ExactSizeIterator<Item = i128>,
+) -> Result<(), Halt> {
+    let new = col[first..][..addends.len()].iter_mut();
+    for (i, (at, v)) in new.zip(addends).enumerate() {
+        *at = T::fit(v).ok_or(Halt(i, Some(v)))?;
+    }
+    Ok(())
+}
+
+/// Add each of `addends` into its group `ids[i]`, in row order, stopping before the first
+/// whose total `T` does not hold.
 fn add_rows<T: Value>(
     col: &mut [T],
     ids: &[u32],
-    fresh: usize,
-    p: Partials,
-    w: usize,
+    addends: impl Iterator<Item = i128>,
 ) -> Result<(), Halt> {
-    // A loop not needed is not set up: a rebuild's small blocks merge a few rows at a time.
-    if let Some(&first) = ids.first().filter(|_| fresh > 0) {
-        let new = col[first as usize..][..fresh].iter_mut();
-        for (i, (at, row)) in new.zip(p.rows(0..fresh)).enumerate() {
-            let v = T::addend(row, w);
-            *at = T::fit(v).ok_or(Halt(i, Some(v)))?;
-        }
-    }
-    if fresh == ids.len() {
-        return Ok(());
-    }
-    let rest = ids[fresh..].iter().zip(p.rows(fresh..ids.len()));
-    for (i, (&id, row)) in (fresh..).zip(rest) {
+    for (i, (&id, v)) in ids.iter().zip(addends).enumerate() {
         let at = &mut col[id as usize];
-        let total = at
-            .get()
-            .checked_add(T::addend(row, w))
-            .ok_or(Halt(i, None))?;
+        let total = at.get().checked_add(v).ok_or(Halt(i, None))?;
         *at = T::fit(total).ok_or(Halt(i, Some(total)))?;
     }
     Ok(())
 }
 
-/// Take back what [`add_rows`] added of these rows, the last first, so every state passes back
-/// through values it held.
-fn take_back_rows<T: Value>(col: &mut [T], ids: &[u32], rows: ChunksExact<u64>, w: usize) {
-    for (&id, row) in ids.iter().zip(rows).rev() {
+/// Take back what [`set_rows`] and [`add_rows`] added of these rows, the last first, so every
+/// state passes back through values it held.
+fn take_back_rows<T: Value>(
+    col: &mut [T],
+    ids: &[u32],
+    addends: impl DoubleEndedIterator<Item = i128> + ExactSizeIterator,
+) {
+    for (&id, v) in ids.iter().zip(addends).rev() {
         let at = &mut col[id as usize];
-        *at = T::fit(at.get() - T::addend(row, w)).expect("a value the state held before");
+        *at = T::fit(at.get() - v).expect("a value the state held before");
     }
 }
 
-/// The first of `rows` with a value at `w`, that `col`'s type does not hold, and that value.
-fn first_unfit<T: Value>(_col: &[T], rows: ChunksExact<u64>, w: usize) -> Option<(usize, i128)> {
-    let values = rows.map(|row| (row[w] != 0).then(|| value_at(row, w)));
+/// The first of `values` that `col`'s type does not hold, and that value.
+fn first_unfit<T: Value>(
+    _col: &[T],
+    values: impl Iterator<Item = Option<i128>>,
+) -> Option<(usize, i128)> {
     let mut unfit = values.enumerate().filter_map(|(i, v)| Some((i, v?)));
     unfit.find(|&(_, v)| T::fit(v).is_none())
 }
 
-/// Each of `rows`' values at `w`, where present, into its group's least (`MIN`) or greatest:
+/// Each of `values`, where present, into its group's least (`MIN`) or greatest:
 /// [`first_unfit`] found none that `T` does not hold.
 fn extreme_rows<T: Value, const MIN: bool>(
     col: &mut [T],
     ids: &[u32],
-    rows: ChunksExact<u64>,
-    w: usize,
+    values: impl Iterator<Item = Option<i128>>,
 ) {
-    for (&id, row) in ids.iter().zip(rows).filter(|(_, row)| row[w] != 0) {
-        let v = T::fit(value_at(row, w)).expect("checked to fit");
+    for (&id, v) in ids.iter().zip(values) {
+        let Some(v) = v else { continue };
+        let v = T::fit(v).expect("checked to fit");
         let at = &mut col[id as usize];
         *at = if MIN { (*at).min(v) } else { (*at).max(v) };
     }
+}
+
+/// Add the rows of column `c`'s feed into their groups `ids`, stopping before the first whose
+/// total its width does not hold. The first `fresh` rows each start a group of their own,
+/// `ids[0] + i`, still empty ([`set_rows`]); the rest add ([`add_rows`]). Each part is its own
+/// loop: a rebuild's small blocks merge a few rows at a time, and set up only the loops they
+/// need.
+fn add_column(
+    layout: &Layout,
+    c: usize,
+    v: &mut Values,
+    (ids, fresh): (&[u32], usize),
+    p: Partials,
+) -> Result<(), Halt> {
+    let (op, feed) = (layout.ops[c], p.feed(layout, layout.source(c)));
+    if let Some(&first) = ids.first().filter(|_| fresh > 0) {
+        let first = first as usize;
+        addends!(
+            op,
+            feed,
+            0..fresh,
+            |it| each!(v, v => set_rows(v, first, it))
+        )?;
+    }
+    let rest = &ids[fresh..];
+    if rest.is_empty() {
+        return Ok(());
+    }
+    addends!(
+        op,
+        feed,
+        fresh..ids.len(),
+        |it| each!(v, v => add_rows(v, rest, it))
+    )
+    .map_err(|Halt(i, total)| Halt(fresh + i, total))
 }
 
 /// Runs an update finds at once, which every input then folds before applying them: each
@@ -810,16 +969,16 @@ impl Columns {
     }
 
     /// Words a row of these states takes.
+    #[cfg(test)]
     pub(crate) fn row_words(&self) -> usize {
         self.layout.row_words()
     }
 
-    /// Merge partial row `i` of `partials`, rows as [`agg::spans`] lays them out, into group
-    /// `ids[i]`, for each `i`; their sketches are in `sketches`, the groups' in `arena`. Stops
-    /// at the first row a column cannot take at its width, or whose sketches do not fit
-    /// `arena`, every column then holding exactly the rows before it. The first `fresh` rows
-    /// each start a group of their own, `ids[0] + i`, whose states are empty
-    /// ([`Columns::extend`]): their counts and sums are set, not added.
+    /// Merge partial row `i` of `partials` into group `ids[i]`, for each `i`; their sketches
+    /// are in `sketches`, the groups' in `arena`. Stops at the first row a column cannot take at
+    /// its width, or whose sketches do not fit `arena`, every column then holding exactly the
+    /// rows before it. The first `fresh` rows each start a group of their own, `ids[0] + i`,
+    /// whose states are empty ([`Columns::extend`]): their counts and sums are set, not added.
     ///
     /// `Unproven` when aggregates sharing a count do not count alike, nothing applied; and
     /// `Overflow` when a row's count or sum would pass the widest, the rows before it applied
@@ -828,41 +987,37 @@ impl Columns {
         &mut self,
         ids: &[u32],
         fresh: usize,
-        partials: &[u64],
+        partials: Partials,
         arena: &mut Arena,
         sketches: &[u8],
     ) -> Result<Merged, AggError> {
-        let (layout, stores) = (&self.layout, &mut self.stores);
-        let p = Partials {
-            words: partials,
-            rw: layout.row_words(),
-        };
+        let (layout, stores, p) = (&self.layout, &mut self.stores, partials);
         check_shared(layout, p, ids.len())?;
         let (mut end, mut stop, mut overflow) = (ids.len(), None, false);
         // A MIN or MAX holds one of its values, so whether each fits is known before any
         // column changes.
         for (c, store) in stores.iter().enumerate() {
-            let (op, w) = (layout.ops[c], layout.feeds[c]);
             let Store::Values(v) = store else { continue };
-            if !op.extreme() {
+            if !layout.ops[c].extreme() {
                 continue;
             }
-            if let Some((i, need)) = each!(v, v => first_unfit(v, p.rows(0..end), w)) {
+            let feed = p.feed(layout, layout.source(c));
+            if let Some((i, need)) = ints!(feed, 0..end, |it| each!(v, v => first_unfit(v, it))) {
                 (end, stop) = (i, Some(Stop::Widen(Widen { column: c, need })));
             }
         }
         // Counts and sums add up: each column takes what it can, and the columns before it
         // give back the rows past where it stopped.
         for c in 0..stores.len() {
-            let (op, w) = (layout.ops[c], layout.feeds[c]);
+            let op = layout.ops[c];
             let Store::Values(v) = &mut stores[c] else {
                 continue;
             };
             if !op.adds() {
                 continue;
             }
-            let (applying, fresh) = (&ids[..end], fresh.min(end));
-            if let Err(Halt(i, total)) = each!(v, v => add_rows(v, applying, fresh, p, w)) {
+            let applying = (&ids[..end], fresh.min(end));
+            if let Err(Halt(i, total)) = add_column(layout, c, v, applying, p) {
                 take_back(layout, &mut stores[..c], ids, p, i..end);
                 let widen = total.filter(|&need| width_of(op, need).is_some());
                 overflow = widen.is_none();
@@ -876,14 +1031,17 @@ impl Columns {
             (end, stop, overflow) = (applied, Some(Stop::Sketches), false);
         }
         for (c, store) in stores.iter_mut().enumerate() {
-            let (op, w) = (layout.ops[c], layout.feeds[c]);
-            let Store::Values(v) = store else { continue };
-            let rows = p.rows(0..end);
-            match op {
-                Op::Min => each!(v, v => extreme_rows::<_, true>(v, ids, rows, w)),
-                Op::Max => each!(v, v => extreme_rows::<_, false>(v, ids, rows, w)),
-                _ => {}
+            let (Store::Values(v), op) = (store, layout.ops[c]) else {
+                continue;
+            };
+            if !op.extreme() {
+                continue;
             }
+            let (ids, feed) = (&ids[..end], p.feed(layout, layout.source(c)));
+            ints!(feed, 0..end, |it| match op {
+                Op::Min => each!(v, v => extreme_rows::<_, true>(v, ids, it)),
+                _ => each!(v, v => extreme_rows::<_, false>(v, ids, it)),
+            })
         }
         Ok(match (overflow, stop) {
             (true, _) => return Err(AggError::Overflow),
@@ -1210,29 +1368,43 @@ fn check_shared(layout: &Layout, p: Partials, n: usize) -> Result<(), AggError> 
     let Some((&first, rest)) = layout.shared.split_first() else {
         return Ok(());
     };
-    let at = &layout.at;
-    let alike = |a: usize| p.rows(0..n).all(|row| row[at[a]] == row[at[first]]);
+    let first = p.feed(layout, first);
+    let alike = |a: usize| counts!(p.feed(layout, a), 0..n, |it| counts_are(it, first, n));
     rest.iter()
         .all(|&a| alike(a))
         .then_some(())
         .ok_or(AggError::Unproven)
 }
 
+/// Whether `counts` are `feed`'s first `n`.
+fn counts_are(counts: impl Iterator<Item = i128>, feed: Feed, n: usize) -> bool {
+    counts!(feed, 0..n, |theirs| counts.eq(theirs))
+}
+
 /// Give back `rows` from every adding column of `stores`, the columns from the first.
 fn take_back(layout: &Layout, stores: &mut [Store], ids: &[u32], p: Partials, rows: Range<usize>) {
     for (c, store) in stores.iter_mut().enumerate() {
-        let (op, w) = (layout.ops[c], layout.feeds[c]);
-        let Store::Values(v) = store else { continue };
+        let (Store::Values(v), op) = (store, layout.ops[c]) else {
+            continue;
+        };
         if op.adds() {
-            let (ids, rows) = (&ids[rows.clone()], p.rows(rows.clone()));
-            each!(v, v => take_back_rows(v, ids, rows, w));
+            let (feed, ids) = (p.feed(layout, layout.source(c)), &ids[rows.clone()]);
+            addends!(
+                op,
+                feed,
+                rows.clone(),
+                |it| each!(v, v => take_back_rows(v, ids, it))
+            );
         }
     }
 }
 
-/// Merge the float and held states of rows up to `end`, a row at a time, as
-/// [`agg::merge_row`] merges a row: how many rows, fewer than `end` when the next row's held
-/// states need more of `arena` than is left.
+/// Merge the float and held states of rows up to `end`: how many rows, fewer than `end` when
+/// the next row's held states need more of `arena` than is left.
+///
+/// Without a held state nothing takes the arena, so each float column merges on its own, its
+/// loop compiled for where the batch holds it; with one, a row at a time, as
+/// [`agg::merge_row`] merges a row, so that a row's held states all fit or none apply.
 fn merge_words(
     layout: &Layout,
     stores: &mut [Store],
@@ -1243,37 +1415,93 @@ fn merge_words(
     end: usize,
 ) -> Result<usize, AggError> {
     let words = || {
+        let ops = layout.ops.iter().enumerate();
+        ops.filter_map(|(c, &op)| match op {
+            Op::Words(agg) => Some((c, agg, layout.source(c))),
+            _ => None,
+        })
+    };
+    if layout.held.is_empty() {
+        for (c, agg, a) in words() {
+            let Store::Words(d) = &mut stores[c] else {
+                continue;
+            };
+            let ids = &ids[..end];
+            floats!(p.feed(layout, a), agg, 0..end, |states| merge_floats(
+                agg, d, ids, states
+            ))?;
+        }
+        return Ok(end);
+    }
+    let rw = layout.row_words();
+    match p {
+        Partials::Words(rows) => {
+            let state = |i: usize, w: usize| [rows[i * rw + w], rows[i * rw + w + 1]];
+            merge_held(layout, stores, ids, (arena, sketches), end, state)
+        }
+        Partials::Frame(bytes) => {
+            let word = |i: usize, w: usize| le_u64(bytes, 8 * (i * rw + w));
+            let state = |i: usize, w: usize| [word(i, w), word(i, w + 1)];
+            merge_held(layout, stores, ids, (arena, sketches), end, state)
+        }
+        // No schema with a held state sends Raw frames ([`raw::sends`]).
+        Partials::Raw { .. } => Err(AggError::Mismatch),
+    }
+}
+
+/// Merge each of `states` of a float aggregate into its group's, in `d`.
+fn merge_floats(
+    agg: Agg,
+    d: &mut [u64],
+    ids: &[u32],
+    states: impl Iterator<Item = [u64; 2]>,
+) -> Result<(), AggError> {
+    for (&id, s) in ids.iter().zip(states) {
+        let d = &mut d[at_words(id as usize)];
+        agg::check(agg, d, &s)?;
+        agg::apply(agg, d, &s);
+    }
+    Ok(())
+}
+
+/// [`merge_words`] a row at a time, row `i`'s state of the aggregate at word `w` `state(i, w)`.
+fn merge_held(
+    layout: &Layout,
+    stores: &mut [Store],
+    ids: &[u32],
+    (arena, sketches): (&mut Arena, &[u8]),
+    end: usize,
+    state: impl Fn(usize, usize) -> [u64; 2],
+) -> Result<usize, AggError> {
+    let words = || {
         let ops = layout.ops.iter().zip(&layout.feeds).enumerate();
         ops.filter_map(|(c, (&op, &w))| match op {
             Op::Words(agg) => Some((c, agg, w)),
             _ => None,
         })
     };
-    if words().next().is_none() {
-        return Ok(end);
-    }
     for (i, &id) in ids[..end].iter().enumerate() {
         let at = at_words(id as usize);
         let mut growth = 0;
         for (c, agg, w) in words() {
-            let (Store::Words(d), s) = (&stores[c], p.state(i, w)) else {
+            let Store::Words(d) = &stores[c] else {
                 continue;
             };
-            let d = &d[at.clone()];
-            agg::check(agg, d, s)?;
-            growth += agg::held_growth(agg, d, arena, s, sketches);
+            let (d, s) = (&d[at.clone()], state(i, w));
+            agg::check(agg, d, &s)?;
+            growth += agg::held_growth(agg, d, arena, &s, sketches);
         }
         if growth > arena::room(arena) {
             return Ok(i);
         }
         for (c, agg, w) in words() {
-            let (Store::Words(d), s) = (&mut stores[c], p.state(i, w)) else {
+            let Store::Words(d) = &mut stores[c] else {
                 continue;
             };
-            let d = &mut d[at.clone()];
+            let (d, s) = (&mut d[at.clone()], state(i, w));
             match agg.held() {
-                Some(_) => agg::apply_held(agg, d, arena, s, sketches),
-                None => agg::apply(agg, d, s),
+                Some(_) => agg::apply_held(agg, d, arena, &s, sketches),
+                None => agg::apply(agg, d, &s),
             }
         }
     }

@@ -9,8 +9,9 @@ use crate::tasks::finalise::tail::Tail;
 use crate::tasks::finalise::values::{self, FinalValues, GroupOrder};
 use crate::tasks::finalise::{encode_finalise_program, FinaliseInput, FinaliseProgram};
 use crate::tasks::reduce::program::SpillTarget;
-use crate::tasks::reduce::{frames, schema};
+use crate::tasks::reduce::schema;
 use crate::tasks::row_sink::SINK_BYTES;
+use crate::tasks::scan::split_combine::reduce;
 use crate::testutil::wcs_frames;
 use crate::testutil::{
     agg, assert_golden, catalog, drive_pool_growing, open_pool, run_pool, scan, scans, stream_of,
@@ -18,6 +19,7 @@ use crate::testutil::{
 };
 use crate::transport::port_budget::Slots;
 use crate::transport::stream_pool::StreamPoolSession;
+use wcol_aggregate::frame;
 use wcol_aggregate::stream::FrameKind;
 
 use crate::program::types::{AggExpr, AggKind, SortKey, SortTarget};
@@ -565,10 +567,11 @@ fn a_frame_refused_while_the_tail_waits_is_taken_once_when_offered_again() {
         .collect();
     let frames: Vec<_> = partials
         .iter()
-        .map(|payload| frames::decode(&schema, payload).unwrap())
+        .map(|payload| (*payload, frame::open(payload, &schema).unwrap()))
         .collect();
-    let groups: usize = frames.iter().map(|frame| frame.groups().len()).sum();
+    let groups: usize = frames.iter().map(|(_, header)| header.rows).sum();
     assert!(frames.len() > 2, "several frames");
+    let mut row = vec![0; schema.row_words()];
     let mut values = FinalValues::new(schema.clone(), Vec::new(), GroupOrder::KEYS).unwrap();
     let mut room = Room::new(0);
     let mut tail = Tail::open(&[], false, 4096).unwrap();
@@ -580,10 +583,12 @@ fn a_frame_refused_while_the_tail_waits_is_taken_once_when_offered_again() {
             out.extend_from_slice(&slot[..n]);
         }
     };
-    for frame in &frames {
-        assert!(Merge::offer(&mut values, &mut room, &mut tail, frame.groups()).unwrap());
+    for &(payload, header) in &frames {
+        let groups = frame::Groups::new(payload, &schema, header, &mut row).unwrap();
+        assert!(Merge::offer(&mut values, &mut room, &mut tail, groups).unwrap());
         assert!(tail.sink.pending_port().is_some(), "the frame's rows wait");
-        let again = Merge::offer(&mut values, &mut room, &mut tail, frame.groups());
+        let groups = frame::Groups::new(payload, &schema, header, &mut row).unwrap();
+        let again = Merge::offer(&mut values, &mut room, &mut tail, groups);
         assert!(!again.unwrap());
         assert!(room.asking().is_none(), "rows that stream hold no room");
         drain(&mut tail, &mut out);
@@ -887,13 +892,16 @@ fn a_stream_far_larger_than_any_table_keeps_every_group() {
             agg(AggKind::Sum, Some(REGION)),
         ]
     });
-    // Every group once, as a reducer's output holds it.
+    // Every group once: a scan's frames, Raw once it forwards, through a reducer.
     let batches = (0..STREAM_BATCHES).map(|b| {
         batch(BATCH_ROWS, move |r| {
             Some(((b * BATCH_ROWS + r) * 7) as i64 - 1_000_000)
         })
     });
-    let input = vec![stream_of(q, batches)];
+    let scanned = stream_of(q, batches);
+    let schema = schema(q.group_by, &(q.aggregates)(), &catalog()).unwrap();
+    let reduced = reduce(schema, None, &[&scanned], u64::MAX, 0, None, None).unwrap();
+    let input = vec![reduced.bytes];
     let p = stream_program(q);
     // More frames than the planned target, the most a merge's table holds.
     let bytes = input[0].len();

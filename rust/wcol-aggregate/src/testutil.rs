@@ -7,8 +7,9 @@ use core::ops::Range;
 pub mod hll;
 
 use crate::agg::{self, Agg, AggError};
-use crate::arena::Slot;
-use crate::columns::{Layout, Widths};
+use crate::arena::{Arena, Slot};
+use crate::columns::{Columns, Layout, Merged, Widths};
+use crate::frame::{self, Header, Rows};
 use crate::pack::{Packing, CANONICAL};
 use crate::schema::{AggSpec, Schema};
 use crate::table::{self, Batch, Consumed, GroupTable};
@@ -24,6 +25,28 @@ pub fn open(
 ) -> Result<GroupTable, ConfigError> {
     let states = (&Layout::new(aggs, &[]), Widths::Widest);
     GroupTable::new(groups, key_bytes, sketch_bytes, states, packing)
+}
+
+/// Every row of `payload`, a frame of `schema` that [`crate::frame::open`] accepted as
+/// `header`, as rows of states: a States frame's as it holds them, and a Raw frame's each as the
+/// states it merges into a group of its own ([`Columns::merge`]).
+pub fn frame_rows(schema: &Schema, payload: &[u8], header: Header) -> Vec<u64> {
+    let (n, rw) = (header.rows, schema.row_words());
+    let (mut rows, mut row) = (vec![0; n * rw], vec![0; rw]);
+    if let Some(mut groups) = frame::Groups::new(payload, schema, header, &mut row) {
+        for (i, out) in rows.chunks_exact_mut(rw).enumerate() {
+            out.copy_from_slice(groups.row(i, rw).0);
+        }
+        return rows;
+    }
+    let mut columns = Columns::new(schema.columns(), n, Widths::Widest).unwrap();
+    columns.extend(n);
+    let (ids, all) = ((0..n as u32).collect::<Vec<_>>(), vec![1; n]);
+    let p = header.partials(payload, schema, 0, &all);
+    let merged = columns.merge(&ids, n, p, &mut Arena::new(64).unwrap(), &[]);
+    assert_eq!(merged, Ok(Merged::All));
+    columns.rows(&mut rows, rw);
+    rows
 }
 
 /// [`table::upsert`], with ids of its own.

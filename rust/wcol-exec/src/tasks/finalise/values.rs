@@ -46,7 +46,6 @@ use crate::tasks::finalise::coordinator::CoordinatorStep;
 use wcol_data::OwnedWcolBatch;
 
 use crate::program::types::{AddMultiple, GroupValue};
-use crate::tasks::reduce::frames;
 
 const SUM: u8 = 2;
 const MIN: u8 = 4;
@@ -63,6 +62,8 @@ const HELD_ROWS: usize = 256;
 pub enum ValuesError {
     /// A frame of the reducer's output that does not decode: a reducer bug.
     Frame(DecodeError),
+    /// A Raw frame, of a scan's inputs: a reducer's output holds groups.
+    Raw,
     /// Rows the batch cannot hold, such as text past 4 GiB.
     Batch(String),
     /// A computed value that does not fit an `i128`, as an integer sum's state must.
@@ -151,6 +152,8 @@ pub(crate) struct FinalValues {
     /// `None` before a pass, and after a take.
     worst: Option<usize>,
     seen: Vec<Seen>,
+    /// A row of the schema's states, read from the frame being pushed.
+    row: Vec<u64>,
 }
 
 impl FinalValues {
@@ -201,6 +204,7 @@ impl FinalValues {
         Ok(Self {
             columns: empty(&kinds),
             seen: vec![Seen::default(); kinds.len()],
+            row: vec![0; schema.row_words()],
             kinds,
             rows: 0,
             order: sort.chain(group_key).collect(),
@@ -216,11 +220,17 @@ impl FinalValues {
     /// Write the groups of `payload`, a partial frame, onto the columns. Nothing of it is kept:
     /// a sketch is read to its estimate here.
     pub(crate) fn push(&mut self, payload: &[u8]) -> Result<(), ValuesError> {
-        let frame = frames::decode(&self.schema, payload).map_err(ValuesError::Frame)?;
-        self.push_groups(frame.groups())
+        let header = frame::open(payload, &self.schema).map_err(ValuesError::Frame)?;
+        let mut row = std::mem::take(&mut self.row);
+        let pushed = match frame::Groups::new(payload, &self.schema, header, &mut row) {
+            Some(groups) => self.push_groups(groups),
+            None => Err(ValuesError::Raw),
+        };
+        self.row = row;
+        pushed
     }
 
-    /// `groups`, of the schema, read where they lie: a decoded frame's, or those of a reducer's
+    /// `groups`, of the schema, read where they lie: a partial frame's, or those of a reducer's
     /// output frame. Their keys are as the schema's tables store them.
     pub(crate) fn push_groups(&mut self, mut groups: impl Rows) -> Result<(), ValuesError> {
         let (rw, mut canonical) = (self.schema.row_words(), [0; MAX_FIXED]);

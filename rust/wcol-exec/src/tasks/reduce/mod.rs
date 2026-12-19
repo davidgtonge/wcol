@@ -4,7 +4,6 @@
 //! pool moves bytes between its ports and the reducer.
 
 mod config;
-pub mod frames;
 pub mod program;
 mod spill;
 

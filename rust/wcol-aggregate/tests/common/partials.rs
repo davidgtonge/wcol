@@ -13,7 +13,7 @@ use wcol_aggregate::agg;
 use wcol_aggregate::agg::{Agg, State};
 use wcol_aggregate::arena::Slot;
 use wcol_aggregate::frame;
-use wcol_aggregate::frame::Label;
+use wcol_aggregate::frame::{Label, Rows};
 use wcol_aggregate::pack::{Packing, MAX_FIXED};
 use wcol_aggregate::schema::{put_key, read_key, Part, Schema, APPROX_DISTINCT, COUNT_DISTINCT};
 use wcol_aggregate::sketch;
@@ -438,25 +438,16 @@ impl Pending {
 pub fn snapshot_of(schema: &Schema, payload: &[u8]) -> Result<PartialSnapshot, String> {
     let header = frame::open(payload, schema).map_err(|e| format!("a malformed frame: {e:?}"))?;
     let (n, words) = (header.rows, schema.row_words());
-    let (mut offsets, mut hashes) = (vec![0; n + 1], vec![0; n]);
-    let mut rows = vec![0; n * words];
-    frame::decode_rows(
-        payload,
-        schema,
-        &header,
-        0..n,
-        &mut offsets,
-        &mut hashes,
-        &mut rows,
-    );
-    let (keys, sketches) = (header.keys(payload), header.sketches(payload));
+    let mut row = vec![0; words];
+    let mut groups = frame::Groups::new(payload, schema, header, &mut row)
+        .ok_or("a Raw frame holds inputs, not groups")?;
     let groups = (0..n)
         .map(|i| {
-            let row = &rows[i * words..][..words];
+            let (row, sketches) = groups.row(i, words);
             let stats = agg::spans(schema.aggs())
                 .map(|(g, span)| stat_of(g, &row[span], sketches))
                 .collect::<Result<_, _>>()?;
-            let stored = &keys[offsets[i] as usize..offsets[i + 1] as usize];
+            let stored = groups.key(i);
             let mut canonical = [0; MAX_FIXED];
             let key = schema.packing().unpack(stored, &mut canonical);
             let key = read_key(schema, key).map(partial_key_part).collect();

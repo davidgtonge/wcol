@@ -1,6 +1,7 @@
 use super::*;
 use crate::agg::NO_GROUP;
-use crate::columns::{Columns, Layout, Widths};
+use crate::arena::Arena;
+use crate::columns::{Columns, Layout, Merged, Partials, Stop, Widths};
 use crate::frame::{self, DecodeError};
 use crate::pack::Packing;
 use crate::schema::{Proofs, Schema};
@@ -8,31 +9,63 @@ use crate::testutil::spec;
 
 type Edit = Box<dyn Fn(&mut Vec<u8>)>;
 
-/// `rows` of `inputs` written as a Raw frame's inputs, checked, and decoded, in slices of
-/// `slice` rows: their states, a row of `aggs`' words each.
-fn decoded(aggs: &[Agg], inputs: &[(Input, i8)], rows: &[u32], slice: usize) -> Vec<u64> {
+/// `rows` of `inputs` written as a Raw frame's inputs, checked, and merged where they lie in
+/// slices of `slice` rows ([`each_alone`]).
+fn merged(aggs: &[Agg], inputs: &[(Input, i8)], rows: &[u32], slice: usize) -> Vec<u64> {
     let mut shape = Shape::new(aggs.len()).unwrap();
     shape.fill(aggs, inputs).unwrap();
     let mut section = vec![0; shape.bytes(aggs.len(), rows.len())];
     assert_eq!(shape.write(&mut section, inputs, rows), section.len());
     assert!(check(&section, rows.len(), aggs));
-    let rw = agg::row_words(aggs);
-    let mut states = vec![u64::MAX; rows.len() * rw];
-    for start in (0..rows.len()).step_by(slice) {
-        let end = (start + slice).min(rows.len());
-        decode(
-            &section,
-            rows.len(),
-            aggs,
-            start..end,
-            &mut states[start * rw..],
-        );
+    let (raw, all) = (
+        Inputs::new(&section, rows.len(), aggs.len()),
+        vec![1; rows.len()],
+    );
+    each_alone(aggs, rows.len(), slice, |from| Partials::Raw {
+        inputs: raw,
+        from,
+        all: &all,
+    })
+}
+
+/// Each of `n` rows merged into a group of its own, `slice` rows a merge, from where
+/// `partials(from)` holds row `from` on: in columns that open at their narrowest and widen as a
+/// reducer's do when a merge stops. The groups' states, a row of `aggs`' words each.
+fn each_alone<'a>(
+    aggs: &[Agg],
+    n: usize,
+    slice: usize,
+    partials: impl Fn(usize) -> Partials<'a>,
+) -> Vec<u64> {
+    let mut columns = Columns::new(&Layout::new(aggs, &[]), n, Widths::Narrowest).unwrap();
+    columns.extend(n);
+    let (ids, mut arena) = ((0..n as u32).collect::<Vec<_>>(), Arena::new(64).unwrap());
+    let mut next = 0;
+    while next < n {
+        let end = (next + slice).min(n);
+        // Every group is still empty: alternate slices set their states rather than add.
+        let fresh = (next / slice % 2) * (end - next);
+        let p = partials(next);
+        match columns
+            .merge(&ids[next..end], fresh, p, &mut arena, &[])
+            .unwrap()
+        {
+            Merged::All => next = end,
+            Merged::Stopped(k, Stop::Widen(w)) => {
+                columns.widen(w, n).unwrap();
+                next += k;
+            }
+            Merged::Stopped(_, Stop::Sketches) => panic!("no sketches"),
+        }
     }
+    let rw = agg::row_words(aggs);
+    let mut states = vec![0; n * rw];
+    columns.rows(&mut states, rw);
     states
 }
 
 /// Batch row `row` of `inputs` folded into a group of its own, as a scan's combiner folds it
-/// ([`Columns::update`]): the states its Raw frame's row must decode to.
+/// ([`Columns::update`]): the states a reducer must merge its Raw frame's row into.
 fn alone(aggs: &[Agg], inputs: &[(Input, i8)], rows: usize, row: usize) -> Vec<u64> {
     let mut columns = Columns::new(&Layout::new(aggs, &[]), 1, Widths::Widest).unwrap();
     columns.extend(1);
@@ -45,7 +78,7 @@ fn alone(aggs: &[Agg], inputs: &[(Input, i8)], rows: usize, row: usize) -> Vec<u
 }
 
 #[test]
-fn a_raw_row_decodes_to_the_states_the_combiner_folds_it_into() {
+fn a_raw_row_merges_into_the_states_the_combiner_folds_it_into() {
     let present = [1, 0, 1, 1, 0, 1];
     let some_null = [1, 1, 0, 1, 1, 1];
     let i32s = [7, -3, i32::MAX, i32::MIN, 0, 42];
@@ -139,10 +172,11 @@ fn a_raw_row_decodes_to_the_states_the_combiner_folds_it_into() {
     let aggs: Vec<Agg> = cases.iter().map(|c| c.0).collect();
     let inputs: Vec<(Input, i8)> = cases.iter().map(|c| (c.1, c.2)).collect();
     let rw = agg::row_words(&aggs);
-    // Every row, some in another order, and none.
+    // Every row, some in another order, and none: each a group of its own, which widens as
+    // its values need, whether the merge stops in a slice or at its start.
     for rows in [vec![0, 1, 2, 3, 4, 5], vec![5, 2, 2, 0], vec![]] {
         for slice in [1, 2, 6] {
-            let states = decoded(&aggs, &inputs, &rows, slice);
+            let states = merged(&aggs, &inputs, &rows, slice);
             for (j, &row) in rows.iter().enumerate() {
                 assert_eq!(
                     states[j * rw..][..rw],
@@ -321,18 +355,14 @@ fn a_q32_row_is_28_bytes_and_opens_to_its_states() {
     assert_eq!((header.rows, header.passed_rows), (n, 9));
     assert!(header.sketches(payload).is_empty());
     let rw = s.row_words();
-    let (mut offsets, mut hashes, mut states) = (vec![0; n + 1], vec![0; n], vec![0; n * rw]);
-    frame::decode_rows(
-        payload,
-        &s,
-        &header,
-        0..n,
-        &mut offsets,
-        &mut hashes,
-        &mut states,
-    );
+    let (mut offsets, mut hashes) = (vec![0; n + 1], vec![0; n]);
+    frame::decode_keys(payload, &s, &header, 0..n, &mut offsets, &mut hashes);
     assert_eq!(hashes, [0, 1, 2, 3, 4]);
     assert_eq!(offsets, [0, 12, 24, 36, 48, 60]);
+    let all = [1; 5];
+    let states = each_alone(s.aggs(), n, 2, |from| {
+        header.partials(payload, &s, from, &all)
+    });
     for row in 0..n {
         assert_eq!(states[row * rw..][..rw], alone(s.aggs(), &inputs, n, row));
     }

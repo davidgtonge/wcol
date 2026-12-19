@@ -13,8 +13,9 @@
 //!   been applied.
 //! - `frame`: the one frame being applied, and `next`, the first row of it not yet applied.
 //!   Nothing else tracks input progress. The frame is checked whole when it is taken, then
-//!   copied a slice of rows at a time into `ws.key_offsets`/`ws.rows`, whose keys and sketches
-//!   stay in the frame; which slice is held there is a cache, re-derivable from the frame.
+//!   its key offsets and hashes are copied a slice of rows at a time into
+//!   `ws.key_offsets`/`ws.hashes`, while its keys, states and sketches are read where they lie;
+//!   which slice is held there is a cache, re-derivable from the frame.
 //! - `table`: resident groups. `partitions`: the groups spilled and not yet output, by
 //!   partition, each its newest segment, whose header links the one before ([`spill`]).
 //!   `rebuild`: the partition being read back, and where.
@@ -50,7 +51,7 @@ mod heap;
 mod key;
 pub mod pack;
 mod rank;
-mod raw;
+pub mod raw;
 mod run;
 pub mod schema;
 pub mod sketch;
@@ -74,7 +75,7 @@ pub use spill::{SpillStats, Volume};
 use stream::{
     Frame, FrameKind, StreamError, StreamState, StreamStatus, HEADER_BYTES, MAX_FRAME, MAX_PAYLOAD,
 };
-use table::{upsert, Batch, Consumed, GroupTable, Part};
+use table::{upsert, upsert_from, Batch, Consumed, GroupTable, KeyBatch, Part};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Config {
@@ -709,7 +710,7 @@ struct PendingFrame {
     header: frame::Header,
     /// First row not yet applied to the table.
     next: usize,
-    /// `ws.key_offsets`/`ws.rows` hold rows `decoded.0..decoded.1`, with `next` between them.
+    /// `ws.key_offsets`/`ws.hashes` hold rows `decoded.0..decoded.1`, with `next` between them.
     decoded: (usize, usize),
 }
 
@@ -869,15 +870,20 @@ fn group_sizes(key: Option<usize>, schema: &Schema) -> (usize, usize, usize) {
 }
 
 struct Workspace {
-    /// A decoded slice of the pending frame or of a segment's block, its keys and sketches
-    /// where they lie; in an output pass, the groups of the next output frame, their keys in
-    /// `keys` and sketches in `sink`. At most `frame_rows` rows, laid out as a [`Batch`].
+    /// A decoded slice: of the pending frame, its key offsets and hashes, its keys, states and
+    /// sketches read where they lie; or of a segment's block, its rows too. In an output pass,
+    /// the groups of the next output frame, their keys in `keys` and sketches in `sink`. At most
+    /// `frame_rows` rows, laid out as a [`Batch`].
     key_offsets: Box<[u32]>,
     keys: Box<[u8]>,
     hashes: Box<[u64]>,
     rows: Box<[u64]>,
     /// The groups of a decoded slice's rows ([`upsert`]).
     ids: Box<[u32]>,
+    /// A presence of every row of a decoded slice, which a Raw frame's column whose presence is
+    /// not sent, or COUNT(*)'s, reads ([`columns::Partials::Raw`]). Empty unless the schema
+    /// sends Raw frames.
+    all: Box<[u8]>,
     sink: Arena,
     /// Resident group ids, [`spill::ORDER_WORDS`] words a group: by partition while spilling,
     /// and in the order pairs are output.
@@ -1032,6 +1038,7 @@ impl Reducer {
             hashes: filled(dims.frame_rows, 0)?,
             rows: filled(dims.slice_words, 0)?,
             ids: filled(dims.frame_rows, 0)?,
+            all: filled(raw_rows(s, &dims), 1)?,
             sink: Arena::new(dims.sink_sketches)?,
             order: filled(mul(groups, spill::ORDER_WORDS)?, 0)?,
             bounds: [0; spill::FAN + 1],
@@ -1573,6 +1580,7 @@ fn bytes(config: &Config, d: &Dims, held: usize, growth: usize) -> Result<usize,
         (add(d.frame_rows, 1)?, size_of::<u32>()),
         (d.frame_rows, size_of::<u64>()),
         (d.frame_rows, size_of::<u32>()),
+        (raw_rows(s, d), 1),
         (1, d.slice_keys),
         (d.slice_words, 8),
         (1, d.sink_sketches),
@@ -1596,6 +1604,14 @@ fn bytes(config: &Config, d: &Dims, held: usize, growth: usize) -> Result<usize,
         return Err(ConfigError::TooLarge);
     }
     Ok(total)
+}
+
+/// The rows of a decoded slice of a Raw frame: none unless `schema` sends them.
+fn raw_rows(schema: &Schema, d: &Dims) -> usize {
+    match raw::sends(schema.aggs()) {
+        true => d.frame_rows,
+        false => 0,
+    }
 }
 
 /// The held group's key bytes: a stored key, or a rank's kept folded one.
@@ -2087,21 +2103,21 @@ fn release_frame(r: &mut Reducer, f: PendingFrame) -> Result<(), Error> {
     Ok(())
 }
 
-/// Copy `f`'s next slice of rows into the workspace.
+/// Copy the keys of `f`'s next slice of rows into the workspace: their states are read where
+/// they lie.
 fn decode_slice(r: &mut Reducer, f: PendingFrame) {
     let end = f.decoded.1;
     let n = (f.header.rows - end).min(r.dims.frame_rows);
     let payload = stream::payload(&r.streams[f.stream], f.frame);
     let ws = &mut r.ws;
     let schema = &r.config.schema;
-    frame::decode_rows(
+    frame::decode_keys(
         payload,
         schema,
         &f.header,
         end..end + n,
         &mut ws.key_offsets,
         &mut ws.hashes,
-        &mut ws.rows,
     );
     r.frame = Some(PendingFrame {
         decoded: (end, end + n),
@@ -2114,15 +2130,17 @@ fn apply_slice(r: &mut Reducer, f: PendingFrame) -> Result<(), Error> {
     let ((start, end), rw) = (f.decoded, r.dims.row_words);
     let (from, to) = (f.next - start, end - start);
     let payload = stream::payload(&r.streams[f.stream], f.frame);
-    let batch = Batch {
-        key_offsets: &r.ws.key_offsets[from..=to],
-        keys: f.header.keys(payload),
+    let keys = KeyBatch {
+        offsets: &r.ws.key_offsets[from..=to],
+        bytes: f.header.keys(payload),
         hashes: &r.ws.hashes[from..to],
-        rows: &r.ws.rows[from * rw..to * rw],
-        sketches: f.header.sketches(payload),
     };
+    let schema = &r.config.schema;
+    let partials = f.header.partials(payload, schema, f.next, &r.ws.all);
+    let sketches = f.header.sketches(payload);
     let before = r.table.len();
-    let consumed = upsert(&mut r.table, batch, &mut r.ws.ids).map_err(Error::Aggregate)?;
+    let consumed = upsert_from(&mut r.table, keys, partials, sketches, &mut r.ws.ids)
+        .map_err(Error::Aggregate)?;
     let applied = upserted(r, consumed, before, to - from)?;
     match &mut r.intake {
         bypass::Intake::ByKey { brought, saved } => {

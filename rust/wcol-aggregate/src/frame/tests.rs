@@ -92,37 +92,29 @@ fn encoded(s: &Schema, batch: Batch) -> Vec<u8> {
     out[HEADER_BYTES..len].to_vec()
 }
 
-/// The groups `payload` decodes to, copied `slice` rows at a time, as owned [`Groups`].
+/// The groups `payload` decodes to, its keys copied `slice` rows at a time and its rows read
+/// where they lie ([`super::Groups`]), as owned [`Groups`].
 fn decoded(s: &Schema, payload: &[u8], slice: usize) -> (Header, Groups) {
     let header = open(payload, s).unwrap();
     let (rw, n) = (s.row_words(), header.rows);
-    let (mut offsets, mut rows) = (vec![0; n + 1], vec![0; n * rw]);
-    let mut hashes = vec![0; n];
+    let (mut offsets, mut hashes) = (vec![0; n + 1], vec![0; n]);
     for start in (0..n).step_by(slice.max(1)) {
         let end = (start + slice).min(n);
-        decode_rows(
-            payload,
-            s,
-            &header,
-            start..end,
-            &mut offsets[start..],
-            &mut hashes[start..],
-            &mut rows[start * rw..],
-        );
+        let (offsets, hashes) = (&mut offsets[start..], &mut hashes[start..]);
+        decode_keys(payload, s, &header, start..end, offsets, hashes);
     }
+    let mut row = vec![0; rw];
+    let mut read = super::Groups::new(payload, s, header, &mut row).unwrap();
     let mut g = Groups::of(s);
     let keys = header.keys(payload);
     let mut canonical = [0; MAX_FIXED];
     for i in 0..n {
         let stored = &keys[offsets[i] as usize..offsets[i + 1] as usize];
+        assert_eq!((stored, hashes[i]), (read.key(i), read.hash(i)), "row {i}");
         let key = s.packing().unpack(stored, &mut canonical);
         assert_eq!(hashes[i], canonical_key_hash(s, key), "row {i}'s hash");
-        g.push_sketched(
-            s.aggs(),
-            key,
-            &rows[i * rw..][..rw],
-            header.sketches(payload),
-        );
+        let (row, sketches) = read.row(i, rw);
+        g.push_sketched(s.aggs(), key, row, sketches);
     }
     (header, g)
 }
@@ -523,17 +515,13 @@ fn no_byte_changed_anywhere_makes_open_panic() {
             let bad = edited(&payload, |p| p[at] ^= flip);
             if let Ok(header) = open(&bad, &s) {
                 let (rw, n) = (s.row_words(), header.rows);
-                let (mut offsets, mut rows) = (vec![0; n + 1], vec![0; n * rw]);
-                let mut hashes = vec![0; n];
-                decode_rows(
-                    &bad,
-                    &s,
-                    &header,
-                    0..n,
-                    &mut offsets,
-                    &mut hashes,
-                    &mut rows,
-                );
+                let (mut offsets, mut hashes) = (vec![0; n + 1], vec![0; n]);
+                decode_keys(&bad, &s, &header, 0..n, &mut offsets, &mut hashes);
+                let mut row = vec![0; rw];
+                let mut read = super::Groups::new(&bad, &s, header, &mut row).unwrap();
+                for i in 0..n {
+                    read.row(i, rw);
+                }
             }
         }
     }

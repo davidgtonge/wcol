@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 use std::time::Instant;
 
+use wcol_aggregate::frame::{open, Groups, Rows};
 use wcol_aggregate::pack::MAX_FIXED;
 use wcol_aggregate::schema::Schema;
 use wcol_aggregate::stream;
@@ -121,19 +122,20 @@ pub type GroupRow = (Vec<u8>, Vec<u64>);
 /// Groups in reducer output frames, keyed by the output schema (folded, for pairs).
 pub fn group_rows(schema: &Schema, frames: &[u8]) -> Result<Vec<GroupRow>, String> {
     let schema = schema.output();
-    let mut groups = Vec::new();
+    let (mut groups, rw) = (Vec::new(), schema.row_words());
+    let (mut row, mut canonical) = (vec![0; rw], [0; MAX_FIXED]);
     for frame in stream::split(frames) {
         let (frame, whole) = frame.map_err(|e| format!("{e:?}"))?;
         if frame.kind != FrameKind::Partial {
             continue;
         }
-        let decoded =
-            reduce::frames::decode(schema, &whole[HEADER_BYTES..]).map_err(|e| format!("{e:?}"))?;
-        let (batch, rw) = (decoded.groups(), schema.row_words());
-        let mut canonical = [0; MAX_FIXED];
-        for i in 0..batch.len() {
+        let payload = &whole[HEADER_BYTES..];
+        let header = open(payload, schema).map_err(|e| format!("{e:?}"))?;
+        let mut batch = Groups::new(payload, schema, header, &mut row)
+            .ok_or("a Raw frame in a reducer's output")?;
+        for i in 0..header.rows {
             let key = schema.packing().unpack(batch.key(i), &mut canonical);
-            groups.push((key.to_vec(), batch.rows[i * rw..][..rw].to_vec()));
+            groups.push((key.to_vec(), batch.row(i, rw).0.to_vec()));
         }
     }
     groups.sort_by(|a, b| a.0.cmp(&b.0));

@@ -43,7 +43,7 @@
 use crate::agg::AggError;
 use crate::arena::Arena;
 use crate::bytes::{copy_short, le_u64};
-use crate::columns::{Columns, Layout, Merged, Stop, Widen, Widths};
+use crate::columns::{Columns, Layout, Merged, Partials, Stop, Widen, Widths};
 use crate::frame::put_keyed;
 use crate::pack::{Fixed, Packing};
 use crate::{regrow, vec_with, ConfigError, Invalid};
@@ -971,29 +971,43 @@ fn forget_from(t: &mut GroupTable, from: usize) {
     t.len = from;
 }
 
-/// Merge each row of `batch`, its keys as the table stores them, into its key's group,
-/// inserting groups while the groups and the key arena have room, `ids` holding each row's group. The batch's states merge a column at a
-/// time ([`Columns::merge`]) up to the first row a column cannot take at its width
+/// Merge each row of `batch`, its keys as the table stores them, into its key's group, as
+/// [`upsert_from`] does: its states rows of words.
+pub(crate) fn upsert(
+    t: &mut GroupTable,
+    batch: Batch,
+    ids: &mut [u32],
+) -> Result<Consumed, AggError> {
+    let partials = Partials::Words(batch.rows);
+    upsert_from(t, batch.keys(), partials, batch.sketches, ids)
+}
+
+/// Merge each row of `keys`, as the table stores them, into its key's group, inserting groups
+/// while the groups and the key arena have room, `ids` holding each row's group: each row's
+/// states read where `partials` holds them, their sketches in `sketches`. The states merge a
+/// column at a time ([`Columns::merge`]) up to the first row a column cannot take at its width
 /// ([`Consumed::Narrow`]) or whose sketches do not fit the arena: every column then holds
 /// exactly the rows before it, and the groups those rows did not reach are taken back, so the
 /// caller resumes at that row.
 ///
 /// An error is terminal. The rows before it were applied, so the table no longer corresponds
 /// to a prefix the caller tracks: the reducer must fail rather than spill or resume.
-pub(crate) fn upsert(
+pub(crate) fn upsert_from(
     t: &mut GroupTable,
-    batch: Batch,
+    keys: KeyBatch,
+    partials: Partials,
+    sketches: &[u8],
     ids: &mut [u32],
 ) -> Result<Consumed, AggError> {
-    let (n, before, rw) = (batch.len(), t.len, t.states.row_words());
-    let (m, full) = group(t, batch.keys(), &mut ids[..n]);
+    let (n, before) = (keys.hashes.len(), t.len);
+    let (m, full) = group(t, keys, &mut ids[..n]);
     t.states.extend(t.len);
-    let (ids, rows) = (&ids[..m], &batch.rows[..m * rw]);
+    let ids = &ids[..m];
     // Groups are inserted in row order: when each row inserted one, row `i`'s is `before + i`,
     // and every row starts its group. Finding where a mixed batch's leading such rows end
     // would cost about what setting them saves.
     let (fresh, states) = (if t.len - before == m { m } else { 0 }, &mut t.states);
-    match states.merge(ids, fresh, rows, &mut t.sketches, batch.sketches)? {
+    match states.merge(ids, fresh, partials, &mut t.sketches, sketches)? {
         Merged::All => Ok(match full {
             Some(part) => Consumed::Full(m, part),
             None => Consumed::All,

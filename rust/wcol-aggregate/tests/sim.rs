@@ -267,30 +267,9 @@ fn snapshot(rng: &mut Rng, keys: Keys, groups: usize, distinct: usize) -> Partia
         })
         .collect::<Vec<_>>();
     let mut merged = PartialSnapshot {
-        grouped: true,
-        order_groups_by_count: false,
-        limit: u32::MAX,
-        offset: 0,
         passed_rows: rng.below(1000) as u64,
-        aggs: KINDS
-            .iter()
-            .map(|&(kind, column, _)| PartialAggSpec { kind, column })
-            .collect(),
-        groups: Vec::new(),
-        key_len: 0,
-        key_float_mask: 0,
-        key_string_mask: 0,
+        ..partial_of(keys)
     };
-    let schema = keys.schema();
-    (
-        merged.key_len,
-        merged.key_float_mask,
-        merged.key_string_mask,
-    ) = match keys {
-        Keys::Numeric => (2, 0b10, 0),
-        Keys::Strings => (3, 0, 0b101),
-    };
-    debug_assert_eq!(schema.max_key_bytes() > 0, merged.key_len > 0);
     // A node's partial has each key once.
     let mut seen = BTreeMap::new();
     for group in groups {
@@ -298,6 +277,30 @@ fn snapshot(rng: &mut Rng, keys: Keys, groups: usize, distinct: usize) -> Partia
     }
     merged.groups = seen.into_values().collect();
     merged
+}
+
+/// A node's partial of [`KINDS`] over groups of `keys`, with no groups and no rows passed.
+fn partial_of(keys: Keys) -> PartialSnapshot {
+    let (key_len, key_float_mask, key_string_mask) = match keys {
+        Keys::Numeric => (2, 0b10, 0),
+        Keys::Strings => (3, 0, 0b101),
+    };
+    debug_assert_eq!(keys.schema().max_key_bytes() > 0, key_len > 0);
+    PartialSnapshot {
+        grouped: true,
+        order_groups_by_count: false,
+        limit: u32::MAX,
+        offset: 0,
+        passed_rows: 0,
+        aggs: KINDS
+            .iter()
+            .map(|&(kind, column, _)| PartialAggSpec { kind, column })
+            .collect(),
+        groups: Vec::new(),
+        key_len,
+        key_float_mask,
+        key_string_mask,
+    }
 }
 
 /// One input stream: WCS1 Partial frames of `frames` snapshots, then End.
@@ -1425,16 +1428,7 @@ fn assert_hashes_carried(schema: &Schema, bytes: &[u8], case: &str) {
         let header = frame::open(payload, schema).unwrap();
         let n = header.rows;
         let (mut offsets, mut hashes) = (vec![0; n + 1], vec![0; n]);
-        let mut rows = vec![0; n * schema.row_words()];
-        frame::decode_rows(
-            payload,
-            schema,
-            &header,
-            0..n,
-            &mut offsets,
-            &mut hashes,
-            &mut rows,
-        );
+        frame::decode_keys(payload, schema, &header, 0..n, &mut offsets, &mut hashes);
         let keys = header.keys(payload);
         for (i, &hash) in hashes.iter().enumerate() {
             let mut canonical = [0; wcol_aggregate::pack::MAX_FIXED];
@@ -2430,6 +2424,192 @@ fn widening_matches_the_oracle(keys: Keys, schemas: &[Schema]) {
                 );
                 // Tables of 40 groups spill segments at many widths, which their partitions'
                 // rebuilds read back.
+                assert!(groups > 40 || stats.rebuilt > 1, "{case}");
+            }
+        }
+    }
+}
+
+// --- Raw frames --------------------------------------------------------------------------------
+
+/// A row a scan forwards: its group's key, and the integer and float values [`KINDS`] read,
+/// `None` for NULL.
+struct Forward {
+    key: Vec<PartialKeyPart>,
+    int: Option<i64>,
+    float: Option<f64>,
+}
+
+/// `n` rows of [`Keys::Numeric`] groups, an eighth of their integers NULL when `int_nulls`
+/// and of their floats always, and now and then a float of NaN or of either zero. The first
+/// 200 rows go to 10 groups and their integers are positive and below 100, so a group's sum
+/// outgrows a byte before its values do. The rest go to 200 groups, one integer in forty
+/// each of 20, 40 and near 64 bits, of either sign.
+fn forwarded_rows(rng: &mut Rng, n: usize, int_nulls: bool) -> Vec<Forward> {
+    (0..n)
+        .map(|i| {
+            let a = rng.below(if i < 200 { 10 } else { 200 });
+            let key = Keys::Numeric.key(rng, a);
+            let magnitude = match (i < 200, rng.below(40)) {
+                (false, 1) => rng.below(1 << 20) as i64,
+                (false, 2) => rng.below(1 << 40) as i64,
+                (false, 3) => i64::MAX - rng.below(1000) as i64,
+                _ => rng.below(100) as i64,
+            };
+            let int = match (i < 200 || rng.below(2) == 0, int_nulls && rng.below(8) == 0) {
+                (_, true) => None,
+                (positive, false) => Some(if positive { magnitude } else { -magnitude }),
+            };
+            let float = match rng.below(128) {
+                0..=15 => None,
+                16 => Some(f64::NAN),
+                17 => Some(-0.0),
+                18 => Some(0.0),
+                _ => Some((rng.below(2000) as f64 - 1000.0) / 4.0),
+            };
+            Forward { key, int, float }
+        })
+        .collect()
+}
+
+/// `rows` as a scan of `schema` forwards them ([`CombineMode::PartitionForward`]): the bytes
+/// of its Raw frames, the first carrying the rows as passed, and the rows' groups as a node's
+/// partial, for the oracle.
+fn raw_frames(schema: &Schema, rows: &[Forward]) -> (Vec<u8>, PartialSnapshot) {
+    use wcol_aggregate::agg::{FloatRows, Input};
+    use wcol_aggregate::combine::{CombineMode, Combiner, CombinerConfig, Forwarded, Route};
+    let (mut offsets, mut keys, mut hashes) = (vec![0u32], Vec::new(), Vec::new());
+    let mut key = vec![0; schema.max_key_bytes()];
+    for row in rows {
+        let parts: Vec<_> = row.key.iter().map(|p| key_part(p).unwrap()).collect();
+        let len = schema::put_key(schema, &parts, &mut key).unwrap();
+        let key = &key[..len];
+        let (packing, at) = (schema.packing(), keys.len());
+        keys.resize(at + packing.stored_len(&CANONICAL, key), 0);
+        packing.store(&CANONICAL, key, &mut keys[at..]);
+        offsets.push(keys.len() as u32);
+        hashes.push(canonical_hash(schema, key));
+    }
+    let present = |of: fn(&Forward) -> bool| rows.iter().map(|r| u8::from(of(r))).collect();
+    let (ints_present, floats_present): (Vec<u8>, Vec<u8>) =
+        (present(|r| r.int.is_some()), present(|r| r.float.is_some()));
+    let ints: Vec<i64> = rows.iter().map(|r| r.int.unwrap_or(0)).collect();
+    let floats: Vec<f64> = rows.iter().map(|r| r.float.unwrap_or(0.0)).collect();
+    let int = Input::Int {
+        values: IntRows::I64(&ints),
+        present: &ints_present,
+    };
+    let float = Input::Float {
+        values: FloatRows::F64(&floats),
+        present: &floats_present,
+    };
+    let inputs = KINDS.map(|(_, column, _)| match column {
+        1 => (int, 0),
+        2 => (float, 0),
+        _ => (Input::Rows, 0),
+    });
+    let all: Vec<u32> = (0..rows.len() as u32).collect();
+    let forwarded = Forwarded {
+        key_offsets: &offsets,
+        keys: &keys,
+        hashes: &hashes,
+        refs: &all,
+        inputs: &inputs,
+    };
+    // Frames of at most 500 rows: the first value too wide for a column lies inside one.
+    let mut c = Combiner::new(CombinerConfig {
+        key_bytes: schema.max_key_bytes(),
+        sketch_bytes: 0,
+        schema: schema.clone(),
+        groups: 500,
+        partitions: 1,
+        route: Route::Group,
+        frame_bytes: MAX_FRAME,
+        mode: CombineMode::PartitionForward,
+    })
+    .unwrap();
+    assert!(c.forwarding());
+    let (mut slot, mut bytes) = (vec![0; MAX_FRAME], Vec::new());
+    c.pass(rows.len() as u64);
+    let mut at = 0;
+    while at < rows.len() {
+        let stopped = c.forward(&forwarded, &all[at..]).unwrap();
+        while c.next_partition().is_some() {
+            let (_, len) = c
+                .next_frame_into(&mut slot, Some(&forwarded))
+                .unwrap()
+                .unwrap();
+            bytes.extend_from_slice(&slot[..len]);
+        }
+        at = stopped.map_or(rows.len(), |row| row as usize);
+    }
+    let one = |count: bool| u64::from(count);
+    let groups = rows
+        .iter()
+        .map(|row| {
+            let (int, float) = (row.int.unwrap_or(0), row.float.unwrap_or(0.0));
+            let stats = KINDS.map(|(_, column, _)| match column {
+                1 => int_stat(one(row.int.is_some()), int),
+                2 => float_stat(one(row.float.is_some()), float),
+                _ => int_stat(1, 1),
+            });
+            PartialGroup {
+                key: row.key.clone(),
+                stats: stats.to_vec(),
+            }
+        })
+        .collect();
+    let snap = PartialSnapshot {
+        passed_rows: rows.len() as u64,
+        groups,
+        ..partial_of(Keys::Numeric)
+    };
+    (bytes, canonical_keys(snap))
+}
+
+/// An End frame.
+fn end_frame() -> Vec<u8> {
+    let mut end = vec![0; HEADER_BYTES];
+    encode_frame(FRAME_END, 0, &[], &mut end).unwrap();
+    end
+}
+
+/// Raw frames, as a scan forwards its rows, and States frames of the same groups merge in one
+/// reducer as the oracle merges the rows: COUNT(*) counts every row, NULLs none, and integer
+/// columns widen in the middle of a Raw frame, as a group's sum outgrows a byte (the aggregates
+/// added before it taken back) and as values of every width and sign arrive. One scan forwards
+/// from its start; the other combines, then forwards, as an adaptive scan does. Through grants
+/// and refusals that spill and refit, and with the integer aggregates' counts shared.
+#[test]
+fn raw_and_states_frames_merge_in_one_reducer_as_the_oracle() {
+    let keys = Keys::Numeric;
+    for (schema, int_nulls) in [(grouped_schema(), true), (shared_count_schema(), false)] {
+        let mut rng = Rng(31);
+        let (mut forwarding, raw) = raw_frames(&schema, &forwarded_rows(&mut rng, 3000, int_nulls));
+        forwarding.extend(end_frame());
+        let snaps = (0..4).map(|_| snapshot(&mut rng, keys, 150, 200)).collect();
+        let (mut adaptive, combined) = stream_of(&keys.schema(), snaps);
+        adaptive.truncate(adaptive.len() - HEADER_BYTES);
+        let (frames, more) = raw_frames(&schema, &forwarded_rows(&mut rng, 2000, int_nulls));
+        adaptive.extend(frames);
+        adaptive.extend(end_frame());
+        // Merged into an empty partial, so the oracle merges a key's repeated rows.
+        let partials: Vec<_> = [partial_of(keys), raw]
+            .into_iter()
+            .chain(combined)
+            .chain([more])
+            .collect();
+        let (expect, expect_passed) = oracle(&grouped_aggs(), &partials);
+        for (groups, io) in [(100_000, 64), (40, 16)] {
+            for pool in [isize::MAX, 20_000, 0] {
+                let c = config(schema.clone(), 2, groups, io);
+                let inputs = vec![forwarding.clone(), adaptive.clone()];
+                let (out, stats) = run_granting(c, inputs, 5, 500, pool);
+                let (got, passed, _) = read_output(&keys.schema(), &out);
+                let case = format!("{groups} groups, a pool of {pool}: {stats:?}");
+                assert_same(&got, &expect, &case);
+                assert_eq!(passed, expect_passed, "{case}");
+                assert!(stats.widenings > 0, "{case}");
                 assert!(groups > 40 || stats.rebuilt > 1, "{case}");
             }
         }

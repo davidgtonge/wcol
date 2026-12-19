@@ -11,11 +11,10 @@
 //! ```
 //!
 //! A slot's presence is sent only when one of the batch's rows is NULL, so a column the plan
-//! never sees NULL in costs its values alone. A reducer reads each row as the states of a group
-//! of that row alone ([`decode`]), so merging, spilling and the append bypass work as they do
-//! for a States frame, and cannot tell which kind a frame was.
-
-use core::ops::Range;
+//! never sees NULL in costs its values alone. A reducer merges a Raw frame's columns where they
+//! lie ([`Inputs`]), each row the states of its own values alone, with the kernels that merge a
+//! States frame's rows ([`crate::columns::Partials`]): no row's states are built, and spilling
+//! and the append bypass cannot tell which kind a frame was.
 
 use crate::agg::{self, Agg, AggError, FloatEntries, FloatRows, Input, IntEntries, IntRows};
 use wcol_data::holds_null;
@@ -336,106 +335,135 @@ pub(crate) fn check(section: &[u8], rows: usize, aggs: &[Agg]) -> bool {
     read[..slots].iter().all(|&r| r) && columns == Some(section.len() - head - slots)
 }
 
-/// Rows `rows` of the inputs `section` of a Raw frame of `n` rows of `aggs`, which [`check`]
-/// accepted, as the states of groups of a row each: `aggs`' row words a row, filling `out`. A
-/// row's COUNT is 1 when its value is present (COUNT(*): always), and its other states hold its
-/// value plus their constant, or nothing when it is NULL.
-pub(crate) fn decode(section: &[u8], n: usize, aggs: &[Agg], rows: Range<usize>, out: &mut [u64]) {
-    let rw = agg::row_words(aggs);
-    let head = 1 + 2 * aggs.len();
-    let slots = usize::from(section[0]);
-    let kinds = &section[head..head + slots];
-    out[..rows.len() * rw].fill(0);
-    for (a, (agg, span)) in agg::spans(aggs).enumerate() {
-        let (slot, offset) = (section[1 + 2 * a], section[2 + 2 * a] as i8);
-        let state = States {
-            out: &mut out[..rows.len() * rw],
-            rw,
-            at: span.start,
-            rows: rows.clone(),
-        };
+/// A Raw frame's inputs where they lie, which [`check`] accepted: what a reducer merges its
+/// rows from, each row the states of its own values alone ([`crate::columns::Partials`]).
+#[derive(Clone, Copy, Debug)]
+pub struct Inputs<'a> {
+    section: &'a [u8],
+    /// The frame's rows.
+    rows: usize,
+    aggs: usize,
+}
+
+/// One aggregate's input in a Raw frame, from a row on: each row's presence, when its slot
+/// sends it, and its value at the width the scan's column held it. A row's state is its value
+/// plus `offset`, counted once, or nothing when it is NULL; COUNT(*) reads no slot, and counts
+/// every row.
+#[derive(Clone, Copy, Debug)]
+pub struct Column<'a> {
+    pub present: Option<&'a [u8]>,
+    pub values: Values<'a>,
+    pub offset: i8,
+}
+
+/// A slot's values, little-endian at their width: none when only COUNTs read it.
+#[derive(Clone, Copy, Debug)]
+pub enum Values<'a> {
+    None,
+    I64(&'a [u8]),
+    I32(&'a [u8]),
+    Bool(&'a [u8]),
+    F64(&'a [u8]),
+    F32(&'a [u8]),
+}
+
+impl<'a> Inputs<'a> {
+    /// The inputs `section` of a Raw frame of `rows` rows of `aggs` aggregates.
+    pub(crate) fn new(section: &'a [u8], rows: usize, aggs: usize) -> Self {
+        Self {
+            section,
+            rows,
+            aggs,
+        }
+    }
+
+    /// Aggregate `a`'s input from row `from` on.
+    pub fn column(self, a: usize, from: usize) -> Column<'a> {
+        let (slot, offset) = (self.section[1 + 2 * a], self.section[2 + 2 * a] as i8);
         if slot == NONE {
-            state.counts(None);
-            continue;
+            return Column {
+                present: None,
+                values: Values::None,
+                offset,
+            };
         }
+        let (head, slots, n) = (1 + 2 * self.aggs, usize::from(self.section[0]), self.rows);
+        let kinds = &self.section[head..head + slots];
         let slot = usize::from(slot);
-        let start = head + slots + (0..slot).map(|s| column_bytes(kinds[s], n)).sum::<usize>();
-        let kind = kinds[slot];
-        let (present, values) = match kind & NULLS {
-            0 => (None, &section[start..]),
-            _ => (Some(&section[start..start + n]), &section[start + n..]),
+        let before = kinds[..slot].iter().map(|&kind| column_bytes(kind, n));
+        let start = head + slots + before.sum::<usize>();
+        let (kind, rest) = (kinds[slot], &self.section[start..]);
+        let (present, rest) = match kind & NULLS {
+            0 => (None, rest),
+            _ => (Some(&rest[from..n]), &rest[n..]),
         };
-        match (agg, Kind::of(kind).expect("kinds checked when opened")) {
-            (Agg::Count, _) => state.counts(present),
-            (_, Kind::I64) => {
-                let (values, _) = values.as_chunks::<8>();
-                state.ints(agg, offset, present, |r| i64::from_le_bytes(values[r]))
-            }
-            (_, Kind::I32) => {
-                let (values, _) = values.as_chunks::<4>();
-                state.ints(agg, offset, present, |r| {
-                    i64::from(i32::from_le_bytes(values[r]))
-                })
-            }
-            (_, Kind::Bool) => state.ints(agg, offset, present, |r| i64::from(values[r])),
-            (_, Kind::F64) => {
-                let (values, _) = values.as_chunks::<8>();
-                state.floats(agg, offset, present, |r| f64::from_le_bytes(values[r]))
-            }
-            (_, Kind::F32) => {
-                let (values, _) = values.as_chunks::<4>();
-                state.floats(agg, offset, present, |r| {
-                    f64::from(f32::from_le_bytes(values[r]))
-                })
-            }
-            // [`check`] refuses a value read from a presence.
-            (_, Kind::Presence) => {}
+        let kind = Kind::of(kind).expect("kinds checked when opened");
+        let values = &rest[kind.width() * from..kind.width() * n];
+        let values = match kind {
+            Kind::Presence => Values::None,
+            Kind::I64 => Values::I64(values),
+            Kind::I32 => Values::I32(values),
+            Kind::Bool => Values::Bool(values),
+            Kind::F64 => Values::F64(values),
+            Kind::F32 => Values::F32(values),
+        };
+        Column {
+            present,
+            values,
+            offset,
         }
     }
 }
 
-/// One aggregate's states of decoded rows: its words in each row of `out`, from `at`.
-struct States<'a> {
-    out: &'a mut [u64],
-    rw: usize,
-    at: usize,
-    rows: Range<usize>,
-}
-
-impl States<'_> {
-    /// Each row's state: `w` its words, `r` its row in the frame.
-    fn each(self, present: Option<&[u8]>, mut put: impl FnMut(&mut [u64], usize)) {
-        let rows = self.out.chunks_exact_mut(self.rw).zip(self.rows);
-        for (row, r) in rows {
-            if present.is_none_or(|p| p[r] != 0) {
-                put(&mut row[self.at..], r);
+/// `$body` with `$v` bound to an iterator of a [`Values`]' integers on rows `$rows`, read at
+/// their width: one match outside the loop the body runs, as [`crate::agg::by_width!`]. A value
+/// of an integer aggregate's slot is an integer ([`check`]).
+macro_rules! ints {
+    ($values:expr, $rows:expr, |$v:ident| $body:expr) => {
+        match $values {
+            $crate::raw::Values::I64(v) => {
+                let $v = v.as_chunks::<8>().0[$rows]
+                    .iter()
+                    .map(|b| i64::from_le_bytes(*b));
+                $body
             }
+            $crate::raw::Values::I32(v) => {
+                let $v = v.as_chunks::<4>().0[$rows]
+                    .iter()
+                    .map(|b| i64::from(i32::from_le_bytes(*b)));
+                $body
+            }
+            $crate::raw::Values::Bool(v) => {
+                let $v = v[$rows].iter().map(|&b| i64::from(b));
+                $body
+            }
+            _ => unreachable!("an integer aggregate's slot holds integers"),
         }
-    }
-
-    fn counts(self, present: Option<&[u8]>) {
-        self.each(present, |w, _| w[0] = 1);
-    }
-
-    fn ints(self, agg: Agg, offset: i8, present: Option<&[u8]>, value: impl Fn(usize) -> i64) {
-        debug_assert!(matches!(agg, Agg::SumInt | Agg::MinInt | Agg::MaxInt));
-        self.each(present, |w, r| {
-            w[0] = 1;
-            agg::set_int(w, i128::from(value(r)) + i128::from(offset));
-        });
-    }
-
-    fn floats(self, agg: Agg, offset: i8, present: Option<&[u8]>, value: impl Fn(usize) -> f64) {
-        let bits = match agg {
-            Agg::SumFloat => f64::to_bits,
-            _ => agg::float_key,
-        };
-        self.each(present, |w, r| {
-            w[0] = 1;
-            w[1] = bits(value(r) + f64::from(offset));
-        });
-    }
+    };
 }
+
+/// As [`ints!`], a float aggregate's floats as `f64`.
+macro_rules! floats {
+    ($values:expr, $rows:expr, |$v:ident| $body:expr) => {
+        match $values {
+            $crate::raw::Values::F64(v) => {
+                let $v = v.as_chunks::<8>().0[$rows]
+                    .iter()
+                    .map(|b| f64::from_le_bytes(*b));
+                $body
+            }
+            $crate::raw::Values::F32(v) => {
+                let $v = v.as_chunks::<4>().0[$rows]
+                    .iter()
+                    .map(|b| f64::from(f32::from_le_bytes(*b)));
+                $body
+            }
+            _ => unreachable!("a float aggregate's slot holds floats"),
+        }
+    };
+}
+
+pub(crate) use {floats, ints};
 
 #[cfg(test)]
 mod tests;

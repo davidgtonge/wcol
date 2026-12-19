@@ -3,7 +3,10 @@
 
 use wcol_aggregate::agg;
 use wcol_aggregate::agg::{Agg, State};
+use wcol_aggregate::frame;
+use wcol_aggregate::frame::Rows;
 use wcol_aggregate::pack::MAX_FIXED;
+use wcol_aggregate::raw::{Column, Values};
 use wcol_aggregate::schema::{read_key, Part, Schema};
 use wcol_aggregate::stream::{FrameKind, HEADER_BYTES};
 
@@ -12,7 +15,6 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Mutex;
 
 use crate::program::types::{AggExpr, AggKind};
-use crate::tasks::reduce::frames::decode;
 use crate::tasks::scan::combine::testing::scan_stream;
 use crate::transport::spill::{
     decode_grow, decode_run_put_open, decode_run_read_open, GrowPlan, RunParts, RUN_PART_BYTES,
@@ -426,22 +428,38 @@ pub(crate) struct Group {
     pub(crate) stats: Vec<Stat>,
 }
 
-/// The groups of `payload`, a frame of `schema`.
+/// The groups of `payload`, a frame of `schema`: a Raw frame's rows each a group of its own,
+/// of the states a reducer merges them into.
 pub(crate) fn groups_of(schema: &Schema, payload: &[u8]) -> Vec<Group> {
-    let frame = decode(schema, payload).unwrap();
-    let (groups, rw) = (frame.groups(), schema.row_words());
+    let header = frame::open(payload, schema).unwrap();
+    let (n, rw) = (header.rows, schema.row_words());
+    let (mut offsets, mut hashes) = (vec![0; n + 1], vec![0; n]);
+    frame::decode_keys(payload, schema, &header, 0..n, &mut offsets, &mut hashes);
+    let (keys, inputs) = (header.keys(payload), header.inputs(payload, schema));
+    let mut row = vec![0; rw];
+    let mut states = frame::Groups::new(payload, schema, header, &mut row);
     let mut canonical = [0; MAX_FIXED];
-    (0..groups.len())
-        .map(|i| Group {
-            key: read_key(
-                schema,
-                schema.packing().unpack(groups.key(i), &mut canonical),
-            )
-            .map(key_part)
-            .collect(),
-            stats: agg::spans(schema.aggs())
-                .map(|(g, span)| stat_of(g, &groups.rows[i * rw..][span], groups.sketches))
-                .collect(),
+    (0..n)
+        .map(|i| {
+            let stored = &keys[offsets[i] as usize..offsets[i + 1] as usize];
+            let key = schema.packing().unpack(stored, &mut canonical);
+            let stats = match (&mut states, inputs) {
+                (Some(states), _) => {
+                    let (w, sketches) = states.row(i, rw);
+                    let spans = agg::spans(schema.aggs());
+                    spans
+                        .map(|(g, span)| stat_of(g, &w[span], sketches))
+                        .collect()
+                }
+                (None, Some(inputs)) => (schema.aggs().iter().enumerate())
+                    .map(|(a, &g)| raw_stat(g, inputs.column(a, i)))
+                    .collect(),
+                (None, None) => unreachable!("a frame holds states or inputs"),
+            };
+            Group {
+                key: read_key(schema, key).map(key_part).collect(),
+                stats,
+            }
         })
         .collect()
 }
@@ -463,21 +481,13 @@ fn stat_of(g: Agg, w: &[u64], sketches: &[u8]) -> Stat {
         State::Int { count, value } => {
             stat.count = count;
             if count > 0 {
-                match g {
-                    Agg::SumInt => stat.sum_i = value,
-                    Agg::MinInt => stat.min_i = value,
-                    _ => stat.max_i = value,
-                }
+                put_int(&mut stat, g, value);
             }
         }
         State::Float { count, value } => {
             stat.count = count;
             if count > 0 {
-                match g {
-                    Agg::SumFloat => stat.sum_f = value,
-                    Agg::MinFloat => stat.min_f = value,
-                    _ => stat.max_f = value,
-                }
+                put_float(&mut stat, g, value);
             }
         }
     }
@@ -485,4 +495,43 @@ fn stat_of(g: Agg, w: &[u64], sketches: &[u8]) -> Stat {
         stat.held = Some(agg::held_in(kind, w, sketches).to_vec());
     }
     stat
+}
+
+/// The first row of `column`, a Raw frame's input of `g`, as the state a reducer merges it
+/// into: its value plus the offset, counted once; nothing when NULL; COUNT(*) counts it.
+fn raw_stat(g: Agg, column: Column) -> Stat {
+    let present = column.present.is_none_or(|p| p[0] != 0);
+    let mut stat = Stat {
+        count: u64::from(present),
+        ..Stat::default()
+    };
+    let (int, float) = (i128::from(column.offset), f64::from(column.offset));
+    let word = |b: &[u8]| u64::from_le_bytes(b[..8].try_into().unwrap());
+    let half = |b: &[u8]| u32::from_le_bytes(b[..4].try_into().unwrap());
+    match (present, column.values) {
+        (false, _) | (_, Values::None) => {}
+        (_, Values::I64(b)) => put_int(&mut stat, g, i128::from(word(b) as i64) + int),
+        (_, Values::I32(b)) => put_int(&mut stat, g, i128::from(half(b) as i32) + int),
+        (_, Values::Bool(b)) => put_int(&mut stat, g, i128::from(b[0]) + int),
+        (_, Values::F64(b)) => put_float(&mut stat, g, f64::from_bits(word(b)) + float),
+        (_, Values::F32(b)) => put_float(&mut stat, g, f64::from(f32::from_bits(half(b))) + float),
+    }
+    stat
+}
+
+fn put_int(stat: &mut Stat, g: Agg, value: i128) {
+    match g {
+        Agg::SumInt => stat.sum_i = value,
+        Agg::MinInt => stat.min_i = value,
+        _ => stat.max_i = value,
+    }
+}
+
+/// A float MIN or MAX holds DuckDB's representative of its value ([`agg::canonical`]).
+fn put_float(stat: &mut Stat, g: Agg, value: f64) {
+    match g {
+        Agg::SumFloat => stat.sum_f = value,
+        Agg::MinFloat => stat.min_f = agg::canonical(value),
+        _ => stat.max_f = agg::canonical(value),
+    }
 }

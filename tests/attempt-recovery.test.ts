@@ -15,6 +15,8 @@ import {
   outputsKey,
   taskKey,
 } from "../cloudflare/src/coordinator/record.ts";
+import { finishPrepared } from "../cloudflare/src/coordinator/finish.ts";
+import type { Prepared } from "../cloudflare/src/coordinator/plan.ts";
 import { jobSettings } from "../cloudflare/src/coordinator/settings.ts";
 import { rememberSlots } from "../cloudflare/src/coordinator/slots.ts";
 import { inlineDelivery, recoverGraphJob } from "../cloudflare/src/coordinator/submit.ts";
@@ -264,6 +266,16 @@ describe("model publication", () => {
     const error = await publishModel(ctx, job(), 1, model, artifact, summary).catch((failure: unknown) => failure);
     assert.match(String(error), /model segments already exists/);
     assert.deepEqual(await recordFailure(ctx, "job", 1, error), { kind: "fail", exhausted: false });
+  });
+});
+
+describe("a JSON commit", () => {
+  it("stores the rows it does not answer under its own attempt, so a superseded one cannot replace them", async () => {
+    const { ctx, job, objects } = coordinator(record({ kind: "json", executionAttempt: 2 }));
+    const prepared = { plan: { kind: "json" }, graph: null } as unknown as Prepared;
+    assert.deepEqual(await finishPrepared(ctx, job(), prepared, { outputs: [], jsonText: "[1]" }, 2, false), { kind: "json", text: "[1]" });
+    assert.equal(job().resultKey, "_jobs/job/a2/result.json");
+    assert.equal(objects.get("_jobs/job/a2/result.json"), "[1]");
   });
 });
 

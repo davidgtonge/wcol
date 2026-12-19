@@ -79,7 +79,8 @@ export async function finishPrepared(
   if (prepared.plan.kind === "json") {
     const text = ran.jsonText;
     if (text === undefined) throw new Error("json job execution returned no result");
-    const key = `_jobs/${job.jobId}/result.json`;
+    // Named by attempt: it is written before the fenced commit, which a newer attempt may win.
+    const key = `_jobs/${job.jobId}/a${attempt}/result.json`;
     if (!sync) await outputBucket(ctx.env).put(key, text);
     const committed = await updateAttempt(ctx, job.jobId, attempt, (record) => {
       record.state = "completed";

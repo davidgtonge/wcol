@@ -30,6 +30,7 @@ pub(crate) fn scan_stream(
         partitions: 1,
         route: Route::Key,
         table_bytes: TABLE_BYTES,
+        smallest: None,
     };
     let batches: Vec<_> = batches.into_iter().collect();
     let rows = batches.iter().map(OwnedWcolBatch::row_count).max();

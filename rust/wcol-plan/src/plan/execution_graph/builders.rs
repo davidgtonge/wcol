@@ -234,7 +234,8 @@ pub(crate) fn build_hash_graph(
     // applies HAVING; otherwise the finaliser's merge does, and no reducer may rank what HAVING
     // has yet to drop. Complementary families each count part of a group: no reducer holds a
     // whole count. A reducer of whole groups cuts them to the LIMIT's `skip + fetch`: the top
-    // by count, or any when nothing orders them. The finaliser applies the LIMIT to the rest.
+    // by count, the least by key when group keys alone order them, or any when nothing orders
+    // them. The finaliser applies the LIMIT to the rest.
     let having = aggregate.having;
     let whole = family_count == 1 && keys == HashKeys::Groups;
     let (cut, ties) = match rank_count_aggregate(keys, merge) {
@@ -242,6 +243,9 @@ pub(crate) fn build_hash_graph(
             (Cut::Rank(aggregate as usize), ties)
         }
         None if whole && unordered_limit(merge) => (Cut::Any, Vec::new()),
+        None if whole => {
+            key_order(merge).map_or((Cut::None, Vec::new()), |ties| (Cut::Least, ties))
+        }
         _ => (Cut::None, Vec::new()),
     };
     let target = crate::plan::physical_plan::reducer_target(&config.hash_aggregate);
@@ -416,6 +420,22 @@ pub(super) fn unordered_limit(merge: &Merge) -> bool {
         .any(|agg| agg.kind == AggKind::CountDistinct);
     let limit = merge.limit.is_some_and(|limit| limit.fetch.is_some());
     merge.sort.is_empty() && merge.aggregate.keep.is_none() && !distinct && limit
+}
+
+/// The group-by positions a LIMIT orders groups by when its ORDER BY names group keys alone,
+/// each ascending with NULLs last ([`tie_parts`]): a reducer of whole groups keeps the least by
+/// them. None with a COUNT(DISTINCT), whose pairs no cut takes, or a HAVING no reducer runs.
+pub(super) fn key_order(merge: &Merge) -> Option<Vec<u32>> {
+    let distinct = merge
+        .aggregate
+        .aggregates
+        .iter()
+        .any(|agg| agg.kind == AggKind::CountDistinct);
+    let limit = merge.limit.is_some_and(|limit| limit.fetch.is_some());
+    if merge.sort.is_empty() || merge.aggregate.keep.is_some() || distinct || !limit {
+        return None;
+    }
+    tie_parts(&merge.sort, &merge.aggregate.group_by)
 }
 
 /// The count aggregate a final top-k orders by, and the group-by positions that order the

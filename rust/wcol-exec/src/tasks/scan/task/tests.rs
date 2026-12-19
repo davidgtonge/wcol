@@ -64,6 +64,7 @@ fn count_by(group_by: Vec<u32>, partitions: u32) -> ScanOutput {
         partitions,
         route: Route::Key,
         table_bytes: 1 << 20,
+        smallest: None,
     }])
 }
 
@@ -494,6 +495,7 @@ fn computation(
         partitions,
         route: Route::Key,
         table_bytes,
+        smallest: None,
     }
 }
 

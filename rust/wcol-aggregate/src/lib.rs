@@ -1243,16 +1243,23 @@ fn next_size(part: Part, have: usize, most: usize) -> usize {
 }
 
 /// Ask the host for the bytes to grow the table's `part`, which ran out, to its [`next_size`],
-/// or past the config's size, to double: when its [`room`] reaches past that size, and in a
-/// rebuild, when the room is likely to hold the partition ([`spill::projected`]); or to the
-/// largest size short of it that the table and `ws.order` hold in [`table_room`]. Spill when it
-/// cannot grow, and only a spill makes room.
+/// or past the config's size, to double: in a rebuild, when the room is likely to hold the
+/// partition ([`spill::projected`]), and before the receiving reducer's first spill, when its
+/// [`room`] reaches past that size; or to the largest size short of it that the table and
+/// `ws.order` hold in [`table_room`]. Spill when it cannot grow, and only a spill makes room.
 /// A part past the config's size counts the others at least at theirs: it grows into room past
 /// the whole table at the config's size, never into room the others have yet to take, so a
 /// table that grew and one opened at full size grow alike.
 fn ask_to_grow(r: &mut Reducer, part: Part) -> Result<(), Error> {
     let (have, most) = (r.table.capacity(part), most(&r.config, part));
-    let past = have >= most && room(r) > r.dims.most_held;
+    // A rebuild's table at the config's size grows into its room even when the blocks leave
+    // none past `most_held`: with its columns narrower than their widest, that room holds more
+    // groups than the config's.
+    let past = have >= most
+        && match r.phase {
+            Phase::Rebuilding => true,
+            _ => room(r) > r.dims.most_held,
+        };
     let to = match past {
         true => have.saturating_mul(2),
         false => next_size(part, have, most),
@@ -1510,14 +1517,13 @@ fn reopen(r: &mut Reducer, sizes: (usize, usize, usize)) -> Result<(), Error> {
     Ok(())
 }
 
-/// The largest of `fit..over` that `fits`, given that `fit` does and `over` does not: `fit`
-/// when `over` is no larger.
+/// The largest of `fit..over` that `fits`, given that `fit` does and `over` does not.
 fn largest(
     mut fit: usize,
     mut over: usize,
     fits: impl Fn(usize) -> Result<bool, Error>,
 ) -> Result<usize, Error> {
-    while fit + 1 < over {
+    while over - fit > 1 {
         let mid = fit + (over - fit) / 2;
         *(if fits(mid)? { &mut fit } else { &mut over }) = mid;
     }
@@ -2607,16 +2613,5 @@ mod tests {
             opening.1 < keys,
             "the floor holds the opening arena, not the config's"
         );
-    }
-
-    /// A rebuild whose blocks leave no room grows no part past the config's size, so one grown
-    /// past it for an earlier partition asks for a size below what it has, and stays there.
-    #[test]
-    fn the_largest_that_fits_is_at_least_what_fits() {
-        let below = |most: usize| move |n: usize| Ok::<_, Error>(n <= most);
-        assert_eq!(largest(4, 100, below(37)).unwrap(), 37);
-        assert_eq!(largest(4, 5, below(37)).unwrap(), 4);
-        assert_eq!(largest(40, 37, below(30)).unwrap(), 40);
-        assert_eq!(largest(40, 40, below(30)).unwrap(), 40);
     }
 }

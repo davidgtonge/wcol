@@ -305,6 +305,13 @@ impl Schema {
         matches!(self.keys, Keys::Pairs { .. })
     }
 
+    /// Whether rows are pairs whose every aggregate is a COUNT(DISTINCT): a pair's key is all
+    /// it counts, so its rows update no state, and a group's row is its pairs whose value is
+    /// present, counted in each word ([`crate::fold`]).
+    pub(crate) fn counts_only(&self) -> bool {
+        self.pairs() && self.specs.iter().all(|spec| spec.kind == COUNT_DISTINCT)
+    }
+
     pub(crate) fn keys(&self) -> &Keys {
         &self.keys
     }

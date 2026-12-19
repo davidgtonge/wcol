@@ -23,15 +23,6 @@ pub(crate) fn contribute(schema: &Schema, present: bool, row: &mut [u64]) {
     }
 }
 
-/// Whether every aggregate of `schema` is a COUNT(DISTINCT): its row is a count a word, and a
-/// group's row its pairs whose value is present, counted in each word, with nothing to merge.
-pub(crate) fn counts_only(schema: &Schema) -> bool {
-    schema
-        .specs()
-        .iter()
-        .all(|spec| spec.kind == COUNT_DISTINCT)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

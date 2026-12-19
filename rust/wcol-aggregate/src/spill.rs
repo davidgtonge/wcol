@@ -1270,7 +1270,7 @@ fn fold_run(r: &mut Reducer, m: &mut Pass, next: usize) -> Result<usize, Error> 
         g.sketches.clear();
         m.sink.folded = Some(group);
     }
-    let (ws, aggs, counts_only) = (&mut r.ws, schema.aggs(), fold::counts_only(schema));
+    let (ws, aggs, counts_only) = (&mut r.ws, schema.aggs(), schema.counts_only());
     // Each pair is matched to the run's first, whose key lies in the table. An ungrouped
     // pair's group part is empty, as is `ws.folded.key`, whose pointer dangles: glibc's
     // AVX-512 memcmp loads from it even for no bytes, which faults, suppressed but slowly.

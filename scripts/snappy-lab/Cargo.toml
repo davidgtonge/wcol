@@ -1,0 +1,23 @@
+# Snappy decoder lab (experiment, not for merge): WCOL's page decoder against Google's C++
+# snappy and the `snap` crate, on pages extracted from a Parquet file. Its own workspace, so the
+# engine's never sees it.
+[package]
+name = "snappy-lab"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[dependencies]
+wcol-parquet = { path = "../../rust/wcol-parquet", default-features = false }
+snap = "1.1"
+
+[build-dependencies]
+cc = "1.2"
+
+# As the engine's release build: fat LTO, one codegen unit; line tables for cachegrind.
+[profile.release]
+lto = "fat"
+codegen-units = 1
+debug = "line-tables-only"

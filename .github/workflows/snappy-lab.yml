@@ -1,0 +1,104 @@
+name: Snappy lab
+
+# Experiment, not for merge: WCOL's Snappy page decoder against Google's C++ snappy (g++ and
+# clang++, generic and -march=native) and the `snap` crate, on pages of full hits
+# (scripts/snappy-lab), timed and counted with perf stat on x86-64 and arm64.
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+  workflow_dispatch:
+
+concurrency:
+  group: snappy-lab-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  SNAPPY_TAG: 1.3.1
+  HITS_URL: https://datasets.clickhouse.com/hits_compatible/hits.parquet
+  COLUMNS: URL,Referer,Title,SearchPhrase,UserID,EventTime,WatchID,ClientIP,RegionID
+  # Row groups, spread evenly over the file's 226.
+  GROUPS: 8
+  DECODERS: wcol-main,wcol,v11,v12,snap,cpp-gcc,cpp-clang
+  PERF_COLUMNS: URL Referer Title SearchPhrase EventTime
+
+jobs:
+  decoders:
+    name: decoders (${{ matrix.arch }})
+    if: github.event_name == 'workflow_dispatch' || github.head_ref == 'snappy-lab'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: x86-64
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - name: Machine
+        run: |
+          mkdir -p lab-out
+          { nproc; free -g; lscpu; uname -a; } | tee lab-out/machine.txt
+          lscpu | grep 'Model name'
+      - name: Compilers and perf
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang "linux-tools-$(uname -r)" linux-tools-common || sudo apt-get install -y -qq clang linux-tools-generic || true
+          sudo sysctl -w kernel.perf_event_paranoid=-1 || true
+          { g++ --version | head -1; clang++ --version | head -1; perf --version || echo "no perf"; } | tee lab-out/versions.txt
+      - name: Google snappy
+        run: git clone -q --depth 1 -b "$SNAPPY_TAG" https://github.com/google/snappy "$RUNNER_TEMP/snappy"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: scripts/snappy-lab
+      - name: Build
+        working-directory: scripts/snappy-lab
+        env:
+          SNAPPY_CXX: g++,clang++
+        run: |
+          SNAPPY_SRC="$RUNNER_TEMP/snappy" cargo build --release
+          cp target/release/snappy-lab "$RUNNER_TEMP/lab"
+          "$RUNNER_TEMP/lab" decoders
+          grep -A1 '^name = "snap"' Cargo.lock | tee -a "$GITHUB_WORKSPACE/lab-out/versions.txt"
+      - name: Pages from the cache
+        id: pages
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/pages
+          # Bump with COLUMNS or GROUPS.
+          key: snappy-pages-v1-g8-9cols
+      - name: Pages from full hits
+        if: steps.pages.outputs.cache-hit != 'true'
+        run: |
+          curl -fsSL --retry 5 --retry-all-errors -o "$RUNNER_TEMP/hits.parquet" "$HITS_URL"
+          "$RUNNER_TEMP/lab" extract "$RUNNER_TEMP/hits.parquet" "$RUNNER_TEMP/pages" "$COLUMNS" "$GROUPS"
+          rm "$RUNNER_TEMP/hits.parquet"
+      - name: Stats
+        run: |
+          "$RUNNER_TEMP/lab" stats "$RUNNER_TEMP/pages" "$COLUMNS" | tee lab-out/stats.jsonl
+      # Every decoder must give every page's bytes before any is timed.
+      - name: Time (GB/s per core, decoders interleaved)
+        run: |
+          taskset -c 1 "$RUNNER_TEMP/lab" run "$RUNNER_TEMP/pages" "$COLUMNS" "$DECODERS" 11 | tee lab-out/timing.jsonl
+      - name: perf stat
+        run: |
+          : > lab-out/perf.csv
+          for c in $PERF_COLUMNS; do
+            for d in none ${DECODERS//,/ }; do
+              taskset -c 1 perf stat -x, -e instructions:u,cycles:u,branches:u,branch-misses:u -o "$RUNNER_TEMP/p.csv" \
+                "$RUNNER_TEMP/lab" run "$RUNNER_TEMP/pages" "$c" "$d" 3 nocheck > "$RUNNER_TEMP/p.json" || true
+              grep -v '^#' "$RUNNER_TEMP/p.csv" | grep . | sed "s/^/$c,$d,/" >> lab-out/perf.csv
+              sed "s/^/$c,$d,/" "$RUNNER_TEMP/p.json" >> lab-out/perf-runs.txt
+            done
+          done
+          cat lab-out/perf.csv | head -40
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: snappy-${{ matrix.arch }}
+          path: lab-out/

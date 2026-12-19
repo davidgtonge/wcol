@@ -21,7 +21,8 @@ second native_bench, profiled the same way under the name "wcol_base"), ENGINES.
 """
 import collections, json, os, re, subprocess, sys, time
 
-HITS, OUT = os.environ["HITS"], os.environ["OUT"]
+# Absolute: perf stat writes its counts here from ClickHouse and DuckDB working directories too.
+HITS, OUT = os.environ["HITS"], os.path.abspath(os.environ["OUT"])
 NB, NB_BASE = os.environ.get("NB"), os.environ.get("NB_BASE")
 CH, DUCK_DIR, DUCKDB = os.environ.get("CH"), os.environ.get("DUCK_DIR"), os.environ.get("DUCKDB")
 QUERIES = os.environ["QUERIES"].split(",")

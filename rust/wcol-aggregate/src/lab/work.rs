@@ -397,8 +397,8 @@ pub struct Query {
 }
 
 /// The captured queries. Their keys and inputs are the columns DuckDB exports, in this order:
-/// key parts, then input columns (`scripts/export.sh`). Q9 is its pairs' computation; its
-/// region groups combine in a table of a few hundred.
+/// key parts, then input columns (`scripts/export.sh`), after the query's filter. Q9 is its
+/// pairs' computation; its region groups combine in a table of a few hundred.
 pub const QUERIES: &[Query] = &[
     Query {
         name: "Q4",
@@ -415,6 +415,12 @@ pub const QUERIES: &[Query] = &[
     Query {
         name: "Q9",
         parts: &[4, 8],
+        aggs: &[(COUNT_DISTINCT, None)],
+        columns: &[],
+    },
+    Query {
+        name: "Q13",
+        parts: &[0, 8],
         aggs: &[(COUNT_DISTINCT, None)],
         columns: &[],
     },
@@ -439,6 +445,18 @@ pub const QUERIES: &[Query] = &[
     Query {
         name: "Q33",
         parts: &[0],
+        aggs: &[(0, None)],
+        columns: &[],
+    },
+    Query {
+        name: "Q34",
+        parts: &[4, 0],
+        aggs: &[(0, None)],
+        columns: &[],
+    },
+    Query {
+        name: "Q39",
+        parts: &[4, 4, 4, 0, 0],
         aggs: &[(0, None)],
         columns: &[],
     },

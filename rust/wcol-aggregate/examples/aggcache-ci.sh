@@ -19,11 +19,17 @@ cols() {
     Q8) echo "RegionID, UserID";;
     Q16) echo "UserID, hex(SearchPhrase)";;
     Q32) echo "WatchID, ClientIP, IsRefresh, ResolutionWidth";;
+    Q13) echo "hex(SearchPhrase), UserID FROM read_parquet('$sample') WHERE SearchPhrase <> ''";;
     Q33) echo "hex(URL)";;
+    Q34) echo "1, hex(URL)";;
+    # Q39's keys without its filter: the 500k sample has no row of counter 62 in July 2013.
+    Q39) echo "TraficSourceID, SearchEngineID, AdvEngineID, hex(CASE WHEN (SearchEngineID = 0 AND AdvEngineID = 0) THEN Referer ELSE '' END), hex(URL)";;
   esac
 }
-for q in Q4 Q8 Q15 Q16 Q32 Q33; do
-  duckdb -c "COPY (SELECT $(cols $q) FROM read_parquet('$sample')) TO '$out/$q.csv' (FORMAT csv, HEADER false);"
+# A query's SELECT body: its columns, FROM the sample unless they carry the query's filter.
+body() { case "$(cols $1)" in *" FROM "*) cols $1;; *) echo "$(cols $1) FROM read_parquet('$sample')";; esac; }
+for q in Q4 Q8 Q13 Q15 Q16 Q32 Q33 Q34 Q39; do
+  duckdb -c "COPY (SELECT $(body $q)) TO '$out/$q.csv' (FORMAT csv, HEADER false);"
   "$bin" import --query $q --csv "$out/$q.csv" --out "$out/$q.cap"
   rm -f "$out/$q.csv"
 done
@@ -39,7 +45,7 @@ works=(
   "pair-mixed-0.5|synth --rows 4000000 --card 0.5 --dist mixed --order random --key pair"
   "text-zipf-0.1|synth --rows 2000000 --card 0.1 --dist zipf --order random --key text"
 )
-for q in Q4 Q8 Q15 Q16 Q32 Q33; do works+=("$q|cap --file $out/$q.cap"); done
+for q in Q4 Q8 Q13 Q15 Q16 Q32 Q33 Q34 Q39; do works+=("$q|cap --file $out/$q.cap"); done
 strategies=${STRATEGIES:-"adaptive local forward cache:1:fifo:twohit cache:4:fifo:twohit cache:8:clock:twohit cache:8:clock:all front:1:fifo:twohit"}
 
 perf_ok=0

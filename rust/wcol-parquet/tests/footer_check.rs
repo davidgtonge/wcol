@@ -104,8 +104,8 @@ fn footer_plans_keep_chunk_order_and_leaf_byte_bounds() {
         let place = |chunk: &footer_plan::Chunk| (chunk.row_group, chunk.leaf);
         assert!(plan.chunks.windows(2).all(|w| place(&w[0]) < place(&w[1])));
         let leaves = plan.leaves.len();
-        let (mut min, mut max): (Vec<Option<&[u8]>>, Vec<Option<&[u8]>>) =
-            (vec![None; leaves], vec![None; leaves]);
+        let mut min: Vec<Option<&[u8]>> = vec![None; leaves];
+        let mut max = min.clone();
         scan_footer(metadata, |info| {
             let leaf = info.index as usize;
             let (least, most) = (info.min_value.or(info.min), info.max_value.or(info.max));
@@ -119,7 +119,10 @@ fn footer_plans_keep_chunk_order_and_leaf_byte_bounds() {
         })
         .unwrap();
         let owned = |bounds: Vec<Option<&[u8]>>| -> LeafByteBounds {
-            bounds.into_iter().map(|bound| bound.map(<[u8]>::to_vec)).collect()
+            bounds
+                .into_iter()
+                .map(|bound| bound.map(<[u8]>::to_vec))
+                .collect()
         };
         assert_eq!(plan.min_bytes, owned(min), "{}", path.display());
         assert_eq!(plan.max_bytes, owned(max), "{}", path.display());

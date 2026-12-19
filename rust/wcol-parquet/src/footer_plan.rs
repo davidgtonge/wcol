@@ -168,7 +168,10 @@ pub fn leaf_byte_bounds(leaves: usize, plans: &[&Plan]) -> (LeafByteBounds, Leaf
         (0..leaves)
             .map(|leaf| {
                 let mut bound = None;
-                for value in plans.iter().filter_map(|plan| of(plan).get(leaf)?.as_deref()) {
+                for value in plans
+                    .iter()
+                    .filter_map(|plan| of(plan).get(leaf)?.as_deref())
+                {
                     narrow(&mut bound, value, past);
                 }
                 bound

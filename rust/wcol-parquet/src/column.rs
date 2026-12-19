@@ -1091,14 +1091,16 @@ impl ChunkReader {
             (now, next, _) if now == next => {}
             // A batch's byte arrays are all ids or all values, as its first page gives.
             (_, _, Values::Bytes { .. }) => return Ok(0),
-            // Numbers go on in values: the ids read so far become values.
+            // Numbers go on in values: the ids read so far become values. A column only
+            // filtered keeps none, and its filter kernel writes no ids to resolve.
             (Mode::Ids, _, values) => {
-                let read = (&ids[..filled], &present[..filled]);
-                resolve(read, entries(), values, 0);
-                *mode = Mode::Values;
-                if let Some(c) = cx.counters.as_mut() {
-                    c.value_bytes += number_bytes(values, filled);
+                if cx.plan.materialize {
+                    resolve((&ids[..filled], &present[..filled]), entries(), values, 0);
+                    if let Some(c) = cx.counters.as_mut() {
+                        c.value_bytes += number_bytes(values, filled);
+                    }
                 }
+                *mode = Mode::Values;
             }
             // A page of ids in a batch of values is resolved as it is read.
             (Mode::Values, ..) => {}

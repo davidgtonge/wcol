@@ -145,11 +145,7 @@ const KNOWN_WRONG: &[(&str, &[&str])] = &[
 ];
 
 /// Cases the test does not run, each failing with an error that is not a refusal.
-const NOT_RUN: &[(&str, &[&str])] = &[(
-    "a row query of a dictionary column whose every value is NULL fails in the finaliser: its \
-     dictionary frame is missing",
-    &["A21d"],
-)];
+const NOT_RUN: &[(&str, &[&str])] = &[];
 
 /// Longer than any case takes in a debug build, many times over.
 const TIMEOUT: Duration = Duration::from_secs(600);

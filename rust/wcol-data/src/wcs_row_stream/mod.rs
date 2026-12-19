@@ -217,11 +217,14 @@ impl RowBatchWcsEgress {
                     "dictionary scope does not match the batch column",
                 ));
             }
+            // The receiver decodes ids against the column's dictionary, so its first rows of
+            // the scope bring one, even with no entries.
+            let first = !self.sparse_ids.contains_key(&column);
             let local = self.sparse_ids.entry(column).or_default();
             let base = local.len();
             let mut added = Vec::new();
             for (row, id) in ids.iter_mut().enumerate() {
-                // A null row's id is never read; local 0 keeps it in range.
+                // A null row's id is never read: it goes as 0, in range or not.
                 if nulls.get(row).copied().unwrap_or(0) == 0 {
                     continue;
                 }
@@ -230,19 +233,12 @@ impl RowBatchWcsEgress {
                     (base + added.len() - 1) as u32
                 });
             }
-            // The receiver needs this column's dictionary installed even if every row is null.
-            if local.is_empty() {
-                if let Some(first) = ids.first().copied() {
-                    local.insert(first, 0);
-                    added.push(first);
-                }
-            }
             for (row, id) in ids.iter_mut().enumerate() {
                 if nulls.get(row).copied().unwrap_or(0) == 0 {
                     *id = 0;
                 }
             }
-            if !added.is_empty() {
+            if first || !added.is_empty() {
                 let chunk = dict.subset(&added).map_err(WcolError::from)?;
                 chunks.push((chunk, base));
             }
@@ -283,10 +279,13 @@ impl RowBatchWcsEgress {
                 "dictionary scope does not match the batch column",
             ));
         }
-        let sent = self.sent_dict_entries.get(&column).copied().unwrap_or(0);
-        if sent >= count {
-            return Ok(());
-        }
+        // A dictionary not yet sent goes even with no entries: the receiver decodes ids
+        // against it.
+        let sent = match self.sent_dict_entries.get(&column) {
+            Some(&sent) if sent >= count => return Ok(()),
+            Some(&sent) => sent,
+            None => 0,
+        };
         let dictionary = dictionary.keep();
         // Fail before queueing if the next entry cannot fit in one frame.
         dictionary_chunk(&dictionary, sent, self.payload)?;
@@ -318,36 +317,36 @@ impl RowBatchWcsEgress {
         self.next().map(drop)
     }
 
-    /// The next frame, laid out from the front of `staged`; `None` when nothing waits.
+    /// The next frame, laid out from the front of `staged`; `None` when nothing waits. Staged
+    /// work is at least one frame, and leaves `staged` with its last ([`Self::write`]).
     fn next(&mut self) -> WcolResult<Option<Next>> {
-        while self.next.is_none() {
+        if self.next.is_none() {
             let Some(stage) = self.staged.front() else {
                 return Ok(None);
             };
-            let next = match stage {
-                Staged::End { .. } => Some(Next { payload: 0, end: 0 }),
+            self.next = Some(match stage {
+                Staged::End { .. } => Next { payload: 0, end: 0 },
                 Staged::Dictionary {
                     dictionary,
                     next_entry,
                     ..
-                } => dictionary_chunk(dictionary, *next_entry, self.payload)?.map(|chunk| Next {
-                    payload: chunk.bytes,
-                    end: chunk.entries.end,
-                }),
+                } => {
+                    let chunk = dictionary_chunk(dictionary, *next_entry, self.payload)?;
+                    Next {
+                        payload: chunk.bytes,
+                        end: chunk.entries.end,
+                    }
+                }
                 Staged::Rows {
                     batch, next_row, ..
-                } => Some(lay_out_rows(
+                } => lay_out_rows(
                     batch,
                     *next_row,
                     self.payload,
                     &mut self.views,
                     &mut self.sizes,
-                )?),
-            };
-            match next {
-                Some(next) => self.next = Some(next),
-                None => drop(self.staged.pop_front()),
-            }
+                )?,
+            });
         }
         Ok(self.next)
     }

@@ -22,19 +22,18 @@ pub struct Chunk {
     pub bytes: usize,
 }
 
-/// The chunk of `dict` from entry `from` that holds as many entries as fit `max_payload`;
-/// `None` when `from` is its end. An entry no chunk holds is a fatal error.
+/// The chunk of `dict` from entry `from` that holds as many entries as fit `max_payload`. A
+/// dictionary is at least one chunk, as a batch is at least one frame: the receiver decodes
+/// ids against it, so an empty one goes as a chunk of no entries. An entry no chunk holds is a
+/// fatal error.
 pub fn dictionary_chunk(
     dict: &DictionaryValues,
     from: usize,
     max_payload: usize,
-) -> WcolResult<Option<Chunk>> {
+) -> WcolResult<Chunk> {
     let total = dict.entry_count();
     if from > total {
         return Err(WcolError::from("dictionary from_entry out of range"));
-    }
-    if from == total {
-        return Ok(None);
     }
     // An entry no frame holds is WCOL's limit on valid data.
     let too_large = || {
@@ -65,16 +64,16 @@ pub fn dictionary_chunk(
                 }
                 (end, bytes) = (end + 1, bytes + entry);
             }
-            if end == from {
+            if end == from && from < total {
                 return Err(too_large());
             }
             (end, bytes)
         }
     };
-    Ok(Some(Chunk {
+    Ok(Chunk {
         entries: from..end,
         bytes,
-    }))
+    })
 }
 
 /// Write `entries` of `dict` as one chunk filling `out`, numbered from `entries.start + base`:
@@ -312,7 +311,8 @@ mod dictionary_frame_tests {
     ) -> WcolResult<Vec<Vec<u8>>> {
         let mut frames = Vec::new();
         let mut at = from;
-        while let Some(chunk) = dictionary_chunk(dict, at, max_payload)? {
+        while frames.is_empty() || at < dict.entry_count() {
+            let chunk = dictionary_chunk(dict, at, max_payload)?;
             let mut frame = vec![0; chunk.bytes];
             write_dictionary_chunk(dict, chunk.entries.clone(), 0, &mut frame)?;
             frames.push(frame);

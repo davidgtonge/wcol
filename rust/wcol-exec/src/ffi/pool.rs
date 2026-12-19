@@ -99,6 +99,16 @@ pub unsafe extern "C" fn wcs_sp_close(p: *mut StreamPoolHandle) {
     }
 }
 
+/// What a call that records its failures answers for a null pool, or null bytes: `failed`,
+/// with the host's bug recorded as any other failure is, so the host never reads an earlier
+/// call's error as this one's.
+fn misused<T>(call: &str, failed: T) -> T {
+    set_last_error(WcolError::from(format!(
+        "{call}: a null stream pool or null bytes"
+    )));
+    failed
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn wcs_sp_step(p: *mut StreamPoolHandle, budget: u32) -> u32 {
     if p.is_null() {
@@ -124,7 +134,7 @@ pub unsafe extern "C" fn wcs_sp_command(
     len: u32,
 ) -> u32 {
     if p.is_null() || (bytes.is_null() && len != 0) {
-        return 0;
+        return misused("wcs_sp_command", 0);
     }
     let bytes = if len == 0 {
         &[]
@@ -178,7 +188,7 @@ pub unsafe extern "C" fn wcs_sp_in_free(p: *mut StreamPoolHandle, port: u32) -> 
 #[no_mangle]
 pub unsafe extern "C" fn wcs_sp_in_commit(p: *mut StreamPoolHandle, port: u32, length: u32) -> i32 {
     if p.is_null() {
-        return -1;
+        return misused("wcs_sp_in_commit", -1);
     }
     match (*p).0.input_commit(port, length) {
         Ok(()) => {
@@ -195,7 +205,7 @@ pub unsafe extern "C" fn wcs_sp_in_commit(p: *mut StreamPoolHandle, port: u32, l
 #[no_mangle]
 pub unsafe extern "C" fn wcs_sp_in_end(p: *mut StreamPoolHandle, port: u32) -> i32 {
     if p.is_null() {
-        return -1;
+        return misused("wcs_sp_in_end", -1);
     }
     match (*p).0.input_end(port) {
         Ok(()) => {
@@ -212,7 +222,7 @@ pub unsafe extern "C" fn wcs_sp_in_end(p: *mut StreamPoolHandle, port: u32) -> i
 #[no_mangle]
 pub unsafe extern "C" fn wcs_sp_in_absent(p: *mut StreamPoolHandle, port: u32) -> i32 {
     if p.is_null() {
-        return -1;
+        return misused("wcs_sp_in_absent", -1);
     }
     match (*p).0.input_absent(port) {
         Ok(()) => {
@@ -245,7 +255,7 @@ pub unsafe extern "C" fn wcs_sp_out_ptr(p: *mut StreamPoolHandle, port: u32) -> 
 #[no_mangle]
 pub unsafe extern "C" fn wcs_sp_out_release(p: *mut StreamPoolHandle, port: u32) -> i32 {
     if p.is_null() {
-        return -1;
+        return misused("wcs_sp_out_release", -1);
     }
     match (*p).0.output_release(port) {
         Ok(()) => {
@@ -325,7 +335,7 @@ pub unsafe extern "C" fn wcs_sp_complete_read_at(
         Vec::from_raw_parts(buf, len as usize, len as usize)
     };
     if p.is_null() {
-        return 0;
+        return misused("wcs_sp_complete_read_at", 0);
     }
     match (*p).0.complete_read_at(ticket, bytes) {
         Ok(()) => {
@@ -351,7 +361,7 @@ pub unsafe extern "C" fn wcs_sp_read_room(
     len: u32,
 ) -> *mut u8 {
     if p.is_null() {
-        return ptr::null_mut();
+        return misused("wcs_sp_read_room", ptr::null_mut());
     }
     match (*p).0.read_room(ticket, len as usize) {
         Ok(room) => {
@@ -373,7 +383,7 @@ pub unsafe extern "C" fn wcs_sp_read_landed(
     len: u32,
 ) -> i32 {
     if p.is_null() {
-        return 0;
+        return misused("wcs_sp_read_landed", 0);
     }
     match (*p).0.read_landed(ticket, len as usize) {
         Ok(()) => {
@@ -470,7 +480,7 @@ pub unsafe extern "C" fn wcs_sp_spill_run_upload_ptr(p: *mut StreamPoolHandle) -
 #[no_mangle]
 pub unsafe extern "C" fn wcs_sp_spill_read_slot(p: *mut StreamPoolHandle, len: u32) -> *mut u8 {
     if p.is_null() {
-        return ptr::null_mut();
+        return misused("wcs_sp_spill_read_slot", ptr::null_mut());
     }
     match (*p).0.spill_run_read_slot(len as usize) {
         Ok(slot) => {
@@ -487,7 +497,7 @@ pub unsafe extern "C" fn wcs_sp_spill_read_slot(p: *mut StreamPoolHandle, len: u
 #[no_mangle]
 pub unsafe extern "C" fn wcs_sp_spill_complete(p: *mut StreamPoolHandle, ok: u32) -> i32 {
     if p.is_null() {
-        return -1;
+        return misused("wcs_sp_spill_complete", -1);
     }
     match (*p).0.complete_spill(ok != 0) {
         Ok(()) => {
@@ -543,3 +553,19 @@ pub static STREAM_POOL_FFI: [FfiSymbol; STREAM_POOL_FFI_LEN] = [
     FfiSymbol::of(wcs_sp_spill_read_slot as *const ()),
     FfiSymbol::of(wcs_sp_spill_complete as *const ()),
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ffi::memory::wcs_last_error_class;
+    use wcol_data::error::ErrorClass;
+
+    #[test]
+    fn a_call_on_a_null_pool_records_a_bug_not_an_earlier_calls_error() {
+        set_last_error(WcolError::new(ErrorClass::Retryable, "an earlier call's"));
+        // SAFETY: a null pool is what the call checks for.
+        let answered = unsafe { wcs_sp_command(ptr::null_mut(), 0, ptr::null(), 0) };
+        assert_eq!(answered, 0);
+        assert_eq!(wcs_last_error_class(), ErrorClass::Bug.code());
+    }
+}

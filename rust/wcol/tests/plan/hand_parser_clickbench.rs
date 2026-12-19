@@ -57,15 +57,23 @@ fn a_column_the_table_lacks_is_the_requests_and_only_what_wcol_cannot_run_is_uns
     use wcol_data::error::ErrorClass;
     let schema = root().join("data/hits_subset_500k.parquet");
     let (_file, footer) = wcol_parquet::open_plan(&schema).unwrap();
-    let unknown = plan_sql("SELECT NoSuchColumn FROM hits", &footer).unwrap_err();
-    assert_eq!(unknown.class(), ErrorClass::BadInput);
-    assert_eq!(unknown.as_str(), "unknown column");
-    let unsupported = plan_sql("SELEKT 1", &footer).unwrap_err();
-    assert_eq!(unsupported.class(), ErrorClass::Refused);
-    assert!(
-        unsupported
-            .as_str()
-            .starts_with("sql is not supported by the planner: "),
-        "{unsupported}"
-    );
+    for sql in [
+        "SELECT NoSuchColumn FROM hits",
+        "SELECT URL FROM hits ORDER BY NoSuchColumn LIMIT 10",
+        "SELECT COUNT(*) FROM hits WHERE NoSuchColumn <> 0",
+    ] {
+        let unknown = plan_sql(sql, &footer).unwrap_err();
+        assert_eq!(unknown.class(), ErrorClass::BadInput, "{sql}");
+        assert_eq!(unknown.as_str(), "unknown column", "{sql}");
+    }
+    for sql in ["SELEKT 1", "SELECT UserID + 1 FROM hits"] {
+        let unsupported = plan_sql(sql, &footer).unwrap_err();
+        assert_eq!(unsupported.class(), ErrorClass::Refused, "{sql}");
+        assert!(
+            unsupported
+                .as_str()
+                .starts_with("sql is not supported by the planner: "),
+            "{unsupported}"
+        );
+    }
 }

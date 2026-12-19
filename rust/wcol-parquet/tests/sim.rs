@@ -1287,12 +1287,14 @@ fn page_sizes(file: &file::File, c: usize) -> (usize, usize) {
 /// A page whose every row fails its column's predicates is taken unread, its rows dropped after
 /// those passed over: with two filtered columns, the second's dictionary accepting no entry in
 /// some row groups, each row group keeps the rows passing both, every kept row holds what was
-/// written, and every column ends each row group with no row left (as the scanner checks).
+/// written, and every column ends each row group with no row left (as the scanner checks). A
+/// column that reaches the last rows of the last row group by dropping and passing over rows,
+/// while still queued for a page, ends the scan cleanly (seed 269 did not).
 #[test]
 fn pages_failing_every_row_drop_their_rows_after_those_passed_over() {
     let _watchdog = watchdog();
     let mut reached = 0;
-    for seed in 1..=200u64 {
+    for seed in 1..=400u64 {
         let mut rng = Rng(seed);
         let rows = 1 + rng.below(2000) as usize;
         // The first filter drops a run of rows in three, so the second passes over them.

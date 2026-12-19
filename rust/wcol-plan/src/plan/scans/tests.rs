@@ -76,6 +76,7 @@ fn grouped_plan(nodes: &[NodeId]) -> ScanPlan {
             aggregates: vec![agg(AggKind::CountStar, None)],
             computed: Vec::new(),
             having: None,
+            keep: None,
         }),
         sort: vec![SortKey {
             target: SortTarget::Aggregate(0),
@@ -268,6 +269,7 @@ fn hashed(keys: HashKeys, group_by: Vec<u32>, aggregates: Vec<AggExpr>) -> Shape
                 aggregates,
                 computed: Vec::new(),
                 having: None,
+                keep: None,
             },
             sort: Vec::new(),
             limit: None,

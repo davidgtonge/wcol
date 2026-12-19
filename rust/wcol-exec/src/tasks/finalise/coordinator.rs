@@ -41,6 +41,9 @@ pub fn export_sink_columns(columns: &[ExportColumn]) -> Vec<wcol_parquet::Parque
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CoordinatorStep {
     Project(Vec<u32>),
+    /// The groups whose truth in this column is true, as HAVING keeps them: a merge's final
+    /// values drop the rest as they land ([`GroupOrder`](super::values::GroupOrder)).
+    Keep(u32),
     Sort(Vec<SortKey>),
     Limit {
         skip: u64,
@@ -119,6 +122,10 @@ pub fn encode_coordinator_steps(steps: &[CoordinatorStep]) -> Vec<u8> {
                     push_u64(&mut out, *id as u64);
                 }
             }
+            CoordinatorStep::Keep(column) => {
+                out.push(7);
+                push_u32(&mut out, *column);
+            }
             #[cfg(feature = "coordinator")]
             CoordinatorStep::Json { columns, row_cap } => {
                 out.push(6);
@@ -180,6 +187,7 @@ fn decode_coordinator_step(bytes: &mut &[u8]) -> Result<CoordinatorStep, Logical
             row_id: read_u32(bytes)?,
             ids: read_list(bytes, |bytes| Ok(read_u64(bytes)? as i64))?,
         },
+        7 => CoordinatorStep::Keep(read_u32(bytes)?),
         #[cfg(feature = "coordinator")]
         6 => CoordinatorStep::Json {
             columns: read_result_columns(bytes)?,

@@ -2,7 +2,7 @@
 //! the shape that runs after its scans.
 
 use super::*;
-use wcol_exec::program::types::{check_aggregates, GroupValue};
+use wcol_exec::program::types::{check_aggregates, check_values};
 
 /// What runs after a plan's scans, decided once by [`lower_to_physical`]. Each graph is built by
 /// matching on it, so no plan has a shape that no graph runs.
@@ -68,9 +68,11 @@ pub struct Merge {
 
 impl Merge {
     /// Whether the groups may go out as a Parquet shard per hash partition: an export without
-    /// ORDER BY or LIMIT, which no one writer needs to see whole.
+    /// ORDER BY or LIMIT, which no one writer needs to see whole, or a HAVING only a merge's
+    /// final values keep by.
     pub fn shards(&self) -> bool {
-        matches!(self.sink, Sink::Parquet { .. }) && self.sort.is_empty() && self.limit.is_none()
+        let unordered = self.sort.is_empty() && self.limit.is_none();
+        matches!(self.sink, Sink::Parquet { .. }) && unordered && self.aggregate.keep.is_none()
     }
 }
 
@@ -104,11 +106,8 @@ pub(super) fn check(plan: &WcolLogicalPlan) -> Result<(), PlanError> {
     }
     let scanned = |column: &u32| available.contains(column);
     // The filter runs before the scan computes its columns.
-    if !plan
-        .filter
-        .iter()
-        .all(|predicate| plan.columns.binary_search(&predicate.column()).is_ok())
-    {
+    let mut tested = plan.filter.iter().flat_map(Predicate::columns);
+    if !tested.all(|column| plan.columns.binary_search(&column).is_ok()) {
         return Err(PlanError::Unsupported(
             "a filter on a column the scan does not read",
         ));
@@ -120,12 +119,9 @@ pub(super) fn check(plan: &WcolLogicalPlan) -> Result<(), PlanError> {
                 return Err(PlanError::Unsupported("empty aggregate"));
             }
             check_aggregates(&agg.aggregates).map_err(PlanError::Aggregates)?;
-            let reads = |index: u32| (index as usize) < agg.aggregates.len();
-            if !agg.computed.iter().all(|c| match *c {
-                GroupValue::AddMultiple(m) => reads(m.base) && reads(m.times),
-                GroupValue::KeyPlus { key, .. } => (key as usize) < agg.group_by.len(),
-                GroupValue::Constant(_) => true,
-            }) {
+            let (keys, aggregates) = (agg.group_by.len(), agg.aggregates.len());
+            let kept = agg.keep.is_none_or(|at| (at as usize) < agg.computed.len());
+            if !check_values(&agg.computed, keys, aggregates) || !kept {
                 return Err(PlanError::Unsupported(
                     "a computed value reads no aggregate or key",
                 ));
@@ -160,7 +156,8 @@ pub(super) fn check(plan: &WcolLogicalPlan) -> Result<(), PlanError> {
 
 /// Each aggregate's value, when the footer answers an ungrouped, unfiltered aggregate alone:
 /// `COUNT(*)` from row counts, `MIN`/`MAX` of an integer column from every chunk's statistics.
-/// A column with any chunk lacking trustworthy bounds (see [`int_range`]) is read instead.
+/// A column with any chunk lacking trustworthy bounds (see [`int_range`]) is read instead. Its
+/// one row needs no sort, and a limit keeps it or not ([`WcolPhysicalPlan::Footer`]).
 pub(super) fn metadata_answer(
     plan: &WcolLogicalPlan,
     metadata: &ParquetMetadataCatalog,
@@ -168,9 +165,8 @@ pub(super) fn metadata_answer(
     let Some(agg) = plan.aggregate() else {
         return Ok(None);
     };
-    let after = !plan.sort.is_empty() || plan.limit.is_some();
     let kept = !plan.filter.is_empty() || agg.having.is_some();
-    if after || !agg.group_by.is_empty() || agg.aggregates.is_empty() || kept {
+    if !agg.group_by.is_empty() || agg.aggregates.is_empty() || kept {
         return Ok(None);
     }
     // Only the aggregated columns may be read; anything else needs the rows.

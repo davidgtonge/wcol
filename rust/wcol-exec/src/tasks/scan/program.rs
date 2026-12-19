@@ -129,6 +129,12 @@ fn predicate_bytes(predicate: &Predicate) -> usize {
         Predicate::In { values, .. } => literals_bytes(values),
         Predicate::Like { pattern, .. } => pattern.len(),
         Predicate::IsNull { .. } => 0,
+        Predicate::Or(branches) => {
+            let branch = |branch: &Vec<Predicate>| {
+                vec_bytes(branch) + branch.iter().map(predicate_bytes).sum::<usize>()
+            };
+            vec_bytes(branches) + branches.iter().map(branch).sum::<usize>()
+        }
     }
 }
 

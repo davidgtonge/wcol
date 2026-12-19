@@ -21,6 +21,9 @@ libc = "0.2"
 # The scan-split example reads its combiner stats.
 wcol-aggregate = { path = "../wcol-aggregate" }
 compact-parquet-thrift = "0.4.0"
+# Tests read answers back exactly: WCOL writes a double in all its digits, and serde_json's
+# default parser overflows on f64::MAX's 309.
+serde_json = { version = "1", features = ["float_roundtrip"] }
 # Reads exported Parquet files back in tests, as jobs read them.
 
 [features]

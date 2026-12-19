@@ -375,23 +375,20 @@ fn elements(
             let from: &[u8; 64] = done[pos - offset..][..64].try_into().unwrap();
             let bytes: &[u8; 64] = rest[1..65].try_into().unwrap();
             room[..64].copy_from_slice(std::hint::select_unpredictable(literal, bytes, from));
-        } else if literal {
-            // A literal whose length follows its tag, or one near the page's start.
+        } else if literal || offset == 0 {
+            // Exactly: a literal whose length follows its tag, or near the page's start; a
+            // four-byte copy, whose offset the fast loop does not take; or a copy of offset 0.
             let n = extra(tag);
-            let Element::Literal(len) = element(tag, word & mask(n), pos, out)? else {
-                unreachable!("a literal's tag")
-            };
-            let Some(bytes) = rest.get(1 + n..1 + n + len) else {
-                break;
-            };
-            out[pos..pos + len].copy_from_slice(bytes);
-            (pos, rest) = (pos + len, &rest[1 + n + len..]);
-            continue;
-        } else if offset == 0 {
-            // A four-byte copy, whose offset the fast loop does not take, or a copy of offset 0.
-            let n = extra(tag);
-            let Element::Copied(len) = element(tag, word & mask(n), pos, out)? else {
-                unreachable!("a copy's tag")
+            let len = match element(tag, word & mask(n), pos, out)? {
+                Element::Literal(len) => {
+                    let Some(bytes) = rest.get(1 + n..1 + n + len) else {
+                        break;
+                    };
+                    out[pos..pos + len].copy_from_slice(bytes);
+                    rest = &rest[len..];
+                    len
+                }
+                Element::Copied(len) => len,
             };
             (pos, rest) = (pos + len, &rest[1 + n..]);
             continue;
@@ -521,10 +518,10 @@ fn element(tag: u8, value: u32, written: usize, out: &mut [u8]) -> Result<Elemen
 /// Bytes of input after an element's tag, and of the page from where it starts, that let
 /// [`elements`] move it in whole pieces, past its end: a literal the tag holds, or a copy, in
 /// one piece of 32 bytes or 64, and a copy from nearer than its piece in pieces of 16 or 8, or
-/// its pattern doubled, which write fewer than 16 bytes past it. Pieces of a fixed size are copies the compiler inlines, where
-/// a copy of the element's own length is a call to `memmove`. The bytes past an element's end
-/// are bytes of the page no element has written yet: the elements after it write them, and
-/// nothing reads a page before it is whole.
+/// its pattern doubled, which write fewer than 16 bytes past it. Pieces of a fixed size are
+/// copies the compiler inlines, where a copy of the element's own length is a call to
+/// `memmove`. The bytes past an element's end are bytes of the page no element has written
+/// yet: the elements after it write them, and nothing reads a page before it is whole.
 const SLOP: usize = 80;
 
 /// Pieces of an overlapping copy: of 16 or 8 bytes from at least that far back.

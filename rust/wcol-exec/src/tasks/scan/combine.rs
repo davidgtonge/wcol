@@ -38,6 +38,7 @@ use wcol_aggregate::{key_hash, Fold};
 use crate::program::aggregates::{distinct_column, hashes_text_distinct};
 use crate::program::types::check_aggregates;
 use wcol_data::catalog::CatalogColumn;
+use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_data::{holds_null, Entries, FloatValues, IntValues, WcolBatch, WcolColumn};
 
 use super::program::Combine;
@@ -322,7 +323,7 @@ impl CombineOutput {
         batch: &WcolBatch<'_>,
         words: Option<&[u32]>,
         passed: u64,
-    ) -> Result<(), String> {
+    ) -> WcolResult<()> {
         if self.resume.is_some() {
             return Err("a batch is taken while the last one waits to resume".into());
         }
@@ -333,13 +334,13 @@ impl CombineOutput {
 
     /// Take the rest of the lent batch, `batch` again, once the flush has gone: from the row
     /// it stopped at, its selection kept.
-    pub(super) fn resume(&mut self, batch: &WcolBatch<'_>) -> Result<(), String> {
+    pub(super) fn resume(&mut self, batch: &WcolBatch<'_>) -> WcolResult<()> {
         let row = self.resume.take().ok_or("no batch waits to resume")?;
         self.go(batch, row, true)
     }
 
     /// Key and take `batch`'s rows from `row`, a segment at a time.
-    fn go(&mut self, batch: &WcolBatch<'_>, mut row: usize, resuming: bool) -> Result<(), String> {
+    fn go(&mut self, batch: &WcolBatch<'_>, mut row: usize, resuming: bool) -> WcolResult<()> {
         let Self {
             combiner,
             inputs,
@@ -413,7 +414,7 @@ impl CombineOutput {
         port: u32,
         out: &mut [u8],
         batch: Option<&WcolBatch<'_>>,
-    ) -> Result<usize, String> {
+    ) -> WcolResult<usize> {
         let local = port.checked_sub(self.port_base).ok_or_else(|| {
             format!(
                 "port {port} is below this computation's base {}",
@@ -459,8 +460,9 @@ impl CombineOutput {
             Ok(Some((partition, _))) => Err(format!(
                 "the combiner's next frame is for port {}, not {port}",
                 self.port_base + partition
-            )),
-            Ok(None) => Err(format!("no frame waits for port {port}")),
+            )
+            .into()),
+            Ok(None) => Err(format!("no frame waits for port {port}").into()),
             Err(e) => Err(combine_error(e, &self.inputs)),
         }
     }
@@ -477,7 +479,7 @@ fn forward(
     keyed: &mut Keyed,
     rows: Range<usize>,
     timings: &mut Timings,
-) -> Result<Option<usize>, String> {
+) -> WcolResult<Option<usize>> {
     let values = agg_inputs(&mut keyed.values, &inputs.aggs, columns, 0..rows.end)
         .map_err(|e| e.describe(inputs))?;
     keyed.start_each(rows.clone());
@@ -529,16 +531,30 @@ fn place(places: &mut Places, inputs: &Inputs, batch: &WcolBatch<'_>) -> Result<
     Ok(())
 }
 
-fn combine_error(error: CombineError, inputs: &Inputs) -> String {
+/// The combiner's failure, classed as the reducer's same failure is
+/// ([`crate::tasks::reduce::failure`]).
+fn combine_error(error: CombineError, inputs: &Inputs) -> WcolError {
     match error {
-        CombineError::KeyTooLong => format!(
-            "a group key of columns {:?} is longer than a frame holds",
-            inputs.keys
+        CombineError::KeyTooLong => WcolError::new(
+            ErrorClass::BadInput,
+            format!(
+                "a group key of columns {:?} is longer than a frame holds",
+                inputs.keys
+            ),
         ),
-        CombineError::Agg(AggError::TooLong) => format!(
-            "a text MIN or MAX's value is longer than {MAX_TEXT} bytes: it is refused, never cut"
+        CombineError::Agg(AggError::TooLong) => WcolError::new(
+            ErrorClass::BadInput,
+            format!(
+                "a text MIN or MAX's value is longer than {MAX_TEXT} bytes: it is refused, never cut"
+            ),
         ),
-        other => format!("the combiner failed: {other:?}"),
+        CombineError::Agg(error @ (AggError::Overflow | AggError::Unproven)) => WcolError::new(
+            ErrorClass::BadInput,
+            format!("the combiner failed: {error:?}"),
+        ),
+        CombineError::Agg(AggError::Mismatch | AggError::Full)
+        | CombineError::Flushing
+        | CombineError::Internal(_) => format!("the combiner failed: {error:?}").into(),
     }
 }
 
@@ -946,10 +962,10 @@ impl From<CombineError> for Failed {
 }
 
 impl Failed {
-    fn describe(self, inputs: &Inputs) -> String {
+    fn describe(self, inputs: &Inputs) -> WcolError {
         match self {
             Failed::Combiner(error) => combine_error(error, inputs),
-            Failed::Input(why) => why,
+            Failed::Input(why) => why.into(),
         }
     }
 }

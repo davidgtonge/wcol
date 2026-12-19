@@ -895,7 +895,7 @@ impl Combines {
         out: &mut [u8],
         batch: Option<&WcolBatch<'_>>,
     ) -> WcolResult<usize> {
-        Ok(self.item(port)?.write(port, out, batch)?)
+        self.item(port)?.write(port, out, batch)
     }
 
     fn end(&mut self) {

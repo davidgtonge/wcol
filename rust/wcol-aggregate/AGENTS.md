@@ -16,7 +16,7 @@ These apply to `rust/wcol-aggregate` on top of the repository's `AGENTS.md`.
 - **Separate orchestration from computation.** State machines (`lib.rs`, `spill.rs`) coordinate; kernels (`agg`, `table`, `frame`, `stream`) compute. Use ordinary function calls for internal operations.
 - **Keep concurrency local.** Prefer parallel kernels on disjoint memory over shared mutable state.
 - **Avoid speculative abstractions.** Introduce traits, generics and wrappers only when they solve a concrete problem.
-- **Prefer safe Rust.** The library is `#![forbid(unsafe_code)]`. Introduce `unsafe` only for a demonstrated, measured benefit, with its invariants documented.
+- **Prefer safe Rust.** The library is `#![deny(unsafe_code)]`, with one exception: the prefetch hint `table::fetch`. Introduce `unsafe` only for a demonstrated, measured benefit, with its invariants documented.
 - **Measure performance.** Benchmark throughput, allocations and peak memory before optimizing, and compare before and after under the same conditions.
 - **Test invariants.** Verify correctness across batch sizes, execution order, buffer reuse, capacity limits and suspension boundaries.
 

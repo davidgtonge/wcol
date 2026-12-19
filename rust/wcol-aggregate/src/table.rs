@@ -36,9 +36,10 @@
 //! a key in as many groups as it came, which only a spill reads, and a rebuild combines.
 //!
 //! A reducer's worker serves many tables, a frame of a few hundred rows at a time, so the frame
-//! often finds its table's index out of cache. [`group`] therefore takes [`PROBE_AHEAD`] keys'
-//! hashes before it looks any up, and reads each one's first index slots first: their cache misses
-//! overlap instead of following one another.
+//! often finds its table's index out of cache. [`group`] therefore takes keys [`PROBE_AHEAD`] at
+//! a time, and while it looks up one run, fetches the first index slots of the next: their cache
+//! misses overlap with each other and, natively, where a fetch is a prefetch, with the lookups.
+//! An index a first-level cache holds is not fetched ahead ([`warms`]).
 
 use crate::agg::AggError;
 use crate::arena::Arena;
@@ -372,15 +373,21 @@ impl Slots<'_> {
         }
     }
 
-    /// Read the slots where each hash's probe starts, tags and ids: [`Slots::find`] then finds
-    /// them in cache, and the reads' misses overlap. Only the reads matter, so their value is
-    /// kept from the optimizer, which would otherwise drop them.
-    fn touch(&self, hashes: &[u64]) {
+    /// Fetch the slots where each hash's probe starts, tags and ids ([`fetch`]): [`Slots::find`]
+    /// then finds them in cache, and the fetches' misses overlap. Where a fetch waits for its
+    /// line, its value is kept from the optimizer, which would otherwise drop it. Where it does
+    /// not, it also fetches the group's last id: a group's ids may end in the next cache line,
+    /// where a new key's slot mostly is once the index fills.
+    fn warm(&self, hashes: &[u64]) {
         let mask = self.tags.len() / 8 - 1;
         let mut read = 0;
         for &hash in hashes {
             let at = (hash as usize & mask) * 8;
-            read ^= le_u64(self.tags, at) ^ u64::from(self.ids[at]);
+            let ids = &self.ids[at..at + 8];
+            read ^= fetch(&self.tags[at]) ^ fetch(&ids[0]);
+            if PREFETCHES {
+                fetch(&ids[7]);
+            }
         }
         std::hint::black_box(read);
     }
@@ -391,6 +398,53 @@ impl Slots<'_> {
         self.ids[slot] = id as u32;
     }
 }
+
+/// Whether a fetch ([`fetch`]) is a prefetch, which does not wait for its line.
+const PREFETCHES: bool = cfg!(any(target_arch = "x86_64", target_arch = "aarch64"));
+
+/// Start bringing `x`'s cache line into the cache. Native, a prefetch: a hint, which returns at
+/// once and reads nothing the program sees; it gives 0. wasm32 has none, so a read stands in:
+/// it waits for the line, but reads issued together still overlap; it gives the value read.
+#[allow(unsafe_code)]
+#[inline(always)]
+fn fetch<T: Copy + Into<u64>>(x: &T) -> u64 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        use core::arch::x86_64::{_mm_prefetch, _MM_HINT_T0};
+        // SAFETY: a prefetch never faults and changes no state the program can read; `x` is
+        // a live reference besides.
+        unsafe { _mm_prefetch::<_MM_HINT_T0>((x as *const T).cast()) };
+        0
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: as on x86-64; the instruction reads no register but its address and writes
+        // none, nor memory, the stack or the flags.
+        unsafe {
+            core::arch::asm!(
+                "prfm pldl1keep, [{0}]",
+                in(reg) x as *const T,
+                options(nostack, readonly, preserves_flags),
+            )
+        };
+        0
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        (*x).into()
+    }
+}
+
+/// Whether [`group`] fetches a batch's index slots ahead ([`Slots::warm`]): only from an index of
+/// [`WARM_FROM`] bytes, whose slots a core's first-level cache cannot hold. A smaller one's are
+/// mostly there, and fetching them is only instructions.
+fn warms(slots: usize) -> bool {
+    slots * SLOT_BYTES >= WARM_FROM
+}
+
+/// The index bytes from which [`group`] fetches ahead: 32 KiB, the smallest first-level data
+/// cache of the cores WCOL runs on.
+const WARM_FROM: usize = 32 << 10;
 
 /// The most groups an index of `slots` holds: three quarters of them, so that a probe soon
 /// meets an empty slot.
@@ -818,7 +872,7 @@ pub(crate) fn grow_elapsed(start: Option<std::time::Instant>) -> u64 {
     }
 }
 
-/// Keys [`group`] takes the hashes of before it looks any up.
+/// Keys [`group`] looks up in a run, and fetches the index slots of a run ahead.
 const PROBE_AHEAD: usize = 16;
 
 /// The group of each of the first `ids.len()` of `keys`, as the table stores keys, into
@@ -881,10 +935,18 @@ fn resolve<S: KeyStore>(
         .extend_from_slice(&keys.hashes[..ids.len().min(g.room)]);
     let (hashes, mut slots) = (&mut g.hashes[g.held..], g.index.slots());
     let (mut new, mut end) = (0, used);
+    // Each run of keys fetches the next run's slots, which then arrive while it is found.
+    let (warm, n) = (warms(slots.tags.len()), ids.len());
+    let ahead = |from: usize| &keys.hashes[from.min(n)..(from + PROBE_AHEAD).min(n)];
+    if warm {
+        slots.warm(ahead(0));
+    }
     let (grouped, part) = 'rows: {
-        for (c, chunk) in keys.hashes[..ids.len()].chunks(PROBE_AHEAD).enumerate() {
-            slots.touch(chunk);
+        for (c, chunk) in keys.hashes[..n].chunks(PROBE_AHEAD).enumerate() {
             let at = c * PROBE_AHEAD;
+            if warm {
+                slots.warm(ahead(at + PROBE_AHEAD));
+            }
             let rows = keys.offsets[at..].windows(2).zip(chunk);
             for (j, (ends, &hash)) in rows.enumerate() {
                 let key = &keys.bytes[ends[0] as usize..ends[1] as usize];
@@ -1370,6 +1432,20 @@ mod tests {
 
     fn key_bytes_used(t: &GroupTable) -> usize {
         t.keys.used()
+    }
+
+    #[test]
+    fn a_table_that_fetches_slots_ahead_matches_a_reference() {
+        let (distinct, n) = (12_000, 40_000);
+        assert!(warms(slot_count(distinct).unwrap()));
+        assert!(!warms(slot_count(300).unwrap()));
+        let rows = input(5, n, distinct as u64);
+        let mut t = open(distinct, distinct * 14, 0, &AGGS, &CANONICAL).unwrap();
+        for start in (0..n).step_by(777) {
+            let batch = rows.batch(start..(start + 777).min(n));
+            assert_eq!(upsert(&mut t, batch), Ok(Consumed::All));
+        }
+        assert_eq!(groups(&t), reference(rows.all()));
     }
 
     #[test]

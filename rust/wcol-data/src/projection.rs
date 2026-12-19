@@ -21,10 +21,14 @@ pub const PROJ_NULL_BITMAP: u8 = 1;
 pub const PROJ_NULL_ALL_VALID: u8 = 2;
 
 fn dict_id_value_width(ids: &[u32]) -> u8 {
-    let max = ids.iter().copied().max().unwrap_or(0);
-    if max <= u8::MAX as u32 {
+    dict_id_width(ids.iter().copied().max().unwrap_or(0))
+}
+
+/// The width that holds dictionary id `id`, and every smaller one.
+fn dict_id_width(id: u32) -> u8 {
+    if id <= u8::MAX as u32 {
         1
-    } else if max <= u16::MAX as u32 {
+    } else if id <= u16::MAX as u32 {
         2
     } else {
         4
@@ -44,20 +48,26 @@ fn int_value_width(values: IntValues<'_>) -> u8 {
 fn i64_value_width(values: impl Iterator<Item = i64>) -> u8 {
     let mut width = 1u8;
     for v in values {
-        if v >= i8::MIN as i64 && v <= i8::MAX as i64 {
-            continue;
+        width = width.max(int_width(v));
+        if width == 8 {
+            break;
         }
-        width = width.max(2);
-        if v >= i16::MIN as i64 && v <= i16::MAX as i64 {
-            continue;
-        }
-        width = width.max(4);
-        if v >= i32::MIN as i64 && v <= i32::MAX as i64 {
-            continue;
-        }
-        return 8;
     }
     width
+}
+
+/// The narrowest width, 1, 2, 4 or 8 bytes, that holds `v` sign-extended. Each width holds an
+/// interval around zero, so the width a set of values needs is its widest value's.
+fn int_width(v: i64) -> u8 {
+    if v >= i8::MIN as i64 && v <= i8::MAX as i64 {
+        1
+    } else if v >= i16::MIN as i64 && v <= i16::MAX as i64 {
+        2
+    } else if v >= i32::MIN as i64 && v <= i32::MAX as i64 {
+        4
+    } else {
+        8
+    }
 }
 
 fn nulls_all_present(nulls: &[u8]) -> bool {
@@ -225,36 +235,150 @@ pub fn projection_body_byte_len(batch: WcolBatch<'_>, rows: Range<usize>) -> Wco
     })
 }
 
-/// The most rows from `row_start` whose body fits `body_budget` bytes, and that body's length.
-/// A search: a range's widths are its widest row's, so its length is not a sum of its rows'.
+/// What one column adds to a body as rows join it ([`max_rows_for_body_budget`]): its values'
+/// width so far, the widest's, and whether a row so far is null. Whoever sizes frame after
+/// frame keeps a room of these, one a column.
+#[derive(Clone, Copy, Debug)]
+pub struct ColumnSize {
+    width: u8,
+    null: bool,
+}
+
+/// What a body's length is made of past its fixed bytes, as rows join it: the bytes each row
+/// takes at its columns' widths so far, the columns that need a null bitmap, and the string
+/// bytes.
+#[derive(Default)]
+struct Grown {
+    row_width: usize,
+    bitmaps: usize,
+    strings: usize,
+}
+
+impl ColumnSize {
+    /// `column`'s size before any row: the least width its values take.
+    fn of(column: &WcolColumn<'_>) -> Self {
+        let width = match column {
+            WcolColumn::I64 { .. } | WcolColumn::DictId { .. } => 1,
+            WcolColumn::F64 { .. } => 8,
+            // A string's offset.
+            WcolColumn::Utf8 { .. } => 4,
+        };
+        Self { width, null: false }
+    }
+
+    /// Row `row` of `column` joins the body, `grown` by what it adds. Strings are checked as
+    /// [`Section::of`] checks a range's.
+    #[inline]
+    fn take(&mut self, column: &WcolColumn<'_>, row: usize, grown: &mut Grown) -> WcolResult<()> {
+        let width = match *column {
+            WcolColumn::I64 {
+                values: IntValues::I64(v),
+                ..
+            } => int_width(v[row]),
+            WcolColumn::I64 {
+                values: IntValues::I32(v),
+                ..
+            } => int_width(i64::from(v[row])),
+            WcolColumn::I64 {
+                values: IntValues::Bools(_),
+                ..
+            }
+            | WcolColumn::F64 { .. } => self.width,
+            WcolColumn::DictId { ids, .. } => dict_id_width(ids[row]),
+            WcolColumn::Utf8 { offsets, bytes, .. } => {
+                let (start, end) = (offsets[row], offsets[row + 1]);
+                if end < start {
+                    return Err(WcolError::from("utf8 offsets are not monotonic"));
+                }
+                if end as usize > bytes.len() {
+                    return Err(WcolError::from("utf8 offsets out of range"));
+                }
+                grown.strings += (end - start) as usize;
+                self.width
+            }
+        };
+        if width > self.width {
+            grown.row_width += usize::from(width - self.width);
+            self.width = width;
+        }
+        if !self.null && column.nulls()[row] == 0 {
+            self.null = true;
+            grown.bitmaps += 1;
+        }
+        Ok(())
+    }
+}
+
+/// The rows `column` holds for a body, or why it cannot be projected ([`rows_of`]'s rules).
+fn rows_held(column: &WcolColumn<'_>) -> WcolResult<usize> {
+    let values = match *column {
+        WcolColumn::I64 { values, .. } => values.len(),
+        WcolColumn::F64 { values, .. } => values.len(),
+        WcolColumn::DictId { ids, .. } => ids.len(),
+        WcolColumn::Utf8 {
+            lengths: Some(_), ..
+        } => {
+            return Err(WcolError::from(
+                "a lent utf8 column is copied before it is projected",
+            ))
+        }
+        WcolColumn::Utf8 { offsets, .. } => offsets.len().saturating_sub(1),
+    };
+    Ok(values.min(column.nulls().len()))
+}
+
+/// The most rows from `row_start` whose body fits `body_budget` bytes, and that body's length
+/// ([`projection_body_byte_len`]), in one pass over those rows and the one past them. A
+/// body's length is not a sum of its rows' (a column's width is its widest row's, and its
+/// nulls a bitmap once a row is null), but it grows with each row: a row updates each
+/// column's [`ColumnSize`] in `sizes`, the caller's room, and the body so far is its fixed
+/// bytes, its rows at their columns' widths, a bitmap for each column with a null, and its
+/// strings.
 pub fn max_rows_for_body_budget(
     view: WcolBatch<'_>,
     row_start: usize,
     body_budget: usize,
+    sizes: &mut Vec<ColumnSize>,
 ) -> WcolResult<(usize, usize)> {
-    let available = view.row_count.saturating_sub(row_start);
-    if available == 0 {
+    if row_start >= view.row_count {
         return Ok((0, 0));
     }
-    if body_budget <= header_len(view.columns.len()) {
+    let mut fixed = header_len(view.columns.len());
+    if body_budget <= fixed {
         return Err(WcolError::from("projection body budget too small"));
     }
-    let len = |rows: usize| projection_body_byte_len(view, row_start..row_start + rows);
-    let mut lo = 1usize;
-    let mut hi = available;
-    while lo < hi {
-        let mid = (lo + hi).div_ceil(2);
-        if len(mid)? <= body_budget {
-            lo = mid;
-        } else {
-            hi = mid - 1;
+    sizes.clear();
+    let mut grown = Grown::default();
+    let mut held = view.row_count;
+    for column in view.columns {
+        held = held.min(rows_held(column)?);
+        let size = ColumnSize::of(column);
+        grown.row_width += usize::from(size.width);
+        if let WcolColumn::Utf8 { .. } = column {
+            // The strings' length and their first offset.
+            fixed += 8;
         }
+        sizes.push(size);
     }
-    let body = len(lo)?;
-    if body > body_budget {
+    let mut fits = (0, 0);
+    for row in row_start..view.row_count {
+        if row >= held {
+            return Err(WcolError::from("projection columns differ in length"));
+        }
+        for (column, size) in view.columns.iter().zip(sizes.iter_mut()) {
+            size.take(column, row, &mut grown)?;
+        }
+        let rows = row + 1 - row_start;
+        let len = fixed + rows * grown.row_width + grown.bitmaps * rows.div_ceil(8) + grown.strings;
+        if len > body_budget {
+            break;
+        }
+        fits = (rows, len);
+    }
+    if fits.0 == 0 {
         return Err(WcolError::from("single projection row exceeds body budget"));
     }
-    Ok((lo, body))
+    Ok(fits)
 }
 
 fn write_null_bitmap(out: &mut [u8], nulls: &[u8]) {
@@ -669,7 +793,8 @@ mod tests {
                 vec![len, len + 1]
             };
             for budget in budgets {
-                let (most, body) = max_rows_for_body_budget(batch, rows.start, budget).unwrap();
+                let (most, body) =
+                    max_rows_for_body_budget(batch, rows.start, budget, &mut Vec::new()).unwrap();
                 let fits = |n| projection_body_byte_len(batch, rows.start..rows.start + n);
                 assert!(body <= budget && fits(most).unwrap() == body, "{rows:?}");
                 if rows.start + most < 5 {
@@ -682,6 +807,171 @@ mod tests {
         }
         assert!(write_projection(batch, 1..3, &mut [0; 8]).is_err());
         assert!(projection_body_byte_len(batch, 4..6).is_err());
+    }
+
+    /// The binary search the one-pass sizing replaced: the most rows whose body, sized whole
+    /// for each probe, fits.
+    fn searched(
+        view: WcolBatch<'_>,
+        row_start: usize,
+        budget: usize,
+    ) -> WcolResult<(usize, usize)> {
+        let available = view.row_count.saturating_sub(row_start);
+        if available == 0 {
+            return Ok((0, 0));
+        }
+        if budget <= header_len(view.columns.len()) {
+            return Err(WcolError::from("projection body budget too small"));
+        }
+        let len = |rows: usize| projection_body_byte_len(view, row_start..row_start + rows);
+        let (mut lo, mut hi) = (1, available);
+        while lo < hi {
+            let mid = (lo + hi).div_ceil(2);
+            if len(mid)? <= budget {
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        let body = len(lo)?;
+        if body > budget {
+            return Err(WcolError::from("single projection row exceeds body budget"));
+        }
+        Ok((lo, body))
+    }
+
+    /// xorshift64*: random rows without a dependency.
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 >> 12;
+            self.0 ^= self.0 << 25;
+            self.0 ^= self.0 >> 27;
+            self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        }
+
+        fn below(&mut self, n: u64) -> u64 {
+            self.next() % n
+        }
+
+        /// Mostly narrow values, some wider, a few of any width: a range's width changes at
+        /// random rows.
+        fn int(&mut self) -> i64 {
+            let bits = [7, 7, 7, 7, 7, 7, 15, 15, 31, 63][self.below(10) as usize];
+            // Below 2^bits, so it and its negation fit `bits + 1` bits.
+            let magnitude = (self.next() >> (64 - bits)) as i64;
+            if self.below(2) == 0 {
+                magnitude
+            } else {
+                -magnitude - 1
+            }
+        }
+    }
+
+    /// The values of one random column of `rows` rows: what its view borrows.
+    enum Values {
+        I64(Vec<i64>),
+        I32(Vec<i32>),
+        Bools(Vec<u8>),
+        F64(Vec<f64>),
+        F32(Vec<f32>),
+        Ids(Vec<u32>),
+        Strings(Vec<u32>, Vec<u8>),
+    }
+
+    fn random_column(rng: &mut Rng, rows: usize) -> (Values, Vec<u8>) {
+        let nulls_one_in = [0, 0, 2, 40][rng.below(4) as usize];
+        let nulls = (0..rows)
+            .map(|_| u8::from(nulls_one_in == 0 || rng.below(nulls_one_in) != 0))
+            .collect();
+        let values = match rng.below(7) {
+            0 => Values::I64((0..rows).map(|_| rng.int()).collect()),
+            1 => Values::I32((0..rows).map(|_| rng.int() as i32).collect()),
+            2 => Values::Bools((0..rows).map(|_| rng.below(2) as u8).collect()),
+            3 => Values::F64((0..rows).map(|_| rng.int() as f64).collect()),
+            4 => Values::F32((0..rows).map(|_| rng.int() as f32).collect()),
+            5 => Values::Ids((0..rows).map(|_| rng.int().unsigned_abs() as u32).collect()),
+            _ => {
+                // Strings after a few bytes no row holds, so offsets start past zero.
+                let mut offsets = vec![rng.below(5) as u32];
+                for _ in 0..rows {
+                    let last = offsets[offsets.len() - 1];
+                    offsets.push(last + rng.below(24) as u32);
+                }
+                let bytes = vec![b'x'; offsets[rows] as usize];
+                Values::Strings(offsets, bytes)
+            }
+        };
+        (values, nulls)
+    }
+
+    fn view_of<'a>(column: u32, values: &'a Values, nulls: &'a [u8]) -> WcolColumn<'a> {
+        let ints = |values| WcolColumn::I64 {
+            column,
+            values,
+            nulls,
+        };
+        let floats = |values| WcolColumn::F64 {
+            column,
+            values,
+            nulls,
+        };
+        match values {
+            Values::I64(v) => ints(IntValues::I64(v)),
+            Values::I32(v) => ints(IntValues::I32(v)),
+            Values::Bools(v) => ints(IntValues::Bools(v)),
+            Values::F64(v) => floats(FloatValues::F64(v)),
+            Values::F32(v) => floats(FloatValues::F32(v)),
+            Values::Ids(ids) => dict_ids(column, ids, nulls),
+            Values::Strings(offsets, bytes) => WcolColumn::Utf8 {
+                column,
+                offsets,
+                lengths: None,
+                bytes,
+                nulls,
+            },
+        }
+    }
+
+    /// On random batches of every column kind, from random rows, for random budgets and for
+    /// budgets on and just under a range's length, sizing in one pass finds the rows and body
+    /// the search found, or the same error.
+    #[test]
+    fn one_pass_sizing_finds_what_the_search_found() {
+        let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+        let mut sizes = Vec::new();
+        for _ in 0..400 {
+            let rows = 1 + rng.below(300) as usize;
+            let data: Vec<_> = (0..1 + rng.below(6))
+                .map(|_| random_column(&mut rng, rows))
+                .collect();
+            let columns: Vec<_> = data
+                .iter()
+                .enumerate()
+                .map(|(at, (values, nulls))| view_of(at as u32, values, nulls))
+                .collect();
+            let view = WcolBatch {
+                row_count: rows,
+                dict_scope: 0,
+                columns: &columns,
+            };
+            for _ in 0..8 {
+                let start = rng.below(rows as u64 + 1) as usize;
+                let whole = projection_body_byte_len(view, start..rows).unwrap();
+                let some = start + rng.below((rows - start) as u64 + 1) as usize;
+                let some = projection_body_byte_len(view, start..some).unwrap();
+                for budget in [1 + rng.below(whole as u64 + 64) as usize, some, some - 1] {
+                    let found = max_rows_for_body_budget(view, start, budget, &mut sizes);
+                    let want = searched(view, start, budget);
+                    assert_eq!(
+                        found.map_err(String::from),
+                        want.map_err(String::from),
+                        "rows {start}..{rows}, budget {budget}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

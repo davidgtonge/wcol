@@ -9,7 +9,9 @@ use crate::error::{WcolError, WcolResult};
 
 use super::wcs_projection::owned_batch_from_projection_body_with_dicts;
 use crate::dictionary_frame::{apply_dictionary_payload, dictionary_chunk, write_dictionary_chunk};
-use crate::projection::{max_rows_for_body_budget, projection_body_byte_len, write_projection};
+use crate::projection::{
+    max_rows_for_body_budget, projection_body_byte_len, write_projection, ColumnSize,
+};
 use crate::wcs;
 use crate::wcs::{
     DATA_BATCH_PREFIX, FRAME_DATA_BATCH, FRAME_DICTIONARY, FRAME_END, MAX_WCS_PAYLOAD,
@@ -75,6 +77,8 @@ pub struct RowBatchWcsEgress {
     /// Room for a batch's column views, each frame's layout and write building them there.
     /// A view borrows a batch the egress owns, so only the room is kept, empty.
     views: Vec<WcolColumn<'static>>,
+    /// Room for each column's size as a frame's rows are laid out, a few bytes a column.
+    sizes: Vec<ColumnSize>,
 }
 
 impl RowBatchWcsEgress {
@@ -99,6 +103,7 @@ impl RowBatchWcsEgress {
             plain_rows: HashMap::new(),
             sparse_ids: HashMap::new(),
             views: Vec::new(),
+            sizes: Vec::new(),
         }
     }
 }
@@ -333,6 +338,7 @@ impl RowBatchWcsEgress {
                     *next_row,
                     self.payload,
                     &mut self.views,
+                    &mut self.sizes,
                 )?),
             };
             match next {
@@ -417,12 +423,13 @@ fn lay_out_rows(
     start: usize,
     max_payload: usize,
     views: &mut Vec<WcolColumn<'static>>,
+    sizes: &mut Vec<ColumnSize>,
 ) -> WcolResult<Next> {
     let mut columns = mem::take(views);
     let view = batch.view_with(&mut columns);
     let (rows, body) = match view.row_count {
         0 => (0, projection_body_byte_len(view, 0..0)?),
-        _ => row_span(view, start, max_payload)?,
+        _ => row_span(view, start, max_payload, sizes)?,
     };
     *views = emptied_views(columns);
     let payload = DATA_BATCH_PREFIX + body;
@@ -455,9 +462,14 @@ fn write_rows(
 }
 
 /// The most rows from `start` whose frame fits `max_payload`, and their projection body's length.
-fn row_span(view: WcolBatch<'_>, start: usize, max_payload: usize) -> WcolResult<(usize, usize)> {
+fn row_span(
+    view: WcolBatch<'_>,
+    start: usize,
+    max_payload: usize,
+    sizes: &mut Vec<ColumnSize>,
+) -> WcolResult<(usize, usize)> {
     let budget = max_payload.saturating_sub(DATA_BATCH_PREFIX);
-    match max_rows_for_body_budget(view, start, budget) {
+    match max_rows_for_body_budget(view, start, budget, sizes) {
         Ok((rows, body)) if rows > 0 => Ok((rows, body)),
         Ok(_) => Err(WcolError::from("projection row range produced no rows")),
         // Decided from the row itself, not the error text: one row that cannot fit any

@@ -1,0 +1,10 @@
+# name|rows|longest byte value|FNV-1a of every row; see oracle/mod.rs.
+i32|30000|0|823ee0b24a2f919f
+i64|30000|0|a94716e6202d5af2
+f32|30000|0|a4c6ddf7fa9d5f55
+f64|30000|0|a6dc7228163b9d39
+b|30000|0|e88e019839fa9cc5
+low|30000|3|1593bc4d540f46a1
+high|30000|6|e8e197ba4092dfa0
+u_low|30000|16|fd181f4949d3d47d
+u_high|30000|16|c895d8d28ec9189d

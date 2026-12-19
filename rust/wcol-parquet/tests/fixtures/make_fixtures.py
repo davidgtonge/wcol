@@ -12,6 +12,7 @@ columns are FIXED_LEN_BYTE_ARRAY(16): u_low dictionary-encoded, u_high PLAIN.
                        DOUBLE: DuckDB writes it as BYTE_STREAM_SPLIT, which the scanner
                        does not decode.
     nulls_gzip.parquet data pages V1, gzip.
+    nulls_zstd.parquet data pages V1, ZSTD.
 Then refresh the oracle's answers with tests/oracle/duckdb_answers.py.
 """
 import pathlib
@@ -42,6 +43,8 @@ COPY (SELECT * EXCLUDE (f64) FROM t) TO '{HERE / "nulls_v2.parquet"}'
   (FORMAT parquet, COMPRESSION uncompressed, ROW_GROUP_SIZE 4000, PARQUET_VERSION V2);
 COPY t TO '{HERE / "nulls_gzip.parquet"}'
   (FORMAT parquet, COMPRESSION gzip, ROW_GROUP_SIZE 4000);
+COPY t TO '{HERE / "nulls_zstd.parquet"}'
+  (FORMAT parquet, COMPRESSION zstd, ROW_GROUP_SIZE 4000);
 """
 
 run = subprocess.run(["duckdb", "-c", "SET memory_limit='512MB'; SET threads=1;" + TABLE + COPIES],

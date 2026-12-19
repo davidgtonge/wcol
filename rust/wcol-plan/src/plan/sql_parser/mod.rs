@@ -6,6 +6,7 @@ pub use plan::{break_ties_at_limit, plan_query, Column, OutputItem, OutputSource
 
 mod ast;
 mod lexer;
+mod lower;
 mod parser;
 #[cfg(test)]
 mod tests;

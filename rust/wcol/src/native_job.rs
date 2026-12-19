@@ -107,14 +107,15 @@ pub fn plan(request: &PlanRequest<'_>) -> WcolResult<JobPlan> {
 }
 
 /// Run `job`, which `request` planned, over `sources` on `executor`, each graph within `budget`
-/// (none: no limit), and refused before it opens if its tasks' floors exceed it.
+/// (none: no limit), and refused before it opens if its tasks' floors exceed it. A failure
+/// keeps its class ([`crate::run_native::NativeError::class`]).
 pub fn run_job(
     sources: &[Source],
     request: &PlanRequest<'_>,
     job: &JobPlan,
     executor: Executor,
     budget: Option<u64>,
-) -> Result<JobRun, String> {
+) -> WcolResult<JobRun> {
     run_job_on(request, job, |exec| {
         run_graph(sources, exec, executor, budget)
     })
@@ -124,8 +125,8 @@ pub fn run_job(
 pub fn run_job_on<G: RanGraph>(
     request: &PlanRequest<'_>,
     job: &JobPlan,
-    mut run_graph: impl FnMut(&ExecutionPlan) -> Result<G, String>,
-) -> Result<JobRun<G>, String> {
+    mut run_graph: impl FnMut(&ExecutionPlan) -> WcolResult<G>,
+) -> WcolResult<JobRun<G>> {
     match job {
         JobPlan::Json {
             exec: ExecutionPlan::Footer(rows),
@@ -133,7 +134,7 @@ pub fn run_job_on<G: RanGraph>(
             row_cap,
             ..
         } => Ok(JobRun {
-            json: rows_json(columns, rows, *row_cap).map_err(|why| why.to_string())?,
+            json: rows_json(columns, rows, *row_cap)?,
             graphs: Vec::new(),
         }),
         JobPlan::Json {
@@ -143,8 +144,7 @@ pub fn run_job_on<G: RanGraph>(
             ..
         } => {
             let graph = run_graph(exec)?;
-            let json = result_json(exec, columns, sink(&graph)?, *row_cap)
-                .map_err(|why| why.to_string())?;
+            let json = result_json(exec, columns, sink(&graph)?, *row_cap)?;
             Ok(JobRun {
                 json,
                 graphs: vec![graph],
@@ -152,11 +152,9 @@ pub fn run_job_on<G: RanGraph>(
         }
         JobPlan::LateJson { exec, row_cap, .. } => {
             let pick = run_graph(exec)?;
-            let (exec, columns) =
-                plan_job_late_read(request, sink(&pick)?).map_err(|e| e.to_string())?;
+            let (exec, columns) = plan_job_late_read(request, sink(&pick)?)?;
             let read = run_graph(&exec)?;
-            let json = result_json(&exec, &columns, sink(&read)?, *row_cap)
-                .map_err(|why| why.to_string())?;
+            let json = result_json(&exec, &columns, sink(&read)?, *row_cap)?;
             Ok(JobRun {
                 json,
                 graphs: vec![pick, read],
@@ -173,13 +171,12 @@ fn run_graph(
     exec: &ExecutionPlan,
     executor: Executor,
     budget: Option<u64>,
-) -> Result<GraphRun, String> {
+) -> WcolResult<GraphRun> {
     let ExecutionPlan::Graph { tasks, .. } = exec else {
         return Err("a footer answer has no graph".into());
     };
     let budget = budget.unwrap_or(u64::MAX);
-    let run = run_native(exec, sources, executor, budget, |_| Vec::new())
-        .map_err(|err| err.to_string())?;
+    let run = run_native(exec, sources, executor, budget, |_| Vec::new())?;
     Ok(GraphRun {
         kinds: tasks.iter().map(|task| task_kind(&task.program)).collect(),
         run,
@@ -187,10 +184,10 @@ fn run_graph(
 }
 
 /// A JSON graph's one sink: its root.
-fn sink(graph: &impl RanGraph) -> Result<&[u8], String> {
+fn sink(graph: &impl RanGraph) -> WcolResult<&[u8]> {
     match graph.sinks() {
         [root] => Ok(&root.out),
-        sinks => Err(format!("{} sinks where the root is one", sinks.len())),
+        sinks => Err(format!("{} sinks where the root is one", sinks.len()).into()),
     }
 }
 

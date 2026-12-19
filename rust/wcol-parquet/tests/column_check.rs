@@ -210,7 +210,7 @@ fn read_chunk(
     dictionaries: &mut Dictionaries,
     feed: Feed,
 ) -> Result<Vec<u64>, Problem> {
-    let mut decompressor = Decompressor::default();
+    let mut decompressor = Decompressor::new([column.codec]).unwrap();
     let (mut header, mut strings) = (vec![0; feed.header], vec![0; feed.strings]);
     let mut cx = Context {
         arena,

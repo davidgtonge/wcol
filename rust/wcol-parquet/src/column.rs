@@ -1017,6 +1017,18 @@ impl ChunkReader {
         }
     }
 
+    /// End the row group: a page read to its end, still pinned for the batch that lent its
+    /// rows, ends as `fill` would end it, so a chunk with pages past the row group's rows is an
+    /// error. A column that passed over the last rows may hold its page unread; that stays.
+    pub fn end_row_group(&mut self, arena: &mut Arena) -> Result<(), ColumnError> {
+        match self.phase {
+            Phase::Reading(page) if page.reader.rows_left() == 0 => {
+                self.end_page(arena).map_err(|problem| self.error(problem))
+            }
+            _ => Ok(()),
+        }
+    }
+
     /// Add `n` rows to `out` unread: first those of pages taken unread, then rows for its pages
     /// to skip.
     fn pass(&mut self, out: &mut Output, n: usize) {

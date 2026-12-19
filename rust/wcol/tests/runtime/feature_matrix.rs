@@ -37,7 +37,10 @@ use wcol_parquet::codec::Codec;
 /// Cases WCOL refuses today and should one day run, by what each needs.
 const KNOWN_GAPS: &[(&str, &[&str])] = &[
     ("a table named in another case", &["X02"]),
-    ("OR, and NOT BETWEEN, which is one", &["F20", "F26", "G20"]),
+    (
+        "HAVING with OR: a count in one of several ranges, which one count bound is not",
+        &["G20"],
+    ),
     (
         "regular expressions, SIMILAR TO and GLOB in WHERE",
         &["F42", "F43", "F44", "F45", "F46", "F47", "F48", "F49"],

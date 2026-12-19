@@ -41,23 +41,23 @@ flate2 = { version = "1.1", default-features = false, features = ["rust_backend"
 # ZSTD frames of every shape to test against.
 zstd-safe = { version = "8.4", default-features = false, features = ["std"] }
 
-# The tests that read the gzip test files, or make gzip pages. `gzip_feature` checks the build
-# without it.
+# The tests that read the gzip and ZSTD test files, or make their pages. `codec_feature` checks
+# the builds without them.
 [[test]]
 name = "codec_check"
-required-features = ["gzip"]
+required-features = ["gzip", "zstd"]
 [[test]]
 name = "column_check"
-required-features = ["gzip"]
+required-features = ["gzip", "zstd"]
 [[test]]
 name = "footer_check"
-required-features = ["gzip"]
+required-features = ["gzip", "zstd"]
 [[test]]
 name = "no_alloc"
-required-features = ["gzip"]
+required-features = ["gzip", "zstd"]
 [[test]]
 name = "page_check"
-required-features = ["gzip"]
+required-features = ["gzip", "zstd"]
 [[test]]
 name = "sim"
-required-features = ["gzip"]
+required-features = ["gzip", "zstd"]

@@ -63,13 +63,12 @@ impl Codec {
         }
     }
 
-    /// Whether this build decodes it: gzip only with the `gzip` feature. ZSTD's decoder is not
-    /// yet one a scan holds.
+    /// Whether this build decodes it: gzip only with the `gzip` feature, ZSTD with `zstd`.
     pub fn decodes(self) -> bool {
         match self {
             Self::Uncompressed | Self::Snappy => true,
             Self::Gzip => cfg!(feature = "gzip"),
-            Self::Zstd => false,
+            Self::Zstd => cfg!(feature = "zstd"),
         }
     }
 }
@@ -856,6 +855,6 @@ mod tests {
             assert_eq!(Codec::from_code(codec.code()), Some(codec));
         }
         assert_eq!(Codec::Gzip.decodes(), cfg!(feature = "gzip"));
-        assert!(!Codec::Zstd.decodes());
+        assert_eq!(Codec::Zstd.decodes(), cfg!(feature = "zstd"));
     }
 }

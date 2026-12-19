@@ -20,7 +20,7 @@ fn files() -> Vec<PathBuf> {
     .map(|entry| entry.unwrap().path())
     .filter(|path| path.extension().is_some_and(|e| e == "parquet"))
     .collect();
-    assert_eq!(files.len(), 7);
+    assert_eq!(files.len(), 8);
     files.push(here.join("../../data/hits_subset_500k.parquet"));
     files
 }

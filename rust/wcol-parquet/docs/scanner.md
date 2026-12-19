@@ -290,9 +290,10 @@ What joining the engine asked of the crate, built
 - **`footer_budgets(footer, columns)`** sizes the page arena and the dictionary budget from the
   footer alone, as a planner must, and says whether any column claims the string buffer. The
   examples' footer sizing is now this function.
-- **gzip is the `gzip` feature,** on by default so the crate's own tests cover it. Without it,
-  a gzip chunk is `Unsupported::NotBuilt(Gzip)`, an error when a scan opens; the tests that read
-  gzip files need the feature, and `tests/gzip_feature.rs` checks both builds.
+- **gzip is the `gzip` feature, and ZSTD the `zstd` feature,** on by default so the crate's own
+  tests cover them. Without one, its chunks are `Unsupported::NotBuilt(codec)`, an error when a
+  scan opens; the tests that read gzip or ZSTD files need both, and `tests/codec_feature.rs`
+  checks every build.
 - **Numbers as dictionary ids** (the plan's decision 2). An output's mode, values or ids, is
   the output's, not only byte arrays': a batch starts in the mode of its first page. Byte
   arrays stop short at a page of the other kind, as before. Numbers never do: a batch of ids

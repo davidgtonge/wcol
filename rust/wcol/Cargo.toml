@@ -126,3 +126,7 @@ path = "tests/runtime/parquet_testing.rs"
 name = "limit_stream"
 path = "tests/runtime/limit_stream.rs"
 required-features = ["native"]
+
+[[test]]
+name = "feature_matrix"
+path = "tests/runtime/feature_matrix.rs"

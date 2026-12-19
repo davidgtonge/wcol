@@ -1,0 +1,210 @@
+//! Columns of a logical type WCOL prints its own way: literals in their units, results printed
+//! as they are, and what no function or sum takes.
+
+use super::*;
+use crate::plan::sql_parser::parse_sql_v0;
+use wcol_data::catalog::TimeUnit;
+
+const DEC: u32 = 0;
+const D: u32 = 1;
+const T: u32 = 2;
+const TS: u32 = 3;
+const TZ: u32 = 4;
+
+/// A DECIMAL(18, 2), a DATE, a TIME in milliseconds, a local TIMESTAMP in microseconds, an
+/// instant in milliseconds, a UUID and a plain integer.
+fn columns() -> Vec<Column<'static>> {
+    let column = |name, kind, print| Column {
+        name,
+        kind,
+        integer: kind == ColumnKind::Number,
+        print,
+    };
+    let number = ColumnKind::Number;
+    vec![
+        column("dec", number, Print::Decimal { scale: 2 }),
+        column("d", number, Print::Date),
+        column("t", number, Print::Time(TimeUnit::Millis)),
+        column(
+            "ts",
+            number,
+            Print::Timestamp {
+                unit: TimeUnit::Micros,
+                utc: false,
+            },
+        ),
+        column(
+            "tz",
+            number,
+            Print::Timestamp {
+                unit: TimeUnit::Millis,
+                utc: true,
+            },
+        ),
+        column("u", ColumnKind::Text, Print::Uuid),
+        column("n", number, Print::Plain),
+    ]
+}
+
+fn plan(sql: &str) -> Result<(WcolLogicalPlan, Vec<OutputItem>), PlanError> {
+    plan_query(&parse_sql_v0(sql).unwrap(), &columns())
+}
+
+/// The one comparison `filter` plans to.
+fn compare(filter: &str) -> Result<(u32, CmpOp, Literal), PlanError> {
+    let (plan, _) = plan(&format!("SELECT COUNT(*) FROM t WHERE {filter}"))?;
+    match &plan.filter[..] {
+        [Predicate::Compare { column, op, value }] => Ok((*column, *op, value.clone())),
+        other => panic!("{filter}: {other:?}"),
+    }
+}
+
+/// A literal compares as the integer it is in the column's units; one between two integers as
+/// the rows on its side of it; one past `i64` as every row or none.
+#[test]
+fn a_literal_compares_in_its_columns_units() {
+    use CmpOp::{Eq, Gt, GtEq, Lt, LtEq};
+    let int = Literal::Int;
+    let (all, none) = ((LtEq, int(i64::MAX)), (Gt, int(i64::MAX)));
+    let cases = [
+        ("dec = 1.15", (DEC, Eq, int(115))),
+        ("dec > 2", (DEC, Gt, int(200))),
+        ("dec < -0.5e1", (DEC, Lt, int(-500))),
+        ("dec > 1.155", (DEC, Gt, int(115))),
+        ("dec >= 1.155", (DEC, Gt, int(115))),
+        ("dec < 1.155", (DEC, LtEq, int(115))),
+        ("dec <= -1.155", (DEC, LtEq, int(-116))),
+        ("1.155 < dec", (DEC, Gt, int(115))),
+        ("dec = 1.155", (DEC, none.0, none.1.clone())),
+        ("dec <> 1.155", (DEC, all.0, all.1.clone())),
+        ("dec < 1e30", (DEC, all.0, all.1.clone())),
+        ("dec >= -1e30", (DEC, all.0, all.1.clone())),
+        ("dec = 1e30", (DEC, none.0, none.1.clone())),
+        ("dec = 0.000", (DEC, Eq, int(0))),
+        ("d = '2020-01-02'", (D, Eq, int(18263))),
+        ("d < '1969-12-31'", (D, Lt, int(-1))),
+        ("t = '00:00:01.5'", (T, Eq, int(1500))),
+        ("t > '00:00:01.0015'", (T, Gt, int(1001))),
+        ("t = '00:00:01.0015'", (T, none.0, none.1.clone())),
+        ("t <= '24:00:00'", (T, LtEq, int(86_400_000))),
+        ("ts >= '1970-01-01'", (TS, GtEq, int(0))),
+        ("ts > '1970-01-01 00:00:01.5'", (TS, Gt, int(1_500_000))),
+        (
+            "ts < '1969-12-31T23:59:59.000000001'",
+            (TS, LtEq, int(-1_000_000)),
+        ),
+        ("tz < '1970-01-01 01:00:00+01'", (TZ, Lt, int(0))),
+        ("tz = '1970-01-01 00:00:00.25Z'", (TZ, Eq, int(250))),
+        (
+            "tz >= '1970-01-01 00:00:00-00:30'",
+            (TZ, GtEq, int(1_800_000)),
+        ),
+        (
+            "tz <> '1970-01-01 00:00:00.0005'",
+            (TZ, all.0, all.1.clone()),
+        ),
+    ];
+    for (filter, want) in cases {
+        assert_eq!(compare(filter), Ok(want), "{filter}");
+    }
+    let (plan, _) =
+        plan("SELECT COUNT(*) FROM t WHERE dec IN (1.15, 1.155, -2) AND d IN ('1970-01-02')")
+            .unwrap();
+    let ins: Vec<_> = plan
+        .filter
+        .iter()
+        .map(|filter| match filter {
+            Predicate::In { values, .. } => values.clone(),
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(ins, [vec![int(115), int(-200)], vec![int(1)]]);
+}
+
+/// A literal not of its column's type is refused, not compared as some other value.
+#[test]
+fn a_literal_not_of_its_columns_type_is_refused() {
+    for filter in [
+        "dec > 'x'",
+        "dec = '1.5'",
+        "d > 5",
+        "d = '2020-01-02 00:00:00'",
+        "d = 'NaN'",
+        "t = '1:00:00'",
+        "t = '00:60:00'",
+        "t = '00:00:00.'",
+        "t = '00:00:00.0000000001'",
+        "ts = 5",
+        "ts = '2020-01-02 00:00:00+02'",
+        "ts = '2020-01-02Z'",
+        "tz = '2020-01-02 00:00:00+2'",
+    ] {
+        assert!(
+            matches!(compare(filter), Err(PlanError::LiteralType(_))),
+            "{filter}: {:?}",
+            compare(filter)
+        );
+    }
+    let refused = PlanError::Unsupported("a UUID column compared with a literal");
+    assert_eq!(compare("u = 'abc'"), Err(refused));
+}
+
+/// A function, a constant added, a sum of anything but a DECIMAL, or LIKE would take a typed
+/// column's stored integer or bytes for its value.
+#[test]
+fn what_a_typed_value_does_not_mean_is_refused() {
+    for sql in [
+        "SELECT SUM(d) FROM t",
+        "SELECT AVG(ts) FROM t",
+        "SELECT SUM(u) FROM t",
+        "SELECT MIN(d + 1) FROM t",
+        "SELECT SUM(dec + 1) FROM t",
+        "SELECT MAX(dec - 2) FROM t",
+        "SELECT d + 1, COUNT(*) FROM t GROUP BY d + 1",
+        "SELECT LENGTH(u), COUNT(*) FROM t GROUP BY LENGTH(u)",
+        "SELECT DATE_TRUNC('minute', ts), COUNT(*) FROM t GROUP BY DATE_TRUNC('minute', ts)",
+        "SELECT COUNT(*) FROM t WHERE u LIKE 'a%'",
+    ] {
+        assert_eq!(
+            plan(sql).err(),
+            Some(PlanError::Unsupported(TYPED)),
+            "{sql}"
+        );
+    }
+    // A plain column takes them still.
+    plan("SELECT SUM(n + 1), MIN(n - 1), n + 1 AS k FROM t GROUP BY n + 1").unwrap();
+}
+
+/// A key, a column, and a SUM, AVG, MIN or MAX print as their column; a count plainly.
+#[test]
+fn a_result_prints_as_the_column_it_holds_or_aggregates() {
+    let prints = |sql: &str| -> Vec<Print> {
+        let (_, output) = plan(sql).unwrap();
+        output.iter().map(|item| item.print).collect()
+    };
+    let decimal = Print::Decimal { scale: 2 };
+    assert_eq!(
+        prints(
+            "SELECT d, MIN(dec), SUM(dec), AVG(dec), MAX(t), COUNT(ts), \
+             COUNT(DISTINCT u), MIN(u) FROM t GROUP BY d"
+        ),
+        [
+            Print::Date,
+            decimal,
+            decimal,
+            decimal,
+            Print::Time(TimeUnit::Millis),
+            Print::Plain,
+            Print::Plain,
+            Print::Uuid,
+        ]
+    );
+    assert_eq!(
+        prints("SELECT u, n FROM t")[..],
+        [Print::Uuid, Print::Plain]
+    );
+    assert_eq!(
+        prints("SELECT * FROM t")[..3],
+        [decimal, Print::Date, Print::Time(TimeUnit::Millis)]
+    );
+}

@@ -135,6 +135,7 @@ mod tests {
                 name,
                 kind,
                 integer: kind == ColumnKind::Number,
+                print: wcol_exec::tasks::finalise::json::Print::Plain,
             })
             .collect();
         let metadata = ParquetMetadataCatalog {

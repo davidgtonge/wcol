@@ -215,9 +215,10 @@ function decodeFeatureNames(bytes: Uint8Array): string[] {
   for (let i = 0; i < count; i++) {
     if (at + 4 > bytes.byteLength) throw new Error("truncated model result columns");
     const length = view.getUint32(at, true); at += 4;
-    if (at + length + 4 > bytes.byteLength) throw new Error("truncated model result column name");
+    if (at + length + 6 > bytes.byteLength) throw new Error("truncated model result column name");
     names.push(new TextDecoder().decode(bytes.subarray(at, at + length))); at += length;
-    at += 4;
+    // The column id, then how it prints (two bytes).
+    at += 4 + 2;
   }
   if (at !== bytes.byteLength) throw new Error("trailing model result columns bytes");
   return names;

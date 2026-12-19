@@ -6,6 +6,7 @@ use wcol_aggregate::CountBound;
 use wcol_exec::kernels::compute::Replace;
 use wcol_exec::program::compute::{ColumnExpr, Computed};
 use wcol_exec::program::types::{AggExpr, AggKind, SortKey, SortTarget};
+use wcol_exec::tasks::finalise::json::Print;
 use wcol_predicate::float_key::float_text_literal;
 use wcol_predicate::{CmpOp, Literal, Predicate};
 
@@ -17,6 +18,10 @@ pub struct Column<'a> {
     pub kind: ColumnKind,
     /// Whether it holds integers, whose sums are exact.
     pub integer: bool,
+    /// How its values print, which says too what a literal compared with them means. Any
+    /// other than plain is a type that no function, and no aggregate but a count, MIN or
+    /// MAX (and a DECIMAL's SUM and AVG), takes.
+    pub print: Print,
 }
 
 /// One result column, in `SELECT` order.
@@ -24,6 +29,7 @@ pub struct Column<'a> {
 pub struct OutputItem {
     pub name: String,
     pub source: OutputSource,
+    pub print: Print,
 }
 
 /// Where one result column comes from.
@@ -48,7 +54,12 @@ pub enum PlanError {
     UnknownColumn,
     #[error("a text literal is compared with a numeric column")]
     TextForNumber,
+    #[error("a literal is not of its column's type: {0}")]
+    LiteralType(&'static str),
 }
+
+/// What a column of a logical type WCOL prints its own way does not take.
+const TYPED: &str = "a DATE, TIME, TIMESTAMP, DECIMAL or UUID column";
 
 /// Plan `query` against `columns`: what it asks of its table, and its result columns, named by
 /// alias or by the expression as DuckDB prints it.
@@ -328,6 +339,7 @@ fn output_items<'a>(
                 out.push(OutputItem {
                     name: column.name.to_string(),
                     source: OutputSource::Column(id as u32),
+                    print: column.print,
                 });
             }
             continue;
@@ -340,9 +352,33 @@ fn output_items<'a>(
             Some(alias) => alias.0.to_string(),
             None => output_name(&item.expr),
         };
-        out.push(OutputItem { name, source });
+        let print = source_print(source, columns, aggregate);
+        out.push(OutputItem {
+            name,
+            source,
+            print,
+        });
     }
     Ok(out)
+}
+
+/// How result column `source` prints: as the column it is, or the column a SUM, AVG, MIN or
+/// MAX aggregates; anything else, a count or a value computed from them, plain.
+fn source_print(source: OutputSource, columns: &[Column<'_>], agg: Option<&Aggregate>) -> Print {
+    let column = match source {
+        OutputSource::Column(id) => Some(id),
+        OutputSource::Key(key) => agg.and_then(|agg| agg.group_by.get(key as usize).copied()),
+        OutputSource::Aggregate(index) => agg
+            .and_then(|agg| agg.aggregates.get(index as usize))
+            .filter(|agg| {
+                matches!(
+                    agg.kind,
+                    AggKind::Sum | AggKind::Avg | AggKind::Min | AggKind::Max
+                )
+            })
+            .and_then(|agg| agg.column),
+    };
+    column.map_or(Print::Plain, |id| print_of(id, columns))
 }
 
 /// DuckDB's column name for an unaliased expression: `count_star()`, `sum(a)`,
@@ -352,7 +388,9 @@ fn output_name(expr: &Expr<'_>) -> String {
         Expr::Star => "*".to_string(),
         Expr::Ident(Ident(name)) => name.to_string(),
         Expr::Int(value) => value.to_string(),
-        Expr::Number(value) => value.to_string(),
+        Expr::Number(text) => text
+            .parse::<f64>()
+            .map_or(text.to_string(), |v| v.to_string()),
         Expr::Str(value) => format!("'{value}'"),
         Expr::Agg {
             func: AggFn::Count,
@@ -502,13 +540,16 @@ impl<'q, 'a> Columns<'q, 'a> {
         Ok(id)
     }
 
-    /// [`Self::resolve`] of an expression that must be of `kind`.
+    /// [`Self::resolve`] of an expression that must be of `kind`, and plain: a function of a
+    /// column printing its own way would take its stored integer or bytes for its value.
     fn resolve_kind(&mut self, expr: &Expr<'_>, kind: ColumnKind) -> Result<u32, PlanError> {
         let id = self.resolve(expr)?;
-        if self.kind(id) == Some(kind) {
-            Ok(id)
-        } else {
+        if self.kind(id) != Some(kind) {
             Err(PlanError::Unsupported("an argument of the wrong type"))
+        } else if print_of(id, self.table) != Print::Plain {
+            Err(PlanError::Unsupported(TYPED))
+        } else {
+            Ok(id)
         }
     }
 
@@ -540,6 +581,13 @@ fn column_kind(id: u32, columns: &[Column<'_>]) -> Option<ColumnKind> {
     columns.get(id as usize).map(|column| column.kind)
 }
 
+/// How column `id` prints: a computed column, plainly.
+fn print_of(id: u32, columns: &[Column<'_>]) -> Print {
+    columns
+        .get(id as usize)
+        .map_or(Print::Plain, |column| column.print)
+}
+
 fn find_column(name: &str, columns: &[Column<'_>]) -> Option<u32> {
     columns
         .iter()
@@ -562,7 +610,7 @@ fn expr_to_col_id(expr: &Expr, columns: &[Column<'_>]) -> Option<u32> {
 fn expr_to_literal(expr: &Expr<'_>) -> Option<Literal> {
     match expr {
         Expr::Int(value) => Some(Literal::Int(*value)),
-        Expr::Number(value) => Some(Literal::float(*value)),
+        Expr::Number(text) => text.parse().ok().map(Literal::float),
         Expr::Str(value) => Some(Literal::Text(value.to_string())),
         Expr::Binary {
             op: BinOp::Sub,
@@ -570,7 +618,9 @@ fn expr_to_literal(expr: &Expr<'_>) -> Option<Literal> {
             right,
         } => match (left.as_ref(), right.as_ref()) {
             (Expr::Int(0), Expr::Int(value)) => value.checked_neg().map(Literal::Int),
-            (Expr::Int(0), Expr::Number(value)) => Some(Literal::float(-value)),
+            (Expr::Int(0), Expr::Number(text)) => {
+                text.parse::<f64>().ok().map(|v| Literal::float(-v))
+            }
             _ => None,
         },
         _ => None,
@@ -604,14 +654,24 @@ fn aggregate_of(
     }
     let (column, offset) =
         agg_arg(arg, cols)?.ok_or(PlanError::Unsupported("aggregate argument is not a column"))?;
+    let kind = if distinct && matches!(func, AggFn::Count) {
+        AggKind::CountDistinct
+    } else {
+        agg_kind(func)
+    };
+    // A constant added to a typed value, or a sum of dates, means nothing its integer does.
+    match (print_of(column, cols.table), kind) {
+        (Print::Plain, _) => {}
+        _ if offset != 0 => return Err(PlanError::Unsupported(TYPED)),
+        (Print::Decimal { .. }, _) | (_, AggKind::Min | AggKind::Max) => {}
+        (_, AggKind::Sum | AggKind::Avg) => return Err(PlanError::Unsupported(TYPED)),
+        (_, AggKind::Count | AggKind::CountDistinct | AggKind::CountStar) => {}
+        (_, AggKind::ApproxDistinct) => {}
+    }
     // Text aggregates stay in the plan; executors reject what they cannot run.
     Ok(AggExpr {
         column: Some(column),
-        kind: if distinct && matches!(func, AggFn::Count) {
-            AggKind::CountDistinct
-        } else {
-            agg_kind(func)
-        },
+        kind,
         offset,
     })
 }
@@ -711,8 +771,9 @@ fn add_aggregate(aggregates: &mut Vec<AggExpr>, aggregate: AggExpr) -> u32 {
 /// `k` stays a computed column, whose sums fail where `x + k` passes `x`'s width.
 fn sum_plus(func: AggFn, arg: &Expr<'_>, columns: &[Column<'_>]) -> Option<(u32, i8)> {
     let (column, offset) = offset_arg(arg, columns)?;
-    let integer = columns.get(column as usize)?.integer;
-    (func == AggFn::Sum && integer && offset != 0).then_some((column, offset))
+    let column_of = columns.get(column as usize)?;
+    let plain_integer = column_of.integer && column_of.print == Print::Plain;
+    (func == AggFn::Sum && plain_integer && offset != 0).then_some((column, offset))
 }
 
 /// `SUM(x)` and `COUNT(x)` of column `x`.
@@ -828,14 +889,10 @@ fn collect_filters_impl<'a>(
         }
         Expr::Compare { op, left, right } => {
             // `col op literal`, or `literal op col` with the comparison mirrored.
-            let (name, value, op) = match (
-                expr_to_col_name(left),
-                expr_to_literal(right),
-                expr_to_col_name(right),
-                expr_to_literal(left),
-            ) {
-                (Some(name), Some(value), _, _) => (name, value, *op),
-                (_, _, Some(name), Some(value)) => (name, value, op.mirror()),
+            let literal = |expr: &Expr<'_>| expr_to_literal(expr).is_some();
+            let (name, value, op) = match (expr_to_col_name(left), expr_to_col_name(right)) {
+                (Some(name), _) if literal(right) => (name, right.as_ref(), *op),
+                (_, Some(name)) if literal(left) => (name, left.as_ref(), op.mirror()),
                 _ => {
                     return Err(PlanError::Unsupported(
                         "comparison is not column against literal",
@@ -843,11 +900,14 @@ fn collect_filters_impl<'a>(
                 }
             };
             let column = find_column(name, columns).ok_or(PlanError::UnknownColumn)?;
-            out.push(Predicate::Compare {
-                column,
-                op,
-                value: literal_for_column(value, column, columns)?,
-            });
+            let (op, value) = match column_literal(value, column, columns)? {
+                ColumnLiteral::Plain(value) => (op, value),
+                ColumnLiteral::Scaled(value) => {
+                    let (op, value) = compare_scaled(op, value);
+                    (op, Literal::Int(value))
+                }
+            };
+            out.push(Predicate::Compare { column, op, value });
         }
         Expr::In {
             left,
@@ -857,14 +917,15 @@ fn collect_filters_impl<'a>(
             let name =
                 expr_to_col_name(left).ok_or(PlanError::Unsupported("IN on an expression"))?;
             let column = find_column(name, columns).ok_or(PlanError::UnknownColumn)?;
+            // A value the column cannot hold matches no row.
             let values = values
                 .iter()
-                .map(|value| {
-                    let literal = expr_to_literal(value)
-                        .ok_or(PlanError::Unsupported("IN list item is not a literal"))?;
-                    literal_for_column(literal, column, columns)
+                .map(|value| match column_literal(value, column, columns)? {
+                    ColumnLiteral::Plain(value) => Ok(Some(value)),
+                    ColumnLiteral::Scaled(value) => Ok(value.value().map(Literal::Int)),
                 })
-                .collect::<Result<Vec<_>, _>>()?;
+                .filter_map(Result::transpose)
+                .collect::<Result<Vec<_>, PlanError>>()?;
             out.push(Predicate::In {
                 column,
                 values,
@@ -883,6 +944,9 @@ fn collect_filters_impl<'a>(
                 ));
             };
             let column = find_column(name, columns).ok_or(PlanError::UnknownColumn)?;
+            if print_of(column, columns) != Print::Plain {
+                return Err(PlanError::Unsupported(TYPED));
+            }
             out.push(Predicate::Like {
                 column,
                 pattern: pattern.to_string(),
@@ -919,6 +983,271 @@ fn literal_for_column(
     }
 }
 
+/// A literal as the scan compares it with a column.
+enum ColumnLiteral {
+    /// As [`literal_for_column`] reads it, for a plain column.
+    Plain(Literal),
+    /// In the units of a column printing its own way.
+    Scaled(Scaled),
+}
+
+/// Literal `value` against `column`: a DECIMAL's number, or a DATE's, TIME's or TIMESTAMP's
+/// text, in the column's units; for a plain column, as [`literal_for_column`] reads it. A
+/// UUID's text is refused: a literal holds text, and a UUID column its raw bytes.
+fn column_literal(
+    value: &Expr<'_>,
+    column: u32,
+    columns: &[Column<'_>],
+) -> Result<ColumnLiteral, PlanError> {
+    let text = |expected| match value {
+        Expr::Str(text) => Ok(*text),
+        _ => Err(PlanError::LiteralType(expected)),
+    };
+    let typed = |exact: Option<Exact>, digits, expected| {
+        let exact = exact.ok_or(PlanError::LiteralType(expected))?;
+        Ok(ColumnLiteral::Scaled(exact.at(digits)))
+    };
+    match print_of(column, columns) {
+        Print::Plain => {
+            let literal = expr_to_literal(value).ok_or(PlanError::Unsupported(
+                "a value compared with a column is not a literal",
+            ))?;
+            Ok(ColumnLiteral::Plain(literal_for_column(
+                literal, column, columns,
+            )?))
+        }
+        Print::Decimal { scale } => typed(exact_number(value), scale, "a DECIMAL takes a number"),
+        Print::Date => {
+            const EXPECTED: &str = "a DATE takes 'YYYY-MM-DD'";
+            let days = date_days(text(EXPECTED)?).ok_or(PlanError::LiteralType(EXPECTED))?;
+            typed(Some(Exact::integer(days)), 0, EXPECTED)
+        }
+        Print::Time(unit) => {
+            const EXPECTED: &str = "a TIME takes 'HH:MM:SS' and any fraction of a second";
+            typed(time_of_day(text(EXPECTED)?), unit.digits(), EXPECTED)
+        }
+        Print::Timestamp { unit, utc } => {
+            const EXPECTED: &str =
+                "a TIMESTAMP takes 'YYYY-MM-DD HH:MM:SS', any fraction of a second, and an offset from UTC only if adjusted to UTC";
+            typed(timestamp(text(EXPECTED)?, utc), unit.digits(), EXPECTED)
+        }
+        Print::Uuid => Err(PlanError::Unsupported(
+            "a UUID column compared with a literal",
+        )),
+    }
+}
+
+/// A literal in a column's units: the integer it is, or the one just below it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Scaled {
+    floor: i128,
+    exact: bool,
+}
+
+impl Scaled {
+    /// The column value equal to it, if one can be.
+    fn value(self) -> Option<i64> {
+        self.exact.then(|| i64::try_from(self.floor).ok()).flatten()
+    }
+}
+
+/// `column op value` as a comparison of integers. A value between two integers keeps, for `<`
+/// and `<=`, those up to its floor, and for `>` and `>=`, those above it; for `=` none and for
+/// `<>` every one. A value past `i64` keeps every row or none.
+fn compare_scaled(op: CmpOp, value: Scaled) -> (CmpOp, i64) {
+    const ALL: (CmpOp, i64) = (CmpOp::LtEq, i64::MAX);
+    const NONE: (CmpOp, i64) = (CmpOp::Gt, i64::MAX);
+    if let Some(value) = value.value() {
+        return (op, value);
+    }
+    let at_most = |bound: i128| match i64::try_from(bound) {
+        Ok(bound) => (CmpOp::LtEq, bound),
+        Err(_) if bound < 0 => NONE,
+        Err(_) => ALL,
+    };
+    let above = |bound: i128| match i64::try_from(bound) {
+        Ok(bound) => (CmpOp::Gt, bound),
+        Err(_) if bound < 0 => ALL,
+        Err(_) => NONE,
+    };
+    let Scaled { floor, exact } = value;
+    match op {
+        CmpOp::Eq => NONE,
+        CmpOp::NotEq => ALL,
+        CmpOp::Lt if exact => at_most(floor.saturating_sub(1)),
+        CmpOp::Lt | CmpOp::LtEq => at_most(floor),
+        CmpOp::GtEq if exact => above(floor.saturating_sub(1)),
+        CmpOp::Gt | CmpOp::GtEq => above(floor),
+    }
+}
+
+/// A literal kept exact: `digits` × 10^-`frac`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Exact {
+    digits: i128,
+    frac: i32,
+}
+
+impl Exact {
+    fn integer(value: i64) -> Self {
+        Self {
+            digits: value.into(),
+            frac: 0,
+        }
+    }
+
+    /// In units of 10^-`scale`. Past `i128` it saturates, far past any column's values.
+    fn at(self, scale: u8) -> Scaled {
+        let power = |n: i64| u32::try_from(n).ok().and_then(|n| 10i128.checked_pow(n));
+        let shift = i64::from(scale) - i64::from(self.frac);
+        if self.digits == 0 {
+            return Scaled {
+                floor: 0,
+                exact: true,
+            };
+        }
+        if shift >= 0 {
+            let floor = power(shift).and_then(|power| self.digits.checked_mul(power));
+            let saturated = if self.digits < 0 {
+                i128::MIN
+            } else {
+                i128::MAX
+            };
+            return Scaled {
+                floor: floor.unwrap_or(saturated),
+                exact: true,
+            };
+        }
+        match power(-shift) {
+            Some(power) => Scaled {
+                floor: self.digits.div_euclid(power),
+                exact: self.digits % power == 0,
+            },
+            // Past 10^38, more than its digits: below one unit.
+            None => Scaled {
+                floor: if self.digits < 0 { -1 } else { 0 },
+                exact: false,
+            },
+        }
+    }
+}
+
+/// A number literal, or one negated, exact.
+fn exact_number(value: &Expr<'_>) -> Option<Exact> {
+    let negate = |exact: Exact| Exact {
+        digits: -exact.digits,
+        ..exact
+    };
+    match value {
+        Expr::Int(value) => Some(Exact::integer(*value)),
+        Expr::Number(text) => number_text(text),
+        Expr::Binary {
+            op: BinOp::Sub,
+            left,
+            right,
+        } => match (left.as_ref(), right.as_ref()) {
+            (Expr::Int(0), Expr::Int(value)) => Some(negate(Exact::integer(*value))),
+            (Expr::Int(0), Expr::Number(text)) => number_text(text).map(negate),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// A number token's value, its exponent applied: `None` past 36 significant digits.
+fn number_text(text: &str) -> Option<Exact> {
+    let (mantissa, exponent) = match text.split_once(['e', 'E']) {
+        Some((mantissa, exponent)) => (mantissa, exponent.parse::<i32>().ok()?),
+        None => (text, 0),
+    };
+    let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let digits = format!("{whole}{fraction}");
+    let significant = digits.trim_start_matches('0');
+    if !digits.bytes().all(|b| b.is_ascii_digit()) || significant.len() > 36 {
+        return None;
+    }
+    Some(Exact {
+        digits: significant.parse().unwrap_or(0),
+        frac: i32::try_from(fraction.len()).ok()?.checked_sub(exponent)?,
+    })
+}
+
+/// Seconds since midnight of `HH:MM:SS` and any fraction of a second, to nanoseconds;
+/// `24:00:00` ends the day.
+fn time_of_day(text: &str) -> Option<Exact> {
+    let (clock, fraction) = match text.split_once('.') {
+        Some((clock, fraction)) if (1..=9).contains(&fraction.len()) => (clock, fraction),
+        Some(_) => return None,
+        None => (text, ""),
+    };
+    let bytes = clock.as_bytes();
+    let digits = |part: &str| {
+        part.bytes()
+            .all(|b| b.is_ascii_digit())
+            .then(|| part.parse::<i128>().ok())?
+    };
+    if bytes.len() != 8 || bytes[2] != b':' || bytes[5] != b':' {
+        return None;
+    }
+    let (hours, minutes, seconds) = (
+        digits(&clock[..2])?,
+        digits(&clock[3..5])?,
+        digits(&clock[6..])?,
+    );
+    let fraction_digits = if fraction.is_empty() {
+        0
+    } else {
+        digits(fraction)?
+    };
+    let end_of_day = hours == 24 && minutes == 0 && seconds == 0 && fraction_digits == 0;
+    if !(hours < 24 && minutes < 60 && seconds < 60 || end_of_day) {
+        return None;
+    }
+    let frac = fraction.len() as u32;
+    Some(Exact {
+        digits: (hours * 3600 + minutes * 60 + seconds) * 10i128.pow(frac) + fraction_digits,
+        frac: frac as i32,
+    })
+}
+
+/// Seconds since 1970-01-01 00:00 of `YYYY-MM-DD`, then ` HH:MM:SS` (or with `T`) and any
+/// fraction of a second. An instant's (`utc`) may end in its offset from UTC, `Z` or
+/// `±HH[:MM]`; without one it is UTC.
+fn timestamp(text: &str, utc: bool) -> Option<Exact> {
+    let days = date_days(text.get(..10)?)?;
+    let seconds = i128::from(days) * 86_400;
+    let Some(rest) = text.get(10..).filter(|rest| !rest.is_empty()) else {
+        return Some(Exact {
+            digits: seconds,
+            frac: 0,
+        });
+    };
+    let rest = rest.strip_prefix([' ', 'T'])?;
+    let (clock, offset) = rest.split_at(rest.find(['Z', '+', '-']).unwrap_or(rest.len()));
+    let offset = match offset {
+        "" => 0,
+        _ if !utc => return None,
+        "Z" => 0,
+        offset => {
+            let (sign, offset) = offset.split_at(1);
+            let (hours, minutes) = offset.split_once(':').unwrap_or((offset, "00"));
+            let part = |part: &str| (part.len() == 2).then(|| part.parse::<i128>().ok())?;
+            let seconds = part(hours)? * 3600 + part(minutes)? * 60;
+            if sign == "-" {
+                -seconds
+            } else {
+                seconds
+            }
+        }
+    };
+    let time = time_of_day(clock)?;
+    let unit = 10i128.pow(time.frac as u32);
+    Some(Exact {
+        digits: (seconds - offset) * unit + time.digits,
+        frac: time.frac,
+    })
+}
+
 /// Days since 1970-01-01 for an ISO `YYYY-MM-DD` date (Howard Hinnant's civil-date algorithm).
 fn date_days(text: &str) -> Option<i64> {
     let bytes = text.as_bytes();
@@ -953,6 +1282,9 @@ fn date_days(text: &str) -> Option<i64> {
 }
 
 #[cfg(test)]
+mod typed_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::plan::sql_parser::parse_sql_v0;
@@ -964,16 +1296,19 @@ mod tests {
                 name: "CounterID",
                 kind: ColumnKind::Number,
                 integer: true,
+                print: Print::Plain,
             },
             Column {
                 name: "Income",
                 kind: ColumnKind::Number,
                 integer: true,
+                print: Print::Plain,
             },
             Column {
                 name: "URL",
                 kind: ColumnKind::Text,
                 integer: false,
+                print: Print::Plain,
             },
         ]
     }
@@ -1471,6 +1806,7 @@ mod tests {
                 name: "Price",
                 kind: ColumnKind::Number,
                 integer: false,
+                print: Print::Plain,
             },
             columns()[1],
         ];

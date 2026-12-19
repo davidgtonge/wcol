@@ -21,7 +21,7 @@ use crate::plan::physical_plan::{
 use crate::plan::query_dispatch::plan_query_job;
 use crate::plan::sql_parser::KMeansOptions;
 use wcol_exec::tasks::finalise::coordinator::CoordinatorStep;
-use wcol_exec::tasks::finalise::json::{encode_result_columns, ResultColumn};
+use wcol_exec::tasks::finalise::json::{encode_result_columns, Print, ResultColumn};
 use wcol_exec::tasks::scan::program::{RowSend, Rows, ScanOutput};
 use wcol_parquet::Plan;
 
@@ -126,6 +126,13 @@ pub fn plan_job(
             let WcolPhysicalPlan::Scans(plan) = &plan else {
                 return Err("CREATE MODEL query must produce rows".into());
             };
+            // K-means reads each feature's stored integer as its value.
+            if let Some(typed) = columns.iter().find(|column| column.print != Print::Plain) {
+                return Err(format!(
+                    "CREATE MODEL takes plain numbers, and {} is a DATE, TIME, TIMESTAMP, DECIMAL or UUID",
+                    typed.name
+                ));
+            }
             let unordered_rows =
                 matches!(&plan.shape, Shape::Rows { sort, limit: None, .. } if sort.is_empty());
             if !unordered_rows {
@@ -251,6 +258,16 @@ pub fn plan_job(
                 // learn them, then again with the sink told which ordinals split the files.
                 let names: Vec<String> = planned.2.iter().map(|col| col.name.clone()).collect();
                 config.partition_columns = request.bind_partition_by(&names)?;
+                // A path holds a stored integer or text, not a typed column's printed value.
+                let typed = (config.partition_columns.iter())
+                    .filter_map(|&index| planned.2.get(index as usize))
+                    .find(|column| column.print != Print::Plain);
+                if let Some(typed) = typed {
+                    return Err(format!(
+                        "partitionBy {} is a DATE, TIME, TIMESTAMP, DECIMAL or UUID, which a path does not print",
+                        typed.name
+                    ));
+                }
                 planned = plan_query_job(&sql, &objects, config.max_nodes, batch_rows, &config)?;
             }
             let (exec, plan, columns) = planned;

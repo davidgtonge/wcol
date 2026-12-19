@@ -25,7 +25,7 @@ use wcol_exec::program::row_id::{row_position, MAX_GROUP_ROWS, MAX_ROW_GROUPS, M
 use wcol_exec::program::types::{SortKey, SortTarget};
 use wcol_exec::program::NodeId;
 use wcol_exec::tasks::finalise::coordinator::CoordinatorStep;
-use wcol_exec::tasks::finalise::json::ResultColumn;
+use wcol_exec::tasks::finalise::json::{Print, ResultColumn};
 use wcol_parquet::Plan;
 use wcol_predicate::{Literal, Predicate};
 
@@ -253,6 +253,7 @@ pub fn plan_late_pick(
     let columns = vec![ResultColumn {
         name: "__row_id".to_string(),
         column: query.row_id,
+        print: Print::Plain,
     }];
     let exec = scan_graph(&plan, &table, batch_rows, config, &columns)?;
     Ok(Some((exec, plan, columns)))

@@ -62,7 +62,8 @@ pub enum Expr<'a> {
     Star,
     Ident(Ident<'a>),
     Int(i64),
-    Number(f64),
+    /// A number with a point or an exponent, as written: a DECIMAL compares it exactly.
+    Number(&'a str),
     Str(&'a str),
 
     // Aggregates

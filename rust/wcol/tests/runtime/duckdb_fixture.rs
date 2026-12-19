@@ -15,10 +15,13 @@
 //! `tests/fixtures/types/duckdb_types.parquet` holds a column of each logical type DuckDB
 //! writes, in one row group of 40 rows, NULL on every row where `i % 7 = 3` ([`TYPES`]).
 
+#[path = "../common/duckdb.rs"]
+mod duckdb;
 #[path = "../common/jobs.rs"]
 mod jobs;
 
-use jobs::{fixture_path, json_body, native_answer, plan};
+use duckdb::duckdb_answers;
+use jobs::{fixture_path, json_body, native_answer, plan, same_answer};
 use serde_json::{json, Value};
 use wcol::run_native::{run_native, Order, Source};
 use wcol_plan::plan::job_plan::JobPlan;
@@ -273,18 +276,13 @@ fn columns_of_types_wcol_does_not_read_are_refused_as_planned() {
     let file = std::fs::read(fixture_path(TYPES)).unwrap();
     let unread = "is INT(32, unsigned), and its statistics do not prove every value below 2^31";
     for (sql, why) in [
-        ("SELECT MIN(d), MAX(d) FROM t", "column d is DATE in INT32"),
         (
-            "SELECT COUNT(*) FROM t WHERE ts > 0",
-            "column ts is TIMESTAMP(MICROS, local) in INT64",
+            "SELECT MIN(dec30), MAX(dec30) FROM t",
+            "column dec30 is DECIMAL(30, 5) in FIXED_LEN_BYTE_ARRAY",
         ),
         (
-            "SELECT dec4 FROM t",
-            "column dec4 is DECIMAL(4, 2) in INT32",
-        ),
-        (
-            "SELECT uuid, COUNT(*) FROM t GROUP BY uuid",
-            "column uuid is UUID in FIXED_LEN_BYTE_ARRAY",
+            "SELECT iv, COUNT(*) FROM t GROUP BY iv",
+            "column iv is INTERVAL in FIXED_LEN_BYTE_ARRAY",
         ),
         ("SELECT MAX(u32_big) FROM t", unread),
         ("SELECT MIN(u64_big) FROM t", "below 2^63"),
@@ -301,6 +299,50 @@ fn columns_of_types_wcol_does_not_read_are_refused_as_planned() {
     // A leaf is named by its path: `st`'s `x` is `st.x`, and no column is named `x`.
     let err = plan(&json_body("SELECT COUNT(x) FROM t", ""), &[&file], 1, 1024).err();
     assert!(err.is_some_and(|err| err.contains("unknown column")));
+}
+
+/// Columns of the types WCOL honours give DuckDB's answers, an instant's in UTC: MIN and MAX
+/// from the footer and from a scan, SUM, GROUP BY, literal filters exact to each column's
+/// units, and NULLs. DuckDB prints a DECIMAL through a double, to which WCOL's exact digits
+/// parse; an AVG agrees to a double's rounding.
+#[test]
+fn columns_of_types_wcol_honours_give_duckdbs_answers() {
+    let queries = [
+        "SELECT MIN(d), MAX(d), MIN(t), MAX(t), MIN(ts), MAX(ts), MIN(ts_ms), MAX(ts_ms), \
+         MIN(ts_ns), MAX(ts_ns), MIN(tz), MAX(tz) FROM t",
+        "SELECT MIN(dec4), MAX(dec4), SUM(dec4), MIN(dec18), MAX(dec18), SUM(dec18), \
+         COUNT(dec18), AVG(dec4), AVG(dec18) FROM t",
+        "SELECT MIN(d), MAX(tz), MIN(uuid), MAX(uuid), SUM(dec18) FROM t WHERE i > 5",
+        "SELECT i, d, t, ts, ts_ms, ts_ns, tz, dec4, dec18, uuid, u32, u64 FROM t \
+         WHERE i < 12 ORDER BY i",
+        "SELECT d, COUNT(*) AS c, SUM(dec4) AS s, MIN(ts) AS lo FROM t GROUP BY d ORDER BY d",
+        "SELECT uuid, COUNT(*) AS c, MIN(dec18) AS lo, MAX(tz) AS hi FROM t GROUP BY uuid \
+         ORDER BY uuid",
+        "SELECT dec4, COUNT(*) AS c FROM t GROUP BY dec4 ORDER BY dec4 DESC LIMIT 3",
+        "SELECT tz, t, COUNT(*) AS c FROM t WHERE tz > '2020-06-01 12:30:00+00' GROUP BY tz, t",
+        "SELECT COUNT(*), SUM(dec4) FROM t WHERE dec4 > -2.5 AND d >= '1972-03-04' \
+         AND ts < '1971-01-24 00:00:02.500028'",
+        "SELECT COUNT(*) FROM t WHERE ts_ms >= '2001-02-03 05:05:06.0035'",
+        "SELECT COUNT(*) FROM t WHERE ts_ms > '2001-02-03 05:05:06.003'",
+        "SELECT COUNT(*) FROM t WHERE dec4 IN (-3.77, 1.15, 2.385)",
+        "SELECT COUNT(*) FROM t WHERE dec4 = 2.385",
+        "SELECT COUNT(*) FROM t WHERE dec4 >= 1.149 AND dec18 < 0",
+        "SELECT COUNT(*) FROM t WHERE t <= '01:07:14.026001' AND tz <> '2020-06-01 12:00:00'",
+        "SELECT COUNT(DISTINCT d) FROM t",
+        "SELECT COUNT(DISTINCT uuid) FROM t WHERE dec4 < 0",
+    ];
+    let answers = duckdb_answers(&fixture_path(TYPES), "duckdb_types", &queries);
+    let file = std::fs::read(fixture_path(TYPES)).unwrap();
+    for (sql, duckdb) in queries.iter().zip(&answers) {
+        for nodes in [1, 3] {
+            let plan = plan(&json_body(sql, ""), &[&file], nodes, 7).unwrap();
+            let answer = native_answer(&file, &plan, Order::Tiers);
+            assert!(
+                same_answer(&answer, duckdb, sql.contains("ORDER BY")),
+                "{sql} on {nodes}:\n{answer}\n{duckdb}"
+            );
+        }
+    }
 }
 
 /// Queries reading only columns WCOL honours run: unsigned integers whose statistics prove

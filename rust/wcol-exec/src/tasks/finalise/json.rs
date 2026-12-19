@@ -2,21 +2,76 @@
 //! build alone links it. A root on the coordinator's slot writes it as its sink, as its rows
 //! arrive ([`JsonSink`]). A root on a node sends row frames instead, and the coordinator prints
 //! them through the same writer ([`rows_json`]), decoding them as every row-frame reader does
-//! ([`RowBatchWcsIngress`]). The planner names the columns ([`ResultColumn`]); the graph has
-//! already sorted and limited the rows.
+//! ([`RowBatchWcsIngress`]). The planner names the columns and says how each prints
+//! ([`ResultColumn`]); the graph has already sorted and limited the rows.
 
 use std::collections::VecDeque;
 use std::fmt::Write;
 
+use wcol_data::catalog::TimeUnit;
 use wcol_data::{utf8_span, Entry, OwnedWcolBatch, RowBatchWcsIngress, WcolColumn};
 
-use crate::program::codec::{push_str, push_u32, read_list, read_str, read_u32, LogicalWireError};
+use crate::program::codec::{
+    push_str, push_u32, read_list, read_str, read_u32, read_u8, LogicalWireError,
+};
 
-/// One result column: its name and the row column id that holds it.
+/// One result column: its name, the row column id that holds it, and how its values print.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ResultColumn {
     pub name: String,
     pub column: u32,
+    pub print: Print,
+}
+
+/// How a result column's values print: as they are, or as the logical type of the column they
+/// come from says. Values outside JSON's types print as strings, as DuckDB casts them to text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Print {
+    /// Integers, floats and text as they are.
+    Plain,
+    /// An integer counting units of 10^-scale, with its digits exact: a number while the
+    /// integer is within ±(2^53 − 1), as plain integers are, else a string. A float (an
+    /// average) is divided by 10^scale.
+    Decimal { scale: u8 },
+    /// Days since 1970-01-01, as `"YYYY-MM-DD"`.
+    Date,
+    /// Time since midnight in its unit, as `"HH:MM:SS"` and any fraction of a second.
+    Time(TimeUnit),
+    /// Time since 1970-01-01 00:00 in its unit, as `"YYYY-MM-DD HH:MM:SS"` and any fraction
+    /// of a second; an instant (`utc`) with `+00` after it.
+    Timestamp { unit: TimeUnit, utc: bool },
+    /// 16 bytes, as lower-case hex digits in groups of 8, 4, 4, 4 and 12.
+    Uuid,
+}
+
+/// A print as two bytes: a tag, then a decimal's scale or a time's digits of a second.
+fn push_print(out: &mut Vec<u8>, print: Print) {
+    out.extend_from_slice(&match print {
+        Print::Plain => [0, 0],
+        Print::Decimal { scale } => [1, scale],
+        Print::Date => [2, 0],
+        Print::Time(unit) => [3, unit.digits()],
+        Print::Timestamp { unit, utc: false } => [4, unit.digits()],
+        Print::Timestamp { unit, utc: true } => [5, unit.digits()],
+        Print::Uuid => [6, 0],
+    });
+}
+
+fn read_print(bytes: &mut &[u8]) -> Result<Print, LogicalWireError> {
+    let (tag, value) = (read_u8(bytes)?, read_u8(bytes)?);
+    let unit = || TimeUnit::of_digits(value).ok_or(LogicalWireError::UnknownTag);
+    Ok(match (tag, value) {
+        (0, 0) => Print::Plain,
+        (1, scale) => Print::Decimal { scale },
+        (2, 0) => Print::Date,
+        (3, _) => Print::Time(unit()?),
+        (4 | 5, _) => Print::Timestamp {
+            unit: unit()?,
+            utc: tag == 5,
+        },
+        (6, 0) => Print::Uuid,
+        _ => return Err(LogicalWireError::UnknownTag),
+    })
 }
 
 pub fn encode_result_columns(columns: &[ResultColumn]) -> Vec<u8> {
@@ -30,6 +85,7 @@ pub(crate) fn push_result_columns(out: &mut Vec<u8>, columns: &[ResultColumn]) {
     for column in columns {
         push_str(out, &column.name);
         push_u32(out, column.column);
+        push_print(out, column.print);
     }
 }
 
@@ -48,6 +104,7 @@ pub(crate) fn read_result_columns(
         Ok(ResultColumn {
             name: read_str(bytes)?,
             column: read_u32(bytes)?,
+            print: read_print(bytes)?,
         })
     })
 }
@@ -107,6 +164,7 @@ impl JsonRows {
                 view.columns
                     .iter()
                     .find(|column| column.column() == result.column)
+                    .map(|column| (column, result.print))
                     .ok_or_else(|| format!("rows have no column {}", result.column))
             })
             .collect::<Result<Vec<_>, String>>()?;
@@ -125,11 +183,11 @@ impl JsonRows {
             }
             self.first = false;
             out.push('[');
-            for (index, column) in cells.iter().enumerate() {
+            for (index, (column, print)) in cells.iter().enumerate() {
                 if index > 0 {
                     out.push(',');
                 }
-                write_cell(out, column, row)?;
+                write_cell(out, column, row, *print)?;
             }
             out.push(']');
         }
@@ -249,21 +307,18 @@ pub fn rows_json(columns: &[ResultColumn], wcs: &[u8], row_cap: u32) -> Result<S
     Ok(out)
 }
 
-fn write_cell(out: &mut String, column: &WcolColumn<'_>, row: usize) -> Result<(), String> {
-    match column {
+fn write_cell(
+    out: &mut String,
+    column: &WcolColumn<'_>,
+    row: usize,
+    print: Print,
+) -> Result<(), String> {
+    let value = match column {
         WcolColumn::I64 { values, nulls, .. } => {
-            if nulls[row] == 0 {
-                out.push_str("null");
-            } else {
-                write_i64(out, values.get(row));
-            }
+            (nulls[row] != 0).then(|| Entry::Int(values.get(row)))
         }
         WcolColumn::F64 { values, nulls, .. } => {
-            if nulls[row] == 0 {
-                out.push_str("null");
-            } else {
-                write_f64(out, values.get(row));
-            }
+            (nulls[row] != 0).then(|| Entry::Float(values.get(row)))
         }
         WcolColumn::Utf8 {
             offsets,
@@ -271,33 +326,150 @@ fn write_cell(out: &mut String, column: &WcolColumn<'_>, row: usize) -> Result<(
             bytes,
             nulls,
             ..
-        } => {
-            if nulls[row] == 0 {
-                out.push_str("null");
-            } else {
-                write_json_string(out, utf8_span(offsets, *lengths, bytes, row));
-            }
-        }
+        } => (nulls[row] != 0).then(|| Entry::Bytes(utf8_span(offsets, *lengths, bytes, row))),
         WcolColumn::DictId {
             ids,
             nulls,
             dictionary,
             ..
-        } => {
-            if nulls[row] == 0 {
-                out.push_str("null");
-                return Ok(());
+        } => match nulls[row] {
+            0 => None,
+            _ => {
+                let id = ids[row] as usize;
+                let entry = dictionary.as_entries().get(id);
+                Some(entry.ok_or_else(|| format!("dictionary id {id} is out of range"))?)
             }
-            let id = ids[row] as usize;
-            let entry = dictionary.as_entries().get(id);
-            match entry.ok_or_else(|| format!("dictionary id {id} is out of range"))? {
-                Entry::Int(value) => write_i64(out, value),
-                Entry::Float(value) => write_f64(out, value),
-                Entry::Bytes(bytes) => write_json_string(out, bytes),
-            }
-        }
+        },
+    };
+    match value {
+        None => out.push_str("null"),
+        Some(value) => write_value(out, value, print)?,
     }
     Ok(())
+}
+
+/// One value, printed as `print` says.
+fn write_value(out: &mut String, value: Entry<'_>, print: Print) -> Result<(), String> {
+    match (print, value) {
+        (Print::Plain, Entry::Int(value)) => write_i64(out, value),
+        (Print::Plain, Entry::Float(value)) => write_f64(out, value),
+        (Print::Plain, Entry::Bytes(bytes)) => write_json_string(out, bytes),
+        (Print::Decimal { scale }, Entry::Int(value)) => {
+            let quoted = !(-MAX_SAFE_INTEGER..=MAX_SAFE_INTEGER).contains(&value);
+            write_decimal(out, value < 0, &value.unsigned_abs(), scale, quoted);
+        }
+        (Print::Decimal { scale }, Entry::Float(value)) => {
+            write_f64(out, value / 10f64.powi(i32::from(scale)));
+        }
+        // A SUM past `i64`, as the finaliser prints it: an integer's decimal text.
+        (Print::Decimal { scale }, Entry::Bytes(text)) => {
+            let (negative, digits) = match text.strip_prefix(b"-") {
+                Some(digits) => (true, digits),
+                None => (false, text),
+            };
+            if digits.is_empty() || !digits.iter().all(u8::is_ascii_digit) {
+                return Err(format!("{value:?} is not an integer's digits"));
+            }
+            // Only ASCII digits: valid UTF-8.
+            let digits = std::str::from_utf8(digits).map_err(|err| err.to_string())?;
+            write_decimal(out, negative, &digits, scale, true);
+        }
+        (Print::Date, Entry::Int(days)) => {
+            out.push('"');
+            write_date(out, days);
+            out.push('"');
+        }
+        (Print::Time(unit), Entry::Int(value)) => {
+            out.push('"');
+            write_time_of_day(out, value, unit);
+            out.push('"');
+        }
+        (Print::Timestamp { unit, utc }, Entry::Int(value)) => {
+            let per_day = 86_400 * 10i64.pow(u32::from(unit.digits()));
+            out.push('"');
+            write_date(out, value.div_euclid(per_day));
+            out.push(' ');
+            write_time_of_day(out, value.rem_euclid(per_day), unit);
+            if utc {
+                out.push_str("+00");
+            }
+            out.push('"');
+        }
+        (Print::Uuid, Entry::Bytes(bytes)) if bytes.len() == 16 => {
+            out.push('"');
+            for (index, byte) in bytes.iter().enumerate() {
+                if matches!(index, 4 | 6 | 8 | 10) {
+                    out.push('-');
+                }
+                let _ = write!(out, "{byte:02x}");
+            }
+            out.push('"');
+        }
+        (print, value) => return Err(format!("{value:?} cannot print as {print:?}")),
+    }
+    Ok(())
+}
+
+/// The decimal of an integer, `negative` and of `digits`, counting units of 10^-scale: its
+/// last `scale` digits after a point, padded with zeros to one digit before it. Quoted, a JSON
+/// string.
+fn write_decimal(
+    out: &mut String,
+    negative: bool,
+    digits: &dyn core::fmt::Display,
+    scale: u8,
+    quoted: bool,
+) {
+    if quoted {
+        out.push('"');
+    }
+    if negative {
+        out.push('-');
+    }
+    let start = out.len();
+    let _ = write!(out, "{digits}");
+    let scale = usize::from(scale);
+    if scale > 0 {
+        while out.len() - start <= scale {
+            out.insert(start, '0');
+        }
+        out.insert(out.len() - scale, '.');
+    }
+    if quoted {
+        out.push('"');
+    }
+}
+
+/// `YYYY-MM-DD`, `days` after 1970-01-01 (Howard Hinnant's civil-from-days). DuckDB prints a
+/// year before 1 as its absolute value and `(BC)`; this prints its astronomical number.
+fn write_date(out: &mut String, days: i64) {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    // A year before 1 prints astronomically, its sign before four digits: 1 BC is 0000.
+    let sign = if year < 0 { "-" } else { "" };
+    let _ = write!(out, "{sign}{:04}-{month:02}-{day:02}", year.abs());
+}
+
+/// `HH:MM:SS`, then the fraction of a second without its trailing zeros, of `value`, a time
+/// of day in `unit`.
+fn write_time_of_day(out: &mut String, value: i64, unit: TimeUnit) {
+    let per_second = 10i64.pow(u32::from(unit.digits()));
+    let (seconds, fraction) = (value.div_euclid(per_second), value.rem_euclid(per_second));
+    let (hours, minutes, seconds) = (seconds / 3600, seconds / 60 % 60, seconds % 60);
+    let _ = write!(out, "{hours:02}:{minutes:02}:{seconds:02}");
+    if fraction > 0 {
+        let digits = usize::from(unit.digits());
+        let _ = write!(out, ".{fraction:0digits$}");
+        // The fraction is not zero, so only its own trailing zeros go.
+        out.truncate(out.trim_end_matches('0').len());
+    }
 }
 
 /// Largest integer a JSON client reading numbers as doubles (every JavaScript client) keeps exact.
@@ -355,14 +527,105 @@ mod tests {
 
     #[test]
     fn result_columns_round_trip() {
-        let columns = vec![ResultColumn {
-            name: "count_star()".into(),
-            column: 3,
-        }];
-        assert_eq!(
-            decode_result_columns(&encode_result_columns(&columns)).unwrap(),
-            columns
-        );
+        let prints = [
+            Print::Plain,
+            Print::Decimal { scale: 18 },
+            Print::Date,
+            Print::Time(TimeUnit::Nanos),
+            Print::Timestamp {
+                unit: TimeUnit::Millis,
+                utc: false,
+            },
+            Print::Timestamp {
+                unit: TimeUnit::Micros,
+                utc: true,
+            },
+            Print::Uuid,
+        ];
+        let columns: Vec<_> = (0..)
+            .zip(prints)
+            .map(|(column, print)| ResultColumn {
+                name: "count_star()".into(),
+                column,
+                print,
+            })
+            .collect();
+        let mut wire = encode_result_columns(&columns);
+        assert_eq!(decode_result_columns(&wire).unwrap(), columns);
+        // A time's digits of a second are 3, 6 or 9.
+        let instant = [5, 0, 0, 0, 5, 6];
+        let at = wire.windows(6).position(|w| w == instant).unwrap();
+        wire[at + 5] = 7;
+        assert!(decode_result_columns(&wire).is_err());
+    }
+
+    /// Typed values print as DuckDB casts them to text, a decimal as a JSON number while its
+    /// integer is exact in a double.
+    #[test]
+    fn typed_values_print_as_their_type_says() {
+        use TimeUnit::{Micros, Millis, Nanos};
+        let decimal = |scale| Print::Decimal { scale };
+        let timestamp = |unit, utc| Print::Timestamp { unit, utc };
+        let uuid = [
+            0xcf, 0xcd, 0x20, 0x84, 0x95, 0xd5, 0x65, 0xef, 0x66, 0xe7, 0xdf, 0xf9, 0xf9, 0x87,
+            0x64, 0xda,
+        ];
+        let cases = [
+            (Entry::Int(-555), decimal(2), "-5.55"),
+            (Entry::Int(5), decimal(3), "0.005"),
+            (Entry::Int(-5), decimal(3), "-0.005"),
+            (Entry::Int(1234), decimal(0), "1234"),
+            (Entry::Int(1 << 53), decimal(2), r#""90071992547409.92""#),
+            (Entry::Float(150.0), decimal(2), "1.5"),
+            (
+                Entry::Bytes(b"-123456789012345678901"),
+                decimal(3),
+                r#""-123456789012345678.901""#,
+            ),
+            (Entry::Int(-6), Print::Date, r#""1969-12-26""#),
+            (Entry::Int(18_263), Print::Date, r#""2020-01-02""#),
+            (Entry::Int(-719_528), Print::Date, r#""0000-01-01""#),
+            (Entry::Int(-719_529), Print::Date, r#""-0001-12-31""#),
+            (
+                Entry::Int(2_017_013_001),
+                Print::Time(Micros),
+                r#""00:33:37.013001""#,
+            ),
+            (Entry::Int(1), Print::Time(Nanos), r#""00:00:00.000000001""#),
+            (Entry::Int(86_400_000), Print::Time(Millis), r#""24:00:00""#),
+            (
+                Entry::Int(-1_500_000),
+                timestamp(Micros, false),
+                r#""1969-12-31 23:59:58.5""#,
+            ),
+            (
+                Entry::Int(1_591_012_800_000),
+                timestamp(Millis, true),
+                r#""2020-06-01 12:00:00+00""#,
+            ),
+            (
+                Entry::Int(9_223_372_036_854_775_000),
+                timestamp(Nanos, false),
+                r#""2262-04-11 23:47:16.854775""#,
+            ),
+            (
+                Entry::Bytes(&uuid),
+                Print::Uuid,
+                r#""cfcd2084-95d5-65ef-66e7-dff9f98764da""#,
+            ),
+        ];
+        for (value, print, want) in cases {
+            let mut out = String::new();
+            write_value(&mut out, value, print).unwrap();
+            assert_eq!(out, want, "{value:?} as {print:?}");
+        }
+        for (value, print) in [
+            (Entry::Bytes(&uuid[1..]), Print::Uuid),
+            (Entry::Int(1), Print::Uuid),
+            (Entry::Bytes(b"x"), Print::Date),
+        ] {
+            assert!(write_value(&mut String::new(), value, print).is_err());
+        }
     }
 
     fn frames(batch: &OwnedWcolBatch) -> Vec<u8> {
@@ -383,18 +646,22 @@ mod tests {
             ResultColumn {
                 name: "f".into(),
                 column: 2,
+                print: Print::Plain,
             },
             ResultColumn {
                 name: "k".into(),
                 column: 0,
+                print: Print::Plain,
             },
             ResultColumn {
                 name: "s".into(),
                 column: 1,
+                print: Print::Plain,
             },
             ResultColumn {
                 name: "k2".into(),
                 column: 0,
+                print: Print::Plain,
             },
         ];
         let json = rows_json(&columns, &frames(&batch), 0).unwrap();
@@ -417,6 +684,7 @@ mod tests {
         let columns = [ResultColumn {
             name: "k".into(),
             column: 0,
+            print: Print::Plain,
         }];
         let whole = frames(&batch);
         assert!(rows_json(&columns, &whole[..whole.len() - 1], 0).is_err());
@@ -450,10 +718,12 @@ mod tests {
             ResultColumn {
                 name: "name".into(),
                 column: 1,
+                print: Print::Plain,
             },
             ResultColumn {
                 name: "key".into(),
                 column: 0,
+                print: Print::Plain,
             },
         ];
         for row_cap in [0, 1, 250, 1000] {

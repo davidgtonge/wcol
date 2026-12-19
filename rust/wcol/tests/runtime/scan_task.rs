@@ -61,6 +61,7 @@ fn sent_columns(scan: &ScanProgram) -> Vec<ResultColumn> {
                 .get(column as usize)
                 .map_or("row_id".into(), |entry| entry.name.clone()),
             column,
+            print: wcol_exec::tasks::finalise::json::Print::Plain,
         })
         .collect()
 }

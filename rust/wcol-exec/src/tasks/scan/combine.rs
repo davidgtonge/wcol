@@ -31,7 +31,7 @@ use wcol_aggregate::agg::{
     NO_GROUP,
 };
 use wcol_aggregate::arena::Kind;
-use wcol_aggregate::combine::{CombineError, Combiner, CombinerConfig, Forwarded};
+use wcol_aggregate::combine::{CombineError, Combiner, CombinerConfig, Forwarded, Wrote};
 use wcol_aggregate::schema::Schema;
 use wcol_aggregate::stream::{write_header, FrameKind, HEADER_BYTES};
 use wcol_aggregate::text::MAX_TEXT;
@@ -44,6 +44,7 @@ use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_data::{holds_null, Entries, FloatValues, IntValues, WcolBatch, WcolColumn};
 
 use super::program::Combine;
+use super::task::Written;
 use super::timings::{since, tick, Timings};
 use crate::tasks::reduce::{combiner_config, frame_bytes, schema, Unsupported};
 
@@ -400,6 +401,11 @@ impl CombineOutput {
         Ok(())
     }
 
+    /// Close the frames the combiner left open for more forwarded rows: the scan waits.
+    pub(super) fn close(&mut self) {
+        self.combiner.close();
+    }
+
     /// Send what the combiner holds, then end every port's stream: the scan has ended.
     pub(super) fn end(&mut self) {
         let started = tick();
@@ -414,14 +420,15 @@ impl CombineOutput {
     }
 
     /// Write the next frame, for `port`, into `out`: whole, or not at all when `out` has less
-    /// room than a frame may need, so frames go straight from the combiner into the slot.
+    /// room than a frame may need, so frames go straight from the combiner into the slot; or
+    /// forwarded rows into the frame left open in `out`, the port's slot, until it closes.
     /// `batch` is the lent batch, which forwarded rows are read from.
     pub(super) fn write(
         &mut self,
         port: u32,
         out: &mut [u8],
         batch: Option<&WcolBatch<'_>>,
-    ) -> WcolResult<usize> {
+    ) -> WcolResult<Written> {
         let local = port.checked_sub(self.port_base).ok_or_else(|| {
             format!(
                 "port {port} is below this computation's base {}",
@@ -430,14 +437,14 @@ impl CombineOutput {
         })?;
         if self.combiner.next_partition().is_none() && self.ending == Some(local) {
             if out.len() < HEADER_BYTES {
-                return Ok(0);
+                return Ok(Written::Bytes(0));
             }
             write_header(out, FrameKind::End, 0);
             self.ending = Some(local + 1);
-            return Ok(HEADER_BYTES);
+            return Ok(Written::Bytes(HEADER_BYTES));
         }
         if out.len() < self.frame_bytes {
-            return Ok(0);
+            return Ok(Written::Bytes(0));
         }
         let next = match batch.filter(|_| self.combiner.needs_rows()) {
             // Forwarded rows are read from the batch they were taken from, placed then.
@@ -463,8 +470,11 @@ impl CombineOutput {
             None => self.combiner.next_frame_into(out, None),
         };
         match next {
-            Ok(Some((partition, len))) if partition == local => Ok(len),
-            Ok(Some((partition, _))) => Err(format!(
+            Ok(Some(Wrote::Frame { partition, len })) if partition == local => {
+                Ok(Written::Bytes(len))
+            }
+            Ok(Some(Wrote::Held { partition })) if partition == local => Ok(Written::Held),
+            Ok(Some(Wrote::Frame { partition, .. } | Wrote::Held { partition })) => Err(format!(
                 "the combiner's next frame is for port {}, not {port}",
                 self.port_base + partition
             )

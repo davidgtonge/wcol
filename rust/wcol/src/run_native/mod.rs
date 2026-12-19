@@ -1131,8 +1131,10 @@ impl<W> Unopened<W> {
         Ok((session, measured))
     }
 
-    /// The task, with its session open.
-    fn opened(self, (session, measured): (StreamPoolSession, Measured)) -> Task<W> {
+    /// The task, with its session open, and its edges' producer ends in port order: each port
+    /// has one ([`wiring`]).
+    fn opened(mut self, (session, measured): (StreamPoolSession, Measured)) -> Task<W> {
+        self.outs.sort_unstable_by_key(|out| out.port);
         Task {
             id: self.id,
             session,
@@ -1275,13 +1277,21 @@ impl<W: Write> Task<W> {
         Ok(applied)
     }
 
-    /// Move buffers on each of the task's edge ends, noting each other end that has something
-    /// new in `wakes`, and write a sink's output to its writer.
+    /// Move buffers on the task's edge ends, noting each other end that has something new in
+    /// `wakes`, and write a sink's output to its writer. Only output ports with news move
+    /// ([`StreamPoolSession::changed_output`]): the others have nothing to move.
     fn move_edges(&mut self, wakes: &mut Vec<usize>) -> Result<bool, NativeError> {
         let moving = Instant::now();
         let mut any = false;
-        let fail = |error: String| task_error(self.id, error);
-        for out in &mut self.outs {
+        let id = self.id;
+        let fail = |error: String| task_error(id, error);
+        while let Some(port) = self.session.changed_output() {
+            // `outs` is in port order ([`Unopened::opened`]); a sink's port 0 has none.
+            let Ok(at) = self.outs.binary_search_by_key(&port, |out| out.port) else {
+                any |= self.write_sink(port)?;
+                continue;
+            };
+            let out = &mut self.outs[at];
             let moved = out.moves(&mut self.session).map_err(fail)?;
             any |= moved.any;
             self.measured.output_bytes += moved.carried as u64;
@@ -1299,18 +1309,26 @@ impl<W: Write> Task<W> {
             }
         }
         self.measured.edge_time += moving.elapsed();
-        if let Some(sink) = &mut self.sink {
-            let bytes = self.session.output(0);
-            if !bytes.is_empty() {
-                sink.write_all(bytes)
-                    .map_err(|err| fail(format!("sink: {err}")))?;
-                self.session
-                    .output_release(0)
-                    .map_err(|err| task_error(self.id, err))?;
-                any = true;
-            }
-        }
         Ok(any)
+    }
+
+    /// Write what a sink's `port` holds to its writer: whether there was anything. A port with
+    /// neither an edge nor a sink keeps what it holds, and its task waits ([`Self::wait`]).
+    fn write_sink(&mut self, port: u32) -> Result<bool, NativeError> {
+        let fail = |error: String| task_error(self.id, error);
+        let Some(sink) = self.sink.as_mut().filter(|_| port == 0) else {
+            return Ok(false);
+        };
+        let bytes = self.session.output(port);
+        if bytes.is_empty() {
+            return Ok(false);
+        }
+        sink.write_all(bytes)
+            .map_err(|err| fail(format!("sink: {err}")))?;
+        self.session
+            .output_release(port)
+            .map_err(|err| task_error(self.id, err))?;
+        Ok(true)
     }
 
     /// Take the read the task offers: a claim is answered at once, a source read submitted
@@ -1417,9 +1435,11 @@ impl<W: Write> Task<W> {
         Ok(true)
     }
 
+    /// Every stream's end sent, and a sink's output written: an edge's end is sent only once
+    /// its port is done.
     fn outputs_done(&self) -> bool {
-        (0..self.ports.outputs).all(|port| self.session.output_done(port) == 1)
-            && self.outs.iter().all(|out| out.ended)
+        let sunk = self.sink.is_none() || self.session.output_done(0) == 1;
+        sunk && self.outs.iter().all(|out| out.ended)
     }
 
     fn wait(&self) -> Wait {

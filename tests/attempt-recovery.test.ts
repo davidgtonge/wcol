@@ -36,10 +36,10 @@ describe("decideRetry", () => {
     assert.deepEqual(decideRetry(record({ executionAttempt: MAX_ATTEMPTS }), "retryable"), { kind: "fail", exhausted: true });
   });
 
-  it("finishes a publication that began rather than running another attempt", () => {
-    assert.deepEqual(decideRetry(record({ executionAttempt: MAX_ATTEMPTS, publishing: MAX_ATTEMPTS }), "retryable"), {
-      kind: "publish",
-    });
+  it("finishes a publication that began, whatever the attempts used, rather than running another", () => {
+    // The last attempt's failure, counted: publishing runs no task and is idempotent.
+    const counted = record({ executionAttempt: MAX_ATTEMPTS, failedAttempts: MAX_ATTEMPTS, publishing: MAX_ATTEMPTS });
+    assert.deepEqual(decideRetry(counted, "retryable"), { kind: "publish" });
   });
 });
 
@@ -129,7 +129,8 @@ describe("an attempt's writes to its job", () => {
 
 describe("Parquet publication", () => {
   it("completes after a failure past the pointer write, by publishing that attempt's manifest", async () => {
-    const { ctx, job, objects, io } = coordinator(record({ executionAttempt: MAX_ATTEMPTS, failedAttempts: 0 }));
+    // Every earlier attempt failed: the last one's publication must still finish.
+    const { ctx, job, objects, io } = coordinator(record({ executionAttempt: MAX_ATTEMPTS, failedAttempts: MAX_ATTEMPTS - 1 }));
     io.failPut = (key) => key === "out/_manifest.json";
     const lost = await publishParquet(ctx, job(), "out/", "output", [part], MAX_ATTEMPTS).catch((error: unknown) => error);
     assert.ok(lost instanceof Error);

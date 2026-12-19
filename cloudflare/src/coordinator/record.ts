@@ -226,9 +226,10 @@ export type NextStep = { kind: "fail"; exhausted: boolean } | { kind: "attempt" 
 /**
  * What follows a failure of class `errorClass` of `record`'s attempt, already counted in
  * `failedAttempts` (a lost attempt, which no one counted, is a retryable failure). Only an
- * infrastructure failure is retried, at most `MAX_ATTEMPTS` times; an attempt that began
- * publishing is retried by finishing its publication. Pure: the request's own retries and
- * alarm recovery both decide here.
+ * infrastructure failure is retried, at most `MAX_ATTEMPTS` times. An attempt that began
+ * publishing is retried by finishing its publication, whatever the attempts used: that runs no
+ * task and is idempotent, and failing the job instead would sweep the outputs its pointer may
+ * already name. Pure: the request's own retries and alarm recovery both decide here.
  */
 export function decideRetry(record: Pick<GraphJobRecord, "executionAttempt" | "failedAttempts" | "publishing">, errorClass: ErrorClass): NextStep {
   switch (errorClass) {
@@ -237,9 +238,8 @@ export function decideRetry(record: Pick<GraphJobRecord, "executionAttempt" | "f
     case "bug":
       return { kind: "fail", exhausted: false };
     case "retryable":
-      if (record.failedAttempts >= MAX_ATTEMPTS) return { kind: "fail", exhausted: true };
       if (record.publishing !== undefined) return { kind: "publish" };
-      if (record.executionAttempt >= MAX_ATTEMPTS) return { kind: "fail", exhausted: true };
+      if (record.failedAttempts >= MAX_ATTEMPTS || record.executionAttempt >= MAX_ATTEMPTS) return { kind: "fail", exhausted: true };
       return { kind: "attempt" };
   }
 }

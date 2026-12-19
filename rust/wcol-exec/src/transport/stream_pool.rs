@@ -1064,15 +1064,13 @@ impl StreamPoolSession {
             out.full = true;
             return Ok(false);
         }
-        let n = sink.write(0, room).map_err(FinaliseError::Tail)?;
+        let n = sink.write(0, room).map_err(FinaliseError::tail)?;
         if n == 0 && sink.pending_port().is_none() {
             return Ok(true);
         }
         // A frame that does not fit what is left goes in the next slot.
         if n == 0 && written == 0 {
-            return Err(FinaliseError::Tail(
-                "a row frame larger than its slot".into(),
-            ));
+            return Err(FinaliseError::tail("a row frame larger than its slot"));
         }
         out.len += n;
         out.full = n == 0 || out.len == out.cap();

@@ -49,7 +49,14 @@ pub enum FinaliseError {
     Rows(WcolError),
     Values(ValuesError),
     /// A tail step or its sink failed.
-    Tail(String),
+    Tail(WcolError),
+}
+
+impl FinaliseError {
+    /// A tail step's failure, a bare message a bug, or its sink's, with its class.
+    pub(crate) fn tail(why: impl Into<WcolError>) -> Self {
+        Self::Tail(why.into())
+    }
 }
 
 impl From<FinaliseError> for WcolError {
@@ -57,11 +64,12 @@ impl From<FinaliseError> for WcolError {
         let class = match &e {
             FinaliseError::Unsupported(why) => why.class(),
             FinaliseError::Stream(why) => reduce::stream_class(why),
-            FinaliseError::Rows(why) => return why.clone().context("finaliser"),
+            FinaliseError::Rows(why) | FinaliseError::Tail(why) => {
+                return why.clone().context("finaliser");
+            }
             FinaliseError::StreamOfPairs
             | FinaliseError::StreamSortsOrLimits
-            | FinaliseError::Values(_)
-            | FinaliseError::Tail(_) => ErrorClass::Bug,
+            | FinaliseError::Values(_) => ErrorClass::Bug,
         };
         WcolError::new(class, format!("finaliser: {e:?}"))
     }
@@ -119,7 +127,7 @@ pub fn task_bytes(
         FinaliseInput::Merge { spill_target, .. } => {
             let config = config(program, spill_target, budget_share)?;
             let (schema, computed) = (config.schema.output(), program.computed.len());
-            let (order, _) = GroupOrder::split(&program.steps).map_err(FinaliseError::Tail)?;
+            let (order, _) = GroupOrder::split(&program.steps).map_err(FinaliseError::tail)?;
             let room = values::sort_room(schema, computed, &order).ok_or(too_large.clone())?;
             reduce::task_bytes(&config, slots, parts)
                 .map_err(|e| FinaliseError::Unsupported(Unsupported::Config(e)))?
@@ -250,7 +258,7 @@ impl FinaliseTask {
         // A merge's final values take its leading sort and limit; the tail runs the rest.
         let (order, steps) = match program.input {
             FinaliseInput::Merge { .. } => {
-                GroupOrder::split(&program.steps).map_err(FinaliseError::Tail)?
+                GroupOrder::split(&program.steps).map_err(FinaliseError::tail)?
             }
             FinaliseInput::Stream | FinaliseInput::Rows => {
                 (GroupOrder::KEYS, program.steps.iter().collect())
@@ -273,7 +281,7 @@ impl FinaliseTask {
                     FinaliseError::Unsupported(Unsupported::Config(ConfigError::TooLarge)),
                 )?;
                 let values = FinalValues::new(schema, program.computed.clone(), order)
-                    .map_err(FinaliseError::Tail)?;
+                    .map_err(FinaliseError::tail)?;
                 let reduce = ReduceTask::new(config, partition, parts)?;
                 Input::Merge(Box::new(Merge {
                     reduce,
@@ -289,7 +297,7 @@ impl FinaliseTask {
                 }
                 Input::Stream(Box::new(Stream {
                     values: FinalValues::new(schema, program.computed.clone(), order)
-                        .map_err(FinaliseError::Tail)?,
+                        .map_err(FinaliseError::tail)?,
                     stream: StreamState::new(Box::default()),
                 }))
             }
@@ -414,7 +422,7 @@ impl Rows {
 
     /// The host granted the growth asked for, or refused it, which fails the task.
     pub(crate) fn grown(&mut self, ok: bool) -> Result<(), FinaliseError> {
-        self.room.answer(ok).map_err(FinaliseError::Tail)
+        self.room.answer(ok).map_err(FinaliseError::tail)
     }
 
     /// Ask for room for what `tail` holds, if it holds more than its room.

@@ -14,7 +14,7 @@ use crate::program::compute::{ColumnExpr, Computed};
 use crate::program::types::{ClaimUnit, SortTarget};
 use crate::tasks::iterative::ResidentExec;
 use wcol_data::catalog::CatalogColumn;
-use wcol_data::error::WcolError;
+use wcol_data::error::{WcolError, WcolResult};
 use wcol_data::mask::words_for;
 use wcol_data::SelectionMask;
 use wcol_data::{emptied_views, OwnedWcolBatch, WcolBatch, WcolColumn};
@@ -782,8 +782,8 @@ fn take(
 fn with_computed<T>(
     batch: &WcolBatch<'_>,
     computing: &mut Option<Box<Computing>>,
-    f: impl FnOnce(&WcolBatch<'_>) -> Result<T, String>,
-) -> Result<T, String> {
+    f: impl FnOnce(&WcolBatch<'_>) -> WcolResult<T>,
+) -> WcolResult<T> {
     match computing {
         None => f(batch),
         Some(computing) => computing.with(batch, f),
@@ -816,7 +816,7 @@ impl Output {
         }
     }
 
-    fn end(&mut self) -> Result<(), String> {
+    fn end(&mut self) -> WcolResult<()> {
         match self {
             Output::Rows(rows) => rows.end(),
             Output::Combine(combines) => {
@@ -894,8 +894,8 @@ impl Combines {
         port: u32,
         out: &mut [u8],
         batch: Option<&WcolBatch<'_>>,
-    ) -> Result<usize, String> {
-        self.item(port)?.write(port, out, batch)
+    ) -> WcolResult<usize> {
+        Ok(self.item(port)?.write(port, out, batch)?)
     }
 
     fn end(&mut self) {
@@ -933,13 +933,13 @@ impl Combines {
         batch: &WcolBatch<'_>,
         fused: Option<&[u32]>,
         residual: Option<SelectionMask>,
-    ) -> Result<(), String> {
+    ) -> WcolResult<()> {
         self.active = 0;
         self.selection = residual;
         self.feed(batch, fused)
     }
 
-    fn feed(&mut self, batch: &WcolBatch<'_>, fused: Option<&[u32]>) -> Result<(), String> {
+    fn feed(&mut self, batch: &WcolBatch<'_>, fused: Option<&[u32]>) -> WcolResult<()> {
         let words = self
             .selection
             .as_ref()
@@ -1198,7 +1198,7 @@ impl RowOutput {
         batch: &WcolBatch<'_>,
         fused: Option<&[u32]>,
         residual: Option<SelectionMask>,
-    ) -> Result<(), String> {
+    ) -> WcolResult<()> {
         match self.top_k.as_mut() {
             Some(_) => {
                 let from = Stopped {
@@ -1221,7 +1221,7 @@ impl RowOutput {
     }
 
     /// Offer the top-k the rest of `batch`, where it stopped in it for room.
-    fn offer(&mut self, batch: &WcolBatch<'_>, fused: Option<&[u32]>) -> Result<(), String> {
+    fn offer(&mut self, batch: &WcolBatch<'_>, fused: Option<&[u32]>) -> WcolResult<()> {
         let kept = self.top_k.as_mut().ok_or("rows offered with no top-k")?;
         let from = kept.stopped.take().ok_or("no batch to go on in")?;
         self.offer_from(batch, fused, from)
@@ -1234,7 +1234,7 @@ impl RowOutput {
         batch: &WcolBatch<'_>,
         fused: Option<&[u32]>,
         from: Stopped,
-    ) -> Result<(), String> {
+    ) -> WcolResult<()> {
         let kept = self.top_k.as_mut().ok_or("rows offered with no top-k")?;
         let selected = from.selection.as_ref().map_or(fused, SelectionMask::words);
         let mut columns = emptied_views(mem::take(&mut self.views));
@@ -1254,7 +1254,7 @@ impl RowOutput {
     }
 
     /// The top-k's rows, if any, then the end of every stream.
-    fn end(&mut self) -> Result<(), String> {
+    fn end(&mut self) -> WcolResult<()> {
         if let Some(batch) = self
             .top_k
             .as_mut()
@@ -1267,7 +1267,7 @@ impl RowOutput {
         self.sink.end()
     }
 
-    fn send(&mut self, batch: OwnedWcolBatch) -> Result<(), String> {
+    fn send(&mut self, batch: OwnedWcolBatch) -> WcolResult<()> {
         if batch.row_count() == 0 {
             return Ok(());
         }

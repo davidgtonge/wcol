@@ -48,3 +48,17 @@ fn a_port_with_no_room_keeps_the_bytes_for_the_next_write() {
     assert_eq!(sink.pending_port(), Some(0));
     assert_eq!(drain(&mut sink, |i| if i % 2 == 0 { 0 } else { 64 }), whole);
 }
+
+/// A row no frame of the coordinator's slot holds fails the same way on every attempt: the sink
+/// keeps the egress's class, not a bare message's.
+#[test]
+fn a_row_no_frame_holds_keeps_its_class() {
+    let long = vec![b'x'; 4096];
+    let mut batch = OwnedWcolBatch::empty();
+    batch.push_utf8_column(0, vec![0, long.len() as u32], long, vec![1]);
+    batch.set_row_count(1).unwrap();
+    let mut sink = RowSink::rows(1024);
+    let error = sink.push(batch).unwrap_err();
+    assert!(error.as_str().contains("single_row_too_large"), "{error}");
+    assert_eq!(error.class(), wcol_data::error::ErrorClass::BadInput);
+}

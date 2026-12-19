@@ -61,7 +61,7 @@ impl ResidentExec {
         &self.response
     }
 
-    pub fn load_batch(&mut self, batch: &OwnedWcolBatch) -> Result<(), String> {
+    pub fn load_batch(&mut self, batch: &OwnedWcolBatch) -> WcolResult<()> {
         let Data::Loading(raw) = &mut self.data else {
             return Err("resident graph already loaded".into());
         };
@@ -85,7 +85,12 @@ impl ResidentExec {
         let (capacity, load_peak) =
             plan_feature_capacity(raw.capacity(), values, self.memory_limit)?;
         raw.try_reserve_exact(capacity.saturating_sub(raw.len()))
-            .map_err(|e| format!("resident feature allocation: {e}"))?;
+            .map_err(|e| {
+                WcolError::new(
+                    ErrorClass::Retryable,
+                    format!("resident feature allocation: {e}"),
+                )
+            })?;
         self.load_peak = self.load_peak.max(load_peak);
         for row in 0..view.row_count {
             if batch
@@ -140,7 +145,7 @@ impl ResidentExec {
         Ok(())
     }
 
-    pub fn finish_load(&mut self) -> Result<(), String> {
+    pub fn finish_load(&mut self) -> WcolResult<()> {
         let Data::Loading(raw) = &self.data else {
             return Err("resident graph already loaded".into());
         };
@@ -153,7 +158,7 @@ impl ResidentExec {
             }
         } else {
             FeatureMoments::from_nullable_rows(raw, dims)
-                .map_err(|e| format!("resident moments: {e:?}"))?
+                .map_err(|e| WcolError::from(format!("resident moments: {e:?}")))?
         };
         self.response = wire::encode_kmeans_moments(&moments, &raw[..raw.len().min(dims * 4096)]);
         let Data::Loading(raw) = std::mem::replace(&mut self.data, Data::Loading(Vec::new()))
@@ -288,7 +293,7 @@ fn plan_feature_capacity(
     current: usize,
     values: usize,
     limit: usize,
-) -> Result<(usize, usize), String> {
+) -> WcolResult<(usize, usize)> {
     let peak = |capacity: usize| -> Option<(usize, usize)> {
         let raw = capacity.checked_mul(size_of::<f64>())?;
         let loading = if capacity > current {
@@ -321,9 +326,8 @@ mod tests {
     #[test]
     fn feature_budget_accounts_for_reallocation_and_normalization() {
         assert_eq!(plan_feature_capacity(0, 100, 1200).unwrap(), (100, 800));
-        assert!(plan_feature_capacity(0, 100, 1199).is_err());
         assert_eq!(
-            check_memory_limit(1200, 1199).map_err(|err| err.class()),
+            plan_feature_capacity(0, 100, 1199).map_err(|err| err.class()),
             Err(ErrorClass::BadInput)
         );
         // Doubling is affordable, including old and new buffers during realloc.

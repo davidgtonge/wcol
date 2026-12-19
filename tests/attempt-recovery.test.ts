@@ -242,6 +242,18 @@ describe("Parquet publication", () => {
     assert.equal(job().error, undefined);
   });
 
+  it("completes an export of no parts whose pointer landed", async () => {
+    const { ctx, job, objects, io } = coordinator(record());
+    io.failPut = (key) => key === "out/_manifest.json";
+    const lost = await publishParquet(ctx, job(), output, [], 1, "partitioned").catch((error: unknown) => error);
+    assert.ok(lost instanceof Error);
+    assert.ok(objects.has("out/_manifest.json"));
+    io.failPut = () => false;
+    assert.equal(await finishPublication(ctx, job(), output), true);
+    assert.equal(job().state, "completed");
+    assert.equal(job().outputObjects, 0);
+  });
+
   it("reuses the body an attempt staged first", async () => {
     const { ctx, job, objects } = coordinator(record());
     objects.set("_jobs/job/a1/manifest.json", JSON.stringify({ jobId: "job", parts: [{ attempt: 1, objectKey: "first", bytes: 7 }] }));

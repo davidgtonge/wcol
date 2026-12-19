@@ -26,16 +26,14 @@ export function publicationOf(descriptor: JobDescriptor): Publication {
   throw new WcolError("bug", `a ${descriptor.kind} job has no publication`);
 }
 
-/** Create-once pointer: the existing body is this attempt's manifest, or it belongs to someone else. */
+/**
+ * Create-once pointer: the existing body is this attempt's manifest, or it belongs to someone
+ * else. The manifest names its attempt itself: an export of no parts has no part to name it.
+ */
 export function publishedPointerMatches(body: string, jobId: string, attempt: number): boolean {
   try {
-    const parsed = JSON.parse(body) as { jobId?: string; parts?: { attempt?: number }[] };
-    return (
-      parsed.jobId === jobId &&
-      Array.isArray(parsed.parts) &&
-      parsed.parts.length > 0 &&
-      parsed.parts.every((part) => part.attempt === attempt)
-    );
+    const parsed = JSON.parse(body) as { jobId?: string; attempt?: number };
+    return parsed.jobId === jobId && parsed.attempt === attempt;
   } catch {
     return false;
   }
@@ -58,6 +56,7 @@ export async function publishParquet(
 ): Promise<boolean> {
   const manifest = {
     jobId: job.jobId,
+    attempt,
     publishedAt: new Date().toISOString(),
     format: "parquet" as const,
     layout: layout ?? (outputs.length > 1 ? "partitioned" : "single_file"),

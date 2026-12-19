@@ -137,6 +137,7 @@ describe("job publication", () => {
     let stored = record;
     const manifest = {
       jobId: "job",
+      attempt: 1,
       parts: [{ attempt: 1, objectKey: "out/part.parquet", bytes: 3, taskId: 1 }],
     };
     const ctx = fakeCtx(stored, (next) => {

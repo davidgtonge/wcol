@@ -208,6 +208,7 @@ export async function recoverGraphJob(ctx: GraphJobContext): Promise<void> {
         await finishPublication(ctx, record, publicationOf(descriptor));
         return;
       case "fail":
+      case "exhausted":
         await recordFailure(ctx, record.jobId, lost, new WcolError("retryable", `attempt ${lost} was lost`));
         return;
       case "attempt":
@@ -427,6 +428,7 @@ export async function submitGraphJob(ctx: GraphJobContext, request: JobRequest):
           case "superseded":
             return SUPERSEDED;
           case "fail":
+          case "exhausted":
             throw error;
         }
       }

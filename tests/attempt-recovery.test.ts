@@ -52,8 +52,9 @@ describe("decideRetry", () => {
 
   it("retries an infrastructure failure until the attempts run out", () => {
     assert.deepEqual(decideRetry(record({ failedAttempts: 1 }), "retryable"), { kind: "attempt" });
-    assert.deepEqual(decideRetry(record({ failedAttempts: MAX_ATTEMPTS }), "retryable"), { kind: "fail" });
-    assert.deepEqual(decideRetry(record({ executionAttempt: MAX_ATTEMPTS }), "retryable"), { kind: "fail" });
+    const exhausted = { kind: "exhausted", of: "attempts" };
+    assert.deepEqual(decideRetry(record({ failedAttempts: MAX_ATTEMPTS }), "retryable"), exhausted);
+    assert.deepEqual(decideRetry(record({ executionAttempt: MAX_ATTEMPTS }), "retryable"), exhausted);
   });
 
   it("finishes a publication that began, whatever the attempts used, rather than running another", () => {
@@ -178,7 +179,7 @@ describe("an attempt's writes to its job", () => {
   it("count each failure once, and fail the job when the attempts run out", async () => {
     const { ctx, job } = coordinator(record({ executionAttempt: MAX_ATTEMPTS, failedAttempts: MAX_ATTEMPTS - 1 }));
     const next = await recordFailure(ctx, "job", MAX_ATTEMPTS, new Error("connection reset"));
-    assert.deepEqual(next, { kind: "fail" });
+    assert.deepEqual(next, { kind: "exhausted", of: "attempts" });
     assert.equal(job().state, "failed");
     assert.equal(job().failedAttempts, MAX_ATTEMPTS);
     assert.equal(job().error, `failed after ${MAX_ATTEMPTS} attempts: connection reset`);

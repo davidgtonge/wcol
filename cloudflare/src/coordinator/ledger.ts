@@ -54,14 +54,12 @@ export async function recordFailure(ctx: GraphJobContext, jobId: string, attempt
   await updateAttempt(ctx, jobId, attempt, (record) => {
     record.failedAttempts += 1;
     const step = decideRetry(record, errorClass);
-    // A retryable failure fails the job only once the attempts are used up.
-    const exhausted = step.kind === "fail" && errorClass === "retryable";
     // The record stays a small Durable Object value, as `MAX_DO_VALUE_BYTES` asks.
-    record.error = (exhausted ? `failed after ${MAX_ATTEMPTS} attempts: ${message}` : message).slice(0, 500);
+    record.error = (step.kind === "exhausted" ? `failed after ${MAX_ATTEMPTS} attempts: ${message}` : message).slice(0, 500);
     record.errorClass = errorClass;
     // The attempt runs nothing more: recovery may take the job at once.
     if (step.kind !== "attempt") record.leaseUntil = 0;
-    if (step.kind === "fail") record.state = "failed";
+    if (endsJob(step)) record.state = "failed";
     decided.step = step;
   });
   const { step } = decided;
@@ -70,6 +68,11 @@ export async function recordFailure(ctx: GraphJobContext, jobId: string, attempt
     return current?.state === "failed" ? { kind: "fail" } : { kind: "superseded" };
   }
   // Sweep only on the transition: a completed job's outputs are its result.
-  if (step.kind === "fail") await jobEnded(ctx, jobId, []);
+  if (endsJob(step)) await jobEnded(ctx, jobId, []);
   return step;
+}
+
+/** Whether `step` fails the job. */
+function endsJob(step: NextStep): boolean {
+  return step.kind === "fail" || step.kind === "exhausted";
 }

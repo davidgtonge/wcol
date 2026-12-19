@@ -592,8 +592,12 @@ impl Combiner {
         if inputs.len() != aggs.len() {
             return Err(CombineError::Internal("an input for each aggregate"));
         }
-        if self.config.mode == CombineMode::Adaptive && can_forward(&self.config) {
-            // The Raw frames' layout these rows would take forwarded, which Adaptive weighs.
+        // The Raw layout the rows would take forwarded, which Adaptive weighs at the flush. The
+        // filling's first update's stands for the filling: a column keeps its kind through a
+        // scan, so only a presence byte a row can differ, and filling once spares each update a
+        // pass over its presence.
+        let first = self.stats.rows == self.adapt_seen;
+        if first && self.config.mode == CombineMode::Adaptive && can_forward(&self.config) {
             self.shape.fill(aggs, inputs).map_err(CombineError::Agg)?;
         }
         let (states, arena) = self

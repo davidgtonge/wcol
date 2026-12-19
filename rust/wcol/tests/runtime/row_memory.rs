@@ -67,7 +67,8 @@ fn run(sql: &str, nodes: u32, executor: Executor) -> Result<String, String> {
         .map_err(|err| format!("graph {at} {kinds:?}: {err}"))?;
         at += 1;
         Ok(GraphRun { kinds, run })
-    })?;
+    })
+    .map_err(|err| err.as_str().to_owned())?;
     Ok(ran.json)
 }
 

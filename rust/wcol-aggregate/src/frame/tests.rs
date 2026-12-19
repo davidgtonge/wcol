@@ -326,7 +326,8 @@ fn malformed_headers_and_offsets_are_rejected() {
     let keys_end = open(&payload, &s).unwrap().keys.1;
     let cases: [(&str, Edit, DecodeError); 9] = [
         ("magic", Box::new(|p| p[0] = b'P'), DecodeError::Header),
-        ("version", Box::new(|p| p[4] = 2), DecodeError::Header),
+        // Version 4 read pairs' counts, which distinct-only combiners now leave 0.
+        ("version", Box::new(|p| p[4] = 4), DecodeError::Header),
         ("flags", Box::new(|p| p[5] |= 2), DecodeError::Header),
         ("zero bytes", Box::new(|p| p[45] = 1), DecodeError::Header),
         (

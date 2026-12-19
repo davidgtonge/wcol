@@ -8,9 +8,11 @@
 //! time over the segment ([`build`]): packed when no part is a string, canonical otherwise. The combiner gives each key its group ([`Combiner::group_ids`]), then
 //! updates the rows' groups from their values, an aggregate at a time ([`Combiner::update`]), by
 //! these rules for a row: COUNT(*) counts a row; every other aggregate skips a NULL input;
-//! COUNT and COUNT(DISTINCT) count a present value, the distinct value being the key's last part;
-//! SUM, AVG, MIN and MAX take the value plus the aggregate's offset (`SUM(c + 3)`); approx distinct
-//! sketches a number, a float by its order key.
+//! COUNT counts a present value; COUNT(DISTINCT)'s value is the key's last part, and its state
+//! is never read: the reducer counts a pair once when its value is present, so a combiner of
+//! COUNT(DISTINCT)s alone updates nothing and sends counts of 0; SUM, AVG, MIN and MAX take the
+//! value plus the aggregate's offset (`SUM(c + 3)`); approx distinct sketches a number, a float
+//! by its order key.
 //!
 //! With no key, every kept row is in the one group, of the empty key: no row is keyed, and
 //! the rows take their group from the selection in one pass.

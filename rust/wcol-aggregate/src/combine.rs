@@ -574,7 +574,8 @@ impl Combiner {
     /// constant added to its values ([`crate::columns::Columns::update`]). Returns how many leading rows were
     /// applied, each wholly: fewer than all when the held states' arena is full, the rest
     /// untouched; the caller then flushes, and asks for the rest's ids again. An error is
-    /// terminal: the batch's earlier rows were applied.
+    /// terminal: the batch's earlier rows were applied. When every aggregate is a
+    /// COUNT(DISTINCT), rows update nothing ([`Schema::counts_only`]).
     pub fn update(
         &mut self,
         groups: &[u32],
@@ -598,9 +599,11 @@ impl Combiner {
             false => Ok(groups.len()),
         };
         let n = n.map_err(CombineError::Agg)?;
-        states
-            .update(&groups[..n], inputs)
-            .map_err(CombineError::Agg)?;
+        if !self.config.schema.counts_only() {
+            states
+                .update(&groups[..n], inputs)
+                .map_err(CombineError::Agg)?;
+        }
         self.stats.rows += groups[..n]
             .iter()
             .filter(|&&g| g != crate::agg::NO_GROUP)

@@ -500,7 +500,10 @@ fn utf8(bytes: &[u8]) -> Result<&str, String> {
 /// Each of `rows` rows' bytes from `write` into `bytes`, its ends after a 0 into `offsets`:
 /// `write` has the offsets of the rows before it. Room for `most` is made first: a batch
 /// larger than any before takes a new buffer, so its bytes are never copied, and the old one
-/// is freed first, so the two are never held at once.
+/// is freed first, so the two are never held at once. The room is at least a byte, so a batch
+/// of empty values points into the buffer: an unallocated one's address dangles, and glibc's
+/// AVX-512 memcmp, comparing two rows' values, faults on it even for no bytes, suppressed but
+/// slowly.
 fn write_rows(
     offsets: &mut [u32],
     bytes: &mut Vec<u8>,
@@ -509,10 +512,11 @@ fn write_rows(
     mut write: impl FnMut(usize, &mut Vec<u8>, &[u32]) -> Result<(), String>,
 ) -> Result<(), String> {
     u32::try_from(most).map_err(|_| "a batch of text past 4 GiB")?;
+    let room = most.max(1);
     bytes.clear();
-    if bytes.capacity() < most {
+    if bytes.capacity() < room {
         *bytes = Vec::new();
-        *bytes = Vec::with_capacity(most);
+        *bytes = Vec::with_capacity(room);
     }
     offsets[0] = 0;
     for row in 0..rows {

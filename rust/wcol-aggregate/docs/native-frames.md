@@ -58,7 +58,7 @@ at a time as the scan's columns hold them (`src/raw.rs`).
 As built (`src/frame.rs`), little-endian throughout:
 
 ```text
-header     48 bytes: "V2PF", version 4, flags (bit 0: ranked, bit 1: raw), 2 zero bytes,
+header     48 bytes: "V2PF", version 5, flags (bit 0: ranked, bit 1: raw), 2 zero bytes,
            schema fingerprint u64, limit u32, offset u32, passed_rows u64,
            rows u32, key_bytes u32, sketch_bytes u32 (Raw: input bytes), 4 zero bytes
 rows       States only: rows × row_words u64, as `agg` lays them out

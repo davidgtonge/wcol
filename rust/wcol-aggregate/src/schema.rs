@@ -14,8 +14,9 @@ use crate::run;
 use crate::stream::MAX_PAYLOAD;
 use crate::{ConfigError, Invalid};
 
-/// The wire kind of `COUNT(DISTINCT col)`: in a partial, a count of the non-NULL rows of each
-/// (group, value) pair, the value being the last key part.
+/// The wire kind of `COUNT(DISTINCT col)`: in a partial, the state of each (group, value) pair,
+/// the value being the last key part. It is a count nothing reads: a pair counts once when its
+/// value is present, so a combiner whose every aggregate is one leaves it 0 ([`crate::fold`]).
 pub const COUNT_DISTINCT: u8 = 7;
 
 const KIND_COUNT_STAR: u8 = 0;
@@ -302,6 +303,13 @@ impl Schema {
     /// Whether rows are (group, value) pairs, which the reducer folds into groups to output.
     pub fn pairs(&self) -> bool {
         matches!(self.keys, Keys::Pairs { .. })
+    }
+
+    /// Whether rows are pairs whose every aggregate is a COUNT(DISTINCT): a pair's key is all
+    /// it counts, so its rows update no state, and a group's row is its pairs whose value is
+    /// present, counted in each word ([`crate::fold`]).
+    pub(crate) fn counts_only(&self) -> bool {
+        self.pairs() && self.specs.iter().all(|spec| spec.kind == COUNT_DISTINCT)
     }
 
     pub(crate) fn keys(&self) -> &Keys {

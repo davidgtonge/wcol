@@ -224,22 +224,32 @@ pub fn plan_sql(sql: &str, footer: &Plan) -> WcolResult<(WcolLogicalPlan, Vec<Ou
             integer: wcol_parquet::physical_type::is_integer(leaf.physical),
         })
         .collect();
-    plan_query(&query, &columns).map_err(|err| WcolError::from(err).context(unsupported))
+    // Only what the planner does not run is unsupported: a column the table lacks is the request's.
+    plan_query(&query, &columns).map_err(|err| {
+        let error = WcolError::from(err);
+        match error.class() {
+            ErrorClass::Refused => error.context(unsupported),
+            ErrorClass::BadInput | ErrorClass::Retryable | ErrorClass::Bug => error,
+        }
+    })
 }
 
 /// The schema every object shares: the first footer's, once each object's columns match it.
 pub(crate) fn same_schema<'a>(objects: &[(&str, &'a Plan)]) -> WcolResult<&'a Plan> {
-    let bad_input = |message: String| WcolError::new(ErrorClass::BadInput, message);
     let [(_, first), rest @ ..] = objects else {
-        return Err(bad_input("a table needs at least one object".into()));
+        return Err(WcolError::new(
+            ErrorClass::BadInput,
+            "a table needs at least one object",
+        ));
     };
     if let Some((id, _)) = rest
         .iter()
         .find(|(_, footer)| footer.leaves != first.leaves)
     {
-        return Err(bad_input(format!(
-            "object {id} has a different schema from the table's first object"
-        )));
+        return Err(WcolError::new(
+            ErrorClass::BadInput,
+            format!("object {id} has a different schema from the table's first object"),
+        ));
     }
     Ok(first)
 }

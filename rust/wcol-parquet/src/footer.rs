@@ -55,6 +55,9 @@ pub enum Unsupported {
     Physical(i32),
     /// A codec the scanner does not decompress, by its Thrift code.
     Codec(i32),
+    /// A codec this build was compiled without: gzip without the `gzip` feature. Raised when a
+    /// scan opens, since a planner without it may still size the scan.
+    NotBuilt(Codec),
 }
 
 /// A leaf column, as the schema declares it.

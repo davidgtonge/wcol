@@ -41,7 +41,7 @@ fn gzip_chunks_are_sized_in_every_build_and_scanned_exactly_with_the_feature() {
         let refused = Error::Unsupported {
             column: 0,
             row_group: Some(0),
-            why: Unsupported::Codec(2),
+            why: Unsupported::NotBuilt(Codec::Gzip),
         };
         assert_eq!(scan.err(), Some(refused));
     }

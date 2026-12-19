@@ -291,7 +291,7 @@ What joining the engine asked of the crate, built
   footer alone, as a planner must, and says whether any column claims the string buffer. The
   examples' footer sizing is now this function.
 - **gzip is the `gzip` feature,** on by default so the crate's own tests cover it. Without it,
-  a gzip chunk is `Unsupported::Codec(2)`, an error when a scan opens; the tests that read
+  a gzip chunk is `Unsupported::NotBuilt(Gzip)`, an error when a scan opens; the tests that read
   gzip files need the feature, and `tests/gzip_feature.rs` checks both builds.
 - **Numbers as dictionary ids** (the plan's decision 2). An output's mode, values or ids, is
   the output's, not only byte arrays': a batch starts in the mode of its first page. Byte

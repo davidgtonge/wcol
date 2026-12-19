@@ -655,7 +655,7 @@ fn check_decodes(footer: &Footer, columns: &[usize]) -> Result<(), Error> {
                     return Err(Error::Unsupported {
                         column,
                         row_group: Some(row_group),
-                        why: Unsupported::Codec(codec.code()),
+                        why: Unsupported::NotBuilt(codec),
                     });
                 }
             }

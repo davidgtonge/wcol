@@ -4226,7 +4226,7 @@ fn rows_that_hardly_repeat_bypass_the_lookup_and_rebuild_alike() {
                 .collect()
         };
         // Frames of 10 rows of 50 keys repeat within a 40-group table's filling, but under
-        // half of its rows find their group: they append, as unique rows do, but for the
+        // a quarter of its rows find their group: they append, as unique rows do, but for the
         // fillings that measure again.
         let unique = snaps(6, 150, 1 << 30);
         let repeating = snaps(60, 10, 50);

@@ -21,11 +21,11 @@
 use crate::table::Find;
 
 /// A reducer's receiving filling that saves under one byte in this many has the next fillings
-/// append: a half. What it appends it spills, and a rebuild combines it again in a table near
+/// append: a quarter. What it appends it spills, and a rebuild combines it again in a table near
 /// the cache: a key found while receiving is found in a table its worker shares with many
-/// reducers, mostly out of cache, so it pays only when most rows find their group. Such a
+/// reducers, mostly out of cache, so it pays only when many rows find their group. Such a
 /// filling also stops the table growing past its preferred size ([`pays`]).
-pub(crate) const RECEIVING: u64 = 2;
+pub(crate) const RECEIVING: u64 = 4;
 
 /// Fillings appended before one finds groups by key again.
 const APPENDED: u32 = 8;
@@ -101,16 +101,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_filling_saving_under_half_appends_the_next_eight_then_measures_again() {
+    fn a_filling_saving_under_a_quarter_appends_the_next_eight_then_measures_again() {
         let by_key = |brought, saved| Intake::ByKey { brought, saved };
-        let mut i = next(by_key(10_000, 4_999), RECEIVING);
+        let mut i = next(by_key(10_000, 2_499), RECEIVING);
         let mut appended = 0;
         while i.find() == Find::Append {
             appended += 1;
             i = next(i, RECEIVING);
         }
         assert_eq!((appended, i), (APPENDED, Intake::FIRST));
-        assert_eq!(next(by_key(10_000, 5_000), RECEIVING), Intake::FIRST);
+        assert_eq!(next(by_key(10_000, 2_500), RECEIVING), Intake::FIRST);
         assert_eq!(next(Intake::FIRST, RECEIVING), Intake::FIRST);
         // Another threshold: a tenth.
         assert_eq!(next(by_key(10_000, 999), 10).find(), Find::Append);
@@ -120,8 +120,8 @@ mod tests {
     #[test]
     fn only_a_filling_whose_finds_save_its_share_pays_for_a_larger_table() {
         let by_key = |brought, saved| Intake::ByKey { brought, saved };
-        assert!(pays(by_key(10_000, 5_000), RECEIVING));
-        assert!(!pays(by_key(10_000, 4_999), RECEIVING));
+        assert!(pays(by_key(10_000, 2_500), RECEIVING));
+        assert!(!pays(by_key(10_000, 2_499), RECEIVING));
         assert!(pays(Intake::FIRST, RECEIVING));
         assert!(!pays(Intake::Append { more: 3 }, RECEIVING));
     }

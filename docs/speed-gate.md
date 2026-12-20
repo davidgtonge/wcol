@@ -87,8 +87,8 @@ it adds runner minutes, not waiting.
     such pair into a joined block, and Q7's count grew 1.9%. Its callgrind count, and its count
     without chasing, grew 0.01%.
 - **Instructions are CI's.** They come from x86-64 with AVX2, where glibc and `memchr` choose their
-  AVX2 code.
-  - On arm64, or under qemu's x86 emulation, which has no AVX, the counts differ.
+  AVX2 code, and from a build for x86-64-v3 (`rust/.cargo/config.toml`).
+  - On arm64 the counts differ, and an x86 emulator without AVX2 cannot run the build.
   - On every AVX2 host, valgrind shows the program one fixed Intel model, taking only F16C, RDRAND
     and RDSEED from the host. So GitHub's AMD and Intel runners should count alike; the first CI
     runs confirm it.
@@ -151,6 +151,6 @@ times WCOL against DuckDB on 100M rows on both architectures.
   can grow back into the room they left, and still pass.
 - **Rewrite the whole baseline** when any of these change:
   - the script's queries, hints or counters;
-  - `rust/rust-toolchain.toml`;
+  - `rust/rust-toolchain.toml`, or the target CPU in `rust/.cargo/config.toml`;
   - the runner image's valgrind or glibc;
   - the `mimalloc` crate, whose code every allocation runs.

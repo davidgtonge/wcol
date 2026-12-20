@@ -2,6 +2,7 @@
 //! per node slot and the tasks the plan's shape runs after them, or (for a footer-only count)
 //! the finished answer. Placement, reads and the shape all come from [`lower_to_physical`].
 
+use crate::plan::column_types::check_read;
 use crate::plan::derived_keys::derive_keys;
 use crate::plan::execution_graph::{
     build_aggregate_graph, build_hash_graph, build_parquet_parts, build_range_sort_graph,
@@ -16,8 +17,7 @@ use crate::plan::refusal::Refusal;
 use crate::plan::result::{export_steps, finalize_steps, result_columns, row_frames, row_steps};
 use crate::plan::scans::{best_units_first, node_scans, scan_output, top_k_ranges};
 use crate::plan::sql_parser::{break_ties_at_limit, parse_sql_v0, plan_query, Column, OutputItem};
-use wcol_data::catalog::CatalogColumn;
-use wcol_data::catalog::ColumnKind;
+use wcol_data::catalog::{CatalogColumn, ColumnKind, Logical};
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_data::OwnedWcolBatch;
 use wcol_exec::program::compute::{ColumnExpr, Computed};
@@ -65,6 +65,7 @@ pub fn catalog_from_footers(objects: &[(&str, &Plan)]) -> Vec<CatalogColumn> {
             },
             physical: leaf.physical,
             type_length: leaf.type_length.unwrap_or(-1),
+            logical: leaf.logical,
             max_def: leaf.max_def,
             max_rep: leaf.max_rep,
             null_free,
@@ -101,6 +102,7 @@ fn row_id_catalog_column() -> CatalogColumn {
         kind: ColumnKind::Number,
         physical: wcol_parquet::physical_type::INT64,
         type_length: 0,
+        logical: Logical::None,
         max_def: 0,
         max_rep: 0,
         null_free: true,
@@ -121,6 +123,7 @@ fn computed_catalog_column(expr: &ColumnExpr, input: Option<&CatalogColumn>) -> 
         kind: expr.kind(),
         physical,
         type_length: 0,
+        logical: Logical::None,
         ..input.cloned().unwrap_or(int64)
     };
     match expr {
@@ -168,6 +171,7 @@ pub fn plan_query_job(
     }
     let footer = same_schema(objects)?;
     let (logical, output) = plan_sql(sql, footer).map_err(|err| err.context("sql"))?;
+    check_read(&logical.columns, objects)?;
     let logical =
         break_ties_at_limit(logical, &output).map_err(|err| WcolError::from(err).context("sql"))?;
     let table = Table::new(&logical.table, objects)?;

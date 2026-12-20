@@ -13,6 +13,7 @@
 
 use std::collections::BTreeSet;
 
+use crate::plan::column_types::check_read;
 use crate::plan::execution_graph::{build_row_graph, row_root_program, ExecutionPlan, TaskWork};
 use crate::plan::logical::{Body, Limit, WcolLogicalPlan};
 use crate::plan::physical_plan::PhysicalPlannerConfig;
@@ -171,6 +172,7 @@ fn late_query<'a>(
 ) -> WcolResult<Option<Late<'a>>> {
     let footer = same_schema(objects)?;
     let (logical, output) = plan_sql(sql, footer)?;
+    check_read(&logical.columns, objects)?;
     let row_id = footer.leaves.len() as u32;
     let Some(query) = row_topk(&logical, row_id) else {
         return Ok(None);

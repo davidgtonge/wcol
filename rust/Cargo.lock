@@ -291,6 +291,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "lz4_flex"
+version = "0.11.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "13591d77a9b6d941f7e6fcade7f9dfd9e801308752bde50c0a9bb5852778c22c"
+
+[[package]]
 name = "memchr"
 version = "2.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -554,6 +560,7 @@ dependencies = [
 name = "wcol-aggregate"
 version = "0.1.0"
 dependencies = [
+ "lz4_flex",
  "wcol-data",
  "wcol-predicate",
  "xxhash-rust",

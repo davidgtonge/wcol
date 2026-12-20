@@ -203,6 +203,13 @@ fn lab_dims(r: &Reducer) {
     });
 }
 
+/// Lab: whether spill blocks' payloads are stored as LZ4 when that saves a sixteenth,
+/// `WCOL_LAB_LZ4=1`.
+pub(crate) fn lab_lz4() -> bool {
+    static LZ4: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    lab_knob("WCOL_LAB_LZ4", &LZ4) == 1
+}
+
 /// Lab: bits of a digit, `WCOL_LAB_BITS` (4 to 6), 4 unset.
 fn lab_bits() -> u8 {
     static BITS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
@@ -488,6 +495,11 @@ pub(crate) fn start_spill(r: &mut Reducer, then: Then, widen: Option<Widen>) -> 
     if r.ws.spill.is_empty() {
         lab_dims(r);
         r.ws.spill = filled(r.config.io_bytes, 0).map_err(|_| Error::OutOfMemory)?;
+        if lab_lz4() {
+            let room = room(r);
+            r.ws.zip = filled(run::zip_len(room), 0).map_err(|_| Error::OutOfMemory)?;
+            r.ws.unzip = filled(room, 0).map_err(|_| Error::OutOfMemory)?;
+        }
         let most = most_partitions(&r.config.schema);
         r.partitions
             .try_reserve_exact(most)
@@ -702,7 +714,11 @@ pub(crate) fn spill(
         table.states().gather(c, ids, region);
     }
     let place = run.bytes + at as u64 - ws.starts[p];
-    let filled = at + run::finish(block, place, shape, fill);
+    let len = run::finish(block, place, shape, fill);
+    let filled = match ws.zip.is_empty() {
+        true => at + len,
+        false => at + run::zip(block, len, place, &mut ws.zip),
+    };
     let spilled = &mut r.stats.spill.spilled;
     spilled.records += groups as u64;
     spilled.bytes += filled as u64;
@@ -858,7 +874,8 @@ pub(crate) fn rebuild(r: &mut Reducer) -> Result<(), Error> {
     let b = r.rebuild.as_mut().ok_or(NO_REBUILD)?;
     let unread = &r.ws.read[b.cursor.pos..b.cursor.end];
     let place = run::place(b.cursor);
-    match run::next(unread, place, b.cursor.fetched < segment.bytes, shape, room) {
+    let more = b.cursor.fetched < segment.bytes;
+    match run::next_in(unread, place, more, shape, room, &mut r.ws.unzip) {
         Next::Block(block) => b.cursor.block = block,
         Next::Refill => read_segment(r)?,
         Next::Exhausted => {
@@ -1030,7 +1047,10 @@ fn decode_block(r: &mut Reducer) -> Result<(), Error> {
     let n = cursor.block.n;
     let to = (from + r.dims.frame_rows).min(n);
     let ws = &mut r.ws;
-    let block = &ws.read[cursor.pos..cursor.pos + cursor.block.len];
+    let block = match cursor.block.decoded {
+        Some(len) => &ws.unzip[..len],
+        None => &ws.read[cursor.pos..cursor.pos + cursor.block.len],
+    };
     let widths = &ws.widths[READ * columns.columns()..][..columns.columns()];
     let sketches = &block[run::sketch_bytes(block, shape, n)];
     for (j, i) in (from..to).enumerate() {
@@ -1064,7 +1084,10 @@ fn apply_block(r: &mut Reducer) -> Result<(), Error> {
     let (cursor, (start, end)) = (b.cursor, b.decoded);
     let (from, to, n) = (b.next - start, end - start, cursor.block.n);
     let ws = &mut r.ws;
-    let block = &ws.read[cursor.pos..cursor.pos + cursor.block.len];
+    let block = match cursor.block.decoded {
+        Some(len) => &ws.unzip[..len],
+        None => &ws.read[cursor.pos..cursor.pos + cursor.block.len],
+    };
     let batch = Batch {
         key_offsets: &ws.key_offsets[from..=to],
         keys: &block[run::keys(block, shape, n)],

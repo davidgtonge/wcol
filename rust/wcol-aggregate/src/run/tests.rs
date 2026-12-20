@@ -150,7 +150,11 @@ fn a_block_holds_its_groups() {
             let len = exact.len();
             assert_eq!(
                 next(&exact, 0, false, shape, ROOM),
-                Next::Block(Block { n, len })
+                Next::Block(Block {
+                    n,
+                    len,
+                    decoded: None
+                })
             );
             assert_eq!(taken(&exact, shape, n), groups, "{shape:?} {n}");
             let var: usize = groups.iter().map(|g| varying_of(shape, g)).sum();
@@ -412,5 +416,33 @@ fn held_bytes_frame_as_their_kinds_a_text_where_the_shape_has_one() {
         [sparse(1), longer].concat(),
     ] {
         assert_eq!(checked(shape, &group(bad)), Next::Corrupt);
+    }
+}
+
+/// Lab (`WCOL_LAB_LZ4`): a block stored as LZ4 decodes to the groups stored raw, at its place,
+/// and one that LZ4 cannot shrink by a sixteenth stays raw.
+#[test]
+fn an_lz4_block_holds_the_groups_of_its_raw_one() {
+    for shape in shapes() {
+        for n in [1, 7, 60] {
+            let groups = groups(shape, n, n as u64, true);
+            let raw = gathered(shape, &groups, ROOM, 5);
+            let mut block = raw.clone();
+            block.resize(ROOM, 0);
+            let mut out = vec![0; zip_len(ROOM)];
+            let len = zip(&mut block, raw.len(), 5, &mut out);
+            block.truncate(len);
+            let mut decoded = vec![0; ROOM];
+            match next_in(&block, 5, false, shape, ROOM, &mut decoded) {
+                Next::Block(b) if len < raw.len() => {
+                    let at = b.decoded.expect("decoded");
+                    assert_eq!(b.len, len);
+                    assert_eq!(taken(&decoded[..at], shape, n), groups, "{shape:?} {n}");
+                }
+                Next::Block(b) => assert_eq!((b.decoded, block), (None, raw)),
+                got => panic!("{shape:?} {n}: {got:?}"),
+            }
+            assert_eq!(next_in(&block, 6, false, shape, ROOM, &mut decoded), Next::Corrupt);
+        }
     }
 }

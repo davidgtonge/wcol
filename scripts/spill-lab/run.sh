@@ -8,18 +8,19 @@
 #
 # Env: NB_MAIN, NB_LAB (native_bench), QUERIES (Q4,Q35,...), RUNS (timed runs a process),
 # BUDGETS (GiB, fractions allowed; each a round of its own, tagged with it), CONFIGS (of main,
-# A, B5, B6, AB6). The lab's reducers write their sizes to dims/<tag>.txt.
+# unset, A, B5, B6, AB6, LZ4). The lab's reducers write their sizes to dims/<tag>.txt.
 set -u
 hits=$1 out=$2
 mkdir -p "$out/res" "$out/log" "$out/dims"
 read -r -a configs <<< "${CONFIGS:-main A B6 AB6}"
 knobs() {
   case $1 in
-    main) ;;
+    main | unset) ;;
     A) echo WCOL_LAB_RESERVE=1 ;;
     B5) echo WCOL_LAB_BITS=5 ;;
     B6) echo WCOL_LAB_BITS=6 ;;
     AB6) echo WCOL_LAB_RESERVE=1 WCOL_LAB_BITS=6 ;;
+    LZ4) echo WCOL_LAB_LZ4=1 ;;
     *) echo "unknown config $1" >&2; exit 1 ;;
   esac
 }

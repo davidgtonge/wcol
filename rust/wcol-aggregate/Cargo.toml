@@ -11,6 +11,8 @@ publish = false
 wcol-data = { path = "../wcol-data" }
 # The sketch hash: every worker's sketches, and the recorded answers, hash values with xxh3.
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
+# Lab (spill-lab, not for merge): spill blocks' LZ4 encoding, its safe encoder and decoder.
+lz4_flex = { version = "0.11", default-features = false, features = ["safe-encode", "safe-decode"] }
 
 [dev-dependencies]
 wcol-predicate = { path = "../wcol-predicate" }

@@ -2,8 +2,9 @@ name: Spill lab
 
 # Lab, not for merge (branch spill-lab): origin/main's native_bench against this branch's under
 # env knobs (A: kept blocks leave a table's room for the rebuilds, WCOL_LAB_RESERVE; B: a wider
-# fan-out, WCOL_LAB_BITS), each query run by every config in turn on one runner, on full hits
-# (scripts/spill-lab/run.sh), fastest of RUNS a process.
+# fan-out, WCOL_LAB_BITS; LZ4 spill blocks, WCOL_LAB_LZ4), each query run by every config in turn
+# on one runner, on full hits (scripts/spill-lab/run.sh), fastest of RUNS a process. This round
+# checks every config's answers against the cached oracle at 1 GiB, one run each.
 on:
   pull_request:
     types: [opened, synchronize, reopened]
@@ -28,11 +29,11 @@ jobs:
           - runner: ubuntu-24.04-arm
             arch: arm64
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 350
+    timeout-minutes: 120
     env:
       HITS_URL: https://datasets.clickhouse.com/hits_compatible/hits.parquet
       QUERIES: Q16,Q18,Q32,Q33,Q34,Q4,Q8,Q9,Q15,Q35,Q7,Q10,Q36
-      MAIN: 79130a77
+      MAIN: a8093bca
     steps:
       - uses: actions/checkout@v4
         with:
@@ -70,9 +71,9 @@ jobs:
         env:
           NB_MAIN: ${{ runner.temp }}/nb-main
           NB_LAB: ${{ runner.temp }}/nb-lab
-          RUNS: "3"
-          BUDGETS: "1 2 12 0.5"
-          CONFIGS: "main A B5 B6 AB6"
+          RUNS: "1"
+          BUDGETS: "1"
+          CONFIGS: "main unset A B6 B5 LZ4"
         run: bash scripts/spill-lab/run.sh "$RUNNER_TEMP/hits.parquet" lab-out
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}

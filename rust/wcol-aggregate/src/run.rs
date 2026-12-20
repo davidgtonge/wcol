@@ -111,8 +111,18 @@ impl Shape {
 pub const HEAD: usize = 13;
 /// Bytes of a key's hash.
 const HASH: usize = 8;
-/// The only encoding: the payload as laid out.
+/// The payload as laid out.
 const RAW: u8 = 0;
+/// Lab (spill-lab, `WCOL_LAB_LZ4`): the payload's raw length, then the LZ4 block of it.
+const LZ4: u8 = 1;
+/// Bytes the LZ4 encoder allocates for its table, each time it compresses 64 KiB or more.
+pub const LZ4_TABLE: usize = 16 << 10;
+
+/// Bytes [`zip`]'s output buffer takes for payloads of at most `room` bytes: room for the
+/// longest output one can give (`lz4_flex::block::get_maximum_output_size`).
+pub fn zip_len(room: usize) -> usize {
+    room.saturating_add(room / 10 + 20)
+}
 
 /// The bytes of a block of one group whose key is `key` bytes and sketches `sketch_bytes`; for
 /// the longest of each, the least room a block needs.
@@ -148,6 +158,8 @@ fn at(shape: Shape, n: usize) -> At {
 pub struct Block {
     pub n: usize,
     pub len: usize,
+    /// An LZ4 block's length decoded, head included: its groups lie in the decode buffer.
+    pub decoded: Option<usize>,
 }
 
 /// The end of group `i`'s part of the bytes whose ends lie at `ends`.
@@ -243,6 +255,18 @@ pub enum Next {
 /// What `unread`, `place` bytes into its segment, starts with: `more` when the segment has bytes
 /// not yet read, `room` the most bytes a block takes.
 pub fn next(unread: &[u8], place: u64, more: bool, shape: Shape, room: usize) -> Next {
+    next_in(unread, place, more, shape, room, &mut [])
+}
+
+/// [`next`], an LZ4 block decoded into `decoded`, which holds a block of `room` bytes.
+pub fn next_in(
+    unread: &[u8],
+    place: u64,
+    more: bool,
+    shape: Shape,
+    room: usize,
+    decoded: &mut [u8],
+) -> Next {
     let Some(head) = unread.get(..HEAD) else {
         return match (more, unread.is_empty()) {
             (true, _) => Next::Refill,
@@ -251,7 +275,7 @@ pub fn next(unread: &[u8], place: u64, more: bool, shape: Shape, room: usize) ->
         };
     };
     let (n, payload) = (le_u32(head, 4) as usize, le_u32(head, 8) as usize);
-    if n == 0 || head[12] != RAW || payload > room.saturating_sub(HEAD) {
+    if n == 0 || head[12] > LZ4 || payload > room.saturating_sub(HEAD) {
         return Next::Corrupt;
     }
     let Some(b) = unread.get(..HEAD + payload) else {
@@ -260,9 +284,55 @@ pub fn next(unread: &[u8], place: u64, more: bool, shape: Shape, room: usize) ->
             false => Next::Corrupt,
         };
     };
-    match placed(check(&b[4..]), place) == le_u32(head, 0) && framed(b, shape, n) {
-        true => Next::Block(Block { n, len: b.len() }),
+    if placed(check(&b[4..]), place) != le_u32(head, 0) {
+        return Next::Corrupt;
+    }
+    let (block, decoded) = match head[12] {
+        RAW => (b, None),
+        _ => match decode(&b[HEAD..], room, decoded) {
+            Some(len) => (&decoded[..len], Some(len)),
+            None => return Next::Corrupt,
+        },
+    };
+    match framed(block, shape, n) {
+        true => Next::Block(Block {
+            n,
+            len: b.len(),
+            decoded,
+        }),
         false => Next::Corrupt,
+    }
+}
+
+/// Decode the LZ4 `payload` into `decoded`, after a head's bytes: the decoded block's length,
+/// head included, when the payload is a raw length and an LZ4 block of that many bytes, and a
+/// block of that length takes at most `room` bytes.
+fn decode(payload: &[u8], room: usize, decoded: &mut [u8]) -> Option<usize> {
+    let len = HEAD + le_u32(payload.get(..4)?, 0) as usize;
+    let out = decoded.get_mut(HEAD..len).filter(|_| len <= room)?;
+    match lz4_flex::block::decompress_into(&payload[4..], out) {
+        Ok(raw) if HEAD + raw == len => Some(len),
+        _ => None,
+    }
+}
+
+/// Store the payload of the block [`finish`] closed in `block[..len]`, `place` bytes into its
+/// segment, as LZ4 through `zip` ([`zip_len`]) when that saves a sixteenth of it or more, and
+/// write its head again: the block's length.
+pub fn zip(block: &mut [u8], len: usize, place: u64, zip: &mut [u8]) -> usize {
+    let payload = len - HEAD;
+    match lz4_flex::block::compress_into(&block[HEAD..len], zip) {
+        Ok(z) if 4 + z <= payload - payload / 16 => {
+            block[HEAD..HEAD + 4].copy_from_slice(&(payload as u32).to_le_bytes());
+            block[HEAD + 4..HEAD + 4 + z].copy_from_slice(&zip[..z]);
+            let len = HEAD + 4 + z;
+            block[8..12].copy_from_slice(&((len - HEAD) as u32).to_le_bytes());
+            block[12] = LZ4;
+            let check = placed(check(&block[4..len]), place);
+            block[..4].copy_from_slice(&check.to_le_bytes());
+            len
+        }
+        _ => len,
     }
 }
 

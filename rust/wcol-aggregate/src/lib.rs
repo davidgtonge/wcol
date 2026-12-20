@@ -896,6 +896,9 @@ struct Workspace {
     /// One spill write: a block, after its segment's header for a segment's first. Empty until
     /// the first spill.
     spill: Box<[u8]>,
+    /// Lab (`WCOL_LAB_LZ4`): a block's LZ4 output, and an LZ4 block decoded. Empty unless set.
+    zip: Box<[u8]>,
+    unzip: Box<[u8]>,
     /// The read buffer, holding a segment's header and a longest block. Empty until the first
     /// rebuild.
     read: Box<[u8]>,
@@ -996,8 +999,13 @@ impl Reducer {
     /// its spills write, at its most.
     pub fn spill_bytes(config: &Config) -> Result<usize, ConfigError> {
         let partitions = spill::most_partitions(&config.schema);
+        // Lab (`WCOL_LAB_LZ4`): the LZ4 output and decode buffers, and the encoder's table.
+        let lz4 = match spill::lab_lz4() {
+            true => run::zip_len(config.io_bytes) + config.io_bytes + run::LZ4_TABLE,
+            false => 0,
+        };
         add(
-            mul(2, config.io_bytes)?,
+            add(mul(2, config.io_bytes)?, lz4)?,
             mul(partitions, size_of::<spill::Partition>())?,
         )
     }
@@ -1044,6 +1052,8 @@ impl Reducer {
             starts: [0; spill::MOST_FAN],
             shared: [spill::Shared::Empty; spill::MOST_FAN],
             spill: Box::default(),
+            zip: Box::default(),
+            unzip: Box::default(),
             read: Box::default(),
             held: Group::new(Some(held_key(&dims)), s)?,
             folded: Group::new(dims.folded_key, s)?,

@@ -70,6 +70,7 @@ import path from "node:path";
 import { clickbenchQueries } from "./clickbench-catalog.ts";
 import { duckSql, oracleFor, rowsMatch } from "./clickbench-oracle.ts";
 import { asText, assert, ROOT } from "./harness.ts";
+import { launcher, type Usage } from "./launch.ts";
 
 const GIB = 1024 ** 3;
 const RUNS = Number(process.env.RUNS ?? 2);
@@ -86,16 +87,6 @@ const REMOTE = "https://datasets.clickhouse.com/hits_compatible/hits.parquet";
 const CACHE = process.env.ORACLE_CACHE ?? path.join(ROOT, "data/oracle-cache");
 const SPILL_ROOT = process.env.SPILL_ROOT ?? path.join(os.tmpdir(), "native-vs-duckdb");
 
-/** What the OS counted for a process that has exited. */
-type Usage = {
-  status: number;
-  footprintPeakBytes: number | null;
-  maxRssBytes: number;
-  writtenBytes: number;
-  diskWrittenBytes: number;
-  diskReadBytes: number;
-};
-
 type Watched = {
   stdout: string;
   stderr: string;
@@ -104,74 +95,6 @@ type Watched = {
   tempPeakBytes: number;
   wallMs: number;
 };
-
-/**
- * Runs a command, waits for it to exit without reaping it, reads the OS's counts for it, then
- * reaps it and writes its usage as JSON to the path it was given first.
- */
-const LAUNCH_C = String.raw`
-#include <spawn.h>
-#include <stdio.h>
-#include <string.h>
-#include <sys/resource.h>
-#include <sys/wait.h>
-#ifdef __APPLE__
-#include <libproc.h>
-#endif
-extern char **environ;
-
-/* The exited, unreaped pid's footprint peak (-1 where the OS keeps none), and the bytes it
-   wrote, wrote to storage and read from storage. */
-static int counts(pid_t pid, long long *footprint, unsigned long long io[3]) {
-#ifdef __APPLE__
-  struct rusage_info_v4 ri;
-  if (proc_pid_rusage(pid, RUSAGE_INFO_V4, (rusage_info_t *)&ri) != 0) return -1;
-  *footprint = (long long)ri.ri_lifetime_max_phys_footprint;
-  io[0] = ri.ri_logical_writes, io[1] = ri.ri_diskio_byteswritten, io[2] = ri.ri_diskio_bytesread;
-#else
-  char path[64], name[32];
-  unsigned long long value;
-  snprintf(path, sizeof path, "/proc/%d/io", (int)pid);
-  FILE *in = fopen(path, "r");
-  if (!in) return -1;
-  while (fscanf(in, " %31[^:]: %llu", name, &value) == 2) {
-    if (!strcmp(name, "wchar")) io[0] = value;
-    else if (!strcmp(name, "write_bytes")) io[1] = value;
-    else if (!strcmp(name, "read_bytes")) io[2] = value;
-  }
-  fclose(in);
-  *footprint = -1;
-#endif
-  return 0;
-}
-
-int main(int argc, char **argv) {
-  if (argc < 3) return 2;
-  pid_t pid;
-  if (posix_spawnp(&pid, argv[2], NULL, NULL, argv + 2, environ) != 0) { perror("spawn"); return 127; }
-  siginfo_t info;
-  if (waitid(P_PID, pid, &info, WEXITED | WNOWAIT) != 0) { perror("waitid"); return 127; }
-  long long footprint;
-  unsigned long long io[3] = {0, 0, 0};
-  if (counts(pid, &footprint, io) != 0) { perror("counts"); return 127; }
-  int status;
-  struct rusage ru;
-  if (wait4(pid, &status, 0, &ru) != pid) { perror("wait4"); return 127; }
-#ifdef __APPLE__
-  long long maxRss = ru.ru_maxrss; /* bytes */
-#else
-  long long maxRss = ru.ru_maxrss * 1024LL; /* KiB */
-#endif
-  char peak[24] = "null";
-  if (footprint >= 0) snprintf(peak, sizeof peak, "%lld", footprint);
-  FILE *out = fopen(argv[1], "w");
-  if (!out) { perror("report"); return 127; }
-  fprintf(out, "{\"status\":%d,\"footprintPeakBytes\":%s,\"maxRssBytes\":%lld,\"writtenBytes\":%llu,\"diskWrittenBytes\":%llu,\"diskReadBytes\":%llu}\n",
-    WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status), peak, maxRss, io[0], io[1], io[2]);
-  fclose(out);
-  return 0;
-}
-`;
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 const mib = (bytes: number) => (bytes / 2 ** 20).toFixed(0);
@@ -211,17 +134,6 @@ function fresh(dir: string): string {
   fs.rmSync(dir, { recursive: true, force: true });
   fs.mkdirSync(dir, { recursive: true });
   return dir;
-}
-
-/** The launcher, compiled once into the build directory. */
-function launcher(target: string): string {
-  const source = path.join(target, "rusage-launch.c");
-  const bin = path.join(target, "rusage-launch");
-  if (!fs.existsSync(source) || fs.readFileSync(source, "utf8") !== LAUNCH_C || !fs.existsSync(bin)) {
-    fs.writeFileSync(source, LAUNCH_C);
-    execFileSync("cc", ["-O2", "-o", bin, source], { stdio: "inherit" });
-  }
-  return bin;
 }
 
 /**

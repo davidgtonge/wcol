@@ -796,9 +796,10 @@ fn parse_with_and_nested_queries() {
 }
 
 /// A grouped query's windows read its groups from the grouped query nested in it, each value a
-/// window reads a column there: the query as if so written.
+/// window reads a column there; an expression over a window reads the window from the row
+/// query nested in it. Each is the query as if so written.
 #[test]
-fn windows_over_groups_are_split_from_them_into_a_nested_query() {
+fn windows_over_groups_and_values_over_windows_are_split_into_nested_queries() {
     let same = |split: &str, nested: &str| {
         assert_eq!(
             parse_sql_v0(split).unwrap(),
@@ -814,11 +815,23 @@ fn windows_over_groups_are_split_from_them_into_a_nested_query() {
          ORDER BY c DESC, \"#g0\") AS r FROM (SELECT k, COUNT(*) AS c, SUM(x) AS \"#g0\" FROM t \
          WHERE x > 0 GROUP BY k HAVING COUNT(*) > 1) ORDER BY k, r LIMIT 5",
     );
+    same(
+        "SELECT a, a / SUM(a) OVER (PARTITION BY b) AS s, RANK() OVER (ORDER BY a) AS r \
+         FROM t AS u ORDER BY u.c",
+        "SELECT a, a / \"#w0\" AS s, \"#w1\" AS r FROM (SELECT a, u.c, SUM(a) OVER (PARTITION \
+         BY b) AS \"#w0\", RANK() OVER (ORDER BY a) AS \"#w1\" FROM t AS u) AS u ORDER BY u.c",
+    );
+    same(
+        "SELECT k, COUNT(*) * 2 / SUM(COUNT(*)) OVER () AS share FROM t GROUP BY k",
+        "SELECT k, \"#g0\" / \"#w0\" AS share FROM (SELECT k, \"#g0\", SUM(\"#g1\") OVER () AS \
+         \"#w0\" FROM (SELECT k, COUNT(*) * 2 AS \"#g0\", COUNT(*) AS \"#g1\" FROM t GROUP BY k))",
+    );
     // A window or a value it cannot name stays where it is written, for the planner to refuse.
     for written in [
         "SELECT k, ROW_NUMBER() OVER (ORDER BY COUNT(*)) FROM t GROUP BY k",
         "SELECT COUNT(*), ROW_NUMBER() OVER () AS r FROM t GROUP BY k",
-        "SELECT k, COUNT(*) / SUM(COUNT(*)) OVER () AS s FROM t GROUP BY k",
+        "SELECT a + SUM(a) OVER () FROM t",
+        "SELECT *, a / SUM(a) OVER () AS s FROM t",
         "SELECT k, ROW_NUMBER() OVER () AS r FROM t GROUP BY 1",
     ] {
         let query = parse_sql_v0(written).unwrap();

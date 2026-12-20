@@ -131,12 +131,11 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
         ],
     ),
     (
-        "randomized ClickBench queries with window functions WCOL does not compute (in an \
-         expression, LAG, LEAD, MAX, sliding frames), or beside another gap (a step of no rows, \
-         || or an expression over aggregates), besides the above",
+        "randomized ClickBench queries with window functions WCOL does not compute (LAG, LEAD, \
+         MAX, sliding frames), or beside another gap (a step of no rows, || or an expression over \
+         aggregates), besides the above",
         &[
-            "Ra014", "Ra026", "Ra033", "Ra064", "Ra081", "Ra092", "Rb010", "Rb031", "Rb037",
-            "Rb041", "Rb044", "Rb062", "Rb065", "Rb072", "Rb079",
+            "Ra033", "Ra092", "Rb010", "Rb031", "Rb037", "Rb041", "Rb044", "Rb072", "Rb079",
         ],
     ),
     (

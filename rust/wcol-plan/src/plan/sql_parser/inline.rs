@@ -199,7 +199,7 @@ fn find<'s, 'a>(
 }
 
 /// The expressions `expr` holds, its subquery's aside.
-fn children<'e, 'a>(expr: &'e Expr<'a>) -> Vec<&'e Expr<'a>> {
+pub(super) fn children<'e, 'a>(expr: &'e Expr<'a>) -> Vec<&'e Expr<'a>> {
     match expr {
         Expr::Binary { left, right, .. }
         | Expr::Compare { left, right, .. }
@@ -229,6 +229,49 @@ fn children<'e, 'a>(expr: &'e Expr<'a>) -> Vec<&'e Expr<'a>> {
         Expr::Window(window) => std::iter::once(&window.function)
             .chain(&window.partition)
             .chain(window.order.iter().map(|item| &item.expr))
+            .collect(),
+        Expr::Star
+        | Expr::Ident(_)
+        | Expr::Qualified { .. }
+        | Expr::Int(_)
+        | Expr::Number(_)
+        | Expr::Str(_)
+        | Expr::Subquery(_)
+        | Expr::Null => Vec::new(),
+    }
+}
+
+/// [`children`], to rewrite.
+pub(super) fn children_mut<'e, 'a>(expr: &'e mut Expr<'a>) -> Vec<&'e mut Expr<'a>> {
+    match expr {
+        Expr::Binary { left, right, .. }
+        | Expr::Compare { left, right, .. }
+        | Expr::Like {
+            left,
+            pattern: right,
+            ..
+        }
+        | Expr::And(left, right)
+        | Expr::Or(left, right) => vec![left, right],
+        Expr::Agg { arg: one, .. }
+        | Expr::Not(one)
+        | Expr::IsNull { left: one, .. }
+        | Expr::Cast { expr: one, .. }
+        | Expr::InQuery { left: one, .. } => vec![one],
+        Expr::Between {
+            left, low, high, ..
+        } => vec![left, low, high],
+        Expr::In { left, values, .. } => std::iter::once(&mut **left).chain(values).collect(),
+        Expr::Call { args, .. } => args.iter_mut().collect(),
+        Expr::Case {
+            branches,
+            otherwise,
+        } => (branches.iter_mut().flat_map(|(when, then)| [when, then]))
+            .chain(otherwise.as_deref_mut())
+            .collect(),
+        Expr::Window(window) => std::iter::once(&mut window.function)
+            .chain(&mut window.partition)
+            .chain(window.order.iter_mut().map(|item| &mut item.expr))
             .collect(),
         Expr::Star
         | Expr::Ident(_)

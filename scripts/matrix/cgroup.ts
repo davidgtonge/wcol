@@ -90,7 +90,7 @@ export function sample(dir: string): Sample {
 }
 
 /** What the kernel kept for a cgroup over its life. */
-export type Totals = { readonly peak: number; readonly oomKills: number; readonly readBytes: number; readonly writtenBytes: number };
+export type Totals = { readonly peak: number; readonly oomKills: number };
 
 export function totals(dir: string): Totals {
   const events = new Map(
@@ -98,13 +98,35 @@ export function totals(dir: string): Totals {
       .split("\n")
       .map((line) => line.split(" ") as [string, string]),
   );
-  let readBytes = 0;
-  let writtenBytes = 0;
-  for (const line of read(path.join(dir, "io.stat")).split("\n")) {
-    readBytes += Number(/rbytes=(\d+)/.exec(line)?.[1] ?? 0);
-    writtenBytes += Number(/wbytes=(\d+)/.exec(line)?.[1] ?? 0);
-  }
-  return { peak: Number(read(path.join(dir, "memory.peak"))), oomKills: Number(events.get("oom_kill") ?? 0), readBytes, writtenBytes };
+  return { peak: Number(read(path.join(dir, "memory.peak"))), oomKills: Number(events.get("oom_kill") ?? 0) };
+}
+
+/** A cgroup's counters that only grow: bytes it read from and wrote to one block device
+ * (`io.stat`, its dirty pages' writeback counted when it happens), and the microseconds some
+ * or all of its tasks stalled on memory (`memory.pressure`'s totals). One device, as `io.stat`
+ * also counts a RAID's writes again on each of its disks. */
+export type Counters = { readonly readBytes: number; readonly writtenBytes: number; readonly someUs: number; readonly fullUs: number };
+
+export function counters(dir: string, device: string): Counters {
+  const io = read(path.join(dir, "io.stat"))
+    .split("\n")
+    .find((line) => line.startsWith(`${device} `));
+  const pressure = read(path.join(dir, "memory.pressure"));
+  const count = (pattern: RegExp, text: string | undefined) => Number(pattern.exec(text ?? "")?.[1] ?? 0);
+  return {
+    readBytes: count(/rbytes=(\d+)/, io),
+    writtenBytes: count(/wbytes=(\d+)/, io),
+    someUs: count(/some .*total=(\d+)/, pressure),
+    fullUs: count(/full .*total=(\d+)/, pressure),
+  };
+}
+
+/** The block device a file is on, as `io.stat` names it (`major:minor`). */
+export function deviceOf(file: string): string {
+  const dev = fs.statSync(file).dev;
+  const major = Math.floor(dev / 256) & 0xfff;
+  const minor = (dev & 0xff) | (Math.floor(dev / 4096) & ~0xff);
+  return `${major}:${minor}`;
 }
 
 /** The pids in a cgroup. */

@@ -100,6 +100,7 @@ const record = (job: Job, methodology: Methodology, fields: Partial<Result> & Pi
   engine_spill_read_bytes: null,
   engine_spill_runs: null,
   engine_spill_splits: null,
+  try_costs: null,
   load_before: null,
   load_after: null,
   runner_jobs: null,

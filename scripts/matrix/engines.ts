@@ -43,6 +43,9 @@ export type Outcome = { readonly ok: true; readonly ms: number; readonly rows: s
 
 export type Spec = {
   readonly engine: Engine;
+  /** The spec's name in cgroups, logs and the runner's output: the engine's, or a WCOL build's
+   * `wcol-<variant>`. */
+  readonly name: string;
   readonly version: string;
   readonly commit: string | null;
   /** Files dropped from the page cache before a cold start: the binary and the data. */
@@ -87,17 +90,43 @@ export function wcolSpillOf(stdout: string): EngineSpill | null {
   return spill === undefined ? null : { written: spill.spilled.bytes, read: spill.read.bytes, runs: spill.spilled.runs, splits: spill.split };
 }
 
+/** A WCOL build: its `native_run`, the commit it was built from (else its version is
+ * `native_run --version`'s), `native_bench` from the same commit for its spill counters (`null`:
+ * not recorded), and, for one of several variants run side by side (a lab's knobs), its label
+ * and environment. Each build is a series of its own. */
+export type WcolBuild = {
+  readonly run: string;
+  readonly commit: string | null;
+  readonly bench: string | null;
+  readonly variant: { readonly label: string; readonly env: Readonly<Record<string, string>> } | null;
+};
+
+/** `--wcol-variants`: `label=<dir>[:NAME=VALUE...]`, `;` between variants, each directory a
+ * build as `setup.sh` installs it (`<prefix>/wcol/<commit>/`: `native_run`, and `native_bench`
+ * for the spill counters where it has one), its commit the directory's name. */
+export function variantsOf(text: string): WcolBuild[] {
+  return text.split(";").map((part) => {
+    const match = /^([A-Za-z0-9_-]+)=([^:]+)((?::[A-Z0-9_]+=[^:]*)*)$/.exec(part.trim());
+    if (match === null) throw new Error(`--wcol-variants: ${part}: give label=<dir>[:NAME=VALUE...]`);
+    const [, label, given, knobs] = match as unknown as [string, string, string, string];
+    const dir = path.resolve(given);
+    const name = path.basename(dir);
+    return {
+      run: path.join(dir, "native_run"),
+      commit: /^[0-9a-f]{40}$/.test(name) ? name : null,
+      bench: fs.existsSync(path.join(dir, "native_bench")) ? path.join(dir, "native_bench") : null,
+      variant: { label, env: Object.fromEntries([...knobs.matchAll(/:([A-Z0-9_]+)=([^:]*)/g)].map(([, knob, value]) => [knob!, value!])) },
+    };
+  });
+}
+
 /** Where the engines are: each one's binary, a ClickBench checkout, and the work directory. */
 export type Places = {
   readonly clickbench: string;
   readonly work: string;
   readonly data: string;
   readonly dataset: string;
-  readonly wcol: string;
-  /** The commit `wcol` was built from, if known; else its version is `native_run --version`'s. */
-  readonly wcolCommit: string | null;
-  /** `native_bench` from the same commit, for WCOL's spill counters; `null`: not recorded. */
-  readonly wcolBench: string | null;
+  readonly wcol: readonly WcolBuild[];
   readonly duckdb: string;
   readonly clickhouse: string;
   readonly clickhousePort: number;
@@ -111,25 +140,29 @@ const lines = (file: string) =>
 const tail = (text: string) => text.trim().split("\n").slice(-6).join("\n").slice(-600);
 const mib = (bytes: number) => Math.floor(bytes / 2 ** 20);
 
-function wcol(places: Places, root: string): Spec {
-  const commit = places.wcolCommit;
+function wcol(places: Places, root: string, build: WcolBuild): Spec {
+  const { commit, variant } = build;
+  const env = variant?.env ?? {};
+  const knobs = Object.entries(env).map(([name, value]) => `${name}=${value} `).join("");
+  const version = commit === null ? spawnSync(build.run, ["--version"], { encoding: "utf8" }).stdout.trim() : commit.slice(0, 8);
   return {
     engine: "wcol",
-    version: commit === null ? spawnSync(places.wcol, ["--version"], { encoding: "utf8" }).stdout.trim() : commit.slice(0, 8),
+    name: variant === null ? "wcol" : `wcol-${variant.label}`,
+    version: variant === null ? version : `${version} ${variant.label}`,
     commit,
-    files: [places.wcol, places.data],
+    files: [build.run, places.data],
     queries: lines(path.join(root, "clickbench/wcol/queries.sql")),
     reference: "own",
     startupSql: "SELECT COUNT(*) FROM hits",
-    flags: (settings) => `native_run --threads ${settings.threads}${settings.budget === null ? "" : ` --memory ${settings.budget}`}`,
+    flags: (settings) => `${knobs}native_run --threads ${settings.threads}${settings.budget === null ? "" : ` --memory ${settings.budget}`}`,
     query: (sql, settings) => ({
-      command: places.wcol,
+      command: build.run,
       args: [places.data, sql.trim().replace(/;$/, ""), "--threads", String(settings.threads), ...(settings.budget === null ? [] : ["--memory", String(settings.budget)])],
       input: "",
       cwd: places.work,
-      env: { TMPDIR: settings.spill },
+      env: { ...env, TMPDIR: settings.spill },
     }),
-    spill: spillRun(places, places.wcolBench),
+    spill: spillRun(places, build.bench, env),
     parse: (status, stdout, stderr) => {
       const ms = /([\d.]+) ms, /.exec(stderr)?.[1];
       if (status !== 0 || ms === undefined) return { ok: false, why: tail(stderr) || `exit ${status}` };
@@ -141,7 +174,7 @@ function wcol(places: Places, root: string): Spec {
 
 /** WCOL's spill run: `native_bench` on one query, with `native_run`'s threads, scans and budget.
  * A build that has `--timing` runs it alone; an older one counts its allocations in a run first. */
-function spillRun(places: Places, bench: string | null): Spec["spill"] {
+function spillRun(places: Places, bench: string | null, env: Readonly<Record<string, string>>): Spec["spill"] {
   if (bench === null) return undefined;
   const usage = spawnSync(bench, [], { encoding: "utf8" });
   const timing = /--timing/.test(`${usage.stdout}${usage.stderr}`);
@@ -161,7 +194,7 @@ function spillRun(places: Places, bench: string | null): Spec["spill"] {
       ],
       input: `${JSON.stringify({ name: "query", sql: sql.trim().replace(/;$/, "") })}\n`,
       cwd: places.work,
-      env: { TMPDIR: settings.spill },
+      env: { ...env, TMPDIR: settings.spill },
     }),
     parse: wcolSpillOf,
   };
@@ -189,6 +222,7 @@ function duckdb(places: Places): Spec {
     ].join("; ");
   return {
     engine: "duckdb",
+    name: "duckdb",
     version,
     commit: null,
     files: [binary, path.join(dir, "hits.db"), places.data],
@@ -302,6 +336,7 @@ function clickhouse(places: Places): Spec {
   const version = /version ([\d.]+)/.exec(spawnSync(binary, ["--version"], { encoding: "utf8" }).stdout)?.[1] ?? "unknown";
   return {
     engine: "clickhouse",
+    name: "clickhouse",
     version,
     commit: null,
     files: [binary, places.data],
@@ -330,14 +365,14 @@ function clickhouse(places: Places): Spec {
 /** The specs of `engines`, each prepared once for the dataset (DuckDB's view, ClickHouse's
  * table), outside any measurement. `root` is the WCOL checkout the runner runs from. */
 export function specsOf(engines: readonly Engine[], places: Places, root: string): Spec[] {
-  return engines.map((engine) => {
+  return engines.flatMap((engine) => {
     switch (engine) {
       case "wcol":
-        return wcol(places, root);
+        return places.wcol.map((build) => wcol(places, root, build));
       case "duckdb":
-        return duckdb(places);
+        return [duckdb(places)];
       case "clickhouse":
-        return clickhouse(places);
+        return [clickhouse(places)];
       case "polars":
       case "datafusion":
         throw new Error(`${engine}: not yet in the matrix (docs/matrix.md, "Adding an engine")`);

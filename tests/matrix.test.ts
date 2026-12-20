@@ -9,7 +9,7 @@ import { oracleFor } from "../scripts/clickbench-oracle.ts";
 import { canonical, parseCsv, parseTsv, verdict } from "../scripts/matrix/answers.ts";
 import { CHARTS, chartA } from "../scripts/matrix/charts.ts";
 import { envOf, statusOf } from "../scripts/matrix/ci-results.ts";
-import { wcolSpillOf } from "../scripts/matrix/engines.ts";
+import { variantsOf, wcolSpillOf } from "../scripts/matrix/engines.ts";
 import { budgetOf, cpuList, cpusFor, memoryOf, queriesOf, rotate, statusOfTries, type Core, type Try } from "../scripts/matrix/plan.ts";
 import { parseResult, QUERIES, SCHEMA_VERSION, type Result } from "../scripts/matrix/schema.ts";
 import { pointsOf, speedups } from "../scripts/matrix/summary.ts";
@@ -61,6 +61,7 @@ function record(over: Partial<Result>): Result {
     engine_spill_read_bytes: null,
     engine_spill_runs: null,
     engine_spill_splits: null,
+    try_costs: null,
     load_before: [0, 0, 0],
     load_after: [0, 0, 0],
     runner_jobs: 0,
@@ -173,11 +174,24 @@ describe("matrix records", () => {
     assert.throws(() => parseResult(JSON.stringify(record({ status: "ok", cold_ms: null, hot_runs_ms: [null] })), "t"), /no time/);
   });
 
-  it("reads a version 1 record with no engine spill counters", () => {
-    const { engine_spill_written_bytes: _w, engine_spill_read_bytes: _r, engine_spill_runs: _n, engine_spill_splits: _s, ...old } = record({});
+  it("reads a version 1 or 2 record with no engine spill counters or try costs", () => {
+    const { engine_spill_written_bytes: _w, engine_spill_read_bytes: _r, engine_spill_runs: _n, engine_spill_splits: _s, try_costs: _c, ...old } = record({});
     const read = parseResult(JSON.stringify({ ...old, schema: 1 }), "t");
     assert.equal(read.schema, SCHEMA_VERSION);
     assert.equal(read.engine_spill_splits, null);
+    assert.equal(read.try_costs, null);
+    const two = parseResult(JSON.stringify({ ...old, engine_spill_written_bytes: 1, engine_spill_read_bytes: 1, engine_spill_runs: 1, engine_spill_splits: 1, schema: 2 }), "t");
+    assert.equal(two.engine_spill_splits, 1);
+    assert.equal(two.try_costs, null);
+  });
+
+  it("reads WCOL variants: a build's directory, its commit, and its knobs", () => {
+    const sha = "9e751a5bc4be49795da03b8fa486146299e61664";
+    const [main, lab] = variantsOf(`main=/e/wcol/${"a".repeat(40)};B6=/e/wcol/${sha}:WCOL_LAB_BITS=6:WCOL_LAB_RESERVE=1`);
+    assert.deepEqual(main, { run: `/e/wcol/${"a".repeat(40)}/native_run`, commit: "a".repeat(40), bench: null, variant: { label: "main", env: {} } });
+    assert.equal(lab?.commit, sha);
+    assert.deepEqual(lab?.variant, { label: "B6", env: { WCOL_LAB_BITS: "6", WCOL_LAB_RESERVE: "1" } });
+    assert.throws(() => variantsOf("/e/wcol/x"), /label=<dir>/);
   });
 
   it("takes WCOL's spill counters from native_bench's first run", () => {
@@ -198,6 +212,14 @@ describe("matrix records", () => {
 });
 
 describe("matrix points", () => {
+  it("labels a WCOL variant by its commit and name", () => {
+    const sha = "9e751a5bc4be49795da03b8fa486146299e61664";
+    const [plain] = pointsOf([record({ engine: "wcol", commit: sha, engine_version: "9e751a5b" })]);
+    const [variant] = pointsOf([record({ engine: "wcol", commit: sha, engine_version: "9e751a5b LZ4" })]);
+    assert.equal(plain?.label, "WCOL 9e751a5b");
+    assert.equal(variant?.label, "WCOL 9e751a5b LZ4");
+  });
+
   it("keeps a rerun's record, not a disturbed one", () => {
     const disturbed = record({ disturbed: true, date: "2026-12-20T01:00:00.000Z", hot_runs_ms: [500, 500] });
     const quiet = record({ date: "2026-12-20T00:30:00.000Z" });

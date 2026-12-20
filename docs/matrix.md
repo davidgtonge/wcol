@@ -91,7 +91,22 @@ reducers spilled to runs and read back (both including the blocks WCOL kept in m
 wrote, so they can exceed the process's disk writes), the runs written, and the partitions that
 filled the table when read back and were split again (`SpillStats::split`): spill amplification,
 which the spill directory's size does not show. `null` for an engine that does not count them, a record
-from before schema 2, or a spill run that did not finish.
+from before schema 2, or a spill run that did not finish. The counts do not change from one run to
+the next, so a rerun can leave them out (`--spill-counters no`).
+
+What each try cost besides time (schema 3, `try_costs`), from the cgroup's counters before and
+after it: the bytes it read from and wrote to the disk the work directory is on (`io.stat`, the
+data file's pages read again as well as the spill, and writeback of dirty pages when it happens),
+and the time some or all of its tasks stalled on memory (`memory.pressure`'s totals). Under a tight
+limit this is the I/O the limit causes: a hot try reads from disk what its page cache lost. The
+work directory, where every engine spills (WCOL's `TMPDIR`, DuckDB's `temp_directory`,
+ClickHouse's `tmp_path`), must be on a disk, not tmpfs, whose pages would be memory and which
+`io.stat` does not count: the runner refuses one.
+
+Several WCOL builds, or one under several environments (a lab's knobs), run side by side with
+`--wcol-variants 'main=<prefix>/wcol/<commit>;B6=<prefix>/wcol/<lab commit>:WCOL_LAB_BITS=6'` in
+place of `--wcol`: each is a series of its own, `engine_version` its commit and label, its
+environment in `flags`, interleaved with the others a query at a time like any engine.
 
 ## Method
 

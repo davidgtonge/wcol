@@ -5,14 +5,18 @@
  *
  *   node scripts/matrix/run.ts --data hits.parquet --dataset hits --clickbench <ClickBench checkout>
  *     --work <dir> [--engines wcol,duckdb,clickhouse] [--wcol <native_run>] [--wcol-commit <sha>]
- *     [--wcol-bench <native_bench>]
+ *     [--wcol-bench <native_bench>] [--wcol-variants 'label=<dir>[:NAME=VALUE...];...']
+ *     [--spill-counters yes]
  *     [--duckdb <duckdb>] [--clickhouse <clickhouse>] [--cpus 4] [--memory 1GiB,2GiB]
  *     [--queries 0-42] [--tries 3] [--timeout 600] [--budget-fraction 0.75] [--out <file.jsonl>]
  *     [--host <name>] [--max-foreign-cores 0.5] [--wait-minutes 30] [--min-free-gib 10]
  *     [--reference-memory 8GB]
  *
  * The engines are those cold-bench.yml installs, or `setup.sh`'s on another machine; DuckDB's
- * binary answers the reference queries too.
+ * binary answers the reference queries too. `--wcol-variants` runs several WCOL builds, or one
+ * under several environments (a lab's knobs), side by side in place of `--wcol`, each a series
+ * of its own (`engines.ts`, `variantsOf`). `--spill-counters no` skips the untimed run that
+ * reads WCOL's own spill counters, which do not change from one run to the next.
  *
  * Linux with systemd and cgroup v2; it restarts itself in a delegated scope (through sudo unless
  * root). For each configuration (CPUs by memory), after waiting for the machine to be quiet
@@ -31,11 +35,11 @@ import { clickbenchQueries } from "../clickbench-catalog.ts";
 import { ROOT } from "../harness.ts";
 import { launcher, type Usage } from "../launch.ts";
 import { verdict } from "./answers.ts";
-import { create, delegated, inScope, remove, sample, totals } from "./cgroup.ts";
-import { specsOf, type EngineSpill, type Invocation, type Settings, type Spec } from "./engines.ts";
+import { counters, create, delegated, deviceOf, inScope, remove, sample, totals, type Counters } from "./cgroup.ts";
+import { specsOf, variantsOf, type EngineSpill, type Invocation, type Settings, type Spec, type WcolBuild } from "./engines.ts";
 import { reference } from "./reference.ts";
 import { budgetOf, cpuList, cpusFor, enginesOf, memoryOf, queriesOf, rotate, statusOfTries, type Core, type Try } from "./plan.ts";
-import type { Correctness, Methodology, Result } from "./schema.ts";
+import type { Correctness, Methodology, Result, TryCost } from "./schema.ts";
 import { SCHEMA_VERSION } from "./schema.ts";
 
 const args = new Map<string, string>();
@@ -65,15 +69,30 @@ const fraction = Number(arg("budget-fraction", "0.75"));
 const maxForeign = Number(arg("max-foreign-cores", "0.5"));
 const waitMinutes = Number(arg("wait-minutes", "30"));
 const minFreeGib = Number(arg("min-free-gib", "10"));
+const spillCountersOn = arg("spill-counters", "yes") === "yes";
 const host = arg("host", os.hostname());
 const started = new Date();
 const run = `${host}-${started.toISOString().slice(0, 16).replace(":", "-")}`;
 const out = path.resolve(arg("out", path.join(ROOT, "benchmarks/results", `${run}.jsonl`)));
 const logs = path.join(work, "logs", run);
 for (const dir of [work, logs, path.dirname(out)]) fs.mkdirSync(dir, { recursive: true });
+// The engines spill under the work directory: on a disk, not tmpfs, whose pages would be the
+// engine's memory rather than I/O, and which `io.stat` cannot count.
+const device = deviceOf(work);
+if (device.startsWith("0:")) throw new Error(`--work ${work}: on a filesystem with no block device (tmpfs?); give a directory on a disk`);
 
 const root = delegated();
 const launch = launcher(path.join(work, "bin"));
+const wcolBuilds: WcolBuild[] = args.has("wcol-variants")
+  ? variantsOf(arg("wcol-variants"))
+  : [
+      {
+        run: path.resolve(arg("wcol", "")),
+        commit: args.get("wcol-commit") ?? null,
+        bench: args.has("wcol-bench") ? path.resolve(arg("wcol-bench")) : null,
+        variant: null,
+      },
+    ];
 const specs = specsOf(
   engines,
   {
@@ -81,9 +100,7 @@ const specs = specsOf(
     work,
     data,
     dataset,
-    wcol: path.resolve(arg("wcol", "")),
-    wcolCommit: args.get("wcol-commit") ?? null,
-    wcolBench: args.has("wcol-bench") ? path.resolve(arg("wcol-bench")) : null,
+    wcol: wcolBuilds,
     duckdb: path.resolve(arg("duckdb", "")),
     clickhouse: path.resolve(arg("clickhouse", "")),
     clickhousePort: Number(arg("clickhouse-port", "29000")),
@@ -293,7 +310,7 @@ const median = (values: number[]) => [...values].sort((a, b) => a - b)[Math.floo
 async function startup(spec: Spec, config: Config): Promise<number | null> {
   const times: number[] = [];
   for (let at = 0; at < 3; at++) {
-    const cgroup = create(root, `startup-${spec.engine}`, { memoryMax: config.limit, cpus: config.cpus });
+    const cgroup = create(root, `startup-${spec.name}`, { memoryMax: config.limit, cpus: config.cpus });
     fs.rmSync(config.settings.spill, { recursive: true, force: true });
     fs.mkdirSync(config.settings.spill, { recursive: true });
     evict(spec.files);
@@ -318,7 +335,7 @@ const NOTES =
 
 async function measure(spec: Spec, config: Config, query: number, startupMs: number | null): Promise<Result> {
   const date = new Date().toISOString();
-  const cgroup = create(root, `q${query}-${spec.engine}`, { memoryMax: config.limit, cpus: config.cpus });
+  const cgroup = create(root, `q${query}-${spec.name}`, { memoryMax: config.limit, cpus: config.cpus });
   const spill = config.settings.spill;
   fs.rmSync(spill, { recursive: true, force: true });
   fs.mkdirSync(spill, { recursive: true });
@@ -330,6 +347,7 @@ async function measure(spec: Spec, config: Config, query: number, startupMs: num
   const sql = spec.queries[query]!;
   const outcomes: Try[] = [];
   const usages: Usage[] = [];
+  const costs: TryCost[] = [];
   const log: unknown[] = [];
   let server: ReturnType<typeof start> | null = null;
   let serverWhy: string | null = null;
@@ -348,7 +366,9 @@ async function measure(spec: Spec, config: Config, query: number, startupMs: num
       outcomes.push({ kind: "failed", why: serverWhy });
       continue;
     }
+    const before = counters(cgroup, device);
     const ran = await start(cgroup, spec.query(sql, config.settings), timeoutMs).done;
+    costs.push(costOf(before, counters(cgroup, device)));
     if (ran.usage) usages.push(ran.usage);
     log.push({ try: at + 1, status: ran.status, wall_ms: Math.round(ran.wallMs), stderr: ran.stderr.slice(-2000) });
     if (ran.timedOut) {
@@ -389,8 +409,8 @@ async function measure(spec: Spec, config: Config, query: number, startupMs: num
       why = `${JSON.stringify(first.rows).slice(0, 300)}`;
     }
   }
-  const engineSpill = spec.spill !== undefined && first !== undefined ? await spillCounters(spec.spill, config, query, sql, log) : null;
-  fs.appendFileSync(path.join(logs, "tries.jsonl"), JSON.stringify({ engine: spec.engine, query, vcpus: config.vcpus, limit: config.limit, log }) + "\n");
+  const engineSpill = spillCountersOn && spec.spill !== undefined && first !== undefined ? await spillCounters(spec.spill, config, query, sql, log) : null;
+  fs.appendFileSync(path.join(logs, "tries.jsonl"), JSON.stringify({ engine: spec.name, query, vcpus: config.vcpus, limit: config.limit, log }) + "\n");
   const ms = (one: Try | undefined) => (one?.kind === "ok" ? Math.round(one.ms * 1000) / 1000 : null);
   const methodology: Methodology = { enforcement: "cgroup", timing: "clickbench", tries, cold: "evicted", page_cache: "charged", notes: `${NOTES} A try is stopped at ${timeoutMs / 1000} s.` };
   const jobs = Math.max(jobsBefore, seen.jobs);
@@ -435,6 +455,7 @@ async function measure(spec: Spec, config: Config, query: number, startupMs: num
     engine_spill_read_bytes: engineSpill?.read ?? null,
     engine_spill_runs: engineSpill?.runs ?? null,
     engine_spill_splits: engineSpill?.splits ?? null,
+    try_costs: costs,
     load_before: loadBefore,
     load_after: loadAfter,
     runner_jobs: jobs,
@@ -442,6 +463,13 @@ async function measure(spec: Spec, config: Config, query: number, startupMs: num
     disturbed: jobs > 0 || competed(foreign),
   };
 }
+
+const costOf = (before: Counters, after: Counters): TryCost => ({
+  disk_read_bytes: after.readBytes - before.readBytes,
+  disk_written_bytes: after.writtenBytes - before.writtenBytes,
+  memory_some_ms: Math.round((after.someUs - before.someUs) / 1000),
+  memory_full_ms: Math.round((after.fullUs - before.fullUs) / 1000),
+});
 
 /** The engine's own spill counters from one more run of a query that ran, untimed and after the
  * measurement, in a fresh cgroup with the same limits; `null` if that run did not finish. Its
@@ -484,6 +512,8 @@ async function quiet(): Promise<void> {
   }
 }
 
+const diskLine = (result: Result) => (result.try_costs ?? []).map((cost) => `${(cost.disk_read_bytes / 2 ** 20).toFixed(0)}/${(cost.disk_written_bytes / 2 ** 20).toFixed(0)}`).join(" ");
+const stallLine = (result: Result) => (result.try_costs ?? []).map((cost) => cost.memory_full_ms).join("/");
 console.log(`${run}: ${engines.join(", ")} on ${dataset}; ${cpuModel}, ${cores.length} cores; results to ${out}`);
 let stopped = false;
 for (const vcpus of vcpuCounts) {
@@ -502,21 +532,22 @@ for (const vcpus of vcpuCounts) {
     };
     await quiet();
     const startups = new Map<string, number | null>();
-    for (const spec of specs) startups.set(spec.engine, await startup(spec, config));
-    console.log(`${vcpus} vCPUs (${config.cpus}), ${limit === null ? "no limit" : `${limit / 2 ** 20} MiB`}: startup ${[...startups].map(([engine, ms]) => `${engine} ${ms?.toFixed(0) ?? "-"} ms`).join(", ")}`);
+    for (const spec of specs) startups.set(spec.name, await startup(spec, config));
+    console.log(`${vcpus} vCPUs (${config.cpus}), ${limit === null ? "no limit" : `${limit / 2 ** 20} MiB`}: startup ${[...startups].map(([name, ms]) => `${name} ${ms?.toFixed(0) ?? "-"} ms`).join(", ")}`);
     for (const query of queries) {
       if (freeGib() < minFreeGib) {
         stopped = true;
         break;
       }
       for (const spec of rotate(specs, query)) {
-        const result = await measure(spec, config, query, startups.get(spec.engine) ?? null);
+        const result = await measure(spec, config, query, startups.get(spec.name) ?? null);
         fs.appendFileSync(out, JSON.stringify(result) + "\n");
         const times = [result.cold_ms, ...result.hot_runs_ms].map((ms) => (ms === null ? "-" : ms.toFixed(0))).join("/");
         console.log(
-          `  Q${query} ${spec.engine.padEnd(10)} ${result.status}${result.correctness ? ` ${result.correctness}` : ""} ${times} ms` +
+          `  Q${query} ${spec.name.padEnd(10)} ${result.status}${result.correctness ? ` ${result.correctness}` : ""} ${times} ms` +
             ` peak ${(result.peak_cgroup_memory_bytes! / 2 ** 20).toFixed(0)} MiB (anon ${(result.peak_anon_bytes! / 2 ** 20).toFixed(0)})` +
             ` spill ${((result.spill_peak_bytes ?? 0) / 2 ** 20).toFixed(0)} MiB` +
+            ` disk read/written ${diskLine(result)} MiB, stalled ${stallLine(result)} ms` +
             (result.engine_spill_written_bytes === null
               ? ""
               : ` (spilled ${(result.engine_spill_written_bytes / 2 ** 20).toFixed(0)} MiB in ${result.engine_spill_runs} runs, read ${((result.engine_spill_read_bytes ?? 0) / 2 ** 20).toFixed(0)} MiB, ${result.engine_spill_splits} splits)`) +

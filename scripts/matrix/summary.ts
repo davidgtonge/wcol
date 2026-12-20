@@ -135,7 +135,10 @@ function pointOf(records: readonly Result[]): Point {
   const answered = records.filter(ran);
   const ok = answered.filter((record) => record.status === "ok");
   const runs = [...new Set(records.map((record) => record.run))].sort();
-  const version = first.engine === "wcol" && first.commit !== null ? first.commit.slice(0, 8) : first.engine_version.split(" ")[0]!;
+  // A WCOL build's commit, and the variant after it where one of several ran (`engines.ts`).
+  const commit = first.commit?.slice(0, 8);
+  const version =
+    first.engine === "wcol" && commit !== undefined ? (first.engine_version.startsWith(`${commit} `) ? first.engine_version : commit) : first.engine_version.split(" ")[0]!;
   return {
     series: seriesOf(first),
     engine: first.engine,

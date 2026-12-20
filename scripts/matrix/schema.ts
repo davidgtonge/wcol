@@ -14,9 +14,9 @@
  *   `max_memory_usage`), which it enforces on itself, and its own count of what it used.
  */
 
-/** 2 added the engine's own spill counters (`engine_spill_*`); a version 1 record reads with
- * them `null`. */
-export const SCHEMA_VERSION = 2;
+/** 2 added the engine's own spill counters (`engine_spill_*`), 3 each try's I/O and memory
+ * stalls (`try_costs`); an older record reads with them `null`. */
+export const SCHEMA_VERSION = 3;
 export const QUERIES = 43;
 
 export const ENGINES = ["wcol", "duckdb", "clickhouse", "polars", "datafusion"] as const;
@@ -130,6 +130,9 @@ export type Result = {
   readonly engine_spill_read_bytes: number | null;
   readonly engine_spill_runs: number | null;
   readonly engine_spill_splits: number | null;
+  /** Each try that ran, in order, from its cgroup's counters before and after it (`TryCost`);
+   * `null` where they were not read. */
+  readonly try_costs: readonly TryCost[] | null;
   /** The 1, 5 and 15 minute load averages before the query's first try and after its last. */
   readonly load_before: readonly number[] | null;
   readonly load_after: readonly number[] | null;
@@ -142,6 +145,12 @@ export type Result = {
   /** Measured while other work was running: to be run again. */
   readonly disturbed: boolean;
 };
+
+/** What a try cost besides time: bytes its cgroup read from and wrote to the device the data
+ * and spill directory are on (the data file's pages it read again, its spill, and its dirty
+ * pages written back while it ran, whichever try dirtied them), and the milliseconds some or
+ * all of its tasks stalled waiting for memory (reclaim, and refaults of pages it lost). */
+export type TryCost = { readonly disk_read_bytes: number; readonly disk_written_bytes: number; readonly memory_some_ms: number; readonly memory_full_ms: number };
 
 const NUMBER_OR_NULL = [
   "allocated_vcpus",
@@ -169,7 +178,8 @@ const NUMBER_OR_NULL = [
 const STRING = ["run", "date", "host", "cpu_model", "dataset", "engine_version", "flags"] as const;
 
 /** A record read from a results file, checked once here: a line of another shape, or of
- * another schema version, is an error, never skipped; a version 1 record is read as version 2. */
+ * another schema version, is an error, never skipped; a version 1 or 2 record is read as
+ * version 3. */
 export function parseResult(text: string, where: string): Result {
   const read = JSON.parse(text) as Record<string, unknown>;
   const fail = (why: string): never => {
@@ -177,8 +187,10 @@ export function parseResult(text: string, where: string): Result {
   };
   const value =
     read.schema === 1
-      ? { ...read, schema: SCHEMA_VERSION, engine_spill_written_bytes: null, engine_spill_read_bytes: null, engine_spill_runs: null, engine_spill_splits: null }
-      : read;
+      ? { ...read, schema: SCHEMA_VERSION, engine_spill_written_bytes: null, engine_spill_read_bytes: null, engine_spill_runs: null, engine_spill_splits: null, try_costs: null }
+      : read.schema === 2
+        ? { ...read, schema: SCHEMA_VERSION, try_costs: null }
+        : read;
   if (value.schema !== SCHEMA_VERSION) fail(`schema ${String(value.schema)}, not ${SCHEMA_VERSION}`);
   for (const key of STRING) if (typeof value[key] !== "string") fail(`${key} is not a string`);
   for (const key of NUMBER_OR_NULL) if (value[key] !== null && typeof value[key] !== "number") fail(`${key} is not a number or null`);
@@ -188,6 +200,7 @@ export function parseResult(text: string, where: string): Result {
   const query = value.query;
   if (typeof query !== "number" || !Number.isInteger(query) || query < 0 || query >= QUERIES) fail(`query ${String(query)}`);
   if (!Array.isArray(value.hot_runs_ms)) fail("hot_runs_ms is not a list");
+  if (value.try_costs !== null && !Array.isArray(value.try_costs)) fail("try_costs is not a list or null");
   const source = value.source as Source | undefined;
   if (source?.kind !== "matrix" && source?.kind !== "import") fail("source has no kind");
   const methodology = value.methodology as Methodology | undefined;

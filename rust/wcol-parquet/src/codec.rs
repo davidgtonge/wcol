@@ -360,6 +360,7 @@ fn elements(
     // tag's place comes from the tag alone, not the table, to keep the chain from tag to tag
     // short. A piece of 64 for every element is faster on arm64, but slower on x86-64, where it
     // is four 16-byte loads and four stores.
+    #[cfg(not(feature = "simd"))]
     while rest.len() > SLOP {
         let (done, room) = out.split_at_mut(pos);
         if room.len() < SLOP {
@@ -401,6 +402,60 @@ fn elements(
             return Err(Malformed::Snappy);
         } else {
             // A copy from nearer than its piece.
+            copy_back(out, pos, offset, len);
+        }
+        let skip = select_unpredictable(literal, (t >> 2) + 2, (t & 3) + 1);
+        (pos, rest) = (pos + len, &rest[skip..]);
+    }
+    // Lab (`simd`): every copy that does not overlap what it writes, however near, moves as a
+    // piece of 32, read whole before it is written, and a second for an element longer than 32:
+    // what a piece reads past the copy's source it writes past its end. Only an overlapping copy
+    // takes `copy_back`, which spreads a pattern shorter than 16 with a byte shuffle.
+    #[cfg(feature = "simd")]
+    while rest.len() > SLOP {
+        if out.split_at(pos).1.len() < SLOP {
+            break;
+        }
+        let tag = rest[0];
+        let t = usize::from(tag);
+        let form = FAST[t] as usize;
+        let word = u32::from_le_bytes([rest[1], rest[2], rest[3], rest[4]]);
+        let offset = form >> 8 | (word & MASKS[t & 3]) as usize;
+        let len = form & 0xff;
+        let literal = tag & 3 == 0;
+        if offset >= len && offset <= pos {
+            let from = pos - offset;
+            let bytes: &[u8; 32] = rest[1..33].try_into().unwrap();
+            let back = out[from..][..32].try_into().unwrap();
+            let piece = *select_unpredictable(literal, bytes, back);
+            out[pos..pos + 32].copy_from_slice(&piece);
+            if len > 32 {
+                let bytes: &[u8; 32] = rest[33..65].try_into().unwrap();
+                let back = out[from + 32..][..32].try_into().unwrap();
+                let piece = *select_unpredictable(literal, bytes, back);
+                out[pos + 32..pos + 64].copy_from_slice(&piece);
+            }
+        } else if literal || offset == 0 {
+            // Exactly: a literal whose length follows its tag, or near the page's start; a
+            // four-byte copy, whose offset the fast loop does not take; or a copy of offset 0.
+            let n = extra(tag);
+            let len = match element(tag, word & mask(n), pos, out)? {
+                Element::Literal(len) => {
+                    let Some(bytes) = rest.get(1 + n..1 + n + len) else {
+                        break;
+                    };
+                    out[pos..pos + len].copy_from_slice(bytes);
+                    rest = &rest[len..];
+                    len
+                }
+                Element::Copied(len) => len,
+            };
+            (pos, rest) = (pos + len, &rest[1 + n..]);
+            continue;
+        } else if offset > pos {
+            return Err(Malformed::Snappy);
+        } else {
+            // A copy that overlaps what it writes.
             copy_back(out, pos, offset, len);
         }
         let skip = select_unpredictable(literal, (t >> 2) + 2, (t & 3) + 1);
@@ -449,7 +504,11 @@ const FAST: [u32; 256] = {
             0 => 64,
             _ => form & 0x700,
         };
-        fast[i] = len | base << 8;
+        // Lab (`simd`): a literal whose length follows its tag is longer than any piece.
+        fast[i] = match cfg!(feature = "simd") && i & 3 == 0 && len == 0 {
+            true => 0xff,
+            false => len | base << 8,
+        };
         i += 1;
     }
     fast
@@ -547,12 +606,63 @@ fn copy_back(out: &mut [u8], pos: usize, offset: usize, len: usize) {
         }
     } else if offset >= PIECE {
         forward::<PIECE>(out, pos, from, len);
-    } else if offset >= PIECE / 2 {
+    } else {
+        short_pattern(out, pos, from, offset, len);
+    }
+}
+
+/// An overlapping copy from fewer than 16 bytes back: in pieces of 8 from at least 8 back, or
+/// its pattern doubled first.
+#[cfg(not(feature = "simd"))]
+#[inline(always)]
+fn short_pattern(out: &mut [u8], pos: usize, from: usize, offset: usize, len: usize) {
+    if offset >= PIECE / 2 {
         forward::<{ PIECE / 2 }>(out, pos, from, len);
     } else {
         expand(out, pos, from, len);
     }
 }
+
+/// Lab (`simd`): an overlapping copy from fewer than 16 bytes back, its pattern spread over 16
+/// bytes by one byte shuffle, and each next 16 bytes shuffled from the last: fewer than 16
+/// bytes past its end. The shuffle is a `tbl` on arm64; with Rust's prebuilt standard library it
+/// is a loop of 16 loads on x86-64 (even with SSSE3 enabled) and on wasm32 with simd128.
+#[cfg(feature = "simd")]
+#[inline(always)]
+fn short_pattern(out: &mut [u8], pos: usize, from: usize, offset: usize, len: usize) {
+    use std::simd::u8x16;
+    let [spread, next] = SHUFFLES[offset];
+    let next = u8x16::from_array(next);
+    let mut piece = u8x16::from_slice(&out[from..from + 16]).swizzle_dyn(u8x16::from_array(spread));
+    let mut at = pos;
+    loop {
+        piece.copy_to_slice(&mut out[at..at + 16]);
+        at += 16;
+        if at >= pos + len {
+            break;
+        }
+        piece = piece.swizzle_dyn(next);
+    }
+}
+
+/// Lab (`simd`): for each offset under 16, the shuffle that spreads its pattern over 16 bytes
+/// (byte `i` from `i % offset`), and the one that gives the next 16 from the last (from
+/// `(16 + i) % offset`).
+#[cfg(feature = "simd")]
+const SHUFFLES: [[[u8; 16]; 2]; 16] = {
+    let mut s = [[[0; 16]; 2]; 16];
+    let mut k = 1;
+    while k < 16 {
+        let mut i = 0;
+        while i < 16 {
+            s[k][0][i] = (i % k) as u8;
+            s[k][1][i] = ((16 + i) % k) as u8;
+            i += 1;
+        }
+        k += 1;
+    }
+    s
+};
 
 /// Copy `len` bytes from `from` to `pos` in whole pieces of `N`, forward, `from` at least `N`
 /// back. Each piece is read from bytes already written, earlier pieces included: a byte at a
@@ -570,6 +680,7 @@ fn forward<const N: usize>(out: &mut [u8], pos: usize, from: usize, len: usize) 
 /// at least 8 long, then copied forward in pieces of 8. Writes fewer than `PIECE` bytes past
 /// the copy's end.
 // Out of line, as `copy_back_exact`: rare, and the element loop stays small.
+#[cfg(not(feature = "simd"))]
 #[inline(never)]
 fn expand(out: &mut [u8], pos: usize, from: usize, len: usize) {
     let (end, mut to) = (pos + len, pos);

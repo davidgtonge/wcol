@@ -6,6 +6,8 @@
 //! decode bytes into caller-provided buffers; [`Scanner::step`] drives them. See `docs/scanner.md`,
 //! and the plan and its phases in `docs/plan.md`.
 #![deny(unsafe_code)]
+// Lab only: the Snappy decoder's byte shuffle (`codec`). Nightly-2026-05-01.
+#![cfg_attr(feature = "simd", feature(portable_simd))]
 
 pub mod arena;
 mod bytes;

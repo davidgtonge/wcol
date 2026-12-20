@@ -77,7 +77,29 @@ pub enum CombineMode {
     /// table holds update their groups, and any other key is appended as a group of its own,
     /// until the table is full and flushes. Each flush starts learning again.
     Frozen { groups: usize },
+    /// Lab: [`CombineMode::Frozen`] at the most groups whose index, hashes, keys and states
+    /// fit `bytes` ([`groups_within`]): a working set sized for a core's L1d.
+    FrozenBytes { bytes: usize },
 }
+
+/// Lab: the most groups, at least 8, whose index, hashes, keys and widest states fit `bytes`,
+/// as [`table::bytes_for`] counts them, a canonical key taken as [`LAB_KEY_BYTES`].
+pub fn groups_within(bytes: usize, config: &CombinerConfig) -> usize {
+    let s = &config.schema;
+    let state = s.columns().group_bytes(Widths::Widest);
+    let fits = |groups: usize| {
+        table::bytes_for(groups, groups * LAB_KEY_BYTES, 0, state, s.packing())
+            .is_ok_and(|b| b <= bytes)
+    };
+    let mut groups = 8;
+    while groups < config.groups && fits(groups + 1) {
+        groups += 1;
+    }
+    groups
+}
+
+/// Lab: the bytes a canonical (variable-length) key is taken to store, for [`groups_within`].
+pub const LAB_KEY_BYTES: usize = 24;
 
 #[derive(Clone, Debug)]
 pub struct CombinerConfig {
@@ -432,8 +454,16 @@ impl Combiner {
         };
         if let Some(table) = &mut table {
             table.set_find(intake.find());
-            if let CombineMode::Frozen { groups } = config.mode {
-                table.cap_index(groups)?;
+            match config.mode {
+                CombineMode::Frozen { groups } => table.cap_index(groups)?,
+                CombineMode::FrozenBytes { bytes } => {
+                    let groups = groups_within(bytes, &config);
+                    if std::env::var_os("WCOL_LAB_SAY").is_some() {
+                        std::eprintln!("lab: l1:{bytes} indexes {groups} groups");
+                    }
+                    table.cap_index(groups)?
+                }
+                _ => {}
             }
         }
         Ok(Self {
@@ -590,19 +620,21 @@ impl Combiner {
             false => 0,
         };
         let indexed_full = part == Some(Part::Groups) && table.find() == Find::ByKey;
-        if let (CombineMode::Frozen { .. }, true) = (self.config.mode, indexed_full) {
-            if table.len() < table.capacity(Part::Groups) {
-                table.freeze();
-                let at = table.len();
-                let rest = KeyBatch {
-                    offsets: &key_offsets[grouped..],
-                    bytes: keys,
-                    hashes: &hashes[grouped..],
-                };
-                let (more, _) = group(table, rest, &mut ids[grouped..n]);
-                grouped += more;
-                appended += table.len() - at;
-            }
+        let freezes = matches!(
+            self.config.mode,
+            CombineMode::Frozen { .. } | CombineMode::FrozenBytes { .. }
+        );
+        if freezes && indexed_full && table.len() < table.capacity(Part::Groups) {
+            table.freeze();
+            let at = table.len();
+            let rest = KeyBatch {
+                offsets: &key_offsets[grouped..],
+                bytes: keys,
+                hashes: &hashes[grouped..],
+            };
+            let (more, _) = group(table, rest, &mut ids[grouped..n]);
+            grouped += more;
+            appended += table.len() - at;
         }
         self.stats.appended += appended as u64;
         let inserted = table.len() - before;

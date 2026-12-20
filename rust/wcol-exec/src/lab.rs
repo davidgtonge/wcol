@@ -3,7 +3,8 @@
 //! machine, run by run.
 //!
 //! - `WCOL_LAB_COMBINE`: `adaptive` (main's), `local` (find by key, the bypass off), `forward`
-//!   (Raw frames from open), `runs` (no lookup: each run a partial), `frozen:<groups>`.
+//!   (Raw frames from open), `runs` (no lookup: each run a partial), `frozen:<groups>`, `l1:<bytes>` (frozen at the groups
+//!   whose index, hashes, keys and states fit `<bytes>`).
 //! - `WCOL_LAB_REDUCE`: `today` (main's), or `deferred:<groups>`: a reducer appends every row
 //!   from the first, spills each `<groups>` of them into its 16 partitions, and rebuilds each
 //!   partition in a table sized once from its rows.
@@ -24,6 +25,9 @@ pub fn combine_mode() -> CombineMode {
         match v.split_once(':') {
             Some(("frozen", groups)) => CombineMode::Frozen {
                 groups: groups.parse().expect("WCOL_LAB_COMBINE=frozen:<groups>"),
+            },
+            Some(("l1", bytes)) => CombineMode::FrozenBytes {
+                bytes: bytes.parse().expect("WCOL_LAB_COMBINE=l1:<bytes>"),
             },
             _ => match v.as_str() {
                 "" | "adaptive" => CombineMode::Adaptive,

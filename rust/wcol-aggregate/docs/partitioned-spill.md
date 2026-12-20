@@ -301,9 +301,10 @@ and Q34's 1.6 (CI counters, arm64).
   changes. A kept block is held compressed, so the blocks' grant holds more of them.
 - The check is of the bytes stored, verified before an LZ4 payload is decoded; a payload that
   does not decode to the length it states is corrupt.
-- A run stops trying LZ4 at its first block that does not save a sixteenth, and writes the rest
-  raw: its blocks hold the same columns, and trying costs as much as compressing. Each run tries
-  again (Q4's `UserID` blocks never compress).
+- A run stops trying LZ4 at its first block of a quarter of the room or more that does not save
+  a sixteenth, and writes the rest raw: its blocks hold the same columns, and trying costs as
+  much as compressing. A shorter block, such as a partition's last, tries and stays raw without
+  ending it. Each run tries again (Q4's `UserID` blocks never compress).
 - A reducer allocates at its first spill an LZ4 output buffer (LZ4's longest output of a
   longest block, about 1.1 of it) and a decode buffer of a longest block, and `lz4_flex`
   allocates its 16 KiB table on each block it compresses: about 553 KiB more a reducer at

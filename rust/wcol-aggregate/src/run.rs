@@ -454,6 +454,14 @@ pub fn column_mut<'b>(
     &mut block[from..][..n * usize::from(widths[c])]
 }
 
+/// Whether a run that tried LZ4 (`zip`) still tries it after a block of `len` bytes, stored as
+/// LZ4 (`zipped`) or raw, out of `room`. A block of a quarter of the room or more that stays raw
+/// ends it: a run's blocks hold the same columns, and trying costs as much as compressing. A
+/// shorter one, such as a partition's last, says little of the rest.
+pub fn still_zips(zip: bool, zipped: bool, len: usize, room: usize) -> bool {
+    zipped || zip && len < room / 4
+}
+
 /// Close the block `fill` laid out at the start of `block`, `place` bytes into its segment, every
 /// group put: store its payload as LZ4 through `zip` when that saves a sixteenth of it, raw when
 /// not, when there is no `zip` or when it is shorter than [`zip_bytes`] asks, and write its

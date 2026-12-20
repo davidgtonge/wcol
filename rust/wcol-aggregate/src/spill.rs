@@ -632,7 +632,8 @@ pub(crate) fn spill(
     let place = run.bytes + at as u64 - ws.starts[p];
     let zip = run.zip.then_some(&mut ws.encoded[..]);
     let (len, zipped) = run::finish(block, place, shape, fill, zip);
-    let (filled, run) = (at + len, Run { zip: zipped, ..run });
+    let zip = run::still_zips(run.zip, zipped, len, room);
+    let (filled, run) = (at + len, Run { zip, ..run });
     let spilled = &mut r.stats.spill.spilled;
     spilled.records += groups as u64;
     spilled.bytes += filled as u64;

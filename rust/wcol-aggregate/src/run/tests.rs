@@ -76,6 +76,18 @@ fn groups(shape: Shape, n: usize, seed: u64, large: bool) -> Vec<Group> {
     out
 }
 
+/// `n` groups of keys that vary and no sketches, their keys and states random bytes: a block of
+/// them never saves a sixteenth.
+fn random_groups(n: usize, seed: u64) -> Vec<Group> {
+    let mut rng = Rng::new(seed);
+    let mut bytes = |len: usize| (0..len).map(|_| rng.next() as u8).collect::<Vec<_>>();
+    let mut out: Vec<Group> = (0..n)
+        .map(|i| (bytes(i % (MAX_KEY + 1)), bytes(STATE), Vec::new()))
+        .collect();
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
 fn varying_of(shape: Shape, g: &Group) -> usize {
     shape.key_bytes(g.0.len()) + g.2.len()
 }
@@ -515,6 +527,46 @@ fn any_changed_bit_of_an_lz4_block_is_corrupt_before_it_is_decoded() {
             assert!(decoded.iter().all(|&b| b == 0xaa), "byte {byte} bit {bit}");
         }
     }
+}
+
+#[test]
+fn a_run_stops_trying_lz4_after_a_long_block_stays_raw() {
+    let (shape, room) = (shape(Key::Varies { max: MAX_KEY }, 0), 1 << 16);
+    let (long, short) = (random_groups(600, 1), random_groups(20, 2));
+    let compressible = groups(shape, 600, 3, false);
+    assert!(gathered(shape, &long, room, 0).len() >= room / 4);
+    assert!(gathered(shape, &short, room, 0).len() < room / 4);
+    // Write `blocks` as one run does, trying each as LZ4 while the run still tries: whether
+    // each is stored as LZ4.
+    let run = |blocks: &[&[Group]]| -> Vec<bool> {
+        let (mut zip, mut buf) = (true, vec![0; zip_bytes(room)]);
+        let mut out = Vec::new();
+        for groups in blocks {
+            let block = gathered_through(shape, groups, room, 0, zip.then_some(&mut buf[..]));
+            let zipped = block[12] == LZ4;
+            zip = still_zips(zip, zipped, block.len(), room);
+            out.push(zipped);
+        }
+        out
+    };
+    assert_eq!(run(&[&compressible]), [true]);
+    assert_eq!(
+        run(&[&long, &compressible]),
+        [false, false],
+        "a long raw block ends it"
+    );
+    assert_eq!(
+        run(&[&short, &compressible]),
+        [false, true],
+        "a short one does not"
+    );
+    assert_eq!(
+        run(&[&compressible, &short, &long, &compressible]),
+        [true, false, false, false]
+    );
+    // Each run starts trying again, whatever the run before it ended with.
+    assert_eq!(run(&[&long]), [false]);
+    assert_eq!(run(&[&compressible]), [true], "a new run");
 }
 
 #[test]

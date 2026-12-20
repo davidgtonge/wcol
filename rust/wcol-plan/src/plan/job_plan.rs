@@ -459,17 +459,15 @@ fn next_graph(
         text: sql,
         answers: &answers,
     };
-    let pick = match late {
-        Some(output) => {
-            plan_late_pick(sql, objects, batch_rows, config)?.map(|pick| (pick, output))
-        }
-        None => None,
-    };
-    match (pick, steps) {
-        (Some(((exec, plan, columns), _)), []) => {
-            Ok(Next::Pick(exec, columns, plan.estimated_group_bytes))
-        }
-        (Some((_, output)), [picked]) => {
+    // A step left after the subqueries' is the pick's: only a late read runs one.
+    match (late, steps) {
+        (Some(_), []) => match plan_late_pick(sql, objects, batch_rows, config)? {
+            Some((exec, plan, columns)) => {
+                Ok(Next::Pick(exec, columns, plan.estimated_group_bytes))
+            }
+            None => Ok(Next::Query(answers)),
+        },
+        (Some(output), [picked]) => {
             let (exec, columns) = plan_late_read(sql, objects, picked, batch_rows, config, output)?;
             Ok(Next::ReadBack(exec, columns))
         }

@@ -18,7 +18,9 @@ use crate::plan::result::{
     export_steps, exports_date, finalize_steps, result_columns, row_frames, row_steps,
 };
 use crate::plan::scans::{best_units_first, node_scans, scan_output, top_k_ranges};
-use crate::plan::sql_parser::{break_ties_at_limit, parse_sql_v0, plan_query, Column, OutputItem};
+use crate::plan::sql_parser::{
+    break_ties_at_limit, parse_sql_v0, plan_query, Column, OutputItem, PlanError, Written,
+};
 use wcol_data::catalog::{CatalogColumn, ColumnKind, Logical};
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_data::OwnedWcolBatch;
@@ -208,15 +210,31 @@ pub(crate) fn lower_rows(
     }
 }
 
-/// `sql` planned against `footer`'s columns: what it asks of its table, and its result columns.
-pub fn plan_sql(sql: &str, footer: &Plan) -> WcolResult<(WcolLogicalPlan, Vec<OutputItem>)> {
-    let unsupported = "sql is not supported by the planner";
-    let query = parse_sql_v0(sql).map_err(|err| {
+const UNSUPPORTED: &str = "sql is not supported by the planner";
+
+/// `sql` parsed, or why the planner does not read it.
+pub(crate) fn parse_sql(sql: &str) -> WcolResult<Written<'_>> {
+    parse_sql_v0(sql).map_err(|err| {
         WcolError::new(
             ErrorClass::Refused,
-            format!("{unsupported}: {} at {}", err.msg, err.at),
+            format!("{UNSUPPORTED}: {} at {}", err.msg, err.at),
         )
-    })?;
+    })
+}
+
+/// A planning error as a job reports it: only what the planner does not run is unsupported; a
+/// column the table lacks is the request's.
+pub(crate) fn sql_error(err: PlanError) -> WcolError {
+    let error = WcolError::from(err);
+    match error.class() {
+        ErrorClass::Refused => error.context(UNSUPPORTED),
+        ErrorClass::BadInput | ErrorClass::Retryable | ErrorClass::Bug => error,
+    }
+}
+
+/// `sql` planned against `footer`'s columns: what it asks of its table, and its result columns.
+pub fn plan_sql(sql: &str, footer: &Plan) -> WcolResult<(WcolLogicalPlan, Vec<OutputItem>)> {
+    let query = parse_sql(sql)?;
     let columns: Vec<Column<'_>> = footer
         .leaves
         .iter()
@@ -231,14 +249,7 @@ pub fn plan_sql(sql: &str, footer: &Plan) -> WcolResult<(WcolLogicalPlan, Vec<Ou
             print: print(leaf.logical),
         })
         .collect();
-    // Only what the planner does not run is unsupported: a column the table lacks is the request's.
-    plan_query(&query, &columns).map_err(|err| {
-        let error = WcolError::from(err);
-        match error.class() {
-            ErrorClass::Refused => error.context(unsupported),
-            ErrorClass::BadInput | ErrorClass::Retryable | ErrorClass::Bug => error,
-        }
-    })
+    plan_query(&query, &columns).map_err(sql_error)
 }
 
 /// The schema every object shares: the first footer's, once each object's columns match it.

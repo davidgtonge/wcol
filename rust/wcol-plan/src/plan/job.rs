@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use serde_json::Value;
 
 use crate::plan::distributed::ParquetOutputPolicy;
-use crate::plan::sql_parser::{parse_statement, KMeansOptions, Statement};
+use crate::plan::sql_parser::{inline, parse_statement, KMeansOptions, Statement};
 
 /// One object. A prefix, a glob, and a list are not a source.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -109,8 +109,11 @@ pub fn parse_job_request(body: &str) -> Result<JobRequest, String> {
                 return Err("CREATE MODEL does not take an output sink".into());
             }
             let source = one_source(sources)?;
-            if query.from.0 != source.table {
-                return Err(format!("FROM {} is not a table in sources", query.from.0));
+            // A query the planner does not read is refused as planning refuses it.
+            if let Ok((query, _)) = inline(&query) {
+                if query.from.0 != source.table {
+                    return Err(format!("FROM {} is not a table in sources", query.from.0));
+                }
             }
             if name.contains('/') || name.contains('\\') || name == "." || name == ".." {
                 return Err("invalid model name".into());

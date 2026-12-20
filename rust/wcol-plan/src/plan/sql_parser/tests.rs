@@ -1,10 +1,18 @@
 use super::*;
 use wcol_predicate::CmpOp;
 
+/// The table a query as written names in its FROM.
+fn table<'a>(query: &Written<'a>) -> &'a str {
+    match query.from.source {
+        Source::Named(Ident(name)) => name,
+        Source::Nested { .. } => panic!("a nested query"),
+    }
+}
+
 #[test]
 fn parse_simple_count() {
     let q = parse_sql_v0("SELECT COUNT(*) FROM hits;").unwrap();
-    assert_eq!(q.from.0, "hits");
+    assert_eq!(table(&q), "hits");
     assert_eq!(q.select.len(), 1);
 }
 
@@ -27,7 +35,7 @@ fn parse_create_model_uses_select_parser_and_defaults() {
     assert_eq!(options.max_iterations, 100);
     assert_eq!(options.seed, 42);
     assert_eq!(options.tolerance, 1e-4);
-    assert_eq!(query.from.0, "customers");
+    assert_eq!(table(&query), "customers");
     assert!(query_sql.starts_with("SELECT"));
     assert!(query.where_.is_some());
     assert_eq!(query.select.len(), 2);
@@ -70,7 +78,7 @@ fn parse_count_distinct() {
     let sql = "SELECT COUNT(DISTINCT UserID) FROM hits;";
     let q = parse_sql_v0(sql).unwrap();
     assert_eq!(q.select.len(), 1);
-    assert_eq!(q.from.0, "hits");
+    assert_eq!(table(&q), "hits");
 }
 
 #[test]
@@ -90,7 +98,7 @@ fn parse_approx_count_distinct() {
     let sql = "SELECT approx_count_distinct(UserID) FROM hits;";
     let q = parse_sql_v0(sql).unwrap();
     assert_eq!(q.select.len(), 1);
-    assert_eq!(q.from.0, "hits");
+    assert_eq!(table(&q), "hits");
     match &q.select[0].expr {
         Expr::Agg { func, arg, .. } => {
             assert_eq!(*func, AggFn::ApproxDistinct);
@@ -137,7 +145,7 @@ fn parse_having() {
 #[test]
 fn parse_no_semicolon() {
     let q = parse_sql_v0("SELECT 1 FROM t").unwrap();
-    assert_eq!(q.from.0, "t");
+    assert_eq!(table(&q), "t");
 }
 
 #[test]
@@ -440,7 +448,7 @@ fn a_quoted_identifier_is_a_name_and_never_a_keyword() {
         ["CounterID", "count", "Search Phrase"].map(|name| Expr::Ident(Ident(name)))
     );
     assert_eq!(q.select[2].alias, Some(Ident("from")));
-    assert_eq!(q.from, Ident("hits"));
+    assert_eq!(q.from.source, Source::Named(Ident("hits")));
     let Some(Expr::Compare { left, .. }) = &q.where_ else {
         panic!("expected comparison")
     };
@@ -498,7 +506,7 @@ fn comments_are_whitespace() {
         "-- leading\nSELECT COUNT(*)\n-- between\nFROM hits --",
     ] {
         let q = parse_sql_v0(sql).unwrap_or_else(|err| panic!("{sql}: {err:?}"));
-        assert_eq!(q.from.0, "hits", "{sql}");
+        assert_eq!(table(&q), "hits", "{sql}");
     }
     // A comment ends a token, and `-` before a number is still a minus.
     let q = parse_sql_v0("SELECT SUM(ResolutionWidth --100\n) FROM hits").unwrap();
@@ -587,7 +595,7 @@ fn pattern_operators_are_calls() {
 #[test]
 fn a_table_alias_and_columns_named_with_a_table() {
     let q = parse_sql_v0("SELECT h.URL FROM hits AS h").unwrap();
-    assert_eq!((q.from, q.alias), (Ident("hits"), Some(Ident("h"))));
+    assert_eq!((table(&q), q.alias), ("hits", Some(Ident("h"))));
     assert_eq!(
         q.select[0].expr,
         Expr::Qualified {
@@ -696,4 +704,34 @@ fn select_distinct() {
             .distinct
     );
     assert!(parse_sql_v0("SELECT DISTINCT FROM t").is_err());
+}
+
+/// WITH names queries, each with its columns' names or none; a FROM nests a query, its alias
+/// and the names of its columns after it; RECURSIVE is refused.
+#[test]
+fn parse_with_and_nested_queries() {
+    let q = parse_sql_v0(
+        "WITH a (x, y) AS (SELECT p, q FROM t), b AS (SELECT x FROM a) \
+         SELECT n FROM (SELECT x n FROM b) AS c (n)",
+    )
+    .unwrap();
+    let names: Vec<_> = q.from.with.iter().map(|cte| cte.name.0).collect();
+    assert_eq!(names, ["a", "b"]);
+    assert_eq!(q.from.with[0].columns, [Ident("x"), Ident("y")]);
+    assert_eq!(table(&q.from.with[1].query), "a");
+    assert_eq!(q.alias, Some(Ident("c")));
+    let Source::Nested { query, columns } = &q.from.source else {
+        panic!("a nested query");
+    };
+    assert_eq!(columns, &[Ident("n")]);
+    assert_eq!(query.select[0].alias, Some(Ident("n")));
+    assert_eq!(table(query), "b");
+    for sql in [
+        "WITH RECURSIVE t AS (SELECT a FROM x) SELECT a FROM t",
+        "WITH t AS SELECT a FROM x SELECT a FROM t",
+        "WITH t AS (SELECT a FROM x) SELECT a FROM t u (b)",
+        "SELECT a FROM (SELECT a FROM x",
+    ] {
+        assert!(parse_sql_v0(sql).is_err(), "accepted {sql}");
+    }
 }

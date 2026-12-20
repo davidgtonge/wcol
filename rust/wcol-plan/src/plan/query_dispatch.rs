@@ -33,7 +33,9 @@ use wcol_exec::tasks::scan::program::ingest::IngestGroup;
 use wcol_exec::tasks::scan::program::scanner::{
     groups_footer, size_scan, Dictionaries, Reads, ScannerSettings, Unscannable, SCAN_BYTES_LIMIT,
 };
-use wcol_exec::tasks::scan::program::{row_id_of, ScanProgram, ScanSource};
+use wcol_exec::tasks::scan::program::{row_id_of, ScanOutput, ScanProgram, ScanSource};
+use wcol_exec::tasks::scan::task::task_bytes;
+use wcol_exec::transport::port_budget::Slots;
 use wcol_parquet::Plan;
 
 /// One worker slot's scan and the reads the plan expects it to make.
@@ -362,7 +364,10 @@ pub(crate) const COMBINER_BYTES: u64 = 4 * 1024 * 1024;
 
 /// The scan task program for `source`, `node`'s scan of `plan`, or why the task cannot run it.
 /// A job it cannot run fails here, before its graph is built. The source is sized here: its
-/// output says how it holds its dictionaries, and the output reads the source's columns.
+/// output says how it holds its dictionaries, and the output reads the source's columns. Its
+/// scanner holds at most [`SCAN_BYTES_LIMIT`], or less if the scan's floor must fit `memory`
+/// ([`fit_scan`]), its read window shrinking with its limit.
+#[allow(clippy::too_many_arguments)]
 fn scan_program(
     plan: &ScanPlan,
     node: NodeId,
@@ -371,18 +376,52 @@ fn scan_program(
     catalog: &[CatalogColumn],
     batch_rows: u32,
     reads: Reads,
+    memory: Option<usize>,
 ) -> WcolResult<ScanProgram> {
     let output = scan_output(&plan.shape, &source, computed, catalog, COMBINER_BYTES);
-    source.scan = size_groups(
-        &source.groups,
-        row_id_of(computed),
-        catalog,
-        reads,
+    let size = |limit: usize| {
+        // At most the window given, so it fits in a u32.
+        let window = (reads.window as usize * limit / SCAN_BYTES_LIMIT).max(1) as u32;
+        let reads = Reads { window, ..reads };
+        let held = output.dictionaries();
+        size_groups(
+            &source.groups,
+            row_id_of(computed),
+            catalog,
+            reads,
+            batch_rows,
+            held,
+            limit,
+        )
+    };
+    let program = |source: ScanSource, output: ScanOutput| ScanProgram {
         batch_rows,
-        output.dictionaries(),
-        SCAN_BYTES_LIMIT,
-    )
-    .map_err(|err| {
+        catalog: catalog.to_vec(),
+        source,
+        computed: computed.to_vec(),
+        filter: plan.filter.clone(),
+        output,
+    };
+    let limit = memory.map_or(SCAN_BYTES_LIMIT, |memory| {
+        // A host reserves a slot for each of the scan's outputs.
+        let outputs = match &output {
+            ScanOutput::Combine(combines) => combines.iter().map(|c| c.partitions as usize).sum(),
+            ScanOutput::Rows(_) => 1,
+        };
+        let slots = Slots::for_ports(0, outputs);
+        fit_scan(memory, |limit| {
+            let scan = size(limit).ok()?;
+            let sized = program(
+                ScanSource {
+                    scan,
+                    ..source.clone()
+                },
+                output.clone(),
+            );
+            Some(task_bytes(&sized, slots, outputs).unwrap_or(usize::MAX))
+        })
+    });
+    source.scan = size(limit).map_err(|err| {
         // The planner sized the scan from footers it checked: what is left is what the scanner
         // cannot scan.
         let class = match err {
@@ -393,16 +432,36 @@ fn scan_program(
         };
         WcolError::new(class, format!("node {}: {err}", node.0))
     })?;
-    let program = ScanProgram {
-        batch_rows,
-        catalog: catalog.to_vec(),
-        source,
-        computed: computed.to_vec(),
-        filter: plan.filter.clone(),
-        output,
-    };
+    let program = program(source, output);
     wcol_exec::tasks::scan::task::check(&program).map_err(Refusal::ScanTask)?;
     Ok(program)
+}
+
+/// The largest scanner limit, in whole MiB up to [`SCAN_BYTES_LIMIT`], at which a scan's
+/// `floor` is within `memory`. A limit the scanner cannot scan within (`None`) counts as
+/// fitting, as a floor only grows with its limit. If none fits, the scanner keeps its own
+/// limit, and the host refuses the floors.
+fn fit_scan(memory: usize, floor: impl Fn(usize) -> Option<usize>) -> usize {
+    const MIB: usize = 1 << 20;
+    let fits = |mib: usize| floor(mib * MIB).is_none_or(|floor| floor <= memory);
+    let most = SCAN_BYTES_LIMIT / MIB;
+    if fits(most) {
+        return SCAN_BYTES_LIMIT;
+    }
+    // `fits(low)` (a limit of nothing scans nothing) and not `fits(high)`.
+    let (mut low, mut high) = (0, most);
+    while high - low > 1 {
+        let mid = low + (high - low) / 2;
+        if fits(mid) {
+            low = mid;
+        } else {
+            high = mid;
+        }
+    }
+    match low {
+        0 => SCAN_BYTES_LIMIT,
+        mib => mib * MIB,
+    }
 }
 
 /// The graph that runs `plan` over `table`: the footer's answer, or its [`scan_graph`].
@@ -565,6 +624,9 @@ pub(crate) fn node_programs(
             .map_or(0, |at| footer.chunks[at].pages.uncompressed)
     })?;
     let reads = scan_reads(config)?;
+    let memory = config
+        .scans_memory
+        .map(|memory| memory / scans.len().max(1));
     scans
         .into_iter()
         .map(|scan| {
@@ -585,8 +647,9 @@ pub(crate) fn node_programs(
                 claim_units: scan.claim_units,
             };
             let object = usize::from(scan.source);
-            let mut program =
-                scan_program(plan, node, source, &computed, &catalog, batch_rows, reads)?;
+            let mut program = scan_program(
+                plan, node, source, &computed, &catalog, batch_rows, reads, memory,
+            )?;
             top_k_ranges(&mut program, object_chunks(&table.metadata, object));
             best_units_first(&mut own_units, &program);
             let work = (!own_units.is_empty()).then(|| TaskWork {
@@ -652,4 +715,24 @@ fn footer_rows(
     }
     batch.set_row_count(rows).map_err(|err| err.to_string())?;
     Ok(batch)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MIB: usize = 1 << 20;
+
+    #[test]
+    fn a_scan_keeps_the_largest_limit_whose_floor_fits() {
+        // A floor of its limit and 10 MiB besides fits 40 MiB at 30.
+        assert_eq!(fit_scan(40 * MIB, |limit| Some(limit + 10 * MIB)), 30 * MIB);
+        // Its own limit, when that fits.
+        assert_eq!(fit_scan(usize::MAX, Some), SCAN_BYTES_LIMIT);
+        // Limits the scanner cannot scan within fit: 20 MiB is the largest of twice its limit.
+        let floor = |limit: usize| (limit >= 5 * MIB).then_some(2 * limit);
+        assert_eq!(fit_scan(40 * MIB, floor), 20 * MIB);
+        // None fits: its own limit, for the host to refuse.
+        assert_eq!(fit_scan(MIB, |limit| Some(limit + MIB)), SCAN_BYTES_LIMIT);
+    }
 }

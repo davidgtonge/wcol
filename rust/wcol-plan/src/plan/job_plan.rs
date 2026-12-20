@@ -844,6 +844,12 @@ fn apply_planner_hints(config: &mut PhysicalPlannerConfig, body: &str) -> Result
             config.hash_aggregate.reducers = Some(reducers as u32);
         }
     }
+    // The memory the host runs each graph within, every task's floor reserved at once.
+    if let Some(memory) = value.get("memoryBytes").and_then(|v| v.as_u64()) {
+        if memory > 0 {
+            config.within(memory);
+        }
+    }
     Ok(())
 }
 
@@ -945,6 +951,21 @@ mod tests {
         assert_eq!(tables(r#"{"host":"native"}"#), Tables::HostShare);
         let fixed = r#"{"host":"native","targetGroupBytes":2048}"#;
         assert_eq!(tables(fixed), Tables::Planned);
+    }
+
+    #[test]
+    fn a_hosts_memory_sizes_the_plan_to_it() {
+        let config = |body: &str| {
+            let mut config = PhysicalPlannerConfig::for_coordinator(4);
+            apply_planner_hints(&mut config, body).unwrap();
+            config
+        };
+        let mut within = PhysicalPlannerConfig::for_coordinator(4);
+        within.within(256 << 20);
+        assert_eq!(config(r#"{"memoryBytes":268435456}"#), within);
+        let unbounded = PhysicalPlannerConfig::for_coordinator(4);
+        assert_eq!(config(r#"{"sql":"SELECT 1"}"#), unbounded);
+        assert_eq!(config(r#"{"memoryBytes":0}"#), unbounded);
     }
 
     #[test]

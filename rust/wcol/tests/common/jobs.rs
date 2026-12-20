@@ -154,7 +154,7 @@ pub fn file_answer(path: &Path, sql: &str, batch_rows: u32) -> Result<String, St
 /// says, or why it failed, with the failure's class: planning's, or a task's.
 pub fn table_answer(path: &Path, sql: &str, run: &FileRun<'_>) -> WcolResult<String> {
     let file = File::open(path).map_err(|err| err.to_string())?;
-    let body = native_job::json_body(run.table, sql, 100_000, &serde_json::Map::new());
+    let body = native_job::json_body(run.table, sql, 100_000, run.budget, &serde_json::Map::new());
     let request = PlanRequest {
         max_nodes: run.nodes,
         batch_rows: run.batch_rows,

@@ -223,7 +223,7 @@ fn counted(
     sql: &str,
     args: &Args,
 ) -> Result<Counted, Map<String, Value>> {
-    let body = json_body("hits", sql, ROW_CAP, &args.hints);
+    let body = json_body("hits", sql, ROW_CAP, args.budget, &args.hints);
     let footer = footers
         .footer(file)
         .map_err(|why| report("run failed", why))?;

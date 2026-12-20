@@ -554,7 +554,20 @@ fail first at an end gone (`Slot::take_task`,
   `native_bench` fails a job whose engine peak passes what its graphs reserved, and reports
   each task's heap and holding (`task_heap_bytes`, `task_held_bytes`). Timed runs count
   nothing.
-- **A plan over budget is a typed error.** Nothing falls back, and nothing shrinks to fit.
+- **The planner sizes a graph to the host's budget** when the job carries it (`memoryBytes`,
+  which `native_bench` and `native_run --memory` set; `PhysicalPlannerConfig::within`): no more
+  reducers than the budget holds tables of their 16 MiB target, and the scans' floors within
+  five eighths of it, evenly between a graph's scans (`scans_memory`). A scan whose floor at its
+  scanner's own limit (60 MiB) passes its share gets the largest limit, in whole MiB, at which
+  it fits, its read window shrinking with it (`fit_scan`). At a few GiB nothing changes: the 43
+  ClickBench plans at 12 GiB are those planned without a budget. At 256 MiB on four threads
+  every one plans within it (`full_hits_plans_within_256_mib`), Q28's floors at 196 MiB where
+  they were 753. A scanner below its footer's bounds refuses a page or dictionary its room does
+  not hold when it reads it (`PageTooLarge`, `DictionaryTooLarge`): the footer bounds a page by
+  its whole chunk. Q23's read-back at 256 MiB does: its eleven column groups get 15 MiB each,
+  and the 34 small columns of one need about 24.
+- **A plan over budget is a typed error.** Nothing falls back, and the host shrinks nothing to
+  fit.
 - **Two measurements, reported apart:**
   - **engine memory:** floors plus grants, which the host checks and must never exceed;
   - **process memory:** engine memory plus thread stacks, allocator overhead, runtime metadata

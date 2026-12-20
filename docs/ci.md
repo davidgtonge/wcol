@@ -8,7 +8,7 @@ on one of them: 4 vCPUs and 16 GB, on x86-64 (`ubuntu-24.04`) or arm64 (`ubuntu-
 | `check` | `ci.yml` | every PR and push to main | x86-64 | lint, a test, a Miniflare answer |
 | `speed-gate` | `ci.yml` | every PR and push to main | x86-64 | a counter or instruction count past its slack |
 | `answers` | `ci.yml` | every PR and push to main | x86-64, arm64 | a wrong answer, a refusal, a crash |
-| `full hits` | `bench.yml` | push to main, by hand, PRs labelled `bench` | x86-64, arm64 | a wrong answer, a refusal, a crash; never speed |
+| `full hits` | `bench.yml` | push to main, by hand (at any budget), PRs labelled `bench` | x86-64, arm64 | a wrong answer, a refusal, a crash; never speed |
 
 ## `check`
 
@@ -45,7 +45,9 @@ THREADS=4 NODES=4 BUDGET_MIB=384 HINTS='{"hashReducers":4,"targetGroupBytes":655
   runners, at four threads, found:
   - **Floors.** A graph is refused before any task opens if its tasks' floors exceed the budget.
     The widest are Q22's, which reads URL and Title: 344 MiB at four scans, 206 MiB at two and
-    137 MiB at one. Q23's late read and Q28 follow.
+    137 MiB at one. Q23's late read and Q28 follow. (This sweep predates planning within the
+    budget: the planner now shrinks a graph's reducers and scans to fit it, `docs/native-host.md`
+    section 6.)
   - **Spill.** The host sizes each reducer's table to its share of the budget. Only at 96 MiB
     and under do any reducers spill on 500k rows, and only those of Q9, Q13, Q14, Q18, Q31 and
     Q32. At 96 MiB and four scans, 9 queries' floors do not fit. At one scan nothing spills
@@ -74,7 +76,10 @@ RUNS=5 THREADS=4 BUDGET_GIB=12 KILL_GIB=13 MIN_FREE_GIB=5 \
   job is far steadier. That ratio is what this job tracks: the gap to DuckDB.
 - **When.** It downloads about 15 GB from ClickHouse's public host on each run, and the file is
   too big for the repository's 10 GB Actions cache, so it does not run on every PR. Add the
-  `bench` label to a PR to run it there, or run the workflow by hand.
+  `bench` label to a PR to run it there, or run the workflow by hand. A run by hand may give
+  both engines another budget and number of runs (`budget_gib`, `runs`):
+  `gh workflow run bench.yml --ref <branch> -f budget_gib=0.25 -f runs=3`. Runs at different
+  budgets on one branch do not cancel each other.
 - **DuckDB.** The official 2.0.1 CLI, the version ClickBench publishes, from its Linux release
   archive (checked by SHA-256).
 - **Like for like.** Both engines get 4 threads and 12 GiB, of the runner's 16 GB: ClickBench
@@ -120,6 +125,7 @@ RUNS=5 THREADS=4 BUDGET_GIB=12 KILL_GIB=13 MIN_FREE_GIB=5 \
   run downloads to compare with.
 - **What fails.** A wrong answer, a refusal, a WCOL crash or a stopped WCOL run. A DuckDB failure
   is listed in the table but fails nothing: it is not WCOL's to fix. Speed never fails it.
+  DuckDB runs each query whatever WCOL's result, so every query has its time.
 
 ## Durations
 

@@ -169,7 +169,7 @@ describe("matrix records", () => {
   });
 
   it("names an imported failure's status from its message", () => {
-    assert.equal(statusOf("memory floors 2 GiB over the budget"), "planning_refusal");
+    assert.equal(statusOf("the tasks' floors and the host's structures are 357216646 bytes, over the host's budget of 201326592"), "planning_refusal");
     assert.equal(statusOf("Error: could not allocate 64 MiB"), "out_of_memory");
     assert.equal(statusOf("segfault"), "execution_failure");
     assert.deepEqual(envOf("2026-12-19T10:00:00.0000000Z   BUDGET_GIB: 12\n"), { BUDGET_GIB: "12" });

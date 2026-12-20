@@ -7,6 +7,7 @@ pub use plan::plan_query;
 pub use plan::{break_ties_at_limit, plan_lowered, Column, OutputItem, OutputSource, PlanError};
 
 mod ast;
+mod fuse;
 mod inline;
 mod lexer;
 mod lower;
@@ -14,11 +15,14 @@ mod parser;
 mod split;
 #[cfg(test)]
 mod tests;
+mod unnest;
+mod walk;
 
 pub use ast::*;
 pub use inline::{inline, subquery, Answer, Inlined, Nesting, Value};
 use lexer::*;
 use parser::*;
+pub use unnest::unnest;
 
 pub fn parse_sql_v0(input: &str) -> PResult<Written<'_>> {
     Parser::new(input)?.parse_query()

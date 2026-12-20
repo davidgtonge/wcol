@@ -126,6 +126,10 @@ jobs:
           echo "NATIVE_BENCH_FLAGS=--threads $threads --nodes $threads --memory $(( ${MEMORY_GIB:-0} > 0 ? MEMORY_GIB * 1073741824 : physical / 4 * 3 ))" >> "$GITHUB_ENV"
       - name: Machine
         run: |
+          # fincore, which the query wrapper reads the page cache with, is in util-linux-extra on
+          # Ubuntu 24.04; without it no try would show whether it started cold.
+          command -v fincore > /dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq util-linux-extra; }
+          fincore --bytes --noheadings --output RES /etc/hostname > /dev/null
           mkdir -p "$OUT"
           lscpu > "$OUT/lscpu.txt"
           {
@@ -225,7 +229,7 @@ jobs:
           {
             echo "WCOL: $WCOL_REF"
             echo "ClickBench: $CLICKBENCH_COMMIT"
-            [ ! -x "$CB/wcol/native_run" ] || echo "native_run: $("$CB/wcol/native_run" --version), $(rustc --version)"
+            [ ! -x "$CB/wcol/native_run" ] || echo "native_run: $("$CB/wcol/native_run" --version), $(cd rust && rustc --version)"
             [ ! -x /usr/local/bin/duckdb ] || echo "DuckDB: $(duckdb --version)"
             [ ! -x "$CB/clickhouse-parquet/clickhouse" ] || echo "ClickHouse: $("$CB/clickhouse-parquet/clickhouse" --version)"
             [ ! -d "$CB/polars/myenv" ] || echo "Polars: $("$CB/polars/myenv/bin/python3" -c 'import polars, sys; print(polars.__version__, "on Python", sys.version.split()[0])')"

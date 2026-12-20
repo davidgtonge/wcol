@@ -7,6 +7,7 @@
 
 pub mod ffi;
 pub mod kernels;
+pub mod lab;
 pub mod program;
 pub mod tasks;
 pub mod transport;

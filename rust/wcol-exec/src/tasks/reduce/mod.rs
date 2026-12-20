@@ -110,7 +110,11 @@ impl ReduceTask {
         }
         let config =
             config(&program, budget_share, frame_bytes(slot_bytes)).map_err(unsupported)?;
-        Self::new(config, partition, parts)
+        let mut task = Self::new(config, partition, parts)?;
+        if let Some(stage) = crate::lab::deferred_groups() {
+            task.reducer.defer(stage);
+        }
+        Ok(task)
     }
 
     /// A reducer of `config` whose spill runs are `partition`'s session's, in `parts`.

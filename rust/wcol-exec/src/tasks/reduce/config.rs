@@ -5,7 +5,7 @@
 
 use wcol_aggregate::agg::Agg;
 use wcol_aggregate::arena::Kind;
-use wcol_aggregate::combine::{CombineMode, Combiner, CombinerConfig, Route};
+use wcol_aggregate::combine::{Combiner, CombinerConfig, Route};
 use wcol_aggregate::pack::Packing;
 use wcol_aggregate::schema::{AggSpec, Proofs, Schema};
 use wcol_aggregate::stream::MAX_FRAME;
@@ -280,7 +280,7 @@ pub fn combiner_config(
         partitions,
         route,
         frame_bytes,
-        mode: CombineMode::Adaptive,
+        mode: crate::lab::combine_mode(),
     };
     let (groups, key_bytes, sketch_bytes) = table_size(&schema, budget, |g, k, s| {
         (config.groups, config.key_bytes, config.sketch_bytes) = (g, k, s);

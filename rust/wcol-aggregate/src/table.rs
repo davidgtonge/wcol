@@ -65,6 +65,8 @@ pub(crate) struct GroupTable {
     /// What the table used when it held the most groups, recorded before [`clear`] or a retain
     /// drops them: what [`memory`] reports once it holds fewer.
     fullest: InUse,
+    /// Lab: the most groups found by key ([`GroupTable::cap_index`]); `None`, its groups.
+    index_cap: Option<usize>,
 }
 
 /// The groups' keys, as their schema's [`Packing`] stores them, and each key's hash, which
@@ -320,6 +322,9 @@ pub(crate) enum Find {
     /// One inserted for it, unindexed, the index left empty: the probe a new key starts with,
     /// which a nearly unique key gains nothing from, is skipped.
     Append,
+    /// Lab (frozen membership): groups `0..indexed` are found by key, and a key none of them
+    /// holds is inserted unindexed, as [`Find::Append`] inserts it.
+    Frozen { indexed: usize },
 }
 
 /// Seven bits of a key's hash that choose neither its reducer nor its slot ([`crate::key::Fold`]):
@@ -725,7 +730,49 @@ impl GroupTable {
             sketches: Arena::new(sketch_bytes)?,
             index: Index::new(slot_count(groups).ok_or(ConfigError::TooLarge)?)?,
             fullest: InUse::default(),
+            index_cap: None,
         })
+    }
+
+    /// Lab: index at most `groups` groups, in an index sized for them, while the rest of the
+    /// table's room takes groups [`GroupTable::freeze`] appends. The table is empty.
+    pub(crate) fn cap_index(&mut self, groups: usize) -> Result<(), ConfigError> {
+        assert!(self.is_empty(), "capped the index of a table holding groups");
+        let groups = groups.clamp(1, self.groups);
+        self.index = Index {
+            tags: Vec::new(),
+            ids: Vec::new(),
+        };
+        self.index = Index::new(slot_count(groups).ok_or(ConfigError::TooLarge)?)?;
+        self.index_cap = Some(groups);
+        Ok(())
+    }
+
+    /// Lab: stop indexing. The groups held stay found by key; a key none of them holds is
+    /// inserted unindexed.
+    pub(crate) fn freeze(&mut self) {
+        debug_assert_eq!(self.find, Find::ByKey, "froze a table that does not find by key");
+        self.find = Find::Frozen { indexed: self.len };
+    }
+
+    pub(crate) fn find(&self) -> Find {
+        self.find
+    }
+
+    /// Lab: the empty table's index, in the buffers it has, sized for `groups` (at most its
+    /// own): a table taking a partition of a known count keeps its probes within the slots
+    /// those groups need. A larger count than its buffers hold reallocates them.
+    pub(crate) fn size_index(&mut self, groups: usize) {
+        assert!(self.is_empty(), "sized the index of a table holding groups");
+        let groups = groups.clamp(1, self.groups);
+        let slots = slot_count(groups).expect("a table's groups have slots");
+        let (tags, ids) = (&mut self.index.tags, &mut self.index.ids);
+        tags.truncate(slots);
+        ids.truncate(slots);
+        tags.fill(EMPTY);
+        tags.resize(slots, EMPTY);
+        ids.resize(slots, 0);
+        self.index_cap = Some(holds(slots));
     }
 
     pub fn len(&self) -> usize {
@@ -921,15 +968,21 @@ pub(crate) fn group(t: &mut GroupTable, keys: KeyBatch, ids: &mut [u32]) -> (usi
     if ids.is_empty() {
         return (0, None);
     }
+    let room = match (t.find, t.index_cap) {
+        (Find::ByKey, Some(cap)) => (t.groups - t.len).min(cap.saturating_sub(t.len)),
+        _ => t.groups - t.len,
+    };
     let groups = Groups {
         hashes: &mut t.keys.hashes,
         index: &mut t.index,
         held: t.len,
-        room: t.groups - t.len,
+        room,
     };
     let (grouped, new, part) = match (&mut t.keys.store, t.find) {
-        (Store::Fixed(s), Find::ByKey) => resolve(s, groups, keys, ids),
-        (Store::Var(s), Find::ByKey) => resolve(s, groups, keys, ids),
+        (Store::Fixed(s), Find::ByKey) => resolve::<_, true>(s, groups, keys, ids),
+        (Store::Var(s), Find::ByKey) => resolve::<_, true>(s, groups, keys, ids),
+        (Store::Fixed(s), Find::Frozen { .. }) => resolve::<_, false>(s, groups, keys, ids),
+        (Store::Var(s), Find::Frozen { .. }) => resolve::<_, false>(s, groups, keys, ids),
         (Store::Fixed(s), Find::Append) => append(s, groups, keys, ids),
         (Store::Var(s), Find::Append) => append(s, groups, keys, ids),
     };
@@ -955,7 +1008,7 @@ struct Groups<'t> {
 /// key so far is new, a new group's key and hash are already where they go; after a key finds
 /// its group, a new one's are copied there, its key short ([`copy_short`]). Neither needs a
 /// library call or a check of a vector's capacity.
-fn resolve<S: KeyStore>(
+fn resolve<S: KeyStore, const INDEX: bool>(
     s: &mut S,
     g: Groups,
     keys: KeyBatch,
@@ -1024,7 +1077,9 @@ fn resolve<S: KeyStore>(
                 end += key.len();
                 s.ended(std::iter::once(end));
                 let id = g.held + new;
-                slots.put(slot, hash, id);
+                if INDEX {
+                    slots.put(slot, hash, id);
+                }
                 // Ids are below `u32::MAX` ([`bytes_for`]).
                 ids[at + j] = id as u32;
                 new += 1;
@@ -1077,6 +1132,7 @@ fn forget_from(t: &mut GroupTable, from: usize) {
     let indexed = match t.find {
         Find::ByKey => t.len,
         Find::Append => from,
+        Find::Frozen { indexed } => indexed.clamp(from, t.len),
     };
     let slots = t.index.slots();
     for id in (from..indexed).rev() {
@@ -1314,7 +1370,8 @@ pub(crate) fn grow(t: &mut GroupTable, part: Part, to: usize) -> Result<GrowNs, 
             t.keys.grow_groups(to)?;
             t.groups = to;
             ns.reserve = grow_elapsed(t0);
-            if slots > t.index.tags.len() {
+            // Lab: a capped index ([`GroupTable::size_index`]) is rebuilt at its groups' size.
+            if slots > t.index.tags.len() || t.index_cap.take().is_some() {
                 // The old index is freed before the new one is allocated, so growing never
                 // holds two. A refusal leaves the table with no index: it must not be read
                 // again, which holds because `OutOfMemory` ends its reducer.
@@ -1406,6 +1463,7 @@ fn reindex(t: &mut GroupTable) {
     let indexed = match t.find {
         Find::ByKey => t.len,
         Find::Append => 0,
+        Find::Frozen { indexed } => indexed,
     };
     let keys = &t.keys;
     t.index.rebuild(indexed, |id| keys.hash(id));

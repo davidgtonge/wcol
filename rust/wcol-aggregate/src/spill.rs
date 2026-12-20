@@ -367,6 +367,8 @@ pub(crate) struct Partition {
     newest: Option<Segment>,
     /// Bytes of its segments, summed: how much its rebuild reads.
     bytes: u64,
+    /// Lab: groups its segments hold, summed: at least the groups its rebuild finds.
+    records: u64,
     shared: Shared,
     split: Split,
     fold: Fold,
@@ -478,6 +480,7 @@ fn open_partitions(r: &mut Reducer) -> Result<Split, Error> {
         r.partitions.push(Partition {
             newest: None,
             bytes: 0,
+            records: 0,
             shared: Shared::Empty,
             split: Split {
                 level: split.level + 1,
@@ -677,6 +680,7 @@ pub(crate) fn sealed(
             memory: run.memory,
         });
         partition.bytes += end - offset;
+        partition.records += (bounds[p + 1] - bounds[p]) as u64;
         partition.shared = partition.shared.and(r.ws.shared[p]);
         end = offset;
     }
@@ -691,7 +695,10 @@ pub(crate) fn sealed(
     }
     let find = match then {
         Then::Receive => {
-            r.intake = bypass::next(r.intake, bypass::RECEIVING);
+            // Lab: a deferred reducer appends throughout.
+            if r.defer.is_none() {
+                r.intake = bypass::next(r.intake, bypass::RECEIVING);
+            }
             r.intake.find()
         }
         Then::Rebuild | Then::Finish => Find::ByKey,
@@ -718,6 +725,10 @@ pub(crate) fn next_partition(r: &mut Reducer) {
             continue;
         };
         r.stats.spill.rebuilt += 1;
+        // Lab: a deferred reducer sizes its rebuild's index once, for the partition's groups.
+        if r.defer.is_some() {
+            r.table.size_index(p.records as usize);
+        }
         r.fold = p.fold;
         r.rebuild = Some(Rebuild {
             shared: p.shared,

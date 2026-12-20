@@ -41,7 +41,7 @@ use crate::pack::Packing;
 use crate::raw::{self, Shape};
 use crate::schema::{group_hash, key_hash, Schema};
 use crate::stream::{HEADER_BYTES, MAX_FRAME};
-use crate::table::{self, clear, group, Bytes, GroupTable, KeyBatch, TableMemory};
+use crate::table::{self, clear, group, Bytes, Find, GroupTable, KeyBatch, Part, TableMemory};
 use crate::{filled, ConfigError, Invalid};
 
 /// What a group's reducer is a hash of.
@@ -68,6 +68,15 @@ pub enum CombineMode {
     LocalAggregate,
     /// Never hash-aggregate: each row goes into its partition's Raw frame.
     PartitionForward,
+    /// Lab: always find keys' groups, never append ([`crate::bypass`] off).
+    ByKey,
+    /// Lab: no lookup at all. Each run of one key (the scan's keying folds it) is a group of
+    /// its own, appended, and goes on as a partial.
+    Runs,
+    /// Lab: frozen membership. Find and insert keys until `groups` are indexed; then keys the
+    /// table holds update their groups, and any other key is appended as a group of its own,
+    /// until the table is full and flushes. Each flush starts learning again.
+    Frozen { groups: usize },
 }
 
 #[derive(Clone, Debug)]
@@ -404,7 +413,7 @@ impl Combiner {
     pub fn new(config: CombinerConfig) -> Result<Self, ConfigError> {
         Self::bytes_for(&config)?;
         let rw = config.schema.row_words();
-        let table = match starts_forward(&config) {
+        let mut table = match starts_forward(&config) {
             true => None,
             false => Some(GroupTable::new(
                 config.groups,
@@ -414,6 +423,16 @@ impl Combiner {
                 config.schema.packing(),
             )?),
         };
+        let intake = match config.mode {
+            CombineMode::Runs => Intake::Append { more: 0 },
+            _ => Intake::FIRST,
+        };
+        if let Some(table) = &mut table {
+            table.set_find(intake.find());
+            if let CombineMode::Frozen { groups } = config.mode {
+                table.cap_index(groups)?;
+            }
+        }
         Ok(Self {
             table,
             passed: 0,
@@ -425,7 +444,7 @@ impl Combiner {
             shape: Shape::new(config.schema.aggs().len())?,
             open: filled(config.partitions as usize, None)?,
             stats: CombineStats::default(),
-            intake: Intake::FIRST,
+            intake,
             adapt_seen: 0,
             adapt_in: 0,
             adapt_saved: 0,
@@ -559,7 +578,30 @@ impl Combiner {
             bytes: keys,
             hashes,
         };
-        let (grouped, _) = group(table, batch, &mut ids[..n]);
+        let frozen = matches!(table.find(), Find::Frozen { .. });
+        let (mut grouped, part) = group(table, batch, &mut ids[..n]);
+        // Lab: a frozen-membership table whose index is full, with room left, stops indexing
+        // and appends the keys it does not hold.
+        let mut appended = match frozen {
+            true => table.len() - before,
+            false => 0,
+        };
+        let indexed_full = part == Some(Part::Groups) && table.find() == Find::ByKey;
+        if let (CombineMode::Frozen { .. }, true) = (self.config.mode, indexed_full) {
+            if table.len() < table.capacity(Part::Groups) {
+                table.freeze();
+                let at = table.len();
+                let rest = KeyBatch {
+                    offsets: &key_offsets[grouped..],
+                    bytes: keys,
+                    hashes: &hashes[grouped..],
+                };
+                let (more, _) = group(table, rest, &mut ids[grouped..n]);
+                grouped += more;
+                appended += table.len() - at;
+            }
+        }
+        self.stats.appended += appended as u64;
         let inserted = table.len() - before;
         self.stats.inserted += inserted as u64;
         self.stats.updated += (grouped - inserted) as u64;
@@ -840,7 +882,10 @@ impl Combiner {
         if let Source::Table { rows, sent } = source {
             let table = self.table.as_mut().expect("a table drain has its table");
             clear(table);
-            self.intake = bypass::next(self.intake, COMBINING);
+            // Lab modes keep their intake: by key, appending, or learning again (frozen).
+            if let CombineMode::Adaptive | CombineMode::LocalAggregate = self.config.mode {
+                self.intake = bypass::next(self.intake, COMBINING);
+            }
             table.set_find(self.intake.find());
             self.maybe_adapt(rows, end, self.stats.sent.bytes - sent);
         }

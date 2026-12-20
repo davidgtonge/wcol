@@ -618,6 +618,8 @@ pub struct Reducer {
     /// How the receiving table's filling takes rows: by key, or appended once fillings combine
     /// almost nothing ([`bypass`]).
     intake: bypass::Intake,
+    /// Lab ([`Reducer::defer`]): the groups a receiving table appends before it spills.
+    defer: Option<usize>,
     next_run: u64,
     /// Partitions spilled and not yet output, the next to rebuild last: allocated at its most at
     /// the first spill ([`spill::most_partitions`]).
@@ -1065,6 +1067,7 @@ impl Reducer {
             held: floor_held(&config)?,
             blocks: spill::Blocks::default(),
             intake: bypass::Intake::FIRST,
+            defer: None,
             next_run: 0,
             partitions: Vec::new(),
             target: None,
@@ -1084,6 +1087,15 @@ impl Reducer {
             bucket: Charge::Apply,
             config,
         })
+    }
+
+    /// Lab (`frozen-agg-lab`): take every row appended, from the first, spill each `stage`
+    /// groups' rows into the 16 partitions, and rebuild each partition in a table whose index
+    /// is sized once from the partition's rows. Before any row.
+    pub fn defer(&mut self, stage: usize) {
+        self.defer = Some(stage.max(1));
+        self.intake = bypass::Intake::Append { more: 0 };
+        self.table.set_find(self.intake.find());
     }
 
     pub fn stats(&self) -> ReduceStats {
@@ -1245,6 +1257,13 @@ fn next_size(part: Part, have: usize, most: usize) -> usize {
 /// table that grew and one opened at full size grow alike.
 fn ask_to_grow(r: &mut Reducer, part: Part) -> Result<(), Error> {
     let (have, most) = (r.table.capacity(part), most(&r.config, part));
+    // Lab: a deferred reducer's receiving table spills at its stage's groups.
+    if let (Some(stage), Phase::Receiving, Part::Groups) = (r.defer, r.phase, part) {
+        if have >= stage {
+            *r.stats.spill.at_size.of(part) += 1;
+            return spill::no_room(r, part, resume(r));
+        }
+    }
     let past = have >= most
         && match r.phase {
             Phase::Rebuilding => true,
@@ -2229,10 +2248,13 @@ fn finish(r: &mut Reducer) -> Result<(), Error> {
         // Empty states fit any widths.
         upsert(&mut r.table, one, &mut ws.ids).map_err(Error::Aggregate)?;
     }
+    // Lab: a deferred reducer's appended table holds a key in several groups: it spills.
+    let appended = r.defer.is_some() && !r.table.is_empty();
     match (r.target, r.table.is_empty()) {
-        (None, _) => spill::output_table(r),
-        (Some(_), false) => spill::start_spill(r, Then::Finish, None)?,
+        (None, _) if !appended => spill::output_table(r),
+        (_, false) => spill::start_spill(r, Then::Finish, None)?,
         (Some(_), true) => spill::next_partition(r),
+        (None, true) => unreachable!("an empty table outputs"),
     }
     Ok(())
 }

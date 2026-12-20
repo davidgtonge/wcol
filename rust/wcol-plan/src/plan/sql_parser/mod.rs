@@ -15,7 +15,7 @@ mod parser;
 mod tests;
 
 pub use ast::*;
-pub use inline::{inline, subquery, Answer, Inlined, Value};
+pub use inline::{inline, subquery, Answer, Inlined, Nesting, Value};
 use lexer::*;
 use parser::*;
 

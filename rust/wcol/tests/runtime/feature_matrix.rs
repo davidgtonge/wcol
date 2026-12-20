@@ -93,12 +93,13 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
     ("DISTINCT ON", &["G26"]),
     ("NULLS FIRST and NULLS LAST", &["O11", "O12"]),
     (
-        "a CTE or derived table that groups its rows",
-        &["S03", "S36", "S37", "S38"],
-    ),
-    (
         "a subquery of a DATE, TIME, TIMESTAMP, DECIMAL or UUID column",
         &["S60"],
+    ),
+    (
+        "a CTE or derived table the footer answers, which writes no table to read, or of no \
+         rows, which has no row group to scan",
+        &["S65", "S70"],
     ),
     (
         "joins, set operations, window functions, PIVOT, UNNEST, recursive CTEs, EXISTS and \

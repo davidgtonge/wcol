@@ -85,6 +85,17 @@ export async function readFooter(
   return { fileSize, footer, etag };
 }
 
+/**
+ * The size, etag and Parquet footer of an object the job wrote: a shard, or a step's table.
+ * Not kept in the footer cache, as the object goes with the job.
+ */
+export async function writtenFooter(bucket: R2OutputBucket, key: string): Promise<{ size: number; etag: string; footer: Uint8Array }> {
+  const head = await objectHead(bucket, key);
+  if (!head) throw new Error(`object missing: ${key}`);
+  const range = new R2RangeSource(bucket, key, head.etag || undefined);
+  return { ...head, footer: await readParquetFooter((offset, length) => range.read(offset, length), head.size) };
+}
+
 /** `_footers/{bucket}/{key}/{etag}.bin`: the Parquet footer of one object version. */
 export function footerCacheKey(bucket: string, key: string, etag: string): string {
   return `_footers/${bucket}/${key}/${etag}.bin`;
@@ -283,7 +294,7 @@ export async function pinnedFooters(
   });
 }
 
-/** The next graph of a job of steps, planned from `steps`, the root rows of its steps run so far. */
+/** The next graph of a job of steps, planned from `steps`, what its steps run so far gave. */
 export async function planNext(ctx: GraphJobContext, prepared: Prepared, steps: readonly Uint8Array[]): Promise<QueryPlan> {
   const { stepBody } = prepared.descriptor;
   if (stepBody == null) throw new Error("not a job of steps");

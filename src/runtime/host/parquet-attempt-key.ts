@@ -6,13 +6,13 @@ export function taskIdHex(taskId: number): string {
   return [...new Uint8Array(view.buffer)].map((b) => b.toString(16).padStart(2, "0")).join("");
 }
 
-export function attemptObjectKeyJobs(
-  jobId: string,
-  taskId: number,
-  attempt: number,
-  fileName = "part.parquet",
-): string {
-  return `_jobs/${jobId}/${taskIdHex(taskId)}/${attempt}/${fileName}`;
+/**
+ * Where task `taskId` writes in an attempt; under `s{step}/` for a job's step `step`, whose
+ * graph writes a table its later graphs read, as task ids of different graphs may be the same.
+ */
+export function attemptObjectKeyJobs(jobId: string, taskId: number, attempt: number, step?: number): string {
+  const graph = step === undefined ? "" : `s${step}/`;
+  return `_jobs/${jobId}/${graph}${taskIdHex(taskId)}/${attempt}/part.parquet`;
 }
 
 export function finalizerObjectKeyJobs(jobId: string, attempt: number, fileName = "result.parquet"): string {

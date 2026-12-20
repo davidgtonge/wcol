@@ -108,6 +108,7 @@ async function runSuite(options: {
         planned,
         {
           run: (plan) => runLocalGraph(plan, readAt, { finalizerInputBytes: options.finalizerInputBytes }),
+          keep: () => Promise.reject(new Error(`${label}: ClickBench writes no step table`)),
           planNext: (steps) => {
             const next = planJob(coordinator, request, steps);
             if (next.kind !== "json") throw new Error(`${label}: planned ${next.kind}`);

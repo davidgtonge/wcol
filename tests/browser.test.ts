@@ -83,6 +83,12 @@ test("a query runs its subqueries first, and reads its rows late after them", as
   assert.deepEqual(rows.map((row) => row[0]), ["4815089953065450014", "6134708393495211004"]);
 });
 
+test("a CTE that groups its rows is a table the query holds in memory", async () => {
+  const source = blobSource(await openAsBlob(SAMPLE));
+  const sql = "WITH u AS (SELECT UserID, COUNT(*) AS c FROM hits GROUP BY UserID) SELECT COUNT(*), MAX(c) FROM u WHERE c > 1";
+  assert.deepEqual(JSON.parse((await query(sql, source)).text).rows, [[34070, 532]]);
+});
+
 test("a warm query of a URL reads no footer, until its file changes", async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "wcol-footers-"));
   const file = path.join(dir, "t.parquet");

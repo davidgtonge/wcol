@@ -1,18 +1,24 @@
 //! A query as written made a query of one table: each query of its WITH or nested in its FROM
-//! is merged into its reader where that is exactly what the reader asked, and refused where it
-//! is not. A pure rewrite of the syntax tree, before any planning.
+//! is merged into its reader where that is exactly what the reader asked, else read as the
+//! table a step of the job wrote of its rows. A pure rewrite of the syntax tree, before any
+//! planning.
 
 use std::borrow::Cow;
 
 use super::lower::{lower, same_name, Nested, Read};
 use super::plan::has_aggregate;
-use super::{BinOp, Cte, Expr, Ident, PlanError, Query, SelectItem, Source, Subquery, Written};
+use super::{BinOp, Cte, Expr, Ident, PlanError, Query, SelectItem, Source, Written};
 
-/// Queries read through one another, by FROM or WITH, at most: each is merged by recursion.
-const MAX_DEPTH: usize = 32;
-
-/// What a subquery answered: the value of its one column in each of its rows.
-pub type Answer = Vec<Value>;
+/// What a nested query gave, by its id, once the steps before it ran.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Answer {
+    /// A subquery's values: of its one column, in each of its rows.
+    Values(Vec<Value>),
+    /// The name of the table a step wrote a CTE's or derived table's rows to ([`merges`]).
+    Table(String),
+    /// A CTE or derived table its readers merge into themselves.
+    Merged,
+}
 
 /// A value a subquery answered, which stands in its place as a literal.
 #[derive(Debug, Clone, PartialEq)]
@@ -53,67 +59,89 @@ impl Value {
 }
 
 /// `query` as a query of one table, each query it reads merged into it ([`lower`]), and its
-/// SELECT list as written, which names its result columns. A subquery whose answer is in
-/// `answers`, by [`Subquery::id`], is its literals.
+/// SELECT list as written, which names its result columns. A query nested in it whose answer
+/// is in `answers`, by its id ([`super::Subquery::id`]), is its literals or its table.
 pub fn inline<'a>(
     query: &Written<'a>,
     answers: &'a [Answer],
 ) -> Result<(Query<'a>, Vec<SelectItem<'a>>), PlanError> {
-    inline_in(query, &[], 0, answers)
+    inline_in(query, &[], answers)
 }
 
-/// A subquery made a query of one table, as [`inline`] makes one.
+/// A nested query made a query of one table, as [`inline`] makes one.
 pub struct Inlined<'a> {
     pub query: Query<'a>,
-    /// Its SELECT list as written, which names its result column.
+    /// Its SELECT list as written, renamed by a CTE's or derived table's column names: it names
+    /// its result columns.
     pub written: Vec<SelectItem<'a>>,
-    /// Whether `IN` reads it, as a set of values; else it is one value.
-    pub listed: bool,
+    pub nesting: Nesting,
 }
 
-/// Subquery `id` of `query` made a query of one table where it stands, the WITHs around it in
-/// scope; `None` when `query` has none of that id. The subqueries it reads come before it, and
+/// Where a nested query stands, and what it gives its reader.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Nesting {
+    /// A subquery `IN` reads, as a set of values.
+    Listed,
+    /// A subquery read as one value.
+    Value,
+    /// A CTE or derived table that a step writes as a table ([`merges`]).
+    Table,
+    /// A CTE or derived table its readers merge into themselves.
+    Merged,
+}
+
+/// Nested query `id` of `query` made a query of one table where it stands, the WITHs around it
+/// in scope; `None` when `query` has none of that id. The queries it reads come before it, and
 /// `answers` has them. Of the queries around it, it reads none: a name of one is refused.
 pub fn subquery<'a>(
     query: &Written<'a>,
     id: usize,
     answers: &'a [Answer],
 ) -> Result<Option<Inlined<'a>>, PlanError> {
-    let Some((found, listed, scope)) = find(query, id, &[]) else {
+    let Some((found, stands, scope)) = find(query, id, &[]) else {
         return Ok(None);
     };
-    let (mut query, written) =
-        inline_in(&found.query, &scope, 0, answers).map_err(|err| match err {
-            PlanError::UnknownTable => PlanError::Unsupported(
-                "a subquery that names a table it does not read, as a correlated subquery does",
-            ),
-            err => err,
-        })?;
+    let (mut query, written) = inline_in(found, &scope, answers).map_err(|err| match err {
+        PlanError::UnknownTable => PlanError::Unsupported(
+            "a subquery that names a table it does not read, as a correlated subquery does",
+        ),
+        err => err,
+    })?;
+    let (nesting, written) = match stands {
+        Found::Value { listed: true } => (Nesting::Listed, written),
+        Found::Value { listed: false } => (Nesting::Value, written),
+        Found::Table(_) if merges(&query) => (Nesting::Merged, written),
+        Found::Table(columns) => (Nesting::Table, renamed(&query, written, columns)?),
+    };
     // IN reads a set: a query of one column's rows, none grouped or cut, gives each value once,
     // grouped by it as `lower` groups a DISTINCT.
-    let one_column = match query.select.as_slice() {
-        [item] => !matches!(item.expr, Expr::Star) && !has_aggregate(&item.expr),
-        _ => false,
-    };
-    let rows = query.group_by.is_empty() && query.having.is_none();
-    if listed && one_column && rows && query.limit.is_none() && query.offset.is_none() {
+    let one_column = matches!(query.select.as_slice(), [item] if !matches!(item.expr, Expr::Star));
+    if nesting == Nesting::Listed && one_column && merges(&query) {
         query.group_by = vec![Expr::Int(1)];
         query.order_by.clear();
     }
     Ok(Some(Inlined {
         query,
         written,
-        listed,
+        nesting,
     }))
 }
 
-/// Subquery `id` in `query`, whether `IN` reads it, and the WITH queries in scope where it
-/// stands, `outer` around `query`.
+/// What a nested query is where it stands: a subquery in an expression, or a CTE or derived
+/// table with names for its columns.
+#[derive(Clone, Copy)]
+enum Found<'s, 'a> {
+    Value { listed: bool },
+    Table(&'s [Ident<'a>]),
+}
+
+/// Nested query `id` in `query`, what it is, and the WITH queries in scope where it stands,
+/// `outer` around `query`.
 fn find<'s, 'a>(
     query: &'s Written<'a>,
     id: usize,
     outer: &[&'s Cte<'a>],
-) -> Option<(&'s Subquery<'a>, bool, Vec<&'s Cte<'a>>)> {
+) -> Option<(&'s Written<'a>, Found<'s, 'a>, Vec<&'s Cte<'a>>)> {
     let with = &query.from.with;
     let scope = |count| {
         outer
@@ -123,12 +151,23 @@ fn find<'s, 'a>(
             .collect::<Vec<_>>()
     };
     for (at, cte) in with.iter().enumerate() {
+        if cte.id == id {
+            return Some((&cte.query, Found::Table(&cte.columns), scope(at)));
+        }
         if let Some(found) = find(&cte.query, id, &scope(at)) {
             return Some(found);
         }
     }
     let scope = scope(with.len());
-    if let Source::Nested { query, .. } = &query.from.source {
+    if let Source::Nested {
+        id: nested,
+        query,
+        columns,
+    } = &query.from.source
+    {
+        if *nested == id {
+            return Some((query, Found::Table(columns), scope));
+        }
         if let Some(found) = find(query, id, &scope) {
             return Some(found);
         }
@@ -149,7 +188,7 @@ fn find<'s, 'a>(
             }
         };
         if subquery.id == id {
-            return Some((subquery, listed, scope));
+            return Some((&subquery.query, Found::Value { listed }, scope));
         }
         if let Some(found) = find(&subquery.query, id, &scope) {
             return Some(found);
@@ -197,19 +236,13 @@ fn children<'e, 'a>(expr: &'e Expr<'a>) -> Vec<&'e Expr<'a>> {
     }
 }
 
-/// [`inline`] of `query`, `depth` queries deep, where the queries of WITHs around it, `outer`,
-/// are in scope: a later one hides an earlier of its name.
+/// [`inline`] of `query`, where the queries of WITHs around it, `outer`, are in scope: a later
+/// one hides an earlier of its name. Nesting is bounded by the parser's count of nested queries.
 fn inline_in<'s, 'a>(
     query: &'s Written<'a>,
     outer: &[&'s Cte<'a>],
-    depth: usize,
     answers: &'a [Answer],
 ) -> Result<(Query<'a>, Vec<SelectItem<'a>>), PlanError> {
-    if depth > MAX_DEPTH {
-        return Err(PlanError::Unsupported(
-            "queries read through more than 32 others",
-        ));
-    }
     let with = &query.from.with;
     for (at, cte) in with.iter().enumerate() {
         if with[..at]
@@ -220,11 +253,7 @@ fn inline_in<'s, 'a>(
         }
     }
     let scope: Vec<&Cte<'a>> = outer.iter().copied().chain(with).collect();
-    let nested = |query, scope, columns| {
-        let (query, written) = inline_in(query, scope, depth + 1, answers)?;
-        merged(query, written, columns)
-    };
-    let (name, nested) = match &query.from.source {
+    let (id, name, inner, scope, columns) = match &query.from.source {
         Source::Named(name) => {
             let Some(at) = scope.iter().rposition(|cte| same_name(cte.name, *name)) else {
                 let table = Read::Table {
@@ -234,14 +263,22 @@ fn inline_in<'s, 'a>(
                 return lower(query, &table, answers);
             };
             let cte = scope[at];
-            let nested = nested(&cte.query, &scope[..at], &cte.columns)?;
-            (Some(query.alias.unwrap_or(*name)), nested)
+            let name = Some(query.alias.unwrap_or(*name));
+            (cte.id, name, &cte.query, &scope[..at], &cte.columns)
         }
         Source::Nested {
+            id,
             query: inner,
             columns,
-        } => (query.alias, nested(inner, &scope, columns)?),
+        } => (*id, query.alias, &**inner, &scope[..], columns),
     };
+    if let Some(Answer::Table(table)) = answers.get(id) {
+        let table = Ident(table);
+        let name = name.unwrap_or(table);
+        return lower(query, &Read::Table { table, name }, answers);
+    }
+    let (inner, written) = inline_in(inner, scope, answers)?;
+    let nested = merged(inner, written, columns)?;
     lower(
         query,
         &Read::Nested {
@@ -252,25 +289,51 @@ fn inline_in<'s, 'a>(
     )
 }
 
+/// Whether `query`, lowered, is merged into its reader: not where it groups its rows or keeps
+/// some of them, which would not be what the reader asked. A step writes such a query's rows
+/// as a table first ([`Nesting::Table`]).
+fn merges(query: &Query<'_>) -> bool {
+    let aggregates = query.select.iter().any(|item| has_aggregate(&item.expr));
+    let grouped = !query.group_by.is_empty() || query.having.is_some() || aggregates;
+    !grouped && query.limit.is_none() && query.offset.is_none()
+}
+
 /// `query`, lowered, as a query its reader merges into itself, its columns renamed `columns`:
-/// refused where merging would not be what the reader asked, as when it groups its rows or
-/// keeps some of them. Without LIMIT its ORDER BY orders nothing its reader sees.
+/// refused where it does not merge, outside a job that runs it as a step. Without LIMIT its
+/// ORDER BY orders nothing its reader sees.
 fn merged<'a>(
     query: Query<'a>,
     written: Vec<SelectItem<'a>>,
     columns: &[Ident<'a>],
 ) -> Result<Nested<'a>, PlanError> {
-    let aggregates = query.select.iter().any(|item| has_aggregate(&item.expr));
-    if !query.group_by.is_empty() || query.having.is_some() || aggregates {
+    if !merges(&query) {
         return Err(PlanError::Unsupported(
-            "a CTE or derived table that groups its rows (GROUP BY, DISTINCT or an aggregate)",
+            "a CTE or derived table that groups or cuts its rows, outside a query job",
         ));
     }
-    if query.limit.is_some() || query.offset.is_some() {
-        return Err(PlanError::Unsupported(
-            "a CTE or derived table with LIMIT or OFFSET",
-        ));
-    }
+    let written = renamed(&query, written, columns)?;
+    let names = written.iter().map(|item| match (item.alias, &item.expr) {
+        (Some(alias), _) => Some(alias),
+        (None, Expr::Ident(name) | Expr::Qualified { column: name, .. }) => Some(*name),
+        (None, _) => None,
+    });
+    Ok(Nested {
+        names: names.collect(),
+        star: query
+            .select
+            .iter()
+            .any(|item| matches!(item.expr, Expr::Star)),
+        query,
+        written,
+    })
+}
+
+/// The SELECT list as written of `query`, lowered, its columns renamed `columns` in order.
+fn renamed<'a>(
+    query: &Query<'a>,
+    written: Vec<SelectItem<'a>>,
+    columns: &[Ident<'a>],
+) -> Result<Vec<SelectItem<'a>>, PlanError> {
     let star = query
         .select
         .iter()
@@ -293,18 +356,7 @@ fn merged<'a>(
             },
             None => item,
         });
-    let written: Vec<SelectItem<'a>> = renamed.collect();
-    let names = written.iter().map(|item| match (item.alias, &item.expr) {
-        (Some(alias), _) => Some(alias),
-        (None, Expr::Ident(name) | Expr::Qualified { column: name, .. }) => Some(*name),
-        (None, _) => None,
-    });
-    Ok(Nested {
-        names: names.collect(),
-        query,
-        written,
-        star,
-    })
+    Ok(renamed.collect())
 }
 
 #[cfg(test)]
@@ -488,7 +540,8 @@ mod tests {
         );
     }
 
-    /// A query that groups its rows or keeps some of them is not merged into its reader.
+    /// A query that groups its rows or keeps some of them is not merged into its reader: only a
+    /// job's step runs it. A statement nests at most 16 queries.
     #[test]
     fn a_query_that_groups_or_limits_is_refused() {
         for sql in [
@@ -505,44 +558,55 @@ mod tests {
                 inlined(sql)
             );
         }
-        let deep = (0..40).fold("SELECT a FROM hits".to_string(), |sql, at| {
-            format!("WITH q{at} AS ({sql}) SELECT a FROM q{at}")
-        });
-        assert_eq!(
-            inlined(&deep).map(|_| ()),
-            Err(PlanError::Unsupported(
-                "queries read through more than 32 others"
-            ))
-        );
+        let deep = |count| {
+            (0..count).fold("SELECT a FROM hits".to_string(), |sql, at| {
+                format!("WITH q{at} AS ({sql}) SELECT a FROM q{at}")
+            })
+        };
+        assert_eq!(query(&deep(16)), query("SELECT a FROM hits"));
+        assert!(parse_sql_v0(&deep(17)).is_err());
     }
 
-    /// Subqueries are numbered as they close, so one a subquery reads comes before it. Each is a
-    /// query of one table where it stands, the WITHs around it in scope, with the answers of
-    /// those it reads; IN reads a set, so of plain rows it takes each value once.
+    /// Queries nested in a statement are numbered as they close, so one a query reads comes
+    /// before it. Each is a query of one table where it stands, the WITHs around it in scope,
+    /// with the answers of those it reads: a CTE or derived table that groups its rows is a
+    /// table step's, under its column names, and its readers read that table; IN reads a set,
+    /// so of plain rows it takes each value once.
     #[test]
-    fn a_subquery_is_a_query_of_one_table_where_it_stands() {
+    fn a_nested_query_is_a_query_of_one_table_where_it_stands() {
         let written = parse_sql_v0(
-            "WITH t AS (SELECT * FROM hits WHERE a = 1) SELECT COUNT(*) FROM hits WHERE b IN \
-             (SELECT b FROM t WHERE c > (SELECT AVG(c) FROM hits) ORDER BY b) AND d = \
-             (SELECT MAX(d) FROM t)",
+            "WITH t AS (SELECT * FROM hits WHERE a = 1), g (k, n) AS (SELECT a, COUNT(*) FROM t \
+             GROUP BY a) SELECT COUNT(*) FROM hits WHERE b IN (SELECT b FROM t WHERE c > \
+             (SELECT AVG(c) FROM hits) ORDER BY b) AND d = (SELECT MAX(n) FROM g)",
         )
         .unwrap();
-        let answers = [vec![Value::Int(5)]];
-        let found = |id| {
-            let inlined = subquery(&written, id, &answers).unwrap()?;
-            Some((inlined.query, inlined.listed))
-        };
+        let answers = [
+            Answer::Merged,
+            Answer::Table("#1".into()),
+            Answer::Values(vec![Value::Int(5)]),
+        ];
+        let found = |id| subquery(&written, id, &answers).unwrap();
+        let nested = |id| found(id).map(|inlined| (inlined.query, inlined.nesting));
+        let filtered = "SELECT * FROM hits WHERE a = 1";
+        assert_eq!(nested(0), Some((query(filtered), Nesting::Merged)));
+        let grouped = "SELECT a, COUNT(*) FROM hits WHERE a = 1 GROUP BY a";
+        assert_eq!(nested(1), Some((query(grouped), Nesting::Table)));
+        let names = found(1).map(|inlined| inlined.written.iter().map(|item| item.alias).collect());
+        assert_eq!(names, Some(vec![Some(Ident("k")), Some(Ident("n"))]));
+        assert_eq!(
+            nested(2),
+            Some((query("SELECT AVG(c) FROM hits"), Nesting::Value))
+        );
         let distinct = "SELECT DISTINCT b FROM hits WHERE a = 1 AND c > 5";
-        assert_eq!(found(0), Some((query("SELECT AVG(c) FROM hits"), false)));
-        assert_eq!(found(1), Some((query(distinct), true)));
-        let max = "SELECT MAX(d) FROM hits WHERE a = 1";
-        assert_eq!(found(2), Some((query(max), false)));
-        assert_eq!(found(3), None);
+        assert_eq!(nested(3), Some((query(distinct), Nesting::Listed)));
+        let read = nested(4).map(|(query, nesting)| (query.from, nesting));
+        assert_eq!(read, Some((Ident("#1"), Nesting::Value)));
+        assert_eq!(nested(5), None);
     }
 
     /// Of a subquery's own rows IN takes the ones it keeps or groups as it keeps them; one that
-    /// names its reader's table, as a correlated subquery does, is refused; and a query holds
-    /// at most 16 subqueries.
+    /// names its reader's table, as a correlated subquery does, is refused; and a statement
+    /// nests at most 16 queries.
     #[test]
     fn a_subquery_reads_only_its_own_table() {
         for sql in [

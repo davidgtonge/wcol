@@ -58,8 +58,10 @@ struct Names<'s, 'a> {
 impl<'a> Names<'_, 'a> {
     /// The literals `subquery` answered, by row; `None` before it runs.
     fn answer(self, subquery: &Subquery<'a>) -> Option<Vec<Expr<'a>>> {
-        let answer = self.answers.get(subquery.id)?;
-        Some(answer.iter().map(|value| value.expr()).collect())
+        match self.answers.get(subquery.id)? {
+            Answer::Values(values) => Some(values.iter().map(|value| value.expr()).collect()),
+            Answer::Table(_) | Answer::Merged => None,
+        }
     }
 
     /// What `qualifier.name`, or `name`, is: a table's column itself, else the expression a
@@ -444,28 +446,29 @@ mod tests {
     /// without one. More than one row for a value is the request's mistake, as DuckDB has it.
     #[test]
     fn a_subquery_answered_is_its_literals() {
-        use crate::plan::sql_parser::Value;
+        use crate::plan::sql_parser::{Answer, Value};
+        let answers_of = |values: [Vec<Value>; 2]| values.map(Answer::Values);
         let written = parse_sql_v0(
             "SELECT COUNT(*) FROM hits WHERE x IN (SELECT x FROM hits WHERE y > 0) AND y > \
              (SELECT AVG(y) FROM hits)",
         )
         .unwrap();
         let text = Value::Text("a'b".into());
-        let answers = [
+        let answers = answers_of([
             vec![Value::Int(1), text],
             Value::float(-2.5).into_iter().collect(),
-        ];
+        ]);
         let literals = "SELECT COUNT(*) FROM hits WHERE x IN (1, 'a''b') AND y > 0 - 2.5";
         let answered = inline(&written, &answers).map(|(query, _)| query);
         assert_eq!(answered, lowered(literals));
-        let answers = [vec![Value::Null], vec![]];
+        let answers = answers_of([vec![Value::Null], vec![]]);
         let (query, _) = inline(&written, &answers).unwrap();
         let Some(Expr::And(listed, value)) = query.where_ else {
             panic!("{query:?}");
         };
         assert!(matches!(*listed, Expr::In { ref values, .. } if values == &[Expr::Null]));
         assert!(matches!(*value, Expr::Compare { ref right, .. } if **right == Expr::Null));
-        let answers = [vec![], vec![Value::Int(1), Value::Int(2)]];
+        let answers = answers_of([vec![], vec![Value::Int(1), Value::Int(2)]]);
         assert_eq!(
             inline(&written, &answers).map(|_| ()),
             Err(PlanError::Invalid(

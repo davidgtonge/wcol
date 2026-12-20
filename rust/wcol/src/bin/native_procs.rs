@@ -25,7 +25,7 @@ use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
-use wcol::native_job::{footer, json_body, plan, run_job, run_job_on, GraphRun};
+use wcol::native_job::{footer, json_body, plan, run_job, run_job_on, writes_table, GraphRun};
 use wcol::run_native::{Executor, Source, Threads};
 use wcol::run_procs::{run_procs, serve, Placement, Procs, ProcsRun};
 use wcol::usage::usage;
@@ -195,7 +195,10 @@ fn run_on_procs(
     let budget = args.budget.unwrap_or(u64::MAX);
     let cpu = usage().cpu;
     let mut graphs = Vec::new();
-    let ran = run_job_on(request, job, |exec| {
+    let ran = run_job_on(request, job, |exec, _| {
+        if writes_table(exec) {
+            return Err("a step that writes a table runs on one process, not across them".into());
+        }
         let ran = run_procs(exec, &sources, &procs, budget).map_err(|err| err.to_string())?;
         graphs.push(procs_graph(exec, &ran));
         Ok(ran)

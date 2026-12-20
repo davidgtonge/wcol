@@ -6,15 +6,15 @@
  *
  * - A: total hot time against memory, a line per engine series, panels by CPUs.
  * - B: total hot time against CPUs, panels by memory.
- * - C: a heatmap per engine series of CPUs by memory, one colour scale for all.
+ * - C: a heatmap per engine series of each query's hot time by memory, one colour scale for all.
  * - D: WCOL's geometric-mean speedup over each other engine, over the queries both ran.
  * - E: queries completed against memory.
  * - F: startup, total cold, ClickBench's cold score and total hot, by configuration.
  * - G: the engine's peak memory (cgroup anon) and its spill as memory falls.
  */
-import type { Engine } from "./schema.ts";
-import { QUERIES } from "./schema.ts";
-import { coldScores, comparable, engineName, speedups, type Point, type Speedup } from "./summary.ts";
+import type { Engine, Status } from "./schema.ts";
+import { hotMs, QUERIES } from "./schema.ts";
+import { coldScores, comparable, engineName, ran, speedups, type Point, type Speedup } from "./summary.ts";
 import {
   bytes,
   ENGINE_ORDER,
@@ -72,7 +72,7 @@ type Axis = { label: string; scale: (from: number, to: number) => Scale };
 
 const PANEL_H = 250;
 /** A panel's width: three to a row, or wider when there are fewer. */
-const panelWidth = (panels: number) => Math.min(520, Math.floor((WIDTH - 20) / Math.max(1, Math.min(3, panels))));
+const panelWidth = (panels: number) => Math.min(700, Math.floor((WIDTH - 20) / Math.max(1, Math.min(3, panels))));
 const PLOT = { left: 58, right: 90, top: 26, bottom: 44 };
 const STRIP_H = 30;
 
@@ -106,7 +106,7 @@ function xyPanels(panels: readonly Panel[], xAxis: Axis, yAxis: Axis, legendExtr
   const columns = Math.min(3, panels.length);
   const panelW = panelWidth(panels.length);
   const strips = Math.max(0, ...panels.map((panel) => panel.lines.filter((line) => line.points.some((point) => point.y === null)).length));
-  const panelH = PANEL_H + strips * STRIP_H;
+  const panelH = PANEL_H + (strips > 0 ? 16 + strips * STRIP_H : 0);
   const x = xAxis.scale(PLOT.left, panelW - PLOT.right);
   const y = yAxis.scale(PANEL_H - PLOT.bottom, PLOT.top);
   const parts = panels.map((panel, at) => {
@@ -135,7 +135,7 @@ function xyPanels(panels: readonly Panel[], xAxis: Axis, yAxis: Axis, legendExtr
       const shared = panel.lines.filter((other) => other.engine === line.engine).length > 1;
       if (last !== undefined && last.y !== null) ends.push({ y: y.at(last.y), label: shared ? line.label : engineName(line.engine), engine: line.engine });
       const missing = sorted.filter((point) => point.y === null);
-      const stripY = bottom + 44 + strip * STRIP_H;
+      const stripY = bottom + 62 + strip * STRIP_H;
       if (missing.length > 0) strip += 1;
       return [
         segments.length > 0 ? `<path class="e-${line.engine} line" d="${segments.join("")}"/>` : "",
@@ -147,7 +147,7 @@ function xyPanels(panels: readonly Panel[], xAxis: Axis, yAxis: Axis, legendExtr
     ends.sort((a, b) => a.y - b.y);
     for (let index = 1; index < ends.length; index++) ends[index]!.y = Math.max(ends[index]!.y, ends[index - 1]!.y + 12);
     const labels = ends.map((end) => text(panelW - PLOT.right + 8, end.y + 4, end.label, { size: 10 }));
-    const stripLabel = strip > 0 ? text(PLOT.left - 10, bottom + 48, "not all ran:", { cls: "ink2", size: 9.5, anchor: "end" }) : "";
+    const stripLabel = strip > 0 ? text(PLOT.left, bottom + 46, "Off the line, as not every query ran (or was measured):", { cls: "ink2", size: 9.5 }) : "";
     return `<g transform="translate(${ox} ${oy})">${grid.join("")}${marks.join("")}${labels.join("")}${stripLabel}</g>`;
   });
   const rows = Math.ceil(panels.length / columns);
@@ -188,7 +188,7 @@ const groupBy = <T>(items: readonly T[], key: (item: T) => string): Map<string, 
 const cpuKey = (point: Point) => `${point.arch} · ${cpuLabel(point)}`;
 const linesOf = (points: readonly Point[], xy: (point: Point) => XY): Line[] =>
   [...groupBy(points, (point) => point.series)].map(([, series]) => ({ engine: series[0]!.engine, label: series[0]!.label, points: series.map(xy) }));
-const incompleteNote = (point: Point) => `${point.ran}/${QUERIES}`;
+const incompleteNote = (point: Point) => `${point.ran}/${QUERIES} ran`;
 const tipOf = (point: Point, value: string) =>
   `${point.label}, ${cpuLabel(point)}, ${memoryLabel(point)}: ${value}; ${point.ran}/${QUERIES} queries ran` +
   (point.disturbed > 0 ? `, ${point.disturbed} disturbed` : "");
@@ -264,74 +264,88 @@ export function chartB(points: readonly Point[]): Chart | null {
   };
 }
 
-// ---- C: heatmaps of CPUs by memory.
+// ---- C: heatmaps of each query's time by memory, per engine.
+
+/** A failed query's mark in a heatmap cell. */
+const FAILURE_MARK: Readonly<Partial<Record<Status, string>>> = {
+  planning_refusal: "R",
+  out_of_memory: "M",
+  timeout: "T",
+  unsupported: "U",
+  execution_failure: "F",
+  not_run: "–",
+};
 
 export function chartC(points: readonly Point[]): Chart | null {
   const usable = points.filter((point) => point.memory_bytes !== null && point.vcpus !== null);
-  const series = [...groupBy(usable, (point) => point.series)].sort(
+  if (!spansMemory(usable)) return null;
+  // One CPU configuration, the one measured at the most memories (then the most CPUs): a heatmap
+  // a query a row reads only at one; chart A has every configuration's totals.
+  const byCpu = [...groupBy(usable, cpuKey)].sort(
+    ([, a], [, b]) => new Set(b.map((point) => point.memory_bytes)).size - new Set(a.map((point) => point.memory_bytes)).size || b[0]!.vcpus! - a[0]!.vcpus!,
+  );
+  const [cpu, chosen] = byCpu[0]!;
+  const series = [...groupBy(chosen, (point) => point.series)].sort(
     ([, a], [, b]) => ENGINE_ORDER.indexOf(a[0]!.engine) - ENGINE_ORDER.indexOf(b[0]!.engine) || (a[0]!.label < b[0]!.label ? -1 : 1),
   );
-  const rows = [...new Set(usable.map(cpuKey))].sort((a, b) => {
-    const at = (key: string) => usable.find((point) => cpuKey(point) === key)!;
-    return at(a).arch.localeCompare(at(b).arch) || at(a).vcpus! - at(b).vcpus! || (a < b ? -1 : 1);
-  });
-  const columns = [...new Set(usable.map((point) => point.memory_bytes!))].sort((a, b) => a - b);
-  if (!spansMemory(usable)) return null;
-  const totals = usable.filter((point) => point.complete && point.hot_total_ms !== null).map((point) => point.hot_total_ms!);
-  const [lo, hi] = totals.length > 0 ? [Math.min(...totals), Math.max(...totals)] : [1, 2];
+  const columns = [...new Set(chosen.map((point) => point.memory_bytes!))].sort((a, b) => a - b);
+  const times = chosen.flatMap((point) => point.records.filter(ran).map(hotMs)).filter((ms): ms is number => ms !== null && ms > 0);
+  if (times.length === 0) return null;
+  const lo = Math.min(...times);
+  const hi = Math.max(...times);
   const bins = 7;
-  const bin = (ms: number) => (hi === lo ? 3 : Math.min(bins - 1, Math.floor(((Math.log(ms) - Math.log(lo)) / (Math.log(hi) - Math.log(lo))) * bins)));
-  const cellW = Math.min(72, Math.floor((WIDTH - 60 - 190) / Math.max(1, columns.length)));
-  const cellH = 26;
-  const rowLabelW = 190;
-  const panelH = 34 + rows.length * cellH + 34;
-  const cards = series.map(([, group], at) => {
-    const top = at * (panelH + 10);
-    const head = text(20, top + 16, `${group[0]!.label}`, { weight: 600, size: 12 });
-    const header = columns.map((memory, column) => text(20 + rowLabelW + column * cellW + cellW / 2, top + 30, bytes(memory), { cls: "ink2", size: 10, anchor: "middle" }));
-    const cells = rows.flatMap((row, rowAt) => {
-      const y = top + 36 + rowAt * cellH;
-      const label = text(20 + rowLabelW - 8, y + cellH / 2 + 4, row, { cls: "ink2", size: 10, anchor: "end" });
-      return [
-        label,
-        ...columns.map((memory, column) => {
-          const point = group.find((one) => cpuKey(one) === row && one.memory_bytes === memory);
-          if (point === undefined) return "";
-          const x = 20 + rowLabelW + column * cellW;
-          const tip = `<title>${esc(tipOf(point, point.hot_total_ms === null ? "no time" : `total hot ${seconds(point.hot_total_ms)}`))}</title>`;
-          const rect = (cls: string) => `<rect class="${cls}" x="${n(x + 1)}" y="${n(y + 1)}" width="${cellW - 2}" height="${cellH - 2}" rx="3">${tip}</rect>`;
-          if (!point.complete || point.hot_total_ms === null) {
-            return rect("cell-none") + text(x + cellW / 2, y + cellH / 2 + 4, `${point.ran}/${QUERIES}`, { size: 10, anchor: "middle" });
-          }
-          const step = bin(point.hot_total_ms);
-          const ink = step >= 3 ? "cell-ink-light" : "cell-ink-dark";
-          const label = point.hot_total_ms / 1000 >= 100 ? `${Math.round(point.hot_total_ms / 1000)}` : (point.hot_total_ms / 1000).toFixed(1);
-          return rect(`s${step + 1}`) + text(x + cellW / 2, y + cellH / 2 + 4, `${label}${point.enforced ? "" : "*"}`, { cls: ink, size: 10, anchor: "middle" });
-        }),
-      ];
-    });
-    return head + header.join("") + cells.join("");
+  const bin = (ms: number) => (hi === lo ? 3 : Math.min(bins - 1, Math.floor(((Math.log(Math.max(ms, lo)) - Math.log(lo)) / (Math.log(hi) - Math.log(lo))) * bins)));
+  const labelW = 30;
+  const cellH = 11;
+  const gap = 24;
+  const cellW = Math.min(46, Math.floor((WIDTH - 40 - series.length * (labelW + gap)) / Math.max(1, series.length * columns.length)));
+  const blockW = labelW + columns.length * cellW;
+  const top = 34;
+  const blocks = series.map(([, group], at) => {
+    const left = 20 + at * (blockW + gap);
+    const parts = [
+      text(left, 12, group[0]!.label, { weight: 600, size: 12 }),
+      ...columns.map((memory, column) => text(left + labelW + column * cellW + cellW / 2, 28, compactBytes(memory), { cls: "ink2", size: 9.5, anchor: "middle" })),
+    ];
+    for (let query = 0; query < QUERIES; query++) {
+      const y = top + query * cellH;
+      parts.push(text(left + labelW - 4, y + cellH - 2.5, `Q${query}`, { cls: "ink2", size: 8, anchor: "end" }));
+      columns.forEach((memory, column) => {
+        const record = group.find((point) => point.memory_bytes === memory)?.records.find((one) => one.query === query);
+        if (record === undefined) return;
+        const x = left + labelW + column * cellW;
+        const ms = ran(record) ? hotMs(record) : null;
+        const tip = `<title>${esc(`${group[0]!.label}, Q${query}, ${bytes(memory)}: ${ms === null ? record.status.replaceAll("_", " ") : `${seconds(ms)} hot`}${record.status === "incorrect_answer" ? ", answer differs from DuckDB's" : ""}`)}</title>`;
+        const cls = ms === null ? "cell-none" : `s${bin(ms) + 1}`;
+        parts.push(`<rect class="${cls}" x="${n(x + 0.5)}" y="${n(y + 0.5)}" width="${n(cellW - 1)}" height="${n(cellH - 1)}" rx="1.5">${tip}</rect>`);
+        const mark = ms === null ? (FAILURE_MARK[record.status] ?? "?") : record.status === "incorrect_answer" ? "≠" : "";
+        if (mark) parts.push(text(x + cellW / 2, y + cellH - 2.5, mark, { cls: ms === null || bin(ms) < 3 ? "cell-ink-dark" : "cell-ink-light", size: 8, anchor: "middle" }));
+      });
+    }
+    return parts.join("");
   });
-  const scaleTop = series.length * (panelH + 10);
+  const scaleTop = top + QUERIES * cellH + 14;
   const edges = Array.from({ length: bins + 1 }, (_, step) => Math.exp(Math.log(lo) + ((Math.log(hi) - Math.log(lo)) * step) / bins));
   const scale = [
-    text(20, scaleTop + 14, "total hot time, seconds:", { cls: "ink2", size: 10 }),
+    text(20, scaleTop + 12, "hot time:", { cls: "ink2", size: 10 }),
     ...Array.from({ length: bins }, (_, step) => {
-      const x = 160 + step * 64;
-      return `<rect class="s${step + 1}" x="${x}" y="${scaleTop + 4}" width="60" height="14" rx="2"/>` + text(x + 30, scaleTop + 30, `${(edges[step]! / 1000).toFixed(0)}–${(edges[step + 1]! / 1000).toFixed(0)}`, { cls: "ink2", size: 9.5, anchor: "middle" });
+      const x = 80 + step * 74;
+      return `<rect class="s${step + 1}" x="${x}" y="${scaleTop + 2}" width="70" height="12" rx="2"/>` + text(x + 35, scaleTop + 27, `${seconds(edges[step]!)}–${seconds(edges[step + 1]!)}`, { cls: "ink2", size: 9, anchor: "middle" });
     }),
-    `<rect class="cell-none" x="${160 + bins * 64 + 16}" y="${scaleTop + 4}" width="60" height="14" rx="2"/>`,
-    text(160 + bins * 64 + 46, scaleTop + 30, "k/43: incomplete", { cls: "ink2", size: 9.5, anchor: "middle" }),
+    text(80 + bins * 74 + 10, scaleTop + 12, "R refused · M out of memory · T timeout · F failed · U unsupported · ≠ answer differs", { cls: "ink2", size: 9.5 }),
   ];
   return {
     name: "C-heatmap",
-    title: "C. CPUs by memory, per engine",
+    title: "C. Each query's time by memory, per engine",
     svg: figure(
       WIDTH,
-      scaleTop + 40,
-      { title: "C. CPUs by memory, per engine", subtitle: "Each cell is the total hot time in seconds where all 43 queries ran (darker is slower, one scale for every engine), or how many ran; blank where not measured." },
-      cards.join("") + scale.join(""),
-      captionOf(usable, "* marks a configuration whose memory was the engine's own budget, not a hard cgroup limit."),
+      scaleTop + 36,
+      {
+        title: "C. Each query's time by memory, per engine",
+        subtitle: `${cpu}: each query's fastest hot try at each memory, darker slower, on one scale for every engine; a lettered grey cell did not run, and says why. Blank: not measured.`,
+      },
+      blocks.join("") + scale.join(""),
+      captionOf(chosen, "Memory is a hard cgroup limit where the record says so, else the engine's own budget."),
     ),
   };
 }
@@ -400,7 +414,13 @@ export function chartE(points: readonly Point[]): Chart | null {
   if (!spansMemory(usable)) return null;
   const panels = [...groupBy(usable, cpuKey)].sort(([a], [b]) => (a < b ? -1 : 1)).map(([title, group]) => ({
     title,
-    lines: linesOf(group, (point) => ({ x: point.memory_bytes!, y: point.ok, filled: point.enforced, tip: tipOf(point, `${point.verified} answers verified`), note: "" })),
+    lines: linesOf(group, (point) => ({
+      x: point.memory_bytes!,
+      y: point.measured === QUERIES ? point.ok : null,
+      filled: point.enforced,
+      tip: tipOf(point, `${point.verified} answers verified`),
+      note: `${point.measured}/${QUERIES} measured`,
+    })),
   }));
   const countAxis: Axis = { label: "queries completed (of 43)", scale: (from, to) => linearScale(0, QUERIES, from, to, [0, 10, 20, 30, 43], String) };
   const body = xyPanels(panels, memoryAxis(usable), countAxis, filledHollow);
@@ -501,13 +521,25 @@ export function chartG(points: readonly Point[]): Chart | null {
     if (peaks.length > 0)
       panels.push({
         title: `${title}: peak memory`,
-        lines: linesOf(peaks, (point) => ({ x: point.memory_bytes!, y: point.peak_anon_bytes! / GIB, filled: point.enforced, tip: tipOf(point, `peak anon ${bytes(point.peak_anon_bytes!)}`), note: "" })),
+        lines: linesOf(peaks, (point) => ({
+          x: point.memory_bytes!,
+          y: point.measured === QUERIES ? point.peak_anon_bytes! / GIB : null,
+          filled: point.enforced,
+          tip: tipOf(point, `peak anon ${bytes(point.peak_anon_bytes!)}`),
+          note: `${point.measured}/${QUERIES} measured`,
+        })),
       });
     const spills = group.filter((point) => point.spill_peak_bytes !== null);
     if (spills.length > 0)
       panels.push({
         title: `${title}: peak spill`,
-        lines: linesOf(spills, (point) => ({ x: point.memory_bytes!, y: point.spill_peak_bytes! / GIB, filled: point.enforced, tip: tipOf(point, `peak spill ${bytes(point.spill_peak_bytes!)}`), note: "" })),
+        lines: linesOf(spills, (point) => ({
+          x: point.memory_bytes!,
+          y: point.measured === QUERIES ? point.spill_peak_bytes! / GIB : null,
+          filled: point.enforced,
+          tip: tipOf(point, `peak spill ${bytes(point.spill_peak_bytes!)}`),
+          note: `${point.measured}/${QUERIES} measured`,
+        })),
       });
   }
   const top = Math.max(0.001, ...peakPoints.map((point) => point.peak_anon_bytes! / GIB), ...spillPoints.map((point) => point.spill_peak_bytes! / GIB));

@@ -39,6 +39,8 @@ export type Point = {
   /** The configuration's record of each query, in query order; missing queries are absent. */
   readonly records: readonly Result[];
   readonly statuses: Readonly<Partial<Record<Status, number>>>;
+  /** Queries measured at all (43 once the configuration has run through). */
+  readonly measured: number;
   /** Queries that ran to an answer within the limits. */
   readonly ran: number;
   /** Of those, the answers not found wrong. */
@@ -154,6 +156,7 @@ function pointOf(records: readonly Result[]): Point {
     engine_memory_budget_bytes: first.engine_memory_budget_bytes,
     records,
     statuses,
+    measured: records.length,
     ran: answered.length,
     ok: ok.length,
     verified: ok.filter((record) => record.correctness === "match" || record.correctness === "match_at_tie").length,

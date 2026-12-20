@@ -231,6 +231,6 @@ describe("matrix charts", () => {
     // WCOL: one line of three segments; DuckDB: only 1 GiB to 2 GiB is joined.
     assert.deepEqual(paths("wcol"), [3]);
     assert.deepEqual(paths("duckdb"), [1]);
-    assert.match(svg, /42\/43/);
+    assert.match(svg, /42\/43 ran/);
   });
 });

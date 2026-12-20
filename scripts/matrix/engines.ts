@@ -265,7 +265,9 @@ function clickhouse(places: Places): Spec {
         .split("\n")
         .filter((line) => /^[\d.]+$/.test(line.trim()))
         .pop();
-      if (status !== 0 || time === undefined) return { ok: false, why: tail(stderr) || `exit ${status}` };
+      // Its exception's own line, not the query text it echoes after it.
+      const exception = /Code: \d+\. DB::Exception:[^\n]*/.exec(stderr)?.[0];
+      if (status !== 0 || time === undefined) return { ok: false, why: (exception ?? tail(stderr)).slice(0, 600) || `exit ${status}` };
       return { ok: true, ms: Number(time) * 1000, rows: parseTsv(stdout) };
     },
     server: { start, ready, pidFile: path.join(dir, "server-data/clickhouse.pid") },

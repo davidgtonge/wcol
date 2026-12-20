@@ -227,3 +227,48 @@ pub fn snapshot() -> MemorySnapshot {
         allocations: tracking::allocations(),
     }
 }
+
+/// Keep what the OS charges the process to what its heap holds, so that a budget bounds it
+/// (`docs/native-host.md` section 6). Called first in each native binary's `main`, before it
+/// starts a thread: mimalloc's options are not thread safe. Two of mimalloc's defaults keep
+/// memory resident that no reservation counts:
+/// - **It returns freed memory to the OS a second later** (`purge_delay`, 1,000 ms in
+///   mimalloc 3). A table's old buffer, freed as it doubles, or a task's, freed as it ends, goes
+///   back to the pool at once and may be granted again while its pages are still resident.
+///   This purges at once.
+/// - **On Linux, transparent huge pages back its arenas:** under `always`, or `madvise`, which
+///   mimalloc asks for, a span touched anywhere in a 2 MiB page faults in all of it, and a purge
+///   inside one frees nothing until the kernel splits it. This turns them off for the process.
+///
+/// On the 2M sample at a 192 MiB budget and four workers, Q4's peak anonymous memory fell from
+/// 120 to 37 MiB and Q33's from 264 to 153, against engine peaks of 39 and 177 MiB.
+#[cfg(feature = "native")]
+pub fn keep_resident_to_heap() {
+    // SAFETY: setting an option only stores its value.
+    unsafe { libmimalloc_sys::mi_option_set(PURGE_DELAY, 0) };
+    // SAFETY: `PR_SET_THP_DISABLE` only sets a flag of this process's memory.
+    #[cfg(target_os = "linux")]
+    unsafe {
+        libc::prctl(libc::PR_SET_THP_DISABLE, 1, 0, 0, 0)
+    };
+}
+
+/// `mi_option_purge_delay` in `mimalloc.h`, which `libmimalloc-sys` names no constant for.
+#[cfg(feature = "native")]
+const PURGE_DELAY: libmimalloc_sys::mi_option_t = 15;
+
+#[cfg(all(test, feature = "native"))]
+mod tests {
+    use super::{keep_resident_to_heap, PURGE_DELAY};
+
+    /// The option it sets is mimalloc's purge delay: a second by default in mimalloc 3, so a
+    /// mimalloc whose options are numbered otherwise fails here, not silently.
+    #[test]
+    fn it_purges_freed_memory_at_once() {
+        // SAFETY: reading an option only loads its value.
+        let delay = || unsafe { libmimalloc_sys::mi_option_get(PURGE_DELAY) };
+        assert_eq!(delay(), 1_000);
+        keep_resident_to_heap();
+        assert_eq!(delay(), 0);
+    }
+}

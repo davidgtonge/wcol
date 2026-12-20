@@ -146,6 +146,7 @@ fn parse_args() -> Result<Args, String> {
 }
 
 fn main() {
+    alloc_track::keep_resident_to_heap();
     let args = parse_args().unwrap_or_else(|why| {
         eprintln!("{why}");
         std::process::exit(2);

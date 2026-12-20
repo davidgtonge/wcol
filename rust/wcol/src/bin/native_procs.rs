@@ -25,6 +25,7 @@ use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
+use wcol::alloc_track;
 use wcol::native_job::{footer, json_body, plan, run_job, run_job_on, writes_table, GraphRun};
 use wcol::run_native::{Executor, Source, Threads};
 use wcol::run_procs::{run_procs, serve, Placement, Procs, ProcsRun};
@@ -107,6 +108,7 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
 }
 
 fn main() {
+    alloc_track::keep_resident_to_heap();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let done = match args.first().map(String::as_str) {
         Some("--worker") => serve(&args[1..]),

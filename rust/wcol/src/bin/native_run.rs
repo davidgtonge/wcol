@@ -14,6 +14,7 @@ use std::fs::File;
 use std::time::Instant;
 
 use serde_json::Map;
+use wcol::alloc_track;
 use wcol::native_job::{footer, json_body, plan, run_job};
 use wcol::run_native::{Executor, Order, Source, Threads};
 use wcol_plan::plan::job_plan::PlanRequest;
@@ -112,6 +113,7 @@ fn run(args: &Args) -> Result<String, String> {
 }
 
 fn main() {
+    alloc_track::keep_resident_to_heap();
     let answer = parse_args().and_then(|args| run(&args));
     match answer {
         Ok(json) => println!("{json}"),

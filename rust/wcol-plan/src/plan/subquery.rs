@@ -1,0 +1,277 @@
+//! Queries nested in a job's statement that run before the query that reads them, each as a
+//! step of the job ([`crate::plan::job_plan`]): a graph of its own, run before the next is
+//! planned. A subquery in an expression, `x [NOT] IN (SELECT ...)` or `(SELECT ...)`, prints
+//! its rows for the host to hand back, and its values then stand in its place as literals
+//! ([`inline`]); one the footer answers runs no graph. A CTE or derived table that groups or
+//! cuts its rows writes them as Parquet, which the host keeps for the job's later graphs and
+//! whose footers it hands back; its readers read that table, as they read the job's own.
+//!
+//! [`inline`]: crate::plan::sql_parser::inline
+
+use std::ops::Range;
+use std::sync::Arc;
+
+use crate::plan::distributed::ParquetOutputPolicy;
+use crate::plan::execution_graph::{ExecutionPlan, TaskProgram};
+use crate::plan::job_plan::take_footers;
+use crate::plan::physical_plan::{PhysicalPlannerConfig, WcolPhysicalPlan};
+use crate::plan::query_dispatch::{
+    footer_columns, parse_sql, plan_logical_job, same_schema, sql_error,
+};
+use crate::plan::sql_parser::{plan_lowered, subquery, Answer, Inlined, Nesting, Value};
+use wcol_data::error::{ErrorClass, WcolError, WcolResult};
+use wcol_data::{Entry, RowBatchWcsIngress};
+use wcol_exec::tasks::finalise::json::{cell, Print, ResultColumn};
+use wcol_parquet::Plan;
+
+/// Values a subquery gives at most, and bytes of their text: an IN list is a filter's literals,
+/// which each scan's program holds.
+const MAX_VALUES: u64 = 10_000;
+const MAX_TEXT_BYTES: usize = 1 << 20;
+
+/// The tables a job's graphs read, each a run of objects: its own, then each table step's, in
+/// the order the steps ran. An object's place among them all is the ReadAt source its scans
+/// read, so a host lists the objects it keeps in the same order, after the job's sources.
+pub struct Sources {
+    objects: Vec<(String, Arc<Plan>)>,
+    /// Each table's name and its objects' places.
+    tables: Vec<(String, Range<usize>)>,
+}
+
+impl Sources {
+    /// The job's table `table`, its objects `ids` with their `footers`.
+    pub fn new(table: &str, ids: Vec<String>, footers: &[Arc<Plan>]) -> Self {
+        let objects: Vec<_> = ids.into_iter().zip(footers.iter().cloned()).collect();
+        Self {
+            tables: vec![(table.to_string(), 0..objects.len())],
+            objects,
+        }
+    }
+
+    /// The places of the objects of table `from`. A step's table of no rows has no row group
+    /// to scan, which the physical planner needs where a query reads a column.
+    pub fn read(&self, from: &str) -> WcolResult<Range<usize>> {
+        let at = self.tables.iter().position(|(name, _)| name == from);
+        let Some(at) = at else {
+            let message = format!("FROM {from} is not a table in sources");
+            return Err(WcolError::new(ErrorClass::BadInput, message));
+        };
+        let places = self.tables[at].1.clone();
+        if at > 0
+            && self.objects[places.clone()]
+                .iter()
+                .all(|(_, footer)| footer.rows == 0)
+        {
+            let message = "a CTE or derived table of no rows, which WCOL does not read yet";
+            return Err(WcolError::new(ErrorClass::Refused, message));
+        }
+        Ok(places)
+    }
+
+    pub fn objects(&self, places: Range<usize>) -> Vec<(&str, &Plan)> {
+        let objects = self.objects[places].iter();
+        objects
+            .map(|(id, footer)| (id.as_str(), footer.as_ref()))
+            .collect()
+    }
+
+    /// The scan nodes a plan over the objects at `places` takes at most, of the job's
+    /// `max_nodes`. A scan reads one object, and a table step's are as many as the tasks that
+    /// wrote them, which may be more: its reducers, say.
+    pub fn nodes(&self, places: &Range<usize>, max_nodes: u32) -> u32 {
+        match places.start {
+            0 => max_nodes,
+            _ => max_nodes.max(places.len() as u32),
+        }
+    }
+
+    /// The table nested query `id` wrote, from `step`, the footers its host read of the objects
+    /// it kept: its name.
+    fn add(&mut self, id: usize, mut step: &[u8]) -> WcolResult<String> {
+        let name = format!("#{id}");
+        let start = self.objects.len();
+        let footers = take_footers(&mut step)?;
+        if !step.is_empty() {
+            return Err("trailing bytes after a table step's footers".into());
+        }
+        let ids = (0..footers.len()).map(|at| format!("{name}#{at}"));
+        self.objects.extend(ids.zip(footers));
+        self.tables.push((name.clone(), start..self.objects.len()));
+        Ok(name)
+    }
+}
+
+/// `exec`'s scans reading the objects of their table where they stand among a job's, the first
+/// at `start`: planned over that table's alone, they read from 0.
+pub(crate) fn shift_sources(exec: &mut ExecutionPlan, start: usize) -> WcolResult<()> {
+    let ExecutionPlan::Graph { tasks, .. } = exec else {
+        return Ok(());
+    };
+    let start = u16::try_from(start).map_err(|_| "more than 65536 source objects")?;
+    for task in tasks {
+        if let TaskProgram::Scan(scan) = &mut task.program {
+            let source = scan.source.source.checked_add(start);
+            scan.source.source = source.ok_or("more than 65536 source objects")?;
+        }
+        if let Some(work) = &mut task.work {
+            work.group += u32::from(start);
+        }
+    }
+    Ok(())
+}
+
+/// What a query job's nested queries answered, from the steps run so far.
+pub enum Answered<'s> {
+    /// Each one's answer, by id, and the steps after theirs.
+    All(Vec<Answer>, &'s [&'s [u8]]),
+    /// The graph of the next to run, under its result columns, and its estimated group-state
+    /// bytes.
+    Next(ExecutionPlan, Vec<ResultColumn>, u64),
+}
+
+/// The queries nested in `sql`, answered in id order over `sources`: from the footer where it
+/// answers a subquery, else from the next of `steps`, the root rows of a subquery's graph or the
+/// footers of the table a table step wrote, which `sources` gains. The first left without an
+/// answer is the graph to run next.
+pub fn answer_subqueries<'s>(
+    sql: &str,
+    sources: &mut Sources,
+    steps: &'s [&'s [u8]],
+    batch_rows: u32,
+    config: &PhysicalPlannerConfig,
+) -> WcolResult<Answered<'s>> {
+    let written = parse_sql(sql)?;
+    let mut answers: Vec<Answer> = Vec::new();
+    let mut ran = 0;
+    loop {
+        let id = answers.len();
+        let Some(nested) = subquery(&written, id, &answers).map_err(sql_error)? else {
+            return Ok(Answered::All(answers, &steps[ran..]));
+        };
+        let nesting = nested.nesting;
+        if nesting == Nesting::Merged {
+            answers.push(Answer::Merged);
+            continue;
+        }
+        let (exec, plan, columns) = plan_nested(nested, sources, batch_rows, config)?;
+        let step = match (&exec, steps.get(ran)) {
+            (ExecutionPlan::Footer(rows), _) => rows.as_slice(),
+            (ExecutionPlan::Graph { .. }, Some(step)) => {
+                ran += 1;
+                step
+            }
+            (ExecutionPlan::Graph { .. }, None) => {
+                let group_bytes = plan.estimated_group_bytes();
+                return Ok(Answered::Next(exec, columns, group_bytes));
+            }
+        };
+        answers.push(match nesting {
+            Nesting::Table => Answer::Table(sources.add(id, step)?),
+            _ => Answer::Values(values(step, &columns[0])?),
+        });
+    }
+}
+
+/// The graph of `nested`, a query of one table among `sources`. A subquery's root prints its
+/// one column, at most one row past what is taken: past [`MAX_VALUES`] for IN, past one for a
+/// value, so that more are refused. A table step's tasks write its rows as Parquet.
+fn plan_nested(
+    nested: Inlined<'_>,
+    sources: &Sources,
+    batch_rows: u32,
+    config: &PhysicalPlannerConfig,
+) -> WcolResult<(ExecutionPlan, WcolPhysicalPlan, Vec<ResultColumn>)> {
+    let Inlined {
+        mut query,
+        written,
+        nesting,
+    } = nested;
+    let places = sources.read(query.from.0)?;
+    let objects = sources.objects(places.clone());
+    let mut config = config.clone();
+    config.max_nodes = sources.nodes(&places, config.max_nodes);
+    match nesting {
+        Nesting::Listed | Nesting::Value => {
+            let cap = if nesting == Nesting::Listed {
+                MAX_VALUES + 1
+            } else {
+                2
+            };
+            query.limit = Some(query.limit.map_or(cap, |limit| limit.min(cap)));
+        }
+        Nesting::Table | Nesting::Merged => {
+            let rows = ParquetOutputPolicy::default().target_row_group_rows;
+            config.parquet_row_group_rows = Some(rows as u32);
+        }
+    }
+    let footer = same_schema(&objects)?;
+    let (logical, output) =
+        plan_lowered(&query, &written, &footer_columns(footer)).map_err(sql_error)?;
+    if nesting != Nesting::Table && output.len() != 1 {
+        return Err(WcolError::new(
+            ErrorClass::BadInput,
+            format!("a subquery of {} columns, not one", output.len()),
+        ));
+    }
+    let (mut exec, plan, columns) = plan_logical_job(
+        logical,
+        output,
+        &objects,
+        config.max_nodes,
+        batch_rows,
+        &config,
+    )?;
+    if nesting == Nesting::Table && matches!(exec, ExecutionPlan::Footer(_)) {
+        return Err(refused(
+            "a CTE or derived table the footer answers, which writes no table",
+        ));
+    }
+    shift_sources(&mut exec, places.start)?;
+    Ok((exec, plan, columns))
+}
+
+/// The values of `column` in row frames `rows`, as literals, at most [`MAX_VALUES`] of them.
+fn values(rows: &[u8], column: &ResultColumn) -> WcolResult<Vec<Value>> {
+    if column.print != Print::Plain {
+        return Err(refused(
+            "a subquery of a DATE, TIME, TIMESTAMP, DECIMAL or UUID column",
+        ));
+    }
+    let mut ingress = RowBatchWcsIngress::new();
+    ingress.feed(rows)?;
+    ingress.finish_feed()?;
+    let (mut values, mut text) = (Vec::new(), 0);
+    for batch in ingress.take_batches() {
+        let mut storage = Vec::new();
+        let view = batch.view_with(&mut storage);
+        let found = (view.columns.iter())
+            .find(|found| found.column() == column.column)
+            .ok_or("a subquery's rows lack its column")?;
+        let mask = batch.effective_selection_mask();
+        for row in (0..view.row_count).filter(|&row| mask.is_selected(row)) {
+            values.push(match cell(found, row)? {
+                None => Value::Null,
+                Some(Entry::Int(value)) => Value::Int(value),
+                Some(Entry::Float(value)) => {
+                    Value::float(value).ok_or_else(|| refused("a subquery's NaN or infinity"))?
+                }
+                Some(Entry::Bytes(bytes)) => {
+                    text += bytes.len();
+                    let text = std::str::from_utf8(bytes)
+                        .map_err(|_| refused("a subquery's text that is not UTF-8"))?;
+                    Value::Text(text.to_owned())
+                }
+            });
+        }
+    }
+    if values.len() as u64 > MAX_VALUES || text > MAX_TEXT_BYTES {
+        return Err(refused(format!(
+            "a subquery of more than {MAX_VALUES} rows or {MAX_TEXT_BYTES} bytes of text"
+        )));
+    }
+    Ok(values)
+}
+
+fn refused(why: impl Into<String>) -> WcolError {
+    WcolError::new(ErrorClass::Refused, why.into())
+}

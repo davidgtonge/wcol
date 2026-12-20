@@ -188,8 +188,8 @@ export type JobDescriptor = {
   kind: GraphJobRecord["kind"];
   modelName?: string;
   modelOptions?: { numClusters: number; maxIterations: number; seed: number; tolerance: number };
-  /** A late row job's request body: its read-back is planned from the pick's rows. */
-  lateBody?: string;
+  /** The request body of a job of steps: each next graph is planned from the steps' rows. */
+  stepBody?: string;
 };
 
 export const LEASE_MS = 120_000;

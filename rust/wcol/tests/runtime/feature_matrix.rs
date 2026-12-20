@@ -93,11 +93,13 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
     ("DISTINCT ON", &["G26"]),
     ("NULLS FIRST and NULLS LAST", &["O11", "O12"]),
     (
-        "a CTE or derived table that groups its rows, and subqueries in expressions",
-        &[
-            "F32", "S02", "S03", "S36", "S37", "S38", "S39", "S40", "S41", "S42", "S43", "S44",
-            "S45", "S47",
-        ],
+        "a subquery of a DATE, TIME, TIMESTAMP, DECIMAL or UUID column",
+        &["S60"],
+    ),
+    (
+        "a CTE or derived table the footer answers, which writes no table to read, or of no \
+         rows, which has no row group to scan",
+        &["S65", "S70"],
     ),
     (
         "joins, set operations, window functions, PIVOT, UNNEST, recursive CTEs, EXISTS and \
@@ -132,10 +134,16 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
 const CODEC_GATED: &[(&str, Codec)] = &[("P03", Codec::Gzip), ("P04", Codec::Zstd)];
 
 /// Cases WCOL refuses, though DuckDB answers them, and why that is right.
-const REFUSED: &[(&str, &[&str])] = &[(
-    "DuckDB casts text compared with a number to the column's type; WCOL compares neither",
-    &["F13", "F90", "F91", "F92"],
-)];
+const REFUSED: &[(&str, &[&str])] = &[
+    (
+        "DuckDB casts text compared with a number to the column's type; WCOL compares neither",
+        &["F13", "F90", "F91", "F92"],
+    ),
+    (
+        "an IN subquery gives at most 10,000 values, which each scan holds as literals",
+        &["S59"],
+    ),
+];
 
 /// Cases WCOL answers other than DuckDB today, and why.
 const KNOWN_WRONG: &[(&str, &[&str])] = &[(

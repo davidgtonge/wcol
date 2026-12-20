@@ -321,7 +321,16 @@ fn write_cell(
     row: usize,
     print: Print,
 ) -> WcolResult<()> {
-    let value = match column {
+    match cell(column, row)? {
+        None => out.push_str("null"),
+        Some(value) => write_value(out, value, print)?,
+    }
+    Ok(())
+}
+
+/// The entry `column` holds at `row`, as stored: `None` for NULL.
+pub fn cell<'c>(column: &WcolColumn<'c>, row: usize) -> WcolResult<Option<Entry<'c>>> {
+    Ok(match column {
         WcolColumn::I64 { values, nulls, .. } => {
             (nulls[row] != 0).then(|| Entry::Int(values.get(row)))
         }
@@ -348,12 +357,7 @@ fn write_cell(
                 Some(entry.ok_or_else(|| format!("dictionary id {id} is out of range"))?)
             }
         },
-    };
-    match value {
-        None => out.push_str("null"),
-        Some(value) => write_value(out, value, print)?,
-    }
-    Ok(())
+    })
 }
 
 /// One value, printed as `print` says.

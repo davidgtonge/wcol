@@ -9,12 +9,17 @@ use wcol_predicate::CmpOp;
 const MAX_SQL_BYTES: usize = 64 * 1024;
 const MAX_EXPR_DEPTH: u16 = 64;
 const MAX_EXPR_NODES: u16 = 1024;
+/// Queries a statement nests at most, subqueries, CTEs and derived tables: each may run as a
+/// graph of its own before the query that reads it, and each is a level of nesting.
+const MAX_NESTED: usize = 16;
 
 pub(super) struct Parser<'a> {
     pub(super) lx: Lexer<'a>,
     pub(super) cur: Tok<'a>,
     depth: u16,
     nodes: u16,
+    /// Nested queries closed so far, each [`Subquery::id`] the count before it.
+    subqueries: usize,
 }
 
 impl<'a> Parser<'a> {
@@ -32,6 +37,7 @@ impl<'a> Parser<'a> {
             cur,
             depth: 0,
             nodes: 0,
+            subqueries: 0,
         })
     }
 
@@ -93,6 +99,7 @@ impl<'a> Parser<'a> {
             let query = self.deeper(Self::parse_select)?;
             self.expect(TokKind::RParen)?;
             Source::Nested {
+                id: self.close()?,
                 query: Box::new(query),
                 columns: Vec::new(),
             }
@@ -193,6 +200,7 @@ impl<'a> Parser<'a> {
             let query = self.deeper(Self::parse_select)?;
             self.expect(TokKind::RParen)?;
             with.push(Cte {
+                id: self.close()?,
                 name,
                 columns,
                 query,
@@ -455,10 +463,17 @@ impl<'a> Parser<'a> {
             });
         }
 
-        // IN / NOT IN (list)
+        // IN / NOT IN (list), or (SELECT ...)
         if self.cur.kind == TokKind::KwIn {
             self.bump()?;
             self.expect(TokKind::LParen)?;
+            if self.opens_query() {
+                return Ok(Expr::InQuery {
+                    left: Box::new(left),
+                    query: self.parse_subquery()?,
+                    negated: neg,
+                });
+            }
             let values = self.parse_expr_list()?;
             self.expect(TokKind::RParen)?;
             return Ok(Expr::In {
@@ -543,6 +558,7 @@ impl<'a> Parser<'a> {
     /// failed attempt tries none of its own, so nesting costs at most its depth in passes.
     fn parse_nested_predicate(&mut self) -> PResult<Option<Expr<'a>>> {
         let (at, cur, depth, nodes) = (self.lx.i, self.cur, self.depth, self.nodes);
+        let subqueries = self.subqueries;
         self.depth += 1;
         let nested = if self.depth > MAX_EXPR_DEPTH {
             None
@@ -558,8 +574,37 @@ impl<'a> Parser<'a> {
         self.depth = depth;
         if nested.is_none() {
             (self.lx.i, self.cur, self.nodes) = (at, cur, nodes);
+            self.subqueries = subqueries;
         }
         Ok(nested)
+    }
+
+    /// Whether the token after a `(` begins a query.
+    fn opens_query(&self) -> bool {
+        self.cur.kind == TokKind::KwSelect
+            || (self.cur.kind == TokKind::Ident && self.cur.lex.eq_ignore_ascii_case("with"))
+    }
+
+    /// A subquery after its `(`, through its `)`, numbered as it closes.
+    fn parse_subquery(&mut self) -> PResult<Subquery<'a>> {
+        let query = self.deeper(Self::parse_select)?;
+        self.expect(TokKind::RParen)?;
+        Ok(Subquery {
+            id: self.close()?,
+            query: Box::new(query),
+        })
+    }
+
+    /// The number of the nested query just closed.
+    fn close(&mut self) -> PResult<usize> {
+        if self.subqueries == MAX_NESTED {
+            return Err(ParseError {
+                msg: "more than 16 nested queries",
+                at: self.cur.start,
+            });
+        }
+        self.subqueries += 1;
+        Ok(self.subqueries - 1)
     }
 
     pub(super) fn parse_expr_bp(&mut self, min_bp: u8) -> PResult<Expr<'a>> {
@@ -683,6 +728,9 @@ impl<'a> Parser<'a> {
 
             TokKind::LParen => {
                 self.bump()?;
+                if self.opens_query() {
+                    return self.parse_subquery().map(Expr::Subquery);
+                }
                 let e = self.parse_expr_bp(0)?;
                 self.expect(TokKind::RParen)?;
                 Ok(e)

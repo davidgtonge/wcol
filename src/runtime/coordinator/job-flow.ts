@@ -1,24 +1,30 @@
 /**
- * One query job, whatever the host: its graph through the runner (for a late job, the pick
- * graph and then the read-back planned from what it printed), then its answer: the client
+ * One query job, whatever the host: its graphs through the runner, each step's first and the
+ * next planned from the rows it printed or the table it wrote, then its answer: the client
  * JSON, or the objects a Parquet export wrote. Attempts, recovery and publication are the
- * host's; so is where each graph's tasks run.
+ * host's; so are where each graph's tasks run and where a step's table is kept.
  */
 
-import type { ExecutionPlan } from "./execution-graph.ts";
 import type { GraphPlan } from "./job-replay.ts";
-import { planJob, planLateRead, resultJson, type JobPlan, type JobPlanRequest } from "./plan-dispatch.ts";
+import { encodeFooters, planJob, readParquetFooter, resultJson, type JobPlan, type JobPlanRequest } from "./plan-dispatch.ts";
 import { rootBytes, sinkObjects, type GraphResult, type ObjectPart } from "./run-graph.ts";
 import type { WcolStreamWasm } from "../host/wasm-stream.ts";
 
 export type QueryPlan = Extract<JobPlan, { kind: "json" | "parquet" }>;
 
-export type JobAnswer = { kind: "json"; text: string } | { kind: "parquet"; outputs: ObjectPart[] };
+/** A Parquet export's answer names the graph that wrote its objects, its last. */
+export type JobAnswer = { kind: "json"; text: string } | { kind: "parquet"; outputs: ObjectPart[]; graph: GraphPlan };
 
-/** What a host does for a job: run one of its graphs, and plan a late job's read-back. */
+/**
+ * What a host does for a job: run one of its graphs, the step of index `step` if one; keep the
+ * table a step wrote as the job's sources after those it has, and give its objects' footers
+ * (`encodeFooters`); and plan its next graph from `steps`, what its steps gave so far, in order
+ * (`planJob`).
+ */
 export type JobGraphs = {
-  run(graph: GraphPlan): Promise<GraphResult>;
-  planReadBack(picked: Uint8Array): ExecutionPlan | Promise<ExecutionPlan>;
+  run(graph: GraphPlan, step?: number): Promise<GraphResult>;
+  keep(table: GraphResult): Promise<Uint8Array>;
+  planNext(steps: readonly Uint8Array[]): QueryPlan | Promise<QueryPlan>;
 };
 
 function boundedJson(text: string, byteCap: number): string {
@@ -26,18 +32,25 @@ function boundedJson(text: string, byteCap: number): string {
   return text;
 }
 
-/** Run a planned query job's graphs on `graphs` and answer it; `byteCap` bounds a JSON answer. */
-export async function runJob(wasm: WcolStreamWasm, plan: QueryPlan, graphs: JobGraphs, byteCap: number): Promise<JobAnswer> {
+/**
+ * Run a planned query job's graphs on `graphs` and answer it; `byteCap` bounds a JSON answer.
+ * Each step's root rows are kept until the job ends: the planner bounds them. A step whose
+ * graph writes Parquet writes a table, which the host keeps.
+ */
+export async function runJob(wasm: WcolStreamWasm, first: QueryPlan, graphs: JobGraphs, byteCap: number): Promise<JobAnswer> {
+  let plan = first;
+  const steps: Uint8Array[] = [];
+  while (plan.step) {
+    if (plan.graph.kind !== "graph") throw new Error("a step plans no graph");
+    const result = await graphs.run(plan.graph, steps.length);
+    steps.push(plan.graph.rootOutput === "parquet" ? await graphs.keep(result) : rootBytes(plan.graph, result));
+    plan = await graphs.planNext(steps);
+  }
   if (plan.graph.kind === "footer") {
     if (plan.kind !== "json") throw new Error("a footer answer is a JSON answer");
     return { kind: "json", text: boundedJson(resultJson(wasm, plan.graph, plan.graph.rows, plan.rowCap), byteCap) };
   }
-  let graph: GraphPlan = plan.graph;
-  if (plan.late) {
-    const read = await graphs.planReadBack(rootBytes(graph, await graphs.run(graph)));
-    if (read.kind !== "graph") throw new Error("a late read plans no graph");
-    graph = read;
-  }
+  const graph: GraphPlan = plan.graph;
   const result = await graphs.run(graph);
   switch (plan.kind) {
     case "json": {
@@ -46,7 +59,7 @@ export async function runJob(wasm: WcolStreamWasm, plan: QueryPlan, graphs: JobG
       return { kind: "json", text: boundedJson(resultJson(wasm, graph, bytes, plan.rowCap), byteCap) };
     }
     case "parquet":
-      return { kind: "parquet", outputs: sinkObjects(result) };
+      return { kind: "parquet", outputs: sinkObjects(result), graph };
   }
 }
 
@@ -56,13 +69,16 @@ export async function runJob(wasm: WcolStreamWasm, plan: QueryPlan, graphs: JobG
  */
 export type QuerySource = { size: number; read: (offset: number, length: number) => Promise<Uint8Array>; version?: string };
 
-/** A host that plans where it runs (a browser, Node): it admits a plan, then runs its graphs. */
+/**
+ * A host that plans where it runs (a browser, Node): it admits a plan, then runs its graphs
+ * over `sources`, the query's and then the tables its steps wrote, which it holds in memory.
+ */
 export type QueryHost = {
   /** A source's footer bytes: read, or kept from an earlier query of the same version. */
   footer(source: QuerySource): Promise<Uint8Array>;
   /** The plan as this host runs it, or a clear error saying why it does not. */
   admit(plan: JobPlan): QueryPlan;
-  run(graph: GraphPlan): Promise<GraphResult>;
+  run(graph: GraphPlan, sources: readonly QuerySource[]): Promise<GraphResult>;
 };
 
 export type QueryRun = { answer: JobAnswer; plan: QueryPlan; planMs: number; runMs: number };
@@ -83,6 +99,19 @@ export async function runQuery(
   const planRequest: JobPlanRequest = { ...request, footers };
   const plan = host.admit(planJob(wasm, planRequest));
   const runStarted = performance.now();
-  const answer = await runJob(wasm, plan, { run: host.run, planReadBack: (picked) => planLateRead(wasm, planRequest, picked) }, byteCap);
+  const planNext = (steps: readonly Uint8Array[]) => host.admit(planJob(wasm, planRequest, steps));
+  const kept = [...sources];
+  const keep = async (table: GraphResult) => {
+    const footers = [];
+    for (const { taskId, output } of table.sinks) {
+      if (output.kind !== "bytes") throw new Error(`task ${taskId} wrote a step's table elsewhere than here`);
+      const { bytes } = output;
+      const read = async (offset: number, length: number) => bytes.subarray(offset, offset + length);
+      kept.push({ size: bytes.byteLength, read });
+      footers.push({ fileSize: bytes.byteLength, footer: await readParquetFooter(read, bytes.byteLength) });
+    }
+    return encodeFooters(footers);
+  };
+  const answer = await runJob(wasm, plan, { run: (graph) => host.run(graph, kept), keep, planNext }, byteCap);
   return { answer, plan, planMs: runStarted - planStarted, runMs: performance.now() - runStarted };
 }

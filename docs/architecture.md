@@ -73,7 +73,7 @@ cloudflare/src/
 cloudflare/console/   the console page
 ```
 
-One runner (`src/runtime/coordinator/run-graph.ts`) runs every query graph, through one adapter per host. On Cloudflare the coordinator's own slot runs in process and every other slot on a node Durable Object; tests and the browser run every slot in process (`src/runtime/host/in-process.ts`), each on its own Wasm instance. The job flow around it (`job-flow.ts`: a late read's two graphs, then the answer) is shared too; attempts, recovery and publication are Cloudflare's alone. [crate-layout.md](crate-layout.md) gives each crate's responsibilities and the rules between them.
+One runner (`src/runtime/coordinator/run-graph.ts`) runs every query graph, through one adapter per host. On Cloudflare the coordinator's own slot runs in process and every other slot on a node Durable Object; tests and the browser run every slot in process (`src/runtime/host/in-process.ts`), each on its own Wasm instance. The job flow around it (`job-flow.ts`: a job's steps, each graph planned from what those before it gave, such as a subquery's values, a late read's picked rows or the table a CTE wrote, which the host keeps, then the answer) is shared too; attempts, recovery and publication are Cloudflare's alone. [crate-layout.md](crate-layout.md) gives each crate's responsibilities and the rules between them.
 
 ## Older design notes
 

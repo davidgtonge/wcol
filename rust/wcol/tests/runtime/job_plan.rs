@@ -29,7 +29,7 @@ use wcol_exec::transport::stream_pool::{
 };
 use wcol_parquet::plan_footer;
 use wcol_plan::plan::execution_graph::{result_json, EdgeTransport};
-use wcol_plan::plan::job_plan::{job_sources, plan_job, plan_job_late_read, JobPlan, PlanRequest};
+use wcol_plan::plan::job_plan::{job_sources, plan_job, plan_next, JobPlan, PlanRequest};
 use wcol_plan::plan::{ExecutionPlan, ExecutionTask, RootOutputKind, TaskProgram};
 
 const NULLS: &str = "duckdb_nulls.parquet";
@@ -1544,7 +1544,7 @@ fn late_answer(
     let body = &for_native(body);
     let request = late_request(file, body, nodes);
     let (job, _) = job_sources(body).unwrap();
-    let JobPlan::LateJson { exec, row_cap, .. } = plan_job(
+    let JobPlan::StepJson { exec, .. } = plan_job(
         &job,
         &request.footers,
         nodes,
@@ -1556,7 +1556,15 @@ fn late_answer(
     .unwrap() else {
         panic!("{body}: rows are not read late");
     };
-    let (exec, columns) = plan_job_late_read(&request, &run(&exec)).unwrap();
+    let JobPlan::Json {
+        exec,
+        columns,
+        row_cap,
+        ..
+    } = plan_next(&request, &[&run(&exec)]).unwrap()
+    else {
+        panic!("{body}: a read-back is the job's last graph");
+    };
     assert_reads_back(&exec, body);
     result_json(&exec, &columns, &run(&exec), row_cap).unwrap()
 }
@@ -1660,12 +1668,14 @@ fn late_export(file: &[u8], sql: &str, order: Order) -> (ExecutionPlan, Vec<u8>)
         None,
         &body,
     );
-    let Ok(JobPlan::LateParquet { exec, prefix, .. }) = plan else {
+    let Ok(JobPlan::StepParquet { exec, prefix, .. }) = plan else {
         panic!("{sql}: not exported late");
     };
     assert_eq!(prefix, "out/");
     let picked = native(file, &exec, order).remove(0);
-    let (exec, _) = plan_job_late_read(&request, &picked).unwrap();
+    let Ok(JobPlan::Parquet { exec, .. }) = plan_next(&request, &[&picked]) else {
+        panic!("{sql}: a read-back is the export's last graph");
+    };
     assert_reads_back(&exec, &body);
     let (kind, mut files) = (root_output(&exec), native(file, &exec, order));
     assert_eq!(kind, RootOutputKind::Parquet);
@@ -2734,4 +2744,61 @@ fn run_native_reads_long_spill_runs_back() {
             "{order:?}"
         );
     }
+}
+
+/// A table step's result as a host hands it back: its objects' footers, each after its size.
+fn table_footers(objects: &[Vec<u8>]) -> Vec<u8> {
+    let mut out = (objects.len() as u32).to_le_bytes().to_vec();
+    for object in objects {
+        let footer = footer_bytes(object);
+        out.extend((object.len() as u64).to_le_bytes());
+        out.extend((footer.len() as u32).to_le_bytes());
+        out.extend(footer);
+    }
+    out
+}
+
+/// A CTE that groups its rows is a step whose graph writes Parquet; the query's graph reads
+/// those objects after the job's own. One the footer answers, or of no rows, is refused.
+#[test]
+fn a_grouping_cte_is_a_step_whose_table_the_query_reads() {
+    let file = hits_subset();
+    let plan = |sql: &str, steps: &[&[u8]]| {
+        let body = for_native(&json_body(sql, ""));
+        plan_next(&late_request(&file, &body, 2), steps)
+    };
+    let sql = "WITH g AS (SELECT RegionID, COUNT(*) AS c FROM t GROUP BY RegionID) \
+               SELECT COUNT(*), MAX(c) FROM g WHERE c > 100";
+    let Ok(JobPlan::StepJson { exec, .. }) = plan(sql, &[]) else {
+        panic!("the CTE is not a step");
+    };
+    assert_eq!(root_output(&exec), RootOutputKind::Parquet);
+    let table = table_footers(&native(&file, &exec, Order::Tiers));
+    let Ok(JobPlan::Json { exec, .. }) = plan(sql, &[&table]) else {
+        panic!("the query is not the job's last graph");
+    };
+    let sources: Vec<u16> = scan_tasks(&exec)
+        .iter()
+        .map(|(_, scan)| scan.source.source)
+        .collect();
+    assert!(
+        !sources.is_empty() && sources.iter().all(|&source| source >= 1),
+        "{sources:?}"
+    );
+
+    let refused = |sql: &str, steps: &[&[u8]]| match plan(sql, steps) {
+        Err(error) => (error.class(), error.to_string()),
+        Ok(_) => panic!("{sql}: planned"),
+    };
+    let (class, message) = refused("SELECT c FROM (SELECT COUNT(*) AS c FROM t)", &[]);
+    assert_eq!(class, ErrorClass::Refused);
+    assert!(message.contains("the footer answers"), "{message}");
+    let empty = "SELECT MAX(c) FROM (SELECT RegionID, COUNT(*) AS c FROM t WHERE CounterID < 0 GROUP BY RegionID)";
+    let Ok(JobPlan::StepJson { exec, .. }) = plan(empty, &[]) else {
+        panic!("the derived table is not a step");
+    };
+    let table = table_footers(&native(&file, &exec, Order::Tiers));
+    let (class, message) = refused(empty, &[&table]);
+    assert_eq!(class, ErrorClass::Refused);
+    assert!(message.contains("of no rows"), "{message}");
 }

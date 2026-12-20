@@ -1,5 +1,7 @@
 import type { GraphPlan } from "../../../src/runtime/coordinator/job-replay.ts";
 import { runJob } from "../../../src/runtime/coordinator/job-flow.ts";
+import { encodeFooters } from "../../../src/runtime/coordinator/plan-dispatch.ts";
+import { createLimiter } from "../../../src/runtime/concurrency.ts";
 import {
   bySlot,
   runGraph,
@@ -7,18 +9,19 @@ import {
   type GraphResult,
   type ObjectPart,
   type RunnableTask,
+  sinkObjects,
 } from "../../../src/runtime/coordinator/run-graph.ts";
 import { createStageTimeline, type StageSpan } from "../../../src/runtime/coordinator/stage-timeline.ts";
 import { r2Bucket } from "../node/node.ts";
 import { attemptKey, forgetWork, nextUnit, registerWork } from "../../../src/runtime/coordinator/unit-claims.ts";
 import { coloOnce } from "../colo.ts";
-import { outputBucket, planReadBack, type Prepared, readSources } from "./plan.ts";
+import { FOOTER_READS, outputBucket, planNext, type Prepared, readSources, writtenFooter } from "./plan.ts";
 import { exportSink } from "../../../src/runtime/host/hive-upload-sink.ts";
 import { createInProcessRemote, type TaskSink } from "../../../src/runtime/host/in-process.ts";
 import type { WcolStreamWasm } from "../../../src/runtime/host/wasm-stream.ts";
 import { attemptObjectKeyJobs } from "../../../src/runtime/host/parquet-attempt-key.ts";
 import { r2BindingSession } from "../r2.ts";
-import { type GraphJobContext, type GraphJobRecord, type LiveAttempt } from "./record.ts";
+import { type GraphJobContext, type GraphJobRecord, type LiveAttempt, toTaskSource } from "./record.ts";
 import { liveGraph } from "./live.ts";
 import { isHashReducer } from "../../../src/runtime/coordinator/execution-graph.ts";
 import { type AttemptReport, writeAttemptTiming } from "./attempt-timing.ts";
@@ -32,6 +35,8 @@ import { rememberSlots } from "./slots.ts";
 export type GraphRun = {
   jsonText?: string;
   outputs: ObjectPart[];
+  /** The graph that wrote `outputs`: the job's last. */
+  graph?: GraphPlan;
   model?: {
     artifact: { centroids: number[]; features: string[]; means: number[]; scales: number[]; options: Record<string, number> };
     summary: { iterations: number; converged: boolean; inertia: number };
@@ -112,6 +117,7 @@ function coordinatorRemote(
   prepared: Prepared,
   graph: GraphPlan,
   attempt: number,
+  step: number | undefined,
   wasm: WcolStreamWasm,
 ): GraphRemote {
   const bucketName = prepared.descriptor.bucket;
@@ -120,7 +126,7 @@ function coordinatorRemote(
   const work = attemptKey(job.jobId, attempt);
   const spillBucket = ctx.env.OUTPUT;
   const parquetSink = (task: RunnableTask): TaskSink => {
-    const sink = exportSink(layout, (key) => r2BindingSession(bucket, key), attemptObjectKeyJobs(job.jobId, task.taskId, attempt));
+    const sink = exportSink(layout, (key) => r2BindingSession(bucket, key), attemptObjectKeyJobs(job.jobId, task.taskId, attempt, step));
     return {
       writePort: sink.writePort,
       finish: async () => ({ kind: "objects", objects: await sink.finish() }),
@@ -135,6 +141,38 @@ function coordinatorRemote(
     spill: spillBucket ? (task) => ({ bucket: spillBucket, keyPrefix: `_jobs/${job.jobId}/a${attempt}/t${task.taskId}/` }) : undefined,
     yieldToEventLoop: beatingYield(ctx.liveness, job.jobId, attempt),
   });
+}
+
+/**
+ * The table a step's sinks wrote to R2, under the attempt's keys: `prepared` with its objects
+ * as sources after the job's, pinned to their etags, for the job's later graphs; and their
+ * footers, the step's result. The objects expire with the job's other `_jobs/` keys.
+ */
+async function keptTable(
+  ctx: GraphJobContext,
+  prepared: Prepared,
+  table: GraphResult,
+): Promise<{ prepared: Prepared; footers: Uint8Array }> {
+  const bucketName = prepared.descriptor.bucket || "output";
+  const bucket = r2Bucket(ctx.env, bucketName);
+  const limit = createLimiter(FOOTER_READS);
+  const objects = await Promise.all(
+    sinkObjects(table).map(({ objectKey }) =>
+      limit(async () => {
+        const { size, etag, footer } = await writtenFooter(bucket, objectKey);
+        return { source: { location: { bucket: bucketName, key: objectKey }, etag, size }, footer: { fileSize: size, footer } };
+      }),
+    ),
+  );
+  const sources = objects.map((object) => object.source);
+  return {
+    prepared: {
+      ...prepared,
+      descriptor: { ...prepared.descriptor, sources: [...prepared.descriptor.sources, ...sources] },
+      sources: [...prepared.sources, ...sources.map((source) => toTaskSource(source.location))],
+    },
+    footers: encodeFooters(objects.map((object) => object.footer)),
+  };
 }
 
 async function runAttempt(
@@ -160,19 +198,22 @@ async function runAttempt(
   };
   const invoked: number[] = [];
   let graphsRun = 0;
-  const run = async (graph: GraphPlan): Promise<GraphResult> => {
-    // A late job's read-back runs under the same attempt once its pick graph has finished:
-    // its scans' units take over the attempt's queues, and a test failure is the first graph's.
+  /** The job with the tables its steps wrote so far as sources after its own. */
+  let current = prepared;
+  const run = async (graph: GraphPlan, step?: number): Promise<GraphResult> => {
+    // A job's later graphs run under the same attempt once its steps have finished: their
+    // scans' units take over the attempt's queues, and a test failure is the first graph's.
     if (graphsRun > 0) registerWork(ctx.work, attemptKey(job.jobId, attempt), graph.tasks);
     const failing = graphsRun === 0 ? failTaskId : undefined;
     graphsRun += 1;
     const watch = watchStall(ctx, job.jobId, attempt);
     let result: GraphResult;
     try {
-      const nodes = createNodeRemote({ ctx, job, prepared, graph, attempt, failTaskId: failing, stalled: watch.stalled, report });
+      const context = { ctx, job, prepared: current, graph, attempt, step };
+      const nodes = createNodeRemote({ ...context, failTaskId: failing, stalled: watch.stalled, report });
       result = await runGraph({
         plan: graph,
-        remote: bySlot(coordinatorRemote(ctx, job, prepared, graph, attempt, wasm), nodes),
+        remote: bySlot(coordinatorRemote(ctx, job, current, graph, attempt, step, wasm), nodes),
         ...limits,
         stalled: watch.stalled,
         // Recorded as the attempt's failure at once: it fails the job before the abort ends.
@@ -188,12 +229,17 @@ async function runAttempt(
     console.log(JSON.stringify({ event: "finalizer_input", jobId: job.jobId, bytes: result.timing.finalizerInputBytes }));
     return result;
   };
+  const keep = async (table: GraphResult) => {
+    const kept = await keptTable(ctx, current, table);
+    current = kept.prepared;
+    return kept.footers;
+  };
   const answer = await runJob(
     wasm,
     plan,
-    { run, planReadBack: (picked) => planReadBack(ctx, prepared, picked) },
+    { run, keep, planNext: (steps) => planNext(ctx, prepared, steps) },
     prepared.descriptor.byteCap,
   );
   await rememberSlots(ctx, job.jobId, attempt, invoked);
-  return answer.kind === "json" ? { jsonText: answer.text, outputs: [] } : { outputs: answer.outputs };
+  return answer.kind === "json" ? { jsonText: answer.text, outputs: [] } : { outputs: answer.outputs, graph: answer.graph };
 }

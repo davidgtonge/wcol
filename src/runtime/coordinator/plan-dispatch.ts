@@ -1,6 +1,6 @@
 /**
- * The coordinator Wasm's planning calls: job sources, job plans, late read-backs, concat
- * programs and result JSON. Rust plans from SQL and the Parquet footers; placement, reads and
+ * The coordinator Wasm's planning calls: job sources, job plans, concat programs and result
+ * JSON. Rust plans from SQL and the Parquet footers; placement, reads and
  * operators all come from that one plan. This module only encodes requests and decodes plans.
  */
 
@@ -69,16 +69,18 @@ export type JobSources = {
 
 export type JobPlan =
   /**
-   * `late`: the graph only picks the rows (it prints their ids); `planLateRead` plans the
-   * graph that reads them back and puts them in the pick's order. A late JSON job prints
-   * that graph's rows; a late Parquet job's read-back root writes the export.
+   * `step`: the graph is a step of the job, from whose result `planJob`, given it after those
+   * of the steps before it, plans the job's next graph. Its root prints rows, a subquery's
+   * values or the ids of the rows a late read picks; or, where it writes Parquet, it writes a
+   * CTE's or derived table's rows, which the host keeps as sources after the job's for its
+   * later graphs, and whose footers are its result (`encodeFooters`).
    */
   /**
    * `groupBytes`: the planner's estimate of the aggregate's group state, which picks where
    * reducers run. Fresh planning sets it; a plan read back from storage has no use for it.
    */
-  | { kind: "json"; rowCap: number; graph: ExecutionPlan; graphWire: Uint8Array; late: boolean; groupBytes?: number }
-  | { kind: "parquet"; bucket: string; prefix: string; graph: ExecutionPlan; graphWire: Uint8Array; late: boolean; groupBytes?: number }
+  | { kind: "json"; rowCap: number; graph: ExecutionPlan; graphWire: Uint8Array; step: boolean; groupBytes?: number }
+  | { kind: "parquet"; bucket: string; prefix: string; graph: ExecutionPlan; graphWire: Uint8Array; step: boolean; groupBytes?: number }
   | {
       kind: "model";
       name: string;
@@ -88,7 +90,7 @@ export type JobPlan =
     };
 
 /** Planner calls that take one request buffer and answer at `wcol_plan_output_ptr`. */
-type PlannerCall = "wcol_job_sources" | "wcol_plan_job" | "wcol_plan_late_read" | "wcol_concat_program";
+type PlannerCall = "wcol_job_sources" | "wcol_plan_job" | "wcol_concat_program";
 
 function callPlanner(module: WcolStreamWasm, call: PlannerCall, input: Uint8Array): Uint8Array {
   const wasm: PlannerWasm = plannerWasm(module, call);
@@ -122,11 +124,15 @@ export type JobPlanRequest = {
   hashReducers?: number;
 };
 
-/** The `wcol_plan_job` request bytes (Rust `parse_plan_request`). */
-function encodeJobPlanRequest(options: JobPlanRequest): Uint8Array {
+/**
+ * The `wcol_plan_job` request bytes (Rust `plan_job_wire`): the root rows of the job's steps run
+ * so far, then the request (`parse_plan_request`).
+ */
+function encodeJobPlanRequest(options: JobPlanRequest, steps: readonly Uint8Array[]): Uint8Array {
   const body = encoder.encode(options.body);
   const extra = options.hashReducers != null ? 8 : options.minBytesPerNode != null ? 4 : 0;
   const size =
+    4 + steps.reduce((n, step) => n + 4 + step.byteLength, 0) +
     12 + body.byteLength + 4 + options.footers.reduce((n, f) => n + 12 + f.footer.byteLength, 0) + extra;
   const input = new Uint8Array(size);
   const view = new DataView(input.buffer);
@@ -140,6 +146,8 @@ function encodeJobPlanRequest(options: JobPlanRequest): Uint8Array {
     input.set(value, at);
     at += value.byteLength;
   };
+  u32(steps.length);
+  for (const step of steps) bytes(step);
   u32(options.maxNodes);
   u32(options.batchRows ?? 32_768);
   bytes(body);
@@ -156,8 +164,9 @@ function encodeJobPlanRequest(options: JobPlanRequest): Uint8Array {
   return input;
 }
 
-export function planJob(wasm: WcolStreamWasm, options: JobPlanRequest): JobPlan {
-  const out = callPlanner(wasm, "wcol_plan_job", encodeJobPlanRequest(options));
+/** The job's next graph, after its steps run so far gave `steps`, their root rows in order. */
+export function planJob(wasm: WcolStreamWasm, options: JobPlanRequest, steps: readonly Uint8Array[] = []): JobPlan {
+  const out = callPlanner(wasm, "wcol_plan_job", encodeJobPlanRequest(options, steps));
   const outView = new DataView(out.buffer, out.byteOffset, out.byteLength);
   let pos = 1;
   const read32 = () => {
@@ -179,14 +188,14 @@ export function planJob(wasm: WcolStreamWasm, options: JobPlanRequest): JobPlan 
     case 4: {
       const rowCap = read32();
       const graphWire = readBytes().slice();
-      return { kind: "json", rowCap, graph: decodeExecutionPlanWire(graphWire), graphWire, late: out[0] === 4, groupBytes: groupBytes() };
+      return { kind: "json", rowCap, graph: decodeExecutionPlanWire(graphWire), graphWire, step: out[0] === 4, groupBytes: groupBytes() };
     }
     case 1:
     case 5: {
       const bucket = text();
       const prefix = text();
       const graphWire = readBytes().slice();
-      return { kind: "parquet", bucket, prefix, graph: decodeExecutionPlanWire(graphWire), graphWire, late: out[0] === 5, groupBytes: groupBytes() };
+      return { kind: "parquet", bucket, prefix, graph: decodeExecutionPlanWire(graphWire), graphWire, step: out[0] === 5, groupBytes: groupBytes() };
     }
     case 3: {
       const name = text();
@@ -208,25 +217,17 @@ export function planJob(wasm: WcolStreamWasm, options: JobPlanRequest): JobPlan 
   }
 }
 
-/**
- * The read-back graph of a late row job (`plan.late`), from its pick graph's root row frames.
- * Its root puts the rows back in the pick's order; with nothing picked it has no scans.
- */
-export function planLateRead(wasm: WcolStreamWasm, request: JobPlanRequest, picked: Uint8Array): ExecutionPlan {
-  const job = encodeJobPlanRequest(request);
-  const input = new Uint8Array(4 + picked.byteLength + job.byteLength);
-  new DataView(input.buffer).setUint32(0, picked.byteLength, true);
-  input.set(picked, 4);
-  input.set(job, 4 + picked.byteLength);
-  return decodeExecutionPlanWire(callPlanner(wasm, "wcol_plan_late_read", input));
+/** Build the opcode-11 concat program from shard footers (row groups are kept as written). */
+export function planConcatProgram(wasm: WcolStreamWasm, footers: { fileSize: number; footer: Uint8Array }[]): Uint8Array {
+  return callPlanner(wasm, "wcol_concat_program", encodeFooters(footers));
 }
 
-/** Build the opcode-11 concat program from shard footers (row groups are kept as written). */
-export function planConcatProgram(
-  wasm: WcolStreamWasm,
-  footers: { fileSize: number; footer: Uint8Array }[],
-): Uint8Array {
-  // `u32` count, then per shard `u64` file size, `u32` footer length and the footer.
+/**
+ * Objects' footers as the planner reads them: a shard list, or a table step's objects, which
+ * `planJob` takes as that step's result. A `u32` count, then each one's `u64` size, `u32`
+ * footer length and footer.
+ */
+export function encodeFooters(footers: readonly { fileSize: number; footer: Uint8Array }[]): Uint8Array {
   const input = new Uint8Array(4 + footers.reduce((n, item) => n + 12 + item.footer.byteLength, 0));
   const view = new DataView(input.buffer);
   view.setUint32(0, footers.length, true);
@@ -237,5 +238,5 @@ export function planConcatProgram(
     input.set(item.footer, at + 12);
     at += 12 + item.footer.byteLength;
   }
-  return callPlanner(wasm, "wcol_concat_program", input);
+  return input;
 }

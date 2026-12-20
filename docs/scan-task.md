@@ -24,7 +24,7 @@ It covers what node fragments do today (`open_fragment_graph`): filter, partial 
 project, top-k, hash partition of partials, range partition of rows, and the Parquet sink.
 Hash partition of raw rows goes, because in a v2 job every scan combines. The resident
 k-means graph is a row destination, `Resident` (see "The resident k-means as a row
-destination").
+destination"), in builds with the `kmeans` feature.
 
 ## What it is built from
 
@@ -931,6 +931,12 @@ one-line fix. Line numbers are as of the review.
    - a NULL row's id being 0 isn't asserted.
 
 ## The resident k-means as a row destination, 2026-12-09
+
+Since 2026-12-20 all of this is behind `wcol-exec`'s `kmeans` feature, which the Wasm builds
+turn on and native builds leave off: without it `RowSend::Resident`, `RowSink::Resident`, the
+pool's resident hooks (`transport/stream_pool/resident.rs`) and their exports
+(`ffi/pool/resident.rs`) are not compiled, a scan program with wire tag 3 is refused, and the
+planner refuses `CREATE MODEL`.
 
 `CREATE MODEL` loaded its rows through `GraphHost`'s scan side, which cut-over deletes. Under
 the v2 host the model's scans keep their rows instead of sending them:

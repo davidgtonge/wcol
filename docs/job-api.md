@@ -92,6 +92,8 @@ Writes Parquet files, and then commits them by publishing `<prefix>_manifest.jso
 
 Trains k-means over numeric columns. Each scan loads its partition once and keeps it resident. The coordinator then runs the rounds, and commits each one so that a retry resumes from the last committed round. The model is written to `_models/{name}/model.json`. Options are `num_clusters` (32), `max_iterations` (100), `seed` (42) and `tolerance` (1e-4). `WCOL_RESIDENT_MEMORY_BYTES` on the node Worker caps a partition's feature storage (40 MiB by default).
 
+k-means is the optional Cargo feature `kmeans`. The Workers' Wasm turns it on (`scripts/build-split-wasm.mjs`), so hosted and browser jobs train models. Native builds (`native_bench`, the `wcol` CLI, the container reducer) leave it off: there, `CREATE MODEL` fails planning as `refused`, saying WCOL was built without the `kmeans` feature. Build the `wcol` crate with `--features kmeans` to plan models natively.
+
 ## Attempts and output keys
 
 Each attempt writes under `_jobs/<jobId>/...`, keyed by task and attempt, so a retry never overwrites the attempt before it. Publishing the result record or the manifest is the commit. Readers should read the manifest rather than list `_jobs/`.

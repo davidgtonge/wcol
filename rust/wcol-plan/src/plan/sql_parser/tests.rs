@@ -397,6 +397,65 @@ fn parenthesised_predicates_and_expressions() {
 }
 
 #[test]
+fn casts_bind_tighter_than_arithmetic() {
+    fn item(sql: &str) -> Expr<'_> {
+        parse_sql_v0(sql).unwrap().select.remove(0).expr
+    }
+    let cast = |expr: Expr<'static>, to| Expr::Cast {
+        expr: Box::new(expr),
+        to: Ident(to),
+    };
+    let binary = |op, left, right| Expr::Binary {
+        op,
+        left: Box::new(left),
+        right: Box::new(right),
+    };
+    let a = || Expr::Ident(Ident("a"));
+    assert_eq!(
+        item("SELECT CAST(a AS DOUBLE PRECISION) / 2 FROM t"),
+        binary(BinOp::Div, cast(a(), "DOUBLE"), Expr::Int(2))
+    );
+    assert_eq!(
+        item("SELECT -a::bigint % 3 FROM t"),
+        binary(
+            BinOp::Sub,
+            Expr::Int(0),
+            binary(BinOp::Rem, cast(a(), "bigint"), Expr::Int(3))
+        )
+    );
+    assert_eq!(
+        item("SELECT a::INTEGER::VARCHAR FROM t"),
+        cast(cast(a(), "INTEGER"), "VARCHAR")
+    );
+    for sql in [
+        "SELECT CAST(a) FROM t",
+        "SELECT CAST(a AS) FROM t",
+        "SELECT a: INTEGER FROM t",
+    ] {
+        assert!(parse_sql_v0(sql).is_err(), "accepted {sql}");
+    }
+}
+
+#[test]
+fn concat_binds_looser_than_arithmetic() {
+    let q = parse_sql_v0("SELECT 'a' || b + 1 || -c FROM t").unwrap();
+    let binary = |op, left, right| Expr::Binary {
+        op,
+        left: Box::new(left),
+        right: Box::new(right),
+    };
+    let (b, c) = (Expr::Ident(Ident("b")), Expr::Ident(Ident("c")));
+    let joined = binary(
+        BinOp::Concat,
+        Expr::Str("a".into()),
+        binary(BinOp::Add, b, Expr::Int(1)),
+    );
+    let negated = binary(BinOp::Sub, Expr::Int(0), c);
+    assert_eq!(q.select[0].expr, binary(BinOp::Concat, joined, negated));
+    assert!(parse_sql_v0("SELECT a | b FROM t").is_err());
+}
+
+#[test]
 fn date_literal_is_its_string() {
     let q = parse_sql_v0("SELECT COUNT(*) FROM t WHERE EventDate >= DATE '2013-07-01'").unwrap();
     let Some(Expr::Compare { right, .. }) = &q.where_ else {

@@ -1,0 +1,137 @@
+//! Text joined from parts, DuckDB's `||`: each part a text column, or an integer one, which
+//! writes its decimal digits as DuckDB casts it to VARCHAR. Rows are written plain in two
+//! passes, each row's length and then its bytes, into a buffer grown at most once a batch.
+
+use wcol_data::mask::{for_each_set, words_for};
+use wcol_data::{EntryKind, WcolBatch, WcolColumn};
+
+use super::case::{each_int, each_text, kept_rows, summed};
+use super::read_column;
+
+/// The most bytes an integer's digits take: `-9223372036854775808`.
+pub const DIGITS: usize = 20;
+
+pub struct Concat {
+    parts: Vec<u32>,
+    /// The rows the filter keeps, which alone are written.
+    kept: Vec<u32>,
+    /// A leading 0, then each row's end in `bytes`.
+    offsets: Vec<u32>,
+    bytes: Vec<u8>,
+    /// The most bytes a batch writes: its parts' bounds.
+    most: usize,
+}
+
+impl Concat {
+    pub fn new(parts: &[u32], batch_rows: usize, most: usize) -> Self {
+        Self {
+            parts: parts.to_vec(),
+            kept: Vec::with_capacity(words_for(batch_rows)),
+            offsets: vec![0; batch_rows + 1],
+            bytes: Vec::new(),
+            most,
+        }
+    }
+
+    /// Compute column `id` for `batch`'s rows that `selected` keeps (all without), and their
+    /// presence into `nulls`: NULL where a part is, or the row is not selected. `batch` lends
+    /// the columns before it.
+    pub fn compute(
+        &mut self,
+        id: u32,
+        batch: &WcolBatch<'_>,
+        selected: Option<&[u32]>,
+        nulls: &mut [u8],
+    ) -> Result<(), String> {
+        let rows = batch.row_count;
+        let Self {
+            parts,
+            kept,
+            offsets,
+            bytes,
+            most,
+        } = self;
+        kept_rows(kept, selected, rows);
+        let (offsets, nulls) = (&mut offsets[..rows + 1], &mut nulls[..rows]);
+        offsets.fill(0);
+        nulls.fill(0);
+        for_each_set(kept, |row| nulls[row] = 1);
+        let part = |at: usize| read_column(batch, parts[at]);
+        let needs = |what: &str| format!("|| column {id} needs {what}");
+        for at in 0..parts.len() {
+            each_part(part(at)?, kept, |row, text, present| {
+                offsets[row + 1] = offsets[row + 1].saturating_add(text.len() as u32);
+                nulls[row] &= present;
+            })
+            .map_err(needs)?;
+        }
+        summed(offsets, bytes, *most)
+            .map_err(|end| format!("|| column {id}'s {end} bytes are past its {most}"))?;
+        // Each row's start moves past each part it writes, to its end: then the starts move
+        // up a row to be ends.
+        for at in 0..parts.len() {
+            each_part(part(at)?, kept, |row, text, _| {
+                let start = offsets[row] as usize;
+                bytes[start..start + text.len()].copy_from_slice(text);
+                offsets[row] += text.len() as u32;
+            })
+            .map_err(needs)?;
+        }
+        offsets.copy_within(..rows, 1);
+        offsets[0] = 0;
+        Ok(())
+    }
+
+    /// Column `id`'s last batch of `rows` rows, whose presence is `nulls`.
+    pub fn view<'a>(&'a self, id: u32, rows: usize, nulls: &'a [u8]) -> WcolColumn<'a> {
+        WcolColumn::Utf8 {
+            column: id,
+            offsets: &self.offsets[..rows + 1],
+            lengths: None,
+            bytes: &self.bytes,
+            nulls,
+        }
+    }
+}
+
+/// Each row of text or integer `column` that `mask` marks, as `put` takes it: its row, its
+/// text or an integer's digits, and its presence. A NULL row's text is any.
+fn each_part(
+    column: WcolColumn<'_>,
+    mask: &[u32],
+    mut put: impl FnMut(usize, &[u8], u8),
+) -> Result<(), &'static str> {
+    let text = match column {
+        WcolColumn::Utf8 { .. } => true,
+        WcolColumn::DictId { dictionary, .. } => dictionary.as_entries().kind() == EntryKind::Bytes,
+        WcolColumn::I64 { .. } | WcolColumn::F64 { .. } => false,
+    };
+    if text {
+        return each_text(column, mask, put);
+    }
+    let mut digits = [0; DIGITS];
+    each_int(column, mask, |row, int, present| {
+        put(row, decimal(int, &mut digits), present)
+    })
+}
+
+/// `value`'s decimal digits, as DuckDB writes an integer, at the end of `buffer`.
+fn decimal(value: i64, buffer: &mut [u8; DIGITS]) -> &[u8] {
+    let (mut at, mut rest) = (DIGITS, value.unsigned_abs());
+    loop {
+        at -= 1;
+        buffer[at] = b'0' + (rest % 10) as u8;
+        rest /= 10;
+        if rest == 0 {
+            break;
+        }
+    }
+    if value < 0 {
+        at -= 1;
+        buffer[at] = b'-';
+    }
+    &buffer[at..]
+}
+
+#[cfg(test)]
+mod tests;

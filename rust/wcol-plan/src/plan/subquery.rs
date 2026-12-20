@@ -230,13 +230,18 @@ fn plan_nested(
     Ok((exec, plan, columns))
 }
 
-/// The values of `column` in row frames `rows`, as literals, at most [`MAX_VALUES`] of them.
+/// The values of `column` in row frames `rows`, as literals, at most [`MAX_VALUES`] of them: a
+/// DATE's as the text of a DATE literal.
 fn values(rows: &[u8], column: &ResultColumn) -> WcolResult<Vec<Value>> {
-    if column.print != Print::Plain {
-        return Err(refused(
-            "a subquery of a DATE, TIME, TIMESTAMP, DECIMAL or UUID column",
-        ));
-    }
+    let date = match column.print {
+        Print::Plain => false,
+        Print::Date => true,
+        _ => {
+            return Err(refused(
+                "a subquery of a TIME, TIMESTAMP, DECIMAL or UUID column",
+            ))
+        }
+    };
     let mut ingress = RowBatchWcsIngress::new();
     ingress.feed(rows)?;
     ingress.finish_feed()?;
@@ -251,6 +256,13 @@ fn values(rows: &[u8], column: &ResultColumn) -> WcolResult<Vec<Value>> {
         for row in (0..view.row_count).filter(|&row| mask.is_selected(row)) {
             values.push(match cell(found, row)? {
                 None => Value::Null,
+                Some(Entry::Int(days)) if date => {
+                    let (year, month, day) = wcol_data::date::civil_from_days(days);
+                    if !(1..=9999).contains(&year) {
+                        return Err(refused("a subquery's DATE outside years 1 to 9999"));
+                    }
+                    Value::Text(format!("{year:04}-{month:02}-{day:02}"))
+                }
                 Some(Entry::Int(value)) => Value::Int(value),
                 Some(Entry::Float(value)) => {
                     Value::float(value).ok_or_else(|| refused("a subquery's NaN or infinity"))?

@@ -6,14 +6,14 @@ use crate::plan::logical::{Aggregate, Body, Limit, WcolLogicalPlan};
 use wcol_aggregate::CountBound;
 use wcol_exec::kernels::compute::{parses, Regex, Replace};
 use wcol_exec::program::compute::{
-    ArithOp, Branch, CastTo, ColumnExpr, Computed, TextMap, Type, Value,
+    ArithOp, Branch, CastTo, ColumnExpr, Computed, DateField, TextMap, Ticks, Type, Value,
 };
 use wcol_exec::program::types::{self, AggExpr, AggKind, SortKey, SortTarget};
 use wcol_exec::tasks::finalise::json::Print;
 use wcol_predicate::float_key::float_text_literal;
 use wcol_predicate::{CmpOp, Literal, Predicate};
 
-use wcol_data::catalog::ColumnKind;
+use wcol_data::catalog::{ColumnKind, TimeUnit};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Column<'a> {
@@ -273,12 +273,12 @@ pub fn plan_lowered<'a>(
                 .into_iter()
                 .map(|operand| {
                     let source = source(operand).ok_or(not_grouped)?;
-                    Ok((source, source_print(source, columns, &agg)))
+                    Ok((source, source_print(source, &cols, &agg)))
                 })
                 .collect()
         })
         .transpose()?;
-    let output = output_items(&query.select, written, columns, selected, &picked)?;
+    let output = output_items(&query.select, written, &cols, selected, &picked)?;
     let mut scanned: Vec<u32> = filter.iter().flat_map(Predicate::columns).collect();
     scanned.extend(&agg.group_by);
     scanned.extend(agg.aggregates.iter().filter_map(|agg| agg.column));
@@ -379,13 +379,14 @@ fn order_by_target<'q, 'a>(
 /// Result columns for the `SELECT` list, named as `written` names them: an aggregate query's
 /// from `grouped`, each item's key or value and how it prints; a row query's, the column
 /// `picked` gives each item (`*`, none, expands to all of the table's).
-fn output_items<'a>(
-    select: &[super::SelectItem<'a>],
+fn output_items(
+    select: &[super::SelectItem<'_>],
     written: &[super::SelectItem<'_>],
-    columns: &[Column<'a>],
+    cols: &Columns<'_, '_>,
     grouped: Option<Vec<(OutputSource, Print)>>,
     picked: &[Option<u32>],
 ) -> Result<Vec<OutputItem>, PlanError> {
+    let columns = cols.table;
     let mut grouped = grouped.map(Vec::into_iter);
     let mut out = Vec::with_capacity(select.len());
     for (at, (_, written)) in select.iter().zip(written).enumerate() {
@@ -394,7 +395,7 @@ fn output_items<'a>(
                 .next()
                 .ok_or(PlanError::Unsupported("a SELECT item has no value"))?
         } else if let Some(Some(id)) = picked.get(at) {
-            (OutputSource::Column(*id), print_of(*id, columns))
+            (OutputSource::Column(*id), cols.print(*id))
         } else {
             for (id, column) in columns.iter().enumerate() {
                 out.push(OutputItem {
@@ -431,7 +432,7 @@ fn output_items<'a>(
 
 /// How result column `source` prints: as the column it is, or the column a SUM, AVG, MIN or
 /// MAX aggregates; anything else, a count or a value computed from them, plain.
-fn source_print(source: OutputSource, columns: &[Column<'_>], agg: &Aggregate) -> Print {
+fn source_print(source: OutputSource, cols: &Columns<'_, '_>, agg: &Aggregate) -> Print {
     let column = match source {
         OutputSource::Column(id) => Some(id),
         OutputSource::Key(key) => agg.group_by.get(key as usize).copied(),
@@ -446,7 +447,7 @@ fn source_print(source: OutputSource, columns: &[Column<'_>], agg: &Aggregate) -
             })
             .and_then(|agg| agg.column),
     };
-    column.map_or(Print::Plain, |id| print_of(id, columns))
+    column.map_or(Print::Plain, |id| cols.print(id))
 }
 
 /// DuckDB's column name for an unaliased expression: `count_star()`, `sum(a)`,
@@ -630,18 +631,8 @@ impl<'q, 'a> Columns<'q, 'a> {
             Expr::Call { name, args } => match (name.0.to_ascii_lowercase().as_str(), &args[..]) {
                 // Integer seconds since the epoch, UTC, as the table stores them.
                 ("todatetime", [seconds]) => return self.resolve_kind(seconds, ColumnKind::Number),
-                ("date_trunc", [Expr::Str(unit), seconds])
-                    if unit.eq_ignore_ascii_case("minute") =>
-                {
-                    ColumnExpr::TruncMinute {
-                        seconds: self.resolve_kind(seconds, ColumnKind::Number)?,
-                    }
-                }
-                ("extract", [Expr::Str(unit), seconds]) if unit.eq_ignore_ascii_case("minute") => {
-                    ColumnExpr::MinuteOfHour {
-                        seconds: self.resolve_kind(seconds, ColumnKind::Number)?,
-                    }
-                }
+                ("extract", [Expr::Str(field), value]) => self.date(field, value, false)?,
+                ("date_trunc", [Expr::Str(field), value]) => self.date(field, value, true)?,
                 // DuckDB's `length` counts characters; its `strlen`, bytes.
                 ("length" | "char_length" | "character_length", [text]) => ColumnExpr::CharLength {
                     text: self.resolve_kind(text, ColumnKind::Text)?,
@@ -670,6 +661,13 @@ impl<'q, 'a> Columns<'q, 'a> {
                 }
                 ("nullif", [value, other]) => return self.resolve(&null_if(value, other)),
                 ("coalesce", [values @ .., last]) => return self.resolve(&coalesce(values, last)),
+                ("mod", [left, right]) => {
+                    return self.resolve(&Expr::Binary {
+                        op: BinOp::Rem,
+                        left: Box::new(left.clone()),
+                        right: Box::new(right.clone()),
+                    })
+                }
                 ("regexp_replace", [text, Expr::Str(pattern), Expr::Str(replacement)]) => {
                     Replace::new(pattern, replacement).map_err(|_| {
                         PlanError::Unsupported(
@@ -835,11 +833,59 @@ impl<'q, 'a> Columns<'q, 'a> {
         let id = self.resolve(expr)?;
         if self.kind(id) != Some(kind) {
             Err(PlanError::Unsupported("an argument of the wrong type"))
-        } else if print_of(id, self.table) != Print::Plain {
+        } else if self.print(id) != Print::Plain {
             Err(PlanError::Unsupported(TYPED))
         } else {
             Ok(id)
         }
+    }
+
+    /// DuckDB's `EXTRACT(field FROM value)`, or its `DATE_TRUNC('field', value)` (`trunc`), of
+    /// a DATE or TIMESTAMP; or the minute of an integer of seconds since the epoch, UTC, as
+    /// ClickBench's `toDateTime` reads one.
+    fn date(
+        &mut self,
+        field: &str,
+        value: &Expr<'_>,
+        trunc: bool,
+    ) -> Result<ColumnExpr, PlanError> {
+        let field = match field.to_ascii_lowercase().as_str() {
+            "year" => DateField::Year,
+            "month" => DateField::Month,
+            "day" => DateField::Day,
+            "hour" => DateField::Hour,
+            "minute" => DateField::Minute,
+            "second" => DateField::Second,
+            _ => return Err(PlanError::Unsupported("a date field but year to second")),
+        };
+        let column = self.resolve(value)?;
+        let ticks = match self.print(column) {
+            Print::Date => Ticks::Days,
+            Print::Timestamp { unit, .. } => Ticks::Of(unit),
+            Print::Plain if field == DateField::Minute && self.ty(column) == Some(Type::Int) => {
+                return Ok(match trunc {
+                    true => ColumnExpr::TruncMinute { seconds: column },
+                    false => ColumnExpr::MinuteOfHour { seconds: column },
+                });
+            }
+            _ => {
+                return Err(PlanError::Unsupported(
+                    "a date field of other than a date or time",
+                ))
+            }
+        };
+        Ok(match trunc {
+            true => ColumnExpr::DateTrunc {
+                column,
+                field,
+                ticks,
+            },
+            false => ColumnExpr::DatePart {
+                column,
+                field,
+                ticks,
+            },
+        })
     }
 
     /// [`Self::resolve`] of a number arithmetic reads: an integer or a float, not a truth.
@@ -862,14 +908,36 @@ impl<'q, 'a> Columns<'q, 'a> {
     /// The type of column `id`'s values, a table's or a computed one; none for a table column
     /// that prints its own way, or of truths.
     fn ty(&self, id: u32) -> Option<Type> {
+        if self.print(id) != Print::Plain {
+            return None;
+        }
         match self.table.get(id as usize) {
-            Some(column) if column.print != Print::Plain => None,
             Some(column) if column.kind == ColumnKind::Text => Some(Type::Text),
             Some(column) if column.float => Some(Type::Float),
             Some(column) => column.integer.then_some(Type::Int),
             None => (self.computed.iter())
                 .find(|column| column.id == id)
                 .map(|column| column.expr.ty()),
+        }
+    }
+
+    /// How column `id` prints: a table's as its type does; the start of a date or time as
+    /// the TIMESTAMP DuckDB's `DATE_TRUNC` gives, in its input's unit or a DATE's seconds;
+    /// any other computed column plain.
+    fn print(&self, id: u32) -> Print {
+        if let Some(column) = self.table.get(id as usize) {
+            return column.print;
+        }
+        let expr = self.computed.iter().find(|column| column.id == id);
+        match expr.map(|column| &column.expr) {
+            Some(&ColumnExpr::DateTrunc { column, .. }) => match self.print(column) {
+                Print::Date => Print::Timestamp {
+                    unit: TimeUnit::Seconds,
+                    utc: false,
+                },
+                print => print,
+            },
+            _ => Print::Plain,
         }
     }
 
@@ -912,12 +980,6 @@ fn column_kind(id: u32, columns: &[Column<'_>]) -> Option<ColumnKind> {
 }
 
 /// How column `id` prints: a computed column, plainly.
-fn print_of(id: u32, columns: &[Column<'_>]) -> Print {
-    columns
-        .get(id as usize)
-        .map_or(Print::Plain, |column| column.print)
-}
-
 /// The table column `name` names, as DuckDB names columns: in its own spelling or with any of
 /// its ASCII letters in the other case. A name more than one column answers to is the request's
 /// mistake, though one of them is spelt so: DuckDB renames the later one as it reads the file.
@@ -1002,7 +1064,7 @@ fn aggregate_of(
         agg_kind(func)
     };
     // A constant added to a typed value, or a sum of dates, means nothing its integer does.
-    match (print_of(column, cols.table), kind) {
+    match (cols.print(column), kind) {
         (Print::Plain, _) => {}
         _ if offset != 0 => return Err(PlanError::Unsupported(TYPED)),
         (Print::Decimal { .. }, _) | (_, AggKind::Min | AggKind::Max) => {}
@@ -1312,7 +1374,7 @@ fn apply(
             Operand::Aggregate(at) => OutputSource::Aggregate(at),
             Operand::Computed(_) | Operand::Int(_) | Operand::Float(_) => return false,
         };
-        source_print(source, cols.table, agg) != Print::Plain
+        source_print(source, cols, agg) != Print::Plain
     };
     if typed(left) || typed(right) {
         return Err(PlanError::Unsupported(TYPED));
@@ -1475,7 +1537,7 @@ fn no_row(column: u32) -> [Predicate; 2] {
 /// are not the text it prints.
 fn text_column(expr: &Expr<'_>, cols: &mut Columns<'_, '_>) -> Result<u32, PlanError> {
     let column = cols.resolve(expr)?;
-    if print_of(column, cols.table) != Print::Plain {
+    if cols.print(column) != Print::Plain {
         return Err(PlanError::Unsupported(TYPED));
     }
     match cols.kind(column) {
@@ -1717,7 +1779,7 @@ fn column_literal(
         let exact = exact.ok_or(PlanError::LiteralType(expected))?;
         Ok(ColumnLiteral::Scaled(exact.at(digits)))
     };
-    match print_of(column, cols.table) {
+    match cols.print(column) {
         Print::Plain => {
             let literal = expr_to_literal(value).ok_or(PlanError::Unsupported(
                 "a value compared with a column is not a literal",
@@ -1958,7 +2020,7 @@ fn timestamp(text: &str, utc: bool) -> Option<Exact> {
     })
 }
 
-/// Days since 1970-01-01 for an ISO `YYYY-MM-DD` date (Howard Hinnant's civil-date algorithm).
+/// Days since 1970-01-01 for an ISO `YYYY-MM-DD` date.
 fn date_days(text: &str) -> Option<i64> {
     let bytes = text.as_bytes();
     if bytes.len() != 10 || bytes[4] != b'-' || bytes[7] != b'-' {
@@ -1982,13 +2044,7 @@ fn date_days(text: &str) -> Option<i64> {
     if !(1..=month_days).contains(&day) {
         return None;
     }
-    let y = if month <= 2 { year - 1 } else { year };
-    let era = y.div_euclid(400);
-    let yoe = y - era * 400;
-    let mp = (month + 9) % 12;
-    let doy = (153 * mp + 2) / 5 + day - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    Some(era * 146_097 + doe - 719_468)
+    Some(wcol_data::date::days_from_civil(year, month, day))
 }
 
 #[cfg(test)]
@@ -2508,7 +2564,7 @@ mod tests {
         let planned = plan(
             "SELECT CASE WHEN URL = '' THEN -1 \
              ELSE CAST(FLOOR(CAST(length(URL) AS DOUBLE PRECISION) / 50) AS INTEGER) * 50 END \
-             AS k, Income % 10 AS r, COUNT(*) FROM hits GROUP BY k, r",
+             AS k, MOD(Income, 10) AS r, COUNT(*) FROM hits GROUP BY k, r",
         )
         .unwrap();
         let arith = |op, left, right, of| ColumnExpr::Arith {

@@ -82,10 +82,6 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
     ("DISTINCT ON", &["G26"]),
     ("NULLS FIRST and NULLS LAST", &["O11", "O12"]),
     (
-        "a subquery of a DATE, TIME, TIMESTAMP, DECIMAL or UUID column",
-        &["S60"],
-    ),
-    (
         "a CTE or derived table the footer answers, which writes no table to read, or of no \
          rows, which has no row group to scan",
         &["S65", "S70"],
@@ -124,25 +120,23 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
         &["Rb074", "Rb100"],
     ),
     (
-        "a randomized ClickBench query of EXTRACT over a step table's dates",
-        &["Ra043"],
+        "randomized ClickBench queries whose CTE or derived table holds a TIMESTAMP, which WCOL \
+         does not write to Parquet",
+        &["Ra051", "Ra097", "Rb052"],
     ),
     (
         "randomized ClickBench queries that read a CTE or derived table that groups or limits its \
          rows (multi-stage aggregation), besides scalar expressions",
         &[
-            "Ra016", "Ra019", "Ra032", "Ra057", "Ra073", "Ra090", "Rb016", "Rb042", "Rb082",
-            "Rb085", "Rb099",
+            "Ra032", "Ra057", "Ra073", "Rb042", "Rb082", "Rb099",
         ],
     ),
     (
         "randomized ClickBench queries with window functions WCOL does not compute (in a grouped \
-         query, of an expression), or beside another gap (dates, a step of no rows), besides \
-         the above",
+         query, of an expression, LAG and LEAD), or beside a step of no rows, besides the above",
         &[
-            "Ra008", "Ra014", "Ra026", "Ra033", "Ra040", "Ra045", "Ra051", "Ra060", "Ra064",
-            "Ra081", "Ra092", "Ra096", "Ra100", "Rb010", "Rb031", "Rb037", "Rb041", "Rb044",
-            "Rb046", "Rb052", "Rb062", "Rb065", "Rb072", "Rb078", "Rb079",
+            "Ra014", "Ra026", "Ra033", "Ra060", "Ra064", "Ra081", "Ra092", "Ra100", "Rb010",
+            "Rb031", "Rb037", "Rb041", "Rb044", "Rb062", "Rb065", "Rb072", "Rb078", "Rb079",
         ],
     ),
     (
@@ -150,13 +144,12 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
          above",
         &[
             "Ra001", "Ra003", "Ra004", "Ra007", "Ra009", "Ra011", "Ra013", "Ra015", "Ra018",
-            "Ra021", "Ra022", "Ra023", "Ra027", "Ra029", "Ra034", "Ra036",
-            "Ra041", "Ra046", "Ra047", "Ra053", "Ra056", "Ra058", "Ra062", "Ra067", "Ra068",
-            "Ra071", "Ra074", "Ra076", "Ra077", "Ra079", "Ra080", "Ra085", "Ra087", "Ra091",
-            "Rb001", "Rb002", "Rb004", "Rb005", "Rb008", "Rb009", "Rb013", "Rb017", "Rb018",
-            "Rb019", "Rb022", "Rb023", "Rb027", "Rb028", "Rb030", "Rb033", "Rb034", "Rb039",
-            "Rb048", "Rb049", "Rb053", "Rb054", "Rb058", "Rb059", "Rb061", "Rb068", "Rb069",
-            "Rb075", "Rb076", "Rb080", "Rb086", "Rb095",
+            "Ra021", "Ra022", "Ra023", "Ra027", "Ra029", "Ra034", "Ra036", "Ra041", "Ra046",
+            "Ra047", "Ra053", "Ra056", "Ra058", "Ra062", "Ra067", "Ra071", "Ra074", "Ra076",
+            "Ra079", "Ra080", "Ra087", "Ra091", "Rb001", "Rb004", "Rb005", "Rb008", "Rb009",
+            "Rb013", "Rb017", "Rb018", "Rb019", "Rb022", "Rb023", "Rb027", "Rb028", "Rb030",
+            "Rb033", "Rb034", "Rb039", "Rb048", "Rb049", "Rb053", "Rb054", "Rb058", "Rb059",
+            "Rb069", "Rb075", "Rb076", "Rb080", "Rb086", "Rb095",
         ],
     ),
     (
@@ -188,17 +181,10 @@ const REFUSED: &[(&str, &[&str])] = &[
 ];
 
 /// Cases WCOL answers other than DuckDB today, and why.
-const KNOWN_WRONG: &[(&str, &[&str])] = &[
-    (
-        "DuckDB cannot read Hadoop's LZ4 framing; WCOL answers from the footer alone",
-        &["P07"],
-    ),
-    (
-        "the sample stores EventDate as a day number, which WCOL prints; ClickBench's DuckDB \
-         reads it as a DATE",
-        &["Ra049", "Rb063", "Rb066"],
-    ),
-];
+const KNOWN_WRONG: &[(&str, &[&str])] = &[(
+    "DuckDB cannot read Hadoop's LZ4 framing; WCOL answers from the footer alone",
+    &["P07"],
+)];
 
 /// Cases the test does not run, each failing with an error that is not a refusal.
 const NOT_RUN: &[(&str, &[&str])] = &[];
@@ -216,7 +202,19 @@ struct Case {
     feature: String,
     file: String,
     sql: String,
+    /// A randomized ClickBench query, which reads `hits` with [`CLICKBENCH_TYPES`].
+    #[serde(skip)]
+    clickbench: bool,
 }
+
+/// The types ClickBench's DuckDB table gives the integers the sample stores, as the oracle's
+/// view reads them (`scripts/feature-matrix-answers.ts`).
+const CLICKBENCH_TYPES: &[(&str, &str)] = &[
+    ("EventTime", "TIMESTAMP_S"),
+    ("ClientEventTime", "TIMESTAMP_S"),
+    ("LocalEventTime", "TIMESTAMP_S"),
+    ("EventDate", "DATE"),
+];
 
 /// DuckDB's answer to a case, or its error: a line of `answers.jsonl`.
 #[derive(Deserialize)]
@@ -337,6 +335,11 @@ fn executors() -> [(&'static str, u32, Executor); 2] {
 fn run(case: &Case, answer: &Answer, nodes: u32, executor: Executor) -> (Stage, Ended) {
     let run = FileRun {
         table: "hits",
+        types: if case.clickbench {
+            CLICKBENCH_TYPES
+        } else {
+            &[]
+        },
         batch_rows: 32_768,
         nodes,
         executor,
@@ -454,7 +457,11 @@ fn cases() -> (Vec<Case>, usize) {
     let read = |file: &str| std::fs::read_to_string(root().join(file)).unwrap();
     let mut cases: Vec<Case> = lines(&read("tests/fixtures/features/cases.jsonl"));
     let own = cases.len();
-    cases.extend(lines::<Case>(&read(RANDOMIZED)));
+    let randomized = lines::<Case>(&read(RANDOMIZED));
+    cases.extend(randomized.into_iter().map(|case| Case {
+        clickbench: true,
+        ..case
+    }));
     (cases, own)
 }
 

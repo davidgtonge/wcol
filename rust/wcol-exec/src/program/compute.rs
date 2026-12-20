@@ -2,7 +2,7 @@
 //! id of its own, after the table's columns, and once computed is an ordinary column of the
 //! batch its outputs see.
 
-use wcol_data::catalog::ColumnKind;
+use wcol_data::catalog::{ColumnKind, TimeUnit};
 use wcol_predicate::{CmpOp, Predicate};
 
 use crate::program::codec::LogicalWireError;
@@ -27,6 +27,34 @@ pub enum ArithOp {
     Mul,
     Div,
     Rem,
+}
+
+/// A field of a date or time, as DuckDB's `EXTRACT` and `DATE_TRUNC` name it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DateField {
+    Year,
+    Month,
+    Day,
+    Hour,
+    Minute,
+    Second,
+}
+
+/// What a date or time column counts since 1970-01-01: a DATE's days, or a TIMESTAMP's unit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ticks {
+    Days,
+    Of(TimeUnit),
+}
+
+impl Ticks {
+    /// How many make a day.
+    pub fn per_day(self) -> i64 {
+        match self {
+            Self::Days => 1,
+            Self::Of(unit) => 86_400 * 10i64.pow(u32::from(unit.digits())),
+        }
+    }
 }
 
 /// The type a [`ColumnExpr::Cast`] makes: DuckDB's INTEGER, BIGINT or DOUBLE.
@@ -118,6 +146,19 @@ pub enum ColumnExpr {
     TruncMinute { seconds: u32 },
     /// The minute of the hour, 0 to 59, of seconds since the epoch, UTC.
     MinuteOfHour { seconds: u32 },
+    /// A field of a date or time: DuckDB's `EXTRACT`, an integer.
+    DatePart {
+        column: u32,
+        field: DateField,
+        ticks: Ticks,
+    },
+    /// A date or time down to the start of its `field`: DuckDB's `DATE_TRUNC`, a TIMESTAMP
+    /// of a TIMESTAMP's unit, or of seconds of a DATE.
+    DateTrunc {
+        column: u32,
+        field: DateField,
+        ticks: Ticks,
+    },
     /// The bytes of a text column: DuckDB's `strlen`.
     ByteLength { text: u32 },
     /// The characters (Unicode code points) of a text column: DuckDB's `length`.
@@ -159,6 +200,7 @@ impl ColumnExpr {
                 Some(column)
             }
             Self::TruncMinute { seconds } | Self::MinuteOfHour { seconds } => Some(seconds),
+            Self::DatePart { column, .. } | Self::DateTrunc { column, .. } => Some(column),
             Self::ByteLength { text } | Self::CharLength { text } | Self::MapText { text, .. } => {
                 Some(text)
             }
@@ -214,6 +256,8 @@ impl ColumnExpr {
             | Self::Compare { .. }
             | Self::TruncMinute { .. }
             | Self::MinuteOfHour { .. }
+            | Self::DatePart { .. }
+            | Self::DateTrunc { .. }
             | Self::ByteLength { .. }
             | Self::CharLength { .. } => Type::Int,
         }
@@ -241,6 +285,8 @@ const FLOOR: u8 = 10;
 const COMPARE: u8 = 11;
 const CONCAT: u8 = 12;
 const ROUND: u8 = 13;
+const DATE_PART: u8 = 14;
+const DATE_TRUNC: u8 = 15;
 
 const INT: u8 = 0;
 const TEXT: u8 = 1;
@@ -254,6 +300,22 @@ const ARITH_OPS: [ArithOp; 5] = [
     ArithOp::Rem,
 ];
 const CASTS: [CastTo; 3] = [CastTo::Int32, CastTo::Int64, CastTo::Float];
+const FIELDS: [DateField; 6] = [
+    DateField::Year,
+    DateField::Month,
+    DateField::Day,
+    DateField::Hour,
+    DateField::Minute,
+    DateField::Second,
+];
+/// A [`Ticks`] by its place: days, then each [`TimeUnit`].
+const TICKS: [Ticks; 5] = [
+    Ticks::Days,
+    Ticks::Of(TimeUnit::Seconds),
+    Ticks::Of(TimeUnit::Millis),
+    Ticks::Of(TimeUnit::Micros),
+    Ticks::Of(TimeUnit::Nanos),
+];
 
 const REGEXP_REPLACE: u8 = 0;
 const LOWER: u8 = 1;
@@ -357,6 +419,23 @@ pub fn encode_computed(computed: &Computed, out: &mut Vec<u8>) {
         &ColumnExpr::MinuteOfHour { seconds } => {
             out.push(MINUTE_OF_HOUR);
             push_var(out, u64::from(seconds));
+        }
+        &(ColumnExpr::DatePart {
+            column,
+            field,
+            ticks,
+        }
+        | ColumnExpr::DateTrunc {
+            column,
+            field,
+            ticks,
+        }) => {
+            let trunc = matches!(computed.expr, ColumnExpr::DateTrunc { .. });
+            out.push(if trunc { DATE_TRUNC } else { DATE_PART });
+            push_var(out, u64::from(column));
+            out.push(field as u8);
+            // Every `Ticks` has its place in `TICKS`.
+            out.push(TICKS.iter().position(|&at| at == ticks).unwrap_or(0) as u8);
         }
         &ColumnExpr::ByteLength { text } => {
             out.push(BYTE_LENGTH);
@@ -462,6 +541,25 @@ pub fn decode_computed(cur: &mut &[u8]) -> Result<Computed, LogicalWireError> {
         MINUTE_OF_HOUR => ColumnExpr::MinuteOfHour {
             seconds: read_var_u32(cur)?,
         },
+        tag @ (DATE_PART | DATE_TRUNC) => {
+            let (column, field, ticks) = (
+                read_var_u32(cur)?,
+                read_tag(cur, &FIELDS)?,
+                read_tag(cur, &TICKS)?,
+            );
+            match tag {
+                DATE_PART => ColumnExpr::DatePart {
+                    column,
+                    field,
+                    ticks,
+                },
+                _ => ColumnExpr::DateTrunc {
+                    column,
+                    field,
+                    ticks,
+                },
+            }
+        }
         BYTE_LENGTH => ColumnExpr::ByteLength {
             text: read_var_u32(cur)?,
         },
@@ -528,6 +626,16 @@ mod tests {
             ColumnExpr::Constant(Value::Int(-3)),
             ColumnExpr::Constant(Value::Text("a'b".into())),
             ColumnExpr::CharLength { text: 3 },
+            ColumnExpr::DatePart {
+                column: 3,
+                field: DateField::Second,
+                ticks: Ticks::Of(TimeUnit::Nanos),
+            },
+            ColumnExpr::DateTrunc {
+                column: 3,
+                field: DateField::Month,
+                ticks: Ticks::Days,
+            },
             ColumnExpr::Round {
                 column: 3,
                 places: 2,

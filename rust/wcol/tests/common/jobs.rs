@@ -130,6 +130,8 @@ pub const FILE_BUDGET: u64 = 256 << 20;
 /// rows, its scans, the executor and the budget each graph runs within (none: no limit).
 pub struct FileRun<'a> {
     pub table: &'a str,
+    /// The table's integer columns the job reads as other types, and those types' names.
+    pub types: &'a [(&'a str, &'a str)],
     pub batch_rows: u32,
     pub nodes: u32,
     pub executor: Executor,
@@ -142,6 +144,7 @@ pub struct FileRun<'a> {
 pub fn file_answer(path: &Path, sql: &str, batch_rows: u32) -> Result<String, String> {
     let run = FileRun {
         table: "t",
+        types: &[],
         batch_rows,
         nodes: 1,
         executor: Executor::Single(Order::Tiers),
@@ -172,6 +175,13 @@ pub fn staged_answer(
     let planning = |err: WcolError| (Failed::Planning, err);
     let file = File::open(path).map_err(|err| planning(err.to_string().into()))?;
     let body = native_job::json_body(run.table, sql, 100_000, run.budget, &serde_json::Map::new());
+    let mut body: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let types = run
+        .types
+        .iter()
+        .map(|&(column, ty)| (column.into(), ty.into()));
+    body["sources"][run.table]["types"] = serde_json::Value::Object(types.collect());
+    let body = body.to_string();
     let request = PlanRequest {
         max_nodes: run.nodes,
         batch_rows: run.batch_rows,

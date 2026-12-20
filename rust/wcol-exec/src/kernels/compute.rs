@@ -208,7 +208,9 @@ impl Computing {
                 | ColumnExpr::Floor { .. }
                 | ColumnExpr::Round { .. }
                 | ColumnExpr::Compare { .. }
-                | ColumnExpr::TruncMinute { .. } => {
+                | ColumnExpr::TruncMinute { .. }
+                | ColumnExpr::DatePart { .. }
+                | ColumnExpr::DateTrunc { .. } => {
                     let constant = |id: u32| match computed.iter().find(|c| c.id == id)?.expr {
                         ColumnExpr::Constant(Value::Int(value)) => Some(value),
                         _ => None,
@@ -289,7 +291,9 @@ impl Computing {
                 | ColumnExpr::Floor { .. }
                 | ColumnExpr::Round { .. }
                 | ColumnExpr::Compare { .. }
-                | ColumnExpr::TruncMinute { .. } => {
+                | ColumnExpr::TruncMinute { .. }
+                | ColumnExpr::DatePart { .. }
+                | ColumnExpr::DateTrunc { .. } => {
                     ints + column.expr.inputs().count() * batch_rows * size_of::<i64>()
                 }
                 ColumnExpr::Constant(Value::Text(_)) => ids + bound.dictionary + dictionary,
@@ -501,6 +505,8 @@ impl Ints {
                 | ColumnExpr::Round { .. }
                 | ColumnExpr::Compare { .. }
                 | ColumnExpr::TruncMinute { .. }
+                | ColumnExpr::DatePart { .. }
+                | ColumnExpr::DateTrunc { .. }
                 | ColumnExpr::Concat { .. },
                 _,
             ) => Err(format!("computed column {id} is not an integer expression")),

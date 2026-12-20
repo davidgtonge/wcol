@@ -2769,6 +2769,7 @@ fn a_grouping_step_plans_and_runs_within_a_hosts_memory() {
     let answer = |budget| {
         let run = FileRun {
             table: "t",
+            types: &[],
             batch_rows: LATE_BATCH_ROWS,
             nodes: 4,
             executor: Threads::new(4).into(),

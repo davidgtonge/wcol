@@ -6,6 +6,7 @@
 use std::collections::BTreeMap;
 
 use serde_json::Value;
+use wcol_data::catalog::{Logical, TimeUnit};
 
 use crate::plan::distributed::ParquetOutputPolicy;
 use crate::plan::sql_parser::{inline, parse_statement, KMeansOptions, Statement};
@@ -23,6 +24,8 @@ pub enum ObjectLocation {
 pub struct NamedObject {
     pub table: String,
     pub locations: Vec<ObjectLocation>,
+    /// Its integer columns read as another type ([`parse_types`]).
+    pub types: Vec<(String, Logical)>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -179,7 +182,7 @@ pub fn bind_partition_columns(
 fn parse_json(
     idempotency_key: Option<String>,
     sql: Option<String>,
-    sources: BTreeMap<String, Vec<ObjectLocation>>,
+    sources: BTreeMap<String, NamedObject>,
     output: &Value,
 ) -> Result<JobRequest, String> {
     if output.get("partitionBy").is_some() {
@@ -207,7 +210,7 @@ fn parse_json(
 fn parse_parquet(
     idempotency_key: Option<String>,
     sql: Option<String>,
-    sources: BTreeMap<String, Vec<ObjectLocation>>,
+    sources: BTreeMap<String, NamedObject>,
     output: &Value,
 ) -> Result<JobRequest, String> {
     let source = one_source(sources)?;
@@ -256,7 +259,7 @@ fn parse_parquet(
     })
 }
 
-fn parse_sources(value: Option<&Value>) -> Result<BTreeMap<String, Vec<ObjectLocation>>, String> {
+fn parse_sources(value: Option<&Value>) -> Result<BTreeMap<String, NamedObject>, String> {
     let Some(value) = value else {
         return Ok(BTreeMap::new());
     };
@@ -268,20 +271,46 @@ fn parse_sources(value: Option<&Value>) -> Result<BTreeMap<String, Vec<ObjectLoc
         if table.is_empty() {
             return Err("source table name is empty".into());
         }
-        sources.insert(
-            table.clone(),
-            parse_table_objects(location, &format!("sources.{table}"))?,
-        );
+        let what = format!("sources.{table}");
+        let source = NamedObject {
+            table: table.clone(),
+            locations: parse_table_objects(location, &what)?,
+            types: parse_types(location.get("types"), &what)?,
+        };
+        sources.insert(table.clone(), source);
     }
     Ok(sources)
 }
 
-fn one_source(sources: BTreeMap<String, Vec<ObjectLocation>>) -> Result<NamedObject, String> {
+fn one_source(sources: BTreeMap<String, NamedObject>) -> Result<NamedObject, String> {
     if sources.len() != 1 {
         return Err("day 1 runs one source table".into());
     }
-    let (table, locations) = sources.into_iter().next().unwrap();
-    Ok(NamedObject { table, locations })
+    Ok(sources.into_values().next().unwrap())
+}
+
+/// `"types": {"EventDate": "DATE", "EventTime": "TIMESTAMP_S"}`: integer columns read as days
+/// since 1970-01-01, or as seconds since 1970-01-01 00:00, as a view's casts would read them.
+/// ClickBench's tables so type the integers its Parquet file stores.
+fn parse_types(value: Option<&Value>, what: &str) -> Result<Vec<(String, Logical)>, String> {
+    let Some(value) = value else {
+        return Ok(Vec::new());
+    };
+    let types = value
+        .as_object()
+        .ok_or_else(|| format!("{what}.types must be an object of column names"))?;
+    let typed = |(column, ty): (&String, &Value)| {
+        let logical = match ty.as_str() {
+            Some("DATE") => Logical::Date,
+            Some("TIMESTAMP_S") => Logical::Timestamp {
+                unit: TimeUnit::Seconds,
+                utc: false,
+            },
+            _ => return Err(format!("{what}.types.{column} must be DATE or TIMESTAMP_S")),
+        };
+        Ok((column.clone(), logical))
+    };
+    types.iter().map(typed).collect()
 }
 
 /// `{bucket, key}`, `{key: url}`, `{bucket, keys: [...]}`, or `{keys: [url, ...]}`.
@@ -401,6 +430,31 @@ mod tests {
         assert!(parse_job_request(r#"{"sources":{"a":{"bucket":"b","key":"a"},"c":{"bucket":"b","key":"c"}},"sql":"select 1","output":{"format":"json"}}"#).is_err());
         assert!(parse_job_request(r#"{"sources":{"hits":{"bucket":"in","key":"hits/*"}},"output":{"format":"parquet","bucket":"out","prefix":"hits/"}}"#).is_err());
         assert!(parse_job_request(r#"{"output":{"format":"concat","bucket":"out","key":"merged.parquet"},"inputs":[{"bucket":"out","key":"a.parquet"}]}"#).is_err());
+    }
+
+    #[test]
+    fn a_source_types_its_integers_as_dates_and_seconds() {
+        let typed = |types: &str| {
+            let body = hits().replace(
+                r#""key": "hits.parquet""#,
+                &format!(r#""key": "hits.parquet", "types": {types}"#),
+            );
+            parse_job_request(&body).map(|job| match job {
+                JobRequest::Parquet { source, .. } => source.types,
+                _ => panic!("a parquet job"),
+            })
+        };
+        let seconds = Logical::Timestamp {
+            unit: TimeUnit::Seconds,
+            utc: false,
+        };
+        assert_eq!(
+            typed(r#"{"d": "DATE", "t": "TIMESTAMP_S"}"#).unwrap(),
+            [("d".into(), Logical::Date), ("t".into(), seconds)]
+        );
+        let err = typed(r#"{"t": "TIMESTAMP"}"#).unwrap_err();
+        assert_eq!(err, "sources.hits.types.t must be DATE or TIMESTAMP_S");
+        assert!(typed(r#"["d"]"#).is_err());
     }
 
     #[test]

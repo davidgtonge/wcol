@@ -1,5 +1,5 @@
-//! Number columns computed from number columns: arithmetic, casts, FLOOR, comparisons and
-//! seconds down to their minute.
+//! Number columns computed from number columns: arithmetic, casts, FLOOR, ROUND, comparisons,
+//! and the fields of dates and times and their starts.
 //! Each operand's rows are read as one slice of `i64` or `f64`, as the column's catalog type
 //! says: borrowed where its view holds them so, else widened into a buffer of the column's own,
 //! opened with it. Each op is then one loop over typed slices, chosen outside it. An integer
@@ -9,13 +9,14 @@
 use std::cmp::Ordering;
 
 use wcol_data::catalog::CatalogColumn;
+use wcol_data::date::{civil_from_days, days_from_civil};
 use wcol_data::mask::is_set;
 use wcol_data::{Entries, EntryKind, FloatValues, IntValues, WcolBatch, WcolColumn};
 use wcol_parquet::physical_type;
 use wcol_predicate::CmpOp;
 
 use super::read_column;
-use crate::program::compute::{ArithOp, CastTo, ColumnExpr, Type};
+use crate::program::compute::{ArithOp, CastTo, ColumnExpr, DateField, Type};
 use crate::program::types::round;
 
 /// The integers an integer column holds, at its physical width.
@@ -35,7 +36,9 @@ enum Op {
     Floor,
     Round(u32),
     Compare(CmpOp),
-    TruncMinute,
+    /// A date's or time's field, or its start, of values counting this many a day.
+    Part(DateField, i64),
+    Trunc(DateField, i64),
 }
 
 pub struct Number {
@@ -78,7 +81,19 @@ impl Number {
             ColumnExpr::Cast { column, to } => (Op::Cast(to), [Some(column), None]),
             ColumnExpr::Floor { column } => (Op::Floor, [Some(column), None]),
             ColumnExpr::Round { column, places } => (Op::Round(places), [Some(column), None]),
-            ColumnExpr::TruncMinute { seconds } => (Op::TruncMinute, [Some(seconds), None]),
+            ColumnExpr::TruncMinute { seconds } => {
+                (Op::Trunc(DateField::Minute, 86_400), [Some(seconds), None])
+            }
+            ColumnExpr::DatePart {
+                column,
+                field,
+                ticks,
+            } => (Op::Part(field, ticks.per_day()), [Some(column), None]),
+            ColumnExpr::DateTrunc {
+                column,
+                field,
+                ticks,
+            } => (Op::Trunc(field, ticks.per_day()), [Some(column), None]),
             ColumnExpr::Compare { op, left, right } => (Op::Compare(op), [Some(left), Some(right)]),
             _ => return Err("not a number expression".into()),
         };
@@ -90,7 +105,7 @@ impl Number {
             (Op::Arith(_), of) => of == Type::Float,
             (Op::Floor | Op::Round(_) | Op::Cast(CastTo::Float), _) => true,
             (Op::Cast(_) | Op::Compare(_), _) => operands.iter().flatten().any(float),
-            (Op::TruncMinute, _) => false,
+            (Op::Part(..) | Op::Trunc(..), _) => false,
         };
         let room = operands.map(|id| id.map_or(0, |_| batch_rows));
         Ok(Self {
@@ -179,10 +194,11 @@ impl Number {
                             Some(x).filter(|x| at.contains(x))
                         })
                     }
-                    (Op::TruncMinute, None) => {
-                        checked((a, present, a, present), out, nulls, kept, |x, _| {
-                            x.div_euclid(60).checked_mul(60)
-                        })
+                    (Op::Part(field, per_day), None) => {
+                        date_part((a, present, a, present), out, nulls, kept, field, per_day)
+                    }
+                    (Op::Trunc(field, per_day), None) => {
+                        date_trunc((a, present, a, present), out, nulls, kept, field, per_day)
                     }
                     _ => return Err(needs()),
                 }
@@ -312,6 +328,81 @@ fn float_rows(both: Both<'_, f64>, out: &mut [f64], nulls: &mut [u8], f: impl Fn
     for row in 0..rows {
         out[row] = f(a[row], b[row]);
         nulls[row] = a_present[row] & b_present[row];
+    }
+}
+
+/// Each row's `field` of its date or time, counting `per_day` a day, as DuckDB's `EXTRACT`
+/// gives it: of a date's time, 0. Checked as [`checked`] is, though none fails.
+fn date_part(
+    one: Both<'_, i64>,
+    out: &mut [i64],
+    nulls: &mut [u8],
+    kept: impl Fn(usize) -> bool,
+    field: DateField,
+    per_day: i64,
+) -> Option<usize> {
+    let per_second = per_day / 86_400;
+    let (unit, of) = match field {
+        DateField::Hour => (3600, 24),
+        DateField::Minute => (60, 60),
+        _ => (1, 60),
+    };
+    match field {
+        DateField::Year | DateField::Month | DateField::Day => {
+            let at = field as usize;
+            checked(one, out, nulls, kept, |x, _| {
+                let (year, month, day) = civil_from_days(x.div_euclid(per_day));
+                Some([year, month, day][at])
+            })
+        }
+        _ if per_second == 0 => checked(one, out, nulls, kept, |_, _| Some(0)),
+        _ => {
+            let unit = unit * per_second;
+            checked(one, out, nulls, kept, |x, _| {
+                Some(x.rem_euclid(per_day) / unit % of)
+            })
+        }
+    }
+}
+
+/// Each row's date or time, counting `per_day` a day, down to the start of its `field`, as
+/// DuckDB's `DATE_TRUNC` gives it: a TIMESTAMP in the same unit, or of a date in seconds.
+fn date_trunc(
+    one: Both<'_, i64>,
+    out: &mut [i64],
+    nulls: &mut [u8],
+    kept: impl Fn(usize) -> bool,
+    field: DateField,
+    per_day: i64,
+) -> Option<usize> {
+    let per_second = per_day / 86_400;
+    let step = per_second
+        * match field {
+            DateField::Hour => 3600,
+            DateField::Minute => 60,
+            _ => 1,
+        };
+    let scale = if per_day == 1 { 86_400 } else { 1 };
+    match field {
+        DateField::Year | DateField::Month => {
+            let january = field == DateField::Year;
+            checked(one, out, nulls, kept, |x, _| {
+                let (year, month, _) = civil_from_days(x.div_euclid(per_day));
+                let month = if january { 1 } else { month };
+                let day = days_from_civil(year, month, 1);
+                day.checked_mul(per_day)?.checked_mul(scale)
+            })
+        }
+        DateField::Day => checked(one, out, nulls, kept, |x, _| {
+            x.div_euclid(per_day)
+                .checked_mul(per_day)?
+                .checked_mul(scale)
+        }),
+        // A date's time fields leave the date as it is.
+        _ if per_second == 0 => checked(one, out, nulls, kept, |x, _| x.checked_mul(scale)),
+        _ => checked(one, out, nulls, kept, |x, _| {
+            x.div_euclid(step).checked_mul(step)
+        }),
     }
 }
 

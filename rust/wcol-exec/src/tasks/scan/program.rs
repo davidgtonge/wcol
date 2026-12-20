@@ -170,6 +170,8 @@ fn expr_bytes(expr: &ColumnExpr) -> usize {
         | ColumnExpr::Compare { .. }
         | ColumnExpr::TruncMinute { .. }
         | ColumnExpr::MinuteOfHour { .. }
+        | ColumnExpr::DatePart { .. }
+        | ColumnExpr::DateTrunc { .. }
         | ColumnExpr::ByteLength { .. }
         | ColumnExpr::CharLength { .. } => 0,
     }

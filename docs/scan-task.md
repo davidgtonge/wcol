@@ -1007,6 +1007,14 @@ exchanges as for any column. Scan wire version 3.
 - `toDateTime` of integer seconds is those seconds, UTC; `DATE_TRUNC('minute', ...)` answers
   in seconds too, and `extract(minute FROM ...)` the minute of the hour, 0 to 59. The oracle
   reads them in DuckDB as `make_timestamp(seconds * 1e6)`.
+- `EXTRACT(field FROM x)` and `DATE_TRUNC('field', x)` of a DATE or TIMESTAMP
+  (`ColumnExpr::DatePart` and `DateTrunc`, year to second) are number columns too, each a
+  loop over the stored integers knowing how many make a day (`Ticks`): a time field by
+  division, a date field by the civil calendar (`wcol_data::date`), before 1970 as after. A
+  start is a TIMESTAMP of its input's unit, of a DATE in seconds, which the planner prints as
+  one (`Columns::print`). A minute of plain integers is still `TruncMinute` and
+  `MinuteOfHour`, so ClickBench's plans are unchanged; `TruncMinute` shares `DateTrunc`'s
+  loop. `MOD(a, b)` is `a % b`.
 - A `GROUP BY` may name a `SELECT` alias that no column has (Q18's `m`).
 - `strlen(text)` counts bytes and `length(text)` characters, as DuckDB's do: Unicode code
   points, the bytes that do not continue one, counted in a loop over the bytes without

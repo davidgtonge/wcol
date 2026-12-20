@@ -332,3 +332,77 @@ fn integer_arithmetic_matches_exact_arithmetic() {
         }
     }
 }
+
+/// A date's or time's fields and starts, as DuckDB gives them, before 1970 too: of seconds
+/// since the epoch (2013-07-15 05:06:07 and 1969-12-31 23:59:59), days (2013-07-15 and
+/// 1969-12-31), and microseconds; a date's start a TIMESTAMP in seconds.
+#[test]
+fn dates_and_times_give_their_fields_and_starts() {
+    use crate::program::compute::{DateField, Ticks};
+    use wcol_data::catalog::TimeUnit;
+    let all = [1; 2];
+    let columns = [
+        WcolColumn::I64 {
+            column: 0,
+            values: IntValues::I64(&[1_373_864_767, -1]),
+            nulls: &all,
+        },
+        WcolColumn::I64 {
+            column: 1,
+            values: IntValues::I32(&[15_901, -1]),
+            nulls: &all,
+        },
+        WcolColumn::I64 {
+            column: 2,
+            values: IntValues::I64(&[1_373_864_767_500_000, -1]),
+            nulls: &all,
+        },
+    ];
+    let seconds = Ticks::Of(TimeUnit::Seconds);
+    let of = |column, ticks| {
+        move |expr: fn(u32, Ticks) -> ColumnExpr| {
+            let rows = computed(expr(column, ticks), (2, &columns), &[2, 1, 2], &[], None);
+            let ints = |row: Option<Num>| match row {
+                Some(Num::Int(value)) => value,
+                other => panic!("{other:?}"),
+            };
+            rows.unwrap().into_iter().map(ints).collect::<Vec<_>>()
+        }
+    };
+    macro_rules! part {
+        ($field:ident) => {
+            |column, ticks| ColumnExpr::DatePart {
+                column,
+                field: DateField::$field,
+                ticks,
+            }
+        };
+    }
+    macro_rules! trunc {
+        ($field:ident) => {
+            |column, ticks| ColumnExpr::DateTrunc {
+                column,
+                field: DateField::$field,
+                ticks,
+            }
+        };
+    }
+    let time = of(0, seconds);
+    assert_eq!(time(part!(Year)), [2013, 1969]);
+    assert_eq!(time(part!(Month)), [7, 12]);
+    assert_eq!(time(part!(Day)), [15, 31]);
+    assert_eq!(time(part!(Hour)), [5, 23]);
+    assert_eq!(time(part!(Minute)), [6, 59]);
+    assert_eq!(time(part!(Second)), [7, 59]);
+    assert_eq!(time(trunc!(Hour)), [1_373_864_400, -3600]);
+    assert_eq!(time(trunc!(Month)), [1_372_636_800, -2_678_400]);
+    let date = of(1, Ticks::Days);
+    assert_eq!(date(part!(Day)), [15, 31]);
+    assert_eq!(date(part!(Hour)), [0, 0]);
+    assert_eq!(date(trunc!(Day)), [1_373_846_400, -86_400]);
+    assert_eq!(date(trunc!(Year)), [1_356_998_400, -31_536_000]);
+    assert_eq!(date(trunc!(Minute)), [1_373_846_400, -86_400]);
+    let micros = of(2, Ticks::Of(TimeUnit::Micros));
+    assert_eq!(micros(part!(Second)), [7, 59]);
+    assert_eq!(micros(trunc!(Second)), [1_373_864_767_000_000, -1_000_000]);
+}

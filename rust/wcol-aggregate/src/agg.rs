@@ -734,6 +734,12 @@ pub(crate) fn fold_bits(
 ) {
     use Input::*;
     let bit = |r: usize| (kept[(base + r) >> 5] >> ((base + r) & 31)) & 1 != 0;
+    // Whether every row of a run is kept and present, as [`all_kept`] asks of sixteen or more.
+    let every = |rows: Range<usize>, present: &[u8]| {
+        rows.len() >= 16
+            && kept_count(kept, base + rows.start..base + rows.end) == rows.len() as u64
+            && present[rows].iter().fold(true, |all, &p| all & (p != 0))
+    };
     match input {
         Rows => fold_runs(runs, folds, |rows| Ints {
             count: kept_count(kept, base + rows.start..base + rows.end),
@@ -742,9 +748,15 @@ pub(crate) fn fold_bits(
         Int { values, present } if need.sum | need.min_max => {
             let narrow = !matches!(values, IntRows::I64(_));
             by_width!(IntRows, values, |v| {
-                fold_runs(runs, folds, |rows| {
-                    let kept = rows.clone().map(|r| bit(r) & (present[r] != 0));
-                    fold_bits_needed(need, narrow, kept.zip(&v[rows]), |&v| i64::from(v))
+                fold_runs(runs, folds, |rows| match every(rows.clone(), present) {
+                    true => {
+                        let all = v[rows].iter().map(|r| (true, r));
+                        fold_bits_needed(need, narrow, all, |&v| i64::from(v))
+                    }
+                    false => {
+                        let kept = rows.clone().map(|r| bit(r) & (present[r] != 0));
+                        fold_bits_needed(need, narrow, kept.zip(&v[rows]), |&v| i64::from(v))
+                    }
                 })
             })
         }

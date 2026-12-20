@@ -598,8 +598,9 @@ fail first at an end gone (`Slot::take_task`,
   those bytes. On full hits with four workers under a cgroup's 256 MiB `memory.max` and a
   192 MiB budget, they took anonymous memory 100 to 200 MiB past the live heap, and the cgroup
   stopped fifteen queries, eleven by the OOM killer at 250 to 255 MiB and four for thrashing
-  with 1 to 7 MiB left for file pages (Hetzner AX41, `be427e7a`). On arm64 Linux, on the 2M
-  sample at the same budget:
+  with 1 to 7 MiB left for file pages (Hetzner AX41, `be427e7a`). Without them the fifteen
+  pass in the same cgroup, their anonymous memory 142 to 212 MiB, and the page cache has the
+  rest. On arm64 Linux, on the 2M sample at the same budget:
   - with huge pages, nine of the 43 queries' anonymous memory passed the budget itself, Q33
     at 276 MiB against an engine peak of 177, and up to 124 MiB past what the host reserved
     (Q36); its geometric mean over the 43 was 117 MiB;
@@ -615,7 +616,9 @@ fail first at an end gone (`Slot::take_task`,
   1.8x on the short ones, which fault their pages in again every run; CI's bench, with both,
   went from 0.63 to 0.80 of DuckDB's time on arm64.
 - **Spill is on disk, not in engine memory.** It is reported as bytes spilled, apart from the
-  budget.
+  budget. It goes under `TMPDIR`: where that is a tmpfs, as `/tmp` is on many Linux hosts,
+  spill is memory after all, charged to a cgroup as shared memory, so such a host needs
+  `TMPDIR` on a disk.
 - **A task's memory goes when it ends.** Its session, edge ends and spill file are dropped, and
   only its measurements and its flushed sink writer stay. A buffer given back to an ended
   producer is freed.

@@ -10,7 +10,7 @@ use crate::schema::{canonical_key_hash, put_key, Part, APPROX_DISTINCT, COUNT_DI
 use crate::sketch;
 use crate::stream::{HEADER_BYTES, MAX_PAYLOAD};
 use crate::table::{Batch, Consumed};
-use crate::testutil::{self, row_of, spec, upsert, Groups, Rng};
+use crate::testutil::{self, row_of, runs_of, spec, upsert, Groups, Rng};
 
 /// GROUP BY (int, string) with COUNT(*), SUM of an int, MIN of a float and approx distinct.
 fn schema() -> Schema {
@@ -379,7 +379,7 @@ fn add(c: &mut Combiner, input: &Groups, rows: Range<usize>) -> Result<usize, Co
             }
         })
         .collect();
-    c.update(&ids[..n], &inputs)
+    c.update(runs_of(&ids[..n]).runs(), &inputs)
 }
 
 /// Feed `input` in slices of `slice` rows, flushing whenever the table or its sketch arena
@@ -830,7 +830,7 @@ fn combine_raw(c: &mut Combiner, input: &Groups, values: &[i64], slice: usize) -
                 present: &present[at..at + n],
             };
             let inputs = [(Input::Rows, 0), (ints, 0), (floats, 0), (ints, 0)];
-            at += c.update(&ids[..n], &inputs).unwrap();
+            at += c.update(runs_of(&ids[..n]).runs(), &inputs).unwrap();
             if at < end {
                 drain(c, &mut sent);
             }
@@ -893,7 +893,7 @@ fn ids_and_updates_wait_while_a_flush_is_being_sent() {
         Err(CombineError::Flushing)
     );
     assert_eq!(
-        c.update(&ids[..fifth], &[(Input::Rows, 0); 4]),
+        c.update(runs_of(&ids[..fifth]).runs(), &[(Input::Rows, 0); 4]),
         Err(CombineError::Flushing)
     );
 }
@@ -1308,7 +1308,7 @@ fn forwarded_nulls_match_local_update() {
         Ok(3)
     );
     local.pass(3);
-    assert_eq!(local.update(&ids, &raw), Ok(3));
+    assert_eq!(local.update(runs_of(&ids).runs(), &raw), Ok(3));
     let mut local_sent = Sent::default();
     drain(&mut local, &mut local_sent);
     let mut forward = Combiner::new(CombinerConfig {
@@ -1374,7 +1374,8 @@ fn adapt(s: &Schema, keys: &[Vec<Part>]) -> (bool, u64, u64) {
             values: IntRows::I32(&ones[..n]),
             present: &present[..n],
         };
-        c.update(&ids[..n], &[(Input::Rows, 0), (sum, 0)]).unwrap();
+        c.update(runs_of(&ids[..n]).runs(), &[(Input::Rows, 0), (sum, 0)])
+            .unwrap();
         at += n;
         if at < end {
             c.flush();

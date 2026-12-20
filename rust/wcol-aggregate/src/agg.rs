@@ -372,6 +372,23 @@ pub enum Input<'a> {
     },
 }
 
+impl<'a> Input<'a> {
+    /// Which rows have a value: `None` for COUNT(*)'s, which counts every row.
+    pub(crate) fn present(self) -> Option<&'a [u8]> {
+        use Input::*;
+        match self {
+            Rows => None,
+            Present(present)
+            | Int { present, .. }
+            | Float { present, .. }
+            | IntDict { present, .. }
+            | FloatDict { present, .. }
+            | Text { present, .. }
+            | TextDict { present, .. } => Some(present),
+        }
+    }
+}
+
 /// A batch's integers, a row each, at their physical width: INT64, INT32, and booleans a byte
 /// each (0 or 1). Read as `i64`; nothing widens them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -570,9 +587,6 @@ fn fixed<const N: usize>(entries: &[u8], id: usize) -> [u8; N] {
     entries[id * N..id * N + N].try_into().expect("N bytes")
 }
 
-/// The group of a row that updates nothing: one the scan's filter dropped.
-pub const NO_GROUP: u32 = u32::MAX;
-
 /// `Mismatch` unless there is an input for each aggregate and each reads its input: COUNT any,
 /// an integer aggregate integers, a float one floats, a sketch either, and a text one text.
 pub fn check_inputs(aggs: &[Agg], inputs: &[(Input, i8)]) -> Result<(), AggError> {
@@ -599,41 +613,152 @@ pub fn check_inputs(aggs: &[Agg], inputs: &[(Input, i8)]) -> Result<(), AggError
     }
 }
 
-/// A group and a run of its rows ([`runs`]).
+/// A group and a run of its rows, as the inputs number them ([`Runs`]).
 pub(crate) type Run = (usize, Range<usize>);
 
-/// The runs of `groups`: each a group and its rows, from one of the group's rows up to the next
-/// row of another. A run's other rows are [`NO_GROUP`]'s, so it folds in registers and writes
-/// its group's state once; a keyless batch is one run ([`sole_run`]).
-pub(crate) fn runs(groups: &[u32]) -> impl Iterator<Item = Run> + '_ {
-    let sole = sole_run(groups);
-    let mut start = if sole.is_some() { groups.len() } else { 0 };
-    let each = core::iter::from_fn(move || {
-        let first = start + groups[start..].iter().position(|&g| g != NO_GROUP)?;
-        let g = groups[first];
-        let next = groups[first + 1..]
-            .iter()
-            .position(|&h| h != g && h != NO_GROUP);
-        start = next.map_or(groups.len(), |p| first + 1 + p);
-        Some((g as usize, first..start))
-    });
-    sole.into_iter().chain(each)
+/// A batch's kept rows by group, as a scan keys them: run `k` is group `groups[k]`'s rows from
+/// batch row `heads[k]` up to the next run's head, the last's up to `end`, and of them those
+/// whose bit in `kept` is set, or all of them with no bits. The inputs' row `i` is batch row
+/// `start + i`, and no row before the first head is kept. A run folds in registers and writes
+/// its group's state once; a filtered one costs its kept rows, found by their bits, not every
+/// row.
+#[derive(Clone, Copy, Debug)]
+pub struct Runs<'a> {
+    pub groups: &'a [u32],
+    pub heads: &'a [u32],
+    pub kept: Option<&'a [u32]>,
+    pub start: usize,
+    pub end: usize,
 }
 
-/// The one run of `groups` if its kept rows are all one group's, as a keyless batch's are:
-/// checked sixteen rows at a time without a branch, where a row at a time a branch decides
-/// each. A batch of many groups stops at the first sixteen with a second, so its runs, many of
-/// one or a few rows, are found a row at a time and pay nothing for this.
-fn sole_run(groups: &[u32]) -> Option<Run> {
-    let first = groups.iter().position(|&g| g != NO_GROUP)?;
-    let g = groups[first];
-    let other = |h: u32| (h != g) & (h != NO_GROUP);
-    let (chunks, rest) = groups[first + 1..].as_chunks::<16>();
-    let mixed = chunks
-        .iter()
-        .any(|chunk| chunk.iter().fold(false, |any, &h| any | other(h)))
-        || rest.iter().any(|&h| other(h));
-    (!mixed).then_some((g as usize, first..groups.len()))
+impl<'a> Runs<'a> {
+    /// The inputs' rows.
+    pub(crate) fn len(&self) -> usize {
+        self.end - self.start
+    }
+
+    /// Each run's group and rows.
+    pub(crate) fn each(self) -> impl Iterator<Item = Run> + 'a {
+        let ends = self
+            .heads
+            .iter()
+            .skip(1)
+            .map(|&h| h as usize)
+            .chain([self.end]);
+        let rows = self.heads.iter().zip(ends);
+        let rows = rows.map(move |(&h, end)| h as usize - self.start..end - self.start);
+        self.groups.iter().map(|&g| g as usize).zip(rows)
+    }
+
+    /// The runs of the first `n` rows: a run they end within ends there.
+    pub(crate) fn upto(self, n: usize) -> Self {
+        let end = self.start + n;
+        let k = self.heads.partition_point(|&h| (h as usize) < end);
+        Self {
+            groups: &self.groups[..k],
+            heads: &self.heads[..k],
+            end,
+            ..self
+        }
+    }
+
+    /// The runs, `n` at a time. A chunk whose rows are all kept, as an unfiltered scan's are,
+    /// drops its bits: its runs are counted by their lengths and read in order, for a popcount
+    /// of its words rather than one a run.
+    pub(crate) fn chunks(self, n: usize) -> impl Iterator<Item = Self> + 'a {
+        (0..self.groups.len()).step_by(n).map(move |a| {
+            let b = self.groups.len().min(a + n);
+            let end = self.heads.get(b).map_or(self.end, |&h| h as usize);
+            let rows = self.heads[a] as usize - self.start..end - self.start;
+            let all = self.kept_count(rows.clone()) == rows.len() as u64;
+            Self {
+                groups: &self.groups[a..b],
+                heads: &self.heads[a..b],
+                kept: self.kept.filter(|_| !all),
+                end,
+                ..self
+            }
+        })
+    }
+
+    /// How many of `rows` are kept: a popcount a word.
+    #[inline]
+    pub(crate) fn kept_count(&self, rows: Range<usize>) -> u64 {
+        let Some(kept) = self.kept.filter(|_| !rows.is_empty()) else {
+            return rows.len() as u64;
+        };
+        let (first, last) = (self.start + rows.start, self.start + rows.end - 1);
+        let (low, high) = (u32::MAX << (first & 31), u32::MAX >> (31 - (last & 31)));
+        let n = match (first >> 5, last >> 5) {
+            (a, b) if a == b => (kept[a] & low & high).count_ones(),
+            (a, b) => {
+                let middle: u32 = kept[a + 1..b].iter().map(|w| w.count_ones()).sum();
+                (kept[a] & low).count_ones() + middle + (kept[b] & high).count_ones()
+            }
+        };
+        u64::from(n)
+    }
+
+    /// Whether `rows` are all kept, so read in order without a bit a row: with no bits, or
+    /// sixteen or more whose bits are all set. Fewer are walked by their bits unchecked, as
+    /// [`all_present`] leaves them: a filtered scan of many groups has runs of a row or two,
+    /// and counting each one's bits cost more than walking them.
+    fn all_kept(&self, rows: Range<usize>) -> bool {
+        self.kept.is_none()
+            || rows.len() >= 16 && self.kept_count(rows.clone()) == rows.len() as u64
+    }
+
+    /// The kept rows of `rows`, in order, a set bit at a time.
+    pub(crate) fn kept_rows(self, rows: Range<usize>) -> impl Iterator<Item = usize> + 'a {
+        let start = self.start;
+        let mut bits = self.kept.map(|kept| {
+            let bits = KeptRows::new(kept, start + rows.start..start + rows.end);
+            (kept, bits)
+        });
+        let mut all = rows;
+        core::iter::from_fn(move || match &mut bits {
+            Some((kept, bits)) => bits.next(kept).map(|row| row - start),
+            None => all.next(),
+        })
+    }
+}
+
+/// The kept rows of a range, in order, by their selection bits: a pass over them costs what
+/// the kept rows do, not every row. Each word is read when reached, so the bits need not stay
+/// borrowed between rows.
+#[derive(Clone)]
+pub struct KeptRows {
+    word: usize,
+    bits: u32,
+    end: usize,
+}
+
+impl KeptRows {
+    pub fn new(kept: &[u32], rows: Range<usize>) -> Self {
+        let word = rows.start >> 5;
+        let bits = match rows.is_empty() {
+            true => 0,
+            false => kept[word] & (u32::MAX << (rows.start & 31)),
+        };
+        Self {
+            word,
+            bits,
+            end: rows.end,
+        }
+    }
+
+    pub fn next(&mut self, kept: &[u32]) -> Option<usize> {
+        while self.bits == 0 {
+            self.word += 1;
+            if self.word << 5 >= self.end {
+                return None;
+            }
+            self.bits = kept[self.word];
+        }
+        let row = (self.word << 5) + self.bits.trailing_zeros() as usize;
+        self.bits &= self.bits - 1;
+        (row < self.end).then_some(row)
+    }
 }
 
 /// A run's present values of one input, which its COUNTs and integer SUMs, MINs and MAXes share,
@@ -670,40 +795,28 @@ impl Need {
     }
 }
 
-/// The [`Ints`] of `input` over each of `runs`, with its group, into `folds`: a column with no
-/// integer values counts alone. The input is matched once for all the runs, as [`by_width!`]
-/// matches a width once for all the rows.
+/// The [`Ints`] of integer `input` over each of `runs`, with its group, into `folds`; `Mismatch`
+/// for another input, which is only counted ([`count`]). The input is matched once for all the
+/// runs, as [`by_width!`] matches a width once for all the rows.
 // Not inlined: inlined into `Columns::update`, the folds ran about 10% slower on Apple silicon
 // (Q2's scan update on full hits), though they executed fewer instructions.
 #[inline(never)]
 pub(crate) fn fold(
     input: Input,
     need: Need,
-    groups: &[u32],
-    runs: &[Run],
+    runs: Runs,
     folds: &mut [(usize, Ints)],
-) {
-    use Input::*;
+) -> Result<(), AggError> {
     match input {
-        Rows => fold_runs(runs, folds, |rows| count_kept(&groups[rows], None)),
-        Present(present)
-        | Float { present, .. }
-        | FloatDict { present, .. }
-        | Text { present, .. }
-        | TextDict { present, .. } => fold_runs(runs, folds, |rows| {
-            count_kept(&groups[rows.clone()], Some(&present[rows]))
-        }),
-        Int { values, present } => {
+        Input::Int { values, present } => {
             let narrow = !matches!(values, IntRows::I64(_));
             by_width!(IntRows, values, |v| {
                 fold_runs(runs, folds, |rows| {
-                    let (groups, present) = (&groups[rows.clone()], &present[rows.clone()]);
-                    let raw = &v[rows];
-                    fold_needed(need, narrow, groups, present, raw, |&v| i64::from(v))
+                    fold_needed(need, narrow, runs, rows, present, v, |&v| i64::from(v))
                 })
             })
         }
-        IntDict {
+        Input::IntDict {
             ids,
             entries,
             present,
@@ -711,41 +824,73 @@ pub(crate) fn fold(
             let narrow = !matches!(entries, IntEntries::Int64(_));
             by_width!(IntEntries, entries, |entry| {
                 fold_runs(runs, folds, |rows| {
-                    let (groups, present) = (&groups[rows.clone()], &present[rows.clone()]);
-                    let raw = &ids[rows];
-                    fold_needed(need, narrow, groups, present, raw, |&id| entry(id as usize))
+                    fold_needed(need, narrow, runs, rows, present, ids, |&id| {
+                        entry(id as usize)
+                    })
                 })
             })
         }
+        _ => return Err(AggError::Mismatch),
     }
+    Ok(())
 }
 
 /// Each of `runs`' group and `fold` of its rows, into `folds`.
 #[inline(always)]
-fn fold_runs(runs: &[Run], folds: &mut [(usize, Ints)], fold: impl Fn(Range<usize>) -> Ints) {
-    for (out, (g, rows)) in folds.iter_mut().zip(runs) {
-        *out = (*g, fold(rows.clone()));
+fn fold_runs(runs: Runs, folds: &mut [(usize, Ints)], fold: impl Fn(Range<usize>) -> Ints) {
+    for (out, (g, rows)) in folds.iter_mut().zip(runs.each()) {
+        *out = (g, fold(rows));
     }
 }
 
-/// [`fold_ints`] of what `need` says. Values `narrow`, of at most 32 bits, sum within an `i64`
-/// over fewer than 2^32 rows, so their sum is an `i64` until the run's end.
+/// Add each of `runs`' count of kept rows, those `input` has a value for, to its group's of
+/// `counts`, in one pass: an input only COUNTs read folds nothing else. `Overflow` past
+/// [`MAX_COUNT`], that run's group unchanged and the runs before it counted.
+#[inline(never)]
+pub(crate) fn count(input: Input, runs: Runs, counts: &mut [u64]) -> Result<(), AggError> {
+    let present = input.present();
+    for (g, rows) in runs.each() {
+        let n = counts[g]
+            + match present {
+                None => runs.kept_count(rows),
+                Some(present) => present_count(runs, rows, present),
+            };
+        if n > MAX_COUNT {
+            return Err(AggError::Overflow);
+        }
+        counts[g] = n;
+    }
+    Ok(())
+}
+
+/// How many of `rows` are kept and `present`.
+pub(crate) fn present_count(runs: Runs, rows: Range<usize>, present: &[u8]) -> u64 {
+    let n = match runs.all_kept(rows.clone()) {
+        true => present[rows].iter().filter(|&&p| p != 0).count(),
+        false => runs.kept_rows(rows).filter(|&r| present[r] != 0).count(),
+    };
+    n as u64
+}
+
+/// [`fold_ints`] of what `need` says, of a run's `rows`. Values `narrow`, of at most 32 bits,
+/// sum within an `i64` over fewer than 2^32 rows, so their sum is an `i64` until the run's end.
 fn fold_needed<T>(
     need: Need,
     narrow: bool,
-    groups: &[u32],
+    runs: Runs,
+    rows: Range<usize>,
     present: &[u8],
     raw: &[T],
     value: impl Fn(&T) -> i64,
 ) -> Ints {
-    let narrow = narrow && u32::try_from(raw.len()).is_ok();
+    let narrow = narrow && u32::try_from(rows.len()).is_ok();
+    let (r, p) = (runs, present);
     match (need.sum, need.min_max, narrow) {
-        (false, false, _) => count_kept(groups, Some(present)),
-        (true, false, false) => fold_ints::<true, false, false, T>(groups, present, raw, value),
-        (true, false, true) => fold_ints::<true, false, true, T>(groups, present, raw, value),
-        (false, true, _) => fold_ints::<false, true, false, T>(groups, present, raw, value),
-        (true, true, false) => fold_ints::<true, true, false, T>(groups, present, raw, value),
-        (true, true, true) => fold_ints::<true, true, true, T>(groups, present, raw, value),
+        (true, false, false) => fold_ints::<true, false, false, T>(r, rows, p, raw, value),
+        (true, false, true) => fold_ints::<true, false, true, T>(r, rows, p, raw, value),
+        (false, _, _) => fold_ints::<false, true, false, T>(r, rows, p, raw, value),
+        (true, true, false) => fold_ints::<true, true, false, T>(r, rows, p, raw, value),
+        (true, true, true) => fold_ints::<true, true, true, T>(r, rows, p, raw, value),
     }
 }
 
@@ -757,57 +902,39 @@ pub(crate) const NO_INTS: Ints = Ints {
     max: i64::MIN,
 };
 
-/// The [`Ints`] of a run that needs only its count: its kept rows, those `present` says are not
-/// NULL if given. One comparison a row and no branch, so it vectorizes: a filtered `COUNT(*)`
-/// is mostly dropped rows.
-fn count_kept(groups: &[u32], present: Option<&[u8]>) -> Ints {
-    let count = match present {
-        _ if all_kept(groups, present) => groups.len(),
-        None => groups.iter().filter(|&&g| g != NO_GROUP).count(),
-        Some(present) => groups
+/// Whether sixteen or more rows are all `present`, as a column's without NULLs are: checked
+/// sixteen rows at a time without a branch, so a run with NULLs stops at its first sixteen that
+/// has one. A run of fewer rows is said not to be, unchecked: its rows cost no more tested as
+/// they fold, and a keyed scan of many groups, whose runs are mostly of a row, would pay for a
+/// check every row.
+fn all_present(present: &[u8]) -> bool {
+    let (chunks, rest) = present.as_chunks::<16>();
+    present.len() >= 16
+        && chunks
             .iter()
-            .zip(present)
-            .filter(|&(&g, &p)| (g != NO_GROUP) & (p != 0))
-            .count(),
-    };
-    Ints {
-        count: count as u64,
-        ..NO_INTS
-    }
+            .all(|chunk| chunk.iter().fold(true, |all, &p| all & (p != 0)))
+        && rest.iter().all(|&p| p != 0)
 }
 
-/// Whether every row is kept and, if `present` is given, present, as a keyless scan's of a
-/// column without NULLs are: checked sixteen rows at a time without a branch, as [`sole_run`]
-/// checks, so a run that drops rows stops at its first sixteen that do. A run of fewer than
-/// sixteen rows is said not to be, unchecked: its rows cost no more tested as they fold, and a
-/// keyed scan of many groups, whose runs are mostly of a row, would pay for a check every row.
-fn all_kept(groups: &[u32], present: Option<&[u8]>) -> bool {
-    fn all<T: Copy>(values: &[T], keep: impl Fn(T) -> bool) -> bool {
-        let (chunks, rest) = values.as_chunks::<16>();
-        chunks
-            .iter()
-            .all(|chunk| chunk.iter().fold(true, |all, &v| all & keep(v)))
-            && rest.iter().all(|&v| keep(v))
-    }
-    groups.len() >= 16
-        && all(groups, |g| g != NO_GROUP)
-        && present.is_none_or(|present| all(present, |p| p != 0))
-}
-
-/// The [`Ints`] of a run, `groups` and `present` its rows' and `value(&raw[i])` its row `i`'s:
-/// the count, the sum if `SUM` (an `i64` one if `NARROW`), the least and greatest if `MIN_MAX`.
-/// A run whose every row is kept and present folds without testing a row.
+/// The [`Ints`] of a run's `rows`, `present` and `value(&raw[i])` its row `i`'s: the count, the
+/// sum if `SUM` (an `i64` one if `NARROW`), the least and greatest if `MIN_MAX`. A run whose
+/// every row is kept is read in order, and if every row is present too, without testing a row.
 fn fold_ints<const SUM: bool, const MIN_MAX: bool, const NARROW: bool, T>(
-    groups: &[u32],
+    runs: Runs,
+    rows: Range<usize>,
     present: &[u8],
     raw: &[T],
     value: impl Fn(&T) -> i64,
 ) -> Ints {
-    match all_kept(groups, Some(present)) {
+    if !runs.all_kept(rows.clone()) {
+        let kept = runs.kept_rows(rows).map(|r| (present[r] != 0, &raw[r]));
+        return fold_kept::<SUM, MIN_MAX, NARROW, _>(kept, value);
+    }
+    let (present, raw) = (&present[rows.clone()], &raw[rows]);
+    match all_present(present) {
         true => fold_kept::<SUM, MIN_MAX, NARROW, _>(raw.iter().map(|r| (true, r)), value),
         false => {
-            let keep = |(&g, &p)| (g != NO_GROUP) & (p != 0);
-            let rows = groups.iter().zip(present).map(keep).zip(raw);
+            let rows = present.iter().map(|&p| p != 0).zip(raw);
             fold_kept::<SUM, MIN_MAX, NARROW, _>(rows, value)
         }
     }
@@ -892,41 +1019,40 @@ pub(crate) fn same(a: Input, b: Input) -> bool {
 }
 
 /// [`crate::columns::Columns::update`] of a float SUM, MIN or MAX at `at(group)` of `rows`, row
-/// `i`'s value `value(i)`, read only where `present`, over `runs` of `groups`: each run folds
+/// `i`'s value `value(i)`, read only where `present`, over `runs`: each run folds its kept rows
 /// from the stored state in row order and writes it once, its count checked.
 pub(crate) fn floats(
     agg: Agg,
     rows: &mut [u64],
     at: impl Fn(usize) -> Range<usize>,
-    groups: &[u32],
-    runs: &[Run],
+    runs: Runs,
     present: &[u8],
     value: impl Fn(usize) -> f64,
 ) -> Result<(), AggError> {
-    for (g, run) in runs.iter().cloned() {
+    for (g, run) in runs.each() {
         let w = &mut rows[at(g)];
         let stored = (w[0] > 0).then_some(w[1]);
-        let (start, kept) = (run.start, (&groups[run.clone()], &present[run.clone()]));
         let mut count = 0;
         let mut each = |i: usize| {
-            let keep = (kept.0[i - start] != NO_GROUP) & (kept.1[i - start] != 0);
+            let keep = present[i] != 0;
             count += u64::from(keep);
             keep.then(|| value(i))
         };
+        let kept = runs.kept_rows(run);
         let bits = match agg {
             Agg::SumFloat => {
                 // Adding -0.0 leaves every sum as it is, -0.0 included, so the first value
                 // sets an empty one.
                 let mut sum = stored.map_or(-0.0, f64::from_bits);
-                for i in run {
+                for i in kept {
                     sum += each(i).unwrap_or(-0.0);
                 }
                 sum.to_bits()
             }
-            Agg::MinFloat => run.fold(stored.unwrap_or(u64::MAX), |m, i| {
+            Agg::MinFloat => kept.fold(stored.unwrap_or(u64::MAX), |m, i| {
                 each(i).map_or(m, |v| m.min(float_key(v)))
             }),
-            _ => run.fold(stored.unwrap_or(0), |m, i| {
+            _ => kept.fold(stored.unwrap_or(0), |m, i| {
                 each(i).map_or(m, |v| m.max(float_key(v)))
             }),
         };
@@ -1074,10 +1200,10 @@ mod tests {
     use super::*;
     use crate::columns::{Columns, Layout};
     use crate::testutil::hll::Hll;
-    use crate::testutil::Rng;
+    use crate::testutil::{runs_of, Grouped, Rng, NO_GROUP};
 
-    /// A combiner's update of `rows`, `rw` words each: loaded into columns at their widest,
-    /// updated, and read back as rows.
+    /// A combiner's update of `rows`, `rw` words each, by `groups`, a group a row
+    /// ([`runs_of`]): loaded into columns at their widest, updated, and read back as rows.
     fn update(
         aggs: &[Agg],
         rows: &mut [u64],
@@ -1086,12 +1212,12 @@ mod tests {
         inputs: &[(Input, i8)],
     ) -> Result<(), AggError> {
         let mut c = Columns::of_rows(&Layout::new(aggs, &[]), rows, rw);
-        let result = c.update(groups, inputs);
+        let result = c.update(runs_of(groups).runs(), inputs);
         c.rows(rows, rw);
         result
     }
 
-    /// [`update`]'s sketches.
+    /// [`update`]'s held states.
     fn update_held(
         aggs: &[Agg],
         rows: &mut [u64],
@@ -1101,7 +1227,7 @@ mod tests {
         inputs: &[(Input, i8)],
     ) -> Result<usize, AggError> {
         let mut c = Columns::of_rows(&Layout::new(aggs, &[]), rows, rw);
-        let result = c.update_held(arena, groups, inputs);
+        let result = c.update_held(arena, runs_of(groups).runs(), inputs);
         c.rows(rows, rw);
         result
     }
@@ -1669,11 +1795,12 @@ mod tests {
 
     #[test]
     fn updating_with_raw_values_holds_what_merging_one_value_partials_does() {
-        // Rows of random aggregates over a few groups, some rows filtered out: every state,
-        // sketch and arena byte as the scan's one-row partials merged would leave them. Some
-        // batches hold more runs than an update finds at once.
+        // Rows of random aggregates over a few groups, some rows filtered out or all of them,
+        // from a row within a word: every state, sketch and arena byte as the scan's one-row
+        // partials merged would leave them, a row at a time. Runs may be of a row, or of one
+        // group one after another; some batches hold more runs than an update takes at once.
         let mut rng = Rng::new(23);
-        for case in 0..400 {
+        for case in 0..600 {
             let aggs: Vec<Agg> = (0..1 + rng.below(4))
                 .map(|_| EVERY[rng.below(8) as usize])
                 .collect();
@@ -1682,9 +1809,16 @@ mod tests {
                 1 + rng.below([150, 700][case % 2]) as usize,
                 1 + rng.below(6),
             );
-            // Aggregates of one column share its slices, and its fold where they can.
+            // Aggregates of one column share its slices, and its fold where they can; some
+            // columns have no NULL.
             let columns: Vec<(Raw, u64)> = (0..1 + rng.below(2))
                 .map(|_| (raw(&mut rng, n), rng.next()))
+                .map(|(mut raw, shape)| {
+                    raw.present
+                        .iter_mut()
+                        .for_each(|p| *p |= u8::from(shape % 4 == 0));
+                    (raw, shape)
+                })
                 .collect();
             let raws: Vec<&Raw> = aggs
                 .iter()
@@ -1703,19 +1837,22 @@ mod tests {
                 })
                 .collect();
             // Rows in no order, in runs of a group with filtered rows among them, or keyless.
-            let mut group = 0;
+            // One row in `dropped` dropped, none for 0.
+            let (mut group, dropped) = (0, [8, 0, 8, 2, 1][case % 5]);
             let ids: Vec<u32> = (0..n)
-                .map(|_| match (case % 3, rng.below(8)) {
-                    (_, 0) => NO_GROUP,
-                    (0, _) => rng.below(groups) as u32,
-                    (1, _) => {
-                        if rng.below(10) == 0 {
-                            group = rng.below(groups) as u32;
+                .map(
+                    |_| match (case % 3, dropped > 0 && rng.below(dropped) == 0) {
+                        (_, true) => NO_GROUP,
+                        (0, _) => rng.below(groups) as u32,
+                        (1, _) => {
+                            if rng.below(10) == 0 {
+                                group = rng.below(groups) as u32;
+                            }
+                            group
                         }
-                        group
-                    }
-                    _ => 0,
-                })
+                        _ => 0,
+                    },
+                )
                 .collect();
             let (mut merged, mut updated) =
                 (vec![0; groups as usize * rw], vec![0; groups as usize * rw]);
@@ -1738,9 +1875,13 @@ mod tests {
                 let dst = &mut merged[id as usize * rw..][..rw];
                 merge_row(&aggs, dst, &mut merged_arena, &src, &sketches).unwrap();
             }
-            let applied = update_held(&aggs, &mut updated, rw, &mut updated_arena, &ids, &inputs);
+            let split = rng.below(4);
+            let grouped = Grouped::at(&ids, rng.below(64) as usize, |_| rng.below(4) < split);
+            let mut c = Columns::of_rows(&Layout::new(&aggs, &[]), &updated, rw);
+            let applied = c.update_held(&mut updated_arena, grouped.runs(), &inputs);
             assert_eq!(applied, Ok(n), "case {case}");
-            update(&aggs, &mut updated, rw, &ids, &inputs).unwrap();
+            c.update(grouped.runs(), &inputs).unwrap();
+            c.rows(&mut updated, rw);
             assert_eq!(updated, merged, "case {case}: {aggs:?}");
             assert_eq!(
                 updated_arena.bytes(),
@@ -2059,39 +2200,43 @@ mod tests {
         }
     }
 
+    /// A range's kept rows are its set selection bits, from a row within a word to one within
+    /// another.
     #[test]
-    fn a_run_is_a_groups_rows_up_to_another_groups_with_filtered_rows_in_it() {
-        const X: u32 = NO_GROUP;
-        let cases = [
-            (vec![], vec![]),
-            (vec![X, X], vec![]),
-            (vec![X, 0, X, 0, 0, X], vec![(0, 1..6)]),
-            (
-                vec![2, X, 2, 1, X, 1, 2, X],
-                vec![(2, 0..3), (1, 3..6), (2, 6..8)],
-            ),
-            (vec![0, 1, 0], vec![(0, 0..1), (1, 1..2), (0, 2..3)]),
-        ];
-        for (groups, expect) in cases {
-            assert_eq!(runs(&groups).collect::<Vec<_>>(), expect, "{groups:?}");
-        }
+    fn kept_rows_are_a_ranges_set_bits() {
+        let kept = [0b1001_0110, 0, 1 << 31 | 1];
+        let rows = |range: Range<usize>| {
+            let mut cursor = KeptRows::new(&kept, range);
+            core::iter::from_fn(|| cursor.next(&kept)).collect::<Vec<_>>()
+        };
+        assert_eq!(rows(0..96), [1, 2, 4, 7, 64, 95]);
+        assert_eq!(rows(2..65), [2, 4, 7, 64]);
+        assert_eq!(rows(3..64), [4, 7]);
+        assert_eq!(rows(8..95), [64]);
+        assert_eq!(rows(40..40), Vec::<usize>::new());
     }
 
+    /// Runs taken up to a row end there, the run it falls in cut short, and in chunks each end
+    /// where the next begins: the runs and their kept rows as the whole's.
     #[test]
-    fn a_run_ends_and_the_first_begins_wherever_they_fall_in_a_long_batch() {
+    fn runs_cut_and_chunked_keep_their_rows() {
         const X: u32 = NO_GROUP;
-        for len in 1..80 {
-            for p in 0..len {
-                let mut groups = vec![X; len];
-                groups[p] = 0;
-                assert_eq!(runs(&groups).collect::<Vec<_>>(), [(0, p..len)]);
-                if p > 0 {
-                    groups[0] = 1;
-                    let expect = [(1, 0..p), (0, p..len)];
-                    assert_eq!(runs(&groups).collect::<Vec<_>>(), expect, "{len} {p}");
-                }
-            }
-        }
+        let grouped = Grouped::at(&[X, 2, X, 2, 1, X, 1, 2, X, 0], 30, |_| false);
+        let runs = grouped.runs();
+        let rows = |runs: Runs| {
+            let each = runs
+                .each()
+                .map(|(g, rows)| (g, runs.kept_rows(rows).collect()));
+            each.collect::<Vec<(usize, Vec<usize>)>>()
+        };
+        let all = [(2, vec![1, 3]), (1, vec![4, 6]), (2, vec![7]), (0, vec![9])];
+        assert_eq!(rows(runs), all);
+        assert_eq!(rows(runs.upto(6)), [(2, vec![1, 3]), (1, vec![4])]);
+        assert_eq!(rows(runs.upto(4)), [(2, vec![1, 3])]);
+        assert!(rows(runs.upto(0)).is_empty());
+        assert_eq!(runs.upto(6).kept_count(0..6), 3);
+        let chunked: Vec<_> = runs.chunks(3).flat_map(rows).collect();
+        assert_eq!(chunked, all);
     }
 
     #[test]
@@ -2414,6 +2559,62 @@ mod tests {
         };
         assert_eq!((dst[0], value(&spans[0])), (6, b"b".to_vec()));
         assert_eq!((dst[2], value(&spans[1])), (6, b"z".to_vec()));
+    }
+
+    /// Text MINs and MAXes over runs hold the least and greatest of each group's kept values,
+    /// NULLs skipped, whether a run is of a row or of many, from a row within a word; with the
+    /// arena full, they stop at the same kept row, within a run.
+    #[test]
+    fn text_states_over_runs_hold_what_a_row_at_a_time_does() {
+        let aggs = [Agg::MinText, Agg::MaxText];
+        let rw = row_words(&aggs);
+        let (mut rng, mut stopped) = (Rng::new(5), 0);
+        for case in 0..300 {
+            let n = 1 + rng.below(300) as usize;
+            let words: Vec<Vec<u8>> = (0..n)
+                .map(|_| vec![b'a' + rng.below(4) as u8; rng.below(12) as usize])
+                .collect();
+            let words: Vec<&[u8]> = words.iter().map(Vec::as_slice).collect();
+            let (starts, bytes) = text_rows(&words);
+            let present: Vec<u8> = (0..n).map(|_| u8::from(rng.below(5) != 0)).collect();
+            let input = Input::Text {
+                values: TextRows {
+                    starts: &starts,
+                    lengths: None,
+                    bytes: &bytes,
+                },
+                present: &present,
+            };
+            let (dropped, groups) = ([4, 4, 1][case % 3], 1 + rng.below(3));
+            let ids: Vec<u32> = (0..n)
+                .map(|_| match rng.below(dropped) {
+                    0 => NO_GROUP,
+                    _ => rng.below(groups) as u32,
+                })
+                .collect();
+            let (start, room) = (rng.below(64) as usize, [1 << 16, 48][case % 2]);
+            let held = |split: bool| {
+                let grouped = Grouped::at(&ids, start, |_| split);
+                let mut rows = vec![0; groups as usize * rw];
+                let mut c = Columns::of_rows(&Layout::new(&aggs, &[]), &rows, rw);
+                let mut arena = Arena::new(room).unwrap();
+                let applied = c.update_held(&mut arena, grouped.runs(), &[(input, 0); 2]);
+                c.rows(&mut rows, rw);
+                (applied.unwrap(), texts_of(&aggs, &rows, rw, &arena))
+            };
+            let (applied, texts) = held(false);
+            assert_eq!(held(true), (applied, texts.clone()), "case {case}");
+            for (g, held) in texts.iter().enumerate() {
+                let kept = (0..applied).filter(|&i| ids[i] == g as u32 && present[i] != 0);
+                let kept: Vec<Vec<u8>> = kept.map(|i| words[i].to_vec()).collect();
+                let n = kept.len() as u64;
+                let (least, most) = (kept.iter().min().cloned(), kept.iter().max().cloned());
+                assert_eq!(held[..], [(n, least), (n, most)], "case {case}: group {g}");
+            }
+            assert!(room < 1 << 16 || applied == n, "case {case}");
+            stopped += usize::from(applied < n);
+        }
+        assert!(stopped > 10, "{stopped} cases stopped");
     }
 
     #[test]

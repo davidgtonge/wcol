@@ -1,10 +1,9 @@
 use super::*;
-use crate::agg::NO_GROUP;
 use crate::columns::{Columns, Layout, Widths};
 use crate::frame::{self, DecodeError, RawRows};
 use crate::pack::Packing;
 use crate::schema::{Proofs, Schema};
-use crate::testutil::spec;
+use crate::testutil::{runs_of, spec, NO_GROUP};
 
 type Edit = Box<dyn Fn(&mut Vec<u8>)>;
 
@@ -53,7 +52,7 @@ fn alone(aggs: &[Agg], inputs: &[(Input, i8)], rows: usize, row: usize) -> Vec<u
     columns.extend(1);
     let mut groups = vec![NO_GROUP; rows];
     groups[row] = 0;
-    columns.update(&groups, inputs).unwrap();
+    columns.update(runs_of(&groups).runs(), inputs).unwrap();
     let mut state = vec![0; agg::row_words(aggs)];
     columns.row(0, &mut state);
     state

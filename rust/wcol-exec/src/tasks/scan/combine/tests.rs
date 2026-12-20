@@ -547,55 +547,20 @@ fn key_at<'k>(keyed: &'k Keyed, schema: &'k Schema, k: u32) -> Vec<Part<'k>> {
     }
 }
 
-/// A range's kept rows are its set selection bits, from a row within a word to one within
-/// another.
-#[test]
-fn kept_rows_are_a_ranges_set_bits() {
-    let kept = [0b1001_0110, 0, 1 << 31 | 1];
-    let rows = |range: Range<usize>| {
-        let mut cursor = KeptRows::new(&kept, range);
-        std::iter::from_fn(|| cursor.next(&kept)).collect::<Vec<_>>()
-    };
-    assert_eq!(rows(0..96), [1, 2, 4, 7, 64, 95]);
-    assert_eq!(rows(2..65), [2, 4, 7, 64]);
-    assert_eq!(rows(3..64), [4, 7]);
-    assert_eq!(rows(8..95), [64]);
-    assert_eq!(rows(40..40), Vec::<usize>::new());
-}
-
 /// Each kept row points at its key, and kept rows one after another with equal values, NULLs
-/// too, at one key. A dropped row has no group, even after a batch that gave it one.
+/// too, at one key.
 #[test]
 fn kept_rows_point_at_their_keys_and_a_run_at_one() {
-    let catalog = catalog();
-    let job = combine(vec![0], vec![agg(AggKind::CountStar, None, 0)], 4 << 20);
-    let config = config(&job, &catalog, SLOT).unwrap();
     let (schema, inputs, mut keyed) = keying(vec![0], 40);
-    let mut combiner = Combiner::new(config).unwrap();
     let mut rows = Rows::new(40);
     rows.ints = (0..40).map(|r| r / 2).collect();
     let columns = rows.columns();
-    keyed.keep_words(None, 40);
-    assert_eq!(key(&mut keyed, &schema, &inputs, &columns, 0..40), Ok(40));
-    keyed.look_up(&mut combiner).unwrap();
-    assert_eq!(keyed.groups_of(0..40), 40);
-    assert!(keyed.groups[..40].iter().all(|&g| g != NO_GROUP));
     let selection = every_third_dropped(40);
     keyed.keep_words(selection.words(), 40);
     assert_eq!(key(&mut keyed, &schema, &inputs, &columns, 0..40), Ok(40));
-    keyed.look_up(&mut combiner).unwrap();
-    assert_eq!(keyed.groups_of(0..40), 40);
     let mut runs = 0;
     let mut last: Option<(Option<i64>, u32)> = None;
-    for r in 0..40 {
-        if !selection.is_selected(r) {
-            assert_eq!(keyed.groups[r], NO_GROUP, "row {r}");
-            continue;
-        }
-        assert_eq!(
-            keyed.groups[r], keyed.ids[keyed.refs[r] as usize],
-            "row {r}"
-        );
+    for r in (0..40).filter(|&r| selection.is_selected(r)) {
         let value = (r % 5 != 4).then_some(r as i64 / 2);
         let part = value.map_or(Part::Null, Part::Int);
         assert_eq!(key_at(&keyed, &schema, keyed.refs[r]), [part], "row {r}");
@@ -608,33 +573,15 @@ fn kept_rows_point_at_their_keys_and_a_run_at_one() {
     assert_eq!(keyed.n_keys, runs);
 }
 
-/// A combine without a GROUP BY keys no row: of each batch row it holds only the row's group
-/// and its selection bit, and takes the batch's rows all the same.
+/// A combine without a GROUP BY keys no row: of each batch row it holds only its selection
+/// bit.
 #[test]
-fn a_combine_without_keys_holds_a_group_a_row() {
-    let catalog = catalog();
+fn a_combine_without_keys_holds_a_bit_a_row() {
     let job = combine(vec![], vec![agg(AggKind::CountStar, None, 0)], 4 << 20);
-    let config = config(&job, &catalog, SLOT).unwrap();
+    let config = config(&job, &catalog(), SLOT).unwrap();
     let rows = 1 << 16;
     let per_rows = Keyed::bytes(&config, rows) - Keyed::bytes(&config, 0);
-    assert_eq!(per_rows, rows * size_of::<u32>() + rows / 8);
-    let (schema, inputs, mut keyed) = keying_with(vec![], job.aggregates.clone(), rows);
-    let mut combiner = Combiner::new(config).unwrap();
-    let selection = every_third_dropped(rows);
-    keyed.keep_words(selection.words(), rows);
-    let batch = Rows::new(rows);
-    let columns = batch.columns();
-    assert_eq!(
-        key(&mut keyed, &schema, &inputs, &columns, 0..rows),
-        Ok(rows)
-    );
-    keyed.look_up(&mut combiner).unwrap();
-    assert_eq!(keyed.groups_of(0..rows), rows);
-    let kept = (0..rows).filter(|&r| keyed.groups[r] != NO_GROUP).count();
-    assert_eq!(
-        kept,
-        (0..rows).filter(|&r| selection.is_selected(r)).count()
-    );
+    assert_eq!(per_rows, rows / 8);
 }
 
 /// Floats key by value: -0.0 is 0.0, and a NaN, equal to nothing, starts a key of its own.
@@ -851,51 +798,28 @@ fn equal_dictionary_values_share_a_group() {
     assert_eq!(groups, [a, b, a, a, b, a, a, b]);
 }
 
-/// With no key, nothing is keyed but the one empty key, when a row is kept; each row takes the
-/// one group from the selection, from a row within a word, and a dropped row none, even one
-/// that had a group. A combiner with no room for the group stops at the first kept row.
+/// With no key, nothing is keyed but the one empty key, when a row is kept: the batch is one
+/// run, from its first kept row, which may be within a word.
 #[test]
-fn a_keyless_batch_takes_its_one_group_from_the_selection() {
-    let catalog = catalog();
-    let job = combine(vec![], vec![agg(AggKind::CountStar, None, 0)], 4 << 20);
-    let config = config(&job, &catalog, SLOT).unwrap();
+fn a_keyless_batch_is_one_run_from_its_first_kept_row() {
     let (schema, inputs, mut keyed) = keying(vec![], 40);
-    let mut combiner = Combiner::new(config).unwrap();
     let rows = Rows::new(40);
     let columns = rows.columns();
     let selection = every_third_dropped(40);
     keyed.keep_words(selection.words(), 40);
-    keyed.groups[..40].fill(7);
     assert_eq!(key(&mut keyed, &schema, &inputs, &columns, 5..40), Ok(40));
-    assert_eq!(keyed.n_keys, 1);
+    let first = (5..40).find(|&r| selection.is_selected(r)).unwrap();
+    assert_eq!((keyed.n_keys, keyed.heads[0] as usize), (1, first));
     assert_eq!(key_at(&keyed, &schema, 0), Vec::<Part>::new());
-    keyed.look_up(&mut combiner).unwrap();
-    assert_eq!(keyed.groups_of(5..40), 40);
-    let one = keyed.ids[0];
-    for r in 5..40 {
-        let group = if selection.is_selected(r) {
-            one
-        } else {
-            NO_GROUP
-        };
-        assert_eq!(keyed.groups[r], group, "row {r}");
-    }
-    assert_eq!(keyed.groups[..5], [7; 5], "rows before the range");
-    // No row kept: no key, and no group.
+    // No row kept: no key.
     keyed.keep_words(SelectionMask::with_rows(40).words(), 40);
     assert_eq!(key(&mut keyed, &schema, &inputs, &columns, 0..40), Ok(40));
     assert_eq!(keyed.n_keys, 0);
-    keyed.look_up(&mut combiner).unwrap();
-    assert_eq!(keyed.groups_of(0..40), 40);
-    assert!(keyed.groups[..40].iter().all(|&g| g == NO_GROUP));
-    // The first kept row is 3; the combiner gives no group.
     let mut late = SelectionMask::with_rows(40);
     (3..40).for_each(|r| late.set_selected(r, true));
     keyed.keep_words(late.words(), 40);
-    keyed.groups[..40].fill(7);
     assert_eq!(key(&mut keyed, &schema, &inputs, &columns, 0..40), Ok(40));
-    assert_eq!(keyed.groups_of(0..40), 3);
-    assert_eq!(keyed.groups[..3], [NO_GROUP; 3]);
+    assert_eq!((keyed.n_keys, keyed.heads[0]), (1, 3));
 }
 
 /// A segment ends at the row whose key its bytes have no room for; the next takes it on, its

@@ -6,16 +6,16 @@
 //! once, as the schema's tables store it, with its hash, and each kept row points at its run's
 //! key, so a run folds into one group with one lookup. The keys are written a key part at a
 //! time over the segment ([`build`]): packed when no part is a string, canonical otherwise. The combiner gives each key its group ([`Combiner::group_ids`]), then
-//! updates the rows' groups from their values, an aggregate at a time ([`Combiner::update`]), by
-//! these rules for a row: COUNT(*) counts a row; every other aggregate skips a NULL input;
-//! COUNT counts a present value; COUNT(DISTINCT)'s value is the key's last part, and its state
-//! is never read: the reducer counts a pair once when its value is present, so a combiner of
-//! COUNT(DISTINCT)s alone updates nothing and sends counts of 0; SUM, AVG, MIN and MAX take the
-//! value plus the aggregate's offset (`SUM(c + 3)`); approx distinct sketches a number, a float
-//! by its order key.
+//! updates each run's group from its kept rows' values, an aggregate at a time
+//! ([`Combiner::update`]), by these rules for a row: COUNT(*) counts a row; every other
+//! aggregate skips a NULL input; COUNT counts a present value; COUNT(DISTINCT)'s value is the
+//! key's last part, and its state is never read: the reducer counts a pair once when its value
+//! is present, so a combiner of COUNT(DISTINCT)s alone updates nothing and sends counts of 0;
+//! SUM, AVG, MIN and MAX take the value plus the aggregate's offset (`SUM(c + 3)`); approx
+//! distinct sketches a number, a float by its order key.
 //!
 //! With no key, every kept row is in the one group, of the empty key: no row is keyed, and
-//! the rows take their group from the selection in one pass.
+//! the batch is one run from its first kept row.
 //!
 //! Memory is fixed at open. A combiner that
 //! fills mid-batch is flushed, and the batch is taken again from the scanner
@@ -27,8 +27,8 @@ use std::mem::{self, size_of};
 use std::ops::Range;
 
 use wcol_aggregate::agg::{
-    Agg, AggError, FloatEntries, FloatRows, Input, IntEntries, IntRows, TextEntries, TextRows,
-    NO_GROUP,
+    Agg, AggError, FloatEntries, FloatRows, Input, IntEntries, IntRows, KeptRows, Runs,
+    TextEntries, TextRows,
 };
 use wcol_aggregate::arena::Kind;
 use wcol_aggregate::combine::{CombineError, Combiner, CombinerConfig, Forwarded, Wrote};
@@ -279,8 +279,6 @@ struct Keyed {
     /// Each key's group: the first `given` keys have one.
     ids: Box<[u32]>,
     given: usize,
-    /// Each row's group, for the combiner's update: [`NO_GROUP`] for a dropped row.
-    groups: Box<[u32]>,
     /// Room for the lent batch's aggregates' inputs, a batch's at a time ([`inputs`]).
     values: Vec<(Input<'static>, i8)>,
     /// Rows keyed, and keys written and hashed, by this output.
@@ -724,9 +722,9 @@ impl Keyed {
             Self::key_room(config, batch_rows),
             Self::keyed_rows(config, batch_rows),
         );
-        // `kept` and `groups`; `starts` and `refs`; `key_offsets`, `ids` and `heads`, then
-        // `words`, `hashes` and `folds`.
-        let words = batch_rows.div_ceil(32) + batch_rows + rows.div_ceil(32) + rows + 3 * keys + 1;
+        // `kept`; `starts` and `refs`; `key_offsets`, `ids` and `heads`, then `words`, `hashes`
+        // and `folds`.
+        let words = batch_rows.div_ceil(32) + rows.div_ceil(32) + rows + 3 * keys + 1;
         let inputs = config.schema.aggs().len() * size_of::<(Input<'static>, i8)>();
         words * size_of::<u32>() + 3 * keys * size_of::<u64>() + key_bytes + inputs
     }
@@ -749,9 +747,8 @@ impl Keyed {
             hashes: vec![0; keys].into(),
             n_keys: 0,
             refs: vec![NO_KEY; rows].into(),
-            ids: vec![NO_GROUP; keys].into(),
+            ids: vec![0; keys].into(),
             given: 0,
-            groups: vec![NO_GROUP; batch_rows].into(),
             values: Vec::with_capacity(config.schema.aggs().len()),
             stats: KeyingStats::default(),
         }
@@ -814,8 +811,8 @@ impl Keyed {
             return Ok(rows.end);
         };
         if self.key_parts == 0 {
-            // The one key, the empty one.
-            (self.n_keys, self.key_offsets[1]) = (1, 0);
+            // The one key, the empty one, its run from the first kept row.
+            (self.n_keys, self.key_offsets[1], self.heads[0]) = (1, 0, first as u32);
             self.hashes[0] = key_hash(schema, &[]);
             self.stats.keys_built += 1;
             return Ok(rows.end);
@@ -950,8 +947,10 @@ impl Keyed {
         Ok(())
     }
 
-    /// Update the groups of `rows`, keyed in this segment, with their values. Returns the row
-    /// the combiner filled at, if it did: the rows before it are taken, and the rest are not.
+    /// Update the groups of `rows`, keyed in this segment, with their values: a run a key, up
+    /// to the first key without a group, the combiner full. Keys have groups in order, so that
+    /// key's head is where it stops. Returns the row the combiner filled at, if it did: the
+    /// rows before it are taken, and the rest are not.
     fn update(
         &mut self,
         combiner: &mut Combiner,
@@ -959,11 +958,21 @@ impl Keyed {
         columns: Columns<'_, '_>,
         rows: Range<usize>,
     ) -> Result<Option<usize>, Failed> {
-        let stop = self.groups_of(rows.clone());
+        let stop = match self.given < self.n_keys {
+            true => self.heads[self.given] as usize,
+            false => rows.end,
+        };
         let taken = match stop > rows.start {
             true => {
                 let values = agg_inputs(&mut self.values, aggs, columns, rows.start..stop)?;
-                let taken = combiner.update(&self.groups[rows.start..stop], &values);
+                let runs = Runs {
+                    groups: &self.ids[..self.given],
+                    heads: &self.heads[..self.given],
+                    kept: Some(&self.kept),
+                    start: rows.start,
+                    end: stop,
+                };
+                let taken = combiner.update(runs, &values);
                 self.values = emptied(values);
                 taken?
             }
@@ -971,108 +980,6 @@ impl Keyed {
         };
         let at = rows.start + taken;
         Ok((at < rows.end).then_some(at))
-    }
-
-    /// Each of `rows`' group, until the first kept row whose key has none: the table was full.
-    /// Keys have groups in order, so that row is the head of the first key without one.
-    /// Returns the row after the last with one.
-    fn groups_of(&mut self, rows: Range<usize>) -> usize {
-        if self.key_parts == 0 {
-            return self.one_group(rows);
-        }
-        let stop = match self.given < self.n_keys {
-            true => self.heads[self.given] as usize,
-            false => rows.end,
-        };
-        let (kept, refs, ids) = (&self.kept, &self.refs, &self.ids[..self.given]);
-        let groups = &mut self.groups;
-        groups[rows.start..stop].fill(NO_GROUP);
-        // Every kept row before `stop` has a key with a group.
-        for (w, bits) in words(rows.start..stop) {
-            let mut rest = kept[w] & bits;
-            if rest == u32::MAX {
-                let at = w << 5..(w << 5) + 32;
-                for (group, &key) in groups[at.clone()].iter_mut().zip(&refs[at]) {
-                    *group = ids[key as usize];
-                }
-                continue;
-            }
-            while rest != 0 {
-                let row = (w << 5) + rest.trailing_zeros() as usize;
-                rest &= rest - 1;
-                groups[row] = ids[refs[row] as usize];
-            }
-        }
-        stop
-    }
-
-    /// With no key, each of `rows`' group from the selection: the one group, or [`NO_GROUP`]
-    /// for a dropped row. Returns the first kept row if the combiner had no room for the
-    /// group, the rows before it dropped, else the row after `rows`.
-    fn one_group(&mut self, rows: Range<usize>) -> usize {
-        let stop = match self.n_keys > self.given {
-            true => KeptRows::new(&self.kept, rows.clone())
-                .next(&self.kept)
-                .unwrap_or(rows.end),
-            false => rows.end,
-        };
-        let id = match self.given {
-            0 => NO_GROUP,
-            _ => self.ids[0],
-        };
-        let (kept, groups) = (&self.kept, &mut self.groups);
-        groups[rows.start..stop].fill(NO_GROUP);
-        // A word of rows at a time: a whole word kept, as an unfiltered scan's are, at once.
-        for (w, bits) in words(rows.start..stop) {
-            let mut rest = kept[w] & bits;
-            if rest == u32::MAX {
-                groups[w << 5..][..32].fill(id);
-                continue;
-            }
-            while rest != 0 {
-                groups[(w << 5) + rest.trailing_zeros() as usize] = id;
-                rest &= rest - 1;
-            }
-        }
-        stop
-    }
-}
-
-/// The kept rows of a range, in order, by their selection bits: a pass over them costs what
-/// the kept rows do, not every row. Each word is read when reached, so the bits need not stay
-/// borrowed between rows.
-#[derive(Clone)]
-struct KeptRows {
-    word: usize,
-    bits: u32,
-    end: usize,
-}
-
-impl KeptRows {
-    fn new(kept: &[u32], rows: Range<usize>) -> Self {
-        let word = rows.start >> 5;
-        let bits = match rows.is_empty() {
-            true => 0,
-            false => kept[word] & (u32::MAX << (rows.start & 31)),
-        };
-        Self {
-            word,
-            bits,
-            end: rows.end,
-        }
-    }
-
-    fn next(&mut self, kept: &[u32]) -> Option<usize> {
-        while self.bits == 0 {
-            self.word += 1;
-            if self.word << 5 >= self.end {
-                return None;
-            }
-            self.bits = kept[self.word];
-        }
-        let row = (self.word << 5) + self.bits.trailing_zeros() as usize;
-        self.bits &= self.bits - 1;
-        (row < self.end).then_some(row)
     }
 }
 

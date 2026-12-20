@@ -583,7 +583,7 @@ impl DataPage {
             Values::Ids(ids) => ids,
             _ => panic!("dictionary consume on a non-dictionary page"),
         };
-        if matches!(self.definitions, Definitions::Required) {
+        if n_present == rows {
             let mut row = 0usize;
             ids.consume(page, rows, scratch, |op| match op {
                 crate::levels::RunEmit::Repeat { value, count } => {

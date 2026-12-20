@@ -1,7 +1,6 @@
 //! Query planning against a column list. No file format, dictionaries, or execution state.
 
-use super::lower::lower;
-use super::{AggFn, BinOp, Expr, Ident, Query};
+use super::{inline, AggFn, BinOp, Expr, Ident, Query, Written};
 use crate::plan::logical::{Aggregate, Body, Limit, WcolLogicalPlan};
 use wcol_aggregate::CountBound;
 use wcol_exec::kernels::compute::{parses, Regex, Replace};
@@ -74,14 +73,15 @@ const TYPED: &str = "a DATE, TIME, TIMESTAMP, DECIMAL or UUID column";
 /// Plan `query` against `columns`: what it asks of its table, and its result columns, named by
 /// alias or by the expression as DuckDB prints it.
 pub fn plan_query(
-    query: &Query<'_>,
+    query: &Written<'_>,
     columns: &[Column<'_>],
 ) -> Result<(WcolLogicalPlan, Vec<OutputItem>), PlanError> {
-    plan_lowered(&lower(query)?, &query.select, columns)
+    let (query, written) = inline(query)?;
+    plan_lowered(&query, &written, columns)
 }
 
-/// [`plan_query`] of a query in the forms [`lower`] gives, whose result columns are named as
-/// `written`, its SELECT list before lowering, names them.
+/// [`plan_query`] of a query of one table in the forms [`inline`] gives, whose result columns
+/// are named as `written`, its SELECT list before lowering, names them.
 fn plan_lowered<'a>(
     query: &'a Query<'a>,
     written: &[super::SelectItem<'_>],
@@ -1006,7 +1006,7 @@ fn apply(
 
 /// Whether `expr` aggregates: a SELECT item that does is a value of the one group of an
 /// aggregate without GROUP BY.
-fn has_aggregate(expr: &Expr<'_>) -> bool {
+pub(super) fn has_aggregate(expr: &Expr<'_>) -> bool {
     match expr {
         Expr::Agg { .. } => true,
         Expr::Binary { left, right, .. }

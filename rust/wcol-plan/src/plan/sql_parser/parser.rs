@@ -74,25 +74,42 @@ impl<'a> Parser<'a> {
         }
     }
 
-    pub fn parse_query(mut self) -> PResult<Query<'a>> {
+    pub fn parse_query(mut self) -> PResult<Written<'a>> {
         let query = self.parse_select()?;
         let _ = self.eat(TokKind::Semi)?;
         self.expect(TokKind::Eof)?;
         Ok(query)
     }
 
-    pub(super) fn parse_select(&mut self) -> PResult<Query<'a>> {
+    /// `[WITH ...] SELECT ... FROM source ...`, its source a name or a nested query.
+    pub(super) fn parse_select(&mut self) -> PResult<Written<'a>> {
+        let with = self.parse_with()?;
         self.expect(TokKind::KwSelect)?;
         let distinct = self.eat(TokKind::KwDistinct)?;
         let select = self.parse_select_list()?;
 
         self.expect(TokKind::KwFrom)?;
-        let from = self.parse_ident()?;
+        let mut source = if self.eat(TokKind::LParen)? {
+            let query = self.deeper(Self::parse_select)?;
+            self.expect(TokKind::RParen)?;
+            Source::Nested {
+                query: Box::new(query),
+                columns: Vec::new(),
+            }
+        } else {
+            Source::Named(self.parse_ident()?)
+        };
         let alias = if self.eat(TokKind::KwAs)? || self.cur.kind == TokKind::Ident {
             Some(self.parse_ident()?)
         } else {
             None
         };
+        if let Source::Nested { columns, .. } = &mut source {
+            if alias.is_some() && self.cur.kind == TokKind::LParen {
+                *columns = self.parse_names()?;
+            }
+        }
+        let from = Scope { with, source };
 
         // Optional clauses
         let where_ = if self.cur.kind == TokKind::KwWhere {
@@ -150,6 +167,51 @@ impl<'a> Parser<'a> {
             offset,
             limit,
         })
+    }
+
+    /// `WITH name [(columns)] AS (query), ...`, each query able to read those before it; none
+    /// without `WITH`. A recursive one is refused.
+    fn parse_with(&mut self) -> PResult<Vec<Cte<'a>>> {
+        let mut with = Vec::new();
+        if !self.eat_ident_word("with")? {
+            return Ok(with);
+        }
+        if self.cur.kind == TokKind::Ident && self.cur.lex.eq_ignore_ascii_case("recursive") {
+            return Err(ParseError {
+                msg: "WITH RECURSIVE is not supported",
+                at: self.cur.start,
+            });
+        }
+        loop {
+            let name = self.parse_ident()?;
+            let columns = match self.cur.kind {
+                TokKind::LParen => self.parse_names()?,
+                _ => Vec::new(),
+            };
+            self.expect(TokKind::KwAs)?;
+            self.expect(TokKind::LParen)?;
+            let query = self.deeper(Self::parse_select)?;
+            self.expect(TokKind::RParen)?;
+            with.push(Cte {
+                name,
+                columns,
+                query,
+            });
+            if !self.eat(TokKind::Comma)? {
+                return Ok(with);
+            }
+        }
+    }
+
+    /// `(name, ...)`: names for a query's columns.
+    fn parse_names(&mut self) -> PResult<Vec<Ident<'a>>> {
+        self.expect(TokKind::LParen)?;
+        let mut names = vec![self.parse_ident()?];
+        while self.eat(TokKind::Comma)? {
+            names.push(self.parse_ident()?);
+        }
+        self.expect(TokKind::RParen)?;
+        Ok(names)
     }
 
     pub(super) fn parse_create_model(&mut self) -> PResult<Statement<'a>> {
@@ -285,8 +347,7 @@ impl<'a> Parser<'a> {
         let mut items = Vec::new();
         loop {
             let expr = self.parse_expr_bp(0)?;
-            let alias = if self.cur.kind == TokKind::KwAs {
-                self.bump()?;
+            let alias = if self.eat(TokKind::KwAs)? || self.cur.kind == TokKind::Ident {
                 Some(self.parse_ident()?)
             } else {
                 None

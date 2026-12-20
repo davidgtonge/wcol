@@ -20,8 +20,8 @@ use crate::plan::output_plan::{
 use crate::plan::physical_plan::{
     CrossSlot, PhysicalPlannerConfig, Shape, Tables, WcolPhysicalPlan,
 };
-use crate::plan::query_dispatch::plan_query_job;
-use crate::plan::sql_parser::KMeansOptions;
+use crate::plan::query_dispatch::{parse_sql, plan_query_job, sql_error};
+use crate::plan::sql_parser::{inline, KMeansOptions};
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_exec::tasks::finalise::coordinator::CoordinatorStep;
 use wcol_exec::tasks::finalise::json::{encode_result_columns, Print, ResultColumn};
@@ -422,15 +422,10 @@ fn table_objects<'a>(ids: &'a [String], footers: &'a [Arc<Plan>]) -> Vec<(&'a st
         .collect()
 }
 
-/// `FROM` must name the table in `sources`. SQL the parser cannot read is refused, as
-/// planning it refuses it.
+/// The table the query reads must be the one in `sources`. SQL the planner cannot read is
+/// refused, as planning it refuses it.
 fn check_from(sql: &str, table: &str) -> WcolResult<()> {
-    let query = crate::plan::sql_parser::parse_sql_v0(sql).map_err(|err| {
-        WcolError::new(
-            ErrorClass::Refused,
-            format!("sql: {} at {}", err.msg, err.at),
-        )
-    })?;
+    let (query, _) = inline(&parse_sql(sql)?).map_err(sql_error)?;
     if query.from.0 != table {
         return Err(WcolError::new(
             ErrorClass::BadInput,

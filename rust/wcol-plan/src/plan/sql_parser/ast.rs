@@ -2,13 +2,15 @@
 
 use std::borrow::Cow;
 
+/// A SELECT over `From`: a table's name in the query the planner plans, or a [`Scope`] in a
+/// query as written, which [`super::inline`] makes a query of one table.
 #[derive(Debug, Clone, PartialEq)]
-pub struct Query<'a> {
+pub struct Query<'a, From = Ident<'a>> {
     /// `SELECT DISTINCT`, which planning lowers to grouping by the SELECT list.
     pub distinct: bool,
     pub select: Vec<SelectItem<'a>>,
-    pub from: Ident<'a>,
-    /// The name `FROM t AS a` gives the table: columns are named `a.c`, and no longer `t.c`.
+    pub from: From,
+    /// The name `FROM t AS a` gives what it reads: columns are named `a.c`, and no longer `t.c`.
     pub alias: Option<Ident<'a>>,
     pub where_: Option<Expr<'a>>,
     pub group_by: Vec<Expr<'a>>,
@@ -18,13 +20,45 @@ pub struct Query<'a> {
     pub limit: Option<u64>,
 }
 
+/// A query as written: its FROM may name a query of its WITH, or nest one.
+pub type Written<'a> = Query<'a, Scope<'a>>;
+
+/// What a written query reads: its FROM, after the queries its WITH names, which its FROM and
+/// any query nested in it may read, each of them those named before it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Scope<'a> {
+    pub with: Vec<Cte<'a>>,
+    pub source: Source<'a>,
+}
+
+/// `name [(columns)] AS (query)`: a query its WITH names.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Cte<'a> {
+    pub name: Ident<'a>,
+    /// Names for the query's columns, in order; its own names without them.
+    pub columns: Vec<Ident<'a>>,
+    pub query: Written<'a>,
+}
+
+/// What a FROM reads.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Source<'a> {
+    /// A query of a WITH in scope, else a table.
+    Named(Ident<'a>),
+    /// `(query) [AS alias [(columns)]]`, a derived table: the alias is its reader's.
+    Nested {
+        query: Box<Written<'a>>,
+        columns: Vec<Ident<'a>>,
+    },
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Statement<'a> {
-    Query(Query<'a>),
+    Query(Box<Written<'a>>),
     CreateModel {
         name: String,
         options: KMeansOptions,
-        query: Box<Query<'a>>,
+        query: Box<Written<'a>>,
         query_sql: &'a str,
     },
 }

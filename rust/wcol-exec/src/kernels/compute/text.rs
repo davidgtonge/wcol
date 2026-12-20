@@ -196,8 +196,8 @@ impl Growth {
     /// group the rewrite names, at most the match, and the rewrite's own bytes: so with `n`
     /// groups named, at most `max(1, n)` times the value besides the rewrite. It counts each
     /// backslash as a group, so it holds whether or not the rewrite parses. A code point's
-    /// other case is at most half again as long, two bytes for three, and `REPLACE` writes at
-    /// most `to` for each `from` of a value.
+    /// other case is at most half again as long, two bytes for three, `REPLACE` writes at most
+    /// `to` for each `from` of a value, and an affix its own bytes once a value.
     pub fn of(map: &TextMap) -> Self {
         let times = |times, per| Self {
             times,
@@ -217,6 +217,10 @@ impl Growth {
                 times(to.len(), from.len())
             }
             TextMap::Trim | TextMap::Replace { .. } | TextMap::Substring { .. } => times(1, 1),
+            TextMap::Affix { before, after } => Self {
+                text: before.len() + after.len(),
+                ..times(1, 1)
+            },
         }
     }
 
@@ -354,6 +358,10 @@ enum Map {
         skip: usize,
         length: Option<usize>,
     },
+    Affix {
+        before: String,
+        after: String,
+    },
 }
 
 impl Map {
@@ -375,6 +383,10 @@ impl Map {
                     as usize,
                 length: length.map(|length| length as usize),
             },
+            TextMap::Affix { before, after } => Self::Affix {
+                before: before.clone(),
+                after: after.clone(),
+            },
         })
     }
 
@@ -391,6 +403,11 @@ impl Map {
                 let rest = &value[char_start(value, skip)..];
                 let end = length.map_or(rest.len(), |length| char_start(rest, length));
                 out.extend_from_slice(&rest.as_bytes()[..end]);
+            }
+            Self::Affix { before, after } => {
+                out.extend_from_slice(before.as_bytes());
+                out.extend_from_slice(value.as_bytes());
+                out.extend_from_slice(after.as_bytes());
             }
         }
     }
@@ -606,13 +623,22 @@ fn utf8(bytes: &[u8]) -> Result<&str, String> {
     std::str::from_utf8(bytes).map_err(|_| "a text function of text that is not UTF-8".into())
 }
 
+/// Empty `bytes` with room for `most`: a batch larger than any before takes a new buffer, so
+/// its bytes are never copied, and the old one is freed first, so the two are never held at
+/// once. The room is at least a byte, so a batch of empty values points into the buffer: an
+/// unallocated one's address dangles, and glibc's AVX-512 memcmp, comparing two rows' values,
+/// faults on it even for no bytes, suppressed but slowly.
+pub(super) fn make_room(bytes: &mut Vec<u8>, most: usize) {
+    let room = most.max(1);
+    bytes.clear();
+    if bytes.capacity() < room {
+        *bytes = Vec::new();
+        *bytes = Vec::with_capacity(room);
+    }
+}
+
 /// Each of `rows` rows' bytes from `write` into `bytes`, its ends after a 0 into `offsets`:
-/// `write` has the offsets of the rows before it. Room for `most` is made first: a batch
-/// larger than any before takes a new buffer, so its bytes are never copied, and the old one
-/// is freed first, so the two are never held at once. The room is at least a byte, so a batch
-/// of empty values points into the buffer: an unallocated one's address dangles, and glibc's
-/// AVX-512 memcmp, comparing two rows' values, faults on it even for no bytes, suppressed but
-/// slowly.
+/// `write` has the offsets of the rows before it. Room for `most` is made first.
 fn write_rows(
     offsets: &mut [u32],
     bytes: &mut Vec<u8>,
@@ -621,12 +647,7 @@ fn write_rows(
     mut write: impl FnMut(usize, &mut Vec<u8>, &[u32]) -> Result<(), String>,
 ) -> Result<(), String> {
     u32::try_from(most).map_err(|_| "a batch of text past 4 GiB")?;
-    let room = most.max(1);
-    bytes.clear();
-    if bytes.capacity() < room {
-        *bytes = Vec::new();
-        *bytes = Vec::with_capacity(room);
-    }
+    make_room(bytes, most);
     offsets[0] = 0;
     for row in 0..rows {
         let (ends, next) = offsets.split_at_mut(row + 1);

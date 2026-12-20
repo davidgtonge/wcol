@@ -564,6 +564,14 @@ fn maps_give_what_duckdb_does() {
         (substring(3, None), "hello", "llo"),
         (substring(2, Some(0)), "hello", ""),
         (substring(1, Some(2)), "", ""),
+        (
+            TextMap::Affix {
+                before: "social:".into(),
+                after: "!".into(),
+            },
+            "é",
+            "social:é!",
+        ),
     ] {
         assert_eq!(map_text(&map, value), want, "{map:?} {value:?}");
     }
@@ -602,6 +610,10 @@ fn maps_of_rows_and_entries_match_each_value_mapped() {
             length: None,
         },
         regexp("a(.)", r"\1\1"),
+        TextMap::Affix {
+            before: "<".into(),
+            after: "ab>".into(),
+        },
     ];
     let mut rng = Rng(0x2545_f491_4f6c_dd1d);
     for round in 0..200 {

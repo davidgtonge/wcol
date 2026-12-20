@@ -69,6 +69,11 @@ pub enum TextMap {
         start: u32,
         length: Option<u32>,
     },
+    /// `before`, the value, then `after`: `||` of one text column and constants.
+    Affix {
+        before: String,
+        after: String,
+    },
 }
 
 /// `WHEN when THEN then` of a [`ColumnExpr::Case`]: the column whose value a row takes when
@@ -116,6 +121,9 @@ pub enum ColumnExpr {
     CharLength { text: u32 },
     /// Each value of a text column mapped by `map`.
     MapText { text: u32, map: TextMap },
+    /// Its parts' text back to back, NULL where any part is: DuckDB's `||`. A part is text, or
+    /// an integer, which writes its decimal digits as DuckDB casts it to VARCHAR.
+    Concat { parts: Vec<u32> },
     /// `CASE WHEN .. THEN .. ELSE otherwise END`: each row takes the value of the first branch
     /// whose predicates all hold on it, else `otherwise`'s, NULL without one. A predicate on
     /// NULL does not hold. Its values are all of type `of`.
@@ -142,7 +150,8 @@ impl ColumnExpr {
             | Self::Constant(_)
             | Self::Case { .. }
             | Self::Arith { .. }
-            | Self::Compare { .. } => None,
+            | Self::Compare { .. }
+            | Self::Concat { .. } => None,
             Self::Cast { column, .. } | Self::Floor { column } => Some(column),
             Self::TruncMinute { seconds } | Self::MinuteOfHour { seconds } => Some(seconds),
             Self::ByteLength { text } | Self::CharLength { text } | Self::MapText { text, .. } => {
@@ -167,7 +176,13 @@ impl ColumnExpr {
             }
             _ => [None, None],
         };
-        let values = branches.iter().map(|branch| branch.then).chain(otherwise);
+        let parts = match self {
+            Self::Concat { parts } => &parts[..],
+            _ => &[],
+        };
+        let values = (branches.iter().map(|branch| branch.then))
+            .chain(otherwise)
+            .chain(parts.iter().copied());
         let tested = (branches.iter().flat_map(|branch| &branch.when)).flat_map(Predicate::columns);
         (self
             .input()
@@ -179,7 +194,9 @@ impl ColumnExpr {
 
     pub fn ty(&self) -> Type {
         match self {
-            Self::Constant(Value::Text(_)) | Self::MapText { .. } => Type::Text,
+            Self::Constant(Value::Text(_)) | Self::MapText { .. } | Self::Concat { .. } => {
+                Type::Text
+            }
             Self::Case { of, .. } | Self::Arith { of, .. } => *of,
             Self::Floor { .. }
             | Self::Cast {
@@ -216,6 +233,7 @@ const CHAR_LENGTH: u8 = 8;
 const CAST: u8 = 9;
 const FLOOR: u8 = 10;
 const COMPARE: u8 = 11;
+const CONCAT: u8 = 12;
 
 const INT: u8 = 0;
 const TEXT: u8 = 1;
@@ -236,6 +254,7 @@ const UPPER: u8 = 2;
 const TRIM: u8 = 3;
 const REPLACE: u8 = 4;
 const SUBSTRING: u8 = 5;
+const AFFIX: u8 = 6;
 
 fn read_type(cur: &mut &[u8]) -> Result<Type, LogicalWireError> {
     match read_u8(cur)? {
@@ -360,7 +379,19 @@ pub fn encode_computed(computed: &Computed, out: &mut Vec<u8>) {
                     push_var(out, u64::from(start));
                     push_option(out, length);
                 }
+                TextMap::Affix { before, after } => {
+                    out.push(AFFIX);
+                    push_str(out, before);
+                    push_str(out, after);
+                }
             }
+        }
+        ColumnExpr::Concat { parts } => {
+            out.push(CONCAT);
+            push_var(out, parts.len() as u64);
+            parts
+                .iter()
+                .for_each(|&part| push_var(out, u64::from(part)));
         }
         ColumnExpr::Case {
             branches,
@@ -439,8 +470,15 @@ pub fn decode_computed(cur: &mut &[u8]) -> Result<Computed, LogicalWireError> {
                     start: read_var_u32(cur)?,
                     length: read_option(cur)?,
                 },
+                AFFIX => TextMap::Affix {
+                    before: read_str(cur)?,
+                    after: read_str(cur)?,
+                },
                 _ => return Err(LogicalWireError::UnknownTag),
             },
+        },
+        CONCAT => ColumnExpr::Concat {
+            parts: read_var_list(cur, read_var_u32)?,
         },
         CASE => {
             let of = read_type(cur)?;
@@ -544,6 +582,16 @@ mod tests {
                 op: CmpOp::GtEq,
                 left: 5,
                 right: 6,
+            },
+            ColumnExpr::MapText {
+                text: 2,
+                map: TextMap::Affix {
+                    before: "a:".into(),
+                    after: String::new(),
+                },
+            },
+            ColumnExpr::Concat {
+                parts: vec![2, 300, 2],
             },
         ];
         for (id, expr) in (7..).zip(exprs) {

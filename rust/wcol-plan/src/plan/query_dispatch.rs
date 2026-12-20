@@ -157,6 +157,9 @@ fn computed_catalog_column(
         ColumnExpr::Arith { left, right, .. } | ColumnExpr::Compare { left, right, .. } => {
             read(left)?.may_be_null() || read(right)?.may_be_null()
         }
+        ColumnExpr::Concat { ref parts } => (parts.iter()).try_fold(false, |any, &part| {
+            Ok::<_, String>(any || read(part)?.may_be_null())
+        })?,
         _ => false,
     };
     Ok(match may_be_null {

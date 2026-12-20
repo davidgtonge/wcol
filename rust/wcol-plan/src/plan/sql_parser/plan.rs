@@ -458,6 +458,7 @@ fn output_name(expr: &Expr<'_>) -> String {
                 BinOp::Mul => "*",
                 BinOp::Div => "/",
                 BinOp::Rem => "%",
+                BinOp::Concat => "||",
             };
             format!("({} {op} {})", output_name(left), output_name(right))
         }
@@ -503,14 +504,15 @@ impl<'q, 'a> Columns<'q, 'a> {
             Expr::Int(value) => ColumnExpr::Constant(Value::Int(*value)),
             Expr::Str(text) => ColumnExpr::Constant(Value::Text(text.to_string())),
             Expr::Binary { op, left, right } => {
-                let (left, right) = (self.number(left)?, self.number(right)?);
                 let op = match op {
                     BinOp::Add => ArithOp::Add,
                     BinOp::Sub => ArithOp::Sub,
                     BinOp::Mul => ArithOp::Mul,
                     BinOp::Div => ArithOp::Div,
                     BinOp::Rem => ArithOp::Rem,
+                    BinOp::Concat => return self.concat(expr),
                 };
+                let (left, right) = (self.number(left)?, self.number(right)?);
                 // DuckDB's `/` gives a float, of integers too.
                 let of = match (op, self.ty(left), self.ty(right)) {
                     (ArithOp::Div, ..) | (_, Some(Type::Float), _) | (_, _, Some(Type::Float)) => {
@@ -531,6 +533,14 @@ impl<'q, 'a> Columns<'q, 'a> {
                 left: self.number(left)?,
                 right: self.number(right)?,
             },
+            // DuckDB writes an integer's digits, and text is itself.
+            Expr::Cast { expr: value, to } if casts_to_text(*to) => {
+                let id = self.resolve(value)?;
+                if self.ty(id) == Some(Type::Text) {
+                    return Ok(id);
+                }
+                return self.concat(expr);
+            }
             Expr::Cast { expr, to } => ColumnExpr::Cast {
                 column: self.number(expr)?,
                 to: cast_to(*to).ok_or(PlanError::Unsupported(
@@ -631,13 +641,94 @@ impl<'q, 'a> Columns<'q, 'a> {
                 ))
             }
         };
-        if let Some(found) = self.computed.iter().find(|column| column.expr == computed) {
+        self.add(computed)
+    }
+
+    /// The column computing `expr`, added if new.
+    fn add(&mut self, expr: ColumnExpr) -> Result<u32, PlanError> {
+        if let Some(found) = self.computed.iter().find(|column| column.expr == expr) {
             return Ok(found.id);
         }
         let id = u32::try_from(self.table.len() + 1 + self.computed.len())
             .map_err(|_| PlanError::Unsupported("too many columns"))?;
-        self.computed.push(Computed { id, expr: computed });
+        self.computed.push(Computed { id, expr });
         Ok(id)
+    }
+
+    /// The text `expr` joins with `||`, or an integer it casts to text: one text column
+    /// between constants maps its values, once a dictionary entry; others join row by row.
+    fn concat(&mut self, expr: &Expr<'_>) -> Result<u32, PlanError> {
+        let mut parts = Vec::new();
+        self.parts(expr, &mut parts)?;
+        let text = |parts: &[Part]| -> String {
+            (parts.iter())
+                .map(|part| match part {
+                    Part::Text(text) => text.as_str(),
+                    Part::Column(_) => "",
+                })
+                .collect()
+        };
+        let columns: Vec<(usize, u32)> = (parts.iter().enumerate())
+            .filter_map(|(at, part)| match *part {
+                Part::Column(id) => Some((at, id)),
+                Part::Text(_) => None,
+            })
+            .collect();
+        let expr = match columns[..] {
+            [] => ColumnExpr::Constant(Value::Text(text(&parts))),
+            [(at, column)] if self.ty(column) == Some(Type::Text) => {
+                let (before, after) = (text(&parts[..at]), text(&parts[at + 1..]));
+                if before.is_empty() && after.is_empty() {
+                    return Ok(column);
+                }
+                let map = TextMap::Affix { before, after };
+                ColumnExpr::MapText { text: column, map }
+            }
+            _ => {
+                let mut ids = Vec::with_capacity(parts.len());
+                for part in parts {
+                    ids.push(match part {
+                        Part::Column(id) => id,
+                        Part::Text(text) => self.add(ColumnExpr::Constant(Value::Text(text)))?,
+                    });
+                }
+                ColumnExpr::Concat { parts: ids }
+            }
+        };
+        self.add(expr)
+    }
+
+    /// The parts `expr` joins onto `parts`, constants run together: each text or an integer.
+    fn parts(&mut self, expr: &Expr<'_>, parts: &mut Vec<Part>) -> Result<(), PlanError> {
+        match expr {
+            Expr::Binary {
+                op: BinOp::Concat,
+                left,
+                right,
+            } => {
+                self.parts(left, parts)?;
+                self.parts(right, parts)
+            }
+            Expr::Cast { expr: value, to } if casts_to_text(*to) => self.parts(value, parts),
+            Expr::Str(text) => {
+                match parts.last_mut() {
+                    Some(Part::Text(last)) => last.push_str(text),
+                    _ if text.is_empty() => {}
+                    _ => parts.push(Part::Text(text.to_string())),
+                }
+                Ok(())
+            }
+            _ => {
+                let id = self.resolve(expr)?;
+                match self.ty(id) {
+                    Some(Type::Int | Type::Text) => {
+                        parts.push(Part::Column(id));
+                        Ok(())
+                    }
+                    _ => Err(PlanError::Unsupported("|| of a float, truth or date")),
+                }
+            }
+        }
     }
 
     /// [`Self::resolve`] of an expression that must be of `kind`, and plain: a function of a
@@ -695,6 +786,19 @@ impl<'q, 'a> Columns<'q, 'a> {
 }
 
 /// What DuckDB's type `to` is, of those a cast of a number makes.
+/// A part of a `||`: constant text, or a column of text or integers.
+enum Part {
+    Text(String),
+    Column(u32),
+}
+
+/// Whether a cast to type `to` is DuckDB's VARCHAR, by one of its names.
+fn casts_to_text(Ident(to): Ident<'_>) -> bool {
+    ["varchar", "text", "string", "char", "bpchar"]
+        .iter()
+        .any(|name| to.eq_ignore_ascii_case(name))
+}
+
 fn cast_to(Ident(to): Ident<'_>) -> Option<CastTo> {
     match to.to_ascii_lowercase().as_str() {
         "integer" | "int" | "int4" | "signed" => Some(CastTo::Int32),
@@ -1025,6 +1129,7 @@ fn group_operand(
                 BinOp::Mul => ValueOp::Mul,
                 BinOp::Div => ValueOp::Div,
                 BinOp::Rem => return Err(PlanError::Unsupported("% over aggregates")),
+                BinOp::Concat => return Err(PlanError::Unsupported("|| over aggregates")),
             };
             (op, left, right)
         }
@@ -2289,6 +2394,44 @@ mod tests {
             "SELECT CAST(SUM(Income) AS BIGINT) FROM hits",
             "SELECT SUM(Income) % 2 FROM hits",
             "SELECT CASE WHEN Income > 1 THEN Income / 2 END, COUNT(*) FROM hits GROUP BY 1",
+        ] {
+            assert!(matches!(plan(sql), Err(PlanError::Unsupported(_))), "{sql}");
+        }
+    }
+
+    /// `||` of one text column and constants maps the column's values, the constants run
+    /// together; of more columns, or an integer, it joins them row by row. An integer cast to
+    /// text joins it alone, and text cast to text is itself. Of a float, or over aggregates,
+    /// it is refused.
+    #[test]
+    fn joined_text_is_a_map_or_a_join() {
+        let planned = plan(
+            "SELECT 'a' || URL || 'b' || 'c' AS u, CAST(Income AS VARCHAR) || '/' || URL AS j, \
+             CAST(Income AS TEXT) AS i, URL::VARCHAR || '' AS same, COUNT(*) FROM hits \
+             GROUP BY u, j, i, same",
+        )
+        .unwrap();
+        let exprs: Vec<_> = planned.computed.iter().map(|c| c.expr.clone()).collect();
+        let map = TextMap::Affix {
+            before: "a".into(),
+            after: "bc".into(),
+        };
+        let concat = |parts: &[u32]| ColumnExpr::Concat {
+            parts: parts.to_vec(),
+        };
+        assert_eq!(
+            exprs,
+            [
+                ColumnExpr::MapText { text: 2, map },
+                ColumnExpr::Constant(Value::Text("/".into())),
+                concat(&[1, 5, 2]),
+                concat(&[1]),
+            ]
+        );
+        assert_eq!(planned.aggregate().unwrap().group_by, vec![4, 6, 7, 2]);
+        for sql in [
+            "SELECT CAST(Income / 2 AS VARCHAR), COUNT(*) FROM hits GROUP BY 1",
+            "SELECT SUM(Income) || 'x' FROM hits",
         ] {
             assert!(matches!(plan(sql), Err(PlanError::Unsupported(_))), "{sql}");
         }

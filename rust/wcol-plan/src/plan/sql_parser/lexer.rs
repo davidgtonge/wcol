@@ -21,6 +21,8 @@ pub(super) enum TokKind {
     Percent,
     /// `::`, a cast.
     DoubleColon,
+    /// `||`, text joined.
+    Concat,
     Eq,
     Ne, // <> or !=
     Lt,
@@ -165,6 +167,10 @@ impl<'a> Lexer<'a> {
             b':' if self.peek_byte() == Some(b':') => {
                 self.i += 1;
                 TokKind::DoubleColon
+            }
+            b'|' if self.peek_byte() == Some(b'|') => {
+                self.i += 1;
+                TokKind::Concat
             }
             b'-' => {
                 // could be negative int; we treat '-' as token, parser can handle unary if desired

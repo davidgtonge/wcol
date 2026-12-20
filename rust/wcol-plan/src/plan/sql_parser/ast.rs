@@ -200,6 +200,8 @@ pub enum BinOp {
     Mul,
     Div,
     Rem,
+    /// `||`: text joined.
+    Concat,
 }
 
 use wcol_predicate::CmpOp;

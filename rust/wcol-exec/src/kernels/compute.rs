@@ -22,9 +22,11 @@ use crate::program::compute::{Branch, ColumnExpr, Computed, TextMap, Type, Value
 use crate::program::row_id::{row_id, RowPosition};
 
 mod case;
+mod concat;
 mod number;
 mod text;
 use case::Case;
+use concat::{Concat, DIGITS};
 use number::Number;
 pub use text::{parses, Growth, Regex, Replace, REGEX_BYTES};
 use text::{seen_bytes, Text, TextView};
@@ -92,6 +94,14 @@ fn bounds(computed: &[Computed], limits: Limits) -> Vec<Bound> {
                     rows: sum.rows.saturating_add(value.rows),
                     dictionary: sum.dictionary.saturating_add(value.dictionary),
                 }),
+            // An integer part writes at most its digits; the bound does not know which parts
+            // the scan reads are integers, so it takes the larger.
+            ColumnExpr::Concat { parts } => Bound {
+                rows: (parts.iter())
+                    .map(|&part| of(part).rows.max(limits.batch_rows * DIGITS))
+                    .fold(0, usize::saturating_add),
+                dictionary: 0,
+            },
             _ => Bound::default(),
         };
         bounds.push(bound);
@@ -113,6 +123,7 @@ enum Kind {
     Text(Box<Text>),
     Case(Box<Case>),
     Number(Box<Number>),
+    Concat(Box<Concat>),
     /// The same text on every row: each row's id 0, of a dictionary of it alone, which takes
     /// each batch's scope.
     Word {
@@ -203,6 +214,9 @@ impl Computing {
                     };
                     Kind::Number(Box::new(Number::new(expr, catalog, constant, batch_rows)?))
                 }
+                ColumnExpr::Concat { parts } => {
+                    Kind::Concat(Box::new(Concat::new(parts, batch_rows, bound.rows)))
+                }
                 // A constant's rows are written once, here.
                 ColumnExpr::Constant(Value::Int(value)) => {
                     Kind::Int(Ints::new(expr, *value, batch_rows))
@@ -242,7 +256,7 @@ impl Computing {
     /// its predicates a byte for each entry of their columns' dictionaries, and a mask of the
     /// rows left. A mapped text column holds the most its map writes of its input's rows or
     /// dictionary; a replacement's pattern takes at most [`REGEX_BYTES`] and its table of a
-    /// batch's values [`seen_bytes`].
+    /// batch's values [`seen_bytes`]. A `||` holds its parts' rows back to back, and a mask.
     pub fn bytes_for(computed: &[Computed], limits: Limits) -> usize {
         let Limits {
             batch_rows,
@@ -291,6 +305,8 @@ impl Computing {
                     of: Type::Int | Type::Float,
                     ..
                 } => ints.saturating_add(tests(branches)),
+                ColumnExpr::Concat { .. } => (texts + words_for(batch_rows) * size_of::<u32>())
+                    .saturating_add(bound.rows.max(1)),
                 ColumnExpr::Case {
                     branches,
                     of: Type::Text,
@@ -334,6 +350,9 @@ impl Computing {
                 })?,
                 (Kind::Number(number), _) => with_lent(&mut self.room, done, batch, |lent| {
                     number.compute(id, lent, selected, nulls)
+                })?,
+                (Kind::Concat(concat), _) => with_lent(&mut self.room, done, batch, |lent| {
+                    concat.compute(id, lent, selected, nulls)
                 })?,
                 (Kind::Word { dictionary, .. }, _) => dictionary.scope = batch.dict_scope,
             }
@@ -441,6 +460,7 @@ fn view<'a>(
         },
         Kind::Case(case) => case.view(id, rows, nulls),
         Kind::Number(number) => number.view(id, rows, nulls),
+        Kind::Concat(concat) => concat.view(id, rows, nulls),
         Kind::Word { ids, dictionary } => dict((&ids[..rows], nulls), dictionary),
     })
 }
@@ -477,7 +497,8 @@ impl Ints {
                 | ColumnExpr::Cast { .. }
                 | ColumnExpr::Floor { .. }
                 | ColumnExpr::Compare { .. }
-                | ColumnExpr::TruncMinute { .. },
+                | ColumnExpr::TruncMinute { .. }
+                | ColumnExpr::Concat { .. },
                 _,
             ) => Err(format!("computed column {id} is not an integer expression")),
             (_, None) => Err(format!("computed column {id} has no input")),

@@ -146,7 +146,11 @@ fn expr_bytes(expr: &ColumnExpr) -> usize {
                 pattern: a,
                 replacement: b,
             }
-            | TextMap::Replace { from: a, to: b } => a.len() + b.len(),
+            | TextMap::Replace { from: a, to: b }
+            | TextMap::Affix {
+                before: a,
+                after: b,
+            } => a.len() + b.len(),
             TextMap::Lower | TextMap::Upper | TextMap::Trim | TextMap::Substring { .. } => 0,
         },
         ColumnExpr::Case { branches, .. } => {
@@ -156,6 +160,7 @@ fn expr_bytes(expr: &ColumnExpr) -> usize {
             vec_bytes(branches) + branches.iter().map(branch).sum::<usize>()
         }
         ColumnExpr::Constant(Value::Text(text)) => text.len(),
+        ColumnExpr::Concat { parts } => vec_bytes(parts),
         ColumnExpr::RowId
         | ColumnExpr::Constant(Value::Int(_))
         | ColumnExpr::Arith { .. }

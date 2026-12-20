@@ -18,6 +18,7 @@ use wcol_data::{
 };
 
 use super::read_column;
+use super::text::make_room;
 use crate::kernels::filter::BatchFilter;
 use crate::program::compute::{Branch, Type};
 
@@ -107,22 +108,13 @@ impl Case {
         nulls: &mut [u8],
     ) -> Result<(), String> {
         let rows = batch.row_count;
-        let words = words_for(rows);
         let Self {
             whens,
             values,
             rest,
             rows: out,
         } = self;
-        rest.clear();
-        match selected {
-            Some(selected) => {
-                rest.extend_from_slice(&selected[..selected.len().min(words)]);
-                rest.resize(words, 0);
-            }
-            None => rest.resize(words, u32::MAX),
-        }
-        clear_tail(rest, rows);
+        kept_rows(rest, selected, rows);
         for when in whens.iter_mut() {
             let took = when.select(batch, Some(rest))?;
             rest.iter_mut()
@@ -234,26 +226,10 @@ impl Text {
             })
             .map_err(needs)?;
         }
-        let mut end = 0usize;
-        for offset in &mut offsets[1..] {
-            end += *offset as usize;
-            *offset = end as u32;
-        }
-        if end > self.most || u32::try_from(end).is_err() {
-            return Err(format!(
-                "CASE column {column}'s text of {end} bytes is past its {}",
-                self.most
-            ));
-        }
-        // A batch larger than any before takes a new buffer, the old one freed first. The
-        // room is at least a byte, as `write_rows` explains.
-        let room = end.max(1);
-        self.bytes.clear();
-        if self.bytes.capacity() < room {
-            self.bytes = Vec::new();
-            self.bytes = Vec::with_capacity(room);
-        }
-        self.bytes.resize(end, 0);
+        let most = self.most;
+        summed(offsets, &mut self.bytes, most).map_err(|end| {
+            format!("CASE column {column}'s text of {end} bytes is past its {most}")
+        })?;
         let (offsets, bytes) = (&*offsets, &mut self.bytes);
         for at in 0..count {
             each_text(value(at)?, taken(at), |row, text, _| {
@@ -312,9 +288,39 @@ impl Text {
     }
 }
 
+/// The words of the rows of `rows` that `selected` keeps (all without) into `mask`.
+pub(super) fn kept_rows(mask: &mut Vec<u32>, selected: Option<&[u32]>, rows: usize) {
+    let words = words_for(rows);
+    mask.clear();
+    match selected {
+        Some(selected) => {
+            mask.extend_from_slice(&selected[..selected.len().min(words)]);
+            mask.resize(words, 0);
+        }
+        None => mask.resize(words, u32::MAX),
+    }
+    clear_tail(mask, rows);
+}
+
+/// Each row's length in `offsets`, after its leading 0, summed into its end, and `bytes` the
+/// room for them all, of their length ([`make_room`]); or the bytes in all, past `most`.
+pub(super) fn summed(offsets: &mut [u32], bytes: &mut Vec<u8>, most: usize) -> Result<(), usize> {
+    let mut end = 0usize;
+    for offset in &mut offsets[1..] {
+        end += *offset as usize;
+        *offset = end as u32;
+    }
+    if end > most || u32::try_from(end).is_err() {
+        return Err(end);
+    }
+    make_room(bytes, end);
+    bytes.resize(end, 0);
+    Ok(())
+}
+
 /// Each integer row of `column` that `mask` marks, as `put` takes it: its row, value (0 when
 /// NULL) and presence.
-fn each_int(
+pub(super) fn each_int(
     column: WcolColumn<'_>,
     mask: &[u32],
     mut put: impl FnMut(usize, i64, u8),
@@ -362,7 +368,7 @@ fn each_int(
 
 /// Each text row of `column` that `mask` marks, as `put` takes it: its row, text (empty when
 /// NULL) and presence.
-fn each_text(
+pub(super) fn each_text(
     column: WcolColumn<'_>,
     mask: &[u32],
     mut put: impl FnMut(usize, &[u8], u8),

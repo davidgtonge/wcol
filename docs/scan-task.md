@@ -1040,6 +1040,13 @@ exchanges as for any column. Scan wire version 3.
   most the rewrite can write (the value's bytes outside the match and each group named, each
   at most the match, and the rewrite's own bytes once a row), and a larger batch frees the
   old buffer before it takes a new one.
+- `a || b` joins text, and integers, whose decimal digits DuckDB writes for
+  `CAST(x AS VARCHAR)`: constants around one text column are a map of it (`TextMap::Affix`),
+  so a dictionary's entries are mapped once each; others are a `ColumnExpr::Concat` of their
+  parts (`kernels/compute/concat.rs`), NULL where a part is, which writes plain rows in two
+  passes, each row's length and then its bytes, into a buffer grown at most once a batch. Its
+  floor counts each part's most, or an integer's 20 digits, whichever is more, since it does
+  not know which columns the scan reads are integers. Text cast to text is itself.
 - A constant is written once when the scan opens: an integer on every row, or text as a
   dictionary of one entry that every row's id picks, under each batch's scope.
 - `CASE WHEN p1 THEN v1 WHEN p2 THEN v2 ... ELSE v END` (`kernels/compute/case.rs`, Q39 and

@@ -580,8 +580,8 @@ impl<'a> Parser<'a> {
         parsed
     }
 
-    // Pratt parser of + and -, then *, / and %, which bind tighter (left-assoc); a cast `::`
-    // binds tighter still.
+    // Pratt parser of ||, then + and -, then *, / and %, each binding tighter (left-assoc); a
+    // cast `::` binds tighter still.
     fn parse_binary(&mut self, min_bp: u8) -> PResult<Expr<'a>> {
         let mut lhs = self.parse_primary()?;
         while self.eat(TokKind::DoubleColon)? {
@@ -599,6 +599,7 @@ impl<'a> Parser<'a> {
                 TokKind::Star => (BinOp::Mul, 3, 4),
                 TokKind::Slash => (BinOp::Div, 3, 4),
                 TokKind::Percent => (BinOp::Rem, 3, 4),
+                TokKind::Concat => (BinOp::Concat, 0, 1),
                 _ => break,
             };
             if l_bp < min_bp {

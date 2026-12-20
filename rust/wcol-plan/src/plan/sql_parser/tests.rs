@@ -437,6 +437,25 @@ fn casts_bind_tighter_than_arithmetic() {
 }
 
 #[test]
+fn concat_binds_looser_than_arithmetic() {
+    let q = parse_sql_v0("SELECT 'a' || b + 1 || -c FROM t").unwrap();
+    let binary = |op, left, right| Expr::Binary {
+        op,
+        left: Box::new(left),
+        right: Box::new(right),
+    };
+    let (b, c) = (Expr::Ident(Ident("b")), Expr::Ident(Ident("c")));
+    let joined = binary(
+        BinOp::Concat,
+        Expr::Str("a".into()),
+        binary(BinOp::Add, b, Expr::Int(1)),
+    );
+    let negated = binary(BinOp::Sub, Expr::Int(0), c);
+    assert_eq!(q.select[0].expr, binary(BinOp::Concat, joined, negated));
+    assert!(parse_sql_v0("SELECT a | b FROM t").is_err());
+}
+
+#[test]
 fn date_literal_is_its_string() {
     let q = parse_sql_v0("SELECT COUNT(*) FROM t WHERE EventDate >= DATE '2013-07-01'").unwrap();
     let Some(Expr::Compare { right, .. }) = &q.where_ else {

@@ -54,14 +54,14 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
     (
         "text functions, and text expressions in WHERE or a row query",
         &[
-            "E11", "E14", "E15", "E16", "E17", "E18", "F50", "F51", "F52", "F53", "F54", "F55",
+            "E14", "E15", "E16", "E17", "E18", "F50", "F51", "F52", "F53", "F54", "F55",
         ],
     ),
     (
         "date and time functions and literals",
         &["E29", "E30", "E31", "E32", "F59", "F60", "F61", "F62"],
     ),
-    ("casts", &["E33", "F63", "F64"]),
+    ("casts in WHERE", &["F63", "F64"]),
     (
         "coalesce, nullif, hash and abs",
         &["E25", "E26", "E34", "E42"],
@@ -123,9 +123,9 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
         &["F12", "F12b", "F31", "F31b", "F31c", "F31d"],
     ),
     (
-        "randomized ClickBench queries of scalar expressions alone: ||, CAST to VARCHAR, \
-         comparisons of text, floats in CASE, and predicates of expressions in WHERE",
-        &["Ra061", "Ra083", "Rb057", "Rb074", "Rb100"],
+        "randomized ClickBench queries of scalar expressions alone: comparisons of text, \
+         expressions of keys, floats in CASE, and predicates of expressions in WHERE",
+        &["Rb057", "Rb074", "Rb100"],
     ),
     (
         "randomized ClickBench queries that read a CTE or derived table that groups or limits its \

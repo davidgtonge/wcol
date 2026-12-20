@@ -219,6 +219,10 @@ impl ParquetMetadataCatalog {
                 (column(text).1, None)
             }
             ColumnExpr::MapText { text, .. } => (column(text).1, None),
+            ColumnExpr::Concat { ref parts } => {
+                let product = |product: u64, &part| product.checked_mul(column(part).1?);
+                (parts.iter().try_fold(1, product), None)
+            }
         };
         let physical = match expr.ty() {
             Type::Text => physical_type::BYTE_ARRAY,

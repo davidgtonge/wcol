@@ -1,0 +1,99 @@
+name: Frozen lab
+
+# Lab, not for merge (branch frozen-agg-lab): every aggregation mode of one native_bench, config
+# after config for each query on one runner, on full hits (scripts/frozen-lab/run.sh), arm64
+# under perf stat; then ClickHouse on the same queries, its adaptive aggregator on and off
+# (scripts/frozen-lab/clickhouse.py).
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+  workflow_dispatch:
+
+concurrency:
+  group: frozen-lab-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  lab:
+    name: lab (${{ matrix.arch }})
+    if: github.event_name == 'workflow_dispatch' || github.head_ref == 'frozen-agg-lab'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: x86-64
+            events: task-clock,page-faults,context-switches
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+            events: cycles,instructions,cache-references,cache-misses,branch-misses,LLC-loads,LLC-load-misses,task-clock,page-faults
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 175
+    env:
+      HITS_URL: https://datasets.clickhouse.com/hits_compatible/hits.parquet
+      CB: https://raw.githubusercontent.com/ClickHouse/ClickBench/02db0414c11dc80c7cdacdfd8825e830b7662b73
+      QUERIES: Q4,Q8,Q9,Q15,Q32,Q33,Q35
+    steps:
+      - uses: actions/checkout@v4
+      - name: Machine
+        run: |
+          mkdir -p lab-out
+          { nproc; free -g; df -h "$RUNNER_TEMP"; lscpu; uname -a; git log --oneline -1; } | tee lab-out/machine.txt
+          lscpu | grep 'Model name'
+      - name: perf
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq linux-tools-common "linux-tools-$(uname -r)" || sudo apt-get install -y -qq linux-tools-common linux-tools-generic
+          sudo sysctl -w kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0
+          perf stat -x, -e ${{ matrix.events }} -- true 2>&1 | tee lab-out/perf-check.txt
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
+          shared-key: native-bench-${{ matrix.arch }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install
+        run: npm ci
+      - name: Build native_bench
+        working-directory: rust
+        run: |
+          cargo build --release -p wcol --features native,alloc-track-native --bin native_bench
+          cp target/release/native_bench "$RUNNER_TEMP/nb"
+      - name: Full hits
+        run: |
+          curl -fsSL --retry 5 --retry-all-errors -o "$RUNNER_TEMP/hits.parquet" "$HITS_URL"
+          stat -c %s "$RUNNER_TEMP/hits.parquet"
+      - name: WCOL modes
+        env:
+          NB: ${{ runner.temp }}/nb
+          SPILL_ROOT: ${{ runner.temp }}/spill
+          PERF_EVENTS: ${{ matrix.events }}
+          RUNS: "3"
+          REPS: "1"
+        run: CONFIGS="$(cat scripts/frozen-lab/configs.txt)" bash scripts/frozen-lab/run.sh "$RUNNER_TEMP/hits.parquet" lab-out
+      - name: ClickHouse (as ClickBench's clickhouse-parquet)
+        if: ${{ !cancelled() }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/ch" && cd "$RUNNER_TEMP/ch"
+          curl -fsSL --retry 10 --retry-delay 30 --retry-all-errors https://clickhouse.com/ | sh
+          ./clickhouse --version | tee "$GITHUB_WORKSPACE/lab-out/clickhouse-version.txt"
+          for f in config.yaml users.yaml create.sql queries.sql; do curl -fsSL "$CB/clickhouse-parquet/$f" -o "$f"; done
+          mkdir -p server-data/user_files config.d
+          for log in query_log processors_profile_log; do
+            printf '%s:\n    database: system\n    table: %s\n    flush_interval_milliseconds: 1000\n' "$log" "$log"
+          done > config.d/logs.yaml
+          ln -sf "$RUNNER_TEMP/hits.parquet" server-data/user_files/hits.parquet
+          setsid nohup ./clickhouse server --config-file=config.yaml --pid-file=server-data/clickhouse.pid > server-data/stdout.log 2>&1 < /dev/null &
+          for i in $(seq 1 300); do ./clickhouse client --query "SELECT 1" >/dev/null 2>&1 && break; sleep 0.5; done
+          ./clickhouse client < create.sql
+          CH="$RUNNER_TEMP/ch" OUT="$GITHUB_WORKSPACE/lab-out" python3 "$GITHUB_WORKSPACE/scripts/frozen-lab/clickhouse.py"
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: lab-${{ matrix.arch }}
+          path: lab-out/

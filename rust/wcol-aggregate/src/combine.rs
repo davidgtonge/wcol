@@ -130,6 +130,8 @@ pub struct CombineStats {
     pub flushes: u64,
     /// Encoded frames taken by the host.
     pub sent: FrameStats,
+    /// Lab: the Raw frames among them.
+    pub raw: FrameStats,
     /// The table at its fullest, and the partition sort's ids. Nothing while forwarding from
     /// open; a table dropped for forwarding is counted as it was.
     pub table: TableMemory,
@@ -144,6 +146,7 @@ impl CombineStats {
         self.appended += other.appended;
         self.flushes += other.flushes;
         self.sent.absorb(other.sent);
+        self.raw.absorb(other.raw);
         self.table.absorb(other.table);
     }
 }
@@ -975,6 +978,7 @@ impl Combiner {
         let passed = core::mem::take(&mut self.passed);
         let len = frame::close_raw(out, &self.config.schema, room, held, passed);
         self.stats.sent.note(len, held.rows);
+        self.stats.raw.note(len, held.rows);
         Ok(Wrote::Frame { partition, len })
     }
 }

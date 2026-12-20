@@ -737,7 +737,10 @@ impl GroupTable {
     /// Lab: index at most `groups` groups, in an index sized for them, while the rest of the
     /// table's room takes groups [`GroupTable::freeze`] appends. The table is empty.
     pub(crate) fn cap_index(&mut self, groups: usize) -> Result<(), ConfigError> {
-        assert!(self.is_empty(), "capped the index of a table holding groups");
+        assert!(
+            self.is_empty(),
+            "capped the index of a table holding groups"
+        );
         let groups = groups.clamp(1, self.groups);
         self.index = Index {
             tags: Vec::new(),
@@ -751,7 +754,11 @@ impl GroupTable {
     /// Lab: stop indexing. The groups held stay found by key; a key none of them holds is
     /// inserted unindexed.
     pub(crate) fn freeze(&mut self) {
-        debug_assert_eq!(self.find, Find::ByKey, "froze a table that does not find by key");
+        debug_assert_eq!(
+            self.find,
+            Find::ByKey,
+            "froze a table that does not find by key"
+        );
         self.find = Find::Frozen { indexed: self.len };
     }
 

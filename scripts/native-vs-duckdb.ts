@@ -75,6 +75,8 @@ const GIB = 1024 ** 3;
 const RUNS = Number(process.env.RUNS ?? 2);
 const THREADS = Number(process.env.THREADS ?? 4);
 const IO_THREADS = process.env.IO_THREADS;
+/** Lab (`frozen-agg-lab`): planner hints for every job, as `native_bench --hints` takes them. */
+const HINTS = process.env.HINTS;
 const BUDGET_GIB = Number(process.env.BUDGET_GIB ?? 2);
 const KILL_GIB = Number(process.env.KILL_GIB ?? 6);
 const DUCKDB = process.env.DUCKDB !== "skip";
@@ -394,6 +396,7 @@ for (const query of queries) {
       file,
       ...["--runs", String(RUNS), "--nodes", String(THREADS), "--threads", String(THREADS), "--memory", String(budgetBytes)],
       ...(IO_THREADS === undefined ? [] : ["--io", IO_THREADS]),
+      ...(HINTS === undefined ? [] : ["--hints", HINTS]),
     ],
     JSON.stringify(query) + "\n",
     fresh(wcolTemp),
@@ -424,7 +427,7 @@ for (const query of queries) {
     granted_bytes: number;
     task_kind: string[];
   };
-  const runs = report.runs as (Run & { pipeline: { combine: unknown; reduce: unknown } })[];
+  const runs = report.runs as (Run & { pipeline: { combine: unknown; reduce: unknown; scan: unknown; keying: unknown } })[];
   const fastest = runs.reduce((best, run) => (run.ms < best.ms ? run : best));
 
   const script = [
@@ -472,6 +475,9 @@ for (const query of queries) {
       // The fastest run's combiner and reducer traffic, the reducers' spill counters among it.
       combine: fastest.pipeline.combine,
       reduce: fastest.pipeline.reduce,
+      // Lab: the scans' time by step and their keying.
+      scan: fastest.pipeline.scan,
+      keying: fastest.pipeline.keying,
     },
     duckdb: {
       status: duckStatus,

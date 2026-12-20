@@ -1,0 +1,13 @@
+main|WCOL_LAB_COMBINE=adaptive WCOL_LAB_REDUCE=today|
+local|WCOL_LAB_COMBINE=local|
+forward|WCOL_LAB_COMBINE=forward|
+runs|WCOL_LAB_COMBINE=runs|
+frozen1k|WCOL_LAB_COMBINE=frozen:1024|
+frozen4k|WCOL_LAB_COMBINE=frozen:4096|
+frozen16k|WCOL_LAB_COMBINE=frozen:16384|
+defer64k|WCOL_LAB_REDUCE=deferred:65536|
+defer16k|WCOL_LAB_REDUCE=deferred:16384|
+runs-defer64k|WCOL_LAB_COMBINE=runs WCOL_LAB_REDUCE=deferred:65536|
+frozen4k-defer64k|WCOL_LAB_COMBINE=frozen:4096 WCOL_LAB_REDUCE=deferred:65536|
+main-r32|WCOL_LAB_COMBINE=adaptive|{"hashReducers":32}
+defer64k-r32|WCOL_LAB_REDUCE=deferred:65536|{"hashReducers":32}

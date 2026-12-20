@@ -1,0 +1,139 @@
+/**
+ * Every chart and the report, from the recorded results alone (docs/matrix.md):
+ *
+ *   npm run matrix:report        # node scripts/matrix/report.ts [results dir] [out dir]
+ *
+ * Reads every `*.jsonl` under `benchmarks/results`, checks each record (`schema.ts`), and writes
+ * `benchmarks/charts/<section>/*.svg` and `benchmarks/README.md`: a section a machine the matrix
+ * ran on, and one for each imported run. Nothing is rerun, and the
+ * same results give the same files byte for byte.
+ */
+import fs from "node:fs";
+import path from "node:path";
+import { ROOT } from "../harness.ts";
+import { CHARTS, cpuLabel } from "./charts.ts";
+import { parseResults, QUERIES, type Result, type Status } from "./schema.ts";
+import { pointsOf, speedups, type Point } from "./summary.ts";
+import { bytes, seconds } from "./svg.ts";
+
+const resultsDir = path.resolve(process.argv[2] ?? path.join(ROOT, "benchmarks/results"));
+const outDir = path.resolve(process.argv[3] ?? path.join(ROOT, "benchmarks"));
+
+const results: Result[] = fs
+  .readdirSync(resultsDir)
+  .filter((name) => name.endsWith(".jsonl"))
+  .sort()
+  .flatMap((name) => parseResults(fs.readFileSync(path.join(resultsDir, name), "utf8"), name));
+const points = pointsOf(results);
+
+/** A section's points: a machine the matrix ran on and one dataset; an imported run on its own
+ * (its runners' CPUs differ from job to job, and its method from the matrix's). */
+const sectionOf = (point: Point) => {
+  const source = point.records[0]!.source;
+  return source.kind === "import" ? `ci-${point.run.replace(/^ci-/, "")}` : `${point.host}-${point.dataset}`;
+};
+const sections = [...new Set(points.map(sectionOf))].sort((a, b) => (a.startsWith("ci-") === b.startsWith("ci-") ? (a < b ? -1 : 1) : a.startsWith("ci-") ? 1 : -1));
+
+const chartsDir = path.join(outDir, "charts");
+fs.rmSync(chartsDir, { recursive: true, force: true });
+
+const IMPORTED = "## Imported GitHub Actions runs";
+const IMPORTED_NOTE = [
+  "Earlier benchmark runs on GitHub's shared 4 vCPU runners, imported as recorded (`scripts/matrix/import.ts`). None had a hard",
+  "limit: memory is each engine's own budget, or its default. Each run is shown on its own: a runner's CPU model differs from job",
+  "to job, so times compare only within a run, between engines that ran in the same job.",
+].join("\n");
+
+const FAILURES: readonly Status[] = ["planning_refusal", "out_of_memory", "timeout", "unsupported", "incorrect_answer", "execution_failure", "not_run"];
+const cell = (text: string) => text.replaceAll("|", "\\|");
+
+function table(group: readonly Point[]): string[] {
+  const hot = new Map(speedups(group, "hot").map((speedup) => [`${speedup.wcol.series}#${speedup.other.series}#${speedup.wcol.vcpus}#${speedup.wcol.memory_bytes}#${speedup.wcol.run}`, speedup]));
+  const rows = group.map((point) => {
+    const failures = FAILURES.flatMap((status) => (point.statuses[status] ? [`${point.statuses[status]} ${status.replaceAll("_", " ")}`] : [])).join(", ");
+    const versus =
+      point.engine === "wcol"
+        ? ""
+        : [...hot.values()]
+            .filter((speedup) => speedup.other === point)
+            .map((speedup) => `${speedup.geomean.toFixed(2)}×${speedup.full ? "" : ` (${speedup.queries} common)`}`)
+            .join(", ");
+    const memory = point.memory_bytes === null ? "none" : `${bytes(point.memory_bytes)}${point.enforced ? "" : " budget"}`;
+    const peak = point.peak_anon_bytes ?? point.peak_rss_bytes;
+    return [
+      point.arch,
+      point.cpu_model.replace(/ \d+-Core Processor$/, ""),
+      cpuLabel(point),
+      memory,
+      point.label,
+      `${point.ran}/${QUERIES}${point.verified < point.ran ? ` (${point.verified} verified)` : ""}`,
+      point.hot_total_ms === null ? "" : seconds(point.hot_total_ms),
+      point.cold_total_ms === null ? "" : seconds(point.cold_total_ms),
+      point.startup_ms === null ? "" : `${point.startup_ms.toFixed(0)} ms`,
+      peak === null ? "" : bytes(peak),
+      point.spill_peak_bytes === null ? "" : bytes(point.spill_peak_bytes),
+      versus,
+      failures + (point.disturbed > 0 ? `${failures ? "; " : ""}${point.disturbed} disturbed` : ""),
+    ].map(cell);
+  });
+  return [
+    "| Arch | CPU | CPUs | Memory | Engine | Completed | Total hot | Total cold | Startup | Peak memory | Peak spill | WCOL speedup (hot) | Not completed |",
+    "|---|---|---|---|---|--:|--:|--:|--:|--:|--:|--:|---|",
+    ...rows.map((row) => `| ${row.join(" | ")} |`),
+  ];
+}
+
+const body: string[] = [];
+for (const section of sections) {
+  const group = points.filter((point) => sectionOf(point) === section);
+  const dir = path.join(chartsDir, section);
+  const charts = CHARTS.flatMap((chart) => {
+    const made = chart(group);
+    return made === null ? [] : [made];
+  });
+  fs.mkdirSync(dir, { recursive: true });
+  for (const chart of charts) fs.writeFileSync(path.join(dir, `${chart.name}.svg`), chart.svg);
+  const methods = [...new Set(group.map((point) => point.methodology.notes))].sort();
+  const source = group[0]!.records[0]!.source;
+  const cpus = [...new Set(group.map((point) => `${point.arch}: ${point.cpu_model}`))].sort().join("; ");
+  if (source.kind === "import" && !body.includes(IMPORTED)) body.push(IMPORTED, "", IMPORTED_NOTE, "");
+  body.push(
+    source.kind === "import"
+      ? `### [${source.workflow} ${section.replace(/^ci-/, "")}](${source.url.replace(/\/job\/\d+$/, "")})`
+      : `## ${group[0]!.host}, ${group[0]!.dataset}`,
+    "",
+    `${cpus}.`,
+    "",
+    ...methods.map((method) => `- ${method}`),
+    "",
+    ...charts.map((chart) => `![${chart.title}](charts/${section}/${chart.name}.svg)\n`),
+    ...table(group),
+    "",
+  );
+}
+
+const counts = new Map<string, number>();
+for (const result of results) counts.set(result.status, (counts.get(result.status) ?? 0) + 1);
+const markdown = [
+  "# Resource matrix",
+  "",
+  "<!-- Generated by `npm run matrix:report` from benchmarks/results/*.jsonl; edit the generator, not this file. -->",
+  "",
+  "How WCOL's time and completion change with CPUs and memory, against DuckDB and ClickHouse on the same machine, under the same",
+  "limits. Every chart and table below is drawn from the recorded results only; how they were measured is in",
+  "[docs/matrix.md](../docs/matrix.md). Memory is a hard cgroup limit where marked so (filled markers), and otherwise only the",
+  "engine's own budget, which is not a limit (hollow markers, `budget`).",
+  "",
+  `${results.length} records from ${new Set(results.map((result) => result.run)).size} runs: ${[...counts].sort().map(([status, n]) => `${n} ${status.replaceAll("_", " ")}`).join(", ")}.`,
+  "",
+  "Columns: *Completed* counts queries that gave an answer within the limits (and how many answers were checked and found to match",
+  "DuckDB's reference; an answer that differs is listed under *Not completed* as an incorrect answer, its time still counted, since",
+  "another engine's ClickBench query text can differ in meaning). Totals sum those queries only, so a total over fewer than 43 is",
+  "not comparable. *Peak memory* is the most anonymous memory (heap; page cache excluded) any one query's cgroup held where",
+  "the matrix measured it, else the process's resident peak. *Peak spill* is the largest any one query's spill directory grew.",
+  "*WCOL speedup* is the geometric mean of the other engine's time over WCOL's, each plus 10 ms, over the queries both ran.",
+  "",
+  ...body,
+].join("\n");
+fs.writeFileSync(path.join(outDir, "README.md"), markdown);
+console.log(`${results.length} records, ${points.length} points, ${sections.length} sections: ${path.relative(ROOT, path.join(outDir, "README.md"))}`);

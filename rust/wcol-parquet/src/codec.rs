@@ -352,17 +352,18 @@ fn elements(
 ) -> Result<(usize, Snappy), Malformed> {
     let (mut rest, mut pos) = (input, *written);
     // With `SLOP` bytes of input after the tag and of page after `pos`, a literal the tag
-    // holds, or a copy from at least as far back as its piece, moves as one piece of 32 bytes,
-    // or 64, past its end (see `SLOP`), from the input or the page before `pos`. Neither which
-    // source, nor where the next tag is, takes a branch: hits' string pages switch between
-    // literal and copy at about three elements in five, which no predictor learns. A literal's
-    // offset, from the table, is its piece, so its unchosen source is in the page too; the next
-    // tag's place comes from the tag alone, not the table, to keep the chain from tag to tag
-    // short. A piece of 64 for every element is faster on arm64, but slower on x86-64, where it
-    // is four 16-byte loads and four stores.
+    // holds, or a copy that does not overlap what it writes, however near, moves as a piece of
+    // 32 bytes, and a second for an element longer than 32, from the input or the page before
+    // `pos`. Each piece is read whole before it is written: what it reads past the element's
+    // source it writes past its end (see `SLOP`). Neither which source, nor where the next tag
+    // is, takes a branch: hits' string pages switch between literal and copy at about three
+    // elements in five, which no predictor learns. A literal's offset, from the table, is its
+    // pieces' length, so its unchosen source is in the page too; the next tag's place comes
+    // from the tag alone, not the table, to keep the chain from tag to tag short. A piece of 64
+    // for every element is faster on arm64, but slower on x86-64, where it is four 16-byte
+    // loads and four stores.
     while rest.len() > SLOP {
-        let (done, room) = out.split_at_mut(pos);
-        if room.len() < SLOP {
+        if out[pos..].len() < SLOP {
             break;
         }
         let tag = rest[0];
@@ -372,14 +373,12 @@ fn elements(
         let offset = form >> 8 | (word & MASKS[t & 3]) as usize;
         let len = form & 0xff;
         let literal = tag & 3 == 0;
-        if len <= 32 && offset >= 32 && offset <= pos {
-            let from: &[u8; 32] = done[pos - offset..][..32].try_into().unwrap();
-            let bytes: &[u8; 32] = rest[1..33].try_into().unwrap();
-            room[..32].copy_from_slice(select_unpredictable(literal, bytes, from));
-        } else if offset >= 64 && offset <= pos {
-            let from: &[u8; 64] = done[pos - offset..][..64].try_into().unwrap();
-            let bytes: &[u8; 64] = rest[1..65].try_into().unwrap();
-            room[..64].copy_from_slice(select_unpredictable(literal, bytes, from));
+        if offset >= len && offset <= pos {
+            let from = pos - offset;
+            piece(out, pos, literal, &rest[1..], from);
+            if len > 32 {
+                piece(out, pos + 32, literal, &rest[33..], from + 32);
+            }
         } else if literal || offset == 0 {
             // Exactly: a literal whose length follows its tag, or near the page's start; a
             // four-byte copy, whose offset the fast loop does not take; or a copy of offset 0.
@@ -400,7 +399,6 @@ fn elements(
         } else if offset > pos {
             return Err(Malformed::Snappy);
         } else {
-            // A copy from nearer than its piece.
             copy_back(out, pos, offset, len);
         }
         let skip = select_unpredictable(literal, (t >> 2) + 2, (t & 3) + 1);
@@ -434,20 +432,20 @@ fn elements(
 /// a copy; none for a literal, and for a four-byte copy, which then fails the fast loop's test.
 const MASKS: [u32; 4] = [0, 0xff, 0xffff, 0];
 
-/// What each tag says to the fast loop: its length (bits 0 to 7; 0 for a literal whose length
-/// follows), and an offset (from bit 8): a one-byte copy's high bits, in place, and a short
-/// literal's piece, 32 or 64 bytes, so that its unchosen source is in the page.
+/// What each tag says to the fast loop: its length (bits 0 to 7), and an offset (from bit 8):
+/// a one-byte copy's high bits, in place, and a short literal's pieces' length, 32 or 64
+/// bytes, so that its unchosen source is in the page. A literal whose length follows its tag
+/// has length 255 and offset 0, which fails the fast loop's test.
 const FAST: [u32; 256] = {
     let mut fast = [0; 256];
     let mut i = 0;
     while i < 256 {
         let form = TAGS[i] as u32;
-        let len = form & 0xff;
-        let base = match i & 3 {
-            0 if len == 0 => 0,
-            0 if len <= 32 => 32,
-            0 => 64,
-            _ => form & 0x700,
+        let (len, base) = match (i & 3, form & 0xff) {
+            (0, 0) => (0xff, 0),
+            (0, len) if len <= 32 => (len, 32),
+            (0, len) => (len, 64),
+            (_, len) => (len, form & 0x700),
         };
         fast[i] = len | base << 8;
         i += 1;
@@ -521,31 +519,35 @@ fn element(tag: u8, value: u32, written: usize, out: &mut [u8]) -> Result<Elemen
 }
 
 /// Bytes of input after an element's tag, and of the page from where it starts, that let
-/// [`elements`] move it in whole pieces, past its end: a literal the tag holds, or a copy, in
-/// one piece of 32 bytes or 64, and a copy from nearer than its piece in pieces of 16 or 8, or
-/// its pattern doubled, which write fewer than 16 bytes past it. Pieces of a fixed size are
-/// copies the compiler inlines, where a copy of the element's own length is a call to
-/// `memmove`. The bytes past an element's end are bytes of the page no element has written
-/// yet: the elements after it write them, and nothing reads a page before it is whole.
+/// [`elements`] move it in whole pieces, past its end: a literal the tag holds, or a copy that
+/// does not overlap what it writes, in one or two pieces of 32 bytes, and a copy that does in
+/// pieces of 16 or 8, or its pattern doubled, which write fewer than 16 bytes past it. Pieces
+/// of a fixed size are copies the compiler inlines, where a copy of the element's own length is
+/// a call to `memmove`. The bytes past an element's end are bytes of the page no element has
+/// written yet: the elements after it write them, and nothing reads a page before it is whole.
 const SLOP: usize = 80;
 
 /// Pieces of an overlapping copy: of 16 or 8 bytes from at least that far back.
 const PIECE: usize = 16;
 
-/// Copy `len` bytes, at most 64, from `offset` back in `out` to `pos`, with [`SLOP`] bytes of
-/// the page from `pos`, repeating the last `offset` bytes when the copy overlaps what it
-/// writes. Without overlap, as one or two moves of 32 bytes: what they read past the copy's
-/// source they write past its end. With overlap, in pieces of 16 or 8 from at least that far
-/// back, or from nearer, its pattern doubled first.
+/// 32 bytes at `to` in `out`: the first of `input` for a literal, else those at `from` in
+/// `out`, read whole before they are written.
+#[inline(always)]
+fn piece(out: &mut [u8], to: usize, literal: bool, input: &[u8], from: usize) {
+    let input: &[u8; 32] = input[..32].try_into().unwrap();
+    let page: &[u8; 32] = out[from..][..32].try_into().unwrap();
+    let bytes = *select_unpredictable(literal, input, page);
+    out[to..][..32].copy_from_slice(&bytes);
+}
+
+/// Copy `len` bytes, at most 64, from `offset` back in `out` to `pos`, `offset` less than
+/// `len`, so that the copy overlaps what it writes and repeats the last `offset` bytes: in
+/// pieces of 16 or 8 from at least that far back, or from nearer, its pattern doubled first,
+/// within [`SLOP`] bytes of the page from `pos`.
 #[inline(always)]
 fn copy_back(out: &mut [u8], pos: usize, offset: usize, len: usize) {
     let from = pos - offset;
-    if offset >= len {
-        out.copy_within(from..from + 32, pos);
-        if len > 32 {
-            out.copy_within(from + 32..from + 64, pos + 32);
-        }
-    } else if offset >= PIECE {
+    if offset >= PIECE {
         forward::<PIECE>(out, pos, from, len);
     } else if offset >= PIECE / 2 {
         forward::<{ PIECE / 2 }>(out, pos, from, len);
@@ -735,22 +737,21 @@ mod tests {
         }
     }
 
-    /// Every way a copy moves (pieces of 16 or 8, a pattern doubled, exactly) for every offset
-    /// up to 40 and every length, each meeting the page's end: 0 to 20 bytes of literal after
-    /// it.
+    /// Every way a copy moves (one or two pieces of 32, pieces of 16 or 8, a pattern doubled,
+    /// exactly) for every offset up to 64 and every length, each meeting the page's end: 0 to
+    /// 80 one-byte literals after it. These leave more input than page, so from 39 on the copy
+    /// has the input to move in pieces, and only the page's end decides.
     #[test]
     fn copies_of_every_offset_and_length_meet_the_page_end() {
-        let data: Vec<u8> = (0..64u32).map(|i| (i * 13 + 1) as u8).collect();
-        for offset in 1..=40 {
+        let data: Vec<u8> = (0..80u32).map(|i| (i * 13 + 1) as u8).collect();
+        for offset in 1..=64 {
             for len in 1..=64 {
-                for after in 0..=20 {
-                    let mut want = data[..40].to_vec();
+                for after in 0..=80 {
+                    let mut want = data[..64].to_vec();
                     reference(&mut want, len, offset);
-                    let mut elements = vec![literal(&data[..40], 0), copy(len, offset, 2)];
-                    if after > 0 {
-                        elements.push(literal(&data[..after], 0));
-                        want.extend(&data[..after]);
-                    }
+                    want.extend(&data[..after]);
+                    let mut elements = vec![literal(&data[..64], 1), copy(len, offset, 2)];
+                    elements.extend(data[..after].iter().map(|&b| literal(&[b], 0)));
                     let mut out = vec![0; want.len()];
                     assert_eq!(
                         Decompressor::default().decompress(
@@ -769,7 +770,8 @@ mod tests {
 
     /// With room for whole pieces before the page's end and the input's, every literal of up to
     /// 64 bytes and every copy of every length up to 64 from every offset up to 80, in each
-    /// width, moves as a byte at a time would: the page whole, and fed in pieces.
+    /// width, moves as a byte at a time would: copies that overlap what they write and copies
+    /// that do not, either side of a piece's 32 bytes; the page whole, and fed in pieces.
     #[test]
     fn elements_with_room_move_in_pieces() {
         let data: Vec<u8> = (0..256u32).map(|i| (i * 13 + 1) as u8).collect();
@@ -804,19 +806,118 @@ mod tests {
         }
     }
 
+    /// A Snappy block of `size` bytes decoded a byte at a time, as the format says; `None` if it
+    /// is corrupt or of another size.
+    fn decode_slowly(input: &[u8], size: usize) -> Option<Vec<u8>> {
+        let mut input = input.iter().copied();
+        let (mut declared, mut shift) = (0u64, 0);
+        loop {
+            let byte = input.next()?;
+            if shift == 28 && byte > 0xf {
+                return None;
+            }
+            declared |= u64::from(byte & 0x7f) << shift;
+            shift += 7;
+            if byte < 0x80 {
+                break;
+            }
+        }
+        let mut out = Vec::new();
+        let mut le =
+            |n: usize| (0..n).try_fold(0, |v, k| Some(v | usize::from(input.next()?) << (8 * k)));
+        while let Some(tag) = le(1) {
+            let (len, offset) = match tag & 3 {
+                0 if tag >> 2 < 60 => (1 + (tag >> 2), 0),
+                0 => (1 + le((tag >> 2) - 59)?, 0),
+                1 => (4 + (tag >> 2 & 7), (tag >> 5) << 8 | le(1)?),
+                2 => (1 + (tag >> 2), le(2)?),
+                _ => (1 + (tag >> 2), le(4)?),
+            };
+            if out.len() + len > size {
+                return None;
+            }
+            if tag & 3 == 0 {
+                for _ in 0..len {
+                    out.push(le(1)? as u8);
+                }
+            } else if offset == 0 || offset > out.len() {
+                return None;
+            } else {
+                reference(&mut out, len, offset);
+            }
+        }
+        (declared == size as u64 && out.len() == size).then_some(out)
+    }
+
+    /// Random pages of literals in every form and copies in every width, near and far, short and
+    /// long, overlapping what they write or not, decompress as a byte at a time would: whole,
+    /// into a page holding other bytes, and fed in random pieces. With a few bytes changed at
+    /// random, each is rejected exactly when it is corrupt, and decompresses as a byte at a time
+    /// would otherwise.
+    #[test]
+    fn random_pages_decompress_as_a_byte_at_a_time() {
+        let mut rng = crate::testing::Rng(0x2545_f491_4f6c_dd1d);
+        let mut below = |n: usize| rng.below(n as u64) as usize;
+        for _ in 0..500 {
+            let size = 1 + below(3000);
+            let (mut elements, mut want) = (Vec::new(), Vec::new());
+            while want.len() < size {
+                if want.is_empty() || below(3) == 0 {
+                    let longest = [16, 64, 300][below(3)];
+                    let len = 1 + below(longest);
+                    let bytes: Vec<u8> = (0..len).map(|_| below(256) as u8).collect();
+                    let least = [0, 1, 2][usize::from(len > 60) + usize::from(len > 256)];
+                    elements.push(literal(&bytes, least + below(5 - least)));
+                    want.extend(bytes);
+                } else {
+                    let width = [1, 2, 4][below(3)];
+                    let len = if width == 1 {
+                        4 + below(8)
+                    } else {
+                        1 + below(64)
+                    };
+                    let farthest = [8, 40, 70, 2047][below(4)];
+                    let offset = 1 + below(farthest.min(want.len()));
+                    elements.push(copy(len, offset, width));
+                    reference(&mut want, len, offset);
+                }
+            }
+            let mut input = block(want.len(), &elements);
+            let mut out = vec![0xa5; want.len()];
+            let got = Decompressor::default().decompress(Codec::Snappy, &input, &mut out);
+            assert_eq!((got, &out), (Ok(()), &want));
+            let mut cuts: Vec<usize> = (0..4).map(|_| below(input.len())).collect();
+            cuts.sort_unstable();
+            assert_eq!(
+                in_pieces(Codec::Snappy, &input, &cuts, want.len()).as_ref(),
+                Ok(&want)
+            );
+            for _ in 0..1 + below(3) {
+                let at = below(input.len());
+                input[at] = below(256) as u8;
+            }
+            let slowly = decode_slowly(&input, want.len());
+            let got = Decompressor::default().decompress(Codec::Snappy, &input, &mut out);
+            assert_eq!(got.ok().map(|()| &out), slowly.as_ref());
+            let got = in_pieces(Codec::Snappy, &input, &cuts, want.len());
+            assert_eq!(got.ok(), slowly);
+        }
+    }
+
     /// Copies from before the page or of offset 0, and a literal longer than the page, are
     /// errors with room for whole pieces too.
     #[test]
     fn corrupt_elements_with_room_are_rejected() {
-        let seed = literal(&[7; 100], 1);
         let tail = literal(&[1; 100], 1);
-        for (element, why) in [
-            (copy(4, 0, 2), "offset 0"),
-            (copy(4, 101, 2), "offset before the start"),
-            (copy(40, 101, 4), "a long copy before the start"),
-            (literal(&[3; 300], 2), "literal past the end"),
+        for (seed, element, why) in [
+            (100, copy(4, 0, 2), "offset 0"),
+            (100, copy(4, 101, 2), "offset before the start"),
+            (100, copy(40, 101, 4), "a long copy before the start"),
+            (20, copy(40, 21, 2), "an overlapping copy before the start"),
+            (100, literal(&[3; 300], 2), "literal past the end"),
         ] {
-            let input = block(304, &[seed.clone(), element, tail.clone()]);
+            let seed = literal(&vec![7; seed], 1);
+            let input = block(304, &[seed, element, tail.clone()]);
             assert_eq!(
                 Decompressor::default().decompress(Codec::Snappy, &input, &mut [0; 304]),
                 Err(Malformed::Snappy),

@@ -511,6 +511,8 @@ cargo run --release -p wcol --features native --bin native_run -- \
 
 The answer prints as JSON, and the time goes to stderr. `--threads` sets the workers (one a core by default; `0` runs on one thread), and `--memory` the budget in bytes; without it, the run has no limit. A plan whose floors exceed the budget is refused before it starts. Add `--features native,gzip` to read gzip pages.
 
+On x86-64 Linux, native builds need an x86-64-v3 CPU (AVX2, BMI2, FMA and MOVBE: Haswell, 2013, and later), set in `rust/.cargo/config.toml`. On an older CPU, build with `RUSTFLAGS='-C target-cpu=x86-64'`.
+
 ### Run a query in a web page
 
 `npm run build:browser` builds a demo page into `dist/browser`, after `npm run build:wasm`. Drop a Parquet file on it or give its URL, and it plans and runs SQL in a Web Worker with the same planner, runner and Wasm, within a memory budget it does not spill past. `npm run serve:browser` serves it at http://localhost:8790/, with `data/` at `/data/`.

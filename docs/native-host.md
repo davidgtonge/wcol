@@ -17,6 +17,11 @@ where the code already answers a question differently. Code references are to lo
 `wcol-aggregate` (combiner and reducer) and `wcol-parquet` (scanner); dated notes keep the names
 of their day.
 
+**CPU.** On x86-64 Linux the native host is built for x86-64-v3 (AVX2, BMI2, FMA and MOVBE:
+Haswell, 2013, and later), set in `rust/.cargo/config.toml`, so its binaries do not run on older
+CPUs. Build with `RUSTFLAGS='-C target-cpu=x86-64'` for one. arm64 and the Wasm builds are
+unchanged.
+
 ## Status
 
 **Implemented** means built and in `main`; **tested** names the tests that hold it;

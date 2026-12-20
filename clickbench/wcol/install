@@ -1,0 +1,30 @@
+#!/bin/bash
+set -e
+
+# Build WCOL's native_run from source (https://github.com/davidgtonge/wcol, MIT), with the
+# Rust toolchain the repository pins. Idempotent: only build if ./native_run is missing.
+WCOL_REF="${WCOL_REF:-TAG_TO_PIN}"
+
+if [ ! -x native_run ]; then
+    sudo apt-get update -y
+    sudo apt-get install -y build-essential git curl
+
+    if ! command -v rustup >/dev/null 2>&1; then
+        export HOME=${HOME:=~}
+        curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+            | sh -s -- -y --profile minimal --default-toolchain none
+        # shellcheck disable=SC1091
+        source "$HOME/.cargo/env"
+    fi
+
+    rm -rf wcol-src
+    git init -q wcol-src
+    git -C wcol-src fetch -q --depth 1 https://github.com/davidgtonge/wcol.git "$WCOL_REF"
+    git -C wcol-src checkout -q FETCH_HEAD
+    git -C wcol-src log -1 --format='WCOL %H %cd'
+
+    cd wcol-src/rust
+    rustup toolchain install "$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)" --profile minimal
+    cargo build --release --locked -p wcol --features native --bin native_run
+    cp target/release/native_run ../../native_run
+fi

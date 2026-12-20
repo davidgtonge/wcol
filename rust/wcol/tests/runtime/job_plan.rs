@@ -2332,9 +2332,8 @@ fn many_groups_fixture(groups: usize, rows: usize) -> Vec<u8> {
 
 /// A file of row groups of the optional text column `s`, two rows each, dictionary-encoded:
 /// a group's two values, or two NULLs and a dictionary of no entries (`None`), as Arrow and
-/// parquet-go write a chunk without values. compact-parquet-thrift writes such a page with no
-/// bit width before its ids, which WCOL's scanner reads as truncated, so it is added here: the
-/// page is uncompressed and short, its sizes one byte each after its type, twice the size.
+/// parquet-go write a chunk without values. compact-parquet-thrift writes such a data page as
+/// its levels alone, with no bit width before its ids, as DuckDB reads it too.
 fn text_groups_fixture(groups: &[Option<[&[u8]; 2]>]) -> Vec<u8> {
     use compact_parquet_thrift::encode::{
         write_footer, write_magic, write_row_group, ChunkPlace, Column, ColumnValues,
@@ -2360,7 +2359,7 @@ fn text_groups_fixture(groups: &[Option<[&[u8]; 2]>]) -> Vec<u8> {
     let (mut scratch, mut table) = (vec![0u8; 1 << 12], vec![0u32; 256]);
     let mut places = vec![[ChunkPlace::default()]; groups.len()];
     let mut at = write_magic(&mut file).unwrap();
-    for ((column, group), [place]) in columns.iter().zip(groups).zip(&mut places) {
+    for (column, [place]) in columns.iter().zip(&mut places) {
         let columns = std::slice::from_ref(column);
         let out = &mut file[at..];
         let n = write_row_group(
@@ -2375,15 +2374,6 @@ fn text_groups_fixture(groups: &[Option<[&[u8]; 2]>]) -> Vec<u8> {
         place.data_page_offset += at as u64;
         place.dictionary_page_offset = place.dictionary_page_offset.map(|o| o + at as u64);
         at += n.unwrap();
-        if group.is_none() {
-            let page = place.data_page_offset as usize;
-            file[page + 3] += 2;
-            file[page + 5] += 2;
-            // The file's bytes are zero: the bit width is the next one.
-            at += 1;
-            place.compressed_size += 1;
-            place.uncompressed_size += 1;
-        }
     }
     let footers: Vec<RowGroupFooter<'_>> = (columns.iter().zip(&places))
         .map(|(column, places)| RowGroupFooter {

@@ -1,0 +1,49 @@
+name: Paired cold footer benchmark
+on:
+  push:
+    branches: [codex/footer-cold-ci]
+permissions:
+  contents: read
+jobs:
+  compare:
+    name: Cold footer (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86-64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 3
+      - name: Fetch public ClickBench data
+        run: curl -fsSL --retry 5 --retry-all-errors https://datasets.clickhouse.com/hits_compatible/hits.parquet -o "$RUNNER_TEMP/hits.parquet"
+      - name: Build both versions with the same timing probe
+        shell: bash
+        run: |
+          set -euo pipefail
+          git log -3 --format='%h %s'
+          cp .github/bench/footer_latency_probe.rs rust/wcol/examples/
+          files=(rust/wcol-parquet/src/footer.rs rust/wcol-parquet/src/footer_plan.rs)
+          build() {
+            (cd rust && cargo build --locked --release -p wcol --features native --example footer_latency_probe)
+            cp rust/target/release/examples/footer_latency_probe "$RUNNER_TEMP/$1"
+          }
+          for file in "${files[@]}"; do git show "HEAD~2:$file" > "$file"; done
+          build baseline
+          for file in "${files[@]}"; do git show "HEAD~1:$file" > "$file"; done
+          build candidate
+          lscpu | sed -n '/^Model name:/p'
+      - name: Run randomized cold pairs
+        run: python3 .github/bench/paired.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: footer-pairs-${{ matrix.arch }}
+          path: |
+            ${{ runner.temp }}/footer-pairs.json
+            ${{ runner.temp }}/footer-summary.md

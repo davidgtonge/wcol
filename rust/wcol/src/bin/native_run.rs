@@ -109,7 +109,13 @@ fn default_budget() -> Result<u64, String> {
 fn run(args: &Args, out: &mut impl Write) -> Result<(), String> {
     let started = Instant::now();
     let file = File::open(&args.path).map_err(|err| format!("{}: {err}", args.path))?;
-    let body = json_body(&args.table, &args.sql, ROW_CAP, args.budget, &Map::new());
+    let body = json_body(
+        &args.table,
+        &args.sql,
+        ROW_CAP,
+        Some(args.budget),
+        &Map::new(),
+    );
     let request = PlanRequest {
         max_nodes: args.nodes,
         batch_rows: BATCH_ROWS,
@@ -146,7 +152,7 @@ fn run(args: &Args, out: &mut impl Write) -> Result<(), String> {
 
 fn main() {
     let ran = parse_args().and_then(|args| {
-        alloc_track::fit_pages_to_budget(args.budget);
+        alloc_track::fit_pages_to_budget(Some(args.budget));
         run(&args, &mut std::io::stdout().lock())
     });
     if let Err(why) = ran {

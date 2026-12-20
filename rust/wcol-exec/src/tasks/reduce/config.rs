@@ -187,8 +187,8 @@ fn split(schema: &Schema, target: u64) -> Result<((usize, usize, usize), usize),
     let (groups, key_bytes, sketch_bytes) = table_size(schema, as_usize(part), bytes);
     // A table and its blocks hold at most every part of the table a part buys: what a table
     // smaller than that leaves goes to the blocks.
-    let whole = target_bytes(schema, groups, key_bytes, sketch_bytes)?
-        .saturating_mul(TABLE_PART as usize);
+    let whole =
+        target_bytes(schema, groups, key_bytes, sketch_bytes)?.saturating_mul(TABLE_PART as usize);
     let preferred = PREFERRED_TABLE.max(MIN_TARGET);
     let (groups, key_bytes, sketch_bytes) = match part > preferred {
         true => table_size(schema, as_usize(preferred), bytes),

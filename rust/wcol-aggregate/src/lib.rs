@@ -1251,9 +1251,7 @@ fn ask_to_grow(r: &mut Reducer, part: Part) -> Result<(), Error> {
     let past = have >= most
         && match r.phase {
             Phase::Rebuilding => true,
-            _ => {
-                receiving_room(r) > r.dims.most_held && bypass::pays(r.intake, bypass::RECEIVING)
-            }
+            _ => receiving_room(r) > r.dims.most_held && bypass::pays(r.intake, bypass::RECEIVING),
         };
     let to = match past {
         true => have.saturating_mul(2),

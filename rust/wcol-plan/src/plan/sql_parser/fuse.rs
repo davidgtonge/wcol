@@ -1,0 +1,363 @@
+//! Fusion: grouped queries of one source, combined on their group keys by a join, a set
+//! operation, EXISTS or IN, as one grouped query of that source, which reads it once. Each
+//! query's aggregates count only the rows its own filter keeps, and HAVING keeps the groups the
+//! combination keeps. A pure rewrite of the syntax tree, which [`super::unnest`] applies where
+//! it fits.
+
+use super::inline::children;
+use super::lower::same_name;
+use super::walk::visit_mut;
+use super::{AggFn, Expr, Ident, OrderItem, Query, Scope, SelectItem, Source, Written};
+use wcol_predicate::CmpOp;
+
+/// A grouped query of one source, its names unqualified: what fusion combines.
+#[derive(Debug, Clone)]
+pub(super) struct Branch<'a> {
+    /// The table or WITH query it reads.
+    pub source: Ident<'a>,
+    /// Its WHERE's conjuncts.
+    pub filter: Vec<Expr<'a>>,
+    pub keys: Vec<Expr<'a>>,
+    pub having: Option<Expr<'a>>,
+    pub select: Vec<SelectItem<'a>>,
+    pub order_by: Vec<OrderItem<'a>>,
+}
+
+impl<'a> Branch<'a> {
+    /// `query` as a branch: a query of a table or WITH query that groups by expressions, neither
+    /// DISTINCT, cut nor windowed, and nesting no query; `None` otherwise. A HAVING's name of a
+    /// SELECT alias is the aliased expression, as planning reads it.
+    pub fn of(query: &Written<'a>) -> Option<Self> {
+        let Source::Named(source) = query.from.source else {
+            return None;
+        };
+        let cut = query.limit.is_some() || query.offset.is_some();
+        let ordinal = query.group_by.iter().any(|key| matches!(key, Expr::Int(_)));
+        if cut || query.distinct || ordinal || !query.from.with.is_empty() {
+            return None;
+        }
+        let mut select = query.select.clone();
+        let mut keys = query.group_by.clone();
+        let mut having = query.having.clone();
+        if let Some(having) = &mut having {
+            unalias(having, &select);
+        }
+        let mut filter = query.where_.clone().map_or_else(Vec::new, conjuncts);
+        let mut order_by = query.order_by.clone();
+        let name = query.alias.unwrap_or(source);
+        let exprs = (select.iter_mut().map(|item| &mut item.expr))
+            .chain(&mut filter)
+            .chain(&mut keys)
+            .chain(&mut having)
+            .chain(order_by.iter_mut().map(|item| &mut item.expr));
+        for expr in exprs {
+            if !unqualify(expr, name) {
+                return None;
+            }
+        }
+        (!keys.is_empty()).then_some(Self {
+            source,
+            filter,
+            keys,
+            having,
+            select,
+            order_by,
+        })
+    }
+}
+
+/// Which groups of a branch the fused query keeps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Keep {
+    /// Those it has: INTERSECT, an inner join, EXISTS, IN.
+    Present,
+    /// Those it has not: EXCEPT, NOT EXISTS.
+    Absent,
+    /// Either, its values NULL where it has none: a LEFT join's right side.
+    Either,
+}
+
+/// Whether a NULL key matches a NULL key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Nulls {
+    /// As a set operation compares rows.
+    Equal,
+    /// As `=` has it, in a join, EXISTS or IN: a NULL key matches nothing.
+    Unmatched,
+}
+
+/// Each fused part's SELECT list.
+pub(super) type Selects<'a> = Vec<Vec<SelectItem<'a>>>;
+
+/// `parts` fused, the first the one whose groups are read (a join's left side, the outer query),
+/// each kept as its [`Keep`] says: one grouped query of their source, its WHERE what they share
+/// and any of their own filters, its HAVING the combination's, and its SELECT list and ORDER BY
+/// the first part's; and each part's SELECT list over its own rows. `None` where they do not
+/// fuse: their sources or keys differ, a part kept where absent has a HAVING that may be NULL or
+/// keeps every group, a part kept either way has a HAVING or counts other than rows, or the
+/// fused query would count more than one DISTINCT, which planning refuses.
+pub(super) fn fuse<'a>(
+    parts: Vec<(Branch<'a>, Keep)>,
+    nulls: Nulls,
+) -> Option<(Written<'a>, Selects<'a>)> {
+    let (first, _) = parts.first()?;
+    let (source, keys) = (first.source, first.keys.clone());
+    let alike = |branch: &Branch<'a>| {
+        let same_keys =
+            branch.keys.len() == keys.len() && keys.iter().all(|key| branch.keys.contains(key));
+        same_name(branch.source, source) && same_keys
+    };
+    if !parts.iter().all(|(branch, _)| alike(branch)) {
+        return None;
+    }
+    let in_all =
+        |conjunct: &&Expr<'a>| parts.iter().all(|(part, _)| part.filter.contains(conjunct));
+    let mut where_: Vec<_> = first.filter.iter().filter(in_all).cloned().collect();
+    let mut owns: Vec<Vec<_>> = (parts.iter())
+        .map(|(part, _)| {
+            (part.filter.iter())
+                .filter(|c| !where_.contains(c))
+                .cloned()
+                .collect()
+        })
+        .collect();
+    let not_null: Vec<_> = match nulls {
+        Nulls::Equal => Vec::new(),
+        Nulls::Unmatched => (keys.iter())
+            .map(|key| Expr::IsNull {
+                left: Box::new(key.clone()),
+                negated: true,
+            })
+            .collect(),
+    };
+    // A NULL key matches nothing: no group of one holds a row of a part that must match it,
+    // and none of another part's rows is counted as matching it.
+    let all_present = parts.iter().all(|(_, keep)| *keep == Keep::Present);
+    if !all_present {
+        owns[1..]
+            .iter_mut()
+            .for_each(|own| own.extend(not_null.iter().cloned()));
+    }
+    // A part of no filter of its own reads every row the others' share.
+    if owns.iter().all(|own| !own.is_empty()) {
+        let each = owns.iter().filter_map(|own| conjunction(own.clone()));
+        where_.extend(each.reduce(|left, right| Expr::Or(Box::new(left), Box::new(right))));
+    }
+    if all_present {
+        where_.extend(not_null);
+    }
+    let mut having = Vec::new();
+    let mut selects = Vec::with_capacity(parts.len());
+    let mut order_by = Vec::new();
+    for (at, ((branch, keep), own)) in parts.into_iter().zip(owns).enumerate() {
+        let filter = conjunction(own);
+        let own_rows = |mut expr: Expr<'a>| {
+            if let Some(filter) = &filter {
+                filter_aggregates(&mut expr, filter);
+            }
+            expr
+        };
+        let mut select = branch.select;
+        let either = keep == Keep::Either && filter.is_some();
+        if either && (branch.having.is_some() || !select.iter_mut().all(null_where_absent)) {
+            return None;
+        }
+        for item in &mut select {
+            item.expr = own_rows(std::mem::replace(&mut item.expr, Expr::Null));
+        }
+        if at == 0 {
+            let order = branch.order_by.into_iter();
+            order_by = order
+                .map(|item| OrderItem {
+                    expr: own_rows(item.expr),
+                    ..item
+                })
+                .collect();
+        }
+        let present = filter.clone().map(present);
+        let passes = conjunction(
+            present
+                .into_iter()
+                .chain(branch.having.map(own_rows))
+                .collect(),
+        );
+        match (keep, passes) {
+            (Keep::Present, passes) => having.extend(passes),
+            (Keep::Absent, Some(passes)) if never_null(&passes) => {
+                having.push(Expr::Not(Box::new(passes)))
+            }
+            (Keep::Absent, _) => return None,
+            (Keep::Either, _) => {}
+        }
+        selects.push(select);
+    }
+    let mut distinct: Vec<&Expr<'a>> = Vec::new();
+    let exprs = (selects.iter().flatten().map(|item| &item.expr)).chain(&having);
+    exprs.for_each(|expr| distinct_counts(expr, &mut distinct));
+    if distinct.len() > 1 {
+        return None;
+    }
+    let query = Query {
+        distinct: false,
+        select: selects[0].clone(),
+        from: Scope {
+            with: Vec::new(),
+            source: Source::Named(source),
+        },
+        alias: None,
+        where_: conjunction(where_),
+        group_by: keys,
+        having: conjunction(having),
+        order_by,
+        offset: None,
+        limit: None,
+    };
+    Some((query, selects))
+}
+
+/// `predicate`'s conjuncts, its ANDs flattened.
+pub(super) fn conjuncts(predicate: Expr<'_>) -> Vec<Expr<'_>> {
+    match predicate {
+        Expr::And(left, right) => [conjuncts(*left), conjuncts(*right)].concat(),
+        predicate => vec![predicate],
+    }
+}
+
+/// The AND of `predicates`' conjuncts, left-deep as the parser builds it; `None` of none.
+pub(super) fn conjunction(predicates: Vec<Expr<'_>>) -> Option<Expr<'_>> {
+    (predicates.into_iter().flat_map(conjuncts))
+        .reduce(|left, right| Expr::And(Box::new(left), Box::new(right)))
+}
+
+/// `COUNT(CASE WHEN filter THEN 1 END) > 0`: whether a group holds a row `filter` keeps.
+fn present(filter: Expr<'_>) -> Expr<'_> {
+    let count = Expr::Agg {
+        func: AggFn::Count,
+        distinct: false,
+        arg: Box::new(Expr::Case {
+            branches: vec![(filter, Expr::Int(1))],
+            otherwise: None,
+        }),
+    };
+    Expr::Compare {
+        op: CmpOp::Gt,
+        left: Box::new(count),
+        right: Box::new(Expr::Int(0)),
+    }
+}
+
+/// Each aggregate of `expr` of the rows `filter` keeps: its argument NULL elsewhere, which no
+/// aggregate counts. A CASE of one branch and no ELSE takes `filter` into its condition.
+fn filter_aggregates<'a>(expr: &mut Expr<'a>, filter: &Expr<'a>) {
+    visit_mut(expr, &mut |expr| {
+        let Expr::Agg { arg, .. } = expr else {
+            return true;
+        };
+        let (when, value) = match std::mem::replace(&mut **arg, Expr::Null) {
+            Expr::Star => (filter.clone(), Expr::Int(1)),
+            Expr::Case {
+                mut branches,
+                otherwise: None,
+            } if branches.len() == 1 => {
+                let (own, value) = branches.remove(0);
+                (Expr::And(Box::new(filter.clone()), Box::new(own)), value)
+            }
+            value => (filter.clone(), value),
+        };
+        **arg = Expr::Case {
+            branches: vec![(when, value)],
+            otherwise: None,
+        };
+        false
+    });
+}
+
+/// An item's counts NULL where a part has no row, as a join gives the right side's values where
+/// it has none: COUNT(*) as SUM(1), which of no row is NULL; false where it counts anything
+/// else, which no aggregate a step exports gives so.
+fn null_where_absent(item: &mut SelectItem<'_>) -> bool {
+    let mut nullable = true;
+    visit_mut(&mut item.expr, &mut |expr| match expr {
+        Expr::Agg {
+            func: AggFn::Count,
+            distinct: false,
+            arg,
+        } if **arg == Expr::Star => {
+            *expr = Expr::Agg {
+                func: AggFn::Sum,
+                distinct: false,
+                arg: Box::new(Expr::Int(1)),
+            };
+            false
+        }
+        Expr::Agg { func, .. } => {
+            nullable &= !matches!(func, AggFn::Count | AggFn::ApproxDistinct);
+            false
+        }
+        _ => true,
+    });
+    nullable
+}
+
+/// Whether `predicate` over a group's values is never NULL: it reads counts and constants only.
+fn never_null(predicate: &Expr<'_>) -> bool {
+    match predicate {
+        Expr::Agg { func, .. } => matches!(func, AggFn::Count | AggFn::ApproxDistinct),
+        Expr::Int(_) | Expr::Number(_) | Expr::Str(_) => true,
+        Expr::Compare { left, right, .. } | Expr::And(left, right) | Expr::Or(left, right) => {
+            never_null(left) && never_null(right)
+        }
+        Expr::Not(predicate) => never_null(predicate),
+        _ => false,
+    }
+}
+
+/// The COUNT(DISTINCT)s of `expr`, each once, onto `found`.
+fn distinct_counts<'e, 'a>(expr: &'e Expr<'a>, found: &mut Vec<&'e Expr<'a>>) {
+    match expr {
+        Expr::Agg {
+            func: AggFn::Count,
+            distinct: true,
+            ..
+        } if !found.contains(&expr) => found.push(expr),
+        Expr::Agg { .. } => {}
+        _ => (children(expr).into_iter()).for_each(|child| distinct_counts(child, found)),
+    }
+}
+
+/// `expr`'s names of `select`'s aliases, as the expressions they alias.
+fn unalias<'a>(expr: &mut Expr<'a>, select: &[SelectItem<'a>]) {
+    visit_mut(expr, &mut |expr| {
+        let Expr::Ident(name) = *expr else {
+            return true;
+        };
+        let aliases =
+            |item: &&SelectItem<'a>| item.alias.is_some_and(|alias| same_name(alias, name));
+        if let Some(item) = select.iter().find(aliases) {
+            *expr = item.expr.clone();
+        }
+        false
+    });
+}
+
+/// `expr`'s names qualified by `name` unqualified; false where it names another or nests a query
+/// or a window.
+fn unqualify<'a>(expr: &mut Expr<'a>, name: Ident<'a>) -> bool {
+    let mut plain = true;
+    visit_mut(expr, &mut |expr| match *expr {
+        Expr::Qualified { table, column } if same_name(table, name) => {
+            *expr = Expr::Ident(column);
+            false
+        }
+        Expr::Qualified { .. }
+        | Expr::Subquery(_)
+        | Expr::InQuery { .. }
+        | Expr::Exists { .. }
+        | Expr::Window(_) => {
+            plain = false;
+            false
+        }
+        _ => true,
+    });
+    plain
+}

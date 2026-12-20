@@ -87,14 +87,178 @@ impl<'a> Parser<'a> {
         Ok(query)
     }
 
-    /// `[WITH ...] SELECT ... FROM source ...`, its source a name or a nested query.
+    /// `[WITH ...] select [op select ...] [ORDER BY ...] [LIMIT ...]`: a query, INTERSECT binding
+    /// tighter than EXCEPT, and its ORDER BY and LIMIT the whole set operation's.
     pub(super) fn parse_select(&mut self) -> PResult<Written<'a>> {
         let with = self.parse_with()?;
+        let mut query = self.parse_intersection()?;
+        while let Some(op) = self.parse_set_op(SetOpKind::Except)? {
+            let right = self.parse_intersection()?;
+            query = set_operation(op, query, right);
+        }
+        query.from.with = with;
+        if self.cur.kind == TokKind::KwOrder {
+            self.bump()?;
+            self.expect(TokKind::KwBy)?;
+            query.order_by = self.parse_order_list()?;
+        }
+        // `LIMIT n OFFSET m` (standard) or `OFFSET m LIMIT n`, each at most once.
+        loop {
+            if self.cur.kind == TokKind::KwOffset && query.offset.is_none() {
+                self.bump()?;
+                query.offset = Some(self.parse_u64()?);
+            } else if self.cur.kind == TokKind::KwLimit && query.limit.is_none() {
+                self.bump()?;
+                query.limit = Some(self.parse_u64()?);
+            } else {
+                break;
+            }
+        }
+        super::split::split(query, || self.close())
+    }
+
+    /// `select [INTERSECT select ...]`.
+    fn parse_intersection(&mut self) -> PResult<Written<'a>> {
+        let mut query = self.parse_select_core()?;
+        while let Some(op) = self.parse_set_op(SetOpKind::Intersect)? {
+            let right = self.parse_select_core()?;
+            query = set_operation(op, query, right);
+        }
+        Ok(query)
+    }
+
+    /// `op [DISTINCT]`, if the token is `op`; UNION, and either with ALL, refused.
+    fn parse_set_op(&mut self, op: SetOpKind) -> PResult<Option<SetOpKind>> {
+        let at = self.cur.start;
+        let refused = |msg| Err(ParseError { msg, at });
+        if self.cur_is("union") {
+            return refused("UNION is not supported");
+        }
+        let word = match op {
+            SetOpKind::Intersect => "intersect",
+            SetOpKind::Except => "except",
+        };
+        if !self.eat_ident_word(word)? {
+            return Ok(None);
+        }
+        if self.cur_is("all") {
+            return refused("INTERSECT ALL and EXCEPT ALL are not supported");
+        }
+        self.eat(TokKind::KwDistinct)?;
+        Ok(Some(op))
+    }
+
+    /// `SELECT ... FROM source [WHERE ...] [GROUP BY ...] [HAVING ...]`, its source a name, a
+    /// nested query or a join of them.
+    fn parse_select_core(&mut self) -> PResult<Written<'a>> {
         self.expect(TokKind::KwSelect)?;
         let distinct = self.eat(TokKind::KwDistinct)?;
         let select = self.parse_select_list()?;
+        if !self.eat(TokKind::KwFrom)? {
+            return Err(ParseError {
+                msg: "a SELECT without FROM is not supported",
+                at: self.cur.start,
+            });
+        }
+        let (source, alias) = self.parse_from()?;
+        let where_ = if self.cur.kind == TokKind::KwWhere {
+            self.bump()?;
+            Some(self.parse_or_predicate()?)
+        } else {
+            None
+        };
+        let mut group_by = Vec::new();
+        if self.cur.kind == TokKind::KwGroup {
+            self.bump()?;
+            self.expect(TokKind::KwBy)?;
+            group_by = self.parse_expr_list()?;
+        }
+        let having = if self.cur.kind == TokKind::KwHaving {
+            self.bump()?;
+            Some(self.parse_or_predicate()?)
+        } else {
+            None
+        };
+        Ok(Query {
+            distinct,
+            select,
+            from: Scope {
+                with: Vec::new(),
+                source,
+            },
+            alias,
+            where_,
+            group_by,
+            having,
+            order_by: Vec::new(),
+            offset: None,
+            limit: None,
+        })
+    }
 
-        self.expect(TokKind::KwFrom)?;
+    /// A FROM's source and its alias: a table or nested query, or a join of them, which has
+    /// none of its own. RIGHT, FULL, CROSS, NATURAL and comma joins are refused.
+    fn parse_from(&mut self) -> PResult<(Source<'a>, Option<Ident<'a>>)> {
+        let (mut source, mut alias) = self.parse_table()?;
+        while let Some(kind) = self.parse_join()? {
+            let (right, right_alias) = self.parse_table()?;
+            if !self.eat_ident_word("on")? {
+                return Err(ParseError {
+                    msg: "a JOIN but with ON, such as USING, is not supported",
+                    at: self.cur.start,
+                });
+            }
+            let on = self.parse_or_predicate()?;
+            source = Source::Join(Box::new(Join {
+                kind,
+                left: Joined { source, alias },
+                right: Joined {
+                    source: right,
+                    alias: right_alias,
+                },
+                on,
+            }));
+            alias = None;
+        }
+        if self.cur.kind == TokKind::Comma {
+            return Err(ParseError {
+                msg: "a join of tables listed by commas is not supported; name it with JOIN ... ON",
+                at: self.cur.start,
+            });
+        }
+        Ok((source, alias))
+    }
+
+    /// `[INNER] JOIN` or `LEFT [OUTER] JOIN`, if one is next.
+    fn parse_join(&mut self) -> PResult<Option<JoinKind>> {
+        let at = self.cur.start;
+        let kind = if self.eat_ident_word("inner")? || self.cur_is("join") {
+            JoinKind::Inner
+        } else if self.eat_ident_word("left")? {
+            self.eat_ident_word("outer")?;
+            JoinKind::Left
+        } else {
+            for (word, msg) in [
+                (
+                    "right",
+                    "RIGHT JOIN is not supported; swap its sides as a LEFT JOIN",
+                ),
+                ("full", "FULL JOIN is not supported"),
+                ("cross", "CROSS JOIN is not supported"),
+                ("natural", "NATURAL JOIN is not supported"),
+            ] {
+                if self.cur_is(word) {
+                    return Err(ParseError { msg, at });
+                }
+            }
+            return Ok(None);
+        };
+        self.expect_ident_word("join")?;
+        Ok(Some(kind))
+    }
+
+    /// A table or `(query)`, with its alias and, for a query, names for its columns.
+    fn parse_table(&mut self) -> PResult<(Source<'a>, Option<Ident<'a>>)> {
         let mut source = if self.eat(TokKind::LParen)? {
             let query = self.deeper(Self::parse_select)?;
             self.expect(TokKind::RParen)?;
@@ -106,75 +270,28 @@ impl<'a> Parser<'a> {
         } else {
             Source::Named(self.parse_ident()?)
         };
-        let alias = if self.eat(TokKind::KwAs)? || self.cur.kind == TokKind::Ident {
-            Some(self.parse_ident()?)
-        } else {
-            None
+        let alias = match self.eat(TokKind::KwAs)? || self.alias_follows() {
+            true => Some(self.parse_ident()?),
+            false => None,
         };
         if let Source::Nested { columns, .. } = &mut source {
             if alias.is_some() && self.cur.kind == TokKind::LParen {
                 *columns = self.parse_names()?;
             }
         }
-        let from = Scope { with, source };
+        Ok((source, alias))
+    }
 
-        // Optional clauses
-        let where_ = if self.cur.kind == TokKind::KwWhere {
-            self.bump()?;
-            Some(self.parse_or_predicate()?)
-        } else {
-            None
-        };
+    /// Whether the token is a name that may alias what precedes it: not a word that goes on
+    /// with a join or a set operation.
+    fn alias_follows(&self) -> bool {
+        let words = "join inner left right full cross natural on using union intersect except";
+        self.cur.kind == TokKind::Ident && !words.split(' ').any(|word| self.cur_is(word))
+    }
 
-        let mut group_by = Vec::new();
-        if self.cur.kind == TokKind::KwGroup {
-            self.bump()?;
-            self.expect(TokKind::KwBy)?;
-            group_by = self.parse_expr_list()?;
-        }
-
-        let having = if self.cur.kind == TokKind::KwHaving {
-            self.bump()?;
-            Some(self.parse_or_predicate()?)
-        } else {
-            None
-        };
-
-        let mut order_by = Vec::new();
-        if self.cur.kind == TokKind::KwOrder {
-            self.bump()?;
-            self.expect(TokKind::KwBy)?;
-            order_by = self.parse_order_list()?;
-        }
-
-        // `LIMIT n OFFSET m` (standard) or `OFFSET m LIMIT n`, each at most once.
-        let mut offset = None;
-        let mut limit = None;
-        loop {
-            if self.cur.kind == TokKind::KwOffset && offset.is_none() {
-                self.bump()?;
-                offset = Some(self.parse_u64()?);
-            } else if self.cur.kind == TokKind::KwLimit && limit.is_none() {
-                self.bump()?;
-                limit = Some(self.parse_u64()?);
-            } else {
-                break;
-            }
-        }
-
-        let query = Query {
-            distinct,
-            select,
-            from,
-            alias,
-            where_,
-            group_by,
-            having,
-            order_by,
-            offset,
-            limit,
-        };
-        super::split::split(query, || self.close())
+    /// Whether the token is `word`, an identifier in any case.
+    fn cur_is(&self, word: &str) -> bool {
+        self.cur.kind == TokKind::Ident && self.cur.lex.eq_ignore_ascii_case(word)
     }
 
     /// `WITH name [(columns)] AS (query), ...`, each query able to read those before it; none
@@ -315,7 +432,7 @@ impl<'a> Parser<'a> {
 
     /// Whether the token is `word`, an identifier in any case, which is then consumed.
     fn eat_ident_word(&mut self, word: &str) -> PResult<bool> {
-        let found = self.cur.kind == TokKind::Ident && self.cur.lex.eq_ignore_ascii_case(word);
+        let found = self.cur_is(word);
         if found {
             self.bump()?;
         }
@@ -356,7 +473,7 @@ impl<'a> Parser<'a> {
         let mut items = Vec::new();
         loop {
             let expr = self.parse_expr_bp(0)?;
-            let alias = if self.eat(TokKind::KwAs)? || self.cur.kind == TokKind::Ident {
+            let alias = if self.eat(TokKind::KwAs)? || self.alias_follows() {
                 Some(self.parse_ident()?)
             } else {
                 None
@@ -427,8 +544,21 @@ impl<'a> Parser<'a> {
         // `NOT p` binds tighter than AND: `NOT a = 1 AND b = 2` negates only `a = 1`.
         if self.eat(TokKind::KwNot)? {
             self.grow()?;
-            let negated = self.deeper(Self::parse_predicate)?;
-            return Ok(Expr::Not(Box::new(negated)));
+            return Ok(match self.deeper(Self::parse_predicate)? {
+                Expr::Exists { query, negated } => Expr::Exists {
+                    query,
+                    negated: !negated,
+                },
+                negated => Expr::Not(Box::new(negated)),
+            });
+        }
+        if self.eat_ident_word("exists")? {
+            self.expect(TokKind::LParen)?;
+            let query = self.parse_subquery()?;
+            return Ok(Expr::Exists {
+                query,
+                negated: false,
+            });
         }
         if self.cur.kind == TokKind::LParen {
             if let Some(nested) = self.parse_nested_predicate()? {
@@ -977,6 +1107,28 @@ impl<'a> Parser<'a> {
                 at: self.cur.start,
             })
         }
+    }
+}
+
+/// `left op right`, read as `SELECT * FROM (left op right)`.
+fn set_operation<'a>(op: SetOpKind, left: Written<'a>, right: Written<'a>) -> Written<'a> {
+    Query {
+        distinct: false,
+        select: vec![SelectItem {
+            expr: Expr::Star,
+            alias: None,
+        }],
+        from: Scope {
+            with: Vec::new(),
+            source: Source::SetOp(Box::new(SetOp { op, left, right })),
+        },
+        alias: None,
+        where_: None,
+        group_by: Vec::new(),
+        having: None,
+        order_by: Vec::new(),
+        offset: None,
+        limit: None,
     }
 }
 

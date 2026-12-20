@@ -1,0 +1,222 @@
+use super::super::{parse_sql_v0, unnest, PlanError};
+
+/// `sql` parsed and rewritten.
+fn unnested(sql: &str) -> Result<super::Written<'_>, PlanError> {
+    unnest(parse_sql_v0(sql).expect("parses"))
+}
+
+/// Whether `sql` rewrites to what `expected` parses to, its nested queries numbered alike.
+fn rewrites(sql: &str, expected: &str) {
+    let expected = parse_sql_v0(expected).expect("expected parses");
+    assert_eq!(unnested(sql).expect("rewrites"), expected, "{sql}");
+}
+
+/// Whether `sql` is refused, naming `construct`.
+fn refuses(sql: &str, construct: &str) {
+    match unnested(sql) {
+        Err(PlanError::Unsupported(message)) => assert!(message.contains(construct), "{message}"),
+        other => panic!("{sql}: {other:?}"),
+    }
+}
+
+#[test]
+fn leaves_queries_it_does_not_rewrite_as_parsed() {
+    let sqls = [
+        "SELECT a, COUNT(*) FROM t WHERE b IN (SELECT b FROM t WHERE c = 1) GROUP BY a",
+        "WITH s AS (SELECT a FROM t), u AS (SELECT a FROM s) SELECT (SELECT MAX(a) FROM u), \
+         a FROM (SELECT a FROM s WHERE a > (SELECT MIN(a) FROM t)) x WHERE a IN (SELECT a FROM \
+         s) ORDER BY (SELECT MAX(b) FROM t)",
+    ];
+    for sql in sqls {
+        rewrites(sql, sql);
+    }
+}
+
+#[test]
+fn drops_a_with_query_no_longer_read() {
+    rewrites(
+        "WITH s AS (SELECT a FROM t), u AS (SELECT a FROM s) SELECT a FROM t",
+        "SELECT a FROM t",
+    );
+}
+
+#[test]
+fn fuses_intersect_and_except_matching_null_keys() {
+    let (both, absent) = (
+        "COUNT(CASE WHEN a = 1 THEN 1 END) > 0 AND COUNT(CASE WHEN b = 1 THEN 1 END) > 0",
+        "COUNT(CASE WHEN a = 1 THEN 1 END) > 0 AND NOT (COUNT(CASE WHEN b = 1 THEN 1 END) > 0)",
+    );
+    for (op, having) in [("INTERSECT", both), ("EXCEPT", absent)] {
+        rewrites(
+            &format!(
+                "SELECT k FROM t WHERE c = 0 AND a = 1 GROUP BY k {op} SELECT k FROM t WHERE \
+                 c = 0 AND b = 1 GROUP BY k ORDER BY k LIMIT 5"
+            ),
+            &format!(
+                "SELECT k FROM t WHERE c = 0 AND (a = 1 OR b = 1) GROUP BY k HAVING {having} \
+                 ORDER BY k LIMIT 5"
+            ),
+        );
+    }
+}
+
+#[test]
+fn fuses_a_set_operation_of_with_queries_and_their_having() {
+    rewrites(
+        "WITH m AS (SELECT k FROM t WHERE a = 1 GROUP BY k HAVING COUNT(*) >= 3), d AS (SELECT \
+         k FROM t WHERE a = 0 GROUP BY k) SELECT COUNT(*) FROM (SELECT k FROM m EXCEPT SELECT \
+         k FROM d) x",
+        "SELECT COUNT(*) FROM (SELECT k FROM t WHERE a = 1 OR a = 0 GROUP BY k HAVING \
+         COUNT(CASE WHEN a = 1 THEN 1 END) > 0 AND COUNT(CASE WHEN a = 1 THEN 1 END) >= 3 AND \
+         NOT (COUNT(CASE WHEN a = 0 THEN 1 END) > 0)) x",
+    );
+}
+
+#[test]
+fn fuses_a_join_of_grouped_queries_unmatched_on_null_keys() {
+    rewrites(
+        "WITH l AS (SELECT k, COUNT(*) AS c, SUM(v) AS s FROM t WHERE a = 1 GROUP BY k), r AS \
+         (SELECT k, MIN(v) AS m FROM t WHERE a = 2 GROUP BY k) SELECT l.k, c, r.m, c + 1 AS d \
+         FROM l JOIN r ON l.k = r.k ORDER BY d, k",
+        "SELECT \"#0\" AS k, \"#1\" AS c, \"#4\" AS m, \"#1\" + 1 AS d FROM (SELECT k AS \"#0\", \
+         COUNT(CASE WHEN a = 1 THEN 1 END) AS \"#1\", SUM(CASE WHEN a = 1 THEN v END) AS \
+         \"#2\", k AS \"#3\", MIN(CASE WHEN a = 2 THEN v END) AS \"#4\" FROM t WHERE (a = 1 OR \
+         a = 2) AND k IS NOT NULL GROUP BY k HAVING COUNT(CASE WHEN a = 1 THEN 1 END) > 0 AND \
+         COUNT(CASE WHEN a = 2 THEN 1 END) > 0) ORDER BY d, k",
+    );
+}
+
+#[test]
+fn a_left_join_gives_null_not_zero_counts_where_the_right_side_is_absent() {
+    rewrites(
+        "SELECT l.k, l.c, r.c AS rc FROM (SELECT k, COUNT(*) AS c FROM t GROUP BY k) l LEFT \
+         JOIN (SELECT k, COUNT(*) AS c FROM t GROUP BY k) r ON r.k = l.k",
+        "SELECT \"#0\" AS k, \"#1\" AS c, \"#3\" AS rc FROM (SELECT k AS \"#0\", COUNT(*) AS \
+         \"#1\", k AS \"#2\", SUM(CASE WHEN k IS NOT NULL THEN 1 END) AS \"#3\" FROM t GROUP \
+         BY k)",
+    );
+    // COUNT(DISTINCT) of no row is 0, and of a NULL key's group no aggregate gives NULL.
+    refuses(
+        "SELECT l.k, r.d FROM (SELECT k FROM t GROUP BY k) l LEFT JOIN (SELECT k, COUNT(DISTINCT \
+         u) AS d FROM t GROUP BY k) r ON r.k = l.k",
+        "a JOIN",
+    );
+}
+
+#[test]
+fn fuses_exists_on_the_keys_the_outer_query_groups_by() {
+    rewrites(
+        "SELECT h.k, COUNT(*) AS n, COUNT(DISTINCT h.u) FROM t h WHERE h.a = 1 AND NOT EXISTS \
+         (SELECT 1 FROM t e WHERE e.k = h.k AND e.b <> 0) GROUP BY h.k ORDER BY n DESC LIMIT 3",
+        "SELECT k, COUNT(CASE WHEN a = 1 THEN 1 END) AS n, COUNT(DISTINCT CASE WHEN a = 1 THEN \
+         u END) FROM t WHERE a = 1 OR b <> 0 AND k IS NOT NULL GROUP BY k HAVING COUNT(CASE \
+         WHEN a = 1 THEN 1 END) > 0 AND NOT (COUNT(CASE WHEN b <> 0 AND k IS NOT NULL THEN 1 \
+         END) > 0) ORDER BY n DESC LIMIT 3",
+    );
+}
+
+#[test]
+fn fuses_exists_of_a_grouped_query_the_outer_query_reads() {
+    rewrites(
+        "WITH n AS (SELECT k, COUNT(*) AS c FROM t GROUP BY k HAVING COUNT(*) >= 5), g AS \
+         (SELECT k FROM t WHERE a = 1 GROUP BY k) SELECT n.k, n.c FROM n WHERE EXISTS (SELECT \
+         1 FROM g WHERE g.k = n.k) ORDER BY n.c",
+        "SELECT n.k, n.c FROM (SELECT k, COUNT(*) AS c FROM t WHERE k IS NOT NULL GROUP BY k \
+         HAVING COUNT(*) >= 5 AND COUNT(CASE WHEN a = 1 THEN 1 END) > 0) n ORDER BY n.c",
+    );
+}
+
+#[test]
+fn fuses_in_of_the_outer_query_s_one_key() {
+    rewrites(
+        "SELECT h.k, COUNT(*) AS c FROM t h WHERE h.k IN (SELECT k FROM t WHERE a = 1 GROUP BY \
+         k INTERSECT SELECT k FROM t WHERE a = 0 GROUP BY k) GROUP BY h.k",
+        "SELECT k, COUNT(*) AS c FROM t WHERE k IS NOT NULL GROUP BY k HAVING COUNT(CASE WHEN \
+         a = 1 OR a = 0 THEN 1 END) > 0 AND COUNT(CASE WHEN (a = 1 OR a = 0) AND a = 1 THEN 1 \
+         END) > 0 AND COUNT(CASE WHEN (a = 1 OR a = 0) AND a = 0 THEN 1 END) > 0",
+    );
+}
+
+#[test]
+fn a_key_of_a_step_that_may_be_null_is_one_key() {
+    let key = "CASE WHEN a > 0 THEN a END";
+    rewrites(
+        &format!(
+            "SELECT {key} AS k FROM t WHERE b = 1 GROUP BY {key} INTERSECT SELECT {key} AS k FROM \
+             t WHERE b = 2 GROUP BY {key}"
+        ),
+        &format!(
+            "SELECT {key} AS k FROM t WHERE b = 1 OR b = 2 GROUP BY {key} HAVING COUNT(CASE \
+             WHEN b = 1 THEN 1 END) > 0 AND COUNT(CASE WHEN b = 2 THEN 1 END) > 0"
+        ),
+    );
+}
+
+#[test]
+fn filters_an_aggregate_of_case_in_one_case() {
+    rewrites(
+        "SELECT k, COUNT(DISTINCT CASE WHEN v > 0 THEN u END) AS d FROM t WHERE a = 1 AND \
+         EXISTS (SELECT 1 FROM t e WHERE e.k = t.k AND e.a = 2) GROUP BY k",
+        "SELECT k, COUNT(DISTINCT CASE WHEN a = 1 AND v > 0 THEN u END) AS d FROM t WHERE (a = \
+         1 OR a = 2) AND k IS NOT NULL GROUP BY k HAVING COUNT(CASE WHEN a = 1 THEN 1 END) > 0 \
+         AND COUNT(CASE WHEN a = 2 THEN 1 END) > 0",
+    );
+}
+
+#[test]
+fn refuses_what_it_does_not_rewrite_by_name() {
+    // A part grouped by position, which fusion does not read.
+    refuses(
+        "SELECT k FROM t GROUP BY 1 INTERSECT SELECT k FROM t GROUP BY k",
+        "INTERSECT or EXCEPT",
+    );
+    refuses(
+        "SELECT k FROM t INTERSECT SELECT k FROM t",
+        "INTERSECT or EXCEPT",
+    );
+    refuses(
+        "SELECT a.k FROM (SELECT k FROM t GROUP BY k) a JOIN (SELECT j FROM t GROUP BY j) b ON \
+         a.k = b.j",
+        "a JOIN",
+    );
+    refuses(
+        "SELECT k FROM t h WHERE EXISTS (SELECT 1 FROM t e WHERE e.k > h.k) GROUP BY k",
+        "correlated subquery",
+    );
+    // A part kept where absent whose HAVING may be NULL, which NOT would not keep.
+    refuses(
+        "SELECT k FROM t WHERE a = 1 GROUP BY k EXCEPT SELECT k FROM t WHERE a = 2 GROUP BY k \
+         HAVING SUM(v) > 0",
+        "INTERSECT or EXCEPT",
+    );
+    // Two COUNT(DISTINCT)s, which planning refuses.
+    refuses(
+        "SELECT l.k, l.d, r.d AS e FROM (SELECT k, COUNT(DISTINCT u) AS d FROM t WHERE a = 1 \
+         GROUP BY k) l JOIN (SELECT k, COUNT(DISTINCT u) AS d FROM t WHERE a = 2 GROUP BY k) r \
+         ON l.k = r.k",
+        "a JOIN",
+    );
+    // A LEFT join's right side with a HAVING, which would drop the left side's groups.
+    refuses(
+        "SELECT l.k FROM (SELECT k FROM t GROUP BY k) l LEFT JOIN (SELECT k FROM t WHERE a = 1 \
+         GROUP BY k HAVING COUNT(*) > 1) r ON l.k = r.k",
+        "a JOIN",
+    );
+    refuses(
+        "SELECT * FROM (SELECT k FROM t GROUP BY k) l JOIN (SELECT k FROM t WHERE a = 1 GROUP \
+         BY k) r ON l.k = r.k",
+        "SELECT *",
+    );
+}
+
+#[test]
+fn numbers_nested_queries_as_the_parser_does() {
+    // The joined queries were 0 and 1, the scalar subquery 2; the fused join is now 0.
+    rewrites(
+        "SELECT l.k FROM (SELECT k FROM t GROUP BY k) l JOIN (SELECT k FROM t WHERE a = 1 GROUP \
+         BY k) r ON l.k = r.k WHERE l.k > (SELECT MIN(k) FROM t)",
+        "SELECT \"#0\" AS k FROM (SELECT k AS \"#0\", k AS \"#1\" FROM t WHERE k IS NOT NULL \
+         GROUP BY k HAVING COUNT(CASE WHEN a = 1 THEN 1 END) > 0) WHERE \"#0\" > (SELECT \
+         MIN(k) FROM t)",
+    );
+}

@@ -1,0 +1,122 @@
+//! The syntax tree's parts, to change in place: the expressions an expression holds, and the
+//! queries a query nests, in the order the parser numbers them.
+
+use super::{Expr, Query, Source, Subquery, Written};
+
+/// Calls `visit` on `expr` and, where it returns true, on each expression in it, its nested
+/// queries aside.
+pub(super) fn visit_mut<'a>(expr: &mut Expr<'a>, visit: &mut impl FnMut(&mut Expr<'a>) -> bool) {
+    if visit(expr) {
+        for child in children_mut(expr) {
+            visit_mut(child, visit);
+        }
+    }
+}
+
+/// The expressions `expr` holds, to change in place, as [`super::inline::children`] gives them;
+/// its nested queries aside.
+pub(super) fn children_mut<'e, 'a>(expr: &'e mut Expr<'a>) -> Vec<&'e mut Expr<'a>> {
+    match expr {
+        Expr::Binary { left, right, .. }
+        | Expr::Compare { left, right, .. }
+        | Expr::Like {
+            left,
+            pattern: right,
+            ..
+        }
+        | Expr::And(left, right)
+        | Expr::Or(left, right) => vec![left, right],
+        Expr::Agg { arg: one, .. }
+        | Expr::Not(one)
+        | Expr::IsNull { left: one, .. }
+        | Expr::Cast { expr: one, .. }
+        | Expr::InQuery { left: one, .. } => vec![one],
+        Expr::Between {
+            left, low, high, ..
+        } => vec![left, low, high],
+        Expr::In { left, values, .. } => std::iter::once(&mut **left).chain(values).collect(),
+        Expr::Call { args, .. } => args.iter_mut().collect(),
+        Expr::Case {
+            branches,
+            otherwise,
+        } => (branches.iter_mut().flat_map(|(when, then)| [when, then]))
+            .chain(otherwise.as_deref_mut())
+            .collect(),
+        Expr::Window(window) => std::iter::once(&mut window.function)
+            .chain(&mut window.partition)
+            .chain(window.order.iter_mut().map(|item| &mut item.expr))
+            .collect(),
+        Expr::Star
+        | Expr::Ident(_)
+        | Expr::Qualified { .. }
+        | Expr::Int(_)
+        | Expr::Number(_)
+        | Expr::Str(_)
+        | Expr::Subquery(_)
+        | Expr::Exists { .. }
+        | Expr::Null => Vec::new(),
+    }
+}
+
+/// A query nested in another, with its number: `None` for a set operation's operand.
+pub(super) type Nested<'s, 'a> = (Option<&'s mut usize>, &'s mut Written<'a>);
+
+/// The queries `query` nests directly, in the order the parser closes them: its WITH's, then
+/// those of its SELECT list, FROM, WHERE, GROUP BY, HAVING and ORDER BY.
+pub(super) fn nested_mut<'s, 'a>(query: &'s mut Written<'a>) -> Vec<Nested<'s, 'a>> {
+    let Query {
+        select,
+        from,
+        where_,
+        group_by,
+        having,
+        order_by,
+        ..
+    } = query;
+    let mut found: Vec<Nested<'s, 'a>> = (from.with.iter_mut())
+        .map(|cte| (Some(&mut cte.id), &mut cte.query))
+        .collect();
+    for item in select {
+        subqueries(&mut item.expr, &mut found);
+    }
+    match &mut from.source {
+        Source::Named(_) => {}
+        Source::Nested { id, query, .. } => found.push((Some(id), query)),
+        Source::Join(join) => {
+            for side in [&mut join.left, &mut join.right] {
+                if let Source::Nested { id, query, .. } = &mut side.source {
+                    found.push((Some(id), query));
+                }
+            }
+            subqueries(&mut join.on, &mut found);
+        }
+        Source::SetOp(set_op) => {
+            found.extend([(None, &mut set_op.left), (None, &mut set_op.right)])
+        }
+    }
+    let clauses = (where_.iter_mut()).chain(group_by).chain(having);
+    for expr in clauses.chain(order_by.iter_mut().map(|item| &mut item.expr)) {
+        subqueries(expr, &mut found);
+    }
+    found
+}
+
+/// The queries `expr` nests, in order, onto `found`.
+fn subqueries<'s, 'a>(expr: &'s mut Expr<'a>, found: &mut Vec<Nested<'s, 'a>>) {
+    match expr {
+        Expr::Subquery(Subquery { id, query })
+        | Expr::Exists {
+            query: Subquery { id, query },
+            ..
+        } => found.push((Some(id), query)),
+        Expr::InQuery {
+            left,
+            query: Subquery { id, query },
+            ..
+        } => {
+            subqueries(left, found);
+            found.push((Some(id), query));
+        }
+        _ => (children_mut(expr).into_iter()).for_each(|child| subqueries(child, found)),
+    }
+}

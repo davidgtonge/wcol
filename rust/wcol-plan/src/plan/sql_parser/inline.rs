@@ -199,7 +199,7 @@ fn find<'s, 'a>(
 }
 
 /// The expressions `expr` holds, its subquery's aside.
-fn children<'e, 'a>(expr: &'e Expr<'a>) -> Vec<&'e Expr<'a>> {
+pub(super) fn children<'e, 'a>(expr: &'e Expr<'a>) -> Vec<&'e Expr<'a>> {
     match expr {
         Expr::Binary { left, right, .. }
         | Expr::Compare { left, right, .. }
@@ -237,6 +237,7 @@ fn children<'e, 'a>(expr: &'e Expr<'a>) -> Vec<&'e Expr<'a>> {
         | Expr::Number(_)
         | Expr::Str(_)
         | Expr::Subquery(_)
+        | Expr::Exists { .. }
         | Expr::Null => Vec::new(),
     }
 }
@@ -276,6 +277,12 @@ fn inline_in<'s, 'a>(
             query: inner,
             columns,
         } => (*id, query.alias, &**inner, &scope[..], columns),
+        Source::Join(_) => return Err(PlanError::Unsupported("a JOIN WCOL does not rewrite")),
+        Source::SetOp(_) => {
+            return Err(PlanError::Unsupported(
+                "an INTERSECT or EXCEPT WCOL does not rewrite",
+            ))
+        }
     };
     if let Some(Answer::Table(table)) = answers.get(id) {
         let table = Ident(table);

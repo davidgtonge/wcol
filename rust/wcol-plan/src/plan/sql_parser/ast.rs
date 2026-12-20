@@ -53,6 +53,48 @@ pub enum Source<'a> {
         query: Box<Written<'a>>,
         columns: Vec<Ident<'a>>,
     },
+    /// `left [INNER | LEFT] JOIN right ON on`: its reader's alias is `None`, each side having
+    /// its own.
+    Join(Box<Join<'a>>),
+    /// `left op right`, read as `SELECT * FROM (left op right)`: its ORDER BY and LIMIT are its
+    /// reader's.
+    SetOp(Box<SetOp<'a>>),
+}
+
+/// A join of two sources, each named by its alias, else by its table's or query's name.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Join<'a> {
+    pub kind: JoinKind,
+    pub left: Joined<'a>,
+    pub right: Joined<'a>,
+    pub on: Expr<'a>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Joined<'a> {
+    pub source: Source<'a>,
+    pub alias: Option<Ident<'a>>,
+}
+
+/// Which rows a join keeps: `Inner` those with a match, `Left` every left row besides.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JoinKind {
+    Inner,
+    Left,
+}
+
+/// `left op right`, its operands' columns matched by position, each row once.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SetOp<'a> {
+    pub op: SetOpKind,
+    pub left: Written<'a>,
+    pub right: Written<'a>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SetOpKind {
+    Intersect,
+    Except,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -189,6 +231,11 @@ pub enum Expr<'a> {
     /// `left [NOT] IN (SELECT ...)`: the values of a subquery's one column.
     InQuery {
         left: Box<Expr<'a>>,
+        query: Subquery<'a>,
+        negated: bool,
+    },
+    /// `[NOT] EXISTS (SELECT ...)`, which [`super::unnest`] rewrites before planning.
+    Exists {
         query: Subquery<'a>,
         negated: bool,
     },

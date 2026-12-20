@@ -19,8 +19,8 @@ use crate::plan::result::{
 };
 use crate::plan::scans::{best_units_first, node_scans, scan_output, top_k_ranges};
 use crate::plan::sql_parser::{
-    break_ties_at_limit, inline, parse_sql_v0, plan_lowered, Answer, Column, OutputItem, PlanError,
-    Written,
+    break_ties_at_limit, inline, parse_sql_v0, plan_lowered, unnest, Answer, Column, OutputItem,
+    PlanError, Written,
 };
 use wcol_data::catalog::{CatalogColumn, ColumnKind, Logical};
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
@@ -259,13 +259,15 @@ pub(crate) fn lower_rows(
 const UNSUPPORTED: &str = "sql is not supported by the planner";
 
 /// `sql` parsed, or why the planner does not read it.
+/// `sql` parsed, its joins, set operations and EXISTS rewritten ([`unnest`]).
 pub(crate) fn parse_sql(sql: &str) -> WcolResult<Written<'_>> {
-    parse_sql_v0(sql).map_err(|err| {
+    let written = parse_sql_v0(sql).map_err(|err| {
         WcolError::new(
             ErrorClass::Refused,
             format!("{UNSUPPORTED}: {} at {}", err.msg, err.at),
         )
-    })
+    })?;
+    unnest(written).map_err(sql_error)
 }
 
 /// A planning error as a job reports it: only what the planner does not run is unsupported; a

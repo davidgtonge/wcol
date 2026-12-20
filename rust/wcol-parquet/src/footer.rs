@@ -294,6 +294,32 @@ pub fn read_each(
     data_end: u64,
     mut each: impl FnMut(&ColumnChunkInfo<'_>, &Chunk),
 ) -> Result<Footer, FooterError> {
+    let parsed = map_chunks(metadata, data_end, |info, chunk| {
+        each(info, &chunk);
+        chunk
+    })?;
+    Ok(Footer {
+        leaves: parsed.leaves,
+        layouts: parsed.layouts,
+        row_groups: parsed.row_groups,
+        chunks: parsed.chunks,
+    })
+}
+
+pub(crate) struct ParsedFooter<C> {
+    pub leaves: Vec<Leaf>,
+    layouts: Vec<Result<Layout, Unsupported>>,
+    pub row_groups: Vec<u64>,
+    pub rows: u64,
+    pub chunks: Vec<C>,
+}
+
+/// Validate chunks in file order and retain only the caller's representation of each one.
+pub(crate) fn map_chunks<C>(
+    metadata: &[u8],
+    data_end: u64,
+    mut map: impl FnMut(&ColumnChunkInfo<'_>, Chunk) -> C,
+) -> Result<ParsedFooter<C>, FooterError> {
     let leaves: OnceCell<Vec<Leaf>> = OnceCell::new();
     let mut chunks = Vec::new();
     let mut row_groups = Vec::new();
@@ -311,8 +337,7 @@ pub fn read_each(
             };
             match add(&info, leaves, data_end, chunks.len(), &mut row_groups) {
                 Ok(chunk) => {
-                    each(&info, &chunk);
-                    chunks.push(chunk);
+                    chunks.push(map(&info, chunk));
                     Ok(())
                 }
                 Err(error) => stop(error),
@@ -337,11 +362,19 @@ pub fn read_each(
     }
     let rows = row_groups
         .iter()
-        .try_fold(0u64, |sum, &rows| sum.checked_add(rows));
-    if rows.is_none() || summary.num_rows.and_then(|n| u64::try_from(n).ok()) != rows {
+        .try_fold(0u64, |sum, &rows| sum.checked_add(rows))
+        .ok_or(FooterError::Rows)?;
+    if summary.num_rows.and_then(|n| u64::try_from(n).ok()) != Some(rows) {
         return Err(FooterError::Rows);
     }
-    Footer::new(leaves, row_groups, chunks)
+    let layouts = leaves.iter().map(layout).collect::<Result<Vec<_>, _>>()?;
+    Ok(ParsedFooter {
+        leaves,
+        layouts,
+        row_groups,
+        rows,
+        chunks,
+    })
 }
 
 /// Check one column chunk against its place `at` and its column; the first chunk of a row group

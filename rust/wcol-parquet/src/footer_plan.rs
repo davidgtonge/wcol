@@ -48,9 +48,8 @@ pub fn plan_footer(metadata: &[u8], file_size: u64) -> Result<Plan, Error> {
         .checked_sub(8)
         .and_then(|end| end.checked_sub(metadata.len() as u64))
         .ok_or(footer::FooterError::Trailer)?;
-    let mut chunks = Vec::new();
     let (mut min_bytes, mut max_bytes) = (Vec::new(), Vec::new());
-    let footer = footer::read_each(metadata, data_end, |info, pages| {
+    let footer = footer::map_chunks(metadata, data_end, |info, pages| {
         let leaf = info.index as usize;
         if leaf >= min_bytes.len() {
             min_bytes.resize(leaf + 1, None);
@@ -63,17 +62,15 @@ pub fn plan_footer(metadata: &[u8], file_size: u64) -> Result<Plan, Error> {
         if let Some(max) = max.filter(|value| !value.is_empty()) {
             narrow(&mut max_bytes[leaf], max, Ordering::Greater);
         }
-        chunks.push(chunk(info, *pages));
+        chunk(info, pages)
     })?;
-    let rows = footer.rows();
-    let (leaves, row_groups, _) = footer.into_parts();
-    min_bytes.resize(leaves.len(), None);
-    max_bytes.resize(leaves.len(), None);
+    min_bytes.resize(footer.leaves.len(), None);
+    max_bytes.resize(footer.leaves.len(), None);
     Ok(Plan {
-        rows,
-        leaves,
-        row_groups,
-        chunks,
+        rows: footer.rows,
+        leaves: footer.leaves,
+        row_groups: footer.row_groups,
+        chunks: footer.chunks,
         min_bytes,
         max_bytes,
     })

@@ -99,8 +99,14 @@ fn footer_plans_keep_chunk_order_and_leaf_byte_bounds() {
     let mut bounded = 0;
     for path in files() {
         let bytes = std::fs::read(&path).unwrap();
-        let (metadata, _) = metadata(&bytes);
+        let (metadata, data_end) = metadata(&bytes);
         let plan = plan_footer(metadata, bytes.len() as u64).unwrap();
+        let scanner = footer::read(metadata, data_end).unwrap();
+        assert_eq!(plan.rows, scanner.rows());
+        let (leaves, row_groups, chunks) = scanner.into_parts();
+        assert_eq!(plan.leaves, leaves);
+        assert_eq!(plan.row_groups, row_groups);
+        assert!(plan.chunks.iter().map(|chunk| chunk.pages).eq(chunks));
         let place = |chunk: &footer_plan::Chunk| (chunk.row_group, chunk.leaf);
         assert!(plan.chunks.windows(2).all(|w| place(&w[0]) < place(&w[1])));
         let leaves = plan.leaves.len();

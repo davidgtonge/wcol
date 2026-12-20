@@ -175,6 +175,13 @@ fn main() {
         std::process::exit(2);
     });
     let mut footers = FooterCache::new(args.footer_cache);
+    // A timing run's first run reads the footer itself.
+    if args.mode == Mode::Counted {
+        if let Err(why) = footers.footer(&file) {
+            eprintln!("{}: {why}", args.path);
+            std::process::exit(2);
+        }
+    }
     let queries: Vec<Query> = std::io::stdin()
         .lock()
         .lines()
@@ -182,40 +189,43 @@ fn main() {
         .filter(|input| !input.trim().is_empty())
         .map(|input| serde_json::from_str(&input).expect("a {name, sql} line"))
         .collect();
-    let mut out = std::io::stdout().lock();
-    let mut print = |query: &Query, (mut report, answer): Line| {
-        report.insert("name".into(), json!(query.name));
-        writeln!(out, "{}", line(report, answer.as_deref())).expect("stdout");
-        out.flush().expect("stdout");
-    };
     match args.mode {
         Mode::Counted => {
-            if let Err(why) = footers.footer(&file) {
-                eprintln!("{}: {why}", args.path);
-                std::process::exit(2);
-            }
             // Every query's counted run comes first: once counting stops, it cannot start again.
             let counted: Vec<_> = queries
                 .iter()
                 .map(|query| counted(&file, &mut footers, &query.sql, &args))
                 .collect();
             alloc_track::stop_counting();
+            let mut out = std::io::stdout().lock();
             for (query, counted) in queries.iter().zip(counted) {
-                print(query, counted_line(&file, &mut footers, counted, &args));
+                print(
+                    &mut out,
+                    query,
+                    counted_line(&file, &mut footers, counted, &args),
+                );
             }
         }
         Mode::Timing => {
             alloc_track::stop_counting();
+            let mut out = std::io::stdout().lock();
             for query in &queries {
                 let body = json_body("hits", &query.sql, ROW_CAP, &args.hints);
                 let line = match timed(&file, &mut footers, &body, &args) {
                     Ok((runs, answer)) => (ok(runs), Some(answer)),
                     Err(report) => (report, None),
                 };
-                print(query, line);
+                print(&mut out, query, line);
             }
         }
     }
+}
+
+/// Print a query's line as soon as it is done.
+fn print(out: &mut impl Write, query: &Query, (mut report, answer): Line) {
+    report.insert("name".into(), json!(query.name));
+    writeln!(out, "{}", line(report, answer.as_deref())).expect("stdout");
+    out.flush().expect("stdout");
 }
 
 /// A query's report, and its answer's JSON as the host printed it.

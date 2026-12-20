@@ -5,7 +5,7 @@ use wcol_predicate::CmpOp;
 fn table<'a>(query: &Written<'a>) -> &'a str {
     match query.from.source {
         Source::Named(Ident(name)) => name,
-        Source::Nested { .. } => panic!("a nested query"),
+        ref other => panic!("not a table: {other:?}"),
     }
 }
 
@@ -521,14 +521,21 @@ fn a_quoted_identifier_is_a_name_and_never_a_keyword() {
     }
 }
 
+/// A join, a set operation or a query of one row reaches no plan as written: it is refused by
+/// name ([`super::unnest`] rewrites those it can first).
 #[test]
-fn rejects_joins() {
+fn plans_no_join_as_written() {
     for sql in [
         "SELECT COUNT(*) FROM hits JOIN users ON hits.UserID = users.UserID",
-        "SELECT COUNT(*) FROM hits, users",
+        "SELECT UserID FROM hits EXCEPT SELECT UserID FROM users",
     ] {
-        assert!(parse_sql_v0(sql).is_err(), "accepted {sql}");
+        let refused = inline(&parse_sql_v0(sql).unwrap(), &[]);
+        assert!(
+            matches!(refused, Err(PlanError::Unsupported(_))),
+            "{sql}: {refused:?}"
+        );
     }
+    assert!(parse_sql_v0("SELECT COUNT(*) FROM hits, users").is_err());
 }
 
 #[test]
@@ -824,4 +831,93 @@ fn windows_over_groups_are_split_from_them_into_a_nested_query() {
         let query = parse_sql_v0(written).unwrap();
         assert!(matches!(query.from.source, Source::Named(_)), "{written}");
     }
+}
+
+/// A JOIN's sides keep their aliases, a RIGHT join its sides swapped; the words that go on with
+/// a join alias nothing; FULL, CROSS, NATURAL, USING and comma joins are refused by name.
+#[test]
+fn parse_joins() {
+    let joined = |sql| match parse_sql_v0(sql).unwrap().from.source {
+        Source::Join(join) => *join,
+        other => panic!("{sql}: not a join: {other:?}"),
+    };
+    let join = joined("SELECT a.x FROM t a JOIN (SELECT k FROM u) AS b ON a.k = b.k WHERE a.x > 1");
+    assert_eq!(join.kind, JoinKind::Inner);
+    assert_eq!(join.left.source, Source::Named(Ident("t")));
+    assert_eq!(join.left.alias, Some(Ident("a")));
+    assert!(matches!(join.right.source, Source::Nested { .. }));
+    assert_eq!(join.right.alias, Some(Ident("b")));
+    let join = joined("SELECT x FROM t LEFT OUTER JOIN u ON t.k = u.k");
+    assert_eq!((join.kind, join.left.alias), (JoinKind::Left, None));
+    let join = joined("SELECT x FROM t INNER JOIN u ON t.k = u.k INNER JOIN v ON v.k = t.k");
+    assert!(matches!(join.left.source, Source::Join(_)));
+    for (sql, refusal) in [
+        ("SELECT x FROM t RIGHT JOIN u ON t.k = u.k", "RIGHT JOIN"),
+        ("SELECT x FROM t FULL JOIN u ON t.k = u.k", "FULL JOIN"),
+        ("SELECT x FROM t CROSS JOIN u", "CROSS JOIN"),
+        ("SELECT x FROM t NATURAL JOIN u", "NATURAL JOIN"),
+        ("SELECT x FROM t JOIN u USING (k)", "USING"),
+        ("SELECT x FROM t, u WHERE t.k = u.k", "commas"),
+    ] {
+        let err = parse_sql_v0(sql).unwrap_err();
+        assert!(err.msg.contains(refusal), "{sql}: {}", err.msg);
+    }
+}
+
+/// INTERSECT binds tighter than EXCEPT, which groups from the left; ORDER BY and LIMIT after the
+/// last operand are the whole operation's, and a WITH before the first is too. UNION and ALL are
+/// refused by name.
+#[test]
+fn parse_set_operations() {
+    let set_op = |query: &Written<'static>| match &query.from.source {
+        Source::SetOp(set_op) => (**set_op).clone(),
+        other => panic!("not a set operation: {other:?}"),
+    };
+    let q = parse_sql_v0(
+        "WITH w AS (SELECT k FROM t) SELECT k FROM w EXCEPT SELECT k FROM u \
+         INTERSECT DISTINCT SELECT k FROM v EXCEPT SELECT k FROM x ORDER BY k LIMIT 3",
+    )
+    .unwrap();
+    assert_eq!(q.select[0].expr, Expr::Star);
+    assert_eq!(
+        (q.from.with.len(), q.order_by.len(), q.limit),
+        (1, 1, Some(3))
+    );
+    let last = set_op(&q);
+    assert_eq!((last.op, table(&last.right)), (SetOpKind::Except, "x"));
+    let first = set_op(&last.left);
+    assert_eq!((first.op, table(&first.left)), (SetOpKind::Except, "w"));
+    let intersect = set_op(&first.right);
+    assert_eq!(intersect.op, SetOpKind::Intersect);
+    assert_eq!(
+        (table(&intersect.left), table(&intersect.right)),
+        ("u", "v")
+    );
+    for (sql, refusal) in [
+        ("SELECT k FROM t UNION SELECT k FROM u", "UNION"),
+        ("SELECT k FROM t INTERSECT ALL SELECT k FROM u", "ALL"),
+    ] {
+        let err = parse_sql_v0(sql).unwrap_err();
+        assert!(err.msg.contains(refusal), "{sql}: {}", err.msg);
+    }
+    // An operand's own ORDER BY or LIMIT is in a nested query.
+    assert!(parse_sql_v0("SELECT k FROM t LIMIT 1 EXCEPT SELECT k FROM u").is_err());
+}
+
+/// `[NOT] EXISTS (query)` is a predicate, NOT folded into it; a SELECT without FROM is refused.
+#[test]
+fn parse_exists_and_no_from() {
+    let q = parse_sql_v0(
+        "SELECT k FROM t WHERE NOT EXISTS (SELECT 1 FROM u WHERE u.k = t.k) \
+         AND EXISTS (SELECT 1 FROM v)",
+    )
+    .unwrap();
+    let Some(Expr::And(left, right)) = &q.where_ else {
+        panic!("{:?}", q.where_);
+    };
+    assert!(matches!(**left, Expr::Exists { negated: true, .. }));
+    assert!(matches!(**right, Expr::Exists { negated: false, .. }));
+    assert!(parse_sql_v0("SELECT k FROM t WHERE EXISTS (1)").is_err());
+    let err = parse_sql_v0("SELECT (SELECT COUNT(*) FROM t) AS n").unwrap_err();
+    assert!(err.msg.contains("without FROM"), "{}", err.msg);
 }

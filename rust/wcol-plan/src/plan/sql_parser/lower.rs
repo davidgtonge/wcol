@@ -308,6 +308,9 @@ fn lower_term<'a>(expr: &Expr<'a>, names: Names<'_, 'a>) -> Result<Expr<'a>, Pla
                 negated: *negated,
             },
         },
+        Expr::Exists { .. } => {
+            return Err(PlanError::Unsupported("an EXISTS WCOL does not rewrite"))
+        }
         Expr::Agg {
             func: AggFn::Count,
             distinct: false,

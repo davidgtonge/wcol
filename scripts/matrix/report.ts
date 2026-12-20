@@ -50,6 +50,8 @@ const cell = (text: string) => text.replaceAll("|", "\\|");
 
 function table(group: readonly Point[]): string[] {
   const hot = new Map(speedups(group, "hot").map((speedup) => [`${speedup.wcol.series}#${speedup.other.series}#${speedup.wcol.vcpus}#${speedup.wcol.memory_bytes}#${speedup.wcol.run}`, speedup]));
+  // With more than one WCOL series, each speedup names the one it is over.
+  const several = new Set(group.filter((point) => point.engine === "wcol").map((point) => point.series)).size > 1;
   const rows = group.map((point) => {
     const failures = FAILURES.flatMap((status) => (point.statuses[status] ? [`${point.statuses[status]} ${status.replaceAll("_", " ")}`] : [])).join(", ");
     const versus =
@@ -57,7 +59,7 @@ function table(group: readonly Point[]): string[] {
         ? ""
         : [...hot.values()]
             .filter((speedup) => speedup.other === point)
-            .map((speedup) => `${speedup.geomean.toFixed(2)}×${speedup.full ? "" : ` (${speedup.queries} common)`}`)
+            .map((speedup) => `${several ? `${speedup.wcol.label.replace(/^WCOL /, "")}: ` : ""}${speedup.geomean.toFixed(2)}×${speedup.full ? "" : ` (${speedup.queries} common)`}`)
             .join(", ");
     const memory = point.memory_bytes === null ? "none" : `${bytes(point.memory_bytes)}${point.enforced ? "" : " budget"}`;
     const peak = point.peak_anon_bytes ?? point.peak_rss_bytes;

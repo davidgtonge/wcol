@@ -156,7 +156,10 @@ function xyPanels(panels: readonly Panel[], xAxis: Axis, yAxis: Axis, legendExtr
       const missing = sorted.filter((point) => point.y === null);
       const stripY = bottom + 62 + strip * STRIP_H;
       if (missing.length > 0) strip += 1;
+      // An engine's series share a marker, so their off-the-line rows are named.
+      const rowName = shared && missing.length > 0 ? text(PLOT.left - 6, stripY + 4, line.label.replace(`${engineName(line.engine)} `, ""), { cls: "ink2", size: 9.5, anchor: "end" }) : "";
       return [
+        rowName,
         segments.length > 0 ? `<path class="e-${line.engine} line" d="${segments.join("")}"${lineStyle(dashes(line))}/>` : "",
         ...drawn.map((point) => marker(line.engine, x.at(point.x), y.at(point.y!), point.filled, point.tip)),
         ...missing.map((point) => marker(line.engine, x.at(point.x), stripY, point.filled, point.tip) + text(x.at(point.x), stripY + 15, point.note, { cls: "ink2", size: 9.5, anchor: "middle" })),

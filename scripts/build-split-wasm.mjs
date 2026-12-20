@@ -11,6 +11,9 @@
  * `gzip` and `zstd` enable the scanner's gzip and ZSTD page decoders. They apply to the node
  * Wasm only: the coordinator does not scan pages. The default node build leaves them off.
  *
+ * Both builds always turn on `kmeans` (`CREATE MODEL`), which native builds leave out: the
+ * hosts drive the resident k-means through exports only it links.
+ *
  * ZSTD is libzstd, C compiled for wasm32 by the `cc` crate, which needs a clang with the
  * WebAssembly backend: `CC_wasm32_unknown_unknown` and `AR_wasm32_unknown_unknown` name it
  * and its llvm-ar. Unset on macOS, whose own clang has no such backend, they are Homebrew's
@@ -68,9 +71,7 @@ const cargo = [
   "--release",
   "--offline",
 ];
-if (features.length) {
-  cargo.push("--features", features.join(","));
-}
+cargo.push("--features", ["kmeans", ...features].join(","));
 /** The C toolchain for libzstd: the environment's, or on macOS Homebrew's LLVM. */
 function wasmC() {
   if (!features.includes("zstd") || process.env.CC_wasm32_unknown_unknown) return {};

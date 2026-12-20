@@ -1,5 +1,5 @@
 //! Coordinator Wasm. Planning (`wcol_plan_job`), streaming reduce, the coordinator's
-//! fragments, and client JSON.
+//! fragments, client JSON, and with `kmeans` the k-means rounds.
 
 #![deny(unused, dead_code)]
 
@@ -19,10 +19,16 @@ static KEEP_NODE_FFI: [wcol_exec::ffi::memory::FfiSymbol;
 static KEEP_STREAM_POOL_FFI: [wcol_exec::ffi::memory::FfiSymbol;
     wcol_exec::ffi::pool::STREAM_POOL_FFI_LEN] = wcol_exec::ffi::pool::STREAM_POOL_FFI;
 
+#[cfg(feature = "kmeans")]
 #[allow(dead_code)]
 #[used]
-static KEEP_ITERATIVE_FFI: [wcol_exec::ffi::memory::FfiSymbol; 6] =
-    wcol_exec::ffi::kmeans::ITERATIVE_COORDINATOR_FFI;
+static KEEP_KMEANS_FFI: (
+    [wcol_exec::ffi::memory::FfiSymbol; 4],
+    [wcol_exec::ffi::memory::FfiSymbol; 6],
+) = (
+    wcol_exec::ffi::pool::resident::RESIDENT_FFI,
+    wcol_exec::ffi::kmeans::ITERATIVE_COORDINATOR_FFI,
+);
 
 #[allow(dead_code)]
 #[used]

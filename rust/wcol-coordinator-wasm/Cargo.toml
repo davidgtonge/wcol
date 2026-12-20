@@ -16,3 +16,8 @@ wcol-plan = { path = "../wcol-plan" }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 dlmalloc = { version = "0.2", features = ["global"] }
+
+[features]
+# `CREATE MODEL`: its planning, the resident k-means and the coordinator's k-means exports.
+# `scripts/build-split-wasm.mjs` always turns it on.
+kmeans = ["wcol-exec/kmeans", "wcol-plan/kmeans"]

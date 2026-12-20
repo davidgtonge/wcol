@@ -9,6 +9,7 @@ fn column(name: &str, kind: ColumnKind, physical: i32) -> CatalogColumn {
         kind,
         physical,
         type_length: 0,
+        logical: wcol_data::catalog::Logical::None,
         max_def: 1,
         max_rep: 0,
         null_free: false,
@@ -80,12 +81,22 @@ fn program() -> FinaliseProgram {
             },
             CoordinatorStep::Parquet {
                 target_row_group_rows: 4096,
-                columns: vec![ExportColumn {
-                    name: "URL".into(),
-                    optional: true,
-                    physical: 6,
-                    type_length: 0,
-                }],
+                columns: vec![
+                    ExportColumn {
+                        name: "URL".into(),
+                        optional: true,
+                        physical: 6,
+                        type_length: 0,
+                        date: false,
+                    },
+                    ExportColumn {
+                        name: "EventDate".into(),
+                        optional: false,
+                        physical: 1,
+                        type_length: 0,
+                        date: true,
+                    },
+                ],
             },
         ],
     }

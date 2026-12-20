@@ -5,6 +5,7 @@ mod plan;
 pub use plan::{break_ties_at_limit, plan_query, Column, OutputItem, OutputSource, PlanError};
 
 mod ast;
+mod inline;
 mod lexer;
 mod lower;
 mod parser;
@@ -12,10 +13,11 @@ mod parser;
 mod tests;
 
 pub use ast::*;
+pub use inline::inline;
 use lexer::*;
 use parser::*;
 
-pub fn parse_sql_v0(input: &str) -> PResult<Query<'_>> {
+pub fn parse_sql_v0(input: &str) -> PResult<Written<'_>> {
     Parser::new(input)?.parse_query()
 }
 
@@ -24,6 +26,8 @@ pub fn parse_statement(input: &str) -> PResult<Statement<'_>> {
     if parser.cur.kind == TokKind::Ident && parser.cur.lex.eq_ignore_ascii_case("CREATE") {
         parser.parse_create_model()
     } else {
-        parser.parse_query().map(Statement::Query)
+        parser
+            .parse_query()
+            .map(|query| Statement::Query(Box::new(query)))
     }
 }

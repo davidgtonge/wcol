@@ -10,7 +10,7 @@
 #   beside it `native_bench`, whose spill counters the runner records (`--wcol-bench`).
 # - duckdb: the official CLI release DUCKDB_VERSION (v2.0.1, the version ClickBench publishes),
 #   checked by SHA-256, to <prefix>/duckdb/<version>/duckdb.
-# - clickhouse: the release CLICKHOUSE_VERSION (26.12.1.2964), checked by SHA-256, to
+# - clickhouse: the release CLICKHOUSE_VERSION (26.12.2.9), checked by SHA-256, to
 #   <prefix>/clickhouse/<version>/clickhouse.
 #
 # The versions and the ClickBench commit are cold-bench.yml's, which installs the same engines on
@@ -28,7 +28,7 @@ prefix=$(mkdir -p "$1" && cd "$1" && pwd)
 shift
 MIN_FREE_GIB=${MIN_FREE_GIB:-10}
 DUCKDB_VERSION=${DUCKDB_VERSION:-v2.0.1}
-CLICKHOUSE_VERSION=${CLICKHOUSE_VERSION:-26.12.1.2964}
+CLICKHOUSE_VERSION=${CLICKHOUSE_VERSION:-26.12.2.9}
 NODE_VERSION=v24.24.0
 CLICKBENCH_COMMIT=${CLICKBENCH_COMMIT:-b3df95a0e7cdbb8e87cdf3fd54a695de0df40683}
 
@@ -44,10 +44,10 @@ need_disk() {
 
 case "$(uname -m)" in
     x86_64) arch=x86-64 duck=duckdb-cli-linux-amd64.tar.gz duck_sha=b676268be4d39e4e41a904442c9796c9914e645cc085c7505f048f2c992b5eca
-        ch=amd64 ch_sha=32324b144ff6095ac80332ecfbaa313d3a99f642ad4bbfdd82f12cebae6bff55
+        ch=amd64 ch_sha=b21252d1699d392613fbace82eec63200767cb6a6cb25327ff922a99666776a5
         node=linux-x64 node_sha=e18f625c59096773a08eabc889e41a9b44a265478ca3ad36441b66f8216dde17 ;;
     aarch64) arch=arm64 duck=duckdb-cli-linux-arm64.tar.gz duck_sha=84e37891fcc45c887e30220f51a4914995cd8174139e87f8efd311ac83c956a7
-        ch=arm64 ch_sha=10bb430784305775a53496f25301c50dfea272e4e2205394b58ede135dff88af
+        ch=arm64 ch_sha=31b57115710458a39e9fe0c67d964ab561ba4f282d503c1e0939ced8fbd50841
         node=linux-arm64 node_sha=1d72b6c0f94bed300f455af7a57c373b1b899cf6768c51176b336a200db5de31 ;;
     *) echo "setup: unsupported machine $(uname -m)" >&2; exit 1 ;;
 esac
@@ -100,7 +100,7 @@ install_clickhouse() {
     need_disk 2
     mkdir -p "$dir"
     curl -fsSL --retry 5 -o "$dir/$name" "https://github.com/ClickHouse/ClickHouse/releases/download/v$CLICKHOUSE_VERSION-stable/$name"
-    [ "$CLICKHOUSE_VERSION" != 26.12.1.2964 ] || echo "$ch_sha  $dir/$name" | sha256sum -c --quiet
+    [ "$CLICKHOUSE_VERSION" != 26.12.2.9 ] || echo "$ch_sha  $dir/$name" | sha256sum -c --quiet
     tar -xzf "$dir/$name" -C "$dir" --strip-components 3 "clickhouse-common-static-$CLICKHOUSE_VERSION/usr/bin/clickhouse"
     rm "$dir/$name"
     # The binary decompresses itself on its first run: here, not in a timed one.

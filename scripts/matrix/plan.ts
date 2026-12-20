@@ -40,6 +40,20 @@ export function memoryOf(text: string): number | null {
   return Math.round(Number(match[1]) * 2 ** (match[2]!.toLowerCase() === "gib" ? 30 : 20));
 }
 
+/** A configuration: vCPUs (`cpusFor`) and a hard memory limit (`null`: none). */
+export type Cell = { readonly vcpus: number; readonly limit: number | null };
+
+/** The configurations to run, in order: `--cells`' list (`4x32GiB,4x8GiB,6x2GiB`), for a grid
+ * that is not every count by every limit; else each of `--cpus` with each of `--memory`. */
+export function cellsOf(cells: string | undefined, cpus: string, memory: string): Cell[] {
+  if (cells === undefined) return cpus.split(",").flatMap((vcpus) => memory.split(",").map((limit) => ({ vcpus: Number(vcpus), limit: memoryOf(limit) })));
+  return cells.split(",").map((cell) => {
+    const match = /^(\d+)x(.+)$/.exec(cell.trim());
+    if (match === null) throw new Error(`cell ${cell}: give <vCPUs>x<memory>, as 4x1GiB`);
+    return { vcpus: Number(match[1]), limit: memoryOf(match[2]!) };
+  });
+}
+
 /** An engine's budget under a hard limit: `fraction` of it, the rest for what no engine's budget
  * counts (its binary, stacks, allocator slack) and the page cache. No limit, no budget: the
  * engine's default. */

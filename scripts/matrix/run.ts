@@ -7,7 +7,7 @@
  *     --work <dir> [--engines wcol,duckdb,clickhouse] [--wcol <native_run>] [--wcol-commit <sha>]
  *     [--wcol-bench <native_bench>] [--wcol-variants 'label=<dir>[:NAME=VALUE...];...']
  *     [--spill-counters yes]
- *     [--duckdb <duckdb>] [--clickhouse <clickhouse>] [--cpus 4] [--memory 1GiB,2GiB]
+ *     [--duckdb <duckdb>] [--clickhouse <clickhouse>] [--cpus 4] [--memory 1GiB,2GiB] [--cells 4x8GiB,6x2GiB]
  *     [--queries 0-42] [--tries 3] [--timeout 600] [--budget-fraction 0.75] [--out <file.jsonl>]
  *     [--host <name>] [--max-foreign-cores 0.5] [--wait-minutes 30] [--min-free-gib 10]
  *     [--reference-memory 8GB]
@@ -19,12 +19,14 @@
  * reads WCOL's own spill counters, which do not change from one run to the next.
  *
  * Linux with systemd and cgroup v2; it restarts itself in a delegated scope (through sudo unless
- * root). For each configuration (CPUs by memory), after waiting for the machine to be quiet
+ * root). For each configuration (each of `--cpus` by each of `--memory`, or `--cells`' list in its
+ * order), after waiting for the machine to be quiet
  * (no other CI job, under `--max-foreign-cores` of CPU used outside the runner): each engine's startup, three cold starts, the
  * median kept; then each query on each engine in turn (the order rotated a query), in a fresh
  * cgroup: the data file's and the engine's pages dropped from the page cache, a server started
  * inside, then `--tries` tries, the first cold. A try past `--timeout` seconds, or thrashing
  * (`PRESSURE_LIMIT`), is stopped; a query ends at its first failed try. Each answer is checked against DuckDB's (`answers.ts`).
+ * A measurement that other work disturbed is made once more after the rest.
  */
 import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
@@ -38,7 +40,7 @@ import { verdict } from "./answers.ts";
 import { counters, create, delegated, deviceOf, inScope, remove, sample, totals, type Counters } from "./cgroup.ts";
 import { specsOf, variantsOf, type EngineSpill, type Invocation, type Settings, type Spec, type WcolBuild } from "./engines.ts";
 import { reference } from "./reference.ts";
-import { budgetOf, cpuList, cpusFor, enginesOf, memoryOf, queriesOf, rotate, statusOfTries, type Core, type Try } from "./plan.ts";
+import { budgetOf, cellsOf, cpuList, cpusFor, enginesOf, queriesOf, rotate, statusOfTries, type Core, type Try } from "./plan.ts";
 import type { Correctness, Methodology, Result, TryCost } from "./schema.ts";
 import { SCHEMA_VERSION } from "./schema.ts";
 
@@ -60,8 +62,7 @@ const work = path.resolve(arg("work"));
 const data = fs.realpathSync(arg("data"));
 const dataset = arg("dataset");
 const engines = enginesOf(arg("engines", "wcol,duckdb,clickhouse"));
-const vcpuCounts = arg("cpus", "4").split(",").map(Number);
-const memories = arg("memory", "none").split(",").map(memoryOf);
+const cells = cellsOf(args.get("cells"), arg("cpus", "4"), arg("memory", "none"));
 const queries = queriesOf(arg("queries", "0-42"));
 const tries = Number(arg("tries", "3"));
 const timeoutMs = Number(arg("timeout", "600")) * 1000;
@@ -396,7 +397,7 @@ async function measure(spec: Spec, config: Config, query: number, startupMs: num
   let correctness: Correctness | null = null;
   const first = outcomes.find((one): one is Extract<Try, { kind: "ok" }> => one.kind === "ok");
   if (first !== undefined) {
-    const asked = spec.reference === "own" ? sql.trim().replace(/;$/, "") : catalog[query]!.sql;
+    const asked = spec.reference.kind === "own" ? sql.trim().replace(/;$/, "") : spec.reference.meant(catalog[query]!.sql);
     const oracle = oracleFor(asked);
     try {
       correctness = verdict(spec.engine, asked, oracle, first.rows, check(oracle, first.rows));
@@ -515,47 +516,68 @@ async function quiet(): Promise<void> {
 const diskLine = (result: Result) => (result.try_costs ?? []).map((cost) => `${(cost.disk_read_bytes / 2 ** 20).toFixed(0)}/${(cost.disk_written_bytes / 2 ** 20).toFixed(0)}`).join(" ");
 const stallLine = (result: Result) => (result.try_costs ?? []).map((cost) => cost.memory_full_ms).join("/");
 console.log(`${run}: ${engines.join(", ")} on ${dataset}; ${cpuModel}, ${cores.length} cores; results to ${out}`);
+/** One measurement to make: an engine's query in a configuration. */
+type Job = { readonly spec: Spec; readonly config: Config; readonly query: number; readonly startupMs: number | null };
+
+async function record(job: Job): Promise<Result> {
+  const result = await measure(job.spec, job.config, job.query, job.startupMs);
+  fs.appendFileSync(out, JSON.stringify(result) + "\n");
+  const times = [result.cold_ms, ...result.hot_runs_ms].map((ms) => (ms === null ? "-" : ms.toFixed(0))).join("/");
+  console.log(
+    `  Q${job.query} ${job.spec.name.padEnd(10)} ${result.status}${result.correctness ? ` ${result.correctness}` : ""} ${times} ms` +
+      ` peak ${(result.peak_cgroup_memory_bytes! / 2 ** 20).toFixed(0)} MiB (anon ${(result.peak_anon_bytes! / 2 ** 20).toFixed(0)})` +
+      ` spill ${((result.spill_peak_bytes ?? 0) / 2 ** 20).toFixed(0)} MiB` +
+      ` disk read/written ${diskLine(result)} MiB, stalled ${stallLine(result)} ms` +
+      (result.engine_spill_written_bytes === null
+        ? ""
+        : ` (spilled ${(result.engine_spill_written_bytes / 2 ** 20).toFixed(0)} MiB in ${result.engine_spill_runs} runs, read ${((result.engine_spill_read_bytes ?? 0) / 2 ** 20).toFixed(0)} MiB, ${result.engine_spill_splits} splits)`) +
+      ` elsewhere ${result.foreign_cpu_cores} cores${result.disturbed ? " DISTURBED" : ""}` +
+      (result.why && result.status !== "ok" ? `  ${result.why.replaceAll("\n", " ").slice(0, 160)}` : ""),
+  );
+  return result;
+}
+
 let stopped = false;
-for (const vcpus of vcpuCounts) {
+const disturbed: Job[] = [];
+for (const { vcpus, limit } of cells) {
+  if (stopped || freeGib() < minFreeGib) {
+    stopped = true;
+    break;
+  }
   const { cpus, physical } = cpusFor(vcpus, cores);
-  for (const limit of memories) {
-    if (stopped || freeGib() < minFreeGib) {
+  const config: Config = {
+    vcpus,
+    cpus: cpuList(cpus),
+    physical,
+    limit,
+    settings: { threads: vcpus, budget: budgetOf(limit, fraction), spill: path.join(work, "spill") },
+  };
+  await quiet();
+  const startups = new Map<string, number | null>();
+  for (const spec of specs) startups.set(spec.name, await startup(spec, config));
+  console.log(`${vcpus} vCPUs (${config.cpus}), ${limit === null ? "no limit" : `${limit / 2 ** 20} MiB`}: startup ${[...startups].map(([name, ms]) => `${name} ${ms?.toFixed(0) ?? "-"} ms`).join(", ")}`);
+  for (const query of queries) {
+    if (freeGib() < minFreeGib) {
       stopped = true;
       break;
     }
-    const config: Config = {
-      vcpus,
-      cpus: cpuList(cpus),
-      physical,
-      limit,
-      settings: { threads: vcpus, budget: budgetOf(limit, fraction), spill: path.join(work, "spill") },
-    };
-    await quiet();
-    const startups = new Map<string, number | null>();
-    for (const spec of specs) startups.set(spec.name, await startup(spec, config));
-    console.log(`${vcpus} vCPUs (${config.cpus}), ${limit === null ? "no limit" : `${limit / 2 ** 20} MiB`}: startup ${[...startups].map(([name, ms]) => `${name} ${ms?.toFixed(0) ?? "-"} ms`).join(", ")}`);
-    for (const query of queries) {
-      if (freeGib() < minFreeGib) {
-        stopped = true;
-        break;
-      }
-      for (const spec of rotate(specs, query)) {
-        const result = await measure(spec, config, query, startups.get(spec.name) ?? null);
-        fs.appendFileSync(out, JSON.stringify(result) + "\n");
-        const times = [result.cold_ms, ...result.hot_runs_ms].map((ms) => (ms === null ? "-" : ms.toFixed(0))).join("/");
-        console.log(
-          `  Q${query} ${spec.name.padEnd(10)} ${result.status}${result.correctness ? ` ${result.correctness}` : ""} ${times} ms` +
-            ` peak ${(result.peak_cgroup_memory_bytes! / 2 ** 20).toFixed(0)} MiB (anon ${(result.peak_anon_bytes! / 2 ** 20).toFixed(0)})` +
-            ` spill ${((result.spill_peak_bytes ?? 0) / 2 ** 20).toFixed(0)} MiB` +
-            ` disk read/written ${diskLine(result)} MiB, stalled ${stallLine(result)} ms` +
-            (result.engine_spill_written_bytes === null
-              ? ""
-              : ` (spilled ${(result.engine_spill_written_bytes / 2 ** 20).toFixed(0)} MiB in ${result.engine_spill_runs} runs, read ${((result.engine_spill_read_bytes ?? 0) / 2 ** 20).toFixed(0)} MiB, ${result.engine_spill_splits} splits)`) +
-            ` elsewhere ${result.foreign_cpu_cores} cores${result.disturbed ? " DISTURBED" : ""}` +
-            (result.why && result.status !== "ok" ? `  ${result.why.replaceAll("\n", " ").slice(0, 160)}` : ""),
-        );
-      }
+    for (const spec of rotate(specs, query)) {
+      const job = { spec, config, query, startupMs: startups.get(spec.name) ?? null };
+      if ((await record(job)).disturbed) disturbed.push(job);
     }
+  }
+}
+// Each measurement other work disturbed, once more at the end: the summary keeps an undisturbed
+// record over a disturbed one (`summary.ts`).
+if (!stopped && disturbed.length > 0) {
+  console.log(`again, the ${disturbed.length} measurements other work disturbed`);
+  await quiet();
+  for (const job of disturbed) {
+    if (freeGib() < minFreeGib) {
+      stopped = true;
+      break;
+    }
+    await record(job);
   }
 }
 fs.rmSync(path.join(work, "spill"), { recursive: true, force: true });

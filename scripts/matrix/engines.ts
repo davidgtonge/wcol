@@ -54,8 +54,8 @@ export type Spec = {
   readonly queries: readonly string[];
   /** Which text DuckDB's reference answers: the engine's own (`own`, where the oracle can run
    * it, so that a function such as WCOL's `length` is checked for what it was asked), or the
-   * oracle's catalog (`catalog`, for another SQL dialect). */
-  readonly reference: "own" | "catalog";
+   * oracle's catalog (`catalog`, for another SQL dialect), as the engine's dialect means it. */
+  readonly reference: { readonly kind: "own" } | { readonly kind: "catalog"; readonly meant: (sql: string) => string };
   /** The query ClickBench times for startup, through the engine's `./query`; for a server, its
    * start until it answers instead. */
   readonly startupSql: string;
@@ -152,7 +152,7 @@ function wcol(places: Places, root: string, build: WcolBuild): Spec {
     commit,
     files: [build.run, places.data],
     queries: lines(path.join(root, "clickbench/wcol/queries.sql")),
-    reference: "own",
+    reference: { kind: "own" },
     startupSql: "SELECT COUNT(*) FROM hits",
     flags: (settings) => `${knobs}native_run --threads ${settings.threads}${settings.budget === null ? "" : ` --memory ${settings.budget}`}`,
     query: (sql, settings) => ({
@@ -227,7 +227,7 @@ function duckdb(places: Places): Spec {
     commit: null,
     files: [binary, path.join(dir, "hits.db"), places.data],
     queries: lines(path.join(entry, "queries.sql")),
-    reference: "own",
+    reference: { kind: "own" },
     startupSql: "SELECT 1",
     flags: settingsSql,
     query: (sql, settings) => ({
@@ -341,7 +341,7 @@ function clickhouse(places: Places): Spec {
     commit: null,
     files: [binary, places.data],
     queries: lines(path.join(entry, "queries.sql")),
-    reference: "catalog",
+    reference: { kind: "catalog", meant: dotMatchesNewline },
     startupSql: "SELECT 1",
     flags: (settings) =>
       `max_threads=${settings.threads}` +
@@ -361,6 +361,11 @@ function clickhouse(places: Places): Spec {
     server: { start, ready, pidFile: path.join(dir, "server-data/clickhouse.pid") },
   };
 }
+
+/** ClickHouse's regular expressions let `.` match a newline, unlike RE2's default, which DuckDB
+ * keeps: the reference sets RE2's `s` flag in each pattern, so that a value with a newline (a
+ * few of Q28's referers) is checked as ClickHouse means it, not counted as a wrong answer. */
+export const dotMatchesNewline = (sql: string): string => sql.replace(/\b(REGEXP_REPLACE\s*\([^,]+,\s*)'/gi, "$1'(?s)");
 
 /** The specs of `engines`, each prepared once for the dataset (DuckDB's view, ClickHouse's
  * table), outside any measurement. `root` is the WCOL checkout the runner runs from. */

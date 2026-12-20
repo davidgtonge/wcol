@@ -9,8 +9,8 @@ import { oracleFor } from "../scripts/clickbench-oracle.ts";
 import { canonical, parseCsv, parseTsv, verdict } from "../scripts/matrix/answers.ts";
 import { CHARTS, chartA } from "../scripts/matrix/charts.ts";
 import { envOf, statusOf } from "../scripts/matrix/ci-results.ts";
-import { variantsOf, wcolSpillOf } from "../scripts/matrix/engines.ts";
-import { budgetOf, cpuList, cpusFor, memoryOf, queriesOf, rotate, statusOfTries, type Core, type Try } from "../scripts/matrix/plan.ts";
+import { dotMatchesNewline, variantsOf, wcolSpillOf } from "../scripts/matrix/engines.ts";
+import { budgetOf, cellsOf, cpuList, cpusFor, memoryOf, queriesOf, rotate, statusOfTries, type Core, type Try } from "../scripts/matrix/plan.ts";
 import { parseResult, QUERIES, SCHEMA_VERSION, type Result } from "../scripts/matrix/schema.ts";
 import { pointsOf, speedups } from "../scripts/matrix/summary.ts";
 
@@ -183,6 +183,27 @@ describe("matrix records", () => {
     const two = parseResult(JSON.stringify({ ...old, engine_spill_written_bytes: 1, engine_spill_read_bytes: 1, engine_spill_runs: 1, engine_spill_splits: 1, schema: 2 }), "t");
     assert.equal(two.engine_spill_splits, 1);
     assert.equal(two.try_costs, null);
+  });
+
+  it("runs a grid's cells in the order given, or every count by every limit", () => {
+    assert.deepEqual(cellsOf("4x32GiB,6x2GiB,1x256MiB", "4", "none"), [
+      { vcpus: 4, limit: 32 * GIB },
+      { vcpus: 6, limit: 2 * GIB },
+      { vcpus: 1, limit: 256 * 2 ** 20 },
+    ]);
+    assert.deepEqual(cellsOf(undefined, "2,4", "1GiB,none"), [
+      { vcpus: 2, limit: GIB },
+      { vcpus: 2, limit: null },
+      { vcpus: 4, limit: GIB },
+      { vcpus: 4, limit: null },
+    ]);
+    assert.throws(() => cellsOf("4,1GiB", "4", "none"), /<vCPUs>x<memory>/);
+  });
+
+  it("asks DuckDB's regular expressions to let a dot match a newline, as ClickHouse's do", () => {
+    const q28 = "SELECT REGEXP_REPLACE(Referer, '^https?://(?:www\\.)?([^/]+)/.*$', '\\1') AS k FROM hits";
+    assert.equal(dotMatchesNewline(q28), "SELECT REGEXP_REPLACE(Referer, '(?s)^https?://(?:www\\.)?([^/]+)/.*$', '\\1') AS k FROM hits");
+    assert.equal(dotMatchesNewline("SELECT COUNT(*) FROM hits"), "SELECT COUNT(*) FROM hits");
   });
 
   it("reads WCOL variants: a build's directory, its commit, and its knobs", () => {

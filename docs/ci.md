@@ -140,7 +140,7 @@ each engine's own default on the whole machine, as on ClickBench).
   times. Its startup time is the median of three cold starts: a server's launch to its first
   answer, or a process's trivial query through `./query`.
 - **Pinned.** ClickBench's installs fetch the latest DuckDB and ClickHouse (a master build); the
-  workflow puts DuckDB 2.0.1 and ClickHouse's 26.12.1.2964 release in place first (SHA-256
+  workflow puts DuckDB 2.0.1 and ClickHouse's 26.12.2.9 release in place first (SHA-256
   checked), and Polars 2.2.0 in the entry's venv, so the installs find them and fetch nothing.
   DataFusion is the 54.0.0 ClickBench's install builds, built once per arch in its own job and
   cached. WCOL's install builds `native_run` at the run's commit. `versions.txt` has them all.

@@ -13,7 +13,7 @@ npm run matrix:run -- --data hits.parquet --dataset hits --cpus 4 --memory 256Mi
   --clickbench <prefix>/clickbench --work <dir> --wcol <prefix>/wcol/<commit>/native_run \
   --wcol-commit <commit> --wcol-bench <prefix>/wcol/<commit>/native_bench \
   --duckdb <prefix>/duckdb/v2.0.1/duckdb \
-  --clickhouse <prefix>/clickhouse/26.12.1.2964/clickhouse
+  --clickhouse <prefix>/clickhouse/26.12.2.9/clickhouse
 ```
 
 The same runner runs on a dedicated machine, on a cloud VM and on GitHub's runners: the cold
@@ -135,13 +135,22 @@ writing each value one way (dates as days, timestamps as seconds, floats to 12 s
 Rows tied on the ORDER BY keys compare as sets, the last run of ties by its keys only
 (`match_at_tie`); where the keys are not selected, only the rows before the last can be compared
 (`unchecked`). Q17's arbitrary groups are checked for membership. On full hits the reference is
-the cached oracle (`data/oracle-cache`); on other datasets DuckDB computes and caches it.
+the cached oracle (`data/oracle-cache`); on other datasets, or for a query not in it, DuckDB
+computes and caches it. An engine checked against the catalog's text is checked for what its
+dialect means by it: ClickHouse's regular expressions let `.` match a newline, so DuckDB's are
+given RE2's `s` flag (`(?s)`) for it, and Q28's few referers with a newline group as ClickHouse
+groups them. A wrong value is still wrong: ClickHouse's Q3, `avg` of an `Int64` that overflows,
+is recorded as `incorrect_answer`.
+
+A grid that is not every CPU count by every limit is a list of cells, run in its order
+(`--cells 4x32GiB,4x8GiB,6x2GiB`), so that a run cut short has the cells that matter most.
 
 Before each configuration the runner waits for the machine to be quiet: no other CI job (a GitHub
 runner's `Runner.Worker`) and under `--max-foreign-cores` of CPU used outside the runner. During each
 query it records the load averages, the most CI jobs seen, and the CPU used outside its own cgroup
 (`foreign_cpu_cores`); a query that saw another job, or other work using more than that, is marked
-`disturbed`, to be run again. Load averages count the engines' own threads, so they are recorded
+`disturbed`, and run once more after the rest of the run; the summary keeps the undisturbed
+record. Load averages count the engines' own threads, so they are recorded
 but not used for that. A query whose spill takes free disk under `--min-free-gib` is stopped and
 recorded as failed for it; the run stops if free disk is under it before a query.
 

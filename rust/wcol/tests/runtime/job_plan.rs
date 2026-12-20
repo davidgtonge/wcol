@@ -381,8 +381,11 @@ fn a_date_exports_as_a_date_and_other_typed_columns_are_refused() {
     use wcol_plan::plan::parquet_concat::concat_program_from_footers;
     let file = std::fs::read(fixture_path("types/duckdb_types.parquet")).unwrap();
     let logicals = |part: &[u8]| -> Vec<Logical> {
-        let leaves = footer(part).leaves;
-        leaves.into_iter().map(|leaf| leaf.logical).collect()
+        footer(part)
+            .leaves
+            .iter()
+            .map(|leaf| leaf.logical)
+            .collect()
     };
     let (_, parts) = export(&file, Some("SELECT i, d FROM t WHERE i < 12"), 1);
     assert_eq!(logicals(&parts[0]), [Logical::None, Logical::Date]);
@@ -390,8 +393,8 @@ fn a_date_exports_as_a_date_and_other_typed_columns_are_refused() {
         query(&parts[0], "SELECT i, d FROM t ORDER BY i", 1),
         query(&file, "SELECT i, d FROM t WHERE i < 12 ORDER BY i", 1)
     );
-    assert!(concat_program_from_footers(&[footer(&parts[0])]).is_ok());
-    let err = concat_program_from_footers(&[footer(&file)]).unwrap_err();
+    assert!(concat_program_from_footers(&[(*footer(&parts[0])).clone()]).is_ok());
+    let err = concat_program_from_footers(&[(*footer(&file)).clone()]).unwrap_err();
     assert!(err.contains("which page copy cannot annotate"), "{err}");
     let sql = "SELECT d, MAX(d) AS hi, COUNT(*) AS n FROM t GROUP BY d ORDER BY d";
     let (_, parts) = export(&file, Some(sql), 2);
@@ -435,7 +438,10 @@ fn finaliser_concat_copies_every_input_into_one_file() {
     // Page copy needs plain pages: export the plain BIGINT column first.
     let (_, parts) = export(&file, Some("SELECT p FROM t"), 1);
     let input = parts[0].as_slice();
-    let plans: Vec<_> = [input, input].iter().map(|file| footer(file)).collect();
+    let plans: Vec<_> = [input, input]
+        .iter()
+        .map(|file| (*footer(file)).clone())
+        .collect();
     let program = wcol_plan::plan::parquet_concat::concat_program_from_footers(&plans).unwrap();
     // Both inputs are the same file, so one file answers every source's reads.
     let merged = run_pool(input, &program, &[], 1).remove(0);
@@ -1044,6 +1050,21 @@ fn min_and_max_come_from_the_footer_and_match_a_scan() {
             query(&file, scanned, 4),
             "{footer}"
         );
+    }
+    // An ungrouped aggregate is one row, which a limit keeps or drops: the footer's still.
+    let none = r#"{"columns":["count_star()"],"rows":[]}"#;
+    for (sql, answer) in [
+        ("SELECT COUNT(*) FROM t LIMIT 0", none),
+        ("SELECT COUNT(*) FROM t LIMIT 5 OFFSET 1", none),
+        (
+            "SELECT MIN(d), COUNT(*) FROM t LIMIT 1",
+            r#"{"columns":["min(d)","count_star()"],"rows":[[0,10000]]}"#,
+        ),
+    ] {
+        assert!(footer_only(sql), "{sql}");
+        for nodes in [1, 4] {
+            assert_eq!(query(&file, sql, nodes), answer, "{sql} on {nodes} nodes");
+        }
     }
     // Anything the footer cannot answer still reads rows.
     assert!(!footer_only("SELECT SUM(d) FROM t"));
@@ -2231,6 +2252,124 @@ fn many_groups_fixture(groups: usize, rows: usize) -> Vec<u8> {
     at += write_footer(&mut file[at..], &columns, &footers).unwrap();
     file.truncate(at);
     file
+}
+
+/// A file of row groups of the optional text column `s`, two rows each, dictionary-encoded:
+/// a group's two values, or two NULLs and a dictionary of no entries (`None`), as Arrow and
+/// parquet-go write a chunk without values. compact-parquet-thrift writes such a page with no
+/// bit width before its ids, which WCOL's scanner reads as truncated, so it is added here: the
+/// page is uncompressed and short, its sizes one byte each after its type, twice the size.
+fn text_groups_fixture(groups: &[Option<[&[u8]; 2]>]) -> Vec<u8> {
+    use compact_parquet_thrift::encode::{
+        write_footer, write_magic, write_row_group, ChunkPlace, Column, ColumnValues,
+        RowGroupFooter, UNCOMPRESSED,
+    };
+    let columns: Vec<Column<'_>> = groups
+        .iter()
+        .map(|group| {
+            let (dictionary, ids, present): (&[&[u8]], &[u32], &[u8]) = match group {
+                Some(values) => (values, &[0, 1], &[0b11]),
+                None => (&[], &[], &[0b00]),
+            };
+            Column {
+                name: "s",
+                rows: 2,
+                codec: UNCOMPRESSED,
+                present: Some(present),
+                values: ColumnValues::DictBytes { dictionary, ids },
+            }
+        })
+        .collect();
+    let mut file = vec![0u8; 1 << 16];
+    let (mut scratch, mut table) = (vec![0u8; 1 << 12], vec![0u32; 256]);
+    let mut places = vec![[ChunkPlace::default()]; groups.len()];
+    let mut at = write_magic(&mut file).unwrap();
+    for ((column, group), [place]) in columns.iter().zip(groups).zip(&mut places) {
+        let columns = std::slice::from_ref(column);
+        let out = &mut file[at..];
+        let n = write_row_group(
+            out,
+            2,
+            columns,
+            std::slice::from_mut(place),
+            &mut scratch,
+            &mut table,
+        );
+        place.offset += at as u64;
+        place.data_page_offset += at as u64;
+        place.dictionary_page_offset = place.dictionary_page_offset.map(|o| o + at as u64);
+        at += n.unwrap();
+        if group.is_none() {
+            let page = place.data_page_offset as usize;
+            file[page + 3] += 2;
+            file[page + 5] += 2;
+            // The file's bytes are zero: the bit width is the next one.
+            at += 1;
+            place.compressed_size += 1;
+            place.uncompressed_size += 1;
+        }
+    }
+    let footers: Vec<RowGroupFooter<'_>> = (columns.iter().zip(&places))
+        .map(|(column, places)| RowGroupFooter {
+            num_rows: 2,
+            columns: std::slice::from_ref(column),
+            places,
+        })
+        .collect();
+    at += write_footer(&mut file[at..], &columns[..1], &footers).unwrap();
+    file.truncate(at);
+    file
+}
+
+/// A column chunk NULL in every row may come with an empty dictionary page, against which the
+/// receiver of its rows decodes their ids: the dictionary goes as a frame of no entries. Here
+/// `s` is NULL in every row of row groups 0 and 2, each with one, and has values in 1 and 3.
+/// Its rows reach one root from one scan and from four, and the ranges of an ordered export on
+/// two and four, on every executor.
+#[test]
+fn rows_over_an_empty_dictionary_reach_their_root_and_ranges() {
+    use wcol_exec::tasks::scan::program::RowSend;
+    let file = text_groups_fixture(&[None, Some([b"b", b"a"]), None, Some([b"c", b"a"])]);
+    let ordered = [
+        r#"["a"]"#, r#"["a"]"#, r#"["b"]"#, r#"["c"]"#, "[null]", "[null]", "[null]", "[null]",
+    ];
+    let mut every = ordered.map(String::from).to_vec();
+    every.sort();
+    for nodes in [1, 4] {
+        let body = for_native(&json_body("SELECT s FROM t", ""));
+        let (request, _) = job_sources(&body).unwrap();
+        let plan = plan_job(
+            &request,
+            &[footer(&file)],
+            nodes,
+            1024,
+            Some(1),
+            None,
+            &body,
+        );
+        let plan = plan.unwrap();
+        assert_eq!(scan_programs(&plan), nodes as usize);
+        for order in executors() {
+            let rows = json_rows(&native_answer(&file, &plan, order), true);
+            assert_eq!(rows, every, "on {nodes}, {order:?}");
+        }
+    }
+    let sql = "SELECT s FROM t ORDER BY s";
+    for nodes in [2, 4] {
+        let exec = export_plan(&file, Some(sql), nodes, 1, "", "", Some(1));
+        let sent = scan_sends(&exec);
+        assert!(sent
+            .iter()
+            .all(|send| matches!(send, RowSend::Ranges { .. })));
+        for order in executors() {
+            // Range workers write their files in range order.
+            let rows: Vec<String> = native(&file, &exec, order)
+                .iter()
+                .flat_map(|part| every_row(part))
+                .collect();
+            assert_eq!(rows, ordered, "on {nodes}, {order:?}");
+        }
+    }
 }
 
 /// A rows scan whose pages need nearly all its memory reads ahead less rather than cut them:

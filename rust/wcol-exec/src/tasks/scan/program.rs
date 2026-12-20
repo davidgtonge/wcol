@@ -127,8 +127,14 @@ fn predicate_bytes(predicate: &Predicate) -> usize {
     match predicate {
         Predicate::Compare { value, .. } => literal_bytes(value),
         Predicate::In { values, .. } => literals_bytes(values),
-        Predicate::Like { pattern, .. } => pattern.len(),
+        Predicate::Like { pattern, .. } | Predicate::Regex { pattern, .. } => pattern.len(),
         Predicate::IsNull { .. } => 0,
+        Predicate::Or(branches) => {
+            let branch = |branch: &Vec<Predicate>| {
+                vec_bytes(branch) + branch.iter().map(predicate_bytes).sum::<usize>()
+            };
+            vec_bytes(branches) + branches.iter().map(branch).sum::<usize>()
+        }
     }
 }
 
@@ -265,6 +271,10 @@ pub struct Combine {
     pub route: Route,
     /// The bytes its combiner may hold.
     pub table_bytes: u64,
+    /// Only the `n` smallest groups by key are wanted (an ORDER BY of the group keys, or a LIMIT
+    /// with no ORDER BY, under a LIMIT of `n`): the scan keeps only rows whose first key part is
+    /// at most the `n`-th least value of it that it has kept ([`super::combine::Least`]).
+    pub smallest: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -440,6 +450,7 @@ fn encode_combine(combine: &Combine, out: &mut Vec<u8>) {
         Route::Group => 1,
     });
     push_u64(out, combine.table_bytes);
+    push_u64(out, combine.smallest.unwrap_or(0));
 }
 
 fn decode_combine(cur: &mut &[u8]) -> Result<Combine, LogicalWireError> {
@@ -460,6 +471,7 @@ fn decode_combine(cur: &mut &[u8]) -> Result<Combine, LogicalWireError> {
         partitions,
         route,
         table_bytes: read_u64(cur)?,
+        smallest: Some(read_u64(cur)?).filter(|&n| n > 0),
     })
 }
 

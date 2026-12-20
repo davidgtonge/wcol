@@ -8,10 +8,11 @@
 //!
 //! Reading a footer allocates (names, and a few words per column chunk); nothing after it does.
 
+use std::cell::{Cell, OnceCell};
 use std::ops::Range;
 
-use compact_parquet_thrift::parquet::{footer_range, scan_footer, ColumnChunkInfo};
-use compact_parquet_thrift::{Error as Thrift, Reader, WireType};
+use compact_parquet_thrift::parquet::{footer_range, scan_footer_with, ColumnChunkInfo};
+use compact_parquet_thrift::{Error as Thrift, Field, Reader, WireType};
 use wcol_data::catalog::{Logical, TimeUnit};
 
 use crate::codec::Codec;
@@ -25,10 +26,10 @@ pub enum FooterError {
     Trailer,
     /// The metadata is not well-formed Thrift.
     Thrift(Thrift),
-    /// The schema is missing, empty or not a tree; or an element has a repetition the format
-    /// does not define, a leaf has no physical type, a FIXED_LEN_BYTE_ARRAY no positive length,
-    /// a name is not UTF-8, a logical type is no member of its union, or the leaves' paths
-    /// outgrow the metadata ([`path_budget`]).
+    /// The schema is missing, empty, not a tree or after the row groups; or an element has a
+    /// repetition the format does not define, a leaf has no physical type, a
+    /// FIXED_LEN_BYTE_ARRAY no positive length, a name is not UTF-8, a logical type is no
+    /// member of its union, or the leaves' paths outgrow the metadata ([`path_budget`]).
     Schema,
     /// A row group without exactly one chunk per column, in schema order, or without a row
     /// count.
@@ -285,32 +286,50 @@ pub fn read(metadata: &[u8], data_end: u64) -> Result<Footer, FooterError> {
 
 /// [`read`], handing `each` every column chunk once it is checked, with its footer entry, in the
 /// footer's order: for what a planner keeps beside the footer, such as statistics.
+///
+/// One walk of the metadata reads the schema and checks the chunks, so the schema must come
+/// before the row groups, as `FileMetaData` numbers them and writers write them.
 pub fn read_each(
     metadata: &[u8],
     data_end: u64,
     mut each: impl FnMut(&ColumnChunkInfo<'_>, &Chunk),
 ) -> Result<Footer, FooterError> {
-    let leaves = schema(metadata)?;
+    let leaves: OnceCell<Vec<Leaf>> = OnceCell::new();
     let mut chunks = Vec::new();
     let mut row_groups = Vec::new();
-    let mut failure = None;
-    let summary = scan_footer(metadata, |info| {
-        if failure.is_none() {
-            match add(&info, &leaves, data_end, chunks.len(), &mut row_groups) {
+    // The first failure stops the walk, with a Thrift error standing in for it.
+    let failure = Cell::new(None);
+    let stop = |error| {
+        failure.set(Some(error));
+        Err(Thrift::UnexpectedStop)
+    };
+    let summary = scan_footer_with(
+        metadata,
+        |info| {
+            let Some(leaves) = leaves.get() else {
+                return stop(FooterError::Schema);
+            };
+            match add(&info, leaves, data_end, chunks.len(), &mut row_groups) {
                 Ok(chunk) => {
                     each(&info, &chunk);
                     chunks.push(chunk);
+                    Ok(())
                 }
-                Err(error) => failure = Some(error),
+                Err(error) => stop(error),
             }
-        }
-        Ok(())
-    });
-    // A chunk's error comes from bytes before any later Thrift error.
-    if let Some(error) = failure {
+        },
+        |field, value| match field.id {
+            2 => schema(field, value, path_budget(metadata.len()))
+                .and_then(|schema| leaves.set(schema).map_err(|_| FooterError::Schema))
+                .or_else(stop),
+            _ => Ok(()),
+        },
+    );
+    if let Some(error) = failure.get() {
         return Err(error);
     }
     let summary = summary?;
+    let leaves = leaves.into_inner().ok_or(FooterError::Schema)?;
     let columns = leaves.len();
     let groups = usize::try_from(summary.row_groups).map_err(|_| FooterError::RowGroup(0))?;
     if groups.checked_mul(columns) != Some(chunks.len()) {
@@ -388,26 +407,20 @@ fn chunk(info: &ColumnChunkInfo<'_>, code: i32, data_end: u64) -> Option<Chunk> 
     })
 }
 
-/// The schema's leaves, in order.
-fn schema(metadata: &[u8]) -> Result<Vec<Leaf>, FooterError> {
-    let mut reader = Reader::new(metadata);
-    let mut root = reader.structure()?;
-    let mut leaves = None;
-    while let Some(field) = root.next_field()? {
-        if field.id != 2 {
-            root.skip(field.kind)?;
-            continue;
-        }
-        field.expect(WireType::List)?;
-        let list = root.list_header()?;
-        if list.element != WireType::Struct || leaves.is_some() {
-            return Err(FooterError::Schema);
-        }
-        leaves = Some(flatten(&mut root, list.len, path_budget(metadata.len()))?);
+/// The schema's leaves, in order, from `FileMetaData.schema`: its `field` and value's bytes,
+/// naming them within `budget` bytes ([`path_budget`]).
+fn schema(field: Field, value: &[u8], budget: usize) -> Result<Vec<Leaf>, FooterError> {
+    field.expect(WireType::List)?;
+    let mut reader = Reader::new(value);
+    let list = reader.list_header()?;
+    if list.element != WireType::Struct {
+        return Err(FooterError::Schema);
     }
-    leaves
-        .filter(|leaves| !leaves.is_empty())
-        .ok_or(FooterError::Schema)
+    let leaves = flatten(&mut reader, list.len, budget)?;
+    if leaves.is_empty() {
+        return Err(FooterError::Schema);
+    }
+    Ok(leaves)
 }
 
 /// The most bytes a schema's leaf paths may take together, for metadata of `len` bytes. Every
@@ -1167,11 +1180,21 @@ mod tests {
             }
             assert_eq!(read(&bytes, END), Err(FooterError::Schema), "schema {i}");
         }
-        // A schema written `copies` times: once is a footer, none or twice is not.
-        let schemas = |copies| {
+        // A schema written `copies` times, after a row group of a chunk when `late`: once and
+        // before any chunk is a footer; none, twice, or after a chunk is not.
+        let schemas = |copies, late: bool| {
             let mut buffer = vec![0u8; 256];
             let mut w = Writer::new(SliceSink::new(&mut buffer));
             w.structure(|w| {
+                if late {
+                    w.field_header(4, WireType::List)?;
+                    w.list_header(WireType::Struct, 1)?;
+                    w.structure(|w| {
+                        w.field_header(1, WireType::List)?;
+                        w.list_header(WireType::Struct, 1)?;
+                        w.structure(|_| Ok(()))
+                    })?;
+                }
                 for _ in 0..copies {
                     w.field_header(2, WireType::List)?;
                     w.list_header(WireType::Struct, 2)?;
@@ -1183,9 +1206,10 @@ mod tests {
             .unwrap();
             read(w.into_inner().as_written(), END)
         };
-        assert!(schemas(1).is_ok());
-        assert_eq!(schemas(0), Err(FooterError::Schema));
-        assert_eq!(schemas(2), Err(FooterError::Schema));
+        assert!(schemas(1, false).is_ok());
+        assert_eq!(schemas(0, false), Err(FooterError::Schema));
+        assert_eq!(schemas(2, false), Err(FooterError::Schema));
+        assert_eq!(schemas(1, true), Err(FooterError::Schema));
     }
 
     #[test]
@@ -1266,8 +1290,8 @@ mod tests {
         assert_eq!(read(&nested(1000, 1000), END), Err(FooterError::Schema));
     }
 
-    /// File metadata of a root and one INT32 leaf `c`, with what `annotate` writes after its
-    /// other fields.
+    /// The leaves read from file metadata of a root and one INT32 leaf `c`, with what `annotate`
+    /// writes after its other fields.
     fn annotated(
         annotate: impl FnOnce(&mut Writer<SliceSink<'_>>) -> Result<(), Thrift>,
     ) -> Result<Vec<Leaf>, FooterError> {
@@ -1285,10 +1309,11 @@ mod tests {
                 w.field_i32(3, 1)?;
                 w.field_binary(4, b"c")?;
                 annotate(w)
-            })
+            })?;
+            w.field_i64(3, 0)
         })
         .unwrap();
-        schema(w.into_inner().as_written())
+        read(w.into_inner().as_written(), END).map(|footer| footer.into_parts().0)
     }
 
     /// A `LogicalType` union of one member, `id`, whose struct `member` writes.

@@ -100,11 +100,17 @@ pub fn row_steps(
     Ok(steps)
 }
 
-/// The finalizer's steps for an aggregate: its sort, with sort targets moved onto the finalized
-/// row columns, and its limit.
+/// The finalizer's steps for an aggregate: the truth HAVING keeps its groups by, when a count
+/// does not bound them; its sort, with sort targets moved onto the finalized row columns; and
+/// its limit.
 pub fn finalize_steps(merge: &Merge) -> Result<Vec<CoordinatorStep>, String> {
     let group_by = &merge.aggregate.group_by;
     let keys = group_by.len() as u32;
+    let values = keys + merge.aggregate.aggregates.len() as u32;
+    let keep = merge
+        .aggregate
+        .keep
+        .map(|at| CoordinatorStep::Keep(values + at));
     let sort = merge
         .sort
         .iter()
@@ -123,7 +129,10 @@ pub fn finalize_steps(merge: &Merge) -> Result<Vec<CoordinatorStep>, String> {
             })
         })
         .collect::<Result<Vec<_>, String>>()?;
-    Ok(order_steps(sort, merge.limit))
+    Ok(keep
+        .into_iter()
+        .chain(order_steps(sort, merge.limit))
+        .collect())
 }
 
 /// An aggregate export's finalizer steps: [`finalize_steps`], then the result columns in
@@ -167,6 +176,15 @@ pub fn export_steps(
                     GroupValue::AddMultiple(sum) => Some(sum.base as usize),
                     // A key the group key left out: an integer, as the scan computed it.
                     GroupValue::KeyPlus { .. } | GroupValue::Constant(_) => None,
+                    GroupValue::Apply(_) => {
+                        return Err(WcolError::new(
+                            ErrorClass::Refused,
+                            format!(
+                                "cannot export {}, an expression over aggregates",
+                                result.name
+                            ),
+                        ))
+                    }
                 },
             };
             let Some(base) = base else {

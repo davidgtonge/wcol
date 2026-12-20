@@ -2,7 +2,8 @@
 //! group once its values are final ([`GroupValue`]).
 
 use wcol_exec::program::compute::ColumnExpr;
-use wcol_exec::program::types::{GroupValue, SortTarget};
+use wcol_exec::program::types::{GroupValue, Operand, SortTarget};
+use wcol_predicate::Predicate;
 
 use crate::plan::logical::{Body, WcolLogicalPlan};
 use crate::plan::physical_plan::ParquetMetadataCatalog;
@@ -47,7 +48,14 @@ pub fn derive_keys(
     let keys: Vec<(u32, Option<GroupValue>)> =
         agg.group_by.iter().map(|&id| (id, decided(id))).collect();
     let kept: Vec<u32> = keys.iter().filter(|k| k.1.is_none()).map(|k| k.0).collect();
-    if kept.len() == keys.len() || kept.is_empty() {
+    // A value over the keys reads one by its place among them all, which leaving keys out moves.
+    let reads_key = |value: &GroupValue| {
+        let GroupValue::Apply(apply) = value else {
+            return false;
+        };
+        matches!(apply.left, Operand::Key(_)) || matches!(apply.right, Operand::Key(_))
+    };
+    if kept.len() == keys.len() || kept.is_empty() || agg.computed.iter().any(reads_key) {
         return (plan, output);
     }
     let values: Option<Vec<GroupValue>> = (keys.iter().filter_map(|k| k.1))
@@ -95,7 +103,7 @@ pub fn derive_keys(
                     key.target = SortTarget::Column(agg.group_by[at as usize])
                 }
                 Some(GroupValue::Constant(_)) => continue,
-                Some(GroupValue::AddMultiple(_)) | None => {}
+                Some(GroupValue::AddMultiple(_) | GroupValue::Apply(_)) | None => {}
             }
         }
         if plan.sort.iter().all(|earlier| earlier.target != key.target) {
@@ -104,7 +112,7 @@ pub fn derive_keys(
     }
     let read: Vec<u32> = (agg.aggregates.iter().filter_map(|a| a.column))
         .chain(computed.iter().flat_map(|c| c.expr.inputs()))
-        .chain(plan.filter.iter().map(|p| p.column()))
+        .chain(plan.filter.iter().flat_map(Predicate::columns))
         .collect();
     let unused = |id: u32| derived.contains(&id) && !read.contains(&id);
     // The scan no longer computes derived columns nothing else reads, from the last: columns

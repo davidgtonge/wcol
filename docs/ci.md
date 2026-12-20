@@ -79,9 +79,24 @@ RUNS=5 THREADS=4 BUDGET_GIB=12 KILL_GIB=13 MIN_FREE_GIB=5 \
   runs, would measure spill rather than the ClickBench headline. Each query runs in its own
   process per engine, WCOL's then DuckDB's, and each engine's time is the fastest of 5 runs.
   WCOL's process runs the query once more before them, counting its allocations.
+- **Metadata, warm on both sides.** Each run plans the query, but neither engine reads or parses
+  the file's footer again within its process, as a server that stays up between queries would
+  not, and as ClickBench's hot runs allow (it bars result caches, and caches near the end of a
+  query's pipeline):
+  - DuckDB runs with `SET parquet_metadata_cache=true` (off by default in 2.0.1). Its first run
+    reads and parses the footer; the others reuse it while the file's device, inode, size and
+    modification time are unchanged.
+  - `native_bench` reads and parses the footer once, before the counted run, and keeps it in
+    its footer cache (`native_job::FooterCache`, keyed by the same four and the change time);
+    its timed runs take it from there. `--footer-cache 0` keeps none, so that each run reads and
+    parses the footer, as a process started for each run would.
+
+  So the fastest of 5 is a warm run for both. From PR #36 until this timing, both read and
+  parsed the footer in every run: at efd5f8cb WCOL's Q0 and Q6, which only plan, took 7–8 ms
+  on full hits, and DuckDB's Q0 47 ms.
 - **Ratios.** Each query's ratio is WCOL's time over DuckDB's, with 10 ms added to both first,
-  as ClickBench computes its ratios. WCOL answers Q0 and Q6 from the footer in microseconds:
-  their raw ratios alone took a third off the geometric mean of 43.
+  as ClickBench computes its ratios. WCOL answers Q0 and Q6 from the footer, in its planning
+  time: their raw ratios alone would move the geometric mean of 43 a lot.
 - **Guards.** A process past 13 GiB resident is killed, as is one past 15 minutes, before it
   can take the runner down; the query's result is then `killed`, with the reason, not a lower
   budget. Both runners have one 145 GB disk with 85 GB or more free (and no `/mnt`), so the

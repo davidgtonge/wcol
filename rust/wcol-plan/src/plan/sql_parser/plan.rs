@@ -4,7 +4,7 @@ use super::lower::lower;
 use super::{AggFn, BinOp, Expr, Ident, Query};
 use crate::plan::logical::{Aggregate, Body, Limit, WcolLogicalPlan};
 use wcol_aggregate::CountBound;
-use wcol_exec::kernels::compute::Replace;
+use wcol_exec::kernels::compute::{parses, Regex, Replace};
 use wcol_exec::program::compute::{ColumnExpr, Computed};
 use wcol_exec::program::types::{AggExpr, AggKind, SortKey, SortTarget};
 use wcol_exec::tasks::finalise::json::Print;
@@ -45,7 +45,7 @@ pub enum OutputSource {
 }
 
 use wcol_data::catalog::MAX_GROUP_KEYS;
-use wcol_exec::program::types::{AddMultiple, GroupValue};
+use wcol_exec::program::types::{AddMultiple, Apply, GroupValue, Operand, ValueOp};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum PlanError {
@@ -63,6 +63,9 @@ pub enum PlanError {
     UnknownTable,
     #[error("more than one column has this name in some case")]
     AmbiguousColumn,
+    /// SQL DuckDB refuses too, such as a regular expression that does not parse.
+    #[error("invalid sql: {0}")]
+    Invalid(&'static str),
 }
 
 /// What a column of a logical type WCOL prints its own way does not take.
@@ -103,6 +106,7 @@ fn plan_lowered<'a>(
         aggregates: Vec::new(),
         computed: Vec::new(),
         having: None,
+        keep: None,
     };
     for expr in &query.group_by {
         // `GROUP BY 1` names the first SELECT item, and `GROUP BY m` the one aliased `m` when
@@ -127,88 +131,112 @@ fn plan_lowered<'a>(
     }
 
     let grouped = !agg.group_by.is_empty();
+    let aggregate_query = grouped || query.select.iter().any(|item| has_aggregate(&item.expr));
+    // What each SELECT item, HAVING and each ORDER BY key read of a group. An aggregate's
+    // index among the aggregates and values is known once every one of them has joined.
+    let mut selected = Vec::new();
     let mut select = Vec::new();
     for item in &query.select {
-        if let Expr::Agg {
-            func,
-            arg,
-            distinct,
-        } = &item.expr
-        {
-            if let Some((column, offset)) = sum_plus(*func, arg, columns) {
-                let [base, times] =
-                    sum_and_count(column).map(|a| add_aggregate(&mut agg.aggregates, a));
-                let computed = GroupValue::AddMultiple(AddMultiple {
-                    base,
-                    times,
-                    factor: offset.into(),
-                });
-                if !agg.computed.contains(&computed) {
-                    agg.computed.push(computed);
-                }
-            } else {
-                add_aggregate(
-                    &mut agg.aggregates,
-                    aggregate_of(*func, arg, *distinct, &mut cols)?,
-                );
-            }
-        } else if !grouped {
-            let ids = match item.expr {
-                Expr::Star => 0..columns.len() as u32,
-                _ => match expr_to_col_id(&item.expr, columns) {
-                    Some(id) => id..id + 1,
-                    None => 0..0,
-                },
-            };
-            for id in ids {
-                if !select.contains(&id) {
-                    select.push(id);
-                }
+        if aggregate_query {
+            selected.push(group_operand(&item.expr, &[], &mut cols, &mut agg)?);
+            continue;
+        }
+        let ids = match item.expr {
+            Expr::Star => 0..columns.len() as u32,
+            _ => match expr_to_col_id(&item.expr, columns) {
+                Some(id) => id..id + 1,
+                None => 0..0,
+            },
+        };
+        for id in ids {
+            if !select.contains(&id) {
+                select.push(id);
             }
         }
     }
-    agg.having = match &query.having {
-        None => None,
+    match &query.having {
+        None => {}
         Some(_) if !grouped => return Err(PlanError::Unsupported("HAVING without GROUP BY")),
         Some(having) => {
-            let mut bound = None;
-            count_bound(having, &mut cols, &mut agg.aggregates, &mut bound)?;
-            bound
-        }
-    };
-    let aggregate_query = grouped || !agg.aggregates.is_empty();
-
-    // An ungrouped aggregate is one row: its ORDER BY is a no-op.
-    let mut sort = Vec::new();
-    if grouped || !aggregate_query {
-        for item in &query.order_by {
-            let target = if grouped {
-                group_order(&item.expr, &cols, &query.select, &agg)?
-            } else {
-                // Every key must be a plain column: dropping one would return rows in the
-                // wrong order.
-                let expr = order_by_target(&item.expr, &query.select)?;
-                SortTarget::Column(row_column(
-                    expr,
-                    columns,
-                    "ORDER BY on a row query needs a column",
-                )?)
-            };
-            sort.push(SortKey {
-                target,
-                descending: item.desc,
-                nulls_first: false,
-            });
+            let (mut bounded, mut aggregates, mut bound) =
+                (cols.clone(), agg.aggregates.clone(), None);
+            match count_bound(having, &mut bounded, &mut aggregates, &mut bound) {
+                Ok(()) => (cols, agg.aggregates, agg.having) = (bounded, aggregates, bound),
+                // Any other HAVING keeps a group by its truth, once the group's values are final.
+                Err(PlanError::Unsupported(_)) => {
+                    agg.keep = match group_operand(having, &query.select, &mut cols, &mut agg)? {
+                        Operand::Computed(at) => Some(at),
+                        _ => return Err(PlanError::Unsupported("HAVING is not a comparison")),
+                    };
+                }
+                Err(other) => return Err(other),
+            }
         }
     }
 
-    let output = output_items(
-        &query.select,
-        written,
-        &cols,
-        aggregate_query.then_some(&agg),
-    )?;
-    let mut scanned: Vec<u32> = filter.iter().map(Predicate::column).collect();
+    // An ungrouped aggregate is one row: its ORDER BY is a no-op.
+    let order_by = match aggregate_query && !grouped {
+        true => &[][..],
+        false => &query.order_by[..],
+    };
+    let mut sort = Vec::new();
+    let mut ordered = Vec::new();
+    for item in order_by {
+        if grouped {
+            // An ordinal names a SELECT item, and a name an alias before a column.
+            let (expr, aliases) = match &item.expr {
+                Expr::Int(ordinal) => (&select_ordinal(*ordinal, &query.select)?.expr, &[][..]),
+                expr => (expr, &query.select[..]),
+            };
+            ordered.push((
+                group_operand(expr, aliases, &mut cols, &mut agg)?,
+                item.desc,
+            ));
+            continue;
+        }
+        // Every key must be a plain column: dropping one would return rows in the wrong order.
+        let expr = order_by_target(&item.expr, &query.select)?;
+        let column = row_column(expr, columns, "ORDER BY on a row query needs a column")?;
+        sort.push(SortKey {
+            target: SortTarget::Column(column),
+            descending: item.desc,
+            nulls_first: false,
+        });
+    }
+    let aggregates = agg.aggregates.len() as u32;
+    let source = |operand| match operand {
+        Operand::Key(at) => Some(OutputSource::Key(at)),
+        Operand::Aggregate(at) => Some(OutputSource::Aggregate(at)),
+        Operand::Computed(at) => Some(OutputSource::Aggregate(aggregates + at)),
+        Operand::Int(_) | Operand::Float(_) => None,
+    };
+    for (operand, descending) in ordered {
+        let target = match source(operand) {
+            Some(OutputSource::Key(at)) => SortTarget::Column(agg.group_by[at as usize]),
+            Some(OutputSource::Aggregate(at)) => SortTarget::Aggregate(at),
+            _ => return Err(PlanError::Unsupported("ORDER BY a constant")),
+        };
+        sort.push(SortKey {
+            target,
+            descending,
+            nulls_first: false,
+        });
+    }
+    let selected = aggregate_query
+        .then(|| {
+            let not_grouped =
+                PlanError::Unsupported("selected column is neither a key nor an aggregate");
+            selected
+                .into_iter()
+                .map(|operand| {
+                    let source = source(operand).ok_or(not_grouped)?;
+                    Ok((source, source_print(source, columns, &agg)))
+                })
+                .collect()
+        })
+        .transpose()?;
+    let output = output_items(&query.select, written, columns, selected)?;
+    let mut scanned: Vec<u32> = filter.iter().flat_map(Predicate::columns).collect();
     scanned.extend(&agg.group_by);
     scanned.extend(agg.aggregates.iter().filter_map(|agg| agg.column));
     scanned.extend(cols.computed.iter().flat_map(|column| column.expr.inputs()));
@@ -306,59 +334,22 @@ fn order_by_target<'q, 'a>(
     })
 }
 
-/// The index of aggregate call `expr` among `agg`'s aggregates, then its computed values.
-fn aggregate_index(expr: &Expr<'_>, cols: &Columns<'_, '_>, agg: &Aggregate) -> Option<u32> {
-    let Expr::Agg {
-        func,
-        arg,
-        distinct,
-    } = expr
-    else {
-        return None;
-    };
-    if let Some((column, offset)) = sum_plus(*func, arg, cols.table) {
-        let position = |wanted| agg.aggregates.iter().position(|have| *have == wanted);
-        let [base, times] = sum_and_count(column).map(position);
-        let wanted = GroupValue::AddMultiple(AddMultiple {
-            base: base? as u32,
-            times: times? as u32,
-            factor: offset.into(),
-        });
-        let at = agg.computed.iter().position(|have| *have == wanted)?;
-        return Some((agg.aggregates.len() + at) as u32);
-    }
-    agg.aggregates
-        .iter()
-        .position(|aggregate| aggregate_matches_expr(*func, arg, *distinct, aggregate, cols))
-        .map(|index| index as u32)
-}
-
-/// Result columns for the `SELECT` list, named as `written` names them. A grouped or aggregate
-/// query may only select group keys and aggregates; a row query selects source columns (`*`
-/// expands to all of them).
+/// Result columns for the `SELECT` list, named as `written` names them: an aggregate query's
+/// from `grouped`, each item's key or value and how it prints; a row query's source columns
+/// (`*` expands to all of them).
 fn output_items<'a>(
     select: &[super::SelectItem<'a>],
     written: &[super::SelectItem<'_>],
-    cols: &Columns<'_, 'a>,
-    aggregate: Option<&Aggregate>,
+    columns: &[Column<'a>],
+    grouped: Option<Vec<(OutputSource, Print)>>,
 ) -> Result<Vec<OutputItem>, PlanError> {
-    let columns = cols.table;
+    let mut grouped = grouped.map(Vec::into_iter);
     let mut out = Vec::with_capacity(select.len());
     for (item, written) in select.iter().zip(written) {
-        let source = if let Some(agg) = aggregate {
-            if let Some(index) = aggregate_index(&item.expr, cols, agg) {
-                OutputSource::Aggregate(index)
-            } else {
-                let not_grouped =
-                    PlanError::Unsupported("selected column is neither a key nor an aggregate");
-                let id = cols.find(&item.expr).ok_or(not_grouped)?;
-                let key = agg
-                    .group_by
-                    .iter()
-                    .position(|&column| column == id)
-                    .ok_or(not_grouped)?;
-                OutputSource::Key(key as u32)
-            }
+        let (source, print) = if let Some(sources) = &mut grouped {
+            sources
+                .next()
+                .ok_or(PlanError::Unsupported("a SELECT item has no value"))?
         } else if matches!(item.expr, Expr::Star) {
             for (id, column) in columns.iter().enumerate() {
                 out.push(OutputItem {
@@ -369,11 +360,8 @@ fn output_items<'a>(
             }
             continue;
         } else {
-            OutputSource::Column(row_column(
-                &item.expr,
-                columns,
-                "selected expression is not a column",
-            )?)
+            let id = row_column(&item.expr, columns, "selected expression is not a column")?;
+            (OutputSource::Column(id), print_of(id, columns))
         };
         let name = match (written.alias, &written.expr) {
             (Some(alias), _) => alias.0.to_string(),
@@ -390,7 +378,6 @@ fn output_items<'a>(
                 .to_string(),
             (None, expr) => output_name(expr),
         };
-        let print = source_print(source, columns, aggregate);
         out.push(OutputItem {
             name,
             source,
@@ -402,12 +389,13 @@ fn output_items<'a>(
 
 /// How result column `source` prints: as the column it is, or the column a SUM, AVG, MIN or
 /// MAX aggregates; anything else, a count or a value computed from them, plain.
-fn source_print(source: OutputSource, columns: &[Column<'_>], agg: Option<&Aggregate>) -> Print {
+fn source_print(source: OutputSource, columns: &[Column<'_>], agg: &Aggregate) -> Print {
     let column = match source {
         OutputSource::Column(id) => Some(id),
-        OutputSource::Key(key) => agg.and_then(|agg| agg.group_by.get(key as usize).copied()),
+        OutputSource::Key(key) => agg.group_by.get(key as usize).copied(),
         OutputSource::Aggregate(index) => agg
-            .and_then(|agg| agg.aggregates.get(index as usize))
+            .aggregates
+            .get(index as usize)
             .filter(|agg| {
                 matches!(
                     agg.kind,
@@ -456,8 +444,14 @@ fn output_name(expr: &Expr<'_>) -> String {
             let op = match op {
                 BinOp::Add => "+",
                 BinOp::Sub => "-",
+                BinOp::Mul => "*",
+                BinOp::Div => "/",
             };
             format!("({} {op} {})", output_name(left), output_name(right))
+        }
+        Expr::Call { name, args } => {
+            let args: Vec<String> = args.iter().map(output_name).collect();
+            format!("{}({})", name.0.to_ascii_lowercase(), args.join(", "))
         }
         _ => "?column?".to_string(),
     }
@@ -783,7 +777,7 @@ fn count_bound(
             "HAVING over an aggregate other than COUNT",
         ));
     }
-    let index = add_aggregate(aggregates, aggregate) as usize;
+    let index = add_new(aggregates, aggregate) as usize;
     let (min, max) = counts_where(op, value)?;
     *bound = Some(match *bound {
         None => CountBound {
@@ -818,12 +812,12 @@ fn counts_where(op: CmpOp, value: i64) -> Result<(u64, u64), PlanError> {
     })
 }
 
-/// Adds `aggregate` to `aggregates` if it is new; its index there.
-fn add_aggregate(aggregates: &mut Vec<AggExpr>, aggregate: AggExpr) -> u32 {
-    let index = aggregates.iter().position(|have| *have == aggregate);
+/// Adds `item` to `items` if it is new; its index there.
+fn add_new<T: PartialEq>(items: &mut Vec<T>, item: T) -> u32 {
+    let index = items.iter().position(|have| *have == item);
     let index = index.unwrap_or_else(|| {
-        aggregates.push(aggregate);
-        aggregates.len() - 1
+        items.push(item);
+        items.len() - 1
     });
     index as u32
 }
@@ -881,54 +875,135 @@ fn offset_arg(expr: &Expr, columns: &[Column<'_>]) -> Option<(u32, i8)> {
     }
 }
 
-/// A grouped `ORDER BY` key: a SELECT alias, ordinal or expression, an aggregate, or a
-/// `GROUP BY` column.
-fn group_order<'a>(
-    order_expr: &Expr<'a>,
-    cols: &Columns<'_, 'a>,
-    select: &[super::SelectItem<'a>],
-    agg: &Aggregate,
-) -> Result<SortTarget, PlanError> {
-    let expr = order_by_target(order_expr, select)?;
-    if let Some(index) = aggregate_index(expr, cols, agg) {
-        return Ok(SortTarget::Aggregate(index));
+/// What a grouped query's `expr` reads of each group: a key, an aggregate, a number, or a
+/// value computed from them ([`Apply`]), its aggregates and values joining `agg` if new. A
+/// name is an alias among `aliases` before it is a column: the alias's expression, whose own
+/// names are columns.
+fn group_operand(
+    expr: &Expr<'_>,
+    aliases: &[super::SelectItem<'_>],
+    cols: &mut Columns<'_, '_>,
+    agg: &mut Aggregate,
+) -> Result<Operand, PlanError> {
+    match expr {
+        Expr::Agg {
+            func,
+            arg,
+            distinct,
+        } => {
+            let Some((column, offset)) = sum_plus(*func, arg, cols.table) else {
+                let aggregate = aggregate_of(*func, arg, *distinct, cols)?;
+                return Ok(Operand::Aggregate(add_new(&mut agg.aggregates, aggregate)));
+            };
+            let [base, times] = sum_and_count(column).map(|a| add_new(&mut agg.aggregates, a));
+            let value = GroupValue::AddMultiple(AddMultiple {
+                base,
+                times,
+                factor: offset.into(),
+            });
+            return Ok(Operand::Computed(add_new(&mut agg.computed, value)));
+        }
+        Expr::Ident(Ident(name)) => {
+            let alias =
+                |item: &&super::SelectItem| item.alias.is_some_and(|a| same_name(a.0, name));
+            if let Some(item) = aliases.iter().find(alias) {
+                return group_operand(&item.expr, &[], cols, agg);
+            }
+        }
+        _ => {}
     }
-    let not_grouped = PlanError::Unsupported("ORDER BY is neither a key nor an aggregate");
-    let id = cols.find(expr).ok_or(not_grouped)?;
-    if agg.group_by.contains(&id) {
-        Ok(SortTarget::Column(id))
-    } else {
-        Err(not_grouped)
+    if let Some(key) = (cols.find(expr)).and_then(|id| agg.group_by.iter().position(|&k| k == id)) {
+        return Ok(Operand::Key(key as u32));
     }
+    match expr_to_literal(expr) {
+        Some(Literal::Int(value)) => return Ok(Operand::Int(value)),
+        Some(Literal::Float(bits)) => return Ok(Operand::Float(bits)),
+        Some(_) => {
+            return Err(PlanError::Unsupported(
+                "text in an expression over aggregates",
+            ))
+        }
+        None => {}
+    }
+    let (op, left, right) = match expr {
+        Expr::Binary { op, left, right } => {
+            let op = match op {
+                BinOp::Add => ValueOp::Add,
+                BinOp::Sub => ValueOp::Sub,
+                BinOp::Mul => ValueOp::Mul,
+                BinOp::Div => ValueOp::Div,
+            };
+            (op, left, right)
+        }
+        Expr::Compare { op, left, right } => (ValueOp::Compare(*op), left, right),
+        Expr::And(left, right) => (ValueOp::And, left, right),
+        Expr::Or(left, right) => (ValueOp::Or, left, right),
+        Expr::Call { name, args } if name.0.eq_ignore_ascii_case("round") => {
+            let (value, places) = match &args[..] {
+                [value] => (value, 0),
+                [value, Expr::Int(places @ 0..)] => (value, *places),
+                _ => {
+                    return Err(PlanError::Unsupported(
+                        "ROUND to places but a whole number >= 0",
+                    ))
+                }
+            };
+            let value = group_operand(value, aliases, cols, agg)?;
+            return apply(ValueOp::Round, value, Operand::Int(places), cols, agg);
+        }
+        Expr::Ident(_) => {
+            return Err(PlanError::Unsupported(
+                "selected column is neither a key nor an aggregate",
+            ))
+        }
+        _ => {
+            return Err(PlanError::Unsupported(
+                "an expression over aggregates WCOL cannot compute",
+            ))
+        }
+    };
+    let left = group_operand(left, aliases, cols, agg)?;
+    let right = group_operand(right, aliases, cols, agg)?;
+    apply(op, left, right, cols, agg)
 }
 
-fn aggregate_matches_expr(
-    func: AggFn,
-    arg: &Expr<'_>,
-    distinct: bool,
-    aggregate: &AggExpr,
+/// `left op right` as a value of `agg`'s groups, added if new. The parser reads comparisons,
+/// AND and OR only in HAVING, so a truth is never a number's operand nor a number a truth's.
+fn apply(
+    op: ValueOp,
+    left: Operand,
+    right: Operand,
     cols: &Columns<'_, '_>,
-) -> bool {
-    if matches!((func, arg), (AggFn::Count, Expr::Star)) {
-        return aggregate.kind == AggKind::CountStar;
-    }
-    let found = offset_arg(arg, cols.table).or_else(|| cols.find(arg).map(|id| (id, 0)));
-    let Some((column, offset)) = found else {
-        return false;
+    agg: &mut Aggregate,
+) -> Result<Operand, PlanError> {
+    let text = |column: Option<u32>| column.and_then(|id| cols.kind(id)) == Some(ColumnKind::Text);
+    let is_text = |operand| match operand {
+        Operand::Key(at) => text(agg.group_by.get(at as usize).copied()),
+        Operand::Aggregate(at) => (agg.aggregates.get(at as usize))
+            .is_some_and(|a| matches!(a.kind, AggKind::Min | AggKind::Max) && text(a.column)),
+        Operand::Computed(_) | Operand::Int(_) | Operand::Float(_) => false,
     };
-    if aggregate.column != Some(column) || aggregate.offset != offset {
-        return false;
+    if is_text(left) || is_text(right) {
+        return Err(PlanError::Unsupported(
+            "text in an expression over aggregates",
+        ));
     }
-    matches!(
-        (func, distinct, aggregate.kind),
-        (AggFn::Count, true, AggKind::CountDistinct)
-            | (AggFn::Count, false, AggKind::Count)
-            | (AggFn::Sum, _, AggKind::Sum)
-            | (AggFn::Avg, _, AggKind::Avg)
-            | (AggFn::Min, _, AggKind::Min)
-            | (AggFn::Max, _, AggKind::Max)
-            | (AggFn::ApproxDistinct, _, AggKind::ApproxDistinct)
-    )
+    let value = GroupValue::Apply(Apply { op, left, right });
+    Ok(Operand::Computed(add_new(&mut agg.computed, value)))
+}
+
+/// Whether `expr` aggregates: a SELECT item that does is a value of the one group of an
+/// aggregate without GROUP BY.
+fn has_aggregate(expr: &Expr<'_>) -> bool {
+    match expr {
+        Expr::Agg { .. } => true,
+        Expr::Binary { left, right, .. }
+        | Expr::Compare { left, right, .. }
+        | Expr::And(left, right)
+        | Expr::Or(left, right) => has_aggregate(left) || has_aggregate(right),
+        Expr::Call { args, .. } => args.iter().any(has_aggregate),
+        _ => false,
+    }
 }
 
 /// `pred` as a conjunction of predicates.
@@ -1001,22 +1076,11 @@ fn collect_filters_impl<'a>(
             pattern,
             negated,
         } => {
-            let (Some(name), Expr::Str(pattern)) = (expr_to_col_name(left), pattern.as_ref())
-            else {
-                return Err(PlanError::Unsupported(
-                    "LIKE needs a column and a string pattern",
-                ));
+            let Expr::Str(pattern) = pattern.as_ref() else {
+                return Err(PlanError::Unsupported("LIKE needs a string pattern"));
             };
-            let column = find_column(name, columns)?;
-            if print_of(column, columns) != Print::Plain {
-                return Err(PlanError::Unsupported(TYPED));
-            }
-            // DuckDB has no LIKE of a number, and no kernel runs one.
-            if column_kind(column, columns) != Some(ColumnKind::Text) {
-                return Err(PlanError::TextForNumber);
-            }
             out.push(Predicate::Like {
-                column,
+                column: text_column(left, columns)?,
                 pattern: pattern.to_string(),
                 negated: *negated,
             });
@@ -1029,12 +1093,214 @@ fn collect_filters_impl<'a>(
                 negated: *negated,
             });
         }
-        Expr::Or(..) => return Err(PlanError::Unsupported("OR")),
+        Expr::Or(..) => out.push(disjunction(pred, columns)?),
+        Expr::Call { .. } => out.push(matching(pred, false, columns)?),
+        // NOT of a pattern's match, NULL on NULL as the match is.
+        Expr::Not(call) => out.push(matching(call, true, columns)?),
         // Anything else (functions, arithmetic, bare columns) is not a predicate we can run;
         // dropping it would silently widen the result.
         _ => return Err(PlanError::Unsupported("predicate")),
     }
     Ok(())
+}
+
+/// The text column `expr` names, which a pattern tests: DuckDB tests no number, and no kernel
+/// runs one. Nor does it test a column printing its own way, whose stored integer or bytes
+/// are not the text it prints.
+fn text_column(expr: &Expr<'_>, columns: &[Column<'_>]) -> Result<u32, PlanError> {
+    let name =
+        expr_to_col_name(expr).ok_or(PlanError::Unsupported("a pattern of an expression"))?;
+    let column = find_column(name, columns)?;
+    if print_of(column, columns) != Print::Plain {
+        return Err(PlanError::Unsupported(TYPED));
+    }
+    match column_kind(column, columns) {
+        Some(ColumnKind::Text) => Ok(column),
+        _ => Err(PlanError::TextForNumber),
+    }
+}
+
+/// A text column matching a string pattern, by DuckDB's function of it: `regexp_matches` finds a
+/// regular expression in the text, and `regexp_full_match` (`~`, SIMILAR TO) matches all of it,
+/// each with DuckDB's options; `~~*` is ILIKE and `~~~` GLOB. NULL on NULL, so `negated` keeps no
+/// NULL either. A pattern LIKE's kernels run is planned as LIKE, which the scan fuses. Any other
+/// is a regular expression, parsed as written, since a full match's wrapping could close what
+/// it leaves open, and compiled as wrapped, so that one the executor cannot run fails planning.
+fn matching(
+    call: &Expr<'_>,
+    negated: bool,
+    columns: &[Column<'_>],
+) -> Result<Predicate, PlanError> {
+    let Expr::Call { name, args } = call else {
+        return Err(PlanError::Unsupported("predicate"));
+    };
+    let (text, pattern, options) = match &args[..] {
+        [text, Expr::Str(pattern)] => (text, pattern.as_ref(), ""),
+        [text, Expr::Str(pattern), Expr::Str(options)] => {
+            (text, pattern.as_ref(), options.as_ref())
+        }
+        _ => return Err(PlanError::Unsupported("a function that is not a predicate")),
+    };
+    let name = name.0.to_ascii_lowercase();
+    let full = name != "regexp_matches";
+    let (pattern, flags) = match (name.as_str(), options) {
+        ("regexp_matches" | "regexp_full_match", _) => regex_options(pattern, options)?,
+        ("~~*", "") => (like_regex(pattern), "(?is)"),
+        // GLOB's `*` is LIKE's `%`; its `?`, `[` and `\` match bytes and sets LIKE has not.
+        ("~~~", "") if !pattern.contains(['?', '[', '\\', '%', '_']) => {
+            return Ok(Predicate::Like {
+                column: text_column(text, columns)?,
+                pattern: pattern.replace('*', "%"),
+                negated,
+            });
+        }
+        ("~~~", "") => {
+            return Err(PlanError::Unsupported(
+                "GLOB with ?, [ or \\, or LIKE's % or _",
+            ))
+        }
+        _ => return Err(PlanError::Unsupported("a function that is not a predicate")),
+    };
+    let column = text_column(text, columns)?;
+    if !parses(&pattern) {
+        return Err(PlanError::Invalid(
+            "a regular expression that does not parse",
+        ));
+    }
+    if !flags.contains('i') {
+        if let Some(pattern) = like_of(&pattern, full) {
+            return Ok(Predicate::Like {
+                column,
+                pattern,
+                negated,
+            });
+        }
+    }
+    let pattern = match full {
+        true => format!("{flags}^(?:{pattern})$"),
+        false => format!("{flags}{pattern}"),
+    };
+    Regex::new(&pattern).map_err(|_| {
+        PlanError::Unsupported("a regular expression the scan cannot run as RE2 does")
+    })?;
+    Ok(Predicate::Regex {
+        column,
+        pattern,
+        negated,
+    })
+}
+
+/// `pattern` with DuckDB's regex `options`, and the flags they set: `i` ignores case and `c`
+/// does not; `s` lets `.` match a line break and `m`, `n` and `p` do not, the last of each
+/// winning; `l` reads the pattern as text, each character itself. `g` is REGEXP_REPLACE's alone.
+fn regex_options(pattern: &str, options: &str) -> Result<(String, &'static str), PlanError> {
+    let (mut fold, mut dot_newline, mut literal) = (false, false, false);
+    for option in options.chars() {
+        match option {
+            'i' | 'c' => fold = option == 'i',
+            's' | 'm' | 'n' | 'p' => dot_newline = option == 's',
+            'l' => literal = true,
+            ' ' | '\t' | '\n' => {}
+            _ => return Err(PlanError::Invalid("a regex option DuckDB does not know")),
+        }
+    }
+    let flags = match (fold, dot_newline) {
+        (false, false) => "",
+        (true, false) => "(?i)",
+        (false, true) => "(?s)",
+        (true, true) => "(?is)",
+    };
+    let pattern = match literal {
+        true => escaped(pattern),
+        false => pattern.to_string(),
+    };
+    Ok((pattern, flags))
+}
+
+/// `text` as a regular expression matching itself: each character one gives a meaning escaped.
+fn escaped(text: &str) -> String {
+    let mut out = String::with_capacity(2 * text.len());
+    for c in text.chars() {
+        if "\\.+*?()|[]{}^$#&-~".contains(c) {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// LIKE's `pattern` as a regular expression of the whole text: `%` any run of characters, `_` one.
+fn like_regex(pattern: &str) -> String {
+    let part = |part: &str| part.split('_').map(escaped).collect::<Vec<_>>().join(".");
+    pattern.split('%').map(part).collect::<Vec<_>>().join(".*")
+}
+
+/// The LIKE pattern a regular expression is when it is plain text but for a leading `^` and a
+/// trailing `$`, which LIKE's kernels run without a regex: `^http://` is `http://%`, and of all
+/// the text (`full`) `http://`. None for any other, or for text with LIKE's own `%` or `_`.
+fn like_of(pattern: &str, full: bool) -> Option<String> {
+    let (start, rest) = pattern
+        .strip_prefix('^')
+        .map_or((full, pattern), |rest| (true, rest));
+    let (end, text) = rest
+        .strip_suffix('$')
+        .map_or((full, rest), |text| (true, text));
+    let plain = !text.contains(|c| "\\.+*?()|[]{}^$%_".contains(c));
+    let any = |anchored| if anchored { "" } else { "%" };
+    plain.then(|| format!("{}{text}{}", any(start), any(end)))
+}
+
+/// An OR chain as one predicate, each of its terms a branch. The parser builds the chain
+/// left-deep, so it is walked in a loop, and a term that is an OR gives its own branches.
+fn disjunction<'a>(pred: &'a Expr<'a>, columns: &[Column<'a>]) -> Result<Predicate, PlanError> {
+    let mut terms = Vec::new();
+    let mut rest = pred;
+    while let Expr::Or(left, right) = rest {
+        terms.push(right.as_ref());
+        rest = left;
+    }
+    terms.push(rest);
+    let mut branches = Vec::with_capacity(terms.len());
+    for term in terms.into_iter().rev() {
+        let mut branch = collect_filters(term, columns)?;
+        match branch.as_mut_slice() {
+            [Predicate::Or(inner)] => branches.append(inner),
+            _ => branches.push(branch),
+        }
+    }
+    Ok(one_list(&branches).unwrap_or(Predicate::Or(branches)))
+}
+
+/// An OR of equalities and IN lists on one column, as one IN list of their values, which one
+/// kernel runs: `x = 1 OR x IN (2, 3)` is `x IN (1, 2, 3)`, NULL where they all are.
+fn one_list(branches: &[Vec<Predicate>]) -> Option<Predicate> {
+    let mut list: Option<(u32, Vec<Literal>)> = None;
+    for branch in branches {
+        let (column, values) = match branch.as_slice() {
+            [Predicate::Compare {
+                column,
+                op: CmpOp::Eq,
+                value,
+            }] => (*column, std::slice::from_ref(value)),
+            [Predicate::In {
+                column,
+                values,
+                negated: false,
+            }] => (*column, values.as_slice()),
+            _ => return None,
+        };
+        let (listed, all) = list.get_or_insert_with(|| (column, Vec::new()));
+        if *listed != column {
+            return None;
+        }
+        all.extend_from_slice(values);
+    }
+    let (column, values) = list?;
+    Some(Predicate::In {
+        column,
+        values,
+        negated: false,
+    })
 }
 
 /// `value` as column `column` compares with it. A `'YYYY-MM-DD'` literal against a numeric
@@ -1445,27 +1711,68 @@ mod tests {
         );
     }
 
-    /// NOT is planned as the predicate it negates; OR is refused, as no filter runs one.
+    /// NOT is planned as the predicate it negates, and OR as one predicate of its branches,
+    /// each a conjunction, a parenthesized OR's spliced in; the scan reads every column it tests.
     #[test]
-    fn not_is_its_opposite_and_or_is_refused() {
+    fn not_is_its_opposite_and_or_holds_its_branches() {
+        let count = |predicate| plan(&format!("SELECT COUNT(*) FROM hits WHERE {predicate}"));
         assert_eq!(
-            plan("SELECT COUNT(*) FROM hits WHERE NOT (CounterID = 1 OR URL LIKE '%x%')"),
-            plan("SELECT COUNT(*) FROM hits WHERE CounterID <> 1 AND URL NOT LIKE '%x%'"),
+            count("NOT (CounterID = 1 OR URL LIKE '%x%')"),
+            count("CounterID <> 1 AND URL NOT LIKE '%x%'"),
         );
-        for sql in [
-            "SELECT COUNT(*) FROM hits WHERE CounterID = 1 OR Income = 2",
-            "SELECT COUNT(*) FROM hits WHERE NOT (CounterID = 1 AND Income = 2)",
+        assert_eq!(
+            count("NOT (CounterID = 1 AND Income = 2)"),
+            count("CounterID <> 1 OR Income <> 2"),
+        );
+        let planned = count(
+            "Income > 0 AND (CounterID = 1 OR URL = 'a' AND Income < 9 OR (CounterID = 2 OR \
+             Income IS NULL))",
+        )
+        .unwrap();
+        let int = |column, op, value| compare(column, op, Literal::Int(value));
+        let or = Predicate::Or(vec![
+            vec![int(0, CmpOp::Eq, 1)],
+            vec![
+                compare(2, CmpOp::Eq, Literal::Text("a".into())),
+                int(1, CmpOp::Lt, 9),
+            ],
+            vec![int(0, CmpOp::Eq, 2)],
+            vec![Predicate::IsNull {
+                column: 1,
+                negated: false,
+            }],
+        ]);
+        assert_eq!(planned.filter, vec![int(1, CmpOp::Gt, 0), or]);
+        assert_eq!(planned.columns, vec![0, 1, 2]);
+    }
+
+    /// An OR of equalities and IN lists on one column is one IN list of their values; one on
+    /// two columns, or with another test, stays an OR.
+    #[test]
+    fn an_or_of_equalities_on_one_column_is_its_list() {
+        let count = |predicate| plan(&format!("SELECT COUNT(*) FROM hits WHERE {predicate}"));
+        assert_eq!(
+            count("CounterID = 1 OR CounterID IN (2, 3) OR 4 = CounterID"),
+            count("CounterID IN (1, 2, 3, 4)"),
+        );
+        for predicate in [
+            "CounterID = 1 OR Income = 1",
+            "CounterID = 1 OR CounterID > 5",
+            "CounterID = 1 OR CounterID NOT IN (2)",
+            "CounterID = 1 OR CounterID = 2 AND Income = 3",
         ] {
-            assert_eq!(plan(sql), Err(PlanError::Unsupported("OR")), "{sql}");
+            let filter = count(predicate).unwrap().filter;
+            assert!(matches!(filter[..], [Predicate::Or(_)]), "{predicate}");
         }
     }
 
-    /// Lowering walks a chain in a loop, and planning takes a frame a link of the chains the
-    /// parser bounds: the largest conjunction it reads, negated or not, plans on a thread with
-    /// half of Wasm's 1 MiB stack, built for debugging as for release.
+    /// Lowering walks a chain in a loop, and planning takes a frame a link of an AND chain and
+    /// walks an OR chain in a loop: the largest conjunction or disjunction the parser reads,
+    /// negated or not, plans on a thread with half of Wasm's 1 MiB stack, built for debugging
+    /// as for release.
     #[test]
     fn the_largest_conjunction_plans_on_half_the_wasm_stack() {
-        let terms = vec!["CounterID = 1"; 1000].join(" AND ");
+        let terms = |joint| ["CounterID = 1", "Income = 2"].repeat(500).join(joint);
         let planned = |sql: String| {
             let small = std::thread::Builder::new().stack_size(512 << 10);
             small
@@ -1475,9 +1782,10 @@ mod tests {
                 .unwrap()
         };
         let query = |predicate: &str| format!("SELECT COUNT(*) FROM hits WHERE {predicate}");
-        assert_eq!(planned(query(&terms)), Ok(()));
-        let negated = planned(query(&format!("NOT ({terms})")));
-        assert_eq!(negated, Err(PlanError::Unsupported("OR")));
+        for terms in [terms(" AND "), terms(" OR ")] {
+            assert_eq!(planned(query(&terms)), Ok(()));
+            assert_eq!(planned(query(&format!("NOT ({terms})"))), Ok(()));
+        }
     }
 
     /// A query runs as lowered, and its result columns are named as written, as DuckDB names
@@ -1601,6 +1909,8 @@ mod tests {
         assert!(plan(shadowed).is_err());
     }
 
+    /// A HAVING that bounds one count runs on the reducers ([`CountBound`]); any other keeps a
+    /// group by a truth computed once its values are final.
     #[test]
     fn having_bounds_one_count() {
         let having = |sql: &str| {
@@ -1634,12 +1944,25 @@ mod tests {
         let sql = "SELECT CounterID, SUM(Income) FROM hits GROUP BY CounterID \
                    HAVING COUNT(Income) >= 2";
         assert_eq!(having(sql), Ok((bound(1, 2, u64::MAX), 2)));
+        for condition in [
+            "SUM(Income) > 1",
+            "COUNT(*) <> 3",
+            "COUNT(*) > 1 AND COUNT(Income) > 1",
+            "COUNT(*) > 1.5",
+            "COUNT(DISTINCT Income) > 1",
+            "COUNT(*) > 10 OR COUNT(*) = 1",
+        ] {
+            let plan = plan(&q(condition)).unwrap();
+            let agg = plan.aggregate().unwrap();
+            assert_eq!(
+                (agg.having, agg.keep.is_some()),
+                (None, true),
+                "{condition}"
+            );
+        }
         let refused = [
-            q("SUM(Income) > 1"),
-            q("COUNT(*) <> 3"),
-            q("COUNT(*) > 1 AND COUNT(Income) > 1"),
-            q("COUNT(*) > 1.5"),
-            q("COUNT(DISTINCT Income) > 1"),
+            q("COUNT(*) IN (1, 2)"),
+            q("MIN(URL) > 1"),
             "SELECT COUNT(*) FROM hits HAVING COUNT(*) > 1".into(),
         ];
         for sql in refused {
@@ -1861,6 +2184,80 @@ mod tests {
         assert_eq!(plan.filter, vec![compare(0, CmpOp::Gt, Literal::Int(5))]);
     }
 
+    /// A pattern's functions and operators plan as DuckDB reads them: as LIKE where the
+    /// pattern is plain text, else as a regex of the text, or of all of it, with the options'
+    /// flags. A pattern that does not parse, or an option DuckDB does not know, is the request's
+    /// mistake; one the engine has no class for, or a GLOB LIKE cannot run, is refused.
+    #[test]
+    fn patterns_plan_as_like_where_they_can_else_as_a_regex() {
+        let filter = |sql: &str| plan(&format!("SELECT COUNT(*) FROM hits WHERE {sql}"));
+        let like = |pattern: &str, negated| Predicate::Like {
+            column: 2,
+            pattern: pattern.into(),
+            negated,
+        };
+        let regex = |pattern: &str, negated| Predicate::Regex {
+            column: 2,
+            pattern: pattern.into(),
+            negated,
+        };
+        for (sql, want) in [
+            ("regexp_matches(URL, 'google')", like("%google%", false)),
+            (
+                "NOT regexp_matches(URL, '^http://')",
+                like("http://%", true),
+            ),
+            ("URL ~ 'abc'", like("abc", false)),
+            ("URL !~ '^abc$'", like("abc", true)),
+            ("URL GLOB '*google*'", like("%google%", false)),
+            ("regexp_matches(URL, 'a.c', 'l')", regex(r"a\.c", false)),
+            ("regexp_matches(URL, 'a.c', ' i ')", regex("(?i)a.c", false)),
+            ("regexp_matches(URL, 'a', 'ic')", like("%a%", false)),
+            (
+                "regexp_full_match(URL, 'a.c', 'ism')",
+                regex("(?i)^(?:a.c)$", false),
+            ),
+            ("URL SIMILAR TO 'a|b'", regex("^(?:a|b)$", false)),
+            ("URL NOT SIMILAR TO 'a|b'", regex("^(?:a|b)$", true)),
+            (
+                "URL ILIKE '%goo_le.%'",
+                regex(r"(?is)^(?:.*goo.le\..*)$", false),
+            ),
+            ("URL NOT ILIKE 'a%'", regex("(?is)^(?:a.*)$", true)),
+            ("NOT URL !~ 'a.'", regex("^(?:a.)$", false)),
+        ] {
+            assert_eq!(filter(sql).map(|plan| plan.filter), Ok(vec![want]), "{sql}");
+        }
+        for sql in [
+            "regexp_matches(URL, 'google(')",
+            "URL ~ 'a)|(b'",
+            "regexp_matches(URL, 'a', 'g')",
+            "regexp_full_match(URL, 'a', 'x')",
+        ] {
+            assert!(matches!(filter(sql), Err(PlanError::Invalid(_))), "{sql}");
+        }
+        for sql in [
+            r"regexp_matches(URL, '\d+')",
+            r"regexp_matches(URL, '\pL')",
+            "URL GLOB 'a?b'",
+            "regexp_matches(URL, 'a', URL)",
+            "strpos(URL, 'a')",
+            "NOT length(URL)",
+        ] {
+            assert!(
+                matches!(filter(sql), Err(PlanError::Unsupported(_))),
+                "{sql}"
+            );
+        }
+        for sql in [
+            "regexp_matches(CounterID, '1')",
+            "Income ~ '1'",
+            "Income ILIKE '1'",
+        ] {
+            assert_eq!(filter(sql).err(), Some(PlanError::TextForNumber), "{sql}");
+        }
+    }
+
     #[test]
     fn unrecognised_predicates_are_rejected_not_dropped() {
         for sql in [
@@ -2023,6 +2420,7 @@ mod tests {
                 }],
                 computed: Vec::new(),
                 having: None,
+                keep: None,
             })
         );
     }
@@ -2122,9 +2520,101 @@ mod tests {
             let targets: Vec<SortTarget> = plan.sort.iter().map(|key| key.target).collect();
             assert_eq!(targets, [SortTarget::Aggregate(2)], "{order}");
         }
-        assert!(
-            plan("SELECT CounterID FROM hits GROUP BY CounterID ORDER BY SUM(Income + 5)").is_err()
-        );
+        let unselected = "SELECT CounterID FROM hits GROUP BY CounterID ORDER BY SUM(Income + 5)";
+        let targets: Vec<SortTarget> = (plan(unselected).unwrap().sort.iter())
+            .map(|key| key.target)
+            .collect();
+        assert_eq!(targets, [SortTarget::Aggregate(2)]);
+    }
+
+    /// SELECT, HAVING and ORDER BY read values computed for each group from its keys and
+    /// aggregates, numbered after the aggregates: HAVING and ORDER BY by alias too, and ORDER
+    /// BY of aggregates the SELECT list lacks.
+    #[test]
+    fn expressions_over_aggregates_are_values_of_each_group() {
+        let query = parse_sql_v0(
+            "SELECT CounterID, SUM(Income) / COUNT(*) AS m, round(AVG(Income), 2) FROM hits \
+             GROUP BY CounterID HAVING m > 7 OR CounterID + 1 = 3 \
+             ORDER BY MAX(Income) - MIN(Income) DESC, m LIMIT 3",
+        )
+        .unwrap();
+        let (logical, output) = plan_query(&query, &columns()).unwrap();
+        let agg = logical.aggregate().unwrap();
+        let of = |kind, column| AggExpr {
+            kind,
+            column,
+            offset: 0,
+        };
+        let income = Some(1);
+        let aggregates = [
+            of(AggKind::Sum, income),
+            of(AggKind::CountStar, None),
+            of(AggKind::Avg, income),
+            of(AggKind::Max, income),
+            of(AggKind::Min, income),
+        ];
+        assert_eq!(agg.aggregates, aggregates);
+        let apply = |op, left, right| GroupValue::Apply(Apply { op, left, right });
+        let (a, c) = (Operand::Aggregate, Operand::Computed);
+        let computed = [
+            apply(ValueOp::Div, a(0), a(1)),
+            apply(ValueOp::Round, a(2), Operand::Int(2)),
+            apply(ValueOp::Compare(CmpOp::Gt), c(0), Operand::Int(7)),
+            apply(ValueOp::Add, Operand::Key(0), Operand::Int(1)),
+            apply(ValueOp::Compare(CmpOp::Eq), c(3), Operand::Int(3)),
+            apply(ValueOp::Or, c(2), c(4)),
+            apply(ValueOp::Sub, a(3), a(4)),
+        ];
+        assert_eq!(agg.computed, computed);
+        assert_eq!((agg.having, agg.keep), (None, Some(5)));
+        let targets: Vec<_> = logical
+            .sort
+            .iter()
+            .map(|k| (k.target, k.descending))
+            .collect();
+        let values = |at: u32| SortTarget::Aggregate(5 + at);
+        assert_eq!(targets, [(values(6), true), (values(0), false)]);
+        let sources: Vec<_> = output.iter().map(|item| item.source).collect();
+        let values = |at: u32| OutputSource::Aggregate(5 + at);
+        assert_eq!(sources, [OutputSource::Key(0), values(0), values(1)]);
+        let names: Vec<_> = output.iter().map(|item| item.name.as_str()).collect();
+        assert_eq!(names, ["CounterID", "m", "round(avg(Income), 2)"]);
+        // Without GROUP BY, the one group's values.
+        let ungrouped = plan("SELECT COUNT(*) + 1, SUM(Income) * 2.5 FROM hits").unwrap();
+        assert_eq!(ungrouped.aggregate().unwrap().computed.len(), 2);
+    }
+
+    /// What the finaliser cannot compute as DuckDB does is refused: text, rounding to tens, a
+    /// column neither grouped nor aggregated, and CASE over aggregates.
+    #[test]
+    fn an_expression_over_aggregates_it_cannot_compute_is_refused() {
+        for sql in [
+            "SELECT CounterID FROM hits GROUP BY CounterID HAVING MIN(URL) = MAX(URL)",
+            "SELECT URL, COUNT(*) FROM hits GROUP BY URL HAVING URL > 1",
+            "SELECT CounterID, COUNT(*) + 'a' FROM hits GROUP BY CounterID",
+            "SELECT CounterID, round(AVG(Income), -1) FROM hits GROUP BY CounterID",
+            "SELECT CounterID, COUNT(*) / Income FROM hits GROUP BY CounterID",
+            "SELECT COUNT(*) + 1, URL FROM hits",
+            "SELECT CounterID, CASE WHEN COUNT(*) > 1 THEN 1 ELSE 0 END FROM hits \
+              GROUP BY CounterID",
+        ] {
+            assert!(
+                matches!(plan(sql), Err(PlanError::Unsupported(_))),
+                "{sql}: {:?}",
+                plan(sql)
+            );
+        }
+    }
+
+    /// The largest HAVING the parser reads plans on half of Wasm's stack, as the largest
+    /// WHERE does.
+    #[test]
+    fn the_largest_having_plans_on_half_the_wasm_stack() {
+        let terms = vec!["SUM(Income) > 1"; 1000].join(" AND ");
+        let sql = format!("SELECT CounterID FROM hits GROUP BY CounterID HAVING {terms}");
+        let small = std::thread::Builder::new().stack_size(512 << 10);
+        let planned = small.spawn(move || plan(&sql).map(|_| ()));
+        assert_eq!(planned.unwrap().join().unwrap(), Ok(()));
     }
 
     #[test]

@@ -48,6 +48,16 @@
 {"id":"F47","rows":[[499998]]}
 {"id":"F48","rows":[[519]]}
 {"id":"F49","rows":[[499988]]}
+{"id":"F44b","ordered":true,"rows":[["iPad",10409],["iPhone",743]]}
+{"id":"F44c","rows":[[131]]}
+{"id":"F44d","rows":[[50]]}
+{"id":"F44e","rows":[[19444]]}
+{"id":"F44f","rows":[[153455]]}
+{"id":"F44g","error":"Invalid Input Error: missing ): google("}
+{"id":"F45b","error":"Invalid Input Error: Option 'g' (global replace) is only valid for regexp_replace"}
+{"id":"F45c","ordered":true,"rows":[[4],[7],[8]]}
+{"id":"F48b","ordered":true,"rows":[[4],[5],[7]]}
+{"id":"F49b","ordered":true,"rows":[["",1],["Banana",1],["cherry pie",1],["naïve café",1],["word",3],["Äpfel",1]]}
 {"id":"F50","rows":[[1703]]}
 {"id":"F51","rows":[[10409]]}
 {"id":"F52","rows":[[50]]}
@@ -343,3 +353,9 @@
 {"id":"O25b","rows":[["https://produkty%2Fproduct"],["https://produkty%2Fproduct_name=Блузки&op_categoriya"],["https://produkty%2Fkategory_id=1&bc=3&ct=1&pr=968330/*data/138"],["https://produkty%2Fproduct_name=1&fuelRates/photo=1&status"],["https://produkty%2Fkategory_name=Платья&op_category"]]}
 {"id":"A03b","ordered":true,"rows":[[-1,396465],[0,12455],[1,12979],[2,13701],[3,63494],[4,677],[7,47],[11,182]]}
 {"id":"A03c","rows":[[500000,76010]]}
+{"id":"F20b","ordered":true,"rows":[[1],[6],[8]]}
+{"id":"F20c","ordered":true,"rows":[[2],[3],[4],[5],[6],[7]]}
+{"id":"F20d","ordered":true,"rows":[[1],[7]]}
+{"id":"F20e","rows":[[11152]]}
+{"id":"F20f","ordered":true,"rows":[[0,5598],[3,13336],[13,4224],[67,2],[89,82],[110,10],[116,8],[147,2]]}
+{"id":"E20b","ordered":true,"rows":[["other",481030],["",18601],["iPad",316],["iPhone",28],["N8-00",20]]}

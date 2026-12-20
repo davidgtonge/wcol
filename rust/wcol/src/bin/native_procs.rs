@@ -20,6 +20,7 @@
 use std::fs::File;
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
@@ -31,6 +32,12 @@ use wcol::usage::usage;
 use wcol_parquet::Plan;
 use wcol_plan::plan::job_plan::PlanRequest;
 use wcol_plan::plan::ExecutionPlan;
+
+/// mimalloc, which `native_bench` measures; built with `alloc-track-native`, the counting
+/// allocator that wraps it (`wcol::alloc_track`) is the global one instead.
+#[cfg(not(feature = "alloc-track-native"))]
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 /// Workers' batch rows (`plan-dispatch.ts`).
 const BATCH_ROWS: u32 = 32_768;
@@ -133,7 +140,7 @@ fn bench(args: &Args) -> Result<(), String> {
 /// Plan `sql`, run it `args.runs` times on `args.host`, and report: its answer and each run.
 fn run_query(
     file: &File,
-    footer: &Plan,
+    footer: &Arc<Plan>,
     sql: &str,
     worker: &std::path::Path,
     args: &Args,

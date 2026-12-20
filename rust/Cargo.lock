@@ -119,9 +119,9 @@ checksum = "1c133bc6a41be0d194c306b5506d15e6feeea7b1d6604bd3f8310dfb2ca96486"
 
 [[package]]
 name = "compact-parquet-thrift"
-version = "0.4.0"
+version = "0.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "208aed8d8a56747cfc3976a433843fdf9353bfdb9d629984bcfe00a1a491ae07"
+checksum = "cd1a452863605728b3c512b62822d34ea48ad5d17ddff1eeaf910f375a9c2be5"
 
 [[package]]
 name = "crc32fast"
@@ -282,10 +282,28 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 
 [[package]]
+name = "libmimalloc-sys"
+version = "0.1.49"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6a45a52f43e1c16f667ccfe4dd8c85b7f7c204fd5e3bf46c5b0db9a5c3c0b8e9"
+dependencies = [
+ "cc",
+]
+
+[[package]]
 name = "memchr"
 version = "2.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
+
+[[package]]
+name = "mimalloc"
+version = "0.1.52"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2d4139bb28d14ad1facf21d5eb8825051b326e172d216b39f6d31df53cc97862"
+dependencies = [
+ "libmimalloc-sys",
+]
 
 [[package]]
 name = "miniz_oxide"
@@ -522,6 +540,7 @@ dependencies = [
  "base64",
  "compact-parquet-thrift",
  "libc",
+ "mimalloc",
  "serde",
  "serde_json",
  "wcol-aggregate",
@@ -562,6 +581,7 @@ version = "0.1.0"
 dependencies = [
  "compact-parquet-thrift",
  "regex-automata",
+ "regex-syntax",
  "wcol-aggregate",
  "wcol-data",
  "wcol-parquet",

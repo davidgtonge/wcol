@@ -4,6 +4,8 @@
 //! [`plan_job`]. A `json` or `parquet` job becomes one execution graph: its root prints rows,
 //! or every task (or the root) writes a Parquet object. No SQL reaches a node.
 
+use std::sync::Arc;
+
 use crate::plan::distributed::{estimate_output_bytes, workers_for_target_file};
 use crate::plan::execution_graph::{
     attach_output_plan, encode_execution_plan_wire, write_json_at_root, ExecutionPlan,
@@ -86,7 +88,7 @@ pub fn job_sources(body: &str) -> WcolResult<(JobRequest, Vec<ObjectLocation>)> 
 
 pub fn plan_job(
     request: &JobRequest,
-    footers: &[Plan],
+    footers: &[Arc<Plan>],
     max_nodes: u32,
     batch_rows: u32,
     min_bytes_per_node: Option<u64>,
@@ -405,7 +407,7 @@ fn finalizer_for_single_file_layout(
 }
 
 /// Planner object ids, in job-source order. One object keeps the table's name.
-fn object_ids(table: &str, footers: &[Plan]) -> Result<Vec<String>, String> {
+fn object_ids(table: &str, footers: &[Arc<Plan>]) -> Result<Vec<String>, String> {
     match footers.len() {
         0 => Err("the job's table has no objects".into()),
         1 => Ok(vec![table.to_string()]),
@@ -413,8 +415,11 @@ fn object_ids(table: &str, footers: &[Plan]) -> Result<Vec<String>, String> {
     }
 }
 
-fn table_objects<'a>(ids: &'a [String], footers: &'a [Plan]) -> Vec<(&'a str, &'a Plan)> {
-    ids.iter().map(String::as_str).zip(footers).collect()
+fn table_objects<'a>(ids: &'a [String], footers: &'a [Arc<Plan>]) -> Vec<(&'a str, &'a Plan)> {
+    ids.iter()
+        .map(String::as_str)
+        .zip(footers.iter().map(Arc::as_ref))
+        .collect()
 }
 
 /// `FROM` must name the table in `sources`. SQL the parser cannot read is refused, as
@@ -606,8 +611,9 @@ pub struct PlanRequest<'a> {
     pub max_nodes: u32,
     pub batch_rows: u32,
     pub body: &'a str,
-    /// One footer per [`job_sources`] entry, in that order.
-    pub footers: Vec<Plan>,
+    /// One footer per [`job_sources`] entry, in that order: shared, as a long-lived host keeps
+    /// its parsed footers between jobs.
+    pub footers: Vec<Arc<Plan>>,
     pub min_bytes_per_node: Option<u64>,
     pub hash_reducers: Option<u32>,
 }
@@ -628,7 +634,7 @@ fn parse_plan_request(input: &[u8]) -> WcolResult<PlanRequest<'_>> {
         let footer = take_bytes(&mut cur)?;
         let plan = wcol_parquet::plan_footer(footer, file_size)
             .map_err(|err| WcolError::from(err).context("parquet footer"))?;
-        footers.push(plan);
+        footers.push(Arc::new(plan));
     }
     let min_raw = if cur.is_empty() {
         None

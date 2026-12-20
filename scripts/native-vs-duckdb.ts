@@ -38,17 +38,27 @@
  *
  * WCOL also reports, from its fastest run, its grants and its combiners' and reducers' traffic
  * with the reducers' spill counters, and for each timed run its own count of the bytes it
- * spilled (its spill files' bytes). Time is the fastest of `RUNS` executions. WCOL's answer is
- * checked against DuckDB's cached answers (`ORACLE_CACHE`, keyed as `cf-production-jobs.ts`
- * keys them); DuckDB's own is only timed.
+ * spilled (its spill files' bytes). Time is the fastest of `RUNS` executions, and each execution
+ * plans the query. Both engines keep the file's parsed metadata between their executions, as a
+ * server that stays up between queries does, and as ClickBench's hot runs allow:
+ * - **DuckDB** runs with `parquet_metadata_cache` set (2.0.1 leaves it off, and its external
+ *   file cache skips local files). Its first execution reads and parses the footer; later ones
+ *   reuse it while the file's device, inode, size and modification time are unchanged.
+ * - **WCOL's `native_bench`** reads and parses the footer once, before its counted run, and its
+ *   timed runs take it from its footer cache (`native_job::FooterCache`).
+ *
+ * So with `RUNS` of 2 or more the fastest execution is a warm one for both; with 1, DuckDB's
+ * only execution reads its metadata and WCOL's does not. WCOL's answer is checked against
+ * DuckDB's cached answers (`ORACLE_CACHE`, keyed as `cf-production-jobs.ts` keys them); DuckDB's
+ * own is only timed.
  *
  * Disk: a run is stopped, and so is the driver, when free space falls under `MIN_FREE_GIB`.
  * Time it only under the brief's `flock`, at a load under 3; each query's load is recorded.
  *
  * It ends with a Markdown table of each query's times, their ratio and WCOL's verdict, and the
  * ratios' geometric mean, also written to `GITHUB_STEP_SUMMARY` when set. Each ratio adds
- * 10 ms to both times first, as ClickBench's do: WCOL answers Q0 and Q6 from the footer in
- * microseconds, and their raw ratios alone would move the mean by a third. It fails if any of
+ * 10 ms to both times first, as ClickBench's do: Q0 and Q6 are answered from the footer in a
+ * few milliseconds, and their raw ratios alone would move the mean a lot. It fails if any of
  * WCOL's answers differs, or WCOL refuses a query, fails or is stopped; never on speed.
  * CI's `bench` workflow runs it on full hits on x86-64 and arm64 (`docs/ci.md`).
  */
@@ -419,6 +429,8 @@ for (const query of queries) {
 
   const script = [
     `SET memory_limit='${BUDGET_GIB}GiB'; SET threads=${THREADS}; SET temp_directory='${fresh(duckTemp)}'; SET max_temp_directory_size='25GiB';`,
+    // Its executions share the file's metadata, as WCOL's runs share its footer.
+    "SET parquet_metadata_cache=true;",
     `CREATE VIEW hits AS SELECT * FROM read_parquet('${file}');`,
     ".timer on",
     ".mode csv",

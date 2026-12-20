@@ -173,6 +173,22 @@ fn row_groups_whose_bounds_exclude_the_filter_are_not_read() {
         vec![0, 1, 2, 3],
         "a column without bounds prunes nothing"
     );
+    // An OR passes over a row group only where none of its branches passes.
+    let either = Predicate::Or(vec![
+        vec![compare(0, CmpOp::Lt, 10)],
+        vec![compare(0, CmpOp::Gt, 25), compare(0, CmpOp::Lt, 30)],
+    ]);
+    assert_eq!(pruned_scan(vec![either], chunks.clone()), vec![0, 2]);
+    let unbounded = Predicate::Or(vec![
+        vec![compare(0, CmpOp::Eq, 5)],
+        vec![compare(1, CmpOp::Eq, 35)],
+    ]);
+    assert_eq!(
+        pruned_scan(vec![unbounded.clone()], chunks.clone()),
+        vec![0, 1, 2, 3]
+    );
+    let both = vec![compare(0, CmpOp::GtEq, 10), unbounded];
+    assert_eq!(pruned_scan(both, chunks.clone()), vec![1, 2, 3]);
     assert_eq!(
         pruned_scan(vec![compare(0, CmpOp::Eq, 99)], chunks),
         vec![0],

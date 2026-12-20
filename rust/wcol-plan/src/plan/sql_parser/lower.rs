@@ -206,8 +206,8 @@ fn between<'a>(left: Expr<'a>, low: Expr<'a>, high: Expr<'a>, negated: bool) -> 
 
 /// `NOT predicate`, pushed into it as far as SQL's three-valued logic lets it go: a comparison
 /// is its opposite, LIKE, IN and IS NULL are negated, and De Morgan's laws turn AND into OR and
-/// back, as they hold for NULL as for TRUE and FALSE. What is not a predicate stays `NOT`, for
-/// the planner to refuse.
+/// back, as they hold for NULL as for TRUE and FALSE. Any other stays `NOT`, for the planner:
+/// of a pattern's function, such as `regexp_matches`, it plans the match negated.
 fn negate<'a>(predicate: Expr<'a>) -> Expr<'a> {
     let not = |predicate: Box<Expr<'a>>| Box::new(negate(*predicate));
     match predicate {

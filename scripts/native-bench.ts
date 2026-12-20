@@ -13,8 +13,9 @@
  * scans reading the file by byte range. Each answer is checked against DuckDB under the
  * ladder's oracle rules first, and only an answer that matches is timed. DuckDB then runs the
  * query itself with one thread and the memory cap, reading the same file (from the page cache
- * after its first run). The report goes to `data/native-bench/`, and the script fails if any
- * answer is wrong, refused or failed: every ClickBench query is supported.
+ * after its first run, and its metadata from DuckDB's cache, as `native_bench` keeps the
+ * footer). The report goes to `data/native-bench/`, and the script fails if any answer is
+ * wrong, refused or failed: every ClickBench query is supported.
  *
  * `--answers` only checks: one run each, and DuckDB answers but is not timed. CI runs it on
  * x86-64 and arm64, on one thread, four, and four within a budget that spills (`docs/ci.md`).

@@ -196,8 +196,6 @@ fn unsigned(chunks: &[(Option<i64>, Option<i64>, Option<u64>)]) -> Plan {
             has_page_index: false,
             min_i64,
             max_i64,
-            min_bytes: None,
-            max_bytes: None,
             distinct_count: None,
             null_count,
         })
@@ -211,6 +209,8 @@ fn unsigned(chunks: &[(Option<i64>, Option<i64>, Option<u64>)]) -> Plan {
         leaves: vec![leaf(Physical::Int32, logical)],
         row_groups: vec![10; chunks.len()],
         chunks,
+        min_bytes: Vec::new(),
+        max_bytes: Vec::new(),
     }
 }
 

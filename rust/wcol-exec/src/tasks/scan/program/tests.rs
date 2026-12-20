@@ -37,10 +37,7 @@ fn program(filter: Vec<Predicate>, output: ScanOutput) -> ScanProgram {
             },
             Computed {
                 id: 4,
-                expr: ColumnExpr::AddInt {
-                    column: 2,
-                    delta: -3,
-                },
+                expr: ColumnExpr::Floor { column: 2 },
             },
         ],
         filter,

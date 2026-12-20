@@ -213,6 +213,7 @@ fn children<'e, 'a>(expr: &'e Expr<'a>) -> Vec<&'e Expr<'a>> {
         Expr::Agg { arg: one, .. }
         | Expr::Not(one)
         | Expr::IsNull { left: one, .. }
+        | Expr::Cast { expr: one, .. }
         | Expr::InQuery { left: one, .. } => vec![one],
         Expr::Between {
             left, low, high, ..

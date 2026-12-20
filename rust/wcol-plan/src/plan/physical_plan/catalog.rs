@@ -1,7 +1,6 @@
 //! Cached Parquet footer metadata the planner reads instead of files.
 
-use wcol_data::catalog::ColumnKind;
-use wcol_exec::program::compute::{ColumnExpr, Computed};
+use wcol_exec::program::compute::{ArithOp, CastTo, ColumnExpr, Computed, Type, Value};
 use wcol_parquet::physical_type;
 
 /// One column chunk from cached footer metadata.
@@ -96,7 +95,7 @@ impl ParquetMetadataCatalog {
     pub fn with_computed(&self, computed: &[Computed]) -> Self {
         let mut out = self.clone();
         for column in computed {
-            let (physical, distinct, range) = out.computed_statistics(&column.expr);
+            let (physical, distinct, range) = out.computed_statistics(&column.expr, computed);
             let at = column.id as usize;
             let set = |at: usize| at + 1;
             out.leaf_physical.resize(set(at), -1);
@@ -111,11 +110,15 @@ impl ParquetMetadataCatalog {
         out
     }
 
-    /// A computed column's physical type (BYTE_ARRAY for text, else INT64), its distinct
-    /// bound and its range, from its input's. A sum that may overflow has no range: the scan
-    /// checks each row. A replacement has at most its input's values, and a `CASE` its
-    /// input's and one more.
-    fn computed_statistics(&self, expr: &ColumnExpr) -> (i32, Option<u64>, Option<(i64, i64)>) {
+    /// A computed column's physical type (BYTE_ARRAY for text, DOUBLE for floats, else
+    /// INT64), its distinct bound and its range, from its inputs' among `computed`. Arithmetic
+    /// that may overflow has no range: the scan checks each row. A mapped text column has at
+    /// most its input's values, and a `CASE` its values' together.
+    fn computed_statistics(
+        &self,
+        expr: &ColumnExpr,
+        computed: &[Computed],
+    ) -> (i32, Option<u64>, Option<(i64, i64)>) {
         let column = |id: u32| {
             let at = id as usize;
             let distinct = self.leaf_distinct_upper.get(at).copied().flatten();
@@ -125,21 +128,81 @@ impl ParquetMetadataCatalog {
             (physical, distinct, min.zip(max))
         };
         let (distinct, range) = match *expr {
+            ColumnExpr::Case {
+                ref branches,
+                otherwise,
+                ..
+            } => {
+                let values = branches.iter().map(|branch| branch.then).chain(otherwise);
+                let stats = || values.clone().map(column);
+                let distinct =
+                    stats().try_fold(0u64, |sum, (_, n, _)| Some(sum.saturating_add(n?)));
+                let range = stats().try_fold(None, |had: Option<(i64, i64)>, (_, _, range)| {
+                    let (low, high) = range?;
+                    Some(Some(had.map_or((low, high), |(min, max)| {
+                        (min.min(low), max.max(high))
+                    })))
+                });
+                (distinct, range.flatten().filter(|_| expr.ty() == Type::Int))
+            }
             ColumnExpr::RowId => (None, None),
-            ColumnExpr::Constant(value) => (Some(1), Some((value, value))),
-            ColumnExpr::AddInt { column: id, delta } => {
-                let (physical, distinct, range) = column(id);
-                // As the scan adds: in INT32 when the integer fits it, else in INT64.
-                let width = match physical {
-                    Some(physical_type::INT32) if i32::try_from(delta).is_ok() => {
-                        i64::from(i32::MIN)..=i64::from(i32::MAX)
-                    }
-                    _ => i64::MIN..=i64::MAX,
+            ColumnExpr::Constant(Value::Int(value)) => (Some(1), Some((value, value))),
+            ColumnExpr::Constant(Value::Text(_)) => (Some(1), None),
+            ColumnExpr::Arith {
+                op,
+                left,
+                right,
+                of,
+            } => {
+                let ((_, left_distinct, left_range), (_, right_distinct, right_range)) =
+                    (column(left), column(right));
+                // As the scan computes: in INT32 when both operands are, a constant when it
+                // fits, else in INT64; each operand at its bounds gives the result's.
+                let narrow = |id: u32| match computed.iter().find(|c| c.id == id) {
+                    Some(Computed {
+                        expr: ColumnExpr::Constant(Value::Int(value)),
+                        ..
+                    }) => i32::try_from(*value).is_ok(),
+                    _ => column(id).0 == Some(physical_type::INT32),
                 };
-                let add = |value: i64| value.checked_add(delta).filter(|sum| width.contains(sum));
-                let range = range.and_then(|(min, max)| Some((add(min)?, add(max)?)));
+                let width = match narrow(left) && narrow(right) {
+                    true => i64::from(i32::MIN)..=i64::from(i32::MAX),
+                    false => i64::MIN..=i64::MAX,
+                };
+                let apply = |(x, y): (i64, i64)| match op {
+                    ArithOp::Add => x.checked_add(y),
+                    ArithOp::Sub => x.checked_sub(y),
+                    ArithOp::Mul => x.checked_mul(y),
+                    ArithOp::Div | ArithOp::Rem => None,
+                };
+                let range = (left_range.zip(right_range))
+                    .filter(|_| of == Type::Int)
+                    .and_then(|((a, b), (c, d))| {
+                        let corners = [(a, c), (a, d), (b, c), (b, d)].map(apply);
+                        corners
+                            .into_iter()
+                            .try_fold((i64::MAX, i64::MIN), |(min, max), corner| {
+                                let corner = corner.filter(|corner| width.contains(corner))?;
+                                Some((min.min(corner), max.max(corner)))
+                            })
+                    });
+                let distinct = left_distinct.zip(right_distinct);
+                (distinct.and_then(|(l, r)| l.checked_mul(r)), range)
+            }
+            ColumnExpr::Cast { column: id, to } => {
+                let (_, distinct, range) = column(id);
+                let int32 = i64::from(i32::MIN)..=i64::from(i32::MAX);
+                let range = match to {
+                    CastTo::Int32 => {
+                        range.filter(|(min, max)| int32.contains(min) && int32.contains(max))
+                    }
+                    CastTo::Int64 => range,
+                    CastTo::Float => None,
+                };
                 (distinct, range)
             }
+            ColumnExpr::Floor { column: id } => (column(id).1, None),
+            ColumnExpr::Compare { .. } => (Some(2), Some((0, 1))),
             ColumnExpr::TruncMinute { seconds } => {
                 let (_, distinct, range) = column(seconds);
                 let floor = |value: i64| value.div_euclid(60).checked_mul(60);
@@ -155,12 +218,16 @@ impl ParquetMetadataCatalog {
             ColumnExpr::ByteLength { text } | ColumnExpr::CharLength { text } => {
                 (column(text).1, None)
             }
-            ColumnExpr::RegexpReplace { text, .. } => (column(text).1, None),
-            ColumnExpr::Case { then, .. } => (column(then).1.map(|n| n.saturating_add(1)), None),
+            ColumnExpr::MapText { text, .. } => (column(text).1, None),
+            ColumnExpr::Concat { ref parts } => {
+                let product = |product: u64, &part| product.checked_mul(column(part).1?);
+                (parts.iter().try_fold(1, product), None)
+            }
         };
-        let physical = match expr.kind() {
-            ColumnKind::Text => physical_type::BYTE_ARRAY,
-            ColumnKind::Number => physical_type::INT64,
+        let physical = match expr.ty() {
+            Type::Text => physical_type::BYTE_ARRAY,
+            Type::Int => physical_type::INT64,
+            Type::Float => physical_type::DOUBLE,
         };
         (physical, distinct, range)
     }
@@ -235,13 +302,29 @@ mod tests {
             leaf_max_i64: vec![Some(i64::from(i32::MAX)), Some(119)],
             ..ParquetMetadataCatalog::default()
         };
-        let range = |expr| catalog.computed_statistics(&expr).2;
-        let add = |delta| ColumnExpr::AddInt { column: 0, delta };
-        assert_eq!(range(add(-1)), Some((-1, i64::from(i32::MAX) - 1)));
-        assert_eq!(range(add(1)), None, "past INT32");
+        let constant = |id, value| Computed {
+            id,
+            expr: ColumnExpr::Constant(Value::Int(value)),
+        };
         let wide = 3_000_000_000;
-        let widened = Some((wide, i64::from(i32::MAX) + wide));
-        assert_eq!(range(add(wide)), widened, "added in INT64");
+        let computed = [constant(2, -1), constant(3, 1), constant(4, wide)];
+        let catalog = catalog.with_computed(&computed);
+        let range = |expr| catalog.computed_statistics(&expr, &computed).2;
+        let arith = |op, left, right| ColumnExpr::Arith {
+            op,
+            left,
+            right,
+            of: Type::Int,
+        };
+        let int32_max = i64::from(i32::MAX);
+        assert_eq!(range(arith(ArithOp::Add, 0, 2)), Some((-1, int32_max - 1)));
+        assert_eq!(range(arith(ArithOp::Sub, 3, 0)), Some((1 - int32_max, 1)));
+        assert_eq!(range(arith(ArithOp::Add, 3, 0)), None, "past INT32");
+        let widened = Some((wide, int32_max + wide));
+        assert_eq!(range(arith(ArithOp::Add, 0, 4)), widened, "added in INT64");
+        assert_eq!(range(arith(ArithOp::Mul, 0, 2)), Some((-int32_max, 0)));
+        assert_eq!(range(arith(ArithOp::Mul, 1, 1)), None, "past INT64");
+        assert_eq!(range(arith(ArithOp::Rem, 0, 3)), None);
         assert_eq!(range(ColumnExpr::TruncMinute { seconds: 1 }), None);
     }
 }

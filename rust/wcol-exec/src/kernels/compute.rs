@@ -2,27 +2,43 @@
 //! buffers opened once for a whole batch, in loops over typed slices with the expression and
 //! the input's width chosen outside them. A dictionary column's expression is applied once an
 //! entry, its rows keeping their ids: entries that become equal stay apart in the dictionary,
-//! and a group is found by its value, never by its id. Text expressions are in [`text`].
+//! and a group is found by its value, never by its id. Text expressions are in [`text`],
+//! arithmetic, casts and comparisons of numbers in [`number`].
 
 use std::mem;
 use std::sync::Arc;
 
-use wcol_data::catalog::{CatalogColumn, ColumnKind};
+use wcol_data::catalog::CatalogColumn;
 use wcol_data::emptied_views;
 use wcol_data::error::{WcolError, WcolResult};
-use wcol_data::mask::for_each_set;
+use wcol_data::mask::words_for;
 
 use wcol_data::{
     DictEntries, DictRef, DictionaryId, DictionaryValues, Entries, IntValues, WcolBatch, WcolColumn,
 };
 
 use crate::kernels::filter::BatchFilter;
-use crate::program::compute::{ColumnExpr, Computed};
+use crate::program::compute::{Branch, ColumnExpr, Computed, TextMap, Type, Value};
 use crate::program::row_id::{row_id, RowPosition};
 
+mod case;
+mod concat;
+mod number;
 mod text;
+use case::Case;
+use concat::{Concat, DIGITS};
+use number::Number;
 pub use text::{parses, Growth, Regex, Replace, REGEX_BYTES};
 use text::{seen_bytes, Text, TextView};
+
+/// What a scan gives its computed columns: batches of up to `batch_rows` rows, dictionaries
+/// of at most `dictionary_bytes`, and at most `text_bytes` of a text column's values a batch.
+#[derive(Clone, Copy, Debug)]
+pub struct Limits {
+    pub batch_rows: usize,
+    pub dictionary_bytes: usize,
+    pub text_bytes: usize,
+}
 
 /// An `Arc<Vec<u8>>`'s block: its counts and the vector.
 const ARC_BYTES: usize = 2 * size_of::<usize>() + size_of::<Vec<u8>>();
@@ -32,6 +48,65 @@ pub struct Computing {
     columns: Vec<Column>,
     /// Room for a batch's views with the computed ones, kept across batches.
     room: Vec<WcolColumn<'static>>,
+}
+
+/// The most text a batch of a column holds: its plain rows', and its dictionary's, the entries'
+/// bytes and 4 bytes an entry.
+#[derive(Clone, Copy, Debug, Default)]
+struct Bound {
+    rows: usize,
+    dictionary: usize,
+}
+
+/// Each of `computed`'s [`Bound`]s, in order; a column the scan reads has `limits`'.
+fn bounds(computed: &[Computed], limits: Limits) -> Vec<Bound> {
+    let entries = limits.dictionary_bytes / 4;
+    let most =
+        |growth: Growth, len: usize, rows: usize| growth.most(len, rows).unwrap_or(usize::MAX);
+    let mut bounds: Vec<Bound> = Vec::with_capacity(computed.len());
+    for column in computed {
+        let of = |id: u32| {
+            let at = computed.iter().position(|column| column.id == id);
+            at.and_then(|at| bounds.get(at).copied()).unwrap_or(Bound {
+                rows: limits.text_bytes,
+                dictionary: limits.dictionary_bytes,
+            })
+        };
+        let bound = match &column.expr {
+            ColumnExpr::Constant(Value::Text(text)) => Bound {
+                rows: limits.batch_rows.saturating_mul(text.len()),
+                dictionary: text.len() + size_of::<u32>(),
+            },
+            ColumnExpr::MapText { text, map } => {
+                let (growth, input) = (Growth::of(map), of(*text));
+                Bound {
+                    rows: most(growth, input.rows, limits.batch_rows),
+                    dictionary: most(growth, input.dictionary, entries),
+                }
+            }
+            ColumnExpr::Case {
+                branches,
+                otherwise,
+                of: Type::Text,
+            } => (branches.iter().map(|branch| branch.then).chain(*otherwise))
+                .map(of)
+                .fold(Bound::default(), |sum, value| Bound {
+                    rows: sum.rows.saturating_add(value.rows),
+                    dictionary: sum.dictionary.saturating_add(value.dictionary),
+                }),
+            // An integer part writes at most its digits; the bound does not know which parts
+            // the scan reads are integers, so it takes the larger.
+            ColumnExpr::Concat { parts } => Bound {
+                rows: (parts.iter())
+                    .map(|&part| of(part).rows.max(limits.batch_rows * DIGITS))
+                    .fold(0, usize::saturating_add),
+                dictionary: 0,
+            },
+            _ => Bound::default(),
+        };
+        bounds.push(bound);
+    }
+    bounds
 }
 
 struct Column {
@@ -46,6 +121,15 @@ struct Column {
 enum Kind {
     Int(Ints),
     Text(Box<Text>),
+    Case(Box<Case>),
+    Number(Box<Number>),
+    Concat(Box<Concat>),
+    /// The same text on every row: each row's id 0, of a dictionary of it alone, which takes
+    /// each batch's scope.
+    Word {
+        ids: Vec<u32>,
+        dictionary: DictionaryValues,
+    },
 }
 
 struct Ints {
@@ -77,55 +161,74 @@ enum Held {
 }
 
 impl Computing {
-    /// Open `computed` over a scan of `catalog` that reads the columns `read` says, for
-    /// batches of up to `batch_rows` rows: each input must be a read column or a computed
-    /// column before it, a text expression's must be read, and each id new.
+    /// Open `computed` over a scan of `catalog` that reads the columns `read` says, in
+    /// `limits`: each column it reads must be a read column or a computed column before it,
+    /// and each id new.
     pub fn open(
         computed: &[Computed],
         catalog: &[CatalogColumn],
         read: impl Fn(u32) -> bool,
-        batch_rows: usize,
+        limits: Limits,
     ) -> Result<Self, String> {
+        let batch_rows = limits.batch_rows;
+        let bounds = bounds(computed, limits);
         let mut columns: Vec<Column> = Vec::with_capacity(computed.len());
-        for Computed { id, expr } in computed {
+        for (Computed { id, expr }, bound) in computed.iter().zip(bounds) {
             if *expr == ColumnExpr::RowId {
                 return Err(format!("row id {id} is the source's to fill"));
             }
             if read(*id) || columns.iter().any(|column| column.id == *id) {
                 return Err(format!("computed column {id} is already a column"));
             }
-            let input = match expr.input() {
-                None => Input::Nothing,
-                Some(from) if read(from) => Input::Read(from),
-                Some(from) => Input::Computed(
-                    columns
-                        .iter()
-                        .position(|column| column.id == from)
-                        .ok_or_else(|| {
-                            format!("computed column {id} reads {from}, not before it")
-                        })?,
-                ),
-            };
-            let text = expr.kind() == ColumnKind::Text;
-            if text && !expr.inputs().all(&read) {
-                return Err(format!("text column {id} reads a column the scan does not"));
+            let before = |from: u32| columns.iter().position(|column| column.id == from);
+            if let Some(from) = expr
+                .inputs()
+                .find(|&from| !read(from) && before(from).is_none())
+            {
+                return Err(format!("computed column {id} reads {from}, not before it"));
             }
+            let input = match expr.input() {
+                Some(from) if !read(from) => before(from).map_or(Input::Nothing, Input::Computed),
+                Some(from) => Input::Read(from),
+                None => Input::Nothing,
+            };
             let kind = match expr {
-                ColumnExpr::RegexpReplace {
-                    pattern,
-                    replacement,
-                    ..
-                } => Kind::Text(Box::new(Text::replace(pattern, replacement, batch_rows)?)),
+                ColumnExpr::MapText { map, .. } => {
+                    Kind::Text(Box::new(Text::new(map, batch_rows)?))
+                }
                 ColumnExpr::Case {
-                    when, otherwise, ..
-                } => Kind::Text(Box::new(Text::case(
-                    when,
-                    otherwise.as_deref(),
-                    catalog,
-                    batch_rows,
+                    branches,
+                    otherwise,
+                    of,
+                } => Kind::Case(Box::new(Case::new(
+                    branches, *otherwise, *of, catalog, batch_rows, bound.rows,
                 )?)),
+                ColumnExpr::Arith { .. }
+                | ColumnExpr::Cast { .. }
+                | ColumnExpr::Floor { .. }
+                | ColumnExpr::Compare { .. }
+                | ColumnExpr::TruncMinute { .. } => {
+                    let constant = |id: u32| match computed.iter().find(|c| c.id == id)?.expr {
+                        ColumnExpr::Constant(Value::Int(value)) => Some(value),
+                        _ => None,
+                    };
+                    Kind::Number(Box::new(Number::new(expr, catalog, constant, batch_rows)?))
+                }
+                ColumnExpr::Concat { parts } => {
+                    Kind::Concat(Box::new(Concat::new(parts, batch_rows, bound.rows)))
+                }
                 // A constant's rows are written once, here.
-                ColumnExpr::Constant(value) => Kind::Int(Ints::new(expr, *value, batch_rows)),
+                ColumnExpr::Constant(Value::Int(value)) => {
+                    Kind::Int(Ints::new(expr, *value, batch_rows))
+                }
+                ColumnExpr::Constant(Value::Text(text)) => Kind::Word {
+                    ids: vec![0; batch_rows],
+                    dictionary: DictionaryValues {
+                        scope: 0,
+                        column: *id,
+                        entries: DictEntries::byte_arrays(&[text.as_bytes()]),
+                    },
+                },
                 _ => Kind::Int(Ints::new(expr, 0, batch_rows)),
             };
             columns.push(Column {
@@ -145,56 +248,74 @@ impl Computing {
         self.columns.iter().any(|column| column.id == id)
     }
 
-    /// What `computed` holds at most, for batches of `batch_rows` rows from a scanner whose
-    /// dictionaries take at most `dictionary_bytes` and whose batches hold at most
-    /// `text_bytes` of a text column's values: each column's rows, and the dictionary it
+    /// What `computed` holds at most in `limits`: each column's rows, and the dictionary it
     /// derives from its input's. The scanner charges a dictionary of `n` entries at least
     /// `4n` bytes, and a text one its entries' bytes and 4 bytes an entry besides: a derived
-    /// integer entry takes 8, a replaced text entry the most its replacement writes and 4,
-    /// and a `CASE` copies its input's and adds its `ELSE`. A `CASE`'s predicates hold a byte
-    /// for each entry of their columns' dictionaries, and a replacement's pattern at most
-    /// [`REGEX_BYTES`] and its table of a batch's values [`seen_bytes`].
-    pub fn bytes_for(
-        computed: &[Computed],
-        batch_rows: usize,
-        dictionary_bytes: usize,
-        text_bytes: usize,
-    ) -> usize {
+    /// integer entry takes 8, a replaced text entry the most its replacement writes and 4.
+    /// A text `CASE` holds its values' rows or their dictionaries back to back ([`Bound`]),
+    /// its predicates a byte for each entry of their columns' dictionaries, and a mask of the
+    /// rows left. A mapped text column holds the most its map writes of its input's rows or
+    /// dictionary; a replacement's pattern takes at most [`REGEX_BYTES`] and its table of a
+    /// batch's values [`seen_bytes`]. A `||` holds its parts' rows back to back, and a mask.
+    pub fn bytes_for(computed: &[Computed], limits: Limits) -> usize {
+        let Limits {
+            batch_rows,
+            dictionary_bytes,
+            ..
+        } = limits;
         let dictionary = size_of::<DictionaryValues>() + 2 * ARC_BYTES;
         let entries = dictionary_bytes / 4;
         let ints = batch_rows * (size_of::<i64>() + 1);
         let texts = (batch_rows + 1) * size_of::<u32>() + batch_rows;
-        let most =
-            |growth: Growth, len: usize, rows: usize| growth.most(len, rows).unwrap_or(usize::MAX);
-        computed
-            .iter()
-            .map(|column| match &column.expr {
+        let ids = batch_rows * (size_of::<u32>() + 1);
+        let tests = |branches: &[_]| {
+            (branches.iter())
+                .map(|branch: &Branch| BatchFilter::bytes_for(&branch.when, batch_rows, entries))
+                .fold(
+                    words_for(batch_rows) * size_of::<u32>(),
+                    usize::saturating_add,
+                )
+        };
+        (computed.iter().zip(bounds(computed, limits)))
+            .map(|(column, bound)| match &column.expr {
                 ColumnExpr::MinuteOfHour { .. }
                 | ColumnExpr::ByteLength { .. }
                 | ColumnExpr::CharLength { .. } => ints + 2 * dictionary_bytes + dictionary,
-                ColumnExpr::RowId
-                | ColumnExpr::Constant(_)
-                | ColumnExpr::AddInt { .. }
-                | ColumnExpr::TruncMinute { .. } => ints,
-                ColumnExpr::RegexpReplace { replacement, .. } => {
-                    let growth = Growth::of(replacement);
-                    let rows = most(growth, text_bytes, batch_rows);
-                    let derived = most(growth, dictionary_bytes, entries);
+                ColumnExpr::RowId | ColumnExpr::Constant(Value::Int(_)) => ints,
+                // Its rows, and each operand's widened.
+                ColumnExpr::Arith { .. }
+                | ColumnExpr::Cast { .. }
+                | ColumnExpr::Floor { .. }
+                | ColumnExpr::Compare { .. }
+                | ColumnExpr::TruncMinute { .. } => {
+                    ints + column.expr.inputs().count() * batch_rows * size_of::<i64>()
+                }
+                ColumnExpr::Constant(Value::Text(_)) => ids + bound.dictionary + dictionary,
+                ColumnExpr::MapText { map, .. } => {
+                    let regex = match map {
+                        TextMap::RegexpReplace { .. } => REGEX_BYTES + seen_bytes(batch_rows),
+                        _ => 0,
+                    };
                     texts
-                        .saturating_add(rows.max(derived.saturating_add(dictionary)))
-                        .saturating_add(REGEX_BYTES)
-                        .saturating_add(seen_bytes(batch_rows))
+                        .saturating_add(bound.rows.max(bound.dictionary.saturating_add(dictionary)))
+                        .saturating_add(regex)
                 }
                 ColumnExpr::Case {
-                    when, otherwise, ..
+                    branches,
+                    of: Type::Int | Type::Float,
+                    ..
+                } => ints.saturating_add(tests(branches)),
+                ColumnExpr::Concat { .. } => (texts + words_for(batch_rows) * size_of::<u32>())
+                    .saturating_add(bound.rows.max(1)),
+                ColumnExpr::Case {
+                    branches,
+                    of: Type::Text,
+                    ..
                 } => {
-                    let otherwise = otherwise.as_ref().map_or(0, String::len);
-                    let rows = text_bytes.saturating_add(batch_rows.saturating_mul(otherwise));
-                    let chosen = batch_rows * size_of::<u32>()
-                        + (dictionary_bytes + size_of::<u32>() + otherwise + dictionary);
-                    texts
-                        .saturating_add(rows.max(chosen))
-                        .saturating_add(BatchFilter::bytes_for(when, batch_rows, entries))
+                    let joined = bound.dictionary.saturating_add(dictionary);
+                    (texts + ids)
+                        .saturating_add(bound.rows.max(joined))
+                        .saturating_add(tests(branches))
                 }
             })
             .fold(0, usize::saturating_add)
@@ -218,11 +339,22 @@ impl Computing {
             }
             let (id, nulls) = (column.id, &mut column.nulls[..]);
             match (&mut column.kind, input) {
-                (Kind::Int(ints), input) => ints.compute(id, input, rows, selected, nulls)?,
+                (Kind::Int(ints), input) => ints.compute(id, input, rows, nulls)?,
                 (Kind::Text(text), Some(input)) => {
                     text.compute(id, input, batch, selected, nulls)?
                 }
                 (Kind::Text(_), None) => return Err(format!("text column {id} has no input")),
+                // These may read any columns before them.
+                (Kind::Case(case), _) => with_lent(&mut self.room, done, batch, |lent| {
+                    case.compute(id, lent, selected, nulls)
+                })?,
+                (Kind::Number(number), _) => with_lent(&mut self.room, done, batch, |lent| {
+                    number.compute(id, lent, selected, nulls)
+                })?,
+                (Kind::Concat(concat), _) => with_lent(&mut self.room, done, batch, |lent| {
+                    concat.compute(id, lent, selected, nulls)
+                })?,
+                (Kind::Word { dictionary, .. }, _) => dictionary.scope = batch.dict_scope,
             }
         }
         Ok(())
@@ -234,13 +366,23 @@ impl Computing {
         batch: &WcolBatch<'_>,
         f: impl FnOnce(&WcolBatch<'_>) -> WcolResult<T>,
     ) -> WcolResult<T> {
-        let mut room = emptied_views(mem::take(&mut self.room));
-        let result = lend(&self.columns, batch, &mut room)
+        with_lent(&mut self.room, &self.columns, batch, |batch| Ok(f(batch)))
             .map_err(WcolError::from)
-            .and_then(|batch| f(&batch));
-        self.room = emptied_views(room);
-        result
+            .flatten()
     }
+}
+
+/// `f` of `batch` with `columns` lent after its own, in `room`, which is kept for the next.
+fn with_lent<T>(
+    room: &mut Vec<WcolColumn<'static>>,
+    columns: &[Column],
+    batch: &WcolBatch<'_>,
+    f: impl FnOnce(&WcolBatch<'_>) -> Result<T, String>,
+) -> Result<T, String> {
+    let mut lent = emptied_views(mem::take(room));
+    let result = lend(columns, batch, &mut lent).and_then(|batch| f(&batch));
+    *room = emptied_views(lent);
+    result
 }
 
 /// `batch`'s columns and then `columns`', in `room`.
@@ -314,9 +456,12 @@ fn view<'a>(
                 bytes,
                 nulls,
             },
-            TextView::Replaced { dictionary } => dict(input()?, dictionary),
-            TextView::Chosen { ids, dictionary } => dict((ids, nulls), dictionary),
+            TextView::Mapped { dictionary } => dict(input()?, dictionary),
         },
+        Kind::Case(case) => case.view(id, rows, nulls),
+        Kind::Number(number) => number.view(id, rows, nulls),
+        Kind::Concat(concat) => concat.view(id, rows, nulls),
+        Kind::Word { ids, dictionary } => dict((&ids[..rows], nulls), dictionary),
     })
 }
 
@@ -334,58 +479,30 @@ impl Ints {
         id: u32,
         input: Option<WcolColumn<'_>>,
         rows: usize,
-        selected: Option<&[u32]>,
         nulls: &mut [u8],
     ) -> Result<(), String> {
         let column = Out { id, nulls };
         match (&self.expr, input) {
             (ColumnExpr::Constant(_), _) => Ok(()),
             (ColumnExpr::RowId, _) => Err(format!("row id {id} is the source's to fill")),
-            (&ColumnExpr::AddInt { delta, .. }, Some(input)) => {
-                // DuckDB adds in the column's type when the integer fits it, else in BIGINT.
-                let wide = i32::try_from(delta).is_err();
-                let add = |x: i64, width: &Width| {
-                    x.checked_add(delta)
-                        .filter(|sum| wide || width.contains(sum))
-                };
-                self.checked_ints(column, input, rows, selected, add, "its column's width")
-            }
-            (ColumnExpr::TruncMinute { .. }, Some(input)) => {
-                let floor = |seconds: i64, _: &Width| seconds.div_euclid(60).checked_mul(60);
-                self.checked_ints(column, input, rows, selected, floor, "INT64")
-            }
             (ColumnExpr::MinuteOfHour { .. }, Some(input)) => {
                 self.map_int(column, input, rows, |seconds| seconds.rem_euclid(3600) / 60)
             }
             (ColumnExpr::ByteLength { .. }, Some(input)) => self.byte_length(column, input, rows),
             (ColumnExpr::CharLength { .. }, Some(input)) => self.char_length(column, input, rows),
-            (ColumnExpr::RegexpReplace { .. } | ColumnExpr::Case { .. }, _) => {
-                Err(format!("computed column {id} is text"))
-            }
+            (
+                ColumnExpr::MapText { .. }
+                | ColumnExpr::Case { .. }
+                | ColumnExpr::Arith { .. }
+                | ColumnExpr::Cast { .. }
+                | ColumnExpr::Floor { .. }
+                | ColumnExpr::Compare { .. }
+                | ColumnExpr::TruncMinute { .. }
+                | ColumnExpr::Concat { .. },
+                _,
+            ) => Err(format!("computed column {id} is not an integer expression")),
             (_, None) => Err(format!("computed column {id} has no input")),
         }
-    }
-
-    /// [`checked_ints`] into this column's rows, its error naming the column and what `f`
-    /// overflows.
-    fn checked_ints(
-        &mut self,
-        Out { id, nulls }: Out<'_>,
-        input: WcolColumn<'_>,
-        rows: usize,
-        selected: Option<&[u32]>,
-        f: impl Fn(i64, &Width) -> Option<i64>,
-        overflows: &str,
-    ) -> Result<(), String> {
-        self.held = Held::Plain;
-        checked_ints(input, rows, selected, (&mut self.values, nulls), f).map_err(|error| {
-            match error {
-                IntError::NotInteger => format!("computed column {id} needs integers"),
-                IntError::Overflow(row) => {
-                    format!("computed column {id} overflows {overflows} at row {row}")
-                }
-            }
-        })
     }
 
     /// `f` of each integer row, which cannot fail, so it runs over every row; a dictionary's
@@ -559,106 +676,6 @@ fn char_count(bytes: &[u8]) -> i64 {
 struct Out<'a> {
     id: u32,
     nulls: &'a mut [u8],
-}
-
-/// The integers an integer column holds, at its physical width.
-type Width = std::ops::RangeInclusive<i64>;
-
-const INT32: Width = i32::MIN as i64..=i32::MAX as i64;
-const INT64: Width = i64::MIN..=i64::MAX;
-
-/// Each integer row of `input` through `f`, which also takes the column's width, into
-/// `values`, zero where `f` has none, and its nulls into `nulls`; then the rows `selected`
-/// keeps that are not NULL checked. The first `f` has no value for is the error: rows the
-/// scanner left unset may hold any value, so they are not.
-fn checked_ints(
-    input: WcolColumn<'_>,
-    rows: usize,
-    selected: Option<&[u32]>,
-    out: (&mut [i64], &mut [u8]),
-    f: impl Fn(i64, &Width) -> Option<i64>,
-) -> Result<(), IntError> {
-    match input {
-        WcolColumn::I64 {
-            values: IntValues::I64(v),
-            nulls: present,
-            ..
-        } => checked_rows(
-            |row| Some(v[row]),
-            present,
-            |x| f(x, &INT64),
-            rows,
-            selected,
-            out,
-        ),
-        WcolColumn::I64 {
-            values: IntValues::I32(v),
-            nulls: present,
-            ..
-        } => checked_rows(
-            |row| Some(i64::from(v[row])),
-            present,
-            |x| f(x, &INT32),
-            rows,
-            selected,
-            out,
-        ),
-        WcolColumn::DictId {
-            ids,
-            nulls: present,
-            dictionary,
-            ..
-        } => {
-            let entries = dictionary.as_entries();
-            let width = match entries {
-                Entries::Int32(_) => INT32,
-                Entries::Int64(_) => INT64,
-                _ => return Err(IntError::NotInteger),
-            };
-            let entry = |row: usize| entries.int(ids[row] as usize);
-            checked_rows(entry, present, |x| f(x, &width), rows, selected, out)
-        }
-        WcolColumn::I64 {
-            values: IntValues::Bools(_),
-            ..
-        }
-        | WcolColumn::F64 { .. }
-        | WcolColumn::Utf8 { .. } => Err(IntError::NotInteger),
-    }
-}
-
-#[derive(Debug, PartialEq, Eq)]
-enum IntError {
-    NotInteger,
-    Overflow(usize),
-}
-
-fn checked_rows(
-    value: impl Fn(usize) -> Option<i64>,
-    present: &[u8],
-    f: impl Fn(i64) -> Option<i64>,
-    rows: usize,
-    selected: Option<&[u32]>,
-    (values, nulls): (&mut [i64], &mut [u8]),
-) -> Result<(), IntError> {
-    for (row, out) in values[..rows].iter_mut().enumerate() {
-        *out = value(row).and_then(&f).unwrap_or(0);
-    }
-    nulls[..rows].copy_from_slice(&present[..rows]);
-    let fails = |row: usize| present[row] != 0 && value(row).and_then(&f).is_none();
-    let failed = match selected {
-        None => (0..rows).find(|&row| fails(row)),
-        Some(words) => {
-            let mut failed = None;
-            for_each_set(words, |row| {
-                if failed.is_none() && fails(row) {
-                    failed = Some(row);
-                }
-            });
-            failed
-        }
-    };
-    failed.map_or(Ok(()), |row| Err(IntError::Overflow(row)))
 }
 
 /// The ids of `out.len()` rows from `first` on: what [`ColumnExpr::RowId`] holds.

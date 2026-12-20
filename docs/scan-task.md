@@ -958,7 +958,7 @@ the v2 host the model's scans keep their rows instead of sending them:
 
 ## Computed columns (2026-12-15)
 
-An expression a query groups, aggregates or orders by (`ClientIP - 1`, `1`,
+An expression a query groups, aggregates or orders by (`ClientIP - 1`, `1`, `x % 10`,
 `DATE_TRUNC('minute', toDateTime(EventTime))`, `extract(minute FROM toDateTime(EventTime))`,
 `strlen(URL)`) is a column the scan computes:
 `ScanProgram::computed`, a list of `Computed { id, expr: ColumnExpr }`, numbered after the
@@ -972,11 +972,24 @@ exchanges as for any column. Scan wire version 3.
 - The others are filled after the filter (`kernels/compute.rs`, `Computing`), a batch at a
   time into buffers opened once, and lent with the batch's columns as ordinary `WcolColumn`
   views. A scan that computes none checks one `is_empty` a batch and lends its batch as before.
-- Integer sums are checked at their input's width on the rows the filter keeps, so an
-  overflow DuckDB reports fails the scan, and rows the filter drops cannot fail it. As in
-  DuckDB, an integer past INT32 adds in INT64. A minute's start below INT64's least fails
-  the same way. The width is the physical one: DuckDB adds to a SMALLINT in SMALLINT, so
-  past it DuckDB fails where the scan answers.
+- Arithmetic (`+`, `-`, `*`, `/`, `%`), `CAST` (or `::`) to INTEGER, BIGINT or DOUBLE,
+  `FLOOR` and a comparison of two numbers as a value (1 or 0) are number columns
+  (`kernels/compute/number.rs`): each operand is a column, a literal a constant one, read as
+  a slice of `i64` or `f64` (borrowed, or widened into a buffer the column opens with) and
+  computed in one loop chosen outside it. `/` gives a float, as DuckDB's does, and so does
+  any arithmetic with one; a float that is not finite, by zero too, is NULL, as is an
+  integer remainder by zero, as DuckDB gives them. A float casts to an integer half to even,
+  as DuckDB casts one. A comparison of two expressions in a `CASE` branch is such a column
+  tested for 1. The floor counts each column's rows and two operands' widened.
+- Integer arithmetic, casts and a minute's start are checked on the rows the filter keeps,
+  so an overflow DuckDB reports fails the scan, and rows the filter drops cannot fail it.
+  It is computed at the wider operand's width, a literal's the narrowest that holds it, as
+  DuckDB fits a literal to the other operand: an INT32 column plus 1 in INT32, plus 3e9 in
+  INT64. The width is the physical one, and a computed integer's is INT64: DuckDB adds to a
+  SMALLINT in SMALLINT, and `CAST(x AS INTEGER) * 2` in INTEGER, so past those DuckDB fails
+  where the scan answers. A value in a `CASE` branch is computed, and checked, on every kept
+  row, not only those the branch takes, so it can fail where DuckDB's lazier `CASE` does
+  not.
 - On a dictionary column an expression is applied once an entry, keeping the rows' ids; the
   derived entries may repeat, and the combiner groups by value, not by id. The floor counts
   each column's rows and a derived dictionary of at most twice the scanner's dictionary room.
@@ -990,7 +1003,18 @@ exchanges as for any column. Scan wire version 3.
   points, the bytes that do not continue one, counted in a loop over the bytes without
   decoding. ClickBench's Q27 and Q28 write `strlen`, as DuckDB's own ClickBench queries do
   (ClickHouse's `length` counts bytes).
-- A text column is computed from a text column of the table (`kernels/compute/text.rs`).
+- A text column maps each value of a text column, one the scan reads or computes before it
+  (`ColumnExpr::MapText`, `kernels/compute/text.rs`), as DuckDB's function of its name does.
+  `LOWER` and `UPPER` case each code point to one: Rust's mapping where it gives one, ß to ẞ
+  and a Greek letter with ypogegrammeni to its title case where it expands, and İ to i;
+  checked against DuckDB 2.0.1 on every code point, they differ only on the 110 that Unicode
+  16 added or paired, which DuckDB's tables do not case. ASCII runs are cased a byte at a
+  time. `TRIM` takes Unicode's space separators (not tabs or line breaks) from both ends,
+  `REPLACE(text, 'from', 'to')` each `from` left to right (an empty one none), and
+  `SUBSTRING(text, start[, length])` code points from the `start`th: a start before the first,
+  which DuckDB counts from the end, and a negative length are refused when planned. Each map
+  bounds what it writes ([`Growth`]): a case half again the bytes, two for three; a
+  replacement its `to` for each `from`; the others no more than the value.
   `REGEXP_REPLACE(text, 'pattern', 'rewrite')` (Q28) replaces the first match as DuckDB's
   RE2 does (`\0` to `\9` the match and its groups, `\\` a backslash, no match the value
   itself), compiled once when the scan opens into `regex-automata`'s NFA (the engine crate
@@ -1007,24 +1031,40 @@ exchanges as for any column. Scan wire version 3.
   the set at most, counted three times as it grows) hold at most about 2 MiB, which the floor
   counts; `regex` itself sets a 256 KiB visited set, with which one 40 KB value took a 25 MB
   stack, and keeps a cache a thread, so the scan owns its two caches instead. Over a
-  dictionary the entries are replaced once a dictionary and the rows keep their ids, so
+  dictionary any map maps the entries once a dictionary and the rows keep their ids, so
   entries that become equal stay apart and grouping goes by value. Over plain rows only the
-  rows the filter keeps are replaced, each value once a batch: a row repeating a value copies
+  rows the filter keeps are mapped; a replacement maps each value once a batch (the other
+  maps cost less than finding a value's first row): a row repeating a value copies
   what the value's first row wrote, found by hash in a table of twice the batch's rows that
   the floor counts (on full hits about a third of Q28's kept rows are a value's first in
   their batch, and matching was four fifths of its time). A batch's buffer is sized for the
   most the rewrite can write (the value's bytes outside the match and each group named, each
   at most the match, and the rewrite's own bytes once a row), and a larger batch frees the
   old buffer before it takes a new one.
-  `CASE WHEN p THEN text ELSE 'literal' END` (Q39) takes one `WHEN`, its predicates a
-  conjunction on the table's columns as a `WHERE` has. They run as the scan's filter does
-  (`BatchFilter::retain`) into a mask kept across batches, starting from the rows the filter
-  keeps; each row then takes its `THEN` value where the mask holds, else the `ELSE`, NULL
-  without one. Over a dictionary the column is a dictionary too: the input's entries and the
-  `ELSE` after them, copied once a dictionary, and an id a row. Over plain rows it writes
-  packed text into a buffer sized once a batch for the most the batch can take, so no row
-  grows it. Its floor counts the most a batch's text can be (the scanner's page or string
-  buffer, the larger), the copied dictionary and the predicates' byte for each entry.
+- `a || b` joins text, and integers, whose decimal digits DuckDB writes for
+  `CAST(x AS VARCHAR)`: constants around one text column are a map of it (`TextMap::Affix`),
+  so a dictionary's entries are mapped once each; others are a `ColumnExpr::Concat` of their
+  parts (`kernels/compute/concat.rs`), NULL where a part is, which writes plain rows in two
+  passes, each row's length and then its bytes, into a buffer grown at most once a batch. Its
+  floor counts each part's most, or an integer's 20 digits, whichever is more, since it does
+  not know which columns the scan reads are integers. Text cast to text is itself.
+- A constant is written once when the scan opens: an integer on every row, or text as a
+  dictionary of one entry that every row's id picks, under each batch's scope.
+- `CASE WHEN p1 THEN v1 WHEN p2 THEN v2 ... ELSE v END` (`kernels/compute/case.rs`, Q39 and
+  the randomized queries) holds values of one type, integers or text, each a column the scan
+  reads or computes before it (a literal is a constant column). Each branch's predicates, a
+  conjunction as a `WHERE` has, test the table's columns or computed ones before it
+  (`LOWER(URL) LIKE '%.html%'`), and run as the scan's filter does (`BatchFilter::select`) on the
+  rows the filter keeps that no branch before took, into the branch's mask; the rows none
+  took are the `ELSE`'s, NULL without one, and a row not selected is NULL. Each value then
+  writes its rows in one loop over its mask, its column's type matched once outside it.
+  Text whose values are all dictionaries is a dictionary: theirs back to back under the
+  batch's scope, built once while they last, and each row's id moved by where its value's
+  dictionary starts. Otherwise it writes plain rows in two passes, each row's length and then
+  its bytes, into a buffer sized once a batch. Its floor counts the most each value's batch
+  can hold (the scanner's page or string buffer, the larger, for a column; a constant's text
+  on every row), which a batch past it fails rather than exceeds, the joined dictionary, the
+  masks and the predicates' byte for each entry.
 
 `MIN` and `MAX` of a text column (Q21, Q22, Q28) compare bytes, as DuckDB's default collation
 does, and skip NULLs. The scan reads the column's text where it lies, plain rows or a

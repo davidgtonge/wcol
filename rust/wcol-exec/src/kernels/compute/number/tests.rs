@@ -1,0 +1,320 @@
+use wcol_data::catalog::{ColumnKind, Logical};
+use wcol_data::mask::is_set;
+
+use super::*;
+use crate::kernels::compute::tests::Rng;
+
+/// A number a column holds.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Num {
+    Int(i64),
+    Float(f64),
+}
+
+fn catalog(physical: &[i32]) -> Vec<CatalogColumn> {
+    let column = |&physical: &i32| CatalogColumn {
+        name: String::new(),
+        kind: ColumnKind::Number,
+        physical,
+        type_length: 0,
+        logical: Logical::None,
+        max_def: 1,
+        max_rep: 0,
+        null_free: false,
+    };
+    physical.iter().map(column).collect()
+}
+
+/// `expr`'s `rows` rows over `columns`, of `physical` types and integer constants
+/// `constants`, those `selected` keeps checked; or its error.
+fn computed(
+    expr: ColumnExpr,
+    (rows, columns): (usize, &[WcolColumn<'_>]),
+    physical: &[i32],
+    constants: &[(u32, i64)],
+    selected: Option<&[u32]>,
+) -> Result<Vec<Option<Num>>, String> {
+    let constant = |id| constants.iter().find(|c| c.0 == id).map(|c| c.1);
+    let mut number = Number::new(&expr, &catalog(physical), constant, rows)?;
+    let batch = WcolBatch {
+        row_count: rows,
+        dict_scope: 0,
+        columns,
+    };
+    let mut nulls = vec![0; rows];
+    number.compute(9, &batch, selected, &mut nulls)?;
+    let present = |row: usize| nulls[row] != 0;
+    Ok(match number.view(9, rows, &nulls) {
+        WcolColumn::I64 {
+            values: IntValues::I64(values),
+            ..
+        } => (0..rows)
+            .map(|r| present(r).then(|| Num::Int(values[r])))
+            .collect(),
+        WcolColumn::F64 {
+            values: FloatValues::F64(values),
+            ..
+        } => (0..rows)
+            .map(|r| present(r).then(|| Num::Float(values[r])))
+            .collect(),
+        other => panic!("{other:?}"),
+    })
+}
+
+fn arith(op: ArithOp, left: u32, right: u32, of: Type) -> ColumnExpr {
+    ColumnExpr::Arith {
+        op,
+        left,
+        right,
+        of,
+    }
+}
+
+/// What DuckDB gives for each, checked there: integer arithmetic at the wider operand's
+/// width, a constant's the narrowest; a remainder's sign its dividend's, and NULL by zero; a
+/// float's `/`, NULL where it is not finite; casts half to even; NaN equal to NaN.
+#[test]
+fn numbers_compute_as_duckdb_does() {
+    let present = [1, 1, 1, 1, 0];
+    let all = [1; 5];
+    let columns = [
+        WcolColumn::I64 {
+            column: 0,
+            values: IntValues::I32(&[7, -7, i32::MAX, 5, 0]),
+            nulls: &present,
+        },
+        WcolColumn::I64 {
+            column: 1,
+            values: IntValues::I64(&[3, 0, 2, -3, 1]),
+            nulls: &all,
+        },
+        WcolColumn::F64 {
+            column: 2,
+            values: FloatValues::F64(&[2.5, -2.5, 3.5, 1e308, f64::NAN]),
+            nulls: &all,
+        },
+        WcolColumn::I64 {
+            column: 3,
+            values: IntValues::I64(&[2; 5]),
+            nulls: &all,
+        },
+        WcolColumn::I64 {
+            column: 4,
+            values: IntValues::I64(&[3_000_000_000, 0, 0, 0, 0]),
+            nulls: &all,
+        },
+    ];
+    let physical = [1, 2, 5, 2, 2];
+    let run = |expr, selected| computed(expr, (5, &columns), &physical, &[(3, 2)], selected);
+    let ints = |values: [Option<i64>; 5]| Ok(values.map(|v| v.map(Num::Int)).to_vec());
+    let floats = |values: [Option<f64>; 5]| Ok(values.map(|v| v.map(Num::Float)).to_vec());
+    let (int, float) = (Type::Int, Type::Float);
+    let i32_max = i64::from(i32::MAX);
+
+    let sum = run(arith(ArithOp::Add, 0, 1, int), None);
+    assert_eq!(
+        sum,
+        ints([Some(10), Some(-7), Some(i32_max + 2), Some(2), None])
+    );
+    // INT32 times a constant that fits it: row 2 overflows, unless no filter keeps it.
+    let twice = |selected| run(arith(ArithOp::Mul, 0, 3, int), selected);
+    assert!(twice(None).unwrap_err().contains("row 2"));
+    let kept = twice(Some(&[0b11011])).unwrap();
+    assert_eq!(
+        [kept[0], kept[1], kept[3], kept[4]],
+        [
+            Some(Num::Int(14)),
+            Some(Num::Int(-14)),
+            Some(Num::Int(10)),
+            None
+        ]
+    );
+    let rem = run(arith(ArithOp::Rem, 0, 1, int), None);
+    assert_eq!(rem, ints([Some(1), None, Some(1), Some(2), None]));
+    let quotient = run(arith(ArithOp::Div, 0, 1, float), None);
+    let third = |x: f64| Some(x / 3.0);
+    assert_eq!(
+        quotient,
+        floats([third(7.0), None, Some(1_073_741_823.5), third(-5.0), None])
+    );
+    let product = run(arith(ArithOp::Mul, 2, 3, float), None);
+    assert_eq!(
+        product,
+        floats([Some(5.0), Some(-5.0), Some(7.0), None, None])
+    );
+    let float_rem = run(arith(ArithOp::Rem, 2, 3, float), Some(&[0b111]));
+    assert_eq!(
+        float_rem.unwrap()[..3],
+        [0.5, -0.5, 1.5].map(|x| Some(Num::Float(x)))
+    );
+
+    let cast = |to, selected| run(ColumnExpr::Cast { column: 2, to }, selected);
+    for to in [CastTo::Int32, CastTo::Int64] {
+        assert!(cast(to, None).unwrap_err().contains("row 3"));
+        let rounded = cast(to, Some(&[0b111])).unwrap();
+        assert_eq!(rounded[..3], [2, -2, 4].map(|x| Some(Num::Int(x))));
+    }
+    let narrowed = run(
+        ColumnExpr::Cast {
+            column: 4,
+            to: CastTo::Int32,
+        },
+        None,
+    );
+    assert!(narrowed.unwrap_err().contains("row 0"));
+    let widened = run(
+        ColumnExpr::Cast {
+            column: 0,
+            to: CastTo::Float,
+        },
+        None,
+    );
+    assert_eq!(
+        widened,
+        floats([Some(7.0), Some(-7.0), Some(i32_max as f64), Some(5.0), None])
+    );
+    let floor = run(ColumnExpr::Floor { column: 2 }, None).unwrap();
+    assert_eq!(
+        floor[..4],
+        [2.0, -3.0, 3.0, 1e308].map(|x| Some(Num::Float(x)))
+    );
+
+    let compare = |op, left, right| run(ColumnExpr::Compare { op, left, right }, None);
+    let truths = |values: [Option<i64>; 5]| ints(values);
+    assert_eq!(
+        compare(CmpOp::Gt, 0, 1),
+        truths([Some(1), Some(0), Some(1), Some(1), None])
+    );
+    assert_eq!(
+        compare(CmpOp::GtEq, 2, 0),
+        truths([Some(0), Some(1), Some(0), Some(1), None])
+    );
+    assert_eq!(compare(CmpOp::Eq, 2, 2), truths([Some(1); 5]));
+    let minute = run(ColumnExpr::TruncMinute { seconds: 1 }, None);
+    assert_eq!(
+        minute,
+        ints([Some(0), Some(0), Some(0), Some(-60), Some(0)])
+    );
+}
+
+/// Integer arithmetic of random INT32 and INT64 columns and constants matches exact
+/// arithmetic in `i128` at DuckDB's width, failing on the first kept row that leaves it.
+#[test]
+fn integer_arithmetic_matches_exact_arithmetic() {
+    let mut rng = Rng(0x2545_f491_4f6c_dd1d);
+    let edges = [
+        0,
+        1,
+        -1,
+        2,
+        i64::from(i32::MAX),
+        i64::from(i32::MIN),
+        i64::MAX,
+        i64::MIN,
+    ];
+    for _ in 0..300 {
+        let rows = 1 + rng.below(12) as usize;
+        let value = |rng: &mut Rng, narrow: bool| {
+            let raw = match rng.below(3) {
+                0 => edges[rng.below(edges.len() as u64) as usize],
+                1 => rng.below(201) as i64 - 100,
+                _ => rng.below(u64::MAX) as i64,
+            };
+            if narrow {
+                i64::from(raw as i32)
+            } else {
+                raw
+            }
+        };
+        let narrow: Vec<i32> = (0..rows).map(|_| value(&mut rng, true) as i32).collect();
+        let wide: Vec<i64> = (0..rows).map(|_| value(&mut rng, false)).collect();
+        let narrow_constant = rng.below(2) == 0;
+        let constant = value(&mut rng, narrow_constant);
+        let present: Vec<u8> = (0..rows).map(|_| u8::from(rng.below(5) != 0)).collect();
+        let constants = vec![constant; rows];
+        let all = vec![1; rows];
+        let columns = [
+            WcolColumn::I64 {
+                column: 0,
+                values: IntValues::I32(&narrow),
+                nulls: &present,
+            },
+            WcolColumn::I64 {
+                column: 1,
+                values: IntValues::I64(&wide),
+                nulls: &all,
+            },
+            WcolColumn::I64 {
+                column: 2,
+                values: IntValues::I64(&constants),
+                nulls: &all,
+            },
+        ];
+        let op = [ArithOp::Add, ArithOp::Sub, ArithOp::Mul, ArithOp::Rem][rng.below(4) as usize];
+        let (left, right) = [(0, 1), (1, 0), (0, 2), (2, 0), (0, 0), (1, 2)][rng.below(6) as usize];
+        let selected = [rng.below(1 << rows) as u32];
+        let selected = (rng.below(2) == 0).then_some(&selected[..]);
+
+        let is_narrow = |id: u32| id == 0 || (id == 2 && i32::try_from(constant).is_ok());
+        let width = match is_narrow(left) && is_narrow(right) {
+            true => i128::from(i32::MIN)..=i128::from(i32::MAX),
+            false => i128::from(i64::MIN)..=i128::from(i64::MAX),
+        };
+        let at = |id: u32, row: usize| {
+            i128::from([i64::from(narrow[row]), wide[row], constant][id as usize])
+        };
+        let kept = |row: usize| selected.is_none_or(|words| is_set(words, row));
+        let mut expected = Ok(Vec::new());
+        for row in 0..rows {
+            let (x, y) = (at(left, row), at(right, row));
+            let exact = match op {
+                ArithOp::Add => Some(x + y),
+                ArithOp::Sub => Some(x - y),
+                ArithOp::Mul => Some(x * y),
+                // i64::MIN % -1 fails, as Rust's checked remainder does.
+                ArithOp::Rem if x == i128::from(i64::MIN) && y == -1 => Some(i128::MAX),
+                ArithOp::Rem => (y != 0).then(|| x % y),
+                ArithOp::Div => unreachable!(),
+            };
+            let present = (left != 0 && right != 0) || present[row] != 0;
+            let value = match exact {
+                Some(exact) if width.contains(&exact) => Some(exact as i64),
+                Some(_) if present && kept(row) => {
+                    expected = Err(row);
+                    break;
+                }
+                Some(_) => continue,
+                None => None,
+            };
+            if let Ok(values) = &mut expected {
+                values.push((row, (present).then_some(value).flatten()));
+            }
+        }
+        let expr = arith(op, left, right, Type::Int);
+        let got = computed(
+            expr,
+            (rows, &columns),
+            &[1, 2, 2],
+            &[(2, constant)],
+            selected,
+        );
+        match (expected, got) {
+            (Err(row), Err(error)) => {
+                assert!(
+                    error.ends_with(&format!("row {row}")),
+                    "{error}, expected row {row}"
+                )
+            }
+            (Ok(values), Ok(got)) => {
+                for (row, value) in values {
+                    assert_eq!(
+                        got[row],
+                        value.map(Num::Int),
+                        "row {row} of {op:?} {left} {right}"
+                    );
+                }
+            }
+            (expected, got) => panic!("{op:?} {left} {right}: {expected:?} but {got:?}"),
+        }
+    }
+}

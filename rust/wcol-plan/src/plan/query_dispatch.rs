@@ -25,7 +25,7 @@ use crate::plan::sql_parser::{
 use wcol_data::catalog::{CatalogColumn, ColumnKind, Logical};
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_data::OwnedWcolBatch;
-use wcol_exec::program::compute::{ColumnExpr, Computed};
+use wcol_exec::program::compute::{ArithOp, ColumnExpr, Computed, Type};
 use wcol_exec::program::types::{GroupValue, NodeId, Num, Operand};
 use wcol_exec::tasks::finalise::coordinator::CoordinatorStep;
 use wcol_exec::tasks::finalise::json::ResultColumn;
@@ -116,14 +116,25 @@ fn row_id_catalog_column() -> CatalogColumn {
     }
 }
 
-/// The catalog entry of a computed column: text a BYTE_ARRAY and the rest INT64
-/// ([`ColumnExpr::kind`]), NULL where its input is, so the reducer proves nothing of it that
-/// its input's entry does not prove. A `CASE` without an `ELSE` may be NULL anywhere.
-fn computed_catalog_column(expr: &ColumnExpr, input: Option<&CatalogColumn>) -> CatalogColumn {
+/// The catalog entry of `computed`, after `catalog`'s: text a BYTE_ARRAY, floats a DOUBLE and
+/// the rest INT64 ([`ColumnExpr::ty`]), NULL where its input is, so the reducer proves nothing
+/// of it that its input's entry does not prove. Two numbers' arithmetic or comparison is NULL
+/// where either may be; a `CASE`, a remainder (by zero) and a float's arithmetic (past f64)
+/// may be NULL anywhere.
+fn computed_catalog_column(
+    computed: &Computed,
+    catalog: &[CatalogColumn],
+) -> Result<CatalogColumn, String> {
+    let read = |id: u32| {
+        (catalog.get(id as usize))
+            .ok_or_else(|| format!("computed column {} reads no column {id}", computed.id))
+    };
+    let expr = &computed.expr;
     let int64 = row_id_catalog_column();
-    let physical = match expr.kind() {
-        ColumnKind::Text => wcol_parquet::physical_type::BYTE_ARRAY,
-        ColumnKind::Number => int64.physical,
+    let physical = match expr.ty() {
+        Type::Text => wcol_parquet::physical_type::BYTE_ARRAY,
+        Type::Int => int64.physical,
+        Type::Float => wcol_parquet::physical_type::DOUBLE,
     };
     let column = CatalogColumn {
         name: "__computed".to_string(),
@@ -131,18 +142,37 @@ fn computed_catalog_column(expr: &ColumnExpr, input: Option<&CatalogColumn>) -> 
         physical,
         type_length: 0,
         logical: Logical::None,
-        ..input.cloned().unwrap_or(int64)
+        ..expr
+            .input()
+            .map(read)
+            .transpose()?
+            .cloned()
+            .unwrap_or(int64)
     };
-    match expr {
-        ColumnExpr::Case {
-            otherwise: None, ..
-        } => CatalogColumn {
+    let may_be_null = match *expr {
+        ColumnExpr::Case { .. }
+        | ColumnExpr::Arith {
+            op: ArithOp::Rem, ..
+        }
+        | ColumnExpr::Arith {
+            of: Type::Float, ..
+        } => true,
+        ColumnExpr::Arith { left, right, .. } | ColumnExpr::Compare { left, right, .. } => {
+            read(left)?.may_be_null() || read(right)?.may_be_null()
+        }
+        ColumnExpr::Concat { ref parts } => (parts.iter()).try_fold(false, |any, &part| {
+            Ok::<_, String>(any || read(part)?.may_be_null())
+        })?,
+        _ => false,
+    };
+    Ok(match may_be_null {
+        true => CatalogColumn {
             max_def: 1,
             null_free: false,
             ..column
         },
-        _ => column,
-    }
+        false => column,
+    })
 }
 
 /// Plan `sql` over one Parquet object for `node_count` slots.
@@ -593,14 +623,8 @@ pub(crate) fn node_programs(
         catalog.push(row_id_catalog_column());
     }
     for column in &plan.computed {
-        let input =
-            match column.expr.input() {
-                Some(id) => Some(catalog.get(id as usize).ok_or_else(|| {
-                    format!("computed column {} reads no column {id}", column.id)
-                })?),
-                None => None,
-            };
-        catalog.push(computed_catalog_column(&column.expr, input));
+        let entry = computed_catalog_column(column, &catalog)?;
+        catalog.push(entry);
     }
     let computed: Vec<Computed> = row_id
         .map(|id| Computed {

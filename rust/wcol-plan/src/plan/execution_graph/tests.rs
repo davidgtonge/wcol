@@ -745,8 +745,9 @@ fn having_goes_where_groups_are_whole() {
         .iter()
         .all(|r| r.having == bound && r.cut == Cut::Rank(0)));
     assert_eq!(merging(&exec), None);
-    // Two families each hold part of a group: only the finaliser's merge sees it whole, and no
-    // reducer ranks what HAVING has yet to drop.
+    // Beside a COUNT(DISTINCT), whose groups fold only as they are output, HAVING keeps a
+    // group by its truth once its values are final: no reducer bounds or ranks them, and on a
+    // gather neither does the finaliser's merge.
     let sql = format!(
         "SELECT a, COUNT(*) AS c, COUNT(DISTINCT b) FROM flat GROUP BY a \
          HAVING COUNT(*) > 2 {ranked}"
@@ -755,7 +756,10 @@ fn having_goes_where_groups_are_whole() {
     let on = reducers(&exec);
     assert_eq!(on.len(), 4);
     assert!(on.iter().all(|r| r.having.is_none() && r.cut == Cut::None));
-    assert_eq!(merging(&exec), bound);
+    assert_eq!(merging(&exec), None);
+    let (exec, _) = built(&sql, 1, None);
+    assert_eq!(opcodes(&exec), [OP_SCAN, OP_FINALISE]);
+    assert_eq!(merging(&exec), None);
     // A gather's finaliser merges the scans' partials into whole groups.
     let (exec, _) = built(
         "SELECT a, COUNT(*) FROM flat GROUP BY a HAVING COUNT(*) > 2",
@@ -845,11 +849,6 @@ fn reducers_of_whole_groups_cut_them_to_a_limit_s_groups() {
 
 #[test]
 fn a_parquet_export_writes_shards_only_of_groups_having_kept() {
-    let bound = Some(wcol_aggregate::CountBound {
-        aggregate: 1,
-        min: 3,
-        max: u64::MAX,
-    });
     // One family: each reducer drops the groups HAVING does, and a shard writes the rest.
     let sql = "SELECT a, COUNT(DISTINCT b), COUNT(*) FROM flat GROUP BY a HAVING COUNT(*) > 2";
     let one = "SELECT a, COUNT(*) FROM flat GROUP BY a HAVING COUNT(*) > 2";
@@ -860,15 +859,12 @@ fn a_parquet_export_writes_shards_only_of_groups_having_kept() {
         TaskProgram::Finaliser(finaliser) => finaliser.input == FinaliseInput::Stream,
         _ => true,
     }));
-    // Two families: no partition holds its groups whole before the merge, so one finaliser
-    // merges them, keeps those HAVING does, and writes them.
+    // Beside a COUNT(DISTINCT), one finaliser merges the groups, keeps those HAVING does by
+    // its truth, the value after the key and both aggregates, and writes them.
     let (exec, _) = built(sql, 2, Some(4096));
     let exports = finalisers(&exec);
     assert_eq!(exports.len(), 1);
-    assert!(matches!(
-        exports[0].input,
-        FinaliseInput::Merge { having, .. } if having == bound
-    ));
+    assert_eq!(exports[0].steps.first(), Some(&CoordinatorStep::Keep(3)));
     // A HAVING no count bounds: one finaliser merges the groups, keeps them by its truth, the
     // value after the key and both aggregates, and writes them.
     let kept = "SELECT a, COUNT(*) FROM flat GROUP BY a HAVING SUM(a) > 2";

@@ -85,13 +85,16 @@ export function expectedSql(oracle: Oracle, ours: readonly string[][]): string {
 
 /** `sql` as DuckDB runs it on this file, unchanged otherwise: date literals as day numbers,
  * and ClickBench's `toDateTime` of integer seconds as a UTC timestamp, whose minute WCOL
- * answers as seconds again. */
+ * answers as seconds again. ClickBench's own text takes `extract(minute FROM …)` and
+ * `DATE_TRUNC('minute', …)` of the seconds themselves, as WCOL does; DuckDB needs the
+ * `toDateTime` its entry adds. */
 export function duckSql(sql: string): string {
   return sql
     .replace(
       /(EventDate\s*(?:>=|<=|<>|=|<|>)\s*)'(\d{4}-\d{2}-\d{2})'/g,
       (_, head: string, date: string) => `${head}${Date.parse(`${date}T00:00:00Z`) / 86_400_000}`,
     )
+    .replace(/\b(extract\(minute FROM |DATE_TRUNC\('minute', )(\w+)\)/gi, "$1toDateTime($2))")
     .replace(/\btoDateTime\((\w+)\)/g, "make_timestamp($1 * 1000000)")
     .replace(
       /\bDATE_TRUNC\('minute', (make_timestamp\(\w+ \* 1000000\))\)/g,

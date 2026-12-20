@@ -235,11 +235,11 @@ pub fn snapshot() -> MemorySnapshot {
 /// On Linux mimalloc's arenas take huge pages (under THP `always`, or `madvise`, which it asks
 /// for): a span touched anywhere in a 2 MiB page faults in all of it, and memory freed inside
 /// one stays resident until the kernel splits it. No reservation counts those bytes. On full
-/// hits with four workers they were 100 to 180 MiB past the engine's peak, and under a cgroup's
-/// 256 MiB limit at a 192 MiB budget the OOM killer stopped eleven queries. Without huge pages a
-/// query's anonymous memory stays within what the host reserved. They are worth 3 to 6% on the
-/// hash-heavy queries, though, so with no budget or one of [`HUGE_PAGES_FROM`] or more, of which
-/// those bytes are a twentieth at most, the process keeps them.
+/// hits with four workers they were 100 to 200 MiB past the live heap, and under a cgroup's
+/// 256 MiB limit at a 192 MiB budget the cgroup stopped fifteen queries. Without huge pages a
+/// query's anonymous memory stays within 25 MiB of what the host reserved. They are worth 3 to
+/// 8% on the hash-heavy queries, though, so with no budget or one of [`HUGE_PAGES_FROM`] or
+/// more, of which those bytes are a twentieth at most, the process keeps them.
 #[cfg(feature = "native")]
 pub fn fit_pages_to_budget(budget: Option<u64>) {
     #[cfg(target_os = "linux")]

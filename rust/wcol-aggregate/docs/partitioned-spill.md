@@ -294,7 +294,8 @@ and Q34's 1.6 (CI counters, arm64).
 
 ## LZ4 blocks (2026-12-20)
 
-- A block's payload is stored as LZ4 (`lz4_flex`, safe Rust) when that saves a sixteenth of
+- A block's payload is stored as LZ4 (`lz4_flex`'s unsafe build, faster than its safe one; its
+  decoder checks every bound whatever the features from 0.11.1) when that saves a sixteenth of
   it, raw when not; the encoding byte in its head says which (`run.rs`). Every host stores and
   reads a block's bytes as before: the encoding lies within the block, and nothing a host does
   changes. A kept block is held compressed, so the blocks' grant holds more of them.
@@ -312,7 +313,7 @@ and Q34's 1.6 (CI counters, arm64).
   0.95x, one run each).
 - Tests: `run.rs`'s LZ4 tests (a block decodes to the raw one's bytes; any changed bit is
   caught before decoding; a payload that does not decode to its length is corrupt and never
-  panics, though it checks), segments read through any buffer with LZ4 and raw blocks mixed,
+  panics, though it checks, as are random and truncated LZ4 data that check), segments read through any buffer with LZ4 and raw blocks mixed,
   and the sim's corrupt-run test on LZ4 blocks (a changed bit, two blocks swapped).
 
 ## Left for later steps

@@ -162,7 +162,7 @@ impl<'a> Parser<'a> {
             }
         }
 
-        Ok(Query {
+        let query = Query {
             distinct,
             select,
             from,
@@ -173,7 +173,8 @@ impl<'a> Parser<'a> {
             order_by,
             offset,
             limit,
-        })
+        };
+        super::split::split(query, || self.close())
     }
 
     /// `WITH name [(columns)] AS (query), ...`, each query able to read those before it; none

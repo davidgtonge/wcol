@@ -15,6 +15,9 @@
 //! the file to the answer written, so it counts reading and parsing the footer, as a process
 //! that starts with nothing cached must. ClickBench's entry (`clickbench/wcol`) runs one
 //! process a try and reports this time.
+//!
+//! `native_run --version` prints the crate's version and exits, touching no file: the cold
+//! bench (`.github/workflows/cold-bench.yml`) times it as the process's own start.
 
 use std::fs::File;
 use std::io::Write;
@@ -144,6 +147,10 @@ fn run(args: &Args, out: &mut impl Write) -> Result<(), String> {
 }
 
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some("--version") {
+        println!("native_run {}", env!("CARGO_PKG_VERSION"));
+        return;
+    }
     let ran = parse_args().and_then(|args| run(&args, &mut std::io::stdout().lock()));
     if let Err(why) = ran {
         eprintln!("{why}");

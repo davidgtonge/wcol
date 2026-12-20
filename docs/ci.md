@@ -9,6 +9,7 @@ on one of them: 4 vCPUs and 16 GB, on x86-64 (`ubuntu-24.04`) or arm64 (`ubuntu-
 | `speed-gate` | `ci.yml` | every PR and push to main | x86-64 | a counter or instruction count past its slack |
 | `answers` | `ci.yml` | every PR and push to main | x86-64, arm64 | a wrong answer, a refusal, a crash |
 | `full hits` | `bench.yml` | push to main, by hand, PRs labelled `bench` | x86-64, arm64 | a wrong answer, a refusal, a crash; never speed |
+| `cold bench` | `cold-bench.yml` | by hand only | x86-64, arm64, or one | an engine's run, or a WCOL answer that differs from DuckDB's; never speed |
 
 ## `check`
 
@@ -92,7 +93,8 @@ RUNS=5 THREADS=4 BUDGET_GIB=12 KILL_GIB=13 MIN_FREE_GIB=5 \
   - `native_bench` reads and parses the footer once, before the counted run, and keeps it in
     its footer cache (`native_job::FooterCache`, keyed by the same four and the change time);
     its timed runs take it from there. `--footer-cache 0` keeps none, so that each run reads and
-    parses the footer, as a process started for each run would.
+    parses the footer, as a process started for each run would. `--timing` runs no counted run
+    and reads no footer first: the process's first timed run reads and parses it (`cold bench`).
 
   So the fastest of 5 is a warm run for both. From PR #36 until this timing, both read and
   parsed the footer in every run: at efd5f8cb WCOL's Q0 and Q6, which only plan, took 7–8 ms
@@ -120,6 +122,63 @@ RUNS=5 THREADS=4 BUDGET_GIB=12 KILL_GIB=13 MIN_FREE_GIB=5 \
   run downloads to compare with.
 - **What fails.** A wrong answer, a refusal, a WCOL crash or a stopped WCOL run. A DuckDB failure
   is listed in the table but fails nothing: it is not WCOL's to fix. Speed never fails it.
+
+## `cold bench`
+
+ClickBench's cold and hot runs and its startup time, measured as ClickBench measures them, for
+WCOL, DuckDB (Parquet, single) and ClickHouse (Parquet, single), with Polars and DataFusion on
+request, one engine after another on one runner (`.github/workflows/cold-bench.yml`). Inputs: the
+arch (both, x86-64 or arm64), the engines, threads and a memory limit (both empty by default:
+each engine's own default on the whole machine, as on ClickBench).
+
+- **ClickBench's own driver and scripts.** Each engine is a ClickBench entry (`clickbench/wcol`,
+  and ClickBench's own at a pinned commit), run by ClickBench's `lib/benchmark-common.sh` as its
+  cloud-init runs it (`scripts/clickbench-entry/run.sh`, shared with the entry's dry run). Before
+  each query's first try the driver stops a server, syncs, drops the page cache
+  (`echo 3 | sudo tee /proc/sys/vm/drop_caches`), and starts the server again; an engine that runs
+  a process a query (WCOL, DuckDB, DataFusion) has nothing to stop. Then it runs the query three
+  times. Its startup time is the median of three cold starts: a server's launch to its first
+  answer, or a process's trivial query through `./query`.
+- **Pinned.** ClickBench's installs fetch the latest DuckDB and ClickHouse (a master build); the
+  workflow puts DuckDB 2.0.1 and ClickHouse's 26.12.1.2964 release in place first (SHA-256
+  checked), and Polars 2.2.0 in the entry's venv, so the installs find them and fetch nothing.
+  DataFusion is the 54.0.0 ClickBench's install builds, built once per arch in its own job and
+  cached. WCOL's install builds `native_run` at the run's commit. `versions.txt` has them all.
+- **The dataset** is `hits_compatible/hits.parquet`, put where ClickBench's download (the
+  `athena/` copy, of the same size) finds it whole. The job hashes both and says whether they are
+  the same file.
+- **Each try, twice over.** A wrapper in front of each entry's `./query`
+  (`scripts/cold-bench/query`) records the wall time of the entry's own script, launch to exit,
+  and how much of hits.parquet the page cache held as the try started (`fincore`): 0 on a cold try
+  shows the drop worked. The driver's own record, the engine's time, is unchanged. Until the
+  query loop starts, the wrapper only `exec`s the entry's script, so the startup the driver
+  times includes no more of it than that.
+- **Three cold times**, kept apart: the engine's own (WCOL: opening the file to the answer
+  written); ClickBench's, the engine's plus the startup time, as ClickBench's page adds it; and
+  end to end, the wrapper's wall time, plus a server's startup time, since the server started
+  before the try. End to end counts each start once; ClickBench's counts WCOL's footer read twice
+  (its startup query reads it too).
+- **Startup by kind** (`scripts/cold-bench/engine.sh`), each the median of three, beside
+  ClickBench's: the binary started to do nothing (`--version`) from dropped caches; `SELECT
+  COUNT(*) FROM hits` (Q0, from metadata) through `./query` from dropped caches; and the same with
+  the page cache warm but a new engine process (or a restarted server), so the engine holds no
+  footer.
+- **No result caches.** WCOL and DuckDB keep nothing between processes. ClickHouse's query cache
+  is off unless a query asks for it, and its query condition cache keeps MergeTree granules; both
+  are set off for the run (`users.d`), and its settings are recorded as the server reports them.
+- **WCOL's cold runs, split.** `native_bench --timing`, a process a query after dropping the
+  caches: its first run reads and parses the footer, plans and runs, timed whole and in parts; its
+  next two take the footer from the process's cache, as a long-lived host would.
+- **Answers.** Every WCOL answer from the entry's `./query` against DuckDB's on the same runner
+  (`scripts/clickbench-entry/answers.ts`).
+- **Output.** `summary.md` (also the run's summary): ClickBench's hot and cold scores among the
+  engines and the end-to-end cold score, totals, queries won, startup by kind, the page cache at
+  each try's start, each query's times, WCOL's split, answers, the machine and versions, and the
+  threads and memory each engine reports. Beside it, every raw file: the driver's logs, its
+  `result.csv`, the wrapper's `tries.csv`, ClickBench result files (`<engine>.json`), and
+  `tries.csv`, `startup.csv` and `queries.json` with every measure.
+- **Not ClickBench's machine.** A runner has 4 vCPUs and 16 GB; ClickBench's c6a.4xlarge has 16
+  vCPUs and 32 GiB, and its disk is EBS (`Cold read` in the machine table is the runner's).
 
 ## Durations
 

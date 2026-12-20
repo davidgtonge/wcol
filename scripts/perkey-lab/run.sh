@@ -6,16 +6,17 @@
 #
 #   run.sh <hits.parquet> <out dir>
 #
-# Env: NB (native_bench), QUERIES (Q4,Q35,...), RUNS (timed runs a process), REPS (rounds),
-# CONFIGS (lines `name|ENV=V ENV=V`), PERF_EVENTS (perf stat -e), SPILL_ROOT.
+# Env: QUERIES (Q4,Q35,...), RUNS (timed runs a process), REPS (rounds), CONFIGS (lines
+# `name|ENV=V ENV=V`, NB among them: the config's native_bench), PERF_EVENTS (perf stat -e),
+# SPILL_ROOT.
 set -u
 hits=$1 out=$2
 mkdir -p "$out/res" "$out/perf" "$out/log"
 wrapper="$out/nb.sh"
 cat > "$wrapper" <<WRAP
 #!/bin/bash
-if [ -n "\${PERF_EVENTS:-}" ]; then exec perf stat -x, -o "\$PERF_OUT" -e "\$PERF_EVENTS" -- "$NB" "\$@"; fi
-exec "$NB" "\$@"
+if [ -n "\${PERF_EVENTS:-}" ]; then exec perf stat -x, -o "\$PERF_OUT" -e "\$PERF_EVENTS" -- "\$NB" "\$@"; fi
+exec "\$NB" "\$@"
 WRAP
 chmod +x "$wrapper"
 for rep in $(seq 1 "${REPS:-1}"); do

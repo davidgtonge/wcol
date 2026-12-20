@@ -1,9 +1,8 @@
 name: Per-key lab
 
-# Lab, not for merge (branch perkey-lab): the per-key variants of one native_bench, chosen by
-# environment knobs (rust/wcol-aggregate/src/lab.rs), config after config for each query on one
-# runner, on full hits (scripts/perkey-lab/run.sh), both arches, arm64 under perf stat. The
-# `main` config is main's code: every knob at its default.
+# Lab, not for merge (branch perkey-lab): main's native_bench against runs-update's (#89),
+# each built from its ref below, one after the other for each query on one runner, on full hits
+# (scripts/perkey-lab/run.sh), both arches, arm64 under perf stat.
 on:
   pull_request:
     types: [opened, synchronize, reopened]
@@ -34,15 +33,25 @@ jobs:
     timeout-minutes: 175
     env:
       HITS_URL: https://datasets.clickhouse.com/hits_compatible/hits.parquet
-      # The lab's queries, then low-cardinality controls. Run 2 (fused count, dense runs) drops
-      # `lean`, unchanged since run 1 (50618469773).
+      # The lab's queries, then low-cardinality controls.
       QUERIES: Q4,Q8,Q9,Q15,Q16,Q18,Q32,Q33,Q35,Q7,Q10,Q27,Q30,Q36
+      # main as runs-update was rebased onto it, and runs-update's head.
+      BASE_REF: d5e23543fb360a306e1b6e6cb03d68d4a5d50f84
+      BRANCH_REF: 4605592e4ed5e6ec397e2dc8625b8244c9f09a41
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.BASE_REF }}
+          path: base
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.BRANCH_REF }}
+          path: branch
       - name: Machine
         run: |
           mkdir -p lab-out
-          { nproc; free -g; df -h "$RUNNER_TEMP"; lscpu; uname -a; git log --oneline -1; } | tee lab-out/machine.txt
+          { nproc; free -g; df -h "$RUNNER_TEMP"; lscpu; uname -a; git -C base log --oneline -1; git -C branch log --oneline -1; } | tee lab-out/machine.txt
           lscpu | grep 'Model name'
       - name: perf
         run: |
@@ -52,31 +61,38 @@ jobs:
           perf stat -x, -e ${{ matrix.events }} -- true 2>&1 | tee lab-out/perf-check.txt
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: rust
+          workspaces: |
+            base/rust
+            branch/rust
           shared-key: native-bench-${{ matrix.arch }}
       - uses: actions/setup-node@v4
         with:
           node-version: 22
           cache: npm
+          cache-dependency-path: branch/package-lock.json
       - name: Install
+        working-directory: branch
         run: npm ci
       - name: Build native_bench
-        working-directory: rust
         run: |
-          cargo build --release -p wcol --features native,alloc-track-native --bin native_bench
-          cp target/release/native_bench "$RUNNER_TEMP/nb"
+          for ref in base branch; do
+            (cd "$ref/rust" && cargo build --release -p wcol --features native,alloc-track-native --bin native_bench)
+            cp "$ref/rust/target/release/native_bench" "$RUNNER_TEMP/nb-$ref"
+          done
       - name: Full hits
         run: |
           curl -fsSL --retry 5 --retry-all-errors -o "$RUNNER_TEMP/hits.parquet" "$HITS_URL"
           stat -c %s "$RUNNER_TEMP/hits.parquet"
-      - name: WCOL variants
+      - name: main against runs-update
+        working-directory: branch
         env:
-          NB: ${{ runner.temp }}/nb
           SPILL_ROOT: ${{ runner.temp }}/spill
           PERF_EVENTS: ${{ matrix.events }}
           RUNS: "3"
           REPS: "2"
-        run: CONFIGS="$(cat scripts/perkey-lab/configs.txt)" bash scripts/perkey-lab/run.sh "$RUNNER_TEMP/hits.parquet" lab-out
+        run: |
+          CONFIGS="main|NB=$RUNNER_TEMP/nb-base
+          runs|NB=$RUNNER_TEMP/nb-branch" bash ../scripts/perkey-lab/run.sh "$RUNNER_TEMP/hits.parquet" ../lab-out
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}
         with:

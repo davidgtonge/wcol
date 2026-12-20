@@ -15,7 +15,7 @@ use duckdb::duckdb_answers;
 use jobs::{
     any_rows_at_limit, capped_json_body, executors, fixture_path, footer, footer_bytes, for_native,
     hits_subset_path, job, json_body, json_job, json_rows, native, native_answer, query,
-    same_answer, thread_counts,
+    same_answer, table_answer, thread_counts, FileRun,
 };
 use wcol::run_native::{check_budget, run_native, Executor, NativeError, Order, Source, Threads};
 use wcol_data::error::ErrorClass;
@@ -2759,6 +2759,34 @@ fn table_footers(objects: &[Vec<u8>]) -> Vec<u8> {
         out.extend(footer);
     }
     out
+}
+
+/// A grouping CTE's step writes a Parquet shard from each partition, and a host reserves each
+/// shard's sink whole: within 1 GiB it takes no more partitions than their sinks fit, and gives
+/// the answer it gives with no budget.
+#[test]
+fn a_grouping_step_plans_and_runs_within_a_hosts_memory() {
+    const MEMORY: u64 = 1 << 30;
+    let sql = "WITH g AS (SELECT RegionID, SearchEngineID, COUNT(DISTINCT UserID) AS u \
+               FROM t GROUP BY RegionID, SearchEngineID) \
+               SELECT * FROM g ORDER BY u DESC, RegionID, SearchEngineID LIMIT 10";
+    let file = hits_subset();
+    let body = for_native(&json_body(sql, &format!(r#","memoryBytes":{MEMORY}"#)));
+    let Ok(JobPlan::StepJson { exec, .. }) = plan_next(&late_request(&file, &body, 4), &[]) else {
+        panic!("the CTE is not a step");
+    };
+    check_budget(&exec, Threads::new(4), MEMORY).unwrap();
+    let answer = |budget| {
+        let run = FileRun {
+            table: "t",
+            batch_rows: LATE_BATCH_ROWS,
+            nodes: 4,
+            executor: Threads::new(4).into(),
+            budget,
+        };
+        table_answer(&hits_subset_path(), sql, &run).unwrap()
+    };
+    assert_eq!(answer(Some(MEMORY)), answer(None));
 }
 
 /// A CTE that groups its rows is a step whose graph writes Parquet; the query's graph reads

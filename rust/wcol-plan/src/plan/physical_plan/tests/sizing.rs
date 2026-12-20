@@ -147,6 +147,15 @@ fn a_memory_budget_bounds_the_reducers_and_shares_the_scans_part() {
     assert_eq!(large.scans_memory, Some((12 << 30) / 8 * 5));
     // Less than one table's memory still plans one reducer.
     assert_eq!(within(1 << 20).hash_aggregate.max_reducers, 1);
+    // A shard's sink holds a row group, about 85 MiB: the 3/8 the scans leave of 1 GiB hold
+    // four, of 12 GiB thirty-two, and of 256 MiB one.
+    assert_eq!(within(1 << 30).hash_aggregate.max_shards, 4);
+    assert_eq!(large.hash_aggregate.max_shards, 32);
+    assert_eq!(small.hash_aggregate.max_shards, 1);
+    assert_eq!(
+        PhysicalPlannerConfig::default().hash_aggregate.max_shards,
+        128
+    );
 }
 
 #[test]

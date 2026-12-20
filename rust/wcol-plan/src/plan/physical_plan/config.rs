@@ -66,6 +66,9 @@ pub struct HashAggregateConfig {
     /// combine it in several families; it refuses the plan instead of going past this. An
     /// explicit `reducers` is bounded only by the stream limit. At least 1.
     pub max_reducers: u32,
+    /// The most partitions the planner picks on its own for an aggregate written as one
+    /// Parquet shard a partition, each shard's sink beside its reducers. At least 1.
+    pub max_shards: u32,
     /// Bytes one scan may buffer across all partition outputs before it blocks.
     pub shuffle_buffer_bytes: u64,
     /// Force this power-of-two count. `None` uses the memory estimate. `Some(1)` stays on gather.
@@ -106,6 +109,7 @@ impl Default for HashAggregateConfig {
             // not fit in 64: those spill whatever the count, and 128 reducers spread the spill
             // and its merge (Q32 at 32 x 128: 18-24 s against 37-44 s at 32 x 64).
             max_reducers: wcol_exec::transport::stream_pool::MAX_STREAM_OUTPUT_PORTS as u32,
+            max_shards: wcol_exec::transport::stream_pool::MAX_STREAM_OUTPUT_PORTS as u32,
             shuffle_buffer_bytes: 1024 * 1024,
             reducers: None,
             group_spill_enabled: true,
@@ -133,13 +137,18 @@ const SCAN_EIGHTHS: u64 = 5;
 impl PhysicalPlannerConfig {
     /// Size the plan for a host that runs each graph within `memory` bytes, every task's floor
     /// reserved before any opens (`docs/native-host.md` section 6): no more reducers than
-    /// `memory` holds tables of their target size, and the scans within [`SCAN_EIGHTHS`] of
-    /// it. A budget of a few GiB changes nothing.
+    /// `memory` holds tables of their target size, no more shards than what the scans leave
+    /// holds their sinks, and the scans within [`SCAN_EIGHTHS`] of it. A budget of a few GiB
+    /// changes nothing but the shards.
     pub fn within(&mut self, memory: u64) {
-        let tables = memory / self.hash_aggregate.target_group_bytes.max(1);
+        let hash = &mut self.hash_aggregate;
+        let tables = memory / hash.target_group_bytes.max(1);
         let reducers = largest_reducer_count(u32::try_from(tables).unwrap_or(u32::MAX));
-        self.hash_aggregate.max_reducers = self.hash_aggregate.max_reducers.min(reducers);
+        hash.max_reducers = hash.max_reducers.min(reducers);
         let scans = memory / 8 * SCAN_EIGHTHS;
+        let sinks = (memory - scans) / shard_bytes();
+        let shards = largest_reducer_count(u32::try_from(sinks).unwrap_or(u32::MAX));
+        hash.max_shards = hash.max_shards.min(shards);
         self.scans_memory = Some(usize::try_from(scans).unwrap_or(usize::MAX));
     }
 
@@ -157,6 +166,7 @@ impl PhysicalPlannerConfig {
             return Err(PlanError::BadConfig);
         }
         if self.hash_aggregate.max_reducers == 0
+            || self.hash_aggregate.max_shards == 0
             || self.hash_aggregate.target_group_bytes == 0
             || self.hash_aggregate.shuffle_buffer_bytes == 0
         {
@@ -173,6 +183,29 @@ impl PhysicalPlannerConfig {
         }
         Ok(())
     }
+}
+
+/// The floor a host reserves for a finaliser that writes its partition's groups as a Parquet
+/// shard, streamed from one reducer ([`wcol_exec::tasks::finalise::task_bytes`]): its sink holds
+/// up to a row group's worth of rows, whatever the groups.
+fn shard_bytes() -> u64 {
+    use wcol_exec::tasks::finalise::coordinator::CoordinatorStep;
+    use wcol_exec::tasks::finalise::{task_bytes, FinaliseInput, FinaliseProgram};
+    let shard = FinaliseProgram {
+        producer_count: 1,
+        input: FinaliseInput::Stream,
+        catalog: Vec::new(),
+        group_by: Vec::new(),
+        aggregates: Vec::new(),
+        computed: Vec::new(),
+        steps: vec![CoordinatorStep::Parquet {
+            target_row_group_rows: 1,
+            columns: Vec::new(),
+        }],
+    };
+    let slots = wcol_exec::transport::port_budget::Slots::for_ports(1, 1);
+    let parts = wcol_exec::transport::spill::RunParts::Any;
+    task_bytes(&shard, 1, slots, parts).map_or(u64::MAX, |bytes| bytes as u64)
 }
 
 /// Bytes charged per group when no measured size is available, hash-table overhead included.

@@ -1,0 +1,154 @@
+# Resource matrix
+
+How WCOL's time and completion change with CPUs and memory, against other analytical engines on
+the same machine under the same limits. The charts and tables are in
+[benchmarks/README.md](../benchmarks/README.md), generated from the records in
+`benchmarks/results/`.
+
+```sh
+npm run matrix:report                       # every chart and the report, from the records alone
+npm run matrix:import -- <run id>...        # records from earlier GitHub Actions benchmark runs
+scripts/matrix/setup.sh <prefix>            # engines, ClickBench's scripts, Node, on a Linux box
+npm run matrix:run -- --data hits.parquet --dataset hits --cpus 4 --memory 256MiB,1GiB,8GiB \
+  --prefix <prefix> --wcol <prefix>/wcol/<commit>/native_run
+```
+
+The same runner runs on a dedicated machine, on GitHub's runners (the `Resource matrix` workflow,
+`.github/workflows/matrix.yml`, started by hand) and on a cloud VM.
+
+## What a record is
+
+One JSON line per query, engine and configuration (`scripts/matrix/schema.ts`, `SCHEMA_VERSION`),
+appended as it finishes; the files are never rewritten. A record carries its machine (CPU model,
+vCPUs, memory), its configuration (allocated vCPUs, the physical cores they are on, threads, the
+cpuset, the hard memory limit, the engine's own budget), the engine's version, commit and flags,
+ClickBench's times (the cold try and the hot tries, and the configuration's startup), its memory
+and spill, the machine's load, and a status:
+
+| Status | Meaning |
+|---|---|
+| `ok` | Every try finished; the answer is checked (`correctness`) |
+| `planning_refusal` | The engine refused before running: its floors exceed its budget |
+| `out_of_memory` | The engine stopped for memory, or the cgroup's OOM killer stopped it |
+| `timeout` | A try passed the timeout; the query's other tries were skipped |
+| `unsupported` | The engine cannot run the query |
+| `incorrect_answer` | It ran, and its answer differs from DuckDB's reference |
+| `execution_failure` | Any other failure, including a query stopped for filling the disk |
+| `not_run` | Not attempted (imports: DuckDB after WCOL failed) |
+
+Every failure keeps the engine's own message in `why`; none is dropped.
+
+`methodology` says how the record was measured, so records measured differently are never
+compared as if alike: `enforcement` (`cgroup`, a hard limit; `engine_budget`, only the engine's own
+setting; `none`), `timing` (`clickbench`: the first try cold, then hot; `fastest_of_n`), the number
+of tries, how the cold try was made cold (`evicted`, `dropped`, `none`), and whether the page cache
+was charged to the limit.
+
+## Limits, and how they are enforced
+
+`scripts/matrix/run.ts` restarts itself in a systemd scope with the `cpu`, `cpuset`, `io`, `memory`
+and `pids` controllers delegated (`systemd-run --scope -p Delegate=...`), moves itself into a
+`runner` leaf, and gives every measurement a fresh child cgroup (`scripts/matrix/cgroup.ts`):
+
+- `cpuset.cpus`: the configuration's CPUs. Up to the machine's core count, one hardware thread on
+  each of that many distinct physical cores (no SMT sibling shares a core); past it, both threads of
+  as many cores as needed (`cpusFor` in `scripts/matrix/plan.ts`). The engine's thread count is the
+  vCPU count.
+- `memory.max`: the hard limit, with `memory.swap.max` 0 (no swap, whatever the machine's) and
+  `memory.oom.group` (an OOM kill takes every process of the engine).
+- Every engine process enters the cgroup before it execs (the launcher's `--cgroup`,
+  `scripts/launch.ts`), so a server, its clients and every thread are inside; the runner and its
+  probes are outside.
+- The page cache the engine reads in is charged to its cgroup and counts toward the limit, as on a
+  machine with that much memory.
+
+Inside the limit each engine also gets its own budget, a fraction (`--budget-fraction`, 0.75) of
+it, through its own settings (`scripts/matrix/engines.ts`): WCOL's `--memory`; DuckDB's
+`memory_limit`, with `temp_directory` and `max_temp_directory_size`; ClickHouse's
+`max_memory_usage`, with `max_bytes_before_external_group_by` and `max_bytes_before_external_sort`
+at half of it. Spill goes to a directory under the runner's work directory, emptied before every
+query. A budget is what the engine aims for; only the cgroup is a limit.
+
+Three memories are recorded, distinct:
+
+- **engine-managed**: what the engine's own accounting allowed (`engine_memory_budget_bytes`);
+- **process**: each process's peak resident set (`peak_rss_bytes`, from `wait4`);
+- **cgroup**: the kernel's peak for the whole cgroup, page cache included (`memory.peak`), and the
+  peaks of its anonymous and file memory (`memory.stat`, polled every 50 ms).
+
+Spill: the peak size of the spill directory (polled), and the bytes the engine's processes wrote
+to storage (`/proc/<pid>/io`), per try. The bytes read back cannot be told apart from reads of the
+data file, so they are not recorded.
+
+## Method
+
+ClickBench's (`lib/benchmark-common.sh`), with the other engines' query text and `create.sql` from
+a ClickBench checkout at the commit `clickbench/wcol` was written against:
+
+- Each query three tries, the first cold. Before it, the data file's and the engine's pages are
+  dropped from the page cache (`POSIX_FADV_DONTNEED` on each file, not a global drop, so a shared
+  machine's cache is left alone). Embedded engines (WCOL, DuckDB) run a new process a try; a server
+  (ClickHouse) is started for the query inside its cgroup and stopped after.
+- Startup: three cold starts, the median (an embedded engine's trivial query through a new process;
+  a server's start until it answers).
+- The time is the engine's own, as ClickBench records it.
+- The engines take turns query by query, the order rotated each query.
+- A try past `--timeout` seconds is stopped, the same for every engine, and recorded as a timeout.
+  ClickBench itself has no timeout; it is recorded in each record's methodology.
+
+Answers are checked against DuckDB's (`scripts/matrix/answers.ts`, `scripts/matrix/reference.ts`)
+under the oracle's rules (`scripts/clickbench-oracle.ts`): WCOL's exactly, the other engines' after
+writing each value one way (dates as days, timestamps as seconds, floats to 12 significant digits).
+Rows tied on the ORDER BY keys compare as sets, the last run of ties by its keys only
+(`match_at_tie`); where the keys are not selected, only the rows before the last can be compared
+(`unchecked`). Q17's arbitrary groups are checked for membership. On full hits the reference is
+the cached oracle (`data/oracle-cache`); on other datasets DuckDB computes and caches it.
+
+Before each configuration the runner waits for the machine to be quiet: no other CI job (a GitHub
+runner's `Runner.Worker`) and under `--max-foreign-cores` of CPU used outside the runner. During each
+query it records the load averages, the most CI jobs seen, and the CPU used outside its own cgroup
+(`foreign_cpu_cores`); a query that saw another job, or other work using more than that, is marked
+`disturbed`, to be run again. Load averages count the engines' own threads, so they are recorded
+but not used for that. A query whose spill takes free disk under `--min-free-gib` is stopped and
+recorded as failed for it; the run stops if free disk is under it before a query.
+
+## Charts
+
+`scripts/matrix/report.ts` groups records by machine and dataset and draws, for each, from the
+records alone (`scripts/matrix/charts.ts`):
+
+- **A**, time against memory limit, per engine, at each CPU count;
+- **B**, time against CPUs, at 1, 4 and 16 GiB;
+- **C**, a heatmap per engine of each query's hot time by memory, on one colour scale;
+- **D**, WCOL's speedup over each engine (geometric mean of the other's time over WCOL's, each plus
+  ClickBench's 10 ms), over the whole workload where both completed every query, else over the
+  queries both completed, marked so;
+- **E**, queries completed against memory;
+- **F**, startup, total cold, ClickBench's cold score, and total hot;
+- **G**, peak memory and spill as the limit falls.
+
+A configuration where an engine did not complete every query is drawn apart, below the axis, with
+its count; lines join only complete configurations, never across a gap. Filled markers are hard
+limits, hollow ones budgets only. Each engine keeps one colour and one marker shape in every chart,
+in light and dark themes.
+
+## Imported runs
+
+`scripts/matrix/import.ts` turns earlier GitHub Actions runs (`bench.yml`'s native-vs-DuckDB,
+`clickbench-entry.yml`'s dry run, the hot lab) into records, each labelled with its source and
+methodology: those had no cgroup limit (`engine_budget`: WCOL's `--memory` and DuckDB's
+`memory_limit` only, or `none`), and `bench.yml` kept the fastest of its tries (`fastest_of_n`).
+They are drawn with hollow markers and compared only within their own run.
+
+## Adding an engine
+
+An engine is a `Spec` in `scripts/matrix/engines.ts`: its query text, how a query is run with a
+configuration's threads, budget and spill directory, how its time and answer are read back, and,
+for a server, how it starts. Its install goes in `scripts/matrix/setup.sh`. Polars and DataFusion
+are named in the schema and not yet added.
+
+## Limits of what can be measured
+
+A machine can only give the CPU counts it has as distinct cores: a 6-core machine measures 1, 2, 4
+and 6 physical cores and 12 hardware threads, nothing between 6 and 12 or above. One arch per
+machine. GitHub's runners are shared and have 4 vCPUs (on x86, 2 cores with SMT) and 16 GB.

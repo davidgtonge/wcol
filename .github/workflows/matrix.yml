@@ -1,0 +1,109 @@
+name: Resource matrix
+
+# The resource matrix (docs/matrix.md) on GitHub's runners: ClickBench's queries on WCOL, DuckDB
+# and ClickHouse under hard cgroup v2 limits on CPUs and memory, with scripts/matrix/run.ts, the
+# same runner as on a dedicated machine. Each arch's records, charts and report are uploaded;
+# the records can be added to benchmarks/results and the report regenerated with
+# `npm run matrix:report`. A runner is shared hardware with 4 vCPUs (2 cores on x86) and 16 GB:
+# its numbers show how each engine scales within that, not a dedicated machine's speed.
+on:
+  workflow_dispatch:
+    inputs:
+      arch:
+        description: Runner architecture
+        type: choice
+        options: [both, x86-64, arm64]
+        default: both
+      engines:
+        description: Engines, comma-separated (wcol, duckdb, clickhouse)
+        default: wcol,duckdb,clickhouse
+      cpus:
+        description: vCPUs per configuration, comma-separated (a runner has 4)
+        default: "4"
+      memory:
+        description: Hard memory limits, comma-separated (e.g. 512MiB,1GiB,4GiB; none for no limit)
+        default: 1GiB,4GiB
+      queries:
+        description: Queries (0-42, or a list like 4,8,32)
+        default: 0-42
+      tries:
+        description: Tries a query, the first cold (ClickBench's 3)
+        default: "3"
+      timeout:
+        description: Seconds before a try is stopped
+        default: "300"
+      dataset:
+        description: hits (100M rows, 14.8 GB) or hits_0 (its first 1M-row partition)
+        type: choice
+        options: [hits, hits_0]
+        default: hits
+      wcol_ref:
+        description: WCOL commit to build (default, the run's commit)
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  matrix:
+    name: matrix (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include: >-
+          ${{ fromJSON(inputs.arch == 'both' && '[{"runner":"ubuntu-24.04","arch":"x86-64"},{"runner":"ubuntu-24.04-arm","arch":"arm64"}]'
+          || inputs.arch == 'x86-64' && '[{"runner":"ubuntu-24.04","arch":"x86-64"}]'
+          || '[{"runner":"ubuntu-24.04-arm","arch":"arm64"}]') }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 340
+    defaults:
+      run:
+        shell: bash
+    env:
+      WCOL_REF: ${{ inputs.wcol_ref || github.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.WCOL_REF }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Machine
+        run: |
+          mkdir -p out
+          # The larger disk where there is one: the data, engines and spill go there.
+          if [ -d /mnt ] && sudo mkdir -p /mnt/wcol-bench; then sudo chown "$USER" /mnt/wcol-bench; echo "BENCH=/mnt/wcol-bench" >> "$GITHUB_ENV"; else echo "BENCH=$RUNNER_TEMP/wcol-bench" >> "$GITHUB_ENV"; fi
+          { nproc; free -g; df -h / /mnt; lscpu; uname -a; cat /sys/fs/cgroup/cgroup.controllers; echo "WCOL_REF $WCOL_REF"; } 2>&1 | tee out/machine.txt
+      - name: Engines
+        run: WCOL_SRC="$GITHUB_WORKSPACE" scripts/matrix/setup.sh "$BENCH/engines" wcol duckdb clickhouse clickbench
+      - name: Data
+        run: |
+          mkdir -p "$BENCH/data"
+          case "${{ inputs.dataset }}" in
+            hits) url=https://datasets.clickhouse.com/hits_compatible/hits.parquet ;;
+            hits_0) url=https://datasets.clickhouse.com/hits_compatible/athena_partitioned/hits_0.parquet ;;
+          esac
+          curl -fsSL --retry 5 -o "$BENCH/data/${{ inputs.dataset }}.parquet" "$url"
+          ls -l "$BENCH/data"
+      # A shared runner is never quiet for long: no wait, and other work is recorded, not waited out.
+      - name: Run
+        run: |
+          node scripts/matrix/run.ts --data "$BENCH/data/${{ inputs.dataset }}.parquet" --dataset "${{ inputs.dataset }}" \
+            --engines "${{ inputs.engines }}" --cpus "${{ inputs.cpus }}" --memory "${{ inputs.memory }}" \
+            --queries "${{ inputs.queries }}" --tries "${{ inputs.tries }}" --timeout "${{ inputs.timeout }}" \
+            --prefix "$BENCH/engines" --work "$BENCH/work" --wcol "$(ls "$BENCH"/engines/wcol/*/native_run)" \
+            --host "github-${{ matrix.runner }}" --wait-minutes 0 --out "out/results/github-${{ matrix.arch }}-${{ github.run_id }}.jsonl" \
+            2>&1 | tee out/run.log
+      - name: Report
+        if: ${{ !cancelled() }}
+        run: |
+          sudo chown -R "$USER" out "$BENCH/work" || true
+          cp -R "$BENCH/work/logs" out/logs || true
+          node scripts/matrix/report.ts out/results out
+          node scripts/matrix/csv.ts out/results/*.jsonl > out/results.csv
+          grep -v '^!\[' out/README.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: matrix-${{ matrix.arch }}
+          path: out/

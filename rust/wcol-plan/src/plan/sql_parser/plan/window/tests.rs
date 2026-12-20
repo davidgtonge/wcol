@@ -1,0 +1,197 @@
+use super::super::{plan_query, Body, OutputSource, WcolLogicalPlan};
+use super::*;
+use crate::plan::sql_parser::{parse_sql_v0, FrameBound, OutputItem};
+
+/// `a` and `b` integers, `t` text, `d` a DATE.
+fn columns() -> Vec<Column<'static>> {
+    let column = |name, kind, print| Column {
+        name,
+        kind,
+        integer: kind == ColumnKind::Number,
+        print,
+    };
+    vec![
+        column("a", ColumnKind::Number, Print::Plain),
+        column("b", ColumnKind::Number, Print::Plain),
+        column("t", ColumnKind::Text, Print::Plain),
+        column("d", ColumnKind::Number, Print::Date),
+    ]
+}
+
+fn plan(sql: &str) -> Result<(WcolLogicalPlan, Vec<OutputItem>), PlanError> {
+    plan_query(&parse_sql_v0(sql).unwrap(), &columns())
+}
+
+fn refusal(sql: &str) -> &'static str {
+    match plan(sql) {
+        Err(PlanError::Unsupported(why)) => why,
+        other => panic!("{sql}: {other:?}"),
+    }
+}
+
+fn windows(plan: &WcolLogicalPlan) -> &[types::Window] {
+    match &plan.body {
+        Body::Rows { windows, .. } => windows,
+        Body::Aggregate(_) => panic!("an aggregate"),
+    }
+}
+
+fn key(column: u32, descending: bool) -> SortKey {
+    SortKey {
+        target: SortTarget::Column(column),
+        descending,
+        nulls_first: false,
+    }
+}
+
+#[test]
+fn over_parses_partition_order_and_frame() {
+    let sql = "SELECT sum(b) OVER (PARTITION BY a, t ORDER BY b DESC ROWS BETWEEN 6 PRECEDING \
+               AND UNBOUNDED FOLLOWING) w, row_number() OVER () FROM x";
+    let query = parse_sql_v0(sql).unwrap();
+    let Expr::Window(window) = &query.select[0].expr else {
+        panic!("not a window");
+    };
+    assert!(matches!(
+        window.function,
+        Expr::Agg {
+            func: AggFn::Sum,
+            ..
+        }
+    ));
+    assert_eq!(window.partition.len(), 2);
+    assert!(window.order[0].desc);
+    let frame = window.frame.unwrap();
+    assert!(frame.rows);
+    assert_eq!(
+        (frame.start, frame.end),
+        (FrameBound::Preceding(6), FrameBound::UnboundedFollowing)
+    );
+    assert_eq!(query.select[0].alias.unwrap().0, "w");
+    assert!(matches!(&query.select[1].expr, Expr::Window(w) if w.frame.is_none()));
+    let short = parse_sql_v0("SELECT count(*) OVER (ORDER BY a RANGE UNBOUNDED PRECEDING) FROM x");
+    let Expr::Window(window) = &short.unwrap().select[0].expr else {
+        panic!("not a window");
+    };
+    let frame = window.frame.unwrap();
+    assert_eq!(
+        (frame.rows, frame.start, frame.end),
+        (
+            false,
+            FrameBound::UnboundedPreceding,
+            FrameBound::CurrentRow
+        )
+    );
+    assert!(parse_sql_v0("SELECT rank() OVER (ROWS 3 FOLLOWING AND) FROM x").is_err());
+}
+
+/// Each window adds a column after the table's and its row id's, which the projection keeps
+/// and ORDER BY may name; the scan reads what the windows read.
+#[test]
+fn a_row_query_gains_a_column_for_each_window() {
+    let sql = "SELECT a, row_number() OVER (PARTITION BY t ORDER BY b DESC) AS rn, \
+               sum(b) OVER (ORDER BY a ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW), \
+               count(*) OVER () AS n FROM x ORDER BY rn";
+    let (logical, output) = plan(sql).unwrap();
+    assert_eq!(logical.columns, vec![0, 1, 2]);
+    assert_eq!(logical.project(), Some(&[0, 5, 6, 7][..]));
+    assert_eq!(logical.sort, vec![key(5, false)]);
+    let made = windows(&logical);
+    assert_eq!(
+        made[0],
+        types::Window {
+            column: 5,
+            function: WindowFunction::RowNumber,
+            partition: vec![2],
+            order: vec![key(1, true)],
+        }
+    );
+    let functions: Vec<_> = made[1..].iter().map(|w| w.function).collect();
+    assert_eq!(
+        functions,
+        vec![
+            WindowFunction::Aggregate {
+                kind: AggKind::Sum,
+                column: Some(1),
+                frame: Frame::Row
+            },
+            WindowFunction::Aggregate {
+                kind: AggKind::CountStar,
+                column: None,
+                frame: Frame::Partition
+            },
+        ]
+    );
+    let names: Vec<_> = output.iter().map(|item| item.name.as_str()).collect();
+    assert_eq!(names, vec!["a", "rn", "sum(b) OVER (ORDER BY a)", "n"]);
+    assert_eq!(output[1].source, OutputSource::Column(5));
+}
+
+#[test]
+fn a_frame_ends_at_the_peers_by_default_and_as_written() {
+    let frame = |over: &str| {
+        let (logical, _) = plan(&format!("SELECT sum(a) OVER ({over}) FROM x")).unwrap();
+        match windows(&logical)[0].function {
+            WindowFunction::Aggregate { frame, .. } => frame,
+            other => panic!("{other:?}"),
+        }
+    };
+    assert_eq!(frame("ORDER BY b"), Frame::Peers);
+    assert_eq!(frame("PARTITION BY b"), Frame::Partition);
+    assert_eq!(
+        frame("ORDER BY b RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW"),
+        Frame::Peers
+    );
+    assert_eq!(frame("ORDER BY b ROWS UNBOUNDED PRECEDING"), Frame::Row);
+    assert_eq!(
+        frame("ORDER BY b ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING"),
+        Frame::Partition
+    );
+    assert_eq!(
+        refusal("SELECT sum(a) OVER (ORDER BY b ROWS 6 PRECEDING) FROM x"),
+        FRAMES
+    );
+    // A rank takes no frame.
+    assert!(plan("SELECT rank() OVER (ORDER BY b ROWS 6 PRECEDING) FROM x").is_ok());
+}
+
+#[test]
+fn windows_it_does_not_compute_are_refused() {
+    for sql in [
+        "SELECT lag(a) OVER (ORDER BY b) FROM x",
+        "SELECT min(a) OVER () FROM x",
+        "SELECT count(DISTINCT a) OVER () FROM x",
+        "SELECT ntile(4) OVER (ORDER BY a) FROM x",
+    ] {
+        assert_eq!(refusal(sql), FUNCTIONS, "{sql}");
+    }
+    let not_a_number = "a window SUM or AVG of a column that is not a plain number";
+    assert_eq!(refusal("SELECT sum(t) OVER () FROM x"), not_a_number);
+    assert_eq!(refusal("SELECT avg(d) OVER () FROM x"), not_a_number);
+    let column = "a window's PARTITION BY, ORDER BY or argument that is not a column";
+    assert_eq!(
+        refusal("SELECT rank() OVER (ORDER BY a + 1) FROM x"),
+        column
+    );
+    let grouped = "a window function in a grouped or aggregate query";
+    assert_eq!(
+        refusal("SELECT a, rank() OVER (ORDER BY count(*)) FROM x GROUP BY a"),
+        grouped
+    );
+    assert_eq!(refusal("SELECT count(*), rank() OVER () FROM x"), grouped);
+    assert_eq!(
+        refusal("SELECT a - row_number() OVER () FROM x"),
+        "selected expression is not a column"
+    );
+}
+
+/// A windowed query is not merged into its reader, whose filter would run first: outside a job
+/// that writes it as a table first, it is refused.
+#[test]
+fn a_reader_does_not_merge_a_windowed_query() {
+    let sql = "SELECT a FROM (SELECT a, rank() OVER (ORDER BY b) AS r FROM x) WHERE r = 1";
+    assert_eq!(
+        refusal(sql),
+        "a CTE or derived table that groups, cuts or windows its rows, outside a query job"
+    );
+}

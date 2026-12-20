@@ -100,7 +100,10 @@ pub(super) fn scan(columns: Vec<u32>) -> WcolLogicalPlan {
         table: "respondents".into(),
         columns,
         filter: Vec::new(),
-        body: Body::Rows { project: None },
+        body: Body::Rows {
+            project: None,
+            windows: Vec::new(),
+        },
         sort: Vec::new(),
         limit: None,
     }

@@ -1,11 +1,12 @@
 //! Query planning against a column list. No file format, dictionaries, or execution state.
 
+use super::inline::has_window;
 use super::{AggFn, BinOp, Expr, Ident, Query};
 use crate::plan::logical::{Aggregate, Body, Limit, WcolLogicalPlan};
 use wcol_aggregate::CountBound;
 use wcol_exec::kernels::compute::{parses, Regex, Replace};
 use wcol_exec::program::compute::{ColumnExpr, Computed};
-use wcol_exec::program::types::{AggExpr, AggKind, SortKey, SortTarget};
+use wcol_exec::program::types::{self, AggExpr, AggKind, SortKey, SortTarget};
 use wcol_exec::tasks::finalise::json::Print;
 use wcol_predicate::float_key::float_text_literal;
 use wcol_predicate::{CmpOp, Literal, Predicate};
@@ -133,17 +134,36 @@ pub fn plan_lowered<'a>(
 
     let grouped = !agg.group_by.is_empty();
     let aggregate_query = grouped || query.select.iter().any(|item| has_aggregate(&item.expr));
+    if aggregate_query && query.select.iter().any(|item| has_window(&item.expr)) {
+        return Err(PlanError::Unsupported(
+            "a window function in a grouped or aggregate query",
+        ));
+    }
     // What each SELECT item, HAVING and each ORDER BY key read of a group. An aggregate's
     // index among the aggregates and values is known once every one of them has joined.
     let mut selected = Vec::new();
     let mut select = Vec::new();
+    // A row query's windows, each a column numbered after the table's, its row id and the
+    // columns it computes; and the one each SELECT item is, if any.
+    let mut windows = Vec::new();
+    let mut windowed = Vec::with_capacity(query.select.len());
     for item in &query.select {
         if aggregate_query {
             selected.push(group_operand(&item.expr, &[], &mut cols, &mut agg)?);
             continue;
         }
-        let ids = match item.expr {
-            Expr::Star => 0..columns.len() as u32,
+        let window = match &item.expr {
+            Expr::Window(window) => {
+                let id = (columns.len() + 1 + cols.computed.len() + windows.len()) as u32;
+                windows.push(window::plan_window(window, columns, id)?);
+                Some(id)
+            }
+            _ => None,
+        };
+        windowed.push(window);
+        let ids = match (&item.expr, window) {
+            (_, Some(id)) => id..id + 1,
+            (Expr::Star, None) => 0..columns.len() as u32,
             _ => match expr_to_col_id(&item.expr, columns) {
                 Some(id) => id..id + 1,
                 None => 0..0,
@@ -197,7 +217,14 @@ pub fn plan_lowered<'a>(
         }
         // Every key must be a plain column: dropping one would return rows in the wrong order.
         let expr = order_by_target(&item.expr, &query.select)?;
-        let column = row_column(expr, columns, "ORDER BY on a row query needs a column")?;
+        // A window's alias or ordinal orders by the column it adds.
+        let window = (query.select.iter().zip(&windowed))
+            .find(|(selected, _)| std::ptr::eq(&selected.expr, expr))
+            .and_then(|(_, window)| *window);
+        let column = match window {
+            Some(id) => id,
+            None => row_column(expr, columns, "ORDER BY on a row query needs a column")?,
+        };
         sort.push(SortKey {
             target: SortTarget::Column(column),
             descending: item.desc,
@@ -236,18 +263,20 @@ pub fn plan_lowered<'a>(
                 .collect()
         })
         .transpose()?;
-    let output = output_items(&query.select, written, columns, selected)?;
+    let output = output_items(&query.select, written, columns, selected, &windowed)?;
     let mut scanned: Vec<u32> = filter.iter().flat_map(Predicate::columns).collect();
     scanned.extend(&agg.group_by);
     scanned.extend(agg.aggregates.iter().filter_map(|agg| agg.column));
     scanned.extend(cols.computed.iter().flat_map(|column| column.expr.inputs()));
     // A computed column is read through its inputs.
     scanned.retain(|&id| (id as usize) < columns.len());
-    scanned.extend(&select);
+    let made = |id: &u32| windows.iter().any(|window| window.column == *id);
+    scanned.extend(select.iter().filter(|id| !made(id)));
+    scanned.extend(windows.iter().flat_map(types::Window::inputs));
     if !aggregate_query {
         scanned.extend(sort.iter().filter_map(|key| match key.target {
-            SortTarget::Column(column) => Some(column),
-            SortTarget::Aggregate(_) => None,
+            SortTarget::Column(column) if !made(&column) => Some(column),
+            SortTarget::Column(_) | SortTarget::Aggregate(_) => None,
         }));
     }
     scanned.sort_unstable();
@@ -257,7 +286,7 @@ pub fn plan_lowered<'a>(
     } else {
         // A row query whose SELECT list is exactly the scanned columns needs no projection.
         let project = (!select.is_empty() && select != scanned).then_some(select);
-        Body::Rows { project }
+        Body::Rows { project, windows }
     };
     let logical = WcolLogicalPlan {
         table: query.from.0.to_string(),
@@ -343,14 +372,17 @@ fn output_items<'a>(
     written: &[super::SelectItem<'_>],
     columns: &[Column<'a>],
     grouped: Option<Vec<(OutputSource, Print)>>,
+    windowed: &[Option<u32>],
 ) -> Result<Vec<OutputItem>, PlanError> {
     let mut grouped = grouped.map(Vec::into_iter);
     let mut out = Vec::with_capacity(select.len());
-    for (item, written) in select.iter().zip(written) {
+    for (at, (item, written)) in select.iter().zip(written).enumerate() {
         let (source, print) = if let Some(sources) = &mut grouped {
             sources
                 .next()
                 .ok_or(PlanError::Unsupported("a SELECT item has no value"))?
+        } else if let Some(Some(id)) = windowed.get(at) {
+            (OutputSource::Column(*id), Print::Plain)
         } else if matches!(item.expr, Expr::Star) {
             for (id, column) in columns.iter().enumerate() {
                 out.push(OutputItem {
@@ -441,6 +473,7 @@ fn output_name(expr: &Expr<'_>) -> String {
             let distinct = if *distinct { "DISTINCT " } else { "" };
             format!("{name}({distinct}{})", output_name(arg))
         }
+        Expr::Window(window) => window::window_name(window),
         Expr::Binary { op, left, right } => {
             let op = match op {
                 BinOp::Add => "+",
@@ -1675,6 +1708,7 @@ fn date_days(text: &str) -> Option<i64> {
 
 #[cfg(test)]
 mod typed_tests;
+mod window;
 
 #[cfg(test)]
 mod tests {

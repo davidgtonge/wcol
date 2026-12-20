@@ -102,12 +102,15 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
         &["S65", "S70"],
     ),
     (
-        "joins, set operations, window functions, PIVOT, UNNEST, recursive CTEs, EXISTS and \
-         correlated subqueries",
+        "joins, set operations, PIVOT, UNNEST, recursive CTEs, EXISTS and correlated subqueries",
         &[
-            "S04", "S05", "S06", "S07", "S08", "S09", "S10", "S11", "S12", "S13", "S14", "S23",
-            "S24", "S35", "S48",
+            "S04", "S05", "S06", "S07", "S08", "S09", "S10", "S14", "S23", "S24", "S35", "S48",
         ],
+    ),
+    (
+        "window functions in a grouped query, QUALIFY, LAG and LEAD, and frames that do not \
+         start at the partition's first row",
+        &["S12", "S13", "S79", "S80"],
     ),
     (
         "USING SAMPLE, * EXCLUDE, * REPLACE and read_parquet",

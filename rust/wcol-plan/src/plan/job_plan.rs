@@ -190,8 +190,8 @@ fn plan_steps(
                     ),
                 ));
             }
-            let unordered_rows =
-                matches!(&plan.shape, Shape::Rows { sort, limit: None, .. } if sort.is_empty());
+            let unordered_rows = matches!(&plan.shape, Shape::Rows { windows, sort, limit: None, .. }
+                    if windows.is_empty() && sort.is_empty());
             if !unordered_rows {
                 return Err(WcolError::new(
                     ErrorClass::Refused,

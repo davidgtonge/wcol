@@ -1,0 +1,227 @@
+use super::*;
+use crate::program::types::{SortKey, SortTarget};
+use wcol_data::{SelectionMask, WcolColumn};
+
+/// A batch of integer columns `0..`, each a list of values, `None` a NULL.
+fn batch(columns: &[&[Option<i64>]]) -> OwnedWcolBatch {
+    let mut batch = OwnedWcolBatch::empty();
+    for (id, values) in columns.iter().enumerate() {
+        let nulls = values.iter().map(|v| u8::from(v.is_some())).collect();
+        let values = values.iter().map(|v| v.unwrap_or(0)).collect();
+        batch.push_i64_column(id as u32, values, nulls);
+    }
+    batch.set_row_count(columns[0].len()).unwrap();
+    batch
+}
+
+/// Column `column` of `batch`, each value printed, NULL as "NULL".
+fn cells(batch: &OwnedWcolBatch, column: u32) -> Vec<String> {
+    let mut buf = Vec::new();
+    let view = batch.view_with(&mut buf);
+    let col = view.columns.iter().find(|c| c.column() == column).unwrap();
+    (0..view.row_count)
+        .map(|row| match *col {
+            WcolColumn::I64 { nulls, .. }
+            | WcolColumn::F64 { nulls, .. }
+            | WcolColumn::Utf8 { nulls, .. }
+                if nulls[row] == 0 =>
+            {
+                "NULL".to_string()
+            }
+            WcolColumn::I64 { values, .. } => values.get(row).to_string(),
+            WcolColumn::F64 { values, .. } => values.get(row).to_string(),
+            WcolColumn::Utf8 { .. } => String::from_utf8(col.text(row).to_vec()).unwrap(),
+            WcolColumn::DictId { .. } => panic!("plain columns only"),
+        })
+        .collect()
+}
+
+fn key(column: u32, descending: bool) -> SortKey {
+    SortKey {
+        target: SortTarget::Column(column),
+        descending,
+        nulls_first: false,
+    }
+}
+
+fn window(function: WindowFunction, partition: &[u32], order: &[SortKey]) -> Window {
+    Window {
+        column: 9,
+        function,
+        partition: partition.to_vec(),
+        order: order.to_vec(),
+    }
+}
+
+fn aggregate(kind: AggKind, column: Option<u32>, frame: Frame) -> WindowFunction {
+    WindowFunction::Aggregate {
+        kind,
+        column,
+        frame,
+    }
+}
+
+/// Window `w`'s column over `batches`, with column 0 beside it.
+fn run(batches: &[OwnedWcolBatch], w: Window) -> (Vec<String>, Vec<String>) {
+    let out = window_rows(batches, &[w]).unwrap();
+    (cells(&out, 0), cells(&out, 9))
+}
+
+const P: &[Option<i64>] = &[Some(1), Some(2), Some(1), None, Some(1), Some(2), None];
+const O: &[Option<i64>] = &[Some(5), Some(3), Some(7), Some(1), Some(7), None, Some(2)];
+
+fn strings(values: &[&str]) -> Vec<String> {
+    values.iter().map(|v| v.to_string()).collect()
+}
+
+#[test]
+fn ranks_number_peers_alike_in_each_partition_nulls_last() {
+    let rows = [batch(&[P, O])];
+    // Partition 1 ordered by O descending: 7, 7, 5; partition 2: 3, then NULL last; the NULL
+    // partition: 2, 1.
+    let by = |function| run(&rows, window(function, &[0], &[key(1, true)])).1;
+    assert_eq!(
+        by(WindowFunction::RowNumber),
+        strings(&["3", "1", "1", "2", "2", "2", "1"])
+    );
+    assert_eq!(
+        by(WindowFunction::Rank),
+        strings(&["3", "1", "1", "2", "1", "2", "1"])
+    );
+    assert_eq!(
+        by(WindowFunction::DenseRank),
+        strings(&["2", "1", "1", "2", "1", "2", "1"])
+    );
+}
+
+#[test]
+fn rows_go_on_in_the_order_they_came() {
+    let rows = [batch(&[P, O])];
+    let out = window_rows(&rows, &[window(WindowFunction::RowNumber, &[0], &[])]).unwrap();
+    assert_eq!(cells(&out, 1), cells(&rows[0], 1));
+    assert_eq!(cells(&out, 0), cells(&rows[0], 0));
+}
+
+#[test]
+fn without_order_every_row_is_a_peer() {
+    let rows = [batch(&[P, O])];
+    let rank = run(&rows, window(WindowFunction::Rank, &[0], &[])).1;
+    assert_eq!(rank, strings(&["1"; 7]));
+}
+
+#[test]
+fn sums_and_counts_end_at_the_partition_the_peers_or_the_row() {
+    // Values: NULL in one row of partition 1.
+    let v: &[Option<i64>] = &[Some(10), Some(20), None, Some(4), Some(1), Some(2), Some(8)];
+    let rows = [batch(&[P, O, v])];
+    let sum = |frame, order: &[SortKey]| {
+        run(
+            &rows,
+            window(aggregate(AggKind::Sum, Some(2), frame), &[0], order),
+        )
+        .1
+    };
+    assert_eq!(
+        sum(Frame::Partition, &[]),
+        strings(&["11", "22", "11", "12", "11", "22", "12"])
+    );
+    // Partition 1 by O ascending: 5 (10), then the peers 7 (NULL) and 7 (1).
+    let up = [key(1, false)];
+    assert_eq!(
+        sum(Frame::Peers, &up),
+        strings(&["10", "20", "11", "4", "11", "22", "12"])
+    );
+    // Row by row the tied 7s keep the order they came: NULL, then 1.
+    assert_eq!(
+        sum(Frame::Row, &up),
+        strings(&["10", "20", "10", "4", "11", "22", "12"])
+    );
+    let count = |kind, column| {
+        let function = aggregate(kind, column, Frame::Row);
+        run(&rows, window(function, &[0], &up)).1
+    };
+    assert_eq!(
+        count(AggKind::CountStar, None),
+        strings(&["1", "1", "2", "1", "3", "2", "2"])
+    );
+    assert_eq!(
+        count(AggKind::Count, Some(2)),
+        strings(&["1", "1", "1", "1", "2", "2", "2"])
+    );
+}
+
+#[test]
+fn a_frame_of_nulls_sums_to_null_and_averages_to_null() {
+    let v: &[Option<i64>] = &[None, Some(3), None, Some(4)];
+    let p: &[Option<i64>] = &[Some(1), Some(1), Some(2), Some(2)];
+    let rows = [batch(&[p, v])];
+    let over = |kind| {
+        let function = aggregate(kind, Some(1), Frame::Row);
+        run(&rows, window(function, &[0], &[])).1
+    };
+    assert_eq!(over(AggKind::Sum), strings(&["NULL", "3", "NULL", "4"]));
+    assert_eq!(over(AggKind::Avg), strings(&["NULL", "3", "NULL", "4"]));
+    let avg = aggregate(AggKind::Avg, Some(1), Frame::Partition);
+    assert_eq!(
+        run(&rows, window(avg, &[], &[])).1,
+        strings(&["3.5", "3.5", "3.5", "3.5"])
+    );
+}
+
+#[test]
+fn an_integer_sum_past_i64_is_exact_text() {
+    let v: &[Option<i64>] = &[Some(i64::MAX), Some(i64::MAX)];
+    let rows = [batch(&[v])];
+    let sum = aggregate(AggKind::Sum, Some(0), Frame::Partition);
+    assert_eq!(
+        run(&rows, window(sum, &[], &[])).1,
+        strings(&["18446744073709551614"; 2])
+    );
+}
+
+#[test]
+fn partitions_of_one_row_and_rows_over_batches() {
+    let a = batch(&[&[Some(1), Some(2)], &[Some(5), Some(6)]]);
+    let b = batch(&[&[Some(3), Some(1)], &[Some(7), Some(4)]]);
+    let (ids, numbers) = run(
+        &[a, b],
+        window(WindowFunction::RowNumber, &[0], &[key(1, false)]),
+    );
+    assert_eq!(ids, strings(&["1", "2", "3", "1"]));
+    assert_eq!(numbers, strings(&["2", "1", "1", "1"]));
+}
+
+#[test]
+fn rows_a_selection_drops_are_in_no_partition() {
+    let mut rows = batch(&[&[Some(1), Some(1), Some(1)], &[Some(1), Some(2), Some(3)]]);
+    let mut mask = SelectionMask::with_rows(3);
+    mask.set_selected(0, true);
+    mask.set_selected(2, true);
+    rows.set_selection_mask(mask);
+    let (keys, numbers) = run(
+        &[rows],
+        window(WindowFunction::RowNumber, &[0], &[key(1, false)]),
+    );
+    assert_eq!(keys, strings(&["1", "1"]));
+    assert_eq!(numbers, strings(&["1", "2"]));
+}
+
+#[test]
+fn no_selected_row_gives_no_row() {
+    let mut rows = batch(&[&[Some(1), Some(2)]]);
+    rows.set_selection_mask(SelectionMask::with_rows(2));
+    let out = window_rows(&[rows], &[window(WindowFunction::Rank, &[0], &[])]).unwrap();
+    assert_eq!(out.row_count(), 0);
+    assert!(cells(&out, 9).is_empty());
+}
+
+#[test]
+fn a_sum_of_text_is_refused() {
+    let mut rows = OwnedWcolBatch::empty();
+    rows.push_utf8_column(0, vec![0, 1], b"a".to_vec(), vec![1]);
+    rows.set_row_count(1).unwrap();
+    let sum = aggregate(AggKind::Sum, Some(0), Frame::Partition);
+    assert!(window_rows(std::slice::from_ref(&rows), &[window(sum, &[], &[])]).is_err());
+    let count = aggregate(AggKind::Count, Some(0), Frame::Partition);
+    assert_eq!(run(&[rows], window(count, &[], &[])).1, strings(&["1"]));
+}

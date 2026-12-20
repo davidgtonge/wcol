@@ -2,7 +2,9 @@
 //! syntax, which knows nothing of the table's columns. Each rewrite gives what the query asked,
 //! NULLs included, in a form the planner already runs: no rewrite adds work per row.
 
-use super::{AggFn, Answer, BinOp, Expr, Ident, OrderItem, PlanError, Query, SelectItem, Subquery};
+use super::{
+    AggFn, Answer, BinOp, Expr, Ident, OrderItem, PlanError, Query, SelectItem, Subquery, Window,
+};
 use wcol_predicate::CmpOp;
 
 /// What a query reads, as its names name it.
@@ -372,6 +374,19 @@ fn lower_term<'a>(expr: &Expr<'a>, names: Names<'_, 'a>) -> Result<Expr<'a>, Pla
                 .collect::<Result<_, PlanError>>()?,
             otherwise: otherwise.as_deref().map(boxed).transpose()?,
         },
+        Expr::Window(window) => Expr::Window(Box::new(Window {
+            function: lower(&window.function)?,
+            partition: all(&window.partition)?,
+            order: (window.order.iter())
+                .map(|item| {
+                    Ok(OrderItem {
+                        expr: lower(&item.expr)?,
+                        desc: item.desc,
+                    })
+                })
+                .collect::<Result<_, PlanError>>()?,
+            frame: window.frame,
+        })),
     })
 }
 

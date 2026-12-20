@@ -341,8 +341,16 @@ pub fn scan_output(
                 partition_columns: partition_columns.clone(),
             },
         ),
-        // Sort keys must reach the root, which projects after it sorts.
-        Shape::Rows { sort, limit, .. } => rows(&None, top_k(sort, *limit), RowSend::Coordinator),
+        // Sort keys must reach the root, which projects after it sorts. A window reads every row.
+        Shape::Rows {
+            windows,
+            sort,
+            limit,
+            ..
+        } => {
+            let top_k = top_k(sort, *limit).filter(|_| windows.is_empty());
+            rows(&None, top_k, RowSend::Coordinator)
+        }
         Shape::RangeSort { sort, splits, .. } => rows(
             &None,
             None,

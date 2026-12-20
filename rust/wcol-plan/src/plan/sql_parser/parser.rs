@@ -680,11 +680,13 @@ impl<'a> Parser<'a> {
                     let from = self.cur.kind == TokKind::Ident;
                     let args = if id.0.eq_ignore_ascii_case("extract") && from {
                         self.parse_extract_args()?
+                    } else if self.cur.kind == TokKind::RParen {
+                        Vec::new()
                     } else {
                         self.parse_expr_list()?
                     };
                     self.expect(TokKind::RParen)?;
-                    Ok(Expr::Call { name: id, args })
+                    self.parse_over(Expr::Call { name: id, args })
                 } else if self.eat(TokKind::Dot)? {
                     Ok(Expr::Qualified {
                         table: id,
@@ -724,7 +726,10 @@ impl<'a> Parser<'a> {
             | TokKind::KwAvg
             | TokKind::KwMin
             | TokKind::KwMax
-            | TokKind::KwApproxCountDistinct => self.parse_aggregate(),
+            | TokKind::KwApproxCountDistinct => {
+                let aggregate = self.parse_aggregate()?;
+                self.parse_over(aggregate)
+            }
 
             TokKind::LParen => {
                 self.bump()?;
@@ -809,6 +814,76 @@ impl<'a> Parser<'a> {
             func,
             distinct,
             arg: Box::new(arg),
+        })
+    }
+
+    /// `function`, or the window `function OVER ([PARTITION BY ...] [ORDER BY ...] [frame])`.
+    fn parse_over(&mut self, function: Expr<'a>) -> PResult<Expr<'a>> {
+        if !self.eat_ident_word("OVER")? {
+            return Ok(function);
+        }
+        self.grow()?;
+        self.expect(TokKind::LParen)?;
+        let partition = match self.eat_ident_word("PARTITION")? {
+            true => {
+                self.expect(TokKind::KwBy)?;
+                self.parse_expr_list()?
+            }
+            false => Vec::new(),
+        };
+        let order = match self.eat(TokKind::KwOrder)? {
+            true => {
+                self.expect(TokKind::KwBy)?;
+                self.parse_order_list()?
+            }
+            false => Vec::new(),
+        };
+        let rows = self.eat_ident_word("ROWS")?;
+        let frame = if rows || self.eat_ident_word("RANGE")? {
+            let (start, end) = match self.eat(TokKind::KwBetween)? {
+                true => {
+                    let start = self.parse_frame_bound()?;
+                    self.expect(TokKind::KwAnd)?;
+                    (start, self.parse_frame_bound()?)
+                }
+                false => (self.parse_frame_bound()?, FrameBound::CurrentRow),
+            };
+            Some(WindowFrame { rows, start, end })
+        } else {
+            None
+        };
+        self.expect(TokKind::RParen)?;
+        Ok(Expr::Window(Box::new(Window {
+            function,
+            partition,
+            order,
+            frame,
+        })))
+    }
+
+    /// `UNBOUNDED PRECEDING`, `n PRECEDING`, `CURRENT ROW`, `n FOLLOWING` or
+    /// `UNBOUNDED FOLLOWING`.
+    fn parse_frame_bound(&mut self) -> PResult<FrameBound> {
+        let at = self.cur.start;
+        if self.eat_ident_word("CURRENT")? {
+            self.expect_ident_word("ROW")?;
+            return Ok(FrameBound::CurrentRow);
+        }
+        let rows = match self.eat_ident_word("UNBOUNDED")? {
+            true => None,
+            false => Some(self.parse_u64()?),
+        };
+        Ok(match (rows, self.eat_ident_word("PRECEDING")?) {
+            (None, true) => FrameBound::UnboundedPreceding,
+            (Some(rows), true) => FrameBound::Preceding(rows),
+            (None, false) if self.eat_ident_word("FOLLOWING")? => FrameBound::UnboundedFollowing,
+            (Some(rows), false) if self.eat_ident_word("FOLLOWING")? => FrameBound::Following(rows),
+            _ => {
+                return Err(ParseError {
+                    msg: "expected PRECEDING or FOLLOWING",
+                    at,
+                })
+            }
         })
     }
 

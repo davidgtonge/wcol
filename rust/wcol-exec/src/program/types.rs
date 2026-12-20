@@ -225,6 +225,64 @@ pub struct SortKey {
     pub nulls_first: bool,
 }
 
+/// A column each row gains: `function` over the rows of its partition, those with its values of
+/// `partition`'s columns, in `order`. Rows tied on `order` are peers, which a rank and the
+/// default frame take as one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Window {
+    /// The id of the column it adds.
+    pub column: u32,
+    pub function: WindowFunction,
+    pub partition: Vec<u32>,
+    /// Each key a column of the rows.
+    pub order: Vec<SortKey>,
+}
+
+impl Window {
+    /// The columns it reads: its partition's, its order's and its aggregate's.
+    pub fn inputs(&self) -> impl Iterator<Item = u32> + '_ {
+        let ordered = self.order.iter().filter_map(|key| match key.target {
+            SortTarget::Column(column) => Some(column),
+            SortTarget::Aggregate(_) => None,
+        });
+        let aggregated = match self.function {
+            WindowFunction::Aggregate { column, .. } => column,
+            _ => None,
+        };
+        self.partition
+            .iter()
+            .copied()
+            .chain(ordered)
+            .chain(aggregated)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WindowFunction {
+    RowNumber,
+    Rank,
+    DenseRank,
+    /// `COUNT(*)`, without a column, or `COUNT`, `SUM` or `AVG` of `column`, over each row's
+    /// frame.
+    Aggregate {
+        kind: AggKind,
+        column: Option<u32>,
+        frame: Frame,
+    },
+}
+
+/// Where a row's frame ends. Each starts at its partition's first row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Frame {
+    /// At the partition's last row: a window without ORDER BY.
+    Partition,
+    /// At the row's last peer: ORDER BY's default, `RANGE BETWEEN UNBOUNDED PRECEDING AND
+    /// CURRENT ROW`.
+    Peers,
+    /// At the row: `ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW`.
+    Row,
+}
+
 /// Scan work one scan claims at run time: row groups whose fetches serve no other unit.
 /// A claimed unit is decoded by exactly that scan; the others skip it.
 #[derive(Clone, Debug, PartialEq, Eq)]

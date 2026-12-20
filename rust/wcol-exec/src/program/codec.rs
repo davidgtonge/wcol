@@ -5,7 +5,7 @@
 //! predicate has one encoding.
 
 use super::stream_program::{encode_catalog, PlanCursor};
-use super::types::{AggExpr, AggKind, SortKey, SortTarget};
+use super::types::{AggExpr, AggKind, Frame, SortKey, SortTarget, Window, WindowFunction};
 use wcol_aggregate::CountBound;
 use wcol_data::catalog::CatalogColumn;
 use wcol_data::error::{WcolError, WcolResult};
@@ -418,6 +418,70 @@ pub fn decode_sort_key(cur: &mut &[u8]) -> Result<SortKey, LogicalWireError> {
         target,
         descending,
         nulls_first,
+    })
+}
+
+pub fn encode_window(window: &Window, out: &mut Vec<u8>) {
+    push_u32(out, window.column);
+    match window.function {
+        WindowFunction::RowNumber => out.push(1),
+        WindowFunction::Rank => out.push(2),
+        WindowFunction::DenseRank => out.push(3),
+        WindowFunction::Aggregate {
+            kind,
+            column,
+            frame,
+        } => {
+            out.push(4);
+            encode_agg_kind(kind, out);
+            out.push(u8::from(column.is_some()));
+            push_u32(out, column.unwrap_or(0));
+            out.push(match frame {
+                Frame::Partition => 1,
+                Frame::Peers => 2,
+                Frame::Row => 3,
+            });
+        }
+    }
+    push_u32(out, window.partition.len() as u32);
+    for column in &window.partition {
+        push_u32(out, *column);
+    }
+    push_u32(out, window.order.len() as u32);
+    for key in &window.order {
+        encode_sort_key(key, out);
+    }
+}
+
+pub fn decode_window(cur: &mut &[u8]) -> Result<Window, LogicalWireError> {
+    let column = read_u32(cur)?;
+    let function = match read_u8(cur)? {
+        1 => WindowFunction::RowNumber,
+        2 => WindowFunction::Rank,
+        3 => WindowFunction::DenseRank,
+        4 => {
+            let kind = decode_agg_kind(cur)?;
+            let present = read_u8(cur)? != 0;
+            let column = read_u32(cur)?;
+            let frame = match read_u8(cur)? {
+                1 => Frame::Partition,
+                2 => Frame::Peers,
+                3 => Frame::Row,
+                _ => return Err(LogicalWireError::UnknownTag),
+            };
+            WindowFunction::Aggregate {
+                kind,
+                column: present.then_some(column),
+                frame,
+            }
+        }
+        _ => return Err(LogicalWireError::UnknownTag),
+    };
+    Ok(Window {
+        column,
+        function,
+        partition: read_list(cur, read_u32)?,
+        order: read_list(cur, decode_sort_key)?,
     })
 }
 

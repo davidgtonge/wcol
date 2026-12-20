@@ -12,7 +12,9 @@ use std::collections::BTreeMap;
 
 use thiserror::Error;
 
-use wcol_exec::program::types::{AggExpr, AggKind, GroupValue, NodeId, SortKey, SortTarget};
+use wcol_exec::program::types::{
+    AggExpr, AggKind, GroupValue, NodeId, SortKey, SortTarget, Window,
+};
 use wcol_exec::tasks::scan::program::ingest::{IngestGroup, IngestGroupChunk};
 use wcol_predicate::{Literal, Predicate};
 

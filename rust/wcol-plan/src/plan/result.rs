@@ -4,7 +4,7 @@
 //! (keys at columns `0..k`, aggregates at `k + i`, then the values computed from them), and
 //! runs the plan's sort and limit. Its row frames come back to the coordinator, which prints
 //! them under these names ([`wcol_exec::tasks::finalise::json`]). Nothing here orders, windows
-//! or merges anything.
+//! or merges anything: a row root's steps name the windows it computes.
 
 use crate::plan::column_types::print;
 use crate::plan::logical::Limit;
@@ -13,7 +13,7 @@ use crate::plan::sql_parser::{OutputItem, OutputSource};
 use wcol_data::catalog::CatalogColumn;
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_data::{OwnedWcolBatch, RowBatchWcsEgress, RowBatchWcsIngress, WcolColumn};
-use wcol_exec::program::types::{AggKind, GroupValue};
+use wcol_exec::program::types::{AggKind, GroupValue, Window, WindowFunction};
 use wcol_exec::program::types::{SortKey, SortTarget};
 use wcol_exec::tasks::finalise::coordinator::{CoordinatorStep, ExportColumn};
 use wcol_exec::tasks::finalise::json::{Print, ResultColumn};
@@ -78,26 +78,79 @@ fn order_steps(sort: Vec<SortKey>, limit: Option<Limit>) -> Vec<CoordinatorStep>
     sort.into_iter().chain(limit).collect()
 }
 
-/// A row root's steps: `sort`, `limit` and `project` over the rows it gathers, then for a
-/// Parquet `sink` the file of the projected columns, or of every scanned column of `columns`
-/// without a projection, as `catalog` types them.
+/// A row root's steps: its `windows`, then `sort`, `limit` and `project` over the rows it
+/// gathers, then its Parquet file, if it writes one ([`row_file`]).
 pub fn row_steps(
+    windows: &[Window],
     sort: &[SortKey],
     limit: Option<Limit>,
     project: Option<&[u32]>,
-    sink: Sink,
-    columns: &[u32],
-    catalog: &[CatalogColumn],
-) -> WcolResult<Vec<CoordinatorStep>> {
-    let mut steps = order_steps(sort.to_vec(), limit);
+    file: Option<CoordinatorStep>,
+) -> Vec<CoordinatorStep> {
+    let windows = (!windows.is_empty()).then(|| CoordinatorStep::Window(windows.to_vec()));
+    let mut steps: Vec<_> = windows.into_iter().collect();
+    steps.extend(order_steps(sort.to_vec(), limit));
     steps.extend(project.map(|project| CoordinatorStep::Project(project.to_vec())));
-    if let Sink::Parquet { row_group_rows } = sink {
-        steps.push(CoordinatorStep::Parquet {
-            target_row_group_rows: row_group_rows,
-            columns: export_columns_of(project.unwrap_or(columns), catalog)?,
-        });
-    }
-    Ok(steps)
+    steps.extend(file);
+    steps
+}
+
+/// A row root's Parquet file for a Parquet `sink`, of columns `ids`: a scanned one as `catalog`
+/// types it, a window's as its function makes it, named as `results` names it.
+pub fn row_file(
+    sink: Sink,
+    ids: &[u32],
+    catalog: &[CatalogColumn],
+    windows: &[Window],
+    results: &[ResultColumn],
+) -> WcolResult<Option<CoordinatorStep>> {
+    let Sink::Parquet { row_group_rows } = sink else {
+        return Ok(None);
+    };
+    let columns = ids.iter().map(
+        |&id| match windows.iter().find(|window| window.column == id) {
+            Some(window) => window_export(window, catalog, results),
+            None => export_column(id, catalog),
+        },
+    );
+    Ok(Some(CoordinatorStep::Parquet {
+        target_row_group_rows: row_group_rows,
+        columns: columns.collect::<WcolResult<_>>()?,
+    }))
+}
+
+/// The Parquet column of `window`: a rank or count is INT64, an integer SUM too, other SUMs
+/// and AVG are DOUBLE, and a SUM or AVG of no value is NULL.
+fn window_export(
+    window: &Window,
+    catalog: &[CatalogColumn],
+    results: &[ResultColumn],
+) -> WcolResult<ExportColumn> {
+    use wcol_parquet::physical_type::{is_integer, DOUBLE, INT64};
+    let integer = |column: u32| catalog.get(column as usize).map(|c| is_integer(c.physical));
+    let (physical, optional) = match window.function {
+        WindowFunction::Aggregate {
+            kind: AggKind::Sum,
+            column: Some(column),
+            ..
+        } if integer(column) == Some(true) => (INT64, true),
+        WindowFunction::Aggregate {
+            kind: AggKind::Sum | AggKind::Avg,
+            ..
+        } => (DOUBLE, true),
+        _ => (INT64, false),
+    };
+    let result = results.iter().find(|result| result.column == window.column);
+    Ok(ExportColumn {
+        name: result
+            .ok_or("a window is not a result column")?
+            .name
+            .clone(),
+        optional,
+        physical,
+        type_length: 0,
+        date: false,
+    })
 }
 
 /// The finalizer's steps for an aggregate: the truth HAVING keeps its groups by, when a count
@@ -243,20 +296,21 @@ pub(crate) fn export_columns_of(
     ids: &[u32],
     catalog: &[CatalogColumn],
 ) -> WcolResult<Vec<ExportColumn>> {
-    ids.iter()
-        .map(|id| {
-            let column = catalog
-                .get(*id as usize)
-                .ok_or_else(|| format!("export column {id} is not in the catalog"))?;
-            Ok(ExportColumn {
-                name: column.name.clone(),
-                optional: column.max_def > 0,
-                physical: column.physical,
-                type_length: column.type_length,
-                date: exports_date(&column.name, print(column.logical))?,
-            })
-        })
-        .collect()
+    ids.iter().map(|&id| export_column(id, catalog)).collect()
+}
+
+/// The Parquet column of catalog column `id`, under its catalog name.
+fn export_column(id: u32, catalog: &[CatalogColumn]) -> WcolResult<ExportColumn> {
+    let column = catalog
+        .get(id as usize)
+        .ok_or_else(|| format!("export column {id} is not in the catalog"))?;
+    Ok(ExportColumn {
+        name: column.name.clone(),
+        optional: column.max_def > 0,
+        physical: column.physical,
+        type_length: column.type_length,
+        date: exports_date(&column.name, print(column.logical))?,
+    })
 }
 
 /// Whether a column printing as `print` exports as a DATE. The Parquet writer annotates no

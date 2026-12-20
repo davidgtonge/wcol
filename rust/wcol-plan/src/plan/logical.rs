@@ -2,11 +2,11 @@
 
 use wcol_aggregate::CountBound;
 use wcol_exec::program::compute::Computed;
-use wcol_exec::program::types::{AggExpr, GroupValue, SortKey};
+use wcol_exec::program::types::{AggExpr, GroupValue, SortKey, Window};
 use wcol_predicate::Predicate;
 
-/// What a query asks of one table: a scan, its filter, its rows' projection or an aggregate,
-/// then a sort and a limit, each at most once and in that order. Byte offsets and node ids are
+/// What a query asks of one table: a scan, its filter, its rows' windows and projection or an
+/// aggregate, then a sort and a limit, each at most once and in that order. Byte offsets and node ids are
 /// not representable here.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WcolLogicalPlan {
@@ -26,8 +26,12 @@ pub struct WcolLogicalPlan {
 /// What a query makes of its filtered rows.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Body {
-    /// The rows themselves: projected to `project`'s columns, or as the scan reads them.
-    Rows { project: Option<Vec<u32>> },
+    /// The rows themselves, each with a column for each of `windows`, computed over them all
+    /// before the sort: projected to `project`'s columns, or as the scan reads them.
+    Rows {
+        project: Option<Vec<u32>>,
+        windows: Vec<Window>,
+    },
     /// A row for each group of `group_by`'s values; one row when there are no keys.
     Aggregate(Aggregate),
 }
@@ -69,7 +73,7 @@ impl WcolLogicalPlan {
 
     pub fn project(&self) -> Option<&[u32]> {
         match &self.body {
-            Body::Rows { project } => project.as_deref(),
+            Body::Rows { project, .. } => project.as_deref(),
             Body::Aggregate(_) => None,
         }
     }

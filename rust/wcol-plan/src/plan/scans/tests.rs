@@ -343,6 +343,7 @@ fn rows_go_where_the_plan_sends_them() {
         other => panic!("{other:?}"),
     };
     let at_root = |sort: Vec<SortKey>, limit| Shape::Rows {
+        windows: Vec::new(),
         sort,
         limit,
         project: Some(vec![1]),

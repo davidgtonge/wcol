@@ -590,6 +590,22 @@ fail first at an end gone (`Slot::take_task`,
     the 43 queries);
   - on full hits within 4 GiB, by 14–54% on Q4, Q8, Q9, Q13 and Q16: Q4 from 1.16 to
     1.78 GiB, Q16 from 2.44 to 3.06 GiB, against engine peaks of 1.33 and 2.55 GiB.
+- **The allocator gives back what it frees at once, and takes no huge pages** (2026-12-20,
+  `alloc_track::keep_resident_to_heap`, first in each native binary's `main`), so that what the
+  OS charges the process is its budget and a small fixed overhead. mimalloc 3 purges a freed
+  span a second after it is freed (`purge_delay`), and on Linux its arenas take transparent
+  huge pages: a touched 4 KiB holds 2 MiB, and a purge inside a huge page frees nothing until
+  the kernel splits it. No reservation counts either: on full hits under a cgroup's 256 MiB
+  `memory.max`, at a 192 MiB budget and four workers, the OOM killer stopped eleven queries at
+  251 to 255 MiB of anonymous memory (Hetzner AX41, `be427e7a`). On arm64 Linux, on the 2M
+  sample at the same budget:
+  - before, nine of the 43 queries' anonymous memory passed the budget itself, Q33 at 270 MiB
+    against an engine peak of 178, all of it in huge pages, and up to 109 MiB over what the
+    host reserved (Q36); its geometric mean over the 43 was 116 MiB;
+  - after, no query's passes what the host reserved by more than 5 MiB, the process before its
+    run (Q0, answered from the footer); the geometric mean is 38 MiB. Of that 5 MiB, stacks,
+    the binary's data and glibc's heap take 1 MiB, and the rest is mimalloc's;
+  - the speed gate's instructions are unchanged, within 0.1%.
 - **Spill is on disk, not in engine memory.** It is reported as bytes spilled, apart from the
   budget.
 - **A task's memory goes when it ends.** Its session, edge ends and spill file are dropped, and

@@ -136,8 +136,10 @@ jobs:
             echo "Memory: $(free -b | awk '/^Mem:/ { printf "%.1f GiB", $2 / 2^30 }')"
             echo "Kernel: $(uname -r)"
             echo "Disk: $(df -h --output=source,size,avail "$GITHUB_WORKSPACE" | tail -n 1)"
-            echo "Threads: ${THREADS:-every engine's default ($(nproc))}; cores $CPUS"
-            echo "Memory limit: ${MEMORY_GIB:+$MEMORY_GIB GiB for every engine that takes one}${MEMORY_GIB:-every engine's default}"
+            if [ -n "$THREADS" ]; then threads="$THREADS for every engine"; else threads="each engine's default"; fi
+            if [ -n "$MEMORY_GIB" ]; then memory="$MEMORY_GIB GiB for every engine that takes one"; else memory="each engine's default"; fi
+            echo "Threads: $threads, on cores $CPUS"
+            echo "Memory limit: $memory"
             echo "Run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
           } | tee "$OUT/machine.txt"
       - name: ClickBench
@@ -206,6 +208,7 @@ jobs:
           name: datafusion-cli-${{ matrix.arch }}
           path: ${{ github.workspace }}/../ClickBench/datafusion/arrow-datafusion/target/release
       - name: Install
+        id: install
         run: |
           datafusion=$CB/datafusion/arrow-datafusion/target/release/datafusion-cli
           chmod +x "$datafusion" 2> /dev/null || true
@@ -230,49 +233,51 @@ jobs:
           } | tee "$OUT/versions.txt"
           [ ! -d "$CB/polars/myenv" ] || "$CB/polars/myenv/bin/pip" freeze > "$OUT/polars-freeze.txt"
       - name: native_bench
+        id: native_bench
         if: contains(inputs.engines, 'wcol')
         working-directory: rust
         run: |
           cargo build --release --locked -p wcol --features native,alloc-track-native --bin native_bench
           cp target/release/native_bench "$RUNNER_TEMP/native_bench"
           rm -rf target
-      # One engine at a time, each on the machine alone, in this order.
+      # One engine at a time, each on the machine alone, in this order; one that fails does not
+      # stop the next, but nothing runs if the setup failed.
       - name: WCOL
-        if: ${{ !cancelled() && contains(inputs.engines, 'wcol') }}
+        if: ${{ !cancelled() && steps.install.outcome == 'success' && contains(inputs.engines, 'wcol') }}
         run: taskset -c "$CPUS" scripts/cold-bench/engine.sh "$CB" wcol "$MACHINE" "$OUT"
       - name: WCOL's cold runs, split
-        if: ${{ !cancelled() && contains(inputs.engines, 'wcol') }}
+        if: ${{ !cancelled() && steps.native_bench.outcome == 'success' }}
         run: |
           # shellcheck disable=SC2086
           taskset -c "$CPUS" scripts/cold-bench/wcol-split.sh "$CB" "$RUNNER_TEMP/native_bench" "$OUT/wcol-split.jsonl" $NATIVE_BENCH_FLAGS
       - name: DuckDB (Parquet, single)
-        if: ${{ !cancelled() && contains(inputs.engines, 'duckdb-parquet') }}
+        if: ${{ !cancelled() && steps.install.outcome == 'success' && contains(inputs.engines, 'duckdb-parquet') }}
         run: taskset -c "$CPUS" scripts/cold-bench/engine.sh "$CB" duckdb-parquet "$MACHINE" "$OUT"
       - name: ClickHouse (Parquet, single)
-        if: ${{ !cancelled() && contains(inputs.engines, 'clickhouse-parquet') }}
+        if: ${{ !cancelled() && steps.install.outcome == 'success' && contains(inputs.engines, 'clickhouse-parquet') }}
         run: taskset -c "$CPUS" scripts/cold-bench/engine.sh "$CB" clickhouse-parquet "$MACHINE" "$OUT"
       - name: Polars
-        if: ${{ !cancelled() && contains(inputs.engines, 'polars') }}
+        if: ${{ !cancelled() && steps.install.outcome == 'success' && contains(inputs.engines, 'polars') }}
         run: taskset -c "$CPUS" scripts/cold-bench/engine.sh "$CB" polars "$MACHINE" "$OUT"
       - name: DataFusion
-        if: ${{ !cancelled() && contains(inputs.engines, 'datafusion') }}
+        if: ${{ !cancelled() && steps.install.outcome == 'success' && contains(inputs.engines, 'datafusion') }}
         run: |
           [ -x "$CB/datafusion/arrow-datafusion/target/release/datafusion-cli" ] || exit 0
           taskset -c "$CPUS" scripts/cold-bench/engine.sh "$CB" datafusion "$MACHINE" "$OUT"
       - uses: actions/setup-node@v4
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         with:
           node-version: 22
           cache: npm
       - name: Answers against DuckDB
-        if: ${{ !cancelled() && contains(inputs.engines, 'wcol') }}
+        if: ${{ !cancelled() && steps.install.outcome == 'success' && contains(inputs.engines, 'wcol') }}
         env:
           ORACLE_MEMORY: 10GB
         run: |
           npm ci
           npx tsx scripts/clickbench-entry/answers.ts "$CB/wcol" "$OUT/answers.jsonl" | tee "$OUT/answers.txt"
       - name: Report
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         run: |
           [ -d node_modules ] || npm ci
           for system in ${ENGINES//,/ }; do

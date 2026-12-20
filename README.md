@@ -474,7 +474,7 @@ cargo run --release -p wcol --features native --bin native_run -- \
   --memory 1073741824
 ```
 
-The answer prints as JSON, and the time goes to stderr. `--threads` sets the workers (one a core by default; `0` runs on one thread), and `--memory` the budget in bytes; without it, the run has no limit. A plan whose floors exceed the budget is refused before it starts. Add `--features native,gzip` to read gzip pages.
+The answer prints as JSON, and then the time goes to stderr: from opening the file, through reading its footer, to the answer written. `--threads` sets the workers (one a core by default; `0` runs on one thread), and `--memory` the budget in bytes (three quarters of the machine's physical memory by default). A plan whose floors exceed the budget is refused before it starts. Add `--features native,gzip` to read gzip pages. ClickBench's entry, `clickbench/wcol`, runs it a process a query with these defaults.
 
 ### Run a query in a web page
 

@@ -78,7 +78,7 @@ fn parse_args() -> Result<Args, String> {
 
 fn run(args: &Args) -> Result<String, String> {
     let file = File::open(&args.path).map_err(|err| format!("{}: {err}", args.path))?;
-    let body = json_body(&args.table, &args.sql, ROW_CAP, &Map::new());
+    let body = json_body(&args.table, &args.sql, ROW_CAP, args.budget, &Map::new());
     let request = PlanRequest {
         max_nodes: args.nodes,
         batch_rows: BATCH_ROWS,

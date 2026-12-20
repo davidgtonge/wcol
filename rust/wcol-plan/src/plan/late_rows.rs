@@ -370,6 +370,9 @@ fn read_back_scans(
     let holders = (winners.len() as u32).clamp(1, share);
     let mut group_config = config.clone();
     group_config.max_nodes = holders;
+    group_config.scans_memory = config
+        .scans_memory
+        .map(|memory| memory / groups.len().max(1));
     let mut nodes: Vec<NodeProgram> = Vec::new();
     for (index, group) in groups.into_iter().enumerate() {
         let logical = query.read_back(&group, ids);

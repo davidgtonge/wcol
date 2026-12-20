@@ -93,10 +93,18 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
     ("DISTINCT ON", &["G26"]),
     ("NULLS FIRST and NULLS LAST", &["O11", "O12"]),
     (
-        "subqueries, CTEs, joins, set operations, window functions and PIVOT",
+        "a CTE or derived table that groups its rows, and subqueries in expressions",
         &[
-            "F32", "S01", "S02", "S03", "S04", "S05", "S06", "S07", "S08", "S09", "S10", "S11",
-            "S12", "S13", "S14", "S23", "S24",
+            "F32", "S02", "S03", "S36", "S37", "S38", "S39", "S40", "S41", "S42", "S43", "S44",
+            "S45", "S47",
+        ],
+    ),
+    (
+        "joins, set operations, window functions, PIVOT, UNNEST, recursive CTEs, EXISTS and \
+         correlated subqueries",
+        &[
+            "S04", "S05", "S06", "S07", "S08", "S09", "S10", "S11", "S12", "S13", "S14", "S23",
+            "S24", "S35", "S48",
         ],
     ),
     (

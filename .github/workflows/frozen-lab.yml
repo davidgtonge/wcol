@@ -36,9 +36,10 @@ jobs:
       HITS_URL: https://datasets.clickhouse.com/hits_compatible/hits.parquet
       CB: https://raw.githubusercontent.com/ClickHouse/ClickBench/02db0414c11dc80c7cdacdfd8825e830b7662b73
       # The lab's queries, then low-cardinality controls.
-      QUERIES: Q4,Q8,Q9,Q15,Q32,Q33,Q35,Q7,Q10,Q27,Q30,Q36,Q40,Q42
-      # The config set this push measures (run 1: configs.txt, every mode; run 2: the L1d-capped combiner).
-      CONFIG_SET: configs-l1.txt
+      QUERIES: Q4,Q8,Q9,Q15,Q32,Q33,Q35,Q7,Q10,Q27,Q30,Q36,Q40,Q42,Q13,Q17,Q34
+      # The config set this push measures (run 1: configs.txt, every mode; run 2: configs-l1.txt,
+      # the L1d-capped combiner; run 3: configs-capped.txt, reducers staged by key).
+      CONFIG_SET: configs-capped.txt
       # ClickHouse ran in run 1 (50595545002); 1 runs it again.
       CH_STEP: "0"
     steps:
@@ -79,7 +80,7 @@ jobs:
           SPILL_ROOT: ${{ runner.temp }}/spill
           PERF_EVENTS: ${{ matrix.events }}
           RUNS: "3"
-          REPS: "1"
+          REPS: "2"
         run: CONFIGS="$(cat "scripts/frozen-lab/$CONFIG_SET")" bash scripts/frozen-lab/run.sh "$RUNNER_TEMP/hits.parquet" lab-out
       - name: ClickHouse (as ClickBench's clickhouse-parquet)
         if: ${{ !cancelled() && env.CH_STEP == '1' }}

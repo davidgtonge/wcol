@@ -1,0 +1,5 @@
+main|WCOL_LAB_COMBINE=adaptive WCOL_LAB_REDUCE=today|
+defer64k|WCOL_LAB_REDUCE=deferred:65536|
+capped16k|WCOL_LAB_REDUCE=capped:16384|
+capped64k|WCOL_LAB_REDUCE=capped:65536|
+capped256k|WCOL_LAB_REDUCE=capped:262144|

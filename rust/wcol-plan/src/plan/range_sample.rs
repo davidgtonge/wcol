@@ -82,9 +82,11 @@ fn scalar_at_quantile(
         metadata.leaf_max_i64.get(column).and_then(|v| *v),
     ) {
         if max >= min {
-            let span = max - min;
-            let value = min.saturating_add((span as f64 * t).floor() as i64);
-            return Ok(Literal::Int(value));
+            // The span of a column covering all of i64 needs u64; with t < 1 the offset stays
+            // within it, so the sample lands in min..=max.
+            let span = max.abs_diff(min);
+            let offset = ((span as f64 * t) as u64).min(span);
+            return Ok(Literal::Int(min.saturating_add_unsigned(offset)));
         }
     }
 
@@ -202,6 +204,27 @@ mod tests {
         assert_eq!(splits.len(), 2);
         assert_eq!(splits[0][0], Literal::Int(33));
         assert_eq!(splits[1][0], Literal::Int(66));
+    }
+
+    #[test]
+    fn a_column_spanning_all_of_i64_splits_evenly() {
+        let keys = vec![SortKey {
+            target: SortTarget::Column(0),
+            descending: false,
+            nulls_first: false,
+        }];
+        let splits = boundaries_from_catalog(&keys, 4, &catalog_int(i64::MIN, i64::MAX)).unwrap();
+        assert_eq!(splits.len(), 3);
+        for (quarter, split) in (1..).zip(&splits) {
+            let expected = i64::MIN as i128 + quarter * (1 << 62);
+            let Literal::Int(value) = split[0] else {
+                panic!("int split expected, got {split:?}")
+            };
+            assert!(
+                (value as i128 - expected).abs() < 1 << 52,
+                "{value} vs {expected}"
+            );
+        }
     }
 
     #[test]

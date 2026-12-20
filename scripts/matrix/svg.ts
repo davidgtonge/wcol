@@ -20,7 +20,7 @@ const STYLE = `
 .bg{fill:#ffffff;stroke:rgba(11,11,11,0.10)}
 .ink{fill:#191919}.ink2{fill:#666666}
 .grid{stroke:#e7e7e7;stroke-width:1}.axis{stroke:#c2c2c2;stroke-width:1}
-.cell-none{fill:#f3f3f3}.cell-ink-light{fill:#ffffff}.cell-ink-dark{fill:#191919}
+.cell-none{fill:#f3f3f3}.cell-ink-none{fill:#5c5c5c}.cell-ink-light{fill:#ffffff}.cell-ink-dark{fill:#191919}
 .e-wcol{--c:#257de0}.e-duckdb{--c:#f47230}.e-clickhouse{--c:#00b894}.e-polars{--c:#f2a600}.e-datafusion{--c:#ee7fac}
 .line{fill:none;stroke:var(--c);stroke-width:2;stroke-linejoin:round;stroke-linecap:round}
 .mark{fill:var(--c);stroke:#ffffff;stroke-width:2}.hollow{fill:#ffffff;stroke:var(--c);stroke-width:2}
@@ -32,7 +32,7 @@ text{font-family:system-ui,-apple-system,"Segoe UI",sans-serif;font-variant-nume
 .bg{fill:#191919;stroke:rgba(255,255,255,0.10)}
 .ink{fill:#efefef}.ink2{fill:#9c9c9c}
 .grid{stroke:#303030}.axis{stroke:#474747}
-.cell-none{fill:#262626}
+.cell-none{fill:#262626}.cell-ink-none{fill:#bdbdbd}
 .e-wcol{--c:#338ced}.e-duckdb{--c:#e76624}.e-clickhouse{--c:#00a888}.e-polars{--c:#d28e05}.e-datafusion{--c:#e24d8b}
 .mark{stroke:#191919}.hollow{fill:#191919}
 .ref{stroke:#666666}

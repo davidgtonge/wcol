@@ -319,7 +319,7 @@ export function chartC(points: readonly Point[]): Chart | null {
         const cls = ms === null ? "cell-none" : `s${bin(ms) + 1}`;
         parts.push(`<rect class="${cls}" x="${n(x + 0.5)}" y="${n(y + 0.5)}" width="${n(cellW - 1)}" height="${n(cellH - 1)}" rx="1.5">${tip}</rect>`);
         const mark = ms === null ? (FAILURE_MARK[record.status] ?? "?") : record.status === "incorrect_answer" ? "≠" : "";
-        if (mark) parts.push(text(x + cellW / 2, y + cellH - 2.5, mark, { cls: ms === null || bin(ms) < 3 ? "cell-ink-dark" : "cell-ink-light", size: 8, anchor: "middle" }));
+        if (mark) parts.push(text(x + cellW / 2, y + cellH - 2.5, mark, { cls: ms === null ? "cell-ink-none" : bin(ms) < 3 ? "cell-ink-dark" : "cell-ink-light", size: 8, anchor: "middle" }));
       });
     }
     return parts.join("");

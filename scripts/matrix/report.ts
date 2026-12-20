@@ -5,7 +5,8 @@
  *
  * Reads every `*.jsonl` under `benchmarks/results`, checks each record (`schema.ts`), and writes
  * `benchmarks/charts/<section>/*.svg` and `benchmarks/README.md`: a section a machine the matrix
- * ran on, and one for each imported run. Nothing is rerun, and the
+ * ran on, and one for each imported run, with `<section>.md` beside the results as its notes if
+ * there is one (what the records cannot say). Nothing is rerun, and the
  * same results give the same files byte for byte.
  */
 import fs from "node:fs";
@@ -114,6 +115,11 @@ function glance(group: readonly Point[]): string[] {
   });
 }
 
+const notesOf = (section: string): string[] => {
+  const file = path.join(resultsDir, `${section}.md`);
+  return fs.existsSync(file) ? [fs.readFileSync(file, "utf8").trim(), ""] : [];
+};
+
 const body: string[] = [];
 for (const section of sections) {
   const group = points.filter((point) => sectionOf(point) === section);
@@ -135,6 +141,7 @@ for (const section of sections) {
     "",
     `${cpus}.`,
     "",
+    ...notesOf(section),
     ...glance(group),
     ...methods.map((method) => `- ${method}`),
     "",

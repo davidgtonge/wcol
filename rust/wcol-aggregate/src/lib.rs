@@ -1001,7 +1001,10 @@ impl Reducer {
         let partitions = spill::most_partitions(&config.schema);
         // Lab (`WCOL_LAB_LZ4`): the LZ4 output and decode buffers, and the encoder's table.
         let lz4 = match spill::lab_lz4() {
-            true => run::zip_len(config.io_bytes) + config.io_bytes + run::LZ4_TABLE,
+            true => add(
+                add(run::zip_len(config.io_bytes), config.io_bytes)?,
+                run::LZ4_TABLE,
+            )?,
             false => 0,
         };
         add(

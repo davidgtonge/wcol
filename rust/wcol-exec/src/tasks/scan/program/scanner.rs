@@ -317,6 +317,18 @@ pub fn likely_scan(
     likely(footer, bounds(footer, reads)?)
 }
 
+/// Whether `scan` leaves its pages and dictionaries their footer bounds: it cannot then refuse
+/// one, whatever pages its file's writer made.
+pub fn at_bounds(footer: &ScanFooter, scan: &ScannerSettings) -> Result<bool, Unscannable> {
+    let reads = Reads {
+        window: 1,
+        read_bytes: scan.read_bytes,
+        gap_bytes: scan.gap_bytes,
+    };
+    let bounds = bounds(footer, reads)?;
+    Ok(scan.page_bytes >= bounds.page_bytes && scan.dictionary_bytes >= bounds.dictionary_bytes)
+}
+
 /// A scan of `footer` with its pages and dictionaries at the footer's bounds
 /// ([`footer_budgets`]), and the reads it needs within those given ([`fit_reads`]).
 fn bounds(footer: &ScanFooter, reads: Reads) -> Result<ScannerSettings, Unscannable> {

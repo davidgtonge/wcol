@@ -18,8 +18,8 @@ use crate::plan::execution_graph::{build_row_graph, row_root_program, ExecutionP
 use crate::plan::logical::{Body, Limit, WcolLogicalPlan};
 use crate::plan::physical_plan::PhysicalPlannerConfig;
 use crate::plan::query_dispatch::{
-    likely_floor, lower_rows, node_programs, plan_sql, same_schema, scan_graph, scans_whole,
-    NodeProgram, Sql, Table,
+    likely_floor, lower_rows, node_programs, plan_sql, same_schema, scan_floor, scan_graph,
+    scans_at_bounds, scans_whole, NodeProgram, Sql, Table,
 };
 use crate::plan::result::{export_columns_of, i64_column_values, row_result_columns};
 use crate::plan::sql_parser::OutputItem;
@@ -390,23 +390,26 @@ fn read_back_scans(
             })
             .collect::<WcolResult<Vec<_>>>()
     };
-    // And the scans' memory, in proportion to what each group's scans likely need
-    // (`likely_floor`): thirty small columns need several times what one text column does.
-    // That is read off the scans planned with even shares, as only a planned scan has a floor.
+    // And the scans' memory: evenly, then, where that leaves some groups' scans short of their
+    // footer bounds, by need. A group at its bounds keeps what its scans were planned in, as a
+    // file whose writer made a page a chunk needs its bounds; the others share the rest in
+    // proportion to what their scans likely need (`likely_floor`): one text column needs a
+    // fraction of what thirty small ones do.
     let even = config
         .scans_memory
         .map(|memory| memory / plans.len().max(1));
     let mut planned = programs(&|_| even)?;
-    if let Some(memory) = config.scans_memory {
-        let likely: Option<Vec<usize>> = planned
-            .iter()
-            .map(|nodes| nodes.iter().map(|node| likely_floor(&node.program)).sum())
-            .collect();
-        if let Some(likely) = likely {
-            let all = likely.iter().sum::<usize>().max(1) as u128;
-            let by_need =
-                |index: usize| Some((memory as u128 * likely[index] as u128 / all) as usize);
-            planned = programs(&by_need)?;
+    let needs: Option<Vec<Need>> = planned.iter().map(|nodes| need(nodes)).collect();
+    if let (Some(memory), Some(needs)) = (config.scans_memory, needs) {
+        let kept: usize = needs.iter().map(Need::kept).sum();
+        let likely: usize = needs.iter().map(Need::likely).sum();
+        if likely > 0 && kept < memory {
+            let rest = (memory - kept) as u128;
+            let share = |index: usize| match needs[index] {
+                Need::Kept(bytes) => Some(bytes),
+                Need::Likely(bytes) => Some((rest * bytes as u128 / likely as u128) as usize),
+            };
+            planned = programs(&share)?;
         }
     }
     let mut nodes: Vec<NodeProgram> = Vec::new();
@@ -424,6 +427,44 @@ fn read_back_scans(
         }));
     }
     Ok(nodes)
+}
+
+/// What a read-back column group's scans need of the scans' memory.
+enum Need {
+    /// At their footer bounds: the memory they were planned in, which plans them alike.
+    Kept(usize),
+    /// Short of them: their floors with the scanner at its likely needs.
+    Likely(usize),
+}
+
+impl Need {
+    fn kept(&self) -> usize {
+        match self {
+            Need::Kept(bytes) => *bytes,
+            Need::Likely(_) => 0,
+        }
+    }
+
+    fn likely(&self) -> usize {
+        match self {
+            Need::Kept(_) => 0,
+            Need::Likely(bytes) => *bytes,
+        }
+    }
+}
+
+/// What a group's scans, planned in an even share, need of it; `None` if the scanner cannot
+/// size one. Each scan of a group gets an even part of its memory, so scans at their bounds
+/// are planned alike in as many parts of their largest floor.
+fn need(nodes: &[NodeProgram]) -> Option<Need> {
+    if nodes.iter().all(|node| scans_at_bounds(&node.program)) {
+        let most = nodes.iter().map(|node| scan_floor(&node.program)).max()?;
+        return Some(Need::Kept(most.saturating_mul(nodes.len())));
+    }
+    (nodes.iter())
+        .map(|node| likely_floor(&node.program))
+        .sum::<Option<usize>>()
+        .map(Need::Likely)
 }
 
 /// The (source, row group) of every id.

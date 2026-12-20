@@ -573,12 +573,15 @@ fail first at an end gone (`Slot::take_task`,
   (`size_scan`). It keeps as many read buffers as leave its pages and dictionaries that; its
   pages take at most half the room but leave the dictionaries theirs, and with less room
   than both the two share it in proportion. A row top-k's read-back runs its column groups at
-  once, and they share the scans' memory in proportion to what their scans likely need
-  (`read_back_scans`): one text column needs a fraction of thirty small ones. On full hits Q18
-  and Q22, whose user ids' dictionaries went short at 192 MiB with the room split in half,
-  fit at 192; Q23's read-back fits at 384 MiB, where its groups once got an even 20 MiB and
-  the widest needed more. At 256 its group of 24 small columns, whose likely need is its
-  bounds, gets about 3 MiB for pages of up to 4.8 MiB.
+  once, each with an even share of the scans' memory; where that leaves some short of their
+  bounds, a group at its bounds keeps what it was planned in, and the others share the rest
+  in proportion to what their scans likely need (`read_back_scans`): one text column needs a
+  fraction of thirty small ones. The 2 MiB is a guess at the writer, and a guess is no reason
+  to take a group off its bounds: DuckDB, which wrote the 500k sample, makes a page a chunk,
+  and its Title pages are 27 MiB. On full hits Q18 and Q22, whose user ids' dictionaries went
+  short at 192 MiB with the room split in half, fit at 192; Q23's read-back fits at 384 MiB,
+  where its groups once got an even 20 MiB and the widest needed more. At 256 it does not:
+  two of its one-text-column groups get 1.14 MiB for pages of up to 1.26.
 - **A plan over budget is a typed error.** Nothing falls back, and the host shrinks nothing to
   fit.
 - **Two measurements, reported apart:**

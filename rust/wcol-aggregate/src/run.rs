@@ -456,12 +456,23 @@ pub fn column_mut<'b>(
 
 /// Close the block `fill` laid out at the start of `block`, `place` bytes into its segment, every
 /// group put: store its payload as LZ4 through `zip` when that saves a sixteenth of it, raw when
-/// not or when `zip` is shorter than [`zip_bytes`] asks, and write its head. The block's length.
-pub fn finish(block: &mut [u8], place: u64, shape: Shape, fill: Fill, zip: &mut [u8]) -> usize {
+/// not, when there is no `zip` or when it is shorter than [`zip_bytes`] asks, and write its
+/// head. The block's length.
+pub fn finish(
+    block: &mut [u8],
+    place: u64,
+    shape: Shape,
+    fill: Fill,
+    zip: Option<&mut [u8]>,
+) -> usize {
     let laid = at(shape, fill.n).var + fill.key_bytes + fill.sketch;
     let payload = laid - HEAD;
-    let (len, encoding) = match lz4_flex::block::compress_into(&block[HEAD..laid], zip) {
-        Ok(z) if 4 + z <= payload - payload / 16 => {
+    let zipped = zip.and_then(|zip| {
+        let z = lz4_flex::block::compress_into(&block[HEAD..laid], zip).ok()?;
+        Some((z, zip))
+    });
+    let (len, encoding) = match zipped {
+        Some((z, zip)) if 4 + z <= payload - payload / 16 => {
             block[HEAD..HEAD + 4].copy_from_slice(&(payload as u32).to_le_bytes());
             block[HEAD + 4..HEAD + 4 + z].copy_from_slice(&zip[..z]);
             (HEAD + 4 + z, LZ4)

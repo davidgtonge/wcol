@@ -297,10 +297,12 @@ and Q34's 1.6 (CI counters, arm64).
 - A block's payload is stored as LZ4 (`lz4_flex`, safe Rust) when that saves a sixteenth of
   it, raw when not; the encoding byte in its head says which (`run.rs`). Every host stores and
   reads a block's bytes as before: the encoding lies within the block, and nothing a host does
-  changes. A kept block is held compressed, so the blocks' grant holds more of them.
+  changes. Only a block bound for the host is compressed: a kept block stays raw, since
+  compressing it costs as much and saves only memory the blocks' grant holds (CI, full hits at
+  1 GiB on arm: compressing kept blocks too cost Q12–Q16 1.21–1.33x, most of their blocks kept).
 - The check is of the bytes stored, verified before an LZ4 payload is decoded; a payload that
   does not decode to the length it states is corrupt.
-- A reducer allocates at its first spill an LZ4 output buffer (LZ4's longest output of a
+- A reducer allocates at its first block bound for the host an LZ4 output buffer (LZ4's longest output of a
   longest block, about 1.1 of it) and a decode buffer of a longest block, and `lz4_flex`
   allocates its 16 KiB table on each block it compresses: about 553 KiB more a reducer at
   256 KiB `io_bytes`, all counted in `Reducer::spill_bytes` and so the floor. The two buffers

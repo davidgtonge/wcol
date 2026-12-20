@@ -897,7 +897,7 @@ struct Workspace {
     /// the first spill.
     spill: Box<[u8]>,
     /// A block's LZ4 encoding as it is written ([`run::zip_bytes`]), and an LZ4 block read,
-    /// decoded: a longest block. Empty until the first spill.
+    /// decoded: a longest block. Empty until the first block written to the host.
     encoded: Box<[u8]>,
     decoded: Box<[u8]>,
     /// The read buffer, holding a segment's header and a longest block. Empty until the first

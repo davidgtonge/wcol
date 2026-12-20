@@ -412,13 +412,10 @@ fn receiving(s: &Schema) -> Split {
 /// widens the column `widen`, when the spill is for it. The first spill of the receiving
 /// reducer, or of a partition's rebuild, first creates the partitions it writes.
 pub(crate) fn start_spill(r: &mut Reducer, then: Then, widen: Option<Widen>) -> Result<(), Error> {
-    // The first spill allocates the spill block, the LZ4 buffers and the list of partitions:
-    // a reducer that never spills never holds them.
+    // The first spill allocates the spill block and the list of partitions: a reducer that
+    // never spills never holds them.
     if r.ws.spill.is_empty() {
-        let room = room(&r.config);
         r.ws.spill = filled(r.config.io_bytes, 0).map_err(|_| Error::OutOfMemory)?;
-        r.ws.encoded = filled(run::zip_bytes(room), 0).map_err(|_| Error::OutOfMemory)?;
-        r.ws.decoded = filled(room, 0).map_err(|_| Error::OutOfMemory)?;
         let most = most_partitions(&r.config.schema);
         r.partitions
             .try_reserve_exact(most)
@@ -593,6 +590,15 @@ pub(crate) fn spill(
         );
         return Ok(());
     }
+    // Only a block bound for the host is stored as LZ4: compressing a kept one costs as much and
+    // saves only memory the block grant holds. The first allocates the LZ4 buffers, so a
+    // reducer whose blocks all stay in memory never holds them.
+    let host = matches!(goes, Place::Host);
+    if host && r.ws.encoded.is_empty() {
+        let room = room(&r.config);
+        r.ws.encoded = filled(run::zip_bytes(room), 0).map_err(|_| Error::OutOfMemory)?;
+        r.ws.decoded = filled(room, 0).map_err(|_| Error::OutOfMemory)?;
+    }
     let p = partition_at(&r.ws.bounds, written);
     let at = match written == r.ws.bounds[p] {
         true => {
@@ -630,7 +636,8 @@ pub(crate) fn spill(
         table.states().gather(c, ids, region);
     }
     let place = run.bytes + at as u64 - ws.starts[p];
-    let filled = at + run::finish(block, place, shape, fill, &mut ws.encoded);
+    let zip = host.then_some(&mut ws.encoded[..]);
+    let filled = at + run::finish(block, place, shape, fill, zip);
     let spilled = &mut r.stats.spill.spilled;
     spilled.records += groups as u64;
     spilled.bytes += filled as u64;

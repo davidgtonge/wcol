@@ -20,7 +20,7 @@ permissions:
 
 jobs:
   full-hits:
-    name: full hits (${{ matrix.arch }})
+    name: full hits (${{ matrix.arch }}, ${{ matrix.budget }} GiB)
     if: >-
       github.event_name != 'pull_request' ||
       (contains(github.event.pull_request.labels.*.name, 'bench') &&
@@ -28,6 +28,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        budget: ['0.25', '0.5', '1']
+        arch: [x86-64, arm64]
         include:
           - runner: ubuntu-24.04
             arch: x86-64
@@ -38,7 +40,7 @@ jobs:
             duckdb: duckdb-cli-linux-arm64.tar.gz
             duckdb-sha256: 84e37891fcc45c887e30220f51a4914995cd8174139e87f8efd311ac83c956a7
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 180
+    timeout-minutes: 340
     env:
       # ClickBench publishes DuckDB 2.0.1.
       DUCKDB_VERSION: v2.0.1
@@ -93,14 +95,14 @@ jobs:
       # 13 GiB resident is stopped before it can take the runner down.
       - name: WCOL against DuckDB
         env:
-          RUNS: 5
+          RUNS: 3
           THREADS: 4
-          BUDGET_GIB: 12
+          BUDGET_GIB: ${{ matrix.budget }}
           KILL_GIB: 13
           MIN_FREE_GIB: 5
         run: SPILL_ROOT="$RUNNER_TEMP/spill" npx tsx scripts/native-vs-duckdb.ts "$RUNNER_TEMP/hits.parquet"
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}
         with:
-          name: bench-${{ matrix.arch }}
+          name: bench-${{ matrix.arch }}-${{ matrix.budget }}
           path: data/native-vs-duckdb/

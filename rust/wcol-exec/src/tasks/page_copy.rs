@@ -14,7 +14,7 @@ use compact_parquet_thrift::encode::{
     write_footer, ChunkPlace, ChunkStats, Column, ColumnValues, EncodeError, RowGroupFooter,
     MAGIC_LEN, UNCOMPRESSED,
 };
-use wcol_data::catalog::CatalogColumn;
+use wcol_data::catalog::{CatalogColumn, Logical};
 
 use crate::tasks::scan::task::Action;
 
@@ -235,11 +235,13 @@ fn footer(program: &PageCopyProgram) -> Result<Vec<u8>, String> {
     }
 }
 
-/// No values, typed as the column, so the footer declares each column's physical type. The
-/// catalog carries no converted types, so byte arrays are written as UTF-8.
+/// No values, typed as the column, so the footer declares each column's physical type, and a
+/// DATE's annotation. Byte arrays are written as UTF-8, the only other annotation the shard
+/// writer gives: the concat's planner refuses any other.
 fn no_values(column: &CatalogColumn) -> Result<ColumnValues<'static>, String> {
     Ok(match column.physical {
         0 => ColumnValues::Bool(&[]),
+        1 if column.logical == Logical::Date => ColumnValues::Date(&[]),
         1 => ColumnValues::I32(&[]),
         2 => ColumnValues::I64(&[]),
         4 => ColumnValues::F32(&[]),
@@ -283,6 +285,7 @@ mod tests {
                 kind: ColumnKind::Number,
                 physical: 2,
                 type_length: 0,
+                logical: wcol_data::catalog::Logical::None,
                 max_def: 0,
                 max_rep: 0,
                 null_free: false,

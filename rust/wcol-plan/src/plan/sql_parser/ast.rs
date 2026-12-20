@@ -73,7 +73,8 @@ pub enum Expr<'a> {
         column: Ident<'a>,
     },
     Int(i64),
-    Number(f64),
+    /// A number with a point or an exponent, as written: a DECIMAL compares it exactly.
+    Number(&'a str),
     /// A string literal's value: the SQL text's, unless a `''` in it is unescaped.
     Str(Cow<'a, str>),
 

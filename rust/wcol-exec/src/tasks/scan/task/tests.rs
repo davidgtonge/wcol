@@ -468,6 +468,7 @@ fn numbers(names: &[&str]) -> Vec<CatalogColumn> {
             kind: ColumnKind::Number,
             physical: INT64,
             type_length: 0,
+            logical: wcol_data::catalog::Logical::None,
             max_def: 1,
             max_rep: 0,
             null_free: false,
@@ -647,6 +648,7 @@ fn a_text_min_too_long_to_hold_is_refused() {
         max_def: 1,
         max_rep: 0,
         null_free: false,
+        logical: wcol_data::catalog::Logical::None,
     });
     let long = vec![b'x'; wcol_aggregate::text::MAX_TEXT + 1];
     let (g, present, offsets) = ([1i64], [1u8], [0, long.len() as u32]);

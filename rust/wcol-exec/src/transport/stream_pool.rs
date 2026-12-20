@@ -1548,6 +1548,7 @@ mod tests {
         let column = crate::tasks::finalise::json::ResultColumn {
             name: "k".into(),
             column: 0,
+            print: crate::tasks::finalise::json::Print::Plain,
         };
         let mut sink = RowSink::json(vec![column], 2);
         sink.push(batch(vec![1, 2])).unwrap();

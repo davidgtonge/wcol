@@ -21,3 +21,6 @@ dlmalloc = { version = "0.2", features = ["global"] }
 # coordinator Wasm does not scan.
 gzip = ["wcol-exec/gzip"]
 zstd = ["wcol-exec/zstd"]
+# The resident k-means sink and its stream-pool exports, for `CREATE MODEL`.
+# `scripts/build-split-wasm.mjs` always turns it on.
+kmeans = ["wcol-exec/kmeans"]

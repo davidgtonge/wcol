@@ -26,9 +26,13 @@ default = []
 gzip = ["wcol-parquet/gzip"]
 # Decode Parquet ZSTD pages (Common Crawl from CC-MAIN-2026-30), with libzstd's C.
 zstd = ["wcol-parquet/zstd"]
-# The coordinator build's exports: K-means, and the client JSON writer with its export. The
-# node cdylib leaves this off.
+# The coordinator build's exports: the client JSON writer with its export. The node cdylib
+# leaves this off.
 coordinator = []
+# K-means (`CREATE MODEL`): its kernel, the scan's resident sink (`RowSend::Resident`), the
+# stream pool's resident commands and their exports, and, with `coordinator`, the coordinator's
+# k-means exports. The hosted Wasm builds turn it on; native builds leave it off.
+kmeans = []
 # Portable SIMD in wcol-parquet / wcol-predicate. Requires nightly-2026-05-01.
 simd = ["wcol-parquet/simd"]
 # The Rust-only stream pool calls a native host moves edge buffers with

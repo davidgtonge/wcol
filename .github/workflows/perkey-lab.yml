@@ -1,0 +1,83 @@
+name: Per-key lab
+
+# Lab, not for merge (branch perkey-lab): the per-key variants of one native_bench, chosen by
+# environment knobs (rust/wcol-aggregate/src/lab.rs), config after config for each query on one
+# runner, on full hits (scripts/perkey-lab/run.sh), both arches, arm64 under perf stat. The
+# `main` config is main's code: every knob at its default.
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+  workflow_dispatch:
+
+concurrency:
+  group: perkey-lab-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  lab:
+    name: lab (${{ matrix.arch }})
+    if: github.event_name == 'workflow_dispatch' || github.head_ref == 'perkey-lab'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: x86-64
+            events: task-clock,page-faults,context-switches
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+            events: cycles,instructions,L1-dcache-loads,L1-dcache-load-misses,branch-misses,task-clock
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 175
+    env:
+      HITS_URL: https://datasets.clickhouse.com/hits_compatible/hits.parquet
+      # The lab's queries, then low-cardinality controls.
+      QUERIES: Q4,Q8,Q9,Q15,Q16,Q18,Q32,Q33,Q35,Q7,Q10,Q27,Q30,Q36
+    steps:
+      - uses: actions/checkout@v4
+      - name: Machine
+        run: |
+          mkdir -p lab-out
+          { nproc; free -g; df -h "$RUNNER_TEMP"; lscpu; uname -a; git log --oneline -1; } | tee lab-out/machine.txt
+          lscpu | grep 'Model name'
+      - name: perf
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq linux-tools-common "linux-tools-$(uname -r)" || sudo apt-get install -y -qq linux-tools-common linux-tools-generic
+          sudo sysctl -w kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0
+          perf stat -x, -e ${{ matrix.events }} -- true 2>&1 | tee lab-out/perf-check.txt
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
+          shared-key: native-bench-${{ matrix.arch }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install
+        run: npm ci
+      - name: Build native_bench
+        working-directory: rust
+        run: |
+          cargo build --release -p wcol --features native,alloc-track-native --bin native_bench
+          cp target/release/native_bench "$RUNNER_TEMP/nb"
+      - name: Full hits
+        run: |
+          curl -fsSL --retry 5 --retry-all-errors -o "$RUNNER_TEMP/hits.parquet" "$HITS_URL"
+          stat -c %s "$RUNNER_TEMP/hits.parquet"
+      - name: WCOL variants
+        env:
+          NB: ${{ runner.temp }}/nb
+          SPILL_ROOT: ${{ runner.temp }}/spill
+          PERF_EVENTS: ${{ matrix.events }}
+          RUNS: "3"
+          REPS: "2"
+        run: CONFIGS="$(cat scripts/perkey-lab/configs.txt)" bash scripts/perkey-lab/run.sh "$RUNNER_TEMP/hits.parquet" lab-out
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: lab-${{ matrix.arch }}
+          path: lab-out/

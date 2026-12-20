@@ -82,8 +82,9 @@ export type OutputFinalizer =
   | { kind: "concat_json"; partitionOrder: number[] };
 
 /**
- * Result columns (Rust `encode_result_columns`): each output name and the root's row-frame
- * column that holds it. Empty when the planner wrote none. Only `wcol_result_json` reads it.
+ * Result columns (Rust `encode_result_columns`): each output name, the root's row-frame
+ * column that holds it, and how it prints. Empty when the planner wrote none. Only
+ * `wcol_result_json` reads it, and K-means its names.
  */
 export type ExecutionPlan =
   | { kind: "footer"; rows: Uint8Array; resultColumns: Uint8Array }

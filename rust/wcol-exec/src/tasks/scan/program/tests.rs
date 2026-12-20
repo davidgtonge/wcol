@@ -1,5 +1,4 @@
 use super::*;
-use crate::kernels::kmeans::KMeansConfig;
 use crate::program::stream_program::plan_operator;
 use crate::program::types::{AggKind, SortTarget};
 use crate::tasks::scan::program::scanner::fixtures::{catalog, two_row_groups};
@@ -178,7 +177,6 @@ fn every_output_round_trips() {
         ),
         program(vec![gt(1, 3)], rows(vec![0, 2, 3], None, ranges)),
         program(Vec::new(), rows(vec![2, 0], None, parquet)),
-        resident(),
     ];
     for program in &programs {
         assert_eq!(&round_trip(program), program);
@@ -186,14 +184,17 @@ fn every_output_round_trips() {
 }
 
 /// A model's scan: its projected rows kept for the k-means, as the planner sets it.
-fn resident() -> ScanProgram {
-    let model = RowSend::Resident(KMeansConfig {
+#[cfg(feature = "kmeans")]
+#[test]
+fn a_model_scan_round_trips() {
+    let model = RowSend::Resident(crate::kernels::kmeans::KMeansConfig {
         clusters: 3,
         dimensions: 2,
         max_iterations: 7,
         tolerance: 1e-5,
     });
-    program(Vec::new(), rows(vec![2, 0], None, model))
+    let program = program(Vec::new(), rows(vec![2, 0], None, model));
+    assert_eq!(round_trip(&program), program);
 }
 
 #[test]

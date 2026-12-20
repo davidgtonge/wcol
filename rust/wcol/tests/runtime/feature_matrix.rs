@@ -93,10 +93,18 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
     ("DISTINCT ON", &["G26"]),
     ("NULLS FIRST and NULLS LAST", &["O11", "O12"]),
     (
-        "subqueries, CTEs, joins, set operations, window functions and PIVOT",
+        "a CTE or derived table that groups its rows, and subqueries in expressions",
         &[
-            "F32", "S01", "S02", "S03", "S04", "S05", "S06", "S07", "S08", "S09", "S10", "S11",
-            "S12", "S13", "S14", "S23", "S24",
+            "F32", "S02", "S03", "S36", "S37", "S38", "S39", "S40", "S41", "S42", "S43", "S44",
+            "S45", "S47",
+        ],
+    ),
+    (
+        "joins, set operations, window functions, PIVOT, UNNEST, recursive CTEs, EXISTS and \
+         correlated subqueries",
+        &[
+            "S04", "S05", "S06", "S07", "S08", "S09", "S10", "S11", "S12", "S13", "S14", "S23",
+            "S24", "S35", "S48",
         ],
     ),
     (
@@ -105,6 +113,11 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
     ),
     ("a keyword as an alias", &["X12"]),
     ("LIST and STRUCT columns", &["P12", "P13"]),
+    (
+        "unsigned 32- and 64-bit columns whose statistics do not prove every value fits the \
+         signed type, which the planner refuses rather than widen",
+        &["T05", "T06"],
+    ),
     ("LZ4_RAW and Brotli pages", &["P05", "P06"]),
     ("BYTE_STREAM_SPLIT floats", &["P10b"]),
     (
@@ -125,17 +138,10 @@ const REFUSED: &[(&str, &[&str])] = &[(
 )];
 
 /// Cases WCOL answers other than DuckDB today, and why.
-const KNOWN_WRONG: &[(&str, &[&str])] = &[
-    (
-        "WCOL reads a logical type's physical values: a DATE's days, a TIMESTAMP's or TIME's \
-         ticks, a DECIMAL's unscaled integer, an unsigned integer as signed, a UUID's bytes",
-        &["T01", "T02", "T03", "T05", "T06", "T07", "T08"],
-    ),
-    (
-        "DuckDB cannot read Hadoop's LZ4 framing; WCOL answers from the footer alone",
-        &["P07"],
-    ),
-];
+const KNOWN_WRONG: &[(&str, &[&str])] = &[(
+    "DuckDB cannot read Hadoop's LZ4 framing; WCOL answers from the footer alone",
+    &["P07"],
+)];
 
 /// Cases the test does not run, each failing with an error that is not a refusal.
 const NOT_RUN: &[(&str, &[&str])] = &[];

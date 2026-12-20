@@ -80,7 +80,7 @@ pub static JSON_FFI: [FfiSymbol; 2] = [
 mod tests {
     use super::*;
     use crate::ffi::memory::wcs_last_error_class;
-    use crate::tasks::finalise::json::{encode_result_columns, ResultColumn};
+    use crate::tasks::finalise::json::{encode_result_columns, Print, ResultColumn};
     use wcol_data::error::ErrorClass;
     use wcol_data::{OwnedWcolBatch, RowBatchWcsEgress};
 
@@ -96,6 +96,7 @@ mod tests {
         let columns = encode_result_columns(&[ResultColumn {
             name: "k".into(),
             column: 0,
+            print: Print::Plain,
         }]);
         let cut = &whole[..whole.len() - 1];
         // SAFETY: both slices are live for the call.

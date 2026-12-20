@@ -50,8 +50,9 @@ pub fn duckdb_answers(path: &Path, golden: &str, queries: &[&str]) -> Vec<String
 /// DuckDB's rows for `sql`, each a JSON array.
 fn duckdb_rows(path: &Path, sql: &str) -> Value {
     let path = path.display().to_string().replace('\'', "''");
+    // An instant prints in UTC, as a job prints it.
     let script = format!(
-        "CREATE VIEW t AS SELECT * FROM read_parquet('{path}'); \
+        "SET TimeZone = 'UTC'; CREATE VIEW t AS SELECT * FROM read_parquet('{path}'); \
          CREATE VIEW t_numbered AS SELECT * FROM read_parquet('{path}', file_row_number = true); \
          SELECT json_array(*COLUMNS(*)) FROM ({sql})"
     );

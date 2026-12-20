@@ -13,6 +13,7 @@
 
 use std::collections::BTreeSet;
 
+use crate::plan::column_types::check_read;
 use crate::plan::execution_graph::{build_row_graph, row_root_program, ExecutionPlan, TaskWork};
 use crate::plan::logical::{Body, Limit, WcolLogicalPlan};
 use crate::plan::physical_plan::PhysicalPlannerConfig;
@@ -26,7 +27,7 @@ use wcol_exec::program::row_id::{row_position, MAX_GROUP_ROWS, MAX_ROW_GROUPS, M
 use wcol_exec::program::types::{SortKey, SortTarget};
 use wcol_exec::program::NodeId;
 use wcol_exec::tasks::finalise::coordinator::CoordinatorStep;
-use wcol_exec::tasks::finalise::json::ResultColumn;
+use wcol_exec::tasks::finalise::json::{Print, ResultColumn};
 use wcol_parquet::Plan;
 use wcol_predicate::{Literal, Predicate};
 
@@ -171,6 +172,7 @@ fn late_query<'a>(
 ) -> WcolResult<Option<Late<'a>>> {
     let footer = same_schema(objects)?;
     let (logical, output) = plan_sql(sql, footer)?;
+    check_read(&logical.columns, objects)?;
     let row_id = footer.leaves.len() as u32;
     let Some(query) = row_topk(&logical, row_id) else {
         return Ok(None);
@@ -254,6 +256,7 @@ pub fn plan_late_pick(
     let columns = vec![ResultColumn {
         name: "__row_id".to_string(),
         column: query.row_id,
+        print: Print::Plain,
     }];
     let exec = scan_graph(&plan, &table, batch_rows, config, &columns)?;
     Ok(Some((exec, plan, columns)))

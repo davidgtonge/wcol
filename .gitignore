@@ -69,6 +69,7 @@ docs/thread-engine-v3.md
 *.sql
 !tests/fixtures/duckdb/written.sql
 !tests/fixtures/features/make.sql
+!clickbench/*/queries.sql
 next-steps.md
 
 # Container reducer build outputs

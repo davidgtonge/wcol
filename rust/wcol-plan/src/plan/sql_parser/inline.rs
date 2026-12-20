@@ -299,10 +299,14 @@ fn inline_in<'s, 'a>(
 /// filter would run first. A step writes such a query's rows as a table first
 /// ([`Nesting::Table`]).
 fn merges(query: &Query<'_>) -> bool {
-    let aggregates = query.select.iter().any(|item| has_aggregate(&item.expr));
-    let grouped = !query.group_by.is_empty() || query.having.is_some() || aggregates;
     let windowed = query.select.iter().any(|item| has_window(&item.expr));
-    !grouped && !windowed && query.limit.is_none() && query.offset.is_none()
+    !grouped(query) && !windowed && query.limit.is_none() && query.offset.is_none()
+}
+
+/// Whether `query` groups its rows: by its keys, or into one group of its aggregates.
+pub(super) fn grouped<From>(query: &Query<'_, From>) -> bool {
+    let aggregates = query.select.iter().any(|item| has_aggregate(&item.expr));
+    !query.group_by.is_empty() || query.having.is_some() || aggregates
 }
 
 /// Whether `expr` holds a window function.

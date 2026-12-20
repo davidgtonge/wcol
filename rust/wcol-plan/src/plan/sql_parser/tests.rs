@@ -794,3 +794,34 @@ fn parse_with_and_nested_queries() {
         assert!(parse_sql_v0(sql).is_err(), "accepted {sql}");
     }
 }
+
+/// A grouped query's windows read its groups from the grouped query nested in it, each value a
+/// window reads a column there: the query as if so written.
+#[test]
+fn windows_over_groups_are_split_from_them_into_a_nested_query() {
+    let same = |split: &str, nested: &str| {
+        assert_eq!(
+            parse_sql_v0(split).unwrap(),
+            parse_sql_v0(nested).unwrap(),
+            "{split}"
+        );
+    };
+    same(
+        "WITH t AS (SELECT * FROM hits) SELECT k, COUNT(*) AS c, ROW_NUMBER() OVER (PARTITION BY \
+         k ORDER BY COUNT(*) DESC, SUM(x)) AS r FROM t WHERE x > 0 GROUP BY k HAVING COUNT(*) > 1 \
+         ORDER BY k, r LIMIT 5",
+        "WITH t AS (SELECT * FROM hits) SELECT k, c AS c, ROW_NUMBER() OVER (PARTITION BY k \
+         ORDER BY c DESC, \"#g0\") AS r FROM (SELECT k, COUNT(*) AS c, SUM(x) AS \"#g0\" FROM t \
+         WHERE x > 0 GROUP BY k HAVING COUNT(*) > 1) ORDER BY k, r LIMIT 5",
+    );
+    // A window or a value it cannot name stays where it is written, for the planner to refuse.
+    for written in [
+        "SELECT k, ROW_NUMBER() OVER (ORDER BY COUNT(*)) FROM t GROUP BY k",
+        "SELECT COUNT(*), ROW_NUMBER() OVER () AS r FROM t GROUP BY k",
+        "SELECT k, COUNT(*) / SUM(COUNT(*)) OVER () AS s FROM t GROUP BY k",
+        "SELECT k, ROW_NUMBER() OVER () AS r FROM t GROUP BY 1",
+    ] {
+        let query = parse_sql_v0(written).unwrap();
+        assert!(matches!(query.from.source, Source::Named(_)), "{written}");
+    }
+}

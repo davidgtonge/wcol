@@ -1,7 +1,9 @@
 //! A row query's window functions: each a column its rows gain, which the query's root
 //! computes over every row before it orders, limits and projects them
 //! (`wcol_exec::kernels::window`). It reads columns the scan reads or computes. A window in a
-//! grouped query, or in an expression, is refused.
+//! grouped query reads the groups from a query the parser nested for it
+//! ([`super::super::split`]), or is refused where that cannot name its columns; a window in
+//! an expression is refused.
 
 use super::super::{AggFn, Expr, FrameBound, Window, WindowFrame};
 use super::{output_name, Columns, PlanError};

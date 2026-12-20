@@ -11,6 +11,7 @@ mod inline;
 mod lexer;
 mod lower;
 mod parser;
+mod split;
 #[cfg(test)]
 mod tests;
 

@@ -93,9 +93,8 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
         ],
     ),
     (
-        "window functions in a grouped query, QUALIFY, LAG and LEAD, and frames that do not \
-         start at the partition's first row",
-        &["S12", "S13", "S79", "S80"],
+        "QUALIFY, LAG and LEAD, and frames that do not start at the partition's first row",
+        &["S13", "S79", "S80"],
     ),
     (
         "USING SAMPLE, * EXCLUDE, * REPLACE and read_parquet",
@@ -132,11 +131,12 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
         ],
     ),
     (
-        "randomized ClickBench queries with window functions WCOL does not compute (in a grouped \
-         query, of an expression, LAG and LEAD), or beside a step of no rows, besides the above",
+        "randomized ClickBench queries with window functions WCOL does not compute (in an \
+         expression, LAG, LEAD, MAX, sliding frames), or beside another gap (a step of no rows, \
+         || or an expression over aggregates), besides the above",
         &[
-            "Ra014", "Ra026", "Ra033", "Ra060", "Ra064", "Ra081", "Ra092", "Ra100", "Rb010",
-            "Rb031", "Rb037", "Rb041", "Rb044", "Rb062", "Rb065", "Rb072", "Rb078", "Rb079",
+            "Ra014", "Ra026", "Ra033", "Ra064", "Ra081", "Ra092", "Rb010", "Rb031", "Rb037",
+            "Rb041", "Rb044", "Rb062", "Rb065", "Rb072", "Rb079",
         ],
     ),
     (

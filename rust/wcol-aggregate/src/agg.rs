@@ -675,6 +675,7 @@ impl<'a> Runs<'a> {
     }
 
     /// How many of `rows` are kept: a popcount a word.
+    #[inline]
     pub(crate) fn kept_count(&self, rows: Range<usize>) -> u64 {
         if rows.is_empty() {
             return 0;
@@ -692,10 +693,12 @@ impl<'a> Runs<'a> {
         u64::from(n)
     }
 
-    /// Whether all of `rows` are kept, as an unfiltered scan's are: they are then read in order,
-    /// without a bit a row.
+    /// Whether `rows` are sixteen or more, all kept, as an unfiltered scan's are: they are then
+    /// read in order, without a bit a row. Fewer are walked by their bits unchecked, as
+    /// [`all_present`] leaves them: a scan of many groups has runs of a row or two, and
+    /// counting each one's bits cost more than walking them.
     fn all_kept(&self, rows: Range<usize>) -> bool {
-        self.kept_count(rows.clone()) == rows.len() as u64
+        rows.len() >= 16 && self.kept_count(rows.clone()) == rows.len() as u64
     }
 
     /// The kept rows of `rows`, in order, a set bit at a time.

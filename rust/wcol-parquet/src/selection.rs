@@ -15,6 +15,8 @@ pub const GAP_WORDS: usize = 8;
 pub struct Selection {
     pub rows: usize,
     pub words: Vec<u32>,
+    /// Count-only scans leave dictionary rows set in the mask and subtract the rejects.
+    pub(crate) dictionary_rejected: Option<usize>,
     /// Results of rows read past the last batch, which begin the next one: a column may read
     /// further than a later one reaches, and its predicates have evaluated those rows already.
     past: Vec<u32>,
@@ -26,6 +28,7 @@ impl Selection {
         Self {
             rows,
             words: full_mask(rows),
+            dictionary_rejected: None,
             // Room for a batch's rows, so that ending one never allocates.
             past: vec![0; words_for(rows)],
             past_rows: 0,
@@ -36,6 +39,9 @@ impl Selection {
     /// which keep their results.
     pub fn reset(&mut self, rows: usize) {
         self.rows = rows;
+        if let Some(rejected) = &mut self.dictionary_rejected {
+            *rejected = 0;
+        }
         let n = words_for(rows);
         self.words.resize(n, 0);
         self.words.fill(u32::MAX);
@@ -55,6 +61,7 @@ impl Selection {
     /// their results with them.
     pub fn end(&mut self, rows: usize) {
         let past = self.rows - rows;
+        debug_assert!(past == 0 || self.dictionary_rejected.is_none());
         self.past.resize(words_for(past), 0);
         self.past.fill(0);
         for row in 0..past {
@@ -89,6 +96,10 @@ impl Selection {
     /// selected: from the first selected row to the last before [`GAP_WORDS`] whole words of
     /// rows the filters dropped, which the column passes over. It reads through shorter gaps.
     pub fn run(&self, from: usize, to: usize) -> Option<Range<usize>> {
+        // With one filtered column, the mask only describes rows already consumed.
+        if self.dictionary_rejected.is_some() {
+            return (from < to).then_some(from..to);
+        }
         let words = &self.words;
         let mut row = from;
         let first = loop {
@@ -120,6 +131,16 @@ impl Selection {
                 bits => return Some(first..last - bits.leading_zeros() as usize + 1),
             }
         }
+    }
+
+    pub(crate) fn count(&self) -> Option<usize> {
+        self.dictionary_rejected.map(|rejected| {
+            self.words
+                .iter()
+                .map(|word| word.count_ones() as usize)
+                .sum::<usize>()
+                - rejected
+        })
     }
 }
 

@@ -11,7 +11,7 @@ use crate::kernels::project::ProjectOp;
 use crate::kernels::sort::RowSortKey;
 use crate::kernels::topk::{Offered, TopKOp};
 use crate::program::compute::{ColumnExpr, Computed};
-use crate::program::types::{ClaimUnit, SortTarget};
+use crate::program::types::{AggExpr, AggKind, ClaimUnit, SortTarget};
 use wcol_data::catalog::CatalogColumn;
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_data::{emptied_views, OwnedWcolBatch, WcolBatch, WcolColumn};
@@ -233,6 +233,10 @@ impl ScanTask {
             };
             if !fused.specs.is_empty() || fused.rows.is_some() {
                 source.set_fusion(fused).map_err(ScanTaskError::open)?;
+                if computing.is_none() && split.remaining.is_empty() && count_only(&program.output)
+                {
+                    source.enable_count_only();
+                }
             }
             let computed = |column: &u32| computing.as_ref().is_some_and(|c| c.computes(*column));
             let mut tested = split.remaining.iter().flat_map(Predicate::columns);
@@ -347,6 +351,18 @@ impl ScanTask {
                                 *residual_rows += batch.row_count as u64;
                             }
                             take(&batch, fused, filter.as_mut(), computing, timings, output)?;
+                            Ok(Action::Progress)
+                        }
+                        Next::Count(row_count) => {
+                            let Output::Combine(combines) = output else {
+                                return Err(ScanTaskError::scan("count-only scan has no combiner"));
+                            };
+                            let batch = WcolBatch {
+                                row_count,
+                                dict_scope: 0,
+                                columns: &[],
+                            };
+                            combines.begin(&batch, None).map_err(ScanTaskError::scan)?;
                             Ok(Action::Progress)
                         }
                         Next::Stepped => Ok(Action::Progress),
@@ -1027,6 +1043,25 @@ struct FusionSplit {
     /// ([`ParquetScan::rows_named`]).
     row_ids: Option<Vec<i64>>,
     remaining: Vec<Predicate>,
+}
+
+fn count_only(output: &ScanOutput) -> bool {
+    let ScanOutput::Combine(combines) = output else {
+        return false;
+    };
+    let [combine] = combines.as_slice() else {
+        return false;
+    };
+    combine.group_by.is_empty()
+        && combine.smallest.is_none()
+        && matches!(
+            combine.aggregates.as_slice(),
+            [AggExpr {
+                kind: AggKind::CountStar,
+                column: None,
+                offset: 0
+            }]
+        )
 }
 
 /// The scanner accepts the predicates it can evaluate; the rest stay on [`BatchFilter`].

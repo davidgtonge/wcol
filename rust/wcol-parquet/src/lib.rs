@@ -185,6 +185,7 @@ pub struct Batch<'a> {
     regions: &'a [Range<usize>],
     arena: &'a Arena,
     selection: Option<&'a [u32]>,
+    selected_count: Option<usize>,
 }
 
 impl std::fmt::Debug for Batch<'_> {
@@ -224,6 +225,11 @@ impl<'a> Batch<'a> {
     /// Packed selection of this batch when fusion is enabled.
     pub fn selection(&self) -> Option<&'a [u32]> {
         self.selection
+    }
+
+    /// Number of selected rows when the caller asked for counts instead of a mask.
+    pub fn selected_count(&self) -> Option<usize> {
+        self.selected_count
     }
 }
 
@@ -828,8 +834,30 @@ impl Scanner {
         }
         self.specs = fusion.specs;
         self.bound = None;
+        self.selection.dictionary_rejected = None;
         self.order_columns();
         Ok(())
+    }
+
+    /// Return counts for a scan whose only column is filtered and whose values go unused.
+    /// Fixed-width integers cannot end a batch before its target row count.
+    pub fn enable_count_only(&mut self) {
+        if let ([column], [plan], [_]) = (
+            self.config.columns.as_slice(),
+            self.plans.as_slice(),
+            self.specs.as_slice(),
+        ) {
+            if matches!(self.progress, Progress::Idle)
+                && self.rows.is_none()
+                && !plan.materialize
+                && matches!(
+                    self.footer.leaves()[*column].physical,
+                    physical_type::INT32 | physical_type::INT64
+                )
+            {
+                self.selection.dictionary_rejected = Some(0);
+            }
+        }
     }
 
     /// Evaluate `bound`, a predicate on one planned column, with the fused predicates in every
@@ -930,7 +958,8 @@ impl Scanner {
 
     /// Packed selection of the current batch, after its columns' filters.
     pub fn selection(&self) -> Option<&[u32]> {
-        self.filters().then_some(&self.selection.words[..])
+        (self.selection.dictionary_rejected.is_none() && self.filters())
+            .then_some(&self.selection.words[..])
     }
 
     /// The buffer read `op` fills, from when [`Action::Read`] asks for it until the host says
@@ -1023,7 +1052,8 @@ impl Scanner {
             strings: &self.strings,
             regions: &self.regions,
             arena: &self.arena,
-            selection: self.filters().then_some(&self.selection.words[..]),
+            selection: self.selection(),
+            selected_count: self.selection.count(),
         }
     }
 

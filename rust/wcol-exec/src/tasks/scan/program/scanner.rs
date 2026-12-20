@@ -227,10 +227,13 @@ pub fn scan_config(scan: &ScannerSettings, columns: usize, batch_rows: usize) ->
 /// not fit, the read window first gives up buffers, as few as leave both their bounds: a
 /// smaller window only reads ahead less, where a page over its budget fails the scan when it
 /// comes (`Problem::PageTooLarge`, `Problem::DictionaryTooLarge`), as a file of one page a
-/// chunk does at its bound. Where one buffer still leaves them short, the window is kept, the
-/// pages get at most half the room, the dictionaries what that leaves, and the pages then what
-/// the dictionaries leave. An error if the scan needs `limit` before its pages and
-/// dictionaries, or the scanner cannot scan it.
+/// chunk does at its bound. Where one buffer still leaves them short, the window keeps as many
+/// buffers as leave both what they likely need (`likely`), or one. The pages then
+/// get at most half the room, but leave the dictionaries their likely need; where the room
+/// holds less than both likely needs, the two share it in proportion to them. The
+/// dictionaries get what the pages leave, and the pages then what the dictionaries leave. An
+/// error if the scan needs `limit` before its pages and dictionaries, or the scanner cannot
+/// scan it.
 ///
 /// The scan is charged a copy of its dictionaries only if it makes one (`dictionaries`), so a
 /// combine scan's dictionaries get the room a rows scan's copy takes.
@@ -241,62 +244,137 @@ pub fn size_scan(
     dictionaries: Dictionaries,
     limit: usize,
 ) -> Result<ScannerSettings, Unscannable> {
-    let columns: Vec<usize> = (0..footer.columns.len()).collect();
-    let budgets = footer_budgets(&footer.footer, &columns).map_err(Unscannable::Scanner)?;
-    let wide = |bytes: usize| bytes as u64;
-    let size = |bytes: u64| usize::try_from(bytes).unwrap_or(usize::MAX);
-    let (window, read_bytes) = fit_reads(
-        &footer.footer,
-        &columns,
-        reads.window as usize,
-        size(reads.read_bytes),
-        reads.gap_bytes,
-    )
-    .map_err(Unscannable::Scanner)?;
-    let fixed = |window: usize| ScannerSettings {
-        page_bytes: 0,
-        dictionary_bytes: 0,
-        string_bytes: wide(budgets.string_bytes),
-        // At most the window given, so it fits in a u32.
-        window: window as u32,
-        read_bytes: wide(read_bytes),
-        gap_bytes: reads.gap_bytes,
-    };
-    let bounds = |window| ScannerSettings {
-        page_bytes: wide(budgets.page_bytes),
-        dictionary_bytes: wide(budgets.dictionary_bytes),
-        ..fixed(window)
+    let bounds = bounds(footer, reads)?;
+    let bytes = |scan: &ScannerSettings| scan_bytes(footer, scan, batch_rows, dictionaries);
+    let at = |scan: ScannerSettings, window: u32| ScannerSettings { window, ..scan };
+    let most_buffers = |scan: ScannerSettings| {
+        for window in (1..=scan.window).rev() {
+            if bytes(&at(scan, window))? <= limit {
+                return Ok(Some(window));
+            }
+        }
+        Ok::<_, Unscannable>(None)
     };
     // The most buffers that leave the pages and dictionaries their bounds, if any do.
-    for fewer in (1..=window).rev() {
-        let scan = bounds(fewer);
-        if scan_bytes(footer, &scan, batch_rows, dictionaries)? <= limit {
-            return Ok(scan);
-        }
+    if let Some(window) = most_buffers(bounds)? {
+        return Ok(at(bounds, window));
     }
-    let fixed = fixed(window);
-    let bytes = scan_bytes(footer, &fixed, batch_rows, dictionaries)?;
-    if bytes >= limit {
-        return Err(Unscannable::TooLarge { bytes, limit });
+    // Else the most that leave them their likely needs, or one.
+    let likely = likely(footer, bounds)?;
+    let fixed = ScannerSettings {
+        page_bytes: 0,
+        dictionary_bytes: 0,
+        ..at(bounds, most_buffers(likely)?.unwrap_or(1))
+    };
+    let held = bytes(&fixed)?;
+    if held >= limit {
+        return Err(Unscannable::TooLarge { bytes: held, limit });
     }
-    let room = limit - bytes;
+    let room = limit - held;
+    let size = |bytes: u64| usize::try_from(bytes).unwrap_or(usize::MAX);
     // The dictionaries' charge grows in steps with their budget (`bytes_for`), so it is
     // searched; the pages' charge is exactly their budget.
     let charge = |dictionary_bytes: usize| {
         let scan = ScannerSettings {
-            dictionary_bytes: wide(dictionary_bytes),
+            dictionary_bytes: dictionary_bytes as u64,
             ..fixed
         };
-        Ok(scan_bytes(footer, &scan, batch_rows, dictionaries)? - bytes)
+        Ok(bytes(&scan)? - held)
     };
-    let dictionary_room = room - budgets.page_bytes.min(room / 2);
-    let dictionary_bytes = largest(budgets.dictionary_bytes, |dictionary_bytes| {
+    let likely_pages = size(likely.page_bytes);
+    let likely_charge = charge(size(likely.dictionary_bytes))?;
+    let both = likely_pages.saturating_add(likely_charge);
+    let page_room = if both <= room {
+        (room / 2).min(room - likely_charge)
+    } else {
+        // `both` is more than `room`, so not 0, and the share is less than `room`.
+        (room as u128 * likely_pages as u128 / both as u128) as usize
+    };
+    let dictionary_room = room - size(bounds.page_bytes).min(page_room);
+    let dictionary_bytes = largest(size(bounds.dictionary_bytes), |dictionary_bytes| {
         Ok(charge(dictionary_bytes)? <= dictionary_room)
     })?;
     Ok(ScannerSettings {
-        page_bytes: wide(budgets.page_bytes.min(room - charge(dictionary_bytes)?)),
-        dictionary_bytes: wide(dictionary_bytes),
+        page_bytes: bounds
+            .page_bytes
+            .min((room - charge(dictionary_bytes)?) as u64),
+        dictionary_bytes: dictionary_bytes as u64,
         ..fixed
+    })
+}
+
+/// `scan` with one read buffer, and its pages and dictionaries at their likely needs
+/// (`likely`): what a planner shares memory among unlike scans by.
+pub fn likely_scan(
+    footer: &ScanFooter,
+    scan: &ScannerSettings,
+) -> Result<ScannerSettings, Unscannable> {
+    let reads = Reads {
+        window: 1,
+        read_bytes: scan.read_bytes,
+        gap_bytes: scan.gap_bytes,
+    };
+    likely(footer, bounds(footer, reads)?)
+}
+
+/// Whether `scan` leaves its pages and dictionaries their footer bounds: it cannot then refuse
+/// one, whatever pages its file's writer made.
+pub fn at_bounds(footer: &ScanFooter, scan: &ScannerSettings) -> Result<bool, Unscannable> {
+    let reads = Reads {
+        window: 1,
+        read_bytes: scan.read_bytes,
+        gap_bytes: scan.gap_bytes,
+    };
+    let bounds = bounds(footer, reads)?;
+    Ok(scan.page_bytes >= bounds.page_bytes && scan.dictionary_bytes >= bounds.dictionary_bytes)
+}
+
+/// A scan of `footer` with its pages and dictionaries at the footer's bounds
+/// ([`footer_budgets`]), and the reads it needs within those given ([`fit_reads`]).
+fn bounds(footer: &ScanFooter, reads: Reads) -> Result<ScannerSettings, Unscannable> {
+    let columns: Vec<usize> = (0..footer.columns.len()).collect();
+    let budgets = footer_budgets(&footer.footer, &columns).map_err(Unscannable::Scanner)?;
+    let (window, read_bytes) = fit_reads(
+        &footer.footer,
+        &columns,
+        reads.window as usize,
+        usize::try_from(reads.read_bytes).unwrap_or(usize::MAX),
+        reads.gap_bytes,
+    )
+    .map_err(Unscannable::Scanner)?;
+    Ok(ScannerSettings {
+        page_bytes: budgets.page_bytes as u64,
+        dictionary_bytes: budgets.dictionary_bytes as u64,
+        string_bytes: budgets.string_bytes as u64,
+        // At most the window given, so it fits in a u32.
+        window: window as u32,
+        read_bytes: read_bytes as u64,
+        gap_bytes: reads.gap_bytes,
+    })
+}
+
+/// The most a writer likely puts in one page or dictionary page: parquet-mr, Arrow and
+/// arrow-rs close each at 1 MiB unless told otherwise, and a page can pass that by a value.
+const LIKELY_PAGE_BYTES: usize = 2 << 20;
+
+/// `bounds`, a scan of `footer`, with its pages and dictionaries at what they likely need at
+/// once, where that is less: each column's footer bounds, at most [`LIKELY_PAGE_BYTES`] each.
+/// The footer bounds a column's pages by its whole chunk, five to a hundred times its largest
+/// page in ClickBench's file.
+fn likely(footer: &ScanFooter, bounds: ScannerSettings) -> Result<ScannerSettings, Unscannable> {
+    let (pages, dictionaries) = (0..footer.columns.len())
+        .try_fold((0usize, 0usize), |(pages, dictionaries), column| {
+            let column = footer_budgets(&footer.footer, &[column])?;
+            Ok::<_, Error>((
+                pages.saturating_add(column.page_bytes.min(LIKELY_PAGE_BYTES)),
+                dictionaries.saturating_add(column.dictionary_bytes.min(LIKELY_PAGE_BYTES)),
+            ))
+        })
+        .map_err(Unscannable::Scanner)?;
+    Ok(ScannerSettings {
+        page_bytes: bounds.page_bytes.min(pages as u64),
+        dictionary_bytes: bounds.dictionary_bytes.min(dictionaries as u64),
+        ..bounds
     })
 }
 

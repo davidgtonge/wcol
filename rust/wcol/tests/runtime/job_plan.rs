@@ -844,11 +844,16 @@ fn full_hits_distinct_exchange_keys() {
 /// A pick graph's root frames of ten rows of `row_id_column`, one in each of ten row groups
 /// spread over the full hits file.
 fn ten_picks(row_id_column: u32) -> Vec<u8> {
+    picks(row_id_column, |index| index * 20)
+}
+
+/// Ten picked rows, the `index`th in row group `row_group(index)`.
+fn picks(row_id_column: u32, row_group: impl Fn(u32) -> u32) -> Vec<u8> {
     use wcol_data::{OwnedWcolBatch, RowBatchWcsEgress};
     use wcol_exec::program::row_id::{row_id, RowPosition};
     let ids: Vec<i64> = (0..10u32)
         .map(|index| {
-            let row_group = index * 20;
+            let row_group = row_group(index);
             let row = u64::from(index);
             row_id(RowPosition {
                 source: 0,
@@ -922,6 +927,84 @@ fn full_hits_plans_within_256_mib() {
         planned += 1;
     }
     assert_eq!(planned, 43);
+}
+
+/// Under a budget, Q23's read-back column groups short of their footer bounds share the
+/// scans' memory by what their columns likely need, not evenly: its widest group's scanner
+/// holds several times what a group of one text column's does, where an even share gave the
+/// text column more.
+#[test]
+#[ignore = "needs data/hits.footer.bin (full ClickBench footer, gitignored)"]
+fn full_hits_read_back_shares_memory_by_need() {
+    let exec = q23_read_back(full_hits_footer(), 256 << 20, |index| index * 20);
+    // Each scan's columns, and its scanner's room for pages and dictionaries.
+    let scans: Vec<(usize, u64)> = scan_tasks(&exec)
+        .into_iter()
+        .map(|(_, program)| {
+            let scan = &program.source.scan;
+            let columns = program.footer().unwrap().columns.len();
+            (columns, scan.page_bytes + scan.dictionary_bytes)
+        })
+        .collect();
+    let widest = scans.iter().max_by_key(|(columns, _)| *columns).unwrap();
+    let texts: Vec<u64> = (scans.iter())
+        .filter(|(columns, _)| *columns == 1)
+        .map(|(_, room)| *room)
+        .collect();
+    assert!(texts.len() > 1, "{scans:?}");
+    assert!(texts.iter().all(|&text| widest.1 > 2 * text), "{scans:?}");
+}
+
+/// A read-back group whose scans an even share leaves their footer bounds keeps them. The
+/// sample's writer makes a page a chunk, so a text column's page is its bound (Title: 27 MiB),
+/// however little a column likely needs elsewhere.
+#[test]
+fn read_back_keeps_groups_at_their_bounds() {
+    use wcol_exec::tasks::scan::program::scanner::at_bounds;
+    let path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data/hits_subset_500k.parquet");
+    let (_, footer) = wcol_parquet::open_plan(&path).expect("committed hits sample");
+    let exec = q23_read_back(footer, 384 << 20, |index| index % 5);
+    let scans = scan_tasks(&exec);
+    assert!(scans.len() > 1);
+    for (task, program) in scans {
+        let footer = program.footer().unwrap();
+        assert!(
+            at_bounds(&footer, &program.source.scan).unwrap(),
+            "task {}",
+            task.id
+        );
+    }
+}
+
+/// Q23's read-back on `footer` within `memory` bytes, its ten picks in row groups
+/// `row_group(index)`.
+fn q23_read_back(
+    footer: wcol_parquet::Plan,
+    memory: u64,
+    row_group: impl Fn(u32) -> u32,
+) -> ExecutionPlan {
+    use serde_json::Map;
+    use std::sync::Arc;
+    use wcol::native_job::{json_body as native_body, plan};
+    let sql = "SELECT * FROM hits WHERE URL LIKE '%google%' ORDER BY EventTime LIMIT 10";
+    let body = native_body("hits", sql, 100_000, Some(memory), &Map::new());
+    let request = PlanRequest {
+        max_nodes: 4,
+        batch_rows: 32_768,
+        body: &body,
+        footers: vec![Arc::new(footer)],
+        min_bytes_per_node: None,
+        hash_reducers: None,
+    };
+    let Ok(JobPlan::StepJson { columns, .. }) = plan(&request) else {
+        panic!("Q23 reads its rows late");
+    };
+    let picked = picks(columns[0].column, row_group);
+    let Ok(JobPlan::Json { exec, .. }) = plan_next(&request, &[&picked]) else {
+        panic!("Q23's read-back is the job's last graph");
+    };
+    exec
 }
 
 /// Q23 prints all 105 columns of its ten rows: on the full hits footer it picks rows from

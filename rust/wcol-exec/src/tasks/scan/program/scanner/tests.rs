@@ -188,10 +188,15 @@ fn share_what_the_limit_leaves(held: Dictionaries) {
     let sized = |limit| size_scan(&footer, reads(), 1024, held, limit);
     let full = sized(SCAN_BYTES_LIMIT).unwrap();
     let bytes = |scan: &ScannerSettings| scan_bytes(&footer, scan, 1024, held).unwrap();
+    // The scan reads its two row groups a buffer each, so it can give one up.
+    assert_eq!(full.window, 2);
+    let fewer = ScannerSettings { window: 1, ..full };
+    // Its columns are smaller than a writer's page, so what they likely need is their bounds:
+    // where one buffer leaves those short, the scan keeps one.
     let fixed = ScannerSettings {
         page_bytes: 0,
         dictionary_bytes: 0,
-        ..full
+        ..fewer
     };
     let charge = |dictionary_bytes: u64| {
         bytes(&ScannerSettings {
@@ -201,9 +206,6 @@ fn share_what_the_limit_leaves(held: Dictionaries) {
     };
     let (pages, dictionaries) = (full.page_bytes as usize, full.dictionary_bytes);
     assert!(pages > 2 && dictionaries > 2);
-    // The scan reads its two row groups a buffer each, so it can give one up.
-    assert_eq!(full.window, 2);
-    let fewer = ScannerSettings { window: 1, ..full };
     let (mut both_short, mut one_buffer) = (0, 0);
     for limit in bytes(&fixed) + 1..=bytes(&full) + 1 {
         let scan = sized(limit).unwrap();
@@ -228,13 +230,13 @@ fn share_what_the_limit_leaves(held: Dictionaries) {
             fixed
         );
         assert!(scan.page_bytes as usize <= pages && scan.dictionary_bytes <= dictionaries);
-        // The pages get at least half the room, or their bound.
+        // The room holds less than both bounds, so they share it in proportion to them: the
+        // pages get at least their share.
         let room = limit - bytes(&fixed);
-        let page_share = pages.min(room / 2);
+        let page_share = room * pages / (pages + charge(dictionaries));
         assert!(scan.page_bytes as usize >= page_share);
-        // The dictionaries get the most the rest holds, or their bound.
-        let next = scan.dictionary_bytes + 1;
-        assert!(scan.dictionary_bytes == dictionaries || charge(next) > room - page_share);
+        // The dictionaries get the most the rest holds.
+        assert!(charge(scan.dictionary_bytes + 1) > room - page_share);
         // And the pages what the dictionaries leave: nothing is left over below a bound.
         assert!(scan.page_bytes as usize == pages || bytes(&scan) == limit);
         both_short +=
@@ -253,6 +255,82 @@ fn share_what_the_limit_leaves(held: Dictionaries) {
     let before = bytes(&fixed);
     assert_eq!(sized(before), Err(too_large(before)));
     assert_eq!(sized(before - 1), Err(too_large(before - 1)));
+}
+
+/// A footer bounds a page by its whole chunk, far past what a writer puts in one. Under a
+/// limit short of the bounds, a scan keeps as many read buffers as leave its pages and
+/// dictionaries what they likely need, and the pages give up their half of the room before
+/// the dictionaries go short of theirs.
+#[test]
+fn a_squeezed_scan_keeps_what_its_dictionaries_likely_need() {
+    let mut groups = two_row_groups();
+    for (at, chunk) in groups
+        .iter_mut()
+        .flat_map(|group| &mut group.chunks)
+        .enumerate()
+    {
+        chunk.offset = (at as u64 + 1) * (64 << 20);
+        chunk.length = 32 << 20;
+        chunk.uncompressed = 64 << 20;
+        // A dictionary page this large could decompress to the whole chunk.
+        chunk.dictionary_bytes = chunk.dictionary_bytes.map(|_| 16 << 20);
+    }
+    let footer = groups_footer(&groups, None, &catalog()).unwrap();
+    let held = Dictionaries::Lent;
+    let sized = |limit| size_scan(&footer, reads(), 1024, held, limit).unwrap();
+    let bytes = |scan: &ScannerSettings| scan_bytes(&footer, scan, 1024, held).unwrap();
+    let bounds = bounds(&footer, reads()).unwrap();
+    let likely = likely(&footer, bounds).unwrap();
+    // `url`'s and `id`'s pages, and `url`'s dictionary, at most a likely page each.
+    let page = LIKELY_PAGE_BYTES as u64;
+    assert_eq!(
+        (likely.page_bytes, likely.dictionary_bytes),
+        (2 * page, page)
+    );
+    let at = |scan: ScannerSettings, window| ScannerSettings { window, ..scan };
+    let most = bounds.window;
+    assert!(most > 1);
+    let (mut over_half, mut short) = (0, 0);
+    for limit in (bytes(&at(likely, 1)) - page as usize..bytes(&at(likely, most)) + page as usize)
+        .step_by(64 << 10)
+    {
+        let scan = sized(limit);
+        assert!(bytes(&scan) <= limit);
+        let window = (1..=most)
+            .rev()
+            .find(|&window| bytes(&at(likely, window)) <= limit)
+            .unwrap_or(1);
+        assert_eq!(scan.window, window);
+        let fixed = ScannerSettings {
+            page_bytes: 0,
+            dictionary_bytes: 0,
+            ..at(bounds, window)
+        };
+        let room = (limit - bytes(&fixed)) as u64;
+        let charge = |dictionary_bytes| {
+            (bytes(&ScannerSettings {
+                dictionary_bytes,
+                ..fixed
+            }) - bytes(&fixed)) as u64
+        };
+        if room >= likely.page_bytes + charge(likely.dictionary_bytes) {
+            // Each gets at least its likely need, though the pages' half is less.
+            assert!(scan.dictionary_bytes >= likely.dictionary_bytes);
+            assert!(scan.page_bytes >= likely.page_bytes);
+            over_half += u64::from(charge(likely.dictionary_bytes) > room / 2);
+        } else {
+            // Short of both, they share the room in proportion to them.
+            short += 1;
+            let both = likely.page_bytes + charge(likely.dictionary_bytes);
+            assert!(scan.page_bytes >= room * likely.page_bytes / both);
+            assert!(charge(scan.dictionary_bytes + 1) > room - room * likely.page_bytes / both);
+        }
+    }
+    assert!(
+        over_half > 0,
+        "some limits give the dictionaries more than half the room"
+    );
+    assert!(short > 0, "some limits leave less than both likely needs");
 }
 
 #[test]

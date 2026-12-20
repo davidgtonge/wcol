@@ -559,15 +559,29 @@ fail first at an end gone (`Slot::take_task`,
   reducers than the budget holds tables of their 16 MiB target, no more partitions written as
   Parquet shards (a CTE's table, a grouped export) than the three eighths the scans leave hold
   the shards' sinks, about 85 MiB each (`max_shards`), and the scans' floors within five eighths
-  of it, evenly between a graph's scans (`scans_memory`). A scan whose floor at its
+  of it, evenly between a graph's scans (`scans_memory`), or a read-back's column groups by
+  need (below). A scan whose floor at its
   scanner's own limit (60 MiB) passes its share gets the largest limit, in whole MiB, at which
   it fits, its read window shrinking with it (`fit_scan`). At a few GiB nothing changes: the 43
   ClickBench plans at 12 GiB are those planned without a budget. At 256 MiB on four threads
   every one plans within it (`full_hits_plans_within_256_mib`), Q28's floors at 196 MiB where
   they were 753. A scanner below its footer's bounds refuses a page or dictionary its room does
-  not hold when it reads it (`PageTooLarge`, `DictionaryTooLarge`): the footer bounds a page by
-  its whole chunk. Q23's read-back at 256 MiB does: its eleven column groups get 15 MiB each,
-  and the 34 small columns of one need about 24.
+  not hold when it reads it (`PageTooLarge`, `DictionaryTooLarge`). The footer bounds a page
+  by its whole chunk and a dictionary by what its page could decompress to, five to a hundred
+  times what ClickBench's file holds, so below the bounds a scan is sized for what its columns
+  likely need: a page and a dictionary page each of at most 2 MiB, twice the writers' default
+  (`size_scan`). It keeps as many read buffers as leave its pages and dictionaries that; its
+  pages take at most half the room but leave the dictionaries theirs, and with less room
+  than both the two share it in proportion. A row top-k's read-back runs its column groups at
+  once, each with an even share of the scans' memory; where that leaves some short of their
+  bounds, a group at its bounds keeps what it was planned in, and the others share the rest
+  in proportion to what their scans likely need (`read_back_scans`): one text column needs a
+  fraction of thirty small ones. The 2 MiB is a guess at the writer, and a guess is no reason
+  to take a group off its bounds: DuckDB, which wrote the 500k sample, makes a page a chunk,
+  and its Title pages are 27 MiB. On full hits Q18 and Q22, whose user ids' dictionaries went
+  short at 192 MiB with the room split in half, fit at 192; Q23's read-back fits at 384 MiB,
+  where its groups once got an even 20 MiB and the widest needed more. At 256 it does not:
+  two of its one-text-column groups get 1.14 MiB for pages of up to 1.26.
 - **A plan over budget is a typed error.** Nothing falls back, and the host shrinks nothing to
   fit.
 - **Two measurements, reported apart:**

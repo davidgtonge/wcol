@@ -1,0 +1,105 @@
+name: SIMD lab cpu
+
+# Experiment, not for merge: what stable Rust gets from a newer x86-64 baseline instead of nightly.
+# native_bench built by stable 1.94.0 for x86-64 (SSE2, today's native build), x86-64-v2 (SSSE3,
+# SSE4.2, POPCNT) and x86-64-v3 (AVX2, BMI2, FMA), run interleaved on one runner on full hits,
+# every ClickBench query (scripts/simd-lab/abn.py). Runs on a push to nightly-simd-lab whose
+# commit message says [cpu].
+on:
+  push:
+    branches: [nightly-simd-lab]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: build (${{ matrix.arch }}, ${{ matrix.build }})
+    if: contains(github.event.head_commit.message, '[cpu]')
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x86-64]
+        build: [v1, v2, v3]
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain
+        run: |
+          features=native,alloc-track-native tc=1.94.0
+          case "${{ matrix.build }}" in
+            v1) cpu=x86-64 ;;
+            v2) cpu=x86-64-v2 ;;
+            v3) cpu=x86-64-v3 ;;
+          esac
+          echo "RUSTFLAGS=-C target-cpu=$cpu" >> "$GITHUB_ENV"
+          rustup toolchain install "$tc" --profile minimal
+          echo "TC=$tc" >> "$GITHUB_ENV"
+          echo "FEATURES=$features" >> "$GITHUB_ENV"
+      - name: Build native_bench
+        working-directory: rust
+        run: |
+          start=$(date +%s)
+          cargo "+$TC" build --release -p wcol --features "$FEATURES" --bin native_bench
+          mkdir -p ../out
+          cp target/release/native_bench "../out/nb-${{ matrix.build }}"
+          { rustc "+$TC" -vV; echo "features $FEATURES, $RUSTFLAGS"; echo "build s $(( $(date +%s) - start ))"; ls -l target/release/native_bench; } | tee "../out/rustc-${{ matrix.build }}.txt"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cpu-nb-${{ matrix.arch }}-${{ matrix.build }}
+          path: out/
+
+  ab:
+    name: interleaved (${{ matrix.arch }})
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: x86-64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 240
+    env:
+      HITS_URL: https://datasets.clickhouse.com/hits_compatible/hits.parquet
+    steps:
+      - uses: actions/checkout@v4
+      - name: Machine
+        run: |
+          mkdir -p ab-out
+          { nproc; free -g; lscpu; uname -a; } | tee ab-out/machine.txt
+          lscpu | grep 'Model name'
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: cpu-nb-${{ matrix.arch }}-*
+          path: ${{ runner.temp }}/bins
+          merge-multiple: true
+      - name: Binaries
+        run: |
+          chmod +x "$RUNNER_TEMP"/bins/nb-*
+          cat "$RUNNER_TEMP"/bins/rustc-*.txt | tee ab-out/builds.txt
+      - name: Full hits
+        run: |
+          curl -fsSL --retry 5 --retry-all-errors -o "$RUNNER_TEMP/hits.parquet" "$HITS_URL"
+          stat -c %s "$RUNNER_TEMP/hits.parquet"
+      - name: Interleaved runs
+        env:
+          HITS: ${{ runner.temp }}/hits.parquet
+          WCOL_QUERIES: scripts/clickbench-queries.tsv
+          ROUNDS: 3
+          RUNS: 3
+          THREADS: 4
+          # The bench workflow's budget.
+          MEM_GIB: 12
+          OUT: ab-out/ab.jsonl
+        run: |
+          b="$RUNNER_TEMP/bins"
+          mkdir -p "$RUNNER_TEMP/spill"
+          SIDES="v1=$b/nb-v1,v2=$b/nb-v2,v3=$b/nb-v3" \
+            TMPDIR="$RUNNER_TEMP/spill" python3 scripts/simd-lab/abn.py | tee ab-out/ab.txt
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: cpu-${{ matrix.arch }}
+          path: ab-out/

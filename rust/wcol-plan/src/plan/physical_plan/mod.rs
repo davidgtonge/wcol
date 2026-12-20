@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 
 use thiserror::Error;
 
-use wcol_exec::program::types::{AggExpr, AggKind, NodeId, SortKey, SortTarget};
+use wcol_exec::program::types::{AggExpr, AggKind, GroupValue, NodeId, SortKey, SortTarget};
 use wcol_exec::tasks::scan::program::ingest::{IngestGroup, IngestGroupChunk};
 use wcol_predicate::{Literal, Predicate};
 
@@ -76,6 +76,7 @@ pub use catalog::*;
 pub use config::*;
 pub use exchange::*;
 use fetch::*;
+pub(crate) use shape::smallest_groups;
 use shape::*;
 pub use shape::{HashKeys, Merge, Shape, Sink};
 use units::*;
@@ -87,8 +88,14 @@ use wcol_exec::program::compute::Computed;
 #[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq)]
 pub enum WcolPhysicalPlan {
-    /// The footer answers alone: each aggregate's value, in order. No scan runs.
-    Footer { values: Vec<i64> },
+    /// The footer answers alone: each aggregate's value, in order, and the values `computed`
+    /// from them, as the one row of an ungrouped aggregate, which `limit` keeps or drops. No
+    /// scan runs.
+    Footer {
+        values: Vec<i64>,
+        computed: Vec<GroupValue>,
+        limit: Option<Limit>,
+    },
     /// Scans, and what runs after them.
     Scans(ScanPlan),
 }
@@ -171,7 +178,12 @@ pub fn lower_to_physical(
 
     check(logical)?;
     if let Some(values) = metadata_answer(logical, metadata)? {
-        return Ok(WcolPhysicalPlan::Footer { values });
+        let computed = logical.aggregate().map(|agg| agg.computed.clone());
+        return Ok(WcolPhysicalPlan::Footer {
+            values,
+            computed: computed.unwrap_or_default(),
+            limit: logical.limit,
+        });
     }
 
     let mut units = resolve(logical, metadata)?;

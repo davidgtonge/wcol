@@ -12,6 +12,7 @@ use std::fs::File;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use jobs::{any_rows_at_limit, hits_subset_path, same_answer, BATCH_ROWS};
@@ -35,14 +36,14 @@ fn procs(processes: u32) -> Procs<'static> {
     }
 }
 
-fn hits() -> (PathBuf, File, Plan) {
+fn hits() -> (PathBuf, File, Arc<Plan>) {
     let path = hits_subset_path();
     let file = File::open(&path).expect("committed hits sample");
     let footer = footer(&file).unwrap();
     (path, file, footer)
 }
 
-fn request<'a>(body: &'a str, footer: &Plan, nodes: u32) -> PlanRequest<'a> {
+fn request<'a>(body: &'a str, footer: &Arc<Plan>, nodes: u32) -> PlanRequest<'a> {
     PlanRequest {
         max_nodes: nodes,
         batch_rows: BATCH_ROWS,

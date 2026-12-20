@@ -15,7 +15,6 @@ use crate::program::types::{ClaimUnit, SortTarget};
 use crate::tasks::iterative::ResidentExec;
 use wcol_data::catalog::CatalogColumn;
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
-use wcol_data::mask::words_for;
 use wcol_data::{emptied_views, OwnedWcolBatch, WcolBatch, WcolColumn};
 use wcol_predicate::{CmpOp, Literal, Predicate};
 
@@ -146,6 +145,9 @@ struct Combines {
     items: Vec<CombineOutput>,
     /// Computation currently consuming the lent batch.
     active: usize,
+    /// The planned column the smallest groups' bound filters in the scanner: their first key
+    /// part's ([`bound_slot`]), when one computation wants only its smallest groups.
+    bounded: Option<u32>,
 }
 
 /// Where the task is: the source sends batches, then the output ends, then its last bytes go.
@@ -197,10 +199,18 @@ impl ScanTask {
                     rows, catalog, slot_bytes, strings, bounded,
                 )?))
             }
-            ScanOutput::Combine(combines) => Output::Combine(Box::new(
-                Combines::open(combines, catalog, slot_bytes, batch_rows)
-                    .map_err(ScanTaskError::Combine)?,
-            )),
+            ScanOutput::Combine(combines) => {
+                let mut open = Combines::open(combines, catalog, slot_bytes, batch_rows)
+                    .map_err(ScanTaskError::Combine)?;
+                open.bounded = match combines.as_slice() {
+                    [one] if one.smallest.is_some() => one
+                        .group_by
+                        .first()
+                        .and_then(|&key| bound_slot(key, catalog, source.planned_columns())),
+                    _ => None,
+                };
+                Output::Combine(Box::new(open))
+            }
         };
         let after = computed_after_filter(program)?;
         let computing = if after.is_empty() {
@@ -225,13 +235,11 @@ impl ScanTask {
             if !fused.specs.is_empty() || fused.rows.is_some() {
                 source.set_fusion(fused).map_err(ScanTaskError::open)?;
             }
-            if let Some(predicate) = split.remaining.iter().find(|predicate| {
-                let column = predicate.column();
-                computing.as_ref().is_some_and(|c| c.computes(column))
-            }) {
+            let computed = |column: &u32| computing.as_ref().is_some_and(|c| c.computes(*column));
+            let mut tested = split.remaining.iter().flat_map(Predicate::columns);
+            if let Some(column) = tested.find(computed) {
                 return Err(ScanTaskError::open(format!(
-                    "a filter on computed column {}",
-                    predicate.column()
+                    "a filter on computed column {column}"
                 )));
             }
             if split.remaining.is_empty() {
@@ -573,9 +581,10 @@ pub fn least_frame_bytes(program: &ScanProgram) -> Result<usize, ScanTaskError> 
 /// slots: its source ([`source_bytes`]) and its room for a batch's column views
 /// ([`views_bytes`]); the scanner's ([`scan_bytes`]: its reads, pages, dictionaries and
 /// strings, and a rows output's dictionary copy and row ids); its residual filter's
-/// ([`residual_bytes`]); each combine's table ([`Combiner::bytes_for`]) and keying
-/// ([`combine::keying_bytes`]); or a rows output's rows ([`row_output_bytes`]); and the decoded
-/// program itself, held while the task opens ([`ScanProgram::heap_bytes`]).
+/// ([`residual_bytes`]); each combine's table ([`Combiner::bytes_for`]), keying
+/// ([`combine::keying_bytes`]) and least first key parts ([`combine::least_bytes`]); or a rows
+/// output's rows ([`row_output_bytes`]); and the decoded program itself, held while the task
+/// opens ([`ScanProgram::heap_bytes`]).
 pub fn task_bytes(
     program: &ScanProgram,
     slots: Slots,
@@ -622,8 +631,10 @@ pub fn task_bytes(
             let table = Combiner::bytes_for(&config)
                 .map_err(|err| ScanTaskError::Combine(Unsupported::Config(err)))?;
             let keying = combine::keying_bytes(&config, program.batch_rows as usize);
+            let least = combine.smallest.map_or(0, combine::least_bytes);
             sum.checked_add(table)
                 .and_then(|sum| sum.checked_add(keying))
+                .and_then(|sum| sum.checked_add(least))
                 .ok_or_else(too_large)
         })?;
     slots
@@ -670,10 +681,9 @@ fn computed_bytes(program: &ScanProgram, footer: &ScanFooter) -> Result<usize, S
 }
 
 /// What a scan's residual filter holds, the predicates its scanner does not fuse
-/// ([`split_fusion`]): its mask, room for a batch's words, which holds the last batch's until
-/// the next; and, as a `CASE`'s predicates do ([`Computing::bytes_for`]), a byte for each
-/// entry of the dictionary each predicate last tested. The scanner charges a dictionary of `n`
-/// entries at least `4n` bytes of its room.
+/// ([`split_fusion`]), as a `CASE`'s do ([`BatchFilter::bytes_for`]): its masks, and a byte
+/// for each entry of the dictionary each predicate last tested. The scanner charges a
+/// dictionary of `n` entries at least `4n` bytes of its room.
 fn residual_bytes(program: &ScanProgram, footer: &ScanFooter) -> Result<usize, ScanTaskError> {
     let split =
         split_fusion(program, &footer.columns, footer.row_id).map_err(ScanTaskError::open)?;
@@ -682,11 +692,12 @@ fn residual_bytes(program: &ScanProgram, footer: &ScanFooter) -> Result<usize, S
     }
     let batch_rows = program.batch_rows as usize;
     let config = scan_config(&program.source.scan, footer.columns.len(), batch_rows);
-    let entries = split
-        .remaining
-        .len()
-        .saturating_mul(config.dictionary_bytes / 4);
-    Ok(entries.saturating_add(words_for(batch_rows) * size_of::<u32>()))
+    let entries = config.dictionary_bytes / 4;
+    Ok(BatchFilter::bytes_for(
+        &split.remaining,
+        batch_rows,
+        entries,
+    ))
 }
 
 /// What a room for column views holds once it has held `columns` views ([`ScanTask`]'s
@@ -859,7 +870,7 @@ impl Output {
     fn bound(&self) -> Option<Predicate> {
         match self {
             Output::Rows(rows) => rows.bound(),
-            Output::Combine(_) => None,
+            Output::Combine(combines) => combines.bound(),
         }
     }
 }
@@ -884,7 +895,22 @@ impl Combines {
             base += combine.partitions;
             items.push(item);
         }
-        Ok(Self { items, active: 0 })
+        Ok(Self {
+            items,
+            active: 0,
+            bounded: None,
+        })
+    }
+
+    /// The smallest groups' bound on their first key part, for the scanner to drop the rows
+    /// past it ([`super::combine::Least`]).
+    fn bound(&self) -> Option<Predicate> {
+        let value = self.items.first()?.least()?.bound()?;
+        Some(Predicate::Compare {
+            column: self.bounded?,
+            op: CmpOp::LtEq,
+            value: Literal::Int(value),
+        })
     }
 
     /// Whether the current batch is still lent: `items[active]` stopped in it, and it and the
@@ -1024,11 +1050,18 @@ fn split_fusion(
     let mut remaining = Vec::new();
     let mut row_ids = None;
     for (i, predicate) in program.filter.iter().enumerate() {
+        let mut tested = predicate.columns();
+        if let Some(column) = tested.find(|&id| program.catalog.get(id as usize).is_none()) {
+            return Err(format!("filter column {column} is not in the catalog"));
+        }
+        // No scanner kernel runs an OR: it stays on the batch, over every column it tests.
+        if let Predicate::Or(_) = predicate {
+            needed.extend(predicate.columns());
+            remaining.push(predicate.clone());
+            continue;
+        }
         let mut spec = predicate.clone();
         let catalog_id = spec.column();
-        if program.catalog.get(catalog_id as usize).is_none() {
-            return Err(format!("filter column {catalog_id} is not in the catalog"));
-        }
         if row_ids.is_none() && row_id == Some(catalog_id) {
             if let Some(ids) = listed_ids(predicate) {
                 row_ids = Some(ids);
@@ -1139,6 +1172,12 @@ fn bound_column(rows: &Rows, catalog: &[CatalogColumn], planned: &[u32]) -> Opti
     let SortTarget::Column(column) = rows.top_k.as_ref()?.keys.first()?.target else {
         return None;
     };
+    bound_slot(column, catalog, planned)
+}
+
+/// Column `column`'s planned slot, when the scanner fuses an integer comparison on it, for a
+/// bound to drop rows there.
+fn bound_slot(column: u32, catalog: &[CatalogColumn], planned: &[u32]) -> Option<u32> {
     let slot = planned.iter().position(|&id| id == column)?;
     let meta = wcol_predicate::ColumnMeta::of(catalog.get(column as usize)?);
     let probe = Predicate::Compare {

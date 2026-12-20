@@ -412,3 +412,114 @@ fn a_computed_value_past_i128_overflows() {
     let overflow = ValuesError::Aggregate(AggError::Overflow);
     assert_eq!(add(2).err(), Some(overflow));
 }
+
+/// A value over a group's final values computes as DuckDB's SQL does: `/` a float, by zero
+/// too; integers exact past `i64`; NULL where a side is; a comparison a truth. A keep drops the
+/// groups whose truth is not true before the order sees them, sorted or streamed under a limit.
+#[test]
+fn values_over_aggregates_compute_and_keep_groups_before_the_limit() {
+    use crate::program::types::{Apply, Operand, ValueOp};
+    use wcol_predicate::CmpOp;
+    let sum_and_count = || {
+        vec![
+            agg(AggKind::Sum, Some(USER)),
+            agg(AggKind::Count, Some(USER)),
+        ]
+    };
+    let query = Query {
+        group_by: &[REGION],
+        aggregates: sum_and_count,
+    };
+    // A stream a region, region 1 landing first.
+    let region = |region: i64, users: Vec<i64>| {
+        let mut batch = OwnedWcolBatch::empty();
+        let rows = users.len();
+        batch.push_i64_column(REGION, vec![region; rows], vec![1; rows]);
+        let present = users.iter().map(|&user| u8::from(user != 0)).collect();
+        batch.push_i64_column(USER, users, present);
+        batch.set_row_count(rows).unwrap();
+        stream_of(query, [batch].into_iter())
+    };
+    let streams = [
+        region(1, vec![0, 0]),
+        region(0, vec![5, 0, 7]),
+        region(2, vec![i64::MAX, i64::MAX]),
+    ];
+    let apply = |op, left, right| GroupValue::Apply(Apply { op, left, right });
+    let (sum, count) = (Operand::Aggregate(0), Operand::Aggregate(1));
+    // Columns 3 to 6, after the key, the sum and the count.
+    let computed = vec![
+        apply(ValueOp::Div, sum, count),
+        apply(ValueOp::Mul, sum, Operand::Int(2)),
+        apply(ValueOp::Div, count, Operand::Int(0)),
+        apply(ValueOp::Compare(CmpOp::Gt), count, Operand::Int(0)),
+    ];
+    let rows = |steps: &[CoordinatorStep]| {
+        let schema = schema(query.group_by, &(query.aggregates)(), &catalog()).unwrap();
+        let (order, _) = GroupOrder::split(steps).unwrap();
+        let mut values = FinalValues::new(schema, computed.clone(), order).unwrap();
+        for stream in &streams {
+            for (kind, payload) in wcs_frames(stream) {
+                if kind == FrameKind::Partial {
+                    values.push(payload).unwrap();
+                }
+            }
+        }
+        let batch = values.take().unwrap();
+        let mut storage = Vec::new();
+        let view = batch.view_with(&mut storage);
+        let cell = |column: &WcolColumn, row: usize| match column {
+            WcolColumn::I64 { nulls, .. }
+            | WcolColumn::F64 { nulls, .. }
+            | WcolColumn::Utf8 { nulls, .. }
+                if nulls[row] == 0 =>
+            {
+                "NULL".to_string()
+            }
+            WcolColumn::I64 { values, .. } => values.get(row).to_string(),
+            WcolColumn::F64 { values, .. } => values.get(row).to_string(),
+            WcolColumn::Utf8 {
+                offsets,
+                lengths,
+                bytes,
+                ..
+            } => String::from_utf8(utf8_span(offsets, *lengths, bytes, row).to_vec()).unwrap(),
+            _ => panic!("final values are numbers or text"),
+        };
+        (0..view.row_count)
+            .map(|row| view.columns.iter().map(|c| cell(c, row)).collect())
+            .collect::<Vec<Vec<String>>>()
+    };
+    let (twice_max, four_max) = ("18446744073709551614", "36893488147419103228");
+    let first = ["0", "12", "2", "6", "24", "inf", "1"];
+    let last = [
+        "2",
+        twice_max,
+        "2",
+        "9223372036854776000",
+        four_max,
+        "inf",
+        "1",
+    ];
+    let nan = ["1", "NULL", "0", "NULL", "NULL", "NaN", "0"];
+    assert_eq!(rows(&[]), [first, nan, last]);
+    let keep = CoordinatorStep::Keep(6);
+    assert_eq!(rows(std::slice::from_ref(&keep)), [first, last]);
+    // The second group kept, though the first that landed is dropped.
+    let limit = CoordinatorStep::Limit {
+        skip: 1,
+        fetch: Some(1),
+    };
+    assert_eq!(rows(&[keep.clone(), limit]), [last]);
+    let first_mean = CoordinatorStep::Sort(vec![SortKey {
+        target: SortTarget::Column(3),
+        descending: false,
+        nulls_first: true,
+    }]);
+    let one = CoordinatorStep::Limit {
+        skip: 0,
+        fetch: Some(1),
+    };
+    assert_eq!(rows(&[first_mean.clone(), one.clone()]), [nan]);
+    assert_eq!(rows(&[keep, first_mean, one]), [first]);
+}

@@ -16,7 +16,7 @@ use wcol_parquet::{open_plan, Plan};
 fn shape(plan: &WcolPhysicalPlan) -> &Shape {
     match plan {
         WcolPhysicalPlan::Scans(plan) => &plan.shape,
-        WcolPhysicalPlan::Footer { values } => panic!("a footer answer: {values:?}"),
+        WcolPhysicalPlan::Footer { values, .. } => panic!("a footer answer: {values:?}"),
     }
 }
 
@@ -422,6 +422,57 @@ fn a_v2_aggregate_jobs_scans_combine_in_the_planned_combiner_budget() {
     }
 }
 
+/// A LIMIT that wants only the smallest groups by an integer first key, with no ORDER BY or
+/// by the group keys: each scan keeps the rows of its `skip + fetch` least first key parts
+/// and queues its units by that key's footer bounds. A string first key, a descending order,
+/// HAVING or a COUNT(DISTINCT) keep every row.
+#[test]
+fn scans_keep_only_the_smallest_groups_under_a_limit_by_key() {
+    let smallest = |sql: &str| -> Vec<Option<u64>> {
+        let (exec, _) = built(sql, 2, None);
+        scans(&exec)
+            .iter()
+            .flat_map(|scan| match &scan.output {
+                ScanOutput::Combine(combines) => combines.iter().map(|c| c.smallest).collect(),
+                ScanOutput::Rows(_) => vec![],
+            })
+            .collect()
+    };
+    let every = |sql: &str| smallest(sql).iter().all(Option::is_none);
+    for (sql, n) in [
+        ("SELECT a, COUNT(*) FROM flat GROUP BY a LIMIT 3", 3),
+        (
+            "SELECT a, b, COUNT(*) FROM flat GROUP BY a, b LIMIT 3 OFFSET 2",
+            5,
+        ),
+        (
+            "SELECT a, SUM(a) FROM flat GROUP BY a ORDER BY a LIMIT 4",
+            4,
+        ),
+    ] {
+        let kept = smallest(sql);
+        assert!(
+            !kept.is_empty() && kept.iter().all(|&k| k == Some(n)),
+            "{sql}: {kept:?}"
+        );
+    }
+    for sql in [
+        "SELECT b, COUNT(*) FROM flat GROUP BY b LIMIT 3",
+        "SELECT a, COUNT(*) FROM flat GROUP BY a ORDER BY a DESC LIMIT 3",
+        "SELECT a, COUNT(*) FROM flat GROUP BY a HAVING COUNT(*) > 2 LIMIT 3",
+        "SELECT a, COUNT(*) FROM flat GROUP BY a HAVING COUNT(*) > 2 OR SUM(a) = 1 LIMIT 3",
+        "SELECT b, COUNT(*) FROM flat GROUP BY b ORDER BY b LIMIT 3",
+        "SELECT a + 1 AS x, COUNT(*) FROM flat GROUP BY a + 1 ORDER BY x LIMIT 3",
+        "SELECT a, COUNT(*) FROM flat GROUP BY a HAVING SUM(a) > 2 ORDER BY a LIMIT 3",
+        "SELECT a, COUNT(DISTINCT b) FROM flat GROUP BY a LIMIT 3",
+        "SELECT a, COUNT(*) AS c FROM flat GROUP BY a ORDER BY c LIMIT 3",
+        "SELECT a, COUNT(*) FROM flat GROUP BY a",
+        "SELECT a, COUNT(*) FROM flat GROUP BY a LIMIT 1025",
+    ] {
+        assert!(every(sql), "{sql}");
+    }
+}
+
 #[test]
 fn a_v2_mixed_distinct_scan_feeds_two_reducer_families() {
     use wcol_exec::program::types::AggKind;
@@ -716,7 +767,7 @@ fn having_goes_where_groups_are_whole() {
 }
 
 #[test]
-fn reducers_of_whole_groups_cut_them_to_any_under_an_unordered_limit() {
+fn reducers_of_whole_groups_cut_them_to_a_limit_s_groups() {
     let cuts = |sql: &str| -> Vec<(Cut, u64, Option<u64>)> {
         let (exec, _) = built(sql, 2, None);
         graph_tasks(&exec)
@@ -728,10 +779,15 @@ fn reducers_of_whole_groups_cut_them_to_any_under_an_unordered_limit() {
             .collect()
     };
     let any = |skip, fetch| vec![(Cut::Any, skip, Some(fetch)); 2];
+    let least = |skip, fetch| vec![(Cut::Least, skip, Some(fetch)); 2];
     let none = |skip, fetch| vec![(Cut::None, skip, fetch); 2];
     for (sql, expect) in [
-        // No order: any `skip + fetch` groups, HAVING dropping groups first on the reducer.
-        ("SELECT a, COUNT(*) FROM flat GROUP BY a LIMIT 3", any(0, 3)),
+        // No order: any `skip + fetch` groups, HAVING dropping groups first on the reducer;
+        // under an integer first key, the least groups by key, which the scans find too.
+        (
+            "SELECT a, COUNT(*) FROM flat GROUP BY a LIMIT 3",
+            least(0, 3),
+        ),
         (
             "SELECT b, SUM(a) FROM flat GROUP BY b LIMIT 3 OFFSET 2",
             any(2, 3),
@@ -740,6 +796,15 @@ fn reducers_of_whole_groups_cut_them_to_any_under_an_unordered_limit() {
             "SELECT a, COUNT(*) FROM flat GROUP BY a HAVING COUNT(*) > 2 LIMIT 3",
             any(0, 3),
         ),
+        // Ordered by group keys alone: the least by them.
+        (
+            "SELECT a, COUNT(*) FROM flat GROUP BY a ORDER BY a LIMIT 3",
+            least(0, 3),
+        ),
+        (
+            "SELECT b, SUM(a) FROM flat GROUP BY b ORDER BY b LIMIT 3 OFFSET 2",
+            least(2, 3),
+        ),
         // An order the reducers cannot rank by, no LIMIT, and pairs, which a reducer folds
         // only as it outputs them: every group.
         (
@@ -747,12 +812,27 @@ fn reducers_of_whole_groups_cut_them_to_any_under_an_unordered_limit() {
             none(0, Some(3)),
         ),
         (
-            "SELECT a, COUNT(*) FROM flat GROUP BY a ORDER BY a LIMIT 3",
+            "SELECT a, COUNT(*) FROM flat GROUP BY a ORDER BY a DESC LIMIT 3",
             none(0, Some(3)),
         ),
         ("SELECT a, COUNT(*) FROM flat GROUP BY a", none(0, None)),
         (
             "SELECT a, COUNT(DISTINCT b) FROM flat GROUP BY a LIMIT 3",
+            none(0, Some(3)),
+        ),
+        // A HAVING no count bounds keeps groups only once their values are final, on the
+        // finaliser: a reducer cuts none, ranked or not.
+        (
+            "SELECT a, COUNT(*) FROM flat GROUP BY a HAVING SUM(a) > 2 LIMIT 3",
+            none(0, Some(3)),
+        ),
+        (
+            "SELECT a, COUNT(*) FROM flat GROUP BY a HAVING SUM(a) > 2 ORDER BY a LIMIT 3",
+            none(0, Some(3)),
+        ),
+        (
+            "SELECT a, COUNT(*) AS c FROM flat GROUP BY a HAVING SUM(a) > 2 \
+             ORDER BY c DESC LIMIT 3",
             none(0, Some(3)),
         ),
     ] {
@@ -789,6 +869,13 @@ fn a_parquet_export_writes_shards_only_of_groups_having_kept() {
         exports[0].input,
         FinaliseInput::Merge { having, .. } if having == bound
     ));
+    // A HAVING no count bounds: one finaliser merges the groups, keeps them by its truth, the
+    // value after the key and both aggregates, and writes them.
+    let kept = "SELECT a, COUNT(*) FROM flat GROUP BY a HAVING SUM(a) > 2";
+    let (exec, _) = built(kept, 2, Some(4096));
+    let exports = finalisers(&exec);
+    assert_eq!(exports.len(), 1);
+    assert_eq!(exports[0].steps.first(), Some(&CoordinatorStep::Keep(3)));
 }
 
 /// The count a hash graph's reducers rank its groups by, and how they order its ties.

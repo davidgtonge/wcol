@@ -368,6 +368,7 @@ fn parenthesised_predicates_and_expressions() {
         "SELECT COUNT(*) FROM t WHERE (a + 1) = 2",
         "SELECT COUNT(*) FROM t WHERE (a) = 2",
         "SELECT COUNT(*) FROM t WHERE ((a + 1)) = 2",
+        "SELECT COUNT(*) FROM t WHERE (length(a)) = 2",
     ] {
         let q = parse_sql_v0(sql).unwrap();
         assert!(matches!(q.where_, Some(Expr::Compare { .. })), "{sql}");
@@ -537,6 +538,49 @@ fn bang_equals_is_not_equal() {
         "SELECT COUNT(*) FROM t WHERE !a",
     ] {
         assert!(parse_sql_v0(sql).is_err(), "accepted {sql}");
+    }
+}
+
+/// A call stands as a predicate where no operator follows it; ILIKE, GLOB, SIMILAR TO, `~`
+/// and `!~` are the calls DuckDB names them, NOT around a negation.
+#[test]
+fn pattern_operators_are_calls() {
+    for (sql, function, negated) in [
+        ("regexp_matches(a, 'x')", "regexp_matches", false),
+        (
+            "(regexp_full_match(a, 'x', 'i'))",
+            "regexp_full_match",
+            false,
+        ),
+        ("a ILIKE 'x'", "~~*", false),
+        ("a not ilike 'x'", "~~*", true),
+        ("a GLOB '*x'", "~~~", false),
+        ("a SIMILAR TO 'x'", "regexp_full_match", false),
+        ("a NOT SIMILAR TO 'x'", "regexp_full_match", true),
+        ("a ~ 'x'", "regexp_full_match", false),
+        ("a!~'x'", "regexp_full_match", true),
+    ] {
+        let sql = format!("SELECT COUNT(*) FROM t WHERE {sql}");
+        let where_ = parse_sql_v0(&sql).unwrap().where_.unwrap();
+        let call = match (where_, negated) {
+            (Expr::Not(call), true) => *call,
+            (call, false) => call,
+            (other, _) => panic!("{sql}: {other:?}"),
+        };
+        assert!(
+            matches!(&call, Expr::Call { name, args } if name.0 == function && args.len() > 1),
+            "{sql}"
+        );
+    }
+    for sql in [
+        "a NOT ~ 'x'",
+        "a ~",
+        "a SIMILAR 'x'",
+        "a ! ~ 'x'",
+        "a ~~ 'x'",
+    ] {
+        let sql = format!("SELECT COUNT(*) FROM t WHERE {sql}");
+        assert!(parse_sql_v0(&sql).is_err(), "accepted {sql}");
     }
 }
 

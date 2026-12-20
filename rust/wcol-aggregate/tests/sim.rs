@@ -442,11 +442,13 @@ fn oracle(aggs: &[Agg], payloads: &[PartialSnapshot]) -> (Summary, u64) {
 /// `u32::MAX`, the `offset + limit` (each clamped to `u32`) first in rank order; every group
 /// when that is 0 or covers them. Rank order is the highest count first, then each part of the
 /// tie order ascending with NULLs last (integers signed, floats in DuckDB's order, strings by
-/// bytes), then the smaller canonical key.
+/// bytes), then the smaller canonical key. A cut to the least ranks by the tie order alone.
 fn ranked(keys: Keys, all: &Summary, limit: &Limit) -> Summary {
     let clamp = |n: u64| u64::from(u32::try_from(n).unwrap_or(u32::MAX));
-    let (Cut::Rank(rank), Some(fetch)) = (limit.cut, limit.fetch.map(clamp)) else {
-        return all.clone();
+    let (rank, fetch) = match (limit.cut, limit.fetch.map(clamp)) {
+        (Cut::Rank(rank), Some(fetch)) => (Some(rank), fetch),
+        (Cut::Least, Some(fetch)) => (None, fetch),
+        _ => return all.clone(),
     };
     let keep = clamp(limit.skip) + fetch;
     if fetch == u64::from(u32::MAX) || keep == 0 {
@@ -457,7 +459,7 @@ fn ranked(keys: Keys, all: &Summary, limit: &Limit) -> Summary {
         .map(|(key, stats)| {
             let ties = tie_values(&limit.ties, key);
             (
-                std::cmp::Reverse(stats[rank].0),
+                std::cmp::Reverse(rank.map_or(0, |rank| stats[rank].0)),
                 ties,
                 keys.canonical(key),
                 key,
@@ -1739,10 +1741,19 @@ fn producers_labels_are_ignored_and_the_output_carries_the_configured_one() {
 
 #[test]
 fn a_ranked_query_outputs_the_top_groups_resident_or_spilled() {
+    ranked_query_outputs_the_top_groups(Cut::Rank(0));
+}
+
+#[test]
+fn a_cut_to_the_least_outputs_the_least_groups_by_key_resident_or_spilled() {
+    ranked_query_outputs_the_top_groups(Cut::Least);
+}
+
+fn ranked_query_outputs_the_top_groups(cut: Cut) {
     let limit = |skip, fetch| Limit {
         skip,
         fetch,
-        cut: Cut::Rank(0),
+        cut,
         ties: Vec::new(),
         having: None,
     };
@@ -1868,7 +1879,7 @@ fn a_cut_to_any_outputs_as_many_whole_groups_and_reads_no_partition_past_them() 
 }
 
 #[test]
-fn a_cut_to_any_is_of_a_grouped_query_s_groups_not_pairs() {
+fn a_cut_to_any_or_the_least_is_of_a_grouped_query_s_groups_not_pairs() {
     let ungrouped = Schema::new(
         0,
         0,
@@ -1880,15 +1891,17 @@ fn a_cut_to_any_is_of_a_grouped_query_s_groups_not_pairs() {
         }],
     )
     .unwrap();
-    for schema in [ungrouped, Pairs::Numeric.schema()] {
-        let mut c = config(schema, 1, 10, 0);
-        c.limit.cut = Cut::Any;
-        let why = Invalid::Cut;
-        assert_eq!(Reducer::bytes_for(&c), Err(ConfigError::Invalid(why)));
+    for cut in [Cut::Any, Cut::Least] {
+        for schema in [ungrouped.clone(), Pairs::Numeric.schema()] {
+            let mut c = config(schema, 1, 10, 0);
+            c.limit.cut = cut;
+            let why = Invalid::Cut;
+            assert_eq!(Reducer::bytes_for(&c), Err(ConfigError::Invalid(why)));
+        }
+        let mut c = config(grouped_schema(), 1, 10, 0);
+        c.limit.cut = cut;
+        assert!(Reducer::new(c).is_ok());
     }
-    let mut c = config(grouped_schema(), 1, 10, 0);
-    c.limit.cut = Cut::Any;
-    assert!(Reducer::new(c).is_ok());
 }
 
 #[test]
@@ -3881,7 +3894,9 @@ fn every_group_of_pairs_is_output_once_however_its_pairs_split() {
                         );
                         match (limit.cut, shape.groups()) {
                             (Cut::None, _) => assert_same(&got, &expect, &case),
-                            (Cut::Any, _) => unreachable!("pairs take no cut to any"),
+                            (Cut::Any | Cut::Least, _) => {
+                                unreachable!("pairs take no cut to any or the least")
+                            }
                             (Cut::Rank(_), Some(keys)) => {
                                 assert_top(keys, &got, &expect, &limit, &case)
                             }

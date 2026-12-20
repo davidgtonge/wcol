@@ -156,6 +156,8 @@ pub enum AggFn {
 pub enum BinOp {
     Add,
     Sub,
+    Mul,
+    Div,
 }
 
 use wcol_predicate::CmpOp;

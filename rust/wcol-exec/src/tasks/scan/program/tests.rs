@@ -72,6 +72,7 @@ fn count_by(column: u32, partitions: u32) -> ScanOutput {
         partitions,
         route: Route::Key,
         table_bytes: 4 << 20,
+        smallest: None,
     }])
 }
 
@@ -150,6 +151,7 @@ fn every_output_round_trips() {
             partitions: 4,
             route: Route::Group,
             table_bytes: 2 << 20,
+            smallest: None,
         })
         .collect(),
     );
@@ -165,8 +167,10 @@ fn every_output_round_trips() {
         row_group_rows: 1000,
         partition_columns: vec![1],
     };
+    let or = Predicate::Or(vec![vec![gt(0, 1)], vec![gt(2, 3), gt(0, 4)]]);
     let programs = [
         program(vec![gt(0, 1)], count_by(2, 8)),
+        program(vec![gt(2, 0), or], count_by(0, 2)),
         program(Vec::new(), two),
         program(
             Vec::new(),

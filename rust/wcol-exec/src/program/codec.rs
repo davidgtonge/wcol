@@ -17,7 +17,14 @@ pub enum LogicalWireError {
     TrailingBytes,
     UnexpectedEnd,
     UnknownTag,
+    /// ORs nested deeper than a program's may be.
+    TooDeep,
 }
+
+/// How deep a program's ORs may nest: an OR in a branch of one in a branch of another, and so
+/// on. The parser nests an expression's parentheses at most 64 deep, and an OR needs one more
+/// pair of them for each OR it is in; this bounds the stack a damaged program takes to read.
+const MAX_OR_DEPTH: usize = 128;
 
 pub fn push_u32(out: &mut Vec<u8>, value: u32) {
     out.extend_from_slice(&value.to_le_bytes());
@@ -220,8 +227,16 @@ pub fn encode_predicate(predicate: &Predicate, out: &mut Vec<u8>) {
             column,
             pattern,
             negated,
+        }
+        | Predicate::Regex {
+            column,
+            pattern,
+            negated,
         } => {
-            out.push(4);
+            out.push(match predicate {
+                Predicate::Like { .. } => 4,
+                _ => 8,
+            });
             push_u32(out, *column);
             push_str(out, pattern);
             out.push(u8::from(*negated));
@@ -244,10 +259,25 @@ pub fn encode_predicate(predicate: &Predicate, out: &mut Vec<u8>) {
             push_u32(out, *column);
             out.push(u8::from(*negated));
         }
+        Predicate::Or(branches) => {
+            out.push(7);
+            push_u32(out, branches.len() as u32);
+            for branch in branches {
+                push_u32(out, branch.len() as u32);
+                for predicate in branch {
+                    encode_predicate(predicate, out);
+                }
+            }
+        }
     }
 }
 
 pub fn decode_predicate(cur: &mut &[u8]) -> Result<Predicate, LogicalWireError> {
+    decode_nested(cur, MAX_OR_DEPTH)
+}
+
+/// A predicate whose ORs nest at most `depth` deep.
+fn decode_nested(cur: &mut &[u8], depth: usize) -> Result<Predicate, LogicalWireError> {
     let tag = *cur.first().ok_or(LogicalWireError::UnexpectedEnd)?;
     *cur = &cur[1..];
     Ok(match tag {
@@ -256,15 +286,23 @@ pub fn decode_predicate(cur: &mut &[u8]) -> Result<Predicate, LogicalWireError> 
             op: decode_cmp(cur)?,
             value: decode_literal(cur)?,
         },
-        4 => {
+        // LIKE, and a regular expression: a column, a pattern and whether it is negated.
+        4 | 8 => {
             let column = read_u32(cur)?;
             let pattern = read_str(cur)?;
             let negated = *cur.first().ok_or(LogicalWireError::UnexpectedEnd)? != 0;
             *cur = &cur[1..];
-            Predicate::Like {
-                column,
-                pattern,
-                negated,
+            match tag {
+                4 => Predicate::Like {
+                    column,
+                    pattern,
+                    negated,
+                },
+                _ => Predicate::Regex {
+                    column,
+                    pattern,
+                    negated,
+                },
             }
         }
         5 => {
@@ -283,6 +321,11 @@ pub fn decode_predicate(cur: &mut &[u8]) -> Result<Predicate, LogicalWireError> 
             let negated = *cur.first().ok_or(LogicalWireError::UnexpectedEnd)? != 0;
             *cur = &cur[1..];
             Predicate::IsNull { column, negated }
+        }
+        7 => {
+            let depth = depth.checked_sub(1).ok_or(LogicalWireError::TooDeep)?;
+            let branch = |cur: &mut &[u8]| read_list(cur, |cur| decode_nested(cur, depth));
+            Predicate::Or(read_list(cur, branch)?)
         }
         _ => return Err(LogicalWireError::UnknownTag),
     })
@@ -417,6 +460,58 @@ mod varint_tests {
             read_var(&mut [0x80u8].as_slice()),
             Err(LogicalWireError::UnexpectedEnd)
         );
+    }
+}
+
+#[cfg(test)]
+mod predicate_tests {
+    use super::*;
+
+    /// ORs nest in a program as deep as its reader takes them, and no deeper.
+    #[test]
+    fn ors_round_trip_as_deep_as_a_program_may_nest_them() {
+        let null = |column| Predicate::IsNull {
+            column,
+            negated: false,
+        };
+        let nested = |depth| {
+            (0..depth).fold(null(0), |inner, _| {
+                Predicate::Or(vec![vec![inner, null(1)], vec![null(2)]])
+            })
+        };
+        let read = |depth| {
+            let mut wire = Vec::new();
+            encode_predicate(&nested(depth), &mut wire);
+            let mut cur = wire.as_slice();
+            decode_predicate(&mut cur).map(|predicate| (predicate, cur.len()))
+        };
+        for depth in [1, MAX_OR_DEPTH] {
+            assert_eq!(read(depth), Ok((nested(depth), 0)));
+        }
+        assert_eq!(read(MAX_OR_DEPTH + 1), Err(LogicalWireError::TooDeep));
+    }
+
+    /// A regular expression and LIKE share a layout under their own tags, each read back as
+    /// itself.
+    #[test]
+    fn a_regex_and_a_like_round_trip_as_themselves() {
+        let like = |negated| Predicate::Like {
+            column: 3,
+            pattern: "%é%".into(),
+            negated,
+        };
+        let regex = |negated| Predicate::Regex {
+            column: 3,
+            pattern: "(?i)^(?:é+)$".into(),
+            negated,
+        };
+        for predicate in [like(false), like(true), regex(false), regex(true)] {
+            let mut wire = Vec::new();
+            encode_predicate(&predicate, &mut wire);
+            let mut cur = wire.as_slice();
+            assert_eq!(decode_predicate(&mut cur), Ok(predicate));
+            assert!(cur.is_empty());
+        }
     }
 }
 

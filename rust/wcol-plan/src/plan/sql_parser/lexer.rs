@@ -17,12 +17,16 @@ pub(super) enum TokKind {
     // operators
     Plus,
     Minus,
+    Slash,
     Eq,
     Ne, // <> or !=
     Lt,
     Le,
     Gt,
     Ge,
+    /// `~`, and `!~` its negation: DuckDB's regular expression matching the whole text.
+    Tilde,
+    NotTilde,
 
     // literals / id
     Ident,
@@ -152,6 +156,7 @@ impl<'a> Lexer<'a> {
             b'.' => TokKind::Dot,
             b';' => TokKind::Semi,
             b'*' => TokKind::Star,
+            b'/' => TokKind::Slash,
             b'+' => TokKind::Plus,
             b'-' => {
                 // could be negative int; we treat '-' as token, parser can handle unary if desired
@@ -162,6 +167,11 @@ impl<'a> Lexer<'a> {
                 self.i += 1;
                 TokKind::Ne
             }
+            b'!' if self.peek_byte() == Some(b'~') => {
+                self.i += 1;
+                TokKind::NotTilde
+            }
+            b'~' => TokKind::Tilde,
             b'<' => {
                 if self.peek_byte() == Some(b'=') {
                     self.i += 1;

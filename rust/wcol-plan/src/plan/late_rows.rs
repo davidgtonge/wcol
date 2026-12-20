@@ -93,7 +93,7 @@ fn row_topk(plan: &WcolLogicalPlan, row_id: u32) -> Option<LateQuery> {
         };
         narrow.insert(column);
     }
-    narrow.extend(plan.filter.iter().map(Predicate::column));
+    narrow.extend(plan.filter.iter().flat_map(Predicate::columns));
     let mut seen = BTreeSet::new();
     let projection = project
         .as_deref()
@@ -335,6 +335,9 @@ fn read_back_scans(
                 .filter(|chunk| winners.contains(&(source as u16, chunk.row_group)))
                 .cloned()
                 .collect(),
+            // The file's bounds, which hold for any of its row groups; a read-back sorts nothing.
+            min_bytes: footer.min_bytes.clone(),
+            max_bytes: footer.max_bytes.clone(),
         })
         .collect();
     let narrowed: Vec<(&str, &Plan)> = objects

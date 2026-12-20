@@ -1,0 +1,106 @@
+name: ClickBench entry
+
+# A dry run of WCOL's ClickBench entry (clickbench/wcol), as ClickBench runs an entry on its own
+# machine: in a checkout of ClickBench, ./benchmark.sh with its shared driver (lib/), which builds
+# WCOL from source at WCOL_REF, downloads hits.parquet and times every query three times, a new
+# process a try. DuckDB (Parquet, single) and ClickHouse (Parquet, single) run the same way, from
+# ClickBench's own scripts, for the scores; then every WCOL answer is checked against DuckDB's.
+# A runner has 4 vCPUs and 16 GB; ClickBench's c6a.4xlarge has 16 and 32 GiB.
+on:
+  pull_request:
+    paths:
+      - clickbench/**
+      - scripts/clickbench-entry/**
+      - scripts/clickbench-oracle.ts
+      - rust/wcol/src/bin/native_run.rs
+      - .github/workflows/clickbench-entry.yml
+  workflow_dispatch:
+    inputs:
+      wcol_ref:
+        description: WCOL commit or tag for the entry's install to build (default, the run's commit)
+        required: false
+
+concurrency:
+  group: clickbench-entry-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  dry-run:
+    name: dry run (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: x86-64
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 150
+    defaults:
+      run:
+        shell: bash # with pipefail, so a step piped into tee fails with its command
+    env:
+      # ClickBench at the commit the entry was written against (2026-12-20).
+      CLICKBENCH_COMMIT: b3df95a0e7cdbb8e87cdf3fd54a695de0df40683
+      CB: ${{ github.workspace }}/../ClickBench
+      WCOL_REF: ${{ inputs.wcol_ref || github.event.pull_request.head.sha || github.sha }}
+      MACHINE: GitHub ${{ matrix.runner }}
+      # As in ClickBench for DuckDB and WCOL, which run a process a query; ClickHouse's 10-minute
+      # concurrent test is skipped too, to keep the run short.
+      BENCH_CONCURRENT_DURATION: "0"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Machine
+        run: |
+          mkdir -p out
+          { nproc; free -g; df -h /; lscpu; uname -a; echo "WCOL_REF $WCOL_REF"; } | tee out/machine.txt
+      - name: ClickBench
+        run: |
+          git init -q "$CB"
+          git -C "$CB" sparse-checkout set lib duckdb-parquet clickhouse-parquet
+          git -C "$CB" fetch -q --depth 1 --filter=blob:none https://github.com/ClickHouse/ClickBench.git "$CLICKBENCH_COMMIT"
+          git -C "$CB" checkout -q FETCH_HEAD
+          cp -R clickbench/wcol "$CB/wcol"
+      - name: WCOL
+        run: scripts/clickbench-entry/run.sh "$CB" wcol "$MACHINE"
+      # The entry downloaded hits.parquet; the others' downloads find it whole and skip it.
+      - name: DuckDB (Parquet, single)
+        if: ${{ !cancelled() }}
+        run: |
+          ln -f "$CB/wcol/hits.parquet" "$CB/duckdb-parquet/hits.parquet"
+          scripts/clickbench-entry/run.sh "$CB" duckdb-parquet "$MACHINE"
+      - name: ClickHouse (Parquet, single)
+        if: ${{ !cancelled() }}
+        run: |
+          ln -f "$CB/wcol/hits.parquet" "$CB/clickhouse-parquet/hits.parquet"
+          scripts/clickbench-entry/run.sh "$CB" clickhouse-parquet "$MACHINE"
+      - uses: actions/setup-node@v4
+        if: ${{ !cancelled() }}
+        with:
+          node-version: 22
+          cache: npm
+      - name: Results
+        if: ${{ !cancelled() }}
+        run: |
+          npm ci
+          for system in wcol duckdb-parquet clickhouse-parquet; do
+            cp "$CB/$system/log" "out/$system.log" || continue
+            npx tsx scripts/clickbench-entry/result.ts "out/$system.log" "$MACHINE" > "out/$system.json" || rm "out/$system.json"
+          done
+          npx tsx scripts/clickbench-entry/scores.ts out/*.json | tee out/scores.md
+          { echo "## ${{ matrix.arch }}"; echo; cat out/scores.md; } >> "$GITHUB_STEP_SUMMARY"
+      # Every query run once more through the entry's ./query, then each answer against DuckDB's.
+      - name: Answers against DuckDB
+        if: ${{ !cancelled() }}
+        env:
+          ORACLE_MEMORY: 10GB
+        run: npx tsx scripts/clickbench-entry/answers.ts "$CB/wcol" out/answers.jsonl | tee out/answers.txt
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: clickbench-entry-${{ matrix.arch }}
+          path: out/

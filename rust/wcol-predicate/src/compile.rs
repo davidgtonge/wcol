@@ -22,6 +22,37 @@ pub fn compile<'a>(
     Some(filters)
 }
 
+/// The most compiling an IN holds for each number of its list: two hash tables of the numbers
+/// at once, as intersecting it with another predicate on its column builds a second from the
+/// first, each up to 16/7 of a bucket a number (a load of at most 7/8, buckets a power of two)
+/// of 9 bytes, the number and its control byte; and a vector of them grown by doubling, up to
+/// 16 bytes a number. 57 bytes, and room for the tables' fixed parts.
+const IN_NUMBER_BYTES: usize = 64;
+/// The most compiling an IN holds for each text of its list besides the text's bytes: a vector
+/// of the texts grown by doubling (32 bytes a text), a vector of their shared copies (16), each
+/// copy's header and padding (23), and a hash table of the copies, up to 16/7 of a bucket a
+/// text of 17 bytes (39).
+const IN_TEXT_BYTES: usize = 112;
+
+/// What compiling an IN holds at its most for one value of its list ([`compile`]): a number's
+/// (`None`), or `Some` text's.
+pub const fn in_value_bytes(text: Option<&str>) -> usize {
+    match text {
+        Some(text) => IN_TEXT_BYTES.saturating_add(text.len()),
+        None => IN_NUMBER_BYTES,
+    }
+}
+
+/// What compiling an IN of `values` holds at its most ([`in_value_bytes`]).
+pub fn in_bytes(values: &[Literal]) -> usize {
+    (values.iter())
+        .map(|value| match value {
+            Literal::Text(text) => in_value_bytes(Some(text)),
+            Literal::Int(_) | Literal::Float(_) => in_value_bytes(None),
+        })
+        .fold(0, usize::saturating_add)
+}
+
 fn predicate_rank(filter: &Filter) -> u8 {
     match &filter.pred {
         CompiledPredicate::Text(TextPred::Like { .. }) => 2,

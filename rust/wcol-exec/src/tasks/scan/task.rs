@@ -19,7 +19,7 @@ use wcol_predicate::{CmpOp, Literal, Predicate};
 
 use super::combine::{self, CombineOutput};
 use super::program::ingest::{IngestGroup, IngestGroupChunk};
-use super::program::{RowSend, Rows, ScanOutput, ScanProgram, ScanSource};
+use super::program::{predicates_bytes, RowSend, Rows, ScanOutput, ScanProgram, ScanSource};
 use super::source::{skipping_bytes, Next, ParquetScan};
 use super::timings::{since, tick, Timings};
 use crate::tasks::reduce::Unsupported;
@@ -238,10 +238,7 @@ impl ScanTask {
             }
             split.remaining
         };
-        let computed = |column: u32| computing.as_ref().is_some_and(|c| c.computes(column));
-        let (late, filter): (Vec<_>, Vec<_>) =
-            (filter.into_iter()).partition(|predicate| predicate.columns().any(computed));
-        let [filter, late] = [filter, late].map(|predicates| {
+        let [filter, late] = early_and_late(program, filter).map(|predicates| {
             if predicates.is_empty() {
                 return Ok(None);
             }
@@ -698,10 +695,11 @@ fn computed_limits(program: &ScanProgram) -> Limits {
     }
 }
 
-/// What a scan's residual filter holds, the predicates its scanner does not fuse
-/// ([`split_fusion`]), as a `CASE`'s do ([`BatchFilter::bytes_for`]): its masks, and a byte
-/// for each entry of the dictionary each predicate last tested. The scanner charges a
-/// dictionary of `n` entries at least `4n` bytes of its room.
+/// What a scan's residual filters hold, of the predicates its scanner does not fuse
+/// ([`split_fusion`]), each as a `CASE`'s does ([`BatchFilter::bytes_for`]): its mask, a byte
+/// for each entry of the dictionary each predicate last tested, and each IN's compiled list;
+/// and the predicates themselves, copied from the program, while they compile. The scanner
+/// charges a dictionary of `n` entries at least `4n` bytes of its room.
 fn residual_bytes(program: &ScanProgram, footer: &ScanFooter) -> Result<usize, ScanTaskError> {
     let split =
         split_fusion(program, &footer.columns, footer.row_id).map_err(ScanTaskError::open)?;
@@ -711,11 +709,22 @@ fn residual_bytes(program: &ScanProgram, footer: &ScanFooter) -> Result<usize, S
     let batch_rows = program.batch_rows as usize;
     let config = scan_config(&program.source.scan, footer.columns.len(), batch_rows);
     let entries = config.dictionary_bytes / 4;
-    Ok(BatchFilter::bytes_for(
-        &split.remaining,
-        batch_rows,
-        entries,
-    ))
+    let copied = predicates_bytes(&split.remaining);
+    Ok(early_and_late(program, split.remaining)
+        .iter()
+        .filter(|predicates| !predicates.is_empty())
+        .map(|predicates| BatchFilter::bytes_for(predicates, batch_rows, entries))
+        .fold(copied, usize::saturating_add))
+}
+
+/// A scan's residual predicates as its two filters run them: those that test no column it
+/// computes, before it computes them, and the rest after.
+fn early_and_late(program: &ScanProgram, remaining: Vec<Predicate>) -> [Vec<Predicate>; 2] {
+    let computed = |column: u32| {
+        (program.computed.iter()).any(|c| c.id == column && c.expr != ColumnExpr::RowId)
+    };
+    let (late, early) = (remaining.into_iter()).partition(|p| p.columns().any(computed));
+    [early, late]
 }
 
 /// What a room for column views holds once it has held `columns` views ([`ScanTask`]'s

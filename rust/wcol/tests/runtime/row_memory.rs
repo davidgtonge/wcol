@@ -72,6 +72,23 @@ fn run(sql: &str, nodes: u32, executor: Executor) -> Result<String, String> {
     Ok(ran.json)
 }
 
+/// A scan holds the list an IN subquery gives it within its floor: the list compiled, beside
+/// the copy of it the scan compiles, once more than the floor held.
+#[test]
+fn a_scan_holds_an_in_list_within_its_floor() {
+    let sql = "SELECT TraficSourceID, COUNT(*) FROM hits WHERE UserID IN \
+               (SELECT UserID FROM hits WHERE AdvEngineID <> 0 GROUP BY UserID) \
+               GROUP BY TraficSourceID";
+    for (nodes, executor) in [
+        (1, Executor::Single(Order::Tiers)),
+        (4, Executor::Threads(Threads::new(4))),
+    ] {
+        if let Err(why) = run(sql, nodes, executor) {
+            panic!("on {nodes}: {why}");
+        }
+    }
+}
+
 #[test]
 fn row_queries_stay_within_what_their_tasks_hold() {
     let mut failed = Vec::new();

@@ -16,6 +16,7 @@ use wcol_predicate::CmpOp;
 
 use super::read_column;
 use crate::program::compute::{ArithOp, CastTo, ColumnExpr, Type};
+use crate::program::types::round;
 
 /// The integers an integer column holds, at its physical width.
 type Width = std::ops::RangeInclusive<i64>;
@@ -32,6 +33,7 @@ enum Op {
     Arith(ArithOp),
     Cast(CastTo),
     Floor,
+    Round(u32),
     Compare(CmpOp),
     TruncMinute,
 }
@@ -75,6 +77,7 @@ impl Number {
             } => (Op::Arith(op), [Some(left), Some(right)]),
             ColumnExpr::Cast { column, to } => (Op::Cast(to), [Some(column), None]),
             ColumnExpr::Floor { column } => (Op::Floor, [Some(column), None]),
+            ColumnExpr::Round { column, places } => (Op::Round(places), [Some(column), None]),
             ColumnExpr::TruncMinute { seconds } => (Op::TruncMinute, [Some(seconds), None]),
             ColumnExpr::Compare { op, left, right } => (Op::Compare(op), [Some(left), Some(right)]),
             _ => return Err("not a number expression".into()),
@@ -85,7 +88,7 @@ impl Number {
         };
         let floats = match (op, expr.ty()) {
             (Op::Arith(_), of) => of == Type::Float,
-            (Op::Floor | Op::Cast(CastTo::Float), _) => true,
+            (Op::Floor | Op::Round(_) | Op::Cast(CastTo::Float), _) => true,
             (Op::Cast(_) | Op::Compare(_), _) => operands.iter().flatten().any(float),
             (Op::TruncMinute, _) => false,
         };
@@ -215,22 +218,24 @@ impl Number {
                 let (a, present) = floats(first, rows, a).ok_or_else(needs)?;
                 let out = &mut out[..rows];
                 let one = (a, present, a, present);
-                // Not finite, by zero too, it is NULL, as DuckDB gives it. The planner reads
-                // no table's floats, so every operand is finite.
+                // As IEEE 754 has it, which DuckDB follows: an infinity or NaN, by zero too.
                 match (self.op, second) {
                     (Op::Arith(op), Some(second)) => {
                         let (b, b_present) = floats(second, rows, b).ok_or_else(needs)?;
                         let both = (a, present, b, b_present);
                         match op {
-                            ArithOp::Add => finite(both, out, nulls, |x, y| x + y),
-                            ArithOp::Sub => finite(both, out, nulls, |x, y| x - y),
-                            ArithOp::Mul => finite(both, out, nulls, |x, y| x * y),
-                            ArithOp::Div => finite(both, out, nulls, |x, y| x / y),
-                            ArithOp::Rem => finite(both, out, nulls, |x, y| x % y),
+                            ArithOp::Add => float_rows(both, out, nulls, |x, y| x + y),
+                            ArithOp::Sub => float_rows(both, out, nulls, |x, y| x - y),
+                            ArithOp::Mul => float_rows(both, out, nulls, |x, y| x * y),
+                            ArithOp::Div => float_rows(both, out, nulls, |x, y| x / y),
+                            ArithOp::Rem => float_rows(both, out, nulls, |x, y| x % y),
                         }
                     }
-                    (Op::Cast(CastTo::Float), None) => finite(one, out, nulls, |x, _| x),
-                    (Op::Floor, None) => finite(one, out, nulls, |x, _| x.floor()),
+                    (Op::Cast(CastTo::Float), None) => float_rows(one, out, nulls, |x, _| x),
+                    (Op::Floor, None) => float_rows(one, out, nulls, |x, _| x.floor()),
+                    (Op::Round(places), None) => {
+                        float_rows(one, out, nulls, |x, _| round(x, f64::from(places)))
+                    }
                     _ => return Err(needs()),
                 }
                 None
@@ -300,14 +305,13 @@ fn checked<T: Copy>(
     failure
 }
 
-/// Each row's `f` of its operands into `out`, NULL where either is or it is not finite.
-fn finite(both: Both<'_, f64>, out: &mut [f64], nulls: &mut [u8], f: impl Fn(f64, f64) -> f64) {
+/// Each row's `f` of its operands into `out`, and its presence, both operands', into `nulls`.
+fn float_rows(both: Both<'_, f64>, out: &mut [f64], nulls: &mut [u8], f: impl Fn(f64, f64) -> f64) {
     let rows = out.len();
     let ((a, a_present, b, b_present), nulls) = (first(both, rows), &mut nulls[..rows]);
     for row in 0..rows {
-        let value = f(a[row], b[row]);
-        out[row] = value;
-        nulls[row] = a_present[row] & b_present[row] & u8::from(value.is_finite());
+        out[row] = f(a[row], b[row]);
+        nulls[row] = a_present[row] & b_present[row];
     }
 }
 

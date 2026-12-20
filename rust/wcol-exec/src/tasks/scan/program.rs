@@ -166,6 +166,7 @@ fn expr_bytes(expr: &ColumnExpr) -> usize {
         | ColumnExpr::Arith { .. }
         | ColumnExpr::Cast { .. }
         | ColumnExpr::Floor { .. }
+        | ColumnExpr::Round { .. }
         | ColumnExpr::Compare { .. }
         | ColumnExpr::TruncMinute { .. }
         | ColumnExpr::MinuteOfHour { .. }

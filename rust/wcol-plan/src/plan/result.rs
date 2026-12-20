@@ -13,7 +13,7 @@ use crate::plan::sql_parser::{OutputItem, OutputSource};
 use wcol_data::catalog::CatalogColumn;
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_data::{OwnedWcolBatch, RowBatchWcsEgress, RowBatchWcsIngress, WcolColumn};
-use wcol_exec::program::types::{AggKind, GroupValue, Window, WindowFunction};
+use wcol_exec::program::types::{AggKind, Apply, GroupValue, Operand, Window, WindowFunction};
 use wcol_exec::program::types::{SortKey, SortTarget};
 use wcol_exec::tasks::finalise::coordinator::{CoordinatorStep, ExportColumn};
 use wcol_exec::tasks::finalise::json::{Print, ResultColumn};
@@ -95,8 +95,9 @@ pub fn row_steps(
     steps
 }
 
-/// A row root's Parquet file for a Parquet `sink`, of columns `ids`: a scanned one as `catalog`
-/// types it, a window's as its function makes it, named as `results` names it.
+/// A row root's Parquet file for a Parquet `sink`, of columns `ids`: a scanned or computed one
+/// as `catalog` types it, a window's as its function makes it, each named as the result column
+/// in `results` it is, if any, else as `catalog` names it.
 pub fn row_file(
     sink: Sink,
     ids: &[u32],
@@ -107,25 +108,24 @@ pub fn row_file(
     let Sink::Parquet { row_group_rows } = sink else {
         return Ok(None);
     };
-    let columns = ids.iter().map(
-        |&id| match windows.iter().find(|window| window.column == id) {
-            Some(window) => window_export(window, catalog, results),
-            None => export_column(id, catalog),
-        },
-    );
+    let columns = ids.iter().map(|&id| {
+        let column = match windows.iter().find(|window| window.column == id) {
+            Some(window) => window_export(window, catalog),
+            None => export_column(id, catalog)?,
+        };
+        let result = results.iter().find(|result| result.column == id);
+        let name = result.map_or(column.name, |result| result.name.clone());
+        Ok(ExportColumn { name, ..column })
+    });
     Ok(Some(CoordinatorStep::Parquet {
         target_row_group_rows: row_group_rows,
         columns: columns.collect::<WcolResult<_>>()?,
     }))
 }
 
-/// The Parquet column of `window`: a rank or count is INT64, an integer SUM too, other SUMs
-/// and AVG are DOUBLE, and a SUM or AVG of no value is NULL.
-fn window_export(
-    window: &Window,
-    catalog: &[CatalogColumn],
-    results: &[ResultColumn],
-) -> WcolResult<ExportColumn> {
+/// The Parquet column of `window`, which [`row_file`] names: a rank or count is INT64, an
+/// integer SUM too, other SUMs and AVG are DOUBLE, and a SUM or AVG of no value is NULL.
+fn window_export(window: &Window, catalog: &[CatalogColumn]) -> ExportColumn {
     use wcol_parquet::physical_type::{is_integer, DOUBLE, INT64};
     let integer = |column: u32| catalog.get(column as usize).map(|c| is_integer(c.physical));
     let (physical, optional) = match window.function {
@@ -140,17 +140,13 @@ fn window_export(
         } => (DOUBLE, true),
         _ => (INT64, false),
     };
-    let result = results.iter().find(|result| result.column == window.column);
-    Ok(ExportColumn {
-        name: result
-            .ok_or("a window is not a result column")?
-            .name
-            .clone(),
+    ExportColumn {
+        name: String::new(),
         optional,
         physical,
         type_length: 0,
         date: false,
-    })
+    }
 }
 
 /// The finalizer's steps for an aggregate: the truth HAVING keeps its groups by, when a count
@@ -192,7 +188,8 @@ pub fn finalize_steps(merge: &Merge) -> Result<Vec<CoordinatorStep>, String> {
 /// `SELECT` order, then one Parquet file. Columns are typed from the source: group keys keep
 /// their Parquet type (floats widen to DOUBLE, as the finalizer does); counts and integer
 /// `SUM` / `MIN` / `MAX` are INT64; `AVG` and float aggregates are DOUBLE. A computed value is
-/// typed as its base. A DATE key, `MIN` or `MAX` is an INT32 annotated DATE ([`exports_date`]).
+/// typed as its base, an expression as the finaliser types it ([`floats`]). A DATE key, `MIN`
+/// or `MAX` is an INT32 annotated DATE ([`exports_date`]).
 pub fn export_steps(
     merge: &Merge,
     columns: &[ResultColumn],
@@ -227,24 +224,23 @@ pub fn export_steps(
                 None => Some(at),
                 Some(at) => match merge.aggregate.computed.get(at).ok_or_else(missing)? {
                     GroupValue::AddMultiple(sum) => Some(sum.base as usize),
-                    // A key the group key left out: an integer, as the scan computed it.
-                    GroupValue::KeyPlus { .. } | GroupValue::Constant(_) => None,
-                    GroupValue::Apply(_) => {
-                        return Err(WcolError::new(
-                            ErrorClass::Refused,
-                            format!(
-                                "cannot export {}, an expression over aggregates",
-                                result.name
-                            ),
-                        ))
+                    // A key the group key left out: an integer, as the scan computed it; an
+                    // expression, as the finaliser types it.
+                    GroupValue::KeyPlus { .. } | GroupValue::Constant(_) | GroupValue::Apply(_) => {
+                        None
                     }
                 },
             };
             let Some(base) = base else {
+                let value = Operand::Computed((at - aggregates.len()) as u32);
                 export.push(ExportColumn {
                     name: result.name.clone(),
                     optional: true,
-                    physical: INT64,
+                    physical: if floats(value, merge, catalog) {
+                        DOUBLE
+                    } else {
+                        INT64
+                    },
                     type_length: 0,
                     date,
                 });
@@ -289,6 +285,34 @@ pub fn export_steps(
         columns: export,
     });
     Ok(steps)
+}
+
+/// Whether `operand` of `merge`'s groups is a float, as the finaliser types it: an AVG, a
+/// float's SUM, MIN or MAX, a float key, or an expression [`ValueOp::floats`] makes one.
+fn floats(operand: Operand, merge: &Merge, catalog: &[CatalogColumn]) -> bool {
+    let aggregate = &merge.aggregate;
+    let float = |column: Option<u32>| {
+        let column = column.and_then(|column| catalog.get(column as usize));
+        column.is_some_and(|column| wcol_parquet::physical_type::is_float(column.physical))
+    };
+    match operand {
+        Operand::Key(at) => float(aggregate.group_by.get(at as usize).copied()),
+        Operand::Aggregate(at) => {
+            (aggregate.aggregates.get(at as usize)).is_some_and(|agg| match agg.kind {
+                AggKind::Avg => true,
+                AggKind::Sum | AggKind::Min | AggKind::Max => float(agg.column),
+                _ => false,
+            })
+        }
+        Operand::Computed(at) => match aggregate.computed.get(at as usize) {
+            Some(&GroupValue::Apply(Apply { op, left, right })) => {
+                op.floats(floats(left, merge, catalog), floats(right, merge, catalog))
+            }
+            _ => false,
+        },
+        Operand::Int(_) => false,
+        Operand::Float(_) => true,
+    }
 }
 
 /// The Parquet columns of catalog columns `ids`, in order, under their catalog names.

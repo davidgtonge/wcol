@@ -109,6 +109,9 @@ pub enum ColumnExpr {
     Cast { column: u32, to: CastTo },
     /// A number rounded down, a float: DuckDB's `floor`.
     Floor { column: u32 },
+    /// A float rounded to `places` decimal places, as DuckDB's `round`
+    /// ([`crate::program::types::round`]).
+    Round { column: u32, places: u32 },
     /// Two numbers' comparison as a value: 1 where it holds, 0 where not, NULL where either is.
     Compare { op: CmpOp, left: u32, right: u32 },
     /// Seconds since the epoch, UTC, down to their minute.
@@ -152,7 +155,9 @@ impl ColumnExpr {
             | Self::Arith { .. }
             | Self::Compare { .. }
             | Self::Concat { .. } => None,
-            Self::Cast { column, .. } | Self::Floor { column } => Some(column),
+            Self::Cast { column, .. } | Self::Floor { column } | Self::Round { column, .. } => {
+                Some(column)
+            }
             Self::TruncMinute { seconds } | Self::MinuteOfHour { seconds } => Some(seconds),
             Self::ByteLength { text } | Self::CharLength { text } | Self::MapText { text, .. } => {
                 Some(text)
@@ -199,6 +204,7 @@ impl ColumnExpr {
             }
             Self::Case { of, .. } | Self::Arith { of, .. } => *of,
             Self::Floor { .. }
+            | Self::Round { .. }
             | Self::Cast {
                 to: CastTo::Float, ..
             } => Type::Float,
@@ -234,6 +240,7 @@ const CAST: u8 = 9;
 const FLOOR: u8 = 10;
 const COMPARE: u8 = 11;
 const CONCAT: u8 = 12;
+const ROUND: u8 = 13;
 
 const INT: u8 = 0;
 const TEXT: u8 = 1;
@@ -331,6 +338,11 @@ pub fn encode_computed(computed: &Computed, out: &mut Vec<u8>) {
         &ColumnExpr::Floor { column } => {
             out.push(FLOOR);
             push_var(out, u64::from(column));
+        }
+        &ColumnExpr::Round { column, places } => {
+            out.push(ROUND);
+            push_var(out, u64::from(column));
+            push_var(out, u64::from(places));
         }
         &ColumnExpr::Compare { op, left, right } => {
             out.push(COMPARE);
@@ -435,6 +447,10 @@ pub fn decode_computed(cur: &mut &[u8]) -> Result<Computed, LogicalWireError> {
         FLOOR => ColumnExpr::Floor {
             column: read_var_u32(cur)?,
         },
+        ROUND => ColumnExpr::Round {
+            column: read_var_u32(cur)?,
+            places: read_var_u32(cur)?,
+        },
         COMPARE => ColumnExpr::Compare {
             op: decode_cmp(cur)?,
             left: read_var_u32(cur)?,
@@ -512,6 +528,10 @@ mod tests {
             ColumnExpr::Constant(Value::Int(-3)),
             ColumnExpr::Constant(Value::Text("a'b".into())),
             ColumnExpr::CharLength { text: 3 },
+            ColumnExpr::Round {
+                column: 3,
+                places: 2,
+            },
             ColumnExpr::MapText {
                 text: 3,
                 map: TextMap::RegexpReplace {

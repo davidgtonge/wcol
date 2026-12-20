@@ -106,9 +106,8 @@ pub(super) fn check(plan: &WcolLogicalPlan) -> Result<(), PlanError> {
         available.push(column.id);
     }
     let scanned = |column: &u32| available.contains(column);
-    // The filter runs before the scan computes its columns.
     let mut tested = plan.filter.iter().flat_map(Predicate::columns);
-    if !tested.all(|column| plan.columns.binary_search(&column).is_ok()) {
+    if !tested.all(|column| scanned(&column)) {
         return Err(PlanError::Unsupported(
             "a filter on a column the scan does not read",
         ));

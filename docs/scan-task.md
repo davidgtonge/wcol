@@ -958,9 +958,9 @@ the v2 host the model's scans keep their rows instead of sending them:
 
 ## Computed columns (2026-12-15)
 
-An expression a query groups, aggregates or orders by (`ClientIP - 1`, `1`, `x % 10`,
-`DATE_TRUNC('minute', toDateTime(EventTime))`, `extract(minute FROM toDateTime(EventTime))`,
-`strlen(URL)`) is a column the scan computes:
+An expression a query selects, groups, aggregates, filters or orders by (`ClientIP - 1`, `1`,
+`x % 10`, `DATE_TRUNC('minute', toDateTime(EventTime))`,
+`extract(minute FROM toDateTime(EventTime))`, `strlen(URL)`) is a column the scan computes:
 `ScanProgram::computed`, a list of `Computed { id, expr: ColumnExpr }`, numbered after the
 table's columns and the row id, each read from columns before it. The planner makes one for
 each distinct expression (`Columns::resolve` in `sql_parser/plan.rs`) and gives it statistics
@@ -972,14 +972,19 @@ exchanges as for any column. Scan wire version 3.
 - The others are filled after the filter (`kernels/compute.rs`, `Computing`), a batch at a
   time into buffers opened once, and lent with the batch's columns as ordinary `WcolColumn`
   views. A scan that computes none checks one `is_empty` a batch and lends its batch as before.
+- A `WHERE` predicate of a computed column runs after the scan's filter, on the batch with
+  its computed columns (`ScanTask`'s `late` filter, a `BatchFilter` as the first is), so the
+  columns are computed, and checked, on the rows the first filter keeps, before it drops
+  some: like a `CASE` value, an overflow there can fail where DuckDB's would not.
 - Arithmetic (`+`, `-`, `*`, `/`, `%`), `CAST` (or `::`) to INTEGER, BIGINT or DOUBLE,
-  `FLOOR` and a comparison of two numbers as a value (1 or 0) are number columns
-  (`kernels/compute/number.rs`): each operand is a column, a literal a constant one, read as
-  a slice of `i64` or `f64` (borrowed, or widened into a buffer the column opens with) and
-  computed in one loop chosen outside it. `/` gives a float, as DuckDB's does, and so does
-  any arithmetic with one; a float that is not finite, by zero too, is NULL, as is an
-  integer remainder by zero, as DuckDB gives them. A float casts to an integer half to even,
-  as DuckDB casts one. A comparison of two expressions in a `CASE` branch is such a column
+  `FLOOR`, `ROUND(x, places)` of a float (half away from zero, as DuckDB's; of an integer it
+  is the integer) and a comparison of two numbers as a value (1 or 0) are number columns
+  (`kernels/compute/number.rs`): each operand is a column, a table's floats too, a literal
+  a constant one, read as a slice of `i64` or `f64` (borrowed, or widened into a buffer the
+  column opens with) and computed in one loop chosen outside it. `/` gives a float, as
+  DuckDB's does, and so does any arithmetic with one; floats follow IEEE 754, as DuckDB's
+  do, an infinity or NaN by zero too, and an integer remainder by zero is NULL. A float
+  casts to an integer half to even, as DuckDB casts one. A comparison of two expressions in a `CASE` branch is such a column
   tested for 1. The floor counts each column's rows and two operands' widened.
 - Integer arithmetic, casts and a minute's start are checked on the rows the filter keeps,
   so an overflow DuckDB reports fails the scan, and rows the filter drops cannot fail it.
@@ -993,8 +998,12 @@ exchanges as for any column. Scan wire version 3.
 - On a dictionary column an expression is applied once an entry, keeping the rows' ids; the
   derived entries may repeat, and the combiner groups by value, not by id. The floor counts
   each column's rows and a derived dictionary of at most twice the scanner's dictionary room.
-- A rows output (no top-k) keeps its dictionaries past their row group, so it refuses
-  computed columns; no plan makes one.
+- A rows output (no top-k) keeps its dictionaries past their row group: a derived
+  dictionary is shared, as the scanner's are, so its rows keep it too. A row query's
+  computed columns are named in its Parquet output by their result names.
+- `NULLIF(a, b)` and `COALESCE(a, b, ...)` are `CASE`s (`CASE WHEN a <> b THEN a END`,
+  `CASE WHEN a IS NOT NULL THEN a ... ELSE z END`); over aggregates they are values the
+  finaliser computes, as is `ROUND`.
 - `toDateTime` of integer seconds is those seconds, UTC; `DATE_TRUNC('minute', ...)` answers
   in seconds too, and `extract(minute FROM ...)` the minute of the hour, 0 to 59. The oracle
   reads them in DuckDB as `make_timestamp(seconds * 1e6)`.

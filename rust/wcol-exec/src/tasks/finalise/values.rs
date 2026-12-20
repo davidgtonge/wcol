@@ -695,11 +695,9 @@ fn value_kind(
         GroupValue::Constant(_) => Some((Resolved::I64, true)),
         GroupValue::Apply(Apply { op, left, right }) => {
             let (left, right) = (number(left)?, number(right)?);
-            let float = left == Resolved::F64 || (op != ValueOp::Round && right == Resolved::F64);
             let kind = match op {
                 ValueOp::Compare(_) | ValueOp::And | ValueOp::Or => Resolved::I64,
-                ValueOp::Div => Resolved::F64,
-                _ if float => Resolved::F64,
+                _ if op.floats(left == Resolved::F64, right == Resolved::F64) => Resolved::F64,
                 _ => Resolved::Wide,
             };
             Some((kind, false))
@@ -729,6 +727,8 @@ fn push_number(column: &mut PlainCol, value: Option<Num>) -> Result<(), ValuesEr
         (ColData::Wide(values), Num::Int(value)) => values.push(value),
         (ColData::I64(values), Num::Int(value @ (0 | 1))) => values.push(value as i64),
         (ColData::F64(values), Num::Float(value)) => values.push(value),
+        // A COALESCE of an integer before a float.
+        (ColData::F64(values), Num::Int(value)) => values.push(value as f64),
         _ => return Err(ValuesError::Batch("a computed value's types".into())),
     }
     column.nulls.push(1);

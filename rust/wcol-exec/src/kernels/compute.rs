@@ -206,6 +206,7 @@ impl Computing {
                 ColumnExpr::Arith { .. }
                 | ColumnExpr::Cast { .. }
                 | ColumnExpr::Floor { .. }
+                | ColumnExpr::Round { .. }
                 | ColumnExpr::Compare { .. }
                 | ColumnExpr::TruncMinute { .. } => {
                     let constant = |id: u32| match computed.iter().find(|c| c.id == id)?.expr {
@@ -286,6 +287,7 @@ impl Computing {
                 ColumnExpr::Arith { .. }
                 | ColumnExpr::Cast { .. }
                 | ColumnExpr::Floor { .. }
+                | ColumnExpr::Round { .. }
                 | ColumnExpr::Compare { .. }
                 | ColumnExpr::TruncMinute { .. } => {
                     ints + column.expr.inputs().count() * batch_rows * size_of::<i64>()
@@ -496,6 +498,7 @@ impl Ints {
                 | ColumnExpr::Arith { .. }
                 | ColumnExpr::Cast { .. }
                 | ColumnExpr::Floor { .. }
+                | ColumnExpr::Round { .. }
                 | ColumnExpr::Compare { .. }
                 | ColumnExpr::TruncMinute { .. }
                 | ColumnExpr::Concat { .. },

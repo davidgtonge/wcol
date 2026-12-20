@@ -21,6 +21,8 @@ pub struct Column<'a> {
     pub kind: ColumnKind,
     /// Whether it holds integers, whose sums are exact.
     pub integer: bool,
+    /// Whether it holds floats, which arithmetic reads as they are.
+    pub float: bool,
     /// How its values print, which says too what a literal compared with them means. Any
     /// other than plain is a type that no function, and no aggregate but a count, MIN or
     /// MAX (and a DECIMAL's SUM and AVG), takes.
@@ -104,9 +106,6 @@ pub fn plan_lowered<'a>(
         Some(pred) => collect_filters(pred, &mut cols)?,
         None => Vec::new(),
     };
-    if !cols.computed.is_empty() {
-        return Err(PlanError::Unsupported("a WHERE predicate of an expression"));
-    }
     let mut agg = Aggregate {
         group_by: Vec::new(),
         aggregates: Vec::new(),
@@ -146,38 +145,22 @@ pub fn plan_lowered<'a>(
     // What each SELECT item, HAVING and each ORDER BY key read of a group. An aggregate's
     // index among the aggregates and values is known once every one of them has joined.
     let mut selected = Vec::new();
-    let mut select = Vec::new();
-    // A row query's windows, each a column numbered after the table's, its row id and the
-    // columns it computes; and the one each SELECT item is, if any.
+    // A row query's windows, and the column each SELECT item is (none for `*`).
     let mut windows = Vec::new();
-    let mut windowed = Vec::with_capacity(query.select.len());
+    let mut picked = Vec::with_capacity(query.select.len());
     for item in &query.select {
         if aggregate_query {
             selected.push(group_operand(&item.expr, &[], &mut cols, &mut agg)?);
             continue;
         }
-        let window = match &item.expr {
+        picked.push(match &item.expr {
+            Expr::Star => None,
             Expr::Window(window) => {
-                let id = (columns.len() + 1 + cols.computed.len() + windows.len()) as u32;
-                windows.push(window::plan_window(window, columns, id)?);
-                Some(id)
+                windows.push(window::plan_window(window, &mut cols)?);
+                Some(RowColumn::Window(windows.len() - 1))
             }
-            _ => None,
-        };
-        windowed.push(window);
-        let ids = match (&item.expr, window) {
-            (_, Some(id)) => id..id + 1,
-            (Expr::Star, None) => 0..columns.len() as u32,
-            _ => match expr_to_col_id(&item.expr, columns) {
-                Some(id) => id..id + 1,
-                None => 0..0,
-            },
-        };
-        for id in ids {
-            if !select.contains(&id) {
-                select.push(id);
-            }
-        }
+            expr => Some(RowColumn::Read(cols.resolve(expr)?)),
+        });
     }
     match &query.having {
         None => {}
@@ -212,7 +195,7 @@ pub fn plan_lowered<'a>(
         false => &query.order_by[..],
     };
     let mut sort = Vec::new();
-    let mut ordered = Vec::new();
+    let (mut ordered, mut ordered_rows) = (Vec::new(), Vec::new());
     for item in order_by {
         if grouped {
             // An ordinal names a SELECT item, and a name an alias before a column.
@@ -226,21 +209,42 @@ pub fn plan_lowered<'a>(
             ));
             continue;
         }
-        // Every key must be a plain column: dropping one would return rows in the wrong order.
+        // A SELECT item's alias or ordinal orders by its column; any other expression, by the
+        // column it is.
         let expr = order_by_target(&item.expr, &query.select)?;
-        // A window's alias or ordinal orders by the column it adds.
-        let window = (query.select.iter().zip(&windowed))
+        let column = match (query.select.iter().zip(&picked))
             .find(|(selected, _)| std::ptr::eq(&selected.expr, expr))
-            .and_then(|(_, window)| *window);
-        let column = match window {
-            Some(id) => id,
-            None => row_column(expr, columns, "ORDER BY on a row query needs a column")?,
+        {
+            Some((_, Some(column))) => *column,
+            _ => RowColumn::Read(cols.resolve(expr)?),
         };
-        sort.push(SortKey {
-            target: SortTarget::Column(column),
-            descending: item.desc,
-            nulls_first: false,
-        });
+        ordered_rows.push((column, item.desc));
+    }
+    // A window's column follows every column the query computes.
+    let first_window = (columns.len() + 1 + cols.computed.len()) as u32;
+    let id = |column| match column {
+        RowColumn::Read(id) => id,
+        RowColumn::Window(at) => first_window + at as u32,
+    };
+    for (at, window) in windows.iter_mut().enumerate() {
+        window.column = id(RowColumn::Window(at));
+    }
+    sort.extend(
+        ordered_rows
+            .into_iter()
+            .map(|(column, descending)| SortKey {
+                target: SortTarget::Column(id(column)),
+                descending,
+                nulls_first: false,
+            }),
+    );
+    let picked: Vec<Option<u32>> = picked.into_iter().map(|c| c.map(id)).collect();
+    let mut select = Vec::new();
+    for id in (picked.iter()).flat_map(|item| item.map_or(0..columns.len() as u32, |id| id..id + 1))
+    {
+        if !select.contains(&id) {
+            select.push(id);
+        }
     }
     let aggregates = agg.aggregates.len() as u32;
     let source = |operand| match operand {
@@ -274,22 +278,19 @@ pub fn plan_lowered<'a>(
                 .collect()
         })
         .transpose()?;
-    let output = output_items(&query.select, written, columns, selected, &windowed)?;
+    let output = output_items(&query.select, written, columns, selected, &picked)?;
     let mut scanned: Vec<u32> = filter.iter().flat_map(Predicate::columns).collect();
     scanned.extend(&agg.group_by);
     scanned.extend(agg.aggregates.iter().filter_map(|agg| agg.column));
     scanned.extend(cols.computed.iter().flat_map(|column| column.expr.inputs()));
-    // A computed column is read through its inputs.
-    scanned.retain(|&id| (id as usize) < columns.len());
-    let made = |id: &u32| windows.iter().any(|window| window.column == *id);
-    scanned.extend(select.iter().filter(|id| !made(id)));
+    scanned.extend(&select);
     scanned.extend(windows.iter().flat_map(types::Window::inputs));
-    if !aggregate_query {
-        scanned.extend(sort.iter().filter_map(|key| match key.target {
-            SortTarget::Column(column) if !made(&column) => Some(column),
-            SortTarget::Column(_) | SortTarget::Aggregate(_) => None,
-        }));
-    }
+    scanned.extend(sort.iter().filter_map(|key| match key.target {
+        SortTarget::Column(column) => Some(column),
+        SortTarget::Aggregate(_) => None,
+    }));
+    // A computed column is read through its inputs, and a window's is made after the scan.
+    scanned.retain(|&id| (id as usize) < columns.len());
     scanned.sort_unstable();
     scanned.dedup();
     let body = if aggregate_query {
@@ -376,25 +377,25 @@ fn order_by_target<'q, 'a>(
 }
 
 /// Result columns for the `SELECT` list, named as `written` names them: an aggregate query's
-/// from `grouped`, each item's key or value and how it prints; a row query's source columns
-/// (`*` expands to all of them).
+/// from `grouped`, each item's key or value and how it prints; a row query's, the column
+/// `picked` gives each item (`*`, none, expands to all of the table's).
 fn output_items<'a>(
     select: &[super::SelectItem<'a>],
     written: &[super::SelectItem<'_>],
     columns: &[Column<'a>],
     grouped: Option<Vec<(OutputSource, Print)>>,
-    windowed: &[Option<u32>],
+    picked: &[Option<u32>],
 ) -> Result<Vec<OutputItem>, PlanError> {
     let mut grouped = grouped.map(Vec::into_iter);
     let mut out = Vec::with_capacity(select.len());
-    for (at, (item, written)) in select.iter().zip(written).enumerate() {
+    for (at, (_, written)) in select.iter().zip(written).enumerate() {
         let (source, print) = if let Some(sources) = &mut grouped {
             sources
                 .next()
                 .ok_or(PlanError::Unsupported("a SELECT item has no value"))?
-        } else if let Some(Some(id)) = windowed.get(at) {
-            (OutputSource::Column(*id), Print::Plain)
-        } else if matches!(item.expr, Expr::Star) {
+        } else if let Some(Some(id)) = picked.get(at) {
+            (OutputSource::Column(*id), print_of(*id, columns))
+        } else {
             for (id, column) in columns.iter().enumerate() {
                 out.push(OutputItem {
                     name: column.name.to_string(),
@@ -403,9 +404,6 @@ fn output_items<'a>(
                 });
             }
             continue;
-        } else {
-            let id = row_column(&item.expr, columns, "selected expression is not a column")?;
-            (OutputSource::Column(id), print_of(id, columns))
         };
         let name = match (written.alias, &written.expr) {
             (Some(alias), _) => alias.0.to_string(),
@@ -502,6 +500,54 @@ fn output_name(expr: &Expr<'_>) -> String {
         }
         _ => "?column?".to_string(),
     }
+}
+
+/// `NULLIF(value, other)` as the `CASE` the scan computes: `value` where it differs from
+/// `other`, or `other` is NULL, which a literal is not; else NULL.
+fn null_if<'a>(value: &Expr<'a>, other: &Expr<'a>) -> Expr<'a> {
+    let boxed = |expr: &Expr<'a>| Box::new(expr.clone());
+    let (left, right) = (boxed(value), boxed(other));
+    let differs = Expr::Compare {
+        op: CmpOp::NotEq,
+        left,
+        right,
+    };
+    let when = match expr_to_literal(other) {
+        Some(_) => differs,
+        None => Expr::Or(Box::new(differs), Box::new(is_null(other, false))),
+    };
+    Expr::Case {
+        branches: vec![(when, value.clone())],
+        otherwise: None,
+    }
+}
+
+/// `COALESCE(values, last)` as the `CASE` the scan computes: the first of `values` not NULL,
+/// else `last`.
+fn coalesce<'a>(values: &[Expr<'a>], last: &Expr<'a>) -> Expr<'a> {
+    let branches = values
+        .iter()
+        .map(|value| (is_null(value, true), value.clone()));
+    let otherwise = Some(Box::new(last.clone()));
+    Expr::Case {
+        branches: branches.collect(),
+        otherwise,
+    }
+}
+
+fn is_null<'a>(value: &Expr<'a>, negated: bool) -> Expr<'a> {
+    Expr::IsNull {
+        left: Box::new(value.clone()),
+        negated,
+    }
+}
+
+/// A row query's SELECT item or ORDER BY key: a column it reads or computes, or the column
+/// its window at this index adds, numbered after every column it computes once they all are.
+#[derive(Clone, Copy)]
+enum RowColumn {
+    Read(u32),
+    Window(usize),
 }
 
 /// The columns a query reads, and those it computes from them ([`ColumnExpr`]): one for each
@@ -606,6 +652,24 @@ impl<'q, 'a> Columns<'q, 'a> {
                 ("floor", [value]) => ColumnExpr::Floor {
                     column: self.number(value)?,
                 },
+                // DuckDB's ROUND of an integer is the integer.
+                ("round", [value, places @ ..]) => {
+                    let places = match places {
+                        [] => Some(0),
+                        [Expr::Int(places)] => u32::try_from(*places).ok(),
+                        _ => None,
+                    };
+                    let places = places.ok_or(PlanError::Unsupported(
+                        "ROUND to places but a whole number >= 0",
+                    ))?;
+                    let column = self.number(value)?;
+                    if self.ty(column) == Some(Type::Int) {
+                        return Ok(column);
+                    }
+                    ColumnExpr::Round { column, places }
+                }
+                ("nullif", [value, other]) => return self.resolve(&null_if(value, other)),
+                ("coalesce", [values @ .., last]) => return self.resolve(&coalesce(values, last)),
                 ("regexp_replace", [text, Expr::Str(pattern), Expr::Str(replacement)]) => {
                     Replace::new(pattern, replacement).map_err(|_| {
                         PlanError::Unsupported(
@@ -796,11 +860,12 @@ impl<'q, 'a> Columns<'q, 'a> {
     }
 
     /// The type of column `id`'s values, a table's or a computed one; none for a table column
-    /// that prints its own way, or of floats or truths.
+    /// that prints its own way, or of truths.
     fn ty(&self, id: u32) -> Option<Type> {
         match self.table.get(id as usize) {
             Some(column) if column.print != Print::Plain => None,
             Some(column) if column.kind == ColumnKind::Text => Some(Type::Text),
+            Some(column) if column.float => Some(Type::Float),
             Some(column) => column.integer.then_some(Type::Int),
             None => (self.computed.iter())
                 .find(|column| column.id == id)
@@ -877,17 +942,6 @@ fn expr_to_col_name<'a>(expr: &'a Expr<'a>) -> Option<&'a str> {
         Expr::Ident(Ident(name)) => Some(*name),
         _ => None,
     }
-}
-
-/// The table column a row query's `expr` names: a name the table lacks is the request's;
-/// any other expression, `computed`, is one a row query does not compute.
-fn row_column(
-    expr: &Expr<'_>,
-    columns: &[Column<'_>],
-    computed: &'static str,
-) -> Result<u32, PlanError> {
-    let name = expr_to_col_name(expr).ok_or(PlanError::Unsupported(computed))?;
-    find_column(name, columns)
 }
 
 fn expr_to_col_id(expr: &Expr, columns: &[Column<'_>]) -> Option<u32> {
@@ -1193,6 +1247,26 @@ fn group_operand(
             };
             let value = group_operand(value, aliases, cols, agg)?;
             return apply(ValueOp::Round, value, Operand::Int(places), cols, agg);
+        }
+        Expr::Call { name, args } if name.0.eq_ignore_ascii_case("nullif") => {
+            let [value, other] = &args[..] else {
+                return Err(PlanError::Invalid("NULLIF of other than two values"));
+            };
+            let value = group_operand(value, aliases, cols, agg)?;
+            let other = group_operand(other, aliases, cols, agg)?;
+            return apply(ValueOp::NullIf, value, other, cols, agg);
+        }
+        // COALESCE(a, b, c) is COALESCE(a, COALESCE(b, c)).
+        Expr::Call { name, args } if name.0.eq_ignore_ascii_case("coalesce") => {
+            let Some((last, values)) = args.split_last() else {
+                return Err(PlanError::Invalid("COALESCE of no value"));
+            };
+            let mut rest = group_operand(last, aliases, cols, agg)?;
+            for value in values.iter().rev() {
+                let value = group_operand(value, aliases, cols, agg)?;
+                rest = apply(ValueOp::Coalesce, value, rest, cols, agg)?;
+            }
+            return Ok(rest);
         }
         Expr::Ident(_) => {
             return Err(PlanError::Unsupported(
@@ -1933,18 +2007,21 @@ mod tests {
                 name: "CounterID",
                 kind: ColumnKind::Number,
                 integer: true,
+                float: false,
                 print: Print::Plain,
             },
             Column {
                 name: "Income",
                 kind: ColumnKind::Number,
                 integer: true,
+                float: false,
                 print: Print::Plain,
             },
             Column {
                 name: "URL",
                 kind: ColumnKind::Text,
                 integer: false,
+                float: false,
                 print: Print::Plain,
             },
         ]
@@ -2019,10 +2096,6 @@ mod tests {
                 column: 2,
                 negated: true
             }]
-        );
-        assert_eq!(
-            plan("SELECT COUNT(*) FROM hits WHERE Income + 1 IS NULL"),
-            Err(PlanError::Unsupported("a WHERE predicate of an expression"))
         );
     }
 
@@ -2147,6 +2220,7 @@ mod tests {
             name,
             kind: ColumnKind::Number,
             integer: true,
+            float: false,
             print: Print::Plain,
         });
         for sql in [
@@ -2423,8 +2497,6 @@ mod tests {
         };
         assert_eq!(planned.computed[4], Computed { id: 8, expr: case });
         assert_eq!(planned.aggregate().unwrap().group_by, vec![8]);
-        // A WHERE does not, yet.
-        assert!(plan("SELECT COUNT(*) FROM hits WHERE LOWER(URL) = 'a'").is_err());
     }
 
     /// Arithmetic, casts, FLOOR and comparisons of numbers are number columns the scan
@@ -2494,6 +2566,47 @@ mod tests {
         ] {
             assert!(matches!(plan(sql), Err(PlanError::Unsupported(_))), "{sql}");
         }
+    }
+
+    /// A table's floats are numbers the scan computes with as they are. ROUND of a float rounds
+    /// it there, of an integer is the integer, and to places but a whole number is refused.
+    #[test]
+    fn a_tables_floats_compute_and_round() {
+        let mut table = columns();
+        table.push(Column {
+            name: "share",
+            kind: ColumnKind::Number,
+            integer: false,
+            float: true,
+            print: Print::Plain,
+        });
+        let plan = |sql| parse_sql_v0(sql).map(|query| plan_query(&query, &table));
+        let (planned, _) =
+            plan("SELECT ROUND(share * 10, 1), ROUND(Income), FLOOR(share) FROM hits")
+                .unwrap()
+                .unwrap();
+        let exprs: Vec<_> = planned.computed.iter().map(|c| c.expr.clone()).collect();
+        let times = ColumnExpr::Arith {
+            op: ArithOp::Mul,
+            left: 3,
+            right: 5,
+            of: Type::Float,
+        };
+        assert_eq!(
+            exprs,
+            [
+                ColumnExpr::Constant(Value::Int(10)),
+                times,
+                ColumnExpr::Round {
+                    column: 6,
+                    places: 1
+                },
+                ColumnExpr::Floor { column: 3 },
+            ]
+        );
+        assert_eq!(planned.project(), Some(&[7, 1, 8][..]));
+        let refused = plan("SELECT ROUND(share, -1) FROM hits").unwrap();
+        assert!(matches!(refused, Err(PlanError::Unsupported(_))));
     }
 
     /// `||` of one text column and constants maps the column's values, the constants run
@@ -2783,13 +2896,32 @@ mod tests {
 
     #[test]
     fn unrecognised_predicates_are_rejected_not_dropped() {
-        for sql in [
-            "SELECT COUNT(*) FROM hits WHERE CounterID = Income",
-            "SELECT COUNT(*) FROM hits WHERE length(URL) > 5",
-            "SELECT COUNT(*) FROM hits WHERE CounterID IN (1, Income)",
-        ] {
-            assert!(matches!(plan(sql), Err(PlanError::Unsupported(_))), "{sql}");
-        }
+        let sql = "SELECT COUNT(*) FROM hits WHERE CounterID IN (1, Income)";
+        assert!(matches!(plan(sql), Err(PlanError::Unsupported(_))), "{sql}");
+    }
+
+    /// A predicate of an expression tests the column the scan computes, after its filter of
+    /// the table's columns: two columns compared are the column of the comparison's truth.
+    #[test]
+    fn a_where_predicate_tests_a_computed_column() {
+        let filter = |sql| plan(sql).unwrap().filter;
+        assert_eq!(
+            filter("SELECT COUNT(*) FROM hits WHERE length(URL) > 5 AND CounterID = 1"),
+            vec![
+                compare(4, CmpOp::Gt, Literal::Int(5)),
+                compare(0, CmpOp::Eq, Literal::Int(1))
+            ]
+        );
+        let planned = plan("SELECT URL FROM hits WHERE Income + 1 IS NULL").unwrap();
+        let null = Predicate::IsNull {
+            column: 5,
+            negated: false,
+        };
+        assert_eq!((planned.filter, planned.columns), (vec![null], vec![1, 2]));
+        assert_eq!(
+            filter("SELECT COUNT(*) FROM hits WHERE CounterID = Income"),
+            vec![compare(4, CmpOp::Eq, Literal::Int(1))]
+        );
     }
 
     #[test]
@@ -3029,6 +3161,7 @@ mod tests {
                 name: "Price",
                 kind: ColumnKind::Number,
                 integer: false,
+                float: false,
                 print: Print::Plain,
             },
             columns()[1],

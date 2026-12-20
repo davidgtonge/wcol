@@ -74,11 +74,11 @@ struct LateQuery {
 
 /// The parts of a row query that keeps a prefix of its sorted rows, or `None` for any other.
 fn row_topk(plan: &WcolLogicalPlan, row_id: u32) -> Option<LateQuery> {
-    // A window reads every row, not the winners alone.
+    // A window reads every row, not the winners alone; and the graphs compute no column.
     let Body::Rows { project, windows } = &plan.body else {
         return None;
     };
-    if !windows.is_empty() {
+    if !windows.is_empty() || !plan.computed.is_empty() {
         return None;
     }
     let Some(Limit {

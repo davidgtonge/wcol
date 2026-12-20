@@ -315,6 +315,7 @@ pub(crate) fn footer_columns(footer: &Plan) -> Vec<Column<'_>> {
                 ColumnKind::Number
             },
             integer: wcol_parquet::physical_type::is_integer(leaf.physical),
+            float: wcol_parquet::physical_type::is_float(leaf.physical),
             print: print(leaf.logical),
         })
         .collect()
@@ -533,11 +534,18 @@ pub(crate) fn scan_graph(
     let scans = || node_programs(plan, table, batch_rows, config);
     match &plan.shape {
         Shape::Parts { .. } => {
-            // Each scan writes its rows as the catalog types them ([`wcol_parquet::sink_columns`]).
+            // Each scan writes its rows as the catalog types and names them
+            // ([`wcol_parquet::sink_columns`]): each under its result column's name.
+            let mut programs = scans()?;
             for column in columns {
                 exports_date(&column.name, column.print)?;
+                for scan in &mut programs {
+                    if let Some(entry) = scan.program.catalog.get_mut(column.column as usize) {
+                        entry.name.clone_from(&column.name);
+                    }
+                }
             }
-            build_parquet_parts(scans()?)
+            build_parquet_parts(programs)
         }
         // Each range worker sorts the rows its range holds, projects them, then writes them.
         Shape::RangeSort {

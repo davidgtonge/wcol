@@ -1,7 +1,7 @@
 //! A JSON job on the native host (`docs/native-host.md` stage 3): its body asks for a native
 //! plan, so edges between slots move between threads; its graphs run through `run_native`, or
-//! across processes through `run_procs`, a late job's read-back after its pick; and its answer
-//! is the JSON a caller gets. The bench and the `native_run` and `native_procs` commands share
+//! across processes through `run_procs`, each step's before the next is planned from its rows;
+//! and its answer is the JSON a caller gets. The bench and the `native_run` and `native_procs` commands share
 //! it, and a host that answers many jobs keeps its files' parsed footers in a [`FooterCache`].
 
 use std::collections::VecDeque;
@@ -15,7 +15,7 @@ use wcol_data::error::WcolResult;
 use wcol_exec::tasks::finalise::json::rows_json;
 use wcol_parquet::{plan_footer, Plan};
 use wcol_plan::plan::execution_graph::result_json;
-use wcol_plan::plan::job_plan::{job_sources, plan_job, plan_job_late_read, JobPlan, PlanRequest};
+use wcol_plan::plan::job_plan::{plan_next, JobPlan, PlanRequest};
 use wcol_plan::plan::{ExecutionPlan, TaskProgram};
 
 use crate::run_native::{run_native, Executor, NativeRun, SinkOutput, Source};
@@ -28,8 +28,8 @@ pub struct GraphRun {
     pub run: NativeRun<Vec<u8>>,
 }
 
-/// A job's answer, as the JSON a caller gets, and the graphs run for it: none for an answer
-/// from the footer, two for rows read late.
+/// A job's answer, as the JSON a caller gets, and the graphs run for it in order: none for an
+/// answer from the footer, its steps' before its last.
 pub struct JobRun<G = GraphRun> {
     pub json: String,
     pub graphs: Vec<G>,
@@ -202,16 +202,7 @@ fn plan_bytes(plan: &Plan) -> u64 {
 
 /// Plan `request`'s job.
 pub fn plan(request: &PlanRequest<'_>) -> WcolResult<JobPlan> {
-    let (job, _) = job_sources(request.body)?;
-    plan_job(
-        &job,
-        &request.footers,
-        request.max_nodes,
-        request.batch_rows,
-        request.min_bytes_per_node,
-        request.hash_reducers,
-        request.body,
-    )
+    plan_next(request, &[])
 }
 
 /// Run `job`, which `request` planned, over `sources` on `executor`, each graph within `budget`
@@ -229,48 +220,49 @@ pub fn run_job(
     })
 }
 
-/// Run `job`, which `request` planned, each of its graphs through `run_graph`.
+/// Run `job`, which `request` planned, each of its graphs through `run_graph`: each step, and
+/// the graph [`plan_next`] plans from the rows it printed, until the job's last.
 pub fn run_job_on<G: RanGraph>(
     request: &PlanRequest<'_>,
     job: &JobPlan,
     mut run_graph: impl FnMut(&ExecutionPlan) -> WcolResult<G>,
 ) -> WcolResult<JobRun<G>> {
-    match job {
-        JobPlan::Json {
-            exec: ExecutionPlan::Footer(rows),
-            columns,
-            row_cap,
-            ..
-        } => Ok(JobRun {
-            json: rows_json(columns, rows, *row_cap)?,
-            graphs: Vec::new(),
-        }),
-        JobPlan::Json {
-            exec,
-            columns,
-            row_cap,
-            ..
-        } => {
-            let graph = run_graph(exec)?;
-            let json = result_json(exec, columns, sink(&graph)?, *row_cap)?;
-            Ok(JobRun {
-                json,
-                graphs: vec![graph],
-            })
+    let mut graphs = Vec::new();
+    let mut steps: Vec<Vec<u8>> = Vec::new();
+    let mut next = None;
+    loop {
+        match next.as_ref().unwrap_or(job) {
+            JobPlan::StepJson { exec, .. } => {
+                let graph = run_graph(exec)?;
+                steps.push(sink(&graph)?.to_vec());
+                graphs.push(graph);
+            }
+            JobPlan::Json {
+                exec: ExecutionPlan::Footer(rows),
+                columns,
+                row_cap,
+                ..
+            } => {
+                let json = rows_json(columns, rows, *row_cap)?;
+                return Ok(JobRun { json, graphs });
+            }
+            JobPlan::Json {
+                exec,
+                columns,
+                row_cap,
+                ..
+            } => {
+                let graph = run_graph(exec)?;
+                let json = result_json(exec, columns, sink(&graph)?, *row_cap)?;
+                graphs.push(graph);
+                return Ok(JobRun { json, graphs });
+            }
+            JobPlan::Parquet { .. } | JobPlan::StepParquet { .. } | JobPlan::CreateModel { .. } => {
+                return Err("not a JSON job".into())
+            }
         }
-        JobPlan::LateJson { exec, row_cap, .. } => {
-            let pick = run_graph(exec)?;
-            let (exec, columns) = plan_job_late_read(request, sink(&pick)?)?;
-            let read = run_graph(&exec)?;
-            let json = result_json(&exec, &columns, sink(&read)?, *row_cap)?;
-            Ok(JobRun {
-                json,
-                graphs: vec![pick, read],
-            })
-        }
-        JobPlan::Parquet { .. } | JobPlan::LateParquet { .. } | JobPlan::CreateModel { .. } => {
-            Err("not a JSON job".into())
-        }
+        let ran: Vec<&[u8]> = steps.iter().map(Vec::as_slice).collect();
+        next = Some(plan_next(request, &ran)?);
     }
 }
 

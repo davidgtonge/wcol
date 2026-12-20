@@ -110,7 +110,7 @@ pub fn parse_job_request(body: &str) -> Result<JobRequest, String> {
             }
             let source = one_source(sources)?;
             // A query the planner does not read is refused as planning refuses it.
-            if let Ok((query, _)) = inline(&query) {
+            if let Ok((query, _)) = inline(&query, &[]) {
                 if query.from.0 != source.table {
                     return Err(format!("FROM {} is not a table in sources", query.from.0));
                 }

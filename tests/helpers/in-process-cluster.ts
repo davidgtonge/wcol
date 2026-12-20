@@ -220,5 +220,10 @@ export function inProcessCluster(
       const response = await coordinators.get(body.jobId).fetch(request);
       return { status: response.status, body: JSON.parse(await response.text()) as Record<string, unknown> };
     },
+    /** `GET /jobs` on the job's coordinator: its record. */
+    async status(jobId: string) {
+      const response = await coordinators.get(jobId).fetch(new Request(`http://coordinator/jobs?jobId=${jobId}`));
+      return JSON.parse(await response.text()) as Record<string, unknown>;
+    },
   };
 }

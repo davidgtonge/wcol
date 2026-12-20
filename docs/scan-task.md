@@ -352,7 +352,8 @@ every column at once, so it picks rows from `URL` and `EventTime`, then reads th
   planning: a job never gets a scanner other than the one it names.
 - **`plan_job_late_read(&PlanRequest, picked)`:** the read-back's plan from typed input, as
   `plan_job` is the pick graph's; `plan_late_read_wire` parses and calls it. `PlanRequest` is
-  public for it. Tests reach the read-back through the same config the Workers' wire does.
+  public for it. (Since subqueries, `plan_next(&PlanRequest, steps)` plans every graph after
+  a job's first, the read-back among them, through `wcol_plan_job`.) Tests reach the read-back through the same config the Workers' wire does.
 - **Test (`q23_reads_its_rows_late_on_the_v2_host`):** Q23 on `hits_subset_500k` at 4 nodes
   and 32,768-row batches, on the v2 host. The pick graph and the read-back both run scan
   tasks; every read-back scan reads `READ_BACK_BATCH_ROWS`. Its rows equal the engine host's

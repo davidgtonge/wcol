@@ -18,7 +18,8 @@ use crate::plan::execution_graph::{build_row_graph, row_root_program, ExecutionP
 use crate::plan::logical::{Body, Limit, WcolLogicalPlan};
 use crate::plan::physical_plan::PhysicalPlannerConfig;
 use crate::plan::query_dispatch::{
-    lower_rows, node_programs, plan_sql, same_schema, scan_graph, scans_whole, NodeProgram, Table,
+    lower_rows, node_programs, plan_sql, same_schema, scan_graph, scans_whole, NodeProgram, Sql,
+    Table,
 };
 use crate::plan::result::{export_columns_of, i64_column_values, row_result_columns};
 use crate::plan::sql_parser::OutputItem;
@@ -165,7 +166,7 @@ type Late<'a> = (LateQuery, Vec<OutputItem>, Table<'a>);
 
 /// The late query `sql` plans to over `objects`, or `None` when one pass reads it.
 fn late_query<'a>(
-    sql: &str,
+    sql: Sql<'_>,
     objects: &'a [(&'a str, &'a Plan)],
     batch_rows: u32,
     config: &PhysicalPlannerConfig,
@@ -243,13 +244,13 @@ impl LateQuery {
 
 /// The first graph of a late row query: its winners' row ids, under one result column
 /// that names the row-id column. `None` when `sql` reads its rows in one pass.
-pub fn plan_late_pick(
-    sql: &str,
+pub fn plan_late_pick<'s>(
+    sql: impl Into<Sql<'s>>,
     objects: &[(&str, &Plan)],
     batch_rows: u32,
     config: &PhysicalPlannerConfig,
 ) -> WcolResult<Option<(ExecutionPlan, crate::plan::ScanPlan, Vec<ResultColumn>)>> {
-    let Some((query, _, table)) = late_query(sql, objects, batch_rows, config)? else {
+    let Some((query, _, table)) = late_query(sql.into(), objects, batch_rows, config)? else {
         return Ok(None);
     };
     let plan = lower_rows(&query.pick(), &table, config.max_nodes, config)?;
@@ -276,15 +277,15 @@ pub enum LateOutput {
 /// column group and row group holding a picked row, and a root that puts the rows back
 /// together in the pick's order and sends them to `output`. With no rows picked the root
 /// runs alone and sends an empty answer.
-pub fn plan_late_read(
-    sql: &str,
+pub fn plan_late_read<'s>(
+    sql: impl Into<Sql<'s>>,
     objects: &[(&str, &Plan)],
     picked: &[u8],
     batch_rows: u32,
     config: &PhysicalPlannerConfig,
     output: LateOutput,
 ) -> WcolResult<(ExecutionPlan, Vec<ResultColumn>)> {
-    let (query, items, table) = late_query(sql, objects, batch_rows, config)?
+    let (query, items, table) = late_query(sql.into(), objects, batch_rows, config)?
         .ok_or("this query does not read its rows late")?;
     let columns = row_result_columns(&items)?;
     let ids = i64_column_values(picked, query.row_id)?;

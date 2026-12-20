@@ -56,8 +56,7 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
     (
         "text functions, and text expressions in WHERE or a row query",
         &[
-            "E10", "E11", "E12", "E14", "E15", "E16", "E17", "E18", "E19", "F50", "F51", "F52",
-            "F53", "F54", "F55",
+            "E11", "E14", "E15", "E16", "E17", "E18", "F50", "F51", "F52", "F53", "F54", "F55",
         ],
     ),
     (
@@ -79,7 +78,7 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
     ),
     (
         "COUNT(DISTINCT) of more than one column",
-        &["A06", "A08", "A09", "A49"],
+        &["A06", "A08", "A09", "A49", "Ra075", "Rb032"],
     ),
     ("approx_count_distinct of text", &["A25", "A25b", "A25d"]),
     ("a constant or NULL selected", &["E09", "T12", "S19"]),
@@ -130,8 +129,7 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
          REPLACE, SUBSTRING and CAST; || and arithmetic of two expressions; and predicates and \
          comparisons of them",
         &[
-            "Ra024", "Ra037", "Ra055", "Ra061", "Ra069", "Ra075", "Ra083", "Ra089", "Rb026",
-            "Rb032", "Rb051", "Rb057", "Rb064", "Rb074", "Rb091", "Rb100",
+            "Ra055", "Ra061", "Ra083", "Rb026", "Rb051", "Rb057", "Rb074", "Rb091", "Rb100",
         ],
     ),
     (

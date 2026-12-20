@@ -7,7 +7,7 @@
 use std::mem;
 use std::sync::Arc;
 
-use wcol_data::catalog::{CatalogColumn, ColumnKind};
+use wcol_data::catalog::CatalogColumn;
 use wcol_data::emptied_views;
 use wcol_data::error::{WcolError, WcolResult};
 use wcol_data::mask::{for_each_set, words_for};
@@ -17,7 +17,7 @@ use wcol_data::{
 };
 
 use crate::kernels::filter::BatchFilter;
-use crate::program::compute::{Branch, ColumnExpr, Computed, Type, Value};
+use crate::program::compute::{Branch, ColumnExpr, Computed, TextMap, Type, Value};
 use crate::program::row_id::{row_id, RowPosition};
 
 mod case;
@@ -72,11 +72,11 @@ fn bounds(computed: &[Computed], limits: Limits) -> Vec<Bound> {
                 rows: limits.batch_rows.saturating_mul(text.len()),
                 dictionary: text.len() + size_of::<u32>(),
             },
-            ColumnExpr::RegexpReplace { replacement, .. } => {
-                let growth = Growth::of(replacement);
+            ColumnExpr::MapText { text, map } => {
+                let (growth, input) = (Growth::of(map), of(*text));
                 Bound {
-                    rows: most(growth, limits.text_bytes, limits.batch_rows),
-                    dictionary: most(growth, limits.dictionary_bytes, entries),
+                    rows: most(growth, input.rows, limits.batch_rows),
+                    dictionary: most(growth, input.dictionary, entries),
                 }
             }
             ColumnExpr::Case {
@@ -147,8 +147,8 @@ enum Held {
 
 impl Computing {
     /// Open `computed` over a scan of `catalog` that reads the columns `read` says, in
-    /// `limits`: each column it reads must be a read column or a computed column before it, a
-    /// replacement's must be read, and each id new.
+    /// `limits`: each column it reads must be a read column or a computed column before it,
+    /// and each id new.
     pub fn open(
         computed: &[Computed],
         catalog: &[CatalogColumn],
@@ -177,15 +177,10 @@ impl Computing {
                 Some(from) => Input::Read(from),
                 None => Input::Nothing,
             };
-            if expr.kind() == ColumnKind::Text && matches!(input, Input::Computed(_)) {
-                return Err(format!("text column {id} reads a column the scan does not"));
-            }
             let kind = match expr {
-                ColumnExpr::RegexpReplace {
-                    pattern,
-                    replacement,
-                    ..
-                } => Kind::Text(Box::new(Text::replace(pattern, replacement, batch_rows)?)),
+                ColumnExpr::MapText { map, .. } => {
+                    Kind::Text(Box::new(Text::new(map, batch_rows)?))
+                }
                 ColumnExpr::Case {
                     branches,
                     otherwise,
@@ -230,7 +225,8 @@ impl Computing {
     /// integer entry takes 8, a replaced text entry the most its replacement writes and 4.
     /// A text `CASE` holds its values' rows or their dictionaries back to back ([`Bound`]),
     /// its predicates a byte for each entry of their columns' dictionaries, and a mask of the
-    /// rows left; a replacement's pattern takes at most [`REGEX_BYTES`] and its table of a
+    /// rows left. A mapped text column holds the most its map writes of its input's rows or
+    /// dictionary; a replacement's pattern takes at most [`REGEX_BYTES`] and its table of a
     /// batch's values [`seen_bytes`].
     pub fn bytes_for(computed: &[Computed], limits: Limits) -> usize {
         let Limits {
@@ -261,10 +257,15 @@ impl Computing {
                 | ColumnExpr::AddInt { .. }
                 | ColumnExpr::TruncMinute { .. } => ints,
                 ColumnExpr::Constant(Value::Text(_)) => ids + bound.dictionary + dictionary,
-                ColumnExpr::RegexpReplace { .. } => texts
-                    .saturating_add(bound.rows.max(bound.dictionary.saturating_add(dictionary)))
-                    .saturating_add(REGEX_BYTES)
-                    .saturating_add(seen_bytes(batch_rows)),
+                ColumnExpr::MapText { map, .. } => {
+                    let regex = match map {
+                        TextMap::RegexpReplace { .. } => REGEX_BYTES + seen_bytes(batch_rows),
+                        _ => 0,
+                    };
+                    texts
+                        .saturating_add(bound.rows.max(bound.dictionary.saturating_add(dictionary)))
+                        .saturating_add(regex)
+                }
                 ColumnExpr::Case {
                     branches,
                     of: Type::Int,
@@ -407,7 +408,7 @@ fn view<'a>(
                 bytes,
                 nulls,
             },
-            TextView::Replaced { dictionary } => dict(input()?, dictionary),
+            TextView::Mapped { dictionary } => dict(input()?, dictionary),
         },
         Kind::Case(case) => case.view(id, rows, nulls),
         Kind::Word { ids, dictionary } => dict((&ids[..rows], nulls), dictionary),
@@ -453,7 +454,7 @@ impl Ints {
             }
             (ColumnExpr::ByteLength { .. }, Some(input)) => self.byte_length(column, input, rows),
             (ColumnExpr::CharLength { .. }, Some(input)) => self.char_length(column, input, rows),
-            (ColumnExpr::RegexpReplace { .. } | ColumnExpr::Case { .. }, _) => {
+            (ColumnExpr::MapText { .. } | ColumnExpr::Case { .. }, _) => {
                 Err(format!("computed column {id} is not an integer expression"))
             }
             (_, None) => Err(format!("computed column {id} has no input")),

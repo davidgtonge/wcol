@@ -2,9 +2,9 @@ use super::*;
 use wcol_data::catalog::{CatalogColumn, ColumnKind};
 use wcol_data::DictRef;
 
-use crate::kernels::compute::tests::{limits, strings, text_column};
+use crate::kernels::compute::tests::{limits, strings, text_column, Rng};
 use crate::kernels::compute::{Computing, Kind, Limits};
-use crate::program::compute::{ColumnExpr, Computed};
+use crate::program::compute::{ColumnExpr, Computed, TextMap};
 
 /// Batches of 2 rows and `text_bytes` of text a batch, no dictionary.
 fn bytes_limits(text_bytes: usize) -> Limits {
@@ -17,6 +17,13 @@ fn bytes_limits(text_bytes: usize) -> Limits {
 
 /// ClickBench Q28's: a referrer's host, without `www.`.
 const HOST: &str = r"^https?://(?:www\.)?([^/]+)/.*$";
+
+fn regexp(pattern: &str, replacement: &str) -> TextMap {
+    TextMap::RegexpReplace {
+        pattern: pattern.into(),
+        replacement: replacement.into(),
+    }
+}
 
 fn replaced_text(pattern: &str, replacement: &str, value: &str) -> String {
     let mut replace = Replace::new(pattern, replacement).unwrap();
@@ -243,7 +250,9 @@ fn a_replacement_writes_within_its_growth() {
         for value in ["", "a", "aaaa", "http://www.x.org/y", "ab\nab"] {
             let mut out = Vec::new();
             replace.replace_into(value, &mut out);
-            let most = Growth::of(replacement).most(value.len(), 1).unwrap();
+            let most = Growth::of(&regexp(pattern, replacement))
+                .most(value.len(), 1)
+                .unwrap();
             assert!(out.len() <= most, "{pattern} {replacement} {value}");
         }
     }
@@ -269,31 +278,36 @@ fn catalog() -> Vec<CatalogColumn> {
 fn replace_host() -> Computed {
     Computed {
         id: 10,
-        expr: ColumnExpr::RegexpReplace {
+        expr: ColumnExpr::MapText {
             text: 0,
-            pattern: HOST.into(),
-            replacement: r"\1".into(),
+            map: regexp(HOST, r"\1"),
         },
     }
 }
 
-/// A replacement reads a text column the scan reads.
+/// A map reads text, a column the scan reads or computes.
 #[test]
-fn a_replacement_reads_read_text() {
+fn a_map_reads_text() {
     let length = Computed {
         id: 9,
         expr: ColumnExpr::ByteLength { text: 0 },
     };
-    let over_computed = Computed {
+    let over_length = Computed {
         id: 10,
-        expr: ColumnExpr::RegexpReplace {
+        expr: ColumnExpr::MapText {
             text: 9,
-            pattern: HOST.into(),
-            replacement: String::new(),
+            map: TextMap::Lower,
         },
     };
-    let opened = Computing::open(&[length, over_computed], &catalog(), |id| id < 2, limits(4));
-    assert!(opened.is_err());
+    let mut computing =
+        Computing::open(&[length, over_length], &catalog(), |id| id < 2, limits(4)).unwrap();
+    let columns = [text_column(0, &[0, 1], b"a", &[1])];
+    let batch = WcolBatch {
+        row_count: 1,
+        dict_scope: 0,
+        columns: &columns,
+    };
+    assert!(computing.fill(&batch, None).is_err());
 }
 
 /// Plain rows: a replacement writes the rows a filter keeps, and keeps NULLs.
@@ -342,10 +356,9 @@ fn a_batch_of_empty_values_lends_allocated_bytes() {
     };
     let remove = Computed {
         id: 10,
-        expr: ColumnExpr::RegexpReplace {
+        expr: ColumnExpr::MapText {
             text: 0,
-            pattern: HOST.into(),
-            replacement: String::new(),
+            map: regexp(HOST, ""),
         },
     };
     let mut computing = Computing::open(&[remove], &catalog(), |id| id == 0, limits(8)).unwrap();
@@ -493,7 +506,9 @@ fn a_batch_of_replaced_text_takes_its_bound() {
     let Kind::Text(text) = &computing.columns[0].kind else {
         panic!("a text column")
     };
-    let most = Growth::of(r"\1").most(BYTES.len(), 2).unwrap();
+    let most = Growth::of(&regexp(HOST, r"\1"))
+        .most(BYTES.len(), 2)
+        .unwrap();
     assert_eq!(text.bytes.capacity(), most);
     let bound = Computing::bytes_for(&exprs, bytes_limits(BYTES.len()));
     assert!(bound >= most + 3 * 4 + 2, "{bound}");
@@ -505,4 +520,174 @@ fn a_pattern_past_its_bounds_is_refused() {
     assert!(Replace::new(&groups, "\\1").is_err());
     assert!(Replace::new(&"(a)".repeat(MAX_GROUPS - 1), "\\9").is_ok());
     assert!(Replace::new("a{1000}b{1000}", "").is_err());
+}
+
+fn map_text(map: &TextMap, value: &str) -> String {
+    let mut out = Vec::new();
+    Map::new(map).unwrap().map_into(value, &mut out);
+    String::from_utf8(out).unwrap()
+}
+
+/// Each map gives what DuckDB's function does. Case is one code point for one: ß takes ẞ, a
+/// Greek letter with ypogegrammeni its title case, İ i, and one Rust's mapping would expand
+/// into several is itself. Checked against DuckDB 2.0.1 on every code point, it differs only on
+/// 110 that Unicode 16 added or paired, which DuckDB's tables do not case. TRIM takes Unicode's
+/// space separators alone, REPLACE each `from` left to right (an empty one none), and SUBSTRING
+/// counts code points.
+#[test]
+fn maps_give_what_duckdb_does() {
+    let replace = |from: &str, to: &str| TextMap::Replace {
+        from: from.into(),
+        to: to.into(),
+    };
+    let substring = |start, length| TextMap::Substring { start, length };
+    for (map, value, want) in [
+        (
+            TextMap::Lower,
+            "HeLLo, ΩΜΈΓΑ İ Ⱥ ẞ \u{212A}",
+            "hello, ωμέγα i ⱥ ß k",
+        ),
+        (
+            TextMap::Upper,
+            "hello, ωμέγα ß ᾳ ᾀ ŉ ǰ ﬃ ȿ ı",
+            "HELLO, ΩΜΈΓΑ ẞ ᾼ ᾈ ŉ ǰ ﬃ Ȿ I",
+        ),
+        (TextMap::Upper, "", ""),
+        (TextMap::Trim, "\u{3000} \u{A0}a b\u{2002} ", "a b"),
+        (TextMap::Trim, "\ta\n", "\ta\n"),
+        (replace("bc", "x"), "abcabcb", "axaxb"),
+        (replace("aa", "b"), "aaa", "ba"),
+        (replace("", "x"), "abc", "abc"),
+        (substring(2, Some(2)), "héllo", "él"),
+        (substring(5, Some(3)), "hello", "o"),
+        (substring(6, Some(1)), "hello", ""),
+        (substring(3, None), "hello", "llo"),
+        (substring(2, Some(0)), "hello", ""),
+        (substring(1, Some(2)), "", ""),
+    ] {
+        assert_eq!(map_text(&map, value), want, "{map:?} {value:?}");
+    }
+    assert!(Map::new(&substring(0, Some(2))).is_err());
+}
+
+/// Every code point's case takes at most half again its bytes, as [`Growth`] counts on.
+#[test]
+fn a_case_takes_at_most_half_again_the_bytes() {
+    for c in (0..=0x10_FFFF).filter_map(char::from_u32) {
+        for cased in [upper(c), lower(c)] {
+            assert!(2 * cased.len_utf8() <= 3 * c.len_utf8(), "{c:?}");
+        }
+    }
+}
+
+/// Random text through each map, as plain rows and as a dictionary's entries, and through two
+/// maps chained, gives each value mapped alone, within the map's growth.
+#[test]
+fn maps_of_rows_and_entries_match_each_value_mapped() {
+    const PIECES: [&str; 8] = ["a", "B", " ", "\u{3000}", "ß", "Ω", "ab", "ᾳ"];
+    let maps = [
+        TextMap::Lower,
+        TextMap::Upper,
+        TextMap::Trim,
+        TextMap::Replace {
+            from: "ab".into(),
+            to: "xyz".into(),
+        },
+        TextMap::Substring {
+            start: 2,
+            length: Some(3),
+        },
+        TextMap::Substring {
+            start: 1,
+            length: None,
+        },
+        regexp("a(.)", r"\1\1"),
+    ];
+    let mut rng = Rng(0x2545_f491_4f6c_dd1d);
+    for round in 0..200 {
+        let rows = 1 + rng.below(40) as usize;
+        let values: Vec<String> = (0..rows)
+            .map(|_| {
+                let pieces = rng.below(6);
+                (0..pieces)
+                    .map(|_| PIECES[rng.below(PIECES.len() as u64) as usize])
+                    .collect()
+            })
+            .collect();
+        let nulls: Vec<u8> = (0..rows).map(|_| u8::from(rng.below(5) != 0)).collect();
+        let mut offsets = vec![0u32];
+        let mut bytes = Vec::new();
+        for value in &values {
+            bytes.extend_from_slice(value.as_bytes());
+            offsets.push(bytes.len() as u32);
+        }
+        let entries: Vec<&[u8]> = values.iter().map(|value| value.as_bytes()).collect();
+        let dictionary = DictionaryValues {
+            scope: 3,
+            column: 0,
+            entries: DictEntries::byte_arrays(&entries),
+        };
+        let ids: Vec<u32> = (0..rows as u32).collect();
+        let plain = [WcolColumn::Utf8 {
+            column: 0,
+            offsets: &offsets,
+            lengths: None,
+            bytes: &bytes,
+            nulls: &nulls,
+        }];
+        let coded = [WcolColumn::DictId {
+            column: 0,
+            ids: &ids,
+            nulls: &nulls,
+            dictionary: DictRef::Shared(&dictionary),
+        }];
+        let first = &maps[rng.below(maps.len() as u64) as usize];
+        let second = &maps[rng.below(maps.len() as u64) as usize];
+        let exprs = [
+            Computed {
+                id: 10,
+                expr: ColumnExpr::MapText {
+                    text: 0,
+                    map: first.clone(),
+                },
+            },
+            Computed {
+                id: 11,
+                expr: ColumnExpr::MapText {
+                    text: 10,
+                    map: second.clone(),
+                },
+            },
+        ];
+        for columns in [&plain, &coded] {
+            let batch = WcolBatch {
+                row_count: rows,
+                dict_scope: 3,
+                columns,
+            };
+            let mut computing =
+                Computing::open(&exprs, &catalog(), |id| id == 0, limits(rows)).unwrap();
+            computing.fill(&batch, None).unwrap();
+            let (once, twice) = computing
+                .with(&batch, |lent| {
+                    Ok((strings(&lent.columns[1]), strings(&lent.columns[2])))
+                })
+                .unwrap();
+            for row in 0..rows {
+                let present = nulls[row] != 0;
+                let mapped = map_text(first, &values[row]);
+                let most = Growth::of(first).most(values[row].len(), 1).unwrap();
+                assert!(mapped.len() <= most, "{first:?} {:?}", values[row]);
+                let want = (
+                    present.then(|| mapped.clone()),
+                    present.then(|| map_text(second, &mapped)),
+                );
+                assert_eq!(
+                    (once[row].clone(), twice[row].clone()),
+                    want,
+                    "round {round} row {row}"
+                );
+            }
+        }
+    }
 }

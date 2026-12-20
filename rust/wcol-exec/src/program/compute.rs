@@ -25,6 +25,33 @@ pub enum Value {
     Text(String),
 }
 
+/// How a [`ColumnExpr::MapText`] maps each value, as DuckDB's function of its name does.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TextMap {
+    /// The first match of `pattern` replaced by `replacement`, as DuckDB's `REGEXP_REPLACE`
+    /// (RE2) does: `\0` to `\9` in it are the match and its groups, `\\` a backslash. A value
+    /// with no match is itself.
+    RegexpReplace {
+        pattern: String,
+        replacement: String,
+    },
+    /// Each code point in lower case, or upper: one code point for one, as DuckDB maps them.
+    Lower,
+    Upper,
+    /// Without the spaces (Unicode's space separators) it starts or ends with.
+    Trim,
+    /// Each `from`, left to right, replaced by `to`; an empty `from` replaces nothing.
+    Replace {
+        from: String,
+        to: String,
+    },
+    /// `length` code points from the `start`th, the first 1, or all after it without one.
+    Substring {
+        start: u32,
+        length: Option<u32>,
+    },
+}
+
 /// `WHEN when THEN then` of a [`ColumnExpr::Case`]: the column whose value a row takes when
 /// every predicate holds on it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -53,14 +80,8 @@ pub enum ColumnExpr {
     ByteLength { text: u32 },
     /// The characters (Unicode code points) of a text column: DuckDB's `length`.
     CharLength { text: u32 },
-    /// A text column with the first match of `pattern` replaced by `replacement`, as DuckDB's
-    /// `REGEXP_REPLACE` (RE2) does: `\0` to `\9` in it are the match and its groups, `\\` a
-    /// backslash. A value with no match is itself.
-    RegexpReplace {
-        text: u32,
-        pattern: String,
-        replacement: String,
-    },
+    /// Each value of a text column mapped by `map`.
+    MapText { text: u32, map: TextMap },
     /// `CASE WHEN .. THEN .. ELSE otherwise END`: each row takes the value of the first branch
     /// whose predicates all hold on it, else `otherwise`'s, NULL without one. A predicate on
     /// NULL does not hold. Its values are all of type `of`.
@@ -86,9 +107,9 @@ impl ColumnExpr {
             Self::RowId | Self::Constant(_) | Self::Case { .. } => None,
             Self::AddInt { column, .. } => Some(column),
             Self::TruncMinute { seconds } | Self::MinuteOfHour { seconds } => Some(seconds),
-            Self::ByteLength { text }
-            | Self::CharLength { text }
-            | Self::RegexpReplace { text, .. } => Some(text),
+            Self::ByteLength { text } | Self::CharLength { text } | Self::MapText { text, .. } => {
+                Some(text)
+            }
         }
     }
 
@@ -109,7 +130,7 @@ impl ColumnExpr {
 
     pub fn ty(&self) -> Type {
         match self {
-            Self::Constant(Value::Text(_)) | Self::RegexpReplace { .. } => Type::Text,
+            Self::Constant(Value::Text(_)) | Self::MapText { .. } => Type::Text,
             Self::Case { of, .. } => *of,
             Self::RowId
             | Self::Constant(Value::Int(_))
@@ -136,16 +157,41 @@ const TRUNC_MINUTE: u8 = 3;
 const MINUTE_OF_HOUR: u8 = 4;
 const BYTE_LENGTH: u8 = 5;
 const CASE: u8 = 6;
-const REGEXP_REPLACE: u8 = 7;
+const MAP_TEXT: u8 = 7;
 const CHAR_LENGTH: u8 = 8;
 
 const INT: u8 = 0;
 const TEXT: u8 = 1;
 
+const REGEXP_REPLACE: u8 = 0;
+const LOWER: u8 = 1;
+const UPPER: u8 = 2;
+const TRIM: u8 = 3;
+const REPLACE: u8 = 4;
+const SUBSTRING: u8 = 5;
+
 fn read_type(cur: &mut &[u8]) -> Result<Type, LogicalWireError> {
     match read_u8(cur)? {
         INT => Ok(Type::Int),
         TEXT => Ok(Type::Text),
+        _ => Err(LogicalWireError::UnknownTag),
+    }
+}
+
+fn push_option(out: &mut Vec<u8>, value: Option<u32>) {
+    match value {
+        None => out.push(0),
+        Some(value) => {
+            out.push(1);
+            push_var(out, u64::from(value));
+        }
+    }
+}
+
+fn read_option(cur: &mut &[u8]) -> Result<Option<u32>, LogicalWireError> {
+    match read_u8(cur)? {
+        0 => Ok(None),
+        1 => Ok(Some(read_var_u32(cur)?)),
         _ => Err(LogicalWireError::UnknownTag),
     }
 }
@@ -185,15 +231,32 @@ pub fn encode_computed(computed: &Computed, out: &mut Vec<u8>) {
             out.push(CHAR_LENGTH);
             push_var(out, u64::from(text));
         }
-        ColumnExpr::RegexpReplace {
-            text,
-            pattern,
-            replacement,
-        } => {
-            out.push(REGEXP_REPLACE);
+        ColumnExpr::MapText { text, map } => {
+            out.push(MAP_TEXT);
             push_var(out, u64::from(*text));
-            push_str(out, pattern);
-            push_str(out, replacement);
+            match map {
+                TextMap::RegexpReplace {
+                    pattern,
+                    replacement,
+                } => {
+                    out.push(REGEXP_REPLACE);
+                    push_str(out, pattern);
+                    push_str(out, replacement);
+                }
+                TextMap::Lower => out.push(LOWER),
+                TextMap::Upper => out.push(UPPER),
+                TextMap::Trim => out.push(TRIM),
+                TextMap::Replace { from, to } => {
+                    out.push(REPLACE);
+                    push_str(out, from);
+                    push_str(out, to);
+                }
+                &TextMap::Substring { start, length } => {
+                    out.push(SUBSTRING);
+                    push_var(out, u64::from(start));
+                    push_option(out, length);
+                }
+            }
         }
         ColumnExpr::Case {
             branches,
@@ -213,13 +276,7 @@ pub fn encode_computed(computed: &Computed, out: &mut Vec<u8>) {
                 }
                 push_var(out, u64::from(branch.then));
             }
-            match otherwise {
-                None => out.push(0),
-                Some(id) => {
-                    out.push(1);
-                    push_var(out, u64::from(*id));
-                }
-            }
+            push_option(out, *otherwise);
         }
     }
 }
@@ -248,10 +305,26 @@ pub fn decode_computed(cur: &mut &[u8]) -> Result<Computed, LogicalWireError> {
         CHAR_LENGTH => ColumnExpr::CharLength {
             text: read_var_u32(cur)?,
         },
-        REGEXP_REPLACE => ColumnExpr::RegexpReplace {
+        MAP_TEXT => ColumnExpr::MapText {
             text: read_var_u32(cur)?,
-            pattern: read_str(cur)?,
-            replacement: read_str(cur)?,
+            map: match read_u8(cur)? {
+                REGEXP_REPLACE => TextMap::RegexpReplace {
+                    pattern: read_str(cur)?,
+                    replacement: read_str(cur)?,
+                },
+                LOWER => TextMap::Lower,
+                UPPER => TextMap::Upper,
+                TRIM => TextMap::Trim,
+                REPLACE => TextMap::Replace {
+                    from: read_str(cur)?,
+                    to: read_str(cur)?,
+                },
+                SUBSTRING => TextMap::Substring {
+                    start: read_var_u32(cur)?,
+                    length: read_option(cur)?,
+                },
+                _ => return Err(LogicalWireError::UnknownTag),
+            },
         },
         CASE => {
             let of = read_type(cur)?;
@@ -263,11 +336,7 @@ pub fn decode_computed(cur: &mut &[u8]) -> Result<Computed, LogicalWireError> {
             };
             ColumnExpr::Case {
                 branches: read_var_list(cur, branch)?,
-                otherwise: match read_u8(cur)? {
-                    0 => None,
-                    1 => Some(read_var_u32(cur)?),
-                    _ => return Err(LogicalWireError::UnknownTag),
-                },
+                otherwise: read_option(cur)?,
                 of,
             }
         }
@@ -289,10 +358,37 @@ mod tests {
             ColumnExpr::Constant(Value::Int(-3)),
             ColumnExpr::Constant(Value::Text("a'b".into())),
             ColumnExpr::CharLength { text: 3 },
-            ColumnExpr::RegexpReplace {
+            ColumnExpr::MapText {
                 text: 3,
-                pattern: r"^https?://([^/]+)/.*$".into(),
-                replacement: r"\1".into(),
+                map: TextMap::RegexpReplace {
+                    pattern: r"^https?://([^/]+)/.*$".into(),
+                    replacement: r"\1".into(),
+                },
+            },
+            ColumnExpr::MapText {
+                text: 9,
+                map: TextMap::Replace {
+                    from: "a".into(),
+                    to: String::new(),
+                },
+            },
+            ColumnExpr::MapText {
+                text: 9,
+                map: TextMap::Substring {
+                    start: 2,
+                    length: Some(0),
+                },
+            },
+            ColumnExpr::MapText {
+                text: 9,
+                map: TextMap::Substring {
+                    start: 1,
+                    length: None,
+                },
+            },
+            ColumnExpr::MapText {
+                text: 9,
+                map: TextMap::Upper,
             },
             ColumnExpr::Case {
                 branches: vec![

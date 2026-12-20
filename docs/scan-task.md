@@ -989,7 +989,18 @@ exchanges as for any column. Scan wire version 3.
   points, the bytes that do not continue one, counted in a loop over the bytes without
   decoding. ClickBench's Q27 and Q28 write `strlen`, as DuckDB's own ClickBench queries do
   (ClickHouse's `length` counts bytes).
-- A text column is computed from a text column of the table (`kernels/compute/text.rs`).
+- A text column maps each value of a text column, one the scan reads or computes before it
+  (`ColumnExpr::MapText`, `kernels/compute/text.rs`), as DuckDB's function of its name does.
+  `LOWER` and `UPPER` case each code point to one: Rust's mapping where it gives one, ß to ẞ
+  and a Greek letter with ypogegrammeni to its title case where it expands, and İ to i;
+  checked against DuckDB 2.0.1 on every code point, they differ only on the 110 that Unicode
+  16 added or paired, which DuckDB's tables do not case. ASCII runs are cased a byte at a
+  time. `TRIM` takes Unicode's space separators (not tabs or line breaks) from both ends,
+  `REPLACE(text, 'from', 'to')` each `from` left to right (an empty one none), and
+  `SUBSTRING(text, start[, length])` code points from the `start`th: a start before the first,
+  which DuckDB counts from the end, and a negative length are refused when planned. Each map
+  bounds what it writes ([`Growth`]): a case half again the bytes, two for three; a
+  replacement its `to` for each `from`; the others no more than the value.
   `REGEXP_REPLACE(text, 'pattern', 'rewrite')` (Q28) replaces the first match as DuckDB's
   RE2 does (`\0` to `\9` the match and its groups, `\\` a backslash, no match the value
   itself), compiled once when the scan opens into `regex-automata`'s NFA (the engine crate
@@ -1006,9 +1017,10 @@ exchanges as for any column. Scan wire version 3.
   the set at most, counted three times as it grows) hold at most about 2 MiB, which the floor
   counts; `regex` itself sets a 256 KiB visited set, with which one 40 KB value took a 25 MB
   stack, and keeps a cache a thread, so the scan owns its two caches instead. Over a
-  dictionary the entries are replaced once a dictionary and the rows keep their ids, so
+  dictionary any map maps the entries once a dictionary and the rows keep their ids, so
   entries that become equal stay apart and grouping goes by value. Over plain rows only the
-  rows the filter keeps are replaced, each value once a batch: a row repeating a value copies
+  rows the filter keeps are mapped; a replacement maps each value once a batch (the other
+  maps cost less than finding a value's first row): a row repeating a value copies
   what the value's first row wrote, found by hash in a table of twice the batch's rows that
   the floor counts (on full hits about a third of Q28's kept rows are a value's first in
   their batch, and matching was four fifths of its time). A batch's buffer is sized for the
@@ -1020,7 +1032,8 @@ exchanges as for any column. Scan wire version 3.
 - `CASE WHEN p1 THEN v1 WHEN p2 THEN v2 ... ELSE v END` (`kernels/compute/case.rs`, Q39 and
   the randomized queries) holds values of one type, integers or text, each a column the scan
   reads or computes before it (a literal is a constant column). Each branch's predicates, a
-  conjunction as a `WHERE` has, run as the scan's filter does (`BatchFilter::select`) on the
+  conjunction as a `WHERE` has, test the table's columns or computed ones before it
+  (`LOWER(URL) LIKE '%.html%'`), and run as the scan's filter does (`BatchFilter::select`) on the
   rows the filter keeps that no branch before took, into the branch's mask; the rows none
   took are the `ELSE`'s, NULL without one, and a row not selected is NULL. Each value then
   writes its rows in one loop over its mask, its column's type matched once outside it.

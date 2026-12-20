@@ -13,7 +13,7 @@ use crate::program::codec::{
     read_var_signed, read_var_u32, LogicalWireError,
 };
 use crate::program::compute::{
-    decode_computed, encode_computed, Branch, ColumnExpr, Computed, Value,
+    decode_computed, encode_computed, Branch, ColumnExpr, Computed, TextMap, Value,
 };
 use crate::program::stream_program::{encode_catalog, plan_header, PlanCursor, OP_SCAN};
 use crate::program::types::{AggExpr, AggKind, ClaimUnit, SortKey};
@@ -141,11 +141,14 @@ fn predicate_bytes(predicate: &Predicate) -> usize {
 
 fn expr_bytes(expr: &ColumnExpr) -> usize {
     match expr {
-        ColumnExpr::RegexpReplace {
-            pattern,
-            replacement,
-            ..
-        } => pattern.len() + replacement.len(),
+        ColumnExpr::MapText { map, .. } => match map {
+            TextMap::RegexpReplace {
+                pattern: a,
+                replacement: b,
+            }
+            | TextMap::Replace { from: a, to: b } => a.len() + b.len(),
+            TextMap::Lower | TextMap::Upper | TextMap::Trim | TextMap::Substring { .. } => 0,
+        },
         ColumnExpr::Case { branches, .. } => {
             let branch = |branch: &Branch| {
                 vec_bytes(&branch.when) + branch.when.iter().map(predicate_bytes).sum::<usize>()

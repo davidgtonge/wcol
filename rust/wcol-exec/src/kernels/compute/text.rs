@@ -1,8 +1,9 @@
-//! Text computed columns: `REGEXP_REPLACE`, compiled once when its scan opens. A dictionary
-//! column's rows keep a dictionary: a replacement is applied once an entry, the rows keeping
-//! their ids. Plain rows are written, a batch at a time, into buffers that are sized once a
-//! batch for the most it can write, so no row grows them; a replacement runs once on each
-//! value a batch's plain rows repeat, and the later rows copy what it wrote.
+//! Text computed columns, each value mapped ([`TextMap`]): `REGEXP_REPLACE`, compiled once when
+//! its scan opens, `LOWER`, `UPPER`, `TRIM`, `REPLACE` and `SUBSTRING`. A dictionary column's
+//! rows keep a dictionary: a map is applied once an entry, the rows keeping their ids. Plain
+//! rows are written, a batch at a time, into buffers that are sized once a batch for the most
+//! it can write, so no row grows them; a replacement runs once on each value a batch's plain
+//! rows repeat, and the later rows copy what it wrote.
 
 use std::sync::Arc;
 
@@ -18,6 +19,8 @@ use wcol_data::mask::is_set;
 use wcol_data::{
     utf8_span, DictEntries, DictionaryId, DictionaryValues, Entries, WcolBatch, WcolColumn,
 };
+
+use crate::program::compute::TextMap;
 
 /// The most a pattern compiles to, as `regex-automata` counts it while it builds the NFA: its
 /// states, each at least 16 bytes on any target, and their transitions. So a pattern has at
@@ -170,7 +173,6 @@ pub struct Replace {
     /// The match's and its groups' starts and ends, two slots a group.
     slots: Box<[Option<NonMaxUsize>]>,
     rewrite: Vec<Part>,
-    growth: Growth,
 }
 
 /// A piece of a rewrite: text as written, or a group of the match (0 is the whole match).
@@ -180,31 +182,47 @@ enum Part {
     Group(usize),
 }
 
-/// The most a replacement writes for a value of `len` bytes: `len` times `times`, plus
-/// `text`. It writes the value's bytes outside the match, each group the rewrite names, at
-/// most the match, and the rewrite's own bytes, at most `text`: so with `n` groups named, at
-/// most `max(1, n)` times the value besides `text`.
+/// The most a map writes for values of `len` bytes in all: `len` times `times / per`, plus
+/// `text` a value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Growth {
     times: usize,
+    per: usize,
     text: usize,
 }
 
 impl Growth {
-    /// The bound of `replacement`, which counts each backslash as a group: so it holds
-    /// whether or not `replacement` parses.
-    pub fn of(replacement: &str) -> Self {
-        let groups = replacement.bytes().filter(|&b| b == b'\\').count();
-        Self {
-            times: groups.max(1),
-            text: replacement.len(),
+    /// The bound of `map`. A replacement writes the value's bytes outside the match, each
+    /// group the rewrite names, at most the match, and the rewrite's own bytes: so with `n`
+    /// groups named, at most `max(1, n)` times the value besides the rewrite. It counts each
+    /// backslash as a group, so it holds whether or not the rewrite parses. A code point's
+    /// other case is at most half again as long, two bytes for three, and `REPLACE` writes at
+    /// most `to` for each `from` of a value.
+    pub fn of(map: &TextMap) -> Self {
+        let times = |times, per| Self {
+            times,
+            per,
+            text: 0,
+        };
+        match map {
+            TextMap::RegexpReplace { replacement, .. } => {
+                let groups = replacement.bytes().filter(|&b| b == b'\\').count();
+                Self {
+                    text: replacement.len(),
+                    ..times(groups.max(1), 1)
+                }
+            }
+            TextMap::Lower | TextMap::Upper => times(3, 2),
+            TextMap::Replace { from, to } if to.len() > from.len() && !from.is_empty() => {
+                times(to.len(), from.len())
+            }
+            TextMap::Trim | TextMap::Replace { .. } | TextMap::Substring { .. } => times(1, 1),
         }
     }
 
     /// The most `rows` values of `len` bytes in all become.
     pub fn most(self, len: usize, rows: usize) -> Option<usize> {
-        len.checked_mul(self.times)?
-            .checked_add(rows.checked_mul(self.text)?)
+        (len.checked_mul(self.times)?.div_ceil(self.per)).checked_add(rows.checked_mul(self.text)?)
     }
 }
 
@@ -228,7 +246,6 @@ impl Replace {
             regex,
             slots: vec![None; slots].into(),
             rewrite: rewrite(replacement, groups)?,
-            growth: Growth::of(replacement),
         })
     }
 
@@ -311,14 +328,141 @@ fn rewrite(replacement: &str, groups: usize) -> Result<Vec<Part>, String> {
 
 /// A text column: what it computes, and the buffers its rows go to, kept across batches.
 pub struct Text {
-    /// Boxed: its two engines and their caches are large.
-    replace: Box<Replace>,
+    map: Map,
+    growth: Growth,
     /// Plain rows: a leading 0, then each row's end in `bytes`.
     offsets: Vec<u32>,
     bytes: Vec<u8>,
-    /// A replacement's plain rows: the first row of each value in the batch ([`first_seen`]).
+    /// A replacement's plain rows: the first row of each value in the batch ([`first_seen`]);
+    /// none for a map cheaper than finding a value's first row.
     seen: Vec<u32>,
     held: Held,
+}
+
+/// A [`TextMap`], its pattern compiled.
+enum Map {
+    /// Boxed: its two engines and their caches are large.
+    Regexp(Box<Replace>),
+    Lower,
+    Upper,
+    Trim,
+    Replace {
+        from: String,
+        to: String,
+    },
+    Substring {
+        skip: usize,
+        length: Option<usize>,
+    },
+}
+
+impl Map {
+    fn new(map: &TextMap) -> Result<Self, String> {
+        Ok(match map {
+            TextMap::RegexpReplace {
+                pattern,
+                replacement,
+            } => Self::Regexp(Box::new(Replace::new(pattern, replacement)?)),
+            TextMap::Lower => Self::Lower,
+            TextMap::Upper => Self::Upper,
+            TextMap::Trim => Self::Trim,
+            TextMap::Replace { from, to } => Self::Replace {
+                from: from.clone(),
+                to: to.clone(),
+            },
+            &TextMap::Substring { start, length } => Self::Substring {
+                skip: (start.checked_sub(1)).ok_or("SUBSTRING from before the first code point")?
+                    as usize,
+                length: length.map(|length| length as usize),
+            },
+        })
+    }
+
+    /// `value` mapped, onto `out`: the map is matched once a value, and its loop over the
+    /// value's bytes is its own.
+    fn map_into(&mut self, value: &str, out: &mut Vec<u8>) {
+        match self {
+            Self::Regexp(replace) => replace.replace_into(value, out),
+            Self::Lower => cased_into(value, out, u8::to_ascii_lowercase, lower),
+            Self::Upper => cased_into(value, out, u8::to_ascii_uppercase, upper),
+            Self::Trim => out.extend_from_slice(value.trim_matches(is_space).as_bytes()),
+            Self::Replace { from, to } => replaced_into(value, from, to, out),
+            &mut Self::Substring { skip, length } => {
+                let rest = &value[char_start(value, skip)..];
+                let end = length.map_or(rest.len(), |length| char_start(rest, length));
+                out.extend_from_slice(&rest.as_bytes()[..end]);
+            }
+        }
+    }
+}
+
+/// `value` with each code point cased by `wide`, and an ASCII one by `ascii`, onto `out`.
+fn cased_into(value: &str, out: &mut Vec<u8>, ascii: fn(&u8) -> u8, wide: fn(char) -> char) {
+    let mut rest = value;
+    while !rest.is_empty() {
+        let plain = (rest.bytes()).position(|byte| !byte.is_ascii());
+        let plain = plain.unwrap_or(rest.len());
+        out.extend(rest.as_bytes()[..plain].iter().map(ascii));
+        let mut chars = rest[plain..].chars();
+        if let Some(c) = chars.next() {
+            out.extend_from_slice(wide(c).encode_utf8(&mut [0; 4]).as_bytes());
+        }
+        rest = chars.as_str();
+    }
+}
+
+/// `c` in upper case as DuckDB gives it: one code point, Unicode's simple mapping. Rust's full
+/// mapping is it where it is one code point. Of those it expands, ß takes ẞ, as DuckDB's does,
+/// a Greek letter with ypogegrammeni its title case, Unicode's simple upper case, and the rest
+/// themselves.
+fn upper(c: char) -> char {
+    let mut upper = c.to_uppercase();
+    match (upper.next(), upper.next()) {
+        (Some(one), None) => one,
+        _ => match c {
+            'ß' => 'ẞ',
+            '\u{1F80}'..='\u{1F87}' | '\u{1F90}'..='\u{1F97}' | '\u{1FA0}'..='\u{1FA7}' => {
+                char::from_u32(c as u32 + 8).unwrap_or(c)
+            }
+            'ᾳ' | 'ῃ' | 'ῳ' => char::from_u32(c as u32 + 9).unwrap_or(c),
+            _ => c,
+        },
+    }
+}
+
+/// `c` in lower case as DuckDB gives it: Rust's full mapping, which expands İ alone, to i and
+/// a combining dot, where Unicode's simple mapping is i.
+fn lower(c: char) -> char {
+    let mut lower = c.to_lowercase();
+    lower.next().unwrap_or(c)
+}
+
+/// Whether DuckDB's `TRIM` takes `c` for a space: one of Unicode's space separators.
+fn is_space(c: char) -> bool {
+    matches!(
+        c,
+        ' ' | '\u{A0}' | '\u{1680}' | '\u{2000}'
+            ..='\u{200A}' | '\u{202F}' | '\u{205F}' | '\u{3000}'
+    )
+}
+
+/// `value` with each `from`, left to right, replaced by `to`, onto `out`: an empty `from`
+/// replaces nothing.
+fn replaced_into(value: &str, from: &str, to: &str, out: &mut Vec<u8>) {
+    let mut done = 0;
+    if !from.is_empty() {
+        for (at, _) in value.match_indices(from) {
+            out.extend_from_slice(&value.as_bytes()[done..at]);
+            out.extend_from_slice(to.as_bytes());
+            done = at + from.len();
+        }
+    }
+    out.extend_from_slice(&value.as_bytes()[done..]);
+}
+
+/// Where `value`'s code point after the first `skip` starts: its end if it has no more.
+fn char_start(value: &str, skip: usize) -> usize {
+    (value.char_indices().nth(skip)).map_or(value.len(), |(at, _)| at)
 }
 
 /// How a text column holds the last batch's rows.
@@ -327,7 +471,7 @@ enum Held {
     Plain,
     /// Over `dictionary` by the input's ids, derived from the input dictionary `from` and
     /// kept while the input's batches have it.
-    Replaced {
+    Mapped {
         from: DictionaryId,
         dictionary: DictionaryValues,
     },
@@ -340,18 +484,21 @@ pub enum TextView<'a> {
         bytes: &'a [u8],
     },
     /// Over `dictionary`, by the input's ids.
-    Replaced {
+    Mapped {
         dictionary: &'a DictionaryValues,
     },
 }
 
 impl Text {
-    /// `REGEXP_REPLACE(.., pattern, replacement)` over batches of up to `batch_rows` rows.
-    pub fn replace(pattern: &str, replacement: &str, batch_rows: usize) -> Result<Self, String> {
-        let replace = Replace::new(pattern, replacement)?;
-        let seen = seen_slots(batch_rows);
+    /// `map` over batches of up to `batch_rows` rows.
+    pub fn new(map: &TextMap, batch_rows: usize) -> Result<Self, String> {
+        let seen = match map {
+            TextMap::RegexpReplace { .. } => seen_slots(batch_rows),
+            _ => 0,
+        };
         Ok(Self {
-            replace: Box::new(replace),
+            map: Map::new(map)?,
+            growth: Growth::of(map),
             offsets: vec![0; batch_rows + 1],
             bytes: Vec::new(),
             seen: vec![0; seen],
@@ -366,13 +513,13 @@ impl Text {
                 offsets: &self.offsets[..rows + 1],
                 bytes: &self.bytes,
             },
-            Held::Replaced { dictionary, .. } => TextView::Replaced { dictionary },
+            Held::Mapped { dictionary, .. } => TextView::Mapped { dictionary },
         }
     }
 
     /// Compute `batch`'s rows that `selected` keeps (all without) from `input`, column
-    /// `column`'s input, their nulls into `nulls`; a replaced dictionary's rows are its
-    /// input's ids and nulls, so it writes neither.
+    /// `column`'s input, their nulls into `nulls`; a mapped dictionary's rows are its input's
+    /// ids and nulls, so it writes neither.
     pub fn compute(
         &mut self,
         column: u32,
@@ -391,10 +538,10 @@ impl Text {
                     column,
                     entries: dictionary,
                 };
-                if !matches!(self.held, Held::Replaced { from: had, .. } if had == from) {
+                if !matches!(self.held, Held::Mapped { from: had, .. } if had == from) {
                     self.held = Held::Plain;
-                    let dictionary = derived(replaced(&mut self.replace, entries)?);
-                    self.held = Held::Replaced { from, dictionary };
+                    let dictionary = derived(mapped(&mut self.map, self.growth, entries)?);
+                    self.held = Held::Mapped { from, dictionary };
                 }
                 Ok(())
             }
@@ -407,7 +554,7 @@ impl Text {
             } => {
                 self.held = Held::Plain;
                 let span = |row: usize| utf8_span(offsets, lengths, bytes, row);
-                let replace = &mut self.replace;
+                let (map, growth) = (&mut self.map, self.growth);
                 let keep = |row: usize| {
                     present[row] != 0 && selected.is_none_or(|words| is_set(words, row))
                 };
@@ -415,8 +562,8 @@ impl Text {
                     .filter(|&row| keep(row))
                     .map(|row| span(row).len()));
                 let most = len
-                    .and_then(|len| replace.growth.most(len, rows))
-                    .ok_or("a batch's replaced text past memory")?;
+                    .and_then(|len| growth.most(len, rows))
+                    .ok_or("a batch's mapped text past memory")?;
                 let seen = &mut self.seen;
                 seen.fill(0);
                 write_rows(
@@ -429,10 +576,14 @@ impl Text {
                             return Ok(());
                         }
                         let value = span(row);
-                        match first_seen(seen, value, row, span) {
+                        let first = match seen.is_empty() {
+                            true => None,
+                            false => first_seen(seen, value, row, span),
+                        };
+                        match first {
                             Some(first) => out
                                 .extend_from_within(ends[first] as usize..ends[first + 1] as usize),
-                            None => replace.replace_into(utf8(value)?, out),
+                            None => map.map_into(utf8(value)?, out),
                         }
                         Ok(())
                     },
@@ -452,7 +603,7 @@ fn sum(lens: impl Iterator<Item = usize>) -> Option<usize> {
 }
 
 fn utf8(bytes: &[u8]) -> Result<&str, String> {
-    std::str::from_utf8(bytes).map_err(|_| "REGEXP_REPLACE of text that is not UTF-8".into())
+    std::str::from_utf8(bytes).map_err(|_| "a text function of text that is not UTF-8".into())
 }
 
 /// Each of `rows` rows' bytes from `write` into `bytes`, its ends after a 0 into `offsets`:
@@ -521,24 +672,23 @@ fn first_seen<'a>(
     }
 }
 
-/// `entries`, each replaced, as dictionary entries.
-fn replaced(replace: &mut Replace, entries: Entries<'_>) -> Result<DictEntries, String> {
+/// `entries`, each mapped by `map`, which `growth` bounds, as dictionary entries.
+fn mapped(map: &mut Map, growth: Growth, entries: Entries<'_>) -> Result<DictEntries, String> {
     let Entries::Bytes(ends, _) = entries else {
-        return Err("REGEXP_REPLACE of a column that is not text".into());
+        return Err("a text function of a column that is not text".into());
     };
     let len = ends.last().map_or(0, |&end| end as usize);
-    let most = replace
-        .growth
+    let most = growth
         .most(len, ends.len())
         .filter(|&most| u32::try_from(most).is_ok())
-        .ok_or("a dictionary's replaced text past 4 GiB")?;
+        .ok_or("a dictionary's mapped text past 4 GiB")?;
     let mut out_ends = Vec::with_capacity(ends.len());
     let mut out = Vec::with_capacity(most);
     for at in 0..ends.len() {
         let value = entries
             .bytes(at)
             .ok_or("a dictionary entry past its bytes")?;
-        replace.replace_into(utf8(value)?, &mut out);
+        map.map_into(utf8(value)?, &mut out);
         // At most `most`, which fits a u32.
         out_ends.push(out.len() as u32);
     }

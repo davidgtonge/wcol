@@ -10,6 +10,18 @@ pub(super) fn limits(batch_rows: usize) -> Limits {
     }
 }
 
+/// Xorshift: random enough for property tests, and the same each run.
+pub(super) struct Rng(pub(super) u64);
+
+impl Rng {
+    pub(super) fn below(&mut self, n: u64) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0 % n
+    }
+}
+
 pub(super) fn text_column(
     column: u32,
     offsets: &'static [u32],

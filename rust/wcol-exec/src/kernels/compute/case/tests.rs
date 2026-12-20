@@ -3,9 +3,9 @@ use wcol_data::mask::is_set;
 use wcol_predicate::{CmpOp, Literal, Predicate};
 
 use super::*;
-use crate::kernels::compute::tests::{limits, strings, text_column};
+use crate::kernels::compute::tests::{limits, strings, text_column, Rng};
 use crate::kernels::compute::{Computing, Kind, Limits};
-use crate::program::compute::{ColumnExpr, Computed, Value};
+use crate::program::compute::{ColumnExpr, Computed, TextMap, Value};
 
 fn catalog() -> Vec<CatalogColumn> {
     let column = |kind, physical| CatalogColumn {
@@ -78,6 +78,55 @@ fn filled<T>(
         Ok(lent.columns[from..].iter().map(&each).collect())
     });
     Ok(got.unwrap())
+}
+
+/// A branch's predicates test computed columns before the `CASE` as they test the table's:
+/// a lower-cased text's pattern and a length's comparison.
+#[test]
+fn a_branch_tests_computed_columns() {
+    let columns = [text_column(
+        2,
+        &[0, 3, 6, 8, 9],
+        b"ABCxyzaBq",
+        &[1, 1, 1, 1],
+    )];
+    let batch = WcolBatch {
+        row_count: 4,
+        dict_scope: 0,
+        columns: &columns,
+    };
+    let mut catalog = catalog();
+    catalog.resize(5, catalog[2].clone());
+    catalog.extend([catalog[0].clone(), catalog[0].clone(), catalog[0].clone()]);
+    let like = Predicate::Like {
+        column: 4,
+        pattern: "%b%".into(),
+        negated: false,
+    };
+    let branch = |when, then| Branch { when, then };
+    let exprs = [
+        Computed {
+            id: 4,
+            expr: ColumnExpr::MapText {
+                text: 2,
+                map: TextMap::Lower,
+            },
+        },
+        Computed {
+            id: 5,
+            expr: ColumnExpr::CharLength { text: 2 },
+        },
+        constant(6, Value::Int(1)),
+        case(
+            7,
+            vec![branch(vec![like], 6), branch(compare(5, CmpOp::LtEq, 1), 5)],
+            None,
+            Type::Int,
+        ),
+    ];
+    let mut computing = Computing::open(&exprs, &catalog, |id| id == 2, limits(4)).unwrap();
+    let got = filled(&mut computing, &batch, None, 4, ints).unwrap();
+    assert_eq!(got[0], [Some(1), None, Some(1), Some(1)]);
 }
 
 /// A row takes the first branch whose predicates hold on it, a predicate on NULL holding on
@@ -311,17 +360,6 @@ fn a_value_of_another_type_fails() {
 }
 
 /// xorshift64: the same numbers for the same seed.
-struct Rng(u64);
-
-impl Rng {
-    fn below(&mut self, n: u64) -> u64 {
-        self.0 ^= self.0 << 13;
-        self.0 ^= self.0 >> 7;
-        self.0 ^= self.0 << 17;
-        self.0 % n
-    }
-}
-
 /// Random `CASE`s of integers and of text, over plain and dictionary columns with NULLs and
 /// random selections, give what a row-by-row reading of SQL gives on every selected row.
 #[test]

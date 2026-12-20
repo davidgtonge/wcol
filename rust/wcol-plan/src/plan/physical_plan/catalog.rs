@@ -113,7 +113,7 @@ impl ParquetMetadataCatalog {
 
     /// A computed column's physical type (BYTE_ARRAY for text, else INT64), its distinct
     /// bound and its range, from its input's. A sum that may overflow has no range: the scan
-    /// checks each row. A replacement has at most its input's values, and a `CASE` its
+    /// checks each row. A mapped text column has at most its input's values, and a `CASE` its
     /// values' together.
     fn computed_statistics(&self, expr: &ColumnExpr) -> (i32, Option<u64>, Option<(i64, i64)>) {
         let column = |id: u32| {
@@ -173,7 +173,7 @@ impl ParquetMetadataCatalog {
             ColumnExpr::ByteLength { text } | ColumnExpr::CharLength { text } => {
                 (column(text).1, None)
             }
-            ColumnExpr::RegexpReplace { text, .. } => (column(text).1, None),
+            ColumnExpr::MapText { text, .. } => (column(text).1, None),
         };
         let physical = match expr.kind() {
             ColumnKind::Text => physical_type::BYTE_ARRAY,

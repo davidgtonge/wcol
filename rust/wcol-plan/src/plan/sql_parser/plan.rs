@@ -4,7 +4,7 @@ use super::{inline, AggFn, BinOp, Expr, Ident, Query, Written};
 use crate::plan::logical::{Aggregate, Body, Limit, WcolLogicalPlan};
 use wcol_aggregate::CountBound;
 use wcol_exec::kernels::compute::{parses, Regex, Replace};
-use wcol_exec::program::compute::{Branch, ColumnExpr, Computed, Type, Value};
+use wcol_exec::program::compute::{Branch, ColumnExpr, Computed, TextMap, Type, Value};
 use wcol_exec::program::types::{AggExpr, AggKind, SortKey, SortTarget};
 use wcol_exec::tasks::finalise::json::Print;
 use wcol_predicate::float_key::float_text_literal;
@@ -95,12 +95,14 @@ fn plan_lowered<'a>(
     let fetch = query.limit.map(row_count).transpose()?;
     let skip = row_count(query.offset.unwrap_or(0))?;
     let limit = (fetch.is_some() || skip != 0).then_some(Limit { skip, fetch });
+    let mut cols = Columns::new(columns);
     let filter = match &query.where_ {
-        Some(pred) => collect_filters(pred, columns)?,
+        Some(pred) => collect_filters(pred, &mut cols)?,
         None => Vec::new(),
     };
-
-    let mut cols = Columns::new(columns);
+    if !cols.computed.is_empty() {
+        return Err(PlanError::Unsupported("a WHERE predicate of an expression"));
+    }
     let mut agg = Aggregate {
         group_by: Vec::new(),
         aggregates: Vec::new(),
@@ -542,11 +544,36 @@ impl<'q, 'a> Columns<'q, 'a> {
                             "a REGEXP_REPLACE pattern or rewrite the scan cannot run as RE2 does",
                         )
                     })?;
-                    ColumnExpr::RegexpReplace {
-                        text: self.table_text(text)?,
-                        pattern: pattern.to_string(),
-                        replacement: replacement.to_string(),
-                    }
+                    self.map_text(
+                        text,
+                        TextMap::RegexpReplace {
+                            pattern: pattern.to_string(),
+                            replacement: replacement.to_string(),
+                        },
+                    )?
+                }
+                ("lower" | "lcase", [text]) => self.map_text(text, TextMap::Lower)?,
+                ("upper" | "ucase", [text]) => self.map_text(text, TextMap::Upper)?,
+                ("trim", [text]) => self.map_text(text, TextMap::Trim)?,
+                ("replace", [text, Expr::Str(from), Expr::Str(to)]) => {
+                    let (from, to) = (from.to_string(), to.to_string());
+                    self.map_text(text, TextMap::Replace { from, to })?
+                }
+                ("substring" | "substr", [text, Expr::Int(start), length @ ..]) => {
+                    // DuckDB counts a start before the first code point from the end, and a
+                    // negative length back from the start.
+                    let start = u32::try_from(*start).ok().filter(|&start| start >= 1);
+                    let length = match length {
+                        [] => Some(None),
+                        [Expr::Int(length)] => u32::try_from(*length).ok().map(Some),
+                        _ => None,
+                    };
+                    let (Some(start), Some(length)) = (start, length) else {
+                        return Err(PlanError::Unsupported(
+                            "SUBSTRING but from a code point on, of a length",
+                        ));
+                    };
+                    self.map_text(text, TextMap::Substring { start, length })?
                 }
                 _ => return Err(PlanError::Unsupported("a function other than a column's")),
             },
@@ -556,7 +583,7 @@ impl<'q, 'a> Columns<'q, 'a> {
             } => {
                 let mut resolved = Vec::with_capacity(branches.len());
                 for (when, then) in branches {
-                    let when = collect_filters(when, self.table)?;
+                    let when = collect_filters(when, self)?;
                     let then = self.resolve(then)?;
                     resolved.push(Branch { when, then });
                 }
@@ -602,17 +629,10 @@ impl<'q, 'a> Columns<'q, 'a> {
         }
     }
 
-    /// The text column of the table `expr` names: a text expression's input, which the scan
-    /// reads ([`ColumnExpr::kind`]).
-    fn table_text(&mut self, expr: &Expr<'_>) -> Result<u32, PlanError> {
-        let id = self.resolve_kind(expr, ColumnKind::Text)?;
-        if (id as usize) < self.table.len() {
-            Ok(id)
-        } else {
-            Err(PlanError::Unsupported(
-                "a text expression of a computed column",
-            ))
-        }
+    /// Each value of text `expr` mapped by `map`.
+    fn map_text(&mut self, expr: &Expr<'_>, map: TextMap) -> Result<ColumnExpr, PlanError> {
+        let text = self.resolve_kind(expr, ColumnKind::Text)?;
+        Ok(ColumnExpr::MapText { text, map })
     }
 
     /// The type of column `id`'s values, a table's or a computed one; none for a table column
@@ -1046,39 +1066,41 @@ pub(super) fn has_aggregate(expr: &Expr<'_>) -> bool {
 }
 
 /// `pred` as a conjunction of predicates.
-fn collect_filters<'a>(
-    pred: &'a Expr<'a>,
-    columns: &[Column<'a>],
+/// `pred`'s conjunction: predicates on the columns, a table's or computed ones, that `cols`
+/// resolves its operands to.
+fn collect_filters(
+    pred: &Expr<'_>,
+    cols: &mut Columns<'_, '_>,
 ) -> Result<Vec<Predicate>, PlanError> {
     let mut out = Vec::new();
-    collect_filters_impl(pred, columns, &mut out)?;
+    collect_filters_impl(pred, cols, &mut out)?;
     Ok(out)
 }
 
-fn collect_filters_impl<'a>(
-    pred: &'a Expr<'a>,
-    columns: &[Column<'a>],
+fn collect_filters_impl(
+    pred: &Expr<'_>,
+    cols: &mut Columns<'_, '_>,
     out: &mut Vec<Predicate>,
 ) -> Result<(), PlanError> {
     match pred {
         Expr::And(left, right) => {
-            collect_filters_impl(left, columns, out)?;
-            collect_filters_impl(right, columns, out)?;
+            collect_filters_impl(left, cols, out)?;
+            collect_filters_impl(right, cols, out)?;
         }
         Expr::Compare { op, left, right } => {
-            // `col op literal`, or `literal op col` with the comparison mirrored.
+            // `operand op literal`, or `literal op operand` with the comparison mirrored.
             let literal = |expr: &Expr<'_>| expr_to_literal(expr).is_some();
-            let (name, value, op) = match (expr_to_col_name(left), expr_to_col_name(right)) {
-                (Some(name), _) if literal(right) => (name, right.as_ref(), *op),
-                (_, Some(name)) if literal(left) => (name, left.as_ref(), op.mirror()),
+            let (operand, value, op) = match (literal(left), literal(right)) {
+                (false, true) => (left.as_ref(), right.as_ref(), *op),
+                (true, false) => (right.as_ref(), left.as_ref(), op.mirror()),
                 _ => {
                     return Err(PlanError::Unsupported(
                         "comparison is not column against literal",
                     ))
                 }
             };
-            let column = find_column(name, columns)?;
-            let (op, value) = match column_literal(value, column, columns)? {
+            let column = cols.resolve(operand)?;
+            let (op, value) = match column_literal(value, column, cols)? {
                 ColumnLiteral::Plain(value) => (op, value),
                 ColumnLiteral::Scaled(value) => {
                     let (op, value) = compare_scaled(op, value);
@@ -1092,13 +1114,11 @@ fn collect_filters_impl<'a>(
             values,
             negated,
         } => {
-            let name =
-                expr_to_col_name(left).ok_or(PlanError::Unsupported("IN on an expression"))?;
-            let column = find_column(name, columns)?;
+            let column = cols.resolve(left)?;
             // A value the column cannot hold matches no row.
             let values = values
                 .iter()
-                .map(|value| match column_literal(value, column, columns)? {
+                .map(|value| match column_literal(value, column, cols)? {
                     ColumnLiteral::Plain(value) => Ok(Some(value)),
                     ColumnLiteral::Scaled(value) => Ok(value.value().map(Literal::Int)),
                 })
@@ -1119,23 +1139,21 @@ fn collect_filters_impl<'a>(
                 return Err(PlanError::Unsupported("LIKE needs a string pattern"));
             };
             out.push(Predicate::Like {
-                column: text_column(left, columns)?,
+                column: text_column(left, cols)?,
                 pattern: pattern.to_string(),
                 negated: *negated,
             });
         }
         Expr::IsNull { left, negated } => {
-            let name =
-                expr_to_col_name(left).ok_or(PlanError::Unsupported("IS NULL of an expression"))?;
             out.push(Predicate::IsNull {
-                column: find_column(name, columns)?,
+                column: cols.resolve(left)?,
                 negated: *negated,
             });
         }
-        Expr::Or(..) => out.push(disjunction(pred, columns)?),
-        Expr::Call { .. } => out.push(matching(pred, false, columns)?),
+        Expr::Or(..) => out.push(disjunction(pred, cols)?),
+        Expr::Call { .. } => out.push(matching(pred, false, cols)?),
         // NOT of a pattern's match, NULL on NULL as the match is.
-        Expr::Not(call) => out.push(matching(call, true, columns)?),
+        Expr::Not(call) => out.push(matching(call, true, cols)?),
         // Anything else (functions, arithmetic, bare columns) is not a predicate we can run;
         // dropping it would silently widen the result.
         _ => return Err(PlanError::Unsupported("predicate")),
@@ -1143,17 +1161,15 @@ fn collect_filters_impl<'a>(
     Ok(())
 }
 
-/// The text column `expr` names, which a pattern tests: DuckDB tests no number, and no kernel
+/// The text column `expr` is, which a pattern tests: DuckDB tests no number, and no kernel
 /// runs one. Nor does it test a column printing its own way, whose stored integer or bytes
 /// are not the text it prints.
-fn text_column(expr: &Expr<'_>, columns: &[Column<'_>]) -> Result<u32, PlanError> {
-    let name =
-        expr_to_col_name(expr).ok_or(PlanError::Unsupported("a pattern of an expression"))?;
-    let column = find_column(name, columns)?;
-    if print_of(column, columns) != Print::Plain {
+fn text_column(expr: &Expr<'_>, cols: &mut Columns<'_, '_>) -> Result<u32, PlanError> {
+    let column = cols.resolve(expr)?;
+    if print_of(column, cols.table) != Print::Plain {
         return Err(PlanError::Unsupported(TYPED));
     }
-    match column_kind(column, columns) {
+    match cols.kind(column) {
         Some(ColumnKind::Text) => Ok(column),
         _ => Err(PlanError::TextForNumber),
     }
@@ -1168,7 +1184,7 @@ fn text_column(expr: &Expr<'_>, columns: &[Column<'_>]) -> Result<u32, PlanError
 fn matching(
     call: &Expr<'_>,
     negated: bool,
-    columns: &[Column<'_>],
+    cols: &mut Columns<'_, '_>,
 ) -> Result<Predicate, PlanError> {
     let Expr::Call { name, args } = call else {
         return Err(PlanError::Unsupported("predicate"));
@@ -1188,7 +1204,7 @@ fn matching(
         // GLOB's `*` is LIKE's `%`; its `?`, `[` and `\` match bytes and sets LIKE has not.
         ("~~~", "") if !pattern.contains(['?', '[', '\\', '%', '_']) => {
             return Ok(Predicate::Like {
-                column: text_column(text, columns)?,
+                column: text_column(text, cols)?,
                 pattern: pattern.replace('*', "%"),
                 negated,
             });
@@ -1200,7 +1216,7 @@ fn matching(
         }
         _ => return Err(PlanError::Unsupported("a function that is not a predicate")),
     };
-    let column = text_column(text, columns)?;
+    let column = text_column(text, cols)?;
     if !parses(&pattern) {
         return Err(PlanError::Invalid(
             "a regular expression that does not parse",
@@ -1291,7 +1307,7 @@ fn like_of(pattern: &str, full: bool) -> Option<String> {
 
 /// An OR chain as one predicate, each of its terms a branch. The parser builds the chain
 /// left-deep, so it is walked in a loop, and a term that is an OR gives its own branches.
-fn disjunction<'a>(pred: &'a Expr<'a>, columns: &[Column<'a>]) -> Result<Predicate, PlanError> {
+fn disjunction(pred: &Expr<'_>, cols: &mut Columns<'_, '_>) -> Result<Predicate, PlanError> {
     let mut terms = Vec::new();
     let mut rest = pred;
     while let Expr::Or(left, right) = rest {
@@ -1301,7 +1317,7 @@ fn disjunction<'a>(pred: &'a Expr<'a>, columns: &[Column<'a>]) -> Result<Predica
     terms.push(rest);
     let mut branches = Vec::with_capacity(terms.len());
     for term in terms.into_iter().rev() {
-        let mut branch = collect_filters(term, columns)?;
+        let mut branch = collect_filters(term, cols)?;
         match branch.as_mut_slice() {
             [Predicate::Or(inner)] => branches.append(inner),
             _ => branches.push(branch),
@@ -1350,9 +1366,9 @@ fn one_list(branches: &[Vec<Predicate>]) -> Option<Predicate> {
 fn literal_for_column(
     value: Literal,
     column: u32,
-    columns: &[Column<'_>],
+    cols: &Columns<'_, '_>,
 ) -> Result<Literal, PlanError> {
-    match (&value, column_kind(column, columns)) {
+    match (&value, cols.kind(column)) {
         (Literal::Text(text), Some(ColumnKind::Number)) => {
             if float_text_literal(text).is_some() {
                 return Ok(value);
@@ -1382,7 +1398,7 @@ enum ColumnLiteral {
 fn column_literal(
     value: &Expr<'_>,
     column: u32,
-    columns: &[Column<'_>],
+    cols: &Columns<'_, '_>,
 ) -> Result<ColumnLiteral, PlanError> {
     let text = |expected| match value {
         Expr::Str(text) => Ok(text.as_ref()),
@@ -1392,13 +1408,13 @@ fn column_literal(
         let exact = exact.ok_or(PlanError::LiteralType(expected))?;
         Ok(ColumnLiteral::Scaled(exact.at(digits)))
     };
-    match print_of(column, columns) {
+    match print_of(column, cols.table) {
         Print::Plain => {
             let literal = expr_to_literal(value).ok_or(PlanError::Unsupported(
                 "a value compared with a column is not a literal",
             ))?;
             Ok(ColumnLiteral::Plain(literal_for_column(
-                literal, column, columns,
+                literal, column, cols,
             )?))
         }
         Print::Decimal { scale } => typed(exact_number(value), scale, "a DECIMAL takes a number"),
@@ -1737,7 +1753,7 @@ mod tests {
         );
         assert_eq!(
             plan("SELECT COUNT(*) FROM hits WHERE Income + 1 IS NULL"),
-            Err(PlanError::Unsupported("IS NULL of an expression"))
+            Err(PlanError::Unsupported("a WHERE predicate of an expression"))
         );
     }
 
@@ -2105,25 +2121,99 @@ mod tests {
         }
     }
 
-    /// `REGEXP_REPLACE` of a table's text column is a text column the scan computes; a
-    /// pattern or rewrite the scan cannot run as RE2 does is refused.
+    /// A CASE's predicates test expressions as they test columns, each computed before it.
     #[test]
-    fn a_replacement_becomes_a_text_column() {
+    fn a_case_tests_expressions() {
+        let planned = plan(
+            "SELECT CASE WHEN LOWER(URL) LIKE '%.html%' THEN 1 WHEN length(URL) <= 10 THEN 2 \
+             END AS k, COUNT(*) FROM hits GROUP BY k",
+        )
+        .unwrap();
+        let like = Predicate::Like {
+            column: 4,
+            pattern: "%.html%".into(),
+            negated: false,
+        };
+        let short = compare(6, CmpOp::LtEq, Literal::Int(10));
+        let branches = vec![
+            Branch {
+                when: vec![like],
+                then: 5,
+            },
+            Branch {
+                when: vec![short],
+                then: 7,
+            },
+        ];
+        let case = ColumnExpr::Case {
+            branches,
+            otherwise: None,
+            of: Type::Int,
+        };
+        assert_eq!(planned.computed[4], Computed { id: 8, expr: case });
+        assert_eq!(planned.aggregate().unwrap().group_by, vec![8]);
+        // A WHERE does not, yet.
+        assert!(plan("SELECT COUNT(*) FROM hits WHERE LOWER(URL) = 'a'").is_err());
+    }
+
+    /// A text function of text, a column's or an expression's, is a text column the scan
+    /// computes, mapping each value; a REGEXP_REPLACE pattern or rewrite the scan cannot run as
+    /// RE2 does is refused, as are a SUBSTRING counted from the end or back from its start.
+    #[test]
+    fn a_text_function_becomes_a_text_column() {
         let texts = plan(
             "SELECT REGEXP_REPLACE(URL, '^https?://([^/]+)/.*$', '\\1') AS k, \
              AVG(length(URL)) FROM hits GROUP BY k",
         )
         .unwrap();
-        let host = ColumnExpr::RegexpReplace {
+        let host = ColumnExpr::MapText {
             text: 2,
-            pattern: "^https?://([^/]+)/.*$".into(),
-            replacement: "\\1".into(),
+            map: TextMap::RegexpReplace {
+                pattern: "^https?://([^/]+)/.*$".into(),
+                replacement: "\\1".into(),
+            },
         };
         assert_eq!(texts.computed[0], Computed { id: 4, expr: host });
         assert_eq!(texts.aggregate().unwrap().group_by, vec![4]);
+        let chained = plan(
+            "SELECT LOWER(TRIM(URL)) AS k, SUBSTRING(UPPER(URL), 2, 3), SUBSTR(URL, 2), \
+             REPLACE(URL, 'a', 'bc') FROM hits GROUP BY 1, 2, 3, 4",
+        )
+        .unwrap();
+        let map = |text, map| ColumnExpr::MapText { text, map };
+        let exprs: Vec<_> = chained.computed.into_iter().map(|c| c.expr).collect();
+        let (from, to) = ("a".to_string(), "bc".to_string());
+        assert_eq!(
+            exprs,
+            [
+                map(2, TextMap::Trim),
+                map(4, TextMap::Lower),
+                map(2, TextMap::Upper),
+                map(
+                    6,
+                    TextMap::Substring {
+                        start: 2,
+                        length: Some(3)
+                    }
+                ),
+                map(
+                    2,
+                    TextMap::Substring {
+                        start: 2,
+                        length: None
+                    }
+                ),
+                map(2, TextMap::Replace { from, to }),
+            ]
+        );
         for sql in [
             "SELECT REGEXP_REPLACE(Income, 'a', 'b') AS k FROM hits GROUP BY k",
-            "SELECT REGEXP_REPLACE(REGEXP_REPLACE(URL, 'a', 'b'), 'b', 'c') AS k FROM hits GROUP BY k",
+            "SELECT LOWER(Income) AS k FROM hits GROUP BY k",
+            "SELECT SUBSTRING(URL, 0, 2) AS k FROM hits GROUP BY k",
+            "SELECT SUBSTRING(URL, -2, 2) AS k FROM hits GROUP BY k",
+            "SELECT SUBSTRING(URL, 1, 0 - 1) AS k FROM hits GROUP BY k",
+            "SELECT SUBSTRING(URL, Income, 1) AS k FROM hits GROUP BY k",
+            "SELECT REPLACE(URL, URL, 'b') AS k FROM hits GROUP BY k",
             "SELECT REGEXP_REPLACE(URL, URL, 'b') AS k FROM hits GROUP BY k",
             "SELECT REGEXP_REPLACE(URL, '(', 'b') AS k FROM hits GROUP BY k",
             "SELECT REGEXP_REPLACE(URL, 'a', '\\1') AS k FROM hits GROUP BY k",
@@ -2172,21 +2262,16 @@ mod tests {
     #[test]
     fn other_text_functions_are_refused() {
         for call in [
-            "substring(URL, 2, 3)",
-            "substr(URL, 2)",
             "left(URL, 2)",
             "right(URL, 2)",
             "strpos(URL, 'a')",
             "instr(URL, 'a')",
-            "lower(URL)",
-            "upper(URL)",
             "reverse(URL)",
             "lpad(URL, 8, '*')",
             "rpad(URL, 8, '*')",
             "length_grapheme(URL)",
             "octet_length(URL)",
-            "trim(URL)",
-            "replace(URL, 'a', 'b')",
+            "ltrim(URL)",
             "split_part(URL, '/', 3)",
             "regexp_extract(URL, '.', 0)",
             "concat(URL, 'a')",

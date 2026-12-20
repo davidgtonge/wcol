@@ -44,6 +44,7 @@ jobs:
     name: datafusion-cli (${{ matrix.arch }})
     if: contains(inputs.engines, 'datafusion')
     strategy:
+      fail-fast: false
       matrix:
         arch: ${{ fromJSON(inputs.arch == 'both' && '["x86-64", "arm64"]' || format('["{0}"]', inputs.arch)) }}
     runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
@@ -54,26 +55,27 @@ jobs:
     env:
       CB: ${{ github.workspace }}/../ClickBench
     steps:
-      - name: ClickBench
+      # The actions take no path with '..': the binary is cached and uploaded from the workspace.
+      - uses: actions/cache@v4
+        id: cache
+        with:
+          path: datafusion-cli
+          key: datafusion-cli-${{ env.DATAFUSION_VERSION }}-${{ matrix.arch }}-${{ env.CLICKBENCH_COMMIT }}
+      - name: Build (ClickBench's install)
+        if: steps.cache.outputs.cache-hit != 'true'
         run: |
           git init -q "$CB"
           git -C "$CB" sparse-checkout set lib datafusion
           git -C "$CB" fetch -q --depth 1 --filter=blob:none https://github.com/ClickHouse/ClickBench.git "$CLICKBENCH_COMMIT"
           git -C "$CB" checkout -q FETCH_HEAD
           grep -q "git checkout $DATAFUSION_VERSION" "$CB/datafusion/install"
-      - uses: actions/cache@v4
-        id: cache
-        with:
-          path: ${{ github.workspace }}/../ClickBench/datafusion/arrow-datafusion/target/release/datafusion-cli
-          key: datafusion-cli-${{ env.DATAFUSION_VERSION }}-${{ matrix.arch }}-${{ env.CLICKBENCH_COMMIT }}
-      - name: Build (ClickBench's install)
-        if: steps.cache.outputs.cache-hit != 'true'
-        working-directory: ${{ github.workspace }}/../ClickBench/datafusion
-        run: ./install
+          (cd "$CB/datafusion" && ./install)
+          cp "$CB/datafusion/arrow-datafusion/target/release/datafusion-cli" datafusion-cli
       - uses: actions/upload-artifact@v4
         with:
           name: datafusion-cli-${{ matrix.arch }}
-          path: ${{ github.workspace }}/../ClickBench/datafusion/arrow-datafusion/target/release/datafusion-cli
+          path: datafusion-cli
+          if-no-files-found: error
 
   bench:
     name: cold bench (${{ matrix.arch }})
@@ -210,12 +212,14 @@ jobs:
         continue-on-error: true
         with:
           name: datafusion-cli-${{ matrix.arch }}
-          path: ${{ github.workspace }}/../ClickBench/datafusion/arrow-datafusion/target/release
+          path: ${{ runner.temp }}/datafusion
       - name: Install
         id: install
         run: |
           datafusion=$CB/datafusion/arrow-datafusion/target/release/datafusion-cli
-          chmod +x "$datafusion" 2> /dev/null || true
+          if [ -f "$RUNNER_TEMP/datafusion/datafusion-cli" ]; then
+            install -D -m 755 "$RUNNER_TEMP/datafusion/datafusion-cli" "$datafusion"
+          fi
           for system in ${ENGINES//,/ }; do
             if [ "$system" = datafusion ] && [ ! -x "$datafusion" ]; then
               echo "::warning::no datafusion-cli from its build job: DataFusion does not run"

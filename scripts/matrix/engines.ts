@@ -1,0 +1,291 @@
+/**
+ * How the matrix runs each engine (docs/matrix.md): as its ClickBench entry runs it, with
+ * ClickBench's query text for that entry, and with the configuration's threads, memory budget
+ * and spill directory given through the engine's own settings. Each answer is printed in a
+ * form the runner can read back (`answers.ts`); the time is the engine's own, as ClickBench
+ * records it.
+ *
+ * - **WCOL**: `clickbench/wcol`'s `native_run`, a process a try: `--threads`, `--memory` (its
+ *   budget, which it plans within and spills to keep under), its spill under `TMPDIR`.
+ * - **DuckDB**: `duckdb-parquet`'s CLI over `hits.db` (a view of the Parquet file), a process a
+ *   try: `threads`, `memory_limit`, `temp_directory`, and `parquet_metadata_cache` as its
+ *   entry sets it.
+ * - **ClickHouse**: `clickhouse-parquet`'s server (a `File(Parquet)` table), one server a
+ *   query and a client a try: `max_threads`, `max_memory_usage`, and half of it before an
+ *   external GROUP BY or sort, its spill in `tmp_path`. Its own server memory limit is left to
+ *   its default, 90% of what the cgroup allows.
+ */
+import { spawnSync } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
+import { parseCsv, parseTsv } from "./answers.ts";
+import type { Engine } from "./schema.ts";
+
+/** What one measurement gives the engine. */
+export type Settings = {
+  readonly threads: number;
+  /** The engine's own memory budget; `null` leaves its default. */
+  readonly budget: number | null;
+  readonly spill: string;
+};
+
+/** A command to run, inside the measurement's cgroup. */
+export type Invocation = {
+  readonly command: string;
+  readonly args: readonly string[];
+  readonly input: string;
+  readonly cwd: string;
+  readonly env: Readonly<Record<string, string>>;
+};
+
+/** A try's outcome as the engine reported it. */
+export type Outcome = { readonly ok: true; readonly ms: number; readonly rows: string[][] } | { readonly ok: false; readonly why: string };
+
+export type Spec = {
+  readonly engine: Engine;
+  readonly version: string;
+  readonly commit: string | null;
+  /** Files dropped from the page cache before a cold start: the binary and the data. */
+  readonly files: readonly string[];
+  /** ClickBench's 43 queries in the engine's own entry's text. */
+  readonly queries: readonly string[];
+  /** Which text DuckDB's reference answers: the engine's own (`own`, where the oracle can run
+   * it, so that a function such as WCOL's `length` is checked for what it was asked), or the
+   * oracle's catalog (`catalog`, for another SQL dialect). */
+  readonly reference: "own" | "catalog";
+  /** The query ClickBench times for startup, through the engine's `./query`; for a server, its
+   * start until it answers instead. */
+  readonly startupSql: string;
+  readonly flags: (settings: Settings) => string;
+  readonly query: (sql: string, settings: Settings) => Invocation;
+  readonly parse: (status: number, stdout: string, stderr: string) => Outcome;
+  readonly server?: {
+    /** Write the server's configuration for `settings`, then the command that starts it. */
+    readonly start: (settings: Settings) => Invocation;
+    readonly ready: () => boolean;
+    readonly pidFile: string;
+  };
+};
+
+/** Where the engines are: `setup.sh`'s prefix, a ClickBench checkout, and the work directory. */
+export type Places = {
+  readonly prefix: string;
+  readonly clickbench: string;
+  readonly work: string;
+  readonly data: string;
+  readonly dataset: string;
+  readonly wcol: string;
+  readonly duckdbVersion: string;
+  readonly clickhousePort: number;
+};
+
+const lines = (file: string) =>
+  fs
+    .readFileSync(file, "utf8")
+    .split("\n")
+    .filter((line) => line.trim().length > 0);
+const tail = (text: string) => text.trim().split("\n").slice(-6).join("\n").slice(-600);
+const mib = (bytes: number) => Math.floor(bytes / 2 ** 20);
+
+function wcol(places: Places, root: string): Spec {
+  const commit = path.basename(path.dirname(places.wcol));
+  return {
+    engine: "wcol",
+    version: /^[0-9a-f]{40}$/.test(commit) ? commit.slice(0, 8) : "unknown",
+    commit: /^[0-9a-f]{40}$/.test(commit) ? commit : null,
+    files: [places.wcol, places.data],
+    queries: lines(path.join(root, "clickbench/wcol/queries.sql")),
+    reference: "own",
+    startupSql: "SELECT COUNT(*) FROM hits",
+    flags: (settings) => `native_run --threads ${settings.threads}${settings.budget === null ? "" : ` --memory ${settings.budget}`}`,
+    query: (sql, settings) => ({
+      command: places.wcol,
+      args: [places.data, sql.trim().replace(/;$/, ""), "--threads", String(settings.threads), ...(settings.budget === null ? [] : ["--memory", String(settings.budget)])],
+      input: "",
+      cwd: places.work,
+      env: { TMPDIR: settings.spill },
+    }),
+    parse: (status, stdout, stderr) => {
+      const ms = /([\d.]+) ms, /.exec(stderr)?.[1];
+      if (status !== 0 || ms === undefined) return { ok: false, why: tail(stderr) || `exit ${status}` };
+      const answer = JSON.parse(stdout) as { rows: unknown[][]; truncated?: boolean };
+      return { ok: true, ms: Number(ms), rows: answer.rows.map((row) => row.map((value) => (value === null ? "null" : String(value)))) };
+    },
+  };
+}
+
+function duckdb(places: Places): Spec {
+  const binary = path.join(places.prefix, "duckdb", places.duckdbVersion, "duckdb");
+  const dir = path.join(places.work, `duckdb-${places.dataset}`);
+  const entry = path.join(places.clickbench, "duckdb-parquet");
+  if (!fs.existsSync(path.join(dir, "hits.db"))) {
+    fs.mkdirSync(dir, { recursive: true });
+    fs.rmSync(path.join(dir, "hits.parquet"), { force: true });
+    fs.symlinkSync(places.data, path.join(dir, "hits.parquet"));
+    const made = spawnSync(binary, ["-no-agent", "hits.db", "-f", path.join(entry, "create.sql")], { cwd: dir, encoding: "utf8" });
+    if (made.status !== 0) throw new Error(`duckdb create.sql: ${made.stderr}`);
+  }
+  const version = spawnSync(binary, ["--version"], { encoding: "utf8" }).stdout.trim();
+  const settingsSql = (settings: Settings) =>
+    [
+      `SET threads=${settings.threads}`,
+      ...(settings.budget === null ? [] : [`SET memory_limit='${mib(settings.budget)}MiB'`]),
+      `SET temp_directory='${settings.spill}'`,
+      "SET max_temp_directory_size='1TiB'",
+      "SET parquet_metadata_cache=true",
+    ].join("; ");
+  return {
+    engine: "duckdb",
+    version,
+    commit: null,
+    files: [binary, path.join(dir, "hits.db"), places.data],
+    queries: lines(path.join(entry, "queries.sql")),
+    reference: "own",
+    startupSql: "SELECT 1",
+    flags: settingsSql,
+    query: (sql, settings) => ({
+      command: binary,
+      args: ["-no-agent", "hits.db", "-c", settingsSql(settings), "-c", ".mode csv", "-c", ".headers off", "-c", ".nullvalue null", "-c", ".timer on", "-c", sql],
+      input: "",
+      cwd: dir,
+      env: {},
+    }),
+    parse: (status, stdout, stderr) => {
+      const times = [...stdout.matchAll(/^Run Time \(s\): real ([\d.]+)/gm)].map((match) => Number(match[1]) * 1000);
+      if (status !== 0 || times.length === 0) return { ok: false, why: tail(stderr || stdout) || `exit ${status}` };
+      return { ok: true, ms: times[times.length - 1]!, rows: parseCsv(stdout.replace(/^Run Time \(s\):.*\n?/gm, "")) };
+    },
+  };
+}
+
+function clickhouse(places: Places): Spec {
+  const binary = path.join(places.prefix, "clickhouse", "clickhouse");
+  const dir = path.join(places.work, `clickhouse-${places.dataset}`);
+  const entry = path.join(places.clickbench, "clickhouse-parquet");
+  const port = String(places.clickhousePort);
+  const env = { TZ: "UTC" };
+  const client = (args: readonly string[], input = "") => spawnSync(binary, ["client", "--port", port, ...args], { cwd: dir, input, encoding: "utf8", env: { ...process.env, ...env } });
+  const ready = () => client(["--query", "SELECT 1"]).status === 0;
+  const configure = (settings: Settings) => {
+    fs.mkdirSync(path.join(dir, "server-data/user_files"), { recursive: true });
+    fs.writeFileSync(
+      path.join(dir, "config.yaml"),
+      [
+        "path: ./server-data/",
+        `tmp_path: ${settings.spill}/`,
+        "user_files_path: ./user_files/",
+        "logger:",
+        "    level: warning",
+        "    log: ./server-data/clickhouse-server.log",
+        "    errorlog: ./server-data/clickhouse-server.err.log",
+        `tcp_port: ${port}`,
+        `http_port: ${places.clickhousePort + 1}`,
+        "listen_host: 127.0.0.1",
+        "users_config: users.yaml",
+        "timezone: UTC",
+        "quick_startup: true",
+        "",
+      ].join("\n"),
+    );
+    const memory =
+      settings.budget === null
+        ? []
+        : [
+            `            max_memory_usage: ${settings.budget}`,
+            `            max_bytes_before_external_group_by: ${Math.floor(settings.budget / 2)}`,
+            `            max_bytes_before_external_sort: ${Math.floor(settings.budget / 2)}`,
+          ];
+    fs.writeFileSync(
+      path.join(dir, "users.yaml"),
+      [
+        "profiles:",
+        "    default:",
+        `            max_threads: ${settings.threads}`,
+        ...memory,
+        "users:",
+        "    default:",
+        "        password: ''",
+        "        networks:",
+        "            ip: '::/0'",
+        "        profile: default",
+        "        quota: default",
+        "        access_management: 1",
+        "quotas:",
+        "    default: {}",
+        "",
+      ].join("\n"),
+    );
+  };
+  const start = (settings: Settings): Invocation => {
+    configure(settings);
+    return {
+      command: binary,
+      args: ["server", "--config-file=config.yaml", "--pid-file=server-data/clickhouse.pid"],
+      input: "",
+      cwd: dir,
+      env,
+    };
+  };
+  // The table, once: ClickBench's create.sql over the file in user_files.
+  if (!fs.existsSync(path.join(dir, "server-data/metadata/default/hits.sql"))) {
+    const settings = { threads: 4, budget: null, spill: path.join(places.work, "spill") };
+    fs.mkdirSync(settings.spill, { recursive: true });
+    const server = start(settings);
+    const link = path.join(dir, "server-data/user_files/hits.parquet");
+    fs.rmSync(link, { force: true });
+    fs.symlinkSync(places.data, link);
+    const child = spawnSync("bash", ["-c", `setsid nohup "$@" > server-data/stdout.log 2>&1 < /dev/null &`, "bash", server.command, ...server.args], {
+      cwd: dir,
+      env: { ...process.env, ...env },
+    });
+    if (child.status !== 0) throw new Error("clickhouse server did not start");
+    for (let tries = 0; tries < 600 && !ready(); tries++) spawnSync("sleep", ["0.2"]);
+    const made = client([], fs.readFileSync(path.join(entry, "create.sql"), "utf8"));
+    const pid = fs.readFileSync(path.join(dir, "server-data/clickhouse.pid"), "utf8").trim();
+    spawnSync("kill", [pid]);
+    for (let tries = 0; tries < 600 && spawnSync("kill", ["-0", pid]).status === 0; tries++) spawnSync("sleep", ["0.1"]);
+    if (made.status !== 0) throw new Error(`clickhouse create.sql: ${made.stderr}`);
+  }
+  const version = /version ([\d.]+)/.exec(spawnSync(binary, ["--version"], { encoding: "utf8" }).stdout)?.[1] ?? "unknown";
+  return {
+    engine: "clickhouse",
+    version,
+    commit: null,
+    files: [binary, places.data],
+    queries: lines(path.join(entry, "queries.sql")),
+    reference: "catalog",
+    startupSql: "SELECT 1",
+    flags: (settings) =>
+      `max_threads=${settings.threads}` +
+      (settings.budget === null ? "" : ` max_memory_usage=${settings.budget} max_bytes_before_external_group_by=max_bytes_before_external_sort=${Math.floor(settings.budget / 2)}`),
+    query: (sql) => ({ command: binary, args: ["client", "--port", port, "--time", "--format=TSV"], input: sql, cwd: dir, env }),
+    parse: (status, stdout, stderr) => {
+      const time = stderr
+        .trim()
+        .split("\n")
+        .filter((line) => /^[\d.]+$/.test(line.trim()))
+        .pop();
+      if (status !== 0 || time === undefined) return { ok: false, why: tail(stderr) || `exit ${status}` };
+      return { ok: true, ms: Number(time) * 1000, rows: parseTsv(stdout) };
+    },
+    server: { start, ready, pidFile: path.join(dir, "server-data/clickhouse.pid") },
+  };
+}
+
+/** The specs of `engines`, each prepared once for the dataset (DuckDB's view, ClickHouse's
+ * table), outside any measurement. `root` is the WCOL checkout the runner runs from. */
+export function specsOf(engines: readonly Engine[], places: Places, root: string): Spec[] {
+  return engines.map((engine) => {
+    switch (engine) {
+      case "wcol":
+        return wcol(places, root);
+      case "duckdb":
+        return duckdb(places);
+      case "clickhouse":
+        return clickhouse(places);
+      case "polars":
+      case "datafusion":
+        throw new Error(`${engine}: not yet in the matrix (docs/matrix.md, "Adding an engine")`);
+    }
+  });
+}

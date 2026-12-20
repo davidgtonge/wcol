@@ -1,0 +1,86 @@
+/**
+ * The runner's decisions, pure (docs/matrix.md): which CPUs a configuration gets, how memory is
+ * given, the order the engines take, and what a query's tries amount to.
+ */
+import { statusOf } from "./ci-results.ts";
+import type { Engine, Status } from "./schema.ts";
+
+/** A physical core and its hardware threads (`/sys/devices/system/cpu/*\/topology`). */
+export type Core = { readonly id: string; readonly cpus: readonly number[] };
+
+/** The CPUs for `vcpus`: up to the number of cores, the first thread of that many distinct
+ * cores (no SMT sibling shares a core); past it, both threads of as many cores as needed. */
+export function cpusFor(vcpus: number, cores: readonly Core[]): { cpus: number[]; physical: number } {
+  const total = cores.reduce((sum, core) => sum + core.cpus.length, 0);
+  if (!Number.isInteger(vcpus) || vcpus < 1 || vcpus > total) throw new Error(`${vcpus} vCPUs: the machine has ${cores.length} cores, ${total} CPUs`);
+  if (vcpus <= cores.length) return { cpus: cores.slice(0, vcpus).map((core) => core.cpus[0]!).sort((a, b) => a - b), physical: vcpus };
+  const perCore = Math.max(...cores.map((core) => core.cpus.length));
+  const used = cores.slice(0, Math.ceil(vcpus / perCore));
+  return { cpus: used.flatMap((core) => core.cpus).slice(0, vcpus).sort((a, b) => a - b), physical: used.length };
+}
+
+/** A cpuset list (`0-3,6`) of CPUs. */
+export function cpuList(cpus: readonly number[]): string {
+  const ranges: string[] = [];
+  let start = cpus[0]!;
+  for (let at = 1; at <= cpus.length; at++) {
+    if (cpus[at] !== cpus[at - 1]! + 1) {
+      ranges.push(start === cpus[at - 1] ? String(start) : `${start}-${cpus[at - 1]}`);
+      start = cpus[at]!;
+    }
+  }
+  return ranges.join(",");
+}
+
+/** Bytes of `256MiB`, `1GiB` or `0.5GiB`; `none` is no limit. */
+export function memoryOf(text: string): number | null {
+  if (text === "none") return null;
+  const match = /^([\d.]+)\s*(MiB|GiB)$/i.exec(text.trim());
+  if (!match) throw new Error(`memory ${text}: give MiB or GiB, or none`);
+  return Math.round(Number(match[1]) * 2 ** (match[2]!.toLowerCase() === "gib" ? 30 : 20));
+}
+
+/** An engine's budget under a hard limit: `fraction` of it, the rest for what no engine's budget
+ * counts (its binary, stacks, allocator slack) and the page cache. No limit, no budget: the
+ * engine's default. */
+export const budgetOf = (limit: number | null, fraction: number): number | null => (limit === null ? null : Math.floor(limit * fraction));
+
+/** The engines in the order they take for `query`: rotated a place a query, so none is always
+ * first after another's run. */
+export const rotate = <T>(items: readonly T[], query: number): T[] => items.map((_, at) => items[(at + query) % items.length]!);
+
+/** A try as the runner saw it. */
+export type Try =
+  | { readonly kind: "ok"; readonly ms: number; readonly rows: string[][] }
+  | { readonly kind: "failed"; readonly why: string }
+  | { readonly kind: "timeout"; readonly why: string }
+  | { readonly kind: "skipped" };
+
+/** A query's status from its tries: ok only if every try ran; otherwise its first failure's,
+ * an OOM kill in its cgroup counting as out of memory whatever the engine printed. */
+export function statusOfTries(tries: readonly Try[], oomKills: number): { status: Status; why: string | null } {
+  const failure = tries.find((one) => one.kind === "failed" || one.kind === "timeout");
+  if (failure === undefined) return { status: "ok", why: null };
+  if (failure.kind === "timeout") return { status: "timeout", why: failure.why };
+  const why = failure.kind === "failed" ? failure.why : "";
+  if (oomKills > 0) return { status: "out_of_memory", why: `the cgroup's OOM killer stopped it (${oomKills}): ${why}`.slice(0, 600) };
+  return { status: statusOf(why), why };
+}
+
+/** Engines named on the command line, in the order given. */
+export function enginesOf(text: string): Engine[] {
+  const known: readonly Engine[] = ["wcol", "duckdb", "clickhouse", "polars", "datafusion"];
+  return text.split(",").map((name) => {
+    if (!known.includes(name as Engine)) throw new Error(`engine ${name}: one of ${known.join(", ")}`);
+    return name as Engine;
+  });
+}
+
+/** Queries `0-42`, `0,4,8` or `Q4,Q8`. */
+export function queriesOf(text: string): number[] {
+  return text.split(",").flatMap((part) => {
+    const range = /^(\d+)-(\d+)$/.exec(part);
+    if (range) return Array.from({ length: Number(range[2]) - Number(range[1]) + 1 }, (_, at) => Number(range[1]) + at);
+    return [Number(part.replace(/^Q/i, ""))];
+  });
+}

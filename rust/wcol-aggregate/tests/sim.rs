@@ -4154,40 +4154,67 @@ fn spilled_blocks_in_memory_or_on_the_host_rebuild_alike() {
     }
 }
 
-/// A table of fewer than 4,096 groups finds rows' groups by key until it spills, and appends
-/// what it receives after that, each row a group of its own until spilled; the rebuild combines
-/// them as the oracle does, whether keys hardly repeat, repeat, or turn from one to the other.
+/// Each partition's rebuild first sizes its table for the records its segments hold, past the
+/// config's size into the memory the blocks leave: with room for that, no partition splits;
+/// with none past the config's table, partitions split, as their groups do not fit it.
 #[test]
-fn a_reducer_that_spilled_appends_what_it_receives_and_rebuilds_alike() {
+fn a_rebuild_sizes_its_table_for_its_records_and_splits_only_short_of_room() {
+    let mut rng = Rng(53);
+    for keys in [Keys::Numeric, Keys::Strings] {
+        let schema = keys.schema();
+        let snaps = (0..10).map(|_| snapshot(&mut rng, keys, 2_000, 1 << 30));
+        let (stream, payloads) = stream_of(&schema, snaps.collect());
+        let (expect, expect_passed) = oracle(&grouped_aggs(), &payloads);
+        for block_memory in [0, 8 << 20] {
+            let c = Config {
+                block_memory,
+                ..config(schema.clone(), 1, 1_000, 64)
+            };
+            let (out, stats) = run_granting(c, vec![stream.clone()], 1, 5_000, isize::MAX);
+            let (got, passed, _) = read_output(&schema, &out);
+            let case = format!("{keys:?}, blocks of {block_memory}: {stats:?}");
+            assert_same(&got, &expect, &case);
+            assert_eq!(passed, expect_passed, "{case}");
+            assert!(stats.spills > 0 && stats.refused == 0, "{case}");
+            assert_eq!(stats.split > 0, block_memory == 0, "{case}");
+        }
+    }
+}
+
+/// A receiving table finds rows' groups by key until it holds 4,096, then appends what it
+/// receives, each row a group of its own, and spills at its stage of 64k rows, though the
+/// config holds more, finding groups by key again after each spill; the rebuild combines them
+/// as the oracle does, whether keys hardly repeat, repeat, or turn from one to the other.
+#[test]
+fn a_receiving_table_appends_past_4096_groups_and_spills_at_its_stage() {
     let mut rng = Rng(97);
     for keys in [Keys::Numeric, Keys::Strings] {
         let schema = keys.schema();
-        let mut snaps = |frames, rows, distinct| -> Vec<PartialSnapshot> {
+        let mut snaps = |frames, distinct| -> Vec<PartialSnapshot> {
             (0..frames)
-                .map(|_| snapshot(&mut rng, keys, rows, distinct))
+                .map(|_| snapshot(&mut rng, keys, 2_000, distinct))
                 .collect()
         };
-        let unique = snaps(6, 150, 1 << 30);
-        let repeating = snaps(60, 10, 50);
-        let mut turning = snaps(3, 150, 1 << 30);
-        turning.extend(snaps(60, 10, 50));
+        let unique = snaps(36, 1 << 30);
+        let repeating = snaps(36, 10_000);
+        let mut turning = snaps(18, 1 << 30);
+        turning.extend(snaps(18, 10_000));
         let cases = [(0, unique), (1, repeating), (2, turning)];
         for (shape, input) in cases {
             let (stream, payloads) = stream_of(&schema, input);
             let (expect, expect_passed) = oracle(&grouped_aggs(), &payloads);
             let rows = payloads.iter().map(|p| p.groups.len()).sum::<usize>();
-            for (seed, (groups, io)) in [(8, 64), (40, 7)].into_iter().enumerate() {
+            for (seed, (groups, io)) in [(200_000, 64), (100_000, 7)].into_iter().enumerate() {
                 let c = config(schema.clone(), 1, groups, io);
                 let (out, stats) =
-                    run_granting(c, vec![stream.clone()], seed as u64 + 1, 700, isize::MAX);
+                    run_granting(c, vec![stream.clone()], seed as u64 + 1, 5_000, isize::MAX);
                 let (got, passed, _) = read_output(&schema, &out);
                 let case = format!("{keys:?} shape {shape}, {groups} groups: {stats:?}");
                 assert_same(&got, &expect, &case);
                 assert_eq!(passed, expect_passed, "{case}");
-                // The first filling found its rows' groups by key.
                 let appended = stats.appended as usize;
                 assert!(
-                    stats.spills > 0 && appended > 0 && appended < rows,
+                    stats.at_size > 0 && stats.refused == 0 && appended > 0 && appended < rows,
                     "{case}"
                 );
             }

@@ -41,13 +41,12 @@ const TEXT_BYTES: usize = 128;
 /// The least group target, whatever the host plans.
 const MIN_TARGET: u64 = 64 * 1024;
 /// A reducer's table takes one part in this many of its spill target, and the blocks a spill
-/// keeps in memory the others ([`Config::block_memory`]), whose spills so stay in memory until
-/// the target is used (`wcol-aggregate/docs/partitioned-spill.md`, step 5): half each. Past a
-/// few thousand groups the table appends its rows, which cost no cache misses however large it
-/// is, and a table that never spilled is rebuilt a partition at a time beside itself, in what
-/// the blocks would have held. Half the target holds the groups a table held before its first
-/// spill when it grew past a quarter of the target into half of it.
-const TABLE_PART: u64 = 2;
+/// keeps in memory the others ([`Config::block_memory`]): a table that stays nearer the cache,
+/// whose spills stay in memory until the target is used (`wcol-aggregate/docs/partitioned-spill.md`,
+/// step 5). The spill lab found a quarter-size table with its partitions in memory 2–3× faster
+/// than one table taking the whole target and spilling to files. Before its first spill the
+/// table may grow past its part, into half of the target, so groups that fit there never spill.
+const TABLE_PART: u64 = 4;
 
 /// A task's spill budget when `budget_share` tasks share its isolate's memory. The runtime can
 /// place several Durable Objects in one isolate; the planned budget assumes the isolate is the

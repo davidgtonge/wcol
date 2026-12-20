@@ -260,10 +260,7 @@ fn the_table_is_the_largest_that_fits_its_part_of_the_shared_target_and_blocks_t
         let next_sketches =
             ((c.groups + 1) * s.sketches() * SKETCH_BYTES).max(2 * s.max_sketch_bytes());
         assert!(table(c.groups + 1, next_keys, next_sketches) > part);
-        assert_eq!(
-            c.block_memory,
-            (target - held).min((TABLE_PART as usize - 1) * held)
-        );
+        assert_eq!(c.block_memory, (target - held).min(3 * held));
         assert!(c.key_bytes >= s.max_key_bytes() && c.sketch_bytes >= s.max_sketch_bytes());
         assert_eq!(c.sketch_bytes > 0, s.sketches() > 0);
         assert!(Reducer::new(c).is_ok());
@@ -306,8 +303,8 @@ fn a_share_sizes_the_largest_table_whose_growth_fits_it_its_move_apart() {
             assert_eq!(shared.move_bytes, moves(&sized), "{group_by:?}, {share}");
             let floor_sized = Reducer::floor_bytes(&sized).unwrap() as u64;
             assert!(floor_sized <= floor + share, "{group_by:?}, {share}");
-            // Blocks take the rest of the target, at most the other parts' worth of the table;
-            // the next table and its blocks do not fit.
+            // Blocks take the rest of the target, at most three tables' worth; the next table
+            // and its blocks do not fit.
             let table_of = |c: &Config| {
                 let (g, k, s) = (c.groups, c.key_bytes, c.sketch_bytes);
                 target_bytes(&c.schema, g, k, s).unwrap()
@@ -315,12 +312,12 @@ fn a_share_sizes_the_largest_table_whose_growth_fits_it_its_move_apart() {
             let (table, rest) = (table_of(&sized), shared.target as usize - table_of(&sized));
             assert_eq!(
                 sized.block_memory,
-                rest.min((TABLE_PART as usize - 1) * table),
+                rest.min(3 * table),
                 "{group_by:?}, {share}"
             );
             let next = with_groups(&sized, sized.groups + 1);
             let next = Config {
-                block_memory: (TABLE_PART as usize - 1) * table_of(&next),
+                block_memory: 3 * table_of(&next),
                 ..next
             };
             assert!(most(&next) > floor + share, "{group_by:?}, {share}");

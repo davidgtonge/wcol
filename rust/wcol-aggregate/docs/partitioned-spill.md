@@ -125,9 +125,8 @@ within a segment. Each block's check is therefore bound to its offset in the seg
 
 ## The table apart from the budget (step 5)
 
-- A reducer's spill target buys a table of half of it (a quarter until round eight), and blocks
-  kept in memory of the rest, at most the table's worth (`wcol-exec`'s
-  `reduce::config::split`, `TABLE_PART`). A
+- A reducer's spill target buys a table of a quarter of it, and blocks kept in memory of the
+  rest, at most three tables' worth (`wcol-exec`'s `reduce::config::split`, `TABLE_PART`). A
   native host sizes the target to the reducer's share; a Durable Object reserves the planned
   target. A reducer holds what it did, in a smaller table and its spills.
 - The spill lab found a quarter-size table with its partitions in memory 2–3× faster than one
@@ -219,8 +218,15 @@ ClickBench's big group-bys, and slower where groups are few.
 - A receiving table finds rows' groups by key until it holds 4,096 groups (`PROBED`, the size a
   host opens it at). Fewer groups than that never leave it: such a table costs what it did,
   and is output as it is.
-- Past `PROBED` groups, or once the reducer has spilled, it appends every row as a group of its
-  own (`Find::Append`): no probe. It spills when it fills, at the config's size, as before.
+- Past `PROBED` groups it appends every row as a group of its own (`Find::Append`): no probe.
+  It spills at a stage of 64k rows (`STAGE`, the lab's best of 16k and 64k), or at the
+  config's size when that is less, so a reducer partitions its rows as they arrive, a stage at
+  a time, while they are in cache. Each spill empties the table, which finds groups by key
+  again until it holds `PROBED`.
+- Each partition's rebuild first asks for a table of the records its segments hold, up to the
+  config's size (`presize`, `Growth::Presize`), so its index is built once, not doubled as it
+  fills. Records repeat keys, so this is the most the partition needs; a host that refuses
+  leaves the table to grow as it fills.
 - A table that appended and never spilled is rebuilt where it lies (`spill::rebuild_resident`).
   Its rows are ordered by partition, as a spill orders them, without moving them. One table is
   sized from the largest partition's rows and key bytes, and the sketch bytes their share
@@ -230,21 +236,22 @@ ClickBench's big group-bys, and slower where groups are few.
   when its table is at most 1 MiB (`ONE_PARTITION`), which stays in cache; otherwise the 16 a
   spill would write are each one.
 - Nothing is encoded or decoded: the partitions are ranges of the order a spill writes from.
-- Memory: the resident table counts as holding the config's size, and the rebuild's table takes
-  what the blocks would have held (`block_memory`), with `rebuild_room` past it when the blocks
+- Memory: the choice counts the resident table at the config's size, so one that grew and one
+  opened at full size rebuild alike, and the host is asked only for the rebuild's table, which
+  takes what the blocks would have held (`block_memory`), with `rebuild_room` past it when the blocks
   hold less than an eighth of the config's table, which only a config of more than `PROBED`
-  groups needs. `bytes_for` counts it; `wcol-exec`'s configs, whose blocks hold the table's
+  groups needs. `bytes_for` counts it; `wcol-exec`'s configs, whose blocks hold three tables'
   worth, never do. A host that refuses the rebuild's table has the rows spill and rebuilt from
   the spill.
 - A ranked reducer that rebuilt partitions outputs up to the rank's groups a partition, which
   the finaliser cuts again.
 - Cost where rows repeat: the table holds rows, not groups, past `PROBED` groups, so a table of
-  repeating rows fills, and spills, sooner than one finding them by key did.
+  repeating rows spills every stage, where one finding them by key held them.
 - Tests: `a_table_that_appended_and_never_spilled_is_rebuilt_where_it_lies` (packed keys,
   string keys and sketches; one partition and sixteen; nothing written, no growth failed; a host
   refusing the last growth spills), `having_drops_groups_before_the_rank_resident_or_spilled`
   (a bound no group meets leaves every partition empty), and
-  `a_reducer_that_spilled_appends_what_it_receives_and_rebuilds_alike`.
+  `a_receiving_table_appends_past_4096_groups_and_spills_at_its_stage`.
 
 ## Left for later steps
 

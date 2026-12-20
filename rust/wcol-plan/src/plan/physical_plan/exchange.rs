@@ -158,9 +158,13 @@ pub(super) fn hash_exchange_for(
             fixed
         }
         None => {
-            // Each family has its own reducers: the most in all are shared between them.
+            // Each family has its own reducers: the most in all are shared between them. A
+            // partition written as a shard is one shard whatever its families.
             let mut hash = hash.clone();
-            hash.max_reducers = (hash.max_reducers / families).clamp(1, port_cap);
+            let shards = if shards { hash.max_shards } else { u32::MAX };
+            hash.max_reducers = (hash.max_reducers / families)
+                .min(shards)
+                .clamp(1, port_cap);
             auto_reducer_count(
                 estimated_groups,
                 source_rows,

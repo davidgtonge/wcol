@@ -5,7 +5,7 @@
 //! ```text
 //! cargo run --release -p wcol --features native,alloc-track-native --bin native_bench -- \
 //!     data/hits_subset_500k.parquet --runs 3 --nodes 1 [--threads 4] [--io 2] \
-//!     [--hints '{"hashReducers": 4}'] [--memory BYTES] [--footer-cache BYTES]
+//!     [--hints '{"hashReducers": 4}'] [--memory BYTES] [--footer-cache BYTES] [--timing]
 //! ```
 //! `--threads N` runs the threaded executor on N workers, its reads and spill ops on `--io`
 //! I/O threads (the executor's default without it); without `--threads`, or with 0, the
@@ -17,6 +17,13 @@
 //! every run reads and parses the footer again, as a process started for each run would.
 //! Queries come on stdin, one `{"name": …, "sql": …}` a line, and each prints one JSON line:
 //! its answer, the refusal, or the error that stopped it.
+//!
+//! By default a query's lines hold `counted` and then `runs`, below. With `--timing` they hold
+//! only `runs`: nothing is counted, no run comes before the timed ones, and the footer is not
+//! read before them, so the process's first run reads and parses it within its time, as a
+//! process started for one query must (`clickbench/wcol`'s `native_run`). With one query a
+//! process, after the page cache is dropped, that first run is a cold run
+//! (`.github/workflows/cold-bench.yml`); the answer is the first run's.
 //!
 //! - **`counted`, from one run of each query that counts every allocation,** before any timed
 //!   run: peak engine memory (live heap above the run's start), allocations, and the heap each
@@ -37,8 +44,8 @@
 //! - **`runs`, each timed with counting off:** its time, the process's CPU time, floors, the
 //!   most the host reserved, growths granted and refused, spilled bytes, the time tasks waited
 //!   on their spill puts and reads, workers' idle time,
-//!   and where the time went: taking the footer and planning, opening the sessions, steps by
-//!   task kind, the host's copies on edges, and the rest (scheduling, reads, spill, sinks).
+//!   and where the time went: taking the footer, planning, opening the sessions, steps by task
+//!   kind, the host's copies on edges, and the rest (scheduling, reads, spill, sinks).
 //!   Each run plans, and takes the footer from the cache, which the process filled when it
 //!   started: the footer was read and parsed once, before any run, as DuckDB's executions in
 //!   one process share their Parquet metadata under `parquet_metadata_cache`.
@@ -57,7 +64,7 @@ use wcol::alloc_track;
 use wcol::native_job::{json_body, plan, run_job, FooterCache, GraphRun, FOOTER_CACHE_BYTES};
 use wcol::run_native::{Executor, Memory, NativeRun, Order, Source, Threads};
 use wcol::usage::usage;
-use wcol_data::error::ErrorClass;
+use wcol_data::error::{ErrorClass, WcolError};
 use wcol_parquet::Plan;
 use wcol_plan::plan::job_plan::PlanRequest;
 
@@ -82,6 +89,16 @@ struct Args {
     hints: Map<String, Value>,
     budget: Option<u64>,
     footer_cache: u64,
+    mode: Mode,
+}
+
+/// What a query's line reports.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    /// A run counting every allocation, before any timed run, and the timed runs.
+    Counted,
+    /// Only the timed runs, the first of the process reading and parsing the footer.
+    Timing,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -94,6 +111,7 @@ fn parse_args() -> Result<Args, String> {
     let mut hints = Map::new();
     let mut budget = None;
     let mut footer_cache = FOOTER_CACHE_BYTES;
+    let mut mode = Mode::Counted;
     let number = |value: Option<String>, flag: &str| {
         value
             .and_then(|v| v.parse().ok())
@@ -107,6 +125,7 @@ fn parse_args() -> Result<Args, String> {
             "--io" => io = Some(number(args.next(), "--io")?),
             "--memory" => budget = Some(number(args.next(), "--memory")? as u64),
             "--footer-cache" => footer_cache = number(args.next(), "--footer-cache")? as u64,
+            "--timing" => mode = Mode::Timing,
             "--hints" => {
                 hints = args
                     .next()
@@ -122,7 +141,7 @@ fn parse_args() -> Result<Args, String> {
     }
     let path = path.ok_or(
         "usage: native_bench <file.parquet> [--runs N] [--nodes N] [--threads N] [--io N] \
-         [--hints JSON] [--memory BYTES] [--footer-cache BYTES]",
+         [--hints JSON] [--memory BYTES] [--footer-cache BYTES] [--timing]",
     )?;
     let executor = match workers {
         0 => Executor::Single(Order::Tiers),
@@ -142,6 +161,7 @@ fn parse_args() -> Result<Args, String> {
         hints,
         budget,
         footer_cache,
+        mode,
     })
 }
 
@@ -155,10 +175,6 @@ fn main() {
         std::process::exit(2);
     });
     let mut footers = FooterCache::new(args.footer_cache);
-    if let Err(why) = footers.footer(&file) {
-        eprintln!("{}: {why}", args.path);
-        std::process::exit(2);
-    }
     let queries: Vec<Query> = std::io::stdin()
         .lock()
         .lines()
@@ -166,22 +182,73 @@ fn main() {
         .filter(|input| !input.trim().is_empty())
         .map(|input| serde_json::from_str(&input).expect("a {name, sql} line"))
         .collect();
-    // Every query's counted run comes first: once counting stops, it cannot start again.
-    let counted: Vec<_> = queries
-        .iter()
-        .map(|query| counted(&file, &mut footers, &query.sql, &args))
-        .collect();
-    alloc_track::stop_counting();
     let mut out = std::io::stdout().lock();
-    for (query, counted) in queries.iter().zip(counted) {
-        let (mut report, answer) = match counted {
-            Ok(counted) => timed(&file, &mut footers, counted, &args),
-            Err(report) => (report, None),
-        };
+    let mut print = |query: &Query, (mut report, answer): Line| {
         report.insert("name".into(), json!(query.name));
         writeln!(out, "{}", line(report, answer.as_deref())).expect("stdout");
         out.flush().expect("stdout");
+    };
+    match args.mode {
+        Mode::Counted => {
+            if let Err(why) = footers.footer(&file) {
+                eprintln!("{}: {why}", args.path);
+                std::process::exit(2);
+            }
+            // Every query's counted run comes first: once counting stops, it cannot start again.
+            let counted: Vec<_> = queries
+                .iter()
+                .map(|query| counted(&file, &mut footers, &query.sql, &args))
+                .collect();
+            alloc_track::stop_counting();
+            for (query, counted) in queries.iter().zip(counted) {
+                print(query, counted_line(&file, &mut footers, counted, &args));
+            }
+        }
+        Mode::Timing => {
+            alloc_track::stop_counting();
+            for query in &queries {
+                let body = json_body("hits", &query.sql, ROW_CAP, &args.hints);
+                let line = match timed(&file, &mut footers, &body, &args) {
+                    Ok((runs, answer)) => (ok(runs), Some(answer)),
+                    Err(report) => (report, None),
+                };
+                print(query, line);
+            }
+        }
     }
+}
+
+/// A query's report, and its answer's JSON as the host printed it.
+type Line = (Map<String, Value>, Option<String>);
+
+/// A counted query's line: its timed runs beside what its counted run planned and allocated,
+/// and the counted run's answer; or the report of why it did not run.
+fn counted_line(
+    file: &File,
+    footers: &mut FooterCache,
+    counted: Result<Counted, Map<String, Value>>,
+    args: &Args,
+) -> Line {
+    let counted = match counted {
+        Ok(counted) => counted,
+        Err(report) => return (report, None),
+    };
+    match timed(file, footers, &counted.body, args) {
+        Ok((runs, _)) => {
+            let mut done = ok(runs);
+            done.insert("plan_ms".into(), json!(counted.plan_ms));
+            done.insert("counted".into(), counted.memory);
+            (done, Some(counted.answer))
+        }
+        Err(report) => (report, None),
+    }
+}
+
+fn ok(runs: Vec<Value>) -> Map<String, Value> {
+    let mut done = Map::new();
+    done.insert("status".into(), json!("ok"));
+    done.insert("runs".into(), Value::Array(runs));
+    done
 }
 
 /// A query's line. The answer goes in as the host printed it: parsed again, its floats could
@@ -231,17 +298,7 @@ fn counted(
     let planning = Instant::now();
     let planned = plan(&request);
     let plan_ms = ms(planning.elapsed());
-    let job = match planned {
-        Ok(job) => job,
-        // A query WCOL refuses is listed, not failed.
-        Err(why) => {
-            let status = match why.class() {
-                ErrorClass::Refused => "refused",
-                ErrorClass::BadInput | ErrorClass::Retryable | ErrorClass::Bug => "plan failed",
-            };
-            return Err(report(status, why.to_string()));
-        }
-    };
+    let job = planned.map_err(plan_failed)?;
     let ((ran, before, after), process) = sampled(|| {
         alloc_track::reset_peak();
         let before = alloc_track::snapshot();
@@ -285,51 +342,54 @@ fn counted(
     })
 }
 
-/// Run a counted query `args.runs` times more, counting off, each run taking the footer from
-/// `footers` and planning: the report, and the answer's JSON.
+/// Run a job `body` `args.runs` times, counting off, each run taking the footer from `footers`
+/// and planning: each run's report, and the first run's answer.
 fn timed(
     file: &File,
     footers: &mut FooterCache,
-    counted: Counted,
+    body: &str,
     args: &Args,
-) -> (Map<String, Value>, Option<String>) {
+) -> Result<(Vec<Value>, String), Map<String, Value>> {
     let mut runs = Vec::with_capacity(args.runs);
-    for _ in 0..args.runs {
+    let mut answer = String::new();
+    for at in 0..args.runs {
         let (started, cpu, paged) = (Instant::now(), usage().cpu, paging());
-        let footer = match footers.footer(file) {
-            Ok(footer) => footer,
-            Err(why) => return (report("run failed", why), None),
-        };
-        let request = request(&counted.body, footer, args);
-        let job = match plan(&request) {
-            Ok(job) => job,
-            Err(why) => return (report("plan failed", why.to_string()), None),
-        };
+        let footer = footers
+            .footer(file)
+            .map_err(|why| report("run failed", why))?;
+        let footered = started.elapsed();
+        let request = request(body, footer, args);
+        let job = plan(&request).map_err(plan_failed)?;
         let planned = started.elapsed();
-        let ran = match run_job(
+        let ran = run_job(
             &[Source::File(file)],
             &request,
             &job,
             args.executor,
             args.budget,
-        ) {
-            Ok(ran) => ran,
-            Err(why) => return (report("run failed", why.to_string()), None),
-        };
+        )
+        .map_err(|why| report("run failed", why.to_string()))?;
         let (wall, cpu) = (started.elapsed(), usage().cpu.saturating_sub(cpu));
-        let mut timed = timing(wall, planned, &ran.graphs);
+        let mut timed = timing(wall, footered, planned, &ran.graphs);
         timed["cpu_ms"] = json!(ms(cpu));
         timed["paging"] = paged
             .zip(paging())
             .map_or(Value::Null, |(at, to)| to.since(at));
         runs.push(timed);
+        if at == 0 {
+            answer = ran.json;
+        }
     }
-    let mut done = Map::new();
-    done.insert("status".into(), json!("ok"));
-    done.insert("plan_ms".into(), json!(counted.plan_ms));
-    done.insert("counted".into(), counted.memory);
-    done.insert("runs".into(), Value::Array(runs));
-    (done, Some(counted.answer))
+    Ok((runs, answer))
+}
+
+/// The report of a query that did not plan: one WCOL refuses is listed, not failed.
+fn plan_failed(why: WcolError) -> Map<String, Value> {
+    let status = match why.class() {
+        ErrorClass::Refused => "refused",
+        ErrorClass::BadInput | ErrorClass::Retryable | ErrorClass::Bug => "plan failed",
+    };
+    report(status, why.to_string())
 }
 
 /// The process's memory over a run, as the OS counts it: the physical footprint, and resident
@@ -552,9 +612,10 @@ macro_rules! spill {
     }};
 }
 
-/// A run's time, spill, and split: taking the footer and planning (`planned`), opening the
-/// sessions, each task kind's steps, the host's copies on edges, and the rest of the wall time.
-fn timing(wall: Duration, planned: Duration, graphs: &[GraphRun]) -> Value {
+/// A run's time, spill, and split: taking the footer (until `footered`), planning (until
+/// `planned`), opening the sessions, each task kind's steps, the host's copies on edges, and
+/// the rest of the wall time.
+fn timing(wall: Duration, footered: Duration, planned: Duration, graphs: &[GraphRun]) -> Value {
     let mut split = Map::new();
     let mut counted = Duration::ZERO;
     let mut add = |name: String, time: Duration| {
@@ -562,7 +623,8 @@ fn timing(wall: Duration, planned: Duration, graphs: &[GraphRun]) -> Value {
         let at = split.entry(name).or_insert(json!(0.0));
         *at = json!(at.as_f64().unwrap_or(0.0) + ms(time));
     };
-    add("plan".into(), planned);
+    add("footer".into(), footered);
+    add("plan".into(), planned.saturating_sub(footered));
     for graph in graphs {
         for (op, time) in graph.kinds.iter().zip(&graph.run.step_time) {
             add(op.to_string(), *time);

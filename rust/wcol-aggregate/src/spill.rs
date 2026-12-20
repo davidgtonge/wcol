@@ -198,7 +198,10 @@ fn lab_dims(r: &Reducer) {
             c.key_bytes,
             receiving(&c.schema).bits
         );
-        let file = std::fs::OpenOptions::new().create(true).append(true).open(path);
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path);
         let _ = file.and_then(|mut f| f.write_all(line.as_bytes()));
     });
 }
@@ -315,7 +318,8 @@ pub(crate) fn block_budget(r: &Reducer, taken: usize) -> usize {
 /// holds for the rest of the run, so once a block goes to the host the rest of its run does:
 /// the host holds a suffix of each run.
 fn place(r: &Reducer) -> Place {
-    let most = block_budget(r, r.held.saturating_sub(r.dims.most_held)).saturating_sub(lab_reserve(r));
+    let most =
+        block_budget(r, r.held.saturating_sub(r.dims.most_held)).saturating_sub(lab_reserve(r));
     let (io, b) = (r.config.io_bytes, &r.blocks);
     let need = b
         .held

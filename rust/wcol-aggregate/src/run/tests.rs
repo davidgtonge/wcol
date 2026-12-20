@@ -2,6 +2,11 @@ use super::*;
 use crate::sketch;
 use crate::testutil::Rng;
 
+/// [`next_in`] of a raw block, with no room to decode an LZ4 one.
+fn next(unread: &[u8], place: u64, more: bool, shape: Shape, room: usize) -> Next {
+    next_in(unread, place, more, shape, room, &mut [])
+}
+
 const MAX_KEY: usize = 40;
 /// Widths of three state columns: a count, a sum and a float state.
 const WIDTHS: [u8; 3] = [2, 8, 16];
@@ -439,10 +444,13 @@ fn an_lz4_block_holds_the_groups_of_its_raw_one() {
                     assert_eq!(b.len, len);
                     assert_eq!(taken(&decoded[..at], shape, n), groups, "{shape:?} {n}");
                 }
-                Next::Block(b) => assert_eq!((b.decoded, block), (None, raw)),
+                Next::Block(b) => assert_eq!((b.decoded, &block), (None, &raw)),
                 got => panic!("{shape:?} {n}: {got:?}"),
             }
-            assert_eq!(next_in(&block, 6, false, shape, ROOM, &mut decoded), Next::Corrupt);
+            assert_eq!(
+                next_in(&block, 6, false, shape, ROOM, &mut decoded),
+                Next::Corrupt
+            );
         }
     }
 }

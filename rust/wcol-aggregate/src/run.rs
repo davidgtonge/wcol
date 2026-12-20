@@ -24,7 +24,7 @@
 //! straddles two blocks. Only keys are ever compared, so the byte order of the framing is free.
 //!
 //! The head: a check of the rest of the block, the group count, the payload's length and its
-//! encoding (raw, the only one), each a little-endian `u32` but the encoding's byte. [`next`]
+//! encoding (raw, the only one), each a little-endian `u32` but the encoding's byte. [`next_in`]
 //! gives a block only once it checks and its key and sketch bytes are framed as a segment's
 //! are, so that taking its groups cannot fail. The checks catch bytes changed in storage and a
 //! header read with another layout's widths; they guard against accidental corruption, not
@@ -33,7 +33,7 @@
 //! A writer lays a block out for the groups it holds ([`Fill`]), puts their keys and hashes at
 //! once ([`keys_mut`]), each one's sketches and each column's values, and [`finish`]es it.
 //!
-//! A segment is read through one buffer, which holds the header and a longest block. [`next`]
+//! A segment is read through one buffer, which holds the header and a longest block. [`next_in`]
 //! says what the buffer's unread bytes start with: a whole block, the start of one whose rest
 //! is still in the segment, nothing more, or something no segment holds. [`refill`] moves a
 //! block cut off at the buffer's end to its start before the next read.
@@ -254,11 +254,7 @@ pub enum Next {
 
 /// What `unread`, `place` bytes into its segment, starts with: `more` when the segment has bytes
 /// not yet read, `room` the most bytes a block takes.
-pub fn next(unread: &[u8], place: u64, more: bool, shape: Shape, room: usize) -> Next {
-    next_in(unread, place, more, shape, room, &mut [])
-}
-
-/// [`next`], an LZ4 block decoded into `decoded`, which holds a block of `room` bytes.
+/// An LZ4 block is decoded into `decoded`, which holds a block of `room` bytes.
 pub fn next_in(
     unread: &[u8],
     place: u64,

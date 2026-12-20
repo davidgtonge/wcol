@@ -33,7 +33,7 @@
 //! hash on, and tables index by bits the reducer does not choose by, so a reducer's groups do
 //! not crowd its table's slots.
 
-use crate::agg::{AggError, Input};
+use crate::agg::{AggError, Input, Runs};
 use crate::bypass::{self, Intake};
 use crate::columns::Widths;
 use crate::frame::{self, FrameStats, Label, RawRows, Rows};
@@ -576,24 +576,23 @@ impl Combiner {
         Ok(grouped)
     }
 
-    /// Update every aggregate of group `groups[i]` ([`NO_GROUP`](crate::agg::NO_GROUP): none)
-    /// with row `i`'s values of `inputs`: each aggregate's, in the schema's order, and the
-    /// constant added to its values ([`crate::columns::Columns::update`]). Returns how many leading rows were
-    /// applied, each wholly: fewer than all when the held states' arena is full, the rest
-    /// untouched; the caller then flushes, and asks for the rest's ids again. An error is
-    /// terminal: the batch's earlier rows were applied. When every aggregate is a
-    /// COUNT(DISTINCT), rows update nothing ([`Schema::counts_only`]).
-    pub fn update(
-        &mut self,
-        groups: &[u32],
-        inputs: &[(Input, i8)],
-    ) -> Result<usize, CombineError> {
+    /// Update every aggregate of each of `runs`' group with its kept rows' values of `inputs`:
+    /// each aggregate's, in the schema's order, and the constant added to its values
+    /// ([`crate::columns::Columns::update`]). Returns how many leading rows were applied, each
+    /// wholly: fewer than all when the held states' arena is full, the rest untouched; the
+    /// caller then flushes, and asks for the rest's ids again. An error is terminal: the
+    /// batch's earlier rows were applied. When every aggregate is a COUNT(DISTINCT), rows
+    /// update nothing ([`Schema::counts_only`]).
+    pub fn update(&mut self, runs: Runs, inputs: &[(Input, i8)]) -> Result<usize, CombineError> {
         if self.drain.busy() {
             return Err(CombineError::Flushing);
         }
         let aggs = self.config.schema.aggs();
         if inputs.len() != aggs.len() {
             return Err(CombineError::Internal("an input for each aggregate"));
+        }
+        if runs.groups.len() != runs.heads.len() {
+            return Err(CombineError::Internal("a group for each run"));
         }
         // The Raw layout the rows would take forwarded, which Adaptive weighs at the flush. The
         // filling's first update's stands for the filling: a column keeps its kind through a
@@ -610,20 +609,15 @@ impl Combiner {
             .states_mut();
         // Held states first: they may not fit, and then the other aggregates take the same rows.
         let n = match aggs.iter().any(|agg| agg.held().is_some()) {
-            true => states.update_held(arena, groups, inputs),
-            false => Ok(groups.len()),
+            true => states.update_held(arena, runs, inputs),
+            false => Ok(runs.len()),
         };
-        let n = n.map_err(CombineError::Agg)?;
+        let runs = runs.upto(n.map_err(CombineError::Agg)?);
         if !self.config.schema.counts_only() {
-            states
-                .update(&groups[..n], inputs)
-                .map_err(CombineError::Agg)?;
+            states.update(runs, inputs).map_err(CombineError::Agg)?;
         }
-        self.stats.rows += groups[..n]
-            .iter()
-            .filter(|&&g| g != crate::agg::NO_GROUP)
-            .count() as u64;
-        Ok(n)
+        self.stats.rows += runs.kept_count(0..runs.len());
+        Ok(runs.len())
     }
 
     /// Every key as the schema's tables store it: packed at the packing's length, else

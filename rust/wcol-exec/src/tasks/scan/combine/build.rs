@@ -10,13 +10,13 @@
 
 use core::ops::Range;
 
-use wcol_aggregate::agg::canonical;
+use wcol_aggregate::agg::{canonical, KeptRows};
 use wcol_aggregate::pack::{Fixed, Packing};
 use wcol_aggregate::schema::Schema;
 use wcol_aggregate::Fold;
 use wcol_data::{utf8_span, Entry, EntryKind, FloatValues, IntValues, WcolColumn};
 
-use super::{words, Columns, KeptRows};
+use super::{words, Columns};
 use crate::program::aggregates::text_hash;
 
 /// Why a segment's new keys were not written.

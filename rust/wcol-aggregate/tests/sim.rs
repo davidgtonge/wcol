@@ -23,7 +23,7 @@ use partials::{
     frames_of, key_part, merge_partial_snapshots, snapshot_of, PartialAggSpec, PartialGroup,
     PartialKeyPart, PartialSnapshot, PartialStat, INT_FLAGS,
 };
-use wcol_aggregate::agg::{Agg, AggError, IntRows};
+use wcol_aggregate::agg::{Agg, AggError, IntRows, Runs};
 use wcol_aggregate::frame;
 use wcol_aggregate::frame::DecodeError;
 use wcol_aggregate::pack::CANONICAL;
@@ -74,6 +74,23 @@ static GLOBAL: Counting = Counting;
 
 fn allocs() -> u64 {
     ALLOCS.with(Cell::get)
+}
+
+/// Every one of `n` rows kept, each a run of its own: the heads and selection bits of keys a row
+/// each, for [`row_runs`].
+fn each_row(n: usize) -> (Vec<u32>, Vec<u32>) {
+    ((0..n as u32).collect(), vec![u32::MAX; n.div_ceil(32)])
+}
+
+/// The runs of keys a row each, `groups` their groups, from [`each_row`]'s heads and bits.
+fn row_runs<'a>(groups: &'a [u32], (heads, kept): &'a (Vec<u32>, Vec<u32>)) -> Runs<'a> {
+    Runs {
+        groups,
+        heads: &heads[..groups.len()],
+        kept,
+        start: 0,
+        end: groups.len(),
+    }
 }
 
 fn live_bytes() -> isize {
@@ -2714,7 +2731,7 @@ fn a_distinct_only_combiner_sends_counts_of_0_that_fold_to_the_rows_distinct_val
         })
         .unwrap();
         let (mut ids, mut slot, mut stream) = (vec![0; ROWS], vec![0; MAX_FRAME], Vec::new());
-        let (mut sent, mut nulls) = (0, 0);
+        let (mut sent, mut nulls, each) = (0, 0, each_row(ROWS));
         let mut send = |c: &mut Combiner, stream: &mut Vec<u8>| {
             c.flush();
             // A table's frames go whole.
@@ -2734,8 +2751,9 @@ fn a_distinct_only_combiner_sends_counts_of_0_that_fold_to_the_rows_distinct_val
             let n = c
                 .group_ids(&offsets[at..], &keys, &hashes[at..], &mut ids)
                 .unwrap();
+            let runs = row_runs(&ids[..n], &each);
             at += c
-                .update(&ids[..n], &[(Input::Present(&present[at..at + n]), 0)])
+                .update(runs, &[(Input::Present(&present[at..at + n]), 0)])
                 .unwrap();
             if at < ROWS {
                 send(&mut c, &mut stream);
@@ -3610,7 +3628,7 @@ fn a_combiner_allocates_its_bytes_once_and_never_after() {
     let mut c = Combiner::new(config).unwrap();
     assert_eq!(live_bytes() - before, expect as isize);
     // The scan's ids and the host's frame slot.
-    let (mut ids, mut slot) = (vec![0; 3000], vec![0; MAX_FRAME]);
+    let (mut ids, mut slot, each) = (vec![0; 3000], vec![0; MAX_FRAME], each_row(3000));
     let (before, mut frames, mut at) = (allocs(), 0, 0);
     let mut send = |c: &mut Combiner| {
         c.flush();
@@ -3627,9 +3645,8 @@ fn a_combiner_allocates_its_bytes_once_and_never_after() {
             values: IntRows::I64(&values[at..at + n]),
             present: &present[at..at + n],
         };
-        at += c
-            .update(&ids[..n], &[(Input::Rows, 0), (sketched, 0)])
-            .unwrap();
+        let runs = row_runs(&ids[..n], &each);
+        at += c.update(runs, &[(Input::Rows, 0), (sketched, 0)]).unwrap();
         // Short of the end, the table or its sketches are full.
         if at < 3000 {
             send(&mut c);

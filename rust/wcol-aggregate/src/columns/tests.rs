@@ -1,6 +1,6 @@
 use super::*;
 use crate::agg::{merge_row, row_words, write_at, IntRows, State};
-use crate::testutil::Rng;
+use crate::testutil::{runs_of, Rng, NO_GROUP};
 
 /// COUNT(*), SUM, MIN and MAX of an integer column, and SUM and MAX of a float one.
 const AGGS: [Agg; 6] = [
@@ -311,11 +311,11 @@ fn aggregates_sharing_a_count_that_count_otherwise_are_unproven() {
     let ints = Layout::new(&AGGS[..4], &SHARED[..4]);
     let mut c = Columns::new(&ints, 1, Widths::Widest).unwrap();
     c.extend(1);
-    let groups = [0, NO_GROUP, 0];
-    assert_eq!(c.update(&groups, &inputs(&[1, 0, 1])), Ok(()));
+    let groups = runs_of(&[0, NO_GROUP, 0]);
+    assert_eq!(c.update(groups.runs(), &inputs(&[1, 0, 1])), Ok(()));
     assert_eq!(first_count(&c), 2);
     assert_eq!(
-        c.update(&groups, &inputs(&[0, 1, 1])),
+        c.update(groups.runs(), &inputs(&[0, 1, 1])),
         Err(AggError::Unproven)
     );
 }

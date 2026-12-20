@@ -182,3 +182,54 @@ pub fn spec(kind: u8, agg: Agg) -> AggSpec {
         agg,
     }
 }
+
+/// A dropped row's group in a test's group array ([`runs_of`]).
+pub const NO_GROUP: u32 = u32::MAX;
+
+/// A batch's runs as a scan gives them ([`agg::Runs`]), from a group a row.
+pub struct Grouped {
+    groups: Vec<u32>,
+    heads: Vec<u32>,
+    kept: Vec<u32>,
+    start: usize,
+    end: usize,
+}
+
+impl Grouped {
+    /// The runs of `groups`, [`NO_GROUP`] for a dropped row, as batch rows from `start`: each
+    /// kept row starts a run when its group is not the last kept row's, or `split` says so.
+    pub fn at(groups: &[u32], start: usize, mut split: impl FnMut(usize) -> bool) -> Self {
+        let end = start + groups.len();
+        let mut runs = Self {
+            groups: Vec::new(),
+            heads: Vec::new(),
+            kept: vec![0; end.div_ceil(32)],
+            start,
+            end,
+        };
+        for (i, &g) in groups.iter().enumerate().filter(|&(_, &g)| g != NO_GROUP) {
+            let row = start + i;
+            runs.kept[row >> 5] |= 1 << (row & 31);
+            if runs.groups.last() != Some(&g) || split(i) {
+                runs.groups.push(g);
+                runs.heads.push(row as u32);
+            }
+        }
+        runs
+    }
+
+    pub fn runs(&self) -> agg::Runs<'_> {
+        agg::Runs {
+            groups: &self.groups,
+            heads: &self.heads,
+            kept: &self.kept,
+            start: self.start,
+            end: self.end,
+        }
+    }
+}
+
+/// The runs of `groups` from row 0, [`NO_GROUP`] for a dropped row ([`Grouped::at`]).
+pub fn runs_of(groups: &[u32]) -> Grouped {
+    Grouped::at(groups, 0, |_| false)
+}

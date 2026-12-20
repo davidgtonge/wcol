@@ -176,7 +176,8 @@ impl Shape {
             }
         }
         for slot in 0..self.n {
-            if present_of(inputs[self.sources[slot]].0).is_some_and(holds_null) {
+            let (input, _) = inputs[self.sources[slot]];
+            if input.present().is_some_and(holds_null) {
                 self.kinds[slot] |= NULLS;
             }
         }
@@ -243,7 +244,7 @@ impl Shape {
         for slot in 0..self.n {
             let (kind, input) = (section[kinds + slot], inputs[self.sources[slot]].0);
             // Without NULLS, no row of the frame is NULL there.
-            let present = present_of(input).filter(|_| kind & NULLS != 0);
+            let present = input.present().filter(|_| kind & NULLS != 0);
             let mut part = column;
             if let Some(present) = present {
                 gather(&mut section[part + at..], rows, |row| [present[row]]);
@@ -288,19 +289,6 @@ pub(crate) fn compact(section: &mut [u8], aggs: usize, cap: usize, rows: usize) 
 fn column_bytes(kind: u8, rows: usize) -> usize {
     let width = Kind::of(kind).map_or(0, Kind::width);
     rows * (width + usize::from(kind & NULLS != 0))
-}
-
-fn present_of(input: Input<'_>) -> Option<&[u8]> {
-    match input {
-        Input::Rows => None,
-        Input::Present(present)
-        | Input::Int { present, .. }
-        | Input::Float { present, .. }
-        | Input::IntDict { present, .. }
-        | Input::FloatDict { present, .. }
-        | Input::Text { present, .. }
-        | Input::TextDict { present, .. } => Some(present),
-    }
 }
 
 /// `value(row)` for each of `rows`, `W` bytes each, at the start of `out`. Returns the bytes.

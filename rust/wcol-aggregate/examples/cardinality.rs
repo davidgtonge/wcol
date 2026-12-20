@@ -8,7 +8,7 @@
 
 use std::time::Instant;
 
-use wcol_aggregate::agg::{write, Agg, Input, IntRows, State, NO_GROUP};
+use wcol_aggregate::agg::{write, Agg, Input, IntRows, Runs, State};
 use wcol_aggregate::combine::{CombineMode, Combiner, CombinerConfig, Forwarded, Route, Wrote};
 use wcol_aggregate::frame;
 use wcol_aggregate::frame::Label;
@@ -89,7 +89,8 @@ fn combiner(
     let mut key_buf = vec![0u8; BATCH * key_width];
     let mut offsets = vec![0u32; BATCH + 1];
     let mut ids = vec![0u32; BATCH];
-    let mut groups = vec![NO_GROUP; BATCH];
+    // Every row kept, each a run of its own: its key's.
+    let kept = vec![u32::MAX; BATCH.div_ceil(32)];
     let mut refs = vec![0u32; BATCH];
     let mut hashes = vec![0u64; BATCH];
     let mut sink = Vec::with_capacity(ROWS * 32);
@@ -155,7 +156,6 @@ fn combiner(
                     drain(&mut c, &mut slots, &mut sink);
                     continue;
                 }
-                groups[at..at + given].copy_from_slice(&ids[at..at + given]);
                 let span = row + at..row + at + given;
                 let inputs = [
                     (Input::Rows, 0i8),
@@ -174,7 +174,14 @@ fn combiner(
                         0,
                     ),
                 ];
-                c.update(&groups[at..at + given], &inputs).unwrap();
+                let runs = Runs {
+                    groups: &ids[at..at + given],
+                    heads: &refs[..given],
+                    kept: &kept,
+                    start: 0,
+                    end: given,
+                };
+                c.update(runs, &inputs).unwrap();
                 at += given;
                 if at < n {
                     drain(&mut c, &mut slots, &mut sink);

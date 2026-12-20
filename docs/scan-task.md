@@ -837,6 +837,21 @@ its rows and updates their groups from the batch's columns, with no partial per 
   The 14th changes nothing: an entry's group set for a key the combiner did not give is
   never read, since that key stops the update and the flush clears every entry's group.
 
+## The update takes runs and the selection's bits (2026-12-20)
+
+`Combiner::update` now takes the segment's runs (`agg::Runs`: each key's group and head row) and
+the selection's bits, rather than a group id a row. The scan had the runs already (`heads`,
+`ids`); writing each kept row's group and finding the runs again from them was most of a
+COUNT(*)'s update. `Keyed::groups`, `groups_of` and `one_group` are gone, and so is a `u32` a
+batch row of keying memory; a keyless batch is one run from its first kept row.
+
+- A run's COUNT(*) is a popcount of its kept bits. An input only COUNTs read adds each run's
+  count to theirs in one pass, with no fold between (`agg::count`).
+- A run whose rows are all kept reads them in order, without a bit a row; a filtered run walks
+  its set bits (`agg::KeptRows`, which keying also walks), so it costs its kept rows.
+- Held states and float folds walk each run's kept rows. A full arena still stops at a row, now
+  within a run: the rows before it are taken.
+
 ## Dictionary keys: measured and rejected (2026-12-06)
 
 - **What was tried.** First, which key columns the 2m subset dictionary-encodes (footer

@@ -20,7 +20,7 @@
 use core::ops::Range;
 use core::slice::ChunksExact;
 
-use crate::agg::{self, Agg, AggError, Input, MAX_COUNT, NO_GROUP};
+use crate::agg::{self, Agg, AggError, Input, Runs, MAX_COUNT};
 use crate::arena::{self, Arena, Kind, HEAD};
 use crate::bytes::le_u64;
 use crate::sketch;
@@ -593,8 +593,8 @@ fn extreme_rows<T: Value, const MIN: bool>(
     }
 }
 
-/// Runs an update finds at once, which every input then folds before applying them: each
-/// column's loop then runs over a chunk, and the runs and folds stay on the stack.
+/// Runs an update takes at once, which every input then folds before applying them: each
+/// column's loop then runs over a chunk, and the folds stay on the stack.
 const CHUNK: usize = 256;
 
 pub(crate) struct Columns {
@@ -947,11 +947,11 @@ impl Columns {
         states
     }
 
-    /// Insert row `i`'s value of `inputs[a]` into group `groups[i]`'s held state, for each
+    /// Insert each kept row's value of `inputs[a]` into its run's group's held state, for each
     /// aggregate `a` with one, in `arena`: a sketch takes the value, a text MIN or MAX keeps it
     /// when it is the least or greatest yet. [`Columns::update`]'s held states, which a scan's
     /// combiner applies first. A row's held states change all or none, so this returns how many
-    /// leading rows were applied: fewer than all when the next row's states need more of
+    /// leading rows were applied: fewer than all when the next kept row's states need more of
     /// `arena` than is left, nothing of that row changed. A sketch counts values as they are,
     /// without its offset.
     ///
@@ -964,7 +964,7 @@ impl Columns {
     pub(crate) fn update_held(
         &mut self,
         arena: &mut Arena,
-        groups: &[u32],
+        runs: Runs,
         inputs: &[(Input, i8)],
     ) -> Result<usize, AggError> {
         let (layout, stores) = (&self.layout, &mut self.stores);
@@ -973,11 +973,11 @@ impl Columns {
             let each = layout.held.iter();
             each.map(|&(a, c, kind)| (c, layout.aggs[a], kind, inputs[a].0))
         };
-        for (i, &g) in groups.iter().enumerate() {
-            if g == NO_GROUP {
-                continue;
-            }
-            let at = at_words(g as usize);
+        let kept = runs
+            .each()
+            .flat_map(|(g, rows)| runs.kept_rows(rows).map(move |i| (i, g)));
+        for (i, g) in kept {
+            let at = at_words(g);
             let (mut growth, mut most) = (0, 0);
             for (c, _, kind, input) in held() {
                 let Store::Words(words) = &stores[c] else {
@@ -1042,20 +1042,20 @@ impl Columns {
                 }
             }
         }
-        Ok(groups.len())
+        Ok(runs.len())
     }
 
-    /// Update every aggregate but held states ([`Columns::update_held`]) in group
-    /// `groups[i]` with row `i`'s value of its input plus its offset, `inputs` one per
-    /// aggregate: what merging each row's one-value partials in row order would leave. A
+    /// Update every aggregate but held states ([`Columns::update_held`]) in each of `runs`'
+    /// group with its kept rows' values of its input plus its offset, `inputs` one per
+    /// aggregate: what merging each kept row's one-value partials in row order would leave. A
     /// scan's combiner's columns are at their widest, which hold every count up to
     /// [`MAX_COUNT`] and every `i128`.
     ///
-    /// The batch's runs of a group's rows ([`agg::runs`]) are found once, a chunk at a time,
-    /// and every input folds each chunk's runs in registers. COUNTs and integer SUMs, MINs and
-    /// MAXes of the same input fold it once between them, and each column then applies the
-    /// chunk's folds in a loop of its own. A float SUM adds in row order from the stored sum,
-    /// so its bits are merging's.
+    /// The runs go a chunk at a time, and every input folds each chunk's runs in registers.
+    /// COUNTs and integer SUMs, MINs and MAXes of the same input fold it once between them, and
+    /// each column then applies the chunk's folds in a loop of its own; an input only COUNTs
+    /// read adds each run's count to theirs in one pass ([`agg::count`]). A float SUM adds in
+    /// row order from the stored sum, so its bits are merging's.
     ///
     /// `Mismatch` as [`agg::check_inputs`], or for columns not at their widest; `Unproven` when
     /// an aggregate sharing a count has a NULL among the batch's kept rows; `Overflow` when a
@@ -1065,36 +1065,23 @@ impl Columns {
     /// Never inlined: a batch's call is nothing to its loops, and in a function of their own
     /// their registers and layout do not shift with whatever else the scan inlines.
     #[inline(never)]
-    pub(crate) fn update(
-        &mut self,
-        groups: &[u32],
-        inputs: &[(Input, i8)],
-    ) -> Result<(), AggError> {
+    pub(crate) fn update(&mut self, runs: Runs, inputs: &[(Input, i8)]) -> Result<(), AggError> {
         use Input::*;
         let (layout, stores) = (&self.layout, &mut self.stores);
         let aggs = &layout.aggs;
         agg::check_inputs(aggs, inputs)?;
-        check_present(layout, groups, inputs)?;
+        check_present(layout, runs, inputs)?;
         let integer = |agg| matches!(agg, Agg::Count | Agg::SumInt | Agg::MinInt | Agg::MaxInt);
         let shares = |b: usize, input| integer(aggs[b]) && agg::same(inputs[b].0, input);
-        let mut found = agg::runs(groups);
-        let mut chunk: [agg::Run; CHUNK] = core::array::from_fn(|_| (0, 0..0));
         let mut folds = [(0, agg::NO_INTS); CHUNK];
-        loop {
-            let mut n = 0;
-            // `zip` asks for a run only while the chunk has room.
-            for (at, run) in chunk.iter_mut().zip(found.by_ref()) {
-                (*at, n) = (run, n + 1);
-            }
-            let runs = &chunk[..n];
-            if runs.is_empty() {
-                return Ok(());
-            }
+        for runs in runs.chunks(CHUNK) {
+            let folds = &mut folds[..runs.groups.len()];
             for (a, (&agg, &(input, offset))) in aggs.iter().zip(inputs).enumerate() {
                 let floats = |rows: &mut [u64], value: &dyn Fn(usize) -> f64, present| {
                     let k = f64::from(offset);
-                    agg::floats(agg, rows, at_words, groups, runs, present, |i| value(i) + k)
+                    agg::floats(agg, rows, at_words, runs, present, |i| value(i) + k)
                 };
+                let sharing = || (a..aggs.len()).filter(|&b| shares(b, input));
                 match layout.places[a] {
                     Place::Words(_) if agg.held().is_some() => {}
                     Place::Words(c) => {
@@ -1115,19 +1102,27 @@ impl Columns {
                     }
                     // The first aggregate of an input folds it for every one.
                     _ if (0..a).any(|b| shares(b, input)) => {}
+                    _ if sharing().all(|b| aggs[b] == Agg::Count) => {
+                        for b in sharing().filter(|&b| layout.feeds_count(b)) {
+                            let Place::Count(c) = layout.places[b] else {
+                                return Err(AggError::Mismatch);
+                            };
+                            agg::count(input, runs, widest(stores, c, None)?.0)?;
+                        }
+                    }
                     _ => {
-                        let sharing = || (a..aggs.len()).filter(|&b| shares(b, input));
                         let need = sharing().fold(agg::Need::default(), |need, b| {
                             need.and(agg::Need::of(aggs[b]))
                         });
-                        agg::fold(input, need, groups, runs, &mut folds[..n]);
+                        agg::fold(input, need, runs, folds)?;
                         for b in sharing() {
-                            apply_folds(layout, stores, b, &folds[..n], inputs[b].1)?;
+                            apply_folds(layout, stores, b, folds, inputs[b].1)?;
                         }
                     }
                 }
             }
         }
+        Ok(())
     }
 
     /// Test-only: columns of `layout` at their widest holding `rows`, rows of `rw` words, as
@@ -1278,21 +1273,12 @@ fn merge_words(
 }
 
 /// `Unproven` unless each aggregate sharing a count has a value on every kept row.
-fn check_present(layout: &Layout, groups: &[u32], inputs: &[(Input, i8)]) -> Result<(), AggError> {
-    use Input::*;
-    let kept_present = |present: &[u8]| {
-        let rows = groups.iter().zip(present);
-        rows.fold(true, |all, (&g, &p)| all & ((g == NO_GROUP) | (p != 0)))
-    };
-    let proven = layout.shared.iter().all(|&a| match inputs[a].0 {
-        Rows => true,
-        Present(present)
-        | Int { present, .. }
-        | Float { present, .. }
-        | IntDict { present, .. }
-        | FloatDict { present, .. }
-        | Text { present, .. }
-        | TextDict { present, .. } => kept_present(present),
+fn check_present(layout: &Layout, runs: Runs, inputs: &[(Input, i8)]) -> Result<(), AggError> {
+    let rows = 0..runs.len();
+    let proven = layout.shared.iter().all(|&a| {
+        inputs[a].0.present().is_none_or(|present| {
+            agg::present_count(runs, rows.clone(), present) == runs.kept_count(rows.clone())
+        })
     });
     proven.then_some(()).ok_or(AggError::Unproven)
 }

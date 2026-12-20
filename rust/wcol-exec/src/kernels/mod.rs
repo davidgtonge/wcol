@@ -3,6 +3,7 @@
 
 pub mod compute;
 pub mod filter;
+#[cfg(feature = "kmeans")]
 pub mod kmeans;
 pub mod project;
 pub mod range;

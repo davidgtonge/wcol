@@ -2,6 +2,7 @@
 //! ports, and leaves its computation to kernels.
 
 pub mod finalise;
+#[cfg(feature = "kmeans")]
 pub mod iterative;
 pub mod page_copy;
 pub mod reduce;

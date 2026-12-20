@@ -1,5 +1,5 @@
-//! Execution: the stateful tasks a job's graph runs (scan, reduce, finalise, page copy,
-//! iterative), the kernels they call, the programs that configure them, the ports and spill
+//! Execution: the stateful tasks a job's graph runs (scan, reduce, finalise, page copy, and
+//! with the `kmeans` feature iterative), the kernels they call, the programs that configure them, the ports and spill
 //! protocol between a task and its host, and the Wasm exports. Tasks call kernels; kernels
 //! never call tasks.
 

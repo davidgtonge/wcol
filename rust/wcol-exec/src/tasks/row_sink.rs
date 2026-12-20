@@ -1,12 +1,11 @@
 //! Where a task's rows go: row frames for the coordinator, row frames by range, Parquet
-//! bytes, client JSON (a root on the coordinator's slot), or a resident k-means. The scan
-//! task's row output and the finaliser's row tail both write through it, so both write the
-//! same bytes for the same rows.
+//! bytes, client JSON (a root on the coordinator's slot), or a resident k-means (the `kmeans`
+//! feature). The scan task's row output and the finaliser's row tail both write through it,
+//! so both write the same bytes for the same rows.
 
 use crate::kernels::range::{split_owned_batch, RangePartitionPlan};
 #[cfg(feature = "coordinator")]
 use crate::tasks::finalise::json::{JsonSink, ResultColumn};
-use crate::tasks::iterative::ResidentExec;
 use crate::tasks::row_sink::partitioned::PartitionedParquetEncode;
 use wcol_data::catalog::CatalogColumn;
 use wcol_data::error::WcolResult;
@@ -58,7 +57,8 @@ pub(crate) enum RowSink {
     Json(JsonSink),
     /// A resident k-means, as the host loads it: the rows' features, then the
     /// moments once they end. It writes no port; the host sends it commands instead.
-    Resident(Box<ResidentExec>),
+    #[cfg(feature = "kmeans")]
+    Resident(Box<crate::tasks::iterative::ResidentExec>),
 }
 
 pub(crate) struct RangePort {
@@ -189,9 +189,10 @@ impl RowSink {
                     sent: 0,
                 }
             }
-            RowSend::Resident(config) => {
-                Self::Resident(Box::new(ResidentExec::new(config.clone())?))
-            }
+            #[cfg(feature = "kmeans")]
+            RowSend::Resident(config) => Self::Resident(Box::new(
+                crate::tasks::iterative::ResidentExec::new(config.clone())?,
+            )),
         })
     }
 
@@ -201,26 +202,8 @@ impl RowSink {
             Self::Coordinator(_) | Self::Parquet { .. } => 1,
             #[cfg(feature = "coordinator")]
             Self::Json(_) => 1,
+            #[cfg(feature = "kmeans")]
             Self::Resident(_) => 0,
-        }
-    }
-
-    /// The resident k-means the rows load into, if they stay here.
-    pub(crate) fn resident(&self) -> Option<&ResidentExec> {
-        match self {
-            Self::Resident(resident) => Some(resident),
-            Self::Coordinator(_) | Self::Ranges { .. } | Self::Parquet { .. } => None,
-            #[cfg(feature = "coordinator")]
-            Self::Json(_) => None,
-        }
-    }
-
-    pub(crate) fn resident_mut(&mut self) -> Option<&mut ResidentExec> {
-        match self {
-            Self::Resident(resident) => Some(resident),
-            Self::Coordinator(_) | Self::Ranges { .. } | Self::Parquet { .. } => None,
-            #[cfg(feature = "coordinator")]
-            Self::Json(_) => None,
         }
     }
 
@@ -230,7 +213,9 @@ impl RowSink {
     /// for Parquet, five times over as they are written ([`parquet_sink_bytes`]).
     pub(crate) fn text_copies(&self) -> usize {
         match self {
-            Self::Coordinator(_) | Self::Resident(_) => 1,
+            Self::Coordinator(_) => 1,
+            #[cfg(feature = "kmeans")]
+            Self::Resident(_) => 1,
             #[cfg(feature = "coordinator")]
             Self::Json(_) => 1,
             Self::Ranges { .. } => 2,
@@ -265,6 +250,7 @@ impl RowSink {
                 json.push(batch);
                 Ok(())
             }
+            #[cfg(feature = "kmeans")]
             Self::Resident(resident) => resident.load_batch(&batch),
         }
     }
@@ -290,6 +276,7 @@ impl RowSink {
                 json.end();
                 Ok(())
             }
+            #[cfg(feature = "kmeans")]
             Self::Resident(resident) => resident.finish_load(),
         }
     }
@@ -305,6 +292,7 @@ impl RowSink {
             Self::Parquet { bytes, sent, .. } => (*sent < bytes.len()).then_some(0),
             #[cfg(feature = "coordinator")]
             Self::Json(json) => json.pending().then_some(0),
+            #[cfg(feature = "kmeans")]
             Self::Resident(_) => None,
         }
     }
@@ -328,6 +316,28 @@ impl RowSink {
             #[cfg(feature = "coordinator")]
             Self::Json(json) if port == 0 => json.write(out),
             _ => Err(format!("the scan sends no port {port}").into()),
+        }
+    }
+}
+
+#[cfg(feature = "kmeans")]
+impl RowSink {
+    /// The resident k-means the rows load into, if they stay here.
+    pub(crate) fn resident(&self) -> Option<&crate::tasks::iterative::ResidentExec> {
+        match self {
+            Self::Resident(resident) => Some(resident),
+            Self::Coordinator(_) | Self::Ranges { .. } | Self::Parquet { .. } => None,
+            #[cfg(feature = "coordinator")]
+            Self::Json(_) => None,
+        }
+    }
+
+    pub(crate) fn resident_mut(&mut self) -> Option<&mut crate::tasks::iterative::ResidentExec> {
+        match self {
+            Self::Resident(resident) => Some(resident),
+            Self::Coordinator(_) | Self::Ranges { .. } | Self::Parquet { .. } => None,
+            #[cfg(feature = "coordinator")]
+            Self::Json(_) => None,
         }
     }
 }

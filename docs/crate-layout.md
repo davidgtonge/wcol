@@ -36,7 +36,7 @@ production lines, counted correctly.
 | `wcol-predicate` | as now, plus the plan's predicate types | Predicate vocabulary, compilation, SIMD kernels, and the operations that evaluate predicates into a selection mask |
 | `wcol-parquet` | `wcol-scanner-v2`, plus `wcol-engine` `formats/parquet/` | Read, decode and write: footer, page decode, dictionaries, row-group claims, the Parquet encoder (plain and `partitionBy`), the footer plan the planner reads |
 | `wcol-aggregate` | `wcol-reducer-v2`, plus count-distinct input hashing and the HLL estimate | Group table, aggregates, sketches, combiner, partial frames, spill and merge |
-| `wcol-exec` | `wcol-engine-v2`, plus `wcol-engine` `program/`, `spill.rs`, row kernels, k-means, the JSON writer | Tasks (scan, reduce, finalise, page copy, iterative), their state, events and backpressure; the kernels they call; task programs; transport; FFI. The finaliser chooses its output encoding: JSON and Parquet are siblings there |
+| `wcol-exec` | `wcol-engine-v2`, plus `wcol-engine` `program/`, `spill.rs`, row kernels, k-means, the JSON writer | Tasks (scan, reduce, finalise, page copy, and with the `kmeans` feature iterative), their state, events and backpressure; the kernels they call; task programs; transport; FFI. The finaliser chooses its output encoding: JSON and Parquet are siblings there |
 | `wcol-plan` | as now, minus the native runner, the frame decoder and the JSON writer | SQL → logical → physical → task graph; the output it wants, not how to encode it |
 | `wcol` | as now, plus `run_native` and `alloc_track` | Native entry point: bench and sizing binaries, the native single-thread host, integration tests |
 | `wcol-node-wasm`, `wcol-coordinator-wasm` | as now | Wasm entry points: which exports each build keeps |
@@ -128,7 +128,7 @@ re-exports in `wcol` and `wcol-plan`.
 | `program/types.rs` predicate part | ~70 | `wcol-plan`, `wcol-engine-v2` | `wcol-predicate` | `Predicate`, `Compare`, `CmpOp`, `Literal` duplicate the predicate crate's spec |
 | `spill.rs` | 95 | `wcol-engine-v2`, `wcol-plan`, `wcol-reducer` | `wcol-exec` | The task↔host spill protocol, not aggregation: the runs themselves are `wcol-reducer-v2`'s |
 | `ops/{project,sort,topk}.rs`, `ops/exchange/range_partition.rs` | 1,045 | `wcol-engine-v2` | `wcol-exec` | Row kernels the scan and finaliser run |
-| `ops/iterative*`, k-means FFI in `exec/runtime/ffi.rs` | ~1,170 | `wcol-engine-v2`, coordinator Wasm | `wcol-exec` (`kmeans` module) | The resident sink and its coordinator exports. Kept, as agreed |
+| `ops/iterative*`, k-means FFI in `exec/runtime/ffi.rs` | ~1,170 | `wcol-engine-v2`, coordinator Wasm | `wcol-exec` (`kmeans` module) | The resident sink and its coordinator exports. Kept, as agreed; since 2026-12-20 behind the optional `kmeans` feature, which only the Wasm builds turn on |
 | `exec/runtime/ffi.rs` rest, `error.rs` | ~160 | Wasm crates | `wcol-exec` | Allocation and last-error exports, beside the stream pool's own FFI |
 | `ops/query/mod.rs`, `ops/query/batch/` | 523 | `wcol-engine-v2` | `wcol-aggregate` (distinct hashing), `wcol-predicate` (filter adapter), `wcol-exec` (aggregate checks) | Count-distinct input hashing is shared by combiner and reducer config; the filter adapter shrinks to nothing once there is one predicate vocabulary |
 | `formats/parquet/alloc_track.rs` | 158 | `wcol` bench, `wcol-plan` native runner | `wcol` | A native-only allocator probe |
@@ -275,8 +275,9 @@ with no new findings. The 12 tests are ported before the deletion, so every comm
     shared wire, now including a partials' schema inputs. Its re-exports are gone.
   - Row frames and JSON: one decoder, `RowBatchWcsIngress`. The JSON writer and its export
     are in `wcol-exec` (`tasks/finalise/json.rs`, `ffi/json.rs`) behind the `coordinator`
-    feature (was `coordinator-iterative-ffi`), which also gates the K-means exports. The
-    planner keeps result column names and the finaliser's steps.
+    feature (was `coordinator-iterative-ffi`), which also gated the K-means exports until
+    2026-12-20: k-means is now the `kmeans` feature, and the coordinator's k-means exports
+    need both. The planner keeps result column names and the finaliser's steps.
   - Behaviour changes: the HLL estimate above, and row frames that do not end are refused
     where whatever whole frames arrived used to print.
   - Where this differs from the layout above:

@@ -95,6 +95,11 @@ a ClickBench checkout at the commit `clickbench/wcol` was written against:
 - The engines take turns query by query, the order rotated each query.
 - A try past `--timeout` seconds is stopped, the same for every engine, and recorded as a timeout.
   ClickBench itself has no timeout; it is recorded in each record's methodology.
+- A cgroup whose memory pressure (`memory.pressure`, `full avg10`) stays at or over 60% for 30 s is
+  thrashing: its page cache, its binary's pages among them, is reclaimed and read again, and it can
+  crawl for many minutes before the kernel's OOM killer acts. It is stopped and recorded as out of
+  memory, as systemd-oomd's defaults would stop it on a machine of that size.
+- A query ends at its first failed try; its other tries are skipped.
 
 Answers are checked against DuckDB's (`scripts/matrix/answers.ts`, `scripts/matrix/reference.ts`)
 under the oracle's rules (`scripts/clickbench-oracle.ts`): WCOL's exactly, the other engines' after

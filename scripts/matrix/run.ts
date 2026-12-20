@@ -14,8 +14,8 @@
  * (no other CI job, under `--max-foreign-cores` of CPU used outside the runner): each engine's startup, three cold starts, the
  * median kept; then each query on each engine in turn (the order rotated a query), in a fresh
  * cgroup: the data file's and the engine's pages dropped from the page cache, a server started
- * inside, then `--tries` tries, the first cold. A try past `--timeout` seconds is stopped and the
- * query's other tries skipped. Each answer is checked against DuckDB's (`answers.ts`).
+ * inside, then `--tries` tries, the first cold. A try past `--timeout` seconds, or thrashing
+ * (`PRESSURE_LIMIT`), is stopped; a query ends at its first failed try. Each answer is checked against DuckDB's (`answers.ts`).
  */
 import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
@@ -207,14 +207,31 @@ function start(cgroup: string, invocation: Invocation, timeout: number | null): 
   return { done, pid: () => child.pid };
 }
 
+/** systemd-oomd's defaults: a cgroup whose memory pressure stays at or over 60% for 30 s is
+ * thrashing, its page cache (its binary's pages too) reclaimed and read again, and is killed. A
+ * machine with that much memory and no swap would stop it so; left alone it can crawl for many
+ * minutes before the kernel's OOM killer acts. */
+const PRESSURE_LIMIT = 60;
+const PRESSURE_SECONDS = 30;
+
 /** What a measurement's watcher saw while it ran: memory every 50 ms (a query shorter than that
- * may show none: its peak RSS and the cgroup's peak still count it), the spill directory and the
- * disk every second, other CI jobs every two. */
-type Watch = { anon: number; file: number; spill: number; jobs: number; diskStop: string | null; stop: () => void };
+ * may show none: its peak RSS and the cgroup's peak still count it), the spill directory, the
+ * disk and memory pressure every second, other CI jobs every two. `stopped` says why the watcher
+ * killed the cgroup's processes, if it did. */
+type Watch = { anon: number; file: number; spill: number; jobs: number; stopped: string | null; stop: () => void };
+
+/** The cgroup's `full` memory pressure over the last 10 s, in percent. */
+const pressure = (cgroup: string) => Number(/full avg10=([\d.]+)/.exec(fs.readFileSync(path.join(cgroup, "memory.pressure"), "utf8"))?.[1] ?? 0);
 
 function watch(cgroup: string, spill: string): Watch {
-  const seen: Watch = { anon: 0, file: 0, spill: 0, jobs: 0, diskStop: null, stop: () => undefined };
+  const seen: Watch = { anon: 0, file: 0, spill: 0, jobs: 0, stopped: null, stop: () => undefined };
+  const kill = (why: string) => {
+    if (seen.stopped !== null) return;
+    seen.stopped = why;
+    fs.writeFileSync(path.join(cgroup, "cgroup.kill"), "1");
+  };
   let ticks = 0;
+  let pressured = 0;
   const timer = setInterval(() => {
     ticks += 1;
     try {
@@ -226,9 +243,10 @@ function watch(cgroup: string, spill: string): Watch {
     }
     if (ticks % 20 === 0) {
       seen.spill = Math.max(seen.spill, allocated(spill));
-      if (freeGib() < minFreeGib && seen.diskStop === null) {
-        seen.diskStop = `disk-limited: its spill took free disk under ${minFreeGib} GiB, so it was stopped`;
-        fs.writeFileSync(path.join(cgroup, "cgroup.kill"), "1");
+      if (freeGib() < minFreeGib) kill(`disk-limited: its spill took free disk under ${minFreeGib} GiB, so it was stopped`);
+      pressured = pressure(cgroup) >= PRESSURE_LIMIT ? pressured + 1 : 0;
+      if (pressured >= PRESSURE_SECONDS) {
+        kill(`out of memory: thrashing, its memory pressure at or over ${PRESSURE_LIMIT}% for ${PRESSURE_SECONDS} s, so it was stopped as systemd-oomd would`);
       }
     }
     if (ticks % 40 === 0) seen.jobs = Math.max(seen.jobs, runnerJobs());
@@ -289,7 +307,8 @@ async function startup(spec: Spec, config: Config): Promise<number | null> {
 const NOTES =
   "scripts/matrix/run.ts: a hard cgroup v2 limit on memory (no swap) and a cpuset around every engine process, the page cache " +
   "charged to it; the engine's own budget a fraction of the limit; ClickBench's tries, the first cold (the data file's and " +
-  "engine's pages dropped from the page cache, a server restarted), a new process a try for embedded engines.";
+  "engine's pages dropped from the page cache, a server restarted), a new process a try for embedded engines; a query ends at its " +
+  "first failed try; a cgroup at 60% memory pressure for 30 s is stopped as out of memory, as systemd-oomd would.";
 
 async function measure(spec: Spec, config: Config, query: number, startupMs: number | null): Promise<Result> {
   const date = new Date().toISOString();
@@ -313,13 +332,14 @@ async function measure(spec: Spec, config: Config, query: number, startupMs: num
     server = up.server;
     if (up.readyMs === null) serverWhy = "the server did not answer within 120 s of starting";
   }
+  // A query ends at its first failed try: the others are skipped.
   for (let at = 0; at < tries; at++) {
-    if (serverWhy !== null) {
-      outcomes.push({ kind: "failed", why: serverWhy });
+    if (outcomes.some((one) => one.kind !== "ok")) {
+      outcomes.push({ kind: "skipped" });
       continue;
     }
-    if (outcomes.some((one) => one.kind === "timeout") || seen.diskStop !== null) {
-      outcomes.push({ kind: "skipped" });
+    if (serverWhy !== null) {
+      outcomes.push({ kind: "failed", why: serverWhy });
       continue;
     }
     const ran = await start(cgroup, spec.query(sql, config.settings), timeoutMs).done;
@@ -329,8 +349,8 @@ async function measure(spec: Spec, config: Config, query: number, startupMs: num
       outcomes.push({ kind: "timeout", why: `try ${at + 1} over ${timeoutMs / 1000} s` });
       continue;
     }
-    if (seen.diskStop !== null) {
-      outcomes.push({ kind: "failed", why: seen.diskStop });
+    if (seen.stopped !== null) {
+      outcomes.push({ kind: "failed", why: seen.stopped });
       continue;
     }
     const outcome = spec.parse(ran.status, ran.stdout, ran.stderr);

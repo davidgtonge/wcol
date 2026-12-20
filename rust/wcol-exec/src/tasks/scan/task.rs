@@ -446,7 +446,8 @@ impl ScanTask {
         let written = match &mut self.output {
             Output::Rows(rows) => rows.sink.write(port, out).map(Written::Bytes),
             Output::Combine(combines) => {
-                // Forwarded rows are read where they lie: the batch is still lent.
+                // Forwarded rows are read where they lie: the batch is still lent, with the
+                // columns computed for it, which an aggregate may read.
                 let mut views = emptied_views(mem::take(&mut self.views));
                 let batch = match combines.needs_rows(port) {
                     true => self
@@ -456,7 +457,12 @@ impl ScanTask {
                         .map(|(batch, _)| batch),
                     false => None,
                 };
-                let written = combines.write(port, out, batch.as_ref());
+                let written = match batch {
+                    Some(batch) => with_computed(&batch, &mut self.computing, |batch| {
+                        combines.write(port, out, Some(batch))
+                    }),
+                    None => combines.write(port, out, None),
+                };
                 self.views = emptied_views(views);
                 written
             }

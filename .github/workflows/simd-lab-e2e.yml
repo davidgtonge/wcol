@@ -1,0 +1,117 @@
+name: SIMD lab e2e
+
+# Experiment, not for merge: the Snappy decoder end to end, on the queries that decode the most
+# string pages, full hits, interleaved on one runner (scripts/simd-lab/abn.py). native_bench built
+# with main's codec.rs (v11) by stable 1.94.0 and by nightly-2026-05-01; with the `ov` variant's
+# (scripts/simd-lab/src/ov.rs) by stable 1.94.0; and this branch's, with `simd` (ov's fast loop
+# and the byte-shuffle short copy), by nightly-2026-05-01. Runs on a push to nightly-simd-lab
+# whose commit message says [e2e].
+on:
+  push:
+    branches: [nightly-simd-lab]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: build (${{ matrix.arch }}, ${{ matrix.build }})
+    if: contains(github.event.head_commit.message, '[e2e]')
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x86-64, arm64]
+        build: [v11, nightly, ov, simd]
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain
+        run: |
+          features=native,alloc-track-native
+          case "${{ matrix.build }}" in
+            v11) tc=1.94.0; codec=base_codec.rs ;;
+            nightly) tc=nightly-2026-05-01; codec=base_codec.rs ;;
+            ov) tc=1.94.0; codec=ov.rs ;;
+            simd) tc=nightly-2026-05-01; features=$features,simd ;;
+          esac
+          if [ -n "${codec:-}" ]; then cp "scripts/simd-lab/src/$codec" rust/wcol-parquet/src/codec.rs; fi
+          git diff --stat
+          rustup toolchain install "$tc" --profile minimal
+          echo "TC=$tc" >> "$GITHUB_ENV"
+          echo "FEATURES=$features" >> "$GITHUB_ENV"
+      - uses: Swatinem/rust-cache@v2
+        if: matrix.build == 'v11' || matrix.build == 'ov'
+        with:
+          workspaces: rust
+          shared-key: native-bench-${{ matrix.arch }}
+          save-if: false
+      - name: Build native_bench
+        working-directory: rust
+        run: |
+          start=$(date +%s)
+          cargo "+$TC" build --release -p wcol --features "$FEATURES" --bin native_bench
+          mkdir -p ../out
+          cp target/release/native_bench "../out/nb-${{ matrix.build }}"
+          { rustc "+$TC" -vV; echo "features $FEATURES"; echo "build s $(( $(date +%s) - start ))"; ls -l target/release/native_bench; } | tee "../out/rustc-${{ matrix.build }}.txt"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: e2e-nb-${{ matrix.arch }}-${{ matrix.build }}
+          path: out/
+
+  ab:
+    name: interleaved (${{ matrix.arch }})
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: x86-64
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 240
+    env:
+      HITS_URL: https://datasets.clickhouse.com/hits_compatible/hits.parquet
+    steps:
+      - uses: actions/checkout@v4
+      - name: Machine
+        run: |
+          mkdir -p ab-out
+          { nproc; free -g; lscpu; uname -a; } | tee ab-out/machine.txt
+          lscpu | grep 'Model name'
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: e2e-nb-${{ matrix.arch }}-*
+          path: ${{ runner.temp }}/bins
+          merge-multiple: true
+      - name: Binaries
+        run: |
+          chmod +x "$RUNNER_TEMP"/bins/nb-*
+          cat "$RUNNER_TEMP"/bins/rustc-*.txt | tee ab-out/builds.txt
+      - name: Full hits
+        run: |
+          curl -fsSL --retry 5 --retry-all-errors -o "$RUNNER_TEMP/hits.parquet" "$HITS_URL"
+          stat -c %s "$RUNNER_TEMP/hits.parquet"
+      - name: Interleaved runs
+        env:
+          QUERIES: Q10,Q11,Q12,Q13,Q14,Q19,Q20,Q21,Q22,Q23,Q24,Q25,Q26,Q27,Q28,Q29,Q33,Q34,Q36,Q42
+          HITS: ${{ runner.temp }}/hits.parquet
+          WCOL_QUERIES: scripts/clickbench-queries.tsv
+          ROUNDS: 3
+          RUNS: 3
+          THREADS: 4
+          # The bench workflow's budget.
+          MEM_GIB: 12
+          OUT: ab-out/ab.jsonl
+        run: |
+          b="$RUNNER_TEMP/bins"
+          mkdir -p "$RUNNER_TEMP/spill"
+          SIDES="v11=$b/nb-v11,nightly=$b/nb-nightly,ov=$b/nb-ov,simd=$b/nb-simd" \
+            TMPDIR="$RUNNER_TEMP/spill" python3 scripts/simd-lab/abn.py | tee ab-out/ab.txt
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: e2e-${{ matrix.arch }}
+          path: ab-out/

@@ -1,0 +1,111 @@
+name: SIMD lab decode
+
+# Experiment, not for merge: WCOL's Snappy page decoder (v11, on main) against variants of it
+# (scripts/simd-lab), the `snap` and `minlz` crates, and Google's C++ snappy built with g++ and
+# clang++, on pages of full hits, timed per core and counted with perf stat on x86-64 and arm64.
+# The harness is built twice: by stable 1.94.0, and by nightly-2026-05-01 with `simd` (the
+# shuffle variant, and the crate's codec with its `simd` feature as `wcol`). C++ snappy is in
+# both, the same code, to set the two processes side by side. Runs on a push to
+# nightly-simd-lab whose commit message says [decode].
+on:
+  push:
+    branches: [nightly-simd-lab]
+
+permissions:
+  contents: read
+
+env:
+  SNAPPY_TAG: 1.3.1
+  HITS_URL: https://datasets.clickhouse.com/hits_compatible/hits.parquet
+  COLUMNS: URL,Referer,Title,SearchPhrase,UserID,EventTime,WatchID,ClientIP,RegionID
+  # Row groups, spread evenly over the file's 226.
+  GROUPS: 8
+  STABLE_DECODERS: base,ov,nt,u2,snap,minlz,cpp-gcc,cpp-clang
+  SIMD_DECODERS: base,ov,sh,wcol,cpp-clang
+  PERF_COLUMNS: URL Title SearchPhrase EventTime
+
+jobs:
+  decoders:
+    name: decoders (${{ matrix.arch }})
+    if: contains(github.event.head_commit.message, '[decode]')
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: x86-64
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - name: Machine
+        run: |
+          mkdir -p lab-out
+          { nproc; free -g; lscpu; uname -a; } | tee lab-out/machine.txt
+          lscpu | grep 'Model name'
+      - name: Compilers and perf
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang "linux-tools-$(uname -r)" linux-tools-common || sudo apt-get install -y -qq clang linux-tools-generic || true
+          sudo sysctl -w kernel.perf_event_paranoid=-1 || true
+          rustup toolchain install 1.94.0 --profile minimal
+          rustup toolchain install nightly-2026-05-01 --profile minimal
+          { g++ --version | head -1; clang++ --version | head -1; rustc +1.94.0 -vV; rustc +nightly-2026-05-01 -vV; perf --version || echo "no perf"; } | tee lab-out/versions.txt
+      - name: Google snappy
+        run: git clone -q --depth 1 -b "$SNAPPY_TAG" https://github.com/google/snappy "$RUNNER_TEMP/snappy"
+      - name: Build (stable, then nightly with simd)
+        working-directory: scripts/simd-lab
+        env:
+          SNAPPY_CXX: g++,clang++
+        run: |
+          export SNAPPY_SRC="$RUNNER_TEMP/snappy"
+          cargo +1.94.0 build --release --locked
+          cp target/release/simd-lab "$RUNNER_TEMP/lab-stable"
+          cargo +nightly-2026-05-01 build --release --locked --features simd
+          cp target/release/simd-lab "$RUNNER_TEMP/lab-simd"
+          "$RUNNER_TEMP/lab-stable" decoders
+          "$RUNNER_TEMP/lab-simd" decoders
+      - name: Pages from the cache
+        id: pages
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/pages
+          # Bump with COLUMNS or GROUPS.
+          key: simd-lab-pages-v1-g8-9cols
+      - name: Pages from full hits
+        if: steps.pages.outputs.cache-hit != 'true'
+        run: |
+          curl -fsSL --retry 5 --retry-all-errors -o "$RUNNER_TEMP/hits.parquet" "$HITS_URL"
+          "$RUNNER_TEMP/lab-stable" extract "$RUNNER_TEMP/hits.parquet" "$RUNNER_TEMP/pages" "$COLUMNS" "$GROUPS"
+          rm "$RUNNER_TEMP/hits.parquet"
+      - name: Stats
+        run: |
+          "$RUNNER_TEMP/lab-stable" stats "$RUNNER_TEMP/pages" "$COLUMNS" | tee lab-out/stats.jsonl
+      # Every decoder against main's on every page (pages rejected, pages that differ), then the
+      # timing of those that decode them all. The two builds alternate, twice each.
+      - name: Time (GB/s per core, decoders interleaved)
+        run: |
+          for round in 1 2; do
+            taskset -c 1 "$RUNNER_TEMP/lab-stable" run "$RUNNER_TEMP/pages" "$COLUMNS" "$STABLE_DECODERS" 7 | sed "s/^{/{\"build\":\"stable\",\"round\":$round,/" | tee -a lab-out/timing.jsonl
+            taskset -c 1 "$RUNNER_TEMP/lab-simd" run "$RUNNER_TEMP/pages" "$COLUMNS" "$SIMD_DECODERS" 7 | sed "s/^{/{\"build\":\"simd\",\"round\":$round,/" | tee -a lab-out/timing.jsonl
+          done
+      - name: perf stat
+        run: |
+          : > lab-out/perf.csv
+          specs="stable:none $(tr ',' '\n' <<< "$STABLE_DECODERS" | sed 's/^/stable:/') simd:none $(tr ',' '\n' <<< "$SIMD_DECODERS" | sed 's/^/simd:/')"
+          for c in $PERF_COLUMNS; do
+            for spec in $specs; do
+              b=${spec%%:*} d=${spec#*:}
+              taskset -c 1 perf stat -x, -e instructions:u,cycles:u,branches:u,branch-misses:u -o "$RUNNER_TEMP/p.csv" \
+                "$RUNNER_TEMP/lab-$b" run "$RUNNER_TEMP/pages" "$c" "$d" 3 nocheck > "$RUNNER_TEMP/p.json" || true
+              grep -v '^#' "$RUNNER_TEMP/p.csv" | grep . | sed "s/^/$c,$b,$d,/" >> lab-out/perf.csv
+            done
+          done
+          head -40 lab-out/perf.csv
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: decode-${{ matrix.arch }}
+          path: lab-out/

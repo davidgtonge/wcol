@@ -1,0 +1,29 @@
+# Snappy decoder lab (experiment, not for merge): WCOL's page decoder and variants of it, against
+# Google's C++ snappy, the `snap` crate and `minlz`, on pages extracted from a Parquet file. Its
+# own workspace, so the engine's never sees it. `simd` (nightly) builds the variants that use
+# `std::simd` and the crate's codec with its `simd` feature.
+[package]
+name = "simd-lab"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[features]
+simd = ["wcol-parquet/simd"]
+
+[dependencies]
+wcol-parquet = { path = "../../rust/wcol-parquet", default-features = false }
+snap = "1.1"
+# no_std + alloc, and only its S2 (Snappy-compatible) codec.
+minlz = { version = "=1.2.3", default-features = false, features = ["s2"] }
+
+[build-dependencies]
+cc = "1.2"
+
+# As the engine's release build: fat LTO, one codegen unit; line tables for cachegrind.
+[profile.release]
+lto = "fat"
+codegen-units = 1
+debug = "line-tables-only"

@@ -601,8 +601,8 @@ fn converted(code: i32, precision: Option<i32>, scale: Option<i32>) -> Logical {
         4 => Logical::Enum,
         // A missing precision is no precision a DECIMAL can have.
         5 => Logical::Decimal {
-            precision: precision.unwrap_or(0),
-            scale: scale.unwrap_or(0),
+            precision: digits(precision.unwrap_or(0)),
+            scale: digits(scale.unwrap_or(0)),
         },
         6 => Logical::Date,
         7 => time(TimeUnit::Millis),
@@ -676,7 +676,16 @@ fn decimal(reader: &mut Reader<'_>) -> Result<Option<Logical>, FooterError> {
     }
     Ok(precision
         .zip(scale)
-        .map(|(precision, scale)| Logical::Decimal { precision, scale }))
+        .map(|(precision, scale)| Logical::Decimal {
+            precision: digits(precision),
+            scale: digits(scale),
+        }))
+}
+
+/// A DECIMAL's precision or scale as [`Logical::Decimal`] keeps it: one past a byte, or below
+/// 0, as `u8::MAX`, which no DECIMAL WCOL reads has.
+fn digits(value: i32) -> u8 {
+    u8::try_from(value).unwrap_or(u8::MAX)
 }
 
 /// A TIME's or TIMESTAMP's unit (2, a union of empty structs) and whether it is adjusted to
@@ -1393,6 +1402,17 @@ mod tests {
             scale: 2,
         };
         assert_eq!(logical(decimal), want);
+        // Past a byte, or below 0, a precision or scale reads as one no DECIMAL has.
+        let unread = |w: &mut Writer<SliceSink<'_>>| {
+            w.field_i32(6, 5)?;
+            w.field_i32(7, -1)?;
+            w.field_i32(8, 300)
+        };
+        let want = L::Decimal {
+            precision: u8::MAX,
+            scale: u8::MAX,
+        };
+        assert_eq!(logical(unread), want);
         assert_eq!(logical(|_| Ok(())), L::None);
     }
 

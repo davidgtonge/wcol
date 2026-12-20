@@ -138,8 +138,8 @@ impl<'a> PlanCursor<'a> {
                 signed: flag(self.u8()?)?,
             },
             11 => Logical::Decimal {
-                precision: i32::from_le_bytes(self.array()?),
-                scale: i32::from_le_bytes(self.array()?),
+                precision: self.u8()?,
+                scale: self.u8()?,
             },
             12 => Logical::Time {
                 unit: unit(self.u8()?)?,
@@ -210,11 +210,7 @@ fn encode_logical(out: &mut Vec<u8>, logical: Logical) {
         Logical::Interval => out.push(8),
         Logical::Date => out.push(9),
         Logical::Integer { bits, signed } => out.extend_from_slice(&[10, bits, u8::from(signed)]),
-        Logical::Decimal { precision, scale } => {
-            out.push(11);
-            out.extend_from_slice(&precision.to_le_bytes());
-            out.extend_from_slice(&scale.to_le_bytes());
-        }
+        Logical::Decimal { precision, scale } => out.extend_from_slice(&[11, precision, scale]),
         Logical::Time { unit: u, utc } => out.extend_from_slice(&[12, unit(u), u8::from(utc)]),
         Logical::Timestamp { unit: u, utc } => {
             out.extend_from_slice(&[13, unit(u), u8::from(utc)]);
@@ -303,7 +299,7 @@ mod tests {
             },
             Logical::Decimal {
                 precision: 18,
-                scale: -3,
+                scale: u8::MAX,
             },
             Logical::Time {
                 unit: TimeUnit::Nanos,

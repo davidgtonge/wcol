@@ -372,23 +372,34 @@ export function chartD(points: readonly Point[]): Chart | null {
   parts.push(legend.svg);
   top = legend.height + 8;
   for (const { metric, rows } of metrics) {
-    const groups = [...groupBy(rows, configKey)].sort(([a], [b]) => (a < b ? -1 : 1));
+    // By machine, then CPUs, then memory, smallest first.
+    const order = ({ wcol }: Speedup) => [wcol.label, wcol.arch, wcol.cpu_model, String(wcol.vcpus ?? 0).padStart(4, "0"), String(wcol.memory_bytes ?? 0).padStart(16, "0")].join(" ");
+    const groups = [...groupBy(rows, configKey)].sort(([, a], [, b]) => (order(a[0]!) < order(b[0]!) ? -1 : 1));
     parts.push(text(20, top + 14, metric === "hot" ? "Hot: each query's fastest hot try" : "Cold: each query's first try, its page cache emptied", { weight: 600, size: 12 }));
     top += 24;
-    const bottom = top + groups.length * 22;
+    const rowH = 32;
+    const bottom = top + groups.length * rowH;
     parts.push(
       ...x.ticks.map((tick) => `<line class="${tick === 1 ? "ref" : "grid"}" x1="${n(x.at(tick))}" x2="${n(x.at(tick))}" y1="${top}" y2="${bottom}"/>` + text(x.at(tick), bottom + 14, x.format(tick), { cls: "ink2", size: 10, anchor: "middle" })),
       text(x.at(1) - 6, bottom + 28, "← other engine faster", { cls: "ink2", size: 10, anchor: "end" }),
       text(x.at(1) + 6, bottom + 28, "WCOL faster →", { cls: "ink2", size: 10 }),
     );
     groups.forEach(([label, group], at) => {
-      const y = top + at * 22 + 11;
+      const y = top + at * rowH + rowH / 2;
       parts.push(`<line class="grid" x1="${labelW}" x2="${WIDTH - 60}" y1="${n(y)}" y2="${n(y)}"/>`);
       parts.push(text(labelW - 10, y + 4, label.length > 84 ? `${label.slice(0, 83)}…` : label, { cls: "ink2", size: 10, anchor: "end" }));
-      for (const speedup of group.sort((a, b) => ENGINE_ORDER.indexOf(a.other.engine) - ENGINE_ORDER.indexOf(b.other.engine))) {
+      // Value labels above the line, or below where the one above would overlap its neighbour;
+      // where both would, moved right of the nearer one.
+      const laneEnds = [-Infinity, -Infinity];
+      for (const speedup of [...group].sort((a, b) => a.geomean - b.geomean)) {
         const tip = `${speedup.wcol.label} against ${speedup.other.label}: ${speedup.geomean.toFixed(2)}× over ${speedup.queries} queries${speedup.full ? " (full workload)" : " (common queries only)"}`;
+        const value = `${speedup.geomean.toFixed(2)}×${speedup.full ? "" : ` n=${speedup.queries}`}`;
+        const free = laneEnds.findIndex((end) => x.at(speedup.geomean) + 7 >= end + 4);
+        const lane = free === -1 ? laneEnds.indexOf(Math.min(...laneEnds)) : free;
+        const start = Math.max(x.at(speedup.geomean) + 7, laneEnds[lane]! + 4);
+        laneEnds[lane] = start + value.length * 5.6;
         parts.push(marker(speedup.other.engine, x.at(speedup.geomean), y, speedup.full, tip));
-        parts.push(text(x.at(speedup.geomean) + 8, y - 4, `${speedup.geomean.toFixed(2)}×${speedup.full ? "" : ` n=${speedup.queries}`}`, { size: 9.5 }));
+        parts.push(text(start, lane === 0 ? y - 5 : y + 12, value, { size: 9.5 }));
       }
     });
     top = bottom + 40;

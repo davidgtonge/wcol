@@ -121,8 +121,10 @@ export type Result = {
   readonly spill_read_bytes: number | null;
   readonly spill_peak_bytes: number | null;
   /** The engine's own spill counters, from a run apart from the timed tries in the same limits
-   * (WCOL: `native_bench`'s, summed over its reducers): bytes written to runs and read back,
-   * runs written, and partitions that filled the table when read back and were split again.
+   * (WCOL: `native_bench`'s, summed over its reducers): bytes spilled to runs and read back
+   * (WCOL's count both include the blocks it kept in memory rather than wrote, so they can
+   * exceed what reached the disk, `spill_written_bytes`), runs written, and partitions that
+   * filled the table when read back and were split again.
    * `null` where the engine does not count them, or that run did not finish. */
   readonly engine_spill_written_bytes: number | null;
   readonly engine_spill_read_bytes: number | null;

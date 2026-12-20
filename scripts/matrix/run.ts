@@ -519,7 +519,7 @@ for (const vcpus of vcpuCounts) {
             ` spill ${((result.spill_peak_bytes ?? 0) / 2 ** 20).toFixed(0)} MiB` +
             (result.engine_spill_written_bytes === null
               ? ""
-              : ` (wrote ${(result.engine_spill_written_bytes / 2 ** 20).toFixed(0)} MiB in ${result.engine_spill_runs} runs, read ${((result.engine_spill_read_bytes ?? 0) / 2 ** 20).toFixed(0)} MiB, ${result.engine_spill_splits} splits)`) +
+              : ` (spilled ${(result.engine_spill_written_bytes / 2 ** 20).toFixed(0)} MiB in ${result.engine_spill_runs} runs, read ${((result.engine_spill_read_bytes ?? 0) / 2 ** 20).toFixed(0)} MiB, ${result.engine_spill_splits} splits)`) +
             ` elsewhere ${result.foreign_cpu_cores} cores${result.disturbed ? " DISTURBED" : ""}` +
             (result.why && result.status !== "ok" ? `  ${result.why.replaceAll("\n", " ").slice(0, 160)}` : ""),
         );

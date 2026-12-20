@@ -87,9 +87,10 @@ data file, so they are not recorded.
 The engine's own spill counters (schema 2, `engine_spill_*`): for WCOL, given `--wcol-bench`, one
 more run of each query that ran, after its tries and untimed, through `native_bench` from the same
 commit in a fresh cgroup with the same limits, threads, scans and budget. It records the bytes its
-reducers wrote to spill runs and read back, the runs written, and the partitions that filled the
-table when read back and were split again (`SpillStats::split`): spill amplification, which the
-spill directory's size does not show. `null` for an engine that does not count them, a record
+reducers spilled to runs and read back (both including the blocks WCOL kept in memory rather than
+wrote, so they can exceed the process's disk writes), the runs written, and the partitions that
+filled the table when read back and were split again (`SpillStats::split`): spill amplification,
+which the spill directory's size does not show. `null` for an engine that does not count them, a record
 from before schema 2, or a spill run that did not finish.
 
 ## Method

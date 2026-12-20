@@ -128,9 +128,10 @@ function spillCounters(group: readonly Point[]): string[] {
   if (rows.length === 0) return [];
   return [
     "**Spill amplification**: the engine's own spill counters, from one more run of each query that ran in the same limits",
-    "(written and read back by its reducers, runs written, and partitions that filled the table when read back and split again).",
+    "(bytes its reducers spilled and read back, blocks kept in memory included; runs written; and partitions that filled the table",
+    "when read back and split again). The spill directory's peak is the most it held on disk at once.",
     "",
-    "| Engine | Memory | Query | Hot | Written | Read back | Runs | Splits | Spill directory peak |",
+    "| Engine | Memory | Query | Hot | Spilled | Read back | Runs | Splits | Spill directory peak |",
     "|---|--:|--:|--:|--:|--:|--:|--:|--:|",
     ...rows.map(({ label, memory, record, written }) => {
       const hot = hotMs(record);

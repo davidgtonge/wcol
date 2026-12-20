@@ -7,7 +7,7 @@ limits. Every chart and table below is drawn from the recorded results only; how
 [docs/matrix.md](../docs/matrix.md). Memory is a hard cgroup limit where marked so (filled markers), and otherwise only the
 engine's own budget, which is not a limit (hollow markers, `budget`).
 
-3812 records from 14 runs: 5 execution failure, 10 incorrect answer, 68 not run, 3498 ok, 106 out of memory, 125 planning refusal.
+3825 records from 16 runs: 5 execution failure, 10 incorrect answer, 68 not run, 3511 ok, 106 out of memory, 125 planning refusal.
 
 Columns: *Completed* counts queries that gave an answer within the limits (and how many answers were checked and found to match
 DuckDB's reference; an answer that differs is listed under *Not completed* as an incorrect answer, its time still counted, since
@@ -28,12 +28,25 @@ ClickHouse here is 27.1.1.1029, the master build ClickHouse's installer fetched 
 does) when the box was set up; `cold-bench.yml` and `scripts/matrix/setup.sh` pin the 26.12.1.2964 release. Later runs on this
 box keep 27.1.1.1029, so that they compare with these.
 
+WCOL be427e7a's Q16, Q18 and Q32–Q34 at 1 and 2 GiB were run again with its own spill counters (run
+hetzner-ax41-2026-12-20T12-20, and hetzner-ax41-2026-12-20T13-12 for the three at 1 GiB that another workload on the box
+disturbed); a query's later undisturbed record replaces its earlier one. Their times moved by up to 3× between runs (Q32 at
+1 GiB: 31–36 s hot before, 18.5 s in the rerun, its cold try 9.4 s) while the counters did not: spilled time under a hard
+limit depends on how much of the spill the page cache, charged to the same limit, still holds when it is read back.
+
+Where WCOL be427e7a was stopped for memory at 256 and 512 MiB, its own count stayed within its budget: run again under a
+limit half as large again, its live heap peaked at 149–179 MiB and its reservations at 155–184 MiB of a 192 MiB budget (356
+and 368 MiB of 384 for Q35 at 512 MiB), while the cgroup's anonymous memory reached 278–361 MiB (537 MiB). The 100–200 MiB
+WCOL does not count is its process (about 25 MiB), the allocator's freed but not yet returned pages, and transparent huge
+pages, which this box has set to `always`: with them disabled for the process, Q30's resident peak fell from 320–330 MiB to
+243–252 MiB at the same 170 MiB live heap.
+
 **At a glance, x86-64 · 4 cores**: queries that ran within each memory limit, and the total hot time where all 43 did.
 
 | Engine | 256 MiB | 512 MiB | 1 GiB | 2 GiB | 4 GiB | 8 GiB |
 |---|--:|--:|--:|--:|--:|--:|
 | WCOL 4319bea7 | 9/43 | 24/43 | **43**, 311 s | **43**, 165 s | **43**, 79.8 s | **43**, 53.0 s |
-| WCOL be427e7a | 25/43 | 41/43 | **43**, 251 s | **43**, 150 s |  |  |
+| WCOL be427e7a | 25/43 | 41/43 | **43**, 256 s | **43**, 145 s |  |  |
 | DuckDB v2.0.1 | 20/43 | 39/43 | 42/43 | **43**, 237 s | **43**, 149 s | **43**, 64.8 s |
 | ClickHouse 27.1.1.1029 | 1/43 | 37/43 | **43**, 172 s | **43**, 151 s | **43**, 67.0 s | **43**, 30.1 s |
 
@@ -56,14 +69,14 @@ box keep 27.1.1.1029, so that they compare with these.
 |---|---|---|---|---|--:|--:|--:|--:|--:|--:|--:|---|
 | x86-64 | AMD Ryzen 5 3600 | 4 cores | 256 MiB | ClickHouse 27.1.1.1029 | 1/43 | 1.0 ms | 26 ms | 281 ms | 222 MiB | 101 MiB | 4319bea7: 0.98× (1 common), be427e7a: 0.99× (1 common) | 41 out of memory, 1 execution failure |
 | x86-64 | AMD Ryzen 5 3600 | 4 cores | 512 MiB | ClickHouse 27.1.1.1029 | 37/43 (34 verified) | 104 s | 106 s | 267 ms | 432 MiB | 2.4 GiB | 4319bea7: 1.22× (22 common), be427e7a: 1.15× (35 common) | 6 out of memory, 2 incorrect answer |
-| x86-64 | AMD Ryzen 5 3600 | 4 cores | 1 GiB | ClickHouse 27.1.1.1029 | 43/43 (40 verified) | 172 s | 183 s | 263 ms | 635 MiB | 2.1 GiB | 4319bea7: 1.25×, be427e7a: 1.41× | 2 incorrect answer |
+| x86-64 | AMD Ryzen 5 3600 | 4 cores | 1 GiB | ClickHouse 27.1.1.1029 | 43/43 (40 verified) | 172 s | 183 s | 263 ms | 635 MiB | 2.1 GiB | 4319bea7: 1.25×, be427e7a: 1.44× | 2 incorrect answer |
 | x86-64 | AMD Ryzen 5 3600 | 4 cores | 2 GiB | ClickHouse 27.1.1.1029 | 43/43 (40 verified) | 151 s | 159 s | 271 ms | 1.0 GiB | 1.9 GiB | 4319bea7: 1.46×, be427e7a: 1.50× | 2 incorrect answer |
 | x86-64 | AMD Ryzen 5 3600 | 4 cores | 4 GiB | ClickHouse 27.1.1.1029 | 43/43 (40 verified) | 67.0 s | 83.4 s | 259 ms | 2.1 GiB | 2.0 GiB | 4319bea7: 0.66× | 2 incorrect answer |
 | x86-64 | AMD Ryzen 5 3600 | 4 cores | 8 GiB | ClickHouse 27.1.1.1029 | 43/43 (40 verified) | 30.1 s | 41.8 s | 271 ms | 3.8 GiB | 1.9 GiB | 4319bea7: 0.57× | 2 incorrect answer |
 | x86-64 | AMD Ryzen 5 3600 | 4 cores | 256 MiB | DuckDB v2.0.1 | 20/43 (19 verified) | 4.64 s | 5.06 s | 110 ms | 253 MiB | 639 MiB | 4319bea7: 2.78× (9 common), be427e7a: 2.27× (18 common) | 23 out of memory |
 | x86-64 | AMD Ryzen 5 3600 | 4 cores | 512 MiB | DuckDB v2.0.1 | 39/43 (38 verified) | 141 s | 164 s | 112 ms | 498 MiB | 3.8 GiB | 4319bea7: 1.65× (24 common), be427e7a: 1.75× (37 common) | 4 out of memory |
-| x86-64 | AMD Ryzen 5 3600 | 4 cores | 1 GiB | DuckDB v2.0.1 | 42/43 (41 verified) | 226 s | 236 s | 110 ms | 959 MiB | 3.8 GiB | 4319bea7: 1.67× (42 common), be427e7a: 1.87× (42 common) | 1 out of memory |
-| x86-64 | AMD Ryzen 5 3600 | 4 cores | 2 GiB | DuckDB v2.0.1 | 43/43 (42 verified) | 237 s | 237 s | 105 ms | 1.7 GiB | 3.3 GiB | 4319bea7: 1.75×, be427e7a: 1.81× |  |
+| x86-64 | AMD Ryzen 5 3600 | 4 cores | 1 GiB | DuckDB v2.0.1 | 42/43 (41 verified) | 226 s | 236 s | 110 ms | 959 MiB | 3.8 GiB | 4319bea7: 1.67× (42 common), be427e7a: 1.93× (42 common) | 1 out of memory |
+| x86-64 | AMD Ryzen 5 3600 | 4 cores | 2 GiB | DuckDB v2.0.1 | 43/43 (42 verified) | 237 s | 237 s | 105 ms | 1.7 GiB | 3.3 GiB | 4319bea7: 1.75×, be427e7a: 1.80× |  |
 | x86-64 | AMD Ryzen 5 3600 | 4 cores | 4 GiB | DuckDB v2.0.1 | 43/43 (42 verified) | 149 s | 140 s | 108 ms | 3.3 GiB | 2.2 GiB | 4319bea7: 1.77× |  |
 | x86-64 | AMD Ryzen 5 3600 | 4 cores | 8 GiB | DuckDB v2.0.1 | 43/43 (42 verified) | 64.8 s | 68.5 s | 124 ms | 6.3 GiB | 314 MiB | 4319bea7: 1.60× |  |
 | x86-64 | AMD Ryzen 5 3600 | 4 cores | 256 MiB | WCOL 4319bea7 | 9/43 | 520 ms | 564 ms | 39 ms | 189 MiB | 0 B |  | 34 planning refusal |
@@ -74,8 +87,25 @@ box keep 27.1.1.1029, so that they compare with these.
 | x86-64 | AMD Ryzen 5 3600 | 4 cores | 8 GiB | WCOL 4319bea7 | 43/43 | 53.0 s | 57.8 s | 40 ms | 5.1 GiB | 0 B |  |  |
 | x86-64 | AMD Ryzen 5 3600 | 4 cores | 256 MiB | WCOL be427e7a | 25/43 | 39.8 s | 76.0 s | 37 ms | 255 MiB | 4.7 GiB |  | 15 out of memory, 3 execution failure |
 | x86-64 | AMD Ryzen 5 3600 | 4 cores | 512 MiB | WCOL be427e7a | 41/43 | 399 s | 404 s | 17 ms | 509 MiB | 7.3 GiB |  | 1 out of memory, 1 execution failure |
-| x86-64 | AMD Ryzen 5 3600 | 4 cores | 1 GiB | WCOL be427e7a | 43/43 | 251 s | 237 s | 17 ms | 895 MiB | 5.2 GiB |  |  |
-| x86-64 | AMD Ryzen 5 3600 | 4 cores | 2 GiB | WCOL be427e7a | 43/43 | 150 s | 143 s | 41 ms | 1.6 GiB | 3.2 GiB |  |  |
+| x86-64 | AMD Ryzen 5 3600 | 4 cores | 1 GiB | WCOL be427e7a | 43/43 | 256 s | 244 s | 17 ms | 895 MiB | 5.2 GiB |  |  |
+| x86-64 | AMD Ryzen 5 3600 | 4 cores | 2 GiB | WCOL be427e7a | 43/43 | 145 s | 140 s | 41 ms | 1.7 GiB | 3.2 GiB |  |  |
+
+**Spill amplification**: the engine's own spill counters, from one more run of each query that ran in the same limits
+(bytes its reducers spilled and read back, blocks kept in memory included; runs written; and partitions that filled the table
+when read back and split again). The spill directory's peak is the most it held on disk at once.
+
+| Engine | Memory | Query | Hot | Spilled | Read back | Runs | Splits | Spill directory peak |
+|---|--:|--:|--:|--:|--:|--:|--:|--:|
+| WCOL be427e7a | 1 GiB | Q16 | 5.81 s | 1.6 GiB | 1.6 GiB | 1058 | 128 | 1.1 GiB |
+| WCOL be427e7a | 1 GiB | Q18 | 48.0 s | 4.8 GiB | 4.8 GiB | 3981 | 414 | 3.3 GiB |
+| WCOL be427e7a | 1 GiB | Q32 | 18.5 s | 3.1 GiB | 3.1 GiB | 1318 | 195 | 2.3 GiB |
+| WCOL be427e7a | 1 GiB | Q33 | 71.6 s | 6.7 GiB | 6.7 GiB | 2541 | 356 | 5.2 GiB |
+| WCOL be427e7a | 1 GiB | Q34 | 71.5 s | 6.7 GiB | 6.7 GiB | 2538 | 352 | 5.1 GiB |
+| WCOL be427e7a | 2 GiB | Q16 | 8.17 s | 1.3 GiB | 1.3 GiB | 577 | 0 | 503 MiB |
+| WCOL be427e7a | 2 GiB | Q18 | 21.9 s | 3.2 GiB | 3.2 GiB | 1845 | 192 | 2.1 GiB |
+| WCOL be427e7a | 2 GiB | Q32 | 18.1 s | 2.2 GiB | 2.2 GiB | 704 | 0 | 1.4 GiB |
+| WCOL be427e7a | 2 GiB | Q33 | 37.4 s | 4.0 GiB | 4.0 GiB | 1095 | 0 | 3.2 GiB |
+| WCOL be427e7a | 2 GiB | Q34 | 28.8 s | 4.0 GiB | 4.0 GiB | 1099 | 0 | 3.2 GiB |
 
 ## Imported GitHub Actions runs
 

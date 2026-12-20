@@ -3,19 +3,38 @@
 //! batch its outputs see.
 
 use wcol_data::catalog::ColumnKind;
-use wcol_predicate::Predicate;
+use wcol_predicate::{CmpOp, Predicate};
 
 use crate::program::codec::LogicalWireError;
 use crate::program::codec::{
-    decode_predicate, encode_predicate, push_str, push_var, push_var_signed, read_str, read_u8,
-    read_var_list, read_var_signed, read_var_u32,
+    decode_cmp, decode_predicate, encode_cmp, encode_predicate, push_str, push_var,
+    push_var_signed, read_str, read_u8, read_var_list, read_var_signed, read_var_u32,
 };
 
 /// What a computed column's rows are.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Type {
     Int,
+    Float,
     Text,
+}
+
+/// The operator of a [`ColumnExpr::Arith`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ArithOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Rem,
+}
+
+/// The type a [`ColumnExpr::Cast`] makes: DuckDB's INTEGER, BIGINT or DOUBLE.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CastTo {
+    Int32,
+    Int64,
+    Float,
 }
 
 /// A literal, which a constant column holds on every row.
@@ -69,9 +88,24 @@ pub enum ColumnExpr {
     RowId,
     /// The same value on every row, written once.
     Constant(Value),
-    /// An integer column plus `delta`, at the column's own width: past it the scan fails, as
-    /// DuckDB's integer arithmetic does.
-    AddInt { column: u32, delta: i64 },
+    /// `left op right`, two numbers, of type `of`: a float where either is, or `op` divides,
+    /// as DuckDB's `/` does. Integers are computed at the wider operand's width, a constant's
+    /// the narrowest that holds it, as DuckDB fits a literal to the other operand: past it the
+    /// scan fails, as DuckDB does. A remainder by zero is NULL, and so is a float that is not
+    /// finite, as DuckDB gives them.
+    Arith {
+        op: ArithOp,
+        left: u32,
+        right: u32,
+        of: Type,
+    },
+    /// A number as type `to`: a float rounded half to even, as DuckDB casts one; past `to`'s
+    /// range the scan fails.
+    Cast { column: u32, to: CastTo },
+    /// A number rounded down, a float: DuckDB's `floor`.
+    Floor { column: u32 },
+    /// Two numbers' comparison as a value: 1 where it holds, 0 where not, NULL where either is.
+    Compare { op: CmpOp, left: u32, right: u32 },
     /// Seconds since the epoch, UTC, down to their minute.
     TruncMinute { seconds: u32 },
     /// The minute of the hour, 0 to 59, of seconds since the epoch, UTC.
@@ -104,8 +138,12 @@ impl ColumnExpr {
     /// mapped once each, the rows keeping their ids.
     pub fn input(&self) -> Option<u32> {
         match *self {
-            Self::RowId | Self::Constant(_) | Self::Case { .. } => None,
-            Self::AddInt { column, .. } => Some(column),
+            Self::RowId
+            | Self::Constant(_)
+            | Self::Case { .. }
+            | Self::Arith { .. }
+            | Self::Compare { .. } => None,
+            Self::Cast { column, .. } | Self::Floor { column } => Some(column),
             Self::TruncMinute { seconds } | Self::MinuteOfHour { seconds } => Some(seconds),
             Self::ByteLength { text } | Self::CharLength { text } | Self::MapText { text, .. } => {
                 Some(text)
@@ -113,7 +151,7 @@ impl ColumnExpr {
         }
     }
 
-    /// Every column it reads: its input or its values, then those its predicates test.
+    /// Every column it reads: its input or operands or values, then those its predicates test.
     pub fn inputs(&self) -> impl Iterator<Item = u32> + '_ {
         let (branches, otherwise) = match self {
             Self::Case {
@@ -123,18 +161,34 @@ impl ColumnExpr {
             } => (&branches[..], *otherwise),
             _ => (&[][..], None),
         };
+        let operands = match *self {
+            Self::Arith { left, right, .. } | Self::Compare { left, right, .. } => {
+                [Some(left), Some(right)]
+            }
+            _ => [None, None],
+        };
         let values = branches.iter().map(|branch| branch.then).chain(otherwise);
         let tested = (branches.iter().flat_map(|branch| &branch.when)).flat_map(Predicate::columns);
-        self.input().into_iter().chain(values).chain(tested)
+        (self
+            .input()
+            .into_iter()
+            .chain(operands.into_iter().flatten()))
+        .chain(values)
+        .chain(tested)
     }
 
     pub fn ty(&self) -> Type {
         match self {
             Self::Constant(Value::Text(_)) | Self::MapText { .. } => Type::Text,
-            Self::Case { of, .. } => *of,
+            Self::Case { of, .. } | Self::Arith { of, .. } => *of,
+            Self::Floor { .. }
+            | Self::Cast {
+                to: CastTo::Float, ..
+            } => Type::Float,
             Self::RowId
             | Self::Constant(Value::Int(_))
-            | Self::AddInt { .. }
+            | Self::Cast { .. }
+            | Self::Compare { .. }
             | Self::TruncMinute { .. }
             | Self::MinuteOfHour { .. }
             | Self::ByteLength { .. }
@@ -145,23 +199,36 @@ impl ColumnExpr {
     pub fn kind(&self) -> ColumnKind {
         match self.ty() {
             Type::Text => ColumnKind::Text,
-            Type::Int => ColumnKind::Number,
+            Type::Int | Type::Float => ColumnKind::Number,
         }
     }
 }
 
 const ROW_ID: u8 = 0;
 const CONSTANT: u8 = 1;
-const ADD_INT: u8 = 2;
+const ARITH: u8 = 2;
 const TRUNC_MINUTE: u8 = 3;
 const MINUTE_OF_HOUR: u8 = 4;
 const BYTE_LENGTH: u8 = 5;
 const CASE: u8 = 6;
 const MAP_TEXT: u8 = 7;
 const CHAR_LENGTH: u8 = 8;
+const CAST: u8 = 9;
+const FLOOR: u8 = 10;
+const COMPARE: u8 = 11;
 
 const INT: u8 = 0;
 const TEXT: u8 = 1;
+const FLOAT: u8 = 2;
+
+const ARITH_OPS: [ArithOp; 5] = [
+    ArithOp::Add,
+    ArithOp::Sub,
+    ArithOp::Mul,
+    ArithOp::Div,
+    ArithOp::Rem,
+];
+const CASTS: [CastTo; 3] = [CastTo::Int32, CastTo::Int64, CastTo::Float];
 
 const REGEXP_REPLACE: u8 = 0;
 const LOWER: u8 = 1;
@@ -174,8 +241,23 @@ fn read_type(cur: &mut &[u8]) -> Result<Type, LogicalWireError> {
     match read_u8(cur)? {
         INT => Ok(Type::Int),
         TEXT => Ok(Type::Text),
+        FLOAT => Ok(Type::Float),
         _ => Err(LogicalWireError::UnknownTag),
     }
+}
+
+fn push_type(out: &mut Vec<u8>, ty: Type) {
+    out.push(match ty {
+        Type::Int => INT,
+        Type::Text => TEXT,
+        Type::Float => FLOAT,
+    });
+}
+
+/// The member of `all` at the place the next byte gives: its discriminant, in order.
+fn read_tag<T: Copy>(cur: &mut &[u8], all: &[T]) -> Result<T, LogicalWireError> {
+    let at = read_u8(cur)? as usize;
+    all.get(at).copied().ok_or(LogicalWireError::UnknownTag)
 }
 
 fn push_option(out: &mut Vec<u8>, value: Option<u32>) {
@@ -210,10 +292,32 @@ pub fn encode_computed(computed: &Computed, out: &mut Vec<u8>) {
             out.push(TEXT);
             push_str(out, text);
         }
-        &ColumnExpr::AddInt { column, delta } => {
-            out.push(ADD_INT);
+        &ColumnExpr::Arith {
+            op,
+            left,
+            right,
+            of,
+        } => {
+            out.push(ARITH);
+            out.push(op as u8);
+            push_var(out, u64::from(left));
+            push_var(out, u64::from(right));
+            push_type(out, of);
+        }
+        &ColumnExpr::Cast { column, to } => {
+            out.push(CAST);
             push_var(out, u64::from(column));
-            push_var_signed(out, delta);
+            out.push(to as u8);
+        }
+        &ColumnExpr::Floor { column } => {
+            out.push(FLOOR);
+            push_var(out, u64::from(column));
+        }
+        &ColumnExpr::Compare { op, left, right } => {
+            out.push(COMPARE);
+            encode_cmp(op, out);
+            push_var(out, u64::from(left));
+            push_var(out, u64::from(right));
         }
         &ColumnExpr::TruncMinute { seconds } => {
             out.push(TRUNC_MINUTE);
@@ -264,10 +368,7 @@ pub fn encode_computed(computed: &Computed, out: &mut Vec<u8>) {
             of,
         } => {
             out.push(CASE);
-            out.push(match of {
-                Type::Int => INT,
-                Type::Text => TEXT,
-            });
+            push_type(out, *of);
             push_var(out, branches.len() as u64);
             for branch in branches {
                 push_var(out, branch.when.len() as u64);
@@ -288,10 +389,25 @@ pub fn decode_computed(cur: &mut &[u8]) -> Result<Computed, LogicalWireError> {
         CONSTANT => ColumnExpr::Constant(match read_type(cur)? {
             Type::Int => Value::Int(read_var_signed(cur)?),
             Type::Text => Value::Text(read_str(cur)?),
+            Type::Float => return Err(LogicalWireError::UnknownTag),
         }),
-        ADD_INT => ColumnExpr::AddInt {
+        ARITH => ColumnExpr::Arith {
+            op: read_tag(cur, &ARITH_OPS)?,
+            left: read_var_u32(cur)?,
+            right: read_var_u32(cur)?,
+            of: read_type(cur)?,
+        },
+        CAST => ColumnExpr::Cast {
             column: read_var_u32(cur)?,
-            delta: read_var_signed(cur)?,
+            to: read_tag(cur, &CASTS)?,
+        },
+        FLOOR => ColumnExpr::Floor {
+            column: read_var_u32(cur)?,
+        },
+        COMPARE => ColumnExpr::Compare {
+            op: decode_cmp(cur)?,
+            left: read_var_u32(cur)?,
+            right: read_var_u32(cur)?,
         },
         TRUNC_MINUTE => ColumnExpr::TruncMinute {
             seconds: read_var_u32(cur)?,
@@ -412,6 +528,22 @@ mod tests {
                 branches: Vec::new(),
                 otherwise: None,
                 of: Type::Int,
+            },
+            ColumnExpr::Arith {
+                op: ArithOp::Rem,
+                left: 3,
+                right: 300,
+                of: Type::Float,
+            },
+            ColumnExpr::Cast {
+                column: 4,
+                to: CastTo::Float,
+            },
+            ColumnExpr::Floor { column: 5 },
+            ColumnExpr::Compare {
+                op: CmpOp::GtEq,
+                left: 5,
+                right: 6,
             },
         ];
         for (id, expr) in (7..).zip(exprs) {

@@ -175,6 +175,12 @@ pub enum Expr<'a> {
         branches: Vec<(Expr<'a>, Expr<'a>)>,
         otherwise: Option<Box<Expr<'a>>>,
     },
+
+    /// `CAST(expr AS to)` or `expr::to`: `to` the type's name, its first word.
+    Cast {
+        expr: Box<Expr<'a>>,
+        to: Ident<'a>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -193,6 +199,7 @@ pub enum BinOp {
     Sub,
     Mul,
     Div,
+    Rem,
 }
 
 use wcol_predicate::CmpOp;

@@ -477,7 +477,7 @@ fn a_sum_plus_a_larger_constant_fails_past_its_columns_width() {
             |_| Vec::new(),
         );
         let err = format!("{:?}", run.err());
-        assert!(err.contains("overflows its column's width"), "{sql}: {err}");
+        assert!(err.contains("overflows its type"), "{sql}: {err}");
     }
 }
 

@@ -957,7 +957,7 @@ the v2 host the model's scans keep their rows instead of sending them:
 
 ## Computed columns (2026-12-15)
 
-An expression a query groups, aggregates or orders by (`ClientIP - 1`, `1`,
+An expression a query groups, aggregates or orders by (`ClientIP - 1`, `1`, `x % 10`,
 `DATE_TRUNC('minute', toDateTime(EventTime))`, `extract(minute FROM toDateTime(EventTime))`,
 `strlen(URL)`) is a column the scan computes:
 `ScanProgram::computed`, a list of `Computed { id, expr: ColumnExpr }`, numbered after the
@@ -971,11 +971,24 @@ exchanges as for any column. Scan wire version 3.
 - The others are filled after the filter (`kernels/compute.rs`, `Computing`), a batch at a
   time into buffers opened once, and lent with the batch's columns as ordinary `WcolColumn`
   views. A scan that computes none checks one `is_empty` a batch and lends its batch as before.
-- Integer sums are checked at their input's width on the rows the filter keeps, so an
-  overflow DuckDB reports fails the scan, and rows the filter drops cannot fail it. As in
-  DuckDB, an integer past INT32 adds in INT64. A minute's start below INT64's least fails
-  the same way. The width is the physical one: DuckDB adds to a SMALLINT in SMALLINT, so
-  past it DuckDB fails where the scan answers.
+- Arithmetic (`+`, `-`, `*`, `/`, `%`), `CAST` (or `::`) to INTEGER, BIGINT or DOUBLE,
+  `FLOOR` and a comparison of two numbers as a value (1 or 0) are number columns
+  (`kernels/compute/number.rs`): each operand is a column, a literal a constant one, read as
+  a slice of `i64` or `f64` (borrowed, or widened into a buffer the column opens with) and
+  computed in one loop chosen outside it. `/` gives a float, as DuckDB's does, and so does
+  any arithmetic with one; a float that is not finite, by zero too, is NULL, as is an
+  integer remainder by zero, as DuckDB gives them. A float casts to an integer half to even,
+  as DuckDB casts one. A comparison of two expressions in a `CASE` branch is such a column
+  tested for 1. The floor counts each column's rows and two operands' widened.
+- Integer arithmetic, casts and a minute's start are checked on the rows the filter keeps,
+  so an overflow DuckDB reports fails the scan, and rows the filter drops cannot fail it.
+  It is computed at the wider operand's width, a literal's the narrowest that holds it, as
+  DuckDB fits a literal to the other operand: an INT32 column plus 1 in INT32, plus 3e9 in
+  INT64. The width is the physical one, and a computed integer's is INT64: DuckDB adds to a
+  SMALLINT in SMALLINT, and `CAST(x AS INTEGER) * 2` in INTEGER, so past those DuckDB fails
+  where the scan answers. A value in a `CASE` branch is computed, and checked, on every kept
+  row, not only those the branch takes, so it can fail where DuckDB's lazier `CASE` does
+  not.
 - On a dictionary column an expression is applied once an entry, keeping the rows' ids; the
   derived entries may repeat, and the combiner groups by value, not by id. The floor counts
   each column's rows and a derived dictionary of at most twice the scanner's dictionary room.

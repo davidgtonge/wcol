@@ -1,7 +1,7 @@
 //! Group keys that the other keys decide: left out of the group key, and computed for each
 //! group once its values are final ([`GroupValue`]).
 
-use wcol_exec::program::compute::{ColumnExpr, Value};
+use wcol_exec::program::compute::{ArithOp, ColumnExpr, Type, Value};
 use wcol_exec::program::types::{GroupValue, Operand, SortTarget};
 use wcol_predicate::Predicate;
 
@@ -27,13 +27,28 @@ pub fn derive_keys(
     let ranged = metadata.with_computed(&plan.computed);
     let computed = &plan.computed;
     let expr = |id: u32| computed.iter().find(|c| c.id == id).map(|c| &c.expr);
+    let constant = |id: u32| match *expr(id)? {
+        ColumnExpr::Constant(Value::Int(value)) => Some(value),
+        _ => None,
+    };
     let decided = |id: u32| match *expr(id)? {
         ColumnExpr::Constant(Value::Int(value)) => Some(GroupValue::Constant(value)),
-        ColumnExpr::AddInt { column, delta } => {
+        ColumnExpr::Arith {
+            op: op @ (ArithOp::Add | ArithOp::Sub),
+            left,
+            right,
+            of: Type::Int,
+        } => {
+            let (column, delta) = match (op, constant(left), constant(right)) {
+                (ArithOp::Add, None, Some(k)) => (left, k),
+                (ArithOp::Add, Some(k), None) => (right, k),
+                (_, None, Some(k)) => (left, k.checked_neg()?),
+                _ => return None,
+            };
             let proven = ranged.leaf_min_i64.get(id as usize).copied().flatten();
             let derived = matches!(
                 expr(column),
-                Some(ColumnExpr::Constant(_) | ColumnExpr::AddInt { .. })
+                Some(ColumnExpr::Constant(_) | ColumnExpr::Arith { .. })
             );
             let key = agg.group_by.iter().position(|&k| k == column)?;
             (proven.is_some() && !derived).then_some(GroupValue::KeyPlus {
@@ -111,13 +126,14 @@ pub fn derive_keys(
         }
     }
     let read: Vec<u32> = (agg.aggregates.iter().filter_map(|a| a.column))
-        .chain(computed.iter().flat_map(|c| c.expr.inputs()))
         .chain(plan.filter.iter().flat_map(Predicate::columns))
+        .chain(kept.iter().copied())
         .collect();
-    let unused = |id: u32| derived.contains(&id) && !read.contains(&id);
-    // The scan no longer computes derived columns nothing else reads, from the last: columns
-    // are numbered in order, so one before another stays.
-    let kept_computed = computed.len() - computed.iter().rev().take_while(|c| unused(c.id)).count();
+    // The scan no longer computes the columns that no kept key, aggregate or filter reads,
+    // from the last: columns are numbered in order, and each reads only ones before it, so
+    // one before another stays.
+    let unread = computed.iter().rev().take_while(|c| !read.contains(&c.id));
+    let kept_computed = computed.len() - unread.count();
     agg.group_by = kept;
     agg.computed.extend(values);
     plan.computed.truncate(kept_computed);
@@ -211,8 +227,8 @@ mod tests {
         let near = i64::from(i32::MIN);
         for ip in [None, Some((near, 0))] {
             let (plan, output) = derived(sql, ip);
-            assert_eq!(plan.aggregate().unwrap().group_by, vec![0, 3], "{ip:?}");
-            assert_eq!(plan.computed.len(), 1);
+            assert_eq!(plan.aggregate().unwrap().group_by, vec![0, 4], "{ip:?}");
+            assert_eq!(plan.computed.len(), 2);
             let (key, at) = (OutputSource::Key, OutputSource::Aggregate);
             assert_eq!(sources(&output), vec![key(0), key(1), at(0)]);
         }
@@ -230,6 +246,6 @@ mod tests {
             delta: 1000,
         };
         assert_eq!(agg.computed, vec![plus]);
-        assert_eq!(plan.computed.len(), 1);
+        assert_eq!(plan.computed.len(), 2);
     }
 }

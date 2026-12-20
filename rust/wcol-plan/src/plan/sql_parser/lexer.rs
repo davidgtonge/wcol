@@ -18,6 +18,9 @@ pub(super) enum TokKind {
     Plus,
     Minus,
     Slash,
+    Percent,
+    /// `::`, a cast.
+    DoubleColon,
     Eq,
     Ne, // <> or !=
     Lt,
@@ -157,7 +160,12 @@ impl<'a> Lexer<'a> {
             b';' => TokKind::Semi,
             b'*' => TokKind::Star,
             b'/' => TokKind::Slash,
+            b'%' => TokKind::Percent,
             b'+' => TokKind::Plus,
+            b':' if self.peek_byte() == Some(b':') => {
+                self.i += 1;
+                TokKind::DoubleColon
+            }
             b'-' => {
                 // could be negative int; we treat '-' as token, parser can handle unary if desired
                 TokKind::Minus

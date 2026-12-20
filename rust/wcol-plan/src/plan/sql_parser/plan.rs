@@ -4,7 +4,9 @@ use super::{inline, AggFn, BinOp, Expr, Ident, Query, Written};
 use crate::plan::logical::{Aggregate, Body, Limit, WcolLogicalPlan};
 use wcol_aggregate::CountBound;
 use wcol_exec::kernels::compute::{parses, Regex, Replace};
-use wcol_exec::program::compute::{Branch, ColumnExpr, Computed, TextMap, Type, Value};
+use wcol_exec::program::compute::{
+    ArithOp, Branch, CastTo, ColumnExpr, Computed, TextMap, Type, Value,
+};
 use wcol_exec::program::types::{AggExpr, AggKind, SortKey, SortTarget};
 use wcol_exec::tasks::finalise::json::Print;
 use wcol_predicate::float_key::float_text_literal;
@@ -455,6 +457,7 @@ fn output_name(expr: &Expr<'_>) -> String {
                 BinOp::Sub => "-",
                 BinOp::Mul => "*",
                 BinOp::Div => "/",
+                BinOp::Rem => "%",
             };
             format!("({} {op} {})", output_name(left), output_name(right))
         }
@@ -491,31 +494,49 @@ impl<'q, 'a> Columns<'q, 'a> {
 
     /// The column `expr` is: a table column, or the column computing it, added if new.
     fn resolve(&mut self, expr: &Expr<'_>) -> Result<u32, PlanError> {
+        // A negated literal is the literal: `-1` is no arithmetic on a constant column.
+        if let (Expr::Binary { .. }, Some(Literal::Int(value))) = (expr, expr_to_literal(expr)) {
+            return self.resolve(&Expr::Int(value));
+        }
         let computed = match expr {
             Expr::Ident(Ident(name)) => return find_column(name, self.table),
             Expr::Int(value) => ColumnExpr::Constant(Value::Int(*value)),
             Expr::Str(text) => ColumnExpr::Constant(Value::Text(text.to_string())),
             Expr::Binary { op, left, right } => {
-                let (column, delta) = match (op, left.as_ref(), right.as_ref()) {
-                    (BinOp::Add, column, Expr::Int(k)) | (BinOp::Add, Expr::Int(k), column) => {
-                        (column, *k)
-                    }
-                    (BinOp::Sub, column, Expr::Int(k)) => (
-                        column,
-                        k.checked_neg()
-                            .ok_or(PlanError::Unsupported("an integer past INT64"))?,
-                    ),
-                    _ => {
-                        return Err(PlanError::Unsupported(
-                            "arithmetic but a column plus an integer",
-                        ))
-                    }
+                let (left, right) = (self.number(left)?, self.number(right)?);
+                let op = match op {
+                    BinOp::Add => ArithOp::Add,
+                    BinOp::Sub => ArithOp::Sub,
+                    BinOp::Mul => ArithOp::Mul,
+                    BinOp::Div => ArithOp::Div,
+                    BinOp::Rem => ArithOp::Rem,
                 };
-                ColumnExpr::AddInt {
-                    column: self.resolve_kind(column, ColumnKind::Number)?,
-                    delta,
+                // DuckDB's `/` gives a float, of integers too.
+                let of = match (op, self.ty(left), self.ty(right)) {
+                    (ArithOp::Div, ..) | (_, Some(Type::Float), _) | (_, _, Some(Type::Float)) => {
+                        Type::Float
+                    }
+                    _ => Type::Int,
+                };
+                ColumnExpr::Arith {
+                    op,
+                    left,
+                    right,
+                    of,
                 }
             }
+            // A truth as a value: 1 or 0.
+            Expr::Compare { op, left, right } => ColumnExpr::Compare {
+                op: *op,
+                left: self.number(left)?,
+                right: self.number(right)?,
+            },
+            Expr::Cast { expr, to } => ColumnExpr::Cast {
+                column: self.number(expr)?,
+                to: cast_to(*to).ok_or(PlanError::Unsupported(
+                    "a cast but of a number to INTEGER, BIGINT or DOUBLE",
+                ))?,
+            },
             Expr::Call { name, args } => match (name.0.to_ascii_lowercase().as_str(), &args[..]) {
                 // Integer seconds since the epoch, UTC, as the table stores them.
                 ("todatetime", [seconds]) => return self.resolve_kind(seconds, ColumnKind::Number),
@@ -537,6 +558,9 @@ impl<'q, 'a> Columns<'q, 'a> {
                 },
                 ("strlen", [text]) => ColumnExpr::ByteLength {
                     text: self.resolve_kind(text, ColumnKind::Text)?,
+                },
+                ("floor", [value]) => ColumnExpr::Floor {
+                    column: self.number(value)?,
                 },
                 ("regexp_replace", [text, Expr::Str(pattern), Expr::Str(replacement)]) => {
                     Replace::new(pattern, replacement).map_err(|_| {
@@ -591,7 +615,7 @@ impl<'q, 'a> Columns<'q, 'a> {
                 let otherwise = otherwise.transpose()?;
                 let mut types = (resolved.iter().map(|branch| branch.then).chain(otherwise))
                     .map(|id| self.ty(id));
-                let of = types.next().flatten();
+                let of = types.next().flatten().filter(|&of| of != Type::Float);
                 let of = of.filter(|&of| types.all(|ty| ty == Some(of))).ok_or(
                     PlanError::Unsupported("CASE of values but integers or text, all of one"),
                 )?;
@@ -629,6 +653,17 @@ impl<'q, 'a> Columns<'q, 'a> {
         }
     }
 
+    /// [`Self::resolve`] of a number arithmetic reads: an integer or a float, not a truth.
+    fn number(&mut self, expr: &Expr<'_>) -> Result<u32, PlanError> {
+        let id = self.resolve_kind(expr, ColumnKind::Number)?;
+        match self.ty(id) {
+            Some(Type::Int | Type::Float) => Ok(id),
+            _ => Err(PlanError::Unsupported(
+                "arithmetic of a table's floats or truths",
+            )),
+        }
+    }
+
     /// Each value of text `expr` mapped by `map`.
     fn map_text(&mut self, expr: &Expr<'_>, map: TextMap) -> Result<ColumnExpr, PlanError> {
         let text = self.resolve_kind(expr, ColumnKind::Text)?;
@@ -656,6 +691,16 @@ impl<'q, 'a> Columns<'q, 'a> {
                 .find(|column| column.id == id)
                 .map(|column| column.expr.kind())
         })
+    }
+}
+
+/// What DuckDB's type `to` is, of those a cast of a number makes.
+fn cast_to(Ident(to): Ident<'_>) -> Option<CastTo> {
+    match to.to_ascii_lowercase().as_str() {
+        "integer" | "int" | "int4" | "signed" => Some(CastTo::Int32),
+        "bigint" | "int8" | "long" => Some(CastTo::Int64),
+        "double" | "float8" => Some(CastTo::Float),
+        _ => None,
     }
 }
 
@@ -979,8 +1024,20 @@ fn group_operand(
                 BinOp::Sub => ValueOp::Sub,
                 BinOp::Mul => ValueOp::Mul,
                 BinOp::Div => ValueOp::Div,
+                BinOp::Rem => return Err(PlanError::Unsupported("% over aggregates")),
             };
             (op, left, right)
+        }
+        // A number times 1.0 is the float it casts to.
+        Expr::Cast { expr: value, to } => {
+            if cast_to(*to) != Some(CastTo::Float) {
+                return Err(PlanError::Unsupported(
+                    "a cast over aggregates but to DOUBLE",
+                ));
+            }
+            let value = group_operand(value, aliases, cols, agg)?;
+            let one = Operand::Float(1f64.to_bits());
+            return apply(ValueOp::Mul, value, one, cols, agg);
         }
         Expr::Compare { op, left, right } => (ValueOp::Compare(*op), left, right),
         Expr::And(left, right) => (ValueOp::And, left, right),
@@ -1061,6 +1118,7 @@ pub(super) fn has_aggregate(expr: &Expr<'_>) -> bool {
         | Expr::And(left, right)
         | Expr::Or(left, right) => has_aggregate(left) || has_aggregate(right),
         Expr::Call { args, .. } => args.iter().any(has_aggregate),
+        Expr::Cast { expr, .. } => has_aggregate(expr),
         _ => false,
     }
 }
@@ -1093,7 +1151,16 @@ fn collect_filters_impl(
             let (operand, value, op) = match (literal(left), literal(right)) {
                 (false, true) => (left.as_ref(), right.as_ref(), *op),
                 (true, false) => (right.as_ref(), left.as_ref(), op.mirror()),
-                _ => {
+                // Of two expressions, the column of its truth, which holds where it is 1.
+                (false, false) => {
+                    out.push(Predicate::Compare {
+                        column: cols.resolve(pred)?,
+                        op: CmpOp::Eq,
+                        value: Literal::Int(1),
+                    });
+                    return Ok(());
+                }
+                (true, true) => {
                     return Err(PlanError::Unsupported(
                         "comparison is not column against literal",
                     ))
@@ -1926,9 +1993,11 @@ mod tests {
                 computed(4, ColumnExpr::Constant(Value::Int(1))),
                 computed(
                     5,
-                    ColumnExpr::AddInt {
-                        column: 1,
-                        delta: -1
+                    ColumnExpr::Arith {
+                        op: ArithOp::Sub,
+                        left: 1,
+                        right: 4,
+                        of: Type::Int,
                     }
                 ),
                 computed(6, ColumnExpr::TruncMinute { seconds: 0 }),
@@ -2154,6 +2223,75 @@ mod tests {
         assert_eq!(planned.aggregate().unwrap().group_by, vec![8]);
         // A WHERE does not, yet.
         assert!(plan("SELECT COUNT(*) FROM hits WHERE LOWER(URL) = 'a'").is_err());
+    }
+
+    /// Arithmetic, casts, FLOOR and comparisons of numbers are number columns the scan
+    /// computes, a literal a constant column, a negated literal still one; `/` and a float
+    /// operand make a float. A comparison of two expressions in a branch tests its column for
+    /// 1. Over aggregates a cast to DOUBLE is a product with 1.0.
+    #[test]
+    fn arithmetic_and_casts_become_number_columns() {
+        let planned = plan(
+            "SELECT CASE WHEN URL = '' THEN -1 \
+             ELSE CAST(FLOOR(CAST(length(URL) AS DOUBLE PRECISION) / 50) AS INTEGER) * 50 END \
+             AS k, Income % 10 AS r, COUNT(*) FROM hits GROUP BY k, r",
+        )
+        .unwrap();
+        let arith = |op, left, right, of| ColumnExpr::Arith {
+            op,
+            left,
+            right,
+            of,
+        };
+        let int = |value| ColumnExpr::Constant(Value::Int(value));
+        let cast = |column, to| ColumnExpr::Cast { column, to };
+        let exprs: Vec<_> = planned.computed.iter().map(|c| c.expr.clone()).collect();
+        assert_eq!(
+            exprs[..8],
+            [
+                int(-1),
+                ColumnExpr::CharLength { text: 2 },
+                cast(5, CastTo::Float),
+                int(50),
+                arith(ArithOp::Div, 6, 7, Type::Float),
+                ColumnExpr::Floor { column: 8 },
+                cast(9, CastTo::Int32),
+                arith(ArithOp::Mul, 10, 7, Type::Int),
+            ]
+        );
+        assert_eq!(exprs[9..], [int(10), arith(ArithOp::Rem, 1, 13, Type::Int)]);
+
+        let padded = plan(
+            "SELECT CounterID, SUM(CASE WHEN length(URL) <> length(TRIM(URL)) THEN 1 ELSE 0 END), \
+             CAST(SUM(length(URL)) AS DOUBLE PRECISION) / COUNT(*) FROM hits GROUP BY CounterID",
+        )
+        .unwrap();
+        let unequal = ColumnExpr::Compare {
+            op: CmpOp::NotEq,
+            left: 4,
+            right: 6,
+        };
+        assert_eq!(padded.computed[3].expr, unequal);
+        let ColumnExpr::Case { branches, .. } = &padded.computed[6].expr else {
+            panic!("{:?}", padded.computed);
+        };
+        assert_eq!(branches[0].when, [compare(7, CmpOp::Eq, Literal::Int(1))]);
+        let one = Operand::Float(1f64.to_bits());
+        let computed = &padded.aggregate().unwrap().computed;
+        assert!(matches!(
+            computed[0],
+            GroupValue::Apply(Apply { op: ValueOp::Mul, right, .. }) if right == one
+        ));
+
+        for sql in [
+            "SELECT CAST(URL AS INTEGER), COUNT(*) FROM hits GROUP BY 1",
+            "SELECT CAST(Income AS SMALLINT), COUNT(*) FROM hits GROUP BY 1",
+            "SELECT CAST(SUM(Income) AS BIGINT) FROM hits",
+            "SELECT SUM(Income) % 2 FROM hits",
+            "SELECT CASE WHEN Income > 1 THEN Income / 2 END, COUNT(*) FROM hits GROUP BY 1",
+        ] {
+            assert!(matches!(plan(sql), Err(PlanError::Unsupported(_))), "{sql}");
+        }
     }
 
     /// A text function of text, a column's or an expression's, is a text column the scan
@@ -2617,12 +2755,29 @@ mod tests {
         let plan = plan(sql).unwrap();
         let aggregate = plan.aggregate().unwrap();
         assert!(aggregate.computed.is_empty());
-        let sums: Vec<AggExpr> = [4, 5, 7].map(|c| agg(AggKind::Sum, c, 0)).to_vec();
+        let sums: Vec<AggExpr> = [5, 7, 10].map(|c| agg(AggKind::Sum, c, 0)).to_vec();
         assert_eq!(aggregate.aggregates, sums);
         let adds: Vec<ColumnExpr> = plan.computed.iter().map(|c| c.expr.clone()).collect();
-        let add = |column, delta| ColumnExpr::AddInt { column, delta };
+        let int = |value| ColumnExpr::Constant(Value::Int(value));
+        let arith = |op, left, right| ColumnExpr::Arith {
+            op,
+            left,
+            right,
+            of: Type::Int,
+        };
         let length = ColumnExpr::CharLength { text: 2 };
-        assert_eq!(adds, [add(1, 128), add(1, -129), length, add(6, 1)]);
+        assert_eq!(
+            adds,
+            [
+                int(128),
+                arith(ArithOp::Add, 1, 4),
+                int(129),
+                arith(ArithOp::Sub, 1, 6),
+                length,
+                int(1),
+                arith(ArithOp::Add, 8, 9),
+            ]
+        );
     }
 
     /// A float's sum plus a constant is not its sum plus a multiple of its count, which rounds

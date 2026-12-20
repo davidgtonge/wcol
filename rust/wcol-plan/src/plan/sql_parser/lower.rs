@@ -335,6 +335,10 @@ fn lower_term<'a>(expr: &Expr<'a>, names: Names<'_, 'a>) -> Result<Expr<'a>, Pla
                 .collect::<Result<_, PlanError>>()?,
             otherwise: otherwise.as_deref().map(boxed).transpose()?,
         },
+        Expr::Cast { expr, to } => Expr::Cast {
+            expr: boxed(expr)?,
+            to: *to,
+        },
     })
 }
 

@@ -48,10 +48,8 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
     ),
     ("LIKE with ESCAPE", &["F41"]),
     (
-        "arithmetic but a column plus an integer",
-        &[
-            "E02", "E03", "E04", "E05", "E41", "F14", "F15", "F16", "F17", "F18", "A45", "O03",
-        ],
+        "arithmetic in WHERE, a row query or its order",
+        &["E02", "F14", "F15", "F16", "F17", "F18", "O03"],
     ),
     (
         "text functions, and text expressions in WHERE or a row query",
@@ -78,7 +76,7 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
     ),
     (
         "COUNT(DISTINCT) of more than one column",
-        &["A06", "A08", "A09", "A49", "Ra075", "Rb032"],
+        &["A06", "A08", "A09", "A49", "Ra075", "Rb032", "Rb051"],
     ),
     ("approx_count_distinct of text", &["A25", "A25b", "A25d"]),
     ("a constant or NULL selected", &["E09", "T12", "S19"]),
@@ -125,12 +123,9 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
         &["F12", "F12b", "F31", "F31b", "F31c", "F31d"],
     ),
     (
-        "randomized ClickBench queries of scalar expressions alone: LOWER, UPPER, TRIM, \
-         REPLACE, SUBSTRING and CAST; || and arithmetic of two expressions; and predicates and \
-         comparisons of them",
-        &[
-            "Ra055", "Ra061", "Ra083", "Rb026", "Rb051", "Rb057", "Rb074", "Rb091", "Rb100",
-        ],
+        "randomized ClickBench queries of scalar expressions alone: ||, CAST to VARCHAR, \
+         comparisons of text, floats in CASE, and predicates of expressions in WHERE",
+        &["Ra061", "Ra083", "Rb057", "Rb074", "Rb100"],
     ),
     (
         "randomized ClickBench queries that read a CTE or derived table that groups or limits its \

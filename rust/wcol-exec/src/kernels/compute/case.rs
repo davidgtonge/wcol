@@ -77,6 +77,7 @@ impl Case {
         let values: Vec<u32> = branches.iter().map(|b| b.then).chain(otherwise).collect();
         let rows = match of {
             Type::Int => Rows::Int(vec![0; batch_rows]),
+            Type::Float => return Err("a CASE of floats".into()),
             Type::Text => Rows::Text(Box::new(Text {
                 offsets: vec![0; batch_rows + 1],
                 bytes: Vec::new(),

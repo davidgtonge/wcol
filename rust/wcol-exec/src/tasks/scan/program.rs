@@ -158,7 +158,10 @@ fn expr_bytes(expr: &ColumnExpr) -> usize {
         ColumnExpr::Constant(Value::Text(text)) => text.len(),
         ColumnExpr::RowId
         | ColumnExpr::Constant(Value::Int(_))
-        | ColumnExpr::AddInt { .. }
+        | ColumnExpr::Arith { .. }
+        | ColumnExpr::Cast { .. }
+        | ColumnExpr::Floor { .. }
+        | ColumnExpr::Compare { .. }
         | ColumnExpr::TruncMinute { .. }
         | ColumnExpr::MinuteOfHour { .. }
         | ColumnExpr::ByteLength { .. }

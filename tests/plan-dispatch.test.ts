@@ -70,7 +70,7 @@ function planHits(coordinator: WcolStreamWasm, sql: string, file: { size: number
     maxNodes,
   });
   assert.equal(planned.kind, "json", sql);
-  assert.ok(!planned.late, `${sql} plans a late read`);
+  assert.ok(!planned.step, `${sql} plans a step`);
   return planned.graph;
 }
 

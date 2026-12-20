@@ -12,7 +12,7 @@ import { createStageTimeline, type StageSpan } from "../../../src/runtime/coordi
 import { r2Bucket } from "../node/node.ts";
 import { attemptKey, forgetWork, nextUnit, registerWork } from "../../../src/runtime/coordinator/unit-claims.ts";
 import { coloOnce } from "../colo.ts";
-import { outputBucket, planReadBack, type Prepared, readSources } from "./plan.ts";
+import { outputBucket, planNext, type Prepared, readSources } from "./plan.ts";
 import { exportSink } from "../../../src/runtime/host/hive-upload-sink.ts";
 import { createInProcessRemote, type TaskSink } from "../../../src/runtime/host/in-process.ts";
 import type { WcolStreamWasm } from "../../../src/runtime/host/wasm-stream.ts";
@@ -32,6 +32,8 @@ import { rememberSlots } from "./slots.ts";
 export type GraphRun = {
   jsonText?: string;
   outputs: ObjectPart[];
+  /** The graph that wrote `outputs`: the job's last. */
+  graph?: GraphPlan;
   model?: {
     artifact: { centroids: number[]; features: string[]; means: number[]; scales: number[]; options: Record<string, number> };
     summary: { iterations: number; converged: boolean; inertia: number };
@@ -161,8 +163,8 @@ async function runAttempt(
   const invoked: number[] = [];
   let graphsRun = 0;
   const run = async (graph: GraphPlan): Promise<GraphResult> => {
-    // A late job's read-back runs under the same attempt once its pick graph has finished:
-    // its scans' units take over the attempt's queues, and a test failure is the first graph's.
+    // A job's later graphs run under the same attempt once its steps have finished: their
+    // scans' units take over the attempt's queues, and a test failure is the first graph's.
     if (graphsRun > 0) registerWork(ctx.work, attemptKey(job.jobId, attempt), graph.tasks);
     const failing = graphsRun === 0 ? failTaskId : undefined;
     graphsRun += 1;
@@ -191,9 +193,9 @@ async function runAttempt(
   const answer = await runJob(
     wasm,
     plan,
-    { run, planReadBack: (picked) => planReadBack(ctx, prepared, picked) },
+    { run, planNext: (steps) => planNext(ctx, prepared, steps) },
     prepared.descriptor.byteCap,
   );
   await rememberSlots(ctx, job.jobId, attempt, invoked);
-  return answer.kind === "json" ? { jsonText: answer.text, outputs: [] } : { outputs: answer.outputs };
+  return answer.kind === "json" ? { jsonText: answer.text, outputs: [] } : { outputs: answer.outputs, graph: answer.graph };
 }

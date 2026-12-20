@@ -19,6 +19,7 @@ mod refusal;
 pub mod result;
 mod scans;
 mod sql_parser;
+mod subquery;
 
 pub use execution_graph::{
     ExecutionPlan, ExecutionTask, RootOutputKind, SlotId, TaskProgram, COORDINATOR_SLOT,
@@ -28,4 +29,4 @@ pub use physical_plan::{
     lower_to_physical, CrossSlot, HashKeys, Merge, ParquetMetadataCatalog, PhysicalPlannerConfig,
     ScanPlan, Shape, Sink, Tables, WcolPhysicalPlan,
 };
-pub use query_dispatch::{catalog_from_footers, plan_query_graph, plan_query_job, plan_sql};
+pub use query_dispatch::{catalog_from_footers, plan_query_graph, plan_query_job, plan_sql, Sql};

@@ -6,7 +6,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { strict as assert } from "node:assert";
 import { describe, it } from "node:test";
-import { planJob, planLateRead, readParquetFooter } from "../src/runtime/coordinator/plan-dispatch.ts";
+import { planJob, readParquetFooter } from "../src/runtime/coordinator/plan-dispatch.ts";
 import { runJob } from "../src/runtime/coordinator/job-flow.ts";
 import { runLocalGraph } from "./helpers/in-process.ts";
 import { instantiateCoordinatorWasm } from "../src/runtime/host/wasm-node.ts";
@@ -102,13 +102,17 @@ async function runSuite(options: {
           failures.push(`${label} hash exchange is ${scans} scan(s) × ${reducers} reducer(s)`);
         } else multiplexed.push(`${label} ${scans}×${reducers}`);
       }
-      // A late job's graph picks the rows by id; its read-back reads them in that order.
+      // A late job's graph picks the rows by id; its read-back, planned next, reads them in that order.
       const answer = await runJob(
         coordinator,
         planned,
         {
           run: (plan) => runLocalGraph(plan, readAt, { finalizerInputBytes: options.finalizerInputBytes }),
-          planReadBack: (picked) => planLateRead(coordinator, request, picked),
+          planNext: (steps) => {
+            const next = planJob(coordinator, request, steps);
+            if (next.kind !== "json") throw new Error(`${label}: planned ${next.kind}`);
+            return next;
+          },
         },
         Number.MAX_SAFE_INTEGER,
       );

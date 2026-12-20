@@ -23,8 +23,11 @@ if [ ! -x native_run ]; then
     git -C wcol-src checkout -q FETCH_HEAD
     git -C wcol-src log -1 --format='WCOL %H %cd'
 
-    cd wcol-src/rust
-    rustup toolchain install "$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)" --profile minimal
-    cargo build --release --locked -p wcol --features native --bin native_run
-    cp target/release/native_run ../../native_run
+    (
+        cd wcol-src/rust
+        rustup toolchain install "$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)" --profile minimal
+        cargo build --release --locked -p wcol --features native --bin native_run
+    )
+    cp wcol-src/rust/target/release/native_run native_run
+    rm -rf wcol-src
 fi

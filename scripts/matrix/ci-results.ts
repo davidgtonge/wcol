@@ -212,17 +212,20 @@ const ENTRY_ENGINE: Readonly<Record<string, Engine>> = {
   "WCOL (Parquet, single)": "wcol",
   "DuckDB (Parquet, single)": "duckdb",
   "ClickHouse (Parquet, single)": "clickhouse",
+  "Polars (Parquet)": "polars",
+  "DataFusion (Parquet, single)": "datafusion",
 };
 
 const ENTRY_FLAGS: Readonly<Record<Engine, string>> = {
   wcol: "native_run defaults: a worker a core, budget 3/4 of physical memory",
   duckdb: "ClickBench duckdb-parquet defaults: threads = cores, memory_limit 80% of RAM",
   clickhouse: "ClickBench clickhouse-parquet defaults: max_threads = cores, server memory 90% of RAM",
-  polars: "",
-  datafusion: "",
+  polars: "ClickBench polars defaults: a thread a core, no memory limit",
+  datafusion: "ClickBench datafusion defaults: target_partitions = cores, no memory limit",
 };
 
-export function fromClickBench(job: Job, result: ClickBenchResult, answers: readonly EntryAnswer[] | null): Result[] {
+/** A ClickBench driver's result (clickbench-entry.yml, cold-bench.yml), `notes` its method. */
+export function fromClickBench(job: Job, result: ClickBenchResult, answers: readonly EntryAnswer[] | null, notes: string): Result[] {
   const engine = ENTRY_ENGINE[result.system];
   if (engine === undefined) throw new Error(`no engine for ClickBench system ${result.system}`);
   if (result.result.length !== QUERIES) throw new Error(`${result.system}: ${result.result.length} queries`);
@@ -232,9 +235,7 @@ export function fromClickBench(job: Job, result: ClickBenchResult, answers: read
     tries: 3,
     cold: "dropped",
     page_cache: "outside",
-    notes:
-      "CI clickbench-entry.yml: ClickBench's driver on a 4 vCPU, 16 GB GitHub runner, each engine on its defaults; " +
-      "startup, then three tries a query, the page cache dropped (a server restarted) before the first.",
+    notes,
   };
   const answer = new Map((answers ?? []).map((one) => [one.name, one]));
   const seconds = (time: number | null | undefined) => (time === null || time === undefined ? null : time * 1000);

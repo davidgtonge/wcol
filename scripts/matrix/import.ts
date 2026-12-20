@@ -5,8 +5,9 @@
  *   node scripts/matrix/import.ts <run id>...
  *
  * Reads each run's jobs, logs (CPU model, vCPUs, memory, settings) and artifacts with `gh`
- * from davidgtonge/wcol (REPO). Handles `bench.yml`, `clickbench-entry.yml` and `hot-lab.yml`
- * runs; a file it writes is the same for the same run.
+ * from davidgtonge/wcol (REPO). Handles `bench.yml`, `clickbench-entry.yml`, `hot-lab.yml` and
+ * `cold-bench.yml` runs (a matrix run's records as they are); a file it writes is the same
+ * for the same run.
  */
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
@@ -25,7 +26,7 @@ import {
   type HotLabLine,
   type Job,
 } from "./ci-results.ts";
-import type { Arch, Engine, Result } from "./schema.ts";
+import { parseResults, type Arch, type Engine, type Result } from "./schema.ts";
 
 const REPO = process.env.REPO ?? "davidgtonge/wcol";
 const OUT = path.join(ROOT, "benchmarks/results");
@@ -53,17 +54,22 @@ function artifactOf(dir: string, name: string, arch: Arch): string {
     const [, suffix] = artifact.split(arch);
     return suffix !== undefined && suffix === (budget === undefined ? "" : `-${budget}`);
   };
-  const found = fs.readdirSync(dir).filter(wanted);
+  // cold-bench.yml's DataFusion build uploads its binary, not results.
+  const found = fs.readdirSync(dir).filter((artifact) => !artifact.startsWith("datafusion-cli") && wanted(artifact));
   if (found.length !== 1) throw new Error(`job "${name}": artifacts ${found.join(", ") || "none"} in ${dir}`);
   return path.join(dir, found[0]!);
 }
 
 function versionsOf(env: Record<string, string>, text: string): Partial<Record<Engine, string>> {
   const clickhouse = /ClickHouse (?:local|server|client) version ([\d.]+)/.exec(text)?.[1];
+  const polars = /^Polars: (\S+)/m.exec(text)?.[1];
+  const datafusion = /^DataFusion: datafusion-cli (\S+)/m.exec(text)?.[1];
   const duckdb = env.DUCKDB_VERSION ?? /^(v\d+\.\d+\.\d+)/m.exec(text)?.[1] ?? /DuckDB .*version (\d+\.\d+\.\d+)/.exec(text)?.[1];
   return {
     ...(duckdb === undefined ? {} : { duckdb: duckdb.startsWith("v") ? duckdb : `v${duckdb}` }),
     ...(clickhouse === undefined ? {} : { clickhouse }),
+    ...(polars === undefined ? {} : { polars }),
+    ...(datafusion === undefined ? {} : { datafusion }),
   };
 }
 
@@ -71,12 +77,16 @@ function importRun(id: string): Result[] {
   const info = JSON.parse(gh("run", "view", id, "--repo", REPO, "--json", "workflowName,headSha,url,jobs")) as RunInfo;
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), `matrix-import-${id}-`));
   gh("run", "download", id, "--repo", REPO, "-D", dir);
-  const results = info.jobs.flatMap((job) => {
+  const benchJobs = info.jobs.filter((job) => job.conclusion !== "skipped" && !job.name.startsWith("datafusion-cli"));
+  const results = benchJobs.flatMap((job) => {
     const arch: Arch = /\barm64\b/.test(job.name) ? "arm64" : "x86-64";
     const log = gh("api", `repos/${REPO}/actions/jobs/${job.databaseId}/logs`);
     const artifact = artifactOf(dir, job.name, arch);
     const read = (name: string) => (fs.existsSync(path.join(artifact, name)) ? fs.readFileSync(path.join(artifact, name), "utf8") : "");
-    const machineText = read("machine.txt") || log;
+    // A matrix run's records are written as they are.
+    const matrix = filesIn(path.join(artifact, "results"), /\.jsonl$/).map((file) => path.join(artifact, "results", file));
+    if (matrix.length > 0) return matrix.flatMap((file) => parseResults(fs.readFileSync(file, "utf8"), file));
+    const machineText = read("lscpu.txt") || read("machine.txt") || log;
     const machine = machineOf(machineText);
     const env = envOf(log);
     const context: Job = {
@@ -98,12 +108,20 @@ function importRun(id: string): Result[] {
     switch (info.workflowName) {
       case "Bench":
         return filesIn(artifact, /^results-.*\.jsonl$/).flatMap((file) => fromBench(context, jsonLines<BenchLine>(path.join(artifact, file))));
-      case "ClickBench entry": {
+      case "ClickBench entry":
+      case "Cold bench": {
         const answers = fs.existsSync(path.join(artifact, "answers.jsonl")) ? jsonLines<EntryAnswer>(path.join(artifact, "answers.jsonl")) : null;
-        return filesIn(artifact, /\.json$/).map((file) => {
-          const result = JSON.parse(read(file)) as ClickBenchResult;
-          return fromClickBench(context, result, file === "wcol.json" ? answers : null);
-        }).flat();
+        const line = (name: string) => new RegExp(`^${name}: (.+)$`, "m").exec(read("machine.txt"))?.[1];
+        const notes =
+          info.workflowName === "Cold bench"
+            ? `CI cold-bench.yml: ClickBench's driver on a ${machine.machine_vcpus} vCPU, 16 GB GitHub runner, no external limits; ` +
+              `threads ${line("Threads") ?? "each engine's default"}, memory limit ${line("Memory limit") ?? "each engine's default"}; ` +
+              "startup, then three tries a query, the page cache dropped (a server restarted) before the first."
+            : "CI clickbench-entry.yml: ClickBench's driver on a 4 vCPU, 16 GB GitHub runner, each engine on its defaults; " +
+              "startup, then three tries a query, the page cache dropped (a server restarted) before the first.";
+        return filesIn(artifact, /\.json$/)
+          .filter((file) => file !== "queries.json")
+          .flatMap((file) => fromClickBench(context, JSON.parse(read(file)) as ClickBenchResult, file === "wcol.json" ? answers : null, notes));
       }
       case "Hot lab":
         return fromHotLab(context, jsonLines<HotLabLine>(path.join(artifact, "results.jsonl")));

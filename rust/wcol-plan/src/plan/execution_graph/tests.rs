@@ -878,6 +878,16 @@ fn a_parquet_export_writes_shards_only_of_groups_having_kept() {
     assert_eq!(exports[0].steps.first(), Some(&CoordinatorStep::Keep(3)));
 }
 
+#[test]
+fn a_parquet_export_of_complementary_families_is_written_by_one_merge() {
+    // Each family's reducers hold part of a group: no partition's shard would hold it whole.
+    let sql = "SELECT a, COUNT(DISTINCT b), COUNT(*) FROM flat GROUP BY a";
+    let (exec, _) = built(sql, 2, Some(4096));
+    let exports = finalisers(&exec);
+    assert_eq!(exports.len(), 1);
+    assert!(matches!(exports[0].input, FinaliseInput::Merge { .. }));
+}
+
 /// The count a hash graph's reducers rank its groups by, and how they order its ties.
 fn rank(plan: &WcolPhysicalPlan) -> Option<(u32, Vec<u32>)> {
     match shape(plan) {

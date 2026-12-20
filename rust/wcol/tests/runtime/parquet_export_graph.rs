@@ -2,7 +2,6 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use wcol_aggregate::combine::Route;
 use wcol_exec::tasks::finalise::FinaliseInput;
 use wcol_parquet::{open_plan, plan_footer, Plan};
 use wcol_plan::plan::execution_graph::{ExecutionPlan, RootOutputKind, WHOLE_STREAM};
@@ -110,32 +109,22 @@ fn ordered_parquet_scan_plans_range_exchange() {
 }
 
 #[test]
-fn a_distinct_exported_as_shards_keeps_each_group_on_one_partition() {
-    // A shard's finaliser reads one partition of each reducer family: a group's distinct values
-    // must all be there, so the scans route pairs by their group, not by the whole pair.
+fn a_distinct_beside_other_aggregates_exported_as_parquet_is_merged_by_one_finaliser() {
+    // Each reducer family holds part of a group's values: no partition's shard holds it whole,
+    // so one finaliser merges every reducer's groups, two families of two partitions.
     let exec = parquet_export("SELECT d, COUNT(DISTINCT p) AS u, COUNT(*) AS c FROM t GROUP BY d");
     let ExecutionPlan::Graph { tasks, .. } = &exec else {
         panic!("expected graph");
     };
-    let finalisers: Vec<FinaliseInput> = tasks
+    let finalisers: Vec<(FinaliseInput, u32)> = tasks
         .iter()
         .filter_map(|task| match &task.program {
-            TaskProgram::Finaliser(finaliser) => Some(finaliser.input),
+            TaskProgram::Finaliser(finaliser) => Some((finaliser.input, finaliser.producer_count)),
             _ => None,
         })
         .collect();
-    assert_eq!(
-        finalisers,
-        vec![FinaliseInput::Stream; 2],
-        "one shard per partition"
-    );
-    for task in tasks {
-        if let TaskProgram::Scan(scan) = &task.program {
-            let combines = scan.output.combines();
-            assert_eq!(combines.len(), 2, "ordinary states and pairs");
-            assert!(combines.iter().all(|c| c.route == Route::Group));
-        }
-    }
+    assert_eq!(finalisers.len(), 1, "{finalisers:?}");
+    assert!(matches!(finalisers[0], (FinaliseInput::Merge { .. }, 4)));
 }
 
 #[test]

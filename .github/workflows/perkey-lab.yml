@@ -34,7 +34,8 @@ jobs:
     timeout-minutes: 175
     env:
       HITS_URL: https://datasets.clickhouse.com/hits_compatible/hits.parquet
-      # The lab's queries, then low-cardinality controls.
+      # The lab's queries, then low-cardinality controls. Run 2 (fused count, dense runs) drops
+      # `lean`, unchanged since run 1 (50618469773).
       QUERIES: Q4,Q8,Q9,Q15,Q16,Q18,Q32,Q33,Q35,Q7,Q10,Q27,Q30,Q36
     steps:
       - uses: actions/checkout@v4

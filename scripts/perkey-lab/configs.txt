@@ -1,4 +1,3 @@
 main|WCOL_LAB_GROUP=main WCOL_LAB_UPDATE=main
-lean|WCOL_LAB_GROUP=lean
 runs|WCOL_LAB_UPDATE=runs
 both|WCOL_LAB_GROUP=lean WCOL_LAB_UPDATE=runs

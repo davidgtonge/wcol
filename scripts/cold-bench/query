@@ -1,0 +1,19 @@
+#!/bin/bash
+# The cold bench's ./query for a ClickBench entry (.github/workflows/cold-bench.yml): the entry's
+# own script, moved to ./query.engine, runs as it would, with stdin, stdout, stderr and the exit
+# status passed through, so ClickBench's driver records the engine's own time unchanged.
+#
+# Until the driver's query loop starts (it creates result.csv after the startup tries), this only
+# hands over, so the startup the driver times adds no more than this script's exec. In the loop,
+# for each try it appends to tries.csv how many bytes of hits.parquet the page cache held as the
+# try started (fincore: 0 on a cold try, after the driver dropped the caches), and the wall time
+# of ./query.engine from launch to exit: <cached bytes>,<start>,<end>,<exit status>.
+[ -f result.csv ] || exec ./query.engine
+
+cached=$(fincore --bytes --noheadings --output RES hits.parquet 2>/dev/null) || cached=null
+start=$EPOCHREALTIME
+./query.engine
+status=$?
+end=$EPOCHREALTIME
+printf '%s,%s,%s,%s\n' "${cached// /}" "$start" "$end" "$status" >> tries.csv
+exit "$status"

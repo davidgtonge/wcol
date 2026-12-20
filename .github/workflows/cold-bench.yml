@@ -1,0 +1,288 @@
+name: Cold bench
+
+# ClickBench's cold and hot protocol and startup, by hand, for WCOL, DuckDB (Parquet, single) and
+# ClickHouse (Parquet, single), and Polars and DataFusion on request, all on one runner per arch
+# (docs/ci.md, "Cold bench"). Each entry runs in ClickBench's own driver at a pinned commit, from
+# ClickBench's own scripts with pinned engine versions: before each query's first try the page
+# cache is dropped and a server restarted; every try's wall time and the page cache as it started
+# are recorded beside the engine's own time; then startup by kind, WCOL's cold runs split by
+# native_bench --timing, and every WCOL answer against DuckDB's. A runner has 4 vCPUs and 16 GB;
+# ClickBench's c6a.4xlarge has 16 vCPUs and 32 GiB.
+on:
+  workflow_dispatch:
+    inputs:
+      arch:
+        description: Runner architecture
+        type: choice
+        options: [both, x86-64, arm64]
+        default: both
+      engines:
+        description: ClickBench systems, comma-separated (wcol, duckdb-parquet, clickhouse-parquet, polars, datafusion)
+        type: string
+        default: wcol,duckdb-parquet,clickhouse-parquet
+      threads:
+        description: Threads for every engine (empty, every engine's default, all of the runner's)
+        type: string
+        default: ""
+      memory_gib:
+        description: Memory limit in GiB for every engine that takes one (empty, every engine's default)
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+env:
+  # ClickBench at the commit the entry was written against (2026-12-20).
+  CLICKBENCH_COMMIT: b3df95a0e7cdbb8e87cdf3fd54a695de0df40683
+  DATAFUSION_VERSION: 54.0.0 # what ClickBench's datafusion/install builds
+
+jobs:
+  # ClickBench's datafusion/install builds datafusion-cli from source with fat LTO: about an hour on
+  # 4 vCPUs. It runs here, once per version and arch, and the bench takes the binary.
+  datafusion:
+    name: datafusion-cli (${{ matrix.arch }})
+    if: contains(inputs.engines, 'datafusion')
+    strategy:
+      matrix:
+        arch: ${{ fromJSON(inputs.arch == 'both' && '["x86-64", "arm64"]' || format('["{0}"]', inputs.arch)) }}
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    timeout-minutes: 180
+    defaults:
+      run:
+        shell: bash
+    env:
+      CB: ${{ github.workspace }}/../ClickBench
+    steps:
+      - name: ClickBench
+        run: |
+          git init -q "$CB"
+          git -C "$CB" sparse-checkout set lib datafusion
+          git -C "$CB" fetch -q --depth 1 --filter=blob:none https://github.com/ClickHouse/ClickBench.git "$CLICKBENCH_COMMIT"
+          git -C "$CB" checkout -q FETCH_HEAD
+          grep -q "git checkout $DATAFUSION_VERSION" "$CB/datafusion/install"
+      - uses: actions/cache@v4
+        id: cache
+        with:
+          path: ${{ github.workspace }}/../ClickBench/datafusion/arrow-datafusion/target/release/datafusion-cli
+          key: datafusion-cli-${{ env.DATAFUSION_VERSION }}-${{ matrix.arch }}-${{ env.CLICKBENCH_COMMIT }}
+      - name: Build (ClickBench's install)
+        if: steps.cache.outputs.cache-hit != 'true'
+        working-directory: ${{ github.workspace }}/../ClickBench/datafusion
+        run: ./install
+      - uses: actions/upload-artifact@v4
+        with:
+          name: datafusion-cli-${{ matrix.arch }}
+          path: ${{ github.workspace }}/../ClickBench/datafusion/arrow-datafusion/target/release/datafusion-cli
+
+  bench:
+    name: cold bench (${{ matrix.arch }})
+    needs: datafusion
+    # Without DataFusion if its build failed: the other engines still run.
+    if: ${{ !cancelled() }}
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: ${{ fromJSON(inputs.arch == 'both' && '["x86-64", "arm64"]' || format('["{0}"]', inputs.arch)) }}
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    timeout-minutes: 330
+    defaults:
+      run:
+        shell: bash # with pipefail, so a step piped into tee fails with its command
+    env:
+      CB: ${{ github.workspace }}/../ClickBench
+      OUT: ${{ github.workspace }}/out
+      HITS_URL: https://datasets.clickhouse.com/hits_compatible/hits.parquet
+      # What ClickBench's download script fetches; the bench checks it is the same file.
+      HITS_CLICKBENCH_URL: https://datasets.clickhouse.com/hits_compatible/athena/hits.parquet
+      DUCKDB_VERSION: v2.0.1
+      CLICKHOUSE_VERSION: 26.12.1.2964
+      POLARS_VERSION: 2.2.0
+      ENGINES: ${{ inputs.engines }}
+      THREADS: ${{ inputs.threads }}
+      MEMORY_GIB: ${{ inputs.memory_gib }}
+      # The entry's install builds native_run at the run's commit, as native_bench is built here.
+      WCOL_REF: ${{ github.sha }}
+      MACHINE: GitHub ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+      # As for DuckDB and WCOL, which run a process a query, ClickHouse's 10-minute concurrent test
+      # is skipped too: it is not part of the cold and hot runs.
+      BENCH_CONCURRENT_DURATION: "0"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Inputs
+        run: |
+          for system in ${ENGINES//,/ }; do
+            case "$system" in
+              wcol | duckdb-parquet | clickhouse-parquet | polars | datafusion) ;;
+              *) echo "::error::unknown engine $system"; exit 1 ;;
+            esac
+          done
+          [[ -z "$THREADS" || ( "$THREADS" =~ ^[0-9]+$ && "$THREADS" -ge 1 && "$THREADS" -le $(nproc) ) ]] || { echo "::error::threads must be 1 to $(nproc)"; exit 1; }
+          [[ -z "$MEMORY_GIB" || "$MEMORY_GIB" =~ ^[0-9]+$ ]] || { echo "::error::memory_gib must be whole GiB"; exit 1; }
+          threads=${THREADS:-$(nproc)}
+          physical=$(($(getconf _PHYS_PAGES) * $(getconf PAGESIZE)))
+          # Every engine runs on the first `threads` cores; native_bench as native_run would.
+          echo "CPUS=0-$((threads - 1))" >> "$GITHUB_ENV"
+          echo "NATIVE_BENCH_FLAGS=--threads $threads --nodes $threads --memory $(( ${MEMORY_GIB:-0} > 0 ? MEMORY_GIB * 1073741824 : physical / 4 * 3 ))" >> "$GITHUB_ENV"
+      - name: Machine
+        run: |
+          mkdir -p "$OUT"
+          lscpu > "$OUT/lscpu.txt"
+          {
+            echo "Runner: $MACHINE"
+            echo "CPU: $(lscpu | sed -n 's/^Model name: *//p')"
+            echo "Architecture: $(uname -m)"
+            echo "vCPUs: $(nproc)"
+            echo "Memory: $(free -b | awk '/^Mem:/ { printf "%.1f GiB", $2 / 2^30 }')"
+            echo "Kernel: $(uname -r)"
+            echo "Disk: $(df -h --output=source,size,avail "$GITHUB_WORKSPACE" | tail -n 1)"
+            echo "Threads: ${THREADS:-every engine's default ($(nproc))}; cores $CPUS"
+            echo "Memory limit: ${MEMORY_GIB:+$MEMORY_GIB GiB for every engine that takes one}${MEMORY_GIB:-every engine's default}"
+            echo "Run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          } | tee "$OUT/machine.txt"
+      - name: ClickBench
+        run: |
+          git init -q "$CB"
+          git -C "$CB" sparse-checkout set lib ${ENGINES//,/ }
+          git -C "$CB" fetch -q --depth 1 --filter=blob:none https://github.com/ClickHouse/ClickBench.git "$CLICKBENCH_COMMIT"
+          git -C "$CB" checkout -q FETCH_HEAD
+          cp -R clickbench/wcol "$CB/wcol"
+      - name: Dataset
+        run: |
+          curl -fsSL --retry 5 --retry-all-errors -o "$CB/hits.parquet" "$HITS_URL" &
+          download=$!
+          # ClickBench's own copy, hashed as it streams, never stored.
+          curl -fsSL --retry 5 --retry-all-errors "$HITS_CLICKBENCH_URL" | sha256sum | cut -d' ' -f1 > "$RUNNER_TEMP/clickbench.sha256" &
+          stream=$!
+          wait "$download"
+          wait "$stream"
+          ours=$(sha256sum "$CB/hits.parquet" | cut -d' ' -f1)
+          theirs=$(cat "$RUNNER_TEMP/clickbench.sha256")
+          {
+            echo "Dataset: $HITS_URL, $(stat -c %s "$CB/hits.parquet") bytes, sha256 $ours"
+            echo "ClickBench's download: $HITS_CLICKBENCH_URL, sha256 $theirs ($([ "$ours" = "$theirs" ] && echo same file || echo DIFFERENT))"
+          } | tee -a "$OUT/machine.txt"
+          # The disk as a cold try reads it: 2 GiB of the file after dropping the caches.
+          sync; echo 3 | sudo tee /proc/sys/vm/drop_caches > /dev/null
+          echo "Cold read: $(dd if="$CB/hits.parquet" of=/dev/null bs=16M count=128 2>&1 | tail -n 1)" | tee -a "$OUT/machine.txt"
+      # Each engine at a pinned version where ClickBench's install would fetch the latest: the
+      # install finds it in place and fetches nothing.
+      - name: DuckDB ${{ env.DUCKDB_VERSION }}
+        if: contains(inputs.engines, 'duckdb-parquet')
+        run: |
+          case "${{ matrix.arch }}" in
+            x86-64) asset=duckdb-cli-linux-amd64.tar.gz sha=b676268be4d39e4e41a904442c9796c9914e645cc085c7505f048f2c992b5eca ;;
+            arm64) asset=duckdb-cli-linux-arm64.tar.gz sha=84e37891fcc45c887e30220f51a4914995cd8174139e87f8efd311ac83c956a7 ;;
+          esac
+          curl -fsSL --retry 5 -o "$RUNNER_TEMP/duckdb.tar.gz" "https://github.com/duckdb/duckdb/releases/download/$DUCKDB_VERSION/$asset"
+          echo "$sha  $RUNNER_TEMP/duckdb.tar.gz" | sha256sum -c
+          sudo mkdir -p /opt/duckdb
+          sudo tar -xzf "$RUNNER_TEMP/duckdb.tar.gz" -C /opt/duckdb
+          sudo ln -sf /opt/duckdb/duckdb /usr/local/bin/duckdb
+      - name: ClickHouse ${{ env.CLICKHOUSE_VERSION }}
+        if: contains(inputs.engines, 'clickhouse-parquet')
+        run: |
+          case "${{ matrix.arch }}" in
+            x86-64) arch=amd64 sha=32324b144ff6095ac80332ecfbaa313d3a99f642ad4bbfdd82f12cebae6bff55 ;;
+            arm64) arch=arm64 sha=10bb430784305775a53496f25301c50dfea272e4e2205394b58ede135dff88af ;;
+          esac
+          name="clickhouse-common-static-$CLICKHOUSE_VERSION-$arch.tgz"
+          curl -fsSL --retry 5 -o "$RUNNER_TEMP/$name" "https://github.com/ClickHouse/ClickHouse/releases/download/v$CLICKHOUSE_VERSION-stable/$name"
+          echo "$sha  $RUNNER_TEMP/$name" | sha256sum -c
+          tar -xzf "$RUNNER_TEMP/$name" -C "$RUNNER_TEMP"
+          cp "$RUNNER_TEMP/clickhouse-common-static-$CLICKHOUSE_VERSION/usr/bin/clickhouse" "$CB/clickhouse-parquet/clickhouse"
+      - name: Polars ${{ env.POLARS_VERSION }}
+        if: contains(inputs.engines, 'polars')
+        working-directory: ${{ github.workspace }}/../ClickBench/polars
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq python3-venv
+          python3 -m venv myenv
+          myenv/bin/pip install --quiet "polars==$POLARS_VERSION" pyarrow fastapi uvicorn
+      - uses: actions/download-artifact@v4
+        if: contains(inputs.engines, 'datafusion')
+        continue-on-error: true
+        with:
+          name: datafusion-cli-${{ matrix.arch }}
+          path: ${{ github.workspace }}/../ClickBench/datafusion/arrow-datafusion/target/release
+      - name: Install
+        run: |
+          datafusion=$CB/datafusion/arrow-datafusion/target/release/datafusion-cli
+          chmod +x "$datafusion" 2> /dev/null || true
+          for system in ${ENGINES//,/ }; do
+            if [ "$system" = datafusion ] && [ ! -x "$datafusion" ]; then
+              echo "::warning::no datafusion-cli from its build job: DataFusion does not run"
+              continue
+            fi
+            echo "::group::$system"
+            (cd "$CB/$system" && ./install)
+            echo "::endgroup::"
+          done
+          sync
+          {
+            echo "WCOL: $WCOL_REF"
+            echo "ClickBench: $CLICKBENCH_COMMIT"
+            [ ! -x "$CB/wcol/native_run" ] || echo "native_run: $("$CB/wcol/native_run" --version), $(rustc --version)"
+            [ ! -x /usr/local/bin/duckdb ] || echo "DuckDB: $(duckdb --version)"
+            [ ! -x "$CB/clickhouse-parquet/clickhouse" ] || echo "ClickHouse: $("$CB/clickhouse-parquet/clickhouse" --version)"
+            [ ! -d "$CB/polars/myenv" ] || echo "Polars: $("$CB/polars/myenv/bin/python3" -c 'import polars, sys; print(polars.__version__, "on Python", sys.version.split()[0])')"
+            [ ! -x "$CB/datafusion/arrow-datafusion/target/release/datafusion-cli" ] || echo "DataFusion: $("$CB/datafusion/arrow-datafusion/target/release/datafusion-cli" --version)"
+          } | tee "$OUT/versions.txt"
+          [ ! -d "$CB/polars/myenv" ] || "$CB/polars/myenv/bin/pip" freeze > "$OUT/polars-freeze.txt"
+      - name: native_bench
+        if: contains(inputs.engines, 'wcol')
+        working-directory: rust
+        run: |
+          cargo build --release --locked -p wcol --features native,alloc-track-native --bin native_bench
+          cp target/release/native_bench "$RUNNER_TEMP/native_bench"
+          rm -rf target
+      # One engine at a time, each on the machine alone, in this order.
+      - name: WCOL
+        if: ${{ !cancelled() && contains(inputs.engines, 'wcol') }}
+        run: taskset -c "$CPUS" scripts/cold-bench/engine.sh "$CB" wcol "$MACHINE" "$OUT"
+      - name: WCOL's cold runs, split
+        if: ${{ !cancelled() && contains(inputs.engines, 'wcol') }}
+        run: |
+          # shellcheck disable=SC2086
+          taskset -c "$CPUS" scripts/cold-bench/wcol-split.sh "$CB" "$RUNNER_TEMP/native_bench" "$OUT/wcol-split.jsonl" $NATIVE_BENCH_FLAGS
+      - name: DuckDB (Parquet, single)
+        if: ${{ !cancelled() && contains(inputs.engines, 'duckdb-parquet') }}
+        run: taskset -c "$CPUS" scripts/cold-bench/engine.sh "$CB" duckdb-parquet "$MACHINE" "$OUT"
+      - name: ClickHouse (Parquet, single)
+        if: ${{ !cancelled() && contains(inputs.engines, 'clickhouse-parquet') }}
+        run: taskset -c "$CPUS" scripts/cold-bench/engine.sh "$CB" clickhouse-parquet "$MACHINE" "$OUT"
+      - name: Polars
+        if: ${{ !cancelled() && contains(inputs.engines, 'polars') }}
+        run: taskset -c "$CPUS" scripts/cold-bench/engine.sh "$CB" polars "$MACHINE" "$OUT"
+      - name: DataFusion
+        if: ${{ !cancelled() && contains(inputs.engines, 'datafusion') }}
+        run: |
+          [ -x "$CB/datafusion/arrow-datafusion/target/release/datafusion-cli" ] || exit 0
+          taskset -c "$CPUS" scripts/cold-bench/engine.sh "$CB" datafusion "$MACHINE" "$OUT"
+      - uses: actions/setup-node@v4
+        if: ${{ !cancelled() }}
+        with:
+          node-version: 22
+          cache: npm
+      - name: Answers against DuckDB
+        if: ${{ !cancelled() && contains(inputs.engines, 'wcol') }}
+        env:
+          ORACLE_MEMORY: 10GB
+        run: |
+          npm ci
+          npx tsx scripts/clickbench-entry/answers.ts "$CB/wcol" "$OUT/answers.jsonl" | tee "$OUT/answers.txt"
+      - name: Report
+        if: ${{ !cancelled() }}
+        run: |
+          [ -d node_modules ] || npm ci
+          for system in ${ENGINES//,/ }; do
+            [ -f "$OUT/$system.log" ] || continue
+            npx tsx scripts/clickbench-entry/result.ts "$OUT/$system.log" "$MACHINE" > "$OUT/$system.json" || rm "$OUT/$system.json"
+          done
+          npx tsx scripts/cold-bench/report.ts "$OUT" "${{ matrix.arch }}: $(lscpu | sed -n 's/^Model name: *//p'), $(nproc) vCPUs" > /dev/null
+          cat "$OUT/summary.md" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: cold-bench-${{ matrix.arch }}
+          path: out/

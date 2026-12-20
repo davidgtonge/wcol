@@ -139,13 +139,14 @@ impl Read for Broken {
 fn a_broken_edge_fails_the_reducer() {
     let state = started(1);
     assert_eq!(put(&state, 0, &mut Broken(Some(b"half"))), 400);
-    assert!(read_output(&state).is_err());
-    state.settled();
+    // The edge's request answers once the reducer has failed with its cause: had it let the
+    // edge's end go first, the reducer could fail on that loss instead.
     let status = status_text(&state);
     assert!(
         status.starts_with("error: ") && status.contains("scan edge 0 closed before it ended"),
         "{status}"
     );
+    assert!(read_output(&state).is_err());
 }
 
 #[test]

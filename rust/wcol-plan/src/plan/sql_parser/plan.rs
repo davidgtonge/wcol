@@ -988,6 +988,18 @@ fn apply(
             "text in an expression over aggregates",
         ));
     }
+    // A typed key or aggregate holds its stored integer, not the value it prints.
+    let typed = |operand| {
+        let source = match operand {
+            Operand::Key(at) => OutputSource::Key(at),
+            Operand::Aggregate(at) => OutputSource::Aggregate(at),
+            Operand::Computed(_) | Operand::Int(_) | Operand::Float(_) => return false,
+        };
+        source_print(source, cols.table, agg) != Print::Plain
+    };
+    if typed(left) || typed(right) {
+        return Err(PlanError::Unsupported(TYPED));
+    }
     let value = GroupValue::Apply(Apply { op, left, right });
     Ok(Operand::Computed(add_new(&mut agg.computed, value)))
 }

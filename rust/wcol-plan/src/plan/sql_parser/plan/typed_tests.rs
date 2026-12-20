@@ -154,8 +154,8 @@ fn a_literal_not_of_its_columns_type_is_refused() {
     assert_eq!(compare("u = 'abc'"), Err(refused));
 }
 
-/// A function, a constant added, a sum of anything but a DECIMAL, or LIKE would take a typed
-/// column's stored integer or bytes for its value.
+/// A function, a constant added, a sum of anything but a DECIMAL, a pattern, or an expression
+/// over its key or aggregate would take a typed column's stored integer or bytes for its value.
 #[test]
 fn what_a_typed_value_does_not_mean_is_refused() {
     for sql in [
@@ -169,6 +169,17 @@ fn what_a_typed_value_does_not_mean_is_refused() {
         "SELECT LENGTH(u), COUNT(*) FROM t GROUP BY LENGTH(u)",
         "SELECT DATE_TRUNC('minute', ts), COUNT(*) FROM t GROUP BY DATE_TRUNC('minute', ts)",
         "SELECT COUNT(*) FROM t WHERE u LIKE 'a%'",
+        "SELECT COUNT(*) FROM t WHERE u ILIKE 'a%'",
+        "SELECT COUNT(*) FROM t WHERE u GLOB 'a*'",
+        "SELECT COUNT(*) FROM t WHERE u SIMILAR TO 'a.*'",
+        "SELECT COUNT(*) FROM t WHERE NOT regexp_matches(u, 'a')",
+        "SELECT COUNT(*) FROM t WHERE n = 1 OR u ~ 'a'",
+        "SELECT MAX(dec) * 2 FROM t",
+        "SELECT MAX(d) - MIN(d) FROM t",
+        "SELECT round(AVG(dec), 1) FROM t",
+        "SELECT d, COUNT(*) FROM t GROUP BY d HAVING d > 3",
+        "SELECT n, SUM(dec) FROM t GROUP BY n HAVING SUM(dec) > 1",
+        "SELECT n FROM t GROUP BY n ORDER BY MAX(ts) - MIN(ts)",
     ] {
         assert_eq!(
             plan(sql).err(),
@@ -176,8 +187,13 @@ fn what_a_typed_value_does_not_mean_is_refused() {
             "{sql}"
         );
     }
-    // A plain column takes them still.
+    // A plain column takes them still, and a typed column's count.
     plan("SELECT SUM(n + 1), MIN(n - 1), n + 1 AS k FROM t GROUP BY n + 1").unwrap();
+    plan(
+        "SELECT n, MAX(n) * 2, COUNT(d) + 1 FROM t GROUP BY n HAVING COUNT(dec) > 1 OR \
+         SUM(n) > 2 ORDER BY MAX(d)",
+    )
+    .unwrap();
 }
 
 /// A key, a column, and a SUM, AVG, MIN or MAX print as their column; a count plainly.

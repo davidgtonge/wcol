@@ -16,10 +16,8 @@ base64 = "0.22"
 # `native_bench` and `run_procs` read the process's CPU time and resident peak (`getrusage`);
 # `run_procs` keeps a child's connections open across `exec` (`fcntl`).
 libc = "0.2"
-# The native binaries' allocator (`alloc_track`), C built by `cc` as libzstd is, and its options
-# (`alloc_track::keep_resident_to_heap`).
+# The native binaries' allocator (`alloc_track`), C built by `cc` as libzstd is.
 mimalloc = { version = "0.1.52", optional = true }
-libmimalloc-sys = { version = "0.1.49", optional = true, features = ["extended"] }
 
 [dev-dependencies]
 # The scan-split example reads its combiner stats.
@@ -37,7 +35,7 @@ gzip = ["wcol-exec/gzip"]
 # Parquet ZSTD pages, libzstd's C. On in every native build, which has a C compiler at hand; the
 # reducer server, built for musl from no features, leaves it off, as it does mimalloc.
 zstd = ["wcol-exec/zstd"]
-native = ["zstd", "dep:mimalloc", "dep:libmimalloc-sys"]
+native = ["zstd", "dep:mimalloc"]
 # Portable SIMD in scanner v2. Requires nightly-2026-05-01.
 simd = ["wcol-exec/simd"]
 # `CREATE MODEL`'s k-means, which the native binaries leave out; the tests turn it on.

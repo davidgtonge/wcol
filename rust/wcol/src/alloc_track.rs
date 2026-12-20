@@ -228,47 +228,29 @@ pub fn snapshot() -> MemorySnapshot {
     }
 }
 
-/// Keep what the OS charges the process to what its heap holds, so that a budget bounds it
-/// (`docs/native-host.md` section 6). Called first in each native binary's `main`, before it
-/// starts a thread: mimalloc's options are not thread safe. Two of mimalloc's defaults keep
-/// memory resident that no reservation counts:
-/// - **It returns freed memory to the OS a second later** (`purge_delay`, 1,000 ms in
-///   mimalloc 3). A table's old buffer, freed as it doubles, or a task's, freed as it ends, goes
-///   back to the pool at once and may be granted again while its pages are still resident.
-///   This purges at once.
-/// - **On Linux, transparent huge pages back its arenas:** under `always`, or `madvise`, which
-///   mimalloc asks for, a span touched anywhere in a 2 MiB page faults in all of it, and a purge
-///   inside one frees nothing until the kernel splits it. This turns them off for the process.
+/// Give up transparent huge pages under a small budget, so that the budget bounds what the OS
+/// charges the process (`docs/native-host.md` section 6). Called once a binary has read its
+/// arguments, before it starts a thread; processes it starts keep the setting.
 ///
-/// On the 2M sample at a 192 MiB budget and four workers, Q4's peak anonymous memory fell from
-/// 120 to 37 MiB and Q33's from 264 to 153, against engine peaks of 39 and 177 MiB.
+/// On Linux mimalloc's arenas take huge pages (under THP `always`, or `madvise`, which it asks
+/// for): a span touched anywhere in a 2 MiB page faults in all of it, and memory freed inside
+/// one stays resident until the kernel splits it. No reservation counts those bytes. On full
+/// hits with four workers they were 100 to 180 MiB past the engine's peak, and under a cgroup's
+/// 256 MiB limit at a 192 MiB budget the OOM killer stopped eleven queries. Without huge pages a
+/// query's anonymous memory stays within what the host reserved. They are worth 3 to 6% on the
+/// hash-heavy queries, though, so with no budget or one of [`HUGE_PAGES_FROM`] or more, of which
+/// those bytes are a twentieth at most, the process keeps them.
 #[cfg(feature = "native")]
-pub fn keep_resident_to_heap() {
-    // SAFETY: setting an option only stores its value.
-    unsafe { libmimalloc_sys::mi_option_set(PURGE_DELAY, 0) };
-    // SAFETY: `PR_SET_THP_DISABLE` only sets a flag of this process's memory.
+pub fn fit_pages_to_budget(budget: Option<u64>) {
     #[cfg(target_os = "linux")]
-    unsafe {
-        libc::prctl(libc::PR_SET_THP_DISABLE, 1, 0, 0, 0)
-    };
-}
-
-/// `mi_option_purge_delay` in `mimalloc.h`, which `libmimalloc-sys` names no constant for.
-#[cfg(feature = "native")]
-const PURGE_DELAY: libmimalloc_sys::mi_option_t = 15;
-
-#[cfg(all(test, feature = "native"))]
-mod tests {
-    use super::{keep_resident_to_heap, PURGE_DELAY};
-
-    /// The option it sets is mimalloc's purge delay: a second by default in mimalloc 3, so a
-    /// mimalloc whose options are numbered otherwise fails here, not silently.
-    #[test]
-    fn it_purges_freed_memory_at_once() {
-        // SAFETY: reading an option only loads its value.
-        let delay = || unsafe { libmimalloc_sys::mi_option_get(PURGE_DELAY) };
-        assert_eq!(delay(), 1_000);
-        keep_resident_to_heap();
-        assert_eq!(delay(), 0);
+    if budget.is_some_and(|budget| budget < HUGE_PAGES_FROM) {
+        // SAFETY: `PR_SET_THP_DISABLE` only sets a flag on this process's memory.
+        unsafe { libc::prctl(libc::PR_SET_THP_DISABLE, 1, 0, 0, 0) };
     }
+    #[cfg(not(target_os = "linux"))]
+    let _ = budget; // Only Linux has transparent huge pages.
 }
+
+/// The smallest budget at which the native binaries keep huge pages.
+#[cfg(feature = "native")]
+pub const HUGE_PAGES_FROM: u64 = 4 << 30;

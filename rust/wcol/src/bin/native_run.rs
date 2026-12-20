@@ -113,8 +113,10 @@ fn run(args: &Args) -> Result<String, String> {
 }
 
 fn main() {
-    alloc_track::keep_resident_to_heap();
-    let answer = parse_args().and_then(|args| run(&args));
+    let answer = parse_args().and_then(|args| {
+        alloc_track::fit_pages_to_budget(args.budget);
+        run(&args)
+    });
     match answer {
         Ok(json) => println!("{json}"),
         Err(why) => {

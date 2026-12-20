@@ -146,11 +146,11 @@ fn parse_args() -> Result<Args, String> {
 }
 
 fn main() {
-    alloc_track::keep_resident_to_heap();
     let args = parse_args().unwrap_or_else(|why| {
         eprintln!("{why}");
         std::process::exit(2);
     });
+    alloc_track::fit_pages_to_budget(args.budget);
     let file = File::open(&args.path).unwrap_or_else(|err| {
         eprintln!("{}: {err}", args.path);
         std::process::exit(2);

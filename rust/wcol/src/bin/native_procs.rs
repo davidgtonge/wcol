@@ -108,11 +108,13 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
 }
 
 fn main() {
-    alloc_track::keep_resident_to_heap();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let done = match args.first().map(String::as_str) {
         Some("--worker") => serve(&args[1..]),
-        _ => parse_args(&args).and_then(|args| bench(&args)),
+        _ => parse_args(&args).and_then(|args| {
+            alloc_track::fit_pages_to_budget(args.budget);
+            bench(&args)
+        }),
     };
     if let Err(why) = done {
         eprintln!("native_procs: {why}");

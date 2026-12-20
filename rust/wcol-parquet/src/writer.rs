@@ -1301,7 +1301,7 @@ fn cell_payload(
     }
 }
 
-/// The sink columns for catalog columns `ids`, in order.
+/// The sink columns for catalog columns `ids`, in order, a DATE annotated as one.
 pub fn sink_columns(
     catalog: &[wcol_data::catalog::CatalogColumn],
     ids: &[u32],
@@ -1319,7 +1319,7 @@ pub fn sink_columns(
                 optional: column.max_def > 0,
                 physical: column.physical,
                 type_length: column.type_length,
-                date: false,
+                date: column.logical == wcol_data::catalog::Logical::Date,
             })
         })
         .collect()

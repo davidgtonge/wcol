@@ -129,6 +129,7 @@ mod tests {
                 kind: ColumnKind::Number,
                 physical: 2,
                 type_length: 0,
+                logical: wcol_data::catalog::Logical::None,
                 max_def: 0,
                 max_rep: 0,
                 null_free: false,

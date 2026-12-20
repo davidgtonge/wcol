@@ -234,6 +234,7 @@ fn a_streamed_export_keeps_the_schema_types_of_columns_of_nulls() {
         optional: true,
         physical,
         type_length: 0,
+        date: false,
     };
     let parquet = CoordinatorStep::Parquet {
         target_row_group_rows: 64,
@@ -657,6 +658,7 @@ fn a_json_step_writes_what_the_coordinator_prints_from_row_frames() {
         .map(|(name, column)| ResultColumn {
             name: name.into(),
             column,
+            print: crate::tasks::finalise::json::Print::Plain,
         })
         .collect();
     for row_cap in [0, 7, 100_000] {
@@ -708,6 +710,7 @@ fn parquet_query() -> (Query, CoordinatorStep) {
         optional: true,
         physical,
         type_length: 0,
+        date: false,
     };
     let parquet = CoordinatorStep::Parquet {
         target_row_group_rows: 2,
@@ -749,6 +752,7 @@ fn a_streamed_shard_export_equals_its_golden() {
         optional: true,
         physical: 2,
         type_length: 0,
+        date: false,
     };
     let parquet = CoordinatorStep::Parquet {
         target_row_group_rows: 64,
@@ -1107,6 +1111,7 @@ fn row_parquet_bytes_equal_their_golden() {
         optional: true,
         physical: 2,
         type_length: 0,
+        date: false,
     };
     let parquet = CoordinatorStep::Parquet {
         target_row_group_rows: 128,
@@ -1341,6 +1346,7 @@ fn a_row_finaliser_of_no_producers_writes_its_empty_answer() {
             optional: true,
             physical: 2,
             type_length: 0,
+            date: false,
         }],
     };
     let steps = vec![join(), CoordinatorStep::Project(vec![USER]), parquet];

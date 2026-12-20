@@ -6,6 +6,7 @@
 //! them under these names ([`wcol_exec::tasks::finalise::json`]). Nothing here orders, windows
 //! or merges anything.
 
+use crate::plan::column_types::print;
 use crate::plan::logical::Limit;
 use crate::plan::physical_plan::{Merge, Shape, Sink, WcolPhysicalPlan};
 use crate::plan::sql_parser::{OutputItem, OutputSource};
@@ -15,7 +16,7 @@ use wcol_data::{OwnedWcolBatch, RowBatchWcsEgress, RowBatchWcsIngress, WcolColum
 use wcol_exec::program::types::{AggKind, GroupValue};
 use wcol_exec::program::types::{SortKey, SortTarget};
 use wcol_exec::tasks::finalise::coordinator::{CoordinatorStep, ExportColumn};
-use wcol_exec::tasks::finalise::json::ResultColumn;
+use wcol_exec::tasks::finalise::json::{Print, ResultColumn};
 
 /// Result columns for `plan` under the frontend's `SELECT` list `output`. An aggregate's row
 /// holds its keys, then its aggregates; a footer answer's, its aggregates.
@@ -45,6 +46,7 @@ pub fn result_columns(
             Ok(ResultColumn {
                 name: item.name.clone(),
                 column,
+                print: item.print,
             })
         })
         .collect()
@@ -58,6 +60,7 @@ pub fn row_result_columns(output: &[OutputItem]) -> Result<Vec<ResultColumn>, St
             OutputSource::Column(column) => Ok(ResultColumn {
                 name: item.name.clone(),
                 column,
+                print: item.print,
             }),
             OutputSource::Key(_) | OutputSource::Aggregate(_) => Err(misfit(item)),
         })
@@ -85,7 +88,7 @@ pub fn row_steps(
     sink: Sink,
     columns: &[u32],
     catalog: &[CatalogColumn],
-) -> Result<Vec<CoordinatorStep>, String> {
+) -> WcolResult<Vec<CoordinatorStep>> {
     let mut steps = order_steps(sort.to_vec(), limit);
     steps.extend(project.map(|project| CoordinatorStep::Project(project.to_vec())));
     if let Sink::Parquet { row_group_rows } = sink {
@@ -136,7 +139,7 @@ pub fn finalize_steps(merge: &Merge) -> Result<Vec<CoordinatorStep>, String> {
 /// `SELECT` order, then one Parquet file. Columns are typed from the source: group keys keep
 /// their Parquet type (floats widen to DOUBLE, as the finalizer does); counts and integer
 /// `SUM` / `MIN` / `MAX` are INT64; `AVG` and float aggregates are DOUBLE. A computed value is
-/// typed as its base.
+/// typed as its base. A DATE key, `MIN` or `MAX` is an INT32 annotated DATE ([`exports_date`]).
 pub fn export_steps(
     merge: &Merge,
     columns: &[ResultColumn],
@@ -151,10 +154,11 @@ pub fn export_steps(
             .ok_or_else(|| format!("column {column} is not in the catalog"))
     };
     use wcol_parquet::physical_type;
-    use wcol_parquet::physical_type::{DOUBLE, INT64};
+    use wcol_parquet::physical_type::{DOUBLE, INT32, INT64};
     let float = physical_type::is_float;
     let mut export = Vec::with_capacity(columns.len());
     for result in columns {
+        let date = exports_date(&result.name, result.print)?;
         let index = result.column as usize;
         let (physical, type_length, optional) = if index < group_by.len() {
             let source = leaf(group_by[index])?;
@@ -189,6 +193,7 @@ pub fn export_steps(
                     optional: true,
                     physical: INT64,
                     type_length: 0,
+                    date,
                 });
                 continue;
             };
@@ -218,8 +223,9 @@ pub fn export_steps(
         export.push(ExportColumn {
             name: result.name.clone(),
             optional,
-            physical,
+            physical: if date { INT32 } else { physical },
             type_length,
+            date,
         });
     }
     steps.push(CoordinatorStep::Project(
@@ -236,7 +242,7 @@ pub fn export_steps(
 pub(crate) fn export_columns_of(
     ids: &[u32],
     catalog: &[CatalogColumn],
-) -> Result<Vec<ExportColumn>, String> {
+) -> WcolResult<Vec<ExportColumn>> {
     ids.iter()
         .map(|id| {
             let column = catalog
@@ -247,9 +253,23 @@ pub(crate) fn export_columns_of(
                 optional: column.max_def > 0,
                 physical: column.physical,
                 type_length: column.type_length,
+                date: exports_date(&column.name, print(column.logical))?,
             })
         })
         .collect()
+}
+
+/// Whether a column printing as `print` exports as a DATE. The Parquet writer annotates no
+/// other logical type, so a column printing any other way of its own cannot export.
+pub(crate) fn exports_date(name: &str, print: Print) -> WcolResult<bool> {
+    match print {
+        Print::Plain => Ok(false),
+        Print::Date => Ok(true),
+        _ => Err(WcolError::new(
+            ErrorClass::Refused,
+            format!("cannot export {name}: WCOL writes Parquet's DATE and no other logical type"),
+        )),
+    }
 }
 
 /// `batch` as the WCS1 row frames a root task sends, ended.

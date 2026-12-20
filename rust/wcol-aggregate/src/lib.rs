@@ -896,6 +896,10 @@ struct Workspace {
     /// One spill write: a block, after its segment's header for a segment's first. Empty until
     /// the first spill.
     spill: Box<[u8]>,
+    /// A block's LZ4 encoding as it is written ([`run::zip_bytes`]), and an LZ4 block read,
+    /// decoded: a longest block. Empty until the first spill.
+    encoded: Box<[u8]>,
+    decoded: Box<[u8]>,
     /// The read buffer, holding a segment's header and a longest block. Empty until the first
     /// rebuild.
     read: Box<[u8]>,
@@ -992,12 +996,14 @@ impl Reducer {
     }
 
     /// The bytes a reducer of `config` allocates only once it spills, within
-    /// [`Reducer::floor_bytes`]: its spill block, its read buffer, and the list of the partitions
-    /// its spills write, at its most.
+    /// [`Reducer::floor_bytes`]: its spill block, its read buffer, its LZ4 buffers and the
+    /// encoder's table, and the list of the partitions its spills write, at its most.
     pub fn spill_bytes(config: &Config) -> Result<usize, ConfigError> {
         let partitions = spill::most_partitions(&config.schema);
+        let room = spill::room(config);
+        let lz4 = add(add(run::zip_bytes(room), room)?, run::LZ4_TABLE)?;
         add(
-            mul(2, config.io_bytes)?,
+            add(mul(2, config.io_bytes)?, lz4)?,
             mul(partitions, size_of::<spill::Partition>())?,
         )
     }
@@ -1044,6 +1050,8 @@ impl Reducer {
             starts: [0; spill::FAN],
             shared: [spill::Shared::Empty; spill::FAN],
             spill: Box::default(),
+            encoded: Box::default(),
+            decoded: Box::default(),
             read: Box::default(),
             held: Group::new(Some(held_key(&dims)), s)?,
             folded: Group::new(dims.folded_key, s)?,

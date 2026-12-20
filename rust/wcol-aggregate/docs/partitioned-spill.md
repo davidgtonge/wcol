@@ -292,6 +292,29 @@ and Q34's 1.6 (CI counters, arm64).
   little at its opening size (`give_back`'s last case), and grow a key arena that cannot double
   to the largest a table indexes rather than fail.
 
+## LZ4 blocks (2026-12-20)
+
+- A block's payload is stored as LZ4 (`lz4_flex`, safe Rust) when that saves a sixteenth of
+  it, raw when not; the encoding byte in its head says which (`run.rs`). Every host stores and
+  reads a block's bytes as before: the encoding lies within the block, and nothing a host does
+  changes. A kept block is held compressed, so the blocks' grant holds more of them.
+- The check is of the bytes stored, verified before an LZ4 payload is decoded; a payload that
+  does not decode to the length it states is corrupt.
+- A reducer allocates at its first spill an LZ4 output buffer (LZ4's longest output of a
+  longest block, about 1.1 of it) and a decode buffer of a longest block, and `lz4_flex`
+  allocates its 16 KiB table on each block it compresses: about 553 KiB more a reducer at
+  256 KiB `io_bytes`, all counted in `Reducer::spill_bytes` and so the floor. The two buffers
+  cannot be one: a split's spill compresses while the block being rebuilt lies decoded.
+- Under a real memory limit spill goes to disk, and its bytes are its cost. Hetzner, Q33 at a
+  1 GiB cgroup (768 MiB budget, 4 cores): 77.5 and 71.1 s raw against 36.6 and 24.2 s, 2.48
+  GiB written against 5.17 and 4.6 GiB read against 10.9. CI's runners keep spill in the page
+  cache, where compressing costs more than it saves (lab, full hits at 1 GiB: x86 1.13x, arm
+  0.95x, one run each).
+- Tests: `run.rs`'s LZ4 tests (a block decodes to the raw one's bytes; any changed bit is
+  caught before decoding; a payload that does not decode to its length is corrupt and never
+  panics, though it checks), segments read through any buffer with LZ4 and raw blocks mixed,
+  and the sim's corrupt-run test on LZ4 blocks (a changed bit, two blocks swapped).
+
 ## Left for later steps
 
 - Each rebuilt partition flushes its own last output frame, about one part-full frame more a

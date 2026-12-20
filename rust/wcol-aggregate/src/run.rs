@@ -24,11 +24,14 @@
 //! straddles two blocks. Only keys are ever compared, so the byte order of the framing is free.
 //!
 //! The head: a check of the rest of the block, the group count, the payload's length and its
-//! encoding (raw, the only one), each a little-endian `u32` but the encoding's byte. [`next`]
-//! gives a block only once it checks and its key and sketch bytes are framed as a segment's
-//! are, so that taking its groups cannot fail. The checks catch bytes changed in storage and a
-//! header read with another layout's widths; they guard against accidental corruption, not
-//! deliberate tampering.
+//! encoding, each a little-endian `u32` but the encoding's byte. A payload is stored raw, as
+//! laid out, or as LZ4 when that saves a sixteenth of it: its length as laid out, a `u32`, then
+//! the LZ4 block of it. The check is of the bytes stored. [`next`] gives a block only once it
+//! checks, an LZ4 one decodes to its length, and its key and sketch bytes are framed as a
+//! segment's are, so that taking its groups cannot fail. The checks catch bytes changed in
+//! storage, before any is decoded, and a header read with another layout's widths; they guard
+//! against accidental corruption, not deliberate tampering. The encoding lies within the block,
+//! so a host stores and reads a block's bytes whatever they hold.
 //!
 //! A writer lays a block out for the groups it holds ([`Fill`]), puts their keys and hashes at
 //! once ([`keys_mut`]), each one's sketches and each column's values, and [`finish`]es it.
@@ -111,8 +114,21 @@ impl Shape {
 pub const HEAD: usize = 13;
 /// Bytes of a key's hash.
 const HASH: usize = 8;
-/// The only encoding: the payload as laid out.
+/// The payload as laid out.
 const RAW: u8 = 0;
+/// The payload's length as laid out, then the LZ4 block of it.
+const LZ4: u8 = 1;
+/// The LZ4 encoder's table, which it allocates and frees on each call (`lz4_flex` takes none
+/// from its caller): 4096 `u32` slots.
+pub const LZ4_TABLE: usize = 16 << 10;
+
+/// Bytes [`finish`] encodes a block of at most `room` bytes through: LZ4's longest output of
+/// its payload (`lz4_flex::block::get_maximum_output_size`, which overflows), which the
+/// encoder asks for whatever it writes.
+pub fn zip_bytes(room: usize) -> usize {
+    let payload = room.saturating_sub(HEAD);
+    payload.saturating_add(payload / 10).saturating_add(20)
+}
 
 /// The bytes of a block of one group whose key is `key` bytes and sketches `sketch_bytes`; for
 /// the longest of each, the least room a block needs.
@@ -143,11 +159,13 @@ fn at(shape: Shape, n: usize) -> At {
     }
 }
 
-/// A whole block, checked: `n` groups in `len` bytes.
+/// A whole block, checked: `n` groups in `len` bytes, laid out where they lie, or, for an LZ4
+/// block, in the first `decoded` bytes of the decode buffer, its head's aside.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Block {
     pub n: usize,
     pub len: usize,
+    pub decoded: Option<usize>,
 }
 
 /// The end of group `i`'s part of the bytes whose ends lie at `ends`.
@@ -235,14 +253,23 @@ pub enum Next {
     Refill,
     /// Nothing, and the segment has nothing more.
     Exhausted,
-    /// A block longer than `room`, a payload whose check does not match, key or sketch bytes
-    /// not framed as a segment's, or a block the segment ends partway through.
+    /// A block longer than `room`, a payload whose check does not match, an LZ4 payload that
+    /// does not decode to its length, key or sketch bytes not framed as a segment's, or a block
+    /// the segment ends partway through.
     Corrupt,
 }
 
 /// What `unread`, `place` bytes into its segment, starts with: `more` when the segment has bytes
-/// not yet read, `room` the most bytes a block takes.
-pub fn next(unread: &[u8], place: u64, more: bool, shape: Shape, room: usize) -> Next {
+/// not yet read, `room` the most bytes a block takes. An LZ4 block is decoded into `decoded`,
+/// `room` bytes.
+pub fn next(
+    unread: &[u8],
+    place: u64,
+    more: bool,
+    shape: Shape,
+    room: usize,
+    decoded: &mut [u8],
+) -> Next {
     let Some(head) = unread.get(..HEAD) else {
         return match (more, unread.is_empty()) {
             (true, _) => Next::Refill,
@@ -251,7 +278,7 @@ pub fn next(unread: &[u8], place: u64, more: bool, shape: Shape, room: usize) ->
         };
     };
     let (n, payload) = (le_u32(head, 4) as usize, le_u32(head, 8) as usize);
-    if n == 0 || head[12] != RAW || payload > room.saturating_sub(HEAD) {
+    if n == 0 || head[12] > LZ4 || payload > room.saturating_sub(HEAD) {
         return Next::Corrupt;
     }
     let Some(b) = unread.get(..HEAD + payload) else {
@@ -260,9 +287,34 @@ pub fn next(unread: &[u8], place: u64, more: bool, shape: Shape, room: usize) ->
             false => Next::Corrupt,
         };
     };
-    match placed(check(&b[4..]), place) == le_u32(head, 0) && framed(b, shape, n) {
-        true => Next::Block(Block { n, len: b.len() }),
+    if placed(check(&b[4..]), place) != le_u32(head, 0) {
+        return Next::Corrupt;
+    }
+    let (laid, decoded) = match head[12] {
+        RAW => (b, None),
+        _ => match decode(&b[HEAD..], room, decoded) {
+            Some(len) => (&decoded[..len], Some(len)),
+            None => return Next::Corrupt,
+        },
+    };
+    match framed(laid, shape, n) {
+        true => Next::Block(Block {
+            n,
+            len: b.len(),
+            decoded,
+        }),
         false => Next::Corrupt,
+    }
+}
+
+/// Decode the LZ4 `payload` into `out` after a head's bytes: the block's length as laid out,
+/// head included, when the payload decodes to the length it starts with, at most `room`.
+fn decode(payload: &[u8], room: usize, out: &mut [u8]) -> Option<usize> {
+    let len = HEAD.checked_add(le_u32(payload.get(..4)?, 0) as usize)?;
+    let laid = out.get_mut(HEAD..len).filter(|_| len <= room)?;
+    match lz4_flex::block::decompress_into(&payload[4..], laid) {
+        Ok(decoded) if HEAD + decoded == len => Some(len),
+        _ => None,
     }
 }
 
@@ -403,12 +455,22 @@ pub fn column_mut<'b>(
 }
 
 /// Close the block `fill` laid out at the start of `block`, `place` bytes into its segment, every
-/// group put: write its head. The block's length.
-pub fn finish(block: &mut [u8], place: u64, shape: Shape, fill: Fill) -> usize {
-    let len = at(shape, fill.n).var + fill.key_bytes + fill.sketch;
+/// group put: store its payload as LZ4 through `zip` when that saves a sixteenth of it, raw when
+/// not or when `zip` is shorter than [`zip_bytes`] asks, and write its head. The block's length.
+pub fn finish(block: &mut [u8], place: u64, shape: Shape, fill: Fill, zip: &mut [u8]) -> usize {
+    let laid = at(shape, fill.n).var + fill.key_bytes + fill.sketch;
+    let payload = laid - HEAD;
+    let (len, encoding) = match lz4_flex::block::compress_into(&block[HEAD..laid], zip) {
+        Ok(z) if 4 + z <= payload - payload / 16 => {
+            block[HEAD..HEAD + 4].copy_from_slice(&(payload as u32).to_le_bytes());
+            block[HEAD + 4..HEAD + 4 + z].copy_from_slice(&zip[..z]);
+            (HEAD + 4 + z, LZ4)
+        }
+        _ => (laid, RAW),
+    };
     block[4..8].copy_from_slice(&(fill.n as u32).to_le_bytes());
     block[8..12].copy_from_slice(&((len - HEAD) as u32).to_le_bytes());
-    block[12] = RAW;
+    block[12] = encoding;
     let check = placed(check(&block[4..len]), place);
     block[..4].copy_from_slice(&check.to_le_bytes());
     len

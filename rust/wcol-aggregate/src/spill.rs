@@ -77,7 +77,7 @@ use crate::table::{
 };
 use crate::{
     filled, give_back, issue, make_room, output, refit, table_rows, upserted, vec_with, Charge,
-    Error, Group, Growth, Io, Pass, Phase, Reducer, Run, Sink, Source, Stage, Then,
+    Config, Error, Group, Growth, Io, Pass, Phase, Reducer, Run, Sink, Source, Stage, Then,
 };
 
 /// What a reducer's spill moved, counted as each write and read is issued: a failed one fails
@@ -412,10 +412,13 @@ fn receiving(s: &Schema) -> Split {
 /// widens the column `widen`, when the spill is for it. The first spill of the receiving
 /// reducer, or of a partition's rebuild, first creates the partitions it writes.
 pub(crate) fn start_spill(r: &mut Reducer, then: Then, widen: Option<Widen>) -> Result<(), Error> {
-    // The first spill allocates the spill block and the list of partitions: a reducer that
-    // never spills never holds them.
+    // The first spill allocates the spill block, the LZ4 buffers and the list of partitions:
+    // a reducer that never spills never holds them.
     if r.ws.spill.is_empty() {
+        let room = room(&r.config);
         r.ws.spill = filled(r.config.io_bytes, 0).map_err(|_| Error::OutOfMemory)?;
+        r.ws.encoded = filled(run::zip_bytes(room), 0).map_err(|_| Error::OutOfMemory)?;
+        r.ws.decoded = filled(room, 0).map_err(|_| Error::OutOfMemory)?;
         let most = most_partitions(&r.config.schema);
         r.partitions
             .try_reserve_exact(most)
@@ -599,7 +602,7 @@ pub(crate) fn spill(
         }
         false => 0,
     };
-    let (room, columns) = (room(r), r.config.schema.columns().columns());
+    let (room, columns) = (room(&r.config), r.config.schema.columns().columns());
     let (s, ws, table) = (&r.config.schema, &mut r.ws, &r.table);
     let widths = &ws.widths[WRITE * columns..][..columns];
     let shape = s.run_shape(widths);
@@ -627,7 +630,7 @@ pub(crate) fn spill(
         table.states().gather(c, ids, region);
     }
     let place = run.bytes + at as u64 - ws.starts[p];
-    let filled = at + run::finish(block, place, shape, fill);
+    let filled = at + run::finish(block, place, shape, fill, &mut ws.encoded);
     let spilled = &mut r.stats.spill.spilled;
     spilled.records += groups as u64;
     spilled.bytes += filled as u64;
@@ -776,11 +779,11 @@ pub(crate) fn rebuild(r: &mut Reducer) -> Result<(), Error> {
         Some(shape) => shape,
         None => open_segment(r, segment)?,
     };
-    let room = room(r);
+    let room = room(&r.config);
     let b = r.rebuild.as_mut().ok_or(NO_REBUILD)?;
     let unread = &r.ws.read[b.cursor.pos..b.cursor.end];
-    let place = run::place(b.cursor);
-    match run::next(unread, place, b.cursor.fetched < segment.bytes, shape, room) {
+    let (place, more) = (run::place(b.cursor), b.cursor.fetched < segment.bytes);
+    match run::next(unread, place, more, shape, room, &mut r.ws.decoded) {
         Next::Block(block) => b.cursor.block = block,
         Next::Refill => read_segment(r)?,
         Next::Exhausted => {
@@ -952,7 +955,7 @@ fn decode_block(r: &mut Reducer) -> Result<(), Error> {
     let n = cursor.block.n;
     let to = (from + r.dims.frame_rows).min(n);
     let ws = &mut r.ws;
-    let block = &ws.read[cursor.pos..cursor.pos + cursor.block.len];
+    let block = laid_out(&ws.read, &ws.decoded, cursor);
     let widths = &ws.widths[READ * columns.columns()..][..columns.columns()];
     let sketches = &block[run::sketch_bytes(block, shape, n)];
     for (j, i) in (from..to).enumerate() {
@@ -986,7 +989,7 @@ fn apply_block(r: &mut Reducer) -> Result<(), Error> {
     let (cursor, (start, end)) = (b.cursor, b.decoded);
     let (from, to, n) = (b.next - start, end - start, cursor.block.n);
     let ws = &mut r.ws;
-    let block = &ws.read[cursor.pos..cursor.pos + cursor.block.len];
+    let block = laid_out(&ws.read, &ws.decoded, cursor);
     let batch = Batch {
         key_offsets: &ws.key_offsets[from..=to],
         keys: &block[run::keys(block, shape, n)],
@@ -1021,8 +1024,18 @@ fn put_header(r: &mut Reducer, previous: Option<Segment>) -> usize {
 
 /// The most bytes a block takes: the read buffer, less a segment's header, which the first read
 /// also holds.
-fn room(r: &Reducer) -> usize {
-    r.config.io_bytes - run::header_len(r.config.schema.columns().columns())
+pub(crate) fn room(config: &Config) -> usize {
+    let header = run::header_len(config.schema.columns().columns());
+    config.io_bytes.saturating_sub(header)
+}
+
+/// The block at `cursor`, as laid out: where it lies in the read buffer `read`, or, for an LZ4
+/// block, `decoded` from it.
+fn laid_out<'a>(read: &'a [u8], decoded: &'a [u8], cursor: run::Cursor) -> &'a [u8] {
+    match cursor.block.decoded {
+        Some(len) => &decoded[..len],
+        None => &read[cursor.pos..cursor.pos + cursor.block.len],
+    }
 }
 
 /// How many of the resident groups `ids`, from the first, a block of `room` bytes holds, and

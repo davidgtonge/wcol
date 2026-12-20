@@ -3,11 +3,15 @@
  * cgroup v2 limits on CPUs and memory, written as matrix records (`schema.ts`), one JSON line a
  * query and engine, appended as they finish.
  *
- *   node scripts/matrix/run.ts --data hits.parquet --dataset hits [--engines wcol,duckdb,clickhouse]
- *     [--cpus 4] [--memory 1GiB,2GiB] [--queries 0-42] [--tries 3] [--timeout 600]
- *     [--budget-fraction 0.75] [--prefix ~/wcol-bench/engines] [--wcol <native_run>]
- *     [--clickbench <ClickBench checkout>] [--work <dir>] [--out <file.jsonl>] [--host <name>]
- *     [--max-foreign-cores 0.5] [--wait-minutes 30] [--min-free-gib 10] [--reference-memory 8GB]
+ *   node scripts/matrix/run.ts --data hits.parquet --dataset hits --clickbench <ClickBench checkout>
+ *     --work <dir> [--engines wcol,duckdb,clickhouse] [--wcol <native_run>] [--wcol-commit <sha>]
+ *     [--duckdb <duckdb>] [--clickhouse <clickhouse>] [--cpus 4] [--memory 1GiB,2GiB]
+ *     [--queries 0-42] [--tries 3] [--timeout 600] [--budget-fraction 0.75] [--out <file.jsonl>]
+ *     [--host <name>] [--max-foreign-cores 0.5] [--wait-minutes 30] [--min-free-gib 10]
+ *     [--reference-memory 8GB]
+ *
+ * The engines are those cold-bench.yml installs, or `setup.sh`'s on another machine; DuckDB's
+ * binary answers the reference queries too.
  *
  * Linux with systemd and cgroup v2; it restarts itself in a delegated scope (through sudo unless
  * root). For each configuration (CPUs by memory), after waiting for the machine to be quiet
@@ -47,8 +51,7 @@ const arg = (name: string, fallback?: string): string => {
 
 inScope();
 
-const prefix = path.resolve(arg("prefix", path.join(os.homedir(), "wcol-bench/engines")));
-const work = path.resolve(arg("work", path.join(prefix, "..", "work")));
+const work = path.resolve(arg("work"));
 const data = fs.realpathSync(arg("data"));
 const dataset = arg("dataset");
 const engines = enginesOf(arg("engines", "wcol,duckdb,clickhouse"));
@@ -73,13 +76,14 @@ const launch = launcher(path.join(work, "bin"));
 const specs = specsOf(
   engines,
   {
-    prefix,
-    clickbench: path.resolve(arg("clickbench", path.join(prefix, "clickbench"))),
+    clickbench: path.resolve(arg("clickbench")),
     work,
     data,
     dataset,
     wcol: path.resolve(arg("wcol", "")),
-    duckdbVersion: arg("duckdb-version", "v2.0.1"),
+    wcolCommit: args.get("wcol-commit") ?? null,
+    duckdb: path.resolve(arg("duckdb", "")),
+    clickhouse: path.resolve(arg("clickhouse", "")),
     clickhousePort: Number(arg("clickhouse-port", "29000")),
   },
   ROOT,
@@ -87,7 +91,7 @@ const specs = specsOf(
 const check = reference({
   dataset,
   file: data,
-  duckdb: path.join(prefix, "duckdb", arg("duckdb-version", "v2.0.1"), "duckdb"),
+  duckdb: path.resolve(arg("duckdb")),
   cache: path.join(work, "reference", dataset),
   repoCache: path.join(ROOT, "data/oracle-cache"),
   memory: arg("reference-memory", "8GB"),

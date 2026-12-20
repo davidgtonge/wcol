@@ -9,8 +9,11 @@
 #   <prefix>/rust if there is no cargo. The binary goes to <prefix>/wcol/<commit>/native_run.
 # - duckdb: the official CLI release DUCKDB_VERSION (v2.0.1, the version ClickBench publishes),
 #   checked by SHA-256, to <prefix>/duckdb/<version>/duckdb.
-# - clickhouse: the binary ClickHouse's installer fetches (its latest build, as ClickBench's
-#   clickhouse-parquet installs it), to <prefix>/clickhouse/clickhouse; it prints its version.
+# - clickhouse: the release CLICKHOUSE_VERSION (26.12.1.2964), checked by SHA-256, to
+#   <prefix>/clickhouse/<version>/clickhouse.
+#
+# The versions and the ClickBench commit are cold-bench.yml's, which installs the same engines on
+# CI.
 # - clickbench: ClickBench's lib, duckdb-parquet and clickhouse-parquet at CLICKBENCH_COMMIT (the
 #   commit the entry in clickbench/wcol was written against), to <prefix>/clickbench: the
 #   other engines' query text and create.sql.
@@ -24,6 +27,7 @@ prefix=$(mkdir -p "$1" && cd "$1" && pwd)
 shift
 MIN_FREE_GIB=${MIN_FREE_GIB:-10}
 DUCKDB_VERSION=${DUCKDB_VERSION:-v2.0.1}
+CLICKHOUSE_VERSION=${CLICKHOUSE_VERSION:-26.12.1.2964}
 NODE_VERSION=v24.24.0
 CLICKBENCH_COMMIT=${CLICKBENCH_COMMIT:-b3df95a0e7cdbb8e87cdf3fd54a695de0df40683}
 
@@ -39,8 +43,10 @@ need_disk() {
 
 case "$(uname -m)" in
     x86_64) arch=x86-64 duck=duckdb-cli-linux-amd64.tar.gz duck_sha=b676268be4d39e4e41a904442c9796c9914e645cc085c7505f048f2c992b5eca
+        ch=amd64 ch_sha=32324b144ff6095ac80332ecfbaa313d3a99f642ad4bbfdd82f12cebae6bff55
         node=linux-x64 node_sha=e18f625c59096773a08eabc889e41a9b44a265478ca3ad36441b66f8216dde17 ;;
     aarch64) arch=arm64 duck=duckdb-cli-linux-arm64.tar.gz duck_sha=84e37891fcc45c887e30220f51a4914995cd8174139e87f8efd311ac83c956a7
+        ch=arm64 ch_sha=10bb430784305775a53496f25301c50dfea272e4e2205394b58ede135dff88af
         node=linux-arm64 node_sha=1d72b6c0f94bed300f455af7a57c373b1b899cf6768c51176b336a200db5de31 ;;
     *) echo "setup: unsupported machine $(uname -m)" >&2; exit 1 ;;
 esac
@@ -87,15 +93,14 @@ install_duckdb() {
 }
 
 install_clickhouse() {
-    local dir=$prefix/clickhouse
+    local dir=$prefix/clickhouse/$CLICKHOUSE_VERSION name=clickhouse-common-static-$CLICKHOUSE_VERSION-$ch.tgz
     [ -x "$dir/clickhouse" ] && { "$dir/clickhouse" --version; return; }
     need_disk 2
     mkdir -p "$dir"
-    # The binary ClickHouse's installer (https://clickhouse.com/) fetches, without the rest of
-    # what it installs under $HOME.
-    curl -fsSL --retry 10 --retry-delay 30 --retry-all-errors -o "$dir/clickhouse" \
-        "https://builds.clickhouse.com/master/$([ "$arch" = arm64 ] && echo aarch64 || echo amd64)/clickhouse"
-    chmod +x "$dir/clickhouse"
+    curl -fsSL --retry 5 -o "$dir/$name" "https://github.com/ClickHouse/ClickHouse/releases/download/v$CLICKHOUSE_VERSION-stable/$name"
+    [ "$CLICKHOUSE_VERSION" != 26.12.1.2964 ] || echo "$ch_sha  $dir/$name" | sha256sum -c --quiet
+    tar -xzf "$dir/$name" -C "$dir" --strip-components 3 "clickhouse-common-static-$CLICKHOUSE_VERSION/usr/bin/clickhouse"
+    rm "$dir/$name"
     # The binary decompresses itself on its first run: here, not in a timed one.
     "$dir/clickhouse" --version
 }

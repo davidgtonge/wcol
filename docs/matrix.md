@@ -10,11 +10,14 @@ npm run matrix:report                       # every chart and the report, from t
 npm run matrix:import -- <run id>...        # records from earlier GitHub Actions benchmark runs
 scripts/matrix/setup.sh <prefix>            # engines, ClickBench's scripts, Node, on a Linux box
 npm run matrix:run -- --data hits.parquet --dataset hits --cpus 4 --memory 256MiB,1GiB,8GiB \
-  --prefix <prefix> --wcol <prefix>/wcol/<commit>/native_run
+  --clickbench <prefix>/clickbench --work <dir> --wcol <prefix>/wcol/<commit>/native_run \
+  --wcol-commit <commit> --duckdb <prefix>/duckdb/v2.0.1/duckdb \
+  --clickhouse <prefix>/clickhouse/26.12.1.2964/clickhouse
 ```
 
-The same runner runs on a dedicated machine, on GitHub's runners (the `Resource matrix` workflow,
-`.github/workflows/matrix.yml`, started by hand) and on a cloud VM.
+The same runner runs on a dedicated machine, on a cloud VM and on GitHub's runners: the cold
+bench's workflow (`.github/workflows/cold-bench.yml`, docs/ci.md) in mode `matrix`, with its
+`cpus` and `memory`, on the engines it installs (`setup.sh` installs the same versions elsewhere).
 
 ## What a record is
 
@@ -140,17 +143,19 @@ in light and dark themes.
 ## Imported runs
 
 `scripts/matrix/import.ts` turns earlier GitHub Actions runs (`bench.yml`'s native-vs-DuckDB,
-`clickbench-entry.yml`'s dry run, the hot lab) into records, each labelled with its source and
-methodology: those had no cgroup limit (`engine_budget`: WCOL's `--memory` and DuckDB's
-`memory_limit` only, or `none`), and `bench.yml` kept the fastest of its tries (`fastest_of_n`).
-They are drawn with hollow markers and compared only within their own run.
+`clickbench-entry.yml`'s dry run, the hot lab, the cold bench in mode `clickbench`) into records,
+each labelled with its source and methodology: those had no cgroup limit (`engine_budget`: WCOL's
+`--memory` and DuckDB's `memory_limit` only, or `none`), and `bench.yml` kept the fastest of its
+tries (`fastest_of_n`). They are drawn with hollow markers and compared only within their own run.
+A cold-bench run in mode `matrix` is imported as the records it wrote.
 
 ## Adding an engine
 
 An engine is a `Spec` in `scripts/matrix/engines.ts`: its query text, how a query is run with a
 configuration's threads, budget and spill directory, how its time and answer are read back, and,
-for a server, how it starts. Its install goes in `scripts/matrix/setup.sh`. Polars and DataFusion
-are named in the schema and not yet added.
+for a server, how it starts. Its install goes in `scripts/matrix/setup.sh` and, at the same
+version, in `cold-bench.yml`. Polars and DataFusion run in the cold bench's mode `clickbench` and
+are imported from it; they are not yet in the matrix.
 
 ## Limits of what can be measured
 

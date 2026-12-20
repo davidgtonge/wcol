@@ -67,15 +67,17 @@ export type Spec = {
   };
 };
 
-/** Where the engines are: `setup.sh`'s prefix, a ClickBench checkout, and the work directory. */
+/** Where the engines are: each one's binary, a ClickBench checkout, and the work directory. */
 export type Places = {
-  readonly prefix: string;
   readonly clickbench: string;
   readonly work: string;
   readonly data: string;
   readonly dataset: string;
   readonly wcol: string;
-  readonly duckdbVersion: string;
+  /** The commit `wcol` was built from, if known; else its version is `native_run --version`'s. */
+  readonly wcolCommit: string | null;
+  readonly duckdb: string;
+  readonly clickhouse: string;
   readonly clickhousePort: number;
 };
 
@@ -88,11 +90,11 @@ const tail = (text: string) => text.trim().split("\n").slice(-6).join("\n").slic
 const mib = (bytes: number) => Math.floor(bytes / 2 ** 20);
 
 function wcol(places: Places, root: string): Spec {
-  const commit = path.basename(path.dirname(places.wcol));
+  const commit = places.wcolCommit;
   return {
     engine: "wcol",
-    version: /^[0-9a-f]{40}$/.test(commit) ? commit.slice(0, 8) : "unknown",
-    commit: /^[0-9a-f]{40}$/.test(commit) ? commit : null,
+    version: commit === null ? spawnSync(places.wcol, ["--version"], { encoding: "utf8" }).stdout.trim() : commit.slice(0, 8),
+    commit,
     files: [places.wcol, places.data],
     queries: lines(path.join(root, "clickbench/wcol/queries.sql")),
     reference: "own",
@@ -115,7 +117,7 @@ function wcol(places: Places, root: string): Spec {
 }
 
 function duckdb(places: Places): Spec {
-  const binary = path.join(places.prefix, "duckdb", places.duckdbVersion, "duckdb");
+  const binary = places.duckdb;
   const dir = path.join(places.work, `duckdb-${places.dataset}`);
   const entry = path.join(places.clickbench, "duckdb-parquet");
   if (!fs.existsSync(path.join(dir, "hits.db"))) {
@@ -159,7 +161,7 @@ function duckdb(places: Places): Spec {
 }
 
 function clickhouse(places: Places): Spec {
-  const binary = path.join(places.prefix, "clickhouse", "clickhouse");
+  const binary = places.clickhouse;
   const dir = path.join(places.work, `clickhouse-${places.dataset}`);
   const entry = path.join(places.clickbench, "clickhouse-parquet");
   const port = String(places.clickhousePort);

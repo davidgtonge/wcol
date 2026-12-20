@@ -54,7 +54,7 @@ use std::time::{Duration, Instant};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use wcol::alloc_track;
-use wcol::native_job::{json_body, plan, run_job, FooterCache, GraphRun, FOOTER_CACHE_BYTES};
+use wcol::native_job::{json_body, plan, run_job, FooterCache, GraphRun, Out, FOOTER_CACHE_BYTES};
 use wcol::run_native::{Executor, Memory, NativeRun, Order, Source, Threads};
 use wcol::usage::usage;
 use wcol_data::error::ErrorClass;
@@ -255,7 +255,7 @@ fn counted(
         (ran, before, alloc_track::snapshot())
     });
     let ran = ran.map_err(|why| report("run failed", why.to_string()))?;
-    let per_task = |field: fn(&NativeRun<Vec<u8>>) -> &Vec<u64>| -> Vec<u64> {
+    let per_task = |field: fn(&NativeRun<Out>) -> &Vec<u64>| -> Vec<u64> {
         ran.graphs
             .iter()
             .flat_map(|graph| field(&graph.run).iter().copied())

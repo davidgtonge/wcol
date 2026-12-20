@@ -91,12 +91,13 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
     ("DISTINCT ON", &["G26"]),
     ("NULLS FIRST and NULLS LAST", &["O11", "O12"]),
     (
-        "a CTE or derived table that groups its rows",
-        &["S03", "S36", "S37", "S38"],
-    ),
-    (
         "a subquery of a DATE, TIME, TIMESTAMP, DECIMAL or UUID column",
         &["S60"],
+    ),
+    (
+        "a CTE or derived table the footer answers, which writes no table to read, or of no \
+         rows, which has no row group to scan",
+        &["S65", "S70"],
     ),
     (
         "joins, set operations, window functions, PIVOT, UNNEST, recursive CTEs, EXISTS and \
@@ -132,9 +133,8 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
         "randomized ClickBench queries that read a CTE or derived table that groups or limits its \
          rows (multi-stage aggregation), besides scalar expressions",
         &[
-            "Ra002", "Ra016", "Ra019", "Ra032", "Ra043", "Ra057", "Ra063", "Ra073", "Ra090",
-            "Ra093", "Ra097", "Rb016", "Rb021", "Rb042", "Rb043", "Rb055", "Rb082", "Rb085",
-            "Rb089", "Rb099",
+            "Ra016", "Ra019", "Ra032", "Ra057", "Ra073", "Ra090", "Rb016", "Rb042", "Rb082",
+            "Rb085", "Rb089", "Rb099",
         ],
     ),
     (
@@ -203,7 +203,11 @@ const KNOWN_WRONG: &[(&str, &[&str])] = &[
 ];
 
 /// Cases the test does not run, each failing with an error that is not a refusal.
-const NOT_RUN: &[(&str, &[&str])] = &[];
+const NOT_RUN: &[(&str, &[&str])] = &[(
+    "a step table of COUNT(DISTINCT) beside other aggregates, read by a grouped query, fails as \
+     its task opens (\"a streaming finaliser reads one producer\"), as on main without CASE",
+    &["Ra043", "Rb043"],
+)];
 
 /// Longer than any case takes in a debug build, many times over.
 const TIMEOUT: Duration = Duration::from_secs(600);

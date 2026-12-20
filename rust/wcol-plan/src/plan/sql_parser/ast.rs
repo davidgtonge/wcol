@@ -34,6 +34,8 @@ pub struct Scope<'a> {
 /// `name [(columns)] AS (query)`: a query its WITH names.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Cte<'a> {
+    /// Its number among the queries nested in its statement, as [`Subquery::id`] is.
+    pub id: usize,
     pub name: Ident<'a>,
     /// Names for the query's columns, in order; its own names without them.
     pub columns: Vec<Ident<'a>>,
@@ -47,6 +49,7 @@ pub enum Source<'a> {
     Named(Ident<'a>),
     /// `(query) [AS alias [(columns)]]`, a derived table: the alias is its reader's.
     Nested {
+        id: usize,
         query: Box<Written<'a>>,
         columns: Vec<Ident<'a>>,
     },
@@ -194,8 +197,9 @@ pub enum Expr<'a> {
 }
 
 /// A query in an expression, which reads nothing of its reader's rows: it runs first, and its
-/// rows stand in its place as literals ([`super::inline`]). `id` numbers it in the order the
-/// parser closed it, so that a subquery in another, or in a WITH it reads, comes before it.
+/// rows stand in its place as literals ([`super::inline`]). `id` numbers it among the queries
+/// nested in its statement, CTEs and derived tables too, in the order the parser closed them,
+/// so that a query in another, or in a WITH it reads, comes before it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Subquery<'a> {
     pub id: usize,

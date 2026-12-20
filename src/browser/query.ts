@@ -6,7 +6,7 @@
 
 import { COORDINATOR_SLOT } from "../runtime/coordinator/execution-graph.ts";
 import { runQuery, type QueryHost, type QuerySource } from "../runtime/coordinator/job-flow.ts";
-import { runInProcess } from "../runtime/host/in-process.ts";
+import { bytesSink, runInProcess } from "../runtime/host/in-process.ts";
 import type { PoolWasm, WcolStreamWasm } from "../runtime/host/wasm-stream.ts";
 import { admit, planRequestFor, resultBytesFor, type BrowserProfile, type TableLocation } from "./profile.ts";
 
@@ -64,9 +64,11 @@ export async function runBrowserQuery(
   const reader = counted(source);
   const coordinator = await wasm.coordinator();
   let running: PoolWasm[] = [coordinator];
+  /** What the query's sinks wrote, which it holds until it ends: its steps' rows and tables, its answer's rows. */
+  let heldBytes = 0;
   let peakMemoryBytes = 0;
   const measure = () => {
-    const used = running.reduce((sum, instance) => sum + instance.memory.buffer.byteLength, 0);
+    const used = running.reduce((sum, instance) => sum + instance.memory.buffer.byteLength, heldBytes);
     peakMemoryBytes = Math.max(peakMemoryBytes, used);
     return used;
   };
@@ -82,7 +84,7 @@ export async function runBrowserQuery(
   const host: QueryHost = {
     footer,
     admit: (plan) => admit(profile, plan),
-    run: (graph) => {
+    run: (graph, sources) => {
       running = [coordinator];
       // Placed as Cloudflare places them: the coordinator slot's tasks on the query's own
       // coordinator instance (only that module has the root's steps), a node instance a slot.
@@ -93,7 +95,12 @@ export async function runBrowserQuery(
           running.push(instance);
           return instance;
         },
-        readAt: (_source, offset, length) => reader.read(offset, length),
+        readAt: (source, offset, length) => {
+          const read = sources[source];
+          if (!read) throw new Error(`ReadAt source ${source} out of range`);
+          return read.read(offset, length);
+        },
+        openSink: () => bytesSink((bytes) => (heldBytes += bytes)),
         yieldToEventLoop: guardedYield,
         // The answering task takes its inputs in this thread, not over the network: they are
         // bounded by the query's memory budget, as everything here is, not by the budget a

@@ -12,7 +12,7 @@ use std::fs::File;
 
 use jobs::hits_subset_path;
 use serde_json::{Map, Value};
-use wcol::native_job::{footer, json_body, plan, run_job_on, task_kind, GraphRun};
+use wcol::native_job::{footer, json_body, plan, run_job_on, task_kind, GraphRun, Out};
 use wcol::run_native::{run_native, Executor, Order, Source, Threads};
 use wcol_plan::plan::job_plan::PlanRequest;
 use wcol_plan::plan::ExecutionPlan;
@@ -56,13 +56,13 @@ fn run(sql: &str, nodes: u32, executor: Executor) -> Result<String, String> {
     };
     let job = plan(&request).map_err(|e| e.to_string())?;
     let mut at = 0;
-    let ran = run_job_on(&request, &job, |exec| {
+    let ran = run_job_on(&request, &job, |exec, _| {
         let ExecutionPlan::Graph { tasks, .. } = exec else {
             return Err("no graph".into());
         };
         let kinds: Vec<&str> = tasks.iter().map(|task| task_kind(&task.program)).collect();
         let run = run_native(exec, &[Source::File(&file)], executor, u64::MAX, |_| {
-            Vec::new()
+            Out::Rows(Vec::new())
         })
         .map_err(|err| format!("graph {at} {kinds:?}: {err}"))?;
         at += 1;

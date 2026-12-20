@@ -9,15 +9,16 @@ use wcol_predicate::CmpOp;
 const MAX_SQL_BYTES: usize = 64 * 1024;
 const MAX_EXPR_DEPTH: u16 = 64;
 const MAX_EXPR_NODES: u16 = 1024;
-/// Subqueries a query holds at most: each runs as a graph of its own before the query does.
-const MAX_SUBQUERIES: usize = 16;
+/// Queries a statement nests at most, subqueries, CTEs and derived tables: each may run as a
+/// graph of its own before the query that reads it, and each is a level of nesting.
+const MAX_NESTED: usize = 16;
 
 pub(super) struct Parser<'a> {
     pub(super) lx: Lexer<'a>,
     pub(super) cur: Tok<'a>,
     depth: u16,
     nodes: u16,
-    /// Subqueries closed so far, each [`Subquery::id`] the count before it.
+    /// Nested queries closed so far, each [`Subquery::id`] the count before it.
     subqueries: usize,
 }
 
@@ -98,6 +99,7 @@ impl<'a> Parser<'a> {
             let query = self.deeper(Self::parse_select)?;
             self.expect(TokKind::RParen)?;
             Source::Nested {
+                id: self.close()?,
                 query: Box::new(query),
                 columns: Vec::new(),
             }
@@ -198,6 +200,7 @@ impl<'a> Parser<'a> {
             let query = self.deeper(Self::parse_select)?;
             self.expect(TokKind::RParen)?;
             with.push(Cte {
+                id: self.close()?,
                 name,
                 columns,
                 query,
@@ -586,17 +589,22 @@ impl<'a> Parser<'a> {
     fn parse_subquery(&mut self) -> PResult<Subquery<'a>> {
         let query = self.deeper(Self::parse_select)?;
         self.expect(TokKind::RParen)?;
-        if self.subqueries == MAX_SUBQUERIES {
+        Ok(Subquery {
+            id: self.close()?,
+            query: Box::new(query),
+        })
+    }
+
+    /// The number of the nested query just closed.
+    fn close(&mut self) -> PResult<usize> {
+        if self.subqueries == MAX_NESTED {
             return Err(ParseError {
-                msg: "more than 16 subqueries",
+                msg: "more than 16 nested queries",
                 at: self.cur.start,
             });
         }
         self.subqueries += 1;
-        Ok(Subquery {
-            id: self.subqueries - 1,
-            query: Box::new(query),
-        })
+        Ok(self.subqueries - 1)
     }
 
     pub(super) fn parse_expr_bp(&mut self, min_bp: u8) -> PResult<Expr<'a>> {

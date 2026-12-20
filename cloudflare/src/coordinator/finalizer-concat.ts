@@ -5,10 +5,9 @@
 
 import { createLimiter } from "../../../src/runtime/concurrency.ts";
 import type { ObjectPart } from "../../../src/runtime/coordinator/run-graph.ts";
-import { planConcatProgram, readParquetFooter } from "../../../src/runtime/coordinator/plan-dispatch.ts";
+import { planConcatProgram } from "../../../src/runtime/coordinator/plan-dispatch.ts";
 import { finalizerObjectKeyJobs } from "../../../src/runtime/host/parquet-attempt-key.ts";
-import { R2RangeSource } from "../../../src/runtime/host/ports/r2-read.ts";
-import { FOOTER_READS, objectHead, outputBucket } from "./plan.ts";
+import { FOOTER_READS, outputBucket, writtenFooter } from "./plan.ts";
 import type { GraphJobContext } from "./record.ts";
 import { graphNodeStub } from "../node/session.ts";
 
@@ -49,10 +48,8 @@ export async function runQueryConcatFinalizer(
   const footers = await Promise.all(
     ordered.map((part) =>
       limit(async () => {
-        const head = await objectHead(bucket, part.objectKey);
-        if (!head) throw new Error(`shard missing: ${part.objectKey}`);
-        const range = new R2RangeSource(bucket, part.objectKey, head.etag || undefined);
-        return { fileSize: head.size, footer: await readParquetFooter((offset, length) => range.read(offset, length), head.size) };
+        const { size, footer } = await writtenFooter(bucket, part.objectKey);
+        return { fileSize: size, footer };
       }),
     ),
   );

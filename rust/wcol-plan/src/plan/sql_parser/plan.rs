@@ -1928,8 +1928,8 @@ mod tests {
     #[test]
     fn a_subquery_answer_holds_sql_null_rules() {
         use crate::plan::sql_parser::{inline, Answer, Value};
-        let filter = |sql: &str, answer: Answer| {
-            let answers = [answer];
+        let filter = |sql: &str, values: Vec<Value>| {
+            let answers = [Answer::Values(values)];
             let (query, written) = inline(&parse_sql_v0(sql).unwrap(), &answers).unwrap();
             plan_lowered(&query, &written, &columns()).unwrap().0.filter
         };

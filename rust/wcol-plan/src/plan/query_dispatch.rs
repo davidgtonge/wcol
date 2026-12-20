@@ -275,18 +275,7 @@ pub(crate) fn sql_error(err: PlanError) -> WcolError {
     }
 }
 
-/// The table a query reads, `from`, must be the job's `table`.
-pub(crate) fn check_table(from: &str, table: &str) -> WcolResult<()> {
-    if from != table {
-        return Err(WcolError::new(
-            ErrorClass::BadInput,
-            format!("FROM {from} is not a table in sources"),
-        ));
-    }
-    Ok(())
-}
-
-/// A job's SQL, and what its subqueries answered so far, by id ([`crate::plan::subquery`]).
+/// A job's SQL, and what its nested queries answered so far, by id ([`crate::plan::subquery`]).
 #[derive(Clone, Copy)]
 pub struct Sql<'s> {
     pub text: &'s str,
@@ -294,7 +283,7 @@ pub struct Sql<'s> {
 }
 
 impl<'s> From<&'s str> for Sql<'s> {
-    /// SQL none of whose subqueries has run.
+    /// SQL none of whose nested queries has run.
     fn from(text: &'s str) -> Self {
         Self { text, answers: &[] }
     }

@@ -1163,14 +1163,27 @@ impl Columns {
             return Err(AggError::Unproven);
         }
         let shares = |b: usize, input| agg::same(inputs[b].0, input);
+        let first = |a: usize| !(0..a).any(|b| shares(b, inputs[a].0));
+        let sharing = |a: usize| (a..aggs.len()).filter(move |&b| shares(b, inputs[a].0));
+        // An input only counted adds each run's count to the counts it feeds, in one pass.
+        let counted = |a: usize| sharing(a).all(|b| aggs[b] == Agg::Count);
+        for a in (0..aggs.len()).filter(|&a| first(a) && counted(a)) {
+            for b in sharing(a).filter(|&b| layout.feeds_count(b)) {
+                let Place::Count(c) = layout.places[b] else {
+                    return Err(AggError::Mismatch);
+                };
+                let (counts, _) = widest(stores, c, None)?;
+                agg::count_runs(inputs[a].0, kept, base, runs, counts)?;
+            }
+        }
         let mut folds = [(0, agg::NO_INTS); CHUNK];
         for runs in runs.chunks(CHUNK) {
             let n = runs.len();
             for (a, &(input, _)) in inputs.iter().enumerate() {
-                if (0..a).any(|b| shares(b, input)) {
+                if !first(a) || counted(a) {
                     continue;
                 }
-                let sharing = || (a..aggs.len()).filter(|&b| shares(b, input));
+                let sharing = || sharing(a);
                 let need = sharing().fold(agg::Need::default(), |need, b| {
                     need.and(agg::Need::of(aggs[b]))
                 });

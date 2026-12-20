@@ -775,6 +775,50 @@ pub(crate) fn fold_bits(
     }
 }
 
+/// Lab: add each of `runs`' count of kept rows, those whose `input` is not NULL, to its group's
+/// of `counts`: `Overflow` past [`MAX_COUNT`], that run's group unchanged.
+#[inline(never)]
+pub(crate) fn count_runs(
+    input: Input,
+    kept: &[u32],
+    base: usize,
+    runs: &[Run],
+    counts: &mut [u64],
+) -> Result<(), AggError> {
+    use Input::*;
+    let bit = |r: usize| (kept[(base + r) >> 5] >> ((base + r) & 31)) & 1 != 0;
+    match input {
+        Rows => add_runs(runs, counts, |rows| {
+            kept_count(kept, base + rows.start..base + rows.end)
+        }),
+        Present(present)
+        | Int { present, .. }
+        | IntDict { present, .. }
+        | Float { present, .. }
+        | FloatDict { present, .. }
+        | Text { present, .. }
+        | TextDict { present, .. } => add_runs(runs, counts, |rows| {
+            rows.filter(|&r| bit(r) & (present[r] != 0)).count() as u64
+        }),
+    }
+}
+
+#[inline(always)]
+fn add_runs(
+    runs: &[Run],
+    counts: &mut [u64],
+    count: impl Fn(Range<usize>) -> u64,
+) -> Result<(), AggError> {
+    for (g, rows) in runs {
+        let n = counts[*g] + count(rows.clone());
+        if n > MAX_COUNT {
+            return Err(AggError::Overflow);
+        }
+        counts[*g] = n;
+    }
+    Ok(())
+}
+
 /// Lab: [`fold_needed`] of `rows`, each whether it is kept and present, and its raw value.
 #[inline(always)]
 fn fold_bits_needed<R>(

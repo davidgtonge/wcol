@@ -222,7 +222,7 @@ impl Grouped {
         agg::Runs {
             groups: &self.groups,
             heads: &self.heads,
-            kept: &self.kept,
+            kept: Some(&self.kept),
             start: self.start,
             end: self.end,
         }

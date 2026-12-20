@@ -968,7 +968,7 @@ impl Keyed {
                 let runs = Runs {
                     groups: &self.ids[..self.given],
                     heads: &self.heads[..self.given],
-                    kept: &self.kept,
+                    kept: Some(&self.kept),
                     start: rows.start,
                     end: stop,
                 };

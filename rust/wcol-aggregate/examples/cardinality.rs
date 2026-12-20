@@ -177,7 +177,7 @@ fn combiner(
                 let runs = Runs {
                     groups: &ids[at..at + given],
                     heads: &refs[..given],
-                    kept: &kept,
+                    kept: Some(&kept),
                     start: 0,
                     end: given,
                 };

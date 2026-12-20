@@ -87,7 +87,7 @@ fn row_runs<'a>(groups: &'a [u32], (heads, kept): &'a (Vec<u32>, Vec<u32>)) -> R
     Runs {
         groups,
         heads: &heads[..groups.len()],
-        kept,
+        kept: Some(kept),
         start: 0,
         end: groups.len(),
     }

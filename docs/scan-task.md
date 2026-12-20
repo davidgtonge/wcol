@@ -845,10 +845,15 @@ the selection's bits, rather than a group id a row. The scan had the runs alread
 COUNT(*)'s update. `Keyed::groups`, `groups_of` and `one_group` are gone, and so is a `u32` a
 batch row of keying memory; a keyless batch is one run from its first kept row.
 
-- A run's COUNT(*) is a popcount of its kept bits. An input only COUNTs read adds each run's
-  count to theirs in one pass, with no fold between (`agg::count`).
-- A run whose rows are all kept reads them in order, without a bit a row; a filtered run walks
-  its set bits (`agg::KeptRows`, which keying also walks), so it costs its kept rows.
+- The runs go 256 at a time. A chunk whose rows are all kept, as an unfiltered scan's are,
+  drops its bits: its runs are counted by their lengths and read in order. Otherwise a run's
+  COUNT(*) is a popcount of its kept bits, and an input only COUNTs read adds each run's count
+  to theirs in one pass, with no fold between (`agg::count`).
+- In a filtered chunk, a run of sixteen rows or more, all kept, reads them in order. Others
+  walk their set bits (`agg::KeptRows`, which keying also walks), so they cost their kept rows:
+  counting the bits of each run of a row or two cost more than walking them (Q32 +1.5% on the
+  500k gate case, arm64 cachegrind), and more again on baseline x86-64, which has no popcount
+  instruction.
 - Held states and float folds walk each run's kept rows. A full arena still stops at a row, now
   within a run: the rows before it are taken.
 

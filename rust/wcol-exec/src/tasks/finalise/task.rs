@@ -106,13 +106,13 @@ pub fn config(
 /// Everything a finaliser of `program` holds before it runs, the floor a host reserves, with
 /// its pool's slots, one per input and one output: a merge's as a reducer's on a host whose
 /// runs take `parts` ([`reduce::task_bytes`]) and one frame's final values
-/// ([`values::frame_bytes`]), all a merge with no sort holds of them; a stream's the slots, as
-/// each frame is read where it lies in its slot; rows' the slots and the rows they decode
-/// ([`rows_held_bytes`]); and a stream's or rows' sink ([`sink_held_bytes`]). A host whose
-/// slots cut frames adds up to a frame a port: the carry allocated the first time a slot's end
-/// cuts one. Native slots hold whole frames.
-/// A merge's row tail allocates on top of this. The final values of a merge that sorts hold
-/// groups past a frame: under a limit, room for them but for their text is in the floor
+/// ([`values::frame_bytes`]), all a merge with no sort holds of them, and its Parquet sink
+/// ([`merge_sink_bytes`]); a stream's the slots, as each frame is read where it lies in its
+/// slot; rows' the slots and the rows they decode ([`rows_held_bytes`]); and a stream's or
+/// rows' sink ([`sink_held_bytes`]). A host whose slots cut frames adds up to a frame a port:
+/// the carry allocated the first time a slot's end cuts one. Native slots hold whole frames.
+/// A merge's client JSON text allocates on top of this. The final values of a merge that sorts
+/// hold groups past a frame: under a limit, room for them but for their text is in the floor
 /// ([`values::sort_room`]); their text, and every group a sort without a limit holds, grow
 /// that room by grants ([`Merge::offer`]). A stream's final values are bounded by a frame.
 pub fn task_bytes(
@@ -127,11 +127,13 @@ pub fn task_bytes(
             let config = config(program, spill_target, budget_share)?;
             let (schema, computed) = (config.schema.output(), program.computed.len());
             let (order, _) = GroupOrder::split(&program.steps).map_err(FinaliseError::tail)?;
-            let room = values::sort_room(schema, computed, &order).ok_or(too_large.clone())?;
+            let values = values::sort_room(schema, computed, &order)
+                .and_then(|room| room.checked_add(values::frame_bytes(schema, computed)))
+                .ok_or(too_large.clone())?;
             reduce::task_bytes(&config, slots, parts)
                 .map_err(|e| FinaliseError::Unsupported(Unsupported::Config(e)))?
-                .checked_add(values::frame_bytes(schema, computed))
-                .and_then(|bytes| bytes.checked_add(room))
+                .checked_add(values)
+                .and_then(|bytes| bytes.checked_add(merge_sink_bytes(program, values)?))
                 .ok_or(too_large)
         }
         FinaliseInput::Stream | FinaliseInput::Rows => {
@@ -164,6 +166,18 @@ fn rows_held_bytes(slots: Slots) -> Option<usize> {
 /// The most a slot's row frames decode to ([`DECODED_PER_FRAME_BYTE`]).
 fn decoded_bytes(slots: Slots) -> Option<usize> {
     slots.input.checked_mul(DECODED_PER_FRAME_BYTE)
+}
+
+/// What a merge's Parquet sink holds past [`SINK_BYTES`], given batches of its final values,
+/// at most `values` bytes each ([`parquet_sink_bytes`]): it holds its rows until a row group
+/// is full, which the merge's table does not bound.
+fn merge_sink_bytes(program: &FinaliseProgram, values: usize) -> Option<usize> {
+    let parquet = |step: &CoordinatorStep| matches!(step, CoordinatorStep::Parquet { .. });
+    if program.steps.iter().any(parquet) {
+        parquet_sink_bytes(values)
+    } else {
+        Some(0)
+    }
 }
 
 /// What a stream's or rows' sink holds past [`SINK_BYTES`]: a Parquet sink's held rows, given

@@ -18,8 +18,8 @@ use crate::plan::execution_graph::{build_row_graph, row_root_program, ExecutionP
 use crate::plan::logical::{Body, Limit, WcolLogicalPlan};
 use crate::plan::physical_plan::PhysicalPlannerConfig;
 use crate::plan::query_dispatch::{
-    lower_rows, node_programs, plan_sql, same_schema, scan_graph, scans_whole, NodeProgram, Sql,
-    Table,
+    likely_floor, lower_rows, node_programs, plan_sql, same_schema, scan_graph, scans_whole,
+    NodeProgram, Sql, Table,
 };
 use crate::plan::result::{export_columns_of, i64_column_values, row_result_columns};
 use crate::plan::sql_parser::OutputItem;
@@ -375,14 +375,42 @@ fn read_back_scans(
     let holders = (winners.len() as u32).clamp(1, share);
     let mut group_config = config.clone();
     group_config.max_nodes = holders;
-    group_config.scans_memory = config
+    let plans = groups
+        .iter()
+        .map(|group| lower_rows(&query.read_back(group, ids), &table, holders, &group_config))
+        .collect::<WcolResult<Vec<_>>>()?;
+    let programs = |memory: &dyn Fn(usize) -> Option<usize>| {
+        let mut group_config = group_config.clone();
+        plans
+            .iter()
+            .enumerate()
+            .map(|(index, plan)| {
+                group_config.scans_memory = memory(index);
+                node_programs(plan, &table, read_back_rows, &group_config)
+            })
+            .collect::<WcolResult<Vec<_>>>()
+    };
+    // And the scans' memory, in proportion to what each group's scans likely need
+    // (`likely_floor`): thirty small columns need several times what one text column does.
+    // That is read off the scans planned with even shares, as only a planned scan has a floor.
+    let even = config
         .scans_memory
-        .map(|memory| memory / groups.len().max(1));
+        .map(|memory| memory / plans.len().max(1));
+    let mut planned = programs(&|_| even)?;
+    if let Some(memory) = config.scans_memory {
+        let likely: Option<Vec<usize>> = planned
+            .iter()
+            .map(|nodes| nodes.iter().map(|node| likely_floor(&node.program)).sum())
+            .collect();
+        if let Some(likely) = likely {
+            let all = likely.iter().sum::<usize>().max(1) as u128;
+            let by_need =
+                |index: usize| Some((memory as u128 * likely[index] as u128 / all) as usize);
+            planned = programs(&by_need)?;
+        }
+    }
     let mut nodes: Vec<NodeProgram> = Vec::new();
-    for (index, group) in groups.into_iter().enumerate() {
-        let logical = query.read_back(&group, ids);
-        let plan = lower_rows(&logical, &table, holders, &group_config)?;
-        let programs = node_programs(&plan, &table, read_back_rows, &group_config)?;
+    for (index, programs) in planned.into_iter().enumerate() {
         // Every group plans nodes from 0: shift them so each scan has its own slot. Its scans
         // balance among themselves only: another group's units are not in their catalog.
         let base = nodes.len() as u32;

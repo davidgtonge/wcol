@@ -924,6 +924,51 @@ fn full_hits_plans_within_256_mib() {
     assert_eq!(planned, 43);
 }
 
+/// Under a budget, Q23's read-back column groups share the scans' memory by what their
+/// columns likely need, not evenly: its widest group's scanner holds several times what a
+/// group of one text column's does, where an even share gave the text column more.
+#[test]
+#[ignore = "needs data/hits.footer.bin (full ClickBench footer, gitignored)"]
+fn full_hits_read_back_shares_memory_by_need() {
+    use serde_json::Map;
+    use std::sync::Arc;
+    use wcol::native_job::{json_body as native_body, plan};
+    let footer = Arc::new(full_hits_footer());
+    let sql = "SELECT * FROM hits WHERE URL LIKE '%google%' ORDER BY EventTime LIMIT 10";
+    let body = native_body("hits", sql, 100_000, Some(256 << 20), &Map::new());
+    let request = PlanRequest {
+        max_nodes: 4,
+        batch_rows: 32_768,
+        body: &body,
+        footers: vec![Arc::clone(&footer)],
+        min_bytes_per_node: None,
+        hash_reducers: None,
+    };
+    let Ok(JobPlan::StepJson { columns, .. }) = plan(&request) else {
+        panic!("Q23 reads its rows late");
+    };
+    let picked = ten_picks(columns[0].column);
+    let Ok(JobPlan::Json { exec, .. }) = plan_next(&request, &[&picked]) else {
+        panic!("Q23's read-back is the job's last graph");
+    };
+    // Each scan's columns, and its scanner's room for pages and dictionaries.
+    let scans: Vec<(usize, u64)> = scan_tasks(&exec)
+        .into_iter()
+        .map(|(_, program)| {
+            let scan = &program.source.scan;
+            let columns = program.footer().unwrap().columns.len();
+            (columns, scan.page_bytes + scan.dictionary_bytes)
+        })
+        .collect();
+    let widest = scans.iter().max_by_key(|(columns, _)| *columns).unwrap();
+    let texts: Vec<u64> = (scans.iter())
+        .filter(|(columns, _)| *columns == 1)
+        .map(|(_, room)| *room)
+        .collect();
+    assert!(texts.len() > 1, "{scans:?}");
+    assert!(texts.iter().all(|&text| widest.1 > 2 * text), "{scans:?}");
+}
+
 /// Q23 prints all 105 columns of its ten rows: on the full hits footer it picks rows from
 /// URL and EventTime alone, then reads the rest back in column groups. Q24–Q26 print one
 /// column and stay one pass.

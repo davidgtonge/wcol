@@ -18,9 +18,12 @@ use crate::plan::physical_plan::{PhysicalPlannerConfig, WcolPhysicalPlan};
 use crate::plan::query_dispatch::{
     footer_columns, parse_sql, plan_logical_job, same_schema, sql_error,
 };
-use crate::plan::sql_parser::{plan_lowered, subquery, Answer, Inlined, Nesting, Value};
+use crate::plan::result::row_frames;
+use crate::plan::sql_parser::{
+    plan_lowered, subquery, Answer, Expr, Inlined, Nesting, Source, Value,
+};
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
-use wcol_data::{Entry, RowBatchWcsIngress};
+use wcol_data::{Entry, OwnedWcolBatch, RowBatchWcsIngress};
 use wcol_exec::tasks::finalise::json::{cell, Print, ResultColumn};
 use wcol_parquet::Plan;
 
@@ -282,6 +285,55 @@ fn values(rows: &[u8], column: &ResultColumn) -> WcolResult<Vec<Value>> {
         )));
     }
     Ok(values)
+}
+
+/// The one row of `sql` without FROM, each SELECT item a subquery's value from `answers`, as a
+/// graph of no tasks and its result columns; `None` for a query with FROM.
+pub fn one_row(
+    sql: &str,
+    answers: &[Answer],
+) -> WcolResult<Option<(ExecutionPlan, Vec<ResultColumn>)>> {
+    let written = parse_sql(sql)?;
+    if written.from.source != Source::OneRow {
+        return Ok(None);
+    }
+    let clauses = written.where_.is_some() || !written.group_by.is_empty();
+    if clauses || written.having.is_some() || written.limit.is_some() || written.offset.is_some() {
+        return Err(refused(
+            "a SELECT without FROM with WHERE, GROUP BY, HAVING or LIMIT",
+        ));
+    }
+    let mut batch = OwnedWcolBatch::empty();
+    let mut columns = Vec::with_capacity(written.select.len());
+    for (column, item) in (0..).zip(&written.select) {
+        let Expr::Subquery(subquery) = &item.expr else {
+            return Err(refused("a SELECT without FROM of other than subqueries"));
+        };
+        let value = match answers.get(subquery.id) {
+            Some(Answer::Values(values)) if values.len() <= 1 => values.first(),
+            _ => return Err("a subquery used as a value has more than one row".into()),
+        };
+        match value {
+            Some(Value::Int(value)) => batch.push_i64_column(column, vec![*value], vec![1]),
+            Some(Value::Float { text, negative }) => {
+                let value: f64 = text.parse().map_err(|_| "a subquery's float")?;
+                let value = if *negative { -value } else { value };
+                batch.push_f64_column(column, vec![value], vec![1]);
+            }
+            Some(Value::Text(text)) => {
+                let offsets = vec![0, text.len() as u32];
+                batch.push_utf8_column(column, offsets, text.clone().into_bytes(), vec![1]);
+            }
+            Some(Value::Null) | None => batch.push_i64_column(column, vec![0], vec![0]),
+        }
+        columns.push(ResultColumn {
+            name: item.alias.map_or("?column?", |alias| alias.0).to_string(),
+            column,
+            print: Print::Plain,
+        });
+    }
+    batch.set_row_count(1)?;
+    Ok(Some((ExecutionPlan::Footer(row_frames(batch)?), columns)))
 }
 
 fn refused(why: impl Into<String>) -> WcolError {

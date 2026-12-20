@@ -10,7 +10,8 @@ use super::inline::children;
 use super::lower::same_name;
 use super::walk::{nested_mut, visit_mut};
 use super::{
-    Expr, Ident, JoinKind, Joined, PlanError, Query, SelectItem, SetOpKind, Source, Written,
+    Expr, Ident, JoinKind, Joined, PlanError, Query, Scope, SelectItem, SetOpKind, Source,
+    Subquery, Written,
 };
 use wcol_predicate::CmpOp;
 
@@ -46,7 +47,8 @@ fn rewrite<'a>(query: &mut Written<'a>, outer: &Ctes<'a>) -> Result<(), PlanErro
     }
     set_operation(query, &ctes)?;
     join(query, &ctes)?;
-    semi_join(query, &ctes)
+    semi_join(query, &ctes)?;
+    exists_to_in(query, &ctes)
 }
 
 /// `SELECT * FROM (left op right)` fused, its operands grouped queries of one source that
@@ -82,11 +84,16 @@ fn set_operation<'a>(query: &mut Written<'a>, ctes: &Ctes<'a>) -> Result<(), Pla
 /// A JOIN of two grouped queries of one source on their keys, fused as a derived table its
 /// reader reads, each of their columns under a name of [`JOINED`].
 fn join<'a>(query: &mut Written<'a>, ctes: &Ctes<'a>) -> Result<(), PlanError> {
+    if key_join(query, ctes) {
+        return Ok(());
+    }
     let Source::Join(join) = &query.from.source else {
         return Ok(());
     };
-    let refused =
-        PlanError::Unsupported("a JOIN but of two grouped queries of one source on their keys");
+    let refused = PlanError::Unsupported(
+        "a JOIN but of two grouped queries of one source on their keys, or of rows to a query \
+         that selects only its one key",
+    );
     /// A joined side's name and branch.
     fn side<'a>(joined: &Joined<'a>, ctes: &Ctes<'a>) -> Option<(Ident<'a>, Branch<'a>)> {
         let name = joined.alias.or(source_name(&joined.source))?;
@@ -377,6 +384,219 @@ fn exists_branch<'a>(
     let branch = Branch::of(&grouped)?;
     let keys = branch.keys.clone();
     Some((branch, keys))
+}
+
+/// An INNER JOIN of rows, not grouped, to a query unique on the one key it selects, rewritten as
+/// those rows kept by IN of that query, its key read as the rows'; whether it was one.
+fn key_join<'a>(query: &mut Written<'a>, ctes: &Ctes<'a>) -> bool {
+    let Source::Join(join) = &query.from.source else {
+        return false;
+    };
+    let Expr::Compare {
+        op: CmpOp::Eq,
+        left: a,
+        right: b,
+    } = &join.on
+    else {
+        return false;
+    };
+    let sides = [(&join.left, &join.right), (&join.right, &join.left)];
+    let found = sides.into_iter().find_map(|(rows, side)| {
+        let rows_name = rows.alias.or(source_name(&rows.source))?;
+        let name = side.alias.or(source_name(&side.source))?;
+        let read = resolve(&side.source, ctes)?;
+        let [item] = read.select.as_slice() else {
+            return None;
+        };
+        let grouped_rows = resolve(&rows.source, ctes).and_then(Branch::of).is_some();
+        let unique = read.group_by == [item.expr.clone()] && !grouped_rows;
+        let column = output_name(item).filter(|_| unique && join.kind == JoinKind::Inner)?;
+        let is_key = move |expr: &Expr<'a>| {
+            matches!(*expr, Expr::Qualified { table, column: own }
+                if same_name(table, name) && same_name(own, column))
+        };
+        let pairs = [(a, b), (b, a)].into_iter();
+        let (_, key) = pairs
+            .into_iter()
+            .find(|(own, key)| is_key(own) && column_of(key, rows_name).is_some())?;
+        let mut keys = plain(vec![Expr::Ident(column)], side.source.clone());
+        keys.alias = side.alias;
+        Some((rows.clone(), (**key).clone(), keys, is_key))
+    });
+    let Some((rows, key, keys, is_key)) = found else {
+        return false;
+    };
+    visit_all(query, &mut |expr| {
+        let own = is_key(expr);
+        if own {
+            *expr = key.clone();
+        }
+        !own
+    });
+    let filter = Expr::InQuery {
+        left: Box::new(key),
+        query: Subquery {
+            id: 0,
+            query: Box::new(keys),
+        },
+        negated: false,
+    };
+    let others = query.where_.take().map_or_else(Vec::new, conjuncts);
+    query.where_ = conjunction([vec![filter], others].concat());
+    (query.from.source, query.alias) = (rows.source, rows.alias);
+    true
+}
+
+/// Each `[NOT] EXISTS` left in `query`'s WHERE, correlated on one equality, as IN of the keys its
+/// rows have: where it and `query` read one table, only those `query`'s rows have too, fused
+/// ([`reduced`]). NOT EXISTS keeps a NULL key, which NOT IN would not.
+fn exists_to_in<'a>(query: &mut Written<'a>, ctes: &Ctes<'a>) -> Result<(), PlanError> {
+    let Some(outer) = query.alias.or(source_name(&query.from.source)) else {
+        return Ok(());
+    };
+    let all = query.where_.clone().map_or_else(Vec::new, conjuncts);
+    let plain_filter: Vec<_> = (all.iter())
+        .filter(|conjunct| !reads(conjunct, &nests))
+        .cloned()
+        .collect();
+    let mut rewritten = Vec::with_capacity(all.len());
+    for conjunct in all {
+        let Expr::Exists {
+            query: inner,
+            negated,
+        } = conjunct
+        else {
+            rewritten.push(conjunct);
+            continue;
+        };
+        let (columns, exprs, inner) = correlate(&inner.query, outer)?;
+        let ([column], [key]) = (columns.as_slice(), exprs.as_slice()) else {
+            return Err(PlanError::Unsupported(
+                "an EXISTS but correlated on one equality",
+            ));
+        };
+        let left = Expr::Qualified {
+            table: outer,
+            column: *column,
+        };
+        let not_null = Expr::IsNull {
+            left: Box::new(key.clone()),
+            negated: true,
+        };
+        let keys = reduced(query, &plain_filter, *column, &inner, key, ctes).unwrap_or_else(|| {
+            let mut keys = grouped_by(inner, key.clone());
+            keys.where_ =
+                conjunction([keys.where_.take().into_iter().collect(), vec![not_null]].concat());
+            keys
+        });
+        let filter = Expr::InQuery {
+            left: Box::new(left.clone()),
+            query: Subquery {
+                id: 0,
+                query: Box::new(keys),
+            },
+            negated,
+        };
+        let null = Expr::IsNull {
+            left: Box::new(left),
+            negated: false,
+        };
+        rewritten.push(match negated {
+            false => filter,
+            true => Expr::Or(Box::new(null), Box::new(filter)),
+        });
+    }
+    query.where_ = conjunction(rewritten);
+    Ok(())
+}
+
+/// The keys both `query`'s rows that `filter` keeps and `inner`'s rows have, `column` of the one
+/// and `key` of the other, as one grouped query of the table both read: fewer than `inner`'s
+/// keys alone, where few of them are `query`'s.
+fn reduced<'a>(
+    query: &Written<'a>,
+    filter: &[Expr<'a>],
+    column: Ident<'a>,
+    inner: &Written<'a>,
+    key: &Expr<'a>,
+    ctes: &Ctes<'a>,
+) -> Option<Written<'a>> {
+    let table = |query: &Written<'a>| match query.from.source {
+        Source::Named(name) if resolve(&query.from.source, ctes).is_none() => Some(name),
+        _ => None,
+    };
+    let (outer, read) = table(query).zip(table(inner))?;
+    if !same_name(outer, read) {
+        return None;
+    }
+    let mut rows = plain(Vec::new(), query.from.source.clone());
+    (rows.alias, rows.where_) = (query.alias, conjunction(filter.to_vec()));
+    let name = query.alias.unwrap_or(outer);
+    let rows = grouped_by(
+        rows,
+        Expr::Qualified {
+            table: name,
+            column,
+        },
+    );
+    let keys = grouped_by(inner.clone(), key.clone());
+    let parts = vec![
+        (Branch::of(&rows)?, Keep::Present),
+        (Branch::of(&keys)?, Keep::Present),
+    ];
+    fuse(parts, Nulls::Unmatched).map(|(fused, _)| fused)
+}
+
+/// `query`'s rows grouped by `key`, which it selects, uncut.
+fn grouped_by<'a>(mut query: Written<'a>, key: Expr<'a>) -> Written<'a> {
+    query.select = vec![SelectItem {
+        expr: key.clone(),
+        alias: None,
+    }];
+    (query.group_by, query.order_by) = (vec![key], Vec::new());
+    (query.offset, query.limit) = (None, None);
+    query
+}
+
+/// `SELECT exprs FROM source`.
+fn plain<'a>(exprs: Vec<Expr<'a>>, source: Source<'a>) -> Written<'a> {
+    Query {
+        distinct: false,
+        select: (exprs.into_iter())
+            .map(|expr| SelectItem { expr, alias: None })
+            .collect(),
+        from: Scope {
+            with: Vec::new(),
+            source,
+        },
+        alias: None,
+        where_: None,
+        group_by: Vec::new(),
+        having: None,
+        order_by: Vec::new(),
+        offset: None,
+        limit: None,
+    }
+}
+
+/// Whether `expr` holds a query of its own.
+fn nests(expr: &Expr<'_>) -> bool {
+    matches!(
+        expr,
+        Expr::Subquery(_) | Expr::InQuery { .. } | Expr::Exists { .. }
+    )
+}
+
+/// Visits each expression of `query`'s own clauses, as [`visit_mut`] does.
+fn visit_all<'a>(query: &mut Written<'a>, visit: &mut impl FnMut(&mut Expr<'a>) -> bool) {
+    let exprs = (query.select.iter_mut().map(|item| &mut item.expr))
+        .chain(&mut query.where_)
+        .chain(&mut query.group_by)
+        .chain(&mut query.having)
+        .chain(query.order_by.iter_mut().map(|item| &mut item.expr));
+    for expr in exprs {
+        visit_mut(expr, visit);
+    }
 }
 
 /// `query` as a derived table, numbered as [`renumber`] numbers it.

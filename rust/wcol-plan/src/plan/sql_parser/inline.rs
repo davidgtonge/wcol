@@ -283,6 +283,11 @@ fn inline_in<'s, 'a>(
                 "an INTERSECT or EXCEPT WCOL does not rewrite",
             ))
         }
+        Source::OneRow => {
+            return Err(PlanError::Unsupported(
+                "a SELECT without FROM, but of subqueries' values in the query a job answers",
+            ))
+        }
     };
     if let Some(Answer::Table(table)) = answers.get(id) {
         let table = Ident(table);

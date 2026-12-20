@@ -89,7 +89,7 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
     (
         "joins, set operations, PIVOT, UNNEST, recursive CTEs, EXISTS and correlated subqueries",
         &[
-            "S04", "S05", "S06", "S07", "S08", "S09", "S10", "S14", "S23", "S24", "S35", "S48",
+            "S04", "S05", "S06", "S07", "S08", "S09", "S10", "S14", "S23", "S35", "S48",
         ],
     ),
     (
@@ -143,21 +143,18 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
         "randomized ClickBench queries with joins, or IN, EXISTS or scalar subqueries, besides the \
          above",
         &[
-            "Ra001", "Ra003", "Ra004", "Ra009", "Ra011", "Ra013", "Ra015", "Ra018", "Ra021",
-            "Ra023", "Ra027", "Ra029", "Ra034", "Ra036", "Ra041", "Ra046", "Ra053", "Ra056",
-            "Ra058", "Ra062", "Ra067", "Ra071", "Ra074", "Ra076", "Ra079", "Ra080", "Ra087",
-            "Ra091", "Rb001", "Rb004", "Rb005", "Rb008", "Rb009", "Rb013", "Rb017", "Rb018",
-            "Rb019", "Rb022", "Rb023", "Rb027", "Rb030", "Rb033", "Rb034", "Rb039", "Rb048",
-            "Rb049", "Rb053", "Rb054", "Rb058", "Rb069", "Rb075", "Rb076", "Rb080", "Rb086",
-            "Rb095",
+            "Ra001", "Ra003", "Ra004", "Ra009", "Ra011", "Ra013", "Ra015", "Ra021", "Ra023",
+            "Ra029", "Ra036", "Ra046", "Ra053", "Ra056", "Ra058", "Ra062", "Ra067", "Ra071",
+            "Ra074", "Ra076", "Ra079", "Ra080", "Ra087", "Ra091", "Rb001", "Rb004", "Rb005",
+            "Rb008", "Rb009", "Rb013", "Rb018", "Rb019", "Rb022", "Rb027", "Rb030", "Rb033",
+            "Rb034", "Rb048", "Rb054", "Rb058", "Rb069", "Rb075", "Rb076", "Rb086", "Rb095",
         ],
     ),
     (
         "randomized ClickBench queries with UNION, INTERSECT or EXCEPT, besides the above",
         &[
-            "Ra010", "Ra012", "Ra017", "Ra025", "Ra038", "Ra044", "Ra050", "Ra066", "Ra082",
-            "Ra088", "Ra098", "Rb003", "Rb007", "Rb012", "Rb025", "Rb029", "Rb040", "Rb056",
-            "Rb067", "Rb087", "Rb092", "Rb098",
+            "Ra010", "Ra012", "Ra025", "Ra050", "Ra066", "Ra082", "Ra088", "Ra098", "Rb003",
+            "Rb007", "Rb012", "Rb029", "Rb040", "Rb056", "Rb067", "Rb087", "Rb092", "Rb098",
         ],
     ),
 ];

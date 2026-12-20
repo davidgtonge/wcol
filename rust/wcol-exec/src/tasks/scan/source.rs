@@ -43,8 +43,6 @@ pub enum Next<'s> {
     /// Rows lent until the next call, with a fused selection the scanner still owns.
     /// The slice is valid until the next [`ParquetScan::next`]: a lent batch pins it.
     Rows(WcolBatch<'s>, Option<&'s [u32]>),
-    /// A count-only batch has no column values or selection to lend.
-    Count(usize),
     /// The scan moved on, with nothing for the host.
     Stepped,
     /// Reads are in flight, and nothing else can be done until one completes.
@@ -328,10 +326,6 @@ impl ParquetScan {
         Ok(())
     }
 
-    pub fn enable_count_only(&mut self) {
-        self.scanner.enable_count_only();
-    }
-
     /// Drop the rows that fail `bound`, a predicate on a planned column, from the next row
     /// group on ([`Scanner::bound`]), and pass over unread each row group not yet given to the
     /// scanner whose column's footer bounds it leaves no row of.
@@ -411,9 +405,6 @@ impl ParquetScan {
                 })
             }
             Action::Batch(batch) => {
-                if let Some(count) = batch.selected_count() {
-                    return Ok(Next::Count(count));
-                }
                 begin(&batch, &mut self.lending)?;
                 if !self.lending.roles.is_empty() && batch.selection().is_none() {
                     return Err("fused predicates produced no selection".into());

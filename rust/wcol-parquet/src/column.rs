@@ -1139,35 +1139,17 @@ impl ChunkReader {
                         cx.counters.as_deref_mut(),
                     )?
                 }
-                crate::state::PageKernel::DictFilter { .. } => {
-                    let accept = accept.expect("dictionary kernel without a dictionary");
-                    if let Some(rejected) = cx
-                        .selection
-                        .as_mut()
-                        .and_then(|selection| selection.dictionary_rejected.as_mut())
-                    {
-                        let (read, kept) = page.reader.count_dict(
-                            bytes,
-                            present,
-                            accept,
-                            cx.counters.as_deref_mut(),
-                        )?;
-                        *rejected += read - kept;
-                        read
-                    } else {
-                        crate::dispatch::consume_dict(
-                            &mut page.reader,
-                            bytes,
-                            present,
-                            filled,
-                            cx.selection.as_deref_mut(),
-                            // Only a page of ids has room for them: `UndeclaredIds` above.
-                            cx.plan.materialize.then(|| &mut ids[filled..]),
-                            accept,
-                            cx.counters.as_deref_mut(),
-                        )?
-                    }
-                }
+                crate::state::PageKernel::DictFilter { .. } => crate::dispatch::consume_dict(
+                    &mut page.reader,
+                    bytes,
+                    present,
+                    filled,
+                    cx.selection.as_deref_mut(),
+                    // Only a page of ids has room for them: `UndeclaredIds` above.
+                    cx.plan.materialize.then(|| &mut ids[filled..]),
+                    accept.expect("dictionary kernel without a dictionary"),
+                    cx.counters.as_deref_mut(),
+                )?,
                 crate::state::PageKernel::PlainBytes { .. } => {
                     let read = crate::dispatch::consume_plain_bytes(
                         &mut page.reader,

@@ -583,7 +583,7 @@ impl DataPage {
             Values::Ids(ids) => ids,
             _ => panic!("dictionary consume on a non-dictionary page"),
         };
-        if matches!(self.definitions, Definitions::Required) {
+        if n_present == rows {
             let mut row = 0usize;
             ids.consume(page, rows, scratch, |op| match op {
                 crate::levels::RunEmit::Repeat { value, count } => {
@@ -630,38 +630,6 @@ impl DataPage {
             }
         }
         self.read_off(rows, n_present)
-    }
-
-    /// Count accepted dictionary IDs without spreading them across NULLs or writing a mask.
-    pub(crate) fn count_dict(
-        &mut self,
-        page: &[u8],
-        present: &mut [u8],
-        accept: &[u8],
-        counters: Option<&mut crate::Counters>,
-    ) -> Result<(usize, usize), Malformed> {
-        use crate::levels::RunEmit;
-
-        let (rows, n_present) = self.levels(page, present)?;
-        let Values::Ids(ids) = &mut self.values else {
-            unreachable!("dictionary count on a non-dictionary page");
-        };
-        let (mut kept, mut repeated) = (0, 0);
-        let accepted = |id: u32| accept.get(id as usize).is_some_and(|&pass| pass != 0);
-        ids.consume(page, n_present, &mut [0; 32], |run| match run {
-            RunEmit::Repeat { value, count } => {
-                repeated += count as usize;
-                if accepted(value) {
-                    kept += count as usize;
-                }
-            }
-            RunEmit::Packed(ids) => kept += ids.iter().filter(|&&id| accepted(id)).count(),
-        })?;
-        if let Some(counters) = counters {
-            counters.rle_run_rows += repeated as u64;
-            counters.dict_id_rows += (n_present - repeated) as u64;
-        }
-        Ok((self.read_off(rows, n_present)?, kept))
     }
 
     /// Whether values are PLAIN BYTE_ARRAY that can be lent from this page.

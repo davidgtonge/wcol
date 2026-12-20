@@ -107,9 +107,7 @@ fn scan_fused(
         to(batch);
         None
     };
-    scan_bounded(
-        bytes, footer, config, fusion, order, rng, seen, fail, false, to,
-    )
+    scan_bounded(bytes, footer, config, fusion, order, rng, seen, fail, to)
 }
 
 /// [`scan_fused`], each batch's `to` giving the scanner a bound ([`Scanner::bound`]) or not.
@@ -123,16 +121,12 @@ fn scan_bounded(
     rng: &mut Rng,
     seen: &mut Seen,
     fail: bool,
-    count_only: bool,
     mut to: impl FnMut(&Batch) -> Option<Predicate>,
 ) -> Result<Counters, Error> {
     let (window, batch_rows, columns) = (config.window, config.batch_rows, config.columns.len());
     let rows_of = footer.row_groups.clone();
     let mut scanner = Scanner::new(footer, config)?;
     scanner.set_fusion(fusion)?;
-    if count_only {
-        scanner.enable_count_only();
-    }
     let (mut in_flight, mut finished) = (Vec::new(), Vec::new());
     let (mut asked, mut given, mut answer) = (None, 0, Vec::new());
     let mut batched = vec![0u64; rows_of.len()];
@@ -1144,84 +1138,6 @@ fn fused_predicates_keep_the_rows_that_pass_all_of_them() {
     }
 }
 
-#[test]
-fn count_only_matches_the_rows_kept_across_pages_and_batches() {
-    let _watchdog = watchdog();
-    let mut dictionary_rows = 0;
-    for seed in 1..=16 {
-        let mut rng = Rng(seed * 0x9e37_79b9);
-        let optional = seed % 2 == 0;
-        let rows = 821;
-        let truth: Vec<_> = (0..rows)
-            .map(|row| match row {
-                _ if optional && row % 19 == 0 => None,
-                300..500 => Some(Value::Int32(2)),
-                _ => Some(Value::Int32((row % 5) as i32)),
-            })
-            .collect();
-        let expected: Vec<_> = truth
-            .iter()
-            .map(|value| matches!(value, Some(Value::Int32(value)) if *value != 0))
-            .collect();
-        let pages = if seed == 1 {
-            Pages::Fixed(&[(400, PLAIN), (421, PLAIN)])
-        } else {
-            Pages::Random
-        };
-        let file = file::file_of(&mut rng, &[(Physical::Int32, optional)], vec![truth], pages);
-        let columns = vec![0];
-        let budgets = footer_budgets(&file.footer, &columns).unwrap();
-        let config = Config {
-            batch_rows: 57,
-            ..config(
-                &mut rng,
-                columns,
-                (budgets.page_bytes, budgets.dictionary_bytes, 0),
-            )
-        };
-        let fusion = Fusion {
-            roles: vec![ColumnRole::FilterMask],
-            specs: vec![Predicate::Compare {
-                column: 0,
-                op: CmpOp::NotEq,
-                value: Literal::Int(0),
-            }],
-            rows: None,
-        };
-        let mut at = 0;
-        let counters = scan_bounded(
-            &file.bytes,
-            file.footer.clone(),
-            config,
-            fusion,
-            &[0],
-            &mut rng,
-            &mut Seen::default(),
-            false,
-            true,
-            |batch| {
-                let end = at + batch.rows;
-                let want = expected[at..end].iter().filter(|&&keep| keep).count();
-                assert_eq!(
-                    batch.selected_count(),
-                    Some(want),
-                    "seed {seed}, rows {at}..{end}"
-                );
-                assert!(batch.selection().is_none());
-                at = end;
-                None
-            },
-        )
-        .unwrap();
-        assert_eq!(at, rows);
-        if seed == 1 {
-            assert_eq!(counters.dict_id_rows + counters.rle_run_rows, 0);
-        }
-        dictionary_rows += counters.dict_id_rows + counters.rle_run_rows;
-    }
-    assert!(dictionary_rows > 0);
-}
-
 /// Columns filled after a batch's filters read only the rows those keep: each kept row of every
 /// type and encoding holds what was written, rows dropped outside a kept span are passed over
 /// unread, and pages wholly within them are never decompressed, as are gaps between the runs
@@ -1798,7 +1714,6 @@ fn a_bound_filters_the_row_groups_begun_after_it() {
             &order,
             &mut rng,
             &mut Seen::default(),
-            false,
             false,
             |batch| {
                 if group != Some(batch.row_group) {

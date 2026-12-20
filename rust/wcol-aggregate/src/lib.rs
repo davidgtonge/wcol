@@ -618,8 +618,10 @@ pub struct Reducer {
     /// How the receiving table's filling takes rows: by key, or appended once fillings combine
     /// almost nothing ([`bypass`]).
     intake: bypass::Intake,
-    /// Lab ([`Reducer::defer`]): the groups a receiving table appends before it spills.
+    /// Lab ([`Reducer::defer`]): the groups a receiving table takes before it spills.
     defer: Option<usize>,
+    /// Lab: whether a deferred reducer appends from the first row, rather than by key.
+    defer_append: bool,
     next_run: u64,
     /// Partitions spilled and not yet output, the next to rebuild last: allocated at its most at
     /// the first spill ([`spill::most_partitions`]).
@@ -1068,6 +1070,7 @@ impl Reducer {
             blocks: spill::Blocks::default(),
             intake: bypass::Intake::FIRST,
             defer: None,
+            defer_append: false,
             next_run: 0,
             partitions: Vec::new(),
             target: None,
@@ -1089,13 +1092,18 @@ impl Reducer {
         })
     }
 
-    /// Lab (`frozen-agg-lab`): take every row appended, from the first, spill each `stage`
-    /// groups' rows into the 16 partitions, and rebuild each partition in a table whose index
-    /// is sized once from the partition's rows. Before any row.
-    pub fn defer(&mut self, stage: usize) {
+    /// Lab (`frozen-agg-lab`): spill each `stage` groups of the receiving table into the 16
+    /// partitions, and rebuild each partition in a table whose index is sized once from the
+    /// partition's rows. With `append`, take every row appended from the first; without, by key
+    /// as main does, so a table that never reaches `stage` outputs without spilling. Before any
+    /// row.
+    pub fn defer(&mut self, stage: usize, append: bool) {
         self.defer = Some(stage.max(1));
-        self.intake = bypass::Intake::Append { more: 0 };
-        self.table.set_find(self.intake.find());
+        self.defer_append = append;
+        if append {
+            self.intake = bypass::Intake::Append { more: 0 };
+            self.table.set_find(self.intake.find());
+        }
     }
 
     pub fn stats(&self) -> ReduceStats {
@@ -2249,7 +2257,7 @@ fn finish(r: &mut Reducer) -> Result<(), Error> {
         upsert(&mut r.table, one, &mut ws.ids).map_err(Error::Aggregate)?;
     }
     // Lab: a deferred reducer's appended table holds a key in several groups: it spills.
-    let appended = r.defer.is_some() && !r.table.is_empty();
+    let appended = r.defer_append && !r.table.is_empty();
     match (r.target, r.table.is_empty()) {
         (None, _) if !appended => spill::output_table(r),
         (_, false) => spill::start_spill(r, Then::Finish, None)?,

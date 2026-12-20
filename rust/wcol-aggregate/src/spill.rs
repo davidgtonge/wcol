@@ -695,8 +695,8 @@ pub(crate) fn sealed(
     }
     let find = match then {
         Then::Receive => {
-            // Lab: a deferred reducer appends throughout.
-            if r.defer.is_none() {
+            // Lab: a reducer deferred to append appends throughout.
+            if !r.defer_append {
                 r.intake = bypass::next(r.intake, bypass::RECEIVING);
             }
             r.intake.find()

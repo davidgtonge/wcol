@@ -111,8 +111,8 @@ impl ReduceTask {
         let config =
             config(&program, budget_share, frame_bytes(slot_bytes)).map_err(unsupported)?;
         let mut task = Self::new(config, partition, parts)?;
-        if let Some(stage) = crate::lab::deferred_groups() {
-            task.reducer.defer(stage);
+        if let Some((stage, append)) = crate::lab::deferred_groups() {
+            task.reducer.defer(stage, append);
         }
         Ok(task)
     }

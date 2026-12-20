@@ -7,7 +7,8 @@
 //!   whose index, hashes, keys and states fit `<bytes>`).
 //! - `WCOL_LAB_REDUCE`: `today` (main's), or `deferred:<groups>`: a reducer appends every row
 //!   from the first, spills each `<groups>` of them into its 16 partitions, and rebuilds each
-//!   partition in a table sized once from its rows.
+//!   partition in a table sized once from its rows; or `capped:<groups>`: the same stage and
+//!   rebuild, the receiving table taking rows by key as main's does.
 
 use std::sync::OnceLock;
 
@@ -40,15 +41,16 @@ pub fn combine_mode() -> CombineMode {
     })
 }
 
-/// The groups a deferred reducer spills at, or `None` for main's reducer.
-pub fn deferred_groups() -> Option<usize> {
-    static GROUPS: OnceLock<Option<usize>> = OnceLock::new();
+/// The groups a deferred reducer spills at, and whether it appends from the first row, or
+/// `None` for main's reducer.
+pub fn deferred_groups() -> Option<(usize, bool)> {
+    static GROUPS: OnceLock<Option<(usize, bool)>> = OnceLock::new();
     *GROUPS.get_or_init(|| {
         let v = var("WCOL_LAB_REDUCE")?;
+        let stage = |g: &str| g.parse().expect("WCOL_LAB_REDUCE=<mode>:<groups>");
         match v.split_once(':') {
-            Some(("deferred", groups)) => {
-                Some(groups.parse().expect("WCOL_LAB_REDUCE=deferred:<groups>"))
-            }
+            Some(("deferred", groups)) => Some((stage(groups), true)),
+            Some(("capped", groups)) => Some((stage(groups), false)),
             _ if v == "today" => None,
             _ => panic!("WCOL_LAB_REDUCE={v}"),
         }

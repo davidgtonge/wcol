@@ -720,7 +720,7 @@ fn parse_with_and_nested_queries() {
     assert_eq!(q.from.with[0].columns, [Ident("x"), Ident("y")]);
     assert_eq!(table(&q.from.with[1].query), "a");
     assert_eq!(q.alias, Some(Ident("c")));
-    let Source::Nested { query, columns } = &q.from.source else {
+    let Source::Nested { query, columns, .. } = &q.from.source else {
         panic!("a nested query");
     };
     assert_eq!(columns, &[Ident("n")]);

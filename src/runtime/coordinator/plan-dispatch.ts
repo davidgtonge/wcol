@@ -69,9 +69,11 @@ export type JobSources = {
 
 export type JobPlan =
   /**
-   * `step`: the graph is a step of the job, whose root prints rows from which `planJob`, given
-   * them after the rows of the steps before it, plans the job's next graph: a subquery's
-   * values, or the ids of the rows a late read picks, which the next graph reads back.
+   * `step`: the graph is a step of the job, from whose result `planJob`, given it after those
+   * of the steps before it, plans the job's next graph. Its root prints rows, a subquery's
+   * values or the ids of the rows a late read picks; or, where it writes Parquet, it writes a
+   * CTE's or derived table's rows, which the host keeps as sources after the job's for its
+   * later graphs, and whose footers are its result (`encodeFooters`).
    */
   /**
    * `groupBytes`: the planner's estimate of the aggregate's group state, which picks where
@@ -216,11 +218,16 @@ export function planJob(wasm: WcolStreamWasm, options: JobPlanRequest, steps: re
 }
 
 /** Build the opcode-11 concat program from shard footers (row groups are kept as written). */
-export function planConcatProgram(
-  wasm: WcolStreamWasm,
-  footers: { fileSize: number; footer: Uint8Array }[],
-): Uint8Array {
-  // `u32` count, then per shard `u64` file size, `u32` footer length and the footer.
+export function planConcatProgram(wasm: WcolStreamWasm, footers: { fileSize: number; footer: Uint8Array }[]): Uint8Array {
+  return callPlanner(wasm, "wcol_concat_program", encodeFooters(footers));
+}
+
+/**
+ * Objects' footers as the planner reads them: a shard list, or a table step's objects, which
+ * `planJob` takes as that step's result. A `u32` count, then each one's `u64` size, `u32`
+ * footer length and footer.
+ */
+export function encodeFooters(footers: readonly { fileSize: number; footer: Uint8Array }[]): Uint8Array {
   const input = new Uint8Array(4 + footers.reduce((n, item) => n + 12 + item.footer.byteLength, 0));
   const view = new DataView(input.buffer);
   view.setUint32(0, footers.length, true);
@@ -231,5 +238,5 @@ export function planConcatProgram(
     input.set(item.footer, at + 12);
     at += 12 + item.footer.byteLength;
   }
-  return callPlanner(wasm, "wcol_concat_program", input);
+  return input;
 }

@@ -35,6 +35,8 @@ type NodeRemoteContext = {
   /** The graph this adapter runs: where its outputs go is its plan's. */
   graph: GraphPlan;
   attempt: number;
+  /** The graph's index among the job's steps, if one: where it writes its table. */
+  step: number | undefined;
   failTaskId: number | undefined;
   stalled: Promise<WcolError> | undefined;
   report: AttemptReport;
@@ -147,7 +149,7 @@ function parseReceipt(bytes: Uint8Array): ExportObject[] {
 }
 
 export function createNodeRemote(context: NodeRemoteContext): GraphRemote {
-  const { ctx, job, prepared, graph, attempt, failTaskId, stalled, report } = context;
+  const { ctx, job, prepared, graph, attempt, step, failTaskId, stalled, report } = context;
   const trace = ctx.env.WCOL_DISPATCH_TRACE === "1";
   const etags = () => prepared.descriptor.sources.map((source) => source.etag);
   const recordFirstRpc = firstRpcRecorder(ctx, job.jobId, attempt);
@@ -162,7 +164,7 @@ export function createNodeRemote(context: NodeRemoteContext): GraphRemote {
       : "node";
   const parquetOutput = (taskId: number, exportProgram?: Uint8Array): PreparedOutput => ({
     kind: "parquet",
-    objectKey: attemptObjectKeyJobs(job.jobId, taskId, attempt),
+    objectKey: attemptObjectKeyJobs(job.jobId, taskId, attempt, step),
     outputBucket,
     layout,
     ...(exportProgram ? { exportProgram } : {}),
@@ -302,7 +304,7 @@ export function createNodeRemote(context: NodeRemoteContext): GraphRemote {
         if (graph.rootOutput !== "parquet") {
           throw new Error(`scan ${task.taskId} on slot ${task.slot} sends its rows nowhere: a node streams rows to the task it feeds`);
         }
-        const objectKey = attemptObjectKeyJobs(job.jobId, task.taskId, attempt);
+        const objectKey = attemptObjectKeyJobs(job.jobId, task.taskId, attempt, step);
         const uploaded = await callRpc("runParquetShardTask", { taskId: null, scanIndex }, target, started, () =>
           node.runParquetShardTask({ ...params, objectKey, outputBucket, layout }),
         );

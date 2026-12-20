@@ -95,7 +95,7 @@ fn a_limit_without_order_ends_its_producers_cleanly_on_threads_and_processes() {
             let memory = graph.run.memory;
             assert!(memory.peak <= memory.budget, "{sql}: {memory:?}");
         }
-        let on_procs = run_job_on(&request, &job, |exec| {
+        let on_procs = run_job_on(&request, &job, |exec, _| {
             run_procs(exec, std::slice::from_ref(&path), &procs, budget)
                 .map_err(|err| err.to_string().into())
         })

@@ -42,12 +42,13 @@ const TASK_PIPE_BYTES = 1024 * 1024;
 /** Where a task whose output leaves the graph writes it. */
 export type TaskSink = Sink<SinkOutput>;
 
-/** A sink that keeps what its task wrote, in memory. */
-function bytesSink(): TaskSink {
+/** A sink that keeps what its task wrote, in memory, `held` told each chunk's bytes. */
+export function bytesSink(held: (bytes: number) => void = () => {}): TaskSink {
   const chunks: Uint8Array[] = [];
   return {
     writePort: async (_port, chunk) => {
       chunks.push(chunk);
+      held(chunk.byteLength);
     },
     finish: async () => ({ kind: "bytes", bytes: concatBytes(chunks) }),
     abort: async () => {
@@ -144,7 +145,7 @@ export function createInProcessRemote(options: InProcessOptions): InProcessRemot
   const taskPipes = createSharedBytePool(TASK_PIPES_BUDGET_BYTES);
   const pipeBytes = options.taskPipeBytes ?? TASK_PIPE_BYTES;
   const yieldNow = options.yieldToEventLoop ?? (() => new Promise<void>((resolve) => setTimeout(resolve, 0)));
-  const openSink = options.openSink ?? bytesSink;
+  const openSink = options.openSink ?? (() => bytesSink());
   const spillHost = (task: RunnableTask) => {
     const spill = options.spill?.(task);
     return spill ? { spillR2Bucket: spill.bucket, spillKeyPrefix: spill.keyPrefix } : {};

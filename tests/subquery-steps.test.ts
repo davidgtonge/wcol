@@ -1,7 +1,8 @@
 /**
  * Subqueries on the Cloudflare coordinator, its objects in this process: each runs first as a
  * step of the job, a graph of its own whose rows the planner turns into the next graph's
- * literals, all under the job's one attempt. A JSON answer and a Parquet export match DuckDB's.
+ * literals, or, for a CTE or derived table that groups its rows, whose table the next graph
+ * reads, all under the job's one attempt. A JSON answer and a Parquet export match DuckDB's.
  */
 import fs from "node:fs";
 import os from "node:os";
@@ -92,5 +93,37 @@ describe("subqueries on the coordinator", () => {
     const expected = await duckRows(summary.replace("FROM t", `FROM (${sql})`), [path.join(dir, SOURCE)]);
     assert.deepEqual(await duckRows(summary, files), expected);
     assert.ok(Number(expected[0]?.[0]) > 0);
+  });
+});
+
+describe("CTEs and derived tables on the coordinator", () => {
+  /** The keys of the objects a job's step `step` wrote in `attempt`. */
+  const stepKeys = (bucket: ReturnType<typeof jobBucket>, jobId: string, step: number, attempt: number) =>
+    [...bucket.objects.keys()].filter((key) => key.startsWith(`_jobs/${jobId}/s${step}/`) && key.endsWith(`/${attempt}/part.parquet`));
+
+  it("answers from the table a grouping CTE's step wrote", { timeout: 60_000 }, async () => {
+    const bucket = jobBucket(source);
+    const sql =
+      "WITH g AS (SELECT s, k, COUNT(*) AS c, SUM(v) AS sv FROM t GROUP BY s, k) SELECT COUNT(*), SUM(c), MAX(sv) FROM g WHERE c > (SELECT AVG(c) FROM g WHERE k < 25)";
+    const answer = await inProcessCluster(bucket).submit(job("cte-json", sql, { format: "json" }));
+    assert.equal(answer.status, 200, JSON.stringify(answer.body).slice(0, 500));
+    assert.deepEqual((answer.body.rows as unknown[][]).map((row) => row.map(Number)), await duckRows(sql, [path.join(dir, SOURCE)]));
+    // The CTE's table, once; then the scalar subquery's rows, read from it.
+    assert.ok(stepKeys(bucket, "cte-json", 0, 1).length > 0);
+    assert.equal(stepKeys(bucket, "cte-json", 1, 1).length, 0);
+  });
+
+  it("writes a derived table in the attempt after one that failed", { timeout: 60_000 }, async () => {
+    const bucket = jobBucket(source);
+    const jobs = inProcessCluster(bucket);
+    const sql =
+      "SELECT COUNT(*), SUM(c), MIN(c) FROM (SELECT s, k, COUNT(*) AS c FROM t WHERE v > (SELECT AVG(v) FROM t WHERE k = 3) GROUP BY s, k ORDER BY c DESC, s, k LIMIT 40)";
+    // The first attempt fails in its first graph, the scalar subquery's step, as its reducer
+    // writes; the next runs it again, then the derived table's.
+    const answer = await jobs.submit({ ...job("cte-retry", sql, { format: "json" }), failFirstAttemptTaskId: "n2" });
+    assert.equal(answer.status, 200, JSON.stringify(answer.body).slice(0, 500));
+    assert.deepEqual((answer.body.rows as unknown[][]).map((row) => row.map(Number)), await duckRows(sql, [path.join(dir, SOURCE)]));
+    assert.equal((await jobs.status("cte-retry")).executionAttempt, 2);
+    assert.ok(stepKeys(bucket, "cte-retry", 1, 2).length > 0);
   });
 });

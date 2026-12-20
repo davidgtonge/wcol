@@ -80,9 +80,24 @@ fn varying_of(shape: Shape, g: &Group) -> usize {
     shape.key_bytes(g.0.len()) + g.2.len()
 }
 
-/// `groups` as a block, keys and hashes at once, sketches a group at a time and states a column
-/// at a time, as a spill writes one.
+/// `groups` as a block stored raw, keys and hashes at once, sketches a group at a time and states
+/// a column at a time, as a spill writes one.
 fn gathered(shape: Shape, groups: &[Group], room: usize, place: u64) -> Vec<u8> {
+    gathered_through(shape, groups, room, place, &mut [])
+}
+
+/// [`gathered`], its payload stored as LZ4 when that saves a sixteenth of it.
+fn zipped(shape: Shape, groups: &[Group], place: u64) -> Vec<u8> {
+    gathered_through(shape, groups, ROOM, place, &mut vec![0; zip_bytes(ROOM)])
+}
+
+fn gathered_through(
+    shape: Shape,
+    groups: &[Group],
+    room: usize,
+    place: u64,
+    zip: &mut [u8],
+) -> Vec<u8> {
     let n = groups.len();
     let key_bytes = groups.iter().map(|g| shape.key_bytes(g.0.len())).sum();
     let (mut block, mut fill) = (vec![0x5a; room], Fill::new(n, key_bytes));
@@ -110,7 +125,7 @@ fn gathered(shape: Shape, groups: &[Group], room: usize, place: u64) -> Vec<u8> 
         }
         from += w;
     }
-    let len = finish(&mut block, place, shape, fill);
+    let len = finish(&mut block, place, shape, fill, zip);
     block.truncate(len);
     block
 }
@@ -149,8 +164,12 @@ fn a_block_holds_its_groups() {
             let exact = gathered(shape, &groups, ROOM, 0);
             let len = exact.len();
             assert_eq!(
-                next(&exact, 0, false, shape, ROOM),
-                Next::Block(Block { n, len })
+                next(&exact, 0, false, shape, ROOM, &mut []),
+                Next::Block(Block {
+                    n,
+                    len,
+                    decoded: None
+                })
             );
             assert_eq!(taken(&exact, shape, n), groups, "{shape:?} {n}");
             let var: usize = groups.iter().map(|g| varying_of(shape, g)).sum();
@@ -170,7 +189,7 @@ fn every_prefix_of_a_block_needs_more_or_is_corrupt() {
         for len in 0..block.len() {
             let unread = &block[..len];
             assert_eq!(
-                next(unread, 0, true, shape, ROOM),
+                next(unread, 0, true, shape, ROOM, &mut []),
                 Next::Refill,
                 "{len} bytes"
             );
@@ -179,7 +198,7 @@ fn every_prefix_of_a_block_needs_more_or_is_corrupt() {
                 _ => Next::Corrupt,
             };
             assert_eq!(
-                next(unread, 0, false, shape, ROOM),
+                next(unread, 0, false, shape, ROOM, &mut []),
                 ended,
                 "{len} bytes, run over"
             );
@@ -192,14 +211,14 @@ fn any_changed_bit_of_a_block_is_corrupt() {
     for shape in shapes() {
         let block = gathered(shape, &groups(shape, 3, 9, false), ROOM, 0);
         assert!(matches!(
-            next(&block, 0, false, shape, ROOM),
+            next(&block, 0, false, shape, ROOM, &mut []),
             Next::Block(_)
         ));
         for byte in 0..block.len() {
             for bit in 0..8 {
                 let mut changed = block.clone();
                 changed[byte] ^= 1 << bit;
-                let got = next(&changed, 0, false, shape, ROOM);
+                let got = next(&changed, 0, false, shape, ROOM, &mut []);
                 assert_eq!(got, Next::Corrupt, "{shape:?} byte {byte} bit {bit}");
             }
         }
@@ -211,9 +230,18 @@ fn a_block_longer_than_the_room_is_corrupt_from_its_head_alone() {
     let shape = shape(Key::Fixed(12), 0);
     let block = gathered(shape, &groups(shape, 3, 1, false), ROOM, 0);
     let len = block.len();
-    assert!(matches!(next(&block, 0, false, shape, len), Next::Block(_)));
-    assert_eq!(next(&block[..HEAD], 0, true, shape, len - 1), Next::Corrupt);
-    assert_eq!(next(&block[..HEAD], 0, true, shape, len), Next::Refill);
+    assert!(matches!(
+        next(&block, 0, false, shape, len, &mut []),
+        Next::Block(_)
+    ));
+    assert_eq!(
+        next(&block[..HEAD], 0, true, shape, len - 1, &mut []),
+        Next::Corrupt
+    );
+    assert_eq!(
+        next(&block[..HEAD], 0, true, shape, len, &mut []),
+        Next::Refill
+    );
 }
 
 #[test]
@@ -222,18 +250,25 @@ fn a_block_read_at_another_place_in_its_segment_is_corrupt() {
     let shape = shape(Key::Fixed(12), 0);
     let block = gathered(shape, &groups(shape, 3, 1, false), ROOM, 40);
     assert!(matches!(
-        next(&block, 40, false, shape, ROOM),
+        next(&block, 40, false, shape, ROOM, &mut []),
         Next::Block(_)
     ));
     for place in [0, 39, 41, 40 + (1 << 32)] {
-        let got = next(&block, place, false, shape, ROOM);
+        let got = next(&block, place, false, shape, ROOM, &mut []);
         assert_eq!(got, Next::Corrupt, "at {place}");
     }
 }
 
 /// The block of `groups`, which checks whatever its bytes say.
 fn checked(shape: Shape, groups: &[Group]) -> Next {
-    next(&gathered(shape, groups, ROOM, 0), 0, false, shape, ROOM)
+    next(
+        &gathered(shape, groups, ROOM, 0),
+        0,
+        false,
+        shape,
+        ROOM,
+        &mut [],
+    )
 }
 
 #[test]
@@ -260,9 +295,10 @@ fn key_or_sketch_bytes_not_framed_as_a_segments_are_corrupt_though_they_check() 
     }
 }
 
-/// `groups` as a segment: a header, then blocks of as many as fit `room` bytes.
+/// `groups` as a segment: a header, then blocks of as many as fit `room` bytes, each stored as
+/// LZ4 when that saves a sixteenth of it, as a spill stores them.
 fn run_of(shape: Shape, groups: &[Group], room: usize) -> Vec<u8> {
-    let mut run = vec![0; header_len(WIDTHS.len())];
+    let (mut run, mut zip) = (vec![0; header_len(WIDTHS.len())], vec![0; zip_bytes(room)]);
     put_header(&mut run, shape.key, None, &[1, 2, 2, 8, 9, 16]);
     let mut rest = groups;
     while !rest.is_empty() {
@@ -275,7 +311,7 @@ fn run_of(shape: Shape, groups: &[Group], room: usize) -> Vec<u8> {
             })
             .count();
         let place = run.len() as u64;
-        run.extend(gathered(shape, &rest[..n], room, place));
+        run.extend(gathered_through(shape, &rest[..n], room, place, &mut zip));
         rest = &rest[n..];
     }
     run
@@ -286,6 +322,7 @@ fn run_of(shape: Shape, groups: &[Group], room: usize) -> Vec<u8> {
 fn read(run: &[u8], shape: Shape, room: usize, buf: usize) -> (Vec<Group>, Next) {
     let header = header_len(WIDTHS.len());
     let (mut b, mut c, mut out) = (vec![0; buf], Cursor::default(), Vec::new());
+    let mut decoded = vec![0; room];
     let mut opened = false;
     loop {
         // The first read holds the header.
@@ -299,9 +336,14 @@ fn read(run: &[u8], shape: Shape, room: usize, buf: usize) -> (Vec<Group>, Next)
             c.fetched < run.len() as u64,
             shape,
             room,
+            &mut decoded,
         ) {
             Next::Block(block) => {
-                out.extend(taken(&b[c.pos..], shape, block.n));
+                let laid = match block.decoded {
+                    Some(len) => &decoded[..len],
+                    None => &b[c.pos..],
+                };
+                out.extend(taken(laid, shape, block.n));
                 c.pos += block.len;
             }
             Next::Refill => {
@@ -412,5 +454,132 @@ fn held_bytes_frame_as_their_kinds_a_text_where_the_shape_has_one() {
         [sparse(1), longer].concat(),
     ] {
         assert_eq!(checked(shape, &group(bad)), Next::Corrupt);
+    }
+}
+
+#[test]
+fn an_lz4_block_holds_the_groups_of_its_raw_one() {
+    let longest = |room: usize| lz4_flex::block::get_maximum_output_size(room - HEAD);
+    for room in [HEAD, HEAD + 9, 1 << 18, ROOM] {
+        assert_eq!(zip_bytes(room), longest(room));
+    }
+    let (mut decoded, mut zipped_any) = (vec![0; ROOM], false);
+    for shape in shapes() {
+        for n in [1, 7, 60] {
+            let groups = groups(shape, n, n as u64, true);
+            let (raw, lz4) = (gathered(shape, &groups, ROOM, 5), zipped(shape, &groups, 5));
+            match next(&lz4, 5, false, shape, ROOM, &mut decoded) {
+                Next::Block(b) if b.decoded.is_some() => {
+                    assert!(16 * (lz4.len() - HEAD) <= 15 * (raw.len() - HEAD));
+                    assert_eq!((b.n, b.len, b.decoded), (n, lz4.len(), Some(raw.len())));
+                    assert_eq!(decoded[HEAD..raw.len()], raw[HEAD..], "{shape:?} {n}");
+                    assert_eq!(taken(&decoded[..raw.len()], shape, n), groups);
+                    zipped_any = true;
+                }
+                Next::Block(b) => assert_eq!((b.decoded, &lz4), (None, &raw)),
+                got => panic!("{shape:?} {n}: {got:?}"),
+            }
+            let elsewhere = next(&lz4, 6, false, shape, ROOM, &mut decoded);
+            assert_eq!(elsewhere, Next::Corrupt);
+        }
+    }
+    assert!(zipped_any, "no block saved a sixteenth");
+}
+
+#[test]
+fn any_changed_bit_of_an_lz4_block_is_corrupt_before_it_is_decoded() {
+    let shape = shape(Key::Varies { max: MAX_KEY }, 2);
+    let block = zipped(shape, &groups(shape, 12, 4, false), 0);
+    assert_eq!(block[12], LZ4);
+    // A decode buffer of the block's length as laid out, which nothing refused writes to.
+    let room = HEAD + le_u32(&block, HEAD) as usize;
+    let mut decoded = vec![0xaa; room];
+    for byte in 0..block.len() {
+        for bit in 0..8 {
+            let mut changed = block.clone();
+            changed[byte] ^= 1 << bit;
+            let got = next(&changed, 0, false, shape, room, &mut decoded);
+            assert_eq!(got, Next::Corrupt, "byte {byte} bit {bit}");
+            assert!(decoded.iter().all(|&b| b == 0xaa), "byte {byte} bit {bit}");
+        }
+    }
+}
+
+#[test]
+fn random_or_truncated_lz4_payloads_that_check_are_corrupt() {
+    let shape = shape(Key::Varies { max: MAX_KEY }, 2);
+    let block = zipped(shape, &groups(shape, 12, 4, false), 0);
+    let mut decoded = vec![0; ROOM];
+    let got = next(&block, 0, false, shape, ROOM, &mut decoded);
+    assert!(
+        matches!(got, Next::Block(b) if b.decoded.is_some()),
+        "{got:?}"
+    );
+    // The block with `lz4` for its LZ4 data, after the raw length it states, checked as a
+    // writer would: the decoder is given bytes no encoder wrote, and must refuse them.
+    let with = |lz4: &[u8]| {
+        let mut b = block[..HEAD + 4].to_vec();
+        b.extend_from_slice(lz4);
+        let len = (b.len() - HEAD) as u32;
+        b[8..12].copy_from_slice(&len.to_le_bytes());
+        let check = placed(check(&b[4..]), 0);
+        b[..4].copy_from_slice(&check.to_le_bytes());
+        b
+    };
+    let stored = &block[HEAD + 4..];
+    let truncated = (0..stored.len()).map(|cut| with(&stored[..cut]));
+    let mut rng = Rng::new(7);
+    let random = (0..300).map(|_| {
+        let n = 1 + rng.next() as usize % (2 * stored.len());
+        with(&(0..n).map(|_| rng.next() as u8).collect::<Vec<_>>())
+    });
+    for (i, case) in truncated.chain(random).enumerate() {
+        let got = next(&case, 0, false, shape, ROOM, &mut decoded);
+        assert_eq!(got, Next::Corrupt, "case {i}");
+    }
+}
+
+#[test]
+fn an_lz4_payload_that_does_not_decode_to_its_length_is_corrupt_though_it_checks() {
+    let shape = shape(Key::Varies { max: MAX_KEY }, 2);
+    let block = zipped(shape, &groups(shape, 12, 4, false), 0);
+    let mut decoded = vec![0; ROOM];
+    let laid = match next(&block, 0, false, shape, ROOM, &mut decoded) {
+        Next::Block(b) => b.decoded.expect("an LZ4 block"),
+        got => panic!("{got:?}"),
+    };
+    // Change a byte of the stored payload, then check the block again as a writer would: the
+    // decoder is given bytes no encoder wrote, and must refuse them or give a block of its
+    // length, never panic.
+    let sealed = |mut b: Vec<u8>| {
+        let check = placed(check(&b[4..]), 0);
+        b[..4].copy_from_slice(&check.to_le_bytes());
+        b
+    };
+    let len = |n: usize| (n as u32).to_le_bytes();
+    let mut cases: Vec<Vec<u8>> = [len(laid - HEAD - 1), len(laid - HEAD + 1), len(ROOM)]
+        .into_iter()
+        .map(|said| {
+            let mut b = block.clone();
+            b[HEAD..HEAD + 4].copy_from_slice(&said);
+            b
+        })
+        .collect();
+    let mut short = block[..block.len() - 1].to_vec();
+    short[8..12].copy_from_slice(&len(block.len() - 1 - HEAD));
+    cases.push(short);
+    for case in cases {
+        let got = next(&sealed(case), 0, false, shape, ROOM, &mut decoded);
+        assert_eq!(got, Next::Corrupt);
+    }
+    for byte in HEAD + 4..block.len() {
+        for value in [0, 1, 0x0f, 0xf0, 0xff, block[byte] ^ 0x80] {
+            let mut b = block.clone();
+            b[byte] = value;
+            match next(&sealed(b), 0, false, shape, ROOM, &mut decoded) {
+                Next::Block(b) => assert_eq!(b.decoded, Some(laid), "byte {byte}"),
+                got => assert_eq!(got, Next::Corrupt, "byte {byte}"),
+            }
+        }
     }
 }

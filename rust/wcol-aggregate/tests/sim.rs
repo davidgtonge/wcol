@@ -1329,30 +1329,61 @@ fn a_corrupt_run_fails_the_reducer() {
     for (tamper, case) in cases {
         assert_eq!(attempt(tamper).err(), Some(Error::CorruptRun(0)), "{case}");
     }
-    // A block of run 0 a copy of the one before it in its segment: each passed its check where
-    // it was written, so only its place gives the copy away. Numeric groups, one a block, make
-    // blocks of one length. A block does not know its segment, so a copy into the next
-    // segment's first block is not caught.
-    let repeat: Tamper = |run, b, writes| {
-        if run == 0 {
-            let blocks = blocks(b, writes);
-            // A write that opens a segment starts with its header before its block.
-            let second = (1..blocks.len())
-                .find(|&i| {
-                    writes[i].start == blocks[i].start && blocks[i - 1].len() == blocks[i].len()
-                })
-                .expect("two blocks of one length in a segment");
-            b.copy_within(blocks[second - 1].clone(), blocks[second].start);
-        }
-    };
+    // Numeric groups' blocks are LZ4: a changed bit of one's payload is caught before it is
+    // decoded. Two of run 0's swapped in their segment: each passed its check where it was
+    // written, so only its place gives the swap away, whatever their lengths. A block does not
+    // know its segment, so a block moved into another segment's place is not caught.
+    let lz4_cases: [(Tamper, &str); 2] = [
+        (
+            |run, b, writes| {
+                if run == 0 {
+                    let first = blocks(b, writes)[0].start;
+                    assert_eq!(b[first + 12], LZ4, "an LZ4 block");
+                    b[first + BLOCK_HEAD + 9] ^= 1;
+                }
+            },
+            "a changed bit of an LZ4 block",
+        ),
+        (
+            |run, b, writes| {
+                if run == 0 {
+                    let blocks = blocks(b, writes);
+                    // A write that opens a segment starts with its header before its block.
+                    let second = (1..blocks.len())
+                        .find(|&i| writes[i].start == blocks[i].start)
+                        .expect("two blocks in a segment");
+                    let (one, two) = (&blocks[second - 1], &blocks[second]);
+                    assert_eq!((b[one.start + 12], b[two.start + 12]), (LZ4, LZ4));
+                    b[one.start..two.end].rotate_left(one.len());
+                }
+            },
+            "two LZ4 blocks swapped",
+        ),
+    ];
     let (bytes, _) = input(&mut rng, Keys::Numeric, 2, 100, 120);
     let c = config(Keys::Numeric.schema(), 1, 20, 0);
-    let got = run_tampered(c, vec![bytes], 3, 1_000, NEVER, repeat, AS_ASKED);
-    assert_eq!(
-        got.err(),
-        Some(Error::CorruptRun(0)),
-        "a block repeating the one before it"
+    let intact = run_tampered(
+        c.clone(),
+        vec![bytes.clone()],
+        3,
+        1_000,
+        NEVER,
+        INTACT,
+        AS_ASKED,
     );
+    assert!(intact.is_ok());
+    for (tamper, case) in lz4_cases {
+        let got = run_tampered(
+            c.clone(),
+            vec![bytes.clone()],
+            3,
+            1_000,
+            NEVER,
+            tamper,
+            AS_ASKED,
+        );
+        assert_eq!(got.err(), Some(Error::CorruptRun(0)), "{case}");
+    }
 }
 
 #[test]
@@ -1384,6 +1415,8 @@ fn a_corrupt_block_past_the_first_is_caught_in_the_rebuild() {
 const HEADER: usize = 8 + 32 + 2 * 8;
 /// Bytes of a block's head: its check, group count, payload length and encoding.
 const BLOCK_HEAD: usize = 13;
+/// The encoding of a payload stored as LZ4.
+const LZ4: u8 = 1;
 
 /// Where each block of the run `b`, written as `writes`, lies: each write is a block, after its
 /// segment's header for a segment's first.

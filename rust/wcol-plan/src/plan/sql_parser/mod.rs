@@ -2,7 +2,9 @@
 //! No dependencies, so it stays small in Wasm; strict about what it accepts.
 
 mod plan;
-pub use plan::{break_ties_at_limit, plan_query, Column, OutputItem, OutputSource, PlanError};
+#[cfg(test)]
+pub use plan::plan_query;
+pub use plan::{break_ties_at_limit, plan_lowered, Column, OutputItem, OutputSource, PlanError};
 
 mod ast;
 mod inline;
@@ -13,7 +15,7 @@ mod parser;
 mod tests;
 
 pub use ast::*;
-pub use inline::inline;
+pub use inline::{inline, subquery, Answer, Inlined, Value};
 use lexer::*;
 use parser::*;
 

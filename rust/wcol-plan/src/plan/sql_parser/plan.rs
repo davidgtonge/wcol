@@ -1,6 +1,6 @@
 //! Query planning against a column list. No file format, dictionaries, or execution state.
 
-use super::{inline, AggFn, BinOp, Expr, Ident, Query, Written};
+use super::{AggFn, BinOp, Expr, Ident, Query};
 use crate::plan::logical::{Aggregate, Body, Limit, WcolLogicalPlan};
 use wcol_aggregate::CountBound;
 use wcol_exec::kernels::compute::{parses, Regex, Replace};
@@ -72,19 +72,20 @@ pub enum PlanError {
 /// What a column of a logical type WCOL prints its own way does not take.
 const TYPED: &str = "a DATE, TIME, TIMESTAMP, DECIMAL or UUID column";
 
-/// Plan `query` against `columns`: what it asks of its table, and its result columns, named by
-/// alias or by the expression as DuckDB prints it.
+/// Plan `query`, none of whose subqueries has run, against `columns`: what it asks of its table,
+/// and its result columns, named by alias or by the expression as DuckDB prints it.
+#[cfg(test)]
 pub fn plan_query(
-    query: &Written<'_>,
+    query: &super::Written<'_>,
     columns: &[Column<'_>],
 ) -> Result<(WcolLogicalPlan, Vec<OutputItem>), PlanError> {
-    let (query, written) = inline(query)?;
+    let (query, written) = super::inline(query, &[])?;
     plan_lowered(&query, &written, columns)
 }
 
-/// [`plan_query`] of a query of one table in the forms [`inline`] gives, whose result columns
+/// [`plan_query`] of a query of one table in the forms [`super::inline`] gives, whose result columns
 /// are named as `written`, its SELECT list before lowering, names them.
-fn plan_lowered<'a>(
+pub fn plan_lowered<'a>(
     query: &'a Query<'a>,
     written: &[super::SelectItem<'_>],
     columns: &[Column<'a>],
@@ -1250,6 +1251,13 @@ fn collect_filters_impl(
             collect_filters_impl(left, cols, out)?;
             collect_filters_impl(right, cols, out)?;
         }
+        // NULL, a subquery's answer without a row, compares as NULL: so does its negation.
+        Expr::Compare { left, right, .. } if matches!(**right, Expr::Null) => {
+            out.extend(no_row(cols.resolve(left)?))
+        }
+        Expr::Compare { left, right, .. } if matches!(**left, Expr::Null) => {
+            out.extend(no_row(cols.resolve(right)?))
+        }
         Expr::Compare { op, left, right } => {
             // `operand op literal`, or `literal op operand` with the comparison mirrored.
             let literal = |expr: &Expr<'_>| expr_to_literal(expr).is_some();
@@ -1287,9 +1295,25 @@ fn collect_filters_impl(
             negated,
         } => {
             let column = cols.resolve(left)?;
+            // A subquery's rows may be none or hold a NULL. As SQL has it, IN of none holds for
+            // no row and NOT IN of none for every row, NULL's too; with a NULL among them, IN
+            // holds only where a value matches, and NOT IN for no row.
+            let null = values.iter().any(|value| matches!(value, Expr::Null));
+            match (values.is_empty(), null, *negated) {
+                (true, _, false) | (_, true, true) => {
+                    out.extend(no_row(column));
+                    return Ok(());
+                }
+                (true, _, true) => {
+                    let [null, not_null] = no_row(column);
+                    out.push(Predicate::Or(vec![vec![null], vec![not_null]]));
+                    return Ok(());
+                }
+                _ => {}
+            }
             // A value the column cannot hold matches no row.
-            let values = values
-                .iter()
+            let values = (values.iter())
+                .filter(|value| !matches!(value, Expr::Null))
                 .map(|value| match column_literal(value, column, cols)? {
                     ColumnLiteral::Plain(value) => Ok(Some(value)),
                     ColumnLiteral::Scaled(value) => Ok(value.value().map(Literal::Int)),
@@ -1331,6 +1355,12 @@ fn collect_filters_impl(
         _ => return Err(PlanError::Unsupported("predicate")),
     }
     Ok(())
+}
+
+/// The two predicates of `column` no row passes together: it is NULL, and it is not. Each
+/// alone, as an OR's branch, is one every row passes.
+fn no_row(column: u32) -> [Predicate; 2] {
+    [false, true].map(|negated| Predicate::IsNull { column, negated })
 }
 
 /// The text column `expr` is, which a pattern tests: DuckDB tests no number, and no kernel
@@ -1889,6 +1919,39 @@ mod tests {
     fn plan(sql: &str) -> Result<WcolLogicalPlan, PlanError> {
         let query = parse_sql_v0(sql).unwrap();
         plan_query(&query, &columns()).map(|(logical, _)| logical)
+    }
+
+    /// IN and comparisons of a subquery's answer hold SQL's NULL rules: IN of no value holds
+    /// for no row and NOT IN of none for every row, NULL's too; with a NULL among its values IN
+    /// holds only where one matches, and NOT IN for no row; a comparison with NULL, a value
+    /// subquery's answer without a row, holds for none. An unanswered subquery is refused.
+    #[test]
+    fn a_subquery_answer_holds_sql_null_rules() {
+        use crate::plan::sql_parser::{inline, Answer, Value};
+        let filter = |sql: &str, answer: Answer| {
+            let answers = [answer];
+            let (query, written) = inline(&parse_sql_v0(sql).unwrap(), &answers).unwrap();
+            plan_lowered(&query, &written, &columns()).unwrap().0.filter
+        };
+        let null = |negated| Predicate::IsNull { column: 1, negated };
+        let none = vec![null(false), null(true)];
+        let every = vec![Predicate::Or(vec![vec![null(false)], vec![null(true)]])];
+        let listed = |negated| {
+            let not = if negated { "NOT " } else { "" };
+            format!("SELECT COUNT(*) FROM hits WHERE Income {not}IN (SELECT Income FROM hits)")
+        };
+        let one_null = || vec![Value::Int(1), Value::Null];
+        assert_eq!(filter(&listed(false), vec![]), none);
+        assert_eq!(filter(&listed(true), vec![]), every);
+        assert_eq!(filter(&listed(true), one_null()), none);
+        let one = plan("SELECT COUNT(*) FROM hits WHERE Income IN (1)").unwrap();
+        assert_eq!(filter(&listed(false), one_null()), one.filter);
+        let compared = "SELECT COUNT(*) FROM hits WHERE (SELECT MAX(Income) FROM hits) < Income";
+        assert_eq!(filter(compared, vec![Value::Null]), none);
+        assert!(matches!(
+            plan(&listed(false)),
+            Err(PlanError::Unsupported(_))
+        ));
     }
 
     /// LIKE of a number is the request's mistake, as DuckDB has it, when the query is planned.

@@ -2,7 +2,7 @@
 //! syntax, which knows nothing of the table's columns. Each rewrite gives what the query asked,
 //! NULLs included, in a form the planner already runs: no rewrite adds work per row.
 
-use super::{AggFn, BinOp, Expr, Ident, OrderItem, PlanError, Query, SelectItem};
+use super::{AggFn, Answer, BinOp, Expr, Ident, OrderItem, PlanError, Query, SelectItem, Subquery};
 use wcol_predicate::CmpOp;
 
 /// What a query reads, as its names name it.
@@ -47,14 +47,21 @@ enum Aliases<'s, 'a> {
     First(&'s [SelectItem<'a>]),
 }
 
-/// How one clause's names resolve.
+/// How one clause's names resolve, and what its subqueries answered.
 #[derive(Clone, Copy)]
 struct Names<'s, 'a> {
     read: &'s Read<'s, 'a>,
     aliases: Aliases<'s, 'a>,
+    answers: &'a [Answer],
 }
 
 impl<'a> Names<'_, 'a> {
+    /// The literals `subquery` answered, by row; `None` before it runs.
+    fn answer(self, subquery: &Subquery<'a>) -> Option<Vec<Expr<'a>>> {
+        let answer = self.answers.get(subquery.id)?;
+        Some(answer.iter().map(|value| value.expr()).collect())
+    }
+
     /// What `qualifier.name`, or `name`, is: a table's column itself, else the expression a
     /// nested query selects under that name, or a column of its table that its `*` passes on.
     fn resolve(self, qualifier: Option<Ident<'a>>, name: Ident<'a>) -> Result<Expr<'a>, PlanError> {
@@ -116,8 +123,13 @@ pub(super) fn same_name(a: Ident<'_>, b: Ident<'_>) -> bool {
 pub(super) fn lower<'a, From>(
     query: &Query<'a, From>,
     read: &Read<'_, 'a>,
+    answers: &'a [Answer],
 ) -> Result<(Query<'a>, Vec<SelectItem<'a>>), PlanError> {
-    let names = |aliases| Names { read, aliases };
+    let names = |aliases| Names {
+        read,
+        aliases,
+        answers,
+    };
     let mut select = Vec::with_capacity(query.select.len());
     let mut written = Vec::with_capacity(query.select.len());
     for item in &query.select {
@@ -268,7 +280,30 @@ fn lower_term<'a>(expr: &Expr<'a>, names: Names<'_, 'a>) -> Result<Expr<'a>, Pla
     Ok(match expr {
         Expr::Ident(name) => names.resolve(None, *name)?,
         Expr::Qualified { table, column } => names.resolve(Some(*table), *column)?,
-        Expr::Star | Expr::Int(_) | Expr::Number(_) | Expr::Str(_) => expr.clone(),
+        Expr::Star | Expr::Int(_) | Expr::Number(_) | Expr::Str(_) | Expr::Null => expr.clone(),
+        // A subquery not yet answered stays, for the planner to refuse.
+        Expr::Subquery(subquery) => match names.answer(subquery).as_deref() {
+            None => expr.clone(),
+            Some([]) => Expr::Null,
+            Some([value]) => value.clone(),
+            Some(_) => {
+                return Err(PlanError::Invalid(
+                    "a subquery used as a value has more than one row",
+                ))
+            }
+        },
+        Expr::InQuery {
+            left,
+            query,
+            negated,
+        } => match names.answer(query) {
+            None => expr.clone(),
+            Some(values) => Expr::In {
+                left: boxed(left)?,
+                values,
+                negated: *negated,
+            },
+        },
         Expr::Agg {
             func: AggFn::Count,
             distinct: false,
@@ -406,7 +441,41 @@ mod tests {
     use crate::plan::sql_parser::{inline, parse_sql_v0};
 
     fn lowered(sql: &str) -> Result<Query<'_>, PlanError> {
-        inline(&parse_sql_v0(sql).unwrap()).map(|(query, _)| query)
+        inline(&parse_sql_v0(sql).unwrap(), &[]).map(|(query, _)| query)
+    }
+
+    /// A subquery answered is its literals: IN's its values, a value's its one row, and NULL
+    /// without one. More than one row for a value is the request's mistake, as DuckDB has it.
+    #[test]
+    fn a_subquery_answered_is_its_literals() {
+        use crate::plan::sql_parser::Value;
+        let written = parse_sql_v0(
+            "SELECT COUNT(*) FROM hits WHERE x IN (SELECT x FROM hits WHERE y > 0) AND y > \
+             (SELECT AVG(y) FROM hits)",
+        )
+        .unwrap();
+        let text = Value::Text("a'b".into());
+        let answers = [
+            vec![Value::Int(1), text],
+            Value::float(-2.5).into_iter().collect(),
+        ];
+        let literals = "SELECT COUNT(*) FROM hits WHERE x IN (1, 'a''b') AND y > 0 - 2.5";
+        let answered = inline(&written, &answers).map(|(query, _)| query);
+        assert_eq!(answered, lowered(literals));
+        let answers = [vec![Value::Null], vec![]];
+        let (query, _) = inline(&written, &answers).unwrap();
+        let Some(Expr::And(listed, value)) = query.where_ else {
+            panic!("{query:?}");
+        };
+        assert!(matches!(*listed, Expr::In { ref values, .. } if values == &[Expr::Null]));
+        assert!(matches!(*value, Expr::Compare { ref right, .. } if **right == Expr::Null));
+        let answers = [vec![], vec![Value::Int(1), Value::Int(2)]];
+        assert_eq!(
+            inline(&written, &answers).map(|_| ()),
+            Err(PlanError::Invalid(
+                "a subquery used as a value has more than one row"
+            ))
+        );
     }
 
     /// A column named with the table, or with its alias once it has one, in any case, is the

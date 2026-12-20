@@ -181,6 +181,25 @@ pub enum Expr<'a> {
         expr: Box<Expr<'a>>,
         to: Ident<'a>,
     },
+    /// `(SELECT ...)`: the one value of a subquery's one column, NULL without a row.
+    Subquery(Subquery<'a>),
+    /// `left [NOT] IN (SELECT ...)`: the values of a subquery's one column.
+    InQuery {
+        left: Box<Expr<'a>>,
+        query: Subquery<'a>,
+        negated: bool,
+    },
+    /// NULL, as a subquery answers it: its value without a row, or a value among its rows.
+    Null,
+}
+
+/// A query in an expression, which reads nothing of its reader's rows: it runs first, and its
+/// rows stand in its place as literals ([`super::inline`]). `id` numbers it in the order the
+/// parser closed it, so that a subquery in another, or in a WITH it reads, comes before it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Subquery<'a> {
+    pub id: usize,
+    pub query: Box<Written<'a>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

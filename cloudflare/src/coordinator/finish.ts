@@ -70,7 +70,9 @@ export async function finishPrepared(
 ): Promise<Committed> {
   const latest = requireJobRecord(await ctx.store.get(jobKey(job.jobId)));
   if (latest.executionAttempt !== attempt) return SUPERSEDED;
-  if (prepared.graph && !(await rememberOutputs(ctx, job, prepared.graph, ran.outputs, attempt))) return SUPERSEDED;
+  // The graph that wrote the outputs: a job of steps writes them from its last.
+  const graph = ran.graph ?? prepared.graph;
+  if (graph && !(await rememberOutputs(ctx, job, graph, ran.outputs, attempt))) return SUPERSEDED;
   if (prepared.plan.kind === "json") {
     const text = ran.jsonText;
     if (text === undefined) throw new Error("json job execution returned no result");
@@ -98,7 +100,6 @@ export async function finishPrepared(
     }
     case "parquet": {
       let outputs = ran.outputs;
-      const graph = prepared.graph;
       if (graph && graph.finalizer?.kind === "concat_parquet" && graph.output?.layout === "single_file") {
         const finalPart = await runQueryConcatFinalizer(ctx, job.jobId, attempt, outputs, publication, graph.finalizer.partitionOrder);
         outputs = [finalPart];

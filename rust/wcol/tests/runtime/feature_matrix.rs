@@ -91,11 +91,12 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
     ("DISTINCT ON", &["G26"]),
     ("NULLS FIRST and NULLS LAST", &["O11", "O12"]),
     (
-        "a CTE or derived table that groups its rows, and subqueries in expressions",
-        &[
-            "F32", "S02", "S03", "S36", "S37", "S38", "S39", "S40", "S41", "S42", "S43", "S44",
-            "S45", "S47",
-        ],
+        "a CTE or derived table that groups its rows",
+        &["S03", "S36", "S37", "S38"],
+    ),
+    (
+        "a subquery of a DATE, TIME, TIMESTAMP, DECIMAL or UUID column",
+        &["S60"],
     ),
     (
         "joins, set operations, window functions, PIVOT, UNNEST, recursive CTEs, EXISTS and \
@@ -152,14 +153,12 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
         &[
             "Ra001", "Ra003", "Ra004", "Ra006", "Ra007", "Ra009", "Ra011", "Ra013", "Ra015",
             "Ra018", "Ra021", "Ra022", "Ra023", "Ra027", "Ra028", "Ra029", "Ra034", "Ra035",
-            "Ra036", "Ra041", "Ra042", "Ra046", "Ra047", "Ra052", "Ra053", "Ra054", "Ra056",
-            "Ra058", "Ra059", "Ra062", "Ra067", "Ra068", "Ra071", "Ra074", "Ra076", "Ra077",
-            "Ra079", "Ra080", "Ra084", "Ra085", "Ra087", "Ra091", "Ra094", "Ra099", "Rb001",
-            "Rb002", "Rb004", "Rb005", "Rb008", "Rb009", "Rb013", "Rb017", "Rb018", "Rb019",
-            "Rb022", "Rb023", "Rb027", "Rb028", "Rb030", "Rb033", "Rb034", "Rb039", "Rb047",
-            "Rb048", "Rb049", "Rb050", "Rb053", "Rb054", "Rb058", "Rb059", "Rb061", "Rb063",
-            "Rb068", "Rb069", "Rb071", "Rb075", "Rb076", "Rb077", "Rb080", "Rb083", "Rb086",
-            "Rb093", "Rb094", "Rb095",
+            "Ra036", "Ra041", "Ra046", "Ra047", "Ra053", "Ra056", "Ra058", "Ra062", "Ra067",
+            "Ra068", "Ra071", "Ra074", "Ra076", "Ra077", "Ra079", "Ra080", "Ra085", "Ra087",
+            "Ra091", "Rb001", "Rb002", "Rb004", "Rb005", "Rb008", "Rb009", "Rb013", "Rb017",
+            "Rb018", "Rb019", "Rb022", "Rb023", "Rb027", "Rb028", "Rb030", "Rb033", "Rb034",
+            "Rb039", "Rb048", "Rb049", "Rb053", "Rb054", "Rb058", "Rb059", "Rb061", "Rb068",
+            "Rb069", "Rb075", "Rb076", "Rb080", "Rb086", "Rb094", "Rb095",
         ],
     ),
     (
@@ -179,16 +178,29 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
 const CODEC_GATED: &[(&str, Codec)] = &[("P03", Codec::Gzip), ("P04", Codec::Zstd)];
 
 /// Cases WCOL refuses, though DuckDB answers them, and why that is right.
-const REFUSED: &[(&str, &[&str])] = &[(
-    "DuckDB casts text compared with a number to the column's type; WCOL compares neither",
-    &["F13", "F90", "F91", "F92"],
-)];
+const REFUSED: &[(&str, &[&str])] = &[
+    (
+        "DuckDB casts text compared with a number to the column's type; WCOL compares neither",
+        &["F13", "F90", "F91", "F92"],
+    ),
+    (
+        "an IN subquery gives at most 10,000 values, which each scan holds as literals",
+        &["S59"],
+    ),
+];
 
 /// Cases WCOL answers other than DuckDB today, and why.
-const KNOWN_WRONG: &[(&str, &[&str])] = &[(
-    "DuckDB cannot read Hadoop's LZ4 framing; WCOL answers from the footer alone",
-    &["P07"],
-)];
+const KNOWN_WRONG: &[(&str, &[&str])] = &[
+    (
+        "DuckDB cannot read Hadoop's LZ4 framing; WCOL answers from the footer alone",
+        &["P07"],
+    ),
+    (
+        "the sample stores EventDate as a day number, which WCOL prints; ClickBench's DuckDB \
+         reads it as a DATE",
+        &["Rb063"],
+    ),
+];
 
 /// Cases the test does not run, each failing with an error that is not a refusal.
 const NOT_RUN: &[(&str, &[&str])] = &[];

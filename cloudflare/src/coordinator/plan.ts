@@ -5,10 +5,10 @@ import {
   type JobPlanRequest,
   type JobSourceLocation,
   planJob,
-  planLateRead,
   readParquetFooter,
 } from "../../../src/runtime/coordinator/plan-dispatch.ts";
 import { decodeExecutionPlanWire, type ExecutionPlan } from "../../../src/runtime/coordinator/execution-graph.ts";
+import type { QueryPlan } from "../../../src/runtime/coordinator/job-flow.ts";
 import { assertNoStreamFanOut, isFullyColocated, type GraphPlan } from "../../../src/runtime/coordinator/job-replay.ts";
 import { HttpRangeSource } from "../../../src/runtime/host/ports/http-range.ts";
 import { R2RangeSource } from "../../../src/runtime/host/ports/r2-read.ts";
@@ -127,7 +127,7 @@ export async function planPinned(
     prefix: plan.kind === "parquet" ? plan.prefix : undefined,
     modelName: plan.kind === "model" ? plan.name : undefined,
     modelOptions: plan.kind === "model" ? plan.options : undefined,
-    lateBody: plan.kind !== "model" && plan.late ? request.body : undefined,
+    stepBody: plan.kind !== "model" && plan.step ? request.body : undefined,
   };
   return { plan, graph, graphWire: plan.graphWire, descriptor, sources: pinned.map((item) => toTaskSource(item.location)) };
 }
@@ -217,14 +217,14 @@ function storedPlan(descriptor: JobDescriptor, executable: ExecutionPlan, graphW
       prefix: descriptor.prefix ?? "",
       graph: executable,
       graphWire,
-      late: descriptor.lateBody != null,
+      step: descriptor.stepBody != null,
     };
   }
   if (descriptor.kind === "model") {
     if (!descriptor.modelName || !descriptor.modelOptions) throw new Error("model job descriptor is incomplete");
     return { kind: "model", name: descriptor.modelName, options: descriptor.modelOptions, graph: executable, graphWire };
   }
-  return { kind: "json", late: descriptor.lateBody != null, rowCap: descriptor.rowCap, graph: executable, graphWire };
+  return { kind: "json", step: descriptor.stepBody != null, rowCap: descriptor.rowCap, graph: executable, graphWire };
 }
 
 /** A job as recovery runs it: its immutable graph, read back from R2 once. */
@@ -257,7 +257,7 @@ export function readSources(env: GraphJobEnv, pinned: PinnedSource[]) {
   };
 }
 
-/** The planner request for a job: the same for its plan and its late read-back. */
+/** The planner request for a job: the same for each of its graphs. */
 export function planRequest(
   request: Pick<JobRequest, "body" | "maxNodes" | "minBytesPerNode" | "hashReducers">,
   footers: { fileSize: number; footer: Uint8Array }[],
@@ -283,12 +283,16 @@ export async function pinnedFooters(
   });
 }
 
-/** The read-back graph of a late row job, planned from the rows its pick graph `picked`. */
-export async function planReadBack(ctx: GraphJobContext, prepared: Prepared, picked: Uint8Array): Promise<ExecutionPlan> {
-  const { lateBody } = prepared.descriptor;
-  if (lateBody == null) throw new Error("not a late row job");
-  const late = parseJobRequest(lateBody, jobLimits(ctx.env));
-  if (late.kind === "invalid") throw new Error(`stored late row request is invalid: ${late.error}`);
+/** The next graph of a job of steps, planned from `steps`, the root rows of its steps run so far. */
+export async function planNext(ctx: GraphJobContext, prepared: Prepared, steps: readonly Uint8Array[]): Promise<QueryPlan> {
+  const { stepBody } = prepared.descriptor;
+  if (stepBody == null) throw new Error("not a job of steps");
+  const job = parseJobRequest(stepBody, jobLimits(ctx.env));
+  if (job.kind === "invalid") throw new Error(`stored job request is invalid: ${job.error}`);
   const footers = await pinnedFooters(ctx.env, prepared.descriptor.sources);
-  return planLateRead(await ctx.wasm.load(), planRequest(late.request, footers), picked);
+  const plan = planJob(await ctx.wasm.load(), planRequest(job.request, footers), steps);
+  if (plan.kind !== prepared.plan.kind) throw new Error(`a ${prepared.plan.kind} job planned a ${plan.kind} graph`);
+  if (plan.kind === "model") throw new Error("a model runs no steps");
+  if (plan.graph.kind === "graph") assertNoStreamFanOut(plan.graph);
+  return plan;
 }

@@ -29,7 +29,7 @@ use wcol_exec::transport::stream_pool::{
 };
 use wcol_parquet::plan_footer;
 use wcol_plan::plan::execution_graph::{result_json, EdgeTransport};
-use wcol_plan::plan::job_plan::{job_sources, plan_job, plan_job_late_read, JobPlan, PlanRequest};
+use wcol_plan::plan::job_plan::{job_sources, plan_job, plan_next, JobPlan, PlanRequest};
 use wcol_plan::plan::{ExecutionPlan, ExecutionTask, RootOutputKind, TaskProgram};
 
 const NULLS: &str = "duckdb_nulls.parquet";
@@ -1483,7 +1483,7 @@ fn late_answer(
     let body = &for_native(body);
     let request = late_request(file, body, nodes);
     let (job, _) = job_sources(body).unwrap();
-    let JobPlan::LateJson { exec, row_cap, .. } = plan_job(
+    let JobPlan::StepJson { exec, .. } = plan_job(
         &job,
         &request.footers,
         nodes,
@@ -1495,7 +1495,15 @@ fn late_answer(
     .unwrap() else {
         panic!("{body}: rows are not read late");
     };
-    let (exec, columns) = plan_job_late_read(&request, &run(&exec)).unwrap();
+    let JobPlan::Json {
+        exec,
+        columns,
+        row_cap,
+        ..
+    } = plan_next(&request, &[&run(&exec)]).unwrap()
+    else {
+        panic!("{body}: a read-back is the job's last graph");
+    };
     assert_reads_back(&exec, body);
     result_json(&exec, &columns, &run(&exec), row_cap).unwrap()
 }
@@ -1599,12 +1607,14 @@ fn late_export(file: &[u8], sql: &str, order: Order) -> (ExecutionPlan, Vec<u8>)
         None,
         &body,
     );
-    let Ok(JobPlan::LateParquet { exec, prefix, .. }) = plan else {
+    let Ok(JobPlan::StepParquet { exec, prefix, .. }) = plan else {
         panic!("{sql}: not exported late");
     };
     assert_eq!(prefix, "out/");
     let picked = native(file, &exec, order).remove(0);
-    let (exec, _) = plan_job_late_read(&request, &picked).unwrap();
+    let Ok(JobPlan::Parquet { exec, .. }) = plan_next(&request, &[&picked]) else {
+        panic!("{sql}: a read-back is the export's last graph");
+    };
     assert_reads_back(&exec, &body);
     let (kind, mut files) = (root_output(&exec), native(file, &exec, order));
     assert_eq!(kind, RootOutputKind::Parquet);

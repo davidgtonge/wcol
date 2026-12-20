@@ -58,9 +58,9 @@ fn main() {
         };
         let (exec, late) = match plan_job(&request, &footers, nodes, 1024, None, None, &body) {
             Ok(JobPlan::Json { exec, .. }) => (exec, false),
-            // Rows picked by id, then read back: only the pick graph is planned here, since
-            // the read-back is planned from the ids it prints.
-            Ok(JobPlan::LateJson { exec, .. }) => (exec, true),
+            // A first step, such as rows picked by id then read back: only it is planned here,
+            // since the next graph is planned from the rows it prints.
+            Ok(JobPlan::StepJson { exec, .. }) => (exec, true),
             Ok(_) => {
                 skip("not a rows plan");
                 continue;

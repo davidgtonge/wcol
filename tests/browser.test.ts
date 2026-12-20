@@ -72,6 +72,17 @@ test("a file and its URL give the same answer, read in ranges", async () => {
   }
 });
 
+test("a query runs its subqueries first, and reads its rows late after them", async () => {
+  const source = blobSource(await openAsBlob(SAMPLE));
+  const listed = "SELECT COUNT(*) FROM hits WHERE UserID IN (SELECT UserID FROM hits WHERE MobilePhoneModel = 'iPhone')";
+  assert.deepEqual(JSON.parse((await query(listed, source)).text).rows, [[761]]);
+  // A subquery's step, then a late read's pick and its read-back: three graphs in turn.
+  const late =
+    "SELECT * FROM hits WHERE RegionID IN (SELECT RegionID FROM hits WHERE AdvEngineID = 2) ORDER BY EventTime, WatchID LIMIT 2";
+  const rows = JSON.parse((await query(late, source)).text).rows as unknown[][];
+  assert.deepEqual(rows.map((row) => row[0]), ["4815089953065450014", "6134708393495211004"]);
+});
+
 test("a warm query of a URL reads no footer, until its file changes", async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "wcol-footers-"));
   const file = path.join(dir, "t.parquet");

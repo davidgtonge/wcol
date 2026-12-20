@@ -73,11 +73,9 @@ export interface PlannerExports {
   wcol_plan_output_ptr(): number;
   /** `POST /jobs` body → its kind and sources (JSON at `wcol_plan_output_ptr`). */
   wcol_job_sources(ptr: number, len: number): number;
-  /** Plan a job from its body and footers (binary at `wcol_plan_output_ptr`). */
+  /** Plan a job's next graph from its steps' root rows, body and footers (binary at `wcol_plan_output_ptr`). */
   wcol_plan_job(ptr: number, len: number): number;
   wcol_concat_program(ptr: number, len: number): number;
-  /** Plan a late row job's read-back from its pick's row frames and the job request. */
-  wcol_plan_late_read(ptr: number, len: number): number;
   /**
    * Client JSON (`{"columns":[..],"rows":[[..],..]}`) from the plan's result columns and the
    * root's row frames.
@@ -139,7 +137,7 @@ const POOL_EXPORTS = [
 /** The coordinator module's exports besides the pool's: the planner, JSON and K-means. */
 const COORDINATOR_EXPORTS = [
   "wcol_plan_output_ptr", "wcol_job_sources", "wcol_plan_job",
-  "wcol_concat_program", "wcol_plan_late_read", "wcol_result_json", "wcol_result_output_ptr",
+  "wcol_concat_program", "wcol_result_json", "wcol_result_output_ptr",
   "wcol_iterative_kmeans_merge_moments", "wcol_iterative_kmeans_prepare",
   "wcol_iterative_kmeans_merge", "wcol_iterative_kmeans_update", "wcol_iterative_kmeans_centroids_json",
   "wcol_iterative_kmeans_output_ptr",

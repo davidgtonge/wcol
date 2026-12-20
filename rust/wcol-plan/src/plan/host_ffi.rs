@@ -52,8 +52,8 @@ pub unsafe extern "C" fn wcol_concat_program(ptr: *const u8, len: u32) -> u32 {
     }
 }
 
-/// Plan a job (see [`plan_job_wire`](crate::plan::job_plan::plan_job_wire)). Output at
-/// [`wcol_plan_output_ptr`].
+/// Plan a job's next graph, after the steps run so far (see
+/// [`plan_job_wire`](crate::plan::job_plan::plan_job_wire)). Output at [`wcol_plan_output_ptr`].
 #[no_mangle]
 pub unsafe extern "C" fn wcol_plan_job(ptr: *const u8, len: u32) -> u32 {
     if ptr.is_null() || len == 0 {
@@ -62,20 +62,6 @@ pub unsafe extern "C" fn wcol_plan_job(ptr: *const u8, len: u32) -> u32 {
     match crate::plan::job_plan::plan_job_wire(slice::from_raw_parts(ptr, len as usize)) {
         Ok(out) => set_plan_output(out),
         Err(err) => fail(err.context("plan job")),
-    }
-}
-
-/// Plan a late row job's read-back (see
-/// [`plan_late_read_wire`](crate::plan::job_plan::plan_late_read_wire)). Output at
-/// [`wcol_plan_output_ptr`].
-#[no_mangle]
-pub unsafe extern "C" fn wcol_plan_late_read(ptr: *const u8, len: u32) -> u32 {
-    if ptr.is_null() || len == 0 {
-        return fail("empty late read request");
-    }
-    match crate::plan::job_plan::plan_late_read_wire(slice::from_raw_parts(ptr, len as usize)) {
-        Ok(out) => set_plan_output(out),
-        Err(err) => fail(err.context("plan late read")),
     }
 }
 
@@ -106,14 +92,13 @@ unsafe impl Send for FfiSymbol {}
 
 /// C ABI exports. The `wcol` cdylib copies this into a `#[used]` static so the linker
 /// keeps the symbols when this crate is only an rlib dependency.
-pub const EXPORTED_FFI_LEN: usize = 5;
+pub const EXPORTED_FFI_LEN: usize = 4;
 
 pub static EXPORTED_FFI: [FfiSymbol; EXPORTED_FFI_LEN] = [
     FfiSymbol(wcol_plan_output_ptr as *const ()),
     FfiSymbol(wcol_job_sources as *const ()),
     FfiSymbol(wcol_plan_job as *const ()),
     FfiSymbol(wcol_concat_program as *const ()),
-    FfiSymbol(wcol_plan_late_read as *const ()),
 ];
 
 /// Record `error`, a bare message a bug, and answer the failure.

@@ -19,7 +19,8 @@ use crate::plan::result::{
 };
 use crate::plan::scans::{best_units_first, node_scans, scan_output, top_k_ranges};
 use crate::plan::sql_parser::{
-    break_ties_at_limit, parse_sql_v0, plan_query, Column, OutputItem, PlanError, Written,
+    break_ties_at_limit, inline, parse_sql_v0, plan_lowered, Answer, Column, OutputItem, PlanError,
+    Written,
 };
 use wcol_data::catalog::{CatalogColumn, ColumnKind, Logical};
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
@@ -193,8 +194,22 @@ pub fn plan_query_graph(
 /// other keys decide are computed after aggregation ([`derive_keys`]). A late read
 /// (`late_rows`) picks its rows by the query's own keys, then by row id: tied rows go by file
 /// position there, as the pick reads no printed column.
-pub fn plan_query_job(
-    sql: &str,
+pub fn plan_query_job<'s>(
+    sql: impl Into<Sql<'s>>,
+    objects: &[(&str, &Plan)],
+    node_count: u32,
+    batch_rows: u32,
+    config: &PhysicalPlannerConfig,
+) -> WcolResult<(ExecutionPlan, WcolPhysicalPlan, Vec<ResultColumn>)> {
+    let footer = same_schema(objects)?;
+    let (logical, output) = plan_sql(sql, footer).map_err(|err| err.context("sql"))?;
+    plan_logical_job(logical, output, objects, node_count, batch_rows, config)
+}
+
+/// [`plan_query_job`] of the query `logical`, its result columns `output`.
+pub(crate) fn plan_logical_job(
+    logical: WcolLogicalPlan,
+    output: Vec<OutputItem>,
     objects: &[(&str, &Plan)],
     node_count: u32,
     batch_rows: u32,
@@ -203,8 +218,6 @@ pub fn plan_query_job(
     if node_count == 0 {
         return Err("query needs at least one node slot".into());
     }
-    let footer = same_schema(objects)?;
-    let (logical, output) = plan_sql(sql, footer).map_err(|err| err.context("sql"))?;
     check_read(&logical.columns, objects)?;
     let logical =
         break_ties_at_limit(logical, &output).map_err(|err| WcolError::from(err).context("sql"))?;
@@ -262,10 +275,45 @@ pub(crate) fn sql_error(err: PlanError) -> WcolError {
     }
 }
 
+/// The table a query reads, `from`, must be the job's `table`.
+pub(crate) fn check_table(from: &str, table: &str) -> WcolResult<()> {
+    if from != table {
+        return Err(WcolError::new(
+            ErrorClass::BadInput,
+            format!("FROM {from} is not a table in sources"),
+        ));
+    }
+    Ok(())
+}
+
+/// A job's SQL, and what its subqueries answered so far, by id ([`crate::plan::subquery`]).
+#[derive(Clone, Copy)]
+pub struct Sql<'s> {
+    pub text: &'s str,
+    pub answers: &'s [Answer],
+}
+
+impl<'s> From<&'s str> for Sql<'s> {
+    /// SQL none of whose subqueries has run.
+    fn from(text: &'s str) -> Self {
+        Self { text, answers: &[] }
+    }
+}
+
 /// `sql` planned against `footer`'s columns: what it asks of its table, and its result columns.
-pub fn plan_sql(sql: &str, footer: &Plan) -> WcolResult<(WcolLogicalPlan, Vec<OutputItem>)> {
-    let query = parse_sql(sql)?;
-    let columns: Vec<Column<'_>> = footer
+pub fn plan_sql<'s>(
+    sql: impl Into<Sql<'s>>,
+    footer: &Plan,
+) -> WcolResult<(WcolLogicalPlan, Vec<OutputItem>)> {
+    let sql = sql.into();
+    let query = parse_sql(sql.text)?;
+    let (query, written) = inline(&query, sql.answers).map_err(sql_error)?;
+    plan_lowered(&query, &written, &footer_columns(footer)).map_err(sql_error)
+}
+
+/// What the SQL frontend knows of `footer`'s columns.
+pub(crate) fn footer_columns(footer: &Plan) -> Vec<Column<'_>> {
+    footer
         .leaves
         .iter()
         .map(|leaf| Column {
@@ -278,8 +326,7 @@ pub fn plan_sql(sql: &str, footer: &Plan) -> WcolResult<(WcolLogicalPlan, Vec<Ou
             integer: wcol_parquet::physical_type::is_integer(leaf.physical),
             print: print(leaf.logical),
         })
-        .collect();
-    plan_query(&query, &columns).map_err(sql_error)
+        .collect()
 }
 
 /// The schema every object shares: the first footer's, once each object's columns match it.

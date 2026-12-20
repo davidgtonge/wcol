@@ -890,9 +890,9 @@ struct Workspace {
     order: Box<[u32]>,
     /// Where each partition's groups start in `order` while spilling, its segment in the run
     /// being written, and the group its pairs share.
-    bounds: [usize; spill::FAN + 1],
-    starts: [u64; spill::FAN],
-    shared: [spill::Shared; spill::FAN],
+    bounds: [usize; spill::MOST_FAN + 1],
+    starts: [u64; spill::MOST_FAN],
+    shared: [spill::Shared; spill::MOST_FAN],
     /// One spill write: a block, after its segment's header for a segment's first. Empty until
     /// the first spill.
     spill: Box<[u8]>,
@@ -1040,9 +1040,9 @@ impl Reducer {
             ids: filled(dims.frame_rows, 0)?,
             sink: Arena::new(dims.sink_sketches)?,
             order: filled(mul(groups, spill::ORDER_WORDS)?, 0)?,
-            bounds: [0; spill::FAN + 1],
-            starts: [0; spill::FAN],
-            shared: [spill::Shared::Empty; spill::FAN],
+            bounds: [0; spill::MOST_FAN + 1],
+            starts: [0; spill::MOST_FAN],
+            shared: [spill::Shared::Empty; spill::MOST_FAN],
             spill: Box::default(),
             read: Box::default(),
             held: Group::new(Some(held_key(&dims)), s)?,

@@ -167,14 +167,61 @@ impl Volume {
     }
 }
 
-/// Partitions a spill splits groups into: one a value of a digit.
-pub(crate) const FAN: usize = 1 << BITS;
-/// Bits of a digit.
-const BITS: u32 = 4;
-/// Levels a 32-bit half of a hash gives digits for.
-const HALF: u8 = 32 / BITS as u8;
-/// The deepest level: two halves, the key hash's low one and a second hash's.
-const MAX_LEVEL: u8 = 2 * HALF;
+/// The most partitions a spill splits groups into: one a value of the widest digit.
+pub(crate) const MOST_FAN: usize = 1 << 6;
+
+/// Lab (spill-lab, not for merge): a knob of the environment, read once.
+fn lab_knob(name: &str, cell: &'static std::sync::OnceLock<usize>) -> usize {
+    *cell.get_or_init(|| {
+        std::env::var(name)
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0)
+    })
+}
+
+/// Lab: the first spilling reducer's sizes, once a process, to the file `WCOL_LAB_DIMS`.
+fn lab_dims(r: &Reducer) {
+    use std::io::Write;
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    let Ok(path) = std::env::var("WCOL_LAB_DIMS") else {
+        return;
+    };
+    ONCE.call_once(|| {
+        let (c, d) = (&r.config, &r.dims);
+        let line = format!(
+            "most_held={} block_memory={} io_bytes={} groups={} key_bytes={} bits={}\n",
+            d.most_held,
+            c.block_memory,
+            c.io_bytes,
+            c.groups,
+            c.key_bytes,
+            receiving(&c.schema).bits
+        );
+        let file = std::fs::OpenOptions::new().create(true).append(true).open(path);
+        let _ = file.and_then(|mut f| f.write_all(line.as_bytes()));
+    });
+}
+
+/// Lab: bits of a digit, `WCOL_LAB_BITS` (4 to 6), 4 unset.
+fn lab_bits() -> u8 {
+    static BITS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    match lab_knob("WCOL_LAB_BITS", &BITS) {
+        5 => 5,
+        6 => 6,
+        _ => 4,
+    }
+}
+
+/// Lab: the table sizes the receiving reducer's kept blocks leave free for its rebuilds,
+/// `WCOL_LAB_RESERVE`, 0 unset.
+pub(crate) fn lab_reserve(r: &Reducer) -> usize {
+    static RESERVE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    match r.rebuild {
+        None => lab_knob("WCOL_LAB_RESERVE", &RESERVE).saturating_mul(r.dims.most_held),
+        Some(_) => 0,
+    }
+}
 
 /// How a spill splits groups: by the digit at `level` of a hash, the first level's digit the top
 /// 4 bits of its low half.
@@ -182,6 +229,25 @@ const MAX_LEVEL: u8 = 2 * HALF;
 pub(crate) struct Split {
     pub by: By,
     pub level: u8,
+    /// Bits of a digit.
+    pub bits: u8,
+}
+
+impl Split {
+    /// Partitions it splits groups into.
+    pub(crate) fn fan(self) -> usize {
+        1 << self.bits
+    }
+
+    /// Levels a 32-bit half of a hash gives digits for.
+    fn half(self) -> u8 {
+        32 / self.bits
+    }
+
+    /// The deepest level: two halves, the key hash's low one and a second hash's.
+    fn max_level(self) -> u8 {
+        2 * self.half()
+    }
 }
 
 /// Which key's hash splits groups.
@@ -242,7 +308,7 @@ pub(crate) fn block_budget(r: &Reducer, taken: usize) -> usize {
 /// holds for the rest of the run, so once a block goes to the host the rest of its run does:
 /// the host holds a suffix of each run.
 fn place(r: &Reducer) -> Place {
-    let most = block_budget(r, r.held.saturating_sub(r.dims.most_held));
+    let most = block_budget(r, r.held.saturating_sub(r.dims.most_held)).saturating_sub(lab_reserve(r));
     let (io, b) = (r.config.io_bytes, &r.blocks);
     let need = b
         .held
@@ -350,14 +416,15 @@ fn repack(r: &mut Reducer) -> Result<bool, Error> {
 /// The most partitions spilled and not yet output, which the list of them is allocated at: the
 /// receiving reducer's 16, and for each split on the way to the deepest partition, 16 children
 /// less the one being rebuilt. The receiving split is level 1, and rebuilds split up to
-/// [`MAX_LEVEL`]; pairs split by their group may then split [`MAX_LEVEL`] levels more by their
+/// [`Split::max_level`]; pairs split by their group may then split as many levels more by their
 /// own hash ([`open_partitions`]).
 pub(crate) fn most_partitions(s: &Schema) -> usize {
-    let levels = match receiving(s).by {
-        By::Group => 2 * MAX_LEVEL,
-        By::Key => MAX_LEVEL,
+    let split = receiving(s);
+    let levels = match split.by {
+        By::Group => 2 * split.max_level(),
+        By::Key => split.max_level(),
     };
-    FAN + (FAN - 1) * usize::from(levels - 1)
+    split.fan() + (split.fan() - 1) * usize::from(levels - 1)
 }
 
 /// Groups spilled and not yet output, all of one partition: its newest segment, whose header
@@ -405,7 +472,11 @@ fn receiving(s: &Schema) -> Split {
         Keys::Pairs { .. } if s.group_layout().fixed() > 0 => By::Group,
         _ => By::Key,
     };
-    Split { by, level: 1 }
+    Split {
+        by,
+        level: 1,
+        bits: lab_bits(),
+    }
 }
 
 /// Start a spill of the resident groups, which then goes on as `then`, once the emptied table
@@ -415,6 +486,7 @@ pub(crate) fn start_spill(r: &mut Reducer, then: Then, widen: Option<Widen>) -> 
     // The first spill allocates the spill block and the list of partitions: a reducer that
     // never spills never holds them.
     if r.ws.spill.is_empty() {
+        lab_dims(r);
         r.ws.spill = filled(r.config.io_bytes, 0).map_err(|_| Error::OutOfMemory)?;
         let most = most_partitions(&r.config.schema);
         r.partitions
@@ -454,10 +526,11 @@ fn open_partitions(r: &mut Reducer) -> Result<Split, Error> {
         Some(b) if b.split.by == By::Group && matches!(b.shared, Shared::One(_)) => Split {
             by: By::Key,
             level: 1,
+            bits: b.split.bits,
         },
         Some(b) => b.split,
     };
-    if split.level > MAX_LEVEL {
+    if split.level > split.max_level() {
         return Err(Error::Internal(
             "more groups than the table holds share 64 bits of hash",
         ));
@@ -471,10 +544,10 @@ fn open_partitions(r: &mut Reducer) -> Result<Split, Error> {
     };
     let first = r.partitions.len();
     // Allocated at its most: a push past it would grow it while the table is full.
-    if first + FAN > r.partitions.capacity() {
+    if first + split.fan() > r.partitions.capacity() {
         return Err(Error::Internal("more partitions than a hash parts"));
     }
-    for _ in 0..FAN {
+    for _ in 0..split.fan() {
         r.partitions.push(Partition {
             newest: None,
             bytes: 0,
@@ -503,14 +576,14 @@ fn order_by_partition(r: &mut Reducer, split: Split) {
     let (t, s, ws) = (&r.table, &r.config.schema, &mut r.ws);
     let n = t.len();
     let (ids, digits) = ws.order[..2 * n].split_at_mut(n);
-    let (mut bounds, mut shared) = ([0; FAN + 1], [Shared::Empty; FAN]);
+    let (mut bounds, mut shared) = ([0; MOST_FAN + 1], [Shared::Empty; MOST_FAN]);
     for (id, digit) in digits.iter_mut().enumerate() {
         let (d, group) = partition_of(t, s, id, split);
         (*digit, bounds[d + 1]) = (d as u32, bounds[d + 1] + 1);
         shared[d] = shared[d].with(group);
     }
     ws.shared = shared;
-    for p in 0..FAN {
+    for p in 0..split.fan() {
         bounds[p + 1] += bounds[p];
     }
     let mut at = bounds;
@@ -526,16 +599,18 @@ fn order_by_partition(r: &mut Reducer, split: Split) {
 /// key.
 #[inline]
 fn partition_of(t: &GroupTable, s: &Schema, id: usize, split: Split) -> (usize, Option<u64>) {
-    let (hash, group) = match (split.by, split.level) {
-        (By::Key, ..=HALF) => (t.hash(id), None),
-        (By::Group, ..=HALF) => {
+    let half = split.half();
+    let (hash, group) = match split.by {
+        _ if split.level > half => rehashed(s, t.key(id), split.by),
+        By::Key => (t.hash(id), None),
+        By::Group => {
             let hash = group_hash(s, t.key(id));
             (hash, Some(hash))
         }
-        _ => rehashed(s, t.key(id), split.by),
     };
-    let level = u32::from((split.level - 1) % HALF + 1);
-    (((hash as u32) >> (32 - BITS * level)) as usize % FAN, group)
+    let level = u32::from((split.level - 1) % half + 1);
+    let shift = 32 - u32::from(split.bits) * level;
+    (((hash as u32) >> shift) as usize & (split.fan() - 1), group)
 }
 
 /// Past the first half's levels, a second hash of the key `stored`, or of its group part when it
@@ -554,7 +629,7 @@ fn rehashed(s: &Schema, stored: &[u8], by: By) -> (u64, Option<u64>) {
 }
 
 /// The partition of the group at `written` in `ws.order`.
-fn partition_at(bounds: &[usize; FAN + 1], written: usize) -> usize {
+fn partition_at(bounds: &[usize], written: usize) -> usize {
     bounds.partition_point(|&start| start <= written) - 1
 }
 
@@ -590,11 +665,11 @@ pub(crate) fn spill(
         );
         return Ok(());
     }
-    let p = partition_at(&r.ws.bounds, written);
+    let target = r.target.ok_or(NO_TARGET)?;
+    let p = partition_at(&r.ws.bounds[..=target.split.fan()], written);
     let at = match written == r.ws.bounds[p] {
         true => {
             r.ws.starts[p] = run.bytes;
-            let target = r.target.ok_or(NO_TARGET)?;
             put_header(r, r.partitions[target.first + p].newest)
         }
         false => 0,
@@ -667,7 +742,10 @@ pub(crate) fn sealed(
     r.stats.spill.peak_run_bytes += run.bytes - run.memory;
     let target = r.target.ok_or(NO_TARGET)?;
     let (bounds, mut end) = (r.ws.bounds, run.bytes);
-    for p in (0..FAN).rev().filter(|&p| bounds[p] < bounds[p + 1]) {
+    for p in (0..target.split.fan())
+        .rev()
+        .filter(|&p| bounds[p] < bounds[p + 1])
+    {
         let offset = r.ws.starts[p];
         let partition = &mut r.partitions[target.first + p];
         partition.newest = Some(Segment {
@@ -741,7 +819,7 @@ pub(crate) fn next_partition(r: &mut Reducer) {
 /// last of them rebuilt, the first that holds any segment, ends it as the partition they split
 /// would have. An empty one is never rebuilt, so it cannot.
 fn settle_folds(r: &mut Reducer, target: Target) {
-    let parts = &mut r.partitions[target.first..][..FAN];
+    let parts = &mut r.partitions[target.first..][..target.split.fan()];
     let last = parts.iter_mut().find(|p| p.newest.is_some());
     if let Some(p) = last.filter(|p| p.fold == Fold::Continues) {
         p.fold = r.fold;

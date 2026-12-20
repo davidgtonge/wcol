@@ -1,0 +1,81 @@
+name: Spill lab
+
+# Lab, not for merge (branch spill-lab): origin/main's native_bench against this branch's under
+# env knobs (A: kept blocks leave a table's room for the rebuilds, WCOL_LAB_RESERVE; B: a wider
+# fan-out, WCOL_LAB_BITS), each query run by every config in turn on one runner, on full hits
+# (scripts/spill-lab/run.sh), fastest of RUNS a process.
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+concurrency:
+  group: spill-lab-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  lab:
+    name: lab (${{ matrix.arch }})
+    if: github.head_ref == 'spill-lab'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: x86-64
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 350
+    env:
+      HITS_URL: https://datasets.clickhouse.com/hits_compatible/hits.parquet
+      QUERIES: Q16,Q18,Q32,Q33,Q34,Q4,Q8,Q9,Q15,Q35,Q7,Q10,Q36
+      MAIN: 79130a77
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+      - name: Machine
+        run: |
+          mkdir -p lab-out
+          { nproc; free -g; df -h "$RUNNER_TEMP"; lscpu; uname -a; git log --oneline -2; } | tee lab-out/machine.txt
+          lscpu | grep 'Model name'
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
+          shared-key: native-bench-${{ matrix.arch }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install
+        run: npm ci
+      - name: Build native_bench, the lab's and main's
+        working-directory: rust
+        run: |
+          cargo build --release -p wcol --features native,alloc-track-native --bin native_bench
+          cp target/release/native_bench "$RUNNER_TEMP/nb-lab"
+          git -C .. worktree add -q "$RUNNER_TEMP/main" "$MAIN"
+          CARGO_TARGET_DIR="$PWD/target" cargo build --release --manifest-path "$RUNNER_TEMP/main/rust/Cargo.toml" -p wcol --features native,alloc-track-native --bin native_bench
+          cp target/release/native_bench "$RUNNER_TEMP/nb-main"
+          cmp -s "$RUNNER_TEMP/nb-main" "$RUNNER_TEMP/nb-lab" && { echo "one binary"; exit 1; } || true
+      - name: Full hits
+        run: |
+          curl -fsSL --retry 5 --retry-all-errors -o "$RUNNER_TEMP/hits.parquet" "$HITS_URL"
+          stat -c %s "$RUNNER_TEMP/hits.parquet"
+      - name: Main and the lab's configs
+        env:
+          NB_MAIN: ${{ runner.temp }}/nb-main
+          NB_LAB: ${{ runner.temp }}/nb-lab
+          RUNS: "3"
+          BUDGETS: "1 2 12 0.5"
+          CONFIGS: "main A B5 B6 AB6"
+        run: bash scripts/spill-lab/run.sh "$RUNNER_TEMP/hits.parquet" lab-out
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: lab-${{ matrix.arch }}
+          path: lab-out/

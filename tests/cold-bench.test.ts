@@ -77,6 +77,9 @@ describe("the three cold times", () => {
     // ClickBench's own cold score adds each system's startup to its engine time.
     assert.equal(ours.cold, 1);
     near(theirs.cold, 1.11 / 0.27);
+    // Without the startup, the engines' own cold times alone.
+    near(ours.coldEngine, 0.21 / 0.11);
+    assert.equal(theirs.coldEngine, 1);
     assert.equal(theirs.hot, 1);
   });
 

@@ -122,14 +122,31 @@ const endToEnd = (system: System): Result => ({
   result: system.result.result.map((times, query) => [timeFor(system, query, "coldEndToEnd"), times[1] ?? null, times[2] ?? null]),
 });
 
-export type Scores = { readonly hot: number | null; readonly cold: number | null; readonly coldEndToEnd: number | null };
+export type Scores = {
+  readonly hot: number | null;
+  readonly cold: number | null;
+  readonly coldEngine: number | null;
+  readonly coldEndToEnd: number | null;
+};
 
 /** ClickBench's scores among `systems` (the geometric mean of each query's time + 10 ms over the
- * fastest's + 10 ms), and the cold score of end-to-end times. */
+ * fastest's + 10 ms), and the cold score of the engines' own times, without the startup
+ * ClickBench adds, and of end-to-end times. */
 export function scores(systems: readonly System[]): Scores[] {
   const results = systems.map((system) => system.result);
-  const [hot, cold, coldEndToEnd] = [score(results, "hot"), score(results, "cold"), score(systems.map(endToEnd), "cold")];
-  return systems.map((_, at) => ({ hot: hot[at] ?? null, cold: cold[at] ?? null, coldEndToEnd: coldEndToEnd[at] ?? null }));
+  const engineOnly = results.map((result) => ({ ...result, startup_time: null }));
+  const [hot, cold, coldEngine, coldEndToEnd] = [
+    score(results, "hot"),
+    score(results, "cold"),
+    score(engineOnly, "cold"),
+    score(systems.map(endToEnd), "cold"),
+  ];
+  return systems.map((_, at) => ({
+    hot: hot[at] ?? null,
+    cold: cold[at] ?? null,
+    coldEngine: coldEngine[at] ?? null,
+    coldEndToEnd: coldEndToEnd[at] ?? null,
+  }));
 }
 
 /** The sum of a system's times under a metric, and how many queries have none. */
@@ -200,7 +217,12 @@ export type Report = {
 export function summary(report: Report): string {
   const { systems } = report;
   const scored = scores(systems);
-  const [hotWins, coldWins, e2eWins] = [wins(systems, "hot"), wins(systems, "cold"), wins(systems, "coldEndToEnd")];
+  const [hotWins, coldWins, engineWins, e2eWins] = [
+    wins(systems, "hot"),
+    wins(systems, "cold"),
+    wins(systems, "coldEngine"),
+    wins(systems, "coldEndToEnd"),
+  ];
   const startup = (system: System, kind: StartupKind) => system.startup.find((row) => row.kind === kind);
   const out: string[] = [`## ${report.title}`, ""];
 
@@ -209,15 +231,16 @@ export function summary(report: Report): string {
     "",
     "ClickBench's scores among these systems on this runner: each query's time + 10 ms over the fastest system's + 10 ms, geometric mean over 43 (1 is best). " +
       "Hot is the faster of tries 2 and 3; cold (ClickBench) is try 1 plus the startup time, as ClickBench's page adds it; " +
+      "cold, engine only, is try 1 as the engine timed it, with no startup (a server already running, a process's start not counted); " +
       "cold end to end is try 1's `./query` from launch to exit, plus a server's startup time, so each start counts once.",
     "",
-    "| System | Hot score | Cold score | Cold score, end to end | Hot total, s | Cold total, engine, s | Cold total + startup, s | Cold total, end to end, s | Startup, s | Won hot | Won cold | Won cold, end to end |",
-    "|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|",
+    "| System | Hot score | Cold score | Cold score, engine only | Cold score, end to end | Hot total, s | Cold total, engine, s | Cold total + startup, s | Cold total, end to end, s | Startup, s | Won hot | Won cold | Won cold, engine only | Won cold, end to end |",
+    "|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|",
     ...systems.map(
       (system, at) =>
-        `| ${system.result.system} | ${s(scored[at].hot)} | ${s(scored[at].cold)} | ${s(scored[at].coldEndToEnd)} | ${total3(system, "hot")} | ` +
-        `${total3(system, "coldEngine")} | ${total3(system, "cold")} | ${total3(system, "coldEndToEnd")} | ${s(system.result.startup_time)} | ` +
-        `${hotWins[at]} | ${coldWins[at]} | ${e2eWins[at]} |`,
+        `| ${system.result.system} | ${s(scored[at].hot)} | ${s(scored[at].cold)} | ${s(scored[at].coldEngine)} | ${s(scored[at].coldEndToEnd)} | ` +
+        `${total3(system, "hot")} | ${total3(system, "coldEngine")} | ${total3(system, "cold")} | ${total3(system, "coldEndToEnd")} | ` +
+        `${s(system.result.startup_time)} | ${hotWins[at]} | ${coldWins[at]} | ${engineWins[at]} | ${e2eWins[at]} |`,
     ),
     "",
   );

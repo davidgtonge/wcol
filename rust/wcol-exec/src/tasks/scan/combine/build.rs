@@ -51,9 +51,9 @@ pub(super) fn mark_runs(
             WcolColumn::I64 {
                 values, nulls: n, ..
             } => match values {
-                IntValues::I64(v) => changes(starts, kept, rows, nulls.then_some(n), |r| v[r]),
-                IntValues::I32(v) => changes(starts, kept, rows, nulls.then_some(n), |r| v[r]),
-                IntValues::Bools(v) => changes(starts, kept, rows, nulls.then_some(n), |r| v[r]),
+                IntValues::I64(v) => slice_changes(starts, kept, rows, nulls.then_some(n), v),
+                IntValues::I32(v) => slice_changes(starts, kept, rows, nulls.then_some(n), v),
+                IntValues::Bools(v) => slice_changes(starts, kept, rows, nulls.then_some(n), v),
             },
             WcolColumn::F64 {
                 values, nulls: n, ..
@@ -66,7 +66,7 @@ pub(super) fn mark_runs(
                 }),
             },
             WcolColumn::DictId { ids, nulls: n, .. } => {
-                changes(starts, kept, rows, nulls.then_some(n), |r| ids[r])
+                slice_changes(starts, kept, rows, nulls.then_some(n), ids)
             }
             WcolColumn::Utf8 {
                 offsets,
@@ -92,19 +92,39 @@ fn changes<T: PartialEq>(
     value: impl Fn(usize) -> T,
 ) {
     match nulls {
-        Some(nulls) => compare(starts, kept, rows, |r| (nulls[r] != 0).then(|| value(r))),
-        None => compare(starts, kept, rows, value),
+        Some(nulls) => {
+            let value = |r| (nulls[r] != 0).then(|| value(r));
+            compare(starts, kept, rows, value, None)
+        }
+        None => compare(starts, kept, rows, value, None),
     }
 }
 
-/// [`changes`] by `value`. Where most of the selection's words keep all their rows, such a
-/// word, the row before it kept, compares each row with the one before it at once; any other
-/// word, and every word of a sparser selection, each kept row with the kept row before it.
+/// [`changes`] of the values `values` holds, which a whole word with no NULL compares as one
+/// array ([`word_changes`]).
+fn slice_changes<T: PartialEq + Copy>(
+    starts: &mut [u32],
+    kept: &[u32],
+    rows: Range<usize>,
+    nulls: Option<&[u8]>,
+    values: &[T],
+) {
+    match nulls {
+        Some(_) => changes(starts, kept, rows, nulls, |r| values[r]),
+        None => compare(starts, kept, rows, |r| values[r], Some(values)),
+    }
+}
+
+/// [`changes`] by `value`, of the values `slice` holds when given. Where most of the
+/// selection's words keep all their rows, such a word, the row before it kept, compares each
+/// row with the one before it at once; any other word, and every word of a sparser selection,
+/// each kept row with the kept row before it.
 fn compare<T: PartialEq>(
     starts: &mut [u32],
     kept: &[u32],
     rows: Range<usize>,
     value: impl Fn(usize) -> T,
+    slice: Option<&[T]>,
 ) {
     if !mostly_whole(&kept[rows.start >> 5..rows.end.div_ceil(32)]) {
         let mut at = KeptRows::new(kept, rows);
@@ -123,16 +143,30 @@ fn compare<T: PartialEq>(
     for (w, bits) in words(rows) {
         let (rest, base) = (kept[w] & bits, w << 5);
         if rest == u32::MAX && last.is_some_and(|row| row + 1 == base) {
-            let mut changed = 0;
-            for i in 0..32 {
-                changed |= u32::from(value(base + i) != value(base + i - 1)) << i;
-            }
-            starts[w] |= changed;
+            starts[w] |= match slice {
+                Some(values) => word_changes(values, base),
+                None => (0..32).fold(0, |changed, i| {
+                    changed | u32::from(value(base + i) != value(base + i - 1)) << i
+                }),
+            };
             last = Some(base + 31);
         } else {
             starts[w] |= changed_rows(base, rest, &mut last, &value);
         }
     }
+}
+
+/// The rows of the word at `base` whose value in `values` differs from the row's before it: the
+/// word and the row before it as one array, so the comparisons check no bounds and run in vector
+/// lanes.
+#[inline(always)]
+fn word_changes<T: PartialEq>(values: &[T], base: usize) -> u32 {
+    let window: &[T; 33] = values[base - 1..base + 32]
+        .try_into()
+        .expect("a word of rows and the row before it");
+    (0..32).fold(0, |changed, i| {
+        changed | u32::from(window[i + 1] != window[i]) << i
+    })
 }
 
 /// Whether most of `kept`'s words keep all 32 rows. Testing a word for it pays only then: the

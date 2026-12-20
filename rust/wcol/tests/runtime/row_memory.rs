@@ -45,7 +45,7 @@ const QUERIES: [(&str, usize); 5] = [
 fn run(sql: &str, nodes: u32, executor: Executor) -> Result<String, String> {
     let file = File::open(hits_subset_path()).unwrap();
     let footer = footer(&file).unwrap();
-    let body = json_body("hits", sql, ROW_CAP, &Map::new());
+    let body = json_body("hits", sql, ROW_CAP, None, &Map::new());
     let request = PlanRequest {
         max_nodes: nodes,
         batch_rows: BATCH_ROWS,

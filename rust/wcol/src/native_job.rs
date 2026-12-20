@@ -54,10 +54,18 @@ impl RanGraph for ProcsRun {
 }
 
 /// The body of a JSON job of `sql` over one Parquet `table`, of at most `row_cap` rows, planned
-/// for the native host, which sizes its reducers' tables to its budget when it opens each
-/// graph, with planner `hints` (`hashReducers`, `targetGroupBytes`, ...).
-pub fn json_body(table: &str, sql: &str, row_cap: u32, hints: &Map<String, Value>) -> String {
+/// for the native host, with planner `hints` (`hashReducers`, `targetGroupBytes`, ...). A host
+/// that runs each graph within `memory` bytes (none: no limit) plans its graphs' floors to fit
+/// it (`memoryBytes`), and sizes its reducers' tables to it when it opens each graph.
+pub fn json_body(
+    table: &str,
+    sql: &str,
+    row_cap: u32,
+    memory: Option<u64>,
+    hints: &Map<String, Value>,
+) -> String {
     let mut body = hints.clone();
+    body.extend(memory.map(|bytes| ("memoryBytes".into(), json!(bytes))));
     body.extend([
         ("host".into(), json!("native")),
         (

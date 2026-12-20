@@ -11,6 +11,10 @@ pub struct PhysicalPlannerConfig {
     pub max_request_bytes: u64,
     /// A scan's reads in flight at once, and row groups queued: its scanner's read window.
     pub fetch_depth: usize,
+    /// The most a graph's scans' floors may take in all, evenly between them, when its host
+    /// runs it within a memory budget ([`Self::within`]): a scanner holds less than its own
+    /// limit if its scan's floor must.
+    pub scans_memory: Option<usize>,
     /// How edges between different slots move.
     pub cross_slot: CrossSlot,
     /// When set, the plan ends in a Parquet sink with this many rows per row group.
@@ -58,8 +62,9 @@ pub struct HashAggregateConfig {
     /// Who sizes a reducer's table: the plan, or the host when it opens the graph
     /// ([`reducer_target`]). Not the reducer count.
     pub tables: Tables,
-    /// The most reducers the planner picks on its own; it refuses the plan instead of going
-    /// past this. An explicit `reducers` is bounded only by the stream limit. At least 1.
+    /// The most reducers the planner picks on its own, in all, for an aggregate whose scans
+    /// combine it in several families; it refuses the plan instead of going past this. An
+    /// explicit `reducers` is bounded only by the stream limit. At least 1.
     pub max_reducers: u32,
     /// Bytes one scan may buffer across all partition outputs before it blocks.
     pub shuffle_buffer_bytes: u64,
@@ -79,6 +84,7 @@ impl Default for PhysicalPlannerConfig {
             // flight, and in flight plus resident at most sixteen, cap a node's read
             // buffering at 32 MiB.
             fetch_depth: 8,
+            scans_memory: None,
             cross_slot: CrossSlot::DoRpcWcs,
             parquet_row_group_rows: None,
             partition_columns: Vec::new(),
@@ -119,7 +125,24 @@ impl PhysicalPlannerConfig {
     }
 }
 
+/// Of the memory a host runs a graph within, the eighths its scans' floors may take, evenly
+/// between them. The rest opens the reducers and the finaliser, and grows the reducers'
+/// tables.
+const SCAN_EIGHTHS: u64 = 5;
+
 impl PhysicalPlannerConfig {
+    /// Size the plan for a host that runs each graph within `memory` bytes, every task's floor
+    /// reserved before any opens (`docs/native-host.md` section 6): no more reducers than
+    /// `memory` holds tables of their target size, and the scans within [`SCAN_EIGHTHS`] of
+    /// it. A budget of a few GiB changes nothing.
+    pub fn within(&mut self, memory: u64) {
+        let tables = memory / self.hash_aggregate.target_group_bytes.max(1);
+        let reducers = largest_reducer_count(u32::try_from(tables).unwrap_or(u32::MAX));
+        self.hash_aggregate.max_reducers = self.hash_aggregate.max_reducers.min(reducers);
+        let scans = memory / 8 * SCAN_EIGHTHS;
+        self.scans_memory = Some(usize::try_from(scans).unwrap_or(usize::MAX));
+    }
+
     pub fn validate(&self) -> Result<(), PlanError> {
         if self.max_request_bytes == 0 {
             return Err(PlanError::BadConfig);

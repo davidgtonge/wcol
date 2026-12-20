@@ -27,6 +27,7 @@ fn parquet_export(sql: &str) -> ExecutionPlan {
         source: NamedObject {
             table: "t".into(),
             locations: vec![ObjectLocation::Url("http://x/t.parquet".into())],
+            types: vec![],
         },
         sql: Some(sql.into()),
         bucket: "output".into(),

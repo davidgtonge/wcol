@@ -13,7 +13,7 @@ use crate::plan::execution_graph::{
     attach_output_plan, encode_execution_plan_wire, write_json_at_root, ExecutionPlan,
     RootOutputKind, TaskProgram,
 };
-use crate::plan::job::{parse_job_request, JobRequest, ObjectLocation};
+use crate::plan::job::{parse_job_request, JobRequest, NamedObject, ObjectLocation};
 use crate::plan::late_rows::{plan_late_pick, plan_late_read, LateOutput};
 use crate::plan::output_plan::{
     concat_finalizer_for_graph_tasks, default_layout_for_parquet_job, parse_layout_from_job,
@@ -23,9 +23,11 @@ use crate::plan::physical_plan::{CrossSlot, PhysicalPlannerConfig, Tables, WcolP
 use crate::plan::query_dispatch::{parse_sql, plan_query_job, sql_error, Sql};
 use crate::plan::sql_parser::{inline, Answer, KMeansOptions};
 use crate::plan::subquery::{answer_subqueries, shift_sources, Answered, Sources};
+use wcol_data::catalog::Logical;
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_exec::tasks::finalise::coordinator::CoordinatorStep;
 use wcol_exec::tasks::finalise::json::{encode_result_columns, Print, ResultColumn};
+use wcol_parquet::physical_type::{INT32, INT64};
 use wcol_parquet::Plan;
 
 pub enum JobPlan {
@@ -165,7 +167,7 @@ fn plan_steps(
             ..
         } => {
             use crate::plan::physical_plan::Shape;
-            let sources = job_tables(&source.table, footers)?;
+            let sources = job_tables(source, footers)?;
             let places = table_of(query_sql.as_str().into(), &sources)?;
             let (mut exec, plan, columns) = plan_query_job(
                 query_sql.as_str(),
@@ -238,7 +240,7 @@ fn plan_steps(
             row_cap,
             ..
         } => {
-            let mut sources = job_tables(&source.table, footers)?;
+            let mut sources = job_tables(source, footers)?;
             let late = Some(LateOutput::Rows);
             let next = next_graph(sql, &mut sources, steps, batch_rows, &config, late)?;
             let step = |exec, columns, group_bytes| JobPlan::StepJson {
@@ -299,7 +301,7 @@ fn plan_steps(
             target_row_group_rows,
             ..
         } => {
-            let mut sources = job_tables(&source.table, footers)?;
+            let mut sources = job_tables(source, footers)?;
             let footer = &footers[0];
             let sql = export_sql(sql, &source.table);
             // A top-k a JSON answer reads late is exported from the same two graphs. A
@@ -559,10 +561,40 @@ fn object_ids(table: &str, footers: &[Arc<Plan>]) -> Result<Vec<String>, String>
     }
 }
 
-/// The job's table, its objects `footers`, before any table step's.
-fn job_tables(table: &str, footers: &[Arc<Plan>]) -> WcolResult<Sources> {
+/// The job's table `source`, its objects `footers` with the columns it types read so, before
+/// any table step's.
+fn job_tables(source: &NamedObject, footers: &[Arc<Plan>]) -> WcolResult<Sources> {
+    let table = &source.table;
     let ids = object_ids(table, footers).map_err(|e| WcolError::new(ErrorClass::BadInput, e))?;
-    Ok(Sources::new(table, ids, footers))
+    let typed = |footer| typed_footer(footer, &source.types);
+    let footers: Vec<_> = footers.iter().map(typed).collect::<WcolResult<_>>()?;
+    Ok(Sources::new(table, ids, &footers))
+}
+
+/// `footer` with each column `types` names read as its type: a DATE of an INT32, a TIMESTAMP
+/// of an INT64, each of a column the file declares a plain integer.
+fn typed_footer(footer: &Arc<Plan>, types: &[(String, Logical)]) -> WcolResult<Arc<Plan>> {
+    if types.is_empty() {
+        return Ok(Arc::clone(footer));
+    }
+    let mut typed = Plan::clone(footer);
+    for (name, logical) in types {
+        let unknown = || WcolError::new(ErrorClass::BadInput, format!("no column {name} to type"));
+        let leaf = (typed.leaves.iter_mut()).find(|leaf| leaf.name == *name);
+        let leaf = leaf.ok_or_else(unknown)?;
+        let physical = match logical {
+            Logical::Date => INT32,
+            _ => INT64,
+        };
+        if leaf.physical != physical
+            || !matches!(leaf.logical, Logical::None | Logical::Integer { .. })
+        {
+            let message = format!("{name} is not a plain integer to read as {logical}");
+            return Err(WcolError::new(ErrorClass::BadInput, message));
+        }
+        leaf.logical = *logical;
+    }
+    Ok(Arc::new(typed))
 }
 
 /// The places among `sources` of the objects of the table `sql`'s query reads: one of the

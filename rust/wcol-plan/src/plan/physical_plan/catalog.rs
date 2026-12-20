@@ -1,6 +1,6 @@
 //! Cached Parquet footer metadata the planner reads instead of files.
 
-use wcol_exec::program::compute::{ArithOp, CastTo, ColumnExpr, Computed, Type, Value};
+use wcol_exec::program::compute::{ArithOp, CastTo, ColumnExpr, Computed, DateField, Type, Value};
 use wcol_parquet::physical_type;
 
 /// One column chunk from cached footer metadata.
@@ -217,6 +217,20 @@ impl ParquetMetadataCatalog {
             ColumnExpr::MinuteOfHour { seconds } => {
                 (min_known(column(seconds).1, Some(60)), Some((0, 59)))
             }
+            ColumnExpr::DatePart {
+                column: id, field, ..
+            } => {
+                let range = match field {
+                    DateField::Year => None,
+                    DateField::Month => Some((1, 12)),
+                    DateField::Day => Some((1, 31)),
+                    DateField::Hour => Some((0, 23)),
+                    DateField::Minute | DateField::Second => Some((0, 59)),
+                };
+                let values = range.map(|(min, max)| (max - min + 1) as u64);
+                (min_known(column(id).1, values), range)
+            }
+            ColumnExpr::DateTrunc { column: id, .. } => (column(id).1, None),
             ColumnExpr::ByteLength { text } | ColumnExpr::CharLength { text } => {
                 (column(text).1, None)
             }

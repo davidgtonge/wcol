@@ -4,7 +4,7 @@
 //! grouped query, or in an expression, is refused.
 
 use super::super::{AggFn, Expr, FrameBound, Window, WindowFrame};
-use super::{output_name, print_of, Columns, PlanError};
+use super::{output_name, Columns, PlanError};
 use wcol_data::catalog::ColumnKind;
 use wcol_exec::program::types::{self, AggKind, Frame, SortKey, SortTarget, WindowFunction};
 use wcol_exec::tasks::finalise::json::Print;
@@ -37,8 +37,7 @@ pub(super) fn plan_window(
                 arg => Some(cols.resolve(arg)?),
             };
             let number = column.is_some_and(|id| {
-                cols.kind(id) == Some(ColumnKind::Number)
-                    && print_of(id, cols.table) == Print::Plain
+                cols.kind(id) == Some(ColumnKind::Number) && cols.print(id) == Print::Plain
             });
             let kind = match (func, column) {
                 (AggFn::Count, None) => AggKind::CountStar,

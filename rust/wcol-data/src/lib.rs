@@ -6,6 +6,7 @@
 
 pub mod batch;
 pub mod catalog;
+pub mod date;
 pub mod dictionary_frame;
 pub mod error;
 pub mod mask;

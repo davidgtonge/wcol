@@ -120,6 +120,7 @@ impl<'a> PlanCursor<'a> {
             0 => Ok(TimeUnit::Millis),
             1 => Ok(TimeUnit::Micros),
             2 => Ok(TimeUnit::Nanos),
+            3 => Ok(TimeUnit::Seconds),
             _ => Err(WcolError::from("time unit is invalid")),
         };
         Ok(match self.u8()? {
@@ -197,6 +198,7 @@ fn encode_logical(out: &mut Vec<u8>, logical: Logical) {
         TimeUnit::Millis => 0u8,
         TimeUnit::Micros => 1,
         TimeUnit::Nanos => 2,
+        TimeUnit::Seconds => 3,
     };
     match logical {
         Logical::None => out.push(0),
@@ -309,6 +311,10 @@ mod tests {
                 unit: TimeUnit::Millis,
                 utc: false,
             },
+            Logical::Timestamp {
+                unit: TimeUnit::Seconds,
+                utc: false,
+            },
             Logical::Other(-2),
         ]
         .into_iter()
@@ -317,10 +323,10 @@ mod tests {
         let mut wire = Vec::new();
         encode_catalog(&mut wire, &catalog);
         assert_eq!(PlanCursor::new(&wire).catalog().unwrap(), catalog);
-        // A unit past NANOS is no unit.
+        // A unit past SECONDS is no unit.
         let timestamp = [13, 0, 0, 3, 0, b'a', b'.', b'b'];
         let at = wire.windows(8).position(|w| w == timestamp).unwrap();
-        wire[at + 1] = 3;
+        wire[at + 1] = 4;
         assert!(PlanCursor::new(&wire).catalog().is_err());
     }
 }

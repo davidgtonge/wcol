@@ -168,7 +168,7 @@ fn what_a_typed_value_does_not_mean_is_refused() {
         "SELECT MAX(dec - 2) FROM t",
         "SELECT d + 1, COUNT(*) FROM t GROUP BY d + 1",
         "SELECT LENGTH(u), COUNT(*) FROM t GROUP BY LENGTH(u)",
-        "SELECT DATE_TRUNC('minute', ts), COUNT(*) FROM t GROUP BY DATE_TRUNC('minute', ts)",
+        "SELECT DATE_TRUNC('minute', ts) + 1, COUNT(*) FROM t GROUP BY 1",
         "SELECT COUNT(*) FROM t WHERE u LIKE 'a%'",
         "SELECT COUNT(*) FROM t WHERE u ILIKE 'a%'",
         "SELECT COUNT(*) FROM t WHERE u GLOB 'a*'",
@@ -195,6 +195,63 @@ fn what_a_typed_value_does_not_mean_is_refused() {
          SUM(n) > 2 ORDER BY MAX(d)",
     )
     .unwrap();
+}
+
+/// EXTRACT gives a date's or time's field as an integer, and DATE_TRUNC its start as a
+/// TIMESTAMP of the same unit, or of seconds of a DATE; of a TIME or a plain integer they are
+/// refused, but the minute of integer seconds, as ClickBench reads them.
+#[test]
+fn dates_and_times_give_their_fields_and_starts() {
+    let (planned, output) = plan(
+        "SELECT EXTRACT(HOUR FROM ts) AS h, DATE_TRUNC('day', d) AS day, \
+         MIN(DATE_TRUNC('month', ts)), COUNT(*) FROM t GROUP BY h, day",
+    )
+    .unwrap();
+    let micros = Ticks::Of(TimeUnit::Micros);
+    let exprs: Vec<_> = planned.computed.iter().map(|c| c.expr.clone()).collect();
+    assert_eq!(
+        exprs,
+        [
+            ColumnExpr::DatePart {
+                column: TS,
+                field: DateField::Hour,
+                ticks: micros,
+            },
+            ColumnExpr::DateTrunc {
+                column: D,
+                field: DateField::Day,
+                ticks: Ticks::Days,
+            },
+            ColumnExpr::DateTrunc {
+                column: TS,
+                field: DateField::Month,
+                ticks: micros,
+            },
+        ]
+    );
+    let prints: Vec<_> = output.iter().map(|item| item.print).collect();
+    let timestamp = |unit| Print::Timestamp { unit, utc: false };
+    assert_eq!(
+        prints,
+        [
+            Print::Plain,
+            timestamp(TimeUnit::Seconds),
+            timestamp(TimeUnit::Micros),
+            Print::Plain
+        ]
+    );
+    let (planned, _) = plan("SELECT EXTRACT(MINUTE FROM n), COUNT(*) FROM t GROUP BY 1").unwrap();
+    assert_eq!(
+        planned.computed[0].expr,
+        ColumnExpr::MinuteOfHour { seconds: 6 }
+    );
+    for sql in [
+        "SELECT EXTRACT(HOUR FROM n) FROM t",
+        "SELECT EXTRACT(HOUR FROM t) FROM t",
+        "SELECT DATE_TRUNC('week', ts) FROM t",
+    ] {
+        assert!(matches!(plan(sql), Err(PlanError::Unsupported(_))), "{sql}");
+    }
 }
 
 /// A key, a column, and a SUM, AVG, MIN or MAX print as their column; a count plainly.

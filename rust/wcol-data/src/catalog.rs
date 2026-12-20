@@ -51,15 +51,18 @@ pub enum Logical {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TimeUnit {
+    /// Only a source's declared `TIMESTAMP_S`: no Parquet type counts seconds.
+    Seconds,
     Millis,
     Micros,
     Nanos,
 }
 
 impl TimeUnit {
-    /// The decimal digits of a second it counts: 3, 6 or 9.
+    /// The decimal digits of a second it counts: 0, 3, 6 or 9.
     pub fn digits(self) -> u8 {
         match self {
+            Self::Seconds => 0,
             Self::Millis => 3,
             Self::Micros => 6,
             Self::Nanos => 9,
@@ -69,6 +72,7 @@ impl TimeUnit {
     /// The unit counting `digits` decimal digits of a second.
     pub fn of_digits(digits: u8) -> Option<Self> {
         match digits {
+            0 => Some(Self::Seconds),
             3 => Some(Self::Millis),
             6 => Some(Self::Micros),
             9 => Some(Self::Nanos),
@@ -80,6 +84,7 @@ impl TimeUnit {
 impl core::fmt::Display for TimeUnit {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str(match self {
+            Self::Seconds => "SECONDS",
             Self::Millis => "MILLIS",
             Self::Micros => "MICROS",
             Self::Nanos => "NANOS",

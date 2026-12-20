@@ -278,7 +278,8 @@ jobs:
           [ ! -d "$CB/polars/myenv" ] || "$CB/polars/myenv/bin/pip" freeze > "$OUT/polars-freeze.txt"
       - name: native_bench
         id: native_bench
-        if: contains(inputs.engines, 'wcol') && inputs.mode == 'clickbench'
+        # In matrix mode the runner reads WCOL's spill counters from it.
+        if: contains(inputs.engines, 'wcol')
         working-directory: rust
         run: |
           cargo build --release --locked -p wcol --features native,alloc-track-native --bin native_bench
@@ -327,7 +328,8 @@ jobs:
           npm ci
           npx tsx scripts/matrix/run.ts --data "$CB/hits.parquet" --dataset hits --clickbench "$CB" --work "$RUNNER_TEMP/matrix" \
             --engines "$MATRIX_ENGINES" --cpus "$MATRIX_CPUS" --memory "$MATRIX_MEMORY" --timeout 300 --wait-minutes 0 \
-            --wcol "$CB/wcol/native_run" --wcol-commit "$WCOL_REF" --duckdb /opt/duckdb/duckdb --clickhouse "$CB/clickhouse-parquet/clickhouse" \
+            --wcol "$CB/wcol/native_run" --wcol-commit "$WCOL_REF" \
+            $([ -x "$RUNNER_TEMP/native_bench" ] && echo --wcol-bench "$RUNNER_TEMP/native_bench") --duckdb /opt/duckdb/duckdb --clickhouse "$CB/clickhouse-parquet/clickhouse" \
             --host "github-${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}" \
             --out "$OUT/results/github-${{ matrix.arch }}-$GITHUB_RUN_ID.jsonl" 2>&1 | tee "$OUT/matrix.log"
       - name: Matrix report

@@ -11,7 +11,8 @@ npm run matrix:import -- <run id>...        # records from earlier GitHub Action
 scripts/matrix/setup.sh <prefix>            # engines, ClickBench's scripts, Node, on a Linux box
 npm run matrix:run -- --data hits.parquet --dataset hits --cpus 4 --memory 256MiB,1GiB,8GiB \
   --clickbench <prefix>/clickbench --work <dir> --wcol <prefix>/wcol/<commit>/native_run \
-  --wcol-commit <commit> --duckdb <prefix>/duckdb/v2.0.1/duckdb \
+  --wcol-commit <commit> --wcol-bench <prefix>/wcol/<commit>/native_bench \
+  --duckdb <prefix>/duckdb/v2.0.1/duckdb \
   --clickhouse <prefix>/clickhouse/26.12.1.2964/clickhouse
 ```
 
@@ -82,6 +83,14 @@ Three memories are recorded, distinct:
 Spill: the peak size of the spill directory (polled), and the bytes the engine's processes wrote
 to storage (`/proc/<pid>/io`), per try. The bytes read back cannot be told apart from reads of the
 data file, so they are not recorded.
+
+The engine's own spill counters (schema 2, `engine_spill_*`): for WCOL, given `--wcol-bench`, one
+more run of each query that ran, after its tries and untimed, through `native_bench` from the same
+commit in a fresh cgroup with the same limits, threads, scans and budget. It records the bytes its
+reducers wrote to spill runs and read back, the runs written, and the partitions that filled the
+table when read back and were split again (`SpillStats::split`): spill amplification, which the
+spill directory's size does not show. `null` for an engine that does not count them, a record
+from before schema 2, or a spill run that did not finish.
 
 ## Method
 

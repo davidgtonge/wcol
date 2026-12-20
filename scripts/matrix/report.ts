@@ -13,7 +13,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { ROOT } from "../harness.ts";
 import { CHARTS, cpuLabel } from "./charts.ts";
-import { parseResults, QUERIES, type Result, type Status } from "./schema.ts";
+import { hotMs, parseResults, QUERIES, type Result, type Status } from "./schema.ts";
 import { pointsOf, speedups, type Point } from "./summary.ts";
 import { bytes, ENGINE_ORDER, seconds } from "./svg.ts";
 
@@ -115,6 +115,41 @@ function glance(group: readonly Point[]): string[] {
   });
 }
 
+/** The engine's own spill counters (schema 2), for each query that wrote spill runs: how much it
+ * wrote and read back for its time, and how often a partition read back split again. */
+function spillCounters(group: readonly Point[]): string[] {
+  const rows = group
+    .flatMap(({ label, memory_bytes: memory, records }) =>
+      memory === null ? [] : records.flatMap((record) => (record.engine_spill_written_bytes ?? 0) > 0 ? [{ label, memory, record, written: record.engine_spill_written_bytes ?? 0 }] : []),
+    )
+    .sort((a, b) => a.label.localeCompare(b.label) || a.memory - b.memory || a.record.query - b.record.query);
+  if (rows.length === 0) return [];
+  return [
+    "**Spill amplification**: the engine's own spill counters, from one more run of each query that ran in the same limits",
+    "(written and read back by its reducers, runs written, and partitions that filled the table when read back and split again).",
+    "",
+    "| Engine | Memory | Query | Hot | Written | Read back | Runs | Splits | Spill directory peak |",
+    "|---|--:|--:|--:|--:|--:|--:|--:|--:|",
+    ...rows.map(({ label, memory, record, written }) => {
+      const hot = hotMs(record);
+      return `| ${[
+        label,
+        bytes(memory),
+        `Q${record.query}`,
+        hot === null ? "" : seconds(hot),
+        bytes(written),
+        bytes(record.engine_spill_read_bytes ?? 0),
+        String(record.engine_spill_runs ?? ""),
+        String(record.engine_spill_splits ?? ""),
+        record.spill_peak_bytes === null ? "" : bytes(record.spill_peak_bytes),
+      ]
+        .map(cell)
+        .join(" | ")} |`;
+    }),
+    "",
+  ];
+}
+
 const notesOf = (section: string): string[] => {
   const file = path.join(resultsDir, `${section}.md`);
   return fs.existsSync(file) ? [fs.readFileSync(file, "utf8").trim(), ""] : [];
@@ -148,6 +183,7 @@ for (const section of sections) {
     ...charts.map((chart) => `![${chart.title}](charts/${section}/${chart.name}.svg)\n`),
     ...table(group),
     "",
+    ...spillCounters(group),
   );
 }
 

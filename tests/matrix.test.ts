@@ -9,6 +9,7 @@ import { oracleFor } from "../scripts/clickbench-oracle.ts";
 import { canonical, parseCsv, parseTsv, verdict } from "../scripts/matrix/answers.ts";
 import { CHARTS, chartA } from "../scripts/matrix/charts.ts";
 import { envOf, statusOf } from "../scripts/matrix/ci-results.ts";
+import { wcolSpillOf } from "../scripts/matrix/engines.ts";
 import { budgetOf, cpuList, cpusFor, memoryOf, queriesOf, rotate, statusOfTries, type Core, type Try } from "../scripts/matrix/plan.ts";
 import { parseResult, QUERIES, SCHEMA_VERSION, type Result } from "../scripts/matrix/schema.ts";
 import { pointsOf, speedups } from "../scripts/matrix/summary.ts";
@@ -56,6 +57,10 @@ function record(over: Partial<Result>): Result {
     spill_written_bytes: 0,
     spill_read_bytes: null,
     spill_peak_bytes: 0,
+    engine_spill_written_bytes: null,
+    engine_spill_read_bytes: null,
+    engine_spill_runs: null,
+    engine_spill_splits: null,
     load_before: [0, 0, 0],
     load_after: [0, 0, 0],
     runner_jobs: 0,
@@ -166,6 +171,22 @@ describe("matrix records", () => {
     assert.throws(() => parseResult(JSON.stringify({ ...record({}), schema: 0 }), "t"), /schema 0/);
     assert.throws(() => parseResult(JSON.stringify({ ...record({}), foreign_cpu_cores: "x" }), "t"), /foreign_cpu_cores/);
     assert.throws(() => parseResult(JSON.stringify(record({ status: "ok", cold_ms: null, hot_runs_ms: [null] })), "t"), /no time/);
+  });
+
+  it("reads a version 1 record with no engine spill counters", () => {
+    const { engine_spill_written_bytes: _w, engine_spill_read_bytes: _r, engine_spill_runs: _n, engine_spill_splits: _s, ...old } = record({});
+    const read = parseResult(JSON.stringify({ ...old, schema: 1 }), "t");
+    assert.equal(read.schema, SCHEMA_VERSION);
+    assert.equal(read.engine_spill_splits, null);
+  });
+
+  it("takes WCOL's spill counters from native_bench's first run", () => {
+    const volume = (runs: number, bytes: number) => ({ runs, records: 0, bytes });
+    const spill = { spilled: volume(12, 4096), read: volume(30, 8192), split: 929 };
+    const line = JSON.stringify({ status: "ok", runs: [{ pipeline: { reduce: { spill } } }], name: "query" });
+    assert.deepEqual(wcolSpillOf(`${line}\n`), { written: 4096, read: 8192, runs: 12, splits: 929 });
+    assert.equal(wcolSpillOf(JSON.stringify({ status: "refused", why: "over budget" })), null);
+    assert.equal(wcolSpillOf(""), null);
   });
 
   it("names an imported failure's status from its message", () => {

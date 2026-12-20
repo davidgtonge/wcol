@@ -182,8 +182,9 @@ each engine's own default on the whole machine, as on ClickBench).
 - **Mode `matrix`.** The same job, engines and dataset, measured by the resource matrix
   (docs/matrix.md) instead of ClickBench's driver: `scripts/matrix/run.ts` runs each query under a
   hard cgroup limit at each of the `cpus` and `memory` given (WCOL, DuckDB and ClickHouse), checks
-  every answer against DuckDB's, and writes its records, charts and report (`results/`,
-  `report/`, also the run's summary). `scripts/matrix/import.ts` reads either mode's artifact.
+  every answer against DuckDB's, records WCOL's own spill counters from `native_bench` (built in
+  both modes), and writes its records, charts and report (`results/`, `report/`, also the run's
+  summary). `scripts/matrix/import.ts` reads either mode's artifact.
 
 ## Durations
 

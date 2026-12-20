@@ -6,7 +6,8 @@
 # - wcol: `native_run` (the ClickBench entry's binary, `--features native`) built in release,
 #   from WCOL_SRC (a checkout, as on CI) or else from WCOL_REF fetched into <prefix>/wcol-src
 #   and deleted after; with the toolchain rust/rust-toolchain.toml pins, installed under
-#   <prefix>/rust if there is no cargo. The binary goes to <prefix>/wcol/<commit>/native_run.
+#   <prefix>/rust if there is no cargo. The binary goes to <prefix>/wcol/<commit>/native_run, and
+#   beside it `native_bench`, whose spill counters the runner records (`--wcol-bench`).
 # - duckdb: the official CLI release DUCKDB_VERSION (v2.0.1, the version ClickBench publishes),
 #   checked by SHA-256, to <prefix>/duckdb/<version>/duckdb.
 # - clickhouse: the release CLICKHOUSE_VERSION (26.12.1.2964), checked by SHA-256, to
@@ -63,7 +64,7 @@ install_wcol() {
         fetched=yes
     fi
     commit=$(git -C "$src" rev-parse HEAD)
-    [ -x "$prefix/wcol/$commit/native_run" ] && { echo "wcol $commit: built"; return; }
+    [ -x "$prefix/wcol/$commit/native_run" ] && [ -x "$prefix/wcol/$commit/native_bench" ] && { echo "wcol $commit: built"; return; }
     # A shared machine's own toolchain is left alone: one under the prefix, unless RUSTUP_HOME
     # and CARGO_HOME name another (CI's).
     if [ -z "${RUSTUP_HOME:-}" ]; then
@@ -73,9 +74,10 @@ install_wcol() {
     fi
     export PATH=$CARGO_HOME/bin:$PATH
     rustup toolchain install "$(sed -n 's/^channel = "\(.*\)"/\1/p' "$src/rust/rust-toolchain.toml")" --profile minimal
-    (cd "$src/rust" && nice cargo build --release --locked -p wcol --features native --bin native_run)
+    (cd "$src/rust" && nice cargo build --release --locked -p wcol --features native --bin native_run &&
+        nice cargo build --release --locked -p wcol --features native,alloc-track-native --bin native_bench)
     mkdir -p "$prefix/wcol/$commit"
-    cp "$src/rust/target/release/native_run" "$prefix/wcol/$commit/native_run"
+    cp "$src/rust/target/release/native_run" "$src/rust/target/release/native_bench" "$prefix/wcol/$commit/"
     [ "$fetched" = no ] || rm -rf "$src"
     echo "wcol $commit: $prefix/wcol/$commit/native_run"
 }

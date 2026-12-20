@@ -5,6 +5,7 @@
  *
  *   node scripts/matrix/run.ts --data hits.parquet --dataset hits --clickbench <ClickBench checkout>
  *     --work <dir> [--engines wcol,duckdb,clickhouse] [--wcol <native_run>] [--wcol-commit <sha>]
+ *     [--wcol-bench <native_bench>]
  *     [--duckdb <duckdb>] [--clickhouse <clickhouse>] [--cpus 4] [--memory 1GiB,2GiB]
  *     [--queries 0-42] [--tries 3] [--timeout 600] [--budget-fraction 0.75] [--out <file.jsonl>]
  *     [--host <name>] [--max-foreign-cores 0.5] [--wait-minutes 30] [--min-free-gib 10]
@@ -31,7 +32,7 @@ import { ROOT } from "../harness.ts";
 import { launcher, type Usage } from "../launch.ts";
 import { verdict } from "./answers.ts";
 import { create, delegated, inScope, remove, sample, totals } from "./cgroup.ts";
-import { specsOf, type Invocation, type Settings, type Spec } from "./engines.ts";
+import { specsOf, type EngineSpill, type Invocation, type Settings, type Spec } from "./engines.ts";
 import { reference } from "./reference.ts";
 import { budgetOf, cpuList, cpusFor, enginesOf, memoryOf, queriesOf, rotate, statusOfTries, type Core, type Try } from "./plan.ts";
 import type { Correctness, Methodology, Result } from "./schema.ts";
@@ -82,6 +83,7 @@ const specs = specsOf(
     dataset,
     wcol: path.resolve(arg("wcol", "")),
     wcolCommit: args.get("wcol-commit") ?? null,
+    wcolBench: args.has("wcol-bench") ? path.resolve(arg("wcol-bench")) : null,
     duckdb: path.resolve(arg("duckdb", "")),
     clickhouse: path.resolve(arg("clickhouse", "")),
     clickhousePort: Number(arg("clickhouse-port", "29000")),
@@ -387,6 +389,7 @@ async function measure(spec: Spec, config: Config, query: number, startupMs: num
       why = `${JSON.stringify(first.rows).slice(0, 300)}`;
     }
   }
+  const engineSpill = spec.spill !== undefined && first !== undefined ? await spillCounters(spec.spill, config, query, sql, log) : null;
   fs.appendFileSync(path.join(logs, "tries.jsonl"), JSON.stringify({ engine: spec.engine, query, vcpus: config.vcpus, limit: config.limit, log }) + "\n");
   const ms = (one: Try | undefined) => (one?.kind === "ok" ? Math.round(one.ms * 1000) / 1000 : null);
   const methodology: Methodology = { enforcement: "cgroup", timing: "clickbench", tries, cold: "evicted", page_cache: "charged", notes: `${NOTES} A try is stopped at ${timeoutMs / 1000} s.` };
@@ -428,12 +431,39 @@ async function measure(spec: Spec, config: Config, query: number, startupMs: num
     spill_written_bytes: usages.length === 0 ? null : Math.round(usages.reduce((sum, usage) => sum + usage.diskWrittenBytes, 0) / Math.max(1, outcomes.filter((one) => one.kind !== "skipped").length)),
     spill_read_bytes: null,
     spill_peak_bytes: seen.spill,
+    engine_spill_written_bytes: engineSpill?.written ?? null,
+    engine_spill_read_bytes: engineSpill?.read ?? null,
+    engine_spill_runs: engineSpill?.runs ?? null,
+    engine_spill_splits: engineSpill?.splits ?? null,
     load_before: loadBefore,
     load_after: loadAfter,
     runner_jobs: jobs,
     foreign_cpu_cores: foreign.cores,
     disturbed: jobs > 0 || competed(foreign),
   };
+}
+
+/** The engine's own spill counters from one more run of a query that ran, untimed and after the
+ * measurement, in a fresh cgroup with the same limits; `null` if that run did not finish. Its
+ * engine may run the query twice (an older WCOL build counts its allocations first), so it has
+ * twice a try's time. */
+async function spillCounters(spill: NonNullable<Spec["spill"]>, config: Config, query: number, sql: string, log: unknown[]): Promise<EngineSpill | null> {
+  const cgroup = create(root, `q${query}-spill`, { memoryMax: config.limit, cpus: config.cpus });
+  const dir = config.settings.spill;
+  fs.rmSync(dir, { recursive: true, force: true });
+  fs.mkdirSync(dir, { recursive: true });
+  const seen = watch(cgroup, dir);
+  const ran = await start(cgroup, spill.query(sql, config.settings), 2 * timeoutMs).done;
+  seen.stop();
+  remove(cgroup);
+  fs.rmSync(dir, { recursive: true, force: true });
+  log.push({ spill_run: true, status: ran.status, wall_ms: Math.round(ran.wallMs), stopped: seen.stopped, stderr: ran.stderr.slice(-2000) });
+  if (ran.status !== 0 || ran.timedOut || seen.stopped !== null) return null;
+  try {
+    return spill.parse(ran.stdout);
+  } catch {
+    return null;
+  }
 }
 
 /** Wait for no other CI job and under `--max-foreign-cores` of CPU used outside the runner over
@@ -486,7 +516,11 @@ for (const vcpus of vcpuCounts) {
         console.log(
           `  Q${query} ${spec.engine.padEnd(10)} ${result.status}${result.correctness ? ` ${result.correctness}` : ""} ${times} ms` +
             ` peak ${(result.peak_cgroup_memory_bytes! / 2 ** 20).toFixed(0)} MiB (anon ${(result.peak_anon_bytes! / 2 ** 20).toFixed(0)})` +
-            ` spill ${((result.spill_peak_bytes ?? 0) / 2 ** 20).toFixed(0)} MiB elsewhere ${result.foreign_cpu_cores} cores${result.disturbed ? " DISTURBED" : ""}` +
+            ` spill ${((result.spill_peak_bytes ?? 0) / 2 ** 20).toFixed(0)} MiB` +
+            (result.engine_spill_written_bytes === null
+              ? ""
+              : ` (wrote ${(result.engine_spill_written_bytes / 2 ** 20).toFixed(0)} MiB in ${result.engine_spill_runs} runs, read ${((result.engine_spill_read_bytes ?? 0) / 2 ** 20).toFixed(0)} MiB, ${result.engine_spill_splits} splits)`) +
+            ` elsewhere ${result.foreign_cpu_cores} cores${result.disturbed ? " DISTURBED" : ""}` +
             (result.why && result.status !== "ok" ? `  ${result.why.replaceAll("\n", " ").slice(0, 160)}` : ""),
         );
       }

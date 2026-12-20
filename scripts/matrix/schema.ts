@@ -14,7 +14,9 @@
  *   `max_memory_usage`), which it enforces on itself, and its own count of what it used.
  */
 
-export const SCHEMA_VERSION = 1;
+/** 2 added the engine's own spill counters (`engine_spill_*`); a version 1 record reads with
+ * them `null`. */
+export const SCHEMA_VERSION = 2;
 export const QUERIES = 43;
 
 export const ENGINES = ["wcol", "duckdb", "clickhouse", "polars", "datafusion"] as const;
@@ -118,6 +120,14 @@ export type Result = {
   readonly spill_written_bytes: number | null;
   readonly spill_read_bytes: number | null;
   readonly spill_peak_bytes: number | null;
+  /** The engine's own spill counters, from a run apart from the timed tries in the same limits
+   * (WCOL: `native_bench`'s, summed over its reducers): bytes written to runs and read back,
+   * runs written, and partitions that filled the table when read back and were split again.
+   * `null` where the engine does not count them, or that run did not finish. */
+  readonly engine_spill_written_bytes: number | null;
+  readonly engine_spill_read_bytes: number | null;
+  readonly engine_spill_runs: number | null;
+  readonly engine_spill_splits: number | null;
   /** The 1, 5 and 15 minute load averages before the query's first try and after its last. */
   readonly load_before: readonly number[] | null;
   readonly load_after: readonly number[] | null;
@@ -147,18 +157,26 @@ const NUMBER_OR_NULL = [
   "spill_written_bytes",
   "spill_read_bytes",
   "spill_peak_bytes",
+  "engine_spill_written_bytes",
+  "engine_spill_read_bytes",
+  "engine_spill_runs",
+  "engine_spill_splits",
   "runner_jobs",
   "foreign_cpu_cores",
 ] as const;
 const STRING = ["run", "date", "host", "cpu_model", "dataset", "engine_version", "flags"] as const;
 
 /** A record read from a results file, checked once here: a line of another shape, or of
- * another schema version, is an error, never skipped. */
+ * another schema version, is an error, never skipped; a version 1 record is read as version 2. */
 export function parseResult(text: string, where: string): Result {
-  const value = JSON.parse(text) as Record<string, unknown>;
+  const read = JSON.parse(text) as Record<string, unknown>;
   const fail = (why: string): never => {
     throw new Error(`${where}: ${why}`);
   };
+  const value =
+    read.schema === 1
+      ? { ...read, schema: SCHEMA_VERSION, engine_spill_written_bytes: null, engine_spill_read_bytes: null, engine_spill_runs: null, engine_spill_splits: null }
+      : read;
   if (value.schema !== SCHEMA_VERSION) fail(`schema ${String(value.schema)}, not ${SCHEMA_VERSION}`);
   for (const key of STRING) if (typeof value[key] !== "string") fail(`${key} is not a string`);
   for (const key of NUMBER_OR_NULL) if (value[key] !== null && typeof value[key] !== "number") fail(`${key} is not a number or null`);

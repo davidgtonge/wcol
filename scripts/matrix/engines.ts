@@ -65,7 +65,27 @@ export type Spec = {
     readonly ready: () => boolean;
     readonly pidFile: string;
   };
+  /** A run apart from the timed tries, in the same limits, that reports the engine's own spill
+   * counters (`EngineSpill`): for an engine that has one. */
+  readonly spill?: {
+    readonly query: (sql: string, settings: Settings) => Invocation;
+    readonly parse: (stdout: string) => EngineSpill | null;
+  };
 };
+
+/** The engine's own spill counters for a query (schema.ts, `engine_spill_*`). */
+export type EngineSpill = { readonly written: number; readonly read: number; readonly runs: number; readonly splits: number };
+
+/** WCOL's spill counters from `native_bench`'s line for one query: its first run's, summed over
+ * its reducers; `null` if the query did not run. */
+export function wcolSpillOf(stdout: string): EngineSpill | null {
+  const line = stdout.trim().split("\n").pop();
+  if (line === undefined || line === "") return null;
+  type Volume = { bytes: number; runs: number };
+  const report = JSON.parse(line) as { status?: string; runs?: { pipeline?: { reduce?: { spill?: { spilled: Volume; read: Volume; split: number } } } }[] };
+  const spill = report.status === "ok" ? report.runs?.[0]?.pipeline?.reduce?.spill : undefined;
+  return spill === undefined ? null : { written: spill.spilled.bytes, read: spill.read.bytes, runs: spill.spilled.runs, splits: spill.split };
+}
 
 /** Where the engines are: each one's binary, a ClickBench checkout, and the work directory. */
 export type Places = {
@@ -76,6 +96,8 @@ export type Places = {
   readonly wcol: string;
   /** The commit `wcol` was built from, if known; else its version is `native_run --version`'s. */
   readonly wcolCommit: string | null;
+  /** `native_bench` from the same commit, for WCOL's spill counters; `null`: not recorded. */
+  readonly wcolBench: string | null;
   readonly duckdb: string;
   readonly clickhouse: string;
   readonly clickhousePort: number;
@@ -107,12 +129,41 @@ function wcol(places: Places, root: string): Spec {
       cwd: places.work,
       env: { TMPDIR: settings.spill },
     }),
+    spill: spillRun(places, places.wcolBench),
     parse: (status, stdout, stderr) => {
       const ms = /([\d.]+) ms, /.exec(stderr)?.[1];
       if (status !== 0 || ms === undefined) return { ok: false, why: tail(stderr) || `exit ${status}` };
       const answer = JSON.parse(stdout) as { rows: unknown[][]; truncated?: boolean };
       return { ok: true, ms: Number(ms), rows: answer.rows.map((row) => row.map((value) => (value === null ? "null" : String(value)))) };
     },
+  };
+}
+
+/** WCOL's spill run: `native_bench` on one query, with `native_run`'s threads, scans and budget.
+ * A build that has `--timing` runs it alone; an older one counts its allocations in a run first. */
+function spillRun(places: Places, bench: string | null): Spec["spill"] {
+  if (bench === null) return undefined;
+  const usage = spawnSync(bench, [], { encoding: "utf8" });
+  const timing = /--timing/.test(`${usage.stdout}${usage.stderr}`);
+  return {
+    query: (sql, settings) => ({
+      command: bench,
+      args: [
+        places.data,
+        "--runs",
+        "1",
+        ...(timing ? ["--timing"] : []),
+        "--threads",
+        String(settings.threads),
+        "--nodes",
+        String(settings.threads),
+        ...(settings.budget === null ? [] : ["--memory", String(settings.budget)]),
+      ],
+      input: `${JSON.stringify({ name: "query", sql: sql.trim().replace(/;$/, "") })}\n`,
+      cwd: places.work,
+      env: { TMPDIR: settings.spill },
+    }),
+    parse: wcolSpillOf,
   };
 }
 

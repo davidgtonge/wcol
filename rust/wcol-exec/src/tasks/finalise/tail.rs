@@ -4,16 +4,19 @@
 //! coordinator's slot, client JSON.
 //!
 //! Batches go through the steps as they are pushed: a limit counts its rows across them, and a
-//! sort holds them all until the end. So does a late read's join, which puts its column groups'
-//! rows back together by row id. A merge's final values take its leading sort and limit
-//! ([`GroupOrder`](super::values::GroupOrder)) and push their rows in one batch; rows come a
-//! slot's batches at a time. A stream holds no more than a frame, so its tail may only project.
+//! sort holds them all until the end. So do a window, and a late read's join, which puts its
+//! column groups' rows back together by row id. A merge's final values take its leading sort
+//! and limit ([`GroupOrder`](super::values::GroupOrder)) and push their rows in one batch; rows
+//! come a slot's batches at a time. A stream holds no more than a frame, so its tail may only
+//! project.
 
 use std::collections::HashSet;
 
 use crate::kernels::project::ProjectOp;
 use crate::kernels::sort::RowSortKey;
 use crate::kernels::sort::{rows_by_id, sort_rows, SORT_ROW_BYTES};
+use crate::kernels::window::{window_rows, WINDOW_ROW_BYTES};
+use crate::program::types::Window;
 use crate::tasks::finalise::coordinator::export_sink_columns;
 use crate::tasks::finalise::coordinator::CoordinatorStep;
 use wcol_data::{DictionaryValues, OwnedWcolBatch};
@@ -68,6 +71,11 @@ enum Step {
         keys: Vec<RowSortKey>,
         held: Vec<OwnedWcolBatch>,
     },
+    /// The rows pushed so far, held until the end, then each with a column for each window.
+    Window {
+        windows: Vec<Window>,
+        held: Vec<OwnedWcolBatch>,
+    },
     /// The rows pushed so far, held until the end, then the rows `ids` names in that order.
     RowsById {
         row_id: u32,
@@ -104,6 +112,7 @@ impl Tail {
                     ProjectOp::from_columns(columns.clone()).map_err(failed)?,
                 )),
                 CoordinatorStep::Sort(_)
+                | CoordinatorStep::Window(_)
                 | CoordinatorStep::Limit { .. }
                 | CoordinatorStep::RowsById { .. }
                     if streamed =>
@@ -116,6 +125,10 @@ impl Tail {
                         .map(RowSortKey::of)
                         .collect::<Result<_, _>>()
                         .map_err(failed)?,
+                    held: Vec::new(),
+                }),
+                CoordinatorStep::Window(windows) => tail.steps.push(Step::Window {
+                    windows: windows.clone(),
                     held: Vec::new(),
                 }),
                 CoordinatorStep::RowsById { row_id, ids } => tail.steps.push(Step::RowsById {
@@ -170,7 +183,7 @@ impl Tail {
             let step = &mut self.steps[at];
             if step.holds() {
                 let counted = &mut self.counted;
-                self.held += hold_bytes(&batch, |dictionary| {
+                self.held += step.hold_bytes(&batch, |dictionary| {
                     counted.insert(dictionary.entries.place())
                 });
             }
@@ -202,6 +215,8 @@ impl Tail {
             let rows = match &mut self.steps[at] {
                 Step::Sort { held, .. } if held.is_empty() => continue,
                 Step::Sort { keys, held } => sort_rows(&std::mem::take(held), keys),
+                Step::Window { held, .. } if held.is_empty() => continue,
+                Step::Window { windows, held } => window_rows(&std::mem::take(held), windows),
                 // Even with nothing held: every row it names must have been read back.
                 Step::RowsById { row_id, ids, held } => {
                     rows_by_id(&std::mem::take(held), *row_id, ids)
@@ -213,10 +228,10 @@ impl Tail {
             // later step counts its own anew. `held` keeps what the released ones needed.
             self.counted.clear();
             let next = at + 1;
-            if self.steps[next..].iter().any(Step::holds) {
+            if let Some(holder) = self.steps[next..].iter().find(|step| step.holds()) {
                 let counted = &self.counted;
                 let needs = self.held
-                    + hold_bytes(&rows, |dictionary| {
+                    + holder.hold_bytes(&rows, |dictionary| {
                         !counted.contains(&dictionary.entries.place())
                     });
                 self.ending = Ending::At {
@@ -246,7 +261,23 @@ impl Tail {
 impl Step {
     /// Whether it holds its rows until the end.
     fn holds(&self) -> bool {
-        matches!(self, Step::Sort { .. } | Step::RowsById { .. })
+        matches!(
+            self,
+            Step::Sort { .. } | Step::Window { .. } | Step::RowsById { .. }
+        )
+    }
+
+    /// What it holding `batch` until the end adds ([`hold_bytes`]), with a window's values.
+    fn hold_bytes(
+        &self,
+        batch: &OwnedWcolBatch,
+        new: impl FnMut(&DictionaryValues) -> bool,
+    ) -> usize {
+        let values = match self {
+            Step::Window { windows, .. } => windows.len() * WINDOW_ROW_BYTES,
+            _ => 0,
+        };
+        hold_bytes(batch, new) + batch.row_count() * values
     }
 
     /// The rows `batch` passes on, or none while a sort holds them.
@@ -258,7 +289,7 @@ impl Step {
                     .project(&batch.view_with(&mut columns), None)
                     .map(Some)
             }
-            Step::Sort { held, .. } | Step::RowsById { held, .. } => {
+            Step::Sort { held, .. } | Step::Window { held, .. } | Step::RowsById { held, .. } => {
                 held.push(batch);
                 Ok(None)
             }

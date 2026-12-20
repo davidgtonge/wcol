@@ -157,7 +157,7 @@ pub fn rows_by_id(
 
 /// Every row of `batches`, which share their columns, as plain columns with dictionary ids
 /// resolved; whether each row is selected; and the last batch's dictionary scope.
-fn plain_rows<'a>(
+pub(crate) fn plain_rows<'a>(
     batches: impl IntoIterator<Item = &'a OwnedWcolBatch> + Clone,
 ) -> Result<(Vec<PlainCol>, Vec<bool>, u32), String> {
     let rows = batches

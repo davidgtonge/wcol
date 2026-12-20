@@ -63,6 +63,7 @@ fn a_sorted_limited_row_scan_runs_on_every_node_then_one_root() {
     assert_eq!(
         plan.shape,
         Shape::Rows {
+            windows: Vec::new(),
             sort: logical.sort.clone(),
             limit: logical.limit,
             project: None,

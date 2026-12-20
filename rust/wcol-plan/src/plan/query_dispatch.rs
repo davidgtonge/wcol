@@ -15,7 +15,7 @@ use crate::plan::physical_plan::{
 };
 use crate::plan::refusal::Refusal;
 use crate::plan::result::{
-    export_steps, exports_date, finalize_steps, result_columns, row_frames, row_steps,
+    export_steps, exports_date, finalize_steps, result_columns, row_file, row_frames, row_steps,
 };
 use crate::plan::scans::{best_units_first, node_scans, scan_output, top_k_ranges};
 use crate::plan::sql_parser::{
@@ -551,19 +551,23 @@ pub(crate) fn scan_graph(
                 row_group_rows: *row_group_rows,
             };
             let project = project.as_deref();
-            let steps = row_steps(sort, None, project, sink, &plan.columns, catalog(&programs))?;
+            let ids = project.unwrap_or(&plan.columns);
+            let file = row_file(sink, ids, catalog(&programs), &[], columns)?;
+            let steps = row_steps(&[], sort, None, project, file);
             build_range_sort_graph(programs, config, steps, splits.len() as u32 + 1)
         }
         Shape::Rows {
+            windows,
             sort,
             limit,
             project,
             sink,
         } => {
             let programs = scans()?;
-            let catalog = catalog(&programs);
             let project = project.as_deref();
-            let steps = row_steps(sort, *limit, project, *sink, &plan.columns, catalog)?;
+            let ids = project.unwrap_or(&plan.columns);
+            let file = row_file(*sink, ids, catalog(&programs), windows, columns)?;
+            let steps = row_steps(windows, sort, *limit, project, file);
             let root = row_root_program(programs.len() as u32, steps);
             build_row_graph(programs, root, config)
         }

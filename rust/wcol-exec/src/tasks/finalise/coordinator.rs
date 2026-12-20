@@ -6,10 +6,10 @@
 //! The program carries no SQL. Node row frames are merged in node order on one ingress.
 
 use crate::program::codec::{
-    decode_sort_key, encode_sort_key, push_str, push_u32, push_u64, read_list, read_str, read_u32,
-    read_u64, read_u8, LogicalWireError,
+    decode_sort_key, decode_window, encode_sort_key, encode_window, push_str, push_u32, push_u64,
+    read_list, read_str, read_u32, read_u64, read_u8, LogicalWireError,
 };
-use crate::program::types::SortKey;
+use crate::program::types::{SortKey, Window};
 #[cfg(feature = "coordinator")]
 use crate::tasks::finalise::json::{push_result_columns, read_result_columns, ResultColumn};
 
@@ -48,6 +48,8 @@ pub enum CoordinatorStep {
     /// values drop the rest as they land ([`GroupOrder`](super::values::GroupOrder)).
     Keep(u32),
     Sort(Vec<SortKey>),
+    /// Each row with a column for each window, once every row is in (`kernels::window`).
+    Window(Vec<Window>),
     Limit {
         skip: u64,
         fetch: Option<u64>,
@@ -90,6 +92,13 @@ pub fn encode_coordinator_steps(steps: &[CoordinatorStep]) -> Vec<u8> {
                 push_u32(&mut out, keys.len() as u32);
                 for key in keys {
                     encode_sort_key(key, &mut out);
+                }
+            }
+            CoordinatorStep::Window(windows) => {
+                out.push(8);
+                push_u32(&mut out, windows.len() as u32);
+                for window in windows {
+                    encode_window(window, &mut out);
                 }
             }
             CoordinatorStep::Limit { skip, fetch } => {
@@ -193,6 +202,7 @@ fn decode_coordinator_step(bytes: &mut &[u8]) -> Result<CoordinatorStep, Logical
             ids: read_list(bytes, |bytes| Ok(read_u64(bytes)? as i64))?,
         },
         7 => CoordinatorStep::Keep(read_u32(bytes)?),
+        8 => CoordinatorStep::Window(read_list(bytes, decode_window)?),
         #[cfg(feature = "coordinator")]
         6 => CoordinatorStep::Json {
             columns: read_result_columns(bytes)?,

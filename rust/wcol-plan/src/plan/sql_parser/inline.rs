@@ -226,6 +226,10 @@ fn children<'e, 'a>(expr: &'e Expr<'a>) -> Vec<&'e Expr<'a>> {
         } => (branches.iter().flat_map(|(when, then)| [when, then]))
             .chain(otherwise.as_deref())
             .collect(),
+        Expr::Window(window) => std::iter::once(&window.function)
+            .chain(&window.partition)
+            .chain(window.order.iter().map(|item| &item.expr))
+            .collect(),
         Expr::Star
         | Expr::Ident(_)
         | Expr::Qualified { .. }
@@ -290,13 +294,20 @@ fn inline_in<'s, 'a>(
     )
 }
 
-/// Whether `query`, lowered, is merged into its reader: not where it groups its rows or keeps
-/// some of them, which would not be what the reader asked. A step writes such a query's rows
-/// as a table first ([`Nesting::Table`]).
+/// Whether `query`, lowered, is merged into its reader: not where it groups its rows, keeps
+/// some of them or computes windows over them, which would not be what the reader asked: its
+/// filter would run first. A step writes such a query's rows as a table first
+/// ([`Nesting::Table`]).
 fn merges(query: &Query<'_>) -> bool {
     let aggregates = query.select.iter().any(|item| has_aggregate(&item.expr));
     let grouped = !query.group_by.is_empty() || query.having.is_some() || aggregates;
-    !grouped && query.limit.is_none() && query.offset.is_none()
+    let windowed = query.select.iter().any(|item| has_window(&item.expr));
+    !grouped && !windowed && query.limit.is_none() && query.offset.is_none()
+}
+
+/// Whether `expr` holds a window function.
+pub(super) fn has_window(expr: &Expr<'_>) -> bool {
+    matches!(expr, Expr::Window(_)) || children(expr).into_iter().any(has_window)
 }
 
 /// `query`, lowered, as a query its reader merges into itself, its columns renamed `columns`:
@@ -309,7 +320,7 @@ fn merged<'a>(
 ) -> Result<Nested<'a>, PlanError> {
     if !merges(&query) {
         return Err(PlanError::Unsupported(
-            "a CTE or derived table that groups or cuts its rows, outside a query job",
+            "a CTE or derived table that groups, cuts or windows its rows, outside a query job",
         ));
     }
     let written = renamed(&query, written, columns)?;

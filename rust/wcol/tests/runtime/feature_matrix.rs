@@ -100,12 +100,15 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
         &["S65", "S70"],
     ),
     (
-        "joins, set operations, window functions, PIVOT, UNNEST, recursive CTEs, EXISTS and \
-         correlated subqueries",
+        "joins, set operations, PIVOT, UNNEST, recursive CTEs, EXISTS and correlated subqueries",
         &[
-            "S04", "S05", "S06", "S07", "S08", "S09", "S10", "S11", "S12", "S13", "S14", "S23",
-            "S24", "S35", "S48",
+            "S04", "S05", "S06", "S07", "S08", "S09", "S10", "S14", "S23", "S24", "S35", "S48",
         ],
+    ),
+    (
+        "window functions in a grouped query, QUALIFY, LAG and LEAD, and frames that do not \
+         start at the partition's first row",
+        &["S12", "S13", "S79", "S80"],
     ),
     (
         "USING SAMPLE, * EXCLUDE, * REPLACE and read_parquet",
@@ -130,6 +133,10 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
         &["Rb057", "Rb074", "Rb100"],
     ),
     (
+        "a randomized ClickBench query of EXTRACT over a step table's dates",
+        &["Ra043"],
+    ),
+    (
         "randomized ClickBench queries that read a CTE or derived table that groups or limits its \
          rows (multi-stage aggregation), besides scalar expressions",
         &[
@@ -138,27 +145,28 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
         ],
     ),
     (
-        "randomized ClickBench queries with window functions, besides the above",
+        "randomized ClickBench queries with window functions WCOL does not compute (in a grouped \
+         query, in or of an expression), or beside another gap (dates, NULLIF, a step of no \
+         rows), besides the above",
         &[
-            "Ra008", "Ra014", "Ra026", "Ra033", "Ra039", "Ra040", "Ra045", "Ra049", "Ra051",
-            "Ra060", "Ra064", "Ra065", "Ra070", "Ra078", "Ra081", "Ra086", "Ra092", "Ra096",
-            "Ra100", "Rb006", "Rb010", "Rb011", "Rb014", "Rb024", "Rb031", "Rb036", "Rb037",
-            "Rb041", "Rb044", "Rb046", "Rb052", "Rb060", "Rb062", "Rb065", "Rb066", "Rb072",
-            "Rb073", "Rb078", "Rb079", "Rb081", "Rb084", "Rb088", "Rb090", "Rb096", "Rb097",
+            "Ra008", "Ra014", "Ra026", "Ra033", "Ra040", "Ra045", "Ra049", "Ra051", "Ra060",
+            "Ra064", "Ra081", "Ra092", "Ra096", "Ra100", "Rb010", "Rb011", "Rb014", "Rb024",
+            "Rb031", "Rb036", "Rb037", "Rb041", "Rb044", "Rb046", "Rb052", "Rb060", "Rb062",
+            "Rb065", "Rb072", "Rb078", "Rb079", "Rb096",
         ],
     ),
     (
         "randomized ClickBench queries with joins, or IN, EXISTS or scalar subqueries, besides the \
          above",
         &[
-            "Ra001", "Ra003", "Ra004", "Ra006", "Ra007", "Ra009", "Ra011", "Ra013", "Ra015",
-            "Ra018", "Ra021", "Ra022", "Ra023", "Ra027", "Ra028", "Ra029", "Ra034", "Ra035",
-            "Ra036", "Ra041", "Ra046", "Ra047", "Ra053", "Ra056", "Ra058", "Ra062", "Ra067",
-            "Ra068", "Ra071", "Ra074", "Ra076", "Ra077", "Ra079", "Ra080", "Ra085", "Ra087",
-            "Ra091", "Rb001", "Rb002", "Rb004", "Rb005", "Rb008", "Rb009", "Rb013", "Rb017",
-            "Rb018", "Rb019", "Rb022", "Rb023", "Rb027", "Rb028", "Rb030", "Rb033", "Rb034",
-            "Rb039", "Rb048", "Rb049", "Rb053", "Rb054", "Rb058", "Rb059", "Rb061", "Rb068",
-            "Rb069", "Rb075", "Rb076", "Rb080", "Rb086", "Rb094", "Rb095",
+            "Ra001", "Ra003", "Ra004", "Ra007", "Ra009", "Ra011", "Ra013", "Ra015", "Ra018",
+            "Ra021", "Ra022", "Ra023", "Ra027", "Ra028", "Ra029", "Ra034", "Ra035", "Ra036",
+            "Ra041", "Ra046", "Ra047", "Ra053", "Ra056", "Ra058", "Ra062", "Ra067", "Ra068",
+            "Ra071", "Ra074", "Ra076", "Ra077", "Ra079", "Ra080", "Ra085", "Ra087", "Ra091",
+            "Rb001", "Rb002", "Rb004", "Rb005", "Rb008", "Rb009", "Rb013", "Rb017", "Rb018",
+            "Rb019", "Rb022", "Rb023", "Rb027", "Rb028", "Rb030", "Rb033", "Rb034", "Rb039",
+            "Rb048", "Rb049", "Rb053", "Rb054", "Rb058", "Rb059", "Rb061", "Rb068", "Rb069",
+            "Rb075", "Rb076", "Rb080", "Rb086", "Rb094", "Rb095",
         ],
     ),
     (
@@ -198,16 +206,12 @@ const KNOWN_WRONG: &[(&str, &[&str])] = &[
     (
         "the sample stores EventDate as a day number, which WCOL prints; ClickBench's DuckDB \
          reads it as a DATE",
-        &["Rb063"],
+        &["Rb063", "Rb066"],
     ),
 ];
 
 /// Cases the test does not run, each failing with an error that is not a refusal.
-const NOT_RUN: &[(&str, &[&str])] = &[(
-    "a step table of COUNT(DISTINCT) beside other aggregates, read by a grouped query, fails as \
-     its task opens (\"a streaming finaliser reads one producer\"), as on main without CASE",
-    &["Ra043", "Rb043"],
-)];
+const NOT_RUN: &[(&str, &[&str])] = &[];
 
 /// Longer than any case takes in a debug build, many times over.
 const TIMEOUT: Duration = Duration::from_secs(600);

@@ -315,41 +315,27 @@ pub(crate) fn build_hash_graph(
         .map(TaskProgram::Finaliser)
         .map_err(WcolError::from)
     };
-    // A shard per partition, written from that partition alone, needs whole groups there. An
-    // ungrouped COUNT(DISTINCT)'s one count is spread over every partition: its counts are
-    // added by the one merging finaliser below. So is a HAVING the reducers cannot apply, as
-    // only that finaliser sees each group whole.
-    if merge.shards() && keys == HashKeys::Groups && (whole || having.is_none()) {
+    // A shard per partition, written from that partition alone, needs whole groups there: one
+    // family's, by the group keys, as its reducer, on its slot, holds them. Complementary
+    // families each count part of a group, and an ungrouped COUNT(DISTINCT)'s one count is
+    // spread over every partition: the one merging finaliser below adds them up.
+    if merge.shards() && whole {
         let export_base = tasks.len() as u32;
         for partition in 0..partitions {
-            let program = v2_finaliser(family_count, FinaliseInput::Stream)?;
-            let export_slot = if family_count == 1 {
-                SlotId(last_scan + 1 + partition)
-            } else {
-                SlotId(last_scan + 1 + scan_ports + partition)
-            };
             tasks.push(ExecutionTask {
                 id: export_base + partition,
-                slot: export_slot,
-                program,
+                slot: SlotId(last_scan + 1 + partition),
+                program: v2_finaliser(1, FinaliseInput::Stream)?,
                 request_count: 0,
                 fetched_bytes: 0,
                 work: None,
             });
-            for family in 0..family_count {
-                let global = family * partitions + partition;
-                let from_slot = SlotId(last_scan + 1 + global);
-                edges.push(ExecutionEdge {
-                    from: reducer_base + global,
-                    to: export_base + partition,
-                    transport: if from_slot == export_slot {
-                        EdgeTransport::Colocated
-                    } else {
-                        edge_transport(from_slot, export_slot, config)
-                    },
-                    partition: WHOLE_STREAM,
-                });
-            }
+            edges.push(ExecutionEdge {
+                from: reducer_base + partition,
+                to: export_base + partition,
+                transport: EdgeTransport::Colocated,
+                partition: WHOLE_STREAM,
+            });
         }
         return Ok(execution_graph(tasks, edges, export_base, root_output));
     }

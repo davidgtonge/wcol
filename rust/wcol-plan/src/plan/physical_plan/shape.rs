@@ -16,10 +16,11 @@ pub enum Shape {
         row_group_rows: u32,
         partition_columns: Vec<u32>,
     },
-    /// The scans send their rows to one root, which sorts them, limits them, projects them and
-    /// sends them to `sink`. Under a sorted LIMIT each scan sends only its first `skip + fetch`
-    /// rows, all the root needs of them.
+    /// The scans send their rows to one root, which computes their `windows`, sorts them,
+    /// limits them, projects them and sends them to `sink`. Under a sorted LIMIT and no window
+    /// each scan sends only its first `skip + fetch` rows, all the root needs of them.
     Rows {
+        windows: Vec<Window>,
         sort: Vec<SortKey>,
         limit: Option<Limit>,
         project: Option<Vec<u32>>,
@@ -112,8 +113,26 @@ pub(super) fn check(plan: &WcolLogicalPlan) -> Result<(), PlanError> {
             "a filter on a column the scan does not read",
         ));
     }
+    // A window adds a column of its own after the scan, from columns it scanned.
+    let windows = match &plan.body {
+        Body::Rows { windows, .. } => windows.as_slice(),
+        Body::Aggregate(_) => &[],
+    };
+    let made = |column: &u32| windows.iter().any(|window| window.column == *column);
+    let mut added = Vec::with_capacity(windows.len());
+    for window in windows {
+        let fresh = !scanned(&window.column) && !added.contains(&window.column);
+        if !fresh || !window.inputs().all(|column| scanned(&column)) {
+            return Err(PlanError::Unsupported(
+                "a window reads a column the scan does not read, or adds one it has",
+            ));
+        }
+        added.push(window.column);
+    }
     let read: Vec<u32> = match &plan.body {
-        Body::Rows { project } => project.iter().flatten().copied().collect(),
+        Body::Rows { project, .. } => (project.iter().flatten().copied())
+            .filter(|column| !made(column))
+            .collect(),
         Body::Aggregate(agg) => {
             if agg.group_by.is_empty() && agg.aggregates.is_empty() {
                 return Err(PlanError::Unsupported("empty aggregate"));
@@ -139,7 +158,7 @@ pub(super) fn check(plan: &WcolLogicalPlan) -> Result<(), PlanError> {
         ));
     }
     let sortable = |key: &SortKey| match (&plan.body, key.target) {
-        (Body::Rows { .. }, SortTarget::Column(column)) => scanned(&column),
+        (Body::Rows { .. }, SortTarget::Column(column)) => scanned(&column) || made(&column),
         (Body::Rows { .. }, SortTarget::Aggregate(_)) => false,
         (Body::Aggregate(agg), SortTarget::Column(column)) => agg.group_by.contains(&column),
         (Body::Aggregate(agg), SortTarget::Aggregate(index)) => {
@@ -286,7 +305,8 @@ pub(super) fn plan_shape(
                 "partitionBy requires a parquet sink",
             ));
         }
-        if plan.aggregate().is_some() || ordered {
+        let windowed = matches!(&plan.body, Body::Rows { windows, .. } if !windows.is_empty());
+        if plan.aggregate().is_some() || ordered || windowed {
             return Err(PlanError::Unsupported(
                 "partitionBy is only supported on scan, filter, and projection",
             ));
@@ -297,7 +317,7 @@ pub(super) fn plan_shape(
         None => Sink::Rows,
     };
     let (sort, limit) = (plan.sort.clone(), plan.limit);
-    let project = match &plan.body {
+    let (project, windows) = match &plan.body {
         Body::Aggregate(aggregate) => {
             let sort = match sort.is_empty() {
                 true => smallest_groups_first(aggregate, limit, metadata),
@@ -326,10 +346,12 @@ pub(super) fn plan_shape(
                 None => Shape::Gather(merge),
             });
         }
-        Body::Rows { project } => project.clone(),
+        Body::Rows { project, windows } => (project.clone(), windows.clone()),
     };
-    let Sink::Parquet { row_group_rows } = sink else {
+    // One root computes a window over every row: no scan or range holds them all.
+    let (Sink::Parquet { row_group_rows }, true) = (sink, windows.is_empty()) else {
         return Ok(Shape::Rows {
+            windows,
             sort,
             limit,
             project,
@@ -353,6 +375,7 @@ pub(super) fn plan_shape(
                 row_group_rows,
             },
             None => Shape::Rows {
+                windows: Vec::new(),
                 sort,
                 limit,
                 project,

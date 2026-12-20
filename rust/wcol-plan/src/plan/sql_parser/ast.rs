@@ -194,6 +194,36 @@ pub enum Expr<'a> {
     },
     /// NULL, as a subquery answers it: its value without a row, or a value among its rows.
     Null,
+    /// `function OVER (...)`: a window function's value at each row.
+    Window(Box<Window<'a>>),
+}
+
+/// `function OVER ([PARTITION BY ...] [ORDER BY ...] [frame])`: `function` a call, such as
+/// `row_number()`, or an aggregate.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Window<'a> {
+    pub function: Expr<'a>,
+    pub partition: Vec<Expr<'a>>,
+    pub order: Vec<OrderItem<'a>>,
+    /// `None` without a frame clause.
+    pub frame: Option<WindowFrame>,
+}
+
+/// `ROWS` or `RANGE` `BETWEEN start AND end`; `start` alone ends at the current row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WindowFrame {
+    pub rows: bool,
+    pub start: FrameBound,
+    pub end: FrameBound,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameBound {
+    UnboundedPreceding,
+    Preceding(u64),
+    CurrentRow,
+    Following(u64),
+    UnboundedFollowing,
 }
 
 /// A query in an expression, which reads nothing of its reader's rows: it runs first, and its

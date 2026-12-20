@@ -23,6 +23,7 @@ fn columns() -> Vec<Column<'static>> {
         name,
         kind,
         integer: kind == ColumnKind::Number,
+        float: false,
         print,
     };
     let number = ColumnKind::Number;

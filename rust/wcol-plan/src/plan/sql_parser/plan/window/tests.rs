@@ -1,4 +1,4 @@
-use super::super::{plan_query, Body, OutputSource, WcolLogicalPlan};
+use super::super::{plan_query, Body, Column, OutputSource, WcolLogicalPlan};
 use super::*;
 use crate::plan::sql_parser::{parse_sql_v0, FrameBound, OutputItem};
 
@@ -8,6 +8,7 @@ fn columns() -> Vec<Column<'static>> {
         name,
         kind,
         integer: kind == ColumnKind::Number,
+        float: false,
         print,
     };
     vec![
@@ -168,11 +169,6 @@ fn windows_it_does_not_compute_are_refused() {
     let not_a_number = "a window SUM or AVG of a column that is not a plain number";
     assert_eq!(refusal("SELECT sum(t) OVER () FROM x"), not_a_number);
     assert_eq!(refusal("SELECT avg(d) OVER () FROM x"), not_a_number);
-    let column = "a window's PARTITION BY, ORDER BY or argument that is not a column";
-    assert_eq!(
-        refusal("SELECT rank() OVER (ORDER BY a + 1) FROM x"),
-        column
-    );
     let grouped = "a window function in a grouped or aggregate query";
     assert_eq!(
         refusal("SELECT a, rank() OVER (ORDER BY count(*)) FROM x GROUP BY a"),
@@ -181,8 +177,24 @@ fn windows_it_does_not_compute_are_refused() {
     assert_eq!(refusal("SELECT count(*), rank() OVER () FROM x"), grouped);
     assert_eq!(
         refusal("SELECT a - row_number() OVER () FROM x"),
-        "selected expression is not a column"
+        "an expression the scan cannot compute"
     );
+}
+
+/// A window reads columns the scan computes, as any SELECT item and ORDER BY key may be, and
+/// its own column follows all of them, whichever comes first.
+#[test]
+fn a_window_reads_computed_columns_and_follows_them() {
+    let sql = "SELECT a + b AS p, rank() OVER (ORDER BY a * b DESC), b - a FROM x ORDER BY p";
+    let (logical, output) = plan(sql).unwrap();
+    assert_eq!(logical.columns, vec![0, 1]);
+    let ids: Vec<u32> = logical.computed.iter().map(|column| column.id).collect();
+    assert_eq!(ids, vec![5, 6, 7]);
+    assert_eq!(logical.project(), Some(&[5, 8, 7][..]));
+    assert_eq!(logical.sort, vec![key(5, false)]);
+    assert_eq!(windows(&logical)[0].order, vec![key(6, true)]);
+    assert_eq!(windows(&logical)[0].column, 8);
+    assert_eq!(output[2].source, OutputSource::Column(7));
 }
 
 /// A windowed query is not merged into its reader, whose filter would run first: outside a job

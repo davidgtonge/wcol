@@ -72,7 +72,8 @@ fn arith(op: ArithOp, left: u32, right: u32, of: Type) -> ColumnExpr {
 
 /// What DuckDB gives for each, checked there: integer arithmetic at the wider operand's
 /// width, a constant's the narrowest; a remainder's sign its dividend's, and NULL by zero; a
-/// float's `/`, NULL where it is not finite; casts half to even; NaN equal to NaN.
+/// float's as IEEE 754 has it, an infinity or NaN by zero; casts half to even; NaN equal to
+/// NaN.
 #[test]
 fn numbers_compute_as_duckdb_does() {
     let present = [1, 1, 1, 1, 0];
@@ -135,13 +136,20 @@ fn numbers_compute_as_duckdb_does() {
     let third = |x: f64| Some(x / 3.0);
     assert_eq!(
         quotient,
-        floats([third(7.0), None, Some(1_073_741_823.5), third(-5.0), None])
+        floats([
+            third(7.0),
+            Some(f64::NEG_INFINITY),
+            Some(1_073_741_823.5),
+            third(-5.0),
+            None
+        ])
     );
-    let product = run(arith(ArithOp::Mul, 2, 3, float), None);
+    let product = run(arith(ArithOp::Mul, 2, 3, float), None).unwrap();
     assert_eq!(
-        product,
-        floats([Some(5.0), Some(-5.0), Some(7.0), None, None])
+        product[..4],
+        [5.0, -5.0, 7.0, f64::INFINITY].map(|x| Some(Num::Float(x)))
     );
+    assert!(matches!(product[4], Some(Num::Float(x)) if x.is_nan()));
     let float_rem = run(arith(ArithOp::Rem, 2, 3, float), Some(&[0b111]));
     assert_eq!(
         float_rem.unwrap()[..3],
@@ -178,6 +186,12 @@ fn numbers_compute_as_duckdb_does() {
         floor[..4],
         [2.0, -3.0, 3.0, 1e308].map(|x| Some(Num::Float(x)))
     );
+    let round = |places| run(ColumnExpr::Round { column: 2, places }, None).unwrap();
+    assert_eq!(
+        round(0)[..4],
+        [3.0, -3.0, 4.0, 1e308].map(|x| Some(Num::Float(x)))
+    );
+    assert_eq!(round(1)[..3], [2.5, -2.5, 3.5].map(|x| Some(Num::Float(x))));
 
     let compare = |op, left, right| run(ColumnExpr::Compare { op, left, right }, None);
     let truths = |values: [Option<i64>; 5]| ints(values);

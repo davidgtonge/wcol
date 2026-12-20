@@ -48,25 +48,16 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
     ),
     ("LIKE with ESCAPE", &["F41"]),
     (
-        "arithmetic in WHERE, a row query or its order",
-        &["E02", "F14", "F15", "F16", "F17", "F18", "O03"],
-    ),
-    (
-        "text functions, and text expressions in WHERE or a row query",
-        &[
-            "E14", "E15", "E16", "E17", "E18", "F50", "F51", "F52", "F53", "F54", "F55",
-        ],
+        "text functions: regexp_extract, split_part, starts_with, contains, strpos, and \
+         regexp_replace with flags or a class the regex build leaves out",
+        &["E14", "E15", "E17", "E18", "F52", "F53", "F55"],
     ),
     (
         "date and time functions and literals",
         &["E29", "E30", "E31", "E32", "F59", "F60", "F61", "F62"],
     ),
-    ("casts in WHERE", &["F63", "F64"]),
-    (
-        "coalesce, nullif, hash and abs",
-        &["E25", "E26", "E34", "E42"],
-    ),
-    ("CASE in its simple form, and in WHERE", &["E24", "F56"]),
+    ("hash and abs", &["E34", "E42"]),
+    ("CASE in its simple form", &["E24"]),
     (
         "aggregates WCOL lacks, FILTER, and SUM or AVG of DISTINCT",
         &[
@@ -128,9 +119,9 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
         &["F12", "F12b", "F31", "F31b", "F31c", "F31d"],
     ),
     (
-        "randomized ClickBench queries of scalar expressions alone: comparisons of text, \
-         expressions of keys, floats in CASE, and predicates of expressions in WHERE",
-        &["Rb057", "Rb074", "Rb100"],
+        "randomized ClickBench queries of scalar expressions alone: || over aggregates, and a \
+         float in CASE",
+        &["Rb074", "Rb100"],
     ),
     (
         "a randomized ClickBench query of EXTRACT over a step table's dates",
@@ -141,18 +132,17 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
          rows (multi-stage aggregation), besides scalar expressions",
         &[
             "Ra016", "Ra019", "Ra032", "Ra057", "Ra073", "Ra090", "Rb016", "Rb042", "Rb082",
-            "Rb085", "Rb089", "Rb099",
+            "Rb085", "Rb099",
         ],
     ),
     (
         "randomized ClickBench queries with window functions WCOL does not compute (in a grouped \
-         query, in or of an expression), or beside another gap (dates, NULLIF, a step of no \
-         rows), besides the above",
+         query, of an expression), or beside another gap (dates, a step of no rows), besides \
+         the above",
         &[
-            "Ra008", "Ra014", "Ra026", "Ra033", "Ra040", "Ra045", "Ra049", "Ra051", "Ra060",
-            "Ra064", "Ra081", "Ra092", "Ra096", "Ra100", "Rb010", "Rb011", "Rb014", "Rb024",
-            "Rb031", "Rb036", "Rb037", "Rb041", "Rb044", "Rb046", "Rb052", "Rb060", "Rb062",
-            "Rb065", "Rb072", "Rb078", "Rb079", "Rb096",
+            "Ra008", "Ra014", "Ra026", "Ra033", "Ra040", "Ra045", "Ra051", "Ra060", "Ra064",
+            "Ra081", "Ra092", "Ra096", "Ra100", "Rb010", "Rb031", "Rb037", "Rb041", "Rb044",
+            "Rb046", "Rb052", "Rb062", "Rb065", "Rb072", "Rb078", "Rb079",
         ],
     ),
     (
@@ -160,13 +150,13 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
          above",
         &[
             "Ra001", "Ra003", "Ra004", "Ra007", "Ra009", "Ra011", "Ra013", "Ra015", "Ra018",
-            "Ra021", "Ra022", "Ra023", "Ra027", "Ra028", "Ra029", "Ra034", "Ra035", "Ra036",
+            "Ra021", "Ra022", "Ra023", "Ra027", "Ra029", "Ra034", "Ra036",
             "Ra041", "Ra046", "Ra047", "Ra053", "Ra056", "Ra058", "Ra062", "Ra067", "Ra068",
             "Ra071", "Ra074", "Ra076", "Ra077", "Ra079", "Ra080", "Ra085", "Ra087", "Ra091",
             "Rb001", "Rb002", "Rb004", "Rb005", "Rb008", "Rb009", "Rb013", "Rb017", "Rb018",
             "Rb019", "Rb022", "Rb023", "Rb027", "Rb028", "Rb030", "Rb033", "Rb034", "Rb039",
             "Rb048", "Rb049", "Rb053", "Rb054", "Rb058", "Rb059", "Rb061", "Rb068", "Rb069",
-            "Rb075", "Rb076", "Rb080", "Rb086", "Rb094", "Rb095",
+            "Rb075", "Rb076", "Rb080", "Rb086", "Rb095",
         ],
     ),
     (
@@ -206,7 +196,7 @@ const KNOWN_WRONG: &[(&str, &[&str])] = &[
     (
         "the sample stores EventDate as a day number, which WCOL prints; ClickBench's DuckDB \
          reads it as a DATE",
-        &["Rb063", "Rb066"],
+        &["Ra049", "Rb063", "Rb066"],
     ),
 ];
 

@@ -1,10 +1,10 @@
 //! A row query's window functions: each a column its rows gain, which the query's root
 //! computes over every row before it orders, limits and projects them
-//! (`wcol_exec::kernels::window`). A window in a grouped query, in an expression, or of an
-//! expression is refused.
+//! (`wcol_exec::kernels::window`). It reads columns the scan reads or computes. A window in a
+//! grouped query, or in an expression, is refused.
 
 use super::super::{AggFn, Expr, FrameBound, Window, WindowFrame};
-use super::{output_name, row_column, Column, PlanError};
+use super::{output_name, print_of, Columns, PlanError};
 use wcol_data::catalog::ColumnKind;
 use wcol_exec::program::types::{self, AggKind, Frame, SortKey, SortTarget, WindowFunction};
 use wcol_exec::tasks::finalise::json::Print;
@@ -12,19 +12,12 @@ use wcol_exec::tasks::finalise::json::Print;
 const FUNCTIONS: &str =
     "a window function other than ROW_NUMBER(), RANK(), DENSE_RANK(), COUNT, SUM and AVG";
 
-/// `window`, in a row query over `columns`, as the column `column` its rows gain.
+/// `window`, in a row query of `cols`, as a column its rows gain: the caller numbers it, after
+/// every column the query computes.
 pub(super) fn plan_window(
     window: &Window<'_>,
-    columns: &[Column<'_>],
-    column: u32,
+    cols: &mut Columns<'_, '_>,
 ) -> Result<types::Window, PlanError> {
-    let read = |expr: &Expr<'_>| {
-        row_column(
-            expr,
-            columns,
-            "a window's PARTITION BY, ORDER BY or argument that is not a column",
-        )
-    };
     let function = match &window.function {
         Expr::Call { name, args } if args.is_empty() => {
             match name.0.to_ascii_lowercase().as_str() {
@@ -41,11 +34,11 @@ pub(super) fn plan_window(
         } => {
             let column = match arg.as_ref() {
                 Expr::Star => None,
-                arg => Some(read(arg)?),
+                arg => Some(cols.resolve(arg)?),
             };
             let number = column.is_some_and(|id| {
-                let column = &columns[id as usize];
-                column.kind == ColumnKind::Number && column.print == Print::Plain
+                cols.kind(id) == Some(ColumnKind::Number)
+                    && print_of(id, cols.table) == Print::Plain
             });
             let kind = match (func, column) {
                 (AggFn::Count, None) => AggKind::CountStar,
@@ -68,21 +61,19 @@ pub(super) fn plan_window(
         }
         _ => return Err(PlanError::Unsupported(FUNCTIONS)),
     };
+    let partition = window.partition.iter().map(|key| cols.resolve(key));
+    let partition = partition.collect::<Result<_, _>>()?;
     let order = window.order.iter().map(|item| {
         Ok(SortKey {
-            target: SortTarget::Column(read(&item.expr)?),
+            target: SortTarget::Column(cols.resolve(&item.expr)?),
             descending: item.desc,
             nulls_first: false,
         })
     });
     Ok(types::Window {
-        column,
+        column: 0,
         function,
-        partition: window
-            .partition
-            .iter()
-            .map(read)
-            .collect::<Result<_, _>>()?,
+        partition,
         order: order.collect::<Result<_, PlanError>>()?,
     })
 }

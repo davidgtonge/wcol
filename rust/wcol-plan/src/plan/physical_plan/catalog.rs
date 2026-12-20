@@ -201,7 +201,9 @@ impl ParquetMetadataCatalog {
                 };
                 (distinct, range)
             }
-            ColumnExpr::Floor { column: id } => (column(id).1, None),
+            ColumnExpr::Floor { column: id } | ColumnExpr::Round { column: id, .. } => {
+                (column(id).1, None)
+            }
             ColumnExpr::Compare { .. } => (Some(2), Some((0, 1))),
             ColumnExpr::TruncMinute { seconds } => {
                 let (_, distinct, range) = column(seconds);

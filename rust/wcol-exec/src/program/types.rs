@@ -74,6 +74,23 @@ pub enum ValueOp {
     Compare(wcol_predicate::CmpOp),
     And,
     Or,
+    /// `NULLIF`: `left`, or NULL where it equals `right`.
+    NullIf,
+    /// `COALESCE`: `left`, or `right` where it is NULL.
+    Coalesce,
+}
+
+impl ValueOp {
+    /// Whether its value is a float, of operands that are floats or not: a truth is not, a
+    /// quotient is, a ROUND or NULLIF is as its first operand, and any other where either is.
+    pub fn floats(self, left: bool, right: bool) -> bool {
+        match self {
+            ValueOp::Compare(_) | ValueOp::And | ValueOp::Or => false,
+            ValueOp::Div => true,
+            ValueOp::Round | ValueOp::NullIf => left,
+            ValueOp::Add | ValueOp::Sub | ValueOp::Mul | ValueOp::Coalesce => left || right,
+        }
+    }
 }
 
 /// What an [`Apply`] reads.
@@ -128,10 +145,15 @@ impl Apply {
                 return Ok(match self.op {
                     ValueOp::And => is(false).then_some(Int(0)),
                     ValueOp::Or => is(true).then_some(Int(1)),
+                    ValueOp::NullIf => left,
+                    ValueOp::Coalesce => left.or(right),
                     _ => None,
                 });
             }
         };
+        if self.op == ValueOp::NullIf {
+            return Ok(order(a, b).is_ne().then_some(a));
+        }
         let int = |value: Option<i128>| {
             value
                 .map(Int)
@@ -146,19 +168,10 @@ impl Apply {
             (ValueOp::Mul, a, b) => Float(a.float() * b.float()),
             (ValueOp::Div, a, b) => Float(a.float() / b.float()),
             (ValueOp::Round, Int(a), _) => Int(a),
-            (ValueOp::Round, Float(x), places) => {
-                let scale = 10f64.powf(places.float());
-                let rounded = (x * scale).round() / scale;
-                Float(if rounded.is_finite() { rounded } else { x })
-            }
+            (ValueOp::Round, Float(x), places) => Float(round(x, places.float())),
             (ValueOp::Compare(op), a, b) => {
                 use wcol_predicate::CmpOp;
-                let order = match (a, b) {
-                    (Int(a), Int(b)) => a.cmp(&b),
-                    // NaN is above every number and equal to itself, as DuckDB orders floats.
-                    (a, b) => (a.float().partial_cmp(&b.float()))
-                        .unwrap_or_else(|| a.float().is_nan().cmp(&b.float().is_nan())),
-                };
+                let order = order(a, b);
                 Int(i128::from(match op {
                     CmpOp::Eq => order.is_eq(),
                     CmpOp::NotEq => order.is_ne(),
@@ -170,7 +183,29 @@ impl Apply {
             }
             (ValueOp::And, a, b) => Int(i128::from(a != Int(0) && b != Int(0))),
             (ValueOp::Or, a, b) => Int(i128::from(a != Int(0) || b != Int(0))),
+            (ValueOp::Coalesce | ValueOp::NullIf, a, _) => a,
         }))
+    }
+}
+
+/// `x` to `places` decimal places, half away from zero, as DuckDB's `round` does: `x` itself
+/// where scaling it leaves no finite value.
+pub fn round(x: f64, places: f64) -> f64 {
+    let scale = 10f64.powf(places);
+    let rounded = (x * scale).round() / scale;
+    if rounded.is_finite() {
+        rounded
+    } else {
+        x
+    }
+}
+
+/// How two numbers order: NaN above every number and equal to itself, as DuckDB orders floats.
+fn order(a: Num, b: Num) -> std::cmp::Ordering {
+    match (a, b) {
+        (Num::Int(a), Num::Int(b)) => a.cmp(&b),
+        (a, b) => (a.float().partial_cmp(&b.float()))
+            .unwrap_or_else(|| a.float().is_nan().cmp(&b.float().is_nan())),
     }
 }
 
@@ -313,9 +348,10 @@ mod tests {
         apply.eval(read).unwrap()
     }
 
-    /// As DuckDB computes them: NULL where a side is, but for AND and OR; `/` a float, an
-    /// infinity or NaN by zero; integers exact, an error past `i128`; a float rounded half away
-    /// from zero; NaN equal to itself and above every number, and -0 equal to 0.
+    /// As DuckDB computes them: NULL where a side is, but for AND, OR, NULLIF and COALESCE; `/`
+    /// a float, an infinity or NaN by zero; integers exact, an error past `i128`; a float
+    /// rounded half away from zero; NaN equal to itself and above every number, and -0 equal
+    /// to 0, NULLIF's comparison too.
     #[test]
     fn a_value_computes_as_duckdb_does() {
         use Num::{Float, Int};
@@ -358,6 +394,15 @@ mod tests {
         assert_eq!(compare(CmpOp::Gt, f64::NAN, f64::INFINITY), yes);
         assert_eq!(compare(CmpOp::Eq, -0.0, 0.0), yes);
         assert_eq!(compare(CmpOp::Lt, 1.0, 0.5), no);
+        assert_eq!(eval(ValueOp::NullIf, yes, yes), null);
+        assert_eq!(eval(ValueOp::NullIf, yes, Some(Float(1.0))), null);
+        assert_eq!(eval(ValueOp::NullIf, Some(Float(-0.0)), Some(Int(0))), null);
+        assert_eq!(eval(ValueOp::NullIf, yes, no), yes);
+        assert_eq!(eval(ValueOp::NullIf, yes, null), yes);
+        assert_eq!(eval(ValueOp::NullIf, null, yes), null);
+        assert_eq!(eval(ValueOp::Coalesce, null, yes), yes);
+        assert_eq!(eval(ValueOp::Coalesce, no, yes), no);
+        assert_eq!(eval(ValueOp::Coalesce, null, null), null);
         let big = Some(Int(i128::from(u64::MAX) + 1));
         assert_eq!(
             eval(

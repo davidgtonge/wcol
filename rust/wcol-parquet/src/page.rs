@@ -1189,6 +1189,43 @@ mod tests {
     }
 
     #[test]
+    fn an_ids_page_of_nulls_alone_may_end_before_its_bit_width() {
+        // compact-parquet-thrift writes such a page with its levels alone; Arrow reads it.
+        let present = [false; 7];
+        let levels = bits(&present);
+        let mut v2 = v2(7, 7, levels.len() as i32);
+        v2.data_v2.as_mut().unwrap().encoding = Some(8);
+        let pages = [
+            (v1_levels(&present), data(v1(7, 8), OPTIONAL_INT32)),
+            (levels, data(v2, OPTIONAL_INT32)),
+        ];
+        for (page, data) in pages {
+            let (mut p, mut out) = ([9; 7], [9; 7]);
+            let mut reader = DataPage::new(&page, data, Some(0)).unwrap();
+            assert_eq!(
+                reader.read(&page, &mut p[..3], Out::Ids(&mut out[..3])),
+                Ok(3)
+            );
+            assert_eq!(reader.skip(&page, 1, &mut []), Ok(1));
+            let mut nulls = Vec::new();
+            let consumed = reader.consume_dict(&page, &mut p[4..], &mut [0; 8], |emit| {
+                nulls.push(match emit {
+                    DictEmit::Null { row } => row,
+                    emit => panic!("{emit:?}"),
+                });
+            });
+            let skipped = [0, 0, 0, 9, 0, 0, 0];
+            assert_eq!((consumed, p, out), (Ok(3), skipped, [0, 0, 0, 9, 9, 9, 9]));
+            assert_eq!(nulls, [0, 1, 2]);
+        }
+        // A row present needs its id.
+        let page = v1_levels(&[false, true]);
+        let mut reader = DataPage::new(&page, data(v1(2, 8), OPTIONAL_INT32), Some(1)).unwrap();
+        let read = reader.read(&page, &mut [9; 2], Out::Ids(&mut [9; 2]));
+        assert_eq!(read, Err(Malformed::Truncated));
+    }
+
+    #[test]
     fn dictionary_pages_hold_plain_values() {
         let page = [5i64, -1, 9].map(i64::to_le_bytes).concat();
         let mut out = [0; 3];

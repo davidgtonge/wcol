@@ -152,16 +152,17 @@ pub struct Ids {
 }
 
 impl Ids {
-    /// Ids in `input[start..end]`, for a dictionary of `entries` values.
+    /// Ids in `input[start..end]`, for a dictionary of `entries` values. A page of NULLs alone
+    /// may end before its bit width, as compact-parquet-thrift writes it and Arrow reads it: it
+    /// holds no ids, and reading one is `Truncated`.
     pub fn new(input: &[u8], start: usize, end: usize, entries: u32) -> Result<Self, Malformed> {
-        let width = *input
-            .get(start)
-            .filter(|_| start < end)
-            .ok_or(Malformed::Truncated)?;
-        Ok(Self {
-            hybrid: Hybrid::new(start + 1, end, width)?,
-            entries,
-        })
+        let hybrid = if start < end {
+            let width = *input.get(start).ok_or(Malformed::Truncated)?;
+            Hybrid::new(start + 1, end, width)?
+        } else {
+            Hybrid::new(end, end, 0)?
+        };
+        Ok(Self { hybrid, entries })
     }
 
     /// Fill `out` with the next ids.
@@ -449,11 +450,13 @@ mod tests {
             short.decode(&input, &mut [0; 200]),
             Err(Malformed::Truncated)
         );
-        assert_eq!(
-            Ids::new(&input, 1, 1, 13),
-            Err(Malformed::Truncated),
-            "no width byte"
-        );
+        // With no width byte there are no ids: none decode, and one is past the end.
+        let mut none = Ids::new(&input, 1, 1, 13).unwrap();
+        assert_eq!(none.decode(&input, &mut []), Ok(()));
+        assert_eq!(none.skip(&input, 0), Ok(()));
+        assert_eq!(none.skip(&input, 1), Err(Malformed::Truncated));
+        assert_eq!(none.decode(&input, &mut [0]), Err(Malformed::Truncated));
+        assert_eq!(Ids::new(&input[..1], 1, 2, 13), Err(Malformed::Truncated));
     }
 
     #[test]

@@ -5,7 +5,8 @@
 //!
 //! - `POST /start?inputs=N`: body is the reducer program; opens the reducer.
 //! - `PUT /input/{i}`: a scan edge's stream, read straight into the buffers port `i` gives
-//!   back, each published once full; its end ends the port, and a read error fails the reducer.
+//!   back, each published once full; its end ends the port, and a read error fails the reducer,
+//!   answered once the status says so.
 //! - `POST /absent/{i}`: scan `i` finished without opening this partition.
 //! - Each port takes one `PUT /input/{i}` or one `POST /absent/{i}`; a second gets 409.
 //! - `GET /output`: the reducer's output stream, written from the buffers it publishes; ends
@@ -199,7 +200,7 @@ fn handle(state: &Arc<State>, request: Request<'_>) -> Reply {
         (Method::Post, "/start") => start(state, &url, request.body),
         (Method::Get, "/output") => output(state),
         (Method::Put, route) if route.starts_with("/input/") => claim(state, port_of(route))
-            .map_or_else(|refused| refused, |port| port.input(request.body)),
+            .map_or_else(|refused| refused, |port| port.input(state, request.body)),
         (Method::Post, route) if route.starts_with("/absent/") => {
             claim(state, port_of(route)).map_or_else(|refused| refused, |port| port.absent())
         }
@@ -348,7 +349,9 @@ impl Claimed {
     }
 
     /// Stream the edge into the port. A read error fails the reducer: its edge ended unended.
-    fn input(self, body: &mut dyn Read) -> Reply {
+    /// The port's half goes only once the reducer has failed with that cause: let go first,
+    /// the reducer could find its other end gone and fail with that before the event arrived.
+    fn input(self, state: &State, body: &mut dyn Read) -> Reply {
         self.stat().set(PortState::Opened);
         match self.receive(body) {
             Ok(()) => text(200, "ok"),
@@ -358,6 +361,7 @@ impl Claimed {
                     process: self.port as u32,
                     error: error.clone(),
                 }));
+                state.settled();
                 text(400, &error)
             }
             Err(Broken::Reducer(e)) => text(409, &e),

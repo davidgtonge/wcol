@@ -104,17 +104,24 @@ export function duckSql(sql: string): string {
 
 /** Whether every top-level ORDER BY key is an output column: an ordinal, alias or item. */
 function orderKeysSelected(sql: string): boolean {
+  return orderColumns(sql) !== null;
+}
+
+/** The output columns the top-level ORDER BY keys name, in order (none without ORDER BY), or
+ * `null` if a key is not an output column. */
+export function orderColumns(sql: string): number[] | null {
   const order = /\border\s+by\s+([\s\S]*?)(?:\s+(?:limit|offset)\b|;|$)/i.exec(sql);
-  if (!order) return true;
+  if (!order) return [];
   const normal = (text: string) => text.trim().replace(/\s+/g, " ").toLowerCase();
-  const outputs = selectList(sql).flatMap((item) => {
+  const outputs = selectList(sql).map((item) => {
     const alias = /\s+as\s+(\w+)\s*$/i.exec(item);
     return alias ? [normal(alias[1]!), normal(item.slice(0, alias.index))] : [normal(item)];
   });
-  return order[1]!
-    .split(",")
-    .map((key) => normal(key.replace(/\s+(asc|desc)\s*$/i, "")))
-    .every((key) => /^\d+$/.test(key) || outputs.includes(key));
+  const columns = order[1]!.split(",").map((key) => {
+    const text = normal(key.replace(/\s+(asc|desc)\s*$/i, ""));
+    return /^\d+$/.test(text) ? Number(text) - 1 : outputs.findIndex((names) => names.includes(text));
+  });
+  return columns.every((column) => column >= 0 && column < outputs.length) ? columns : null;
 }
 
 /** Append `, 1, 2, …, n` (every output column) to the top-level ORDER BY. */

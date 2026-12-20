@@ -27,10 +27,12 @@ use wcol_data::{Entry, OwnedWcolBatch, RowBatchWcsIngress};
 use wcol_exec::tasks::finalise::json::{cell, Print, ResultColumn};
 use wcol_parquet::Plan;
 
-/// Values a subquery gives at most, and bytes of their text: an IN list is a filter's literals,
-/// which each scan's program holds.
-const MAX_VALUES: u64 = 10_000;
-const MAX_TEXT_BYTES: usize = 1 << 20;
+/// The most a subquery's values may take compiled as an IN list ([`wcol_predicate::in_bytes`]),
+/// which every scan that tests them holds, and its floor counts: 65,536 numbers, fewer texts.
+/// The list is also every scan's literals, which a host carries to each.
+const MAX_SET_BYTES: usize = 4 << 20;
+/// The most values a list within [`MAX_SET_BYTES`] holds: as many numbers.
+const MAX_VALUES: u64 = (MAX_SET_BYTES / wcol_predicate::in_value_bytes(None)) as u64;
 
 /// The tables a job's graphs read, each a run of objects: its own, then each table step's, in
 /// the order the steps ran. An object's place among them all is the ReadAt source its scans
@@ -233,8 +235,8 @@ fn plan_nested(
     Ok((exec, plan, columns))
 }
 
-/// The values of `column` in row frames `rows`, as literals, at most [`MAX_VALUES`] of them: a
-/// DATE's as the text of a DATE literal.
+/// The values of `column` in row frames `rows`, as literals, at most [`MAX_SET_BYTES`] of them
+/// compiled: a DATE's as the text of a DATE literal.
 fn values(rows: &[u8], column: &ResultColumn) -> WcolResult<Vec<Value>> {
     let date = match column.print {
         Print::Plain => false,
@@ -248,7 +250,7 @@ fn values(rows: &[u8], column: &ResultColumn) -> WcolResult<Vec<Value>> {
     let mut ingress = RowBatchWcsIngress::new();
     ingress.feed(rows)?;
     ingress.finish_feed()?;
-    let (mut values, mut text) = (Vec::new(), 0);
+    let (mut values, mut listed) = (Vec::new(), 0usize);
     for batch in ingress.take_batches() {
         let mut storage = Vec::new();
         let view = batch.view_with(&mut storage);
@@ -257,7 +259,7 @@ fn values(rows: &[u8], column: &ResultColumn) -> WcolResult<Vec<Value>> {
             .ok_or("a subquery's rows lack its column")?;
         let mask = batch.effective_selection_mask();
         for row in (0..view.row_count).filter(|&row| mask.is_selected(row)) {
-            values.push(match cell(found, row)? {
+            let value = match cell(found, row)? {
                 None => Value::Null,
                 Some(Entry::Int(days)) if date => {
                     let (year, month, day) = wcol_data::date::civil_from_days(days);
@@ -271,17 +273,23 @@ fn values(rows: &[u8], column: &ResultColumn) -> WcolResult<Vec<Value>> {
                     Value::float(value).ok_or_else(|| refused("a subquery's NaN or infinity"))?
                 }
                 Some(Entry::Bytes(bytes)) => {
-                    text += bytes.len();
                     let text = std::str::from_utf8(bytes)
                         .map_err(|_| refused("a subquery's text that is not UTF-8"))?;
                     Value::Text(text.to_owned())
                 }
-            });
+            };
+            let text = match &value {
+                Value::Text(text) => Some(text.as_str()),
+                _ => None,
+            };
+            listed = listed.saturating_add(wcol_predicate::in_value_bytes(text));
+            values.push(value);
         }
     }
-    if values.len() as u64 > MAX_VALUES || text > MAX_TEXT_BYTES {
+    if listed > MAX_SET_BYTES {
         return Err(refused(format!(
-            "a subquery of more than {MAX_VALUES} rows or {MAX_TEXT_BYTES} bytes of text"
+            "a subquery's values, {listed} bytes or more as an IN list in each scan, past its \
+             cap of {MAX_SET_BYTES}"
         )));
     }
     Ok(values)

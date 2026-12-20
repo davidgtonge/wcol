@@ -247,10 +247,6 @@ impl Computing {
         })
     }
 
-    pub fn computes(&self, id: u32) -> bool {
-        self.columns.iter().any(|column| column.id == id)
-    }
-
     /// What `computed` holds at most in `limits`: each column's rows, and the dictionary it
     /// derives from its input's. The scanner charges a dictionary of `n` entries at least
     /// `4n` bytes, and a text one its entries' bytes and 4 bytes an entry besides: a derived

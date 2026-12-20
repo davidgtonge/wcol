@@ -227,36 +227,76 @@ fn a_list_of_row_ids_is_the_rows_the_scanner_keeps() {
 }
 
 /// A predicate the scanner does not fuse runs on the batch filter, which holds the mask of the
-/// batch it filters and a byte for each entry of the dictionary it last tested: the scan's floor
-/// counts both, a quarter of the scanner's dictionary room for each such predicate. A fused one
+/// batch it filters, a byte for each entry of the dictionary it last tested, and an IN's
+/// compiled list: the scan's floor counts them, a quarter of the scanner's dictionary room for
+/// each such predicate, and the copy of the predicates the filter is built from. A fused one
 /// is the scanner's, its acceptance in that room.
 #[test]
 fn a_scans_floor_holds_its_residual_filter() {
+    let values = vec![Literal::Int(1), Literal::Int(2)];
     let listed = Predicate::In {
         column: 0,
-        values: vec![Literal::Int(1), Literal::Int(2)],
+        values: values.clone(),
         negated: false,
     };
+    let none = residual_floor(Vec::new(), Vec::new());
+    let floor = |filter: Vec<Predicate>| residual_floor(filter, Vec::new()) - none;
+    assert_eq!(floor(vec![gt_zero()]), 0);
+    let (entries, mask) = (DICTIONARY_BYTES / 4, words_for(512) * size_of::<u32>());
+    let residual = entries + mask + wcol_predicate::in_bytes(&values);
+    let one = [listed.clone()];
+    assert_eq!(floor(one.to_vec()), residual + predicates_bytes(&one));
+    let two = [listed.clone(), listed.clone()];
+    let held = 2 * residual - mask + predicates_bytes(&two);
+    assert_eq!(floor(two.to_vec()), held);
+    // An OR's branches are filters of their own, each with its mask.
+    let or = [Predicate::Or(vec![vec![gt_zero()], vec![listed]])];
+    let held = mask + (entries + mask) + residual + predicates_bytes(&or);
+    assert_eq!(floor(or.to_vec()), held);
+}
+
+/// A scan filters by the predicates it does not fuse before it computes its columns, and by
+/// those that test a computed column after: two filters, each with its own mask, which the
+/// scan's floor counts.
+#[test]
+fn a_scans_floor_holds_a_mask_for_each_of_its_filters() {
+    let five = Computed {
+        id: 3,
+        expr: ColumnExpr::Constant(crate::program::compute::Value::Int(5)),
+    };
+    let listed = Predicate::In {
+        column: 0,
+        values: vec![Literal::Int(1)],
+        negated: false,
+    };
+    let computed = Predicate::Compare {
+        column: 3,
+        op: CmpOp::Gt,
+        value: Literal::Int(0),
+    };
+    let late = residual_floor(vec![listed.clone(), computed], vec![five.clone()])
+        - residual_floor(vec![listed], vec![five]);
+    // The late predicate's copy holds no more than itself, as it compares with a number.
+    let (entries, mask) = (DICTIONARY_BYTES / 4, words_for(512) * size_of::<u32>());
+    assert_eq!(late, entries + mask + size_of::<Predicate>());
+}
+
+/// The scanner's dictionary room in [`program`].
+const DICTIONARY_BYTES: usize = 1 << 20;
+
+/// The floor of a scan of `filter` computing `computed`, each a column after the fixture's,
+/// past the program itself, which the floor holds while the task opens.
+fn residual_floor(filter: Vec<Predicate>, computed: Vec<Computed>) -> usize {
     let slots = Slots {
         input: 0,
         output: 32 << 10,
     };
-    // Past the program itself, which the floor holds while the task opens.
-    let floor = |filter: Vec<Predicate>| {
-        let program = program(filter, count_by(vec![0], 1));
-        task_bytes(&program, slots, 1).unwrap() - program.heap_bytes()
-    };
-    let none = floor(Vec::new());
-    assert_eq!(floor(vec![gt_zero()]), none);
-    let (dictionaries, batch_rows) = (1 << 20, 512);
-    let mask = words_for(batch_rows) * size_of::<u32>();
-    let residual = dictionaries / 4 + mask;
-    assert_eq!(floor(vec![listed.clone()]), none + residual);
-    let two = floor(vec![listed.clone(), listed.clone()]);
-    assert_eq!(two, none + residual + dictionaries / 4);
-    // An OR's branches are filters of their own, each with its mask.
-    let or = Predicate::Or(vec![vec![gt_zero()], vec![listed]]);
-    assert_eq!(floor(vec![or]), none + mask + 2 * residual);
+    let mut program = program(filter, count_by(vec![0], 1));
+    program
+        .catalog
+        .extend(computed.iter().map(|_| catalog()[0].clone()));
+    program.computed = computed;
+    task_bytes(&program, slots, 1).unwrap() - program.heap_bytes()
 }
 
 #[test]

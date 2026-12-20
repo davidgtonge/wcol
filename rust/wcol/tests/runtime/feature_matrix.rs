@@ -171,7 +171,7 @@ const REFUSED: &[(&str, &[&str])] = &[
         &["F13", "F90", "F91", "F92"],
     ),
     (
-        "an IN subquery gives at most 10,000 values, which each scan holds as literals",
+        "an IN subquery's values take at most 4 MiB as the IN list each scan holds",
         &["S59"],
     ),
 ];

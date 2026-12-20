@@ -103,8 +103,7 @@ impl ScanProgram {
                 .iter()
                 .map(|c| expr_bytes(&c.expr))
                 .sum::<usize>()
-            + vec_bytes(&self.filter)
-            + self.filter.iter().map(predicate_bytes).sum::<usize>()
+            + predicates_bytes(&self.filter)
             + output_bytes(&self.output)
     }
 }
@@ -124,6 +123,11 @@ fn literals_bytes(literals: &[Literal]) -> usize {
     vec_bytes(literals) + literals.iter().map(literal_bytes).sum::<usize>()
 }
 
+/// The heap a list of `predicates` holds, decoded or cloned.
+pub(super) fn predicates_bytes(predicates: &[Predicate]) -> usize {
+    vec_bytes(predicates) + predicates.iter().map(predicate_bytes).sum::<usize>()
+}
+
 fn predicate_bytes(predicate: &Predicate) -> usize {
     match predicate {
         Predicate::Compare { value, .. } => literal_bytes(value),
@@ -131,9 +135,7 @@ fn predicate_bytes(predicate: &Predicate) -> usize {
         Predicate::Like { pattern, .. } | Predicate::Regex { pattern, .. } => pattern.len(),
         Predicate::IsNull { .. } => 0,
         Predicate::Or(branches) => {
-            let branch = |branch: &Vec<Predicate>| {
-                vec_bytes(branch) + branch.iter().map(predicate_bytes).sum::<usize>()
-            };
+            let branch = |branch: &Vec<Predicate>| predicates_bytes(branch);
             vec_bytes(branches) + branches.iter().map(branch).sum::<usize>()
         }
     }

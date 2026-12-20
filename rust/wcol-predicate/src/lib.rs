@@ -18,7 +18,7 @@ pub mod text;
 pub use batch::{
     evaluate_conjunction, retain_text_by, scratch_for, CompiledPredicate, DictScratch, Filter,
 };
-pub use compile::compile;
+pub use compile::{compile, in_bytes, in_value_bytes};
 pub use float::FloatPred;
 pub use integer::IntPred;
 pub use spec::{CmpOp, ColumnMeta, Literal, Predicate};

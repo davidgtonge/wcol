@@ -105,9 +105,7 @@ fn below_sign_bit(objects: &[(&str, &Plan)], column: u32) -> bool {
 /// [`check_read`] honours it.
 pub(crate) fn print(logical: Logical) -> Print {
     match logical {
-        Logical::Decimal { scale, .. } => {
-            u8::try_from(scale).map_or(Print::Plain, |scale| Print::Decimal { scale })
-        }
+        Logical::Decimal { scale, .. } => Print::Decimal { scale },
         Logical::Date => Print::Date,
         Logical::Time { unit, utc } => Print::Time { unit, utc },
         Logical::Timestamp { unit, utc } => Print::Timestamp { unit, utc },

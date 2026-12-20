@@ -77,7 +77,8 @@ fn each_annotation_is_read_or_refused_on_its_physical_type() {
         (P::Int32, decimal(10, 2)),
         (P::Int64, decimal(19, 0)),
         (P::Int64, decimal(4, 5)),
-        (P::Int64, decimal(4, -1)),
+        // A scale below 0 (or past a byte) as the footer keeps it.
+        (P::Int64, decimal(4, u8::MAX)),
         (P::Int32, decimal(0, 0)),
         (P::FixedLenByteArray(15), L::Uuid),
         (P::ByteArray, L::Uuid),

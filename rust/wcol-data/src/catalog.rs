@@ -27,10 +27,12 @@ pub enum Logical {
         bits: u8,
         signed: bool,
     },
-    /// As the footer gives them: whether they fit the physical type is for the reader to check.
+    /// As the footer gives them, one past a byte or below 0 as `u8::MAX`: whether they fit the
+    /// physical type is for the reader to check. Bytes, so that a logical type takes four
+    /// bytes and fits in a catalog column's padding: catalogs are held per task.
     Decimal {
-        precision: i32,
-        scale: i32,
+        precision: u8,
+        scale: u8,
     },
     Date,
     Time {

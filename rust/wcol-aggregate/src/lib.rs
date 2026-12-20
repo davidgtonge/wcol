@@ -49,6 +49,7 @@ mod fold;
 pub mod frame;
 mod heap;
 mod key;
+mod lab;
 pub mod pack;
 mod rank;
 mod raw;

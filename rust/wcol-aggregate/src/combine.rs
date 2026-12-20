@@ -576,6 +576,65 @@ impl Combiner {
         Ok(grouped)
     }
 
+    /// Lab (`WCOL_LAB_UPDATE=runs`): whether the scan gives this combiner's updates as runs
+    /// ([`Combiner::update_runs`]): when the knob says so and every aggregate is an integer one
+    /// or a count, none held, so every row is applied.
+    pub fn takes_runs(schema: &Schema) -> bool {
+        use crate::agg::Agg;
+        let integers = schema
+            .aggs()
+            .iter()
+            .all(|agg| matches!(agg, Agg::Count | Agg::SumInt | Agg::MinInt | Agg::MaxInt));
+        crate::lab::update() == crate::lab::Update::Runs && integers && !schema.counts_only()
+    }
+
+    /// Lab: [`Combiner::update`] of `len` rows, from row `base` of `kept`, which says a bit a
+    /// row which are kept, their groups given as `runs`: each a group and its rows, counted
+    /// from `base`. Only where [`Combiner::takes_runs`].
+    pub fn update_runs(
+        &mut self,
+        runs: &[(usize, core::ops::Range<usize>)],
+        kept: &[u32],
+        base: usize,
+        len: usize,
+        inputs: &[(Input, i8)],
+    ) -> Result<(), CombineError> {
+        if !Self::takes_runs(&self.config.schema) {
+            return Err(CombineError::Internal(
+                "runs only where the combiner takes them",
+            ));
+        }
+        self.apply_runs(runs, kept, base, len, inputs)
+    }
+
+    fn apply_runs(
+        &mut self,
+        runs: &[(usize, core::ops::Range<usize>)],
+        kept: &[u32],
+        base: usize,
+        len: usize,
+        inputs: &[(Input, i8)],
+    ) -> Result<(), CombineError> {
+        if self.drain.busy() {
+            return Err(CombineError::Flushing);
+        }
+        let aggs = self.config.schema.aggs();
+        let first = self.stats.rows == self.adapt_seen;
+        if first && self.config.mode == CombineMode::Adaptive && can_forward(&self.config) {
+            self.shape.fill(aggs, inputs).map_err(CombineError::Agg)?;
+        }
+        let (states, _) = self
+            .table
+            .as_mut()
+            .ok_or(CombineError::Internal("updates are for local combining"))?
+            .states_mut();
+        states
+            .update_runs(runs, kept, base, len, inputs)
+            .map_err(CombineError::Agg)?;
+        self.stats.rows += crate::agg::kept_count(kept, base..base + len);
+        Ok(())
+    }
+
     /// Update every aggregate of group `groups[i]` ([`NO_GROUP`](crate::agg::NO_GROUP): none)
     /// with row `i`'s values of `inputs`: each aggregate's, in the schema's order, and the
     /// constant added to its values ([`crate::columns::Columns::update`]). Returns how many leading rows were

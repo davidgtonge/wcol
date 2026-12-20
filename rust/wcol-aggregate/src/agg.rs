@@ -720,6 +720,102 @@ pub(crate) fn fold(
     }
 }
 
+/// Lab (`WCOL_LAB_UPDATE=runs`): [`fold`] of `runs`, rows of a batch from row `base` of
+/// `kept`, whose bits say which rows are kept, rather than a group id a row. Only integer and
+/// count inputs ([`crate::combine::Combiner::update_runs`]).
+#[inline(never)]
+pub(crate) fn fold_bits(
+    input: Input,
+    need: Need,
+    kept: &[u32],
+    base: usize,
+    runs: &[Run],
+    folds: &mut [(usize, Ints)],
+) {
+    use Input::*;
+    let bit = |r: usize| (kept[(base + r) >> 5] >> ((base + r) & 31)) & 1 != 0;
+    match input {
+        Rows => fold_runs(runs, folds, |rows| Ints {
+            count: kept_count(kept, base + rows.start..base + rows.end),
+            ..NO_INTS
+        }),
+        Int { values, present } if need.sum | need.min_max => {
+            let narrow = !matches!(values, IntRows::I64(_));
+            by_width!(IntRows, values, |v| {
+                fold_runs(runs, folds, |rows| {
+                    let kept = rows.clone().map(|r| bit(r) & (present[r] != 0));
+                    fold_bits_needed(need, narrow, kept.zip(&v[rows]), |&v| i64::from(v))
+                })
+            })
+        }
+        IntDict {
+            ids,
+            entries,
+            present,
+        } if need.sum | need.min_max => {
+            let narrow = !matches!(entries, IntEntries::Int64(_));
+            by_width!(IntEntries, entries, |entry| {
+                fold_runs(runs, folds, |rows| {
+                    let kept = rows.clone().map(|r| bit(r) & (present[r] != 0));
+                    fold_bits_needed(need, narrow, kept.zip(&ids[rows]), |&id| entry(id as usize))
+                })
+            })
+        }
+        // Only counted: whether each kept row is NULL.
+        Present(present)
+        | Int { present, .. }
+        | IntDict { present, .. }
+        | Float { present, .. }
+        | FloatDict { present, .. }
+        | Text { present, .. }
+        | TextDict { present, .. } => fold_runs(runs, folds, |rows| Ints {
+            count: rows.filter(|&r| bit(r) & (present[r] != 0)).count() as u64,
+            ..NO_INTS
+        }),
+    }
+}
+
+/// Lab: [`fold_needed`] of `rows`, each whether it is kept and present, and its raw value.
+#[inline(always)]
+fn fold_bits_needed<R>(
+    need: Need,
+    narrow: bool,
+    rows: impl ExactSizeIterator<Item = (bool, R)>,
+    value: impl Fn(R) -> i64,
+) -> Ints {
+    let narrow = narrow && u32::try_from(rows.len()).is_ok();
+    match (need.sum, need.min_max, narrow) {
+        (false, false, _) => Ints {
+            count: rows.filter(|&(k, _)| k).count() as u64,
+            ..NO_INTS
+        },
+        (true, false, false) => fold_kept::<true, false, false, R>(rows, value),
+        (true, false, true) => fold_kept::<true, false, true, R>(rows, value),
+        (false, true, _) => fold_kept::<false, true, false, R>(rows, value),
+        (true, true, false) => fold_kept::<true, true, false, R>(rows, value),
+        (true, true, true) => fold_kept::<true, true, true, R>(rows, value),
+    }
+}
+
+/// Lab: how many of `rows` `kept` keeps, a bit a row.
+#[inline(always)]
+pub(crate) fn kept_count(kept: &[u32], rows: Range<usize>) -> u64 {
+    if rows.is_empty() {
+        return 0;
+    }
+    let (first, last) = (rows.start, rows.end - 1);
+    let (low, high) = (u32::MAX << (first & 31), u32::MAX >> (31 - (last & 31)));
+    let (a, b) = (first >> 5, last >> 5);
+    let n = match a == b {
+        true => (kept[a] & low & high).count_ones(),
+        false => {
+            let middle: u32 = kept[a + 1..b].iter().map(|w| w.count_ones()).sum();
+            (kept[a] & low).count_ones() + middle + (kept[b] & high).count_ones()
+        }
+    };
+    u64::from(n)
+}
+
 /// Each of `runs`' group and `fold` of its rows, into `folds`.
 #[inline(always)]
 fn fold_runs(runs: &[Run], folds: &mut [(usize, Ints)], fold: impl Fn(Range<usize>) -> Ints) {

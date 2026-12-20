@@ -43,6 +43,8 @@
 //! instead of following one another. An index a first-level cache holds is not fetched ahead
 //! ([`warms`]).
 
+use core::ops::Range;
+
 use crate::agg::AggError;
 use crate::arena::Arena;
 use crate::bytes::{copy_short, le_u64};
@@ -116,6 +118,15 @@ trait KeyStore {
 
     /// Prefetch read `read` of comparing key `id`, those before it already in cache.
     fn warm(&self, id: usize, read: usize);
+
+    /// Lab: its keys as plain slices ([`LeanView`]), with room opened for `n` keys past `held`
+    /// ([`KeyStore::lean_open`]) and closed at `len` after ([`KeyStore::lean_close`]).
+    type View<'a>: LeanView
+    where
+        Self: 'a;
+    fn lean_open(&mut self, held: usize, n: usize);
+    fn lean_view(&mut self) -> Self::View<'_>;
+    fn lean_close(&mut self, len: usize);
 }
 
 impl KeyStore for Packed {
@@ -143,6 +154,19 @@ impl KeyStore for Packed {
                 .wrapping_add(id * self.packing.key_len()),
         );
     }
+
+    type View<'a> = PackedView<'a>;
+
+    fn lean_open(&mut self, _: usize, _: usize) {}
+
+    fn lean_view(&mut self) -> PackedView<'_> {
+        PackedView {
+            len: self.packing.key_len(),
+            bytes: &mut self.bytes,
+        }
+    }
+
+    fn lean_close(&mut self, _: usize) {}
 }
 
 impl KeyStore for Canonical {
@@ -170,6 +194,23 @@ impl KeyStore for Canonical {
             0 => prefetch(self.offsets.as_ptr().wrapping_add(id)),
             _ => prefetch(self.bytes.as_ptr().wrapping_add(self.offsets[id] as usize)),
         }
+    }
+
+    type View<'a> = VarView<'a>;
+
+    fn lean_open(&mut self, held: usize, n: usize) {
+        self.offsets.resize(held + 1 + n, 0);
+    }
+
+    fn lean_view(&mut self) -> VarView<'_> {
+        VarView {
+            bytes: &mut self.bytes,
+            ends: &mut self.offsets,
+        }
+    }
+
+    fn lean_close(&mut self, len: usize) {
+        self.offsets.truncate(len + 1);
     }
 }
 
@@ -927,7 +968,10 @@ pub(crate) fn group(t: &mut GroupTable, keys: KeyBatch, ids: &mut [u32]) -> (usi
         held: t.len,
         room: t.groups - t.len,
     };
+    let lean = crate::lab::group() == crate::lab::Group::Lean;
     let (grouped, new, part) = match (&mut t.keys.store, t.find) {
+        (Store::Fixed(s), Find::ByKey) if lean => resolve_lean(s, groups, keys, ids),
+        (Store::Var(s), Find::ByKey) if lean => resolve_lean(s, groups, keys, ids),
         (Store::Fixed(s), Find::ByKey) => resolve(s, groups, keys, ids),
         (Store::Var(s), Find::ByKey) => resolve(s, groups, keys, ids),
         (Store::Fixed(s), Find::Append) => append(s, groups, keys, ids),
@@ -1036,6 +1080,247 @@ fn resolve<S: KeyStore>(
     s.bytes().truncate(end);
     g.hashes.truncate(g.held + new);
     (grouped, new, part)
+}
+
+/// Lab (`WCOL_LAB_GROUP=lean`): [`resolve`], its keys found or inserted by [`lean_keys`] a run of
+/// [`PROBE_AHEAD`] at a time, the runs ahead fetched as [`resolve`] fetches them. The leading keys
+/// that fit the table whatever each inserts, as many as it has groups for whose bytes fit the
+/// store, check for no room.
+fn resolve_lean<S: KeyStore>(
+    s: &mut S,
+    g: Groups,
+    keys: KeyBatch,
+    ids: &mut [u32],
+) -> (usize, usize, Option<Part>) {
+    let n = ids.len();
+    let (used, span) = (s.bytes().len(), keys.span(n));
+    let limit = used + span.len().min(s.room());
+    s.bytes().extend_from_slice(&span[..limit - used]);
+    g.hashes.extend_from_slice(&keys.hashes[..n.min(g.room)]);
+    s.lean_open(g.held, n.min(g.room));
+    let first = keys.offsets[0];
+    let fit = keys.offsets[1..=n.min(g.room)]
+        .partition_point(|&end| (end - first) as usize <= limit - used);
+    let warm = warms(g.index.tags.len());
+    let lead = if PREFETCHES { S::READS + 1 } else { 1 };
+    let run = |r: usize| &keys.hashes[(r * PROBE_AHEAD).min(n)..((r + 1) * PROBE_AHEAD).min(n)];
+    if warm {
+        let slots = g.index.slots();
+        (0..lead).for_each(|r| slots.warm(run(r)));
+    }
+    let mut behind = [None; PROBE_AHEAD];
+    let mut at = Lean {
+        new: 0,
+        end: used,
+        held: g.held,
+        room: g.room,
+        limit,
+    };
+    let (mut held, mut grouped, mut part) = (true, n, None);
+    for c in 0..n.div_ceil(PROBE_AHEAD) {
+        let rows = c * PROBE_AHEAD..((c + 1) * PROBE_AHEAD).min(n);
+        if warm {
+            let slots = g.index.slots();
+            slots.warm(run(c + lead));
+            if PREFETCHES {
+                if S::READS == 2 {
+                    behind.iter().flatten().for_each(|&id| s.warm(id, 1));
+                    behind.fill(None);
+                }
+                let candidates = if held { run(c + S::READS) } else { &[] };
+                for (id, &hash) in behind.iter_mut().zip(candidates) {
+                    *id = slots.candidate(hash);
+                    if let Some(id) = *id {
+                        s.warm(id, 0);
+                    }
+                }
+            }
+        }
+        let (before, len) = (at.new, rows.len());
+        let (tags, slot_ids) = (
+            g.index.tags.as_chunks_mut::<8>().0,
+            g.index.ids.as_chunks_mut::<8>().0,
+        );
+        let hashes = &mut g.hashes[g.held..];
+        let view = s.lean_view();
+        let looked = match rows.end <= fit {
+            true => lean_keys::<_, false>(view, tags, slot_ids, hashes, keys, rows, ids, &mut at),
+            false => lean_keys::<_, true>(view, tags, slot_ids, hashes, keys, rows, ids, &mut at),
+        };
+        if let Err((i, p)) = looked {
+            (grouped, part) = (i, Some(p));
+            break;
+        }
+        held = at.new - before < len;
+    }
+    s.bytes().truncate(at.end);
+    s.lean_close(g.held + at.new);
+    g.hashes.truncate(g.held + at.new);
+    (grouped, at.new, part)
+}
+
+/// What a batch's lookups have inserted, and the room they may take.
+struct Lean {
+    /// Groups inserted, and where the store's bytes end.
+    new: usize,
+    end: usize,
+    /// Groups the table held, and room for more; the store's bytes past which none go.
+    held: usize,
+    room: usize,
+    limit: usize,
+}
+
+/// A store's keys as [`lean_keys`] reads and writes them: plain slices, so that writing a key
+/// reloads nothing.
+trait LeanView {
+    /// Whether key `id` is `key`.
+    fn same(&self, id: usize, key: &[u8]) -> bool;
+    /// Put `key` in at `end` of the bytes as group `id`'s, copying it there if `copy`.
+    fn put(&mut self, id: usize, end: usize, key: &[u8], copy: bool);
+}
+
+struct PackedView<'a> {
+    bytes: &'a mut [u8],
+    len: usize,
+}
+
+struct VarView<'a> {
+    bytes: &'a mut [u8],
+    /// Key `id` ends at `ends[id + 1]`.
+    ends: &'a mut [u32],
+}
+
+impl LeanView for PackedView<'_> {
+    /// Compared inline: a packed key is short, and a call would spill the loop's registers.
+    #[inline(always)]
+    fn same(&self, id: usize, key: &[u8]) -> bool {
+        same_bytes(&self.bytes[id * self.len..][..self.len], key)
+    }
+
+    #[inline(always)]
+    fn put(&mut self, _: usize, end: usize, key: &[u8], copy: bool) {
+        if copy {
+            copy_short(&mut self.bytes[end..end + key.len()], key);
+        }
+    }
+}
+
+impl LeanView for VarView<'_> {
+    /// Compared by the library: a string key is mostly long.
+    #[inline(always)]
+    fn same(&self, id: usize, key: &[u8]) -> bool {
+        &self.bytes[self.ends[id] as usize..self.ends[id + 1] as usize] == key
+    }
+
+    #[inline(always)]
+    fn put(&mut self, id: usize, end: usize, key: &[u8], copy: bool) {
+        if copy {
+            copy_short(&mut self.bytes[end..end + key.len()], key);
+        }
+        // Within the arena, whose length fits a `u32`.
+        self.ends[id + 1] = (end + key.len()) as u32;
+    }
+}
+
+/// `a == b`, a word at a time inline: no library call, which would spill the loop's registers.
+#[inline(always)]
+fn same_bytes(a: &[u8], b: &[u8]) -> bool {
+    let n = a.len();
+    if n != b.len() {
+        return false;
+    }
+    match n {
+        0 => true,
+        1..=3 => (a[0], a[n / 2], a[n - 1]) == (b[0], b[n / 2], b[n - 1]),
+        4..=7 => {
+            crate::bytes::le_u32(a, 0) == crate::bytes::le_u32(b, 0)
+                && crate::bytes::le_u32(a, n - 4) == crate::bytes::le_u32(b, n - 4)
+        }
+        _ => {
+            let mut i = 0;
+            while i + 8 < n {
+                if le_u64(a, i) != le_u64(b, i) {
+                    return false;
+                }
+                i += 8;
+            }
+            le_u64(a, n - 8) == le_u64(b, n - 8)
+        }
+    }
+}
+
+/// Find or insert keys `rows` of the batch, as [`resolve`] does each, into `ids`: when `CHECKED`,
+/// stopping at the first that needs a group or bytes the table has no room for, with that
+/// key's row and the [`Part`]. Not inlined: its loop keeps its state in registers, which in
+/// [`group`], beside every other store's and mode's loops, it spills.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn lean_keys<V: LeanView, const CHECKED: bool>(
+    mut view: V,
+    tags: &mut [[u8; 8]],
+    slot_ids: &mut [[u32; 8]],
+    hashes: &mut [u64],
+    keys: KeyBatch,
+    rows: Range<usize>,
+    ids: &mut [u32],
+    at: &mut Lean,
+) -> Result<(), (usize, Part)> {
+    let (offsets, batch_hashes) = (&keys.offsets[..rows.end + 1], &keys.hashes[..rows.end]);
+    let ids = &mut ids[..rows.end];
+    // One length, so that a group's tags and ids are read with one bounds check.
+    let slot_ids = &mut slot_ids[..tags.len()];
+    let mask = tags.len() - 1;
+    let (held, room, limit) = (at.held, at.room, at.limit);
+    let (mut new, mut end) = (at.new, at.end);
+    let mut stopped = Ok(());
+    'keys: for i in rows {
+        let hash = batch_hashes[i];
+        let key = &keys.bytes[offsets[i] as usize..offsets[i + 1] as usize];
+        let tag = tag_of(hash);
+        let lanes = LANES.wrapping_mul(u64::from(tag));
+        let (mut group, mut step) = (hash as usize & mask, 0);
+        let (group, k) = loop {
+            let word = u64::from_le_bytes(tags[group]);
+            let x = word ^ lanes;
+            let mut found = x.wrapping_sub(LANES) & !x & HIGH;
+            while found != 0 {
+                let k = (found.trailing_zeros() / 8) as usize & 7;
+                let id = slot_ids[group][k];
+                if tags[group][k] == tag && view.same(id as usize, key) {
+                    ids[i] = id;
+                    continue 'keys;
+                }
+                found &= found - 1;
+            }
+            let empty = word & HIGH;
+            if empty != 0 {
+                break (group, (empty.trailing_zeros() / 8) as usize & 7);
+            }
+            step += 1;
+            group = (group + step) & mask;
+        };
+        if CHECKED && new == room {
+            stopped = Err((i, Part::Groups));
+            break;
+        }
+        if CHECKED && end + key.len() > limit {
+            stopped = Err((i, Part::Keys));
+            break;
+        }
+        let id = held + new;
+        view.put(id, end, key, new < i);
+        if new < i {
+            hashes[new] = hash;
+        }
+        end += key.len();
+        tags[group][k] = tag;
+        // Ids are below `u32::MAX` ([`bytes_for`]).
+        slot_ids[group][k] = id as u32;
+        ids[i] = id as u32;
+        new += 1;
+    }
+    (at.new, at.end) = (new, end);
+    stopped
 }
 
 /// [`group`] appending: each key a group of its own, unindexed, as many leading keys as the

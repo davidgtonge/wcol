@@ -1130,6 +1130,59 @@ impl Columns {
         }
     }
 
+    /// Lab (`WCOL_LAB_UPDATE=runs`): [`Columns::update`] of `runs`, each a group and its rows of
+    /// the batch, which are rows from `base` of `kept`, a bit a row: integer and count
+    /// aggregates only ([`crate::combine::Combiner::update_runs`]).
+    #[inline(never)]
+    pub(crate) fn update_runs(
+        &mut self,
+        runs: &[agg::Run],
+        kept: &[u32],
+        base: usize,
+        len: usize,
+        inputs: &[(Input, i8)],
+    ) -> Result<(), AggError> {
+        let (layout, stores) = (&self.layout, &mut self.stores);
+        let aggs = &layout.aggs;
+        agg::check_inputs(aggs, inputs)?;
+        let kept_present = |present: &[u8]| {
+            let bit = |r: usize| (kept[(base + r) >> 5] >> ((base + r) & 31)) & 1 != 0;
+            (0..len).all(|r| !bit(r) | (present[r] != 0))
+        };
+        let proven = layout.shared.iter().all(|&a| match inputs[a].0 {
+            Input::Rows => true,
+            Input::Present(present)
+            | Input::Int { present, .. }
+            | Input::Float { present, .. }
+            | Input::IntDict { present, .. }
+            | Input::FloatDict { present, .. }
+            | Input::Text { present, .. }
+            | Input::TextDict { present, .. } => kept_present(present),
+        });
+        if !proven {
+            return Err(AggError::Unproven);
+        }
+        let shares = |b: usize, input| agg::same(inputs[b].0, input);
+        let mut folds = [(0, agg::NO_INTS); CHUNK];
+        for runs in runs.chunks(CHUNK) {
+            let n = runs.len();
+            for (a, &(input, _)) in inputs.iter().enumerate() {
+                if (0..a).any(|b| shares(b, input)) {
+                    continue;
+                }
+                let sharing = || (a..aggs.len()).filter(|&b| shares(b, input));
+                let need = sharing().fold(agg::Need::default(), |need, b| {
+                    need.and(agg::Need::of(aggs[b]))
+                });
+                agg::fold_bits(input, need, kept, base, runs, &mut folds[..n]);
+                for b in sharing() {
+                    apply_folds(layout, stores, b, &folds[..n], inputs[b].1)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Test-only: columns of `layout` at their widest holding `rows`, rows of `rw` words, as
     /// they are: sketch slots point where the rows' do.
     #[cfg(test)]

@@ -285,6 +285,10 @@ struct Keyed {
     values: Vec<(Input<'static>, i8)>,
     /// Rows keyed, and keys written and hashed, by this output.
     stats: KeyingStats,
+    /// Lab (`WCOL_LAB_UPDATE=runs`): whether the combiner takes runs ([`Combiner::takes_runs`]),
+    /// and room for a segment's: each a group and its rows.
+    takes_runs: bool,
+    runs: Vec<(usize, Range<usize>)>,
 }
 
 /// What a combine of `config` keying `batch_rows` a batch holds besides its combiner's table
@@ -728,7 +732,16 @@ impl Keyed {
         // `words`, `hashes` and `folds`.
         let words = batch_rows.div_ceil(32) + batch_rows + rows.div_ceil(32) + rows + 3 * keys + 1;
         let inputs = config.schema.aggs().len() * size_of::<(Input<'static>, i8)>();
-        words * size_of::<u32>() + 3 * keys * size_of::<u64>() + key_bytes + inputs
+        let runs = Self::runs_room(config, keys) * size_of::<(usize, Range<usize>)>();
+        words * size_of::<u32>() + 3 * keys * size_of::<u64>() + key_bytes + inputs + runs
+    }
+
+    /// Lab: room for a segment's runs, one a key, if the combiner takes them.
+    fn runs_room(config: &CombinerConfig, keys: usize) -> usize {
+        match Combiner::takes_runs(&config.schema) {
+            true => keys,
+            false => 0,
+        }
     }
 
     fn new(config: &CombinerConfig, batch_rows: usize) -> Self {
@@ -754,6 +767,8 @@ impl Keyed {
             groups: vec![NO_GROUP; batch_rows].into(),
             values: Vec::with_capacity(config.schema.aggs().len()),
             stats: KeyingStats::default(),
+            takes_runs: Combiner::takes_runs(&config.schema),
+            runs: Vec::with_capacity(Self::runs_room(config, keys)),
         }
     }
 
@@ -959,6 +974,9 @@ impl Keyed {
         columns: Columns<'_, '_>,
         rows: Range<usize>,
     ) -> Result<Option<usize>, Failed> {
+        if self.takes_runs && self.key_parts > 0 {
+            return self.update_runs(combiner, aggs, columns, rows);
+        }
         let stop = self.groups_of(rows.clone());
         let taken = match stop > rows.start {
             true => {
@@ -971,6 +989,39 @@ impl Keyed {
         };
         let at = rows.start + taken;
         Ok((at < rows.end).then_some(at))
+    }
+
+    /// Lab (`WCOL_LAB_UPDATE=runs`): [`Keyed::update`] by the segment's runs, each a key's
+    /// group and its rows from its head to the next key's, rather than a group a row.
+    fn update_runs(
+        &mut self,
+        combiner: &mut Combiner,
+        aggs: &[AggInput],
+        columns: Columns<'_, '_>,
+        rows: Range<usize>,
+    ) -> Result<Option<usize>, Failed> {
+        let (n, given) = (self.n_keys, self.given);
+        let stop = match given < n {
+            true => self.heads[given] as usize,
+            false => rows.end,
+        };
+        if stop > rows.start {
+            let (heads, ids) = (&self.heads[..n], &self.ids[..given]);
+            self.runs.clear();
+            self.runs.extend(ids.iter().enumerate().map(|(k, &id)| {
+                let end = heads.get(k + 1).map_or(rows.end, |&h| h as usize);
+                (
+                    id as usize,
+                    heads[k] as usize - rows.start..end - rows.start,
+                )
+            }));
+            let values = agg_inputs(&mut self.values, aggs, columns, rows.start..stop)?;
+            let len = stop - rows.start;
+            let updated = combiner.update_runs(&self.runs, &self.kept, rows.start, len, &values);
+            self.values = emptied(values);
+            updated?;
+        }
+        Ok((stop < rows.end).then_some(stop))
     }
 
     /// Each of `rows`' group, until the first kept row whose key has none: the table was full.

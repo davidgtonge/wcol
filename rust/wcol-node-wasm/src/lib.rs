@@ -1,5 +1,5 @@
 //! Node Wasm. The statics below keep `wcol-exec`'s exports linked: allocation, errors and
-//! telemetry, and the stream pool.
+//! telemetry, the stream pool, and with `kmeans` its resident k-means.
 
 #![deny(unused, dead_code)]
 
@@ -18,3 +18,9 @@ static KEEP_NODE_FFI: [wcol_exec::ffi::memory::FfiSymbol;
 #[used]
 static KEEP_STREAM_POOL_FFI: [wcol_exec::ffi::memory::FfiSymbol;
     wcol_exec::ffi::pool::STREAM_POOL_FFI_LEN] = wcol_exec::ffi::pool::STREAM_POOL_FFI;
+
+#[cfg(feature = "kmeans")]
+#[allow(dead_code)]
+#[used]
+static KEEP_RESIDENT_FFI: [wcol_exec::ffi::memory::FfiSymbol; 4] =
+    wcol_exec::ffi::pool::resident::RESIDENT_FFI;

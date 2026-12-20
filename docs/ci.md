@@ -12,8 +12,11 @@ on one of them: 4 vCPUs and 16 GB, on x86-64 (`ubuntu-24.04`) or arm64 (`ubuntu-
 
 ## `check`
 
-Lint and the Rust tests, the native reducer server, the Wasm and Workers build, the typecheck
-and `npm test`. Then `npm run clickbench:local`: the real coordinator and node Workers on
+Lint and the Rust tests, with the optional `kmeans` feature on as the Wasm builds have it,
+then the native default without it (`npm run test:rust:no-kmeans`: clippy over `wcol-exec`,
+`wcol-plan` and `wcol`, and `wcol-plan`'s unit tests, one of which checks `CREATE MODEL` is
+refused). Then the native reducer server, the Wasm and Workers build, the typecheck and
+`npm test`. Then `npm run clickbench:local`: the real coordinator and node Workers on
 Miniflare, as Wasm, against the committed 500k sample, checked against live DuckDB under
 `scripts/clickbench-oracle.ts`'s rules.
 

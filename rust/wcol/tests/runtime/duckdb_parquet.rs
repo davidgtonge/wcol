@@ -8,8 +8,8 @@
 //! WCOL's SQL has no IS NULL (asked here as COUNT(*) beside COUNT(c)), OR, NULL or NaN literals,
 //! hash(), coalesce(), isnan(), signbit(), EXCEPT ALL, vector_type(), parquet_metadata(),
 //! EXPLAIN ANALYZE or settings, and reads no nested column, encrypted file, or logical type
-//! (DECIMAL, TIMESTAMP and the rest read as their physical values): what of each test needs
-//! those is not ported.
+//! beyond text, integers, DATE, TIME, TIMESTAMP, DECIMAL of at most 18 digits and UUID: what
+//! of each test needs those is not ported.
 
 #[path = "../common/duckdb.rs"]
 mod duckdb;
@@ -380,14 +380,15 @@ fn corrupt_statistics() {
     // `KNOWN_WRONG` in `parquet_testing.rs`. COUNT has the column scanned.
     let range = "SELECT MIN(hcol0), MAX(hcol0), COUNT(hcol0) FROM t";
     assert_rows(name, range, &[1024], json!([[255, 255, 1]]));
-    // 2021-01-01 12:00:00 in milliseconds, as WCOL reads a TIMESTAMP. Its chunks begin with a
-    // dictionary page that their footer does not give (no dictionary offset, and no dictionary
-    // encoding listed), and WCOL sizes dictionaries from the footer, so with ZSTD built it
-    // refuses the dictionary as too large for the none it planned.
+    // 2021-01-01 12:00:00, as WCOL prints a TIMESTAMP. Its chunks begin with a dictionary page
+    // that their footer does not give (no dictionary offset, and no dictionary encoding listed),
+    // and WCOL sizes dictionaries from the footer, so with ZSTD built it refuses the dictionary
+    // as too large for the none it planned.
     let name = "parquet-testing/corrupt_stats.parquet";
     let groups = "SELECT A, COUNT(*) FROM t GROUP BY A";
+    let group = json!([["2021-01-01 12:00:00", 5]]);
     let refusals = ["NotBuilt(Zstd)", "DictionaryTooLarge"];
-    assert_rows_or_refused(name, groups, json!([[1609502400000i64, 5]]), &refusals);
+    assert_rows_or_refused(name, groups, group, &refusals);
 }
 
 /// many_pages_per_chunk.test: more than 32,767 pages in one column chunk. DuckDB 1.3.2 cannot
@@ -553,7 +554,8 @@ fn text_min_max_over_an_empty_dictionary() {
 }
 
 /// As [`text_min_max_over_an_empty_dictionary`], for the values `approx_count_distinct`
-/// sketches: `cancelled_at` (INT64) and `location_id` (DOUBLE) are 187 NULL rows each.
+/// sketches: `cancelled_at` (a TIMESTAMP in INT64) and `location_id` (DOUBLE) are 187 NULL
+/// rows each.
 #[test]
 fn approx_count_distinct_over_an_empty_dictionary() {
     let name = "parquet-testing/bug14120-dict-nulls-only.parquet";

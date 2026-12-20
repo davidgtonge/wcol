@@ -372,6 +372,66 @@ fn aggregate_export_is_written_by_the_finalizer() {
     );
 }
 
+/// A DATE exports as a DATE, from a scan and from a finalizer, and concatenates; WCOL's
+/// Parquet writer annotates no other logical type, so exporting any other typed column, or
+/// concatenating a file holding one, or splitting files by one, is refused as it is planned.
+#[test]
+fn a_date_exports_as_a_date_and_other_typed_columns_are_refused() {
+    use wcol_data::catalog::Logical;
+    use wcol_plan::plan::parquet_concat::concat_program_from_footers;
+    let file = std::fs::read(fixture_path("types/duckdb_types.parquet")).unwrap();
+    let logicals = |part: &[u8]| -> Vec<Logical> {
+        footer(part)
+            .leaves
+            .iter()
+            .map(|leaf| leaf.logical)
+            .collect()
+    };
+    let (_, parts) = export(&file, Some("SELECT i, d FROM t WHERE i < 12"), 1);
+    assert_eq!(logicals(&parts[0]), [Logical::None, Logical::Date]);
+    assert_eq!(
+        query(&parts[0], "SELECT i, d FROM t ORDER BY i", 1),
+        query(&file, "SELECT i, d FROM t WHERE i < 12 ORDER BY i", 1)
+    );
+    assert!(concat_program_from_footers(&[(*footer(&parts[0])).clone()]).is_ok());
+    let err = concat_program_from_footers(&[(*footer(&file)).clone()]).unwrap_err();
+    assert!(err.contains("which page copy cannot annotate"), "{err}");
+    let sql = "SELECT d, MAX(d) AS hi, COUNT(*) AS n FROM t GROUP BY d ORDER BY d";
+    let (_, parts) = export(&file, Some(sql), 2);
+    let date = Logical::Date;
+    assert_eq!(logicals(&parts[0]), [date, date, Logical::None]);
+    assert_eq!(
+        query(&parts[0], "SELECT d, hi, n FROM t", 1),
+        query(&file, sql, 1)
+    );
+    for sql in [
+        "SELECT dec4 FROM t",
+        "SELECT d, t FROM t WHERE i < 3",
+        "SELECT d, MIN(ts) AS lo FROM t GROUP BY d",
+        "SELECT SUM(dec18) AS s FROM t",
+        "SELECT MIN(ts) AS lo FROM t WHERE i > 2",
+        "SELECT uuid FROM t ORDER BY i",
+    ] {
+        let body = for_native(&format!(
+            r#"{{"sources":{{"t":{{"bucket":"output","key":"t.parquet"}}}},"sql":{sql:?},"output":{{"format":"parquet","bucket":"output","prefix":"out/"}}}}"#
+        ));
+        let (request, _) = job_sources(&body).unwrap();
+        let err = plan_job(&request, &[footer(&file)], 2, 1024, None, None, &body)
+            .err()
+            .unwrap_or_else(|| panic!("{sql} was planned"));
+        let message = err.as_str();
+        assert_eq!(err.class(), ErrorClass::Refused, "{sql}: {message}");
+        assert!(message.contains("cannot export"), "{sql}: {message}");
+    }
+    // A Hive path would hold a DATE's days.
+    let body = for_native(
+        r#"{"sources":{"t":{"bucket":"output","key":"t.parquet"}},"sql":"SELECT i, d FROM t","output":{"format":"parquet","bucket":"output","prefix":"out/","partitionBy":["d"]}}"#,
+    );
+    let (request, _) = job_sources(&body).unwrap();
+    let err = plan_job(&request, &[footer(&file)], 2, 1024, None, None, &body).err();
+    assert!(err.is_some_and(|err| err.as_str().contains("partitionBy d is a DATE")));
+}
+
 #[test]
 fn finaliser_concat_copies_every_input_into_one_file() {
     let file = fixture();
@@ -418,6 +478,7 @@ fn distinct_group_job_plans_hash_reducers() {
     );
 }
 
+#[cfg(feature = "kmeans")]
 #[test]
 fn create_model_plans_its_select_as_a_row_graph() {
     let file = fixture();
@@ -446,6 +507,7 @@ fn create_model_plans_its_select_as_a_row_graph() {
 
 /// A model's one task, loaded through the stream pool, then two rounds run on it: its moments
 /// and sample, then the rounds' partials, without reads.
+#[cfg(feature = "kmeans")]
 #[test]
 fn resident_graph_retains_rows_and_resumes_through_the_stream_pool() {
     use wcol_exec::kernels::kmeans::{wire, IterativeKernel, KMeansConfig, KMeansKernel};
@@ -1311,6 +1373,7 @@ fn range_scans_send_each_row_to_one_range() {
                     ResultColumn {
                         name: name.to_string(),
                         column,
+                        print: wcol_exec::tasks::finalise::json::Print::Plain,
                     }
                 })
                 .collect();

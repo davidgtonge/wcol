@@ -269,6 +269,31 @@
 {"id":"S22","rows":[[500000]]}
 {"id":"S23","rows":[[3]]}
 {"id":"S24","rows":[[761]]}
+{"id":"S25","rows":[[229,5049],[2,2456],[208,505],[1,375],[226,258],[7,242],[47,198],[8,170],[35,158],[11,139]]}
+{"id":"S26","rows":[["https://produkty%2Fproduct",5712],["https://produkty%2F",3197],["https://produkty/kurortmag",2874],["https://produkty%2Fpulove.ru/kiroverlanet.ru/otdam-soul",2740],["https://produkty%2Fpulove.ru/album/login",2513],["https://produkty/full&qset=159508&s_yers",1810],["https://produkty%2Fpulove.ru/moscow",1215],["https://produkty%2Fplata-pr-advert27929217742/4F2E",1161],["https://produktov_55_ru",1117],["https://produkty%2Fpulove.ru/kiroverlanet.ru/otdam-souls 2&where=all&filmId=hzuULzEPUXI&where=all",1090]]}
+{"id":"S27","ordered":true,"rows":[[1738,150715],[1468,85365],[2096,58355],[2017,55651],[1187,31936]]}
+{"id":"S28","ordered":true,"rows":[[0,36],[176,26],[253,86],[339,8],[362,52]]}
+{"id":"S29","ordered":true,"rows":[["ведомосквы вместу",4823],["ведомосквы вы из",2406],["ведомосквиталия страции",1986],["ведомосковский",1648],["покеты рецепт засня",959]]}
+{"id":"S30","rows":[["https://produkty%2Fplata-pr-advert279299881/detail.aspx?State=15&tab=user_id=607&lang=&geoa=1&TID=3219013070948/page.google-poigraphic"],["https://produkty%2Fplata-pr-advert279299881/detail.aspx?State=15&tab=user_id=607&lang=&geoa=1&TID=3219013070948/page.google-poigraphic"],["https://produkty%2Fpulove.ru/kiroverlanet.ru/otdam-soul/topic.aspx#location-1room=19&qset=google.com/iframe-owa.html%3Fhtml5/v12"]]}
+{"id":"S31","error":"Binder Error: Referenced column \"URL\" not found in FROM clause!"}
+{"id":"S32","error":"Binder Error: Referenced table \"hits\" not found!"}
+{"id":"S33","error":"Parser Error: Duplicate CTE name \"t\""}
+{"id":"S34","rows":[[22206]]}
+{"id":"S35","rows":[[3]]}
+{"id":"S36","rows":[[14.465499783017503,532]]}
+{"id":"S37","rows":[[254,34070]]}
+{"id":"S38","rows":[[51]]}
+{"id":"S39","rows":[[11908]]}
+{"id":"S40","rows":[[1],[3],[8]]}
+{"id":"S41","rows":[[0]]}
+{"id":"S42","rows":[[8]]}
+{"id":"S43","rows":[[3],[4]]}
+{"id":"S44","rows":[[1],[6],[8]]}
+{"id":"S45","rows":[[2.7402]]}
+{"id":"S46","error":"Invalid Input Error: More than one row returned by a subquery used as an expression - scalar subqueries can only return a single row."}
+{"id":"S47","rows":[[0]]}
+{"id":"S48","rows":[[320790]]}
+{"id":"S49","error":"Binder Error: Subquery returns 2 columns - expected 1"}
 {"id":"T01","rows":[["1969-12-31","2020-01-02"]]}
 {"id":"T02","rows":[["1999-12-31 23:59:59","2020-01-02 03:04:05.123456"]]}
 {"id":"T03","rows":[[11.84,-0.5]]}

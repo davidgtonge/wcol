@@ -2,13 +2,14 @@
 
 WCOL is a SQL engine for Parquet, written in Rust. One engine runs natively, on one thread or many; distributed across Cloudflare Durable Objects; and in a web page, in one Web Worker. It keeps to a memory budget in each: natively and on Cloudflare it spills to stay within it, and in the browser it refuses a query that would not fit. It runs all 43 ClickBench queries.
 
-On CI's shared 4-vCPU runners, on the full ClickBench table with 12 GiB of memory, WCOL took 0.82 of DuckDB 2.0.1's time by geometric mean on x86-64, and 0.76 on arm64 (`main` at `d6587cf`, 2026-12-19). Those means count all 43 queries with 10 ms added to each time, as ClickBench scores them. They include Q0 and Q6, which WCOL answers from the Parquet footer; over the other 41 they are 0.90 and 0.83. Below 1, WCOL is faster.
+On CI's shared 4-vCPU runners, on the full ClickBench table with 12 GiB of memory, WCOL took 0.74 of DuckDB 2.0.1's time by geometric mean on x86-64, and 0.71 on arm64 (`main` at `f185ecd`, 2026-12-20). In total it took 56.8 s against DuckDB's 84.4 s on x86-64, and 35.1 s against 51.4 s on arm64. Those means count all 43 queries with 10 ms added to each time, as ClickBench scores them. They include Q0 and Q6, which WCOL answers from the Parquet footer; over the other 41 they are 0.77 and 0.74. Both engines were timed warm, with the file's footer already parsed, as a server that stays up would run. Below 1, WCOL is faster.
 
 | | Result | Commit, data, date |
 |---|---|---|
-| ClickBench coverage | All 43 queries run on `main`. On full hits, 42 matched DuckDB's answers on both CI runners; Q17, whose `LIMIT` has no `ORDER BY`, was timed but not checked | `d6587cf`, CI run 50466981186, 2026-12-19 |
-| Native, CI x86-64, 4 vCPUs, 12 GiB | 0.819 of DuckDB 2.0.1's time by geometric mean over 43 queries, 0.897 without Q0 and Q6; 103.1 s against 108.7 s in total; faster on 23 of 43 | `d6587cf`, CI run 50466981186 (AMD EPYC 7763), 2026-12-19 |
-| Native, CI arm64, 4 vCPUs, 12 GiB | 0.762 over 43 queries, 0.828 without Q0 and Q6; 64.6 s against 68.8 s; faster on 28 of 43 | `d6587cf`, CI run 50466981186 (Neoverse-N2), 2026-12-19 |
+| ClickBench coverage | All 43 queries run on `main`. On full hits, 42 matched DuckDB's answers on both CI runners; Q17, whose `LIMIT` has no `ORDER BY`, was timed but not checked | `f185ecd`, CI run 50579494962, 2026-12-20 |
+| Native, CI x86-64, 4 vCPUs, 12 GiB | 0.743 of DuckDB 2.0.1's time by geometric mean over 43 queries, 0.775 without Q0 and Q6; 56.8 s against 84.4 s in total; faster on 28 of 43 | `f185ecd`, CI run 50579494962 (AMD EPYC 9V74), 2026-12-20 |
+| Native, CI arm64, 4 vCPUs, 12 GiB | 0.709 over 43 queries, 0.738 without Q0 and Q6; 35.1 s against 51.4 s; faster on 36 of 43 | `f185ecd`, CI run 50579494962 (Neoverse-V3), 2026-12-20 |
+| Lab: against ClickHouse, hot | WCOL took 1.98 times ClickHouse 27.1's hot time by geometric mean on x86-64, and 1.62 times on arm64; DuckDB 2.0.1 took 3.01 and 3.08 times. One run on CI's runners, not a ClickBench submission | `dbf2467`, draft PR #59, run 50533226879 (Intel Xeon 6975P-C, Neoverse-N2), 2026-12-19 |
 | Older: native, 16 vCPUs, 8 GiB | 0.97 of DuckDB 2.0.1's time by geometric mean over 31 queries, 1.13 times its total over 33 | `6e309f7`, GCP `c2d-highcpu-16`, 2026-12-17 |
 | Older: native, 16 cores, 2 GiB | 10.2 s over 29 queries, against DuckDB 1.3.2's 27.7 s; DuckDB ran out of memory on Q33, and WCOL finished it | `a2a62a3`, GCP `c4n-standard-48-lssd`, 2026-12-15 |
 | Older: among ClickBench's published results | Over 33 queries, scaled to ClickBench's machine: 11th of 38 single-file Parquet entries, and 5th of 22 in ClickBench's default view. Not a submission | `6e309f7`, 2026-12-17; ClickBench at `d664a895` |
@@ -16,7 +17,7 @@ On CI's shared 4-vCPU runners, on the full ClickBench table with 12 GiB of memor
 | Older: Cloudflare, cold, as deployed | 1.75 times Athena's hot times by geometric mean and 1.83 times their total, over 37 queries, every job starting fresh objects | `f28ebf9`, 2026-12-16 |
 | Single core | Not measured on full ClickBench data yet | |
 
-The CI run is the newest. The rows marked older were made by hand, on GCP VMs and on Cloudflare, between 2026-12-15 and 2026-12-17, when `main` ran 39 of the 43 queries or fewer. Each needs a VM or a deploy started by hand, and none has been repeated on `main` since. The sections below give each method, and `docs/results/` holds every query of every run, each row naming the run it came from.
+The CI runs are the newest. The lab row is a single experimental run on CI's runners. The rows marked older were made by hand, on GCP VMs and on Cloudflare, between 2026-12-15 and 2026-12-17, when `main` ran 39 of the 43 queries or fewer. Each needs a VM or a deploy started by hand, and none has been repeated on `main` since. The sections below give each method, and `docs/results/` holds every query of every run, each row naming the run it came from.
 
 The same engine runs in four ways:
 
@@ -37,10 +38,10 @@ Nothing runs between queries. A Cloudflare job wakes the Durable Objects it need
 These are goals, not results. Each links to where it stands today.
 
 1. Run all 43 ClickBench queries, wherever WCOL runs. All 43 run natively and match DuckDB. On Cloudflare, the deployed build predates the last four, and 37 of its 39 ran: [ClickBench coverage](#clickbench-coverage).
-2. Be competitive with DuckDB, on a single core and on many cores. On CI's 4 vCPUs WCOL is faster by geometric mean on both runners: 0.82 on x86-64 and 0.76 on arm64 over all 43 queries, and 0.90 and 0.83 without the two footer answers. On one core it has not been measured: [Benchmarks](#benchmarks).
+2. Be competitive with DuckDB, on a single core and on many cores. On CI's 4 vCPUs WCOL is faster by geometric mean on both runners: 0.74 on x86-64 and 0.71 on arm64 over all 43 queries, and 0.77 and 0.74 without the two footer answers. It is faster in total too, at 0.67 and 0.68 of DuckDB's time. On one core it has not been measured: [Benchmarks](#benchmarks).
 3. Run the same engine on memory-constrained Durable Objects as natively: [On Cloudflare](#on-cloudflare).
 
-On CI, WCOL's largest ratios to DuckDB are on group-bys with many groups (Q32, Q18, Q17, Q33) and exact distinct counts (Q9, Q8, Q4, Q13), and the group-bys are where it loses the most time.
+On CI, WCOL's largest ratios to DuckDB are on exact distinct counts (Q9, Q4 and Q8, and Q13 on arm64) and on two short sums over the whole table (Q2 and Q29). It loses the most time on Q9, and on x86-64 on Q18, a group-by with many groups. In a lab run against ClickHouse, WCOL took 1.98 times ClickHouse's time by geometric mean on x86-64 and 1.62 times on arm64, and ClickHouse led most on group-bys with many groups and on exact distinct counts ([Against ClickHouse](#against-clickhouse-in-a-lab-run)).
 
 ## Benchmarks
 
@@ -48,79 +49,113 @@ Every run uses ClickBench's `hits` table: 99,997,497 rows in one 14.8 GB Parquet
 
 ### On CI, against DuckDB 2.0.1
 
-CI's `bench` workflow ([docs/ci.md](docs/ci.md)) runs WCOL and DuckDB 2.0.1, the version ClickBench publishes, on full hits, on GitHub's hosted x86-64 and arm64 runners. It runs on every push to `main`. Both engines get 4 threads and a 12 GiB budget, of the runner's 16 GB. Each query runs in its own process for each engine, and each time is the fastest of 5 runs. Each query's ratio is WCOL's time over DuckDB's with 10 ms added to both, as ClickBench computes its ratios. The run below is `main`'s at `d6587cf`, on 2026-12-19: run [50466981186](https://github.com/davidgtonge/wcol/actions/runs/50466981186). Its rows are in [docs/results/ci-full-hits-d6587cf.csv](docs/results/ci-full-hits-d6587cf.csv).
+CI's `bench` workflow ([docs/ci.md](docs/ci.md)) runs WCOL and DuckDB 2.0.1, the version ClickBench publishes, on full hits, on GitHub's hosted x86-64 and arm64 runners. It runs on every push to `main`. Both engines get 4 threads and a 12 GiB budget, of the runner's 16 GB. Each query runs in its own process for each engine, and each time is the fastest of 5 runs in that process. Each run plans the query, but neither engine reads or parses the file's footer again: WCOL takes it from its footer cache, and DuckDB runs with `parquet_metadata_cache` on. So the fastest run is a warm one for both, as on a server that stays up between queries, and as ClickBench's hot runs allow. Each query's ratio is WCOL's time over DuckDB's with 10 ms added to both, as ClickBench computes its ratios.
+
+The run below is `main`'s at `f185ecd`, on 2026-12-20: run [50579494962](https://github.com/davidgtonge/wcol/actions/runs/50579494962). Its rows are in [docs/results/ci-full-hits-f185ecd.csv](docs/results/ci-full-hits-f185ecd.csv).
 
 | Runner | CPU | WCOL | DuckDB 2.0.1 | WCOL / DuckDB | Geometric mean, 43 queries | Without Q0 and Q6, 41 queries | WCOL faster on |
 |---|---|--:|--:|--:|--:|--:|--:|
-| x86-64 | AMD EPYC 7763 | 103.1 s | 108.7 s | 0.95 | 0.819 | 0.897 | 23 of 43 |
-| arm64 | Neoverse-N2 | 64.6 s | 68.8 s | 0.94 | 0.762 | 0.828 | 28 of 43 |
+| x86-64 | AMD EPYC 9V74 | 56.8 s | 84.4 s | 0.67 | 0.743 | 0.775 | 28 of 43 |
+| arm64 | Neoverse-V3 | 35.1 s | 51.4 s | 0.68 | 0.709 | 0.738 | 36 of 43 |
 
-A CI runner is a shared virtual machine with 4 vCPUs and 16 GB, not a dedicated one, and the x86-64 runners' CPU changes from run to run. The same commit, `f9fbd22`, ran twice on 2026-12-19. On x86-64 it got an AMD EPYC 9V74 and a geometric mean of 0.983 ([50455060846](https://github.com/davidgtonge/wcol/actions/runs/50455060846)), then an AMD EPYC 7763 and 0.924 ([50461590932](https://github.com/davidgtonge/wcol/actions/runs/50461590932)); arm64 got Neoverse-N2 both times, at 0.845 and 0.844. Wall times on these runners move 10–20% from run to run. The ratio of two engines timed on the same runner in the same job is far steadier, and it is what CI tracks. Compare ratios within one run, and across runs only on the same CPU.
+A CI runner is a shared virtual machine with 4 vCPUs and 16 GB, not a dedicated one, and its CPU changes from run to run on both architectures. The x86-64 runners have had AMD EPYC 7763 and 9V74 and Intel Xeon 6975P-C CPUs, and the arm64 runners Neoverse-N2 and Neoverse-V3. Both engines' times change with the CPU, and not by the same amount. The same commit, `f9fbd22`, ran twice on 2026-12-19: on x86-64 it got an AMD EPYC 9V74 and a geometric mean of 0.983 ([50455060846](https://github.com/davidgtonge/wcol/actions/runs/50455060846)), then an AMD EPYC 7763 and 0.924 ([50461590932](https://github.com/davidgtonge/wcol/actions/runs/50461590932)). Wall times on these runners also move 10–20% from run to run. The ratio of two engines timed on the same runner in the same job is far steadier, and it is what CI tracks. Compare ratios within one run, and across runs only on the same CPU.
 
-This run is the first after three pull requests that cut the cost of decoding and of simple aggregates in scans ([#10](https://github.com/davidgtonge/wcol/pull/10), [#14](https://github.com/davidgtonge/wcol/pull/14), [#21](https://github.com/davidgtonge/wcol/pull/21)). The earlier point here is `main`'s run at `f9fbd22`, before them ([50455060846](https://github.com/davidgtonge/wcol/actions/runs/50455060846)), whose rows are in [docs/results/ci-full-hits-f9fbd22.csv](docs/results/ci-full-hits-f9fbd22.csv). On arm64, Neoverse-N2 in both runs, the scan work took the geometric mean from 0.845 to 0.762, most of it on Q19, Q1, Q29 and Q2. On x86-64, against `f9fbd22`'s run on the same EPYC 7763, it went from 0.924 to 0.819.
+#### Against the previous point, on the same CPUs
 
-What the run shows:
+`f185ecd`'s run got different CPUs from the README's previous point, `main`'s run at `d6587cf` on 2026-12-19 ([50466981186](https://github.com/davidgtonge/wcol/actions/runs/50466981186)), which had an AMD EPYC 7763 and a Neoverse-N2. The run before `f185ecd`'s, `main`'s at `dbf2467` later on 2026-12-19 ([50532966896](https://github.com/davidgtonge/wcol/actions/runs/50532966896)), got the same two CPUs as `d6587cf`'s, so it gives the like-for-like comparison. Its rows are in [docs/results/ci-full-hits-dbf2467.csv](docs/results/ci-full-hits-dbf2467.csv), and `d6587cf`'s in [docs/results/ci-full-hits-d6587cf.csv](docs/results/ci-full-hits-d6587cf.csv).
+
+| Runner | CPU | `main` at | WCOL | DuckDB 2.0.1 | Geometric mean, 43 queries | Without Q0 and Q6, 41 queries | WCOL faster on |
+|---|---|---|--:|--:|--:|--:|--:|
+| x86-64 | AMD EPYC 7763 | `d6587cf` | 103.1 s | 108.7 s | 0.819 | 0.897 | 23 of 43 |
+| x86-64 | AMD EPYC 7763 | `dbf2467` | 68.5 s | 106.0 s | 0.717 | 0.752 | 30 of 43 |
+| arm64 | Neoverse-N2 | `d6587cf` | 64.6 s | 68.8 s | 0.762 | 0.828 | 28 of 43 |
+| arm64 | Neoverse-N2 | `dbf2467` | 42.3 s | 69.3 s | 0.623 | 0.650 | 41 of 43 |
+
+- WCOL's total fell by a third on both runners. Most of the time it saved was on Q28, on the group-bys with many groups Q32, Q18, Q33 and Q34, and on Q17.
+- 28 pull requests were merged in between ([the commits](https://github.com/davidgtonge/wcol/compare/d6587cf...dbf2467)). Among them: the footer's statistics and parsing ([#46](https://github.com/davidgtonge/wcol/pull/46), [#49](https://github.com/davidgtonge/wcol/pull/49), [#54](https://github.com/davidgtonge/wcol/pull/54)), the least groups for Q17 ([#51](https://github.com/davidgtonge/wcol/pull/51)), Q28's regular expression ([#52](https://github.com/davidgtonge/wcol/pull/52)) and prefetching in the hash table ([#55](https://github.com/davidgtonge/wcol/pull/55)).
+- The timing changed in between, and both changes count against WCOL. At `d6587cf`, WCOL's timed runs left out its footer read and its planning, while DuckDB's included both. [#36](https://github.com/davidgtonge/wcol/pull/36) put both into WCOL's runs, and [#56](https://github.com/davidgtonge/wcol/pull/56) then took the footer read out of both engines' runs. So WCOL's runs now include its planning, and DuckDB's no longer include its footer read. DuckDB's short queries gained most: on x86-64 its Q0 went from 48 ms to 14 ms.
+- `f185ecd` adds a change to how Q9 groups ([#58](https://github.com/davidgtonge/wcol/pull/58)) to `dbf2467`. Its run had other CPUs, so it compares only with an earlier run on its x86-64 CPU, an AMD EPYC 9V74: `main` at `9afc7ec`, before [#55](https://github.com/davidgtonge/wcol/pull/55) and [#58](https://github.com/davidgtonge/wcol/pull/58), had a geometric mean of 0.755 ([50529943865](https://github.com/davidgtonge/wcol/actions/runs/50529943865)), against `f185ecd`'s 0.743. The same DuckDB, timed the same way, took 106.0 s in total on `dbf2467`'s EPYC 7763 and 84.4 s on `f185ecd`'s EPYC 9V74.
+
+`d6587cf`'s run was itself the first after three pull requests that cut the cost of decoding and of simple aggregates in scans ([#10](https://github.com/davidgtonge/wcol/pull/10), [#14](https://github.com/davidgtonge/wcol/pull/14), [#21](https://github.com/davidgtonge/wcol/pull/21)). Against `main`'s runs at `f9fbd22` before them, on the same CPUs, they took the geometric mean from 0.924 to 0.819 on x86-64 ([50461590932](https://github.com/davidgtonge/wcol/actions/runs/50461590932)) and from 0.845 to 0.762 on arm64 ([50455060846](https://github.com/davidgtonge/wcol/actions/runs/50455060846), whose rows are in [docs/results/ci-full-hits-f9fbd22.csv](docs/results/ci-full-hits-f9fbd22.csv)). Those runs, like `d6587cf`'s, timed WCOL without its footer read and planning.
+
+What `f185ecd`'s run shows:
 
 - Both runners checked WCOL's answers against DuckDB's, cached in `data/oracle-cache`, and 42 of 43 matched. Q17 was timed but not checked (see [ClickBench coverage](#clickbench-coverage)).
 - At 12 GiB neither engine spilled on any query.
-- On x86-64 WCOL is faster on 23 queries: the top-k queries Q23 to Q26 (0.39 to 0.66 of DuckDB's time), `REGEXP_REPLACE` (Q28, 0.55), the substring count Q20 (0.68), the text `MIN` Q22 (0.89), six of the seven queries filtered to one counter (Q36 to Q42, but Q39), the two answered from the footer, Q1, Q3, Q19 and Q29, which aggregate or filter the whole table (0.50 to 0.94), and Q5, Q7, Q12 and Q27.
-- Q28 alone is 38.8 s of DuckDB's 108.7 s on x86-64. WCOL's 17.4 s lead on it is more than its 5.6 s lead in total, so without Q28 WCOL's total is the longer.
-- Its largest ratios on x86-64 are on group-bys with many groups, Q32 (1.60) and Q18 (1.55), and on the exact distinct counts Q9 (1.54), Q8 (1.40) and Q4 (1.34). On arm64 they are Q9 (1.39), Q13 (1.32), Q18 (1.31) and Q33 (1.31).
-- It loses the most time on group-bys with many groups: on x86-64, 3.5 s on Q32, 3.4 s on Q18, 2.2 s on Q33 and 2.2 s on Q34.
+- On x86-64 WCOL is faster on 28 queries, and level on Q7, at 50 ms each. It is slower on 14: the exact distinct counts Q4, Q8, Q9, Q10, Q11 and Q13, the group-bys Q15, Q18, Q32 and Q35, the sums over the whole table Q2 and Q29, and Q38 and Q39, which are filtered to one counter. On arm64 it is slower on 7: Q2, Q4, Q8, Q9, Q13, Q35 and Q39.
+- Its largest leads are on Q17 (0.04 of DuckDB's time on both runners, below), `REGEXP_REPLACE` (Q28, 0.32 on x86-64), the top-k queries Q23, Q24 and Q26 (0.40 to 0.41), the substring count Q20 (0.53) and Q3 (0.54).
+- Q28 alone is 30.4 s of DuckDB's 84.4 s on x86-64. WCOL leads it by 20.8 s, of 27.6 s in total. Without Q28, WCOL's total is still the shorter: 47.2 s against 54.0 s.
+- Q17 groups by `UserID, SearchPhrase` with `LIMIT 10` and no `ORDER BY`, so any ten groups are a right answer. Since [#51](https://github.com/davidgtonge/wcol/pull/51), WCOL returns the ten with the least keys, and each scan passes over rows, and whole row groups by their statistics, whose `UserID` cannot be among them. On x86-64 that took 59 ms, against DuckDB's 1,965 ms. Without Q17, the geometric means over 42 queries are 0.800 and 0.758.
+- Its largest ratios on x86-64 are Q9 (1.48), Q2 (1.40), Q29 (1.15), Q4 (1.14), Q8 (1.13) and Q39 (1.13). On arm64 they are Q9 (1.26), Q13 (1.17) and Q2 (1.13). Q2 and Q29 are short: on x86-64, 174 ms against 122 ms, and 121 ms against 104 ms.
+- It loses the most time on Q9, 0.63 s on x86-64 and 0.23 s on arm64, and on Q18 on x86-64, 0.45 s. No other query costs it more than 0.22 s.
 - WCOL's ratio is lower on arm64 than on x86-64 for 28 of the 43 queries. The runners differ in their CPUs as well as their architecture, so this does not say which architecture suits WCOL.
 
 <details>
 <summary>Per query, on CI</summary>
 
-Milliseconds, the fastest of 5 runs. The ratio adds 10 ms to both times. Q0 and Q6 are answered from the Parquet footer.
+Milliseconds, the fastest of 5 runs, at `f185ecd` (run 50579494962). The ratio adds 10 ms to both times. Q0 and Q6 are answered from the Parquet footer.
 
 | Query | x86-64 WCOL | x86-64 DuckDB | Ratio | arm64 WCOL | arm64 DuckDB | Ratio |
 |---|--:|--:|--:|--:|--:|--:|
-| Q0 | 0 | 48 | 0.17 | 0 | 47 | 0.18 |
-| Q1 | 41 | 93 | 0.50 | 25 | 79 | 0.39 |
-| Q2 | 226 | 187 | 1.20 | 129 | 138 | 0.94 |
-| Q3 | 174 | 353 | 0.51 | 113 | 208 | 0.56 |
-| Q4 | 1,301 | 971 | 1.34 | 821 | 690 | 1.19 |
-| Q5 | 1,357 | 1,750 | 0.78 | 777 | 1,099 | 0.71 |
-| Q6 | 0 | 97 | 0.09 | 0 | 84 | 0.11 |
-| Q7 | 61 | 98 | 0.66 | 33 | 81 | 0.48 |
-| Q8 | 1,745 | 1,243 | 1.40 | 1,128 | 902 | 1.25 |
-| Q9 | 2,716 | 1,761 | 1.54 | 1,753 | 1,255 | 1.39 |
-| Q10 | 412 | 375 | 1.10 | 246 | 273 | 0.91 |
-| Q11 | 477 | 437 | 1.09 | 295 | 319 | 0.93 |
-| Q12 | 1,676 | 1,708 | 0.98 | 1,087 | 1,137 | 0.96 |
-| Q13 | 3,291 | 2,540 | 1.29 | 2,424 | 1,832 | 1.32 |
-| Q14 | 1,898 | 1,874 | 1.01 | 1,238 | 1,255 | 0.99 |
-| Q15 | 1,460 | 1,123 | 1.30 | 915 | 803 | 1.14 |
-| Q16 | 3,589 | 3,289 | 1.09 | 2,296 | 2,355 | 0.98 |
-| Q17 | 3,553 | 2,588 | 1.37 | 2,273 | 1,783 | 1.27 |
-| Q18 | 9,547 | 6,176 | 1.55 | 6,054 | 4,605 | 1.31 |
-| Q19 | 56 | 99 | 0.61 | 33 | 81 | 0.47 |
-| Q20 | 2,253 | 3,295 | 0.68 | 1,509 | 2,128 | 0.71 |
-| Q21 | 3,019 | 2,944 | 1.03 | 1,990 | 1,852 | 1.07 |
-| Q22 | 4,700 | 5,259 | 0.89 | 3,200 | 3,097 | 1.03 |
-| Q23 | 530 | 1,140 | 0.47 | 370 | 734 | 0.51 |
-| Q24 | 142 | 372 | 0.40 | 97 | 227 | 0.45 |
-| Q25 | 699 | 1,066 | 0.66 | 422 | 585 | 0.73 |
-| Q26 | 144 | 388 | 0.39 | 100 | 231 | 0.46 |
-| Q27 | 2,402 | 2,789 | 0.86 | 1,562 | 1,689 | 0.93 |
-| Q28 | 21,471 | 38,841 | 0.55 | 11,859 | 20,824 | 0.57 |
-| Q29 | 157 | 167 | 0.94 | 95 | 126 | 0.77 |
-| Q30 | 1,964 | 1,909 | 1.03 | 1,195 | 1,223 | 0.98 |
-| Q31 | 2,367 | 2,179 | 1.09 | 1,572 | 1,353 | 1.16 |
-| Q32 | 9,380 | 5,847 | 1.60 | 5,732 | 4,583 | 1.25 |
-| Q33 | 8,997 | 6,752 | 1.33 | 5,949 | 4,550 | 1.31 |
-| Q34 | 9,207 | 7,026 | 1.31 | 5,890 | 5,052 | 1.17 |
-| Q35 | 1,373 | 1,118 | 1.23 | 858 | 818 | 1.05 |
-| Q36 | 139 | 139 | 1.00 | 96 | 128 | 0.77 |
-| Q37 | 70 | 126 | 0.59 | 59 | 105 | 0.60 |
-| Q38 | 72 | 82 | 0.90 | 70 | 82 | 0.86 |
-| Q39 | 299 | 249 | 1.19 | 231 | 212 | 1.08 |
-| Q40 | 46 | 65 | 0.74 | 31 | 63 | 0.56 |
-| Q41 | 37 | 67 | 0.61 | 25 | 62 | 0.49 |
-| Q42 | 42 | 72 | 0.63 | 31 | 70 | 0.51 |
+| Q0 | 1 | 10 | 0.55 | 0 | 12 | 0.50 |
+| Q1 | 34 | 46 | 0.78 | 26 | 38 | 0.74 |
+| Q2 | 174 | 122 | 1.40 | 105 | 92 | 1.13 |
+| Q3 | 127 | 243 | 0.54 | 87 | 161 | 0.56 |
+| Q4 | 848 | 742 | 1.14 | 485 | 456 | 1.06 |
+| Q5 | 955 | 1,272 | 0.75 | 578 | 797 | 0.73 |
+| Q6 | 0 | 49 | 0.18 | 0 | 46 | 0.20 |
+| Q7 | 50 | 50 | 1.00 | 32 | 38 | 0.87 |
+| Q8 | 1,112 | 981 | 1.13 | 632 | 618 | 1.02 |
+| Q9 | 1,925 | 1,299 | 1.48 | 1,093 | 863 | 1.26 |
+| Q10 | 277 | 260 | 1.06 | 165 | 184 | 0.90 |
+| Q11 | 337 | 305 | 1.10 | 200 | 216 | 0.93 |
+| Q12 | 1,156 | 1,284 | 0.90 | 708 | 810 | 0.88 |
+| Q13 | 1,970 | 1,903 | 1.04 | 1,451 | 1,236 | 1.17 |
+| Q14 | 1,311 | 1,407 | 0.93 | 792 | 888 | 0.89 |
+| Q15 | 945 | 866 | 1.09 | 537 | 566 | 0.95 |
+| Q16 | 2,421 | 2,599 | 0.93 | 1,422 | 1,534 | 0.93 |
+| Q17 | 59 | 1,965 | 0.04 | 40 | 1,143 | 0.04 |
+| Q18 | 5,216 | 4,768 | 1.09 | 2,753 | 2,789 | 0.99 |
+| Q19 | 31 | 50 | 0.69 | 22 | 42 | 0.62 |
+| Q20 | 1,369 | 2,600 | 0.53 | 1,047 | 1,937 | 0.54 |
+| Q21 | 1,895 | 2,260 | 0.84 | 1,401 | 1,600 | 0.88 |
+| Q22 | 2,945 | 4,044 | 0.73 | 2,349 | 2,640 | 0.89 |
+| Q23 | 325 | 829 | 0.40 | 242 | 643 | 0.39 |
+| Q24 | 100 | 259 | 0.41 | 68 | 176 | 0.42 |
+| Q25 | 487 | 781 | 0.63 | 302 | 490 | 0.62 |
+| Q26 | 101 | 268 | 0.40 | 65 | 177 | 0.40 |
+| Q27 | 1,419 | 2,124 | 0.67 | 1,051 | 1,468 | 0.72 |
+| Q28 | 9,645 | 30,408 | 0.32 | 6,007 | 16,941 | 0.35 |
+| Q29 | 121 | 104 | 1.15 | 77 | 79 | 0.98 |
+| Q30 | 1,110 | 1,448 | 0.77 | 665 | 933 | 0.72 |
+| Q31 | 1,248 | 1,629 | 0.77 | 722 | 1,019 | 0.71 |
+| Q32 | 4,853 | 4,747 | 1.02 | 2,328 | 2,812 | 0.83 |
+| Q33 | 5,367 | 5,536 | 0.97 | 3,379 | 3,433 | 0.98 |
+| Q34 | 5,444 | 5,769 | 0.94 | 3,408 | 3,598 | 0.95 |
+| Q35 | 976 | 872 | 1.12 | 545 | 526 | 1.04 |
+| Q36 | 80 | 89 | 0.90 | 63 | 71 | 0.90 |
+| Q37 | 47 | 67 | 0.74 | 46 | 62 | 0.77 |
+| Q38 | 44 | 43 | 1.02 | 35 | 38 | 0.94 |
+| Q39 | 195 | 172 | 1.13 | 144 | 135 | 1.06 |
+| Q40 | 25 | 29 | 0.91 | 15 | 24 | 0.74 |
+| Q41 | 24 | 26 | 0.95 | 15 | 23 | 0.76 |
+| Q42 | 31 | 33 | 0.94 | 19 | 27 | 0.78 |
 
 </details>
+
+### Against ClickHouse, in a lab run
+
+This is one lab run, not a ClickBench submission, and CI does not repeat it. Draft PR [#59](https://github.com/davidgtonge/wcol/pull/59) ran ClickHouse 27.1.1.914, DuckDB 2.0.1 and WCOL on one CI runner per architecture, query by query, at `main`'s `dbf2467` on 2026-12-19 (run [50533226879](https://github.com/davidgtonge/wcol/actions/runs/50533226879)). Each engine ran as ClickBench runs it: the page cache dropped before each query's first of three tries, and the hot time the faster of the second and third. ClickHouse ran as ClickBench's `clickhouse-parquet` entry, one server for a query's three tries, with its default settings. DuckDB ran as `duckdb-parquet`, a new process for each try. WCOL ran in one process for each query's three tries, as a server would, with 4 threads and 12 GiB. The run did not check answers; CI's bench of the same commit did. Its rows are in [docs/results/hot-lab-clickhouse-dbf2467.csv](docs/results/hot-lab-clickhouse-dbf2467.csv).
+
+| Runner | CPU | ClickHouse, hot | WCOL, hot | DuckDB 2.0.1, hot | WCOL / ClickHouse, geometric mean | DuckDB / ClickHouse, geometric mean |
+|---|---|--:|--:|--:|--:|--:|
+| x86-64 | Intel Xeon 6975P-C | 26.3 s | 55.1 s | 78.1 s | 1.98 | 3.01 |
+| arm64 | Neoverse-N2 | 23.3 s | 39.4 s | 65.4 s | 1.62 | 3.08 |
+
+- The geometric means are over all 43 queries, with 10 ms added to each time.
+- ClickHouse was faster than WCOL on 41 of 43 queries on x86-64, all but Q25 and Q27, and on 39 on arm64.
+- It leads most on group-bys with many groups and on exact distinct counts. On x86-64, WCOL took 5.6 times ClickHouse's time on Q35, 5.1 on Q4, 5.0 on Q15, 3.5 on Q18 and 3.3 on Q13. The same five lead on arm64, at 4.1 to 3.0 times.
+- DuckDB started a new process for each try, so its hot times include reading the footer, unlike on CI. The lab's ratios of WCOL to DuckDB are therefore not CI's.
 
 ### Older runs
 
@@ -321,7 +356,7 @@ From 2 to 16 cores, WCOL's total fell 5.8 times and DuckDB's 6.7 times (run B). 
 All 43 of ClickBench's queries (Q0 to Q42) run on `main`. They are listed in `scripts/clickbench-queries.tsv`, beside some probes of WCOL's own. Their answers are checked against DuckDB's:
 
 - on the 500,000-row sample, on every pull request: as Wasm on Miniflare (`npm run clickbench:local`, on x86-64), and natively on one thread, on four, and on four within a budget small enough to spill, on x86-64 and arm64 ([docs/ci.md](docs/ci.md));
-- on full hits, natively, in CI's bench. In run 50466981186, at `d6587cf`, 42 of 43 matched DuckDB's answers, cached in `data/oracle-cache`, on both runners.
+- on full hits, natively, in CI's bench. In run 50579494962, at `f185ecd`, 42 of 43 matched DuckDB's answers, cached in `data/oracle-cache`, on both runners.
 
 `npm run clickbench:browser` checks them on the sample as the browser plans and runs them, in Node; it is not part of CI.
 
@@ -475,6 +510,8 @@ cargo run --release -p wcol --features native --bin native_run -- \
 ```
 
 The answer prints as JSON, and then the time goes to stderr: from opening the file, through reading its footer, to the answer written. `--threads` sets the workers (one a core by default; `0` runs on one thread), and `--memory` the budget in bytes (three quarters of the machine's physical memory by default). A plan whose floors exceed the budget is refused before it starts. Add `--features native,gzip` to read gzip pages. ClickBench's entry, `clickbench/wcol`, runs it a process a query with these defaults.
+
+On x86-64 Linux, native builds need an x86-64-v3 CPU (AVX2, BMI2, FMA and MOVBE: Haswell, 2013, and later), set in `rust/.cargo/config.toml`. On an older CPU, build with `RUSTFLAGS='-C target-cpu=x86-64'`.
 
 ### Run a query in a web page
 

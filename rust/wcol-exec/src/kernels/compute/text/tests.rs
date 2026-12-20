@@ -288,6 +288,7 @@ fn catalog() -> Vec<CatalogColumn> {
         kind,
         physical,
         type_length: 0,
+        logical: wcol_data::catalog::Logical::None,
         max_def: 1,
         max_rep: 0,
         null_free: false,

@@ -17,20 +17,18 @@ use crate::plan::output_plan::{
     concat_finalizer_for_graph_tasks, default_layout_for_parquet_job, parse_layout_from_job,
     OutputFinalizer, OutputLayout, OutputPlan,
 };
-use crate::plan::physical_plan::{
-    CrossSlot, PhysicalPlannerConfig, Shape, Tables, WcolPhysicalPlan,
-};
-use crate::plan::query_dispatch::plan_query_job;
-use crate::plan::sql_parser::KMeansOptions;
+use crate::plan::physical_plan::{CrossSlot, PhysicalPlannerConfig, Tables, WcolPhysicalPlan};
+use crate::plan::query_dispatch::{parse_sql, plan_query_job, sql_error};
+use crate::plan::sql_parser::{inline, KMeansOptions};
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_exec::tasks::finalise::coordinator::CoordinatorStep;
-use wcol_exec::tasks::finalise::json::{encode_result_columns, ResultColumn};
-use wcol_exec::tasks::scan::program::{RowSend, Rows, ScanOutput};
+use wcol_exec::tasks::finalise::json::{encode_result_columns, Print, ResultColumn};
 use wcol_parquet::Plan;
 
 pub enum JobPlan {
     /// Iterative training over a row-producing query graph. The host retains each worker's
-    /// partition while the coordinator runs versioned kernel rounds.
+    /// partition while the coordinator runs versioned kernel rounds. Only a build with the
+    /// `kmeans` feature plans one; without it [`plan_job`] refuses `CREATE MODEL`.
     CreateModel {
         exec: ExecutionPlan,
         columns: Vec<ResultColumn>,
@@ -115,6 +113,12 @@ pub fn plan_job(
     let config = job_config(max_nodes, min_bytes_per_node, hash_reducers, job_body)
         .map_err(|e| WcolError::new(ErrorClass::BadInput, e))?;
     match request {
+        #[cfg(not(feature = "kmeans"))]
+        JobRequest::CreateModel { .. } => Err(WcolError::new(
+            ErrorClass::Refused,
+            "CREATE MODEL needs k-means, and this WCOL was built without the kmeans feature",
+        )),
+        #[cfg(feature = "kmeans")]
         JobRequest::CreateModel {
             source,
             query_sql,
@@ -122,6 +126,7 @@ pub fn plan_job(
             options,
             ..
         } => {
+            use crate::plan::physical_plan::Shape;
             let ids = object_ids(&source.table, footers)
                 .map_err(|e| WcolError::new(ErrorClass::BadInput, e))?;
             check_from(query_sql, &source.table)?;
@@ -138,6 +143,16 @@ pub fn plan_job(
                     "CREATE MODEL query must produce rows",
                 ));
             };
+            // K-means reads each feature's stored integer as its value.
+            if let Some(typed) = columns.iter().find(|column| column.print != Print::Plain) {
+                return Err(WcolError::new(
+                    ErrorClass::Refused,
+                    format!(
+                        "CREATE MODEL takes plain numbers, and {} is a DATE, TIME, TIMESTAMP, DECIMAL or UUID",
+                        typed.name
+                    ),
+                ));
+            }
             let unordered_rows =
                 matches!(&plan.shape, Shape::Rows { sort, limit: None, .. } if sort.is_empty());
             if !unordered_rows {
@@ -268,6 +283,19 @@ pub fn plan_job(
                 config.partition_columns = request
                     .bind_partition_by(&names)
                     .map_err(|e| WcolError::new(ErrorClass::BadInput, e))?;
+                // A path holds a stored integer or text, not a typed column's printed value.
+                let typed = (config.partition_columns.iter())
+                    .filter_map(|&index| planned.2.get(index as usize))
+                    .find(|column| column.print != Print::Plain);
+                if let Some(typed) = typed {
+                    return Err(WcolError::new(
+                        ErrorClass::Refused,
+                        format!(
+                            "partitionBy {} is a DATE, TIME, TIMESTAMP, DECIMAL or UUID, which a path does not print",
+                            typed.name
+                        ),
+                    ));
+                }
                 planned = plan_query_job(&sql, &objects, config.max_nodes, batch_rows, &config)?;
             }
             let (exec, plan, columns) = planned;
@@ -312,10 +340,12 @@ fn late_output_plan(bucket: &str, prefix: &str, job_body: &str) -> OutputPlan {
 }
 
 /// Make `program`, a scan of a model's rows, keep them for its k-means instead of sending them.
+#[cfg(feature = "kmeans")]
 fn keep_resident(
     program: &mut TaskProgram,
     kmeans: wcol_exec::kernels::kmeans::KMeansConfig,
 ) -> Result<(), String> {
+    use wcol_exec::tasks::scan::program::{RowSend, Rows, ScanOutput};
     let TaskProgram::Scan(scan) = program else {
         return Err("a model reads its rows with scan tasks".into());
     };
@@ -399,15 +429,10 @@ fn table_objects<'a>(ids: &'a [String], footers: &'a [Arc<Plan>]) -> Vec<(&'a st
         .collect()
 }
 
-/// `FROM` must name the table in `sources`. SQL the parser cannot read is refused, as
-/// planning it refuses it.
+/// The table the query reads must be the one in `sources`. SQL the planner cannot read is
+/// refused, as planning it refuses it.
 fn check_from(sql: &str, table: &str) -> WcolResult<()> {
-    let query = crate::plan::sql_parser::parse_sql_v0(sql).map_err(|err| {
-        WcolError::new(
-            ErrorClass::Refused,
-            format!("sql: {} at {}", err.msg, err.at),
-        )
-    })?;
+    let (query, _) = inline(&parse_sql(sql)?).map_err(sql_error)?;
     if query.from.0 != table {
         return Err(WcolError::new(
             ErrorClass::BadInput,
@@ -816,6 +841,19 @@ mod tests {
 
     fn spill_after(body: &str) -> bool {
         hinted(body).unwrap().group_spill_enabled
+    }
+
+    /// Without the `kmeans` feature, CREATE MODEL is refused at planning, saying why.
+    #[cfg(not(feature = "kmeans"))]
+    #[test]
+    fn create_model_without_kmeans_is_refused() {
+        let body = r#"{"sources":{"t":{"key":"http://x/t.parquet"}},"sql":"CREATE MODEL m OPTIONS (model_type='kmeans', num_clusters=2) AS SELECT d, p FROM t"}"#;
+        let (request, _) = job_sources(body).unwrap();
+        let Err(error) = plan_job(&request, &[], 4, 1024, None, None, body) else {
+            panic!("CREATE MODEL planned without the kmeans feature");
+        };
+        assert_eq!(error.class(), ErrorClass::Refused);
+        assert!(error.to_string().contains("kmeans feature"), "{error}");
     }
 
     #[test]

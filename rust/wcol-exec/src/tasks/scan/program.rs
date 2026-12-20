@@ -6,7 +6,6 @@ pub mod scanner;
 
 use std::mem::size_of_val;
 
-use crate::kernels::kmeans::KMeansConfig;
 use crate::program::codec::{
     decode_agg, decode_literal_list, decode_predicate, decode_sort_key, encode_agg,
     encode_literal_list, encode_predicate, encode_sort_key, push_u32, push_u64, push_var,
@@ -173,7 +172,9 @@ fn output_bytes(output: &ScanOutput) -> usize {
         ScanOutput::Rows(rows) => {
             let top_k = rows.top_k.as_ref().map_or(0, |top| vec_bytes(&top.keys));
             let send = match &rows.send {
-                RowSend::Coordinator | RowSend::Resident(_) => 0,
+                RowSend::Coordinator => 0,
+                #[cfg(feature = "kmeans")]
+                RowSend::Resident(_) => 0,
                 RowSend::Ranges { keys, splits } => {
                     vec_bytes(keys)
                         + vec_bytes(splits)
@@ -309,8 +310,9 @@ pub enum RowSend {
         partition_columns: Vec<u32>,
     },
     /// Kept here for a k-means model, sending nothing: the host then runs its rounds over them
-    /// by command.
-    Resident(KMeansConfig),
+    /// by command. Only a build with the `kmeans` feature has it; one without refuses tag 3.
+    #[cfg(feature = "kmeans")]
+    Resident(crate::kernels::kmeans::KMeansConfig),
 }
 
 pub fn encode_scan_program(program: &ScanProgram) -> Vec<u8> {
@@ -517,6 +519,7 @@ fn encode_output(output: &ScanOutput, out: &mut Vec<u8>) {
                     push_u32(out, *row_group_rows);
                     push_u32_list(out, partition_columns);
                 }
+                #[cfg(feature = "kmeans")]
                 RowSend::Resident(config) => {
                     out.push(3);
                     push_u32(out, config.dimensions as u32);
@@ -563,7 +566,8 @@ fn decode_output(cur: &mut &[u8]) -> Result<ScanOutput, LogicalWireError> {
                     row_group_rows: read_u32(cur)?,
                     partition_columns: read_list(cur, read_u32)?,
                 },
-                3 => RowSend::Resident(KMeansConfig {
+                #[cfg(feature = "kmeans")]
+                3 => RowSend::Resident(crate::kernels::kmeans::KMeansConfig {
                     dimensions: read_u32(cur)? as usize,
                     clusters: read_u32(cur)? as usize,
                     max_iterations: read_u32(cur)?,

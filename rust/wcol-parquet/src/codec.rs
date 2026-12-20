@@ -373,8 +373,7 @@ fn elements(
         let offset = form >> 8 | (word & MASKS[t & 3]) as usize;
         let len = form & 0xff;
         let literal = tag & 3 == 0;
-        // The table gives a literal whose length follows its tag 0 for both length and offset.
-        if offset >= len && offset != 0 && offset <= pos {
+        if offset >= len && offset <= pos {
             let from = pos - offset;
             piece(out, pos, literal, &rest[1..], from);
             if len > 32 {
@@ -433,20 +432,20 @@ fn elements(
 /// a copy; none for a literal, and for a four-byte copy, which then fails the fast loop's test.
 const MASKS: [u32; 4] = [0, 0xff, 0xffff, 0];
 
-/// What each tag says to the fast loop: its length (bits 0 to 7; 0 for a literal whose length
-/// follows), and an offset (from bit 8): a one-byte copy's high bits, in place, and a short
-/// literal's pieces' length, 32 or 64 bytes, so that its unchosen source is in the page.
+/// What each tag says to the fast loop: its length (bits 0 to 7), and an offset (from bit 8):
+/// a one-byte copy's high bits, in place, and a short literal's pieces' length, 32 or 64
+/// bytes, so that its unchosen source is in the page. A literal whose length follows its tag
+/// has length 255 and offset 0, which fails the fast loop's test.
 const FAST: [u32; 256] = {
     let mut fast = [0; 256];
     let mut i = 0;
     while i < 256 {
         let form = TAGS[i] as u32;
-        let len = form & 0xff;
-        let base = match i & 3 {
-            0 if len == 0 => 0,
-            0 if len <= 32 => 32,
-            0 => 64,
-            _ => form & 0x700,
+        let (len, base) = match (i & 3, form & 0xff) {
+            (0, 0) => (0xff, 0),
+            (0, len) if len <= 32 => (len, 32),
+            (0, len) => (len, 64),
+            (_, len) => (len, form & 0x700),
         };
         fast[i] = len | base << 8;
         i += 1;

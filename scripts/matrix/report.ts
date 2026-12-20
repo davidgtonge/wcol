@@ -14,7 +14,7 @@ import { ROOT } from "../harness.ts";
 import { CHARTS, cpuLabel } from "./charts.ts";
 import { parseResults, QUERIES, type Result, type Status } from "./schema.ts";
 import { pointsOf, speedups, type Point } from "./summary.ts";
-import { bytes, seconds } from "./svg.ts";
+import { bytes, ENGINE_ORDER, seconds } from "./svg.ts";
 
 const resultsDir = path.resolve(process.argv[2] ?? path.join(ROOT, "benchmarks/results"));
 const outDir = path.resolve(process.argv[3] ?? path.join(ROOT, "benchmarks"));
@@ -83,6 +83,37 @@ function table(group: readonly Point[]): string[] {
   ];
 }
 
+/** At a glance: for each CPU configuration measured at two or more memories, each engine's
+ * queries completed at each memory, and its total hot time where all 43 ran. */
+function glance(group: readonly Point[]): string[] {
+  const byCpu = new Map<string, Point[]>();
+  for (const point of group.filter((one) => one.memory_bytes !== null && one.vcpus !== null)) {
+    const key = `${point.arch} · ${cpuLabel(point)}`;
+    byCpu.set(key, [...(byCpu.get(key) ?? []), point]);
+  }
+  return [...byCpu].sort(([a], [b]) => (a < b ? -1 : 1)).flatMap(([cpu, points]) => {
+    const memories = [...new Set(points.map((point) => point.memory_bytes!))].sort((a, b) => a - b);
+    if (memories.length < 2) return [];
+    const series = [...new Set([...points].sort((a, b) => ENGINE_ORDER.indexOf(a.engine) - ENGINE_ORDER.indexOf(b.engine) || (a.label < b.label ? -1 : 1)).map((point) => point.label))];
+    const cellOf = (point: Point | undefined) =>
+      point === undefined
+        ? ""
+        : point.measured < QUERIES
+          ? `${point.measured}/${QUERIES} measured`
+          : point.complete && point.hot_total_ms !== null
+            ? `**43**, ${seconds(point.hot_total_ms)}`
+            : `${point.ran}/${QUERIES}`;
+    return [
+      `**At a glance, ${cpu}**: queries that ran within each memory ${points[0]!.enforced ? "limit" : "budget"}, and the total hot time where all 43 did.`,
+      "",
+      `| Engine | ${memories.map(bytes).join(" | ")} |`,
+      `|---|${memories.map(() => "--:").join("|")}|`,
+      ...series.map((label) => `| ${label} | ${memories.map((memory) => cellOf(points.find((point) => point.label === label && point.memory_bytes === memory))).join(" | ")} |`),
+      "",
+    ];
+  });
+}
+
 const body: string[] = [];
 for (const section of sections) {
   const group = points.filter((point) => sectionOf(point) === section);
@@ -104,6 +135,7 @@ for (const section of sections) {
     "",
     `${cpus}.`,
     "",
+    ...glance(group),
     ...methods.map((method) => `- ${method}`),
     "",
     ...charts.map((chart) => `![${chart.title}](charts/${section}/${chart.name}.svg)\n`),

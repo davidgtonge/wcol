@@ -592,8 +592,35 @@ fail first at an end gone (`Slot::take_task`,
     the 43 queries);
   - on full hits within 4 GiB, by 14–54% on Q4, Q8, Q9, Q13 and Q16: Q4 from 1.16 to
     1.78 GiB, Q16 from 2.44 to 3.06 GiB, against engine peaks of 1.33 and 2.55 GiB.
+- **Under a budget below 4 GiB the process takes no huge pages** (2026-12-20,
+  `alloc_track::fit_pages_to_budget`, once a native binary has read its arguments), so that
+  what the OS charges it is its budget and a small fixed overhead. On Linux mimalloc's arenas
+  take transparent huge pages: a span touched anywhere in a 2 MiB page faults in all of it,
+  and memory freed inside one stays resident until the kernel splits it. No reservation counts
+  those bytes. On full hits with four workers under a cgroup's 256 MiB `memory.max` and a
+  192 MiB budget, they took anonymous memory 100 to 200 MiB past the live heap, and the cgroup
+  stopped fifteen queries, eleven by the OOM killer at 250 to 255 MiB and four for thrashing
+  with 1 to 7 MiB left for file pages (Hetzner AX41, `be427e7a`). Without them the fifteen
+  pass in the same cgroup, their anonymous memory 142 to 212 MiB, and the page cache has the
+  rest. On arm64 Linux, on the 2M sample at the same budget:
+  - with huge pages, nine of the 43 queries' anonymous memory passed the budget itself, Q33
+    at 276 MiB against an engine peak of 177, and up to 124 MiB past what the host reserved
+    (Q36); its geometric mean over the 43 was 117 MiB;
+  - without, no query's passes what the host reserved by more than 25 MiB (Q36), freed spans
+    mimalloc keeps for a second before it purges them; the process before its run takes
+    7 MiB (Q0, answered from the footer); the geometric mean is 47 MiB.
+
+  They are worth keeping above that. On full hits, four workers and a 12 GiB budget (Hetzner,
+  best of two rounds of five runs), the process without them took 3 to 8% longer on Q4, Q8,
+  Q18, Q32 and Q33 and no longer on short queries, 1.035x over nine queries; at 4 GiB those
+  bytes are a twentieth of the budget at most. Purging a freed span at once as well
+  (`purge_delay` 0) saved another 10 to 20 MiB but cost 1.41x over those nine queries, 1.6 to
+  1.8x on the short ones, which fault their pages in again every run; CI's bench, with both,
+  went from 0.63 to 0.80 of DuckDB's time on arm64.
 - **Spill is on disk, not in engine memory.** It is reported as bytes spilled, apart from the
-  budget.
+  budget. It goes under `TMPDIR`: where that is a tmpfs, as `/tmp` is on many Linux hosts,
+  spill is memory after all, charged to a cgroup as shared memory, so such a host needs
+  `TMPDIR` on a disk.
 - **A task's memory goes when it ends.** Its session, edge ends and spill file are dropped, and
   only its measurements and its flushed sink writer stay. A buffer given back to an ended
   producer is freed.

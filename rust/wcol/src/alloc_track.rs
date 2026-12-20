@@ -227,3 +227,30 @@ pub fn snapshot() -> MemorySnapshot {
         allocations: tracking::allocations(),
     }
 }
+
+/// Give up transparent huge pages under a small budget, so that the budget bounds what the OS
+/// charges the process (`docs/native-host.md` section 6). Called once a binary has read its
+/// arguments, before it starts a thread; processes it starts keep the setting.
+///
+/// On Linux mimalloc's arenas take huge pages (under THP `always`, or `madvise`, which it asks
+/// for): a span touched anywhere in a 2 MiB page faults in all of it, and memory freed inside
+/// one stays resident until the kernel splits it. No reservation counts those bytes. On full
+/// hits with four workers they were 100 to 200 MiB past the live heap, and under a cgroup's
+/// 256 MiB limit at a 192 MiB budget the cgroup stopped fifteen queries. Without huge pages a
+/// query's anonymous memory stays within 25 MiB of what the host reserved. They are worth 3 to
+/// 8% on the hash-heavy queries, though, so with no budget or one of [`HUGE_PAGES_FROM`] or
+/// more, of which those bytes are a twentieth at most, the process keeps them.
+#[cfg(feature = "native")]
+pub fn fit_pages_to_budget(budget: Option<u64>) {
+    #[cfg(target_os = "linux")]
+    if budget.is_some_and(|budget| budget < HUGE_PAGES_FROM) {
+        // SAFETY: `PR_SET_THP_DISABLE` only sets a flag on this process's memory.
+        unsafe { libc::prctl(libc::PR_SET_THP_DISABLE, 1, 0, 0, 0) };
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = budget; // Only Linux has transparent huge pages.
+}
+
+/// The smallest budget at which the native binaries keep huge pages.
+#[cfg(feature = "native")]
+pub const HUGE_PAGES_FROM: u64 = 4 << 30;

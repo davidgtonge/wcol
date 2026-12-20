@@ -153,19 +153,37 @@ pub fn file_answer(path: &Path, sql: &str, batch_rows: u32) -> Result<String, St
 /// The answer to `sql` over the Parquet file at `path` as `native_run` gives it, run as `run`
 /// says, or why it failed, with the failure's class: planning's, or a task's.
 pub fn table_answer(path: &Path, sql: &str, run: &FileRun<'_>) -> WcolResult<String> {
-    let file = File::open(path).map_err(|err| err.to_string())?;
+    staged_answer(path, sql, run).map_err(|(_, err)| err)
+}
+
+/// Where [`staged_answer`] failed: planning the job, or running it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Failed {
+    Planning,
+    Running,
+}
+
+/// [`table_answer`], its failure said to be planning's or running's.
+pub fn staged_answer(
+    path: &Path,
+    sql: &str,
+    run: &FileRun<'_>,
+) -> Result<String, (Failed, WcolError)> {
+    let planning = |err: WcolError| (Failed::Planning, err);
+    let file = File::open(path).map_err(|err| planning(err.to_string().into()))?;
     let body = native_job::json_body(run.table, sql, 100_000, &serde_json::Map::new());
     let request = PlanRequest {
         max_nodes: run.nodes,
         batch_rows: run.batch_rows,
         body: &body,
-        footers: vec![native_job::footer(&file)?],
+        footers: vec![native_job::footer(&file).map_err(|err| planning(err.into()))?],
         min_bytes_per_node: None,
         hash_reducers: None,
     };
-    let job = native_job::plan(&request)?;
+    let job = native_job::plan(&request).map_err(planning)?;
     let sources = [Source::File(&file)];
-    Ok(run_job(&sources, &request, &job, run.executor, run.budget)?.json)
+    let ran = run_job(&sources, &request, &job, run.executor, run.budget);
+    Ok(ran.map_err(|err| (Failed::Running, err))?.json)
 }
 
 /// `run_native`'s orders: tier priority, and seeds that pick tasks and delay I/O at random.

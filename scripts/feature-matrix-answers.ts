@@ -1,7 +1,7 @@
 /**
- * DuckDB's answers to the feature matrix's cases (`tests/fixtures/features/cases.jsonl`), cached
- * beside them in `answers.jsonl` so that its test (`rust/wcol/tests/runtime/feature_matrix.rs`)
- * needs no DuckDB:
+ * DuckDB's answers to the feature matrix's cases (`tests/fixtures/features/cases.jsonl`, then the
+ * randomized ClickBench queries of `random-clickbench.jsonl`), cached beside them in
+ * `answers.jsonl` so that its test (`rust/wcol/tests/runtime/feature_matrix.rs`) needs no DuckDB:
  *
  *   npx tsx scripts/feature-matrix-answers.ts
  *
@@ -14,6 +14,11 @@
  * non-finite floats as strings, DECIMALs as numbers, any other type as DuckDB's text; or the
  * first line of DuckDB's error. With it, how the test compares: in order or as a multiset, the
  * columns that are WCOL's estimates, and whether only the row count is checked.
+ *
+ * A randomized ClickBench query (`randomized`) reads `hits` as ClickBench's DuckDB table types it,
+ * its times a TIMESTAMP and its day numbers a DATE, and runs as ClickBench's DuckDB translation
+ * spells it (its `duckdb`). Its top-level ORDER BY with a LIMIT gains every output column, as WCOL
+ * breaks ties at a LIMIT, and is then checked in order; without a LIMIT, as a multiset.
  *
  * DuckDB reads only files in this repository under 100 MiB: never full hits, which once took
  * the machine.
@@ -62,11 +67,44 @@ function fixture(file: string): string {
   return full;
 }
 
-const cases = fs
-  .readFileSync(path.join(DIR, "cases.jsonl"), "utf8")
-  .split("\n")
-  .filter((line) => line.length > 0)
-  .map((line) => JSON.parse(line) as Case);
+const read = (name: string) =>
+  fs
+    .readFileSync(path.join(DIR, name), "utf8")
+    .split("\n")
+    .filter((line) => line.length > 0)
+    .map((line) => JSON.parse(line) as Case);
+const randomized = new Set(read("random-clickbench.jsonl").map((c) => c.id));
+const cases = [...read("cases.jsonl"), ...read("random-clickbench.jsonl")];
+
+/** ClickBench's DuckDB table types its times and days; the sample stores seconds and day numbers. */
+const CLICKBENCH_TYPES =
+  "* REPLACE (make_timestamp(EventTime * 1000000) AS EventTime, make_timestamp(ClientEventTime * 1000000) AS ClientEventTime, " +
+  "make_timestamp(LocalEventTime * 1000000) AS LocalEventTime, DATE '1970-01-01' + EventDate::INTEGER AS EventDate)";
+
+/** How many items the last SELECT at the top of `sql` lists, and where its ORDER BY list ends
+ * if a LIMIT or OFFSET follows it. Quotes and parentheses hide what is in them. */
+function topLevel(sql: string): { items: number; orderEnd?: number } {
+  const words: { word: string; at: number }[] = [];
+  let depth = 0;
+  for (let at = 0; at < sql.length; at++) {
+    const char = sql[at]!;
+    if (char === "'") at = sql.indexOf("'", at + 1);
+    else if (char === "(") depth += 1;
+    else if (char === ")") depth -= 1;
+    else if (depth === 0 && (char === "," || /\w/.test(char))) {
+      const word = char === "," ? "," : /^\w+/.exec(sql.slice(at))![0]!;
+      words.push({ word: word.toUpperCase(), at });
+      at += word.length - 1;
+    }
+  }
+  const after = (from: number, ...wanted: string[]) =>
+    words.findIndex((w, index) => index > from && wanted.includes(w.word));
+  const select = words.map((w) => w.word).lastIndexOf("SELECT");
+  const items = words.slice(select, after(select, "FROM")).filter((w) => w.word === ",").length + 1;
+  const order = after(select, "ORDER");
+  const limit = order < 0 ? -1 : after(order, "LIMIT", "OFFSET");
+  return { items, orderEnd: limit < 0 ? undefined : words[limit]!.at };
+}
 const duck = await (await DuckDBInstance.create(":memory:")).connect();
 await duck.run("SET memory_limit='2GB'");
 await duck.run("SET threads=2");
@@ -77,7 +115,16 @@ const version = String((await duck.runAndReadAll("SELECT version()")).getRows()[
 const lines = [JSON.stringify({ duckdb: version })];
 for (const c of cases) {
   const file = fixture(c.file).replaceAll("'", "''");
-  await duck.run(`CREATE OR REPLACE VIEW hits AS SELECT * FROM read_parquet('${file}')`);
+  const columns = randomized.has(c.id) ? CLICKBENCH_TYPES : "*";
+  await duck.run(`CREATE OR REPLACE VIEW hits AS SELECT ${columns} FROM read_parquet('${file}')`);
+  if (randomized.has(c.id)) {
+    const written = c.duckdb ?? c.sql;
+    const { items, orderEnd } = topLevel(written);
+    const ties = Array.from({ length: items }, (_, index) => index + 1).join(", ");
+    const sql = orderEnd === undefined ? written : `${written.slice(0, orderEnd).trimEnd()}, ${ties} ${written.slice(orderEnd)}`;
+    lines.push(await answerOf(c.id, sql, { ordered: orderEnd !== undefined || undefined }));
+    continue;
+  }
   // A grouped LIMIT without ORDER BY has no one answer (the oracle checks it by members, or
   // refuses one whose keys are not output columns): only its row count is checked.
   const oracle = (() => {
@@ -90,15 +137,20 @@ for (const c of cases) {
   const answer = oracle?.kind === "answer" ? oracle : undefined;
   const sql = c.duckdb ?? answer?.sql ?? c.sql;
   const check = c.check ?? (answer ? undefined : "count");
+  const ordered = answer?.ordered || undefined;
+  const estimates = answer && answer.estimates.length > 0 ? answer.estimates : undefined;
+  lines.push(await answerOf(c.id, sql, { ordered, estimates, check }));
+}
+
+/** DuckDB's rows for `sql` as an answer line, with how they compare, or its error. */
+async function answerOf(id: string, sql: string, compare: object): Promise<string> {
   try {
     const rows = (await duck.runAndReadAll(sql)).getRows().map((row) => row.map(printed));
-    const ordered = answer?.ordered || undefined;
-    const estimates = answer && answer.estimates.length > 0 ? answer.estimates : undefined;
-    lines.push(JSON.stringify({ id: c.id, ordered, estimates, check, rows }));
+    return JSON.stringify({ id, ...compare, rows });
   } catch (err) {
     const message = String((err as Error).message ?? err).replaceAll(ROOT + path.sep, "");
     const error = message.split("\n")[0]!.slice(0, 300);
-    lines.push(JSON.stringify({ id: c.id, error }));
+    return JSON.stringify({ id, error });
   }
 }
 fs.writeFileSync(path.join(DIR, "answers.jsonl"), lines.join("\n") + "\n");

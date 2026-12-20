@@ -76,13 +76,30 @@ const panelWidth = (panels: number) => Math.min(700, Math.floor((WIDTH - 20) / M
 const PLOT = { left: 58, right: 90, top: 26, bottom: 44 };
 const STRIP_H = 30;
 
+/** An engine's series beyond its first (two WCOL commits, say) keep its colour and marker, and
+ * are told apart by their line's dashes: the first solid, then dashed, then dotted. */
+const DASHES = ["", "6 4", "1.5 3.5"];
+function dashesOf(panels: readonly Panel[]): (line: Pick<Line, "engine" | "label">) => string {
+  const labels = new Map<Engine, string[]>();
+  for (const panel of panels) for (const line of panel.lines) labels.set(line.engine, [...new Set([...(labels.get(line.engine) ?? []), line.label])].sort());
+  return (line) => DASHES[Math.min(DASHES.length - 1, labels.get(line.engine)?.indexOf(line.label) ?? 0)] ?? "";
+}
+const lineStyle = (dashes: string) => (dashes === "" ? "" : ` style="stroke-dasharray:${dashes}"`);
+
 function legendOf(panels: readonly Panel[], extra: readonly { svg: (x: number, y: number) => string; label: string }[]): { svg: string; height: number } {
   const entries = new Map<string, Engine>();
   for (const panel of panels) for (const line of panel.lines) entries.set(line.label, line.engine);
-  const items = [
+  const dashes = dashesOf(panels);
+  const several = (engine: Engine) => [...entries.values()].filter((one) => one === engine).length > 1;
+  const items: { svg: (x: number, y: number) => string; label: string; pad?: number }[] = [
     ...[...entries].sort(([a, ea], [b, eb]) => ENGINE_ORDER.indexOf(ea) - ENGINE_ORDER.indexOf(eb) || (a < b ? -1 : 1)).map(([label, engine]) => ({
-      svg: (x: number, y: number) => marker(engine, x, y, true, label),
+      // With several series, a stretch of the series' line under its marker.
+      svg: (x: number, y: number) =>
+        several(engine)
+          ? `<path class="e-${engine} line" d="M${n(x - 4)} ${n(y)}L${n(x + 18)} ${n(y)}"${lineStyle(dashes({ engine, label }))}/>` + marker(engine, x + 7, y, true, label)
+          : marker(engine, x, y, true, label),
       label,
+      pad: several(engine) ? 14 : 0,
     })),
     ...extra,
   ];
@@ -90,12 +107,13 @@ function legendOf(panels: readonly Panel[], extra: readonly { svg: (x: number, y
   let y = 8;
   const parts: string[] = [];
   for (const item of items) {
-    const width = 24 + item.label.length * 6.2;
+    const pad = item.pad ?? 0;
+    const width = 24 + pad + item.label.length * 6.2;
     if (x + width > WIDTH - 20) {
       x = 26;
       y += 18;
     }
-    parts.push(item.svg(x, y), text(x + 10, y + 4, item.label, { cls: "ink2" }));
+    parts.push(item.svg(x, y), text(x + 10 + pad, y + 4, item.label, { cls: "ink2" }));
     x += width + 14;
   }
   return { svg: parts.join(""), height: y + 16 };
@@ -103,6 +121,7 @@ function legendOf(panels: readonly Panel[], extra: readonly { svg: (x: number, y
 
 function xyPanels(panels: readonly Panel[], xAxis: Axis, yAxis: Axis, legendExtra: Parameters<typeof legendOf>[1]): { svg: string; height: number } {
   const legend = legendOf(panels, legendExtra);
+  const dashes = dashesOf(panels);
   const columns = Math.min(3, panels.length);
   const panelW = panelWidth(panels.length);
   const strips = Math.max(0, ...panels.map((panel) => panel.lines.filter((line) => line.points.some((point) => point.y === null)).length));
@@ -138,7 +157,7 @@ function xyPanels(panels: readonly Panel[], xAxis: Axis, yAxis: Axis, legendExtr
       const stripY = bottom + 62 + strip * STRIP_H;
       if (missing.length > 0) strip += 1;
       return [
-        segments.length > 0 ? `<path class="e-${line.engine} line" d="${segments.join("")}"/>` : "",
+        segments.length > 0 ? `<path class="e-${line.engine} line" d="${segments.join("")}"${lineStyle(dashes(line))}/>` : "",
         ...drawn.map((point) => marker(line.engine, x.at(point.x), y.at(point.y!), point.filled, point.tip)),
         ...missing.map((point) => marker(line.engine, x.at(point.x), stripY, point.filled, point.tip) + text(x.at(point.x), stripY + 15, point.note, { cls: "ink2", size: 9.5, anchor: "middle" })),
       ].join("");

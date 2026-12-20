@@ -69,10 +69,7 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
         "coalesce, nullif, hash and abs",
         &["E25", "E26", "E34", "E42"],
     ),
-    (
-        "CASE beyond one WHEN giving text",
-        &["E21", "E22", "E24", "F56"],
-    ),
+    ("CASE in its simple form, and in WHERE", &["E24", "F56"]),
     (
         "aggregates WCOL lacks, FILTER, and SUM or AVG of DISTINCT",
         &[
@@ -129,14 +126,12 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
         &["F12", "F12b", "F31", "F31b", "F31c", "F31d"],
     ),
     (
-        "randomized ClickBench queries of scalar expressions alone: CASE with more than one \
-         WHEN, or a number or an expression for a value; LOWER, UPPER, TRIM, REPLACE, \
-         SUBSTRING, CHAR_LENGTH and CAST; || and arithmetic of two expressions; and predicates \
-         and comparisons of them",
+        "randomized ClickBench queries of scalar expressions alone: LOWER, UPPER, TRIM, \
+         REPLACE, SUBSTRING and CAST; || and arithmetic of two expressions; and predicates and \
+         comparisons of them",
         &[
-            "Ra024", "Ra031", "Ra037", "Ra048", "Ra055", "Ra061", "Ra069", "Ra075", "Ra083",
-            "Ra089", "Ra095", "Rb026", "Rb032", "Rb038", "Rb051", "Rb057", "Rb064", "Rb070",
-            "Rb074", "Rb091", "Rb100",
+            "Ra024", "Ra037", "Ra055", "Ra061", "Ra069", "Ra075", "Ra083", "Ra089", "Rb026",
+            "Rb032", "Rb051", "Rb057", "Rb064", "Rb074", "Rb091", "Rb100",
         ],
     ),
     (

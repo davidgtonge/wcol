@@ -1,0 +1,409 @@
+//! `CASE WHEN .. THEN .. ELSE .. END` ([`ColumnExpr::Case`]) as masks: each branch's
+//! predicates mark, of the selected rows no branch before it took, those they all hold on, and
+//! the rows none took are the `ELSE`'s. Each value then writes its rows in one loop over its
+//! mask, its column's type matched once outside it. Text whose values are all dictionaries
+//! stays one: theirs back to back, built again only when one of them changes, each row's id
+//! moved by where its value's dictionary starts. Other text is written as plain rows in two
+//! passes, each row's length and then its bytes, into a buffer sized once a batch.
+//!
+//! [`ColumnExpr::Case`]: crate::program::compute::ColumnExpr::Case
+
+use std::sync::Arc;
+
+use wcol_data::catalog::CatalogColumn;
+use wcol_data::mask::{clear_tail, for_each_set, words_for};
+use wcol_data::{
+    utf8_span, DictEntries, DictRef, DictionaryId, DictionaryValues, Entries, EntryKind, IntValues,
+    WcolBatch, WcolColumn,
+};
+
+use super::read_column;
+use crate::kernels::filter::BatchFilter;
+use crate::program::compute::{Branch, Type};
+
+pub struct Case {
+    /// Each branch's predicates, whose mask after a batch marks the rows the branch took.
+    whens: Vec<BatchFilter>,
+    /// Each branch's value, then the `ELSE`'s if there is one.
+    values: Vec<u32>,
+    /// The selected rows of the last batch no branch took: the `ELSE`'s.
+    rest: Vec<u32>,
+    rows: Rows,
+}
+
+/// Where a `CASE` holds the last batch's rows, of its type.
+enum Rows {
+    Int(Vec<i64>),
+    Text(Box<Text>),
+}
+
+struct Text {
+    /// Plain rows: a leading 0, then each row's end in `bytes`.
+    offsets: Vec<u32>,
+    bytes: Vec<u8>,
+    /// The most a batch's plain rows hold: each value's most.
+    most: usize,
+    /// Rows of the joined dictionary: their ids in it.
+    ids: Vec<u32>,
+    /// Where each value's dictionary starts in the joined one.
+    bases: Vec<u32>,
+    /// The values' dictionaries the joined one holds, while it is held.
+    joined_from: Vec<DictionaryId>,
+    held: Held,
+}
+
+enum Held {
+    Plain,
+    Joined(DictionaryValues),
+}
+
+impl Case {
+    /// `branches` and `otherwise` of type `of`, predicates on `catalog`'s columns, over
+    /// batches of up to `batch_rows` rows whose plain text rows take at most `most` bytes.
+    pub fn new(
+        branches: &[Branch],
+        otherwise: Option<u32>,
+        of: Type,
+        catalog: &[CatalogColumn],
+        batch_rows: usize,
+        most: usize,
+    ) -> Result<Self, String> {
+        let whens = (branches.iter())
+            .map(|branch| {
+                BatchFilter::from_predicates(&branch.when, catalog, batch_rows)?
+                    .ok_or_else(|| "a CASE predicate the batch kernel does not run".to_string())
+            })
+            .collect::<Result<_, _>>()?;
+        let values: Vec<u32> = branches.iter().map(|b| b.then).chain(otherwise).collect();
+        let rows = match of {
+            Type::Int => Rows::Int(vec![0; batch_rows]),
+            Type::Text => Rows::Text(Box::new(Text {
+                offsets: vec![0; batch_rows + 1],
+                bytes: Vec::new(),
+                most,
+                ids: vec![0; batch_rows],
+                bases: vec![0; values.len()],
+                joined_from: Vec::with_capacity(values.len()),
+                held: Held::Plain,
+            })),
+        };
+        Ok(Self {
+            whens,
+            values,
+            rest: Vec::with_capacity(words_for(batch_rows)),
+            rows,
+        })
+    }
+
+    /// Compute column `column` for `batch`'s rows that `selected` keeps (all without), and
+    /// their presence into `nulls`: a row no branch takes and no `ELSE` gives is NULL, and so
+    /// is one not selected. `batch` lends the columns before it.
+    pub fn compute(
+        &mut self,
+        column: u32,
+        batch: &WcolBatch<'_>,
+        selected: Option<&[u32]>,
+        nulls: &mut [u8],
+    ) -> Result<(), String> {
+        let rows = batch.row_count;
+        let words = words_for(rows);
+        let Self {
+            whens,
+            values,
+            rest,
+            rows: out,
+        } = self;
+        rest.clear();
+        match selected {
+            Some(selected) => {
+                rest.extend_from_slice(&selected[..selected.len().min(words)]);
+                rest.resize(words, 0);
+            }
+            None => rest.resize(words, u32::MAX),
+        }
+        clear_tail(rest, rows);
+        for when in whens.iter_mut() {
+            let took = when.select(batch, Some(rest))?;
+            rest.iter_mut()
+                .zip(took)
+                .for_each(|(rest, took)| *rest &= !took);
+        }
+        let nulls = &mut nulls[..rows];
+        nulls.fill(0);
+        let taken = |at: usize| whens.get(at).map_or(&rest[..], BatchFilter::mask);
+        let value = |at: usize| read_column(batch, values[at]);
+        let needs = |what: &str| format!("CASE column {column} needs {what}");
+        match out {
+            Rows::Int(out) => {
+                for at in 0..values.len() {
+                    each_int(value(at)?, taken(at), |row, int, present| {
+                        out[row] = int;
+                        nulls[row] = present;
+                    })
+                    .map_err(needs)?;
+                }
+                Ok(())
+            }
+            Rows::Text(text) => {
+                text.compute(column, batch.dict_scope, values.len(), value, taken, nulls)
+            }
+        }
+    }
+
+    /// Column `column`'s last batch of `rows` rows, whose presence is `nulls`.
+    pub fn view<'a>(&'a self, column: u32, rows: usize, nulls: &'a [u8]) -> WcolColumn<'a> {
+        match &self.rows {
+            Rows::Int(values) => WcolColumn::I64 {
+                column,
+                values: IntValues::I64(&values[..rows]),
+                nulls,
+            },
+            Rows::Text(text) => match &text.held {
+                Held::Plain => WcolColumn::Utf8 {
+                    column,
+                    offsets: &text.offsets[..rows + 1],
+                    lengths: None,
+                    bytes: &text.bytes,
+                    nulls,
+                },
+                Held::Joined(dictionary) => WcolColumn::DictId {
+                    column,
+                    ids: &text.ids[..rows],
+                    nulls,
+                    dictionary: DictRef::Shared(dictionary),
+                },
+            },
+        }
+    }
+}
+
+impl Text {
+    /// The rows of `count` values, the column `value(at)` of each taking the rows `taken(at)`
+    /// marks: a dictionary when all are dictionaries, else plain.
+    fn compute<'a>(
+        &mut self,
+        column: u32,
+        scope: u32,
+        count: usize,
+        value: impl Fn(usize) -> Result<WcolColumn<'a>, String>,
+        taken: impl Fn(usize) -> &'a [u32],
+        nulls: &mut [u8],
+    ) -> Result<(), String> {
+        let needs = |what: &str| format!("CASE column {column} needs {what}");
+        let dictionary = |at: usize| match value(at) {
+            Ok(WcolColumn::DictId { dictionary, .. })
+                if dictionary.as_entries().kind() == EntryKind::Bytes =>
+            {
+                Some(dictionary)
+            }
+            _ => None,
+        };
+        if (0..count).all(|at| dictionary(at).is_some()) {
+            self.join(column, scope, count, dictionary)?;
+            let rows = nulls.len();
+            let ids = &mut self.ids[..rows];
+            ids.fill(0);
+            for at in 0..count {
+                let WcolColumn::DictId {
+                    ids: from,
+                    nulls: present,
+                    ..
+                } = value(at)?
+                else {
+                    return Err(needs("a dictionary"));
+                };
+                let base = self.bases[at];
+                for_each_set(taken(at), |row| {
+                    // A NULL row's id may be any the scanner left.
+                    ids[row] = base.wrapping_add(from[row]);
+                    nulls[row] = present[row];
+                });
+            }
+            return Ok(());
+        }
+        self.held = Held::Plain;
+        let rows = nulls.len();
+        let offsets = &mut self.offsets[..rows + 1];
+        offsets.fill(0);
+        for at in 0..count {
+            // A row's length, its end once summed, fits the u32 of a batch's offsets.
+            each_text(value(at)?, taken(at), |row, text, present| {
+                offsets[row + 1] = text.len() as u32;
+                nulls[row] = present;
+            })
+            .map_err(needs)?;
+        }
+        let mut end = 0usize;
+        for offset in &mut offsets[1..] {
+            end += *offset as usize;
+            *offset = end as u32;
+        }
+        if end > self.most || u32::try_from(end).is_err() {
+            return Err(format!(
+                "CASE column {column}'s text of {end} bytes is past its {}",
+                self.most
+            ));
+        }
+        // A batch larger than any before takes a new buffer, the old one freed first. The
+        // room is at least a byte, as `write_rows` explains.
+        let room = end.max(1);
+        self.bytes.clear();
+        if self.bytes.capacity() < room {
+            self.bytes = Vec::new();
+            self.bytes = Vec::with_capacity(room);
+        }
+        self.bytes.resize(end, 0);
+        let (offsets, bytes) = (&*offsets, &mut self.bytes);
+        for at in 0..count {
+            each_text(value(at)?, taken(at), |row, text, _| {
+                bytes[offsets[row] as usize..offsets[row + 1] as usize].copy_from_slice(text);
+            })
+            .map_err(needs)?;
+        }
+        Ok(())
+    }
+
+    /// Hold the `count` values' dictionaries back to back, under `scope`, unless they are
+    /// the ones held. The last joined goes first, so at most one is held.
+    fn join<'a>(
+        &mut self,
+        column: u32,
+        scope: u32,
+        count: usize,
+        dictionary: impl Fn(usize) -> Option<DictRef<'a>>,
+    ) -> Result<(), String> {
+        let held = matches!(self.held, Held::Joined(_))
+            && (0..count).all(|at| dictionary(at).map(DictRef::id) == Some(self.joined_from[at]));
+        if held {
+            return Ok(());
+        }
+        self.held = Held::Plain;
+        self.joined_from.clear();
+        let parts = || (0..count).filter_map(&dictionary).map(DictRef::as_entries);
+        let used = |entries: Entries<'_>| match entries {
+            Entries::Bytes(ends, _) => ends.last().map_or(0, |&end| end as usize),
+            _ => 0,
+        };
+        let (entries, bytes) = parts().fold((0, 0), |(n, len), e| (n + e.len(), len + used(e)));
+        u32::try_from(entries.max(bytes)).map_err(|_| "a CASE's dictionary past 4 GiB")?;
+        let (mut all_ends, mut all) = (Vec::with_capacity(entries), Vec::with_capacity(bytes));
+        for at in 0..count {
+            let part = dictionary(at).ok_or("a CASE value that is not a dictionary")?;
+            let Entries::Bytes(ends, from) = part.as_entries() else {
+                return Err("a CASE dictionary that is not text".into());
+            };
+            // Both fit a u32, checked above.
+            self.bases[at] = all_ends.len() as u32;
+            let base = all.len() as u32;
+            all.extend_from_slice(&from[..used(part.as_entries())]);
+            all_ends.extend(ends.iter().map(|&end| base + end));
+            self.joined_from.push(part.id());
+        }
+        self.held = Held::Joined(DictionaryValues {
+            scope,
+            column,
+            entries: DictEntries::Bytes {
+                ends: Arc::new(all_ends),
+                bytes: Arc::new(all),
+            },
+        });
+        Ok(())
+    }
+}
+
+/// Each integer row of `column` that `mask` marks, as `put` takes it: its row, value (0 when
+/// NULL) and presence.
+fn each_int(
+    column: WcolColumn<'_>,
+    mask: &[u32],
+    mut put: impl FnMut(usize, i64, u8),
+) -> Result<(), &'static str> {
+    match column {
+        WcolColumn::I64 {
+            values: IntValues::I64(values),
+            nulls,
+            ..
+        } => for_each_set(mask, |row| put(row, values[row], nulls[row])),
+        WcolColumn::I64 {
+            values: IntValues::I32(values),
+            nulls,
+            ..
+        } => for_each_set(mask, |row| put(row, i64::from(values[row]), nulls[row])),
+        WcolColumn::DictId {
+            ids,
+            nulls,
+            dictionary,
+            ..
+        } => {
+            let entries = dictionary.as_entries();
+            if !matches!(entries, Entries::Int32(_) | Entries::Int64(_)) {
+                return Err("integers");
+            }
+            let mut missing = false;
+            for_each_set(mask, |row| {
+                let int = entries.int(ids[row] as usize);
+                missing |= int.is_none() && nulls[row] != 0;
+                put(row, int.unwrap_or(0), nulls[row]);
+            });
+            if missing {
+                return Err("its dictionary's entries");
+            }
+        }
+        WcolColumn::I64 {
+            values: IntValues::Bools(_),
+            ..
+        }
+        | WcolColumn::F64 { .. }
+        | WcolColumn::Utf8 { .. } => return Err("integers"),
+    }
+    Ok(())
+}
+
+/// Each text row of `column` that `mask` marks, as `put` takes it: its row, text (empty when
+/// NULL) and presence.
+fn each_text(
+    column: WcolColumn<'_>,
+    mask: &[u32],
+    mut put: impl FnMut(usize, &[u8], u8),
+) -> Result<(), &'static str> {
+    match column {
+        WcolColumn::Utf8 {
+            offsets,
+            lengths,
+            bytes,
+            nulls,
+            ..
+        } => for_each_set(mask, |row| match nulls[row] {
+            0 => put(row, &[], 0),
+            present => put(row, utf8_span(offsets, lengths, bytes, row), present),
+        }),
+        WcolColumn::DictId {
+            ids,
+            nulls,
+            dictionary,
+            ..
+        } => {
+            let entries = dictionary.as_entries();
+            if entries.kind() != EntryKind::Bytes {
+                return Err("text");
+            }
+            let mut missing = false;
+            for_each_set(mask, |row| match nulls[row] {
+                0 => put(row, &[], 0),
+                present => {
+                    let text = entries.bytes(ids[row] as usize);
+                    missing |= text.is_none();
+                    put(row, text.unwrap_or_default(), present);
+                }
+            });
+            if missing {
+                return Err("its dictionary's entries");
+            }
+        }
+        WcolColumn::I64 { .. } | WcolColumn::F64 { .. } => return Err("text"),
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;

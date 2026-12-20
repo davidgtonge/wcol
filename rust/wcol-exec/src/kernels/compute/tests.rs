@@ -1,5 +1,56 @@
 use super::*;
-use wcol_data::{DictionaryValues, Entry};
+use wcol_data::{utf8_span, DictionaryValues, Entry};
+
+/// Batches of up to `batch_rows` rows, of text and dictionaries far within their room.
+pub(super) fn limits(batch_rows: usize) -> Limits {
+    Limits {
+        batch_rows,
+        dictionary_bytes: 1 << 20,
+        text_bytes: 1 << 20,
+    }
+}
+
+pub(super) fn text_column(
+    column: u32,
+    offsets: &'static [u32],
+    bytes: &'static [u8],
+    nulls: &'static [u8],
+) -> WcolColumn<'static> {
+    WcolColumn::Utf8 {
+        column,
+        offsets,
+        lengths: None,
+        bytes,
+        nulls,
+    }
+}
+
+pub(super) fn strings(column: &WcolColumn<'_>) -> Vec<Option<String>> {
+    let string = |bytes: &[u8]| String::from_utf8(bytes.to_vec()).unwrap();
+    match *column {
+        WcolColumn::Utf8 {
+            offsets,
+            lengths,
+            bytes,
+            nulls,
+            ..
+        } => (0..nulls.len())
+            .map(|row| (nulls[row] != 0).then(|| string(utf8_span(offsets, lengths, bytes, row))))
+            .collect(),
+        WcolColumn::DictId {
+            ids,
+            nulls,
+            dictionary,
+            ..
+        } => (0..nulls.len())
+            .map(|row| {
+                let entries = dictionary.as_entries();
+                (nulls[row] != 0).then(|| string(entries.bytes(ids[row] as usize).unwrap()))
+            })
+            .collect(),
+        ref other => panic!("{other:?}"),
+    }
+}
 
 /// A batch of an INT32 column 0, an INT64 column 1, and a text column 2 of dictionary ids.
 fn columns<'a>(
@@ -83,7 +134,7 @@ fn each_expression_computes_its_rows_and_a_dictionary_once_an_entry() {
         columns: &columns,
     };
     let exprs = [
-        computed(10, ColumnExpr::Constant(1)),
+        computed(10, ColumnExpr::Constant(Value::Int(1))),
         computed(
             11,
             ColumnExpr::AddInt {
@@ -103,7 +154,7 @@ fn each_expression_computes_its_rows_and_a_dictionary_once_an_entry() {
             },
         ),
     ];
-    let mut computing = Computing::open(&exprs, &[], |id| id < 3, 4).unwrap();
+    let mut computing = Computing::open(&exprs, &[], |id| id < 3, limits(4)).unwrap();
     computing.fill(&batch, None).unwrap();
     let got: Vec<_> = computing
         .with(&batch, |lent| {
@@ -154,7 +205,7 @@ fn an_overflow_fails_only_on_a_kept_row() {
             delta: -1,
         },
     )];
-    let mut computing = Computing::open(&exprs, &[], |id| id < 3, 4).unwrap();
+    let mut computing = Computing::open(&exprs, &[], |id| id < 3, limits(4)).unwrap();
     // Row 0 overflows INT32; row 2 would, but it is NULL.
     let error = computing.fill(&batch, None).unwrap_err();
     assert!(error.contains("row 0"), "{error}");
@@ -192,7 +243,7 @@ fn a_minute_past_int64_fails_and_a_wide_integer_widens() {
             },
         ),
     ];
-    let mut computing = Computing::open(&exprs, &[], |id| id < 3, 4).unwrap();
+    let mut computing = Computing::open(&exprs, &[], |id| id < 3, limits(4)).unwrap();
     let error = computing.fill(&batch, None).unwrap_err();
     assert!(
         error.contains("column 9 overflows INT64 at row 0"),
@@ -228,7 +279,7 @@ fn a_length_counts_characters_and_a_strlen_bytes() {
             computed(9, ColumnExpr::CharLength { text: 2 }),
             computed(10, ColumnExpr::ByteLength { text: 2 }),
         ];
-        let mut computing = Computing::open(&exprs, &[], |id| id == 2, 6).unwrap();
+        let mut computing = Computing::open(&exprs, &[], |id| id == 2, limits(6)).unwrap();
         let columns = [column];
         let batch = WcolBatch {
             row_count: 6,
@@ -306,11 +357,11 @@ fn a_computed_column_reads_only_what_comes_before_it() {
                 delta: 1,
             },
         ),
-        computed(6, ColumnExpr::Constant(0)),
+        computed(6, ColumnExpr::Constant(Value::Int(0))),
     ];
-    assert!(Computing::open(&later, &[], |id| id == 0, 8).is_err());
-    let taken = [computed(0, ColumnExpr::Constant(0))];
-    assert!(Computing::open(&taken, &[], |id| id == 0, 8).is_err());
+    assert!(Computing::open(&later, &[], |id| id == 0, limits(8)).is_err());
+    let taken = [computed(0, ColumnExpr::Constant(Value::Int(0)))];
+    assert!(Computing::open(&taken, &[], |id| id == 0, limits(8)).is_err());
 }
 
 #[test]

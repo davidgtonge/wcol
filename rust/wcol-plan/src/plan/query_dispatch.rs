@@ -115,7 +115,7 @@ fn row_id_catalog_column() -> CatalogColumn {
 
 /// The catalog entry of a computed column: text a BYTE_ARRAY and the rest INT64
 /// ([`ColumnExpr::kind`]), NULL where its input is, so the reducer proves nothing of it that
-/// its input's entry does not prove. A `CASE` without an `ELSE` may be NULL anywhere.
+/// its input's entry does not prove. A `CASE` may be NULL anywhere.
 fn computed_catalog_column(expr: &ColumnExpr, input: Option<&CatalogColumn>) -> CatalogColumn {
     let int64 = row_id_catalog_column();
     let physical = match expr.kind() {
@@ -131,9 +131,7 @@ fn computed_catalog_column(expr: &ColumnExpr, input: Option<&CatalogColumn>) -> 
         ..input.cloned().unwrap_or(int64)
     };
     match expr {
-        ColumnExpr::Case {
-            otherwise: None, ..
-        } => CatalogColumn {
+        ColumnExpr::Case { .. } => CatalogColumn {
             max_def: 1,
             null_free: false,
             ..column

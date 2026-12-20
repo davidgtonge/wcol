@@ -12,7 +12,9 @@ use crate::program::codec::{
     push_var_signed, read_list, read_u32, read_u64, read_u8, read_var, read_var_list,
     read_var_signed, read_var_u32, LogicalWireError,
 };
-use crate::program::compute::{decode_computed, encode_computed, ColumnExpr, Computed};
+use crate::program::compute::{
+    decode_computed, encode_computed, Branch, ColumnExpr, Computed, Value,
+};
 use crate::program::stream_program::{encode_catalog, plan_header, PlanCursor, OP_SCAN};
 use crate::program::types::{AggExpr, AggKind, ClaimUnit, SortKey};
 use crate::tasks::scan::program::ingest::{IngestGroup, IngestGroupChunk};
@@ -144,15 +146,15 @@ fn expr_bytes(expr: &ColumnExpr) -> usize {
             replacement,
             ..
         } => pattern.len() + replacement.len(),
-        ColumnExpr::Case {
-            when, otherwise, ..
-        } => {
-            vec_bytes(when)
-                + when.iter().map(predicate_bytes).sum::<usize>()
-                + otherwise.as_ref().map_or(0, String::len)
+        ColumnExpr::Case { branches, .. } => {
+            let branch = |branch: &Branch| {
+                vec_bytes(&branch.when) + branch.when.iter().map(predicate_bytes).sum::<usize>()
+            };
+            vec_bytes(branches) + branches.iter().map(branch).sum::<usize>()
         }
+        ColumnExpr::Constant(Value::Text(text)) => text.len(),
         ColumnExpr::RowId
-        | ColumnExpr::Constant(_)
+        | ColumnExpr::Constant(Value::Int(_))
         | ColumnExpr::AddInt { .. }
         | ColumnExpr::TruncMinute { .. }
         | ColumnExpr::MinuteOfHour { .. }

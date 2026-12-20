@@ -1,8 +1,7 @@
-//! Text computed columns: `REGEXP_REPLACE` and `CASE WHEN`, each compiled once when its scan
-//! opens. A dictionary column's rows keep a dictionary: a replacement is applied once an
-//! entry, the rows keeping their ids, and a `CASE` adds its `ELSE` as one more entry and picks
-//! each row's id. Plain rows are written, a batch at a time, into buffers that are sized once
-//! a batch for the most it can write, so no row grows them; a replacement runs once on each
+//! Text computed columns: `REGEXP_REPLACE`, compiled once when its scan opens. A dictionary
+//! column's rows keep a dictionary: a replacement is applied once an entry, the rows keeping
+//! their ids. Plain rows are written, a batch at a time, into buffers that are sized once a
+//! batch for the most it can write, so no row grows them; a replacement runs once on each
 //! value a batch's plain rows repeat, and the later rows copy what it wrote.
 
 use std::sync::Arc;
@@ -15,14 +14,10 @@ use regex_automata::util::syntax;
 use regex_automata::{Input, PatternID};
 use regex_syntax::hir::{Dot, Hir, HirKind, Look, Repetition};
 use wcol_aggregate::Fold;
-use wcol_data::catalog::CatalogColumn;
 use wcol_data::mask::is_set;
 use wcol_data::{
     utf8_span, DictEntries, DictionaryId, DictionaryValues, Entries, WcolBatch, WcolColumn,
 };
-use wcol_predicate::Predicate;
-
-use crate::kernels::filter::BatchFilter;
 
 /// The most a pattern compiles to, as `regex-automata` counts it while it builds the NFA: its
 /// states, each at least 16 bytes on any target, and their transitions. So a pattern has at
@@ -314,45 +309,13 @@ fn rewrite(replacement: &str, groups: usize) -> Result<Vec<Part>, String> {
     Ok(parts)
 }
 
-/// `CASE WHEN when THEN ... ELSE otherwise END`: its predicates, whose mask marks the rows on
-/// which they all held in the last batch, and its `ELSE`.
-struct Case {
-    when: BatchFilter,
-    otherwise: Option<Box<[u8]>>,
-}
-
-impl Case {
-    fn otherwise(&self) -> &[u8] {
-        self.otherwise.as_deref().unwrap_or_default()
-    }
-
-    /// Each row's presence where the predicates hold, else whether there is an `ELSE`.
-    fn nulls(&self, present: &[u8], out: &mut [u8]) {
-        let otherwise = u8::from(self.otherwise.is_some());
-        for (row, null) in out.iter_mut().enumerate() {
-            *null = if is_set(self.when.mask(), row) {
-                present[row]
-            } else {
-                otherwise
-            };
-        }
-    }
-}
-
-enum Rule {
-    /// Boxed: its two engines and their caches are several times a `Case`.
-    Replace(Box<Replace>),
-    Case(Case),
-}
-
 /// A text column: what it computes, and the buffers its rows go to, kept across batches.
 pub struct Text {
-    rule: Rule,
+    /// Boxed: its two engines and their caches are large.
+    replace: Box<Replace>,
     /// Plain rows: a leading 0, then each row's end in `bytes`.
     offsets: Vec<u32>,
     bytes: Vec<u8>,
-    /// A `CASE` over a dictionary: each row's id in the dictionary it derives.
-    ids: Vec<u32>,
     /// A replacement's plain rows: the first row of each value in the batch ([`first_seen`]).
     seen: Vec<u32>,
     held: Held,
@@ -362,13 +325,9 @@ pub struct Text {
 enum Held {
     /// In its offsets and bytes.
     Plain,
-    /// Over `dictionary`, derived from the input dictionary `from` and kept while the
-    /// input's batches have it: by the input's ids when replaced, by its own when chosen.
+    /// Over `dictionary` by the input's ids, derived from the input dictionary `from` and
+    /// kept while the input's batches have it.
     Replaced {
-        from: DictionaryId,
-        dictionary: DictionaryValues,
-    },
-    Chosen {
         from: DictionaryId,
         dictionary: DictionaryValues,
     },
@@ -384,10 +343,6 @@ pub enum TextView<'a> {
     Replaced {
         dictionary: &'a DictionaryValues,
     },
-    Chosen {
-        ids: &'a [u32],
-        dictionary: &'a DictionaryValues,
-    },
 }
 
 impl Text {
@@ -395,39 +350,13 @@ impl Text {
     pub fn replace(pattern: &str, replacement: &str, batch_rows: usize) -> Result<Self, String> {
         let replace = Replace::new(pattern, replacement)?;
         let seen = seen_slots(batch_rows);
-        Ok(Self::with(
-            Rule::Replace(Box::new(replace)),
-            batch_rows,
-            0,
-            seen,
-        ))
-    }
-
-    /// `CASE`, its predicates on `catalog`'s columns.
-    pub fn case(
-        when: &[Predicate],
-        otherwise: Option<&str>,
-        catalog: &[CatalogColumn],
-        batch_rows: usize,
-    ) -> Result<Self, String> {
-        let when = BatchFilter::from_predicates(when, catalog, batch_rows)?
-            .ok_or("a CASE predicate the batch kernel does not run")?;
-        let case = Case {
-            when,
-            otherwise: otherwise.map(|text| text.as_bytes().into()),
-        };
-        Ok(Self::with(Rule::Case(case), batch_rows, batch_rows, 0))
-    }
-
-    fn with(rule: Rule, batch_rows: usize, ids: usize, seen: usize) -> Self {
-        Self {
-            rule,
+        Ok(Self {
+            replace: Box::new(replace),
             offsets: vec![0; batch_rows + 1],
             bytes: Vec::new(),
-            ids: vec![0; ids],
             seen: vec![0; seen],
             held: Held::Plain,
-        }
+        })
     }
 
     /// The last batch's `rows` rows.
@@ -438,10 +367,6 @@ impl Text {
                 bytes: &self.bytes,
             },
             Held::Replaced { dictionary, .. } => TextView::Replaced { dictionary },
-            Held::Chosen { dictionary, .. } => TextView::Chosen {
-                ids: &self.ids[..rows],
-                dictionary,
-            },
         }
     }
 
@@ -457,16 +382,8 @@ impl Text {
         nulls: &mut [u8],
     ) -> Result<(), String> {
         let rows = batch.row_count;
-        if let Rule::Case(case) = &mut self.rule {
-            case.when.select(batch, selected)?;
-        }
         match input {
-            WcolColumn::DictId {
-                ids,
-                nulls: present,
-                dictionary,
-                ..
-            } => {
+            WcolColumn::DictId { dictionary, .. } => {
                 let from = dictionary.id();
                 let entries = dictionary.as_entries();
                 let derived = |dictionary| DictionaryValues {
@@ -474,31 +391,10 @@ impl Text {
                     column,
                     entries: dictionary,
                 };
-                match &mut self.rule {
-                    Rule::Replace(replace) => {
-                        if !matches!(self.held, Held::Replaced { from: had, .. } if had == from) {
-                            self.held = Held::Plain;
-                            let dictionary = derived(replaced(replace, entries)?);
-                            self.held = Held::Replaced { from, dictionary };
-                        }
-                    }
-                    Rule::Case(case) => {
-                        if !matches!(self.held, Held::Chosen { from: had, .. } if had == from) {
-                            self.held = Held::Plain;
-                            let dictionary = derived(appended(entries, case.otherwise())?);
-                            self.held = Held::Chosen { from, dictionary };
-                        }
-                        // The `ELSE` is the entry after the input's.
-                        let otherwise = entries.len() as u32;
-                        for (row, id) in self.ids[..rows].iter_mut().enumerate() {
-                            *id = if is_set(case.when.mask(), row) {
-                                ids[row]
-                            } else {
-                                otherwise
-                            };
-                        }
-                        case.nulls(present, &mut nulls[..rows]);
-                    }
+                if !matches!(self.held, Held::Replaced { from: had, .. } if had == from) {
+                    self.held = Held::Plain;
+                    let dictionary = derived(replaced(&mut self.replace, entries)?);
+                    self.held = Held::Replaced { from, dictionary };
                 }
                 Ok(())
             }
@@ -511,61 +407,37 @@ impl Text {
             } => {
                 self.held = Held::Plain;
                 let span = |row: usize| utf8_span(offsets, lengths, bytes, row);
-                match &mut self.rule {
-                    Rule::Replace(replace) => {
-                        let keep = |row: usize| {
-                            present[row] != 0 && selected.is_none_or(|words| is_set(words, row))
-                        };
-                        let len = sum((0..rows)
-                            .filter(|&row| keep(row))
-                            .map(|row| span(row).len()));
-                        let most = len
-                            .and_then(|len| replace.growth.most(len, rows))
-                            .ok_or("a batch's replaced text past memory")?;
-                        let seen = &mut self.seen;
-                        seen.fill(0);
-                        write_rows(
-                            &mut self.offsets,
-                            &mut self.bytes,
-                            rows,
-                            most,
-                            |row, out, ends| {
-                                if !keep(row) {
-                                    return Ok(());
-                                }
-                                let value = span(row);
-                                match first_seen(seen, value, row, span) {
-                                    Some(first) => out.extend_from_within(
-                                        ends[first] as usize..ends[first + 1] as usize,
-                                    ),
-                                    None => replace.replace_into(utf8(value)?, out),
-                                }
-                                Ok(())
-                            },
-                        )?;
-                        nulls[..rows].copy_from_slice(&present[..rows]);
-                    }
-                    Rule::Case(case) => {
-                        let (mask, otherwise) = (case.when.mask(), case.otherwise());
-                        let value = |row: usize| match is_set(mask, row) {
-                            true => span(row),
-                            false => otherwise,
-                        };
-                        let most = sum((0..rows).map(|row| value(row).len()))
-                            .ok_or("a batch past memory")?;
-                        write_rows(
-                            &mut self.offsets,
-                            &mut self.bytes,
-                            rows,
-                            most,
-                            |row, out, _| {
-                                out.extend_from_slice(value(row));
-                                Ok(())
-                            },
-                        )?;
-                        case.nulls(present, &mut nulls[..rows]);
-                    }
-                }
+                let replace = &mut self.replace;
+                let keep = |row: usize| {
+                    present[row] != 0 && selected.is_none_or(|words| is_set(words, row))
+                };
+                let len = sum((0..rows)
+                    .filter(|&row| keep(row))
+                    .map(|row| span(row).len()));
+                let most = len
+                    .and_then(|len| replace.growth.most(len, rows))
+                    .ok_or("a batch's replaced text past memory")?;
+                let seen = &mut self.seen;
+                seen.fill(0);
+                write_rows(
+                    &mut self.offsets,
+                    &mut self.bytes,
+                    rows,
+                    most,
+                    |row, out, ends| {
+                        if !keep(row) {
+                            return Ok(());
+                        }
+                        let value = span(row);
+                        match first_seen(seen, value, row, span) {
+                            Some(first) => out
+                                .extend_from_within(ends[first] as usize..ends[first + 1] as usize),
+                            None => replace.replace_into(utf8(value)?, out),
+                        }
+                        Ok(())
+                    },
+                )?;
+                nulls[..rows].copy_from_slice(&present[..rows]);
                 Ok(())
             }
             WcolColumn::I64 { .. } | WcolColumn::F64 { .. } => {
@@ -673,25 +545,6 @@ fn replaced(replace: &mut Replace, entries: Entries<'_>) -> Result<DictEntries, 
     Ok(DictEntries::Bytes {
         ends: Arc::new(out_ends),
         bytes: Arc::new(out),
-    })
-}
-
-/// `entries` and then `otherwise`, as dictionary entries.
-fn appended(entries: Entries<'_>, otherwise: &[u8]) -> Result<DictEntries, String> {
-    let Entries::Bytes(ends, bytes) = entries else {
-        return Err("a CASE of a column that is not text".into());
-    };
-    let used = ends.last().map_or(0, |&end| end as usize);
-    let end = u32::try_from(used + otherwise.len()).map_err(|_| "a dictionary past 4 GiB")?;
-    let mut all_ends = Vec::with_capacity(ends.len() + 1);
-    all_ends.extend_from_slice(ends);
-    all_ends.push(end);
-    let mut all = Vec::with_capacity(used + otherwise.len());
-    all.extend_from_slice(&bytes[..used]);
-    all.extend_from_slice(otherwise);
-    Ok(DictEntries::Bytes {
-        ends: Arc::new(all_ends),
-        bytes: Arc::new(all),
     })
 }
 

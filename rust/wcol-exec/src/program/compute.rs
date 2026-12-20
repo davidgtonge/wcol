@@ -11,15 +11,37 @@ use crate::program::codec::{
     read_var_list, read_var_signed, read_var_u32,
 };
 
-/// What a computed column holds for each row. Its input is a column the scan reads or one it
-/// computes before it.
+/// What a computed column's rows are.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Type {
+    Int,
+    Text,
+}
+
+/// A literal, which a constant column holds on every row.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Value {
+    Int(i64),
+    Text(String),
+}
+
+/// `WHEN when THEN then` of a [`ColumnExpr::Case`]: the column whose value a row takes when
+/// every predicate holds on it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Branch {
+    pub when: Vec<Predicate>,
+    pub then: u32,
+}
+
+/// What a computed column holds for each row. The columns it reads are columns the scan reads
+/// or ones it computes before it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ColumnExpr {
     /// Each row's id ([`crate::program::row_id`]): the scan's source knows where its rows are,
     /// so it fills this column, before the filter, which may read it.
     RowId,
-    /// The same integer on every row.
-    Constant(i64),
+    /// The same value on every row, written once.
+    Constant(Value),
     /// An integer column plus `delta`, at the column's own width: past it the scan fails, as
     /// DuckDB's integer arithmetic does.
     AddInt { column: u32, delta: i64 },
@@ -39,13 +61,13 @@ pub enum ColumnExpr {
         pattern: String,
         replacement: String,
     },
-    /// `CASE WHEN when THEN then ELSE otherwise END` of text: `then`'s value where every
-    /// predicate holds, else `otherwise`, NULL when there is none. A predicate on NULL does
-    /// not hold.
+    /// `CASE WHEN .. THEN .. ELSE otherwise END`: each row takes the value of the first branch
+    /// whose predicates all hold on it, else `otherwise`'s, NULL without one. A predicate on
+    /// NULL does not hold. Its values are all of type `of`.
     Case {
-        when: Vec<Predicate>,
-        then: u32,
-        otherwise: Option<String>,
+        branches: Vec<Branch>,
+        otherwise: Option<u32>,
+        of: Type,
     },
 }
 
@@ -57,41 +79,52 @@ pub struct Computed {
 }
 
 impl ColumnExpr {
-    /// The column whose values it maps, if any.
+    /// The one column whose values it maps value by value, if any: a dictionary's entries are
+    /// mapped once each, the rows keeping their ids.
     pub fn input(&self) -> Option<u32> {
         match *self {
-            Self::RowId | Self::Constant(_) => None,
+            Self::RowId | Self::Constant(_) | Self::Case { .. } => None,
             Self::AddInt { column, .. } => Some(column),
             Self::TruncMinute { seconds } | Self::MinuteOfHour { seconds } => Some(seconds),
             Self::ByteLength { text }
             | Self::CharLength { text }
             | Self::RegexpReplace { text, .. } => Some(text),
-            Self::Case { then, .. } => Some(then),
         }
     }
 
-    /// Every column it reads: its input, then those its predicates test.
+    /// Every column it reads: its input or its values, then those its predicates test.
     pub fn inputs(&self) -> impl Iterator<Item = u32> + '_ {
-        let tested: &[Predicate] = match self {
-            Self::Case { when, .. } => when,
-            _ => &[],
+        let (branches, otherwise) = match self {
+            Self::Case {
+                branches,
+                otherwise,
+                ..
+            } => (&branches[..], *otherwise),
+            _ => (&[][..], None),
         };
-        self.input()
-            .into_iter()
-            .chain(tested.iter().flat_map(Predicate::columns))
+        let values = branches.iter().map(|branch| branch.then).chain(otherwise);
+        let tested = (branches.iter().flat_map(|branch| &branch.when)).flat_map(Predicate::columns);
+        self.input().into_iter().chain(values).chain(tested)
     }
 
-    /// What its rows are: text for a replacement or a `CASE`, else integers.
-    pub fn kind(&self) -> ColumnKind {
+    pub fn ty(&self) -> Type {
         match self {
-            Self::RegexpReplace { .. } | Self::Case { .. } => ColumnKind::Text,
+            Self::Constant(Value::Text(_)) | Self::RegexpReplace { .. } => Type::Text,
+            Self::Case { of, .. } => *of,
             Self::RowId
-            | Self::Constant(_)
+            | Self::Constant(Value::Int(_))
             | Self::AddInt { .. }
             | Self::TruncMinute { .. }
             | Self::MinuteOfHour { .. }
             | Self::ByteLength { .. }
-            | Self::CharLength { .. } => ColumnKind::Number,
+            | Self::CharLength { .. } => Type::Int,
+        }
+    }
+
+    pub fn kind(&self) -> ColumnKind {
+        match self.ty() {
+            Type::Text => ColumnKind::Text,
+            Type::Int => ColumnKind::Number,
         }
     }
 }
@@ -106,13 +139,30 @@ const CASE: u8 = 6;
 const REGEXP_REPLACE: u8 = 7;
 const CHAR_LENGTH: u8 = 8;
 
+const INT: u8 = 0;
+const TEXT: u8 = 1;
+
+fn read_type(cur: &mut &[u8]) -> Result<Type, LogicalWireError> {
+    match read_u8(cur)? {
+        INT => Ok(Type::Int),
+        TEXT => Ok(Type::Text),
+        _ => Err(LogicalWireError::UnknownTag),
+    }
+}
+
 pub fn encode_computed(computed: &Computed, out: &mut Vec<u8>) {
     push_var(out, u64::from(computed.id));
     match &computed.expr {
         ColumnExpr::RowId => out.push(ROW_ID),
-        &ColumnExpr::Constant(value) => {
+        ColumnExpr::Constant(Value::Int(value)) => {
             out.push(CONSTANT);
-            push_var_signed(out, value);
+            out.push(INT);
+            push_var_signed(out, *value);
+        }
+        ColumnExpr::Constant(Value::Text(text)) => {
+            out.push(CONSTANT);
+            out.push(TEXT);
+            push_str(out, text);
         }
         &ColumnExpr::AddInt { column, delta } => {
             out.push(ADD_INT);
@@ -146,21 +196,28 @@ pub fn encode_computed(computed: &Computed, out: &mut Vec<u8>) {
             push_str(out, replacement);
         }
         ColumnExpr::Case {
-            when,
-            then,
+            branches,
             otherwise,
+            of,
         } => {
             out.push(CASE);
-            push_var(out, when.len() as u64);
-            for predicate in when {
-                encode_predicate(predicate, out);
+            out.push(match of {
+                Type::Int => INT,
+                Type::Text => TEXT,
+            });
+            push_var(out, branches.len() as u64);
+            for branch in branches {
+                push_var(out, branch.when.len() as u64);
+                for predicate in &branch.when {
+                    encode_predicate(predicate, out);
+                }
+                push_var(out, u64::from(branch.then));
             }
-            push_var(out, u64::from(*then));
             match otherwise {
                 None => out.push(0),
-                Some(text) => {
+                Some(id) => {
                     out.push(1);
-                    push_str(out, text);
+                    push_var(out, u64::from(*id));
                 }
             }
         }
@@ -171,7 +228,10 @@ pub fn decode_computed(cur: &mut &[u8]) -> Result<Computed, LogicalWireError> {
     let id = read_var_u32(cur)?;
     let expr = match read_u8(cur)? {
         ROW_ID => ColumnExpr::RowId,
-        CONSTANT => ColumnExpr::Constant(read_var_signed(cur)?),
+        CONSTANT => ColumnExpr::Constant(match read_type(cur)? {
+            Type::Int => Value::Int(read_var_signed(cur)?),
+            Type::Text => Value::Text(read_str(cur)?),
+        }),
         ADD_INT => ColumnExpr::AddInt {
             column: read_var_u32(cur)?,
             delta: read_var_signed(cur)?,
@@ -193,15 +253,24 @@ pub fn decode_computed(cur: &mut &[u8]) -> Result<Computed, LogicalWireError> {
             pattern: read_str(cur)?,
             replacement: read_str(cur)?,
         },
-        CASE => ColumnExpr::Case {
-            when: read_var_list(cur, decode_predicate)?,
-            then: read_var_u32(cur)?,
-            otherwise: match read_u8(cur)? {
-                0 => None,
-                1 => Some(read_str(cur)?),
-                _ => return Err(LogicalWireError::UnknownTag),
-            },
-        },
+        CASE => {
+            let of = read_type(cur)?;
+            let branch = |cur: &mut &[u8]| {
+                Ok(Branch {
+                    when: read_var_list(cur, decode_predicate)?,
+                    then: read_var_u32(cur)?,
+                })
+            };
+            ColumnExpr::Case {
+                branches: read_var_list(cur, branch)?,
+                otherwise: match read_u8(cur)? {
+                    0 => None,
+                    1 => Some(read_var_u32(cur)?),
+                    _ => return Err(LogicalWireError::UnknownTag),
+                },
+                of,
+            }
+        }
         _ => return Err(LogicalWireError::UnknownTag),
     };
     Ok(Computed { id, expr })
@@ -213,10 +282,12 @@ mod tests {
 
     use super::*;
 
-    /// Text expressions cross the wire whole.
+    /// Expressions cross the wire whole, and a cut one does not decode.
     #[test]
-    fn text_expressions_round_trip() {
+    fn expressions_round_trip() {
         let exprs = [
+            ColumnExpr::Constant(Value::Int(-3)),
+            ColumnExpr::Constant(Value::Text("a'b".into())),
             ColumnExpr::CharLength { text: 3 },
             ColumnExpr::RegexpReplace {
                 text: 3,
@@ -224,18 +295,27 @@ mod tests {
                 replacement: r"\1".into(),
             },
             ColumnExpr::Case {
-                when: vec![Predicate::Compare {
-                    column: 1,
-                    op: CmpOp::Eq,
-                    value: Literal::Int(0),
-                }],
-                then: 3,
-                otherwise: Some(String::new()),
+                branches: vec![
+                    Branch {
+                        when: vec![Predicate::Compare {
+                            column: 1,
+                            op: CmpOp::Eq,
+                            value: Literal::Int(0),
+                        }],
+                        then: 3,
+                    },
+                    Branch {
+                        when: Vec::new(),
+                        then: 4,
+                    },
+                ],
+                otherwise: Some(5),
+                of: Type::Text,
             },
             ColumnExpr::Case {
-                when: Vec::new(),
-                then: 2,
+                branches: Vec::new(),
                 otherwise: None,
+                of: Type::Int,
             },
         ];
         for (id, expr) in (7..).zip(exprs) {

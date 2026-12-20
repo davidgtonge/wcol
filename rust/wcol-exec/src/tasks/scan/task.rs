@@ -5,7 +5,7 @@
 use std::fmt;
 use std::mem;
 
-use crate::kernels::compute::Computing;
+use crate::kernels::compute::{Computing, Limits};
 use crate::kernels::filter::BatchFilter;
 use crate::kernels::project::ProjectOp;
 use crate::kernels::sort::RowSortKey;
@@ -217,8 +217,9 @@ impl ScanTask {
         } else {
             let (planned, row_id) = (source.planned_columns(), program.row_id());
             let read = |id: u32| planned.contains(&id) || row_id == Some(id);
+            let limits = computed_limits(program);
             let computing =
-                Computing::open(&after, catalog, read, batch_rows).map_err(ScanTaskError::open)?;
+                Computing::open(&after, catalog, read, limits).map_err(ScanTaskError::open)?;
             Some(Box::new(computing))
         };
         let filter = if program.filter.is_empty() {
@@ -673,13 +674,21 @@ fn computed_bytes(program: &ScanProgram, footer: &ScanFooter) -> Result<usize, S
     if after.is_empty() {
         return Ok(0);
     }
-    let batch_rows = program.batch_rows as usize;
-    let config = scan_config(&program.source.scan, footer.columns.len(), batch_rows);
     let lent = footer.columns.len() + usize::from(footer.row_id.is_some()) + after.len();
-    // A batch's values of a text column are lent from one page, or packed in its strings.
-    let text_bytes = config.page_bytes.max(config.string_bytes);
-    let held = Computing::bytes_for(&after, batch_rows, config.dictionary_bytes, text_bytes);
+    let held = Computing::bytes_for(&after, computed_limits(program));
     Ok(held.saturating_add(views_bytes(lent)))
+}
+
+/// What a scan's scanner gives its computed columns.
+fn computed_limits(program: &ScanProgram) -> Limits {
+    let batch_rows = program.batch_rows as usize;
+    let config = scan_config(&program.source.scan, 0, batch_rows);
+    Limits {
+        batch_rows,
+        dictionary_bytes: config.dictionary_bytes,
+        // A batch's values of a text column are lent from one page, or packed in its strings.
+        text_bytes: config.page_bytes.max(config.string_bytes),
+    }
 }
 
 /// What a scan's residual filter holds, the predicates its scanner does not fuse

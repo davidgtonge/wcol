@@ -4,7 +4,7 @@ use super::{inline, AggFn, BinOp, Expr, Ident, Query, Written};
 use crate::plan::logical::{Aggregate, Body, Limit, WcolLogicalPlan};
 use wcol_aggregate::CountBound;
 use wcol_exec::kernels::compute::{parses, Regex, Replace};
-use wcol_exec::program::compute::{ColumnExpr, Computed};
+use wcol_exec::program::compute::{Branch, ColumnExpr, Computed, Type, Value};
 use wcol_exec::program::types::{AggExpr, AggKind, SortKey, SortTarget};
 use wcol_exec::tasks::finalise::json::Print;
 use wcol_predicate::float_key::float_text_literal;
@@ -160,7 +160,14 @@ fn plan_lowered<'a>(
         Some(having) => {
             let (mut bounded, mut aggregates, mut bound) =
                 (cols.clone(), agg.aggregates.clone(), None);
-            match count_bound(having, &mut bounded, &mut aggregates, &mut bound) {
+            // A COUNT(DISTINCT)'s groups fold only as they are output, where no bound on their
+            // counts applies: HAVING keeps them by its truth.
+            let distinct = (agg.aggregates.iter()).any(|a| a.kind == AggKind::CountDistinct);
+            let bounded_count = match distinct {
+                true => Err(PlanError::Unsupported("HAVING beside a COUNT(DISTINCT)")),
+                false => count_bound(having, &mut bounded, &mut aggregates, &mut bound),
+            };
+            match bounded_count {
                 Ok(()) => (cols, agg.aggregates, agg.having) = (bounded, aggregates, bound),
                 // Any other HAVING keeps a group by its truth, once the group's values are final.
                 Err(PlanError::Unsupported(_)) => {
@@ -484,7 +491,8 @@ impl<'q, 'a> Columns<'q, 'a> {
     fn resolve(&mut self, expr: &Expr<'_>) -> Result<u32, PlanError> {
         let computed = match expr {
             Expr::Ident(Ident(name)) => return find_column(name, self.table),
-            Expr::Int(value) => ColumnExpr::Constant(*value),
+            Expr::Int(value) => ColumnExpr::Constant(Value::Int(*value)),
+            Expr::Str(text) => ColumnExpr::Constant(Value::Text(text.to_string())),
             Expr::Binary { op, left, right } => {
                 let (column, delta) = match (op, left.as_ref(), right.as_ref()) {
                     (BinOp::Add, column, Expr::Int(k)) | (BinOp::Add, Expr::Int(k), column) => {
@@ -522,7 +530,7 @@ impl<'q, 'a> Columns<'q, 'a> {
                     }
                 }
                 // DuckDB's `length` counts characters; its `strlen`, bytes.
-                ("length", [text]) => ColumnExpr::CharLength {
+                ("length" | "char_length" | "character_length", [text]) => ColumnExpr::CharLength {
                     text: self.resolve_kind(text, ColumnKind::Text)?,
                 },
                 ("strlen", [text]) => ColumnExpr::ByteLength {
@@ -546,18 +554,24 @@ impl<'q, 'a> Columns<'q, 'a> {
                 branches,
                 otherwise,
             } => {
-                let [(when, then)] = &branches[..] else {
-                    return Err(PlanError::Unsupported("CASE with more than one WHEN"));
-                };
-                let otherwise = match otherwise.as_deref() {
-                    None => None,
-                    Some(Expr::Str(text)) => Some(text.to_string()),
-                    Some(_) => return Err(PlanError::Unsupported("CASE whose ELSE is not text")),
-                };
+                let mut resolved = Vec::with_capacity(branches.len());
+                for (when, then) in branches {
+                    let when = collect_filters(when, self.table)?;
+                    let then = self.resolve(then)?;
+                    resolved.push(Branch { when, then });
+                }
+                let otherwise = otherwise.as_deref().map(|value| self.resolve(value));
+                let otherwise = otherwise.transpose()?;
+                let mut types = (resolved.iter().map(|branch| branch.then).chain(otherwise))
+                    .map(|id| self.ty(id));
+                let of = types.next().flatten();
+                let of = of.filter(|&of| types.all(|ty| ty == Some(of))).ok_or(
+                    PlanError::Unsupported("CASE of values but integers or text, all of one"),
+                )?;
                 ColumnExpr::Case {
-                    when: collect_filters(when, self.table)?,
-                    then: self.table_text(then)?,
+                    branches: resolved,
                     otherwise,
+                    of,
                 }
             }
             _ => {
@@ -598,6 +612,19 @@ impl<'q, 'a> Columns<'q, 'a> {
             Err(PlanError::Unsupported(
                 "a text expression of a computed column",
             ))
+        }
+    }
+
+    /// The type of column `id`'s values, a table's or a computed one; none for a table column
+    /// that prints its own way, or of floats or truths.
+    fn ty(&self, id: u32) -> Option<Type> {
+        match self.table.get(id as usize) {
+            Some(column) if column.print != Print::Plain => None,
+            Some(column) if column.kind == ColumnKind::Text => Some(Type::Text),
+            Some(column) => column.integer.then_some(Type::Int),
+            None => (self.computed.iter())
+                .find(|column| column.id == id)
+                .map(|column| column.expr.ty()),
         }
     }
 
@@ -1880,7 +1907,7 @@ mod tests {
         assert_eq!(
             plan.computed,
             vec![
-                computed(4, ColumnExpr::Constant(1)),
+                computed(4, ColumnExpr::Constant(Value::Int(1))),
                 computed(
                     5,
                     ColumnExpr::AddInt {
@@ -2017,10 +2044,10 @@ mod tests {
         }
     }
 
-    /// `CASE` is a text column the scan computes from a table column; the scan reads its
-    /// predicates' columns too.
+    /// `CASE` is a column the scan computes from its values' columns, of their one type; the
+    /// scan reads its predicates' columns too.
     #[test]
-    fn a_case_becomes_a_text_column() {
+    fn a_case_becomes_a_column_of_its_values() {
         let texts = plan(
             "SELECT CASE WHEN (CounterID = 0 AND Income > 2) THEN URL ELSE '' END AS Src, \
              AVG(length(CASE WHEN (CounterID = 0 AND Income > 2) THEN URL ELSE '' END)) \
@@ -2029,29 +2056,50 @@ mod tests {
         .unwrap();
         let computed = |id, expr| Computed { id, expr };
         let case = ColumnExpr::Case {
-            when: vec![
-                compare(0, CmpOp::Eq, Literal::Int(0)),
-                compare(1, CmpOp::Gt, Literal::Int(2)),
-            ],
-            then: 2,
-            otherwise: Some(String::new()),
+            branches: vec![Branch {
+                when: vec![
+                    compare(0, CmpOp::Eq, Literal::Int(0)),
+                    compare(1, CmpOp::Gt, Literal::Int(2)),
+                ],
+                then: 2,
+            }],
+            otherwise: Some(4),
+            of: Type::Text,
         };
-        let length = ColumnExpr::CharLength { text: 4 };
-        assert_eq!(texts.computed, vec![computed(4, case), computed(5, length)]);
-        assert_eq!(texts.columns, vec![0, 1, 2]);
-        assert_eq!(texts.aggregate().unwrap().group_by, vec![4]);
-        assert!(
-            plan("SELECT CASE WHEN CounterID = 1 THEN URL END AS s FROM hits GROUP BY s").is_ok()
+        let empty = ColumnExpr::Constant(Value::Text(String::new()));
+        let length = ColumnExpr::CharLength { text: 5 };
+        assert_eq!(
+            texts.computed,
+            vec![computed(4, empty), computed(5, case), computed(6, length)]
         );
-        // Only a text column of the table, one WHEN and a text ELSE.
+        assert_eq!(texts.columns, vec![0, 1, 2]);
+        assert_eq!(texts.aggregate().unwrap().group_by, vec![5]);
+        let numbers = plan(
+            "SELECT SUM(CASE WHEN CounterID = 1 THEN 1 WHEN URL LIKE '%a' THEN Income END) \
+             FROM hits",
+        )
+        .unwrap();
+        let [.., Computed {
+            expr: ColumnExpr::Case { branches, of, .. },
+            ..
+        }] = &numbers.computed[..]
+        else {
+            panic!("{:?}", numbers.computed)
+        };
+        assert_eq!((branches.len(), *of), (2, Type::Int));
+        for sql in [
+            "SELECT CASE WHEN CounterID = 1 THEN URL END AS s FROM hits GROUP BY s",
+            "SELECT CASE WHEN CounterID = 1 THEN CASE WHEN Income = 1 THEN URL END END AS s \
+             FROM hits GROUP BY s",
+        ] {
+            assert!(plan(sql).is_ok(), "{sql}");
+        }
+        // Values of one type, integers or text, and predicates on the table's columns.
         for sql in [
             "SELECT CASE WHEN CounterID = 1 THEN Income ELSE '' END AS s FROM hits GROUP BY s",
             "SELECT CASE WHEN CounterID = 1 THEN URL ELSE 0 END AS s FROM hits GROUP BY s",
-            "SELECT CASE WHEN CounterID = 1 THEN URL WHEN Income = 1 THEN URL END AS s \
-             FROM hits GROUP BY s",
+            "SELECT CASE WHEN CounterID = 1 THEN 1.5 END AS s FROM hits GROUP BY s",
             "SELECT CASE WHEN Nope = 1 THEN URL END AS s FROM hits GROUP BY s",
-            "SELECT CASE WHEN CounterID = 1 THEN CASE WHEN Income = 1 THEN URL END END AS s \
-             FROM hits GROUP BY s",
         ] {
             assert!(plan(sql).is_err(), "{sql}");
         }
@@ -2119,7 +2167,8 @@ mod tests {
 
     /// Text functions that cut, pad, search, reverse or case-fold text by characters are
     /// refused as planned, wherever a query names one, rather than run over bytes: the scan
-    /// computes `length`, `strlen` and `REGEXP_REPLACE` of text, and no other function.
+    /// computes `length` (`char_length`), `strlen` and `REGEXP_REPLACE` of text, and no other
+    /// function.
     #[test]
     fn other_text_functions_are_refused() {
         for call in [
@@ -2134,7 +2183,6 @@ mod tests {
             "reverse(URL)",
             "lpad(URL, 8, '*')",
             "rpad(URL, 8, '*')",
-            "char_length(URL)",
             "length_grapheme(URL)",
             "octet_length(URL)",
             "trim(URL)",

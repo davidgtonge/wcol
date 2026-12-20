@@ -1,7 +1,7 @@
 //! Group keys that the other keys decide: left out of the group key, and computed for each
 //! group once its values are final ([`GroupValue`]).
 
-use wcol_exec::program::compute::ColumnExpr;
+use wcol_exec::program::compute::{ColumnExpr, Value};
 use wcol_exec::program::types::{GroupValue, Operand, SortTarget};
 use wcol_predicate::Predicate;
 
@@ -28,7 +28,7 @@ pub fn derive_keys(
     let computed = &plan.computed;
     let expr = |id: u32| computed.iter().find(|c| c.id == id).map(|c| &c.expr);
     let decided = |id: u32| match *expr(id)? {
-        ColumnExpr::Constant(value) => Some(GroupValue::Constant(value)),
+        ColumnExpr::Constant(Value::Int(value)) => Some(GroupValue::Constant(value)),
         ColumnExpr::AddInt { column, delta } => {
             let proven = ranged.leaf_min_i64.get(id as usize).copied().flatten();
             let derived = matches!(

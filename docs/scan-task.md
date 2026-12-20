@@ -1015,15 +1015,22 @@ exchanges as for any column. Scan wire version 3.
   most the rewrite can write (the value's bytes outside the match and each group named, each
   at most the match, and the rewrite's own bytes once a row), and a larger batch frees the
   old buffer before it takes a new one.
-  `CASE WHEN p THEN text ELSE 'literal' END` (Q39) takes one `WHEN`, its predicates a
-  conjunction on the table's columns as a `WHERE` has. They run as the scan's filter does
-  (`BatchFilter::retain`) into a mask kept across batches, starting from the rows the filter
-  keeps; each row then takes its `THEN` value where the mask holds, else the `ELSE`, NULL
-  without one. Over a dictionary the column is a dictionary too: the input's entries and the
-  `ELSE` after them, copied once a dictionary, and an id a row. Over plain rows it writes
-  packed text into a buffer sized once a batch for the most the batch can take, so no row
-  grows it. Its floor counts the most a batch's text can be (the scanner's page or string
-  buffer, the larger), the copied dictionary and the predicates' byte for each entry.
+- A constant is written once when the scan opens: an integer on every row, or text as a
+  dictionary of one entry that every row's id picks, under each batch's scope.
+- `CASE WHEN p1 THEN v1 WHEN p2 THEN v2 ... ELSE v END` (`kernels/compute/case.rs`, Q39 and
+  the randomized queries) holds values of one type, integers or text, each a column the scan
+  reads or computes before it (a literal is a constant column). Each branch's predicates, a
+  conjunction as a `WHERE` has, run as the scan's filter does (`BatchFilter::select`) on the
+  rows the filter keeps that no branch before took, into the branch's mask; the rows none
+  took are the `ELSE`'s, NULL without one, and a row not selected is NULL. Each value then
+  writes its rows in one loop over its mask, its column's type matched once outside it.
+  Text whose values are all dictionaries is a dictionary: theirs back to back under the
+  batch's scope, built once while they last, and each row's id moved by where its value's
+  dictionary starts. Otherwise it writes plain rows in two passes, each row's length and then
+  its bytes, into a buffer sized once a batch. Its floor counts the most each value's batch
+  can hold (the scanner's page or string buffer, the larger, for a column; a constant's text
+  on every row), which a batch past it fails rather than exceeds, the joined dictionary, the
+  masks and the predicates' byte for each entry.
 
 `MIN` and `MAX` of a text column (Q21, Q22, Q28) compare bytes, as DuckDB's default collation
 does, and skip NULLs. The scan reads the column's text where it lies, plain rows or a

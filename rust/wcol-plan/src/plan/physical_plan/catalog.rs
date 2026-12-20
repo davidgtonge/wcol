@@ -1,7 +1,7 @@
 //! Cached Parquet footer metadata the planner reads instead of files.
 
 use wcol_data::catalog::ColumnKind;
-use wcol_exec::program::compute::{ColumnExpr, Computed};
+use wcol_exec::program::compute::{ColumnExpr, Computed, Type, Value};
 use wcol_parquet::physical_type;
 
 /// One column chunk from cached footer metadata.
@@ -114,7 +114,7 @@ impl ParquetMetadataCatalog {
     /// A computed column's physical type (BYTE_ARRAY for text, else INT64), its distinct
     /// bound and its range, from its input's. A sum that may overflow has no range: the scan
     /// checks each row. A replacement has at most its input's values, and a `CASE` its
-    /// input's and one more.
+    /// values' together.
     fn computed_statistics(&self, expr: &ColumnExpr) -> (i32, Option<u64>, Option<(i64, i64)>) {
         let column = |id: u32| {
             let at = id as usize;
@@ -125,8 +125,26 @@ impl ParquetMetadataCatalog {
             (physical, distinct, min.zip(max))
         };
         let (distinct, range) = match *expr {
+            ColumnExpr::Case {
+                ref branches,
+                otherwise,
+                ..
+            } => {
+                let values = branches.iter().map(|branch| branch.then).chain(otherwise);
+                let stats = || values.clone().map(column);
+                let distinct =
+                    stats().try_fold(0u64, |sum, (_, n, _)| Some(sum.saturating_add(n?)));
+                let range = stats().try_fold(None, |had: Option<(i64, i64)>, (_, _, range)| {
+                    let (low, high) = range?;
+                    Some(Some(had.map_or((low, high), |(min, max)| {
+                        (min.min(low), max.max(high))
+                    })))
+                });
+                (distinct, range.flatten().filter(|_| expr.ty() == Type::Int))
+            }
             ColumnExpr::RowId => (None, None),
-            ColumnExpr::Constant(value) => (Some(1), Some((value, value))),
+            ColumnExpr::Constant(Value::Int(value)) => (Some(1), Some((value, value))),
+            ColumnExpr::Constant(Value::Text(_)) => (Some(1), None),
             ColumnExpr::AddInt { column: id, delta } => {
                 let (physical, distinct, range) = column(id);
                 // As the scan adds: in INT32 when the integer fits it, else in INT64.
@@ -156,7 +174,6 @@ impl ParquetMetadataCatalog {
                 (column(text).1, None)
             }
             ColumnExpr::RegexpReplace { text, .. } => (column(text).1, None),
-            ColumnExpr::Case { then, .. } => (column(then).1.map(|n| n.saturating_add(1)), None),
         };
         let physical = match expr.kind() {
             ColumnKind::Text => physical_type::BYTE_ARRAY,

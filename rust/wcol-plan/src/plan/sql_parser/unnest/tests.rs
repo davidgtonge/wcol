@@ -164,7 +164,52 @@ fn filters_an_aggregate_of_case_in_one_case() {
 }
 
 #[test]
+fn rewrites_exists_as_in_of_the_keys_both_sides_have() {
+    rewrites(
+        "SELECT a, COUNT(*) FROM t h WHERE h.b = 1 AND EXISTS (SELECT 1 FROM t i WHERE i.k = h.k \
+         AND i.c = 2) GROUP BY a",
+        "SELECT a, COUNT(*) FROM t h WHERE h.b = 1 AND h.k IN (SELECT k FROM t WHERE (b = 1 OR \
+         c = 2) AND k IS NOT NULL GROUP BY k HAVING COUNT(CASE WHEN b = 1 THEN 1 END) > 0 AND \
+         COUNT(CASE WHEN c = 2 THEN 1 END) > 0) GROUP BY a",
+    );
+}
+
+#[test]
+fn rewrites_not_exists_as_not_in_keeping_a_null_key() {
+    let with = "WITH s AS (SELECT k, COUNT(*) AS c FROM t GROUP BY k ORDER BY c DESC LIMIT 5)";
+    rewrites(
+        &format!(
+            "{with} SELECT s.k FROM s WHERE NOT EXISTS (SELECT 1 FROM t i WHERE i.k = s.k AND \
+             i.a = 2 LIMIT 1)"
+        ),
+        &format!(
+            "{with} SELECT s.k FROM s WHERE s.k IS NULL OR s.k NOT IN (SELECT i.k FROM t i \
+             WHERE i.a = 2 AND i.k IS NOT NULL GROUP BY i.k)"
+        ),
+    );
+}
+
+#[test]
+fn rewrites_a_join_to_a_query_of_one_key_as_in() {
+    let with = "WITH d AS (SELECT k FROM t WHERE a = 1 GROUP BY k HAVING COUNT(*) > 2)";
+    rewrites(
+        &format!(
+            "{with} SELECT h.b, d.k, COUNT(*) FROM t h JOIN d ON h.k = d.k WHERE h.c = 0 GROUP BY \
+             h.b, d.k"
+        ),
+        &format!(
+            "{with} SELECT h.b, h.k, COUNT(*) FROM t h WHERE h.k IN (SELECT k FROM d) AND h.c = 0 \
+             GROUP BY h.b, h.k"
+        ),
+    );
+}
+
+#[test]
 fn refuses_what_it_does_not_rewrite_by_name() {
+    refuses(
+        "SELECT k FROM t WHERE EXISTS (SELECT 1 FROM t WHERE a = 1)",
+        "correlated on one equality",
+    );
     // A part grouped by position, which fusion does not read.
     refuses(
         "SELECT k FROM t GROUP BY 1 INTERSECT SELECT k FROM t GROUP BY k",

@@ -903,9 +903,12 @@ fn full_hits_plans_within_256_mib() {
         };
         let graphs = match plan(&request).unwrap_or_else(|err| panic!("{label}: {err}")) {
             JobPlan::Json { exec, .. } => vec![exec],
-            JobPlan::LateJson { exec, columns, .. } => {
+            JobPlan::StepJson { exec, columns, .. } => {
                 let picked = ten_picks(columns[0].column);
-                vec![exec, plan_job_late_read(&request, &picked).unwrap().0]
+                let Ok(JobPlan::Json { exec: read, .. }) = plan_next(&request, &[&picked]) else {
+                    panic!("{label}: the read-back is not the job's last graph");
+                };
+                vec![exec, read]
             }
             _ => panic!("{label}: not a JSON job"),
         };

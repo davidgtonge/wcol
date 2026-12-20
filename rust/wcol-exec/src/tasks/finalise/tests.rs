@@ -81,12 +81,22 @@ fn program() -> FinaliseProgram {
             },
             CoordinatorStep::Parquet {
                 target_row_group_rows: 4096,
-                columns: vec![ExportColumn {
-                    name: "URL".into(),
-                    optional: true,
-                    physical: 6,
-                    type_length: 0,
-                }],
+                columns: vec![
+                    ExportColumn {
+                        name: "URL".into(),
+                        optional: true,
+                        physical: 6,
+                        type_length: 0,
+                        date: false,
+                    },
+                    ExportColumn {
+                        name: "EventDate".into(),
+                        optional: false,
+                        physical: 1,
+                        type_length: 0,
+                        date: true,
+                    },
+                ],
             },
         ],
     }

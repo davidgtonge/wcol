@@ -22,7 +22,7 @@ use std::time::Duration;
 
 use serde::Deserialize;
 use serde_json::{json, Value};
-use Why::{Footer, Statistics, Utf8};
+use Why::{Footer, Nanoseconds, OutOfType, Statistics, Utf8};
 
 /// DuckDB's answer to one query over one file: a line of `answers.jsonl`.
 #[derive(Deserialize)]
@@ -49,6 +49,11 @@ enum Why {
     /// The footer's statistics are not the column's MIN and MAX, and WCOL answers a lone MIN and
     /// MAX from them. Its scan must still give DuckDB's answer.
     Statistics,
+    /// DuckDB 1.3.2 reads a TIME of nanoseconds to the microsecond; WCOL prints every digit.
+    Nanoseconds,
+    /// DuckDB fails on statistics outside the column's type, such as a DECIMAL(4, 2)'s 99999;
+    /// WCOL answers from the data.
+    OutOfType,
 }
 
 /// The oracle's queries, by what they ask (`duckdb_answers.py`).
@@ -76,6 +81,14 @@ fn query(sql: &str) -> Query {
 /// Each file's columns WCOL answers wrongly today, by the file's path in `parquet-testing` and
 /// DuckDB's names for its columns ("" for the file's row count), and why.
 const KNOWN_WRONG: &[(&str, &[&str], Why)] = &[
+    ("afl/1.parquet", &["d"], Footer),
+    ("afl/2.parquet", &["d"], Footer),
+    ("afl/3.parquet", &["d"], Footer),
+    ("afl/4.parquet", &["d"], Footer),
+    ("afl/5.parquet", &["d"], Footer),
+    ("afl/6.parquet", &["d"], Footer),
+    ("afl/7.parquet", &["d"], Footer),
+    ("afl/8.parquet", &["d"], Footer),
     ("arrow/hadoop_lz4_compressed.parquet", &["c0"], Footer),
     ("arrow/non_hadoop_lz4_compressed.parquet", &["c0"], Footer),
     ("broken/broken_bigint.parquet", &[""], Footer),
@@ -101,10 +114,15 @@ const KNOWN_WRONG: &[(&str, &[&str], Why)] = &[
     ),
     ("bug10747.parquet", &["s"], Utf8),
     ("byte_stream_split.parquet", &["ints", "longs"], Footer),
+    ("corrupt_stats.parquet", &["A", "B"], Statistics),
     ("invalid.parquet", &["", "X1"], Utf8),
     ("invalid_decimal/dec4_stats.parquet", &[""], Footer),
+    ("invalid_decimal/dec4_stats.parquet", &["d"], OutOfType),
     ("invalid_decimal/dec_pneg.parquet", &[""], Footer),
     ("invalid_decimal/dec_sneg.parquet", &[""], Footer),
+    ("invalid_time/time_h100.parquet", &["tn"], Nanoseconds),
+    ("invalid_time/time_huge.parquet", &["tn"], Nanoseconds),
+    ("invalid_time/time_neg.parquet", &["tn"], Nanoseconds),
     ("invalid_utf8_dba.parquet", &["", "X1"], Utf8),
     ("invalid_utf8_dictionary.parquet", &["", "X1"], Utf8),
     ("invalid_utf8_dlba.parquet", &["", "X1"], Utf8),
@@ -198,7 +216,8 @@ fn excused(why: Why, answer: &Answer) -> bool {
         (Footer, None) => matches!(asked, Query::Rows | Query::Range),
         (Utf8, None) => true,
         (Statistics, Some(_)) => asked == Query::Range,
-        (Footer | Utf8 | Statistics, _) => false,
+        (Nanoseconds, Some(_)) | (OutOfType, None) => true,
+        (Footer | Utf8 | Statistics | Nanoseconds | OutOfType, _) => false,
     }
 }
 

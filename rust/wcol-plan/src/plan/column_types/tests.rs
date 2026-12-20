@@ -15,7 +15,11 @@ fn leaf(physical: Physical, logical: Logical) -> Leaf {
 fn each_annotation_is_read_or_refused_on_its_physical_type() {
     use Logical as L;
     use Physical as P;
+    use TimeUnit::{Micros, Millis, Nanos};
     let integer = |bits, signed| L::Integer { bits, signed };
+    let decimal = |precision, scale| L::Decimal { precision, scale };
+    let time = |unit| L::Time { unit, utc: false };
+    let timestamp = |unit| L::Timestamp { unit, utc: true };
     let read = [
         (P::Int32, L::None),
         (P::Int64, L::None),
@@ -32,51 +36,26 @@ fn each_annotation_is_read_or_refused_on_its_physical_type() {
         (P::Int64, integer(64, true)),
         (P::Int32, integer(8, false)),
         (P::Int32, integer(16, false)),
+        (P::Int32, L::Date),
+        (P::Int32, time(Millis)),
+        (P::Int64, time(Micros)),
+        (P::Int64, time(Nanos)),
+        (P::Int64, timestamp(Millis)),
+        (P::Int64, timestamp(Nanos)),
+        (P::Int32, decimal(1, 0)),
+        (P::Int32, decimal(9, 9)),
+        (P::Int64, decimal(4, 2)),
+        (P::Int64, decimal(18, 3)),
+        (P::FixedLenByteArray(16), L::Uuid),
     ];
     for (physical, logical) in read {
         let leaf = leaf(physical, logical);
         let fits = || panic!("{logical} asked for its statistics");
         assert_eq!(unread(&leaf, fits), None, "{logical} in {physical:?}");
     }
-    let micros = TimeUnit::Micros;
     let refused = [
-        (P::Int32, L::Date),
-        (
-            P::Int64,
-            L::Time {
-                unit: micros,
-                utc: false,
-            },
-        ),
-        (
-            P::Int64,
-            L::Timestamp {
-                unit: micros,
-                utc: true,
-            },
-        ),
-        (
-            P::Int32,
-            L::Decimal {
-                precision: 4,
-                scale: 2,
-            },
-        ),
-        (
-            P::Int64,
-            L::Decimal {
-                precision: 18,
-                scale: 3,
-            },
-        ),
-        (
-            P::FixedLenByteArray(13),
-            L::Decimal {
-                precision: 30,
-                scale: 5,
-            },
-        ),
-        (P::FixedLenByteArray(16), L::Uuid),
+        (P::FixedLenByteArray(13), decimal(30, 5)),
+        (P::FixedLenByteArray(8), decimal(18, 2)),
         (P::FixedLenByteArray(2), L::Float16),
         (P::FixedLenByteArray(12), L::Interval),
         (P::ByteArray, L::Bson),
@@ -91,6 +70,18 @@ fn each_annotation_is_read_or_refused_on_its_physical_type() {
         (P::Int32, integer(64, true)),
         (P::Int32, integer(12, true)),
         (P::Int64, integer(16, false)),
+        (P::Int64, L::Date),
+        (P::Int64, time(Millis)),
+        (P::Int32, time(Micros)),
+        (P::Int32, timestamp(Millis)),
+        (P::Int32, decimal(10, 2)),
+        (P::Int64, decimal(19, 0)),
+        (P::Int64, decimal(4, 5)),
+        // A scale below 0 (or past a byte) as the footer keeps it.
+        (P::Int64, decimal(4, u8::MAX)),
+        (P::Int32, decimal(0, 0)),
+        (P::FixedLenByteArray(15), L::Uuid),
+        (P::ByteArray, L::Uuid),
     ];
     for (physical, logical) in refused {
         let leaf = leaf(physical, logical);
@@ -103,6 +94,56 @@ fn each_annotation_is_read_or_refused_on_its_physical_type() {
             Some(want),
             "{logical} in {physical:?}"
         );
+    }
+}
+
+/// A typed column prints, and reads its literals, as its type says; any other plainly.
+#[test]
+fn each_type_read_prints_as_it_means() {
+    use Logical as L;
+    let timestamp = L::Timestamp {
+        unit: TimeUnit::Nanos,
+        utc: true,
+    };
+    let cases = [
+        (L::None, Print::Plain),
+        (L::String, Print::Plain),
+        (
+            L::Integer {
+                bits: 64,
+                signed: false,
+            },
+            Print::Plain,
+        ),
+        (
+            L::Decimal {
+                precision: 9,
+                scale: 4,
+            },
+            Print::Decimal { scale: 4 },
+        ),
+        (L::Date, Print::Date),
+        (
+            L::Time {
+                unit: TimeUnit::Millis,
+                utc: true,
+            },
+            Print::Time {
+                unit: TimeUnit::Millis,
+                utc: true,
+            },
+        ),
+        (
+            timestamp,
+            Print::Timestamp {
+                unit: TimeUnit::Nanos,
+                utc: true,
+            },
+        ),
+        (L::Uuid, Print::Uuid),
+    ];
+    for (logical, want) in cases {
+        assert_eq!(print(logical), want, "{logical}");
     }
 }
 

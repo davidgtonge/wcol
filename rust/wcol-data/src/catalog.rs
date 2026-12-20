@@ -56,6 +56,27 @@ pub enum TimeUnit {
     Nanos,
 }
 
+impl TimeUnit {
+    /// The decimal digits of a second it counts: 3, 6 or 9.
+    pub fn digits(self) -> u8 {
+        match self {
+            Self::Millis => 3,
+            Self::Micros => 6,
+            Self::Nanos => 9,
+        }
+    }
+
+    /// The unit counting `digits` decimal digits of a second.
+    pub fn of_digits(digits: u8) -> Option<Self> {
+        match digits {
+            3 => Some(Self::Millis),
+            6 => Some(Self::Micros),
+            9 => Some(Self::Nanos),
+            _ => None,
+        }
+    }
+}
+
 impl core::fmt::Display for TimeUnit {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str(match self {

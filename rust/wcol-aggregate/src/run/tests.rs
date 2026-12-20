@@ -506,6 +506,40 @@ fn any_changed_bit_of_an_lz4_block_is_corrupt_before_it_is_decoded() {
 }
 
 #[test]
+fn random_or_truncated_lz4_payloads_that_check_are_corrupt() {
+    let shape = shape(Key::Varies { max: MAX_KEY }, 2);
+    let block = zipped(shape, &groups(shape, 12, 4, false), 0);
+    let mut decoded = vec![0; ROOM];
+    let got = next(&block, 0, false, shape, ROOM, &mut decoded);
+    assert!(
+        matches!(got, Next::Block(b) if b.decoded.is_some()),
+        "{got:?}"
+    );
+    // The block with `lz4` for its LZ4 data, after the raw length it states, checked as a
+    // writer would: the decoder is given bytes no encoder wrote, and must refuse them.
+    let with = |lz4: &[u8]| {
+        let mut b = block[..HEAD + 4].to_vec();
+        b.extend_from_slice(lz4);
+        let len = (b.len() - HEAD) as u32;
+        b[8..12].copy_from_slice(&len.to_le_bytes());
+        let check = placed(check(&b[4..]), 0);
+        b[..4].copy_from_slice(&check.to_le_bytes());
+        b
+    };
+    let stored = &block[HEAD + 4..];
+    let truncated = (0..stored.len()).map(|cut| with(&stored[..cut]));
+    let mut rng = Rng::new(7);
+    let random = (0..300).map(|_| {
+        let n = 1 + rng.next() as usize % (2 * stored.len());
+        with(&(0..n).map(|_| rng.next() as u8).collect::<Vec<_>>())
+    });
+    for (i, case) in truncated.chain(random).enumerate() {
+        let got = next(&case, 0, false, shape, ROOM, &mut decoded);
+        assert_eq!(got, Next::Corrupt, "case {i}");
+    }
+}
+
+#[test]
 fn an_lz4_payload_that_does_not_decode_to_its_length_is_corrupt_though_it_checks() {
     let shape = shape(Key::Varies { max: MAX_KEY }, 2);
     let block = zipped(shape, &groups(shape, 12, 4, false), 0);

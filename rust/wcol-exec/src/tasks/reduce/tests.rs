@@ -158,11 +158,11 @@ fn summarize(query: Query, bytes: &[u8]) -> Summary {
     summary
 }
 
-/// Unranked, `got` is every group. Ranked, it is `fetch` of them (all if fewer), and at least
-/// that many from a reducer that spilled ([`SPILLED`]): it sends the top of each partition it
-/// rebuilt, which the finaliser cuts again. No group left out has a higher count than the
-/// `fetch`th of those kept; groups tied at the cutoff may go either way. Every group kept has
-/// its states in `all`.
+/// Unranked, `got` is every group. Ranked, it is at least `fetch` of them (all if fewer): a
+/// reducer that rebuilt partitions, having spilled or appended its rows, sends the top of each,
+/// which the finaliser cuts again. No group left out has a higher count than the `fetch`th of
+/// those kept; groups tied at the cutoff may go either way. Every group kept has its states in
+/// `all`.
 fn keeps(all: &Summary, got: &Summary, run: Run) -> bool {
     let Some(rank) = run.rank.map(|r| r as usize) else {
         return got == all;
@@ -171,11 +171,8 @@ fn keeps(all: &Summary, got: &Summary, run: Run) -> bool {
     let mut counts: Vec<_> = got.values().map(|stats| stats[rank].0).collect();
     counts.sort_unstable_by(|a, b| b.cmp(a));
     let least = counts.get(fetch.saturating_sub(1)).copied().unwrap_or(0);
-    let sent = match run.spill == RESIDENT.spill {
-        true => got.len() == fetch,
-        false => got.len() >= fetch,
-    };
-    sent && got.iter().all(|(key, stats)| all.get(key) == Some(stats))
+    got.len() >= fetch
+        && got.iter().all(|(key, stats)| all.get(key) == Some(stats))
         && all
             .iter()
             .all(|(key, stats)| got.contains_key(key) || stats[rank].0 <= least)

@@ -621,6 +621,23 @@ impl Columns {
         })
     }
 
+    /// Columns of this layout at these columns' widths, holding nothing, with room for `groups`.
+    pub(crate) fn emptied(&self, groups: usize) -> Result<Self, ConfigError> {
+        let mut stores = vec_with(self.stores.len())?;
+        for store in &self.stores {
+            stores.push(match store {
+                Store::Values(v) => Store::Values(v.emptied()),
+                Store::Words(_) => Store::Words(Vec::new()),
+            });
+        }
+        let mut columns = Self {
+            layout: self.layout.clone(),
+            stores,
+        };
+        columns.reserve(groups)?;
+        Ok(columns)
+    }
+
     /// Free every column's values, keeping its width.
     pub(crate) fn release(&mut self) {
         for store in &mut self.stores {

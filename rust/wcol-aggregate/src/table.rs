@@ -716,12 +716,36 @@ impl GroupTable {
             layout.group_bytes(widths),
             packing,
         )?;
+        let states = Columns::new(layout, groups, widths)?;
+        Self::with_states(groups, key_bytes, sketch_bytes, states, packing)
+    }
+
+    /// An empty table finding groups by key, of `groups` groups, `key_bytes` and `sketch_bytes`,
+    /// its states' columns at this one's widths: one this table's rows are rebuilt in, whose
+    /// columns so need not widen as this one's did. Fails as [`GroupTable::new`] does.
+    pub(crate) fn sized_like(
+        &self,
+        (groups, key_bytes, sketch_bytes): (usize, usize, usize),
+    ) -> Result<Self, ConfigError> {
+        let (packing, state_bytes) = (packing_of(&self.keys), self.states.group_bytes());
+        bytes_for(groups, key_bytes, sketch_bytes, state_bytes, &packing)?;
+        let states = self.states.emptied(groups)?;
+        Self::with_states(groups, key_bytes, sketch_bytes, states, &packing)
+    }
+
+    fn with_states(
+        groups: usize,
+        key_bytes: usize,
+        sketch_bytes: usize,
+        states: Columns,
+        packing: &Packing,
+    ) -> Result<Self, ConfigError> {
         Ok(Self {
             len: 0,
             find: Find::ByKey,
             groups,
             keys: Keys::new(groups, key_bytes, packing)?,
-            states: Columns::new(layout, groups, widths)?,
+            states,
             sketches: Arena::new(sketch_bytes)?,
             index: Index::new(slot_count(groups).ok_or(ConfigError::TooLarge)?)?,
             fullest: InUse::default(),
@@ -820,11 +844,17 @@ impl GroupTable {
         self.sketches.bytes()
     }
 
-    /// Have the empty table find its groups as `find` says.
+    /// How the table finds its groups.
+    pub(crate) fn find(&self) -> Find {
+        self.find
+    }
+
+    /// Have the table find its groups as `find` says: an empty one either way, and one holding
+    /// groups only from by key to appending, which looks nothing up.
     pub(crate) fn set_find(&mut self, find: Find) {
         assert!(
-            self.is_empty(),
-            "a table holding groups changed how it finds them"
+            self.is_empty() || find == Find::Append,
+            "a table holding groups began finding them by key"
         );
         self.find = find;
     }

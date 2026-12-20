@@ -8,18 +8,24 @@
 //! links. Every spill of a receiving reducer writes the same 16 partitions, which the first one
 //! creates.
 //!
-//! Once the streams end, the resident groups spill too, and each partition is rebuilt in the
-//! emptied table, one at a time: its segments read back a block at a time through one buffer,
+//! A grouped reducer's receiving table, once it holds a few thousand groups or has spilled,
+//! appends each row as a group of its own, looking no key up ([`Find::Append`]): it holds a key
+//! in as many groups as rows brought it, which spill to the same partition and so combine in
+//! its rebuild, which always finds groups by key.
+//!
+//! Once the streams end, a receiving table that appended and never spilled is rebuilt where it
+//! lies ([`rebuild_resident`]): its rows are ordered by partition as a spill orders them, and
+//! each partition's are upserted, a slice at a time, into a table sized for that partition's
+//! rows beside it, then output. One partition holds them all when that table is small enough to
+//! stay in cache. One that never appended is output as it is. Otherwise the resident groups
+//! spill too, and each partition is rebuilt in the emptied table, one at a time: its segments read back a block at a time through one buffer,
 //! their groups upserted as an input frame's are, with the hashes they carry, and the table
 //! output as one that never spilled is ([`output_table`]). Every group of a partition is
-//! complete, its every spill being in that partition, so each group is output once. A table
-//! that appended rows ([`crate::bypass`]) holds a key in several groups, which spill to the
-//! same partition and so combine in its rebuild, which always finds groups by key.
+//! complete, its every spill being in that partition, so each group is output once.
 //!
 //! A partition may hold more groups than the table. Its rebuild then fills the table, which
-//! grows as a receiving table does and then past the config's size, into what the kept blocks
-//! leave of their budget (`table_room`), and when it can grow no more, spills: the partition splits
-//! 16 ways by the next digit. Its rebuild goes on, each later spill splitting it the same way;
+//! grows as a receiving table does, up to the config's size, and when it can grow no more,
+//! spills: the partition splits 16 ways by the next digit. Its rebuild goes on, each later spill splitting it the same way;
 //! once its segments are read, the resident groups spill too, and its 16 children are rebuilt in
 //! turn, before the partitions after it. Each level takes the next 4 bits: 8 levels take the low
 //! half of the hash, whose high half picks the reducer, and 8 more a second hash of the key
@@ -61,7 +67,6 @@
 //! a block) fails the job before any of its groups is used.
 
 use crate::agg::{self, merge_row, Agg, AggError};
-use crate::bypass;
 use crate::bytes::copy_short;
 use crate::columns::Widen;
 use crate::fold;
@@ -76,9 +81,10 @@ use crate::table::{
     clear, retain_counts, retain_ids, upsert, Batch, Consumed, Find, GroupTable, Part,
 };
 use crate::{
-    filled, give_back, issue, make_room, output, refit, table_rows, upserted, vec_with, Charge,
-    Error, Group, Growth, Io, Pass, Phase, Reducer, Run, Sink, Source, Stage, Then,
+    filled, held, issue, make_room, output, refit, table_rows, upserted, vec_with, Charge, Error,
+    Group, Growth, Io, Pass, Phase, Reducer, Run, Sink, Source, Stage, Then,
 };
+use core::{mem, ops::Range};
 
 /// What a reducer's spill moved, counted as each write and read is issued: a failed one fails
 /// the job, so nothing counted is undone.
@@ -225,14 +231,20 @@ enum Place {
     Ask(usize),
 }
 
-/// [`Config::block_memory`] is shared by the blocks kept in memory and a table past the
-/// config's size (`most_held`), a rebuild's or a receiving one's before its first spill, so
-/// that the two stay within [`Reducer::bytes_for`] together: what it leaves the one when the
-/// other holds `taken`.
+/// [`Config::block_memory`] is shared by the blocks kept in memory and the tables past the
+/// config's size (`most_held`), the table and a resident one, so that they stay within
+/// [`Reducer::bytes_for`] together: what it leaves the blocks when the tables hold `held`.
 ///
 /// [`Config::block_memory`]: crate::Config::block_memory
-pub(crate) fn block_budget(r: &Reducer, taken: usize) -> usize {
-    r.config.block_memory.saturating_sub(taken)
+fn block_budget(r: &Reducer, held: usize) -> usize {
+    let past = held.saturating_sub(r.dims.most_held);
+    r.config.block_memory.saturating_sub(past)
+}
+
+/// The bytes a resident table and its order hold: none unless the receiving table never
+/// spilled and is being rebuilt where it lies.
+pub(crate) fn resident_held(r: &Reducer) -> usize {
+    r.resident.as_ref().map_or(0, |resident| resident.held)
 }
 
 /// Where a run's next block goes: memory, while the bytes granted hold a spill block more and
@@ -242,7 +254,7 @@ pub(crate) fn block_budget(r: &Reducer, taken: usize) -> usize {
 /// holds for the rest of the run, so once a block goes to the host the rest of its run does:
 /// the host holds a suffix of each run.
 fn place(r: &Reducer) -> Place {
-    let most = block_budget(r, r.held.saturating_sub(r.dims.most_held));
+    let most = block_budget(r, r.held + resident_held(r));
     let (io, b) = (r.config.io_bytes, &r.blocks);
     let need = b
         .held
@@ -361,15 +373,30 @@ pub(crate) fn most_partitions(s: &Schema) -> usize {
 }
 
 /// Groups spilled and not yet output, all of one partition: its newest segment, whose header
-/// links the one before; what group its segments' pairs share; how a spill while it is rebuilt
-/// splits it; and how its folded group ends.
+/// links the one before, or its rows in a resident table, a range of its order; what group its
+/// segments' or rows' pairs share; how a spill while it is rebuilt splits it; and how its
+/// folded group ends.
 pub(crate) struct Partition {
     newest: Option<Segment>,
-    /// Bytes of its segments, summed: how much its rebuild reads.
-    bytes: u64,
+    resident: Range<usize>,
     shared: Shared,
     split: Split,
     fold: Fold,
+}
+
+impl Partition {
+    fn holds_groups(&self) -> bool {
+        self.newest.is_some() || !self.resident.is_empty()
+    }
+}
+
+/// The receiving table, which never spilled, while its partitions are rebuilt where its rows
+/// lie ([`rebuild_resident`]): its row ids by partition, and the bytes it and they hold, which
+/// stay with the reducer.
+pub(crate) struct Resident {
+    pub(crate) table: GroupTable,
+    order: Box<[u32]>,
+    held: usize,
 }
 
 /// The 16 partitions the spills of the receiving reducer, or of a partition's rebuild, write:
@@ -380,17 +407,15 @@ pub(crate) struct Target {
     split: Split,
 }
 
-/// The partition being rebuilt: what its segments' pairs share, how its spills split it, and
-/// the place of its reader: in `segment`, whose header gives its groups' shape and the segment
-/// before it, `previous`, once read. Of the block the cursor is at, groups `decoded` are in the
-/// workspace, from `next` not yet applied.
+/// The partition being rebuilt: what its segments' pairs share, how its spills split it, its
+/// rows in a resident table not yet applied, and the place of its reader: in `segment`, whose
+/// header gives its groups' shape and the segment before it, `previous`, once read. Of the
+/// block the cursor is at, groups `decoded` are in the workspace, from `next` not yet applied.
 pub(crate) struct Rebuild {
     shared: Shared,
     split: Split,
-    /// Bytes of the partition's segments, and those read so far.
-    bytes: u64,
-    read: u64,
-    segment: Segment,
+    resident: Range<usize>,
+    segment: Option<Segment>,
     previous: Option<Segment>,
     shape: Option<Shape>,
     cursor: run::Cursor,
@@ -477,7 +502,7 @@ fn open_partitions(r: &mut Reducer) -> Result<Split, Error> {
     for _ in 0..FAN {
         r.partitions.push(Partition {
             newest: None,
-            bytes: 0,
+            resident: 0..0,
             shared: Shared::Empty,
             split: Split {
                 level: split.level + 1,
@@ -676,27 +701,20 @@ pub(crate) fn sealed(
             bytes: end - offset,
             memory: run.memory,
         });
-        partition.bytes += end - offset;
         partition.shared = partition.shared.and(r.ws.shared[p]);
         end = offset;
     }
     clear(&mut r.table);
-    // Only the receiving reducer's first spill gives anything back: from it on, a receiving
-    // table grows no further than `most_held` (`receiving_room`).
-    if let Then::Receive = then {
-        give_back(r)?;
-    }
     if let Some(w) = widen {
         refit(r, w)?;
     }
-    let find = match then {
-        Then::Receive => {
-            r.intake = bypass::next(r.intake, bypass::RECEIVING);
-            r.intake.find()
-        }
-        Then::Rebuild | Then::Finish => Find::ByKey,
-    };
-    r.table.set_find(find);
+    // A grouped reducer that spilled appends what it receives, as its rebuild combines it; a
+    // rebuild finds groups by key.
+    let receives = matches!(then, Then::Receive) && r.config.schema.key_parts() > 0;
+    r.table.set_find(match receives {
+        true => Find::Append,
+        false => Find::ByKey,
+    });
     match then {
         Then::Receive => r.phase = Phase::Receiving,
         Then::Rebuild => r.phase = Phase::Rebuilding,
@@ -705,26 +723,25 @@ pub(crate) fn sealed(
     Ok(())
 }
 
-/// Rebuild the next partition that holds segments, the last created first, so that a split
-/// partition's children come before the partitions after it, from its newest segment; once
-/// none is left, close.
+/// Rebuild the next partition that holds groups, the last created first, so that a split
+/// partition's children come before the partitions after it, from its resident rows and then
+/// its newest segment; once none is left, close.
 pub(crate) fn next_partition(r: &mut Reducer) {
     if let Some(target) = r.target.take() {
         settle_folds(r, target);
     }
     r.rebuild = None;
     while let Some(p) = r.partitions.pop() {
-        let Some(segment) = p.newest else {
+        if !p.holds_groups() {
             continue;
-        };
+        }
         r.stats.spill.rebuilt += 1;
         r.fold = p.fold;
         r.rebuild = Some(Rebuild {
             shared: p.shared,
             split: p.split,
-            bytes: p.bytes,
-            read: 0,
-            segment,
+            resident: p.resident,
+            segment: p.newest,
             previous: None,
             shape: None,
             cursor: run::Cursor::default(),
@@ -742,19 +759,26 @@ pub(crate) fn next_partition(r: &mut Reducer) {
 /// would have. An empty one is never rebuilt, so it cannot.
 fn settle_folds(r: &mut Reducer, target: Target) {
     let parts = &mut r.partitions[target.first..][..FAN];
-    let last = parts.iter_mut().find(|p| p.newest.is_some());
+    let last = parts.iter_mut().find(|p| p.holds_groups());
     if let Some(p) = last.filter(|p| p.fold == Fold::Continues) {
         p.fold = r.fold;
     }
 }
 
-/// One move of the rebuild: apply the decoded groups of the block at hand, decode its next
-/// ones, or find the next block, reading the segment's next bytes as it needs and taking the
-/// segment its header links once it is exhausted.
+/// One move of the rebuild: apply its next resident rows; or apply the decoded groups of the
+/// block at hand, decode its next ones, or find the next block, reading the segment's next
+/// bytes as it needs and taking the segment its header links once it is exhausted.
 pub(crate) fn rebuild(r: &mut Reducer) -> Result<(), Error> {
     let b = rebuilding(r)?;
+    if !b.resident.is_empty() {
+        r.charge(Charge::Upsert);
+        return apply_resident(r);
+    }
+    let Some(segment) = b.segment else {
+        return end_rebuild(r);
+    };
     let (block, decoded, next) = (b.cursor.block, b.decoded.1, b.next);
-    let (segment, fetched, shape) = (b.segment, b.cursor.fetched, b.shape);
+    let (fetched, shape) = (b.cursor.fetched, b.shape);
     if block.n > 0 {
         if next < decoded {
             r.charge(Charge::Upsert);
@@ -770,7 +794,7 @@ pub(crate) fn rebuild(r: &mut Reducer) -> Result<(), Error> {
         return Ok(());
     }
     if fetched == 0 {
-        return read_segment(r);
+        return read_segment(r, segment);
     }
     let shape = match shape {
         Some(shape) => shape,
@@ -782,12 +806,12 @@ pub(crate) fn rebuild(r: &mut Reducer) -> Result<(), Error> {
     let place = run::place(b.cursor);
     match run::next(unread, place, b.cursor.fetched < segment.bytes, shape, room) {
         Next::Block(block) => b.cursor.block = block,
-        Next::Refill => read_segment(r)?,
+        Next::Refill => read_segment(r, segment)?,
         Next::Exhausted => {
             r.stats.spill.read.runs += 1;
             match b.previous.take() {
                 Some(previous) => {
-                    (b.segment, b.shape) = (previous, None);
+                    (b.segment, b.shape) = (Some(previous), None);
                     b.cursor = run::Cursor::default();
                 }
                 None => end_rebuild(r)?,
@@ -811,23 +835,9 @@ fn rebuilding_mut(r: &mut Reducer) -> Result<&mut Rebuild, Error> {
 /// The read the rebuild issued has filled `len` bytes after the `keep` left unread.
 pub(crate) fn read_done(b: &mut Rebuild, keep: usize, len: usize) {
     b.cursor = run::after_read(b.cursor, keep, len);
-    b.read += len as u64;
 }
 
-/// The bytes a table holding `held` now would hold with every group of the partition being
-/// rebuilt, were the rest of its segments to fill it as fast as those read so far did: more
-/// than it needs when later segments repeat earlier keys. `held` outside a rebuild.
-pub(crate) fn projected(r: &Reducer, held: usize) -> usize {
-    match &r.rebuild {
-        Some(b) if b.read > 0 => {
-            let at = held as u128 * u128::from(b.bytes.max(b.read)) / u128::from(b.read);
-            usize::try_from(at).unwrap_or(usize::MAX)
-        }
-        _ => held,
-    }
-}
-
-/// Every segment of the partition is read: output its groups, or, when it split, spill the
+/// Every resident row and segment of the partition is read: output its groups, or, when it split, spill the
 /// rest of them to its children too.
 fn end_rebuild(r: &mut Reducer) -> Result<(), Error> {
     match (r.target, r.table.is_empty()) {
@@ -846,9 +856,8 @@ fn end_rebuild(r: &mut Reducer) -> Result<(), Error> {
 /// Read the segment's next bytes into the read buffer, after those still unread: take the
 /// block kept in memory there, or have the host fill the buffer. The first read from the host
 /// allocates the buffer, as the first spill the spill block.
-fn read_segment(r: &mut Reducer) -> Result<(), Error> {
+fn read_segment(r: &mut Reducer, segment: Segment) -> Result<(), Error> {
     let b = r.rebuild.as_ref().ok_or(NO_REBUILD)?;
-    let segment = b.segment;
     let at = segment.offset + b.cursor.fetched;
     if at < segment.memory {
         return take_block(r, segment.run, at);
@@ -999,6 +1008,184 @@ fn apply_block(r: &mut Reducer) -> Result<(), Error> {
     let consumed = consumed.map_err(Error::Aggregate)?;
     let applied = upserted(r, consumed, before, to - from)?;
     rebuilding_mut(r)?.next += applied;
+    make_room(r, consumed)
+}
+
+/// The most bytes of a table that one partition of a resident table's rows is rebuilt in, all of
+/// them: 1 MiB, the second-level cache of a core WCOL runs on, which then holds the table as it
+/// finds keys, as a table of a sixteenth of a larger one's rows does; and one partition's output
+/// takes the fewest frames.
+const ONE_PARTITION: usize = 1 << 20;
+
+/// The table the partitions of a resident table are rebuilt in, one at a time: room for the
+/// most rows one partition holds and for their key bytes, and for its share of the sketch
+/// bytes; the bytes it and its order hold; the partitions, one or [`FAN`]; and the bytes the
+/// resident table counts as holding.
+#[derive(Clone, Copy)]
+pub(crate) struct Rebuilt {
+    groups: usize,
+    keys: usize,
+    sketches: usize,
+    bytes: usize,
+    partitions: usize,
+    resident: usize,
+}
+
+/// Every stream has ended and the receiving table, which appended, never spilled: rebuild its
+/// partitions where its rows lie, beside it, in a table of the rows and key bytes the largest
+/// holds, which so never grows. One partition holds every row when that table is within
+/// [`ONE_PARTITION`]; otherwise each of the 16 a spill would write is one. Short of room for
+/// that table beside the receiving one, the rows spill, and are rebuilt from the spill.
+///
+/// The receiving table counts as holding the config's size, and the new table what else the
+/// reducer holds: one that grew and one opened at full size rebuild alike.
+pub(crate) fn rebuild_resident(r: &mut Reducer) -> Result<(), Error> {
+    r.charge(Charge::Finalize);
+    order_by_partition(r, receiving(&r.config.schema));
+    let (t, ws, n) = (&r.table, &r.ws, r.table.len());
+    let keys = |p: usize| key_bytes(t, &ws.order[ws.bounds[p]..ws.bounds[p + 1]]);
+    let (mut each, mut all) = ((0, 0), (n, 0));
+    for p in 0..FAN {
+        let (groups, keys) = (ws.bounds[p + 1] - ws.bounds[p], keys(p));
+        each = (each.0.max(groups), each.1.max(keys));
+        all.1 += keys;
+    }
+    let size = |part| t.capacity(part).max(crate::most(&r.config, part));
+    let sizes = (size(Part::Groups), size(Part::Keys), size(Part::Sketches));
+    let used = held(&r.config, sizes, t.states().group_bytes());
+    let used = used.map_err(|_| Error::Internal("a resident table's size"))?;
+    let room = crate::shared(r).saturating_sub(used);
+    let rebuilt = match (rebuilt(r, all, 1)?, rebuilt(r, each, FAN)?) {
+        (one, _) if one.bytes <= room.min(ONE_PARTITION) => one,
+        (_, each) if each.bytes <= room => each,
+        _ => return start_spill(r, Then::Finish, None),
+    };
+    let rebuilt = Rebuilt {
+        resident: used,
+        ..rebuilt
+    };
+    issue(
+        r,
+        Io::Grow {
+            growth: Growth::Resident(rebuilt),
+            extra: (used + rebuilt.bytes).saturating_sub(r.held),
+            from_blocks: 0,
+            temporary: 0,
+        },
+    );
+    Ok(())
+}
+
+/// The table `partitions` partitions of the resident table are rebuilt in, the largest holding
+/// `groups` rows of `keys` key bytes, its bytes and its order's, its copy of the states' layout
+/// included.
+fn rebuilt(
+    r: &Reducer,
+    (groups, keys): (usize, usize),
+    partitions: usize,
+) -> Result<Rebuilt, Error> {
+    let (s, t) = (&r.config.schema, &r.table);
+    let share = t.sketches().len() * groups / t.len().max(1);
+    let (groups, keys) = (groups.max(1), keys.max(s.max_key_bytes()));
+    let sketches = share.max(crate::Config::min_sketch_bytes(s));
+    let bytes = held(
+        &r.config,
+        (groups, keys, sketches),
+        t.states().group_bytes(),
+    )
+    .map_err(|_| Error::Internal("a rebuild's size"))?;
+    Ok(Rebuilt {
+        groups,
+        keys,
+        sketches,
+        bytes: bytes + s.columns().heap_bytes(),
+        partitions,
+        resident: 0,
+    })
+}
+
+/// The bytes of the keys of `ids`.
+fn key_bytes(t: &GroupTable, ids: &[u32]) -> usize {
+    ids.iter().map(|&id| t.key(id as usize).len()).sum()
+}
+
+/// The host granted the bytes for the table `rebuilt` sizes: the receiving table, its rows
+/// ordered by partition, becomes the resident table, keeping the rest of what it held, and its
+/// partitions are rebuilt in the new table, the last first.
+pub(crate) fn open_resident(r: &mut Reducer, rebuilt: Rebuilt) -> Result<(), Error> {
+    let oom = |_| Error::OutOfMemory;
+    let sizes = (rebuilt.groups, rebuilt.keys, rebuilt.sketches);
+    let table = r.table.sized_like(sizes).map_err(oom)?;
+    let order = filled(rebuilt.groups * ORDER_WORDS, 0).map_err(oom)?;
+    let most = most_partitions(&r.config.schema);
+    let list = r.partitions.try_reserve_exact(most);
+    list.map_err(|_| Error::OutOfMemory)?;
+    let rows = r.table.len();
+    r.resident = Some(Resident {
+        table: mem::replace(&mut r.table, table),
+        order: mem::replace(&mut r.ws.order, order),
+        held: rebuilt.resident,
+    });
+    r.held -= rebuilt.resident;
+    let (bounds, shared) = (r.ws.bounds, r.ws.shared);
+    match rebuilt.partitions {
+        1 => r.partitions.push(Partition {
+            newest: None,
+            resident: 0..rows,
+            shared: shared.into_iter().fold(Shared::Empty, Shared::and),
+            split: receiving(&r.config.schema),
+            fold: Fold::Ends,
+        }),
+        _ => {
+            open_partitions(r)?;
+            let first = r.partitions.len() - FAN;
+            for (p, partition) in r.partitions[first..].iter_mut().enumerate() {
+                (partition.resident, partition.shared) = (bounds[p]..bounds[p + 1], shared[p]);
+            }
+        }
+    }
+    next_partition(r);
+    Ok(())
+}
+
+const NO_RESIDENT: Error = Error::Internal("a resident partition of no resident table");
+
+/// Apply the partition's next rows of the resident table, as many as a decoded slice holds,
+/// growing the table or spilling when it fills, as an input frame's rows are: gathered into the
+/// workspace, their keys end to end in `ws.keys`, and their sketches where they lie.
+fn apply_resident(r: &mut Reducer) -> Result<(), Error> {
+    let (rw, rows) = (r.dims.row_words, rebuilding(r)?.resident.clone());
+    let resident = r.resident.as_ref().ok_or(NO_RESIDENT)?;
+    let (t, ws, ids) = (&resident.table, &mut r.ws, &resident.order[rows]);
+    let (mut n, mut end) = (0, 0);
+    for &id in ids.iter().take(r.dims.frame_rows) {
+        let key = t.key(id as usize);
+        let Some(to) = ws.keys.get_mut(end..end + key.len()) else {
+            break;
+        };
+        copy_short(to, key);
+        (ws.hashes[n], end) = (t.hash(id as usize), end + key.len());
+        n += 1;
+        // Within the slice's keys, whose length fits a `u32`.
+        ws.key_offsets[n] = end as u32;
+    }
+    // A slice holds a longest key.
+    if n == 0 {
+        return Err(Error::Internal("a resident key longer than a slice"));
+    }
+    ws.key_offsets[0] = 0;
+    t.states().put_rows(&ids[..n], rw, &mut ws.rows[..n * rw]);
+    let batch = Batch {
+        key_offsets: &ws.key_offsets[..=n],
+        keys: &ws.keys[..end],
+        hashes: &ws.hashes[..n],
+        rows: &ws.rows[..n * rw],
+        sketches: t.sketches(),
+    };
+    let before = r.table.len();
+    let consumed = upsert(&mut r.table, batch, &mut ws.ids).map_err(Error::Aggregate)?;
+    let applied = upserted(r, consumed, before, n)?;
+    rebuilding_mut(r)?.resident.start += applied;
     make_room(r, consumed)
 }
 

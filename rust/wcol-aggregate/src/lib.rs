@@ -15,9 +15,13 @@
 //!   Nothing else tracks input progress. The frame is checked whole when it is taken, then
 //!   copied a slice of rows at a time into `ws.key_offsets`/`ws.rows`, whose keys and sketches
 //!   stay in the frame; which slice is held there is a cache, re-derivable from the frame.
-//! - `table`: resident groups. `partitions`: the groups spilled and not yet output, by
-//!   partition, each its newest segment, whose header links the one before ([`spill`]).
-//!   `rebuild`: the partition being read back, and where.
+//! - `table`: resident groups. A grouped reducer's receiving table finds rows' groups by key
+//!   until it holds a few thousand groups or spills, and then appends each row as a group of
+//!   its own, looking no key up: its rows combine as each partition of them is rebuilt.
+//!   `partitions`: the groups spilled and not yet output, by partition, each its newest
+//!   segment, whose header links the one before, or its rows in `resident`, the receiving
+//!   table rebuilt where it lies ([`spill`]). `rebuild`: the partition being read back, and
+//!   where.
 //! - `phase`: what the reducer is doing. `pending`: the one operation it waits for.
 //!
 //! [`Reducer::bytes_for`] is the most a reducer holds, but for a carry of [`MAX_FRAME`] a stream
@@ -28,14 +32,11 @@
 //! ([`Reducer::spill_bytes`]). When the table's part runs out, [`step`] asks the host for the
 //! bytes to grow it, about doubling up to the config's size ([`Action::Grow`]). It grows only
 //! when the host grants them, and spills when the host refuses or the part is already at that
-//! size. Before its first spill it may grow past that size, into half of what it and the blocks
-//! share, so that groups that fit them never spill; that spill gives the blocks what it held
-//! past it. A rebuild may grow it past that size, into what the blocks kept in memory leave of
-//! [`Config::block_memory`], rather than split a partition. A host that grants every growth
-//! sees the spills of a reducer opened at full size. The
-//! spill block and the list of partitions are allocated at the first spill, and the read buffer
-//! at the first rebuild.
-//! `bytes_for` counts the old buffer a growing part holds beside its new one.
+//! size. A receiving table that appended and never spilled is rebuilt beside itself, in what
+//! [`Config::block_memory`] holds for blocks it never spilled, or in [`rebuild_room`] past it.
+//! The spill block and the list of partitions are allocated at the first spill, and the read
+//! buffer at the first rebuild. `bytes_for` counts the old buffer a growing part holds beside
+//! its new one.
 // Denied, not forbidden, for one exception: the prefetch hint `table::prefetch`.
 #![deny(unsafe_code)]
 
@@ -75,7 +76,7 @@ pub use spill::{SpillStats, Volume};
 use stream::{
     Frame, FrameKind, StreamError, StreamState, StreamStatus, HEADER_BYTES, MAX_FRAME, MAX_PAYLOAD,
 };
-use table::{upsert, Batch, Consumed, GroupTable, Part};
+use table::{upsert, Batch, Consumed, Find, GroupTable, Part};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Config {
@@ -92,10 +93,7 @@ pub struct Config {
     /// rest. Reducers of one grouping key but different
     /// aggregates pad their output to one schema, so that one finaliser reads it all.
     pub emit: Option<Schema>,
-    /// Resident groups at most while receiving once the reducer has spilled, a spill starting
-    /// when a new group does not fit them: the working set the reducer prefers. Before its first
-    /// spill, and in a rebuild rather than split a partition, it may hold more, within
-    /// [`Config::block_memory`].
+    /// Resident groups at most: a spill starts when a new group does not fit them.
     pub groups: usize,
     /// Groups the table opens with, from 1 to `groups`; past half of `groups` it opens at
     /// `groups`. Its arenas open at the same share. A full part about doubles, up to the
@@ -115,10 +113,9 @@ pub struct Config {
     /// Bytes of spilled blocks the reducer keeps in memory, as the host grants them, rather than
     /// write to the host: a run's blocks stay in memory while these hold one more, and the rest
     /// of the run goes to the host. A rebuild reads a block in memory where it lies, as it reads
-    /// one the host fills. 0 writes every block to the host. A rebuild's table may take what
-    /// the blocks leave of these bytes, past the config's size; before its first spill, a
-    /// receiving table may take half of what they and the config's table add up to, when that
-    /// is more than the config's table ([`receiving_room`]).
+    /// one the host fills. 0 writes every block to the host. A rebuild's table may widen into
+    /// what the blocks leave of these bytes, and the table a receiving table that never spilled
+    /// is rebuilt in takes them ([`table_room`]).
     pub block_memory: usize,
     /// The query's LIMIT, from the reducer's spec.
     pub limit: Limit,
@@ -491,8 +488,9 @@ pub struct ReduceStats {
     pub taken: frame::FrameStats,
     pub new_groups: u64,
     pub old_groups: u64,
-    /// Rows the receiving table appended as groups of their own, unlooked-up ([`bypass`]):
-    /// within `new_groups`.
+    /// Rows the receiving table appended as groups of their own, unlooked-up: a grouped
+    /// reducer's rows once its table holds a few thousand groups or spills. Within
+    /// `new_groups`.
     pub appended: u64,
     /// Host events: commit, end, completions.
     pub apply_ns: u64,
@@ -610,14 +608,13 @@ pub struct Reducer {
     table: GroupTable,
     /// Bytes the table and `ws.order` may hold: the floor's, the table at its opening size with
     /// every column at its widest, and the extra bytes of every growth, granted by the host or,
-    /// in a rebuild, moved from the blocks' grant; less what the first spill gave the blocks
-    /// ([`give_back`]).
+    /// in a rebuild, moved from the blocks' grant.
     held: usize,
     /// Spilled blocks kept in memory.
     blocks: spill::Blocks,
-    /// How the receiving table's filling takes rows: by key, or appended once fillings combine
-    /// almost nothing ([`bypass`]).
-    intake: bypass::Intake,
+    /// The receiving table, which never spilled, while its partitions are rebuilt where its
+    /// rows lie.
+    resident: Option<spill::Resident>,
     next_run: u64,
     /// Partitions spilled and not yet output, the next to rebuild last: allocated at its most at
     /// the first spill ([`spill::most_partitions`]).
@@ -674,6 +671,8 @@ struct Dims {
     row_words: usize,
     /// The most bytes the table and `ws.order` hold ([`most_held`]).
     most_held: usize,
+    /// Bytes past the blocks' memory only a resident rebuild's table takes ([`rebuild_room`]).
+    rebuild_room: usize,
     /// The longest key.
     max_key: usize,
     /// Most rows per output frame, and per decoded slice of an input frame.
@@ -838,6 +837,8 @@ enum Growth {
     Widen(Widen),
     /// Room to keep spilled blocks in memory.
     Blocks,
+    /// The table a receiving table that never spilled is rebuilt in, beside it.
+    Resident(spill::Rebuilt),
 }
 
 /// A group a pass holds while it takes contributions: its key and the key's hash, its row, and
@@ -968,8 +969,8 @@ impl Config {
 impl Reducer {
     /// The most bytes a reducer of `config` holds, however many times it spills: its table grown
     /// to the config's size, what it allocates to spill ([`Reducer::spill_bytes`]), the blocks
-    /// it keeps in memory or its table past that size ([`Config::block_memory`]), and the
-    /// old buffer a part holds while it
+    /// it keeps in memory or its table past that size ([`Config::block_memory`]), the table a
+    /// rebuild takes beside them ([`rebuild_room`]), and the old buffer a part holds while it
     /// grows. A host whose buffers cut frames adds [`MAX_FRAME`] an input, a stream's carry for a
     /// cut frame, which one that lends whole frames never allocates ([`stream`]). Fails exactly
     /// as [`Reducer::new`] would before it allocates: a host can check a config against its
@@ -977,7 +978,7 @@ impl Reducer {
     pub fn bytes_for(config: &Config) -> Result<usize, ConfigError> {
         let d = dims(config)?;
         let held = bytes(config, &d, d.most_held, growth_bytes(config)?)?;
-        add(held, config.block_memory)
+        add(add(held, config.block_memory)?, d.rebuild_room)
     }
 
     /// What a reducer of `config` needs to make progress, spilling included: [`bytes_for`]'s
@@ -1064,7 +1065,7 @@ impl Reducer {
             table,
             held: floor_held(&config)?,
             blocks: spill::Blocks::default(),
-            intake: bypass::Intake::FIRST,
+            resident: None,
             next_run: 0,
             partitions: Vec::new(),
             target: None,
@@ -1098,8 +1099,10 @@ impl Reducer {
         }
     }
 
+    /// The memory of the receiving table, which a resident one is.
     fn table_memory(&self) -> table::TableMemory {
-        table::memory(&self.table, self.config.schema.key_fixed())
+        let table = self.resident.as_ref().map_or(&self.table, |r| &r.table);
+        table::memory(table, self.config.schema.key_fixed())
     }
 
     /// The bytes of the pending [`Action::Write`], where they lie in the spill block, or none:
@@ -1236,80 +1239,45 @@ fn next_size(part: Part, have: usize, most: usize) -> usize {
 }
 
 /// Ask the host for the bytes to grow the table's `part`, which ran out, to its [`next_size`],
-/// or past the config's size, to double: in a rebuild, when the room is likely to hold the
-/// partition ([`spill::projected`]), and before the receiving reducer's first spill; or to the
-/// largest size short of it that the table and `ws.order` hold in [`table_room`]. Spill when it
-/// cannot grow, and only a spill makes room.
-/// A part past the config's size counts the others at least at theirs: it grows into room past
-/// the whole table at the config's size, never into room the others have yet to take, so a
-/// table that grew and one opened at full size grow alike.
+/// or to the largest size short of it that the table and `ws.order` hold in [`table_room`]: a
+/// table whose columns widened holds fewer groups in the config's bytes. Spill when it cannot
+/// grow, and only a spill makes room.
 fn ask_to_grow(r: &mut Reducer, part: Part) -> Result<(), Error> {
     let (have, most) = (r.table.capacity(part), most(&r.config, part));
-    let past = have >= most
-        && match r.phase {
-            Phase::Rebuilding => true,
-            _ => receiving_room(r) > r.dims.most_held,
-        };
-    let to = match past {
-        true => have.saturating_mul(2),
-        false => next_size(part, have, most),
-    };
     let (t, packing) = (&r.table, r.config.schema.packing());
     let temporary = old_buffer(part, have, t.states().largest(), packing)
         .map_err(|_| Error::Internal("a growth's size"))?;
     let room = table_room(r, temporary)?;
-    let size = |to| held_at(r, part, to, past).map_err(|_| Error::Internal("a growth's size"));
-    // A size the table cannot represent, past the most groups or arena bytes it indexes, does
-    // not fit: the table spills there rather than fail.
-    let fits = |to| Ok::<_, Error>(size(to).is_ok_and(|held| held <= room));
-    let to = match (past, fits(to)?) {
-        // Past the config's size, a rebuild grows only when the room holds the partition at the
-        // rate its groups have filled the table: a growth that holds less only takes what kept
-        // blocks free, which the split then writes to the host instead. A receiving table has
-        // no partition to project: this holds its size against its room.
-        (true, _) if spill::projected(r, size(have)?) > room => have,
-        (_, true) => to,
-        // The table at `have` fits.
-        (_, false) => largest(have, to, fits)?,
+    let fits = |to| Ok::<_, Error>(held_at(r, part, to).is_ok_and(|held| held <= room));
+    let to = match next_size(part, have, most) {
+        to if to <= have || fits(to)? => to,
+        to => largest(have, to, fits)?,
     };
     if to <= have {
         *r.stats.spill.at_size.of(part) += 1;
         return spill::no_room(r, part, resume(r));
     }
-    let need = size(to)?;
+    let need = held_at(r, part, to).map_err(|_| Error::Internal("a growth's size"))?;
     ask_for_table(r, Growth::Table { part, to }, need, temporary);
     Ok(())
 }
 
 /// The most bytes the table and `ws.order` may hold while a growth holds `temporary` bytes of
-/// old buffer beside them: while receiving, [`receiving_room`]. A rebuild may take the table
-/// past [`most_held`], rather than split its partition, into what the blocks kept in memory
-/// leave ([`spill::block_budget`]): the blocks it reads free theirs. A growth's old buffer past
-/// [`growth_bytes`] comes out of that room too, so the table, its move and the blocks stay
-/// within [`Reducer::bytes_for`]; a split is left for when they do not fit.
+/// old buffer beside them. A receiving table takes [`most_held`], leaving the blocks their
+/// memory, which its spills take. A rebuild's takes what the blocks kept in memory and a
+/// resident table leave of [`shared`], so that they stay within [`Reducer::bytes_for`]
+/// together: a rebuild reading kept blocks frees theirs. A growth's old buffer past
+/// [`growth_bytes`] comes out of the room too; a split is left for when they do not fit.
 fn table_room(r: &Reducer, temporary: usize) -> Result<usize, Error> {
     let room = match r.phase {
         Phase::Rebuilding => {
-            r.dims.most_held + spill::block_budget(r, spill::blocks_bytes(&r.blocks))
+            let taken = spill::blocks_bytes(&r.blocks) + spill::resident_held(r);
+            shared(r).saturating_sub(taken)
         }
-        _ => receiving_room(r),
+        _ => r.dims.most_held,
     };
     let growth = growth_bytes(&r.config).map_err(|_| Error::Internal("a growth's size"))?;
     Ok(room.saturating_sub(temporary.saturating_sub(growth)))
-}
-
-/// The most bytes a receiving table and `ws.order` may hold: [`most_held`], the config's size,
-/// which favours a table near the cache; but before the first spill, half of what the table
-/// and the blocks share, when that is more. So a query whose groups fit them never spills, and
-/// one whose groups do not still keeps its first spill in memory, as a spill writes fewer bytes
-/// than the table holds; that spill gives back what the table held past [`most_held`]
-/// ([`give_back`]).
-fn receiving_room(r: &Reducer) -> usize {
-    let most = r.dims.most_held;
-    match r.target {
-        None => most.max(most.saturating_add(r.config.block_memory) / 2),
-        Some(_) => most,
-    }
 }
 
 /// Ask for the bytes the table needs to hold `need` for `growth`, while it holds `temporary`
@@ -1334,13 +1302,11 @@ fn ask_for_table(r: &mut Reducer, growth: Growth, need: usize, temporary: usize)
     );
 }
 
-/// The bytes the table and `ws.order` hold with the table's `part` at `to`, the rest as it is,
-/// or when `full`, at least at the config's size.
-fn held_at(r: &Reducer, part: Part, to: usize, full: bool) -> Result<usize, ConfigError> {
-    let capacity = |p| match (p == part, full) {
-        (true, _) => to,
-        (false, true) => r.table.capacity(p).max(most(&r.config, p)),
-        (false, false) => r.table.capacity(p),
+/// The bytes the table and `ws.order` hold with the table's `part` at `to`, the rest as it is.
+fn held_at(r: &Reducer, part: Part, to: usize) -> Result<usize, ConfigError> {
+    let capacity = |p| match p == part {
+        true => to,
+        false => r.table.capacity(p),
     };
     let table = (
         capacity(Part::Groups),
@@ -1410,32 +1376,6 @@ pub(crate) fn refit(r: &mut Reducer, w: Widen) -> Result<(), Error> {
         None => reopen(r, opening(&r.config, &r.config.schema))?,
     }
     widen(r, w)
-}
-
-/// The receiving reducer's first spill has emptied its table: what the table held past
-/// [`most_held`] ([`receiving_room`]) goes to the blocks, which hold that spill and those after it,
-/// and the table reopens at the config's size, as many of its groups as [`most_held`] holds at
-/// its columns' widths, or at its opening size when none do. Its later fillings spill as a
-/// table that never grew past the config's size does.
-pub(crate) fn give_back(r: &mut Reducer) -> Result<(), Error> {
-    let past = r.held.saturating_sub(r.dims.most_held);
-    if past == 0 {
-        return Ok(());
-    }
-    (r.held, r.blocks.granted) = (r.dims.most_held, r.blocks.granted + past);
-    let (groups, keys, sketches) = full(&r.config);
-    let state_bytes = r.table.states().group_bytes();
-    let fits = |groups| {
-        let held = held(&r.config, (groups, keys, sketches), state_bytes);
-        Ok::<_, Error>(held.is_ok_and(|held| held <= r.held))
-    };
-    let (least, ..) = opening(&r.config, &r.config.schema);
-    let sizes = match (fits(groups)?, fits(least)?) {
-        (true, _) => (groups, keys, sketches),
-        (false, true) => (largest(least, groups, fits)?, keys, sketches),
-        (false, false) => opening(&r.config, &r.config.schema),
-    };
-    reopen(r, sizes)
 }
 
 /// Release the empty table and open it again at `sizes`: groups, key bytes and sketch bytes.
@@ -1556,6 +1496,24 @@ fn held(
 fn most_held(config: &Config) -> Result<usize, ConfigError> {
     let narrowest = config.schema.columns().group_bytes(Widths::Narrowest);
     Ok(held(config, full(config), narrowest)?.max(floor_held(config)?))
+}
+
+/// The bytes past [`Config::block_memory`] that only the table a receiving table that never
+/// spilled is rebuilt in takes ([`spill::rebuild_resident`]): with the blocks' memory, which
+/// holds no block until a spill, an eighth of the table at the config's size, room for its
+/// largest partition, a sixteenth of its rows, and some. None when the table cannot append
+/// before it spills ([`appends`]).
+fn rebuild_room(config: &Config) -> Result<usize, ConfigError> {
+    match config.schema.key_parts() > 0 && config.groups > PROBED {
+        true => Ok((most_held(config)? / 8).saturating_sub(config.block_memory)),
+        false => Ok(0),
+    }
+}
+
+/// What the table, `ws.order`, the blocks kept in memory and a resident table share:
+/// [`most_held`], [`Config::block_memory`] and [`rebuild_room`].
+fn shared(r: &Reducer) -> usize {
+    r.dims.most_held + r.config.block_memory + r.dims.rebuild_room
 }
 
 /// The bytes the floor holds for the table and `ws.order`: the table at its opening size with
@@ -1717,6 +1675,7 @@ fn dims(config: &Config) -> Result<Dims, ConfigError> {
     Ok(Dims {
         row_words,
         most_held: most_held(config)?,
+        rebuild_room: rebuild_room(config)?,
         max_key,
         frame_rows,
         slice_words,
@@ -1848,6 +1807,10 @@ fn apply(r: &mut Reducer, event: Event) -> Result<(), Error> {
                     spill::start_spill(r, resume(r), Some(w))?;
                 }
                 Growth::Blocks => r.blocks.refused = true,
+                Growth::Resident(_) => {
+                    r.stats.spill.refused.groups += 1;
+                    spill::start_spill(r, Then::Finish, None)?;
+                }
             }
         }
     }
@@ -1911,6 +1874,7 @@ fn complete(r: &mut Reducer, io: Io) -> Result<(), Error> {
             match growth {
                 Growth::Table { part, to } => grow(r, part, to)?,
                 Growth::Widen(w) => widen(r, w)?,
+                Growth::Resident(rebuilt) => spill::open_resident(r, rebuilt)?,
                 Growth::Blocks => return Err(Error::Internal("blocks granted twice")),
             }
         }
@@ -2133,14 +2097,10 @@ fn apply_slice(r: &mut Reducer, f: PendingFrame) -> Result<(), Error> {
     let before = r.table.len();
     let consumed = upsert(&mut r.table, batch, &mut r.ws.ids).map_err(Error::Aggregate)?;
     let applied = upserted(r, consumed, before, to - from)?;
-    match &mut r.intake {
-        bypass::Intake::ByKey { brought, saved } => {
-            let ends = &r.ws.key_offsets[from..=from + applied];
-            let fixed = bypass::fixed(rw);
-            let (b, s) = bypass::took(ends, &r.ws.ids[..applied], before, fixed);
-            (*brought, *saved) = (*brought + b, *saved + s);
-        }
-        bypass::Intake::Append { .. } => r.stats.appended += applied as u64,
+    match r.table.find() {
+        Find::Append => r.stats.appended += applied as u64,
+        Find::ByKey if appends(r) => r.table.set_find(Find::Append),
+        Find::ByKey => {}
     }
     r.frame = Some(PendingFrame {
         next: f.next + applied,
@@ -2229,12 +2189,27 @@ fn finish(r: &mut Reducer) -> Result<(), Error> {
         // Empty states fit any widths.
         upsert(&mut r.table, one, &mut ws.ids).map_err(Error::Aggregate)?;
     }
+    // A table that appended more than one row may hold a key in several groups.
+    let combined = r.table.find() == Find::ByKey || r.table.len() < 2;
     match (r.target, r.table.is_empty()) {
-        (None, _) => spill::output_table(r),
+        (None, _) if combined => spill::output_table(r),
+        (None, _) => spill::rebuild_resident(r)?,
         (Some(_), false) => spill::start_spill(r, Then::Finish, None)?,
         (Some(_), true) => spill::next_partition(r),
     }
     Ok(())
+}
+
+/// The groups a receiving table finds rows' groups by key for before it appends them. A table
+/// this small, the size a host opens one at, stays in cache, where a lookup costs about what an
+/// append and the rebuild that combines it do. Past it, a row's lookup misses the cache, which
+/// a rebuild in tables sized for each partition avoids.
+const PROBED: usize = 4096;
+
+/// Whether the receiving table, which finds rows' groups by key, should append them from now
+/// on: grouped rows, once it holds [`PROBED`] groups.
+fn appends(r: &Reducer) -> bool {
+    r.config.schema.key_parts() > 0 && r.table.len() >= PROBED
 }
 
 /// Send an empty partial if no frame has been sent, then the End frame, each an output of its
@@ -2476,77 +2451,5 @@ mod tests {
                 have = to;
             }
         }
-    }
-
-    /// A key arena past half the most a canonical key's offset reaches cannot double: it grows
-    /// to the largest arena the table can hold, not to a size it cannot represent, which would
-    /// fail the job rather than spill. Only the arena's capacity is reserved, never touched.
-    #[cfg(target_pointer_width = "64")]
-    #[test]
-    fn a_key_arena_that_cannot_double_grows_to_the_largest_it_can() {
-        let schema = Schema::new(1, 0, 1, Vec::new()).unwrap();
-        let key_bytes = (u32::MAX as usize).div_ceil(2) + 1;
-        let config = Config {
-            schema: schema.clone(),
-            inputs: 1,
-            frame_bytes: MAX_FRAME,
-            emit: None,
-            groups: 2,
-            start_groups: 2,
-            key_bytes,
-            sketch_bytes: 0,
-            io_bytes: Config::min_io_bytes(&schema),
-            // Room past the config's size, so the arena would double before the first spill.
-            block_memory: 8 * key_bytes,
-            limit: Limit::default(),
-        };
-        let mut r = Reducer::new(config).unwrap();
-        assert_eq!(r.table.capacity(Part::Keys), key_bytes);
-        ask_to_grow(&mut r, Part::Keys).unwrap();
-        let Some((_, Io::Grow { growth, .. })) = r.pending else {
-            panic!("no growth");
-        };
-        let Growth::Table { part, to } = growth else {
-            panic!("not the table's growth");
-        };
-        assert!(matches!(part, Part::Keys));
-        assert_eq!(to, u32::MAX as usize);
-    }
-
-    /// The receiving reducer's first spill finds its table past the config's size, every column
-    /// at its widest: the config's arenas at those widths leave too little for even the opening
-    /// groups, so the table reopens at its opening size, which the floor holds at any widths.
-    /// What it held past the config's size goes to the blocks either way.
-    #[test]
-    fn a_first_spill_at_the_widest_widths_reopens_the_table_at_its_opening_size() {
-        let schema = Schema::new(1, 0, 1, vec![spec(2, Agg::SumInt); 4]).unwrap();
-        let config = Config {
-            schema: schema.clone(),
-            inputs: 1,
-            frame_bytes: MAX_FRAME,
-            emit: None,
-            groups: 2,
-            start_groups: 1,
-            key_bytes: 4 * schema.max_key_bytes(),
-            sketch_bytes: 0,
-            io_bytes: Config::min_io_bytes(&schema),
-            block_memory: 1 << 20,
-            limit: Limit::default(),
-        };
-        let mut r = Reducer::new(config).unwrap();
-        let (groups, keys, _) = full(&r.config);
-        let widest = (schema.columns(), Widths::Widest);
-        r.table = GroupTable::new(2 * groups, keys, 0, widest, schema.packing()).unwrap();
-        let past = 1_000;
-        r.held = r.dims.most_held + past;
-        give_back(&mut r).unwrap();
-        assert_eq!((r.held, r.blocks.granted), (r.dims.most_held, past));
-        let opening = opening(&r.config, &schema);
-        let sizes = [Part::Groups, Part::Keys, Part::Sketches].map(|p| r.table.capacity(p));
-        assert_eq!(sizes, [opening.0, opening.1, opening.2]);
-        assert!(
-            opening.1 < keys,
-            "the floor holds the opening arena, not the config's"
-        );
     }
 }

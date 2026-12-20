@@ -148,19 +148,16 @@ impl<'a> Parser<'a> {
         Ok(Some(op))
     }
 
-    /// `SELECT ... FROM source [WHERE ...] [GROUP BY ...] [HAVING ...]`, its source a name, a
-    /// nested query or a join of them.
+    /// `SELECT ... [FROM source ...] [WHERE ...] [GROUP BY ...] [HAVING ...]`, its source a
+    /// name, a nested query or a join of them; one row without FROM.
     fn parse_select_core(&mut self) -> PResult<Written<'a>> {
         self.expect(TokKind::KwSelect)?;
         let distinct = self.eat(TokKind::KwDistinct)?;
         let select = self.parse_select_list()?;
-        if !self.eat(TokKind::KwFrom)? {
-            return Err(ParseError {
-                msg: "a SELECT without FROM is not supported",
-                at: self.cur.start,
-            });
-        }
-        let (source, alias) = self.parse_from()?;
+        let (source, alias) = match self.eat(TokKind::KwFrom)? {
+            true => self.parse_from()?,
+            false => (Source::OneRow, None),
+        };
         let where_ = if self.cur.kind == TokKind::KwWhere {
             self.bump()?;
             Some(self.parse_or_predicate()?)

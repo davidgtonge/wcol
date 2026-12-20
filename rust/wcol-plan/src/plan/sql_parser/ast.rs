@@ -59,6 +59,8 @@ pub enum Source<'a> {
     /// `left op right`, read as `SELECT * FROM (left op right)`: its ORDER BY and LIMIT are its
     /// reader's.
     SetOp(Box<SetOp<'a>>),
+    /// No FROM: one row, of its SELECT list's values.
+    OneRow,
 }
 
 /// A join of two sources, each named by its alias, else by its table's or query's name.

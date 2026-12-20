@@ -80,7 +80,7 @@ pub(super) fn nested_mut<'s, 'a>(query: &'s mut Written<'a>) -> Vec<Nested<'s, '
         subqueries(&mut item.expr, &mut found);
     }
     match &mut from.source {
-        Source::Named(_) => {}
+        Source::Named(_) | Source::OneRow => {}
         Source::Nested { id, query, .. } => found.push((Some(id), query)),
         Source::Join(join) => {
             for side in [&mut join.left, &mut join.right] {

@@ -22,7 +22,7 @@ use crate::plan::output_plan::{
 use crate::plan::physical_plan::{CrossSlot, PhysicalPlannerConfig, Tables, WcolPhysicalPlan};
 use crate::plan::query_dispatch::{parse_sql, plan_query_job, sql_error, Sql};
 use crate::plan::sql_parser::{inline, Answer, KMeansOptions};
-use crate::plan::subquery::{answer_subqueries, shift_sources, Answered, Sources};
+use crate::plan::subquery::{answer_subqueries, one_row, shift_sources, Answered, Sources};
 use wcol_data::catalog::Logical;
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_exec::tasks::finalise::coordinator::CoordinatorStep;
@@ -257,7 +257,7 @@ fn plan_steps(
                     tighten_root_row_cap(&mut exec, *row_cap)?;
                     return Ok(step(exec, columns, group_bytes));
                 }
-                Next::ReadBack(mut exec, columns) => {
+                Next::ReadBack(mut exec, columns) | Next::OneRow(mut exec, columns) => {
                     write_json_at_root(&mut exec, &columns, *row_cap)?;
                     return Ok(JobPlan::Json {
                         exec,
@@ -336,6 +336,12 @@ fn plan_steps(
                         prefix: prefix.clone(),
                         group_bytes: 0,
                     });
+                }
+                Next::OneRow(..) => {
+                    return Err(WcolError::new(
+                        ErrorClass::Refused,
+                        "a SELECT without FROM has no Parquet export",
+                    ))
                 }
                 Next::Query(answers, places) => (answers, places),
             };
@@ -423,6 +429,8 @@ enum Next {
     Pick(ExecutionPlan, Vec<ResultColumn>, u64),
     /// A late read's last graph, which reads the picked rows back.
     ReadBack(ExecutionPlan, Vec<ResultColumn>),
+    /// The one row of a query without FROM, which reads nothing ([`one_row`]).
+    OneRow(ExecutionPlan, Vec<ResultColumn>),
     /// The query, in one graph for the caller to plan, its nested queries answered, over the
     /// objects at `places` among the job's.
     Query(Vec<Answer>, Range<usize>),
@@ -446,6 +454,9 @@ fn next_graph(
             return Ok(Next::Subquery(exec, columns, group_bytes))
         }
     };
+    if let Some((exec, columns)) = one_row(sql, &answers)? {
+        return Ok(Next::OneRow(exec, columns));
+    }
     let sql = Sql {
         text: sql,
         answers: &answers,

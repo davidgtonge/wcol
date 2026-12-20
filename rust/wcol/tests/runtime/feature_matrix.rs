@@ -155,9 +155,9 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
     (
         "randomized ClickBench queries with UNION, INTERSECT or EXCEPT, besides the above",
         &[
-            "Ra010", "Ra012", "Ra017", "Ra025", "Ra038", "Ra044", "Ra050", "Ra066", "Ra082",
-            "Ra088", "Ra098", "Rb003", "Rb007", "Rb012", "Rb025", "Rb029", "Rb040", "Rb056",
-            "Rb067", "Rb087", "Rb092", "Rb098",
+            "Ra010", "Ra012", "Ra025", "Ra044", "Ra050", "Ra066", "Ra082", "Ra088", "Ra098",
+            "Rb003", "Rb007", "Rb012", "Rb029", "Rb040", "Rb056", "Rb067", "Rb087", "Rb092",
+            "Rb098",
         ],
     ),
 ];

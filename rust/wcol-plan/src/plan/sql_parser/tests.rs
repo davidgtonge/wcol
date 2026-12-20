@@ -904,9 +904,9 @@ fn parse_set_operations() {
     assert!(parse_sql_v0("SELECT k FROM t LIMIT 1 EXCEPT SELECT k FROM u").is_err());
 }
 
-/// `[NOT] EXISTS (query)` is a predicate, NOT folded into it; a SELECT without FROM is refused.
+/// `[NOT] EXISTS (query)` is a predicate, NOT folded into it; a SELECT without FROM reads one row.
 #[test]
-fn parse_exists_and_no_from() {
+fn parse_exists_and_one_row() {
     let q = parse_sql_v0(
         "SELECT k FROM t WHERE NOT EXISTS (SELECT 1 FROM u WHERE u.k = t.k) \
          AND EXISTS (SELECT 1 FROM v)",
@@ -918,6 +918,7 @@ fn parse_exists_and_no_from() {
     assert!(matches!(**left, Expr::Exists { negated: true, .. }));
     assert!(matches!(**right, Expr::Exists { negated: false, .. }));
     assert!(parse_sql_v0("SELECT k FROM t WHERE EXISTS (1)").is_err());
-    let err = parse_sql_v0("SELECT (SELECT COUNT(*) FROM t) AS n").unwrap_err();
-    assert!(err.msg.contains("without FROM"), "{}", err.msg);
+    let q = parse_sql_v0("SELECT (SELECT COUNT(*) FROM t) AS n ORDER BY n").unwrap();
+    assert_eq!(q.from.source, Source::OneRow);
+    assert_eq!(q.select[0].alias, Some(Ident("n")));
 }

@@ -1237,9 +1237,12 @@ fn next_size(part: Part, have: usize, most: usize) -> usize {
 
 /// Ask the host for the bytes to grow the table's `part`, which ran out, to its [`next_size`],
 /// or past the config's size, to double: in a rebuild, when the room is likely to hold the
-/// partition ([`spill::projected`]), and before the receiving reducer's first spill; or to the
-/// largest size short of it that the table and `ws.order` hold in [`table_room`]. Spill when it
-/// cannot grow, and only a spill makes room.
+/// partition ([`spill::projected`]), and before the receiving reducer's first spill while its
+/// finds pay for a larger table ([`bypass::pays`]); or to the largest size short of it that the
+/// table and `ws.order` hold in [`table_room`]. Spill when it cannot grow, and only a spill makes
+/// room. A filling whose rows mostly bring new keys spills at the config's size, near the cache,
+/// and its partitions are rebuilt there: finding their groups in a larger table, out of cache,
+/// costs more than carrying them to the rebuild.
 /// A part past the config's size counts the others at least at theirs: it grows into room past
 /// the whole table at the config's size, never into room the others have yet to take, so a
 /// table that grew and one opened at full size grow alike.
@@ -1248,7 +1251,9 @@ fn ask_to_grow(r: &mut Reducer, part: Part) -> Result<(), Error> {
     let past = have >= most
         && match r.phase {
             Phase::Rebuilding => true,
-            _ => receiving_room(r) > r.dims.most_held,
+            _ => {
+                receiving_room(r) > r.dims.most_held && bypass::pays(r.intake, bypass::RECEIVING)
+            }
         };
     let to = match past {
         true => have.saturating_mul(2),
@@ -1300,7 +1305,8 @@ fn table_room(r: &Reducer, temporary: usize) -> Result<usize, Error> {
 
 /// The most bytes a receiving table and `ws.order` may hold: [`most_held`], the config's size,
 /// which favours a table near the cache; but before the first spill, half of what the table
-/// and the blocks share, when that is more. So a query whose groups fit them never spills, and
+/// and the blocks share, when that is more, taken only while finds pay ([`bypass::pays`]). So a
+/// query whose groups fit them and repeat never spills, and
 /// one whose groups do not still keeps its first spill in memory, as a spill writes fewer bytes
 /// than the table holds; that spill gives back what the table held past [`most_held`]
 /// ([`give_back`]).

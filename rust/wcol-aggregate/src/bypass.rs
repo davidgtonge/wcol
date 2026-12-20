@@ -21,8 +21,11 @@
 use crate::table::Find;
 
 /// A reducer's receiving filling that saves under one byte in this many has the next fillings
-/// append: 1%. What it appends it spills, and a rebuild combines it again.
-pub(crate) const RECEIVING: u64 = 100;
+/// append: a half. What it appends it spills, and a rebuild combines it again in a table near
+/// the cache: a key found while receiving is found in a table its worker shares with many
+/// reducers, mostly out of cache, so it pays only when most rows find their group. Such a
+/// filling also stops the table growing past its preferred size ([`pays`]).
+pub(crate) const RECEIVING: u64 = 2;
 
 /// Fillings appended before one finds groups by key again.
 const APPENDED: u32 = 8;
@@ -54,11 +57,19 @@ impl Intake {
 /// one byte in `saves_under`.
 pub(crate) fn next(filled: Intake, saves_under: u64) -> Intake {
     match filled {
-        Intake::ByKey { brought, saved } if saved.saturating_mul(saves_under) < brought => {
-            Intake::Append { more: APPENDED - 1 }
-        }
+        Intake::ByKey { .. } if !pays(filled, saves_under) => Intake::Append { more: APPENDED - 1 },
         Intake::Append { more } if more > 0 => Intake::Append { more: more - 1 },
         Intake::ByKey { .. } | Intake::Append { .. } => Intake::FIRST,
+    }
+}
+
+/// Whether a filling finding groups by key saves, so far, at least one byte in `saves_under` of
+/// those its rows brought. One that does not, or that appends, has no reason to grow its table
+/// past its preferred size: it spills there instead.
+pub(crate) fn pays(filling: Intake, saves_under: u64) -> bool {
+    match filling {
+        Intake::ByKey { brought, saved } => saved.saturating_mul(saves_under) >= brought,
+        Intake::Append { .. } => false,
     }
 }
 
@@ -90,20 +101,29 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_filling_saving_under_one_percent_appends_the_next_eight_then_measures_again() {
+    fn a_filling_saving_under_half_appends_the_next_eight_then_measures_again() {
         let by_key = |brought, saved| Intake::ByKey { brought, saved };
-        let mut i = next(by_key(10_000, 99), RECEIVING);
+        let mut i = next(by_key(10_000, 4_999), RECEIVING);
         let mut appended = 0;
         while i.find() == Find::Append {
             appended += 1;
             i = next(i, RECEIVING);
         }
         assert_eq!((appended, i), (APPENDED, Intake::FIRST));
-        assert_eq!(next(by_key(10_000, 100), RECEIVING), Intake::FIRST);
+        assert_eq!(next(by_key(10_000, 5_000), RECEIVING), Intake::FIRST);
         assert_eq!(next(Intake::FIRST, RECEIVING), Intake::FIRST);
         // Another threshold: a tenth.
         assert_eq!(next(by_key(10_000, 999), 10).find(), Find::Append);
         assert_eq!(next(by_key(10_000, 1_000), 10), Intake::FIRST);
+    }
+
+    #[test]
+    fn only_a_filling_whose_finds_save_its_share_pays_for_a_larger_table() {
+        let by_key = |brought, saved| Intake::ByKey { brought, saved };
+        assert!(pays(by_key(10_000, 5_000), RECEIVING));
+        assert!(!pays(by_key(10_000, 4_999), RECEIVING));
+        assert!(pays(Intake::FIRST, RECEIVING));
+        assert!(!pays(Intake::Append { more: 3 }, RECEIVING));
     }
 
     #[test]

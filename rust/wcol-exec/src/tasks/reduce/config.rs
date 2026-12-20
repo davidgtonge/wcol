@@ -47,6 +47,13 @@ const MIN_TARGET: u64 = 64 * 1024;
 /// than one table taking the whole target and spilling to files. Before its first spill the
 /// table may grow past its part, into half of the target, so groups that fit there never spill.
 const TABLE_PART: u64 = 4;
+/// The most bytes a reducer's table prefers, however large its target: about a core's
+/// second-level cache. A worker serves many reducers a frame at a time, so a larger table is
+/// probed out of cache; a reducer whose groups outgrow this partitions them into blocks in
+/// memory, the rest of its target, and rebuilds each partition in a table this size, in cache.
+/// A rebuild may still grow past it rather than split a partition, and a receiving table whose
+/// finds pay grows past it as before (`wcol-aggregate`'s `bypass`).
+const PREFERRED_TABLE: u64 = 2 * 1024 * 1024;
 
 /// A task's spill budget when `budget_share` tasks share its isolate's memory. The runtime can
 /// place several Durable Objects in one isolate; the planned budget assumes the isolate is the
@@ -168,18 +175,27 @@ pub(crate) fn sized_config(
 }
 
 /// A target's table, its groups and arenas, and the blocks in memory it leaves: the table the
-/// largest whose bytes fit a [`TABLE_PART`] of `target`, its groups counted at their narrowest
-/// states (a table whose columns widen holds fewer in the same bytes), and at least
-/// [`MIN_TARGET`]'s; the blocks the rest of `target`, at most the other parts' worth of the
-/// table. So the most a target can be, which a native host lowers to a share
-/// ([`share_target`]), gives blocks no larger than its table, whose groups `table_size` bounds.
+/// largest whose bytes fit a [`TABLE_PART`] of `target`, at most [`PREFERRED_TABLE`], its groups
+/// counted at their narrowest states (a table whose columns widen holds fewer in the same
+/// bytes), and at least [`MIN_TARGET`]'s; the blocks the rest of `target`, at most what the
+/// table leaves of every part's worth of the table a [`TABLE_PART`] buys. So the most a target
+/// can be, which a native host lowers to a share ([`share_target`]), gives blocks no larger
+/// than that, whose groups `table_size` bounds.
 fn split(schema: &Schema, target: u64) -> Result<((usize, usize, usize), usize), ConfigError> {
     let part = (target / TABLE_PART).max(MIN_TARGET);
     let bytes = |g, k, s| target_bytes(schema, g, k, s);
     let (groups, key_bytes, sketch_bytes) = table_size(schema, as_usize(part), bytes);
+    // A table and its blocks hold at most every part of the table a part buys: what a table
+    // smaller than that leaves goes to the blocks.
+    let whole = target_bytes(schema, groups, key_bytes, sketch_bytes)?
+        .saturating_mul(TABLE_PART as usize);
+    let preferred = PREFERRED_TABLE.max(MIN_TARGET);
+    let (groups, key_bytes, sketch_bytes) = match part > preferred {
+        true => table_size(schema, as_usize(preferred), bytes),
+        false => (groups, key_bytes, sketch_bytes),
+    };
     let table = target_bytes(schema, groups, key_bytes, sketch_bytes)?;
-    let others = table.saturating_mul(TABLE_PART as usize - 1);
-    let blocks = as_usize(target).saturating_sub(table).min(others);
+    let blocks = as_usize(target).min(whole).saturating_sub(table);
     Ok(((groups, key_bytes, sketch_bytes), blocks))
 }
 

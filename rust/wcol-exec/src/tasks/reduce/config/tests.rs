@@ -251,7 +251,7 @@ fn the_table_is_the_largest_that_fits_its_part_of_the_shared_target_and_blocks_t
             let narrowest = s.state_bytes(Widths::Narrowest);
             table::bytes_for(groups, keys, sketches, narrowest, s.packing()).unwrap()
         };
-        let part = target / TABLE_PART as usize;
+        let part = (target / TABLE_PART as usize).min(PREFERRED_TABLE as usize);
         let held = table(c.groups, c.key_bytes, c.sketch_bytes);
         assert!(held <= part);
         let next_keys = key_bytes(s, c.groups + 1);
@@ -259,7 +259,10 @@ fn the_table_is_the_largest_that_fits_its_part_of_the_shared_target_and_blocks_t
         let next_sketches =
             ((c.groups + 1) * s.sketches() * SKETCH_BYTES).max(2 * s.max_sketch_bytes());
         assert!(table(c.groups + 1, next_keys, next_sketches) > part);
-        assert_eq!(c.block_memory, (target - held).min(3 * held));
+        // Blocks take the rest, at most what this table leaves of four of the table a quarter
+        // buys: at least three of this table, which is that one or smaller.
+        let rest = target - held;
+        assert!(c.block_memory <= rest && c.block_memory >= rest.min(3 * held));
         assert!(c.key_bytes >= s.max_key_bytes() && c.sketch_bytes >= s.max_sketch_bytes());
         assert_eq!(c.sketch_bytes > 0, s.sketches() > 0);
         assert!(Reducer::new(c).is_ok());
@@ -309,11 +312,9 @@ fn a_share_sizes_the_largest_table_whose_growth_fits_it_its_move_apart() {
                 target_bytes(&c.schema, g, k, s).unwrap()
             };
             let (table, rest) = (table_of(&sized), shared.target as usize - table_of(&sized));
-            assert_eq!(
-                sized.block_memory,
-                rest.min(3 * table),
-                "{group_by:?}, {share}"
-            );
+            let blocks = sized.block_memory;
+            let within = blocks <= rest && blocks >= rest.min(3 * table);
+            assert!(within, "{group_by:?}, {share}");
             let next = with_groups(&sized, sized.groups + 1);
             let next = Config {
                 block_memory: 3 * table_of(&next),

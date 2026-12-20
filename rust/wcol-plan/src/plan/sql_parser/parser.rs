@@ -625,9 +625,17 @@ impl<'a> Parser<'a> {
         parsed
     }
 
-    // Pratt parser of + and -, then * and /, which bind tighter (left-assoc)
+    // Pratt parser of ||, then + and -, then *, / and %, each binding tighter (left-assoc); a
+    // cast `::` binds tighter still.
     fn parse_binary(&mut self, min_bp: u8) -> PResult<Expr<'a>> {
         let mut lhs = self.parse_primary()?;
+        while self.eat(TokKind::DoubleColon)? {
+            self.grow()?;
+            lhs = Expr::Cast {
+                expr: Box::new(lhs),
+                to: self.parse_type()?,
+            };
+        }
 
         loop {
             let (op, l_bp, r_bp) = match self.cur.kind {
@@ -635,6 +643,8 @@ impl<'a> Parser<'a> {
                 TokKind::Minus => (BinOp::Sub, 1, 2),
                 TokKind::Star => (BinOp::Mul, 3, 4),
                 TokKind::Slash => (BinOp::Div, 3, 4),
+                TokKind::Percent => (BinOp::Rem, 3, 4),
+                TokKind::Concat => (BinOp::Concat, 0, 1),
                 _ => break,
             };
             if l_bp < min_bp {
@@ -674,6 +684,13 @@ impl<'a> Parser<'a> {
                 // `DATE 'YYYY-MM-DD'` is its string, which a date column reads as a date.
                 if id.0.eq_ignore_ascii_case("date") && self.cur.kind == TokKind::Str {
                     return self.parse_primary();
+                }
+                if id.0.eq_ignore_ascii_case("cast") && self.eat(TokKind::LParen)? {
+                    let expr = Box::new(self.parse_expr_bp(0)?);
+                    self.expect(TokKind::KwAs)?;
+                    let to = self.parse_type()?;
+                    self.expect(TokKind::RParen)?;
+                    return Ok(Expr::Cast { expr, to });
                 }
                 if self.cur.kind == TokKind::LParen {
                     self.bump()?;
@@ -810,6 +827,15 @@ impl<'a> Parser<'a> {
             distinct,
             arg: Box::new(arg),
         })
+    }
+
+    /// A type's name, its first word: `DOUBLE PRECISION` is `DOUBLE`.
+    fn parse_type(&mut self) -> PResult<Ident<'a>> {
+        let name = self.parse_ident()?;
+        if name.0.eq_ignore_ascii_case("double") {
+            self.eat_ident_word("precision")?;
+        }
+        Ok(name)
     }
 
     /// `CASE WHEN p THEN x ... [ELSE y] END`, from its `CASE`.

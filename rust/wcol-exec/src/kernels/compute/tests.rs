@@ -1,5 +1,69 @@
 use super::*;
-use wcol_data::{DictionaryValues, Entry};
+use crate::program::compute::ArithOp;
+use wcol_data::{utf8_span, DictionaryValues, Entry};
+
+/// Batches of up to `batch_rows` rows, of text and dictionaries far within their room.
+pub(super) fn limits(batch_rows: usize) -> Limits {
+    Limits {
+        batch_rows,
+        dictionary_bytes: 1 << 20,
+        text_bytes: 1 << 20,
+    }
+}
+
+/// Xorshift: random enough for property tests, and the same each run.
+pub(super) struct Rng(pub(super) u64);
+
+impl Rng {
+    pub(super) fn below(&mut self, n: u64) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0 % n
+    }
+}
+
+pub(super) fn text_column(
+    column: u32,
+    offsets: &'static [u32],
+    bytes: &'static [u8],
+    nulls: &'static [u8],
+) -> WcolColumn<'static> {
+    WcolColumn::Utf8 {
+        column,
+        offsets,
+        lengths: None,
+        bytes,
+        nulls,
+    }
+}
+
+pub(super) fn strings(column: &WcolColumn<'_>) -> Vec<Option<String>> {
+    let string = |bytes: &[u8]| String::from_utf8(bytes.to_vec()).unwrap();
+    match *column {
+        WcolColumn::Utf8 {
+            offsets,
+            lengths,
+            bytes,
+            nulls,
+            ..
+        } => (0..nulls.len())
+            .map(|row| (nulls[row] != 0).then(|| string(utf8_span(offsets, lengths, bytes, row))))
+            .collect(),
+        WcolColumn::DictId {
+            ids,
+            nulls,
+            dictionary,
+            ..
+        } => (0..nulls.len())
+            .map(|row| {
+                let entries = dictionary.as_entries();
+                (nulls[row] != 0).then(|| string(entries.bytes(ids[row] as usize).unwrap()))
+            })
+            .collect(),
+        ref other => panic!("{other:?}"),
+    }
+}
 
 /// A batch of an INT32 column 0, an INT64 column 1, and a text column 2 of dictionary ids.
 fn columns<'a>(
@@ -59,6 +123,15 @@ fn ints(column: &WcolColumn<'_>) -> Vec<Option<i64>> {
     }
 }
 
+fn arith(op: ArithOp, left: u32, right: u32) -> ColumnExpr {
+    ColumnExpr::Arith {
+        op,
+        left,
+        right,
+        of: Type::Int,
+    }
+}
+
 fn computed(id: u32, expr: ColumnExpr) -> Computed {
     Computed { id, expr }
 }
@@ -83,27 +156,15 @@ fn each_expression_computes_its_rows_and_a_dictionary_once_an_entry() {
         columns: &columns,
     };
     let exprs = [
-        computed(10, ColumnExpr::Constant(1)),
-        computed(
-            11,
-            ColumnExpr::AddInt {
-                column: 0,
-                delta: -1,
-            },
-        ),
+        computed(10, ColumnExpr::Constant(Value::Int(1))),
+        computed(11, arith(ArithOp::Sub, 0, 10)),
         computed(12, ColumnExpr::TruncMinute { seconds: 1 }),
         computed(13, ColumnExpr::MinuteOfHour { seconds: 1 }),
         computed(14, ColumnExpr::ByteLength { text: 2 }),
-        // One computed column read by another: the start of the minute, plus a minute.
-        computed(
-            15,
-            ColumnExpr::AddInt {
-                column: 12,
-                delta: 60,
-            },
-        ),
+        // One computed column read by another: the start of the minute, plus a second.
+        computed(15, arith(ArithOp::Add, 12, 10)),
     ];
-    let mut computing = Computing::open(&exprs, &[], |id| id < 3, 4).unwrap();
+    let mut computing = Computing::open(&exprs, &[], |id| id < 3, limits(4)).unwrap();
     computing.fill(&batch, None).unwrap();
     let got: Vec<_> = computing
         .with(&batch, |lent| {
@@ -119,7 +180,7 @@ fn each_expression_computes_its_rows_and_a_dictionary_once_an_entry() {
             vec![some(3_540), some(-60), none, some(7_260)],
             vec![some(59), some(59), none, some(1)],
             vec![some(5), some(2), none, some(0)],
-            vec![some(3_600), some(0), none, some(7_320)],
+            vec![some(3_541), some(-59), none, some(7_261)],
         ]
     );
     let derived = computing.with(&batch, |lent| match lent.columns[7] {
@@ -147,19 +208,16 @@ fn an_overflow_fails_only_on_a_kept_row() {
         dict_scope: 0,
         columns: &columns,
     };
-    let exprs = [computed(
-        9,
-        ColumnExpr::AddInt {
-            column: 0,
-            delta: -1,
-        },
-    )];
-    let mut computing = Computing::open(&exprs, &[], |id| id < 3, 4).unwrap();
+    let exprs = [
+        computed(9, ColumnExpr::Constant(Value::Int(1))),
+        computed(10, arith(ArithOp::Sub, 0, 9)),
+    ];
+    let mut computing = Computing::open(&exprs, &[], |id| id < 3, limits(4)).unwrap();
     // Row 0 overflows INT32; row 2 would, but it is NULL.
     let error = computing.fill(&batch, None).unwrap_err();
     assert!(error.contains("row 0"), "{error}");
     computing.fill(&batch, Some(&[0b1110])).unwrap();
-    let sums = computing.with(&batch, |lent| Ok(ints(&lent.columns[3])));
+    let sums = computing.with(&batch, |lent| Ok(ints(&lent.columns[4])));
     assert_eq!(sums.unwrap()[1..], [Some(4), None, Some(0)]);
 }
 
@@ -184,18 +242,13 @@ fn a_minute_past_int64_fails_and_a_wide_integer_widens() {
     let wide = 3_000_000_000;
     let exprs = [
         computed(9, ColumnExpr::TruncMinute { seconds: 1 }),
-        computed(
-            10,
-            ColumnExpr::AddInt {
-                column: 0,
-                delta: wide,
-            },
-        ),
+        computed(10, ColumnExpr::Constant(Value::Int(wide))),
+        computed(11, arith(ArithOp::Add, 0, 10)),
     ];
-    let mut computing = Computing::open(&exprs, &[], |id| id < 3, 4).unwrap();
+    let mut computing = Computing::open(&exprs, &[], |id| id < 3, limits(4)).unwrap();
     let error = computing.fill(&batch, None).unwrap_err();
     assert!(
-        error.contains("column 9 overflows INT64 at row 0"),
+        error.contains("column 9 overflows its type at row 0"),
         "{error}"
     );
     computing.fill(&batch, Some(&[0b1110])).unwrap();
@@ -205,7 +258,7 @@ fn a_minute_past_int64_fails_and_a_wide_integer_widens() {
     let got = got.unwrap();
     assert_eq!(got[0][1..], [Some(0), Some(60), Some(-120)]);
     let sums = [i64::from(i32::MAX) + wide, wide, wide - 1, wide];
-    assert_eq!(got[1], sums.map(Some));
+    assert_eq!(got[2], sums.map(Some));
 }
 
 /// A text column's length is its characters (code points), and its strlen its bytes, over
@@ -228,7 +281,7 @@ fn a_length_counts_characters_and_a_strlen_bytes() {
             computed(9, ColumnExpr::CharLength { text: 2 }),
             computed(10, ColumnExpr::ByteLength { text: 2 }),
         ];
-        let mut computing = Computing::open(&exprs, &[], |id| id == 2, 6).unwrap();
+        let mut computing = Computing::open(&exprs, &[], |id| id == 2, limits(6)).unwrap();
         let columns = [column];
         let batch = WcolBatch {
             row_count: 6,
@@ -299,18 +352,12 @@ fn a_length_counts_characters_and_a_strlen_bytes() {
 #[test]
 fn a_computed_column_reads_only_what_comes_before_it() {
     let later = [
-        computed(
-            5,
-            ColumnExpr::AddInt {
-                column: 6,
-                delta: 1,
-            },
-        ),
-        computed(6, ColumnExpr::Constant(0)),
+        computed(5, ColumnExpr::Floor { column: 6 }),
+        computed(6, ColumnExpr::Constant(Value::Int(0))),
     ];
-    assert!(Computing::open(&later, &[], |id| id == 0, 8).is_err());
-    let taken = [computed(0, ColumnExpr::Constant(0))];
-    assert!(Computing::open(&taken, &[], |id| id == 0, 8).is_err());
+    assert!(Computing::open(&later, &[], |id| id == 0, limits(8)).is_err());
+    let taken = [computed(0, ColumnExpr::Constant(Value::Int(0)))];
+    assert!(Computing::open(&taken, &[], |id| id == 0, limits(8)).is_err());
 }
 
 #[test]

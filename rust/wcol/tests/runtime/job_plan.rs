@@ -841,15 +841,95 @@ fn full_hits_distinct_exchange_keys() {
     ));
 }
 
+/// A pick graph's root frames of ten rows of `row_id_column`, one in each of ten row groups
+/// spread over the full hits file.
+fn ten_picks(row_id_column: u32) -> Vec<u8> {
+    use wcol_data::{OwnedWcolBatch, RowBatchWcsEgress};
+    use wcol_exec::program::row_id::{row_id, RowPosition};
+    let ids: Vec<i64> = (0..10u32)
+        .map(|index| {
+            let row_group = index * 20;
+            let row = u64::from(index);
+            row_id(RowPosition {
+                source: 0,
+                row_group,
+                row,
+            })
+            .unwrap()
+        })
+        .collect();
+    let mut batch = OwnedWcolBatch::empty();
+    batch.push_i64_column(row_id_column, ids.clone(), vec![1; ids.len()]);
+    batch.set_row_count(ids.len()).unwrap();
+    let mut egress = RowBatchWcsEgress::new();
+    egress.push_batch(batch).unwrap();
+    egress.push_end().unwrap();
+    egress.drain_to_vec().unwrap()
+}
+
+/// Every ClickBench query plans within 256 MiB on four threads on the full hits footer: the
+/// host's budget in the job body (`memoryBytes`) sizes the reducers and scans, so every task's
+/// floor and the host's structures fit it at once. Q23's read-back is planned from ten picks.
+#[test]
+#[ignore = "needs data/hits.footer.bin (full ClickBench footer, gitignored)"]
+fn full_hits_plans_within_256_mib() {
+    use serde_json::Map;
+    use std::sync::Arc;
+    use wcol::native_job::{json_body as native_body, plan};
+    const MEMORY: u64 = 256 << 20;
+    let footer = Arc::new(full_hits_footer());
+    let tsv = std::fs::read_to_string(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../scripts/clickbench-queries.tsv"),
+    )
+    .unwrap();
+    let clickbench = |label: &str| {
+        let number = label.strip_prefix('Q').and_then(|n| n.parse::<u32>().ok());
+        number.is_some_and(|n| n < 43)
+    };
+    let mut planned = 0;
+    for (label, sql) in tsv.lines().filter_map(|line| line.split_once('\t')) {
+        if !clickbench(label) {
+            continue;
+        }
+        let sql = sql.trim().trim_end_matches(';');
+        let body = native_body("hits", sql, 100_000, Some(MEMORY), &Map::new());
+        let request = PlanRequest {
+            max_nodes: 4,
+            batch_rows: 32_768,
+            body: &body,
+            footers: vec![Arc::clone(&footer)],
+            min_bytes_per_node: None,
+            hash_reducers: None,
+        };
+        let graphs = match plan(&request).unwrap_or_else(|err| panic!("{label}: {err}")) {
+            JobPlan::Json { exec, .. } => vec![exec],
+            JobPlan::StepJson { exec, columns, .. } => {
+                let picked = ten_picks(columns[0].column);
+                let Ok(JobPlan::Json { exec: read, .. }) = plan_next(&request, &[&picked]) else {
+                    panic!("{label}: the read-back is not the job's last graph");
+                };
+                vec![exec, read]
+            }
+            _ => panic!("{label}: not a JSON job"),
+        };
+        for exec in graphs
+            .iter()
+            .filter(|exec| matches!(exec, ExecutionPlan::Graph { .. }))
+        {
+            check_budget(exec, Threads::new(4), MEMORY)
+                .unwrap_or_else(|err| panic!("{label}: {err}"));
+        }
+        planned += 1;
+    }
+    assert_eq!(planned, 43);
+}
+
 /// Q23 prints all 105 columns of its ten rows: on the full hits footer it picks rows from
 /// URL and EventTime alone, then reads the rest back in column groups. Q24–Q26 print one
 /// column and stay one pass.
 #[test]
 #[ignore = "needs data/hits.footer.bin (full ClickBench footer, gitignored)"]
 fn full_hits_wide_topk_reads_rows_late() {
-    use wcol_data::OwnedWcolBatch;
-    use wcol_data::RowBatchWcsEgress;
-    use wcol_exec::program::row_id::{row_id, RowPosition};
     use wcol_plan::plan::late_rows::{plan_late_pick, plan_late_read, LateOutput};
     use wcol_plan::plan::PhysicalPlannerConfig;
     let footer = full_hits_footer();
@@ -881,23 +961,7 @@ fn full_hits_wide_topk_reads_rows_late() {
         );
     }
     // Ten winners in the largest row groups: each read-back scan stays near its budget.
-    let ids: Vec<i64> = (0..10u32)
-        .map(|index| {
-            row_id(RowPosition {
-                source: 0,
-                row_group: index * 20,
-                row: u64::from(index),
-            })
-            .unwrap()
-        })
-        .collect();
-    let mut batch = OwnedWcolBatch::empty();
-    batch.push_i64_column(row_id_column, ids.clone(), vec![1; ids.len()]);
-    batch.set_row_count(ids.len()).unwrap();
-    let mut egress = RowBatchWcsEgress::new();
-    egress.push_batch(batch.clone()).unwrap();
-    egress.push_end().unwrap();
-    let picked = egress.drain_to_vec().unwrap();
+    let picked = ten_picks(row_id_column);
     let (ExecutionPlan::Graph { tasks, edges, .. }, columns) =
         plan_late_read(q24, &objects, &picked, 1024, &config, LateOutput::Rows).unwrap()
     else {

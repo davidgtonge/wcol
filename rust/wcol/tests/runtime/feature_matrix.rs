@@ -1,7 +1,8 @@
 //! The feature matrix: every case of `tests/fixtures/features/cases.jsonl`, a query over a small
 //! file beside it, a vendored DuckDB test file or the 500k ClickBench sample (as table `hits`),
-//! run on one thread over one scan and on four threads over four. On both it must end as
-//! expected, or the test fails:
+//! then every query of two randomized ClickBench runs (`random-clickbench.jsonl`, as written, with
+//! their source), run on one thread over one scan and on four threads over four. On both it must
+//! end as expected, or the test fails:
 //!
 //! - **match**: DuckDB's answer, cached in `answers.jsonl` (`scripts/feature-matrix-answers.ts`
 //!   rewrites it), under the ClickBench oracle's rules: rows in order where the query orders
@@ -16,6 +17,9 @@
 //! A case listed where it no longer ends fails too, so a list cannot go stale: a gap that now
 //! matches DuckDB leaves [`KNOWN_GAPS`]. A panic or an error of another class never passes;
 //! the cases that fail so today are not run ([`NOT_RUN`]), each with its issue.
+//!
+//! It prints where each randomized query stopped on one thread ([`Stage`]): parsing, the logical
+//! plan, the physical plan, execution, or its answer, matched or not.
 
 #[path = "../common/jobs.rs"]
 mod jobs;
@@ -27,7 +31,7 @@ use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::mpsc;
 use std::time::Duration;
 
-use jobs::{table_answer, FileRun};
+use jobs::{staged_answer, Failed, FileRun};
 use serde::Deserialize;
 use serde_json::Value;
 use wcol::run_native::{Executor, Order, Threads};
@@ -44,31 +48,25 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
     ),
     ("LIKE with ESCAPE", &["F41"]),
     (
-        "arithmetic but a column plus an integer",
-        &[
-            "E02", "E03", "E04", "E05", "E41", "F14", "F15", "F16", "F17", "F18", "A45", "O03",
-        ],
+        "arithmetic in WHERE, a row query or its order",
+        &["E02", "F14", "F15", "F16", "F17", "F18", "O03"],
     ),
     (
         "text functions, and text expressions in WHERE or a row query",
         &[
-            "E10", "E11", "E12", "E14", "E15", "E16", "E17", "E18", "E19", "F50", "F51", "F52",
-            "F53", "F54", "F55",
+            "E14", "E15", "E16", "E17", "E18", "F50", "F51", "F52", "F53", "F54", "F55",
         ],
     ),
     (
         "date and time functions and literals",
         &["E29", "E30", "E31", "E32", "F59", "F60", "F61", "F62"],
     ),
-    ("casts", &["E33", "F63", "F64"]),
+    ("casts in WHERE", &["F63", "F64"]),
     (
         "coalesce, nullif, hash and abs",
         &["E25", "E26", "E34", "E42"],
     ),
-    (
-        "CASE beyond one WHEN giving text",
-        &["E21", "E22", "E24", "F56"],
-    ),
+    ("CASE in its simple form, and in WHERE", &["E24", "F56"]),
     (
         "aggregates WCOL lacks, FILTER, and SUM or AVG of DISTINCT",
         &[
@@ -78,7 +76,7 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
     ),
     (
         "COUNT(DISTINCT) of more than one column",
-        &["A06", "A08", "A09", "A49"],
+        &["A06", "A08", "A09", "A49", "Ra075", "Rb032", "Rb051"],
     ),
     ("approx_count_distinct of text", &["A25", "A25b", "A25d"]),
     ("a constant or NULL selected", &["E09", "T12", "S19"]),
@@ -126,6 +124,52 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
         "a text range or a text NOT IN the scan's fused filter does not run",
         &["F12", "F12b", "F31", "F31b", "F31c", "F31d"],
     ),
+    (
+        "randomized ClickBench queries of scalar expressions alone: comparisons of text, \
+         expressions of keys, floats in CASE, and predicates of expressions in WHERE",
+        &["Rb057", "Rb074", "Rb100"],
+    ),
+    (
+        "randomized ClickBench queries that read a CTE or derived table that groups or limits its \
+         rows (multi-stage aggregation), besides scalar expressions",
+        &[
+            "Ra016", "Ra019", "Ra032", "Ra057", "Ra073", "Ra090", "Rb016", "Rb042", "Rb082",
+            "Rb085", "Rb089", "Rb099",
+        ],
+    ),
+    (
+        "randomized ClickBench queries with window functions, besides the above",
+        &[
+            "Ra008", "Ra014", "Ra026", "Ra033", "Ra039", "Ra040", "Ra045", "Ra049", "Ra051",
+            "Ra060", "Ra064", "Ra065", "Ra070", "Ra078", "Ra081", "Ra086", "Ra092", "Ra096",
+            "Ra100", "Rb006", "Rb010", "Rb011", "Rb014", "Rb024", "Rb031", "Rb036", "Rb037",
+            "Rb041", "Rb044", "Rb046", "Rb052", "Rb060", "Rb062", "Rb065", "Rb066", "Rb072",
+            "Rb073", "Rb078", "Rb079", "Rb081", "Rb084", "Rb088", "Rb090", "Rb096", "Rb097",
+        ],
+    ),
+    (
+        "randomized ClickBench queries with joins, or IN, EXISTS or scalar subqueries, besides the \
+         above",
+        &[
+            "Ra001", "Ra003", "Ra004", "Ra006", "Ra007", "Ra009", "Ra011", "Ra013", "Ra015",
+            "Ra018", "Ra021", "Ra022", "Ra023", "Ra027", "Ra028", "Ra029", "Ra034", "Ra035",
+            "Ra036", "Ra041", "Ra046", "Ra047", "Ra053", "Ra056", "Ra058", "Ra062", "Ra067",
+            "Ra068", "Ra071", "Ra074", "Ra076", "Ra077", "Ra079", "Ra080", "Ra085", "Ra087",
+            "Ra091", "Rb001", "Rb002", "Rb004", "Rb005", "Rb008", "Rb009", "Rb013", "Rb017",
+            "Rb018", "Rb019", "Rb022", "Rb023", "Rb027", "Rb028", "Rb030", "Rb033", "Rb034",
+            "Rb039", "Rb048", "Rb049", "Rb053", "Rb054", "Rb058", "Rb059", "Rb061", "Rb068",
+            "Rb069", "Rb075", "Rb076", "Rb080", "Rb086", "Rb094", "Rb095",
+        ],
+    ),
+    (
+        "randomized ClickBench queries with UNION, INTERSECT or EXCEPT, besides the above",
+        &[
+            "Ra005", "Ra010", "Ra012", "Ra017", "Ra020", "Ra025", "Ra030", "Ra038", "Ra044",
+            "Ra050", "Ra066", "Ra072", "Ra082", "Ra088", "Ra098", "Rb003", "Rb007", "Rb012",
+            "Rb015", "Rb020", "Rb025", "Rb029", "Rb035", "Rb040", "Rb045", "Rb056", "Rb067",
+            "Rb087", "Rb092", "Rb098",
+        ],
+    ),
 ];
 
 /// Cases of pages a build decodes only with one of `wcol-parquet`'s codec features, a known gap
@@ -146,13 +190,24 @@ const REFUSED: &[(&str, &[&str])] = &[
 ];
 
 /// Cases WCOL answers other than DuckDB today, and why.
-const KNOWN_WRONG: &[(&str, &[&str])] = &[(
-    "DuckDB cannot read Hadoop's LZ4 framing; WCOL answers from the footer alone",
-    &["P07"],
-)];
+const KNOWN_WRONG: &[(&str, &[&str])] = &[
+    (
+        "DuckDB cannot read Hadoop's LZ4 framing; WCOL answers from the footer alone",
+        &["P07"],
+    ),
+    (
+        "the sample stores EventDate as a day number, which WCOL prints; ClickBench's DuckDB \
+         reads it as a DATE",
+        &["Rb063"],
+    ),
+];
 
 /// Cases the test does not run, each failing with an error that is not a refusal.
-const NOT_RUN: &[(&str, &[&str])] = &[];
+const NOT_RUN: &[(&str, &[&str])] = &[(
+    "a step table of COUNT(DISTINCT) beside other aggregates, read by a grouped query, fails as \
+     its task opens (\"a streaming finaliser reads one producer\"), as on main without CASE",
+    &["Ra043", "Rb043"],
+)];
 
 /// Longer than any case takes in a debug build, many times over.
 const TIMEOUT: Duration = Duration::from_secs(600);
@@ -191,6 +246,35 @@ enum Expect {
     Gap,
     Wrong,
     NotRun,
+}
+
+/// The stage of WCOL a run stopped at, or its answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Stage {
+    Parse,
+    LogicalPlan,
+    PhysicalPlan,
+    Execution,
+    Answer,
+}
+
+impl Stage {
+    /// Where an error of `failed` stopped a run: the parser names the byte it stopped at, and
+    /// the SQL planner says what of the SQL it does not support; any other refusal to plan is
+    /// the physical planner's.
+    fn of(failed: Failed, message: &str) -> Self {
+        let parsed = message
+            .rsplit_once(" at ")
+            .is_some_and(|(_, at)| !at.is_empty() && at.bytes().all(|byte| byte.is_ascii_digit()));
+        match failed {
+            Failed::Running => Stage::Execution,
+            Failed::Planning if parsed => Stage::Parse,
+            Failed::Planning if message.contains("sql is not supported by the planner") => {
+                Stage::LogicalPlan
+            }
+            Failed::Planning => Stage::PhysicalPlan,
+        }
+    }
 }
 
 /// How one run of a case ended.
@@ -255,8 +339,8 @@ fn executors() -> [(&'static str, u32, Executor); 2] {
     ]
 }
 
-/// How a run of `case` ended against DuckDB's `answer`.
-fn run(case: &Case, answer: &Answer, nodes: u32, executor: Executor) -> Ended {
+/// How a run of `case` ended against DuckDB's `answer`, and the stage it stopped at.
+fn run(case: &Case, answer: &Answer, nodes: u32, executor: Executor) -> (Stage, Ended) {
     let run = FileRun {
         table: "hits",
         batch_rows: 32_768,
@@ -265,26 +349,31 @@ fn run(case: &Case, answer: &Answer, nodes: u32, executor: Executor) -> Ended {
         budget: None,
     };
     let path = root().join(&case.file);
-    let ours = catch_unwind(AssertUnwindSafe(|| table_answer(&path, &case.sql, &run)));
-    match ours {
-        Err(_) => Ended::Failed("panicked".into()),
-        Ok(Err(err)) => match err.class() {
-            ErrorClass::Refused | ErrorClass::BadInput => Ended::Refused(err.to_string()),
-            class => Ended::Failed(format!("{class:?}: {err}")),
-        },
-        Ok(Ok(json)) => {
-            let ours: Value = serde_json::from_str(&json).unwrap();
-            let rows: Vec<Vec<Value>> = serde_json::from_value(ours["rows"].clone()).unwrap();
-            match &answer.rows {
-                None => Ended::Wrong(format!("DuckDB refuses, WCOL answers {json:.300}")),
-                Some(theirs) if same_rows(&rows, theirs, answer) => Ended::Match,
-                Some(theirs) => {
-                    let theirs = serde_json::to_string(theirs).unwrap();
-                    Ended::Wrong(format!("WCOL {json:.300}, DuckDB {theirs:.300}"))
+    let ours = catch_unwind(AssertUnwindSafe(|| staged_answer(&path, &case.sql, &run)));
+    let json = match ours {
+        Err(_) => return (Stage::Execution, Ended::Failed("panicked".into())),
+        Ok(Err((failed, err))) => {
+            let stage = Stage::of(failed, err.as_str());
+            return match err.class() {
+                ErrorClass::Refused | ErrorClass::BadInput => {
+                    (stage, Ended::Refused(err.to_string()))
                 }
-            }
+                class => (stage, Ended::Failed(format!("{class:?}: {err}"))),
+            };
         }
-    }
+        Ok(Ok(json)) => json,
+    };
+    let ours: Value = serde_json::from_str(&json).unwrap();
+    let rows: Vec<Vec<Value>> = serde_json::from_value(ours["rows"].clone()).unwrap();
+    let ended = match &answer.rows {
+        None => Ended::Wrong(format!("DuckDB refuses, WCOL answers {json:.300}")),
+        Some(theirs) if same_rows(&rows, theirs, answer) => Ended::Match,
+        Some(theirs) => {
+            let theirs = serde_json::to_string(theirs).unwrap();
+            Ended::Wrong(format!("WCOL {json:.300}, DuckDB {theirs:.300}"))
+        }
+    };
+    (Stage::Answer, ended)
 }
 
 /// Whether WCOL's rows `ours` are DuckDB's `theirs` under the oracle's rules.
@@ -362,10 +451,23 @@ fn expectation(case: &Case, answer: &Answer) -> Expect {
     })
 }
 
+/// The randomized ClickBench queries' cases, after the matrix's own.
+const RANDOMIZED: &str = "tests/fixtures/features/random-clickbench.jsonl";
+
+/// Every case, the matrix's own and then the randomized ClickBench queries, and how many are
+/// the matrix's own.
+fn cases() -> (Vec<Case>, usize) {
+    let read = |file: &str| std::fs::read_to_string(root().join(file)).unwrap();
+    let mut cases: Vec<Case> = lines(&read("tests/fixtures/features/cases.jsonl"));
+    let own = cases.len();
+    cases.extend(lines::<Case>(&read(RANDOMIZED)));
+    (cases, own)
+}
+
 #[test]
 fn every_case_ends_as_the_matrix_expects() {
-    let text = std::fs::read_to_string(root().join("tests/fixtures/features/cases.jsonl"));
-    let cases: Vec<Case> = lines(&text.unwrap());
+    let (cases, own) = cases();
+    let randomized = &cases[own..];
     let answers = answers();
     assert_eq!(
         cases.len(),
@@ -403,8 +505,10 @@ fn every_case_ends_as_the_matrix_expects() {
                 let Some((case, answer, _)) = run_cases.get(at) else {
                     break;
                 };
-                let runs = executors()
-                    .map(|(on, nodes, executor)| (on, run(case, answer, nodes, executor)));
+                let runs = executors().map(|(on, nodes, executor)| {
+                    let (stage, ended) = run(case, answer, nodes, executor);
+                    (on, stage, ended)
+                });
                 if send.send((at, runs)).is_err() {
                     break;
                 }
@@ -428,14 +532,33 @@ fn every_case_ends_as_the_matrix_expects() {
     });
 
     let mut failures = Vec::new();
+    let mut stages = Vec::new();
     for ((case, _, expect), runs) in run_cases.iter().zip(ended) {
-        for (on, ended) in runs.unwrap().iter().filter(|(_, ended)| !ended.is(*expect)) {
+        let runs = runs.unwrap();
+        if randomized.iter().any(|random| random.id == case.id) {
+            let (_, stage, ended) = &runs[0];
+            println!("{}\t{stage:?}\t{ended}", case.id);
+            stages.push((*stage, matches!(ended, Ended::Match)));
+        }
+        for (on, _, ended) in runs.iter().filter(|(.., ended)| !ended.is(*expect)) {
             let (id, feature, sql) = (&case.id, &case.feature, &case.sql);
             failures.push(format!(
                 "{id}\t{on}\texpected {expect:?}\t{ended}\t{feature}\t{sql}"
             ));
         }
     }
+    let count = |stage| stages.iter().filter(|(at, _)| *at == stage).count();
+    let matched = stages.iter().filter(|(_, matched)| *matched).count();
+    println!(
+        "randomized ClickBench, {} queries: stopped at parse {}, logical plan {}, physical plan \
+         {}, execution {}; answered {}, {matched} as DuckDB does",
+        stages.len(),
+        count(Stage::Parse),
+        count(Stage::LogicalPlan),
+        count(Stage::PhysicalPlan),
+        count(Stage::Execution),
+        count(Stage::Answer),
+    );
     let mut tally = [0usize; 5];
     for (.., expect) in &all {
         tally[*expect as usize] += 1;
@@ -455,8 +578,7 @@ fn every_case_ends_as_the_matrix_expects() {
 
 #[test]
 fn a_case_file_is_in_the_repository() {
-    let text = std::fs::read_to_string(root().join("tests/fixtures/features/cases.jsonl"));
-    for case in lines::<Case>(&text.unwrap()) {
+    for case in cases().0 {
         let path = root().join(&case.file);
         assert!(Path::new(&path).is_file(), "{}: {}", case.id, case.file);
     }

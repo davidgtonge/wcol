@@ -179,6 +179,11 @@ pub enum Expr<'a> {
         otherwise: Option<Box<Expr<'a>>>,
     },
 
+    /// `CAST(expr AS to)` or `expr::to`: `to` the type's name, its first word.
+    Cast {
+        expr: Box<Expr<'a>>,
+        to: Ident<'a>,
+    },
     /// `(SELECT ...)`: the one value of a subquery's one column, NULL without a row.
     Subquery(Subquery<'a>),
     /// `left [NOT] IN (SELECT ...)`: the values of a subquery's one column.
@@ -217,6 +222,9 @@ pub enum BinOp {
     Sub,
     Mul,
     Div,
+    Rem,
+    /// `||`: text joined.
+    Concat,
 }
 
 use wcol_predicate::CmpOp;

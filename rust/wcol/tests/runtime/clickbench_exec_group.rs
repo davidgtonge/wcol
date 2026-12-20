@@ -1,5 +1,5 @@
-//! ClickBench Q8 / Q3 / Q1 as jobs on the committed 500k hits sample, checked against
-//! DuckDB's answers on the same file.
+//! ClickBench Q8 / Q3 / Q1, and a forwarding combine, as jobs on the committed 500k hits
+//! sample, checked against DuckDB's answers on the same file.
 
 #[path = "../common/jobs.rs"]
 mod jobs;
@@ -45,6 +45,22 @@ fn clickbench_q3_matches_oracle() {
     );
     let mean = row[2].as_f64().unwrap();
     assert!((mean - 1601.941292).abs() < 1e-6, "{mean}");
+}
+
+/// Every WatchID is new, so the scan's combine soon forwards its rows (`CombineMode::Adaptive`):
+/// their frames read each aggregate's input from the lent batch, with the columns computed
+/// for it, `length(URL)` here.
+#[test]
+fn forwarded_rows_read_the_columns_computed_for_their_batch() {
+    let sql = "SELECT WatchID, SUM(length(URL)) AS l FROM t GROUP BY WatchID ORDER BY l DESC, WatchID LIMIT 3";
+    assert_eq!(
+        rows(sql),
+        [
+            json!(["5362580332072142112", 794]),
+            json!(["6147630844380687795", 794]),
+            json!(["8388183928702600482", 794])
+        ]
+    );
 }
 
 #[test]

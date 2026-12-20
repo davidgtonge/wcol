@@ -378,6 +378,37 @@ const record = (line: Line) => {
   fs.appendFileSync(out, JSON.stringify(line) + "\n");
 };
 
+/** DuckDB's `RUNS` executions of `query` in one process, and their line of the results. */
+async function duckdbRuns(query: { name: string; sql: string }) {
+  const script = [
+    `SET memory_limit='${BUDGET_GIB}GiB'; SET threads=${THREADS}; SET temp_directory='${fresh(duckTemp)}'; SET max_temp_directory_size='25GiB';`,
+    // Its executions share the file's metadata, as WCOL's runs share its footer.
+    "SET parquet_metadata_cache=true;",
+    `CREATE VIEW hits AS SELECT * FROM read_parquet('${file}');`,
+    ".timer on",
+    ".mode csv",
+    ...Array.from({ length: RUNS }, () => `${duckSql(query.sql).trim().replace(/;$/, "")};`),
+  ].join("\n");
+  const duck = DUCKDB ? await watched(launch, "duckdb", [], script + "\n", duckTemp, engineEnv()) : undefined;
+  const times = [...(duck?.stdout ?? "").matchAll(/Run Time \(s\): real ([\d.]+)/g)].map((m) => Number(m[1]) * 1000);
+  const error = duck && /Error:[^\n]*/.exec(duck.stdout + duck.stderr)?.[0];
+  const status = !duck ? "skipped" : duck.killed ? "killed" : error ? "error" : times.length === RUNS ? "ok" : "failed";
+  const ms = times.length > 0 ? Math.min(...times) : null;
+  const os = perExecution(duck?.usage, times.length);
+  const line = {
+    status,
+    why: duck?.killed ?? error ?? null,
+    ms,
+    runs: times,
+    executions: times.length,
+    footprintPeakBytes: duck?.usage?.footprintPeakBytes ?? null,
+    maxRssBytes: duck?.usage?.maxRssBytes ?? null,
+    tempPeakBytes: duck?.tempPeakBytes ?? null,
+    os,
+  };
+  return { duck, line };
+}
+
 for (const query of queries) {
   const free = freeGib(SPILL_ROOT);
   const load = os.loadavg()[0]!.toFixed(1);
@@ -404,9 +435,17 @@ for (const query of queries) {
   if (!report || report.status !== "ok") {
     const why = String(wcol.killed ?? report?.why ?? wcol.stderr.slice(-300));
     const status = wcol.killed ? "killed" : (report?.status ?? "failed");
-    record({ name: query.name, load, wcol: { status, why } });
-    console.log(`${query.name.padEnd(4)} wcol ${status}: ${why.slice(0, 120)}`);
-    if (wcol.killed?.startsWith("free disk")) break;
+    if (wcol.killed?.startsWith("free disk")) {
+      record({ name: query.name, load, wcol: { status, why } });
+      console.log(`${query.name.padEnd(4)} wcol ${status}: ${why.slice(0, 120)}`);
+      break;
+    }
+    // DuckDB still runs, so every query has a comparison.
+    const { duck, line } = await duckdbRuns(query);
+    record({ name: query.name, load, wcol: { status, why }, duckdb: line });
+    const duckMs = line.ms === null ? "-" : `${line.ms.toFixed(0)} ms`;
+    console.log(`${query.name.padEnd(4)} wcol ${status}: ${why.slice(0, 120)}  |  duckdb ${line.status} ${duckMs}`);
+    if (duck?.killed?.startsWith("free disk")) break;
     continue;
   }
   // A members oracle names our answer's groups, so it is never cached: such a query is uncached.
@@ -427,23 +466,9 @@ for (const query of queries) {
   const runs = report.runs as (Run & { pipeline: { combine: unknown; reduce: unknown } })[];
   const fastest = runs.reduce((best, run) => (run.ms < best.ms ? run : best));
 
-  const script = [
-    `SET memory_limit='${BUDGET_GIB}GiB'; SET threads=${THREADS}; SET temp_directory='${fresh(duckTemp)}'; SET max_temp_directory_size='25GiB';`,
-    // Its executions share the file's metadata, as WCOL's runs share its footer.
-    "SET parquet_metadata_cache=true;",
-    `CREATE VIEW hits AS SELECT * FROM read_parquet('${file}');`,
-    ".timer on",
-    ".mode csv",
-    ...Array.from({ length: RUNS }, () => `${duckSql(query.sql).trim().replace(/;$/, "")};`),
-  ].join("\n");
-  const duck = DUCKDB ? await watched(launch, "duckdb", [], script + "\n", duckTemp, engineEnv()) : undefined;
-  const times = [...(duck?.stdout ?? "").matchAll(/Run Time \(s\): real ([\d.]+)/g)].map((m) => Number(m[1]) * 1000);
-  const duckError = duck && /Error:[^\n]*/.exec(duck.stdout + duck.stderr)?.[0];
-  const duckStatus = !duck ? "skipped" : duck.killed ? "killed" : duckError ? "error" : times.length === RUNS ? "ok" : "failed";
-  const duckMs = times.length > 0 ? Math.min(...times) : null;
-
+  const { duck, line: duckLine } = await duckdbRuns(query);
+  const { status: duckStatus, ms: duckMs, os: duckOs } = duckLine;
   const wcolOs = perExecution(wcol.usage, runs.length + 1);
-  const duckOs = perExecution(duck?.usage, times.length);
   const row = {
     name: query.name,
     load,
@@ -473,17 +498,7 @@ for (const query of queries) {
       combine: fastest.pipeline.combine,
       reduce: fastest.pipeline.reduce,
     },
-    duckdb: {
-      status: duckStatus,
-      why: duck?.killed ?? duckError ?? null,
-      ms: duckMs,
-      runs: times,
-      executions: times.length,
-      footprintPeakBytes: duck?.usage?.footprintPeakBytes ?? null,
-      maxRssBytes: duck?.usage?.maxRssBytes ?? null,
-      tempPeakBytes: duck?.tempPeakBytes ?? null,
-      os: duckOs,
-    },
+    duckdb: duckLine,
   };
   record(row);
   const memory = (usage: Usage | undefined) =>
@@ -495,7 +510,7 @@ for (const query of queries) {
     `${query.name.padEnd(4)} load ${load}  wcol ${fastest.ms.toFixed(0).padStart(6)} ms ${memory(wcol.usage)}` +
       ` temp ${mib(wcol.tempPeakBytes).padStart(6)} written ${os_(wcolOs)} spilled ${mib(fastest.spilled_bytes)} ${verdict}` +
       `  |  duckdb ${duckStatus} ${duckMs === null ? "-" : duckMs.toFixed(0).padStart(6)} ms ${memory(duck?.usage)}` +
-      ` temp ${mib(duck?.tempPeakBytes ?? 0).padStart(6)} written ${os_(duckOs)}${duck?.killed || duckError ? `  (${duck?.killed ?? duckError})` : ""}`,
+      ` temp ${mib(duck?.tempPeakBytes ?? 0).padStart(6)} written ${os_(duckOs)}${duckLine.why ? `  (${duckLine.why})` : ""}`,
   );
   if (duck?.killed?.startsWith("free disk")) break;
 }

@@ -7,11 +7,18 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      budget_gib:
+        description: Each engine's memory budget in GiB, such as 0.25
+        default: "12"
+      runs:
+        description: Timed runs of each query
+        default: "5"
   pull_request:
     types: [opened, synchronize, reopened, labeled]
 
 concurrency:
-  group: bench-${{ github.ref }}
+  group: bench-${{ github.ref }}-${{ inputs.budget_gib }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
@@ -89,13 +96,14 @@ jobs:
           else
             echo "no successful main run to compare with"
           fi
-      # 12 GiB each of the runner's 16 GB, as ClickBench gives DuckDB the machine; a process past
-      # 13 GiB resident is stopped before it can take the runner down.
+      # 12 GiB each of the runner's 16 GB, as ClickBench gives DuckDB the machine, unless a run by
+      # hand gives less; a process past 13 GiB resident is stopped before it can take the
+      # runner down.
       - name: WCOL against DuckDB
         env:
-          RUNS: 5
+          RUNS: ${{ inputs.runs || 5 }}
           THREADS: 4
-          BUDGET_GIB: 12
+          BUDGET_GIB: ${{ inputs.budget_gib || 12 }}
           KILL_GIB: 13
           MIN_FREE_GIB: 5
         run: SPILL_ROOT="$RUNNER_TEMP/spill" npx tsx scripts/native-vs-duckdb.ts "$RUNNER_TEMP/hits.parquet"

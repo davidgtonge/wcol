@@ -158,8 +158,9 @@ pub(super) fn hash_exchange_for(
             fixed
         }
         None => {
+            // Each family has its own reducers: the most in all are shared between them.
             let mut hash = hash.clone();
-            hash.max_reducers = hash.max_reducers.min(port_cap);
+            hash.max_reducers = (hash.max_reducers / families).clamp(1, port_cap);
             auto_reducer_count(
                 estimated_groups,
                 source_rows,

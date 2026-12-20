@@ -131,6 +131,25 @@ fn a_bounded_estimate_above_the_host_limit_is_refused_without_spill() {
 }
 
 #[test]
+fn a_memory_budget_bounds_the_reducers_and_shares_the_scans_part() {
+    let within = |memory: u64| {
+        let mut config = PhysicalPlannerConfig::for_coordinator(4);
+        config.within(memory);
+        config
+    };
+    // 256 MiB holds sixteen 16 MiB tables; the scans' floors may take 160 MiB of it.
+    let small = within(256 << 20);
+    assert_eq!(small.hash_aggregate.max_reducers, 16);
+    assert_eq!(small.scans_memory, Some(160 << 20));
+    // A few GiB leave the reducers as the stream limit has them.
+    let large = within(12 << 30);
+    assert_eq!(large.hash_aggregate.max_reducers, 128);
+    assert_eq!(large.scans_memory, Some((12 << 30) / 8 * 5));
+    // Less than one table's memory still plans one reducer.
+    assert_eq!(within(1 << 20).hash_aggregate.max_reducers, 1);
+}
+
+#[test]
 fn the_cap_is_the_largest_power_of_two_within_the_stream_limit() {
     assert_eq!(largest_reducer_count(128), 128);
     assert_eq!(largest_reducer_count(100), 64);

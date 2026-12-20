@@ -171,7 +171,7 @@ pub fn staged_answer(
 ) -> Result<String, (Failed, WcolError)> {
     let planning = |err: WcolError| (Failed::Planning, err);
     let file = File::open(path).map_err(|err| planning(err.to_string().into()))?;
-    let body = native_job::json_body(run.table, sql, 100_000, &serde_json::Map::new());
+    let body = native_job::json_body(run.table, sql, 100_000, run.budget, &serde_json::Map::new());
     let request = PlanRequest {
         max_nodes: run.nodes,
         batch_rows: run.batch_rows,

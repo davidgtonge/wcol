@@ -228,7 +228,7 @@ pub fn scan_config(scan: &ScannerSettings, columns: usize, batch_rows: usize) ->
 /// smaller window only reads ahead less, where a page over its budget fails the scan when it
 /// comes (`Problem::PageTooLarge`, `Problem::DictionaryTooLarge`), as a file of one page a
 /// chunk does at its bound. Where one buffer still leaves them short, the window keeps as many
-/// buffers as leave both what they likely need ([`likely_budgets`]), or one. The pages then
+/// buffers as leave both what they likely need (`likely`), or one. The pages then
 /// get at most half the room, but leave the dictionaries their likely need; where the room
 /// holds less than both likely needs, the two share it in proportion to them. The
 /// dictionaries get what the pages leave, and the pages then what the dictionaries leave. An
@@ -304,7 +304,7 @@ pub fn size_scan(
 }
 
 /// `scan` with one read buffer, and its pages and dictionaries at their likely needs
-/// ([`likely_budgets`]): what a planner shares memory among unlike scans by.
+/// (`likely`): what a planner shares memory among unlike scans by.
 pub fn likely_scan(
     footer: &ScanFooter,
     scan: &ScannerSettings,

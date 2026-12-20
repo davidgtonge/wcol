@@ -418,6 +418,7 @@ fn distinct_group_job_plans_hash_reducers() {
     );
 }
 
+#[cfg(feature = "kmeans")]
 #[test]
 fn create_model_plans_its_select_as_a_row_graph() {
     let file = fixture();
@@ -446,6 +447,7 @@ fn create_model_plans_its_select_as_a_row_graph() {
 
 /// A model's one task, loaded through the stream pool, then two rounds run on it: its moments
 /// and sample, then the rounds' partials, without reads.
+#[cfg(feature = "kmeans")]
 #[test]
 fn resident_graph_retains_rows_and_resumes_through_the_stream_pool() {
     use wcol_exec::kernels::kmeans::{wire, IterativeKernel, KMeansConfig, KMeansKernel};

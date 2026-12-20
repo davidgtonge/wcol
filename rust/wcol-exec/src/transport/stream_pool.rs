@@ -8,7 +8,6 @@ use crate::program::types::CLAIM_TICKETS;
 use crate::tasks::finalise::{
     decode_finalise_program, FinaliseError, FinaliseTask, Input, Rows, Streamed, Tail,
 };
-use crate::tasks::iterative::ResidentExec;
 use crate::tasks::page_copy::program::decode_page_copy;
 use crate::tasks::page_copy::PageCopy;
 use crate::tasks::reduce::ReduceTask;
@@ -752,7 +751,7 @@ impl StreamPoolSession {
                     scan,
                     max_work,
                     &mut touched,
-                ) + Self::step_resident(&mut self.error, scan),
+                ),
                 scan.task.growth().is_some(),
             ),
             Driver::PageCopy(copy) => (
@@ -766,6 +765,11 @@ impl StreamPoolSession {
                 false,
             ),
         };
+        // A finished scan's resident k-means runs the command its host queued, then parks.
+        #[cfg(feature = "kmeans")]
+        let (processed, parked) = (processed + self.step_resident(), self.resident_ready());
+        #[cfg(not(feature = "kmeans"))]
+        let parked = false;
         self.publish(touched);
         let mut status = 0;
         if spill_exec {
@@ -776,7 +780,7 @@ impl StreamPoolSession {
         }
         if self.error.is_some() {
             status |= STEP_FAILED;
-        } else if self.resident_ready() {
+        } else if parked {
             status |= STEP_RESIDENT_READY;
         } else if self.is_finished() {
             status |= STEP_FINISHED;
@@ -798,62 +802,6 @@ impl StreamPoolSession {
             out.publish();
             if out.full || out.buf.is_none() {
                 self.changed |= 1 << port;
-            }
-        }
-    }
-
-    pub fn is_resident(&self) -> bool {
-        self.scan_resident().is_some()
-    }
-
-    /// Loaded, with no command waiting. A scan's resident is loaded once the scan has finished.
-    pub fn resident_ready(&self) -> bool {
-        match &self.driver {
-            Driver::Scan(scan) => {
-                scan.finished && scan.task.resident().is_some_and(ResidentExec::ready)
-            }
-            _ => false,
-        }
-    }
-
-    pub fn resident_response(&self) -> &[u8] {
-        self.scan_resident().map_or(&[], ResidentExec::response)
-    }
-
-    pub fn resident_command(&mut self, kind: u32, bytes: &[u8]) -> WcolResult<()> {
-        if self.error.is_some() {
-            return Err(WcolError::from("resident graph failed"));
-        }
-        let Driver::Scan(scan) = &mut self.driver else {
-            return Err(WcolError::from("not a scan session"));
-        };
-        scan.task
-            .resident_mut()
-            .ok_or_else(|| WcolError::from("the scan keeps no rows"))?
-            .command(kind, bytes)
-    }
-
-    fn scan_resident(&self) -> Option<&ResidentExec> {
-        match &self.driver {
-            Driver::Scan(scan) => scan.task.resident(),
-            _ => None,
-        }
-    }
-
-    /// A finished scan's resident runs the command the host queued: one unit of work, so an
-    /// idle resident parks.
-    fn step_resident(error: &mut Option<WcolError>, scan: &mut Reading<ScanTask>) -> u32 {
-        if !scan.finished || error.is_some() {
-            return 0;
-        }
-        let Some(resident) = scan.task.resident_mut().filter(|r| r.has_command()) else {
-            return 0;
-        };
-        match resident.poll_command() {
-            Ok(()) => 1,
-            Err(err) => {
-                *error = Some(err);
-                0
             }
         }
     }
@@ -1519,6 +1467,9 @@ impl StreamPoolSession {
         }
     }
 }
+
+#[cfg(feature = "kmeans")]
+mod resident;
 
 #[cfg(test)]
 mod tests {

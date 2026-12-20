@@ -20,6 +20,9 @@ use wcol_data::error::WcolError;
 use crate::transport::spill::{RunParts, RUN_PART_BYTES};
 use crate::transport::stream_pool::StreamPoolSession;
 
+#[cfg(feature = "kmeans")]
+pub mod resident;
+
 pub struct StreamPoolHandle(pub StreamPoolSession);
 
 /// Input and output slot sizes in bytes, from the host's KiB counts.
@@ -115,58 +118,6 @@ pub unsafe extern "C" fn wcs_sp_step(p: *mut StreamPoolHandle, budget: u32) -> u
         return 0;
     }
     (*p).0.step(budget)
-}
-
-/// The planned graph retains its sink between explicit commands.
-#[no_mangle]
-pub unsafe extern "C" fn wcs_sp_is_resident(p: *mut StreamPoolHandle) -> u32 {
-    if p.is_null() {
-        return 0;
-    }
-    u32::from((*p).0.is_resident())
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn wcs_sp_command(
-    p: *mut StreamPoolHandle,
-    kind: u32,
-    bytes: *const u8,
-    len: u32,
-) -> u32 {
-    if p.is_null() || (bytes.is_null() && len != 0) {
-        return misused("wcs_sp_command", 0);
-    }
-    let bytes = if len == 0 {
-        &[]
-    } else {
-        slice::from_raw_parts(bytes, len as usize)
-    };
-    match (*p).0.resident_command(kind, bytes) {
-        Ok(()) => {
-            clear_last_error();
-            1
-        }
-        Err(error) => {
-            set_last_error(error);
-            0
-        }
-    }
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn wcs_sp_response_ptr(p: *mut StreamPoolHandle) -> *const u8 {
-    if p.is_null() {
-        return ptr::null();
-    }
-    (*p).0.resident_response().as_ptr()
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn wcs_sp_response_len(p: *mut StreamPoolHandle) -> u32 {
-    if p.is_null() {
-        return 0;
-    }
-    (*p).0.resident_response().len() as u32
 }
 
 #[no_mangle]
@@ -522,15 +473,11 @@ pub unsafe extern "C" fn wcs_sp_spill_complete(p: *mut StreamPoolHandle, ok: u32
 }
 
 /// Length of [`STREAM_POOL_FFI`]; crates that keep the symbols alive size their copy by it.
-pub const STREAM_POOL_FFI_LEN: usize = 36;
+pub const STREAM_POOL_FFI_LEN: usize = 32;
 
 /// The stream pool's exports, kept alive by the node and coordinator cdylibs beside
 /// `crate::ffi::memory::NODE_EXPORTED_FFI`.
 pub static STREAM_POOL_FFI: [FfiSymbol; STREAM_POOL_FFI_LEN] = [
-    FfiSymbol::of(wcs_sp_is_resident as *const ()),
-    FfiSymbol::of(wcs_sp_command as *const ()),
-    FfiSymbol::of(wcs_sp_response_ptr as *const ()),
-    FfiSymbol::of(wcs_sp_response_len as *const ()),
     FfiSymbol::of(wcs_sp_open_echo as *const ()),
     FfiSymbol::of(wcs_sp_open_graph as *const ()),
     FfiSymbol::of(wcs_sp_close as *const ()),
@@ -575,8 +522,8 @@ mod tests {
     fn a_call_on_a_null_pool_records_a_bug_not_an_earlier_calls_error() {
         set_last_error(WcolError::new(ErrorClass::Retryable, "an earlier call's"));
         // SAFETY: a null pool is what the call checks for.
-        let answered = unsafe { wcs_sp_command(ptr::null_mut(), 0, ptr::null(), 0) };
-        assert_eq!(answered, 0);
+        let answered = unsafe { wcs_sp_spill_complete(ptr::null_mut(), 1) };
+        assert_eq!(answered, -1);
         assert_eq!(wcs_last_error_class(), ErrorClass::Bug.code());
     }
 }

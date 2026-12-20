@@ -12,7 +12,6 @@ use crate::kernels::sort::RowSortKey;
 use crate::kernels::topk::{Offered, TopKOp};
 use crate::program::compute::{ColumnExpr, Computed};
 use crate::program::types::{ClaimUnit, SortTarget};
-use crate::tasks::iterative::ResidentExec;
 use wcol_data::catalog::CatalogColumn;
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_data::{emptied_views, OwnedWcolBatch, WcolBatch, WcolColumn};
@@ -525,17 +524,20 @@ impl ScanTask {
             Output::Combine(combines) => combines.ports(),
         }
     }
+}
 
+#[cfg(feature = "kmeans")]
+impl ScanTask {
     /// The k-means its rows load into (`RowSend::Resident`), which the host drives by
     /// command once the scan has finished.
-    pub fn resident(&self) -> Option<&ResidentExec> {
+    pub fn resident(&self) -> Option<&crate::tasks::iterative::ResidentExec> {
         match &self.output {
             Output::Rows(rows) => rows.sink.resident(),
             Output::Combine(_) => None,
         }
     }
 
-    pub fn resident_mut(&mut self) -> Option<&mut ResidentExec> {
+    pub fn resident_mut(&mut self) -> Option<&mut crate::tasks::iterative::ResidentExec> {
         match &mut self.output {
             Output::Rows(rows) => rows.sink.resident_mut(),
             Output::Combine(_) => None,
@@ -752,7 +754,9 @@ fn row_output_bytes(rows: &Rows, batch_rows: usize, string_bytes: usize) -> Opti
     };
     let parquet = match rows.send {
         RowSend::Parquet { .. } => parquet_sink_bytes(batch)?,
-        RowSend::Coordinator | RowSend::Ranges { .. } | RowSend::Resident(_) => 0,
+        RowSend::Coordinator | RowSend::Ranges { .. } => 0,
+        #[cfg(feature = "kmeans")]
+        RowSend::Resident(_) => 0,
     };
     held.checked_add(SINK_BYTES)?
         .checked_add(parquet)?
@@ -1146,7 +1150,9 @@ fn needed_catalog_ids(output: &ScanOutput) -> Vec<u32> {
                         }
                     }
                 }
-                RowSend::Coordinator | RowSend::Resident(_) => {}
+                RowSend::Coordinator => {}
+                #[cfg(feature = "kmeans")]
+                RowSend::Resident(_) => {}
             }
             ids
         }

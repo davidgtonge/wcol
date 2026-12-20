@@ -45,7 +45,9 @@ THREADS=4 NODES=4 BUDGET_MIB=384 HINTS='{"hashReducers":4,"targetGroupBytes":655
   runners, at four threads, found:
   - **Floors.** A graph is refused before any task opens if its tasks' floors exceed the budget.
     The widest are Q22's, which reads URL and Title: 344 MiB at four scans, 206 MiB at two and
-    137 MiB at one. Q23's late read and Q28 follow.
+    137 MiB at one. Q23's late read and Q28 follow. (This sweep predates planning within the
+    budget: the planner now shrinks a graph's reducers and scans to fit it, `docs/native-host.md`
+    section 6.)
   - **Spill.** The host sizes each reducer's table to its share of the budget. Only at 96 MiB
     and under do any reducers spill on 500k rows, and only those of Q9, Q13, Q14, Q18, Q31 and
     Q32. At 96 MiB and four scans, 9 queries' floors do not fit. At one scan nothing spills

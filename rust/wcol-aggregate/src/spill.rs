@@ -630,30 +630,33 @@ pub(crate) fn spill(
         table.states().gather(c, ids, region);
     }
     let place = run.bytes + at as u64 - ws.starts[p];
-    let filled = at + run::finish(block, place, shape, fill, &mut ws.encoded);
+    let zip = run.zip.then_some(&mut ws.encoded[..]);
+    let (len, zipped) = run::finish(block, place, shape, fill, zip);
+    let (filled, run) = (at + len, Run { zip: zipped, ..run });
     let spilled = &mut r.stats.spill.spilled;
     spilled.records += groups as u64;
     spilled.bytes += filled as u64;
-    match goes {
-        Place::Memory => {
-            let written = written + groups;
-            let run = keep(r, run, filled)?;
-            r.phase = Phase::Spilling {
-                run,
-                written,
-                then,
-                widen,
-            };
+    let (run, written) = match goes {
+        Place::Memory => (keep(r, run, filled)?, written + groups),
+        _ => {
+            let len = filled;
+            issue(
+                r,
+                Io::Write {
+                    run: run.id,
+                    len,
+                    groups,
+                },
+            );
+            (run, written)
         }
-        _ => issue(
-            r,
-            Io::Write {
-                run: run.id,
-                len: filled,
-                groups,
-            },
-        ),
-    }
+    };
+    r.phase = Phase::Spilling {
+        run,
+        written,
+        then,
+        widen,
+    };
     Ok(())
 }
 
@@ -1472,6 +1475,7 @@ fn new_run(r: &mut Reducer) -> Run {
         id,
         bytes: 0,
         memory: 0,
+        zip: true,
     }
 }
 

@@ -83,12 +83,18 @@ fn varying_of(shape: Shape, g: &Group) -> usize {
 /// `groups` as a block stored raw, keys and hashes at once, sketches a group at a time and states
 /// a column at a time, as a spill writes one.
 fn gathered(shape: Shape, groups: &[Group], room: usize, place: u64) -> Vec<u8> {
-    gathered_through(shape, groups, room, place, &mut [])
+    gathered_through(shape, groups, room, place, None)
 }
 
 /// [`gathered`], its payload stored as LZ4 when that saves a sixteenth of it.
 fn zipped(shape: Shape, groups: &[Group], place: u64) -> Vec<u8> {
-    gathered_through(shape, groups, ROOM, place, &mut vec![0; zip_bytes(ROOM)])
+    gathered_through(
+        shape,
+        groups,
+        ROOM,
+        place,
+        Some(&mut vec![0; zip_bytes(ROOM)]),
+    )
 }
 
 fn gathered_through(
@@ -96,7 +102,7 @@ fn gathered_through(
     groups: &[Group],
     room: usize,
     place: u64,
-    zip: &mut [u8],
+    zip: Option<&mut [u8]>,
 ) -> Vec<u8> {
     let n = groups.len();
     let key_bytes = groups.iter().map(|g| shape.key_bytes(g.0.len())).sum();
@@ -125,7 +131,7 @@ fn gathered_through(
         }
         from += w;
     }
-    let len = finish(&mut block, place, shape, fill, zip);
+    let (len, _) = finish(&mut block, place, shape, fill, zip);
     block.truncate(len);
     block
 }
@@ -311,7 +317,13 @@ fn run_of(shape: Shape, groups: &[Group], room: usize) -> Vec<u8> {
             })
             .count();
         let place = run.len() as u64;
-        run.extend(gathered_through(shape, &rest[..n], room, place, &mut zip));
+        run.extend(gathered_through(
+            shape,
+            &rest[..n],
+            room,
+            place,
+            Some(&mut zip),
+        ));
         rest = &rest[n..];
     }
     run

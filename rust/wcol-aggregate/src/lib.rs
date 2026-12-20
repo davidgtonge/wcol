@@ -726,6 +726,9 @@ struct Run {
     bytes: u64,
     /// The run's leading bytes, kept in memory: the host holds the rest, from its offset 0.
     memory: u64,
+    /// Its blocks are still tried as LZ4. The first that does not save a sixteenth stops that:
+    /// a run's blocks hold the same columns, and trying costs as much as compressing.
+    zip: bool,
 }
 
 #[derive(Clone, Copy)]

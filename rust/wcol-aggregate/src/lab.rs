@@ -3,7 +3,8 @@
 //!
 //! - `WCOL_LAB_GROUP`: `main` (today's find-or-insert), `lean` (the same find-or-insert as one
 //!   tight loop a key: no per-key room check while the batch fits, the index read a group of
-//!   eight at a time).
+//!   eight at a time); `checked` (lean, checking room every key); `find` (checked, probing with
+//!   the table's one probe, `Slots::find`).
 //! - `WCOL_LAB_UPDATE`: `main` (a group id a row, its runs found again from them), `runs` (the
 //!   scan's runs of one key, each a group and its rows, with the selection's bits: no id a row).
 
@@ -18,6 +19,10 @@ fn var(name: &str) -> String {
 pub(crate) enum Group {
     Main,
     Lean,
+    /// Lean, checking room every key.
+    Checked,
+    /// Checked, probing with the table's one probe (`Slots::find`).
+    Find,
 }
 
 pub(crate) fn group() -> Group {
@@ -25,6 +30,8 @@ pub(crate) fn group() -> Group {
     *G.get_or_init(|| match var("WCOL_LAB_GROUP").as_str() {
         "" | "main" => Group::Main,
         "lean" => Group::Lean,
+        "checked" => Group::Checked,
+        "find" => Group::Find,
         other => panic!("WCOL_LAB_GROUP={other}"),
     })
 }

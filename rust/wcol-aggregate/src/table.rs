@@ -442,6 +442,34 @@ impl Slots<'_> {
         }
     }
 
+    /// Lab (`WCOL_LAB_GROUP=find`): [`Slots::find`] reading a group of eight tags and ids as
+    /// arrays, so that a slot in it needs no bounds check.
+    #[inline(always)]
+    fn find_chunked(&self, hash: u64, same: impl Fn(usize) -> bool) -> Result<usize, usize> {
+        let tags = self.tags.as_chunks::<8>().0;
+        let ids = &self.ids.as_chunks::<8>().0[..tags.len()];
+        let mask = tags.len() - 1;
+        let tag = tag_of(hash);
+        let (mut group, mut step) = (hash as usize & mask, 0);
+        loop {
+            let word = u64::from_le_bytes(tags[group]);
+            let mut found = matching(word, tag);
+            while found != 0 {
+                let k = (found.trailing_zeros() / 8) as usize & 7;
+                if tags[group][k] == tag && same(ids[group][k] as usize) {
+                    return Ok(group * 8 + k);
+                }
+                found &= found - 1;
+            }
+            let empty = word & HIGH;
+            if empty != 0 {
+                return Err(group * 8 + (empty.trailing_zeros() / 8) as usize);
+            }
+            step += 1;
+            group = (group + step) & mask;
+        }
+    }
+
     /// Fetch the slots where each hash's probe starts, tags and ids: [`Slots::find`] then finds
     /// them in cache, and the fetches' misses overlap. Natively each is a [`prefetch`], which
     /// also takes the group's last id: a group's ids may end in the next cache line, where a new
@@ -968,7 +996,7 @@ pub(crate) fn group(t: &mut GroupTable, keys: KeyBatch, ids: &mut [u32]) -> (usi
         held: t.len,
         room: t.groups - t.len,
     };
-    let lean = crate::lab::group() == crate::lab::Group::Lean;
+    let lean = crate::lab::group() != crate::lab::Group::Main;
     let (grouped, new, part) = match (&mut t.keys.store, t.find) {
         (Store::Fixed(s), Find::ByKey) if lean => resolve_lean(s, groups, keys, ids),
         (Store::Var(s), Find::ByKey) if lean => resolve_lean(s, groups, keys, ids),
@@ -1092,6 +1120,8 @@ fn resolve_lean<S: KeyStore>(
     keys: KeyBatch,
     ids: &mut [u32],
 ) -> (usize, usize, Option<Part>) {
+    use crate::lab::Group;
+    let mode = crate::lab::group();
     let n = ids.len();
     let (used, span) = (s.bytes().len(), keys.span(n));
     let limit = used + span.len().min(s.room());
@@ -1137,15 +1167,17 @@ fn resolve_lean<S: KeyStore>(
             }
         }
         let (before, len) = (at.new, rows.len());
-        let (tags, slot_ids) = (
-            g.index.tags.as_chunks_mut::<8>().0,
-            g.index.ids.as_chunks_mut::<8>().0,
-        );
+        let slots = g.index.slots();
         let hashes = &mut g.hashes[g.held..];
         let view = s.lean_view();
-        let looked = match rows.end <= fit {
-            true => lean_keys::<_, false>(view, tags, slot_ids, hashes, keys, rows, ids, &mut at),
-            false => lean_keys::<_, true>(view, tags, slot_ids, hashes, keys, rows, ids, &mut at),
+        let looked = match (mode, rows.end <= fit) {
+            (Group::Lean, true) => {
+                lean_keys::<_, false, false>(view, slots, hashes, keys, rows, ids, &mut at)
+            }
+            (Group::Lean | Group::Checked, _) => {
+                lean_keys::<_, true, false>(view, slots, hashes, keys, rows, ids, &mut at)
+            }
+            _ => lean_keys::<_, true, true>(view, slots, hashes, keys, rows, ids, &mut at),
         };
         if let Err((i, p)) = looked {
             (grouped, part) = (i, Some(p));
@@ -1255,20 +1287,23 @@ fn same_bytes(a: &[u8], b: &[u8]) -> bool {
 /// [`group`], beside every other store's and mode's loops, it spills.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-fn lean_keys<V: LeanView, const CHECKED: bool>(
+fn lean_keys<V: LeanView, const CHECKED: bool, const SHARED_PROBE: bool>(
     mut view: V,
-    tags: &mut [[u8; 8]],
-    slot_ids: &mut [[u32; 8]],
+    slots: Slots,
     hashes: &mut [u64],
     keys: KeyBatch,
     rows: Range<usize>,
     ids: &mut [u32],
     at: &mut Lean,
 ) -> Result<(), (usize, Part)> {
+    if SHARED_PROBE {
+        return lean_find_keys(view, slots, hashes, keys, rows, ids, at);
+    }
     let (offsets, batch_hashes) = (&keys.offsets[..rows.end + 1], &keys.hashes[..rows.end]);
     let ids = &mut ids[..rows.end];
+    let tags = slots.tags.as_chunks_mut::<8>().0;
     // One length, so that a group's tags and ids are read with one bounds check.
-    let slot_ids = &mut slot_ids[..tags.len()];
+    let slot_ids = &mut slots.ids.as_chunks_mut::<8>().0[..tags.len()];
     let mask = tags.len() - 1;
     let (held, room, limit) = (at.held, at.room, at.limit);
     let (mut new, mut end) = (at.new, at.end);
@@ -1316,6 +1351,55 @@ fn lean_keys<V: LeanView, const CHECKED: bool>(
         tags[group][k] = tag;
         // Ids are below `u32::MAX` ([`bytes_for`]).
         slot_ids[group][k] = id as u32;
+        ids[i] = id as u32;
+        new += 1;
+    }
+    (at.new, at.end) = (new, end);
+    stopped
+}
+
+/// Lab (`WCOL_LAB_GROUP=find`): [`lean_keys`] probing with [`Slots::find`], the one probe the
+/// table's other lookups use, and checking room every key.
+#[inline(always)]
+fn lean_find_keys<V: LeanView>(
+    mut view: V,
+    mut slots: Slots,
+    hashes: &mut [u64],
+    keys: KeyBatch,
+    rows: Range<usize>,
+    ids: &mut [u32],
+    at: &mut Lean,
+) -> Result<(), (usize, Part)> {
+    let (offsets, batch_hashes) = (&keys.offsets[..rows.end + 1], &keys.hashes[..rows.end]);
+    let ids = &mut ids[..rows.end];
+    let (held, room, limit) = (at.held, at.room, at.limit);
+    let (mut new, mut end) = (at.new, at.end);
+    let mut stopped = Ok(());
+    for i in rows {
+        let hash = batch_hashes[i];
+        let key = &keys.bytes[offsets[i] as usize..offsets[i + 1] as usize];
+        let slot = match slots.find_chunked(hash, |id| view.same(id, key)) {
+            Ok(slot) => {
+                ids[i] = slots.ids[slot];
+                continue;
+            }
+            Err(slot) => slot,
+        };
+        if new == room {
+            stopped = Err((i, Part::Groups));
+            break;
+        }
+        if end + key.len() > limit {
+            stopped = Err((i, Part::Keys));
+            break;
+        }
+        let id = held + new;
+        view.put(id, end, key, new < i);
+        if new < i {
+            hashes[new] = hash;
+        }
+        end += key.len();
+        slots.put(slot, hash, id);
         ids[i] = id as u32;
         new += 1;
     }

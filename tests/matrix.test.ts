@@ -9,7 +9,7 @@ import { oracleFor } from "../scripts/clickbench-oracle.ts";
 import { canonical, parseCsv, parseTsv, verdict } from "../scripts/matrix/answers.ts";
 import { CHARTS, chartA } from "../scripts/matrix/charts.ts";
 import { envOf, statusOf } from "../scripts/matrix/ci-results.ts";
-import { budgetOf, cpuList, cpusFor, memoryOf, queriesOf, rotate, statusOfTries, type Core } from "../scripts/matrix/plan.ts";
+import { budgetOf, cpuList, cpusFor, memoryOf, queriesOf, rotate, statusOfTries, type Core, type Try } from "../scripts/matrix/plan.ts";
 import { parseResult, QUERIES, SCHEMA_VERSION, type Result } from "../scripts/matrix/schema.ts";
 import { pointsOf, speedups } from "../scripts/matrix/summary.ts";
 
@@ -102,7 +102,7 @@ describe("matrix plans", () => {
   });
 
   it("names a query's status from its tries, the cgroup's OOM kill first", () => {
-    const ok = { kind: "ok", ms: 1, rows: [] } as const;
+    const ok: Try = { kind: "ok", ms: 1, rows: [] };
     assert.deepEqual(statusOfTries([ok, ok, ok], 0), { status: "ok", why: null });
     assert.equal(statusOfTries([ok, { kind: "timeout", why: "over" }, { kind: "skipped" }], 0).status, "timeout");
     assert.equal(statusOfTries([{ kind: "failed", why: "killed" }], 1).status, "out_of_memory");

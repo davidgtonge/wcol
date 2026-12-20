@@ -56,6 +56,8 @@ pub unsafe extern "C" fn wcs_sp_open_echo(
     }
 }
 
+/// Open the task `program` runs. `stores_runs` is 1 when the host stores spill runs, as R2
+/// objects, and 0 when it stores none ([`RunParts::Absent`]).
 #[no_mangle]
 pub unsafe extern "C" fn wcs_sp_open_graph(
     program: *const u8,
@@ -65,12 +67,17 @@ pub unsafe extern "C" fn wcs_sp_open_graph(
     input_kib: u32,
     output_kib: u32,
     budget_share: u32,
+    stores_runs: u32,
 ) -> *mut StreamPoolHandle {
     if program.is_null() || program_len == 0 {
         set_last_error(WcolError::from("wcs_sp_open_graph: empty program"));
         return ptr::null_mut();
     }
     let bytes = slice::from_raw_parts(program, program_len as usize);
+    let parts = match stores_runs {
+        0 => RunParts::Absent,
+        _ => RunParts::Equal(RUN_PART_BYTES),
+    };
     let opened = slot_bytes(input_kib, output_kib).and_then(|(input, output)| {
         StreamPoolSession::open_graph(
             bytes,
@@ -79,8 +86,7 @@ pub unsafe extern "C" fn wcs_sp_open_graph(
             input,
             output,
             budget_share,
-            // Workers' runs are R2 objects.
-            RunParts::Equal(RUN_PART_BYTES),
+            parts,
         )
     });
     match opened {

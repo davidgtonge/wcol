@@ -23,6 +23,8 @@ export interface PoolWasm {
     inputKib: number,
     outputKib: number,
     budgetShare: number,
+    /** 1 when the host stores spill runs, 0 when it stores none. */
+    storesRuns: number,
   ): number;
   wcs_sp_close(handle: number): void;
   wcs_sp_step(handle: number, budget: number): number;

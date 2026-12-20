@@ -103,7 +103,7 @@ impl Spill {
     pub(crate) fn part<'a>(&'a self, written: &'a [u8]) -> &'a [u8] {
         match (self.op_code(), self.parts) {
             (SPILL_OP_RUN_PUT, RunParts::Equal(_)) => &self.part,
-            (SPILL_OP_RUN_PUT, RunParts::Any) => written,
+            (SPILL_OP_RUN_PUT, RunParts::Any | RunParts::Absent) => written,
             _ => &[],
         }
     }
@@ -129,7 +129,8 @@ impl Spill {
         };
         let size = match self.parts {
             RunParts::Equal(size) => size,
-            RunParts::Any => {
+            // The host answers the put with its failure: it has no storage.
+            RunParts::Any | RunParts::Absent => {
                 self.writing = Some(Writing {
                     bytes: writing.bytes + bytes.len() as u64,
                     ..writing
@@ -163,7 +164,7 @@ impl Spill {
             (Some(w), RunParts::Equal(_)) if w.run == run => {
                 self.put(w, self.part.len(), Then::Commit)
             }
-            (Some(w), RunParts::Any) if w.run == run => {
+            (Some(w), RunParts::Any | RunParts::Absent) if w.run == run => {
                 self.expose(SPILL_OP_RUN_COMMIT, Vec::new(), Then::Sealed);
                 Ok(())
             }

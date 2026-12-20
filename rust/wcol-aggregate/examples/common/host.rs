@@ -75,6 +75,7 @@ pub fn config(schema: Schema, inputs: usize, groups: usize) -> Config {
         io_bytes: (4096 * record).min(1 << 20).max(record),
         block_memory: 0,
         limit: Limit::default(),
+        stage: None,
     }
 }
 

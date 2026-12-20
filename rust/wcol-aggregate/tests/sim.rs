@@ -677,6 +677,8 @@ fn encoded(frame: &mut OutputFrame) -> Vec<u8> {
 type FailWhen = fn(&Request) -> bool;
 
 const NEVER: FailWhen = |_| false;
+/// A reducer's stage, as `wcol-exec` opens them ([`Config::stage`]).
+const STAGE: usize = 1 << 16;
 
 /// What the host does to a run's bytes, written as the ranges given, as it seals it: a store that
 /// corrupts data.
@@ -1135,6 +1137,7 @@ fn config(schema: Schema, inputs: usize, groups: usize, io: usize) -> Config {
         io_bytes: least.saturating_add(io),
         block_memory: 0,
         limit: Limit::default(),
+        stage: Some(STAGE),
         schema,
     }
 }

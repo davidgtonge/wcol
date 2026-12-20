@@ -219,10 +219,14 @@ ClickBench's big group-bys, and slower where groups are few.
   host opens it at). Fewer groups than that never leave it: such a table costs what it did,
   and is output as it is.
 - Past `PROBED` groups it appends every row as a group of its own (`Find::Append`): no probe.
-  It spills at a stage of 64k rows (`STAGE`, the lab's best of 16k and 64k), or at the
-  config's size when that is less, so a reducer partitions its rows as they arrive, a stage at
-  a time, while they are in cache. Each spill empties the table, which finds groups by key
-  again until it holds `PROBED`.
+  It spills at its stage (`Config::stage`): 64k rows (`wcol-exec`'s `STAGE`, the lab's best
+  of 16k and 64k), or the config's groups when fewer, so a reducer partitions its rows as
+  they arrive, a stage at a time, while they are in cache. Each spill empties the table,
+  which finds groups by key again until it holds `PROBED`.
+- A host that stores no spill runs (`RunParts::Absent`: the in-process host given no spill
+  storage, as the browser's) opens reducers with no stage, so they find every row's group by
+  key: appending, they spilled rows whose groups fit, and failed for want of storage
+  (`tests/reducer-unattached-ports.test.ts`, 50k groups of 32 rows each a reducer).
 - Each partition's rebuild first asks for a table of the records its segments hold, up to the
   config's size (`presize`, `Growth::Presize`), so its index is built once, not doubled as it
   fills. Records repeat keys, so this is the most the partition needs; a host that refuses

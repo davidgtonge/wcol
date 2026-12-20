@@ -276,7 +276,8 @@ fn workers_ffi_opens_reducers_whose_runs_go_in_r2_parts() {
     let session = unsafe {
         let len = program.len() as u32;
         let kib = SLOT_BYTES / 1024;
-        let handle = crate::ffi::pool::wcs_sp_open_graph(program.as_ptr(), len, 4, 1, kib, kib, 1);
+        let handle =
+            crate::ffi::pool::wcs_sp_open_graph(program.as_ptr(), len, 4, 1, kib, kib, 1, 1);
         assert!(!handle.is_null());
         Box::from_raw(handle).0
     };

@@ -115,6 +115,13 @@ impl ReduceTask {
 
     /// A reducer of `config` whose spill runs are `partition`'s session's, in `parts`.
     pub(crate) fn new(config: Config, partition: u32, parts: RunParts) -> WcolResult<Self> {
+        let config = match parts {
+            RunParts::Absent => Config {
+                stage: None,
+                ..config
+            },
+            RunParts::Equal(_) | RunParts::Any => config,
+        };
         let failed = |e: ConfigError| {
             WcolError::new(config_class(e), format!("the reducer did not open: {e:?}"))
         };

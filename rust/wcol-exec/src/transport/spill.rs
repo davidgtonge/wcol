@@ -120,7 +120,7 @@ pub fn decode_grow(payload: &[u8]) -> Result<GrowPlan, String> {
 pub const RUN_PART_BYTES: usize = 5 * 1024 * 1024;
 
 /// How the host stores a run's parts, which it says when it opens a session: each host is one
-/// or the other.
+/// of these.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RunParts {
     /// Every part but the last exactly this many bytes, as R2's multipart uploads take them
@@ -129,6 +129,10 @@ pub enum RunParts {
     /// Parts of any size, as a file's extents take them: each write is a part, put from where
     /// it lies in the reducer's own block, with no buffer.
     Any,
+    /// None: the host stores no runs (an in-process host given no spill storage, as the
+    /// browser's). Its reducers never stage rows ([`wcol_aggregate::Config::stage`]), and one
+    /// whose blocks outgrow its memory fails at its first write.
+    Absent,
 }
 
 impl RunParts {
@@ -136,7 +140,7 @@ impl RunParts {
     pub fn buffer_bytes(self) -> usize {
         match self {
             RunParts::Equal(bytes) => bytes,
-            RunParts::Any => 0,
+            RunParts::Any | RunParts::Absent => 0,
         }
     }
 }

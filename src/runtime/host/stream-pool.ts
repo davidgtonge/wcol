@@ -112,7 +112,10 @@ function viewAt(memory: WebAssembly.Memory, ptr: number, len: number): Uint8Arra
   return new Uint8Array(memory.buffer, ptr, len);
 }
 
-/** Open the pool's Wasm session. The program is copied in for the open only: Rust keeps its own. */
+/**
+ * Open the pool's Wasm session. The program is copied in for the open only: Rust keeps its own.
+ * A pool with no spill handler stores no runs, so its reducers never stage rows to spill.
+ */
 function openPool(options: CreateStreamPoolOptions, inputSize: number, outputSize: number): number {
   const { wasm, inputs, outputs } = options;
   if (!options.graph) return wasm.wcs_sp_open_echo(inputs, outputs, inputSize, outputSize);
@@ -121,7 +124,8 @@ function openPool(options: CreateStreamPoolOptions, inputSize: number, outputSiz
   if (!ptr) throw new Error(`wcs_alloc failed for a ${program.byteLength}-byte program`);
   try {
     viewAt(wasm.memory, ptr, program.byteLength).set(program);
-    return wasm.wcs_sp_open_graph(ptr, program.byteLength, inputs, outputs, inputSize, outputSize, budgetShare);
+    const storesRuns = options.onSpillExec ? 1 : 0;
+    return wasm.wcs_sp_open_graph(ptr, program.byteLength, inputs, outputs, inputSize, outputSize, budgetShare, storesRuns);
   } finally {
     wasm.wcs_dealloc(ptr, program.byteLength);
   }

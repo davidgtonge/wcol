@@ -44,9 +44,14 @@ const MIN_TARGET: u64 = 64 * 1024;
 /// keeps in memory the others ([`Config::block_memory`]): a table that stays nearer the cache,
 /// whose spills stay in memory until the target is used (`wcol-aggregate/docs/partitioned-spill.md`,
 /// step 5). The spill lab found a quarter-size table with its partitions in memory 2–3× faster
-/// than one table taking the whole target and spilling to files. Before its first spill the
-/// table may grow past its part, into half of the target, so groups that fit there never spill.
+/// than one table taking the whole target and spilling to files. A spill's blocks stay in
+/// memory while they fit the other parts, so groups that fit the target never reach the host.
 const TABLE_PART: u64 = 4;
+
+/// The rows a reducer's receiving table appends before it spills them by partition
+/// ([`Config::stage`]), or its groups when fewer: the staged-aggregation lab's best of 16k and
+/// 64k on ClickBench's big group-bys.
+const STAGE: usize = 1 << 16;
 
 /// A task's spill budget when `budget_share` tasks share its isolate's memory. The runtime can
 /// place several Durable Objects in one isolate; the planned budget assumes the isolate is the
@@ -162,6 +167,7 @@ pub(crate) fn sized_config(
         key_bytes,
         sketch_bytes,
         limit,
+        stage: Some(STAGE),
     };
     Reducer::bytes_for(&config).map_err(Unsupported::Config)?;
     Ok(config)

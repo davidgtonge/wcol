@@ -17,8 +17,8 @@
 //!   stay in the frame; which slice is held there is a cache, re-derivable from the frame.
 //! - `table`: resident groups. A grouped reducer's receiving table finds rows' groups by key
 //!   until it holds a few thousand groups, and then appends each row as a group of its own,
-//!   looking no key up, and spills them at a stage of 64k rows: its rows combine as each
-//!   partition of them is rebuilt.
+//!   looking no key up, and spills them at its stage ([`Config::stage`]): its rows combine as
+//!   each partition of them is rebuilt.
 //!   `partitions`: the groups spilled and not yet output, by partition, each its newest
 //!   segment, whose header links the one before, or its rows in `resident`, the receiving
 //!   table rebuilt where it lies ([`spill`]). `rebuild`: the partition being read back, and
@@ -96,7 +96,7 @@ pub struct Config {
     /// aggregates pad their output to one schema, so that one finaliser reads it all.
     pub emit: Option<Schema>,
     /// Resident groups at most: a spill starts when a new group does not fit them, or an
-    /// appended row a stage of fewer ([`STAGE`]).
+    /// appended row a stage of fewer ([`Config::stage`]).
     pub groups: usize,
     /// Groups the table opens with, from 1 to `groups`; past half of `groups` it opens at
     /// `groups`. Its arenas open at the same share. A full part about doubles, up to the
@@ -122,6 +122,12 @@ pub struct Config {
     pub block_memory: usize,
     /// The query's LIMIT, from the reducer's spec.
     pub limit: Limit,
+    /// The rows a grouped receiving table appends, once it holds [`PROBED`] groups, before it
+    /// spills them by partition, at most `groups` ([`Find::Append`]): so its rows are written
+    /// while in cache, and each partition is rebuilt on its own. `None` on a host that stores
+    /// no spill runs: it finds every row's group by key, so it spills only where its groups do
+    /// not fit.
+    pub stage: Option<usize>,
 }
 
 /// The query's HAVING and LIMIT as the planner gives the reducer: the count its groups must
@@ -2244,25 +2250,22 @@ fn finish(r: &mut Reducer) -> Result<(), Error> {
 const PROBED: usize = 4096;
 
 /// Whether the receiving table, which finds rows' groups by key, should append them from now
-/// on: grouped rows, once it holds [`PROBED`] groups.
+/// on: grouped rows, once it holds [`PROBED`] groups, on a host that stores spill runs
+/// ([`Config::stage`]).
 fn appends(r: &Reducer) -> bool {
-    r.config.schema.key_parts() > 0 && r.table.len() >= PROBED
+    let staged = r.config.schema.key_parts() > 0 && r.config.stage.is_some();
+    staged && r.table.len() >= PROBED
 }
 
-/// The rows a receiving table that appends holds at most before it spills them, by partition,
-/// so that its rows are written while they are in cache and each partition is rebuilt on its
-/// own: at the lab's best, of 16k and 64k ([`STAGE`]), or the config's groups when fewer.
-const STAGE: usize = 1 << 16;
-
 /// The size the table's `part` grows to at most: the config's, but an appending table's rows
-/// only to its stage ([`STAGE`]), and a rebuild's table, within [`table_room`], to what its
+/// only to its stage ([`Config::stage`]), and a rebuild's table, within [`table_room`], to what its
 /// partition holds, past the config's size: a partition that fits splits only when the memory
 /// its blocks free comes too late.
 fn stage(r: &Reducer, part: Part) -> usize {
     let most = most(&r.config, part);
     let need = r.rebuild.as_ref().map(|b| b.need);
     match (r.table.find(), part, need) {
-        (Find::Append, Part::Groups, _) => most.min(STAGE),
+        (Find::Append, Part::Groups, _) => r.config.stage.map_or(most, |s| s.min(most)),
         (_, Part::Groups, Some(need)) => {
             table::index_full(need.records).map_or(most, |n| n.max(most))
         }
@@ -2450,6 +2453,7 @@ mod tests {
                             io_bytes: Config::min_io_bytes(&schema),
                             block_memory: 0,
                             limit: Limit::default(),
+                            stage: None,
                         };
                         let full = Config {
                             start_groups: groups,

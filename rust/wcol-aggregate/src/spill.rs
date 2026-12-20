@@ -11,7 +11,7 @@
 //! A grouped reducer's receiving table, once it holds a few thousand groups, appends each row as
 //! a group of its own, looking no key up ([`Find::Append`]): it holds a key in as many groups as
 //! rows brought it, which spill to the same partition and so combine in its rebuild, which
-//! always finds groups by key. It spills them at a stage of 64k rows ([`crate::STAGE`]), so the
+//! always finds groups by key. It spills them at its stage ([`crate::Config::stage`]), so the
 //! receiving reducer partitions its rows as they arrive, and each partition's rebuild first
 //! sizes the table for the records it holds.
 //!

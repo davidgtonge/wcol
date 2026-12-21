@@ -616,13 +616,12 @@ pub(crate) fn scan_graph(
         // Each window task computes the windows of the partitions it holds, then the root
         // orders, limits, projects and sinks their rows.
         Shape::HashWindows {
-            partitions,
+            partitioning,
             windows,
             sort,
             limit,
             project,
             sink,
-            ..
         } => {
             let programs = scans()?;
             let project = project.as_deref();
@@ -630,7 +629,7 @@ pub(crate) fn scan_graph(
             let file = row_file(*sink, ids, catalog(&programs), windows, columns)?;
             let window = window_task_steps(windows, sort, *limit, project);
             let root = row_steps(&[], sort, *limit, project, file);
-            build_hash_window_graph(programs, config, window, root, *partitions)
+            build_hash_window_graph(programs, config, window, root, partitioning.partitions)
         }
         Shape::Gather(merge) => {
             let programs = scans()?;
@@ -638,13 +637,20 @@ pub(crate) fn scan_graph(
             build_aggregate_graph(programs, merge, config, steps)
         }
         Shape::Hash {
-            keys,
-            partitions,
+            partitioning,
             merge,
         } => {
             let programs = scans()?;
             let steps = merge_steps(merge, columns, catalog(&programs))?;
-            build_hash_graph(programs, *keys, *partitions, merge, config, steps)
+            let keys = partitioning.partial_keys(&merge.aggregate.group_by);
+            build_hash_graph(
+                programs,
+                keys,
+                partitioning.partitions,
+                merge,
+                config,
+                steps,
+            )
         }
     }
 }

@@ -2,8 +2,9 @@
 //! its scan opens, `LOWER`, `UPPER`, `TRIM`, `REPLACE` and `SUBSTRING`. A dictionary column's
 //! rows keep a dictionary: a map is applied once an entry, the rows keeping their ids. Plain
 //! rows are written, a batch at a time, into buffers that are sized once a batch for the most
-//! it can write, so no row grows them; a replacement runs once on each value a batch's plain
-//! rows repeat, and the later rows copy what it wrote.
+//! it can write, so no row grows them; a replacement the automata run runs once on each value a
+//! batch's plain rows repeat, and the later rows copy what it wrote. A replacement and a regex
+//! search bytes, UTF-8 or not, as LIKE does; the other maps need UTF-8 text.
 
 use std::sync::Arc;
 
@@ -21,6 +22,7 @@ use wcol_data::{
 };
 
 use crate::program::compute::TextMap;
+use plan::{plan_bytes, Plan};
 
 /// The most a pattern compiles to, as `regex-automata` counts it while it builds the NFA: its
 /// states, each at least 16 bytes on any target, and their transitions. So a pattern has at
@@ -41,13 +43,19 @@ const VISITED_BYTES: usize = 4 * 1024;
 /// a state. The backtracker's visited set, and its stack of at most a 16-byte frame for each of
 /// the set's bits: a frame holds a union's other branch, itself a state, or a group's old slot,
 /// each pushed at most once a position. A buffer that grows doubles and holds its old one while
-/// it copies, so the backtracker's are counted three times.
-pub const REGEX_BYTES: usize =
-    2 * PATTERN_BYTES + 512 * (PATTERN_BYTES / 16) + 3 * (VISITED_BYTES + 8 * VISITED_BYTES * 16);
+/// it copies, so the backtracker's are counted three times. And its byte plan, if it has one.
+pub const REGEX_BYTES: usize = 2 * PATTERN_BYTES
+    + 512 * (PATTERN_BYTES / 16)
+    + 3 * (VISITED_BYTES + 8 * VISITED_BYTES * 16)
+    + plan_bytes(PATTERN_BYTES / 16);
 
-/// A pattern compiled once for a task: its NFA, which the bounded backtracker runs on a value
-/// its visited set holds and the PikeVM on a longer one, each with its cache.
+/// A pattern compiled once for a task: its byte plan where it has one ([`Plan`]), and its NFA,
+/// which the bounded backtracker runs on a value its visited set holds and the PikeVM on a
+/// longer one, each with its cache.
 pub struct Regex {
+    /// The pattern, without a trailing `.*$`, as literal compares and runs, which find what the
+    /// backtracker would: searched in its place.
+    plan: Option<Plan>,
     backtracker: BoundedBacktracker,
     backtracker_cache: backtrack::Cache,
     pikevm: PikeVM,
@@ -94,6 +102,7 @@ impl Regex {
             .map_err(|err| error(&err))?;
         let pikevm = PikeVM::new_from_nfa(nfa).map_err(|err| error(&err))?;
         Ok(Self {
+            plan: Plan::of(head.as_ref().unwrap_or(&hir)),
             backtracker_cache: backtracker.create_cache(),
             backtracker,
             pikevm_cache: pikevm.create_cache(),
@@ -108,18 +117,29 @@ impl Regex {
             .is_some()
     }
 
-    /// The first match in `input`'s value, if any; `slots` then hold its groups.
+    /// Whether the pattern has a byte plan.
+    fn planned(&self) -> bool {
+        self.plan.is_some()
+    }
+
+    /// The first match in `input`'s value, if any; `slots` then hold its groups. The plan, or
+    /// the backtracker on a value its visited set holds, matches the pattern without its `.*$`;
+    /// the PikeVM the whole pattern.
     fn search(
         &mut self,
         input: &Input<'_>,
         slots: &mut [Option<NonMaxUsize>],
     ) -> Option<PatternID> {
         let value = input.haystack();
-        if value.len() <= self.backtracker.max_haystack_len() {
-            let found = self
-                .backtracker
-                .try_search_slots(&mut self.backtracker_cache, input, slots)
-                .expect("the backtracker searches a value up to its max_haystack_len");
+        let head = match &self.plan {
+            Some(plan) => Some(plan.search(value, slots).map(|()| PatternID::ZERO)),
+            None => (value.len() <= self.backtracker.max_haystack_len()).then(|| {
+                self.backtracker
+                    .try_search_slots(&mut self.backtracker_cache, input, slots)
+                    .expect("the backtracker searches a value up to its max_haystack_len")
+            }),
+        };
+        if let Some(found) = head {
             // Where the rest matches, `.*$` runs on to the end unless a line break stops `.`:
             // the whole pattern decides then. Where the rest does not, neither does the pattern.
             if !self.to_end || found.is_none() {
@@ -254,7 +274,7 @@ impl Replace {
     }
 
     /// Where the first match in `value` lies, if any; `slots` then hold its groups.
-    fn find(&mut self, value: &str) -> Option<(usize, usize)> {
+    fn find(&mut self, value: &[u8]) -> Option<(usize, usize)> {
         let found = self.regex.search(&Input::new(value), &mut self.slots);
         found.and_then(|_| self.group(0))
     }
@@ -268,9 +288,8 @@ impl Replace {
     }
 
     /// `value` with its first match replaced, onto `out`; `value` itself when none matches.
-    fn replace_into(&mut self, value: &str, out: &mut Vec<u8>) {
-        let bytes = value.as_bytes();
-        let Some((start, end)) = self.find(value) else {
+    fn replace_into(&mut self, bytes: &[u8], out: &mut Vec<u8>) {
+        let Some((start, end)) = self.find(bytes) else {
             out.extend_from_slice(bytes);
             return;
         };
@@ -338,7 +357,7 @@ pub struct Text {
     offsets: Vec<u32>,
     bytes: Vec<u8>,
     /// A replacement's plain rows: the first row of each value in the batch ([`first_seen`]);
-    /// none for a map cheaper than finding a value's first row.
+    /// none for a map cheaper than finding a value's first row ([`Map::repeats_cost`]).
     seen: Vec<u32>,
     held: Held,
 }
@@ -390,26 +409,35 @@ impl Map {
         })
     }
 
+    /// Whether mapping a value costs more than finding the batch's row that mapped it before
+    /// ([`first_seen`]): only for a replacement the automata run, about five times the cost
+    /// of a planned one.
+    fn repeats_cost(&self) -> bool {
+        matches!(self, Self::Regexp(replace) if !replace.regex.planned())
+    }
+
     /// `value` mapped, onto `out`: the map is matched once a value, and its loop over the
-    /// value's bytes is its own.
-    fn map_into(&mut self, value: &str, out: &mut Vec<u8>) {
+    /// value's bytes is its own. A replacement takes any bytes; the others need UTF-8.
+    fn map_into(&mut self, value: &[u8], out: &mut Vec<u8>) -> Result<(), String> {
         match self {
             Self::Regexp(replace) => replace.replace_into(value, out),
-            Self::Lower => cased_into(value, out, u8::to_ascii_lowercase, lower),
-            Self::Upper => cased_into(value, out, u8::to_ascii_uppercase, upper),
-            Self::Trim => out.extend_from_slice(value.trim_matches(is_space).as_bytes()),
-            Self::Replace { from, to } => replaced_into(value, from, to, out),
+            Self::Lower => cased_into(utf8(value)?, out, u8::to_ascii_lowercase, lower),
+            Self::Upper => cased_into(utf8(value)?, out, u8::to_ascii_uppercase, upper),
+            Self::Trim => out.extend_from_slice(utf8(value)?.trim_matches(is_space).as_bytes()),
+            Self::Replace { from, to } => replaced_into(utf8(value)?, from, to, out),
             &mut Self::Substring { skip, length } => {
+                let value = utf8(value)?;
                 let rest = &value[char_start(value, skip)..];
                 let end = length.map_or(rest.len(), |length| char_start(rest, length));
                 out.extend_from_slice(&rest.as_bytes()[..end]);
             }
             Self::Affix { before, after } => {
                 out.extend_from_slice(before.as_bytes());
-                out.extend_from_slice(value.as_bytes());
+                out.extend_from_slice(utf8(value)?.as_bytes());
                 out.extend_from_slice(after.as_bytes());
             }
         }
+        Ok(())
     }
 }
 
@@ -509,13 +537,14 @@ pub enum TextView<'a> {
 impl Text {
     /// `map` over batches of up to `batch_rows` rows.
     pub fn new(map: &TextMap, batch_rows: usize) -> Result<Self, String> {
-        let seen = match map {
-            TextMap::RegexpReplace { .. } => seen_slots(batch_rows),
-            _ => 0,
+        let (growth, map) = (Growth::of(map), Map::new(map)?);
+        let seen = match map.repeats_cost() {
+            true => seen_slots(batch_rows),
+            false => 0,
         };
         Ok(Self {
-            map: Map::new(map)?,
-            growth: Growth::of(map),
+            map,
+            growth,
             offsets: vec![0; batch_rows + 1],
             bytes: Vec::new(),
             seen: vec![0; seen],
@@ -600,7 +629,7 @@ impl Text {
                         match first {
                             Some(first) => out
                                 .extend_from_within(ends[first] as usize..ends[first + 1] as usize),
-                            None => map.map_into(utf8(value)?, out),
+                            None => map.map_into(value, out)?,
                         }
                         Ok(())
                     },
@@ -709,7 +738,7 @@ fn mapped(map: &mut Map, growth: Growth, entries: Entries<'_>) -> Result<DictEnt
         let value = entries
             .bytes(at)
             .ok_or("a dictionary entry past its bytes")?;
-        map.map_into(utf8(value)?, &mut out);
+        map.map_into(value, &mut out)?;
         // At most `most`, which fits a u32.
         out_ends.push(out.len() as u32);
     }
@@ -719,5 +748,6 @@ fn mapped(map: &mut Map, growth: Growth, entries: Entries<'_>) -> Result<DictEnt
     })
 }
 
+mod plan;
 #[cfg(test)]
 mod tests;

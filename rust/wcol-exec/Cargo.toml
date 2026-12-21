@@ -19,6 +19,8 @@ compact-parquet-thrift = "0.4.0"
 # is no regular expression.
 regex-automata = { version = "0.4.18", default-features = false, features = ["syntax", "nfa-backtrack", "nfa-pikevm", "unicode-case"] }
 regex-syntax = { version = "0.8.11", default-features = false }
+# A regex's byte plan finds the end of a run of all bytes but one.
+memchr = "2"
 
 [features]
 default = []

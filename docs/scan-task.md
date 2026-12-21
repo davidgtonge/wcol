@@ -1057,8 +1057,19 @@ exchanges as for any column. Scan wire version 3.
   itself), compiled once when the scan opens into `regex-automata`'s NFA (the engine crate
   of `regex`), searched by its bounded backtracker, or by its PikeVM for a value longer than
   the backtracker's 4 KiB visited set holds (a bit a state and byte: 818 bytes for Q28's 40
-  states). `.` and a negated class match a codepoint and `(?i)` folds Unicode's simple case,
-  as in RE2. Built without Unicode's classes, it refuses `\w`, `\d`, `\s` and `\b` (and their
+  states). A pattern of the byte plan's shapes (`kernels/compute/text/plan.rs`), built from
+  its parsed form, is searched by the plan instead: anchored at the start, a sequence of
+  literals, `(?:literal)?`, greedy `*` and `+` runs of a class and groups around them, with a
+  `$` at the end or none (and, as for the backtracker, the trailing `.*$` left to run on to
+  the end), where each run is followed by a literal its class cannot start or ends the
+  pattern, and each class takes every non-ASCII code point or none. It matches with byte
+  compares and `memchr`, never giving a run's bytes back, and finds the match and groups the
+  PikeVM does, which a test holds it to on generated patterns (Q28's runs it at about a fifth
+  of the backtracker's cost). Text is searched as bytes, as LIKE matches it: a value that is
+  not UTF-8 is not refused (the other text maps refuse it). A byte that starts no code point
+  ends the automata's match of a class, where the plan, and the trailing `.*$`, take it as
+  one of a class that takes every byte past ASCII. `.` and a negated class match a codepoint
+  and `(?i)` folds Unicode's simple case, as in RE2. Built without Unicode's classes, it refuses `\w`, `\d`, `\s` and `\b` (and their
   negations), which RE2 reads as ASCII and Unicode's classes would read as Unicode: so a
   pattern runs as RE2 does or is refused, never answered otherwise; `[[:word:]]`,
   `[[:digit:]]`, `[0-9]` and the like are ASCII in both. A pattern it cannot compile and a
@@ -1070,8 +1081,9 @@ exchanges as for any column. Scan wire version 3.
   stack, and keeps a cache a thread, so the scan owns its two caches instead. Over a
   dictionary any map maps the entries once a dictionary and the rows keep their ids, so
   entries that become equal stay apart and grouping goes by value. Over plain rows only the
-  rows the filter keeps are mapped; a replacement maps each value once a batch (the other
-  maps cost less than finding a value's first row): a row repeating a value copies
+  rows the filter keeps are mapped; a replacement the automata run maps each value once a
+  batch (a planned one and the other maps cost less than finding a value's first row): a row
+  repeating a value copies
   what the value's first row wrote, found by hash in a table of twice the batch's rows that
   the floor counts (on full hits about a third of Q28's kept rows are a value's first in
   their batch, and matching was four fifths of its time). A batch's buffer is sized for the

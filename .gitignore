@@ -26,7 +26,8 @@
 /data/oracle-cache/spill/
 
 # Dependencies & build
-node_modules/
+node_modules
+site/dist/
 target/
 dist/
 pkg/

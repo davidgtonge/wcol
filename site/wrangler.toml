@@ -1,0 +1,4 @@
+# Cloudflare Pages — static output from `npm run build:site`
+name = "wcol"
+compatibility_date = "2024-11-01"
+pages_build_output_dir = "site/dist"

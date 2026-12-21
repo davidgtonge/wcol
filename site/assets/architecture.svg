@@ -1,0 +1,174 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 820 400" width="820" height="400" role="img" aria-labelledby="arch-title arch-desc">
+  <title id="arch-title">WCOL execution roles and data flow</title>
+  <desc id="arch-desc">Control plane: SQL enters the Coordinator, which reads Parquet footers, plans the physical graph, distributes row-group work claims to Scanners, allocates task programs and memory floors to Reducers, and hosts the Finaliser. Data plane: Parquet storage feeds parallel Scanners, which decode, filter and combine rows into hash-partitioned streams (64 KiB WCS frames or zero-copy native buffers) to partitioned Reducers with 16-way hash spill to local disk or R2, feeding the Finaliser to produce the query result.</desc>
+  <style>
+    text { font-family: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, monospace; }
+    .canvas { fill: #f7f5f0; stroke: #d8d2c8; stroke-width: 1; }
+    .zone-ctrl { fill: #f1ede4; stroke: #cfc8bc; stroke-width: 1; stroke-dasharray: 4 3; }
+    .zone-group { fill: none; stroke: #c5beb1; stroke-width: 1; stroke-dasharray: 3 3; }
+    .box { fill: #fdfcf9; stroke: #1a1a1a; stroke-width: 1.25; }
+    .box-soft { fill: #fdfcf9; stroke: #5a564e; stroke-width: 1.1; stroke-dasharray: 4 3; }
+    .box-accent { fill: #eef3f8; stroke: #3d5a80; stroke-width: 1.25; }
+    .bar-accent { fill: #3d5a80; }
+    .fig { font-size: 9.5px; font-weight: 600; fill: #5a564e; letter-spacing: 0.06em; }
+    .zone-lbl { font-size: 8.5px; font-weight: 700; fill: #6c665c; letter-spacing: 0.08em; }
+    .role { font-size: 11px; font-weight: 700; fill: #1a1a1a; }
+    .role-accent { font-size: 10px; font-weight: 700; fill: #2c4563; letter-spacing: 0.04em; }
+    .sub { font-size: 9px; fill: #5a564e; }
+    .edge-lbl { font-size: 8.5px; fill: #3d5a80; }
+    .ctrl-lbl { font-size: 8.5px; fill: #6c665c; }
+    .data-line { stroke: #3d5a80; stroke-width: 1.4; fill: none; stroke-linejoin: round; }
+    .ctrl-line { stroke: #7d766b; stroke-width: 1.1; fill: none; stroke-dasharray: 4 3; stroke-linejoin: round; }
+    .spill-line { stroke: #5a564e; stroke-width: 1.2; fill: none; }
+  </style>
+  <defs>
+    <marker id="arr-data" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto">
+      <path d="M0,0.5 L6.5,3.5 L0,6.5 Z" fill="#3d5a80"/>
+    </marker>
+    <marker id="arr-ctrl" markerWidth="6" markerHeight="6" refX="5.5" refY="3" orient="auto">
+      <path d="M0,0.5 L6,3 L0,5.5 Z" fill="#7d766b"/>
+    </marker>
+    <marker id="arr-spill" markerWidth="6" markerHeight="6" refX="5.5" refY="3" orient="auto">
+      <path d="M0,0.5 L6,3 L0,5.5 Z" fill="#5a564e"/>
+    </marker>
+    <marker id="arr-spill-rev" markerWidth="6" markerHeight="6" refX="0.5" refY="3" orient="auto">
+      <path d="M6,0.5 L0,3 L6,5.5 Z" fill="#5a564e"/>
+    </marker>
+  </defs>
+
+  <rect class="canvas" x="0.5" y="0.5" width="819" height="399" rx="3"/>
+  <text class="fig" x="20" y="25">FIG. 1 — EXECUTION ROLES &amp; DATA FLOW (HASH-PARTITIONED GRAPH)</text>
+
+  <!-- Control plane -->
+  <rect class="zone-ctrl" x="20" y="38" width="780" height="84" rx="2"/>
+  <text class="zone-lbl" x="30" y="52">CONTROL PLANE</text>
+
+  <rect class="box" x="32" y="62" width="112" height="48" rx="2"/>
+  <text class="role" x="88" y="83" text-anchor="middle">SQL Query</text>
+  <text class="sub" x="88" y="98" text-anchor="middle">table sources</text>
+
+  <path class="data-line" d="M144 86 L186 86" marker-end="url(#arr-data)"/>
+
+  <rect class="box" x="188" y="58" width="236" height="54" rx="2"/>
+  <rect class="bar-accent" x="188" y="58" width="236" height="3.5" rx="1"/>
+  <text class="role" x="306" y="79" text-anchor="middle">Coordinator</text>
+  <text class="sub" x="306" y="93" text-anchor="middle">footer read · plan · work claims</text>
+  <text class="sub" x="306" y="105" text-anchor="middle">memory floors · attempt fencing</text>
+
+  <!-- Control arrows to data plane -->
+  <path class="ctrl-line" d="M251 112 L251 150" marker-end="url(#arr-ctrl)"/>
+  <text class="ctrl-lbl" x="243" y="138" text-anchor="end">row-group claims</text>
+
+  <path class="ctrl-line" d="M366 112 L366 135 L525 135 L525 150" marker-end="url(#arr-ctrl)"/>
+  <text class="ctrl-lbl" x="448" y="131" text-anchor="middle">task programs &amp; floors</text>
+
+  <path class="ctrl-line" d="M424 85 L725 85 L725 164" marker-end="url(#arr-ctrl)"/>
+  <text class="ctrl-lbl" x="576" y="79" text-anchor="middle">hosts finaliser &amp; commits output</text>
+
+  <!-- Data plane -->
+  <!-- 1. Storage -->
+  <rect class="box-soft" x="18" y="182" width="110" height="90" rx="2"/>
+  <text class="role" x="73" y="206" text-anchor="middle">Parquet</text>
+  <text class="role" x="73" y="221" text-anchor="middle">Storage</text>
+  <text class="sub" x="73" y="242" text-anchor="middle">Local · HTTP · R2</text>
+  <text class="sub" x="73" y="256" text-anchor="middle">range reads</text>
+
+  <!-- Fan-out storage -> scanners -->
+  <path class="data-line" d="M128 227 L146 227"/>
+  <path class="data-line" d="M146 189 L146 265"/>
+  <path class="data-line" d="M146 189 L174 189" marker-end="url(#arr-data)"/>
+  <path class="data-line" d="M146 227 L174 227" marker-end="url(#arr-data)"/>
+  <path class="data-line" d="M146 265 L174 265" marker-end="url(#arr-data)"/>
+
+  <!-- 2. Scanners -->
+  <rect class="zone-group" x="170" y="152" width="162" height="148" rx="2"/>
+  <text class="zone-lbl" x="178" y="165">SCANNERS (1..N)</text>
+
+  <rect class="box" x="178" y="173" width="146" height="32" rx="2"/>
+  <text class="role" x="251" y="187" text-anchor="middle">Scanner 0</text>
+  <text class="sub" x="251" y="199" text-anchor="middle">decode · filter · combine</text>
+
+  <rect class="box" x="178" y="211" width="146" height="32" rx="2"/>
+  <text class="role" x="251" y="225" text-anchor="middle">Scanner 1</text>
+  <text class="sub" x="251" y="237" text-anchor="middle">decode · filter · combine</text>
+
+  <rect class="box" x="178" y="249" width="146" height="32" rx="2"/>
+  <text class="role" x="251" y="263" text-anchor="middle">Scanner N</text>
+  <text class="sub" x="251" y="275" text-anchor="middle">page arena · dict IDs</text>
+
+  <text class="sub" x="251" y="294" text-anchor="middle">bounded read window</text>
+
+  <!-- Scanners -> Exchange -->
+  <path class="data-line" d="M324 189 L354 189" marker-end="url(#arr-data)"/>
+  <path class="data-line" d="M324 227 L354 227" marker-end="url(#arr-data)"/>
+  <path class="data-line" d="M324 265 L354 265" marker-end="url(#arr-data)"/>
+
+  <!-- 3. Hash Exchange -->
+  <rect class="box-accent" x="358" y="173" width="72" height="108" rx="2"/>
+  <text class="role-accent" x="394" y="198" text-anchor="middle">HASH</text>
+  <text class="role-accent" x="394" y="211" text-anchor="middle">EXCHANGE</text>
+  <line x1="368" y1="220" x2="420" y2="220" stroke="#9eb3c9" stroke-width="1"/>
+  <text class="sub" x="394" y="235" text-anchor="middle">hash(k)%R</text>
+  <text class="sub" x="394" y="249" text-anchor="middle">64 KiB WCS</text>
+  <text class="sub" x="394" y="263" text-anchor="middle">0-copy buf</text>
+
+  <text class="edge-lbl" x="394" y="295" text-anchor="middle">≤1 ready / port</text>
+
+  <!-- Exchange -> Reducers -->
+  <path class="data-line" d="M430 197 L458 197" marker-end="url(#arr-data)"/>
+  <path class="data-line" d="M430 255 L458 255" marker-end="url(#arr-data)"/>
+
+  <!-- 4. Reducers -->
+  <rect class="zone-group" x="452" y="152" width="146" height="148" rx="2"/>
+  <text class="zone-lbl" x="460" y="165">REDUCERS (1..R)</text>
+
+  <rect class="box" x="462" y="177" width="126" height="40" rx="2"/>
+  <text class="role" x="525" y="194" text-anchor="middle">Reducer 0</text>
+  <text class="sub" x="525" y="208" text-anchor="middle">merge · rank · spill</text>
+
+  <text class="sub" x="525" y="230" text-anchor="middle">· · ·</text>
+
+  <rect class="box" x="462" y="235" width="126" height="40" rx="2"/>
+  <text class="role" x="525" y="252" text-anchor="middle">Reducer R</text>
+  <text class="sub" x="525" y="266" text-anchor="middle">merge · rank · spill</text>
+
+  <text class="sub" x="525" y="293" text-anchor="middle">widening agg tables</text>
+
+  <!-- Spill -->
+  <path class="spill-line" d="M525 303 L525 323" marker-start="url(#arr-spill-rev)" marker-end="url(#arr-spill)"/>
+  <text class="ctrl-lbl" x="534" y="316">16-way hash spill</text>
+
+  <rect class="box-soft" x="452" y="326" width="146" height="34" rx="2"/>
+  <text class="role" x="525" y="341" text-anchor="middle" style="font-size:10px">Spill Store</text>
+  <text class="sub" x="525" y="353" text-anchor="middle">Local disk · R2 runs</text>
+
+  <!-- Reducers -> Finaliser -->
+  <path class="data-line" d="M588 197 L618 197"/>
+  <path class="data-line" d="M588 255 L618 255"/>
+  <path class="data-line" d="M618 197 L618 255"/>
+  <path class="data-line" d="M618 226 L646 226" marker-end="url(#arr-data)"/>
+
+  <!-- 5. Finaliser -->
+  <rect class="box" x="650" y="168" width="150" height="114" rx="2"/>
+  <rect class="bar-accent" x="650" y="168" width="150" height="3.5" rx="1"/>
+  <text class="role" x="725" y="191" text-anchor="middle">Finaliser</text>
+  <text class="sub" x="725" y="209" text-anchor="middle">merge final states</text>
+  <text class="sub" x="725" y="224" text-anchor="middle">sort · limit · window</text>
+  <text class="sub" x="725" y="239" text-anchor="middle">project &amp; encode</text>
+  <line x1="664" y1="251" x2="786" y2="251" stroke="#e2ddd4" stroke-width="1"/>
+  <text class="sub" x="725" y="268" text-anchor="middle">runs in coordinator</text>
+
+  <path class="data-line" d="M725 282 L725 322" marker-end="url(#arr-data)"/>
+  <rect class="box-accent" x="658" y="326" width="134" height="34" rx="2"/>
+  <text class="role-accent" x="725" y="341" text-anchor="middle">QUERY RESULT</text>
+  <text class="sub" x="725" y="353" text-anchor="middle">JSON · Parquet manifest</text>
+
+  <!-- Legend -->
+  <line x1="20" y1="376" x2="800" y2="376" stroke="#e2ddd4" stroke-width="1"/>
+  <line x1="24" y1="388" x2="48" y2="388" class="data-line"/>
+  <text class="ctrl-lbl" x="56" y="391">Data stream (backpressured)</text>
+  <line x1="230" y1="388" x2="254" y2="388" class="ctrl-line"/>
+  <text class="ctrl-lbl" x="262" y="391">Control plane (plans, claims, leases)</text>
+  <rect class="box-soft" x="498" y="383" width="18" height="10" rx="1"/>
+  <text class="ctrl-lbl" x="524" y="391">External storage / spill</text>
+</svg>

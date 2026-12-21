@@ -18,6 +18,7 @@ use crate::tasks::scan::timings::{since, tick, Timings};
 use crate::tasks::scan::KeyingStats;
 use crate::transport::spill::GrowPlan;
 use crate::transport::spill::RunParts;
+pub use wcol_aggregate::frame::Origin;
 use wcol_aggregate::stream;
 use wcol_aggregate::stream::StreamState;
 use wcol_aggregate::{CombineStats, OutputFrame, ReduceStats};
@@ -105,8 +106,11 @@ enum Slot {
     Empty,
     /// A buffer holding nothing for the task: the host writes it, or takes it.
     Free(Box<[u8]>),
-    /// A buffer holding `len` bytes for the task.
-    Full(Box<[u8]>, usize),
+    /// A buffer holding `len` bytes for the task, from `Origin`: [`Origin::Outside`] when the
+    /// host wrote them ([`StreamPoolSession::input_commit`]), as Workers' transport and the
+    /// FFI do; a native host says where the buffer it moves came from
+    /// ([`StreamPoolSession::input_give`]).
+    Full(Box<[u8]>, usize, Origin),
     /// The buffer is lent to the task's stream, which reads its frames in place and gives it
     /// back, `Free`, once it has read every whole frame in it.
     Lent,
@@ -133,11 +137,11 @@ impl InPort {
         matches!(self.slot, Slot::Full(..))
     }
 
-    /// A full slot's buffer and length, to lend to the task's stream: the slot is `Lent` until
-    /// the stream gives the buffer back.
-    fn lend(&mut self) -> Option<(Box<[u8]>, usize)> {
+    /// A full slot's buffer, length and origin, to lend to the task's stream: the slot is
+    /// `Lent` until the stream gives the buffer back.
+    fn lend(&mut self) -> Option<(Box<[u8]>, usize, Origin)> {
         match std::mem::replace(&mut self.slot, Slot::Lent) {
-            Slot::Full(buf, len) => Some((buf, len)),
+            Slot::Full(buf, len, origin) => Some((buf, len, origin)),
             other => {
                 self.slot = other;
                 None
@@ -147,7 +151,7 @@ impl InPort {
 
     /// The task has consumed the slot's bytes: the host may write or take it again.
     fn release(&mut self) {
-        if let Slot::Full(buf, _) = std::mem::replace(&mut self.slot, Slot::Empty) {
+        if let Slot::Full(buf, ..) = std::mem::replace(&mut self.slot, Slot::Empty) {
             self.slot = Slot::Free(buf);
         }
     }
@@ -529,7 +533,7 @@ impl StreamPoolSession {
             p.slot = Slot::Free(buf);
             return Err(WcolError::from("invalid input commit length"));
         }
-        p.slot = Slot::Full(buf, length as usize);
+        p.slot = Slot::Full(buf, length as usize, Origin::Outside);
         Ok(())
     }
 
@@ -673,9 +677,16 @@ impl StreamPoolSession {
     }
 
     /// Give `port`, which holds no buffer and has not ended, a published buffer of the port's
-    /// size and the `len` bytes it holds: the consumer's end of moving an edge's buffer.
+    /// size and the `len` bytes it holds, from `origin`: the consumer's end of moving an edge's
+    /// buffer. [`Origin::Process`] only for a buffer a task of this process wrote.
     #[cfg(feature = "native")]
-    pub fn input_give(&mut self, port: u32, buf: Box<[u8]>, len: usize) -> WcolResult<()> {
+    pub fn input_give(
+        &mut self,
+        port: u32,
+        buf: Box<[u8]>,
+        len: usize,
+        origin: Origin,
+    ) -> WcolResult<()> {
         let size = self.input_bytes;
         let p = self
             .inputs
@@ -690,7 +701,7 @@ impl StreamPoolSession {
                 buf.len()
             )));
         }
-        p.slot = Slot::Full(buf, len);
+        p.slot = Slot::Full(buf, len, origin);
         Ok(())
     }
 
@@ -839,7 +850,7 @@ impl StreamPoolSession {
             let Some(input) = inputs.get_mut(port) else {
                 continue;
             };
-            let Slot::Full(buf, len) = &input.slot else {
+            let Slot::Full(buf, len, _) = &input.slot else {
                 continue;
             };
             if !outputs.is_empty() {
@@ -1107,8 +1118,8 @@ impl StreamPoolSession {
                 reclaimed = true;
             }
         }
-        if let Some((buf, len)) = input.lend() {
-            return stream::lend(stream, buf, len)
+        if let Some((buf, len, origin)) = input.lend() {
+            return stream::lend(stream, buf, len, origin)
                 .map(|()| true)
                 .map_err(failed);
         }
@@ -1133,7 +1144,7 @@ impl StreamPoolSession {
         ended: &mut bool,
     ) -> Result<bool, FinaliseError> {
         if let Some(port) = inputs.iter().position(InPort::full) {
-            if let Slot::Full(buf, len) = &inputs[port].slot {
+            if let Slot::Full(buf, len, _) = &inputs[port].slot {
                 rows.feed(port, &buf[..*len], tail)?;
             }
             inputs[port].release();
@@ -1174,8 +1185,8 @@ impl StreamPoolSession {
                     reclaimed = true;
                 }
             }
-            if let Some((buf, len)) = input.lend() {
-                input_lend(reducer, port, buf, len).map_err(failed)?;
+            if let Some((buf, len, origin)) = input.lend() {
+                input_lend(reducer, port, buf, len, origin).map_err(failed)?;
                 return Ok(Some(Event::Poll));
             }
             if input.ended && !input.end_notified {
@@ -1673,7 +1684,7 @@ mod tests {
             assert_ne!(producer.step(10) & STEP_PROGRESS, 0);
             producer.output_release(0).unwrap();
 
-            consumer.input_give(0, buf, len).unwrap();
+            consumer.input_give(0, buf, len, Origin::Process).unwrap();
             assert!(consumer.input_take(0).is_none(), "unread");
             consumer.step(10);
             assert_eq!(consumer.output(0), &[round; 10]);
@@ -1691,14 +1702,23 @@ mod tests {
         let buf = |n: usize| vec![0; n].into_boxed_slice();
         assert!(s.output_give(0, buf(64)).is_err(), "the port holds its own");
         assert!(
-            s.input_give(0, buf(64), 1).is_err(),
+            s.input_give(0, buf(64), 1, Origin::Process).is_err(),
             "the port holds its own"
         );
         let own = s.input_take(0).unwrap();
-        assert!(s.input_give(0, buf(32), 1).is_err(), "another size");
-        assert!(s.input_give(0, buf(64), 0).is_err(), "nothing published");
-        assert!(s.input_give(0, buf(64), 65).is_err(), "more than it holds");
-        s.input_give(0, own, 1).unwrap();
+        assert!(
+            s.input_give(0, buf(32), 1, Origin::Process).is_err(),
+            "another size"
+        );
+        assert!(
+            s.input_give(0, buf(64), 0, Origin::Process).is_err(),
+            "nothing published"
+        );
+        assert!(
+            s.input_give(0, buf(64), 65, Origin::Process).is_err(),
+            "more than it holds"
+        );
+        s.input_give(0, own, 1, Origin::Process).unwrap();
         assert!(s.input_end(0).is_err(), "End waits behind the data");
         s.step(10);
         let (out, _) = s.output_take(0).unwrap();

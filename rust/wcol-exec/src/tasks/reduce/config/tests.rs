@@ -1,4 +1,4 @@
-use wcol_aggregate::frame::open;
+use wcol_aggregate::frame::{open, Origin};
 use wcol_aggregate::stream::MAX_FRAME;
 use wcol_aggregate::{Cut, Invalid};
 
@@ -199,8 +199,8 @@ fn the_config_opens_a_scans_frames_for_every_clickbench_shape() {
         let (mut passed, mut groups) = (0, 0);
         let stream = scan_frames(program);
         for (_, frame) in wcs_frames(&stream).filter(|(kind, _)| *kind == FrameKind::Partial) {
-            let header =
-                open(frame, &config.schema).unwrap_or_else(|e| panic!("{e:?} for {program:?}"));
+            let header = open(frame, &config.schema, Origin::Outside)
+                .unwrap_or_else(|e| panic!("{e:?} for {program:?}"));
             passed += header.passed_rows;
             groups += groups_of(&config.schema, frame).len();
         }

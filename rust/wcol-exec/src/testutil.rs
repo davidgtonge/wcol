@@ -3,6 +3,7 @@
 
 use wcol_aggregate::agg;
 use wcol_aggregate::agg::{Agg, State};
+use wcol_aggregate::frame::Origin;
 use wcol_aggregate::pack::MAX_FIXED;
 use wcol_aggregate::schema::{read_key, Part, Schema};
 use wcol_aggregate::stream::{FrameKind, HEADER_BYTES};
@@ -429,7 +430,7 @@ pub(crate) struct Group {
 
 /// The groups of `payload`, a frame of `schema`.
 pub(crate) fn groups_of(schema: &Schema, payload: &[u8]) -> Vec<Group> {
-    let frame = decode(schema, payload).unwrap();
+    let frame = decode(schema, payload, Origin::Outside).unwrap();
     let (groups, rw) = (frame.groups(), schema.row_words());
     let mut canonical = [0; MAX_FIXED];
     (0..groups.len())

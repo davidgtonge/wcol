@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 use std::time::Instant;
 
+use wcol_aggregate::frame::Origin;
 use wcol_aggregate::pack::MAX_FIXED;
 use wcol_aggregate::schema::Schema;
 use wcol_aggregate::stream;
@@ -74,7 +75,8 @@ pub fn reduce(
                         .unwrap_or_else(|| vec![0; MAX_FRAME].into_boxed_slice());
                     let len = buf.len().min(streams[i].len() - fed[i]);
                     buf[..len].copy_from_slice(&streams[i][fed[i]..fed[i] + len]);
-                    input_lend(&mut r, i, buf, len).map_err(|e| format!("{e:?}"))?;
+                    input_lend(&mut r, i, buf, len, Origin::Outside)
+                        .map_err(|e| format!("{e:?}"))?;
                     fed[i] += len;
                     Event::Poll
                 }
@@ -127,8 +129,8 @@ pub fn group_rows(schema: &Schema, frames: &[u8]) -> Result<Vec<GroupRow>, Strin
         if frame.kind != FrameKind::Partial {
             continue;
         }
-        let decoded =
-            reduce::frames::decode(schema, &whole[HEADER_BYTES..]).map_err(|e| format!("{e:?}"))?;
+        let decoded = reduce::frames::decode(schema, &whole[HEADER_BYTES..], Origin::Outside)
+            .map_err(|e| format!("{e:?}"))?;
         let (batch, rw) = (decoded.groups(), schema.row_words());
         let mut canonical = [0; MAX_FIXED];
         for i in 0..batch.len() {

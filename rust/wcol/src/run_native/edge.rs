@@ -35,7 +35,7 @@ use std::sync::atomic::{fence, AtomicBool, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TryRecvError, TrySendError};
 use std::sync::Arc;
 
-use wcol_exec::transport::stream_pool::StreamPoolSession;
+use wcol_exec::transport::stream_pool::{Origin, StreamPoolSession};
 
 /// What an edge's full queue carries, in order: each published buffer with the bytes it holds,
 /// then the stream's end, `Absent` when it carried none.
@@ -57,6 +57,18 @@ pub(crate) enum Peer {
 }
 
 impl Peer {
+    /// Where the frames a producer that is this peer publishes come from: a task of this
+    /// process wrote them with WCOL's own writers, in this address space, so the consumer checks
+    /// their structure but reads no key ([`Origin::Process`]); a transport received them from
+    /// another process, as the reducer server's and `run_procs`' edges do, so every key is read
+    /// ([`Origin::Outside`]).
+    pub fn origin(&self) -> Origin {
+        match self {
+            Peer::Task(_) => Origin::Process,
+            Peer::Remote(_) => Origin::Outside,
+        }
+    }
+
     /// Tell the other end: note a task to wake in `wakes`, or ring the transport.
     pub fn tell(&mut self, wakes: &mut Vec<usize>) {
         match self {
@@ -279,7 +291,7 @@ impl In {
             let given = match item {
                 Item::Published(buf, len) => {
                     (self.empty, moved.carried) = (false, len);
-                    session.input_give(self.port, buf, len)
+                    session.input_give(self.port, buf, len, self.from.origin())
                 }
                 Item::End => {
                     self.closed = true;

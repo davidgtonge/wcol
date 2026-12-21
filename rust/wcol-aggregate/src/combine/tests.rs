@@ -4,7 +4,7 @@ use std::ops::Range;
 use super::*;
 use crate::agg::{self, Agg, FloatRows, Input, IntRows, State};
 use crate::arena::Slot;
-use crate::frame::{decode_rows, open};
+use crate::frame::{decode_rows, open, Origin};
 use crate::pack::{CANONICAL, MAX_FIXED};
 use crate::schema::{canonical_key_hash, put_key, Part, APPROX_DISTINCT, COUNT_DISTINCT};
 use crate::sketch;
@@ -420,7 +420,7 @@ fn combine(c: &mut Combiner, input: &Groups, slice: usize) -> Sent {
 fn decoded(s: &Schema, sent: &[(u32, Vec<u8>)]) -> Vec<(u32, Groups, u64)> {
     sent.iter()
         .map(|(p, payload)| {
-            let header = open(payload, s).unwrap();
+            let header = open(payload, s, Origin::Outside).unwrap();
             let (n, rw) = (header.rows, s.row_words());
             let (mut offsets, mut words) = (vec![0; n + 1], vec![0; n * rw]);
             let mut hashes = vec![0; n];
@@ -643,7 +643,9 @@ fn rows_cannot_be_added_while_a_flush_is_being_sent() {
     empty.flush();
     let (_, frame) = next_frame(&mut empty, None).unwrap().unwrap();
     assert_eq!(
-        open(&frame[HEADER_BYTES..], &schema()).unwrap().passed_rows,
+        open(&frame[HEADER_BYTES..], &schema(), Origin::Outside)
+            .unwrap()
+            .passed_rows,
         0
     );
 }
@@ -779,7 +781,7 @@ fn the_smallest_cap_holds_one_group_with_its_largest_sketch() {
     let [(_, payload)] = sent.as_slice() else {
         panic!("one frame");
     };
-    let header = open(payload, s).unwrap();
+    let header = open(payload, s, Origin::Outside).unwrap();
     assert_eq!(header.sketches(payload).len(), s.max_sketch_bytes());
     assert_eq!(
         merged(s, [decoded(s, &sent)[0].1.all()]),
@@ -1388,7 +1390,7 @@ fn adapt(s: &Schema, keys: &[Vec<Part>]) -> (bool, u64, u64) {
     }
     let groups = sent
         .iter()
-        .map(|(_, f)| open(f, s).unwrap().rows as u64)
+        .map(|(_, f)| open(f, s, Origin::Outside).unwrap().rows as u64)
         .sum();
     (c.forwarding(), groups, c.stats().rows)
 }

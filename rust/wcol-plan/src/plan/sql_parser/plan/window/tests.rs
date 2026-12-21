@@ -159,7 +159,6 @@ fn a_frame_ends_at_the_peers_by_default_and_as_written() {
 #[test]
 fn windows_it_does_not_compute_are_refused() {
     for sql in [
-        "SELECT lag(a) OVER (ORDER BY b) FROM x",
         "SELECT min(a) OVER () FROM x",
         "SELECT count(DISTINCT a) OVER () FROM x",
         "SELECT ntile(4) OVER (ORDER BY a) FROM x",
@@ -216,5 +215,43 @@ fn a_reader_does_not_merge_a_windowed_query() {
     assert_eq!(
         refusal(sql),
         "a CTE or derived table that groups, cuts or windows its rows, outside a query job"
+    );
+}
+
+/// LAG and LEAD read another row's value, a frame clause ignored; an aggregate of the one row
+/// `k` before is LAG's `k`, AVG's of a float only. Text, a default or a negative offset are
+/// refused.
+#[test]
+fn lag_lead_and_the_row_k_before_shift_a_column() {
+    let shift = |over: &str| {
+        let (logical, _) = plan(&format!("SELECT {over} FROM x")).unwrap();
+        windows(&logical)[0].function
+    };
+    let by = |column, by| WindowFunction::Shift { column, by };
+    assert_eq!(shift("lag(a) OVER (ORDER BY b)"), by(0, -1));
+    assert_eq!(
+        shift("lead(b, 3) OVER (PARTITION BY t ORDER BY a ROWS UNBOUNDED PRECEDING)"),
+        by(1, 3)
+    );
+    let before = "OVER (ORDER BY b ROWS BETWEEN 2 PRECEDING AND 2 PRECEDING)";
+    assert_eq!(shift(&format!("max(a) {before}")), by(0, -2));
+    assert_eq!(shift(&format!("sum(a) {before}")), by(0, -2));
+    // `a / 2` is column 6, after the constant 2.
+    assert_eq!(shift(&format!("avg(a / 2) {before}")), by(6, -2));
+    let not_a_number = "a window LAG or LEAD of a column that is not a plain number, or an AVG \
+                        of one row of an integer";
+    for sql in [
+        "SELECT lag(t) OVER (ORDER BY a) FROM x",
+        "SELECT lead(d) OVER (ORDER BY a) FROM x",
+        &format!("SELECT avg(a) {before} FROM x"),
+    ] {
+        assert_eq!(refusal(sql), not_a_number, "{sql}");
+    }
+    let offset = "a LAG or LEAD but of a whole number of rows, without a default";
+    assert_eq!(refusal("SELECT lag(a, 1, 0) OVER () FROM x"), offset);
+    assert_eq!(refusal("SELECT lead(a, b) OVER () FROM x"), offset);
+    assert_eq!(
+        refusal("SELECT max(a) OVER (ORDER BY b ROWS BETWEEN 2 PRECEDING AND 1 PRECEDING) FROM x"),
+        FUNCTIONS
     );
 }

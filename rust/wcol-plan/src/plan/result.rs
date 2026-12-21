@@ -124,7 +124,8 @@ pub fn row_file(
 }
 
 /// The Parquet column of `window`, which [`row_file`] names: a rank or count is INT64, an
-/// integer SUM too, other SUMs and AVG are DOUBLE, and a SUM or AVG of no value is NULL.
+/// integer SUM too, other SUMs and AVG are DOUBLE, and a SUM or AVG of no value is NULL. A
+/// LAG or LEAD is its column's type, NULL past its partition.
 fn window_export(window: &Window, catalog: &[CatalogColumn]) -> ExportColumn {
     use wcol_parquet::physical_type::{is_integer, DOUBLE, INT64};
     let integer = |column: u32| catalog.get(column as usize).map(|c| is_integer(c.physical));
@@ -133,7 +134,13 @@ fn window_export(window: &Window, catalog: &[CatalogColumn]) -> ExportColumn {
             kind: AggKind::Sum,
             column: Some(column),
             ..
-        } if integer(column) == Some(true) => (INT64, true),
+        }
+        | WindowFunction::Shift { column, .. }
+            if integer(column) == Some(true) =>
+        {
+            (INT64, true)
+        }
+        WindowFunction::Shift { .. } => (DOUBLE, true),
         WindowFunction::Aggregate {
             kind: AggKind::Sum | AggKind::Avg,
             ..

@@ -224,6 +224,38 @@ mod tests {
         assert!(decode_coordinator_steps(&steps).is_err());
     }
 
+    /// Each window function crosses the wire whole, a LEAD's offset and a LAG's negative one.
+    #[test]
+    fn a_window_step_round_trips() {
+        use crate::program::types::{AggKind, Frame, SortTarget, WindowFunction};
+        let window = |column, function| Window {
+            column,
+            function,
+            partition: vec![1],
+            order: vec![SortKey {
+                target: SortTarget::Column(2),
+                descending: true,
+                nulls_first: false,
+            }],
+        };
+        let steps = vec![CoordinatorStep::Window(vec![
+            window(7, WindowFunction::Shift { column: 3, by: -2 }),
+            window(8, WindowFunction::Shift { column: 4, by: 1 }),
+            window(
+                9,
+                WindowFunction::Aggregate {
+                    kind: AggKind::Sum,
+                    column: Some(3),
+                    frame: Frame::Row,
+                },
+            ),
+        ])];
+        assert_eq!(
+            decode_coordinator_steps(&encode_coordinator_steps(&steps)).unwrap(),
+            steps
+        );
+    }
+
     #[cfg(feature = "coordinator")]
     #[test]
     fn a_json_step_round_trips() {

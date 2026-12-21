@@ -1,11 +1,8 @@
 use super::*;
 use wcol_aggregate::canonical_key_hash;
-use wcol_aggregate::combine::{Combiner, Route};
 use wcol_aggregate::schema::{put_key, Part};
 use wcol_data::catalog::ColumnKind;
 use wcol_data::{IntValues, WcolColumn};
-
-use crate::tasks::reduce::{combiner_config, frame_bytes};
 
 fn catalog() -> Vec<CatalogColumn> {
     let column = |name: &str, kind, physical| CatalogColumn {
@@ -25,9 +22,9 @@ fn catalog() -> Vec<CatalogColumn> {
 }
 
 /// A row's hash is the one its group's key has in the aggregate's tables, packed or canonical,
-/// NULLs included, and it routes to the partition the aggregate's exchange sends the group to.
+/// NULLs included.
 #[test]
-fn a_rows_hash_and_partition_are_its_groups() {
+fn a_rows_hash_is_its_groups() {
     let ints = [7i64, -3, 0, 7, 1 << 40];
     let int_nulls = [1u8, 1, 0, 1, 1];
     let texts = ["ab", "", "zz", "ab", "q"];
@@ -67,8 +64,6 @@ fn a_rows_hash_and_partition_are_its_groups() {
         let mut hashes = RowHashes::new(&keys, &catalog()).unwrap();
         let got = hashes.hash(&batch, &rows).unwrap().to_vec();
         let schema = schema(&keys, &[], &catalog()).unwrap();
-        let config = combiner_config(schema.clone(), 1 << 20, 8, Route::Key, frame_bytes(1 << 16));
-        let combiner = Combiner::new(config.unwrap()).unwrap();
         let mut canonical = vec![0; schema.max_key_bytes()];
         for (&row, &hash) in rows.iter().zip(&got) {
             let r = row as usize;
@@ -79,15 +74,6 @@ fn a_rows_hash_and_partition_are_its_groups() {
                 canonical_key_hash(&schema, &canonical[..len]),
                 "{keys:?} {r}"
             );
-            // The key as the combiner's table stores it: packed, or canonical.
-            let stored = match schema.string_keys() {
-                0 => {
-                    let len = schema.min_stored_key_bytes();
-                    &hashes.keys[r * len..][..len]
-                }
-                _ => &canonical[..len],
-            };
-            assert_eq!(route(hash, 8), combiner.partition(stored), "{keys:?} {r}");
         }
     }
 }

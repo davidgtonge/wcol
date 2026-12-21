@@ -14,6 +14,10 @@ records remain only for a COUNT(DISTINCT)'s groups, folded one at a time by a pa
 pair table (`rank::offer`, `spill::end_pass`). Where what follows says "the final merge", "the
 runs" or "run records", it is the record of the design before.
 
+Superseded again 2026-12-21: a COUNT(DISTINCT)'s pairs fold into their groups in the table
+([count-distinct](count-distinct.md), decision 4), which `rank::cut_table` cuts as any table's
+groups. No rounds and no arena of records remain, and the rank holds `keep` counts alone.
+
 Extended 2026-12-18: a LIMIT with no ORDER BY cuts too ([any groups](#any-groups-under-an-unordered-limit)).
 Extended 2026-12-19: a LIMIT ordered by group keys alone cuts to the least groups by them
 ([the least groups](#the-least-groups-under-a-limit-by-key)).

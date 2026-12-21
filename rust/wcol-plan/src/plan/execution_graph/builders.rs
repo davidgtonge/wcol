@@ -161,7 +161,7 @@ pub(super) fn finaliser_program(
     })
 }
 
-/// The reducer's rank holds `skip + fetch` groups' counts and records
+/// The reducer's rank holds `skip + fetch` groups' counts
 /// ([`wcol_aggregate::Reducer::rank_bytes`]); past this the planner gives the reducer no rank,
 /// and the finalizer cuts the same rows from more groups (`limit-and-rank.md`, decision 3).
 const RANK_BYTES: usize = 1 << 20;

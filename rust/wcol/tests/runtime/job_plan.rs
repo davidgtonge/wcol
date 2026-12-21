@@ -2562,7 +2562,9 @@ fn a_wide_rows_scan_reads_ahead_less_rather_than_cut_its_pages() {
     let settings = scan.source.scan;
     assert_eq!(settings.page_bytes, bound.page_bytes as u64);
     assert_eq!(settings.dictionary_bytes, bound.dictionary_bytes as u64);
-    assert!(settings.window < 8, "{settings:?}");
+    // Less read ahead than R2's eight reads of 2 MiB, in however many buffers.
+    let window = u64::from(settings.window) * settings.read_bytes;
+    assert!(window < 8 << 21, "{settings:?}");
     let answer = native_answer(&file, &plan, Order::Tiers);
     assert_eq!(json_rows(&answer, false).len(), 10, "{answer:.400}");
 }

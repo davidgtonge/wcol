@@ -11,7 +11,7 @@ use crate::plan::execution_graph::{
 use crate::plan::logical::WcolLogicalPlan;
 use crate::plan::physical_plan::{
     lower_to_physical, row_id_column, ChunkMeta, Merge, ParquetMetadataCatalog,
-    PhysicalPlannerConfig, ScanPlan, Shape, Sink, WcolPhysicalPlan,
+    PhysicalPlannerConfig, ScanPlan, Shape, Sink, WcolPhysicalPlan, WINDOW_BUFFERS,
 };
 use crate::plan::refusal::Refusal;
 use crate::plan::result::{
@@ -346,17 +346,18 @@ pub(crate) fn same_schema<'a>(objects: &[(&str, &'a Plan)]) -> WcolResult<&'a Pl
     Ok(first)
 }
 
-/// The planner's fetch settings for a scan of `groups`, as the scanner takes them: a buffer for
-/// each column it reads and the reads ahead, at most the fetch depth.
+/// The planner's fetch settings for a scan of `groups`, as the scanner takes them: its window,
+/// split into a buffer for each column it reads and the reads ahead where the host reads
+/// ahead so ([`PhysicalPlannerConfig::reads_ahead`]), at most [`WINDOW_BUFFERS`].
 fn scan_reads(config: &PhysicalPlannerConfig, groups: &[IngestGroup]) -> Reads {
-    let columns = chunk_columns(groups).len();
-    let window = columns
-        .saturating_add(config.reads_ahead)
-        .min(config.fetch_depth);
+    // One buffer asks for no split: the window's own reads.
+    let buffers =
+        (config.reads_ahead).map_or(1, |ahead| chunk_columns(groups).len().saturating_add(ahead));
     Reads {
-        window: u32::try_from(window).unwrap_or(u32::MAX),
+        window: u32::try_from(config.fetch_depth).unwrap_or(u32::MAX),
         read_bytes: config.max_request_bytes,
         gap_bytes: config.max_gap_bytes,
+        buffers: buffers.min(WINDOW_BUFFERS) as u32,
     }
 }
 
@@ -421,9 +422,8 @@ fn scan_program(
 ) -> WcolResult<ScanProgram> {
     let output = scan_output(&plan.shape, &source, computed, catalog, COMBINER_BYTES);
     let size = |limit: usize| {
-        // At most the window given, so it fits in a u32, and one read ahead if it has one.
-        let least = reads.window.min(2) as usize;
-        let window = (reads.window as usize * limit / SCAN_BYTES_LIMIT).max(least) as u32;
+        // At most the window given, so it fits in a u32.
+        let window = (reads.window as usize * limit / SCAN_BYTES_LIMIT).max(1) as u32;
         let reads = Reads { window, ..reads };
         let held = output.dictionaries();
         size_groups(
@@ -808,10 +808,10 @@ mod tests {
         assert_eq!(fit_scan(MIB, |limit| Some(limit + MIB)), SCAN_BYTES_LIMIT);
     }
 
-    /// A scan's window holds a buffer for each column it reads and the reads ahead, within the
-    /// fetch depth: on the native host one ahead, on R2 all eight.
+    /// A scan's window holds `fetch_depth` reads' bytes, split into a buffer for each column it
+    /// reads and the reads ahead: on the native host two reads, on R2 eight.
     #[test]
-    fn a_scan_reads_a_buffer_a_column_and_its_reads_ahead() {
+    fn a_scan_splits_its_window_into_a_buffer_a_column_and_its_reads_ahead() {
         let chunk = |column| IngestGroupChunk {
             column,
             offset: 0,
@@ -823,19 +823,26 @@ mod tests {
             dictionary_bytes: None,
             int_range: None,
         };
-        let window = |columns: u32, reads_ahead| {
+        let window = |columns: u32, fetch_depth, reads_ahead| {
             let groups = [IngestGroup {
                 row_group: 0,
                 rows: 1,
                 chunks: (0..columns).map(chunk).collect(),
             }];
             let config = PhysicalPlannerConfig {
+                fetch_depth,
                 reads_ahead,
                 ..PhysicalPlannerConfig::default()
             };
-            scan_reads(&config, &groups).window
+            let reads = scan_reads(&config, &groups);
+            (reads.window, reads.buffers)
         };
-        assert_eq!((window(1, 1), window(4, 1), window(9, 1)), (2, 5, 8));
-        assert_eq!((window(1, 7), window(4, 7)), (8, 8));
+        // Native: two reads' bytes, in a buffer a column and one ahead.
+        assert_eq!(window(1, 2, Some(1)), (2, 2));
+        assert_eq!(window(3, 2, Some(1)), (2, 4));
+        assert_eq!(window(105, 2, Some(1)), (2, 8));
+        // R2, and a read-back: the window's own reads, unsplit.
+        assert_eq!((window(1, 8, None), window(105, 8, None)), ((8, 1), (8, 1)));
+        assert_eq!(window(105, 2, None), (2, 1));
     }
 }

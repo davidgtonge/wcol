@@ -3,7 +3,7 @@ set -eo pipefail
 
 # Build WCOL's native_run from source (https://github.com/davidgtonge/wcol, MIT), with the
 # Rust toolchain the repository pins. Idempotent: only build if ./native_run is missing.
-WCOL_REF="${WCOL_REF:-b6a176b05e55a3bfed71ddfb003aea9541337841}"
+WCOL_REF="${WCOL_REF:-52972cdc2853bf17fd136fa5bd952655605b8af5}"
 
 if [ ! -x native_run ]; then
     apt=(apt-get)

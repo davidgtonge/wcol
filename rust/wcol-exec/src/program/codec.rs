@@ -436,11 +436,16 @@ pub fn encode_window(window: &Window, out: &mut Vec<u8>) {
             encode_agg_kind(kind, out);
             out.push(u8::from(column.is_some()));
             push_u32(out, column.unwrap_or(0));
-            out.push(match frame {
-                Frame::Partition => 1,
-                Frame::Peers => 2,
-                Frame::Row => 3,
-            });
+            match frame {
+                Frame::Peers => out.push(2),
+                Frame::Rows { start, end } => {
+                    out.push(4);
+                    for bound in [start, end] {
+                        out.push(u8::from(bound.is_some()));
+                        push_u64(out, bound.unwrap_or(0) as u64);
+                    }
+                }
+            }
         }
         WindowFunction::Shift { column, by } => {
             out.push(5);
@@ -469,9 +474,17 @@ pub fn decode_window(cur: &mut &[u8]) -> Result<Window, LogicalWireError> {
             let present = read_u8(cur)? != 0;
             let column = read_u32(cur)?;
             let frame = match read_u8(cur)? {
-                1 => Frame::Partition,
                 2 => Frame::Peers,
-                3 => Frame::Row,
+                4 => {
+                    let mut bound = || -> Result<_, LogicalWireError> {
+                        let bounded = read_u8(cur)? != 0;
+                        Ok(Some(read_u64(cur)? as i64).filter(|_| bounded))
+                    };
+                    Frame::Rows {
+                        start: bound()?,
+                        end: bound()?,
+                    }
+                }
                 _ => return Err(LogicalWireError::UnknownTag),
             };
             WindowFunction::Aggregate {

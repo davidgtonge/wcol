@@ -28,19 +28,19 @@ pub(super) fn plan_window(
             ("row_number", []) => WindowFunction::RowNumber,
             ("rank", []) => WindowFunction::Rank,
             ("dense_rank", []) => WindowFunction::DenseRank,
-            ("lag", [arg, offset @ ..]) => shift(arg, -rows(offset)?, false, cols)?,
-            ("lead", [arg, offset @ ..]) => shift(arg, rows(offset)?, false, cols)?,
+            ("lag", [arg, offset @ ..]) => shift(arg, -rows(offset)?, cols)?,
+            ("lead", [arg, offset @ ..]) => shift(arg, rows(offset)?, cols)?,
             _ => return Err(PlanError::Unsupported(FUNCTIONS)),
         },
-        // An aggregate of the one row `k` before is that row's value: LAG's.
+        // A MIN or MAX of the one row `k` before is that row's value: LAG's.
         (
             Expr::Agg {
-                func: func @ (AggFn::Min | AggFn::Max | AggFn::Sum | AggFn::Avg),
+                func: AggFn::Min | AggFn::Max,
                 distinct: false,
                 arg,
             },
             Some(k),
-        ) => shift(arg, -k, *func == AggFn::Avg, cols)?,
+        ) => shift(arg, -k, cols)?,
         (
             Expr::Agg {
                 func,
@@ -94,25 +94,15 @@ pub(super) fn plan_window(
     })
 }
 
-/// `arg`'s value `by` rows on, a plain number's: a float where `float` must be, as an AVG is.
-fn shift(
-    arg: &Expr<'_>,
-    by: i64,
-    float: bool,
-    cols: &mut Columns<'_, '_>,
-) -> Result<WindowFunction, PlanError> {
+/// `arg`'s value `by` rows on, a plain number's.
+fn shift(arg: &Expr<'_>, by: i64, cols: &mut Columns<'_, '_>) -> Result<WindowFunction, PlanError> {
     let column = cols.resolve(arg)?;
     match cols.ty(column) {
-        Some(Type::Float) => {}
-        Some(Type::Int) if !float => {}
-        _ => {
-            return Err(PlanError::Unsupported(
-                "a window LAG or LEAD of a column that is not a plain number, or an AVG of one \
-                 row of an integer",
-            ))
-        }
+        Some(Type::Int | Type::Float) => Ok(WindowFunction::Shift { column, by }),
+        _ => Err(PlanError::Unsupported(
+            "a window LAG or LEAD of a column that is not a plain number",
+        )),
     }
-    Ok(WindowFunction::Shift { column, by })
 }
 
 /// A LAG's or LEAD's offset: 1 without one, else a whole number, and no default.
@@ -138,33 +128,54 @@ fn one_row_before(frame: Option<WindowFrame>) -> Option<i64> {
     }
 }
 
-/// Where an aggregate's frame ends, when it starts at its partition's first row. Without a
-/// frame clause, as in SQL: at the row's last peer when the window is ordered, else at the
-/// partition's last row. A rank takes no frame.
+/// The rows an aggregate's frame holds. Without a frame clause, as in SQL: to the row's last
+/// peer when the window is ordered, else the partition. A rank takes no frame.
 fn frame(frame: Option<WindowFrame>, ordered: bool) -> Result<Frame, PlanError> {
     use FrameBound::{CurrentRow, UnboundedFollowing, UnboundedPreceding};
     let peers = match ordered {
         true => Frame::Peers,
-        false => Frame::Partition,
+        false => Frame::PARTITION,
     };
-    Ok(match frame {
-        None => peers,
+    match frame {
+        None => Ok(peers),
+        Some(WindowFrame {
+            rows: true,
+            start,
+            end,
+        }) => Ok(Frame::Rows {
+            start: offset(start, UnboundedPreceding)?,
+            end: offset(end, UnboundedFollowing)?,
+        }),
         Some(WindowFrame {
             start: UnboundedPreceding,
             end,
-            rows,
-        }) => match (end, rows) {
-            (UnboundedFollowing, _) => Frame::Partition,
-            (CurrentRow, true) => Frame::Row,
-            (CurrentRow, false) => peers,
-            _ => return Err(PlanError::Unsupported(FRAMES)),
+            ..
+        }) => match end {
+            UnboundedFollowing => Ok(Frame::PARTITION),
+            CurrentRow => Ok(peers),
+            _ => Err(PlanError::Unsupported(FRAMES)),
         },
-        Some(_) => return Err(PlanError::Unsupported(FRAMES)),
-    })
+        Some(_) => Err(PlanError::Unsupported(FRAMES)),
+    }
 }
 
-const FRAMES: &str =
-    "a window frame other than from the partition's first row to the current row or its last";
+/// A ROWS frame's bound as places on from the row, `None` the partition's edge `unbounded`
+/// names.
+fn offset(bound: FrameBound, unbounded: FrameBound) -> Result<Option<i64>, PlanError> {
+    let places = |rows: u64| i64::try_from(rows).map_err(|_| PlanError::Unsupported(FRAMES));
+    match bound {
+        bound if bound == unbounded => Ok(None),
+        FrameBound::Preceding(rows) => Ok(Some(-places(rows)?)),
+        FrameBound::CurrentRow => Ok(Some(0)),
+        FrameBound::Following(rows) => Ok(Some(places(rows)?)),
+        FrameBound::UnboundedPreceding | FrameBound::UnboundedFollowing => {
+            Err(PlanError::Unsupported(FRAMES))
+        }
+    }
+}
+
+const FRAMES: &str = "a RANGE frame other than from the partition's first row to the current row \
+                      or its last, or a GROUPS frame";
 
 /// `window`'s result column name, as DuckDB names it.
 pub(super) fn window_name(window: &Window<'_>) -> String {

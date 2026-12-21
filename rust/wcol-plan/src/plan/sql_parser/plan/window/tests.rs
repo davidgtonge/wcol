@@ -114,12 +114,15 @@ fn a_row_query_gains_a_column_for_each_window() {
             WindowFunction::Aggregate {
                 kind: AggKind::Sum,
                 column: Some(1),
-                frame: Frame::Row
+                frame: Frame::Rows {
+                    start: None,
+                    end: Some(0)
+                }
             },
             WindowFunction::Aggregate {
                 kind: AggKind::CountStar,
                 column: None,
-                frame: Frame::Partition
+                frame: Frame::PARTITION
             },
         ]
     );
@@ -138,20 +141,50 @@ fn a_frame_ends_at_the_peers_by_default_and_as_written() {
         }
     };
     assert_eq!(frame("ORDER BY b"), Frame::Peers);
-    assert_eq!(frame("PARTITION BY b"), Frame::Partition);
+    assert_eq!(frame("PARTITION BY b"), Frame::PARTITION);
     assert_eq!(
         frame("ORDER BY b RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW"),
         Frame::Peers
     );
-    assert_eq!(frame("ORDER BY b ROWS UNBOUNDED PRECEDING"), Frame::Row);
+    assert_eq!(
+        frame("ORDER BY b ROWS UNBOUNDED PRECEDING"),
+        Frame::Rows {
+            start: None,
+            end: Some(0)
+        }
+    );
     assert_eq!(
         frame("ORDER BY b ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING"),
-        Frame::Partition
+        Frame::PARTITION
+    );
+    let rows = |start, end| Frame::Rows { start, end };
+    assert_eq!(
+        frame("ORDER BY b ROWS 6 PRECEDING"),
+        rows(Some(-6), Some(0))
     );
     assert_eq!(
-        refusal("SELECT sum(a) OVER (ORDER BY b ROWS 6 PRECEDING) FROM x"),
-        FRAMES
+        frame("ORDER BY b ROWS BETWEEN 1 PRECEDING AND 2 FOLLOWING"),
+        rows(Some(-1), Some(2))
     );
+    assert_eq!(
+        frame("ORDER BY b ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING"),
+        rows(None, Some(-1))
+    );
+    assert_eq!(
+        frame("ORDER BY b ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING"),
+        rows(Some(0), None)
+    );
+    for over in [
+        "ORDER BY b RANGE BETWEEN 1 PRECEDING AND CURRENT ROW",
+        "ORDER BY b RANGE BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING",
+        "ORDER BY b ROWS BETWEEN UNBOUNDED FOLLOWING AND CURRENT ROW",
+    ] {
+        assert_eq!(
+            refusal(&format!("SELECT sum(a) OVER ({over}) FROM x")),
+            FRAMES,
+            "{over}"
+        );
+    }
     // A rank takes no frame.
     assert!(plan("SELECT rank() OVER (ORDER BY b ROWS 6 PRECEDING) FROM x").is_ok());
 }
@@ -218,8 +251,8 @@ fn a_reader_does_not_merge_a_windowed_query() {
     );
 }
 
-/// LAG and LEAD read another row's value, a frame clause ignored; an aggregate of the one row
-/// `k` before is LAG's `k`, AVG's of a float only. Text, a default or a negative offset are
+/// LAG and LEAD read another row's value, a frame clause ignored; a MIN or MAX of the one row
+/// `k` before is LAG's `k`, and a SUM of it a frame. Text, a default or a negative offset are
 /// refused.
 #[test]
 fn lag_lead_and_the_row_k_before_shift_a_column() {
@@ -235,15 +268,21 @@ fn lag_lead_and_the_row_k_before_shift_a_column() {
     );
     let before = "OVER (ORDER BY b ROWS BETWEEN 2 PRECEDING AND 2 PRECEDING)";
     assert_eq!(shift(&format!("max(a) {before}")), by(0, -2));
-    assert_eq!(shift(&format!("sum(a) {before}")), by(0, -2));
-    // `a / 2` is column 6, after the constant 2.
-    assert_eq!(shift(&format!("avg(a / 2) {before}")), by(6, -2));
-    let not_a_number = "a window LAG or LEAD of a column that is not a plain number, or an AVG \
-                        of one row of an integer";
+    assert_eq!(shift(&format!("min(a / 2) {before}")), by(6, -2));
+    let summed = WindowFunction::Aggregate {
+        kind: AggKind::Sum,
+        column: Some(0),
+        frame: Frame::Rows {
+            start: Some(-2),
+            end: Some(-2),
+        },
+    };
+    assert_eq!(shift(&format!("sum(a) {before}")), summed);
+    let not_a_number = "a window LAG or LEAD of a column that is not a plain number";
     for sql in [
         "SELECT lag(t) OVER (ORDER BY a) FROM x",
         "SELECT lead(d) OVER (ORDER BY a) FROM x",
-        &format!("SELECT avg(a) {before} FROM x"),
+        &format!("SELECT max(t) {before} FROM x"),
     ] {
         assert_eq!(refusal(sql), not_a_number, "{sql}");
     }

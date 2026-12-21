@@ -93,8 +93,8 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
         ],
     ),
     (
-        "QUALIFY, and frames that do not start at the partition's first row",
-        &["S13", "S80"],
+        "QUALIFY",
+        &["S13"],
     ),
     (
         "USING SAMPLE, * EXCLUDE, * REPLACE and read_parquet",
@@ -131,11 +131,10 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
         ],
     ),
     (
-        "randomized ClickBench queries with window functions WCOL does not compute (LAG, LEAD, \
-         MAX, sliding frames), or beside another gap (a step of no rows, \
-         || or an expression over aggregates), besides the above",
+        "randomized ClickBench queries with windows beside another gap (a step of no rows, || or \
+         an expression over aggregates), besides the above",
         &[
-            "Ra033", "Ra092", "Rb031", "Rb044", "Rb072", "Rb079",
+            "Ra033", "Rb031", "Rb044", "Rb079",
         ],
     ),
     (

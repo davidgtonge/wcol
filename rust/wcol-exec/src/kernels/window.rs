@@ -79,9 +79,9 @@ fn window_column(columns: &[PlainCol], rows: &[usize], window: &Window) -> Resul
                 .take_while(|&&at| tied(&partition, first, at))
                 .count();
         // The current row's peers are `peer_start..peer_end`, the `peers`th of them; the frame
-        // has taken the rows before `taken`.
+        // holds the rows `taken`.
         let (mut peer_start, mut peer_end, mut peers) = (start, start, 0);
-        let (mut taken, mut frame) = (start, Sum::default());
+        let (mut taken, mut frame) = (start..start, Sum::default());
         for k in start..end {
             if k == peer_end {
                 (peer_start, peers) = (k, peers + 1);
@@ -97,19 +97,34 @@ fn window_column(columns: &[PlainCol], rows: &[usize], window: &Window) -> Resul
                 WindowFunction::Rank => values.set_int(at, peer_start - start + 1),
                 WindowFunction::DenseRank => values.set_int(at, peers),
                 WindowFunction::Aggregate {
-                    kind, frame: ends, ..
+                    kind,
+                    frame: bounds,
+                    ..
                 } => {
-                    // Every frame starts at the partition's first row, and ends no earlier
-                    // than the last row's did: each row adds to the frame once.
-                    let frame_end = match ends {
-                        Frame::Partition => end,
-                        Frame::Peers => peer_end,
-                        Frame::Row => k + 1,
+                    // A frame starts and ends no earlier than the last row's did: each row
+                    // joins the frame once and leaves it at most once.
+                    let place = |bound: Option<i64>, edge: usize, past: i64| {
+                        bound.map_or(edge, |by| {
+                            (k as i64 + by + past).clamp(start as i64, end as i64) as usize
+                        })
                     };
-                    for &row in &sorted[taken..frame_end] {
+                    let (first, last) = match bounds {
+                        Frame::Peers => (start, peer_end),
+                        Frame::Rows {
+                            start: from,
+                            end: to,
+                        } => {
+                            let first = place(from, start, 0);
+                            (first, place(to, end, 1).max(first))
+                        }
+                    };
+                    for &row in &sorted[taken.end..last] {
                         frame.add(arg, rows[row]);
                     }
-                    taken = frame_end;
+                    for &row in &sorted[taken.start..first] {
+                        frame.remove(arg, rows[row]);
+                    }
+                    taken = first..last;
                     values.set_aggregate(at, kind, &frame);
                 }
                 WindowFunction::Shift { by, .. } => {
@@ -150,6 +165,23 @@ impl Sum {
             ColData::Wide(values) => self.int += values[row],
             ColData::F64(values) => self.float += values[row],
             // Only COUNT takes text ([`Values::of`]).
+            ColData::Bytes { .. } => {}
+        }
+    }
+
+    /// The frame without `row`, which [`Self::add`] took. A float sum of no value is exactly
+    /// zero again, whatever its additions and removals rounded.
+    fn remove(&mut self, arg: Option<&PlainCol>, row: usize) {
+        self.rows -= 1;
+        let Some(col) = arg.filter(|col| col.nulls[row] != 0) else {
+            return;
+        };
+        self.count -= 1;
+        match &col.data {
+            ColData::I64(values) => self.int -= i128::from(values[row]),
+            ColData::Wide(values) => self.int -= values[row],
+            ColData::F64(_) if self.count == 0 => self.float = 0.0,
+            ColData::F64(values) => self.float -= values[row],
             ColData::Bytes { .. } => {}
         }
     }

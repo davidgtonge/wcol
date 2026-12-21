@@ -2939,3 +2939,94 @@ fn more_workers_than_input_streams_answer() {
     );
     assert_eq!(refused.unwrap_err().class(), ErrorClass::BadInput);
 }
+
+/// One row group of `rows` rows, uncompressed, in column `v`: a dictionary of `rows` distinct
+/// `i64`s, `3i` each, its page `8 * rows` bytes, and each entry's id once, shuffled.
+fn dictionary_fixture(rows: usize) -> Vec<u8> {
+    use compact_parquet_thrift::encode::{
+        scratch_len, write_file, ChunkPlace, Column, ColumnValues, UNCOMPRESSED,
+    };
+    let dictionary: Vec<i64> = (0..rows as i64).map(|i| 3 * i).collect();
+    let ids: Vec<u32> = (0..rows).map(|i| ((i * 7_919) % rows) as u32).collect();
+    let column = Column {
+        name: "v",
+        rows,
+        codec: UNCOMPRESSED,
+        present: None,
+        values: ColumnValues::DictI64 {
+            dictionary: &dictionary,
+            ids: &ids,
+        },
+    };
+    let mut places = [ChunkPlace::default()];
+    let mut scratch = vec![0u8; scratch_len(rows, rows * 8).unwrap()];
+    let mut table = vec![0u32; 256];
+    let mut file = vec![0u8; rows * 16 + (1 << 20)];
+    let n = write_file(
+        &mut file,
+        rows as i64,
+        std::slice::from_ref(&column),
+        &mut places,
+        &mut scratch,
+        &mut table,
+    )
+    .unwrap();
+    file.truncate(n);
+    file
+}
+
+/// A scan reserves a dictionary what one likely needs, 2 MiB, not its footer's bound. A larger
+/// one, here 4 MiB, grows the scan's room by a grant up to that bound and the scan answers;
+/// where the budget leaves nothing to grant, it is refused as it was before it could grow.
+#[test]
+fn a_dictionary_past_its_likely_room_grows_by_a_grant() {
+    let rows = 1 << 19;
+    let file = dictionary_fixture(rows);
+    let sum = 3 * (rows as u64) * (rows as u64 - 1) / 2;
+    // An aggregate lends the scanner's dictionaries; a rows scan copies them.
+    let queries = [
+        (
+            "SELECT COUNT(*), SUM(v) FROM t",
+            vec![format!("[{rows},{sum}]")],
+        ),
+        (
+            "SELECT v FROM t WHERE v < 9",
+            vec!["[0]".into(), "[3]".into(), "[6]".into()],
+        ),
+    ];
+    for (sql, expected) in queries {
+        let JobPlan::Json {
+            exec,
+            columns,
+            row_cap,
+            ..
+        } = json_job(&file, sql, 1, "")
+        else {
+            panic!("expected json");
+        };
+        for executor in [Executor::from(Order::Tiers), Threads::new(2).into()] {
+            let floors = check_budget(&exec, executor, u64::MAX).unwrap();
+            let run = |budget: u64| {
+                run_native(&exec, &[Source::Memory(&file)], executor, budget, |_| {
+                    Vec::new()
+                })
+            };
+            let ran = run(u64::MAX).unwrap_or_else(|err| panic!("{sql} {executor:?}: {err}"));
+            let answer = result_json(&exec, &columns, &ran.sinks[0].out, row_cap).unwrap();
+            assert_eq!(json_rows(&answer, true), expected, "{sql} {executor:?}");
+            assert!(
+                ran.memory.grants > 0,
+                "{sql} {executor:?}: {:?}",
+                ran.memory
+            );
+            match run(floors) {
+                Err(NativeError::Task { error, .. }) => assert!(
+                    error.class() == ErrorClass::Refused
+                        && error.as_str().contains("DictionaryTooLarge"),
+                    "{sql} {executor:?}: {error}"
+                ),
+                other => panic!("{sql} {executor:?}: {:?}", other.map(|run| run.memory)),
+            }
+        }
+    }
+}

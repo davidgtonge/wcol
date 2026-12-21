@@ -570,8 +570,10 @@ fail first at an end gone (`Slot::take_task`,
   425 to 327 MiB and its splits from 447 to 354. At a few GiB nothing changes: the 43
   ClickBench plans at 12 GiB are those planned without a budget. At 256 MiB on four threads
   every one plans within it (`full_hits_plans_within_256_mib`), Q28's floors at 196 MiB where
-  they were 753. A scanner below its footer's bounds refuses a page or dictionary its room does
-  not hold when it reads it (`PageTooLarge`, `DictionaryTooLarge`). The footer bounds a page
+  they were 753. A scanner below its footer's bounds refuses a page its room does not hold
+  when it reads it (`PageTooLarge`). A dictionary its room does not hold asks the host for the
+  rest as a grant, up to the footer's bound, and the scan goes on from that dictionary's page
+  (`DictionaryRoom`); refused, the scan fails as before (`DictionaryTooLarge`). The footer bounds a page
   by its whole chunk and a dictionary by what its page could decompress to, five to a hundred
   times what ClickBench's file holds, so below the bounds a scan is sized for what its columns
   likely need: a page and a dictionary page each of at most 2 MiB, twice the writers' default

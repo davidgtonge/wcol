@@ -54,10 +54,14 @@ export function cellsOf(cells: string | undefined, cpus: string, memory: string)
   });
 }
 
-/** An engine's budget under a hard limit: `fraction` of it, the rest for what no engine's budget
- * counts (its binary, stacks, allocator slack) and the page cache. No limit, no budget: the
- * engine's default. */
-export const budgetOf = (limit: number | null, fraction: number): number | null => (limit === null ? null : Math.floor(limit * fraction));
+/** An engine's budget under a hard limit: three quarters of it, or all but 1 GiB where that is
+ * more (past 4 GiB). The rest is for what no engine's budget counts (its binary, stacks, allocator
+ * slack, huge pages) and the page cache: on the Hetzner grid that came to at most 125 MiB over the
+ * budget up to 4 GiB, and huge pages added 100–200 MiB from a 4 GiB budget up, so a fixed 1 GiB
+ * covers a large limit without leaving a quarter of it idle. No limit, no budget: the engine's
+ * default. */
+export const budgetOf = (limit: number | null): number | null =>
+  limit === null ? null : Math.floor(Math.max(limit * 0.75, limit - 2 ** 30));
 
 /** The engines in the order they take for `query`: rotated a place a query, so none is always
  * first after another's run. */

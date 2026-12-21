@@ -91,13 +91,15 @@ describe("matrix plans", () => {
     assert.equal(cpuList([5]), "5");
   });
 
-  it("reads memory and gives the engine a fraction of a hard limit", () => {
+  it("reads memory and gives the engine 3/4 of a hard limit, or all but 1 GiB past 4 GiB", () => {
     assert.equal(memoryOf("256MiB"), 256 << 20);
     assert.equal(memoryOf("0.5GiB"), GIB / 2);
     assert.equal(memoryOf("none"), null);
     assert.throws(() => memoryOf("1G"), /MiB or GiB/);
-    assert.equal(budgetOf(GIB, 0.75), 0.75 * GIB);
-    assert.equal(budgetOf(null, 0.75), null);
+    assert.equal(budgetOf(GIB), 0.75 * GIB);
+    assert.equal(budgetOf(4 * GIB), 3 * GIB);
+    assert.equal(budgetOf(8 * GIB), 7 * GIB);
+    assert.equal(budgetOf(null), null);
   });
 
   it("rotates engines a place a query", () => {

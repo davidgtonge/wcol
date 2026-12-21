@@ -66,11 +66,17 @@ and `pids` controllers delegated (`systemd-run --scope -p Delegate=...`), moves 
 - The page cache the engine reads in is charged to its cgroup and counts toward the limit, as on a
   machine with that much memory.
 
-Inside the limit each engine also gets its own budget, a fraction (`--budget-fraction`, 0.75) of
-it, through its own settings (`scripts/matrix/engines.ts`): WCOL's `--memory`; DuckDB's
-`memory_limit`, with `temp_directory` and `max_temp_directory_size`; ClickHouse's
-`max_memory_usage`, with `max_bytes_before_external_group_by` and `max_bytes_before_external_sort`
-at half of it. Spill goes to a directory under the runner's work directory, emptied before every
+Inside the limit each engine also gets its own budget, the larger of three quarters of it and the
+limit less 1 GiB (`budgetOf`, `scripts/matrix/plan.ts`): three quarters up to 4 GiB, where the two
+meet, and all but 1 GiB above. What the budget leaves is for what no engine counts: on the Hetzner
+grid that reached 66–125 MiB over the budget at 512 MiB–1 GiB on one core and about 68 MiB at
+2–4 GiB, and huge pages added 100–200 MiB once the budget reached 4 GiB, so a fixed 1 GiB is
+enough above 4 GiB and a quarter would leave memory idle. Every engine gets the same rule, so the
+comparison stays fair. Records up to the Hetzner grid of 2026-12-20 used three quarters at every
+limit; their `engine_memory_budget_bytes` says which. The budget is set through each engine's own
+settings (`scripts/matrix/engines.ts`): WCOL's `--memory`; DuckDB's `memory_limit`, with
+`temp_directory` and `max_temp_directory_size`; ClickHouse's `max_memory_usage`, with
+`max_bytes_before_external_group_by` and `max_bytes_before_external_sort` at half of it. Spill goes to a directory under the runner's work directory, emptied before every
 query. A budget is what the engine aims for; only the cgroup is a limit.
 
 Three memories are recorded, distinct:

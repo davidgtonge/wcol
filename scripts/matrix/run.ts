@@ -8,7 +8,7 @@
  *     [--wcol-bench <native_bench>] [--wcol-variants 'label=<dir>[:NAME=VALUE...];...']
  *     [--spill-counters yes]
  *     [--duckdb <duckdb>] [--clickhouse <clickhouse>] [--cpus 4] [--memory 1GiB,2GiB] [--cells 4x8GiB,6x2GiB]
- *     [--queries 0-42] [--tries 3] [--timeout 600] [--budget-fraction 0.75] [--out <file.jsonl>]
+ *     [--queries 0-42] [--tries 3] [--timeout 600] [--out <file.jsonl>]
  *     [--host <name>] [--max-foreign-cores 0.5] [--wait-minutes 30] [--min-free-gib 10]
  *     [--reference-memory 8GB]
  *
@@ -66,7 +66,6 @@ const cells = cellsOf(args.get("cells"), arg("cpus", "4"), arg("memory", "none")
 const queries = queriesOf(arg("queries", "0-42"));
 const tries = Number(arg("tries", "3"));
 const timeoutMs = Number(arg("timeout", "600")) * 1000;
-const fraction = Number(arg("budget-fraction", "0.75"));
 const maxForeign = Number(arg("max-foreign-cores", "0.5"));
 const waitMinutes = Number(arg("wait-minutes", "30"));
 const minFreeGib = Number(arg("min-free-gib", "10"));
@@ -330,7 +329,7 @@ async function startup(spec: Spec, config: Config): Promise<number | null> {
 
 const NOTES =
   "scripts/matrix/run.ts: a hard cgroup v2 limit on memory (no swap) and a cpuset around every engine process, the page cache " +
-  "charged to it; the engine's own budget a fraction of the limit; ClickBench's tries, the first cold (the data file's and " +
+  "charged to it; the engine's own budget the larger of 3/4 of the limit and the limit less 1 GiB; ClickBench's tries, the first cold (the data file's and " +
   "engine's pages dropped from the page cache, a server restarted), a new process a try for embedded engines; a query ends at its " +
   "first failed try; a cgroup at 60% memory pressure for 30 s is stopped as out of memory, as systemd-oomd would.";
 
@@ -550,7 +549,7 @@ for (const { vcpus, limit } of cells) {
     cpus: cpuList(cpus),
     physical,
     limit,
-    settings: { threads: vcpus, budget: budgetOf(limit, fraction), spill: path.join(work, "spill") },
+    settings: { threads: vcpus, budget: budgetOf(limit), spill: path.join(work, "spill") },
   };
   await quiet();
   const startups = new Map<string, number | null>();

@@ -4,7 +4,13 @@
  *
  *   npx tsx site/scripts/export-ci-bench-csv.ts data/native-vs-duckdb/results-....jsonl
  *
- * Env: `GITHUB_SHA`, `GITHUB_RUN_ID`, `ARCH` (x86-64 | arm64), optional `MACHINE` description.
+ * Env: `GITHUB_SHA`, `GITHUB_RUN_ID`, `ARCH` (x86-64 | arm64), `RUNNER` (runner label), optional `MACHINE` description,
+ * optional `CPU` (bench.yml passes lscpu's model name, since arm64's /proc/cpuinfo has none;
+ * otherwise /proc/cpuinfo's `model name`).
+ *
+ * bench.yml writes one CSV per architecture, as artifacts `bench-csv-x86-64` and `bench-csv-arm64`.
+ * To publish a run on the site, append the arm64 file's data rows to the x86-64 file (both are
+ * named `ci-full-hits-<commit>.csv`) and commit the result under docs/results/.
  */
 
 import fs from "node:fs";
@@ -33,9 +39,17 @@ const lines = fs
 const commit = (process.env.GITHUB_SHA ?? "local").slice(0, 7);
 const run = process.env.GITHUB_RUN_ID ?? "0";
 const arch = process.env.ARCH ?? "x86-64";
-const machine =
-  process.env.MACHINE ??
-  `GitHub ubuntu-24.04 runner, ${arch}, 4 vCPUs, 16 GB`;
+function cpuModel(): string {
+  if (process.env.CPU) return process.env.CPU;
+  if (!fs.existsSync("/proc/cpuinfo")) return arch;
+  const line = fs
+    .readFileSync("/proc/cpuinfo", "utf8")
+    .split("\n")
+    .find((l) => /^model name\s*:/.test(l));
+  return line ? line.split(":")[1]!.trim() : arch;
+}
+const runner = process.env.RUNNER ?? "ubuntu-24.04";
+const machine = process.env.MACHINE ?? `GitHub ${runner} runner, ${cpuModel()}, 4 vCPUs, 16 GB`;
 const date = new Date().toISOString().slice(0, 10);
 const duckdb = "2.0.1";
 const timing =
@@ -45,7 +59,7 @@ const header =
   "date,commit,run,arch,machine,threads,budget_gib,duckdb,timing,query,wcol_ms,duckdb_ms,ratio_plus_10ms,wcol_answer,wcol_spilled_bytes,duckdb_temp_peak_bytes,source";
 
 const rows = lines.map((line) => {
-  const wcolMs = line.wcol.ms ?? "";
+  const wcolMs = line.wcol.ms === undefined ? "" : Number(line.wcol.ms.toFixed(3));
   const duckMs = line.duckdb?.ms ?? "";
   const ratio =
     typeof wcolMs === "number" && typeof duckMs === "number" ? (wcolMs + 10) / (duckMs + 10) : "";

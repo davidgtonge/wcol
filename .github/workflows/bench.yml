@@ -113,10 +113,12 @@ jobs:
           GITHUB_SHA: ${{ github.sha }}
           GITHUB_RUN_ID: ${{ github.run_id }}
           ARCH: ${{ matrix.arch }}
+          RUNNER: ${{ matrix.runner }}
           BUDGET_GIB: ${{ inputs.budget_gib || 12 }}
         run: |
-          jsonl=$(ls -t data/native-vs-duckdb/results-*.jsonl | head -1)
-          npx tsx site/scripts/export-ci-bench-csv.ts "$jsonl"
+          jsonl=$(ls -t data/native-vs-duckdb/results-*.jsonl 2>/dev/null | head -1 || true)
+          if [ -z "$jsonl" ]; then echo "no results JSONL to export"; exit 0; fi
+          CPU=$(lscpu | sed -n 's/^Model name: *//p' | head -1) npx tsx site/scripts/export-ci-bench-csv.ts "$jsonl"
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}
         with:

@@ -7,13 +7,16 @@
  *   npm run build:site -- --playground   # also embeds dist/browser when present
  */
 
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { marked } from "marked";
 import {
+  type BenchRun,
   ciRatioProfileSvg,
   coreScalingSvg,
+  geomean,
   loadAllCiRuns,
   loadClickHouseLab,
   loadCloudflareAthena,
@@ -73,6 +76,38 @@ function mdDoc(title: string, route: string, rel: string, parent: { href: string
   writeRoute(route, docPage(title, route, md(rel), parent));
 }
 
+/** Production Rust lines, as `npm run loc` counts them. */
+function productionLoc(): number {
+  const out = execFileSync("npx", ["tsx", "scripts/loc.ts"], { cwd: ROOT, encoding: "utf8" });
+  const total = out.match(/^total\s+([\d,]+)/m);
+  if (!total) throw new Error(`no total in scripts/loc.ts output:\n${out}`);
+  return Number(total[1]!.replaceAll(",", ""));
+}
+
+/** What a CI run's answers were: how many matched DuckDB, and which were timed only. */
+function answerSummary(run: BenchRun): { matched: number; timedOnly: string[] } {
+  return {
+    matched: run.rows.filter((r) => r.answer === "match").length,
+    timedOnly: run.rows.filter((r) => r.answer !== "match").map((r) => r.query),
+  };
+}
+
+function ratioList(rows: BenchRun["rows"]): string {
+  return rows.map((r) => `${r.query} (${r.ratio.toFixed(2)}×)`).join(", ");
+}
+
+/** The CI chart's caption: geomeans without the timed-only queries, and the largest leads and deficits. */
+function ciRatioCaption(x: BenchRun, arm: BenchRun | null): string {
+  const { timedOnly } = answerSummary(x);
+  const without = (run: BenchRun) => geomean(run.rows.filter((r) => !timedOnly.includes(r.query)).map((r) => r.ratio));
+  const byRatio = [...x.rows].sort((a, b) => a.ratio - b.ratio);
+  const deficits = byRatio.filter((r) => r.ratio > 1).reverse();
+  const withoutText = timedOnly.length
+    ? ` Without ${timedOnly.join(", ")} (timed only), the geometric means are ${without(x).toFixed(2)}× on x86-64${arm ? ` and ${without(arm).toFixed(2)}× on arm64` : ""}.`
+    : "";
+  return `Per-query WCOL / DuckDB 2.0.1 ratios at <code>${x.commit}</code> (run <a href="https://github.com/davidgtonge/wcol/actions/runs/${x.run}">${x.run}</a>).${withoutText} Largest WCOL leads on x86-64: ${ratioList(byRatio.slice(0, 6))}. ${deficits.length ? ` Where DuckDB was faster: ${ratioList(deficits)}.` : ""}`;
+}
+
 type SiteData = {
   engineering: ReturnType<typeof buildEngineeringCatalog>;
   ci: ReturnType<typeof loadAllCiRuns>;
@@ -82,6 +117,7 @@ type SiteData = {
   cfCold: ReturnType<typeof loadCloudflareAthena>;
   cfHot: ReturnType<typeof loadCloudflareAthena>;
   wasmSizes: ReturnType<typeof wasmSizeData>;
+  loc: number;
   memorySvg: string;
   scalingSvg: string;
   ciRatioSvg: string;
@@ -92,6 +128,11 @@ function homeBody(d: SiteData): string {
   const x = d.ci.latest.x86;
   const arm = d.ci.latest.arm;
   const recentNotes = engineeringListItems(homeHighlights(d.engineering), false);
+  const answers = answerSummary(x);
+  const chX86 = d.clickhouse.find((r) => r.arch === "x86-64");
+  const chArm = d.clickhouse.find((r) => r.arch === "arm64");
+  const node = d.wasmSizes.find((e) => e.label === "wcol_node.wasm")!;
+  const payloadGz = d.wasmSizes.reduce((t, e) => t + e.gzipBytes, 0);
 
   return `
 <h1>WCOL</h1>
@@ -146,7 +187,7 @@ function homeBody(d: SiteData): string {
 <hr>
 
 <h2>Performance</h2>
-<p>On GitHub CI's 4-vCPU runners over the full 100M-row ClickBench <code>hits.parquet</code> file (14.8&nbsp;GB), WCOL runs all 43 queries faster than DuckDB 2.0.1 by geometric mean at both 12&nbsp;GiB and 1&nbsp;GiB engine budgets.</p>
+<p>On GitHub CI's 4-vCPU runners over the full 100M-row ClickBench <code>hits.parquet</code> file (14.8&nbsp;GB), across all ${x.rows.length} queries WCOL took ${x.geoMean.toFixed(2)}× DuckDB's time on x86-64${arm ? ` and ${arm.geoMean.toFixed(2)}× on arm64` : ""} (geometric mean).</p>
 
 <p class="meta">Established CI · warm metadata on both engines · 4 threads, 12 GiB · commit <code>${x.commit}</code> · run <a href="https://github.com/davidgtonge/wcol/actions/runs/${x.run}">${x.run}</a></p>
 <div class="table-scroll">
@@ -180,7 +221,7 @@ function homeBody(d: SiteData): string {
 </tbody>
 </table>
 </div>
-<p class="small muted">Ratios below 1.0× mean WCOL was faster (+10&nbsp;ms shift per ClickBench scoring). 42/43 answers matched DuckDB; Q17 (unordered <code>LIMIT 10</code>) was timed only. In a separate 1&nbsp;GiB CI run (<a href="https://github.com/davidgtonge/wcol/actions/runs/50595273163">50595273163</a>), both engines completed all 43 queries with geometric means of <code>0.644×</code> (x86-64) and <code>0.647×</code> (arm64).</p>
+<p class="small muted">Ratios below 1.0× mean WCOL was faster (+10&nbsp;ms shift per ClickBench scoring). ${answers.matched} of ${x.rows.length} answers matched DuckDB; ${answers.timedOnly.join(", ")} (unordered <code>LIMIT 10</code>, which many answers satisfy) was timed only. In a separate 1&nbsp;GiB CI run on branch <code>bench-memory</code> at <code>8c1dd40</code> (<a href="https://github.com/davidgtonge/wcol/actions/runs/50595273163">50595273163</a>), both engines completed all 43 queries; WCOL took <code>0.644×</code> DuckDB's time on x86-64 and <code>0.647×</code> on arm64.</p>
 
 <figure class="figure">
   ${d.memorySvg}
@@ -193,9 +234,9 @@ function homeBody(d: SiteData): string {
 </figure>
 
 <ul>
-  <li><strong>Startup &amp; cold runs:</strong> Native process startup is 50–60&nbsp;ms (compared with hundreds of milliseconds for DuckDB and ClickHouse). In a hot lab run against ClickHouse 27.1, ClickHouse remains faster hot (1.98× on x86-64, 1.62× on arm64), while WCOL beats DuckDB.</li>
+  <li><strong>ClickHouse:</strong> In a one-off hot lab run against ClickHouse 27.1 (commit <code>${chX86?.commit ?? ""}</code>), ClickHouse was faster: WCOL took ${chX86?.wcolVsChGeo.toFixed(2)}× ClickHouse's time on x86-64 and ${chArm?.wcolVsChGeo.toFixed(2)}× on arm64 (geometric mean).</li>
   <li><strong>Distributed serverless (Cloudflare):</strong> Across 37 ClickBench queries on 100M rows in R2 against Amazon Athena's hot times (older deploy <code>${d.cfCold.commit}</code>), WCOL averaged <code>${d.cfCold.geoMean.toFixed(2)}×</code> Athena cold (fresh DOs &amp; containers, zero idle cost) and <code>${d.cfHot.geoMean.toFixed(2)}×</code> with a warm pool.</li>
-  <li><strong>Wasm footprint:</strong> The default node Wasm (Snappy) is 569&nbsp;KB gzipped (1.52&nbsp;MB raw); optional gzip (+24&nbsp;KB gz) and zstd (+35&nbsp;KB gz) decoders are opt-in. Combined browser payload (node + coordinator) is ~1.5&nbsp;MB gzipped.</li>
+  <li><strong>Wasm footprint:</strong> At <code>${node.commit}</code>, CI built the default node Wasm (Snappy) at ${(node.gzipBytes / 1000).toFixed(0)}&nbsp;KB gzipped (${(node.rawBytes / 1_000_000).toFixed(2)}&nbsp;MB raw); gzip and zstd page decoders are opt-in builds. The browser loads node and coordinator Wasm: ${(payloadGz / 1_000_000).toFixed(2)}&nbsp;MB gzipped.</li>
 </ul>
 <p class="small"><a href="/benchmarks/">Full 43-query tables, methodology, ClickHouse &amp; Cloudflare runs, and raw CSVs →</a></p>
 
@@ -209,10 +250,10 @@ function homeBody(d: SiteData): string {
 <h2>Project status</h2>
 <p>WCOL is open-source research software under active development, not a drop-in warehouse replacement.</p>
 <ul>
-  <li><strong>Implemented SQL:</strong> Single-table <code>SELECT</code> over one or multiple Parquet files with identical schema; predicates, arithmetic, string functions, <code>LIKE</code>, regex (<code>REGEXP_REPLACE</code> / <code>WHERE</code>), <code>CASE WHEN</code>; <code>GROUP BY</code>, <code>HAVING</code>, <code>COUNT(DISTINCT)</code>, <code>APPROX_COUNT_DISTINCT</code> (HLL); <code>ORDER BY</code>, <code>LIMIT</code>/<code>OFFSET</code>; CTEs (<code>WITH</code>) and non-correlated subqueries (<code>IN</code>, scalar); increment-one window functions (<code>ROW_NUMBER</code>, <code>RANK</code>, <code>DENSE_RANK</code>, <code>COUNT</code>/<code>SUM</code>/<code>AVG OVER</code>); JSON and Hive-partitioned Parquet output; optional <code>CREATE MODEL</code> k-means. All 43 ClickBench queries pass against DuckDB in CI.</li>
+  <li><strong>Implemented SQL:</strong> <code>SELECT</code> over one source table (one or multiple Parquet files with identical schema); predicates, arithmetic, string functions, <code>LIKE</code>, regex (<code>REGEXP_REPLACE</code> / <code>WHERE</code>), <code>CASE WHEN</code>; <code>GROUP BY</code>, <code>HAVING</code>, <code>COUNT(DISTINCT)</code>, <code>APPROX_COUNT_DISTINCT</code> (HLL); <code>ORDER BY</code>, <code>LIMIT</code>/<code>OFFSET</code>; CTEs (<code>WITH</code>) and non-correlated subqueries (<code>IN</code>, scalar); increment-one window functions (<code>ROW_NUMBER</code>, <code>RANK</code>, <code>DENSE_RANK</code>, <code>COUNT</code>/<code>SUM</code>/<code>AVG OVER</code>); JSON and Hive-partitioned Parquet output; optional <code>CREATE MODEL</code> k-means. In CI, ${answers.matched} of the ${x.rows.length} ClickBench answers match DuckDB's; ${answers.timedOnly.join(", ")} is timed only. Of 200 randomized ClickBench-style queries in the feature matrix (<code>cargo test -p wcol --features native,kmeans --test feature_matrix</code>), WCOL answers 115 at <code>99aef72</code>, all as DuckDB does.</li>
   <li><strong>Supported formats &amp; hosts:</strong> Parquet (flat columns: booleans, integers, floats, strings/JSON/ENUM, <code>DATE</code>, <code>TIME</code>, <code>TIMESTAMP</code>, <code>DECIMAL</code> up to 18 digits, <code>UUID</code>; Uncompressed, Snappy, optional GZIP and ZSTD). Native Linux/macOS (x86-64-v3 &amp; arm64), Browser WebAssembly, and Cloudflare Workers / Durable Objects / Containers.</li>
-  <li><strong>Current limitations:</strong> No joins (single source table per query), no nested Parquet columns (lists/structs/maps), no correlated subqueries or <code>EXISTS</code>, no <code>WITH RECURSIVE</code>, and limited window functions (no <code>LAG</code>/<code>LEAD</code> or arbitrary frame bounds yet).</li>
-  <li><strong>Planned (not implemented):</strong> Joins, broader SQL coverage, production Cloudflare re-deployment of the latest 43-query <code>main</code> build, and external ecosystem integrations such as Spark and dbt adapters.</li>
+  <li><strong>Current limitations:</strong> One source table per job; joins, <code>INTERSECT</code>/<code>EXCEPT</code> and <code>EXISTS</code> only where they fuse on that table's group keys; no <code>UNION</code>, <code>RIGHT</code>/<code>FULL</code>/<code>CROSS</code> joins, nested columns or <code>WITH RECURSIVE</code> yet. Window functions are limited (no <code>LAG</code>/<code>LEAD</code>, <code>MIN</code>/<code>MAX OVER</code> or sliding frame bounds yet).</li>
+  <li><strong>Planned (not implemented):</strong> General hash joins, broader SQL coverage, production Cloudflare re-deployment of the latest 43-query <code>main</code> build, and external ecosystem integrations such as Spark and dbt adapters.</li>
 </ul>
 
 <hr>
@@ -226,7 +267,7 @@ ${recentNotes}
 `;
 }
 
-function architectureBody(): string {
+function architectureBody(loc: number): string {
   return `
 <h1>Execution Architecture</h1>
 <p class="lead">One sans-I/O Rust core composed into four explicit roles, mapped onto native threads, browser workers, or Cloudflare Durable Objects.</p>
@@ -257,7 +298,7 @@ function architectureBody(): string {
 <p>Every scan, reducer, finaliser, and page-copy task is a <code>StreamPoolSession</code> in <code>wcol-exec</code>. The host calls <code>step(max_work)</code> in a run-until-blocked loop and services the returned actions (storage reads, port transfers, spill puts/gets).</p>
 <ul>
   <li><strong>One compacting page arena per scan:</strong> Rather than allocating a worst-case buffer per column, <code>wcol-parquet</code> allocates one arena sized from the footer. Live decompressed pages live at offsets inside that arena; when space runs low, live pages compact to the front in place and column decoders update only their base offset. A page that cannot fit fails with an explicit error naming column, row group, and sizes.</li>
-  <li><strong>Borrowed column views and dictionary preservation:</strong> Decoded batches are lent directly from the scanner's arena as canonical <code>ColumnView</code> slices until the next <code>step()</code>. Dictionary-encoded string columns stay as integer IDs through predicate evaluation (including regex predicates, which test each dictionary entry once) and partial aggregation.</li>
+  <li><strong>Borrowed column views and dictionary preservation:</strong> Decoded batches are lent directly from the scanner's arena as canonical <code>Batch&lt;'a&gt;</code> slices until the next <code>step()</code>. Dictionary-encoded string columns stay as integer IDs through predicate evaluation (including regex predicates, which test each dictionary entry once) and partial aggregation.</li>
   <li><strong>Double-buffered ports and backpressure:</strong> Each task supports up to 128 input and 128 output ports, each with two slots. On native threads, edges move <code>Vec</code> buffer ownership between tasks with zero copies or serialisation. Over Cloudflare Durable Object RPC, edges stream WCS1 frames capped at 64&nbsp;KiB; fan-in is pulled per edge with at most one pending read and one ready frame per port, so slow consumers throttle upstream R2 reads directly.</li>
 </ul>
 
@@ -278,8 +319,8 @@ function architectureBody(): string {
   <li><strong>Scale to zero:</strong> Coordinators and nodes clear alarms on completion and hibernate (&lt;200&nbsp;ms wake); containers are destroyed immediately after output is read. Nothing runs between jobs.</li>
 </ul>
 
-<h2>6. Crate layout (~38k production LOC)</h2>
-<p>Dependencies are strictly acyclic and one-way; the scanner and reducer cores forbid <code>unsafe</code> code.</p>
+<h2>6. Crate layout (${loc.toLocaleString("en-GB")} production lines)</h2>
+<p>Dependencies are strictly acyclic and one-way; the scanner and reducer crates deny <code>unsafe</code> code outside a few marked exceptions (such as the zstd decoder's C bindings), and the predicate crate forbids it. Line counts are production Rust as <code>npm run loc</code> counts them.</p>
 <pre><code>wcol-data        ─  canonical ColumnView, batches, dictionaries, selection mask, WCS1 frames
 wcol-predicate   →  wcol-data (predicate IR, compilation, SIMD filter kernels)
 wcol-aggregate   →  wcol-data (WCS1 header only; group table, widening aggs, HLL, 16-way spill)
@@ -389,7 +430,7 @@ ${historyRows}
 
 <figure class="figure">
   ${d.ciRatioSvg}
-  <figcaption>Per-query WCOL / DuckDB 2.0.1 ratios at <code>${x.commit}</code> (run <a href="https://github.com/davidgtonge/wcol/actions/runs/${x.run}">${x.run}</a>). WCOL leads strongly on footer metadata (Q0, Q6), unordered-LIMIT key pruning (Q17; without Q17 geomeans are 0.800× x86-64 and 0.758× arm64), regex replacement (Q28: 9.6&nbsp;s vs 30.4&nbsp;s), two-pass top-k late materialisation (Q23, Q24, Q26), and substring filtering (Q20). WCOL trails on exact distinct counts (Q4, Q8, Q9, Q13) and whole-table sums (Q2, Q29).</figcaption>
+  <figcaption>${ciRatioCaption(x, arm)}</figcaption>
 </figure>
 
 <details>
@@ -443,8 +484,8 @@ ${scaleRows}
 
 <hr>
 
-<h2>4. Cold queries, startup &amp; ClickHouse comparison <span class="tag preliminary">Preliminary lab</span></h2>
-<p>Native WCOL process startup takes <strong>50–60&nbsp;ms</strong>, compared with hundreds of milliseconds for DuckDB and ClickHouse. In a one-off lab run (draft <a href="https://github.com/davidgtonge/wcol/pull/59">PR #59</a>, commit <code>dbf2467</code>, run <a href="https://github.com/davidgtonge/wcol/actions/runs/50533226879">50533226879</a>) using ClickBench's page-cache-drop protocol (4 threads, 12&nbsp;GiB), WCOL led cold runs while ClickHouse 27.1.1.914 remained substantially faster on hot runs:</p>
+<h2>4. ClickHouse comparison (hot) <span class="tag preliminary">Preliminary lab</span></h2>
+<p>In a one-off lab run (draft <a href="https://github.com/davidgtonge/wcol/pull/59">PR #59</a>, commit <code>dbf2467</code>, run <a href="https://github.com/davidgtonge/wcol/actions/runs/50533226879">50533226879</a>) using ClickBench's page-cache-drop protocol (4 threads, 12&nbsp;GiB), ClickHouse 27.1.1.914 was substantially faster on hot runs:</p>
 
 <div class="table-scroll">
 <table class="bench-table">
@@ -454,7 +495,7 @@ ${chRows}
 </tbody>
 </table>
 </div>
-<p class="small muted">ClickHouse leads most on high-cardinality group-bys and exact distinct counts (3.3×–5.6× faster than WCOL on Q35, Q4, Q15, Q18, Q13). DuckDB started a fresh process per try per ClickBench's <code>duckdb-parquet</code> script, so its hot times include footer reads. Raw data: <a href="/results/hot-lab-clickhouse-dbf2467.csv">hot-lab-clickhouse-dbf2467.csv</a>.</p>
+<p class="small muted">ClickHouse leads most on high-cardinality group-bys and exact distinct counts. ${d.clickhouse.map((r) => `On ${r.arch}, WCOL took these multiples of ClickHouse's time: ${r.largestDeficits.map((q) => `${q.query} ${q.ratio.toFixed(1)}×`).join(", ")}.`).join(" ")} DuckDB started a fresh process per try per ClickBench's <code>duckdb-parquet</code> script, so its hot times include footer reads. Raw data: <a href="/results/hot-lab-clickhouse-dbf2467.csv">hot-lab-clickhouse-dbf2467.csv</a>.</p>
 
 <hr>
 
@@ -515,7 +556,7 @@ ${chRows}
 <hr>
 
 <h2>6. WebAssembly binary sizes <span class="tag established">CI-enforced</span></h2>
-<p><code>scripts/build-split-wasm.mjs</code> enforces hard raw and gzipped byte ceilings on every CI build and verifies that <code>wcol_node.wasm</code> exports zero planner symbols. Optional Parquet page codecs (gzip via <code>miniz_oxide</code>, zstd via <code>libzstd</code>) are opt-in so the default build stays compact.</p>
+<p><code>scripts/build-split-wasm.mjs</code> enforces hard raw and gzipped byte ceilings on every CI build and verifies that <code>wcol_node.wasm</code> exports zero planner symbols. Optional Parquet page codecs (gzip via <code>miniz_oxide</code>, zstd via <code>libzstd</code>) are opt-in so the default build stays compact. The sizes below are what CI's <code>npm run build</code> printed at <code>${d.wasmSizes[0]?.commit}</code> (run <a href="https://github.com/davidgtonge/wcol/actions/runs/${d.wasmSizes[0]?.run}">${d.wasmSizes[0]?.run}</a>), from <a href="/results/wasm-sizes.csv">wasm-sizes.csv</a>; CI does not build the opt-in codec variants.</p>
 
 <figure class="figure">
   ${d.wasmSvg}
@@ -546,7 +587,12 @@ npm run gate:speed -- --instructions</code></pre>
 <h3>Raw CSV &amp; SVG artifacts</h3>
 <ul class="doc-list mono small">
   <li><a href="/results/${d.ci.latestFile}">${d.ci.latestFile}</a> — latest CI full hits (x86-64 &amp; arm64, 43 queries)</li>
-  <li><a href="/results/ci-full-hits-dbf2467.csv">ci-full-hits-dbf2467.csv</a> · <a href="/results/ci-full-hits-d6587cf.csv">ci-full-hits-d6587cf.csv</a> · <a href="/results/ci-full-hits-f9fbd22.csv">ci-full-hits-f9fbd22.csv</a> — CI progression</li>
+  <li>${d.ci.history
+    .map((r) => r.file)
+    .filter((f, i, all) => f !== d.ci.latestFile && all.indexOf(f) === i)
+    .reverse()
+    .map((f) => `<a href="/results/${f}">${f}</a>`)
+    .join(" · ")} — CI progression</li>
   <li><a href="/results/duckdb-comparisons.csv">duckdb-comparisons.csv</a> — GCP core scaling (Run B) &amp; memory-budget sweep (Run C)</li>
   <li><a href="/results/hot-lab-clickhouse-dbf2467.csv">hot-lab-clickhouse-dbf2467.csv</a> — ClickHouse 27.1 vs WCOL vs DuckDB 2.0.1 lab run</li>
   <li><a href="/results/cloudflare-vs-athena-cold.csv">cloudflare-vs-athena-cold.csv</a> · <a href="/results/cloudflare-vs-athena-hot.csv">cloudflare-vs-athena-hot.csv</a> · <a href="/results/cloudflare-hosted.csv">cloudflare-hosted.csv</a> — Cloudflare runs</li>
@@ -595,8 +641,8 @@ npx wrangler secret put WCOL_API_TOKEN --config cloudflare/wrangler.toml</code><
 <tbody>
   <tr>
     <td>Queries</td>
-    <td>Single-table <code>SELECT</code> over one or multiple Parquet files (same schema); <code>WHERE</code>, <code>GROUP BY</code>, <code>HAVING</code>, <code>ORDER BY</code>, <code>LIMIT</code>, <code>OFFSET</code></td>
-    <td>Joins (<code>JOIN</code>, multi-table <code>FROM</code>)</td>
+    <td><code>SELECT</code> over one source table (one or multiple Parquet files, same schema); <code>WHERE</code>, <code>GROUP BY</code>, <code>HAVING</code>, <code>ORDER BY</code>, <code>LIMIT</code>, <code>OFFSET</code>; <code>INNER</code>/<code>LEFT JOIN</code>, <code>INTERSECT</code>, <code>EXCEPT</code> and <code>[NOT] EXISTS</code> where they fuse on that table's group keys</td>
+    <td>Other joins (<code>RIGHT</code>, <code>FULL</code>, <code>CROSS</code>, <code>NATURAL</code>, comma joins, a second source table), <code>UNION</code></td>
   </tr>
   <tr>
     <td>Aggregates</td>
@@ -610,8 +656,8 @@ npx wrangler secret put WCOL_API_TOKEN --config cloudflare/wrangler.toml</code><
   </tr>
   <tr>
     <td>Subqueries &amp; CTEs</td>
-    <td><code>WITH</code> CTEs, derived tables in <code>FROM</code>, non-correlated <code>IN (SELECT ...)</code> (up to 10k values / 1 MiB) and scalar subqueries (max 16 total per query)</td>
-    <td>Correlated subqueries, <code>EXISTS</code>, <code>WITH RECURSIVE</code>, subqueries returning DATE/TIME/TIMESTAMP/DECIMAL/UUID</td>
+    <td><code>WITH</code> CTEs, derived tables in <code>FROM</code>, non-correlated <code>IN (SELECT ...)</code> (up to 65,536 numbers / 4 MiB) and value subqueries (at most 16 subqueries, CTEs and queries in <code>FROM</code> per query); <code>EXISTS</code> correlated on one equality</td>
+    <td>Other correlated subqueries, <code>WITH RECURSIVE</code>, subqueries returning TIME/TIMESTAMP/DECIMAL/UUID</td>
   </tr>
   <tr>
     <td>Window functions</td>
@@ -720,7 +766,7 @@ ${engineeringListItems(curated, false)}
 `;
 }
 
-function playgroundBody(hasBuild: boolean): string {
+function playgroundBody(hasBuild: boolean, payloadGz: number): string {
   const examples = `
 <h2>Sample queries</h2>
 <p class="small muted">Load the 500,000-row ClickBench sample (<code>hits_subset_500k.parquet</code>) or drop in any local Parquet file, then try:</p>
@@ -747,7 +793,7 @@ LIMIT 20</code></pre>
   if (hasBuild) {
     return `
 <h1>Playground</h1>
-<p class="lead">Run SQL over Parquet directly in your browser. Wasm (~1.5&nbsp;MB gzipped) loads only on this page inside a dedicated Web Worker; local files never leave your machine.</p>
+<p class="lead">Run SQL over Parquet directly in your browser. Wasm (${(payloadGz / 1_000_000).toFixed(2)}&nbsp;MB gzipped) loads only on this page inside a dedicated Web Worker; local files never leave your machine.</p>
 <iframe class="playground-frame" title="WCOL browser demo" src="/playground/app/"></iframe>
 ${examples}
 `;
@@ -781,7 +827,8 @@ function main() {
   const clickhouse = loadClickHouseLab(path.join(resultsDir, "hot-lab-clickhouse-dbf2467.csv"));
   const cfCold = loadCloudflareAthena(path.join(resultsDir, "cloudflare-vs-athena-cold.csv"), "cold");
   const cfHot = loadCloudflareAthena(path.join(resultsDir, "cloudflare-vs-athena-hot.csv"), "hot");
-  const wasmSizes = wasmSizeData();
+  const wasmSizes = wasmSizeData(path.join(resultsDir, "wasm-sizes.csv"));
+  const loc = productionLoc();
 
   const memorySvg = memoryBudgetSvg(memorySweep);
   const scalingSvg = coreScalingSvg(scaling);
@@ -812,6 +859,7 @@ function main() {
     cfCold,
     cfHot,
     wasmSizes,
+    loc,
     memorySvg,
     scalingSvg,
     ciRatioSvg,
@@ -819,11 +867,11 @@ function main() {
   };
 
   writeRoute("/", page("Columnar SQL Execution Engine", "/", homeBody(data), { wide: true }));
-  writeRoute("/architecture/", page("Architecture", "/architecture/", architectureBody(), { wide: true }));
+  writeRoute("/architecture/", page("Architecture", "/architecture/", architectureBody(loc), { wide: true }));
   writeRoute("/benchmarks/", page("Benchmarks", "/benchmarks/", benchmarksBody(data), { wide: true }));
   writeRoute("/docs/", page("Documentation", "/docs/", docsIndexBody(), { wide: true }));
   writeRoute("/engineering/", page("Engineering diary", "/engineering/", engineeringBody(engineering), { wide: true }));
-  writeRoute("/playground/", page("Playground", "/playground/", playgroundBody(browserBuilt), { wide: true }));
+  writeRoute("/playground/", page("Playground", "/playground/", playgroundBody(browserBuilt, wasmSizes.reduce((t, e) => t + e.gzipBytes, 0)), { wide: true }));
 
   const docsParent = { href: "/docs/", label: "Documentation" };
   const engParent = { href: "/engineering/", label: "Engineering diary" };

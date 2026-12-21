@@ -56,6 +56,8 @@ export type ClickHouseLabSummary = {
   duckVsChGeo: number;
   wcolFasterThanCh: number;
   count: number;
+  /** The five queries where WCOL took the most times ClickHouse's time, largest first. */
+  largestDeficits: { query: string; ratio: number }[];
 };
 
 export type CloudflareAthenaSummary = {
@@ -79,6 +81,9 @@ export type WasmSizeEntry = {
   rawBytes: number;
   gzipBytes: number;
   gzipBudget: number | null;
+  commit: string;
+  run: string;
+  date: string;
 };
 
 function parseCsvLine(line: string): string[] {
@@ -112,7 +117,7 @@ function parseCsv(csvPath: string): { header: string[]; rows: string[][] } {
   return { header, rows };
 }
 
-function geomean(vals: number[]): number {
+export function geomean(vals: number[]): number {
   const pos = vals.filter((x) => Number.isFinite(x) && x > 0);
   return Math.exp(pos.reduce((s, r) => s + Math.log(r), 0) / pos.length);
 }
@@ -192,16 +197,8 @@ export function loadAllCiRuns(resultsDir: string): { latestFile: string; latest:
     .map((f) => path.join(resultsDir, f));
   if (files.length === 0) throw new Error("no ci-full-hits-*.csv in docs/results");
   const all = files.flatMap((f) => loadCiFullHitsByArch(f));
-  // Order chronologically, with f185ecd latest
-  const commitOrder = ["f9fbd22", "d6587cf", "dbf2467", "f185ecd"];
-  all.sort((a, b) => {
-    const d = a.date.localeCompare(b.date);
-    if (d !== 0) return d;
-    const ia = commitOrder.indexOf(a.commit);
-    const ib = commitOrder.indexOf(b.commit);
-    if (ia !== ib && ia >= 0 && ib >= 0) return ia - ib;
-    return a.run.localeCompare(b.run);
-  });
+  // GitHub run ids grow with time, so they order runs without a hand-kept list.
+  all.sort((a, b) => a.date.localeCompare(b.date) || Number(a.run) - Number(b.run));
   const latestX86 = [...all].reverse().find((r) => r.arch === "x86-64");
   if (!latestX86) throw new Error("no x86-64 CI run found");
   const latestArm = all.find((r) => r.file === latestX86.file && r.arch === "arm64") ?? null;
@@ -321,6 +318,10 @@ export function loadClickHouseLab(csvPath: string): ClickHouseLabSummary[] {
       duckVsChGeo: geomean(duckVsCh),
       wcolFasterThanCh: wcolVsCh.filter((x) => x < 1).length,
       count: list.length,
+      largestDeficits: list
+        .map((r, i) => ({ query: r[idx("query")]!, ratio: wcolVsCh[i]! }))
+        .sort((a, b) => b.ratio - a.ratio)
+        .slice(0, 5),
     };
   });
 }
@@ -361,15 +362,24 @@ export function loadCloudflareAthena(csvPath: string, mode: "cold" | "hot"): Clo
   return out;
 }
 
-export function wasmSizeData(): WasmSizeEntry[] {
-  // Measured sizes from docs/baseline.md (2026-12-19) and CI ceilings from scripts/build-split-wasm.mjs
-  return [
-    { label: "wcol_node.wasm (Snappy)", sublabel: "default worker / browser", rawBytes: 1_520_239, gzipBytes: 568_852, gzipBudget: 647_000 },
-    { label: "wcol_node.wasm (+ gzip)", sublabel: "miniz_oxide decoder", rawBytes: 1_555_397, gzipBytes: 592_706, gzipBudget: 676_000 },
-    { label: "wcol_node.wasm (+ zstd)", sublabel: "libzstd (wasm32 C)", rawBytes: 1_624_326, gzipBytes: 604_299, gzipBudget: 690_000 },
-    { label: "wcol_node.wasm (+ gzip, zstd)", sublabel: "all codecs enabled", rawBytes: 1_659_660, gzipBytes: 629_504, gzipBudget: 719_000 },
-    { label: "wcol_coordinator.wasm", sublabel: "planner + finaliser", rawBytes: 1_491_954, gzipBytes: 593_424, gzipBudget: null },
-  ];
+/** Wasm sizes as CI's `npm run build` printed them (`docs/results/wasm-sizes.csv`). */
+export function wasmSizeData(csvPath: string): WasmSizeEntry[] {
+  const { header, rows } = parseCsv(csvPath);
+  const col = (r: string[], name: string) => r[header.indexOf(name)] ?? "";
+  return rows.map((r) => {
+    const node = col(r, "artifact") === "wcol_node.wasm";
+    const ceiling = col(r, "gzip_ceiling");
+    return {
+      label: col(r, "artifact"),
+      sublabel: node ? "scanner, reducer (default Snappy build)" : "planner + finaliser",
+      rawBytes: Number(col(r, "raw_bytes")),
+      gzipBytes: Number(col(r, "gzip_bytes")),
+      gzipBudget: ceiling ? Number(ceiling) : null,
+      commit: col(r, "commit"),
+      run: col(r, "run"),
+      date: col(r, "date"),
+    };
+  });
 }
 
 // ============================================================================
@@ -729,10 +739,10 @@ export function wasmSizeSvg(entries: WasmSizeEntry[]): string {
   const padL = 216;
   const padR = 136;
   const barAreaW = W - padL - padR;
-  const maxKb = 800;
+  const maxKb = 1200;
   const xPos = (bytes: number) => padL + ((bytes / 1000) / maxKb) * barAreaW;
 
-  const grid = [0, 200, 400, 600, 800]
+  const grid = [0, 300, 600, 900, 1200]
     .map((kb) => {
       const x = padL + (kb / maxKb) * barAreaW;
       return `<line x1="${x.toFixed(1)}" x2="${x.toFixed(1)}" y1="${top - 6}" y2="${top + entries.length * rowH - 4}" stroke="${kb === 0 ? "#9b9387" : "#e3ddd2"}" stroke-width="1"/>
@@ -771,10 +781,10 @@ export function wasmSizeSvg(entries: WasmSizeEntry[]): string {
   </style>
   <rect class="bg" x="0.5" y="0.5" width="${W - 1}" height="${H - 1}" rx="3"/>
   <text class="title" x="20" y="26">WebAssembly module sizes (gzipped KB, with CI size budgets)</text>
-  <text class="sub" x="20" y="41">Measured 2026-12-19 (wasm-opt -O3, panic=abort, +simd128) · Dashed vertical markers: CI ceiling enforced by build-split-wasm.mjs</text>
+  <text class="sub" x="20" y="41">CI build at ${escapeXml(entries[0]?.commit ?? "")} (${escapeXml(entries[0]?.date ?? "")}) · Dashed marker: gzip ceiling enforced by build-split-wasm.mjs</text>
   ${grid}
   ${rows}
-  <text class="sub" x="20" y="${H - 12}">Node Wasm omits the SQL planner (CI-checked); Coordinator Wasm omits the scanner. Combined browser payload: ~1.16 MB gz (baseline).</text>
+  <text class="sub" x="20" y="${H - 12}">Node Wasm omits the SQL planner (CI-checked); Coordinator Wasm omits the scanner. Combined browser payload: ${(entries.reduce((t, e) => t + e.gzipBytes, 0) / 1_000_000).toFixed(2)} MB gz.</text>
 </svg>`;
 }
 

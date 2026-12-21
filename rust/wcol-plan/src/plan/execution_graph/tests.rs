@@ -253,9 +253,10 @@ fn a_partitioned_window_runs_on_window_tasks_then_one_root() {
         &config,
     )
     .unwrap();
-    let Shape::HashWindows { partitions: 4, .. } = shape(&plan) else {
+    let Shape::HashWindows { partitioning, .. } = shape(&plan) else {
         panic!("{plan:?}");
     };
+    assert_eq!(partitioning.partitions, 4);
     let ExecutionPlan::Graph {
         tasks,
         edges,
@@ -953,7 +954,13 @@ fn a_parquet_export_of_complementary_families_is_written_by_one_merge() {
 /// The count a hash graph's reducers rank its groups by, and how they order its ties.
 fn rank(plan: &WcolPhysicalPlan) -> Option<(u32, Vec<u32>)> {
     match shape(plan) {
-        Shape::Hash { keys, merge, .. } => builders::rank_count_aggregate(*keys, merge),
+        Shape::Hash {
+            partitioning,
+            merge,
+        } => {
+            let keys = partitioning.partial_keys(&merge.aggregate.group_by);
+            builders::rank_count_aggregate(keys, merge)
+        }
         other => panic!("{other:?}"),
     }
 }

@@ -2,12 +2,13 @@
 //! backed by one bounded egress buffer per logical output port.
 
 use crate::program::stream_program::{
-    plan_operator, OP_FINALISE, OP_HASH_REDUCER, OP_JOIN, OP_PAGE_COMPACT, OP_SCAN,
+    plan_operator, OP_FINALISE, OP_HASH_REDUCER, OP_PAGE_COMPACT, OP_SCAN,
 };
 use crate::program::types::CLAIM_TICKETS;
 use crate::tasks::finalise::{
     decode_finalise_program, FinaliseError, FinaliseTask, Input, Rows, Streamed, Tail,
 };
+#[cfg(feature = "native")]
 use crate::tasks::join::{decode_join_program, JoinAction, JoinTask};
 use crate::tasks::page_copy::program::decode_page_copy;
 use crate::tasks::page_copy::PageCopy;
@@ -209,11 +210,14 @@ enum Driver {
     Scan(Box<Reading<ScanTask>>),
     /// The Parquet concat: the file's bytes leave on output port 0.
     PageCopy(Box<Reading<PageCopy>>),
-    /// A join task: its build ports to their ends, then its probe ports.
+    /// A join task: its build ports to their ends, then its probe ports. Native only, for now
+    /// (`docs/hash-join-plan.md`, decision 4): the Wasm builds leave it out.
+    #[cfg(feature = "native")]
     Join(Box<Joining>),
 }
 
 /// A join task, and whether it has finished.
+#[cfg(feature = "native")]
 struct Joining {
     task: JoinTask,
     finished: bool,
@@ -390,7 +394,8 @@ impl StreamPoolSession {
                 Driver::Scan(Reading::new(task)),
             );
         }
-        if op == OP_JOIN {
+        #[cfg(feature = "native")]
+        if op == crate::program::stream_program::OP_JOIN {
             let program = decode_join_program(&mut body)?;
             if program.input_ports() != input_ports {
                 return Err(WcolError::from(format!(
@@ -512,7 +517,9 @@ impl StreamPoolSession {
                 Input::Stream(s) => stream::carried(&s.stream),
                 Input::Rows(r) => r.copied(),
             },
-            Driver::Echo { .. } | Driver::Scan(_) | Driver::PageCopy(_) | Driver::Join(_) => 0,
+            Driver::Echo { .. } | Driver::Scan(_) | Driver::PageCopy(_) => 0,
+            #[cfg(feature = "native")]
+            Driver::Join(_) => 0,
         }
     }
 
@@ -683,6 +690,7 @@ impl StreamPoolSession {
             Driver::Finalise(f) => u32::from(f.finished()),
             Driver::Scan(scan) => u32::from(scan.finished),
             Driver::PageCopy(copy) => u32::from(copy.finished),
+            #[cfg(feature = "native")]
             Driver::Join(join) => u32::from(join.finished),
         }
     }
@@ -771,7 +779,9 @@ impl StreamPoolSession {
         // The ports the step wrote, or would have: a reducer's and a finaliser's, port 0.
         let mut touched: Ports = match self.driver {
             Driver::Reduce(_) | Driver::Finalise(_) => 1,
-            Driver::Echo { .. } | Driver::Scan(_) | Driver::PageCopy(_) | Driver::Join(_) => 0,
+            Driver::Echo { .. } | Driver::Scan(_) | Driver::PageCopy(_) => 0,
+            #[cfg(feature = "native")]
+            Driver::Join(_) => 0,
         };
         let (processed, spill_exec) = match &mut self.driver {
             Driver::Echo { cursor } => (
@@ -819,6 +829,7 @@ impl StreamPoolSession {
                 ),
                 false,
             ),
+            #[cfg(feature = "native")]
             Driver::Join(join) => (
                 Self::step_join_ports(
                     &mut self.inputs,
@@ -882,6 +893,7 @@ impl StreamPoolSession {
             Driver::Finalise(f) => f.finished(),
             Driver::Scan(scan) => scan.finished,
             Driver::PageCopy(copy) => copy.finished,
+            #[cfg(feature = "native")]
             Driver::Join(join) => join.finished,
         }
     }
@@ -1345,6 +1357,7 @@ impl StreamPoolSession {
         }
     }
 
+    #[cfg(feature = "native")]
     /// Step the join task until it waits on the host: for input none of the ports it reads
     /// has, room in a port's slot, or a growth. It reads only its build ports until they have
     /// all ended: its probe ports' slots stay full, which holds the probe producers back.
@@ -1382,6 +1395,7 @@ impl StreamPoolSession {
         work
     }
 
+    #[cfg(feature = "native")]
     /// The next slot's bytes, or end, of a port the join task reads now: whether there was
     /// any.
     fn feed_join(inputs: &mut [InPort], task: &mut JoinTask) -> WcolResult<bool> {
@@ -1405,9 +1419,9 @@ impl StreamPoolSession {
         match &self.driver {
             Driver::Scan(scan) => scan.read_at,
             Driver::PageCopy(copy) => copy.read_at,
-            Driver::Echo { .. } | Driver::Reduce(_) | Driver::Finalise(_) | Driver::Join(_) => {
-                (0, 0, 0, 0)
-            }
+            Driver::Echo { .. } | Driver::Reduce(_) | Driver::Finalise(_) => (0, 0, 0, 0),
+            #[cfg(feature = "native")]
+            Driver::Join(_) => (0, 0, 0, 0),
         }
     }
 
@@ -1504,7 +1518,9 @@ impl StreamPoolSession {
         match &mut self.driver {
             Driver::Scan(scan) => scan.read_at = (0, 0, 0, 0),
             Driver::PageCopy(copy) => copy.read_at = (0, 0, 0, 0),
-            Driver::Echo { .. } | Driver::Reduce(_) | Driver::Finalise(_) | Driver::Join(_) => {}
+            Driver::Echo { .. } | Driver::Reduce(_) | Driver::Finalise(_) => {}
+            #[cfg(feature = "native")]
+            Driver::Join(_) => {}
         }
     }
 
@@ -1516,7 +1532,9 @@ impl StreamPoolSession {
                 Input::Merge(m) => Some(&m.reduce),
                 Input::Stream(_) | Input::Rows(_) => None,
             },
-            Driver::Echo { .. } | Driver::Scan(_) | Driver::PageCopy(_) | Driver::Join(_) => None,
+            Driver::Echo { .. } | Driver::Scan(_) | Driver::PageCopy(_) => None,
+            #[cfg(feature = "native")]
+            Driver::Join(_) => None,
         }
     }
 
@@ -1527,7 +1545,9 @@ impl StreamPoolSession {
                 Input::Merge(m) => Some(&mut m.reduce),
                 Input::Stream(_) | Input::Rows(_) => None,
             },
-            Driver::Echo { .. } | Driver::Scan(_) | Driver::PageCopy(_) | Driver::Join(_) => None,
+            Driver::Echo { .. } | Driver::Scan(_) | Driver::PageCopy(_) => None,
+            #[cfg(feature = "native")]
+            Driver::Join(_) => None,
         }
     }
 
@@ -1541,6 +1561,7 @@ impl StreamPoolSession {
                 Input::Merge(m) => m.growth(),
                 Input::Stream(_) => None,
             },
+            #[cfg(feature = "native")]
             Driver::Join(join) => join.task.growth(),
             Driver::Echo { .. } | Driver::Reduce(_) | Driver::PageCopy(_) => None,
         }
@@ -1597,6 +1618,7 @@ impl StreamPoolSession {
                 Input::Rows(rows) => rows.grown(ok).map_err(WcolError::from),
                 Input::Stream(_) => Err(no_spill()),
             },
+            #[cfg(feature = "native")]
             Driver::Join(join) => join.task.grown(ok),
             Driver::Echo { .. } | Driver::PageCopy(_) => Err(no_spill()),
         }

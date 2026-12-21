@@ -30,12 +30,17 @@
     "gate:speed": "node scripts/speed-gate.ts",
     "clickbench:cloudflare": "tsx scripts/cf-production-jobs.ts",
     "analyze:node-wasm": "node scripts/analyze-node-wasm.mjs",
-    "loc": "tsx scripts/loc.ts"
+    "loc": "tsx scripts/loc.ts",
+    "sync:diary": "tsx site/scripts/sync-diary.ts",
+    "build:site": "tsx site/scripts/build-site.ts",
+    "build:site:full": "npm run build:site && npm run build:wasm && npm run build:browser && npm run build:site -- --playground",
+    "deploy:site": "npm run build:site:full && wrangler pages deploy site/dist --project-name=wcol"
   },
   "devDependencies": {
     "@duckdb/node-api": "^1.5.3-r.3",
     "@types/node": "^25.1.0",
     "esbuild": "^0.25.1",
+    "marked": "^15.0.12",
     "miniflare": "^4.20260730.0",
     "tsx": "^4.21.0",
     "typescript": "^5.9.3",

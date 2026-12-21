@@ -2698,6 +2698,38 @@ fn count_distinct_matches_the_oracle_resident_spilled_and_ranked() {
     }
 }
 
+/// Folding a few groups' many pairs adds their counts and sums up past what any pair's row
+/// holds, and their sketches and text up past the arena: the reducer widens the table's columns
+/// and grows its arena before it folds, or, refused, spills the pairs and folds fewer at a
+/// time. Its groups are the oracle's whichever it does.
+#[test]
+fn folding_many_pairs_into_few_groups_widens_or_spills_first() {
+    for (seed, pairs) in [Pairs::Numeric, Pairs::Strings].into_iter().enumerate() {
+        let mut rng = Rng(90 + seed as u64);
+        let schema = pairs.schema_of(DISTINCT_KINDS.len());
+        let snaps = |rng: &mut Rng| {
+            let snaps = (0..2)
+                .map(|_| distinct_snapshot(rng, pairs, DISTINCT_KINDS.len(), 2_000, 3, 1_000));
+            stream_of(&schema, snaps.collect())
+        };
+        let streams: Vec<_> = (0..2).map(|_| snaps(&mut rng)).collect();
+        let payloads: Vec<PartialSnapshot> = streams.iter().flat_map(|(_, p)| p.clone()).collect();
+        let (all, _, all_pairs) = distinct_oracle(&payloads);
+        let bytes: Vec<Vec<u8>> = streams.into_iter().map(|(b, _)| b).collect();
+        // Resident; in a table of every pair, with no room past it; and spilled.
+        for (groups, io) in [(100_000, 64), (all_pairs, 64), (500, 7)] {
+            let c = config(schema.clone(), 2, groups, io);
+            let (out, stats) = run(c, bytes.clone(), 1, 2_000, NEVER).unwrap();
+            let (got, ..) = read_output(&schema, &out);
+            assert_same(
+                &got,
+                &all,
+                &format!("{pairs:?}, {groups} groups: {stats:?}"),
+            );
+        }
+    }
+}
+
 /// A combiner of COUNT(DISTINCT)s alone updates no state: every pair it sends counts 0, the
 /// pairs of NULL values among them, and the reducer counts each group's present values,
 /// resident or spilled, as the rows hold them. Ungrouped, as Q4, and grouped, as Q8.

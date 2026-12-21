@@ -519,7 +519,7 @@ fn a_v2_mixed_distinct_scan_feeds_two_reducer_families() {
 }
 
 #[test]
-fn ranks_only_a_limit_whose_counts_and_keys_fit_a_mebibyte() {
+fn ranks_only_a_limit_whose_counts_fit_a_mebibyte() {
     let config = |fetch| {
         let reducer = HashReducerProgram {
             fetch,
@@ -529,7 +529,9 @@ fn ranks_only_a_limit_whose_counts_and_keys_fit_a_mebibyte() {
     };
     assert!(rank_fits(&config(Some(10))));
     assert!(rank_fits(&config(None)), "no cut holds nothing");
-    assert!(!rank_fits(&config(Some(1 << 15))));
+    // 8 bytes a count.
+    assert!(rank_fits(&config(Some(1 << 17))));
+    assert!(!rank_fits(&config(Some((1 << 17) + 1))));
 }
 
 #[test]

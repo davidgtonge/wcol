@@ -271,8 +271,6 @@ fn a_key_hashes_alike_in_every_form() {
                     .pack(&canonical[..group_len], &mut own_key)
                     .unwrap();
                 assert_eq!(&packed[..at], &own_key[..at], "{parts:?}");
-                assert_eq!(s.output_packing(), out.packing());
-                assert_eq!(folded_key_hash(&s, &packed[..at]), group, "{parts:?}");
             }
         }
     }

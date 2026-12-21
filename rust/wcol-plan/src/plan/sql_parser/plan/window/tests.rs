@@ -10,6 +10,7 @@ fn columns() -> Vec<Column<'static>> {
         integer: kind == ColumnKind::Number,
         float: false,
         print,
+        side: None,
     };
     vec![
         column("a", ColumnKind::Number, Print::Plain),

@@ -2,8 +2,10 @@
 //! syntax, which knows nothing of the table's columns. Each rewrite gives what the query asked,
 //! NULLs included, in a form the planner already runs: no rewrite adds work per row.
 
+use super::walk::visit_mut;
 use super::{
-    AggFn, Answer, BinOp, Expr, Ident, OrderItem, PlanError, Query, SelectItem, Subquery, Window,
+    AggFn, Answer, BinOp, Expr, Ident, OrderItem, PlanError, Query, Reads, SelectItem, Subquery,
+    Window,
 };
 use wcol_predicate::CmpOp;
 
@@ -16,6 +18,8 @@ pub(super) enum Read<'s, 'a> {
         name: Option<Ident<'a>>,
         nested: &'s Nested<'a>,
     },
+    /// The two reads an INNER JOIN reads, each under its name.
+    Join(&'s [(Ident<'a>, Read<'s, 'a>); 2]),
 }
 
 /// A query another reads, lowered, its own reads merged into it: its rows are its table's
@@ -80,6 +84,7 @@ impl<'a> Names<'_, 'a> {
                 }
             }
             Read::Nested { name, nested } => (name, nested),
+            Read::Join(sides) => return self.joined(sides, qualifier, name),
         };
         if qualifier.is_some_and(|qualifier| !named.is_some_and(|own| same_name(own, qualifier))) {
             return Err(PlanError::UnknownTable);
@@ -108,6 +113,57 @@ impl<'a> Names<'_, 'a> {
             Aliases::None | Aliases::First(_) => Err(PlanError::UnknownColumn),
         }
     }
+
+    /// What `qualifier.name`, or `name`, is in a join of `sides`: a side's column, qualified
+    /// with its side's name ([`qualified`]). A name no merged side selects, unqualified, is
+    /// left for the planner, which knows the tables' columns: a table side's column, or an
+    /// alias.
+    fn joined(
+        self,
+        sides: &[(Ident<'a>, Read<'_, 'a>); 2],
+        qualifier: Option<Ident<'a>>,
+        name: Ident<'a>,
+    ) -> Result<Expr<'a>, PlanError> {
+        let side = |(own, read): &(Ident<'a>, Read<'_, 'a>)| {
+            let names = Names {
+                read,
+                aliases: Aliases::None,
+                ..self
+            };
+            Ok(qualified(names.resolve(None, name)?, *own))
+        };
+        if let Some(qualifier) = qualifier {
+            let found = sides.iter().find(|(own, _)| same_name(*own, qualifier));
+            return side(found.ok_or(PlanError::UnknownTable)?);
+        }
+        let aliased = |items: &[SelectItem<'a>]| {
+            (items.iter()).any(|item| item.alias.is_some_and(|own| same_name(own, name)))
+        };
+        if matches!(self.aliases, Aliases::First(items) if aliased(items)) {
+            return Ok(Expr::Ident(name));
+        }
+        let selects = |(_, read): &&(Ident<'a>, Read<'_, 'a>)| matches!(read, Read::Nested { nested, .. } if nested.column(name).is_some());
+        match sides.iter().filter(selects).collect::<Vec<_>>()[..] {
+            [found] => side(found),
+            [] => Ok(Expr::Ident(name)),
+            _ => Err(PlanError::AmbiguousColumn),
+        }
+    }
+}
+
+/// `expr`, a side's, each column it names qualified with the side's `name`.
+pub(super) fn qualified<'a>(mut expr: Expr<'a>, name: Ident<'a>) -> Expr<'a> {
+    visit_mut(&mut expr, &mut |expr| match *expr {
+        Expr::Ident(column) => {
+            *expr = Expr::Qualified {
+                table: name,
+                column,
+            };
+            false
+        }
+        _ => true,
+    });
+    expr
 }
 
 /// Whether two names are one: SQL names in either case of ASCII letters.
@@ -137,6 +193,9 @@ pub(super) fn lower<'a, From>(
     let mut select = Vec::with_capacity(query.select.len());
     let mut written = Vec::with_capacity(query.select.len());
     for item in &query.select {
+        if let (Expr::Star, Read::Join(_)) = (&item.expr, read) {
+            return Err(PlanError::Unsupported("SELECT * of a JOIN"));
+        }
         if let (Expr::Star, Read::Nested { nested, .. }) = (&item.expr, read) {
             let items = nested.query.select.iter().map(|item| SelectItem {
                 expr: item.expr.clone(),
@@ -172,15 +231,34 @@ pub(super) fn lower<'a, From>(
     let where_ = (query.where_.as_ref())
         .map(|expr| lowered(expr, Aliases::None))
         .transpose()?;
+    let and = |inner: Option<Expr<'a>>, outer: Option<Expr<'a>>| match (inner, outer) {
+        (Some(inner), Some(outer)) => Some(Expr::And(Box::new(inner), Box::new(outer))),
+        (inner, outer) => inner.or(outer),
+    };
     let (from, alias, where_) = match read {
-        Read::Table { table, .. } => (*table, query.alias, where_),
+        Read::Table { table, .. } => (Reads::Table(*table), query.alias, where_),
         Read::Nested { nested, .. } => {
             let inner = &nested.query;
-            let where_ = match (inner.where_.clone(), where_) {
-                (Some(inner), Some(outer)) => Some(Expr::And(Box::new(inner), Box::new(outer))),
-                (inner, outer) => inner.or(outer),
-            };
-            (inner.from, inner.alias, where_)
+            (inner.from, inner.alias, and(inner.where_.clone(), where_))
+        }
+        // A merged side's filter is its own, and its table the join's.
+        Read::Join(sides) => {
+            let mut where_ = where_;
+            let mut tables = [(Ident(""), Ident("")); 2];
+            for ((name, read), table) in sides.iter().zip(&mut tables) {
+                let side = match read {
+                    Read::Table { table, .. } => Some(*table),
+                    Read::Nested { nested, .. } => {
+                        let filter = nested.query.where_.clone();
+                        where_ = and(filter.map(|filter| qualified(filter, *name)), where_);
+                        nested.query.from.table()
+                    }
+                    Read::Join(_) => None,
+                };
+                let side = side.ok_or(PlanError::Unsupported("a JOIN of a JOIN"))?;
+                *table = (side, *name);
+            }
+            (Reads::Join(tables), None, where_)
         }
     };
     let query = Query {
@@ -201,6 +279,12 @@ pub(super) fn lower<'a, From>(
 /// `item` as written, which names its result column: a nested query's column is named as
 /// that query names it, unless aliased.
 fn written_item<'a>(item: &SelectItem<'a>, read: &Read<'_, 'a>) -> SelectItem<'a> {
+    if let (Read::Join(sides), None, Expr::Qualified { table, .. }) = (read, item.alias, &item.expr)
+    {
+        if let Some((_, read)) = sides.iter().find(|(own, _)| same_name(*own, *table)) {
+            return written_item(item, read);
+        }
+    }
     if let (Read::Nested { nested, .. }, None) = (read, item.alias) {
         if let Expr::Ident(name) | Expr::Qualified { column: name, .. } = item.expr {
             if let Some(at) = nested.column(name) {

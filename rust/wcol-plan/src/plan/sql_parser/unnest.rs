@@ -87,7 +87,8 @@ fn set_operation<'a>(query: &mut Written<'a>, ctes: &Ctes<'a>) -> Result<(), Pla
 }
 
 /// A JOIN of two grouped queries of one source on their keys, fused as a derived table its
-/// reader reads, each of their columns named `#0`, `#1`... in `names`.
+/// reader reads, each of their columns named `#0`, `#1`... in `names`. Another INNER JOIN is
+/// left for the hash join to run (`docs/hash-join-plan.md`).
 fn join<'a>(query: &mut Written<'a>, ctes: &Ctes<'a>, names: &'a Names) -> Result<(), PlanError> {
     if key_join(query, ctes) {
         return Ok(());
@@ -95,10 +96,13 @@ fn join<'a>(query: &mut Written<'a>, ctes: &Ctes<'a>, names: &'a Names) -> Resul
     let Source::Join(join) = &query.from.source else {
         return Ok(());
     };
-    let refused = PlanError::Unsupported(
-        "a JOIN but of two grouped queries of one source on their keys, or of rows to a query \
-         that selects only its one key",
-    );
+    let refused = match join.kind {
+        JoinKind::Inner => Ok(()),
+        JoinKind::Left => Err(PlanError::Unsupported(
+            "a LEFT JOIN but of two grouped queries of one source on their keys, or of rows to \
+             a query that selects only its one key",
+        )),
+    };
     /// A joined side's name and branch.
     fn side<'a>(joined: &Joined<'a>, ctes: &Ctes<'a>) -> Option<(Ident<'a>, Branch<'a>)> {
         let name = joined.alias.or(source_name(&joined.source))?;
@@ -107,7 +111,7 @@ fn join<'a>(query: &mut Written<'a>, ctes: &Ctes<'a>, names: &'a Names) -> Resul
     let (Some((left_name, left)), Some((right_name, right))) =
         (side(&join.left, ctes), side(&join.right, ctes))
     else {
-        return Err(refused);
+        return refused;
     };
     // Each ON conjunct equates a key of one side with the same key of the other.
     let key =
@@ -137,7 +141,7 @@ fn join<'a>(query: &mut Written<'a>, ctes: &Ctes<'a>, names: &'a Names) -> Resul
     };
     let parts = vec![(left, Keep::Present), (right, keep)];
     let Some((mut fused, selects)) = keyed.then(|| fuse(parts, Nulls::Unmatched)).flatten() else {
-        return Err(refused);
+        return refused;
     };
     let mut renamed = Vec::new();
     let mut select = Vec::new();
@@ -693,6 +697,10 @@ fn reads<'a>(expr: &Expr<'a>, found: &impl Fn(&Expr<'a>) -> bool) -> bool {
 /// The names of the tables and WITH queries `query`, and each query in it, reads.
 fn names_read<'a>(query: &mut Written<'a>, names: &mut Vec<Ident<'a>>) {
     names.extend(source_name(&query.from.source));
+    if let Source::Join(join) = &query.from.source {
+        names.extend(source_name(&join.left.source));
+        names.extend(source_name(&join.right.source));
+    }
     for (_, nested) in nested_mut(query) {
         names_read(nested, names);
     }

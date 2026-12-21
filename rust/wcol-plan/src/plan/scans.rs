@@ -5,8 +5,7 @@
 use std::collections::BTreeMap;
 
 use wcol_exec::tasks::scan::program::{
-    lent_columns, scan_computations, Combine, RowSend, Rows, ScanOutput, ScanProgram, ScanSource,
-    TopK,
+    scan_computations, Combine, RowSend, Rows, ScanOutput, ScanProgram, TopK,
 };
 
 use crate::plan::logical::Limit;
@@ -314,16 +313,14 @@ fn route(keys: HashKeys) -> Route {
 /// `table_bytes` between them.
 pub fn scan_output(
     shape: &Shape,
-    source: &ScanSource,
+    lent: &[u32],
     computed: &[Computed],
     catalog: &[CatalogColumn],
     table_bytes: u64,
 ) -> ScanOutput {
     let rows = |project: &Option<Vec<u32>>, top_k, send| {
         ScanOutput::Rows(Rows {
-            columns: project
-                .clone()
-                .unwrap_or_else(|| lent_columns(&source.groups, computed)),
+            columns: project.clone().unwrap_or_else(|| lent.to_vec()),
             top_k,
             send,
         })

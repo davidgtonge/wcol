@@ -27,6 +27,9 @@ fn leaves_queries_it_does_not_rewrite_as_parsed() {
         "WITH s AS (SELECT a FROM t), u AS (SELECT a FROM s) SELECT (SELECT MAX(a) FROM u), \
          a FROM (SELECT a FROM s WHERE a > (SELECT MIN(a) FROM t)) x WHERE a IN (SELECT a FROM \
          s) ORDER BY (SELECT MAX(b) FROM t)",
+        // An INNER JOIN it does not fuse, which a hash join runs.
+        "SELECT a.k FROM (SELECT k FROM t GROUP BY k) a JOIN (SELECT j FROM t GROUP BY j) b ON \
+         a.k = b.j",
     ];
     for sql in sqls {
         rewrites(sql, sql);
@@ -100,7 +103,7 @@ fn a_left_join_gives_null_not_zero_counts_where_the_right_side_is_absent() {
     refuses(
         "SELECT l.k, r.d FROM (SELECT k FROM t GROUP BY k) l LEFT JOIN (SELECT k, COUNT(DISTINCT \
          u) AS d FROM t GROUP BY k) r ON r.k = l.k",
-        "a JOIN",
+        "a LEFT JOIN",
     );
 }
 
@@ -221,11 +224,6 @@ fn refuses_what_it_does_not_rewrite_by_name() {
         "INTERSECT or EXCEPT",
     );
     refuses(
-        "SELECT a.k FROM (SELECT k FROM t GROUP BY k) a JOIN (SELECT j FROM t GROUP BY j) b ON \
-         a.k = b.j",
-        "a JOIN",
-    );
-    refuses(
         "SELECT k FROM t h WHERE EXISTS (SELECT 1 FROM t e WHERE e.k > h.k) GROUP BY k",
         "correlated subquery",
     );
@@ -238,15 +236,15 @@ fn refuses_what_it_does_not_rewrite_by_name() {
     // Two COUNT(DISTINCT)s, which planning refuses.
     refuses(
         "SELECT l.k, l.d, r.d AS e FROM (SELECT k, COUNT(DISTINCT u) AS d FROM t WHERE a = 1 \
-         GROUP BY k) l JOIN (SELECT k, COUNT(DISTINCT u) AS d FROM t WHERE a = 2 GROUP BY k) r \
-         ON l.k = r.k",
-        "a JOIN",
+         GROUP BY k) l LEFT JOIN (SELECT k, COUNT(DISTINCT u) AS d FROM t WHERE a = 2 GROUP BY \
+         k) r ON l.k = r.k",
+        "a LEFT JOIN",
     );
     // A LEFT join's right side with a HAVING, which would drop the left side's groups.
     refuses(
         "SELECT l.k FROM (SELECT k FROM t GROUP BY k) l LEFT JOIN (SELECT k FROM t WHERE a = 1 \
          GROUP BY k HAVING COUNT(*) > 1) r ON l.k = r.k",
-        "a JOIN",
+        "a LEFT JOIN",
     );
     refuses(
         "SELECT * FROM (SELECT k FROM t GROUP BY k) l JOIN (SELECT k FROM t WHERE a = 1 GROUP \

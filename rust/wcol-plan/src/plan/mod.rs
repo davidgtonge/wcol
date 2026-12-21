@@ -7,6 +7,7 @@ pub mod execution_graph;
 pub mod host_ffi;
 pub mod job;
 pub mod job_plan;
+mod join_plan;
 pub mod late_rows;
 mod logical;
 pub mod output_plan;

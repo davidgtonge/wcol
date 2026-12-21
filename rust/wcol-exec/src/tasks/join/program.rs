@@ -1,14 +1,15 @@
-//! The join task's program, `OP_JOIN`: the ports each side's rows arrive on, the key pairs
-//! they join on, and what becomes of the joined rows: its filter and its output stage, a
-//! scan's ([`ScanOutput`]). Columns computed over joined rows come with the planner that
-//! sizes them (step 1b of `docs/hash-join-plan.md`).
+//! The join task's program, `OP_JOIN`: the ports each side's rows arrive on and how their
+//! columns are numbered in the joined rows, the key pairs they join on, and what becomes of
+//! the joined rows: the columns computed over them, its filter and its output stage, a scan's
+//! ([`ScanOutput`]).
 
 use crate::program::codec::{
     decode_predicate, encode_predicate, push_u32, read_list, read_u32, read_u8, LogicalWireError,
 };
+use crate::program::compute::{decode_computed, encode_computed, Computed};
 use crate::program::stream_program::{encode_catalog, plan_header, PlanCursor, OP_JOIN};
 use crate::tasks::scan::program::{decode_output, encode_output, ScanOutput};
-use wcol_data::catalog::{CatalogColumn, ColumnKind};
+use wcol_data::catalog::{CatalogColumn, ColumnKind, Logical};
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_predicate::Predicate;
 
@@ -37,12 +38,23 @@ pub struct JoinProgram {
     pub kind: JoinKind,
     pub build_ports: u32,
     pub probe_ports: u32,
+    /// Each side's columns as its producers number them, and in the joined rows: build, probe.
+    pub sides: [Vec<Renamed>; 2],
     pub keys: Vec<KeyPair>,
     pub batch_rows: u32,
     pub catalog: Vec<CatalogColumn>,
+    /// Columns computed over the joined rows, each from columns before it.
+    pub computed: Vec<Computed>,
     /// Predicates every joined row it keeps passes.
     pub filter: Vec<Predicate>,
     pub output: ScanOutput,
+}
+
+/// A side's column `from`, as its producers send it, is the joined rows' column `to`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Renamed {
+    pub from: u32,
+    pub to: u32,
 }
 
 impl JoinProgram {
@@ -51,8 +63,8 @@ impl JoinProgram {
         self.build_ports.saturating_add(self.probe_ports)
     }
 
-    /// The one key pair it joins on, checked: an integer column on each side. Composite and
-    /// text keys are refused.
+    /// The one key pair it joins on, checked: an integer column on each side, of one logical
+    /// type. Composite and text keys are refused.
     pub fn key(&self) -> WcolResult<KeyPair> {
         let refused = |why: &str| WcolError::new(ErrorClass::Refused, format!("a join {why}"));
         let [pair] = self.keys.as_slice() else {
@@ -65,7 +77,11 @@ impl JoinProgram {
         if !integer(pair.build) || !integer(pair.probe) {
             return Err(refused("key that is not an integer column on each side"));
         }
-        let logical = |column: u32| self.catalog[column as usize].logical;
+        // Plain integers of any width are one type: each is its stored value.
+        let logical = |column: u32| match self.catalog[column as usize].logical {
+            Logical::Integer { .. } => Logical::None,
+            logical => logical,
+        };
         if logical(pair.build) != logical(pair.probe) {
             return Err(refused("key of two types"));
         }
@@ -80,10 +96,21 @@ pub fn encode_join_program(program: &JoinProgram) -> Vec<u8> {
     });
     push_u32(&mut body, program.build_ports);
     push_u32(&mut body, program.probe_ports);
+    for side in &program.sides {
+        push_u32(&mut body, side.len() as u32);
+        for renamed in side {
+            push_u32(&mut body, renamed.from);
+            push_u32(&mut body, renamed.to);
+        }
+    }
     push_u32(&mut body, program.keys.len() as u32);
     for pair in &program.keys {
         push_u32(&mut body, pair.build);
         push_u32(&mut body, pair.probe);
+    }
+    push_u32(&mut body, program.computed.len() as u32);
+    for computed in &program.computed {
+        encode_computed(computed, &mut body);
     }
     push_u32(&mut body, program.filter.len() as u32);
     for predicate in &program.filter {
@@ -117,6 +144,14 @@ pub fn decode_join_program(cur: &mut PlanCursor<'_>) -> WcolResult<JoinProgram> 
     };
     let build_ports = read_u32(&mut body).map_err(wire)?;
     let probe_ports = read_u32(&mut body).map_err(wire)?;
+    let renamed = |cur: &mut &[u8]| {
+        Ok(Renamed {
+            from: read_u32(cur)?,
+            to: read_u32(cur)?,
+        })
+    };
+    let build = read_list(&mut body, renamed).map_err(wire)?;
+    let probe = read_list(&mut body, renamed).map_err(wire)?;
     let keys = read_list(&mut body, |cur| {
         Ok(KeyPair {
             build: read_u32(cur)?,
@@ -124,6 +159,7 @@ pub fn decode_join_program(cur: &mut PlanCursor<'_>) -> WcolResult<JoinProgram> 
         })
     })
     .map_err(wire)?;
+    let computed = read_list(&mut body, decode_computed).map_err(wire)?;
     let filter = read_list(&mut body, decode_predicate).map_err(wire)?;
     let output = decode_output(&mut body).map_err(wire)?;
     if !body.is_empty() {
@@ -133,9 +169,11 @@ pub fn decode_join_program(cur: &mut PlanCursor<'_>) -> WcolResult<JoinProgram> 
         kind,
         build_ports,
         probe_ports,
+        sides: [build, probe],
         keys,
         batch_rows,
         catalog,
+        computed,
         filter,
         output,
     })

@@ -27,6 +27,8 @@ pub struct Column<'a> {
     /// other than plain is a type that no function, and no aggregate but a count, MIN or
     /// MAX (and a DECIMAL's SUM and AVG), takes.
     pub print: Print,
+    /// In a join, the name of the side whose column it is ([`super::Reads::Join`]).
+    pub side: Option<&'a str>,
 }
 
 /// One result column, in `SELECT` order.
@@ -301,7 +303,7 @@ pub fn plan_lowered<'a>(
         Body::Rows { project, windows }
     };
     let logical = WcolLogicalPlan {
-        table: query.from.0.to_string(),
+        table: (query.from.table()).map_or_else(String::new, |table| table.0.to_string()),
         columns: scanned,
         computed: cols.computed,
         filter,
@@ -593,6 +595,21 @@ impl<'q, 'a> Columns<'q, 'a> {
         }
         let computed = match expr {
             Expr::Ident(Ident(name)) => return find_column(name, self.table),
+            Expr::Qualified { table, column } => {
+                let side =
+                    |column: &Column<'_>| column.side.is_some_and(|own| same_name(own, table.0));
+                let first = self
+                    .table
+                    .iter()
+                    .position(side)
+                    .ok_or(PlanError::UnknownTable)?;
+                let count = self.table[first..]
+                    .iter()
+                    .take_while(|column| side(column))
+                    .count();
+                let side = &self.table[first..first + count];
+                return Ok(first as u32 + find_column(column.0, side)?);
+            }
             Expr::Int(value) => ColumnExpr::Constant(Value::Int(*value)),
             Expr::Str(text) => ColumnExpr::Constant(Value::Text(text.to_string())),
             Expr::Binary { op, left, right } => {
@@ -620,11 +637,17 @@ impl<'q, 'a> Columns<'q, 'a> {
                 }
             }
             // A truth as a value: 1 or 0.
-            Expr::Compare { op, left, right } => ColumnExpr::Compare {
-                op: *op,
-                left: self.number(left)?,
-                right: self.number(right)?,
-            },
+            Expr::Compare { op, left, right } => {
+                let (left, right) = match self.typed_pair(left, right) {
+                    Some(pair) => pair,
+                    None => (self.number(left)?, self.number(right)?),
+                };
+                ColumnExpr::Compare {
+                    op: *op,
+                    left,
+                    right,
+                }
+            }
             // DuckDB writes an integer's digits, and text is itself.
             Expr::Cast { expr: value, to } if casts_to_text(*to) => {
                 let id = self.resolve(value)?;
@@ -900,6 +923,18 @@ impl<'q, 'a> Columns<'q, 'a> {
     }
 
     /// [`Self::resolve`] of a number arithmetic reads: an integer or a float, not a truth.
+    /// `left` and `right`, a table's columns of one type that prints its own way and is stored
+    /// as integers, which compare as those: a DATE's days, say.
+    fn typed_pair(&self, left: &Expr<'_>, right: &Expr<'_>) -> Option<(u32, u32)> {
+        let (left, right) = (self.find(left)?, self.find(right)?);
+        let (a, b) = (
+            self.table.get(left as usize)?,
+            self.table.get(right as usize)?,
+        );
+        let typed = a.print != Print::Plain && a.print == b.print && a.integer && b.integer;
+        typed.then_some((left, right))
+    }
+
     fn number(&mut self, expr: &Expr<'_>) -> Result<u32, PlanError> {
         let id = self.resolve_kind(expr, ColumnKind::Number)?;
         match self.ty(id) {
@@ -2076,6 +2111,7 @@ mod tests {
                 integer: true,
                 float: false,
                 print: Print::Plain,
+                side: None,
             },
             Column {
                 name: "Income",
@@ -2083,6 +2119,7 @@ mod tests {
                 integer: true,
                 float: false,
                 print: Print::Plain,
+                side: None,
             },
             Column {
                 name: "URL",
@@ -2090,6 +2127,7 @@ mod tests {
                 integer: false,
                 float: false,
                 print: Print::Plain,
+                side: None,
             },
         ]
     }
@@ -2289,6 +2327,7 @@ mod tests {
             integer: true,
             float: false,
             print: Print::Plain,
+            side: None,
         });
         for sql in [
             "SELECT a FROM t",
@@ -2663,6 +2702,7 @@ mod tests {
             integer: false,
             float: true,
             print: Print::Plain,
+            side: None,
         });
         let plan = |sql| parse_sql_v0(sql).map(|query| plan_query(&query, &table));
         let (planned, _) =
@@ -3247,6 +3287,7 @@ mod tests {
                 integer: false,
                 float: false,
                 print: Print::Plain,
+                side: None,
             },
             columns()[1],
         ];

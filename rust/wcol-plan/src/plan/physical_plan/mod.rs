@@ -214,6 +214,43 @@ pub fn lower_to_physical(
     let source_rows = units
         .iter()
         .fold(0u64, |sum, unit| sum.saturating_add(unit.rows));
+    let (shape, estimated_group_bytes) =
+        shape_after(logical, nodes.len(), source_rows, config, metadata)?;
+    Ok(WcolPhysicalPlan::Scans(ScanPlan {
+        shape,
+        scans: scans_by_node(units, config)?,
+        columns: logical.columns.clone(),
+        filter: logical.filter.clone(),
+        computed: logical.computed.clone(),
+        estimated_group_bytes,
+    }))
+}
+
+/// What runs after a join's `tasks`, which join `source_rows` rows or so into `logical`'s,
+/// read from `metadata`'s columns ([`shape_after`]).
+pub(crate) fn join_shape(
+    logical: &WcolLogicalPlan,
+    metadata: &ParquetMetadataCatalog,
+    tasks: usize,
+    source_rows: u64,
+    config: &PhysicalPlannerConfig,
+) -> Result<(Shape, u64), PlanError> {
+    config.validate()?;
+    check(logical)?;
+    let metadata = metadata.with_computed(&logical.computed);
+    shape_after(logical, tasks, source_rows, config, &metadata)
+}
+
+/// What runs after `producers` tasks that give `logical`'s `source_rows` rows, of `metadata`'s
+/// columns, its computed columns' included: its [`Shape`], and its aggregate's memory need,
+/// its distinct-group bound times the bytes a group's state is charged.
+fn shape_after(
+    logical: &WcolLogicalPlan,
+    producers: usize,
+    source_rows: u64,
+    config: &PhysicalPlannerConfig,
+    metadata: &ParquetMetadataCatalog,
+) -> Result<(Shape, u64), PlanError> {
     let estimated_groups = logical
         .aggregate()
         .map(|agg| exchange_keys(&agg.group_by, &agg.aggregates))
@@ -222,20 +259,14 @@ pub fn lower_to_physical(
         .unwrap_or(0);
     let shape = plan_shape(
         logical,
-        nodes.len(),
+        producers,
         source_rows,
         estimated_groups,
         config,
         metadata,
     )?;
-    Ok(WcolPhysicalPlan::Scans(ScanPlan {
-        shape,
-        scans: scans_by_node(units, config)?,
-        columns: logical.columns.clone(),
-        filter: logical.filter.clone(),
-        computed: logical.computed.clone(),
-        estimated_group_bytes: logical.aggregate().map_or(0, |agg| {
-            estimated_groups.saturating_mul(group_state_bytes(&agg.aggregates))
-        }),
-    }))
+    let bytes = logical.aggregate().map_or(0, |agg| {
+        estimated_groups.saturating_mul(group_state_bytes(&agg.aggregates))
+    });
+    Ok((shape, bytes))
 }

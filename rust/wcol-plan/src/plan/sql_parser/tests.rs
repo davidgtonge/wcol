@@ -526,20 +526,23 @@ fn a_quoted_identifier_is_a_name_and_never_a_keyword() {
     }
 }
 
-/// A join, a set operation or a query of one row reaches no plan as written: it is refused by
-/// name ([`super::unnest`] rewrites those it can first).
+/// A set operation reaches no plan as written: it is refused by name ([`super::unnest`]
+/// rewrites those it can first). An INNER JOIN reads both its tables, each by its name.
 #[test]
-fn plans_no_join_as_written() {
-    for sql in [
-        "SELECT COUNT(*) FROM hits JOIN users ON hits.UserID = users.UserID",
-        "SELECT UserID FROM hits EXCEPT SELECT UserID FROM users",
-    ] {
-        let refused = inline(&parse_sql_v0(sql).unwrap(), &[]);
-        assert!(
-            matches!(refused, Err(PlanError::Unsupported(_))),
-            "{sql}: {refused:?}"
-        );
-    }
+fn plans_no_set_operation_as_written() {
+    let sql = "SELECT UserID FROM hits EXCEPT SELECT UserID FROM users";
+    let refused = inline(&parse_sql_v0(sql).unwrap(), &[]);
+    assert!(
+        matches!(refused, Err(PlanError::Unsupported(_))),
+        "{sql}: {refused:?}"
+    );
+    let sql = "SELECT COUNT(*) FROM hits h JOIN users ON h.UserID = users.UserID";
+    let (joined, _) = inline(&parse_sql_v0(sql).unwrap(), &[]).unwrap();
+    let sides = [
+        (Ident("hits"), Ident("h")),
+        (Ident("users"), Ident("users")),
+    ];
+    assert_eq!(joined.from, Reads::Join(sides));
     assert!(parse_sql_v0("SELECT COUNT(*) FROM hits, users").is_err());
 }
 

@@ -5,7 +5,9 @@ use crate::plan::{
 };
 use std::path::PathBuf;
 use wcol_aggregate::Cut;
-use wcol_exec::program::stream_program::{OP_FINALISE, OP_HASH_REDUCER, OP_SCAN, PROGRAM_TAG};
+use wcol_exec::program::stream_program::{
+    OP_FINALISE, OP_HASH_REDUCER, OP_JOIN, OP_SCAN, PROGRAM_TAG,
+};
 use wcol_exec::program::types::NodeId;
 use wcol_exec::tasks::finalise::FinaliseInput;
 use wcol_exec::tasks::reduce::program::{HashReducerProgram, SpillTarget};
@@ -43,6 +45,7 @@ fn opcodes(exec: &ExecutionPlan) -> Vec<u8> {
             TaskProgram::Scan(_) => OP_SCAN,
             TaskProgram::Reducer(_) => OP_HASH_REDUCER,
             TaskProgram::Finaliser(_) => OP_FINALISE,
+            TaskProgram::Join(_) => OP_JOIN,
         })
         .collect()
 }

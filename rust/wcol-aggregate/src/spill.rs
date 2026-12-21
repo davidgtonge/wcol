@@ -579,7 +579,12 @@ pub(crate) fn spill(
         }
         return Ok(());
     }
-    let goes = place(r);
+    // Once a block of the run goes to the host the rest of it does, even if the budget has
+    // grown since ([`crate::Reducer::raise`]): the host holds a suffix of each run.
+    let goes = match run.bytes > run.memory {
+        true => Place::Host,
+        false => place(r),
+    };
     if let Place::Ask(extra) = goes {
         let growth = Growth::Blocks;
         issue(

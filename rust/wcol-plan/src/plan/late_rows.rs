@@ -330,6 +330,12 @@ fn read_back_scans(
     if ids.is_empty() {
         return Ok(Vec::new());
     }
+    // A read-back takes a few rows' pages of each chunk, not its columns' pages in step, so its
+    // window is not split a column (`scan_reads`).
+    let config = &PhysicalPlannerConfig {
+        reads_ahead: None,
+        ..config.clone()
+    };
     let read_back_rows = batch_rows.min(READ_BACK_BATCH_ROWS);
     let winners = winning_groups(ids)?;
     let narrowed: Vec<Plan> = objects

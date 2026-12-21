@@ -12,6 +12,7 @@ fn reads() -> Reads {
         window: 8,
         read_bytes: 2 << 20,
         gap_bytes: 128 << 10,
+        buffers: 1,
     }
 }
 
@@ -110,6 +111,21 @@ fn a_sized_scan_is_the_footers_budgets_and_the_reads_its_chunks_need() {
         (2, 1, 2)
     );
     assert_eq!(config.header_bytes, HEADER_BYTES);
+}
+
+/// A scan that asks for more buffers than its window holds reads gets the same bytes split
+/// between them: a buffer for each of its columns and its reads ahead.
+#[test]
+fn a_scan_splits_its_window_into_the_buffers_it_asks_for() {
+    let footer = groups_footer(&two_row_groups(), None, &catalog()).unwrap();
+    let sized = |buffers| {
+        let reads = Reads { buffers, ..reads() };
+        let scan = size_scan(&footer, reads, 1024, Dictionaries::Lent, SCAN_BYTES_LIMIT).unwrap();
+        (scan.window, scan.read_bytes)
+    };
+    // Two reads of 2000 bytes, as two buffers or as four of 1000.
+    assert_eq!(sized(2), (2, 2000));
+    assert_eq!(sized(4), (4, 1000));
 }
 
 #[test]

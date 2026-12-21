@@ -75,6 +75,8 @@ pub struct Reads {
     pub window: u32,
     pub read_bytes: u64,
     pub gap_bytes: u64,
+    /// The buffers the window's bytes are split into, where that is more than `window`.
+    pub buffers: u32,
 }
 
 /// The footer of the chunks a scan reads: its columns, ascending, by its row groups, in its
@@ -327,6 +329,7 @@ pub fn likely_scan(
         window: 1,
         read_bytes: scan.read_bytes,
         gap_bytes: scan.gap_bytes,
+        buffers: 1,
     };
     likely(footer, bounds(footer, reads)?)
 }
@@ -338,6 +341,7 @@ pub fn at_bounds(footer: &ScanFooter, scan: &ScannerSettings) -> Result<bool, Un
         window: 1,
         read_bytes: scan.read_bytes,
         gap_bytes: scan.gap_bytes,
+        buffers: 1,
     };
     let bounds = bounds(footer, reads)?;
     Ok(scan.page_bytes >= bounds.page_bytes && scan.dictionary_bytes >= bounds.dictionary_bytes)
@@ -356,12 +360,15 @@ fn bounds(footer: &ScanFooter, reads: Reads) -> Result<ScannerSettings, Unscanna
         reads.gap_bytes,
     )
     .map_err(Unscannable::Scanner)?;
+    // The same bytes in more, smaller buffers, where the scan asks for them.
+    let buffers = (reads.buffers as usize).max(window);
+    let read_bytes = (window * read_bytes / buffers).max(1);
     Ok(ScannerSettings {
         page_bytes: budgets.page_bytes as u64,
         dictionary_bytes: budgets.dictionary_bytes as u64,
         string_bytes: budgets.string_bytes as u64,
-        // At most the window given, so it fits in a u32.
-        window: window as u32,
+        // At most the window given or the buffers asked for, so it fits in a u32.
+        window: buffers as u32,
         read_bytes: read_bytes as u64,
         gap_bytes: reads.gap_bytes,
     })

@@ -129,10 +129,17 @@ impl PhysicalPlannerConfig {
     }
 }
 
+/// The native host's read window: it `pread`s a local file, whose reads take tens of
+/// microseconds where R2's take 170 ms, so one read ahead keeps a scan fed (`fetch_depth` 8 is
+/// for R2). Each buffer less leaves a scan's floor 2 MiB smaller, for the reducers.
+pub const NATIVE_FETCH_DEPTH: usize = 2;
+
 /// Of the memory a host runs a graph within, the eighths its scans' floors may take, evenly
 /// between them. The rest opens the reducers and the finaliser, and grows the reducers'
 /// tables.
 const SCAN_EIGHTHS: u64 = 5;
+/// [`SCAN_EIGHTHS`] for a graph with a hash exchange.
+const EXCHANGE_SCAN_EIGHTHS: u64 = 3;
 
 impl PhysicalPlannerConfig {
     /// Size the plan for a host that runs each graph within `memory` bytes, every task's floor
@@ -150,6 +157,17 @@ impl PhysicalPlannerConfig {
         let shards = largest_reducer_count(u32::try_from(sinks).unwrap_or(u32::MAX));
         hash.max_shards = hash.max_shards.min(shards);
         self.scans_memory = Some(usize::try_from(scans).unwrap_or(usize::MAX));
+    }
+
+    /// What the scans of a graph of `shape` may take ([`Self::scans_memory`]): behind a hash
+    /// exchange, [`EXCHANGE_SCAN_EIGHTHS`] of the budget rather than [`SCAN_EIGHTHS`], as its
+    /// reducers spill for every byte the scans hold past their likely needs.
+    pub fn scans_within(&self, shape: &Shape) -> Option<usize> {
+        let memory = self.scans_memory?;
+        Some(match shape {
+            Shape::Hash { .. } => memory / SCAN_EIGHTHS as usize * EXCHANGE_SCAN_EIGHTHS as usize,
+            _ => memory,
+        })
     }
 
     pub fn validate(&self) -> Result<(), PlanError> {

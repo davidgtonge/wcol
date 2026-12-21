@@ -560,9 +560,15 @@ fail first at an end gone (`Slot::take_task`,
   Parquet shards (a CTE's table, a grouped export) than the three eighths the scans leave hold
   the shards' sinks, about 85 MiB each (`max_shards`), and the scans' floors within five eighths
   of it, evenly between a graph's scans (`scans_memory`), or a read-back's column groups by
-  need (below). A scan whose floor at its
-  scanner's own limit (60 MiB) passes its share gets the largest limit, in whole MiB, at which
-  it fits, its read window shrinking with it (`fit_scan`). At a few GiB nothing changes: the 43
+  need (below). Behind a hash exchange the scans take three eighths (`scans_within`): each
+  byte a scan holds is one its reducers spill for, and every thread adds a scan. A scan whose
+  floor at its scanner's own limit (60 MiB) passes its share gets the largest limit, in whole
+  MiB, at which it fits, its read window shrinking with it (`fit_scan`). Natively the read
+  window is two buffers (`NATIVE_FETCH_DEPTH`), not R2's eight: a `pread` of the local file
+  needs no more ahead, and each buffer is 2 MiB of floor. A scan reserves its dictionaries
+  what they likely need (below), never their footer bound (`wanted`): Q18's bound reserved
+  21 MiB where it used 7. Together these took Q18's floors at 768 MiB on four threads from
+  425 to 327 MiB and its splits from 447 to 354. At a few GiB nothing changes: the 43
   ClickBench plans at 12 GiB are those planned without a budget. At 256 MiB on four threads
   every one plans within it (`full_hits_plans_within_256_mib`), Q28's floors at 196 MiB where
   they were 753. A scanner below its footer's bounds refuses a page or dictionary its room does

@@ -220,7 +220,8 @@ pub fn scan_config(scan: &ScannerSettings, columns: usize, batch_rows: usize) ->
 /// Size the scanner's scan of `footer` in at most `limit` bytes ([`bytes_for`]): its reads
 /// within those given, as few and as small buffers as its chunks need ([`fit_reads`]), its
 /// string buffer as the footer bounds it, and its pages and dictionaries in what
-/// that leaves, each up to the footer's bound.
+/// that leaves, its pages up to the footer's bound and its dictionaries up to what they
+/// likely need ([`wanted`]).
 ///
 /// The footer bounds a page only by its whole chunk, which holds many pages, and a dictionary
 /// by what its page on disk could decompress to, so neither waits for its bound. Where both do
@@ -244,7 +245,7 @@ pub fn size_scan(
     dictionaries: Dictionaries,
     limit: usize,
 ) -> Result<ScannerSettings, Unscannable> {
-    let bounds = bounds(footer, reads)?;
+    let bounds = wanted(footer, bounds(footer, reads)?)?;
     let bytes = |scan: &ScannerSettings| scan_bytes(footer, scan, batch_rows, dictionaries);
     let at = |scan: ScannerSettings, window: u32| ScannerSettings { window, ..scan };
     let most_buffers = |scan: ScannerSettings| {
@@ -300,6 +301,19 @@ pub fn size_scan(
             .min((room - charge(dictionary_bytes)?) as u64),
         dictionary_bytes: dictionary_bytes as u64,
         ..fixed
+    })
+}
+
+/// `bounds` with its dictionaries at what they likely need ([`likely`]) where that is less:
+/// the most a scan reserves for them. The footer bounds a dictionary by what its page could
+/// decompress to, three to ten times what ClickBench's dictionaries take, and a scan's
+/// computed columns charge their dictionaries again, so the bound took room from every
+/// reducer while it stayed empty. A dictionary past it is refused when it comes
+/// (`Problem::DictionaryTooLarge`): twice the size at which writers close a dictionary page.
+fn wanted(footer: &ScanFooter, bounds: ScannerSettings) -> Result<ScannerSettings, Unscannable> {
+    Ok(ScannerSettings {
+        dictionary_bytes: likely(footer, bounds)?.dictionary_bytes,
+        ..bounds
     })
 }
 

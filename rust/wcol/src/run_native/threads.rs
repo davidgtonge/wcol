@@ -46,7 +46,8 @@ use super::{
     Source, SplitMix, Task, Wait, Waited,
 };
 
-/// Places in the I/O submission queue by default: eight scans' read windows (`fetch_depth`).
+/// Places in the I/O submission queue by default: thirty-two scans' read windows
+/// (`NATIVE_FETCH_DEPTH`).
 pub const IO_PLACES: usize = 64;
 
 /// I/O threads by default. Measured on full hits with four workers on an M4 (2026-12-12): one,

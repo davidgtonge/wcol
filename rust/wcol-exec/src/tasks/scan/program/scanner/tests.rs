@@ -257,6 +257,32 @@ fn share_what_the_limit_leaves(held: Dictionaries) {
     assert_eq!(sized(before - 1), Err(too_large(before - 1)));
 }
 
+/// A footer bounds a dictionary by what its page could decompress to. However much room a
+/// scan has, it reserves its dictionaries only what they likely need, and its pages their bound.
+#[test]
+fn a_scan_reserves_its_dictionaries_what_they_likely_need() {
+    let mut groups = two_row_groups();
+    for (at, chunk) in groups
+        .iter_mut()
+        .flat_map(|group| &mut group.chunks)
+        .enumerate()
+    {
+        chunk.offset = (at as u64 + 1) * (64 << 20);
+        chunk.length = 32 << 20;
+        chunk.uncompressed = 64 << 20;
+        chunk.dictionary_bytes = chunk.dictionary_bytes.map(|_| 16 << 20);
+    }
+    let footer = groups_footer(&groups, None, &catalog()).unwrap();
+    let scan = size_scan(&footer, reads(), 1024, Dictionaries::Lent, usize::MAX).unwrap();
+    let bounds = bounds(&footer, reads()).unwrap();
+    let page = LIKELY_PAGE_BYTES as u64;
+    assert!(bounds.dictionary_bytes > page);
+    assert_eq!(
+        (scan.page_bytes, scan.dictionary_bytes),
+        (bounds.page_bytes, page)
+    );
+}
+
 /// A footer bounds a page by its whole chunk, far past what a writer puts in one. Under a
 /// limit short of the bounds, a scan keeps as many read buffers as leave its pages and
 /// dictionaries what they likely need, and the pages give up their half of the room before

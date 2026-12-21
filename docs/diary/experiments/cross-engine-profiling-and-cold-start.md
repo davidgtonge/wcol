@@ -15,7 +15,7 @@ Comparing WCOL against DuckDB, ClickHouse, Polars, and DataFusion on the **same 
 - **Hard cgroup v2 resource matrix ([PR #75](https://github.com/davidgtonge/wcol/pull/75), open):** Hetzner AX41 (Ryzen 5 3600, 6 physical cores; runs on 1, 2, 4 and 6 of them, swap off, page cache charged to `memory.max`, 256 MiB to 32 GiB):
   - Before budget planning: WCOL completed 9/43 at 256 MiB (ClickHouse 1/43, DuckDB 20/43) and 43/43 at 1 GiB (DuckDB 42/43).
   - Exposed both planner floors and mimalloc THP OOMs, raising WCOL 256 MiB completion from 9/43 → 25/43 ([PR #73](https://github.com/davidgtonge/wcol/pull/73)) → 40/43 ([PR #86](https://github.com/davidgtonge/wcol/pull/86)), with remaining `DictionaryTooLarge` addressed in [PR #90](https://github.com/davidgtonge/wcol/pull/90).
-  - On the later grid (main `a289c3b6`), WCOL completed every cell but one: Q23 at 1 core and 256 MiB failed with `PageTooLarge` (42/43), because page sizes aren't planned. [PR #103](https://github.com/davidgtonge/wcol/pull/103) (open) fixes it by giving a read-back's scans seven eighths of the budget; at 192 MiB it answers 43/43.
+  - On the later grid (main `a289c3b6`), WCOL completed every cell but one: Q23 at 1 core and 256 MiB failed with `PageTooLarge` (42/43), because page sizes aren't planned. [PR #103](https://github.com/davidgtonge/wcol/pull/103) (merged) fixes it by giving a read-back's scans seven eighths of the budget; at 192 MiB it answers 43/43.
 
 ## Decision
 

@@ -270,6 +270,7 @@ and Q34's 1.6 (CI counters, arm64).
 
 - Before its first spill, a receiving table grows past the config's size, doubling, into half
   of what it and the blocks share (`receiving_room`): with `TABLE_PART` 4, half the target.
+  (Superseded on 2026-12-21: the whole target, below.)
   Groups that fit never spill.
 - Groups that do not fit spill once from there. A spill writes fewer bytes than the table holds
   (no index or slack: Q32 about 24 bytes a group spilled, 31 in the table), so the blocks keep
@@ -323,3 +324,25 @@ and Q34's 1.6 (CI counters, arm64).
 - A receiving reducer does not split a hot partition while receiving; only a rebuild splits.
 - A rebuild reads one segment at a time. Read-ahead across segments (the next segment's first
   chunk) is not built; sixteen I/O threads took most of Q33's wait instead.
+
+## A receiving table takes the whole target before its first spill (2026-12-21)
+
+At a 6 GiB budget on full hits (6 threads, 128 reducers), Q18, Q32, Q33 and Q34 each pushed
+about 2 GB of groups through blocks kept in memory, with 1.5–2 GiB of the budget unused: the
+half-target table did not hold their groups, and once a reducer spilled, every group was
+encoded, compressed, decoded and inserted again.
+
+- Before its first spill a receiving table now grows into all that it and the blocks share
+  (`receiving_room`), as far as the host grants. Groups that fit the target never spill.
+- A first spill from there finds the blocks' budget taken by the table, so it goes to the host;
+  it gives back what the table held past the config's size (`give_back`), and later fillings
+  spill at that size into the blocks, as before.
+- Measured (M5 Pro, `native_bench`, full hits; CPU is user+sys, the median of three interleaved
+  runs on a shared machine): at 6 GiB and 6 threads, Q18/Q32/Q33/Q34 spill nothing, CPU −36%,
+  −21%, −40% and −39%. Unchanged at 12 GiB and at 192 MiB on one thread. The cost is where the
+  first spill no longer fits: Q33 and Q34 at 1.5 GiB on 6 threads and 768 MiB on one split more
+  (168 → 242 partitions at 1.5 GiB) for +2–9% CPU, and Q18/Q32 at 3 GiB write about 0.35–0.43
+  GB more to the host (Q32 +11% CPU).
+- Tests: `a_receiving_table_grows_into_the_blocks_budget_until_its_first_spill` (no blocks
+  spills; half the bytes of a table holding every group spills fewer times, the first to the
+  host and later ones into the blocks; room for every group never spills).

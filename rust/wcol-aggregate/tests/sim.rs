@@ -3915,20 +3915,15 @@ fn every_group_of_pairs_is_output_once_however_its_pairs_split() {
                 let (_, all) =
                     run(least(at(40, 7, 1 << 16)), bytes.clone(), 3, 2_000, NEVER).unwrap();
                 assert_eq!(all.spills, 0, "{shape:?}, {order}, {hashing}: {all:?}");
-                // Blocks kept in memory: none, a few, then twice the bytes of a table holding
-                // every pair. The receiving table grows into half of what it and the blocks
-                // share, too little for every pair, and spills; a rebuild's grows into what the
-                // blocks leave, enough for a partition's pairs.
-                let twice = Config {
-                    block_memory: 2 * all.table.live as usize,
+                // Blocks kept in memory: none, a few, then half the bytes of a table holding
+                // every pair. The receiving table grows into all that it and the blocks share,
+                // too little for every pair, and spills, its first spill to the host; the blocks
+                // keep the spills after it.
+                let half = Config {
+                    block_memory: all.table.live as usize / 2,
                     ..least(at(40, 7, 0))
                 };
-                let configs = [at(3, 1, 0), at(8, 64, 3), twice];
-                // Except string pairs whose heaviest group comes last: their partition's first
-                // segment holds few of its pairs, so a rebuild that weighs the partition by it
-                // (`spill::projected`) splits rather than grow.
-                let heavy_last_strings = matches!(shape, Distinct::Exact(Pairs::Strings))
-                    && *order == "the rest, then one group";
+                let configs = [at(3, 1, 0), at(8, 64, 3), half];
                 for (seed, planned) in configs.iter().enumerate() {
                     for limit in [Limit::default(), top.clone()] {
                         let groups = planned.groups;
@@ -3960,14 +3955,12 @@ fn every_group_of_pairs_is_output_once_however_its_pairs_split() {
                             }
                         }
                         assert_eq!(passed, expect_passed, "{case}");
-                        // A rebuild grows its table into the blocks' budget rather than split:
-                        // with none, it splits; with room for a partition, it does not.
+                        // With no blocks, a rebuild splits; with half the table's bytes, the
+                        // blocks keep spills. (A rebuild's growth into the blocks' budget:
+                        // `a_rebuild_grows_its_table_into_the_blocks_budget_before_it_splits`.)
                         match seed {
                             0 => assert!(stats.split > 0, "{case}"),
-                            2 => {
-                                assert!(stats.spills > 0, "{case}");
-                                assert!(heavy_last_strings || stats.split == 0, "{case}");
-                            }
+                            2 => assert!(stats.spills > 0 && stats.in_memory > 0, "{case}"),
                             _ => {}
                         }
                     }
@@ -4055,8 +4048,8 @@ fn a_rebuild_grows_its_table_into_the_blocks_budget_before_it_splits() {
     );
     assert!(none.split > 0, "{case}");
     // Room for a partition's groups in the rebuild's table, not for every group in the
-    // receiving one, which grows into half of what it and the blocks share.
-    let room = run(at(1536), bytes.clone(), 1, 5_000, NEVER).unwrap();
+    // receiving one, which grows into all that it and the blocks share.
+    let room = run(at(768), bytes.clone(), 1, 5_000, NEVER).unwrap();
     let (room, case) = checked(room, "room for a partition");
     assert_eq!(room.split, 0, "{case}");
     // Every group spills, and some one of the sixteen partitions holds more than 64 of them:
@@ -4068,11 +4061,11 @@ fn a_rebuild_grows_its_table_into_the_blocks_budget_before_it_splits() {
     assert!(refused.split > 0 && refused.refused > 0, "{case}");
 }
 
-/// Before its first spill, a receiving table grows past the config's size into half of what it
-/// and the blocks share, so groups that fit there never spill. Groups that do not fit spill once
-/// from there, and that spill gives the blocks what the table held past the config's size: the
-/// table spills at the config's size after it, and with room for those blocks, as here, nothing
-/// reaches the host. So it goes for packed keys, for string keys and for sketches, whose arenas
+/// Before its first spill, a receiving table grows past the config's size into all that it and
+/// the blocks share, so groups that fit there never spill. Groups that do not fit spill once from
+/// there, to the host, as the table holds what the blocks would; that spill gives the blocks what
+/// the table held past the config's size, and the table spills at the config's size after it,
+/// into the blocks. So it goes for packed keys, for string keys and for sketches, whose arenas
 /// start at their least and grow past the config's size too. Every step holds within
 /// `bytes_for` and what was granted ([`host_run`]'s check).
 #[test]
@@ -4119,17 +4112,13 @@ fn a_receiving_table_grows_into_the_blocks_budget_until_its_first_spill() {
         assert!(none.spills > 0 && none.writes > 0, "{case}");
         let (all, case) = checked(1 << 30);
         assert_eq!(all.spills, 0, "{case}");
-        // Half again the bytes of the table that holds every group: the blocks hold every spill
-        // but the receiving table, which grows into half of what it and they share, does not
-        // hold every group. Before its first spill it holds more than a quarter of that table's
-        // bytes, where at the config's size it would hold 64 of the 2,400 groups.
-        let (some, case) = checked(all.table.live as usize * 3 / 2);
+        // Half the bytes of the table that holds every group: the receiving table, which grows
+        // into all that it and the blocks share, does not hold every group, where at the
+        // config's size it would hold 64 of the 2,400. Its first spill goes to the host, and
+        // the blocks keep the spills after it.
+        let (some, case) = checked(all.table.live as usize / 2);
         assert!(some.spills > 0 && some.spills < none.spills, "{case}");
-        assert!(
-            some.writes + some.reads == 0 && some.in_memory > 0,
-            "{case}"
-        );
-        assert!(4 * some.table.live > all.table.live, "{case}, all: {all:?}");
+        assert!(some.writes > 0 && some.in_memory > 0, "{case}");
     }
 }
 
@@ -4237,6 +4226,7 @@ fn spilled_blocks_in_memory_or_on_the_host_rebuild_alike() {
         let payloads: Vec<_> = streams.iter().flat_map(|(_, p)| p.clone()).collect();
         let (expect, expect_passed) = oracle(&grouped_aggs(), &payloads);
         let bytes: Vec<Vec<u8>> = streams.into_iter().map(|(b, _)| b).collect();
+        let mut mixed = false;
         for (seed, (groups, io)) in [(3, 1), (8, 64), (40, 7)].into_iter().enumerate() {
             const EVERY_GROUP: usize = 1 << 16;
             for blocks in [0usize, 2, 3, EVERY_GROUP] {
@@ -4252,19 +4242,22 @@ fn spilled_blocks_in_memory_or_on_the_host_rebuild_alike() {
                         format!("{keys:?} {groups} groups, {blocks} blocks, {pool}: {stats:?}");
                     assert_same(&got, &expect, &case);
                     assert_eq!(passed, expect_passed, "{case}");
+                    // A few blocks may hold every group in a table that takes all that it and
+                    // they share; some config keeps blocks in memory and writes others.
+                    mixed |= stats.in_memory > 0 && stats.writes > 0 && stats.reads > 0;
                     match (blocks, pool) {
                         (0, _) => assert!(stats.spills > 0 && stats.in_memory == 0, "{case}"),
-                        (2, isize::MAX) => assert!(stats.in_memory > 0, "{case}"),
-                        (3, isize::MAX) => assert!(
-                            stats.in_memory > 0 && stats.writes > 0 && stats.reads > 0,
-                            "{case}"
-                        ),
                         (EVERY_GROUP, isize::MAX) => assert_eq!(stats.spills, 0, "{case}"),
+                        (_, isize::MAX) => {}
                         _ => assert!(stats.spills > 0, "{case}"),
                     }
                 }
             }
         }
+        assert!(
+            mixed,
+            "{keys:?}: no run kept some blocks in memory and wrote others"
+        );
     }
 }
 

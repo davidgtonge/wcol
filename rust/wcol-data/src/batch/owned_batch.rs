@@ -496,6 +496,23 @@ impl OwnedWcolBatch {
         Ok(())
     }
 
+    /// `other`'s columns after this batch's: the same rows, side by side, neither masked.
+    /// `other` holds no dictionary ids, so its columns need none of this batch's scope.
+    pub fn append_columns(&mut self, other: Self) -> Result<(), String> {
+        if other.row_count != self.row_count {
+            return Err("appended columns of another row count".to_string());
+        }
+        if self.selection.is_some() || other.selection.is_some() {
+            return Err("appended columns of a masked batch".to_string());
+        }
+        let dictionary = |col: &OwnedColumn| matches!(col, OwnedColumn::DictId { .. });
+        if other.columns.iter().any(dictionary) {
+            return Err("appended columns of dictionary ids".to_string());
+        }
+        self.columns.extend(other.columns);
+        Ok(())
+    }
+
     pub fn set_row_count(&mut self, rows: usize) -> WcolResult<()> {
         for col in &self.columns {
             let len = match col {

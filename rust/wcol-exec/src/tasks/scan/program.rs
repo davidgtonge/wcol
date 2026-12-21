@@ -499,7 +499,7 @@ fn decode_combine(cur: &mut &[u8]) -> Result<Combine, LogicalWireError> {
     })
 }
 
-fn encode_output(output: &ScanOutput, out: &mut Vec<u8>) {
+pub(crate) fn encode_output(output: &ScanOutput, out: &mut Vec<u8>) {
     match output {
         ScanOutput::Combine(combines) if combines.len() == 1 => {
             out.push(0);
@@ -559,7 +559,7 @@ fn encode_output(output: &ScanOutput, out: &mut Vec<u8>) {
     }
 }
 
-fn decode_output(cur: &mut &[u8]) -> Result<ScanOutput, LogicalWireError> {
+pub(crate) fn decode_output(cur: &mut &[u8]) -> Result<ScanOutput, LogicalWireError> {
     Ok(match read_u8(cur)? {
         0 => ScanOutput::Combine(vec![decode_combine(cur)?]),
         2 => {

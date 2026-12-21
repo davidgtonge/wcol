@@ -560,8 +560,7 @@ fail first at an end gone (`Slot::take_task`,
   Parquet shards (a CTE's table, a grouped export) than the three eighths the scans leave hold
   the shards' sinks, about 85 MiB each (`max_shards`), and the scans' floors within five eighths
   of it, evenly between a graph's scans (`scans_memory`), or a read-back's column groups by
-  need (below). Behind a hash exchange the scans take three eighths (`scans_within`): each
-  byte a scan holds is one its reducers spill for, and every thread adds a scan. A scan whose
+  need (below). A scan whose
   floor at its scanner's own limit (60 MiB) passes its share gets the largest limit, in whole
   MiB, at which it fits, its read window shrinking with it (`fit_scan`). Natively the read
   window is two buffers (`NATIVE_FETCH_DEPTH`), not R2's eight: a `pread` of the local file

@@ -688,7 +688,7 @@ pub(crate) fn node_programs(
     })?;
     let reads = scan_reads(config)?;
     let memory = config
-        .scans_within(&plan.shape)
+        .scans_memory
         .map(|memory| memory / scans.len().max(1));
     scans
         .into_iter()

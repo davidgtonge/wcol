@@ -2,7 +2,7 @@
 
 <!-- area: memory-spill -->
 
-> **Open** (measurement lab) · [PR #85](https://github.com/davidgtonge/wcol/pull/85)
+> **Rejected** (lab closed unmerged on 2026-12-21; main's 16-way fan-out and rebuilds unchanged) · [PR #85](https://github.com/davidgtonge/wcol/pull/85)
 
 ## Hypothesis
 
@@ -18,4 +18,4 @@ At tight memory budgets (1 GiB on full hits), recursive partition splits drive m
 
 ## Decision
 
-Open measurement lab ([PR #85](https://github.com/davidgtonge/wcol/pull/85), not for merge). Results will decide whether to adjust default fan-out or rebuild reservation on `main` alongside LZ4 spill compression ([PR #93](https://github.com/davidgtonge/wcol/pull/93)).
+[PR #85](https://github.com/davidgtonge/wcol/pull/85) was a measurement lab, never for merge, and was closed in a PR clean-up on 2026-12-21 with its branch kept. No knob was adopted: main still splits 16 ways and keeps no rebuild reserve. Spill volume was cut instead by LZ4 spill blocks ([PR #93](https://github.com/davidgtonge/wcol/pull/93), merged).

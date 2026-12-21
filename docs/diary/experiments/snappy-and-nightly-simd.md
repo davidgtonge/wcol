@@ -16,7 +16,7 @@ String-heavy ClickBench queries (Q20–Q27) spend substantial time in Snappy pag
   - **Nightly `u8x16::swizzle_dyn` for short overlapping Snappy copies (`sh`):** Used hardware `tbl` on arm64 (+29–41% on UserID/ClientIP) but **scalarised in prebuilt `core` on x86-64 and Wasm**, slowing x86 end-to-end by +2.0% (Q20 +5.2%).
   - **Stable non-overlapping 32-byte copies (`ov`):** Won on **both** arches with zero SIMD or nightly (−3.5% arm64 / −2.8% x86 geomean on 20 string queries; Q24 −10.9%, Q26 −9.1%).
   - **`-C target-cpu=x86-64-v3` on stable 1.94:** Geomean **0.9565×** over default x86-64 (Q1 −20%, Q2 −17%, Q7 −15%, Q29 −12%).
-  - **`minlz`:** 0.32–0.77× slower than WCOL's safe loop.
+  - **`minlz`:** ran at 0.32–0.77× the speed of WCOL's safe loop.
 
 ## Decision
 

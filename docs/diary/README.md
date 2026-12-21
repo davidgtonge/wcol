@@ -2,7 +2,7 @@
 
 `decisions/` and `experiments/` hold concise engineering notes grouped by area (`aggregation`, `memory-spill`, `parquet-scan`, `planning-runtime`) via `<!-- area: <id> -->`:
 
-- `decisions/` — architectural design records summarizing committed design choices, linking to full in-repo design docs and PRs.
+- `decisions/` — architectural design records summarising committed design choices, linking to full in-repo design docs and PRs.
 - `experiments/` — architectural alternatives evaluated via lab PRs, closed drafts, microbenchmarks, and spikes, including approaches that were rejected.
 
 Every note follows the same three-part structure:

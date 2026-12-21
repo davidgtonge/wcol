@@ -321,7 +321,7 @@ function architectureBody(loc: number): string {
 
 <h2>6. Crate layout (${loc.toLocaleString("en-GB")} production lines)</h2>
 <p>Dependencies are strictly acyclic and one-way; the scanner and reducer crates deny <code>unsafe</code> code outside a few marked exceptions (such as the zstd decoder's C bindings), and the predicate crate forbids it. Line counts are production Rust as <code>npm run loc</code> counts them.</p>
-<pre><code>wcol-data        ─  canonical ColumnView, batches, dictionaries, selection mask, WCS1 frames
+<pre><code>wcol-data        ─  canonical WcolBatch / WcolColumn, dictionaries, selection mask, WCS1 frames
 wcol-predicate   →  wcol-data (predicate IR, compilation, SIMD filter kernels)
 wcol-aggregate   →  wcol-data (WCS1 header only; group table, widening aggs, HLL, 16-way spill)
 wcol-parquet     →  wcol-data, wcol-predicate (sans-I/O scanner, page arena, Parquet writer)
@@ -574,7 +574,7 @@ ${wasmRows}
 <hr>
 
 <h2>7. Reproducibility, speed gate &amp; raw data</h2>
-<p>Every pull request runs a deterministic <strong>speed gate</strong> (<code>npm run gate:speed -- --instructions</code>) on the 500k sample under Valgrind Cachegrind and exact work counters (decompressed bytes, materialised bytes, spilled bytes, allocations, host copies, and retired instructions with 0%–3% slack)—catching regressions without wall-clock noise.</p>
+<p>Every pull request runs a deterministic <strong>speed gate</strong> (<code>npm run gate:speed -- --instructions</code>) on the 500k sample under Valgrind Cachegrind and exact work counters (decompressed bytes, materialised bytes, spilled bytes, allocations, host copies, and retired instructions; work counters have no slack, memory 1–3%, instructions 1%)—catching regressions without wall-clock noise.</p>
 <pre><code># Reproduce CI full-hits benchmark against DuckDB CLI (requires hits.parquet)
 RUNS=5 THREADS=4 BUDGET_GIB=12 npx tsx scripts/native-vs-duckdb.ts hits.parquet
 

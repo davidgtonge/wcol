@@ -2,7 +2,7 @@
 
 <!-- area: memory-spill -->
 
-> **Open** (prototype measured on Cloudflare; branch `r2-extents`)
+> **Open** (prototype measured on Cloudflare; an unpublished lab)
 
 ## Hypothesis
 
@@ -10,7 +10,7 @@ When Cloudflare Durable Object node reducers spill to R2, flushing individual bl
 
 ## What was tried & results
 
-- Built the `r2-extents` prototype: replaced per-run multipart uploads and the 5 MiB part buffer with a per-partition block pool flushed as whole extents (`put` extent / `read` extent), giving Workers +5 MiB of pool memory at the same `bytes_for` budget, with write-behind puts on native and Workers.
+- Built an extents prototype (unpublished): replaced per-run multipart uploads and the 5 MiB part buffer with a per-partition block pool flushed as whole extents (`put` extent / `read` extent), giving Workers +5 MiB of pool memory at the same `bytes_for` budget, with write-behind puts on native and Workers.
 - **Hosted Cloudflare A/B on full hits** (`REDUCERS=node`, 128 DO reducers spilling to R2):
   - **Q13:** 12.3 s → 7.1 s (**−42%**), PUTs 43 → 0, GETs 546 → 0 (36.8 MiB → 0).
   - **Q16:** 17.9 s → 6.9 s (**−62%**), PUTs 109 → 0, GETs 1,654 → 0 (82.6 MiB → 0).
@@ -20,4 +20,4 @@ When Cloudflare Durable Object node reducers spill to R2, flushing individual bl
 
 ## Decision
 
-Proven 32–62% faster on R2-spilling DO reducers; kept on branch `r2-extents` for landing once spill-path changes on `main` stabilise.
+Proven 32–62% faster on R2-spilling DO reducers; kept as an unpublished lab for landing once spill-path changes on `main` stabilise.

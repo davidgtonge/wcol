@@ -10,7 +10,7 @@ Maintaining separate execution engines or session loops for native processes, Cl
 
 ## What was tried & results
 
-- **Typed plan shapes ([PR #12](https://github.com/davidgtonge/wcol/pull/12), merged):** Replaced ad-hoc planner flags with an explicit typed `PlanShape` enum matched exhaustively when building the physical task graph.
+- **Typed plan shapes ([PR #12](https://github.com/davidgtonge/wcol/pull/12), merged):** Replaced ad-hoc planner flags with an explicit typed `Shape` enum (`wcol-plan`'s `physical_plan/shape.rs`) matched exhaustively when building the physical task graph.
 - **Unified container reducer ([PR #6](https://github.com/davidgtonge/wcol/pull/6), merged):** Moved the Cloudflare container reducer onto the native host running one task, deleting its bespoke session loop and spill implementation.
 - **Browser Web Worker host ([PR #9](https://github.com/davidgtonge/wcol/pull/9), merged):** Wired browser SQL execution onto the exact same graph runner via Wasm.
 - **Legacy retirement:** Deleted `GraphHost`, `BatchQuery`, and the legacy scanner/engine crates once all queries ran on `wcol-exec`.

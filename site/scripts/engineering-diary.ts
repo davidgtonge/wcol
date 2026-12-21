@@ -16,7 +16,7 @@ export const DIARY_AREAS = [
   {
     id: "memory-spill",
     title: "Memory bounds & spill",
-    description: "Task memory floors and grants, allocator & THP behavior, 16-way hash spill, and R2 extents.",
+    description: "Task memory floors and grants, allocator & THP behaviour, 16-way hash spill, and R2 extents.",
   },
   {
     id: "parquet-scan",

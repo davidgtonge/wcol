@@ -230,7 +230,7 @@ impl<'a> Parser<'a> {
         Ok((source, alias))
     }
 
-    /// `[INNER] JOIN` or `LEFT [OUTER] JOIN`, if one is next.
+    /// `[INNER] JOIN`, `LEFT [OUTER] JOIN`, `SEMI JOIN` or `ANTI JOIN`, if one is next.
     fn parse_join(&mut self) -> PResult<Option<JoinKind>> {
         let at = self.cur.start;
         let kind = if self.eat_ident_word("inner")? || self.cur_is("join") {
@@ -238,6 +238,10 @@ impl<'a> Parser<'a> {
         } else if self.eat_ident_word("left")? {
             self.eat_ident_word("outer")?;
             JoinKind::Left
+        } else if self.eat_ident_word("semi")? {
+            JoinKind::Semi
+        } else if self.eat_ident_word("anti")? {
+            JoinKind::Anti
         } else {
             for (word, msg) in [
                 (

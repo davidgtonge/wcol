@@ -2,10 +2,13 @@
 //! hash table over their key. Each row's key and its aggregate key hash (the exchange's, so a
 //! row is in the table of the partition it was sent to) are kept beside a link to the row
 //! before it in its bucket. A probe walks its bucket's chain and emits every row of an equal
-//! key: a key of several build rows is no special case.
+//! key: a key of several build rows is no special case. After the build rows the table holds
+//! one row NULL in every column, in no chain: the build columns of a probe row with no match.
 
+use wcol_data::catalog::{CatalogColumn, ColumnKind};
 use wcol_data::{OwnedWcolBatch, WcolBatch, WcolColumn};
 
+use super::program::Renamed;
 use crate::tasks::scan::combine::RowHashes;
 
 /// The end of a chain.
@@ -30,26 +33,18 @@ pub(crate) struct BuildTable {
 }
 
 impl BuildTable {
-    /// The table of `rows`, plain, by their integer column `key`; a row whose key is NULL
-    /// matches nothing, so it has no place in a chain. `hashes` hashes that column.
+    /// The table of `rows`, plain, by their integer column `key`, and the NULL row after
+    /// them; a row whose key is NULL matches nothing, so it has no place in a chain. `hashes`
+    /// hashes that column.
     pub(crate) fn new(
-        rows: OwnedWcolBatch,
+        mut rows: OwnedWcolBatch,
         key: u32,
         hashes: &mut RowHashes,
     ) -> Result<Self, String> {
+        rows.push_null_row()?;
         let n = rows.row_count();
         let row_limit = u32::try_from(n).ok().filter(|&n| n < NONE);
         row_limit.ok_or("a join task's build rows past a u32's count")?;
-        if n == 0 {
-            // No rows, perhaps no columns either: no row matches.
-            return Ok(Self {
-                rows,
-                keys: Vec::new(),
-                hashes: Vec::new(),
-                next: Vec::new(),
-                heads: vec![NONE],
-            });
-        }
         // Each kept row's hash, a part at a time so that the hasher's buffer stays small, and
         // no more at once than the table's own vectors.
         let (keys, present, row_hashes) = {
@@ -93,6 +88,11 @@ impl BuildTable {
         &self.rows
     }
 
+    /// The row NULL in every column, last.
+    pub(crate) fn null_row(&self) -> usize {
+        self.rows.row_count() - 1
+    }
+
     /// The first build row at or before chain position `at` whose key is `key`, its hash
     /// `hash`, and the position after it; start a chain with [`Self::start`].
     pub(crate) fn next_match(&self, mut at: u32, hash: u64, key: i64) -> Option<(u32, u32)> {
@@ -110,6 +110,24 @@ impl BuildTable {
     pub(crate) fn start(&self, hash: u64) -> u32 {
         self.heads[hash as usize & (self.heads.len() - 1)]
     }
+}
+
+/// A batch of no rows of the build side's `columns`, typed by `catalog`, as its rows would be
+/// held plain: for a table no build row reached, which still has its NULL row.
+pub(crate) fn no_rows(columns: &[Renamed], catalog: &[CatalogColumn]) -> OwnedWcolBatch {
+    let mut rows = OwnedWcolBatch::empty();
+    for &Renamed { to, .. } in columns {
+        match catalog.get(to as usize) {
+            Some(column) if column.kind == ColumnKind::Text => {
+                rows.push_utf8_column(to, vec![0], Vec::new(), Vec::new())
+            }
+            Some(column) if matches!(column.physical, 4 | 5) => {
+                rows.push_f64_column(to, Vec::new(), Vec::new())
+            }
+            _ => rows.push_i64_column(to, Vec::new(), Vec::new()),
+        }
+    }
+    rows
 }
 
 /// What a table of `rows` build rows holds besides their columns.

@@ -1,4 +1,5 @@
 use super::*;
+use crate::program::compute::{ColumnExpr, Computed};
 use crate::program::stream_program::{plan_operator, OP_JOIN};
 use crate::tasks::scan::combine::{route, RowHashes};
 use crate::tasks::scan::program::{RowSend, Rows, ScanOutput};
@@ -13,7 +14,8 @@ use wcol_predicate::{CmpOp, Literal, Predicate};
 
 const SLOT: usize = 16 << 10;
 
-/// Probe key 0 and payload 1, build key 2 and payload 3: all integers.
+/// Probe key 0 and payload 1, build key 2 and payload 3, and 4, whether the probe payload is
+/// less than the build's: all integers.
 fn catalog() -> Vec<CatalogColumn> {
     let column = |name: &str| CatalogColumn {
         name: name.into(),
@@ -25,7 +27,7 @@ fn catalog() -> Vec<CatalogColumn> {
         max_rep: 0,
         null_free: false,
     };
-    ["pk", "pv", "bk", "bv"].map(column).to_vec()
+    ["pk", "pv", "bk", "bv", "lt"].map(column).to_vec()
 }
 
 fn program(build_ports: u32, probe_ports: u32, batch_rows: u32, send: RowSend) -> JoinProgram {
@@ -39,6 +41,7 @@ fn program(build_ports: u32, probe_ports: u32, batch_rows: u32, send: RowSend) -
             vec![Renamed { from: 0, to: 0 }, Renamed { from: 1, to: 1 }],
         ],
         keys: vec![KeyPair { build: 2, probe: 0 }],
+        residual: Vec::new(),
         batch_rows,
         catalog: catalog(),
         computed: Vec::new(),
@@ -82,19 +85,37 @@ fn streams(rows: &Side, ports: usize, key: u32) -> Vec<Vec<u8>> {
         .collect()
 }
 
-/// A joined row: probe key and payload, build key and payload.
-type Joined = [i64; 4];
+/// A joined row's columns, in order, `None` NULL: probe key and payload, then for INNER and
+/// LEFT the build key and payload.
+type Joined = Vec<Option<i64>>;
 
 /// The nested-loop INNER join of `build` and `probe` on `=`: a NULL key matches nothing.
 fn oracle(build: &Side, probe: &Side) -> Vec<Joined> {
+    oracle_of(JoinKind::Inner, build, probe, |_, _| true)
+}
+
+/// What a join of `kind` keeps of `build` and `probe` by a nested loop over their pairs of
+/// equal keys (a NULL key matches nothing) whose probe and build payloads pass `residual`.
+fn oracle_of(
+    kind: JoinKind,
+    build: &Side,
+    probe: &Side,
+    residual: fn(i64, i64) -> bool,
+) -> Vec<Joined> {
     let mut rows = Vec::new();
     for &(pk, pv) in probe {
-        for &(bk, bv) in build {
-            if let (Some(p), Some(b)) = (pk, bk) {
-                if p == b {
-                    rows.push([p, pv, b, bv]);
-                }
-            }
+        let pairs: Vec<Joined> = (build.iter())
+            .filter(|&&(bk, bv)| pk.is_some() && bk == pk && residual(pv, bv))
+            .map(|&(bk, bv)| vec![pk, Some(pv), bk, Some(bv)])
+            .collect();
+        let unmatched = pairs.is_empty();
+        match kind {
+            JoinKind::Inner => rows.extend(pairs),
+            JoinKind::Left if unmatched => rows.push(vec![pk, Some(pv), None, None]),
+            JoinKind::Left => rows.extend(pairs),
+            JoinKind::Semi if !unmatched => rows.push(vec![pk, Some(pv)]),
+            JoinKind::Anti if unmatched => rows.push(vec![pk, Some(pv)]),
+            JoinKind::Semi | JoinKind::Anti => {}
         }
     }
     rows.sort_unstable();
@@ -112,14 +133,19 @@ fn joined_rows(bytes: &[u8]) -> Vec<Joined> {
         let view = batch.view_with(&mut views);
         let column = |id: u32| {
             let found = view.columns.iter().find(|c| c.column() == id).unwrap();
-            let WcolColumn::I64 { values, .. } = *found else {
+            let WcolColumn::I64 { values, nulls, .. } = *found else {
                 panic!("column {id} is integers");
             };
-            values
+            (values, nulls)
         };
-        let columns: [IntValues<'_>; 4] = [0, 1, 2, 3].map(column);
+        let mut ids: Vec<u32> = view.columns.iter().map(|c| c.column()).collect();
+        ids.sort_unstable();
+        let columns: Vec<(IntValues<'_>, &[u8])> = ids.into_iter().map(column).collect();
         for row in 0..view.row_count {
-            rows.push(columns.map(|values| values.get(row)));
+            let value = |(values, nulls): &(IntValues<'_>, &[u8])| {
+                (nulls.get(row) != Some(&0)).then(|| values.get(row))
+            };
+            rows.push(columns.iter().map(value).collect());
         }
     }
     rows.sort_unstable();
@@ -208,6 +234,99 @@ fn an_inner_join_matches_a_nested_loop() {
     }
 }
 
+/// `program` as a join of `kind`: SEMI and ANTI send the probe columns alone. With
+/// `residual`, a pair matches only if its probe payload is less than its build payload.
+fn of_kind(mut program: JoinProgram, kind: JoinKind, residual: bool) -> JoinProgram {
+    program.kind = kind;
+    if matches!(kind, JoinKind::Semi | JoinKind::Anti) {
+        program.output = ScanOutput::Rows(Rows {
+            columns: vec![0, 1],
+            top_k: None,
+            send: RowSend::Coordinator,
+        });
+    }
+    if residual {
+        program.computed = vec![Computed {
+            id: 4,
+            expr: ColumnExpr::Compare {
+                op: CmpOp::Lt,
+                left: 1,
+                right: 3,
+            },
+        }];
+        program.residual = vec![Predicate::Compare {
+            column: 4,
+            op: CmpOp::Eq,
+            value: Literal::Int(1),
+        }];
+    }
+    program
+}
+
+/// LEFT, SEMI and ANTI joins, with and without a residual that rejects some pairs, match a
+/// nested loop: keys absent on either side, NULL keys on both, a build key of many rows, empty
+/// sides, and no key matched at all. INNER with the residual too.
+#[test]
+fn each_kind_of_join_matches_a_nested_loop() {
+    let mut mixed_build: Side = (0..40).map(|i| (Some(i % 7), (i * 13) % 50)).collect();
+    mixed_build.push((None, 5));
+    let mut mixed_probe: Side = (0..50).map(|i| (Some(i % 11), (i * 7) % 50)).collect();
+    mixed_probe.push((None, 1));
+    let many: Side = (0..30).map(|i| (Some(1), i)).collect();
+    let cases: Vec<(&str, Side, Side)> = vec![
+        ("mixed", mixed_build, mixed_probe),
+        (
+            "a build key of many rows",
+            many,
+            keyed(&[(1, 3), (1, 40), (2, 0)]),
+        ),
+        (
+            "no key matched",
+            keyed(&[(1, 9), (2, 9)]),
+            keyed(&[(3, 1), (4, 1)]),
+        ),
+        (
+            "only NULL keys",
+            vec![(None, 9)],
+            vec![(None, 2), (None, 3)],
+        ),
+        ("empty build", Vec::new(), keyed(&[(1, 1), (2, 2)])),
+        ("empty probe", keyed(&[(1, 1)]), Vec::new()),
+        ("both empty", Vec::new(), Vec::new()),
+    ];
+    let kinds = [
+        JoinKind::Inner,
+        JoinKind::Left,
+        JoinKind::Semi,
+        JoinKind::Anti,
+    ];
+    for (name, build, probe) in &cases {
+        for kind in kinds {
+            for residual in [false, true] {
+                let pass: fn(i64, i64) -> bool = match residual {
+                    true => |pv, bv| pv < bv,
+                    false => |_, _| true,
+                };
+                let want = oracle_of(kind, build, probe, pass);
+                for (build_ports, probe_ports, batch_rows) in [(1, 1, 1024), (2, 3, 4), (3, 1, 1)] {
+                    let program =
+                        program(build_ports, probe_ports, batch_rows, RowSend::Coordinator);
+                    let program = of_kind(program, kind, residual);
+                    let mut task = JoinTask::open(&program, SLOT).unwrap();
+                    let mut inputs = streams(build, build_ports as usize, 5);
+                    inputs.extend(streams(probe, probe_ports as usize, 0));
+                    let out = run(&mut task, &inputs, 1);
+                    let at = format!(
+                        "{name}, {kind:?}, residual {residual}, {build_ports} build and \
+                         {probe_ports} probe ports, batches of {batch_rows}"
+                    );
+                    assert_eq!(joined_rows(&out[0]), want, "{at}");
+                }
+            }
+        }
+    }
+}
+
 /// The joined rows its filter keeps are the oracle's that pass it.
 #[test]
 fn a_join_s_filter_keeps_the_joined_rows_that_pass() {
@@ -223,7 +342,7 @@ fn a_join_s_filter_keeps_the_joined_rows_that_pass() {
     let mut inputs = streams(&build, 2, 5);
     inputs.extend(streams(&probe, 2, 0));
     let mut want = oracle(&build, &probe);
-    want.retain(|row| row[3] >= 10);
+    want.retain(|row| row[3] >= Some(10));
     assert_eq!(joined_rows(&run(&mut task, &inputs, 1)[0]), want);
 }
 
@@ -250,7 +369,7 @@ fn joined_rows_go_on_through_the_hash_exchange() {
             continue;
         }
         for row in joined_rows(bytes) {
-            let one = batch(&[(Some(row[2]), row[3])], 2);
+            let one = batch(&[(row[2], row[3].unwrap())], 2);
             let mut views = Vec::new();
             let hash = hashes.hash(&one.view_with(&mut views), &[0]).unwrap()[0];
             assert_eq!(route(hash, 4) as usize, partition, "{row:?}");

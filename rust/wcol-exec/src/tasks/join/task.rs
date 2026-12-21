@@ -1,8 +1,10 @@
 //! The join task (`Driver::Join`): one partition of a hash join. It reads its build ports'
 //! row frames to their ends, holding the rows plain, builds its table over them, then reads
-//! its probe ports, joining each probe batch's rows with the build rows of an equal key. Each
-//! joined batch, the probe row's columns then the build row's, passes the program's filter and
-//! goes to the same output stage a scan ends in ([`Output`]). No I/O: [`JoinTask::step`] says
+//! its probe ports, pairing each probe batch's rows with the build rows of an equal key. Each
+//! batch of pairs, the probe row's columns then the build row's, is sifted by the residual and
+//! the join's kind (`sift`); a LEFT or ANTI join then sends each probe row no pair matched,
+//! paired with the table's NULL row. What it keeps passes the program's filter and goes to the
+//! same output stage a scan ends in ([`Output`]). No I/O: [`JoinTask::step`] says
 //! what it needs, and its host feeds or drains a port and calls again. While it reads the
 //! build side its probe ports' slots stay full, which holds the probe producers back.
 
@@ -12,10 +14,12 @@ use std::ops::Range;
 
 use wcol_data::catalog::CatalogColumn;
 use wcol_data::error::{WcolError, WcolResult};
-use wcol_data::{emptied_views, OwnedWcolBatch, RowBatchWcsIngress, WcolColumn};
+use wcol_data::mask::{is_set, words_for};
+use wcol_data::{emptied_views, OwnedWcolBatch, RowBatchWcsIngress, WcolBatch, WcolColumn};
+use wcol_predicate::Predicate;
 
 use super::program::{JoinKind, JoinProgram, KeyPair, Renamed};
-use super::table::{int_keys, table_bytes, BuildTable};
+use super::table::{int_keys, no_rows, table_bytes, BuildTable};
 use crate::kernels::compute::{Computing, Limits};
 use crate::kernels::filter::BatchFilter;
 use crate::program::compute::Computed;
@@ -43,6 +47,7 @@ pub enum JoinAction {
 }
 
 pub struct JoinTask {
+    kind: JoinKind,
     key: KeyPair,
     /// Each side's columns, numbered in the joined rows: build, probe.
     sides: [Vec<Renamed>; 2],
@@ -52,14 +57,22 @@ pub struct JoinTask {
     /// Probe batches leave in scopes of their own: producers number theirs alike.
     scopes: Scopes,
     build: Build,
+    /// The build side's columns, no rows: its table's rows if no build row arrives.
+    no_rows: OwnedWcolBatch,
     /// Probe batches decoded and not yet joined: those of the last slot read.
     probes: VecDeque<OwnedWcolBatch>,
     probe: Option<Probe>,
     /// The joined batch lent to the output, which it may stop in and go on in.
     joined: Option<OwnedWcolBatch>,
+    /// The probe row of each of `joined`'s rows while they are pairs `sift` has yet to sift;
+    /// `None` for rows kept whole: probe rows of no match.
+    paired: Option<Vec<usize>>,
+    /// The rows of `joined` the output took (mask words; all without), to go on by.
+    kept: Option<Vec<u32>>,
     build_hashes: RowHashes,
     probe_hashes: RowHashes,
     computing: Option<Box<Computing>>,
+    residual: Option<BatchFilter>,
     filter: Option<BatchFilter>,
     output: Output,
     /// What its build rows and table may take, which grows as its host grants it.
@@ -82,7 +95,8 @@ enum Build {
     Table(BuildTable),
 }
 
-/// A probe batch being joined: each row's key and hash, and where its chain walk stopped.
+/// A probe batch being joined: each row's key and hash, where its chain walk stopped, and
+/// which rows a pair has matched.
 struct Probe {
     batch: OwnedWcolBatch,
     keys: Vec<i64>,
@@ -91,6 +105,17 @@ struct Probe {
     row: usize,
     /// The row's chain position to go on from; `None` before its chain starts.
     at: Option<u32>,
+    matched: Vec<bool>,
+    /// Once every chain is walked, the next row to send if no pair matched it: a LEFT or
+    /// ANTI join's.
+    unmatched: Option<usize>,
+}
+
+impl Probe {
+    fn next_row(&mut self) {
+        self.row += 1;
+        self.at = None;
+    }
 }
 
 /// What a join gives the columns it computes: its joined batches, of the probe side's
@@ -113,7 +138,6 @@ const _: fn() = || {
 impl JoinTask {
     /// Open `program`, its output ports' slots `slot_bytes` each.
     pub fn open(program: &JoinProgram, slot_bytes: usize) -> WcolResult<Self> {
-        let JoinKind::Inner = program.kind;
         let key = program.key()?;
         let catalog = &program.catalog;
         let batch_rows = (program.batch_rows as usize).max(1);
@@ -122,13 +146,8 @@ impl JoinTask {
                 OpenError::Combine(why) => WcolError::new(why.class(), format!("{why:?}")),
                 OpenError::Rows(why) => why,
             })?;
-        let filter = match program.filter.is_empty() {
-            true => None,
-            false => BatchFilter::from_predicates(&program.filter, catalog, batch_rows)?,
-        };
-        if !program.filter.is_empty() && filter.is_none() {
-            return Err("a join's filter the batch kernel does not run".into());
-        }
+        let filter = predicates(&program.filter, catalog, batch_rows)?;
+        let residual = predicates(&program.residual, catalog, batch_rows)?;
         let computing = match program.computed.is_empty() {
             true => None,
             false => {
@@ -143,6 +162,7 @@ impl JoinTask {
             }
         };
         Ok(Self {
+            kind: program.kind,
             key,
             sides: program.sides.clone(),
             batch_rows,
@@ -150,12 +170,16 @@ impl JoinTask {
             ports: (0..program.input_ports()).map(|_| Port::Waiting).collect(),
             scopes: Scopes::default(),
             build: Build::Rows(Vec::new()),
+            no_rows: no_rows(&program.sides[0], catalog),
             probes: VecDeque::new(),
             probe: None,
             joined: None,
+            paired: None,
+            kept: None,
             build_hashes: RowHashes::new(&[key.build], catalog)?,
             probe_hashes: RowHashes::new(&[key.probe], catalog)?,
             computing,
+            residual,
             filter,
             output,
             room: Room::new(BUILD_FLOOR_BYTES),
@@ -200,7 +224,10 @@ impl JoinTask {
                 self.room.ask(needs);
                 return Ok(JoinAction::Grow);
             }
-            let chunks = mem::take(chunks);
+            let mut chunks = mem::take(chunks);
+            if chunks.is_empty() {
+                chunks.push(mem::take(&mut self.no_rows));
+            }
             let rows = OwnedWcolBatch::concat(&chunks.iter().collect::<Vec<_>>())?;
             drop(chunks);
             let table = BuildTable::new(rows, self.key.build, &mut self.build_hashes)?;
@@ -351,40 +378,73 @@ impl JoinTask {
             (keys, hashes)
         };
         Ok(Some(Probe {
+            matched: vec![false; batch.row_count()],
             batch,
             keys,
             hashes,
             row: 0,
             at: None,
+            unmatched: None,
         }))
     }
 
-    /// The next batch of the probe's pairs, at most `batch_rows`, joined and offered to the
-    /// output; the probe is done once every row's chain is.
+    /// The probe's next batch of at most `batch_rows` rows, offered to the output: pairs of
+    /// equal keys while chains remain to walk, then a LEFT or ANTI join's probe rows of no
+    /// match, each with the NULL row. The probe is done once both are.
     fn join_next(&mut self) -> WcolResult<()> {
         let (Some(probe), Build::Table(table)) = (self.probe.as_mut(), &self.build) else {
             return Err("a probe with no table".into());
         };
+        let rows = probe.keys.len();
+        let once = matches!(self.kind, JoinKind::Semi | JoinKind::Anti);
         let (mut probe_rows, mut build_rows) = (Vec::new(), Vec::new());
-        while probe.row < probe.keys.len() && probe_rows.len() < self.batch_rows {
-            let Some(hash) = probe.hashes[probe.row] else {
-                probe.row += 1;
-                continue;
-            };
-            let at = probe.at.unwrap_or_else(|| table.start(hash));
-            match table.next_match(at, hash, probe.keys[probe.row]) {
-                Some((build, after)) => {
-                    probe_rows.push(probe.row);
+        let paired = probe.unmatched.is_none();
+        match probe.unmatched.as_mut() {
+            None => {
+                while probe.row < rows && probe_rows.len() < self.batch_rows {
+                    let row = probe.row;
+                    let hash = match probe.hashes[row] {
+                        Some(hash) if !(once && probe.matched[row]) => hash,
+                        _ => {
+                            probe.next_row();
+                            continue;
+                        }
+                    };
+                    let at = probe.at.unwrap_or_else(|| table.start(hash));
+                    let Some((build, after)) = table.next_match(at, hash, probe.keys[row]) else {
+                        probe.next_row();
+                        continue;
+                    };
+                    probe_rows.push(row);
                     build_rows.push(build as usize);
                     probe.at = Some(after);
+                    // Without a residual every pair matches: one is all SEMI and ANTI need.
+                    if once && self.residual.is_none() {
+                        probe.next_row();
+                    }
                 }
-                None => {
-                    probe.row += 1;
-                    probe.at = None;
+                if probe.row >= rows && matches!(self.kind, JoinKind::Left | JoinKind::Anti) {
+                    probe.unmatched = Some(0);
+                }
+            }
+            Some(next) => {
+                while *next < rows && probe_rows.len() < self.batch_rows {
+                    if !probe.matched[*next] {
+                        probe_rows.push(*next);
+                        build_rows.push(table.null_row());
+                    }
+                    *next += 1;
                 }
             }
         }
-        if !probe_rows.is_empty() {
+        let done = probe
+            .unmatched
+            .map_or(probe.row >= rows, |next| next >= rows);
+        if probe_rows.is_empty() {
+        } else if paired && self.kind == JoinKind::Anti && self.residual.is_none() {
+            // Nothing of a pair is sent: that it exists is all.
+            probe_rows.iter().for_each(|&row| probe.matched[row] = true);
+        } else {
             let mut views = Vec::new();
             let mut joined = OwnedWcolBatch::empty();
             joined.refill_from(&probe.batch.view_with(&mut views), &probe_rows)?;
@@ -393,20 +453,27 @@ impl JoinTask {
             build.refill_from(&table.rows().view_with(&mut views), &build_rows)?;
             joined.append_columns(build)?;
             self.joined = Some(joined);
+            self.paired = paired.then_some(probe_rows);
             self.offer(false)?;
         }
-        if self.probe.as_ref().is_some_and(|p| p.row >= p.keys.len()) {
+        if done {
             self.probe = None;
         }
         Ok(())
     }
 
-    /// The joined batch to the output: its rows the filter keeps, which it marks once
-    /// (`resume`: again, by the same mask, where the output stopped in it).
+    /// The joined batch to the output: the rows `sift` keeps of its pairs (all of rows kept
+    /// whole), then those the filter keeps, which it marks once (`resume`: again, by the same
+    /// mask, where the output stopped in it).
     fn offer(&mut self, resume: bool) -> WcolResult<()> {
         let Self {
+            kind,
             joined,
+            paired,
+            kept,
+            probe,
             computing,
+            residual,
             filter,
             output,
             views: room,
@@ -420,19 +487,81 @@ impl JoinTask {
             _ => Ok(()),
         };
         let offered = filled.map_err(WcolError::from).and_then(|()| {
-            with_computed(&view, computing, |view| match (filter, resume) {
-                (None, false) => output.take(view, None),
-                (None, true) => output.resume(view, None),
-                (Some(filter), false) => match filter.select(view, None) {
-                    Ok(selected) => output.take(view, Some(selected)),
-                    Err(why) => Err(why.into()),
-                },
-                (Some(filter), true) => output.resume(view, Some(filter.mask())),
+            with_computed(&view, computing, |view| {
+                if !resume {
+                    *kept = match (paired.as_deref(), probe.as_mut()) {
+                        (Some(rows), Some(probe)) => {
+                            sift(*kind, rows, residual.as_mut(), &mut probe.matched, view)?
+                        }
+                        _ => None,
+                    };
+                }
+                let kept = kept.as_deref();
+                match (filter, resume) {
+                    (None, false) => output.take(view, kept),
+                    (None, true) => output.resume(view, kept),
+                    (Some(filter), false) => match filter.select(view, kept) {
+                        Ok(selected) => output.take(view, Some(selected)),
+                        Err(why) => Err(why.into()),
+                    },
+                    (Some(filter), true) => output.resume(view, Some(filter.mask())),
+                }
             })
         });
         *room = emptied_views(views);
         offered
     }
+}
+
+/// Which of `view`'s pairs, of probe rows `rows`, a join of `kind` keeps (mask words; all
+/// without): of those the residual passes, every one (INNER, LEFT), each probe row's first
+/// (SEMI) or none (ANTI). A probe row of a pair it passes is matched.
+fn sift(
+    kind: JoinKind,
+    rows: &[usize],
+    residual: Option<&mut BatchFilter>,
+    matched: &mut [bool],
+    view: &WcolBatch<'_>,
+) -> WcolResult<Option<Vec<u32>>> {
+    if kind == JoinKind::Inner && residual.is_none() {
+        return Ok(None);
+    }
+    let passed = match residual {
+        Some(residual) => Some(residual.select(view, None)?),
+        None => None,
+    };
+    let mut kept = vec![0u32; words_for(rows.len())];
+    for (pair, &row) in rows.iter().enumerate() {
+        if passed.is_some_and(|passed| !is_set(passed, pair)) {
+            continue;
+        }
+        let keep = match kind {
+            JoinKind::Inner | JoinKind::Left => true,
+            JoinKind::Semi => !matched[row],
+            JoinKind::Anti => false,
+        };
+        matched[row] = true;
+        if keep {
+            kept[pair / 32] |= 1 << (pair % 32);
+        }
+    }
+    Ok(Some(kept))
+}
+
+/// The batch kernel's filter of `predicates` over `catalog`'s columns, none for none.
+fn predicates(
+    predicates: &[Predicate],
+    catalog: &[CatalogColumn],
+    batch_rows: usize,
+) -> WcolResult<Option<BatchFilter>> {
+    let filter = match predicates.is_empty() {
+        true => None,
+        false => BatchFilter::from_predicates(predicates, catalog, batch_rows)?,
+    };
+    if !predicates.is_empty() && filter.is_none() {
+        return Err("a join's predicates the batch kernel does not run".into());
+    }
+    Ok(filter)
 }
 
 /// Whether `computed` computes column `id`.
@@ -463,15 +592,17 @@ pub fn task_bytes(
         limits.text_bytes,
         slots,
     )?;
-    let filter = match program.filter.is_empty() {
+    let filter = |predicates: &[Predicate]| match predicates.is_empty() {
         true => 0,
-        false => BatchFilter::bytes_for(&program.filter, batch_rows, limits.dictionary_bytes / 4),
+        false => BatchFilter::bytes_for(predicates, batch_rows, limits.dictionary_bytes / 4),
     };
     let held = [
         slots.output.checked_mul(outputs),
         Some(output),
         Some(Computing::bytes_for(&program.computed, limits)),
-        Some(filter),
+        Some(filter(&program.filter) + filter(&program.residual)),
+        // Its kept mask, a probe batch's matched flags and a batch's pairs' probe rows.
+        Some(words_for(batch_rows) * size_of::<u32>() + batch_rows * (1 + size_of::<usize>())),
         rows_bytes(2, 2 * batch_rows, columns),
         Some(2 * batch_rows * combine::ROW_HASH_BYTES),
         Some(BUILD_FLOOR_BYTES),

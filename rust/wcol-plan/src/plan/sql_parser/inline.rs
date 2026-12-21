@@ -270,7 +270,6 @@ fn inline_in<'s, 'a>(
         let side = side(&query.from.source, query.alias, &scope, answers)?;
         return lower(query, &side.read(), answers);
     };
-    // An INNER JOIN keeps the pairs its ON holds of, as its WHERE keeps rows.
     let [left, right] = [&join.left, &join.right].map(|joined| {
         let side = side(&joined.source, joined.alias, &scope, answers)?;
         let name = side.name().ok_or(PlanError::Unsupported(
@@ -280,15 +279,12 @@ fn inline_in<'s, 'a>(
     });
     let (left, right) = (left?, right?);
     let sides = [(left.0, left.1.read()), (right.0, right.1.read())];
-    let where_ = match query.where_.clone() {
-        Some(filter) => Expr::And(Box::new(join.on.clone()), Box::new(filter)),
-        None => join.on.clone(),
+    let read = Read::Join {
+        sides: &sides,
+        kind: join.kind,
+        on: &join.on,
     };
-    let on = Query {
-        where_: Some(where_),
-        ..query.clone()
-    };
-    lower(&on, &Read::Join(&sides), answers)
+    lower(query, &read, answers)
 }
 
 /// What a query reads of `source`, named `alias`, the WITHs `scope` around it: a table, the

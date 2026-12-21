@@ -145,3 +145,60 @@ fn a_join_but_on_an_equality_of_each_side_is_refused() {
     let refused = plan(sql, tiny(), CrossSlot::Thread).unwrap_err();
     assert_eq!(refused.class(), ErrorClass::Refused);
 }
+
+/// A LEFT, SEMI or ANTI JOIN builds its right side, however few bytes its left sends, and
+/// probes with its left. Its ON's predicate of both sides is its residual, a right-side ON
+/// predicate filters the right side's scan, and a left-side one is the residual too, but in a
+/// SEMI JOIN, where it filters the left side's scan. A LEFT JOIN's right columns may be NULL.
+#[test]
+fn a_join_that_keeps_left_rows_builds_its_right_side() {
+    let width = tiny().leaves.len() as u32;
+    for (word, kind) in [
+        ("LEFT", JoinKind::Left),
+        ("SEMI", JoinKind::Semi),
+        ("ANTI", JoinKind::Anti),
+    ] {
+        let sql = format!(
+            "SELECT a.n FROM hits a {word} JOIN hits b ON a.n = b.n AND a.id < b.id AND b.f > 0 \
+             AND a.d > 1"
+        );
+        let exec = plan(&sql, tiny(), CrossSlot::Thread).unwrap();
+        let ExecutionPlan::Graph { tasks, .. } = &exec else {
+            panic!("a join plans a graph");
+        };
+        let (_, program) = joins(&exec)[0];
+        assert_eq!(program.kind, kind, "{sql}");
+        let [build, probe] = &program.sides;
+        assert!(build.iter().all(|column| column.to >= width), "{sql}");
+        assert!(probe.iter().all(|column| column.to < width), "{sql}");
+        let residual: Vec<u32> = program.residual.iter().map(Predicate::column).collect();
+        let left_alone = residual.contains(&3);
+        assert_eq!(residual.len(), 1 + usize::from(left_alone), "{sql}");
+        assert_eq!(left_alone, kind != JoinKind::Semi, "{sql}");
+        let filters: Vec<&Vec<Predicate>> = (tasks.iter())
+            .filter_map(|task| match &task.program {
+                TaskProgram::Scan(scan) => Some(&scan.filter),
+                _ => None,
+            })
+            .collect();
+        assert!(filters
+            .iter()
+            .any(|filter| filter.iter().any(|p| p.column() == 2)));
+        // `id` holds no NULL, but on the right of a LEFT JOIN.
+        let nullable = |id: u32| program.catalog[id as usize].may_be_null();
+        assert!(!nullable(0), "{sql}");
+        assert_eq!(nullable(width), kind == JoinKind::Left, "{sql}");
+    }
+}
+
+/// After a SEMI or ANTI JOIN its right side's columns are gone, as DuckDB has them.
+#[test]
+fn a_semi_join_s_right_columns_are_refused_after_it() {
+    for sql in [
+        "SELECT b.id FROM hits a SEMI JOIN hits b ON a.n = b.n",
+        "SELECT a.id FROM hits a ANTI JOIN hits b ON a.n = b.n WHERE b.id > 1",
+    ] {
+        let refused = plan(sql, tiny(), CrossSlot::Thread).unwrap_err();
+        assert_eq!(refused.class(), ErrorClass::Refused, "{sql}: {refused}");
+    }
+}

@@ -485,7 +485,7 @@ fn next_graph(
     let names = Names::default();
     let written = parse_sql(sql.text, &names)?;
     let (query, written) = inline(&written, sql.answers).map_err(sql_error)?;
-    if let Reads::Join(_) = query.from {
+    if let Reads::Join(_) = &query.from {
         let (exec, plan, columns) = plan_join(&query, &written, sources, batch_rows, config)?;
         return Ok(Next::Joined(exec, columns, plan.estimated_group_bytes()));
     }

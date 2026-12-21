@@ -529,6 +529,47 @@ impl OwnedWcolBatch {
         Ok(())
     }
 
+    /// One more row, NULL in every column: a value of zero (an empty string, id 0), not
+    /// present. An empty `nulls` means every row is present, so it is filled out first.
+    pub fn push_null_row(&mut self) -> Result<(), String> {
+        if self.selection.is_some() {
+            return Err("a NULL row pushed to a masked batch".to_string());
+        }
+        let rows = self.row_count;
+        for col in &mut self.columns {
+            let nulls = match col {
+                OwnedColumn::I64 { values, nulls, .. } => {
+                    match values {
+                        IntVec::I64(v) => v.push(0),
+                        IntVec::I32(v) => v.push(0),
+                        IntVec::Bools(v) => v.push(0),
+                    }
+                    nulls
+                }
+                OwnedColumn::F64 { values, nulls, .. } => {
+                    match values {
+                        FloatVec::F64(v) => v.push(0.0),
+                        FloatVec::F32(v) => v.push(0.0),
+                    }
+                    nulls
+                }
+                OwnedColumn::DictId { ids, nulls, .. } => {
+                    ids.push(0);
+                    nulls
+                }
+                OwnedColumn::Utf8 { offsets, nulls, .. } => {
+                    let end = offsets.last().copied().unwrap_or(0);
+                    offsets.resize(rows + 2, end);
+                    nulls
+                }
+            };
+            nulls.resize(rows, 1);
+            nulls.push(0);
+        }
+        self.row_count += 1;
+        Ok(())
+    }
+
     pub fn set_row_count(&mut self, rows: usize) -> WcolResult<()> {
         for col in &self.columns {
             let len = match col {

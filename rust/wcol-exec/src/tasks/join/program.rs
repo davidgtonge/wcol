@@ -13,14 +13,26 @@ use wcol_data::catalog::{CatalogColumn, ColumnKind, Logical};
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_predicate::Predicate;
 
-const JOIN_WIRE_VERSION: u8 = 1;
+const JOIN_WIRE_VERSION: u8 = 2;
 
-/// Which rows a join keeps: for now, each pair of a build row and a probe row whose keys are
-/// equal.
+/// Which rows a join keeps, of the pairs of a build row and a probe row whose keys are equal
+/// and that its residual keeps: those pairs (`Inner`); those, and each probe row of none with
+/// its build columns NULL (`Left`); each probe row of at least one, once (`Semi`); each probe
+/// row of none (`Anti`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum JoinKind {
     Inner,
+    Left,
+    Semi,
+    Anti,
 }
+
+const KINDS: [JoinKind; 4] = [
+    JoinKind::Inner,
+    JoinKind::Left,
+    JoinKind::Semi,
+    JoinKind::Anti,
+];
 
 /// One key the sides join on: the build side's column and the probe side's, `=`, so a NULL
 /// matches nothing.
@@ -41,6 +53,9 @@ pub struct JoinProgram {
     /// Each side's columns as its producers number them, and in the joined rows: build, probe.
     pub sides: [Vec<Renamed>; 2],
     pub keys: Vec<KeyPair>,
+    /// Predicates a pair of equal keys must pass to match, over the joined rows and the
+    /// columns computed over them: a probe row whose pairs all fail has no match.
+    pub residual: Vec<Predicate>,
     pub batch_rows: u32,
     pub catalog: Vec<CatalogColumn>,
     /// Columns computed over the joined rows, each from columns before it.
@@ -91,9 +106,12 @@ impl JoinProgram {
 
 pub fn encode_join_program(program: &JoinProgram) -> Vec<u8> {
     let mut body = vec![JOIN_WIRE_VERSION];
-    body.push(match program.kind {
-        JoinKind::Inner => 0,
-    });
+    body.push(
+        KINDS
+            .iter()
+            .position(|&kind| kind == program.kind)
+            .unwrap_or(0) as u8,
+    );
     push_u32(&mut body, program.build_ports);
     push_u32(&mut body, program.probe_ports);
     for side in &program.sides {
@@ -107,6 +125,10 @@ pub fn encode_join_program(program: &JoinProgram) -> Vec<u8> {
     for pair in &program.keys {
         push_u32(&mut body, pair.build);
         push_u32(&mut body, pair.probe);
+    }
+    push_u32(&mut body, program.residual.len() as u32);
+    for predicate in &program.residual {
+        encode_predicate(predicate, &mut body);
     }
     push_u32(&mut body, program.computed.len() as u32);
     for computed in &program.computed {
@@ -138,10 +160,8 @@ pub fn decode_join_program(cur: &mut PlanCursor<'_>) -> WcolResult<JoinProgram> 
     if read_u8(&mut body).map_err(wire)? != JOIN_WIRE_VERSION {
         return Err(wire(LogicalWireError::BadVersion));
     }
-    let kind = match read_u8(&mut body).map_err(wire)? {
-        0 => JoinKind::Inner,
-        _ => return Err(wire(LogicalWireError::UnknownTag)),
-    };
+    let kind = KINDS.get(read_u8(&mut body).map_err(wire)? as usize);
+    let kind = *kind.ok_or(wire(LogicalWireError::UnknownTag))?;
     let build_ports = read_u32(&mut body).map_err(wire)?;
     let probe_ports = read_u32(&mut body).map_err(wire)?;
     let renamed = |cur: &mut &[u8]| {
@@ -159,6 +179,7 @@ pub fn decode_join_program(cur: &mut PlanCursor<'_>) -> WcolResult<JoinProgram> 
         })
     })
     .map_err(wire)?;
+    let residual = read_list(&mut body, decode_predicate).map_err(wire)?;
     let computed = read_list(&mut body, decode_computed).map_err(wire)?;
     let filter = read_list(&mut body, decode_predicate).map_err(wire)?;
     let output = decode_output(&mut body).map_err(wire)?;
@@ -171,6 +192,7 @@ pub fn decode_join_program(cur: &mut PlanCursor<'_>) -> WcolResult<JoinProgram> 
         probe_ports,
         sides: [build, probe],
         keys,
+        residual,
         batch_rows,
         catalog,
         computed,

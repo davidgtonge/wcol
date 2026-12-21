@@ -4,8 +4,8 @@
 
 use super::walk::visit_mut;
 use super::{
-    AggFn, Answer, BinOp, Expr, Ident, OrderItem, PlanError, Query, Reads, SelectItem, Subquery,
-    Window,
+    AggFn, Answer, BinOp, Expr, Ident, JoinKind, JoinReads, OrderItem, PlanError, Query, Reads,
+    SelectItem, Subquery, Window,
 };
 use wcol_predicate::CmpOp;
 
@@ -18,8 +18,12 @@ pub(super) enum Read<'s, 'a> {
         name: Option<Ident<'a>>,
         nested: &'s Nested<'a>,
     },
-    /// The two reads an INNER JOIN reads, each under its name.
-    Join(&'s [(Ident<'a>, Read<'s, 'a>); 2]),
+    /// The two reads a JOIN reads, each under its name, which rows it keeps, and its ON.
+    Join {
+        sides: &'s [(Ident<'a>, Read<'s, 'a>); 2],
+        kind: JoinKind,
+        on: &'s Expr<'a>,
+    },
 }
 
 /// A query another reads, lowered, its own reads merged into it: its rows are its table's
@@ -84,7 +88,7 @@ impl<'a> Names<'_, 'a> {
                 }
             }
             Read::Nested { name, nested } => (name, nested),
-            Read::Join(sides) => return self.joined(sides, qualifier, name),
+            Read::Join { sides, .. } => return self.joined(sides, qualifier, name),
         };
         if qualifier.is_some_and(|qualifier| !named.is_some_and(|own| same_name(own, qualifier))) {
             return Err(PlanError::UnknownTable);
@@ -193,7 +197,7 @@ pub(super) fn lower<'a, From>(
     let mut select = Vec::with_capacity(query.select.len());
     let mut written = Vec::with_capacity(query.select.len());
     for item in &query.select {
-        if let (Expr::Star, Read::Join(_)) = (&item.expr, read) {
+        if let (Expr::Star, Read::Join { .. }) = (&item.expr, read) {
             return Err(PlanError::Unsupported("SELECT * of a JOIN"));
         }
         if let (Expr::Star, Read::Nested { nested, .. }) = (&item.expr, read) {
@@ -239,26 +243,39 @@ pub(super) fn lower<'a, From>(
         Read::Table { table, .. } => (Reads::Table(*table), query.alias, where_),
         Read::Nested { nested, .. } => {
             let inner = &nested.query;
-            (inner.from, inner.alias, and(inner.where_.clone(), where_))
+            (
+                inner.from.clone(),
+                inner.alias,
+                and(inner.where_.clone(), where_),
+            )
         }
-        // A merged side's filter is its own, and its table the join's.
-        Read::Join(sides) => {
-            let mut where_ = where_;
+        // A merged side's filter is its own, and its table the join's: the left side's joins
+        // the WHERE, the right side's the ON, which a join that keeps unmatched rows applies
+        // before it pairs them.
+        Read::Join { sides, kind, on } => {
+            let mut filters = [where_, Some(lowered(on, Aliases::None)?)];
             let mut tables = [(Ident(""), Ident("")); 2];
-            for ((name, read), table) in sides.iter().zip(&mut tables) {
+            for (at, ((name, read), table)) in sides.iter().zip(&mut tables).enumerate() {
                 let side = match read {
                     Read::Table { table, .. } => Some(*table),
                     Read::Nested { nested, .. } => {
                         let filter = nested.query.where_.clone();
-                        where_ = and(filter.map(|filter| qualified(filter, *name)), where_);
+                        let filter = filter.map(|filter| qualified(filter, *name));
+                        filters[at] = and(filter, filters[at].take());
                         nested.query.from.table()
                     }
-                    Read::Join(_) => None,
+                    Read::Join { .. } => None,
                 };
                 let side = side.ok_or(PlanError::Unsupported("a JOIN of a JOIN"))?;
                 *table = (side, *name);
             }
-            (Reads::Join(tables), None, where_)
+            let [where_, on] = filters;
+            let join = JoinReads {
+                kind: *kind,
+                sides: tables,
+                on: on.ok_or(PlanError::Invalid("a JOIN without its ON"))?,
+            };
+            (Reads::Join(Box::new(join)), None, where_)
         }
     };
     let query = Query {
@@ -279,7 +296,8 @@ pub(super) fn lower<'a, From>(
 /// `item` as written, which names its result column: a nested query's column is named as
 /// that query names it, unless aliased.
 fn written_item<'a>(item: &SelectItem<'a>, read: &Read<'_, 'a>) -> SelectItem<'a> {
-    if let (Read::Join(sides), None, Expr::Qualified { table, .. }) = (read, item.alias, &item.expr)
+    if let (Read::Join { sides, .. }, None, Expr::Qualified { table, .. }) =
+        (read, item.alias, &item.expr)
     {
         if let Some((_, read)) = sides.iter().find(|(own, _)| same_name(*own, *table)) {
             return written_item(item, read);

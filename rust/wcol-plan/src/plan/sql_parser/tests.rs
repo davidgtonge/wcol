@@ -542,8 +542,44 @@ fn plans_no_set_operation_as_written() {
         (Ident("hits"), Ident("h")),
         (Ident("users"), Ident("users")),
     ];
-    assert_eq!(joined.from, Reads::Join(sides));
+    let Reads::Join(join) = &joined.from else {
+        panic!("{sql} reads {:?}", joined.from);
+    };
+    assert_eq!((join.kind, join.sides), (JoinKind::Inner, sides));
     assert!(parse_sql_v0("SELECT COUNT(*) FROM hits, users").is_err());
+}
+
+/// A LEFT, SEMI or ANTI JOIN keeps its kind. A merged side's own filter applies where the join
+/// keeps its rows: the right side's joins the ON, before rows pair, and the left side's the
+/// WHERE.
+#[test]
+fn a_join_keeps_its_kind_and_each_side_s_own_filter() {
+    for (word, kind) in [
+        ("LEFT", JoinKind::Left),
+        ("SEMI", JoinKind::Semi),
+        ("ANTI", JoinKind::Anti),
+    ] {
+        let sql = format!(
+            "SELECT a.x FROM (SELECT x, k FROM t WHERE x > 1) a {word} JOIN \
+             (SELECT k FROM u WHERE k < 5) b ON a.k = b.k WHERE a.x < 9"
+        );
+        let (joined, _) = inline(&parse_sql_v0(&sql).unwrap(), &[]).unwrap();
+        let Reads::Join(join) = &joined.from else {
+            panic!("{sql} reads {:?}", joined.from);
+        };
+        assert_eq!(join.kind, kind, "{sql}");
+        let printed = |expr: &Expr<'_>| format!("{expr:?}");
+        let (on, where_) = (printed(&join.on), printed(joined.where_.as_ref().unwrap()));
+        assert!(
+            on.contains("Int(5)") && !on.contains("Int(1)"),
+            "{sql}: ON {on}"
+        );
+        assert!(
+            where_.contains("Int(1)") && where_.contains("Int(9)"),
+            "{sql}: {where_}"
+        );
+        assert!(!where_.contains("Int(5)"), "{sql}: WHERE {where_}");
+    }
 }
 
 #[test]

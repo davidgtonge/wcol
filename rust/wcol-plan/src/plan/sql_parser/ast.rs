@@ -21,23 +21,32 @@ pub struct Query<'a, From = Reads<'a>> {
     pub limit: Option<u64>,
 }
 
-/// What a query the planner plans reads: a table, or the two an INNER JOIN reads, each under
-/// the name that qualifies its columns in the query ([`Expr::Qualified`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// What a query the planner plans reads: a table, or the two a JOIN reads ([`JoinReads`]).
+#[derive(Debug, Clone, PartialEq)]
 pub enum Reads<'a> {
     Table(Ident<'a>),
-    /// Each side's table and name, left then right.
-    Join([(Ident<'a>, Ident<'a>); 2]),
+    Join(Box<JoinReads<'a>>),
 }
 
 impl<'a> Reads<'a> {
     /// Its one table; `None` for a join.
-    pub fn table(self) -> Option<Ident<'a>> {
+    pub fn table(&self) -> Option<Ident<'a>> {
         match self {
-            Self::Table(table) => Some(table),
+            Self::Table(table) => Some(*table),
             Self::Join(_) => None,
         }
     }
+}
+
+/// The two tables a JOIN reads, each under the name that qualifies its columns in the query
+/// ([`Expr::Qualified`]), left then right; which rows it keeps; and its ON, lowered, with the
+/// right side's own filter, which a LEFT, SEMI or ANTI JOIN applies before it pairs rows (the
+/// left side's is in the query's WHERE).
+#[derive(Debug, Clone, PartialEq)]
+pub struct JoinReads<'a> {
+    pub kind: JoinKind,
+    pub sides: [(Ident<'a>, Ident<'a>); 2],
+    pub on: Expr<'a>,
 }
 
 /// A query as written: its FROM may name a query of its WITH, or nest one.
@@ -73,7 +82,7 @@ pub enum Source<'a> {
         query: Box<Written<'a>>,
         columns: Vec<Ident<'a>>,
     },
-    /// `left [INNER | LEFT] JOIN right ON on`: its reader's alias is `None`, each side having
+    /// `left [INNER | LEFT | SEMI | ANTI] JOIN right ON on`: its reader's alias is `None`, each side having
     /// its own.
     Join(Box<Join<'a>>),
     /// `left op right`, read as `SELECT * FROM (left op right)`: its ORDER BY and LIMIT are its
@@ -98,11 +107,14 @@ pub struct Joined<'a> {
     pub alias: Option<Ident<'a>>,
 }
 
-/// Which rows a join keeps: `Inner` those with a match, `Left` every left row besides.
+/// Which rows a join keeps: `Inner` the pairs of a match, `Left` those and every left row of
+/// none, `Semi` each left row of a match, once, `Anti` each left row of none.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JoinKind {
     Inner,
     Left,
+    Semi,
+    Anti,
 }
 
 /// `left op right`, its operands' columns matched by position, each row once.

@@ -174,6 +174,17 @@ fn every_output_round_trips() {
         ),
         program(vec![gt(1, 3)], rows(vec![0, 2, 3], None, ranges)),
         program(Vec::new(), rows(vec![2, 0], None, parquet)),
+        program(
+            Vec::new(),
+            rows(
+                vec![0, 2],
+                None,
+                RowSend::Hash {
+                    keys: vec![2, 0],
+                    partitions: 8,
+                },
+            ),
+        ),
     ];
     for program in &programs {
         assert_eq!(&round_trip(program), program);

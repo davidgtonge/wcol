@@ -365,4 +365,4 @@ dl.roles dd {
 
 .doc-body .table-scroll table { margin: 0; }
 .doc-body img { max-width: 100%; height: auto; }
-.doc-body :not(pre) > code { overflow-wrap: anywhere; }
+.doc-body p > code, .doc-body li > code { overflow-wrap: anywhere; }

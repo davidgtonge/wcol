@@ -988,7 +988,7 @@ impl<'c> Router<'c> {
 }
 
 /// Multiply-shift: the hash's high half, spread evenly over `partitions`.
-pub(crate) fn route(hash: u64, partitions: u32) -> u32 {
+pub fn route(hash: u64, partitions: u32) -> u32 {
     (((hash >> 32) * u64::from(partitions)) >> 32) as u32
 }
 

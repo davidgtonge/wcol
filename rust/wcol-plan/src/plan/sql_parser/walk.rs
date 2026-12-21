@@ -19,6 +19,7 @@ pub(super) fn children_mut<'e, 'a>(expr: &'e mut Expr<'a>) -> Vec<&'e mut Expr<'
     match expr {
         Expr::Binary { left, right, .. }
         | Expr::Compare { left, right, .. }
+        | Expr::NotDistinct { left, right }
         | Expr::Like {
             left,
             pattern: right,

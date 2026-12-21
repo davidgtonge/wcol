@@ -7,9 +7,13 @@ use crate::tasks::scan::task::Written;
 use crate::testutil::{drive_pool_growing, SLOT_BYTES};
 use crate::transport::spill::RunParts;
 use crate::transport::stream_pool::StreamPoolSession;
+use std::sync::Arc;
 use wcol_data::catalog::{CatalogColumn, ColumnKind, Logical};
 use wcol_data::error::ErrorClass;
-use wcol_data::{IntValues, OwnedWcolBatch, RowBatchWcsEgress, RowBatchWcsIngress, WcolColumn};
+use wcol_data::{
+    DictEntries, DictionaryValues, IntValues, OwnedWcolBatch, RowBatchWcsEgress,
+    RowBatchWcsIngress, WcolColumn,
+};
 use wcol_predicate::{CmpOp, Literal, Predicate};
 
 const SLOT: usize = 16 << 10;
@@ -40,7 +44,11 @@ fn program(build_ports: u32, probe_ports: u32, batch_rows: u32, send: RowSend) -
             vec![Renamed { from: 5, to: 2 }, Renamed { from: 6, to: 3 }],
             vec![Renamed { from: 0, to: 0 }, Renamed { from: 1, to: 1 }],
         ],
-        keys: vec![KeyPair { build: 2, probe: 0 }],
+        keys: vec![KeyPair {
+            build: 2,
+            probe: 0,
+            null_safe: false,
+        }],
         residual: Vec::new(),
         batch_rows,
         catalog: catalog(),
@@ -380,8 +388,8 @@ fn joined_rows_go_on_through_the_hash_exchange() {
     assert_eq!(all, oracle(&build, &probe));
 }
 
-/// The program travels as `OP_JOIN` and back unchanged. A join on two keys, on a text key or
-/// on keys of two types is refused as the task opens.
+/// The program travels as `OP_JOIN` and back unchanged. A join on keys of two types, an
+/// integer and a text, or a float, is refused as the task opens.
 #[test]
 fn a_join_program_round_trips_and_refuses_keys_it_cannot_join() {
     let mut program = program(2, 3, 512, RowSend::Coordinator);
@@ -394,14 +402,15 @@ fn a_join_program_round_trips_and_refuses_keys_it_cannot_join() {
     let (op, mut body) = plan_operator(&bytes).unwrap();
     assert_eq!(op, OP_JOIN);
     assert_eq!(decode_join_program(&mut body).unwrap(), program);
-    let mut two = program.clone();
-    two.keys.push(KeyPair { build: 3, probe: 1 });
     let mut text = program.clone();
     text.catalog[2].kind = ColumnKind::Text;
     text.catalog[2].physical = 6;
     let mut types = program.clone();
     types.catalog[2].logical = Logical::Date;
-    for refused in [two, text, types] {
+    let mut float = program.clone();
+    float.catalog[0].physical = 5;
+    float.catalog[2].physical = 5;
+    for refused in [text, types, float] {
         let Err(error) = JoinTask::open(&refused, SLOT) else {
             panic!("opened a join on {:?}", refused.keys);
         };
@@ -436,4 +445,167 @@ fn a_join_session_reads_its_probe_ports_only_after_its_build() {
 
     let (out, _) = drive_pool_growing(open(), &inputs, |_| panic!("no spill"), |_| true).unwrap();
     assert_eq!(joined_rows(&out), oracle(&build, &probe));
+}
+
+/// A side's row of a key of three parts, an integer and two texts, `None` NULL, and its
+/// payload.
+type Row3 = (Option<i64>, Option<&'static str>, Option<&'static str>, i64);
+
+/// `rows` as a batch of the integer part, payload, and text parts `columns`, each text part of
+/// one dictionary of `texts`, its entries in their order.
+fn batch3(rows: &[Row3], columns: [u32; 4], texts: &[&str]) -> OwnedWcolBatch {
+    let mut batch = OwnedWcolBatch::empty();
+    let ints = rows.iter().map(|row| row.0.unwrap_or(0)).collect();
+    batch.push_i64_column(
+        columns[0],
+        ints,
+        rows.iter().map(|r| u8::from(r.0.is_some())).collect(),
+    );
+    batch.push_i64_column(
+        columns[1],
+        rows.iter().map(|r| r.3).collect(),
+        vec![1; rows.len()],
+    );
+    let mut ends = Vec::new();
+    let mut bytes = Vec::new();
+    for text in texts {
+        bytes.extend_from_slice(text.as_bytes());
+        ends.push(bytes.len() as u32);
+    }
+    for at in [2, 3] {
+        let part = |r: &Row3| if at == 2 { r.1 } else { r.2 };
+        let id =
+            |text: Option<&str>| text.map_or(0, |t| texts.iter().position(|&e| e == t).unwrap());
+        let dict = DictionaryValues {
+            scope: 0,
+            column: columns[at],
+            entries: DictEntries::Bytes {
+                ends: Arc::from(ends.clone()),
+                bytes: Arc::from(bytes.clone()),
+            },
+        };
+        let ids = rows.iter().map(|r| id(part(r)) as u32).collect();
+        let nulls = rows.iter().map(|r| u8::from(part(r).is_some())).collect();
+        batch.push_dict_id_column(columns[at], ids, nulls, dict);
+    }
+    batch.set_row_count(rows.len()).unwrap();
+    batch
+}
+
+/// The texts of the three-part keys: the empty text, and texts whose concatenations agree.
+const TEXTS: [&str; 7] = ["", "a", "ab", "b", "abc", "c", "bc"];
+
+/// Each of `ports` producers' stream of its share of `rows`, in batches of three rows, each
+/// producer's text parts of a dictionary of its own: [`TEXTS`] rotated by its port.
+fn streams3(rows: &[Row3], ports: usize, columns: [u32; 4]) -> Vec<Vec<u8>> {
+    (0..ports)
+        .map(|port| {
+            let mine: Vec<Row3> = rows.iter().copied().skip(port).step_by(ports).collect();
+            let mut texts = TEXTS.to_vec();
+            texts.rotate_left(port * 3 % TEXTS.len());
+            let mut egress = RowBatchWcsEgress::new();
+            for chunk in mine.chunks(3) {
+                egress.push_batch(batch3(chunk, columns, &texts)).unwrap();
+            }
+            egress.push_end().unwrap();
+            egress.drain_to_vec().unwrap()
+        })
+        .collect()
+}
+
+/// Composite keys of an integer and two texts match a nested loop for every kind of join,
+/// each part compared by `=` or NULL-safe: NULL in one part, the empty text against NULL,
+/// texts whose concatenations agree (`ab`, `c` against `a`, `bc`), and each producer's texts
+/// of a dictionary of its own.
+#[test]
+fn composite_text_and_null_safe_keys_match_a_nested_loop() {
+    let text = |i: usize, skip: usize| (!i.is_multiple_of(skip)).then_some(TEXTS[i % TEXTS.len()]);
+    let mut build: Vec<Row3> = (0..60usize)
+        .map(|i| {
+            let int = (!i.is_multiple_of(11)).then_some((i % 3) as i64);
+            (int, text(i, 5), text(i * 3, 13), 1000 + i as i64)
+        })
+        .collect();
+    build.push((Some(1), Some("ab"), Some("c"), 2000));
+    let mut probe: Vec<Row3> = (0..80usize)
+        .map(|i| {
+            let int = (!i.is_multiple_of(7)).then_some((i % 4) as i64);
+            (int, text(i * 5, 6), text(i, 9), 3000 + i as i64)
+        })
+        .collect();
+    probe.push((Some(1), Some("a"), Some("bc"), 4000));
+    probe.push((Some(1), Some("ab"), Some("c"), 4001));
+    // The catalog's columns 5 to 8: the probe's text parts, then the build's.
+    let mut catalog = catalog();
+    for name in ["ps", "pt", "bs", "bt"] {
+        let mut column = catalog[0].clone();
+        (column.name, column.kind, column.physical) = (name.into(), ColumnKind::Text, 6);
+        catalog.push(column);
+    }
+    for null_safe in [[false; 3], [false, true, false], [true; 3]] {
+        let equal = |a: Option<&str>, b: Option<&str>, safe: bool| match (a, b) {
+            (Some(a), Some(b)) => a == b,
+            (None, None) => safe,
+            _ => false,
+        };
+        for kind in [
+            JoinKind::Inner,
+            JoinKind::Left,
+            JoinKind::Semi,
+            JoinKind::Anti,
+        ] {
+            let mut want = Vec::new();
+            for &(pi, ps, pt, pv) in &probe {
+                let pairs: Vec<Joined> = (build.iter())
+                    .filter(|&&(bi, bs, bt, _)| {
+                        let int = |v: Option<i64>| v.map(|v| v.to_string());
+                        equal(int(pi).as_deref(), int(bi).as_deref(), null_safe[0])
+                            && equal(ps, bs, null_safe[1])
+                            && equal(pt, bt, null_safe[2])
+                    })
+                    .map(|&(bi, _, _, bv)| vec![pi, Some(pv), bi, Some(bv)])
+                    .collect();
+                match kind {
+                    JoinKind::Inner => want.extend(pairs),
+                    JoinKind::Left if pairs.is_empty() => want.push(vec![pi, Some(pv), None, None]),
+                    JoinKind::Left => want.extend(pairs),
+                    JoinKind::Semi if !pairs.is_empty() => want.push(vec![pi, Some(pv)]),
+                    JoinKind::Anti if pairs.is_empty() => want.push(vec![pi, Some(pv)]),
+                    JoinKind::Semi | JoinKind::Anti => {}
+                }
+            }
+            want.sort_unstable();
+            for (build_ports, probe_ports, batch_rows) in [(1, 1, 1024), (2, 3, 4)] {
+                let mut program = of_kind(
+                    program(build_ports, probe_ports, batch_rows, RowSend::Coordinator),
+                    kind,
+                    false,
+                );
+                program.catalog = catalog.clone();
+                program.sides = [
+                    [(10, 2), (11, 3), (12, 7), (13, 8)],
+                    [(0, 0), (1, 1), (2, 5), (3, 6)],
+                ]
+                .map(|side| side.map(|(from, to)| Renamed { from, to }).to_vec());
+                program.keys = [(2, 0), (7, 5), (8, 6)]
+                    .iter()
+                    .zip(null_safe)
+                    .map(|(&(build, probe), null_safe)| KeyPair {
+                        build,
+                        probe,
+                        null_safe,
+                    })
+                    .collect();
+                let mut task = JoinTask::open(&program, SLOT).unwrap();
+                let mut inputs = streams3(&build, build_ports as usize, [10, 11, 12, 13]);
+                inputs.extend(streams3(&probe, probe_ports as usize, [0, 1, 2, 3]));
+                let out = run(&mut task, &inputs, 1);
+                let at = format!(
+                    "{kind:?}, NULL-safe {null_safe:?}, {build_ports} build and {probe_ports} \
+                     probe ports"
+                );
+                assert_eq!(joined_rows(&out[0]), want, "{at}");
+            }
+        }
+    }
 }

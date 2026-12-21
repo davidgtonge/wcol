@@ -582,6 +582,19 @@ fn a_join_keeps_its_kind_and_each_side_s_own_filter() {
     }
 }
 
+/// `IS NOT DISTINCT FROM` parses as its own comparison; `IS DISTINCT FROM` does not parse.
+#[test]
+fn is_not_distinct_from_parses() {
+    let query = parse_sql_v0("SELECT x FROM t WHERE a IS NOT DISTINCT FROM b + 1").unwrap();
+    assert!(
+        matches!(query.where_, Some(Expr::NotDistinct { ref right, .. })
+            if matches!(**right, Expr::Binary { .. })),
+        "{:?}",
+        query.where_
+    );
+    assert!(parse_sql_v0("SELECT x FROM t WHERE a IS DISTINCT FROM b").is_err());
+}
+
 #[test]
 fn rejects_oversized_and_deeply_nested_sql() {
     let deep = format!(

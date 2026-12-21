@@ -210,6 +210,7 @@ pub(super) fn children<'e, 'a>(expr: &'e Expr<'a>) -> Vec<&'e Expr<'a>> {
     match expr {
         Expr::Binary { left, right, .. }
         | Expr::Compare { left, right, .. }
+        | Expr::NotDistinct { left, right }
         | Expr::Like {
             left,
             pattern: right,

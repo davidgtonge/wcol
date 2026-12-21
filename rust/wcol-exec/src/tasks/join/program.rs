@@ -9,11 +9,11 @@ use crate::program::codec::{
 use crate::program::compute::{decode_computed, encode_computed, Computed};
 use crate::program::stream_program::{encode_catalog, plan_header, PlanCursor, OP_JOIN};
 use crate::tasks::scan::program::{decode_output, encode_output, ScanOutput};
-use wcol_data::catalog::{CatalogColumn, ColumnKind, Logical};
+use wcol_data::catalog::{CatalogColumn, ColumnKind, Logical, MAX_GROUP_KEYS};
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_predicate::Predicate;
 
-const JOIN_WIRE_VERSION: u8 = 2;
+const JOIN_WIRE_VERSION: u8 = 3;
 
 /// Which rows a join keeps, of the pairs of a build row and a probe row whose keys are equal
 /// and that its residual keeps: those pairs (`Inner`); those, and each probe row of none with
@@ -34,12 +34,14 @@ const KINDS: [JoinKind; 4] = [
     JoinKind::Anti,
 ];
 
-/// One key the sides join on: the build side's column and the probe side's, `=`, so a NULL
-/// matches nothing.
+/// One part of the key the sides join on: the build side's column and the probe side's,
+/// equal by `=`, which a NULL never is, or, `null_safe`, by `IS NOT DISTINCT FROM`, which two
+/// NULLs are.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct KeyPair {
     pub build: u32,
     pub probe: u32,
+    pub null_safe: bool,
 }
 
 /// One join task: one partition of the exchange both sides send their rows through by their
@@ -78,29 +80,33 @@ impl JoinProgram {
         self.build_ports.saturating_add(self.probe_ports)
     }
 
-    /// The one key pair it joins on, checked: an integer column on each side, of one logical
-    /// type. Composite and text keys are refused.
-    pub fn key(&self) -> WcolResult<KeyPair> {
+    /// The key pairs it joins on, checked: at least one, and in each pair an integer column
+    /// on each side, of one logical type, or a text column on each. Float keys are refused.
+    pub fn keys(&self) -> WcolResult<&[KeyPair]> {
         let refused = |why: &str| WcolError::new(ErrorClass::Refused, format!("a join {why}"));
-        let [pair] = self.keys.as_slice() else {
-            return Err(refused("on other than one key"));
-        };
-        let integer = |column: u32| {
-            (self.catalog.get(column as usize))
-                .is_some_and(|c| c.kind == ColumnKind::Number && matches!(c.physical, 1 | 2))
-        };
-        if !integer(pair.build) || !integer(pair.probe) {
-            return Err(refused("key that is not an integer column on each side"));
+        if self.keys.is_empty() || self.keys.len() > MAX_GROUP_KEYS {
+            return Err(refused("on no key, or on more parts than a GROUP BY's"));
         }
-        // Plain integers of any width are one type: each is its stored value.
-        let logical = |column: u32| match self.catalog[column as usize].logical {
-            Logical::Integer { .. } => Logical::None,
-            logical => logical,
+        let kind = |column: u32| {
+            let column = self.catalog.get(column as usize)?;
+            match (column.kind, column.logical) {
+                (ColumnKind::Text, _) => Some((ColumnKind::Text, Logical::None)),
+                (ColumnKind::Number, _) if !matches!(column.physical, 0..=2) => None,
+                // Plain integers of any width are one type: each is its stored value.
+                (ColumnKind::Number, Logical::Integer { .. }) => {
+                    Some((ColumnKind::Number, Logical::None))
+                }
+                (ColumnKind::Number, logical) => Some((ColumnKind::Number, logical)),
+            }
         };
-        if logical(pair.build) != logical(pair.probe) {
-            return Err(refused("key of two types"));
+        for pair in &self.keys {
+            match (kind(pair.build), kind(pair.probe)) {
+                (Some(build), Some(probe)) if build == probe => {}
+                (Some(_), Some(_)) => return Err(refused("key of two types")),
+                _ => return Err(refused("key that is not an integer or text column")),
+            }
         }
-        Ok(*pair)
+        Ok(&self.keys)
     }
 }
 
@@ -125,6 +131,7 @@ pub fn encode_join_program(program: &JoinProgram) -> Vec<u8> {
     for pair in &program.keys {
         push_u32(&mut body, pair.build);
         push_u32(&mut body, pair.probe);
+        body.push(u8::from(pair.null_safe));
     }
     push_u32(&mut body, program.residual.len() as u32);
     for predicate in &program.residual {
@@ -176,6 +183,7 @@ pub fn decode_join_program(cur: &mut PlanCursor<'_>) -> WcolResult<JoinProgram> 
         Ok(KeyPair {
             build: read_u32(cur)?,
             probe: read_u32(cur)?,
+            null_safe: read_u8(cur)? != 0,
         })
     })
     .map_err(wire)?;

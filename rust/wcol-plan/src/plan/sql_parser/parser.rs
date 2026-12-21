@@ -575,6 +575,14 @@ impl<'a> Parser<'a> {
 
         if self.eat(TokKind::KwIs)? {
             let negated = self.eat(TokKind::KwNot)?;
+            if negated && self.eat(TokKind::KwDistinct)? {
+                self.expect(TokKind::KwFrom)?;
+                let right = self.parse_expr_bp(0)?;
+                return Ok(Expr::NotDistinct {
+                    left: Box::new(left),
+                    right: Box::new(right),
+                });
+            }
             self.expect(TokKind::KwNull)?;
             return Ok(Expr::IsNull {
                 left: Box::new(left),

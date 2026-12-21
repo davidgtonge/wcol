@@ -253,6 +253,13 @@ pub enum Expr<'a> {
         negated: bool,
     },
 
+    /// `left IS NOT DISTINCT FROM right`: equal, or both NULL. Only a JOIN's key, of a
+    /// column of each side, is planned.
+    NotDistinct {
+        left: Box<Expr<'a>>,
+        right: Box<Expr<'a>>,
+    },
+
     /// `left [NOT] BETWEEN low AND high`, which planning lowers to comparisons.
     Between {
         left: Box<Expr<'a>>,

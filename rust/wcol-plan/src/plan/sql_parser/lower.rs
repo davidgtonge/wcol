@@ -432,6 +432,10 @@ fn lower_term<'a>(expr: &Expr<'a>, names: Names<'_, 'a>) -> Result<Expr<'a>, Pla
             arg: boxed(arg)?,
         },
         Expr::And(..) | Expr::Or(..) | Expr::Binary { .. } => lower(expr)?,
+        Expr::NotDistinct { left, right } => Expr::NotDistinct {
+            left: boxed(left)?,
+            right: boxed(right)?,
+        },
         Expr::Compare { op, left, right } => Expr::Compare {
             op: *op,
             left: boxed(left)?,

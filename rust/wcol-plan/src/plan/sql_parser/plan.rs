@@ -99,13 +99,29 @@ pub fn plan_lowered<'a>(
     Ok((logical, output))
 }
 
-/// [`plan_lowered`] of a query of a JOIN, and the predicates of its ON ([`super::JoinReads`]),
-/// numbered as the plan's filter is: none for a query of one table.
+/// A JOIN's ON ([`super::JoinReads`]), numbered as its plan's filter is.
+#[derive(Debug, Default)]
+pub struct JoinOn {
+    /// Its equalities of a column of each side, `=` or `IS NOT DISTINCT FROM`: key parts,
+    /// whatever their type, that no predicate could compare.
+    pub keys: Vec<OnKey>,
+    /// The rest of it.
+    pub predicates: Vec<Predicate>,
+}
+
+/// An equality of two table columns, each of another side, and whether two NULLs are equal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OnKey {
+    pub columns: [u32; 2],
+    pub null_safe: bool,
+}
+
+/// [`plan_lowered`] of a query of a JOIN, and its ON: none for a query of one table.
 pub fn plan_lowered_join<'a>(
     query: &'a Query<'a>,
     written: &[super::SelectItem<'_>],
     columns: &[Column<'a>],
-) -> Result<(WcolLogicalPlan, Vec<OutputItem>, Vec<Predicate>), PlanError> {
+) -> Result<(WcolLogicalPlan, Vec<OutputItem>, JoinOn), PlanError> {
     let row_count = |value: u64| {
         u32::try_from(value)
             .map(u64::from)
@@ -115,10 +131,19 @@ pub fn plan_lowered_join<'a>(
     let skip = row_count(query.offset.unwrap_or(0))?;
     let limit = (fetch.is_some() || skip != 0).then_some(Limit { skip, fetch });
     let mut cols = Columns::new(columns);
-    let on = match &query.from {
-        Reads::Join(join) => collect_filters(&join.on, &mut cols)?,
-        Reads::Table(_) => Vec::new(),
-    };
+    let mut on = JoinOn::default();
+    if let Reads::Join(join) = &query.from {
+        let mut conjuncts = vec![&join.on];
+        while let Some(conjunct) = conjuncts.pop() {
+            match conjunct {
+                Expr::And(left, right) => conjuncts.extend([&**right, &**left]),
+                _ => match on_key(conjunct, &cols) {
+                    Some(key) => on.keys.push(key),
+                    None => on.predicates.extend(collect_filters(conjunct, &mut cols)?),
+                },
+            }
+        }
+    }
     let filter = match &query.where_ {
         Some(pred) => collect_filters(pred, &mut cols)?,
         None => Vec::new(),
@@ -296,8 +321,9 @@ pub fn plan_lowered_join<'a>(
         })
         .transpose()?;
     let output = output_items(&query.select, written, &cols, selected, &picked)?;
-    let mut scanned: Vec<u32> = (filter.iter().chain(&on))
+    let mut scanned: Vec<u32> = (filter.iter().chain(&on.predicates))
         .flat_map(Predicate::columns)
+        .chain(on.keys.iter().flat_map(|key| key.columns))
         .collect();
     scanned.extend(&agg.group_by);
     scanned.extend(agg.aggregates.iter().filter_map(|agg| agg.column));
@@ -1464,6 +1490,28 @@ pub(super) fn has_aggregate(expr: &Expr<'_>) -> bool {
 /// `pred` as a conjunction of predicates.
 /// `pred`'s conjunction: predicates on the columns, a table's or computed ones, that `cols`
 /// resolves its operands to.
+/// `conjunct` of a JOIN's ON as a key part: an equality of a table column of each side.
+fn on_key(conjunct: &Expr<'_>, cols: &Columns<'_, '_>) -> Option<OnKey> {
+    let (left, right, null_safe) = match conjunct {
+        Expr::Compare {
+            op: CmpOp::Eq,
+            left,
+            right,
+        } => (left, right, false),
+        Expr::NotDistinct { left, right } => (left, right, true),
+        _ => return None,
+    };
+    let column = |expr: &Expr<'_>| {
+        let id = cols.find(expr)?;
+        Some((id, cols.table.get(id as usize)?.side?))
+    };
+    let ((left, a), (right, b)) = (column(left)?, column(right)?);
+    (a != b).then_some(OnKey {
+        columns: [left, right],
+        null_safe,
+    })
+}
+
 fn collect_filters(
     pred: &Expr<'_>,
     cols: &mut Columns<'_, '_>,

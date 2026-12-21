@@ -202,3 +202,46 @@ fn a_semi_join_s_right_columns_are_refused_after_it() {
         assert_eq!(refused.class(), ErrorClass::Refused, "{sql}: {refused}");
     }
 }
+
+/// Each equality of a column of each side in an ON is a part of the key, `=` or NULL-safe,
+/// text or integer, both sides' scans hashing its parts in order; the rest stays a predicate.
+#[test]
+fn each_equality_of_each_side_is_a_key_part() {
+    let width = tiny().leaves.len() as u32;
+    let sql = "SELECT a.id FROM hits a LEFT JOIN hits b ON a.s = b.s \
+               AND b.g IS NOT DISTINCT FROM a.g AND a.n = b.n AND a.id < b.id";
+    let exec = plan(sql, tiny(), CrossSlot::Thread).unwrap();
+    let ExecutionPlan::Graph { tasks, .. } = &exec else {
+        panic!("a join plans a graph");
+    };
+    let (_, program) = joins(&exec)[0];
+    let pair = |column: u32, null_safe| KeyPair {
+        build: width + column,
+        probe: column,
+        null_safe,
+    };
+    assert_eq!(
+        program.keys,
+        vec![pair(4, false), pair(5, true), pair(1, false)]
+    );
+    assert_eq!(program.residual.len(), 1);
+    for task in tasks {
+        let TaskProgram::Scan(scan) = &task.program else {
+            continue;
+        };
+        let ScanOutput::Rows(rows) = &scan.output else {
+            panic!("a side's scan sends rows");
+        };
+        let RowSend::Hash { keys, .. } = &rows.send else {
+            panic!("a side's scan sends rows by its key's hash");
+        };
+        assert_eq!(keys, &[4, 5, 1]);
+    }
+    // NULL-safe only as a key of a column of each side.
+    for sql in [
+        "SELECT a.id FROM hits a JOIN hits b ON a.n = b.n AND a.s IS NOT DISTINCT FROM a.g",
+        "SELECT a.id FROM hits a JOIN hits b ON a.n = b.n WHERE a.s IS NOT DISTINCT FROM b.s",
+    ] {
+        assert!(plan(sql, tiny(), CrossSlot::Thread).is_err(), "{sql}");
+    }
+}

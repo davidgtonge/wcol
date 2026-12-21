@@ -20,7 +20,8 @@ use crate::plan::query_dispatch::{
 use crate::plan::result::result_columns;
 use crate::plan::scans::scan_output;
 use crate::plan::sql_parser::{
-    break_ties_at_limit, plan_lowered_join, Column, JoinKind as Kind, Query, Reads, SelectItem,
+    break_ties_at_limit, plan_lowered_join, Column, JoinKind as Kind, JoinOn, Query, Reads,
+    SelectItem,
 };
 use crate::plan::subquery::Sources;
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
@@ -147,7 +148,14 @@ pub(crate) fn plan_join(
             let sent = side
                 .project()
                 .ok_or("a join side's scan sends its columns")?;
-            sent_by_key(program, sent, tasks, places[at].start, at)?;
+            sent_by_key(
+                program,
+                sent,
+                &split.hashed[at],
+                tasks,
+                places[at].start,
+                at,
+            )?;
         }
         side_scans[usize::from(at == probe)] = programs;
     }
@@ -162,10 +170,13 @@ pub(crate) fn plan_join(
         build_ports: ports[0],
         probe_ports: ports[1],
         sides: [split.renamed[build].clone(), split.renamed[probe].clone()],
-        keys: vec![KeyPair {
-            build: split.keys[build],
-            probe: split.keys[probe],
-        }],
+        keys: (split.keys.iter())
+            .map(|&(columns, null_safe)| KeyPair {
+                build: columns[build],
+                probe: columns[probe],
+                null_safe,
+            })
+            .collect(),
         residual: split.residual.clone(),
         batch_rows: scan.batch_rows,
         catalog: scan.catalog,
@@ -182,8 +193,12 @@ struct Split {
     /// Each side's scan, in its own numbering: the predicates of its columns alone, its key's
     /// computed columns, and the columns it sends, its key first.
     sides: [WcolLogicalPlan; 2],
-    /// Each side's key, and the columns it sends, in the joined rows' numbering.
-    keys: [u32; 2],
+    /// Each part of the key: its column of each side, in the joined rows' numbering, and
+    /// whether two NULLs are equal.
+    keys: Vec<([u32; 2], bool)>,
+    /// Each side's key parts, the columns its scan hashes, in its own numbering.
+    hashed: [Vec<u32>; 2],
+    /// The columns each side sends, in the joined rows' numbering.
     renamed: [Vec<Renamed>; 2],
     /// What a pair of equal keys must pass to match, of a join that keeps unmatched rows: its
     /// ON's predicates of both sides, or of the left side's alone but in a SEMI JOIN.
@@ -211,13 +226,13 @@ impl Of {
 }
 
 /// `logical`, a query of the columns of two sides, tables `tables` `widths` wide, left then
-/// right, joined by `kind` on `on`, split: its key, the first equality of a column of each side
+/// right, joined by `kind` on `on`, split: its key, each equality of a column of each side
 /// in its ON (or WHERE, of an INNER JOIN); each predicate of one side's column alone run by
 /// that side's scan where it keeps the same rows (`pushed`); its ON's other predicates its
 /// residual; the rest run over the joined rows.
 fn split(
     logical: &WcolLogicalPlan,
-    on: &[Predicate],
+    on: &JoinOn,
     kind: Kind,
     widths: [u32; 2],
     tables: [&str; 2],
@@ -266,20 +281,31 @@ fn split(
     };
     // An INNER JOIN's ON keeps rows as its WHERE does.
     let ons = match kind {
-        Kind::Inner => [on, &logical.filter[..]].concat(),
-        Kind::Left | Kind::Semi | Kind::Anti => on.to_vec(),
+        Kind::Inner => [&on.predicates[..], &logical.filter[..]].concat(),
+        Kind::Left | Kind::Semi | Kind::Anti => on.predicates.clone(),
     };
     let wheres = match kind {
         Kind::Inner => &[][..],
         Kind::Left | Kind::Semi | Kind::Anti => &logical.filter[..],
     };
-    let found = (ons.iter().enumerate()).find_map(|(at, p)| Some((at, pair(p)?)));
-    let (key_at, keys) =
-        found.ok_or_else(|| refused("a JOIN but on an equality of a column of each side"))?;
+    let oriented = |[a, b]: [u32; 2]| match of(a) {
+        Of::Side(0) => [a, b],
+        _ => [b, a],
+    };
+    let keys: Vec<([u32; 2], bool)> = (on.keys.iter())
+        .map(|key| (oriented(key.columns), key.null_safe))
+        .chain(ons.iter().filter_map(pair).map(|columns| (columns, false)))
+        .collect();
+    if keys.is_empty() {
+        return Err(refused(
+            "a JOIN but on an equality of a column of each side",
+        ));
+    }
+    let key_columns: Vec<u32> = keys.iter().flat_map(|(columns, _)| *columns).collect();
     let mut side_filters = [Vec::new(), Vec::new()];
     let (mut residual, mut filter) = (Vec::new(), Vec::new());
-    let ons = (ons.iter().enumerate()).filter(|&(at, _)| at != key_at);
-    let tagged = (ons.map(|(_, p)| (true, p))).chain(wheres.iter().map(|p| (false, p)));
+    let ons = ons.iter().filter(|p| pair(p).is_none());
+    let tagged = (ons.map(|p| (true, p))).chain(wheres.iter().map(|p| (false, p)));
     for (in_on, predicate) in tagged {
         let column = predicate.column();
         let alone = column < base && predicate.columns().all(|other| other == column);
@@ -307,7 +333,7 @@ fn split(
         .collect();
     let closed = |used: &mut BTreeSet<u32>| {
         for column in logical.computed.iter().rev() {
-            if used.contains(&column.id) && !keys.contains(&column.id) {
+            if used.contains(&column.id) && !key_columns.contains(&column.id) {
                 used.extend(column.expr.inputs());
             }
         }
@@ -322,17 +348,19 @@ fn split(
     used.extend(residual.iter().flat_map(Predicate::columns));
     closed(&mut used);
     let joined_computed: Vec<Computed> = (logical.computed.iter())
-        .filter(|column| used.contains(&column.id) && !keys.contains(&column.id))
+        .filter(|column| used.contains(&column.id) && !key_columns.contains(&column.id))
         .cloned()
         .collect();
     let joined_columns: Vec<u32> = used.iter().copied().filter(|&id| id < base).collect();
 
     let mut sides = Vec::with_capacity(2);
     let mut renamed = [Vec::new(), Vec::new()];
+    let mut hashed = [Vec::new(), Vec::new()];
     for side in 0..2 {
         let offset = if side == 0 { 0 } else { widths[0] };
         // The key's computed columns, its inputs' first.
-        let mut own = BTreeSet::from([keys[side]]);
+        let side_keys: Vec<u32> = keys.iter().map(|(columns, _)| columns[side]).collect();
+        let mut own: BTreeSet<u32> = side_keys.iter().copied().collect();
         for column in logical.computed.iter().rev() {
             if own.contains(&column.id) {
                 own.extend(column.expr.inputs());
@@ -358,7 +386,8 @@ fn split(
                 })
             })
             .collect::<WcolResult<Vec<_>>>()?;
-        let sent: Vec<u32> = std::iter::once(keys[side])
+        hashed[side] = side_keys.iter().map(|&id| local(id)).collect();
+        let sent: Vec<u32> = (side_keys.iter().copied())
             .chain((joined_columns.iter().copied()).filter(|&id| of(id) == Of::Side(side)))
             .collect::<Vec<_>>();
         let mut sent_local: Vec<u32> = Vec::with_capacity(sent.len());
@@ -409,6 +438,7 @@ fn split(
     Ok(Split {
         sides: [left, right],
         keys,
+        hashed,
         renamed,
         residual,
         joined,
@@ -532,6 +562,7 @@ fn producer(
 fn sent_by_key(
     scan: &mut NodeProgram,
     sent: &[u32],
+    keys: &[u32],
     tasks: u32,
     start: usize,
     side: usize,
@@ -543,7 +574,7 @@ fn sent_by_key(
         columns: sent.to_vec(),
         top_k: None,
         send: RowSend::Hash {
-            keys: sent[..1].to_vec(),
+            keys: keys.to_vec(),
             partitions: tasks,
         },
     };

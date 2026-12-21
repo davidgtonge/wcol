@@ -19,7 +19,7 @@ use wcol_data::{emptied_views, OwnedWcolBatch, RowBatchWcsIngress, WcolBatch, Wc
 use wcol_predicate::Predicate;
 
 use super::program::{JoinKind, JoinProgram, KeyPair, Renamed};
-use super::table::{int_keys, no_rows, table_bytes, BuildTable};
+use super::table::{no_rows, table_bytes, BuildTable, Keys, KEY_PART_BYTES};
 use crate::kernels::compute::{Computing, Limits};
 use crate::kernels::filter::BatchFilter;
 use crate::program::compute::Computed;
@@ -48,7 +48,7 @@ pub enum JoinAction {
 
 pub struct JoinTask {
     kind: JoinKind,
-    key: KeyPair,
+    key: Vec<KeyPair>,
     /// Each side's columns, numbered in the joined rows: build, probe.
     sides: [Vec<Renamed>; 2],
     batch_rows: usize,
@@ -99,8 +99,8 @@ enum Build {
 /// which rows a pair has matched.
 struct Probe {
     batch: OwnedWcolBatch,
-    keys: Vec<i64>,
-    /// Each row's hash; `None` for a NULL key, which matches nothing.
+    keys: Keys,
+    /// Each row's hash; `None` for a key that matches nothing.
     hashes: Vec<Option<u64>>,
     row: usize,
     /// The row's chain position to go on from; `None` before its chain starts.
@@ -138,7 +138,8 @@ const _: fn() = || {
 impl JoinTask {
     /// Open `program`, its output ports' slots `slot_bytes` each.
     pub fn open(program: &JoinProgram, slot_bytes: usize) -> WcolResult<Self> {
-        let key = program.key()?;
+        let key = program.keys()?.to_vec();
+        let parts = |side: fn(&KeyPair) -> u32| key.iter().map(side).collect::<Vec<_>>();
         let catalog = &program.catalog;
         let batch_rows = (program.batch_rows as usize).max(1);
         let output = Output::open(&program.output, catalog, slot_bytes, batch_rows, 0, None)
@@ -163,6 +164,8 @@ impl JoinTask {
         };
         Ok(Self {
             kind: program.kind,
+            build_hashes: RowHashes::new(&parts(|pair| pair.build), catalog)?,
+            probe_hashes: RowHashes::new(&parts(|pair| pair.probe), catalog)?,
             key,
             sides: program.sides.clone(),
             batch_rows,
@@ -176,8 +179,6 @@ impl JoinTask {
             joined: None,
             paired: None,
             kept: None,
-            build_hashes: RowHashes::new(&[key.build], catalog)?,
-            probe_hashes: RowHashes::new(&[key.probe], catalog)?,
             computing,
             residual,
             filter,
@@ -219,7 +220,8 @@ impl JoinTask {
             // Room for the rows copied once more and the table over them, before either.
             let held: usize = chunks.iter().map(OwnedWcolBatch::heap_bytes).sum();
             let rows: usize = chunks.iter().map(OwnedWcolBatch::row_count).sum();
-            let needs = held.saturating_mul(2).saturating_add(table_bytes(rows));
+            let table = table_bytes(rows, self.key.len(), held);
+            let needs = held.saturating_mul(2).saturating_add(table);
             if needs > self.room.bytes() {
                 self.room.ask(needs);
                 return Ok(JoinAction::Grow);
@@ -230,7 +232,7 @@ impl JoinTask {
             }
             let rows = OwnedWcolBatch::concat(&chunks.iter().collect::<Vec<_>>())?;
             drop(chunks);
-            let table = BuildTable::new(rows, self.key.build, &mut self.build_hashes)?;
+            let table = BuildTable::new(rows, &self.key, &mut self.build_hashes)?;
             self.build = Build::Table(table);
             return Ok(JoinAction::Progress);
         }
@@ -334,7 +336,8 @@ impl JoinTask {
             .collect();
         if port >= self.build_ports {
             self.scopes.rescope(port, &mut rows)?;
-            rows.expand_dicts(&[self.key.probe])?;
+            let key: Vec<u32> = self.key.iter().map(|pair| pair.probe).collect();
+            rows.expand_dicts(&key)?;
             if selected.len() < rows.row_count() {
                 let mut views = Vec::new();
                 let mut kept = OwnedWcolBatch::empty();
@@ -359,7 +362,7 @@ impl JoinTask {
         Ok(())
     }
 
-    /// `batch` to probe: each row's key and its hash, a NULL key's none.
+    /// `batch` to probe: each row's key and its hash, none for a key that matches nothing.
     fn start_probe(&mut self, batch: OwnedWcolBatch) -> WcolResult<Option<Probe>> {
         if batch.row_count() == 0 {
             return Ok(None);
@@ -367,9 +370,10 @@ impl JoinTask {
         let (keys, hashes) = {
             let mut views = Vec::new();
             let view = batch.view_with(&mut views);
-            let (keys, present) = int_keys(&view, self.key.probe)?;
+            let parts = self.key.iter().map(|pair| (pair.probe, pair.null_safe));
+            let keys = Keys::new(&view, parts)?;
             let rows: Vec<u32> = (0..view.row_count as u32)
-                .filter(|&row| present[row as usize])
+                .filter(|&row| keys.present[row as usize])
                 .collect();
             let mut hashes = vec![None; view.row_count];
             for (&row, &hash) in rows.iter().zip(self.probe_hashes.hash(&view, &rows)?) {
@@ -395,7 +399,7 @@ impl JoinTask {
         let (Some(probe), Build::Table(table)) = (self.probe.as_mut(), &self.build) else {
             return Err("a probe with no table".into());
         };
-        let rows = probe.keys.len();
+        let rows = probe.batch.row_count();
         let once = matches!(self.kind, JoinKind::Semi | JoinKind::Anti);
         let (mut probe_rows, mut build_rows) = (Vec::new(), Vec::new());
         let paired = probe.unmatched.is_none();
@@ -411,7 +415,8 @@ impl JoinTask {
                         }
                     };
                     let at = probe.at.unwrap_or_else(|| table.start(hash));
-                    let Some((build, after)) = table.next_match(at, hash, probe.keys[row]) else {
+                    let Some((build, after)) = table.next_match(at, hash, probe.keys.get(row))
+                    else {
                         probe.next_row();
                         continue;
                     };
@@ -603,6 +608,8 @@ pub fn task_bytes(
         Some(filter(&program.filter) + filter(&program.residual)),
         // Its kept mask, a probe batch's matched flags and a batch's pairs' probe rows.
         Some(words_for(batch_rows) * size_of::<u32>() + batch_rows * (1 + size_of::<usize>())),
+        // A probe batch's keys, a text part's bytes within its rows'.
+        Some(batch_rows * (program.keys.len() * KEY_PART_BYTES + size_of::<usize>() + 1)),
         rows_bytes(2, 2 * batch_rows, columns),
         Some(2 * batch_rows * combine::ROW_HASH_BYTES),
         Some(BUILD_FLOOR_BYTES),

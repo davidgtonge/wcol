@@ -9,6 +9,7 @@ const SIZED: ScannerSettings = ScannerSettings {
     dictionary_bytes: 2 << 20,
     string_bytes: 3 << 20,
     window: 4,
+    reads: 4,
     read_bytes: 5 << 20,
     gap_bytes: 6 << 10,
 };

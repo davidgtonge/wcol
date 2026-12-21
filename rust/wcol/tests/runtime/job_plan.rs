@@ -977,6 +977,24 @@ fn read_back_keeps_groups_at_their_bounds() {
     }
 }
 
+/// A read-back's graph has no reducers, so its scans share all of a host's memory but what its
+/// root holds, not an aggregate's five eighths. On the sample within 128 MiB on one thread,
+/// Q23's read-back gave the group holding Referer, whose page is its 10.7 MB chunk, 15 MB for
+/// two such pages, and it failed when the second came (`PageTooLarge`).
+#[test]
+fn a_read_back_gives_its_scans_the_memory_no_reducer_takes() {
+    let run = FileRun {
+        table: "t",
+        types: &[],
+        batch_rows: LATE_BATCH_ROWS,
+        nodes: 1,
+        executor: Threads::new(1).into(),
+        budget: Some(128 << 20),
+    };
+    let answer = table_answer(&hits_subset_path(), Q23, &run).unwrap_or_else(|err| panic!("{err}"));
+    assert_q23_rows(&answer);
+}
+
 /// Q23's read-back on `footer` within `memory` bytes, its ten picks in row groups
 /// `row_group(index)`.
 fn q23_read_back(

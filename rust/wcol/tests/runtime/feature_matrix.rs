@@ -66,10 +66,6 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
             "A36", "A46", "A47", "A51", "S18",
         ],
     ),
-    (
-        "COUNT(DISTINCT) of more than one column",
-        &["A06", "A08", "A09", "A49", "Ra075", "Rb032", "Rb051"],
-    ),
     ("approx_count_distinct of text", &["A25", "A25b", "A25d"]),
     ("a constant or NULL selected", &["E09", "T12", "S19"]),
     (
@@ -157,8 +153,8 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
          above",
         &[
             "Ra001", "Ra003", "Ra004", "Ra009", "Ra011", "Ra013", "Ra015", "Ra021", "Ra029",
-            "Ra036", "Ra046", "Ra053", "Ra056", "Ra058", "Ra062", "Ra067", "Ra071", "Ra074",
-            "Ra076", "Ra079", "Ra080", "Ra087", "Ra091", "Rb001", "Rb005",
+            "Ra036", "Ra053", "Ra056", "Ra058", "Ra062", "Ra067", "Ra071", "Ra074", "Ra076",
+            "Ra079", "Ra087", "Ra091", "Rb001", "Rb005",
             "Rb008", "Rb009", "Rb013", "Rb018", "Rb019", "Rb022", "Rb027", "Rb030", "Rb033",
             "Rb034", "Rb048", "Rb054", "Rb058", "Rb069", "Rb075", "Rb076", "Rb086", "Rb095",
         ],
@@ -167,7 +163,7 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
         "randomized ClickBench queries with UNION, INTERSECT or EXCEPT, besides the above",
         &[
             "Ra010", "Ra012", "Ra025", "Ra050", "Ra066", "Ra082", "Ra088", "Ra098", "Rb003",
-            "Rb007", "Rb012", "Rb029", "Rb040", "Rb056", "Rb067", "Rb087", "Rb092", "Rb098",
+            "Rb007", "Rb012", "Rb029", "Rb056", "Rb067", "Rb087", "Rb092", "Rb098",
         ],
     ),
 ];

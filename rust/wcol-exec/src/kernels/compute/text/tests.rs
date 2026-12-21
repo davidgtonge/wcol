@@ -28,7 +28,7 @@ fn regexp(pattern: &str, replacement: &str) -> TextMap {
 fn replaced_text(pattern: &str, replacement: &str, value: &str) -> String {
     let mut replace = Replace::new(pattern, replacement).unwrap();
     let mut out = Vec::new();
-    replace.replace_into(value, &mut out);
+    replace.replace_into(value.as_bytes(), &mut out);
     String::from_utf8(out).unwrap()
 }
 
@@ -101,16 +101,17 @@ fn ignoring_case_folds_unicode_simple_case() {
 }
 
 /// A value longer than the backtracker's visited set holds goes to the PikeVM, with the same
-/// match.
+/// match: for a pattern without a byte plan, which searches values of any length itself.
 #[test]
 fn a_long_value_matches_as_a_short_one_does() {
-    let mut replace = Replace::new(HOST, r"\1").unwrap();
+    let mut replace = Replace::new(&HOST[1..], r"\1").unwrap();
+    assert!(!replace.regex.planned() && Replace::new(HOST, "").unwrap().regex.planned());
     let longest = replace.regex.backtracker.max_haystack_len();
     for len in [longest - 1, longest, longest + 1, 8 * longest] {
         let value = format!("https://www.example.com/{}", "a".repeat(len - 24));
         assert_eq!(value.len(), len);
         let mut out = Vec::new();
-        replace.replace_into(&value, &mut out);
+        replace.replace_into(value.as_bytes(), &mut out);
         assert_eq!(out, b"example.com", "{len}");
     }
 }
@@ -174,8 +175,8 @@ fn a_trailing_dot_star_end_matches_as_stepping_through_it_does() {
             (Regex::new(pattern).unwrap(), Regex::new(&stepping).unwrap());
         for value in values {
             let (mut a, mut b) = (Vec::new(), Vec::new());
-            trimmed.replace_into(value, &mut a);
-            stepped.replace_into(value, &mut b);
+            trimmed.replace_into(value.as_bytes(), &mut a);
+            stepped.replace_into(value.as_bytes(), &mut b);
             assert_eq!(a, b, "{pattern} on {value:?}");
             let matched = found.is_match(value.as_bytes());
             assert_eq!(
@@ -228,7 +229,7 @@ fn a_pattern_holds_within_its_bound() {
         let longest = replace.regex.backtracker.max_haystack_len();
         assert_eq!(longest, 8 * VISITED_BYTES / backtracked - 1, "{pattern}");
         for len in [longest, 4 * longest] {
-            assert_eq!(replace.find(&"a".repeat(len)), None);
+            assert_eq!(replace.find("a".repeat(len).as_bytes()), None);
             // With no match the stack is empty: the visited set alone.
             assert!(replace.regex.backtracker_cache.memory_usage() <= VISITED_BYTES);
             assert!(replace.regex.pikevm_cache.memory_usage() <= 512 * states);
@@ -249,7 +250,7 @@ fn a_replacement_writes_within_its_growth() {
         let mut replace = Replace::new(pattern, replacement).unwrap();
         for value in ["", "a", "aaaa", "http://www.x.org/y", "ab\nab"] {
             let mut out = Vec::new();
-            replace.replace_into(value, &mut out);
+            replace.replace_into(value.as_bytes(), &mut out);
             let most = Growth::of(&regexp(pattern, replacement))
                 .most(value.len(), 1)
                 .unwrap();
@@ -522,9 +523,32 @@ fn a_pattern_past_its_bounds_is_refused() {
     assert!(Replace::new("a{1000}b{1000}", "").is_err());
 }
 
+/// A replacement maps bytes as they are, as LIKE matches them, where the maps that read code
+/// points refuse text that is not UTF-8. A byte that is no code point's ends the automata's
+/// match of a class, and the byte plan takes it where its class takes every byte past ASCII.
+#[test]
+fn a_replacement_maps_text_that_is_not_utf8() {
+    let mapped = |map: &TextMap, value: &[u8]| {
+        let mut out = Vec::new();
+        Map::new(map)
+            .unwrap()
+            .map_into(value, &mut out)
+            .map(|()| out)
+    };
+    let (planned, automata) = (regexp(HOST, r"\1"), regexp(&HOST[1..], r"\1"));
+    let value = b"http://\xFFa/\xFE";
+    assert_eq!(mapped(&planned, value).unwrap(), b"\xFFa");
+    assert_eq!(mapped(&automata, value).unwrap(), value);
+    assert_eq!(mapped(&automata, b"http://a/\xFE").unwrap(), b"a");
+    assert!(mapped(&TextMap::Lower, value).is_err());
+}
+
 fn map_text(map: &TextMap, value: &str) -> String {
     let mut out = Vec::new();
-    Map::new(map).unwrap().map_into(value, &mut out);
+    Map::new(map)
+        .unwrap()
+        .map_into(value.as_bytes(), &mut out)
+        .unwrap();
     String::from_utf8(out).unwrap()
 }
 

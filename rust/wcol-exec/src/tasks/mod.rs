@@ -4,6 +4,7 @@
 pub mod finalise;
 #[cfg(feature = "kmeans")]
 pub mod iterative;
+pub mod join;
 pub(crate) mod output;
 pub mod page_copy;
 pub mod reduce;

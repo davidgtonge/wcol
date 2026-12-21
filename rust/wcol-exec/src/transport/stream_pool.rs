@@ -2,12 +2,13 @@
 //! backed by one bounded egress buffer per logical output port.
 
 use crate::program::stream_program::{
-    plan_operator, OP_FINALISE, OP_HASH_REDUCER, OP_PAGE_COMPACT, OP_SCAN,
+    plan_operator, OP_FINALISE, OP_HASH_REDUCER, OP_JOIN, OP_PAGE_COMPACT, OP_SCAN,
 };
 use crate::program::types::CLAIM_TICKETS;
 use crate::tasks::finalise::{
     decode_finalise_program, FinaliseError, FinaliseTask, Input, Rows, Streamed, Tail,
 };
+use crate::tasks::join::{decode_join_program, JoinAction, JoinTask};
 use crate::tasks::page_copy::program::decode_page_copy;
 use crate::tasks::page_copy::PageCopy;
 use crate::tasks::reduce::ReduceTask;
@@ -208,6 +209,21 @@ enum Driver {
     Scan(Box<Reading<ScanTask>>),
     /// The Parquet concat: the file's bytes leave on output port 0.
     PageCopy(Box<Reading<PageCopy>>),
+    /// A join task: its build ports to their ends, then its probe ports.
+    Join(Box<Joining>),
+}
+
+/// A join task, and whether it has finished.
+struct Joining {
+    task: JoinTask,
+    finished: bool,
+}
+
+/// What writing a port did: moved bytes on, or found no room for them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Wrote {
+    Moved,
+    Blocked,
 }
 
 /// A task that reads from the host and writes to its output ports, stepped by
@@ -374,6 +390,33 @@ impl StreamPoolSession {
                 Driver::Scan(Reading::new(task)),
             );
         }
+        if op == OP_JOIN {
+            let program = decode_join_program(&mut body)?;
+            if program.input_ports() != input_ports {
+                return Err(WcolError::from(format!(
+                    "the join reads {} ports but the pool has {input_ports} input ports",
+                    program.input_ports()
+                )));
+            }
+            let task = JoinTask::open(&program, output_bytes as usize)?;
+            if task.ports() > output_ports {
+                return Err(WcolError::from(format!(
+                    "the join writes {} ports but the pool has {output_ports} output ports",
+                    task.ports()
+                )));
+            }
+            let joining = Joining {
+                task,
+                finished: false,
+            };
+            return Self::open(
+                input_ports,
+                output_ports,
+                input_bytes,
+                output_bytes,
+                Driver::Join(Box::new(joining)),
+            );
+        }
         if op == OP_PAGE_COMPACT {
             if output_ports == 0 {
                 return Err(WcolError::from("a page copy needs an output port"));
@@ -469,7 +512,7 @@ impl StreamPoolSession {
                 Input::Stream(s) => stream::carried(&s.stream),
                 Input::Rows(r) => r.copied(),
             },
-            Driver::Echo { .. } | Driver::Scan(_) | Driver::PageCopy(_) => 0,
+            Driver::Echo { .. } | Driver::Scan(_) | Driver::PageCopy(_) | Driver::Join(_) => 0,
         }
     }
 
@@ -640,6 +683,7 @@ impl StreamPoolSession {
             Driver::Finalise(f) => u32::from(f.finished()),
             Driver::Scan(scan) => u32::from(scan.finished),
             Driver::PageCopy(copy) => u32::from(copy.finished),
+            Driver::Join(join) => u32::from(join.finished),
         }
     }
 
@@ -727,7 +771,7 @@ impl StreamPoolSession {
         // The ports the step wrote, or would have: a reducer's and a finaliser's, port 0.
         let mut touched: Ports = match self.driver {
             Driver::Reduce(_) | Driver::Finalise(_) => 1,
-            Driver::Echo { .. } | Driver::Scan(_) | Driver::PageCopy(_) => 0,
+            Driver::Echo { .. } | Driver::Scan(_) | Driver::PageCopy(_) | Driver::Join(_) => 0,
         };
         let (processed, spill_exec) = match &mut self.driver {
             Driver::Echo { cursor } => (
@@ -774,6 +818,17 @@ impl StreamPoolSession {
                     &mut touched,
                 ),
                 false,
+            ),
+            Driver::Join(join) => (
+                Self::step_join_ports(
+                    &mut self.inputs,
+                    &mut self.outputs,
+                    &mut self.error,
+                    join,
+                    max_work,
+                    &mut touched,
+                ),
+                join.task.growth().is_some(),
             ),
         };
         // A finished scan's resident k-means runs the command its host queued, then parks.
@@ -827,6 +882,7 @@ impl StreamPoolSession {
             Driver::Finalise(f) => f.finished(),
             Driver::Scan(scan) => scan.finished,
             Driver::PageCopy(copy) => copy.finished,
+            Driver::Join(join) => join.finished,
         }
     }
 
@@ -1233,39 +1289,10 @@ impl StreamPoolSession {
                     work += 1;
                 }
                 TaskAction::Write { port } => {
-                    let Some(out) = outputs.get_mut(port as usize) else {
-                        *error = Some(WcolError::from(format!(
-                            "the task writes port {port}, which the pool lacks"
-                        )));
-                        break;
-                    };
-                    *touched |= 1 << port;
-                    let written = out.len;
-                    let Some(room) = out.room().filter(|room| !room.is_empty()) else {
-                        break;
-                    };
-                    match reading.task.write(port, room) {
-                        // A frame that may not fit what is left goes in the next slot, as
-                        // the reducer's do.
-                        Ok(Written::Bytes(0)) if written > 0 => {
-                            out.full = true;
-                            break;
-                        }
-                        Ok(Written::Bytes(0)) => {
-                            *error =
-                                Some(WcolError::from("the task wrote nothing to an empty slot"));
-                            break;
-                        }
-                        Ok(Written::Bytes(n)) => {
-                            out.len += n;
-                            work += 1;
-                        }
-                        // The slot keeps the frame open in it, after what it holds, so it
-                        // is not published until the frame closes.
-                        Ok(Written::Held) => {
-                            *touched &= !(1 << port);
-                            work += 1;
-                        }
+                    let task = &mut reading.task;
+                    match Self::write_port(outputs, touched, port, |out| task.write(port, out)) {
+                        Ok(Wrote::Moved) => work += 1,
+                        Ok(Wrote::Blocked) => break,
                         Err(err) => {
                             *error = Some(err);
                             break;
@@ -1281,11 +1308,106 @@ impl StreamPoolSession {
         work
     }
 
+    /// Write what the task's `write` puts in `port`'s slot: frames packed while they fit, and
+    /// a frame that may not fit what is left in the next slot, as the reducer's are.
+    fn write_port(
+        outputs: &mut [OutPort],
+        touched: &mut Ports,
+        port: u32,
+        write: impl FnOnce(&mut [u8]) -> WcolResult<Written>,
+    ) -> WcolResult<Wrote> {
+        let Some(out) = outputs.get_mut(port as usize) else {
+            return Err(WcolError::from(format!(
+                "the task writes port {port}, which the pool lacks"
+            )));
+        };
+        *touched |= 1 << port;
+        let written = out.len;
+        let Some(room) = out.room().filter(|room| !room.is_empty()) else {
+            return Ok(Wrote::Blocked);
+        };
+        match write(room)? {
+            Written::Bytes(0) if written > 0 => {
+                out.full = true;
+                Ok(Wrote::Blocked)
+            }
+            Written::Bytes(0) => Err(WcolError::from("the task wrote nothing to an empty slot")),
+            Written::Bytes(n) => {
+                out.len += n;
+                Ok(Wrote::Moved)
+            }
+            // The slot keeps the frame open in it, after what it holds, so it is not published
+            // until the frame closes.
+            Written::Held => {
+                *touched &= !(1 << port);
+                Ok(Wrote::Moved)
+            }
+        }
+    }
+
+    /// Step the join task until it waits on the host: for input none of the ports it reads
+    /// has, room in a port's slot, or a growth. It reads only its build ports until they have
+    /// all ended: its probe ports' slots stay full, which holds the probe producers back.
+    fn step_join_ports(
+        inputs: &mut [InPort],
+        outputs: &mut [OutPort],
+        error: &mut Option<WcolError>,
+        join: &mut Joining,
+        max_work: u32,
+        touched: &mut Ports,
+    ) -> u32 {
+        let mut work = 0;
+        while work < max_work && !join.finished && error.is_none() {
+            let moved = match join.task.step() {
+                Ok(JoinAction::Write { port }) => {
+                    let task = &mut join.task;
+                    Self::write_port(outputs, touched, port, |out| task.write(port, out))
+                        .map(|wrote| wrote == Wrote::Moved)
+                }
+                Ok(JoinAction::Input) => Self::feed_join(inputs, &mut join.task),
+                Ok(JoinAction::Progress) => Ok(true),
+                Ok(JoinAction::Grow) => Ok(false),
+                Ok(JoinAction::Finished) => {
+                    join.finished = true;
+                    Ok(true)
+                }
+                Err(err) => Err(err),
+            };
+            match moved {
+                Ok(true) => work += 1,
+                Ok(false) => break,
+                Err(err) => *error = Some(err),
+            }
+        }
+        work
+    }
+
+    /// The next slot's bytes, or end, of a port the join task reads now: whether there was
+    /// any.
+    fn feed_join(inputs: &mut [InPort], task: &mut JoinTask) -> WcolResult<bool> {
+        for port in task.input_ports() {
+            let input = &mut inputs[port];
+            if let Slot::Full(buf, len, _) = &input.slot {
+                task.feed(port, &buf[..*len])?;
+                input.release();
+                return Ok(true);
+            }
+            if input.ended && !input.end_notified {
+                input.end_notified = true;
+                task.end(port)?;
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     pub fn read_at(&self) -> (u32, u16, u64, u32) {
         match &self.driver {
             Driver::Scan(scan) => scan.read_at,
             Driver::PageCopy(copy) => copy.read_at,
-            Driver::Echo { .. } | Driver::Reduce(_) | Driver::Finalise(_) => (0, 0, 0, 0),
+            Driver::Echo { .. } | Driver::Reduce(_) | Driver::Finalise(_) | Driver::Join(_) => {
+                (0, 0, 0, 0)
+            }
         }
     }
 
@@ -1382,7 +1504,7 @@ impl StreamPoolSession {
         match &mut self.driver {
             Driver::Scan(scan) => scan.read_at = (0, 0, 0, 0),
             Driver::PageCopy(copy) => copy.read_at = (0, 0, 0, 0),
-            Driver::Echo { .. } | Driver::Reduce(_) | Driver::Finalise(_) => {}
+            Driver::Echo { .. } | Driver::Reduce(_) | Driver::Finalise(_) | Driver::Join(_) => {}
         }
     }
 
@@ -1394,7 +1516,7 @@ impl StreamPoolSession {
                 Input::Merge(m) => Some(&m.reduce),
                 Input::Stream(_) | Input::Rows(_) => None,
             },
-            Driver::Echo { .. } | Driver::Scan(_) | Driver::PageCopy(_) => None,
+            Driver::Echo { .. } | Driver::Scan(_) | Driver::PageCopy(_) | Driver::Join(_) => None,
         }
     }
 
@@ -1405,7 +1527,7 @@ impl StreamPoolSession {
                 Input::Merge(m) => Some(&mut m.reduce),
                 Input::Stream(_) | Input::Rows(_) => None,
             },
-            Driver::Echo { .. } | Driver::Scan(_) | Driver::PageCopy(_) => None,
+            Driver::Echo { .. } | Driver::Scan(_) | Driver::PageCopy(_) | Driver::Join(_) => None,
         }
     }
 
@@ -1419,6 +1541,7 @@ impl StreamPoolSession {
                 Input::Merge(m) => m.growth(),
                 Input::Stream(_) => None,
             },
+            Driver::Join(join) => join.task.growth(),
             Driver::Echo { .. } | Driver::Reduce(_) | Driver::PageCopy(_) => None,
         }
     }
@@ -1474,6 +1597,7 @@ impl StreamPoolSession {
                 Input::Rows(rows) => rows.grown(ok).map_err(WcolError::from),
                 Input::Stream(_) => Err(no_spill()),
             },
+            Driver::Join(join) => join.task.grown(ok),
             Driver::Echo { .. } | Driver::PageCopy(_) => Err(no_spill()),
         }
     }

@@ -247,12 +247,12 @@
     "instructions": 26715550
   },
   "Q32 shared": {
-    "peak_bytes": 23337244,
-    "allocations": 5836,
+    "peak_bytes": 23337412,
+    "allocations": 5206,
     "reserved_peak_bytes": 30798935,
-    "grants": 32,
+    "grants": 36,
     "refusals": 0,
-    "spilled_bytes": 3677595,
+    "spilled_bytes": 2749924,
     "spill_runs": 24,
     "partitions_rebuilt": 64,
     "spill_read_bytes": 11047936,
@@ -263,7 +263,7 @@
     "keys_hashed": 341832,
     "frame_bytes": 27290425,
     "host_copy_bytes": 0,
-    "instructions": 1862324796
+    "instructions": 1863485544
   },
   "A3 shared": {
     "peak_bytes": 9035982,

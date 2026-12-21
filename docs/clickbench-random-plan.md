@@ -60,16 +60,16 @@ Everything below is in the `random/` folder of `ClickHouse/ClickBench`. Pin comm
 
 ## Where WCOL is today (origin/main `a289c3b6`, plus draft PR #62)
 
-- **The ClickBench entry** is draft PR #62, branch `clickbench-entry`, head `66305d2a`, folder `clickbench/wcol/`. Its dry run answered 43 of 43 on x86-64 and arm64.
+- **The ClickBench entry** is draft PR #62, branch `clickbench-entry`, head `cd7731b1`, folder `clickbench/wcol/`. Its dry run answered 43 of 43 on x86-64 and arm64.
   - Its `query` runs `native_run hits.parquet "$query"`, a fresh process per query.
-  - On that branch, `native_run` with no `--memory` takes three quarters of physical memory as its budget.
+  - On that branch, `native_run` with no `--memory` takes three quarters of the memory it may use (physical memory, or the cgroup's `memory.max` where less), or all but 1 GiB of it above 4 GiB.
 - **Answers are cut at 100,000 rows.** That's `ROW_CAP` in `rust/wcol/src/bin/native_run.rs`. The answer is then marked truncated. The harness wants the whole answer.
 - **Output is JSON.** Nobody has tested whether `validate.py` accepts it.
 - **Dates and times print as integers.** The entry reads EventDate as a day number and EventTime as epoch seconds, and prints them that way (`clickbench/wcol/README.md`). ClickHouse prints real dates and times, so any random query that outputs one is graded wrong.
   - WCOL can already type these columns. A job's source takes `"types": {"EventDate": "DATE", "EventTime": "TIMESTAMP_S"}`, parsed at `rust/wcol-plan/src/plan/job.rs:292` and applied in `typed_footer` in `job_plan.rs`.
   - The feature-matrix test reads `hits` this way (`CLICKBENCH_TYPES` in `rust/wcol/tests/runtime/feature_matrix.rs`). `native_run` has no flag for it yet.
 - **`length` counts characters,** while ClickHouse counts bytes. Random queries using `length` on non-ASCII text may be graded wrong. Report how many; don't change it.
-- **Memory:** four processes at once would each take three quarters of RAM. If the kernel kills one, bash prints "Killed", which matches the crash pattern.
+- **Memory:** four processes at once would each take the entry's whole default budget. If the kernel kills one, bash prints "Killed", which matches the crash pattern.
 - **Spill and step-table folders** are named with the process id, so concurrent processes don't collide:
   - `rust/wcol/src/run_native/spill.rs`: `wcol-native-spill-<pid>-<run>` under `TMPDIR`;
   - `rust/wcol/src/native_job.rs`: `wcol-native-steps-<pid>-<job>`.
@@ -128,7 +128,8 @@ On branch `clickbench-random`, add `clickbench/wcol/random/`. It mirrors what wo
 
 **`query`** keeps the same contract as the entry's `query`, and:
 
-- **Memory:** sets the budget to three quarters of available memory, divided by the number of workers.
+- **Memory:** sets each process's budget to `max(¾·L', L' − 1 GiB) / W`, where `W` is the number of workers, `L` the available memory and `L' = L − W·128 MiB`.
+  - It is the entry's rule (three quarters up to 4 GiB, all but 1 GiB above) after 128 MiB a process for what no budget counts: on the Hetzner grid that was 66–125 MiB over the budget at 512 MiB–1 GiB on one core. On ClickBench's 32 GiB that gives each of 4 processes 7.625 GiB.
   - Available memory is the smaller of physical memory and the cgroup's `memory.max`, so the Hetzner rehearsal behaves like ClickBench's machine.
   - The workers come from `RANDOM_PARALLEL_QUERIES` if the harness exports it, else 4, its default. Check whether `run-system.sh` exports it.
 - **Spill location:** sets `TMPDIR` to a folder on the data disk, beside `hits.parquet`, never `/tmp`.

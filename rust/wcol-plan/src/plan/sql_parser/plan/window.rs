@@ -9,11 +9,12 @@
 use super::super::{AggFn, Expr, FrameBound, Window, WindowFrame};
 use super::{output_name, Columns, PlanError};
 use wcol_data::catalog::ColumnKind;
+use wcol_exec::program::compute::Type;
 use wcol_exec::program::types::{self, AggKind, Frame, SortKey, SortTarget, WindowFunction};
 use wcol_exec::tasks::finalise::json::Print;
 
-const FUNCTIONS: &str =
-    "a window function other than ROW_NUMBER(), RANK(), DENSE_RANK(), COUNT, SUM and AVG";
+const FUNCTIONS: &str = "a window function other than ROW_NUMBER(), RANK(), DENSE_RANK(), LAG, \
+     LEAD, COUNT, SUM and AVG";
 
 /// `window`, in a row query of `cols`, as a column its rows gain: the caller numbers it, after
 /// every column the query computes.
@@ -21,20 +22,33 @@ pub(super) fn plan_window(
     window: &Window<'_>,
     cols: &mut Columns<'_, '_>,
 ) -> Result<types::Window, PlanError> {
-    let function = match &window.function {
-        Expr::Call { name, args } if args.is_empty() => {
-            match name.0.to_ascii_lowercase().as_str() {
-                "row_number" => WindowFunction::RowNumber,
-                "rank" => WindowFunction::Rank,
-                "dense_rank" => WindowFunction::DenseRank,
-                _ => return Err(PlanError::Unsupported(FUNCTIONS)),
-            }
-        }
-        Expr::Agg {
-            func,
-            distinct: false,
-            arg,
-        } => {
+    let function = match (&window.function, one_row_before(window.frame)) {
+        // A LAG or LEAD takes no frame, as SQL ignores one.
+        (Expr::Call { name, args }, _) => match (name.0.to_ascii_lowercase().as_str(), &args[..]) {
+            ("row_number", []) => WindowFunction::RowNumber,
+            ("rank", []) => WindowFunction::Rank,
+            ("dense_rank", []) => WindowFunction::DenseRank,
+            ("lag", [arg, offset @ ..]) => shift(arg, -rows(offset)?, false, cols)?,
+            ("lead", [arg, offset @ ..]) => shift(arg, rows(offset)?, false, cols)?,
+            _ => return Err(PlanError::Unsupported(FUNCTIONS)),
+        },
+        // An aggregate of the one row `k` before is that row's value: LAG's.
+        (
+            Expr::Agg {
+                func: func @ (AggFn::Min | AggFn::Max | AggFn::Sum | AggFn::Avg),
+                distinct: false,
+                arg,
+            },
+            Some(k),
+        ) => shift(arg, -k, *func == AggFn::Avg, cols)?,
+        (
+            Expr::Agg {
+                func,
+                distinct: false,
+                arg,
+            },
+            _,
+        ) => {
             let column = match arg.as_ref() {
                 Expr::Star => None,
                 arg => Some(cols.resolve(arg)?),
@@ -78,6 +92,50 @@ pub(super) fn plan_window(
         partition,
         order: order.collect::<Result<_, PlanError>>()?,
     })
+}
+
+/// `arg`'s value `by` rows on, a plain number's: a float where `float` must be, as an AVG is.
+fn shift(
+    arg: &Expr<'_>,
+    by: i64,
+    float: bool,
+    cols: &mut Columns<'_, '_>,
+) -> Result<WindowFunction, PlanError> {
+    let column = cols.resolve(arg)?;
+    match cols.ty(column) {
+        Some(Type::Float) => {}
+        Some(Type::Int) if !float => {}
+        _ => {
+            return Err(PlanError::Unsupported(
+                "a window LAG or LEAD of a column that is not a plain number, or an AVG of one \
+                 row of an integer",
+            ))
+        }
+    }
+    Ok(WindowFunction::Shift { column, by })
+}
+
+/// A LAG's or LEAD's offset: 1 without one, else a whole number, and no default.
+fn rows(offset: &[Expr<'_>]) -> Result<i64, PlanError> {
+    match offset {
+        [] => Ok(1),
+        [Expr::Int(rows)] if *rows >= 0 => Ok(*rows),
+        _ => Err(PlanError::Unsupported(
+            "a LAG or LEAD but of a whole number of rows, without a default",
+        )),
+    }
+}
+
+/// `k` of a frame of the one row `k` before: `ROWS BETWEEN k PRECEDING AND k PRECEDING`.
+fn one_row_before(frame: Option<WindowFrame>) -> Option<i64> {
+    match frame? {
+        WindowFrame {
+            rows: true,
+            start: FrameBound::Preceding(start),
+            end: FrameBound::Preceding(end),
+        } if start == end => i64::try_from(start).ok(),
+        _ => None,
+    }
 }
 
 /// Where an aggregate's frame ends, when it starts at its partition's first row. Without a

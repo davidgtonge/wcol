@@ -59,7 +59,8 @@ fn window_column(columns: &[PlainCol], rows: &[usize], window: &Window) -> Resul
         WindowFunction::Aggregate {
             column: Some(column),
             ..
-        } => Some(&columns[slot(column)?]),
+        }
+        | WindowFunction::Shift { column, .. } => Some(&columns[slot(column)?]),
         _ => None,
     };
     let mut values = Values::of(window.function, arg, rows.len())?;
@@ -111,6 +112,15 @@ fn window_column(columns: &[PlainCol], rows: &[usize], window: &Window) -> Resul
                     taken = frame_end;
                     values.set_aggregate(at, kind, &frame);
                 }
+                WindowFunction::Shift { by, .. } => {
+                    let to = (k as i64)
+                        .checked_add(by)
+                        .and_then(|to| usize::try_from(to).ok());
+                    if let (Some(to), Some(arg)) = (to.filter(|to| (start..end).contains(to)), arg)
+                    {
+                        values.copy(at, arg, rows[sorted[to]]);
+                    }
+                }
             }
         }
         start = end;
@@ -146,7 +156,8 @@ impl Sum {
 }
 
 /// A window's column as it fills: counts and ranks, an integer sum, which may outgrow `i64`,
-/// or a float sum or an average, each with whether a row's frame had a value.
+/// or a float sum or an average, each with whether a row's frame had a value; or another
+/// row's number, with whether it has one.
 enum Values {
     Int(Vec<i64>),
     Wide(Vec<i128>, Vec<u8>),
@@ -156,7 +167,17 @@ enum Values {
 impl Values {
     /// Room for `function`'s value at `rows` rows, `arg` the column it aggregates.
     fn of(function: WindowFunction, arg: Option<&PlainCol>, rows: usize) -> Result<Self, String> {
+        let data = arg.map(|arg| &arg.data);
         let kind = match function {
+            WindowFunction::Shift { .. } => {
+                return match data {
+                    Some(ColData::I64(_) | ColData::Wide(_)) => {
+                        Ok(Self::Wide(vec![0; rows], vec![0; rows]))
+                    }
+                    Some(ColData::F64(_)) => Ok(Self::Float(vec![0.0; rows], vec![0; rows])),
+                    _ => Err("a window LAG or LEAD of a column that is not a number".into()),
+                }
+            }
             WindowFunction::Aggregate { kind, column, .. } => {
                 if (kind == AggKind::CountStar) != column.is_none() {
                     return Err(format!("window {kind:?} with the wrong column"));
@@ -167,7 +188,6 @@ impl Values {
                 AggKind::CountStar
             }
         };
-        let data = arg.map(|arg| &arg.data);
         Ok(match (kind, data) {
             (AggKind::CountStar | AggKind::Count, _) => Self::Int(vec![0; rows]),
             (AggKind::Sum, Some(ColData::I64(_) | ColData::Wide(_))) => {
@@ -206,6 +226,23 @@ impl Values {
                 };
                 presence[at] = present;
             }
+        }
+    }
+
+    /// `arg`'s value at `row` at `at`, as [`Self::of`] made room for it.
+    fn copy(&mut self, at: usize, arg: &PlainCol, row: usize) {
+        let present = arg.nulls[row];
+        match (self, &arg.data) {
+            (Self::Wide(values, presence), ColData::I64(from)) => {
+                (values[at], presence[at]) = (i128::from(from[row]), present)
+            }
+            (Self::Wide(values, presence), ColData::Wide(from)) => {
+                (values[at], presence[at]) = (from[row], present)
+            }
+            (Self::Float(values, presence), ColData::F64(from)) => {
+                (values[at], presence[at]) = (from[row], present)
+            }
+            _ => {}
         }
     }
 

@@ -225,3 +225,39 @@ fn a_sum_of_text_is_refused() {
     let count = aggregate(AggKind::Count, Some(0), Frame::Partition);
     assert_eq!(run(&[rows], window(count, &[], &[])).1, strings(&["1"]));
 }
+
+/// A LAG or LEAD reads the row `k` places back or on in its partition, in the window's order,
+/// ties broken by a second key; NULL past the partition's first or last row, and where that
+/// row's value is NULL.
+#[test]
+fn a_shift_reads_another_row_of_its_partition() {
+    let v: &[Option<i64>] = &[Some(10), Some(20), None, Some(4), Some(1), Some(2), Some(8)];
+    let rows = [batch(&[P, O, v])];
+    let shift = |column, by| {
+        let function = WindowFunction::Shift { column, by };
+        run(
+            &rows,
+            window(function, &[0], &[key(1, false), key(2, true)]),
+        )
+        .1
+    };
+    // By O, then V descending: partition 1 is rows 0, 4, 2 (O 5, 7, 7; V 10, 1, NULL);
+    // partition 2 rows 1, 5 (O 3, NULL); the NULL partition rows 3, 6.
+    assert_eq!(
+        shift(2, -1),
+        strings(&["NULL", "NULL", "1", "NULL", "10", "20", "4"])
+    );
+    assert_eq!(
+        shift(2, 1),
+        strings(&["1", "2", "NULL", "8", "NULL", "NULL", "NULL"])
+    );
+    assert_eq!(
+        shift(1, 2),
+        strings(&["7", "NULL", "NULL", "NULL", "NULL", "NULL", "NULL"])
+    );
+    assert_eq!(
+        shift(1, -2),
+        strings(&["NULL", "NULL", "5", "NULL", "NULL", "NULL", "NULL"])
+    );
+    assert_eq!(shift(1, 0), cells(&rows[0], 1));
+}

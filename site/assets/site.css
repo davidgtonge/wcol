@@ -362,3 +362,7 @@ dl.roles dd {
 @media (prefers-reduced-motion: reduce) {
   * { scroll-behavior: auto !important; }
 }
+
+.doc-body .table-scroll table { margin: 0; }
+.doc-body img { max-width: 100%; height: auto; }
+.doc-body :not(pre) > code { overflow-wrap: anywhere; }

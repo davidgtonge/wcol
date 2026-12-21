@@ -63,17 +63,42 @@ function copyTree(src: string, dest: string, keep: (name: string) => boolean = (
   }
 }
 
-function md(rel: string): string {
+const REPO_BLOB = "https://github.com/davidgtonge/wcol/blob/main/";
+
+/** Where a markdown file's relative link goes on the site: a rendered page's route, a copied
+ *  result under /results/, or else the file on GitHub. */
+function siteLink(fromRel: string, href: string, routes: ReadonlyMap<string, string>): string {
+  if (/^([a-z][a-z0-9+.-]*:|\/|#)/i.test(href)) return href;
+  const [target = "", anchor] = href.split("#");
+  const rel = path.posix.normalize(path.posix.join(path.posix.dirname(fromRel), target));
+  const suffix = anchor ? `#${anchor}` : "";
+  const route = routes.get(rel);
+  if (route) return route + suffix;
+  if (rel.startsWith("docs/results/")) return `/results/${rel.slice("docs/results/".length)}`;
+  return REPO_BLOB + rel + suffix;
+}
+
+function md(rel: string, routes: ReadonlyMap<string, string>): string {
   const full = path.join(ROOT, rel);
   const text = fs.readFileSync(full, "utf8");
   const stripped = text
     .replace(/^# .+\n+/, "")
     .replace(/^<!--\s*area:[^>]*-->\s*\n+/, "");
-  return marked.parse(stripped) as string;
+  const html = marked.parse(stripped) as string;
+  return html
+    .replace(/(href|src)="([^"]*)"/g, (_, attr: string, href: string) => `${attr}="${siteLink(rel, href, routes)}"`)
+    .replaceAll("<table>", '<div class="table-scroll"><table>')
+    .replaceAll("</table>", "</table></div>");
 }
 
-function mdDoc(title: string, route: string, rel: string, parent: { href: string; label: string }): void {
-  writeRoute(route, docPage(title, route, md(rel), parent));
+function mdDoc(
+  title: string,
+  route: string,
+  rel: string,
+  parent: { href: string; label: string },
+  routes: ReadonlyMap<string, string>,
+): void {
+  writeRoute(route, docPage(title, route, md(rel, routes), parent));
 }
 
 /** Production Rust lines, as `npm run loc` counts them. */
@@ -877,17 +902,18 @@ function main() {
   const docsParent = { href: "/docs/", label: "Documentation" };
   const engParent = { href: "/engineering/", label: "Engineering diary" };
 
-  mdDoc("Native multi-core host", "/docs/native-host/", "docs/native-host.md", docsParent);
-  mdDoc("Job API", "/docs/job-api/", "docs/job-api.md", docsParent);
-  mdDoc("Deploy to Cloudflare", "/docs/deploy/", "docs/deploy.md", docsParent);
-  mdDoc("CI", "/docs/ci/", "docs/ci.md", docsParent);
-  mdDoc("Architecture (repository)", "/docs/architecture-repo/", "docs/architecture.md", docsParent);
-  mdDoc("Benchmark notes", "/docs/benchmarks/", "docs/benchmarks.md", docsParent);
-
-  for (const entry of engineeringDocsToRender(engineering)) {
-    if (!entry.rel) continue;
-    mdDoc(entry.title, entry.href, entry.rel, engParent);
-  }
+  const docs: { title: string; route: string; rel: string }[] = [
+    { title: "Native multi-core host", route: "/docs/native-host/", rel: "docs/native-host.md" },
+    { title: "Job API", route: "/docs/job-api/", rel: "docs/job-api.md" },
+    { title: "Deploy to Cloudflare", route: "/docs/deploy/", rel: "docs/deploy.md" },
+    { title: "CI", route: "/docs/ci/", rel: "docs/ci.md" },
+    { title: "Architecture (repository)", route: "/docs/architecture-repo/", rel: "docs/architecture.md" },
+    { title: "Benchmark notes", route: "/docs/benchmarks/", rel: "docs/benchmarks.md" },
+  ];
+  const diary = engineeringDocsToRender(engineering).flatMap((e) => (e.rel ? [{ ...e, rel: e.rel }] : []));
+  const routes = new Map([...docs.map((d) => [d.rel, d.route] as const), ...diary.map((e) => [e.rel, e.href] as const)]);
+  for (const d of docs) mdDoc(d.title, d.route, d.rel, docsParent, routes);
+  for (const e of diary) mdDoc(e.title, e.href, e.rel, engParent, routes);
 
   console.log(
     `wrote ${DIST} (CI ${ci.latest.x86.commit}: x86=${ci.latest.x86.wcolTotal.toFixed(1)}s geomean=${ci.latest.x86.geoMean.toFixed(3)}, arm=${ci.latest.arm?.wcolTotal.toFixed(1)}s geomean=${ci.latest.arm?.geoMean.toFixed(3)}, engineering entries=${engineering.length})`,

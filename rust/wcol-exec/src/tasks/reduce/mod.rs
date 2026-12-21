@@ -65,6 +65,11 @@ const _: () = {
 };
 
 impl ReduceTask {
+    /// The host has `bytes` more for the reducer than it opened with ([`Reducer::raise`]).
+    pub(crate) fn raise(&mut self, bytes: usize) {
+        self.reducer.raise(bytes);
+    }
+
     /// The host has run the spill's operation: answer the reducer operation waiting on it.
     pub(crate) fn complete_spill(&mut self, ok: bool) -> WcolResult<()> {
         let next = self.spill.complete(ok)?;

@@ -136,6 +136,8 @@ pub struct FileRun<'a> {
     pub nodes: u32,
     pub executor: Executor,
     pub budget: Option<u64>,
+    /// The reducers, and window tasks, a job's exchanges fix ([`PlanRequest::hash_reducers`]).
+    pub hash_reducers: Option<u32>,
 }
 
 /// The answer to `sql` over the Parquet file at `path` (table `t`) as `native_run` gives it, or
@@ -149,6 +151,7 @@ pub fn file_answer(path: &Path, sql: &str, batch_rows: u32) -> Result<String, St
         nodes: 1,
         executor: Executor::Single(Order::Tiers),
         budget: Some(FILE_BUDGET),
+        hash_reducers: None,
     };
     table_answer(path, sql, &run).map_err(|err| err.as_str().to_owned())
 }
@@ -188,7 +191,7 @@ pub fn staged_answer(
         body: &body,
         footers: vec![native_job::footer(&file).map_err(|err| planning(err.into()))?],
         min_bytes_per_node: None,
-        hash_reducers: None,
+        hash_reducers: run.hash_reducers,
     };
     let job = native_job::plan(&request).map_err(planning)?;
     let sources = [Source::File(&file)];

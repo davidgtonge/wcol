@@ -203,19 +203,26 @@ fn windows_with_partition_keys_in_common_exchange_on_them() {
     assert!(gathered(shared, &one));
 }
 
-/// A window exchange's tasks: none while the rows fit a gather, then by rows and bytes as an
-/// aggregate's reducers, a power of two within the reducers the plan may have.
+/// A window exchange's tasks: none while the rows fit a gather, then by rows, and by bytes
+/// where the plan sizes each task, a power of two within the reducers the plan may have.
 #[test]
 fn window_tasks_scale_with_rows_and_bytes() {
-    let hash = HashAggregateConfig::default();
-    assert_eq!(window_task_count(500_000, 100, &hash), 1);
+    let planned = HashAggregateConfig::default();
+    assert_eq!(window_task_count(500_000, 100, &planned), 1);
     // 16M rows of 100 bytes: 1.6 GB over 16 MiB targets.
-    assert_eq!(window_task_count(16_000_000, 100, &hash), 128);
+    assert_eq!(window_task_count(16_000_000, 100, &planned), 128);
     // 100M rows of 1 byte: by rows alone, 8 Mi rows a task.
-    assert_eq!(window_task_count(100_000_000, 1, &hash), 16);
+    assert_eq!(window_task_count(100_000_000, 1, &planned), 16);
     let capped = HashAggregateConfig {
         max_reducers: 32,
-        ..hash
+        ..planned.clone()
     };
     assert_eq!(window_task_count(16_000_000, 100, &capped), 32);
+    // Sharing the host's memory, by rows alone.
+    let shared = HashAggregateConfig {
+        tables: Tables::HostShare,
+        ..planned
+    };
+    assert_eq!(window_task_count(16_000_000, 100, &shared), 2);
+    assert_eq!(window_task_count(100_000_000, 100, &shared), 16);
 }

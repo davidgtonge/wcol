@@ -74,16 +74,20 @@ pub(super) fn window_row_bytes(columns: usize, windows: usize) -> u64 {
 }
 
 /// The window tasks for `rows` rows of `row_bytes` each: one, the root, while they fit what
-/// a gather holds ([`GATHER_GROUP_BYTES`]); else enough for each to hold a reducer's target
-/// and ingest a reducer's rows ([`ROWS_PER_REDUCER`]), a power of two, within the reducers
-/// the plan may have.
+/// a gather holds ([`GATHER_GROUP_BYTES`]); else enough for each to ingest a reducer's rows
+/// ([`ROWS_PER_REDUCER`]) and, where the plan sizes each task's memory, to hold a reducer's
+/// target; a power of two, within the reducers the plan may have. Tasks that share their host's
+/// memory, as the native host's do, need no more to fit it: more cost floors, not peak.
 pub fn window_task_count(rows: u64, row_bytes: u64, hash: &HashAggregateConfig) -> u32 {
     let bytes = rows.saturating_mul(row_bytes);
     if bytes <= GATHER_GROUP_BYTES {
         return 1;
     }
     let largest = largest_reducer_count(hash.max_reducers);
-    let memory = bytes.div_ceil(hash.target_group_bytes.max(1));
+    let memory = match hash.tables {
+        Tables::Planned => bytes.div_ceil(hash.target_group_bytes.max(1)),
+        Tables::HostShare => 1,
+    };
     let input = rows.div_ceil(ROWS_PER_REDUCER);
     let need = memory.max(input).next_power_of_two();
     u32::try_from(need).unwrap_or(u32::MAX).min(largest)

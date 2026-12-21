@@ -1,6 +1,6 @@
 #!/bin/bash
 # Reads a SQL query from stdin and runs it with a fresh WCOL process over hits.parquet, on one
-# worker a core, within three quarters of the machine's memory (native_run's defaults).
+# worker a core, within the machine's memory less 1 GiB (native_run's defaults).
 # Stdout: the answer, as JSON. Stderr: the runtime in fractional seconds on the last line, as
 # native_run measures it: from opening the file, through reading and parsing its footer,
 # planning and running, to the answer written. Exit non-zero on error.

@@ -68,7 +68,8 @@ cargo run --release -p wcol --features native --bin native_run -- \
 ```
 
 The query prints JSON and reports elapsed time to stderr, from opening the file through
-flushing the answer. The memory budget defaults to three quarters of physical memory.
+flushing the answer. The memory budget defaults to three quarters of the memory it may use (physical memory, or its
+cgroup's `memory.max` where that is less), or all of it but 1 GiB above 4 GiB.
 See the [native build notes](docs/native-host.md) and [codec support](rust/wcol-parquet/docs/pages-and-codecs.md)
 for older x86-64 Linux CPUs and optional Parquet codecs.
 

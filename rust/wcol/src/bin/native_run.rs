@@ -8,7 +8,7 @@
 //! The query is planned for the native host on at most `--nodes` scans (default: one a worker)
 //! and run on `--threads` workers (default: one a core); `--threads 0` runs the single-thread
 //! executor in tier order. A graph runs within `--memory` bytes (default: three quarters of the
-//! machine's physical memory): refused before any task opens if its tasks' floors exceed it,
+//! memory it may use, or all but 1 GiB past 4 GiB, `budget_of`): refused before any task opens if its tasks' floors exceed it,
 //! and its reducers grow from the rest or spill.
 //!
 //! The answer prints as the JSON a caller gets, and then the time goes to stderr: from opening
@@ -88,9 +88,8 @@ fn parse_args() -> Result<Args, String> {
     })
 }
 
-/// Three quarters of the machine's physical memory: the budget unless `--memory` gives one. The
-/// rest is for what the budget does not count (stacks, the allocator's free pages, the footer),
-/// the page cache that holds the file, and the OS; DuckDB's default `memory_limit` is 80%.
+/// The budget unless `--memory` gives one: `budget_of` the memory this process may use, the
+/// machine's physical memory or its cgroup's `memory.max` where that is less.
 fn default_budget() -> Result<u64, String> {
     // SAFETY: `sysconf` only reads the system's configuration.
     let (pages, page) = unsafe {
@@ -100,9 +99,35 @@ fn default_budget() -> Result<u64, String> {
         )
     };
     match (u64::try_from(pages), u64::try_from(page)) {
-        (Ok(pages), Ok(page)) if pages > 0 && page > 0 => Ok(pages.saturating_mul(page) / 4 * 3),
+        (Ok(pages), Ok(page)) if pages > 0 && page > 0 => {
+            let physical = pages.saturating_mul(page);
+            Ok(budget_of(
+                cgroup_limit().map_or(physical, |limit| limit.min(physical)),
+            ))
+        }
         _ => Err("cannot read the machine's memory: give --memory".into()),
     }
+}
+
+/// Three quarters of `limit`, or all but 1 GiB of it where that is more (past 4 GiB). The rest is
+/// for what the budget does not count (stacks, the allocator's free pages and huge pages, the
+/// footer), the page cache that holds the file, and the OS: under cgroup limits that came to at
+/// most about 125 MiB up to 4 GiB, and huge pages added 100–200 MiB past it, so a fixed 1 GiB
+/// covers a large machine without leaving a quarter of it idle.
+fn budget_of(limit: u64) -> u64 {
+    (limit / 4 * 3).max(limit.saturating_sub(1 << 30))
+}
+
+/// This process's cgroup v2 `memory.max`, if it has one: `None` on cgroup v1, outside Linux, or
+/// where it is `max`.
+fn cgroup_limit() -> Option<u64> {
+    let cgroups = std::fs::read_to_string("/proc/self/cgroup").ok()?;
+    let path = cgroups.lines().find_map(|line| line.strip_prefix("0::"))?;
+    std::fs::read_to_string(format!("/sys/fs/cgroup{path}/memory.max"))
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
 }
 
 /// Run the query and write its answer to `out`, then its time to stderr.
@@ -158,5 +183,22 @@ fn main() {
     if let Err(why) = ran {
         eprintln!("{why}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::budget_of;
+
+    const GIB: u64 = 1 << 30;
+
+    #[test]
+    fn budget_is_three_quarters_up_to_4_gib_then_all_but_1_gib() {
+        assert_eq!(budget_of(GIB), 3 * GIB / 4);
+        assert_eq!(budget_of(2 * GIB), 3 * GIB / 2);
+        assert_eq!(budget_of(4 * GIB), 3 * GIB);
+        assert_eq!(budget_of(8 * GIB), 7 * GIB);
+        assert_eq!(budget_of(32 * GIB), 31 * GIB);
+        assert_eq!(budget_of(0), 0);
     }
 }

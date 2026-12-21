@@ -203,6 +203,7 @@ The user has approved this box (`ssh -o BatchMode=yes cursor-public`, as root) f
    - Use 4 workers, 3 repeats and a 600 s limit, inside one cgroup with a fixed CPU and memory limit. Say which limit.
    - The harness makes its own reference answers.
    - DuckDB is optional, for context.
+   - **Threads per process:** run the suite twice, with `--threads` at cores ÷ 4 and at cores ÷ 2 per process, the same memory rule in both, interleaved by repeat. Over-allocating threads can only slow a run, never crash it, and a strict quarter leaves cores idle whenever fewer than 4 queries are running (the end of the run, a process starting). Report total and penalized time, per-query p50 and p95, and the share of wall time with fewer than 4 queries running. Keep the faster setting as the overlay's default; if they're within 3%, keep cores ÷ 4.
 5. **Standard gap:** run the 43 standard queries, hot (best of tries 2 and 3), for the main WCOL entry and for `clickhouse` (MergeTree), on the standard `hits.parquet`, in the same cgroup. The scaling matrix used `clickhouse-parquet`, so its numbers can't be reused here.
 6. **Grade:** compute the level with `production.py`'s own `check()` on these results. Report:
    - crashes, restarts, timeouts, errors, wrong answers and unsupported queries, each with its query id and the reason;

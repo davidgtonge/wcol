@@ -15,6 +15,8 @@ pub struct PhysicalPlannerConfig {
     /// runs it within a memory budget ([`Self::within`]): a scanner holds less than its own
     /// limit if its scan's floor must.
     pub scans_memory: Option<usize>,
+    /// The memory its host runs each graph within ([`Self::within`]), if it has a budget.
+    pub memory: Option<usize>,
     /// How edges between different slots move.
     pub cross_slot: CrossSlot,
     /// When set, the plan ends in a Parquet sink with this many rows per row group.
@@ -88,6 +90,7 @@ impl Default for PhysicalPlannerConfig {
             // buffering at 32 MiB.
             fetch_depth: 8,
             scans_memory: None,
+            memory: None,
             cross_slot: CrossSlot::DoRpcWcs,
             parquet_row_group_rows: None,
             partition_columns: Vec::new(),
@@ -155,6 +158,7 @@ impl PhysicalPlannerConfig {
         let shards = largest_reducer_count(u32::try_from(sinks).unwrap_or(u32::MAX));
         hash.max_shards = hash.max_shards.min(shards);
         self.scans_memory = Some(usize::try_from(scans).unwrap_or(usize::MAX));
+        self.memory = Some(usize::try_from(memory).unwrap_or(usize::MAX));
     }
 
     pub fn validate(&self) -> Result<(), PlanError> {

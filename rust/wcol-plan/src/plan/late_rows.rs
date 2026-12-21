@@ -34,6 +34,9 @@ use wcol_predicate::{Literal, Predicate};
 
 /// Largest `OFFSET + LIMIT` read late: the second graph filters by a list of this many ids.
 pub const LATE_MAX_ROWS: u64 = 1024;
+/// Of the memory a host runs a read-back within, the share its scans' floors may take: it has
+/// no reducers, only a root joining at most [`LATE_MAX_ROWS`] rows, which the eighth left holds.
+const READ_BACK_SCAN_SHARE: f64 = 7.0 / 8.0;
 
 /// Rows in a read-back scan's batches under the scanner, which holds a batch of every column it
 /// reads. A read-back keeps at most [`LATE_MAX_ROWS`] rows, so a larger batch only holds more
@@ -390,17 +393,18 @@ fn read_back_scans(
             })
             .collect::<WcolResult<Vec<_>>>()
     };
-    // And the scans' memory: evenly, then, where that leaves some groups' scans short of their
-    // footer bounds, by need. A group at its bounds keeps what its scans were planned in, as a
-    // file whose writer made a page a chunk needs its bounds; the others share the rest in
-    // proportion to what their scans likely need (`likely_floor`): one text column needs a
-    // fraction of what thirty small ones do.
-    let even = config
-        .scans_memory
-        .map(|memory| memory / plans.len().max(1));
+    // And the scans' memory, `READ_BACK_SCAN_SHARE` of the graph's: evenly, then, where that
+    // leaves some groups' scans short of their footer bounds, by need. A group at its bounds keeps
+    // what its scans were planned in, as a file whose writer made a page a chunk needs its bounds;
+    // the others share the rest in proportion to what their scans likely need (`likely_floor`):
+    // one text column needs a fraction of what thirty small ones do.
+    let scans_memory = config
+        .memory
+        .map(|memory| (memory as f64 * READ_BACK_SCAN_SHARE) as usize);
+    let even = scans_memory.map(|memory| memory / plans.len().max(1));
     let mut planned = programs(&|_| even)?;
     let needs: Option<Vec<Need>> = planned.iter().map(|nodes| need(nodes)).collect();
-    if let (Some(memory), Some(needs)) = (config.scans_memory, needs) {
+    if let (Some(memory), Some(needs)) = (scans_memory, needs) {
         let kept: usize = needs.iter().map(Need::kept).sum();
         let likely: usize = needs.iter().map(Need::likely).sum();
         if likely > 0 && kept < memory {

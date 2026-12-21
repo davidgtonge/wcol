@@ -257,5 +257,7 @@ reducer on the same partials:
 ## Not in scope
 
 - **Approx distinct** (A2 to A4): decision 5.
-- **COUNT(DISTINCT) on more than one column**: the engine rejects it too.
+- **COUNT(DISTINCT) on more than one column**: one schema's are of one column. A query's of
+  several are a scan computation and a reducer each (`scan_computations` in `wcol-exec`),
+  padded to one schema for the finaliser ([`Emit`](../src/lib.rs)) (2026-12-21).
 - **Ranking under (group, value) partitioning**: the finalizer ranks those, as with the engine.

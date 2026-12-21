@@ -1,6 +1,7 @@
 //! Hash and range exchanges between the scans and the tasks after them.
 
 use super::*;
+use wcol_exec::tasks::scan::program::distinct_columns;
 
 /// The split points of the range exchange of a sorted Parquet export of rows on two or more
 /// nodes. Each range worker sorts and writes one slice of the answer. Not for a LIMIT or
@@ -93,36 +94,15 @@ pub fn window_task_count(rows: u64, row_bytes: u64, hash: &HashAggregateConfig) 
     u32::try_from(need).unwrap_or(u32::MAX).min(largest)
 }
 
-/// The one `COUNT(DISTINCT)` column, when every such aggregate counts that same column.
-///
-/// `Err` is more than one distinct column. The scans and reducers key pairs by a single hidden
-/// column (the key's last part), so a plan that pretended otherwise would trap instead of
-/// reporting the limit.
-pub(super) fn single_distinct_column(aggregates: &[AggExpr]) -> Result<Option<u32>, ()> {
-    let mut column = None;
-    for aggregate in aggregates {
-        if aggregate.kind != AggKind::CountDistinct {
-            continue;
-        }
-        let Some(this) = aggregate.column else {
-            return Err(());
-        };
-        if column.is_some_and(|seen| seen != this) {
-            return Err(());
-        }
-        column = Some(this);
-    }
-    Ok(column)
-}
-
 /// Exchange keys of a hash aggregate. A `COUNT(DISTINCT)` also partitions on the value it
 /// counts, including when `SUM` or `COUNT` sit beside it. One (group, value) pair reaches one
 /// reducer; that reducer folds the value away and the finalizer sums the partial sums and the
 /// partial distinct counts. Partitioning on the group alone would leave every distinct value of
-/// a large group on one reducer.
+/// a large group on one reducer. `COUNT(DISTINCT)`s of several columns are a computation each
+/// (`scan_computations`), each partitioned on its own value: the first stands for them here.
 pub fn exchange_keys(group_by: &[u32], aggregates: &[AggExpr]) -> Vec<u32> {
     let mut keys = group_by.to_vec();
-    if let Ok(Some(column)) = single_distinct_column(aggregates) {
+    if let Some(&column) = distinct_columns(aggregates).first() {
         if !keys.contains(&column) {
             keys.push(column);
         }
@@ -177,11 +157,9 @@ pub(super) fn hash_exchange_for(
     let Some(agg) = plan.aggregate() else {
         return Ok(None);
     };
-    if single_distinct_column(&agg.aggregates).is_err() {
-        return Err(PlanError::Unsupported(
-            "COUNT(DISTINCT) on more than one column is not supported",
-        ));
-    }
+    // `COUNT(DISTINCT)`s of several columns are a computation each, which only a hash exchange
+    // keeps apart: a gather scan has one port, so one computation.
+    let several = distinct_columns(&agg.aggregates).len() > 1;
     let keys = exchange_keys(&agg.group_by, &agg.aggregates);
     if keys.is_empty() || leaf_physical.is_empty() {
         return Ok(None);
@@ -205,6 +183,11 @@ pub(super) fn hash_exchange_for(
         }
     }
     let reducers = match hash.reducers {
+        Some(fixed) if fixed <= 1 && several => {
+            return Err(PlanError::Unsupported(
+                "COUNT(DISTINCT) of several columns needs two or more hash reducers",
+            ))
+        }
         Some(fixed) if fixed <= 1 => return Ok(None),
         // An explicit count is the caller's choice: only the stream limit bounds it, not
         // the ceiling the planner keeps for its own choice.
@@ -238,6 +221,10 @@ pub(super) fn hash_exchange_for(
                 &hash,
             )?
         }
+    };
+    let reducers = match several {
+        true => reducers.max(2),
+        false => reducers,
     };
     if reducers <= 1 {
         return Ok(None);

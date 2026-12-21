@@ -223,3 +223,22 @@ fn four_nodes_four_reducers() -> PhysicalPlannerConfig {
     config.hash_aggregate.reducers = Some(4);
     config
 }
+
+#[test]
+fn distincts_of_two_columns_hash_however_few_their_groups() {
+    // Few groups would gather, whose scans keep one computation; two distinct columns are two.
+    let mut meta = million_row_keys();
+    meta.leaf_distinct_upper = vec![Some(20), Some(50)];
+    let distinct = |column| AggExpr {
+        kind: AggKind::CountDistinct,
+        column: Some(column),
+        offset: 0,
+    };
+    let plan = grouped(vec![0, 1], vec![], vec![distinct(0), distinct(1)]);
+    let lower = |config| lower_to_physical(&plan, &meta, &nodes(1), &config);
+    let hashed = placed(lower(PhysicalPlannerConfig::default()).unwrap());
+    assert_eq!(hash(&hashed).map(|(_, partitions)| partitions), Some(2));
+    let mut one = PhysicalPlannerConfig::default();
+    one.hash_aggregate.reducers = Some(1);
+    assert!(matches!(lower(one), Err(PlanError::Unsupported(_))));
+}

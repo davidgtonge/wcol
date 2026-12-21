@@ -229,3 +229,30 @@ fn bounds_across_the_sign_bit_are_not_trusted() {
     assert_eq!(int_range(Some(5), Some(-1)), None);
     assert_eq!(int_range(Some(-3), Some(7)), Some((-3, 7)));
 }
+
+#[test]
+fn scans_behind_a_hash_exchange_take_three_eighths_of_the_budget() {
+    let mut config = PhysicalPlannerConfig::default();
+    config.hash_aggregate.reducers = Some(4);
+    let plan = |config: &PhysicalPlannerConfig| {
+        let plan = lower_to_physical(
+            &grouped_count(vec![0]),
+            &million_row_keys(),
+            &nodes(1),
+            config,
+        );
+        placed(plan.unwrap())
+    };
+    let hashed = plan(&config);
+    assert!(matches!(hashed.shape, Shape::Hash { .. }), "{hashed:?}");
+    config.hash_aggregate.reducers = Some(1);
+    let gathered = plan(&config);
+    assert!(matches!(gathered.shape, Shape::Gather(_)), "{gathered:?}");
+    assert_eq!(config.scans_within(&hashed.shape), None);
+    config.within(1 << 30);
+    assert_eq!(config.scans_within(&hashed.shape), Some((1 << 30) / 8 * 3));
+    assert_eq!(
+        config.scans_within(&gathered.shape),
+        Some((1 << 30) / 8 * 5)
+    );
+}

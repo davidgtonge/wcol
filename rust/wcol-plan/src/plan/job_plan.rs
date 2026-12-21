@@ -19,7 +19,9 @@ use crate::plan::output_plan::{
     concat_finalizer_for_graph_tasks, default_layout_for_parquet_job, parse_layout_from_job,
     OutputFinalizer, OutputLayout, OutputPlan,
 };
-use crate::plan::physical_plan::{CrossSlot, PhysicalPlannerConfig, Tables, WcolPhysicalPlan};
+use crate::plan::physical_plan::{
+    CrossSlot, PhysicalPlannerConfig, Tables, WcolPhysicalPlan, NATIVE_FETCH_DEPTH,
+};
 use crate::plan::query_dispatch::{parse_sql, plan_query_job, sql_error, Sql};
 use crate::plan::sql_parser::{inline, Answer, KMeansOptions};
 use crate::plan::subquery::{answer_subqueries, one_row, shift_sources, Answered, Sources};
@@ -862,6 +864,7 @@ fn apply_planner_hints(config: &mut PhysicalPlannerConfig, body: &str) -> Result
         None => false,
         Some(host) if host.as_str() == Some("native") => {
             config.cross_slot = CrossSlot::Thread;
+            config.fetch_depth = NATIVE_FETCH_DEPTH;
             true
         }
         Some(host) => return Err(format!("unknown host {host}: only \"native\" is a host")),
@@ -994,6 +997,17 @@ mod tests {
         assert_eq!(tables(r#"{"host":"native"}"#), Tables::HostShare);
         let fixed = r#"{"host":"native","targetGroupBytes":2048}"#;
         assert_eq!(tables(fixed), Tables::Planned);
+    }
+
+    #[test]
+    fn a_native_host_reads_one_buffer_ahead() {
+        let depth = |body: &str| {
+            let mut config = PhysicalPlannerConfig::default();
+            apply_planner_hints(&mut config, body).unwrap();
+            config.fetch_depth
+        };
+        assert_eq!(depth(r#"{"sql":"SELECT 1"}"#), 8);
+        assert_eq!(depth(r#"{"host":"native"}"#), NATIVE_FETCH_DEPTH);
     }
 
     #[test]

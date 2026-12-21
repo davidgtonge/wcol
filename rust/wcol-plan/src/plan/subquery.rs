@@ -20,7 +20,7 @@ use crate::plan::query_dispatch::{
 };
 use crate::plan::result::row_frames;
 use crate::plan::sql_parser::{
-    plan_lowered, subquery, Answer, Expr, Inlined, Nesting, Source, Value,
+    plan_lowered, subquery, Answer, Expr, Inlined, Names, Nesting, Source, Value,
 };
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_data::{Entry, OwnedWcolBatch, RowBatchWcsIngress};
@@ -145,7 +145,8 @@ pub fn answer_subqueries<'s>(
     batch_rows: u32,
     config: &PhysicalPlannerConfig,
 ) -> WcolResult<Answered<'s>> {
-    let written = parse_sql(sql)?;
+    let names = Names::default();
+    let written = parse_sql(sql, &names)?;
     let mut answers: Vec<Answer> = Vec::new();
     let mut ran = 0;
     loop {
@@ -301,7 +302,8 @@ pub fn one_row(
     sql: &str,
     answers: &[Answer],
 ) -> WcolResult<Option<(ExecutionPlan, Vec<ResultColumn>)>> {
-    let written = parse_sql(sql)?;
+    let names = Names::default();
+    let written = parse_sql(sql, &names)?;
     if written.from.source != Source::OneRow {
         return Ok(None);
     }

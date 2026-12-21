@@ -19,8 +19,8 @@ use crate::plan::result::{
 };
 use crate::plan::scans::{best_units_first, node_scans, scan_output, top_k_ranges};
 use crate::plan::sql_parser::{
-    break_ties_at_limit, inline, parse_sql_v0, plan_lowered, unnest, Answer, Column, OutputItem,
-    PlanError, Written,
+    break_ties_at_limit, inline, parse_query, plan_lowered, unnest, Answer, Column, Names,
+    OutputItem, PlanError, Written,
 };
 use wcol_data::catalog::{CatalogColumn, ColumnKind, Logical};
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
@@ -259,15 +259,16 @@ pub(crate) fn lower_rows(
 const UNSUPPORTED: &str = "sql is not supported by the planner";
 
 /// `sql` parsed, or why the planner does not read it.
-/// `sql` parsed, its joins, set operations and EXISTS rewritten ([`unnest`]).
-pub(crate) fn parse_sql(sql: &str) -> WcolResult<Written<'_>> {
-    let written = parse_sql_v0(sql).map_err(|err| {
+/// `sql` parsed, its joins, set operations and EXISTS rewritten ([`unnest`]); the names the
+/// rewrites make up kept in `names`.
+pub(crate) fn parse_sql<'s>(sql: &'s str, names: &'s Names) -> WcolResult<Written<'s>> {
+    let written = parse_query(sql, names).map_err(|err| {
         WcolError::new(
             ErrorClass::Refused,
             format!("{UNSUPPORTED}: {} at {}", err.msg, err.at),
         )
     })?;
-    unnest(written).map_err(sql_error)
+    unnest(written, names).map_err(sql_error)
 }
 
 /// A planning error as a job reports it: only what the planner does not run is unsupported; a
@@ -300,7 +301,8 @@ pub fn plan_sql<'s>(
     footer: &Plan,
 ) -> WcolResult<(WcolLogicalPlan, Vec<OutputItem>)> {
     let sql = sql.into();
-    let query = parse_sql(sql.text)?;
+    let names = Names::default();
+    let query = parse_sql(sql.text, &names)?;
     let (query, written) = inline(&query, sql.answers).map_err(sql_error)?;
     plan_lowered(&query, &written, &footer_columns(footer)).map_err(sql_error)
 }

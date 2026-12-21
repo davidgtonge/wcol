@@ -10,7 +10,7 @@ use super::inline::children;
 use super::lower::same_name;
 use super::walk::{nested_mut, visit_mut};
 use super::{
-    Expr, Ident, JoinKind, Joined, PlanError, Query, Scope, SelectItem, SetOpKind, Source,
+    Expr, Ident, JoinKind, Joined, Names, PlanError, Query, Scope, SelectItem, SetOpKind, Source,
     Subquery, Written,
 };
 use wcol_predicate::CmpOp;
@@ -19,9 +19,10 @@ use wcol_predicate::CmpOp;
 /// which no rewrite reads through.
 type Ctes<'a> = Vec<(Ident<'a>, Option<Written<'a>>)>;
 
-/// `query` with each join, set operation, EXISTS and IN fused where it can be, else refused.
-pub fn unnest(mut query: Written<'_>) -> Result<Written<'_>, PlanError> {
-    rewrite(&mut query, &Vec::new())?;
+/// `query` with each join, set operation, EXISTS and IN fused where it can be, else refused;
+/// the names of a fused join's columns kept in `names`.
+pub fn unnest<'a>(mut query: Written<'a>, names: &'a Names) -> Result<Written<'a>, PlanError> {
+    rewrite(&mut query, &Vec::new(), names)?;
     loop {
         let mut read = Vec::new();
         names_read(&mut query, &mut read);
@@ -34,19 +35,23 @@ pub fn unnest(mut query: Written<'_>) -> Result<Written<'_>, PlanError> {
 }
 
 /// [`unnest`] of `query`, the queries nested in it first, `outer` the WITH queries around it.
-fn rewrite<'a>(query: &mut Written<'a>, outer: &Ctes<'a>) -> Result<(), PlanError> {
+fn rewrite<'a>(
+    query: &mut Written<'a>,
+    outer: &Ctes<'a>,
+    names: &'a Names,
+) -> Result<(), PlanError> {
     // A WITH query sees those before it, and the rest of `query` sees them all.
     let with = query.from.with.iter();
     let declared: Vec<_> = with.map(|cte| (cte.name, cte.columns.is_empty())).collect();
     let mut ctes = outer.clone();
     for (at, (_, nested)) in nested_mut(query).into_iter().enumerate() {
-        rewrite(nested, &ctes)?;
+        rewrite(nested, &ctes, names)?;
         if let Some(&(name, plain)) = declared.get(at) {
             ctes.push((name, plain.then(|| nested.clone())));
         }
     }
     set_operation(query, &ctes)?;
-    join(query, &ctes)?;
+    join(query, &ctes, names)?;
     semi_join(query, &ctes)?;
     exists_to_in(query, &ctes)
 }
@@ -82,8 +87,8 @@ fn set_operation<'a>(query: &mut Written<'a>, ctes: &Ctes<'a>) -> Result<(), Pla
 }
 
 /// A JOIN of two grouped queries of one source on their keys, fused as a derived table its
-/// reader reads, each of their columns under a name of [`JOINED`].
-fn join<'a>(query: &mut Written<'a>, ctes: &Ctes<'a>) -> Result<(), PlanError> {
+/// reader reads, each of their columns named `#0`, `#1`... in `names`.
+fn join<'a>(query: &mut Written<'a>, ctes: &Ctes<'a>, names: &'a Names) -> Result<(), PlanError> {
     if key_join(query, ctes) {
         return Ok(());
     }
@@ -134,14 +139,12 @@ fn join<'a>(query: &mut Written<'a>, ctes: &Ctes<'a>) -> Result<(), PlanError> {
     let Some((mut fused, selects)) = keyed.then(|| fuse(parts, Nulls::Unmatched)).flatten() else {
         return Err(refused);
     };
-    let mut names = Vec::new();
+    let mut renamed = Vec::new();
     let mut select = Vec::new();
     for (side, items) in [left_name, right_name].into_iter().zip(selects) {
         for item in items {
-            let joined = JOINED.get(select.len());
-            let joined =
-                Ident(joined.ok_or(PlanError::Unsupported("a JOIN of more than 32 columns"))?);
-            names.push((side, output_name(&item), joined));
+            let joined = names.add(format!("#{}", select.len()));
+            renamed.push((side, output_name(&item), joined));
             select.push(SelectItem {
                 expr: item.expr,
                 alias: Some(joined),
@@ -149,17 +152,10 @@ fn join<'a>(query: &mut Written<'a>, ctes: &Ctes<'a>) -> Result<(), PlanError> {
         }
     }
     (fused.select, fused.order_by) = (select, Vec::new());
-    rename_joined(query, &names)?;
+    rename_joined(query, &renamed)?;
     (query.from.source, query.alias) = (derived(fused), None);
     Ok(())
 }
-
-/// Names for a fused join's columns, which no name SQL writes can be.
-const JOINED: [&str; 32] = [
-    "#0", "#1", "#2", "#3", "#4", "#5", "#6", "#7", "#8", "#9", "#10", "#11", "#12", "#13", "#14",
-    "#15", "#16", "#17", "#18", "#19", "#20", "#21", "#22", "#23", "#24", "#25", "#26", "#27",
-    "#28", "#29", "#30", "#31",
-];
 
 /// `query`'s names of a joined side's columns, `names` each side's name, the column's and its
 /// name in the fused join: a SELECT item's name kept as its alias. A name no one side's column

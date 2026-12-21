@@ -86,9 +86,9 @@ fn set_operation<'a>(query: &mut Written<'a>, ctes: &Ctes<'a>) -> Result<(), Pla
     Ok(())
 }
 
-/// A JOIN of two grouped queries of one source on their keys, fused as a derived table its
-/// reader reads, each of their columns named `#0`, `#1`... in `names`. Another INNER JOIN is
-/// left for the hash join to run (`docs/hash-join-plan.md`).
+/// An INNER or LEFT JOIN of two grouped queries of one source on their keys, fused as a
+/// derived table its reader reads, each of their columns named `#0`, `#1`... in `names`. Any
+/// other JOIN is left for the hash join to run (`docs/hash-join-plan.md`).
 fn join<'a>(query: &mut Written<'a>, ctes: &Ctes<'a>, names: &'a Names) -> Result<(), PlanError> {
     if key_join(query, ctes) {
         return Ok(());
@@ -96,12 +96,10 @@ fn join<'a>(query: &mut Written<'a>, ctes: &Ctes<'a>, names: &'a Names) -> Resul
     let Source::Join(join) = &query.from.source else {
         return Ok(());
     };
-    let refused = match join.kind {
-        JoinKind::Inner => Ok(()),
-        JoinKind::Left => Err(PlanError::Unsupported(
-            "a LEFT JOIN but of two grouped queries of one source on their keys, or of rows to \
-             a query that selects only its one key",
-        )),
+    let keep = match join.kind {
+        JoinKind::Inner => Keep::Present,
+        JoinKind::Left => Keep::Either,
+        JoinKind::Semi | JoinKind::Anti => return Ok(()),
     };
     /// A joined side's name and branch.
     fn side<'a>(joined: &Joined<'a>, ctes: &Ctes<'a>) -> Option<(Ident<'a>, Branch<'a>)> {
@@ -111,7 +109,7 @@ fn join<'a>(query: &mut Written<'a>, ctes: &Ctes<'a>, names: &'a Names) -> Resul
     let (Some((left_name, left)), Some((right_name, right))) =
         (side(&join.left, ctes), side(&join.right, ctes))
     else {
-        return refused;
+        return Ok(());
     };
     // Each ON conjunct equates a key of one side with the same key of the other.
     let key =
@@ -135,13 +133,9 @@ fn join<'a>(query: &mut Written<'a>, ctes: &Ctes<'a>, names: &'a Names) -> Resul
         .map(equated)
         .collect::<Option<Vec<_>>>();
     let keyed = keys.is_some_and(|keys| covers(&keys, &left) && covers(&keys, &right));
-    let keep = match join.kind {
-        JoinKind::Inner => Keep::Present,
-        JoinKind::Left => Keep::Either,
-    };
     let parts = vec![(left, Keep::Present), (right, keep)];
     let Some((mut fused, selects)) = keyed.then(|| fuse(parts, Nulls::Unmatched)).flatten() else {
-        return refused;
+        return Ok(());
     };
     let mut renamed = Vec::new();
     let mut select = Vec::new();

@@ -88,9 +88,7 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
     ),
     (
         "joins, set operations, PIVOT, UNNEST, recursive CTEs, EXISTS and correlated subqueries",
-        &[
-            "S05", "S06", "S07", "S08", "S09", "S10", "S14", "S23", "S35", "S48",
-        ],
+        &["S06", "S07", "S09", "S10", "S14", "S23", "S35", "S48"],
     ),
     ("QUALIFY", &["S13"]),
     (
@@ -137,7 +135,7 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
             "Ra003", "Ra013", "Ra036", "Ra046", "Ra053", "Ra056", "Ra058", "Ra062", "Ra067",
             "Ra071", "Ra074", "Ra076", "Ra079", "Ra080", "Ra087", "Ra091", "Rb001", "Rb005",
             "Rb008", "Rb009", "Rb013", "Rb018", "Rb019", "Rb027", "Rb030", "Rb033", "Rb034",
-            "Rb048", "Rb054", "Rb058", "Rb069", "Rb076", "Rb086", "Rb095",
+            "Rb048", "Rb054", "Rb058", "Rb076", "Rb086", "Rb095",
         ],
     ),
     (

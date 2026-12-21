@@ -208,7 +208,7 @@ fn plan_nested(
             config.parquet_row_group_rows = Some(rows as u32);
         }
     }
-    let (exec, plan, columns) = match query.from {
+    let (exec, plan, columns) = match &query.from {
         Reads::Join(_) => plan_join(&query, &written, sources, batch_rows, &config)?,
         Reads::Table(table) => {
             let places = sources.read(table.0)?;

@@ -1,7 +1,7 @@
 //! Query planning against a column list. No file format, dictionaries, or execution state.
 
 use super::inline::has_window;
-use super::{AggFn, BinOp, Expr, Ident, Query};
+use super::{AggFn, BinOp, Expr, Ident, Query, Reads};
 use crate::plan::logical::{Aggregate, Body, Limit, WcolLogicalPlan};
 use wcol_aggregate::CountBound;
 use wcol_exec::kernels::compute::{parses, Regex, Replace};
@@ -95,6 +95,17 @@ pub fn plan_lowered<'a>(
     written: &[super::SelectItem<'_>],
     columns: &[Column<'a>],
 ) -> Result<(WcolLogicalPlan, Vec<OutputItem>), PlanError> {
+    let (logical, output, _) = plan_lowered_join(query, written, columns)?;
+    Ok((logical, output))
+}
+
+/// [`plan_lowered`] of a query of a JOIN, and the predicates of its ON ([`super::JoinReads`]),
+/// numbered as the plan's filter is: none for a query of one table.
+pub fn plan_lowered_join<'a>(
+    query: &'a Query<'a>,
+    written: &[super::SelectItem<'_>],
+    columns: &[Column<'a>],
+) -> Result<(WcolLogicalPlan, Vec<OutputItem>, Vec<Predicate>), PlanError> {
     let row_count = |value: u64| {
         u32::try_from(value)
             .map(u64::from)
@@ -104,6 +115,10 @@ pub fn plan_lowered<'a>(
     let skip = row_count(query.offset.unwrap_or(0))?;
     let limit = (fetch.is_some() || skip != 0).then_some(Limit { skip, fetch });
     let mut cols = Columns::new(columns);
+    let on = match &query.from {
+        Reads::Join(join) => collect_filters(&join.on, &mut cols)?,
+        Reads::Table(_) => Vec::new(),
+    };
     let filter = match &query.where_ {
         Some(pred) => collect_filters(pred, &mut cols)?,
         None => Vec::new(),
@@ -281,7 +296,9 @@ pub fn plan_lowered<'a>(
         })
         .transpose()?;
     let output = output_items(&query.select, written, &cols, selected, &picked)?;
-    let mut scanned: Vec<u32> = filter.iter().flat_map(Predicate::columns).collect();
+    let mut scanned: Vec<u32> = (filter.iter().chain(&on))
+        .flat_map(Predicate::columns)
+        .collect();
     scanned.extend(&agg.group_by);
     scanned.extend(agg.aggregates.iter().filter_map(|agg| agg.column));
     scanned.extend(cols.computed.iter().flat_map(|column| column.expr.inputs()));
@@ -311,7 +328,7 @@ pub fn plan_lowered<'a>(
         sort,
         limit,
     };
-    Ok((logical, output))
+    Ok((logical, output, on))
 }
 
 /// `plan` ordered as its LIMIT cuts it: after the query's own ORDER BY keys, every result

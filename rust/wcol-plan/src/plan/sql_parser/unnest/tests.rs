@@ -30,6 +30,21 @@ fn leaves_queries_it_does_not_rewrite_as_parsed() {
         // An INNER JOIN it does not fuse, which a hash join runs.
         "SELECT a.k FROM (SELECT k FROM t GROUP BY k) a JOIN (SELECT j FROM t GROUP BY j) b ON \
          a.k = b.j",
+        // LEFT JOINs it does not fuse: COUNT(DISTINCT) of no row is 0, and of a NULL key's
+        // group no aggregate gives NULL; two COUNT(DISTINCT)s, which planning refuses; a right
+        // side with a HAVING, which would drop the left side's groups.
+        "SELECT l.k, r.d FROM (SELECT k FROM t GROUP BY k) l LEFT JOIN (SELECT k, \
+         COUNT(DISTINCT u) AS d FROM t GROUP BY k) r ON r.k = l.k",
+        "SELECT l.k, l.d, r.d AS e FROM (SELECT k, COUNT(DISTINCT u) AS d FROM t WHERE a = 1 \
+         GROUP BY k) l LEFT JOIN (SELECT k, COUNT(DISTINCT u) AS d FROM t WHERE a = 2 GROUP BY \
+         k) r ON l.k = r.k",
+        "SELECT l.k FROM (SELECT k FROM t GROUP BY k) l LEFT JOIN (SELECT k FROM t WHERE a = 1 \
+         GROUP BY k HAVING COUNT(*) > 1) r ON l.k = r.k",
+        // SEMI and ANTI JOINs, never fused.
+        "SELECT l.k FROM (SELECT k FROM t GROUP BY k) l SEMI JOIN (SELECT k FROM t GROUP BY k) \
+         r ON l.k = r.k",
+        "SELECT l.k FROM (SELECT k FROM t GROUP BY k) l ANTI JOIN (SELECT k FROM t GROUP BY k) \
+         r ON l.k = r.k",
     ];
     for sql in sqls {
         rewrites(sql, sql);
@@ -98,12 +113,6 @@ fn a_left_join_gives_null_not_zero_counts_where_the_right_side_is_absent() {
         "SELECT \"#0\" AS k, \"#1\" AS c, \"#3\" AS rc FROM (SELECT k AS \"#0\", COUNT(*) AS \
          \"#1\", k AS \"#2\", SUM(CASE WHEN k IS NOT NULL THEN 1 END) AS \"#3\" FROM t GROUP \
          BY k)",
-    );
-    // COUNT(DISTINCT) of no row is 0, and of a NULL key's group no aggregate gives NULL.
-    refuses(
-        "SELECT l.k, r.d FROM (SELECT k FROM t GROUP BY k) l LEFT JOIN (SELECT k, COUNT(DISTINCT \
-         u) AS d FROM t GROUP BY k) r ON r.k = l.k",
-        "a LEFT JOIN",
     );
 }
 
@@ -232,19 +241,6 @@ fn refuses_what_it_does_not_rewrite_by_name() {
         "SELECT k FROM t WHERE a = 1 GROUP BY k EXCEPT SELECT k FROM t WHERE a = 2 GROUP BY k \
          HAVING SUM(v) > 0",
         "INTERSECT or EXCEPT",
-    );
-    // Two COUNT(DISTINCT)s, which planning refuses.
-    refuses(
-        "SELECT l.k, l.d, r.d AS e FROM (SELECT k, COUNT(DISTINCT u) AS d FROM t WHERE a = 1 \
-         GROUP BY k) l LEFT JOIN (SELECT k, COUNT(DISTINCT u) AS d FROM t WHERE a = 2 GROUP BY \
-         k) r ON l.k = r.k",
-        "a LEFT JOIN",
-    );
-    // A LEFT join's right side with a HAVING, which would drop the left side's groups.
-    refuses(
-        "SELECT l.k FROM (SELECT k FROM t GROUP BY k) l LEFT JOIN (SELECT k FROM t WHERE a = 1 \
-         GROUP BY k HAVING COUNT(*) > 1) r ON l.k = r.k",
-        "a LEFT JOIN",
     );
     refuses(
         "SELECT * FROM (SELECT k FROM t GROUP BY k) l JOIN (SELECT k FROM t WHERE a = 1 GROUP \

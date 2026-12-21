@@ -236,9 +236,18 @@ impl RowSink {
         match self {
             Self::Coordinator(egress) => egress.push_batch(batch),
             Self::Ranges { plan, ports } => push_parts(ports, split_owned_batch(plan, &batch)?),
+            // A key's rows are spread over every scan's row groups, so a part's dictionary
+            // ids are few of its entries: sent plain until the whole dictionary pays, as the
+            // coordinator's rows are, not as each part's own chunk of entries.
             Self::Hash { hashes, ports } => {
                 let parts = split_by_hash(hashes, ports.len(), &batch)?;
-                push_parts(ports, parts)
+                for (rows, port) in parts.into_iter().zip(ports.iter_mut()) {
+                    if rows.row_count() > 0 {
+                        port.egress.push_batch(rows)?;
+                        port.opened = true;
+                    }
+                }
+                Ok(())
             }
             Self::Parquet { file, bytes, .. } => {
                 file.push_rows(&batch)?;

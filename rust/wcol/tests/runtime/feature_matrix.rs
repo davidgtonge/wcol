@@ -604,6 +604,7 @@ fn window_cases_match_through_the_window_exchange() {
             }
         }
     }
+    println!("{ran} window cases through four window tasks");
     assert!(ran > 0, "no window case matches");
     assert!(
         failures.is_empty(),

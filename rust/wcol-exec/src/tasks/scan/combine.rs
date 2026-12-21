@@ -48,6 +48,8 @@ use super::task::Written;
 use super::timings::{since, tick, Timings};
 use crate::tasks::reduce::{combiner_config, frame_bytes, schema, Unsupported};
 
+pub(crate) use hash::{route, RowHashes, ROW_HASH_BYTES};
+
 /// Bytes of string key parts a segment holds besides the longest key: a segment of long keys
 /// has fewer rows.
 const STRING_KEY_BYTES: usize = 64 * 1024;
@@ -1168,6 +1170,7 @@ fn input<'c>(
 }
 
 mod build;
+mod hash;
 #[cfg(test)]
 pub(crate) mod testing;
 #[cfg(test)]

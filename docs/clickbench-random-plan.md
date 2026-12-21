@@ -80,8 +80,9 @@ Everything below is in the `random/` folder of `ClickHouse/ClickBench`. Pin comm
   - deep nesting overflowing the stack, which aborts with "core dumped" and counts as a crash;
   - a panic on a worker thread hanging the process instead of exiting.
 - **The 200 saved random queries** are in `tests/fixtures/features/random-clickbench.jsonl`, taken from the published runs of 2026-12-11. `feature_matrix.rs` runs them against DuckDB's answers, with `KNOWN_GAPS` and `KNOWN_WRONG`.
-  - The last counts were taken on separate branches: 81 matched after the dates and windows batch, joins took 48 to 60 on their own, and #98 cleared 9 more.
-  - They have never been counted together on main.
+  - The last count is in #96's title: 108 of 200 match DuckDB, with the dates, windows and joins work together.
+  - #98 then fixed nine that failed with `OverHeld` under 1 and 4 GiB budgets (Ra038 and eight more). That matters here, since the overlay gives each process a quarter of the memory.
+  - Nobody has counted on main since #97 and #98 merged.
 
 ## Rules
 

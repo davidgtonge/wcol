@@ -221,6 +221,55 @@ fn an_overflow_fails_only_on_a_kept_row() {
     assert_eq!(sums.unwrap()[1..], [Some(4), None, Some(0)]);
 }
 
+/// A float constant is its value on every row, and arithmetic with it a float, NULL where its
+/// other operand is.
+#[test]
+fn a_float_constant_computes_as_a_double() {
+    let words = DictionaryValues {
+        scope: 0,
+        column: 2,
+        entries: DictEntries::byte_arrays(&[&b"a"[..]]),
+    };
+    let int32 = [3, -1, 7];
+    let (int64, ids, present) = ([0; 3], [0; 3], [1, 1, 0]);
+    let columns = columns(&int32, &int64, &ids, &present, &words);
+    let batch = WcolBatch {
+        row_count: 3,
+        dict_scope: 0,
+        columns: &columns,
+    };
+    let float = |op, left, right| ColumnExpr::Arith {
+        op,
+        left,
+        right,
+        of: Type::Float,
+    };
+    let exprs = [
+        computed(9, ColumnExpr::Constant(Value::Float(2.5f64.to_bits()))),
+        computed(10, float(ArithOp::Sub, 0, 9)),
+        computed(11, float(ArithOp::Div, 9, 0)),
+    ];
+    let mut computing = Computing::open(&exprs, &[], |id| id < 3, limits(3)).unwrap();
+    computing.fill(&batch, None).unwrap();
+    let got = computing.with(&batch, |lent| {
+        let floats = |column: &WcolColumn<'_>| match *column {
+            WcolColumn::F64 {
+                values: FloatValues::F64(values),
+                nulls,
+                ..
+            } => (values.iter().zip(nulls))
+                .map(|(&v, &p)| (p != 0).then_some(v))
+                .collect::<Vec<_>>(),
+            ref other => panic!("{other:?}"),
+        };
+        Ok(lent.columns[3..].iter().map(floats).collect::<Vec<_>>())
+    });
+    let got = got.unwrap();
+    assert_eq!(got[0], [Some(2.5); 3]);
+    assert_eq!(got[1], [Some(0.5), Some(-3.5), None]);
+    assert_eq!(got[2], [Some(2.5 / 3.0), Some(-2.5), None]);
+}
+
 /// A minute's start below INT64's least fails as a sum past its width does, only on a kept
 /// row; and an integer past INT32 adds in INT64, as DuckDB adds it.
 #[test]

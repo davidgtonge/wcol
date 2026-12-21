@@ -7,8 +7,8 @@ use wcol_predicate::{CmpOp, Predicate};
 
 use crate::program::codec::LogicalWireError;
 use crate::program::codec::{
-    decode_cmp, decode_predicate, encode_cmp, encode_predicate, push_str, push_var,
-    push_var_signed, read_str, read_u8, read_var_list, read_var_signed, read_var_u32,
+    decode_cmp, decode_predicate, encode_cmp, encode_predicate, push_str, push_u64, push_var,
+    push_var_signed, read_str, read_u64, read_u8, read_var_list, read_var_signed, read_var_u32,
 };
 
 /// What a computed column's rows are.
@@ -65,10 +65,12 @@ pub enum CastTo {
     Float,
 }
 
-/// A literal, which a constant column holds on every row.
+/// A literal, which a constant column holds on every row: a float by its bits, as
+/// [`wcol_predicate::Literal`] holds one.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Value {
     Int(i64),
+    Float(u64),
     Text(String),
 }
 
@@ -245,7 +247,8 @@ impl ColumnExpr {
                 Type::Text
             }
             Self::Case { of, .. } | Self::Arith { of, .. } => *of,
-            Self::Floor { .. }
+            Self::Constant(Value::Float(_))
+            | Self::Floor { .. }
             | Self::Round { .. }
             | Self::Cast {
                 to: CastTo::Float, ..
@@ -374,6 +377,11 @@ pub fn encode_computed(computed: &Computed, out: &mut Vec<u8>) {
             out.push(CONSTANT);
             out.push(INT);
             push_var_signed(out, *value);
+        }
+        ColumnExpr::Constant(Value::Float(bits)) => {
+            out.push(CONSTANT);
+            out.push(FLOAT);
+            push_u64(out, *bits);
         }
         ColumnExpr::Constant(Value::Text(text)) => {
             out.push(CONSTANT);
@@ -511,7 +519,7 @@ pub fn decode_computed(cur: &mut &[u8]) -> Result<Computed, LogicalWireError> {
         CONSTANT => ColumnExpr::Constant(match read_type(cur)? {
             Type::Int => Value::Int(read_var_signed(cur)?),
             Type::Text => Value::Text(read_str(cur)?),
-            Type::Float => return Err(LogicalWireError::UnknownTag),
+            Type::Float => Value::Float(read_u64(cur)?),
         }),
         ARITH => ColumnExpr::Arith {
             op: read_tag(cur, &ARITH_OPS)?,
@@ -625,6 +633,7 @@ mod tests {
         let exprs = [
             ColumnExpr::Constant(Value::Int(-3)),
             ColumnExpr::Constant(Value::Text("a'b".into())),
+            ColumnExpr::Constant(Value::Float((-0.5f64).to_bits())),
             ColumnExpr::CharLength { text: 3 },
             ColumnExpr::DatePart {
                 column: 3,

@@ -27,7 +27,8 @@
 //! once. [`open`] checks a frame whole, once, so that everything after reads it without
 //! checks: every key is canonical or packs a canonical key, every state one the reducer can
 //! hold, every held state valid, of its aggregate's kind and in its place, and every input one
-//! its aggregates read.
+//! its aggregates read. A frame this process wrote is checked but for its keys' canonical
+//! form ([`Origin`]).
 //! Hashes are not checked: that would cost the hashing they save. A wrong one splits its key's
 //! group in two, and harms nothing else. [`decode_rows`] reads a Raw frame's rows as the states
 //! of groups of a row each, so a reducer applies either kind as it applies a States frame.
@@ -656,10 +657,28 @@ pub(crate) fn close_raw(
     HEADER_BYTES + len
 }
 
-/// Check `payload` whole as a frame of `schema`, and say where its parts lie.
-pub fn open(payload: &[u8], schema: &Schema) -> Result<Header, DecodeError> {
+/// Where a frame's bytes come from, which says how much of its keys [`open`] reads. Ordered
+/// least trusted first, so the `min` of two is the origin of a frame made of both.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Origin {
+    /// From outside this process: a socket from a Durable Object or another process, or bytes
+    /// a host wrote into a port. Every key is read and checked.
+    Outside,
+    /// Written by a task of this process with this module's writers and moved here, not copied
+    /// in: the native host's in-process edges. Every length and offset is checked, so nothing
+    /// after reads out of the frame, but no key is read. Its producer is this code, in this
+    /// address space: a key it wrote wrong is a bug in this code, which the key check could
+    /// only report. Such a key splits its group, or a later read of it fails as any bug in safe
+    /// Rust does: it cannot read past the frame. The producers' tests open their frames as from
+    /// outside, so they still catch one.
+    Process,
+}
+
+/// Check `payload` as a frame of `schema` from `origin`: whole, but for the keys of a frame
+/// this process wrote ([`Origin`]); and say where its parts lie.
+pub fn open(payload: &[u8], schema: &Schema, origin: Origin) -> Result<Header, DecodeError> {
     let header = read_header(payload, schema)?;
-    check_keys(payload, schema, &header)?;
+    check_keys(payload, schema, &header, origin)?;
     match header.kind {
         Kind::States => check_rows(payload, schema, &header),
         Kind::Raw => match raw::check(
@@ -674,11 +693,19 @@ pub fn open(payload: &[u8], schema: &Schema) -> Result<Header, DecodeError> {
     Ok(header)
 }
 
-/// Every key's offsets, from 0 to the keys' length and in order, and every key one the
-/// schema's tables store: packed ([`check_packed_keys`]), or canonical and at most the longest.
-fn check_keys(payload: &[u8], schema: &Schema, header: &Header) -> Result<(), DecodeError> {
+/// Every key's offsets, from 0 to the keys' length and in order, and every key at most the
+/// longest; and, where [`open`] reads keys, every key one the schema's tables store: packed
+/// ([`check_packed_keys`]), or canonical.
+fn check_keys(
+    payload: &[u8],
+    schema: &Schema,
+    header: &Header,
+    origin: Origin,
+) -> Result<(), DecodeError> {
     let at = match (schema.packing(), header.offsets) {
-        (Packing::Fixed(fixed), _) => return check_packed_keys(payload, schema, fixed, header),
+        (Packing::Fixed(fixed), _) => {
+            return check_packed_keys(payload, schema, fixed, header, origin)
+        }
         (Packing::Canonical, Some(at)) => at,
         (Packing::Canonical, None) => return Err(DecodeError::Offsets),
     };
@@ -690,14 +717,14 @@ fn check_keys(payload: &[u8], schema: &Schema, header: &Header) -> Result<(), De
     if offsets.next() != Some(0) || last != keys.len() {
         return Err(DecodeError::Offsets);
     }
-    let longest = schema.max_key_bytes();
+    let (longest, reads) = (schema.max_key_bytes(), origin == Origin::Outside);
     let mut start = 0;
     for end in offsets {
         if end < start || end > keys.len() {
             return Err(DecodeError::Offsets);
         }
         let key = &keys[start..end];
-        if key.len() > longest || !is_canonical_key(schema, key) {
+        if key.len() > longest || (reads && !is_canonical_key(schema, key)) {
             return Err(DecodeError::Key);
         }
         start = end;
@@ -705,19 +732,21 @@ fn check_keys(payload: &[u8], schema: &Schema, header: &Header) -> Result<(), De
     Ok(())
 }
 
-/// Packed keys: each its packing's length, and each the packing of a canonical key
-/// ([`packed_key_check`]); with no float part and no part that may be NULL, every key is.
+/// Packed keys: each its packing's length, and, where [`open`] reads keys, each the packing of
+/// a canonical key ([`packed_key_check`]); with no float part and no part that may be NULL,
+/// every key is.
 fn check_packed_keys(
     payload: &[u8],
     schema: &Schema,
     fixed: &Fixed,
     header: &Header,
+    origin: Origin,
 ) -> Result<(), DecodeError> {
     let (keys, w) = (header.keys(payload), fixed.key_len());
     if keys.len() != header.rows * w {
         return Err(DecodeError::Offsets);
     }
-    if schema.float_keys() | schema.proofs().nullable_keys == 0 {
+    if origin == Origin::Process || schema.float_keys() | schema.proofs().nullable_keys == 0 {
         return Ok(());
     }
     match keys

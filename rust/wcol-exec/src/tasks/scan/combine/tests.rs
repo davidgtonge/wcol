@@ -7,6 +7,7 @@ use crate::program::aggregates::text_hash;
 use crate::program::types::{AggExpr, AggKind};
 use wcol_aggregate::canonical_key_hash;
 use wcol_aggregate::combine::{CombineMode, Route};
+use wcol_aggregate::frame::Origin;
 use wcol_aggregate::pack::{Packing, CANONICAL, MAX_FIXED};
 use wcol_aggregate::schema::{put_key, read_key, Part};
 use wcol_aggregate::stream::MAX_FRAME;
@@ -1172,7 +1173,10 @@ fn every_kept_row_updates_its_group_once_flushes_and_all() {
                 let (mut merged, mut passed) = (BTreeMap::<String, Vec<Stat>>::new(), 0);
                 let mut partition_of = BTreeMap::new();
                 for (port, payload) in &frames {
-                    passed += decode(&schema, payload).unwrap().header.passed_rows;
+                    passed += decode(&schema, payload, Origin::Outside)
+                        .unwrap()
+                        .header
+                        .passed_rows;
                     for group in groups_of(&schema, payload) {
                         let key = format!("{:?}", group.key);
                         assert_eq!(*partition_of.entry(key.clone()).or_insert(*port), *port);

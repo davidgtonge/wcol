@@ -1,5 +1,6 @@
 use wcol_aggregate::agg::AggError;
 use wcol_aggregate::frame;
+use wcol_aggregate::frame::Origin;
 use wcol_aggregate::pack::CANONICAL;
 use wcol_aggregate::schema::Schema;
 use wcol_aggregate::stream::{FrameKind, MAX_PAYLOAD};
@@ -21,7 +22,7 @@ fn values_of<'a>(payloads: impl Iterator<Item = &'a [u8]>) -> OwnedWcolBatch {
     let schema = schema(GROUPS.group_by, &(GROUPS.aggregates)(), &catalog()).unwrap();
     let mut values = FinalValues::new(schema, Vec::new(), super::GroupOrder::KEYS).unwrap();
     for payload in payloads {
-        values.push(payload).unwrap();
+        values.push(payload, Origin::Outside).unwrap();
     }
     let batch = values.take().unwrap();
     assert_eq!(values.take().unwrap().row_count(), 0, "take starts again");
@@ -149,7 +150,7 @@ fn a_sorts_held_groups_stay_within_what_they_held_and_a_frame() {
         assert!(!values.streams());
         let mut before = values.held_bytes();
         for payload in &partials {
-            values.push(payload).unwrap();
+            values.push(payload, Origin::Outside).unwrap();
             let held: usize = values.columns.iter().map(capacity_bytes).sum();
             assert!(held <= before + frame, "{held} past {before} and {frame}");
             before = values.held_bytes();
@@ -197,7 +198,7 @@ fn a_limited_sorts_rows_stay_within_the_room_its_floor_holds() {
         let mut values = FinalValues::new(schema.clone(), Vec::new(), order).unwrap();
         let mut most = 0;
         for payload in &partials {
-            values.push(payload).unwrap();
+            values.push(payload, Origin::Outside).unwrap();
             most = most.max(values.held_bytes());
             assert!(
                 values.held_bytes() <= room,
@@ -302,7 +303,7 @@ fn a_computed_value_adds_a_multiple_of_a_count_to_a_sum() {
     });
     let mut values = FinalValues::new(schema, computed.to_vec(), GroupOrder::KEYS).unwrap();
     for (_, payload) in wcs_frames(&stream).filter(|(kind, _)| *kind == FrameKind::Partial) {
-        values.push(payload).unwrap();
+        values.push(payload, Origin::Outside).unwrap();
     }
     let batch = values.take().unwrap();
     let mut storage = Vec::new();
@@ -359,7 +360,7 @@ fn a_computed_key_adds_an_integer_to_its_key() {
         let computed = vec![GroupValue::KeyPlus { key: 0, delta: -3 }];
         let mut values = FinalValues::new(schema.clone(), computed, GroupOrder::KEYS).unwrap();
         for (_, payload) in wcs_frames(&stream).filter(|(kind, _)| *kind == FrameKind::Partial) {
-            values.push(payload)?;
+            values.push(payload, Origin::Outside)?;
         }
         let batch = values.take()?;
         let mut storage = Vec::new();
@@ -461,7 +462,7 @@ fn values_over_aggregates_compute_and_keep_groups_before_the_limit() {
         for stream in &streams {
             for (kind, payload) in wcs_frames(stream) {
                 if kind == FrameKind::Partial {
-                    values.push(payload).unwrap();
+                    values.push(payload, Origin::Outside).unwrap();
                 }
             }
         }

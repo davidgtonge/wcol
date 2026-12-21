@@ -245,3 +245,13 @@ fn a_consumer_opened_late_gives_its_slot_to_the_edge_on_its_first_pass() {
     consumer.step(100);
     assert_eq!(drain(&mut consumer), [1; 10]);
 }
+
+/// An edge within this process carries frames a task here wrote, whose keys its consumer does
+/// not read; one from another process, whatever carried it, is read whole.
+#[test]
+fn an_edges_frames_are_from_this_process_only_when_its_producer_is() {
+    let (_, within) = edge(0, 0, 1, 0);
+    assert_eq!(within.from.origin(), Origin::Process);
+    let (_, across) = receiving(0, Box::new(|| {}));
+    assert_eq!(across.from.origin(), Origin::Outside);
+}

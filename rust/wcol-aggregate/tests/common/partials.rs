@@ -436,7 +436,8 @@ impl Pending {
 /// The partial frame `payload` of `schema` as a snapshot: each stat's count, integer flag and own
 /// field, and approx distinct's sketch.
 pub fn snapshot_of(schema: &Schema, payload: &[u8]) -> Result<PartialSnapshot, String> {
-    let header = frame::open(payload, schema).map_err(|e| format!("a malformed frame: {e:?}"))?;
+    let header = frame::open(payload, schema, frame::Origin::Outside)
+        .map_err(|e| format!("a malformed frame: {e:?}"))?;
     let (n, words) = (header.rows, schema.row_words());
     let (mut offsets, mut hashes) = (vec![0; n + 1], vec![0; n]);
     let mut rows = vec![0; n * words];

@@ -94,7 +94,7 @@ fn encoded(s: &Schema, batch: Batch) -> Vec<u8> {
 
 /// The groups `payload` decodes to, copied `slice` rows at a time, as owned [`Groups`].
 fn decoded(s: &Schema, payload: &[u8], slice: usize) -> (Header, Groups) {
-    let header = open(payload, s).unwrap();
+    let header = open(payload, s, Origin::Outside).unwrap();
     let (rw, n) = (s.row_words(), header.rows);
     let (mut offsets, mut rows) = (vec![0; n + 1], vec![0; n * rw]);
     let mut hashes = vec![0; n];
@@ -158,7 +158,7 @@ fn empty_sketch_states_take_no_sketch_bytes() {
     let s = schema();
     let g = groups(3);
     let payload = encoded(&s, g.all());
-    let header = open(&payload, &s).unwrap();
+    let header = open(&payload, &s, Origin::Outside).unwrap();
     // Rows 1 and 2 have sketches of 2 and 3 entries; row 0's state is empty.
     assert_eq!(header.sketches(&payload).len(), (5 + 2 * 3) + (5 + 3 * 3));
 }
@@ -265,14 +265,14 @@ fn every_truncation_and_extension_is_a_length_error() {
     let payload = encoded(&s, groups(6).all());
     for len in 0..payload.len() {
         assert_eq!(
-            open(&payload[..len], &s),
+            open(&payload[..len], &s, Origin::Outside),
             Err(DecodeError::Length),
             "{len} bytes"
         );
     }
     let mut longer = payload.clone();
     longer.push(0);
-    assert_eq!(open(&longer, &s), Err(DecodeError::Length));
+    assert_eq!(open(&longer, &s, Origin::Outside), Err(DecodeError::Length));
 }
 
 #[test]
@@ -297,7 +297,10 @@ fn a_frame_of_another_schema_is_rejected() {
     ];
     for other in others {
         assert_ne!(other.fingerprint(), s.fingerprint());
-        assert_eq!(open(&payload, &other), Err(DecodeError::Schema));
+        assert_eq!(
+            open(&payload, &other, Origin::Outside),
+            Err(DecodeError::Schema)
+        );
     }
 }
 
@@ -317,13 +320,15 @@ fn edited(payload: &[u8], edit: impl FnOnce(&mut Vec<u8>)) -> Vec<u8> {
     p
 }
 
+/// Both origins: a frame this process wrote is checked but for its keys ([`Origin`]), so a
+/// bad header or offsets fail it as they fail a frame from outside.
 #[test]
 fn malformed_headers_and_offsets_are_rejected() {
     let s = schema();
     let payload = encoded(&s, groups(4).all());
     // After four rows and their hashes.
     let offsets = HEADER + 8 * (s.row_words() + 1) * 4;
-    let keys_end = open(&payload, &s).unwrap().keys.1;
+    let keys_end = open(&payload, &s, Origin::Outside).unwrap().keys.1;
     let cases: [(&str, Edit, DecodeError); 9] = [
         ("magic", Box::new(|p| p[0] = b'P'), DecodeError::Header),
         // Version 4 read pairs' counts, which distinct-only combiners now leave 0.
@@ -359,11 +364,13 @@ fn malformed_headers_and_offsets_are_rejected() {
         ("rows", Box::new(|p| p[32] = 3), DecodeError::Length),
     ];
     for (case, edit, error) in cases {
-        assert_eq!(
-            open(&edited(&payload, |p| edit(p)), &s),
-            Err(error),
-            "{case}"
-        );
+        for origin in [Origin::Outside, Origin::Process] {
+            assert_eq!(
+                open(&edited(&payload, |p| edit(p)), &s, origin),
+                Err(error),
+                "{case} {origin:?}"
+            );
+        }
     }
 }
 
@@ -375,6 +382,8 @@ fn one_row(s: &Schema, key: &[u8], row: &[u64]) -> Vec<u8> {
     encoded(s, g.all())
 }
 
+/// From outside the process; a frame this process wrote is not read key by key, so the same
+/// keys pass.
 #[test]
 fn keys_that_put_key_would_not_write_are_rejected() {
     // GROUP BY (int, string, float).
@@ -404,19 +413,20 @@ fn keys_that_put_key_would_not_write_are_rejected() {
         ("bytes after the key", Box::new(|k| k.push(0))),
     ];
     let row = [1];
-    assert!(open(&one_row(&s, key, &row), &s).is_ok());
+    assert!(open(&one_row(&s, key, &row), &s, Origin::Outside).is_ok());
     for (case, edit) in cases {
-        let bad = edited(key, |k| edit(k));
+        let bad = one_row(&s, &edited(key, |k| edit(k)), &row);
         assert_eq!(
-            open(&one_row(&s, &bad, &row), &s),
+            open(&bad, &s, Origin::Outside),
             Err(DecodeError::Key),
             "{case}"
         );
+        assert!(open(&bad, &s, Origin::Process).is_ok(), "{case}");
     }
     let mut short = key.to_vec();
     short.truncate(len - 1);
     assert_eq!(
-        open(&one_row(&s, &short, &row), &s),
+        open(&one_row(&s, &short, &row), &s, Origin::Outside),
         Err(DecodeError::Key),
         "short"
     );
@@ -425,7 +435,12 @@ fn keys_that_put_key_would_not_write_are_rejected() {
     let mut key = vec![0; numeric.max_key_bytes()];
     let len = put_key(&numeric, &[Part::Int(5)], &mut key).unwrap();
     let canonical = one_row(&numeric, &key[..len], &row);
-    assert_eq!(open(&canonical, &numeric), Err(DecodeError::Offsets));
+    for origin in [Origin::Outside, Origin::Process] {
+        assert_eq!(
+            open(&canonical, &numeric, origin),
+            Err(DecodeError::Offsets)
+        );
+    }
 }
 
 #[test]
@@ -441,27 +456,27 @@ fn states_the_reducer_cannot_hold_are_rejected() {
         },
     )
     .unwrap();
-    assert!(open(&one_row(&s, &[], &row), &s).is_ok());
+    assert!(open(&one_row(&s, &[], &row), &s, Origin::Outside).is_ok());
     let too_many = [MAX_COUNT + 1, row[1], row[2]];
     assert_eq!(
-        open(&one_row(&s, &[], &too_many), &s),
+        open(&one_row(&s, &[], &too_many), &s, Origin::Outside),
         Err(DecodeError::State)
     );
     // A MIN's key of `-0.0`: not one `agg` writes.
     let negative_zero = [1, 1, !(-0.0f64).to_bits()];
     assert_eq!(
-        open(&one_row(&s, &[], &negative_zero), &s),
+        open(&one_row(&s, &[], &negative_zero), &s, Origin::Outside),
         Err(DecodeError::State)
     );
     // Empty, it may hold anything.
-    assert!(open(&one_row(&s, &[], &[1, 0, 12345]), &s).is_ok());
+    assert!(open(&one_row(&s, &[], &[1, 0, 12345]), &s, Origin::Outside).is_ok());
 }
 
 #[test]
 fn sketches_out_of_place_or_invalid_are_rejected() {
     let s = schema();
     let payload = encoded(&s, groups(3).all());
-    let header = open(&payload, &s).unwrap();
+    let header = open(&payload, &s, Origin::Outside).unwrap();
     let rw = s.row_words();
     // The sketch slot of row `r`, and where the sketches start.
     let slot_at = move |r: usize| HEADER + 8 * (r * rw + rw - 1);
@@ -507,21 +522,28 @@ fn sketches_out_of_place_or_invalid_are_rejected() {
     for (case, edit) in cases {
         let mut bad = payload.clone();
         edit(&mut bad);
-        assert_eq!(open(&bad, &s), Err(DecodeError::Sketch), "{case}");
+        assert_eq!(
+            open(&bad, &s, Origin::Outside),
+            Err(DecodeError::Sketch),
+            "{case}"
+        );
     }
     let dense = [&[DENSE][..], &[0; agg::REGISTERS][..]].concat();
     assert!(crate::sketch::is_valid(&dense));
     assert!(!crate::sketch::is_valid(&dense[..dense.len() - 1]));
 }
 
+/// Nor decoding what it opens, from either origin: a frame this process wrote, its keys not
+/// read, still decodes within its bytes.
 #[test]
 fn no_byte_changed_anywhere_makes_open_panic() {
     let s = schema();
     let payload = encoded(&s, groups(5).all());
-    for at in 0..payload.len() {
+    let origins = [Origin::Outside, Origin::Process];
+    for (at, origin) in (0..payload.len()).flat_map(|at| origins.map(|o| (at, o))) {
         for flip in [1u8, 0x80, 0xff] {
             let bad = edited(&payload, |p| p[at] ^= flip);
-            if let Ok(header) = open(&bad, &s) {
+            if let Ok(header) = open(&bad, &s, origin) {
                 let (rw, n) = (s.row_words(), header.rows);
                 let (mut offsets, mut rows) = (vec![0; n + 1], vec![0; n * rw]);
                 let mut hashes = vec![0; n];
@@ -602,7 +624,7 @@ fn packed_keys_go_as_tables_store_them_and_unpack_to_the_same_groups() {
 fn packed_keys_are_read_only_by_their_schema_and_only_when_they_pack_canonical_keys() {
     let s = packed_schema();
     let payload = encoded_packed(&s, &packed_groups(&s, 4));
-    let header = open(&payload, &s).unwrap();
+    let header = open(&payload, &s, Origin::Outside).unwrap();
     let key = header.keys.0;
     // Row 0's key: its mask, its first int's 2 bytes, then its float's 8.
     let float = key + 3;
@@ -633,12 +655,12 @@ fn packed_keys_are_read_only_by_their_schema_and_only_when_they_pack_canonical_k
             DecodeError::Offsets,
         ),
     ];
+    // A frame this process wrote is not read key by key: only the keys' length fails it.
     for (case, edit, error) in cases {
-        assert_eq!(
-            open(&edited(&payload, |p| edit(p)), &s),
-            Err(error),
-            "{case}"
-        );
+        let bad = edited(&payload, |p| edit(p));
+        assert_eq!(open(&bad, &s, Origin::Outside), Err(error), "{case}");
+        let process = (error == DecodeError::Offsets).then_some(error);
+        assert_eq!(open(&bad, &s, Origin::Process).err(), process, "{case}");
     }
     // Packed otherwise: its first int at 4 bytes, so its keys are 17.
     let specs = vec![spec(0, Agg::Count)];
@@ -651,10 +673,16 @@ fn packed_keys_are_read_only_by_their_schema_and_only_when_they_pack_canonical_k
         .unwrap()
         .with_proofs(wider)
         .unwrap();
-    assert_eq!(open(&payload, &wider), Err(DecodeError::Schema));
+    assert_eq!(
+        open(&payload, &wider, Origin::Outside),
+        Err(DecodeError::Schema)
+    );
     // Version 2's packed keys flag is no flag of version 3's.
     let packed_flag = edited(&payload, |p| p[5] |= 2);
-    assert_eq!(open(&packed_flag, &s), Err(DecodeError::Header));
+    assert_eq!(
+        open(&packed_flag, &s, Origin::Outside),
+        Err(DecodeError::Header)
+    );
 }
 
 #[test]
@@ -710,11 +738,11 @@ fn packed_keys_are_accepted_only_when_each_packs_a_canonical_key() {
                 g.push(&key[..len], &[1]);
             }
             let payload = encoded_packed(s, &g);
-            let header = open(&payload, s).unwrap();
+            let header = open(&payload, s, Origin::Outside).unwrap();
             for at in header.keys.0..header.keys.1 {
                 for flip in [1u8, 0x80, 0xff] {
                     let bad = edited(&payload, |p| p[at] ^= flip);
-                    let opened = open(&bad, s);
+                    let opened = open(&bad, s, Origin::Outside);
                     let mut canonical = [0; MAX_FIXED];
                     let canonical = header
                         .keys(&bad)
@@ -777,7 +805,7 @@ fn text_states_round_trip_and_invalid_ones_are_rejected() {
         assert_eq!(decoded(&s, &payload, slice).1, g, "slices of {slice}");
     }
     // Row 1's MIN is the first state: the empty value.
-    let held = open(&payload, &s).unwrap().tail.0;
+    let held = open(&payload, &s, Origin::Outside).unwrap().tail.0;
     assert_eq!(payload[held..held + 5], text_state(b"")[..]);
     let longest = (crate::text::MAX_TEXT as u32 + 1).to_le_bytes();
     let cases: [(&str, Edit); 3] = [
@@ -793,7 +821,7 @@ fn text_states_round_trip_and_invalid_ones_are_rejected() {
     ];
     for (case, edit) in cases {
         assert_eq!(
-            open(&edited(&payload, edit), &s),
+            open(&edited(&payload, edit), &s, Origin::Outside),
             Err(DecodeError::Sketch),
             "{case}"
         );

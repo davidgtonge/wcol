@@ -2,6 +2,7 @@
 //! frames and every Parquet file are checked byte for byte against outputs recorded from the
 //! old engine's finaliser (`testutil::assert_golden`); row inputs against rows worked out here.
 
+use wcol_aggregate::frame::Origin;
 use wcol_aggregate::Reducer;
 
 use super::{config, task_bytes, Merge};
@@ -544,7 +545,7 @@ fn a_group_dropped_as_it_lands_still_types_the_columns() {
     for stream in &streams {
         for (kind, payload) in wcs_frames(stream) {
             if kind == FrameKind::Partial {
-                values.push(payload).unwrap();
+                values.push(payload, Origin::Outside).unwrap();
             }
         }
     }
@@ -568,7 +569,7 @@ fn a_frame_refused_while_the_tail_waits_is_taken_once_when_offered_again() {
         .collect();
     let frames: Vec<_> = partials
         .iter()
-        .map(|payload| frames::decode(&schema, payload).unwrap())
+        .map(|payload| frames::decode(&schema, payload, Origin::Outside).unwrap())
         .collect();
     let groups: usize = frames.iter().map(|frame| frame.groups().len()).sum();
     assert!(frames.len() > 2, "several frames");

@@ -752,7 +752,7 @@ impl Host {
             self.carries += live_bytes() - before;
             drop(reclaimed);
             let before = allocs();
-            let lent = input_lend(r, s, buf, len);
+            let lent = input_lend(r, s, buf, len, frame::Origin::Outside);
             assert_eq!(allocs(), before, "input_lend allocated");
             match lent {
                 Ok(()) => {
@@ -1474,7 +1474,7 @@ fn assert_hashes_carried(schema: &Schema, bytes: &[u8], case: &str) {
             continue;
         }
         let payload = &bytes[at + HEADER_BYTES..][..len];
-        let header = frame::open(payload, schema).unwrap();
+        let header = frame::open(payload, schema, frame::Origin::Outside).unwrap();
         let n = header.rows;
         let (mut offsets, mut hashes) = (vec![0; n + 1], vec![0; n]);
         let mut rows = vec![0; n * schema.row_words()];
@@ -3531,7 +3531,7 @@ fn a_refused_carry_fails_the_reducer_out_of_memory() {
     assert!(matches!(step(&mut r, Event::Poll), Action::NeedInput));
     // A buffer that ends just past the first frame's header.
     let cut = HEADER_BYTES + 1;
-    input_lend(&mut r, 0, bytes[..cut].into(), cut).unwrap();
+    input_lend(&mut r, 0, bytes[..cut].into(), cut, frame::Origin::Outside).unwrap();
     assert!(matches!(step(&mut r, Event::Poll), Action::NeedInput));
     LIMIT.with(|limit| limit.set(live_bytes()));
     let reclaimed = input_reclaim(&mut r, 0);

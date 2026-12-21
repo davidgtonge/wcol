@@ -429,7 +429,10 @@ impl Stream {
             stream::StreamStatus::FrameReady(frame) => {
                 if frame.kind == stream::FrameKind::Partial {
                     let payload = stream::payload(&self.stream, frame);
-                    self.values.push(payload).map_err(FinaliseError::Values)?;
+                    let origin = stream::origin(&self.stream);
+                    self.values
+                        .push(payload, origin)
+                        .map_err(FinaliseError::Values)?;
                     send_streamed(&mut self.values, tail)?;
                 }
                 stream::consume(&mut self.stream, frame);

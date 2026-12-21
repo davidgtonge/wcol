@@ -1773,15 +1773,21 @@ fn emit_from(config: &Config) -> Result<Option<Box<[Option<u32>]>>, ConfigError>
     Ok(Some(from.into_boxed_slice()))
 }
 
-/// Lend `stream` the host's next `len` bytes, at the start of `buf`, then step with
-/// [`Event::Poll`]. The reducer reads their frames where they lie, and copies only a frame
-/// a buffer's end cuts.
-pub fn input_lend(r: &mut Reducer, stream: usize, buf: Box<[u8]>, len: usize) -> Result<(), Error> {
+/// Lend `stream` the host's next `len` bytes, from `origin`, at the start of `buf`, then step
+/// with [`Event::Poll`]. The reducer reads their frames where they lie, and copies only a frame
+/// a buffer's end cuts. `origin` says how much of each frame it checks ([`frame::Origin`]).
+pub fn input_lend(
+    r: &mut Reducer,
+    stream: usize,
+    buf: Box<[u8]>,
+    len: usize,
+    origin: frame::Origin,
+) -> Result<(), Error> {
     let s = r
         .streams
         .get_mut(stream)
         .ok_or(Error::NoSuchStream(stream))?;
-    stream::lend(s, buf, len).map_err(|error| Error::Stream { stream, error })
+    stream::lend(s, buf, len, origin).map_err(|error| Error::Stream { stream, error })
 }
 
 /// `stream`'s lent buffer back, once the reducer has read every whole frame in it. The
@@ -2194,8 +2200,9 @@ fn take_frame(r: &mut Reducer, stream: usize, frame: Frame) -> Result<(), Error>
         FrameKind::End => stream::consume(&mut r.streams[stream], frame),
         FrameKind::Partial => {
             r.charge(Charge::Open);
-            let payload = stream::payload(&r.streams[stream], frame);
-            let header = frame::open(payload, &r.config.schema)
+            let s = &r.streams[stream];
+            let payload = stream::payload(s, frame);
+            let header = frame::open(payload, &r.config.schema, stream::origin(s))
                 .map_err(|error| Error::Decode { stream, error })?;
             r.stats.taken.note(payload.len(), header.rows);
             r.frame = Some(PendingFrame {

@@ -23,6 +23,7 @@ fn program(filter: Vec<Predicate>, output: ScanOutput) -> ScanProgram {
             dictionary_bytes: 1 << 20,
             string_bytes: 1 << 20,
             window: 4,
+            reads: 4,
             read_bytes: 1 << 20,
             gap_bytes: 1 << 10,
         },

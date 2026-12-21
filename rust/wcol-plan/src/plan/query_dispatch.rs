@@ -732,6 +732,7 @@ pub(crate) fn node_programs(
                     dictionary_bytes: 0,
                     string_bytes: 0,
                     window: 0,
+                    reads: 0,
                     read_bytes: 0,
                     gap_bytes: 0,
                 },

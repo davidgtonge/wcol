@@ -102,6 +102,7 @@ fn a_sized_scan_is_the_footers_budgets_and_the_reads_its_chunks_need() {
             window: 2,
             read_bytes: 2000,
             gap_bytes: 128 << 10,
+            reads: 2,
         }
     );
     let config = scan_config(&scan, 2, 1024);
@@ -121,11 +122,18 @@ fn a_scan_splits_its_window_into_the_buffers_it_asks_for() {
     let sized = |buffers| {
         let reads = Reads { buffers, ..reads() };
         let scan = size_scan(&footer, reads, 1024, Dictionaries::Lent, SCAN_BYTES_LIMIT).unwrap();
-        (scan.window, scan.read_bytes)
+        let config = scan_config(&scan, 2, 1024);
+        (
+            scan.window,
+            scan.read_bytes,
+            config.ahead,
+            config.queued_row_groups,
+        )
     };
-    // Two reads of 2000 bytes, as two buffers or as four of 1000.
-    assert_eq!(sized(2), (2, 2000));
-    assert_eq!(sized(4), (4, 1000));
+    // Two reads of 2000 bytes, as two buffers or as four of 1000; either reads one ahead and
+    // queues two row groups.
+    assert_eq!(sized(2), (2, 2000, 1, 2));
+    assert_eq!(sized(4), (4, 1000, 1, 2));
 }
 
 #[test]

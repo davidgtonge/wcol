@@ -17,7 +17,7 @@ use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_data::{emptied_views, OwnedWcolBatch, WcolBatch, WcolColumn};
 use wcol_predicate::{CmpOp, Literal, Predicate};
 
-use super::combine::{self, CombineOutput};
+use super::combine::{self, CombineOutput, ROW_HASH_BYTES};
 use super::program::ingest::{IngestGroup, IngestGroupChunk};
 use super::program::{predicates_bytes, RowSend, Rows, ScanOutput, ScanProgram, ScanSource};
 use super::source::{skipping_bytes, Next, ParquetScan};
@@ -785,15 +785,27 @@ fn row_output_bytes(rows: &Rows, batch_rows: usize, string_bytes: usize) -> Opti
                 .checked_add(top_k_room(n, columns)?)?
         }
     };
-    let parquet = match rows.send {
+    let send = match &rows.send {
         RowSend::Parquet { .. } => parquet_sink_bytes(batch)?,
+        RowSend::Hash { keys, .. } => hash_split_bytes(batch_rows, columns, keys.len())?,
         RowSend::Coordinator | RowSend::Ranges { .. } => 0,
         #[cfg(feature = "kmeans")]
         RowSend::Resident(_) => 0,
     };
     held.checked_add(SINK_BYTES)?
-        .checked_add(parquet)?
+        .checked_add(send)?
         .checked_add(views_bytes(columns))
+}
+
+/// What splitting a batch of `batch_rows` rows of `columns` columns by the hash of `keys` of
+/// them holds besides the batch ([`RowSink::push`]): its parts, each row's key and hash, the
+/// key's numeric parts written (`ROW_HASH_BYTES`). A text key's bytes are its column's, counted
+/// in the text copies.
+fn hash_split_bytes(batch_rows: usize, columns: usize, keys: usize) -> Option<usize> {
+    let key = keys
+        .checked_mul(size_of::<u64>())?
+        .checked_add(ROW_HASH_BYTES)?;
+    rows_bytes(1, batch_rows, columns)?.checked_add(batch_rows.checked_mul(key)?)
 }
 
 /// The room a top-k of `n` rows of `columns` columns starts with, in its scan's floor: the
@@ -1183,6 +1195,7 @@ fn needed_catalog_ids(output: &ScanOutput) -> Vec<u32> {
                         }
                     }
                 }
+                RowSend::Hash { keys, .. } => ids.extend_from_slice(keys),
                 RowSend::Coordinator => {}
                 #[cfg(feature = "kmeans")]
                 RowSend::Resident(_) => {}

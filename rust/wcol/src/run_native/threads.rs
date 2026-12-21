@@ -169,6 +169,9 @@ pub(super) fn run<W: Write + Send>(
     outside: Option<Outside>,
 ) -> Result<(Vec<Ended<W>>, Waited, Memory), NativeError> {
     let count = tasks.len();
+    if trace::on() {
+        trace::now();
+    }
     let places = threads.io_places.max(1);
     let (events, own, held, passes) = match outside {
         Some(Outside {
@@ -229,6 +232,7 @@ pub(super) fn run<W: Write + Send>(
         .state
         .into_inner()
         .unwrap_or_else(PoisonError::into_inner);
+    trace::flush(threads.workers.max(1));
     if let Some(failed) = state.failed {
         return Err(failed);
     }
@@ -239,6 +243,52 @@ pub(super) fn run<W: Write + Send>(
         lock: Duration::from_nanos(shared.lock_wait.into_inner()),
     };
     Ok((ended(state.tasks)?, waited, state.pool.memory()))
+}
+
+// MEASUREMENT ONLY (sub-row-group-units): a timeline of claims, finishes, busy and idle spans.
+pub(super) mod trace {
+    use std::sync::Mutex;
+    use std::time::Instant;
+    pub static EVENTS: Mutex<Vec<(char, i64, u128, u128)>> = Mutex::new(Vec::new());
+    pub static BASE: Mutex<Option<Instant>> = Mutex::new(None);
+    pub fn on() -> bool {
+        std::env::var_os("WCOL_TIMELINE").is_some()
+    }
+    pub fn now() -> u128 {
+        BASE.lock()
+            .unwrap()
+            .get_or_insert_with(Instant::now)
+            .elapsed()
+            .as_micros()
+    }
+    pub fn push(kind: char, id: i64, a: u128, b: u128) {
+        if on() {
+            EVENTS.lock().unwrap().push((kind, id, a, b));
+        }
+    }
+    pub fn flush(workers: usize) {
+        if !on() {
+            return;
+        }
+        let events = std::mem::take(&mut *EVENTS.lock().unwrap());
+        *BASE.lock().unwrap() = None;
+        let path = std::env::var("WCOL_TIMELINE").unwrap();
+        let mut out = format!("{{\"workers\":{workers},\"events\":[");
+        for (i, (k, id, a, b)) in events.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push_str(&format!("[\"{k}\",{id},{a},{b}]"));
+        }
+        out.push_str("]}\n");
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .unwrap();
+        f.write_all(out.as_bytes()).unwrap();
+    }
 }
 
 struct Shared<'a, W> {
@@ -357,11 +407,15 @@ fn work<W: Write>(shared: &Shared<W>) {
                 return;
             }
             let waited = Instant::now();
+            let t0 = if trace::on() { trace::now() } else { 0 };
             state = shared
                 .workers
                 .wait(state)
                 .unwrap_or_else(PoisonError::into_inner);
             state.idle += waited.elapsed();
+            if trace::on() {
+                trace::push('i', -1, t0, trace::now());
+            }
             continue;
         };
         let at = state.ready.swap_remove(index);
@@ -398,8 +452,18 @@ fn work<W: Write>(shared: &Shared<W>) {
                 continue;
             }
         };
+        let t0 = if trace::on() { trace::now() } else { 0 };
         state = run_task(shared, at, &mut task);
+        if trace::on() {
+            trace::push('b', at as i64, t0, trace::now());
+        }
         if state.run[at] == Run::Finished {
+            trace::push(
+                'f',
+                at as i64,
+                if trace::on() { trace::now() } else { 0 },
+                0,
+            );
             drop(state);
             let end = task.end();
             state = shared.lock();
@@ -563,7 +627,15 @@ impl<W> Host for Worker<'_, '_, W> {
     }
 
     fn claim(&mut self, task: u32) -> Result<Option<u32>, String> {
-        self.shared.lock().claims.next(task)
+        let got = self.shared.lock().claims.next(task);
+        if trace::on() {
+            let unit = match &got {
+                Ok(Some(u)) => *u as u128,
+                _ => u128::MAX,
+            };
+            trace::push('c', task as i64, trace::now(), unit);
+        }
+        got
     }
 
     fn progressed(&mut self) {

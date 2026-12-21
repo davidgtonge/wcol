@@ -213,7 +213,11 @@ pub fn scan_config(scan: &ScannerSettings, columns: usize, batch_rows: usize) ->
         read_bytes: size(scan.read_bytes),
         gap_bytes: scan.gap_bytes,
         header_bytes: HEADER_BYTES,
-        queued_row_groups: window,
+        // MEASUREMENT ONLY: override the row-group queue.
+        queued_row_groups: std::env::var("WCOL_QUEUED_RG")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(window),
     }
 }
 

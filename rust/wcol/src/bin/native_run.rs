@@ -5,8 +5,9 @@
 //!     data/hits_subset_500k.parquet 'SELECT COUNT(*) FROM hits' [--threads N] [--nodes N] \
 //!     [--table hits] [--memory BYTES]
 //! ```
-//! The query is planned for the native host on at most `--nodes` scans (default: one a worker)
-//! and run on `--threads` workers (default: one a core); `--threads 0` runs the single-thread
+//! The query is planned for the native host on at most `--nodes` scans (default:
+//! `native_job::default_scans`, one a worker up to the host's 128 input streams) and run on
+//! `--threads` workers (default: one a core); `--threads 0` runs the single-thread
 //! executor in tier order. A graph runs within `--memory` bytes (default: three quarters of the
 //! memory it may use, or all but 1 GiB past 4 GiB, `budget_of`): refused before any task opens if its tasks' floors exceed it,
 //! and its reducers grow from the rest or spill.
@@ -22,7 +23,7 @@ use std::time::Instant;
 
 use serde_json::Map;
 use wcol::alloc_track;
-use wcol::native_job::{footer, json_body, plan, run_job};
+use wcol::native_job::{default_scans, footer, json_body, plan, run_job};
 use wcol::run_native::{Executor, Order, Source, Threads};
 use wcol_plan::plan::job_plan::PlanRequest;
 
@@ -70,7 +71,7 @@ fn parse_args() -> Result<Args, String> {
         }
     }
     let [path, sql]: [String; 2] = positional.try_into().map_err(|_| USAGE.to_string())?;
-    let nodes = nodes.unwrap_or(threads.max(1) as u32);
+    let nodes = nodes.unwrap_or(default_scans(threads));
     if nodes == 0 {
         return Err("--nodes must be positive".into());
     }

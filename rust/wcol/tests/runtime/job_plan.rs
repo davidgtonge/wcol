@@ -2907,3 +2907,35 @@ fn a_grouping_cte_is_a_step_whose_table_the_query_reads() {
     assert_eq!(class, ErrorClass::Refused);
     assert!(message.contains("of no rows"), "{message}");
 }
+
+/// A run on more workers than a node has input streams (192, c6a.metal's vCPUs) plans
+/// `default_scans` scans and answers as one scan on one thread does; 192 scans asked for are
+/// refused.
+#[test]
+fn more_workers_than_input_streams_answer() {
+    const WORKERS: usize = 192;
+    let scans = wcol::native_job::default_scans(WORKERS);
+    assert_eq!(scans, 128);
+    let run = |nodes, executor| FileRun {
+        table: "t",
+        types: &[],
+        batch_rows: 32_768,
+        nodes,
+        executor,
+        budget: None,
+    };
+    for sql in [
+        "SELECT COUNT(*) FROM t",
+        "SELECT RegionID, COUNT(DISTINCT UserID) AS u FROM t GROUP BY RegionID ORDER BY u DESC LIMIT 10",
+    ] {
+        let wide = table_answer(&hits_subset_path(), sql, &run(scans, Threads::new(WORKERS).into()));
+        let one = table_answer(&hits_subset_path(), sql, &run(1, Executor::Single(Order::Tiers)));
+        assert_eq!(wide.unwrap(), one.unwrap(), "{sql}");
+    }
+    let refused = table_answer(
+        &hits_subset_path(),
+        "SELECT COUNT(*) FROM t",
+        &run(WORKERS as u32, Threads::new(WORKERS).into()),
+    );
+    assert_eq!(refused.unwrap_err().class(), ErrorClass::BadInput);
+}

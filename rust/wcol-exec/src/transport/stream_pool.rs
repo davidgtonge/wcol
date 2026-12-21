@@ -1450,6 +1450,14 @@ impl StreamPoolSession {
         }
     }
 
+    /// The host has `bytes` more for a reducer than it opened with, such as the floors of scans
+    /// that ended ([`wcol_aggregate::Reducer::raise`]). Any other task ignores them.
+    pub fn raise(&mut self, bytes: usize) {
+        if let Driver::Reduce(task) = &mut self.driver {
+            task.raise(bytes);
+        }
+    }
+
     /// The host ran the waiting op: a reducer's spill op or growth, or the growth of a task
     /// that keeps rows.
     pub fn complete_spill(&mut self, ok: bool) -> WcolResult<()> {

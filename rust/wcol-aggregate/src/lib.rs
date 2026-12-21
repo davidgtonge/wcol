@@ -1025,6 +1025,15 @@ impl Reducer {
         }
     }
 
+    /// The host has `bytes` more for this reducer than when it opened, such as the floors of
+    /// scans that ended: [`Config::block_memory`] grows by them, so the blocks keep more in
+    /// memory and a rebuild's table grows further before it splits. Each growth into them is
+    /// still granted by the host ([`Action::Grow`]), so a host that raises a reducer holds no
+    /// more than it grants, and [`Reducer::bytes_for`] counts them.
+    pub fn raise(&mut self, bytes: usize) {
+        self.config.block_memory = self.config.block_memory.saturating_add(bytes);
+    }
+
     pub fn new(config: Config) -> Result<Self, ConfigError> {
         let dims = dims(&config)?;
         // Every size below is part of this checked total, so none overflows.

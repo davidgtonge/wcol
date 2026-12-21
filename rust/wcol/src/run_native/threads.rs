@@ -405,7 +405,12 @@ fn work<W: Write>(shared: &Shared<W>) {
             state = shared.lock();
             match end {
                 Ok(mut end) => {
-                    end.held = state.pool.ended(at);
+                    let ended = state.pool.ended(at);
+                    end.held = ended.held;
+                    for &table in &ended.tables {
+                        state.completions[table].push_back(Completion::Raise(ended.raise));
+                        shared.pending[table].store(true, Ordering::Release);
+                    }
                     state.tasks[at] = Slot::Ended(end);
                 }
                 Err(error) => shared.fail(&mut state, error),

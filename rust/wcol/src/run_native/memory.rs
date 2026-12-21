@@ -20,11 +20,22 @@ use wcol_exec::transport::spill::GrowPlan;
 
 use super::NativeError;
 
-/// A task's floor, and the part of it in its output slots.
+/// A task's floor, the part of it in its output slots, and whether it is a reducer whose table
+/// has a share of the pool ([`size_tables`]) that the ends of other tasks raise.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct Floor {
     pub bytes: u64,
     pub outputs: u64,
+    pub share: bool,
+}
+
+/// What a task's end gave back: the most it held of the budget, and the bytes each table with a
+/// share still open, `tables`, may grow further, `raise` ([`Pool::ended`]).
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(super) struct Ended {
+    pub held: u64,
+    pub raise: u64,
+    pub tables: Vec<usize>,
 }
 
 /// What the host's memory did over a run.
@@ -134,6 +145,20 @@ struct Held {
     most_temporary: u64,
 }
 
+impl Held {
+    /// An ended task's: it holds nothing, and has no share to raise.
+    const ENDED: Held = Held {
+        floor: Floor {
+            bytes: 0,
+            outputs: 0,
+            share: false,
+        },
+        extra: 0,
+        temporary: 0,
+        most_temporary: 0,
+    };
+}
+
 impl Pool {
     /// Reserve the host's own structures, `host` bytes, and every task's floor from `budget`: a
     /// graph whose floors and host exceed it opens nothing.
@@ -192,12 +217,25 @@ impl Pool {
     }
 
     /// Task `at` ended, its memory freed but for its output slots: the most it held of the
-    /// budget, its floor, its grants and the most temporary bytes at once.
-    pub fn ended(&mut self, at: usize) -> u64 {
-        let held = std::mem::take(&mut self.tasks[at]);
+    /// budget, its floor, its grants and the most temporary bytes at once. The floor it freed,
+    /// when it had no share, such as a scan's, raises each share still open by an even part of
+    /// it: shares are even (section 6), and a table sized when the graph opened would otherwise
+    /// never use the memory its scans held.
+    pub fn ended(&mut self, at: usize) -> Ended {
+        let held = std::mem::replace(&mut self.tasks[at], Held::ENDED);
         let freed = held.floor.bytes - held.floor.outputs;
         self.free += freed + held.extra + held.temporary;
-        held.floor.bytes + held.extra + held.most_temporary
+        let tables: Vec<usize> = match held.floor.share {
+            true => Vec::new(),
+            false => (0..self.tasks.len())
+                .filter(|&t| self.tasks[t].floor.share)
+                .collect(),
+        };
+        Ended {
+            held: held.floor.bytes + held.extra + held.most_temporary,
+            raise: freed / (tables.len().max(1) as u64),
+            tables,
+        }
     }
 
     pub fn memory(&self) -> Memory {
@@ -218,7 +256,11 @@ mod tests {
     use wcol_exec::tasks::reduce::program::{HashReducerProgram, SpillTarget};
 
     fn floor(bytes: u64, outputs: u64) -> Floor {
-        Floor { bytes, outputs }
+        Floor {
+            bytes,
+            outputs,
+            share: false,
+        }
     }
 
     fn plan(extra_bytes: u64, temporary_bytes: u64) -> GrowPlan {
@@ -249,6 +291,29 @@ mod tests {
         ));
     }
 
+    /// A task with no share that ends, a scan, raises each share still open by an even part of
+    /// the floor it freed, its output slots kept; a table's end raises none.
+    #[test]
+    fn a_scans_end_raises_the_shares_still_open() {
+        let table = Floor {
+            share: true,
+            ..floor(20, 0)
+        };
+        let floors = vec![floor(70, 10), table, table, floor(30, 0)];
+        let mut pool = Pool::new(200, 0, floors).unwrap();
+        let ended = pool.ended(0);
+        assert_eq!(
+            (ended.held, ended.raise, ended.tables),
+            (70, 30, vec![1, 2])
+        );
+        assert_eq!(pool.ended(1).tables, Vec::<usize>::new());
+        let ended = pool.ended(3);
+        assert_eq!((ended.raise, ended.tables), (30, vec![2]));
+        // What was raised is still granted from the pool: what task 2 and task 0's slots hold
+        // leave of the budget.
+        assert!(pool.grant(2, plan(170, 0)) && !pool.grant(2, plan(1, 0)));
+    }
+
     #[test]
     fn a_growth_is_granted_whole_or_refused() {
         let mut pool = Pool::new(100, 0, vec![floor(70, 0)]).unwrap();
@@ -271,11 +336,11 @@ mod tests {
         // 50 + 15 + 30 reserved: 5 left.
         assert!(!pool.grant(0, plan(6, 0)));
         // The second task's floor comes back, but for its output slots.
-        assert_eq!(pool.ended(1), 30);
+        assert_eq!(pool.ended(1).held, 30);
         assert!(pool.grant(0, plan(25, 0)));
         assert!(!pool.grant(0, plan(1, 0)));
         // It held its floor, 40 granted, and at most 10 temporary bytes at once.
-        assert_eq!(pool.ended(0), 100);
+        assert_eq!(pool.ended(0).held, 100);
         assert!(pool.grant(0, plan(90, 0)));
         assert_eq!(pool.memory().peak, 100);
     }

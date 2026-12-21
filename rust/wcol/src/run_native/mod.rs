@@ -483,7 +483,10 @@ fn reserve_edges(
             continue;
         };
         let program = with_target(&tasks[at].program, table.target);
-        floors[i] = floor_of(at, &program)?;
+        floors[i] = Floor {
+            share: reducer_on_share(&tasks[at].program),
+            ..floor_of(at, &program)?
+        };
         let encoded = program.encode();
         debug_assert_eq!(encoded.capacity(), programs[i].capacity());
         programs[i] = encoded;
@@ -510,6 +513,13 @@ fn table_config(program: &TaskProgram, slots: Slots) -> Result<Option<reduce::Co
         },
         TaskProgram::Reducer(_) | TaskProgram::Scan(_) => Ok(None),
     }
+}
+
+/// Whether `program` is a reducer whose table its host sizes to a share
+/// ([`SpillTarget::HostShare`]), and so grows as other tasks end ([`memory::Ended`]); not one
+/// whose target the plan fixed.
+fn reducer_on_share(program: &TaskProgram) -> bool {
+    matches!(program, TaskProgram::Reducer(r) if matches!(r.spill, Some((SpillTarget::HostShare, _))))
 }
 
 /// `program` with its table's spill target `target`, a program [`table_config`] gives a table.
@@ -589,6 +599,7 @@ fn task_floor(program: &TaskProgram, ports: &TaskPorts, slots: Slots) -> Result<
     Ok(Floor {
         bytes: floor(program, ports, slots)? as u64,
         outputs: (ports.outputs as u64).saturating_mul(slots.output as u64),
+        share: false,
     })
 }
 
@@ -1061,6 +1072,9 @@ enum Completion {
     Spill { ok: bool, waited: Duration },
     /// The I/O operation failed.
     Failed(String),
+    /// The host has these bytes more for the task's table than it opened with
+    /// ([`StreamPoolSession::raise`]).
+    Raise(u64),
 }
 
 /// What a task's run needs from the executor running it. The run itself, its session's steps
@@ -1271,6 +1285,10 @@ impl<W: Write> Task<W> {
                     self.measured.heap(|| session.complete_spill(ok))
                 }
                 Completion::Failed(error) => return Err(task_error(self.id, error)),
+                Completion::Raise(bytes) => {
+                    session.raise(usize::try_from(bytes).unwrap_or(usize::MAX));
+                    Ok(())
+                }
             };
             done.map_err(|err| task_error(self.id, err))?;
         }

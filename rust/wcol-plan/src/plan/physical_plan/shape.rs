@@ -26,6 +26,20 @@ pub enum Shape {
         project: Option<Vec<u32>>,
         sink: Sink,
     },
+    /// Rows whose windows all partition by `keys`, at least one column: the scans send each row
+    /// by its keys' hash ([`RowSend::Hash`](wcol_exec::tasks::scan::program::RowSend)) to one
+    /// of `partitions` window tasks, which computes the windows over the whole partitions it
+    /// holds and, under a LIMIT, keeps its first `skip + fetch` rows; one root then sorts,
+    /// limits, projects and sends them to `sink`, as [`Shape::Rows`]'s does. Native only.
+    HashWindows {
+        keys: Vec<u32>,
+        partitions: u32,
+        windows: Vec<Window>,
+        sort: Vec<SortKey>,
+        limit: Option<Limit>,
+        project: Option<Vec<u32>>,
+        sink: Sink,
+    },
     /// A sorted export without LIMIT or OFFSET on two or more nodes: the scans split their rows
     /// by `sort` at `splits`, and each of `splits.len() + 1` range workers sorts its range,
     /// projects it and writes it.
@@ -347,6 +361,20 @@ pub(super) fn plan_shape(
         }
         Body::Rows { project, windows } => (project.clone(), windows.clone()),
     };
+    let row_bytes = window_row_bytes(plan.columns.len(), windows.len());
+    if let Some((keys, partitions)) =
+        window_exchange_for(&windows, source_rows, row_bytes, config, metadata)?
+    {
+        return Ok(Shape::HashWindows {
+            keys,
+            partitions,
+            windows,
+            sort,
+            limit,
+            project,
+            sink,
+        });
+    }
     // One root computes a window over every row: no scan or range holds them all.
     let (Sink::Parquet { row_group_rows }, true) = (sink, windows.is_empty()) else {
         return Ok(Shape::Rows {

@@ -30,9 +30,10 @@ pub fn result_columns(
             Shape::Gather(merge) | Shape::Hash { merge, .. } => {
                 merge.aggregate.group_by.len() as u32
             }
-            Shape::Parts { .. } | Shape::Rows { .. } | Shape::RangeSort { .. } => {
-                return row_result_columns(output)
-            }
+            Shape::Parts { .. }
+            | Shape::Rows { .. }
+            | Shape::HashWindows { .. }
+            | Shape::RangeSort { .. } => return row_result_columns(output),
         },
     };
     output
@@ -92,6 +93,39 @@ pub fn row_steps(
     steps.extend(order_steps(sort.to_vec(), limit));
     steps.extend(project.map(|project| CoordinatorStep::Project(project.to_vec())));
     steps.extend(file);
+    steps
+}
+
+/// A window task's steps, before a root runs [`row_steps`] without its windows over every
+/// task's rows: its `windows`, then, under a LIMIT, its first `skip + fetch` rows by `sort`
+/// (any, unsorted), then the columns the root reads, `project`'s and `sort`'s.
+pub fn window_task_steps(
+    windows: &[Window],
+    sort: &[SortKey],
+    limit: Option<Limit>,
+    project: Option<&[u32]>,
+) -> Vec<CoordinatorStep> {
+    let mut steps = vec![CoordinatorStep::Window(windows.to_vec())];
+    if let Some(Limit {
+        skip,
+        fetch: Some(fetch),
+    }) = limit
+    {
+        let first = Limit {
+            skip: 0,
+            fetch: Some(skip.saturating_add(fetch)),
+        };
+        steps.extend(order_steps(sort.to_vec(), Some(first)));
+    }
+    if let Some(project) = project {
+        let sorted = sort.iter().filter_map(|key| match key.target {
+            SortTarget::Column(column) => Some(column),
+            SortTarget::Aggregate(_) => None,
+        });
+        let mut read = project.to_vec();
+        read.extend(sorted.filter(|column| !project.contains(column)));
+        steps.push(CoordinatorStep::Project(read));
+    }
     steps
 }
 

@@ -5,8 +5,8 @@
 use crate::plan::column_types::{check_read, print};
 use crate::plan::derived_keys::derive_keys;
 use crate::plan::execution_graph::{
-    build_aggregate_graph, build_hash_graph, build_parquet_parts, build_range_sort_graph,
-    build_row_graph, row_root_program, ExecutionPlan, TaskWork,
+    build_aggregate_graph, build_hash_graph, build_hash_window_graph, build_parquet_parts,
+    build_range_sort_graph, build_row_graph, row_root_program, ExecutionPlan, TaskWork,
 };
 use crate::plan::logical::WcolLogicalPlan;
 use crate::plan::physical_plan::{
@@ -16,6 +16,7 @@ use crate::plan::physical_plan::{
 use crate::plan::refusal::Refusal;
 use crate::plan::result::{
     export_steps, exports_date, finalize_steps, result_columns, row_file, row_frames, row_steps,
+    window_task_steps,
 };
 use crate::plan::scans::{best_units_first, node_scans, scan_output, top_k_ranges};
 use crate::plan::sql_parser::{
@@ -611,6 +612,25 @@ pub(crate) fn scan_graph(
             let steps = row_steps(windows, sort, *limit, project, file);
             let root = row_root_program(programs.len() as u32, steps);
             build_row_graph(programs, root, config)
+        }
+        // Each window task computes the windows of the partitions it holds, then the root
+        // orders, limits, projects and sinks their rows.
+        Shape::HashWindows {
+            partitions,
+            windows,
+            sort,
+            limit,
+            project,
+            sink,
+            ..
+        } => {
+            let programs = scans()?;
+            let project = project.as_deref();
+            let ids = project.unwrap_or(&plan.columns);
+            let file = row_file(*sink, ids, catalog(&programs), windows, columns)?;
+            let window = window_task_steps(windows, sort, *limit, project);
+            let root = row_steps(&[], sort, *limit, project, file);
+            build_hash_window_graph(programs, config, window, root, *partitions)
         }
         Shape::Gather(merge) => {
             let programs = scans()?;

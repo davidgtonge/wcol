@@ -497,6 +497,68 @@ pub(crate) fn build_parquet_parts(nodes: Vec<NodeProgram>) -> WcolResult<Executi
     ))
 }
 
+/// Scans send their rows by their partition keys' hash to `partitions` window tasks, each
+/// running `window` over the rows of its partitions; one root runs `root` over every window
+/// task's rows. The root shares the coordinator's slot, as an aggregate's finaliser does.
+pub(crate) fn build_hash_window_graph(
+    programs: Vec<NodeProgram>,
+    config: &PhysicalPlannerConfig,
+    window: Vec<CoordinatorStep>,
+    root: Vec<CoordinatorStep>,
+    partitions: u32,
+) -> WcolResult<ExecutionPlan> {
+    if programs.is_empty() || partitions < 2 {
+        return Err("a window exchange needs scans and at least two window tasks".into());
+    }
+    let scan_count = programs.len() as u32;
+    check_stream_pool_layout(0, partitions, "window scan")?;
+    check_stream_pool_layout(scan_count, 1, "window task")?;
+    check_stream_pool_layout(partitions, 1, "window root")?;
+    let last_scan = programs.iter().map(|node| node.node.0).max().unwrap_or(0);
+    let root_output = root_output(&root);
+    let mut tasks = scan_tasks(programs, false);
+    let window_base = scan_count;
+    let window_slot = |partition: u32| SlotId(last_scan + 1 + partition);
+    let mut edges = Vec::with_capacity((scan_count as usize + 1) * partitions as usize);
+    for scan in &tasks {
+        for partition in 0..partitions {
+            edges.push(ExecutionEdge {
+                from: scan.id,
+                to: window_base + partition,
+                transport: edge_transport(scan.slot, window_slot(partition), config),
+                partition,
+            });
+        }
+    }
+    let root_id = window_base + partitions;
+    for partition in 0..partitions {
+        tasks.push(ExecutionTask {
+            id: window_base + partition,
+            slot: window_slot(partition),
+            // One input port per scan: each scan's stream stays its own (AGENTS.md, 6).
+            program: TaskProgram::Finaliser(row_root_program(scan_count, window.clone())),
+            request_count: 0,
+            fetched_bytes: 0,
+            work: None,
+        });
+        edges.push(ExecutionEdge {
+            from: window_base + partition,
+            to: root_id,
+            transport: edge_transport(window_slot(partition), COORDINATOR_SLOT, config),
+            partition: WHOLE_STREAM,
+        });
+    }
+    tasks.push(ExecutionTask {
+        id: root_id,
+        slot: COORDINATOR_SLOT,
+        program: TaskProgram::Finaliser(row_root_program(partitions, root)),
+        request_count: 0,
+        fetched_bytes: 0,
+        work: None,
+    });
+    Ok(execution_graph(tasks, edges, root_id, root_output))
+}
+
 /// Range-partitioned global sort export (scan → range tasks, each running `steps`).
 pub(crate) fn build_range_sort_graph(
     programs: Vec<NodeProgram>,

@@ -990,6 +990,7 @@ fn a_read_back_gives_its_scans_the_memory_no_reducer_takes() {
         nodes: 1,
         executor: Threads::new(1).into(),
         budget: Some(128 << 20),
+        hash_reducers: None,
     };
     let answer = table_answer(&hits_subset_path(), Q23, &run).unwrap_or_else(|err| panic!("{err}"));
     assert_q23_rows(&answer);
@@ -2875,6 +2876,7 @@ fn a_grouping_step_plans_and_runs_within_a_hosts_memory() {
             nodes: 4,
             executor: Threads::new(4).into(),
             budget,
+            hash_reducers: None,
         };
         table_answer(&hits_subset_path(), sql, &run).unwrap()
     };
@@ -2941,6 +2943,7 @@ fn more_workers_than_input_streams_answer() {
         nodes,
         executor,
         budget: None,
+        hash_reducers: None,
     };
     for sql in [
         "SELECT COUNT(*) FROM t",

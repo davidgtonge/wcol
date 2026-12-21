@@ -689,6 +689,16 @@ pub(crate) fn sealed(
     r.stats.spill.peak_run_bytes += run.bytes - run.memory;
     let target = r.target.ok_or(NO_TARGET)?;
     let (bounds, mut end) = (r.ws.bounds, run.bytes);
+    // LAB ONLY: per-partition bytes of each top-level spill, for the hybrid kill test.
+    if r.rebuild.is_none() && std::env::var_os("WCOL_LAB_SPILLLOG").is_some() {
+        let (mut e, mut parts) = (run.bytes, [0u64; FAN]);
+        for p in (0..FAN).rev().filter(|&p| bounds[p] < bounds[p + 1]) {
+            parts[p] = e - r.ws.starts[p];
+            e = r.ws.starts[p];
+        }
+        let kind = match then { Then::Receive => "R", Then::Rebuild => "B", Then::Finish => "F" };
+        eprintln!("SPILLLOG {:p} {kind} {} {} {:?}", r as *const Reducer, r.held, r.dims.most_held, parts);
+    }
     for p in (0..FAN).rev().filter(|&p| bounds[p] < bounds[p + 1]) {
         let offset = r.ws.starts[p];
         let partition = &mut r.partitions[target.first + p];

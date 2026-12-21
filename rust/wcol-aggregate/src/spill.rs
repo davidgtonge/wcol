@@ -51,7 +51,9 @@
 //! host, which so holds a suffix of it from its offset 0. A rebuild takes a block in memory as
 //! its read buffer, as the host would fill it, and frees it: each block is read once. A run the
 //! host holds nothing of is not sealed there. The list of kept blocks counts within the bytes
-//! the host grants for them.
+//! the host grants for them. A block kept while the kept blocks hold less than half their
+//! budget is stored raw; past that, and on the host, as LZ4 when that saves a sixteenth
+//! (`compresses`).
 //!
 //! A ranked output is cut a partition at a time, as a table that never spilled is ([`rank`]): a
 //! reducer outputs up to the rank's groups a partition, which the finaliser cuts again.
@@ -242,7 +244,7 @@ pub(crate) fn block_budget(r: &Reducer, taken: usize) -> usize {
 /// holds for the rest of the run, so once a block goes to the host the rest of its run does:
 /// the host holds a suffix of each run.
 fn place(r: &Reducer) -> Place {
-    let most = block_budget(r, r.held.saturating_sub(r.dims.most_held));
+    let most = blocks_left(r);
     let (io, b) = (r.config.io_bytes, &r.blocks);
     let need = b
         .held
@@ -254,6 +256,22 @@ fn place(r: &Reducer) -> Place {
     match need <= b.granted {
         true => Place::Memory,
         false => Place::Ask(b.granted.max(io).min(most - b.granted)),
+    }
+}
+
+/// What [`block_budget`] leaves the blocks past a table grown past the config's size.
+fn blocks_left(r: &Reducer) -> usize {
+    block_budget(r, r.held.saturating_sub(r.dims.most_held))
+}
+
+/// Whether a block that `goes` there is stored as LZ4 when that saves a sixteenth of it: one
+/// bound for the host, or one kept in memory once the kept blocks, `held`, hold half of the
+/// `budget` left them. Below that memory is not short, and a raw block costs no encoding and
+/// no decoding; past it, LZ4 keeps more blocks in memory, and writes fewer to the host.
+fn compresses(goes: Place, held: usize, budget: usize) -> bool {
+    match goes {
+        Place::Memory => held >= budget / 2,
+        Place::Host | Place::Ask(_) => true,
     }
 }
 
@@ -579,7 +597,7 @@ pub(crate) fn spill(
         }
         return Ok(());
     }
-    let goes = place(r);
+    let (goes, budget) = (place(r), blocks_left(r));
     if let Place::Ask(extra) = goes {
         let growth = Growth::Blocks;
         issue(
@@ -630,7 +648,8 @@ pub(crate) fn spill(
         table.states().gather(c, ids, region);
     }
     let place = run.bytes + at as u64 - ws.starts[p];
-    let filled = at + run::finish(block, place, shape, fill, &mut ws.encoded);
+    let zip = compresses(goes, r.blocks.held, budget).then_some(&mut ws.encoded[..]);
+    let filled = at + run::finish(block, place, shape, fill, zip);
     let spilled = &mut r.stats.spill.spilled;
     spilled.records += groups as u64;
     spilled.bytes += filled as u64;

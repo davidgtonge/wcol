@@ -72,7 +72,9 @@ pub fn default_layout_for_parquet_job(
         // Each scan writes its own part.
         Shape::Parts { .. } => return OutputLayout::Partitioned,
         Shape::RangeSort { .. } => true,
-        Shape::Rows { sort, limit, .. } => !sort.is_empty() || limit.is_some(),
+        Shape::Rows { sort, limit, .. } | Shape::HashWindows { sort, limit, .. } => {
+            !sort.is_empty() || limit.is_some()
+        }
         Shape::Gather(merge) | Shape::Hash { merge, .. } => {
             !merge.sort.is_empty() || merge.limit.is_some()
         }

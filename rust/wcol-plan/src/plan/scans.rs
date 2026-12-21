@@ -351,6 +351,17 @@ pub fn scan_output(
             let top_k = top_k(sort, *limit).filter(|_| windows.is_empty());
             rows(&None, top_k, RowSend::Coordinator)
         }
+        // A window task holds whole partitions: no scan may cut them to a top-k.
+        Shape::HashWindows {
+            keys, partitions, ..
+        } => rows(
+            &None,
+            None,
+            RowSend::Hash {
+                keys: keys.clone(),
+                partitions: *partitions,
+            },
+        ),
         Shape::RangeSort { sort, splits, .. } => rows(
             &None,
             None,

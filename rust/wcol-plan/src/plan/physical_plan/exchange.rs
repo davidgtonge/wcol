@@ -27,6 +27,68 @@ pub(super) fn range_exchange_for(
     Ok(Some(splits))
 }
 
+/// The hash exchange of a row query's windows: the columns every one partitions by, at least
+/// one, and its window tasks, at least two; `None` keeps them at one root, as a window with no
+/// PARTITION BY, windows partitioned by no column in common, and a host other than the native
+/// one do. A window task holds its rows until they have all come, with no spill: its tasks are
+/// counted as an aggregate's reducers are ([`window_task_count`]), or fixed by the job's
+/// reducer count. `row_bytes`: what a row held takes ([`window_row_bytes`]).
+pub(super) fn window_exchange_for(
+    windows: &[Window],
+    source_rows: u64,
+    row_bytes: u64,
+    config: &PhysicalPlannerConfig,
+    metadata: &ParquetMetadataCatalog,
+) -> Result<Option<(Vec<u32>, u32)>, PlanError> {
+    let Some((first, rest)) = windows.split_first() else {
+        return Ok(None);
+    };
+    let keys: Vec<u32> = (first.partition.iter().copied())
+        .filter(|key| rest.iter().all(|window| window.partition.contains(key)))
+        .collect();
+    // The scans hash source columns, as an aggregate's exchange does.
+    let hashable = |key: &u32| metadata.leaf_physical.get(*key as usize).is_some();
+    if config.cross_slot != CrossSlot::Thread || keys.is_empty() || !keys.iter().all(hashable) {
+        return Ok(None);
+    }
+    let hash = &config.hash_aggregate;
+    let partitions = match hash.reducers {
+        Some(fixed) if fixed > 1 && !fixed.is_power_of_two() => {
+            return Err(PlanError::Unsupported(
+                "hash reducer override must be a power of two",
+            ));
+        }
+        Some(fixed) => fixed.min(largest_reducer_count(u32::MAX)),
+        None => window_task_count(source_rows, row_bytes, hash),
+    };
+    Ok((partitions > 1).then_some((keys, partitions)))
+}
+
+/// What a window task holds for a row of `columns` columns and `windows` windows, as estimated
+/// before any is read: each value as a word, in the batch and its sort's two plain copies, its
+/// place in the sort, and each window's value.
+pub(super) fn window_row_bytes(columns: usize, windows: usize) -> u64 {
+    use wcol_exec::kernels::{sort::SORT_ROW_BYTES, window::WINDOW_ROW_BYTES};
+    let values = columns * 3 * size_of::<u64>();
+    (values + SORT_ROW_BYTES + windows * WINDOW_ROW_BYTES) as u64
+}
+
+/// The window tasks for `rows` rows of `row_bytes` each: one, the root, while they fit what
+/// a gather holds ([`GATHER_GROUP_BYTES`]); else enough for each to hold a reducer's target
+/// and ingest a reducer's rows ([`ROWS_PER_REDUCER`]), a power of two, within the reducers
+/// the plan may have.
+pub fn window_task_count(rows: u64, row_bytes: u64, hash: &HashAggregateConfig) -> u32 {
+    let bytes = rows.saturating_mul(row_bytes);
+    if bytes <= GATHER_GROUP_BYTES {
+        return 1;
+    }
+    let largest = largest_reducer_count(hash.max_reducers);
+    let memory = bytes.div_ceil(hash.target_group_bytes.max(1));
+    let input = rows.div_ceil(ROWS_PER_REDUCER);
+    let need = memory.max(input).next_power_of_two();
+    u32::try_from(need).unwrap_or(u32::MAX).min(largest)
+}
+
 /// The one `COUNT(DISTINCT)` column, when every such aggregate counts that same column.
 ///
 /// `Err` is more than one distinct column. The scans and reducers key pairs by a single hidden

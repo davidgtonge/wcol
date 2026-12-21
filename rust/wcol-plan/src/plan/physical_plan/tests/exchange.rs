@@ -1,4 +1,5 @@
 use super::*;
+use wcol_exec::program::types::WindowFunction;
 
 #[test]
 fn sort_and_limit_run_after_the_final_aggregate() {
@@ -131,4 +132,90 @@ fn missing_dependencies_are_rejected() {
         lower_to_physical(&example(), &meta, &[], &PhysicalPlannerConfig::default()),
         Err(PlanError::EmptyNodes)
     ));
+}
+
+/// A ROW_NUMBER over `partition`, ordered by column 2, as column `column`.
+fn row_number(column: u32, partition: Vec<u32>) -> Window {
+    Window {
+        column,
+        function: WindowFunction::RowNumber,
+        partition,
+        order: vec![SortKey {
+            target: SortTarget::Column(2),
+            descending: false,
+            nulls_first: false,
+        }],
+    }
+}
+
+/// The shape `windows` over columns 0 to 2 of `rows` rows take, planned with `config`.
+fn windowed(windows: Vec<Window>, config: &PhysicalPlannerConfig) -> Shape {
+    let logical = WcolLogicalPlan {
+        body: Body::Rows {
+            project: None,
+            windows,
+        },
+        ..scan(vec![0, 1, 2])
+    };
+    let mut meta = catalog(nearby_groups());
+    meta.leaf_physical = vec![2, 2, 2];
+    placed(lower_to_physical(&logical, &meta, &nodes(2), config).unwrap()).shape
+}
+
+/// The native host's config with its window tasks fixed at four.
+fn native_fixed() -> PhysicalPlannerConfig {
+    let mut config = PhysicalPlannerConfig {
+        cross_slot: CrossSlot::Thread,
+        ..PhysicalPlannerConfig::default()
+    };
+    config.hash_aggregate.reducers = Some(4);
+    config
+}
+
+/// Windows that share partition columns go through the exchange on those they share; one
+/// without a PARTITION BY, windows with none in common, or Workers keep them at one root.
+#[test]
+fn windows_with_partition_keys_in_common_exchange_on_them() {
+    let shared = vec![row_number(8, vec![1, 0]), row_number(9, vec![0])];
+    let Shape::HashWindows {
+        keys, partitions, ..
+    } = windowed(shared.clone(), &native_fixed())
+    else {
+        panic!("not exchanged");
+    };
+    assert_eq!((keys, partitions), (vec![0], 4));
+    let gathered = |windows, config: &PhysicalPlannerConfig| {
+        matches!(windowed(windows, config), Shape::Rows { .. })
+    };
+    assert!(gathered(
+        vec![row_number(8, vec![0]), row_number(9, vec![])],
+        &native_fixed()
+    ));
+    assert!(gathered(
+        vec![row_number(8, vec![0]), row_number(9, vec![1])],
+        &native_fixed()
+    ));
+    let mut workers = native_fixed();
+    workers.cross_slot = CrossSlot::DoRpcWcs;
+    assert!(gathered(shared.clone(), &workers));
+    let mut one = native_fixed();
+    one.hash_aggregate.reducers = Some(1);
+    assert!(gathered(shared, &one));
+}
+
+/// A window exchange's tasks: none while the rows fit a gather, then by rows and bytes as an
+/// aggregate's reducers, a power of two within the reducers the plan may have.
+#[test]
+fn window_tasks_scale_with_rows_and_bytes() {
+    let hash = HashAggregateConfig::default();
+    assert_eq!(window_task_count(500_000, 100, &hash), 1);
+    // 16M rows of 100 bytes: 1.6 GB over 16 MiB targets.
+    assert_eq!(window_task_count(16_000_000, 100, &hash), 128);
+    // 100M rows of 1 byte: by rows alone, 8 Mi rows a task.
+    assert_eq!(window_task_count(100_000_000, 1, &hash), 16);
+    let capped = HashAggregateConfig {
+        max_reducers: 32,
+        ..hash
+    };
+    assert_eq!(window_task_count(16_000_000, 100, &capped), 32);
 }

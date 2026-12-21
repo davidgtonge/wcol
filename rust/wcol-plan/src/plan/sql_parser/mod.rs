@@ -10,6 +10,7 @@ mod ast;
 mod fuse;
 mod inline;
 mod lexer;
+mod lift;
 mod lower;
 mod parser;
 mod split;

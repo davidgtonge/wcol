@@ -114,7 +114,8 @@ impl<'a> Parser<'a> {
                 break;
             }
         }
-        super::split::split(query, || self.close())
+        let query = super::split::split(query, || self.close())?;
+        super::lift::lift(query, || self.close())
     }
 
     /// `select [INTERSECT select ...]`.

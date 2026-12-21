@@ -175,9 +175,20 @@ fn windows_it_does_not_compute_are_refused() {
         grouped
     );
     assert_eq!(refusal("SELECT count(*), rank() OVER () FROM x"), grouped);
+    // An unnamed expression over a window keeps DuckDB's name only where it stands.
     assert_eq!(
         refusal("SELECT a - row_number() OVER () FROM x"),
         "an expression the scan cannot compute"
+    );
+}
+
+/// A named expression over a window reads it from a query nested for it
+/// ([`super::super::super::lift`]), which runs as a step of a query job.
+#[test]
+fn an_expression_over_a_window_reads_it_from_a_nested_query() {
+    assert_eq!(
+        refusal("SELECT a - row_number() OVER () AS d FROM x"),
+        "a CTE or derived table that groups, cuts or windows its rows, outside a query job"
     );
 }
 

@@ -132,6 +132,8 @@ On branch `clickbench-random`, add `clickbench/wcol/random/`. It mirrors what wo
   - It is the entry's rule (three quarters up to 4 GiB, all but 1 GiB above) after 128 MiB a process for what no budget counts: on the Hetzner grid that was 66–125 MiB over the budget at 512 MiB–1 GiB on one core. On ClickBench's 32 GiB that gives each of 4 processes 7.625 GiB.
   - Available memory is the smaller of physical memory and the cgroup's `memory.max`, so the Hetzner rehearsal behaves like ClickBench's machine.
   - The workers come from `RANDOM_PARALLEL_QUERIES` if the harness exports it, else 4, its default. Check whether `run-system.sh` exports it.
+- **Threads:** passes `--threads max(1, C / W)`, where `C` is the cores it may use (the cgroup's `cpu.max` quota where set, else the online cores). With no `--threads`, `native_run` takes one worker a core, so four processes would each start a worker per core and oversubscribe the machine W times over. Scans follow threads, capped at 128 (#105).
+- **Spill files outlive a SIGKILL:** besides the cleanup below, prefer unlinking each spill file right after `native_run` opens it (`rust/wcol/src/run_native/spill.rs`), so a killed process leaves nothing behind; that is the spill review's fix and is not built yet.
 - **Spill location:** sets `TMPDIR` to a folder on the data disk, beside `hits.parquet`, never `/tmp`.
 - **Cleanup:** before it runs, removes `wcol-native-spill-*` and `wcol-native-steps-*` folders there whose process is no longer alive.
 - **Output:** prints the whole answer in a form `validate.py` accepts, following step 1.2.

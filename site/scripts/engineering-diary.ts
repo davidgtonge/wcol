@@ -52,19 +52,9 @@ export type EngineeringEntry = {
   rel?: string;
 };
 
-const ESSAYS: { rel: string; route: string; title?: string; summary: string }[] = [
-  {
-    rel: "docs/explainers/doing-less-work.md",
-    route: "/engineering/doing-less-work/",
-    summary: "How instruction-per-row profiling led to fewer bytes moved, simpler formats, and faster ClickBench runs.",
-  },
-  {
-    rel: "docs/article.md",
-    route: "/engineering/serverless-query-engine/",
-    title: "Building a serverless columnar SQL engine on Cloudflare Durable Objects",
-    summary: "Origins of WCOL: from a 100 KB Wasm prototype to distributed Durable Objects on Cloudflare.",
-  },
-];
+/** Long-form essays published on the site. docs/article.md and docs/explainers/doing-less-work.md
+ *  are drafts (their own notes say what they need before publishing), so neither is listed. */
+const ESSAYS: { rel: string; route: string; title?: string; summary: string }[] = [];
 
 const EXPLAINER_HTML = [
   { file: "01-sql-to-graph.html", title: "SQL to physical execution graph" },

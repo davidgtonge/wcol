@@ -52,14 +52,14 @@ function writeRoute(urlPath: string, html: string) {
   fs.writeFileSync(file, html);
 }
 
-function copyTree(src: string, dest: string) {
+function copyTree(src: string, dest: string, keep: (name: string) => boolean = () => true) {
   fs.mkdirSync(dest, { recursive: true });
   for (const name of fs.readdirSync(src)) {
     const from = path.join(src, name);
     const to = path.join(dest, name);
     const st = fs.statSync(from);
-    if (st.isDirectory()) copyTree(from, to);
-    else fs.copyFileSync(from, to);
+    if (st.isDirectory()) copyTree(from, to, keep);
+    else if (keep(name)) fs.copyFileSync(from, to);
   }
 }
 
@@ -754,7 +754,7 @@ ${engineeringListItems(entries, true)}
 <p class="lead">Concise design records and architectural experiments grouped by area. Every note follows the same three-part structure: hypothesis, what was tried and measured, and the decision.</p>
 ${areaSections}
 
-<h2 id="essays">Essays &amp; interactive explainers</h2>
+<h2 id="essays">Interactive explainers</h2>
 <ul class="engineering-list">
 ${engineeringListItems(essays, true)}
 </ul>
@@ -816,7 +816,8 @@ function main() {
   fs.rmSync(DIST, { recursive: true, force: true });
   fs.mkdirSync(DIST, { recursive: true });
   copyTree(path.join(SITE, "assets"), path.join(DIST, "assets"));
-  copyTree(path.join(ROOT, "docs/explainers"), path.join(DIST, "explainers"));
+  // Markdown there is draft prose (doing-less-work.md), not a published page.
+  copyTree(path.join(ROOT, "docs/explainers"), path.join(DIST, "explainers"), (name) => !name.endsWith(".md"));
   copyTree(path.join(ROOT, "docs/results"), path.join(DIST, "results"));
 
   const resultsDir = path.join(ROOT, "docs/results");

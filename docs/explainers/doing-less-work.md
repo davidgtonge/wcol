@@ -102,7 +102,7 @@ Then came a profile I found genuinely embarrassing.
 
 WCOL reads Parquet in columnar batches. Its aggregate states live in columns. It has batch aggregation kernels. But *between* those stages, it was doing a lot of work one row at a time.
 
-We ran Q32 (`GROUP BY` two integers, with a count and two averages) under Cachegrind on a 2-million-row sample. The scanner alone retired about 3,100 instructions per row, to process 15 bytes of logical input per row.
+We ran Q32 (`GROUP BY` two integers, with a count, a sum and an average) under Cachegrind on a 2-million-row sample. The scanner alone retired about 3,100 instructions per row, to process 15 bytes of logical input per row.
 
 | Scanner work | Instructions per row |
 |---|---|
@@ -145,11 +145,11 @@ update(groups, raw_columns)
 merge(groups, aggregate_columns)
 ```
 
-For Q32, a raw-value row is a 12-byte packed key, an 8-byte hash and 3 bytes of values: 23 bytes instead of 88. Over 100 million rows, that's about 6.5 GB of intermediate data that is never built, copied or sent.
+For Q32, a raw-value row is a 12-byte packed key, an 8-byte hash and 8 bytes of values (two 4-byte columns; `COUNT(*)` reads nothing): 28 bytes instead of 88. Over 100 million rows, that's about 6 GB of intermediate data that is never built, copied or sent.
 
 The first two steps, column-wise hashing and one packed key layout, are now built. On the same Cachegrind sample, Q32 went from 5,615 to 4,200 instructions per row for the whole query. Scanner key handling alone fell from about 1,680 to 440. On the full 100-million-row dataset at a 2 GiB budget, early A/B runs show the integer-keyed aggregations 10–21% faster.
 
-Raw-value frames are designed but not yet measured.
+Raw-value frames have since shipped (`rust/wcol-aggregate/docs/native-frames.md`); their effect on Q32 is not measured here.
 
 ## Hash once
 
@@ -201,7 +201,7 @@ The distinction matters. A query can get faster with more cores while getting le
 
 ## Less code
 
-Alongside the performance work, I've been deliberately shrinking the engine. Production Rust went from **64,243 lines to 37,149**.
+Alongside the performance work, I've been deliberately shrinking the engine. Production Rust went from **64,243 lines to 37,149**. (It has since grown to 59,014 as `npm run loc` counts it at `99aef72`, with joins, window functions and other new features.)
 
 Most of that came from removing an older execution engine and merging duplicated representations. But the process showed how much accidental complexity had built up. Several representations each of predicates, keys, aggregate states and plans weren't only a maintenance burden. Every boundary between them meant a conversion, often a copy, and occasionally a wrong answer.
 
@@ -211,11 +211,11 @@ Sometimes the best optimisation is deleting the code.
 
 ## Where we are now
 
-At a 2 GiB budget on a four-worker laptop run of about 100 million rows, WCOL's total time across the 33 ClickBench queries it currently runs was within 15% of DuckDB's.
+WCOL now runs all 43 ClickBench queries. On GitHub CI's 4-vCPU runners over the full 100-million-row file, it took 0.62× DuckDB 2.0.1's time on x86-64 and 0.58× on arm64 across them (geometric mean, `bench.yml` run 50862845515 at `99aef72`).
 
-On the 24-core Xeon with 8 GiB, the gap is 21–41% depending on core count. Instructions per row are still higher than DuckDB's on the heaviest queries, and Q32 still inserts most of its groups twice, which is the largest single item left.
+On the 24-core Xeon with 8 GiB, at `a2a62a3`, the gap was 21–41% depending on core count. Instructions per row are still higher than DuckDB's on the heaviest queries, and Q32 still inserts most of its groups twice, which is the largest single item left.
 
-These numbers come from different machines and aren't directly comparable. Ten of the 43 ClickBench queries aren't in the verified native benchmark yet.
+These numbers come from different machines and aren't directly comparable.
 
 There's more to do. But the profiles now say clearly where the remaining work is, and it looks like implementation overhead rather than a limit of the architecture.
 
@@ -241,20 +241,19 @@ SIMD, parallelism and clever algorithms all matter. But before making an operati
 
 The fastest instruction is the one you never execute.
 
-[WCOL on GitHub]()
+[WCOL on GitHub](https://github.com/davidgtonge/wcol)
 
 <!--
 CHARTS (all from measured data except where noted)
 1. Q32 instructions per row, Xeon, 4 workers: WCOL 3,408 vs DuckDB ~1,050 (a2a62a3 rerun).
 2. Bytes per group, Q32 shape: 113.5 -> 26.7 (prototype C).
-3. Forwarded row, Q32: 88 B -> 23 B (raw-value frame; designed, not measured).
+3. Forwarded row, Q32: 88 B -> 28 B (raw-value frame; shipped, see rust/wcol-aggregate/docs/native-frames.md; not measured here).
 4. Q32 instructions per row, Cachegrind 2M rows: 5,615 -> 4,200 (batch phase 1, measured).
-5. Production Rust lines: 64,243 -> 37,149.
+5. Production Rust lines: 64,243 -> 37,149 (59,014 at 99aef72 by npm run loc).
 6. Optional: receive time vs table size (157k/377k/754k groups: 240/332/630 ms).
 
 BEFORE PUBLISHING
 - Rerun benchmarks on pushed commits; replace "early A/B" with final numbers.
 - Confirm DuckDB Q32 instr/row on the a2a62a3 run (1,052 on the first run, "flat" on the rerun).
 - Add cache-miss counters where the platform exposes them (C4N perf had none).
-- Fill in GitHub link.
 -->

@@ -114,7 +114,7 @@ fn run(args: &Args) -> Result<String, String> {
 
 fn main() {
     let answer = parse_args().and_then(|args| {
-        alloc_track::fit_pages_to_budget(args.budget);
+        alloc_track::disable_huge_pages();
         run(&args)
     });
     match answer {

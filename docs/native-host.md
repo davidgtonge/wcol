@@ -606,10 +606,14 @@ fail first at an end gone (`Slot::take_task`,
     the 43 queries);
   - on full hits within 4 GiB, by 14–54% on Q4, Q8, Q9, Q13 and Q16: Q4 from 1.16 to
     1.78 GiB, Q16 from 2.44 to 3.06 GiB, against engine peaks of 1.33 and 2.55 GiB.
-- **Under a budget below 4 GiB the process takes no huge pages** (2026-12-20,
-  `alloc_track::fit_pages_to_budget`, once a native binary has read its arguments), so that
-  what the OS charges it is its budget and a small fixed overhead. On Linux mimalloc's arenas
-  take transparent huge pages: a span touched anywhere in a 2 MiB page faults in all of it,
+- **The process takes no huge pages** (below a 4 GiB budget since 2026-12-20, at every budget
+  since 2026-12-21; `alloc_track::disable_huge_pages`, once a native binary has read its
+  arguments), so that what the OS charges it is its budget and a small fixed overhead, and a
+  growing table does not wait on the kernel for 2 MiB pages. At large budgets huge pages cost
+  time: with a 32 GiB cgroup on six cores (Hetzner AX41, `a289c3b6`), Q18, Q32, Q33 and Q34
+  each stalled 0.9 to 1.9 s on memory pressure (`memory.pressure` full) while their tables
+  grew, against at most 0.03 s for Q18 and Q32 at a 4 GiB cgroup, where huge pages were off.
+  On Linux mimalloc's arenas take transparent huge pages: a span touched anywhere in a 2 MiB page faults in all of it,
   and memory freed inside one stays resident until the kernel splits it. No reservation counts
   those bytes. On full hits with four workers under a cgroup's 256 MiB `memory.max` and a
   192 MiB budget, they took anonymous memory 100 to 200 MiB past the live heap, and the cgroup

@@ -112,7 +112,7 @@ fn main() {
     let done = match args.first().map(String::as_str) {
         Some("--worker") => serve(&args[1..]),
         _ => parse_args(&args).and_then(|args| {
-            alloc_track::fit_pages_to_budget(args.budget);
+            alloc_track::disable_huge_pages();
             bench(&args)
         }),
     };

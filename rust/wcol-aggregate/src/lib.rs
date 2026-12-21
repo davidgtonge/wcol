@@ -86,12 +86,10 @@ pub struct Config {
     /// [`Config::written`] with no string values and its sketches at their largest. A group
     /// whose key such a frame cannot hold fails the reducer ([`Error::KeyTooLong`]).
     pub frame_bytes: usize,
-    /// The schema output frames are written in, when it is not the schema's output: one of the
-    /// same key parts, stored as the output stores them ([`Schema::packing`]), whose aggregates
-    /// include the output's, matched by wire kind and column, and are empty in every row for the
-    /// rest. Reducers of one grouping key but different
+    /// The schema output frames are written in, when it is not the schema's output, and where
+    /// the output's aggregates go in it ([`Emit`]). Reducers of one grouping key but different
     /// aggregates pad their output to one schema, so that one finaliser reads it all.
-    pub emit: Option<Schema>,
+    pub emit: Option<Emit>,
     /// Resident groups at most while receiving once the reducer has spilled, a spill starting
     /// when a new group does not fit them: the working set the reducer prefers. Before its first
     /// spill, and in a rebuild rather than split a partition, it may hold more, within
@@ -460,7 +458,7 @@ pub enum Invalid {
     /// `sketch_bytes` is below twice a row's longest sketches.
     SketchBytes,
     /// An `emit` schema of pairs, of other key parts than the output's, storing them otherwise,
-    /// or lacking one of its aggregates.
+    /// or not placing each of its aggregates once, at one of the same kind and column.
     Emit,
     /// `groups` is outside `1..u32::MAX`.
     Groups,
@@ -882,10 +880,22 @@ struct Workspace {
     top: Box<[u64]>,
 }
 
+/// A schema an output pads to ([`Config::emit`]): one of the same key parts, stored as the
+/// output stores them ([`Schema::packing`]), whose aggregate `at[i]` is the output's `i`th, of
+/// the same wire kind and column. Its other aggregates are empty in every row. Placed, not
+/// matched: a folded COUNT(DISTINCT c) and a COUNT(c) are alike.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Emit {
+    pub schema: Schema,
+    pub at: Vec<usize>,
+}
+
 impl Config {
-    /// The schema of the output frames: [`Config::emit`], or the schema's output.
+    /// The schema of the output frames: [`Config::emit`]'s, or the schema's output.
     pub fn written(&self) -> &Schema {
-        self.emit.as_ref().unwrap_or(self.schema.output())
+        self.emit
+            .as_ref()
+            .map_or(self.schema.output(), |emit| &emit.schema)
     }
 
     /// The order of groups tied on the rank's count ([`Limit::ties`]).
@@ -1609,7 +1619,7 @@ fn dims(config: &Config) -> Result<Dims, ConfigError> {
         }
     }
     let written = config.written();
-    if config.emit.is_some() && !pads(out, written) {
+    if config.emit.as_ref().is_some_and(|emit| !pads(out, emit)) {
         return Err(invalid(Invalid::Emit));
     }
     if !(config.least_frame_bytes()..=MAX_FRAME).contains(&config.frame_bytes) {
@@ -1686,19 +1696,27 @@ fn dims(config: &Config) -> Result<Dims, ConfigError> {
 }
 
 /// Whether `emit` pads `out` ([`Config::emit`]): groups of the same key parts, stored alike so
-/// that a table's keys go into its frames as they lie, and each of `out`'s aggregates among its
-/// own.
-fn pads(out: &Schema, emit: &Schema) -> bool {
+/// that a table's keys go into its frames as they lie, and each of `out`'s aggregates at its own
+/// place, each place once.
+fn pads(out: &Schema, emit: &Emit) -> bool {
     let keys = |s: &Schema| (s.key_parts(), s.float_keys(), s.string_keys());
-    !emit.pairs()
-        && keys(emit) == keys(out)
-        && emit.packing() == out.packing()
-        && out.specs().iter().all(|have| emit.specs().contains(have))
+    let (to, at) = (&emit.schema, &emit.at);
+    let placed = |(i, &j): (usize, &usize)| to.specs().get(j) == out.specs().get(i);
+    let once = at.iter().enumerate().all(|(i, j)| !at[..i].contains(j));
+    !to.pairs()
+        && keys(to) == keys(out)
+        && to.packing() == out.packing()
+        && at.len() == out.specs().len()
+        && at.iter().enumerate().all(placed)
+        && once
 }
 
 /// Words of an output row padded to [`Config::emit`]: none without one.
 fn padded_words(config: &Config) -> usize {
-    config.emit.as_ref().map_or(0, Schema::row_words)
+    config
+        .emit
+        .as_ref()
+        .map_or(0, |emit| emit.schema.row_words())
 }
 
 /// Each row word of [`Config::emit`], the word of an output row it takes, or none for an
@@ -1709,9 +1727,9 @@ fn emit_from(config: &Config) -> Result<Option<Box<[Option<u32>]>>, ConfigError>
     };
     let out = config.schema.output();
     let at: Vec<_> = agg::spans(out.aggs()).map(|(_, span)| span).collect();
-    let mut from = vec_with(emit.row_words())?;
-    for (want, (_, span)) in emit.specs().iter().zip(agg::spans(emit.aggs())) {
-        match out.specs().iter().position(|have| have == want) {
+    let mut from = vec_with(emit.schema.row_words())?;
+    for (j, (_, span)) in agg::spans(emit.schema.aggs()).enumerate() {
+        match emit.at.iter().position(|&place| place == j) {
             // Row words fit a `u32`: a row fits a frame.
             Some(i) => from.extend(at[i].clone().map(|word| Some(word as u32))),
             None => from.extend(span.map(|_| None)),

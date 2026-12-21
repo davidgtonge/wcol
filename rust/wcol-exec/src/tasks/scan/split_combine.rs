@@ -10,7 +10,7 @@ use wcol_aggregate::schema::Schema;
 use wcol_aggregate::stream;
 use wcol_aggregate::stream::{write_header, FrameKind, HEADER_BYTES, MAX_FRAME};
 use wcol_aggregate::{
-    input_lend, input_reclaim, step, Action, Cut, Event, Limit, ReduceStats, Reducer,
+    input_lend, input_reclaim, step, Action, Cut, Emit, Event, Limit, ReduceStats, Reducer,
 };
 
 use crate::tasks::reduce;
@@ -27,7 +27,7 @@ pub struct Reduced {
 /// COUNT, as Q9's ORDER BY c LIMIT 10.
 pub fn reduce(
     schema: Schema,
-    emit: Option<Schema>,
+    emit: Option<Emit>,
     streams: &[&[u8]],
     spill_target: u64,
     skip: u64,

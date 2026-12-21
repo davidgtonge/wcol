@@ -32,8 +32,8 @@ use wcol_exec::tasks::finalise::coordinator::CoordinatorStep;
 use wcol_exec::tasks::finalise::json::ResultColumn;
 use wcol_exec::tasks::scan::program::ingest::IngestGroup;
 use wcol_exec::tasks::scan::program::scanner::{
-    at_bounds, groups_footer, likely_scan, size_scan, Dictionaries, Reads, ScannerSettings,
-    Unscannable, SCAN_BYTES_LIMIT,
+    at_bounds, chunk_columns, groups_footer, likely_scan, size_scan, Dictionaries, Reads,
+    ScannerSettings, Unscannable, SCAN_BYTES_LIMIT,
 };
 use wcol_exec::tasks::scan::program::{row_id_of, ScanOutput, ScanProgram, ScanSource};
 use wcol_exec::tasks::scan::task::task_bytes;
@@ -347,13 +347,18 @@ pub(crate) fn same_schema<'a>(objects: &[(&str, &'a Plan)]) -> WcolResult<&'a Pl
     Ok(first)
 }
 
-/// The planner's fetch settings, as the scanner takes them.
-fn scan_reads(config: &PhysicalPlannerConfig) -> Result<Reads, String> {
-    Ok(Reads {
-        window: u32::try_from(config.fetch_depth).map_err(|_| "fetch depth is too large")?,
+/// The planner's fetch settings for a scan of `groups`, as the scanner takes them: a buffer for
+/// each column it reads and the reads ahead, at most the fetch depth.
+fn scan_reads(config: &PhysicalPlannerConfig, groups: &[IngestGroup]) -> Reads {
+    let columns = chunk_columns(groups).len();
+    let window = columns
+        .saturating_add(config.reads_ahead)
+        .min(config.fetch_depth);
+    Reads {
+        window: u32::try_from(window).unwrap_or(u32::MAX),
         read_bytes: config.max_request_bytes,
         gap_bytes: config.max_gap_bytes,
-    })
+    }
 }
 
 /// The scan of `groups`, holding its dictionaries as `held`, sized from their chunks in at
@@ -383,11 +388,11 @@ pub(crate) fn scans_whole(
     config: &PhysicalPlannerConfig,
 ) -> WcolResult<bool> {
     let plan = lower_rows(logical, table, 1, config)?;
-    let reads = scan_reads(config)?;
     // One pass returns rows, and a rows scan copies its dictionaries.
     let held = Dictionaries::Copied;
     Ok(plan.scans.values().all(|scan| {
         let groups = &scan.groups;
+        let reads = scan_reads(config, groups);
         let sized =
             |limit| size_groups(groups, None, &table.catalog, reads, batch_rows, held, limit);
         matches!((sized(SCAN_BYTES_LIMIT), sized(usize::MAX)), (Ok(scan), Ok(bounds)) if scan == bounds)
@@ -417,8 +422,9 @@ fn scan_program(
 ) -> WcolResult<ScanProgram> {
     let output = scan_output(&plan.shape, &source, computed, catalog, COMBINER_BYTES);
     let size = |limit: usize| {
-        // At most the window given, so it fits in a u32.
-        let window = (reads.window as usize * limit / SCAN_BYTES_LIMIT).max(1) as u32;
+        // At most the window given, so it fits in a u32, and one read ahead if it has one.
+        let least = reads.window.min(2) as usize;
+        let window = (reads.window as usize * limit / SCAN_BYTES_LIMIT).max(least) as u32;
         let reads = Reads { window, ..reads };
         let held = output.dictionaries();
         size_groups(
@@ -708,7 +714,6 @@ pub(crate) fn node_programs(
             .binary_search_by_key(&(row_group, leaf), |chunk| (chunk.row_group, chunk.leaf))
             .map_or(0, |at| footer.chunks[at].pages.uncompressed)
     })?;
-    let reads = scan_reads(config)?;
     let memory = config
         .scans_memory
         .map(|memory| memory / scans.len().max(1));
@@ -717,6 +722,7 @@ pub(crate) fn node_programs(
         .map(|scan| {
             let node = scan.node;
             let mut own_units = scan.own_units;
+            let reads = scan_reads(config, &scan.groups);
             let source = ScanSource {
                 source: scan.source,
                 groups: scan.groups,
@@ -805,6 +811,7 @@ fn footer_rows(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use wcol_exec::tasks::scan::program::ingest::IngestGroupChunk;
 
     const MIB: usize = 1 << 20;
 
@@ -819,5 +826,36 @@ mod tests {
         assert_eq!(fit_scan(40 * MIB, floor), 20 * MIB);
         // None fits: its own limit, for the host to refuse.
         assert_eq!(fit_scan(MIB, |limit| Some(limit + MIB)), SCAN_BYTES_LIMIT);
+    }
+
+    /// A scan's window holds a buffer for each column it reads and the reads ahead, within the
+    /// fetch depth: on the native host one ahead, on R2 all eight.
+    #[test]
+    fn a_scan_reads_a_buffer_a_column_and_its_reads_ahead() {
+        let chunk = |column| IngestGroupChunk {
+            column,
+            offset: 0,
+            codec: 0,
+            length: 1,
+            dict_encoded: false,
+            uncompressed: 1,
+            encodings: None,
+            dictionary_bytes: None,
+            int_range: None,
+        };
+        let window = |columns: u32, reads_ahead| {
+            let groups = [IngestGroup {
+                row_group: 0,
+                rows: 1,
+                chunks: (0..columns).map(chunk).collect(),
+            }];
+            let config = PhysicalPlannerConfig {
+                reads_ahead,
+                ..PhysicalPlannerConfig::default()
+            };
+            scan_reads(&config, &groups).window
+        };
+        assert_eq!((window(1, 1), window(4, 1), window(9, 1)), (2, 5, 8));
+        assert_eq!((window(1, 7), window(4, 7)), (8, 8));
     }
 }

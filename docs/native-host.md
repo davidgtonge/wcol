@@ -562,11 +562,13 @@ fail first at an end gone (`Slot::take_task`,
   of it, evenly between a graph's scans (`scans_memory`), or a read-back's column groups by
   need (below). A scan whose
   floor at its scanner's own limit (60 MiB) passes its share gets the largest limit, in whole
-  MiB, at which it fits, its read window shrinking with it (`fit_scan`). Natively the read
-  window is two buffers (`NATIVE_FETCH_DEPTH`), not R2's eight: a `pread` of the local file
-  needs no more ahead, and each buffer is 2 MiB of floor. A scan reserves its dictionaries
-  what they likely need (below), never their footer bound (`wanted`): Q18's bound reserved
-  21 MiB where it used 7. Together these took Q18's floors at 768 MiB on four threads from
+  MiB, at which it fits, its read window shrinking with it, to no less than one read ahead
+  (`fit_scan`). Natively the read window is a buffer for each column the scan reads and one
+  more (`NATIVE_READS_AHEAD`), at most R2's eight: a `pread` of the local file needs no more
+  ahead, and each buffer is 2 MiB of floor. Two buffers in all made a scan of more columns drop
+  buffers it had read and read them again: Q22 read 8.6 GiB, 6.4 at five buffers. A scan
+  reserves its dictionaries what they likely need (below), never their footer bound
+  (`wanted`): Q18's bound reserved 21 MiB where it used 7. Together these took Q18's floors at 768 MiB on four threads from
   425 to 327 MiB and its splits from 447 to 354. At a few GiB nothing changes: the 43
   ClickBench plans at 12 GiB are those planned without a budget. At 256 MiB on four threads
   every one plans within it (`full_hits_plans_within_256_mib`), Q28's floors at 196 MiB where

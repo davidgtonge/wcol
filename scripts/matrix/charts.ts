@@ -71,8 +71,10 @@ type Panel = { title: string; lines: Line[] };
 type Axis = { label: string; scale: (from: number, to: number) => Scale };
 
 const PANEL_H = 250;
-/** A panel's width: three to a row, or wider when there are fewer. */
-const panelWidth = (panels: number) => Math.min(700, Math.floor((WIDTH - 20) / Math.max(1, Math.min(3, panels))));
+/** Panels to a row: the fewest rows of at most three, filled evenly (four panels are two rows of two). */
+const columnsOf = (panels: number) => (panels <= 3 ? Math.max(1, panels) : Math.ceil(panels / Math.ceil(panels / 3)));
+/** A panel's width: its share of a row, at most 700. */
+const panelWidth = (columns: number) => Math.min(700, Math.floor((WIDTH - 20) / columns));
 const PLOT = { left: 58, right: 90, top: 26, bottom: 44 };
 const STRIP_H = 30;
 
@@ -119,11 +121,16 @@ function legendOf(panels: readonly Panel[], extra: readonly { svg: (x: number, y
   return { svg: parts.join(""), height: y + 16 };
 }
 
-function xyPanels(panels: readonly Panel[], xAxis: Axis, yAxis: Axis, legendExtra: Parameters<typeof legendOf>[1]): { svg: string; height: number } {
+function xyPanels(
+  panels: readonly Panel[],
+  xAxis: Axis,
+  yAxis: Axis,
+  legendExtra: Parameters<typeof legendOf>[1],
+  columns = columnsOf(panels.length),
+): { svg: string; height: number } {
   const legend = legendOf(panels, legendExtra);
   const dashes = dashesOf(panels);
-  const columns = Math.min(3, panels.length);
-  const panelW = panelWidth(panels.length);
+  const panelW = panelWidth(columns);
   const strips = Math.max(0, ...panels.map((panel) => panel.lines.filter((line) => line.points.some((point) => point.y === null)).length));
   const panelH = PANEL_H + (strips > 0 ? 16 + strips * STRIP_H : 0);
   const x = xAxis.scale(PLOT.left, panelW - PLOT.right);
@@ -208,6 +215,11 @@ const groupBy = <T>(items: readonly T[], key: (item: T) => string): Map<string, 
 };
 
 const cpuKey = (point: Point) => `${point.arch} · ${cpuLabel(point)}`;
+/** Points by CPU configuration (`cpuKey`), the fewest CPUs first. */
+export function byCpu(points: readonly Point[]): [string, Point[]][] {
+  const order = (point: Point) => [point.arch, ...[point.vcpus, point.cores, point.threads].map((count) => String(count ?? 0).padStart(4, "0"))].join("|");
+  return [...groupBy(points, cpuKey)].sort(([, a], [, b]) => (order(a[0]!) < order(b[0]!) ? -1 : 1));
+}
 const linesOf = (points: readonly Point[], xy: (point: Point) => XY): Line[] =>
   [...groupBy(points, (point) => point.series)].map(([, series]) => ({ engine: series[0]!.engine, label: series[0]!.label, points: series.map(xy) }));
 const incompleteNote = (point: Point) => `${point.ran}/${QUERIES} ran`;
@@ -220,7 +232,7 @@ const tipOf = (point: Point, value: string) =>
 export function chartA(points: readonly Point[]): Chart | null {
   const usable = points.filter((point) => point.memory_bytes !== null && point.vcpus !== null);
   if (!spansMemory(usable)) return null;
-  const panels = [...groupBy(usable, cpuKey)].sort(([a], [b]) => (a < b ? -1 : 1)).map(([title, group]) => ({
+  const panels = byCpu(usable).map(([title, group]) => ({
     title,
     lines: linesOf(group, (point) => ({
       x: point.memory_bytes!,
@@ -249,14 +261,18 @@ export function chartA(points: readonly Point[]): Chart | null {
 
 export function chartB(points: readonly Point[]): Chart | null {
   const usable = points.filter((point) => point.vcpus !== null && point.memory_bytes !== null);
-  const byMemory = groupBy(usable, (point) => `${point.arch} · ${memoryLabel(point)}`);
-  const preferred = [1, 4, 16].map((gib) => gib * GIB);
-  const spread = [...byMemory].filter(([, group]) => new Set(group.map((point) => point.vcpus)).size >= 2);
-  const chosen = spread.filter(([, group]) => preferred.includes(group[0]!.memory_bytes!));
-  const panelsOf = (chosen.length > 0 ? chosen : spread).slice(0, 6);
+  const counts = (group: readonly Point[]) => new Set(group.map((point) => point.vcpus)).size;
+  const memoryOrder = ([, a]: [string, Point[]], [, b]: [string, Point[]]) => a[0]!.arch.localeCompare(b[0]!.arch) || a[0]!.memory_bytes! - b[0]!.memory_bytes!;
+  // The three memories measured at the most CPU counts (the larger memory first on a tie), a row
+  // of panels in memory order.
+  const panelsOf = [...groupBy(usable, (point) => `${point.arch} · ${memoryLabel(point)}`)]
+    .filter(([, group]) => counts(group) >= 2)
+    .sort((a, b) => counts(b[1]) - counts(a[1]) || memoryOrder(b, a))
+    .slice(0, 3)
+    .sort(memoryOrder);
   if (panelsOf.length === 0) return null;
   const shown = panelsOf.flatMap(([, group]) => group);
-  const vcpus = shown.map((point) => point.vcpus!);
+  const vcpus = [...new Set(shown.map((point) => point.vcpus!))].sort((a, b) => a - b);
   const panels = panelsOf.map(([title, group]) => ({
     title,
     lines: linesOf(group, (point) => ({
@@ -270,7 +286,8 @@ export function chartB(points: readonly Point[]): Chart | null {
   const totals = shown.filter((point) => point.complete && point.hot_total_ms !== null).map((point) => point.hot_total_ms! / 1000);
   const cpuAxis: Axis = {
     label: "vCPUs the engine may use (log scale)",
-    scale: (from, to) => logScale(Math.min(...vcpus) / 1.4, Math.max(...vcpus) * 1.4, from, to, 2, (value) => String(value)),
+    // Ticks at the CPU counts measured, not at powers of two (6 cores is a configuration).
+    scale: (from, to) => ({ ...logScale(vcpus[0]! / 1.4, vcpus[vcpus.length - 1]! * 1.4, from, to, 2, String), ticks: vcpus }),
   };
   const body = xyPanels(panels, cpuAxis, timeAxis(totals, "total hot time, 43 queries (log)"), filledHollow);
   return {
@@ -279,7 +296,7 @@ export function chartB(points: readonly Point[]): Chart | null {
     svg: figure(
       WIDTH,
       body.height,
-      { title: "B. Total time against CPUs", subtitle: "Lower is faster; a line that falls by half as CPUs double scales perfectly. Incomplete configurations sit below the axis." },
+      { title: "B. Total time against CPUs", subtitle: "Lower is faster; a line that falls by half as CPUs double scales perfectly. A panel for each of the three memories measured at the most CPU counts; incomplete configurations sit below the axis." },
       body.svg,
       captionOf(shown, "Up to 6 physical cores each run one engine thread a core, on distinct cores; 12 vCPUs use both SMT threads of 6 cores."),
     ),
@@ -303,10 +320,10 @@ export function chartC(points: readonly Point[]): Chart | null {
   if (!spansMemory(usable)) return null;
   // One CPU configuration, the one measured at the most memories (then the most CPUs): a heatmap
   // a query a row reads only at one; chart A has every configuration's totals.
-  const byCpu = [...groupBy(usable, cpuKey)].sort(
+  const ranked = [...groupBy(usable, cpuKey)].sort(
     ([, a], [, b]) => new Set(b.map((point) => point.memory_bytes)).size - new Set(a.map((point) => point.memory_bytes)).size || b[0]!.vcpus! - a[0]!.vcpus!,
   );
-  const [cpu, chosen] = byCpu[0]!;
+  const [cpu, chosen] = ranked[0]!;
   const series = [...groupBy(chosen, (point) => point.series)].sort(
     ([, a], [, b]) => ENGINE_ORDER.indexOf(a[0]!.engine) - ENGINE_ORDER.indexOf(b[0]!.engine) || (a[0]!.label < b[0]!.label ? -1 : 1),
   );
@@ -445,7 +462,7 @@ export function chartD(points: readonly Point[]): Chart | null {
 export function chartE(points: readonly Point[]): Chart | null {
   const usable = points.filter((point) => point.memory_bytes !== null && point.vcpus !== null);
   if (!spansMemory(usable)) return null;
-  const panels = [...groupBy(usable, cpuKey)].sort(([a], [b]) => (a < b ? -1 : 1)).map(([title, group]) => ({
+  const panels = byCpu(usable).map(([title, group]) => ({
     title,
     lines: linesOf(group, (point) => ({
       x: point.memory_bytes!,
@@ -549,7 +566,7 @@ export function chartG(points: readonly Point[]): Chart | null {
   const panels: Panel[] = [];
   const peakPoints = measured.filter((point) => point.peak_anon_bytes !== null);
   const spillPoints = measured.filter((point) => point.spill_peak_bytes !== null);
-  for (const [title, group] of [...groupBy(measured, cpuKey)].sort(([a], [b]) => (a < b ? -1 : 1))) {
+  for (const [title, group] of byCpu(measured)) {
     const peaks = group.filter((point) => point.peak_anon_bytes !== null);
     if (peaks.length > 0)
       panels.push({
@@ -579,7 +596,8 @@ export function chartG(points: readonly Point[]): Chart | null {
   const step = top > 20 ? 10 : top > 8 ? 4 : top > 2 ? 1 : top > 0.5 ? 0.25 : 0.05;
   const ticks = Array.from({ length: Math.floor(top / step) + 2 }, (_, index) => Math.round(index * step * 100) / 100);
   const gibAxis: Axis = { label: "GiB, the most any one query held", scale: (from, to) => linearScale(0, ticks[ticks.length - 1]!, from, to, ticks, (value) => `${value}`) };
-  const body = xyPanels(panels, memoryAxis(measured), gibAxis, filledHollow);
+  // Each CPU configuration's peak memory and peak spill side by side, a row each.
+  const body = xyPanels(panels, memoryAxis(measured), gibAxis, filledHollow, peakPoints.length > 0 && spillPoints.length > 0 ? 2 : undefined);
   return {
     name: "G-memory-and-spill",
     title: "G. Peak memory and spill as memory falls",

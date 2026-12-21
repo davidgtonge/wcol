@@ -156,11 +156,12 @@ recorded as failed for it; the run stops if free disk is under it before a query
 
 ## Charts
 
-`scripts/matrix/report.ts` groups records by machine and dataset and draws, for each, from the
-records alone (`scripts/matrix/charts.ts`):
+`scripts/matrix/report.ts` reads the records in `benchmarks/results` itself, not its subdirectories
+(`earlier/` and `lab/` keep runs that are out of the report), groups them by machine and dataset,
+and draws, for each, from the records alone (`scripts/matrix/charts.ts`):
 
-- **A**, time against memory limit, per engine, at each CPU count;
-- **B**, time against CPUs, at 1, 4 and 16 GiB;
+- **A**, time against memory limit, per engine, a panel for each CPU count;
+- **B**, time against CPUs, at the three memories measured at the most CPU counts;
 - **C**, a heatmap per engine of each query's hot time by memory, on one colour scale;
 - **D**, WCOL's speedup over each engine (geometric mean of the other's time over WCOL's, each plus
   ClickBench's 10 ms), over the whole workload where both completed every query, else over the
@@ -168,6 +169,9 @@ records alone (`scripts/matrix/charts.ts`):
 - **E**, queries completed against memory;
 - **F**, startup, total cold, ClickBench's cold score, and total hot;
 - **G**, peak memory and spill as the limit falls.
+
+Where CPUs vary as well as memory, the report's first table is the grid: a row a memory, a column a
+CPU count, and in each cell every engine's total hot time, or how many queries it completed.
 
 A configuration where an engine did not complete every query is drawn apart, below the axis, with
 its count; lines join only complete configurations, never across a gap. Filled markers are hard

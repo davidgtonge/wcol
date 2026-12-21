@@ -7,7 +7,7 @@ limits. Every chart and table below is drawn from the recorded results only; how
 [docs/matrix.md](../docs/matrix.md). Memory is a hard cgroup limit where marked so (filled markers), and otherwise only the
 engine's own budget, which is not a limit (hollow markers, `budget`).
 
-3825 records from 16 runs: 5 execution failure, 10 incorrect answer, 68 not run, 3511 ok, 106 out of memory, 125 planning refusal.
+5035 records from 12 runs: 1 execution failure, 16 incorrect answer, 68 not run, 4797 ok, 81 out of memory, 68 planning refusal, 4 timeout.
 
 Columns: *Completed* counts queries that gave an answer within the limits (and how many answers were checked and found to match
 DuckDB's reference; an answer that differs is listed under *Not completed* as an incorrect answer, its time still counted, since
@@ -20,40 +20,65 @@ the matrix measured it, else the process's resident peak. *Peak spill* is the la
 
 x86-64: AMD Ryzen 5 3600 6-Core Processor.
 
-WCOL 4319bea7 is main before draft PR #73; WCOL be427e7a is main with #73 merged (the reducer count and scan floors sized to the
-budget), measured alone at 256 MiB to 2 GiB with the same runner and limits (run hetzner-ax41-2026-12-20T11-18). Its line is
-dashed.
+**At a glance**: the total hot time in seconds where all 43 queries ran within the memory limit, else how many ran.
+Each cell is WCOL a289c3b6 / DuckDB v2.0.1 / ClickHouse 26.12.2.9.
 
-ClickHouse here is 27.1.1.1029, the master build ClickHouse's installer fetched (as ClickBench's `clickhouse-parquet` install
-does) when the box was set up; `cold-bench.yml` and `scripts/matrix/setup.sh` pin the 26.12.1.2964 release. Later runs on this
-box keep 27.1.1.1029, so that they compare with these.
+| Memory | x86-64 · 1 core | x86-64 · 2 cores | x86-64 · 4 cores | x86-64 · 6 cores |
+|---|--:|--:|--:|--:|
+| 32 GiB |  |  | 46.2 / 62.6 / 23.6 | 39.6 / 46.5 / 19.2 |
+| 8 GiB |  |  | 50.1 / 64.0 / 36.2 | 38.8 / 48.2 / 34.4 |
+| 4 GiB |  | 101.0 / 147.6 / 61.1 | 57.6 / 138.5 / 62.9 | 46.5 / 144.1 / 67.3 |
+| 2 GiB | 211.8 / 301.4 / 202.7 | 112.2 / 176.6 / 144.1 | 88.8 / 211.1 / 155.6 | 71.0 / 155.4 / 126.2 |
+| 1 GiB | 231.0 / 42/43 / 221.6 | 125.2 / 42/43 / 157.6 | 160.8 / 262.8 / 165.8 |  |
+| 512 MiB | 258.7 / 38/43 / 39/43 | 149.1 / 38/43 / 37/43 |  |  |
+| 256 MiB | 42/43 / 24/43 / 3/43 |  |  |  |
 
-WCOL be427e7a's Q16, Q18 and Q32–Q34 at 1 and 2 GiB were run again with its own spill counters (run
-hetzner-ax41-2026-12-20T12-20, and hetzner-ax41-2026-12-20T13-12 for the three at 1 GiB that another workload on the box
-disturbed); a query's later undisturbed record replaces its earlier one. Their times moved by up to 3× between runs (Q32 at
-1 GiB: 31–36 s hot before, 18.5 s in the rerun, its cold try 9.4 s) while the counters did not: spilled time under a hard
-limit depends on how much of the spill the page cache, charged to the same limit, still holds when it is read back.
+The grid is one run, hetzner-ax41-2026-12-20T21-26 (7 h 48 min): WCOL a289c3b6 (main), DuckDB 2.0.1 and ClickHouse
+26.12.2.9, the release `setup.sh` and `cold-bench.yml` pin. Each ran on 1, 2, 4 and 6 physical cores, one engine thread a
+core, under hard memory limits from 256 MiB to 32 GiB, taking turns query by query. Four measurements that other work on the
+box disturbed were run again at the end, undisturbed, and replace the first: ClickHouse's Q34 at 4 cores and 32 GiB and Q20
+at 6 cores and 32 GiB, and DuckDB's Q27 at 6 cores and 4 GiB and Q3 at 2 cores and 1 GiB.
 
-Where WCOL be427e7a was stopped for memory at 256 and 512 MiB, its own count stayed within its budget: run again under a
-limit half as large again, its live heap peaked at 149–179 MiB and its reservations at 155–184 MiB of a 192 MiB budget (356
-and 368 MiB of 384 for Q35 at 512 MiB), while the cgroup's anonymous memory reached 278–361 MiB (537 MiB). The 100–200 MiB
-WCOL does not count is its process (about 25 MiB), the allocator's freed but not yet returned pages, and transparent huge
-pages, which this box has set to `always`: with them disabled for the process, Q30's resident peak fell from 320–330 MiB to
-243–252 MiB at the same 170 MiB live heap.
+What did not complete:
 
-**At a glance, x86-64 · 4 cores**: queries that ran within each memory limit, and the total hot time where all 43 did.
+- WCOL: only Q23 at 1 core and 256 MiB, which fails with `PageTooLarge`: a page needs more than the budget allows, and page
+  sizes are not yet planned.
+- DuckDB: out of memory, by its own error, the OOM killer or (Q16) the thrash rule; at 1 core and 256 MiB, also four
+  timeouts (Q15, Q28, Q30, Q32).
+- ClickHouse: its own memory-limit errors (code 241). Its Q3 is a wrong answer wherever it ran (`avg(Int64)` sums in a
+  wrapping `Int64`). Its Q28 matches DuckDB's once the reference is asked with `(?s)`, as ClickHouse's `.` matches newline
+  (`dotMatchesNewline` in `scripts/matrix/engines.ts`).
 
-| Engine | 256 MiB | 512 MiB | 1 GiB | 2 GiB | 4 GiB | 8 GiB |
-|---|--:|--:|--:|--:|--:|--:|
-| WCOL 4319bea7 | 9/43 | 24/43 | **43**, 311 s | **43**, 165 s | **43**, 79.8 s | **43**, 53.0 s |
-| WCOL be427e7a | 25/43 | 41/43 | **43**, 256 s | **43**, 145 s |  |  |
-| DuckDB v2.0.1 | 20/43 | 39/43 | 42/43 | **43**, 237 s | **43**, 149 s | **43**, 64.8 s |
-| ClickHouse 27.1.1.1029 | 1/43 | 37/43 | **43**, 172 s | **43**, 151 s | **43**, 67.0 s | **43**, 30.1 s |
+**Where WCOL loses to ClickHouse at large memory.** Each query's best hot try at 6 cores and 32 GiB, WCOL against
+ClickHouse: Q18 5458 ms against 952 ms, Q32 5004 against 1071, Q28 5028 against 2585, Q34 4350 against 2094, Q33 4413
+against 2235, Q16 1397 against 554, and Q13 1218 against 439. Those seven are 16.9 s of the 20.3 s between the totals. At
+8 GiB, ClickHouse's Q33 and Q34 take 9.3 s and 9.8 s against WCOL's 5.0 s each, and they are 14.8 s of the 15.2 s
+ClickHouse gains from 8 to 32 GiB.
 
-- scripts/matrix/run.ts: a hard cgroup v2 limit on memory (no swap) and a cpuset around every engine process, the page cache charged to it; the engine's own budget a fraction of the limit; ClickBench's tries, the first cold (the data file's and engine's pages dropped from the page cache, a server restarted), a new process a try for embedded engines. A try is stopped at 300 s.
+**Earlier runs** (`earlier/`, not in the charts): the first runs on this box, at 4 cores only, with WCOL 4319bea7 (main
+before #73), be427e7a (#73 merged), DuckDB 2.0.1 and ClickHouse 27.1.1.1029, the master build its installer fetched. The
+grid repeats them with later builds. What they showed:
+
+- #73 took WCOL at 256 MiB from 9 to 25 queries and at 512 MiB from 24 to 41.
+- Where be427e7a was stopped for memory, its own count stayed within its budget: its live heap peaked at 149–179 MiB of a
+  192 MiB budget, while the cgroup's anonymous memory reached 278–361 MiB. The difference is the process, the allocator's
+  retained pages and transparent huge pages, which this box sets to `always`.
+- WCOL's own spill counters repeated from run to run while spilled times moved by up to 3×: under a hard limit, the page
+  cache, charged to the same limit, decides how much of the spill is still cached when it is read back.
+
+**Lab runs** (`lab/`, not in the charts): WCOL spill variants side by side (`--wcol-variants`) on the queries that spill, at
+4 cores.
+
+- LZ4-compressed spill against main 4735e97b, in two rounds at 512 MiB, 1 GiB and 2 GiB. The geometric-mean speedup was
+  1.42×, 1.41× and 1.32× for 0c265dbd, and 1.28×, 1.28× and 1.33× for 19c26f98 (lz4-host).
+- 5ba0101a (lz4-fast) at 1 and 2 GiB was 1.30× and 1.51× faster than main, and 0.98× of 0c265dbd at both.
+- At 1 GiB, Q33 took 24–37 s with LZ4 spill (9e751a5b) against main a8093bca's 71–78 s, and Q18 27–30 s against 40–43 s.
+
 - scripts/matrix/run.ts: a hard cgroup v2 limit on memory (no swap) and a cpuset around every engine process, the page cache charged to it; the engine's own budget a fraction of the limit; ClickBench's tries, the first cold (the data file's and engine's pages dropped from the page cache, a server restarted), a new process a try for embedded engines; a query ends at its first failed try; a cgroup at 60% memory pressure for 30 s is stopped as out of memory, as systemd-oomd would. A try is stopped at 300 s.
 
 ![A. Total time against memory](charts/hetzner-ax41-hits/A-time-vs-memory.svg)
+
+![B. Total time against CPUs](charts/hetzner-ax41-hits/B-time-vs-cpus.svg)
 
 ![C. Each query's time by memory, per engine](charts/hetzner-ax41-hits/C-heatmap.svg)
 
@@ -67,45 +92,254 @@ pages, which this box has set to `always`: with them disabled for the process, Q
 
 | Arch | CPU | CPUs | Memory | Engine | Completed | Total hot | Total cold | Startup | Peak memory | Peak spill | WCOL speedup (hot) | Not completed |
 |---|---|---|---|---|--:|--:|--:|--:|--:|--:|--:|---|
-| x86-64 | AMD Ryzen 5 3600 | 4 cores | 256 MiB | ClickHouse 27.1.1.1029 | 1/43 | 1.0 ms | 26 ms | 281 ms | 222 MiB | 101 MiB | 4319bea7: 0.98× (1 common), be427e7a: 0.99× (1 common) | 41 out of memory, 1 execution failure |
-| x86-64 | AMD Ryzen 5 3600 | 4 cores | 512 MiB | ClickHouse 27.1.1.1029 | 37/43 (34 verified) | 104 s | 106 s | 267 ms | 432 MiB | 2.4 GiB | 4319bea7: 1.22× (22 common), be427e7a: 1.15× (35 common) | 6 out of memory, 2 incorrect answer |
-| x86-64 | AMD Ryzen 5 3600 | 4 cores | 1 GiB | ClickHouse 27.1.1.1029 | 43/43 (40 verified) | 172 s | 183 s | 263 ms | 635 MiB | 2.1 GiB | 4319bea7: 1.25×, be427e7a: 1.44× | 2 incorrect answer |
-| x86-64 | AMD Ryzen 5 3600 | 4 cores | 2 GiB | ClickHouse 27.1.1.1029 | 43/43 (40 verified) | 151 s | 159 s | 271 ms | 1.0 GiB | 1.9 GiB | 4319bea7: 1.46×, be427e7a: 1.50× | 2 incorrect answer |
-| x86-64 | AMD Ryzen 5 3600 | 4 cores | 4 GiB | ClickHouse 27.1.1.1029 | 43/43 (40 verified) | 67.0 s | 83.4 s | 259 ms | 2.1 GiB | 2.0 GiB | 4319bea7: 0.66× | 2 incorrect answer |
-| x86-64 | AMD Ryzen 5 3600 | 4 cores | 8 GiB | ClickHouse 27.1.1.1029 | 43/43 (40 verified) | 30.1 s | 41.8 s | 271 ms | 3.8 GiB | 1.9 GiB | 4319bea7: 0.57× | 2 incorrect answer |
-| x86-64 | AMD Ryzen 5 3600 | 4 cores | 256 MiB | DuckDB v2.0.1 | 20/43 (19 verified) | 4.64 s | 5.06 s | 110 ms | 253 MiB | 639 MiB | 4319bea7: 2.78× (9 common), be427e7a: 2.27× (18 common) | 23 out of memory |
-| x86-64 | AMD Ryzen 5 3600 | 4 cores | 512 MiB | DuckDB v2.0.1 | 39/43 (38 verified) | 141 s | 164 s | 112 ms | 498 MiB | 3.8 GiB | 4319bea7: 1.65× (24 common), be427e7a: 1.75× (37 common) | 4 out of memory |
-| x86-64 | AMD Ryzen 5 3600 | 4 cores | 1 GiB | DuckDB v2.0.1 | 42/43 (41 verified) | 226 s | 236 s | 110 ms | 959 MiB | 3.8 GiB | 4319bea7: 1.67× (42 common), be427e7a: 1.93× (42 common) | 1 out of memory |
-| x86-64 | AMD Ryzen 5 3600 | 4 cores | 2 GiB | DuckDB v2.0.1 | 43/43 (42 verified) | 237 s | 237 s | 105 ms | 1.7 GiB | 3.3 GiB | 4319bea7: 1.75×, be427e7a: 1.80× |  |
-| x86-64 | AMD Ryzen 5 3600 | 4 cores | 4 GiB | DuckDB v2.0.1 | 43/43 (42 verified) | 149 s | 140 s | 108 ms | 3.3 GiB | 2.2 GiB | 4319bea7: 1.77× |  |
-| x86-64 | AMD Ryzen 5 3600 | 4 cores | 8 GiB | DuckDB v2.0.1 | 43/43 (42 verified) | 64.8 s | 68.5 s | 124 ms | 6.3 GiB | 314 MiB | 4319bea7: 1.60× |  |
-| x86-64 | AMD Ryzen 5 3600 | 4 cores | 256 MiB | WCOL 4319bea7 | 9/43 | 520 ms | 564 ms | 39 ms | 189 MiB | 0 B |  | 34 planning refusal |
-| x86-64 | AMD Ryzen 5 3600 | 4 cores | 512 MiB | WCOL 4319bea7 | 24/43 | 36.8 s | 37.9 s | 68 ms | 441 MiB | 1017 MiB |  | 19 planning refusal |
-| x86-64 | AMD Ryzen 5 3600 | 4 cores | 1 GiB | WCOL 4319bea7 | 43/43 | 311 s | 299 s | 41 ms | 995 MiB | 5.2 GiB |  |  |
-| x86-64 | AMD Ryzen 5 3600 | 4 cores | 2 GiB | WCOL 4319bea7 | 43/43 | 165 s | 166 s | 17 ms | 1.8 GiB | 3.4 GiB |  |  |
-| x86-64 | AMD Ryzen 5 3600 | 4 cores | 4 GiB | WCOL 4319bea7 | 43/43 | 79.8 s | 90.0 s | 48 ms | 3.3 GiB | 1.8 GiB |  |  |
-| x86-64 | AMD Ryzen 5 3600 | 4 cores | 8 GiB | WCOL 4319bea7 | 43/43 | 53.0 s | 57.8 s | 40 ms | 5.1 GiB | 0 B |  |  |
-| x86-64 | AMD Ryzen 5 3600 | 4 cores | 256 MiB | WCOL be427e7a | 25/43 | 39.8 s | 76.0 s | 37 ms | 255 MiB | 4.7 GiB |  | 15 out of memory, 3 execution failure |
-| x86-64 | AMD Ryzen 5 3600 | 4 cores | 512 MiB | WCOL be427e7a | 41/43 | 399 s | 404 s | 17 ms | 509 MiB | 7.3 GiB |  | 1 out of memory, 1 execution failure |
-| x86-64 | AMD Ryzen 5 3600 | 4 cores | 1 GiB | WCOL be427e7a | 43/43 | 256 s | 244 s | 17 ms | 895 MiB | 5.2 GiB |  |  |
-| x86-64 | AMD Ryzen 5 3600 | 4 cores | 2 GiB | WCOL be427e7a | 43/43 | 145 s | 140 s | 41 ms | 1.7 GiB | 3.2 GiB |  |  |
+| x86-64 | AMD Ryzen 5 3600 | 1 core | 256 MiB | ClickHouse 26.12.2.9 | 3/43 | 240 ms | 411 ms | 350 ms | 227 MiB | 139 MiB | 1.52× (3 common) | 40 out of memory |
+| x86-64 | AMD Ryzen 5 3600 | 1 core | 512 MiB | ClickHouse 26.12.2.9 | 39/43 (37 verified) | 196 s | 200 s | 344 ms | 454 MiB | 2.5 GiB | 1.10× (39 common) | 4 out of memory, 1 incorrect answer |
+| x86-64 | AMD Ryzen 5 3600 | 1 core | 1 GiB | ClickHouse 26.12.2.9 | 43/43 (41 verified) | 222 s | 231 s | 356 ms | 570 MiB | 2.1 GiB | 1.07× | 1 incorrect answer |
+| x86-64 | AMD Ryzen 5 3600 | 1 core | 2 GiB | ClickHouse 26.12.2.9 | 43/43 (41 verified) | 203 s | 210 s | 349 ms | 1003 MiB | 2.0 GiB | 1.00× | 1 incorrect answer |
+| x86-64 | AMD Ryzen 5 3600 | 2 cores | 512 MiB | ClickHouse 26.12.2.9 | 37/43 (35 verified) | 97.0 s | 101 s | 286 ms | 436 MiB | 1.3 GiB | 1.30× (37 common) | 6 out of memory, 1 incorrect answer |
+| x86-64 | AMD Ryzen 5 3600 | 2 cores | 1 GiB | ClickHouse 26.12.2.9 | 43/43 (41 verified) | 158 s | 166 s | 279 ms | 602 MiB | 2.1 GiB | 1.28× | 1 incorrect answer |
+| x86-64 | AMD Ryzen 5 3600 | 2 cores | 2 GiB | ClickHouse 26.12.2.9 | 43/43 (41 verified) | 144 s | 148 s | 276 ms | 1.0 GiB | 2.0 GiB | 1.22× | 1 incorrect answer |
+| x86-64 | AMD Ryzen 5 3600 | 2 cores | 4 GiB | ClickHouse 26.12.2.9 | 43/43 (41 verified) | 61.1 s | 71.3 s | 278 ms | 2.0 GiB | 2.0 GiB | 0.54× | 1 incorrect answer |
+| x86-64 | AMD Ryzen 5 3600 | 4 cores | 1 GiB | ClickHouse 26.12.2.9 | 43/43 (41 verified) | 166 s | 175 s | 267 ms | 622 MiB | 2.2 GiB | 1.58× | 1 incorrect answer |
+| x86-64 | AMD Ryzen 5 3600 | 4 cores | 2 GiB | ClickHouse 26.12.2.9 | 43/43 (41 verified) | 156 s | 158 s | 272 ms | 1.0 GiB | 2.0 GiB | 1.62× | 1 incorrect answer |
+| x86-64 | AMD Ryzen 5 3600 | 4 cores | 4 GiB | ClickHouse 26.12.2.9 | 43/43 (41 verified) | 62.9 s | 75.9 s | 270 ms | 2.1 GiB | 2.1 GiB | 0.70× | 1 incorrect answer |
+| x86-64 | AMD Ryzen 5 3600 | 4 cores | 8 GiB | ClickHouse 26.12.2.9 | 43/43 (41 verified) | 36.2 s | 40.8 s | 270 ms | 3.9 GiB | 2.1 GiB | 0.61× | 1 incorrect answer |
+| x86-64 | AMD Ryzen 5 3600 | 4 cores | 32 GiB | ClickHouse 26.12.2.9 | 43/43 (41 verified) | 23.6 s | 32.7 s | 284 ms | 6.2 GiB | 0 B | 0.59× | 1 incorrect answer |
+| x86-64 | AMD Ryzen 5 3600 | 6 cores | 2 GiB | ClickHouse 26.12.2.9 | 43/43 (41 verified) | 126 s | 124 s | 280 ms | 1.0 GiB | 2.1 GiB | 1.55× | 1 incorrect answer |
+| x86-64 | AMD Ryzen 5 3600 | 6 cores | 4 GiB | ClickHouse 26.12.2.9 | 43/43 (41 verified) | 67.3 s | 79.6 s | 279 ms | 2.3 GiB | 2.1 GiB | 0.79× | 1 incorrect answer |
+| x86-64 | AMD Ryzen 5 3600 | 6 cores | 8 GiB | ClickHouse 26.12.2.9 | 43/43 (41 verified) | 34.4 s | 44.2 s | 274 ms | 4.0 GiB | 2.1 GiB | 0.63× | 1 incorrect answer |
+| x86-64 | AMD Ryzen 5 3600 | 6 cores | 32 GiB | ClickHouse 26.12.2.9 | 43/43 (41 verified) | 19.2 s | 25.7 s | 284 ms | 6.7 GiB | 0 B | 0.58× | 1 incorrect answer |
+| x86-64 | AMD Ryzen 5 3600 | 1 core | 256 MiB | DuckDB v2.0.1 | 24/43 (23 verified) | 53.5 s | 53.6 s | 128 ms | 253 MiB | 1.1 GiB | 1.91× (24 common) | 15 out of memory, 4 timeout |
+| x86-64 | AMD Ryzen 5 3600 | 1 core | 512 MiB | DuckDB v2.0.1 | 38/43 (37 verified) | 315 s | 330 s | 105 ms | 481 MiB | 4.2 GiB | 1.75× (38 common) | 5 out of memory |
+| x86-64 | AMD Ryzen 5 3600 | 1 core | 1 GiB | DuckDB v2.0.1 | 42/43 (41 verified) | 331 s | 340 s | 102 ms | 884 MiB | 3.8 GiB | 1.79× (42 common) | 1 out of memory |
+| x86-64 | AMD Ryzen 5 3600 | 1 core | 2 GiB | DuckDB v2.0.1 | 43/43 (42 verified) | 301 s | 302 s | 111 ms | 1.7 GiB | 3.0 GiB | 1.58× |  |
+| x86-64 | AMD Ryzen 5 3600 | 2 cores | 512 MiB | DuckDB v2.0.1 | 38/43 (37 verified) | 132 s | 141 s | 102 ms | 487 MiB | 3.0 GiB | 1.84× (38 common) | 5 out of memory |
+| x86-64 | AMD Ryzen 5 3600 | 2 cores | 1 GiB | DuckDB v2.0.1 | 42/43 (41 verified) | 192 s | 202 s | 124 ms | 907 MiB | 3.9 GiB | 1.98× (42 common) | 1 out of memory |
+| x86-64 | AMD Ryzen 5 3600 | 2 cores | 2 GiB | DuckDB v2.0.1 | 43/43 (42 verified) | 177 s | 182 s | 99 ms | 1.7 GiB | 3.1 GiB | 1.81× |  |
+| x86-64 | AMD Ryzen 5 3600 | 2 cores | 4 GiB | DuckDB v2.0.1 | 43/43 (42 verified) | 148 s | 151 s | 101 ms | 3.2 GiB | 2.0 GiB | 1.79× |  |
+| x86-64 | AMD Ryzen 5 3600 | 4 cores | 1 GiB | DuckDB v2.0.1 | 43/43 (42 verified) | 263 s | 289 s | 116 ms | 935 MiB | 3.7 GiB | 2.03× |  |
+| x86-64 | AMD Ryzen 5 3600 | 4 cores | 2 GiB | DuckDB v2.0.1 | 43/43 (42 verified) | 211 s | 205 s | 109 ms | 1.7 GiB | 3.3 GiB | 1.86× |  |
+| x86-64 | AMD Ryzen 5 3600 | 4 cores | 4 GiB | DuckDB v2.0.1 | 43/43 (42 verified) | 138 s | 133 s | 109 ms | 3.2 GiB | 2.1 GiB | 1.86× |  |
+| x86-64 | AMD Ryzen 5 3600 | 4 cores | 8 GiB | DuckDB v2.0.1 | 43/43 (42 verified) | 64.0 s | 67.9 s | 120 ms | 6.3 GiB | 112 MiB | 1.69× |  |
+| x86-64 | AMD Ryzen 5 3600 | 4 cores | 32 GiB | DuckDB v2.0.1 | 43/43 (42 verified) | 62.6 s | 66.3 s | 109 ms | 6.7 GiB | 0 B | 1.69× |  |
+| x86-64 | AMD Ryzen 5 3600 | 6 cores | 2 GiB | DuckDB v2.0.1 | 43/43 (42 verified) | 155 s | 157 s | 99 ms | 1.7 GiB | 3.1 GiB | 1.92× |  |
+| x86-64 | AMD Ryzen 5 3600 | 6 cores | 4 GiB | DuckDB v2.0.1 | 43/43 (42 verified) | 144 s | 127 s | 114 ms | 3.2 GiB | 2.8 GiB | 1.98× |  |
+| x86-64 | AMD Ryzen 5 3600 | 6 cores | 8 GiB | DuckDB v2.0.1 | 43/43 (42 verified) | 48.2 s | 50.9 s | 109 ms | 6.3 GiB | 335 MiB | 1.63× |  |
+| x86-64 | AMD Ryzen 5 3600 | 6 cores | 32 GiB | DuckDB v2.0.1 | 43/43 (42 verified) | 46.5 s | 49.8 s | 110 ms | 6.8 GiB | 0 B | 1.61× |  |
+| x86-64 | AMD Ryzen 5 3600 | 1 core | 256 MiB | WCOL a289c3b6 | 42/43 | 276 s | 284 s | 19 ms | 204 MiB | 2.9 GiB |  | 1 execution failure |
+| x86-64 | AMD Ryzen 5 3600 | 1 core | 512 MiB | WCOL a289c3b6 | 43/43 | 259 s | 260 s | 34 ms | 450 MiB | 2.6 GiB |  |  |
+| x86-64 | AMD Ryzen 5 3600 | 1 core | 1 GiB | WCOL a289c3b6 | 43/43 | 231 s | 231 s | 46 ms | 893 MiB | 2.0 GiB |  |  |
+| x86-64 | AMD Ryzen 5 3600 | 1 core | 2 GiB | WCOL a289c3b6 | 43/43 | 212 s | 213 s | 37 ms | 1.5 GiB | 1.2 GiB |  |  |
+| x86-64 | AMD Ryzen 5 3600 | 2 cores | 512 MiB | WCOL a289c3b6 | 43/43 | 149 s | 153 s | 20 ms | 397 MiB | 2.9 GiB |  |  |
+| x86-64 | AMD Ryzen 5 3600 | 2 cores | 1 GiB | WCOL a289c3b6 | 43/43 | 125 s | 126 s | 43 ms | 798 MiB | 2.1 GiB |  |  |
+| x86-64 | AMD Ryzen 5 3600 | 2 cores | 2 GiB | WCOL a289c3b6 | 43/43 | 112 s | 113 s | 42 ms | 1.5 GiB | 1.3 GiB |  |  |
+| x86-64 | AMD Ryzen 5 3600 | 2 cores | 4 GiB | WCOL a289c3b6 | 43/43 | 101 s | 105 s | 20 ms | 3.0 GiB | 272 MiB |  |  |
+| x86-64 | AMD Ryzen 5 3600 | 4 cores | 1 GiB | WCOL a289c3b6 | 43/43 | 161 s | 161 s | 37 ms | 765 MiB | 2.4 GiB |  |  |
+| x86-64 | AMD Ryzen 5 3600 | 4 cores | 2 GiB | WCOL a289c3b6 | 43/43 | 88.8 s | 93.8 s | 37 ms | 1.5 GiB | 1.5 GiB |  |  |
+| x86-64 | AMD Ryzen 5 3600 | 4 cores | 4 GiB | WCOL a289c3b6 | 43/43 | 57.6 s | 59.9 s | 55 ms | 3.1 GiB | 425 MiB |  |  |
+| x86-64 | AMD Ryzen 5 3600 | 4 cores | 8 GiB | WCOL a289c3b6 | 43/43 | 50.1 s | 54.2 s | 17 ms | 4.0 GiB | 0 B |  |  |
+| x86-64 | AMD Ryzen 5 3600 | 4 cores | 32 GiB | WCOL a289c3b6 | 43/43 | 46.2 s | 51.0 s | 37 ms | 6.2 GiB | 0 B |  |  |
+| x86-64 | AMD Ryzen 5 3600 | 6 cores | 2 GiB | WCOL a289c3b6 | 43/43 | 71.0 s | 86.0 s | 48 ms | 1.5 GiB | 1.8 GiB |  |  |
+| x86-64 | AMD Ryzen 5 3600 | 6 cores | 4 GiB | WCOL a289c3b6 | 43/43 | 46.5 s | 48.7 s | 20 ms | 3.0 GiB | 572 MiB |  |  |
+| x86-64 | AMD Ryzen 5 3600 | 6 cores | 8 GiB | WCOL a289c3b6 | 43/43 | 38.8 s | 42.5 s | 51 ms | 4.1 GiB | 0 B |  |  |
+| x86-64 | AMD Ryzen 5 3600 | 6 cores | 32 GiB | WCOL a289c3b6 | 43/43 | 39.6 s | 42.4 s | 16 ms | 6.4 GiB | 0 B |  |  |
 
 **Spill amplification**: the engine's own spill counters, from one more run of each query that ran in the same limits
 (bytes its reducers spilled and read back, blocks kept in memory included; runs written; and partitions that filled the table
 when read back and split again). The spill directory's peak is the most it held on disk at once.
 
-| Engine | Memory | Query | Hot | Spilled | Read back | Runs | Splits | Spill directory peak |
-|---|--:|--:|--:|--:|--:|--:|--:|--:|
-| WCOL be427e7a | 1 GiB | Q16 | 5.81 s | 1.6 GiB | 1.6 GiB | 1058 | 128 | 1.1 GiB |
-| WCOL be427e7a | 1 GiB | Q18 | 48.0 s | 4.8 GiB | 4.8 GiB | 3981 | 414 | 3.3 GiB |
-| WCOL be427e7a | 1 GiB | Q32 | 18.5 s | 3.1 GiB | 3.1 GiB | 1318 | 195 | 2.3 GiB |
-| WCOL be427e7a | 1 GiB | Q33 | 71.6 s | 6.7 GiB | 6.7 GiB | 2541 | 356 | 5.2 GiB |
-| WCOL be427e7a | 1 GiB | Q34 | 71.5 s | 6.7 GiB | 6.7 GiB | 2538 | 352 | 5.1 GiB |
-| WCOL be427e7a | 2 GiB | Q16 | 8.17 s | 1.3 GiB | 1.3 GiB | 577 | 0 | 503 MiB |
-| WCOL be427e7a | 2 GiB | Q18 | 21.9 s | 3.2 GiB | 3.2 GiB | 1845 | 192 | 2.1 GiB |
-| WCOL be427e7a | 2 GiB | Q32 | 18.1 s | 2.2 GiB | 2.2 GiB | 704 | 0 | 1.4 GiB |
-| WCOL be427e7a | 2 GiB | Q33 | 37.4 s | 4.0 GiB | 4.0 GiB | 1095 | 0 | 3.2 GiB |
-| WCOL be427e7a | 2 GiB | Q34 | 28.8 s | 4.0 GiB | 4.0 GiB | 1099 | 0 | 3.2 GiB |
+<details><summary>Each query that spilled, at each configuration (186)</summary>
+
+| Engine | CPUs | Memory | Query | Hot | Spilled | Read back | Runs | Splits | Spill directory peak |
+|---|---|--:|--:|--:|--:|--:|--:|--:|--:|
+| WCOL a289c3b6 | 1 core | 256 MiB | Q4 | 3.15 s | 368 MiB | 368 MiB | 160 | 0 | 282 MiB |
+| WCOL a289c3b6 | 1 core | 256 MiB | Q5 | 2.99 s | 120 MiB | 120 MiB | 64 | 0 | 22 MiB |
+| WCOL a289c3b6 | 1 core | 256 MiB | Q8 | 5.39 s | 731 MiB | 731 MiB | 337 | 52 | 473 MiB |
+| WCOL a289c3b6 | 1 core | 256 MiB | Q9 | 7.56 s | 933 MiB | 933 MiB | 455 | 69 | 659 MiB |
+| WCOL a289c3b6 | 1 core | 256 MiB | Q10 | 1.08 s | 51 MiB | 51 MiB | 32 | 8 | 0 B |
+| WCOL a289c3b6 | 1 core | 256 MiB | Q11 | 1.31 s | 53 MiB | 53 MiB | 40 | 8 | 0 B |
+| WCOL a289c3b6 | 1 core | 256 MiB | Q12 | 5.99 s | 489 MiB | 489 MiB | 347 | 57 | 322 MiB |
+| WCOL a289c3b6 | 1 core | 256 MiB | Q13 | 10.5 s | 1.0 GiB | 1.0 GiB | 724 | 127 | 596 MiB |
+| WCOL a289c3b6 | 1 core | 256 MiB | Q14 | 6.86 s | 572 MiB | 572 MiB | 416 | 72 | 323 MiB |
+| WCOL a289c3b6 | 1 core | 256 MiB | Q15 | 3.24 s | 369 MiB | 369 MiB | 152 | 0 | 284 MiB |
+| WCOL a289c3b6 | 1 core | 256 MiB | Q16 | 14.4 s | 1.9 GiB | 1.9 GiB | 1717 | 128 | 1.2 GiB |
+| WCOL a289c3b6 | 1 core | 256 MiB | Q18 | 31.6 s | 3.8 GiB | 3.8 GiB | 4024 | 128 | 2.6 GiB |
+| WCOL a289c3b6 | 1 core | 256 MiB | Q28 | 35.3 s | 1.1 GiB | 1.1 GiB | 1320 | 128 | 653 MiB |
+| WCOL a289c3b6 | 1 core | 256 MiB | Q30 | 4.00 s | 127 MiB | 127 MiB | 89 | 0 | 71 MiB |
+| WCOL a289c3b6 | 1 core | 256 MiB | Q31 | 4.83 s | 302 MiB | 302 MiB | 168 | 16 | 191 MiB |
+| WCOL a289c3b6 | 1 core | 256 MiB | Q32 | 21.6 s | 4.0 GiB | 4.0 GiB | 2080 | 128 | 2.7 GiB |
+| WCOL a289c3b6 | 1 core | 256 MiB | Q33 | 39.6 s | 4.4 GiB | 4.4 GiB | 3400 | 128 | 2.9 GiB |
+| WCOL a289c3b6 | 1 core | 256 MiB | Q34 | 39.4 s | 4.4 GiB | 4.4 GiB | 3403 | 128 | 2.9 GiB |
+| WCOL a289c3b6 | 1 core | 256 MiB | Q35 | 2.87 s | 193 MiB | 193 MiB | 80 | 0 | 72 MiB |
+| WCOL a289c3b6 | 1 core | 256 MiB | Q36 | 257 ms | 22 MiB | 22 MiB | 16 | 0 | 0 B |
+| WCOL a289c3b6 | 1 core | 256 MiB | Q39 | 753 ms | 53 MiB | 53 MiB | 56 | 0 | 0 B |
+| WCOL a289c3b6 | 1 core | 512 MiB | Q4 | 2.95 s | 357 MiB | 357 MiB | 112 | 0 | 59 MiB |
+| WCOL a289c3b6 | 1 core | 512 MiB | Q5 | 3.01 s | 112 MiB | 112 MiB | 48 | 0 | 0 B |
+| WCOL a289c3b6 | 1 core | 512 MiB | Q8 | 4.49 s | 460 MiB | 460 MiB | 176 | 16 | 195 MiB |
+| WCOL a289c3b6 | 1 core | 512 MiB | Q9 | 6.52 s | 689 MiB | 689 MiB | 254 | 44 | 434 MiB |
+| WCOL a289c3b6 | 1 core | 512 MiB | Q12 | 4.88 s | 339 MiB | 339 MiB | 160 | 0 | 109 MiB |
+| WCOL a289c3b6 | 1 core | 512 MiB | Q13 | 7.82 s | 548 MiB | 548 MiB | 287 | 8 | 346 MiB |
+| WCOL a289c3b6 | 1 core | 512 MiB | Q14 | 5.55 s | 366 MiB | 366 MiB | 183 | 0 | 169 MiB |
+| WCOL a289c3b6 | 1 core | 512 MiB | Q15 | 2.99 s | 356 MiB | 356 MiB | 112 | 0 | 149 MiB |
+| WCOL a289c3b6 | 1 core | 512 MiB | Q16 | 12.4 s | 1.4 GiB | 1.4 GiB | 912 | 112 | 1002 MiB |
+| WCOL a289c3b6 | 1 core | 512 MiB | Q18 | 29.6 s | 3.7 GiB | 3.7 GiB | 2560 | 256 | 2.3 GiB |
+| WCOL a289c3b6 | 1 core | 512 MiB | Q28 | 32.6 s | 683 MiB | 683 MiB | 383 | 23 | 451 MiB |
+| WCOL a289c3b6 | 1 core | 512 MiB | Q30 | 4.05 s | 113 MiB | 113 MiB | 49 | 0 | 0 B |
+| WCOL a289c3b6 | 1 core | 512 MiB | Q31 | 4.52 s | 268 MiB | 268 MiB | 112 | 0 | 75 MiB |
+| WCOL a289c3b6 | 1 core | 512 MiB | Q32 | 20.8 s | 3.8 GiB | 3.8 GiB | 1356 | 230 | 2.4 GiB |
+| WCOL a289c3b6 | 1 core | 512 MiB | Q33 | 38.0 s | 4.3 GiB | 4.3 GiB | 2306 | 256 | 2.6 GiB |
+| WCOL a289c3b6 | 1 core | 512 MiB | Q34 | 38.0 s | 4.3 GiB | 4.3 GiB | 2308 | 256 | 2.6 GiB |
+| WCOL a289c3b6 | 1 core | 512 MiB | Q35 | 2.70 s | 175 MiB | 175 MiB | 80 | 0 | 0 B |
+| WCOL a289c3b6 | 1 core | 512 MiB | Q39 | 914 ms | 53 MiB | 53 MiB | 32 | 0 | 4 KiB |
+| WCOL a289c3b6 | 1 core | 1 GiB | Q4 | 2.83 s | 343 MiB | 343 MiB | 96 | 0 | 0 B |
+| WCOL a289c3b6 | 1 core | 1 GiB | Q8 | 4.04 s | 381 MiB | 381 MiB | 128 | 0 | 0 B |
+| WCOL a289c3b6 | 1 core | 1 GiB | Q9 | 5.41 s | 390 MiB | 390 MiB | 128 | 0 | 165 MiB |
+| WCOL a289c3b6 | 1 core | 1 GiB | Q12 | 4.59 s | 325 MiB | 325 MiB | 128 | 0 | 0 B |
+| WCOL a289c3b6 | 1 core | 1 GiB | Q13 | 7.51 s | 525 MiB | 525 MiB | 227 | 0 | 73 MiB |
+| WCOL a289c3b6 | 1 core | 1 GiB | Q14 | 5.17 s | 355 MiB | 355 MiB | 160 | 0 | 0 B |
+| WCOL a289c3b6 | 1 core | 1 GiB | Q15 | 2.84 s | 343 MiB | 343 MiB | 96 | 0 | 0 B |
+| WCOL a289c3b6 | 1 core | 1 GiB | Q16 | 10.2 s | 967 MiB | 967 MiB | 512 | 0 | 519 MiB |
+| WCOL a289c3b6 | 1 core | 1 GiB | Q18 | 24.3 s | 2.6 GiB | 2.6 GiB | 1867 | 192 | 1.8 GiB |
+| WCOL a289c3b6 | 1 core | 1 GiB | Q28 | 32.0 s | 612 MiB | 612 MiB | 235 | 0 | 137 MiB |
+| WCOL a289c3b6 | 1 core | 1 GiB | Q31 | 4.63 s | 269 MiB | 269 MiB | 96 | 0 | 0 B |
+| WCOL a289c3b6 | 1 core | 1 GiB | Q32 | 18.2 s | 2.4 GiB | 2.4 GiB | 824 | 92 | 1.8 GiB |
+| WCOL a289c3b6 | 1 core | 1 GiB | Q33 | 31.9 s | 3.2 GiB | 3.2 GiB | 1533 | 239 | 2.0 GiB |
+| WCOL a289c3b6 | 1 core | 1 GiB | Q34 | 31.8 s | 3.1 GiB | 3.1 GiB | 1530 | 237 | 2.0 GiB |
+| WCOL a289c3b6 | 1 core | 1 GiB | Q35 | 2.72 s | 154 MiB | 154 MiB | 64 | 0 | 0 B |
+| WCOL a289c3b6 | 1 core | 2 GiB | Q4 | 3.06 s | 307 MiB | 307 MiB | 128 | 0 | 0 B |
+| WCOL a289c3b6 | 1 core | 2 GiB | Q8 | 4.15 s | 349 MiB | 349 MiB | 128 | 0 | 0 B |
+| WCOL a289c3b6 | 1 core | 2 GiB | Q9 | 5.38 s | 379 MiB | 379 MiB | 96 | 0 | 0 B |
+| WCOL a289c3b6 | 1 core | 2 GiB | Q12 | 4.69 s | 313 MiB | 313 MiB | 128 | 0 | 0 B |
+| WCOL a289c3b6 | 1 core | 2 GiB | Q13 | 7.32 s | 518 MiB | 518 MiB | 207 | 0 | 0 B |
+| WCOL a289c3b6 | 1 core | 2 GiB | Q14 | 5.23 s | 342 MiB | 342 MiB | 128 | 0 | 0 B |
+| WCOL a289c3b6 | 1 core | 2 GiB | Q15 | 3.03 s | 312 MiB | 312 MiB | 128 | 0 | 0 B |
+| WCOL a289c3b6 | 1 core | 2 GiB | Q16 | 9.46 s | 966 MiB | 966 MiB | 448 | 0 | 0 B |
+| WCOL a289c3b6 | 1 core | 2 GiB | Q18 | 21.4 s | 1.9 GiB | 1.9 GiB | 1150 | 0 | 948 MiB |
+| WCOL a289c3b6 | 1 core | 2 GiB | Q28 | 31.9 s | 590 MiB | 590 MiB | 193 | 0 | 0 B |
+| WCOL a289c3b6 | 1 core | 2 GiB | Q32 | 14.7 s | 2.0 GiB | 2.0 GiB | 576 | 0 | 1.1 GiB |
+| WCOL a289c3b6 | 1 core | 2 GiB | Q33 | 26.2 s | 2.2 GiB | 2.2 GiB | 964 | 0 | 1.2 GiB |
+| WCOL a289c3b6 | 1 core | 2 GiB | Q34 | 26.2 s | 2.2 GiB | 2.2 GiB | 964 | 0 | 1.2 GiB |
+| WCOL a289c3b6 | 2 cores | 512 MiB | Q4 | 1.81 s | 360 MiB | 360 MiB | 144 | 0 | 103 MiB |
+| WCOL a289c3b6 | 2 cores | 512 MiB | Q5 | 1.55 s | 111 MiB | 111 MiB | 48 | 0 | 0 B |
+| WCOL a289c3b6 | 2 cores | 512 MiB | Q8 | 2.67 s | 462 MiB | 462 MiB | 192 | 16 | 232 MiB |
+| WCOL a289c3b6 | 2 cores | 512 MiB | Q9 | 3.95 s | 734 MiB | 734 MiB | 324 | 52 | 420 MiB |
+| WCOL a289c3b6 | 2 cores | 512 MiB | Q12 | 2.82 s | 343 MiB | 343 MiB | 208 | 0 | 124 MiB |
+| WCOL a289c3b6 | 2 cores | 512 MiB | Q13 | 5.09 s | 704 MiB | 704 MiB | 534 | 84 | 445 MiB |
+| WCOL a289c3b6 | 2 cores | 512 MiB | Q14 | 3.26 s | 374 MiB | 374 MiB | 256 | 0 | 219 MiB |
+| WCOL a289c3b6 | 2 cores | 512 MiB | Q16 | 7.16 s | 1.5 GiB | 1.5 GiB | 1213 | 150 | 1004 MiB |
+| WCOL a289c3b6 | 2 cores | 512 MiB | Q18 | 17.0 s | 3.7 GiB | 3.7 GiB | 3682 | 256 | 2.5 GiB |
+| WCOL a289c3b6 | 2 cores | 512 MiB | Q28 | 17.8 s | 971 MiB | 971 MiB | 977 | 159 | 574 MiB |
+| WCOL a289c3b6 | 2 cores | 512 MiB | Q30 | 2.14 s | 115 MiB | 115 MiB | 65 | 0 | 0 B |
+| WCOL a289c3b6 | 2 cores | 512 MiB | Q31 | 2.52 s | 269 MiB | 269 MiB | 144 | 0 | 103 MiB |
+| WCOL a289c3b6 | 2 cores | 512 MiB | Q32 | 13.5 s | 4.0 GiB | 4.0 GiB | 1901 | 256 | 2.4 GiB |
+| WCOL a289c3b6 | 2 cores | 512 MiB | Q33 | 22.3 s | 4.5 GiB | 4.5 GiB | 3065 | 256 | 2.9 GiB |
+| WCOL a289c3b6 | 2 cores | 512 MiB | Q34 | 22.4 s | 4.5 GiB | 4.5 GiB | 3074 | 256 | 2.8 GiB |
+| WCOL a289c3b6 | 2 cores | 512 MiB | Q35 | 1.37 s | 173 MiB | 173 MiB | 80 | 0 | 0 B |
+| WCOL a289c3b6 | 2 cores | 512 MiB | Q39 | 612 ms | 53 MiB | 53 MiB | 48 | 0 | 22 MiB |
+| WCOL a289c3b6 | 2 cores | 1 GiB | Q4 | 1.42 s | 341 MiB | 341 MiB | 96 | 0 | 0 B |
+| WCOL a289c3b6 | 2 cores | 1 GiB | Q8 | 2.00 s | 382 MiB | 382 MiB | 128 | 0 | 0 B |
+| WCOL a289c3b6 | 2 cores | 1 GiB | Q9 | 2.95 s | 459 MiB | 459 MiB | 160 | 16 | 191 MiB |
+| WCOL a289c3b6 | 2 cores | 1 GiB | Q12 | 2.37 s | 321 MiB | 321 MiB | 137 | 0 | 0 B |
+| WCOL a289c3b6 | 2 cores | 1 GiB | Q13 | 3.95 s | 529 MiB | 529 MiB | 262 | 0 | 109 MiB |
+| WCOL a289c3b6 | 2 cores | 1 GiB | Q14 | 2.64 s | 352 MiB | 352 MiB | 160 | 0 | 0 B |
+| WCOL a289c3b6 | 2 cores | 1 GiB | Q15 | 1.42 s | 341 MiB | 341 MiB | 96 | 0 | 0 B |
+| WCOL a289c3b6 | 2 cores | 1 GiB | Q16 | 5.47 s | 974 MiB | 974 MiB | 609 | 0 | 576 MiB |
+| WCOL a289c3b6 | 2 cores | 1 GiB | Q18 | 14.0 s | 2.9 GiB | 2.9 GiB | 2274 | 276 | 1.8 GiB |
+| WCOL a289c3b6 | 2 cores | 1 GiB | Q28 | 16.5 s | 630 MiB | 630 MiB | 314 | 0 | 269 MiB |
+| WCOL a289c3b6 | 2 cores | 1 GiB | Q31 | 2.40 s | 268 MiB | 268 MiB | 96 | 0 | 0 B |
+| WCOL a289c3b6 | 2 cores | 1 GiB | Q32 | 10.6 s | 2.4 GiB | 2.4 GiB | 928 | 96 | 1.8 GiB |
+| WCOL a289c3b6 | 2 cores | 1 GiB | Q33 | 17.8 s | 3.2 GiB | 3.2 GiB | 1712 | 239 | 2.1 GiB |
+| WCOL a289c3b6 | 2 cores | 1 GiB | Q34 | 17.8 s | 3.2 GiB | 3.2 GiB | 1726 | 239 | 2.1 GiB |
+| WCOL a289c3b6 | 2 cores | 1 GiB | Q35 | 1.36 s | 151 MiB | 151 MiB | 64 | 0 | 0 B |
+| WCOL a289c3b6 | 2 cores | 2 GiB | Q4 | 1.55 s | 307 MiB | 307 MiB | 128 | 0 | 0 B |
+| WCOL a289c3b6 | 2 cores | 2 GiB | Q8 | 2.10 s | 351 MiB | 351 MiB | 128 | 0 | 0 B |
+| WCOL a289c3b6 | 2 cores | 2 GiB | Q9 | 2.73 s | 379 MiB | 379 MiB | 128 | 0 | 0 B |
+| WCOL a289c3b6 | 2 cores | 2 GiB | Q12 | 2.42 s | 301 MiB | 301 MiB | 128 | 0 | 0 B |
+| WCOL a289c3b6 | 2 cores | 2 GiB | Q13 | 3.79 s | 520 MiB | 520 MiB | 225 | 0 | 0 B |
+| WCOL a289c3b6 | 2 cores | 2 GiB | Q14 | 2.68 s | 337 MiB | 337 MiB | 128 | 0 | 0 B |
+| WCOL a289c3b6 | 2 cores | 2 GiB | Q15 | 1.56 s | 311 MiB | 311 MiB | 128 | 0 | 0 B |
+| WCOL a289c3b6 | 2 cores | 2 GiB | Q16 | 5.01 s | 971 MiB | 971 MiB | 512 | 0 | 77 MiB |
+| WCOL a289c3b6 | 2 cores | 2 GiB | Q18 | 11.3 s | 2.0 GiB | 2.0 GiB | 1377 | 64 | 1.1 GiB |
+| WCOL a289c3b6 | 2 cores | 2 GiB | Q28 | 16.3 s | 601 MiB | 601 MiB | 199 | 0 | 0 B |
+| WCOL a289c3b6 | 2 cores | 2 GiB | Q32 | 7.99 s | 2.0 GiB | 2.0 GiB | 640 | 0 | 1.1 GiB |
+| WCOL a289c3b6 | 2 cores | 2 GiB | Q33 | 14.4 s | 2.2 GiB | 2.2 GiB | 1024 | 0 | 1.3 GiB |
+| WCOL a289c3b6 | 2 cores | 2 GiB | Q34 | 14.5 s | 2.2 GiB | 2.2 GiB | 1024 | 0 | 1.3 GiB |
+| WCOL a289c3b6 | 2 cores | 4 GiB | Q9 | 2.92 s | 347 MiB | 347 MiB | 128 | 0 | 0 B |
+| WCOL a289c3b6 | 2 cores | 4 GiB | Q13 | 4.03 s | 513 MiB | 513 MiB | 256 | 0 | 0 B |
+| WCOL a289c3b6 | 2 cores | 4 GiB | Q16 | 5.34 s | 952 MiB | 952 MiB | 384 | 0 | 0 B |
+| WCOL a289c3b6 | 2 cores | 4 GiB | Q18 | 10.2 s | 1.9 GiB | 1.9 GiB | 1096 | 0 | 0 B |
+| WCOL a289c3b6 | 2 cores | 4 GiB | Q32 | 6.94 s | 2.0 GiB | 2.0 GiB | 640 | 0 | 132 MiB |
+| WCOL a289c3b6 | 2 cores | 4 GiB | Q33 | 13.2 s | 2.2 GiB | 2.2 GiB | 917 | 0 | 272 MiB |
+| WCOL a289c3b6 | 2 cores | 4 GiB | Q34 | 13.2 s | 2.2 GiB | 2.2 GiB | 917 | 0 | 272 MiB |
+| WCOL a289c3b6 | 4 cores | 1 GiB | Q4 | 744 ms | 347 MiB | 347 MiB | 128 | 0 | 0 B |
+| WCOL a289c3b6 | 4 cores | 1 GiB | Q8 | 1.11 s | 386 MiB | 386 MiB | 160 | 0 | 22 MiB |
+| WCOL a289c3b6 | 4 cores | 1 GiB | Q9 | 1.75 s | 501 MiB | 501 MiB | 229 | 28 | 180 MiB |
+| WCOL a289c3b6 | 4 cores | 1 GiB | Q12 | 1.26 s | 330 MiB | 330 MiB | 192 | 0 | 22 MiB |
+| WCOL a289c3b6 | 4 cores | 1 GiB | Q13 | 3.38 s | 535 MiB | 535 MiB | 363 | 2 | 234 MiB |
+| WCOL a289c3b6 | 4 cores | 1 GiB | Q14 | 1.46 s | 360 MiB | 360 MiB | 225 | 0 | 45 MiB |
+| WCOL a289c3b6 | 4 cores | 1 GiB | Q15 | 752 ms | 347 MiB | 347 MiB | 128 | 0 | 0 B |
+| WCOL a289c3b6 | 4 cores | 1 GiB | Q16 | 8.58 s | 1.1 GiB | 1.1 GiB | 1058 | 97 | 741 MiB |
+| WCOL a289c3b6 | 4 cores | 1 GiB | Q18 | 30.9 s | 3.5 GiB | 3.5 GiB | 3891 | 439 | 2.1 GiB |
+| WCOL a289c3b6 | 4 cores | 1 GiB | Q28 | 8.64 s | 611 MiB | 611 MiB | 609 | 0 | 432 MiB |
+| WCOL a289c3b6 | 4 cores | 1 GiB | Q30 | 935 ms | 3.3 MiB | 3.3 MiB | 2 | 0 | 0 B |
+| WCOL a289c3b6 | 4 cores | 1 GiB | Q31 | 1.34 s | 268 MiB | 268 MiB | 128 | 0 | 0 B |
+| WCOL a289c3b6 | 4 cores | 1 GiB | Q32 | 19.5 s | 2.9 GiB | 2.9 GiB | 1408 | 224 | 2.0 GiB |
+| WCOL a289c3b6 | 4 cores | 1 GiB | Q33 | 34.5 s | 4.0 GiB | 4.0 GiB | 2627 | 396 | 2.4 GiB |
+| WCOL a289c3b6 | 4 cores | 1 GiB | Q34 | 33.5 s | 4.0 GiB | 4.0 GiB | 2619 | 393 | 2.4 GiB |
+| WCOL a289c3b6 | 4 cores | 1 GiB | Q35 | 745 ms | 151 MiB | 151 MiB | 64 | 0 | 0 B |
+| WCOL a289c3b6 | 4 cores | 2 GiB | Q4 | 823 ms | 311 MiB | 311 MiB | 128 | 0 | 0 B |
+| WCOL a289c3b6 | 4 cores | 2 GiB | Q8 | 1.12 s | 358 MiB | 358 MiB | 128 | 0 | 0 B |
+| WCOL a289c3b6 | 4 cores | 2 GiB | Q9 | 1.43 s | 382 MiB | 382 MiB | 128 | 0 | 0 B |
+| WCOL a289c3b6 | 4 cores | 2 GiB | Q12 | 1.27 s | 308 MiB | 308 MiB | 128 | 0 | 0 B |
+| WCOL a289c3b6 | 4 cores | 2 GiB | Q13 | 1.99 s | 524 MiB | 524 MiB | 258 | 0 | 0 B |
+| WCOL a289c3b6 | 4 cores | 2 GiB | Q14 | 1.43 s | 340 MiB | 340 MiB | 192 | 0 | 0 B |
+| WCOL a289c3b6 | 4 cores | 2 GiB | Q15 | 844 ms | 311 MiB | 311 MiB | 128 | 0 | 0 B |
+| WCOL a289c3b6 | 4 cores | 2 GiB | Q16 | 3.03 s | 974 MiB | 974 MiB | 576 | 0 | 119 MiB |
+| WCOL a289c3b6 | 4 cores | 2 GiB | Q18 | 13.1 s | 2.3 GiB | 2.3 GiB | 2019 | 252 | 1.2 GiB |
+| WCOL a289c3b6 | 4 cores | 2 GiB | Q28 | 8.43 s | 612 MiB | 612 MiB | 264 | 0 | 0 B |
+| WCOL a289c3b6 | 4 cores | 2 GiB | Q31 | 1.47 s | 269 MiB | 269 MiB | 128 | 0 | 0 B |
+| WCOL a289c3b6 | 4 cores | 2 GiB | Q32 | 10.5 s | 2.0 GiB | 2.0 GiB | 704 | 0 | 1.2 GiB |
+| WCOL a289c3b6 | 4 cores | 2 GiB | Q33 | 19.9 s | 2.3 GiB | 2.3 GiB | 1106 | 1 | 1.5 GiB |
+| WCOL a289c3b6 | 4 cores | 2 GiB | Q34 | 10.3 s | 2.3 GiB | 2.3 GiB | 1105 | 1 | 1.5 GiB |
+| WCOL a289c3b6 | 4 cores | 4 GiB | Q9 | 1.58 s | 352 MiB | 352 MiB | 128 | 0 | 0 B |
+| WCOL a289c3b6 | 4 cores | 4 GiB | Q13 | 2.13 s | 514 MiB | 514 MiB | 256 | 0 | 0 B |
+| WCOL a289c3b6 | 4 cores | 4 GiB | Q16 | 2.85 s | 955 MiB | 955 MiB | 384 | 0 | 0 B |
+| WCOL a289c3b6 | 4 cores | 4 GiB | Q18 | 5.52 s | 1.9 GiB | 1.9 GiB | 1153 | 0 | 133 MiB |
+| WCOL a289c3b6 | 4 cores | 4 GiB | Q32 | 4.08 s | 2.0 GiB | 2.0 GiB | 640 | 0 | 233 MiB |
+| WCOL a289c3b6 | 4 cores | 4 GiB | Q33 | 8.31 s | 2.2 GiB | 2.2 GiB | 1024 | 0 | 417 MiB |
+| WCOL a289c3b6 | 4 cores | 4 GiB | Q34 | 8.56 s | 2.2 GiB | 2.2 GiB | 1024 | 0 | 425 MiB |
+| WCOL a289c3b6 | 4 cores | 8 GiB | Q18 | 5.48 s | 1.9 GiB | 1.9 GiB | 582 | 0 | 0 B |
+| WCOL a289c3b6 | 4 cores | 8 GiB | Q32 | 4.30 s | 2.0 GiB | 2.0 GiB | 256 | 0 | 0 B |
+| WCOL a289c3b6 | 4 cores | 8 GiB | Q33 | 6.40 s | 2.1 GiB | 2.1 GiB | 405 | 0 | 0 B |
+| WCOL a289c3b6 | 4 cores | 8 GiB | Q34 | 6.39 s | 2.1 GiB | 2.1 GiB | 405 | 0 | 0 B |
+| WCOL a289c3b6 | 6 cores | 2 GiB | Q4 | 589 ms | 320 MiB | 320 MiB | 128 | 0 | 0 B |
+| WCOL a289c3b6 | 6 cores | 2 GiB | Q8 | 799 ms | 364 MiB | 364 MiB | 128 | 0 | 0 B |
+| WCOL a289c3b6 | 6 cores | 2 GiB | Q9 | 994 ms | 386 MiB | 386 MiB | 160 | 0 | 1.7 MiB |
+| WCOL a289c3b6 | 6 cores | 2 GiB | Q12 | 903 ms | 313 MiB | 313 MiB | 176 | 0 | 0 B |
+| WCOL a289c3b6 | 6 cores | 2 GiB | Q13 | 1.42 s | 526 MiB | 526 MiB | 315 | 0 | 0 B |
+| WCOL a289c3b6 | 6 cores | 2 GiB | Q14 | 1.05 s | 346 MiB | 346 MiB | 192 | 0 | 0 B |
+| WCOL a289c3b6 | 6 cores | 2 GiB | Q15 | 611 ms | 319 MiB | 319 MiB | 128 | 0 | 0 B |
+| WCOL a289c3b6 | 6 cores | 2 GiB | Q16 | 3.57 s | 978 MiB | 978 MiB | 705 | 0 | 262 MiB |
+| WCOL a289c3b6 | 6 cores | 2 GiB | Q18 | 14.1 s | 2.6 GiB | 2.6 GiB | 2659 | 384 | 1.4 GiB |
+| WCOL a289c3b6 | 6 cores | 2 GiB | Q28 | 5.78 s | 612 MiB | 612 MiB | 389 | 0 | 51 MiB |
+| WCOL a289c3b6 | 6 cores | 2 GiB | Q31 | 1.11 s | 269 MiB | 269 MiB | 128 | 0 | 0 B |
+| WCOL a289c3b6 | 6 cores | 2 GiB | Q32 | 10.7 s | 2.0 GiB | 2.0 GiB | 832 | 0 | 1.2 GiB |
+| WCOL a289c3b6 | 6 cores | 2 GiB | Q33 | 12.2 s | 2.6 GiB | 2.6 GiB | 1628 | 165 | 1.8 GiB |
+| WCOL a289c3b6 | 6 cores | 2 GiB | Q34 | 7.57 s | 2.6 GiB | 2.6 GiB | 1637 | 166 | 1.8 GiB |
+| WCOL a289c3b6 | 6 cores | 4 GiB | Q9 | 1.10 s | 357 MiB | 357 MiB | 128 | 0 | 0 B |
+| WCOL a289c3b6 | 6 cores | 4 GiB | Q13 | 1.53 s | 513 MiB | 513 MiB | 256 | 0 | 0 B |
+| WCOL a289c3b6 | 6 cores | 4 GiB | Q16 | 2.06 s | 955 MiB | 955 MiB | 431 | 0 | 0 B |
+| WCOL a289c3b6 | 6 cores | 4 GiB | Q18 | 4.03 s | 1.9 GiB | 1.9 GiB | 1312 | 0 | 290 MiB |
+| WCOL a289c3b6 | 6 cores | 4 GiB | Q28 | 5.48 s | 436 MiB | 436 MiB | 196 | 0 | 0 B |
+| WCOL a289c3b6 | 6 cores | 4 GiB | Q32 | 3.48 s | 2.0 GiB | 2.0 GiB | 640 | 0 | 273 MiB |
+| WCOL a289c3b6 | 6 cores | 4 GiB | Q33 | 8.27 s | 2.2 GiB | 2.2 GiB | 1044 | 0 | 572 MiB |
+| WCOL a289c3b6 | 6 cores | 4 GiB | Q34 | 8.22 s | 2.2 GiB | 2.2 GiB | 1041 | 0 | 556 MiB |
+| WCOL a289c3b6 | 6 cores | 8 GiB | Q18 | 4.49 s | 1.9 GiB | 1.9 GiB | 597 | 0 | 0 B |
+| WCOL a289c3b6 | 6 cores | 8 GiB | Q32 | 3.85 s | 2.0 GiB | 2.0 GiB | 256 | 0 | 0 B |
+| WCOL a289c3b6 | 6 cores | 8 GiB | Q33 | 4.98 s | 2.1 GiB | 2.1 GiB | 408 | 0 | 0 B |
+| WCOL a289c3b6 | 6 cores | 8 GiB | Q34 | 4.96 s | 2.1 GiB | 2.1 GiB | 408 | 0 | 0 B |
+
+</details>
 
 ## Imported GitHub Actions runs
 
@@ -116,6 +350,13 @@ to job, so times compare only within a run, between engines that ran in the same
 ### [Bench 50532966896](https://github.com/davidgtonge/wcol/actions/runs/50532966896)
 
 arm64: Neoverse-N2; x86-64: AMD EPYC 7763 64-Core Processor.
+
+**At a glance**: the total hot time in seconds where all 43 queries ran within the memory budget, else how many ran.
+Each cell is WCOL dbf24674 / DuckDB v2.0.1.
+
+| Memory | arm64 · 4 cores | x86-64 · 4 vCPUs |
+|---|--:|--:|
+| 12 GiB | 42.3 / 69.3 | 68.5 / 106.0 |
 
 - CI bench.yml (scripts/native-vs-duckdb.ts): the engine's own budget and threads on a 4 vCPU, 16 GB GitHub runner, not cgroup-enforced; a process per query and engine, the file's metadata kept between runs; hot = fastest of the runs (WCOL after one untimed counted run); no cold run. The runner's CPU model varies from job to job.
 
@@ -131,6 +372,13 @@ arm64: Neoverse-N2; x86-64: AMD EPYC 7763 64-Core Processor.
 ### [Hot lab 50533226879](https://github.com/davidgtonge/wcol/actions/runs/50533226879)
 
 arm64: Neoverse-N2; x86-64: Intel(R) Xeon(R) 6975P-C.
+
+**At a glance**: the total hot time in seconds where all 43 queries ran within the memory budget, else how many ran.
+Each cell is WCOL 95c2f57b.
+
+| Memory | arm64 · 4 cores | x86-64 · 4 vCPUs on 2 cores (SMT) |
+|---|--:|--:|
+| 12 GiB | 39.4 | 55.1 |
 
 - CI hot-lab.yml (draft PR #30's rerun): ClickBench's tries on a 4 vCPU, 16 GB GitHub runner, the page cache dropped before the first; ClickHouse a server and DuckDB a process a try, on their defaults; WCOL at 4 threads and a 12 GiB budget, its hot tries each a new native_bench process that reads the footer, its cold try untimed.
 
@@ -148,6 +396,13 @@ arm64: Neoverse-N2; x86-64: Intel(R) Xeon(R) 6975P-C.
 ### [Bench 50579494962](https://github.com/davidgtonge/wcol/actions/runs/50579494962)
 
 arm64: Neoverse-V3; x86-64: AMD EPYC 9V74 80-Core Processor.
+
+**At a glance**: the total hot time in seconds where all 43 queries ran within the memory budget, else how many ran.
+Each cell is WCOL f185ecda / DuckDB v2.0.1.
+
+| Memory | arm64 · 4 cores | x86-64 · 4 vCPUs |
+|---|--:|--:|
+| 12 GiB | 35.1 / 51.4 | 56.8 / 84.4 |
 
 - CI bench.yml (scripts/native-vs-duckdb.ts): the engine's own budget and threads on a 4 vCPU, 16 GB GitHub runner, not cgroup-enforced; a process per query and engine, the file's metadata kept between runs; hot = fastest of the runs (WCOL after one untimed counted run); no cold run. The runner's CPU model varies from job to job.
 
@@ -183,6 +438,13 @@ arm64: Neoverse-N2; x86-64: AMD EPYC 7763 64-Core Processor.
 
 arm64: Neoverse-V3; x86-64: Intel(R) Xeon(R) 6975P-C.
 
+**At a glance**: the total hot time in seconds where all 43 queries ran within the memory budget, else how many ran.
+Each cell is WCOL b0018a9d / DuckDB v2.0.1.
+
+| Memory | arm64 · 4 cores | x86-64 · 4 vCPUs |
+|---|--:|--:|
+| 12 GiB | 32.9 / 49.5 | 55.9 / 77.3 |
+
 - CI bench.yml (scripts/native-vs-duckdb.ts): the engine's own budget and threads on a 4 vCPU, 16 GB GitHub runner, not cgroup-enforced; a process per query and engine, the file's metadata kept between runs; hot = fastest of the runs (WCOL after one untimed counted run); no cold run. The runner's CPU model varies from job to job.
 
 ![D. WCOL's speedup over each engine](charts/ci-50584072032/D-speedup.svg)
@@ -197,6 +459,13 @@ arm64: Neoverse-V3; x86-64: Intel(R) Xeon(R) 6975P-C.
 ### [Bench 50585897488](https://github.com/davidgtonge/wcol/actions/runs/50585897488)
 
 arm64: Neoverse-N2; x86-64: Intel(R) Xeon(R) 6975P-C.
+
+**At a glance**: the total hot time in seconds where all 43 queries ran within the memory budget, else how many ran.
+Each cell is WCOL ae381c21 / DuckDB v2.0.1.
+
+| Memory | arm64 · 4 cores | x86-64 · 4 vCPUs |
+|---|--:|--:|
+| 12 GiB | 41.6 / 67.1 | 55.6 / 77.2 |
 
 - CI bench.yml (scripts/native-vs-duckdb.ts): the engine's own budget and threads on a 4 vCPU, 16 GB GitHub runner, not cgroup-enforced; a process per query and engine, the file's metadata kept between runs; hot = fastest of the runs (WCOL after one untimed counted run); no cold run. The runner's CPU model varies from job to job.
 
@@ -213,6 +482,13 @@ arm64: Neoverse-N2; x86-64: Intel(R) Xeon(R) 6975P-C.
 
 arm64: Neoverse-N2; x86-64: AMD EPYC 7763 64-Core Processor.
 
+**At a glance**: the total hot time in seconds where all 43 queries ran within the memory budget, else how many ran.
+Each cell is WCOL 24ba58a3 / DuckDB v2.0.1.
+
+| Memory | arm64 · 4 cores | x86-64 · 4 vCPUs |
+|---|--:|--:|
+| 12 GiB | 41.3 / 66.2 | 70.6 / 107.6 |
+
 - CI bench.yml (scripts/native-vs-duckdb.ts): the engine's own budget and threads on a 4 vCPU, 16 GB GitHub runner, not cgroup-enforced; a process per query and engine, the file's metadata kept between runs; hot = fastest of the runs (WCOL after one untimed counted run); no cold run. The runner's CPU model varies from job to job.
 
 ![D. WCOL's speedup over each engine](charts/ci-50592287231/D-speedup.svg)
@@ -228,19 +504,14 @@ arm64: Neoverse-N2; x86-64: AMD EPYC 7763 64-Core Processor.
 
 arm64: Neoverse-N2; arm64: Neoverse-V3; x86-64: AMD EPYC 7763 64-Core Processor; x86-64: AMD EPYC 9V45 96-Core Processor.
 
-**At a glance, arm64 · 4 cores**: queries that ran within each memory budget, and the total hot time where all 43 did.
+**At a glance**: the total hot time in seconds where all 43 queries ran within the memory budget, else how many ran.
+Each cell is WCOL 8c1dd409 / DuckDB v2.0.1.
 
-| Engine | 256 MiB | 512 MiB | 1 GiB |
-|---|--:|--:|--:|
-| WCOL 8c1dd409 | 15/43 | 37/43 | **43**, 54.2 s |
-| DuckDB v2.0.1 | 15/43 | 35/43 | **43**, 89.9 s |
-
-**At a glance, x86-64 · 4 vCPUs**: queries that ran within each memory budget, and the total hot time where all 43 did.
-
-| Engine | 256 MiB | 512 MiB | 1 GiB |
-|---|--:|--:|--:|
-| WCOL 8c1dd409 | 15/43 | 37/43 | **43**, 54.9 s |
-| DuckDB v2.0.1 | 15/43 | 35/43 | **43**, 91.9 s |
+| Memory | arm64 · 4 cores | x86-64 · 4 vCPUs |
+|---|--:|--:|
+| 1 GiB | 54.2 / 89.9 | 54.9 / 91.9 |
+| 512 MiB | 37/43 / 35/43 | 37/43 / 35/43 |
+| 256 MiB | 15/43 / 15/43 | 15/43 / 15/43 |
 
 - CI bench.yml (scripts/native-vs-duckdb.ts): the engine's own budget and threads on a 4 vCPU, 16 GB GitHub runner, not cgroup-enforced; a process per query and engine, the file's metadata kept between runs; hot = fastest of the runs (WCOL after one untimed counted run); no cold run. The runner's CPU model varies from job to job.
 

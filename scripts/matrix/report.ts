@@ -3,7 +3,8 @@
  *
  *   npm run matrix:report        # node scripts/matrix/report.ts [results dir] [out dir]
  *
- * Reads every `*.jsonl` under `benchmarks/results`, checks each record (`schema.ts`), and writes
+ * Reads every `*.jsonl` in `benchmarks/results` (not its subdirectories: earlier and lab runs kept
+ * out of the report), checks each record (`schema.ts`), and writes
  * `benchmarks/charts/<section>/*.svg` and `benchmarks/README.md`: a section a machine the matrix
  * ran on, and one for each imported run, with `<section>.md` beside the results as its notes if
  * there is one (what the records cannot say). Nothing is rerun, and the
@@ -12,7 +13,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { ROOT } from "../harness.ts";
-import { CHARTS, cpuLabel } from "./charts.ts";
+import { byCpu, CHARTS, cpuLabel } from "./charts.ts";
 import { hotMs, parseResults, QUERIES, type Result, type Status } from "./schema.ts";
 import { pointsOf, speedups, type Point } from "./summary.ts";
 import { bytes, ENGINE_ORDER, seconds } from "./svg.ts";
@@ -86,18 +87,48 @@ function table(group: readonly Point[]): string[] {
   ];
 }
 
+/** Series labels in engine order. */
+const labelsOf = (points: readonly Point[]) =>
+  [...new Set([...points].sort((a, b) => ENGINE_ORDER.indexOf(a.engine) - ENGINE_ORDER.indexOf(b.engine) || (a.label < b.label ? -1 : 1)).map((point) => point.label))];
+
+/** At a glance, where CPUs vary as well as memory: a row a memory, a column a CPU configuration,
+ * and in each cell every series' total hot time where all 43 ran, else how many did. */
+function grid(cpus: readonly [string, Point[]][]): string[] {
+  const points = cpus.flatMap(([, group]) => group);
+  const memories = [...new Set(points.map((point) => point.memory_bytes!))].sort((a, b) => b - a);
+  const labels = labelsOf(points);
+  const cellOf = (point: Point | undefined) =>
+    point === undefined
+      ? "–"
+      : point.measured < QUERIES
+        ? `${point.measured}/${QUERIES} measured`
+        : point.complete && point.hot_total_ms !== null
+          ? (point.hot_total_ms / 1000).toFixed(1)
+          : `${point.ran}/${QUERIES}`;
+  return [
+    `**At a glance**: the total hot time in seconds where all 43 queries ran within the memory ${points[0]!.enforced ? "limit" : "budget"}, else how many ran.`,
+    `Each cell is ${labels.join(" / ")}.`,
+    "",
+    `| Memory | ${cpus.map(([cpu]) => cpu).join(" | ")} |`,
+    `|---|${cpus.map(() => "--:").join("|")}|`,
+    ...memories.map((memory) => {
+      const cells = cpus.map(([, group]) => {
+        const here = group.filter((point) => point.memory_bytes === memory);
+        return here.length === 0 ? "" : labels.map((label) => cellOf(here.find((point) => point.label === label))).join(" / ");
+      });
+      return `| ${bytes(memory)} | ${cells.map(cell).join(" | ")} |`;
+    }),
+    "",
+  ];
+}
+
 /** At a glance: for each CPU configuration measured at two or more memories, each engine's
  * queries completed at each memory, and its total hot time where all 43 ran. */
-function glance(group: readonly Point[]): string[] {
-  const byCpu = new Map<string, Point[]>();
-  for (const point of group.filter((one) => one.memory_bytes !== null && one.vcpus !== null)) {
-    const key = `${point.arch} · ${cpuLabel(point)}`;
-    byCpu.set(key, [...(byCpu.get(key) ?? []), point]);
-  }
-  return [...byCpu].sort(([a], [b]) => (a < b ? -1 : 1)).flatMap(([cpu, points]) => {
+function glance(cpus: readonly [string, Point[]][]): string[] {
+  return cpus.flatMap(([cpu, points]) => {
     const memories = [...new Set(points.map((point) => point.memory_bytes!))].sort((a, b) => a - b);
     if (memories.length < 2) return [];
-    const series = [...new Set([...points].sort((a, b) => ENGINE_ORDER.indexOf(a.engine) - ENGINE_ORDER.indexOf(b.engine) || (a.label < b.label ? -1 : 1)).map((point) => point.label))];
+    const series = labelsOf(points);
     const cellOf = (point: Point | undefined) =>
       point === undefined
         ? ""
@@ -121,22 +152,27 @@ function glance(group: readonly Point[]): string[] {
  * wrote and read back for its time, and how often a partition read back split again. */
 function spillCounters(group: readonly Point[]): string[] {
   const rows = group
-    .flatMap(({ label, memory_bytes: memory, records }) =>
-      memory === null ? [] : records.flatMap((record) => (record.engine_spill_written_bytes ?? 0) > 0 ? [{ label, memory, record, written: record.engine_spill_written_bytes ?? 0 }] : []),
-    )
-    .sort((a, b) => a.label.localeCompare(b.label) || a.memory - b.memory || a.record.query - b.record.query);
+    .flatMap((point) => {
+      const memory = point.memory_bytes;
+      return memory === null ? [] : point.records.flatMap((record) => ((record.engine_spill_written_bytes ?? 0) > 0 ? [{ point, memory, record, written: record.engine_spill_written_bytes ?? 0 }] : []));
+    })
+    .sort((a, b) => a.point.label.localeCompare(b.point.label) || (a.point.vcpus ?? 0) - (b.point.vcpus ?? 0) || a.memory - b.memory || a.record.query - b.record.query);
   if (rows.length === 0) return [];
   return [
     "**Spill amplification**: the engine's own spill counters, from one more run of each query that ran in the same limits",
     "(bytes its reducers spilled and read back, blocks kept in memory included; runs written; and partitions that filled the table",
     "when read back and split again). The spill directory's peak is the most it held on disk at once.",
     "",
-    "| Engine | Memory | Query | Hot | Spilled | Read back | Runs | Splits | Spill directory peak |",
-    "|---|--:|--:|--:|--:|--:|--:|--:|--:|",
-    ...rows.map(({ label, memory, record, written }) => {
+    // A grid of configurations spills in many of them: the rows fold away.
+    `<details><summary>Each query that spilled, at each configuration (${rows.length})</summary>`,
+    "",
+    "| Engine | CPUs | Memory | Query | Hot | Spilled | Read back | Runs | Splits | Spill directory peak |",
+    "|---|---|--:|--:|--:|--:|--:|--:|--:|--:|",
+    ...rows.map(({ point, memory, record, written }) => {
       const hot = hotMs(record);
       return `| ${[
-        label,
+        point.label,
+        cpuLabel(point),
         bytes(memory),
         `Q${record.query}`,
         hot === null ? "" : seconds(hot),
@@ -150,6 +186,8 @@ function spillCounters(group: readonly Point[]): string[] {
         .join(" | ")} |`;
     }),
     "",
+    "</details>",
+    "",
   ];
 }
 
@@ -162,6 +200,7 @@ const body: string[] = [];
 for (const section of sections) {
   const group = points.filter((point) => sectionOf(point) === section);
   const dir = path.join(chartsDir, section);
+  const configs = byCpu(group.filter((point) => point.memory_bytes !== null && point.vcpus !== null));
   const charts = CHARTS.flatMap((chart) => {
     const made = chart(group);
     return made === null ? [] : [made];
@@ -179,8 +218,8 @@ for (const section of sections) {
     "",
     `${cpus}.`,
     "",
+    ...(configs.length > 1 ? grid(configs) : glance(configs)),
     ...notesOf(section),
-    ...glance(group),
     ...methods.map((method) => `- ${method}`),
     "",
     ...charts.map((chart) => `![${chart.title}](charts/${section}/${chart.name}.svg)\n`),

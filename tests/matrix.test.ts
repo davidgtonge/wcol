@@ -7,7 +7,7 @@ import { strict as assert } from "node:assert";
 import { describe, it } from "node:test";
 import { oracleFor } from "../scripts/clickbench-oracle.ts";
 import { canonical, parseCsv, parseTsv, verdict } from "../scripts/matrix/answers.ts";
-import { CHARTS, chartA } from "../scripts/matrix/charts.ts";
+import { byCpu, CHARTS, chartA, chartB } from "../scripts/matrix/charts.ts";
 import { envOf, statusOf } from "../scripts/matrix/ci-results.ts";
 import { dotMatchesNewline, variantsOf, wcolSpillOf } from "../scripts/matrix/engines.ts";
 import { budgetOf, cellsOf, cpuList, cpusFor, memoryOf, queriesOf, rotate, statusOfTries, type Core, type Try } from "../scripts/matrix/plan.ts";
@@ -296,5 +296,31 @@ describe("matrix charts", () => {
     assert.deepEqual(paths("wcol"), [3]);
     assert.deepEqual(paths("duckdb"), [1]);
     assert.match(svg, /42\/43 ran/);
+  });
+
+  // Cores by memory: 1 core at 1 and 2 GiB, 2 cores at 1, 2 and 4, 4 cores at 2, 4 and 8, and
+  // 12 vCPUs on 6 cores at 2 and 8.
+  const grid = (
+    [
+      [1, 1, [1, 2]],
+      [2, 2, [1, 2, 4]],
+      [4, 4, [2, 4, 8]],
+      [12, 6, [2, 8]],
+    ] as const
+  ).flatMap(([vcpus, cores, memories]) =>
+    memories.flatMap((gib) => workload({ allocated_vcpus: vcpus, physical_cores: cores, threads: vcpus, memory_limit_bytes: gib * GIB, engine_memory_budget_bytes: 0.75 * gib * GIB }, 1000 / vcpus)),
+  );
+
+  it("orders CPU configurations by count, not by name", () => {
+    assert.deepEqual(
+      byCpu(pointsOf(grid)).map(([cpu]) => cpu),
+      ["x86-64 · 1 core", "x86-64 · 2 cores", "x86-64 · 4 cores", "x86-64 · 12 vCPUs on 6 cores (SMT)"],
+    );
+  });
+
+  it("draws time against CPUs at the three memories measured at the most CPU counts", () => {
+    const titles = [...chartB(pointsOf(grid))!.svg.matchAll(/x86-64 · (\d+ GiB) limit/g)].map((match) => match[1]);
+    // 2 GiB has four CPU counts; 1, 4 and 8 GiB two each, the larger first on a tie.
+    assert.deepEqual([...new Set(titles)], ["2 GiB", "4 GiB", "8 GiB"]);
   });
 });

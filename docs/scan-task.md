@@ -134,7 +134,9 @@ Checked in `wcol-phase6`:
 5. **Memory is fixed at open on the scan side.**
    - **Allocated at open:** the scanner (`bytes_for`), the engine's dictionary copies and row
      ids (`scan_bytes`), and for Combine the combiner (`Combiner::bytes_for`) and the
-     one-row-state scratch.
+     one-row-state scratch. (Changed 2026-12-21: a dictionary past the room the scanner was
+     sized with asks a grant for the rest, up to the footer's bound, and the scanner's
+     dictionaries grow by it: `Scanner::grow_dictionaries`.)
    - **Rows outputs** allocate as the old path does: the top-k heap, Parquet's held row group,
      and the egress queue. This change doesn't bound them further. (Changed 2026-12-19: a
      batch's copied text, which PLAIN pages lend without a string buffer, asks a grant

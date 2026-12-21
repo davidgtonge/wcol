@@ -295,6 +295,9 @@ impl ScanTask {
                 } = self;
                 let mut views = emptied_views(mem::take(room));
                 let action = 'scan: {
+                    if source.growth().is_some() {
+                        break 'scan Ok(Action::Grow);
+                    }
                     if let Output::Rows(rows) = output {
                         if rows.growing().is_some() {
                             break 'scan Ok(Action::Grow);
@@ -349,6 +352,7 @@ impl ScanTask {
                             Ok(Action::Progress)
                         }
                         Next::Stepped => Ok(Action::Progress),
+                        Next::Grow => Ok(Action::Grow),
                         // A read completes whatever the scan's consumers do, and its rows join
                         // the frames left open.
                         Next::Reading => Ok(Action::Wait),
@@ -380,10 +384,11 @@ impl ScanTask {
     }
 
     /// The growth the task waits on its host for, encoded ([`crate::transport::spill`]): room
-    /// for the rows its top-k keeps, or for a batch's text. Until it is answered the task does
-    /// nothing.
+    /// for a dictionary past the scanner's, for the rows its top-k keeps, or for a batch's
+    /// text. Until it is answered the task does nothing.
     pub fn growth(&self) -> Option<&[u8]> {
         match &self.output {
+            _ if self.source.growth().is_some() => self.source.growth(),
             Output::Rows(rows) => rows.growing(),
             Output::Combine(_) => None,
         }
@@ -391,6 +396,9 @@ impl ScanTask {
 
     /// The host granted the growth the task asked for, or refused it, which fails the task.
     pub fn grown(&mut self, ok: bool) -> Result<(), ScanTaskError> {
+        if self.source.growth().is_some() {
+            return self.source.grown(ok).map_err(ScanTaskError::scan);
+        }
         match &mut self.output {
             Output::Rows(rows) => rows.room.answer(ok).map_err(ScanTaskError::scan),
             Output::Combine(_) => Err(ScanTaskError::scan("a growth answered with none asked for")),

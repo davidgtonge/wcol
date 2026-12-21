@@ -7,16 +7,17 @@
 
 use super::inline::{grouped, has_window};
 use super::lower::same_name;
+use super::walk::children_mut;
 use super::{Expr, Ident, OrderItem, PResult, Query, Scope, SelectItem, Source, Written};
 
 /// Names of the columns a split adds to the query it nests, which SQL cannot write.
 const GROUPS: [&str; 8] = ["#g0", "#g1", "#g2", "#g3", "#g4", "#g5", "#g6", "#g7"];
 
 /// The nested query's SELECT list, and its reader's, with its reader's ORDER BY.
-struct Parts<'a> {
-    inner: Vec<SelectItem<'a>>,
-    outer: Vec<SelectItem<'a>>,
-    order: Vec<OrderItem<'a>>,
+pub(super) struct Parts<'a> {
+    pub(super) inner: Vec<SelectItem<'a>>,
+    pub(super) outer: Vec<SelectItem<'a>>,
+    pub(super) order: Vec<OrderItem<'a>>,
 }
 
 /// `query`, its groups split from its windows; `close` numbers the query it nests.
@@ -45,10 +46,9 @@ fn split_groups<'a>(query: &Written<'a>) -> Option<Parts<'a>> {
         .collect();
     let mut outer = query.select.clone();
     for item in &mut outer {
-        // An unnamed window's name is DuckDB's for it, which its column's is not; and no
-        // expression over a window is computed.
-        let bare = matches!(item.expr, Expr::Window(_));
-        if has_window(&item.expr) && (item.alias.is_none() || !bare) {
+        // An unnamed window's name is DuckDB's for it, which its column's is not. An
+        // expression over a window is lifted from the row query in turn ([`super::lift`]).
+        if has_window(&item.expr) && item.alias.is_none() {
             return None;
         }
         lift_groups(&mut item.expr, &mut inner)?;
@@ -65,8 +65,8 @@ fn split_groups<'a>(query: &Written<'a>) -> Option<Parts<'a>> {
 }
 
 /// `query` reading `parts.inner` as a query nested in it, which takes its FROM, WHERE,
-/// GROUP BY and HAVING; its WITH stays, for both to read.
-fn nest<'a>(
+/// GROUP BY and HAVING; its WITH, DISTINCT, ORDER BY and LIMIT stay, its WITH for both to read.
+pub(super) fn nest<'a>(
     mut query: Written<'a>,
     parts: Parts<'a>,
     close: &mut impl FnMut() -> PResult<usize>,
@@ -86,7 +86,6 @@ fn nest<'a>(
         columns: Vec::new(),
     };
     Ok(Query {
-        distinct: false,
         select: parts.outer,
         from: Scope { with, source },
         where_: None,
@@ -98,7 +97,7 @@ fn nest<'a>(
 }
 
 /// `expr` over groups, a column of `inner` read by name unless a literal; a window's
-/// arguments, keys and order each so.
+/// arguments, keys and order each so, and each part of an expression that holds a window.
 fn lift_groups<'a>(expr: &mut Expr<'a>, inner: &mut Vec<SelectItem<'a>>) -> Option<()> {
     match expr {
         Expr::Star | Expr::Int(_) | Expr::Number(_) | Expr::Str(_) | Expr::Null => Some(()),
@@ -113,6 +112,9 @@ fn lift_groups<'a>(expr: &mut Expr<'a>, inner: &mut Vec<SelectItem<'a>>) -> Opti
                 .chain(&mut window.partition)
                 .chain(window.order.iter_mut().map(|item| &mut item.expr))
                 .try_for_each(|part| lift_groups(part, inner))
+        }
+        _ if has_window(expr) => {
+            (children_mut(expr).into_iter()).try_for_each(|part| lift_groups(part, inner))
         }
         _ => {
             *expr = Expr::Ident(column(expr, inner)?);
@@ -145,7 +147,7 @@ fn name<'a>(item: &SelectItem<'a>) -> Option<Ident<'a>> {
 }
 
 /// Whether `expr` names one of `select`'s aliases, which an ORDER BY reads first.
-fn is_alias(expr: &Expr<'_>, select: &[SelectItem<'_>]) -> bool {
+pub(super) fn is_alias(expr: &Expr<'_>, select: &[SelectItem<'_>]) -> bool {
     let Expr::Ident(name) = expr else {
         return false;
     };

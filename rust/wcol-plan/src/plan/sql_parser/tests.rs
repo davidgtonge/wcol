@@ -825,11 +825,55 @@ fn windows_over_groups_are_split_from_them_into_a_nested_query() {
     for written in [
         "SELECT k, ROW_NUMBER() OVER (ORDER BY COUNT(*)) FROM t GROUP BY k",
         "SELECT COUNT(*), ROW_NUMBER() OVER () AS r FROM t GROUP BY k",
-        "SELECT k, COUNT(*) / SUM(COUNT(*)) OVER () AS s FROM t GROUP BY k",
         "SELECT k, ROW_NUMBER() OVER () AS r FROM t GROUP BY 1",
     ] {
         let query = parse_sql_v0(written).unwrap();
         assert!(matches!(query.from.source, Source::Named(_)), "{written}");
+    }
+}
+
+/// A row query's windows inside expressions are lifted into a query nested in it, each column
+/// its expressions read beside them, identical windows once: the query as if so written.
+#[test]
+fn windows_in_expressions_are_lifted_into_a_nested_query() {
+    let same = |lifted: &str, nested: &str| {
+        assert_eq!(
+            parse_sql_v0(lifted).unwrap(),
+            parse_sql_v0(nested).unwrap(),
+            "{lifted}"
+        );
+    };
+    same(
+        "SELECT a, a - ROW_NUMBER() OVER (PARTITION BY t ORDER BY b) AS d, SUM(b) OVER \
+         (PARTITION BY t) AS s FROM x WHERE b > 0 ORDER BY t, a / SUM(b) OVER (PARTITION BY t) \
+         LIMIT 3",
+        "SELECT a, a - \"#w0\" AS d, \"#w1\" AS s FROM (SELECT a AS a, ROW_NUMBER() OVER \
+         (PARTITION BY t ORDER BY b) AS \"#w0\", SUM(b) OVER (PARTITION BY t) AS \"#w1\", t AS t \
+         FROM x WHERE b > 0) ORDER BY t, a / \"#w1\" LIMIT 3",
+    );
+    same(
+        "SELECT DISTINCT a - RANK() OVER (ORDER BY b) AS d FROM x ORDER BY d",
+        "SELECT DISTINCT a - \"#w0\" AS d FROM (SELECT a AS a, RANK() OVER (ORDER BY b) AS \
+         \"#w0\" FROM x) ORDER BY d",
+    );
+    // A grouped query's windows are split from its groups, then lifted from the row query.
+    same(
+        "SELECT k, COUNT(*) / SUM(COUNT(*)) OVER () AS s FROM t GROUP BY k",
+        "SELECT k, \"#g0\" / \"#w0\" AS s FROM (SELECT k AS k, \"#g0\" AS \"#g0\", \
+         SUM(\"#g0\") OVER () AS \"#w0\" FROM (SELECT k, COUNT(*) AS \"#g0\" FROM t GROUP BY k))",
+    );
+    // No window inside an expression, or a column it cannot name, leaves the query as written.
+    for written in [
+        "SELECT a, RANK() OVER (ORDER BY b) AS r FROM x ORDER BY r",
+        "SELECT a - RANK() OVER (ORDER BY b) FROM x",
+        "SELECT *, a - RANK() OVER (ORDER BY b) AS d FROM x",
+        "SELECT l.a - RANK() OVER (ORDER BY l.b) AS d, r.a AS e FROM l JOIN r ON l.k = r.k",
+    ] {
+        let query = parse_sql_v0(written).unwrap();
+        assert!(
+            !matches!(query.from.source, Source::Nested { .. }),
+            "{written}"
+        );
     }
 }
 

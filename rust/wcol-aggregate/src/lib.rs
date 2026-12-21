@@ -28,7 +28,7 @@
 //! ([`Reducer::spill_bytes`]). When the table's part runs out, [`step`] asks the host for the
 //! bytes to grow it, about doubling up to the config's size ([`Action::Grow`]). It grows only
 //! when the host grants them, and spills when the host refuses or the part is already at that
-//! size. Before its first spill it may grow past that size, into half of what it and the blocks
+//! size. Before its first spill it may grow past that size, into all that it and the blocks
 //! share, so that groups that fit them never spill; that spill gives the blocks what it held
 //! past it. A rebuild may grow it past that size, into what the blocks kept in memory leave of
 //! [`Config::block_memory`], rather than split a partition. A host that grants every growth
@@ -117,8 +117,7 @@ pub struct Config {
     /// of the run goes to the host. A rebuild reads a block in memory where it lies, as it reads
     /// one the host fills. 0 writes every block to the host. A rebuild's table may take what
     /// the blocks leave of these bytes, past the config's size; before its first spill, a
-    /// receiving table may take half of what they and the config's table add up to, when that
-    /// is more than the config's table ([`receiving_room`]).
+    /// receiving table may take all of them ([`receiving_room`]).
     pub block_memory: usize,
     /// The query's LIMIT, from the reducer's spec.
     pub limit: Limit,
@@ -1307,15 +1306,14 @@ fn table_room(r: &Reducer, temporary: usize) -> Result<usize, Error> {
 }
 
 /// The most bytes a receiving table and `ws.order` may hold: [`most_held`], the config's size,
-/// which favours a table near the cache; but before the first spill, half of what the table
-/// and the blocks share, when that is more. So a query whose groups fit them never spills, and
-/// one whose groups do not still keeps its first spill in memory, as a spill writes fewer bytes
-/// than the table holds; that spill gives back what the table held past [`most_held`]
-/// ([`give_back`]).
+/// which favours a table near the cache; but before the first spill, all that the table and the
+/// blocks share. So a query whose groups fit them never spills, at the cost of a first spill
+/// that the blocks do not hold, and goes to the host; that spill gives back what the table held
+/// past [`most_held`] ([`give_back`]).
 fn receiving_room(r: &Reducer) -> usize {
     let most = r.dims.most_held;
     match r.target {
-        None => most.max(most.saturating_add(r.config.block_memory) / 2),
+        None => most.saturating_add(r.config.block_memory),
         Some(_) => most,
     }
 }

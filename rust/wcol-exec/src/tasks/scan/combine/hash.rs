@@ -94,11 +94,7 @@ impl RowHashes {
     }
 }
 
-/// The partition of `partitions` a key hashed to `hash` goes to: its high half, spread evenly
-/// by multiply-shift, as the aggregate's exchange routes a group (`wcol_aggregate`'s `route`).
-pub(crate) fn route(hash: u64, partitions: u32) -> u32 {
-    (((hash >> 32) * u64::from(partitions)) >> 32) as u32
-}
+pub(crate) use wcol_aggregate::combine::route;
 
 #[cfg(test)]
 mod tests;

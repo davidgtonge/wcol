@@ -23,7 +23,7 @@ use crate::plan::physical_plan::{
     CrossSlot, PhysicalPlannerConfig, Tables, WcolPhysicalPlan, NATIVE_FETCH_DEPTH,
 };
 use crate::plan::query_dispatch::{parse_sql, plan_query_job, sql_error, Sql};
-use crate::plan::sql_parser::{inline, Answer, KMeansOptions};
+use crate::plan::sql_parser::{inline, Answer, KMeansOptions, Names};
 use crate::plan::subquery::{answer_subqueries, one_row, shift_sources, Answered, Sources};
 use wcol_data::catalog::Logical;
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
@@ -613,7 +613,8 @@ fn typed_footer(footer: &Arc<Plan>, types: &[(String, Logical)]) -> WcolResult<A
 /// The places among `sources` of the objects of the table `sql`'s query reads: one of the
 /// job's. SQL the planner cannot read is refused, as planning it refuses it.
 fn table_of(sql: Sql<'_>, sources: &Sources) -> WcolResult<Range<usize>> {
-    let (query, _) = inline(&parse_sql(sql.text)?, sql.answers).map_err(sql_error)?;
+    let names = Names::default();
+    let (query, _) = inline(&parse_sql(sql.text, &names)?, sql.answers).map_err(sql_error)?;
     sources.read(query.from.0)
 }
 

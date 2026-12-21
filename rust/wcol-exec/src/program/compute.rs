@@ -209,6 +209,47 @@ impl ColumnExpr {
         }
     }
 
+    /// It, each column it reads numbered `to`: `None` where a CASE's predicate tests more than
+    /// one column, which [`Predicate::set_column`] does not renumber.
+    pub fn renumbered(&self, to: impl Fn(u32) -> u32) -> Option<Self> {
+        let mut expr = self.clone();
+        match &mut expr {
+            Self::RowId | Self::Constant(_) => {}
+            Self::Arith { left, right, .. } | Self::Compare { left, right, .. } => {
+                (*left, *right) = (to(*left), to(*right));
+            }
+            Self::Cast { column, .. }
+            | Self::Floor { column }
+            | Self::Round { column, .. }
+            | Self::DatePart { column, .. }
+            | Self::DateTrunc { column, .. }
+            | Self::TruncMinute { seconds: column }
+            | Self::MinuteOfHour { seconds: column }
+            | Self::ByteLength { text: column }
+            | Self::CharLength { text: column }
+            | Self::MapText { text: column, .. } => *column = to(*column),
+            Self::Concat { parts } => parts.iter_mut().for_each(|part| *part = to(*part)),
+            Self::Case {
+                branches,
+                otherwise,
+                ..
+            } => {
+                for branch in branches {
+                    branch.then = to(branch.then);
+                    for test in &mut branch.when {
+                        let column = test.column();
+                        if test.columns().any(|other| other != column) {
+                            return None;
+                        }
+                        test.set_column(to(column));
+                    }
+                }
+                *otherwise = otherwise.map(&to);
+            }
+        }
+        Some(expr)
+    }
+
     /// Every column it reads: its input or operands or values, then those its predicates test.
     pub fn inputs(&self) -> impl Iterator<Item = u32> + '_ {
         let (branches, otherwise) = match self {

@@ -33,9 +33,15 @@ fn program(build_ports: u32, probe_ports: u32, batch_rows: u32, send: RowSend) -
         kind: JoinKind::Inner,
         build_ports,
         probe_ports,
+        // The build side's producers number its columns 5 and 6.
+        sides: [
+            vec![Renamed { from: 5, to: 2 }, Renamed { from: 6, to: 3 }],
+            vec![Renamed { from: 0, to: 0 }, Renamed { from: 1, to: 1 }],
+        ],
         keys: vec![KeyPair { build: 2, probe: 0 }],
         batch_rows,
         catalog: catalog(),
+        computed: Vec::new(),
         filter: Vec::new(),
         output: ScanOutput::Rows(Rows {
             columns: vec![0, 1, 2, 3],
@@ -193,7 +199,7 @@ fn an_inner_join_matches_a_nested_loop() {
         for (build_ports, probe_ports, batch_rows) in [(1, 1, 1024), (2, 3, 4), (3, 1, 1)] {
             let program = program(build_ports, probe_ports, batch_rows, RowSend::Coordinator);
             let mut task = JoinTask::open(&program, SLOT).unwrap();
-            let mut inputs = streams(&build, build_ports as usize, 2);
+            let mut inputs = streams(&build, build_ports as usize, 5);
             inputs.extend(streams(&probe, probe_ports as usize, 0));
             let out = run(&mut task, &inputs, 1);
             let at = format!("{name}, {build_ports} build and {probe_ports} probe ports");
@@ -214,7 +220,7 @@ fn a_join_s_filter_keeps_the_joined_rows_that_pass() {
         value: Literal::Int(10),
     }];
     let mut task = JoinTask::open(&program, SLOT).unwrap();
-    let mut inputs = streams(&build, 2, 2);
+    let mut inputs = streams(&build, 2, 5);
     inputs.extend(streams(&probe, 2, 0));
     let mut want = oracle(&build, &probe);
     want.retain(|row| row[3] >= 10);
@@ -234,7 +240,7 @@ fn joined_rows_go_on_through_the_hash_exchange() {
     };
     let mut task = JoinTask::open(&program(1, 2, 16, send), SLOT).unwrap();
     assert_eq!(task.ports(), 4);
-    let mut inputs = streams(&build, 1, 2);
+    let mut inputs = streams(&build, 1, 5);
     inputs.extend(streams(&probe, 2, 0));
     let out = run(&mut task, &inputs, 4);
     let mut hashes = RowHashes::new(&[3], &catalog()).unwrap();
@@ -296,7 +302,7 @@ fn a_join_session_reads_its_probe_ports_only_after_its_build() {
         StreamPoolSession::open_graph(&bytes, 4, 1, SLOT_BYTES, SLOT_BYTES, 1, RunParts::Any)
             .unwrap()
     };
-    let mut inputs = streams(&build, 2, 2);
+    let mut inputs = streams(&build, 2, 5);
     inputs.extend(streams(&probe, 2, 0));
 
     let mut held = open();

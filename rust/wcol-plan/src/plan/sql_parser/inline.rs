@@ -159,12 +159,19 @@ fn find<'s, 'a>(
         }
     }
     let scope = scope(with.len());
-    if let Source::Nested {
-        id: nested,
-        query,
-        columns,
-    } = &query.from.source
-    {
+    let sources = match &query.from.source {
+        Source::Join(join) => vec![&join.left.source, &join.right.source],
+        source => vec![source],
+    };
+    for source in sources {
+        let Source::Nested {
+            id: nested,
+            query,
+            columns,
+        } = source
+        else {
+            continue;
+        };
         if *nested == id {
             return Some((query, Found::Table(columns), scope));
         }
@@ -259,25 +266,56 @@ fn inline_in<'s, 'a>(
         }
     }
     let scope: Vec<&Cte<'a>> = outer.iter().copied().chain(with).collect();
-    let (id, name, inner, scope, columns) = match &query.from.source {
+    let Source::Join(join) = &query.from.source else {
+        let side = side(&query.from.source, query.alias, &scope, answers)?;
+        return lower(query, &side.read(), answers);
+    };
+    // An INNER JOIN keeps the pairs its ON holds of, as its WHERE keeps rows.
+    let [left, right] = [&join.left, &join.right].map(|joined| {
+        let side = side(&joined.source, joined.alias, &scope, answers)?;
+        let name = side.name().ok_or(PlanError::Unsupported(
+            "a JOIN of a derived table without a name",
+        ))?;
+        Ok::<_, PlanError>((name, side))
+    });
+    let (left, right) = (left?, right?);
+    let sides = [(left.0, left.1.read()), (right.0, right.1.read())];
+    let where_ = match query.where_.clone() {
+        Some(filter) => Expr::And(Box::new(join.on.clone()), Box::new(filter)),
+        None => join.on.clone(),
+    };
+    let on = Query {
+        where_: Some(where_),
+        ..query.clone()
+    };
+    lower(&on, &Read::Join(&sides), answers)
+}
+
+/// What a query reads of `source`, named `alias`, the WITHs `scope` around it: a table, the
+/// table a step wrote of a nested query, or a nested query merged into its reader.
+fn side<'s, 'a>(
+    source: &'s Source<'a>,
+    alias: Option<Ident<'a>>,
+    scope: &[&'s Cte<'a>],
+    answers: &'a [Answer],
+) -> Result<Side<'a>, PlanError> {
+    let (id, name, inner, scope, columns) = match source {
         Source::Named(name) => {
             let Some(at) = scope.iter().rposition(|cte| same_name(cte.name, *name)) else {
-                let table = Read::Table {
-                    table: *name,
-                    name: query.alias.unwrap_or(*name),
-                };
-                return lower(query, &table, answers);
+                let table = *name;
+                let name = alias.unwrap_or(table);
+                return Ok(Side::Table { table, name });
             };
             let cte = scope[at];
-            let name = Some(query.alias.unwrap_or(*name));
+            let name = Some(alias.unwrap_or(*name));
             (cte.id, name, &cte.query, &scope[..at], &cte.columns)
         }
         Source::Nested {
             id,
             query: inner,
             columns,
-        } => (*id, query.alias, &**inner, &scope[..], columns),
-        Source::Join(_) => return Err(PlanError::Unsupported("a JOIN WCOL does not rewrite")),
+        } => (*id, alias, &**inner, scope, columns),
+        Source::Join(_) => return Err(PlanError::Unsupported("a JOIN of a JOIN")),
         Source::SetOp(_) => {
             return Err(PlanError::Unsupported(
                 "an INTERSECT or EXCEPT WCOL does not rewrite",
@@ -292,27 +330,58 @@ fn inline_in<'s, 'a>(
     if let Some(Answer::Table(table)) = answers.get(id) {
         let table = Ident(table);
         let name = name.unwrap_or(table);
-        return lower(query, &Read::Table { table, name }, answers);
+        return Ok(Side::Table { table, name });
     }
     let (inner, written) = inline_in(inner, scope, answers)?;
     let nested = merged(inner, written, columns)?;
-    lower(
-        query,
-        &Read::Nested {
-            name,
-            nested: &nested,
-        },
-        answers,
-    )
+    Ok(Side::Nested {
+        name,
+        nested: Box::new(nested),
+    })
+}
+
+/// What [`side`] found, which a [`Read`] borrows.
+enum Side<'a> {
+    Table {
+        table: Ident<'a>,
+        name: Ident<'a>,
+    },
+    Nested {
+        name: Option<Ident<'a>>,
+        nested: Box<Nested<'a>>,
+    },
+}
+
+impl<'a> Side<'a> {
+    fn read(&self) -> Read<'_, 'a> {
+        match self {
+            Self::Table { table, name } => Read::Table {
+                table: *table,
+                name: *name,
+            },
+            Self::Nested { name, nested } => Read::Nested {
+                name: *name,
+                nested,
+            },
+        }
+    }
+
+    fn name(&self) -> Option<Ident<'a>> {
+        match self {
+            Self::Table { name, .. } => Some(*name),
+            Self::Nested { name, .. } => *name,
+        }
+    }
 }
 
 /// Whether `query`, lowered, is merged into its reader: not where it groups its rows, keeps
 /// some of them or computes windows over them, which would not be what the reader asked: its
-/// filter would run first. A step writes such a query's rows as a table first
-/// ([`Nesting::Table`]).
+/// filter would run first; nor a join, which its reader does not join again. A step writes
+/// such a query's rows as a table first ([`Nesting::Table`]).
 fn merges(query: &Query<'_>) -> bool {
     let windowed = query.select.iter().any(|item| has_window(&item.expr));
-    !grouped(query) && !windowed && query.limit.is_none() && query.offset.is_none()
+    let cut = query.limit.is_some() || query.offset.is_some();
+    !grouped(query) && !windowed && !cut && query.from.table().is_some()
 }
 
 /// Whether `query` groups its rows: by its keys, or into one group of its aggregates.
@@ -390,7 +459,7 @@ fn renamed<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::plan::sql_parser::parse_sql_v0;
+    use crate::plan::sql_parser::{parse_sql_v0, Reads};
 
     fn inlined(sql: &str) -> Result<(Query<'_>, Vec<SelectItem<'_>>), PlanError> {
         inline(
@@ -628,7 +697,7 @@ mod tests {
         let distinct = "SELECT DISTINCT b FROM hits WHERE a = 1 AND c > 5";
         assert_eq!(nested(3), Some((query(distinct), Nesting::Listed)));
         let read = nested(4).map(|(query, nesting)| (query.from, nesting));
-        assert_eq!(read, Some((Ident("#1"), Nesting::Value)));
+        assert_eq!(read, Some((Reads::Table(Ident("#1")), Nesting::Value)));
         assert_eq!(nested(5), None);
     }
 

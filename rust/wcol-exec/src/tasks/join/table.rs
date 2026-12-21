@@ -11,6 +11,9 @@ use crate::tasks::scan::combine::RowHashes;
 /// The end of a chain.
 const NONE: u32 = u32::MAX;
 
+/// Rows hashed at once.
+const HASH_ROWS: usize = 4096;
+
 /// What the table holds a build row by besides its columns: its key, hash and chain link, and
 /// up to two bucket heads.
 pub(crate) const TABLE_ROW_BYTES: usize =
@@ -47,28 +50,35 @@ impl BuildTable {
                 heads: vec![NONE],
             });
         }
-        let (keys, row_hashes) = {
+        // Each kept row's hash, a part at a time so that the hasher's buffer stays small, and
+        // no more at once than the table's own vectors.
+        let (keys, present, row_hashes) = {
             let mut views = Vec::new();
             let view = rows.view_with(&mut views);
             let (keys, present) = int_keys(&view, key)?;
-            let kept: Vec<u32> = (0..n as u32).filter(|&row| present[row as usize]).collect();
-            let mut row_hashes = vec![None; n];
-            for (&row, &hash) in kept.iter().zip(hashes.hash(&view, &kept)?) {
-                row_hashes[row as usize] = Some(hash);
+            let mut row_hashes = vec![0; n];
+            let mut kept = Vec::with_capacity(HASH_ROWS);
+            for start in (0..n).step_by(HASH_ROWS) {
+                kept.clear();
+                let part = (start..n.min(start + HASH_ROWS)).filter(|&row| present[row]);
+                kept.extend(part.map(|row| row as u32));
+                for (&row, &hash) in kept.iter().zip(hashes.hash(&view, &kept)?) {
+                    row_hashes[row as usize] = hash;
+                }
             }
-            (keys, row_hashes)
+            (keys, present, row_hashes)
         };
         let mut heads = vec![NONE; n.next_power_of_two()];
         let mut next = vec![NONE; n];
         let mask = heads.len() - 1;
-        for (row, hash) in row_hashes.iter().enumerate() {
-            if let Some(hash) = hash {
-                let bucket = *hash as usize & mask;
+        for (row, &hash) in row_hashes.iter().enumerate() {
+            if present[row] {
+                let bucket = hash as usize & mask;
                 next[row] = heads[bucket];
                 heads[bucket] = row as u32;
             }
         }
-        let hashes = row_hashes.iter().map(|hash| hash.unwrap_or(0)).collect();
+        let hashes = row_hashes;
         Ok(Self {
             rows,
             keys,

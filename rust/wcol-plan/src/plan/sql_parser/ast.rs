@@ -3,10 +3,10 @@
 use std::borrow::Cow;
 use std::cell::OnceCell;
 
-/// A SELECT over `From`: a table's name in the query the planner plans, or a [`Scope`] in a
-/// query as written, which [`super::inline`] makes a query of one table.
+/// A SELECT over `From`: what the query the planner plans reads ([`Reads`]), or a [`Scope`] in
+/// a query as written, which [`super::inline`] makes a query of one table or of an INNER JOIN.
 #[derive(Debug, Clone, PartialEq)]
-pub struct Query<'a, From = Ident<'a>> {
+pub struct Query<'a, From = Reads<'a>> {
     /// `SELECT DISTINCT`, which planning lowers to grouping by the SELECT list.
     pub distinct: bool,
     pub select: Vec<SelectItem<'a>>,
@@ -19,6 +19,25 @@ pub struct Query<'a, From = Ident<'a>> {
     pub order_by: Vec<OrderItem<'a>>,
     pub offset: Option<u64>,
     pub limit: Option<u64>,
+}
+
+/// What a query the planner plans reads: a table, or the two an INNER JOIN reads, each under
+/// the name that qualifies its columns in the query ([`Expr::Qualified`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reads<'a> {
+    Table(Ident<'a>),
+    /// Each side's table and name, left then right.
+    Join([(Ident<'a>, Ident<'a>); 2]),
+}
+
+impl<'a> Reads<'a> {
+    /// Its one table; `None` for a join.
+    pub fn table(self) -> Option<Ident<'a>> {
+        match self {
+            Self::Table(table) => Some(table),
+            Self::Join(_) => None,
+        }
+    }
 }
 
 /// A query as written: its FROM may name a query of its WITH, or nest one.
@@ -168,7 +187,8 @@ impl Names {
 pub enum Expr<'a> {
     Star,
     Ident(Ident<'a>),
-    /// `t.c`, a column named with its table, which planning lowers to `c`.
+    /// `t.c`, a column named with its table, which planning lowers to `c`, but in a join, where
+    /// it names a side's column.
     Qualified {
         table: Ident<'a>,
         column: Ident<'a>,

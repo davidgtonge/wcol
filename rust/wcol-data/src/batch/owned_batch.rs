@@ -370,6 +370,22 @@ impl OwnedWcolBatch {
         Ok(())
     }
 
+    /// Each column, and a dictionary column's dictionary, numbered as `to` numbers it: a
+    /// column it does not number is an error.
+    pub fn renumber(&mut self, to: impl Fn(u32) -> Option<u32>) -> Result<(), String> {
+        for col in &mut self.columns {
+            let (OwnedColumn::I64 { column, .. }
+            | OwnedColumn::F64 { column, .. }
+            | OwnedColumn::DictId { column, .. }
+            | OwnedColumn::Utf8 { column, .. }) = col;
+            *column = to(*column).ok_or_else(|| format!("no number for column {column}"))?;
+            if let OwnedColumn::DictId { column, dict, .. } = col {
+                dict.column = *column;
+            }
+        }
+        Ok(())
+    }
+
     pub fn set_scope(&mut self, scope: u32) {
         self.dict_scope = scope;
     }

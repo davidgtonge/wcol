@@ -303,7 +303,7 @@ fn each_process_runs_its_share_of_every_tier_within_its_share_of_the_budget() {
             kinds[match task.program {
                 TaskProgram::Scan(_) => 0,
                 TaskProgram::Reducer(_) => 1,
-                TaskProgram::Finaliser(_) => 2,
+                TaskProgram::Finaliser(_) | TaskProgram::Join(_) => 2,
             }] += 1;
         }
         kinds

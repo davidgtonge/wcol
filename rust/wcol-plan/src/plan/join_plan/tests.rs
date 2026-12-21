@@ -1,0 +1,147 @@
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use super::*;
+use crate::plan::execution_graph::{ExecutionTask, TaskProgram};
+use crate::plan::physical_plan::{HashAggregateConfig, ROWS_PER_REDUCER};
+use crate::plan::query_dispatch::parse_sql;
+use crate::plan::sql_parser::{inline, Names};
+use wcol_parquet::open_plan;
+
+/// The feature matrix's `tiny.parquet`: eight rows, `n` repeated and NULL.
+fn tiny() -> Plan {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/features/tiny.parquet");
+    open_plan(&path).unwrap().1
+}
+
+/// The graph of `sql`, a JOIN of table `hits`, `footer`, by a host of 4 nodes whose slots
+/// cross by `cross_slot`.
+fn plan(sql: &str, footer: Plan, cross_slot: CrossSlot) -> WcolResult<ExecutionPlan> {
+    let names = Names::default();
+    let written = parse_sql(sql, &names).unwrap();
+    let (query, written) = inline(&written, &[]).unwrap();
+    let sources = Sources::new("hits", vec!["hits".into()], &[Arc::new(footer)]);
+    let config = PhysicalPlannerConfig {
+        cross_slot,
+        max_nodes: 4,
+        ..PhysicalPlannerConfig::default()
+    };
+    let (exec, _, _) = plan_join(&query, &written, &sources, 8192, &config)?;
+    Ok(exec)
+}
+
+fn joins(exec: &ExecutionPlan) -> Vec<(&ExecutionTask, &JoinProgram)> {
+    let ExecutionPlan::Graph { tasks, .. } = exec else {
+        panic!("a join plans a graph");
+    };
+    (tasks.iter())
+        .filter_map(|task| match &task.program {
+            TaskProgram::Join(join) => Some((task, join)),
+            _ => None,
+        })
+        .collect()
+}
+
+const SELF_JOIN: &str =
+    "SELECT a.g, COUNT(*) AS c FROM hits a JOIN hits b ON a.n = b.n GROUP BY a.g";
+
+#[test]
+fn each_side_scan_sends_each_join_task_its_partition() {
+    let exec = plan(SELF_JOIN, tiny(), CrossSlot::Thread).unwrap();
+    let ExecutionPlan::Graph { tasks, edges, .. } = &exec else {
+        panic!("a join plans a graph");
+    };
+    let joins = joins(&exec);
+    let scans: Vec<&ExecutionTask> = (tasks.iter())
+        .filter(|task| matches!(task.program, TaskProgram::Scan(_)))
+        .collect();
+    let (_, program) = joins[0];
+    assert_eq!(scans.len() as u32, program.input_ports());
+    for scan in &scans {
+        let TaskProgram::Scan(scan_program) = &scan.program else {
+            unreachable!();
+        };
+        let ScanOutput::Rows(rows) = &scan_program.output else {
+            panic!("a side's scan sends rows");
+        };
+        let RowSend::Hash { partitions, .. } = rows.send else {
+            panic!("a side's scan sends rows by its key's hash");
+        };
+        assert_eq!(partitions as usize, joins.len());
+        for (partition, (join, _)) in joins.iter().enumerate() {
+            let edge = edges.iter().find(|e| e.from == scan.id && e.to == join.id);
+            assert_eq!(edge.map(|e| e.partition), Some(partition as u32));
+        }
+    }
+    // The sides' scans feed the join's tasks alone.
+    for edge in edges
+        .iter()
+        .filter(|e| scans.iter().any(|s| s.id == e.from))
+    {
+        assert!(joins.iter().any(|(join, _)| join.id == edge.to));
+    }
+}
+
+#[test]
+fn the_side_that_sends_fewer_bytes_builds() {
+    // Side a sends its key and three columns, b its key alone: b builds.
+    let sql = "SELECT a.s, a.f, a.d, COUNT(*) AS c FROM hits a JOIN hits b ON a.n = b.n \
+               GROUP BY a.s, a.f, a.d";
+    let exec = plan(sql, tiny(), CrossSlot::Thread).unwrap();
+    let (_, program) = joins(&exec)[0];
+    let width = tiny().leaves.len() as u32;
+    let [build, probe] = &program.sides;
+    assert_eq!(build.len(), 1, "the build side sends its key alone");
+    assert!(build[0].to >= width, "b's columns follow a's");
+    assert_eq!(probe.len(), 4);
+    assert!(probe.iter().all(|column| column.to < width));
+    assert_eq!(program.keys[0].build, build[0].to);
+    assert_eq!(program.keys[0].probe, probe[0].to);
+}
+
+#[test]
+fn a_tiny_build_side_of_a_large_probe_joins_in_several_tasks() {
+    let mut footer = tiny();
+    footer.rows = 100_000_000;
+    let exec = plan(SELF_JOIN, footer, CrossSlot::Thread).unwrap();
+    let hash = HashAggregateConfig::default();
+    let tasks = join_task_count(1024, 100_000_000, &hash);
+    assert!(tasks > 1);
+    assert_eq!(joins(&exec).len() as u32, tasks);
+    assert_eq!(join_task_count(1024, 1_000, &hash), 1);
+}
+
+#[test]
+fn the_join_task_count_is_a_power_of_two_within_the_reducer_cap() {
+    let hash = HashAggregateConfig::default();
+    let most = join_task_count(u64::MAX, u64::MAX, &hash);
+    for (bytes, rows) in [
+        (0, 0),
+        (1 << 30, 0),
+        (0, 3 * ROWS_PER_REDUCER),
+        (u64::MAX, 0),
+    ] {
+        let tasks = join_task_count(bytes, rows, &hash);
+        assert!(
+            tasks.is_power_of_two() && tasks <= most,
+            "{bytes} {rows}: {tasks}"
+        );
+    }
+    assert_eq!(join_task_count(0, 3 * ROWS_PER_REDUCER, &hash), 4.min(most));
+    let target = hash.target_group_bytes;
+    assert_eq!(join_task_count(3 * target, 0, &hash), 4.min(most));
+}
+
+#[test]
+fn only_the_native_host_runs_a_join() {
+    let refused = plan(SELF_JOIN, tiny(), CrossSlot::DoRpcWcs).unwrap_err();
+    assert_eq!(refused.class(), ErrorClass::Refused);
+}
+
+#[test]
+fn a_join_but_on_an_equality_of_each_side_is_refused() {
+    let sql = "SELECT COUNT(*) FROM hits a JOIN hits b ON a.n < b.n";
+    let refused = plan(sql, tiny(), CrossSlot::Thread).unwrap_err();
+    assert_eq!(refused.class(), ErrorClass::Refused);
+}

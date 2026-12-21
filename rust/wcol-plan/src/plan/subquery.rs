@@ -14,13 +14,14 @@ use std::sync::Arc;
 use crate::plan::distributed::ParquetOutputPolicy;
 use crate::plan::execution_graph::{ExecutionPlan, TaskProgram};
 use crate::plan::job_plan::take_footers;
+use crate::plan::join_plan::plan_join;
 use crate::plan::physical_plan::{PhysicalPlannerConfig, WcolPhysicalPlan};
 use crate::plan::query_dispatch::{
     footer_columns, parse_sql, plan_logical_job, same_schema, sql_error,
 };
 use crate::plan::result::row_frames;
 use crate::plan::sql_parser::{
-    plan_lowered, subquery, Answer, Expr, Inlined, Names, Nesting, Source, Value,
+    plan_lowered, subquery, Answer, Expr, Inlined, Names, Nesting, Reads, Source, Value,
 };
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_data::{Entry, OwnedWcolBatch, RowBatchWcsIngress};
@@ -192,10 +193,7 @@ fn plan_nested(
         written,
         nesting,
     } = nested;
-    let places = sources.read(query.from.0)?;
-    let objects = sources.objects(places.clone());
     let mut config = config.clone();
-    config.max_nodes = sources.nodes(&places, config.max_nodes);
     match nesting {
         Nesting::Listed | Nesting::Value => {
             let cap = if nesting == Nesting::Listed {
@@ -210,29 +208,38 @@ fn plan_nested(
             config.parquet_row_group_rows = Some(rows as u32);
         }
     }
-    let footer = same_schema(&objects)?;
-    let (logical, output) =
-        plan_lowered(&query, &written, &footer_columns(footer)).map_err(sql_error)?;
-    if nesting != Nesting::Table && output.len() != 1 {
+    let (exec, plan, columns) = match query.from {
+        Reads::Join(_) => plan_join(&query, &written, sources, batch_rows, &config)?,
+        Reads::Table(table) => {
+            let places = sources.read(table.0)?;
+            let objects = sources.objects(places.clone());
+            config.max_nodes = sources.nodes(&places, config.max_nodes);
+            let footer = same_schema(&objects)?;
+            let (logical, output) =
+                plan_lowered(&query, &written, &footer_columns(footer)).map_err(sql_error)?;
+            let (mut exec, plan, columns) = plan_logical_job(
+                logical,
+                output,
+                &objects,
+                config.max_nodes,
+                batch_rows,
+                &config,
+            )?;
+            shift_sources(&mut exec, places.start)?;
+            (exec, plan, columns)
+        }
+    };
+    if nesting != Nesting::Table && columns.len() != 1 {
         return Err(WcolError::new(
             ErrorClass::BadInput,
-            format!("a subquery of {} columns, not one", output.len()),
+            format!("a subquery of {} columns, not one", columns.len()),
         ));
     }
-    let (mut exec, plan, columns) = plan_logical_job(
-        logical,
-        output,
-        &objects,
-        config.max_nodes,
-        batch_rows,
-        &config,
-    )?;
     if nesting == Nesting::Table && matches!(exec, ExecutionPlan::Footer(_)) {
         return Err(refused(
             "a CTE or derived table the footer answers, which writes no table",
         ));
     }
-    shift_sources(&mut exec, places.start)?;
     Ok((exec, plan, columns))
 }
 

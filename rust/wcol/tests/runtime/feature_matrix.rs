@@ -89,13 +89,10 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
     (
         "joins, set operations, PIVOT, UNNEST, recursive CTEs, EXISTS and correlated subqueries",
         &[
-            "S04", "S05", "S06", "S07", "S08", "S09", "S10", "S14", "S23", "S35", "S48",
+            "S05", "S06", "S07", "S08", "S09", "S10", "S14", "S23", "S35", "S48",
         ],
     ),
-    (
-        "QUALIFY",
-        &["S13"],
-    ),
+    ("QUALIFY", &["S13"]),
     (
         "USING SAMPLE, * EXCLUDE, * REPLACE and read_parquet",
         &["S15", "S16", "S17", "S20"],
@@ -126,26 +123,21 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
     (
         "randomized ClickBench queries that read a CTE or derived table that groups or limits its \
          rows (multi-stage aggregation), besides scalar expressions",
-        &[
-            "Ra032", "Ra057", "Ra073", "Rb042", "Rb082", "Rb099",
-        ],
+        &["Ra032", "Ra057", "Ra073", "Rb042", "Rb082", "Rb099"],
     ),
     (
         "randomized ClickBench queries with windows beside another gap (a step of no rows, || or \
          an expression over aggregates), besides the above",
-        &[
-            "Ra033", "Rb031", "Rb044", "Rb079",
-        ],
+        &["Ra033", "Rb031", "Rb044", "Rb079"],
     ),
     (
-        "randomized ClickBench queries with joins, or IN, EXISTS or scalar subqueries, besides the \
-         above",
+        "randomized ClickBench queries with LEFT, composite-key or nested joins, or IN, EXISTS \
+         or scalar subqueries, besides the above",
         &[
-            "Ra001", "Ra003", "Ra004", "Ra009", "Ra011", "Ra013", "Ra015", "Ra021", "Ra029",
-            "Ra036", "Ra046", "Ra053", "Ra056", "Ra058", "Ra062", "Ra067", "Ra071", "Ra074",
-            "Ra076", "Ra079", "Ra080", "Ra087", "Ra091", "Rb001", "Rb005",
-            "Rb008", "Rb009", "Rb013", "Rb018", "Rb019", "Rb022", "Rb027", "Rb030", "Rb033",
-            "Rb034", "Rb048", "Rb054", "Rb058", "Rb069", "Rb075", "Rb076", "Rb086", "Rb095",
+            "Ra003", "Ra013", "Ra036", "Ra046", "Ra053", "Ra056", "Ra058", "Ra062", "Ra067",
+            "Ra071", "Ra074", "Ra076", "Ra079", "Ra080", "Ra087", "Ra091", "Rb001", "Rb005",
+            "Rb008", "Rb009", "Rb013", "Rb018", "Rb019", "Rb027", "Rb030", "Rb033", "Rb034",
+            "Rb048", "Rb054", "Rb058", "Rb069", "Rb076", "Rb086", "Rb095",
         ],
     ),
     (

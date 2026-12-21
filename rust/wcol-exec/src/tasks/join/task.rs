@@ -10,16 +10,20 @@ use std::collections::VecDeque;
 use std::mem;
 use std::ops::Range;
 
+use wcol_data::catalog::CatalogColumn;
 use wcol_data::error::{WcolError, WcolResult};
 use wcol_data::{emptied_views, OwnedWcolBatch, RowBatchWcsIngress, WcolColumn};
 
-use super::program::{JoinKind, JoinProgram, KeyPair};
+use super::program::{JoinKind, JoinProgram, KeyPair, Renamed};
 use super::table::{int_keys, table_bytes, BuildTable};
+use crate::kernels::compute::{Computing, Limits};
 use crate::kernels::filter::BatchFilter;
+use crate::program::compute::Computed;
 use crate::tasks::finalise::Scopes;
-use crate::tasks::output::{OpenError, Output};
-use crate::tasks::scan::combine::RowHashes;
-use crate::tasks::scan::task::Written;
+use crate::tasks::output::{with_computed, OpenError, Output};
+use crate::tasks::scan::combine::{self, RowHashes};
+use crate::tasks::scan::task::{output_bytes, rows_bytes, ScanTaskError, Written};
+use crate::transport::port_budget::Slots;
 use crate::transport::spill::Room;
 
 /// What the task needs of its host.
@@ -40,6 +44,8 @@ pub enum JoinAction {
 
 pub struct JoinTask {
     key: KeyPair,
+    /// Each side's columns, numbered in the joined rows: build, probe.
+    sides: [Vec<Renamed>; 2],
     batch_rows: usize,
     build_ports: usize,
     ports: Vec<Port>,
@@ -53,6 +59,7 @@ pub struct JoinTask {
     joined: Option<OwnedWcolBatch>,
     build_hashes: RowHashes,
     probe_hashes: RowHashes,
+    computing: Option<Box<Computing>>,
     filter: Option<BatchFilter>,
     output: Output,
     /// What its build rows and table may take, which grows as its host grants it.
@@ -86,6 +93,17 @@ struct Probe {
     at: Option<u32>,
 }
 
+/// What a join gives the columns it computes: its joined batches, of the probe side's
+/// dictionaries and the build side's plain text.
+const COMPUTED_LIMITS: fn(usize) -> Limits = |batch_rows| Limits {
+    batch_rows,
+    dictionary_bytes: 1 << 20,
+    text_bytes: 1 << 20,
+};
+
+/// The build rows and table a join holds before it asks its host for more: a floor's.
+const BUILD_FLOOR_BYTES: usize = 256 << 10;
+
 // A worker thread of the native host may run the task next (`docs/native-host.md`).
 const _: fn() = || {
     fn assert_send<T: Send>() {}
@@ -111,8 +129,22 @@ impl JoinTask {
         if !program.filter.is_empty() && filter.is_none() {
             return Err("a join's filter the batch kernel does not run".into());
         }
+        let computing = match program.computed.is_empty() {
+            true => None,
+            false => {
+                let read = |id: u32| !computes(&program.computed, id);
+                let limits = COMPUTED_LIMITS(batch_rows);
+                Some(Box::new(Computing::open(
+                    &program.computed,
+                    catalog,
+                    read,
+                    limits,
+                )?))
+            }
+        };
         Ok(Self {
             key,
+            sides: program.sides.clone(),
             batch_rows,
             build_ports: program.build_ports as usize,
             ports: (0..program.input_ports()).map(|_| Port::Waiting).collect(),
@@ -123,9 +155,10 @@ impl JoinTask {
             joined: None,
             build_hashes: RowHashes::new(&[key.build], catalog)?,
             probe_hashes: RowHashes::new(&[key.probe], catalog)?,
+            computing,
             filter,
             output,
-            room: Room::new(0),
+            room: Room::new(BUILD_FLOOR_BYTES),
             ended: false,
             views: Vec::new(),
         })
@@ -229,6 +262,7 @@ impl JoinTask {
         let Self {
             output,
             joined,
+            computing,
             views: room,
             ..
         } = self;
@@ -236,7 +270,7 @@ impl JoinTask {
         let written = match (output.needs_rows(port), joined.as_ref()) {
             (true, Some(joined)) => {
                 let view = joined.view_with(&mut views);
-                output.write(port, out, Some(&view))
+                with_computed(&view, computing, |view| output.write(port, out, Some(view)))
             }
             _ => output.write(port, out, None),
         };
@@ -265,6 +299,8 @@ impl JoinTask {
 
     /// Hold build `rows` plain, or queue probe `rows`, arrived on `port`.
     fn take_rows(&mut self, port: usize, mut rows: OwnedWcolBatch) -> WcolResult<()> {
+        let side = &self.sides[usize::from(port >= self.build_ports)];
+        rows.renumber(|from| side.iter().find(|r| r.from == from).map(|r| r.to))?;
         let mask = rows.effective_selection_mask();
         let selected: Vec<usize> = (0..rows.row_count())
             .filter(|&row| mask.is_selected(row))
@@ -370,6 +406,7 @@ impl JoinTask {
     fn offer(&mut self, resume: bool) -> WcolResult<()> {
         let Self {
             joined,
+            computing,
             filter,
             output,
             views: room,
@@ -378,18 +415,80 @@ impl JoinTask {
         let joined = joined.as_ref().ok_or("no joined batch to offer")?;
         let mut views = emptied_views(mem::take(room));
         let view = joined.view_with(&mut views);
-        let offered = match (filter, resume) {
-            (None, false) => output.take(&view, None),
-            (None, true) => output.resume(&view, None),
-            (Some(filter), false) => match filter.select(&view, None) {
-                Ok(selected) => output.take(&view, Some(selected)),
-                Err(why) => Err(why.into()),
-            },
-            (Some(filter), true) => output.resume(&view, Some(filter.mask())),
+        let filled = match (computing.as_mut(), resume) {
+            (Some(computing), false) => computing.fill(&view, None),
+            _ => Ok(()),
         };
+        let offered = filled.map_err(WcolError::from).and_then(|()| {
+            with_computed(&view, computing, |view| match (filter, resume) {
+                (None, false) => output.take(view, None),
+                (None, true) => output.resume(view, None),
+                (Some(filter), false) => match filter.select(view, None) {
+                    Ok(selected) => output.take(view, Some(selected)),
+                    Err(why) => Err(why.into()),
+                },
+                (Some(filter), true) => output.resume(view, Some(filter.mask())),
+            })
+        });
         *room = emptied_views(views);
         offered
     }
+}
+
+/// Whether `computed` computes column `id`.
+fn computes(computed: &[Computed], id: u32) -> bool {
+    computed.iter().any(|column| column.id == id)
+}
+
+/// Everything a join task of `program` holds before it asks its host for more, the floor a
+/// host reserves, with its pool's `outputs` slots: those and output stage ([`output_bytes`]),
+/// its columns computed over a joined batch ([`Computing::bytes_for`]), its filter's, a probe
+/// batch and a joined batch of `batch_rows` rows, its row hashes, the build rows and table it
+/// starts with, and the program itself.
+pub fn task_bytes(
+    program: &JoinProgram,
+    slots: Slots,
+    outputs: usize,
+) -> Result<usize, ScanTaskError> {
+    let too_large = || ScanTaskError::open("the join's floor is larger than memory");
+    let batch_rows = (program.batch_rows as usize).max(1);
+    // A joined batch holds what both sides send and what the join computes over it.
+    let sent: usize = program.sides.iter().map(Vec::len).sum();
+    let columns = sent + program.computed.len();
+    let limits = COMPUTED_LIMITS(batch_rows);
+    let output = output_bytes(
+        &program.output,
+        &program.catalog,
+        batch_rows,
+        limits.text_bytes,
+        slots,
+    )?;
+    let filter = match program.filter.is_empty() {
+        true => 0,
+        false => BatchFilter::bytes_for(&program.filter, batch_rows, limits.dictionary_bytes / 4),
+    };
+    let held = [
+        slots.output.checked_mul(outputs),
+        Some(output),
+        Some(Computing::bytes_for(&program.computed, limits)),
+        Some(filter),
+        rows_bytes(2, 2 * batch_rows, columns),
+        Some(2 * batch_rows * combine::ROW_HASH_BYTES),
+        Some(BUILD_FLOOR_BYTES),
+        Some(size_of_val(program) + program.catalog.len() * size_of::<CatalogColumn>()),
+    ];
+    held.into_iter()
+        .try_fold(0usize, |sum, bytes| sum.checked_add(bytes?))
+        .ok_or_else(too_large)
+}
+
+/// The longest frame a join task of `program` cannot cut: its combines', as a scan's.
+pub fn least_frame_bytes(program: &JoinProgram) -> Result<usize, ScanTaskError> {
+    (program.output.combines().iter()).try_fold(0, |most, combine| {
+        let least = combine::least_frame_bytes(combine, &program.catalog)
+            .map_err(ScanTaskError::Combine)?;
+        Ok(most.max(least))
+    })
 }
 
 /// Whether each of `ports` has ended.

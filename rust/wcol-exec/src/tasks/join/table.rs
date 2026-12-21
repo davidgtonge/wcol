@@ -1,0 +1,121 @@
+//! A join task's build table: the build side's rows, held plain in one batch, and a chained
+//! hash table over their key. Each row's key and its aggregate key hash (the exchange's, so a
+//! row is in the table of the partition it was sent to) are kept beside a link to the row
+//! before it in its bucket. A probe walks its bucket's chain and emits every row of an equal
+//! key: a key of several build rows is no special case.
+
+use wcol_data::{OwnedWcolBatch, WcolBatch, WcolColumn};
+
+use crate::tasks::scan::combine::RowHashes;
+
+/// The end of a chain.
+const NONE: u32 = u32::MAX;
+
+/// What the table holds a build row by besides its columns: its key, hash and chain link, and
+/// up to two bucket heads.
+pub(crate) const TABLE_ROW_BYTES: usize =
+    size_of::<i64>() + size_of::<u64>() + 2 * size_of::<u32>() + size_of::<u32>();
+
+pub(crate) struct BuildTable {
+    rows: OwnedWcolBatch,
+    keys: Vec<i64>,
+    hashes: Vec<u64>,
+    /// Each row's link to the row before it in its bucket.
+    next: Vec<u32>,
+    /// Each bucket's last row, by its hash's low bits.
+    heads: Vec<u32>,
+}
+
+impl BuildTable {
+    /// The table of `rows`, plain, by their integer column `key`; a row whose key is NULL
+    /// matches nothing, so it has no place in a chain. `hashes` hashes that column.
+    pub(crate) fn new(
+        rows: OwnedWcolBatch,
+        key: u32,
+        hashes: &mut RowHashes,
+    ) -> Result<Self, String> {
+        let n = rows.row_count();
+        let row_limit = u32::try_from(n).ok().filter(|&n| n < NONE);
+        row_limit.ok_or("a join task's build rows past a u32's count")?;
+        if n == 0 {
+            // No rows, perhaps no columns either: no row matches.
+            return Ok(Self {
+                rows,
+                keys: Vec::new(),
+                hashes: Vec::new(),
+                next: Vec::new(),
+                heads: vec![NONE],
+            });
+        }
+        let (keys, row_hashes) = {
+            let mut views = Vec::new();
+            let view = rows.view_with(&mut views);
+            let (keys, present) = int_keys(&view, key)?;
+            let kept: Vec<u32> = (0..n as u32).filter(|&row| present[row as usize]).collect();
+            let mut row_hashes = vec![None; n];
+            for (&row, &hash) in kept.iter().zip(hashes.hash(&view, &kept)?) {
+                row_hashes[row as usize] = Some(hash);
+            }
+            (keys, row_hashes)
+        };
+        let mut heads = vec![NONE; n.next_power_of_two()];
+        let mut next = vec![NONE; n];
+        let mask = heads.len() - 1;
+        for (row, hash) in row_hashes.iter().enumerate() {
+            if let Some(hash) = hash {
+                let bucket = *hash as usize & mask;
+                next[row] = heads[bucket];
+                heads[bucket] = row as u32;
+            }
+        }
+        let hashes = row_hashes.iter().map(|hash| hash.unwrap_or(0)).collect();
+        Ok(Self {
+            rows,
+            keys,
+            hashes,
+            next,
+            heads,
+        })
+    }
+
+    /// Its rows: the build side's columns.
+    pub(crate) fn rows(&self) -> &OwnedWcolBatch {
+        &self.rows
+    }
+
+    /// The first build row at or before chain position `at` whose key is `key`, its hash
+    /// `hash`, and the position after it; start a chain with [`Self::start`].
+    pub(crate) fn next_match(&self, mut at: u32, hash: u64, key: i64) -> Option<(u32, u32)> {
+        while at != NONE {
+            let row = at as usize;
+            at = self.next[row];
+            if self.hashes[row] == hash && self.keys[row] == key {
+                return Some((row as u32, at));
+            }
+        }
+        None
+    }
+
+    /// Where the chain of the bucket of `hash` starts.
+    pub(crate) fn start(&self, hash: u64) -> u32 {
+        self.heads[hash as usize & (self.heads.len() - 1)]
+    }
+}
+
+/// What a table of `rows` build rows holds besides their columns.
+pub(crate) fn table_bytes(rows: usize) -> usize {
+    rows.saturating_mul(TABLE_ROW_BYTES)
+}
+
+/// Each row's value of integer column `key` in `view`, and whether it is not NULL.
+pub(crate) fn int_keys(view: &WcolBatch<'_>, key: u32) -> Result<(Vec<i64>, Vec<bool>), String> {
+    let column = (view.columns.iter()).find(|column| column.column() == key);
+    let Some(&WcolColumn::I64 { values, nulls, .. }) = column else {
+        return Err(format!("a join key, column {key}, that is not integers"));
+    };
+    let keys = (0..view.row_count).map(|row| values.get(row)).collect();
+    let present = (0..view.row_count)
+        .map(|row| nulls.get(row).is_none_or(|&present| present != 0))
+        .collect();
+    Ok((keys, present))
+}

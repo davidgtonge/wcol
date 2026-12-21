@@ -2,6 +2,7 @@
 //! frames and every Parquet file are checked byte for byte against outputs recorded from the
 //! old engine's finaliser (`testutil::assert_golden`); row inputs against rows worked out here.
 
+use super::Scopes;
 use wcol_aggregate::frame::Origin;
 use wcol_aggregate::Reducer;
 
@@ -1189,7 +1190,7 @@ fn a_row_finaliser_asks_room_for_the_rows_its_sort_holds_and_fails_if_refused() 
         let mut rows = Rows {
             ports: vec![RowPort::Waiting],
             room: Room::new(0),
-            scope: None,
+            scopes: Scopes::default(),
             copied: 0,
         };
         let (first, rest) = bytes.split_at(bytes.len() / 2);
@@ -1264,7 +1265,7 @@ fn rows_wait_for_room_between_two_sorts() {
     let mut rows = Rows {
         ports: vec![RowPort::Waiting],
         room: Room::new(0),
-        scope: None,
+        scopes: Scopes::default(),
         copied: 0,
     };
     rows.feed(0, &input, &mut tail).unwrap();

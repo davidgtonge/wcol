@@ -16,6 +16,7 @@ use std::sync::Arc;
 use serde_json::{json, Map, Value};
 use wcol_data::error::WcolResult;
 use wcol_exec::tasks::finalise::json::rows_json;
+use wcol_exec::transport::stream_pool::MAX_STREAM_INPUT_PORTS;
 use wcol_parquet::{plan_footer, Plan};
 use wcol_plan::plan::execution_graph::result_json;
 use wcol_plan::plan::execution_graph::RootOutputKind;
@@ -332,6 +333,13 @@ fn plan_bytes(plan: &Plan) -> u64 {
         + bounds(&plan.min_bytes)
         + bounds(&plan.max_bytes);
     bytes as u64
+}
+
+/// Scans for a run on `threads` workers when none are asked for: one a worker, at most the
+/// host's input streams a node ([`MAX_STREAM_INPUT_PORTS`]), at least one. Workers above it run
+/// the reducers and finalisers.
+pub fn default_scans(threads: usize) -> u32 {
+    threads.clamp(1, MAX_STREAM_INPUT_PORTS) as u32
 }
 
 /// Plan `request`'s job.

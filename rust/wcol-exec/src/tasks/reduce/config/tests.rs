@@ -659,3 +659,23 @@ fn the_catalog_proves_int32_keys_four_bytes_and_required_columns_count_every_row
     assert_eq!(p.nullable_keys, 0, "neither key part may be NULL");
     assert_eq!(p.counts_rows, [true, true, false, true]);
 }
+
+#[test]
+fn a_family_pads_each_aggregate_to_its_own_place_in_the_union() {
+    // A folded COUNT(DISTINCT UserID) and a COUNT(UserID) are alike in the union's schema:
+    // each family's is placed where its own aggregate is, not at the first alike.
+    let distinct = agg(Kind::CountDistinct, Some(USER));
+    let count = agg(Kind::Count, Some(USER));
+    let union = vec![distinct, agg(Kind::CountStar, None), count, distinct];
+    let place = |aggregates: Vec<AggExpr>| {
+        let program = HashReducerProgram {
+            emit_aggregates: Some(union.clone()),
+            ..program(&[REGION], aggregates)
+        };
+        let emit = config(&program, 1, MAX_FRAME).unwrap().emit.unwrap();
+        assert_eq!(emit.schema.specs()[0], emit.schema.specs()[2]);
+        emit.at
+    };
+    assert_eq!(place(vec![agg(Kind::CountStar, None), count]), [1, 2]);
+    assert_eq!(place(vec![distinct, distinct]), [0, 3]);
+}

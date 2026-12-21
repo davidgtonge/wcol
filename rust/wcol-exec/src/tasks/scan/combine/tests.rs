@@ -1749,13 +1749,16 @@ fn a_group_of_only_null_distinct_values_still_arrives_from_the_ordinary_stream()
     let ord_schema = config(&ordinary, &catalog, SLOT).unwrap().schema;
     let dist_schema = config(&distinct, &catalog, SLOT).unwrap().schema;
     // Each family's reducer pads its output to the union, and ends its stream.
-    let to_union = |schema: Schema, mut frames: Vec<u8>| {
+    let to_union = |schema: Schema, at: usize, mut frames: Vec<u8>| {
         end_stream(&mut frames);
-        let emit = Some(union.clone());
+        let emit = Some(wcol_aggregate::Emit {
+            schema: union.clone(),
+            at: vec![at],
+        });
         reduce(schema, emit, &[&frames], 4 << 20, 0, None, None).unwrap()
     };
-    let ord_union = to_union(ord_schema, ord_frames).bytes;
-    let dist_union = to_union(dist_schema, dist_frames).bytes;
+    let ord_union = to_union(ord_schema, 0, ord_frames).bytes;
+    let dist_union = to_union(dist_schema, 1, dist_frames).bytes;
     let merged = reduce(
         union.clone(),
         None,

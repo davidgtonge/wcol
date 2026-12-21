@@ -250,8 +250,7 @@ pub(crate) fn build_hash_graph(
     };
     let target = crate::plan::physical_plan::reducer_target(&config.hash_aggregate);
     let spill = config.hash_aggregate.group_spill_enabled;
-    let emit_aggregates =
-        (family_count > 1).then(|| wcol_exec::tasks::reduce::folded(&aggregate.aggregates));
+    let emit_aggregates = (family_count > 1).then(|| aggregate.aggregates.clone());
     let last_scan = programs.iter().map(|node| node.node.0).max().unwrap_or(0);
     let mut tasks = scan_tasks(programs, false);
     let reducer_base = scan_count;

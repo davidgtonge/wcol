@@ -332,7 +332,7 @@ impl Computing {
     /// Compute every column for `batch`'s rows that `selected` keeps (mask words; all
     /// without). An expression that can fail is checked on those rows alone: others may hold
     /// whatever the scanner left in them.
-    pub fn fill(&mut self, batch: &WcolBatch<'_>, selected: Option<&[u32]>) -> Result<(), String> {
+    pub fn fill(&mut self, batch: &WcolBatch<'_>, selected: Option<&[u32]>) -> WcolResult<()> {
         let rows = batch.row_count;
         for at in 0..self.columns.len() {
             let (done, rest) = self.columns.split_at_mut(at);
@@ -343,7 +343,7 @@ impl Computing {
                 Input::Computed(from) => Some(view(done, from, batch)?),
             };
             if rows > column.nulls.len() {
-                return Err(format!("a batch of {rows} rows past the computed column's"));
+                return Err(format!("a batch of {rows} rows past the computed column's").into());
             }
             let (id, nulls) = (column.id, &mut column.nulls[..]);
             match (&mut column.kind, input) {
@@ -351,16 +351,18 @@ impl Computing {
                 (Kind::Text(text), Some(input)) => {
                     text.compute(id, input, batch, selected, nulls)?
                 }
-                (Kind::Text(_), None) => return Err(format!("text column {id} has no input")),
+                (Kind::Text(_), None) => {
+                    return Err(format!("text column {id} has no input").into())
+                }
                 // These may read any columns before them.
                 (Kind::Case(case), _) => with_lent(&mut self.room, done, batch, |lent| {
-                    case.compute(id, lent, selected, nulls)
+                    Ok(case.compute(id, lent, selected, nulls)?)
                 })?,
                 (Kind::Number(number), _) => with_lent(&mut self.room, done, batch, |lent| {
                     number.compute(id, lent, selected, nulls)
                 })?,
                 (Kind::Concat(concat), _) => with_lent(&mut self.room, done, batch, |lent| {
-                    concat.compute(id, lent, selected, nulls)
+                    Ok(concat.compute(id, lent, selected, nulls)?)
                 })?,
                 (Kind::Word { dictionary, .. }, _) => dictionary.scope = batch.dict_scope,
                 (Kind::Float(_), _) => {}
@@ -375,9 +377,7 @@ impl Computing {
         batch: &WcolBatch<'_>,
         f: impl FnOnce(&WcolBatch<'_>) -> WcolResult<T>,
     ) -> WcolResult<T> {
-        with_lent(&mut self.room, &self.columns, batch, |batch| Ok(f(batch)))
-            .map_err(WcolError::from)
-            .flatten()
+        with_lent(&mut self.room, &self.columns, batch, f)
     }
 }
 
@@ -386,10 +386,12 @@ fn with_lent<T>(
     room: &mut Vec<WcolColumn<'static>>,
     columns: &[Column],
     batch: &WcolBatch<'_>,
-    f: impl FnOnce(&WcolBatch<'_>) -> Result<T, String>,
-) -> Result<T, String> {
+    f: impl FnOnce(&WcolBatch<'_>) -> WcolResult<T>,
+) -> WcolResult<T> {
     let mut lent = emptied_views(mem::take(room));
-    let result = lend(columns, batch, &mut lent).and_then(|batch| f(&batch));
+    let result = lend(columns, batch, &mut lent)
+        .map_err(WcolError::from)
+        .and_then(|batch| f(&batch));
     *room = emptied_views(lent);
     result
 }

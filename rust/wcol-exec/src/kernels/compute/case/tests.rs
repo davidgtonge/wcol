@@ -73,7 +73,9 @@ fn filled<T>(
     from: usize,
     each: impl Fn(&WcolColumn<'_>) -> T,
 ) -> Result<Vec<T>, String> {
-    computing.fill(batch, selected)?;
+    computing
+        .fill(batch, selected)
+        .map_err(|error| error.to_string())?;
     let got = computing.with(batch, |lent| {
         Ok(lent.columns[from..].iter().map(&each).collect())
     });

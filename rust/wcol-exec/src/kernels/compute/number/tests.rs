@@ -42,7 +42,9 @@ fn computed(
         columns,
     };
     let mut nulls = vec![0; rows];
-    number.compute(9, &batch, selected, &mut nulls)?;
+    number
+        .compute(9, &batch, selected, &mut nulls)
+        .map_err(|error| error.to_string())?;
     let present = |row: usize| nulls[row] != 0;
     Ok(match number.view(9, rows, &nulls) {
         WcolColumn::I64 {

@@ -5,7 +5,7 @@ use crate::plan::physical_plan::{
     Partitioning, PhysicalPlannerConfig, ScanPlan, Sink, TableMeta, WcolPhysicalPlan,
 };
 use wcol_exec::program::compute::{ColumnExpr, Computed};
-use wcol_exec::program::types::{AggExpr, AggKind, SortTarget};
+use wcol_exec::program::types::{AggExpr, AggKind, SortTarget, WindowFunction};
 use wcol_exec::tasks::scan::program::ingest::IngestGroupChunk;
 use wcol_exec::tasks::scan::program::scanner::ScannerSettings;
 use wcol_predicate::{CmpOp, Literal, Predicate};
@@ -349,12 +349,13 @@ fn rows_go_where_the_plan_sends_them() {
         project: Some(vec![1]),
         sink: Sink::Rows,
     };
-    // Every column the scan lends: the root sorts by them before it projects.
-    let all = rows(at_root(Vec::new(), None));
+    // The columns the root reads: what it projects, and sorts by first. Not the scan's others.
+    let read = rows(at_root(Vec::new(), None));
     assert_eq!(
-        (all.columns, all.top_k, all.send),
-        (vec![0, 1, 2], None, RowSend::Coordinator)
+        (read.columns, read.top_k, read.send),
+        (vec![1], None, RowSend::Coordinator)
     );
+    assert_eq!(rows(at_root(vec![key(0)], None)).columns, [0, 1]);
     // Each scan keeps the first `skip + fetch` rows a sorted LIMIT takes.
     let limit = |skip, fetch| Some(Limit { skip, fetch });
     let top = rows(at_root(vec![key(1)], limit(1, Some(2))));
@@ -387,7 +388,7 @@ fn rows_go_where_the_plan_sends_them() {
         project: Some(vec![1]),
         row_group_rows: 100,
     });
-    assert_eq!(ranged.columns, [0, 1, 2]);
+    assert_eq!(ranged.columns, [0, 1]);
     assert_eq!(
         ranged.send,
         RowSend::Ranges {
@@ -395,6 +396,35 @@ fn rows_go_where_the_plan_sends_them() {
             splits: split,
         }
     );
+}
+
+/// A window's rows come with what it reads and what is projected, not what only the scan's
+/// filter does; and whole where nothing is read of them, as rows of no column cannot be sent.
+#[test]
+fn a_window_is_sent_the_columns_it_reads() {
+    let window = |partition: Vec<u32>, order: Vec<SortKey>| Window {
+        column: 9,
+        function: WindowFunction::RowNumber,
+        partition,
+        order,
+    };
+    let sent = |windows, project| {
+        let shape = Shape::Rows {
+            windows,
+            sort: Vec::new(),
+            limit: None,
+            project: Some(project),
+            sink: Sink::Rows,
+        };
+        match output(&shape) {
+            ScanOutput::Rows(rows) => rows.columns,
+            other => panic!("{other:?}"),
+        }
+    };
+    assert_eq!(sent(vec![window(vec![2], vec![])], vec![9]), [2]);
+    assert_eq!(sent(vec![window(vec![2], vec![key(0)])], vec![9]), [0, 2]);
+    assert_eq!(sent(vec![window(vec![2], vec![])], vec![1, 9]), [1, 2]);
+    assert_eq!(sent(vec![window(vec![], vec![])], vec![9]), [0, 1, 2]);
 }
 
 /// A scan of four row groups, units {0}, {1, 2} and {3}, whose rows go to a top-k on `keys`.

@@ -7,38 +7,45 @@
 //! Rows tied on every order key are peers: they share a rank, and the default frame ends at the
 //! last of them. Rows a selection drops are in no partition, and do not go on.
 
-use super::sort::{
-    cmp_rows, plain_rows, push_ordered, push_wide_integer_column, ColData, PlainCol, RowSortKey,
-};
+use super::sort::{cmp_rows, ColData, GatheredRows, PlainCol, RowSortKey};
 use crate::program::types::{AggKind, Frame, Window, WindowFunction};
-use wcol_data::OwnedWcolBatch;
 
-/// What a window holds for each row besides the rows and their plain copies: its place in the
-/// window's order, its value, as wide as an integer sum's, with its presence, and a sliding
-/// frame's float sum from it on ([`Sum::leaving`]).
-pub const WINDOW_ROW_BYTES: usize = size_of::<usize>() + size_of::<i128>() + 1 + size_of::<f64>();
-
-/// The selected rows of `batches`, which share their columns, in the order they came, each with
-/// a column for each of `windows`. Dictionary ids resolve to their values, as a sort's do.
-pub fn window_rows(
-    batches: &[OwnedWcolBatch],
-    windows: &[Window],
-) -> Result<OwnedWcolBatch, String> {
-    let (columns, selected, scope) = plain_rows(batches)?;
-    let rows: Vec<usize> = (0..selected.len()).filter(|&row| selected[row]).collect();
-    let mut out = OwnedWcolBatch::empty();
-    out.set_scope(scope);
-    push_ordered(&mut out, &columns, &rows)?;
-    for window in windows {
-        window_column(&columns, &rows, window)?.push(&mut out, window.column)?;
+/// The most `window`'s values take for each row, each with whether it has one: a sum's, whatever
+/// it sums, before it narrows. Its order of the rows takes a sort's room
+/// ([`SORT_ROW_BYTES`](super::sort::SORT_ROW_BYTES)), which a sliding float sum
+/// ([`Sum::leaving`]) and an integer sum as it narrows then have.
+pub fn window_row_bytes(window: &Window) -> usize {
+    1 + match window.function {
+        WindowFunction::RowNumber
+        | WindowFunction::Rank
+        | WindowFunction::DenseRank
+        | WindowFunction::Aggregate {
+            kind: AggKind::CountStar | AggKind::Count,
+            ..
+        } => size_of::<i64>(),
+        WindowFunction::Aggregate { .. } | WindowFunction::Shift { .. } => size_of::<i128>(),
     }
-    out.set_row_count(rows.len())
-        .map_err(|err| err.to_string())?;
-    Ok(out)
 }
 
-/// `window`'s value at each of `rows` of `columns`, in that order.
-fn window_column(columns: &[PlainCol], rows: &[usize], window: &Window) -> Result<Values, String> {
+/// Give `rows` a column for each of `windows`, its values over all of them.
+pub fn add_windows(rows: &mut GatheredRows, windows: &[Window]) -> Result<(), String> {
+    if rows.is_empty() {
+        return Ok(());
+    }
+    for window in windows {
+        let values = window_column(&rows.columns, rows.order(), window)?;
+        rows.columns.push(values.column(window.column));
+    }
+    Ok(())
+}
+
+/// `window`'s value at each row of `columns`. `sorted` is the rows as they came, which those
+/// tied on every key of the window keep.
+fn window_column(
+    columns: &[PlainCol],
+    mut sorted: Vec<usize>,
+    window: &Window,
+) -> Result<Values, String> {
     let slot = |column: u32| {
         (columns.iter().position(|col| col.id == column))
             .ok_or_else(|| format!("window column {column} was not decoded"))
@@ -64,14 +71,11 @@ fn window_column(columns: &[PlainCol], rows: &[usize], window: &Window) -> Resul
         | WindowFunction::Shift { column, .. } => Some(&columns[slot(column)?]),
         _ => None,
     };
-    let mut values = Values::of(window.function, arg, rows.len())?;
-    // Places in `rows`, in the window's order: rows tied on every key keep the order they came.
+    let mut values = Values::of(window.function, arg, sorted.len())?;
     let keys = [&partition[..], &order[..]].concat();
-    let mut sorted: Vec<usize> = (0..rows.len()).collect();
-    sorted.sort_by(|&a, &b| cmp_rows(columns, &keys, rows[a], rows[b]));
-    let tied = |keys: &[(usize, RowSortKey)], a: usize, b: usize| {
-        cmp_rows(columns, keys, rows[a], rows[b]).is_eq()
-    };
+    sorted.sort_by(|&a, &b| cmp_rows(columns, &keys, a, b));
+    let tied =
+        |keys: &[(usize, RowSortKey)], a: usize, b: usize| cmp_rows(columns, keys, a, b).is_eq();
     let mut start = 0;
     while start < sorted.len() {
         let first = sorted[start];
@@ -121,10 +125,10 @@ fn window_column(columns: &[PlainCol], rows: &[usize], window: &Window) -> Resul
                         }
                     };
                     for &row in &sorted[taken.end..last] {
-                        frame.add(arg, rows[row]);
+                        frame.add(arg, row);
                     }
                     for from in taken.start..first {
-                        frame.remove_first(arg, rows, &sorted[from..last]);
+                        frame.remove_first(arg, &sorted[from..last]);
                     }
                     taken = first..last;
                     values.set_aggregate(at, kind, &frame);
@@ -135,7 +139,7 @@ fn window_column(columns: &[PlainCol], rows: &[usize], window: &Window) -> Resul
                         .and_then(|to| usize::try_from(to).ok());
                     if let (Some(to), Some(arg)) = (to.filter(|to| (start..end).contains(to)), arg)
                     {
-                        values.copy(at, arg, rows[sorted[to]]);
+                        values.copy(at, arg, sorted[to]);
                     }
                 }
             }
@@ -178,14 +182,13 @@ impl Sum {
         }
     }
 
-    /// The frame without its first row. `frame` is its rows, all of which [`Self::add`] took,
-    /// as places in `rows`.
-    fn remove_first(&mut self, arg: Option<&PlainCol>, rows: &[usize], frame: &[usize]) {
+    /// The frame without its first row. `frame` is its rows, all of which [`Self::add`] took.
+    fn remove_first(&mut self, arg: Option<&PlainCol>, frame: &[usize]) {
         self.rows -= 1;
         let Some(col) = arg else {
             return;
         };
-        let row = rows[frame[0]];
+        let row = frame[0];
         let present = col.nulls[row] != 0;
         self.count -= usize::from(present);
         match &col.data {
@@ -197,8 +200,8 @@ impl Sum {
                     self.leaving.reserve_exact(frame.len());
                     let mut sum = 0.0;
                     self.leaving.extend(frame.iter().rev().map(|&at| {
-                        if col.nulls[rows[at]] != 0 {
-                            sum += values[rows[at]];
+                        if col.nulls[at] != 0 {
+                            sum += values[at];
                         }
                         sum
                     }));
@@ -306,16 +309,23 @@ impl Values {
         }
     }
 
-    fn push(self, out: &mut OwnedWcolBatch, column: u32) -> Result<(), String> {
-        match self {
+    /// The values as column `id`: an integer sum's as `i64` where every one fits.
+    fn column(self, id: u32) -> PlainCol {
+        let (data, nulls) = match self {
             Self::Int(values) => {
                 let present = vec![1; values.len()];
-                out.push_i64_column(column, values, present);
+                (ColData::I64(values), present)
             }
-            Self::Wide(values, present) => push_wide_integer_column(out, column, &values, present)?,
-            Self::Float(values, present) => out.push_f64_column(column, values, present),
-        }
-        Ok(())
+            Self::Wide(values, present)
+                if values.iter().all(|&value| i64::try_from(value).is_ok()) =>
+            {
+                let values = values.iter().map(|&value| value as i64).collect();
+                (ColData::I64(values), present)
+            }
+            Self::Wide(values, present) => (ColData::Wide(values), present),
+            Self::Float(values, present) => (ColData::F64(values), present),
+        };
+        PlainCol { id, data, nulls }
     }
 }
 

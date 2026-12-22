@@ -23,7 +23,7 @@ use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_data::{OwnedWcolBatch, RowBatchWcsIngress, DECODED_PER_FRAME_BYTE};
 
 use super::coordinator::CoordinatorStep;
-use super::tail::{Ended, Tail};
+use super::tail::Tail;
 use super::values;
 use super::values::{FinalValues, GroupOrder, ValuesError};
 use super::{FinaliseInput, FinaliseProgram};
@@ -481,7 +481,10 @@ impl Rows {
 
     /// Ask for room for what it holds past a slot's rows, if it is more than its room.
     fn ask(&mut self, tail: &Tail) {
-        self.ask_for(self.held(tail));
+        let held = self.held(tail);
+        if held > self.room.bytes() {
+            self.room.ask(held);
+        }
     }
 
     /// What it holds past a slot's rows, decoded, that the next slot's must find room beside:
@@ -497,25 +500,6 @@ impl Rows {
             })
             .sum();
         tail.held().saturating_add(dictionaries.saturating_mul(2))
-    }
-
-    /// Ask for room for `bytes`, if they are more than its room.
-    fn ask_for(&mut self, bytes: usize) {
-        if bytes > self.room.bytes() {
-            self.room.ask(bytes);
-        }
-    }
-
-    /// Every port has ended: end `tail`, as far as its room lets it. Whether it has ended, or
-    /// waits for the room it asked for: once granted, end it again.
-    pub(crate) fn end_tail(&mut self, tail: &mut Tail) -> Result<bool, FinaliseError> {
-        while let Ended::Needs(bytes) = tail.end()? {
-            self.ask_for(bytes);
-            if self.room.asking().is_some() {
-                return Ok(false);
-            }
-        }
-        Ok(true)
     }
 
     /// Whether every port has ended.
@@ -560,8 +544,8 @@ impl Rows {
     }
 
     /// `port`'s stream has ended: after its end frame, or with nothing at all, as a range no
-    /// row reaches sends. Once every stream has, so has the tail: whether it has.
-    pub(crate) fn end(&mut self, port: usize, tail: &mut Tail) -> Result<bool, FinaliseError> {
+    /// row reaches sends.
+    pub(crate) fn end(&mut self, port: usize) -> Result<(), FinaliseError> {
         let state = std::mem::replace(&mut self.ports[port], RowPort::Ended);
         match state {
             RowPort::Waiting => {}
@@ -571,10 +555,7 @@ impl Rows {
             }
             RowPort::Ended => return Err(FinaliseError::Rows("row frames ended twice".into())),
         }
-        match self.ports_ended() {
-            true => self.end_tail(tail),
-            false => Ok(false),
-        }
+        Ok(())
     }
 }
 

@@ -41,8 +41,8 @@ use wcol_aggregate::stream::MAX_PAYLOAD;
 use wcol_aggregate::{sketch, text};
 
 use crate::kernels::sort::{
-    cmp_rows, plain_col, push_bytes, push_ordered, push_resolved_null, ColData, PlainCol, Resolved,
-    RowSortKey,
+    cmp_rows, plain_col, push_bytes, push_decimal_text, push_ordered, push_resolved_null, ColData,
+    PlainCol, Resolved, RowSortKey,
 };
 use crate::tasks::finalise::coordinator::CoordinatorStep;
 use wcol_data::OwnedWcolBatch;
@@ -335,7 +335,7 @@ impl FinalValues {
                 ColData::Wide(values) if seen.past_i64 => {
                     push_decimal_text(&mut batch, column, values, order)
                 }
-                _ => push_ordered(&mut batch, [column], order),
+                _ => push_ordered(&mut batch, column, order),
             }
             .map_err(ValuesError::Batch)?;
         }
@@ -474,29 +474,6 @@ fn retain(column: &mut PlainCol, kept: &[usize]) {
             bytes.truncate(end);
         }
     }
-}
-
-/// `values` of `column` in `order` as exact decimal text, as
-/// [`push_wide_integer_column`](crate::kernels::sort::push_wide_integer_column) writes a SUM
-/// that outgrew `i64`: one that did in some group, kept or dropped.
-fn push_decimal_text(
-    batch: &mut OwnedWcolBatch,
-    column: &PlainCol,
-    values: &[i128],
-    order: &[usize],
-) -> Result<(), String> {
-    let mut offsets = Vec::with_capacity(order.len() + 1);
-    offsets.push(0u32);
-    let mut bytes = Vec::new();
-    for &row in order {
-        if column.nulls[row] != 0 {
-            bytes.extend_from_slice(values[row].to_string().as_bytes());
-        }
-        offsets.push(u32::try_from(bytes.len()).map_err(|_| "aggregate text exceeds 4 GiB")?);
-    }
-    let nulls = order.iter().map(|&row| column.nulls[row]).collect();
-    batch.push_utf8_column(column.id, offsets, bytes, nulls);
-    Ok(())
 }
 
 /// Each column's kind, keys then aggregates, and whether it is typed as an integer when every

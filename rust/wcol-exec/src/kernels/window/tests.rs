@@ -1,6 +1,6 @@
 use super::*;
 use crate::program::types::{SortKey, SortTarget};
-use wcol_data::{SelectionMask, WcolColumn};
+use wcol_data::{OwnedWcolBatch, SelectionMask, WcolColumn};
 
 /// A batch of integer columns `0..`, each a list of values, `None` a NULL.
 fn batch(columns: &[&[Option<i64>]]) -> OwnedWcolBatch {
@@ -59,6 +59,13 @@ fn aggregate(kind: AggKind, column: Option<u32>, frame: Frame) -> WindowFunction
         column,
         frame,
     }
+}
+
+/// `batches`' rows, each with a column for each of `windows`, as one batch.
+fn window_rows(batches: &[OwnedWcolBatch], windows: &[Window]) -> Result<OwnedWcolBatch, String> {
+    let mut rows = GatheredRows::gather(batches.to_vec())?;
+    add_windows(&mut rows, windows)?;
+    Ok(rows.next_batch(usize::MAX)?.unwrap_or_default())
 }
 
 /// Window `w`'s column over `batches`, with column 0 beside it.
@@ -232,7 +239,6 @@ fn no_selected_row_gives_no_row() {
     rows.set_selection_mask(SelectionMask::with_rows(2));
     let out = window_rows(&[rows], &[window(WindowFunction::Rank, &[0], &[])]).unwrap();
     assert_eq!(out.row_count(), 0);
-    assert!(cells(&out, 9).is_empty());
 }
 
 #[test]

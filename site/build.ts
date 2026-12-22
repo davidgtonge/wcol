@@ -8,6 +8,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { latestRun } from "./bench.ts";
 import { benchmarks, docs, home, howItWorks, page, playground } from "./pages.ts";
+import { readGrid, scaling } from "./scaling.ts";
 
 const SITE = import.meta.dirname;
 const ROOT = path.dirname(SITE);
@@ -33,13 +34,14 @@ const run = latestRun(path.join(ROOT, "docs/results"));
 write("index.html", page("/", "WCOL: SQL for Parquet files", home(run)));
 write("how-it-works/index.html", page("/how-it-works/", "How it works", howItWorks()));
 write("benchmarks/index.html", page("/benchmarks/", "Benchmarks", benchmarks(run)));
+write("scaling/index.html", page("/scaling/", "Scaling", scaling(readGrid(path.join(ROOT, "docs/results/scaling-grid.csv")))));
 write("docs/index.html", page("/docs/", "Docs", docs()));
 
 fs.cpSync(APP, path.join(DIST, "playground"), { recursive: true });
 write("playground/index.html", playground(fs.readFileSync(path.join(APP, "index.html"), "utf8")));
 fs.cpSync(path.join(ROOT, SAMPLE), path.join(DIST, "playground", SAMPLE));
 
-for (const file of ["site.css", "nav.css", "copy.js", "query.svg"]) fs.copyFileSync(path.join(SITE, file), path.join(DIST, file));
+for (const file of ["site.css", "nav.css", "scaling.css", "copy.js", "query.svg"]) fs.copyFileSync(path.join(SITE, file), path.join(DIST, file));
 for (const name of MOVED) {
   write(
     `${name}.html`,

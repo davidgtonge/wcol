@@ -2653,6 +2653,74 @@ fn a_threaded_run_fails_with_reads_in_flight() {
     }
 }
 
+/// A panic as a worker ends its task, here in its sink's flush, fails the run with the panic's
+/// message, rather than leaving the other threads waiting on the task for ever.
+#[test]
+fn a_panic_as_a_task_ends_fails_the_run_with_its_message() {
+    #[derive(Debug)]
+    struct PanicsAtFlush;
+    impl std::io::Write for PanicsAtFlush {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            panic!("the flush gave way")
+        }
+    }
+    let file = fixture();
+    let sql = "SELECT d, COUNT(*) AS c, SUM(p) AS s FROM t GROUP BY d";
+    let JobPlan::Json { exec, .. } = json_job(&file, sql, 3, r#","hashReducers":2"#) else {
+        panic!("expected json");
+    };
+    for threads in thread_counts() {
+        match run_native(&exec, &[Source::Memory(&file)], threads, u64::MAX, |_| {
+            PanicsAtFlush
+        }) {
+            Err(NativeError::Task { error, .. }) => {
+                assert_eq!(
+                    error.as_str(),
+                    "panicked: the flush gave way",
+                    "{threads:?}"
+                )
+            }
+            other => panic!("{threads:?}: {other:?}"),
+        }
+    }
+}
+
+/// A thread the OS refuses fails the run, rather than leaving those already started waiting for
+/// ever. The run is in a child process whose address space has room for some of its threads'
+/// stacks, never all: Linux holds a process to that limit, macOS does not.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_thread_the_os_refuses_fails_the_run() {
+    const CHILD: &str = "WCOL_TEST_FEW_THREADS";
+    if std::env::var_os(CHILD).is_none() {
+        // 4 GiB, in KiB, of stacks of 256 MiB. A run that hangs is stopped.
+        let limited = "ulimit -v 4194304 && exec timeout 60 \"$0\" --exact \"$1\"";
+        let child = std::process::Command::new("sh")
+            .args(["-c", limited])
+            .arg(std::env::current_exe().unwrap())
+            .arg("a_thread_the_os_refuses_fails_the_run")
+            .env(CHILD, "1")
+            .env("RUST_MIN_STACK", (256 << 20).to_string())
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&child.stdout);
+        assert!(child.status.success(), "{}: {said}", child.status);
+        return;
+    }
+    let file = fixture();
+    let JobPlan::Json { exec, .. } = json_job(&file, "SELECT COUNT(d) AS c FROM t", 1, "") else {
+        panic!("expected json");
+    };
+    let sources = [Source::Memory(&file)];
+    match run_native(&exec, &sources, Threads::new(4), u64::MAX, |_| Vec::new()) {
+        Err(NativeError::Host(why)) => assert!(why.starts_with("start a thread: "), "{why}"),
+        other => panic!("{other:?}"),
+    }
+}
+
 /// One row group of `rows` distinct `i64`s in column `v`, shuffled: big enough that edges
 /// carry more than a slot and spill runs take more than one read.
 fn big_fixture(rows: usize) -> Vec<u8> {

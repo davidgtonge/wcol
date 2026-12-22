@@ -168,6 +168,24 @@ fn the_cap_is_the_largest_power_of_two_within_the_stream_limit() {
     assert_eq!(largest_reducer_count(0), 1);
 }
 
+/// As a step's table is, where the step writes no rows.
+#[test]
+fn a_table_without_a_row_group_is_scanned_as_one_of_no_rows() {
+    let config = PhysicalPlannerConfig::default();
+    let table = catalog(Vec::new());
+    let plan = placed(lower_to_physical(&scan(vec![0, 1]), &table, &nodes(4), &config).unwrap());
+    let scans: Vec<_> = plan.scans.values().collect();
+    let [scan] = scans.as_slice() else {
+        panic!("{} scans", scans.len());
+    };
+    let [group] = scan.groups.as_slice() else {
+        panic!("{} row groups", scan.groups.len());
+    };
+    let columns: Vec<_> = group.chunks.iter().map(|chunk| chunk.column).collect();
+    assert_eq!((group.rows, columns), (0, vec![0, 1]));
+    assert!(scan.fetches.is_empty(), "none of its bytes are read");
+}
+
 #[test]
 fn row_groups_whose_bounds_exclude_the_filter_are_not_read() {
     // Column 0 is sorted: row group N holds 10N..=10N+9. Column 1 has no bounds.

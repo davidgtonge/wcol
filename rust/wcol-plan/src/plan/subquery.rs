@@ -11,6 +11,7 @@
 use std::ops::Range;
 use std::sync::Arc;
 
+use crate::plan::column_types::typed_step;
 use crate::plan::distributed::ParquetOutputPolicy;
 use crate::plan::execution_graph::{ExecutionPlan, TaskProgram};
 use crate::plan::job_plan::take_footers;
@@ -52,24 +53,13 @@ impl Sources {
         }
     }
 
-    /// The places of the objects of table `from`. A step's table of no rows has no row group
-    /// to scan, which the physical planner needs where a query reads a column.
+    /// The places of the objects of table `from`.
     pub fn read(&self, from: &str) -> WcolResult<Range<usize>> {
-        let at = self.tables.iter().position(|(name, _)| name == from);
-        let Some(at) = at else {
+        let table = self.tables.iter().find(|(name, _)| name == from);
+        table.map(|(_, places)| places.clone()).ok_or_else(|| {
             let message = format!("FROM {from} is not a table in sources");
-            return Err(WcolError::new(ErrorClass::BadInput, message));
-        };
-        let places = self.tables[at].1.clone();
-        if at > 0
-            && self.objects[places.clone()]
-                .iter()
-                .all(|(_, footer)| footer.rows == 0)
-        {
-            let message = "a CTE or derived table of no rows, which WCOL does not read yet";
-            return Err(WcolError::new(ErrorClass::Refused, message));
-        }
-        Ok(places)
+            WcolError::new(ErrorClass::BadInput, message)
+        })
     }
 
     pub fn objects(&self, places: Range<usize>) -> Vec<(&str, &Plan)> {
@@ -89,9 +79,10 @@ impl Sources {
         }
     }
 
-    /// The table nested query `id` wrote, from `step`, the footers its host read of the objects
-    /// it kept: its name. Its next objects, where the step before this one wrote it too.
-    fn add(&mut self, id: usize, mut step: &[u8]) -> WcolResult<String> {
+    /// The table nested query `id` wrote of its result `columns`, from `step`, the footers its
+    /// host read of the objects it kept: its name. Its next objects, where the step before this
+    /// one wrote it too.
+    fn add(&mut self, id: usize, mut step: &[u8], columns: &[ResultColumn]) -> WcolResult<String> {
         let name = format!("#{id}");
         let start = self.objects.len();
         let footers = take_footers(&mut step)?;
@@ -99,7 +90,10 @@ impl Sources {
             return Err("trailing bytes after a table step's footers".into());
         }
         let ids = (start..).map(|at| format!("{name}#{at}"));
-        self.objects.extend(ids.zip(footers));
+        let typed = footers
+            .into_iter()
+            .map(|footer| Arc::new(typed_step(Arc::unwrap_or_clone(footer), columns)));
+        self.objects.extend(ids.zip(typed));
         let end = self.objects.len();
         match self.tables.last_mut() {
             Some((last, places)) if *last == name => places.end = end,
@@ -184,8 +178,8 @@ pub fn answer_subqueries<'s>(
             }
         };
         answers.push(match nesting {
-            Nesting::Table => Answer::Table(sources.add(id, step)?),
-            Nesting::Operand { first, .. } => Answer::Table(sources.add(first, step)?),
+            Nesting::Table => Answer::Table(sources.add(id, step, &columns)?),
+            Nesting::Operand { first, .. } => Answer::Table(sources.add(first, step, &columns)?),
             _ => Answer::Values(values(step, &columns[0])?),
         });
     }
@@ -203,18 +197,17 @@ fn plan_operand(
     let plan = |operand: &Inlined<'_>| plan_nested(operand.clone(), sources, batch_rows, config);
     let mut files = Vec::with_capacity(operands.len());
     for operand in &operands {
-        let (mut exec, ..) = plan(operand)?;
+        let (mut exec, _, columns) = plan(operand)?;
         let written = written_columns(&mut exec).into_iter().next();
-        files.push(
-            written
-                .ok_or("an operand of a UNION writes no file")?
-                .clone(),
-        );
+        let written = std::mem::take(written.ok_or("an operand of a UNION writes no file")?);
+        let prints = columns.into_iter().map(|column| column.print);
+        files.push(written.into_iter().zip(prints).collect::<Vec<_>>());
     }
     let table = union_columns(&files)?;
     let operand = &mut operands[at];
     cast_floats(&mut operand.query, &files[at], &table)?;
     let (mut exec, physical, columns) = plan(operand)?;
+    let table: Vec<_> = table.into_iter().map(|(column, _)| column).collect();
     for columns in written_columns(&mut exec) {
         columns.clone_from(&table);
     }

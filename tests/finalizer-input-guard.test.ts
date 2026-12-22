@@ -99,7 +99,7 @@ test("a gather root's inputs share the budget, checked before the root answers",
         return { kind: "bytes", bytes: new Uint8Array(1) };
       },
       abort: async () => undefined,
-      failure: new Promise<unknown>(() => undefined),
+      failure: Promise.resolve(null),
       invokedSlots: [2],
     }),
     runScan: async (scan) => {

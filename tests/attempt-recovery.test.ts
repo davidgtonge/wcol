@@ -397,7 +397,7 @@ describe("a stall", () => {
       completeInput: async () => undefined,
       seal: async () => ({ kind: "bytes", bytes: new Uint8Array(1) }),
       abort: async () => undefined,
-      failure: new Promise<unknown>(() => undefined),
+      failure: Promise.resolve(null),
       invokedSlots: [1],
     }),
     runScan: async (scan) => {

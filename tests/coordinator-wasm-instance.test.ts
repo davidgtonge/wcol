@@ -1,8 +1,9 @@
 /**
  * The coordinator Worker entry compiles its module once per isolate and gives each
  * coordinator object its own instance, dropped after each attempt: a trap in one job must
- * reach neither another job in that isolate nor the same job's next attempt. The real entry
- * is bundled as the Worker build bundles it, and its objects run in this process.
+ * reach neither another job in that isolate nor the same job's next attempt. The isolate
+ * outlives them all, and holds no ended attempt's memory. The real entry is bundled as the
+ * Worker build bundles it, and its objects run in this process.
  */
 import fs from "node:fs";
 import os from "node:os";
@@ -11,6 +12,7 @@ import { pathToFileURL } from "node:url";
 import { strict as assert } from "node:assert";
 import { after, before, describe, it } from "node:test";
 import { build, type Plugin } from "esbuild";
+import { stillHeld } from "./helpers/collect-garbage.ts";
 import { inProcessCluster, installWorkerWasm, jobBucket, parquetOf, SOURCE, workerModules } from "./helpers/in-process-cluster.ts";
 
 const root = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");
@@ -20,6 +22,8 @@ installWorkerWasm();
 
 /** Coordinator instances made so far, and whether the next one traps when it opens a graph. */
 const coordinatorInstances = { made: 0, poisonNext: false };
+/** The memory of every instance made, coordinators' and nodes', for as long as anything holds it. */
+const memories: WeakRef<WebAssembly.Memory>[] = [];
 
 /**
  * An instance whose stream pool can never open again, as after a trap mid-call: every later
@@ -35,6 +39,7 @@ function poisoned(instance: WebAssembly.Instance): WebAssembly.Instance {
 const instantiate = WebAssembly.instantiate.bind(WebAssembly);
 WebAssembly.instantiate = (async (source: WebAssembly.Module, imports?: WebAssembly.Imports) => {
   const instance = await instantiate(source, imports);
+  memories.push(new WeakRef(instance.exports.memory as WebAssembly.Memory));
   if (source !== workerModules.coordinator) return instance;
   coordinatorInstances.made += 1;
   if (!coordinatorInstances.poisonNext) return instance;
@@ -117,5 +122,23 @@ describe("coordinator Wasm instances", () => {
 
     // A's trapping instance, a fresh one for its retry, and B's own.
     assert.equal(coordinatorInstances.made, 3);
+  });
+
+  it("holds no memory of an attempt that has ended, whichever way it ran", { timeout: 60_000 }, async () => {
+    const jobs = inProcessCluster(jobBucket(source), { Coordinator: entry.WcolCoordinator });
+    memories.length = 0;
+    const submit = async (jobId: string, more: Record<string, unknown> = {}) => {
+      const { status, body } = await jobs.submit({ ...job(jobId), ...more });
+      assert.equal(status, 200, JSON.stringify(body).slice(0, 500));
+      return body;
+    };
+    await submit("held-hash");
+    // One task, on the coordinator's own slot.
+    assert.equal((await submit("held-local", { sql: "SELECT SUM(k) AS s FROM t", maxNodes: 1, hashReducers: 1 })).nodeCount, 1);
+    // An attempt that traps, and the one after it.
+    coordinatorInstances.poisonNext = true;
+    await submit("held-trapped");
+    // On full hits a coordinator's is 15.5 MiB: nine kept ones pass an isolate's limit, which resets it.
+    assert.equal(await stillHeld(memories), 0, `of ${memories.length} instances`);
   });
 });

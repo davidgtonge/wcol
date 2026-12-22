@@ -101,6 +101,11 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
         &["S70"],
     ),
     (
+        "a CTE that holds the average of a DECIMAL, a DOUBLE of its integers, which no Parquet \
+         type names",
+        &["T411"],
+    ),
+    (
         "joins, set operations, PIVOT, UNNEST, recursive CTEs, EXISTS and correlated subqueries",
         &[
             "S04", "S05", "S06", "S07", "S08", "S09", "S10", "S14", "S23", "S35", "S48", "S120",
@@ -135,7 +140,7 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
     (
         "randomized ClickBench queries whose CTE or derived table holds a TIMESTAMP, which WCOL \
          does not write to Parquet",
-        &["Ra051", "Ra097", "Rb052"],
+        &["Ra097"],
     ),
     (
         "randomized ClickBench queries that read a CTE or derived table that groups or limits its \

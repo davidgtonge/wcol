@@ -1,6 +1,6 @@
 # The website
 
-Five pages, published at https://davidgtonge.github.io/wcol/. Their text is in `pages.ts`. The numbers against DuckDB come from the newest `docs/results/ci-full-hits-<commit>.csv`; the older 1 GiB and ClickHouse results are written into the text, each with a link to its source. The playground is the browser demo in `src/browser`.
+Five pages, published at https://wcol.dev/. Their text is in `pages.ts`. The numbers against DuckDB come from the newest `docs/results/ci-full-hits-<commit>.csv`; the older 1 GiB and ClickHouse results are written into the text, each with a link to its source. The playground is the browser demo in `src/browser`.
 
 ## Build
 

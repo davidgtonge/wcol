@@ -46,11 +46,10 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
          and \\p",
         &["F44f"],
     ),
-    ("LIKE with ESCAPE", &["F41"]),
     (
-        "text functions: regexp_extract, split_part, starts_with, contains, strpos, and \
-         regexp_replace with flags or a class the regex build leaves out",
-        &["E14", "E15", "E17", "E18", "F52", "F53", "F55"],
+        "text functions: regexp_extract, split_part, and regexp_replace with flags or a class \
+         the regex build leaves out",
+        &["E14", "E15", "E17", "E18"],
     ),
     (
         "date and time functions and literals",

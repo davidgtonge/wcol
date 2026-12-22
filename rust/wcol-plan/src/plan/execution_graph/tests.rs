@@ -1116,44 +1116,39 @@ fn only_a_root_on_the_coordinators_slot_writes_the_json() {
     );
 }
 
-/// `exec`, encoded for a host and decoded there, is `exec`, and encodes to the same bytes.
-fn assert_round_trip(label: &str, exec: &ExecutionPlan) {
-    let wire = encode_execution_plan_wire(exec);
-    let decoded = decode_execution_plan_wire(&wire).unwrap_or_else(|err| panic!("{label}: {err}"));
-    assert_eq!(&decoded, exec, "{label}");
-    assert_eq!(encode_execution_plan_wire(&decoded), wire, "{label}");
-}
-
+/// Each task's program, encoded for a host and decoded there, is itself, and encodes to the
+/// same bytes.
 #[test]
-fn every_clickbench_plan_decodes_to_itself() {
+fn every_clickbench_task_program_decodes_to_itself() {
     for cross_slot in [CrossSlot::DoRpcWcs, CrossSlot::Thread] {
         let Some(plans) = clickbench_plans(cross_slot) else {
             return;
         };
-        let graphs = plans
+        let tasks: Vec<_> = plans
             .iter()
-            .filter(|(_, exec)| matches!(exec, ExecutionPlan::Graph { .. }))
-            .count();
-        assert!(graphs > 40, "{graphs} graphs");
-        // Ranked counts order their ties by group keys: a field the decoder must carry.
-        let tied = plans
-            .iter()
-            .filter_map(|(_, exec)| match exec {
-                ExecutionPlan::Graph { tasks, .. } => Some(tasks),
-                _ => None,
+            .filter_map(|(label, exec)| match exec {
+                ExecutionPlan::Graph { tasks, .. } => Some((label, tasks)),
+                ExecutionPlan::Footer(_) => None,
             })
-            .flatten()
-            .filter(|task| matches!(&task.program, TaskProgram::Reducer(r) if !r.ties.is_empty()))
-            .count();
-        assert!(tied > 0, "no reducer orders its ties");
-        for (label, exec) in &plans {
-            assert_round_trip(label, exec);
+            .flat_map(|(label, tasks)| tasks.iter().map(move |task| (label, &task.program)))
+            .collect();
+        // Ranked counts order their ties by group keys: a field the decoder must carry.
+        let tied = |program: &TaskProgram| matches!(program, TaskProgram::Reducer(r) if !r.ties.is_empty());
+        assert!(
+            tasks.iter().any(|(_, program)| tied(program)),
+            "no reducer orders its ties"
+        );
+        for (label, program) in tasks {
+            let wire = program.encode();
+            let decoded = decode_task_program(&wire).unwrap_or_else(|err| panic!("{label}: {err}"));
+            assert_eq!(&decoded, program, "{label}");
+            assert_eq!(decoded.encode(), wire, "{label}");
         }
     }
 }
 
 #[test]
-fn an_export_and_a_footer_answer_decode_to_themselves() {
+fn an_export_encodes_with_its_output_trailer() {
     use crate::plan::output_plan::{OutputDestination, OutputFormat, OutputLayout};
     let (exec, _) = built("SELECT a, COUNT(DISTINCT b) FROM flat GROUP BY a", 2, None);
     let output = OutputPlan {
@@ -1168,31 +1163,12 @@ fn an_export_and_a_footer_answer_decode_to_themselves() {
     let finalizer = OutputFinalizer::ConcatParquet {
         partition_order: vec![3, 1, 2],
     };
+    let mut trailer = Vec::new();
+    encode_output_trailer(&mut trailer, Some(&output), &finalizer);
     let export = attach_output_plan(exec, output, finalizer).unwrap();
-    assert_eq!(
-        encode_execution_plan_wire(&export)[0],
-        WIRE_TAG_EXECUTION_GRAPH_V3
-    );
-    assert_round_trip("export", &export);
-    assert_round_trip("footer", &ExecutionPlan::Footer(vec![7, 0, 1]));
-}
-
-#[test]
-fn a_damaged_plan_wire_is_refused() {
-    let (exec, _) = built("SELECT a, COUNT(DISTINCT b) FROM flat GROUP BY a", 2, None);
-    let wire = encode_execution_plan_wire(&exec);
-    for len in 0..wire.len() {
-        assert!(
-            decode_execution_plan_wire(&wire[..len]).is_err(),
-            "cut at {len}"
-        );
-    }
-    let mut trailing = wire.clone();
-    trailing.push(0);
-    assert!(decode_execution_plan_wire(&trailing).is_err());
-    let mut tag = wire;
-    tag[0] = 9;
-    assert!(decode_execution_plan_wire(&tag).is_err());
+    let wire = encode_execution_plan_wire(&export);
+    assert_eq!(wire[0], WIRE_TAG_EXECUTION_GRAPH_V3);
+    assert!(wire.ends_with(&trailer));
 }
 
 #[test]

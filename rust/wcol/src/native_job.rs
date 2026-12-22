@@ -1,8 +1,9 @@
 //! A JSON job on the native host (`docs/native-host.md` stage 3): its body asks for a native
-//! plan, so edges between slots move between threads; its graphs run through `run_native`, or
-//! across processes through `run_procs`, each step's before the next is planned from its rows
-//! or the table it wrote ([`StepTables`]); and its answer is the JSON a caller gets. The bench and the `native_run` and `native_procs` commands share
-//! it, and a host that answers many jobs keeps its files' parsed footers in a [`FooterCache`](crate::footer_cache::FooterCache).
+//! plan, so edges between slots move between threads; its graphs run through `run_native`, each
+//! step's before the next is planned from its rows or the table it wrote ([`StepTables`]); and
+//! its answer is the JSON a caller gets. The bench and the `native_run` command share it, and a
+//! host that answers many jobs keeps its files' parsed footers in a
+//! [`FooterCache`](crate::footer_cache::FooterCache).
 
 use std::fs::{self, File};
 use std::io::{self, Write};
@@ -29,6 +30,19 @@ use crate::run_native::{run_native, Executor, NativeRun, SinkOutput, Source};
 pub struct GraphRun {
     pub kinds: Vec<&'static str>,
     pub run: NativeRun<Out>,
+}
+
+impl GraphRun {
+    /// The rows the graph's one sink, its root, printed.
+    fn root(&self) -> WcolResult<&[u8]> {
+        match self.run.sinks.as_slice() {
+            [SinkOutput {
+                out: Out::Rows(rows),
+                ..
+            }] => Ok(rows),
+            sinks => Err(format!("{} sinks where the root's rows are one", sinks.len()).into()),
+        }
+    }
 }
 
 /// Where a sink writes: rows into memory, for the host to read, or a table step's Parquet into
@@ -132,34 +146,16 @@ impl Drop for StepTables {
 }
 
 /// Whether `exec` is a table step's graph: one that writes Parquet in a JSON job.
-pub fn writes_table(exec: &ExecutionPlan) -> bool {
+fn writes_table(exec: &ExecutionPlan) -> bool {
     let parquet = RootOutputKind::Parquet;
     matches!(exec, ExecutionPlan::Graph { root_output, .. } if *root_output == parquet)
 }
 
 /// A job's answer, as the JSON a caller gets, and the graphs run for it in order: none for an
 /// answer from the footer, its steps' before its last.
-pub struct JobRun<G = GraphRun> {
+pub struct JobRun {
     pub json: String,
-    pub graphs: Vec<G>,
-}
-
-/// A graph's run, on one process or across several: what a JSON job reads its answer from.
-pub trait RanGraph {
-    /// The rows a graph's one sink, its root, printed.
-    fn root(&self) -> WcolResult<&[u8]>;
-}
-
-impl RanGraph for GraphRun {
-    fn root(&self) -> WcolResult<&[u8]> {
-        match self.run.sinks.as_slice() {
-            [SinkOutput {
-                out: Out::Rows(rows),
-                ..
-            }] => Ok(rows),
-            sinks => Err(format!("{} sinks where the root's rows are one", sinks.len()).into()),
-        }
-    }
+    pub graphs: Vec<GraphRun>,
 }
 
 /// The body of a JSON job of `sql` over one Parquet `table`, of at most `row_cap` rows, planned
@@ -250,11 +246,11 @@ pub fn run_job(
 /// Run `job`, which `request` planned, each of its graphs through `run_graph`, given the tables
 /// its steps wrote so far: each step, and the graph [`plan_next`] plans from the rows it
 /// printed or the table it wrote, until the job's last.
-pub fn run_job_on<G: RanGraph>(
+pub fn run_job_on(
     request: &PlanRequest<'_>,
     job: &JobPlan,
-    mut run_graph: impl FnMut(&ExecutionPlan, &mut StepTables) -> WcolResult<G>,
-) -> WcolResult<JobRun<G>> {
+    mut run_graph: impl FnMut(&ExecutionPlan, &mut StepTables) -> WcolResult<GraphRun>,
+) -> WcolResult<JobRun> {
     let mut tables = StepTables::new();
     let mut graphs = Vec::new();
     let mut steps: Vec<Vec<u8>> = Vec::new();

@@ -25,11 +25,11 @@
 //! - **An end goes with its task.** A producer ends once its stream's end is sent, with its
 //!   last buffers still published or being read: what the consumer gives back then is freed,
 //!   and what the free queue held went with the producer's end.
-//! - **An edge between processes is an edge in each** (`run_procs`): the task here keeps its
-//!   end, and the transport holds the far half of its queues ([`Sending`], [`Receiving`]), so
-//!   each process keeps its own buffer: the producer's output slot, or the consumer's input
-//!   slot. The task's end rings the transport ([`Peer::Remote`]) where it would wake a task,
-//!   and the transport wakes the task from outside the executor.
+//! - **An edge to another process** (the reducer server's) keeps the task's end here, and the
+//!   transport holds the far half of its queues ([`Sending`], [`Receiving`]), so each process
+//!   keeps its own buffer: the producer's output slot, or the consumer's input slot. The task's
+//!   end rings the transport ([`Peer::Remote`]) where it would wake a task, and the transport
+//!   wakes the task from outside the executor.
 
 use std::sync::atomic::{fence, AtomicBool, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TryRecvError, TrySendError};
@@ -60,7 +60,7 @@ impl Peer {
     /// Where the frames a producer that is this peer publishes come from: a task of this
     /// process wrote them with WCOL's own writers, in this address space, so the consumer checks
     /// their structure but reads no key ([`Origin::Process`]); a transport received them from
-    /// another process, as the reducer server's and `run_procs`' edges do, so every key is read
+    /// another process, as the reducer server's edges do, so every key is read
     /// ([`Origin::Outside`]).
     pub fn origin(&self) -> Origin {
         match self {

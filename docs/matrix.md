@@ -171,7 +171,9 @@ stops if free disk is under it before a query.
 and draws, for each, from the records alone (`scripts/matrix/charts.ts`):
 
 - **A**, time against memory limit, per engine, a panel for each CPU count;
-- **B**, time against CPUs, at the three memories measured at the most CPU counts;
+- **B**, time against CPUs, at the three memories measured at the most CPU counts. Do not compare
+  core counts on the grid of 20-21 December 2026: the disk appears to have changed speed partway
+  through that run. Engines within one configuration can still be compared;
 - **C**, a heatmap per engine of each query's hot time by memory, on one colour scale;
 - **D**, WCOL's speedup over each engine (geometric mean of the other's time over WCOL's, each plus
   ClickBench's 10 ms), over the whole workload where both completed every query, else over the

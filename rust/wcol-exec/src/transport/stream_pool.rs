@@ -199,9 +199,6 @@ impl OutPort {
 }
 
 enum Driver {
-    Echo {
-        cursor: usize,
-    },
     /// A hash reducer program run by the reducer: its partials leave on output port 0.
     Reduce(Box<ReduceTask>),
     /// A finaliser: its rows leave on output port 0.
@@ -312,21 +309,6 @@ const _: () = {
 };
 
 impl StreamPoolSession {
-    pub fn open_echo(
-        input_ports: u32,
-        output_ports: u32,
-        input_bytes: u32,
-        output_bytes: u32,
-    ) -> WcolResult<Self> {
-        Self::open(
-            input_ports,
-            output_ports,
-            input_bytes,
-            output_bytes,
-            Driver::Echo { cursor: 0 },
-        )
-    }
-
     /// Open the task `program` runs, on a host whose spill runs take `parts`.
     pub fn open_graph(
         program: &[u8],
@@ -486,28 +468,6 @@ impl StreamPoolSession {
         Ok(())
     }
 
-    fn publish_output(
-        outputs: &mut [OutPort],
-        port: usize,
-        data: &[u8],
-        error: &mut Option<WcolError>,
-    ) -> bool {
-        let Some(out) = outputs.get_mut(port) else {
-            return false;
-        };
-        let Some(room) = out.room().filter(|room| !room.is_empty()) else {
-            return false;
-        };
-        let Some(dst) = room.get_mut(..data.len()) else {
-            *error = Some(WcolError::from("output chunk exceeds slot capacity"));
-            return false;
-        };
-        dst.copy_from_slice(data);
-        out.len = data.len();
-        out.full = true;
-        true
-    }
-
     /// Bytes the task's streams copied from the input slots they read in place.
     fn input_copy_bytes(&self) -> u64 {
         match &self.driver {
@@ -517,7 +477,7 @@ impl StreamPoolSession {
                 Input::Stream(s) => stream::carried(&s.stream),
                 Input::Rows(r) => r.copied(),
             },
-            Driver::Echo { .. } | Driver::Scan(_) | Driver::PageCopy(_) => 0,
+            Driver::Scan(_) | Driver::PageCopy(_) => 0,
             #[cfg(feature = "native")]
             Driver::Join(_) => 0,
         }
@@ -527,7 +487,8 @@ impl StreamPoolSession {
         self.error.as_ref()
     }
 
-    /// Combiner and reducer counters this session observed. Empty for echo and graph drivers.
+    /// Combiner and reducer counters this session observed: a scan's and a reducer's, empty for
+    /// any other task's.
     pub fn pipeline_stats(&self) -> PipelineStats {
         let copied = PipelineStats {
             read_copy_bytes: self.read_copy_bytes,
@@ -678,21 +639,7 @@ impl StreamPoolSession {
         if out.full {
             return 0;
         }
-        match &self.driver {
-            Driver::Echo { .. } => {
-                if self.inputs.is_empty() {
-                    return 0;
-                }
-                u32::from(self.is_finished())
-            }
-            // The reducer finishes only once its last output is in the slot.
-            Driver::Reduce(task) => u32::from(task.finished),
-            Driver::Finalise(f) => u32::from(f.finished()),
-            Driver::Scan(scan) => u32::from(scan.finished),
-            Driver::PageCopy(copy) => u32::from(copy.finished),
-            #[cfg(feature = "native")]
-            Driver::Join(join) => u32::from(join.finished),
-        }
+        u32::from(self.is_finished())
     }
 
     /// Take `port`'s published buffer and the bytes it holds: the producer's end of moving an
@@ -779,22 +726,11 @@ impl StreamPoolSession {
         // The ports the step wrote, or would have: a reducer's and a finaliser's, port 0.
         let mut touched: Ports = match self.driver {
             Driver::Reduce(_) | Driver::Finalise(_) => 1,
-            Driver::Echo { .. } | Driver::Scan(_) | Driver::PageCopy(_) => 0,
+            Driver::Scan(_) | Driver::PageCopy(_) => 0,
             #[cfg(feature = "native")]
             Driver::Join(_) => 0,
         };
         let (processed, spill_exec) = match &mut self.driver {
-            Driver::Echo { cursor } => (
-                Self::step_echo_ports(
-                    &mut self.inputs,
-                    &mut self.outputs,
-                    &mut self.error,
-                    max_work as usize,
-                    cursor,
-                    &mut touched,
-                ),
-                false,
-            ),
             Driver::Reduce(task) => Self::step_reduce_ports(
                 &mut self.inputs,
                 &mut self.outputs,
@@ -885,10 +821,7 @@ impl StreamPoolSession {
 
     fn is_finished(&self) -> bool {
         match &self.driver {
-            Driver::Echo { .. } => {
-                self.inputs.iter().all(|p| p.ended && !p.full())
-                    && self.outputs.iter().all(|p| !p.full)
-            }
+            // The reducer finishes only once its last output is in the slot.
             Driver::Reduce(task) => task.finished,
             Driver::Finalise(f) => f.finished(),
             Driver::Scan(scan) => scan.finished,
@@ -896,43 +829,6 @@ impl StreamPoolSession {
             #[cfg(feature = "native")]
             Driver::Join(join) => join.finished,
         }
-    }
-
-    fn step_echo_ports(
-        inputs: &mut [InPort],
-        outputs: &mut [OutPort],
-        error: &mut Option<WcolError>,
-        max_work: usize,
-        cursor: &mut usize,
-        touched: &mut Ports,
-    ) -> u32 {
-        let count = inputs.len();
-        if count == 0 {
-            return 0;
-        }
-        let mut examined = 0;
-        let mut processed = 0;
-        while examined < count && processed < max_work {
-            let port = (*cursor + examined) % count;
-            examined += 1;
-            let Some(input) = inputs.get_mut(port) else {
-                continue;
-            };
-            let Slot::Full(buf, len, _) = &input.slot else {
-                continue;
-            };
-            if !outputs.is_empty() {
-                let to = port % outputs.len();
-                *touched |= 1 << to;
-                if !Self::publish_output(outputs, to, &buf[..*len], error) {
-                    continue;
-                }
-            }
-            input.release();
-            processed += 1;
-        }
-        *cursor = (*cursor + examined) % count.max(1);
-        processed as u32
     }
 
     fn step_reduce_ports(
@@ -1419,7 +1315,7 @@ impl StreamPoolSession {
         match &self.driver {
             Driver::Scan(scan) => scan.read_at,
             Driver::PageCopy(copy) => copy.read_at,
-            Driver::Echo { .. } | Driver::Reduce(_) | Driver::Finalise(_) => (0, 0, 0, 0),
+            Driver::Reduce(_) | Driver::Finalise(_) => (0, 0, 0, 0),
             #[cfg(feature = "native")]
             Driver::Join(_) => (0, 0, 0, 0),
         }
@@ -1518,7 +1414,7 @@ impl StreamPoolSession {
         match &mut self.driver {
             Driver::Scan(scan) => scan.read_at = (0, 0, 0, 0),
             Driver::PageCopy(copy) => copy.read_at = (0, 0, 0, 0),
-            Driver::Echo { .. } | Driver::Reduce(_) | Driver::Finalise(_) => {}
+            Driver::Reduce(_) | Driver::Finalise(_) => {}
             #[cfg(feature = "native")]
             Driver::Join(_) => {}
         }
@@ -1532,7 +1428,7 @@ impl StreamPoolSession {
                 Input::Merge(m) => Some(&m.reduce),
                 Input::Stream(_) | Input::Rows(_) => None,
             },
-            Driver::Echo { .. } | Driver::Scan(_) | Driver::PageCopy(_) => None,
+            Driver::Scan(_) | Driver::PageCopy(_) => None,
             #[cfg(feature = "native")]
             Driver::Join(_) => None,
         }
@@ -1545,7 +1441,7 @@ impl StreamPoolSession {
                 Input::Merge(m) => Some(&mut m.reduce),
                 Input::Stream(_) | Input::Rows(_) => None,
             },
-            Driver::Echo { .. } | Driver::Scan(_) | Driver::PageCopy(_) => None,
+            Driver::Scan(_) | Driver::PageCopy(_) => None,
             #[cfg(feature = "native")]
             Driver::Join(_) => None,
         }
@@ -1563,7 +1459,7 @@ impl StreamPoolSession {
             },
             #[cfg(feature = "native")]
             Driver::Join(join) => join.task.growth(),
-            Driver::Echo { .. } | Driver::Reduce(_) | Driver::PageCopy(_) => None,
+            Driver::Reduce(_) | Driver::PageCopy(_) => None,
         }
     }
 
@@ -1620,7 +1516,7 @@ impl StreamPoolSession {
             },
             #[cfg(feature = "native")]
             Driver::Join(join) => join.task.grown(ok),
-            Driver::Echo { .. } | Driver::PageCopy(_) => Err(no_spill()),
+            Driver::PageCopy(_) => Err(no_spill()),
         }
     }
 }
@@ -1631,14 +1527,26 @@ mod resident;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tasks::finalise::{FinaliseInput, FinaliseProgram};
 
-    /// Write `bytes` into `port`'s free slot and commit them, as the Workers host does.
-    fn commit(s: &mut StreamPoolSession, port: u32, bytes: &[u8]) {
-        let Slot::Free(buf) = &mut s.inputs[port as usize].slot else {
-            panic!("input port {port} is not free");
+    /// Every slot in these tests: a row frame of one value fits, two do not.
+    const SLOT: u32 = 128;
+
+    /// A session of a small real program, a row finaliser with no steps: the row frames that
+    /// arrive on its input ports leave on output port 0, then the stream's end.
+    fn passing_rows(input_ports: u32, output_ports: u32) -> WcolResult<StreamPoolSession> {
+        let program = FinaliseProgram {
+            producer_count: input_ports,
+            input: FinaliseInput::Rows,
+            catalog: Vec::new(),
+            group_by: Vec::new(),
+            aggregates: Vec::new(),
+            computed: Vec::new(),
+            steps: Vec::new(),
         };
-        buf[..bytes.len()].copy_from_slice(bytes);
-        s.input_commit(port, bytes.len() as u32).unwrap();
+        let task = FinaliseTask::open(&program, input_ports, 1, SLOT as usize, RunParts::Any)?;
+        let driver = Driver::Finalise(Box::new(task));
+        StreamPoolSession::open(input_ports, output_ports, SLOT, SLOT, driver)
     }
 
     /// A JSON tail whose cap falls on a batch's last row learns it has truncated only from the
@@ -1732,31 +1640,14 @@ mod tests {
 
     #[test]
     fn output_slot_pool_matches_logical_ports() {
-        let one = StreamPoolSession::open_echo(1, 1, 64, 128).unwrap();
+        let one = passing_rows(1, 1).unwrap();
         assert_eq!(one.outputs.len(), 1);
-        assert_eq!(one.outputs[0].cap(), 128);
-        let many = StreamPoolSession::open_echo(1, 128, 64, 128).unwrap();
+        assert_eq!(one.outputs[0].cap(), SLOT as usize);
+        let many = passing_rows(1, 128).unwrap();
         assert_eq!(many.outputs.len(), 128);
-        assert!(many.outputs.iter().all(|port| port.cap() == 128));
-        assert!(StreamPoolSession::open_echo(1, 129, 64, 128).is_err());
-        let none = StreamPoolSession::open_echo(1, 0, 64, 128).unwrap();
-        assert!(none.outputs.is_empty());
-    }
-
-    #[test]
-    fn echo_slow_output_does_not_block_other_ports() {
-        let mut s = StreamPoolSession::open_echo(2, 2, 1024, 1024).unwrap();
-        commit(&mut s, 0, &[1]);
-        commit(&mut s, 1, &[2]);
-        assert_eq!(s.step(10) & STEP_PROGRESS, STEP_PROGRESS);
-        assert!(s.output_len(0) > 0);
-        assert!(s.output_len(1) > 0);
-        assert_eq!(s.step(10) & STEP_PROGRESS, 0);
-        s.output_release(1).unwrap();
-        commit(&mut s, 1, &[3]);
-        assert_ne!(s.step(10) & STEP_PROGRESS, 0);
-        assert_eq!(s.output_len(1), 1);
-        assert!(s.outputs[0].full);
+        assert!(many.outputs.iter().all(|port| port.cap() == SLOT as usize));
+        assert!(passing_rows(1, 129).is_err());
+        assert!(passing_rows(1, 0).unwrap().outputs.is_empty());
     }
 
     fn changed(s: &mut StreamPoolSession) -> Vec<u32> {
@@ -1767,110 +1658,167 @@ mod tests {
     /// once the task has finished, for its end.
     #[test]
     fn a_host_is_told_only_the_ports_with_news() {
-        let mut s = StreamPoolSession::open_echo(4, 4, 64, 64).unwrap();
+        let mut s = passing_rows(1, 4).unwrap();
         s.step(10);
         assert_eq!(changed(&mut s), [], "nothing written");
-        commit(&mut s, 2, &[1]);
-        s.step(10);
+        // As a scan's step leaves its ports: two it would write, and bytes in one.
+        s.outputs[2].len = 1;
+        s.publish(0b0110);
         assert_eq!(changed(&mut s), [2]);
         assert_eq!(changed(&mut s), [], "told once");
         s.output_release(2).unwrap();
-        for port in 0..4 {
-            s.input_end(port).unwrap();
-        }
-        s.step(10);
+        s.input_end(0).unwrap();
+        assert_ne!(s.step(10) & STEP_FINISHED, 0);
         assert_eq!(changed(&mut s), [0, 1, 2, 3], "every port's end");
+        assert_eq!(s.output_done(0), 0, "its stream's last frame is unread");
+        s.output_release(0).unwrap();
         assert!((0..4).all(|port| s.output_done(port) == 1));
         assert_eq!(changed(&mut s), [], "each end told once");
     }
 
-    /// A native host gives a port a buffer only once its task would write there.
+    /// The calls a native host moves an edge's buffers with.
     #[cfg(feature = "native")]
-    #[test]
-    fn a_port_without_a_buffer_has_news_once_its_task_would_write_there() {
-        let mut s = StreamPoolSession::open_echo(1, 1, 64, 64).unwrap();
-        commit(&mut s, 0, &[1]);
-        s.step(10);
-        assert_eq!(changed(&mut s), [0]);
-        let (buf, _) = s.output_take(0).unwrap();
-        s.step(10);
-        assert_eq!(changed(&mut s), [], "nothing to write");
-        commit(&mut s, 0, &[2]);
-        s.step(10);
-        assert_eq!(changed(&mut s), [0], "its task waits for a buffer");
-        s.output_give(0, buf).unwrap();
-        s.step(10);
-        assert_eq!(changed(&mut s), [0]);
-        assert_eq!(s.output(0), [2]);
-    }
+    mod moved_buffers {
+        use super::*;
+        use crate::tasks::page_copy::program::{CopiedChunk, CopiedRowGroup, PageCopyProgram};
+        use wcol_data::{OwnedWcolBatch, RowBatchWcsEgress};
 
-    /// An edge's two buffers go round Free → Writing → Published → Reading → Free between two
-    /// sessions through the four native calls, and are never in two places.
-    #[cfg(feature = "native")]
-    #[test]
-    fn edge_buffers_move_between_sessions_without_a_copy() {
-        let mut producer = StreamPoolSession::open_echo(1, 1, 64, 64).unwrap();
-        let mut consumer = StreamPoolSession::open_echo(1, 1, 64, 64).unwrap();
-        // The consumer's own slot starts on the edge's free queue.
-        let mut free = vec![consumer.input_take(0).unwrap()];
-        assert!(
-            consumer.input_take(0).is_none(),
-            "the port holds no buffer now"
-        );
-        for round in 0..4u8 {
-            commit(&mut producer, 0, &[round; 10]);
-            producer.step(10);
-            let (buf, len) = producer.output_take(0).unwrap();
-            let at = buf.as_ptr();
-            assert!(producer.output_take(0).is_none(), "taken once");
-            // Nothing is written while the port holds no buffer.
-            commit(&mut producer, 0, &[9]);
-            assert_eq!(producer.step(10) & STEP_PROGRESS, 0);
-            producer.output_give(0, free.pop().unwrap()).unwrap();
-            assert_ne!(producer.step(10) & STEP_PROGRESS, 0);
-            producer.output_release(0).unwrap();
-
-            consumer.input_give(0, buf, len, Origin::Process).unwrap();
-            assert!(consumer.input_take(0).is_none(), "unread");
-            consumer.step(10);
-            assert_eq!(consumer.output(0), &[round; 10]);
-            consumer.output_release(0).unwrap();
-            let back = consumer.input_take(0).unwrap();
-            assert_eq!(back.as_ptr(), at, "the same buffer, moved");
-            free.push(back);
+        /// The first `N` frames of a stream of rows, one value each: `0`, `1` and on.
+        fn row_frames<const N: usize>() -> [Vec<u8>; N] {
+            let mut egress = RowBatchWcsEgress::with_frame_bytes(SLOT as usize);
+            std::array::from_fn(|value| {
+                let mut batch = OwnedWcolBatch::empty();
+                batch.push_i64_column(0, vec![value as i64], vec![1]);
+                batch.set_row_count(1).unwrap();
+                egress.push_batch(batch).unwrap();
+                egress.drain_to_vec().unwrap()
+            })
         }
-    }
 
-    #[cfg(feature = "native")]
-    #[test]
-    fn the_native_calls_refuse_a_buffer_out_of_place() {
-        let mut s = StreamPoolSession::open_echo(1, 1, 64, 64).unwrap();
-        let buf = |n: usize| vec![0; n].into_boxed_slice();
-        assert!(s.output_give(0, buf(64)).is_err(), "the port holds its own");
-        assert!(
-            s.input_give(0, buf(64), 1, Origin::Process).is_err(),
-            "the port holds its own"
-        );
-        let own = s.input_take(0).unwrap();
-        assert!(
-            s.input_give(0, buf(32), 1, Origin::Process).is_err(),
-            "another size"
-        );
-        assert!(
-            s.input_give(0, buf(64), 0, Origin::Process).is_err(),
-            "nothing published"
-        );
-        assert!(
-            s.input_give(0, buf(64), 65, Origin::Process).is_err(),
-            "more than it holds"
-        );
-        s.input_give(0, own, 1, Origin::Process).unwrap();
-        assert!(s.input_end(0).is_err(), "End waits behind the data");
-        s.step(10);
-        let (out, _) = s.output_take(0).unwrap();
-        assert!(s.output_give(0, buf(128)).is_err(), "another size");
-        s.output_give(0, out).unwrap();
-        assert!(s.input_take(0).is_some());
-        s.input_end(0).unwrap();
+        /// Write `bytes` into `port`'s free slot and commit them, as the Workers host does.
+        fn commit(s: &mut StreamPoolSession, port: u32, bytes: &[u8]) {
+            let Slot::Free(buf) = &mut s.inputs[port as usize].slot else {
+                panic!("input port {port} is not free");
+            };
+            buf[..bytes.len()].copy_from_slice(bytes);
+            s.input_commit(port, bytes.len() as u32).unwrap();
+        }
+
+        /// A native host gives a port a buffer only once its task would write there. The task
+        /// is a page copy: it writes the file's magic, then waits for the read it asks for.
+        #[test]
+        fn a_port_without_a_buffer_has_news_once_its_task_would_write_there() {
+            let page = [7; 60];
+            let copy = PageCopy::open(&PageCopyProgram {
+                inputs: 1,
+                columns: vec![crate::testutil::catalog().swap_remove(0)],
+                row_groups: vec![CopiedRowGroup {
+                    input: 0,
+                    rows: 4,
+                    chunks: vec![CopiedChunk {
+                        start: 4,
+                        dictionary: 0,
+                        compressed: page.len() as u64,
+                        uncompressed: page.len() as u64,
+                    }],
+                }],
+            });
+            let driver = Driver::PageCopy(Reading::new(copy.unwrap()));
+            let mut s = StreamPoolSession::open(0, 1, SLOT, SLOT, driver).unwrap();
+            s.step(10);
+            assert_eq!(changed(&mut s), [0]);
+            let (buf, _) = s.output_take(0).unwrap();
+            let (ticket, ..) = s.read_at();
+            s.take_read_at();
+            s.step(10);
+            assert_eq!(changed(&mut s), [], "nothing to write");
+            s.complete_read_at(ticket, page.to_vec()).unwrap();
+            s.step(10);
+            assert_eq!(changed(&mut s), [0], "its task waits for a buffer");
+            s.output_give(0, buf).unwrap();
+            s.step(1);
+            assert_eq!(changed(&mut s), [0]);
+            assert_eq!(s.output(0), page);
+        }
+
+        /// An edge's two buffers go round Free → Writing → Published → Reading → Free between
+        /// two sessions through the four native calls, and are never in two places.
+        #[test]
+        fn edge_buffers_move_between_sessions_without_a_copy() {
+            let mut producer = passing_rows(1, 1).unwrap();
+            let mut consumer = passing_rows(1, 1).unwrap();
+            // The consumer's own slot starts on the edge's free queue.
+            let mut free = vec![consumer.input_take(0).unwrap()];
+            assert!(
+                consumer.input_take(0).is_none(),
+                "the port holds no buffer now"
+            );
+            for pair in row_frames::<8>().chunks(2) {
+                commit(&mut producer, 0, &pair[0]);
+                producer.step(10);
+                let (buf, len) = producer.output_take(0).unwrap();
+                let at = buf.as_ptr();
+                assert!(producer.output_take(0).is_none(), "taken once");
+                // Nothing is written while the port holds no buffer: the task reads the next
+                // frame, then waits.
+                commit(&mut producer, 0, &pair[1]);
+                producer.step(10);
+                assert_eq!(producer.step(10) & STEP_PROGRESS, 0);
+                producer.output_give(0, free.pop().unwrap()).unwrap();
+                assert_ne!(producer.step(10) & STEP_PROGRESS, 0);
+                assert_eq!(producer.output(0), pair[1]);
+                producer.output_release(0).unwrap();
+
+                let sent = buf[..len].to_vec();
+                assert_eq!(sent, pair[0]);
+                consumer.input_give(0, buf, len, Origin::Process).unwrap();
+                assert!(consumer.input_take(0).is_none(), "unread");
+                consumer.step(10);
+                assert_ne!(consumer.output_len(0), 0);
+                consumer.output_release(0).unwrap();
+                let back = consumer.input_take(0).unwrap();
+                assert_eq!(back.as_ptr(), at, "the same buffer, moved");
+                free.push(back);
+            }
+        }
+
+        #[test]
+        fn the_native_calls_refuse_a_buffer_out_of_place() {
+            let mut s = passing_rows(1, 1).unwrap();
+            let slot = SLOT as usize;
+            let buf = |n: usize| vec![0; n].into_boxed_slice();
+            assert!(
+                s.output_give(0, buf(slot)).is_err(),
+                "the port holds its own"
+            );
+            assert!(
+                s.input_give(0, buf(slot), 1, Origin::Process).is_err(),
+                "the port holds its own"
+            );
+            let mut own = s.input_take(0).unwrap();
+            assert!(
+                s.input_give(0, buf(slot / 2), 1, Origin::Process).is_err(),
+                "another size"
+            );
+            assert!(
+                s.input_give(0, buf(slot), 0, Origin::Process).is_err(),
+                "nothing published"
+            );
+            assert!(
+                s.input_give(0, buf(slot), slot + 1, Origin::Process)
+                    .is_err(),
+                "more than it holds"
+            );
+            let [frame] = row_frames();
+            own[..frame.len()].copy_from_slice(&frame);
+            s.input_give(0, own, frame.len(), Origin::Process).unwrap();
+            assert!(s.input_end(0).is_err(), "End waits behind the data");
+            s.step(10);
+            let (out, _) = s.output_take(0).unwrap();
+            assert!(s.output_give(0, buf(slot * 2)).is_err(), "another size");
+            s.output_give(0, out).unwrap();
+            assert!(s.input_take(0).is_some());
+            s.input_end(0).unwrap();
+        }
     }
 }

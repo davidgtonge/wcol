@@ -22,16 +22,13 @@ const SPILL_OP_GROW = 8;
  */
 export type SourceReadAt = (source: number, offset: number, length: number) => Uint8Array | Promise<Uint8Array>;
 
-/**
- * What the pool runs: the echo driver (tests), or a graph program. `budgetShare`: tasks
- * sharing this isolate's memory, this one included (1 when alone). A hash reducer flushes
- * its groups at that fraction of the planned budget.
- */
-type PoolProgram =
-  | { echo: true; graph?: never }
-  | { echo?: never; graph: { program: Uint8Array; budgetShare?: number } };
-
-export type CreateStreamPoolOptions = PoolProgram & {
+export type CreateStreamPoolOptions = {
+  /**
+   * The program the pool runs. `budgetShare`: tasks sharing this isolate's memory, this one
+   * included (1 when alone). A hash reducer flushes its groups at that fraction of the planned
+   * budget.
+   */
+  graph: { program: Uint8Array; budgetShare?: number };
   inputs: number;
   /** Slot size in KiB (each ingress mailbox). */
   inputSize: number;
@@ -115,7 +112,6 @@ function viewAt(memory: WebAssembly.Memory, ptr: number, len: number): Uint8Arra
 /** Open the pool's Wasm session. The program is copied in for the open only: Rust keeps its own. */
 function openPool(options: CreateStreamPoolOptions, inputSize: number, outputSize: number): number {
   const { wasm, inputs, outputs } = options;
-  if (!options.graph) return wasm.wcs_sp_open_echo(inputs, outputs, inputSize, outputSize);
   const { program, budgetShare = 1 } = options.graph;
   const ptr = wasm.wcs_alloc(program.byteLength);
   if (!ptr) throw new Error(`wcs_alloc failed for a ${program.byteLength}-byte program`);

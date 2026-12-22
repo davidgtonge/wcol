@@ -1,28 +1,15 @@
 use super::*;
+use crate::run_native::tests::{feed, feed_last, passing_rows, row_stream, SLOT};
 use wcol_exec::transport::stream_pool::{STEP_FINISHED, STEP_PROGRESS};
-
-/// Every slot in these tests: an edge's two buffers are this size.
-const SLOT: u32 = 64;
-
-fn echo() -> StreamPoolSession {
-    StreamPoolSession::open_echo(1, 1, SLOT, SLOT).unwrap()
-}
 
 /// A producer and a consumer on one edge, after the consumer's first pass has given its slot
 /// to the edge's free queue.
 fn pair() -> (StreamPoolSession, StreamPoolSession, Out, In) {
-    let (producer, mut consumer) = (echo(), echo());
+    let (producer, mut consumer) = (passing_rows(1), passing_rows(1));
     let (out, mut into) = edge(0, 0, 1, 0);
     let moved = into.moves(&mut consumer).unwrap();
     assert!(moved.any && !moved.wake, "the producer waits for no buffer");
     (producer, consumer, out, into)
-}
-
-/// Write `bytes` into a session's free input slot and commit them.
-fn feed(session: &mut StreamPoolSession, bytes: &[u8]) {
-    // SAFETY: a free input slot has `SLOT` writable bytes until `input_commit`.
-    unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), session.input_ptr(0), bytes.len()) };
-    session.input_commit(0, bytes.len() as u32).unwrap();
 }
 
 /// What a session's output slot holds, taken.
@@ -72,7 +59,7 @@ fn assert_two_buffers(out: &Out, into: &In) -> Vec<*const u8> {
 /// its own side, as the worker that owns its task does.
 #[test]
 fn an_edge_carries_a_stream_round_its_two_buffers() {
-    let stream: Vec<u8> = (0..1_000u32).map(|i| (i * 31 % 251) as u8).collect();
+    let stream = row_stream(0..40).concat();
     let (mut producer, mut consumer, mut out, mut into) = pair();
     let mut seen = std::collections::HashSet::new();
     let (mut fed, mut got) = (0, Vec::new());
@@ -81,6 +68,7 @@ fn an_edge_carries_a_stream_round_its_two_buffers() {
             match stream.len() - fed {
                 0 => producer.input_end(0).map_or((), drop),
                 left => {
+                    // Not whole frames: the producer reads its own input as any host cuts it.
                     let n = left.min(SLOT as usize - 7);
                     feed(&mut producer, &stream[fed..fed + n]);
                     fed += n;
@@ -100,9 +88,11 @@ fn an_edge_carries_a_stream_round_its_two_buffers() {
         }
     }
     assert!(into.closed && out.sent && out.ended);
-    assert_eq!(got, stream);
     assert_eq!(seen.len(), 2, "the same two buffers, round and round");
+    // The consumer sends its own stream's end once its input has ended.
     assert_ne!(consumer.step(100) & STEP_FINISHED, 0);
+    got.extend(drain(&mut consumer));
+    assert_eq!(got, stream);
 }
 
 /// A finished producer's end waits behind the buffer it last published, while the consumer
@@ -110,18 +100,18 @@ fn an_edge_carries_a_stream_round_its_two_buffers() {
 #[test]
 fn the_end_never_passes_a_published_buffer() {
     let (mut producer, mut consumer, mut out, mut into) = pair();
-    for (round, byte) in [1u8, 2].into_iter().enumerate() {
-        feed(&mut producer, &[byte; 10]);
-        assert_ne!(producer.step(100) & STEP_PROGRESS, 0);
-        let moved = out.moves(&mut producer).unwrap();
-        assert!(moved.wake, "a published buffer wakes the consumer");
-        // The first buffer reaches the idle consumer; the second waits on the full queue.
-        assert_eq!(into.moves(&mut consumer).unwrap().carried > 0, round == 0);
-    }
-    producer.input_end(0).unwrap();
+    let frames = row_stream(1..3);
+    feed(&mut producer, &frames[0]);
+    assert_ne!(producer.step(100) & STEP_PROGRESS, 0);
+    let moved = out.moves(&mut producer).unwrap();
+    assert!(moved.wake, "a published buffer wakes the consumer");
+    // The first buffer reaches the idle consumer; the second waits on the full queue.
+    assert!(into.moves(&mut consumer).unwrap().carried > 0);
+    feed_last(&mut producer, &frames[1]);
     assert_ne!(producer.step(100) & STEP_FINISHED, 0);
     out.moves(&mut producer).unwrap();
-    assert_eq!(census(&out, &into).0, [Some(10), None]);
+    assert_eq!(into.moves(&mut consumer).unwrap().carried, 0);
+    assert_eq!(census(&out, &into).0, [Some(frames[1].len()), None]);
     assert_two_buffers(&out, &into);
     let mut got = Vec::new();
     while !into.closed {
@@ -131,13 +121,19 @@ fn the_end_never_passes_a_published_buffer() {
         into.moves(&mut consumer).unwrap();
         assert_two_buffers(&out, &into);
     }
-    assert_eq!(got, [[1u8; 10], [2; 10]].concat());
+    consumer.step(100);
+    got.extend(drain(&mut consumer));
+    assert_eq!(got, frames.concat());
 }
 
-/// An edge whose producer ends without sending a byte ends its consumer's port absent.
+/// An edge whose producer ends without sending a byte ends its consumer's port absent. It is
+/// the producer's second, which its program never writes, as a scan writes no port of a range
+/// no row reaches.
 #[test]
 fn an_edge_that_carried_nothing_ends_absent() {
-    let (mut producer, mut consumer, mut out, mut into) = pair();
+    let (mut producer, mut consumer) = (passing_rows(2), passing_rows(1));
+    let (mut out, mut into) = edge(0, 1, 1, 0);
+    into.moves(&mut consumer).unwrap();
     producer.input_end(0).unwrap();
     producer.step(100);
     assert!(out.moves(&mut producer).unwrap().any);
@@ -153,8 +149,10 @@ fn an_edge_that_carried_nothing_ends_absent() {
 #[test]
 fn a_buffer_given_back_wakes_the_producer_only_once_it_waits_for_one() {
     let (mut producer, mut consumer, mut out, mut into) = pair();
-    for byte in [1u8, 2] {
-        feed(&mut producer, &[byte; 10]);
+    // The last frame, which the stream's end follows, is not sent.
+    let frames = row_stream(0..5);
+    for frame in &frames[..2] {
+        feed(&mut producer, frame);
         producer.step(100);
         out.moves(&mut producer).unwrap();
     }
@@ -167,7 +165,7 @@ fn a_buffer_given_back_wakes_the_producer_only_once_it_waits_for_one() {
         moved.carried > 0 && !moved.wake,
         "the producer waits for nothing"
     );
-    feed(&mut producer, &[3; 10]);
+    feed(&mut producer, &frames[2]);
     producer.step(100);
     assert!(
         out.moves(&mut producer).unwrap().any,
@@ -175,7 +173,7 @@ fn a_buffer_given_back_wakes_the_producer_only_once_it_waits_for_one() {
     );
     producer.step(100);
     out.moves(&mut producer).unwrap();
-    feed(&mut producer, &[4; 10]);
+    feed(&mut producer, &frames[3]);
     producer.step(100);
     out.moves(&mut producer).unwrap();
     assert!(
@@ -195,7 +193,7 @@ fn a_buffer_given_back_wakes_the_producer_only_once_it_waits_for_one() {
         consumer.step(100);
         got.extend(drain(&mut consumer));
     }
-    assert_eq!(got, [[3u8; 10], [4; 10]].concat());
+    assert_eq!(got, frames[2..4].concat());
 }
 
 /// A producer that ends with its last buffer still with the consumer: the consumer reads it,
@@ -203,12 +201,10 @@ fn a_buffer_given_back_wakes_the_producer_only_once_it_waits_for_one() {
 #[test]
 fn a_buffer_given_back_to_an_ended_producer_is_freed() {
     let (mut producer, mut consumer, mut out, mut into) = pair();
-    feed(&mut producer, b"last");
-    producer.step(100);
-    assert!(out.moves(&mut producer).unwrap().wake);
-    producer.input_end(0).unwrap();
+    let last = row_stream(0..1).concat();
+    feed_last(&mut producer, &last);
     assert_ne!(producer.step(100) & STEP_FINISHED, 0);
-    out.moves(&mut producer).unwrap();
+    assert!(out.moves(&mut producer).unwrap().wake);
     assert!(out.ended);
     drop((producer, out));
     let mut got = Vec::new();
@@ -218,7 +214,9 @@ fn a_buffer_given_back_to_an_ended_producer_is_freed() {
         got.extend(drain(&mut consumer));
     }
     assert!(into.moves(&mut consumer).is_ok());
-    assert_eq!(got, b"last");
+    consumer.step(100);
+    got.extend(drain(&mut consumer));
+    assert_eq!(got, last);
 }
 
 /// A consumer that opens after its producer has published, as a task first run by a busy
@@ -226,10 +224,11 @@ fn a_buffer_given_back_to_an_ended_producer_is_freed() {
 /// which wakes the producer, and the published buffer goes to its port.
 #[test]
 fn a_consumer_opened_late_gives_its_slot_to_the_edge_on_its_first_pass() {
-    let (mut producer, mut consumer) = (echo(), echo());
+    let (mut producer, mut consumer) = (passing_rows(1), passing_rows(1));
     let (mut out, mut into) = edge(0, 0, 1, 0);
     assert_two_buffers(&out, &into);
-    feed(&mut producer, &[1; 10]);
+    let frames = row_stream(0..2);
+    feed(&mut producer, &frames[0]);
     producer.step(100);
     assert!(out.moves(&mut producer).unwrap().wake);
     assert!(out.empty, "no free buffer before the consumer's first pass");
@@ -243,7 +242,7 @@ fn a_consumer_opened_late_gives_its_slot_to_the_edge_on_its_first_pass() {
     assert!(!out.empty && !into.empty);
     assert_two_buffers(&out, &into);
     consumer.step(100);
-    assert_eq!(drain(&mut consumer), [1; 10]);
+    assert_eq!(drain(&mut consumer), frames[0]);
 }
 
 /// An edge within this process carries frames a task here wrote, whose keys its consumer does

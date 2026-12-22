@@ -3,7 +3,7 @@
 //! # Safety
 //!
 //! Every export shares one contract: a `*mut StreamPoolHandle` is null or a live handle from
-//! `wcs_sp_open_*` that has not been passed to `wcs_sp_close`, and every `(ptr, len)` pair
+//! `wcs_sp_open_graph` that has not been passed to `wcs_sp_close`, and every `(ptr, len)` pair
 //! names `len` readable (or, for slots, writable) bytes in Wasm memory. The host is
 //! single-threaded and never calls into a handle re-entrantly.
 
@@ -32,28 +32,6 @@ fn slot_bytes(input_kib: u32, output_kib: u32) -> wcol_data::error::WcolResult<(
             .ok_or_else(|| WcolError::from(format!("stream pool slot of {kib} KiB exceeds 4 GiB")))
     };
     Ok((bytes(input_kib)?, bytes(output_kib)?))
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn wcs_sp_open_echo(
-    input_ports: u32,
-    output_ports: u32,
-    input_kib: u32,
-    output_kib: u32,
-) -> *mut StreamPoolHandle {
-    let opened = slot_bytes(input_kib, output_kib).and_then(|(input, output)| {
-        StreamPoolSession::open_echo(input_ports, output_ports, input, output)
-    });
-    match opened {
-        Ok(session) => {
-            clear_last_error();
-            Box::into_raw(Box::new(StreamPoolHandle(session)))
-        }
-        Err(err) => {
-            set_last_error(err);
-            ptr::null_mut()
-        }
-    }
 }
 
 #[no_mangle]
@@ -473,12 +451,11 @@ pub unsafe extern "C" fn wcs_sp_spill_complete(p: *mut StreamPoolHandle, ok: u32
 }
 
 /// Length of [`STREAM_POOL_FFI`]; crates that keep the symbols alive size their copy by it.
-pub const STREAM_POOL_FFI_LEN: usize = 32;
+pub const STREAM_POOL_FFI_LEN: usize = 31;
 
 /// The stream pool's exports, kept alive by the node and coordinator cdylibs beside
 /// `crate::ffi::memory::NODE_EXPORTED_FFI`.
 pub static STREAM_POOL_FFI: [FfiSymbol; STREAM_POOL_FFI_LEN] = [
-    FfiSymbol::of(wcs_sp_open_echo as *const ()),
     FfiSymbol::of(wcs_sp_open_graph as *const ()),
     FfiSymbol::of(wcs_sp_close as *const ()),
     FfiSymbol::of(wcs_sp_step as *const ()),

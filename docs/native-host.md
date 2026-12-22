@@ -262,7 +262,7 @@ whole run. The threaded executor records the first error (`State::failed`), sets
 I/O in flight, before any task or lent buffer drops. A task that fails, opening or running,
 keeps its edge ends in its slot until then, so the first error is its own: a neighbour cannot
 fail first at an end gone (`Slot::take_task`,
-`a_task_that_fails_to_open_fails_the_run_with_its_open_not_its_neighbours_echo`). Any other transition is a
+`a_task_that_fails_to_open_fails_the_run_with_its_open_not_its_neighbours`). Any other transition is a
 `BadTransition`, a scheduler bug, reported as `NativeError::Scheduler`.
 
 A panic in a task, as it opens, steps or ends (its sink's flush included), is that task's error
@@ -1155,8 +1155,7 @@ implemented and tested (6 without local files); 7 is the floor check without gra
      - **Workers and the node Wasm,** as the user set on 2026-12-06 ("focussing on native now,
        not wasm"). That means no Wasm builds, ceiling changes, Miniflare or Workers TS tests;
        checks are Rust only, plus a TS typecheck where TS changes. The node Wasm budget check
-       fails meanwhile. **No longer in force:** `docs/workstreams.md`'s checks build both
-       Wasm targets again.
+       fails meanwhile. **No longer in force:** CI builds both Wasm targets again.
 1. **Core and single-thread executor.** **Implemented and tested 2026-12-10.** The
    single-thread executor has no mutex: it needs none, and the threaded one has it. Tests:
    `run/tests.rs` (every sequence of ten events), `edge/tests.rs`,
@@ -1405,7 +1404,7 @@ implemented and tested (6 without local files); 7 is the floor check without gra
        parallel opens are slower. From T=4 to T=10 WCOL's CPU time still grows 43 per cent
        for the same work (8,777 to 12,536 ms on 6M), DuckDB's 33: the slower cores remain.
    - **Reducer counts (round three, 2026-12-11).** Measurement only, no planner change.
-     `npm run bench:partitions` (`scripts/native-partitions.ts`) runs each of the 15
+     `scripts/native-partitions.ts` (removed 2026-12-22; last in `7a6a237d`) ran each of the 15
      aggregation queries that plan hash reducers (Q4, Q5, Q8 to Q16, Q30 to Q33) at the
      planner's default and at `{"hashReducers": N}` for N = 4, 8, 16, 32 and 64, at T=4 and a
      2 GiB budget: 3 runs on full hits, 5 on 6M. Every run was under the brief's `flock`, with
@@ -1532,7 +1531,7 @@ implemented and tested (6 without local files); 7 is the floor check without gra
          once N floors are reserved, and the target each reducer may grow to. If a lasting
          counter is wanted, it is pool free and floors at each refusal, in G's files.
      - Every cell, the probe series and the probe's diff are in F's round-three notes,
-       outside the repo; the reports are in `data/native-partitions/` (not committed).
+       outside the repo; the reports were not committed.
    - **Next:**
      - why sessions opening at once each take about three times as long as one alone;
      - units smaller than a row group, for cores of unequal speed;

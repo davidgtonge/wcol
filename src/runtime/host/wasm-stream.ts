@@ -14,7 +14,6 @@ export interface PoolWasm {
   wcs_last_error_ptr(): number;
   wcs_last_error_len(): number;
   wcs_last_error_class(): number;
-  wcs_sp_open_echo(inputPorts: number, outputPorts: number, inputKib: number, outputKib: number): number;
   wcs_sp_open_graph(
     programPtr: number,
     programLen: number,
@@ -123,7 +122,7 @@ export type WcolStreamWasm = PoolWasm & Partial<PlannerExports> & {
 
 const POOL_EXPORTS = [
   "wcs_alloc", "wcs_dealloc", "wcs_last_error_ptr", "wcs_last_error_len", "wcs_last_error_class",
-  "wcs_sp_open_echo", "wcs_sp_open_graph", "wcs_sp_close", "wcs_sp_step",
+  "wcs_sp_open_graph", "wcs_sp_close", "wcs_sp_step",
   "wcs_sp_in_ptr", "wcs_sp_in_free", "wcs_sp_in_commit", "wcs_sp_in_end", "wcs_sp_in_absent",
   "wcs_sp_out_len", "wcs_sp_out_ptr", "wcs_sp_out_release", "wcs_sp_out_done", "wcs_sp_out_changed",
   "wcs_sp_read_at_ticket", "wcs_sp_read_at_source", "wcs_sp_read_at_offset", "wcs_sp_read_at_len",

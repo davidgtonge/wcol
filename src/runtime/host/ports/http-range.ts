@@ -3,6 +3,8 @@
  * a keep-alive `node:http(s)` agent; elsewhere through `fetch`. Both share one retry policy.
  */
 
+import { WcolError } from "../../error-class.ts";
+
 type Headers = Record<string, string | string[] | undefined>;
 
 /** A 206 carries the body; any other status carries none. */
@@ -229,7 +231,7 @@ export class HttpRangeSource {
   private noteValidator(headers: Headers): void {
     const etag = headerValue(headers, "etag");
     if (!etag) return;
-    if (this.etag && this.etag !== etag) throw new Error("parquet file changed during the scan");
+    if (this.etag && this.etag !== etag) throw new WcolError("bad_input", "parquet file changed during the scan");
     this.etag = etag;
   }
 }

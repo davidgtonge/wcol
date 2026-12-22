@@ -493,35 +493,11 @@ fn a_constant_beside_keys_is_a_key() {
 /// Without a key, constants are selected beside the one group there is, of no rows too.
 #[test]
 fn a_constant_beside_aggregates_alone_is_selected_from_their_group() {
-    let apart = |sql| {
-        let query = unnested(sql).expect("rewrites");
-        let Source::Nested { query: group, .. } = query.from.source else {
-            panic!("{sql} reads no query");
-        };
-        assert!(
-            query.group_by.is_empty() && group.group_by.is_empty(),
-            "{sql}"
-        );
-        let name = |item: &SelectItem<'_>| item.name().map_or("", |name| name.0).to_string();
-        let names: Vec<_> = query.select.iter().map(name).collect();
-        let aggregates: Vec<_> = group.select.into_iter().map(|item| item.expr).collect();
-        (names, aggregates, group.where_.is_some(), query.limit)
-    };
-    let selected = |sql: &'static str| {
-        let query = parse_query(sql).expect("parses");
-        query
-            .select
-            .into_iter()
-            .map(|item| item.expr)
-            .collect::<Vec<_>>()
-    };
-    assert_eq!(
-        apart("SELECT 'x' AS label, COUNT(*), MAX(a) AS top FROM t WHERE a > 1 LIMIT 5"),
-        (
-            ["label", "count_star()", "top"].map(String::from).to_vec(),
-            selected("SELECT COUNT(*), MAX(a) FROM t"),
-            true,
-            Some(5),
-        )
+    rewrites(
+        "SELECT 'x' AS label, COUNT(*), 2 AS two, MAX(a) AS top FROM t WHERE a > 1 ORDER BY 1",
+        "SELECT 'x' AS label, \"#k0\" AS \"count_star()\", 2 AS two, top AS top FROM (SELECT \
+         COUNT(*) AS \"#k0\", MAX(a) AS top FROM t WHERE a > 1) ORDER BY 1",
     );
+    let plain = "SELECT COUNT(*), MAX(a) AS top FROM t ORDER BY 1";
+    rewrites(plain, plain);
 }

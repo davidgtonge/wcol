@@ -13,8 +13,8 @@ use std::sync::Arc;
 use wcol_data::catalog::CatalogColumn;
 use wcol_data::mask::{clear_tail, for_each_set, words_for};
 use wcol_data::{
-    utf8_span, DictEntries, DictRef, DictionaryId, DictionaryValues, Entries, EntryKind, IntValues,
-    WcolBatch, WcolColumn,
+    utf8_span, DictEntries, DictRef, DictionaryId, DictionaryValues, Entries, EntryKind,
+    FloatValues, IntValues, WcolBatch, WcolColumn,
 };
 
 use super::read_column;
@@ -35,6 +35,7 @@ pub struct Case {
 /// Where a `CASE` holds the last batch's rows, of its type.
 enum Rows {
     Int(Vec<i64>),
+    Float(Vec<f64>),
     Text(Box<Text>),
 }
 
@@ -78,7 +79,7 @@ impl Case {
         let values: Vec<u32> = branches.iter().map(|b| b.then).chain(otherwise).collect();
         let rows = match of {
             Type::Int => Rows::Int(vec![0; batch_rows]),
-            Type::Float => return Err("a CASE of floats".into()),
+            Type::Float => Rows::Float(vec![0.0; batch_rows]),
             Type::Text => Rows::Text(Box::new(Text {
                 offsets: vec![0; batch_rows + 1],
                 bytes: Vec::new(),
@@ -137,6 +138,16 @@ impl Case {
                 }
                 Ok(())
             }
+            Rows::Float(out) => {
+                for at in 0..values.len() {
+                    each_float(value(at)?, taken(at), |row, float, present| {
+                        out[row] = float;
+                        nulls[row] = present;
+                    })
+                    .map_err(needs)?;
+                }
+                Ok(())
+            }
             Rows::Text(text) => {
                 text.compute(column, batch.dict_scope, values.len(), value, taken, nulls)
             }
@@ -149,6 +160,11 @@ impl Case {
             Rows::Int(values) => WcolColumn::I64 {
                 column,
                 values: IntValues::I64(&values[..rows]),
+                nulls,
+            },
+            Rows::Float(values) => WcolColumn::F64 {
+                column,
+                values: FloatValues::F64(&values[..rows]),
                 nulls,
             },
             Rows::Text(text) => match &text.held {
@@ -362,6 +378,49 @@ pub(super) fn each_int(
         }
         | WcolColumn::F64 { .. }
         | WcolColumn::Utf8 { .. } => return Err("integers"),
+    }
+    Ok(())
+}
+
+/// Each float row of `column` that `mask` marks, as `put` takes it: its row, value (0 when
+/// NULL) and presence.
+fn each_float(
+    column: WcolColumn<'_>,
+    mask: &[u32],
+    mut put: impl FnMut(usize, f64, u8),
+) -> Result<(), &'static str> {
+    match column {
+        WcolColumn::F64 {
+            values: FloatValues::F64(values),
+            nulls,
+            ..
+        } => for_each_set(mask, |row| put(row, values[row], nulls[row])),
+        WcolColumn::F64 {
+            values: FloatValues::F32(values),
+            nulls,
+            ..
+        } => for_each_set(mask, |row| put(row, f64::from(values[row]), nulls[row])),
+        WcolColumn::DictId {
+            ids,
+            nulls,
+            dictionary,
+            ..
+        } => {
+            let entries = dictionary.as_entries();
+            if !matches!(entries, Entries::Float(_) | Entries::Double(_)) {
+                return Err("floats");
+            }
+            let mut missing = false;
+            for_each_set(mask, |row| {
+                let float = entries.float(ids[row] as usize);
+                missing |= float.is_none() && nulls[row] != 0;
+                put(row, float.unwrap_or(0.0), nulls[row]);
+            });
+            if missing {
+                return Err("its dictionary's entries");
+            }
+        }
+        WcolColumn::I64 { .. } | WcolColumn::Utf8 { .. } => return Err("floats"),
     }
     Ok(())
 }

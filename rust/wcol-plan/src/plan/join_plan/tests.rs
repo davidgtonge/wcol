@@ -140,10 +140,12 @@ fn only_the_native_host_runs_a_join() {
 }
 
 #[test]
-fn a_join_but_on_an_equality_of_each_side_is_refused() {
-    let sql = "SELECT COUNT(*) FROM hits a JOIN hits b ON a.n < b.n";
-    let refused = plan(sql, tiny(), CrossSlot::Thread).unwrap_err();
-    assert_eq!(refused.class(), ErrorClass::Refused);
+fn a_join_but_on_an_equality_of_integers_or_text_is_refused() {
+    for on in ["a.n < b.n", "a.f = b.f", "a.n = b.f"] {
+        let sql = format!("SELECT COUNT(*) FROM hits a JOIN hits b ON {on}");
+        let refused = plan(&sql, tiny(), CrossSlot::Thread).unwrap_err();
+        assert_eq!(refused.class(), ErrorClass::Refused, "{on}");
+    }
 }
 
 /// A LEFT, SEMI or ANTI JOIN builds its right side, however few bytes its left sends, and

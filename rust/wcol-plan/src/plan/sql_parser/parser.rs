@@ -924,6 +924,10 @@ impl<'a> Parser<'a> {
                 self.bump()?;
                 Ok(Expr::Str(string_value(t.lex)))
             }
+            TokKind::KwNull => {
+                self.bump()?;
+                Ok(Expr::Null)
+            }
 
             // Aggregates as keywords
             TokKind::KwCount

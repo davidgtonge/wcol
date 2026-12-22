@@ -72,6 +72,7 @@ fn other_queries_are_left_as_written() {
         "SELECT 'x' AS label, COUNT(*) AS c FROM t",
         "SELECT k, length(s) FROM t GROUP BY k",
         "SELECT upper(k) AS k, length(k) AS n, COUNT(*) FROM t GROUP BY k",
+        "SELECT MAX(a) AS k, COUNT(*) FROM t GROUP BY t.k ORDER BY length(k)",
         "SELECT DISTINCT length(k) FROM t GROUP BY k",
         "SELECT length('a') FROM t GROUP BY k",
     ] {

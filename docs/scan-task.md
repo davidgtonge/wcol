@@ -1031,6 +1031,12 @@ exchanges as for any column. Scan wire version 3.
 - `NULLIF(a, b)` and `COALESCE(a, b, ...)` are `CASE`s (`CASE WHEN a <> b THEN a END`,
   `CASE WHEN a IS NOT NULL THEN a ... ELSE z END`); over aggregates they are values the
   finaliser computes, as is `ROUND`.
+- What a grouped query computes over its keys and aggregates is the finaliser's where it can
+  be: arithmetic, comparisons, `ROUND`, `NULLIF`, `COALESCE` and casts to DOUBLE of numbers.
+  Anything else (a `CASE`, `||`, a text or date function) is a scan's expression over the
+  groups: `sql_parser/over_groups.rs` nests the groups in a row query, whose `SELECT`,
+  `ORDER BY` and, for such a `HAVING`, `WHERE` read them from the step's table. An `ORDER BY`
+  of every key takes its `LIMIT` into the groups, so the step writes only those rows.
 - `toDateTime` of integer seconds is those seconds, UTC; `DATE_TRUNC('minute', ...)` answers
   in seconds too, and `extract(minute FROM ...)` the minute of the hour, 0 to 59. The oracle
   reads them in DuckDB as `make_timestamp(seconds * 1e6)`.

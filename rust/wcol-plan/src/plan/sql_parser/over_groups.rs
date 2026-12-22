@@ -139,11 +139,13 @@ impl<'a> Groups<'_, 'a> {
         (self.keys.iter()).any(|key| key == expr || !self.joined && bare(key) == bare(expr))
     }
 
-    /// The SELECT item whose alias `name` is, unless the query groups by that name.
+    /// The SELECT item whose alias `name` is, unless the query groups by a column so named,
+    /// which an expression reads first.
     fn aliased(&self, name: Ident<'a>) -> Option<&SelectItem<'a>> {
+        let grouped = self.keys.iter().any(|key| bare(key) == Expr::Ident(name));
         (self.select.iter())
             .find(|item| item.alias.is_some_and(|alias| same_name(alias, name)))
-            .filter(|_| !self.keys.contains(&Expr::Ident(name)))
+            .filter(|_| !grouped)
     }
 
     /// `expr`, each alias in it outside its aggregates the expression it names.

@@ -12,7 +12,7 @@
 //! and times the others: from then on each allocation goes to mimalloc, after one read of a
 //! flag no thread writes again.
 //!
-//! mimalloc is the native binaries' allocator: `native_run` and `native_procs` declare it, and
+//! mimalloc is the native binaries' allocator: `native_run` declares it, and
 //! the counting allocator wraps it, so the bench and the speed gate measure what they run.
 
 #[cfg(not(feature = "alloc-track-native"))]

@@ -22,11 +22,10 @@
 //!   I/O in flight, before any task or lent buffer is dropped. A task that failed, opening or
 //!   running, keeps its edge ends until then, so the run's error is its own, not a
 //!   neighbour's at an end gone.
-//! - **Threads outside the executor** (the multiprocess host's transport, which holds the far
+//! - **Threads outside the executor** (the reducer server's transport, which holds the far
 //!   halves of the edges that cross to other processes) send it [`Event`]s, applied under the
 //!   lock by one more thread. A run is not stalled while any crossing end is held: one may
-//!   still wake a task. Whether a stall crosses processes is the coordinator's to judge, from
-//!   each process's answer to a probe ([`Probed`]).
+//!   still wake a task.
 
 use std::collections::VecDeque;
 use std::io::Write;
@@ -94,17 +93,6 @@ pub enum Event {
     Release,
     /// The outside failed: fail the run.
     Fail(NativeError),
-    /// Answer how the executor stands, unless the run is over.
-    Probe(SyncSender<Probed>),
-}
-
-/// How a probe from outside finds the executor.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Probed {
-    /// A task runs or is ready, or a read is outstanding.
-    Busy,
-    /// Nothing moves until an event from outside: whether a task is still unfinished.
-    Quiet { waiting: bool },
 }
 
 /// Where threads outside the executor send it [`Event`]s, until the run is over, and how far
@@ -146,9 +134,9 @@ pub fn outside(held: usize, capacity: usize) -> (Events, Outside) {
 }
 
 impl Events {
-    /// Send `event`: `false` once the run is over, when nothing reads it.
-    pub fn send(&self, event: Event) -> bool {
-        self.events.send(Message::Event(event)).is_ok()
+    /// Send `event`. Once the run is over nothing reads it.
+    pub fn send(&self, event: Event) {
+        let _ = self.events.send(Message::Event(event));
     }
 
     /// The tasks' passes so far that made progress: moved data on an edge, took or completed
@@ -524,19 +512,6 @@ fn from_outside<W>(shared: &Shared<W>, events: Receiver<Message>) {
                 }
             },
             Event::Fail(error) => shared.fail(&mut state, error),
-            Event::Probe(answer) => {
-                let quiet = state.running == 0
-                    && state.ready.is_empty()
-                    && state.free_places == shared.places;
-                let probed = match quiet {
-                    true => Probed::Quiet {
-                        waiting: state.unfinished > 0,
-                    },
-                    false => Probed::Busy,
-                };
-                // Its one place is the answer's: a prober that stopped waiting needs none.
-                let _ = answer.try_send(probed);
-            }
         }
     }
 }

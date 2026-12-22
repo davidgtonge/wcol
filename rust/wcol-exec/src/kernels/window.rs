@@ -6,16 +6,22 @@
 //! floats by `float_key`, text as bytes; a partition's keys compare so too, NULL equal to NULL.
 //! Rows tied on every order key are peers: they share a rank, and the default frame ends at the
 //! last of them. Rows a selection drops are in no partition, and do not go on.
+//!
+//! A rank with a limit ([`Window::at_most`]) keeps the first rows of each partition. A row past
+//! it stays past it whatever rows come later, and neither counts for those before it, so the
+//! rows need not all be in to drop it ([`cut`]).
 
 use super::sort::{cmp_rows, ColData, GatheredRows, PlainCol, RowSortKey};
 use crate::program::types::{AggKind, Frame, Window, WindowFunction};
+use wcol_data::OwnedWcolBatch;
 
 /// The most `window`'s values take for each row, each with whether it has one: a sum's, whatever
-/// it sums, before it narrows. Its order of the rows takes a sort's room
-/// ([`SORT_ROW_BYTES`](super::sort::SORT_ROW_BYTES)), which a sliding float sum
-/// ([`Sum::leaving`]) and an integer sum as it narrows then have.
+/// it sums, before it narrows; and the place of each row a limit keeps. Its order of the rows
+/// takes a sort's room ([`SORT_ROW_BYTES`](super::sort::SORT_ROW_BYTES)), which a sliding float
+/// sum ([`Sum::leaving`]) and an integer sum as it narrows then have.
 pub fn window_row_bytes(window: &Window) -> usize {
-    1 + match window.function {
+    let kept = window.at_most.map_or(0, |_| size_of::<usize>());
+    let value = match window.function {
         WindowFunction::RowNumber
         | WindowFunction::Rank
         | WindowFunction::DenseRank
@@ -24,26 +30,50 @@ pub fn window_row_bytes(window: &Window) -> usize {
             ..
         } => size_of::<i64>(),
         WindowFunction::Aggregate { .. } | WindowFunction::Shift { .. } => size_of::<i128>(),
-    }
+    };
+    1 + value + kept
 }
 
-/// Give `rows` a column for each of `windows`, its values over all of them.
+/// Give `rows` a column for each of `windows`, its values over all of them. Under a limit only
+/// the rows it keeps go on, in its window's order.
 pub fn add_windows(rows: &mut GatheredRows, windows: &[Window]) -> Result<(), String> {
     if rows.is_empty() {
         return Ok(());
     }
+    let mut kept = None;
     for window in windows {
-        let values = window_column(&rows.columns, rows.order(), window)?;
+        let mut sorted = rows.order();
+        let values = window_column(&rows.columns, &mut sorted, window)?;
+        if let Some(most) = window.at_most {
+            let Values::Int(ranks) = &values else {
+                return Err("a limit on a window that is not a rank".into());
+            };
+            sorted.retain(|&row| ranks[row] as u64 <= most);
+            kept = Some(sorted);
+        }
         rows.columns.push(values.column(window.column));
+    }
+    if let Some(kept) = kept {
+        rows.keep(kept);
     }
     Ok(())
 }
 
+/// The rows of `batches`, a scan's, that `window`'s limit keeps, in its order, as one batch
+/// without its column. Before any rows to come, it ranks them as it would beside those dropped:
+/// rows tied on every key stay in the order they came.
+pub fn cut(batches: Vec<OwnedWcolBatch>, window: &Window) -> Result<OwnedWcolBatch, String> {
+    let mut rows = GatheredRows::gather_scanned(batches)?;
+    add_windows(&mut rows, std::slice::from_ref(window))?;
+    rows.columns.retain(|column| column.id != window.column);
+    rows.into_batch()
+}
+
 /// `window`'s value at each row of `columns`. `sorted` is the rows as they came, which those
-/// tied on every key of the window keep.
+/// tied on every key of the window keep; it leaves them in the window's order.
 fn window_column(
     columns: &[PlainCol],
-    mut sorted: Vec<usize>,
+    sorted: &mut [usize],
     window: &Window,
 ) -> Result<Values, String> {
     let slot = |column: u32| {

@@ -7,6 +7,7 @@ pub use plan::plan_query;
 pub use plan::{break_ties_at_limit, plan_lowered, Column, OutputItem, OutputSource, PlanError};
 
 mod ast;
+mod cut;
 mod fuse;
 mod inline;
 mod lexer;

@@ -4,8 +4,10 @@
 //! are combined on; joins, set operations and EXISTS refused by name otherwise. A pure rewrite
 //! of the syntax tree, before [`super::inline`]. A WITH query no longer read is dropped, so that
 //! no step runs it, and the nested queries are numbered again, as the parser numbers them, which
-//! is the order their steps run in.
+//! is the order their steps run in. A rank whose reader keeps only the first rows is then told so
+//! ([`super::cut`]).
 
+use super::cut::cut_ranks;
 use super::fuse::{
     conjunction, conjuncts, fuse, names_key, null_where_absent, Branch, Keep, Nulls,
 };
@@ -25,7 +27,8 @@ use wcol_predicate::CmpOp;
 type Ctes<'a> = Vec<(Ident<'a>, Option<Written<'a>>)>;
 
 /// `query` with its windows nested apart, and each join, set operation, EXISTS and IN fused where
-/// it can be, else refused; the names of the columns it makes up kept in `names`.
+/// it can be, else refused, and its ranks cut to what their readers keep; the names of the columns
+/// it makes up kept in `names`.
 pub fn unnest<'a>(mut query: Written<'a>, names: &'a Names) -> Result<Written<'a>, PlanError> {
     rewrite(&mut query, &Vec::new(), names)?;
     loop {
@@ -36,6 +39,7 @@ pub fn unnest<'a>(mut query: Written<'a>, names: &'a Names) -> Result<Written<'a
         }
     }
     renumber(&mut query, &mut 0);
+    cut_ranks(&mut query);
     Ok(query)
 }
 

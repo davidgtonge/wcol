@@ -146,6 +146,7 @@ fn row_number(column: u32, partition: Vec<u32>) -> Window {
             descending: false,
             nulls_first: false,
         }],
+        at_most: None,
     }
 }
 

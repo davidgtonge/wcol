@@ -24,10 +24,10 @@ use wcol_aggregate::stream::{FrameKind, HEADER_BYTES};
 use wcol_data::error::{ErrorClass, WcolError};
 
 use crate::kernels::sort::SORT_ROW_BYTES;
-use crate::program::types::{AggExpr, AggKind, SortKey, SortTarget};
+use crate::program::types::{AggExpr, AggKind, SortKey, SortTarget, Window, WindowFunction};
 use crate::tasks::finalise::coordinator::CoordinatorStep;
 use crate::tasks::finalise::coordinator::ExportColumn;
-use crate::transport::spill::{Room, RunParts, RUN_PART_BYTES};
+use crate::transport::spill::{GrowPlan, Room, RunParts, RUN_PART_BYTES};
 use wcol_data::wcs::{encode_frame, FRAME_END};
 use wcol_data::{utf8_span, DictEntries, DictionaryValues, IntValues, OwnedWcolBatch, WcolColumn};
 use wcol_data::{RowBatchWcsEgress, RowBatchWcsIngress, DECODED_PER_FRAME_BYTE};
@@ -1252,6 +1252,45 @@ fn a_sort_holds_a_dictionary_its_batches_share_once() {
         tail.push(batch).unwrap();
     }
     assert_eq!(tail.held(), want);
+}
+
+/// A rank with a limit drops the rows past it before it reads on, so it asks for room for those
+/// it keeps, whatever comes, where one without asks for every row's; both rank those alike. Each
+/// batch's rows here come before those of all the last, so every cut keeps new ones.
+#[test]
+fn a_limited_rank_asks_room_for_the_rows_it_keeps() {
+    let inputs: Vec<_> = [0, 1]
+        .map(|stream| {
+            let batches = (0..400)
+                .map(move |b| batch(300, move |r| Some((2 * (b * 300 + r) + stream) as i64)));
+            row_stream(batches)
+        })
+        .into();
+    let run = |at_most| {
+        let window = Window {
+            column: 9,
+            function: WindowFunction::RowNumber,
+            partition: vec![REGION],
+            order: vec![sort(USER, true)],
+            at_most,
+        };
+        let steps = vec![CoordinatorStep::Window(vec![window])];
+        let program = encode_finalise_program(&rows_program(inputs.len(), steps));
+        let session = open_pool(R2, &program, inputs.len()).unwrap();
+        let mut asked = 0;
+        let grant = |plan: GrowPlan| {
+            asked += plan.extra_bytes;
+            true
+        };
+        let (out, _) = drive_pool_growing(session, &inputs, no_spill, grant).unwrap();
+        (sorted_cells(&out), asked)
+    };
+    let ((every, whole), (kept, cut)) = (run(None), run(Some(5)));
+    let first = |row: &Vec<String>| (1..=5).any(|rank| row.contains(&format!("9 i64 {rank}")));
+    assert_eq!(every.len(), 240_000);
+    assert_eq!(kept.len(), 3 * 5);
+    assert_eq!(kept, every.into_iter().filter(first).collect::<Vec<_>>());
+    assert!(8 * cut < whole, "{cut} of {whole}");
 }
 
 /// Sorted rows go to the sink a slot's worth at a time, each written before the next, and only

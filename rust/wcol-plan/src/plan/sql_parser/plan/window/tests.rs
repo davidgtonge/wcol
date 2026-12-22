@@ -106,6 +106,7 @@ fn a_row_query_gains_a_column_for_each_window() {
             function: WindowFunction::RowNumber,
             partition: vec![2],
             order: vec![key(1, true)],
+            at_most: None,
         }
     );
     let functions: Vec<_> = made[1..].iter().map(|w| w.function).collect();

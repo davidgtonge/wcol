@@ -317,6 +317,8 @@ pub struct Window<'a> {
     pub order: Vec<OrderItem<'a>>,
     /// `None` without a frame clause.
     pub frame: Option<WindowFrame>,
+    /// A rank's: the most of it the query's reader keeps ([`super::cut`]). None as written.
+    pub at_most: Option<u64>,
 }
 
 /// `ROWS` or `RANGE` `BETWEEN start AND end`; `start` alone ends at the current row.

@@ -407,6 +407,7 @@ fn a_window_is_sent_the_columns_it_reads() {
         function: WindowFunction::RowNumber,
         partition,
         order,
+        at_most: None,
     };
     let sent = |windows, project| {
         let shape = Shape::Rows {

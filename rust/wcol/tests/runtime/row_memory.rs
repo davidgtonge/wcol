@@ -16,6 +16,7 @@ use jobs::{hits_subset_path, table_answer, FileRun};
 use serde_json::{Map, Value};
 use wcol::native_job::{footer, json_body, plan, run_job, run_job_on, task_kind, GraphRun, Out};
 use wcol::run_native::{run_native, Executor, Order, Source, Threads};
+use wcol_data::error::ErrorClass;
 use wcol_plan::plan::job_plan::PlanRequest;
 use wcol_plan::plan::ExecutionPlan;
 
@@ -150,6 +151,43 @@ fn a_merged_step_holds_its_parquet_sink_within_its_floor() {
         rows(every_group),
         rows("SELECT COUNT(DISTINCT WatchID) FROM hits")
     );
+}
+
+/// Queries that keep the first rows of each partition. Their window tasks drop the others as
+/// they come, so they run within a budget that refuses the same window under a filter that says
+/// as much but is no bound, and answer as it does with no limit.
+#[test]
+fn a_bounded_rank_holds_the_rows_it_keeps() {
+    const BUDGET: u64 = 128 << 20;
+    for (rank, order) in [
+        ("ROW_NUMBER", "EventTime DESC, WatchID"),
+        ("RANK", "EventTime DESC"),
+        ("DENSE_RANK", "EventTime DESC"),
+    ] {
+        let within = |filter: &str, budget| {
+            let run = FileRun {
+                table: "hits",
+                types: &[],
+                batch_rows: BATCH_ROWS,
+                nodes: 1,
+                executor: Executor::Single(Order::Tiers),
+                budget,
+                hash_reducers: None,
+            };
+            let sql = format!(
+                "SELECT RegionID, URL, Referer, rn FROM (SELECT RegionID, URL, Referer, \
+                 {rank}() OVER (PARTITION BY RegionID ORDER BY {order}) AS rn FROM hits) t \
+                 WHERE {filter} ORDER BY RegionID, rn, URL, Referer"
+            );
+            table_answer(&hits_subset_path(), &sql, &run)
+        };
+        let rows = |json: String| serde_json::from_str::<Value>(&json).unwrap()["rows"].clone();
+        let (bound, no_bound) = ("rn <= 3", "(rn <= 3 OR rn <= 2)");
+        let kept = within(bound, Some(BUDGET)).unwrap_or_else(|why| panic!("{rank}: {why:?}"));
+        assert_eq!(rows(kept), rows(within(no_bound, None).unwrap()), "{rank}");
+        let refused = within(no_bound, Some(BUDGET)).unwrap_err();
+        assert_eq!(refused.class(), ErrorClass::Refused, "{rank}: {refused:?}");
+    }
 }
 
 /// Two randomized ClickBench queries over windows. A window task holds its partitions' rows

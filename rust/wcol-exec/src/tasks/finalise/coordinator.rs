@@ -13,8 +13,8 @@ use crate::program::types::{SortKey, Window};
 #[cfg(feature = "coordinator")]
 use crate::tasks::finalise::json::{push_result_columns, read_result_columns, ResultColumn};
 
-/// 2: each export column says whether it is a DATE, and each result column how it prints.
-const COORDINATOR_WIRE_VERSION: u8 = 2;
+/// 3: each window says what its rank may be at most.
+const COORDINATOR_WIRE_VERSION: u8 = 3;
 
 /// One column of a coordinator Parquet sink, in output order.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -224,7 +224,8 @@ mod tests {
         assert!(decode_coordinator_steps(&steps).is_err());
     }
 
-    /// Each window function crosses the wire whole, a LEAD's offset and a LAG's negative one.
+    /// Each window function crosses the wire whole, a LEAD's offset and a LAG's negative one, and
+    /// a rank's limit.
     #[test]
     fn a_window_step_round_trips() {
         use crate::program::types::{AggKind, Frame, SortTarget, WindowFunction};
@@ -237,8 +238,13 @@ mod tests {
                 descending: true,
                 nulls_first: false,
             }],
+            at_most: None,
         };
         let steps = vec![CoordinatorStep::Window(vec![
+            Window {
+                at_most: Some(3),
+                ..window(6, WindowFunction::Rank)
+            },
             window(7, WindowFunction::Shift { column: 3, by: -2 }),
             window(8, WindowFunction::Shift { column: 4, by: 1 }),
             window(

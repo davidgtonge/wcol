@@ -428,7 +428,7 @@ fn reserve(
                     asks: floor.bytes / memory::SCAN_ASKS,
                     ..floor
                 },
-                TaskProgram::Reducer(_) | TaskProgram::Finaliser(_) => floor,
+                TaskProgram::Reducer(_) | TaskProgram::Finaliser(_) | TaskProgram::Join(_) => floor,
             })
             .map_err(opened(at))
     };

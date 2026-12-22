@@ -172,11 +172,14 @@ async function verifiedOutputs(bucket: R2OutputBucket, outputs: ReadonlyMap<numb
 /**
  * The run that earlier attempts' outputs make up, when they hold every sink of a Parquet graph
  * and are still in R2 at their recorded size: the attempt commits them, through the same
- * finish, rather than running the graph again.
+ * finish, rather than running the graph again. A job of steps always runs again.
  */
 async function survivingRun(ctx: GraphJobContext, jobId: string, prepared: Prepared): Promise<GraphRun | undefined> {
   const { graph, plan } = prepared;
   if (!graph || plan.kind !== "parquet") return undefined;
+  // `graph` is a job of steps' first, and its outputs are its last graph's, numbered as that
+  // one's tasks: the first's sinks among them do not say that every file is there.
+  if (plan.step) return undefined;
   const bucket = r2Bucket(ctx.env, plan.bucket);
   const survivors = await verifiedOutputs(bucket, await durableOutputs(ctx, jobId, graph, bucket));
   if (sinksToReplay(graph, new Set(survivors.keys())).length > 0) return undefined;

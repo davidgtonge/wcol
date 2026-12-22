@@ -202,7 +202,7 @@ fn export_plan(
     exec
 }
 
-fn root_limit_fetch(exec: &ExecutionPlan) -> u64 {
+fn root_steps(exec: &ExecutionPlan) -> Vec<CoordinatorStep> {
     let ExecutionPlan::Graph {
         tasks,
         root_task_id,
@@ -215,8 +215,11 @@ fn root_limit_fetch(exec: &ExecutionPlan) -> u64 {
     let TaskProgram::Finaliser(finaliser) = root.program.clone() else {
         panic!("the root is a finaliser");
     };
-    finaliser
-        .steps
+    finaliser.steps
+}
+
+fn root_limit_fetch(exec: &ExecutionPlan) -> u64 {
+    root_steps(exec)
         .into_iter()
         .find_map(|step| match step {
             CoordinatorStep::Limit { fetch, .. } => fetch,
@@ -245,6 +248,25 @@ fn json_row_cap_keeps_one_extra_row_and_respects_sql_limit() {
         result_json(&exec, &columns, &out[0], row_cap).unwrap(),
         r#"{"columns":["d","c"],"rows":[[0,188],[1,188]],"truncated":true}"#
     );
+
+    // No cap: the plan asks for every row, and reserves nothing to pick among them.
+    let uncapped = capped.replace(r#""rowCap":2"#, r#""rowCap":0"#);
+    let JobPlan::Json {
+        exec,
+        columns,
+        row_cap,
+        ..
+    } = job(&uncapped, &[&file], 4)
+    else {
+        panic!("expected json");
+    };
+    assert!(!root_steps(&exec)
+        .iter()
+        .any(|step| matches!(step, CoordinatorStep::Limit { .. })));
+    let (_, out) = run_graph(&file, &exec);
+    let all = result_json(&exec, &columns, &out[0], row_cap).unwrap();
+    assert!(all.starts_with(r#"{"columns":["d","c"],"rows":[[0,188],[1,188],["#));
+    assert!(!all.contains("truncated"));
 
     let limited = r#"{"sources":{"t":{"key":"http://x/t.parquet"}},"sql":"SELECT d FROM t ORDER BY d LIMIT 1","output":{"format":"json","rowCap":1000}}"#;
     let JobPlan::Json { exec, .. } = job(limited, &[&file], 1) else {

@@ -99,13 +99,8 @@ pub(crate) fn plan_join(
     let metadata = joined_metadata(&tables, widths);
     let joined = &split.joined;
     let (shape, group_bytes) = join_shape(joined, &metadata, tasks as usize, rows[probe], config)?;
-    if matches!(
-        shape,
-        Shape::Parts { .. } | Shape::HashWindows { .. } | Shape::RangeSort { .. }
-    ) {
-        return Err(refused(
-            "a JOIN whose rows are written as Parquet, or windowed or sorted by partition",
-        ));
+    if matches!(shape, Shape::Parts { .. } | Shape::RangeSort { .. }) {
+        return Err(refused("a JOIN whose rows are written as Parquet"));
     }
     let plan = ScanPlan {
         shape,

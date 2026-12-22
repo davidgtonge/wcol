@@ -60,6 +60,23 @@ export type Committed = { kind: "superseded" } | { kind: "json"; text: string } 
 
 export const SUPERSEDED: Committed = { kind: "superseded" };
 
+/** Let `stored`, the write of a JSON answer to `key`, finish on its own; `readResult` waits for it. */
+function storeInBackground(ctx: GraphJobContext, key: string, stored: Promise<unknown>): void {
+  const storing = stored
+    .catch((error: unknown) => console.warn(JSON.stringify({ event: "result_not_stored", key, error: String(error) })))
+    .finally(() => ctx.storing.delete(key));
+  ctx.storing.set(key, storing);
+  ctx.waitUntil(storing);
+}
+
+/** A completed job's JSON answer from R2; `undefined` when it has none there, or no longer. */
+export async function readResult(ctx: GraphJobContext, { state, resultKey }: GraphJobRecord): Promise<unknown> {
+  if (state !== "completed" || !resultKey || !ctx.env.OUTPUT) return undefined;
+  await ctx.storing.get(resultKey);
+  const body = await ctx.env.OUTPUT.get(resultKey);
+  return body && body.body !== null ? JSON.parse(await body.text()) : undefined;
+}
+
 export async function finishPrepared(
   ctx: GraphJobContext,
   job: GraphJobRecord,
@@ -78,12 +95,15 @@ export async function finishPrepared(
     if (text === undefined) throw new Error("json job execution returned no result");
     // Named by attempt: it is written before the fenced commit, which a newer attempt may win.
     const key = `_jobs/${job.jobId}/a${attempt}/result.json`;
-    if (!sync) await outputBucket(ctx.env).put(key, text);
+    const stored = outputBucket(ctx.env).put(key, text);
+    // A request that answers the rows itself does not wait for them to be stored.
+    if (sync) storeInBackground(ctx, key, stored);
+    else await stored;
     const committed = await updateAttempt(ctx, job.jobId, attempt, (record) => {
       record.state = "completed";
       delete record.error;
       delete record.errorClass;
-      if (!sync) record.resultKey = key;
+      record.resultKey = key;
       record.leaseUntil = 0;
     });
     if (!committed) return SUPERSEDED;

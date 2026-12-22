@@ -2653,39 +2653,56 @@ fn a_threaded_run_fails_with_reads_in_flight() {
     }
 }
 
-/// A panic as a worker ends its task, here in its sink's flush, fails the run with the panic's
-/// message, rather than leaving the other threads waiting on the task for ever.
-#[test]
-fn a_panic_as_a_task_ends_fails_the_run_with_its_message() {
-    #[derive(Debug)]
-    struct PanicsAtFlush;
-    impl std::io::Write for PanicsAtFlush {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            panic!("the flush gave way")
+/// A sink that panics as a step writes to it, or as its task ends and flushes it.
+#[derive(Clone, Copy, Debug)]
+enum PanicsAt {
+    Write,
+    Flush,
+}
+
+impl std::io::Write for PanicsAt {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        match self {
+            PanicsAt::Write => panic!("the write gave way"),
+            PanicsAt::Flush => Ok(bytes.len()),
         }
     }
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            PanicsAt::Write => Ok(()),
+            PanicsAt::Flush => panic!("the flush gave way"),
+        }
+    }
+}
+
+/// A run into `sink` fails with `message`, as any task's error does, rather than leaving the
+/// other threads waiting on a task that never ends.
+fn assert_a_panic_fails_the_run(sink: PanicsAt, message: &str) {
     let file = fixture();
     let sql = "SELECT d, COUNT(*) AS c, SUM(p) AS s FROM t GROUP BY d";
     let JobPlan::Json { exec, .. } = json_job(&file, sql, 3, r#","hashReducers":2"#) else {
         panic!("expected json");
     };
     for threads in thread_counts() {
-        match run_native(&exec, &[Source::Memory(&file)], threads, u64::MAX, |_| {
-            PanicsAtFlush
-        }) {
+        match run_native(&exec, &[Source::Memory(&file)], threads, u64::MAX, |_| sink) {
             Err(NativeError::Task { error, .. }) => {
-                assert_eq!(
-                    error.as_str(),
-                    "panicked: the flush gave way",
-                    "{threads:?}"
-                )
+                assert_eq!(error.as_str(), message, "{threads:?}")
             }
             other => panic!("{threads:?}: {other:?}"),
         }
     }
+}
+
+/// A panic in a task's step.
+#[test]
+fn a_panic_on_a_worker_fails_the_run_with_its_message() {
+    assert_a_panic_fails_the_run(PanicsAt::Write, "panicked: the write gave way");
+}
+
+/// A panic as a worker ends its task, after its last step.
+#[test]
+fn a_panic_as_a_task_ends_fails_the_run_with_its_message() {
+    assert_a_panic_fails_the_run(PanicsAt::Flush, "panicked: the flush gave way");
 }
 
 /// A thread the OS refuses fails the run, rather than leaving those already started waiting for

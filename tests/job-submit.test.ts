@@ -18,9 +18,9 @@ installCoordinatorWasm(instantiateCoordinatorWasm);
 
 /**
  * One R2 object, `flat.parquet`, with an etag; other writes are kept and read back, except
- * those `failPut` fails.
+ * those `failPut` fails, once it says so.
  */
-function bucket(failPut: (key: string) => boolean = () => false) {
+function bucket(failPut: (key: string) => boolean | Promise<boolean> = () => false) {
   const objects = new Map<string, Uint8Array>([["flat.parquet", flat]]);
   const read = (bytes: Uint8Array) => ({
     body: new Uint8Array(),
@@ -41,7 +41,7 @@ function bucket(failPut: (key: string) => boolean = () => false) {
       return read(range ? bytes.subarray(range.offset, range.offset + range.length) : bytes);
     },
     async put(key: string, value: string | Uint8Array) {
-      if (failPut(key)) throw new Error(`R2 refused ${key}`);
+      if (await failPut(key)) throw new Error(`R2 refused ${key}`);
       objects.set(key, typeof value === "string" ? new TextEncoder().encode(value) : value);
       return { etag: "v1" };
     },
@@ -97,6 +97,7 @@ function supersededContext(): GraphJobContext {
     },
     work: new Map(),
     live: new Map(),
+    storing: new Map(),
     liveness: new Map(),
     wasm: objectWasm(createCoordinatorWasm),
     settings: jobSettings({}),
@@ -109,7 +110,7 @@ function supersededContext(): GraphJobContext {
  */
 function coordinator(
   env: Record<string, string>,
-  faults: { put?: (key: string) => boolean; store?: (value: unknown) => boolean } = {},
+  faults: { put?: (key: string) => boolean | Promise<boolean>; store?: (value: unknown) => boolean } = {},
 ) {
   const rows = new Map<string, unknown>();
   const store = {
@@ -190,6 +191,20 @@ describe("job submission", () => {
     const text = await response.text();
     assert.equal(response.status, 500, text);
     assert.match(JSON.parse(text).error, /recovery artefacts not written: R2 refused/, text);
+  });
+
+  it("answers a repeated request with the first one's rows, which that one did not wait to store", async () => {
+    let store: (failed: boolean) => void = () => undefined;
+    const held = new Promise<boolean>((resolve) => (store = resolve));
+    const jobs = coordinator({}, { put: (key) => key.endsWith("/result.json") && held });
+    const first = (await (await jobs.fetch(countJob("twice"))).json()) as { rows: unknown[][] };
+    assert.deepEqual(first.rows, [[4]]);
+    const again = jobs.fetch(countJob("twice"));
+    store(false);
+    const second = (await (await again).json()) as { state: string; idempotent: boolean; result?: { rows: unknown[][] } };
+    assert.equal(second.idempotent, true);
+    assert.equal(second.state, "completed");
+    assert.deepEqual(second.result?.rows, first.rows);
   });
 
   it("answers a superseded request with where its job stands", async () => {

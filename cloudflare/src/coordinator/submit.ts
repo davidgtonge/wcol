@@ -29,7 +29,7 @@ import {
   writeImmutable,
 } from "./plan.ts";
 import { finishPublication, publicationOf } from "./publish.ts";
-import { type Committed, finishPrepared, SUPERSEDED } from "./finish.ts";
+import { type Committed, finishPrepared, readResult, SUPERSEDED } from "./finish.ts";
 import { recordFailure, updateAttempt } from "./ledger.ts";
 import { startRenewal } from "./renewal.ts";
 import { type GraphRun, runPrepared } from "./run.ts";
@@ -538,13 +538,8 @@ export async function graphJobStatus(
   const alarmAt = await ctx.getAlarm();
   if (shouldArmAlarm(record, alarmAt, Date.now())) await arm(ctx);
   const timing = await readAttemptTiming(ctx, jobId);
-  if (record.state === "completed" && record.resultKey && ctx.env.OUTPUT) {
-    const body = await ctx.env.OUTPUT.get(record.resultKey);
-    if (body && body.body !== null) {
-      return { ...record, result: JSON.parse(await body.text()), ...timing };
-    }
-  }
-  return { ...record, ...timing };
+  const result = await readResult(ctx, record);
+  return { ...record, ...(result === undefined ? {} : { result }), ...timing };
 }
 
 export async function isGraphJob(ctx: GraphJobContext, jobId: string): Promise<boolean> {

@@ -2,6 +2,8 @@
 //! run's put and read, and a growth's bytes. The runs themselves are the reducer's
 //! (`wcol-aggregate/src/spill.rs`).
 
+use wcol_data::error::{ErrorClass, WcolError, WcolResult};
+
 pub const SPILL_OP_RUN_PUT: u8 = 5;
 pub const SPILL_OP_RUN_COMMIT: u8 = 6;
 pub const SPILL_OP_RUN_READ: u8 = 7;
@@ -76,15 +78,18 @@ impl Room {
     }
 
     /// The host granted the growth asked for, or refused it, which fails the task.
-    pub(crate) fn answer(&mut self, ok: bool) -> Result<(), String> {
+    pub(crate) fn answer(&mut self, ok: bool) -> WcolResult<()> {
         let (extra, _) = self
             .asking
             .take()
             .ok_or("a growth answered with none asked for")?;
         if !ok {
-            return Err(format!(
-                "the host refused {extra} more bytes for the rows the task keeps, past its {}",
-                self.bytes
+            return Err(WcolError::new(
+                ErrorClass::Refused,
+                format!(
+                    "the host refused {extra} more bytes for the rows the task keeps, past its {}",
+                    self.bytes
+                ),
             ));
         }
         self.bytes = self.bytes.saturating_add(extra);

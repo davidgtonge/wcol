@@ -10,6 +10,7 @@ use std::cmp::Ordering;
 
 use wcol_data::catalog::CatalogColumn;
 use wcol_data::date::{civil_from_days, days_from_civil};
+use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_data::mask::is_set;
 use wcol_data::{Entries, EntryKind, FloatValues, IntValues, WcolBatch, WcolColumn};
 use wcol_parquet::physical_type;
@@ -131,13 +132,13 @@ impl Number {
         batch: &WcolBatch<'_>,
         selected: Option<&[u32]>,
         nulls: &mut [u8],
-    ) -> Result<(), String> {
+    ) -> WcolResult<()> {
         let rows = batch.row_count;
         let [first, second] = self.operands.map(|at| at.map(|at| read_column(batch, at)));
         let (first, second) = (first.ok_or("no operand")??, second.transpose()?);
         let nulls = &mut nulls[..rows];
         let kept = |row: usize| selected.is_none_or(|words| is_set(words, row));
-        let needs = || format!("computed column {id} needs numbers");
+        let needs = || WcolError::from(format!("computed column {id} needs numbers"));
         // An integer constant's width is the narrowest that holds it.
         let width = |at: usize, width: Width| match self.constants[at] {
             Some(value) if INT32.contains(&value) => INT32,
@@ -259,8 +260,9 @@ impl Number {
             (Read::Ints(_), Rows::Float(_)) => return Err(needs()),
         };
         failure.map_or(Ok(()), |row| {
-            Err(format!(
-                "computed column {id} overflows its type at row {row}"
+            Err(WcolError::new(
+                ErrorClass::BadInput,
+                format!("computed column {id} overflows its type at row {row}"),
             ))
         })
     }

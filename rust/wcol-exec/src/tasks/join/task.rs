@@ -253,7 +253,7 @@ impl JoinTask {
     /// The host granted the growth asked for, or refused it, which fails the task.
     pub fn grown(&mut self, ok: bool) -> WcolResult<()> {
         match self.room.asking() {
-            Some(_) => Ok(self.room.answer(ok)?),
+            Some(_) => self.room.answer(ok),
             None => self.output.grown(ok),
         }
     }

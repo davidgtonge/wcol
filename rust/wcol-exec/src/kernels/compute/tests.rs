@@ -1,5 +1,6 @@
 use super::*;
 use crate::program::compute::ArithOp;
+use wcol_data::error::ErrorClass;
 use wcol_data::{utf8_span, DictionaryValues, Entry};
 
 /// Batches of up to `batch_rows` rows, of text and dictionaries far within their room.
@@ -215,7 +216,8 @@ fn an_overflow_fails_only_on_a_kept_row() {
     let mut computing = Computing::open(&exprs, &[], |id| id < 3, limits(4)).unwrap();
     // Row 0 overflows INT32; row 2 would, but it is NULL.
     let error = computing.fill(&batch, None).unwrap_err();
-    assert!(error.contains("row 0"), "{error}");
+    assert!(error.as_str().contains("row 0"), "{error}");
+    assert_eq!(error.class(), ErrorClass::BadInput);
     computing.fill(&batch, Some(&[0b1110])).unwrap();
     let sums = computing.with(&batch, |lent| Ok(ints(&lent.columns[4])));
     assert_eq!(sums.unwrap()[1..], [Some(4), None, Some(0)]);
@@ -297,7 +299,7 @@ fn a_minute_past_int64_fails_and_a_wide_integer_widens() {
     let mut computing = Computing::open(&exprs, &[], |id| id < 3, limits(4)).unwrap();
     let error = computing.fill(&batch, None).unwrap_err();
     assert!(
-        error.contains("column 9 overflows its type at row 0"),
+        (error.as_str()).contains("column 9 overflows its type at row 0"),
         "{error}"
     );
     computing.fill(&batch, Some(&[0b1110])).unwrap();

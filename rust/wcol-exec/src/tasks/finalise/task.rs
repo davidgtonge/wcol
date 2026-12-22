@@ -65,9 +65,12 @@ impl From<FinaliseError> for WcolError {
             FinaliseError::Rows(why) | FinaliseError::Tail(why) => return why.context("finaliser"),
             FinaliseError::Unsupported(ref why) => why.class(),
             FinaliseError::Stream(ref why) => reduce::stream_class(why),
+            FinaliseError::Values(ValuesError::Aggregate(ref why)) => reduce::aggregate_class(why),
             FinaliseError::StreamOfPairs
             | FinaliseError::StreamSortsOrLimits
-            | FinaliseError::Values(_) => ErrorClass::Bug,
+            | FinaliseError::Values(ValuesError::Frame(_) | ValuesError::Batch(_)) => {
+                ErrorClass::Bug
+            }
         };
         WcolError::new(class, format!("finaliser: {e:?}"))
     }
@@ -412,9 +415,7 @@ impl Merge {
 
     /// The host granted the growth asked for, or refused it, which fails the task.
     pub(crate) fn grown(&mut self, ok: bool) -> Result<(), FinaliseError> {
-        self.room
-            .answer(ok)
-            .map_err(|why| FinaliseError::Values(ValuesError::Refused(why)))
+        self.room.answer(ok).map_err(FinaliseError::tail)
     }
 }
 

@@ -1,7 +1,8 @@
 name = "wcol-node"
 main = "dist/node-worker.js"
 compatibility_date = "2026-01-01"
-compatibility_flags = ["durable_object_io_tasks_prevent_eviction"]
+# `enhanced_error_serialization`: an error thrown over RPC keeps its class (`src/runtime/error-class.ts`).
+compatibility_flags = ["durable_object_io_tasks_prevent_eviction", "enhanced_error_serialization"]
 
 [limits]
 cpu_ms = 120000

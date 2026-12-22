@@ -20,7 +20,7 @@ use crate::plan::query_dispatch::{
 };
 use crate::plan::result::row_frames;
 use crate::plan::sql_parser::{
-    plan_lowered, subquery, Answer, Expr, Inlined, Names, Nesting, Source, Value,
+    one_value, plan_lowered, subquery, Answer, Expr, Inlined, Names, Nesting, Source, Value,
 };
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_data::{Entry, OwnedWcolBatch, RowBatchWcsIngress};
@@ -319,11 +319,10 @@ pub fn one_row(
         let Expr::Subquery(subquery) = &item.expr else {
             return Err(refused("a SELECT without FROM of other than subqueries"));
         };
-        let value = match answers.get(subquery.id) {
-            Some(Answer::Values(values)) if values.len() <= 1 => values.first(),
-            _ => return Err("a subquery used as a value has more than one row".into()),
+        let Some(Answer::Values(values)) = answers.get(subquery.id) else {
+            return Err("a subquery used as a value has no answer".into());
         };
-        match value {
+        match one_value(values).map_err(sql_error)? {
             Some(Value::Int(value)) => batch.push_i64_column(column, vec![*value], vec![1]),
             Some(Value::Float { text, negative }) => {
                 let value: f64 = text.parse().map_err(|_| "a subquery's float")?;
@@ -348,4 +347,19 @@ pub fn one_row(
 
 fn refused(why: impl Into<String>) -> WcolError {
     WcolError::new(ErrorClass::Refused, why.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// More than one row for a value is the request's mistake without FROM, as it is with one.
+    #[test]
+    fn a_value_of_more_than_one_row_is_bad_input() {
+        let sql = "SELECT (SELECT a FROM t) AS a";
+        let row = |values| one_row(sql, &[Answer::Values(values)]);
+        assert!(matches!(row(vec![Value::Int(1)]), Ok(Some(_))));
+        let error = row(vec![Value::Int(1), Value::Int(2)]).unwrap_err();
+        assert_eq!(error.class(), ErrorClass::BadInput, "{error}");
+    }
 }

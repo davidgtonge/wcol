@@ -263,6 +263,37 @@ fn parquet_encode_writes_chunk_min_max() {
     assert_eq!(got, expect);
 }
 
+/// A file's footer grows with its row groups and columns. Its limit was 1 MiB, which an export
+/// of hits' 105 columns met at its last step, after about 140 row groups.
+#[test]
+fn a_wide_files_footer_passes_one_mebibyte() {
+    const COLUMNS: usize = 105;
+    const ROWS: usize = 200;
+    let columns = (0..COLUMNS)
+        .flat_map(|column| int64(&format!("column_{column}"), false))
+        .collect();
+    let config = ParquetEncodeConfig {
+        max_row_group_rows: 1,
+        max_row_groups: ROWS,
+    };
+    let mut encode = ParquetEncode::open_typed(columns, config).unwrap();
+    let mut batch = OwnedWcolBatch::empty();
+    for column in 0..COLUMNS {
+        batch.push_i64_column(column as u32, (0..ROWS as i64).collect(), vec![1; ROWS]);
+    }
+    batch.set_row_count(ROWS).unwrap();
+    encode.push_rows(&batch).unwrap();
+    encode.finish_file().unwrap();
+    let mut file = Vec::new();
+    encode.take_output(&mut file);
+    let tail = file.last_chunk().unwrap();
+    let range = footer_range(file.len() as u64, tail).unwrap();
+    assert!(range.end - range.start > 1 << 20, "{range:?}");
+    let footer = &file[range.start as usize..range.end as usize];
+    let plan = plan_footer(footer, file.len() as u64).unwrap();
+    assert_eq!(plan.chunks.len(), ROWS * COLUMNS);
+}
+
 #[test]
 fn parquet_encode_memory_budget_fixed_at_open() {
     let enc = ParquetEncode::open_typed(

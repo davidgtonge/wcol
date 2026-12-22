@@ -316,6 +316,17 @@ fn link<'e, 'a>(expr: &'e Expr<'a>) -> Option<(Link<'e, 'a>, &'e Expr<'a>)> {
     }
 }
 
+/// The one value of a subquery used as a value, `None` of no row: more are the query's mistake.
+pub fn one_value<T>(values: &[T]) -> Result<Option<&T>, PlanError> {
+    match values {
+        [] => Ok(None),
+        [value] => Ok(Some(value)),
+        _ => Err(PlanError::Invalid(
+            "a subquery used as a value has more than one row",
+        )),
+    }
+}
+
 /// [`lower_expr`] of what is not a link of a chain.
 fn lower_term<'a>(expr: &Expr<'a>, names: Names<'_, 'a>) -> Result<Expr<'a>, PlanError> {
     let lower = |expr: &Expr<'a>| lower_expr(expr, names);
@@ -331,15 +342,9 @@ fn lower_term<'a>(expr: &Expr<'a>, names: Names<'_, 'a>) -> Result<Expr<'a>, Pla
         | Expr::Null
         | Expr::ColumnOr { .. } => expr.clone(),
         // A subquery not yet answered stays, for the planner to refuse.
-        Expr::Subquery(subquery) => match names.answer(subquery).as_deref() {
+        Expr::Subquery(subquery) => match names.answer(subquery) {
             None => expr.clone(),
-            Some([]) => Expr::Null,
-            Some([value]) => value.clone(),
-            Some(_) => {
-                return Err(PlanError::Invalid(
-                    "a subquery used as a value has more than one row",
-                ))
-            }
+            Some(values) => one_value(&values)?.cloned().unwrap_or(Expr::Null),
         },
         Expr::InQuery {
             left,

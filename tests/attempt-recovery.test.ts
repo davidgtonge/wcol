@@ -151,6 +151,7 @@ function coordinator(initial: GraphJobRecord) {
     wasm: { reset() {} },
     liveness: new Map(),
     live: new Map(),
+    storing: new Map(),
     work: new Map(),
     settings: jobSettings({}),
   } as unknown as GraphJobContext;

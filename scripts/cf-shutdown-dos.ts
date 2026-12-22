@@ -1,8 +1,8 @@
 /**
- * Abort + purge Durable Objects for recent (or listed) wcol jobs.
+ * Abort + purge the Durable Objects of the listed wcol jobs, or of every job with files in R2.
  *
- *   CF_ACCOUNT_ID=… WCOL_SHUTDOWN_SECRET=… npx tsx scripts/cf-shutdown-dos.ts
  *   WCOL_SHUTDOWN_SECRET=… npx tsx scripts/cf-shutdown-dos.ts k-abc…
+ *   CF_ACCOUNT_ID=… WCOL_SHUTDOWN_SECRET=… npx tsx scripts/cf-shutdown-dos.ts --all
  */
 
 import { JOB_ID, jobIdsUnder } from "../cloudflare/src/job-id.ts";
@@ -15,6 +15,15 @@ const BATCH = Number(process.env.WCOL_SHUTDOWN_BATCH ?? 4);
 if (!SECRET) {
   console.error("WCOL_SHUTDOWN_SECRET is required");
   process.exit(1);
+}
+
+/** The jobs `args` name. Every job is asked for by name: a mistyped id must not mean all of them. */
+async function jobsNamedBy(args: readonly string[]): Promise<string[]> {
+  if (args.length === 1 && args[0] === "--all") return discoverJobIds();
+  if (args.length === 0) throw new Error("name the jobs to purge, or pass --all for every job");
+  const unknown = args.filter((arg) => arg.startsWith("--") || !JOB_ID.test(arg));
+  if (unknown.length > 0) throw new Error(`not job ids: ${unknown.map((arg) => JSON.stringify(arg)).join(", ")}; nothing was purged`);
+  return [...args];
 }
 
 async function discoverJobIds(): Promise<string[]> {
@@ -48,8 +57,7 @@ async function shutdownBatch(jobIds: string[]): Promise<unknown> {
   return body;
 }
 
-const explicit = process.argv.slice(2).filter((arg) => JOB_ID.test(arg));
-const jobIds = explicit.length ? explicit : await discoverJobIds();
+const jobIds = await jobsNamedBy(process.argv.slice(2));
 console.log(JSON.stringify({ event: "discovered", jobCount: jobIds.length, jobIds }, null, 2));
 
 const summary = { batches: 0, aborted: 0, purged: 0, timedOut: 0, errors: 0, targets: 0 };

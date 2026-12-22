@@ -62,13 +62,8 @@ pub struct JoinTask {
     /// Probe batches decoded and not yet joined: those of the last slot read.
     probes: VecDeque<OwnedWcolBatch>,
     probe: Option<Probe>,
-    /// The joined batch lent to the output, which it may stop in and go on in.
-    joined: Option<OwnedWcolBatch>,
-    /// The probe row of each of `joined`'s rows while they are pairs `sift` has yet to sift;
-    /// `None` for rows kept whole: probe rows of no match.
-    paired: Option<Vec<usize>>,
-    /// The rows of `joined` the output took (mask words; all without), to go on by.
-    kept: Option<Vec<u32>>,
+    /// The batch lent to the output, which it may stop in and go on in.
+    joined: Option<Joined>,
     build_hashes: RowHashes,
     probe_hashes: RowHashes,
     computing: Option<Box<Computing>>,
@@ -95,27 +90,94 @@ enum Build {
     Table(BuildTable),
 }
 
-/// A probe batch being joined: each row's key and hash, where its chain walk stopped, and
-/// which rows a pair has matched.
+/// A probe batch being joined: each row's key and hash, which rows a pair has matched, and
+/// where the join of it stands.
 struct Probe {
     batch: OwnedWcolBatch,
     keys: Keys,
     /// Each row's hash; `None` for a key that matches nothing.
     hashes: Vec<Option<u64>>,
-    row: usize,
-    /// The row's chain position to go on from; `None` before its chain starts.
-    at: Option<u32>,
     matched: Vec<bool>,
-    /// Once every chain is walked, the next row to send if no pair matched it: a LEFT or
-    /// ANTI join's.
-    unmatched: Option<usize>,
+    phase: Phase,
+}
+
+/// What of a probe batch comes next.
+#[derive(Clone, Copy)]
+enum Phase {
+    /// The pairs of `row`, from chain position `at` on, or from its chain's start.
+    Pairs {
+        row: usize,
+        at: Option<u32>,
+    },
+    /// Every chain is walked: `row`, if no pair matched it, a LEFT or ANTI join's.
+    Unmatched {
+        row: usize,
+    },
+    Done,
+}
+
+/// Rows of the probe side, each with one of the table's.
+#[derive(Default)]
+struct Pairs {
+    probe: Vec<usize>,
+    build: Vec<usize>,
 }
 
 impl Probe {
-    fn next_row(&mut self) {
-        self.row += 1;
-        self.at = None;
+    /// At most `most` pairs of equal keys of `kind`'s join, from `row`'s chain position `at` on,
+    /// and what comes after them. Where every pair is a match (`exact`, no residual), one is all
+    /// a SEMI or ANTI join needs of a row.
+    fn pairs(
+        &self,
+        table: &BuildTable,
+        kind: JoinKind,
+        exact: bool,
+        (mut row, mut at): (usize, Option<u32>),
+        most: usize,
+    ) -> (Pairs, Phase) {
+        let once = matches!(kind, JoinKind::Semi | JoinKind::Anti);
+        let mut pairs = Pairs::default();
+        while row < self.hashes.len() && pairs.probe.len() < most {
+            let hash = self.hashes[row].filter(|_| !(once && self.matched[row]));
+            let next = hash.and_then(|hash| {
+                let from = at.unwrap_or_else(|| table.start(hash));
+                table.next_match(from, hash, self.keys.get(row))
+            });
+            if let Some((build, _)) = next {
+                pairs.probe.push(row);
+                pairs.build.push(build as usize);
+            }
+            match next {
+                Some((_, after)) if !(once && exact) => at = Some(after),
+                _ => (row, at) = (row + 1, None),
+            }
+        }
+        let phase = match kind {
+            _ if row < self.hashes.len() => Phase::Pairs { row, at },
+            JoinKind::Left | JoinKind::Anti => Phase::Unmatched { row: 0 },
+            JoinKind::Inner | JoinKind::Semi => Phase::Done,
+        };
+        (pairs, phase)
     }
+
+    /// At most `most` rows from `row` on that no pair matched, each with `null_row`, and what
+    /// comes after them.
+    fn unmatched(&self, row: usize, null_row: usize, most: usize) -> (Pairs, Phase) {
+        let unmatched = (row..self.matched.len()).filter(|&row| !self.matched[row]);
+        let probe: Vec<usize> = unmatched.take(most).collect();
+        let phase = match probe.last() {
+            Some(last) if probe.len() == most => Phase::Unmatched { row: last + 1 },
+            _ => Phase::Done,
+        };
+        let build = vec![null_row; probe.len()];
+        (Pairs { probe, build }, phase)
+    }
+}
+
+/// A batch of joined rows, and which of them the output takes (mask words; all without).
+struct Joined {
+    rows: OwnedWcolBatch,
+    kept: Option<Vec<u32>>,
 }
 
 /// What a join gives the columns it computes: its joined batches, of the probe side's
@@ -177,8 +239,6 @@ impl JoinTask {
             probes: VecDeque::new(),
             probe: None,
             joined: None,
-            paired: None,
-            kept: None,
             computing,
             residual,
             filter,
@@ -207,8 +267,7 @@ impl JoinTask {
             return Ok(JoinAction::Grow);
         }
         if self.output.holding() {
-            self.offer(true)?;
-            return Ok(JoinAction::Progress);
+            return self.resume().map(|()| JoinAction::Progress);
         }
         if self.ended {
             return Ok(JoinAction::Finished);
@@ -298,7 +357,7 @@ impl JoinTask {
         let mut views = emptied_views(mem::take(room));
         let written = match (output.needs_rows(port), joined.as_ref()) {
             (true, Some(joined)) => {
-                let view = joined.view_with(&mut views);
+                let view = joined.rows.view_with(&mut views);
                 with_computed(&view, computing, |view| output.write(port, out, Some(view)))
             }
             _ => output.write(port, out, None),
@@ -386,9 +445,7 @@ impl JoinTask {
             batch,
             keys,
             hashes,
-            row: 0,
-            at: None,
-            unmatched: None,
+            phase: Phase::Pairs { row: 0, at: None },
         }))
     }
 
@@ -399,83 +456,51 @@ impl JoinTask {
         let (Some(probe), Build::Table(table)) = (self.probe.as_mut(), &self.build) else {
             return Err("a probe with no table".into());
         };
-        let rows = probe.batch.row_count();
-        let once = matches!(self.kind, JoinKind::Semi | JoinKind::Anti);
-        let (mut probe_rows, mut build_rows) = (Vec::new(), Vec::new());
-        let paired = probe.unmatched.is_none();
-        match probe.unmatched.as_mut() {
-            None => {
-                while probe.row < rows && probe_rows.len() < self.batch_rows {
-                    let row = probe.row;
-                    let hash = match probe.hashes[row] {
-                        Some(hash) if !(once && probe.matched[row]) => hash,
-                        _ => {
-                            probe.next_row();
-                            continue;
-                        }
-                    };
-                    let at = probe.at.unwrap_or_else(|| table.start(hash));
-                    let Some((build, after)) = table.next_match(at, hash, probe.keys.get(row))
-                    else {
-                        probe.next_row();
-                        continue;
-                    };
-                    probe_rows.push(row);
-                    build_rows.push(build as usize);
-                    probe.at = Some(after);
-                    // Without a residual every pair matches: one is all SEMI and ANTI need.
-                    if once && self.residual.is_none() {
-                        probe.next_row();
-                    }
-                }
-                if probe.row >= rows && matches!(self.kind, JoinKind::Left | JoinKind::Anti) {
-                    probe.unmatched = Some(0);
-                }
+        let exact = self.residual.is_none();
+        let (pairs, to_sift) = match probe.phase {
+            Phase::Pairs { row, at } => {
+                let (pairs, phase) =
+                    probe.pairs(table, self.kind, exact, (row, at), self.batch_rows);
+                probe.phase = phase;
+                (pairs, true)
             }
-            Some(next) => {
-                while *next < rows && probe_rows.len() < self.batch_rows {
-                    if !probe.matched[*next] {
-                        probe_rows.push(*next);
-                        build_rows.push(table.null_row());
-                    }
-                    *next += 1;
-                }
+            Phase::Unmatched { row } => {
+                let (pairs, phase) = probe.unmatched(row, table.null_row(), self.batch_rows);
+                probe.phase = phase;
+                (pairs, false)
             }
-        }
-        let done = probe
-            .unmatched
-            .map_or(probe.row >= rows, |next| next >= rows);
-        let existence = paired && self.kind == JoinKind::Anti && self.residual.is_none();
-        if existence {
+            Phase::Done => {
+                self.probe = None;
+                return Ok(());
+            }
+        };
+        if to_sift && self.kind == JoinKind::Anti && exact {
             // Nothing of a pair is sent: that it exists is all.
-            probe_rows.iter().for_each(|&row| probe.matched[row] = true);
-        } else if !probe_rows.is_empty() {
-            let mut views = Vec::new();
-            let mut joined = OwnedWcolBatch::empty();
-            joined.refill_from(&probe.batch.view_with(&mut views), &probe_rows)?;
-            let mut views = Vec::new();
-            let mut build = OwnedWcolBatch::empty();
-            build.refill_from(&table.rows().view_with(&mut views), &build_rows)?;
-            joined.append_columns(build)?;
-            self.joined = Some(joined);
-            self.paired = paired.then_some(probe_rows);
-            self.offer(false)?;
+            pairs
+                .probe
+                .iter()
+                .for_each(|&row| probe.matched[row] = true);
+            return Ok(());
         }
-        if done {
-            self.probe = None;
+        if pairs.probe.is_empty() {
+            return Ok(());
         }
-        Ok(())
+        let mut views = Vec::new();
+        let mut rows = OwnedWcolBatch::empty();
+        rows.refill_from(&probe.batch.view_with(&mut views), &pairs.probe)?;
+        let mut views = Vec::new();
+        let mut build = OwnedWcolBatch::empty();
+        build.refill_from(&table.rows().view_with(&mut views), &pairs.build)?;
+        rows.append_columns(build)?;
+        self.offer(rows, to_sift.then_some(&pairs.probe))
     }
 
-    /// The joined batch to the output: the rows `sift` keeps of its pairs (all of rows kept
-    /// whole), then those the filter keeps, which it marks once (`resume`: again, by the same
-    /// mask, where the output stopped in it).
-    fn offer(&mut self, resume: bool) -> WcolResult<()> {
+    /// Joined `rows` to the output: those `sift` keeps of them, pairs of the probe rows
+    /// `to_sift`, or all of them without, then those the filter keeps.
+    fn offer(&mut self, rows: OwnedWcolBatch, to_sift: Option<&Vec<usize>>) -> WcolResult<()> {
         let Self {
             kind,
             joined,
-            paired,
-            kept,
             probe,
             computing,
             residual,
@@ -484,37 +509,51 @@ impl JoinTask {
             views: room,
             ..
         } = self;
-        let joined = joined.as_ref().ok_or("no joined batch to offer")?;
+        let Joined { rows, kept } = joined.insert(Joined { rows, kept: None });
         let mut views = emptied_views(mem::take(room));
-        let view = joined.view_with(&mut views);
-        let filled = match (computing.as_mut(), resume) {
-            (Some(computing), false) => computing.fill(&view, None),
-            _ => Ok(()),
+        let view = rows.view_with(&mut views);
+        let filled = match computing.as_mut() {
+            Some(computing) => computing.fill(&view, None),
+            None => Ok(()),
         };
         let offered = filled.and_then(|()| {
             with_computed(&view, computing, |view| {
-                if !resume {
-                    *kept = match (paired.as_deref(), probe.as_mut()) {
-                        (Some(rows), Some(probe)) => {
-                            sift(*kind, rows, residual.as_mut(), &mut probe.matched, view)?
-                        }
-                        _ => None,
-                    };
+                if let (Some(pairs), Some(probe)) = (to_sift, probe) {
+                    *kept = sift(*kind, pairs, residual.as_mut(), &mut probe.matched, view)?;
                 }
-                let kept = kept.as_deref();
-                match (filter, resume) {
-                    (None, false) => output.take(view, kept),
-                    (None, true) => output.resume(view, kept),
-                    (Some(filter), false) => match filter.select(view, kept) {
-                        Ok(selected) => output.take(view, Some(selected)),
-                        Err(why) => Err(why.into()),
-                    },
-                    (Some(filter), true) => output.resume(view, Some(filter.mask())),
+                match filter {
+                    None => output.take(view, kept.as_deref()),
+                    Some(filter) => {
+                        let selected = filter.select(view, kept.as_deref())?;
+                        output.take(view, Some(selected))
+                    }
                 }
             })
         });
         *room = emptied_views(views);
         offered
+    }
+
+    /// The joined batch the output stopped in to it again, by the same mask.
+    fn resume(&mut self) -> WcolResult<()> {
+        let Self {
+            joined,
+            computing,
+            filter,
+            output,
+            views: room,
+            ..
+        } = self;
+        let Joined { rows, kept } = joined.as_ref().ok_or("no joined batch to go on in")?;
+        let mut views = emptied_views(mem::take(room));
+        let view = rows.view_with(&mut views);
+        let mask = match filter {
+            Some(filter) => Some(filter.mask()),
+            None => kept.as_deref(),
+        };
+        let resumed = with_computed(&view, computing, |view| output.resume(view, mask));
+        *room = emptied_views(views);
+        resumed
     }
 }
 

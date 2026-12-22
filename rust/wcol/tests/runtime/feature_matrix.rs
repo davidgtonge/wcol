@@ -94,7 +94,7 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
     ("NULLS FIRST and NULLS LAST", &["O11", "O12"]),
     (
         "a CTE or derived table the footer answers, which writes no table to read",
-        &["S70", "Rc019"],
+        &["S70"],
     ),
     (
         "joins, set operations, PIVOT, UNNEST, recursive CTEs, EXISTS and correlated subqueries",
@@ -102,10 +102,7 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
             "S04", "S05", "S06", "S07", "S08", "S09", "S10", "S14", "S23", "S35", "S48", "S120",
         ],
     ),
-    (
-        "QUALIFY",
-        &["S13"],
-    ),
+    ("QUALIFY", &["S13"]),
     (
         "USING SAMPLE, * EXCLUDE, * REPLACE and read_parquet",
         &["S15", "S16", "S17", "S20"],
@@ -136,16 +133,12 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
     (
         "randomized ClickBench queries that read a CTE or derived table that groups or limits its \
          rows (multi-stage aggregation), besides scalar expressions",
-        &[
-            "Ra032", "Ra057", "Ra073", "Rb042", "Rb099",
-        ],
+        &["Ra032", "Ra057", "Ra073", "Rb042", "Rb099"],
     ),
     (
         "randomized ClickBench queries with windows beside another gap (|| or an expression over \
          aggregates), besides the above",
-        &[
-            "Ra033", "Rb044",
-        ],
+        &["Ra033", "Rb044"],
     ),
     (
         "randomized ClickBench queries with joins, or IN, EXISTS or scalar subqueries, \
@@ -205,9 +198,7 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
     ),
     (
         "randomized ClickBench queries, Rc001 on, with a window function WCOL does not compute",
-        &[
-            "Rc011", "Rd030", "Re019", "Re021", "Re034", "Re042",
-        ],
+        &["Rc011", "Rd030", "Re019", "Re021", "Re034", "Re042"],
     ),
 ];
 

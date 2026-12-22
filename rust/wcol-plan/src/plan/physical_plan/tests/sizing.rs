@@ -230,3 +230,18 @@ fn bounds_across_the_sign_bit_are_not_trusted() {
     assert_eq!(int_range(Some(5), Some(-1)), None);
     assert_eq!(int_range(Some(-3), Some(7)), Some((-3, 7)));
 }
+
+/// The plans that write one table in turn write no more files than a graph that reads it scans.
+#[test]
+fn plans_of_one_table_share_its_files() {
+    use wcol_exec::transport::stream_pool::MAX_STREAM_INPUT_PORTS;
+    for plans in [1, 3, 32] {
+        let mut config = PhysicalPlannerConfig::default();
+        config.share_files(plans);
+        let files = config.max_nodes.max(config.hash_aggregate.max_shards) as usize;
+        assert!(
+            files > 0 && files * plans <= MAX_STREAM_INPUT_PORTS,
+            "{files}"
+        );
+    }
+}

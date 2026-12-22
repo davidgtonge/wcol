@@ -84,7 +84,7 @@ pub(super) fn nest<'a>(
 
 /// `expr` over groups, a column of `inner` read by name unless a literal; a window's
 /// arguments, keys and order each so, and each part of an expression that holds a window.
-fn lift_groups<'a>(
+pub(super) fn lift_groups<'a>(
     expr: &mut Expr<'a>,
     inner: &mut Vec<SelectItem<'a>>,
     names: &'a Names,

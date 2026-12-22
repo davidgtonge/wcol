@@ -20,6 +20,7 @@ pub mod result;
 mod scans;
 mod sql_parser;
 mod subquery;
+mod union_table;
 
 pub use execution_graph::{
     ExecutionPlan, ExecutionTask, RootOutputKind, SlotId, TaskProgram, COORDINATOR_SLOT,

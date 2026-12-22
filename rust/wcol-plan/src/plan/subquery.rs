@@ -20,6 +20,7 @@ use crate::plan::result::row_frames;
 use crate::plan::sql_parser::{
     one_value, subquery, Answer, Expr, Inlined, Nesting, Source, Value, Written,
 };
+use crate::plan::union_table::{cast_floats, union_columns, written_columns};
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_data::{Entry, OwnedWcolBatch, RowBatchWcsIngress};
 use wcol_exec::tasks::finalise::json::{cell, Print, ResultColumn};
@@ -89,7 +90,7 @@ impl Sources {
     }
 
     /// The table nested query `id` wrote, from `step`, the footers its host read of the objects
-    /// it kept: its name.
+    /// it kept: its name. Its next objects, where the step before this one wrote it too.
     fn add(&mut self, id: usize, mut step: &[u8]) -> WcolResult<String> {
         let name = format!("#{id}");
         let start = self.objects.len();
@@ -97,9 +98,13 @@ impl Sources {
         if !step.is_empty() {
             return Err("trailing bytes after a table step's footers".into());
         }
-        let ids = (0..footers.len()).map(|at| format!("{name}#{at}"));
+        let ids = (start..).map(|at| format!("{name}#{at}"));
         self.objects.extend(ids.zip(footers));
-        self.tables.push((name.clone(), start..self.objects.len()));
+        let end = self.objects.len();
+        match self.tables.last_mut() {
+            Some((last, places)) if *last == name => places.end = end,
+            _ => self.tables.push((name.clone(), start..end)),
+        }
         Ok(name)
     }
 }
@@ -155,7 +160,18 @@ pub fn answer_subqueries<'s>(
             answers.push(Answer::Merged);
             continue;
         }
-        let (exec, plan, columns) = plan_nested(nested, sources, batch_rows, config)?;
+        let (exec, plan, columns) = match nesting {
+            Nesting::Operand { first, count } => {
+                let operand = |id| {
+                    let found = subquery(written, id, &answers).map_err(sql_error)?;
+                    found.ok_or_else(|| WcolError::from("a UNION's operands are not numbered"))
+                };
+                let operands = (first..first + count).map(operand);
+                let operands = operands.collect::<WcolResult<_>>()?;
+                plan_operand(operands, id - first, sources, batch_rows, config)?
+            }
+            _ => plan_nested(nested, sources, batch_rows, config)?,
+        };
         let step = match (&exec, steps.get(ran)) {
             (ExecutionPlan::Footer(rows), _) => rows.as_slice(),
             (ExecutionPlan::Graph { .. }, Some(step)) => {
@@ -169,9 +185,40 @@ pub fn answer_subqueries<'s>(
         };
         answers.push(match nesting {
             Nesting::Table => Answer::Table(sources.add(id, step)?),
+            Nesting::Operand { first, .. } => Answer::Table(sources.add(first, step)?),
             _ => Answer::Values(values(step, &columns[0])?),
         });
     }
+}
+
+/// The graph of operand `at` of a UNION ALL's `operands`, which writes its rows as they all write
+/// theirs, to one table ([`union_columns`]).
+fn plan_operand(
+    mut operands: Vec<Inlined<'_>>,
+    at: usize,
+    sources: &Sources,
+    batch_rows: u32,
+    config: &PhysicalPlannerConfig,
+) -> WcolResult<(ExecutionPlan, WcolPhysicalPlan, Vec<ResultColumn>)> {
+    let plan = |operand: &Inlined<'_>| plan_nested(operand.clone(), sources, batch_rows, config);
+    let mut files = Vec::with_capacity(operands.len());
+    for operand in &operands {
+        let (mut exec, ..) = plan(operand)?;
+        let written = written_columns(&mut exec).into_iter().next();
+        files.push(
+            written
+                .ok_or("an operand of a UNION writes no file")?
+                .clone(),
+        );
+    }
+    let table = union_columns(&files)?;
+    let operand = &mut operands[at];
+    cast_floats(&mut operand.query, &files[at], &table)?;
+    let (mut exec, physical, columns) = plan(operand)?;
+    for columns in written_columns(&mut exec) {
+        columns.clone_from(&table);
+    }
+    Ok((exec, physical, columns))
 }
 
 /// The graph of `nested`, a query of one table among `sources`. A subquery's root prints its
@@ -191,7 +238,6 @@ fn plan_nested(
     let places = sources.read(query.from.0)?;
     let objects = sources.objects(places.clone());
     let mut config = config.clone();
-    config.max_nodes = sources.nodes(&places, config.max_nodes);
     match nesting {
         Nesting::Listed | Nesting::Value => {
             let cap = if nesting == Nesting::Listed {
@@ -201,14 +247,18 @@ fn plan_nested(
             };
             query.limit = Some(query.limit.map_or(cap, |limit| limit.min(cap)));
         }
-        Nesting::Table | Nesting::Merged => {
+        Nesting::Table | Nesting::Merged | Nesting::Operand { .. } => {
             let rows = ParquetOutputPolicy::default().target_row_group_rows;
             config.parquet_row_group_rows = Some(rows as u32);
         }
     }
+    if let Nesting::Operand { count, .. } = nesting {
+        config.share_files(count);
+    }
+    config.max_nodes = sources.nodes(&places, config.max_nodes);
     let planned = plan_inlined(query, &written, same_schema(&objects)?)?;
     let width = planned.1.len();
-    if nesting != Nesting::Table && width != 1 {
+    if matches!(nesting, Nesting::Listed | Nesting::Value) && width != 1 {
         return Err(WcolError::new(
             ErrorClass::BadInput,
             format!("a subquery of {width} columns, not one"),

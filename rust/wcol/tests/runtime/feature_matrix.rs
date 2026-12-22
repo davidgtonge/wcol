@@ -71,7 +71,7 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
         &["A06", "A08", "A09", "A49", "Ra075", "Rb032", "Rb051"],
     ),
     ("approx_count_distinct of text", &["A25", "A25b", "A25d"]),
-    ("a constant or NULL selected", &["E09", "T12", "S19"]),
+    ("a NULL selected, or a constant without FROM", &["T12", "S19", "S255"]),
     (
         "NULL and boolean literals and columns in WHERE",
         &["F66", "F72", "F76", "F77", "F84"],
@@ -82,6 +82,10 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
     ),
     ("DISTINCT ON", &["G26"]),
     ("SELECT * of a JOIN", &["S107"]),
+    (
+        "a UNION of two types in one column, or of a table's * without ALL",
+        &["S232", "S245"],
+    ),
     ("an ordinal from a * on", &["S130"]),
     (
         "a LEFT JOIN's right-hand key or COALESCE, which fusion would not make NULL without a row",
@@ -103,7 +107,7 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
     (
         "joins, set operations, PIVOT, UNNEST, recursive CTEs, EXISTS and correlated subqueries",
         &[
-            "S04", "S05", "S06", "S07", "S08", "S09", "S10", "S14", "S23", "S35", "S48", "S120",
+            "S04", "S05", "S06", "S07", "S08", "S10", "S14", "S23", "S35", "S48", "S120",
         ],
     ),
     (

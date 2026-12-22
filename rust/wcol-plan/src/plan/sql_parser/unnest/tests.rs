@@ -1,4 +1,4 @@
-use super::super::{parse_query, unnest, PlanError};
+use super::super::{parse_query, unnest, Expr, Ident, PlanError, SelectItem, SetOpKind, Source};
 
 /// `sql` parsed and rewritten.
 fn unnested(sql: &str) -> Result<super::Written<'_>, PlanError> {
@@ -365,5 +365,140 @@ fn numbers_nested_queries_as_the_parser_does() {
         "SELECT \"#0\" AS k FROM (SELECT k AS \"#0\", k AS \"#1\" FROM t WHERE k IS NOT NULL \
          GROUP BY k HAVING COUNT(CASE WHEN a = 1 THEN 1 END) > 0) WHERE \"#0\" > (SELECT \
          MIN(k) FROM t)",
+    );
+}
+
+/// `sql`'s top-level UNION as rewritten: whether its reader drops duplicates, the names it
+/// selects its columns by, and its operands.
+fn united(sql: &str) -> Result<(bool, Vec<&str>, Vec<super::Written<'_>>), PlanError> {
+    let query = unnested(sql)?;
+    let Source::SetOp(set_op) = query.from.source else {
+        panic!("{sql} reads no set operation");
+    };
+    assert_eq!(set_op.op, SetOpKind::UnionAll, "{sql}");
+    let names = query.select.iter().map(|item| match item.expr {
+        Expr::Ident(Ident(name)) => name,
+        _ => "*",
+    });
+    let operands = set_op.operands.into_iter().map(|operand| *operand.query);
+    Ok((query.distinct, names.collect(), operands.collect()))
+}
+
+/// A UNION is a UNION ALL whose reader takes each row once, its columns named by the first
+/// query, whose plain operands drop their own duplicates first.
+#[test]
+fn rewrites_a_union_as_a_distinct_union_all() {
+    for (sql, distinct, names, operands) in [
+        (
+            "SELECT a, COUNT(*) FROM t GROUP BY a UNION ALL SELECT b AS x, c FROM t ORDER BY 2",
+            false,
+            vec!["a", "count_star()"],
+            [
+                "SELECT a, COUNT(*) FROM t GROUP BY a",
+                "SELECT b AS x, c FROM t",
+            ],
+        ),
+        (
+            "SELECT a FROM t UNION SELECT MAX(b) FROM t",
+            true,
+            vec!["a"],
+            ["SELECT DISTINCT a FROM t", "SELECT MAX(b) FROM t"],
+        ),
+        // An order that cuts nothing goes, and a query that only reads another is that one.
+        (
+            "(SELECT a FROM t ORDER BY b) UNION ALL SELECT * FROM (SELECT b FROM t ORDER BY b \
+             LIMIT 2) x",
+            false,
+            vec!["a"],
+            ["SELECT a FROM t", "SELECT b FROM t ORDER BY b LIMIT 2"],
+        ),
+        // Only the table names a `*`'s columns, and two of one name are read by place.
+        (
+            "SELECT * FROM t UNION ALL SELECT a, a FROM t",
+            false,
+            vec!["*"],
+            ["SELECT * FROM t", "SELECT a, a FROM t"],
+        ),
+    ] {
+        let found = united(sql).expect("rewrites");
+        let operands = operands.map(|operand| parse_query(operand).expect("parses"));
+        assert_eq!(found, (distinct, names, operands.to_vec()), "{sql}");
+    }
+    refuses(
+        "SELECT * FROM t UNION SELECT * FROM t",
+        "a UNION whose columns only its table names",
+    );
+}
+
+/// The operands of a UNION are numbered in a row, as they write one table, after every query
+/// nested in any of them.
+#[test]
+fn numbers_a_unions_operands_in_a_row() {
+    let query = unnested(
+        "SELECT a FROM t WHERE a IN (SELECT a FROM t) UNION ALL SELECT a FROM t UNION ALL \
+         SELECT a FROM t WHERE a IN (SELECT b FROM t)",
+    )
+    .expect("rewrites");
+    let Source::SetOp(set_op) = &query.from.source else {
+        panic!("no set operation");
+    };
+    let ids: Vec<_> = set_op.operands.iter().map(|operand| operand.id).collect();
+    assert_eq!(ids, [2, 3, 4]);
+}
+
+/// A constant beside a query's keys is one more key, by its place, unless it is one already.
+#[test]
+fn a_constant_beside_keys_is_a_key() {
+    rewrites(
+        "SELECT 'x' AS label, a, COUNT(*) AS c, 2.5 FROM t GROUP BY a ORDER BY c DESC LIMIT 5",
+        "SELECT 'x' AS label, a, COUNT(*) AS c, 2.5 FROM t GROUP BY a, 1, 4 ORDER BY c DESC \
+         LIMIT 5",
+    );
+    rewrites(
+        "SELECT (SELECT MAX(a) FROM t) AS top, a FROM t GROUP BY 2",
+        "SELECT (SELECT MAX(a) FROM t) AS top, a FROM t GROUP BY 2, 1",
+    );
+    for sql in [
+        "SELECT 1, a, COUNT(*) AS c FROM t GROUP BY 1, a ORDER BY c DESC LIMIT 10",
+        "SELECT 'x' AS label, COUNT(*) FROM t GROUP BY label",
+        "SELECT 'x' AS label, a FROM t",
+    ] {
+        rewrites(sql, sql);
+    }
+}
+
+/// Without a key, constants are selected beside the one group there is, of no rows too.
+#[test]
+fn a_constant_beside_aggregates_alone_is_selected_from_their_group() {
+    let apart = |sql| {
+        let query = unnested(sql).expect("rewrites");
+        let Source::Nested { query: group, .. } = query.from.source else {
+            panic!("{sql} reads no query");
+        };
+        assert!(
+            query.group_by.is_empty() && group.group_by.is_empty(),
+            "{sql}"
+        );
+        let name = |item: &SelectItem<'_>| item.name().map_or("", |name| name.0).to_string();
+        let names: Vec<_> = query.select.iter().map(name).collect();
+        let aggregates: Vec<_> = group.select.into_iter().map(|item| item.expr).collect();
+        (names, aggregates, group.where_.is_some(), query.limit)
+    };
+    let selected = |sql: &'static str| {
+        let query = parse_query(sql).expect("parses");
+        query
+            .select
+            .into_iter()
+            .map(|item| item.expr)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        apart("SELECT 'x' AS label, COUNT(*), MAX(a) AS top FROM t WHERE a > 1 LIMIT 5"),
+        (
+            ["label", "count_star()", "top"].map(String::from).to_vec(),
+            selected("SELECT COUNT(*), MAX(a) FROM t"),
+            true,
+            Some(5),
+        )
     );
 }

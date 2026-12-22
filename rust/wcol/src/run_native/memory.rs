@@ -402,8 +402,8 @@ mod tests {
         assert!(pool.grant(1, plan(15, 0)));
         // A scan's floor and growth come back, and only the other's part is kept.
         pool.ended(1);
-        assert!(!pool.grant(0, rows(66)));
-        assert!(pool.grant(0, rows(65)));
+        assert!(!pool.grant(0, rows(51)));
+        assert!(pool.grant(0, rows(50)));
         assert!(pool.grant(0, plan(10, 0)));
 
         let mut pool = Pool::new(200, 0, vec![floor(20, 0), scan(90), scan(90)]).unwrap();

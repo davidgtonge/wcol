@@ -52,24 +52,13 @@ impl Sources {
         }
     }
 
-    /// The places of the objects of table `from`. A step's table of no rows has no row group
-    /// to scan, which the physical planner needs where a query reads a column.
+    /// The places of the objects of table `from`.
     pub fn read(&self, from: &str) -> WcolResult<Range<usize>> {
-        let at = self.tables.iter().position(|(name, _)| name == from);
-        let Some(at) = at else {
+        let table = self.tables.iter().find(|(name, _)| name == from);
+        table.map(|(_, places)| places.clone()).ok_or_else(|| {
             let message = format!("FROM {from} is not a table in sources");
-            return Err(WcolError::new(ErrorClass::BadInput, message));
-        };
-        let places = self.tables[at].1.clone();
-        if at > 0
-            && self.objects[places.clone()]
-                .iter()
-                .all(|(_, footer)| footer.rows == 0)
-        {
-            let message = "a CTE or derived table of no rows, which WCOL does not read yet";
-            return Err(WcolError::new(ErrorClass::Refused, message));
-        }
-        Ok(places)
+            WcolError::new(ErrorClass::BadInput, message)
+        })
     }
 
     pub fn objects(&self, places: Range<usize>) -> Vec<(&str, &Plan)> {

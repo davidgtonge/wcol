@@ -23,8 +23,9 @@
 //! - **A task's memory goes when it ends:** its session, edge ends and spill file are dropped
 //!   then, not when the graph ends, and only what it measured is kept ([`Ended`]).
 //! - **Memory is a budget** ([`memory`]): every task's floor is reserved before any opens, and
-//!   a reducer whose table fills asks the rest of the budget for more, spilling if refused. The
-//!   scans of a graph with no table take turns where the budget does not hold them all.
+//!   a reducer whose table fills, or a window with more rows to hold, asks the rest of the
+//!   budget for more, spilling if refused. The scans of a graph with no table take turns where
+//!   the budget does not hold them all.
 //! - **Time** is measured where it goes: opening the sessions, each task's steps, and the
 //!   host's buffer moves on edges (`native_bench`, native-host.md stage 0).
 //! - **A process may run one task alone** ([`alone`]): the reducer server's, on this threaded
@@ -81,7 +82,7 @@ const STEP_WORK: u32 = 100;
 /// Tasks sharing a group target: each task opens with its own.
 const BUDGET_SHARE: u32 = 1;
 /// A run is an extent of its task's file ([`spill`]), which takes parts of any size: each part is
-/// written from the reducer's own block, with no part buffer in its floor.
+/// written from the task's own block, with no part buffer in its floor.
 const RUN_PARTS: RunParts = RunParts::Any;
 /// What the host holds for a task besides its program, at most: its slot, run state,
 /// completion and claim queues, spill directory and share of the I/O submission queue. About
@@ -421,9 +422,13 @@ fn reserve(
     let only_rows = tasks.iter().all(|task| only_rows(&task.program));
     let floor_of = |at: usize, program: &TaskProgram| {
         task_floor(program, &wiring.tasks[at], wiring.slots[at])
-            .map(|floor| Floor {
-                may_wait: only_rows && matches!(program, TaskProgram::Scan(_)),
-                ..floor
+            .map(|floor| match program {
+                TaskProgram::Scan(_) => Floor {
+                    may_wait: only_rows,
+                    asks: floor.bytes / memory::SCAN_ASKS,
+                    ..floor
+                },
+                TaskProgram::Reducer(_) | TaskProgram::Finaliser(_) => floor,
             })
             .map_err(opened(at))
     };
@@ -550,6 +555,7 @@ fn task_floor(program: &TaskProgram, ports: &TaskPorts, slots: Slots) -> Result<
         bytes: floor(program, ports, slots)? as u64,
         outputs: (ports.outputs as u64).saturating_mul(slots.output as u64),
         may_wait: false,
+        asks: 0,
     })
 }
 
@@ -1224,8 +1230,8 @@ impl<W: Write> Task<W> {
 
     /// Take the spill op the task offers: a growth is answered from the pool and a commit at
     /// once, and a put or read goes to the I/O pool, into a place reserved first. A put writes
-    /// the reducer's write where it lies in its own block ([`RUN_PARTS`]), and a read lands in
-    /// the reducer's own block: each lent until the op completes ([`Lent`]).
+    /// the task's write where it lies in its own block ([`RUN_PARTS`]), and a read lands in
+    /// the task's own block: each lent until the op completes ([`Lent`]).
     fn take_spill(&mut self, at: usize, host: &mut impl Host) -> Result<bool, NativeError> {
         if self.spill.pending {
             return Ok(false);

@@ -33,8 +33,6 @@ pub enum PlanError {
     DuplicateTable(String),
     #[error("duplicate object id {0}")]
     DuplicateObject(String),
-    #[error("table {0} has no row groups")]
-    NoRowGroups(String),
     #[error("table {table} is missing column {column} of row group {row_group} in {object}")]
     MissingColumn {
         table: String,
@@ -253,10 +251,7 @@ fn shape_after(
 ) -> Result<(Shape, GroupBytes), PlanError> {
     let estimated_groups = logical
         .aggregate()
-        .map(|agg| exchange_keys(&agg.group_by, &agg.aggregates))
-        .filter(|keys| !keys.is_empty())
-        .map(|keys| estimated_distinct_groups(&keys, metadata, source_rows))
-        .unwrap_or(0);
+        .map_or(0, |agg| estimated_keys(agg, metadata, source_rows));
     let shape = plan_shape(
         logical,
         producers,

@@ -19,15 +19,19 @@ export const NODE_REDUCER_MEMORY_BYTES = 128 * 16 * MIB;
 export const CONTAINER_REDUCERS = 64;
 
 /** What the request asked for: a runtime, or `auto` to let the estimate decide. */
-export type ReducerRequest = { runtime: "auto" | "node" | "container"; instance: ContainerInstance };
+export type ReducerRequest = { runtime: (typeof REDUCER_RUNTIMES)[number]; instance: ContainerInstance };
+
+const REDUCER_RUNTIMES = ["auto", "node", "container"] as const;
 
 export type ReducerChoice =
   | { runtime: "node"; reason: string }
   | { runtime: "container"; instance: ContainerInstance; reason: string };
 
-export function parseReducerRequest(row: Record<string, unknown>): ReducerRequest {
-  const runtime = row.reducers === "node" || row.reducers === "container" ? row.reducers : "auto";
-  const instance = CONTAINER_INSTANCES.find((name) => name === row.reducerInstance) ?? DEFAULT_CONTAINER_INSTANCE;
+export function parseReducerRequest(row: Record<string, unknown>): ReducerRequest | { error: string } {
+  const runtime = REDUCER_RUNTIMES.find((name) => name === (row.reducers ?? "auto"));
+  if (!runtime) return { error: `reducers must be one of ${REDUCER_RUNTIMES.join(", ")}` };
+  const instance = CONTAINER_INSTANCES.find((name) => name === (row.reducerInstance ?? DEFAULT_CONTAINER_INSTANCE));
+  if (!instance) return { error: `reducerInstance must be one of ${CONTAINER_INSTANCES.join(", ")}` };
   return { runtime, instance };
 }
 

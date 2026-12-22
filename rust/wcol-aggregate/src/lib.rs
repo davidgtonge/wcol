@@ -253,14 +253,7 @@ struct Partial<'a> {
     schema: &'a Schema,
     label: frame::Label,
     passed: u64,
-    groups: OutputGroups<'a>,
-}
-
-/// Where an output frame's groups lie: staged by the reducer (groups folded from pairs, or a
-/// rank's kept ones), or a run of the table's own, read in place as the combiner's are.
-enum OutputGroups<'a> {
-    Staged(Batch<'a>),
-    Table(TableRows<'a>),
+    groups: TableRows<'a>,
 }
 
 /// The table's groups `ids`, in id order: each row read out of the table's columns into `row`,
@@ -305,50 +298,6 @@ impl frame::Rows for TableRows<'_> {
 
     fn put_keys(&self, ends: &mut [u8], bytes: &mut [u8], hashes: &mut [u8]) -> usize {
         self.table.put_keys(self.ids.clone(), ends, bytes, hashes)
-    }
-}
-
-impl frame::Rows for OutputGroups<'_> {
-    fn count(&self) -> usize {
-        match self {
-            OutputGroups::Staged(batch) => batch.count(),
-            OutputGroups::Table(rows) => rows.count(),
-        }
-    }
-
-    fn key(&self, i: usize) -> &[u8] {
-        match self {
-            OutputGroups::Staged(batch) => batch.key(i),
-            OutputGroups::Table(rows) => rows.key(i),
-        }
-    }
-
-    fn hash(&self, i: usize) -> u64 {
-        match self {
-            OutputGroups::Staged(batch) => frame::Rows::hash(batch, i),
-            OutputGroups::Table(rows) => rows.hash(i),
-        }
-    }
-
-    fn row(&mut self, i: usize, words: usize) -> (&[u64], &[u8]) {
-        match self {
-            OutputGroups::Staged(batch) => frame::Rows::row(batch, i, words),
-            OutputGroups::Table(rows) => rows.row(i, words),
-        }
-    }
-
-    fn put_rows(&mut self, words: usize, out: &mut [u8]) {
-        match self {
-            OutputGroups::Staged(batch) => batch.put_rows(words, out),
-            OutputGroups::Table(rows) => rows.put_rows(words, out),
-        }
-    }
-
-    fn put_keys(&self, ends: &mut [u8], bytes: &mut [u8], hashes: &mut [u8]) -> usize {
-        match self {
-            OutputGroups::Staged(batch) => batch.put_keys(ends, bytes, hashes),
-            OutputGroups::Table(rows) => rows.put_keys(ends, bytes, hashes),
-        }
     }
 }
 
@@ -652,19 +601,16 @@ struct Dims {
     most_held: usize,
     /// The longest key.
     max_key: usize,
-    /// Most rows per output frame, and per decoded slice of an input frame.
+    /// Most rows per decoded slice: what a States frame of the schema holds.
     frame_rows: usize,
-    /// Words of a decoded slice's rows, or of an output frame's: enough for either.
-    slice_words: usize,
-    /// Key bytes of an output frame's groups: enough for a whole frame.
-    slice_keys: usize,
     /// An output frame's payload bytes at most.
     payload: usize,
     /// What every output partial's header says about the LIMIT.
     label: frame::Label,
     /// For pairs, the longest key of a group they fold into.
     folded_key: Option<usize>,
-    /// Bytes of an output frame's sketches: within its payload.
+    /// Bytes of the held states of a slice of pairs as they fold: none for rows that are not
+    /// pairs, or hold none.
     sink_sketches: usize,
     /// The cut to the top groups, when the query ranks them.
     rank: Option<Rank>,
@@ -766,7 +712,8 @@ enum Io {
         keep: usize,
         len: usize,
     },
-    /// The first `groups` staged groups as one Partial frame, `bytes` long.
+    /// The table's next `groups` groups as one Partial frame, `bytes` long: none, of a reducer
+    /// that sent no group ([`close`]).
     Output {
         groups: usize,
         bytes: usize,
@@ -836,7 +783,6 @@ struct Workspace {
     /// where they lie; in a fold, a slice of pairs' contributions, their sketches in `sink`
     /// ([`table::fold_pairs`]). At most `frame_rows` rows, laid out as a [`Batch`].
     key_offsets: Box<[u32]>,
-    keys: Box<[u8]>,
     hashes: Box<[u64]>,
     rows: Box<[u64]>,
     /// The groups of a decoded slice's rows ([`upsert`]).
@@ -1005,9 +951,8 @@ impl Reducer {
         let table = GroupTable::new(groups, key_bytes, sketch_bytes, states, s.packing())?;
         let ws = Workspace {
             key_offsets: filled(dims.frame_rows + 1, 0)?,
-            keys: filled(dims.slice_keys, 0)?,
             hashes: filled(dims.frame_rows, 0)?,
-            rows: filled(dims.slice_words, 0)?,
+            rows: filled(mul(dims.frame_rows, rw)?, 0)?,
             ids: filled(dims.frame_rows, 0)?,
             sink: Arena::new(dims.sink_sketches)?,
             order: filled(mul(groups, spill::ORDER_WORDS)?, 0)?,
@@ -1543,13 +1488,11 @@ fn bytes(config: &Config, d: &Dims, held: usize, growth: usize) -> Result<usize,
         (config.inputs, size_of::<StreamState>()),
         (1, held),
         (1, s.columns().heap_bytes()),
-        // A decoded slice's key offsets, hashes, groups and rows, and an output frame's keys
-        // and sketches.
+        // A decoded slice's key offsets, hashes, groups and rows, and a fold's held states.
         (add(d.frame_rows, 1)?, size_of::<u32>()),
         (d.frame_rows, size_of::<u64>()),
         (d.frame_rows, size_of::<u32>()),
-        (1, d.slice_keys),
-        (d.slice_words, 8),
+        (mul(d.frame_rows, d.row_words)?, 8),
         (1, d.sink_sketches),
         // `record` and `state`, `padded` and `emit_from`.
         (2, mul(d.row_words, 8)?),
@@ -1618,7 +1561,6 @@ fn dims(config: &Config) -> Result<Dims, ConfigError> {
             return Err(invalid(Invalid::Having));
         }
     }
-    let written = config.written();
     if config.emit.as_ref().is_some_and(|emit| !pads(out, emit)) {
         return Err(invalid(Invalid::Emit));
     }
@@ -1626,18 +1568,6 @@ fn dims(config: &Config) -> Result<Dims, ConfigError> {
         return Err(invalid(Invalid::FrameBytes));
     }
     let payload = config.frame_bytes - HEADER_BYTES;
-    // A decoded slice holds an input frame's rows (pairs, for COUNT(DISTINCT)), an output
-    // frame the groups they fold into, as written: the workspace holds either.
-    let (in_rows, out_rows) = (
-        frame::max_rows(s, MAX_PAYLOAD),
-        frame::max_rows(written, payload),
-    );
-    let frame_rows = in_rows.max(out_rows);
-    // Each of them a shortest key, as either schema stores it, and the strings beside.
-    let fixed_key = s.min_stored_key_bytes().max(written.min_stored_key_bytes());
-    let slice_words = mul(in_rows, row_words)?.max(mul(out_rows, written.row_words())?);
-    // A frame's string values are within its payload.
-    let strings = if s.string_parts() > 0 { MAX_PAYLOAD } else { 0 };
     // Counts past `u32` saturate.
     let label = frame::Label {
         limit: limit
@@ -1683,13 +1613,15 @@ fn dims(config: &Config) -> Result<Dims, ConfigError> {
         row_words,
         most_held: most_held(config)?,
         max_key,
-        frame_rows,
-        slice_words,
-        slice_keys: add(mul(frame_rows, fixed_key)?, strings)?,
+        frame_rows: frame::max_rows(s, MAX_PAYLOAD),
         payload,
         label,
         folded_key,
-        sink_sketches: if written.sketches() > 0 { payload } else { 0 },
+        sink_sketches: if s.pairs() && s.sketches() > 0 {
+            payload
+        } else {
+            0
+        },
         rank,
         any,
     })
@@ -1989,7 +1921,7 @@ fn action(r: &mut Reducer) -> Action<'_> {
             op,
             frame: OutputFrame {
                 bytes,
-                partial: Some(staged(r, groups)),
+                partial: Some(sent(r, 0..groups)),
             },
         },
         (_, Some((op, Io::End))) => Action::Output {
@@ -2186,17 +2118,17 @@ fn finish(r: &mut Reducer) -> Result<(), Error> {
         // An ungrouped aggregate over no rows is still one row: counts 0, the rest NULL. As a
         // pair, its value is NULL, which a COUNT(DISTINCT) does not count.
         let ws = &mut r.ws;
-        let mut null = [0; pack::MAX_FIXED];
+        let (mut null, mut key) = ([0; pack::MAX_FIXED], [0; pack::MAX_FIXED]);
         let len = schema::null_key(schema, &mut null);
         let packing = schema.packing();
         let stored = packing.stored_len(&pack::CANONICAL, &null[..len]);
-        packing.store(&pack::CANONICAL, &null[..len], &mut ws.keys);
+        packing.store(&pack::CANONICAL, &null[..len], &mut key);
         let zeros = &mut ws.rows[..r.dims.row_words];
         zeros.fill(0);
         let one = Batch {
             key_offsets: &[0, stored as u32],
-            keys: &ws.keys,
-            hashes: &[schema::key_hash(schema, &ws.keys[..stored])],
+            keys: &key,
+            hashes: &[schema::key_hash(schema, &key[..stored])],
             rows: zeros,
             sketches: &[],
         };
@@ -2217,51 +2149,25 @@ fn close(r: &mut Reducer) {
     if r.frame_sent {
         issue(r, Io::End);
     } else {
-        output(r, 0);
+        let empty = frame::bytes(r.config.written(), 0, 0, 0);
+        issue(
+            r,
+            Io::Output {
+                groups: 0,
+                bytes: HEADER_BYTES + empty,
+            },
+        );
     }
 }
 
-/// Send the `n` groups staged in `ws.key_offsets`/`ws.keys`/`ws.rows` as one Partial frame.
-/// The host encodes it. Its keys end at `key_offsets[n]` and the sink holds its sketches and
-/// nothing else, so they give its length without reading the groups again.
-pub(crate) fn output(r: &mut Reducer, n: usize) {
-    r.charge(Charge::Output);
-    let ws = &r.ws;
-    let content = frame::bytes(
-        r.config.written(),
-        n,
-        ws.key_offsets[n] as usize,
-        ws.sink.used(),
-    );
-    let bytes = HEADER_BYTES + content;
-    issue(r, Io::Output { groups: n, bytes });
-}
-
-/// The first `n` staged groups as a Partial frame, labelled as every output is. The first frame
+/// The table's groups `ids` as a Partial frame, labelled as every output is. The first frame
 /// sent carries every input's passed rows; later frames carry none.
-fn staged(r: &Reducer, n: usize) -> Partial<'_> {
-    let (written, ws) = (r.config.written(), &r.ws);
-    Partial {
-        schema: written,
-        label: r.dims.label,
-        passed: if r.frame_sent { 0 } else { r.passed_rows },
-        groups: OutputGroups::Staged(Batch {
-            key_offsets: &ws.key_offsets[..=n],
-            keys: &ws.keys,
-            hashes: &ws.hashes[..n],
-            rows: &ws.rows[..n * written.row_words()],
-            sketches: ws.sink.bytes(),
-        }),
-    }
-}
-
-/// The table's groups `ids` as a Partial frame, labelled as [`staged`] labels it.
 fn sent(r: &mut Reducer, ids: core::ops::Range<usize>) -> Partial<'_> {
     Partial {
         schema: r.config.written(),
         label: r.dims.label,
         passed: if r.frame_sent { 0 } else { r.passed_rows },
-        groups: OutputGroups::Table(table_rows(&r.table, &mut r.ws, r.emit_from.as_deref(), ids)),
+        groups: table_rows(&r.table, &mut r.ws, r.emit_from.as_deref(), ids),
     }
 }
 

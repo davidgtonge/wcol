@@ -69,8 +69,6 @@ pub enum ValuesError {
     Batch(String),
     /// A computed value that does not fit an `i128`, as an integer sum's state must.
     Aggregate(wcol_aggregate::agg::AggError),
-    /// The host refused room for the groups a sort holds.
-    Refused(String),
 }
 
 /// The rows a merge's groups become: those whose truth in column `keep` is true, as HAVING
@@ -521,7 +519,8 @@ fn kinds(schema: &Schema) -> Vec<(Resolved, bool)> {
             Agg::Count | Agg::Sketch => (Resolved::I64, false),
             Agg::MinText | Agg::MaxText => (Resolved::Bytes, false),
             Agg::SumInt | Agg::MinInt | Agg::MaxInt if extreme => (Resolved::Wide, false),
-            _ => (Resolved::F64, extreme),
+            Agg::SumInt | Agg::MinInt | Agg::MaxInt => (Resolved::F64, false),
+            Agg::SumFloat | Agg::MinFloat | Agg::MaxFloat => (Resolved::F64, extreme),
         }
     });
     keys.chain(aggregates).collect()

@@ -124,9 +124,8 @@ impl Layout {
     /// The columns of `aggs`, the integer ones `counts_rows` marks sharing a count when there
     /// are two or more: a float state or sketch keeps its count in its own words.
     pub(crate) fn new(aggs: &[Agg], counts_rows: &[bool]) -> Self {
-        let integer = |agg| matches!(agg, Agg::Count | Agg::SumInt | Agg::MinInt | Agg::MaxInt);
         let sharing: Vec<usize> = (0..aggs.len())
-            .filter(|&a| counts_rows.get(a) == Some(&true) && integer(aggs[a]))
+            .filter(|&a| counts_rows.get(a) == Some(&true) && aggs[a].integer())
             .collect();
         let shared = match sharing.len() {
             0 | 1 => Vec::new(),
@@ -141,20 +140,25 @@ impl Layout {
         };
         let mut shared_count = None;
         for (a, &agg) in aggs.iter().enumerate() {
-            if !integer(agg) {
-                places.push(Place::Words(push(Op::Words(agg), at[a])));
-                continue;
-            }
-            let count = match (shared.contains(&a), shared_count) {
-                (true, Some(column)) => column,
-                (true, None) => *shared_count.insert(push(Op::Count, at[a])),
-                (false, _) => push(Op::Count, at[a]),
-            };
             let op = match agg {
                 Agg::Count => None,
                 Agg::SumInt => Some(Op::Sum),
                 Agg::MinInt => Some(Op::Min),
-                _ => Some(Op::Max),
+                Agg::MaxInt => Some(Op::Max),
+                Agg::SumFloat
+                | Agg::MinFloat
+                | Agg::MaxFloat
+                | Agg::Sketch
+                | Agg::MinText
+                | Agg::MaxText => {
+                    places.push(Place::Words(push(Op::Words(agg), at[a])));
+                    continue;
+                }
+            };
+            let count = match (shared.contains(&a), shared_count) {
+                (true, Some(column)) => column,
+                (true, None) => *shared_count.insert(push(Op::Count, at[a])),
+                (false, _) => push(Op::Count, at[a]),
             };
             places.push(match op {
                 None => Place::Count(count),
@@ -245,7 +249,7 @@ trait Value: Copy + Ord {
         match op {
             Op::Min => Self::GREATEST,
             Op::Max => Self::LEAST,
-            _ => Self::ZERO,
+            Op::Count | Op::Sum | Op::Words(_) => Self::ZERO,
         }
     }
 }
@@ -928,7 +932,8 @@ impl Columns {
             match op {
                 Op::Min => each!(v, v => extreme_rows::<_, true>(v, ids, rows, w)),
                 Op::Max => each!(v, v => extreme_rows::<_, false>(v, ids, rows, w)),
-                _ => {}
+                // Applied above.
+                Op::Count | Op::Sum | Op::Words(_) => {}
             }
         }
         Ok(match (overflow, stop) {
@@ -1117,8 +1122,7 @@ impl Columns {
         let aggs = &layout.aggs;
         agg::check_inputs(aggs, inputs)?;
         check_present(layout, runs, inputs)?;
-        let integer = |agg| matches!(agg, Agg::Count | Agg::SumInt | Agg::MinInt | Agg::MaxInt);
-        let shares = |b: usize, input| integer(aggs[b]) && agg::same(inputs[b].0, input);
+        let shares = |b: usize, input| aggs[b].integer() && agg::same(inputs[b].0, input);
         let mut folds = [(0, agg::NO_INTS); CHUNK];
         for runs in runs.chunks(CHUNK) {
             let folds = &mut folds[..runs.groups.len()];
@@ -1344,8 +1348,37 @@ fn apply_folds(
         Place::Int { count, value } => (count, Some(value)),
         Place::Words(_) => return Err(AggError::Mismatch),
     };
-    let (agg, feeds, k) = (layout.aggs[a], layout.feeds_count(a), i128::from(offset));
-    let (counts, mut values) = widest(stores, count, value)?;
+    let (feeds, k) = (layout.feeds_count(a), i128::from(offset));
+    let columns = widest(stores, count, value)?;
+    // Chosen once: each has a loop of its own.
+    match layout.aggs[a] {
+        Agg::Count => apply_each(columns, feeds, folds, |at, _| Some(at)),
+        Agg::SumInt => apply_each(columns, feeds, folds, |at, f| {
+            at.checked_add(f.sum + k * i128::from(f.count))
+        }),
+        Agg::MinInt => apply_each(columns, feeds, folds, |at, f| {
+            Some(at.min(i128::from(f.min) + k))
+        }),
+        Agg::MaxInt => apply_each(columns, feeds, folds, |at, f| {
+            Some(at.max(i128::from(f.max) + k))
+        }),
+        Agg::SumFloat
+        | Agg::MinFloat
+        | Agg::MaxFloat
+        | Agg::Sketch
+        | Agg::MinText
+        | Agg::MaxText => Err(AggError::Mismatch),
+    }
+}
+
+/// Apply `folds` to a count column, when `feeds`, and a value column, when there is one, each
+/// value as `apply` gives it: none is an overflow.
+fn apply_each(
+    (counts, mut values): (&mut [u64], Option<&mut [i128]>),
+    feeds: bool,
+    folds: &[(usize, agg::Ints)],
+    apply: impl Fn(i128, agg::Ints) -> Option<i128>,
+) -> Result<(), AggError> {
     for &(g, f) in folds.iter().filter(|(_, f)| f.count > 0) {
         let n = match feeds {
             true => counts[g].checked_add(f.count).filter(|&n| n <= MAX_COUNT),
@@ -1353,14 +1386,7 @@ fn apply_folds(
         };
         let n = n.ok_or(AggError::Overflow)?;
         if let Some(values) = values.as_deref_mut() {
-            let at = &mut values[g];
-            *at = match agg {
-                Agg::SumInt => at
-                    .checked_add(f.sum + k * i128::from(f.count))
-                    .ok_or(AggError::Overflow)?,
-                Agg::MinInt => (*at).min(i128::from(f.min) + k),
-                _ => (*at).max(i128::from(f.max) + k),
-            };
+            values[g] = apply(values[g], f).ok_or(AggError::Overflow)?;
         }
         counts[g] = n;
     }

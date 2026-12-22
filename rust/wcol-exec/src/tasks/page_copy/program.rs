@@ -32,6 +32,8 @@ pub struct CopiedRowGroup {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CopiedChunk {
     pub start: u64,
+    /// The bytes its dictionary page takes before its data pages, or 0 where it has none.
+    pub dictionary: u64,
     pub compressed: u64,
     pub uncompressed: u64,
 }
@@ -46,7 +48,8 @@ pub fn encode_page_copy(program: &PageCopyProgram) -> WcolResult<Vec<u8>> {
         out.extend_from_slice(&group.input.to_le_bytes());
         out.extend_from_slice(&group.rows.to_le_bytes());
         for chunk in &group.chunks {
-            for value in [chunk.start, chunk.compressed, chunk.uncompressed] {
+            let sizes = [chunk.dictionary, chunk.compressed, chunk.uncompressed];
+            for value in [chunk.start].into_iter().chain(sizes) {
                 out.extend_from_slice(&value.to_le_bytes());
             }
         }
@@ -65,6 +68,7 @@ pub fn decode_page_copy(cur: &mut PlanCursor<'_>) -> WcolResult<PageCopyProgram>
             .map(|_| {
                 Ok(CopiedChunk {
                     start: cur.u64()?,
+                    dictionary: cur.u64()?,
                     compressed: cur.u64()?,
                     uncompressed: cur.u64()?,
                 })
@@ -89,7 +93,7 @@ pub fn decode_page_copy(cur: &mut PlanCursor<'_>) -> WcolResult<PageCopyProgram>
 }
 
 /// What the copy relies on: inputs the host can open, a schema, and row groups that each name
-/// an input, hold a chunk per column, and end where a `u64` can say.
+/// an input, hold a chunk per column, and end where a `u64` can say, past their dictionaries.
 fn check(program: &PageCopyProgram) -> WcolResult<()> {
     if !(1..=MAX_COPY_INPUTS).contains(&program.inputs) {
         return Err(WcolError::from(format!(
@@ -100,7 +104,9 @@ fn check(program: &PageCopyProgram) -> WcolResult<()> {
     if program.columns.is_empty() || program.row_groups.is_empty() {
         return Err(WcolError::from("a page copy needs columns and row groups"));
     }
-    let ends = |chunk: &CopiedChunk| chunk.start.checked_add(chunk.compressed).is_some();
+    let ends = |chunk: &CopiedChunk| {
+        chunk.start.checked_add(chunk.compressed).is_some() && chunk.dictionary <= chunk.compressed
+    };
     let malformed = |group: &CopiedRowGroup| {
         usize::from(group.input) >= program.inputs
             || group.rows < 0
@@ -139,6 +145,7 @@ mod tests {
                 rows: 4,
                 chunks: vec![CopiedChunk {
                     start: 4,
+                    dictionary: 20,
                     compressed: 60,
                     uncompressed: 60,
                 }],

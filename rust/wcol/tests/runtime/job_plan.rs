@@ -30,7 +30,9 @@ use wcol_exec::transport::stream_pool::{
 use wcol_parquet::plan_footer;
 use wcol_plan::plan::execution_graph::{result_json, EdgeTransport};
 use wcol_plan::plan::job_plan::{job_sources, plan_job, plan_next, JobPlan, PlanRequest};
-use wcol_plan::plan::{ExecutionPlan, ExecutionTask, RootOutputKind, TaskProgram};
+use wcol_plan::plan::{
+    concat_program_from_footers, ExecutionPlan, ExecutionTask, RootOutputKind, TaskProgram,
+};
 
 const NULLS: &str = "duckdb_nulls.parquet";
 
@@ -86,9 +88,9 @@ fn scan_programs_in(exec: &ExecutionPlan) -> usize {
 }
 
 /// Every port's bytes of a scan task run in a stream pool with `ports` outputs, as Workers and
-/// `run_native` run it. Each read it offers is taken and answered, and each slot drained,
-/// until it finishes.
-fn run_pool(file: &[u8], program: &[u8], own_units: &[u32], ports: u32) -> Vec<Vec<u8>> {
+/// `run_native` run it. Each read it offers is taken and answered from the file of `files` its
+/// source names, and each slot drained, until it finishes.
+fn run_pool(files: &[&[u8]], program: &[u8], own_units: &[u32], ports: u32) -> Vec<Vec<u8>> {
     let mut claims = claims::Claims::new(own_units);
     let parts = RunParts::Any;
     let mut pool =
@@ -114,7 +116,7 @@ fn run_pool(file: &[u8], program: &[u8], own_units: &[u32], ports: u32) -> Vec<V
                 None => land_read(
                     &mut pool,
                     ticket,
-                    &file[offset as usize..][..length as usize],
+                    &files[source as usize][offset as usize..][..length as usize],
                 ),
             }
         } else if status & STEP_FINISHED != 0 && !drained {
@@ -202,7 +204,7 @@ fn export_plan(
     exec
 }
 
-fn root_limit_fetch(exec: &ExecutionPlan) -> u64 {
+fn root_steps(exec: &ExecutionPlan) -> Vec<CoordinatorStep> {
     let ExecutionPlan::Graph {
         tasks,
         root_task_id,
@@ -215,8 +217,11 @@ fn root_limit_fetch(exec: &ExecutionPlan) -> u64 {
     let TaskProgram::Finaliser(finaliser) = root.program.clone() else {
         panic!("the root is a finaliser");
     };
-    finaliser
-        .steps
+    finaliser.steps
+}
+
+fn root_limit_fetch(exec: &ExecutionPlan) -> u64 {
+    root_steps(exec)
         .into_iter()
         .find_map(|step| match step {
             CoordinatorStep::Limit { fetch, .. } => fetch,
@@ -245,6 +250,25 @@ fn json_row_cap_keeps_one_extra_row_and_respects_sql_limit() {
         result_json(&exec, &columns, &out[0], row_cap).unwrap(),
         r#"{"columns":["d","c"],"rows":[[0,188],[1,188]],"truncated":true}"#
     );
+
+    // No cap: the plan asks for every row, and reserves nothing to pick among them.
+    let uncapped = capped.replace(r#""rowCap":2"#, r#""rowCap":0"#);
+    let JobPlan::Json {
+        exec,
+        columns,
+        row_cap,
+        ..
+    } = job(&uncapped, &[&file], 4)
+    else {
+        panic!("expected json");
+    };
+    assert!(!root_steps(&exec)
+        .iter()
+        .any(|step| matches!(step, CoordinatorStep::Limit { .. })));
+    let (_, out) = run_graph(&file, &exec);
+    let all = result_json(&exec, &columns, &out[0], row_cap).unwrap();
+    assert!(all.starts_with(r#"{"columns":["d","c"],"rows":[[0,188],[1,188],["#));
+    assert!(!all.contains("truncated"));
 
     let limited = r#"{"sources":{"t":{"key":"http://x/t.parquet"}},"sql":"SELECT d FROM t ORDER BY d LIMIT 1","output":{"format":"json","rowCap":1000}}"#;
     let JobPlan::Json { exec, .. } = job(limited, &[&file], 1) else {
@@ -294,6 +318,36 @@ fn identity_export_keeps_every_row() {
     assert_eq!(rows, 10_000);
     let check = "SELECT COUNT(*), COUNT(d), SUM(p), MIN(d), MAX(p) FROM t";
     assert_eq!(query(&parts[0], check, 1), query(&file, check, 1));
+}
+
+/// An export without SQL reads its table by the name its job gives it, whatever the name.
+#[test]
+fn an_identity_export_reads_a_table_of_any_name() {
+    let file = fixture();
+    let exported = |table: &str| {
+        let body = format!(
+            r#"{{"sources":{{{table:?}:{{"bucket":"output","key":"t.parquet"}}}},"output":{{"format":"parquet","bucket":"output","prefix":"out/"}}}}"#
+        );
+        let JobPlan::Parquet { exec, .. } = job(&body, &[&file], 1) else {
+            panic!("expected parquet");
+        };
+        exec
+    };
+    for table in ["my-table", "2024 hits", "order", "Select"] {
+        assert_eq!(exported(table), exported("t"), "{table}");
+    }
+}
+
+/// An export takes no more scans than have the host's fewest bytes each to read, as a query
+/// does.
+#[test]
+fn an_export_gives_each_scan_the_hosts_fewest_bytes() {
+    let file = fixture();
+    let sql = Some("SELECT p, d FROM t WHERE p > 1000000");
+    // A target file of one byte asks for every node.
+    let scans = |fewest| scan_programs_in(&export_plan(&file, sql, 3, 1, "", "", fewest));
+    assert_eq!(scans(Some(1)), 3);
+    assert_eq!(scans(Some(1 << 30)), 1);
 }
 
 /// A scan export fans out: each node writes its own part, and the parts union to the query.
@@ -378,7 +432,6 @@ fn aggregate_export_is_written_by_the_finalizer() {
 #[test]
 fn a_date_exports_as_a_date_and_other_typed_columns_are_refused() {
     use wcol_data::catalog::Logical;
-    use wcol_plan::plan::parquet_concat::concat_program_from_footers;
     let file = std::fs::read(fixture_path("types/duckdb_types.parquet")).unwrap();
     let logicals = |part: &[u8]| -> Vec<Logical> {
         footer(part)
@@ -411,6 +464,10 @@ fn a_date_exports_as_a_date_and_other_typed_columns_are_refused() {
         "SELECT SUM(dec18) AS s FROM t",
         "SELECT MIN(ts) AS lo FROM t WHERE i > 2",
         "SELECT uuid FROM t ORDER BY i",
+        "SELECT DATE_TRUNC('month', ts) AS m FROM t",
+        "SELECT DATE_TRUNC('month', ts) AS m FROM t ORDER BY m LIMIT 10",
+        "SELECT DATE_TRUNC('month', d) AS m, i FROM t ORDER BY i",
+        "SELECT DATE_TRUNC('month', ts) AS m, COUNT(*) AS n FROM t GROUP BY m",
     ] {
         let body = for_native(&format!(
             r#"{{"sources":{{"t":{{"bucket":"output","key":"t.parquet"}}}},"sql":{sql:?},"output":{{"format":"parquet","bucket":"output","prefix":"out/"}}}}"#
@@ -432,29 +489,41 @@ fn a_date_exports_as_a_date_and_other_typed_columns_are_refused() {
     assert!(err.is_some_and(|err| err.as_str().contains("partitionBy d is a DATE")));
 }
 
+/// A single-file export run by several scans is their shards' pages joined into one file, those
+/// of a column the shards wrote with a dictionary too.
 #[test]
-fn finaliser_concat_copies_every_input_into_one_file() {
+fn a_single_file_exports_shards_join_with_their_dictionaries() {
+    use wcol_plan::plan::output_plan::OutputFinalizer;
     let file = fixture();
-    // Page copy needs plain pages: export the plain BIGINT column first.
-    let (_, parts) = export(&file, Some("SELECT p FROM t"), 1);
-    let input = parts[0].as_slice();
-    let plans: Vec<_> = [input, input]
-        .iter()
-        .map(|file| (*footer(file)).clone())
-        .collect();
-    let program = wcol_plan::plan::parquet_concat::concat_program_from_footers(&plans).unwrap();
-    // Both inputs are the same file, so one file answers every source's reads.
-    let merged = run_pool(input, &program, &[], 1).remove(0);
-    let read = |bytes: &[u8]| -> serde_json::Value {
-        serde_json::from_str(&query(bytes, "SELECT COUNT(*), SUM(p), COUNT(p) FROM t", 1)).unwrap()
+    let single_file = r#","layout":"single_file""#;
+    let sql = "SELECT d, p FROM t";
+    let exec = export_plan(&file, Some(sql), 2, 1, single_file, "", Some(1));
+    let ExecutionPlan::Graph { finalizer, .. } = &exec else {
+        panic!("a graph");
     };
-    let (one, two) = (read(input), read(&merged));
-    for column in 0..3 {
-        assert_eq!(
-            two["rows"][0][column].as_i64().unwrap(),
-            2 * one["rows"][0][column].as_i64().unwrap()
-        );
-    }
+    let OutputFinalizer::ConcatParquet { partition_order } = finalizer else {
+        panic!("{finalizer:?}");
+    };
+    let (_, shards) = run_graph(&file, &exec);
+    assert_eq!((partition_order.len(), shards.len()), (2, 2));
+    let footers: Vec<_> = shards
+        .iter()
+        .map(|shard| (*footer(shard)).clone())
+        .collect();
+    let dictionaries = |plan: &wcol_parquet::Plan| -> Vec<(u32, bool)> {
+        let chunks = plan.chunks.iter();
+        chunks
+            .map(|chunk| (chunk.leaf, chunk.pages.dictionary.is_some()))
+            .collect()
+    };
+    let written: Vec<_> = footers.iter().flat_map(dictionaries).collect();
+    assert!(written.contains(&(0, true)) && written.contains(&(1, false)));
+    let program = concat_program_from_footers(&footers).unwrap();
+    let inputs: Vec<&[u8]> = shards.iter().map(Vec::as_slice).collect();
+    let joined = run_pool(&inputs, &program, &[], 1).remove(0);
+    assert_eq!(dictionaries(&footer(&joined)), written);
+    let rows = "SELECT d, p, COUNT(*) AS c FROM t GROUP BY d, p ORDER BY d, p";
+    assert_eq!(query(&joined, rows, 1), query(&file, rows, 1));
 }
 
 #[test]
@@ -1556,7 +1625,7 @@ fn range_scans_send_each_row_to_one_range() {
                 .map_or(Vec::new(), |work| work.own_units.clone());
             let program = task.program.encode();
             // A range no row reaches sends nothing, not even its end.
-            let ranges: Vec<Vec<String>> = run_pool(&file, &program, &own_units, ports)
+            let ranges: Vec<Vec<String>> = run_pool(&[&file], &program, &own_units, ports)
                 .iter()
                 .map(|port| {
                     if port.is_empty() {
@@ -2647,6 +2716,37 @@ fn a_threaded_run_fails_with_reads_in_flight() {
                     error.as_str().contains("out of range"),
                     "{threads:?}: {error}"
                 )
+            }
+            other => panic!("{threads:?}: {other:?}"),
+        }
+    }
+}
+
+/// A worker's panic ends the run with the panic's own message, as any task's error does, rather
+/// than leaving the other threads waiting on a task that never ends.
+#[test]
+fn a_panic_on_a_worker_fails_the_run_with_its_message() {
+    #[derive(Debug)]
+    struct Panics;
+    impl std::io::Write for Panics {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            panic!("the sink gave way")
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let file = fixture();
+    let sql = "SELECT d, COUNT(*) AS c, SUM(p) AS s FROM t GROUP BY d";
+    let JobPlan::Json { exec, .. } = json_job(&file, sql, 3, r#","hashReducers":2"#) else {
+        panic!("expected json");
+    };
+    for threads in thread_counts() {
+        match run_native(&exec, &[Source::Memory(&file)], threads, u64::MAX, |_| {
+            Panics
+        }) {
+            Err(NativeError::Task { error, .. }) => {
+                assert_eq!(error.as_str(), "panicked: the sink gave way", "{threads:?}")
             }
             other => panic!("{threads:?}: {other:?}"),
         }

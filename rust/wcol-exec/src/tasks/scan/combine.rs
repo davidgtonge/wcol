@@ -46,7 +46,7 @@ use wcol_data::{holds_null, Entries, FloatValues, IntValues, WcolBatch, WcolColu
 use super::program::Combine;
 use super::task::Written;
 use super::timings::{since, tick, Timings};
-use crate::tasks::reduce::{combiner_config, frame_bytes, schema, Unsupported};
+use crate::tasks::reduce::{aggregate_class, combiner_config, frame_bytes, schema, Unsupported};
 
 pub(crate) use hash::{route, RowHashes, ROW_HASH_BYTES};
 
@@ -684,13 +684,13 @@ fn combine_error(error: CombineError, inputs: &Inputs) -> WcolError {
                 "a text MIN or MAX's value is longer than {MAX_TEXT} bytes: it is refused, never cut"
             ),
         ),
-        CombineError::Agg(error @ (AggError::Overflow | AggError::Unproven)) => WcolError::new(
-            ErrorClass::BadInput,
-            format!("the combiner failed: {error:?}"),
+        CombineError::Agg(why) => WcolError::new(
+            aggregate_class(&why),
+            format!("the combiner failed: {why:?}"),
         ),
-        CombineError::Agg(AggError::Mismatch | AggError::Full)
-        | CombineError::Flushing
-        | CombineError::Internal(_) => format!("the combiner failed: {error:?}").into(),
+        CombineError::Flushing | CombineError::Internal(_) => {
+            format!("the combiner failed: {error:?}").into()
+        }
     }
 }
 

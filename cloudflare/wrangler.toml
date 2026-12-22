@@ -1,7 +1,8 @@
 name = "wcol-coordinator"
 main = "dist/coordinator-worker.js"
 compatibility_date = "2026-01-01"
-compatibility_flags = ["durable_object_io_tasks_prevent_eviction"]
+# `enhanced_error_serialization`: an error thrown over RPC keeps its class (`src/runtime/error-class.ts`).
+compatibility_flags = ["durable_object_io_tasks_prevent_eviction", "enhanced_error_serialization"]
 
 [limits]
 cpu_ms = 120000
@@ -73,4 +74,5 @@ WCOL_MAX_REDUCERS = "128"
 WCOL_MAX_CONTAINER_INSTANCE = "standard-3"
 # Hostnames a job's `{ "url": ... }` sources may name, comma-separated. Unset or empty:
 # URL sources are refused, so a job cannot make the coordinator fetch arbitrary hosts.
+# Redirects are not followed: list the host that serves the file.
 WCOL_URL_SOURCE_HOSTS = ""

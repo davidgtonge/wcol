@@ -139,11 +139,9 @@ function firstRpcRecorder(ctx: GraphJobContext, jobId: string, attempt: number):
   };
 }
 
-/** A node's upload receipt: the objects it wrote, or its error. */
+/** A node's upload receipt: the objects it wrote. */
 function parseReceipt(bytes: Uint8Array): ExportObject[] {
-  const receipt = JSON.parse(new TextDecoder().decode(bytes)) as { objects?: ExportObject[]; error?: string; errorClass?: unknown };
-  const failed = receiptError(receipt);
-  if (failed) throw failed;
+  const receipt = JSON.parse(new TextDecoder().decode(bytes)) as { objects?: ExportObject[] };
   if (!receipt.objects) throw new Error("parquet upload produced no receipt");
   return receipt.objects;
 }
@@ -238,7 +236,8 @@ export function createNodeRemote(context: NodeRemoteContext): GraphRemote {
         await rpc("completeScan", () => stub.completeScan({ ...attemptParams, scanIndex: input }));
       },
       abort: async (error: unknown) => {
-        await rpc("abortHashAttempt", () => stub.abortHashAttempt({ ...attemptParams, error: message(error) }));
+        const failed = await rpc("abortHashAttempt", () => stub.abortHashAttempt({ ...attemptParams, error: message(error) }));
+        return failed && receiptError(failed);
       },
     };
     const seal = () => rpc("sealReducer", () => stub.sealReducer(attemptParams));

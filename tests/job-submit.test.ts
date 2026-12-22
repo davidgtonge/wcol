@@ -18,9 +18,9 @@ installCoordinatorWasm(instantiateCoordinatorWasm);
 
 /**
  * One R2 object, `flat.parquet`, with an etag; other writes are kept and read back, except
- * those `failPut` fails.
+ * those `failPut` fails, once it says so.
  */
-function bucket(failPut: (key: string) => boolean = () => false) {
+function bucket(failPut: (key: string) => boolean | Promise<boolean> = () => false) {
   const objects = new Map<string, Uint8Array>([["flat.parquet", flat]]);
   const read = (bytes: Uint8Array) => ({
     body: new Uint8Array(),
@@ -41,7 +41,7 @@ function bucket(failPut: (key: string) => boolean = () => false) {
       return read(range ? bytes.subarray(range.offset, range.offset + range.length) : bytes);
     },
     async put(key: string, value: string | Uint8Array) {
-      if (failPut(key)) throw new Error(`R2 refused ${key}`);
+      if (await failPut(key)) throw new Error(`R2 refused ${key}`);
       objects.set(key, typeof value === "string" ? new TextEncoder().encode(value) : value);
       return { etag: "v1" };
     },
@@ -97,6 +97,7 @@ function supersededContext(): GraphJobContext {
     },
     work: new Map(),
     live: new Map(),
+    storing: new Map(),
     liveness: new Map(),
     wasm: objectWasm(createCoordinatorWasm),
     settings: jobSettings({}),
@@ -109,7 +110,7 @@ function supersededContext(): GraphJobContext {
  */
 function coordinator(
   env: Record<string, string>,
-  faults: { put?: (key: string) => boolean; store?: (value: unknown) => boolean } = {},
+  faults: { put?: (key: string) => boolean | Promise<boolean>; store?: (value: unknown) => boolean } = {},
 ) {
   const rows = new Map<string, unknown>();
   const store = {
@@ -143,10 +144,11 @@ function coordinator(
   return new WcolCoordinator(state, bindings);
 }
 
-const countJob = (jobId: string) =>
+const countJob = (jobId: string, fields: Record<string, unknown> = {}) =>
   new Request("http://coordinator/jobs", {
     method: "POST",
     body: JSON.stringify({
+      ...fields,
       jobId,
       sources: { t: { bucket: "output", key: "flat.parquet" } },
       sql: "SELECT COUNT(*) FROM t",
@@ -162,12 +164,15 @@ describe("coordinator settings", () => {
     assert.equal(JSON.parse(text).jobId, "good");
   });
 
-  it("refuses a job when a numeric setting is not a whole number, naming it", async () => {
+  it("refuses a job when a setting is not a value it takes, naming it", async () => {
     for (const [name, value] of [
       ["WCOL_DISPATCH_CONCURRENCY", "2.5"],
       ["WCOL_JOB_SYNC_MS", "soon"],
       ["WCOL_STALL_MS", "500"],
       ["WCOL_JSON_MAX_BYTES", "0"],
+      ["WCOL_MAX_NODES", "1.5"],
+      ["WCOL_MAX_REDUCERS", "abc"],
+      ["WCOL_MAX_CONTAINER_INSTANCE", "standard1"],
     ]) {
       const response = await coordinator({ [name]: value }).fetch(countJob(`bad-${name}`));
       const text = await response.text();
@@ -178,6 +183,36 @@ describe("coordinator settings", () => {
 });
 
 describe("job submission", () => {
+  const mistyped: readonly [string, unknown][] = [
+    ["idempotencyKey", 5],
+    ["maxNodes", "4"],
+    ["minBytesPerNode", 1.5],
+    ["minBytesPerNode", 2 ** 32],
+    ["hashReducers", "8"],
+    ["hashReducers", -1],
+    ["targetGroupBytes", "16 MiB"],
+    ["maxActiveIngress", 65],
+    ["reducers", "containers"],
+    ["reducerInstance", "standard1"],
+    ["failFirstAttemptTaskId", 2],
+  ];
+  for (const [field, value] of mistyped) {
+    it(`refuses ${field}: ${JSON.stringify(value)} as bad input, naming the field`, async () => {
+      const response = await coordinator({}).fetch(countJob("mistyped", { [field]: value }));
+      const text = await response.text();
+      assert.equal(response.status, 400, text);
+      const answer = JSON.parse(text) as { error: string; errorClass: string };
+      assert.match(answer.error, new RegExp(field));
+      assert.equal(answer.errorClass, "bad_input");
+    });
+  }
+
+  it("takes a field that is null, or a count of 0, as left out", async () => {
+    const unset = { maxNodes: 0, hashReducers: 0, targetGroupBytes: null, groupSpill: null, reducers: null, reducerInstance: null };
+    const response = await coordinator({}).fetch(countJob("unset", unset));
+    assert.equal(response.status, 200, await response.text());
+  });
+
   it("answers a failed attempt with its own cause when recording it fails too", async () => {
     const job = coordinator(
       {},
@@ -190,6 +225,20 @@ describe("job submission", () => {
     const text = await response.text();
     assert.equal(response.status, 500, text);
     assert.match(JSON.parse(text).error, /recovery artefacts not written: R2 refused/, text);
+  });
+
+  it("answers a repeated request with the first one's rows, which that one did not wait to store", async () => {
+    let store: (failed: boolean) => void = () => undefined;
+    const held = new Promise<boolean>((resolve) => (store = resolve));
+    const jobs = coordinator({}, { put: (key) => key.endsWith("/result.json") && held });
+    const first = (await (await jobs.fetch(countJob("twice"))).json()) as { rows: unknown[][] };
+    assert.deepEqual(first.rows, [[4]]);
+    const again = jobs.fetch(countJob("twice"));
+    store(false);
+    const second = (await (await again).json()) as { state: string; idempotent: boolean; result?: { rows: unknown[][] } };
+    assert.equal(second.idempotent, true);
+    assert.equal(second.state, "completed");
+    assert.deepEqual(second.result?.rows, first.rows);
   });
 
   it("answers a superseded request with where its job stands", async () => {

@@ -74,7 +74,7 @@ fn passing(id: u32, sink: bool) -> Task<Vec<u8>> {
         ports,
         outs: Vec::new(),
         ins: Vec::new(),
-        spill: SpillDir::new().spill(id),
+        spill: Spill::default(),
         sink: sink.then(Vec::new),
         measured: Measured::default(),
     }
@@ -170,7 +170,7 @@ fn unopenable() -> Vec<Slot<Vec<u8>>> {
         },
         outs: vec![out],
         ins: Vec::new(),
-        spill: SpillDir::new().spill(0),
+        spill: Spill::default(),
         sink: None,
     };
     vec![Slot::Unopened(producer), Slot::Parked(consumer)]

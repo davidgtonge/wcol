@@ -23,7 +23,9 @@ use wcol_exec::tasks::scan::program::scanner::{
 use wcol_exec::tasks::scan::program::ScanProgram;
 use wcol_parquet::{open_plan, plan_footer, Plan};
 use wcol_plan::plan::late_rows::{plan_late_pick, plan_late_read, LateOutput};
-use wcol_plan::plan::{plan_query_job, ExecutionPlan, PhysicalPlannerConfig, TaskProgram};
+use wcol_plan::plan::{
+    plan_query_job, plan_sql, ExecutionPlan, PhysicalPlannerConfig, TaskProgram,
+};
 
 /// The coordinator's batch rows (`plan-dispatch.ts`).
 const BATCH_ROWS: u32 = 32_768;
@@ -87,12 +89,20 @@ fn node_programs(
     config: &PhysicalPlannerConfig,
 ) -> WcolResult<(Vec<ScanProgram>, bool)> {
     let objects = [("hits", footer)];
-    let Some((pick, _, columns)) = plan_late_pick(sql, &objects, BATCH_ROWS, config)? else {
+    let planned = plan_sql(sql, footer)?;
+    let Some((pick, _, columns)) = plan_late_pick(&planned, &objects, BATCH_ROWS, config)? else {
         let (exec, _, _) = plan_query_job(sql, &objects, nodes, BATCH_ROWS, config)?;
         return Ok((scans(exec), false));
     };
     let picked = pick_every_row_group(footer, columns[0].column);
-    let (read, _) = plan_late_read(sql, &objects, &picked, BATCH_ROWS, config, LateOutput::Rows)?;
+    let (read, _) = plan_late_read(
+        &planned,
+        &objects,
+        &picked,
+        BATCH_ROWS,
+        config,
+        LateOutput::Rows,
+    )?;
     Ok(([scans(pick), scans(read)].concat(), true))
 }
 

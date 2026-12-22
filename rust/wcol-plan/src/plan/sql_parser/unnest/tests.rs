@@ -329,6 +329,33 @@ fn a_with_query_reads_the_table_its_name_was() {
     rewrites(&read, &read);
 }
 
+/// An EXISTS with a WITH of its own reads that WITH's query, not what its name is around it: a
+/// WITH query, or the table.
+#[test]
+fn an_exists_reads_its_own_with() {
+    for (around, own, from) in [
+        (
+            "WITH g AS (SELECT k FROM t WHERE a = 1 GROUP BY k)",
+            "WITH g AS (SELECT k FROM t WHERE a = 2 GROUP BY k)",
+            "g",
+        ),
+        (
+            "",
+            "WITH t AS (SELECT k FROM t WHERE a = 2)",
+            "(SELECT k FROM t GROUP BY k) g",
+        ),
+    ] {
+        let reader = format!("{around} SELECT k, COUNT(*) FROM t h WHERE");
+        rewrites(
+            &format!("{reader} EXISTS ({own} SELECT 1 FROM {from} WHERE g.k = h.k) GROUP BY k"),
+            &format!(
+                "{reader} h.k IN ({own} SELECT g.k FROM {from} WHERE g.k IS NOT NULL GROUP BY \
+                 g.k) GROUP BY k"
+            ),
+        );
+    }
+}
+
 #[test]
 fn numbers_nested_queries_as_the_parser_does() {
     // The joined queries were 0 and 1, the scalar subquery 2; the fused join is now 0.

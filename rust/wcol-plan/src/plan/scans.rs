@@ -10,8 +10,10 @@ use wcol_exec::tasks::scan::program::{
 
 use crate::plan::logical::Limit;
 use crate::plan::physical_plan::{smallest_groups, ChunkMeta, HashKeys, Merge, Scan, Shape};
+use crate::plan::result::export_columns_of;
 use wcol_aggregate::combine::Route;
 use wcol_data::catalog::CatalogColumn;
+use wcol_data::error::WcolResult;
 use wcol_exec::program::compute::Computed;
 use wcol_exec::program::types::{AggExpr, ClaimUnit, NodeId, SortKey, SortTarget, Window};
 use wcol_exec::tasks::scan::program::ingest::IngestGroup;
@@ -309,15 +311,16 @@ fn route(keys: HashKeys) -> Route {
 }
 
 /// What a scan, or a join's task, of a plan of `shape` makes of the rows it keeps. `lent` is the
-/// columns of them, `computed` those of these it computes; its combiners, if it aggregates, hold
-/// `table_bytes` between them.
+/// columns of them, among `catalog`'s, `computed` those of these it computes; its combiners, if it
+/// aggregates, hold `table_bytes` between them. A column that WCOL cannot write as Parquet is
+/// refused where the task writes it.
 pub fn scan_output(
     shape: &Shape,
     lent: &[u32],
     computed: &[Computed],
     catalog: &[CatalogColumn],
     table_bytes: u64,
-) -> ScanOutput {
+) -> WcolResult<ScanOutput> {
     let rows = |project: &Option<Vec<u32>>, top_k, send| {
         ScanOutput::Rows(Rows {
             columns: project.clone().unwrap_or_else(|| lent.to_vec()),
@@ -342,19 +345,20 @@ pub fn scan_output(
         });
         (!columns.is_empty()).then_some(columns)
     };
-    match shape {
+    Ok(match shape {
         Shape::Parts {
             project,
             row_group_rows,
             partition_columns,
-        } => rows(
-            project,
-            None,
-            RowSend::Parquet {
+        } => {
+            let ids = project.clone().unwrap_or_else(|| lent.to_vec());
+            let send = RowSend::Parquet {
                 row_group_rows: *row_group_rows,
+                columns: export_columns_of(&ids, catalog)?,
                 partition_columns: partition_columns.clone(),
-            },
-        ),
+            };
+            rows(&Some(ids), None, send)
+        }
         // A window reads every row.
         Shape::Rows {
             windows,
@@ -405,7 +409,7 @@ pub fn scan_output(
             let route = route(partitioning.partial_keys(group_by));
             combines(parts, partitioning.partitions, route, table_bytes, smallest)
         }
-    }
+    })
 }
 
 /// The groups a grouped scan keeps when only the smallest by key are wanted

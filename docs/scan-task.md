@@ -78,7 +78,7 @@ Checked in `wcol-phase6`:
        Rows { project: Vec<u32>, top_k: Option<(Vec<SortKey>, u64)>, send: RowSend },
    }
    struct Combine { group_by, aggregates, partitions: u32, table_bytes: u64 }
-   enum RowSend { Coordinator, Ranges(RangePartitionPlan), Parquet { row_group_rows, partition_columns }, Resident(KMeansConfig) }
+   enum RowSend { Coordinator, Ranges(RangePartitionPlan), Parquet { row_group_rows, columns, partition_columns }, Resident(KMeansConfig) }
    ```
 
    A scan may combine more than one computation on the same decoded, filtered batch.

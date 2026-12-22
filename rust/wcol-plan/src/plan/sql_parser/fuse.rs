@@ -5,7 +5,8 @@
 //! it fits.
 
 use super::lower::same_name;
-use super::walk::{children, visit_mut};
+use super::plan::has_aggregate;
+use super::walk::visit_mut;
 use super::{AggFn, Expr, Ident, OrderItem, Query, SelectItem, Source, Written};
 use wcol_predicate::CmpOp;
 
@@ -23,9 +24,10 @@ pub(super) struct Branch<'a> {
 }
 
 impl<'a> Branch<'a> {
-    /// `query` as a branch: a query of a table or WITH query that groups by expressions, neither
-    /// DISTINCT, cut nor windowed, and nesting no query; `None` otherwise. A HAVING's name of a
-    /// SELECT alias is the aliased expression, as planning reads it.
+    /// `query` as a branch: a query of a table or WITH query that groups by expressions, or by its
+    /// SELECT list as DISTINCT does, neither cut nor windowed, and nesting no query; `None`
+    /// otherwise. A HAVING's name of a SELECT alias is the aliased expression, as planning reads
+    /// it.
     pub fn of(query: Written<'a>) -> Option<Self> {
         let Query {
             distinct,
@@ -44,8 +46,16 @@ impl<'a> Branch<'a> {
         };
         let cut = limit.is_some() || offset.is_some();
         let ordinal = keys.iter().any(|key| matches!(key, Expr::Int(_)));
-        if cut || distinct || ordinal || !from.with.is_empty() {
+        if cut || ordinal || !from.with.is_empty() {
             return None;
+        }
+        if distinct {
+            let keyless =
+                |item: &SelectItem<'_>| item.expr == Expr::Star || has_aggregate(&item.expr);
+            if !keys.is_empty() || having.is_some() || select.iter().any(keyless) {
+                return None;
+            }
+            keys = select.iter().map(|item| item.expr.clone()).collect();
         }
         if let Some(having) = &mut having {
             unalias(having, &select, &keys);
@@ -102,8 +112,7 @@ pub(super) type Selects<'a> = Vec<Vec<SelectItem<'a>>>;
 /// and any of their own filters, its HAVING the combination's, and its SELECT list and ORDER BY
 /// the first part's; and each part's SELECT list over its own rows. `None` where they do not
 /// fuse: their sources or keys differ, a part kept where absent has a HAVING that may be NULL or
-/// keeps every group, a part kept either way has a HAVING, or the fused query would count more
-/// than one DISTINCT, which planning refuses.
+/// keeps every group, or a part kept either way has a HAVING.
 pub(super) fn fuse<'a>(
     parts: Vec<(Branch<'a>, Keep)>,
     nulls: Nulls,
@@ -197,12 +206,6 @@ pub(super) fn fuse<'a>(
             (Keep::Either, _) => {}
         }
         selects.push(select);
-    }
-    let mut distinct: Vec<&Expr<'a>> = Vec::new();
-    let exprs = (selects.iter().flatten().map(|item| &item.expr)).chain(&having);
-    exprs.for_each(|expr| distinct_counts(expr, &mut distinct));
-    if distinct.len() > 1 {
-        return None;
     }
     let query = Query {
         select: selects[0].clone(),
@@ -310,19 +313,6 @@ fn never_null(predicate: &Expr<'_>) -> bool {
     }
 }
 
-/// The COUNT(DISTINCT)s of `expr`, each once, onto `found`.
-fn distinct_counts<'e, 'a>(expr: &'e Expr<'a>, found: &mut Vec<&'e Expr<'a>>) {
-    match expr {
-        Expr::Agg {
-            func: AggFn::Count,
-            distinct: true,
-            ..
-        } if !found.contains(&expr) => found.push(expr),
-        Expr::Agg { .. } => {}
-        _ => (children(expr).into_iter()).for_each(|child| distinct_counts(child, found)),
-    }
-}
-
 /// Whether `name` is one of the group `keys`: a HAVING reads that key before an alias.
 pub(super) fn names_key(keys: &[Expr<'_>], name: Ident<'_>) -> bool {
     keys.iter().any(|key| match key {
@@ -333,7 +323,7 @@ pub(super) fn names_key(keys: &[Expr<'_>], name: Ident<'_>) -> bool {
 
 /// A HAVING's names of `select`'s aliases, as the expressions they alias, but for a key's. An
 /// aggregate reads the rows, whose columns no alias names.
-fn unalias<'a>(expr: &mut Expr<'a>, select: &[SelectItem<'a>], keys: &[Expr<'a>]) {
+pub(super) fn unalias<'a>(expr: &mut Expr<'a>, select: &[SelectItem<'a>], keys: &[Expr<'a>]) {
     visit_mut(expr, &mut |expr| {
         let Expr::Ident(name) = *expr else {
             return !matches!(expr, Expr::Agg { .. });

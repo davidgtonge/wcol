@@ -217,11 +217,6 @@ fn plan_nested(
             format!("a subquery of {width} columns, not one"),
         ));
     }
-    if nesting == Nesting::Table && matches!(exec, ExecutionPlan::Footer(_)) {
-        return Err(refused(
-            "a CTE or derived table the footer answers, which writes no table",
-        ));
-    }
     Ok((exec, plan, columns))
 }
 

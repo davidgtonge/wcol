@@ -1,6 +1,7 @@
 /** The demo page: a source, a SQL box, and the answer with its timing. */
 
 import { createWcol, type QueryAnswer } from "./client.ts";
+import { sqlHtml } from "./highlight.ts";
 
 const MIB = 1024 * 1024;
 /** Rows drawn as table rows; the rest are counted. */
@@ -26,6 +27,7 @@ const ui = {
   rowCap: element<HTMLInputElement>("rowcap"),
   source: element<HTMLSpanElement>("source"),
   sql: element<HTMLTextAreaElement>("sql"),
+  painted: element<HTMLPreElement>("painted"),
   run: element<HTMLButtonElement>("run"),
   state: element<HTMLSpanElement>("state"),
   error: element<HTMLDivElement>("error"),
@@ -56,6 +58,11 @@ function useSample(): void {
   useUrl(SAMPLE);
 }
 
+/** The box's text, coloured under it. A last line that is empty has no height without the line break. */
+function paintSql(): void {
+  ui.painted.innerHTML = `${sqlHtml(ui.sql.value)}\n`;
+}
+
 ui.drop.addEventListener("click", () => ui.file.click());
 ui.file.addEventListener("change", () => {
   const file = ui.file.files?.[0];
@@ -77,9 +84,12 @@ for (const example of document.querySelectorAll<HTMLButtonElement>("button[data-
   example.addEventListener("click", () => {
     useSample();
     ui.sql.value = example.dataset.sql ?? "";
+    paintSql();
   });
 }
 useSample();
+paintSql();
+ui.sql.addEventListener("input", paintSql);
 ui.run.addEventListener("click", () => void run());
 ui.sql.addEventListener("keydown", (event) => {
   if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) void run();

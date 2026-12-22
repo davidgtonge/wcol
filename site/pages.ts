@@ -1,5 +1,6 @@
 /** The site's five pages. */
 
+import { shellHtml } from "../src/browser/highlight.ts";
 import { type BenchRow, type BenchRun, geomean, ratioChart, timingsTable, totalSeconds } from "./bench.ts";
 
 const GITHUB = "https://github.com/davidgtonge/wcol";
@@ -32,6 +33,7 @@ export function page(route: Route, title: string, body: string): string {
 <link rel="icon" href="data:,">
 <link rel="stylesheet" href="/nav.css">
 <link rel="stylesheet" href="/site.css">
+<script type="module" src="/copy.js"></script>
 </head>
 <body>
 ${nav(route)}
@@ -55,22 +57,33 @@ const runLink = (run: string, text: string) => `<a href="${GITHUB}/actions/runs/
 
 const LATEST = `${GITHUB}/releases/latest/download`;
 
-const DOWNLOAD = `<pre><code>curl -L ${LATEST}/wcol-linux-$(uname -m).tar.gz | tar xz
+const DOWNLOADS = [
+  ["wcol-linux-x86_64.tar.gz", "Linux x64"],
+  ["wcol-linux-aarch64.tar.gz", "Linux arm64"],
+  ["wcol-macos-aarch64.tar.gz", "Mac (Apple silicon)"],
+  ["wcol-windows-x86_64.zip", "Windows x64"],
+] as const;
+
+const snippet = (commands: string) => `<div class="snippet"><pre><code>${shellHtml(commands)}</code></pre></div>`;
+
+const QUICKSTART = snippet(`curl -L ${LATEST}/wcol-linux-$(uname -m).tar.gz |
+  tar xz
 curl -LO ${GITHUB}/raw/main/data/hits_subset_500k.parquet
 wcol-linux-$(uname -m)/native_run hits_subset_500k.parquet \\
-  "SELECT RegionID, COUNT(*) AS n FROM hits GROUP BY RegionID ORDER BY n DESC LIMIT 5"</code></pre>`;
+  "SELECT RegionID, COUNT(*) AS n FROM hits GROUP BY RegionID ORDER BY n DESC LIMIT 5"`);
 
 export function home({ x86, arm }: Runs): string {
   const row = (arch: string, run: BenchRun) =>
     `<tr><td>${arch} (${run.cpu})</td><td>${totalSeconds(run, "wcolMs")}</td><td>${totalSeconds(run, "duckdbMs")}</td></tr>`;
   return `<h1>WCOL</h1>
 <p>WCOL is a SQL engine for Parquet files, written in Rust. The same engine runs as a native program, in the browser, and on Cloudflare.</p>
-<p class="actions"><a href="/playground/">Try it in your browser</a><a href="#download">Download</a><a href="${GITHUB}">GitHub</a></p>
+<p class="actions"><a class="primary" href="/playground/">Try it in your browser</a><a href="#download">Download</a><a href="${GITHUB}">GitHub</a></p>
 
 <h2 id="download">Download</h2>
-<p>On Linux, x86-64 or arm64, these lines fetch the program and a 60 MB sample file, and run a query:</p>
-${DOWNLOAD}
-<p>On a Mac with Apple silicon, use <code>wcol-macos-aarch64</code> in place of <code>wcol-linux-$(uname -m)</code>. For Windows, download <a href="${LATEST}/wcol-windows-x86_64.zip">the zip file</a>.</p>
+<p class="actions">${DOWNLOADS.map(([file, label]) => `<a href="${LATEST}/${file}">${label}</a>`).join("")}</p>
+<p>Or, on Linux, fetch it with a 60 MB sample file and run a query:</p>
+${QUICKSTART}
+<p>On a Mac, use <code>wcol-macos-aarch64</code> in place of <code>wcol-linux-$(uname -m)</code>. If macOS blocks a copy you downloaded with a browser, run <code>xattr -d com.apple.quarantine native_run</code> in its folder.</p>
 
 <h2>Speed</h2>
 <p>Total time for ClickBench's 43 queries over 100 million rows, with 4 threads and 12 GiB of memory for each engine:</p>
@@ -149,16 +162,16 @@ ${ratioChart(x86, arm)}
 
 <h2>Run it yourself</h2>
 <p>In a copy of the repository, with Rust, Node and the DuckDB command line installed, after <code>npm ci</code>:</p>
-<pre><code>curl -O https://datasets.clickhouse.com/hits_compatible/hits.parquet
-RUNS=5 THREADS=4 BUDGET_GIB=12 KILL_GIB=13 npx tsx scripts/native-vs-duckdb.ts hits.parquet</code></pre>`;
+${snippet(`curl -O https://datasets.clickhouse.com/hits_compatible/hits.parquet
+RUNS=5 THREADS=4 BUDGET_GIB=12 KILL_GIB=13 npx tsx scripts/native-vs-duckdb.ts hits.parquet`)}`;
 }
 
 export function docs(): string {
   return `<h1>Docs</h1>
 
 <h2>Quickstart</h2>
-<p>Download the program for Linux (glibc 2.35 or newer; on x86-64, a CPU with AVX2) and query a sample file:</p>
-${DOWNLOAD}
+<p>On Linux (glibc 2.35 or newer; on x86-64, a CPU with AVX2), download the program and query a sample file. For a Mac or Windows, see the <a href="/#download">downloads</a>.</p>
+${QUICKSTART}
 <p>The answer is printed as JSON, and the time taken goes to stderr. To query your own file, pass its path and call the table <code>hits</code>, or name it yourself:</p>
 <ul>
 <li><code>--table NAME</code> sets the table's name.</li>
@@ -166,10 +179,10 @@ ${DOWNLOAD}
 <li><code>--threads N</code> sets the number of threads. The default is one per core.</li>
 </ul>
 <p>To build from source instead, with <a href="https://rustup.rs">Rust</a> installed:</p>
-<pre><code>git clone ${GITHUB}.git
+${snippet(`git clone ${GITHUB}.git
 cd wcol/rust
 cargo build --release --locked -p wcol --features native --bin native_run
-target/release/native_run ../data/hits_subset_500k.parquet "SELECT COUNT(*) FROM hits"</code></pre>
+target/release/native_run ../data/hits_subset_500k.parquet "SELECT COUNT(*) FROM hits"`)}
 
 <h2>Supported SQL</h2>
 <div class="scroll"><table>

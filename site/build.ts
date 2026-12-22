@@ -39,7 +39,7 @@ fs.cpSync(APP, path.join(DIST, "playground"), { recursive: true });
 write("playground/index.html", playground(fs.readFileSync(path.join(APP, "index.html"), "utf8")));
 fs.cpSync(path.join(ROOT, SAMPLE), path.join(DIST, "playground", SAMPLE));
 
-for (const file of ["site.css", "nav.css", "query.svg"]) fs.copyFileSync(path.join(SITE, file), path.join(DIST, file));
+for (const file of ["site.css", "nav.css", "copy.js", "query.svg"]) fs.copyFileSync(path.join(SITE, file), path.join(DIST, file));
 for (const name of MOVED) {
   write(
     `${name}.html`,

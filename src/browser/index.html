@@ -9,13 +9,13 @@
   :root {
     --bg: #f6f7f9; --panel: #ffffff; --ink: #14171c; --muted: #5d6673; --line: #e2e5ea;
     --accent: #2563eb; --accent-soft: #dbe6fd; --ok: #15803d; --ok-soft: #dcf2e3;
-    --bad: #c42b2b; --bad-soft: #fbe0e0; --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    --bad: #c42b2b; --bad-soft: #fbe0e0; --call: #7c3aed; --number: #b45309; --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   }
   @media (prefers-color-scheme: dark) {
     :root {
       --bg: #0e1116; --panel: #161b22; --ink: #e6e9ee; --muted: #8b95a3; --line: #262d37;
       --accent: #5b8def; --accent-soft: #1c2a44; --ok: #3fb96d; --ok-soft: #15301f;
-      --bad: #f06a6a; --bad-soft: #3c1a1a;
+      --bad: #f06a6a; --bad-soft: #3c1a1a; --call: #b79bf5; --number: #e0a458;
     }
   }
   * { box-sizing: border-box; }
@@ -28,7 +28,17 @@
   section + section { margin-top: 16px; }
   h2 { font-size: 12px; text-transform: uppercase; letter-spacing: .6px; color: var(--muted); margin: 0 0 10px; font-weight: 600; }
   textarea, input, button { font: inherit; color: var(--ink); }
-  textarea { width: 100%; min-height: 200px; resize: vertical; font-family: var(--mono); font-size: 13px; padding: 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); }
+  /* The coloured text lies under a textarea whose own text is clear; the two grow together, so neither scrolls. */
+  .editor { display: grid; min-height: 200px; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); }
+  .editor:focus-within { border-color: var(--accent); }
+  .editor > * { grid-area: 1 / 1; margin: 0; padding: 10px; border: 0; min-width: 0; font: 13px/1.5 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; }
+  .editor textarea { resize: none; overflow: hidden; outline: 0; background: none; color: transparent; caret-color: var(--ink); }
+  .editor textarea::selection { background: color-mix(in srgb, var(--accent) 35%, transparent); }
+  .hl-keyword { color: var(--accent); }
+  .hl-call { color: var(--call); }
+  .hl-string { color: var(--ok); }
+  .hl-number { color: var(--number); }
+  .hl-comment { color: var(--muted); }
   input { padding: 6px 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); }
   .controls { display: flex; flex-wrap: wrap; gap: 10px 14px; align-items: end; margin-top: 10px; }
   .controls label { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--muted); }
@@ -88,7 +98,14 @@ FROM regions
 ORDER BY views DESC, RegionID
 LIMIT 10">Running total</button>
       </div>
-      <textarea id="sql" spellcheck="false">SELECT RegionID, COUNT(*) AS c FROM hits GROUP BY RegionID ORDER BY c DESC LIMIT 10</textarea>
+      <div class="editor">
+        <pre id="painted" aria-hidden="true"></pre>
+        <textarea id="sql" aria-label="SQL" spellcheck="false">SELECT RegionID, COUNT(*) AS c
+FROM hits
+GROUP BY RegionID
+ORDER BY c DESC
+LIMIT 10</textarea>
+      </div>
       <div class="status">
         <button class="run" id="run">Run</button>
         <span class="muted small">Ctrl/Cmd + Enter</span>

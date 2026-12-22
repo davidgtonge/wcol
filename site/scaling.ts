@@ -4,11 +4,11 @@ import fs from "node:fs";
 import { parseCsv } from "./bench.ts";
 import { GITHUB, MAIN } from "./pages.ts";
 
-const ENGINES = ["wcol", "duckdb", "clickhouse"] as const;
-type Engine = (typeof ENGINES)[number];
+export const ENGINES = ["wcol", "duckdb", "clickhouse"] as const;
+export type Engine = (typeof ENGINES)[number];
 /** The runner and its method are on a branch of their own, in draft pull request #75. */
 const METHOD = `${GITHUB}/blob/f37e657df0ced23344d103f8f59100968a34c10b/docs/matrix.md`;
-const NAME: Readonly<Record<Engine, string>> = { wcol: "WCOL", duckdb: "DuckDB", clickhouse: "ClickHouse" };
+export const NAME: Readonly<Record<Engine, string>> = { wcol: "WCOL", duckdb: "DuckDB", clickhouse: "ClickHouse" };
 
 type Answer = {
   readonly query: string;
@@ -21,7 +21,7 @@ type Answer = {
 };
 
 /** One engine at one number of cores and one memory limit. */
-type Cell = {
+export type Cell = {
   readonly engine: Engine;
   readonly version: string;
   readonly dates: readonly string[];
@@ -281,6 +281,37 @@ ${[...ticks, ...groups].join("\n")}
 </svg>`;
 }
 
+/** The heatmap's steps: a query's block is of the first one its time is under, and the last has no end. */
+const STEPS = [0.1, 0.3, 1, 3, 10, 30, Infinity];
+const secondsText = (answer: Answer) => (answer.failure === null ? `${(answer.ms / 1000).toFixed(answer.ms < 10_000 ? 2 : 1)} s` : answer.failure);
+
+/** An engine's time for every query, a row a memory limit. */
+function heatPanel(cells: readonly Cell[]): string {
+  const [left, top, rowHeight] = [44, 40, 20];
+  const step = (WIDTH - left) / cells[0]!.answers.length;
+  const title = NAME[cells[0]!.engine];
+  const ticks = [0, 10, 20, 30, 40].map((query) => `<text x="${(left + (query + 0.5) * step).toFixed(1)}" y="${top - 8}" text-anchor="middle">Q${query}</text>`);
+  const names = cells.map((cell, i) => `<text x="0" y="${top + i * rowHeight + 13}">${memoryName(cell.memoryMib)}</text>`);
+  const queries = cells[0]!.answers.map(({ query }, q) => {
+    const blocks = cells.map((cell, i) => {
+      const answer = cell.answers[q]!;
+      const look = answer.failure === null ? `heat-${STEPS.findIndex((most) => answer.ms / 1000 < most)}` : "missing";
+      return `<rect class="${look}" x="${(left + q * step + 0.4).toFixed(1)}" y="${top + i * rowHeight}" width="${(step - 0.8).toFixed(1)}" height="${rowHeight - 1.5}"/>`;
+    });
+    return `<g><title>${title}, ${query}: ${cells.map((cell) => `${secondsText(cell.answers[q]!)} with ${memoryName(cell.memoryMib)}`).join(", ")}</title>${blocks.join("")}</g>`;
+  });
+  return `<svg viewBox="0 0 ${WIDTH} ${top + cells.length * rowHeight}" role="img" aria-label="${title}: the time of every query, by memory. The table below has the numbers.">
+<text class="title" x="0" y="11">${title}</text>
+${[...ticks, ...names, ...queries].join("\n")}
+</svg>`;
+}
+
+/** What the heatmap's steps stand for. */
+const heatScale = `<svg viewBox="0 0 ${WIDTH} 140" role="img" aria-label="The steps of time">
+<text class="title" x="0" y="11">Time of a query</text>
+${STEPS.map((most, i) => `<rect class="heat-${i}" x="0" y="${22 + i * 17}" width="24" height="14"/><text x="32" y="${33 + i * 17}">${i === 0 ? `Under ${most} s` : most === Infinity ? `${STEPS[i - 1]} s or more` : `${STEPS[i - 1]} to ${most} s`}</text>`).join("\n")}
+</svg>`;
+
 /** Queries in order, runs of them shortened: "Q4, Q8 to Q11". */
 function shortened(queries: readonly string[]): string {
   const runs: number[][] = [];
@@ -322,12 +353,27 @@ function timesAsFast(one: Cell, other: Cell, of: (answer: Answer) => number): { 
   return { times: Math.exp(ratios.reduce((sum, ratio) => sum + ratio, 0) / ratios.length), queries: ratios.length };
 }
 
+/**
+ * ClickBench's cold score of each engine at one configuration. A query's ratio is its first try, plus the time to
+ * start, over the fastest engine's; a query without an answer counts as twice the engine's slowest, and as 600 s at
+ * least. The score is the geometric mean of the ratios.
+ */
+function coldScores(cells: readonly Cell[], startup: "with startup" | "without startup"): number[] {
+  const times = cells.map((cell) => cell.answers.map((answer) => (answer.failure === null ? answer.coldMs + (startup === "with startup" ? cell.startupMs : 0) : null)));
+  const fastest = times[0]!.map((_, q) => Math.min(...times.map((some) => some[q] ?? Infinity)));
+  return times.map((some) => {
+    const missing = 2 * Math.max(300_000, ...some.map((ms) => ms ?? 0));
+    const ratios = some.flatMap((ms, q) => (fastest[q] === Infinity ? [] : [Math.log(((ms ?? missing) + 10) / (fastest[q]! + 10))]));
+    return Math.exp(ratios.reduce((sum, ratio) => sum + ratio, 0) / ratios.length);
+  });
+}
+
 const fasterOn = (one: Cell, other: Cell) => one.answers.filter((answer, i) => answer.ms < other.answers[i]!.ms).length;
 const listed = (items: readonly string[]) => (items.length < 2 ? items.join() : `${items.slice(0, -1).join(", ")} and ${items.at(-1)}`);
 const versionOf = (cells: readonly Cell[], engine: Engine) => cells.find((cell) => cell.engine === engine)!.version;
 
 /** The days the cells were measured, such as "20 and 21 December". */
-function daysOf(cells: readonly Cell[]): string {
+export function daysOf(cells: readonly Cell[]): string {
   const days = [...new Set(cells.flatMap((cell) => cell.dates))].sort().map((date) => new Date(date).toLocaleDateString("en-GB", { day: "numeric", month: "long", timeZone: "UTC" }));
   const month = days[0]!.split(" ")[1]!;
   return days.every((day) => day.endsWith(month)) ? `${listed(days.map((day) => day.split(" ")[0]!))} ${month}` : listed(days);
@@ -384,6 +430,14 @@ export function scaling({ machine, cells }: Grid): string {
     memoryMib,
     items: ENGINES.map((engine) => cellAt(engine, cores, memoryMib)).map((cell) => ({ engine: cell.engine, look: lookOf(cell), text: totalText(cell, cell.coldSeconds), value: cell.coldSeconds })),
   }));
+  const scoresAt = (cell: Cell, startup: "with startup" | "without startup") => coldScores(ENGINES.map((engine) => cellAt(engine, cell.cores, cell.memoryMib)), startup);
+  /** The configurations where an engine's score is the best one. */
+  const best = (engine: Engine, startup: "with startup" | "without startup") =>
+    wcol.filter((cell) => {
+      const scores = scoresAt(cell, startup);
+      return scores[ENGINES.indexOf(engine)] === Math.min(...scores);
+    });
+  const scoredFirst = best("wcol", "with startup").length;
   const coldTotals = cells.flatMap((cell) => cell.coldSeconds ?? []);
   const coldScale: Scale = { range: [Math.min(...coldTotals) * 0.9, Math.max(...coldTotals) * 1.05], ticks: [30, 60, 120, 240], tick: (value) => `${value} s` };
   const coldPanels = [[1, 2], [4, 6]].map((some) => rowsPanel(`${listed(some.map(String))} cores`, coldRows.filter((row) => some.includes(row.cores)), coldScale));
@@ -431,6 +485,16 @@ export function scaling({ machine, cells }: Grid): string {
   const clickhouseFrom = Math.min(...clickhouseTimes.filter(({ times }) => times < 0.995).map(({ memoryMib }) => memoryMib));
   if (Math.min(...duckdbTimes) < 1 || clickhouseTimes.some(({ memoryMib, times }) => memoryMib >= clickhouseFrom && times >= 0.995)) throw new Error("the text beside the times-as-fast chart is no longer true");
 
+  const HEAT_CORES = 4;
+  const heat = ENGINES.map((engine) => cells.filter((cell) => cell.engine === engine && cell.cores === HEAT_CORES));
+  const heatLimits = heat[0]!.map((cell) => cell.memoryMib);
+  const heatTable = table(
+    ["Query", ...heat.flat().map((cell) => `${NAME[cell.engine]}, ${memoryName(cell.memoryMib)}`)],
+    heat[0]![0]!.answers.map((answer, q) => [answer.query, ...heat.flat().map((cell) => secondsText(cell.answers[q]!))]),
+  );
+  /** How many queries took more than twice as long with the least memory as with the most. */
+  const slowed = heat.map((some) => some[0]!.answers.filter((answer, q) => answer.failure !== null || answer.ms > 2 * some.at(-1)!.answers[q]!.ms).length);
+
   const [wcolMost, clickhouseMost] = [cellAt("wcol", 6, 32768), cellAt("clickhouse", 6, 32768)];
   const gap = costliest(wcolMost, clickhouseMost);
   const clickhouseAhead = wcol.filter((cell) => {
@@ -471,7 +535,7 @@ ${finishedPanels.join("\n")}
 ${failuresTable}
 </details>
 
-<h2>Startup and cold queries</h2>
+<h2 id="startup">Startup and cold queries</h2>
 <figure>
 <div class="panels">
 ${startupPanel(cells)}
@@ -486,12 +550,15 @@ ${coldPanels.join("\n")}
 <figcaption>Total time for the 43 queries run cold: the first try of each, with the data file not yet in memory. Further left is faster. A hollow mark is an engine that did not finish every query, so it has no total.</figcaption>
 </figure>
 <p>WCOL had the lowest cold total in ${wcolLowest.length} of the ${wcol.length} configurations. In ${wcolLowest.filter(alone).length} of those it was the only engine to finish every query. ClickHouse had the lowest in ${clickhouseLowest.length}: ${configurations(clickhouseLowest)}.</p>
+<p>ClickBench's cold score adds the time to start to the first try of every query, and then counts every query the same. By that score WCOL came first in ${scoredFirst === wcol.length ? "all" : `${scoredFirst} of the`} ${wcol.length} configurations. Without the time to start, ClickHouse would come first in ${best("clickhouse", "without startup").length}: ${configurations(best("clickhouse", "without startup"))}.</p>
 <details>
 <summary>The numbers in a table</summary>
 <p>Time to start:</p>
 ${byConfiguration((cell) => `${cell.startupMs.toFixed(0)} ms`)}
 <p>Total time for the first try, or how many of the 43 queries the engine finished:</p>
 ${byConfiguration((cell) => totalText(cell, cell.coldSeconds))}
+<p>ClickBench's cold score, where 1.00 is the fastest engine at every query:</p>
+${byConfiguration((cell) => scoresAt(cell, "with startup")[ENGINES.indexOf(cell.engine)]!.toFixed(2))}
 </details>
 
 <h2>More cores</h2>
@@ -512,9 +579,23 @@ ${timesPanels.join("\n")}
 <figcaption>How many times as fast as the other engine WCOL is, on the geometric mean, where every query counts the same. Like ClickBench, we first add 10 ms to each time. Hot is a query that has run before, and cold is its first try. A hollow mark counts only the queries that both engines finished.</figcaption>
 </figure>
 <p>Hot, WCOL was ${Math.min(...duckdbTimes).toFixed(1)} to ${Math.max(...duckdbTimes).toFixed(1)} times as fast as DuckDB. With ${memoryName(clickhouseFrom)} or more, ClickHouse was faster than WCOL, up to ${(1 / Math.min(...clickhouseTimes.map(({ times }) => times))).toFixed(1)} times as fast. With less memory WCOL was level with it or faster, up to ${Math.max(...clickhouseTimes.map(({ times }) => times)).toFixed(1)} times as fast.</p>
+<p>This build's times leave out opening the file and reading its footer, about 7&nbsp;ms a query, and the other engines' times count it. So for the shortest queries WCOL looks faster here than it is.</p>
 <details>
 <summary>The numbers in a table</summary>
 ${timesTable}
+</details>
+
+<h2>Every query by memory</h2>
+<figure>
+<div class="panels">
+${[...heat.map(heatPanel), heatScale].join("\n")}
+</div>
+<figcaption>Each block is a query on ${coresName(HEAT_CORES)}, from Q0 to Q42. The stronger its colour, the longer it took.</figcaption>
+</figure>
+<p>With ${memoryName(heatLimits[0]!)} instead of ${memoryName(heatLimits.at(-1)!)}, ${slowed[0]} of WCOL's 43 queries took more than twice as long, ${slowed[1]} of DuckDB's and ${slowed[2]} of ClickHouse's.</p>
+<details>
+<summary>The numbers in a table</summary>
+${heatTable}
 </details>
 
 <h2>Where WCOL is behind</h2>

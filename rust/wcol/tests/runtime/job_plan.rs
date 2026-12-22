@@ -296,6 +296,18 @@ fn identity_export_keeps_every_row() {
     assert_eq!(query(&parts[0], check, 1), query(&file, check, 1));
 }
 
+/// An export takes no more scans than have the host's fewest bytes each to read, as a query
+/// does.
+#[test]
+fn an_export_gives_each_scan_the_hosts_fewest_bytes() {
+    let file = fixture();
+    let sql = Some("SELECT p, d FROM t WHERE p > 1000000");
+    // A target file of one byte asks for every node.
+    let scans = |fewest| scan_programs_in(&export_plan(&file, sql, 3, 1, "", "", fewest));
+    assert_eq!(scans(Some(1)), 3);
+    assert_eq!(scans(Some(1 << 30)), 1);
+}
+
 /// A scan export fans out: each node writes its own part, and the parts union to the query.
 #[test]
 fn scan_export_writes_one_part_per_node() {

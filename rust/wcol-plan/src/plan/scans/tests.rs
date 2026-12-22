@@ -8,7 +8,7 @@ use wcol_exec::program::compute::{ColumnExpr, Computed};
 use wcol_exec::program::types::{AggExpr, AggKind, SortTarget, WindowFunction};
 use wcol_exec::tasks::scan::program::ingest::IngestGroupChunk;
 use wcol_exec::tasks::scan::program::scanner::ScannerSettings;
-use wcol_exec::tasks::scan::program::TopK;
+use wcol_exec::tasks::scan::program::{lent_columns, ScanSource, TopK};
 use wcol_predicate::{CmpOp, Literal, Predicate};
 
 fn sample_meta() -> ParquetMetadataCatalog {
@@ -242,7 +242,13 @@ fn source() -> ScanSource {
 }
 
 fn output(shape: &Shape) -> ScanOutput {
-    scan_output(shape, &source(), &row_id(), &[], 4096)
+    scan_output(
+        shape,
+        &lent_columns(&source().groups, &row_id()),
+        &row_id(),
+        &[],
+        4096,
+    )
 }
 
 fn row_id() -> [Computed; 1] {

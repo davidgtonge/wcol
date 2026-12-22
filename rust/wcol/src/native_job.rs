@@ -296,5 +296,6 @@ pub fn task_kind(program: &TaskProgram) -> &'static str {
         TaskProgram::Scan(_) => "scan",
         TaskProgram::Reducer(_) => "reducer",
         TaskProgram::Finaliser(_) => "finaliser",
+        TaskProgram::Join(_) => "join",
     }
 }

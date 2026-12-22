@@ -7,11 +7,12 @@
 //! and is refused where that cannot name its columns.
 
 use super::super::{AggFn, Expr, FrameBound, Window, WindowFrame};
-use super::{output_name, Columns, PlanError};
+use super::{column_literal, expr_to_literal, output_name, ColumnLiteral, Columns, PlanError};
 use wcol_data::catalog::ColumnKind;
-use wcol_exec::program::compute::Type;
+use wcol_exec::program::compute::{CastTo, ColumnExpr, Type};
 use wcol_exec::program::types::{self, AggKind, Frame, SortKey, SortTarget, WindowFunction};
 use wcol_exec::tasks::finalise::json::Print;
+use wcol_predicate::Literal;
 
 const FUNCTIONS: &str = "a window function other than ROW_NUMBER(), RANK(), DENSE_RANK(), LAG, \
      LEAD, COUNT, SUM and AVG";
@@ -28,8 +29,8 @@ pub(super) fn plan_window(
             ("row_number", []) => WindowFunction::RowNumber,
             ("rank", []) => WindowFunction::Rank,
             ("dense_rank", []) => WindowFunction::DenseRank,
-            ("lag", [arg, offset @ ..]) => shift(arg, -rows(offset)?, cols)?,
-            ("lead", [arg, offset @ ..]) => shift(arg, rows(offset)?, cols)?,
+            ("lag", [arg, rest @ ..]) => shift(arg, -1, rest, cols)?,
+            ("lead", [arg, rest @ ..]) => shift(arg, 1, rest, cols)?,
             _ => return Err(PlanError::Unsupported(FUNCTIONS)),
         },
         // A MIN or MAX of the one row `k` before is that row's value: LAG's.
@@ -40,7 +41,7 @@ pub(super) fn plan_window(
                 arg,
             },
             Some(k),
-        ) => shift(arg, -k, cols)?,
+        ) => shift(arg, -k, &[], cols)?,
         (
             Expr::Agg {
                 func,
@@ -95,25 +96,66 @@ pub(super) fn plan_window(
     })
 }
 
-/// `arg`'s value `by` rows on, a plain number's.
-fn shift(arg: &Expr<'_>, by: i64, cols: &mut Columns<'_, '_>) -> Result<WindowFunction, PlanError> {
+/// LAG or LEAD of `arg`, `by` rows on for each row of its offset, if `rest` has one, and its
+/// default after it. A date or time is a number of its units.
+fn shift(
+    arg: &Expr<'_>,
+    by: i64,
+    rest: &[Expr<'_>],
+    cols: &mut Columns<'_, '_>,
+) -> Result<WindowFunction, PlanError> {
     let column = cols.resolve(arg)?;
-    match cols.ty(column) {
-        Some(Type::Int | Type::Float) => Ok(WindowFunction::Shift { column, by }),
-        _ => Err(PlanError::Unsupported(
-            "a window LAG or LEAD of a column that is not a plain number",
-        )),
+    if cols.kind(column) != Some(ColumnKind::Number) {
+        return Err(PlanError::Unsupported("a window LAG or LEAD of text"));
+    }
+    let (rows, default) = match rest {
+        [] => (Some(1), None),
+        [rows] => (whole(rows), None),
+        [rows, default] => (whole(rows), Some(default_for(column, default, cols)?)),
+        _ => return Err(PlanError::Unsupported(FUNCTIONS)),
+    };
+    let by = (rows.and_then(|rows| rows.checked_mul(by))).ok_or(PlanError::Unsupported(
+        "a LAG or LEAD but of a whole number of rows",
+    ))?;
+    Ok(WindowFunction::Shift {
+        column,
+        by,
+        default,
+    })
+}
+
+/// The whole number `expr` is written as.
+fn whole(expr: &Expr<'_>) -> Option<i64> {
+    match expr_to_literal(expr)? {
+        Literal::Int(value) => Some(value),
+        _ => None,
     }
 }
 
-/// A LAG's or LEAD's offset: 1 without one, else a whole number, and no default.
-fn rows(offset: &[Expr<'_>]) -> Result<i64, PlanError> {
-    match offset {
-        [] => Ok(1),
-        [Expr::Int(rows)] if *rows >= 0 => Ok(*rows),
-        _ => Err(PlanError::Unsupported(
-            "a LAG or LEAD but of a whole number of rows, without a default",
-        )),
+/// The column holding LAG's or LEAD's default `expr`, which DuckDB casts to the type of its
+/// `column`. A fraction for an integer column is refused: DuckDB rounds one.
+fn default_for(column: u32, expr: &Expr<'_>, cols: &mut Columns<'_, '_>) -> Result<u32, PlanError> {
+    const OTHER: PlanError =
+        PlanError::Unsupported("a LAG or LEAD default of another type than its column");
+    // A date's or time's text, or a DECIMAL's number, in the column's units.
+    if cols.print(column) != Print::Plain && expr_to_literal(expr).is_some() {
+        let ColumnLiteral::Scaled(literal) = column_literal(expr, column, cols)? else {
+            return Err(OTHER);
+        };
+        let units = literal.value().ok_or(OTHER)?;
+        return cols.resolve(&Expr::Int(units));
+    }
+    let default = cols.resolve(expr)?;
+    if cols.print(default) != cols.print(column) || cols.kind(default) != cols.kind(column) {
+        return Err(OTHER);
+    }
+    match (cols.ty(column), cols.ty(default)) {
+        (Some(Type::Float), Some(Type::Int)) => cols.add(ColumnExpr::Cast {
+            column: default,
+            to: CastTo::Float,
+        }),
+        (to, from) if to == from => Ok(default),
+        _ => Err(OTHER),
     }
 }
 
@@ -177,6 +219,15 @@ fn offset(bound: FrameBound, unbounded: FrameBound) -> Result<Option<i64>, PlanE
 
 const FRAMES: &str = "a RANGE frame other than from the partition's first row to the current row \
                       or its last, or a GROUPS frame";
+
+/// How column `id` prints: one of `windows`' that takes another's values as that does, and any
+/// other of theirs plain.
+pub(super) fn print(id: u32, windows: &[types::Window], cols: &Columns<'_, '_>) -> Print {
+    match windows.iter().find(|window| window.column == id) {
+        Some(window) => (window.function.picks()).map_or(Print::Plain, |of| cols.print(of)),
+        None => cols.print(id),
+    }
+}
 
 /// `window`'s result column name, as DuckDB names it.
 pub(super) fn window_name(window: &Window<'_>) -> String {

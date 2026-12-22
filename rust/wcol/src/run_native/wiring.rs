@@ -14,7 +14,7 @@
 
 use std::collections::HashMap;
 
-use wcol_exec::tasks::{reduce, scan};
+use wcol_exec::tasks::{join, reduce, scan};
 use wcol_exec::transport::port_budget::{edge_bytes, Slots};
 use wcol_plan::plan::execution_graph::{
     EdgeTransport, ExecutionEdge, ExecutionTask, TaskProgram, WHOLE_STREAM,
@@ -127,6 +127,8 @@ pub(super) fn least_frame(task: &ExecutionTask) -> Result<usize, String> {
         }
         TaskProgram::Scan(program) => scan::task::least_frame_bytes(program)
             .map_err(|why| format!("task {}: the scan cannot run: {why}", task.id)),
+        TaskProgram::Join(program) => join::least_frame_bytes(program)
+            .map_err(|why| format!("task {}: the join cannot run: {why}", task.id)),
         TaskProgram::Finaliser(_) => Ok(0),
     }
 }

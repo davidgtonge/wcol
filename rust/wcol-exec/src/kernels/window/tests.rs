@@ -453,7 +453,11 @@ fn a_shift_reads_another_row_of_its_partition() {
     let v: &[Option<i64>] = &[Some(10), Some(20), None, Some(4), Some(1), Some(2), Some(8)];
     let rows = [batch(&[P, O, v])];
     let shift = |column, by| {
-        let function = WindowFunction::Shift { column, by };
+        let function = WindowFunction::Shift {
+            column,
+            by,
+            default: None,
+        };
         run(
             &rows,
             window(function, &[0], &[key(1, false), key(2, true)]),
@@ -479,6 +483,40 @@ fn a_shift_reads_another_row_of_its_partition() {
         strings(&["NULL", "NULL", "5", "NULL", "NULL", "NULL", "NULL"])
     );
     assert_eq!(shift(1, 0), cells(&rows[0], 1));
+}
+
+/// Past its partition a LAG or LEAD is its default's value at the row itself, if it has one; a
+/// row it reaches is that row's value, NULL or not.
+#[test]
+fn a_shift_past_its_partition_reads_its_default() {
+    let v: &[Option<i64>] = &[Some(10), Some(20), None, Some(4), Some(1), Some(2), Some(8)];
+    let rows = [batch(&[P, O, v])];
+    let shift = |by| WindowFunction::Shift {
+        column: 2,
+        by,
+        default: Some(1),
+    };
+    let run = |by| {
+        run(
+            &rows,
+            window(shift(by), &[0], &[key(1, false), key(2, true)]),
+        )
+        .1
+    };
+    // Partition 1 is rows 0, 4, 2, partition 2 rows 1, 5, and the NULL one rows 3, 6.
+    assert_eq!(run(-1), strings(&["5", "3", "1", "1", "10", "20", "4"]));
+    assert_eq!(run(1), strings(&["1", "2", "7", "8", "NULL", "NULL", "2"]));
+    assert_eq!(run(i64::MAX), cells(&rows[0], 1));
+
+    let mut mixed = batch(&[O]);
+    mixed.push_f64_column(1, vec![0.5; O.len()], vec![1; O.len()]);
+    let function = WindowFunction::Shift {
+        column: 0,
+        by: 1,
+        default: Some(1),
+    };
+    let refused = window_rows(&[mixed], &[window(function, &[], &[])]);
+    assert!((refused.err()).is_some_and(|err| err.contains("not of its column's type")));
 }
 
 /// A ROWS frame's SUM, COUNT and AVG are those of the rows it holds, counted afresh at each

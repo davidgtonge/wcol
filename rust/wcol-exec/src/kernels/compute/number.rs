@@ -408,7 +408,8 @@ fn date_trunc(
     }
 }
 
-fn holds(op: CmpOp, order: Ordering) -> bool {
+/// Whether `op` holds of two values in this order.
+pub(super) fn holds(op: CmpOp, order: Ordering) -> bool {
     match op {
         CmpOp::Eq => order.is_eq(),
         CmpOp::NotEq => order.is_ne(),

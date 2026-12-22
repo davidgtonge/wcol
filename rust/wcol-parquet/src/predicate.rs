@@ -1,61 +1,10 @@
 //! Typed retain helpers composed at dispatch. Not a second compile pipeline.
 
 use wcol_data::{FloatValues, IntValues};
-use wcol_predicate::mask;
-use wcol_predicate::simd;
+use wcol_predicate::integer::in_range;
+use wcol_predicate::{mask, IntPred};
 
 use crate::selection::Selection;
-
-#[inline]
-pub fn retain_eq(mask: &mut Selection, row: usize, value: Option<i32>, target: i64) {
-    mask.retain(row, value.is_some_and(|v| i64::from(v) == target));
-}
-
-#[inline]
-pub fn retain_gt(mask: &mut Selection, row: usize, value: Option<i32>, target: i64) {
-    mask.retain(row, value.is_some_and(|v| i64::from(v) > target));
-}
-
-#[inline]
-pub fn retain_eq_i64(mask: &mut Selection, row: usize, value: Option<i64>, target: i64) {
-    mask.retain(row, value.is_some_and(|v| v == target));
-}
-
-#[inline]
-pub fn retain_gt_i64(mask: &mut Selection, row: usize, value: Option<i64>, target: i64) {
-    mask.retain(row, value.is_some_and(|v| v > target));
-}
-
-/// PLAIN INT32 little-endian bytes, at most 32 values, no typed scratch.
-#[inline]
-pub fn and_eq_i32_plain(mask: &mut Selection, start: usize, bytes: &[u8], target: i64) {
-    let n = (bytes.len() / 4) as u32;
-    match i32::try_from(target) {
-        Ok(t) => mask::and_bits(&mut mask.words, start, simd::i32_eq_plain(bytes, t), n),
-        Err(_) => {
-            for (i, chunk) in bytes.chunks_exact(4).enumerate() {
-                let mut le = [0u8; 4];
-                le.copy_from_slice(chunk);
-                mask.retain(start + i, i64::from(i32::from_le_bytes(le)) == target);
-            }
-        }
-    }
-}
-
-#[inline]
-pub fn and_gt_i32_plain(mask: &mut Selection, start: usize, bytes: &[u8], target: i64) {
-    let n = (bytes.len() / 4) as u32;
-    match i32::try_from(target) {
-        Ok(t) => mask::and_bits(&mut mask.words, start, simd::i32_gt_plain(bytes, t), n),
-        Err(_) => {
-            for (i, chunk) in bytes.chunks_exact(4).enumerate() {
-                let mut le = [0u8; 4];
-                le.copy_from_slice(chunk);
-                mask.retain(start + i, i64::from(i32::from_le_bytes(le)) > target);
-            }
-        }
-    }
-}
 
 /// Packed dictionary ids → acceptance bytes → mask word. `ids` is at most 32.
 #[inline]
@@ -73,11 +22,6 @@ pub fn and_dict_run(mask: &mut Selection, start: usize, count: u32, pass: bool) 
     }
 }
 
-#[inline]
-pub fn and_eq_i64(mask: &mut Selection, start: usize, values: &[i64], target: i64) {
-    mask::and_values(&mut mask.words, start, values, |v| v == target);
-}
-
 /// Evaluate every compiled predicate on this page slice. Unfused encodings materialize
 /// only these rows, then AND the result into the shared mask.
 pub fn and_preds_ints(
@@ -92,12 +36,39 @@ pub fn and_preds_ints(
         let Int { pred, negated } = pred else {
             continue;
         };
-        let test = |v: i64| pred.test(v) != *negated;
         match values {
-            IntValues::I64(v) => and_each(mask, start, v, present, test),
-            IntValues::I32(v) => and_each(mask, start, v, present, test),
-            IntValues::Bools(v) => and_each(mask, start, v, present, test),
+            IntValues::I64(v) => and_ints(mask, start, v, present, pred, *negated),
+            IntValues::I32(v) => and_ints(mask, start, v, present, pred, *negated),
+            IntValues::Bools(v) => and_ints(mask, start, v, present, pred, *negated),
         }
+    }
+}
+
+/// [`and_each`] for one integer predicate. A range, as `=`, `<` and BETWEEN compile to, is
+/// matched once for all the values and tested at their width, 32 rows at a time, so that its
+/// test has no branch and runs in vector lanes.
+fn and_ints<T: Copy + PartialOrd + Into<i64> + TryFrom<i64>>(
+    mask: &mut Selection,
+    start: usize,
+    values: &[T],
+    present: &[u8],
+    pred: &IntPred,
+    negated: bool,
+) {
+    let range = match *pred {
+        IntPred::Range { lo, hi } if !negated => T::try_from(lo).ok().zip(T::try_from(hi).ok()),
+        _ => None,
+    };
+    let Some((lo, hi)) = range else {
+        return and_each(mask, start, values, present, |v: i64| {
+            pred.test(v) != negated
+        });
+    };
+    for (block, (values, present)) in values.chunks(32).zip(present.chunks(32)).enumerate() {
+        let passed = mask::filter_word(values, |v| in_range(lo, hi, v));
+        let valued = mask::filter_word(present, |p| p != 0);
+        let n = values.len() as u32;
+        mask::and_bits(&mut mask.words, start + block * 32, passed & valued, n);
     }
 }
 
@@ -172,9 +143,4 @@ pub fn bytes_pass(preds: &[wcol_predicate::CompiledPredicate], slice: &[u8]) -> 
         Text(pred) => wcol_predicate::text::test_bytes(pred, slice),
         _ => true,
     })
-}
-
-#[inline]
-pub fn and_gt_i64(mask: &mut Selection, start: usize, values: &[i64], target: i64) {
-    mask::and_values(&mut mask.words, start, values, |v| v > target);
 }

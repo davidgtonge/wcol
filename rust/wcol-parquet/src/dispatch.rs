@@ -1,152 +1,34 @@
-//! Compose a [`PageKernel`] with a decode consumer. Match happens once per resume block.
+//! Compose a [`PageKernel`](crate::PageKernel) with a decode consumer. Match happens once per
+//! resume block.
+
+use wcol_predicate::mask;
 
 use crate::page::DataPage;
 use crate::predicate;
 use crate::selection::Selection;
-use crate::state::PageKernel;
 use crate::Counters;
 use crate::Malformed;
 
-/// Consume the next rows of a PLAIN INT32 page. The `match` on `kernel` is outside the decode loop.
-// Each argument is a separate buffer the decode loop reads or writes; a struct would only rename them.
-#[allow(clippy::too_many_arguments)]
-pub fn consume_plain_i32(
+/// PLAIN integers of `W` bytes, tested by `pass` where they lie in the page → mask, a word of rows
+/// at a time.
+pub fn consume_plain_ints<const W: usize>(
     page: &mut DataPage,
     bytes: &[u8],
     present: &mut [u8],
-    kernel: PageKernel,
     row_base: usize,
     mut mask: Option<&mut Selection>,
-    mut values: Option<&mut [i32]>,
+    pass: impl Fn([u8; W]) -> bool,
     counters: Option<&mut Counters>,
 ) -> Result<usize, Malformed> {
-    match kernel {
-        PageKernel::PlainInt32Eq {
-            target, optional, ..
-        } => {
-            if optional {
-                page.consume_plain_i32(bytes, present, |row, value| {
-                    if let Some(mask) = mask.as_mut() {
-                        predicate::retain_eq(mask, row_base + row, value, target);
-                    }
-                    if let Some(out) = values.as_mut() {
-                        out[row] = value.unwrap_or(0);
-                    }
-                })
-            } else {
-                let n = page.consume_plain_i32_words(bytes, present, |row, chunk| {
-                    if let Some(mask) = mask.as_mut() {
-                        predicate::and_eq_i32_plain(mask, row_base + row, chunk, target);
-                    }
-                    if let Some(out) = values.as_mut() {
-                        let (le, _) = chunk.as_chunks::<4>();
-                        for (o, &b) in out[row..].iter_mut().zip(le) {
-                            *o = i32::from_le_bytes(b);
-                        }
-                    }
-                })?;
-                if let Some(c) = counters {
-                    c.plain_simd_rows += n as u64;
-                }
-                Ok(n)
-            }
+    let read = page.consume_plain_ints(bytes, present, pass, |row, passed, rows| {
+        if let Some(mask) = mask.as_mut() {
+            mask::and_bits(&mut mask.words, row_base + row, passed, rows);
         }
-        PageKernel::PlainInt32Gt {
-            target, optional, ..
-        } => {
-            if optional {
-                page.consume_plain_i32(bytes, present, |row, value| {
-                    if let Some(mask) = mask.as_mut() {
-                        predicate::retain_gt(mask, row_base + row, value, target);
-                    }
-                    if let Some(out) = values.as_mut() {
-                        out[row] = value.unwrap_or(0);
-                    }
-                })
-            } else {
-                let n = page.consume_plain_i32_words(bytes, present, |row, chunk| {
-                    if let Some(mask) = mask.as_mut() {
-                        predicate::and_gt_i32_plain(mask, row_base + row, chunk, target);
-                    }
-                    if let Some(out) = values.as_mut() {
-                        let (le, _) = chunk.as_chunks::<4>();
-                        for (o, &b) in out[row..].iter_mut().zip(le) {
-                            *o = i32::from_le_bytes(b);
-                        }
-                    }
-                })?;
-                if let Some(c) = counters {
-                    c.plain_simd_rows += n as u64;
-                }
-                Ok(n)
-            }
-        }
-        _ => unreachable!("a PLAIN INT32 consume on a page of another kernel"),
+    })?;
+    if let Some(c) = counters {
+        c.plain_simd_rows += read as u64;
     }
-}
-
-/// Consume the next rows of a PLAIN INT64 page.
-// Each argument is a separate buffer the decode loop reads or writes; a struct would only rename them.
-#[allow(clippy::too_many_arguments)]
-pub fn consume_plain_i64(
-    page: &mut DataPage,
-    bytes: &[u8],
-    present: &mut [u8],
-    kernel: PageKernel,
-    row_base: usize,
-    mut mask: Option<&mut Selection>,
-    mut values: Option<&mut [i64]>,
-    _counters: Option<&mut Counters>,
-) -> Result<usize, Malformed> {
-    match kernel {
-        PageKernel::PlainInt64Eq {
-            target, optional, ..
-        } => {
-            if optional {
-                page.consume_plain_i64(bytes, present, |row, value| {
-                    if let Some(mask) = mask.as_mut() {
-                        predicate::retain_eq_i64(mask, row_base + row, value, target);
-                    }
-                    if let Some(out) = values.as_mut() {
-                        out[row] = value.unwrap_or(0);
-                    }
-                })
-            } else {
-                page.consume_plain_i64_words(bytes, present, |row, chunk| {
-                    if let Some(mask) = mask.as_mut() {
-                        predicate::and_eq_i64(mask, row_base + row, chunk, target);
-                    }
-                    if let Some(out) = values.as_mut() {
-                        out[row..row + chunk.len()].copy_from_slice(chunk);
-                    }
-                })
-            }
-        }
-        PageKernel::PlainInt64Gt {
-            target, optional, ..
-        } => {
-            if optional {
-                page.consume_plain_i64(bytes, present, |row, value| {
-                    if let Some(mask) = mask.as_mut() {
-                        predicate::retain_gt_i64(mask, row_base + row, value, target);
-                    }
-                    if let Some(out) = values.as_mut() {
-                        out[row] = value.unwrap_or(0);
-                    }
-                })
-            } else {
-                page.consume_plain_i64_words(bytes, present, |row, chunk| {
-                    if let Some(mask) = mask.as_mut() {
-                        predicate::and_gt_i64(mask, row_base + row, chunk, target);
-                    }
-                    if let Some(out) = values.as_mut() {
-                        out[row..row + chunk.len()].copy_from_slice(chunk);
-                    }
-                })
-            }
-        }
-        _ => unreachable!("a PLAIN INT64 consume on a page of another kernel"),
-    }
+    Ok(read)
 }
 
 /// Dictionary ids → acceptance lookup → mask. Repeat runs update a range; packed ids a word.
@@ -260,29 +142,28 @@ mod tests {
     use crate::page::{Data, DataPage};
 
     #[test]
-    fn plain_int32_word_kernel_counts_simd_rows() {
-        let values: Vec<i32> = (0..32).collect();
+    fn plain_ints_are_filtered_in_words_and_counted() {
+        let values: Vec<i32> = (0..70).collect();
         let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
-        let mut page = DataPage::new(&bytes, Data::plain_required_int32(32), None).unwrap();
-        let mut present = vec![1u8; 32];
+        let mut page = DataPage::new(&bytes, Data::plain_required_int32(70), None).unwrap();
+        let (mut present, mut mask) = (vec![0; 40], Selection::all(75));
         let mut counters = Counters::default();
-        let n = consume_plain_i32(
-            &mut page,
-            &bytes,
-            &mut present,
-            PageKernel::PlainInt32Eq {
-                target: 7,
-                optional: false,
-                materialize: false,
-            },
-            0,
-            None,
-            None,
-            Some(&mut counters),
-        )
-        .unwrap();
-        assert_eq!(n, 32);
-        assert_eq!(counters.plain_simd_rows, 32);
-        assert_eq!(counters.dict_id_rows, 0);
+        // The page's rows are the batch's from the fifth on, and its last read is cut short.
+        for start in [5, 45] {
+            consume_plain_ints(
+                &mut page,
+                &bytes,
+                &mut present,
+                start,
+                Some(&mut mask),
+                |v| (30..=64).contains(&i32::from_le_bytes(v)),
+                Some(&mut counters),
+            )
+            .unwrap();
+        }
+        let mut kept = Vec::new();
+        wcol_data::mask::for_each_set(&mask.words, |row| kept.push(row));
+        assert_eq!(kept, (0..5).chain(35..70).collect::<Vec<_>>());
+        assert_eq!((counters.plain_simd_rows, counters.dict_id_rows), (70, 0));
     }
 }

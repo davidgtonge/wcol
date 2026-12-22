@@ -1,13 +1,12 @@
 //! Encoding-level work the fused kernels actually saw.
 //!
 //! These are coverage counts, not timings. A large dictionary-encoded file can
-//! show zero [`Counters::plain_simd_rows`] even when SIMD is compiled in.
+//! show zero [`Counters::plain_simd_rows`].
 
 /// Work that reached each fused kernel, plus residual and avoidable materialization.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Counters {
-    /// Rows whose fused predicate ran through the PLAIN INT32 word-level kernel
-    /// (portable SIMD when `--features simd` is on).
+    /// Rows of PLAIN integers tested against a range in their page, a mask word at a time.
     pub plain_simd_rows: u64,
     /// Rows filtered by packed dictionary-id lookup.
     pub dict_id_rows: u64,

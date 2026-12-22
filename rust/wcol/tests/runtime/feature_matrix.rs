@@ -154,8 +154,8 @@ const REFUSED: &[(&str, &[&str])] = &[
     ),
     (
         "DuckDB rounds a DECIMAL by its digits; WCOL computes one in a double, which may lie on \
-         the other side of a tie",
-        &["E463", "E464"],
+         the other side of a tie or a whole number",
+        &["E463", "E464", "E467", "E468", "E469"],
     ),
 ];
 

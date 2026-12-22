@@ -4,6 +4,9 @@
 //! grow, finish growing and end.
 //!
 //! - **Floors plus grants never exceed the budget:** a growth is granted only from the pool.
+//! - **Room is kept for the growths a refusal fails** from those it only makes spill rows
+//!   ([`GrowPlan::or_spill_rows`]): a window would take all there is, and the scans that feed it
+//!   ask for their rows' text and have nowhere to spill.
 //! - **A growth's temporary bytes go back once the step that grew returns;** its extra bytes
 //!   stay with the task until it ends.
 //! - **A task's memory is credited only once it is freed:** its floor and grants when it ends,
@@ -11,8 +14,8 @@
 //!   stay counted until the run ends.
 //! - **Scans of a graph of rows alone may take turns:** where their floors pass
 //!   [`ROW_SCAN_EIGHTHS`] of the budget, each is reserved when its scan opens ([`Pool::open`]),
-//!   and a scan there is no room for waits until another ends. Rows have nowhere to spill, so
-//!   the rest of the budget is kept for what the graph's root asks to hold.
+//!   and a scan there is no room for waits until another ends. Rows have nowhere to spill
+//!   but a window's, so the rest of the budget is kept for what the graph's root asks to hold.
 //! - **What a task held is kept past its end:** its floor, its grants and the most temporary
 //!   bytes it held at once, the bytes its heap may reach (checked on a counted run).
 //! - **Each reducer table has an even share of the pool** ([`share`]), sized when the graph
@@ -33,7 +36,13 @@ pub(super) struct Floor {
     pub outputs: u64,
     /// A scan's in a graph of rows alone: it may wait for others to end.
     pub may_wait: bool,
+    /// What a scan may ask for past its floor.
+    pub asks: u64,
 }
+
+/// The part of its floor a scan may ask for past it: its floor holds a batch of rows, and long
+/// text more. ClickBench's scans of up to three columns of text asked for a fifth at most.
+pub(super) const SCAN_ASKS: u64 = 4;
 
 /// What the host's memory did over a run.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -44,7 +53,7 @@ pub struct Memory {
     pub floors: u64,
     /// The host's own structures, reserved with the floors and held until the run ends.
     pub host: u64,
-    /// Growths granted, and refused, which the reducer spilled for instead.
+    /// Growths granted, and refused, which the task spilled for instead.
     pub grants: u64,
     pub refusals: u64,
     /// Bytes granted that stayed with their tasks, summed over the run.
@@ -230,10 +239,14 @@ impl Pool {
     }
 
     /// Grant task `at` its growth if the pool holds all of it, both what stays and what goes
-    /// back once it has grown (section 6's first policy).
+    /// back once it has grown (section 6's first policy), beside what is kept from it.
     pub fn grant(&mut self, at: usize, plan: GrowPlan) -> bool {
         let request = plan.bytes();
-        if request > self.free {
+        let kept = match plan.or_spill_rows {
+            true => self.kept_for_scans(),
+            false => 0,
+        };
+        if request.saturating_add(kept) > self.free {
             self.memory.refusals += 1;
             return false;
         }
@@ -246,6 +259,19 @@ impl Pool {
         self.memory.granted_bytes += plan.extra_bytes;
         self.memory.peak = self.memory.peak.max(self.reserved());
         true
+    }
+
+    /// What rows that would spill leave for the scans yet to end: what those may ask for, up to
+    /// half of what was free when the graph opened.
+    fn kept_for_scans(&self) -> u64 {
+        let asks: u64 = self.tasks.iter().map(|held| held.floor.asks).sum();
+        let Memory {
+            budget,
+            floors,
+            host,
+            ..
+        } = self.memory;
+        asks.min((budget - floors - host) / 2)
     }
 
     /// Task `at` has grown: its temporary bytes are free again.
@@ -289,6 +315,7 @@ mod tests {
             bytes,
             outputs,
             may_wait: false,
+            asks: 0,
         }
     }
 
@@ -296,6 +323,7 @@ mod tests {
         GrowPlan {
             extra_bytes,
             temporary_bytes,
+            or_spill_rows: false,
         }
     }
 
@@ -358,6 +386,34 @@ mod tests {
         assert_eq!(pool.memory().floors, 1_160);
         assert!((0..4).all(|at| pool.open(at)));
         assert!(pool.grant(0, plan(240, 0)));
+    }
+
+    /// Rows that would spill leave what the scans may ask for, up to half of what was free, until
+    /// the scans end. A growth whose refusal fails its task may have that too.
+    #[test]
+    fn rows_that_would_spill_leave_room_for_the_scans() {
+        let scan = |asks| Floor {
+            asks,
+            ..floor(40, 0)
+        };
+        let rows = |extra| GrowPlan {
+            or_spill_rows: true,
+            ..plan(extra, 0)
+        };
+        let mut pool = Pool::new(200, 0, vec![floor(20, 0), scan(10), scan(10)]).unwrap();
+        assert!(!pool.grant(0, rows(81)));
+        assert!(pool.grant(0, rows(80)));
+        assert!(!pool.grant(0, rows(1)));
+        assert!(pool.grant(1, plan(15, 0)));
+        // A scan's floor and growth come back, and only the other's part is kept.
+        pool.ended(1);
+        assert!(!pool.grant(0, rows(51)));
+        assert!(pool.grant(0, rows(50)));
+        assert!(pool.grant(0, plan(10, 0)));
+
+        let mut pool = Pool::new(200, 0, vec![floor(20, 0), scan(90), scan(90)]).unwrap();
+        assert!(!pool.grant(0, rows(51)));
+        assert!(pool.grant(0, rows(50)));
     }
 
     /// The least a graph of rows runs in: its largest scan beside its root and the output slots

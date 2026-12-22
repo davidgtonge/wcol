@@ -145,12 +145,7 @@ pub(super) fn window_exchange_for(
     config: &PhysicalPlannerConfig,
     metadata: &ParquetMetadataCatalog,
 ) -> Result<Option<Partitioning>, PlanError> {
-    let Some((first, rest)) = windows.split_first() else {
-        return Ok(None);
-    };
-    let keys: Vec<u32> = (first.partition.iter().copied())
-        .filter(|key| rest.iter().all(|window| window.partition.contains(key)))
-        .collect();
+    let keys = wcol_exec::kernels::window::shared_partition(windows);
     // The scans hash source columns, as an aggregate's exchange does.
     let hashable = |key: &u32| metadata.leaf_physical.get(*key as usize).is_some();
     if config.cross_slot != CrossSlot::Thread || keys.is_empty() || !keys.iter().all(hashable) {

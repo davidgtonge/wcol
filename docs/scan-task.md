@@ -1039,7 +1039,8 @@ exchanges as for any column. Scan wire version 3.
   loop over the stored integers knowing how many make a day (`Ticks`): a time field by
   division, a date field by the civil calendar (`wcol_data::date`), before 1970 as after. A
   start is a TIMESTAMP of its input's unit, of a DATE in seconds, which the planner prints as
-  one (`Columns::print`). A minute of plain integers is still `TruncMinute` and
+  one (`Columns::print`). `CAST(x AS DATE)` of a TIMESTAMP (`CastTo::Date`) is the days
+  before its day, which print as a DATE. A minute of plain integers is still `TruncMinute` and
   `MinuteOfHour`, so ClickBench's plans are unchanged; `TruncMinute` shares `DateTrunc`'s
   loop. `MOD(a, b)` is `a % b`.
 - A `GROUP BY` may name a `SELECT` alias that no column has (Q18's `m`).

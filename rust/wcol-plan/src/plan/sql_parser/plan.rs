@@ -19,6 +19,7 @@ use wcol_data::catalog::{ColumnKind, TimeUnit};
 
 mod case;
 mod compare;
+mod day;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Column<'a> {
@@ -652,6 +653,7 @@ impl<'q, 'a> Columns<'q, 'a> {
                 }
                 return self.concat(expr);
             }
+            Expr::Cast { expr, to } if to.0.eq_ignore_ascii_case("date") => return self.day(expr),
             Expr::Cast { expr, to } => ColumnExpr::Cast {
                 column: self.number(expr)?,
                 to: cast_to(*to).ok_or(PlanError::Unsupported(
@@ -933,7 +935,7 @@ impl<'q, 'a> Columns<'q, 'a> {
 
     /// How column `id` prints: a table's as its type does; the start of a date or time as
     /// the TIMESTAMP DuckDB's `DATE_TRUNC` gives, in its input's unit or a DATE's seconds; a
-    /// `CASE` as its values, which print alike but for an always NULL one; any other computed
+    /// TIMESTAMP cast to a DATE as that; a `CASE` as its values, which print alike but for an always NULL one; any other computed
     /// column plain.
     fn print(&self, id: u32) -> Print {
         if let Some(column) = self.table.get(id as usize) {
@@ -948,6 +950,10 @@ impl<'q, 'a> Columns<'q, 'a> {
                 },
                 print => print,
             },
+            Some(ColumnExpr::Cast {
+                to: CastTo::Date(_),
+                ..
+            }) => Print::Date,
             Some(ColumnExpr::Case {
                 branches,
                 otherwise,

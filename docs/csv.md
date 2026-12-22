@@ -9,7 +9,7 @@ merging.
 as it is: one graph, one scheduler, the same reducers.
 
 - **Speed:** on ClickBench's hits as CSV, a query takes 0.25 to 0.36 of DuckDB 2.0.1's time. On a
-  file of three short columns or of long text it takes 0.32 to 0.60. All answers are equal.
+  file of three short columns or of long text it takes 0.30 to 0.60. All answers are equal.
 - **Memory:** 26 to 61 MiB at peak, against DuckDB's 232 to 326 MiB.
 - **Cost:** the prototype is 1,229 production lines, 2.1% more than main. My estimate for a version
   fit for main is 1,400, plus 500 of tests. No new dependency.
@@ -26,10 +26,12 @@ from the command line. If they will not, "convert it with DuckDB first" costs no
 ### Time
 
 GitHub runners, four cores, four threads, warm files, whole process, median of five runs in turn,
-in ms. Run [51183433103](https://github.com/davidgtonge/wcol/actions/runs/51183433103); an earlier
-run ([51179792427](https://github.com/davidgtonge/wcol/actions/runs/51179792427)) gave the same
-ratios on `hits`, within 0.01 on x86-64 and on another arm64 CPU. That run's last step, WCOL's own
-conversion, failed on a TIMESTAMP column (see (b) below), after these times.
+in ms, from run [51183433103](https://github.com/davidgtonge/wcol/actions/runs/51183433103). That
+run is marked failed because its last step, WCOL's own conversion, met a TIMESTAMP column (see (b)
+below), after these times. The two other runs,
+[51179792427](https://github.com/davidgtonge/wcol/actions/runs/51179792427) and
+[51184822852](https://github.com/davidgtonge/wcol/actions/runs/51184822852), gave the same ratios
+within 0.02, on the same x86-64 CPU and on an older arm64 one.
 
 - `hits`: 4 million rows, 105 columns, 3,283 MB as CSV, 708 MB as Parquet.
 - `narrow`: 40 million rows of `RegionID, UserID, AdvEngineID`, 1,011 MB.
@@ -92,6 +94,11 @@ Instructions as above, one thread, Snappy.
 
 So converting the whole file costs WCOL about as much as eleven queries of the CSV, and converting
 the columns a user needs about two.
+
+In time, at four threads, 3.3 GB: DuckDB converts it in 9.0 to 12.0 s. WCOL took 9.4 s on arm64 and
+10.8 s on x86-64 in the same run where DuckDB took 10.5 and 11.6, for three columns fewer. So **WCOL
+has no real lead in converting today**: the step I timed keeps rows by a `LIMIT`, which I believe
+sends them through one task to write (not profiled).
 
 ## 1. Where CSV enters
 

@@ -318,6 +318,17 @@ fn readme_queries_parse_count() {
     assert_eq!(ok, README_QUERIES.len());
 }
 
+/// No rewrite touches a standard ClickBench query, so none takes a step more than it is written
+/// with.
+#[test]
+fn readme_queries_are_planned_as_written() {
+    let names = Box::leak(Box::<Names>::default());
+    for sql in README_QUERIES {
+        let written = parse_sql_v0(sql).unwrap();
+        assert_eq!(unnest(written.clone(), names), Ok(written), "{sql}");
+    }
+}
+
 #[test]
 fn parse_case_when() {
     let q = parse_sql_v0(

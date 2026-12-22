@@ -116,9 +116,9 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
         &["Ra010", "Ra066", "Ra088", "Rb056"],
     ),
     (
-        "randomized ClickBench queries, Rc001 on, with a FULL or CROSS JOIN, a JOIN of a \
-         JOIN, or a JOIN beside another gap",
-        &["Rc007", "Rd048", "Re002"],
+        "randomized ClickBench queries, Rc001 on, with a CROSS JOIN, or a JOIN beside another \
+         gap",
+        &["Rc007", "Rd048"],
     ),
     (
         "randomized ClickBench queries, Rc001 on, with a UNION, or an INTERSECT or EXCEPT \

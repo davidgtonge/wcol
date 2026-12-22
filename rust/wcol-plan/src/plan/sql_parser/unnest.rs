@@ -19,6 +19,7 @@ use super::fuse::{
 use super::inline::grouped;
 use super::lift::lift;
 use super::lower::same_name;
+use super::nest_join::nest_join;
 use super::over_groups::expressions_apart;
 use super::ranks::ranks;
 use super::scalar::{extremes, groups_apart, scalars, sets_as_exists};
@@ -68,6 +69,7 @@ fn rewrite<'a>(
             *query = apart;
         }
     }
+    nest_join(query, names)?;
     // A WITH query sees those before it, and the rest of `query` sees them all.
     let with = query.from.with.iter();
     let declared: Vec<_> = with.map(|cte| (cte.name, cte.columns.is_empty())).collect();

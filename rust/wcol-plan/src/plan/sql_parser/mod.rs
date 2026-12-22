@@ -18,6 +18,7 @@ mod inline;
 mod lexer;
 mod lift;
 mod lower;
+mod nest_join;
 mod over_groups;
 mod parser;
 mod ranks;

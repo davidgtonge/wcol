@@ -499,3 +499,48 @@ fn a_constant_beside_aggregates_alone_is_selected_from_their_group() {
     let plain = "SELECT COUNT(*), MAX(a) AS top FROM t ORDER BY 1";
     rewrites(plain, plain);
 }
+
+/// A JOIN that is a side of another is nested as that side, selecting each column the rest reads
+/// of its tables once, the SELECT list keeping its names; so inward, for three; and the WHERE's
+/// conjuncts of its tables alone go with it, but where the outer JOIN pads them.
+#[test]
+fn nests_a_join_of_a_join() {
+    rewrites(
+        "SELECT a.x, b.y AS z, COUNT(*) FROM t a JOIN u b ON a.k = b.k LEFT JOIN v c ON c.x = \
+         a.x AND b.k > 1 WHERE a.w = 1 AND b.w IN (1, 2) AND c.w = a.w AND a.w < 5 GROUP BY a.x, \
+         b.y ORDER BY z, a.x",
+        "SELECT \"#j\".\"#j0\" AS x, \"#j\".\"#j1\" AS z, COUNT(*) FROM (SELECT a.x AS \"#j0\", \
+         b.y AS \"#j1\", b.k AS \"#j2\", a.w AS \"#j3\" FROM t a JOIN u b ON a.k = b.k WHERE \
+         a.w = 1 AND b.w IN (1, 2) AND a.w < 5) \"#j\" LEFT JOIN v c ON c.x = \"#j\".\"#j0\" AND \
+         \"#j\".\"#j2\" > 1 WHERE c.w = \"#j\".\"#j3\" GROUP BY \"#j\".\"#j0\", \"#j\".\"#j1\" \
+         ORDER BY z, \"#j\".\"#j0\"",
+    );
+    rewrites(
+        "SELECT d.x FROM t a JOIN u b ON a.k = b.k JOIN v c ON c.k = b.j JOIN w d ON d.k = a.i",
+        "SELECT d.x AS x FROM (SELECT \"#j\".\"#j0\" AS \"#j0\" FROM (SELECT a.i AS \"#j0\", b.j \
+         AS \"#j1\" FROM t a JOIN u b ON a.k = b.k) \"#j\" JOIN v c ON c.k = \"#j\".\"#j1\") \
+         \"#j\" JOIN w d ON d.k = \"#j\".\"#j0\"",
+    );
+    rewrites(
+        "SELECT a.x FROM t a JOIN u b ON a.k = b.k RIGHT JOIN v c ON c.x = a.x WHERE a.w = 1",
+        "SELECT \"#j\".\"#j0\" AS x FROM (SELECT a.x AS \"#j0\", a.w AS \"#j1\" FROM t a JOIN u b \
+         ON a.k = b.k) \"#j\" RIGHT JOIN v c ON c.x = \"#j\".\"#j0\" WHERE \"#j\".\"#j1\" = 1",
+    );
+}
+
+#[test]
+fn refuses_a_join_of_a_join_it_cannot_name_the_columns_of() {
+    let joins = "FROM t a JOIN u b ON a.k = b.k JOIN v c ON c.k = a.k";
+    for rest in [
+        "x {joins}",
+        "a.x {joins} WHERE x = 1",
+        // An alias, or a column of any of them, which GROUP BY names first.
+        "a.x AS y, COUNT(*) {joins} GROUP BY y",
+        "a.x AS y {joins} ORDER BY x",
+    ] {
+        let sql = format!("SELECT {}", rest.replace("{joins}", joins));
+        refuses(&sql, "named without its table");
+    }
+    let twice = "SELECT a.x FROM t a JOIN u b ON a.k = b.k JOIN v a ON a.k = b.k";
+    assert!(matches!(unnested(twice), Err(PlanError::Invalid(_))));
+}

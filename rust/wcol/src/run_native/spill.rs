@@ -17,11 +17,12 @@
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::ErrorKind;
-use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
+
+use crate::file_at::{read_exact_at, write_all_at};
 
 /// The run's spill directory, under the system's temporary directory (`TMPDIR`), made by the
 /// first task that spills: a run that never spills names it and nothing more. [`SpillDir::remove`]
@@ -220,14 +221,14 @@ impl SpillIo {
             SpillIo::Put { file, at, from } => {
                 let bytes = unsafe { std::slice::from_raw_parts(from.at.as_ptr(), from.len) };
                 file.file()
-                    .and_then(|f| f.write_all_at(bytes, at))
+                    .and_then(|f| write_all_at(f, bytes, at))
                     .map_err(|err| format!("spill write at {at}: {err}"))
             }
             // SAFETY: as for a put; the read alone writes them until it completes.
             SpillIo::Read { file, at, into } => {
                 let bytes = unsafe { std::slice::from_raw_parts_mut(into.at.as_ptr(), into.len) };
                 file.file()
-                    .and_then(|f| f.read_exact_at(bytes, at))
+                    .and_then(|f| read_exact_at(f, bytes, at))
                     .map_err(|err| format!("spill read at {at}: {err}"))
             }
         }

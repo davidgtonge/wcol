@@ -92,6 +92,15 @@ fn parse_args() -> Result<Args, String> {
 /// The budget unless `--memory` gives one: `budget_of` the memory this process may use, the
 /// machine's physical memory or its cgroup's `memory.max` where that is less.
 fn default_budget() -> Result<u64, String> {
+    let physical = physical_memory().ok_or("cannot read the machine's memory: give --memory")?;
+    Ok(budget_of(
+        cgroup_limit().map_or(physical, |limit| limit.min(physical)),
+    ))
+}
+
+/// The machine's physical memory in bytes, or `None` where the system does not say.
+#[cfg(unix)]
+fn physical_memory() -> Option<u64> {
     // SAFETY: `sysconf` only reads the system's configuration.
     let (pages, page) = unsafe {
         (
@@ -99,15 +108,34 @@ fn default_budget() -> Result<u64, String> {
             libc::sysconf(libc::_SC_PAGESIZE),
         )
     };
-    match (u64::try_from(pages), u64::try_from(page)) {
-        (Ok(pages), Ok(page)) if pages > 0 && page > 0 => {
-            let physical = pages.saturating_mul(page);
-            Ok(budget_of(
-                cgroup_limit().map_or(physical, |limit| limit.min(physical)),
-            ))
-        }
-        _ => Err("cannot read the machine's memory: give --memory".into()),
+    let bytes = u64::try_from(pages)
+        .ok()?
+        .checked_mul(u64::try_from(page).ok()?)?;
+    (bytes > 0).then_some(bytes)
+}
+
+#[cfg(windows)]
+fn physical_memory() -> Option<u64> {
+    /// `MEMORYSTATUSEX`: its size, the percentage in use, then seven sizes in bytes, physical
+    /// memory's first.
+    #[repr(C)]
+    struct MemoryStatus {
+        size: u32,
+        load: u32,
+        bytes: [u64; 7],
     }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GlobalMemoryStatusEx(status: *mut MemoryStatus) -> i32;
+    }
+    let mut status = MemoryStatus {
+        size: std::mem::size_of::<MemoryStatus>() as u32,
+        load: 0,
+        bytes: [0; 7],
+    };
+    // SAFETY: the call only fills the struct, whose layout and size are what it expects.
+    let filled = unsafe { GlobalMemoryStatusEx(&mut status) } != 0;
+    filled.then_some(status.bytes[0])
 }
 
 /// Three quarters of `limit`, or all but 1 GiB of it where that is more (past 4 GiB). The rest is

@@ -13,7 +13,7 @@
 //! request would carry them. With `--memory`, a graph runs within it: refused before any task
 //! opens if its tasks' floors exceed it, and its reducers grow from the rest or spill.
 //! `--footer-cache` sizes the parsed footers the process keeps, as a long-lived host does
-//! (`native_job::FooterCache`, [`FOOTER_CACHE_BYTES`] unless set); with 0 it keeps none, and
+//! (`footer_cache::FooterCache`, [`FOOTER_CACHE_BYTES`] unless set); with 0 it keeps none, and
 //! every run reads and parses the footer again, as a process started for each run would.
 //! Queries come on stdin, one `{"name": …, "sql": …}` a line, and each prints one JSON line:
 //! its answer, the refusal, or the error that stopped it.
@@ -54,7 +54,8 @@ use std::time::{Duration, Instant};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use wcol::alloc_track;
-use wcol::native_job::{json_body, plan, run_job, FooterCache, GraphRun, Out, FOOTER_CACHE_BYTES};
+use wcol::footer_cache::{FooterCache, FOOTER_CACHE_BYTES};
+use wcol::native_job::{json_body, plan, run_job, GraphRun, Out};
 use wcol::run_native::{Executor, Memory, NativeRun, Order, Source, Threads};
 use wcol::usage::usage;
 use wcol_data::error::ErrorClass;

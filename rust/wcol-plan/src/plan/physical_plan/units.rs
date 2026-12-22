@@ -1,6 +1,7 @@
 //! Row-group units: pruning, request costs and placement on nodes.
 
 use super::*;
+use wcol_exec::tasks::scan::program::Keep;
 
 /// A row group the plan reads, and the node it is placed on.
 pub(super) struct Unit {
@@ -91,6 +92,26 @@ fn no_rows(
         origin: 0,
         weight: 1,
     }
+}
+
+/// How many of `units`, from the first, the plan reads: those that hold the rows an unordered
+/// LIMIT takes when every row passes; else all of them, for a filter's rows may lie anywhere.
+pub(super) fn units_read(plan: &WcolLogicalPlan, units: &[Unit]) -> usize {
+    let kept = match &plan.body {
+        Body::Rows { windows, .. } if plan.filter.is_empty() => {
+            rows_kept(windows, &plan.sort, plan.limit)
+        }
+        Body::Rows { .. } | Body::Aggregate(_) => Keep::All,
+    };
+    let Keep::Any(n) = kept else {
+        return units.len();
+    };
+    let held = units.iter().scan(0u64, |rows, unit| {
+        *rows = rows.saturating_add(unit.rows);
+        Some(*rows)
+    });
+    let short = held.take_while(|&rows| rows < n).count();
+    units.len().min(short + 1)
 }
 
 /// No row of the row group whose `chunks` these are can pass every predicate, by the footer

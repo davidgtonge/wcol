@@ -13,13 +13,13 @@ use crate::kernels::topk::{Offered, TopKOp};
 use crate::tasks::reduce::Unsupported;
 use crate::tasks::row_sink::RowSink;
 use crate::tasks::scan::combine::CombineOutput;
-use crate::tasks::scan::program::{Combine, Rows, ScanOutput};
+use crate::tasks::scan::program::{Combine, Keep, Rows, ScanOutput};
 use crate::tasks::scan::task::{rows_bytes, Written};
 use crate::tasks::scan::timings::Timings;
 use crate::transport::spill::Room;
 use wcol_data::catalog::CatalogColumn;
 use wcol_data::error::{WcolError, WcolResult};
-use wcol_data::{emptied_views, OwnedWcolBatch, WcolBatch, WcolColumn};
+use wcol_data::{emptied_views, mask, OwnedWcolBatch, WcolBatch, WcolColumn};
 use wcol_predicate::{CmpOp, Literal, Predicate};
 
 /// Each output is boxed: they differ in size by more than clippy's `large_enum_variant` allows,
@@ -41,11 +41,19 @@ pub(crate) struct Combines {
     bounded: Option<u32>,
 }
 
-/// `Rows`: the program's columns of each batch's selected rows, or the top-k of them, sent
+/// Which rows a rows output keeps, and how far it is with them ([`Keep`]).
+pub(crate) enum Kept {
+    All,
+    /// It still takes this many.
+    Any(u64),
+    Top(TopKOp),
+}
+
+/// `Rows`: the program's columns of each batch's selected rows, or of those it keeps, sent
 /// where the program says.
 pub(crate) struct RowOutput {
     columns: ProjectOp,
-    pub(crate) top_k: Option<TopKOp>,
+    pub(crate) kept: Kept,
     /// What the rows it holds may take past their floor, which grows as its host grants it: a
     /// top-k's kept rows, or else the text of the batch it copies.
     pub(crate) room: Room,
@@ -157,6 +165,14 @@ impl Output {
         match self {
             Output::Rows(rows) => rows.offer(batch, selected),
             Output::Combine(combines) => combines.feed(batch, selected),
+        }
+    }
+
+    /// Whether it wants no more rows, whatever its input still holds.
+    pub(crate) fn full(&self) -> bool {
+        match self {
+            Output::Rows(rows) => matches!(rows.kept, Kept::Any(0)),
+            Output::Combine(_) => false,
         }
     }
 
@@ -420,9 +436,10 @@ impl RowOutput {
         bounded: Option<u32>,
     ) -> WcolResult<Self> {
         let columns = ProjectOp::from_columns(rows.columns.clone())?;
-        let (top_k, room) = match &rows.top_k {
-            None => (None, string_bytes),
-            Some(top) => {
+        let (kept, room) = match &rows.keep {
+            Keep::All => (Kept::All, string_bytes),
+            Keep::Any(n) => (Kept::Any(*n), string_bytes),
+            Keep::Top(top) => {
                 let keys = top
                     .keys
                     .iter()
@@ -432,13 +449,13 @@ impl RowOutput {
                     .map_err(|_| WcolError::from(format!("top-k {} does not fit", top.n)))?;
                 let room = top_k_room(n, rows.columns.len())
                     .ok_or_else(|| WcolError::from(format!("top-k {n} does not fit")))?;
-                (Some(TopKOp::new(keys, n)), room)
+                (Kept::Top(TopKOp::new(keys, n)), room)
             }
         };
         let sink = RowSink::open(&rows.send, &rows.columns, catalog, slot_bytes)?;
         Ok(Self {
             columns,
-            top_k,
+            kept,
             room: Room::new(room),
             stopped: None,
             bounded,
@@ -460,7 +477,10 @@ impl RowOutput {
     /// The top-k's bound on its planned column, for the scanner to drop the rows that fail it.
     fn bound(&self) -> Option<Predicate> {
         let column = self.bounded?;
-        let mut bound = self.top_k.as_ref()?.bound()?;
+        let Kept::Top(top_k) = &self.kept else {
+            return None;
+        };
+        let mut bound = top_k.bound()?;
         bound.set_column(column);
         Some(bound)
     }
@@ -497,41 +517,50 @@ impl RowOutput {
         selected: Option<&[u32]>,
         from: usize,
     ) -> WcolResult<()> {
-        let (top_k, room) = (&mut self.top_k, self.room.bytes());
+        let room = self.room.bytes();
         let copies = self.sink.text_copies();
+        let first = match self.kept {
+            Kept::Any(left) => mask::first(selected, batch.row_count, left),
+            Kept::All | Kept::Top(_) => None,
+        };
+        let selected = first.as_deref().or(selected);
         let mut columns = emptied_views(mem::take(&mut self.views));
-        let offered = self
-            .columns
-            .select(batch, &mut columns)
-            .and_then(|view| match top_k {
-                Some(op) => op
-                    .push_batch(&view, selected, room, from)
-                    .map(|offered| (offered, None)),
-                None => match OwnedWcolBatch::text_bytes(&view, selected).saturating_mul(copies) {
-                    bytes if bytes > room => Ok((Offered::Needs { bytes, row: 0 }, None)),
-                    _ => OwnedWcolBatch::from_view(&view, selected)
-                        .map(|rows| (Offered::All, Some(rows))),
-                },
-            });
+        let offered =
+            self.columns
+                .select(batch, &mut columns)
+                .and_then(|view| match &mut self.kept {
+                    Kept::Top(op) => op
+                        .push_batch(&view, selected, room, from)
+                        .map(|offered| (offered, None)),
+                    Kept::All | Kept::Any(_) => {
+                        match OwnedWcolBatch::text_bytes(&view, selected).saturating_mul(copies) {
+                            bytes if bytes > room => Ok((Offered::Needs { bytes, row: 0 }, None)),
+                            _ => OwnedWcolBatch::from_view(&view, selected)
+                                .map(|rows| (Offered::All, Some(rows))),
+                        }
+                    }
+                });
         self.views = emptied_views(columns);
         let (offered, copied) = offered?;
         if let Offered::Needs { bytes, row } = offered {
             self.room.ask(bytes);
             self.stopped = Some(row);
         }
-        copied.map_or(Ok(()), |rows| self.send(rows))
+        let Some(rows) = copied else {
+            return Ok(());
+        };
+        if let Kept::Any(left) = &mut self.kept {
+            *left -= rows.row_count() as u64;
+        }
+        self.send(rows)
     }
 
     /// The top-k's rows, if any, then the end of every stream.
     fn end(&mut self) -> WcolResult<()> {
-        if let Some(batch) = self
-            .top_k
-            .as_mut()
-            .map(TopKOp::finish)
-            .transpose()?
-            .flatten()
-        {
-            self.send(batch)?;
+        if let Kept::Top(top_k) = &mut self.kept {
+            if let Some(batch) = top_k.finish()? {
+                self.send(batch)?;
+            }
         }
         self.sink.end()
     }

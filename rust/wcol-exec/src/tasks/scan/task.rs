@@ -128,7 +128,8 @@ pub struct ScanTask {
     computing: Option<Box<Computing>>,
 }
 
-/// Where the task is: the source sends batches, then the output ends, then its last bytes go.
+/// Where the task is: the source sends batches until it has no more or the output is full, then
+/// the output ends, then its last bytes go.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Phase {
     Scanning,
@@ -238,6 +239,11 @@ impl ScanTask {
         }
         match self.phase {
             Phase::Ended => Ok(Action::Finished),
+            // Its reads in flight are for rows nobody wants: the host drops what lands late.
+            Phase::Scanning if self.output.full() => {
+                self.phase = Phase::Scanned;
+                Ok(Action::Progress)
+            }
             Phase::Scanned => {
                 self.output.end().map_err(ScanTaskError::scan)?;
                 self.phase = Phase::Ended;
@@ -693,7 +699,7 @@ fn source_bytes(source: &ScanSource, footer: &ScanFooter) -> usize {
 fn row_output_bytes(rows: &Rows, batch_rows: usize, string_bytes: usize) -> Option<usize> {
     let columns = rows.columns.len();
     let batch = rows_bytes(1, batch_rows, columns)?.checked_add(string_bytes)?;
-    let held = match &rows.top_k {
+    let held = match rows.top_k() {
         None => batch,
         Some(top) => {
             let n = usize::try_from(top.n).ok()?;
@@ -895,7 +901,7 @@ fn needed_catalog_ids(output: &ScanOutput) -> Vec<u32> {
     match output {
         ScanOutput::Rows(rows) => {
             let mut ids = rows.columns.clone();
-            if let Some(top) = &rows.top_k {
+            if let Some(top) = rows.top_k() {
                 for key in &top.keys {
                     if let SortTarget::Column(column) = key.target {
                         ids.push(column);
@@ -939,7 +945,7 @@ fn needed_catalog_ids(output: &ScanOutput) -> Vec<u32> {
 /// filters in the scanner: its first key's, when the scanner fuses an integer comparison on
 /// it. `None` without a top-k, or where the scanner cannot, so that no rows are dropped early.
 fn bound_column(rows: &Rows, catalog: &[CatalogColumn], planned: &[u32]) -> Option<u32> {
-    let SortTarget::Column(column) = rows.top_k.as_ref()?.keys.first()?.target else {
+    let SortTarget::Column(column) = rows.top_k()?.keys.first()?.target else {
         return None;
     };
     bound_slot(column, catalog, planned)

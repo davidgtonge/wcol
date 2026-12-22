@@ -1,11 +1,13 @@
 use super::*;
 use crate::program::types::{AggExpr, AggKind, SortKey, SortTarget};
-use crate::tasks::output::{Combines, RowOutput};
+use crate::tasks::output::{Combines, Kept, RowOutput};
 use crate::tasks::reduce::Unsupported;
 use crate::tasks::row_sink::RowSink;
 use crate::tasks::scan::program::scanner::fixtures::{catalog, two_row_groups};
 use crate::tasks::scan::program::scanner::ScannerSettings;
-use crate::tasks::scan::program::{Combine, RowSend, Rows, ScanOutput, ScanProgram, ScanSource};
+use crate::tasks::scan::program::{
+    Combine, Keep, RowSend, Rows, ScanOutput, ScanProgram, ScanSource, TopK,
+};
 use crate::tasks::scan::split_combine::{end_stream, group_rows, reduce};
 use crate::transport::spill::Room;
 use wcol_aggregate::combine::Route;
@@ -50,7 +52,7 @@ fn opened(filter: Vec<Predicate>, output: ScanOutput) -> Result<ScanTask, ScanTa
 fn rows(send: RowSend) -> ScanOutput {
     ScanOutput::Rows(Rows {
         columns: vec![0, 2],
-        top_k: None,
+        keep: Keep::All,
         send,
     })
 }
@@ -98,7 +100,7 @@ fn only_a_rows_scan_reserves_dictionary_copies() {
 fn top_k(n: u64) -> ScanOutput {
     ScanOutput::Rows(Rows {
         columns: vec![0, 2],
-        top_k: Some(crate::tasks::scan::program::TopK {
+        keep: Keep::Top(TopK {
             keys: vec![SortKey {
                 target: SortTarget::Column(0),
                 descending: false,
@@ -405,7 +407,10 @@ fn a_top_k_short_of_room_holds_its_batch_until_its_host_grants_more() {
                 output.room.answer(true).unwrap();
             }
         }
-        let best = output.top_k.as_mut().unwrap().finish().unwrap().unwrap();
+        let Kept::Top(top) = &mut output.kept else {
+            panic!("a top-k that keeps no top");
+        };
+        let best = top.finish().unwrap().unwrap();
         let mut room = Vec::new();
         let WcolColumn::I64 { values, .. } = best.view_with(&mut room).columns[0] else {
             panic!("column 0 is integers");

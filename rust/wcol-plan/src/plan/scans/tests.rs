@@ -8,6 +8,7 @@ use wcol_exec::program::compute::{ColumnExpr, Computed};
 use wcol_exec::program::types::{AggExpr, AggKind, SortTarget, WindowFunction};
 use wcol_exec::tasks::scan::program::ingest::IngestGroupChunk;
 use wcol_exec::tasks::scan::program::scanner::ScannerSettings;
+use wcol_exec::tasks::scan::program::TopK;
 use wcol_predicate::{CmpOp, Literal, Predicate};
 
 fn sample_meta() -> ParquetMetadataCatalog {
@@ -352,22 +353,24 @@ fn rows_go_where_the_plan_sends_them() {
     // The columns the root reads: what it projects, and sorts by first. Not the scan's others.
     let read = rows(at_root(Vec::new(), None));
     assert_eq!(
-        (read.columns, read.top_k, read.send),
-        (vec![1], None, RowSend::Coordinator)
+        (read.columns, read.keep, read.send),
+        (vec![1], Keep::All, RowSend::Coordinator)
     );
     assert_eq!(rows(at_root(vec![key(0)], None)).columns, [0, 1]);
     // Each scan keeps the first `skip + fetch` rows a sorted LIMIT takes.
     let limit = |skip, fetch| Some(Limit { skip, fetch });
     let top = rows(at_root(vec![key(1)], limit(1, Some(2))));
     assert_eq!(
-        top.top_k,
-        Some(TopK {
+        top.keep,
+        Keep::Top(TopK {
             keys: vec![key(1)],
             n: 3
         })
     );
-    assert_eq!(rows(at_root(vec![key(1)], limit(1, None))).top_k, None);
-    assert_eq!(rows(at_root(Vec::new(), limit(0, Some(2)))).top_k, None);
+    // With no order, any of its rows do.
+    let any = rows(at_root(Vec::new(), limit(1, Some(2))));
+    assert_eq!(any.keep, Keep::Any(3));
+    assert_eq!(rows(at_root(vec![key(1)], limit(1, None))).keep, Keep::All);
     let written = rows(Shape::Parts {
         project: Some(vec![1]),
         row_group_rows: 100,
@@ -465,7 +468,7 @@ fn top_k_scan(keys: Vec<SortKey>) -> ScanProgram {
         filter: Vec::new(),
         output: ScanOutput::Rows(Rows {
             columns: vec![0, 1],
-            top_k: Some(TopK { keys, n: 5 }),
+            keep: Keep::Top(TopK { keys, n: 5 }),
             send: RowSend::Coordinator,
         }),
     }
@@ -532,7 +535,7 @@ fn a_top_k_scan_carries_its_first_keys_bounds_and_claims_its_best_units_first() 
     // A scan with no top-k keeps its units in order, and carries no bounds.
     let mut rows = top_k_scan(vec![key(1)]);
     if let ScanOutput::Rows(rows) = &mut rows.output {
-        rows.top_k = None;
+        rows.keep = Keep::All;
     }
     top_k_ranges(&mut rows, &bounded_chunks());
     assert_eq!(ranges_of(&rows, 1), [None; 4]);

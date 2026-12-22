@@ -37,6 +37,51 @@ fn q1_sized_scan_is_one_node_and_a_full_file_uses_several() {
     );
 }
 
+/// The row groups `logical` reads of four of ten rows each.
+fn read_groups(logical: WcolLogicalPlan) -> Vec<u32> {
+    let chunks = (0..4)
+        .map(|row_group| chunk(0, row_group, u64::from(row_group) * 200_000, 64 * 1024))
+        .collect();
+    let config = PhysicalPlannerConfig::for_coordinator(4);
+    let plan = lower_to_physical(&logical, &catalog(chunks), &nodes(4), &config);
+    let scans = placed(plan.unwrap()).scans;
+    let mut groups: Vec<u32> = scans
+        .values()
+        .flat_map(|scan| scan.groups.iter().map(|group| group.row_group))
+        .collect();
+    groups.sort_unstable();
+    groups
+}
+
+#[test]
+fn an_unordered_limit_reads_the_first_row_groups_that_hold_its_rows() {
+    let limited = |skip, fetch| WcolLogicalPlan {
+        limit: Some(Limit { skip, fetch }),
+        ..scan(vec![0])
+    };
+    assert_eq!(read_groups(limited(0, Some(0))), [0]);
+    assert_eq!(read_groups(limited(0, Some(10))), [0]);
+    assert_eq!(read_groups(limited(0, Some(11))), [0, 1]);
+    assert_eq!(read_groups(limited(15, Some(10))), [0, 1, 2]);
+    assert_eq!(read_groups(limited(15, Some(100))), [0, 1, 2, 3]);
+    assert_eq!(read_groups(limited(15, None)), [0, 1, 2, 3]);
+    // The rows a filter keeps, or an order puts first, may be in any of them.
+    let filtered = WcolLogicalPlan {
+        filter: vec![compare(0, CmpOp::Gt, 5)],
+        ..limited(0, Some(1))
+    };
+    assert_eq!(read_groups(filtered), [0, 1, 2, 3]);
+    let ordered = WcolLogicalPlan {
+        sort: vec![SortKey {
+            target: SortTarget::Column(0),
+            descending: false,
+            nulls_first: false,
+        }],
+        ..limited(0, Some(1))
+    };
+    assert_eq!(read_groups(ordered), [0, 1, 2, 3]);
+}
+
 #[test]
 fn distributed_aggregate_coalesces_inside_each_node() {
     let logical = example();

@@ -602,7 +602,7 @@ fn ranks_only_a_limit_whose_counts_fit_a_mebibyte() {
 fn a_scan_task_is_encoded_as_its_program() {
     use wcol_exec::program::stream_program::PlanCursor;
     use wcol_exec::tasks::scan::program::scanner::ScannerSettings;
-    use wcol_exec::tasks::scan::program::{decode_scan_program, RowSend, Rows, ScanSource};
+    use wcol_exec::tasks::scan::program::{decode_scan_program, Keep, RowSend, Rows, ScanSource};
     let catalog = crate::plan::catalog_from_footers(&[("", &flat_footer())]);
     let program = ScanProgram {
         computed: Vec::new(),
@@ -625,7 +625,7 @@ fn a_scan_task_is_encoded_as_its_program() {
         filter: Vec::new(),
         output: ScanOutput::Rows(Rows {
             columns: vec![0],
-            top_k: None,
+            keep: Keep::All,
             send: RowSend::Coordinator,
         }),
     };

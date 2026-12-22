@@ -81,10 +81,10 @@ fn key(column: u32) -> SortKey {
     }
 }
 
-fn rows(columns: Vec<u32>, top_k: Option<TopK>, send: RowSend) -> ScanOutput {
+fn rows(columns: Vec<u32>, keep: Keep, send: RowSend) -> ScanOutput {
     ScanOutput::Rows(Rows {
         columns,
-        top_k,
+        keep,
         send,
     })
 }
@@ -200,15 +200,19 @@ fn every_output_round_trips() {
         program(Vec::new(), two),
         program(
             Vec::new(),
-            rows(vec![0, 2, 3], Some(top), RowSend::Coordinator),
+            rows(vec![0, 2, 3], Keep::Top(top), RowSend::Coordinator),
         ),
-        program(vec![gt(1, 3)], rows(vec![0, 2, 3], None, ranges)),
-        program(Vec::new(), rows(vec![2, 0], None, parquet)),
+        program(
+            Vec::new(),
+            rows(vec![0, 2, 3], Keep::Any(10), RowSend::Coordinator),
+        ),
+        program(vec![gt(1, 3)], rows(vec![0, 2, 3], Keep::All, ranges)),
+        program(Vec::new(), rows(vec![2, 0], Keep::All, parquet)),
         program(
             Vec::new(),
             rows(
                 vec![0, 2],
-                None,
+                Keep::All,
                 RowSend::Hash {
                     keys: vec![2, 0],
                     partitions: 8,
@@ -231,7 +235,7 @@ fn a_model_scan_round_trips() {
         max_iterations: 7,
         tolerance: 1e-5,
     });
-    let program = program(Vec::new(), rows(vec![2, 0], None, model));
+    let program = program(Vec::new(), rows(vec![2, 0], Keep::All, model));
     assert_eq!(round_trip(&program), program);
 }
 
@@ -243,7 +247,7 @@ fn a_damaged_program_is_refused() {
     };
     let program = program(
         Vec::new(),
-        rows(vec![0, 2], Some(top), RowSend::Coordinator),
+        rows(vec![0, 2], Keep::Top(top), RowSend::Coordinator),
     );
     let bytes = encode_scan_program(&program);
     let decode = |bytes: &[u8]| {

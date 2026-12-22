@@ -5,12 +5,13 @@
 use std::collections::BTreeMap;
 
 use wcol_exec::tasks::scan::program::{
-    lent_columns, scan_computations, Combine, RowSend, Rows, ScanOutput, ScanProgram, ScanSource,
-    TopK,
+    lent_columns, scan_computations, Combine, Keep, RowSend, Rows, ScanOutput, ScanProgram,
+    ScanSource,
 };
 
-use crate::plan::logical::Limit;
-use crate::plan::physical_plan::{smallest_groups, ChunkMeta, HashKeys, Merge, Scan, Shape};
+use crate::plan::physical_plan::{
+    rows_kept, smallest_groups, ChunkMeta, HashKeys, Merge, Scan, Shape,
+};
 use wcol_aggregate::combine::Route;
 use wcol_data::catalog::CatalogColumn;
 use wcol_exec::program::compute::Computed;
@@ -276,7 +277,8 @@ pub fn best_units_first(units: &mut [u32], program: &ScanProgram) {
 fn first_key(program: &ScanProgram) -> Option<(u32, bool)> {
     let key = match &program.output {
         ScanOutput::Rows(Rows {
-            top_k: Some(top), ..
+            keep: Keep::Top(top),
+            ..
         }) => top.keys.first()?,
         // Only the smallest groups by key: the least first key part is best.
         ScanOutput::Combine(combines) => {
@@ -319,12 +321,12 @@ pub fn scan_output(
     catalog: &[CatalogColumn],
     table_bytes: u64,
 ) -> ScanOutput {
-    let rows = |project: &Option<Vec<u32>>, top_k, send| {
+    let rows = |project: &Option<Vec<u32>>, keep, send| {
         ScanOutput::Rows(Rows {
             columns: project
                 .clone()
                 .unwrap_or_else(|| lent_columns(&source.groups, computed)),
-            top_k,
+            keep,
             send,
         })
     };
@@ -352,13 +354,12 @@ pub fn scan_output(
             partition_columns,
         } => rows(
             project,
-            None,
+            Keep::All,
             RowSend::Parquet {
                 row_group_rows: *row_group_rows,
                 partition_columns: partition_columns.clone(),
             },
         ),
-        // A window reads every row.
         Shape::Rows {
             windows,
             sort,
@@ -366,8 +367,8 @@ pub fn scan_output(
             project,
             ..
         } => {
-            let top_k = top_k(sort, *limit).filter(|_| windows.is_empty());
-            rows(&read(project, sort, windows), top_k, RowSend::Coordinator)
+            let keep = rows_kept(windows, sort, *limit);
+            rows(&read(project, sort, windows), keep, RowSend::Coordinator)
         }
         // A window task holds whole partitions: no scan may cut them to a top-k.
         Shape::HashWindows {
@@ -376,7 +377,11 @@ pub fn scan_output(
             sort,
             project,
             ..
-        } => rows(&read(project, sort, windows), None, partitioning.row_send()),
+        } => rows(
+            &read(project, sort, windows),
+            Keep::All,
+            partitioning.row_send(),
+        ),
         Shape::RangeSort {
             sort,
             splits,
@@ -384,7 +389,7 @@ pub fn scan_output(
             ..
         } => rows(
             &read(project, sort, &[]),
-            None,
+            Keep::All,
             RowSend::Ranges {
                 keys: sort.clone(),
                 splits: splits.clone(),
@@ -431,22 +436,6 @@ fn smallest(merge: &Merge, catalog: &[CatalogColumn], computed: &[Computed]) -> 
         .get(key as usize)
         .is_some_and(|column| matches!(column.physical, INT32 | INT64));
     (ascending && first.target == SortTarget::Column(key) && !having && read && int).then_some(n)
-}
-
-/// The first `skip + fetch` rows by `sort` that a row query keeps, when it keeps a sorted prefix
-/// of its rows: each scan's top-k is then all the root needs of it.
-fn top_k(sort: &[SortKey], limit: Option<Limit>) -> Option<TopK> {
-    let Limit {
-        skip,
-        fetch: Some(fetch),
-    } = limit?
-    else {
-        return None;
-    };
-    (!sort.is_empty()).then(|| TopK {
-        keys: sort.to_vec(),
-        n: skip.saturating_add(fetch),
-    })
 }
 
 /// A combine of each of `parts` into `partitions`, sharing `table_bytes`.

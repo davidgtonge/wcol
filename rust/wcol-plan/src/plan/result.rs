@@ -342,7 +342,10 @@ fn floats(operand: Operand, merge: &Merge, catalog: &[CatalogColumn]) -> bool {
             (aggregate.aggregates.get(at as usize)).is_some_and(|agg| match agg.kind {
                 AggKind::Avg => true,
                 AggKind::Sum | AggKind::Min | AggKind::Max => float(agg.column),
-                _ => false,
+                AggKind::Count
+                | AggKind::CountStar
+                | AggKind::CountDistinct
+                | AggKind::ApproxDistinct => false,
             })
         }
         Operand::Computed(at) => match aggregate.computed.get(at as usize) {

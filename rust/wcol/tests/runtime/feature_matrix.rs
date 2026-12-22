@@ -82,6 +82,10 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
     ),
     ("DISTINCT ON", &["G26"]),
     ("SELECT * of a JOIN", &["S107"]),
+    (
+        "a LEFT JOIN's right-hand key or COALESCE, which fusion would not make NULL without a row",
+        &["S109", "S110", "S111"],
+    ),
     ("NULLS FIRST and NULLS LAST", &["O11", "O12"]),
     (
         "a CTE or derived table the footer answers, which writes no table to read, or of no \

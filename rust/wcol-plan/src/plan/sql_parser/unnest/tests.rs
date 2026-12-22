@@ -96,12 +96,32 @@ fn a_left_join_gives_null_not_zero_counts_where_the_right_side_is_absent() {
          \"#1\", k AS \"#2\", SUM(CASE WHEN k IS NOT NULL THEN 1 END) AS \"#3\" FROM t GROUP \
          BY k)",
     );
-    // COUNT(DISTINCT) of no row is 0, and of a NULL key's group no aggregate gives NULL.
-    refuses(
-        "SELECT l.k, r.d FROM (SELECT k FROM t GROUP BY k) l LEFT JOIN (SELECT k, COUNT(DISTINCT \
-         u) AS d FROM t GROUP BY k) r ON r.k = l.k",
-        "a JOIN",
-    );
+}
+
+#[test]
+fn a_left_join_gives_what_is_null_where_the_right_side_is_absent() {
+    let read = |select: &str| {
+        format!(
+            "SELECT {select} FROM (SELECT k FROM t WHERE a = 1 GROUP BY k) l LEFT JOIN (SELECT k, \
+             COUNT(DISTINCT u) AS d, COALESCE(SUM(v), 0) AS z, round(COUNT(u) + SUM(v), 1) AS s \
+             FROM t WHERE b = 1 GROUP BY k) r ON r.k = l.k"
+        )
+    };
+    assert!(unnested(&read("l.k, r.s, COALESCE(s, 0) AS o")).is_ok());
+    // A key is the left side's; a count of no row is 0, and so is this COALESCE.
+    for column in [
+        "r.k",
+        "r.d",
+        "r.z",
+        "l.k, MAX(z)",
+        "CASE WHEN r.k IS NULL THEN 1 END",
+    ] {
+        refuses(&read(column), "a column of a LEFT JOIN's right side");
+    }
+    // Each group of the left is one of the right, but for a NULL key's, whose key is NULL.
+    let matched = "SELECT r.k FROM (SELECT k FROM t WHERE a = 1 AND b = 1 GROUP BY k) l LEFT JOIN \
+                   (SELECT k FROM t WHERE b = 1 GROUP BY k) r ON r.k = l.k";
+    assert!(unnested(matched).is_ok());
 }
 
 #[test]

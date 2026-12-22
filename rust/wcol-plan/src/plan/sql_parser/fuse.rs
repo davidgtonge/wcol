@@ -73,7 +73,8 @@ pub(super) enum Keep {
     Present,
     /// Those it has not: EXCEPT, NOT EXISTS.
     Absent,
-    /// Either, its values NULL where it has none: a LEFT join's right side.
+    /// Either: a LEFT join's right side, which has made its values NULL where it has none
+    /// ([`null_where_absent`]).
     Either,
 }
 
@@ -94,8 +95,8 @@ pub(super) type Selects<'a> = Vec<Vec<SelectItem<'a>>>;
 /// and any of their own filters, its HAVING the combination's, and its SELECT list and ORDER BY
 /// the first part's; and each part's SELECT list over its own rows. `None` where they do not
 /// fuse: their sources or keys differ, a part kept where absent has a HAVING that may be NULL or
-/// keeps every group, a part kept either way has a HAVING or counts other than rows, or the
-/// fused query would count more than one DISTINCT, which planning refuses.
+/// keeps every group, a part kept either way has a HAVING, or the fused query would count more
+/// than one DISTINCT, which planning refuses.
 pub(super) fn fuse<'a>(
     parts: Vec<(Branch<'a>, Keep)>,
     nulls: Nulls,
@@ -157,11 +158,10 @@ pub(super) fn fuse<'a>(
             }
             expr
         };
-        let mut select = branch.select;
-        let either = keep == Keep::Either && filter.is_some();
-        if either && (branch.having.is_some() || !select.iter_mut().all(null_where_absent)) {
+        if keep == Keep::Either && branch.having.is_some() {
             return None;
         }
+        let mut select = branch.select;
         for item in &mut select {
             item.expr = own_rows(std::mem::replace(&mut item.expr, Expr::Null));
         }
@@ -272,31 +272,29 @@ fn filter_aggregates<'a>(expr: &mut Expr<'a>, filter: &Expr<'a>) {
     });
 }
 
-/// An item's counts NULL where a part has no row, as a join gives the right side's values where
-/// it has none: COUNT(*) as SUM(1), which of no row is NULL; false where it counts anything
-/// else, which no aggregate a step exports gives so.
-fn null_where_absent(item: &mut SelectItem<'_>) -> bool {
-    let mut nullable = true;
-    visit_mut(&mut item.expr, &mut |expr| match expr {
+/// `expr`, a value of a group of a LEFT join's right side, as NULL where the group has no row of
+/// that side, as the join gives it; false where it may not be. An aggregate of no row is NULL,
+/// COUNT(*) once it is SUM(1), but no other count; so is what is computed of one, but for a
+/// COALESCE, a CASE or a comparison; and a key is not.
+pub(super) fn null_where_absent(expr: &mut Expr<'_>) -> bool {
+    match expr {
         Expr::Agg {
-            func: AggFn::Count,
+            func: func @ AggFn::Count,
             distinct: false,
             arg,
         } if **arg == Expr::Star => {
-            *expr = Expr::Agg {
-                func: AggFn::Sum,
-                distinct: false,
-                arg: Box::new(Expr::Int(1)),
-            };
-            false
+            (*func, **arg) = (AggFn::Sum, Expr::Int(1));
+            true
         }
-        Expr::Agg { func, .. } => {
-            nullable &= !matches!(func, AggFn::Count | AggFn::ApproxDistinct);
-            false
+        Expr::Agg { func, .. } => !matches!(func, AggFn::Count | AggFn::ApproxDistinct),
+        Expr::Binary { left, right, .. } => null_where_absent(left) | null_where_absent(right),
+        Expr::Cast { expr, .. } => null_where_absent(expr),
+        Expr::Call { name, args } => {
+            let keeps_null = matches!(&*name.0.to_ascii_lowercase(), "round" | "nullif");
+            keeps_null && args.first_mut().is_some_and(null_where_absent)
         }
-        _ => true,
-    });
-    nullable
+        _ => false,
+    }
 }
 
 /// Whether `predicate` over a group's values is never NULL: it reads counts and constants only.

@@ -5,7 +5,7 @@
 //! no step runs it, and the nested queries are numbered again, as the parser numbers them, which
 //! is the order their steps run in.
 
-use super::fuse::{conjunction, conjuncts, fuse, Branch, Keep, Nulls};
+use super::fuse::{conjunction, conjuncts, fuse, null_where_absent, Branch, Keep, Nulls};
 use super::inline::children;
 use super::lower::same_name;
 use super::walk::{nested_mut, visit_all, visit_mut};
@@ -111,7 +111,7 @@ fn join<'a>(query: &mut Written<'a>, ctes: &Ctes<'a>, names: &'a Names) -> Resul
         let name = joined.alias.or(source_name(&joined.source))?;
         Some((name, Branch::of(resolve(&joined.source, ctes)?)?))
     }
-    let (Some((left_name, left)), Some((right_name, right))) =
+    let (Some((left_name, left)), Some((right_name, mut right))) =
         (side(&join.left, ctes), side(&join.right, ctes))
     else {
         return Err(refused);
@@ -142,16 +142,25 @@ fn join<'a>(query: &mut Written<'a>, ctes: &Ctes<'a>, names: &'a Names) -> Resul
         JoinKind::Inner => Keep::Present,
         JoinKind::Left => Keep::Either,
     };
+    // What the reader may read: of a LEFT JOIN's right side, what is NULL where it has no row, and
+    // its keys if it has one for each of the left's, but for a NULL key's.
+    let of_left = |conjunct| left.filter.contains(conjunct);
+    let matched = right.filter.iter().all(of_left);
+    let given = right.select.iter_mut().map(|SelectItem { expr, .. }| {
+        keep == Keep::Present || null_where_absent(expr) || matched && right.keys.contains(expr)
+    });
+    let given = [vec![true; left.select.len()], given.collect()];
     let parts = vec![(left, Keep::Present), (right, keep)];
     let Some((mut fused, selects)) = keyed.then(|| fuse(parts, Nulls::Unmatched)).flatten() else {
         return Err(refused);
     };
     let mut renamed = Vec::new();
     let mut select = Vec::new();
-    for (side, items) in [left_name, right_name].into_iter().zip(selects) {
-        for item in items {
+    let sides = [left_name, right_name].into_iter().zip(selects);
+    for ((side, items), given) in sides.zip(given) {
+        for (item, given) in items.into_iter().zip(given) {
             let joined = names.add(format!("#{}", select.len()));
-            renamed.push((side, output_name(&item), joined));
+            renamed.push((side, output_name(&item), given.then_some(joined)));
             select.push(SelectItem {
                 expr: item.expr,
                 alias: Some(joined),
@@ -159,17 +168,22 @@ fn join<'a>(query: &mut Written<'a>, ctes: &Ctes<'a>, names: &'a Names) -> Resul
         }
     }
     (fused.select, fused.order_by) = (select, Vec::new());
-    rename_joined(query, &renamed);
+    rename_joined(query, &renamed)?;
     (query.from.source, query.alias) = (derived(fused), None);
     Ok(())
 }
 
 /// `query`'s names of a joined side's columns, `names` each side's name, the column's and its
-/// name in the fused join. A name no one side's column answers to is left as written, for
-/// planning to refuse, or to read as an alias.
-fn rename_joined<'a>(query: &mut Written<'a>, names: &[(Ident<'a>, Option<Ident<'a>>, Ident<'a>)]) {
+/// name in the fused join, `None` of one the join does not give, whose reader is refused. A name
+/// no one side's column answers to is left as written, for planning to refuse, or to read as an
+/// alias.
+fn rename_joined<'a>(
+    query: &mut Written<'a>,
+    names: &[(Ident<'a>, Option<Ident<'a>>, Option<Ident<'a>>)],
+) -> Result<(), PlanError> {
     let aliases: Vec<_> = query.select.iter().filter_map(|item| item.alias).collect();
-    let rename = |expr: &mut Expr<'a>, aliases: &[Ident<'a>]| {
+    let mut refused = false;
+    let mut rename = |expr: &mut Expr<'a>, aliases: &[Ident<'a>]| {
         visit_mut(expr, &mut |expr| {
             let (table, column) = match *expr {
                 Expr::Qualified { table, column } => (Some(table), column),
@@ -182,8 +196,10 @@ fn rename_joined<'a>(query: &mut Written<'a>, names: &[(Ident<'a>, Option<Ident<
                 own.is_some_and(|own| same_name(own, column))
                     && table.is_none_or(|table| same_name(table, *side))
             });
-            if let (Some(&(.., joined)), None) = (found.next(), found.next()) {
-                *expr = Expr::Ident(joined);
+            match (found.next(), found.next()) {
+                (Some((.., Some(joined))), None) => *expr = Expr::Ident(*joined),
+                (Some((.., None)), None) => refused = true,
+                _ => {}
             }
             false
         })
@@ -207,6 +223,13 @@ fn rename_joined<'a>(query: &mut Written<'a>, names: &[(Ident<'a>, Option<Ident<
     for OrderItem { expr, .. } in &mut query.order_by {
         let key = matches!(expr, Expr::Ident(_));
         rename(expr, if key { &aliases } else { &[] });
+    }
+    match refused {
+        false => Ok(()),
+        true => Err(PlanError::Unsupported(
+            "a column of a LEFT JOIN's right side but its COUNT(*), SUM, AVG, MIN or MAX (for the \
+             rows without a match, use NOT EXISTS)",
+        )),
     }
 }
 

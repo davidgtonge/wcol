@@ -146,3 +146,34 @@ fn a_window_whose_later_rows_are_read_has_no_limit() {
         assert_eq!(limits(&sql), vec![None; windows], "{sql}");
     }
 }
+
+/// A `*` stands for columns it does not say, so past one no place says which name a rank takes:
+/// by it a bound on another column would cut the rank. Before one, and where the query names its
+/// own columns, a rank's name is known.
+#[test]
+fn a_rank_past_a_star_takes_no_name_by_its_place() {
+    let inner = "FROM (SELECT a, b FROM t) q";
+    let after = format!("SELECT *, ROW_NUMBER() {RANK} AS rn {inner}");
+    let before = format!("SELECT ROW_NUMBER() {RANK} AS rn, * {inner}");
+    for (sql, most) in [
+        (
+            format!("WITH r (x, y, k) AS ({after}) SELECT x FROM r WHERE y <= 3"),
+            None,
+        ),
+        (
+            format!("SELECT x FROM ({after}) r (x, y, k) WHERE y <= 3"),
+            None,
+        ),
+        (
+            format!("SELECT x FROM ({after}) r (x, y) WHERE rn <= 3"),
+            None,
+        ),
+        (
+            format!("SELECT x FROM ({before}) r (k, x, y) WHERE k <= 3"),
+            Some(3),
+        ),
+        (format!("SELECT a FROM ({after}) r WHERE rn <= 3"), Some(3)),
+    ] {
+        assert_eq!(limits(&sql), vec![most], "{sql}");
+    }
+}

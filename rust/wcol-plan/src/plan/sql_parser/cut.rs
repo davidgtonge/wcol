@@ -69,11 +69,18 @@ fn cut<'a>(query: &mut Written<'a>, columns: &[Ident<'a>], bounds: &[Bound<'a>])
         offset,
         limit,
     } = &*query;
+    // A `*` is as many columns as its table has, so past one a place does not say which of
+    // `columns` an item takes, if any. (The planner refuses two columns of one name.)
+    let star = select.iter().position(|item| item.expr == Expr::Star);
+    let name = |at: usize, alias| match star {
+        Some(star) if at > star && !columns.is_empty() => None,
+        _ => columns.get(at).copied().or(alias),
+    };
     // By now a window is a whole item ([`super::lift`]), or the planner refuses it.
     let items = select.iter().enumerate();
     let windows: Vec<_> = items
         .filter_map(|(at, item)| match &item.expr {
-            Expr::Window(window) => Some((columns.get(at).copied().or(item.alias), &**window)),
+            Expr::Window(window) => Some((name(at, item.alias), &**window)),
             _ => None,
         })
         .collect();

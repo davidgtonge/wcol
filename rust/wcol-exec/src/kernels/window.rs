@@ -14,8 +14,9 @@ use crate::program::types::{AggKind, Frame, Window, WindowFunction};
 use wcol_data::OwnedWcolBatch;
 
 /// What a window holds for each row besides the rows and their plain copies: its place in the
-/// window's order, and its value, as wide as an integer sum's, with its presence.
-pub const WINDOW_ROW_BYTES: usize = size_of::<usize>() + size_of::<i128>() + 1;
+/// window's order, its value, as wide as an integer sum's, with its presence, and a sliding
+/// frame's float sum from it on ([`Sum::leaving`]).
+pub const WINDOW_ROW_BYTES: usize = size_of::<usize>() + size_of::<i128>() + 1 + size_of::<f64>();
 
 /// The selected rows of `batches`, which share their columns, in the order they came, each with
 /// a column for each of `windows`. Dictionary ids resolve to their values, as a sort's do.
@@ -105,7 +106,8 @@ fn window_column(columns: &[PlainCol], rows: &[usize], window: &Window) -> Resul
                     // joins the frame once and leaves it at most once.
                     let place = |bound: Option<i64>, edge: usize, past: i64| {
                         bound.map_or(edge, |by| {
-                            (k as i64 + by + past).clamp(start as i64, end as i64) as usize
+                            let to = (k as i64).saturating_add(by).saturating_add(past);
+                            to.clamp(start as i64, end as i64) as usize
                         })
                     };
                     let (first, last) = match bounds {
@@ -121,8 +123,8 @@ fn window_column(columns: &[PlainCol], rows: &[usize], window: &Window) -> Resul
                     for &row in &sorted[taken.end..last] {
                         frame.add(arg, rows[row]);
                     }
-                    for &row in &sorted[taken.start..first] {
-                        frame.remove(arg, rows[row]);
+                    for from in taken.start..first {
+                        frame.remove_first(arg, rows, &sorted[from..last]);
                     }
                     taken = first..last;
                     values.set_aggregate(at, kind, &frame);
@@ -144,13 +146,20 @@ fn window_column(columns: &[PlainCol], rows: &[usize], window: &Window) -> Resul
 }
 
 /// What a frame's rows sum to: how many there are, how many have a value, and the sum of
-/// those, in `int` for an integer column and `float` for a float one.
+/// those, in `int` for an integer column.
+///
+/// A float sum is only ever added to: a value taken off one would leave behind what the sum
+/// had rounded, or an infinity. So the frame's older rows are in `leaving`, the next to leave
+/// last, each as the sum from it to the newest of them, and `float` sums the rows after those.
+/// Once `leaving` is empty, the next row to leave moves the whole frame there. A row moves at
+/// most once, so a wide frame costs no more than a narrow one.
 #[derive(Default)]
 struct Sum {
     rows: usize,
     count: usize,
     int: i128,
     float: f64,
+    leaving: Vec<f64>,
 }
 
 impl Sum {
@@ -169,21 +178,41 @@ impl Sum {
         }
     }
 
-    /// The frame without `row`, which [`Self::add`] took. A float sum of no value is exactly
-    /// zero again, whatever its additions and removals rounded.
-    fn remove(&mut self, arg: Option<&PlainCol>, row: usize) {
+    /// The frame without its first row. `frame` is its rows, all of which [`Self::add`] took,
+    /// as places in `rows`.
+    fn remove_first(&mut self, arg: Option<&PlainCol>, rows: &[usize], frame: &[usize]) {
         self.rows -= 1;
-        let Some(col) = arg.filter(|col| col.nulls[row] != 0) else {
+        let Some(col) = arg else {
             return;
         };
-        self.count -= 1;
+        let row = rows[frame[0]];
+        let present = col.nulls[row] != 0;
+        self.count -= usize::from(present);
         match &col.data {
-            ColData::I64(values) => self.int -= i128::from(values[row]),
-            ColData::Wide(values) => self.int -= values[row],
-            ColData::F64(_) if self.count == 0 => self.float = 0.0,
-            ColData::F64(values) => self.float -= values[row],
-            ColData::Bytes { .. } => {}
+            ColData::I64(values) if present => self.int -= i128::from(values[row]),
+            ColData::Wide(values) if present => self.int -= values[row],
+            ColData::F64(values) => {
+                if self.leaving.is_empty() {
+                    self.float = 0.0;
+                    self.leaving.reserve_exact(frame.len());
+                    let mut sum = 0.0;
+                    self.leaving.extend(frame.iter().rev().map(|&at| {
+                        if col.nulls[rows[at]] != 0 {
+                            sum += values[rows[at]];
+                        }
+                        sum
+                    }));
+                }
+                self.leaving.pop();
+            }
+            _ => {}
         }
+    }
+
+    /// The sum as a float. The column's type kept all but one of the three to zero, or two for
+    /// a float one.
+    fn float(&self) -> f64 {
+        self.int as f64 + self.leaving.last().copied().unwrap_or(0.0) + self.float
     }
 }
 
@@ -249,9 +278,8 @@ impl Values {
             Self::Int(_) if kind == AggKind::CountStar => self.set_int(at, frame.rows),
             Self::Int(_) => self.set_int(at, frame.count),
             Self::Wide(values, presence) => (values[at], presence[at]) = (frame.int, present),
-            // One of the two sums is zero: the column's type kept to the other.
             Self::Float(values, presence) => {
-                let sum = frame.int as f64 + frame.float;
+                let sum = frame.float();
                 values[at] = match kind {
                     AggKind::Avg => sum / frame.count.max(1) as f64,
                     _ => sum,

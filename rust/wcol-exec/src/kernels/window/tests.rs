@@ -293,7 +293,10 @@ fn a_rows_frame_slides_as_its_rows_add_up() {
     let v: Vec<_> = (0..n)
         .map(|i| (i % 10 != 4).then_some(i * i - 50))
         .collect();
-    let rows = [batch(&[&p, &o, &v])];
+    let mut rows = batch(&[&p, &o, &v]);
+    let floats = v.iter().map(|v| v.unwrap_or(0) as f64).collect();
+    rows.push_f64_column(3, floats, v.iter().map(|v| u8::from(v.is_some())).collect());
+    let rows = [rows];
     let bounds = [
         None,
         Some(-6),
@@ -302,6 +305,7 @@ fn a_rows_frame_slides_as_its_rows_add_up() {
         Some(1),
         Some(3),
         Some(50),
+        Some(i64::MAX),
     ];
     for start in bounds {
         for end in bounds {
@@ -312,8 +316,9 @@ fn a_rows_frame_slides_as_its_rows_add_up() {
                 peers.sort_by_key(|&r| o[r]);
                 let k = peers.iter().position(|&r| r == row).unwrap() as i64;
                 let len = peers.len() as i64;
-                let first = start.map_or(0, |by| (k + by).clamp(0, len));
-                let last = end.map_or(len, |by| (k + by + 1).clamp(0, len)).max(first);
+                let first = start.map_or(0, |by| k.saturating_add(by).clamp(0, len));
+                let last = end.map_or(len, |by| (k + 1).saturating_add(by).clamp(0, len));
+                let last = last.max(first);
                 let values = peers[first as usize..last as usize].iter().map(|&r| v[r]);
                 (last - first, values.flatten().collect::<Vec<_>>())
             };
@@ -337,11 +342,14 @@ fn a_rows_frame_slides_as_its_rows_add_up() {
                 _ => f(values.iter().sum()),
             };
             let label = format!("{start:?}..{end:?}");
-            assert_eq!(
-                over(AggKind::Sum, Some(2)),
-                expect(&|_, values| null(values, &|sum| sum.to_string())),
-                "{label}"
-            );
+            // Whole numbers sum exactly as floats too, and print alike.
+            for column in [2, 3] {
+                assert_eq!(
+                    over(AggKind::Sum, Some(column)),
+                    expect(&|_, values| null(values, &|sum| sum.to_string())),
+                    "{label} of column {column}"
+                );
+            }
             assert_eq!(
                 over(AggKind::Avg, Some(2)),
                 expect(
@@ -362,4 +370,34 @@ fn a_rows_frame_slides_as_its_rows_add_up() {
             );
         }
     }
+}
+
+#[test]
+fn a_float_sum_keeps_nothing_of_the_rows_that_left_its_frame() {
+    let order: Vec<_> = (0..8).map(Some).collect();
+    let mut rows = batch(&[&order]);
+    let values = vec![1e17, 1.0, 1.0, f64::INFINITY, f64::NAN, 2.0, 0.0, 3.0];
+    rows.push_f64_column(1, values, vec![1, 1, 1, 1, 1, 1, 0, 1]);
+    let frame = Frame::Rows {
+        start: Some(-1),
+        end: Some(0),
+    };
+    let sum = window(
+        aggregate(AggKind::Sum, Some(1), frame),
+        &[],
+        &[key(0, false)],
+    );
+    assert_eq!(
+        run(&[rows], sum).1,
+        strings(&[
+            "100000000000000000",
+            "100000000000000000",
+            "2",
+            "inf",
+            "NaN",
+            "NaN",
+            "2",
+            "3"
+        ])
+    );
 }

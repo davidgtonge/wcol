@@ -109,13 +109,13 @@ FROM trains
 WHERE &quot;Service:Date&quot; >= DATE '2023-12-01'
 GROUP BY &quot;Stop:Station name&quot;
 ORDER BY trains DESC
-LIMIT 10">Dutch trains, 21 million rows</button>
+LIMIT 10">Dutch trains, 21M rows</button>
         <button class="ghost" data-table="flights" data-url="https://idl.uw.edu/mosaic-datasets/data/flights-10m.parquet" data-sql="-- The worst days to fly in the US, from the University of Washington's Mosaic datasets.
 SELECT FL_DATE, COUNT(*) AS flights, AVG(ARR_DELAY) AS minutes_late
 FROM flights
 GROUP BY FL_DATE
 ORDER BY minutes_late DESC
-LIMIT 10">US flights, 10 million rows</button>
+LIMIT 10">US flights, 10M rows</button>
         <button class="ghost" data-table="wikipedia" data-url="https://huggingface.co/datasets/wikimedia/wikipedia/resolve/main/20231101.en/train-00000-of-00041.parquet" data-sql="-- 156,000 articles of the English Wikipedia, a 420 MB file from Wikimedia on Hugging Face.
 -- Only the two short columns are read, not the articles' text.
 SELECT title, url
@@ -128,7 +128,7 @@ SELECT track_genre, AVG(popularity) AS popularity, AVG(danceability) AS danceabi
 FROM tracks
 GROUP BY track_genre
 ORDER BY popularity DESC
-LIMIT 10">Spotify songs by genre</button>
+LIMIT 10">Spotify songs</button>
       </div>
       <div class="editor">
         <pre id="painted" aria-hidden="true"></pre>

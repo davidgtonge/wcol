@@ -6,6 +6,7 @@ import type { QueryStats } from "./query.ts";
 export type PostedSource = { kind: "file"; file: Blob; name: string } | { kind: "url"; url: string };
 
 export type QueryMessage = {
+  kind: "query";
   id: number;
   sql: string;
   /** The name the SQL reads the source as. */
@@ -24,4 +25,10 @@ export type QueryAnswer = {
   stats: QueryStats;
 };
 
-export type ReplyMessage = { id: number; ok: true; answer: QueryAnswer } | { id: number; ok: false; error: string };
+/** What the worker posts of query `id`: its end, or a question it waits on, which `confirmed` answers. */
+export type WorkerMessage =
+  | { kind: "answer"; id: number; answer: QueryAnswer }
+  | { kind: "error"; id: number; error: string }
+  | { kind: "confirm"; id: number; downloadBytes: number };
+
+export type PageMessage = QueryMessage | { kind: "confirmed"; id: number; goOn: boolean };

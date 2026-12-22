@@ -33,6 +33,12 @@ function query(sql: string, source: QuerySource, memoryBytes = 1024 * MIB, foote
   return runBrowserQuery(wasm, browserProfile({ memoryBytes }), { sql, table: "hits", location: { kind: "file", name: "hits.parquet" } }, source, footers, yieldNow);
 }
 
+/** `sql` over `source` at a URL, `confirm` asked before each graph reads it. */
+function queryUrl(sql: string, source: QuerySource, confirm: (bytes: number) => Promise<boolean>) {
+  const request = { sql, table: "hits", location: { kind: "url", url: "http://example.invalid/hits.parquet" } } as const;
+  return runBrowserQuery(wasm, browserProfile(), request, source, footerCache(0), yieldNow, confirm);
+}
+
 test("a browser budget is 64 MiB to 4 GiB", () => {
   assert.equal(browserProfile().memoryBytes, 1024 * MIB);
   assert.throws(() => browserProfile({ memoryBytes: 32 * MIB }), /64 MiB to 4096 MiB/);
@@ -106,6 +112,41 @@ test("a CTE that groups its rows is a table the query holds in memory", async ()
   const source = blobSource(await openAsBlob(SAMPLE));
   const sql = "WITH u AS (SELECT UserID, COUNT(*) AS c FROM hits GROUP BY UserID) SELECT COUNT(*), MAX(c) FROM u WHERE c > 1";
   assert.deepEqual(JSON.parse((await query(sql, source)).text).rows, [[34070, 532]]);
+});
+
+test("each graph that reads a URL asks first, with the bytes it plans to read", async () => {
+  const file = blobSource(await openAsBlob(SAMPLE));
+  let read = 0;
+  const source: QuerySource = {
+    size: file.size,
+    read: (offset, length) => {
+      read += length;
+      return file.read(offset, length);
+    },
+  };
+  const footer = (await readParquetFooter(file.read, file.size)).byteLength + 8;
+  const asked: { bytes: number; readBefore: number }[] = [];
+  const goOn = async (bytes: number) => {
+    asked.push({ bytes, readBefore: read });
+    return true;
+  };
+  const planned = () => asked.reduce((sum, { bytes }) => sum + bytes, 0);
+
+  // Two graphs read the file, a subquery's and the query's.
+  await queryUrl("SELECT COUNT(*) FROM hits WHERE UserID IN (SELECT UserID FROM hits WHERE MobilePhoneModel = 'iPhone')", source, goOn);
+  assert.equal(asked.length, 2);
+  assert.equal(asked[0]?.readBefore, footer, "asked before it reads any column");
+  assert.equal(read, footer + planned());
+
+  // A CTE's rows are held here: the graph that reads them downloads nothing.
+  asked.length = read = 0;
+  await queryUrl("WITH u AS (SELECT UserID, COUNT(*) AS c FROM hits GROUP BY UserID) SELECT COUNT(*), MAX(c) FROM u WHERE c > 1", source, goOn);
+  assert.equal(asked.length, 1);
+  assert.equal(read, footer + planned());
+
+  read = 0;
+  await assert.rejects(queryUrl("SELECT MAX(URL) FROM hits", source, async () => false), /was not run: its download was turned down/);
+  assert.equal(read, footer);
 });
 
 test("a warm query of a URL reads no footer, until its file changes", async () => {

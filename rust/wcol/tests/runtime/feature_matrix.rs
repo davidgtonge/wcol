@@ -108,7 +108,7 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
         &["T05", "T06"],
     ),
     ("LZ4 and Brotli pages", &["P05", "P06", "P07b"]),
-    ("BYTE_STREAM_SPLIT floats", &["P10b", "P10"]),
+    ("BYTE_STREAM_SPLIT floats", &["P10", "P10b"]),
     (
         "a text range or a text NOT IN the scan's fused filter does not run",
         &["F12", "F12b", "F31", "F31b", "F31c", "F31d"],
@@ -116,7 +116,7 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
     (
         "randomized ClickBench queries of scalar expressions alone: || over aggregates, and a \
          float in CASE",
-        &["Rb074", "Rb100"],
+        &["Rb074"],
     ),
     (
         "randomized ClickBench queries whose CTE or derived table holds a TIMESTAMP, which WCOL \
@@ -179,9 +179,8 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
         "randomized ClickBench queries, Rc001 on, with an expression WCOL does not compute, \
          or a CTE or derived table that holds a TIMESTAMP",
         &[
-            "Rc002", "Rc018", "Rc049", "Rc074", "Rc078", "Rc088", "Rd002", "Rd005", "Rd020",
-            "Rd027", "Rd046", "Rd049", "Rd058", "Rd066", "Rd091", "Re010", "Re015", "Re073",
-            "Re080", "Re092", "Re093", "Re098",
+            "Rc002", "Rc018", "Rc074", "Rd002", "Rd005", "Rd020", "Rd046", "Rd066", "Rd091",
+            "Re010", "Re015", "Re073", "Re080", "Re092", "Re093",
         ],
     ),
     (

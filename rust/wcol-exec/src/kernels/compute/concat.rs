@@ -3,10 +3,10 @@
 //! passes, each row's length and then its bytes, into a buffer grown at most once a batch.
 
 use wcol_data::mask::{for_each_set, words_for};
-use wcol_data::{EntryKind, WcolBatch, WcolColumn};
+use wcol_data::{WcolBatch, WcolColumn};
 
 use super::case::{each_int, each_text, kept_rows, summed};
-use super::read_column;
+use super::{is_text, read_column};
 
 /// The most bytes an integer's digits take: `-9223372036854775808`.
 pub const DIGITS: usize = 20;
@@ -101,12 +101,7 @@ fn each_part(
     mask: &[u32],
     mut put: impl FnMut(usize, &[u8], u8),
 ) -> Result<(), &'static str> {
-    let text = match column {
-        WcolColumn::Utf8 { .. } => true,
-        WcolColumn::DictId { dictionary, .. } => dictionary.as_entries().kind() == EntryKind::Bytes,
-        WcolColumn::I64 { .. } | WcolColumn::F64 { .. } => false,
-    };
-    if text {
+    if is_text(column) {
         return each_text(column, mask, put);
     }
     let mut digits = [0; DIGITS];

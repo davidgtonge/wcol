@@ -17,6 +17,8 @@ use wcol_predicate::{CmpOp, Literal, Predicate};
 
 use wcol_data::catalog::{ColumnKind, TimeUnit};
 
+mod compare;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Column<'a> {
     pub name: &'a str,
@@ -638,15 +640,8 @@ impl<'q, 'a> Columns<'q, 'a> {
             }
             // A truth as a value: 1 or 0.
             Expr::Compare { op, left, right } => {
-                let (left, right) = match self.typed_pair(left, right) {
-                    Some(pair) => pair,
-                    None => (self.number(left)?, self.number(right)?),
-                };
-                ColumnExpr::Compare {
-                    op: *op,
-                    left,
-                    right,
-                }
+                let (op, (left, right)) = (*op, self.comparands(left, right)?);
+                ColumnExpr::Compare { op, left, right }
             }
             // DuckDB writes an integer's digits, and text is itself.
             Expr::Cast { expr: value, to } if casts_to_text(*to) => {
@@ -920,18 +915,6 @@ impl<'q, 'a> Columns<'q, 'a> {
                 ticks,
             },
         })
-    }
-
-    /// `left` and `right`, a table's columns of one type that prints its own way and is stored
-    /// as integers, which compare as those: a DATE's days, say.
-    fn typed_pair(&self, left: &Expr<'_>, right: &Expr<'_>) -> Option<(u32, u32)> {
-        let (left, right) = (self.find(left)?, self.find(right)?);
-        let (a, b) = (
-            self.table.get(left as usize)?,
-            self.table.get(right as usize)?,
-        );
-        let typed = a.print != Print::Plain && a.print == b.print && a.integer && b.integer;
-        typed.then_some((left, right))
     }
 
     /// [`Self::resolve`] of a number arithmetic reads: an integer or a float, not a truth.

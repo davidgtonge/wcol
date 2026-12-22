@@ -118,7 +118,7 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
     (
         "randomized ClickBench queries whose CTE or derived table holds a TIMESTAMP, which WCOL \
          does not write to Parquet",
-        &["Ra051", "Ra097", "Rb052"],
+        &["Ra097"],
     ),
     (
         "randomized ClickBench queries that read a CTE or derived table that groups or limits its \
@@ -134,9 +134,9 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
         "randomized ClickBench queries with joins, or IN, EXISTS or scalar subqueries, \
          besides the above",
         &[
-            "Ra003", "Ra053", "Ra056", "Ra058", "Ra062", "Ra067", "Ra071", "Ra074", "Ra076",
-            "Ra079", "Ra087", "Ra091", "Rb001", "Rb005", "Rb008", "Rb009", "Rb018", "Rb019",
-            "Rb027", "Rb030", "Rb033", "Rb058", "Rb076", "Rb086", "Rb095",
+            "Ra003", "Ra056", "Ra058", "Ra067", "Ra076", "Ra079", "Ra087", "Ra091", "Rb001",
+            "Rb005", "Rb009", "Rb018", "Rb019", "Rb027", "Rb030", "Rb033", "Rb076", "Rb086",
+            "Rb095",
         ],
     ),
     (
@@ -150,9 +150,8 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
         "randomized ClickBench queries, Rc001 on, with a FULL or CROSS JOIN, a JOIN of a JOIN, \
          or a JOIN beside another gap",
         &[
-            "Rc001", "Rc007", "Rc013", "Rc035", "Rc050", "Rc055", "Rc086", "Rd009", "Rd034",
-            "Rd038", "Rd048", "Rd095", "Re002", "Re007", "Re013", "Re020", "Re039", "Re047",
-            "Re053", "Re057", "Re077", "Re083", "Re088", "Re094",
+            "Rc007", "Rc086", "Rd034", "Rd048", "Rd095", "Re002", "Re013", "Re057", "Re077",
+            "Re083", "Re088",
         ],
     ),
     (
@@ -178,14 +177,19 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
         "randomized ClickBench queries, Rc001 on, with an expression WCOL does not compute, \
          or a CTE or derived table that holds a TIMESTAMP",
         &[
-            "Rc018", "Rc041", "Rc049", "Rc072", "Rc074", "Rc078", "Rc088", "Rd002", "Rd005",
-            "Rd020", "Rd027", "Rd046", "Rd049", "Rd058", "Rd091", "Rd099", "Re010", "Re015",
-            "Re073", "Re078", "Re080", "Re092", "Re093", "Re098", "Rc002", "Rd066", "Re037",
+            "Rc018", "Rc049", "Rc074", "Rc078", "Rc088", "Rd002", "Rd005", "Rd020", "Rd027",
+            "Rd046", "Rd049", "Rd058", "Rd091", "Re010", "Re015", "Re073", "Re080", "Re092",
+            "Re093", "Re098", "Rc002", "Rd066",
         ],
     ),
     (
         "randomized ClickBench queries, Rc001 on, with a window function WCOL does not compute",
         &["Rc011", "Rd030", "Re019", "Re021", "Re034", "Re042"],
+    ),
+    (
+        "a CTE that holds the average of a DECIMAL, a DOUBLE of its integers, which no Parquet \
+         type names",
+        &["T411"],
     ),
 ];
 

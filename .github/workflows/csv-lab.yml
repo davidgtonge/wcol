@@ -86,3 +86,10 @@ jobs:
             cargo build -q --release -p wcol --features native --bin native_run
             echo "SIZE $tree native_run $(stat -c %s target/release/native_run)")
           done
+  # The two crates the lab changes, tested as they are.
+  tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - run: cd rust && cargo fmt --all --check && cargo test -p wcol-exec -p wcol-plan

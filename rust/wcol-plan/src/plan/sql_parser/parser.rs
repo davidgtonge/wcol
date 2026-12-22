@@ -189,10 +189,10 @@ impl<'a> Parser<'a> {
     }
 
     /// A FROM's source and its alias: a table or nested query, or a join of them, which has
-    /// none of its own. Any but an INNER or a LEFT JOIN is refused by name ([`Self::parse_join`]).
+    /// none of its own. A RIGHT JOIN is read as a LEFT one, its sides swapped.
     fn parse_from(&mut self) -> PResult<(Source<'a>, Option<Ident<'a>>)> {
         let (mut source, mut alias) = self.parse_table()?;
-        while let Some(kind) = self.parse_join()? {
+        while let Some((kind, swapped)) = self.parse_join()? {
             let (right, right_alias) = self.parse_table()?;
             if !self.eat_ident_word("on")? {
                 return Err(ParseError {
@@ -201,13 +201,18 @@ impl<'a> Parser<'a> {
                 });
             }
             let on = self.parse_or_predicate()?;
+            let mut left = Joined { source, alias };
+            let mut right = Joined {
+                source: right,
+                alias: right_alias,
+            };
+            if swapped {
+                std::mem::swap(&mut left, &mut right);
+            }
             source = Source::Join(Box::new(Join {
                 kind,
-                left: Joined { source, alias },
-                right: Joined {
-                    source: right,
-                    alias: right_alias,
-                },
+                left,
+                right,
                 on,
             }));
             alias = None;
@@ -221,25 +226,31 @@ impl<'a> Parser<'a> {
         Ok((source, alias))
     }
 
-    /// `[INNER] JOIN`, `LEFT [OUTER] JOIN`, `SEMI JOIN` or `ANTI JOIN`, if one is next.
-    fn parse_join(&mut self) -> PResult<Option<JoinKind>> {
+    /// `[INNER] JOIN`, `LEFT`, `RIGHT` or `FULL [OUTER] JOIN`, `SEMI JOIN` or `ANTI JOIN`, if one
+    /// is next, and whether its sides swap: a RIGHT JOIN is a LEFT one of them swapped. Any other
+    /// is refused by name.
+    fn parse_join(&mut self) -> PResult<Option<(JoinKind, bool)>> {
         let at = self.cur.start;
+        let outer = [
+            ("left", (JoinKind::Left, false)),
+            ("right", (JoinKind::Left, true)),
+            ("full", (JoinKind::Full, false)),
+        ];
+        for (word, kind) in outer {
+            if self.eat_ident_word(word)? {
+                self.eat_ident_word("outer")?;
+                self.expect_ident_word("join")?;
+                return Ok(Some(kind));
+            }
+        }
         let kind = if self.eat_ident_word("inner")? || self.cur_is("join") {
             JoinKind::Inner
-        } else if self.eat_ident_word("left")? {
-            self.eat_ident_word("outer")?;
-            JoinKind::Left
         } else if self.eat_ident_word("semi")? {
             JoinKind::Semi
         } else if self.eat_ident_word("anti")? {
             JoinKind::Anti
         } else {
             for (word, msg) in [
-                (
-                    "right",
-                    "RIGHT JOIN is not supported; swap its sides as a LEFT JOIN",
-                ),
-                ("full", "FULL JOIN is not supported"),
                 ("cross", "CROSS JOIN is not supported"),
                 ("natural", "NATURAL JOIN is not supported"),
                 ("asof", "ASOF JOIN is not supported"),
@@ -252,7 +263,7 @@ impl<'a> Parser<'a> {
             return Ok(None);
         };
         self.expect_ident_word("join")?;
-        Ok(Some(kind))
+        Ok(Some((kind, false)))
     }
 
     /// A table or `(query)`, with its alias and, for a query, names for its columns.

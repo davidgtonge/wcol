@@ -109,13 +109,17 @@ pub fn subquery<'a>(
         ),
         err => err,
     })?;
-    let padded = |name| pads(outermost, id, name);
+    // A JOIN that pads it reads what it computes from a table ([`computes`]), as a FULL one does
+    // the rows it keeps: a filter in the WHERE would drop the other side's rows of no match, and
+    // one in the ON keep the rows it fails.
+    let apart = |name| {
+        computes(&query) && pads(outermost, id, name, |_| true)
+            || query.where_.is_some() && pads(outermost, id, name, |kind| kind == JoinKind::Full)
+    };
     let (nesting, written) = match stands {
         Found::Value { listed: true } => (Nesting::Listed, written),
         Found::Value { listed: false } => (Nesting::Value, written),
-        Found::Table { name, .. } if merges(&query) && !(computes(&query) && padded(name)) => {
-            (Nesting::Merged, written)
-        }
+        Found::Table { name, .. } if merges(&query) && !apart(name) => (Nesting::Merged, written),
         Found::Table { columns, .. } => (Nesting::Table, renamed(&query, written, columns)?),
     };
     // IN reads a set: a query of one column's rows, none grouped or cut, gives each value once,
@@ -216,19 +220,21 @@ fn find<'s, 'a>(
     None
 }
 
-/// Whether a LEFT JOIN in `query`, or in a query in it, reads as its right side nested query `id`,
-/// or a WITH's query by the `name` of that one.
-fn pads(query: &Written<'_>, id: usize, name: Option<Ident<'_>>) -> bool {
+/// Whether a JOIN `of` a kind in `query`, or in a query in it, that keeps rows with a side's
+/// columns NULL ([`JoinKind::pads`]) reads as that side nested query `id`, or a WITH's query by the
+/// `name` of that one.
+fn pads(query: &Written<'_>, id: usize, name: Option<Ident<'_>>, of: fn(JoinKind) -> bool) -> bool {
     let of_it = |source: &Source<'_>| match source {
         Source::Nested { id: own, .. } => *own == id,
         Source::Named(own) => name.is_some_and(|name| same_name(*own, name)),
         _ => false,
     };
     matches!(&query.from.source, Source::Join(join)
-        if join.kind == JoinKind::Left && of_it(&join.right.source))
+        if of(join.kind) && (join.kind.pads().iter().zip([&join.left, &join.right]))
+            .any(|(padded, side)| *padded && of_it(&side.source)))
         || nested(query)
             .into_iter()
-            .any(|nested| pads(nested, id, name))
+            .any(|nested| pads(nested, id, name, of))
 }
 
 /// [`inline`] of `query`, where the queries of WITHs around it, `outer`, are in scope: a later
@@ -362,9 +368,9 @@ fn merges(query: &Query<'_>) -> bool {
     !grouped(query) && !windowed && !cut && query.from.table().is_some()
 }
 
-/// Whether `query` selects anything but plain columns. A LEFT JOIN gives such a value of its right
-/// side as NULL in a left row of no match, where the same expression of that row's NULLs may not
-/// be: a constant, a COALESCE. So its reader reads it from a step's table.
+/// Whether `query` selects anything but plain columns. A JOIN that pads it gives such a value as
+/// NULL in a row of no match, where the same expression of that row's NULLs may not be: a
+/// constant, a COALESCE. So its reader reads it from a step's table.
 fn computes(query: &Query<'_>) -> bool {
     let plain = |item: &SelectItem<'_>| matches!(item.expr, Expr::Star | Expr::Ident(_));
     !query.select.iter().all(plain)
@@ -708,6 +714,26 @@ mod tests {
         }
         let left = format!("SELECT r.k FROM ({computed}) l LEFT JOIN hits r ON l.k = r.k");
         assert_eq!(nesting(&left), Nesting::Merged);
+    }
+
+    /// Either side of a FULL JOIN is so read, and one with a filter too, which neither its WHERE
+    /// nor its ON would apply to that side's rows alone.
+    #[test]
+    fn a_full_join_reads_a_filtered_side_from_a_step() {
+        for (side, step) in [
+            ("SELECT k FROM hits", Nesting::Merged),
+            ("SELECT k, 1 AS n FROM hits", Nesting::Table),
+            ("SELECT k FROM hits WHERE n > 1", Nesting::Table),
+        ] {
+            for sql in [
+                format!("SELECT l.k FROM ({side}) l FULL JOIN hits r ON l.k = r.k"),
+                format!("SELECT l.k FROM hits l FULL JOIN ({side}) r ON l.k = r.k"),
+            ] {
+                let written = parse_sql_v0(&sql).unwrap();
+                let inlined = subquery(&written, 0, &[]).unwrap().unwrap();
+                assert_eq!(inlined.nesting, step, "{sql}");
+            }
+        }
     }
 
     /// Of a subquery's own rows IN takes the ones it keeps or groups as it keeps them; one that

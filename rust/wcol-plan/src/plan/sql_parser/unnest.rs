@@ -146,7 +146,8 @@ fn fused_join<'a>(
     let keep = match join.kind {
         JoinKind::Inner => Keep::Present,
         JoinKind::Left => Keep::Either,
-        JoinKind::Semi | JoinKind::Anti => return false,
+        // A NULL key's groups match no other's, where a fused group has one row.
+        JoinKind::Full | JoinKind::Semi | JoinKind::Anti => return false,
     };
     /// A joined side's name and branch.
     fn side<'a>(joined: &Joined<'a>, ctes: &Ctes<'a>) -> Option<(Ident<'a>, Branch<'a>)> {

@@ -1,9 +1,9 @@
 name: ClickBench entry
 
 # A dry run of WCOL's ClickBench entry (clickbench/wcol), as ClickBench runs an entry on its own
-# machine: in a checkout of ClickBench, ./benchmark.sh with its shared driver (lib/), which builds
-# WCOL from source at WCOL_REF, downloads hits.parquet and times every query three times, a new
-# process a try. DuckDB (Parquet, single) and ClickHouse (Parquet, single) run the same way, from
+# machine: in a checkout of ClickBench, ./benchmark.sh with its shared driver (lib/), which
+# downloads hits.parquet and times every query three times, a new process a try. It runs
+# native_run built from this commit, or, given a release, the binary that ./install downloads. DuckDB (Parquet, single) and ClickHouse (Parquet, single) run the same way, from
 # ClickBench's own scripts, for the scores; then every WCOL answer is checked against DuckDB's.
 # A runner has 4 vCPUs and 16 GB; ClickBench's c6a.4xlarge has 16 and 32 GiB.
 on:
@@ -16,8 +16,8 @@ on:
       - .github/workflows/clickbench-entry.yml
   workflow_dispatch:
     inputs:
-      wcol_ref:
-        description: WCOL commit or tag for the entry's install to build (default, the run's commit)
+      release:
+        description: WCOL release for the entry's install to download (default, build the run's commit)
         required: false
 
 concurrency:
@@ -47,7 +47,7 @@ jobs:
       # ClickBench at the commit the entry was written against (2026-12-20).
       CLICKBENCH_COMMIT: b3df95a0e7cdbb8e87cdf3fd54a695de0df40683
       CB: ${{ github.workspace }}/../ClickBench
-      WCOL_REF: ${{ inputs.wcol_ref || github.event.pull_request.head.sha || github.sha }}
+      WCOL_VERSION: ${{ inputs.release }}
       MACHINE: GitHub ${{ matrix.runner }}
       # As in ClickBench for DuckDB and WCOL, which run a process a query; ClickHouse's 10-minute
       # concurrent test is skipped too, to keep the run short.
@@ -57,7 +57,7 @@ jobs:
       - name: Machine
         run: |
           mkdir -p out
-          { nproc; free -g; df -h /; lscpu; uname -a; echo "WCOL_REF $WCOL_REF"; } | tee out/machine.txt
+          { nproc; free -g; df -h /; lscpu; uname -a; echo "WCOL ${WCOL_VERSION:-$(git log -1 --format=%H)}"; } | tee out/machine.txt
       - name: ClickBench
         run: |
           git init -q "$CB"
@@ -65,6 +65,11 @@ jobs:
           git -C "$CB" fetch -q --depth 1 --filter=blob:none https://github.com/ClickHouse/ClickBench.git "$CLICKBENCH_COMMIT"
           git -C "$CB" checkout -q FETCH_HEAD
           cp -R clickbench/wcol "$CB/wcol"
+      - name: Build this commit
+        if: ${{ !inputs.release }}
+        run: |
+          (cd rust && cargo build --release --locked -p wcol --features native --bin native_run)
+          cp rust/target/release/native_run "$CB/wcol/" # ./install keeps it
       - name: WCOL
         run: scripts/clickbench-entry/run.sh "$CB" wcol "$MACHINE"
       # The entry downloaded hits.parquet; the others' downloads find it whole and skip it.
@@ -123,21 +128,31 @@ jobs:
           path: out/
 
   # The entry's install as ClickBench's cloud-init runs it: as root, on an Ubuntu 24.04 with nothing
-  # but the packages cloud-init adds, in a t3a.small's 2 GiB of memory (cloud-init adds 16 GiB of
-  # swap; the runner has 4).
+  # but the packages cloud-init adds, in a t3a.small's 2 GiB. It downloads the release that install
+  # pins, which must then answer a query on the 500k sample.
   install:
-    name: install as root (2 GiB)
-    runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    name: install as root (${{ matrix.arch }}, 2 GiB)
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: x86-64
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
     env:
-      WCOL_REF: ${{ inputs.wcol_ref || github.event.pull_request.head.sha || github.sha }}
+      WCOL_VERSION: ${{ inputs.release }}
     steps:
       - uses: actions/checkout@v4
       - run: |
-          free -g
-          docker run --rm --memory 2g --memory-swap 18g -e WCOL_REF -e HOME=/root \
+          cp data/hits_subset_500k.parquet clickbench/wcol/hits.parquet
+          docker run --rm --memory 2g --memory-swap 2g -e WCOL_VERSION -e HOME=/root \
             -e DEBIAN_FRONTEND=noninteractive -v "$PWD/clickbench/wcol:/wcol" -w /wcol ubuntu:24.04 bash -ec '
               apt-get update -y && apt-get install -y wget curl git jq
               ./install
               ./check
-              ls -l native_run'
+              ls -l native_run
+              ./query <<< "SELECT COUNT(*) FROM hits" | tee answer
+              grep -q 500000 answer'

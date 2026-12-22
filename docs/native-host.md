@@ -75,7 +75,7 @@ The v2 host makes that small:
 - **Every task is a `StreamPoolSession`.** That is a scan task, a reducer task or a finaliser,
   each with fixed ports.
 - **Every task is driven the same way:** `step(max_work)` returns status bits.
-- **Workers already runs that loop as "run until blocked."** `runAdvance` in
+- **Workers already runs that loop as "run until blocked."** `run` in
   `src/runtime/host/stream-pool.ts` steps a session while it makes progress, serves its reads,
   spills and ports between steps, and goes idle until an event wakes it.
 
@@ -124,11 +124,11 @@ Checked on local `main`, 2026-12-10 (first written against `reducer-v2` on 2026-
     `read_landed`). A claim's answer and a page copy's read go in with
     `complete_read_at(ticket, Vec<u8>)`. Claims are reads at `CLAIM_TICKETS`.
   - **Spill:** `spill_op` and its buffers, then `complete_spill`.
-- **The Workers loop** (`src/runtime/host/stream-pool.ts`, `runAdvance`):
-  - up to `STEPS_PER_ADVANCE` (64) steps of `wcs_sp_step(handle, 100)`;
+- **The Workers loop** (`src/runtime/host/stream-pool.ts`, `run`):
+  - up to `STEPS_PER_RUN` (64) steps of `wcs_sp_step(handle, 100)`;
   - a read the session offers is taken, started, and stepping goes on;
   - a spill op is run;
-  - on no progress, the session goes idle until `requestAdvance`, which an arriving input, a
+  - on no progress, the session goes idle until `wake`, which an arriving input, a
     drained output, a finished read or a finished spill calls.
 - **Every frame is cut to its slot,** so a slot holds whole frames and no frame is split across
   two (B, 2026-12-10). A frame is at most its slot and at most `MAX_FRAME`: 64 KiB of payload
@@ -207,7 +207,7 @@ Checked on local `main`, 2026-12-10 (first written against `reducer-v2` on 2026-
   - hand any offered read or spill op to the I/O threads;
   - repeat until the park rule below holds.
 - **Then it parks the task, and takes the next from the ready queue.**
-- **When to park: Workers' idle rule, exactly** (`stream-pool.ts`, `runAdvance`). The status
+- **When to park: Workers' idle rule, exactly** (`stream-pool.ts`, `run`). The status
   bits do not say it alone: `STEP_RUNNABLE` means only "not finished, failed or resident-ready",
   not "can progress". A task parks only when its last pass did none of these:
   - a step reported `STEP_PROGRESS`;
@@ -755,7 +755,7 @@ row on the subsets, the worst spiller) is the case to measure first.
      never deadlocks.
   6. **On Workers every growth is granted,** because a Durable Object reserves its task's
      planned size at open: nothing grows past it. The stream pool answers it (`stream-pool.ts`,
-     `runAdvance`), so a pool with no spill bucket grows too. The code path is the same, so
+     `grantGrowth`), so a pool with no spill bucket grows too. The code path is the same, so
      there is no second implementation.
 - **The first policy is the simplest:**
 
@@ -939,7 +939,7 @@ memory, counted in its floor, not a copy.
 
 | Hop | Natively | On Workers | Code |
 | --- | --- | --- | --- |
-| Storage to scan | into the scan's own read buffer, lent to the I/O thread | copied once, from the JS heap into the scan's own read buffer in the Wasm heap (counted as `read_copy_bytes`) | `read_lend`, `read_give_back`; `completeRead` in `stream-pool.ts`, `read_room`, `read_landed` |
+| Storage to scan | into the scan's own read buffer, lent to the I/O thread | copied once, from the JS heap into the scan's own read buffer in the Wasm heap (counted as `read_copy_bytes`) | `read_lend`, `read_give_back`; `landRead` in `stream-pool.ts`, `read_room`, `read_landed` |
 | Combiner to its slot | encoded in place | the same | `Combiner::next_frame_into` |
 | Reducer to its slot | encoded in place | the same | `step_reduce_ports`, `OutputFrame::write` |
 | Row egress to its slot | encoded in place | the same | `RowSink::write`, `RowBatchWcsEgress::poll_write` |

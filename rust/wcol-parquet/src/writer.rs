@@ -6,7 +6,7 @@ use compact_parquet_thrift::encode::{
 };
 
 use wcol_data::OwnedWcolBatch;
-use wcol_data::{utf8_span, Entries, EntryKind, WcolColumn};
+use wcol_data::{utf8_span, DictEntries, Entries, EntryKind, WcolColumn};
 
 /// The room a file's footer is first given.
 const FOOTER_ROOM: usize = 64 * 1024;
@@ -81,6 +81,8 @@ pub struct ParquetEncode {
     copy: CopyState,
     schema_checked: bool,
     typed: Vec<TypedAccum>,
+    /// The dictionary each column's held ids index, shared with the batches that gave it.
+    dictionaries: Vec<Option<DictEntries>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -218,6 +220,7 @@ impl ParquetEncode {
             copy: CopyState::None,
             schema_checked: false,
             typed: Vec::new(),
+            dictionaries: Vec::new(),
         })
     }
 
@@ -256,6 +259,7 @@ impl ParquetEncode {
             schema.date = column.date;
         }
         enc.typed = (0..enc.schema.len()).map(|_| TypedAccum::Unset).collect();
+        enc.dictionaries = vec![None; enc.schema.len()];
         Ok(enc)
     }
 
@@ -334,6 +338,7 @@ impl ParquetEncode {
             for (idx, col) in view.columns.iter().enumerate() {
                 if matches!(self.typed[idx], TypedAccum::Unset) {
                     self.typed[idx] = init_accum(&self.schema[idx], col)?;
+                    self.dictionaries[idx] = shared_entries(col);
                     self.group.dict_bytes += dictionary_bytes(&self.typed[idx]);
                 }
                 self.group.value_bytes +=
@@ -355,13 +360,11 @@ impl ParquetEncode {
         if view.columns.len() != self.typed.len() {
             return Err("batch column count does not match the parquet schema".to_string());
         }
-        let mut flush = false;
-        for (idx, col) in view.columns.iter().enumerate() {
-            if !accum_compatible(&self.typed[idx], &self.schema[idx], col)? {
-                flush = true;
-            }
-        }
-        if flush && self.group.rows > 0 {
+        // Held rows and these go in one row group when each column is plain in both, or ids of
+        // one dictionary. Batches that share a dictionary are told so without reading it.
+        let goes_on = (self.dictionaries.iter().zip(view.columns))
+            .all(|(held, col)| *held == shared_entries(col));
+        if !goes_on {
             self.flush_typed()?;
         }
         Ok(())
@@ -382,43 +385,38 @@ impl ParquetEncode {
         );
         let dictionary: Vec<bool> = typed.iter().map(accum_is_dict).collect();
         let owned = typed
-            .iter()
+            .into_iter()
             .zip(&self.schema)
             .map(|(accum, schema)| prepare_column(accum, schema, rows))
             .collect::<Result<Vec<_>, _>>()?;
-        let mut byte_refs: Vec<Vec<&[u8]>> = vec![Vec::new(); owned.len()];
-        for (idx, prep) in owned.iter().enumerate() {
-            if let Some(values) = prep.byte_values() {
-                byte_refs[idx] = values.iter().map(|value| value.as_slice()).collect();
-            }
-        }
-        let mut present_bufs: Vec<Option<Vec<u8>>> = Vec::with_capacity(owned.len());
-        for prep in &owned {
-            present_bufs.push(prep.present.clone());
-        }
-        let names: Vec<String> = self
-            .schema
+        let byte_refs: Vec<Vec<&[u8]>> = owned
             .iter()
-            .map(|schema| schema.name.clone())
+            .map(|prep| {
+                let values = prep.byte_values().unwrap_or_default();
+                values.iter().map(Vec::as_slice).collect()
+            })
             .collect();
-        let codec = self.codec;
-        let encode_cols: Vec<Column<'_>> = names
+        // Moved out while the group is written, as its columns borrow their names.
+        let schema = std::mem::take(&mut self.schema);
+        let encode_cols: Vec<Column<'_>> = schema
             .iter()
-            .zip(owned.iter())
-            .zip(byte_refs.iter())
-            .zip(present_bufs.iter())
-            .map(|(((name, prep), refs), present)| Column {
-                name: name.as_str(),
+            .zip(&owned)
+            .zip(&byte_refs)
+            .map(|((schema, prep), refs)| Column {
+                name: &schema.name,
                 rows,
-                codec,
-                present: present.as_deref(),
+                codec: self.codec,
+                present: prep.present.as_deref(),
                 values: prep.values(refs),
             })
             .collect();
-        self.write_encoded_group(num_rows, &encode_cols, dictionary)?;
+        let written = self.write_encoded_group(num_rows, &encode_cols, dictionary);
+        self.schema = schema;
+        written?;
         self.group.rows = 0;
         self.group.value_bytes = 0;
         self.group.dict_bytes = 0;
+        self.dictionaries.fill(None);
         Ok(())
     }
 
@@ -812,71 +810,61 @@ fn accum_is_dict(accum: &TypedAccum) -> bool {
     )
 }
 
-fn prepare_column(accum: &TypedAccum, schema: &SchemaCol, rows: usize) -> Result<Prepared, String> {
-    let present_of = |nulls: &[u8]| -> Result<Option<Vec<u8>>, String> {
+fn prepare_column(accum: TypedAccum, schema: &SchemaCol, rows: usize) -> Result<Prepared, String> {
+    let present_of = |nulls: Vec<u8>| -> Result<Option<Vec<u8>>, String> {
         if schema.optional {
             if nulls.len() != rows {
                 return Err("null bitmap does not match the row count".to_string());
             }
-            Ok(Some(present_bits(nulls)))
+            Ok(Some(present_bits(&nulls)))
         } else {
             Ok(None)
         }
     };
     let (present, kind) = match accum {
         TypedAccum::Unset => return Err("parquet column received no values".to_string()),
-        TypedAccum::Bool { values, nulls } => {
-            (present_of(nulls)?, PreparedKind::Bool(values.clone()))
-        }
+        TypedAccum::Bool { values, nulls } => (present_of(nulls)?, PreparedKind::Bool(values)),
         TypedAccum::I32 { values, nulls } => {
             let kind = if schema.date {
-                PreparedKind::Date(values.clone())
+                PreparedKind::Date(values)
             } else {
-                PreparedKind::I32(values.clone())
+                PreparedKind::I32(values)
             };
             (present_of(nulls)?, kind)
         }
-        TypedAccum::I64 { values, nulls } => {
-            (present_of(nulls)?, PreparedKind::I64(values.clone()))
-        }
-        TypedAccum::F32 { values, nulls } => {
-            (present_of(nulls)?, PreparedKind::F32(values.clone()))
-        }
-        TypedAccum::F64 { values, nulls } => {
-            (present_of(nulls)?, PreparedKind::F64(values.clone()))
-        }
-        TypedAccum::Bytes { values, nulls } => {
-            (present_of(nulls)?, PreparedKind::Bytes(values.clone()))
-        }
+        TypedAccum::I64 { values, nulls } => (present_of(nulls)?, PreparedKind::I64(values)),
+        TypedAccum::F32 { values, nulls } => (present_of(nulls)?, PreparedKind::F32(values)),
+        TypedAccum::F64 { values, nulls } => (present_of(nulls)?, PreparedKind::F64(values)),
+        TypedAccum::Bytes { values, nulls } => (present_of(nulls)?, PreparedKind::Bytes(values)),
         TypedAccum::Fixed { values, nulls } => (
             present_of(nulls)?,
             PreparedKind::Fixed {
                 width: schema.type_length as u32,
-                values: values.clone(),
+                values: values,
             },
         ),
         TypedAccum::DictI32 { dict, ids, nulls } => {
-            let (dict, ids) = used_entries(dict, ids)?;
+            let (dict, ids) = used_entries(&dict, &ids)?;
             (present_of(nulls)?, PreparedKind::DictI32 { dict, ids })
         }
         TypedAccum::DictI64 { dict, ids, nulls } => {
-            let (dict, ids) = used_entries(dict, ids)?;
+            let (dict, ids) = used_entries(&dict, &ids)?;
             (present_of(nulls)?, PreparedKind::DictI64 { dict, ids })
         }
         TypedAccum::DictF32 { dict, ids, nulls } => {
-            let (dict, ids) = used_entries(dict, ids)?;
+            let (dict, ids) = used_entries(&dict, &ids)?;
             (present_of(nulls)?, PreparedKind::DictF32 { dict, ids })
         }
         TypedAccum::DictF64 { dict, ids, nulls } => {
-            let (dict, ids) = used_entries(dict, ids)?;
+            let (dict, ids) = used_entries(&dict, &ids)?;
             (present_of(nulls)?, PreparedKind::DictF64 { dict, ids })
         }
         TypedAccum::DictBytes { dict, ids, nulls } => {
-            let (dict, ids) = used_entries(dict, ids)?;
+            let (dict, ids) = used_entries(&dict, &ids)?;
             (present_of(nulls)?, PreparedKind::DictBytes { dict, ids })
         }
         TypedAccum::DictFixed { dict, ids, nulls } => {
-            let (dict, ids) = used_entries(dict, ids)?;
+            let (dict, ids) = used_entries(&dict, &ids)?;
             (
                 present_of(nulls)?,
                 PreparedKind::DictFixed {
@@ -920,55 +908,11 @@ fn present_bits(nulls: &[u8]) -> Vec<u8> {
     present
 }
 
-fn accum_compatible(
-    accum: &TypedAccum,
-    schema: &SchemaCol,
-    col: &WcolColumn<'_>,
-) -> Result<bool, String> {
-    if matches!(accum, TypedAccum::Unset) {
-        return Ok(true);
-    }
-    Ok(
-        std::mem::discriminant(&init_accum(schema, col)?) == std::mem::discriminant(accum)
-            && dict_matches(accum, col),
-    )
-}
-
-fn dict_matches(accum: &TypedAccum, col: &WcolColumn<'_>) -> bool {
-    let WcolColumn::DictId { dictionary, .. } = col else {
-        return true;
-    };
-    let entries = dictionary.as_entries();
-    match (accum, entries.kind()) {
-        (TypedAccum::DictI32 { dict, .. }, EntryKind::Int) => {
-            dict.len() == entries.len()
-                && dict
-                    .iter()
-                    .zip(ints(entries))
-                    .all(|(stored, src)| i64::from(*stored) == src)
-        }
-        (TypedAccum::DictI64 { dict, .. }, EntryKind::Int) => {
-            dict.len() == entries.len() && dict.iter().copied().eq(ints(entries))
-        }
-        (TypedAccum::DictF32 { dict, .. }, EntryKind::Float) => {
-            dict.len() == entries.len()
-                && dict
-                    .iter()
-                    .zip(floats(entries))
-                    .all(|(stored, src)| stored.to_bits() == (src as f32).to_bits())
-        }
-        (TypedAccum::DictF64 { dict, .. }, EntryKind::Float) => {
-            dict.len() == entries.len()
-                && dict
-                    .iter()
-                    .zip(floats(entries))
-                    .all(|(stored, src)| stored.to_bits() == src.to_bits())
-        }
-        (
-            TypedAccum::DictBytes { dict, .. } | TypedAccum::DictFixed { dict, .. },
-            EntryKind::Bytes,
-        ) => dict.len() == entries.len() && dict.iter().map(Vec::as_slice).eq(byte_arrays(entries)),
-        _ => false,
+/// The dictionary `col`'s ids index, shared rather than copied; none if it is plain.
+fn shared_entries(col: &WcolColumn<'_>) -> Option<DictEntries> {
+    match col {
+        WcolColumn::DictId { dictionary, .. } => Some(dictionary.keep().entries),
+        _ => None,
     }
 }
 

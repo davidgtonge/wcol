@@ -172,9 +172,11 @@ async function putImmutable(bucket: R2OutputBucket, key: string, bytes: Uint8Arr
 
 export async function writeImmutable(env: GraphJobEnv, jobId: string, prepared: Prepared, digest: string): Promise<void> {
   const bucket = outputBucket(env);
-  await putImmutable(bucket, graphObjectKey(jobId, digest), prepared.graphWire, digest);
   const descriptorBytes = new TextEncoder().encode(JSON.stringify(prepared.descriptor));
-  await putImmutable(bucket, descriptorKey(jobId, digest), descriptorBytes, await sha256Hex(descriptorBytes));
+  await Promise.all([
+    putImmutable(bucket, graphObjectKey(jobId, digest), prepared.graphWire, digest),
+    sha256Hex(descriptorBytes).then((descriptorDigest) => putImmutable(bucket, descriptorKey(jobId, digest), descriptorBytes, descriptorDigest)),
+  ]);
   if (env.WCOL_DISPATCH_TRACE === "1" && prepared.graph) {
     const tasks = await Promise.all(
       prepared.graph.tasks.map(async (task) => ({

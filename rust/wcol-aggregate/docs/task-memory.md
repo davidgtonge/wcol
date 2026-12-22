@@ -12,8 +12,8 @@ and nothing plans or reports the whole:
 | --- | --- | --- | --- |
 | v2's table, spill block and read buffer, workspace (and a carry of one frame a stream whose slot cuts a frame, on Workers) | `Reducer::bytes_for` (the carries on top) | `wcol-reducer-v2` | yes: reported as the task's spill peak live bytes |
 | Spill part buffer | `RUN_PART_BYTES`, 5 MiB, reserved at the first spill, on a host whose runs take R2's equal parts; none on one that takes any size (below) | `wcol-engine-v2/src/reducer_v2/spill.rs` (constant in `spill/r2/codec.rs`) | no |
-| Pool input slots | one per scan: 4 MiB split over the inputs, a power of two from 16 to 64 KiB | the TypeScript host's `INPUT_RINGS` (`port-budget.ts`); allocated by `stream_pool.rs` | no |
-| Pool output slot | 128 KiB (one output) | `OUTPUT_SLOTS`; allocated by `stream_pool.rs` | no |
+| Pool input slots | one per scan: 4 MiB split over the inputs, a power of two from 16 to 64 KiB | `INPUT_SLOTS` (`port_budget.rs`); allocated by `stream_pool.rs` | no |
+| Pool output slot | 128 KiB (one output) | `OUTPUT_SLOTS` (`port_budget.rs`); allocated by `stream_pool.rs` | no |
 | Edge read-ahead (JS) | one per scan: 4 MiB split, 16 to 64 KiB each | `EDGE_READ_AHEAD` | no |
 | Run read-ahead (JS) | one chunk ahead, within the segment being read: at most the longest read | `createRunPrefetch` | at run time only (`hostBytes`, `spillPrefetch`) |
 
@@ -38,8 +38,12 @@ whether or not the task spills: it is a bound, and v2 always runs with spill on.
 
 ### Slot sizes become plan data
 
-Today the host picks slot sizes from the port count (`portKiB`) and passes them to
-`wcs_sp_open_graph`; Rust only receives them. For the planner to sum them they must be known in
+**Built 2026-12-22, with less:** the graph carries no slot sizes. `Slots::for_ports` gives them
+from the port counts, to the planner's sums and to `wcs_sp_open_graph` alike, so the host sizes
+no slot. What was planned:
+
+The host picked slot sizes from the port count (`portKiB`) and passed them to
+`wcs_sp_open_graph`; Rust only received them. For the planner to sum them they must be known in
 Rust before the task runs. The planner then owns them: the execution graph carries each task's
 input and output slot KiB, from one Rust function of the port count, and the host opens the
 pool with what the plan says instead of computing them. `port-budget.ts`'s `INPUT_RINGS` and

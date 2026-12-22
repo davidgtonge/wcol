@@ -11,6 +11,7 @@ use compact_parquet_thrift::parquet::{page_header, PageHeader};
 use compact_parquet_thrift::Error as Thrift;
 use compact_parquet_thrift::{Reader, WireType};
 
+use crate::bytes::take;
 use crate::codec::{Codec, Decompressor};
 use crate::decode;
 use crate::delta::{DeltaBytes, DeltaInts, DeltaLengthBytes};
@@ -19,6 +20,7 @@ use crate::encoding::{
 };
 use crate::levels::Hybrid;
 use crate::Malformed;
+use wcol_predicate::mask::filter_word;
 
 /// What a page needs to know of its column.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -491,82 +493,37 @@ impl DataPage {
         Ok(rows)
     }
 
-    /// Panics unless the column is required: the word consumes read no levels' gaps.
-    fn required(&self) {
-        assert!(
-            matches!(self.definitions, Definitions::Required),
-            "a word consume on an optional page"
-        );
-    }
-
-    /// PLAIN INT32 rows as `(row, Option<value>)`. Levels are decoded first; the value kernel
-    /// is [`decode::plain`].
-    pub fn consume_plain_i32(
+    /// PLAIN integers of `W` bytes, tested by `pass` in the page: for each 32 rows, the last
+    /// fewer, `emit` gets the first one, a word of which pass, a NULL failing, and how many.
+    pub fn consume_plain_ints<const W: usize>(
         &mut self,
         page: &[u8],
         present: &mut [u8],
-        mut emit: impl FnMut(usize, Option<i32>),
+        pass: impl Fn([u8; W]) -> bool,
+        mut emit: impl FnMut(usize, u32, u32),
     ) -> Result<usize, Malformed> {
         let (rows, n_present) = self.levels(page, present)?;
         let (at, end) = plain_values(&mut self.values);
-        if matches!(self.definitions, Definitions::Required) {
-            decode::plain::i32_required(page, at, end, rows, |row, v| emit(row, Some(v)))?;
+        let (values, _) = take(page, at, end, n_present * W)?.as_chunks::<W>();
+        let mut blocks = values.chunks(WORD).map(|block| filter_word(block, &pass));
+        if n_present == rows {
+            for (row, passed) in (0..rows).step_by(WORD).zip(blocks) {
+                emit(row, passed, (rows - row).min(WORD) as u32);
+            }
         } else {
-            decode::plain::i32_optional(page, at, end, &present[..rows], &mut emit)?;
+            // The values' results, 32 at a time, are dealt out to the rows that have a value.
+            let (mut passed, mut held) = (0u64, 0);
+            for (row, present) in (0..rows).step_by(WORD).zip(present[..rows].chunks(WORD)) {
+                let valued = filter_word(present, |p| p != 0);
+                if held < valued.count_ones() {
+                    passed |= u64::from(blocks.next().unwrap_or(0)) << held;
+                    held += WORD as u32;
+                }
+                emit(row, deposit(passed as u32, valued), present.len() as u32);
+                passed >>= valued.count_ones();
+                held -= valued.count_ones();
+            }
         }
-        self.read_off(rows, n_present)
-    }
-
-    /// Required PLAIN INT32 rows in borrowed 32-value byte blocks (128 bytes), no `i32` scratch.
-    pub fn consume_plain_i32_words(
-        &mut self,
-        page: &[u8],
-        present: &mut [u8],
-        mut emit: impl FnMut(usize, &[u8]),
-    ) -> Result<usize, Malformed> {
-        let (rows, n_present) = self.levels(page, present)?;
-        self.required();
-        let (at, end) = plain_values(&mut self.values);
-        let mut row = 0usize;
-        decode::plain::i32_plain_blocks(page, at, end, rows, |chunk| {
-            emit(row, chunk);
-            row += chunk.len() / 4;
-        })?;
-        self.read_off(rows, n_present)
-    }
-
-    /// PLAIN INT64 rows as `(row, Option<value>)`.
-    pub fn consume_plain_i64(
-        &mut self,
-        page: &[u8],
-        present: &mut [u8],
-        mut emit: impl FnMut(usize, Option<i64>),
-    ) -> Result<usize, Malformed> {
-        let (rows, n_present) = self.levels(page, present)?;
-        let (at, end) = plain_values(&mut self.values);
-        if matches!(self.definitions, Definitions::Required) {
-            decode::plain::i64_required(page, at, end, rows, |row, v| emit(row, Some(v)))?;
-        } else {
-            decode::plain::i64_optional(page, at, end, &present[..rows], &mut emit)?;
-        }
-        self.read_off(rows, n_present)
-    }
-
-    /// Required PLAIN INT64 rows in blocks of at most 32, for word-level mask construction.
-    pub fn consume_plain_i64_words(
-        &mut self,
-        page: &[u8],
-        present: &mut [u8],
-        mut emit: impl FnMut(usize, &[i64]),
-    ) -> Result<usize, Malformed> {
-        let (rows, n_present) = self.levels(page, present)?;
-        self.required();
-        let (at, end) = plain_values(&mut self.values);
-        let mut row = 0usize;
-        decode::plain::i64_blocks(page, at, end, rows, 32, |chunk| {
-            emit(row, chunk);
-            row += chunk.len();
-        })?;
         self.read_off(rows, n_present)
     }
 
@@ -670,6 +627,21 @@ impl DataPage {
         }
         self.read_off(rows, n_present)
     }
+}
+
+/// The rows of a mask word.
+const WORD: usize = 32;
+
+/// `bits`, one for each set bit of `valued` in order, moved to those bits, the rest clear: each
+/// NULL moves those from its place on up by one, so rows with few NULLs take few steps.
+fn deposit(mut bits: u32, valued: u32) -> u32 {
+    let mut nulls = !valued;
+    while nulls != 0 {
+        let null = nulls & nulls.wrapping_neg();
+        bits = bits.wrapping_add(bits & null.wrapping_neg());
+        nulls ^= null;
+    }
+    bits
 }
 
 /// A PLAIN page's next value and its end. Panics on another encoding: a consume is chosen for
@@ -937,6 +909,65 @@ mod tests {
     fn plain_i32(present: &[bool], values: &[i32]) -> Vec<u8> {
         let present = values.iter().zip(present).filter(|(_, &p)| p);
         present.flat_map(|(v, _)| v.to_le_bytes()).collect()
+    }
+
+    /// PLAIN integers are tested where they lie: the rows that pass are those whose value does,
+    /// at either width, with NULLs and without, read in any pieces. A page short of a value is
+    /// an error.
+    #[test]
+    fn plain_ints_pass_as_their_values_do() {
+        fn check<const W: usize>(rng: &mut Rng, physical: Physical, le: fn(i64) -> [u8; W]) {
+            let n = 1 + rng.below(300) as usize;
+            let optional = rng.below(3) != 0;
+            // Often few NULLs, so that some reads have none.
+            let every = 1 + rng.below(90);
+            let present: Vec<bool> = (0..n)
+                .map(|_| !optional || rng.below(every + 1) != 0)
+                .collect();
+            let values: Vec<i64> = (0..n).map(|_| rng.below(50) as i64 - 25).collect();
+            let mut page = if optional {
+                v1_levels(&present)
+            } else {
+                Vec::new()
+            };
+            for (&v, _) in values.iter().zip(&present).filter(|(_, &p)| p) {
+                page.extend(le(v));
+            }
+            let column = ColumnType {
+                physical,
+                optional,
+                codec: Codec::Uncompressed,
+            };
+            let mut reader = DataPage::new(&page, data(v1(n, 0), column), None).unwrap();
+            let (lo, hi) = (le(-10), le(5));
+            let pass = |v: [u8; W]| (-10..=5).any(|x| le(x) == v);
+            assert!(pass(lo) && pass(hi));
+            let mut got = Vec::new();
+            while reader.rows_left() > 0 {
+                let mut flags = vec![9; 1 + rng.below(100) as usize];
+                let base = got.len();
+                reader
+                    .consume_plain_ints(&page, &mut flags, pass, |row, passed, rows| {
+                        assert_eq!(row, got.len() - base);
+                        got.extend((0..rows).map(|r| passed >> r & 1 == 1));
+                    })
+                    .unwrap();
+            }
+            let rows = values.iter().zip(&present);
+            let expected: Vec<bool> = rows.map(|(v, &p)| p && (-10..=5).contains(v)).collect();
+            assert_eq!(got, expected);
+            if present.contains(&true) {
+                let short = &page[..page.len() - 1];
+                let mut reader = DataPage::new(short, data(v1(n, 0), column), None).unwrap();
+                let read = reader.consume_plain_ints(short, &mut vec![0; n], pass, |_, _, _| {});
+                assert_eq!(read, Err(Malformed::Truncated));
+            }
+        }
+        for seed in 1..=300 {
+            let mut rng = Rng(seed);
+            check(&mut rng, Physical::Int32, |v| (v as i32).to_le_bytes());
+            check(&mut rng, Physical::Int64, i64::to_le_bytes);
+        }
     }
 
     /// Read all of `page`, of INT32, in reads of the sizes `sizes` cycles through.

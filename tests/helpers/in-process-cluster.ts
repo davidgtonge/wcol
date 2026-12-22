@@ -148,8 +148,10 @@ export function nativeContainers(spillRoot: string) {
   };
 }
 
+type WaitUntil = (work: Promise<unknown>) => void;
+
 /** A coordinator object's storage: rows and an alarm that never fires (no recovery here). */
-function coordinatorState(): DurableObjectState {
+function coordinatorState(waitUntil: WaitUntil): DurableObjectState {
   const rows = new Map<string, unknown>();
   const store = {
     async get(key: string) {
@@ -171,16 +173,16 @@ function coordinatorState(): DurableObjectState {
     deleteAlarm: async () => {},
     deleteAll: async () => rows.clear(),
   };
-  return { storage, waitUntil() {} } as unknown as DurableObjectState;
+  return { storage, waitUntil } as unknown as DurableObjectState;
 }
 
 /** A node or container-reducer object's state. */
-function taskState(name: string, container?: unknown): DurableObjectState {
+function taskState(name: string, waitUntil: WaitUntil, container?: unknown): DurableObjectState {
   return {
     id: { toString: () => name },
     storage: { setAlarm: async () => {}, deleteAlarm: async () => {} },
     container,
-    waitUntil() {},
+    waitUntil,
     abort() {},
   } as unknown as DurableObjectState;
 }
@@ -194,7 +196,9 @@ export function inProcessCluster(
 ) {
   const env: Record<string, unknown> = { OUTPUT: output, WCOL_JOB_SYNC_MS: "120000", ...options.env };
   const Coordinator = options.Coordinator ?? WcolCoordinator;
-  const coordinators = namespace(() => new Coordinator(coordinatorState(), env as never));
+  const kept: Promise<unknown>[] = [];
+  const waitUntil: WaitUntil = (work) => void kept.push(work);
+  const coordinators = namespace(() => new Coordinator(coordinatorState(waitUntil), env as never));
   /** Heartbeat calls on a coordinator from node objects and from container-reducer objects. */
   const beats = { node: 0, reducer: 0 };
   const beatingAs = (kind: keyof typeof beats) => ({
@@ -208,12 +212,16 @@ export function inProcessCluster(
       }),
   });
   env.WCOL_COORDINATOR = coordinators;
-  env.WCOL_NODE = namespace((name) => new WcolNode(taskState(name), { ...env, WCOL_COORDINATOR: beatingAs("node") } as never));
+  env.WCOL_NODE = namespace((name) => new WcolNode(taskState(name, waitUntil), { ...env, WCOL_COORDINATOR: beatingAs("node") } as never));
   env.WCOL_REDUCER_CONTAINER = namespace(
-    (name) => new WcolReducer(taskState(name, options.containers?.container()), { ...env, WCOL_COORDINATOR: beatingAs("reducer") } as never),
+    (name) => new WcolReducer(taskState(name, waitUntil, options.containers?.container()), { ...env, WCOL_COORDINATOR: beatingAs("reducer") } as never),
   );
   return {
     beats,
+    /** Resolves once everything the objects gave `waitUntil` has settled, and what that started. */
+    async idle() {
+      for (let work = kept.splice(0); work.length > 0; work = kept.splice(0)) await Promise.allSettled(work);
+    },
     /** `POST /jobs` on the job's coordinator: its status and JSON answer. */
     async submit(body: Record<string, unknown> & { jobId: string }) {
       const request = new Request("http://coordinator/jobs", { method: "POST", body: JSON.stringify(body) });

@@ -1,4 +1,5 @@
 /** The attempt report and its `timing.json`: stage spans, reducer records and usage. */
+import { isHashReducer } from "../../../src/runtime/coordinator/execution-graph.ts";
 import type { GraphPlan } from "../../../src/runtime/coordinator/job-replay.ts";
 import { type GraphTiming } from "../../../src/runtime/coordinator/run-graph.ts";
 import {
@@ -11,7 +12,7 @@ import type { TaskTimingRecord } from "../node/types.ts";
 import { createLimiter } from "../../../src/runtime/concurrency.ts";
 import { summarizeUsage, type AttemptUsage } from "../../../src/runtime/coordinator/attempt-usage.ts";
 import { outputBucket } from "./plan.ts";
-import { type GraphJobContext } from "./record.ts";
+import type { GraphJobContext, GraphJobRecord } from "./record.ts";
 import type { TaskFacts } from "./live.ts";
 
 /** What one attempt reports besides its outputs; persisted even when the attempt fails. */
@@ -28,21 +29,38 @@ export type AttemptReport = {
 /** A reducer's timing record. Reducers split ingest from finish work; only the node can see that boundary. */
 type TaskRecordEntry = { taskId: number; record: Partial<TaskTimingRecord> };
 
-/** Each reducer's timing record for the attempt; one small read each, after the attempt. */
-async function taskRecords(ctx: GraphJobContext, jobId: string, attempt: number, graph: GraphPlan): Promise<TaskRecordEntry[]> {
+/**
+ * How long to wait before each look for a reducer's record: the reducer writes it once its
+ * output has ended (`node/program.ts`), so the attempt may end before the record lands.
+ */
+const RECORD_WAITS_MS = [250, 750, 2_000];
+
+/**
+ * The attempt's timing record from each reducer that ran on a node: a container leaves none.
+ * A failed attempt's are looked for once: a reducer it never started leaves none either, and
+ * its report must not wait on into the next attempt's.
+ */
+async function taskRecords(ctx: GraphJobContext, job: GraphJobRecord, attempt: number, graph: GraphPlan, failed: boolean): Promise<TaskRecordEntry[]> {
   const reducerIds = new Set(graph.edges.filter((edge) => edge.partition !== undefined).map((edge) => edge.to));
+  const inContainer = (program: Uint8Array) => job.reducerRuntime === "container" && isHashReducer(program);
+  const waits = failed ? RECORD_WAITS_MS.slice(0, 1) : RECORD_WAITS_MS;
   const limit = createLimiter(16);
+  const read = async (taskId: number): Promise<TaskRecordEntry | null> => {
+    const object = await outputBucket(ctx.env).get(slotsObjectKey(job.jobId, attempt, taskId));
+    if (!object || object.body === null) return null;
+    return { taskId, record: JSON.parse(await object.text()) as Partial<TaskTimingRecord> };
+  };
   const records = await Promise.all(
     graph.tasks
-      .filter((task) => reducerIds.has(task.id))
-      .map((task) =>
-        limit(async () => {
-          const object = await outputBucket(ctx.env).get(slotsObjectKey(jobId, attempt, task.id));
-          if (!object || object.body === null) return null;
-          const record = JSON.parse(await object.text()) as Partial<TaskTimingRecord>;
-          return { taskId: task.id, record };
-        }),
-      ),
+      .filter((task) => reducerIds.has(task.id) && !inContainer(task.program))
+      .map(async (task) => {
+        for (const wait of waits) {
+          await new Promise((resolve) => setTimeout(resolve, wait));
+          const entry = await limit(() => read(task.id));
+          if (entry) return entry;
+        }
+        return null;
+      }),
   );
   return records.filter((entry): entry is TaskRecordEntry => entry !== null);
 }
@@ -99,16 +117,16 @@ function reducerSpans(entries: readonly TaskRecordEntry[]): StageSpan[] {
 
 export async function writeAttemptTiming(
   ctx: GraphJobContext,
-  jobId: string,
+  job: GraphJobRecord,
   attempt: number,
   graph: GraphPlan | null,
   report: AttemptReport,
   failure: unknown,
 ): Promise<void> {
-  const records = graph ? await taskRecords(ctx, jobId, attempt, graph).catch(() => []) : [];
+  const records = graph ? await taskRecords(ctx, job, attempt, graph, failure !== undefined).catch(() => []) : [];
   const spans = [...report.timeline.spans(), ...reducerSpans(records)];
   await outputBucket(ctx.env).put(
-    `_jobs/${jobId}/timing.json`,
+    `_jobs/${job.jobId}/timing.json`,
     JSON.stringify({
       attempt,
       outcome: failure === undefined ? "ok" : "failed",

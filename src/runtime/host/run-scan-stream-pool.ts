@@ -1,5 +1,4 @@
 import type { PoolWasm } from "./wasm-stream.ts";
-import { OUTPUT_SLOTS, portKiB } from "./port-budget.ts";
 import { createStreamPool, type PoolStats, type SourceReadAt } from "./stream-pool.ts";
 import { hashScanOutputStream } from "./pool-streams.ts";
 
@@ -7,8 +6,6 @@ type RunScanStreamPoolOptions = {
   wasm: PoolWasm;
   program: Uint8Array;
   partitionCount: number;
-  inputSizeKiB?: number;
-  outputSizeKiB?: number;
   readAt: SourceReadAt;
   yieldToEventLoop?: () => Promise<void>;
   onPartitionStream: (partition: number, body: ReadableStream<Uint8Array>) => void | Promise<void>;
@@ -21,8 +18,6 @@ export async function runScanStreamPool(options: RunScanStreamPoolOptions): Prom
   const pool = createStreamPool({
     inputs: 0,
     outputs: options.partitionCount,
-    inputSize: options.inputSizeKiB ?? 64,
-    outputSize: options.outputSizeKiB ?? portKiB(OUTPUT_SLOTS, options.partitionCount),
     wasm: options.wasm,
     graph: { program: options.program },
     readAt: options.readAt,

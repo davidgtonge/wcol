@@ -17,7 +17,7 @@ import {
   type RunProgramOptions,
   type RunTaskParams,
 } from "./types.ts";
-import { admitObjectKey, traceObjectKey } from "./records.ts";
+import { traceObjectKey } from "./records.ts";
 import { runProgram, streamed } from "./program.ts";
 import { exportReducerOutput } from "./reducer-export.ts";
 
@@ -29,7 +29,7 @@ function requireHashSession(holder: HashIngressHolder, params: HashAttemptParams
 }
 
 export async function prepareReducerOnNode(options: PrepareReducerOnNodeOptions): Promise<PrepareReducerHandle> {
-  const { env, params, holder, durableObjectId, waitUntil, hooks } = options;
+  const { env, params, holder, durableObjectId, waitUntil, background, hooks } = options;
   if (holder.session) holder.session.assertAttempt(params.jobId, params.executionAttempt);
   else {
     holder.session = createReducerIngressSession({
@@ -80,7 +80,6 @@ export async function prepareReducerOnNode(options: PrepareReducerOnNodeOptions)
           JSON.stringify({ durableObjectId, slot: params.slot, taskId: params.taskId, hashReducer: true }),
         );
       }
-      let yieldCount = 0;
       const runReducer = (writePort: RunProgramOptions["write"]) =>
         runProgram({
           wasm: options.wasm,
@@ -90,9 +89,7 @@ export async function prepareReducerOnNode(options: PrepareReducerOnNodeOptions)
           chunks,
           onActivity: hooks?.onActivity,
           onFailure: hooks?.onFailure,
-          onYield: () => {
-            yieldCount += 1;
-          },
+          background,
           inputLatch,
           hostBytes,
           poolLayout: { inputs: session.expectedScans, outputs: 1 },
@@ -108,13 +105,6 @@ export async function prepareReducerOnNode(options: PrepareReducerOnNodeOptions)
       } catch (error) {
         hooks?.onFailure?.(error);
         throw error;
-      } finally {
-        if (env.OUTPUT) {
-          await env.OUTPUT.put(
-            admitObjectKey(params.jobId, params.executionAttempt, params.taskId),
-            JSON.stringify({ taskId: params.taskId, slot: params.slot, yieldCount, accepts: session.admissions() }),
-          ).catch(() => undefined);
-        }
       }
     },
     releaseOwned,

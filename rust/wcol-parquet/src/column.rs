@@ -24,13 +24,15 @@ use std::ops::Range;
 
 use crate::arena::{Arena, TooLarge};
 use crate::codec::Decompressor;
+use crate::dispatch::{consume_dict, consume_plain_bytes, consume_plain_ints};
 use crate::encoding::{plain_bools, Encoding, Physical};
 use crate::footer;
 use crate::page::{self, ColumnType, DataPage, Kind, Out};
 use crate::selection::Selection;
-use crate::state::ColumnPlan;
+use crate::state::{ColumnPlan, PageKernel};
 use crate::{zeroed, Error, Malformed};
 use wcol_data::{DictRef, Entries, FloatVec, IntVec, WcolColumn};
+use wcol_predicate::integer::in_range;
 
 /// Why a column chunk cannot be decoded, and where.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -117,7 +119,7 @@ struct Dictionary {
     at: usize,
     accept_at: usize,
     /// Whether every row of its ids pages fails the column's predicates: they are filtered by
-    /// its acceptance ([`crate::state::PageKernel::DictFilter`]), which accepts no entry.
+    /// its acceptance ([`PageKernel::DictFilter`]), which accepts no entry.
     /// Worked out once, as it loads.
     fails_ids: bool,
 }
@@ -668,7 +670,7 @@ struct Page {
     size: usize,
     /// Ids when dictionary-encoded.
     mode: Mode,
-    kernel: crate::state::PageKernel,
+    kernel: PageKernel,
 }
 
 impl ChunkReader {
@@ -860,10 +862,8 @@ impl ChunkReader {
     /// Whether the column's ids pages are filtered by their dictionary's acceptance, as its
     /// type and predicates decide.
     fn filters_ids(&self, plan: &ColumnPlan) -> bool {
-        let (physical, optional) = (self.column.physical, self.column.optional);
-        let kernel =
-            crate::state::PageKernel::select(physical, Encoding::Dictionary, optional, plan);
-        matches!(kernel, crate::state::PageKernel::DictFilter { .. })
+        let kernel = PageKernel::select(self.column.physical, Encoding::Dictionary, plan);
+        kernel == PageKernel::DictFilter
     }
 
     /// Whether every row of a data page of `data` fails the column's predicates `plan`, a NULL
@@ -955,12 +955,7 @@ impl ChunkReader {
                         Encoding::Dictionary => Mode::Ids,
                         _ => Mode::Values,
                     },
-                    kernel: crate::state::PageKernel::select(
-                        self.column.physical,
-                        data.encoding,
-                        self.column.optional,
-                        cx.plan,
-                    ),
+                    kernel: PageKernel::select(self.column.physical, data.encoding, cx.plan),
                 });
                 self.paged += u64::from(data.rows);
             }
@@ -1149,45 +1144,33 @@ impl ChunkReader {
             .expect("a column's page is in its slot");
         let (bytes, previous) = room.split_at_mut(page.size);
         let present = &mut present[filled..filled + rows];
-        if !matches!(page.kernel, crate::state::PageKernel::Materialize) {
-            let materialize = page.kernel.materialize();
+        if page.kernel != PageKernel::Materialize {
+            let (reader, selection) = (&mut page.reader, cx.selection.as_deref_mut());
+            let counters = cx.counters.as_deref_mut();
             let read = match page.kernel {
-                crate::state::PageKernel::PlainInt64Eq { .. }
-                | crate::state::PageKernel::PlainInt64Gt { .. } => {
-                    crate::dispatch::consume_plain_i64(
-                        &mut page.reader,
-                        bytes,
-                        present,
-                        page.kernel,
-                        filled,
-                        cx.selection.as_deref_mut(),
-                        match values {
-                            Values::Ints(IntVec::I64(v)) if materialize => Some(&mut v[filled..]),
-                            _ => None,
-                        },
-                        cx.counters.as_deref_mut(),
-                    )?
+                PageKernel::PlainInt32 { lo, hi } => {
+                    let pass = |v| in_range(lo, hi, i32::from_le_bytes(v));
+                    consume_plain_ints(reader, bytes, present, filled, selection, pass, counters)?
                 }
-                crate::state::PageKernel::DictFilter { .. } => crate::dispatch::consume_dict(
-                    &mut page.reader,
+                PageKernel::PlainInt64 { lo, hi } => {
+                    let pass = |v| in_range(lo, hi, i64::from_le_bytes(v));
+                    consume_plain_ints(reader, bytes, present, filled, selection, pass, counters)?
+                }
+                PageKernel::DictFilter => consume_dict(
+                    reader,
                     bytes,
                     present,
                     filled,
-                    cx.selection.as_deref_mut(),
+                    selection,
                     // Only a page of ids has room for them: `UndeclaredIds` above.
                     cx.plan.materialize.then(|| &mut ids[filled..]),
                     accept.expect("dictionary kernel without a dictionary"),
-                    cx.counters.as_deref_mut(),
+                    counters,
                 )?,
-                crate::state::PageKernel::PlainBytes { .. } => {
-                    let read = crate::dispatch::consume_plain_bytes(
-                        &mut page.reader,
-                        bytes,
-                        present,
-                        filled,
-                        cx.selection.as_deref_mut(),
-                        &cx.plan.preds,
-                        cx.counters.as_deref_mut(),
+                PageKernel::PlainBytes => {
+                    let preds = &cx.plan.preds;
+                    let read = consume_plain_bytes(
+                        reader, bytes, present, filled, selection, preds, counters,
                     )?;
                     // The rows' values are not kept, but they are rows of a packed output: they
                     // get empty values, so that every row has its offsets for packing, filtering
@@ -1204,43 +1187,23 @@ impl ChunkReader {
                     }
                     read
                 }
-                _ => crate::dispatch::consume_plain_i32(
-                    &mut page.reader,
-                    bytes,
-                    present,
-                    page.kernel,
-                    filled,
-                    cx.selection.as_deref_mut(),
-                    match values {
-                        Values::Ints(IntVec::I32(v)) if materialize => Some(&mut v[filled..]),
-                        _ => None,
-                    },
-                    cx.counters.as_deref_mut(),
-                )?,
+                PageKernel::Materialize => unreachable!("not a fused kernel"),
             };
             // A page of ids in a batch of numbers' values: the ids kept become values, as the
             // read path resolves them.
-            let dictionary = matches!(page.kernel, crate::state::PageKernel::DictFilter { .. });
-            let resolved = dictionary && cx.plan.materialize && *mode == Mode::Values;
-            if resolved {
+            if page.kernel == PageKernel::DictFilter && cx.plan.materialize && *mode == Mode::Values
+            {
                 resolve(
                     (&ids[filled..filled + read], &present[..read]),
                     entries(),
                     values,
                     filled,
                 );
+                if let Some(c) = cx.counters.as_mut() {
+                    c.value_bytes += number_bytes(values, read);
+                }
             }
             self.phase = Phase::Reading(page);
-            // The PLAIN integer kernels write values, and only when they are kept.
-            let plain =
-                !dictionary && !matches!(page.kernel, crate::state::PageKernel::PlainBytes { .. });
-            if let Some(c) = cx
-                .counters
-                .as_mut()
-                .filter(|_| (plain && materialize) || resolved)
-            {
-                c.value_bytes += number_bytes(values, read);
-            }
             return match read {
                 0 if filled == 0 => Err(Problem::ValueTooLong),
                 read => Ok(read),
@@ -1490,9 +1453,9 @@ fn and_ints(
     negated: bool,
 ) {
     match *pred {
-        wcol_predicate::IntPred::Range { lo, hi } => and_each(accept, values, |v| {
-            wcol_predicate::integer::in_range(lo, hi, v) != negated
-        }),
+        wcol_predicate::IntPred::Range { lo, hi } => {
+            and_each(accept, values, |v| in_range(lo, hi, v) != negated)
+        }
         _ => and_each(accept, values, |v| pred.test(v) != negated),
     }
 }

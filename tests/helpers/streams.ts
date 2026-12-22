@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import { setTimeout as sleep } from "node:timers/promises";
 
 /** A stream that yields `chunks` one per pull, then closes. */
 export function readableFrom(chunks: readonly Uint8Array[]): ReadableStream<Uint8Array> {
@@ -14,6 +15,18 @@ export function readableFrom(chunks: readonly Uint8Array[]): ReadableStream<Uint
       index += 1;
     },
   });
+}
+
+/** Every chunk of `stream`, read to its end, `pauseMs` before each read when given. */
+export async function chunksOf(stream: ReadableStream<Uint8Array>, pauseMs?: number): Promise<Uint8Array[]> {
+  const reader = stream.getReader();
+  const chunks: Uint8Array[] = [];
+  for (;;) {
+    if (pauseMs !== undefined) await sleep(pauseMs);
+    const { done, value } = await reader.read();
+    if (done) return chunks;
+    chunks.push(value);
+  }
 }
 
 /** Range reads of a local file, each opening and closing its own handle. */

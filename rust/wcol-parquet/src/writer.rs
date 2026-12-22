@@ -1,24 +1,17 @@
 //! WCOL row-batch stream → incremental Parquet file bytes (format sink only).
+//!
+//! [`ParquetEncode`] holds each column's rows ([`Held`]) until its row group is full, then has
+//! [`FileOut`] encode them.
 
 use compact_parquet_thrift::encode::{
     scratch_len, write_footer, write_magic, write_row_group, ChunkPlace, Column, ColumnValues,
     EncodeError, RowGroupFooter, UNCOMPRESSED,
 };
 
-use wcol_data::OwnedWcolBatch;
-use wcol_data::{utf8_span, Entries, EntryKind, WcolColumn};
+use wcol_data::{DictEntries, Entry, OwnedWcolBatch, WcolColumn};
 
 /// The room a file's footer is first given.
 const FOOTER_ROOM: usize = 64 * 1024;
-
-#[derive(Clone)]
-struct SchemaCol {
-    name: String,
-    optional: bool,
-    physical: i32,
-    type_length: i32,
-    date: bool,
-}
 
 /// One output column of a typed Parquet sink. `physical` is the Parquet physical type
 /// (0 BOOLEAN, 1 INT32, 2 INT64, 4 FLOAT, 5 DOUBLE, 6 BYTE_ARRAY, 7 FIXED_LEN_BYTE_ARRAY).
@@ -38,50 +31,8 @@ pub struct ParquetSinkColumn {
 /// memory, an 8 MiB cap to 82 MiB, and this cap to 54 MiB (its ingest peak).
 const MAX_ROW_GROUP_VALUE_BYTES: usize = 2 << 20;
 
-struct RowGroupAccum {
-    rows: usize,
-    /// Bytes of the byte-array values held, with their per-value overhead.
-    value_bytes: usize,
-    /// Bytes of the dictionaries copied from input batches. Kept apart from `value_bytes`:
-    /// a dictionary is written once per row group, so it does not bring the next flush closer.
-    dict_bytes: usize,
-}
-
-struct CompletedRowGroup {
-    num_rows: i64,
-    places: Vec<ChunkPlace>,
-    /// Per column: the row group was written with a dictionary page.
-    dictionary: Vec<bool>,
-}
-
-enum CopyState {
-    None,
-    Active { cursor: usize },
-}
-
-enum Phase {
-    NeedMagic,
-    Accepting,
-    Done,
-}
-
-/// Streaming Parquet sink: consumes a sequence of row [`OwnedWcolBatch`] values.
-pub struct ParquetEncode {
-    schema: Vec<SchemaCol>,
-    max_row_group_rows: usize,
-    max_row_groups: usize,
-    codec: i32,
-    phase: Phase,
-    group: RowGroupAccum,
-    completed: Vec<CompletedRowGroup>,
-    file_offset: u64,
-    page_scratch: Vec<u8>,
-    snappy_table: Vec<u32>,
-    pending: Vec<u8>,
-    copy: CopyState,
-    schema_checked: bool,
-    typed: Vec<TypedAccum>,
-}
+/// What a held byte array takes besides its bytes: its end, and its slice as it is encoded.
+const BYTE_ARRAY_OVERHEAD: usize = size_of::<usize>() + size_of::<&[u8]>();
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ParquetEncodeConfig {
@@ -106,132 +57,35 @@ impl ParquetEncodeConfig {
     };
 }
 
-enum TypedAccum {
-    Unset,
-    Bool {
-        values: Vec<bool>,
-        nulls: Vec<u8>,
-    },
-    I32 {
-        values: Vec<i32>,
-        nulls: Vec<u8>,
-    },
-    I64 {
-        values: Vec<i64>,
-        nulls: Vec<u8>,
-    },
-    F32 {
-        values: Vec<f32>,
-        nulls: Vec<u8>,
-    },
-    F64 {
-        values: Vec<f64>,
-        nulls: Vec<u8>,
-    },
-    Bytes {
-        values: Vec<Vec<u8>>,
-        nulls: Vec<u8>,
-    },
-    Fixed {
-        values: Vec<Vec<u8>>,
-        nulls: Vec<u8>,
-    },
-    DictI32 {
-        dict: Vec<i32>,
-        ids: Vec<u32>,
-        nulls: Vec<u8>,
-    },
-    DictI64 {
-        dict: Vec<i64>,
-        ids: Vec<u32>,
-        nulls: Vec<u8>,
-    },
-    DictF32 {
-        dict: Vec<f32>,
-        ids: Vec<u32>,
-        nulls: Vec<u8>,
-    },
-    DictF64 {
-        dict: Vec<f64>,
-        ids: Vec<u32>,
-        nulls: Vec<u8>,
-    },
-    DictBytes {
-        dict: Vec<Vec<u8>>,
-        ids: Vec<u32>,
-        nulls: Vec<u8>,
-    },
-    DictFixed {
-        dict: Vec<Vec<u8>>,
-        ids: Vec<u32>,
-        nulls: Vec<u8>,
-    },
+/// Streaming Parquet sink: consumes a sequence of row [`OwnedWcolBatch`] values. For a sink
+/// that writes several files (see `partitioned.rs`), and for the scan task. Bytes collect in
+/// the encoder until [`ParquetEncode::take_output`] moves them out.
+pub struct ParquetEncode {
+    schema: Vec<ParquetSinkColumn>,
+    config: ParquetEncodeConfig,
+    /// The next row group: a column's rows each, how many, and what they take.
+    held: Vec<Held>,
+    rows: usize,
+    /// Bytes of the byte-array values held, with their overhead.
+    value_bytes: usize,
+    /// Bytes of the dictionaries held. Kept apart from `value_bytes`: a dictionary is written
+    /// once per row group, so it does not bring the next flush closer.
+    dictionary_bytes: usize,
+    out: FileOut,
 }
 
 impl ParquetEncode {
-    fn open(
-        column_names: Vec<String>,
-        optional: Vec<bool>,
-        config: ParquetEncodeConfig,
-    ) -> Result<Self, String> {
-        if column_names.is_empty() {
-            return Err("parquet encode requires at least one column".to_string());
-        }
-        if column_names.len() != optional.len() {
-            return Err("column_names and optional length mismatch".to_string());
-        }
-        if config.max_row_group_rows == 0 {
-            return Err("max_row_group_rows must be positive".to_string());
-        }
-        if config.max_row_groups == 0 {
-            return Err("max_row_groups must be positive".to_string());
-        }
-        let schema: Vec<SchemaCol> = column_names
-            .into_iter()
-            .zip(optional)
-            .map(|(name, optional)| SchemaCol {
-                name,
-                optional,
-                physical: 2,
-                type_length: 0,
-                date: false,
-            })
-            .collect();
-        Ok(Self {
-            schema,
-            max_row_group_rows: config.max_row_group_rows,
-            max_row_groups: config.max_row_groups,
-            codec: UNCOMPRESSED,
-            phase: Phase::NeedMagic,
-            group: RowGroupAccum {
-                rows: 0,
-                value_bytes: 0,
-                dict_bytes: 0,
-            },
-            completed: Vec::new(),
-            file_offset: 0,
-            // Sized by the first row group that needs it: a typed sink of short rows never
-            // needs the full-group worst case, and a shard export opens before its first row.
-            page_scratch: Vec::new(),
-            snappy_table: Vec::new(),
-            pending: Vec::new(),
-            copy: CopyState::None,
-            schema_checked: false,
-            typed: Vec::new(),
-        })
-    }
-
     pub fn open_typed(
-        columns: Vec<ParquetSinkColumn>,
+        schema: Vec<ParquetSinkColumn>,
         config: ParquetEncodeConfig,
     ) -> Result<Self, String> {
-        if columns.is_empty() {
+        if schema.is_empty() {
             return Err("parquet encode requires at least one column".to_string());
         }
         if config.max_row_group_rows == 0 || config.max_row_groups == 0 {
             return Err("row group limits must be positive".to_string());
         }
-        for column in &columns {
+        for column in &schema {
             if !matches!(column.physical, 0 | 1 | 2 | 4 | 5 | 6 | 7) {
                 return Err(format!(
                     "unsupported parquet physical type {}",
@@ -245,1056 +99,579 @@ impl ParquetEncode {
                 return Err("DATE columns are INT32".to_string());
             }
         }
-        let mut enc = Self::open(
-            columns.iter().map(|col| col.name.clone()).collect(),
-            columns.iter().map(|col| col.optional).collect(),
+        Ok(Self {
+            held: schema.iter().map(Held::new).collect(),
+            schema,
             config,
-        )?;
-        for (schema, column) in enc.schema.iter_mut().zip(columns) {
-            schema.physical = column.physical;
-            schema.type_length = column.type_length;
-            schema.date = column.date;
-        }
-        enc.typed = (0..enc.schema.len()).map(|_| TypedAccum::Unset).collect();
-        Ok(enc)
+            rows: 0,
+            value_bytes: 0,
+            dictionary_bytes: 0,
+            out: FileOut::default(),
+        })
     }
 
     pub fn max_row_group_rows(&self) -> usize {
-        self.max_row_group_rows
+        self.config.max_row_group_rows
     }
 
     pub fn max_row_groups(&self) -> usize {
-        self.max_row_groups
+        self.config.max_row_groups
     }
 
-    fn encode_err(err: EncodeError) -> String {
-        format!("parquet encode: {err:?}")
-    }
-
-    fn queue_bytes(&mut self, bytes: &[u8]) {
-        self.pending.extend_from_slice(bytes);
-        self.mark_queued();
-    }
-
-    /// Start sending queued bytes, keeping the cursor of any not yet sent.
-    fn mark_queued(&mut self) {
-        if matches!(self.copy, CopyState::None) {
-            self.copy = CopyState::Active { cursor: 0 };
-        }
-    }
-
-    fn write_magic_once(&mut self) -> Result<(), String> {
-        let mut buf = [0u8; 4];
-        let n = write_magic(&mut buf).map_err(Self::encode_err)?;
-        debug_assert_eq!(n, 4);
-        self.queue_bytes(&buf[..n]);
-        self.file_offset = n as u64;
-        self.phase = Phase::Accepting;
-        Ok(())
-    }
-
-    fn validate_batch(&self, batch: &OwnedWcolBatch) -> Result<(), String> {
+    /// Append the batch's selected rows, writing a row group when one fills.
+    pub fn push_rows(&mut self, batch: &OwnedWcolBatch) -> Result<(), String> {
+        self.out.begin()?;
         if batch.row_count() == 0 {
             return Ok(());
         }
-        let mut col_view = Vec::new();
-        let view = batch.view_with(&mut col_view);
-        if view.columns.len() != self.schema.len() {
+        let mut columns = Vec::new();
+        let columns = batch.view_with(&mut columns).columns;
+        if columns.len() != self.schema.len() {
             return Err(format!(
                 "batch column count {} != schema {}",
-                view.columns.len(),
+                columns.len(),
                 self.schema.len()
             ));
         }
+        // Held rows and these go in one row group when each column is plain in both, or ids of
+        // one dictionary. Batches that share a dictionary are told so without reading it.
+        let goes_on = (self.held.iter().zip(columns))
+            .all(|(held, column)| held.dictionary == shared_entries(column));
+        if !goes_on {
+            self.write_held_rows()?;
+        }
+        let mask = batch.effective_selection_mask();
+        let rows: Vec<usize> = (0..batch.row_count())
+            .filter(|&row| mask.is_selected(row))
+            .collect();
+        let mut rows = &rows[..];
+        while !rows.is_empty() {
+            if self.rows == 0 {
+                self.hold_dictionaries(columns);
+            }
+            let (now, later) = rows.split_at(self.rows_until_full(columns, rows));
+            for ((held, schema), column) in self.held.iter_mut().zip(&self.schema).zip(columns) {
+                self.value_bytes += held.extend(schema, column, now, self.rows)?;
+            }
+            self.rows += now.len();
+            if self.rows >= self.config.max_row_group_rows
+                || self.value_bytes >= MAX_ROW_GROUP_VALUE_BYTES
+            {
+                self.write_held_rows()?;
+            }
+            rows = later;
+        }
         Ok(())
     }
 
-    fn write_footer_once(&mut self) -> Result<(), String> {
-        self.flush_typed()?;
-        self.write_typed_footer()
+    /// How many of `rows` the row group takes: the rows left to it, or up to the one whose byte
+    /// arrays fill it.
+    fn rows_until_full(&self, columns: &[WcolColumn<'_>], rows: &[usize]) -> usize {
+        let most = rows.len().min(self.config.max_row_group_rows - self.rows);
+        let text = |column: &&WcolColumn<'_>| matches!(column, WcolColumn::Utf8 { .. });
+        let texts: Vec<_> = columns.iter().filter(text).collect();
+        if texts.is_empty() {
+            return most;
+        }
+        let mut bytes = self.value_bytes;
+        let filled = rows[..most].iter().position(|&row| {
+            let valued = texts.iter().filter(|column| has_value(column.nulls(), row));
+            bytes += valued
+                .map(|column| column.text(row).len() + BYTE_ARRAY_OVERHEAD)
+                .sum::<usize>();
+            bytes >= MAX_ROW_GROUP_VALUE_BYTES
+        });
+        filled.map_or(most, |last| last + 1)
+    }
+
+    /// Begin a row group with the dictionaries `columns`' ids index.
+    fn hold_dictionaries(&mut self, columns: &[WcolColumn<'_>]) {
+        for (held, column) in self.held.iter_mut().zip(columns) {
+            held.dictionary = shared_entries(column);
+        }
+        let dictionaries = self.held.iter().filter_map(|held| held.dictionary.as_ref());
+        self.dictionary_bytes = dictionaries.map(DictEntries::byte_len).sum();
+    }
+
+    /// Write the rows held as a row group now, to release their memory.
+    pub fn write_held_rows(&mut self) -> Result<(), String> {
+        if self.rows == 0 {
+            return Ok(());
+        }
+        if self.out.groups.len() >= self.config.max_row_groups {
+            return Err("max_row_groups exceeded".to_string());
+        }
+        let empty = self.schema.iter().map(Held::new).collect();
+        let held = std::mem::replace(&mut self.held, empty);
+        let rows = std::mem::take(&mut self.rows);
+        (self.value_bytes, self.dictionary_bytes) = (0, 0);
+        let chunks = (held.into_iter().zip(&self.schema))
+            .map(|(held, schema)| held.into_chunk(schema))
+            .collect::<Result<Vec<_>, _>>()?;
+        self.out.write_group(&self.schema, &chunks, rows)
+    }
+
+    /// Write the last row group and the footer.
+    pub fn finish_file(&mut self) -> Result<(), String> {
+        self.out.begin()?;
+        self.write_held_rows()?;
+        self.out.finish(&self.schema)
+    }
+
+    /// Move the encoded bytes not yet taken onto the end of `out`.
+    pub fn take_output(&mut self, out: &mut Vec<u8>) {
+        // Freed rather than cleared: a sink with several files open would otherwise keep
+        // each one's largest row group allocated while it waits for rows.
+        out.extend_from_slice(&std::mem::take(&mut self.out.pending));
+    }
+
+    /// Bytes the held rows occupy: byte-array values and dictionaries as counted, every other
+    /// cell as 8, and its presence as 1.
+    pub fn held_bytes(&self) -> usize {
+        self.value_bytes
+            .saturating_add(self.dictionary_bytes)
+            .saturating_add(self.rows.saturating_mul(self.schema.len() * 9))
     }
 }
 
-impl ParquetEncode {
-    fn append_typed(&mut self, batch: &OwnedWcolBatch) -> Result<(), String> {
-        if batch.row_count() == 0 {
-            return Ok(());
+/// A column's rows held for the next row group.
+struct Held {
+    /// A bit a row, set where it has a value; none for a required column.
+    present: Vec<u8>,
+    /// The rows' values, unless their batches gave `ids`.
+    values: Values,
+    /// The dictionary `ids` index, shared with the batches that gave it; none for a column of
+    /// plain values.
+    dictionary: Option<DictEntries>,
+    ids: Vec<u32>,
+}
+
+/// A column of a full row group, ready to encode.
+struct Chunk {
+    present: Vec<u8>,
+    /// The rows' values, or the dictionary entries `ids` index.
+    values: Values,
+    ids: Option<Vec<u32>>,
+}
+
+impl Held {
+    fn new(schema: &ParquetSinkColumn) -> Self {
+        Self {
+            present: Vec::new(),
+            values: Values::new(schema.physical),
+            dictionary: None,
+            ids: Vec::new(),
         }
-        self.prepare_typed_batch(batch)?;
-        let mask = batch.effective_selection_mask();
-        let mut col_view = Vec::new();
-        let view = batch.view_with(&mut col_view);
-        if view.columns.len() != self.schema.len() {
-            return Err("batch column count does not match the parquet schema".to_string());
-        }
-        for row in 0..view.row_count {
-            if !mask.is_selected(row) {
-                continue;
-            }
-            for (idx, col) in view.columns.iter().enumerate() {
-                if matches!(self.typed[idx], TypedAccum::Unset) {
-                    self.typed[idx] = init_accum(&self.schema[idx], col)?;
-                    self.group.dict_bytes += dictionary_bytes(&self.typed[idx]);
-                }
-                self.group.value_bytes +=
-                    push_typed_cell(&mut self.typed[idx], &self.schema[idx], col, row)?;
-            }
-            self.group.rows += 1;
-            if self.group.rows >= self.max_row_group_rows
-                || self.group.value_bytes >= MAX_ROW_GROUP_VALUE_BYTES
-            {
-                self.flush_typed()?;
-            }
-        }
-        Ok(())
     }
 
-    fn prepare_typed_batch(&mut self, batch: &OwnedWcolBatch) -> Result<(), String> {
-        let mut col_view = Vec::new();
-        let view = batch.view_with(&mut col_view);
-        if view.columns.len() != self.typed.len() {
-            return Err("batch column count does not match the parquet schema".to_string());
-        }
-        let mut flush = false;
-        for (idx, col) in view.columns.iter().enumerate() {
-            if !accum_compatible(&self.typed[idx], &self.schema[idx], col)? {
-                flush = true;
-            }
-        }
-        if flush && self.group.rows > 0 {
-            self.flush_typed()?;
-        }
-        Ok(())
-    }
-
-    fn flush_typed(&mut self) -> Result<(), String> {
-        if self.group.rows == 0 {
-            return Ok(());
-        }
-        if self.completed.len() >= self.max_row_groups {
-            return Err("max_row_groups exceeded".to_string());
-        }
-        let rows = self.group.rows;
-        let num_rows = i64::try_from(rows).map_err(|_| "row count overflow")?;
-        let typed = std::mem::replace(
-            &mut self.typed,
-            (0..self.schema.len()).map(|_| TypedAccum::Unset).collect(),
-        );
-        let dictionary: Vec<bool> = typed.iter().map(accum_is_dict).collect();
-        let owned = typed
-            .iter()
-            .zip(&self.schema)
-            .map(|(accum, schema)| prepare_column(accum, schema, rows))
-            .collect::<Result<Vec<_>, _>>()?;
-        let mut byte_refs: Vec<Vec<&[u8]>> = vec![Vec::new(); owned.len()];
-        for (idx, prep) in owned.iter().enumerate() {
-            if let Some(values) = prep.byte_values() {
-                byte_refs[idx] = values.iter().map(|value| value.as_slice()).collect();
-            }
-        }
-        let mut present_bufs: Vec<Option<Vec<u8>>> = Vec::with_capacity(owned.len());
-        for prep in &owned {
-            present_bufs.push(prep.present.clone());
-        }
-        let names: Vec<String> = self
-            .schema
-            .iter()
-            .map(|schema| schema.name.clone())
-            .collect();
-        let codec = self.codec;
-        let encode_cols: Vec<Column<'_>> = names
-            .iter()
-            .zip(owned.iter())
-            .zip(byte_refs.iter())
-            .zip(present_bufs.iter())
-            .map(|(((name, prep), refs), present)| Column {
-                name: name.as_str(),
-                rows,
-                codec,
-                present: present.as_deref(),
-                values: prep.values(refs),
-            })
-            .collect();
-        self.write_encoded_group(num_rows, &encode_cols, dictionary)?;
-        self.group.rows = 0;
-        self.group.value_bytes = 0;
-        self.group.dict_bytes = 0;
-        Ok(())
-    }
-
-    fn write_encoded_group(
+    /// Append `column`'s rows `rows`, the first as the group's row `at`. Returns the bytes
+    /// their byte arrays now hold, 0 for any other values.
+    fn extend(
         &mut self,
-        num_rows: i64,
-        columns: &[Column<'_>],
-        dictionary: Vec<bool>,
+        schema: &ParquetSinkColumn,
+        column: &WcolColumn<'_>,
+        rows: &[usize],
+        at: usize,
+    ) -> Result<usize, String> {
+        let nulls = column.nulls();
+        if schema.optional {
+            self.present.resize((at + rows.len()).div_ceil(8), 0);
+            for (at, &row) in (at..).zip(rows) {
+                self.present[at / 8] |= u8::from(has_value(nulls, row)) << (at % 8);
+            }
+        } else if !rows.iter().all(|&row| has_value(nulls, row)) {
+            return Err(format!("null in required column {}", schema.name));
+        }
+        let rows = rows.iter().copied().filter(|&row| has_value(nulls, row));
+        let values = &mut self.values;
+        match column {
+            WcolColumn::I64 { values: from, .. } => {
+                values.extend(schema, rows.map(|row| Entry::Int(from.get(row))))
+            }
+            WcolColumn::F64 { values: from, .. } => {
+                values.extend(schema, rows.map(|row| Entry::Float(from.get(row))))
+            }
+            WcolColumn::Utf8 { .. } => {
+                values.extend(schema, rows.map(|row| Entry::Bytes(column.text(row))))
+            }
+            WcolColumn::DictId { ids, .. } => {
+                self.ids.extend(rows.map(|row| ids[row]));
+                Ok(0)
+            }
+        }
+    }
+
+    /// The rows as they are encoded: ids index only the dictionary entries they use, in
+    /// first-use order. A row group holding a subset of a batch's rows (a filter's, or one
+    /// partition's) would otherwise write the batch's whole dictionary.
+    fn into_chunk(mut self, schema: &ParquetSinkColumn) -> Result<Chunk, String> {
+        if let Some(dictionary) = &self.dictionary {
+            let entries = dictionary.as_entries();
+            let mut places = vec![u32::MAX; entries.len()];
+            let mut used = Vec::new();
+            for id in &mut self.ids {
+                let place = places.get_mut(*id as usize);
+                let place = place.ok_or("dictionary id out of range")?;
+                if *place == u32::MAX {
+                    *place = used.len() as u32;
+                    used.push(*id as usize);
+                }
+                *id = *place;
+            }
+            let used = used.into_iter().filter_map(|id| entries.get(id));
+            self.values.extend(schema, used)?;
+        }
+        Ok(Chunk {
+            present: self.present,
+            values: self.values,
+            ids: self.dictionary.map(|_| self.ids),
+        })
+    }
+}
+
+impl Chunk {
+    /// About the bytes it takes encoded.
+    fn encoded_bytes(&self) -> usize {
+        let ids = self.ids.as_ref().map_or(0, Vec::len);
+        (self.values.encoded_bytes() + ids * size_of::<u32>()).max(64)
+    }
+}
+
+/// Whether row `row` has a value, by its column's `nulls`.
+fn has_value(nulls: &[u8], row: usize) -> bool {
+    nulls.get(row).is_none_or(|&present| present != 0)
+}
+
+/// The dictionary `column`'s ids index, shared rather than copied; none if it is plain.
+fn shared_entries(column: &WcolColumn<'_>) -> Option<DictEntries> {
+    match column {
+        WcolColumn::DictId { dictionary, .. } => Some(dictionary.keep().entries),
+        _ => None,
+    }
+}
+
+/// Values of one physical type, as the encoder takes them.
+enum Values {
+    Bool(Vec<bool>),
+    I32(Vec<i32>),
+    I64(Vec<i64>),
+    F32(Vec<f32>),
+    F64(Vec<f64>),
+    /// Byte arrays one after another, and where each ends.
+    Bytes {
+        ends: Vec<usize>,
+        bytes: Vec<u8>,
+    },
+}
+
+impl Values {
+    /// None yet, of a physical type that [`ParquetEncode::open_typed`] allows.
+    fn new(physical: i32) -> Self {
+        match physical {
+            0 => Self::Bool(Vec::new()),
+            1 => Self::I32(Vec::new()),
+            2 => Self::I64(Vec::new()),
+            4 => Self::F32(Vec::new()),
+            5 => Self::F64(Vec::new()),
+            _ => Self::Bytes {
+                ends: Vec::new(),
+                bytes: Vec::new(),
+            },
+        }
+    }
+
+    /// Append `from`. Returns the bytes byte arrays now hold, 0 for any other values. The type
+    /// is matched once for all of them, not for each.
+    fn extend<'a>(
+        &mut self,
+        schema: &ParquetSinkColumn,
+        mut from: impl Iterator<Item = Entry<'a>>,
+    ) -> Result<usize, String> {
+        let int = |value| match value {
+            Entry::Int(value) => Ok(value),
+            _ => Err(mismatch(schema)),
+        };
+        let float = |value| match value {
+            Entry::Float(value) => Ok(value),
+            _ => Err(mismatch(schema)),
+        };
+        match self {
+            Self::Bool(values) => from.try_for_each(|value| {
+                values.push(match int(value)? {
+                    0 => false,
+                    1 => true,
+                    value => return Err(format!("boolean value {value} is not 0 or 1")),
+                });
+                Ok(())
+            })?,
+            Self::I32(values) => from.try_for_each(|value| {
+                let value = int(value)?;
+                let narrow = i32::try_from(value);
+                values.push(narrow.map_err(|_| format!("value {value} does not fit INT32"))?);
+                Ok::<_, String>(())
+            })?,
+            Self::I64(values) => from.try_for_each(|value| int(value).map(|v| values.push(v)))?,
+            Self::F32(values) => {
+                from.try_for_each(|value| float(value).map(|v| values.push(v as f32)))?;
+            }
+            Self::F64(values) => from.try_for_each(|value| float(value).map(|v| values.push(v)))?,
+            Self::Bytes { ends, bytes } => {
+                let before = bytes.len() + ends.len() * BYTE_ARRAY_OVERHEAD;
+                from.try_for_each(|value| {
+                    let Entry::Bytes(value) = value else {
+                        return Err(mismatch(schema));
+                    };
+                    if schema.physical == 7 && value.len() != schema.type_length as usize {
+                        return Err("value length does not match FIXED_LEN_BYTE_ARRAY".to_string());
+                    }
+                    bytes.extend_from_slice(value);
+                    ends.push(bytes.len());
+                    Ok(())
+                })?;
+                return Ok(bytes.len() + ends.len() * BYTE_ARRAY_OVERHEAD - before);
+            }
+        }
+        Ok(0)
+    }
+
+    /// Each byte array; none of any other type.
+    fn slices(&self) -> Vec<&[u8]> {
+        let Self::Bytes { ends, bytes } = self else {
+            return Vec::new();
+        };
+        let starts = std::iter::once(&0).chain(ends);
+        starts.zip(ends).map(|(&s, &e)| &bytes[s..e]).collect()
+    }
+
+    /// The values as the encoder takes them, `slices` being [`Self::slices`].
+    fn encoded<'a>(
+        &'a self,
+        schema: &ParquetSinkColumn,
+        slices: &'a [&'a [u8]],
+    ) -> ColumnValues<'a> {
+        match self {
+            Self::Bool(values) => ColumnValues::Bool(values),
+            Self::I32(values) if schema.date => ColumnValues::Date(values),
+            Self::I32(values) => ColumnValues::I32(values),
+            Self::I64(values) => ColumnValues::I64(values),
+            Self::F32(values) => ColumnValues::F32(values),
+            Self::F64(values) => ColumnValues::F64(values),
+            Self::Bytes { .. } if schema.physical == 7 => ColumnValues::Fixed {
+                width: schema.type_length as u32,
+                values: slices,
+            },
+            Self::Bytes { .. } => ColumnValues::Bytes(slices),
+        }
+    }
+
+    /// About the bytes the values take encoded plain.
+    fn encoded_bytes(&self) -> usize {
+        match self {
+            Self::Bool(values) => values.len().div_ceil(8) + 16,
+            Self::I32(values) => size_of_val(&values[..]),
+            Self::I64(values) => size_of_val(&values[..]),
+            Self::F32(values) => size_of_val(&values[..]),
+            Self::F64(values) => size_of_val(&values[..]),
+            Self::Bytes { ends, bytes } => 16 + bytes.len() + ends.len() * 4,
+        }
+    }
+}
+
+fn mismatch(schema: &ParquetSinkColumn) -> String {
+    format!(
+        "column {} of physical type {} cannot hold its batch's values",
+        schema.name, schema.physical
+    )
+}
+
+/// `values` as the dictionary `ids` index. The footer takes a DATE's type from its schema.
+fn with_ids<'a>(values: ColumnValues<'a>, ids: &'a [u32]) -> Result<ColumnValues<'a>, String> {
+    Ok(match values {
+        ColumnValues::I32(dictionary) | ColumnValues::Date(dictionary) => {
+            ColumnValues::DictI32 { dictionary, ids }
+        }
+        ColumnValues::I64(dictionary) => ColumnValues::DictI64 { dictionary, ids },
+        ColumnValues::F32(dictionary) => ColumnValues::DictF32 { dictionary, ids },
+        ColumnValues::F64(dictionary) => ColumnValues::DictF64 { dictionary, ids },
+        ColumnValues::Bytes(dictionary) => ColumnValues::DictBytes { dictionary, ids },
+        ColumnValues::Fixed { width, values } => ColumnValues::DictFixed {
+            width,
+            dictionary: values,
+            ids,
+        },
+        _ => return Err("a BOOLEAN column has no dictionary".to_string()),
+    })
+}
+
+/// A file's column `schema` as the encoder takes it, or as its footer describes it, which
+/// needs neither presence nor values.
+fn column<'a>(
+    schema: &'a ParquetSinkColumn,
+    rows: usize,
+    present: &'a [u8],
+    values: ColumnValues<'a>,
+) -> Column<'a> {
+    Column {
+        name: &schema.name,
+        rows,
+        codec: UNCOMPRESSED,
+        present: schema.optional.then_some(present),
+        values,
+    }
+}
+
+/// A file's bytes: those encoded and not yet taken, and what its footer needs of the rest.
+#[derive(Default)]
+struct FileOut {
+    pending: Vec<u8>,
+    /// Bytes encoded so far: 0 until the magic is.
+    len: u64,
+    groups: Vec<WrittenGroup>,
+    finished: bool,
+    /// Sized by the first row group that needs it: a typed sink of short rows never needs the
+    /// full-group worst case, and a shard export opens before its first row.
+    page_scratch: Vec<u8>,
+    snappy_table: Vec<u32>,
+}
+
+struct WrittenGroup {
+    rows: i64,
+    places: Vec<ChunkPlace>,
+}
+
+impl FileOut {
+    /// Write the magic, once.
+    fn begin(&mut self) -> Result<(), String> {
+        if self.len > 0 {
+            return Ok(());
+        }
+        let len = queue(&mut self.pending, 4, write_magic)?.ok_or("no room for the magic")?;
+        self.advance(len)
+    }
+
+    fn advance(&mut self, len: usize) -> Result<(), String> {
+        let end = self.len.checked_add(len as u64);
+        self.len = end.ok_or("file size overflow")?;
+        Ok(())
+    }
+
+    fn write_group(
+        &mut self,
+        schema: &[ParquetSinkColumn],
+        chunks: &[Chunk],
+        rows: usize,
     ) -> Result<(), String> {
+        let num_rows = i64::try_from(rows).map_err(|_| "row count overflow")?;
+        let slices: Vec<_> = chunks.iter().map(|chunk| chunk.values.slices()).collect();
+        let columns = (schema.iter().zip(chunks).zip(&slices))
+            .map(|((schema, chunk), slices)| {
+                let values = chunk.values.encoded(schema, slices);
+                let values = match &chunk.ids {
+                    Some(ids) => with_ids(values, ids)?,
+                    None => values,
+                };
+                Ok(column(schema, rows, &chunk.present, values))
+            })
+            .collect::<Result<Vec<_>, String>>()?;
         let mut places = vec![ChunkPlace::default(); columns.len()];
-        let rows = num_rows as usize;
-        let estimates: Vec<usize> = columns
-            .iter()
-            .map(|column| estimate_value_bytes(&column.values).max(64))
-            .collect();
         // Doubled on each retry. The page scratch holds the widest column; the group holds
         // every column, so it is the sum of their needs, not the widest one times the count.
-        let mut slack = 1usize;
-        for _ in 0..6 {
-            let need = |bytes: usize| scratch_len(rows, bytes.saturating_mul(slack));
-            let scratch_need = estimates
-                .iter()
-                .map(|&bytes| need(bytes))
-                .try_fold(0usize, |widest, column| column.map(|c| widest.max(c)))
+        for slack in (0..6).map(|retry| 1usize << retry) {
+            let needs = (chunks.iter())
+                .map(|chunk| scratch_len(rows, chunk.encoded_bytes().saturating_mul(slack)))
+                .collect::<Option<Vec<_>>>()
                 .ok_or("scratch overflow")?;
-            if self.page_scratch.len() < scratch_need {
-                self.page_scratch.resize(scratch_need, 0);
+            let widest = needs.iter().copied().max().unwrap_or(0);
+            if self.page_scratch.len() < widest {
+                self.page_scratch.resize(widest, 0);
             }
-            let group_need = estimates
-                .iter()
-                .map(|&bytes| need(bytes))
-                .try_fold(4096usize, |sum, column| {
-                    column.map(|c| sum.saturating_add(c))
-                })
-                .ok_or("scratch overflow")?;
-            // Encode straight into the output queue, after any bytes not yet sent. A
-            // separate group buffer and a copy out of it held each row group three times.
-            let queued = self.pending.len();
-            self.pending.resize(queued.saturating_add(group_need), 0);
-            match write_row_group(
-                &mut self.pending[queued..],
-                num_rows,
-                columns,
-                &mut places,
-                &mut self.page_scratch,
-                &mut self.snappy_table,
-            ) {
-                Ok(rg_len) => {
-                    let base = self.file_offset;
-                    for place in &mut places {
-                        place.offset = place.offset.checked_add(base).ok_or("offset overflow")?;
-                        place.data_page_offset = place
-                            .data_page_offset
-                            .checked_add(base)
-                            .ok_or("offset overflow")?;
-                        if let Some(dict) = place.dictionary_page_offset {
-                            place.dictionary_page_offset =
-                                Some(dict.checked_add(base).ok_or("offset overflow")?);
-                        }
-                    }
-                    self.pending.truncate(queued + rg_len);
-                    self.mark_queued();
-                    self.file_offset = self
-                        .file_offset
-                        .checked_add(rg_len as u64)
-                        .ok_or("file size overflow")?;
-                    self.completed.push(CompletedRowGroup {
-                        num_rows,
-                        places,
-                        dictionary,
-                    });
-                    return Ok(());
-                }
-                Err(EncodeError::OutputFull) => {
-                    self.pending.truncate(queued);
-                    slack = slack.saturating_mul(2);
-                }
-                Err(err) => {
-                    self.pending.truncate(queued);
-                    return Err(Self::encode_err(err));
-                }
+            let room = needs.into_iter().fold(4096, usize::saturating_add);
+            let written = queue(&mut self.pending, room, |out| {
+                let (scratch, table) = (&mut self.page_scratch, &mut self.snappy_table);
+                write_row_group(out, num_rows, &columns, &mut places, scratch, table)
+            })?;
+            let Some(len) = written else { continue };
+            let start = self.len;
+            self.advance(len)?;
+            // Each place is within the group, whose end was just checked.
+            for place in &mut places {
+                place.offset += start;
+                place.data_page_offset += start;
+                place.dictionary_page_offset = place.dictionary_page_offset.map(|at| at + start);
             }
+            let rows = num_rows;
+            self.groups.push(WrittenGroup { rows, places });
+            return Ok(());
         }
         Err("parquet row group did not fit the encode buffer".to_string())
     }
 
-    fn write_typed_footer(&mut self) -> Result<(), String> {
-        let empty_i32: &[i32] = &[];
-        let empty_i64: &[i64] = &[];
-        let empty_f32: &[f32] = &[];
-        let empty_f64: &[f64] = &[];
-        let empty_bool: &[bool] = &[];
-        let empty_bytes: &[&[u8]] = &[];
-        let empty_ids: &[u32] = &[];
-        let schema_cols: Vec<Column<'_>> = self
-            .schema
-            .iter()
-            .map(|schema| Column {
-                name: schema.name.as_str(),
-                rows: 0,
-                codec: self.codec,
-                present: if schema.optional { Some(&[]) } else { None },
-                values: schema_values(
-                    schema,
-                    empty_i32,
-                    empty_i64,
-                    empty_f32,
-                    empty_f64,
-                    empty_bool,
-                    empty_bytes,
-                ),
-            })
-            .collect();
-        let mut group_storage = Vec::with_capacity(self.completed.len());
-        for done in &self.completed {
-            let cols: Vec<Column<'_>> = self
-                .schema
-                .iter()
-                .zip(&done.dictionary)
-                .map(|(schema, dict)| Column {
-                    name: schema.name.as_str(),
-                    rows: done.num_rows as usize,
-                    codec: self.codec,
-                    present: if schema.optional { Some(&[]) } else { None },
-                    values: if *dict {
-                        dict_values(
-                            schema,
-                            empty_i32,
-                            empty_i64,
-                            empty_f32,
-                            empty_f64,
-                            empty_bytes,
-                            empty_ids,
-                        )
-                    } else {
-                        schema_values(
-                            schema,
-                            empty_i32,
-                            empty_i64,
-                            empty_f32,
-                            empty_f64,
-                            empty_bool,
-                            empty_bytes,
-                        )
-                    },
-                })
-                .collect();
-            group_storage.push(cols);
+    /// Write the footer, once.
+    fn finish(&mut self, schema: &[ParquetSinkColumn]) -> Result<(), String> {
+        if self.finished {
+            return Ok(());
         }
-        let footers: Vec<RowGroupFooter<'_>> = self
-            .completed
-            .iter()
-            .zip(&group_storage)
-            .map(|(done, cols)| RowGroupFooter {
-                num_rows: done.num_rows,
-                columns: cols,
-                places: &done.places,
+        let empty: Vec<_> = schema.iter().map(|c| Values::new(c.physical)).collect();
+        let types: Vec<Column<'_>> = (schema.iter().zip(&empty))
+            .map(|(schema, empty)| column(schema, 0, &[], empty.encoded(schema, &[])))
+            .collect();
+        let columns = (self.groups.iter())
+            .map(|group| {
+                let chunks = types.iter().zip(&group.places);
+                chunks
+                    .map(|(plain, place)| {
+                        let values = match place.dictionary_page_offset {
+                            Some(_) => with_ids(plain.values, &[])?,
+                            None => plain.values,
+                        };
+                        Ok(Column {
+                            rows: group.rows as usize,
+                            values,
+                            ..*plain
+                        })
+                    })
+                    .collect()
+            })
+            .collect::<Result<Vec<Vec<Column<'_>>>, String>>()?;
+        let groups: Vec<_> = (self.groups.iter().zip(&columns))
+            .map(|(group, columns)| RowGroupFooter {
+                num_rows: group.rows,
+                columns,
+                places: &group.places,
             })
             .collect();
-        // Encoded straight into the output queue, as a row group is, in room doubled until it
-        // fits. No other limit: the footer comes last, so one would fail a file already written.
-        let queued = self.pending.len();
+        // In room doubled until it fits. No other limit: the footer comes last, so one would
+        // fail a file already written.
         let mut room = FOOTER_ROOM;
-        let footer_len = loop {
-            self.pending.resize(queued.saturating_add(room), 0);
-            match write_footer(&mut self.pending[queued..], &schema_cols, &footers) {
-                Ok(n) => break n,
-                Err(EncodeError::OutputFull) => room = room.saturating_mul(2),
-                Err(err) => return Err(Self::encode_err(err)),
+        let len = loop {
+            let write = |out: &mut [u8]| write_footer(out, &types, &groups);
+            match queue(&mut self.pending, room, write)? {
+                Some(len) => break len,
+                None => room = room.saturating_mul(2),
             }
         };
-        self.pending.truncate(queued + footer_len);
-        self.mark_queued();
-        self.file_offset = self
-            .file_offset
-            .checked_add(footer_len as u64)
-            .ok_or("file size overflow")?;
-        self.phase = Phase::Done;
+        self.advance(len)?;
+        self.finished = true;
         Ok(())
     }
 }
 
-struct Prepared {
-    present: Option<Vec<u8>>,
-    kind: PreparedKind,
-}
-
-enum PreparedKind {
-    Bool(Vec<bool>),
-    I32(Vec<i32>),
-    Date(Vec<i32>),
-    I64(Vec<i64>),
-    F32(Vec<f32>),
-    F64(Vec<f64>),
-    Bytes(Vec<Vec<u8>>),
-    Fixed {
-        width: u32,
-        values: Vec<Vec<u8>>,
-    },
-    DictI32 {
-        dict: Vec<i32>,
-        ids: Vec<u32>,
-    },
-    DictI64 {
-        dict: Vec<i64>,
-        ids: Vec<u32>,
-    },
-    DictF32 {
-        dict: Vec<f32>,
-        ids: Vec<u32>,
-    },
-    DictF64 {
-        dict: Vec<f64>,
-        ids: Vec<u32>,
-    },
-    DictBytes {
-        dict: Vec<Vec<u8>>,
-        ids: Vec<u32>,
-    },
-    DictFixed {
-        width: u32,
-        dict: Vec<Vec<u8>>,
-        ids: Vec<u32>,
-    },
-}
-
-impl Prepared {
-    fn byte_values(&self) -> Option<&[Vec<u8>]> {
-        match &self.kind {
-            PreparedKind::Bytes(values) | PreparedKind::Fixed { values, .. } => Some(values),
-            PreparedKind::DictBytes { dict, .. } | PreparedKind::DictFixed { dict, .. } => {
-                Some(dict)
-            }
-            _ => None,
-        }
-    }
-
-    fn values<'a>(&'a self, refs: &'a [&'a [u8]]) -> ColumnValues<'a> {
-        match &self.kind {
-            PreparedKind::Bool(values) => ColumnValues::Bool(values),
-            PreparedKind::I32(values) => ColumnValues::I32(values),
-            PreparedKind::Date(values) => ColumnValues::Date(values),
-            PreparedKind::I64(values) => ColumnValues::I64(values),
-            PreparedKind::F32(values) => ColumnValues::F32(values),
-            PreparedKind::F64(values) => ColumnValues::F64(values),
-            PreparedKind::Bytes(_) => ColumnValues::Bytes(refs),
-            PreparedKind::Fixed { width, .. } => ColumnValues::Fixed {
-                width: *width,
-                values: refs,
-            },
-            PreparedKind::DictI32 { dict, ids } => ColumnValues::DictI32 {
-                dictionary: dict,
-                ids,
-            },
-            PreparedKind::DictI64 { dict, ids } => ColumnValues::DictI64 {
-                dictionary: dict,
-                ids,
-            },
-            PreparedKind::DictF32 { dict, ids } => ColumnValues::DictF32 {
-                dictionary: dict,
-                ids,
-            },
-            PreparedKind::DictF64 { dict, ids } => ColumnValues::DictF64 {
-                dictionary: dict,
-                ids,
-            },
-            PreparedKind::DictBytes { ids, .. } => ColumnValues::DictBytes {
-                dictionary: refs,
-                ids,
-            },
-            PreparedKind::DictFixed { width, ids, .. } => ColumnValues::DictFixed {
-                width: *width,
-                dictionary: refs,
-                ids,
-            },
-        }
-    }
-}
-
-fn schema_values<'a>(
-    schema: &'a SchemaCol,
-    i32s: &'a [i32],
-    i64s: &'a [i64],
-    f32s: &'a [f32],
-    f64s: &'a [f64],
-    bools: &'a [bool],
-    bytes: &'a [&'a [u8]],
-) -> ColumnValues<'a> {
-    match schema.physical {
-        0 => ColumnValues::Bool(bools),
-        1 if schema.date => ColumnValues::Date(i32s),
-        1 => ColumnValues::I32(i32s),
-        2 => ColumnValues::I64(i64s),
-        4 => ColumnValues::F32(f32s),
-        5 => ColumnValues::F64(f64s),
-        6 => ColumnValues::Bytes(bytes),
-        7 => ColumnValues::Fixed {
-            width: schema.type_length as u32,
-            values: bytes,
-        },
-        _ => ColumnValues::I64(i64s),
-    }
-}
-
-fn dict_values<'a>(
-    schema: &'a SchemaCol,
-    i32s: &'a [i32],
-    i64s: &'a [i64],
-    f32s: &'a [f32],
-    f64s: &'a [f64],
-    bytes: &'a [&'a [u8]],
-    ids: &'a [u32],
-) -> ColumnValues<'a> {
-    match schema.physical {
-        1 => ColumnValues::DictI32 {
-            dictionary: i32s,
-            ids,
-        },
-        2 => ColumnValues::DictI64 {
-            dictionary: i64s,
-            ids,
-        },
-        4 => ColumnValues::DictF32 {
-            dictionary: f32s,
-            ids,
-        },
-        5 => ColumnValues::DictF64 {
-            dictionary: f64s,
-            ids,
-        },
-        6 => ColumnValues::DictBytes {
-            dictionary: bytes,
-            ids,
-        },
-        7 => ColumnValues::DictFixed {
-            width: schema.type_length as u32,
-            dictionary: bytes,
-            ids,
-        },
-        _ => ColumnValues::I64(i64s),
-    }
-}
-
-fn estimate_value_bytes(values: &ColumnValues<'_>) -> usize {
-    match values {
-        ColumnValues::Bool(v) => v.len().div_ceil(8).saturating_add(16),
-        ColumnValues::I32(v) | ColumnValues::Date(v) | ColumnValues::DeltaI32(v) => {
-            v.len().saturating_mul(4)
-        }
-        ColumnValues::I64(v) | ColumnValues::DeltaI64(v) => v.len().saturating_mul(8),
-        ColumnValues::F32(v) => v.len().saturating_mul(4),
-        ColumnValues::F64(v) => v.len().saturating_mul(8),
-        ColumnValues::Bytes(v)
-        | ColumnValues::Fixed { values: v, .. }
-        | ColumnValues::DeltaLengthBytes(v)
-        | ColumnValues::DeltaBytes(v) => v
-            .iter()
-            .fold(16usize, |acc, value| acc.saturating_add(value.len() + 4)),
-        ColumnValues::DictI32 { dictionary, ids } => {
-            dictionary.len().saturating_mul(4) + ids.len().saturating_mul(4)
-        }
-        ColumnValues::DictI64 { dictionary, ids } => {
-            dictionary.len().saturating_mul(8) + ids.len().saturating_mul(4)
-        }
-        ColumnValues::DictF32 { dictionary, ids } => {
-            dictionary.len().saturating_mul(4) + ids.len().saturating_mul(4)
-        }
-        ColumnValues::DictF64 { dictionary, ids } => {
-            dictionary.len().saturating_mul(8) + ids.len().saturating_mul(4)
-        }
-        ColumnValues::DictBytes { dictionary, ids }
-        | ColumnValues::DictFixed {
-            dictionary, ids, ..
-        } => dictionary
-            .iter()
-            .fold(ids.len().saturating_mul(4), |acc, value| {
-                acc.saturating_add(value.len() + 4)
-            }),
-    }
-}
-
-fn accum_is_dict(accum: &TypedAccum) -> bool {
-    matches!(
-        accum,
-        TypedAccum::DictI32 { .. }
-            | TypedAccum::DictI64 { .. }
-            | TypedAccum::DictF32 { .. }
-            | TypedAccum::DictF64 { .. }
-            | TypedAccum::DictBytes { .. }
-            | TypedAccum::DictFixed { .. }
-    )
-}
-
-fn prepare_column(accum: &TypedAccum, schema: &SchemaCol, rows: usize) -> Result<Prepared, String> {
-    let present_of = |nulls: &[u8]| -> Result<Option<Vec<u8>>, String> {
-        if schema.optional {
-            if nulls.len() != rows {
-                return Err("null bitmap does not match the row count".to_string());
-            }
-            Ok(Some(present_bits(nulls)))
-        } else {
-            Ok(None)
-        }
-    };
-    let (present, kind) = match accum {
-        TypedAccum::Unset => return Err("parquet column received no values".to_string()),
-        TypedAccum::Bool { values, nulls } => {
-            (present_of(nulls)?, PreparedKind::Bool(values.clone()))
-        }
-        TypedAccum::I32 { values, nulls } => {
-            let kind = if schema.date {
-                PreparedKind::Date(values.clone())
-            } else {
-                PreparedKind::I32(values.clone())
-            };
-            (present_of(nulls)?, kind)
-        }
-        TypedAccum::I64 { values, nulls } => {
-            (present_of(nulls)?, PreparedKind::I64(values.clone()))
-        }
-        TypedAccum::F32 { values, nulls } => {
-            (present_of(nulls)?, PreparedKind::F32(values.clone()))
-        }
-        TypedAccum::F64 { values, nulls } => {
-            (present_of(nulls)?, PreparedKind::F64(values.clone()))
-        }
-        TypedAccum::Bytes { values, nulls } => {
-            (present_of(nulls)?, PreparedKind::Bytes(values.clone()))
-        }
-        TypedAccum::Fixed { values, nulls } => (
-            present_of(nulls)?,
-            PreparedKind::Fixed {
-                width: schema.type_length as u32,
-                values: values.clone(),
-            },
-        ),
-        TypedAccum::DictI32 { dict, ids, nulls } => {
-            let (dict, ids) = used_entries(dict, ids)?;
-            (present_of(nulls)?, PreparedKind::DictI32 { dict, ids })
-        }
-        TypedAccum::DictI64 { dict, ids, nulls } => {
-            let (dict, ids) = used_entries(dict, ids)?;
-            (present_of(nulls)?, PreparedKind::DictI64 { dict, ids })
-        }
-        TypedAccum::DictF32 { dict, ids, nulls } => {
-            let (dict, ids) = used_entries(dict, ids)?;
-            (present_of(nulls)?, PreparedKind::DictF32 { dict, ids })
-        }
-        TypedAccum::DictF64 { dict, ids, nulls } => {
-            let (dict, ids) = used_entries(dict, ids)?;
-            (present_of(nulls)?, PreparedKind::DictF64 { dict, ids })
-        }
-        TypedAccum::DictBytes { dict, ids, nulls } => {
-            let (dict, ids) = used_entries(dict, ids)?;
-            (present_of(nulls)?, PreparedKind::DictBytes { dict, ids })
-        }
-        TypedAccum::DictFixed { dict, ids, nulls } => {
-            let (dict, ids) = used_entries(dict, ids)?;
-            (
-                present_of(nulls)?,
-                PreparedKind::DictFixed {
-                    width: schema.type_length as u32,
-                    dict,
-                    ids,
-                },
-            )
-        }
-    };
-    Ok(Prepared { present, kind })
-}
-
-/// The dictionary entries `ids` use, in first-use order, and the ids renumbered to them. A
-/// row group holding a subset of a batch's rows (a filter's, or one partition's) would
-/// otherwise write the batch's whole dictionary.
-fn used_entries<T: Clone>(dict: &[T], ids: &[u32]) -> Result<(Vec<T>, Vec<u32>), String> {
-    let mut remap = vec![u32::MAX; dict.len()];
-    let mut used = Vec::new();
-    let mut renumbered = Vec::with_capacity(ids.len());
-    for &id in ids {
-        let slot = remap
-            .get_mut(id as usize)
-            .ok_or("dictionary id out of range")?;
-        if *slot == u32::MAX {
-            *slot = used.len() as u32;
-            used.push(dict[id as usize].clone());
-        }
-        renumbered.push(*slot);
-    }
-    Ok((used, renumbered))
-}
-
-fn present_bits(nulls: &[u8]) -> Vec<u8> {
-    let mut present = vec![0u8; nulls.len().div_ceil(8)];
-    for (row, flag) in nulls.iter().copied().enumerate() {
-        if flag != 0 {
-            present[row >> 3] |= 1 << (row & 7);
-        }
-    }
-    present
-}
-
-fn accum_compatible(
-    accum: &TypedAccum,
-    schema: &SchemaCol,
-    col: &WcolColumn<'_>,
-) -> Result<bool, String> {
-    if matches!(accum, TypedAccum::Unset) {
-        return Ok(true);
-    }
-    Ok(
-        std::mem::discriminant(&init_accum(schema, col)?) == std::mem::discriminant(accum)
-            && dict_matches(accum, col),
-    )
-}
-
-fn dict_matches(accum: &TypedAccum, col: &WcolColumn<'_>) -> bool {
-    let WcolColumn::DictId { dictionary, .. } = col else {
-        return true;
-    };
-    let entries = dictionary.as_entries();
-    match (accum, entries.kind()) {
-        (TypedAccum::DictI32 { dict, .. }, EntryKind::Int) => {
-            dict.len() == entries.len()
-                && dict
-                    .iter()
-                    .zip(ints(entries))
-                    .all(|(stored, src)| i64::from(*stored) == src)
-        }
-        (TypedAccum::DictI64 { dict, .. }, EntryKind::Int) => {
-            dict.len() == entries.len() && dict.iter().copied().eq(ints(entries))
-        }
-        (TypedAccum::DictF32 { dict, .. }, EntryKind::Float) => {
-            dict.len() == entries.len()
-                && dict
-                    .iter()
-                    .zip(floats(entries))
-                    .all(|(stored, src)| stored.to_bits() == (src as f32).to_bits())
-        }
-        (TypedAccum::DictF64 { dict, .. }, EntryKind::Float) => {
-            dict.len() == entries.len()
-                && dict
-                    .iter()
-                    .zip(floats(entries))
-                    .all(|(stored, src)| stored.to_bits() == src.to_bits())
-        }
-        (
-            TypedAccum::DictBytes { dict, .. } | TypedAccum::DictFixed { dict, .. },
-            EntryKind::Bytes,
-        ) => dict.len() == entries.len() && dict.iter().map(Vec::as_slice).eq(byte_arrays(entries)),
-        _ => false,
-    }
-}
-
-/// Each of `entries`' integers, in order; none if they are not integers.
-fn ints(entries: Entries<'_>) -> impl Iterator<Item = i64> + '_ {
-    (0..entries.len()).map_while(move |id| entries.int(id))
-}
-
-/// Each of `entries`' floats, in order; none if they are not floats.
-fn floats(entries: Entries<'_>) -> impl Iterator<Item = f64> + '_ {
-    (0..entries.len()).map_while(move |id| entries.float(id))
-}
-
-/// Each of `entries`' byte arrays, in order; none if they are numbers.
-fn byte_arrays(entries: Entries<'_>) -> impl Iterator<Item = &[u8]> + '_ {
-    (0..entries.len()).map_while(move |id| entries.bytes(id))
-}
-
-fn init_accum(schema: &SchemaCol, col: &WcolColumn<'_>) -> Result<TypedAccum, String> {
-    match col {
-        WcolColumn::I64 { .. } => match schema.physical {
-            0 => Ok(TypedAccum::Bool {
-                values: Vec::new(),
-                nulls: Vec::new(),
-            }),
-            1 => Ok(TypedAccum::I32 {
-                values: Vec::new(),
-                nulls: Vec::new(),
-            }),
-            2 => Ok(TypedAccum::I64 {
-                values: Vec::new(),
-                nulls: Vec::new(),
-            }),
-            _ => Err(format!(
-                "i64 batch column cannot be written as physical type {}",
-                schema.physical
-            )),
-        },
-        WcolColumn::F64 { .. } => match schema.physical {
-            4 => Ok(TypedAccum::F32 {
-                values: Vec::new(),
-                nulls: Vec::new(),
-            }),
-            5 => Ok(TypedAccum::F64 {
-                values: Vec::new(),
-                nulls: Vec::new(),
-            }),
-            _ => Err(format!(
-                "f64 batch column cannot be written as physical type {}",
-                schema.physical
-            )),
-        },
-        WcolColumn::Utf8 { .. } => match schema.physical {
-            6 => Ok(TypedAccum::Bytes {
-                values: Vec::new(),
-                nulls: Vec::new(),
-            }),
-            7 => Ok(TypedAccum::Fixed {
-                values: Vec::new(),
-                nulls: Vec::new(),
-            }),
-            _ => Err(format!(
-                "byte batch column cannot be written as physical type {}",
-                schema.physical
-            )),
-        },
-        WcolColumn::DictId { dictionary, .. } => {
-            match (dictionary.as_entries().kind(), schema.physical) {
-                (EntryKind::Int, 1) => {
-                    let mut dict = Vec::with_capacity(dictionary.entry_count());
-                    for value in ints(dictionary.as_entries()) {
-                        dict.push(
-                            i32::try_from(value).map_err(|_| {
-                                format!("dictionary value {value} does not fit INT32")
-                            })?,
-                        );
-                    }
-                    Ok(TypedAccum::DictI32 {
-                        dict,
-                        ids: Vec::new(),
-                        nulls: Vec::new(),
-                    })
-                }
-                (EntryKind::Int, 2) => Ok(TypedAccum::DictI64 {
-                    dict: ints(dictionary.as_entries()).collect(),
-                    ids: Vec::new(),
-                    nulls: Vec::new(),
-                }),
-                (EntryKind::Float, 4) => Ok(TypedAccum::DictF32 {
-                    dict: floats(dictionary.as_entries())
-                        .map(|value| value as f32)
-                        .collect(),
-                    ids: Vec::new(),
-                    nulls: Vec::new(),
-                }),
-                (EntryKind::Float, 5) => Ok(TypedAccum::DictF64 {
-                    dict: floats(dictionary.as_entries()).collect(),
-                    ids: Vec::new(),
-                    nulls: Vec::new(),
-                }),
-                (EntryKind::Bytes, 6) => Ok(TypedAccum::DictBytes {
-                    dict: byte_arrays(dictionary.as_entries())
-                        .map(<[u8]>::to_vec)
-                        .collect(),
-                    ids: Vec::new(),
-                    nulls: Vec::new(),
-                }),
-                (EntryKind::Bytes, 7) => {
-                    let dict: Vec<Vec<u8>> = byte_arrays(dictionary.as_entries())
-                        .map(<[u8]>::to_vec)
-                        .collect();
-                    let width = schema.type_length as usize;
-                    if dict.iter().any(|value| value.len() != width) {
-                        return Err(
-                            "dictionary entry length does not match FIXED_LEN_BYTE_ARRAY"
-                                .to_string(),
-                        );
-                    }
-                    Ok(TypedAccum::DictFixed {
-                        dict,
-                        ids: Vec::new(),
-                        nulls: Vec::new(),
-                    })
-                }
-                _ => Err("dictionary type does not match the parquet column".to_string()),
-            }
-        }
-    }
-}
-
-/// Append one cell. Returns the bytes a byte-array value now holds (zero otherwise).
-fn push_typed_cell(
-    accum: &mut TypedAccum,
-    schema: &SchemaCol,
-    col: &WcolColumn<'_>,
-    row: usize,
-) -> Result<usize, String> {
-    if matches!(accum, TypedAccum::Unset) {
-        *accum = init_accum(schema, col)?;
-    }
-    let (present, payload) = cell_payload(schema, col, row)?;
-    if !schema.optional && present == 0 {
-        return Err(format!("null in required column {}", schema.name));
-    }
-    match accum {
-        TypedAccum::Unset => unreachable!("column was initialized"),
-        TypedAccum::Bool { values, nulls } => {
-            note_null(schema, nulls, present);
-            if present != 0 {
-                values.push(payload.bool_value()?);
-            }
-        }
-        TypedAccum::I32 { values, nulls } => {
-            note_null(schema, nulls, present);
-            if present != 0 {
-                values.push(payload.i32_value()?);
-            }
-        }
-        TypedAccum::I64 { values, nulls } => {
-            note_null(schema, nulls, present);
-            if present != 0 {
-                values.push(payload.i64_value()?);
-            }
-        }
-        TypedAccum::F32 { values, nulls } => {
-            note_null(schema, nulls, present);
-            if present != 0 {
-                values.push(payload.f32_value()?);
-            }
-        }
-        TypedAccum::F64 { values, nulls } => {
-            note_null(schema, nulls, present);
-            if present != 0 {
-                values.push(payload.f64_value()?);
-            }
-        }
-        TypedAccum::Bytes { values, nulls } | TypedAccum::Fixed { values, nulls } => {
-            note_null(schema, nulls, present);
-            if present != 0 {
-                let value = payload.bytes_value()?;
-                let held = value.len() + std::mem::size_of::<Vec<u8>>();
-                values.push(value);
-                return Ok(held);
-            }
-        }
-        TypedAccum::DictI32 { ids, nulls, .. }
-        | TypedAccum::DictI64 { ids, nulls, .. }
-        | TypedAccum::DictF32 { ids, nulls, .. }
-        | TypedAccum::DictF64 { ids, nulls, .. }
-        | TypedAccum::DictBytes { ids, nulls, .. }
-        | TypedAccum::DictFixed { ids, nulls, .. } => {
-            note_null(schema, nulls, present);
-            if present != 0 {
-                ids.push(payload.dict_id()?);
-            }
-        }
-    }
-    Ok(0)
-}
-
-fn note_null(schema: &SchemaCol, nulls: &mut Vec<u8>, present: u8) {
-    if schema.optional {
-        nulls.push(present);
-    }
-}
-
-enum Payload {
-    Bool(bool),
-    I32(i32),
-    I64(i64),
-    F32(f32),
-    F64(f64),
-    Bytes(Vec<u8>),
-    Id(u32),
-    Missing,
-}
-
-impl Payload {
-    fn bool_value(self) -> Result<bool, String> {
-        match self {
-            Payload::Bool(value) => Ok(value),
-            _ => Err("expected a boolean value".to_string()),
-        }
-    }
-    fn i32_value(self) -> Result<i32, String> {
-        match self {
-            Payload::I32(value) => Ok(value),
-            _ => Err("expected an int32 value".to_string()),
-        }
-    }
-    fn i64_value(self) -> Result<i64, String> {
-        match self {
-            Payload::I64(value) => Ok(value),
-            _ => Err("expected an int64 value".to_string()),
-        }
-    }
-    fn f32_value(self) -> Result<f32, String> {
-        match self {
-            Payload::F32(value) => Ok(value),
-            _ => Err("expected a float value".to_string()),
-        }
-    }
-    fn f64_value(self) -> Result<f64, String> {
-        match self {
-            Payload::F64(value) => Ok(value),
-            _ => Err("expected a double value".to_string()),
-        }
-    }
-    fn bytes_value(self) -> Result<Vec<u8>, String> {
-        match self {
-            Payload::Bytes(value) => Ok(value),
-            _ => Err("expected a byte value".to_string()),
-        }
-    }
-    fn dict_id(self) -> Result<u32, String> {
-        match self {
-            Payload::Id(value) => Ok(value),
-            _ => Err("expected a dictionary id".to_string()),
-        }
-    }
-}
-
-fn cell_payload(
-    schema: &SchemaCol,
-    col: &WcolColumn<'_>,
-    row: usize,
-) -> Result<(u8, Payload), String> {
-    match col {
-        WcolColumn::I64 { values, nulls, .. } => {
-            let present = nulls.get(row).copied().unwrap_or(1);
-            if present == 0 {
-                return Ok((0, Payload::Missing));
-            }
-            let value = values.get(row);
-            let payload = match schema.physical {
-                0 => match value {
-                    0 => Payload::Bool(false),
-                    1 => Payload::Bool(true),
-                    _ => return Err(format!("boolean value {value} is not 0 or 1")),
-                },
-                1 => Payload::I32(
-                    i32::try_from(value)
-                        .map_err(|_| format!("value {value} does not fit INT32"))?,
-                ),
-                2 => Payload::I64(value),
-                _ => return Err("i64 value does not match the parquet column".to_string()),
-            };
-            Ok((1, payload))
-        }
-        WcolColumn::F64 { values, nulls, .. } => {
-            let present = nulls.get(row).copied().unwrap_or(1);
-            if present == 0 {
-                return Ok((0, Payload::Missing));
-            }
-            let value = values.get(row);
-            let payload = match schema.physical {
-                4 => Payload::F32(value as f32),
-                5 => Payload::F64(value),
-                _ => return Err("float value does not match the parquet column".to_string()),
-            };
-            Ok((1, payload))
-        }
-        WcolColumn::Utf8 {
-            offsets,
-            lengths,
-            bytes,
-            nulls,
-            ..
-        } => {
-            let present = nulls.get(row).copied().unwrap_or(1);
-            if present == 0 {
-                return Ok((0, Payload::Missing));
-            }
-            let value = utf8_span(offsets, *lengths, bytes, row).to_vec();
-            if schema.physical == 7 && value.len() != schema.type_length as usize {
-                return Err("value length does not match FIXED_LEN_BYTE_ARRAY".to_string());
-            }
-            Ok((1, Payload::Bytes(value)))
-        }
-        WcolColumn::DictId { ids, nulls, .. } => {
-            let present = nulls.get(row).copied().unwrap_or(1);
-            if present == 0 {
-                return Ok((0, Payload::Missing));
-            }
-            Ok((1, Payload::Id(ids[row])))
-        }
+/// Encode with `write` onto the end of `pending`, after any bytes not yet taken, in `room`
+/// bytes: how many it wrote, or none if they did not fit. A buffer apart and a copy out of it
+/// held each row group three times.
+fn queue(
+    pending: &mut Vec<u8>,
+    room: usize,
+    write: impl FnOnce(&mut [u8]) -> Result<usize, EncodeError>,
+) -> Result<Option<usize>, String> {
+    let queued = pending.len();
+    pending.resize(queued.saturating_add(room), 0);
+    let written = write(&mut pending[queued..]);
+    pending.truncate(queued + written.as_ref().map_or(0, |&len| len));
+    match written {
+        Ok(len) => Ok(Some(len)),
+        Err(EncodeError::OutputFull) => Ok(None),
+        Err(err) => Err(format!("parquet encode: {err:?}")),
     }
 }
 
@@ -1322,110 +699,75 @@ pub fn sink_columns(
         .collect()
 }
 
-/// Driving one file directly: for a sink that writes several (see `partitioned.rs`), and
-/// for the scan task. Bytes collect in the encoder until
-/// [`ParquetEncode::take_output`] moves them out.
-impl ParquetEncode {
-    /// Append the batch's selected rows, writing a row group when one fills.
-    pub fn push_rows(&mut self, batch: &OwnedWcolBatch) -> Result<(), String> {
-        if matches!(self.phase, Phase::NeedMagic) {
-            self.write_magic_once()?;
-        }
-        self.validate_batch(batch)?;
-        self.schema_checked = true;
-        self.append_typed(batch)
-    }
-
-    /// Write the rows held as a row group now, to release their memory.
-    pub fn write_held_rows(&mut self) -> Result<(), String> {
-        self.flush_typed()
-    }
-
-    /// Write the last row group and the footer.
-    pub fn finish_file(&mut self) -> Result<(), String> {
-        if matches!(self.phase, Phase::NeedMagic) {
-            self.write_magic_once()?;
-        }
-        if !matches!(self.phase, Phase::Done) {
-            self.write_footer_once()?;
-        }
-        Ok(())
-    }
-
-    /// Move the encoded bytes not yet taken onto the end of `out`.
-    pub fn take_output(&mut self, out: &mut Vec<u8>) {
-        let from = match self.copy {
-            CopyState::Active { cursor } => cursor,
-            CopyState::None => 0,
-        };
-        out.extend_from_slice(&self.pending[from.min(self.pending.len())..]);
-        // Freed rather than cleared: a sink with several files open would otherwise keep
-        // each one's largest row group allocated while it waits for rows.
-        self.pending = Vec::new();
-        self.copy = CopyState::None;
-    }
-
-    /// Bytes the held rows occupy: byte-array values and copied dictionaries as counted,
-    /// every other cell as 8.
-    pub fn held_bytes(&self) -> usize {
-        self.group
-            .value_bytes
-            .saturating_add(self.group.dict_bytes)
-            .saturating_add(self.group.rows.saturating_mul(self.schema.len() * 9))
-    }
-}
-
-/// Bytes a typed accumulator's copied dictionary holds, with each byte entry's overhead.
-fn dictionary_bytes(accum: &TypedAccum) -> usize {
-    match accum {
-        TypedAccum::DictI32 { dict, .. } => dict.len() * 4,
-        TypedAccum::DictI64 { dict, .. } => dict.len() * 8,
-        TypedAccum::DictF32 { dict, .. } => dict.len() * 4,
-        TypedAccum::DictF64 { dict, .. } => dict.len() * 8,
-        TypedAccum::DictBytes { dict, .. } | TypedAccum::DictFixed { dict, .. } => dict
-            .iter()
-            .map(|value| value.len() + std::mem::size_of::<Vec<u8>>())
-            .sum(),
-        _ => 0,
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{used_entries, ParquetEncode, ParquetEncodeConfig, ParquetSinkColumn, TypedAccum};
+    use super::*;
+
+    fn column(name: &str, optional: bool, physical: i32) -> ParquetSinkColumn {
+        ParquetSinkColumn {
+            name: name.into(),
+            optional,
+            physical,
+            type_length: 0,
+            date: false,
+        }
+    }
 
     /// One partition's rows use a few entries of their batch's dictionary; writing all of it
     /// made `partitionBy` files five times the size of an unpartitioned export.
     #[test]
     fn row_groups_keep_only_the_dictionary_entries_they_use() {
-        let dict = ["a", "b", "c", "d"];
-        assert_eq!(
-            used_entries(&dict, &[3, 1, 3]).unwrap(),
-            (vec!["d", "b"], vec![0, 1, 0])
-        );
-        assert!(used_entries(&dict, &[4]).is_err());
+        let schema = column("d", false, 6);
+        let chunk = |ids: &[u32]| {
+            let held = Held {
+                dictionary: Some(DictEntries::byte_arrays(&["a", "b", "c", "d"])),
+                ids: ids.to_vec(),
+                ..Held::new(&schema)
+            };
+            held.into_chunk(&schema)
+        };
+        let used = chunk(&[3, 1, 3]).unwrap();
+        assert_eq!(used.values.slices(), [b"d", b"b"]);
+        assert_eq!(used.ids, Some(vec![0, 1, 0]));
+        assert!(chunk(&[4]).is_err());
+    }
+
+    /// A row group's rows come from many batches: a batch's presence goes on from the bit the
+    /// last one ended at, and only rows with a value have one.
+    #[test]
+    fn presence_goes_on_from_one_batch_to_the_next() {
+        let schema = column("n", true, 2);
+        let mut held = Held::new(&schema);
+        let batch = WcolColumn::I64 {
+            column: 0,
+            values: wcol_data::IntValues::I64(&[0, 1, 2, 3, 4, 5, 6]),
+            nulls: &[1, 0, 1, 1, 0, 1, 1],
+        };
+        held.extend(&schema, &batch, &[0, 1, 2, 3, 4], 0).unwrap();
+        held.extend(&schema, &batch, &[5, 1, 6, 0, 4], 5).unwrap();
+        assert_eq!(held.present, [0b1010_1101, 0b01]);
+        assert!(matches!(held.values, Values::I64(values) if values == [0, 2, 3, 5, 6, 0]));
     }
 
     /// A shard export opens its sink when the reducer starts, long before its first row:
     /// a sink sized for a full 65,536-row group then held 7 MiB of a reducer's memory.
     #[test]
     fn opening_a_sink_reserves_no_row_group() {
-        let column = |name: &str, optional, physical| ParquetSinkColumn {
-            name: name.into(),
-            optional,
-            physical,
-            type_length: 0,
-            date: false,
-        };
         let sink = ParquetEncode::open_typed(
             vec![column("Title", true, 6), column("c", false, 2)],
             ParquetEncodeConfig::FULL_FILE,
         )
         .unwrap();
-        assert_eq!(sink.page_scratch.capacity(), 0);
-        assert!(sink
-            .typed
-            .iter()
-            .all(|accum| matches!(accum, TypedAccum::Unset)));
+        assert_eq!(sink.out.page_scratch.capacity(), 0);
+        for held in &sink.held {
+            assert_eq!((held.present.capacity(), held.ids.capacity()), (0, 0));
+            match &held.values {
+                Values::Bytes { ends, bytes } => {
+                    assert_eq!((ends.capacity(), bytes.capacity()), (0, 0));
+                }
+                Values::I64(values) => assert_eq!(values.capacity(), 0),
+                _ => panic!("the columns are text and INT64"),
+            }
+        }
     }
 }

@@ -1,14 +1,16 @@
 use super::*;
+use wcol_aggregate::{canonical_key_hash, frame, pack, schema, table};
 use wcol_data::catalog::{CatalogColumn, ColumnKind};
 use wcol_data::error::ErrorClass;
 use wcol_data::{encode_frame, FRAME_END};
 use wcol_exec::program::types::{AggExpr, AggKind};
 use wcol_exec::tasks::reduce::encode_program;
 use wcol_exec::tasks::reduce::program::{HashReducerProgram, SpillTarget};
+use wcol_exec::transport::port_budget::Slots;
 
-/// A reducer of COUNT(*) by an INT32 column, reading `inputs` scans.
-fn program(inputs: u32) -> Vec<u8> {
-    let region = CatalogColumn {
+/// The INT32 column the reducer groups by.
+fn region() -> CatalogColumn {
+    CatalogColumn {
         name: "RegionID".into(),
         kind: ColumnKind::Number,
         physical: 1,
@@ -17,16 +19,24 @@ fn program(inputs: u32) -> Vec<u8> {
         max_def: 1,
         max_rep: 0,
         null_free: false,
-    };
+    }
+}
+
+fn count_star() -> AggExpr {
+    AggExpr {
+        kind: AggKind::CountStar,
+        column: None,
+        offset: 0,
+    }
+}
+
+/// A reducer of COUNT(*) by [`region`], reading `inputs` scans.
+fn program(inputs: u32) -> Vec<u8> {
     encode_program(&HashReducerProgram {
         producer_count: inputs,
-        catalog: vec![region],
+        catalog: vec![region()],
         group_by: vec![0],
-        aggregates: vec![AggExpr {
-            kind: AggKind::CountStar,
-            column: None,
-            offset: 0,
-        }],
+        aggregates: vec![count_star()],
         skip: 0,
         fetch: None,
         cut: wcol_aggregate::Cut::None,
@@ -42,6 +52,38 @@ fn ended() -> Vec<u8> {
     let mut wire = vec![0; 64];
     let len = encode_frame(FRAME_END, 0, &[], &mut wire).unwrap();
     wire.truncate(len);
+    wire
+}
+
+/// A scan edge that carried `groups` groups of one row each, and its end.
+fn scanned(groups: i64) -> Vec<u8> {
+    const FRAME_GROUPS: usize = 1_000;
+    let schema = wcol_exec::tasks::reduce::schema(&[0], &[count_star()], &[region()]).unwrap();
+    let packing = schema.packing();
+    let mut key = vec![0; schema.max_key_bytes()];
+    let mut out = vec![0; wcol_aggregate::stream::MAX_FRAME];
+    let mut wire = Vec::new();
+    for regions in (0..groups).collect::<Vec<_>>().chunks(FRAME_GROUPS) {
+        let (mut key_offsets, mut keys, mut hashes) = (vec![0], Vec::new(), Vec::new());
+        for &region in regions {
+            let len = schema::put_key(&schema, &[schema::Part::Int(region)], &mut key).unwrap();
+            let at = keys.len();
+            keys.resize(at + packing.stored_len(&pack::CANONICAL, &key[..len]), 0);
+            packing.store(&pack::CANONICAL, &key[..len], &mut keys[at..]);
+            key_offsets.push(keys.len() as u32);
+            hashes.push(canonical_key_hash(&schema, &key[..len]));
+        }
+        let batch = table::Batch {
+            key_offsets: &key_offsets,
+            keys: &keys,
+            hashes: &hashes,
+            rows: &[1; FRAME_GROUPS][..regions.len()],
+            sketches: &[],
+        };
+        let len = frame::encode(&mut out, &schema, frame::Label::NONE, 0, batch);
+        wire.extend_from_slice(&out[..len]);
+    }
+    wire.extend(ended());
     wire
 }
 
@@ -184,10 +226,19 @@ impl Write for Gone {
     }
 }
 
+/// The reducer has more output than its edge's two buffers hold, so it is still waiting for
+/// the reader when the reader leaves. With less it may have finished by then, which is no failure.
 #[test]
 fn an_output_reader_that_leaves_fails_the_reducer() {
-    let state = started(1);
-    assert_eq!(put(&state, 0, &mut &ended()[..]), 200);
+    let edge = scanned(20_000);
+    let reduced = || {
+        let state = started(1);
+        assert_eq!(put(&state, 0, &mut &edge[..]), 200);
+        state
+    };
+    let output = read_output(&reduced()).unwrap();
+    assert!(output.len() > 2 * Slots::for_ports(1, 1).output);
+    let state = reduced();
     let Reply::Stream(send) = call(&state, Method::Get, "/output", &mut io::empty()) else {
         panic!("no output stream");
     };

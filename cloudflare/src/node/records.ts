@@ -18,10 +18,6 @@ export function progressObjectKey(jobId: string, attempt: number, taskId: number
   return `_jobs/${jobId}/a${attempt}/t${taskId}-progress.json`;
 }
 
-export function admitObjectKey(jobId: string, attempt: number, taskId: number): string {
-  return `_jobs/${jobId}/a${attempt}/t${taskId}-admit.json`;
-}
-
 export async function recordTaskError(
   env: R2Env,
   jobId: string,

@@ -128,7 +128,7 @@ export async function runProgram(options: RunProgramOptions): Promise<TaskTiming
     chunks,
     closePort,
     onActivity,
-    onYield,
+    background,
     inputLatch,
     onPoolReady,
     onResidentReady,
@@ -187,7 +187,6 @@ export async function runProgram(options: RunProgramOptions): Promise<TaskTiming
   // `onActivity` renews the node lease and beats on the coordinator (`node.ts` `progress`).
   const heartbeat = async (): Promise<void> => {
     yieldCount += 1;
-    onYield?.();
     isolatePeak.observe();
     publishProgress({
       pollIterations: lastProgress?.pollIterations ?? 0,
@@ -248,10 +247,6 @@ export async function runProgram(options: RunProgramOptions): Promise<TaskTiming
       },
     });
     spillDiag = stats.spillDiag;
-    // Progress writes are throttled: the last record may not have been written yet.
-    if (lastProgress) {
-      await writeIsolateProgress(env, params.jobId, params.executionAttempt, params.taskId, lastProgress);
-    }
     outcome = "ok";
     const profile = pool?.stats().profile;
     return {
@@ -267,10 +262,6 @@ export async function runProgram(options: RunProgramOptions): Promise<TaskTiming
       spillDiag: stats.spillDiag,
     };
   } catch (error) {
-    if (lastProgress) {
-      await writeIsolateProgress(env, params.jobId, params.executionAttempt, params.taskId, lastProgress)
-        .catch(() => undefined);
-    }
     await recordTaskError(env, params.jobId, params.executionAttempt, params.taskId, params.slot, "runProgram", error);
     throw error;
   } finally {
@@ -299,21 +290,24 @@ export async function runProgram(options: RunProgramOptions): Promise<TaskTiming
       isolatePeak: isolatePeak.peak(),
     }));
     // One record per task, success or failure: the coordinator folds the
-    // ingest/finish split into the job's stage timeline.
-    await writeTaskTiming(env, params, {
-      slots: [params.slot],
-      outcome,
-      startedAt,
-      inputsEndedAt: pool?.inputsEndedAt(),
-      endedAt: Date.now(),
-      wasmLoadMs,
-      writeWaitMs,
-      yieldCount,
-      spillRuns: lastProgress?.spillRuns ?? 0,
-      sourceReads: poolStats?.profile.reads,
-      sourceReadBytes: poolStats?.profile.readBytes,
-      spillIo: spillDiag?.io,
-    }).catch(() => undefined);
+    // ingest/finish split into the job's stage timeline. The task's output does not wait for it.
+    background(
+      writeTaskTiming(env, params, {
+        slots: [params.slot],
+        outcome,
+        startedAt,
+        inputsEndedAt: pool?.inputsEndedAt(),
+        endedAt: Date.now(),
+        wasmLoadMs,
+        writeWaitMs,
+        yieldCount,
+        spillRuns: lastProgress?.spillRuns ?? 0,
+        wasmMemoryBytes: wasm.memory.buffer.byteLength,
+        sourceReads: poolStats?.profile.reads,
+        sourceReadBytes: poolStats?.profile.readBytes,
+        spillIo: spillDiag?.io,
+      }).catch(() => undefined),
+    );
   }
 }
 

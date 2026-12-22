@@ -50,8 +50,6 @@ test("partial reduce: a sealed absent input waits for the open one", async () =>
   const pool = createStreamPool({
     inputs: 2,
     outputs: 1,
-    inputSize: 64 * 1024,
-    outputSize: 64 * 1024,
     wasm: await instantiateNodeWasm(),
     graph: { program: await reducerOfTwoScans() },
   });

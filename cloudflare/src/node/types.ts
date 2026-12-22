@@ -196,7 +196,11 @@ export type RunProgramOptions = {
   closePort?: (port: number) => void | Promise<void>;
   onActivity?: () => void;
   onFailure?: (error: unknown) => void;
-  onYield?: () => void;
+  /**
+   * Keep the object in memory until a diagnostic write lands. The task does not wait for it,
+   * and it does not hold the node (`PrepareReducerOnNodeOptions.waitUntil` does).
+   */
+  background: (write: Promise<unknown>) => void;
   inputLatch?: PoolInputLatch;
   onPoolReady?: (pool: StreamPool) => void;
   onResidentReady?: (graph: import("../../../src/runtime/host/resident-graph.ts").ResidentGraph) => void;
@@ -224,6 +228,7 @@ export type PrepareReducerOnNodeOptions = {
   holder: HashIngressHolder;
   durableObjectId: string;
   waitUntil: (promise: Promise<unknown>) => void;
+  background: RunProgramOptions["background"];
   hooks?: NodeRunHooks;
 };
 
@@ -231,6 +236,7 @@ export type RunResidentTaskOnNodeOptions = {
   env: GraphTaskEnv;
   wasm: import("./session.ts").NodeWasm;
   params: RunTaskParams;
+  background: RunProgramOptions["background"];
   onActivity?: () => void;
   rpcAt?: number;
 };
@@ -298,6 +304,8 @@ export type TaskTimingRecord = {
   writeWaitMs: number;
   yieldCount: number;
   spillRuns: number;
+  /** The task's largest Wasm memory: linear memory never shrinks. */
+  wasmMemoryBytes: number;
   /** Source range reads (a scan's R2 GETs of the input) and their bytes. */
   sourceReads?: number;
   sourceReadBytes?: number;

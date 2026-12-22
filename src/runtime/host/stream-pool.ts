@@ -22,22 +22,16 @@ const SPILL_OP_GROW = 8;
  */
 export type SourceReadAt = (source: number, offset: number, length: number) => Uint8Array | Promise<Uint8Array>;
 
-/**
- * What the pool runs: the echo driver (tests), or a graph program. `budgetShare`: tasks
- * sharing this isolate's memory, this one included (1 when alone). A hash reducer flushes
- * its groups at that fraction of the planned budget.
- */
-type PoolProgram =
-  | { echo: true; graph?: never }
-  | { echo?: never; graph: { program: Uint8Array; budgetShare?: number } };
-
-export type CreateStreamPoolOptions = PoolProgram & {
+export type CreateStreamPoolOptions = {
+  /**
+   * The program the pool runs. `budgetShare`: tasks sharing this isolate's memory, this one
+   * included (1 when alone). A hash reducer flushes its groups at that fraction of the planned
+   * budget.
+   */
+  graph: { program: Uint8Array; budgetShare?: number };
+  /** Ingress and egress mailboxes; Rust sizes them by their counts (`port_budget.rs`). */
   inputs: number;
-  /** Slot size in KiB (each ingress mailbox). */
-  inputSize: number;
   outputs: number;
-  /** Slot size in KiB (each egress mailbox). */
-  outputSize: number;
   wasm: PoolWasm;
   /** Input bytes leave the host's `edges` count here, once copied into Wasm. */
   hostBytes?: HostBytes;
@@ -113,15 +107,14 @@ function viewAt(memory: WebAssembly.Memory, ptr: number, len: number): Uint8Arra
 }
 
 /** Open the pool's Wasm session. The program is copied in for the open only: Rust keeps its own. */
-function openPool(options: CreateStreamPoolOptions, inputSize: number, outputSize: number): number {
+function openPool(options: CreateStreamPoolOptions): number {
   const { wasm, inputs, outputs } = options;
-  if (!options.graph) return wasm.wcs_sp_open_echo(inputs, outputs, inputSize, outputSize);
   const { program, budgetShare = 1 } = options.graph;
   const ptr = wasm.wcs_alloc(program.byteLength);
   if (!ptr) throw new Error(`wcs_alloc failed for a ${program.byteLength}-byte program`);
   try {
     viewAt(wasm.memory, ptr, program.byteLength).set(program);
-    return wasm.wcs_sp_open_graph(ptr, program.byteLength, inputs, outputs, inputSize, outputSize, budgetShare);
+    return wasm.wcs_sp_open_graph(ptr, program.byteLength, inputs, outputs, budgetShare);
   } finally {
     wasm.wcs_dealloc(ptr, program.byteLength);
   }
@@ -135,7 +128,7 @@ type WaitEntry = {
 };
 
 export function createStreamPool(options: CreateStreamPoolOptions): StreamPool {
-  const { inputs, inputSize, outputs, outputSize, wasm } = options;
+  const { inputs, outputs, wasm } = options;
   if (inputs > MAX_INPUT_PORTS || outputs > MAX_OUTPUT_PORTS || (inputs === 0 && outputs === 0)) {
     throw new RangeError(
       `stream pool expects 0–${MAX_INPUT_PORTS} inputs, 0–${MAX_OUTPUT_PORTS} outputs, at least one port total`,
@@ -146,8 +139,7 @@ export function createStreamPool(options: CreateStreamPoolOptions): StreamPool {
     options.yieldToEventLoop ??
     (() => new Promise<void>((resolve) => setTimeout(resolve, 0)));
 
-  const slotBytes = inputSize * 1024;
-  let handle = openPool(options, inputSize, outputSize);
+  let handle = openPool(options);
   if (!handle) {
     const error = wasmLastError(wasm, "no reason recorded");
     throw new WcolError(error.errorClass, `wcs_sp_open failed: ${error.message}`);
@@ -257,7 +249,7 @@ export function createStreamPool(options: CreateStreamPoolOptions): StreamPool {
     return new WcolError(errorClassOfCode(wasm.wcs_sp_error_class(handle)), message);
   };
 
-  const inputFree = (port: number): boolean => wasm.wcs_sp_in_free(handle, port) === 1;
+  const inputFree = (port: number): boolean => wasm.wcs_sp_in_free(handle, port) > 0;
 
   const notifyWaiters = (): void => {
     for (let i = waits.length - 1; i >= 0; i--) {
@@ -566,7 +558,7 @@ export function createStreamPool(options: CreateStreamPoolOptions): StreamPool {
       async write(chunk) {
         for (let offset = 0; offset < chunk.byteLength; ) {
           await waitWhen(() => inputFree(port));
-          const n = Math.min(slotBytes, chunk.byteLength - offset);
+          const n = Math.min(wasm.wcs_sp_in_free(handle, port), chunk.byteLength - offset);
           const ptr = wasm.wcs_sp_in_ptr(handle, port);
           if (!ptr) throw new Error(`missing input slot ${port}`);
           viewAt(wasm.memory, ptr, n).set(chunk.subarray(offset, offset + n));

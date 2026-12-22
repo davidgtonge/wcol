@@ -262,6 +262,13 @@ export class WcolNode extends DurableObject {
   }
 
   /**
+   * Run a diagnostic write on past the task that made it. Unlike `persist` it does not hold the
+   * node; it holds this object in memory (`durable_object_io_tasks_prevent_eviction`), so the
+   * write lands after the task's output, and the job, have ended.
+   */
+  private readonly background = (write: Promise<unknown>): void => this.nodeState.waitUntil(write);
+
+  /**
    * The lease alarm only backstops a hung node. `allowUnconfirmed` lets the RPC reply
    * without waiting for that storage write to be confirmed (the output gate).
    */
@@ -323,6 +330,7 @@ export class WcolNode extends DurableObject {
         wasm: this.wasm,
         params,
         rpcAt: Date.now(),
+        background: this.background,
         onActivity: this.progress(execution, params.heartbeatMs),
       });
       let loadMemory: ResidentMemorySample;
@@ -424,6 +432,7 @@ export class WcolNode extends DurableObject {
         env: this.nodeEnv,
         wasm: this.wasm,
         params,
+        background: this.background,
         onActivity: this.progress(execution, params.heartbeatMs),
       });
     } finally {
@@ -457,6 +466,7 @@ export class WcolNode extends DurableObject {
         holder: this.hashIngress,
         durableObjectId: this.nodeState.id.toString(),
         waitUntil: (promise) => this.persist(execution.id, promise),
+        background: this.background,
         hooks: {
           onActivity: this.progress(execution, params.heartbeatMs),
           onFailure: (error) => this.noteFailure(execution, error),

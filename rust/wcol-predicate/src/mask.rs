@@ -4,12 +4,20 @@
 /// Build one mask word from at most 32 values. Writes the word once.
 #[inline]
 pub fn filter_word<T: Copy>(values: &[T], predicate: impl Fn(T) -> bool) -> u32 {
-    debug_assert!(values.len() <= 32);
-    let mut bits = 0u32;
-    for (i, &v) in values.iter().enumerate() {
-        bits |= u32::from(predicate(v)) << i;
+    #[inline(always)]
+    fn pack<T: Copy>(values: &[T], predicate: impl Fn(T) -> bool) -> u32 {
+        let mut bits = 0u32;
+        for (i, &v) in values.iter().enumerate() {
+            bits |= u32::from(predicate(v)) << i;
+        }
+        bits
     }
-    bits
+    debug_assert!(values.len() <= 32);
+    // A whole word's length is known as this compiles, so its loop is unrolled into lanes.
+    match <&[T; 32]>::try_from(values) {
+        Ok(block) => pack(block, predicate),
+        Err(_) => pack(values, predicate),
+    }
 }
 
 /// AND `bits` onto mask word `word_idx`.

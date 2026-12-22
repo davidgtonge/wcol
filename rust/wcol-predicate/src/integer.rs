@@ -26,9 +26,9 @@ pub enum IntPred {
 
 /// Whether `v` is within `lo..=hi`: both bounds tested without a branch, so a loop over values
 /// tests them in vector lanes. [`IntPred::test`] is too large to inline into such a loop, so a
-/// caller testing many values against a range matches it once and calls this.
+/// caller testing many values against a range matches it once and calls this, at the values' width.
 #[inline(always)]
-pub fn in_range(lo: i64, hi: i64, v: i64) -> bool {
+pub fn in_range<T: PartialOrd>(lo: T, hi: T, v: T) -> bool {
     (lo <= v) & (v <= hi)
 }
 

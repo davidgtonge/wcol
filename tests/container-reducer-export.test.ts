@@ -65,42 +65,52 @@ function nativeContainer(spillDir: string) {
 }
 
 /** A container reducer object: its container, alarm and `waitUntil`, with `OUTPUT` for exports. */
-function containerReducer(spillDir: string, output: MemoryR2SpillBucket): WcolReducer {
+function containerReducer(container: ReturnType<typeof nativeContainer>, output: MemoryR2SpillBucket): WcolReducer {
   const state = {
-    container: nativeContainer(spillDir),
+    container,
     storage: { async setAlarm() {}, async deleteAlarm() {} },
     waitUntil() {},
   };
   return new WcolReducer(state as unknown as DurableObjectState, { OUTPUT: output } as unknown as ConstructorParameters<typeof WcolReducer>[1]);
 }
 
-/** `sql`'s Parquet export over the hits subset, with each reducer in a container. */
-async function exportWithContainers(sql: string, output: MemoryR2SpillBucket, spillRoot: string): Promise<ObjectPart[]> {
-  const fd = fs.openSync(parquet, "r");
-  const readAt = async (offset: number, length: number) => {
+type ReadAt = (offset: number, length: number) => Promise<Uint8Array>;
+
+function hitsReader(fd: number): ReadAt {
+  return async (offset, length) => {
     const out = new Uint8Array(length);
     fs.readSync(fd, out, 0, length, offset);
     return out;
   };
+}
+
+/** `sql`'s Parquet export over the hits subset, by two hash reducers. */
+async function exportGraph(sql: string, readAt: ReadAt): Promise<Graph> {
+  const size = fs.statSync(parquet).size;
+  const planned = planJob(await instantiateCoordinatorWasm(), {
+    body: JSON.stringify({
+      sources: { hits: { key: "http://example.invalid/hits.parquet" } },
+      sql,
+      output: { format: "parquet", bucket: "output", prefix: "out/" },
+      hashReducers: 2,
+    }),
+    footers: [{ fileSize: size, footer: await readParquetFooter(readAt, size) }],
+    maxNodes: 4,
+    minBytesPerNode: 1,
+    batchRows: 4096,
+    hashReducers: 2,
+  });
+  if (planned.kind !== "parquet" || planned.graph.kind !== "graph") throw new Error("expected a Parquet graph");
+  return planned.graph;
+}
+
+/** Run `sql`'s export with each reducer in a container. */
+async function exportWithContainers(sql: string, output: MemoryR2SpillBucket, spillRoot: string): Promise<ObjectPart[]> {
+  const fd = fs.openSync(parquet, "r");
+  const readAt = hitsReader(fd);
   try {
     const node = await instantiateNodeWasm();
-    const coordinator = await instantiateCoordinatorWasm();
-    const size = fs.statSync(parquet).size;
-    const planned = planJob(coordinator, {
-      body: JSON.stringify({
-        sources: { hits: { key: "http://example.invalid/hits.parquet" } },
-        sql,
-        output: { format: "parquet", bucket: "output", prefix: "out/" },
-        hashReducers: 2,
-      }),
-      footers: [{ fileSize: size, footer: await readParquetFooter(readAt, size) }],
-      maxNodes: 4,
-      minBytesPerNode: 1,
-      batchRows: 4096,
-      hashReducers: 2,
-    });
-    if (planned.kind !== "parquet" || planned.graph.kind !== "graph") throw new Error("expected a Parquet graph");
-    const graph: Graph = planned.graph;
+    const graph = await exportGraph(sql, readAt);
     const nextUnit = localWork(graph.tasks);
     const ready = new Map<number, { promise: Promise<PreparedTask>; resolve: (r: PreparedTask) => void }>();
     const reducerFor = (taskId: number) => {
@@ -116,7 +126,7 @@ async function exportWithContainers(sql: string, output: MemoryR2SpillBucket, sp
     const containers: GraphRemote = {
       prepareTask: async (task, expectedScans, out) => {
         if (out.kind !== "export") throw new Error("every reducer of a Parquet export exports");
-        const reducer = containerReducer(path.join(spillRoot, String(task.taskId)), output);
+        const reducer = containerReducer(nativeContainer(path.join(spillRoot, String(task.taskId))), output);
         const attempt = { jobId: "job", executionAttempt: 1 };
         const handle = await reducer.prepareReducer({
           ...attempt,
@@ -206,6 +216,44 @@ describe("container reducer exports", { skip: (!fs.existsSync(reducerBin) && "bu
       assert.equal(Number(differing.getRows()[0]![0]), 0, "the exported groups are DuckDB's");
       assert.ok(Number(rows.getRows()[0]![0]) > 0);
     } finally {
+      fs.rmSync(spillRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("answer an abort with the reducer's own failure, before and after its output says it broke", { timeout: 60_000 }, async () => {
+    const spillRoot = fs.mkdtempSync(path.join(os.tmpdir(), "wcol-container-failure-"));
+    const fd = fs.openSync(parquet, "r");
+    try {
+      const graph = await exportGraph("SELECT UserID, COUNT(*) AS c FROM hits GROUP BY UserID", hitsReader(fd));
+      const reducers = new Set(graph.edges.filter((edge) => edge.partition !== undefined).map((edge) => edge.to));
+      const task = graph.tasks.find((one) => reducers.has(one.id))!;
+      const expectedScans = graph.edges.filter((edge) => edge.to === task.id).length;
+      const attempt = { jobId: "job", executionAttempt: 1 };
+      for (const readFirst of [false, true]) {
+        const container = nativeContainer(spillRoot);
+        const reducer = containerReducer(container, createMemoryR2SpillBucket());
+        const handle = await reducer.prepareReducer({
+          ...attempt,
+          deployId: "",
+          heartbeatMs: 60_000,
+          taskId: task.id,
+          slot: task.slot,
+          program: task.program,
+          sources: [],
+          expectedScans,
+        });
+        const garbage = new Blob([new Uint8Array(4096).fill(7)]).stream() as ReadableStream<Uint8Array>;
+        // The reducer may fail while the edge is still being sent, or after.
+        await reducer.acceptScanEdge({ ...attempt, scanTaskId: -1, scanIndex: 0, partition: 0, stream: garbage }).catch(() => undefined);
+        const running = async () => (await (await container.getTcpPort().fetch("http://reducer/status")).text()).startsWith("running");
+        while (await running()) await new Promise((resolve) => setTimeout(resolve, 10));
+        if (readFirst) await assert.rejects(new Response(handle.body).arrayBuffer(), /container reducer: /);
+        const failure = await reducer.abortHashAttempt({ ...attempt, error: "a scan's edge broke" });
+        assert.match(failure?.error ?? "", /^container reducer: task 0: /);
+        assert.equal(failure?.errorClass, "bug");
+      }
+    } finally {
+      fs.closeSync(fd);
       fs.rmSync(spillRoot, { recursive: true, force: true });
     }
   });

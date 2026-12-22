@@ -10,9 +10,10 @@
 //! - `POST /absent/{i}`: scan `i` finished without opening this partition.
 //! - Each port takes one `PUT /input/{i}` or one `POST /absent/{i}`; a second gets 409.
 //! - `GET /output`: the reducer's output stream, written from the buffers it publishes; ends
-//!   once the reducer's status is final.
-//! - `GET /status`: `running` (with each open port), `ok ...` or `error: ...`; the host checks
-//!   it once output ends.
+//!   once the reducer's status is final, also when the reducer failed: only the status says so.
+//! - `GET /status`: `running` (with each open port), `ok ...` or `error CLASS: ...`, `CLASS` the
+//!   failure's [`ErrorClass::code`](wcol_data::error::ErrorClass::code); the host checks it once
+//!   output ends. A `POST /start` that fails answers the same.
 //! - `GET /progress`: the reducer's passes so far that made progress, moving data or serving
 //!   spill ([`Events::passes`]); the host beats for the reducer while it rises.
 //! - `POST /stop`: exit now; the container stops with the process.
@@ -32,6 +33,7 @@ use wcol::run_native::{
     alone, outside, run_threads, Event, Events, Here, Item, NativeError, NativeRun, Receiving,
     Ring, Sending, Threads,
 };
+use wcol_data::error::WcolError;
 use wcol_exec::transport::stream_pool::MAX_STREAM_INPUT_PORTS;
 
 #[global_allocator]
@@ -54,7 +56,7 @@ enum Status {
     Idle,
     Running,
     Done(String),
-    Failed(String),
+    Failed(WcolError),
 }
 
 /// The transport's half of one of the reducer's edges, the doorbell the reducer's end rings,
@@ -231,9 +233,9 @@ fn start(state: &Arc<State>, url: &str, body: &mut dyn Read) -> Reply {
     }
     match open_job(state, inputs, body) {
         Ok(()) => text(200, "started"),
-        Err((code, message)) => {
-            state.settle(Status::Failed(message.clone()));
-            text(code, &message)
+        Err((code, error)) => {
+            state.settle(Status::Failed(error));
+            text(code, &status_text(state))
         }
     }
 }
@@ -241,10 +243,11 @@ fn start(state: &Arc<State>, url: &str, body: &mut dyn Read) -> Reply {
 /// Prepare the reducer alone, with `inputs` input ports and one output, and run it on its own
 /// thread. The budget is unbounded: the planner sized the reducer's table for the container,
 /// and every growth is granted.
-fn open_job(state: &Arc<State>, inputs: u32, body: &mut dyn Read) -> Result<(), (u16, String)> {
+fn open_job(state: &Arc<State>, inputs: u32, body: &mut dyn Read) -> Result<(), (u16, WcolError)> {
+    let host = |code: u16, why: String| (code, NativeError::Host(why).into());
     let mut program = Vec::new();
     body.read_to_end(&mut program)
-        .map_err(|e| (400, format!("program body: {e}")))?;
+        .map_err(|e| host(400, format!("program body: {e}")))?;
     // One doorbell for each input port, by port, then the output's.
     let (rings, mut bells): (Vec<_>, Vec<_>) = (0..=inputs).map(|_| sync_channel(1)).unzip();
     let ring = |here: Here, port: u32| -> Ring {
@@ -258,8 +261,8 @@ fn open_job(state: &Arc<State>, inputs: u32, body: &mut dyn Read) -> Result<(), 
             let _ = bell.try_send(());
         })
     };
-    let reducer = alone(&program, inputs, 1, u64::MAX, THREADS.into(), ring)
-        .map_err(|e| (400, e.to_string()))?;
+    let reducer =
+        alone(&program, inputs, 1, u64::MAX, THREADS.into(), ring).map_err(|e| (400, e.into()))?;
     drop(rings);
     // Each crossing end may wake the reducer until it is released: its end sent or taken.
     let ends = inputs as usize + 1;
@@ -285,10 +288,10 @@ fn open_job(state: &Arc<State>, inputs: u32, body: &mut dyn Read) -> Result<(), 
             let ran = run_threads(prepared, &[], THREADS, Some(outside));
             state.settle(match ran {
                 Ok(run) => Status::Done(report(&run)),
-                Err(e) => Status::Failed(e.to_string()),
+                Err(e) => Status::Failed(e.into()),
             });
         })
-        .map_err(|e| (500, format!("starting the reducer: {e}")))?;
+        .map_err(|e| host(500, format!("starting the reducer: {e}")))?;
     Ok(())
 }
 
@@ -335,10 +338,11 @@ fn claim(state: &State, port: Option<usize>) -> Result<Claimed, Reply> {
     })
 }
 
-/// Why an edge's request stopped short of its end.
+/// Why a request stopped short of its edge's end.
 enum Broken {
-    /// Its body failed to read: the edge ends unended, which fails the reducer.
-    Body(io::Error),
+    /// Its connection failed, which fails the reducer: a scan's stream ends unended, or the
+    /// output's reader is gone.
+    Client(io::Error),
     /// The reducer stopped, or refused what the edge sent.
     Reducer(String),
 }
@@ -355,7 +359,7 @@ impl Claimed {
         self.stat().set(PortState::Opened);
         match self.receive(body) {
             Ok(()) => text(200, "ok"),
-            Err(Broken::Body(e)) => {
+            Err(Broken::Client(e)) => {
                 let error = format!("scan edge {} closed before it ended: {e}", self.port);
                 self.edge.events.send(Event::Fail(NativeError::Closed {
                     process: self.port as u32,
@@ -374,7 +378,7 @@ impl Claimed {
         loop {
             let mut buf = self.free().map_err(Broken::Reducer)?;
             self.stat().set(PortState::Receiving);
-            let len = fill(body, &mut buf).map_err(Broken::Body)?;
+            let len = fill(body, &mut buf).map_err(Broken::Client)?;
             let ended = len < buf.len();
             if len > 0 {
                 self.stat().bytes.fetch_add(len as u64, Ordering::Relaxed);
@@ -441,28 +445,35 @@ fn output(state: &Arc<State>) -> Reply {
     };
     let state = Arc::clone(state);
     Reply::Stream(Box::new(move |out: &mut dyn Write| {
-        send(&edge, out)?;
+        let sent = send(&edge, out);
+        if let Err(Broken::Client(e)) = &sent {
+            let why = format!("the output's reader closed before it ended: {e}");
+            edge.events.send(Event::Fail(NativeError::Host(why)));
+        }
         // The host reads the status once the output ends: it must be final by then.
         state.settled();
-        Ok(())
+        match sent {
+            Err(Broken::Client(e)) => Err(e),
+            // A reducer that failed ends its output too: the status says why, a cut one nothing.
+            Ok(()) | Err(Broken::Reducer(_)) => Ok(()),
+        }
     }))
 }
 
 /// Write each buffer the reducer publishes as it comes, and give it back, until its end.
-fn send(edge: &Far<Sending>, out: &mut dyn Write) -> io::Result<()> {
-    let broken = |e: String| io::Error::new(io::ErrorKind::BrokenPipe, e);
+fn send(edge: &Far<Sending>, out: &mut dyn Write) -> Result<(), Broken> {
     loop {
-        match edge.half.next().map_err(broken)? {
+        match edge.half.next().map_err(Broken::Reducer)? {
             Some(Item::Published(buf, len)) => {
-                out.write_all(&buf[..len])?;
-                edge.half.give_back(buf).map_err(broken)?;
+                out.write_all(&buf[..len]).map_err(Broken::Client)?;
+                edge.half.give_back(buf).map_err(Broken::Reducer)?;
                 edge.events.send(Event::Wake(TASK));
             }
             Some(Item::End | Item::Absent) => {
                 edge.events.send(Event::Release);
                 return Ok(());
             }
-            None => edge.bell.recv().map_err(|_| broken(stopped()))?,
+            None => (edge.bell.recv()).map_err(|_| Broken::Reducer(stopped()))?,
         }
     }
 }
@@ -497,7 +508,7 @@ fn status_text(state: &State) -> String {
                 })
         }
         Status::Done(report) => format!("ok {report}"),
-        Status::Failed(error) => format!("error: {error}"),
+        Status::Failed(error) => format!("error {}: {error}", error.class().code()),
     }
 }
 

@@ -82,9 +82,9 @@ fn set_operation<'a>(query: &mut Written<'a>, ctes: &Ctes<'a>) -> Result<(), Pla
         .ok_or(PlanError::Unsupported(
             "an INTERSECT or EXCEPT but of grouped queries of one source that select their keys",
         ))?;
-    let wrapper = std::mem::replace(query, fused);
-    query.from.with = wrapper.from.with;
-    (query.order_by, query.offset, query.limit) = (wrapper.order_by, wrapper.offset, wrapper.limit);
+    // The set operation's own clauses, its WITH, ORDER BY and LIMIT, stay.
+    (query.select, query.from.source) = (fused.select, fused.from.source);
+    (query.where_, query.group_by, query.having) = (fused.where_, fused.group_by, fused.having);
     Ok(())
 }
 
@@ -271,7 +271,7 @@ fn semi_join<'a>(query: &mut Written<'a>, ctes: &Ctes<'a>) -> Result<(), PlanErr
         rest.where_ = conjunction(others.map(|(_, conjunct)| conjunct.clone()).collect());
         let mut uncut = rest.clone();
         (uncut.offset, uncut.limit, uncut.from.with) = (None, None, Vec::new());
-        let grouped = Branch::of(&uncut);
+        let grouped = Branch::of(uncut);
         let reads = grouped.is_none();
         let Some(left) = grouped.or_else(|| branch_read(&rest.from.source, ctes)) else {
             continue;
@@ -437,7 +437,7 @@ fn exists_branch<'a>(
         group_by: exprs,
         ..inner.clone()
     };
-    let branch = Branch::of(&grouped)?;
+    let branch = Branch::of(grouped)?;
     let keys = branch.keys.clone();
     Some((branch, keys))
 }
@@ -594,8 +594,8 @@ fn reduced<'a>(
     );
     let keys = grouped_by(inner.clone(), key.clone());
     let parts = vec![
-        (Branch::of(&rows)?, Keep::Present),
-        (Branch::of(&keys)?, Keep::Present),
+        (Branch::of(rows)?, Keep::Present),
+        (Branch::of(keys)?, Keep::Present),
     ];
     fuse(parts, Nulls::Unmatched).map(|(fused, _)| fused)
 }
@@ -649,19 +649,32 @@ fn derived(query: Written<'_>) -> Source<'_> {
     }
 }
 
-/// `query` as a branch: itself, or the columns it selects by name of the grouped query it reads.
+/// `query` as a branch: itself, or the columns it selects by name of the grouped query it reads,
+/// in no order, as fusion reads them as a set.
 fn branch_through<'a>(query: &Written<'a>, ctes: &Ctes<'a>) -> Option<Branch<'a>> {
-    if let Some(branch) = Branch::of(query) {
+    if let Some(branch) = Branch::of(query.clone()) {
         return Some(branch);
     }
-    let clauses = query.where_.is_some() || !query.group_by.is_empty() || query.having.is_some();
-    let cut = query.limit.is_some() || query.offset.is_some();
-    if clauses || cut || query.distinct || !query.from.with.is_empty() {
+    let Query {
+        distinct,
+        select,
+        from,
+        alias,
+        where_,
+        group_by,
+        having,
+        order_by: _,
+        offset,
+        limit,
+    } = query;
+    let clauses = where_.is_some() || !group_by.is_empty() || having.is_some();
+    let cut = limit.is_some() || offset.is_some();
+    if clauses || cut || *distinct || !from.with.is_empty() {
         return None;
     }
-    let mut branch = branch_read(&query.from.source, ctes)?;
-    let name = query.alias.or(source_name(&query.from.source))?;
-    let select = (query.select.iter())
+    let mut branch = branch_read(&from.source, ctes)?;
+    let name = alias.or(source_name(&from.source))?;
+    let select = (select.iter())
         .map(|item| {
             let column = column_of(&item.expr, name)?;
             let expr = output_expr(&branch, column)?;
@@ -696,7 +709,7 @@ fn resolve<'s, 'a>(source: &'s Source<'a>, ctes: &'s Ctes<'a>) -> Option<&'s Wri
 /// The query `source` reads as a branch, for its reader to read in its place: `None` where the
 /// branch's own source would be another there ([`hidden`]).
 fn branch_read<'a>(source: &Source<'a>, ctes: &Ctes<'a>) -> Option<Branch<'a>> {
-    let branch = Branch::of(resolve(source, ctes)?)?;
+    let branch = Branch::of(resolve(source, ctes)?.clone())?;
     (!hidden(source, ctes)).then_some(branch)
 }
 

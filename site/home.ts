@@ -51,7 +51,7 @@ ${[
     "How we measured",
   ),
   point(
-    `${speedup.toFixed(1)}× as fast as DuckDB`,
+    `${speedup.toFixed(1)} times faster than DuckDB`,
     `ClickBench's 43 queries over 100 million rows took ${totalSeconds(x86, "wcolMs")}. DuckDB took ${totalSeconds(x86, "duckdbMs")} on the same machine.`,
     "/benchmarks/",
     "Every query",

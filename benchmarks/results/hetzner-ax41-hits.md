@@ -1,4 +1,4 @@
-**Do not compare core counts in this section.** The disk appears to have changed speed partway through this run, so times on 1 and 2 cores and times on 4 and 6 are not alike where queries spill. Engines within one configuration can still be compared, because they took turns.
+**Do not compare core counts in this section.** The disk appears to have changed speed partway through this run, so times on 1 and 2 cores and times on 4 and 6 are not alike where queries spill. Engines within one configuration can still be compared, because they took turns. The [Scaling page](https://wcol.dev/scaling/#cores) has the run of 22 December, whose core counts can be compared.
 
 The grid is one run, hetzner-ax41-2026-12-20T21-26 (7 h 48 min): WCOL a289c3b6 (main), DuckDB 2.0.1 and ClickHouse
 26.12.2.9, the release `setup.sh` and `cold-bench.yml` pin. Each ran on 1, 2, 4 and 6 physical cores, one engine thread a

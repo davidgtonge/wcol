@@ -88,7 +88,8 @@ Three memories are recorded, distinct:
 
 Spill: the peak size of the spill directory (polled), and the bytes the engine's processes wrote
 to storage (`/proc/<pid>/io`), per try. The bytes read back cannot be told apart from reads of the
-data file, so they are not recorded.
+data file, so they are not recorded. WCOL's temporary files have had no name since 44ed0eda, so its
+peak reads as zero from that build on: compare the bytes written instead.
 
 The engine's own spill counters (schema 2, `engine_spill_*`): for WCOL, given `--wcol-bench`, one
 more run of each query that ran, after its tries and untimed, through `native_bench` from the same
@@ -173,7 +174,8 @@ and draws, for each, from the records alone (`scripts/matrix/charts.ts`):
 - **A**, time against memory limit, per engine, a panel for each CPU count;
 - **B**, time against CPUs, at the three memories measured at the most CPU counts. Do not compare
   core counts on the grid of 20-21 December 2026: the disk appears to have changed speed partway
-  through that run. Engines within one configuration can still be compared;
+  through that run. Engines within one configuration can still be compared. The run of 22 December
+  2026 on the [Scaling page](https://wcol.dev/scaling/#cores) used `--seed`, and its core counts can be;
 - **C**, a heatmap per engine of each query's hot time by memory, on one colour scale;
 - **D**, WCOL's speedup over each engine (geometric mean of the other's time over WCOL's, each plus
   ClickBench's 10 ms), over the whole workload where both completed every query, else over the

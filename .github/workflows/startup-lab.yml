@@ -38,7 +38,9 @@ jobs:
           tar -xzf "$LAB/duckdb.tar.gz" -C "$LAB"
           wait %1
       - uses: Swatinem/rust-cache@v2
-        with: { workspaces: rust, shared-key: startup-lab-${{ matrix.arch }} }
+        with:
+          workspaces: rust
+          shared-key: startup-lab-${{ matrix.arch }}
       # scripts/startup-lab/refs: `<name> <git ref>` a line, each built as native_run, and main's
       # with the phase marks (marks.py).
       - name: Build
@@ -65,4 +67,6 @@ jobs:
           for name in $(cut -d' ' -f1 scripts/startup-lab/refs); do echo "## $name"; python3 scripts/startup-lab/phases.py "$LAB/bins/marks-$name" "$DATA" 40; done | tee "$LAB/out/phases.txt"
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}
-        with: { name: "startup-${{ matrix.arch }}", path: lab/out/*.txt }
+        with:
+          name: startup-${{ matrix.arch }}
+          path: lab/out/*.txt

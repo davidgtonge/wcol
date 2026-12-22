@@ -458,13 +458,21 @@ fn sums_plus_a_small_constant_are_exact_at_the_integer_limits() {
 }
 
 /// A larger integer is added in the column's type, and a row past it fails the scan, as
-/// before sums shared a column's SUM and COUNT.
+/// before sums shared a column's SUM and COUNT; a value computed of the sums fails past
+/// `i128`. Either is the data's fault, not the engine's.
 #[test]
-fn a_sum_plus_a_larger_constant_fails_past_its_columns_width() {
+fn a_value_past_its_types_width_fails_as_bad_input() {
     let file = std::fs::read(fixture_path(LIMITS)).unwrap();
-    for sql in [
-        "SELECT SUM(b + 1000) AS a FROM t",
-        "SELECT g, SUM(b - 129) AS a FROM t GROUP BY g",
+    for (sql, why) in [
+        ("SELECT SUM(b + 1000) AS a FROM t", "overflows its type"),
+        (
+            "SELECT g, SUM(b - 129) AS a FROM t GROUP BY g",
+            "overflows its type",
+        ),
+        (
+            "SELECT SUM(b) * SUM(b) * SUM(b) AS a FROM t WHERE b > 0",
+            "Overflow",
+        ),
     ] {
         let Ok(JobPlan::Json { exec, .. }) = plan(&json_body(sql, ""), &[&file], 1, 1024) else {
             panic!("{sql}: expected a json plan");
@@ -476,8 +484,9 @@ fn a_sum_plus_a_larger_constant_fails_past_its_columns_width() {
             u64::MAX,
             |_| Vec::new(),
         );
-        let err = format!("{:?}", run.err());
-        assert!(err.contains("overflows its type"), "{sql}: {err}");
+        let err = run.err().expect(sql);
+        assert_eq!(err.class(), ErrorClass::BadInput, "{sql}: {err}");
+        assert!(err.to_string().contains(why), "{sql}: {err}");
     }
 }
 

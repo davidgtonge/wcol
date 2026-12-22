@@ -393,7 +393,9 @@ fn a_top_k_short_of_room_holds_its_batch_until_its_host_grants_more() {
         assert!(plan.extra_bytes > 0);
         assert!(output.holding());
         if !granted {
-            assert!(output.room.answer(false).unwrap_err().contains("refused"));
+            // The host's memory is short, not the engine wrong.
+            let error = output.room.answer(false).unwrap_err();
+            assert_eq!(error.class(), ErrorClass::Refused, "{error}");
             continue;
         }
         output.room.answer(true).unwrap();
@@ -453,7 +455,9 @@ fn a_rows_output_asks_room_for_a_batch_s_text_before_it_copies_it() {
         assert!(output.holding());
         assert_eq!(output.sink.pending_port(), None, "nothing is copied yet");
         if !granted {
-            assert!(output.room.answer(false).unwrap_err().contains("refused"));
+            // The host's memory is short, not the engine wrong.
+            let error = output.room.answer(false).unwrap_err();
+            assert_eq!(error.class(), ErrorClass::Refused, "{error}");
             continue;
         }
         output.room.answer(true).unwrap();

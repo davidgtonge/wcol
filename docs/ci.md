@@ -129,16 +129,18 @@ RUNS=5 THREADS=4 BUDGET_GIB=12 KILL_GIB=13 MIN_FREE_GIB=5 \
 
 ## `native host`
 
-The native host's own tests (`cargo test -p wcol --lib --bin native_run`), on macOS and Windows.
-`check` runs them on Linux with the rest. Windows leaves out what `native_run` does not use
-(`rust/wcol/src/lib.rs`).
+The native host's own tests (`cargo test -p wcol --lib --bin native_run`), on Windows, which
+leaves out what `native_run` does not use (`rust/wcol/src/lib.rs`). `check` runs them on Linux
+with the rest. macOS runs them only as a release is built (below), as GitHub is often short of
+macOS runners.
 
 ## Release binaries
 
 `.github/workflows/release.yml` builds `native_run` for Linux (x86-64 and arm64), macOS (Apple
 silicon) and Windows (x86-64), and attaches the archives and their SHA-256 sums to a release that
 exists already. x86-64 builds need AVX2. Nothing is published unless every platform gives the
-same answers to ClickBench's queries on the 500k sample. Run it by hand after tagging:
+same answers to ClickBench's queries on the 500k sample, and the native host's tests pass on
+macOS. Run it by hand after tagging:
 
 ```bash
 gh workflow run release.yml -f tag=v0.1.1

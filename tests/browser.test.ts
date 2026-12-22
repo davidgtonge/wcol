@@ -109,6 +109,24 @@ test("a warm query of a URL reads no footer, until its file changes", async () =
   }
 });
 
+// Node's fetch has no HTTP cache to wait on, so this checks what a browser is asked for.
+test("a URL's range reads skip the browser's HTTP cache, which would send them one at a time", async () => {
+  const served = await listening(rangeServer([{ prefix: "/", dir: path.dirname(SAMPLE) }]));
+  const { fetch } = globalThis;
+  const caches: (RequestCache | undefined)[] = [];
+  globalThis.fetch = (input, init) => {
+    caches.push(init?.cache);
+    return fetch(input, init);
+  };
+  try {
+    await (await urlSource(`${served.url}/${path.basename(SAMPLE)}`)).read(0, 4);
+  } finally {
+    globalThis.fetch = fetch;
+    await served.close();
+  }
+  assert.deepEqual(caches, ["no-store", "no-store"]);
+});
+
 test("a URL source says what its server lacks", async () => {
   const bytes = Buffer.from("PAR1 a stand-in for a Parquet file PAR1");
   // Answers every request whole, as a server without range support does.

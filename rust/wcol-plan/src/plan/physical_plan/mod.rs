@@ -33,8 +33,6 @@ pub enum PlanError {
     DuplicateTable(String),
     #[error("duplicate object id {0}")]
     DuplicateObject(String),
-    #[error("table {0} has no row groups")]
-    NoRowGroups(String),
     #[error("table {table} is missing column {column} of row group {row_group} in {object}")]
     MissingColumn {
         table: String,

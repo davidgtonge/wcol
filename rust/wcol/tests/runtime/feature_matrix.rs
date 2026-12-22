@@ -97,9 +97,8 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
     ),
     ("NULLS FIRST and NULLS LAST", &["O11", "O12"]),
     (
-        "a CTE or derived table the footer answers, which writes no table to read, or of no \
-         rows, which has no row group to scan",
-        &["S65", "S70"],
+        "a CTE or derived table the footer answers, which writes no table to read",
+        &["S70"],
     ),
     (
         "joins, set operations, PIVOT, UNNEST, recursive CTEs, EXISTS and correlated subqueries",
@@ -142,32 +141,32 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
         "randomized ClickBench queries that read a CTE or derived table that groups or limits its \
          rows (multi-stage aggregation), besides scalar expressions",
         &[
-            "Ra032", "Ra057", "Ra073", "Rb042", "Rb082", "Rb099",
+            "Ra032", "Ra057", "Ra073", "Rb042", "Rb099",
         ],
     ),
     (
-        "randomized ClickBench queries with windows beside another gap (a step of no rows, || or \
-         an expression over aggregates), besides the above",
+        "randomized ClickBench queries with windows beside another gap (|| or an expression over \
+         aggregates), besides the above",
         &[
-            "Ra033", "Rb031", "Rb044", "Rb079",
+            "Ra033", "Rb044",
         ],
     ),
     (
         "randomized ClickBench queries with joins, or IN, EXISTS or scalar subqueries, besides the \
          above",
         &[
-            "Ra001", "Ra003", "Ra004", "Ra009", "Ra011", "Ra013", "Ra015", "Ra021", "Ra029",
-            "Ra036", "Ra046", "Ra053", "Ra056", "Ra058", "Ra062", "Ra067", "Ra071", "Ra074",
+            "Ra001", "Ra003", "Ra004", "Ra009", "Ra011", "Ra015", "Ra021", "Ra029",
+            "Ra046", "Ra053", "Ra056", "Ra058", "Ra062", "Ra067", "Ra071", "Ra074",
             "Ra076", "Ra079", "Ra080", "Ra087", "Ra091", "Rb001", "Rb005",
-            "Rb008", "Rb009", "Rb013", "Rb018", "Rb019", "Rb022", "Rb027", "Rb030", "Rb033",
-            "Rb034", "Rb048", "Rb054", "Rb058", "Rb069", "Rb075", "Rb076", "Rb086", "Rb095",
+            "Rb008", "Rb009", "Rb018", "Rb019", "Rb022", "Rb027", "Rb030", "Rb033",
+            "Rb058", "Rb069", "Rb075", "Rb076", "Rb086", "Rb095",
         ],
     ),
     (
         "randomized ClickBench queries with UNION, INTERSECT or EXCEPT, besides the above",
         &[
             "Ra010", "Ra012", "Ra025", "Ra050", "Ra066", "Ra082", "Ra088", "Ra098", "Rb003",
-            "Rb007", "Rb012", "Rb029", "Rb040", "Rb056", "Rb067", "Rb087", "Rb092", "Rb098",
+            "Rb007", "Rb029", "Rb040", "Rb056", "Rb067", "Rb087", "Rb098",
         ],
     ),
     (
@@ -204,9 +203,9 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
         "randomized ClickBench queries, Rc001 on, with an expression WCOL does not \
          compute, or a CTE or derived table that holds a TIMESTAMP",
         &[
-            "Rc018", "Rc041", "Rc049", "Rc072", "Rc074", "Rc078", "Rc088", "Rd002", "Rd005",
-            "Rd020", "Rd027", "Rd046", "Rd049", "Rd058", "Rd091", "Rd099", "Re010", "Re015",
-            "Re073", "Re078", "Re080", "Re092", "Re093", "Re098",
+            "Rc002", "Rc018", "Rc041", "Rc049", "Rc072", "Rc074", "Rc078", "Rc088", "Rd002",
+            "Rd005", "Rd020", "Rd027", "Rd046", "Rd049", "Rd058", "Rd066", "Rd091", "Rd099",
+            "Re010", "Re015", "Re037", "Re073", "Re078", "Re080", "Re092", "Re093", "Re098",
         ],
     ),
     (
@@ -215,15 +214,6 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
         &[
             "Rc011", "Rc019", "Rc027", "Rc034", "Rc080", "Rd030", "Re012", "Re019", "Re021",
             "Re027", "Re034", "Re042",
-        ],
-    ),
-    (
-        "randomized ClickBench queries, Rc001 on, with a CTE or derived table of no rows \
-         on the sample, which has no row group to scan",
-        &[
-            "Rc002", "Rc009", "Rc024", "Rc042", "Rc056", "Rc082", "Rd003", "Rd010", "Rd013",
-            "Rd016", "Rd033", "Rd047", "Rd055", "Rd066", "Rd073", "Rd076", "Re018", "Re023",
-            "Re037", "Re061", "Re063", "Re065",
         ],
     ),
 ];

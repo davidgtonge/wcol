@@ -124,8 +124,7 @@ fn bounds<'a>(query: &Written<'a>) -> Vec<Bound<'a>> {
 }
 
 /// `conjunct` as a column's bound: `rn <= 3`, `rn < 4`, `rn = 3`, either way round, or `rn
-/// BETWEEN 2 AND 3`. At least 1, which a partition's first row has: a step that writes no rows
-/// is refused.
+/// BETWEEN 2 AND 3`. At least 1, which a partition's first row has.
 fn bound<'a>(conjunct: &Expr<'a>) -> Option<Bound<'a>> {
     let (left, op, right) = match conjunct {
         Expr::Compare { op, left, right } if matches!(**left, Expr::Int(_)) => {

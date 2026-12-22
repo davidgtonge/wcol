@@ -19,7 +19,7 @@ pub(super) fn resolve(
     metadata: &ParquetMetadataCatalog,
 ) -> Result<Vec<Unit>, PlanError> {
     let table = find_table(metadata, &plan.table)?;
-    let mut objects = table.objects.clone();
+    let mut objects: Vec<&ParquetObject> = table.objects.iter().collect();
     objects.sort_by(|left, right| left.object_id.cmp(&right.object_id));
     if let Some(pair) = objects
         .windows(2)
@@ -27,21 +27,13 @@ pub(super) fn resolve(
     {
         return Err(PlanError::DuplicateObject(pair[0].object_id.clone()));
     }
-    let groups: Vec<(&ParquetObject, u32, Vec<&ChunkMeta>)> = objects
+    let groups: Vec<(&ParquetObject, &[ChunkMeta])> = objects
         .iter()
-        .flat_map(|object| {
-            let mut groups: BTreeMap<u32, Vec<&ChunkMeta>> = BTreeMap::new();
-            for chunk in &object.chunks {
-                groups.entry(chunk.row_group).or_default().push(chunk);
-            }
-            groups
-                .into_iter()
-                .map(move |(row_group, chunks)| (object, row_group, chunks))
-        })
+        .flat_map(|&object| object.row_groups().map(move |chunks| (object, chunks)))
         .collect();
     let mut kept: Vec<_> = groups
         .iter()
-        .filter(|(_, _, chunks)| !no_row_can_pass(&plan.filter, chunks))
+        .filter(|(_, chunks)| !no_row_can_pass(&plan.filter, chunks))
         .collect();
     if kept.is_empty() {
         // Every row group was pruned. Keep one so the plan still has a scan, and the query
@@ -56,9 +48,7 @@ pub(super) fn resolve(
             .collect());
     }
     kept.into_iter()
-        .map(|(object, row_group, chunks)| {
-            row_group_unit(plan, metadata, object, *row_group, chunks)
-        })
+        .map(|(object, chunks)| row_group_unit(plan, metadata, object, chunks))
         .collect()
 }
 
@@ -96,7 +86,7 @@ fn no_rows(
 /// No row of the row group whose `chunks` these are can pass every predicate, by the footer
 /// bounds of the columns they test ([`Predicate::may_pass_int_range`]): an OR, none of its
 /// branches.
-pub(super) fn no_row_can_pass(predicates: &[Predicate], chunks: &[&ChunkMeta]) -> bool {
+pub(super) fn no_row_can_pass(predicates: &[Predicate], chunks: &[ChunkMeta]) -> bool {
     predicates.iter().any(|predicate| {
         if let Predicate::Or(branches) = predicate {
             return branches
@@ -112,14 +102,16 @@ pub(super) fn no_row_can_pass(predicates: &[Predicate], chunks: &[&ChunkMeta]) -
     })
 }
 
+/// The unit of the row group of `object` whose chunks are `chunks`.
 pub(super) fn row_group_unit(
     plan: &WcolLogicalPlan,
     metadata: &ParquetMetadataCatalog,
     object: &ParquetObject,
-    row_group: u32,
-    chunks: &[&ChunkMeta],
+    chunks: &[ChunkMeta],
 ) -> Result<Unit, PlanError> {
-    let rows = chunks[0].rows;
+    let ChunkMeta {
+        row_group, rows, ..
+    } = chunks[0];
     if chunks.iter().any(|chunk| chunk.rows != rows) {
         return Err(PlanError::InconsistentRows {
             object: object.object_id.clone(),

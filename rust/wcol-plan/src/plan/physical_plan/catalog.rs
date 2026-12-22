@@ -37,7 +37,16 @@ pub(crate) fn int_range(min: Option<i64>, max: Option<i64>) -> Option<(i64, i64)
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ParquetObject {
     pub object_id: String,
+    /// In the footer's order: by row group.
     pub chunks: Vec<ChunkMeta>,
+}
+
+impl ParquetObject {
+    /// Each row group's chunks, of which it has at least one.
+    pub(super) fn row_groups(&self) -> impl Iterator<Item = &[ChunkMeta]> {
+        self.chunks
+            .chunk_by(|left, right| left.row_group == right.row_group)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

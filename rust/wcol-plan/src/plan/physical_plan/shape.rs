@@ -227,17 +227,11 @@ pub(super) fn metadata_answer(
         return Ok(None);
     }
     let table = find_table(metadata, &plan.table)?;
-    let mut rows = 0u64;
-    for object in &table.objects {
-        let mut seen = BTreeMap::<u32, u64>::new();
-        for chunk in &object.chunks {
-            seen.entry(chunk.row_group).or_insert(chunk.rows);
-        }
-        for count in seen.values() {
-            rows = rows.checked_add(*count).ok_or(PlanError::Overflow)?;
-        }
-    }
-    let rows = i64::try_from(rows).map_err(|_| PlanError::Overflow)?;
+    let rows = (table.objects.iter())
+        .flat_map(ParquetObject::row_groups)
+        .try_fold(0u64, |rows, chunks| rows.checked_add(chunks[0].rows))
+        .and_then(|rows| i64::try_from(rows).ok())
+        .ok_or(PlanError::Overflow)?;
     let mut values = Vec::with_capacity(agg.aggregates.len());
     for aggregate in &agg.aggregates {
         let value = match (aggregate.kind, aggregate.column, aggregate.offset) {

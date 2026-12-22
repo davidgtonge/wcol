@@ -22,8 +22,6 @@ use crate::tasks::scan::task::Action;
 const READ_BYTES: u64 = 256 * 1024;
 /// Reads asked of the host and not yet written out: each holds up to [`READ_BYTES`].
 const READS_HELD: usize = 2;
-/// The largest footer the copy builds.
-const FOOTER_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Read {
@@ -227,9 +225,7 @@ fn footer(program: &PageCopyProgram) -> Result<Vec<u8>, String> {
                 out.truncate(len);
                 return Ok(out);
             }
-            Err(EncodeError::OutputFull) if out.len() < FOOTER_BYTES => {
-                out.resize(out.len() * 2, 0);
-            }
+            Err(EncodeError::OutputFull) => out.resize(out.len() * 2, 0),
             Err(err) => return Err(format!("page copy footer: {err:?}")),
         }
     }
@@ -354,6 +350,16 @@ mod tests {
                 [(0, 4, 10), (1, 100, long), (1, 100 + READ_BYTES, 5)]
             );
         }
+    }
+
+    /// A joined export of many wide shards: its footer passes 8 MiB.
+    #[test]
+    fn a_footer_is_as_long_as_its_row_groups_need() {
+        let mut program = program();
+        program.row_groups = vec![program.row_groups[0].clone(); 250_000];
+        let footer = footer(&program).unwrap();
+        assert!(footer.len() > 8 << 20, "{} bytes", footer.len());
+        assert!(footer.ends_with(b"PAR1"));
     }
 
     #[test]

@@ -22,6 +22,7 @@ mod walk;
 pub use ast::*;
 pub use inline::{inline, subquery, Answer, Inlined, Nesting, Value};
 use lexer::*;
+pub use lower::one_value;
 use parser::*;
 pub use unnest::unnest;
 

@@ -110,19 +110,9 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
         &["F12", "F12b", "F31", "F31b", "F31c", "F31d"],
     ),
     (
-        "randomized ClickBench queries of scalar expressions alone: || over aggregates, and a \
-         float in CASE",
-        &["Rb074"],
-    ),
-    (
         "randomized ClickBench queries that read a CTE or derived table that groups or limits its \
          rows (multi-stage aggregation), besides scalar expressions",
-        &["Ra032", "Ra057", "Rb042", "Rb099"],
-    ),
-    (
-        "randomized ClickBench queries with windows beside another gap (|| or an expression over \
-         aggregates), besides the above",
-        &["Ra033", "Rb044"],
+        &["Ra032", "Rb042"],
     ),
     (
         "randomized ClickBench queries with joins, or IN, EXISTS or scalar subqueries, \
@@ -168,10 +158,7 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
     (
         "randomized ClickBench queries, Rc001 on, with an expression WCOL does not compute, \
          or a CTE or derived table that holds a TIMESTAMP",
-        &[
-            "Rc002", "Rc074", "Rd005", "Rd020", "Rd046", "Rd066", "Re010", "Re015", "Re080",
-            "Re092",
-        ],
+        &["Rc002", "Rd005", "Rd020", "Re010"],
     ),
     (
         "randomized ClickBench queries, Rc001 on, with a window function WCOL does not \

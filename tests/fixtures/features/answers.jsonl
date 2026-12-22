@@ -158,6 +158,18 @@
 {"id":"E426","ordered":true,"rows":[[1,2.5,3,2],[2,null,null,null],[3,7.5,2,8],[4,10,5,10],[5,null,null,null],[6,15,4,15],[7,17.5,0,18],[8,2.5,3,2]]}
 {"id":"E427","ordered":true,"rows":[[1,"apple:a","a10"],[2,"Banana:b",null],[3,null,"a30"],[4,null,null],[5,":b",null],[6,"apple:c","c60"],[7,null,null],[8,"naïve café:a","a10"]]}
 {"id":"E428","ordered":true,"rows":[[1,"1.5"],[2,"2.5"],[3,null],[4,"0.0"],[5,"nan"],[6,"1e+300"],[7,"-1.0"],[8,"2.5"]]}
+{"id":"E431","ordered":true,"rows":[["a","many",50],["b","none",2],["c",null,60],[null,null,110]]}
+{"id":"E432","ordered":true,"rows":[["",0,"",1],["Banana",6,"BANANA",1],["apple",5,"APPLE",2],["cherry pie",10,"CHERRY PIE",1],["naïve café",10,"NAÏVE CAFÉ",1],["Äpfel",5,"ÄPFEL",1],[null,null,null,1]]}
+{"id":"E433","ordered":true,"rows":[["a:3:50","apple-naïve café"],["c:1:60","apple-apple"],[null,"-Banana"],[null,"cherry pie-Äpfel"]]}
+{"id":"E434","ordered":true,"rows":[[1,181,"2020-01-02 00:00:00"],[2,1416,"1999-12-31 00:00:00"]]}
+{"id":"E435","ordered":true,"rows":[["a",3],["b",2],["c",1]]}
+{"id":"E436","ordered":true,"rows":[["b",2,"bx",2],["a",0,"ax",1],["c",0,"cx",1]]}
+{"id":"E437","rows":[[2,-2,null],[5,-2,null],[8,-2,10],[1,-1,10]]}
+{"id":"E438","ordered":true,"rows":[["a",17,1,6],["b",null,null,3],["c",60,4,3],[null,55,5,5]]}
+{"id":"E439","ordered":true,"rows":[["a","apple","apple"],["b","Banana","Banana"],[null,"cherry pie","cherry pie"]]}
+{"id":"E440","rows":[["none","none",null]]}
+{"id":"E441","ordered":true,"rows":[[1,493,493],[10,23234,88929],[100,10836,410576]]}
+{"id":"E442","rows":[["a",4,1],["b",3,2],["c",2,3]]}
 {"id":"A01","rows":[[500000]]}
 {"id":"A02","rows":[[6,7,8]]}
 {"id":"A03","rows":[[500000]]}

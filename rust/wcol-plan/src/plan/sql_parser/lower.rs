@@ -45,8 +45,9 @@ enum Aliases<'s, 'a> {
     None,
     /// For a name no column has: GROUP BY, and a name in an ORDER BY key.
     Last(&'s [SelectItem<'a>]),
-    /// Before any column: a name that is an ORDER BY key, and HAVING.
-    First(&'s [SelectItem<'a>]),
+    /// Before any column but these group keys: HAVING, and a name that is an ORDER BY key, for
+    /// which there are none.
+    First(&'s [SelectItem<'a>], &'s [Expr<'a>]),
 }
 
 /// How one clause's names resolve, and what its subqueries answered.
@@ -66,22 +67,38 @@ impl<'a> Names<'_, 'a> {
         }
     }
 
-    /// What `qualifier.name`, or `name`, is: a table's column itself, else the expression a
-    /// nested query selects under that name, or a column of its table that its `*` passes on;
-    /// or the expression an alias names, before or after those. Which of a table's column and
-    /// another it is, only the table says ([`Expr::ColumnOr`]).
+    /// What `qualifier.name`, or `name`, is: a column ([`Self::column`]), or the expression an
+    /// alias names, before or after one.
     fn resolve(self, qualifier: Option<Ident<'a>>, name: Ident<'a>) -> Result<Expr<'a>, PlanError> {
         let alias = match self.aliases {
             Aliases::None => None,
-            Aliases::First(items) | Aliases::Last(items) => (items.iter())
+            Aliases::First(items, _) | Aliases::Last(items) => (items.iter())
                 .find(|item| item.alias.is_some_and(|own| same_name(own, name)))
                 .filter(|_| qualifier.is_none())
                 .map(|item| item.expr.clone()),
         };
-        let alias = match (self.aliases, alias) {
-            (Aliases::First(_), Some(aliased)) => return Ok(aliased),
-            (_, alias) => alias,
+        let column = |alias| self.column(qualifier, name, alias);
+        // A key is the column alone where GROUP BY qualifies it or gives its ordinal.
+        let is_key = |keys: &[Expr<'a>]| {
+            let mut forms = [alias.clone(), None].into_iter().map(column);
+            forms.any(|form| form.is_ok_and(|form| keys.contains(&form)))
         };
+        match (self.aliases, &alias) {
+            (Aliases::First(_, keys), Some(alias)) if !is_key(keys) => Ok(alias.clone()),
+            _ => column(alias),
+        }
+    }
+
+    /// The column `qualifier.name`, or `name`: a table's own, else the expression a nested query
+    /// selects under that name, or a column of its table that its `*` passes on; `alias` where
+    /// there is none. Which of a table's column and another it is, only the table says
+    /// ([`Expr::ColumnOr`]).
+    fn column(
+        self,
+        qualifier: Option<Ident<'a>>,
+        name: Ident<'a>,
+        alias: Option<Expr<'a>>,
+    ) -> Result<Expr<'a>, PlanError> {
         let column_or = |otherwise: Option<Expr<'a>>| match otherwise {
             None => Expr::Ident(name),
             Some(otherwise) => Expr::ColumnOr {
@@ -165,7 +182,7 @@ pub(super) fn lower<'a, From>(
     };
     let order_by = query.order_by.iter().map(|item| {
         let aliases = match item.expr {
-            Expr::Ident(_) => Aliases::First(&select),
+            Expr::Ident(_) => Aliases::First(&select, &[]),
             _ => Aliases::Last(&select),
         };
         Ok(OrderItem {
@@ -175,7 +192,7 @@ pub(super) fn lower<'a, From>(
     });
     let order_by = order_by.collect::<Result<_, PlanError>>()?;
     let having = (query.having.as_ref())
-        .map(|expr| lowered(expr, Aliases::First(&select)))
+        .map(|expr| lowered(expr, Aliases::First(&select, &group_by)))
         .transpose()?;
     let where_ = (query.where_.as_ref())
         .map(|expr| lowered(expr, Aliases::None))
@@ -219,16 +236,19 @@ fn written_item<'a>(item: &SelectItem<'a>, read: &Read<'_, 'a>) -> SelectItem<'a
     item.clone()
 }
 
-/// The expression of the SELECT item `ordinal` names, from 1 on.
+/// The expression of the SELECT item `ordinal` names, from 1 on. From a `*` on, only the table
+/// says which that is, and it is refused.
 fn select_ordinal<'a>(ordinal: i64, select: &[SelectItem<'a>]) -> Result<Expr<'a>, PlanError> {
-    usize::try_from(ordinal)
-        .ok()
-        .and_then(|n| n.checked_sub(1))
-        .and_then(|index| select.get(index))
-        .map(|item| item.expr.clone())
-        .ok_or(PlanError::Unsupported(
+    let upto = usize::try_from(ordinal).ok().and_then(|n| select.get(..n));
+    let Some(items @ [.., item]) = upto else {
+        return Err(PlanError::Unsupported(
             "ordinal out of range of the SELECT list",
-        ))
+        ));
+    };
+    if items.iter().any(|item| item.expr == Expr::Star) {
+        return Err(PlanError::Unsupported("an ordinal from a * on"));
+    }
+    Ok(item.expr.clone())
 }
 
 /// The GROUP BY of a `SELECT DISTINCT`: each item of its SELECT list, `select` lowered, so

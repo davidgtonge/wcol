@@ -40,7 +40,7 @@ impl<'a> Branch<'a> {
         let mut keys = query.group_by.clone();
         let mut having = query.having.clone();
         if let Some(having) = &mut having {
-            unalias(having, &select);
+            unalias(having, &select, &keys);
         }
         let mut filter = query.where_.clone().map_or_else(Vec::new, conjuncts);
         let mut order_by = query.order_by.clone();
@@ -323,16 +323,28 @@ fn distinct_counts<'e, 'a>(expr: &'e Expr<'a>, found: &mut Vec<&'e Expr<'a>>) {
     }
 }
 
-/// `expr`'s names of `select`'s aliases, as the expressions they alias. An aggregate reads the
-/// rows, whose columns no alias names.
-fn unalias<'a>(expr: &mut Expr<'a>, select: &[SelectItem<'a>]) {
+/// Whether `name` is one of the group `keys`: a HAVING reads that key before an alias.
+pub(super) fn names_key(keys: &[Expr<'_>], name: Ident<'_>) -> bool {
+    keys.iter().any(|key| match key {
+        Expr::Ident(column) | Expr::Qualified { column, .. } => same_name(*column, name),
+        _ => false,
+    })
+}
+
+/// A HAVING's names of `select`'s aliases, as the expressions they alias, but for a key's. An
+/// aggregate reads the rows, whose columns no alias names.
+fn unalias<'a>(expr: &mut Expr<'a>, select: &[SelectItem<'a>], keys: &[Expr<'a>]) {
     visit_mut(expr, &mut |expr| {
         let Expr::Ident(name) = *expr else {
             return !matches!(expr, Expr::Agg { .. });
         };
         let aliases =
             |item: &&SelectItem<'a>| item.alias.is_some_and(|alias| same_name(alias, name));
-        if let Some(item) = select.iter().find(aliases) {
+        if let Some(item) = select
+            .iter()
+            .find(aliases)
+            .filter(|_| !names_key(keys, name))
+        {
             *expr = item.expr.clone();
         }
         false

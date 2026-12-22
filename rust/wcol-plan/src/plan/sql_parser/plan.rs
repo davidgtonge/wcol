@@ -2968,7 +2968,7 @@ mod tests {
     }
 
     /// A name is one thing: in an aggregate, or an expression to order by, the column before an
-    /// alias; of a nested query that selects `*` first, the table's column before the item; and a
+    /// alias, as a HAVING's is where the query groups by it; of a nested query that selects `*` first, the table's column before the item; and a
     /// nested query's constant is no ordinal.
     #[test]
     fn a_name_an_alias_and_a_column_share_is_one_of_them() {
@@ -2981,6 +2981,15 @@ mod tests {
             "SELECT URL, SUM(Income), MIN(Income) FROM hits GROUP BY URL HAVING AVG(Income) > 1 \
              ORDER BY SUM(Income) + SUM(Income)",
         );
+        for key in ["Income", "hits.Income", "1"] {
+            same(
+                &format!(
+                    "SELECT Income AS n, SUM(CounterID) AS Income FROM hits GROUP BY {key} \
+                     HAVING Income > 1"
+                ),
+                "SELECT Income, SUM(CounterID) FROM hits GROUP BY Income HAVING hits.Income > 1",
+            );
+        }
         same(
             "SELECT 1 - Income AS Income, 2 - Income AS n FROM hits ORDER BY Income + 3, n + 4",
             "SELECT 1 - Income, 2 - Income FROM hits ORDER BY hits.Income + 3, (2 - Income) + 4",
@@ -3338,6 +3347,8 @@ mod tests {
             "SELECT COUNT(*) + 1, URL FROM hits",
             "SELECT CounterID, CASE WHEN COUNT(*) > 1 THEN 1 ELSE 0 END FROM hits \
               GROUP BY CounterID",
+            // The table's second column, which `*` does not say.
+            "SELECT *, Income AS n FROM hits ORDER BY 2",
             // One group, though only its CASE aggregates: no rows to count in its place.
             "SELECT COUNT(*) FROM (SELECT CASE WHEN COUNT(*) > 1 THEN 1 END AS n FROM hits) t",
         ] {

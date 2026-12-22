@@ -5,7 +5,9 @@
 //! no step runs it, and the nested queries are numbered again, as the parser numbers them, which
 //! is the order their steps run in.
 
-use super::fuse::{conjunction, conjuncts, fuse, null_where_absent, Branch, Keep, Nulls};
+use super::fuse::{
+    conjunction, conjuncts, fuse, names_key, null_where_absent, Branch, Keep, Nulls,
+};
 use super::inline::{children, grouped};
 use super::lower::same_name;
 use super::walk::{nested_mut, visit_all, visit_mut};
@@ -187,6 +189,8 @@ fn rename_joined<'a>(
     names: &[(Ident<'a>, Option<Ident<'a>>, Option<Ident<'a>>)],
 ) -> Result<(), PlanError> {
     let aliases: Vec<_> = query.select.iter().filter_map(|item| item.alias).collect();
+    let not_keys = (aliases.iter().copied()).filter(|alias| !names_key(&query.group_by, *alias));
+    let not_keys: Vec<_> = not_keys.collect();
     let mut refused = false;
     let mut rename = |expr: &mut Expr<'a>, aliases: &[Ident<'a>]| {
         visit_mut(expr, &mut |expr| {
@@ -213,8 +217,8 @@ fn rename_joined<'a>(
         .chain(&mut query.where_)
         .chain(&mut query.group_by);
     plain.for_each(|expr| rename(expr, &[]));
-    // HAVING, but for what it aggregates, and a name that is an ORDER BY key name an alias
-    // before a column.
+    // HAVING, but for a group key and what it aggregates, and a name that is an ORDER BY key
+    // name an alias before a column.
     if let Some(having) = &mut query.having {
         visit_mut(having, &mut |expr| {
             let aggregate = matches!(expr, Expr::Agg { .. });
@@ -223,7 +227,7 @@ fn rename_joined<'a>(
             }
             !aggregate
         });
-        rename(having, &aliases);
+        rename(having, &not_keys);
     }
     for OrderItem { expr, .. } in &mut query.order_by {
         let key = matches!(expr, Expr::Ident(_));

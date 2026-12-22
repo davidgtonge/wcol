@@ -82,6 +82,7 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
     ),
     ("DISTINCT ON", &["G26"]),
     ("SELECT * of a JOIN", &["S107"]),
+    ("an ordinal from a * on", &["S130"]),
     (
         "a LEFT JOIN's right-hand key or COALESCE, which fusion would not make NULL without a row",
         &["S109", "S110", "S111"],

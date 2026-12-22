@@ -2,6 +2,7 @@ use super::RowSortKey;
 use super::*;
 use crate::kernels::topk::TopKOp;
 use std::sync::Arc;
+use wcol_data::SelectionMask;
 use wcol_predicate::float_key::float_key;
 
 fn i64_batch(ids: &[i64], keys: &[Option<i64>]) -> OwnedWcolBatch {
@@ -342,6 +343,12 @@ fn texts_of(batch: &OwnedWcolBatch, slot: usize) -> Vec<Option<Vec<u8>>> {
         .collect()
 }
 
+/// The rows `ids` names of `batches`, joined by column 0, as one batch.
+fn rows_by_id(batches: &[OwnedWcolBatch], ids: &[i64]) -> Result<OwnedWcolBatch, String> {
+    let mut rows = GatheredRows::by_id(batches.to_vec(), 0, ids)?;
+    Ok(rows.next_batch(usize::MAX)?.unwrap_or_default())
+}
+
 #[test]
 fn rows_by_id_joins_column_groups_in_the_given_order() {
     // Group (id, 1) over two batches, its text plain; group (id, 2) in one, its text a
@@ -367,7 +374,7 @@ fn rows_by_id_joins_column_groups_in_the_given_order() {
     let mut mask = SelectionMask::with_rows(4);
     (0..3).for_each(|row| mask.set_selected(row, true));
     other.set_selection_mask(mask);
-    let joined = rows_by_id(&[first.clone(), other, second], 0, &[3, 1, 2]).unwrap();
+    let joined = rows_by_id(&[first.clone(), other, second], &[3, 1, 2]).unwrap();
     assert_eq!(ids_of(&joined), vec![3, 1, 2]);
     let text = |value: &[u8]| Some(value.to_vec());
     assert_eq!(texts_of(&joined, 1), vec![None, text(b"one"), text(b"two")]);
@@ -376,7 +383,7 @@ fn rows_by_id_joins_column_groups_in_the_given_order() {
         vec![text(b"x"), text(b"y"), text(b"x")]
     );
 
-    let error = |batches: &[OwnedWcolBatch], ids: &[i64]| match rows_by_id(batches, 0, ids) {
+    let error = |batches: &[OwnedWcolBatch], ids: &[i64]| match rows_by_id(batches, ids) {
         Ok(_) => panic!("{ids:?} joined"),
         Err(error) => error,
     };
@@ -389,5 +396,47 @@ fn rows_by_id_joins_column_groups_in_the_given_order() {
         "row 2 was read back twice"
     );
     assert_eq!(error(&[], &[1]), "none of 1 rows were read back");
-    assert_eq!(rows_by_id(&[], 0, &[]).unwrap().row_count(), 0);
+    assert_eq!(rows_by_id(&[], &[]).unwrap().row_count(), 0);
+}
+
+/// Sorted rows leave in batches of at most the bytes asked for, at least a row each, and a
+/// column with a sum past `i64` is text in every one of them.
+#[test]
+fn sorted_rows_leave_a_batch_at_a_time() {
+    let past = (i128::from(i64::MAX) + 1).to_string();
+    let batches = [
+        i64_batch(&[0, 1, 2], &[Some(7), Some(5), None]),
+        utf8_batch(&[3, 4], &[Some(past.as_bytes()), Some(b"6")]),
+    ];
+    let mut rows = GatheredRows::gather(batches.to_vec()).unwrap();
+    rows.sort(&[RowSortKey {
+        column: 1,
+        descending: false,
+        nulls_first: false,
+    }])
+    .unwrap();
+    // A row takes 9 bytes of id and 17 of sum.
+    let (mut ids, mut sums) = (Vec::new(), Vec::new());
+    let mut sizes = Vec::new();
+    while let Some(batch) = rows.next_batch(2 * (9 + 17)).unwrap() {
+        sizes.push(batch.row_count());
+        ids.extend(ids_of(&batch));
+        sums.extend(texts_of(&batch, 1));
+    }
+    assert_eq!((sizes, ids), (vec![2, 2, 1], vec![1, 4, 0, 3, 2]));
+    let text = |value: &str| Some(value.as_bytes().to_vec());
+    assert_eq!(sums, [text("5"), text("6"), text("7"), text(&past), None]);
+
+    let texts = [utf8_batch(
+        &[0, 1, 2],
+        &[Some(b"a long text"), Some(b"b"), Some(b"c")],
+    )];
+    let mut rows = GatheredRows::gather(texts.to_vec()).unwrap();
+    let mut sizes = Vec::new();
+    while let Some(batch) = rows.next_batch(2 * (9 + 5 + 1)).unwrap() {
+        sizes.push(batch.row_count());
+    }
+    assert_eq!(sizes, [1, 2], "the long text leaves no room for another");
+    let mut rows = GatheredRows::gather(texts.to_vec()).unwrap();
+    assert_eq!(rows.next_batch(1).unwrap().unwrap().row_count(), 1);
 }

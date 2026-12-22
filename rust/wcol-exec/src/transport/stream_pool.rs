@@ -1106,9 +1106,9 @@ impl StreamPoolSession {
         Ok(reclaimed)
     }
 
-    /// A row finaliser's next port's bytes, or end, decoded into `tail`: whether there were
-    /// any. Its rows go to port 0 before the next, so it holds a slot's rows at most, unless a
-    /// sort holds them. `ended` once every port has.
+    /// A row finaliser's next port's bytes decoded into `tail`, or its end, then `tail`'s:
+    /// whether there was any. Its rows go to port 0 before the next, so it holds a slot's rows
+    /// at most, unless a sort holds them. `ended` once every port has, and `tail`.
     fn feed_rows(
         inputs: &mut [InPort],
         rows: &mut Rows,
@@ -1126,15 +1126,14 @@ impl StreamPoolSession {
             .iter()
             .position(|input| input.ended && !input.end_notified)
         else {
-            // The tail waited for room to send on the rows a sort or join released.
             if rows.ports_ended() {
-                *ended = rows.end_tail(tail)?;
+                *ended = tail.end()?;
                 return Ok(true);
             }
             return Ok(false);
         };
         inputs[port].end_notified = true;
-        *ended = rows.end(port, tail)?;
+        rows.end(port)?;
         Ok(true)
     }
 

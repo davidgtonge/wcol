@@ -684,19 +684,18 @@ impl OwnedWcolBatch {
     /// [`Self::heap_bytes`] with only the dictionaries `new` says are not counted yet: what
     /// holding it adds to holding batches that may share them.
     pub fn heap_bytes_counting(&self, mut new: impl FnMut(&DictionaryValues) -> bool) -> usize {
-        let columns = self.columns.capacity() * size_of::<OwnedColumn>();
-        let mask = self
-            .selection
-            .as_ref()
-            .and_then(SelectionMask::words)
-            .map_or(0, size_of_val);
-        columns
-            + mask
+        self.heap_bytes_besides_columns()
             + self
                 .columns
                 .iter()
                 .map(|col| col.heap_bytes(&mut new))
                 .sum::<usize>()
+    }
+
+    /// Its list of columns and its selection mask.
+    fn heap_bytes_besides_columns(&self) -> usize {
+        let mask = self.selection.as_ref().and_then(SelectionMask::words);
+        self.columns.capacity() * size_of::<OwnedColumn>() + mask.map_or(0, size_of_val)
     }
 
     /// The most refilling a batch with row `row` of `view` ([`Self::refill_resolved`]) adds
@@ -752,16 +751,26 @@ impl OwnedWcolBatch {
             .sum()
     }
 
-    /// The most a plain copy of its rows takes, as a sort or a late read's join makes one
-    /// ([`OwnedColumn::plain_bytes`]).
-    pub fn plain_bytes(&self) -> usize {
-        let columns = self.columns.len() * size_of::<OwnedColumn>();
-        columns
-            + self
-                .columns
-                .iter()
-                .map(|col| col.plain_bytes(self.row_count))
-                .sum::<usize>()
+    /// What holding it takes until its rows are gathered into plain columns with other batches',
+    /// a column at a time, each let go once it is copied ([`Self::drop_first_column`]): each
+    /// column as it is or as its plain copy, whichever is more, and the widest one's copy
+    /// besides. `new` says which dictionaries are not counted yet
+    /// ([`Self::heap_bytes_counting`]).
+    pub fn gather_bytes(&self, mut new: impl FnMut(&DictionaryValues) -> bool) -> usize {
+        let (mut held, mut widest) = (self.heap_bytes_besides_columns(), 0);
+        for col in &self.columns {
+            let plain = col.plain_bytes(self.row_count);
+            held += col.heap_bytes(&mut new).max(plain);
+            widest = widest.max(plain);
+        }
+        held + widest
+    }
+
+    /// Let its first column go, with its hold on a dictionary: its rows were copied elsewhere.
+    pub fn drop_first_column(&mut self) {
+        if !self.columns.is_empty() {
+            self.columns.remove(0);
+        }
     }
 
     /// Append rows `rows` of `view`, all in range, column by column: each column's room is
@@ -1339,6 +1348,17 @@ mod tests {
             all.view_with(&mut got_columns).columns,
             want.view_with(&mut want_columns).columns
         );
-        assert_eq!(all.heap_bytes(), all.plain_bytes());
+        let plain = |col: &OwnedColumn| col.plain_bytes(all.row_count());
+        let columns: usize = all.columns.iter().map(plain).sum();
+        assert_eq!(all.heap_bytes(), all.heap_bytes_besides_columns() + columns);
+        // Gathered, it holds the widest column's copy besides.
+        let widest = all.columns.iter().map(plain).max().unwrap();
+        assert_eq!(all.gather_bytes(|_| true), all.heap_bytes() + widest);
+        let mut rest = all.clone();
+        rest.drop_first_column();
+        assert_eq!(
+            rest.view_with(&mut got_columns).columns,
+            &want.view_with(&mut want_columns).columns[1..]
+        );
     }
 }

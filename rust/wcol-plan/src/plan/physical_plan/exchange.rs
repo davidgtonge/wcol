@@ -166,13 +166,14 @@ pub(super) fn window_exchange_for(
     Ok((partitions > 1).then(|| Partitioning::by(keys, partitions)))
 }
 
-/// What a window task holds for a row of `columns` columns and `windows` windows, as estimated
-/// before any is read: each value as a word, in the batch and its sort's two plain copies, its
-/// place in the sort, and each window's value.
-pub(super) fn window_row_bytes(columns: usize, windows: usize) -> u64 {
-    use wcol_exec::kernels::{sort::SORT_ROW_BYTES, window::WINDOW_ROW_BYTES};
-    let values = columns * 3 * size_of::<u64>();
-    (values + SORT_ROW_BYTES + windows * WINDOW_ROW_BYTES) as u64
+/// What a window task holds for a row of `columns` columns, as estimated before any is read:
+/// each value as a word and whether it is there, one of them twice as its column is gathered,
+/// its place in a window's order, and the values of `windows`.
+pub(super) fn window_row_bytes(columns: usize, windows: &[Window]) -> u64 {
+    use wcol_exec::kernels::{sort::SORT_ROW_BYTES, window};
+    let columns = (columns + 1) * (size_of::<u64>() + 1);
+    let values: usize = windows.iter().map(window::window_row_bytes).sum();
+    (columns + SORT_ROW_BYTES + values) as u64
 }
 
 /// The window tasks for `rows` rows of `row_bytes` each: one, the root, while they fit what

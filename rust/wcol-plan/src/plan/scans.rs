@@ -14,7 +14,7 @@ use crate::plan::physical_plan::{smallest_groups, ChunkMeta, HashKeys, Merge, Sc
 use wcol_aggregate::combine::Route;
 use wcol_data::catalog::CatalogColumn;
 use wcol_exec::program::compute::Computed;
-use wcol_exec::program::types::{AggExpr, ClaimUnit, NodeId, SortKey, SortTarget};
+use wcol_exec::program::types::{AggExpr, ClaimUnit, NodeId, SortKey, SortTarget, Window};
 use wcol_exec::tasks::scan::program::ingest::IngestGroup;
 use wcol_parquet::physical_type::{INT32, INT64};
 
@@ -328,6 +328,23 @@ pub fn scan_output(
             send,
         })
     };
+    // What the tasks after the scan read of its rows before they project them: not the columns
+    // only its filter or its computed columns read, which a sort or window would hold too.
+    // Rows of no column cannot be sent: where nothing is read, they go whole.
+    let read = |project: &Option<Vec<u32>>, sort: &[SortKey], windows: &[Window]| {
+        let project = project.as_ref()?;
+        let mut columns = lent_columns(&source.groups, computed);
+        columns.retain(|column| {
+            project.contains(column)
+                || sort
+                    .iter()
+                    .any(|key| key.target == SortTarget::Column(*column))
+                || windows
+                    .iter()
+                    .any(|w| w.inputs().any(|input| input == *column))
+        });
+        (!columns.is_empty()).then_some(columns)
+    };
     match shape {
         Shape::Parts {
             project,
@@ -341,20 +358,32 @@ pub fn scan_output(
                 partition_columns: partition_columns.clone(),
             },
         ),
-        // Sort keys must reach the root, which projects after it sorts. A window reads every row.
+        // A window reads every row.
         Shape::Rows {
             windows,
             sort,
             limit,
+            project,
             ..
         } => {
             let top_k = top_k(sort, *limit).filter(|_| windows.is_empty());
-            rows(&None, top_k, RowSend::Coordinator)
+            rows(&read(project, sort, windows), top_k, RowSend::Coordinator)
         }
         // A window task holds whole partitions: no scan may cut them to a top-k.
-        Shape::HashWindows { partitioning, .. } => rows(&None, None, partitioning.row_send()),
-        Shape::RangeSort { sort, splits, .. } => rows(
-            &None,
+        Shape::HashWindows {
+            partitioning,
+            windows,
+            sort,
+            project,
+            ..
+        } => rows(&read(project, sort, windows), None, partitioning.row_send()),
+        Shape::RangeSort {
+            sort,
+            splits,
+            project,
+            ..
+        } => rows(
+            &read(project, sort, &[]),
             None,
             RowSend::Ranges {
                 keys: sort.clone(),

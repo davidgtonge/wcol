@@ -6,16 +6,17 @@
 //! Batches go through the steps as they are pushed: a limit counts its rows across them. A sort,
 //! a window and a late read's join, which puts its column groups' rows back together by row id,
 //! need every row at once ([`WholeStep`]). A plan has them first, so the rows are gathered
-//! once, when the last has come, and leave a slot's worth at a time ([`Tail::end`]). A merge's
-//! final values take its leading sort and limit ([`GroupOrder`](super::values::GroupOrder)) and
-//! push their rows in one batch; rows come a slot's batches at a time. A stream holds no more
-//! than a frame, so its tail may only project.
+//! once, when the last has come, and leave a slot's worth at a time ([`Tail::end`]); a rank with
+//! a limit drops those past it as they come ([`Tail::cut`]). A merge's final values take its
+//! leading sort and limit ([`GroupOrder`](super::values::GroupOrder)) and push their rows in one
+//! batch; rows come a slot's batches at a time. A stream holds no more than a frame, so its tail
+//! may only project.
 
 use std::collections::HashSet;
 
 use crate::kernels::project::ProjectOp;
 use crate::kernels::sort::{GatheredRows, RowSortKey, BY_ID_ROW_BYTES, SORT_ROW_BYTES};
-use crate::kernels::window::{add_windows, window_row_bytes};
+use crate::kernels::window::{add_windows, cut, window_row_bytes};
 use crate::program::types::Window;
 use crate::tasks::finalise::coordinator::export_sink_columns;
 use crate::tasks::finalise::coordinator::CoordinatorStep;
@@ -83,6 +84,11 @@ fn whole_row_bytes(steps: &[WholeStep]) -> usize {
     };
     steps.iter().map(order).max().unwrap_or(0) + steps.iter().map(values).sum::<usize>()
 }
+
+/// How many rows come, for each the last cut kept, before the next ([`Tail::cut`]). So a rank
+/// holds a slot's rows past four times what its limit keeps, and where that is most of them,
+/// its cuts together handle a third more rows than its last one does.
+const CUT_AFTER: usize = 3;
 
 impl Tail {
     /// The tail of `steps`, its row frames each at most a `slot_bytes` slot. A `streamed` tail
@@ -192,6 +198,31 @@ impl Tail {
         self.held
     }
 
+    /// Cut the rows held to those a rank's limit keeps, if the first whole step has one, once
+    /// [`CUT_AFTER`] times as many have come as the last cut kept. Its task has been granted what
+    /// they need at once ([`Self::held`]).
+    pub(crate) fn cut(&mut self) -> Result<(), FinaliseError> {
+        let (Some(WholeStep::Window(windows)), Rows::Coming(held)) =
+            (self.whole.first(), &mut self.rows)
+        else {
+            return Ok(());
+        };
+        let Some(window) = windows.iter().find(|window| window.at_most.is_some()) else {
+            return Ok(());
+        };
+        // The last cut's rows are the first batch.
+        let Some((kept, rest)) = held.split_first() else {
+            return Ok(());
+        };
+        let came: usize = rest.iter().map(OwnedWcolBatch::row_count).sum();
+        if came < CUT_AFTER * kept.row_count() {
+            return Ok(());
+        }
+        let kept = cut(std::mem::take(held), window).map_err(FinaliseError::tail)?;
+        (self.held, self.counted) = (0, HashSet::new());
+        self.push(kept)
+    }
+
     /// Run `batch` through the steps after the whole ones into the sink. No step or sink is
     /// given an empty batch.
     fn pass(&mut self, mut batch: OwnedWcolBatch) -> Result<(), FinaliseError> {
@@ -233,6 +264,8 @@ impl Tail {
         let mut rows = match self.whole.first() {
             // Even with nothing held: every row it names must have been read back.
             Some(WholeStep::RowsById { row_id, ids }) => GatheredRows::by_id(held, *row_id, ids),
+            // A window's rows come from scans: a grouped query's window reads its step's table.
+            Some(WholeStep::Window(_)) => GatheredRows::gather_scanned(held),
             _ => GatheredRows::gather(held),
         }?;
         for step in &self.whole {

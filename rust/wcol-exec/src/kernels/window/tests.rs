@@ -50,6 +50,7 @@ fn window(function: WindowFunction, partition: &[u32], order: &[SortKey]) -> Win
         function,
         partition: partition.to_vec(),
         order: order.to_vec(),
+        at_most: None,
     }
 }
 
@@ -107,6 +108,198 @@ fn rows_go_on_in_the_order_they_came() {
     let out = window_rows(&rows, &[window(WindowFunction::RowNumber, &[0], &[])]).unwrap();
     assert_eq!(cells(&out, 1), cells(&rows[0], 1));
     assert_eq!(cells(&out, 0), cells(&rows[0], 0));
+}
+
+/// A limit keeps the rows a rank numbers up to it: ROW_NUMBER as many as it says, of rows tied
+/// on the order those that came first; RANK every row tied with the last; DENSE_RANK every row
+/// of as many values. NULLs are tied, and last, in a partition of their own too. Cut as the
+/// rows come, a batch or several at a time, they are the rows kept of them all at once, ranked
+/// alike.
+#[test]
+fn a_limit_keeps_the_first_rows_of_each_partition() {
+    // Partition 1: 7 three times, 5 twice, NULL twice; partition 2: NULL twice; NULL's: 1.
+    let n = None;
+    let p = [
+        Some(1),
+        Some(1),
+        Some(2),
+        Some(1),
+        n,
+        Some(1),
+        Some(1),
+        Some(1),
+        Some(2),
+        Some(1),
+    ];
+    let o = [
+        Some(5),
+        Some(7),
+        n,
+        n,
+        Some(1),
+        Some(7),
+        Some(5),
+        n,
+        n,
+        Some(7),
+    ];
+    let id: Vec<_> = (0..10).map(Some).collect();
+    let rows =
+        |range: std::ops::Range<usize>| batch(&[&p[range.clone()], &o[range.clone()], &id[range]]);
+    let kept = |batches: &[OwnedWcolBatch], window: &Window| {
+        let out = window_rows(batches, std::slice::from_ref(window)).unwrap();
+        let (ids, ranks) = (cells(&out, 2), cells(&out, 9));
+        ids.into_iter().zip(ranks).collect::<Vec<_>>()
+    };
+    let expected: [(_, _, &[(&str, &str)]); 7] = [
+        (
+            WindowFunction::RowNumber,
+            2,
+            &[("1", "1"), ("5", "2"), ("2", "1"), ("8", "2"), ("4", "1")],
+        ),
+        (
+            WindowFunction::RowNumber,
+            6,
+            &[
+                ("1", "1"),
+                ("5", "2"),
+                ("9", "3"),
+                ("0", "4"),
+                ("6", "5"),
+                ("3", "6"),
+                ("2", "1"),
+                ("8", "2"),
+                ("4", "1"),
+            ],
+        ),
+        (
+            WindowFunction::Rank,
+            1,
+            &[
+                ("1", "1"),
+                ("5", "1"),
+                ("9", "1"),
+                ("2", "1"),
+                ("8", "1"),
+                ("4", "1"),
+            ],
+        ),
+        // Its fourth row is tied with its fifth; no row is second or third.
+        (
+            WindowFunction::Rank,
+            4,
+            &[
+                ("1", "1"),
+                ("5", "1"),
+                ("9", "1"),
+                ("0", "4"),
+                ("6", "4"),
+                ("2", "1"),
+                ("8", "1"),
+                ("4", "1"),
+            ],
+        ),
+        (
+            WindowFunction::DenseRank,
+            1,
+            &[
+                ("1", "1"),
+                ("5", "1"),
+                ("9", "1"),
+                ("2", "1"),
+                ("8", "1"),
+                ("4", "1"),
+            ],
+        ),
+        (
+            WindowFunction::DenseRank,
+            2,
+            &[
+                ("1", "1"),
+                ("5", "1"),
+                ("9", "1"),
+                ("0", "2"),
+                ("6", "2"),
+                ("2", "1"),
+                ("8", "1"),
+                ("4", "1"),
+            ],
+        ),
+        (
+            WindowFunction::DenseRank,
+            3,
+            &[
+                ("1", "1"),
+                ("5", "1"),
+                ("9", "1"),
+                ("0", "2"),
+                ("6", "2"),
+                ("3", "3"),
+                ("7", "3"),
+                ("2", "1"),
+                ("8", "1"),
+                ("4", "1"),
+            ],
+        ),
+    ];
+    for (function, most, expected) in expected {
+        let limited = Window {
+            at_most: Some(most),
+            ..window(function, &[0], &[key(1, true)])
+        };
+        let expected: Vec<_> = (expected.iter())
+            .map(|(id, rank)| (id.to_string(), rank.to_string()))
+            .collect();
+        assert_eq!(kept(&[rows(0..10)], &limited), expected, "{limited:?}");
+        for step in 1..10 {
+            let mut held = Vec::new();
+            for at in (0..10).step_by(step) {
+                held.push(rows(at..(at + step).min(10)));
+                held = vec![cut(held, &limited).unwrap()];
+            }
+            assert_eq!(kept(&held, &limited), expected, "{limited:?} by {step}");
+        }
+    }
+}
+
+/// A rank beside a limited one, of its partition and order, ranks the rows it keeps as it does
+/// among all, and a cut keeps every column of them. Text orders as text, even where all of it
+/// that has come spells integers, one past `i64`.
+#[test]
+fn a_cut_keeps_its_rows_whole_and_text_as_text() {
+    let mut rows = batch(&[&[Some(1); 5]]);
+    let text = |out: &mut OwnedWcolBatch, column, values: [&str; 5], nulls| {
+        let ends = values.iter().scan(0, |end, value| {
+            *end += value.len() as u32;
+            Some(*end)
+        });
+        let offsets = std::iter::once(0).chain(ends).collect();
+        out.push_utf8_column(column, offsets, values.concat().into_bytes(), nulls);
+    };
+    let past = "99999999999999999999";
+    text(&mut rows, 1, ["9", "10", past, "8", "8"], vec![1; 5]);
+    text(
+        &mut rows,
+        2,
+        ["a", "bc", "", "def", "g"],
+        vec![1, 1, 0, 1, 1],
+    );
+    let limited = Window {
+        at_most: Some(3),
+        ..window(WindowFunction::RowNumber, &[0], &[key(1, true)])
+    };
+    let rank = Window {
+        column: 10,
+        ..window(WindowFunction::Rank, &[0], &[key(1, true)])
+    };
+    let rows = cut(vec![rows], &limited).unwrap();
+    let mut rows = GatheredRows::gather_scanned(vec![rows]).unwrap();
+    add_windows(&mut rows, &[rank, limited]).unwrap();
+    let out = rows.next_batch(usize::MAX).unwrap().unwrap();
+    assert_eq!(cells(&out, 1), strings(&[past, "9", "8"]));
+    assert_eq!(cells(&out, 2), strings(&["NULL", "a", "def"]));
+    assert_eq!(cells(&out, 9), strings(&["1", "2", "3"]));
+    assert_eq!(cells(&out, 10), strings(&["1", "2", "3"]));
 }
 
 #[test]

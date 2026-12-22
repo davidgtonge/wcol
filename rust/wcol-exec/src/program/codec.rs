@@ -461,6 +461,8 @@ pub fn encode_window(window: &Window, out: &mut Vec<u8>) {
     for key in &window.order {
         encode_sort_key(key, out);
     }
+    out.push(u8::from(window.at_most.is_some()));
+    push_u64(out, window.at_most.unwrap_or(0));
 }
 
 pub fn decode_window(cur: &mut &[u8]) -> Result<Window, LogicalWireError> {
@@ -504,6 +506,10 @@ pub fn decode_window(cur: &mut &[u8]) -> Result<Window, LogicalWireError> {
         function,
         partition: read_list(cur, read_u32)?,
         order: read_list(cur, decode_sort_key)?,
+        at_most: {
+            let limited = read_u8(cur)? != 0;
+            Some(read_u64(cur)?).filter(|_| limited)
+        },
     })
 }
 

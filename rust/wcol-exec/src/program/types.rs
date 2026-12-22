@@ -271,6 +271,8 @@ pub struct Window {
     pub partition: Vec<u32>,
     /// Each key a column of the rows.
     pub order: Vec<SortKey>,
+    /// A rank's: the rows it ranks past this do not go on, and no window beside it reads them.
+    pub at_most: Option<u64>,
 }
 
 impl Window {

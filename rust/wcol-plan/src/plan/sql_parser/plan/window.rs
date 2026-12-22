@@ -91,6 +91,7 @@ pub(super) fn plan_window(
         function,
         partition,
         order: order.collect::<Result<_, PlanError>>()?,
+        at_most: window.at_most,
     })
 }
 

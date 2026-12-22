@@ -446,6 +446,7 @@ fn lower_term<'a>(expr: &Expr<'a>, names: Names<'_, 'a>) -> Result<Expr<'a>, Pla
                 })
                 .collect::<Result<_, PlanError>>()?,
             frame: window.frame,
+            at_most: window.at_most,
         })),
         Expr::Cast { expr, to } => Expr::Cast {
             expr: boxed(expr)?,

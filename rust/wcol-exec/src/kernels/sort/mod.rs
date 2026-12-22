@@ -134,8 +134,27 @@ pub struct GatheredRows {
 impl GatheredRows {
     /// The selected rows of `batches`, which share their columns, in the order they came. A
     /// column is copied at a time, and each batch lets its own go once it is.
-    pub fn gather(mut batches: Vec<OwnedWcolBatch>) -> Result<Self, String> {
+    pub fn gather(batches: Vec<OwnedWcolBatch>) -> Result<Self, String> {
         let kinds = column_kinds(&batches)?;
+        Self::gather_as(batches, kinds)
+    }
+
+    /// [`Self::gather`] for rows a scan sent, whose text is a table's and never a SUM's: it is
+    /// text whatever it spells, so some of the rows order as they do among all.
+    pub fn gather_scanned(batches: Vec<OwnedWcolBatch>) -> Result<Self, String> {
+        let mut kinds = column_kinds(&batches)?;
+        for (_, kind) in &mut kinds {
+            if *kind == Resolved::Wide {
+                *kind = Resolved::Bytes;
+            }
+        }
+        Self::gather_as(batches, kinds)
+    }
+
+    fn gather_as(
+        mut batches: Vec<OwnedWcolBatch>,
+        kinds: Vec<(u32, Resolved)>,
+    ) -> Result<Self, String> {
         let rows = batches.iter().map(|batch| selected(batch).count()).sum();
         // From the last column, which a batch lets go without moving its others.
         let mut columns = Vec::with_capacity(kinds.len());
@@ -209,6 +228,12 @@ impl GatheredRows {
         (self.order.clone()).unwrap_or_else(|| (0..self.rows).collect())
     }
 
+    /// Let only the rows `order` names go on, in that order.
+    pub(crate) fn keep(&mut self, order: Vec<usize>) {
+        self.rows = order.len();
+        self.order = Some(order);
+    }
+
     /// Order the rows by `keys`, those equal on every key as they were.
     pub fn sort(&mut self, keys: &[RowSortKey]) -> Result<(), String> {
         if keys.is_empty() {
@@ -273,6 +298,19 @@ impl GatheredRows {
             .map_err(|err| err.to_string())?;
         self.left += next.len();
         Ok(Some(out))
+    }
+
+    /// The rows, none of which has left, as one batch: a column is copied at a time, and let go
+    /// once it is.
+    pub(crate) fn into_batch(self) -> Result<OwnedWcolBatch, String> {
+        let order = self.order.unwrap_or_else(|| (0..self.rows).collect());
+        let mut out = OwnedWcolBatch::empty();
+        for col in self.columns {
+            push_ordered(&mut out, &col, &order)?;
+        }
+        out.set_row_count(order.len())
+            .map_err(|err| err.to_string())?;
+        Ok(out)
     }
 }
 

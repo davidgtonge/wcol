@@ -514,13 +514,15 @@ impl Rows {
         self.ports.iter().all(|port| matches!(port, RowPort::Ended))
     }
 
-    /// Decode `bytes`, the next of `port`'s stream, its rows to `tail`.
+    /// Decode `bytes`, the next of `port`'s stream, its rows to `tail`, which first cuts those it
+    /// holds: what it holds is granted by now.
     pub(crate) fn feed(
         &mut self,
         port: usize,
         bytes: &[u8],
         tail: &mut Tail,
     ) -> Result<(), FinaliseError> {
+        tail.cut()?;
         let Self { ports, scopes, .. } = self;
         let state = &mut ports[port];
         if matches!(state, RowPort::Waiting) {

@@ -317,6 +317,16 @@
 {"id":"J07","rows":[[4,1,4],[5,1,5],[6,1,6],[7,1,7],[8,1,8]]}
 {"id":"J08","rows":[[1,10,11],[8,10,11],[3,30,31],[4,40,41],[6,60,61],[7,70,71]]}
 {"id":"J09","rows":[[1,null,3],[2,null,3],[3,2,3],[3,5,3],[4,null,3],[5,null,3],[6,null,3],[7,null,3],[8,null,3]]}
+{"id":"J10","rows":[[1,null,"a",null],[2,null,"b",null],[3,null,"a",null],[4,3,null,null],[5,null,"b",null],[6,null,"c",null],[7,6,null,"apple"],[8,null,"a",null],[null,1,null,"apple"],[null,2,null,"Banana"],[null,4,null,"cherry pie"],[null,5,null,""],[null,7,null,"Äpfel"],[null,8,null,"naïve café"]]}
+{"id":"J11","rows":[[1,null],[2,null],[3,1],[4,null],[5,2],[6,null],[7,null],[8,1],[8,3],[null,4],[null,5],[null,6],[null,7],[null,8]]}
+{"id":"J12","rows":[[1,8],[2,5],[3,8],[4,7],[null,6]]}
+{"id":"J13","rows":[[1,null,null,0],[2,null,null,0]]}
+{"id":"J14","rows":[[null,null,1,"apple"],[null,null,2,"Banana"]]}
+{"id":"J15","rows":[["both",2,3,2],["left",1,1,0],["right",2,0,2]]}
+{"id":"J16","rows":[[1,1,10,null,null,null],[2,1,0,null,null,null],[3,1,30,null,null,null],[4,1,40,4,2,40],[null,null,null,5,2,0],[null,null,null,6,2,60],[null,null,null,7,2,70],[null,null,null,8,2,10]]}
+{"id":"J17","rows":[[1,1,10,10],[1,2,10,10],[1,5,10,10],[1,8,10,10],[2,null,0,10],[3,3,30,30],[4,4,40,40],[5,null,0,10],[6,6,60,60],[7,7,70,70],[8,1,10,10],[8,2,10,10],[8,5,10,10],[8,8,10,10]]}
+{"id":"J18","rows":[[8,1,"a"],[null,2,"b"],[3,3,"a"],[4,4,null],[null,5,"b"],[6,6,"c"],[7,7,null],[8,8,"a"]]}
+{"id":"J19","rows":[["a",3,4],["b",0,2],["c",1,1],[null,2,2]]}
 {"id":"S05","rows":[[500000]]}
 {"id":"S06","rows":[[755]]}
 {"id":"S07","rows":[[16]]}

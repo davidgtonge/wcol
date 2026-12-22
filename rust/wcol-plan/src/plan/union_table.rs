@@ -7,7 +7,8 @@ use crate::plan::sql_parser::{Expr, Ident, Query};
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_exec::tasks::finalise::coordinator::{CoordinatorStep, ExportColumn};
 use wcol_exec::tasks::finalise::json::Print;
-use wcol_exec::tasks::scan::program::{RowSend, Rows, ScanOutput};
+use wcol_exec::tasks::join::JoinProgram;
+use wcol_exec::tasks::scan::program::{RowSend, Rows, ScanOutput, ScanProgram};
 use wcol_parquet::physical_type::{is_float, is_integer, DOUBLE, FIXED_LEN_BYTE_ARRAY, INT64};
 
 /// The columns of the table written by operands that would each write `operands`' columns alone,
@@ -96,7 +97,8 @@ pub(crate) fn written_columns(exec: &mut ExecutionPlan) -> Vec<&mut Vec<ExportCo
         return Vec::new();
     };
     let written = tasks.iter_mut().filter_map(|task| match &mut task.program {
-        TaskProgram::Scan(scan) => match &mut scan.output {
+        TaskProgram::Scan(ScanProgram { output, .. })
+        | TaskProgram::Join(JoinProgram { output, .. }) => match output {
             ScanOutput::Rows(Rows {
                 send: RowSend::Parquet { columns, .. },
                 ..

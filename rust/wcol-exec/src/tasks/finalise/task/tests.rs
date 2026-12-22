@@ -1369,6 +1369,17 @@ fn window_over(column: u32, function: WindowFunction, partition: &[u32]) -> Wind
     }
 }
 
+/// A task asks for room once what it holds passes what it has: for its rows, which it spills if
+/// refused, only once what cannot spill has room.
+#[test]
+fn a_task_needs_room_first_for_what_it_cannot_spill() {
+    use super::{needs, Needs};
+    assert_eq!(needs(100, 40, 100, true), Needs::Nothing);
+    assert_eq!(needs(101, 40, 100, true), Needs::RoomOrSpill(101));
+    assert_eq!(needs(300, 101, 100, true), Needs::Room(101));
+    assert_eq!(needs(101, 40, 100, false), Needs::Room(101));
+}
+
 /// Refused room for its rows, a window's task spills them by partition and answers as it does
 /// with room for all: whether each part then fits or is split again, whatever the partition's
 /// columns, and with a rank's limit cutting each part; on a host of R2's equal parts and on one

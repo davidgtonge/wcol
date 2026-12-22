@@ -143,10 +143,6 @@ fn at_share(
 /// The pool, and what each task holds of the budget.
 pub(super) struct Pool {
     free: u64,
-    /// What the scans yet to end may ask for, and the most of it kept for them: half of what
-    /// was free when the graph opened.
-    asks: u64,
-    most_kept: u64,
     /// Room for the floors of the scans that take turns, while any waits.
     turns: u64,
     /// The scans whose floors are not reserved yet, and those of them that found no room.
@@ -189,7 +185,6 @@ impl Pool {
             floors: total,
             budget,
         })?;
-        let asks = sum(&mut floors.iter().map(|floor| floor.asks));
         let tasks: Vec<Held> = floors
             .into_iter()
             .map(|floor| Held {
@@ -207,8 +202,6 @@ impl Pool {
         };
         Ok(Self {
             free,
-            asks,
-            most_kept: free / 2,
             turns: if take_turns { turns } else { 0 },
             waiting: tasks.iter().filter(|held| held.waits).count(),
             refused: Vec::new(),
@@ -250,7 +243,7 @@ impl Pool {
     pub fn grant(&mut self, at: usize, plan: GrowPlan) -> bool {
         let request = plan.bytes();
         let kept = match plan.or_spill_rows {
-            true => self.asks.min(self.most_kept),
+            true => self.kept_for_scans(),
             false => 0,
         };
         if request.saturating_add(kept) > self.free {
@@ -268,6 +261,19 @@ impl Pool {
         true
     }
 
+    /// What rows that would spill leave for the scans yet to end: what those may ask for, up to
+    /// half of what was free when the graph opened.
+    fn kept_for_scans(&self) -> u64 {
+        let asks: u64 = self.tasks.iter().map(|held| held.floor.asks).sum();
+        let Memory {
+            budget,
+            floors,
+            host,
+            ..
+        } = self.memory;
+        asks.min((budget - floors - host) / 2)
+    }
+
     /// Task `at` has grown: its temporary bytes are free again.
     pub fn grown(&mut self, at: usize) {
         self.free += std::mem::take(&mut self.tasks[at].temporary);
@@ -278,7 +284,6 @@ impl Pool {
     pub fn ended(&mut self, at: usize) -> u64 {
         let held = std::mem::take(&mut self.tasks[at]);
         let freed = held.floor.bytes - held.floor.outputs;
-        self.asks -= held.floor.asks;
         self.free += held.extra + held.temporary;
         if held.floor.may_wait && self.waiting > 0 {
             self.turns += freed;

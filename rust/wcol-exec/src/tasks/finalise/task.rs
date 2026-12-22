@@ -32,7 +32,7 @@ use crate::tasks::reduce;
 use crate::tasks::reduce::program::SpillTarget;
 use crate::tasks::reduce::{schema, sized_config, Output, ReduceTask, Unsupported};
 use crate::tasks::row_sink::{parquet_sink_bytes, SINK_BYTES};
-use crate::tasks::row_spill::{self, RowSpill};
+use crate::tasks::row_spill::{self, RowSpill, Step};
 use crate::transport::port_budget::Slots;
 use crate::transport::spill::{Room, RunParts, SPILL_OP_RUN_READ};
 
@@ -245,7 +245,7 @@ pub(crate) struct Rows {
     ports: Vec<RowPort>,
     room: Room,
     /// Where the rows go that its host has no room for, if its tail takes them in parts.
-    spill: Option<Box<RowSpill>>,
+    spill: Option<RowSpill>,
     scopes: Scopes,
     /// Bytes the decoders of ended ports copied.
     copied: u64,
@@ -291,7 +291,8 @@ pub(crate) enum Input {
     Merge(Box<Merge>),
     /// Boxed: its final values and stream state are many times a row finaliser's.
     Stream(Box<Stream>),
-    Rows(Rows),
+    /// Boxed: its spill's state is many times the others' pointers.
+    Rows(Box<Rows>),
 }
 
 pub(crate) struct FinaliseTask {
@@ -372,15 +373,15 @@ impl FinaliseTask {
             }
             FinaliseInput::Rows => {
                 let keys = split_keys(&program.steps);
-                Input::Rows(Rows {
+                Input::Rows(Box::new(Rows {
                     ports: (0..input_ports).map(|_| RowPort::Waiting).collect(),
                     room: Room::new(spill_floor(&keys)),
                     spill: Some(keys)
                         .filter(|keys| !keys.is_empty())
-                        .map(|keys| Box::new(RowSpill::new(keys, parts))),
+                        .map(|keys| RowSpill::new(keys, parts)),
                     scopes: Scopes::default(),
                     copied: 0,
-                })
+                }))
             }
         };
         // Rows from no producers have all arrived: a late read that picked none still writes
@@ -494,37 +495,37 @@ impl Stream {
     }
 }
 
+/// What a task that keeps rows needs before it reads on.
+#[derive(Debug, PartialEq)]
+enum Needs {
+    Nothing,
+    /// Room for this many bytes, or it fails.
+    Room(usize),
+    /// Room for this many bytes, or it spills the rows it holds.
+    RoomOrSpill(usize),
+}
+
+/// What a task that holds `held` bytes needs, `besides` of them not its rows, with room for
+/// `room`. Where its rows may spill, as `splits` says, what cannot must have room first: a
+/// spill needs its blocks and leaves the dictionaries.
+fn needs(held: usize, besides: usize, room: usize, splits: bool) -> Needs {
+    match splits {
+        _ if held <= room => Needs::Nothing,
+        true if besides <= room => Needs::RoomOrSpill(held),
+        true => Needs::Room(besides),
+        false => Needs::Room(held),
+    }
+}
+
 impl Rows {
     /// The growth it waits on its host for, encoded: room for the rows its tail holds.
     pub(crate) fn growth(&self) -> Option<&[u8]> {
         self.room.asking()
     }
 
-    /// The host granted the growth asked for, or refused it: then the rows `tail` holds spill,
-    /// if that parts them and what else is held fits its room, or the task fails.
-    pub(crate) fn grown(&mut self, ok: bool, tail: &mut Tail) -> Result<(), FinaliseError> {
-        let Err(refused) = self.room.answer(ok) else {
-            self.ask(tail);
-            return Ok(());
-        };
-        let can_spill = self.can_spill();
-        match &mut self.spill {
-            Some(spill) if can_spill => spill.start(tail.take_held()),
-            _ => return Err(FinaliseError::tail(refused)),
-        }
-        .map_err(FinaliseError::tail)
-    }
-
-    /// Whether the rows its tail holds can spill: that parts them, and what it holds besides
-    /// fits its room.
-    fn can_spill(&self) -> bool {
-        self.spill.as_deref().is_some_and(RowSpill::splits)
-            && self.held_besides() <= self.room.bytes()
-    }
-
     /// Its spill, once it waits on its host for a run operation.
     pub(crate) fn spilling(&self) -> Option<&RowSpill> {
-        (self.spill.as_deref()).filter(|spill| spill.host().op_code() != 0)
+        (self.spill.as_ref()).filter(|spill| spill.host().op_code() != 0)
     }
 
     /// Where the bytes of the run read it waits on go.
@@ -534,12 +535,26 @@ impl Rows {
             .read_into()
     }
 
-    /// The host has run the run operation it waited on.
-    pub(crate) fn spilled(&mut self, ok: bool) -> WcolResult<()> {
-        match &mut self.spill {
-            Some(spill) => spill.complete(ok),
-            None => Err("a run operation of rows that do not spill".into()),
+    /// The host has answered the growth it waited on, or run the run operation.
+    pub(crate) fn complete(&mut self, ok: bool, tail: &mut Tail) -> WcolResult<()> {
+        match (&mut self.spill, self.room.asking()) {
+            (Some(spill), None) => spill.complete(ok),
+            _ => self.grown(ok, tail).map_err(WcolError::from),
         }
+    }
+
+    /// The host granted the growth asked for, or refused it: then the rows `tail` holds spill,
+    /// if it asked for room it can do without, or the task fails.
+    pub(crate) fn grown(&mut self, ok: bool, tail: &mut Tail) -> Result<(), FinaliseError> {
+        let Err(refused) = self.room.answer(ok) else {
+            self.ask(tail);
+            return Ok(());
+        };
+        match (self.needs(tail), &mut self.spill) {
+            (Needs::RoomOrSpill(_), Some(spill)) => spill.start(tail.take_held()),
+            _ => return Err(FinaliseError::tail(refused)),
+        }
+        .map_err(FinaliseError::tail)
     }
 
     /// Go on with a spill under way, before any more rows come: whether there is one.
@@ -554,46 +569,57 @@ impl Rows {
     /// then end it. Whether it ended: until it has, finish again once its sink's bytes are
     /// written.
     pub(crate) fn finish(&mut self, tail: &mut Tail) -> Result<bool, FinaliseError> {
-        if let Some(spill) = &mut self.spill {
-            if let Some(batches) = spill.load().map_err(FinaliseError::Rows)? {
+        let Some(spill) = &mut self.spill else {
+            return tail.end();
+        };
+        match spill.next_step().map_err(FinaliseError::Rows)? {
+            Step::Wait => {}
+            Step::Take(rows) => {
                 tail.cut()?;
-                for rows in batches {
-                    tail.push(rows)?;
-                }
-                self.ask(tail);
-                return Ok(false);
+                self.take(rows, tail)?;
             }
-            // The rest of rows some of which spilled go where the parts they belong to are.
-            if spill.has_split() {
-                match tail.take_held() {
-                    held if held.is_empty() => _ = spill.next_part(),
-                    held => spill.start(held).map_err(FinaliseError::tail)?,
+            Step::SpillRest => {
+                let rest = tail.take_held();
+                spill.spill_rest(rest).map_err(FinaliseError::tail)?;
+            }
+            Step::Send => {
+                // A limit that has its rows needs no other part.
+                if tail.send()?
+                    && (tail.full() || !spill.next_part().map_err(FinaliseError::tail)?)
+                {
+                    return tail.close().map(|()| true);
                 }
-                return Ok(false);
             }
         }
-        if !tail.send()? {
-            return Ok(false);
-        }
-        if !tail.full() && self.spill.as_deref_mut().is_some_and(RowSpill::next_part) {
-            return Ok(false);
-        }
-        tail.close().map(|()| true)
+        Ok(false)
     }
 
-    /// Ask for room for what it holds past a slot's rows, if it is more than its room: first
-    /// for what it cannot spill, where its rows can.
+    /// Hand `rows` to `tail`, then ask for the room they need.
+    fn take(&mut self, rows: Vec<OwnedWcolBatch>, tail: &mut Tail) -> Result<(), FinaliseError> {
+        for rows in rows {
+            tail.push(rows)?;
+        }
+        self.ask(tail);
+        Ok(())
+    }
+
+    /// Ask for the room it needs, if that is more than it has.
     fn ask(&mut self, tail: &Tail) {
-        let (held, besides) = (self.held(tail), self.held_besides());
-        let splits = self.spill.as_deref().is_some_and(RowSpill::splits);
-        if held <= self.room.bytes() {
-            return;
+        match self.needs(tail) {
+            Needs::Nothing => {}
+            Needs::Room(bytes) => self.room.ask(bytes),
+            Needs::RoomOrSpill(bytes) => self.room.ask_or_spill(bytes),
         }
-        match splits {
-            true if besides <= self.room.bytes() => self.room.ask_or_spill(held),
-            true => self.room.ask(besides),
-            false => self.room.ask(held),
-        }
+    }
+
+    fn needs(&self, tail: &Tail) -> Needs {
+        let splits = self.spill.as_ref().is_some_and(RowSpill::splits);
+        needs(
+            self.held(tail),
+            self.held_besides(),
+            self.room.bytes(),
+            splits,
+        )
     }
 
     /// What it holds past a slot's rows, decoded, that the next slot's must find room beside:
@@ -613,7 +639,7 @@ impl Rows {
                 RowPort::Waiting | RowPort::Ended => 0,
             })
             .sum();
-        let spill = self.spill.as_deref().map_or(0, RowSpill::held);
+        let spill = self.spill.as_ref().map_or(0, RowSpill::held);
         dictionaries.saturating_mul(2).saturating_add(spill)
     }
 
@@ -641,14 +667,13 @@ impl Rows {
         };
         // Each frame is read where it lies in the slot; one after the end frame fails.
         ingress.feed(bytes).map_err(FinaliseError::Rows)?;
-        for mut rows in ingress.take_batches() {
+        let mut batches = ingress.take_batches();
+        for rows in &mut batches {
             scopes
-                .rescope(port, &mut rows)
+                .rescope(port, rows)
                 .map_err(|why| FinaliseError::Rows(why.into()))?;
-            tail.push(rows)?;
         }
-        self.ask(tail);
-        Ok(())
+        self.take(batches, tail)
     }
 
     /// Bytes the ports' decoders copied from their input slots.

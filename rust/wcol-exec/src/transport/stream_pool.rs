@@ -1562,10 +1562,7 @@ impl StreamPoolSession {
             Driver::Finalise(f) => match &mut f.input {
                 Input::Merge(m) if m.growth().is_some() => m.grown(ok).map_err(WcolError::from),
                 Input::Merge(m) => m.reduce.complete_spill(ok),
-                Input::Rows(rows) if rows.growth().is_some() => {
-                    rows.grown(ok, &mut f.tail).map_err(WcolError::from)
-                }
-                Input::Rows(rows) => rows.spilled(ok),
+                Input::Rows(rows) => rows.complete(ok, &mut f.tail),
                 Input::Stream(_) => Err(no_spill()),
             },
             #[cfg(feature = "native")]

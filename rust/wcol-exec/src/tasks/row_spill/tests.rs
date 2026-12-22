@@ -77,14 +77,19 @@ fn spill_rows(
     }
 }
 
-/// The rows of the part being read back.
-fn load(spill: &mut RowSpill, runs: &mut HashMap<String, Vec<u8>>) -> Vec<OwnedWcolBatch> {
+/// The next part, if one is left, all of its rows read back.
+fn next_part(
+    spill: &mut RowSpill,
+    runs: &mut HashMap<String, Vec<u8>>,
+) -> Option<Vec<OwnedWcolBatch>> {
     let mut rows = Vec::new();
-    while let Some(batches) = spill.load().unwrap() {
-        rows.extend(batches);
-        serve(spill, runs);
-    }
-    rows
+    spill.next_part().unwrap().then(|| loop {
+        match spill.next_step().unwrap() {
+            Step::Wait => serve(spill, runs),
+            Step::Take(batches) => rows.extend(batches),
+            Step::SpillRest | Step::Send => return rows,
+        }
+    })
 }
 
 /// Rows spilled in turns come back once each, those of one key in one part, in the order they
@@ -94,6 +99,7 @@ fn a_part_holds_its_keys_rows_in_the_order_they_came() {
     let key = |place: i64| place * 31 % 1000 - 1;
     for deep in [false, true] {
         let (mut spill, mut runs) = (RowSpill::new(vec![KEY], RunParts::Any), HashMap::new());
+        assert!(matches!(spill.next_step().unwrap(), Step::Send));
         for turn in 0..3 {
             let held = (0..4).map(|at| {
                 let from = (turn * 4 + at) * 5000;
@@ -101,11 +107,10 @@ fn a_part_holds_its_keys_rows_in_the_order_they_came() {
             });
             spill_rows(&mut spill, held.collect(), &mut runs);
         }
-        assert!(spill.has_split());
+        assert!(matches!(spill.next_step().unwrap(), Step::SpillRest));
         let (mut parts, mut split) = (Vec::new(), 0);
-        while spill.next_part() {
-            let held = load(&mut spill, &mut runs);
-            if deep && spill.level == 1 {
+        while let Some(held) = next_part(&mut spill, &mut runs) {
+            if deep && spill.state.source().digit() == 1 {
                 assert!(spill.splits());
                 spill_rows(&mut spill, held, &mut runs);
                 split += 1;
@@ -130,18 +135,15 @@ fn a_part_holds_its_keys_rows_in_the_order_they_came() {
     }
 }
 
-/// A part of one key does not split; nor does any once its hash's digits have run out.
+/// A part of one key does not split; the input may, as only a spill tells its keys.
 #[test]
-fn rows_of_one_hash_do_not_split() {
+fn a_part_of_one_key_does_not_split() {
     let (mut spill, mut runs) = (RowSpill::new(vec![KEY], RunParts::Any), HashMap::new());
     assert!(spill.splits());
     spill_rows(&mut spill, vec![rows(0..100, |_| 7)], &mut runs);
-    assert!(spill.next_part());
+    assert_eq!(next_part(&mut spill, &mut runs).unwrap().len(), 1);
     assert!(!spill.splits());
-    assert_eq!(load(&mut spill, &mut runs).len(), 1);
-    assert!(!spill.next_part());
-    spill.level = LEVELS;
-    assert!(!spill.splits());
+    assert!(next_part(&mut spill, &mut runs).is_none());
 }
 
 /// A run the host fails to write, or to read, fails for a retry.
@@ -154,9 +156,60 @@ fn a_failed_operation_may_be_retried() {
     assert_eq!(failed.class(), ErrorClass::Retryable);
     let mut spill = RowSpill::new(vec![KEY], RunParts::Any);
     spill_rows(&mut spill, vec![rows(0..100, |place| place)], &mut runs);
-    assert!(spill.next_part());
-    assert!(spill.load().unwrap().unwrap().is_empty());
+    assert!(spill.next_part().unwrap());
+    assert!(matches!(spill.next_step().unwrap(), Step::Wait));
     assert_eq!(spill.host().op_code(), SPILL_OP_RUN_READ);
     let failed = spill.complete(false).unwrap_err();
     assert_eq!(failed.class(), ErrorClass::Retryable);
+}
+
+/// Each digit is four bits of the hash's low half, the lowest first.
+#[test]
+fn a_digit_picks_a_rows_part() {
+    let hash = 0xffff_ffff_7654_3210;
+    let parts: Vec<usize> = (0..DIGITS).map(|digit| part_of(hash, digit)).collect();
+    assert_eq!(parts, [0, 1, 2, 3, 4, 5, 6, 7]);
+}
+
+/// Rows are written by part, a part's in the order they came, each part with its hashes' range.
+#[test]
+fn rows_are_ordered_by_part() {
+    let split = by_part(&[0x21, 0x10, 0x31, 0x0f, 0x11], 0);
+    assert_eq!(split.order, [1, 0, 2, 4, 3]);
+    assert_eq!((split.ends[0], split.ends[1]), (1, 4));
+    assert_eq!((split.ends[14], split.ends[15]), (4, 5));
+    assert_eq!(split.hashes[0], Hashes(0x10, 0x10));
+    assert_eq!(split.hashes[1], Hashes(0x11, 0x31));
+    assert_eq!(split.hashes[2], Hashes::NONE);
+    // By the next digit, the rows of parts 1, 2 and 3 above are apart.
+    assert_eq!(by_part(&[0x21, 0x31, 0x11], 1).order, [2, 0, 1]);
+}
+
+/// A part's own parts are read back first, in order, then those that waited; and only those
+/// with rows.
+#[test]
+fn a_parts_own_parts_are_read_back_before_the_rest() {
+    let part = |digit, run| Part {
+        extents: vec![Extent { run, at: 0, end: 9 }],
+        ..Part::new(digit)
+    };
+    let mut split: Split = Box::new(std::array::from_fn(|_| Part::new(2)));
+    (split[3], split[8]) = (part(2, 5), part(2, 6));
+    let queue = queued(vec![part(1, 2), part(1, 1)], split);
+    assert_eq!(queue, [part(1, 2), part(1, 1), part(2, 6), part(2, 5)]);
+}
+
+/// Rows split while a digit is left that their hashes may differ by.
+#[test]
+fn rows_split_until_one_hash_or_no_digit_is_left() {
+    let splits = |digit, hashes| {
+        let part = Part {
+            hashes,
+            ..Part::new(digit)
+        };
+        part.splits()
+    };
+    assert!(splits(DIGITS - 1, Hashes(1, 2)));
+    assert!(!splits(DIGITS, Hashes(1, 2)));
+    assert!(!splits(1, Hashes(2, 2)));
 }

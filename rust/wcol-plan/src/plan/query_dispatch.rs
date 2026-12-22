@@ -35,7 +35,9 @@ use wcol_exec::tasks::scan::program::scanner::{
     chunk_columns, groups_footer, size_scan, Dictionaries, Reads, ScannerSettings, Unscannable,
     SCAN_BYTES_LIMIT,
 };
-use wcol_exec::tasks::scan::program::{row_id_of, ScanOutput, ScanProgram, ScanSource};
+use wcol_exec::tasks::scan::program::{
+    lent_columns, row_id_of, ScanOutput, ScanProgram, ScanSource,
+};
 use wcol_exec::tasks::scan::task::task_bytes;
 use wcol_exec::transport::port_budget::Slots;
 use wcol_parquet::Plan;
@@ -105,7 +107,7 @@ impl<'a> Table<'a> {
 }
 
 /// The catalog entry of a scan's row-id column (an INT64 with no nulls).
-fn row_id_catalog_column() -> CatalogColumn {
+pub(crate) fn row_id_catalog_column() -> CatalogColumn {
     CatalogColumn {
         name: "__row_id".to_string(),
         kind: ColumnKind::Number,
@@ -123,7 +125,7 @@ fn row_id_catalog_column() -> CatalogColumn {
 /// of it that its input's entry does not prove. Two numbers' arithmetic or comparison is NULL
 /// where either may be; a `CASE`, a remainder (by zero) and a float's arithmetic (past f64)
 /// may be NULL anywhere.
-fn computed_catalog_column(
+pub(crate) fn computed_catalog_column(
     computed: &Computed,
     catalog: &[CatalogColumn],
 ) -> Result<CatalogColumn, String> {
@@ -301,7 +303,7 @@ pub(crate) fn plan_inlined(
 }
 
 /// What the SQL frontend knows of `footer`'s columns.
-fn footer_columns(footer: &Plan) -> Vec<Column<'_>> {
+pub(crate) fn footer_columns(footer: &Plan) -> Vec<Column<'_>> {
     footer
         .leaves
         .iter()
@@ -315,6 +317,7 @@ fn footer_columns(footer: &Plan) -> Vec<Column<'_>> {
             integer: wcol_parquet::physical_type::is_integer(leaf.physical),
             float: wcol_parquet::physical_type::is_float(leaf.physical),
             print: print(leaf.logical),
+            side: None,
         })
         .collect()
 }
@@ -413,7 +416,8 @@ fn scan_program(
     reads: Reads,
     memory: Option<usize>,
 ) -> WcolResult<ScanProgram> {
-    let output = scan_output(&plan.shape, &source, computed, catalog, COMBINER_BYTES);
+    let lent = lent_columns(&source.groups, computed);
+    let output = scan_output(&plan.shape, &lent, computed, catalog, COMBINER_BYTES);
     let size = |limit: usize| {
         // At most the window given, so it fits in a u32.
         let window = (reads.window as usize * limit / SCAN_BYTES_LIMIT).max(1) as u32;
@@ -540,12 +544,22 @@ pub(crate) fn scan_graph(
     config: &PhysicalPlannerConfig,
     columns: &[ResultColumn],
 ) -> WcolResult<ExecutionPlan> {
-    let scans = || node_programs(plan, table, batch_rows, config);
+    let programs = node_programs(plan, table, batch_rows, config)?;
+    shape_graph(plan, programs, config, columns)
+}
+
+/// The graph that runs what `plan`'s shape runs after its producers, `programs`: scans, or a
+/// join's tasks in scans' place ([`crate::plan::join_plan`]).
+pub(crate) fn shape_graph(
+    plan: &ScanPlan,
+    mut programs: Vec<NodeProgram>,
+    config: &PhysicalPlannerConfig,
+    columns: &[ResultColumn],
+) -> WcolResult<ExecutionPlan> {
     match &plan.shape {
         Shape::Parts { .. } => {
             // Each scan writes its rows as the catalog types and names them
             // ([`wcol_parquet::sink_columns`]): each under its result column's name.
-            let mut programs = scans()?;
             for column in columns {
                 for scan in &mut programs {
                     if let Some(entry) = scan.program.catalog.get_mut(column.column as usize) {
@@ -562,7 +576,6 @@ pub(crate) fn scan_graph(
             project,
             row_group_rows,
         } => {
-            let programs = scans()?;
             let sink = Sink::Parquet {
                 row_group_rows: *row_group_rows,
             };
@@ -579,7 +592,6 @@ pub(crate) fn scan_graph(
             project,
             sink,
         } => {
-            let programs = scans()?;
             let project = project.as_deref();
             let ids = project.unwrap_or(&plan.columns);
             let file = row_file(*sink, ids, catalog(&programs), windows, columns)?;
@@ -597,7 +609,6 @@ pub(crate) fn scan_graph(
             project,
             sink,
         } => {
-            let programs = scans()?;
             let project = project.as_deref();
             let ids = project.unwrap_or(&plan.columns);
             let file = row_file(*sink, ids, catalog(&programs), windows, columns)?;
@@ -606,7 +617,6 @@ pub(crate) fn scan_graph(
             build_hash_window_graph(programs, config, window, root, partitioning.partitions)
         }
         Shape::Gather(merge) => {
-            let programs = scans()?;
             let steps = merge_steps(merge, columns, catalog(&programs))?;
             build_aggregate_graph(programs, merge, config, steps)
         }
@@ -614,7 +624,6 @@ pub(crate) fn scan_graph(
             partitioning,
             merge,
         } => {
-            let programs = scans()?;
             let steps = merge_steps(merge, columns, catalog(&programs))?;
             let keys = partitioning.partial_keys(&merge.aggregate.group_by);
             build_hash_graph(

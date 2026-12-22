@@ -2,8 +2,8 @@
 
 use super::inline::has_window;
 use super::lower::same_name;
-use super::walk::{children, visit_all};
-use super::{AggFn, BinOp, Expr, Ident, Query};
+use super::walk::{children, visit_all, visit_mut};
+use super::{AggFn, BinOp, Expr, Ident, Query, Reads};
 use crate::plan::logical::{Aggregate, Body, Limit, WcolLogicalPlan};
 use wcol_aggregate::CountBound;
 use wcol_exec::kernels::compute::{parses, Regex, Replace};
@@ -17,6 +17,8 @@ use wcol_predicate::{CmpOp, Literal, Predicate};
 
 use wcol_data::catalog::{ColumnKind, TimeUnit};
 
+mod compare;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Column<'a> {
     pub name: &'a str,
@@ -29,6 +31,8 @@ pub struct Column<'a> {
     /// other than plain is a type that no function, and no aggregate but a count, MIN or
     /// MAX (and a DECIMAL's SUM and AVG), takes.
     pub print: Print,
+    /// In a join, the name of the side whose column it is ([`super::Reads::Join`]).
+    pub side: Option<&'a str>,
 }
 
 /// One result column, in `SELECT` order.
@@ -90,15 +94,20 @@ pub fn plan_query(
 
 /// `query`, each of its names that only `columns` settle ([`Expr::ColumnOr`]) settled.
 fn settled<'a>(mut query: Query<'a>, columns: &[Column<'_>]) -> Query<'a> {
-    visit_all(&mut query, &mut |expr| {
-        while let Expr::ColumnOr { name, otherwise } = expr {
-            *expr = match find_column(name.0, columns) {
-                Ok(_) => Expr::Ident(*name),
-                Err(_) => std::mem::replace(otherwise, Expr::Null),
+    let mut settle = |expr: &mut Expr<'a>| {
+        while let Expr::ColumnOr { column, otherwise } = expr {
+            let settled = match column_id(column, columns) {
+                Err(PlanError::UnknownColumn | PlanError::UnknownTable) => otherwise,
+                _ => column,
             };
+            *expr = std::mem::replace(&mut **settled, Expr::Null);
         }
         true
-    });
+    };
+    visit_all(&mut query, &mut settle);
+    if let Reads::Join(join) = &mut query.from {
+        visit_mut(&mut join.on, &mut settle);
+    }
     query
 }
 
@@ -109,6 +118,33 @@ pub fn plan_lowered<'a>(
     written: &[super::SelectItem<'_>],
     columns: &[Column<'a>],
 ) -> Result<(WcolLogicalPlan, Vec<OutputItem>), PlanError> {
+    let (logical, output, _) = plan_lowered_join(query, written, columns)?;
+    Ok((logical, output))
+}
+
+/// A JOIN's ON ([`super::JoinReads`]), numbered as its plan's filter is.
+#[derive(Debug, Default)]
+pub struct JoinOn {
+    /// Its equalities of a table column of each side, `=` or `IS NOT DISTINCT FROM`: key parts,
+    /// text's too, which no predicate compares.
+    pub keys: Vec<OnKey>,
+    /// The rest of it.
+    pub predicates: Vec<Predicate>,
+}
+
+/// An equality of two table columns, each of another side, and whether two NULLs are equal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OnKey {
+    pub columns: [u32; 2],
+    pub null_safe: bool,
+}
+
+/// [`plan_lowered`] of a query of a JOIN, and its ON: none for a query of one table.
+pub fn plan_lowered_join<'a>(
+    query: Query<'a>,
+    written: &[super::SelectItem<'_>],
+    columns: &[Column<'a>],
+) -> Result<(WcolLogicalPlan, Vec<OutputItem>, JoinOn), PlanError> {
     let row_count = |value: u64| {
         u32::try_from(value)
             .map(u64::from)
@@ -119,6 +155,19 @@ pub fn plan_lowered<'a>(
     let skip = row_count(query.offset.unwrap_or(0))?;
     let limit = (fetch.is_some() || skip != 0).then_some(Limit { skip, fetch });
     let mut cols = Columns::new(columns);
+    let mut on = JoinOn::default();
+    if let Reads::Join(join) = &query.from {
+        let mut conjuncts = vec![&join.on];
+        while let Some(conjunct) = conjuncts.pop() {
+            match conjunct {
+                Expr::And(left, right) => conjuncts.extend([&**right, &**left]),
+                _ => match on_key(conjunct, &cols) {
+                    Some(key) => on.keys.push(key),
+                    None => on.predicates.extend(collect_filters(conjunct, &mut cols)?),
+                },
+            }
+        }
+    }
     let filter = match &query.where_ {
         Some(pred) => collect_filters(pred, &mut cols)?,
         None => Vec::new(),
@@ -275,7 +324,10 @@ pub fn plan_lowered<'a>(
         })
         .transpose()?;
     let output = output_items(&query.select, written, &cols, selected, &picked, &windows)?;
-    let mut scanned: Vec<u32> = filter.iter().flat_map(Predicate::columns).collect();
+    let mut scanned: Vec<u32> = (filter.iter().chain(&on.predicates))
+        .flat_map(Predicate::columns)
+        .chain(on.keys.iter().flat_map(|key| key.columns))
+        .collect();
     scanned.extend(&agg.group_by);
     scanned.extend(agg.aggregates.iter().filter_map(|agg| agg.column));
     scanned.extend(cols.computed.iter().flat_map(|column| column.expr.inputs()));
@@ -297,7 +349,7 @@ pub fn plan_lowered<'a>(
         Body::Rows { project, windows }
     };
     let logical = WcolLogicalPlan {
-        table: query.from.0.to_string(),
+        table: (query.from.table()).map_or_else(String::new, |table| table.0.to_string()),
         columns: scanned,
         computed: cols.computed,
         filter,
@@ -305,7 +357,7 @@ pub fn plan_lowered<'a>(
         sort,
         limit,
     };
-    Ok((logical, output))
+    Ok((logical, output, on))
 }
 
 /// `plan` ordered as its LIMIT cuts it: after the query's own ORDER BY keys, every result
@@ -559,7 +611,7 @@ impl<'q, 'a> Columns<'q, 'a> {
             _ => {}
         }
         let computed = match expr {
-            Expr::Ident(Ident(name)) => return find_column(name, self.table),
+            Expr::Ident(_) | Expr::Qualified { .. } => return column_id(expr, self.table),
             Expr::Int(value) => ColumnExpr::Constant(Value::Int(*value)),
             Expr::Str(text) => ColumnExpr::Constant(Value::Text(text.to_string())),
             Expr::Binary { op, left, right } => {
@@ -587,11 +639,10 @@ impl<'q, 'a> Columns<'q, 'a> {
                 }
             }
             // A truth as a value: 1 or 0.
-            Expr::Compare { op, left, right } => ColumnExpr::Compare {
-                op: *op,
-                left: self.number(left)?,
-                right: self.number(right)?,
-            },
+            Expr::Compare { op, left, right } => {
+                let (op, (left, right)) = (*op, self.comparands(left, right)?);
+                ColumnExpr::Compare { op, left, right }
+            }
             // DuckDB writes an integer's digits, and text is itself.
             Expr::Cast { expr: value, to } if casts_to_text(*to) => {
                 let id = self.resolve(value)?;
@@ -983,6 +1034,20 @@ fn expr_to_col_id(expr: &Expr, columns: &[Column<'_>]) -> Option<u32> {
     find_column(expr_to_col_name(expr)?, columns).ok()
 }
 
+/// The table column `expr` names, in a join qualified with its side's name.
+fn column_id(expr: &Expr<'_>, columns: &[Column<'_>]) -> Result<u32, PlanError> {
+    let (table, name) = match *expr {
+        Expr::Ident(Ident(name)) => return find_column(name, columns),
+        Expr::Qualified { table, column } => (table, column.0),
+        _ => return Err(PlanError::UnknownColumn),
+    };
+    let of_side = |column: &Column<'_>| column.side.is_some_and(|own| same_name(Ident(own), table));
+    let first = columns.iter().position(of_side);
+    let first = first.ok_or(PlanError::UnknownTable)?;
+    let count = columns[first..].iter().take_while(|c| of_side(c)).count();
+    Ok(first as u32 + find_column(name, &columns[first..first + count])?)
+}
+
 /// A literal, kept exact: an integer above 2^53 must not round through `f64`.
 fn expr_to_literal(expr: &Expr<'_>) -> Option<Literal> {
     match expr {
@@ -1291,7 +1356,7 @@ fn group_operand(
             }
             return Ok(rest);
         }
-        Expr::Ident(_) => {
+        Expr::Ident(_) | Expr::Qualified { .. } => {
             return Err(PlanError::Unsupported(
                 "selected column is neither a key nor an aggregate",
             ))
@@ -1352,6 +1417,30 @@ pub(super) fn has_aggregate(expr: &Expr<'_>) -> bool {
         Expr::Window(_) => false,
         _ => children(expr).into_iter().any(has_aggregate),
     }
+}
+
+/// `conjunct` of a JOIN's ON as a key part: an equality of a table column of each side, of one
+/// type, whose stored values are then equal where the values are.
+fn on_key(conjunct: &Expr<'_>, cols: &Columns<'_, '_>) -> Option<OnKey> {
+    let (left, right, null_safe) = match conjunct {
+        Expr::Compare {
+            op: CmpOp::Eq,
+            left,
+            right,
+        } => (left, right, false),
+        Expr::NotDistinct { left, right } => (left, right, true),
+        _ => return None,
+    };
+    let column = |expr: &Expr<'_>| {
+        let id = cols.find(expr)?;
+        Some((id, cols.table.get(id as usize)?))
+    };
+    let ((left, a), (right, b)) = (column(left)?, column(right)?);
+    let alike = (a.kind, a.print) == (b.kind, b.print);
+    (a.side != b.side && alike).then_some(OnKey {
+        columns: [left, right],
+        null_safe,
+    })
 }
 
 /// `pred` as a conjunction of predicates.
@@ -2021,6 +2110,7 @@ mod tests {
                 integer: true,
                 float: false,
                 print: Print::Plain,
+                side: None,
             },
             Column {
                 name: "Income",
@@ -2028,6 +2118,7 @@ mod tests {
                 integer: true,
                 float: false,
                 print: Print::Plain,
+                side: None,
             },
             Column {
                 name: "URL",
@@ -2035,6 +2126,7 @@ mod tests {
                 integer: false,
                 float: false,
                 print: Print::Plain,
+                side: None,
             },
         ]
     }
@@ -2234,6 +2326,7 @@ mod tests {
             integer: true,
             float: false,
             print: Print::Plain,
+            side: None,
         });
         for sql in [
             "SELECT a FROM t",
@@ -2608,6 +2701,7 @@ mod tests {
             integer: false,
             float: true,
             print: Print::Plain,
+            side: None,
         });
         let plan = |sql| parse_sql_v0(sql).map(|query| plan_query(&query, &table));
         let (planned, _) =
@@ -3237,6 +3331,7 @@ mod tests {
                 integer: false,
                 float: false,
                 print: Print::Plain,
+                side: None,
             },
             columns()[1],
         ];

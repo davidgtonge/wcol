@@ -247,36 +247,51 @@ impl ScanOutput {
 /// separated the aggregates.
 ///
 /// Mixed grouped `COUNT(DISTINCT)` and ordinary aggregates become two computations:
-/// group-keyed ordinary states, and pair-keyed distinct values. They converge through
-/// existing reduction after the distinct producer folds pairs into group counts.
+/// group-keyed ordinary states, and pair-keyed distinct values. `COUNT(DISTINCT)`s of several
+/// columns become one pair-keyed computation per column, after the ordinary states if any,
+/// grouped or not. They converge through existing reduction after each distinct producer folds
+/// its pairs into group counts.
 pub fn scan_computations(
     group_by: &[u32],
     aggregates: &[AggExpr],
 ) -> Vec<(Vec<u32>, Vec<AggExpr>)> {
-    let split = !group_by.is_empty()
-        && aggregates
-            .iter()
-            .any(|agg| agg.kind == AggKind::CountDistinct)
-        && aggregates
-            .iter()
-            .any(|agg| agg.kind != AggKind::CountDistinct)
-        && aggregates
-            .iter()
-            .all(|agg| agg.kind != AggKind::ApproxDistinct);
-    if !split {
-        return vec![(group_by.to_vec(), aggregates.to_vec())];
-    }
+    let columns = distinct_columns(aggregates);
     let ordinary: Vec<_> = aggregates
         .iter()
         .filter(|agg| agg.kind != AggKind::CountDistinct)
         .cloned()
         .collect();
-    let distinct: Vec<_> = aggregates
+    let mixed = !group_by.is_empty()
+        && !columns.is_empty()
+        && !ordinary.is_empty()
+        && ordinary
+            .iter()
+            .all(|agg| agg.kind != AggKind::ApproxDistinct);
+    if columns.len() < 2 && !mixed {
+        return vec![(group_by.to_vec(), aggregates.to_vec())];
+    }
+    let distinct = columns.into_iter().map(|column| {
+        let counts = aggregates
+            .iter()
+            .filter(|agg| agg.kind == AggKind::CountDistinct && agg.column == Some(column));
+        (group_by.to_vec(), counts.cloned().collect())
+    });
+    let ordinary = (!ordinary.is_empty()).then(|| (group_by.to_vec(), ordinary));
+    ordinary.into_iter().chain(distinct).collect()
+}
+
+/// The columns `aggregates`' `COUNT(DISTINCT)`s count, each once, in order of first use.
+pub fn distinct_columns(aggregates: &[AggExpr]) -> Vec<u32> {
+    let mut columns = Vec::new();
+    let counted = aggregates
         .iter()
-        .filter(|agg| agg.kind == AggKind::CountDistinct)
-        .cloned()
-        .collect();
-    vec![(group_by.to_vec(), ordinary), (group_by.to_vec(), distinct)]
+        .filter(|agg| agg.kind == AggKind::CountDistinct);
+    for column in counted.filter_map(|agg| agg.column) {
+        if !columns.contains(&column) {
+            columns.push(column);
+        }
+    }
+    columns
 }
 
 #[derive(Clone, Debug, PartialEq)]

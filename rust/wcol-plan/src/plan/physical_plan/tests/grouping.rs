@@ -227,3 +227,46 @@ fn four_nodes_four_reducers() -> PhysicalPlannerConfig {
     config.hash_aggregate.reducers = Some(4);
     config
 }
+
+fn distinct(column: u32) -> AggExpr {
+    AggExpr {
+        kind: AggKind::CountDistinct,
+        column: Some(column),
+        offset: 0,
+    }
+}
+
+#[test]
+fn distincts_of_two_columns_hash_however_few_their_groups() {
+    // Few groups would gather, whose scans keep one computation; two distinct columns are two.
+    let mut meta = million_row_keys();
+    meta.leaf_distinct_upper = vec![Some(20), Some(50)];
+    let plan = grouped(vec![0, 1], vec![], vec![distinct(0), distinct(1)]);
+    let lower = |config| lower_to_physical(&plan, &meta, &nodes(1), &config);
+    let hashed = placed(lower(PhysicalPlannerConfig::default()).unwrap());
+    assert_eq!(hash(&hashed).map(|(_, partitions)| partitions), Some(2));
+    let mut one = PhysicalPlannerConfig::default();
+    one.hash_aggregate.reducers = Some(1);
+    assert!(matches!(lower(one), Err(PlanError::Unsupported(_))));
+}
+
+#[test]
+fn distincts_of_two_columns_are_sized_by_the_one_with_most_values() {
+    let mut meta = million_row_keys();
+    meta.leaf_distinct_upper = vec![Some(20), None];
+    let sized = |aggregates| {
+        let plan = grouped(vec![0, 1], vec![], aggregates);
+        let config = PhysicalPlannerConfig::default();
+        placed(lower_to_physical(&plan, &meta, &nodes(1), &config).unwrap()).estimated_group_bytes
+    };
+    let most = sized(vec![distinct(1)]);
+    assert_ne!(sized(vec![distinct(0)]), most);
+    assert_eq!(sized(vec![distinct(0), distinct(1)]), most);
+}
+
+#[test]
+fn a_distinct_of_a_group_key_adds_no_exchange_key() {
+    assert_eq!(exchange_keys(&[0], &[distinct(0)]), [0]);
+    assert_eq!(exchange_keys(&[0], &[distinct(0), distinct(1)]), [0, 1]);
+    assert_eq!(exchange_keys(&[], &[distinct(1), distinct(0)]), [1]);
+}

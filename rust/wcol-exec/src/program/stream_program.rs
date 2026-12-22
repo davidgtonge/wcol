@@ -16,6 +16,9 @@ pub const OP_HASH_REDUCER: u8 = 18;
 pub const OP_FINALISE: u8 = 20;
 /// One scan task (`docs/scan-task.md`): a [`crate::program::ScanProgram`].
 pub const OP_SCAN: u8 = 19;
+/// One join task (`crate::tasks::join`): one partition of both sides' rows in, joined rows
+/// through a scan's output stage out.
+pub const OP_JOIN: u8 = 21;
 
 pub struct PlanCursor<'a> {
     bytes: &'a [u8],

@@ -129,7 +129,7 @@ impl<'c> Columns<'_, 'c> {
 }
 
 /// A combine, open: its combiner, and the keyed segment of the lent batch.
-pub(super) struct CombineOutput {
+pub(crate) struct CombineOutput {
     combiner: Combiner,
     inputs: Inputs,
     /// Where the lent batch's columns are, placed when it was taken.
@@ -161,7 +161,7 @@ pub(super) struct CombineOutput {
 /// first key part is greater, or NULL (last, ascending), is of no group that can be output:
 /// dropping it leaves every such group's rows, and its aggregates, whole.
 #[derive(Debug)]
-pub(super) struct Least {
+pub(crate) struct Least {
     n: usize,
     values: Vec<i64>,
 }
@@ -184,7 +184,7 @@ impl Least {
     }
 
     /// The `n`-th least value: no later row past it is wanted. `None` until `n` are known.
-    pub(super) fn bound(&self) -> Option<i64> {
+    pub(crate) fn bound(&self) -> Option<i64> {
         (self.values.len() == self.n).then(|| self.values[self.n - 1])
     }
 
@@ -355,7 +355,7 @@ impl Inputs {
 }
 
 impl CombineOutput {
-    pub(super) fn open(
+    pub(crate) fn open(
         combine: &Combine,
         catalog: &[CatalogColumn],
         slot_bytes: usize,
@@ -385,38 +385,38 @@ impl CombineOutput {
     }
 
     /// The bound its smallest groups put on the first key part, if they do.
-    pub(super) fn least(&self) -> Option<&Least> {
+    pub(crate) fn least(&self) -> Option<&Least> {
         self.least.as_ref()
     }
 
-    pub(super) fn ports(&self) -> u32 {
+    pub(crate) fn ports(&self) -> u32 {
         self.partitions
     }
 
-    pub(super) fn port_base(&self) -> u32 {
+    pub(crate) fn port_base(&self) -> u32 {
         self.port_base
     }
 
-    pub(super) fn set_port_base(&mut self, base: u32) {
+    pub(crate) fn set_port_base(&mut self, base: u32) {
         self.port_base = base;
     }
 
     /// Exclusive nanoseconds of the combine: key, lookup, update, flush, resume.
-    pub(super) fn timings(&self) -> Timings {
+    pub(crate) fn timings(&self) -> Timings {
         self.timings
     }
 
-    pub(super) fn stats(&self) -> wcol_aggregate::CombineStats {
+    pub(crate) fn stats(&self) -> wcol_aggregate::CombineStats {
         self.combiner.stats()
     }
 
-    pub(super) fn keying_stats(&self) -> KeyingStats {
+    pub(crate) fn keying_stats(&self) -> KeyingStats {
         self.keyed.stats
     }
 
     /// The port whose frame is next: a flush's, then, once the scan has ended, each port's
     /// End frame. Ports are this computation's local partitions plus [`Self::port_base`].
-    pub(super) fn pending_port(&self) -> Option<u32> {
+    pub(crate) fn pending_port(&self) -> Option<u32> {
         let ending = self.ending.filter(|&port| port < self.partitions);
         self.combiner
             .next_partition()
@@ -425,13 +425,13 @@ impl CombineOutput {
     }
 
     /// Whether the lent batch has rows left to take, once the flush has gone.
-    pub(super) fn resuming(&self) -> bool {
+    pub(crate) fn resuming(&self) -> bool {
         self.resume.is_some()
     }
 
     /// Take `batch`'s rows that `words` keep (all when `None`), `passed` of them. A full
     /// combiner starts a flush, and the rest waits for it: [`Self::resume`].
-    pub(super) fn take_words(
+    pub(crate) fn take_words(
         &mut self,
         batch: &WcolBatch<'_>,
         words: Option<&[u32]>,
@@ -460,7 +460,7 @@ impl CombineOutput {
 
     /// Take the rest of the lent batch, `batch` again, once the flush has gone: from the row
     /// it stopped at, its selection kept.
-    pub(super) fn resume(&mut self, batch: &WcolBatch<'_>) -> WcolResult<()> {
+    pub(crate) fn resume(&mut self, batch: &WcolBatch<'_>) -> WcolResult<()> {
         let row = self.resume.take().ok_or("no batch waits to resume")?;
         self.go(batch, row, true)
     }
@@ -520,12 +520,12 @@ impl CombineOutput {
     }
 
     /// Close the frames the combiner left open for more forwarded rows: the scan waits.
-    pub(super) fn close(&mut self) {
+    pub(crate) fn close(&mut self) {
         self.combiner.close();
     }
 
     /// Send what the combiner holds, then end every port's stream: the scan has ended.
-    pub(super) fn end(&mut self) {
+    pub(crate) fn end(&mut self) {
         let started = tick();
         self.combiner.flush();
         self.timings.flush += since(started);
@@ -533,7 +533,7 @@ impl CombineOutput {
     }
 
     /// Whether the next frame is read from the lent batch: forwarded rows wait for it.
-    pub(super) fn needs_rows(&self) -> bool {
+    pub(crate) fn needs_rows(&self) -> bool {
         self.combiner.needs_rows()
     }
 
@@ -541,7 +541,7 @@ impl CombineOutput {
     /// room than a frame may need, so frames go straight from the combiner into the slot; or
     /// forwarded rows into the frame left open in `out`, the port's slot, until it closes.
     /// `batch` is the lent batch, which forwarded rows are read from.
-    pub(super) fn write(
+    pub(crate) fn write(
         &mut self,
         port: u32,
         out: &mut [u8],

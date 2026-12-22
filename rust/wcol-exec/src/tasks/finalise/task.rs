@@ -20,7 +20,7 @@ use wcol_aggregate::stream::{StreamError, StreamState};
 use wcol_aggregate::{Config, ConfigError, Limit};
 
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
-use wcol_data::{RowBatchWcsIngress, DECODED_PER_FRAME_BYTE};
+use wcol_data::{OwnedWcolBatch, RowBatchWcsIngress, DECODED_PER_FRAME_BYTE};
 
 use super::coordinator::CoordinatorStep;
 use super::tail::{Ended, Tail};
@@ -227,15 +227,35 @@ pub(crate) struct Stream {
 pub(crate) struct Rows {
     ports: Vec<RowPort>,
     room: Room,
-    /// The (port, scope) the last rows arrived in, and the scope they left in. Producers number
-    /// their scopes from their own row groups, so two can send the same scope with different
-    /// dictionaries: rows leave in a fresh scope each time the (port, scope) they arrive in
-    /// changes. The output stream and its reader keep only the current scope's dictionaries
-    /// (`RowBatchWcsEgress`), so a (port, scope) that returns starts over either way, and a
-    /// fresh scope needs no table of those seen.
-    scope: Option<((usize, u32), u32)>,
+    scopes: Scopes,
     /// Bytes the decoders of ended ports copied.
     copied: u64,
+}
+
+/// The scope rows from several producers leave in. Producers number their scopes from their
+/// own row groups, so two can send the same scope with different dictionaries: rows leave in a
+/// fresh scope each time the (port, scope) they arrive in changes. An output stream and its
+/// reader keep only the current scope's dictionaries (`RowBatchWcsEgress`), so a (port, scope)
+/// that returns starts over either way, and a fresh scope needs no table of those seen.
+#[derive(Default)]
+pub(crate) struct Scopes {
+    /// The (port, scope) the last rows arrived in, and the scope they left in.
+    last: Option<((usize, u32), u32)>,
+}
+
+impl Scopes {
+    /// Give `rows`, arrived on `port`, the scope they leave in.
+    pub(crate) fn rescope(&mut self, port: usize, rows: &mut OwnedWcolBatch) -> Result<(), String> {
+        let arrived = (port, rows.dict_scope());
+        let left = match self.last {
+            Some((from, left)) if from == arrived => left,
+            Some((_, left)) => left.checked_add(1).ok_or("more scopes than a u32 holds")?,
+            None => 0,
+        };
+        self.last = Some((arrived, left));
+        rows.rescope(left);
+        Ok(())
+    }
 }
 
 enum RowPort {
@@ -334,7 +354,7 @@ impl FinaliseTask {
             FinaliseInput::Rows => Input::Rows(Rows {
                 ports: (0..input_ports).map(|_| RowPort::Waiting).collect(),
                 room: Room::new(0),
-                scope: None,
+                scopes: Scopes::default(),
                 copied: 0,
             }),
         };
@@ -509,7 +529,7 @@ impl Rows {
         bytes: &[u8],
         tail: &mut Tail,
     ) -> Result<(), FinaliseError> {
-        let Self { ports, scope, .. } = self;
+        let Self { ports, scopes, .. } = self;
         let state = &mut ports[port];
         if matches!(state, RowPort::Waiting) {
             *state = RowPort::Reading(RowBatchWcsIngress::new());
@@ -520,16 +540,9 @@ impl Rows {
         // Each frame is read where it lies in the slot; one after the end frame fails.
         ingress.feed(bytes).map_err(FinaliseError::Rows)?;
         for mut rows in ingress.take_batches() {
-            let arrived = (port, rows.dict_scope());
-            let left = match *scope {
-                Some((from, left)) if from == arrived => left,
-                Some((_, left)) => left
-                    .checked_add(1)
-                    .ok_or_else(|| FinaliseError::Rows("more scopes than a u32 holds".into()))?,
-                None => 0,
-            };
-            *scope = Some((arrived, left));
-            rows.rescope(left);
+            scopes
+                .rescope(port, &mut rows)
+                .map_err(|why| FinaliseError::Rows(why.into()))?;
             tail.push(rows)?;
         }
         self.ask(tail);

@@ -261,8 +261,12 @@ pub(super) fn placed(plan: WcolPhysicalPlan) -> ScanPlan {
 pub(super) fn hash(plan: &ScanPlan) -> Option<(HashKeys, u32)> {
     match &plan.shape {
         Shape::Hash {
-            keys, partitions, ..
-        } => Some((*keys, *partitions)),
+            partitioning,
+            merge,
+        } => Some((
+            partitioning.partial_keys(&merge.aggregate.group_by),
+            partitioning.partitions,
+        )),
         _ => None,
     }
 }

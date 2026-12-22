@@ -16,7 +16,9 @@ mod inline;
 mod lexer;
 mod lift;
 mod lower;
+mod over_groups;
 mod parser;
+mod scalar;
 mod split;
 #[cfg(test)]
 mod tests;

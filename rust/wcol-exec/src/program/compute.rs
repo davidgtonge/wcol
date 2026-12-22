@@ -57,12 +57,14 @@ impl Ticks {
     }
 }
 
-/// The type a [`ColumnExpr::Cast`] makes: DuckDB's INTEGER, BIGINT or DOUBLE.
+/// The type a [`ColumnExpr::Cast`] makes: DuckDB's INTEGER, BIGINT or DOUBLE of a number, or its
+/// DATE of a TIMESTAMP counting this unit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CastTo {
     Int32,
     Int64,
     Float,
+    Date(TimeUnit),
 }
 
 /// A literal, which a constant column holds on every row: a float by its bits, as
@@ -135,7 +137,7 @@ pub enum ColumnExpr {
         of: Type,
     },
     /// A number as type `to`: a float rounded half to even, as DuckDB casts one; past `to`'s
-    /// range the scan fails.
+    /// range the scan fails. Or the day a TIMESTAMP is in.
     Cast { column: u32, to: CastTo },
     /// A number rounded down, a float: DuckDB's `floor`.
     Floor { column: u32 },
@@ -173,7 +175,7 @@ pub enum ColumnExpr {
     Concat { parts: Vec<u32> },
     /// `CASE WHEN .. THEN .. ELSE otherwise END`: each row takes the value of the first branch
     /// whose predicates all hold on it, else `otherwise`'s, NULL without one. A predicate on
-    /// NULL does not hold. Its values are all of type `of`.
+    /// NULL does not hold. Its values are all of type `of`. Of no branches it is always NULL.
     Case {
         branches: Vec<Branch>,
         otherwise: Option<u32>,
@@ -344,7 +346,15 @@ const ARITH_OPS: [ArithOp; 5] = [
     ArithOp::Div,
     ArithOp::Rem,
 ];
-const CASTS: [CastTo; 3] = [CastTo::Int32, CastTo::Int64, CastTo::Float];
+const CASTS: [CastTo; 7] = [
+    CastTo::Int32,
+    CastTo::Int64,
+    CastTo::Float,
+    CastTo::Date(TimeUnit::Seconds),
+    CastTo::Date(TimeUnit::Millis),
+    CastTo::Date(TimeUnit::Micros),
+    CastTo::Date(TimeUnit::Nanos),
+];
 const FIELDS: [DateField; 6] = [
     DateField::Year,
     DateField::Month,
@@ -391,6 +401,11 @@ fn push_type(out: &mut Vec<u8>, ty: Type) {
 fn read_tag<T: Copy>(cur: &mut &[u8], all: &[T]) -> Result<T, LogicalWireError> {
     let at = read_u8(cur)? as usize;
     all.get(at).copied().ok_or(LogicalWireError::UnknownTag)
+}
+
+/// The place of `value` in `all`, which has each value of its type.
+fn push_tag<T: PartialEq>(out: &mut Vec<u8>, all: &[T], value: T) {
+    out.push(all.iter().position(|at| *at == value).unwrap_or(0) as u8);
 }
 
 fn push_option(out: &mut Vec<u8>, value: Option<u32>) {
@@ -445,7 +460,7 @@ pub fn encode_computed(computed: &Computed, out: &mut Vec<u8>) {
         &ColumnExpr::Cast { column, to } => {
             out.push(CAST);
             push_var(out, u64::from(column));
-            out.push(to as u8);
+            push_tag(out, &CASTS, to);
         }
         &ColumnExpr::Floor { column } => {
             out.push(FLOOR);
@@ -484,8 +499,7 @@ pub fn encode_computed(computed: &Computed, out: &mut Vec<u8>) {
             out.push(if trunc { DATE_TRUNC } else { DATE_PART });
             push_var(out, u64::from(column));
             out.push(field as u8);
-            // Every `Ticks` has its place in `TICKS`.
-            out.push(TICKS.iter().position(|&at| at == ticks).unwrap_or(0) as u8);
+            push_tag(out, &TICKS, ticks);
         }
         &ColumnExpr::ByteLength { text } => {
             out.push(BYTE_LENGTH);
@@ -755,6 +769,10 @@ mod tests {
             ColumnExpr::Cast {
                 column: 4,
                 to: CastTo::Float,
+            },
+            ColumnExpr::Cast {
+                column: 4,
+                to: CastTo::Date(TimeUnit::Micros),
             },
             ColumnExpr::Floor { column: 5 },
             ColumnExpr::Compare {

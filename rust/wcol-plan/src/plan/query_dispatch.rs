@@ -2,7 +2,7 @@
 //! per node slot and the tasks the plan's shape runs after them, or (for a footer-only count)
 //! the finished answer. Placement, reads and the shape all come from [`lower_to_physical`].
 
-use crate::plan::column_types::{check_read, print};
+use crate::plan::column_types::{check_read, narrowest, print};
 use crate::plan::derived_keys::derive_keys;
 use crate::plan::execution_graph::{
     build_aggregate_graph, build_hash_graph, build_hash_window_graph, build_parquet_parts,
@@ -15,7 +15,7 @@ use crate::plan::physical_plan::{
 };
 use crate::plan::refusal::Refusal;
 use crate::plan::result::{
-    export_steps, finalize_steps, result_columns, row_file, row_frames, row_steps,
+    export_steps, finalize_steps, result_columns, row_export, row_file, row_frames, row_steps,
     window_task_steps,
 };
 use crate::plan::scans::{best_units_first, node_scans, scan_output, top_k_ranges};
@@ -36,7 +36,7 @@ use wcol_exec::tasks::scan::program::scanner::{
     SCAN_BYTES_LIMIT,
 };
 use wcol_exec::tasks::scan::program::{
-    lent_columns, row_id_of, Keep, ScanOutput, ScanProgram, ScanSource,
+    lent_columns, row_id_of, Keep, RowSend, ScanOutput, ScanProgram, ScanSource,
 };
 use wcol_exec::tasks::scan::task::task_bytes;
 use wcol_exec::transport::port_budget::Slots;
@@ -214,7 +214,7 @@ pub fn plan_query_job(
 
 /// [`plan_query_job`] of a query already planned.
 pub(crate) fn plan_logical_job(
-    (logical, output): PlannedQuery,
+    (mut logical, output): PlannedQuery,
     objects: &[(&str, &Plan)],
     node_count: u32,
     batch_rows: u32,
@@ -222,6 +222,14 @@ pub(crate) fn plan_logical_job(
 ) -> WcolResult<(ExecutionPlan, WcolPhysicalPlan, Vec<ResultColumn>)> {
     if node_count == 0 {
         return Err("query needs at least one node slot".into());
+    }
+    // The footer counts the rows of a client's one group, and does nothing else without a column.
+    // Any other plan has a scan, which reads one.
+    let one_group = logical.aggregate().is_some_and(|a| a.group_by.is_empty());
+    let counted =
+        one_group && logical.computed.is_empty() && config.parquet_row_group_rows.is_none();
+    if logical.columns.is_empty() && !counted {
+        logical.columns.extend(narrowest(objects));
     }
     check_read(&logical.columns, objects)?;
     let logical =
@@ -427,7 +435,7 @@ fn scan_program(
     memory: Option<usize>,
 ) -> WcolResult<ScanProgram> {
     let lent = lent_columns(&source.groups, computed);
-    let output = scan_output(&plan.shape, &lent, computed, catalog, COMBINER_BYTES);
+    let output = scan_output(&plan.shape, &lent, computed, catalog, COMBINER_BYTES)?;
     let batch_rows = match &output {
         ScanOutput::Rows(rows) if plan.filter.is_empty() => batch_kept(&rows.keep, batch_rows),
         ScanOutput::Rows(_) | ScanOutput::Combine(_) => batch_rows,
@@ -572,14 +580,8 @@ pub(crate) fn shape_graph(
 ) -> WcolResult<ExecutionPlan> {
     match &plan.shape {
         Shape::Parts { .. } => {
-            // Each scan writes its rows as the catalog types and names them
-            // ([`wcol_parquet::sink_columns`]): each under its result column's name.
-            for column in columns {
-                for scan in &mut programs {
-                    if let Some(entry) = scan.program.catalog.get_mut(column.column as usize) {
-                        entry.name.clone_from(&column.name);
-                    }
-                }
+            for scan in &mut programs {
+                part_columns(&mut scan.program, columns)?;
             }
             build_parquet_parts(programs)
         }
@@ -593,10 +595,9 @@ pub(crate) fn shape_graph(
             let sink = Sink::Parquet {
                 row_group_rows: *row_group_rows,
             };
-            let project = project.as_deref();
-            let ids = project.unwrap_or(&plan.columns);
-            let file = row_file(sink, ids, catalog(&programs), &[], columns)?;
-            let steps = row_steps(&[], sort, None, project, file);
+            let project = root_project(sink, project, columns);
+            let file = row_file(sink, catalog(&programs), &[], columns)?;
+            let steps = row_steps(&[], sort, None, project.as_deref(), file);
             build_range_sort_graph(programs, config, steps, splits.len() as u32 + 1)
         }
         Shape::Rows {
@@ -606,10 +607,9 @@ pub(crate) fn shape_graph(
             project,
             sink,
         } => {
-            let project = project.as_deref();
-            let ids = project.unwrap_or(&plan.columns);
-            let file = row_file(*sink, ids, catalog(&programs), windows, columns)?;
-            let steps = row_steps(windows, sort, *limit, project, file);
+            let project = root_project(*sink, project, columns);
+            let file = row_file(*sink, catalog(&programs), windows, columns)?;
+            let steps = row_steps(windows, sort, *limit, project.as_deref(), file);
             let root = row_root_program(programs.len() as u32, steps);
             build_row_graph(programs, root, config)
         }
@@ -623,11 +623,10 @@ pub(crate) fn shape_graph(
             project,
             sink,
         } => {
-            let project = project.as_deref();
-            let ids = project.unwrap_or(&plan.columns);
-            let file = row_file(*sink, ids, catalog(&programs), windows, columns)?;
-            let window = window_task_steps(windows, sort, *limit, project);
-            let root = row_steps(&[], sort, *limit, project, file);
+            let window = window_task_steps(windows, sort, *limit, project.as_deref());
+            let project = root_project(*sink, project, columns);
+            let file = row_file(*sink, catalog(&programs), windows, columns)?;
+            let root = row_steps(&[], sort, *limit, project.as_deref(), file);
             build_hash_window_graph(programs, config, window, root, partitioning.partitions)
         }
         Shape::Gather(merge) => {
@@ -650,6 +649,31 @@ pub(crate) fn shape_graph(
             )
         }
     }
+}
+
+/// What a row query's root projects its rows to, in the order of `columns`: a file has every
+/// result column, though two be one column of the rows, which an answer holds once.
+fn root_project(
+    sink: Sink,
+    project: &Option<Vec<u32>>,
+    columns: &[ResultColumn],
+) -> Option<Vec<u32>> {
+    match sink {
+        Sink::Parquet { .. } => Some(columns.iter().map(|column| column.column).collect()),
+        Sink::Rows => project.clone(),
+    }
+}
+
+/// `program`, a scan that writes its rows as Parquet, writing the result columns `columns`.
+fn part_columns(program: &mut ScanProgram, columns: &[ResultColumn]) -> WcolResult<()> {
+    let ScanOutput::Rows(rows) = &mut program.output else {
+        return Ok(());
+    };
+    if let RowSend::Parquet { columns: file, .. } = &mut rows.send {
+        rows.columns = columns.iter().map(|column| column.column).collect();
+        *file = row_export(&program.catalog, &[], columns)?;
+    }
+    Ok(())
 }
 
 /// The catalog the scans read, with their row id and computed columns.

@@ -13,10 +13,10 @@ use crate::program::types::{SortKey, Window};
 #[cfg(feature = "coordinator")]
 use crate::tasks::finalise::json::{push_result_columns, read_result_columns, ResultColumn};
 
-/// 4: a LAG or LEAD says the column of its default.
-const COORDINATOR_WIRE_VERSION: u8 = 4;
+/// 5: a window may take its value from a row of its frame.
+const COORDINATOR_WIRE_VERSION: u8 = 5;
 
-/// One column of a coordinator Parquet sink, in output order.
+/// One column of a Parquet file a task writes, in output order.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExportColumn {
     pub name: String,
@@ -27,7 +27,7 @@ pub struct ExportColumn {
     pub date: bool,
 }
 
-/// The sink columns a coordinator's Parquet step names, in order.
+/// The sink columns a task's Parquet file names, in order.
 pub fn export_sink_columns(columns: &[ExportColumn]) -> Vec<wcol_parquet::ParquetSinkColumn> {
     columns
         .iter()
@@ -39,6 +39,31 @@ pub fn export_sink_columns(columns: &[ExportColumn]) -> Vec<wcol_parquet::Parque
             date: column.date,
         })
         .collect()
+}
+
+pub(crate) fn push_export_columns(out: &mut Vec<u8>, columns: &[ExportColumn]) {
+    push_u32(out, columns.len() as u32);
+    for column in columns {
+        push_str(out, &column.name);
+        out.push(u8::from(column.optional));
+        out.extend_from_slice(&column.physical.to_le_bytes());
+        out.extend_from_slice(&column.type_length.to_le_bytes());
+        out.push(u8::from(column.date));
+    }
+}
+
+pub(crate) fn read_export_columns(
+    bytes: &mut &[u8],
+) -> Result<Vec<ExportColumn>, LogicalWireError> {
+    read_list(bytes, |bytes| {
+        Ok(ExportColumn {
+            name: read_str(bytes)?,
+            optional: read_u8(bytes)? != 0,
+            physical: read_i32(bytes)?,
+            type_length: read_i32(bytes)?,
+            date: read_u8(bytes)? != 0,
+        })
+    })
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -118,14 +143,7 @@ pub fn encode_coordinator_steps(steps: &[CoordinatorStep]) -> Vec<u8> {
             } => {
                 out.push(4);
                 push_u32(&mut out, *target_row_group_rows);
-                push_u32(&mut out, columns.len() as u32);
-                for column in columns {
-                    push_str(&mut out, &column.name);
-                    out.push(u8::from(column.optional));
-                    out.extend_from_slice(&column.physical.to_le_bytes());
-                    out.extend_from_slice(&column.type_length.to_le_bytes());
-                    out.push(u8::from(column.date));
-                }
+                push_export_columns(&mut out, columns);
             }
             CoordinatorStep::RowsById { row_id, ids } => {
                 out.push(5);
@@ -181,22 +199,10 @@ fn decode_coordinator_step(bytes: &mut &[u8]) -> Result<CoordinatorStep, Logical
             };
             CoordinatorStep::Limit { skip, fetch }
         }
-        4 => {
-            let target_row_group_rows = read_u32(bytes)?;
-            let columns = read_list(bytes, |bytes| {
-                Ok(ExportColumn {
-                    name: read_str(bytes)?,
-                    optional: read_u8(bytes)? != 0,
-                    physical: read_i32(bytes)?,
-                    type_length: read_i32(bytes)?,
-                    date: read_u8(bytes)? != 0,
-                })
-            })?;
-            CoordinatorStep::Parquet {
-                target_row_group_rows,
-                columns,
-            }
-        }
+        4 => CoordinatorStep::Parquet {
+            target_row_group_rows: read_u32(bytes)?,
+            columns: read_export_columns(bytes)?,
+        },
         5 => CoordinatorStep::RowsById {
             row_id: read_u32(bytes)?,
             ids: read_list(bytes, |bytes| Ok(read_u64(bytes)? as i64))?,
@@ -225,10 +231,10 @@ mod tests {
     }
 
     /// Each window function crosses the wire whole, a LEAD's offset and a LAG's negative one, a
-    /// default, and a rank's limit.
+    /// default, a row of a frame, and a rank's limit.
     #[test]
     fn a_window_step_round_trips() {
-        use crate::program::types::{AggKind, Frame, SortTarget, WindowFunction};
+        use crate::program::types::{AggKind, Frame, Pick, SortTarget, WindowFunction};
         let window = |column, function| Window {
             column,
             function,
@@ -263,6 +269,17 @@ mod tests {
             ),
             window(
                 9,
+                WindowFunction::Pick {
+                    column: 5,
+                    row: Pick::Greatest,
+                    frame: Frame::Rows {
+                        start: Some(-6),
+                        end: None,
+                    },
+                },
+            ),
+            window(
+                10,
                 WindowFunction::Aggregate {
                     kind: AggKind::Sum,
                     column: Some(3),

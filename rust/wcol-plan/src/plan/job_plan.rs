@@ -416,10 +416,7 @@ fn plan_steps(
             let (mut exec, plan, columns) = placed;
             shift_sources(&mut exec, places.start)?;
             let WcolPhysicalPlan::Scans(plan) = &plan else {
-                return Err(WcolError::new(
-                    ErrorClass::Refused,
-                    "a footer-only answer has no Parquet export",
-                ));
+                return Err("a Parquet export the footer answers".into());
             };
             let layout = if partition_by.is_empty() {
                 layout.clone().unwrap_or_else(|| {

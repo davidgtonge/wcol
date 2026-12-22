@@ -86,9 +86,7 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
     (
         "joins, set operations, PIVOT, UNNEST, recursive CTEs, EXISTS and correlated \
          subqueries",
-        &[
-            "S07", "S09", "S10", "S14", "S23", "S35", "S48", "S314", "S318",
-        ],
+        &["S07", "S09", "S10", "S14", "S23", "S35", "S314", "S318"],
     ),
     ("QUALIFY", &["S13"]),
     (
@@ -106,17 +104,9 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
     ("BYTE_STREAM_SPLIT floats", &["P10", "P10b"]),
     ("a text range", &["F12", "F12b"]),
     (
-        "randomized ClickBench queries that read a CTE or derived table that groups or limits its \
-         rows (multi-stage aggregation), besides scalar expressions",
-        &["Ra032", "Rb042"],
-    ),
-    (
         "randomized ClickBench queries with joins, or IN, EXISTS or scalar subqueries, \
          besides the above",
-        &[
-            "Ra003", "Ra056", "Ra067", "Ra076", "Rb005", "Rb009", "Rb018", "Rb019", "Rb027",
-            "Rb030", "Rb033", "Rb076", "Rb086",
-        ],
+        &["Rb018", "Rb033", "Rb086"],
     ),
     (
         "randomized ClickBench queries with UNION, INTERSECT or EXCEPT, besides the above",
@@ -137,15 +127,6 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
             "Rc006", "Rc023", "Rc039", "Rc045", "Rc064", "Rc070", "Rc084", "Rc092", "Rc099",
             "Rd004", "Rd011", "Rd017", "Rd036", "Rd069", "Rd082", "Rd087", "Rd097", "Re001",
             "Re005", "Re035", "Re040", "Re072", "Re091",
-        ],
-    ),
-    (
-        "randomized ClickBench queries, Rc001 on, with a correlated subquery, or an \
-         EXISTS but correlated on one equality",
-        &[
-            "Rc044", "Rc046", "Rc052", "Rc065", "Rc068", "Rc096", "Rd007", "Rd012", "Rd018",
-            "Rd029", "Rd037", "Rd065", "Rd074", "Rd085", "Rd090", "Re014", "Re030", "Re041",
-            "Re055", "Re064", "Re082", "Re086", "Re089", "Re095",
         ],
     ),
     (

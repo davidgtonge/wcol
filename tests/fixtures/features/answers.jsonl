@@ -609,6 +609,33 @@
 {"id":"S317","ordered":true,"rows":[[1],[3],[8]]}
 {"id":"S318","ordered":true,"rows":[[1],[2],[3],[4],[5],[6],[7],[8]]}
 {"id":"S319","rows":[["a",2],["c",1],[null,2]]}
+{"id":"S320","ordered":true,"rows":[[1,1,10],[2,0,null],[3,1,10],[4,0,null],[5,0,null],[6,1,60],[7,0,null],[8,1,10]]}
+{"id":"S321","ordered":true,"rows":[[3,30]]}
+{"id":"S322","ordered":true,"rows":[[1,3,0],[null,1,20]]}
+{"id":"S323","rows":[["a",1,2,3,1],["a",null,1,3,0],["b",0,2,2,1],["c",1,1,1,1],[null,0,1,null,0],[null,1,1,null,0]]}
+{"id":"S324","rows":[["a",1,2],["a",null,2],["b",0,1],["c",1,1]]}
+{"id":"S325","rows":[["a",2,30,1],["b",2,null,0]]}
+{"id":"S326","rows":[[1,2]]}
+{"id":"S327","error":"Invalid Input Error: More than one row returned by a subquery used as an expression - scalar subqueries can only return a single row."}
+{"id":"S328","ordered":true,"rows":[[1],[3],[6],[8]]}
+{"id":"S329","ordered":true,"rows":[[2],[4],[5],[7]]}
+{"id":"S330","ordered":true,"rows":[[1],[2],[3]]}
+{"id":"S331","ordered":true,"rows":[[1],[8]]}
+{"id":"S332","ordered":true,"rows":[[1],[2],[4],[5],[6],[7]]}
+{"id":"S333","ordered":true,"rows":[[1],[2],[3],[4],[5]]}
+{"id":"S334","rows":[["a",1,10,2],["a",null,30,1],["b",0,null,1],["c",1,60,1],[null,0,70,1],[null,1,40,1]]}
+{"id":"S335","rows":[[1,2],[2,0],[3,1],[4,0],[5,4],[6,5],[7,4],[8,6]]}
+{"id":"S336","ordered":true,"rows":[["a",10,1,0],["b",null,2,0],["a",30,3,1],[null,40,4,2],["c",60,6,3],[null,70,7,4]]}
+{"id":"S337","ordered":true,"rows":[["a",3]]}
+{"id":"S338","ordered":true,"rows":[["b",2],["c",1],[null,2]]}
+{"id":"S339","ordered":true,"rows":[["a",3],["b",2],[null,2]]}
+{"id":"S340","ordered":true,"rows":[["a",3,10],["b",2,-1],["c",1,60],[null,2,-1]]}
+{"id":"S341","ordered":true,"rows":[[1],[8]]}
+{"id":"S342","ordered":true,"rows":[[4],[7]]}
+{"id":"S343","ordered":true,"rows":[[0,4,110],[1,3,100]]}
+{"id":"S349","rows":[[1],[2]]}
+{"id":"S350","ordered":true,"rows":[[1,8],[2,null],[3,null],[4,null],[5,null],[6,null],[7,null],[8,null]]}
+{"id":"S351","ordered":true,"rows":[["a",5],["c",1],[null,2]]}
 {"id":"S120","rows":[[5]]}
 {"id":"S121","error":"Binder Error: Missing ASOF JOIN inequality"}
 {"id":"S122","error":"Parser Error: syntax error at or near \"ON\""}

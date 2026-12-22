@@ -109,12 +109,16 @@ pub fn subquery<'a>(
         ),
         err => err,
     })?;
-    // A JOIN that pads it reads what it computes from a table ([`computes`]), as a FULL one does
-    // the rows it keeps: a filter in the WHERE would drop the other side's rows of no match, and
-    // one in the ON keep the rows it fails.
+    // A JOIN reads a table on each side. One that pads this side reads what it computes from a
+    // step's table ([`computes`]), and a FULL one the rows it keeps: a filter in the WHERE would
+    // drop the other side's rows of no match, and one in the ON keep the rows it fails.
     let apart = |name| {
-        computes(&query) && pads(outermost, id, name, |_| true)
-            || query.where_.is_some() && pads(outermost, id, name, |kind| kind == JoinKind::Full)
+        let joins = joined(outermost, id, name);
+        let padded = joins.iter().any(|(_, padded)| *padded);
+        let full = joins.iter().any(|(kind, _)| *kind == JoinKind::Full);
+        padded && computes(&query)
+            || full && query.where_.is_some()
+            || !joins.is_empty() && query.from.table().is_none()
     };
     let (nesting, written) = match stands {
         Found::Value { listed: true } => (Nesting::Listed, written),
@@ -220,21 +224,26 @@ fn find<'s, 'a>(
     None
 }
 
-/// Whether a JOIN `of` a kind in `query`, or in a query in it, that keeps rows with a side's
-/// columns NULL ([`JoinKind::pads`]) reads as that side nested query `id`, or a WITH's query by the
-/// `name` of that one.
-fn pads(query: &Written<'_>, id: usize, name: Option<Ident<'_>>, of: fn(JoinKind) -> bool) -> bool {
+/// How the JOINs in `query`, and in the queries in it, read nested query `id`, or a WITH's query
+/// by the `name` of that one: each one's kind, and whether it pads that side ([`JoinKind::pads`]).
+fn joined(query: &Written<'_>, id: usize, name: Option<Ident<'_>>) -> Vec<(JoinKind, bool)> {
     let of_it = |source: &Source<'_>| match source {
         Source::Nested { id: own, .. } => *own == id,
         Source::Named(own) => name.is_some_and(|name| same_name(*own, name)),
         _ => false,
     };
-    matches!(&query.from.source, Source::Join(join)
-        if of(join.kind) && (join.kind.pads().iter().zip([&join.left, &join.right]))
-            .any(|(padded, side)| *padded && of_it(&side.source)))
-        || nested(query)
-            .into_iter()
-            .any(|nested| pads(nested, id, name, of))
+    let own = match &query.from.source {
+        Source::Join(join) => (join.kind.pads().into_iter())
+            .zip([&join.left, &join.right])
+            .filter(|(_, side)| of_it(&side.source))
+            .map(|(padded, _)| (join.kind, padded))
+            .collect(),
+        _ => Vec::new(),
+    };
+    let nested = nested(query).into_iter();
+    own.into_iter()
+        .chain(nested.flat_map(|nested| joined(nested, id, name)))
+        .collect()
 }
 
 /// [`inline`] of `query`, where the queries of WITHs around it, `outer`, are in scope: a later
@@ -358,14 +367,14 @@ impl<'a> Side<'a> {
     }
 }
 
-/// Whether `query`, lowered, is merged into its reader: not where it groups its rows, keeps
-/// some of them or computes windows over them, which would not be what the reader asked: its
-/// filter would run first; nor a join, which its reader does not join again. A step writes
-/// such a query's rows as a table first ([`Nesting::Table`]).
+/// Whether `query`, lowered, is merged into its reader, a join too: not where it groups its rows,
+/// keeps some of them or computes windows over them, which would not be what the reader asked:
+/// its filter would run first. A step writes such a query's rows as a table first
+/// ([`Nesting::Table`]).
 fn merges(query: &Query<'_>) -> bool {
     let windowed = query.select.iter().any(|item| has_window(&item.expr));
     let cut = query.limit.is_some() || query.offset.is_some();
-    !grouped(query) && !windowed && !cut && query.from.table().is_some()
+    !grouped(query) && !windowed && !cut
 }
 
 /// Whether `query` selects anything but plain columns. A JOIN that pads it gives such a value as

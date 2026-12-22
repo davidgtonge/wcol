@@ -15,12 +15,10 @@ use crate::plan::distributed::ParquetOutputPolicy;
 use crate::plan::execution_graph::{ExecutionPlan, TaskProgram};
 use crate::plan::job_plan::take_footers;
 use crate::plan::physical_plan::{PhysicalPlannerConfig, WcolPhysicalPlan};
-use crate::plan::query_dispatch::{
-    footer_columns, parse_sql, plan_logical_job, same_schema, sql_error,
-};
+use crate::plan::query_dispatch::{plan_inlined, plan_logical_job, same_schema, sql_error};
 use crate::plan::result::row_frames;
 use crate::plan::sql_parser::{
-    one_value, plan_lowered, subquery, Answer, Expr, Inlined, Names, Nesting, Source, Value,
+    one_value, subquery, Answer, Expr, Inlined, Nesting, Source, Value, Written,
 };
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_data::{Entry, OwnedWcolBatch, RowBatchWcsIngress};
@@ -138,24 +136,22 @@ pub enum Answered<'s> {
     ),
 }
 
-/// The queries nested in `sql`, answered in id order over `sources`: from the footer where it
+/// The queries nested in `written`, answered in id order over `sources`: from the footer where it
 /// answers a subquery, else from the next of `steps`, the root rows of a subquery's graph or the
 /// footers of the table a table step wrote, which `sources` gains. The first left without an
 /// answer is the graph to run next.
 pub fn answer_subqueries<'s>(
-    sql: &str,
+    written: &Written<'_>,
     sources: &mut Sources,
     steps: &'s [&'s [u8]],
     batch_rows: u32,
     config: &PhysicalPlannerConfig,
 ) -> WcolResult<Answered<'s>> {
-    let names = Names::default();
-    let written = parse_sql(sql, &names)?;
     let mut answers: Vec<Answer> = Vec::new();
     let mut ran = 0;
     loop {
         let id = answers.len();
-        let Some(nested) = subquery(&written, id, &answers).map_err(sql_error)? else {
+        let Some(nested) = subquery(written, id, &answers).map_err(sql_error)? else {
             return Ok(Answered::All(answers, &steps[ran..]));
         };
         let nesting = nested.nesting;
@@ -214,23 +210,16 @@ fn plan_nested(
             config.parquet_row_group_rows = Some(rows as u32);
         }
     }
-    let footer = same_schema(&objects)?;
-    let (logical, output) =
-        plan_lowered(query, &written, &footer_columns(footer)).map_err(sql_error)?;
-    if nesting != Nesting::Table && output.len() != 1 {
+    let planned = plan_inlined(query, &written, same_schema(&objects)?)?;
+    let width = planned.1.len();
+    if nesting != Nesting::Table && width != 1 {
         return Err(WcolError::new(
             ErrorClass::BadInput,
-            format!("a subquery of {} columns, not one", output.len()),
+            format!("a subquery of {width} columns, not one"),
         ));
     }
-    let (mut exec, plan, columns) = plan_logical_job(
-        logical,
-        output,
-        &objects,
-        config.max_nodes,
-        batch_rows,
-        &config,
-    )?;
+    let (mut exec, plan, columns) =
+        plan_logical_job(planned, &objects, config.max_nodes, batch_rows, &config)?;
     if nesting == Nesting::Table && matches!(exec, ExecutionPlan::Footer(_)) {
         return Err(refused(
             "a CTE or derived table the footer answers, which writes no table",
@@ -300,14 +289,12 @@ fn values(rows: &[u8], column: &ResultColumn) -> WcolResult<Vec<Value>> {
     Ok(values)
 }
 
-/// The one row of `sql` without FROM, each SELECT item a subquery's value from `answers`, as a
+/// The one row of `written` without FROM, each SELECT item a subquery's value from `answers`, as a
 /// graph of no tasks and its result columns; `None` for a query with FROM.
 pub fn one_row(
-    sql: &str,
+    written: &Written<'_>,
     answers: &[Answer],
 ) -> WcolResult<Option<(ExecutionPlan, Vec<ResultColumn>)>> {
-    let names = Names::default();
-    let written = parse_sql(sql, &names)?;
     if written.from.source != Source::OneRow {
         return Ok(None);
     }
@@ -356,12 +343,13 @@ fn refused(why: impl Into<String>) -> WcolError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::plan::sql_parser::parse_sql_v0;
 
     /// More than one row for a value is the request's mistake without FROM, as it is with one.
     #[test]
     fn a_value_of_more_than_one_row_is_bad_input() {
-        let sql = "SELECT (SELECT a FROM t) AS a";
-        let row = |values| one_row(sql, &[Answer::Values(values)]);
+        let written = parse_sql_v0("SELECT (SELECT a FROM t) AS a").unwrap();
+        let row = |values| one_row(&written, &[Answer::Values(values)]);
         assert!(matches!(row(vec![Value::Int(1)]), Ok(Some(_))));
         let error = row(vec![Value::Int(1), Value::Int(2)]).unwrap_err();
         assert_eq!(error.class(), ErrorClass::BadInput, "{error}");

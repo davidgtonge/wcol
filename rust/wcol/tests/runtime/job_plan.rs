@@ -807,13 +807,16 @@ fn wide_rows_are_read_late_when_one_pass_does_not_fit() {
     use wcol_plan::plan::late_rows::{
         plan_late_pick, plan_late_read, LateOutput, READ_BACK_BATCH_ROWS,
     };
-    use wcol_plan::plan::{ExecutionPlan, PhysicalPlannerConfig};
+    use wcol_plan::plan::{plan_sql, ExecutionPlan, PhysicalPlannerConfig};
     let path =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data/hits_subset_500k.parquet");
     let (_, footer) = wcol_parquet::open_plan(&path).unwrap();
     let objects = [("hits", &footer)];
     let config = PhysicalPlannerConfig::for_coordinator(32);
-    let late = |sql| plan_late_pick(sql, &objects, 32_768, &config).unwrap();
+    let late = |sql| {
+        let planned = plan_sql(sql, &footer).unwrap();
+        plan_late_pick(&planned, &objects, 32_768, &config).unwrap()
+    };
     let q23 = "SELECT * FROM hits WHERE URL LIKE '%google%' ORDER BY EventTime LIMIT 10";
     let narrow = "SELECT WatchID, EventTime FROM hits ORDER BY EventTime LIMIT 10";
     // The scanner cannot hold every column's pages and dictionaries at once.
@@ -842,6 +845,7 @@ fn wide_rows_are_read_late_when_one_pass_does_not_fit() {
     egress.push_batch(batch).unwrap();
     egress.push_end().unwrap();
     let picked = egress.drain_to_vec().unwrap();
+    let planned = plan_sql(q23, &footer).unwrap();
     let (
         ExecutionPlan::Graph {
             tasks,
@@ -849,7 +853,15 @@ fn wide_rows_are_read_late_when_one_pass_does_not_fit() {
             ..
         },
         _,
-    ) = plan_late_read(q23, &objects, &picked, 32_768, &config, LateOutput::Rows).unwrap()
+    ) = plan_late_read(
+        &planned,
+        &objects,
+        &picked,
+        32_768,
+        &config,
+        LateOutput::Rows,
+    )
+    .unwrap()
     else {
         panic!("a read-back graph");
     };
@@ -1109,12 +1121,13 @@ fn q23_read_back(
 #[ignore = "needs data/hits.footer.bin (full ClickBench footer, gitignored)"]
 fn full_hits_wide_topk_reads_rows_late() {
     use wcol_plan::plan::late_rows::{plan_late_pick, plan_late_read, LateOutput};
-    use wcol_plan::plan::PhysicalPlannerConfig;
+    use wcol_plan::plan::{plan_sql, PhysicalPlannerConfig};
     let footer = full_hits_footer();
     let objects = [("hits", &footer)];
     let config = PhysicalPlannerConfig::for_coordinator(32);
     let q24 = "SELECT * FROM hits WHERE URL LIKE '%google%' ORDER BY EventTime LIMIT 10";
-    let (_, plan, columns) = plan_late_pick(q24, &objects, 1024, &config)
+    let planned = plan_sql(q24, &footer).unwrap();
+    let (_, plan, columns) = plan_late_pick(&planned, &objects, 1024, &config)
         .unwrap()
         .expect("Q23 reads its rows late");
     let row_id_column = columns[0].column;
@@ -1132,7 +1145,7 @@ fn full_hits_wide_topk_reads_rows_late() {
           ORDER BY EventTime, SearchPhrase LIMIT 10",
     ] {
         assert!(
-            plan_late_pick(sql, &objects, 1024, &config)
+            plan_late_pick(&plan_sql(sql, &footer).unwrap(), &objects, 1024, &config)
                 .unwrap()
                 .is_none(),
             "{sql}"
@@ -1141,7 +1154,7 @@ fn full_hits_wide_topk_reads_rows_late() {
     // Ten winners in the largest row groups: each read-back scan stays near its budget.
     let picked = ten_picks(row_id_column);
     let (ExecutionPlan::Graph { tasks, edges, .. }, columns) =
-        plan_late_read(q24, &objects, &picked, 1024, &config, LateOutput::Rows).unwrap()
+        plan_late_read(&planned, &objects, &picked, 1024, &config, LateOutput::Rows).unwrap()
     else {
         panic!("Q23 reads its rows back in a graph");
     };

@@ -4,14 +4,15 @@
 //! query once failed so on the hits subset: a scan copied the URLs its PLAIN pages lend with no
 //! room for them, a row finaliser decoded a slot's rows to more than twice the slot and kept its
 //! producers' dictionaries uncounted, a sort's order and text were not counted, and a merging
-//! finaliser's Parquet sink was not counted.
+//! finaliser's Parquet sink was not counted. And no more than they need: a budget their rows fit
+//! once refuses none.
 
 #[path = "../common/jobs.rs"]
 mod jobs;
 
 use std::fs::File;
 
-use jobs::hits_subset_path;
+use jobs::{hits_subset_path, table_answer, FileRun};
 use serde_json::{Map, Value};
 use wcol::native_job::{footer, json_body, plan, run_job, run_job_on, task_kind, GraphRun, Out};
 use wcol::run_native::{run_native, Executor, Order, Source, Threads};
@@ -149,4 +150,39 @@ fn a_merged_step_holds_its_parquet_sink_within_its_floor() {
         rows(every_group),
         rows("SELECT COUNT(DISTINCT WatchID) FROM hits")
     );
+}
+
+/// Two randomized ClickBench queries over windows. A window task holds its partitions' rows
+/// once, and only the columns it reads of them, so both run within a budget that refused them
+/// while it held each row about three times, with every column its scan's filter read. They
+/// answer as they do with no limit, which the feature matrix checks against DuckDB.
+#[test]
+fn windows_hold_their_rows_once() {
+    const BUDGET: u64 = 192 << 20;
+    let types = [("EventTime", "TIMESTAMP_S"), ("EventDate", "DATE")];
+    let cases = include_str!("../../../../tests/fixtures/features/random-clickbench.jsonl");
+    let cases = cases
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap());
+    let windows: Vec<Value> = cases
+        .filter(|case: &Value| case["id"] == "Rb037" || case["id"] == "Rb041")
+        .collect();
+    assert_eq!(windows.len(), 2);
+    for case in windows {
+        let within = |budget| {
+            let run = FileRun {
+                table: "hits",
+                types: &types,
+                batch_rows: BATCH_ROWS,
+                nodes: 1,
+                executor: Executor::Single(Order::Tiers),
+                budget,
+                hash_reducers: None,
+            };
+            table_answer(&hits_subset_path(), case["sql"].as_str().unwrap(), &run)
+                .unwrap_or_else(|why| panic!("{} within {budget:?}: {why:?}", case["id"]))
+        };
+        let rows = |json: String| serde_json::from_str::<Value>(&json).unwrap()["rows"].clone();
+        assert_eq!(rows(within(Some(BUDGET))), rows(within(None)));
+    }
 }

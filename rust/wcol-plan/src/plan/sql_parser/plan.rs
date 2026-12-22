@@ -1,7 +1,8 @@
 //! Query planning against a column list. No file format, dictionaries, or execution state.
 
-use super::inline::{children, has_window};
-use super::walk::visit_all;
+use super::inline::has_window;
+use super::lower::same_name;
+use super::walk::{children, visit_all};
 use super::{AggFn, BinOp, Expr, Ident, Query};
 use crate::plan::logical::{Aggregate, Body, Limit, WcolLogicalPlan};
 use wcol_aggregate::CountBound;
@@ -962,17 +963,12 @@ fn column_kind(id: u32, columns: &[Column<'_>]) -> Option<ColumnKind> {
 fn find_column(name: &str, columns: &[Column<'_>]) -> Result<u32, PlanError> {
     let mut named = (0..)
         .zip(columns)
-        .filter(|(_, column)| same_name(column.name, name));
+        .filter(|(_, column)| same_name(Ident(column.name), Ident(name)));
     match (named.next(), named.next()) {
         (Some((id, _)), None) => Ok(id),
         (None, _) => Err(PlanError::UnknownColumn),
         (Some(_), Some(_)) => Err(PlanError::AmbiguousColumn),
     }
-}
-
-/// Whether two names are one: SQL names columns and aliases in either case of ASCII letters.
-fn same_name(a: &str, b: &str) -> bool {
-    a.eq_ignore_ascii_case(b)
 }
 
 fn expr_to_col_name<'a>(expr: &'a Expr<'a>) -> Option<&'a str> {

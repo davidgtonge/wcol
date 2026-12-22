@@ -377,7 +377,7 @@ pub(super) fn plan_shape(
         }
         Body::Rows { project, windows } => (project.clone(), windows.clone()),
     };
-    let row_bytes = window_row_bytes(plan.columns.len(), windows.len());
+    let row_bytes = window_row_bytes(plan.columns.len(), &windows);
     if let Some(partitioning) =
         window_exchange_for(&windows, source_rows, row_bytes, config, metadata)?
     {

@@ -18,10 +18,8 @@ fn parse_simple_count() {
 
 #[test]
 fn parse_create_model_uses_select_parser_and_defaults() {
-    let names = Names::default();
     let statement = parse_statement(
         "CREATE MODEL customer_segments OPTIONS (model_type = 'kmeans', num_clusters = 12) AS SELECT income, spending FROM customers WHERE income > 0;",
-        &names,
     ).unwrap();
     let Statement::CreateModel {
         name,
@@ -51,10 +49,7 @@ fn create_model_rejects_unknown_duplicate_and_invalid_options() {
         "CREATE MODEL m OPTIONS (model_type='regression') AS SELECT x FROM t",
         "CREATE MODEL m OPTIONS (model_type='kmeans', num_clusters=0) AS SELECT x FROM t",
     ] {
-        assert!(
-            parse_statement(sql, &Names::default()).is_err(),
-            "accepted {sql}"
-        );
+        assert!(parse_statement(sql).is_err(), "accepted {sql}");
     }
 }
 
@@ -807,16 +802,17 @@ fn parse_with_and_nested_queries() {
     }
 }
 
+/// `sql` parsed and rewritten.
+fn rewritten(sql: &str) -> Written<'_> {
+    unnest(parse_sql_v0(sql).unwrap(), Box::leak(Box::default())).unwrap()
+}
+
 /// A grouped query's windows read its groups from the grouped query nested in it, each value a
 /// window reads a column there: the query as if so written.
 #[test]
 fn windows_over_groups_are_split_from_them_into_a_nested_query() {
     let same = |split: &str, nested: &str| {
-        assert_eq!(
-            parse_sql_v0(split).unwrap(),
-            parse_sql_v0(nested).unwrap(),
-            "{split}"
-        );
+        assert_eq!(rewritten(split), parse_sql_v0(nested).unwrap(), "{split}");
     };
     same(
         "WITH t AS (SELECT * FROM hits) SELECT k, COUNT(*) AS c, ROW_NUMBER() OVER (PARTITION BY \
@@ -832,8 +828,7 @@ fn windows_over_groups_are_split_from_them_into_a_nested_query() {
         "SELECT COUNT(*), ROW_NUMBER() OVER () AS r FROM t GROUP BY k",
         "SELECT k, ROW_NUMBER() OVER () AS r FROM t GROUP BY 1",
     ] {
-        let query = parse_sql_v0(written).unwrap();
-        assert!(matches!(query.from.source, Source::Named(_)), "{written}");
+        assert_eq!(rewritten(written), parse_sql_v0(written).unwrap());
     }
 }
 
@@ -842,11 +837,7 @@ fn windows_over_groups_are_split_from_them_into_a_nested_query() {
 #[test]
 fn windows_in_expressions_are_lifted_into_a_nested_query() {
     let same = |lifted: &str, nested: &str| {
-        assert_eq!(
-            parse_sql_v0(lifted).unwrap(),
-            parse_sql_v0(nested).unwrap(),
-            "{lifted}"
-        );
+        assert_eq!(rewritten(lifted), parse_sql_v0(nested).unwrap(), "{lifted}");
     };
     same(
         "SELECT a, a - ROW_NUMBER() OVER (PARTITION BY t ORDER BY b) AS d, SUM(b) OVER \
@@ -872,14 +863,23 @@ fn windows_in_expressions_are_lifted_into_a_nested_query() {
         "SELECT a, RANK() OVER (ORDER BY b) AS r FROM x ORDER BY r",
         "SELECT a - RANK() OVER (ORDER BY b) FROM x",
         "SELECT *, a - RANK() OVER (ORDER BY b) AS d FROM x",
-        "SELECT l.a - RANK() OVER (ORDER BY l.b) AS d, r.a AS e FROM l JOIN r ON l.k = r.k",
+        "SELECT x.a - RANK() OVER (ORDER BY b) AS d, a AS e FROM x",
     ] {
-        let query = parse_sql_v0(written).unwrap();
-        assert!(
-            !matches!(query.from.source, Source::Nested { .. }),
-            "{written}"
-        );
+        assert_eq!(rewritten(written), parse_sql_v0(written).unwrap());
     }
+}
+
+/// Only the queries written count towards the 16 a statement may nest, not those made for
+/// their windows: each of these 16 is three.
+#[test]
+fn queries_made_for_windows_do_not_count_as_nested() {
+    let nested = (0..16).fold("t".to_string(), |from, _| {
+        let share = "SUM(c) / SUM(SUM(c)) OVER () AS c";
+        format!("(SELECT k, {share} FROM {from} GROUP BY k)")
+    });
+    let sql = format!("SELECT k FROM {nested}");
+    let source = rewritten(&sql).from.source;
+    assert!(matches!(source, Source::Nested { id: 47, .. }));
 }
 
 /// Each window a lift adds and each column a split adds takes a name of its own, past eight.
@@ -895,7 +895,7 @@ fn lifts_and_splits_name_as_many_columns_as_they_add() {
         list(&|i| format!("a - \"#w{i}\" AS d{i}")),
         list(&|i| format!("RANK() OVER (ORDER BY b{i}) AS \"#w{i}\""))
     );
-    assert_eq!(parse_sql_v0(&lifted), parse_sql_v0(&nested));
+    assert_eq!(rewritten(&lifted), parse_sql_v0(&nested).unwrap());
     let split = format!(
         "SELECT k, RANK() OVER (ORDER BY {}) AS r FROM t GROUP BY k",
         list(&|i| format!("SUM(b{i})"))
@@ -905,7 +905,7 @@ fn lifts_and_splits_name_as_many_columns_as_they_add() {
         list(&|i| format!("\"#g{i}\"")),
         list(&|i| format!("SUM(b{i}) AS \"#g{i}\""))
     );
-    assert_eq!(parse_sql_v0(&split), parse_sql_v0(&nested));
+    assert_eq!(rewritten(&split), parse_sql_v0(&nested).unwrap());
 }
 
 /// A JOIN's sides keep their aliases, a RIGHT join its sides swapped; the words that go on with

@@ -20,8 +20,8 @@ use crate::plan::result::{
 };
 use crate::plan::scans::{best_units_first, node_scans, scan_output, top_k_ranges};
 use crate::plan::sql_parser::{
-    break_ties_at_limit, inline, parse_query, plan_lowered, unnest, Answer, Column, Names,
-    OutputItem, PlanError, Written,
+    break_ties_at_limit, inline, parse_query, plan_lowered, unnest, Column, Names, OutputItem,
+    PlanError, Query, SelectItem, Written,
 };
 use wcol_data::catalog::{CatalogColumn, ColumnKind, Logical};
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
@@ -198,22 +198,21 @@ pub fn plan_query_graph(
 /// other keys decide are computed after aggregation ([`derive_keys`]). A late read
 /// (`late_rows`) picks its rows by the query's own keys, then by row id: tied rows go by file
 /// position there, as the pick reads no printed column.
-pub fn plan_query_job<'s>(
-    sql: impl Into<Sql<'s>>,
+pub fn plan_query_job(
+    sql: &str,
     objects: &[(&str, &Plan)],
     node_count: u32,
     batch_rows: u32,
     config: &PhysicalPlannerConfig,
 ) -> WcolResult<(ExecutionPlan, WcolPhysicalPlan, Vec<ResultColumn>)> {
     let footer = same_schema(objects)?;
-    let (logical, output) = plan_sql(sql, footer).map_err(|err| err.context("sql"))?;
-    plan_logical_job(logical, output, objects, node_count, batch_rows, config)
+    let planned = plan_sql(sql, footer).map_err(|err| err.context("sql"))?;
+    plan_logical_job(planned, objects, node_count, batch_rows, config)
 }
 
-/// [`plan_query_job`] of the query `logical`, its result columns `output`.
+/// [`plan_query_job`] of a query already planned.
 pub(crate) fn plan_logical_job(
-    logical: WcolLogicalPlan,
-    output: Vec<OutputItem>,
+    (logical, output): PlannedQuery,
     objects: &[(&str, &Plan)],
     node_count: u32,
     batch_rows: u32,
@@ -263,7 +262,7 @@ const UNSUPPORTED: &str = "sql is not supported by the planner";
 /// `sql` parsed, its joins, set operations and EXISTS rewritten ([`unnest`]); the names the
 /// rewrites make up kept in `names`.
 pub(crate) fn parse_sql<'s>(sql: &'s str, names: &'s Names) -> WcolResult<Written<'s>> {
-    let written = parse_query(sql, names).map_err(|err| {
+    let written = parse_query(sql).map_err(|err| {
         WcolError::new(
             ErrorClass::Refused,
             format!("{UNSUPPORTED}: {} at {}", err.msg, err.at),
@@ -282,34 +281,27 @@ pub(crate) fn sql_error(err: PlanError) -> WcolError {
     }
 }
 
-/// A job's SQL, and what its nested queries answered so far, by id ([`crate::plan::subquery`]).
-#[derive(Clone, Copy)]
-pub struct Sql<'s> {
-    pub text: &'s str,
-    pub answers: &'s [Answer],
-}
+/// What a query asks of its table, and its result columns.
+pub type PlannedQuery = (WcolLogicalPlan, Vec<OutputItem>);
 
-impl<'s> From<&'s str> for Sql<'s> {
-    /// SQL none of whose nested queries has run.
-    fn from(text: &'s str) -> Self {
-        Self { text, answers: &[] }
-    }
-}
-
-/// `sql` planned against `footer`'s columns: what it asks of its table, and its result columns.
-pub fn plan_sql<'s>(
-    sql: impl Into<Sql<'s>>,
-    footer: &Plan,
-) -> WcolResult<(WcolLogicalPlan, Vec<OutputItem>)> {
-    let sql = sql.into();
+/// `sql`, none of whose nested queries runs first, planned against `footer`'s columns.
+pub fn plan_sql(sql: &str, footer: &Plan) -> WcolResult<PlannedQuery> {
     let names = Names::default();
-    let query = parse_sql(sql.text, &names)?;
-    let (query, written) = inline(&query, sql.answers).map_err(sql_error)?;
-    plan_lowered(query, &written, &footer_columns(footer)).map_err(sql_error)
+    let (query, written) = inline(&parse_sql(sql, &names)?, &[]).map_err(sql_error)?;
+    plan_inlined(query, &written, footer)
+}
+
+/// [`plan_sql`] of `query`, inlined, its SELECT list as `written`.
+pub(crate) fn plan_inlined(
+    query: Query<'_>,
+    written: &[SelectItem<'_>],
+    footer: &Plan,
+) -> WcolResult<PlannedQuery> {
+    plan_lowered(query, written, &footer_columns(footer)).map_err(sql_error)
 }
 
 /// What the SQL frontend knows of `footer`'s columns.
-pub(crate) fn footer_columns(footer: &Plan) -> Vec<Column<'_>> {
+fn footer_columns(footer: &Plan) -> Vec<Column<'_>> {
     footer
         .leaves
         .iter()

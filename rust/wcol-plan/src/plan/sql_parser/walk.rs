@@ -1,4 +1,4 @@
-//! The syntax tree's parts, to change in place: the expressions an expression holds, and the
+//! The syntax tree's parts: the expressions an expression holds, and, to change in place, the
 //! queries a query nests, in the order the parser numbers them.
 
 use super::{Expr, Query, Source, Subquery, Written};
@@ -28,8 +28,52 @@ pub(super) fn visit_all<'a, From>(
     }
 }
 
-/// The expressions `expr` holds, to change in place, as [`super::inline::children`] gives them;
-/// its nested queries aside.
+/// The expressions `expr` holds, its subquery's aside.
+pub(super) fn children<'e, 'a>(expr: &'e Expr<'a>) -> Vec<&'e Expr<'a>> {
+    match expr {
+        Expr::Binary { left, right, .. }
+        | Expr::Compare { left, right, .. }
+        | Expr::Like {
+            left,
+            pattern: right,
+            ..
+        }
+        | Expr::And(left, right)
+        | Expr::Or(left, right) => vec![left, right],
+        Expr::Agg { arg: one, .. }
+        | Expr::Not(one)
+        | Expr::IsNull { left: one, .. }
+        | Expr::Cast { expr: one, .. }
+        | Expr::ColumnOr { otherwise: one, .. }
+        | Expr::InQuery { left: one, .. } => vec![one],
+        Expr::Between {
+            left, low, high, ..
+        } => vec![left, low, high],
+        Expr::In { left, values, .. } => std::iter::once(&**left).chain(values).collect(),
+        Expr::Call { args, .. } => args.iter().collect(),
+        Expr::Case {
+            branches,
+            otherwise,
+        } => (branches.iter().flat_map(|(when, then)| [when, then]))
+            .chain(otherwise.as_deref())
+            .collect(),
+        Expr::Window(window) => std::iter::once(&window.function)
+            .chain(&window.partition)
+            .chain(window.order.iter().map(|item| &item.expr))
+            .collect(),
+        Expr::Star
+        | Expr::Ident(_)
+        | Expr::Qualified { .. }
+        | Expr::Int(_)
+        | Expr::Number(_)
+        | Expr::Str(_)
+        | Expr::Subquery(_)
+        | Expr::Exists { .. }
+        | Expr::Null => Vec::new(),
+    }
+}
+
+/// [`children`], to change in place.
 pub(super) fn children_mut<'e, 'a>(expr: &'e mut Expr<'a>) -> Vec<&'e mut Expr<'a>> {
     match expr {
         Expr::Binary { left, right, .. }
@@ -81,13 +125,16 @@ pub(super) type Nested<'s, 'a> = (Option<&'s mut usize>, &'s mut Written<'a>);
 /// those of its SELECT list, FROM, WHERE, GROUP BY, HAVING and ORDER BY.
 pub(super) fn nested_mut<'s, 'a>(query: &'s mut Written<'a>) -> Vec<Nested<'s, 'a>> {
     let Query {
+        distinct: _,
         select,
         from,
+        alias: _,
         where_,
         group_by,
         having,
         order_by,
-        ..
+        offset: _,
+        limit: _,
     } = query;
     let mut found: Vec<Nested<'s, 'a>> = (from.with.iter_mut())
         .map(|cte| (Some(&mut cte.id), &mut cte.query))

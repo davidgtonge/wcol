@@ -25,8 +25,10 @@ use crate::plan::physical_plan::{
     CrossSlot, GroupBytes, PhysicalPlannerConfig, Tables, WcolPhysicalPlan, NATIVE_FETCH_DEPTH,
     NATIVE_READS_AHEAD,
 };
-use crate::plan::query_dispatch::{parse_sql, plan_query_job, sql_error, Sql};
-use crate::plan::sql_parser::{inline, Answer, KMeansOptions, Names};
+use crate::plan::query_dispatch::{
+    parse_sql, plan_inlined, plan_logical_job, same_schema, sql_error, PlannedQuery,
+};
+use crate::plan::sql_parser::{inline, Answer, KMeansOptions, Names, Query, SelectItem, Written};
 use crate::plan::subquery::{answer_subqueries, one_row, shift_sources, Answered, Sources};
 use wcol_data::catalog::Logical;
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
@@ -173,14 +175,14 @@ fn plan_steps(
         } => {
             use crate::plan::physical_plan::Shape;
             let sources = job_tables(source, footers)?;
-            let places = table_of(query_sql.as_str().into(), &sources)?;
-            let (mut exec, plan, columns) = plan_query_job(
-                query_sql.as_str(),
-                &sources.objects(places),
-                config.max_nodes,
-                batch_rows,
-                &config,
-            )?;
+            let names = Names::default();
+            let written = parse_sql(query_sql, &names)?;
+            let (query, items, places) = table_query(&written, &[], &sources)?;
+            let objects = sources.objects(places);
+            let planned = plan_inlined(query, &items, same_schema(&objects)?)
+                .map_err(|err| err.context("sql"))?;
+            let (mut exec, plan, columns) =
+                plan_logical_job(planned, &objects, config.max_nodes, batch_rows, &config)?;
             let WcolPhysicalPlan::Scans(plan) = &plan else {
                 return Err(WcolError::new(
                     ErrorClass::Refused,
@@ -254,7 +256,7 @@ fn plan_steps(
                 row_cap: *row_cap,
                 group_bytes,
             };
-            let (answers, places) = match next {
+            let (planned, places) = match next {
                 Next::Subquery(exec, columns, group_bytes) => {
                     return Ok(step(exec, columns, group_bytes))
                 }
@@ -271,11 +273,7 @@ fn plan_steps(
                         group_bytes: GroupBytes::NONE,
                     });
                 }
-                Next::Query(answers, places) => (answers, places),
-            };
-            let sql = Sql {
-                text: sql,
-                answers: &answers,
+                Next::Query(planned, places) => (planned, places),
             };
             let objects = sources.objects(places.clone());
             let config = PhysicalPlannerConfig {
@@ -283,7 +281,7 @@ fn plan_steps(
                 ..config
             };
             let (mut exec, plan, columns) =
-                plan_query_job(sql, &objects, config.max_nodes, batch_rows, &config)?;
+                plan_logical_job(planned, &objects, config.max_nodes, batch_rows, &config)?;
             shift_sources(&mut exec, places.start)?;
             // One extra row lets the JSON formatter see that the cap hid more rows.
             // A smaller SQL limit stays in place: the root fetch is min(limit, rowCap + 1).
@@ -323,7 +321,7 @@ fn plan_steps(
                 prefix: prefix.clone(),
                 group_bytes,
             };
-            let (answers, places) = match next {
+            let (planned, places) = match next {
                 Next::Subquery(exec, columns, group_bytes) => {
                     return Ok(step(exec, columns, group_bytes))
                 }
@@ -349,11 +347,7 @@ fn plan_steps(
                         "a SELECT without FROM has no Parquet export",
                     ))
                 }
-                Next::Query(answers, places) => (answers, places),
-            };
-            let sql = Sql {
-                text: &sql,
-                answers: &answers,
+                Next::Query(planned, places) => (planned, places),
             };
             let objects = sources.objects(places.clone());
             let rows = footers.iter().map(|footer| footer.rows).sum();
@@ -366,17 +360,26 @@ fn plan_steps(
                 parquet_row_group_rows: Some(*target_row_group_rows),
                 ..config
             };
-            let mut planned = plan_query_job(sql, &objects, config.max_nodes, batch_rows, &config)?;
+            let place = |config: &PhysicalPlannerConfig| {
+                plan_logical_job(
+                    planned.clone(),
+                    &objects,
+                    config.max_nodes,
+                    batch_rows,
+                    config,
+                )
+            };
+            let mut placed = place(&config)?;
             if !partition_by.is_empty() {
                 // `partitionBy` names output columns, which only the plan knows: plan once to
                 // learn them, then again with the sink told which ordinals split the files.
-                let names: Vec<String> = planned.2.iter().map(|col| col.name.clone()).collect();
+                let names: Vec<String> = placed.2.iter().map(|col| col.name.clone()).collect();
                 config.partition_columns = request
                     .bind_partition_by(&names)
                     .map_err(|e| WcolError::new(ErrorClass::BadInput, e))?;
                 // A path holds a stored integer or text, not a typed column's printed value.
                 let typed = (config.partition_columns.iter())
-                    .filter_map(|&index| planned.2.get(index as usize))
+                    .filter_map(|&index| placed.2.get(index as usize))
                     .find(|column| column.print != Print::Plain);
                 if let Some(typed) = typed {
                     return Err(WcolError::new(
@@ -387,9 +390,9 @@ fn plan_steps(
                         ),
                     ));
                 }
-                planned = plan_query_job(sql, &objects, config.max_nodes, batch_rows, &config)?;
+                placed = place(&config)?;
             }
-            let (mut exec, plan, columns) = planned;
+            let (mut exec, plan, columns) = placed;
             shift_sources(&mut exec, places.start)?;
             let WcolPhysicalPlan::Scans(plan) = &plan else {
                 return Err(WcolError::new(
@@ -435,9 +438,9 @@ enum Next {
     ReadBack(ExecutionPlan, Vec<ResultColumn>),
     /// The one row of a query without FROM, which reads nothing ([`one_row`]).
     OneRow(ExecutionPlan, Vec<ResultColumn>),
-    /// The query, in one graph for the caller to plan, its nested queries answered, over the
-    /// objects at `places` among the job's.
-    Query(Vec<Answer>, Range<usize>),
+    /// The query, its nested queries answered, for the caller to place in one graph over the
+    /// objects at these places among the job's.
+    Query(PlannedQuery, Range<usize>),
 }
 
 /// What of a query job of `sql` over `sources` runs after `steps`: each nested query that runs
@@ -451,37 +454,41 @@ fn next_graph(
     config: &PhysicalPlannerConfig,
     late: Option<LateOutput>,
 ) -> WcolResult<Next> {
-    let answered = answer_subqueries(sql, sources, steps, batch_rows, config)?;
+    let names = Names::default();
+    let written = parse_sql(sql, &names)?;
+    let answered = answer_subqueries(&written, sources, steps, batch_rows, config)?;
     let (answers, steps) = match answered {
         Answered::All(answers, steps) => (answers, steps),
         Answered::Next(exec, columns, group_bytes) => {
             return Ok(Next::Subquery(exec, columns, group_bytes))
         }
     };
-    if let Some((exec, columns)) = one_row(sql, &answers)? {
+    if let Some((exec, columns)) = one_row(&written, &answers)? {
         return Ok(Next::OneRow(exec, columns));
     }
-    let sql = Sql {
-        text: sql,
-        answers: &answers,
-    };
-    let places = table_of(sql, sources)?;
+    let (query, items, places) = table_query(&written, &answers, sources)?;
     let objects = sources.objects(places.clone());
-    // A late read reads the job's own table back, first among its sources. A step left after
-    // the nested queries' is the pick's: only a late read runs one.
-    match (late.filter(|_| places.start == 0), steps) {
-        (Some(_), []) => match plan_late_pick(sql, &objects, batch_rows, config)? {
+    // A late read reads the job's own table back, first among its sources.
+    let late = late.filter(|_| places.start == 0);
+    let planned =
+        plan_inlined(query, &items, same_schema(&objects)?).map_err(|err| match late {
+            Some(_) => err,
+            None => err.context("sql"),
+        })?;
+    // A step left after the nested queries' is the pick's: only a late read runs one.
+    match (late, steps) {
+        (Some(_), []) => match plan_late_pick(&planned, &objects, batch_rows, config)? {
             Some((exec, plan, columns)) => {
                 Ok(Next::Pick(exec, columns, plan.estimated_group_bytes))
             }
-            None => Ok(Next::Query(answers, places)),
+            None => Ok(Next::Query(planned, places)),
         },
         (Some(output), [picked]) => {
             let (exec, columns) =
-                plan_late_read(sql, &objects, picked, batch_rows, config, output)?;
+                plan_late_read(&planned, &objects, picked, batch_rows, config, output)?;
             Ok(Next::ReadBack(exec, columns))
         }
-        (None, []) => Ok(Next::Query(answers, places)),
+        (None, []) => Ok(Next::Query(planned, places)),
         _ => Err("more step results than the job has steps".into()),
     }
 }
@@ -612,12 +619,16 @@ fn typed_footer(footer: &Arc<Plan>, types: &[(String, Logical)]) -> WcolResult<A
     Ok(Arc::new(typed))
 }
 
-/// The places among `sources` of the objects of the table `sql`'s query reads: one of the
-/// job's. SQL the planner cannot read is refused, as planning it refuses it.
-fn table_of(sql: Sql<'_>, sources: &Sources) -> WcolResult<Range<usize>> {
-    let names = Names::default();
-    let (query, _) = inline(&parse_sql(sql.text, &names)?, sql.answers).map_err(sql_error)?;
-    sources.read(query.from.0)
+/// `written`, its nested queries answered, as a query of one table and its SELECT list as
+/// written, and the places among `sources` of the objects of that table: one of the job's.
+fn table_query<'a>(
+    written: &Written<'a>,
+    answers: &'a [Answer],
+    sources: &Sources,
+) -> WcolResult<(Query<'a>, Vec<SelectItem<'a>>, Range<usize>)> {
+    let (query, items) = inline(written, answers).map_err(sql_error)?;
+    let places = sources.read(query.from.0)?;
+    Ok((query, items, places))
 }
 
 /// `{"kind":..,"sources":[{"bucket":..,"key":..} | {"url":..}]}` for the host.

@@ -42,6 +42,7 @@
 .clickhouse { --engine: var(--clickhouse); }
 .line { fill: none; stroke: var(--engine); stroke-width: 2; stroke-linejoin: round; }
 .line.wcol { stroke-width: 3; }
+.line.dashed { stroke-dasharray: 5 4; }
 .solid { fill: var(--engine); }
 .panels svg[role="group"] .solid { stroke: var(--bg); stroke-width: 1.5; paint-order: stroke; }
 .hollow { fill: var(--bg); stroke: var(--engine); stroke-width: 1.5; }

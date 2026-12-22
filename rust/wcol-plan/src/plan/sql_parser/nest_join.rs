@@ -4,7 +4,7 @@
 
 use super::fuse::{conjunction, conjuncts};
 use super::lower::same_name;
-use super::unnest::{derived, source_name};
+use super::unnest::{derived, keep_names, source_name};
 use super::walk::{children, visit_mut};
 use super::{Expr, Ident, Join, Joined, Names, PlanError, Query, SelectItem, Source, Written};
 
@@ -54,9 +54,7 @@ pub(super) fn nest_join<'a>(query: &mut Written<'a>, names: &'a Names) -> Result
     let nested = names.add("#j".into());
     let aliases: Vec<_> = select.iter().filter_map(|item| item.alias).collect();
     let aliased = |expr: &Expr<'a>| matches!(expr, Expr::Ident(name) if named(*name, &aliases));
-    for item in select.iter_mut() {
-        item.alias = item.name();
-    }
+    keep_names(select, names);
     let mut columns: Vec<(Expr<'a>, Ident<'a>)> = Vec::new();
     let mut unnamed = false;
     let exprs = (select.iter_mut().map(|item| &mut item.expr))

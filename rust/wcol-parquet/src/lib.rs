@@ -120,8 +120,8 @@ pub enum Setting {
     /// No room for a page header.
     HeaderBytes,
     QueuedRowGroups,
-    /// Fused predicates did not compile, or the rows to keep are not a list of rows ascending
-    /// within each of the footer's row groups.
+    /// A fused predicate is one the scanner cannot evaluate, or the rows to keep are not a list
+    /// of rows ascending within each of the footer's row groups.
     Fusion,
 }
 
@@ -808,8 +808,8 @@ impl Scanner {
         Ok(scanner)
     }
 
-    /// Compile fused filters into each column's plan. `specs` use planned column indexes. Empty
-    /// roles materialize every column.
+    /// Compile fused filters into each column's plan. `specs` use planned column indexes; one the
+    /// scanner cannot evaluate ([`plan_fusion`]) is an error. Empty roles materialize every column.
     pub fn set_fusion(&mut self, fusion: state::Fusion) -> Result<(), Error> {
         let preds = self.column_preds(&fusion.specs)?;
         let listed = |(rows, &total): (&Vec<u64>, &u64)| {
@@ -840,7 +840,7 @@ impl Scanner {
     ///
     /// The bound is compiled with the fused predicates when the next row group begins, so a
     /// host may give one after every batch: only the last before a row group compiles. One
-    /// that does not compile fails the scan then ([`Setting::Fusion`]).
+    /// the scanner cannot evaluate fails the scan then ([`Setting::Fusion`]).
     pub fn bound(&mut self, bound: Predicate) {
         if let Some(Bound::Compiled(given) | Bound::Pending(given)) = &self.bound {
             if *given == bound {
@@ -888,8 +888,12 @@ impl Scanner {
                 }
             })
             .collect();
-        let compiled =
-            wcol_predicate::compile(specs, &meta).ok_or(Error::Config(Setting::Fusion))?;
+        // A predicate left unevaluated would pass every row, or none.
+        let evaluates = |spec: &Predicate| state::evaluates(spec, &meta);
+        let compiled = (specs.iter().all(evaluates))
+            .then(|| wcol_predicate::compile(specs, &meta))
+            .flatten()
+            .ok_or(Error::Config(Setting::Fusion))?;
         Ok((0..n)
             .map(|slot| {
                 compiled

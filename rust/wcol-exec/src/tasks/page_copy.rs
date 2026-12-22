@@ -22,8 +22,6 @@ use crate::tasks::scan::task::Action;
 const READ_BYTES: u64 = 256 * 1024;
 /// Reads asked of the host and not yet written out: each holds up to [`READ_BYTES`].
 const READS_HELD: usize = 2;
-/// The largest footer the copy builds.
-const FOOTER_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Read {
@@ -164,46 +162,54 @@ fn reads(program: &PageCopyProgram) -> Vec<Read> {
 }
 
 /// The footer and trailer for chunks laid one after another from the end of the magic, in
-/// plan order. Each chunk keeps its pages' sizes; the plan carries no statistics, so the footer
-/// claims none.
+/// plan order. Each chunk keeps its pages' sizes and where its dictionary ends; the plan carries
+/// no statistics, so the footer claims none.
 fn footer(program: &PageCopyProgram) -> Result<Vec<u8>, String> {
     let mut at = MAGIC_LEN as u64;
     let mut places = Vec::with_capacity(program.row_groups.len());
     for group in &program.row_groups {
         let mut group_places = Vec::with_capacity(group.chunks.len());
         for chunk in &group.chunks {
+            let end = (at.checked_add(chunk.compressed)).ok_or("the copied file is too large")?;
             group_places.push(ChunkPlace {
                 offset: at,
-                data_page_offset: at,
-                dictionary_page_offset: None,
+                data_page_offset: at + chunk.dictionary,
+                dictionary_page_offset: (chunk.dictionary > 0).then_some(at),
                 compressed_size: chunk.compressed,
                 uncompressed_size: chunk.uncompressed,
                 stats: ChunkStats::default(),
             });
-            at = at
-                .checked_add(chunk.compressed)
-                .ok_or("the copied file is too large")?;
+            at = end;
         }
         places.push(group_places);
     }
-    let values = program
+    let schema = program
         .columns
         .iter()
-        .map(no_values)
+        .map(|column| {
+            Ok(Column {
+                name: &column.name,
+                rows: 0,
+                codec: UNCOMPRESSED,
+                present: (column.max_def > 0).then_some(&[][..]),
+                values: no_values(column)?,
+            })
+        })
         .collect::<Result<Vec<_>, String>>()?;
     let columns = program
         .row_groups
         .iter()
         .map(|group| {
             let rows = usize::try_from(group.rows).map_err(|_| "too many rows".to_string())?;
-            let columns = program.columns.iter().zip(&values);
-            Ok(columns
-                .map(|(column, &values)| Column {
-                    name: &column.name,
+            let chunks = schema.iter().zip(&group.chunks);
+            Ok(chunks
+                .map(|(&column, chunk)| Column {
                     rows,
-                    codec: UNCOMPRESSED,
-                    present: (column.max_def > 0).then_some(&[][..]),
-                    values,
+                    values: match chunk.dictionary {
+                        0 => column.values,
+                        _ => no_ids(column.values),
+                    },
+                    ..column
                 })
                 .collect())
         })
@@ -219,17 +225,14 @@ fn footer(program: &PageCopyProgram) -> Result<Vec<u8>, String> {
             places,
         })
         .collect();
-    let schema = columns.first().ok_or("a page copy needs row groups")?;
     let mut out = vec![0u8; 4096];
     loop {
-        match write_footer(&mut out, schema, &groups) {
+        match write_footer(&mut out, &schema, &groups) {
             Ok(len) => {
                 out.truncate(len);
                 return Ok(out);
             }
-            Err(EncodeError::OutputFull) if out.len() < FOOTER_BYTES => {
-                out.resize(out.len() * 2, 0);
-            }
+            Err(EncodeError::OutputFull) => out.resize(out.len() * 2, 0),
             Err(err) => return Err(format!("page copy footer: {err:?}")),
         }
     }
@@ -261,6 +264,30 @@ fn no_values(column: &CatalogColumn) -> Result<ColumnValues<'static>, String> {
     })
 }
 
+/// `plain`, a column's type and no values, as a chunk with a dictionary: the footer lists its
+/// pages' encoding. No writer gives a BOOLEAN a dictionary.
+fn no_ids(plain: ColumnValues<'_>) -> ColumnValues<'_> {
+    let ids = &[];
+    match plain {
+        ColumnValues::I32(dictionary) | ColumnValues::Date(dictionary) => {
+            ColumnValues::DictI32 { dictionary, ids }
+        }
+        ColumnValues::I64(dictionary) => ColumnValues::DictI64 { dictionary, ids },
+        ColumnValues::F32(dictionary) => ColumnValues::DictF32 { dictionary, ids },
+        ColumnValues::F64(dictionary) => ColumnValues::DictF64 { dictionary, ids },
+        ColumnValues::Bytes(dictionary) => ColumnValues::DictBytes { dictionary, ids },
+        ColumnValues::Fixed {
+            width,
+            values: dictionary,
+        } => ColumnValues::DictFixed {
+            width,
+            dictionary,
+            ids,
+        },
+        other => other,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -274,6 +301,7 @@ mod tests {
             rows: 4,
             chunks: vec![CopiedChunk {
                 start,
+                dictionary: 0,
                 compressed,
                 uncompressed: compressed,
             }],
@@ -354,6 +382,16 @@ mod tests {
                 [(0, 4, 10), (1, 100, long), (1, 100 + READ_BYTES, 5)]
             );
         }
+    }
+
+    /// A joined export of many wide shards: its footer passes 8 MiB.
+    #[test]
+    fn a_footer_is_as_long_as_its_row_groups_need() {
+        let mut program = program();
+        program.row_groups = vec![program.row_groups[0].clone(); 250_000];
+        let footer = footer(&program).unwrap();
+        assert!(footer.len() > 8 << 20, "{} bytes", footer.len());
+        assert!(footer.ends_with(b"PAR1"));
     }
 
     #[test]

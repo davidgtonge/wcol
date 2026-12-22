@@ -131,7 +131,8 @@ pub fn window_task_steps(
 
 /// A row root's Parquet file for a Parquet `sink`, of columns `ids`: a scanned or computed one
 /// as `catalog` types it, a window's as its function makes it, each named as the result column
-/// in `results` it is, if any, else as `catalog` names it.
+/// in `results` it is, if any, else as `catalog` names it. The catalog types a computed column
+/// by its integer alone, so one that prints another way, as `DATE_TRUNC` does, is refused here.
 pub fn row_file(
     sink: Sink,
     ids: &[u32],
@@ -148,6 +149,9 @@ pub fn row_file(
             None => export_column(id, catalog)?,
         };
         let result = results.iter().find(|result| result.column == id);
+        if let Some(result) = result {
+            exports_date(&result.name, result.print)?;
+        }
         let name = result.map_or(column.name, |result| result.name.clone());
         Ok(ExportColumn { name, ..column })
     });
@@ -342,7 +346,10 @@ fn floats(operand: Operand, merge: &Merge, catalog: &[CatalogColumn]) -> bool {
             (aggregate.aggregates.get(at as usize)).is_some_and(|agg| match agg.kind {
                 AggKind::Avg => true,
                 AggKind::Sum | AggKind::Min | AggKind::Max => float(agg.column),
-                _ => false,
+                AggKind::Count
+                | AggKind::CountStar
+                | AggKind::CountDistinct
+                | AggKind::ApproxDistinct => false,
             })
         }
         Operand::Computed(at) => match aggregate.computed.get(at as usize) {

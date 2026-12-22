@@ -8,16 +8,18 @@
 use std::ops::Range;
 use std::sync::Arc;
 
+use serde_json::Value;
+
 use crate::plan::distributed::{estimate_output_bytes, workers_for_target_file};
 use crate::plan::execution_graph::{
     attach_output_plan, encode_execution_plan_wire, write_json_at_root, ExecutionPlan,
     RootOutputKind, TaskProgram,
 };
-use crate::plan::job::{parse_job_request, JobRequest, NamedObject, ObjectLocation};
+use crate::plan::job::{optional_u64, parse_job_request, JobRequest, NamedObject, ObjectLocation};
 use crate::plan::late_rows::{plan_late_pick, plan_late_read, LateOutput};
 use crate::plan::output_plan::{
-    concat_finalizer_for_graph_tasks, default_layout_for_parquet_job, parse_layout_from_job,
-    OutputFinalizer, OutputLayout, OutputPlan,
+    concat_finalizer_for_graph_tasks, default_layout_for_parquet_job, OutputFinalizer,
+    OutputLayout, OutputPlan,
 };
 use crate::plan::physical_plan::{
     CrossSlot, PhysicalPlannerConfig, Tables, WcolPhysicalPlan, NATIVE_FETCH_DEPTH,
@@ -300,6 +302,7 @@ fn plan_steps(
             bucket,
             prefix,
             partition_by,
+            layout,
             target_file_bytes,
             target_row_group_rows,
             ..
@@ -326,12 +329,12 @@ fn plan_steps(
                 }
                 // The pick carries the export's output plan, as the read-back does.
                 Next::Pick(exec, columns, group_bytes) => {
-                    let output = late_output_plan(bucket, prefix, job_body);
+                    let output = late_output_plan(bucket, prefix, layout);
                     let exec = attach_output_plan(exec, output, OutputFinalizer::None)?;
                     return Ok(step(exec, columns, group_bytes));
                 }
                 Next::ReadBack(exec, columns) => {
-                    let output = late_output_plan(bucket, prefix, job_body);
+                    let output = late_output_plan(bucket, prefix, layout);
                     return Ok(JobPlan::Parquet {
                         exec: attach_output_plan(exec, output, OutputFinalizer::None)?,
                         columns,
@@ -358,14 +361,11 @@ fn plan_steps(
             let estimated = estimate_output_bytes(rows, 1_000_000, bytes_per_row);
             let workers =
                 workers_for_target_file(estimated, *target_file_bytes, max_nodes as usize) as u32;
-            let nodes = sources.nodes(&places, workers.max(1));
-            let mut config = PhysicalPlannerConfig::for_coordinator(nodes);
-            apply_planner_hints(&mut config, job_body)
-                .map_err(|e| WcolError::new(ErrorClass::BadInput, e))?;
-            if let Some(reducers) = hash_reducers {
-                config.hash_aggregate.reducers = Some(reducers);
-            }
-            config.parquet_row_group_rows = Some(*target_row_group_rows);
+            let mut config = PhysicalPlannerConfig {
+                max_nodes: sources.nodes(&places, workers.max(1)),
+                parquet_row_group_rows: Some(*target_row_group_rows),
+                ..config
+            };
             let mut planned = plan_query_job(sql, &objects, config.max_nodes, batch_rows, &config)?;
             if !partition_by.is_empty() {
                 // `partitionBy` names output columns, which only the plan knows: plan once to
@@ -398,7 +398,7 @@ fn plan_steps(
                 ));
             };
             let layout = if partition_by.is_empty() {
-                parse_layout_from_job(job_body).unwrap_or_else(|| {
+                layout.clone().unwrap_or_else(|| {
                     default_layout_for_parquet_job(&plan.shape, estimated, *target_file_bytes)
                 })
             } else {
@@ -418,10 +418,11 @@ fn plan_steps(
     }
 }
 
-/// An export's SQL. No SQL is the identity transform: every column, every row.
+/// An export's SQL. No SQL is the identity transform: every column, every row. The table's name
+/// is quoted, as it may be a keyword or hold a hyphen.
 fn export_sql(sql: &Option<String>, table: &str) -> String {
     sql.clone()
-        .unwrap_or_else(|| format!("SELECT * FROM {table}"))
+        .unwrap_or_else(|| format!("SELECT * FROM \"{table}\""))
 }
 
 /// The graph of a query job that runs next, after `steps`.
@@ -487,8 +488,8 @@ fn next_graph(
 
 /// Where a late export's one object goes: under `prefix`, laid out as the job asks, else as
 /// a single file, as an ordered export's is.
-fn late_output_plan(bucket: &str, prefix: &str, job_body: &str) -> OutputPlan {
-    let layout = parse_layout_from_job(job_body).unwrap_or(OutputLayout::SingleFile);
+fn late_output_plan(bucket: &str, prefix: &str, layout: &Option<OutputLayout>) -> OutputPlan {
+    let layout = layout.clone().unwrap_or(OutputLayout::SingleFile);
     OutputPlan::parquet(bucket.to_string(), prefix.to_string(), layout)
 }
 
@@ -873,31 +874,31 @@ fn apply_planner_hints(config: &mut PhysicalPlannerConfig, body: &str) -> Result
         Some(host) => return Err(format!("unknown host {host}: only \"native\" is a host")),
     };
     // Spill is the default; `groupSpill: false` keeps reducers in memory and fails on budget.
-    if let Some(enabled) = value.get("groupSpill").and_then(|v| v.as_bool()) {
-        config.hash_aggregate.group_spill_enabled = enabled;
+    match value.get("groupSpill") {
+        None | Some(Value::Null) => {}
+        Some(&Value::Bool(enabled)) => config.hash_aggregate.group_spill_enabled = enabled,
+        Some(_) => return Err("groupSpill must be true or false".into()),
     }
-    let mut target_set = false;
-    if let Some(bytes) = value.get("targetGroupBytes").and_then(|v| v.as_u64()) {
-        if bytes > 0 {
-            config.hash_aggregate.target_group_bytes = bytes;
-            target_set = true;
-        }
+    // 0 is no count, as when the field is left out.
+    let count = |name: &str| {
+        optional_u64(value.get(name), name).map(|count| count.filter(|&count| count > 0))
+    };
+    let target = count("targetGroupBytes")?;
+    if let Some(bytes) = target {
+        config.hash_aggregate.target_group_bytes = bytes;
     }
     // A native host sizes its reducers' tables when it opens the graph, unless the job fixes
     // their target.
-    if native && !target_set {
+    if native && target.is_none() {
         config.hash_aggregate.tables = Tables::HostShare;
     }
-    if let Some(reducers) = value.get("hashReducers").and_then(|v| v.as_u64()) {
-        if reducers > 0 {
-            config.hash_aggregate.reducers = Some(reducers as u32);
-        }
+    if let Some(reducers) = count("hashReducers")? {
+        let reducers = u32::try_from(reducers).map_err(|_| "hashReducers does not fit")?;
+        config.hash_aggregate.reducers = Some(reducers);
     }
     // The memory the host runs each graph within, every task's floor reserved at once.
-    if let Some(memory) = value.get("memoryBytes").and_then(|v| v.as_u64()) {
-        if memory > 0 {
-            config.within(memory);
-        }
+    if let Some(memory) = count("memoryBytes")? {
+        config.within(memory);
     }
     Ok(())
 }
@@ -991,6 +992,22 @@ mod tests {
         assert!(spill_after(r#"{"sql":"SELECT 1"}"#));
         assert!(spill_after(r#"{"groupSpill":true}"#));
         assert!(!spill_after(r#"{"groupSpill":false}"#));
+    }
+
+    #[test]
+    fn a_mistyped_hint_is_refused_by_name() {
+        for (field, value) in [
+            ("groupSpill", r#""false""#),
+            ("targetGroupBytes", "1.5"),
+            ("hashReducers", r#""8""#),
+            ("hashReducers", "4294967304"),
+            ("memoryBytes", "-1"),
+        ] {
+            let error = hinted(&format!(r#"{{"{field}":{value}}}"#)).unwrap_err();
+            assert!(error.contains(field), "{field}: {value}: {error}");
+        }
+        let unset = r#"{"groupSpill":null,"targetGroupBytes":null,"hashReducers":0}"#;
+        assert_eq!(hinted(unset), hinted("{}"));
     }
 
     #[test]

@@ -13,12 +13,21 @@ import { blobSource, footerCache, FOOTER_CACHE_BYTES, urlSource } from "./source
 let modules: Promise<QueryWasm> | undefined;
 const footers = footerCache(FOOTER_CACHE_BYTES);
 
-/** Both modules, compiled once while they download; each query instantiates its own. */
+/**
+ * Both modules, compiled once while they download; each query instantiates its own. A download
+ * that fails is not kept: the next query tries again.
+ */
 function compiledWasm(): Promise<QueryWasm> {
-  modules ??= Promise.all([compile("wcol_coordinator.wasm"), compile("wcol_node.wasm")]).then(([coordinator, node]) => ({
-    coordinator: () => instantiateWasm(coordinator),
-    node: () => instantiateWasm(node),
-  }));
+  modules ??= Promise.all([compile("wcol_coordinator.wasm"), compile("wcol_node.wasm")]).then(
+    ([coordinator, node]) => ({
+      coordinator: () => instantiateWasm(coordinator),
+      node: () => instantiateWasm(node),
+    }),
+    (error: unknown) => {
+      modules = undefined;
+      throw error;
+    },
+  );
   return modules;
 }
 

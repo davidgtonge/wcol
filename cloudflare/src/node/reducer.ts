@@ -89,6 +89,7 @@ export async function prepareReducerOnNode(options: PrepareReducerOnNodeOptions)
           write: writePort,
           chunks,
           onActivity: hooks?.onActivity,
+          onFailure: hooks?.onFailure,
           onYield: () => {
             yieldCount += 1;
           },
@@ -104,6 +105,9 @@ export async function prepareReducerOnNode(options: PrepareReducerOnNodeOptions)
         }
         const objects = await exportReducerOutput(env, () => options.wasm.load(), params.taskId, output, runReducer);
         await write(new TextEncoder().encode(JSON.stringify({ objects })));
+      } catch (error) {
+        hooks?.onFailure?.(error);
+        throw error;
       } finally {
         if (env.OUTPUT) {
           await env.OUTPUT.put(

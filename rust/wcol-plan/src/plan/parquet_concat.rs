@@ -27,8 +27,8 @@ pub fn concat_program_from_footers(footers: &[Plan]) -> Result<Vec<u8>, String> 
     encode_page_copy(&program).map_err(|err| err.to_string())
 }
 
-/// Page copy takes only what the shard writer produces: one schema, uncompressed and
-/// dictionary-free pages, no page indexes.
+/// Page copy takes only what the shard writer produces: one schema, uncompressed pages, no page
+/// indexes.
 fn validate(footers: &[Plan]) -> Result<(), String> {
     let Some(first) = footers.first() else {
         return Err("concat requires at least one footer".to_string());
@@ -51,12 +51,6 @@ fn validate(footers: &[Plan]) -> Result<(), String> {
             return Err(format!("input {index} schema differs from input 0"));
         }
         for chunk in &plan.chunks {
-            if chunk.pages.dictionary.is_some() {
-                return Err(format!(
-                    "input {index} row group {} has dictionary pages",
-                    chunk.row_group
-                ));
-            }
             if chunk.has_page_index {
                 return Err(format!(
                     "input {index} row group {}: column indexes or bloom filters must be stripped before compaction",
@@ -94,6 +88,7 @@ fn copy_row_group(plan: &Plan, input: u16, row_group: u32) -> Result<CopiedRowGr
             let chunk = chunk(leaf)?;
             Ok(CopiedChunk {
                 start: chunk.pages.start,
+                dictionary: chunk.pages.dictionary.unwrap_or(0),
                 compressed: chunk.pages.len,
                 uncompressed: chunk.pages.uncompressed,
             })
@@ -132,15 +127,14 @@ mod tests {
     use wcol_exec::tasks::page_copy::program::decode_page_copy;
     use wcol_parquet::open_plan;
 
-    /// The fixture's footer as one of our own shards: page copy only takes the
-    /// uncompressed, dictionary-free files the shard writer produces. No page is read here.
+    /// The fixture's footer as one of our own shards: page copy only takes the uncompressed
+    /// files the shard writer produces. No page is read here.
     fn shard_plan() -> Plan {
         let path =
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/flat.parquet");
         let (_, mut plan) = open_plan(&path).unwrap();
         for chunk in &mut plan.chunks {
             chunk.pages.codec = 0;
-            chunk.pages.dictionary = None;
             chunk.has_page_index = false;
         }
         plan

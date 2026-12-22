@@ -40,6 +40,8 @@ export type RunStreamPoolOptions = {
   onResidentReady?: (graph: ResidentGraph) => void;
   readAt?: SourceReadAt;
   yieldToEventLoop?: () => Promise<void>;
+  /** Told of a failure as it happens: the call rejects only once its spill runs are cleaned up. */
+  onFailure?: (error: unknown) => void;
   onProgress?: (info: {
     pollIterations: number;
     inputBytes: number;

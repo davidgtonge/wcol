@@ -887,6 +887,58 @@ fn settings_that_cannot_work_are_errors() {
     assert!(bytes_for(footer, &config).is_ok());
 }
 
+/// A predicate the scanner cannot evaluate is an error, fused or as a bound, though the predicate
+/// kernels compile it: left unevaluated on a page, it would keep or drop every row there.
+#[test]
+fn predicates_the_scanner_cannot_evaluate_are_errors() {
+    let _watchdog = watchdog();
+    let mut rng = Rng(7);
+    let layouts = [Physical::Int64, Physical::Double, Physical::ByteArray].map(|p| (p, true));
+    let truths = layouts.map(|(physical, _)| {
+        (0..100)
+            .map(|r| (r % 3 != 0).then(|| support::value(&mut rng, physical, 10)))
+            .collect()
+    });
+    let file = file::file_of(&mut rng, &layouts, truths.into(), Pages::Random);
+    let budgets = footer_budgets(&file.footer, &[0, 1, 2]).unwrap();
+    let budgets = (
+        budgets.page_bytes,
+        budgets.dictionary_bytes,
+        budgets.string_bytes,
+    );
+    let config = config(&mut rng, vec![0, 1, 2], budgets);
+    let compare = |column, op, value| Predicate::Compare { column, op, value };
+    let is_null = |column| Predicate::IsNull {
+        column,
+        negated: false,
+    };
+    let refused = Err(Error::Config(Setting::Fusion));
+    for spec in [
+        is_null(0),
+        is_null(2),
+        compare(0, CmpOp::Lt, Literal::float(5.0)),
+        compare(1, CmpOp::Lt, Literal::float(5.0)),
+        compare(2, CmpOp::Eq, Literal::Int(5)),
+        Predicate::In {
+            column: 0,
+            values: vec![Literal::Int(5)],
+            negated: false,
+        },
+        compare(3, CmpOp::Eq, Literal::Int(5)),
+    ] {
+        let mut scanner = Scanner::new(file.footer.clone(), config.clone()).unwrap();
+        let fused = scanner.set_fusion(Fusion {
+            specs: vec![compare(0, CmpOp::Gt, Literal::Int(0)), spec.clone()],
+            ..Fusion::default()
+        });
+        assert_eq!(fused, refused, "{spec:?}");
+        scanner.bound(spec.clone());
+        let mut out = rows::empty(Physical::Int64);
+        let scanned = drive(&mut scanner, &file, &mut false, &mut out);
+        assert_eq!(scanned, refused, "{spec:?} as a bound");
+    }
+}
+
 /// A planned column the scanner cannot decode, or one of its chunks, is an error naming it, found
 /// before anything is allocated; planning the other columns alone works.
 #[test]

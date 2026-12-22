@@ -144,10 +144,11 @@ function coordinator(
   return new WcolCoordinator(state, bindings);
 }
 
-const countJob = (jobId: string) =>
+const countJob = (jobId: string, fields: Record<string, unknown> = {}) =>
   new Request("http://coordinator/jobs", {
     method: "POST",
     body: JSON.stringify({
+      ...fields,
       jobId,
       sources: { t: { bucket: "output", key: "flat.parquet" } },
       sql: "SELECT COUNT(*) FROM t",
@@ -163,12 +164,15 @@ describe("coordinator settings", () => {
     assert.equal(JSON.parse(text).jobId, "good");
   });
 
-  it("refuses a job when a numeric setting is not a whole number, naming it", async () => {
+  it("refuses a job when a setting is not a value it takes, naming it", async () => {
     for (const [name, value] of [
       ["WCOL_DISPATCH_CONCURRENCY", "2.5"],
       ["WCOL_JOB_SYNC_MS", "soon"],
       ["WCOL_STALL_MS", "500"],
       ["WCOL_JSON_MAX_BYTES", "0"],
+      ["WCOL_MAX_NODES", "1.5"],
+      ["WCOL_MAX_REDUCERS", "abc"],
+      ["WCOL_MAX_CONTAINER_INSTANCE", "standard1"],
     ]) {
       const response = await coordinator({ [name]: value }).fetch(countJob(`bad-${name}`));
       const text = await response.text();
@@ -179,6 +183,36 @@ describe("coordinator settings", () => {
 });
 
 describe("job submission", () => {
+  const mistyped: readonly [string, unknown][] = [
+    ["idempotencyKey", 5],
+    ["maxNodes", "4"],
+    ["minBytesPerNode", 1.5],
+    ["minBytesPerNode", 2 ** 32],
+    ["hashReducers", "8"],
+    ["hashReducers", -1],
+    ["targetGroupBytes", "16 MiB"],
+    ["maxActiveIngress", 65],
+    ["reducers", "containers"],
+    ["reducerInstance", "standard1"],
+    ["failFirstAttemptTaskId", 2],
+  ];
+  for (const [field, value] of mistyped) {
+    it(`refuses ${field}: ${JSON.stringify(value)} as bad input, naming the field`, async () => {
+      const response = await coordinator({}).fetch(countJob("mistyped", { [field]: value }));
+      const text = await response.text();
+      assert.equal(response.status, 400, text);
+      const answer = JSON.parse(text) as { error: string; errorClass: string };
+      assert.match(answer.error, new RegExp(field));
+      assert.equal(answer.errorClass, "bad_input");
+    });
+  }
+
+  it("takes a field that is null, or a count of 0, as left out", async () => {
+    const unset = { maxNodes: 0, hashReducers: 0, targetGroupBytes: null, groupSpill: null, reducers: null, reducerInstance: null };
+    const response = await coordinator({}).fetch(countJob("unset", unset));
+    assert.equal(response.status, 200, await response.text());
+  });
+
   it("answers a failed attempt with its own cause when recording it fails too", async () => {
     const job = coordinator(
       {},

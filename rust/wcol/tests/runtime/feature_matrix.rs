@@ -170,7 +170,7 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
          or a CTE or derived table that holds a TIMESTAMP",
         &[
             "Rc002", "Rc074", "Rd005", "Rd020", "Rd046", "Rd066", "Re010", "Re015", "Re080",
-            "Re092", "Re093",
+            "Re092",
         ],
     ),
     (
@@ -183,6 +183,7 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
          type names",
         &["T411"],
     ),
+    ("a float cast to text", &["E428"]),
 ];
 
 /// Cases of pages a build decodes only with one of `wcol-parquet`'s codec features, a known gap

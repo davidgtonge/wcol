@@ -11,6 +11,7 @@
 use std::ops::Range;
 use std::sync::Arc;
 
+use crate::plan::column_types::typed_step;
 use crate::plan::distributed::ParquetOutputPolicy;
 use crate::plan::execution_graph::{ExecutionPlan, TaskProgram};
 use crate::plan::job_plan::take_footers;
@@ -77,9 +78,9 @@ impl Sources {
         }
     }
 
-    /// The table nested query `id` wrote, from `step`, the footers its host read of the objects
-    /// it kept: its name.
-    fn add(&mut self, id: usize, mut step: &[u8]) -> WcolResult<String> {
+    /// The table nested query `id` wrote of its result `columns`, from `step`, the footers its
+    /// host read of the objects it kept: its name.
+    fn add(&mut self, id: usize, mut step: &[u8], columns: &[ResultColumn]) -> WcolResult<String> {
         let name = format!("#{id}");
         let start = self.objects.len();
         let footers = take_footers(&mut step)?;
@@ -87,7 +88,10 @@ impl Sources {
             return Err("trailing bytes after a table step's footers".into());
         }
         let ids = (0..footers.len()).map(|at| format!("{name}#{at}"));
-        self.objects.extend(ids.zip(footers));
+        let typed = footers
+            .into_iter()
+            .map(|footer| Arc::new(typed_step(Arc::unwrap_or_clone(footer), columns)));
+        self.objects.extend(ids.zip(typed));
         self.tables.push((name.clone(), start..self.objects.len()));
         Ok(name)
     }
@@ -157,7 +161,7 @@ pub fn answer_subqueries<'s>(
             }
         };
         answers.push(match nesting {
-            Nesting::Table => Answer::Table(sources.add(id, step)?),
+            Nesting::Table => Answer::Table(sources.add(id, step, &columns)?),
             _ => Answer::Values(values(step, &columns[0])?),
         });
     }

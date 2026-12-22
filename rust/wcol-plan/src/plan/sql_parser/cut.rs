@@ -12,7 +12,7 @@ use super::fuse::conjuncts;
 use super::lower::same_name;
 use super::unnest::source_name;
 use super::walk::{nested_mut, visit_all};
-use super::{Expr, Ident, Join, Joined, Query, Source, Window, Written};
+use super::{Expr, Ident, Join, Query, Source, Window, Written};
 use wcol_predicate::CmpOp;
 
 /// The most a WHERE lets a column be, and the table it names it with.
@@ -126,26 +126,30 @@ fn is_rank(window: &Window<'_>) -> bool {
     args.is_empty() && ranks.iter().any(|rank| name.0.eq_ignore_ascii_case(rank))
 }
 
-/// Each source `query`'s FROM reads, with the columns its WHERE bounds of it: in a JOIN, those it
-/// names with that side's name. The WHERE keeps no joined row where such a column is NULL, so a
-/// side's row past the bound leaves none, whether or not the join finds it a match.
+/// Each source `query`'s FROM reads, with the columns its WHERE bounds of it: those it names with
+/// the source's name, and, where it is the one source, with none. A name of another is an outer
+/// query's column. The WHERE keeps no joined row where such a column is NULL, so a JOIN side's row
+/// past the bound leaves none, whether or not the join finds it a match.
 fn sources<'q, 'a>(query: &'q mut Written<'a>) -> Vec<(&'q mut Source<'a>, Vec<Bound<'a>>)> {
     let conjuncts = query.where_.clone().map_or_else(Vec::new, conjuncts);
     let bounds: Vec<_> = conjuncts.iter().filter_map(bound).collect();
-    let of_side = |joined: &'q mut Joined<'a>| {
-        let name = joined.alias.or(source_name(&joined.source));
-        let of_it = |bound: &&Bound<'a>| {
-            (bound.table.zip(name)).is_some_and(|(table, name)| same_name(table, name))
+    let of = |source: &'q mut Source<'a>, alias: Option<Ident<'a>>, one: bool| {
+        let name = alias.or(source_name(source));
+        let of_it = |bound: &&Bound<'a>| match bound.table {
+            Some(table) => name.is_some_and(|name| same_name(table, name)),
+            None => one,
         };
         let own = bounds.iter().filter(of_it).copied().collect();
-        (&mut joined.source, own)
+        (source, own)
     };
     match &mut query.from.source {
         Source::Join(join) => {
             let Join { left, right, .. } = &mut **join;
-            vec![of_side(left), of_side(right)]
+            [left, right]
+                .map(|side| of(&mut side.source, side.alias, false))
+                .into()
         }
-        source => vec![(source, bounds)],
+        source => vec![of(source, query.alias, true)],
     }
 }
 

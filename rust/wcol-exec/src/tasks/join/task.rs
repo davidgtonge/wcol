@@ -4,10 +4,10 @@
 //! batch of pairs, the probe row's columns then the build row's, is sifted by the residual and
 //! the join's kind (`sift`); a LEFT, FULL or ANTI join then sends each probe row no pair matched,
 //! paired with the table's NULL row, and a FULL join, once its probe side ends, each build row
-//! no pair matched, its probe columns NULL. What it keeps passes the program's filter and goes to the
-//! same output stage a scan ends in ([`Output`]). No I/O: [`JoinTask::step`] says
-//! what it needs, and its host feeds or drains a port and calls again. While it reads the
-//! build side its probe ports' slots stay full, which holds the probe producers back.
+//! no pair matched, its probe columns NULL. What it keeps passes the program's filter and goes to
+//! the same output stage a scan ends in ([`Output`]). No I/O: [`JoinTask::step`] says what it
+//! needs, and its host feeds or drains a port and calls again. While it reads the build side its
+//! probe ports' slots stay full, which holds the probe producers back.
 
 use std::collections::VecDeque;
 use std::mem;
@@ -89,7 +89,7 @@ enum Port {
 /// The build side: its rows as they arrive, then its table.
 enum Build {
     Rows(Vec<OwnedWcolBatch>),
-    Table(BuildTable),
+    Table(Box<BuildTable>),
 }
 
 /// A probe batch being joined: each row's key and hash, which rows a pair has matched, and
@@ -294,7 +294,7 @@ impl JoinTask {
             let rows = OwnedWcolBatch::concat(&chunks.iter().collect::<Vec<_>>())?;
             drop(chunks);
             let table = BuildTable::new(rows, &self.key, &mut self.build_hashes)?;
-            self.build = Build::Table(table);
+            self.build = Build::Table(Box::new(table));
             return Ok(JoinAction::Progress);
         }
         if self.probe.is_some() {

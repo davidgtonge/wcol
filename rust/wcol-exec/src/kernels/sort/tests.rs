@@ -1,6 +1,7 @@
 use super::RowSortKey;
 use super::*;
 use crate::kernels::topk::TopKOp;
+use std::collections::HashSet;
 use std::sync::Arc;
 use wcol_data::SelectionMask;
 use wcol_predicate::float_key::float_key;
@@ -439,4 +440,35 @@ fn sorted_rows_leave_a_batch_at_a_time() {
     assert_eq!(sizes, [1, 2], "the long text leaves no room for another");
     let mut rows = GatheredRows::gather(texts.to_vec()).unwrap();
     assert_eq!(rows.next_batch(1).unwrap().unwrap().row_count(), 1);
+}
+
+/// Rows a window takes for one partition hash alike, whatever lies under a NULL and whichever
+/// zero or NaN a float is, and other rows do not.
+#[test]
+fn rows_alike_on_their_columns_hash_alike() {
+    let nan = f64::from_bits(f64::NAN.to_bits() | 1);
+    let floats = [0.0, -0.0, f64::NAN, nan, 1.5, 7.0, 0.0];
+    let present = [1, 1, 1, 1, 1, 0, 0];
+    let mut batch = i64_batch(&[1; 7], &[Some(5); 7]);
+    batch.push_f64_column(9, floats.to_vec(), present.to_vec());
+    let texts: Vec<&[u8]> = vec![b"a", b"a", b"", b"", b"b", b"", b""];
+    let offsets = texts.iter().scan(0, |end, text| {
+        *end += text.len() as u32;
+        Some(*end)
+    });
+    let offsets = std::iter::once(0).chain(offsets).collect();
+    batch.push_utf8_column(10, offsets, texts.concat(), present.to_vec());
+    let rows = GatheredRows::gather(vec![batch]).unwrap();
+    for columns in [&[9][..], &[10], &[9, 10], &[10, 9]] {
+        let hashes = rows.hashes(columns).unwrap();
+        let groups = [hashes[0], hashes[2], hashes[4], hashes[5]];
+        let alike = [0, 0, 1, 1, 2, 3, 3].map(|group: usize| groups[group]);
+        assert_eq!(hashes, alike, "{columns:?}");
+        assert_eq!(
+            groups.iter().collect::<HashSet<_>>().len(),
+            4,
+            "{columns:?}"
+        );
+    }
+    assert!(rows.hashes(&[11]).is_err(), "a column no row has");
 }

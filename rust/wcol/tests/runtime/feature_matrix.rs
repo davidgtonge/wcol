@@ -66,10 +66,6 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
             "A36", "A46", "A47", "A51", "S18",
         ],
     ),
-    (
-        "COUNT(DISTINCT) of more than one column",
-        &["A06", "A08", "A09", "A49", "Ra075", "Rb032", "Rb051"],
-    ),
     ("approx_count_distinct of text", &["A25", "A25b", "A25d"]),
     ("a constant or NULL selected", &["E09", "T12", "S19"]),
     (
@@ -99,11 +95,6 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
     (
         "a CTE or derived table the footer answers, which writes no table to read",
         &["S70"],
-    ),
-    (
-        "a CTE that holds the average of a DECIMAL, a DOUBLE of its integers, which no Parquet \
-         type names",
-        &["T411"],
     ),
     (
         "joins, set operations, PIVOT, UNNEST, recursive CTEs, EXISTS and correlated subqueries",
@@ -157,21 +148,20 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
         ],
     ),
     (
-        "randomized ClickBench queries with joins, or IN, EXISTS or scalar subqueries, besides the \
-         above",
+        "randomized ClickBench queries with joins, or IN, EXISTS or scalar subqueries, \
+         besides the above",
         &[
-            "Ra001", "Ra003", "Ra004", "Ra009", "Ra011", "Ra015", "Ra021", "Ra029",
-            "Ra046", "Ra053", "Ra056", "Ra058", "Ra062", "Ra067", "Ra071", "Ra074",
-            "Ra076", "Ra079", "Ra080", "Ra087", "Ra091", "Rb001", "Rb005",
-            "Rb008", "Rb009", "Rb018", "Rb019", "Rb022", "Rb027", "Rb030", "Rb033",
-            "Rb058", "Rb069", "Rb075", "Rb076", "Rb086", "Rb095",
+            "Ra001", "Ra003", "Ra004", "Ra009", "Ra011", "Ra015", "Ra021", "Ra029", "Ra053",
+            "Ra056", "Ra058", "Ra062", "Ra067", "Ra071", "Ra074", "Ra076", "Ra079", "Ra087",
+            "Ra091", "Rb001", "Rb005", "Rb008", "Rb009", "Rb018", "Rb019", "Rb022", "Rb027",
+            "Rb030", "Rb033", "Rb058", "Rb069", "Rb075", "Rb076", "Rb086", "Rb095",
         ],
     ),
     (
         "randomized ClickBench queries with UNION, INTERSECT or EXCEPT, besides the above",
         &[
             "Ra010", "Ra012", "Ra025", "Ra050", "Ra066", "Ra082", "Ra088", "Ra098", "Rb003",
-            "Rb007", "Rb029", "Rb040", "Rb056", "Rb067", "Rb087", "Rb098",
+            "Rb007", "Rb029", "Rb056", "Rb067", "Rb087", "Rb098",
         ],
     ),
     (
@@ -214,12 +204,13 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
         ],
     ),
     (
-        "randomized ClickBench queries, Rc001 on, with COUNT(DISTINCT) of more than one \
-         column, or a window function WCOL does not compute",
-        &[
-            "Rc011", "Rc019", "Rc027", "Rc034", "Rc080", "Rd030", "Re012", "Re019", "Re021",
-            "Re027", "Re034", "Re042",
-        ],
+        "randomized ClickBench queries, Rc001 on, with a window function WCOL does not compute",
+        &["Rc011", "Rd030", "Re019", "Re021", "Re034", "Re042"],
+    ),
+    (
+        "a CTE that holds the average of a DECIMAL, a DOUBLE of its integers, which no Parquet \
+         type names",
+        &["T411"],
     ),
 ];
 

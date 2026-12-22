@@ -128,6 +128,35 @@ fn mixed_grouped_distinct_is_two_computations() {
 }
 
 #[test]
+fn distincts_of_several_columns_are_a_computation_each_after_the_rest() {
+    let distinct = |column| AggExpr {
+        kind: AggKind::CountDistinct,
+        column: Some(column),
+        offset: 0,
+    };
+    let count = AggExpr {
+        kind: AggKind::Count,
+        ..distinct(2)
+    };
+    // Two of column 2 count it once; a COUNT of it is among the rest.
+    let aggs = [distinct(2), count_star(), distinct(5), count, distinct(2)];
+    for group_by in [vec![], vec![0]] {
+        assert_eq!(
+            scan_computations(&group_by, &aggs),
+            vec![
+                (group_by.clone(), vec![count_star(), count]),
+                (group_by.clone(), vec![distinct(2), distinct(2)]),
+                (group_by.clone(), vec![distinct(5)]),
+            ]
+        );
+    }
+    assert_eq!(
+        scan_computations(&[], &[distinct(2), distinct(5)]),
+        vec![(vec![], vec![distinct(2)]), (vec![], vec![distinct(5)])]
+    );
+}
+
+#[test]
 fn every_output_round_trips() {
     let two = ScanOutput::Combine(
         scan_computations(

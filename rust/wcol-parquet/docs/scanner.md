@@ -390,10 +390,11 @@ Three rules keep a batch's selection right:
 
 - **A page evaluates its column's whole predicate.** `PageKernel::select` picks a fused kernel
   only when it evaluates all of the plan's predicates: dictionary acceptance and PLAIN byte
-  arrays evaluate every predicate, and a PLAIN integer kernel runs one comparison, so it is
-  chosen only for a range that is one value or bounded only below. Any other page is read into
-  values and evaluated there. There is no fallback after the batch: it once ran the column's
-  predicates over values a filter-only column never stored.
+  arrays evaluate every predicate, and the PLAIN integer kernel tests one range, so it is
+  chosen when the predicates are one, as `=`, `<` and BETWEEN are and two comparisons merge
+  into. The PLAIN kernels keep no values, so they are for columns only filtered. Any other page
+  is read into values and evaluated there. There is no fallback after the batch: it once ran
+  the column's predicates over values a filter-only column never stored.
 - **A batch's selection is reset only when the batch begins** (`Scanner::fill`). A column can
   stop at a page boundary and go on when the page arrives; its rows read before then are
   already filtered.

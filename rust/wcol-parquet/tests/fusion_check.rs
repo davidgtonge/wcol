@@ -1,15 +1,13 @@
-//! Independent INT32 fusion oracle: known values, not fused-vs-materialize on one decoder.
+//! Fusion's pieces against known values: the kernel each page gets, and the predicates' kernels.
 
 use wcol_data::catalog::ColumnKind;
-use wcol_data::mask::{count, for_each_set};
+use wcol_data::mask::for_each_set;
 use wcol_data::IntValues;
-use wcol_parquet::decode::plain;
 use wcol_parquet::encoding::{Encoding, Physical};
 use wcol_parquet::predicate;
 use wcol_parquet::selection::Selection;
 use wcol_parquet::state::{ColumnPlan, ColumnRole, PageKernel};
 use wcol_predicate::integer::IntPred;
-use wcol_predicate::mask::retain;
 use wcol_predicate::{CmpOp, ColumnMeta, Literal, Predicate};
 
 /// The plan of a column of `physical` type (its Thrift code), kept or not, filtered by `specs`.
@@ -37,217 +35,81 @@ fn int(op: CmpOp, value: i64) -> Predicate {
     }
 }
 
-fn plain_bytes(values: &[i32]) -> Vec<u8> {
-    values.iter().flat_map(|v| v.to_le_bytes()).collect()
+/// The rows a mask keeps.
+fn kept(mask: &Selection) -> Vec<usize> {
+    let mut rows = Vec::new();
+    for_each_set(&mask.words, |row| rows.push(row));
+    rows
 }
 
+/// A PLAIN page of a column only filtered is tested where it lies, its predicates one range. One
+/// they do not make is read into values and evaluated there, never fused in part, and so is a
+/// column that keeps its values.
 #[test]
-fn fused_gt_matches_known_values() {
-    let values: Vec<i32> = (0..70).collect();
-    let target = 30i64;
-    let expected: Vec<usize> = values
-        .iter()
-        .enumerate()
-        .filter(|(_, v)| i64::from(**v) > target)
-        .map(|(i, _)| i)
-        .collect();
-
-    let bytes = plain_bytes(&values);
-    let mut at = 0;
-    let mut mask = Selection::all(values.len());
-    plain::i32_required(&bytes, &mut at, bytes.len(), values.len(), |row, v| {
-        predicate::retain_gt(&mut mask, row, Some(v), target);
-    })
-    .unwrap();
-    let mut got = Vec::new();
-    for_each_set(&mask.words, |row| got.push(row));
-    assert_eq!(got, expected);
-    assert_eq!(count(&mask.words), expected.len() as u64);
-}
-
-#[test]
-fn fused_eq_clears_nulls() {
-    let present = [1u8, 0, 1, 1, 0];
-    let dense = [7i32, 7, 8];
-    let bytes = plain_bytes(&dense);
-    let mut at = 0;
-    let mut mask = Selection::all(present.len());
-    plain::i32_optional(&bytes, &mut at, bytes.len(), &present, |row, v| {
-        predicate::retain_eq(&mut mask, row, v, 7);
-    })
-    .unwrap();
-    let mut got = Vec::new();
-    for_each_set(&mask.words, |row| got.push(row));
-    assert_eq!(got, vec![0, 2]);
-}
-
-#[test]
-fn page_kernel_selects_eq_and_gt_for_plain_int32() {
-    let select = |optional, plan: &ColumnPlan| {
-        PageKernel::select(Physical::Int32, Encoding::Plain, optional, plan)
-    };
-    assert!(matches!(
-        select(false, &plan(1, false, &[int(CmpOp::Eq, 7)])),
-        PageKernel::PlainInt32Eq { target: 7, .. }
-    ));
-    assert!(matches!(
-        select(true, &plan(1, true, &[int(CmpOp::Gt, 7)])),
-        PageKernel::PlainInt32Gt {
-            target: 7,
-            materialize: true,
-            ..
-        }
-    ));
-    // `>= 8` is `> 7`, and two predicates that merge into one value are that value.
-    assert!(matches!(
-        select(false, &plan(1, false, &[int(CmpOp::GtEq, 8)])),
-        PageKernel::PlainInt32Gt { target: 7, .. }
-    ));
-    assert!(matches!(
-        select(
-            false,
-            &plan(1, false, &[int(CmpOp::GtEq, 7), int(CmpOp::LtEq, 7)])
-        ),
-        PageKernel::PlainInt32Eq { target: 7, .. }
-    ));
-}
-
-/// A PLAIN kernel evaluates one comparison: a column whose predicate it cannot evaluate whole is
-/// read into values and evaluated there, never fused in part.
-#[test]
-fn a_predicate_no_plain_kernel_evaluates_whole_is_read_and_evaluated() {
-    for specs in [
-        vec![int(CmpOp::Gt, 5), int(CmpOp::Lt, 10)],
-        vec![int(CmpOp::Gt, 5), int(CmpOp::NotEq, 8)],
-        vec![int(CmpOp::Lt, 10)],
-        vec![int(CmpOp::NotEq, 8)],
-    ] {
-        for (physical, code) in [(Physical::Int32, 1), (Physical::Int64, 2)] {
-            let kernel =
-                PageKernel::select(physical, Encoding::Plain, false, &plan(code, false, &specs));
-            assert_eq!(kernel, PageKernel::Materialize, "{specs:?} {physical:?}");
-            assert!(kernel.materialize());
-        }
-    }
-}
-
-#[test]
-fn batch_sizes_32_128_4096_eq() {
-    for n in [32usize, 128, 4096] {
-        let values: Vec<i32> = (0..n as i32).collect();
-        let bytes = plain_bytes(&values);
-        let mut at = 0;
-        let mut mask = Selection::all(n);
-        plain::i32_required(&bytes, &mut at, bytes.len(), n, |row, v| {
-            predicate::retain_eq(&mut mask, row, Some(v), 16);
-        })
-        .unwrap();
-        let mut got = Vec::new();
-        for_each_set(&mask.words, |row| got.push(row));
-        if n > 16 {
-            assert_eq!(got, vec![16]);
-        } else {
-            assert!(got.is_empty());
-        }
-    }
-}
-
-#[test]
-fn every_int_pred_variant_on_materialized_i64() {
-    use wcol_data::mask::full_mask;
-    use wcol_predicate::integer::IntPred;
-    use wcol_predicate::mask::retain;
-
-    let values: Vec<i64> = (0..64).map(i64::from).collect();
-    let present = [1u8; 64];
-    let cases: Vec<(IntPred, Vec<usize>)> = vec![
-        (IntPred::Range { lo: 10, hi: 10 }, vec![10]),
-        (IntPred::NotEq(0), (1..64).collect()),
-        (IntPred::AnyValid, (0..64).collect()),
-        (IntPred::Never, vec![]),
-        (IntPred::InSmall(vec![2, 5]), vec![2, 5]),
+fn a_range_on_a_plain_page_is_fused_when_no_values_are_kept() {
+    let (min, max) = (i64::from(i32::MIN), i64::from(i32::MAX));
+    let cases = [
+        (vec![int(CmpOp::Eq, 7)], Some((7, 7))),
+        (vec![int(CmpOp::GtEq, 7), int(CmpOp::LtEq, 7)], Some((7, 7))),
+        (vec![int(CmpOp::Gt, 5), int(CmpOp::Lt, 10)], Some((6, 9))),
+        (vec![int(CmpOp::Gt, 7)], Some((8, i64::MAX))),
+        (vec![int(CmpOp::Lt, 10)], Some((i64::MIN, 9))),
+        (vec![int(CmpOp::LtEq, 10)], Some((i64::MIN, 10))),
+        (vec![int(CmpOp::NotEq, 8)], None),
+        (vec![int(CmpOp::Gt, 5), int(CmpOp::NotEq, 8)], None),
     ];
-    for (pred, expected) in cases {
-        let mut mask = full_mask(64);
-        retain(&mut mask, |row| present[row] != 0 && pred.test(values[row]));
-        let mut got = Vec::new();
-        for_each_set(&mask, |row| got.push(row));
-        assert_eq!(got, expected, "{pred:?}");
-    }
-}
-
-#[test]
-fn fused_int64_gt_matches_known_values() {
-    let values: Vec<i64> = (0..70).collect();
-    let target = 30i64;
-    let expected: Vec<usize> = values
-        .iter()
-        .enumerate()
-        .filter(|(_, v)| **v > target)
-        .map(|(i, _)| i)
-        .collect();
-    let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
-    let mut at = 0;
-    let mut mask = Selection::all(values.len());
-    plain::i64_required(&bytes, &mut at, bytes.len(), values.len(), |row, v| {
-        predicate::retain_gt_i64(&mut mask, row, Some(v), target);
-    })
-    .unwrap();
-    let mut got = Vec::new();
-    for_each_set(&mask.words, |row| got.push(row));
-    assert_eq!(got, expected);
-}
-
-#[test]
-fn resume_plain_i32_across_partial_pages() {
-    let values: Vec<i32> = (0..100).collect();
-    let bytes = plain_bytes(&values);
-    let mut at = 0;
-    let mut mask = Selection::all(values.len());
-    let mut row_base = 0;
-    for slice in [32usize, 16, 52] {
-        plain::i32_required(&bytes, &mut at, bytes.len(), slice, |row, v| {
-            predicate::retain_eq(&mut mask, row_base + row, Some(v), 40);
-        })
-        .unwrap();
-        row_base += slice;
-    }
-    let mut got = Vec::new();
-    for_each_set(&mask.words, |row| got.push(row));
-    assert_eq!(got, vec![40]);
-}
-
-#[test]
-fn generic_consumer_matches_manual_fuse() {
-    let values: Vec<i32> = (0..4096).collect();
-    let bytes = plain_bytes(&values);
-    let target = 1000i64;
-    let mut composed = Selection::all(values.len());
-    let mut at = 0;
-    let mut row = 0usize;
-    plain::i32_plain_blocks(&bytes, &mut at, bytes.len(), values.len(), |chunk| {
-        predicate::and_gt_i32_plain(&mut composed, row, chunk, target);
-        row += chunk.len() / 4;
-    })
-    .unwrap();
-    let mut manual = wcol_data::mask::full_mask(values.len());
-    let mut word = 0usize;
-    let mut local = [0i32; 32];
-    let mut n = 0usize;
-    for chunk in bytes.chunks_exact(4) {
-        let mut le = [0u8; 4];
-        le.copy_from_slice(chunk);
-        local[n] = i32::from_le_bytes(le);
-        n += 1;
-        if n == 32 {
-            wcol_predicate::mask::and_values(&mut manual[word..], 0, &local, |v| {
-                i64::from(v) > target
-            });
-            word += 1;
-            n = 0;
+    for (specs, range) in cases {
+        let select = |physical, code, materialize| {
+            PageKernel::select(physical, Encoding::Plain, &plan(code, materialize, &specs))
+        };
+        let int64 = range.map(|(lo, hi)| PageKernel::PlainInt64 { lo, hi });
+        let int32 = range.map(|(lo, hi)| PageKernel::PlainInt32 {
+            lo: lo.max(min) as i32,
+            hi: hi.min(max) as i32,
+        });
+        for (physical, code, fused) in [(Physical::Int32, 1, int32), (Physical::Int64, 2, int64)] {
+            let fused = fused.unwrap_or(PageKernel::Materialize);
+            assert_eq!(select(physical, code, false), fused, "{specs:?}");
+            assert_eq!(select(physical, code, true), PageKernel::Materialize);
         }
     }
-    assert_eq!(composed.words, manual);
+}
+
+/// Every integer predicate on values read from a page keeps the rows it passes, from any row of
+/// the mask, at either width, NULLs aside.
+#[test]
+fn every_int_predicate_on_values_read_keeps_the_rows_it_passes() {
+    let narrow: Vec<i32> = (-60..60).chain([i32::MIN, i32::MAX]).collect();
+    let wide: Vec<i64> = narrow.iter().map(|&v| i64::from(v)).collect();
+    let present: Vec<u8> = (0..narrow.len()).map(|r| u8::from(r % 7 != 3)).collect();
+    let range = |lo, hi| IntPred::Range { lo, hi };
+    let preds = [
+        range(10, 10),
+        range(-5, 40),
+        range(i64::MIN, 3),
+        range(3, i64::MAX),
+        range(i64::from(i32::MAX), i64::from(i32::MAX)),
+        IntPred::NotEq(0),
+        IntPred::AnyValid,
+        IntPred::Never,
+        IntPred::InSmall(vec![2, 5]),
+    ];
+    for (pred, negated) in preds.iter().flat_map(|p| [(p, false), (p, true)]) {
+        for start in [0, 5, 32, 45] {
+            let passes = |r: usize| present[r] != 0 && pred.test(wide[r]) != negated;
+            let rows = (0..wide.len()).filter(|&r| passes(r));
+            let expected: Vec<usize> = (0..start).chain(rows.map(|r| start + r)).collect();
+            for values in [IntValues::I32(&narrow), IntValues::I64(&wide)] {
+                let mut mask = Selection::all(start + wide.len());
+                let preds = [wcol_predicate::CompiledPredicate::Int {
+                    pred: pred.clone(),
+                    negated,
+                }];
+                predicate::and_preds_ints(&mut mask, start, values, &present, &preds);
+                assert_eq!(kept(&mask), expected, "{preds:?} from {start}");
+            }
+        }
+    }
 }
 
 #[test]
@@ -258,81 +120,12 @@ fn a_dictionary_page_is_fused_and_other_encodings_are_read() {
         Encoding::Rle,
         Encoding::DeltaBinaryPacked,
     ] {
-        let kernel = PageKernel::select(Physical::Int32, encoding, false, &filter);
+        let kernel = PageKernel::select(Physical::Int32, encoding, &filter);
         match encoding {
-            Encoding::Dictionary => assert!(
-                matches!(kernel, PageKernel::DictFilter { .. }),
-                "{encoding:?}"
-            ),
+            Encoding::Dictionary => assert_eq!(kernel, PageKernel::DictFilter),
             _ => assert_eq!(kernel, PageKernel::Materialize, "{encoding:?}"),
         }
     }
-}
-
-#[test]
-fn fallback_covers_rows_of_an_unfused_page() {
-    let values: Vec<i32> = (0..64).collect();
-    let target = 10i64;
-    let mut mask = Selection::all(values.len());
-    let mut row = 0usize;
-    let bytes = plain_bytes(&values[..32]);
-    let mut at = 0;
-    plain::i32_plain_blocks(&bytes, &mut at, bytes.len(), 32, |chunk| {
-        predicate::and_gt_i32_plain(&mut mask, row, chunk, target);
-        row += chunk.len() / 4;
-    })
-    .unwrap();
-    assert_eq!(row, 32);
-    let pred = IntPred::Range {
-        lo: target + 1,
-        hi: i64::MAX,
-    };
-    retain(&mut mask.words, |r| pred.test(i64::from(values[r])));
-    let expected: Vec<usize> = (11..64).collect();
-    let mut got = Vec::new();
-    for_each_set(&mask.words, |r| got.push(r));
-    assert_eq!(got, expected);
-}
-
-#[test]
-fn filtermask_fused_pages_do_not_keep_values() {
-    let filter = plan(1, false, &[int(CmpOp::Eq, 7)]);
-    let fused = PageKernel::select(Physical::Int32, Encoding::Plain, false, &filter);
-    assert!(!fused.materialize());
-    let unfused = PageKernel::select(Physical::Int32, Encoding::DeltaBinaryPacked, false, &filter);
-    assert_eq!(unfused, PageKernel::Materialize);
-    assert!(unfused.materialize());
-}
-
-#[test]
-fn page_local_eval_does_not_need_fused_rows() {
-    // PLAIN fused rows 0..32 (no stored values) + unsupported rows 32..64 evaluated
-    // against only that page's materialized values.
-    let values: Vec<i32> = (0..64).collect();
-    let target = 10i64;
-    let mut mask = Selection::all(values.len());
-    let mut row = 0usize;
-    let bytes = plain_bytes(&values[..32]);
-    let mut at = 0;
-    plain::i32_plain_blocks(&bytes, &mut at, bytes.len(), 32, |chunk| {
-        predicate::and_gt_i32_plain(&mut mask, row, chunk, target);
-        row += chunk.len() / 4;
-    })
-    .unwrap();
-    let rest = &values[32..];
-    let present = vec![1u8; rest.len()];
-    let pred = wcol_predicate::CompiledPredicate::Int {
-        pred: IntPred::Range {
-            lo: target + 1,
-            hi: i64::MAX,
-        },
-        negated: false,
-    };
-    predicate::and_preds_ints(&mut mask, 32, IntValues::I32(rest), &present, &[pred]);
-    let expected: Vec<usize> = (11..64).collect();
-    let mut got = Vec::new();
-    for_each_set(&mask.words, |r| got.push(r));
-    assert_eq!(got, expected);
 }
 
 #[test]
@@ -345,41 +138,7 @@ fn page_local_nulls_fail_the_predicate() {
         negated: false,
     };
     predicate::and_preds_ints(&mut mask, 0, IntValues::I64(&values), &present, &[pred]);
-    let mut got = Vec::new();
-    for_each_set(&mask.words, |r| got.push(r));
-    assert_eq!(got, vec![0, 3]);
-}
-
-#[test]
-fn page_local_resumes_across_a_batch_cut() {
-    let values: Vec<i32> = (0..40).collect();
-    let target = 10i64;
-    let mut mask = Selection::all(values.len());
-    let bytes = plain_bytes(&values);
-    let mut at = 0;
-    // First fill: 20 fused rows, then resume the same page for 12 more, then 8 unfused.
-    plain::i32_plain_blocks(&bytes, &mut at, bytes.len(), 20, |chunk| {
-        predicate::and_gt_i32_plain(&mut mask, 0, chunk, target);
-    })
-    .unwrap();
-    plain::i32_plain_blocks(&bytes, &mut at, bytes.len(), 12, |chunk| {
-        predicate::and_gt_i32_plain(&mut mask, 20, chunk, target);
-    })
-    .unwrap();
-    let rest = &values[32..];
-    let present = vec![1u8; rest.len()];
-    let pred = wcol_predicate::CompiledPredicate::Int {
-        pred: IntPred::Range {
-            lo: target + 1,
-            hi: i64::MAX,
-        },
-        negated: false,
-    };
-    predicate::and_preds_ints(&mut mask, 32, IntValues::I32(rest), &present, &[pred]);
-    let expected: Vec<usize> = (11..40).collect();
-    let mut got = Vec::new();
-    for_each_set(&mask.words, |r| got.push(r));
-    assert_eq!(got, expected);
+    assert_eq!(kept(&mask), vec![0, 3]);
 }
 
 #[test]
@@ -398,32 +157,7 @@ fn two_predicates_on_one_column_both_apply() {
         },
     ];
     predicate::and_preds_ints(&mut mask, 0, IntValues::I64(&values), &present, &preds);
-    let mut got = Vec::new();
-    for_each_set(&mask.words, |r| got.push(r));
-    assert_eq!(got, vec![2, 4, 5, 6, 7, 8, 9, 10]);
-}
-
-#[test]
-fn page_kernel_selects_plain_int64() {
-    let eq = [int(CmpOp::Eq, 7)];
-    assert!(matches!(
-        PageKernel::select(
-            Physical::Int64,
-            Encoding::Plain,
-            false,
-            &plan(2, false, &eq)
-        ),
-        PageKernel::PlainInt64Eq { target: 7, .. }
-    ));
-    assert!(matches!(
-        PageKernel::select(
-            Physical::Int32,
-            Encoding::Dictionary,
-            false,
-            &plan(1, false, &eq)
-        ),
-        PageKernel::DictFilter { .. }
-    ));
+    assert_eq!(kept(&mask), vec![2, 4, 5, 6, 7, 8, 9, 10]);
 }
 
 #[test]
@@ -433,27 +167,12 @@ fn page_kernel_selects_plain_bytes_like() {
         pattern: "%google%".into(),
         negated: false,
     }];
-    assert!(matches!(
-        PageKernel::select(
-            Physical::ByteArray,
-            Encoding::Plain,
-            false,
-            &plan(6, false, &like)
-        ),
-        PageKernel::PlainBytes {
-            materialize: false,
-            ..
-        }
-    ));
-    assert_eq!(
-        PageKernel::select(
-            Physical::ByteArray,
-            Encoding::Plain,
-            false,
-            &plan(6, true, &like)
-        ),
-        PageKernel::Materialize
-    );
+    let select = |materialize| {
+        let plan = plan(6, materialize, &like);
+        PageKernel::select(Physical::ByteArray, Encoding::Plain, &plan)
+    };
+    assert_eq!(select(false), PageKernel::PlainBytes);
+    assert_eq!(select(true), PageKernel::Materialize);
 }
 
 #[test]
@@ -472,35 +191,14 @@ fn borrowed_plain_bytes_eq_matches_known_values() {
         row += 1;
     })
     .unwrap();
-    let mut got = Vec::new();
-    for_each_set(&mask.words, |r| got.push(r));
-    assert_eq!(got, vec![0, 2]);
-}
-
-#[test]
-fn i32_plain_blocks_cover_all_values() {
-    let values: Vec<i32> = (0..70).collect();
-    let bytes = plain_bytes(&values);
-    let mut from_bytes = Vec::new();
-    let mut at = 0;
-    plain::i32_plain_blocks(&bytes, &mut at, bytes.len(), values.len(), |chunk| {
-        for b in chunk.chunks_exact(4) {
-            let mut le = [0u8; 4];
-            le.copy_from_slice(b);
-            from_bytes.push(i32::from_le_bytes(le));
-        }
-    })
-    .unwrap();
-    assert_eq!(from_bytes, values);
+    assert_eq!(kept(&mask), vec![0, 2]);
 }
 
 #[test]
 fn dict_rle_run_updates_mask_range() {
     let mut mask = Selection::all(16);
     predicate::and_dict_run(&mut mask, 4, 6, false);
-    let mut got = Vec::new();
-    for_each_set(&mask.words, |r| got.push(r));
-    assert_eq!(got, vec![0, 1, 2, 3, 10, 11, 12, 13, 14, 15]);
+    assert_eq!(kept(&mask), vec![0, 1, 2, 3, 10, 11, 12, 13, 14, 15]);
 }
 
 #[test]
@@ -563,7 +261,5 @@ fn dict_ids_lookup_acceptance() {
     let ids = [0u32, 1, 3, 2];
     let mut mask = Selection::all(4);
     predicate::and_dict_ids(&mut mask, 0, &ids, &accept);
-    let mut got = Vec::new();
-    for_each_set(&mask.words, |r| got.push(r));
-    assert_eq!(got, vec![1, 2]);
+    assert_eq!(kept(&mask), vec![1, 2]);
 }

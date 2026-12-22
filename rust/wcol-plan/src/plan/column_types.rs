@@ -7,7 +7,7 @@
 //! meet text, as literals are planned and results print ([`print`]).
 
 use wcol_data::catalog::{Logical, TimeUnit};
-use wcol_exec::tasks::finalise::json::Print;
+use wcol_exec::tasks::finalise::json::{Print, ResultColumn};
 use wcol_parquet::footer_plan::{Leaf, Plan};
 use wcol_parquet::physical_type::{BYTE_ARRAY, FIXED_LEN_BYTE_ARRAY, INT32, INT64};
 
@@ -112,6 +112,35 @@ pub(crate) fn print(logical: Logical) -> Print {
         Logical::Uuid => Print::Uuid,
         _ => Print::Plain,
     }
+}
+
+/// The logical type of a column that prints as `print`, stored as `physical`: [`print`]'s own,
+/// a DECIMAL of as many digits as its integer always holds.
+fn logical(print: Print, physical: i32) -> Logical {
+    match print {
+        Print::Plain => Logical::None,
+        Print::Decimal { scale } => Logical::Decimal {
+            precision: if physical == INT32 { 9 } else { 18 },
+            scale,
+        },
+        Print::Date => Logical::Date,
+        Print::Time { unit, utc } => Logical::Time { unit, utc },
+        Print::Timestamp { unit, utc } => Logical::Timestamp { unit, utc },
+        Print::Uuid => Logical::Uuid,
+    }
+}
+
+/// The footer of a file a table step wrote of its result `columns`, each typed as it prints:
+/// the file holds their values, but says of a DATE alone what they mean, and of a TIMESTAMP in
+/// seconds none can.
+pub(crate) fn typed_step(mut footer: Plan, columns: &[ResultColumn]) -> Plan {
+    for leaf in &mut footer.leaves {
+        let written = columns.iter().find(|column| column.name == leaf.name);
+        if let Some(column) = written.filter(|column| column.print != Print::Plain) {
+            leaf.logical = logical(column.print, leaf.physical);
+        }
+    }
+    footer
 }
 
 #[cfg(test)]

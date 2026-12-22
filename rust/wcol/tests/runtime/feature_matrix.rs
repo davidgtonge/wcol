@@ -200,13 +200,13 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
         ],
     ),
     (
-        "randomized ClickBench queries, Rc001 on, with an expression WCOL does not compute, \
-         or a CTE or derived table that holds a TIMESTAMP",
+        "randomized ClickBench queries, Rc001 on, with an expression WCOL does not \
+         compute, or a CTE or derived table that holds a TIMESTAMP",
         &[
-            "Rc018", "Rc041", "Rc049", "Rc072", "Rc074", "Rc078", "Rc088", "Rd002", "Rd005",
-            "Rd020", "Rd027", "Rd046", "Rd049", "Rd058", "Rd091", "Rd099", "Re010", "Re015",
-            "Re073", "Re078", "Re080", "Re092", "Re093", "Re098", "Rc011", "Re042", "Rc002",
-            "Rd066", "Re037",
+            "Rc002", "Rc011", "Rc018", "Rc041", "Rc049", "Rc072", "Rc074", "Rc078", "Rc088",
+            "Rd002", "Rd005", "Rd020", "Rd027", "Rd046", "Rd049", "Rd058", "Rd066", "Rd091",
+            "Rd099", "Re010", "Re015", "Re037", "Re042", "Re073", "Re078", "Re080", "Re092",
+            "Re093", "Re098",
         ],
     ),
     (

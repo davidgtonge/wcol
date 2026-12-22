@@ -117,8 +117,8 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
         "randomized ClickBench queries with joins, or IN, EXISTS or scalar subqueries, \
          besides the above",
         &[
-            "Ra003", "Ra056", "Ra058", "Ra067", "Ra076", "Ra087", "Ra091", "Rb001", "Rb005",
-            "Rb009", "Rb018", "Rb019", "Rb027", "Rb030", "Rb033", "Rb076", "Rb086", "Rb095",
+            "Ra003", "Ra056", "Ra058", "Ra067", "Ra076", "Ra087", "Ra091", "Rb005", "Rb009",
+            "Rb018", "Rb019", "Rb027", "Rb030", "Rb033", "Rb076", "Rb086", "Rb095",
         ],
     ),
     (
@@ -129,10 +129,10 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
         ],
     ),
     (
-        "randomized ClickBench queries, Rc001 on, with a FULL or CROSS JOIN, a JOIN of a JOIN, \
-         or a JOIN beside another gap",
+        "randomized ClickBench queries, Rc001 on, with a FULL or CROSS JOIN, a JOIN of a \
+         JOIN, or a JOIN beside another gap",
         &[
-            "Rc007", "Rc086", "Rd048", "Rd095", "Re002", "Re077", "Re083", "Re088",
+            "Rc007", "Rc086", "Rd048", "Rd095", "Re002", "Re077", "Re083",
         ],
     ),
     (

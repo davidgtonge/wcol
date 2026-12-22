@@ -1,36 +1,12 @@
 #!/bin/bash
 set -eo pipefail
 
-# Build WCOL's native_run from source (https://github.com/davidgtonge/wcol, MIT), with the
-# Rust toolchain the repository pins. Idempotent: only build if ./native_run is missing.
-WCOL_REF="${WCOL_REF:-v0.1.0}"
+# Download native_run from WCOL's release (https://github.com/davidgtonge/wcol, MIT).
+# Idempotent: only if ./native_run is missing.
+WCOL_VERSION="${WCOL_VERSION:-v0.1.0}"
 
 if [ ! -x native_run ]; then
-    apt=(apt-get)
-    if [ "$(id -u)" -ne 0 ]; then
-        apt=(sudo apt-get)
-    fi
-    "${apt[@]}" update
-    "${apt[@]}" install -y build-essential ca-certificates git curl
-
-    if ! command -v rustup >/dev/null 2>&1; then
-        curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
-            | sh -s -- -y --profile minimal --default-toolchain none
-        # shellcheck disable=SC1091
-        source "$HOME/.cargo/env"
-    fi
-
-    rm -rf wcol-src
-    git init -q wcol-src
-    git -C wcol-src fetch -q --depth 1 https://github.com/davidgtonge/wcol.git "$WCOL_REF"
-    git -C wcol-src checkout -q FETCH_HEAD
-    git -C wcol-src log -1 --format='WCOL %H %cd'
-
-    (
-        cd wcol-src/rust
-        rustup toolchain install "$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)" --profile minimal
-        cargo build --release --locked -p wcol --features native --bin native_run
-    )
-    cp wcol-src/rust/target/release/native_run native_run
-    rm -rf wcol-src
+    dir="wcol-linux-$(uname -m)" # x86_64 or aarch64
+    curl -sSfL "https://github.com/davidgtonge/wcol/releases/download/$WCOL_VERSION/$dir.tar.gz" \
+        | tar xz --strip-components=1 "$dir/native_run"
 fi

@@ -28,11 +28,12 @@
 //!   still wake a task.
 
 use std::collections::VecDeque;
-use std::io::Write;
+use std::io::{self, Write};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, TryLockError};
+use std::thread::{Builder, Scope};
 use std::time::{Duration, Instant};
 
 use wcol_exec::transport::spill::GrowPlan;
@@ -42,7 +43,7 @@ use super::memory::{Memory, Pool};
 use super::run::{finish, park, start, wake, BadTransition, Enqueue};
 use super::{
     earliest_tier, ended, run_io, task_error, Completion, Ended, Host, Io, NativeError, Run, Slot,
-    Source, SplitMix, Task, Wait, Waited,
+    Source, SplitMix, Task, Unopened, Wait, Waited,
 };
 
 /// Places in the I/O submission queue by default: sixty-four reads in flight, eight scans'
@@ -198,20 +199,13 @@ pub(super) fn run<W: Write + Send>(
         sources,
     };
     std::thread::scope(|scope| {
-        // A run with no task is over before it starts, so nothing would stop this thread.
-        if let Some(events) = events.filter(|_| count > 0) {
-            let shared = &shared;
-            scope.spawn(move || from_outside(shared, events));
-        }
-        for thread in 0..threads.io.max(1) {
-            let jitter = threads
-                .io_jitter
-                .map(|(seed, most)| (SplitMix(seed.wrapping_add(thread as u64)), most));
-            let shared = &shared;
-            scope.spawn(move || io(shared, jitter));
-        }
-        for _ in 0..threads.workers.max(1) {
-            scope.spawn(|| work(&shared));
+        // A run with no task is over before it starts, so nothing would stop a thread that
+        // reads events.
+        let events = events.filter(|_| count > 0);
+        if let Err(why) = start_threads(scope, &shared, threads, events) {
+            // The threads already started see the run is over, and leave.
+            let error = NativeError::Host(format!("start a thread: {why}"));
+            shared.fail(&mut shared.lock(), error);
         }
     });
     let state = shared
@@ -228,6 +222,29 @@ pub(super) fn run<W: Write + Send>(
         lock: Duration::from_nanos(shared.lock_wait.into_inner()),
     };
     Ok((ended(state.tasks)?, waited, state.pool.memory()))
+}
+
+/// Start the run's threads in `scope`: the one that applies `events`, the I/O pool and the
+/// workers. An error if the OS refuses one, as a container's process limit does.
+fn start_threads<'scope, W: Write + Send>(
+    scope: &'scope Scope<'scope, '_>,
+    shared: &'scope Shared<W>,
+    threads: Threads,
+    events: Option<Receiver<Message>>,
+) -> io::Result<()> {
+    if let Some(events) = events {
+        Builder::new().spawn_scoped(scope, move || from_outside(shared, events))?;
+    }
+    for thread in 0..threads.io.max(1) {
+        let jitter = threads
+            .io_jitter
+            .map(|(seed, most)| (SplitMix(seed.wrapping_add(thread as u64)), most));
+        Builder::new().spawn_scoped(scope, move || io(shared, jitter))?;
+    }
+    for _ in 0..threads.workers.max(1) {
+        Builder::new().spawn_scoped(scope, move || work(shared))?;
+    }
+    Ok(())
 }
 
 struct Shared<'a, W> {
@@ -376,7 +393,7 @@ fn work<W: Write>(shared: &Shared<W>) {
         };
         state.running += 1;
         drop(state);
-        let mut task = match slot.take_task() {
+        let mut task = match take_task(&mut slot) {
             Ok(task) => task,
             Err(error) => {
                 state = shared.lock();
@@ -390,7 +407,7 @@ fn work<W: Write>(shared: &Shared<W>) {
         state = run_task(shared, at, &mut task);
         if state.run[at] == Run::Finished {
             drop(state);
-            let end = task.end();
+            let end = caught(task.id, || task.end());
             state = shared.lock();
             match end {
                 Ok(mut end) => {
@@ -410,6 +427,14 @@ fn work<W: Write>(shared: &Shared<W>) {
     }
 }
 
+/// Take the task in `slot` to run, opened here if it never ran.
+fn take_task<W>(slot: &mut Slot<W>) -> Result<Task<W>, NativeError> {
+    match *slot {
+        Slot::Unopened(Unopened { id, .. }) => caught(id, || slot.take_task()),
+        Slot::Parked(_) | Slot::Running | Slot::Ended(_) => slot.take_task(),
+    }
+}
+
 /// Run task `at` until it is blocked, again while an event came as it ran, and set its run
 /// state: the scheduling state, locked. A finished task is the caller's to end.
 fn run_task<'s, W: Write>(
@@ -418,10 +443,9 @@ fn run_task<'s, W: Write>(
     task: &mut Task<W>,
 ) -> MutexGuard<'s, State<W>> {
     loop {
-        let ran = catch_unwind(AssertUnwindSafe(|| {
+        let ran = caught(task.id, || {
             task.run_until_blocked(at, &mut Worker { shared })
-        }))
-        .unwrap_or_else(|panic| Err(task_error(task.id, panicked(&*panic))));
+        });
         let mut state = shared.lock();
         let run = state.run[at];
         let next = ran.and_then(|finished| Ok(if finished { finish(run)? } else { park(run)? }));
@@ -437,6 +461,13 @@ fn run_task<'s, W: Write>(
         }
         return state;
     }
+}
+
+/// Make `call` for task `id`, a panic in it the task's error: a worker that unwound past its
+/// task would leave the other threads waiting on it for ever.
+fn caught<T>(id: u32, call: impl FnOnce() -> Result<T, NativeError>) -> Result<T, NativeError> {
+    catch_unwind(AssertUnwindSafe(call))
+        .unwrap_or_else(|panic| Err(task_error(id, panicked(&*panic))))
 }
 
 fn panicked(panic: &(dyn std::any::Any + Send)) -> String {

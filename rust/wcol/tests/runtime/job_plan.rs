@@ -2722,34 +2722,88 @@ fn a_threaded_run_fails_with_reads_in_flight() {
     }
 }
 
-/// A worker's panic ends the run with the panic's own message, as any task's error does, rather
-/// than leaving the other threads waiting on a task that never ends.
-#[test]
-fn a_panic_on_a_worker_fails_the_run_with_its_message() {
-    #[derive(Debug)]
-    struct Panics;
-    impl std::io::Write for Panics {
-        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
-            panic!("the sink gave way")
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
+/// A sink that panics as a step writes to it, or as its task ends and flushes it.
+#[derive(Clone, Copy, Debug)]
+enum PanicsAt {
+    Write,
+    Flush,
+}
+
+impl std::io::Write for PanicsAt {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        match self {
+            PanicsAt::Write => panic!("the write gave way"),
+            PanicsAt::Flush => Ok(bytes.len()),
         }
     }
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            PanicsAt::Write => Ok(()),
+            PanicsAt::Flush => panic!("the flush gave way"),
+        }
+    }
+}
+
+/// A run into `sink` fails with `message`, as any task's error does, rather than leaving the
+/// other threads waiting on a task that never ends.
+fn assert_a_panic_fails_the_run(sink: PanicsAt, message: &str) {
     let file = fixture();
     let sql = "SELECT d, COUNT(*) AS c, SUM(p) AS s FROM t GROUP BY d";
     let JobPlan::Json { exec, .. } = json_job(&file, sql, 3, r#","hashReducers":2"#) else {
         panic!("expected json");
     };
     for threads in thread_counts() {
-        match run_native(&exec, &[Source::Memory(&file)], threads, u64::MAX, |_| {
-            Panics
-        }) {
+        match run_native(&exec, &[Source::Memory(&file)], threads, u64::MAX, |_| sink) {
             Err(NativeError::Task { error, .. }) => {
-                assert_eq!(error.as_str(), "panicked: the sink gave way", "{threads:?}")
+                assert_eq!(error.as_str(), message, "{threads:?}")
             }
             other => panic!("{threads:?}: {other:?}"),
         }
+    }
+}
+
+/// A panic in a task's step.
+#[test]
+fn a_panic_on_a_worker_fails_the_run_with_its_message() {
+    assert_a_panic_fails_the_run(PanicsAt::Write, "panicked: the write gave way");
+}
+
+/// A panic as a worker ends its task, after its last step.
+#[test]
+fn a_panic_as_a_task_ends_fails_the_run_with_its_message() {
+    assert_a_panic_fails_the_run(PanicsAt::Flush, "panicked: the flush gave way");
+}
+
+/// A thread the OS refuses fails the run, rather than leaving those already started waiting for
+/// ever. The run is in a child process whose address space has room for some of its threads'
+/// stacks, never all: Linux holds a process to that limit, macOS does not.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_thread_the_os_refuses_fails_the_run() {
+    const CHILD: &str = "WCOL_TEST_FEW_THREADS";
+    if std::env::var_os(CHILD).is_none() {
+        // 4 GiB, in KiB, of stacks of 256 MiB. A run that hangs is stopped.
+        let limited = "ulimit -v 4194304 && exec timeout 60 \"$0\" --exact \"$1\"";
+        let child = std::process::Command::new("sh")
+            .args(["-c", limited])
+            .arg(std::env::current_exe().unwrap())
+            .arg("a_thread_the_os_refuses_fails_the_run")
+            .env(CHILD, "1")
+            .env("RUST_MIN_STACK", (256 << 20).to_string())
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&child.stdout);
+        assert!(child.status.success(), "{}: {said}", child.status);
+        return;
+    }
+    let file = fixture();
+    let JobPlan::Json { exec, .. } = json_job(&file, "SELECT COUNT(d) AS c FROM t", 1, "") else {
+        panic!("expected json");
+    };
+    let sources = [Source::Memory(&file)];
+    match run_native(&exec, &sources, Threads::new(4), u64::MAX, |_| Vec::new()) {
+        Err(NativeError::Host(why)) => assert!(why.starts_with("start a thread: "), "{why}"),
+        other => panic!("{other:?}"),
     }
 }
 

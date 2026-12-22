@@ -44,7 +44,17 @@ jobs:
         run: |
           cd "$RUNNER_TEMP"
           for i in 0 1 2 3; do curl -fsSL --retry 5 -O "https://datasets.clickhouse.com/hits_compatible/athena_partitioned/hits_$i.parquet"; done
-          duckdb < "$GITHUB_WORKSPACE/scripts/csv-lab-data.sql"
+          duckdb <<'SQL'
+          SET binary_as_string = true;
+          CREATE VIEW hits AS SELECT * REPLACE (
+            make_timestamp(EventTime * 1000000) AS EventTime,
+            make_timestamp(ClientEventTime * 1000000) AS ClientEventTime,
+            make_timestamp(LocalEventTime * 1000000) AS LocalEventTime,
+            DATE '1970-01-01' + EventDate::INT AS EventDate
+          ) FROM read_parquet('hits_*.parquet');
+          COPY (FROM hits) TO 'hits.csv' (HEADER);
+          COPY (FROM read_csv('hits.csv')) TO 'hits.parquet' (COMPRESSION snappy);
+          SQL
           ls -l hits.csv hits.parquet
       - name: Queries
         run: cd "$RUNNER_TEMP" && python3 "$GITHUB_WORKSPACE/scripts/csv-lab.py" "$GITHUB_WORKSPACE/rust/target/release/native_run"

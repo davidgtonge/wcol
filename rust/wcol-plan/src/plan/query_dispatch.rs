@@ -10,7 +10,7 @@ use crate::plan::execution_graph::{
 };
 use crate::plan::logical::WcolLogicalPlan;
 use crate::plan::physical_plan::{
-    lower_to_physical, row_id_column, ChunkMeta, Merge, ParquetMetadataCatalog,
+    lower_to_physical, row_id_column, rows_kept, ChunkMeta, Merge, ParquetMetadataCatalog,
     PhysicalPlannerConfig, ScanPlan, Shape, Sink, WcolPhysicalPlan, WINDOW_BUFFERS,
 };
 use crate::plan::refusal::Refusal;
@@ -383,6 +383,7 @@ pub(crate) fn scans_whole(
     let plan = lower_rows(logical, table, 1, config)?;
     // One pass returns rows, and a rows scan copies its dictionaries.
     let held = Dictionaries::Copied;
+    let batch_rows = batch_kept(&plan, batch_rows);
     Ok(plan.scans.values().all(|scan| {
         let groups = &scan.groups;
         let reads = scan_reads(config, groups);
@@ -397,12 +398,21 @@ pub(crate) fn scans_whole(
 /// beside their pipes.
 pub(crate) const COMBINER_BYTES: u64 = 4 * 1024 * 1024;
 
-/// Rows in the batches of an unfiltered scan that keeps `keep` of them, at most `most`: few where
-/// the scan ends after a few rows, as it holds a batch of every column it reads.
-fn batch_kept(keep: &Keep, most: u32) -> u32 {
+/// Rows in the batches of `plan`'s scans, at most `most`: few where a scan ends after a few rows,
+/// all of which pass, as it holds a batch of every column it reads.
+fn batch_kept(plan: &ScanPlan, most: u32) -> u32 {
     const FEWEST: u64 = 1024;
+    let keep = match &plan.shape {
+        Shape::Rows {
+            windows,
+            sort,
+            limit,
+            ..
+        } if plan.filter.is_empty() => rows_kept(windows, sort, *limit),
+        _ => Keep::All,
+    };
     match keep {
-        Keep::Any(n) => u32::try_from((*n).max(FEWEST)).map_or(most, |rows| rows.min(most)),
+        Keep::Any(n) => u32::try_from(n.max(FEWEST)).map_or(most, |rows| rows.min(most)),
         Keep::All | Keep::Top(_) => most,
     }
 }
@@ -424,10 +434,7 @@ fn scan_program(
     memory: Option<usize>,
 ) -> WcolResult<ScanProgram> {
     let output = scan_output(&plan.shape, &source, computed, catalog, COMBINER_BYTES);
-    let batch_rows = match &output {
-        ScanOutput::Rows(rows) if plan.filter.is_empty() => batch_kept(&rows.keep, batch_rows),
-        ScanOutput::Rows(_) | ScanOutput::Combine(_) => batch_rows,
-    };
+    let batch_rows = batch_kept(plan, batch_rows);
     let size = |limit: usize| {
         // At most the window given, so it fits in a u32.
         let window = (reads.window as usize * limit / SCAN_BYTES_LIMIT).max(1) as u32;

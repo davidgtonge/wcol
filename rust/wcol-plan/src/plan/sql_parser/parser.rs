@@ -183,17 +183,11 @@ impl<'a> Parser<'a> {
         Ok(Query {
             distinct,
             select,
-            from: Scope {
-                with: Vec::new(),
-                source,
-            },
             alias,
             where_,
             group_by,
             having,
-            order_by: Vec::new(),
-            offset: None,
-            limit: None,
+            ..Written::plain(Vec::new(), source)
         })
     }
 
@@ -1118,24 +1112,8 @@ impl<'a> Parser<'a> {
 
 /// `left op right`, read as `SELECT * FROM (left op right)`.
 fn set_operation<'a>(op: SetOpKind, left: Written<'a>, right: Written<'a>) -> Written<'a> {
-    Query {
-        distinct: false,
-        select: vec![SelectItem {
-            expr: Expr::Star,
-            alias: None,
-        }],
-        from: Scope {
-            with: Vec::new(),
-            source: Source::SetOp(Box::new(SetOp { op, left, right })),
-        },
-        alias: None,
-        where_: None,
-        group_by: Vec::new(),
-        having: None,
-        order_by: Vec::new(),
-        offset: None,
-        limit: None,
-    }
+    let source = Source::SetOp(Box::new(SetOp { op, left, right }));
+    Written::plain(vec![Expr::Star], source)
 }
 
 /// The value of string literal `lex`, quotes and all: the text between them, with each `''`

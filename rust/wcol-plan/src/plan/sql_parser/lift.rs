@@ -7,10 +7,9 @@
 //! left as written, which the planner refuses.
 
 use super::inline::{grouped, has_window};
-use super::lower::same_name;
-use super::split::{is_alias, nest, Parts};
+use super::split::{column, is_alias, nest, Parts};
 use super::walk::children_mut;
-use super::{Expr, Ident, Names, PResult, SelectItem, Written};
+use super::{Expr, Names, PResult, SelectItem, Written};
 
 /// `query`, its windows lifted out of its expressions, each named `#w0`, `#w1`... in `names`;
 /// `close` numbers the query it nests.
@@ -60,6 +59,7 @@ fn lift_windows<'a>(query: &Written<'a>, names: &'a Names) -> Option<Parts<'a>> 
 }
 
 /// `expr` over `inner`: each window and column it reads an item of `inner`, read by name.
+/// Identical windows share one item.
 fn lift_reads<'a>(
     expr: &mut Expr<'a>,
     inner: &mut Vec<SelectItem<'a>>,
@@ -78,24 +78,4 @@ fn lift_reads<'a>(
     };
     *expr = Expr::Ident(column(expr, name, inner)?);
     Some(())
-}
-
-/// The name of the item of `inner` that is `expr`, added as `name` if none is: `None` where
-/// another item has that name. Identical windows share one item.
-fn column<'a>(
-    expr: &Expr<'a>,
-    name: Ident<'a>,
-    inner: &mut Vec<SelectItem<'a>>,
-) -> Option<Ident<'a>> {
-    if let Some(item) = inner.iter().find(|item| item.expr == *expr) {
-        return item.alias;
-    }
-    if (inner.iter()).any(|item| item.alias.is_some_and(|alias| same_name(alias, name))) {
-        return None;
-    }
-    inner.push(SelectItem {
-        expr: expr.clone(),
-        alias: Some(name),
-    });
-    Some(name)
 }

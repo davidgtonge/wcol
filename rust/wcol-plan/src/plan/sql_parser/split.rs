@@ -130,37 +130,32 @@ fn lift_groups<'a>(
             (children_mut(expr).into_iter()).try_for_each(|part| lift_groups(part, inner, names))
         }
         _ => {
-            *expr = Expr::Ident(column(expr, inner, names)?);
+            let hidden = |item: &&SelectItem<'_>| item.alias.is_some_and(|a| a.0.starts_with("#g"));
+            let name = names.add(format!("#g{}", inner.iter().filter(hidden).count()));
+            *expr = Expr::Ident(column(expr, name, inner)?);
             Some(())
         }
     }
 }
 
-/// The name of the item of `inner` that is `expr`, added under the next hidden name if none is.
-fn column<'a>(
+/// The name of the item of `inner` that is `expr`, added as `name` if none is: `None` where that
+/// item has no name, or another has `name`.
+pub(super) fn column<'a>(
     expr: &Expr<'a>,
+    name: Ident<'a>,
     inner: &mut Vec<SelectItem<'a>>,
-    names: &'a Names,
 ) -> Option<Ident<'a>> {
     if let Some(item) = inner.iter().find(|item| item.expr == *expr) {
-        return name(item);
+        return item.name();
     }
-    let hidden = |item: &&SelectItem<'_>| item.alias.is_some_and(|alias| alias.0.starts_with("#g"));
-    let alias = names.add(format!("#g{}", inner.iter().filter(hidden).count()));
+    if (inner.iter()).any(|item| item.alias.is_some_and(|alias| same_name(alias, name))) {
+        return None;
+    }
     inner.push(SelectItem {
         expr: expr.clone(),
-        alias: Some(alias),
+        alias: Some(name),
     });
-    Some(alias)
-}
-
-/// The name an item gives its column, if it is a column's or it has an alias.
-fn name<'a>(item: &SelectItem<'a>) -> Option<Ident<'a>> {
-    match (&item.alias, &item.expr) {
-        (Some(alias), _) => Some(*alias),
-        (None, Expr::Ident(name) | Expr::Qualified { column: name, .. }) => Some(*name),
-        _ => None,
-    }
+    Some(name)
 }
 
 /// Whether `expr` names one of `select`'s aliases, which an ORDER BY reads first.

@@ -527,6 +527,25 @@
 {"id":"S117","rows":[[5]]}
 {"id":"S118","rows":[[0]]}
 {"id":"S119","rows":[[4]]}
+{"id":"S301","ordered":true,"rows":[["a",3,1,10,8,8,10],["b",2,0,null,null,null,null],["c",1,1,60,6,6,60],[null,2,0,null,null,null,null]]}
+{"id":"S302","rows":[["a",3,2],["b",2,0],[null,2,0]]}
+{"id":"S303","rows":[["b",0],[null,0]]}
+{"id":"S304","rows":[["c",1,6,60],[null,2,4,null]]}
+{"id":"S305","ordered":true,"rows":[["a",1,5],["c",1,3]]}
+{"id":"S306","ordered":true,"rows":[["a","few",10],["b","none",-1],["c","few",60],[null,"none",-1]]}
+{"id":"S307","ordered":true,"rows":[[1,60,1],[2,null,0],[3,10,1]]}
+{"id":"S308","ordered":true,"rows":[["a",3,10,2],["b",2,null,2],["c",1,60,0],[null,2,null,2]]}
+{"id":"S309","ordered":true,"rows":[["a",3],["b",2],[null,2]]}
+{"id":"S310","ordered":true,"rows":[["a",50],["c",60]]}
+{"id":"S311","rows":[["a",3],["c",1]]}
+{"id":"S312","rows":[["a",1,0],["a",null,0],["b",0,2],["c",1,0]]}
+{"id":"S313","error":"Invalid Input Error: More than one row returned by a subquery used as an expression - scalar subqueries can only return a single row."}
+{"id":"S314","ordered":true,"rows":[["a",1],["b",null],["c",1],[null,null]]}
+{"id":"S315","ordered":true,"rows":[["a",1]]}
+{"id":"S316","ordered":true,"rows":[["b",null],["c",60],[null,40]]}
+{"id":"S317","ordered":true,"rows":[[1],[3],[8]]}
+{"id":"S318","ordered":true,"rows":[[1],[2],[3],[4],[5],[6],[7],[8]]}
+{"id":"S319","rows":[["a",2],["c",1],[null,2]]}
 {"id":"S120","rows":[[5]]}
 {"id":"S121","error":"Binder Error: Missing ASOF JOIN inequality"}
 {"id":"S122","error":"Parser Error: syntax error at or near \"ON\""}
@@ -543,6 +562,14 @@
 {"id":"S133","rows":[["a",1,3],["b",2,2]]}
 {"id":"S134","rows":[["a",1,3],["b",2,2]]}
 {"id":"S135","rows":[["b",2,2],["a",3,2],[null,4,2],["b",5,1],["c",6,1],[null,7,1],["a",8,1]]}
+{"id":"S201","rows":[[8,1,70]]}
+{"id":"S202","ordered":true,"rows":[["a","a",1],["b","b",2],["a","a",3],[null,null,4],["b","b",5]]}
+{"id":"S203","rows":[[0,0,"a",3]]}
+{"id":"S204","rows":[["a",8]]}
+{"id":"S205","rows":[[1],[1],[1],[1],[1],[1],[1],[1]]}
+{"id":"S206","rows":[[8,8,1],[7,7,2],[6,6,3]]}
+{"id":"S207","rows":[[3,9,"a","b"]]}
+{"id":"S208","rows":[["2013-06-20",0,"-9181512033394222426"],["2013-07-02",0,"-9180825132631298460"]]}
 {"id":"S501","rows":[[1,-1,30,-100000,0,null],[2,-1,null,-100000,0,"NaN"],[3,10,10,-100000,0.1,2.5],[4,-1,70,-100000,0,-1],[5,null,5,-100000,0.2,0],[6,-1,6,-100000,0,7.25],[7,40,7,-100000,0,-3.5],[8,30,8,10,null,0.001]]}
 {"id":"S502","rows":[[1,10,null,5,5],[2,null,30,5,5],[3,30,40,10,5],[4,40,null,null,5],[5,null,60,30,5],[6,60,70,40,5],[7,70,10,null,5],[8,10,5,60,5]]}
 {"id":"S503","rows":[[1,0],[2,0],[3,2],[4,0],[5,3],[6,0],[7,3],[8,5]]}

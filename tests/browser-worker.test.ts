@@ -5,7 +5,7 @@
 import assert from "node:assert/strict";
 import fs, { openAsBlob } from "node:fs";
 import path from "node:path";
-import { after, test } from "node:test";
+import { after, before, test } from "node:test";
 import type { QueryMessage, ReplyMessage } from "../src/browser/protocol.ts";
 import { ROOT } from "../scripts/harness.ts";
 
@@ -21,11 +21,12 @@ after(() => {
   for (const channel of channels) channel.port1.close();
 });
 
-test("a query after a failed Wasm download downloads it again", async () => {
-  let online = false;
-  let downloads = 0;
-  let ask: (event: { data: QueryMessage }) => void = () => assert.fail("the worker does not listen");
-  let answered: (reply: ReplyMessage) => void = () => undefined;
+let online = false;
+let downloads = 0;
+let ask: (event: { data: QueryMessage }) => void = () => assert.fail("the worker does not listen");
+let answered: (reply: ReplyMessage) => void = () => undefined;
+
+before(async () => {
   Object.assign(globalThis, {
     self: {
       addEventListener: (_type: "message", listener: typeof ask) => void (ask = listener),
@@ -45,13 +46,17 @@ test("a query after a failed Wasm download downloads it again", async () => {
     },
   });
   await import("../src/browser/worker.ts");
-  const file = await openAsBlob(SAMPLE);
-  const query = (id: number) =>
-    new Promise<ReplyMessage>((resolve) => {
-      answered = resolve;
-      ask({ data: { id, sql: "SELECT COUNT(*) FROM hits", table: "hits", source: { kind: "file", file, name: "hits.parquet" } } });
-    });
+});
 
+async function query(id: number, sql = "SELECT COUNT(*) FROM hits", memoryBytes?: number): Promise<ReplyMessage> {
+  const file = await openAsBlob(SAMPLE);
+  return new Promise((resolve) => {
+    answered = resolve;
+    ask({ data: { id, sql, table: "hits", source: { kind: "file", file, name: "hits.parquet" }, memoryBytes } });
+  });
+}
+
+test("a query after a failed Wasm download downloads it again", async () => {
   assert.deepEqual(await query(1), { id: 1, ok: false, error: "Failed to fetch" });
   online = true;
   const second = await query(2);
@@ -61,4 +66,14 @@ test("a query after a failed Wasm download downloads it again", async () => {
   const before = downloads;
   assert.ok((await query(3)).ok);
   assert.equal(downloads, before);
+});
+
+test("the query after one stopped for its memory runs", async () => {
+  online = true;
+  const groups = "SELECT WatchID, URL, Title, COUNT(*) AS c FROM hits GROUP BY WatchID, URL, Title ORDER BY c DESC LIMIT 1";
+  const stopped = await query(1, groups, 64 * 1024 * 1024);
+  assert.ok(!stopped.ok && /was stopped: it needs more than its 64 MiB memory budget/.test(stopped.error), JSON.stringify(stopped));
+  const next = await query(2);
+  assert.ok(next.ok, JSON.stringify(next));
+  assert.deepEqual(next.answer.rows, [[500_000]]);
 });

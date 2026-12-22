@@ -1237,21 +1237,23 @@ fn shard_exports_write_the_rows_a_gather_writes() {
 
 #[test]
 fn json_job_reports_the_aggregate_memory_estimate() {
+    use wcol_plan::plan::physical_plan::GroupBytes;
     let file = fixture();
     let grouped = r#"{"sources":{"t":{"key":"http://x/t.parquet"}},"sql":"SELECT d, COUNT(*) AS c FROM t GROUP BY d","output":{"format":"json"}}"#;
     let JobPlan::Json { group_bytes, .. } = job(grouped, &[&file], 4) else {
         panic!("expected json");
     };
     assert!(
-        group_bytes > 0,
-        "a GROUP BY carries its group-state estimate"
+        matches!(group_bytes, GroupBytes::Estimate(1..)),
+        "a GROUP BY carries its group-state estimate: {group_bytes:?}"
     );
 
     let rows = r#"{"sources":{"t":{"key":"http://x/t.parquet"}},"sql":"SELECT d FROM t LIMIT 3","output":{"format":"json"}}"#;
     let JobPlan::Json { group_bytes, .. } = job(rows, &[&file], 4) else {
         panic!("expected json");
     };
-    assert_eq!(group_bytes, 0, "a plan without an aggregate has none");
+    let none = "a plan without an aggregate has none";
+    assert_eq!(group_bytes, GroupBytes::NONE, "{none}");
 }
 
 #[test]

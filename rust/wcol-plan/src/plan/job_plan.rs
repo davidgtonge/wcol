@@ -22,7 +22,7 @@ use crate::plan::output_plan::{
     OutputLayout, OutputPlan,
 };
 use crate::plan::physical_plan::{
-    CrossSlot, PhysicalPlannerConfig, Tables, WcolPhysicalPlan, NATIVE_FETCH_DEPTH,
+    CrossSlot, GroupBytes, PhysicalPlannerConfig, Tables, WcolPhysicalPlan, NATIVE_FETCH_DEPTH,
     NATIVE_READS_AHEAD,
 };
 use crate::plan::query_dispatch::{parse_sql, plan_query_job, sql_error, Sql};
@@ -50,8 +50,8 @@ pub enum JobPlan {
         exec: ExecutionPlan,
         columns: Vec<ResultColumn>,
         row_cap: u32,
-        /// The planner's estimate of the aggregate's group state (0 without one).
-        group_bytes: u64,
+        /// What the aggregate's groups take ([`WcolPhysicalPlan::estimated_group_bytes`]).
+        group_bytes: GroupBytes,
     },
     /// A step of a JSON job, from which [`plan_next`] plans the job's next graph: a graph whose
     /// root prints rows, under `columns`, a subquery's values ([`crate::plan::subquery`]) or the
@@ -62,7 +62,7 @@ pub enum JobPlan {
         exec: ExecutionPlan,
         columns: Vec<ResultColumn>,
         row_cap: u32,
-        group_bytes: u64,
+        group_bytes: GroupBytes,
     },
     /// Parquet objects under `prefix`. With no edges every task writes one object; otherwise
     /// the root writes the only object.
@@ -71,7 +71,7 @@ pub enum JobPlan {
         columns: Vec<ResultColumn>,
         bucket: String,
         prefix: String,
-        group_bytes: u64,
+        group_bytes: GroupBytes,
     },
     /// A step of a Parquet export to `prefix`, as [`JobPlan::StepJson`] is of a JSON job. A
     /// late read's pick carries the export's output plan.
@@ -80,7 +80,7 @@ pub enum JobPlan {
         columns: Vec<ResultColumn>,
         bucket: String,
         prefix: String,
-        group_bytes: u64,
+        group_bytes: GroupBytes,
     },
 }
 
@@ -268,7 +268,7 @@ fn plan_steps(
                         exec,
                         columns,
                         row_cap: *row_cap,
-                        group_bytes: 0,
+                        group_bytes: GroupBytes::NONE,
                     });
                 }
                 Next::Query(answers, places) => (answers, places),
@@ -340,7 +340,7 @@ fn plan_steps(
                         columns,
                         bucket: bucket.clone(),
                         prefix: prefix.clone(),
-                        group_bytes: 0,
+                        group_bytes: GroupBytes::NONE,
                     });
                 }
                 Next::OneRow(..) => {
@@ -428,9 +428,9 @@ fn export_sql(sql: &Option<String>, table: &str) -> String {
 /// The graph of a query job that runs next, after `steps`.
 enum Next {
     /// A nested query's step, of its estimated group bytes.
-    Subquery(ExecutionPlan, Vec<ResultColumn>, u64),
+    Subquery(ExecutionPlan, Vec<ResultColumn>, GroupBytes),
     /// A late read's first step, which picks its rows.
-    Pick(ExecutionPlan, Vec<ResultColumn>, u64),
+    Pick(ExecutionPlan, Vec<ResultColumn>, GroupBytes),
     /// A late read's last graph, which reads the picked rows back.
     ReadBack(ExecutionPlan, Vec<ResultColumn>),
     /// The one row of a query without FROM, which reads nothing ([`one_row`]).
@@ -709,6 +709,15 @@ fn push_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
     out.extend_from_slice(bytes);
 }
 
+fn push_group_bytes(out: &mut Vec<u8>, groups: GroupBytes) {
+    let (kind, bytes) = match groups {
+        GroupBytes::Estimate(bytes) => (0, bytes),
+        GroupBytes::UpperBound(bytes) => (1, bytes),
+    };
+    out.push(kind);
+    out.extend_from_slice(&bytes.to_le_bytes());
+}
+
 /// Host wire: `u8` kind, then
 /// - `0` json: `u32` row cap, bytes graph;
 /// - `1` parquet: str bucket, str prefix, bytes graph;
@@ -716,9 +725,9 @@ fn push_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
 /// - `4` json step: `u32` row cap, bytes graph (a step, [`JobPlan::StepJson`]);
 /// - `5` parquet step: as `1`, its graph a step.
 ///
-/// Kinds `0`, `1`, `4` and `5` end with `u64` estimated group-state bytes (see
-/// [`crate::plan::WcolPhysicalPlan::estimated_group_bytes`]), which the host uses to pick where
-/// reducers run.
+/// Kinds `0`, `1`, `4` and `5` end with the group state's bytes ([`GroupBytes`]), a `u8`, `0` an
+/// estimate or `1` an upper bound, then the `u64`: the host uses them to pick where reducers
+/// run, and to refuse a query that would not fit.
 pub fn encode_job_plan(plan: &JobPlan) -> Vec<u8> {
     let mut out = Vec::new();
     match plan {
@@ -731,7 +740,7 @@ pub fn encode_job_plan(plan: &JobPlan) -> Vec<u8> {
             out.push(0);
             out.extend_from_slice(&row_cap.to_le_bytes());
             push_bytes(&mut out, &encode_graph_with_columns(exec, columns));
-            out.extend_from_slice(&group_bytes.to_le_bytes());
+            push_group_bytes(&mut out, *group_bytes);
         }
         JobPlan::StepJson {
             exec,
@@ -742,7 +751,7 @@ pub fn encode_job_plan(plan: &JobPlan) -> Vec<u8> {
             out.push(4);
             out.extend_from_slice(&row_cap.to_le_bytes());
             push_bytes(&mut out, &encode_graph_with_columns(exec, columns));
-            out.extend_from_slice(&group_bytes.to_le_bytes());
+            push_group_bytes(&mut out, *group_bytes);
         }
         JobPlan::Parquet {
             exec,
@@ -766,7 +775,7 @@ pub fn encode_job_plan(plan: &JobPlan) -> Vec<u8> {
             push_bytes(&mut out, bucket.as_bytes());
             push_bytes(&mut out, prefix.as_bytes());
             push_bytes(&mut out, &encode_graph_with_columns(exec, columns));
-            out.extend_from_slice(&group_bytes.to_le_bytes());
+            push_group_bytes(&mut out, *group_bytes);
         }
         JobPlan::CreateModel {
             exec,

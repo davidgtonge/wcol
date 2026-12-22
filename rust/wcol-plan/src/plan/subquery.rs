@@ -131,7 +131,11 @@ pub enum Answered<'s> {
     All(Vec<Answer>, &'s [&'s [u8]]),
     /// The graph of the next to run, under its result columns, and its estimated group-state
     /// bytes.
-    Next(ExecutionPlan, Vec<ResultColumn>, u64),
+    Next(
+        ExecutionPlan,
+        Vec<ResultColumn>,
+        crate::plan::physical_plan::GroupBytes,
+    ),
 }
 
 /// The queries nested in `sql`, answered in id order over `sources`: from the footer where it

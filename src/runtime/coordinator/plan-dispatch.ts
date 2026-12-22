@@ -67,6 +67,12 @@ export type JobSources = {
   modelOptions?: { numClusters: number; maxIterations: number; seed: number; tolerance: number };
 };
 
+/**
+ * The bytes an aggregate's groups take (0 without one): the planner's estimate, from bounds on
+ * its keys' distinct values, or only the most they can take, a group for every row read.
+ */
+export type GroupBytes = { kind: "estimate" | "upper_bound"; bytes: number };
+
 export type JobPlan =
   /**
    * `step`: the graph is a step of the job, from whose result `planJob`, given it after those
@@ -76,11 +82,11 @@ export type JobPlan =
    * later graphs, and whose footers are its result (`encodeFooters`).
    */
   /**
-   * `groupBytes`: the planner's estimate of the aggregate's group state, which picks where
-   * reducers run. Fresh planning sets it; a plan read back from storage has no use for it.
+   * `groupBytes` picks where reducers run, and whether a host that does not spill runs the
+   * query. Fresh planning sets it; a plan read back from storage has no use for it.
    */
-  | { kind: "json"; rowCap: number; graph: ExecutionPlan; graphWire: Uint8Array; step: boolean; groupBytes?: number }
-  | { kind: "parquet"; bucket: string; prefix: string; graph: ExecutionPlan; graphWire: Uint8Array; step: boolean; groupBytes?: number }
+  | { kind: "json"; rowCap: number; graph: ExecutionPlan; graphWire: Uint8Array; step: boolean; groupBytes?: GroupBytes }
+  | { kind: "parquet"; bucket: string; prefix: string; graph: ExecutionPlan; graphWire: Uint8Array; step: boolean; groupBytes?: GroupBytes }
   | {
       kind: "model";
       name: string;
@@ -181,8 +187,10 @@ export function planJob(wasm: WcolStreamWasm, options: JobPlanRequest, steps: re
     return value;
   };
   const text = () => new TextDecoder().decode(readBytes());
-  /** The planner's estimate of the aggregate's group-state bytes (0 without an aggregate). */
-  const groupBytes = () => Number(outView.getBigUint64(pos, true));
+  const groupBytes = (): GroupBytes => ({
+    kind: out[pos] === 0 ? "estimate" : "upper_bound",
+    bytes: Number(outView.getBigUint64(pos + 1, true)),
+  });
   switch (out[0]) {
     case 0:
     case 4: {

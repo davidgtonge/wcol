@@ -479,7 +479,10 @@ export function createStreamPool(options: CreateStreamPoolOptions): StreamPool {
           continue;
         }
         if (status & STEP_SPILL_EXEC) {
-          throw new Error("a task must spill to stay in its memory budget, and this host has no spill storage");
+          throw new Error(
+            "the query was stopped: its groups outgrew their part of its memory budget, and this host does not spill: " +
+              "raise the memory budget, or group by fewer keys",
+          );
         }
 
         const readLen = wasm.wcs_sp_read_at_len(handle);

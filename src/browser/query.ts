@@ -72,12 +72,14 @@ export async function runBrowserQuery(
     peakMemoryBytes = Math.max(peakMemoryBytes, used);
     return used;
   };
-  // Wasm memory only grows, and nothing caps it here: a sort or a top-k grows past its plan.
-  // Checked as the tasks yield, which they do every few steps.
+  // Wasm memory only grows, and nothing caps it here: groups the planner could not count, a sort
+  // or a top-k grow past its plan. Checked as the tasks yield, which they do every few steps.
   const guardedYield = async () => {
-    const used = measure();
-    if (used > profile.memoryBytes) {
-      throw new Error(`the query's Wasm memory grew to ${mib(used)}, past its ${mib(profile.memoryBytes)} budget`);
+    if (measure() > profile.memoryBytes) {
+      throw new Error(
+        `the query was stopped: it needs more than its ${mib(profile.memoryBytes)} memory budget. ` +
+          "Raise the budget, or group or sort fewer rows",
+      );
     }
     await yieldNow();
   };

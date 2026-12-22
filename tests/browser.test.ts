@@ -48,12 +48,31 @@ test("the browser refuses Parquet output before it runs", async () => {
   assert.throws(() => admit(browserProfile(), plan), /Parquet output does not run in the browser/);
 });
 
-test("a query whose groups would spill is refused before it runs", async () => {
+test("a query whose groups are known to need more than their memory is refused before it runs", async () => {
   const source = blobSource(await openAsBlob(SAMPLE));
+  const reads = source.read;
+  let bytes = 0;
+  source.read = async (offset, length) => {
+    bytes += length;
+    return reads(offset, length);
+  };
   await assert.rejects(
-    query("SELECT WatchID, ClientIP, COUNT(*) AS c FROM hits GROUP BY WatchID, ClientIP ORDER BY c DESC LIMIT 10", source, 64 * MIB),
-    /more than the 32 MiB half of its 64 MiB budget, and the browser does not spill/,
+    query("SELECT OS, UserAgent, AdvEngineID, COUNT(*) FROM hits GROUP BY OS, UserAgent, AdvEngineID", source, 64 * MIB),
+    /groups need about \d+ MiB, more than the 32 MiB half of its 64 MiB budget, and the browser does not spill/,
   );
+  assert.ok(bytes < 1 * MIB, `read ${bytes} bytes, its footer`);
+});
+
+// All the planner knows of a UserID's or a WatchID's distinct values is the file's row count.
+test("a query whose groups the planner cannot count runs, and is stopped if it outgrows its budget", async () => {
+  const source = blobSource(await openAsBlob(SAMPLE));
+  const { text, stats } = await query("SELECT UserID, COUNT(*) AS c FROM hits GROUP BY UserID ORDER BY c DESC LIMIT 1", source, 64 * MIB);
+  assert.equal(JSON.parse(text).rows.length, 1);
+  assert.ok(stats.peakMemoryBytes <= 64 * MIB, `held ${stats.peakMemoryBytes} bytes`);
+  const by = (keys: string) => query(`SELECT ${keys}, COUNT(*) AS c FROM hits GROUP BY ${keys} ORDER BY c DESC LIMIT 1`, source, 64 * MIB);
+  // One's groups fill the half of the budget they may have, the other's rows take all of it first.
+  await assert.rejects(by("WatchID, URL"), /was stopped: its groups outgrew their part of its memory budget/);
+  await assert.rejects(by("WatchID, URL, Title"), /was stopped: it needs more than its 64 MiB memory budget/);
 });
 
 test("a file and its URL give the same answer, read in ranges", async () => {

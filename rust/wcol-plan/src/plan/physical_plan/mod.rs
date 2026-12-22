@@ -104,9 +104,9 @@ pub enum WcolPhysicalPlan {
 
 impl WcolPhysicalPlan {
     /// [`ScanPlan::estimated_group_bytes`]; a footer answer holds no groups.
-    pub fn estimated_group_bytes(&self) -> u64 {
+    pub fn estimated_group_bytes(&self) -> GroupBytes {
         match self {
-            Self::Footer { .. } => 0,
+            Self::Footer { .. } => GroupBytes::NONE,
             Self::Scans(plan) => plan.estimated_group_bytes,
         }
     }
@@ -126,7 +126,7 @@ pub struct ScanPlan {
     pub computed: Vec<Computed>,
     /// The aggregate's memory need: its distinct-group bound, which sizes a hash exchange's
     /// reducers, times the bytes a group's state is charged.
-    pub estimated_group_bytes: u64,
+    pub estimated_group_bytes: GroupBytes,
 }
 
 /// What one node's scan reads: row groups of one object, and the planner's model of fetching
@@ -234,8 +234,12 @@ pub fn lower_to_physical(
         columns: logical.columns.clone(),
         filter: logical.filter.clone(),
         computed: logical.computed.clone(),
-        estimated_group_bytes: logical.aggregate().map_or(0, |agg| {
-            estimated_groups.saturating_mul(group_state_bytes(&agg.aggregates))
-        }),
+        estimated_group_bytes: match logical.aggregate() {
+            Some(agg) => {
+                let bytes_per_group = group_state_bytes(&agg.aggregates);
+                GroupBytes::of(estimated_groups, source_rows, bytes_per_group)
+            }
+            None => GroupBytes::NONE,
+        },
     }))
 }

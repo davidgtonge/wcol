@@ -318,6 +318,36 @@ fn identity_export_keeps_every_row() {
     assert_eq!(query(&parts[0], check, 1), query(&file, check, 1));
 }
 
+/// An export without SQL reads its table by the name its job gives it, whatever the name.
+#[test]
+fn an_identity_export_reads_a_table_of_any_name() {
+    let file = fixture();
+    let exported = |table: &str| {
+        let body = format!(
+            r#"{{"sources":{{{table:?}:{{"bucket":"output","key":"t.parquet"}}}},"output":{{"format":"parquet","bucket":"output","prefix":"out/"}}}}"#
+        );
+        let JobPlan::Parquet { exec, .. } = job(&body, &[&file], 1) else {
+            panic!("expected parquet");
+        };
+        exec
+    };
+    for table in ["my-table", "2024 hits", "order", "Select"] {
+        assert_eq!(exported(table), exported("t"), "{table}");
+    }
+}
+
+/// An export takes no more scans than have the host's fewest bytes each to read, as a query
+/// does.
+#[test]
+fn an_export_gives_each_scan_the_hosts_fewest_bytes() {
+    let file = fixture();
+    let sql = Some("SELECT p, d FROM t WHERE p > 1000000");
+    // A target file of one byte asks for every node.
+    let scans = |fewest| scan_programs_in(&export_plan(&file, sql, 3, 1, "", "", fewest));
+    assert_eq!(scans(Some(1)), 3);
+    assert_eq!(scans(Some(1 << 30)), 1);
+}
+
 /// A scan export fans out: each node writes its own part, and the parts union to the query.
 #[test]
 fn scan_export_writes_one_part_per_node() {
@@ -433,6 +463,10 @@ fn a_date_exports_as_a_date_and_other_typed_columns_are_refused() {
         "SELECT SUM(dec18) AS s FROM t",
         "SELECT MIN(ts) AS lo FROM t WHERE i > 2",
         "SELECT uuid FROM t ORDER BY i",
+        "SELECT DATE_TRUNC('month', ts) AS m FROM t",
+        "SELECT DATE_TRUNC('month', ts) AS m FROM t ORDER BY m LIMIT 10",
+        "SELECT DATE_TRUNC('month', d) AS m, i FROM t ORDER BY i",
+        "SELECT DATE_TRUNC('month', ts) AS m, COUNT(*) AS n FROM t GROUP BY m",
     ] {
         let body = for_native(&format!(
             r#"{{"sources":{{"t":{{"bucket":"output","key":"t.parquet"}}}},"sql":{sql:?},"output":{{"format":"parquet","bucket":"output","prefix":"out/"}}}}"#

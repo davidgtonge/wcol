@@ -361,14 +361,11 @@ fn plan_steps(
             let estimated = estimate_output_bytes(rows, 1_000_000, bytes_per_row);
             let workers =
                 workers_for_target_file(estimated, *target_file_bytes, max_nodes as usize) as u32;
-            let nodes = sources.nodes(&places, workers.max(1));
-            let mut config = PhysicalPlannerConfig::for_coordinator(nodes);
-            apply_planner_hints(&mut config, job_body)
-                .map_err(|e| WcolError::new(ErrorClass::BadInput, e))?;
-            if let Some(reducers) = hash_reducers {
-                config.hash_aggregate.reducers = Some(reducers);
-            }
-            config.parquet_row_group_rows = Some(*target_row_group_rows);
+            let mut config = PhysicalPlannerConfig {
+                max_nodes: sources.nodes(&places, workers.max(1)),
+                parquet_row_group_rows: Some(*target_row_group_rows),
+                ..config
+            };
             let mut planned = plan_query_job(sql, &objects, config.max_nodes, batch_rows, &config)?;
             if !partition_by.is_empty() {
                 // `partitionBy` names output columns, which only the plan knows: plan once to
@@ -421,10 +418,11 @@ fn plan_steps(
     }
 }
 
-/// An export's SQL. No SQL is the identity transform: every column, every row.
+/// An export's SQL. No SQL is the identity transform: every column, every row. The table's name
+/// is quoted, as it may be a keyword or hold a hyphen.
 fn export_sql(sql: &Option<String>, table: &str) -> String {
     sql.clone()
-        .unwrap_or_else(|| format!("SELECT * FROM {table}"))
+        .unwrap_or_else(|| format!("SELECT * FROM \"{table}\""))
 }
 
 /// The graph of a query job that runs next, after `steps`.

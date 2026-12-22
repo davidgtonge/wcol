@@ -5,8 +5,7 @@
 use std::collections::BTreeMap;
 
 use wcol_exec::tasks::scan::program::{
-    lent_columns, scan_computations, Combine, RowSend, Rows, ScanOutput, ScanProgram, ScanSource,
-    TopK,
+    scan_computations, Combine, RowSend, Rows, ScanOutput, ScanProgram, TopK,
 };
 
 use crate::plan::logical::Limit;
@@ -311,21 +310,20 @@ fn route(keys: HashKeys) -> Route {
     }
 }
 
-/// What a scan of a plan of `shape` makes of the rows it keeps. `source` is what it reads, of
-/// `catalog`'s columns, and it computes `computed`; its combiners, if it aggregates, hold
-/// `table_bytes` between them. A column that WCOL cannot write as Parquet is refused where the scan
-/// writes it.
+/// What a scan, or a join's task, of a plan of `shape` makes of the rows it keeps. `lent` is the
+/// columns of them, among `catalog`'s, `computed` those of these it computes; its combiners, if it
+/// aggregates, hold `table_bytes` between them. A column that WCOL cannot write as Parquet is
+/// refused where the task writes it.
 pub fn scan_output(
     shape: &Shape,
-    source: &ScanSource,
+    lent: &[u32],
     computed: &[Computed],
     catalog: &[CatalogColumn],
     table_bytes: u64,
 ) -> WcolResult<ScanOutput> {
-    let all = || lent_columns(&source.groups, computed);
     let rows = |project: &Option<Vec<u32>>, top_k, send| {
         ScanOutput::Rows(Rows {
-            columns: project.clone().unwrap_or_else(all),
+            columns: project.clone().unwrap_or_else(|| lent.to_vec()),
             top_k,
             send,
         })
@@ -335,7 +333,7 @@ pub fn scan_output(
     // Rows of no column cannot be sent: where nothing is read, they go whole.
     let read = |project: &Option<Vec<u32>>, sort: &[SortKey], windows: &[Window]| {
         let project = project.as_ref()?;
-        let mut columns = all();
+        let mut columns = lent.to_vec();
         columns.retain(|column| {
             project.contains(column)
                 || sort
@@ -353,7 +351,7 @@ pub fn scan_output(
             row_group_rows,
             partition_columns,
         } => {
-            let ids = project.clone().unwrap_or_else(all);
+            let ids = project.clone().unwrap_or_else(|| lent.to_vec());
             let send = RowSend::Parquet {
                 row_group_rows: *row_group_rows,
                 columns: export_columns_of(&ids, catalog)?,

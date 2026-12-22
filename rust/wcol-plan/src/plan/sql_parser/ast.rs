@@ -3,10 +3,10 @@
 use std::borrow::Cow;
 use std::cell::OnceCell;
 
-/// A SELECT over `From`: a table's name in the query the planner plans, or a [`Scope`] in a
-/// query as written, which [`super::inline`] makes a query of one table.
+/// A SELECT over `From`: what the query the planner plans reads ([`Reads`]), or a [`Scope`] in
+/// a query as written, which [`super::inline`] makes a query of one table or of an INNER JOIN.
 #[derive(Debug, Clone, PartialEq)]
-pub struct Query<'a, From = Ident<'a>> {
+pub struct Query<'a, From = Reads<'a>> {
     /// `SELECT DISTINCT`, which planning lowers to grouping by the SELECT list.
     pub distinct: bool,
     pub select: Vec<SelectItem<'a>>,
@@ -19,6 +19,34 @@ pub struct Query<'a, From = Ident<'a>> {
     pub order_by: Vec<OrderItem<'a>>,
     pub offset: Option<u64>,
     pub limit: Option<u64>,
+}
+
+/// What a query the planner plans reads: a table, or the two a JOIN reads ([`JoinReads`]).
+#[derive(Debug, Clone, PartialEq)]
+pub enum Reads<'a> {
+    Table(Ident<'a>),
+    Join(Box<JoinReads<'a>>),
+}
+
+impl<'a> Reads<'a> {
+    /// Its one table; `None` for a join.
+    pub fn table(&self) -> Option<Ident<'a>> {
+        match self {
+            Self::Table(table) => Some(*table),
+            Self::Join(_) => None,
+        }
+    }
+}
+
+/// The two tables a JOIN reads, each under the name that qualifies its columns in the query
+/// ([`Expr::Qualified`]), left then right; which rows it keeps; and its ON, lowered, with the
+/// right side's own filter, which a LEFT, SEMI or ANTI JOIN applies before it pairs rows (the
+/// left side's is in the query's WHERE).
+#[derive(Debug, Clone, PartialEq)]
+pub struct JoinReads<'a> {
+    pub kind: JoinKind,
+    pub sides: [(Ident<'a>, Ident<'a>); 2],
+    pub on: Expr<'a>,
 }
 
 /// A query as written: its FROM may name a query of its WITH, or nest one.
@@ -77,8 +105,8 @@ pub enum Source<'a> {
         query: Box<Written<'a>>,
         columns: Vec<Ident<'a>>,
     },
-    /// `left [INNER | LEFT] JOIN right ON on`: its reader's alias is `None`, each side having
-    /// its own.
+    /// `left [INNER | LEFT | SEMI | ANTI] JOIN right ON on`: its reader's alias is `None`, each
+    /// side having its own.
     Join(Box<Join<'a>>),
     /// `operand op operand ...`, read as `SELECT * FROM (operand op operand ...)`: its ORDER BY
     /// and LIMIT are its reader's.
@@ -102,11 +130,14 @@ pub struct Joined<'a> {
     pub alias: Option<Ident<'a>>,
 }
 
-/// Which rows a join keeps: `Inner` those with a match, `Left` every left row besides.
+/// Which rows a join keeps: `Inner` the pairs of a match, `Left` those and every left row of
+/// none, `Semi` each left row of a match, once, `Anti` each left row of none.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JoinKind {
     Inner,
     Left,
+    Semi,
+    Anti,
 }
 
 /// The rows of queries, their columns matched by position and named as the first names them.
@@ -205,7 +236,8 @@ impl Names {
 pub enum Expr<'a> {
     Star,
     Ident(Ident<'a>),
-    /// `t.c`, a column named with its table, which planning lowers to `c`.
+    /// `t.c`, a column named with its table, which planning lowers to `c`, but in a join, where
+    /// it names a side's column.
     Qualified {
         table: Ident<'a>,
         column: Ident<'a>,
@@ -258,6 +290,13 @@ pub enum Expr<'a> {
         negated: bool,
     },
 
+    /// `left IS NOT DISTINCT FROM right`: equal, or both NULL. Only a JOIN's key, of a
+    /// column of each side, is planned.
+    NotDistinct {
+        left: Box<Expr<'a>>,
+        right: Box<Expr<'a>>,
+    },
+
     /// `left [NOT] BETWEEN low AND high`, which planning lowers to comparisons.
     Between {
         left: Box<Expr<'a>>,
@@ -300,11 +339,12 @@ pub enum Expr<'a> {
     },
     /// NULL, as a subquery answers it: its value without a row, or a value among its rows.
     Null,
-    /// A name that only the table's columns settle: its column `name` where it has one, else
-    /// `otherwise`, what the query itself names so. Lowering gives it ([`super::lower`]), and
-    /// planning, which knows the columns, settles it.
+    /// A name that only the table's columns settle: `column`, an [`Expr::Ident`] or
+    /// [`Expr::Qualified`], where there is one, else `otherwise`, what the query itself names
+    /// so. Lowering gives it ([`super::lower`]), and planning, which knows the columns, settles
+    /// it.
     ColumnOr {
-        name: Ident<'a>,
+        column: Box<Expr<'a>>,
         otherwise: Box<Expr<'a>>,
     },
     /// `function OVER (...)`: a window function's value at each row.

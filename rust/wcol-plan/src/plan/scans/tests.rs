@@ -10,6 +10,7 @@ use wcol_exec::program::types::{AggExpr, AggKind, SortTarget, WindowFunction};
 use wcol_exec::tasks::finalise::coordinator::ExportColumn;
 use wcol_exec::tasks::scan::program::ingest::IngestGroupChunk;
 use wcol_exec::tasks::scan::program::scanner::ScannerSettings;
+use wcol_exec::tasks::scan::program::{lent_columns, ScanSource};
 use wcol_predicate::{CmpOp, Literal, Predicate};
 
 fn sample_meta() -> ParquetMetadataCatalog {
@@ -253,7 +254,8 @@ fn output(shape: &Shape) -> ScanOutput {
         max_rep: 0,
         null_free: true,
     });
-    scan_output(shape, &source(), &row_id(), &catalog, 4096).unwrap()
+    let lent = lent_columns(&source().groups, &row_id());
+    scan_output(shape, &lent, &row_id(), &catalog, 4096).unwrap()
 }
 
 fn row_id() -> [Computed; 1] {

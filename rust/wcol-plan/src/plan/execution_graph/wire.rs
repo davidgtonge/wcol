@@ -3,8 +3,11 @@
 
 use super::*;
 use wcol_data::error::{WcolError, WcolResult};
-use wcol_exec::program::stream_program::{plan_operator, OP_FINALISE, OP_HASH_REDUCER, OP_SCAN};
+use wcol_exec::program::stream_program::{
+    plan_operator, OP_FINALISE, OP_HASH_REDUCER, OP_JOIN, OP_SCAN,
+};
 use wcol_exec::tasks::finalise::decode_finalise_program;
+use wcol_exec::tasks::join::decode_join_program;
 use wcol_exec::tasks::reduce::program::decode_hash_reducer_program;
 use wcol_exec::tasks::scan::program::decode_scan_program;
 
@@ -97,6 +100,7 @@ pub fn decode_task_program(program: &[u8]) -> WcolResult<TaskProgram> {
             &mut body,
         )?)),
         OP_FINALISE => Ok(TaskProgram::Finaliser(decode_finalise_program(program)?)),
+        OP_JOIN => Ok(TaskProgram::Join(decode_join_program(&mut body)?)),
         op => Err(WcolError::from(format!("task program operator {op}"))),
     }
 }

@@ -104,13 +104,16 @@ fn window_column(
     let order = (window.order.iter())
         .map(|order| key(RowSortKey::of(order)?))
         .collect::<Result<Vec<_>, String>>()?;
-    let arg = match window.function {
-        WindowFunction::Aggregate {
-            column: Some(column),
-            ..
-        }
-        | WindowFunction::Shift { column, .. } => Some(&columns[slot(column)?]),
-        _ => None,
+    let read = |column: Option<u32>| match column {
+        Some(column) => Ok(Some(&columns[slot(column)?])),
+        None => Ok::<_, String>(None),
+    };
+    let (arg, default) = match window.function {
+        WindowFunction::Aggregate { column, .. } => (read(column)?, None),
+        WindowFunction::Shift {
+            column, default, ..
+        } => (read(Some(column))?, read(default)?),
+        _ => (None, None),
     };
     let mut values = Values::of(window.function, arg, sorted.len())?;
     let keys = [&partition[..], &order[..]].concat();
@@ -177,10 +180,11 @@ fn window_column(
                 WindowFunction::Shift { by, .. } => {
                     let to = (k as i64)
                         .checked_add(by)
-                        .and_then(|to| usize::try_from(to).ok());
-                    if let (Some(to), Some(arg)) = (to.filter(|to| (start..end).contains(to)), arg)
-                    {
-                        values.copy(at, arg, sorted[to]);
+                        .and_then(|to| usize::try_from(to).ok())
+                        .filter(|to| (start..end).contains(to));
+                    let (from, row) = to.map_or((default, at), |to| (arg, sorted[to]));
+                    if let Some(from) = from {
+                        values.copy(at, from, row)?;
                     }
                 }
             }
@@ -333,10 +337,11 @@ impl Values {
         }
     }
 
-    /// `arg`'s value at `row` at `at`, as [`Self::of`] made room for it.
-    fn copy(&mut self, at: usize, arg: &PlainCol, row: usize) {
-        let present = arg.nulls[row];
-        match (self, &arg.data) {
+    /// `column`'s value at `row` at `at`. The column holds what [`Self::of`]'s does: integers
+    /// or floats.
+    fn copy(&mut self, at: usize, column: &PlainCol, row: usize) -> Result<(), String> {
+        let present = column.nulls[row];
+        match (self, &column.data) {
             (Self::Wide(values, presence), ColData::I64(from)) => {
                 (values[at], presence[at]) = (i128::from(from[row]), present)
             }
@@ -346,8 +351,9 @@ impl Values {
             (Self::Float(values, presence), ColData::F64(from)) => {
                 (values[at], presence[at]) = (from[row], present)
             }
-            _ => {}
+            _ => return Err("a window's default is not of its column's type".into()),
         }
+        Ok(())
     }
 
     /// The values as column `id`: an integer sum's as `i64` where every one fits.

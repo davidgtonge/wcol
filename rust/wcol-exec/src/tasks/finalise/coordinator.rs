@@ -13,8 +13,8 @@ use crate::program::types::{SortKey, Window};
 #[cfg(feature = "coordinator")]
 use crate::tasks::finalise::json::{push_result_columns, read_result_columns, ResultColumn};
 
-/// 3: each window says what its rank may be at most.
-const COORDINATOR_WIRE_VERSION: u8 = 3;
+/// 4: a LAG or LEAD says the column of its default.
+const COORDINATOR_WIRE_VERSION: u8 = 4;
 
 /// One column of a Parquet file a task writes, in output order.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -230,8 +230,8 @@ mod tests {
         assert!(decode_coordinator_steps(&steps).is_err());
     }
 
-    /// Each window function crosses the wire whole, a LEAD's offset and a LAG's negative one, and
-    /// a rank's limit.
+    /// Each window function crosses the wire whole, a LEAD's offset and a LAG's negative one, a
+    /// default, and a rank's limit.
     #[test]
     fn a_window_step_round_trips() {
         use crate::program::types::{AggKind, Frame, SortTarget, WindowFunction};
@@ -251,8 +251,22 @@ mod tests {
                 at_most: Some(3),
                 ..window(6, WindowFunction::Rank)
             },
-            window(7, WindowFunction::Shift { column: 3, by: -2 }),
-            window(8, WindowFunction::Shift { column: 4, by: 1 }),
+            window(
+                7,
+                WindowFunction::Shift {
+                    column: 3,
+                    by: -2,
+                    default: None,
+                },
+            ),
+            window(
+                8,
+                WindowFunction::Shift {
+                    column: 4,
+                    by: 1,
+                    default: Some(0),
+                },
+            ),
             window(
                 9,
                 WindowFunction::Aggregate {

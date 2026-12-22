@@ -282,16 +282,19 @@ impl Window {
             SortTarget::Column(column) => Some(column),
             SortTarget::Aggregate(_) => None,
         });
-        let aggregated = match self.function {
-            WindowFunction::Aggregate { column, .. } => column,
-            WindowFunction::Shift { column, .. } => Some(column),
-            _ => None,
+        let (argument, default) = match self.function {
+            WindowFunction::Aggregate { column, .. } => (column, None),
+            WindowFunction::Shift {
+                column, default, ..
+            } => (Some(column), default),
+            _ => (None, None),
         };
         self.partition
             .iter()
             .copied()
             .chain(ordered)
-            .chain(aggregated)
+            .chain(argument)
+            .chain(default)
     }
 }
 
@@ -307,12 +310,24 @@ pub enum WindowFunction {
         column: Option<u32>,
         frame: Frame,
     },
-    /// `column`'s value at the row `by` places on in its partition, in the window's order,
-    /// NULL past the partition: LAG's `by` is negative, LEAD's positive.
+    /// `column`'s value at the row `by` places on in its partition, in the window's order:
+    /// LAG's `by` is negative, LEAD's positive. Past the partition, column `default`'s at the
+    /// row itself, NULL without one.
     Shift {
         column: u32,
         by: i64,
+        default: Option<u32>,
     },
+}
+
+impl WindowFunction {
+    /// The column its values are values of, if it takes them from one as they are.
+    pub fn picks(&self) -> Option<u32> {
+        match *self {
+            Self::Shift { column, .. } => Some(column),
+            _ => None,
+        }
+    }
 }
 
 /// The rows of a row's partition its frame holds.

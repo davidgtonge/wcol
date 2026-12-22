@@ -271,7 +271,7 @@ impl<'a> Parser<'a> {
         Ok((source, alias))
     }
 
-    /// `[INNER] JOIN` or `LEFT [OUTER] JOIN`, if one is next.
+    /// `[INNER] JOIN`, `LEFT [OUTER] JOIN`, `SEMI JOIN` or `ANTI JOIN`, if one is next.
     fn parse_join(&mut self) -> PResult<Option<JoinKind>> {
         let at = self.cur.start;
         let kind = if self.eat_ident_word("inner")? || self.cur_is("join") {
@@ -279,6 +279,10 @@ impl<'a> Parser<'a> {
         } else if self.eat_ident_word("left")? {
             self.eat_ident_word("outer")?;
             JoinKind::Left
+        } else if self.eat_ident_word("semi")? {
+            JoinKind::Semi
+        } else if self.eat_ident_word("anti")? {
+            JoinKind::Anti
         } else {
             for (word, msg) in [
                 (
@@ -288,8 +292,6 @@ impl<'a> Parser<'a> {
                 ("full", "FULL JOIN is not supported"),
                 ("cross", "CROSS JOIN is not supported"),
                 ("natural", "NATURAL JOIN is not supported"),
-                ("semi", "SEMI JOIN is not supported; use EXISTS"),
-                ("anti", "ANTI JOIN is not supported; use NOT EXISTS"),
                 ("asof", "ASOF JOIN is not supported"),
                 ("positional", "POSITIONAL JOIN is not supported"),
             ] {
@@ -617,6 +619,14 @@ impl<'a> Parser<'a> {
 
         if self.eat(TokKind::KwIs)? {
             let negated = self.eat(TokKind::KwNot)?;
+            if negated && self.eat(TokKind::KwDistinct)? {
+                self.expect(TokKind::KwFrom)?;
+                let right = self.parse_expr_bp(0)?;
+                return Ok(Expr::NotDistinct {
+                    left: Box::new(left),
+                    right: Box::new(right),
+                });
+            }
             self.expect(TokKind::KwNull)?;
             return Ok(Expr::IsNull {
                 left: Box::new(left),

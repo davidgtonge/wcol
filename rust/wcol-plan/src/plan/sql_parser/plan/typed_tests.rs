@@ -284,3 +284,42 @@ fn a_result_prints_as_the_column_it_holds_or_aggregates() {
     );
     assert_eq!(prints("SELECT * FROM t")[..3], [decimal, Print::Date, TIME]);
 }
+
+/// Two columns compare as they are stored where they are of one type, and a DATE beside a local
+/// TIMESTAMP as its midnight in that TIMESTAMP's unit. Other pairs are refused.
+#[test]
+fn two_columns_compare_as_one_type() {
+    let exprs = |filter: &str| -> Vec<ColumnExpr> {
+        let (planned, _) = plan(&format!("SELECT COUNT(*) FROM t WHERE {filter}")).unwrap();
+        planned.computed.into_iter().map(|c| c.expr).collect()
+    };
+    let compare = |op, left, right| ColumnExpr::Compare { op, left, right };
+    assert_eq!(exprs("d < d"), [compare(CmpOp::Lt, D, D)]);
+    assert_eq!(exprs("tz >= tz"), [compare(CmpOp::GtEq, TZ, TZ)]);
+    let midnight = [
+        ColumnExpr::DateTrunc {
+            column: D,
+            field: DateField::Day,
+            ticks: Ticks::Days,
+        },
+        ColumnExpr::Constant(Value::Int(1_000_000)),
+        ColumnExpr::Arith {
+            op: ArithOp::Mul,
+            left: 8,
+            right: 9,
+            of: Type::Int,
+        },
+    ];
+    let with = |last| [&midnight[..], &[last]].concat();
+    assert_eq!(exprs("ts = d"), with(compare(CmpOp::Eq, TS, 10)));
+    assert_eq!(exprs("d > ts"), with(compare(CmpOp::Gt, 10, TS)));
+    // The start of a DATE's day is a TIMESTAMP of seconds already.
+    let seconds = exprs("DATE_TRUNC('month', d) = d");
+    assert_eq!(seconds[2..], [compare(CmpOp::Eq, 8, 9)]);
+    for filter in [
+        "tz > d", "ts = tz", "dec > n", "t < ts", "u = u", "n = d", "n > u",
+    ] {
+        let refused = plan(&format!("SELECT COUNT(*) FROM t WHERE {filter}")).err();
+        assert_eq!(refused, Some(PlanError::Unsupported(TYPED)), "{filter}");
+    }
+}

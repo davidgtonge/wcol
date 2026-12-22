@@ -17,6 +17,8 @@ use wcol_predicate::{CmpOp, Literal, Predicate};
 
 use wcol_data::catalog::{ColumnKind, TimeUnit};
 
+mod compare;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Column<'a> {
     pub name: &'a str,
@@ -586,11 +588,10 @@ impl<'q, 'a> Columns<'q, 'a> {
                 }
             }
             // A truth as a value: 1 or 0.
-            Expr::Compare { op, left, right } => ColumnExpr::Compare {
-                op: *op,
-                left: self.number(left)?,
-                right: self.number(right)?,
-            },
+            Expr::Compare { op, left, right } => {
+                let (op, (left, right)) = (*op, self.comparands(left, right)?);
+                ColumnExpr::Compare { op, left, right }
+            }
             // DuckDB writes an integer's digits, and text is itself.
             Expr::Cast { expr: value, to } if casts_to_text(*to) => {
                 let id = self.resolve(value)?;

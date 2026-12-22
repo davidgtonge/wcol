@@ -142,7 +142,8 @@ pub enum ColumnExpr {
     /// A float rounded to `places` decimal places, as DuckDB's `round`
     /// ([`crate::program::types::round`]).
     Round { column: u32, places: u32 },
-    /// Two numbers' comparison as a value: 1 where it holds, 0 where not, NULL where either is.
+    /// Two numbers' or two texts' comparison as a value: 1 where it holds, 0 where not, NULL
+    /// where either is.
     Compare { op: CmpOp, left: u32, right: u32 },
     /// Seconds since the epoch, UTC, down to their minute.
     TruncMinute { seconds: u32 },

@@ -3111,21 +3111,26 @@ fn a_grouping_cte_is_a_step_whose_table_the_query_reads() {
         "{sources:?}"
     );
 
-    let refused = |sql: &str, steps: &[&[u8]]| match plan(sql, steps) {
-        Err(error) => (error.class(), error.to_string()),
-        Ok(_) => panic!("{sql}: planned"),
+    let footer_only = "SELECT c FROM (SELECT COUNT(*) AS c FROM t)";
+    let Err(error) = plan(footer_only, &[]) else {
+        panic!("{footer_only}: planned");
     };
-    let (class, message) = refused("SELECT c FROM (SELECT COUNT(*) AS c FROM t)", &[]);
-    assert_eq!(class, ErrorClass::Refused);
-    assert!(message.contains("the footer answers"), "{message}");
+    assert_eq!(error.class(), ErrorClass::Refused);
+    assert!(error.as_str().contains("the footer answers"), "{error}");
     let empty = "SELECT MAX(c) FROM (SELECT RegionID, COUNT(*) AS c FROM t WHERE CounterID < 0 GROUP BY RegionID)";
     let Ok(JobPlan::StepJson { exec, .. }) = plan(empty, &[]) else {
         panic!("the derived table is not a step");
     };
     let table = table_footers(&native(&file, &exec, Order::Tiers));
-    let (class, message) = refused(empty, &[&table]);
-    assert_eq!(class, ErrorClass::Refused);
-    assert!(message.contains("of no rows"), "{message}");
+    let Ok(JobPlan::Json { exec, .. }) = plan(empty, &[&table]) else {
+        panic!("the query does not read its table of no rows");
+    };
+    let scans = scan_tasks(&exec);
+    assert!(!scans.is_empty());
+    assert!(scans.iter().all(|(_, scan)| {
+        let rows: u64 = scan.source.groups.iter().map(|group| group.rows).sum();
+        scan.source.source >= 1 && rows == 0
+    }));
 }
 
 /// A run on more workers than a node has input streams (192, c6a.metal's vCPUs) plans

@@ -15,7 +15,8 @@ ClickBench workload uses about 100 million rows in a single 14.8 GB Parquet file
 
 [Website](https://wcol.dev/) ·
 [Architecture documentation](docs/architecture.md) ·
-[Deploy to Cloudflare](docs/deploy.md)
+[Deploy to Cloudflare](docs/deploy.md) ·
+[Roadmap](ROADMAP.md)
 
 ## Architecture
 

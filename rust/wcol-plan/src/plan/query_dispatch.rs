@@ -240,7 +240,34 @@ pub(crate) fn lower(
     config: &PhysicalPlannerConfig,
 ) -> WcolResult<WcolPhysicalPlan> {
     let nodes: Vec<NodeId> = (0..node_count).map(NodeId).collect();
-    Ok(lower_to_physical(logical, &table.metadata, &nodes, config)?)
+    let place = |logical| lower_to_physical(logical, &table.metadata, &nodes, config);
+    let plan = place(logical)?;
+    let stored = |column: &u32| (*column as usize) < table.catalog.len();
+    match &plan {
+        WcolPhysicalPlan::Scans(scans) if !scans.columns.iter().any(stored) => {
+            Ok(place(&with_a_column(logical, table.objects))?)
+        }
+        _ => Ok(plan),
+    }
+}
+
+/// `logical`, which reads no stored column, as `SELECT 1` does and the pick of any few rows, made
+/// to read the one of fewest bytes in the first row group: a scan finds its rows by a column's
+/// pages.
+fn with_a_column(logical: &WcolLogicalPlan, objects: &[(&str, &Plan)]) -> WcolLogicalPlan {
+    let smallest = objects.first().and_then(|(_, footer)| {
+        // The footer lists the first row group's chunks first, by leaf.
+        let bytes =
+            |&column: &u32| (footer.chunks.get(column as usize)).map(|c| c.pages.uncompressed);
+        (0..footer.leaves.len() as u32)
+            .filter(|&column| check_read(&[column], objects).is_ok())
+            .min_by_key(bytes)
+    });
+    let columns = smallest.into_iter().chain(logical.columns.iter().copied());
+    WcolLogicalPlan {
+        columns: columns.collect(),
+        ..logical.clone()
+    }
 }
 
 /// `logical`, a row query, placed as [`lower`] places it: the footer answers no row query.

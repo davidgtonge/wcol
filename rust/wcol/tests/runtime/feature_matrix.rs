@@ -69,8 +69,8 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
     ("approx_count_distinct of text", &["A25", "A25b", "A25d"]),
     ("a constant or NULL selected", &["E09", "T12", "S19"]),
     (
-        "NULL and boolean literals and columns in WHERE",
-        &["F66", "F72", "F76", "F77", "F84"],
+        "boolean literals and columns in WHERE",
+        &["F76", "F77", "F84"],
     ),
     (
         "GROUP BY ALL, GROUPING SETS, ROLLUP and CUBE",
@@ -115,14 +115,9 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
         &["Rb074"],
     ),
     (
-        "randomized ClickBench queries whose CTE or derived table holds a TIMESTAMP, which WCOL \
-         does not write to Parquet",
-        &["Ra097"],
-    ),
-    (
         "randomized ClickBench queries that read a CTE or derived table that groups or limits its \
          rows (multi-stage aggregation), besides scalar expressions",
-        &["Ra032", "Ra057", "Ra073", "Rb042", "Rb099"],
+        &["Ra032", "Ra057", "Rb042", "Rb099"],
     ),
     (
         "randomized ClickBench queries with windows beside another gap (|| or an expression over \
@@ -133,9 +128,8 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
         "randomized ClickBench queries with joins, or IN, EXISTS or scalar subqueries, \
          besides the above",
         &[
-            "Ra003", "Ra056", "Ra058", "Ra067", "Ra076", "Ra079", "Ra087", "Ra091", "Rb001",
-            "Rb005", "Rb009", "Rb018", "Rb019", "Rb027", "Rb030", "Rb033", "Rb076", "Rb086",
-            "Rb095",
+            "Ra003", "Ra056", "Ra058", "Ra067", "Ra076", "Ra087", "Ra091", "Rb001", "Rb005",
+            "Rb009", "Rb018", "Rb019", "Rb027", "Rb030", "Rb033", "Rb076", "Rb086", "Rb095",
         ],
     ),
     (
@@ -175,8 +169,8 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
         "randomized ClickBench queries, Rc001 on, with an expression WCOL does not compute, \
          or a CTE or derived table that holds a TIMESTAMP",
         &[
-            "Rc002", "Rc018", "Rc074", "Rd002", "Rd005", "Rd020", "Rd046", "Rd066", "Rd091",
-            "Re010", "Re015", "Re073", "Re080", "Re092", "Re093",
+            "Rc002", "Rc074", "Rd005", "Rd020", "Rd046", "Rd066", "Re010", "Re015", "Re080",
+            "Re092", "Re093",
         ],
     ),
     (

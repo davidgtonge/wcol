@@ -61,10 +61,11 @@ function useUrl(url: string): void {
   ui.source.textContent = url || "nothing yet";
 }
 
-function useSample(): void {
-  ui.table.value = "hits";
-  ui.url.value = SAMPLE;
-  useUrl(SAMPLE);
+/** A file an example names, or the sample. */
+function useNamed(url = SAMPLE, table = "hits"): void {
+  ui.table.value = table;
+  ui.url.value = url;
+  useUrl(url);
 }
 
 /** The box's text, coloured under it. A last line that is empty has no height without the line break. */
@@ -91,12 +92,12 @@ ui.drop.addEventListener("drop", (event) => {
 ui.url.addEventListener("input", () => useUrl(ui.url.value.trim()));
 for (const example of document.querySelectorAll<HTMLButtonElement>("button[data-sql]")) {
   example.addEventListener("click", () => {
-    useSample();
+    useNamed(example.dataset.url, example.dataset.table);
     ui.sql.value = example.dataset.sql ?? "";
     paintSql();
   });
 }
-useSample();
+useNamed();
 paintSql();
 ui.sql.addEventListener("input", paintSql);
 ui.run.addEventListener("click", () => void run());

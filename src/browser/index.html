@@ -71,7 +71,7 @@
 <body>
 <header>
   <h1>WCOL in the browser</h1>
-  <span class="muted small">SQL over one Parquet file, planned and run in a Web Worker. Nothing leaves this page.</span>
+  <span class="muted small">SQL over one Parquet file, planned and run in a Web Worker. Your own files stay on your computer.</span>
 </header>
 <main>
   <div>
@@ -98,6 +98,37 @@ SELECT RegionID, views,
 FROM regions
 ORDER BY views DESC, RegionID
 LIMIT 10">Running total</button>
+      </div>
+      <div class="status small">
+        <span class="muted">Or on a public file, read straight from its host:</span>
+        <button class="ghost" data-table="trains" data-url="https://blobs.duckdb.org/nl-railway/services-2023.parquet" data-sql="-- Every train stop in the Netherlands in 2023, a 323 MB file from DuckDB.
+-- Only December is read: the file's statistics rule out the other months.
+SELECT &quot;Stop:Station name&quot; AS station, COUNT(*) AS trains,
+  AVG(&quot;Stop:Arrival delay&quot;) AS minutes_late
+FROM trains
+WHERE &quot;Service:Date&quot; >= DATE '2023-12-01'
+GROUP BY &quot;Stop:Station name&quot;
+ORDER BY trains DESC
+LIMIT 10">Dutch trains, 21 million rows</button>
+        <button class="ghost" data-table="flights" data-url="https://idl.uw.edu/mosaic-datasets/data/flights-10m.parquet" data-sql="-- The worst days to fly in the US, from the University of Washington's Mosaic datasets.
+SELECT FL_DATE, COUNT(*) AS flights, AVG(ARR_DELAY) AS minutes_late
+FROM flights
+GROUP BY FL_DATE
+ORDER BY minutes_late DESC
+LIMIT 10">US flights, 10 million rows</button>
+        <button class="ghost" data-table="wikipedia" data-url="https://huggingface.co/datasets/wikimedia/wikipedia/resolve/main/20231101.en/train-00000-of-00041.parquet" data-sql="-- 156,000 articles of the English Wikipedia, a 420 MB file from Wikimedia on Hugging Face.
+-- Only the two short columns are read, not the articles' text.
+SELECT title, url
+FROM wikipedia
+WHERE title LIKE '%Amsterdam%'
+ORDER BY title
+LIMIT 20">Wikipedia titles</button>
+        <button class="ghost" data-table="tracks" data-url="https://huggingface.co/datasets/maharshipandya/spotify-tracks-dataset/resolve/refs%2Fconvert%2Fparquet/default/train/0000.parquet" data-sql="-- 114,000 songs, from a dataset on Hugging Face.
+SELECT track_genre, AVG(popularity) AS popularity, AVG(danceability) AS danceability
+FROM tracks
+GROUP BY track_genre
+ORDER BY popularity DESC
+LIMIT 10">Spotify songs by genre</button>
       </div>
       <div class="editor">
         <pre id="painted" aria-hidden="true"></pre>

@@ -77,7 +77,8 @@ async function urlHead(url: string): Promise<{ size: number; etag: string | unde
   // `Content-Range` reaches a page from another origin only if the server exposes it.
   const total = /\/(\d+)\s*$/.exec(first.headers.get("Content-Range") ?? "");
   if (total) return { size: Number(total[1]), etag: strongEtag(first) };
-  const head = await explainedFetch(url, { method: "HEAD" });
+  // Asked for as a range, the size is the file's own: a plain HEAD may give its gzipped size.
+  const head = await explainedFetch(url, { method: "HEAD", headers: { Range: "bytes=0-" } });
   const length = Number(head.headers.get("Content-Length"));
   if (!head.ok || !Number.isSafeInteger(length) || length <= 0) {
     throw new Error(

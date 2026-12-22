@@ -7,7 +7,9 @@
 //! a window and a late read's join, which puts its column groups' rows back together by row id,
 //! need every row at once ([`WholeStep`]). A plan has them first, so the rows are gathered
 //! once, when the last has come, and leave a slot's worth at a time ([`Tail::end`]); a rank with
-//! a limit drops those past it as they come ([`Tail::cut`]). A merge's final values take its
+//! a limit drops those past it as they come ([`Tail::cut`]). A window needs only its partitions'
+//! rows together, so its rows may come and leave a part at a time ([`split_keys`],
+//! [`Tail::send`]). A merge's final values take its
 //! leading sort and limit ([`GroupOrder`](super::values::GroupOrder)) and push their rows in one
 //! batch; rows come a slot's batches at a time. A stream holds no more than a frame, so its tail
 //! may only project.
@@ -16,7 +18,7 @@ use std::collections::HashSet;
 
 use crate::kernels::project::ProjectOp;
 use crate::kernels::sort::{GatheredRows, RowSortKey, BY_ID_ROW_BYTES, SORT_ROW_BYTES};
-use crate::kernels::window::{add_windows, cut, window_row_bytes};
+use crate::kernels::window::{add_windows, cut, shared_partition, window_row_bytes};
 use crate::program::types::Window;
 use crate::tasks::finalise::coordinator::export_sink_columns;
 use crate::tasks::finalise::coordinator::CoordinatorStep;
@@ -46,7 +48,8 @@ pub(crate) struct Tail {
 enum Rows {
     /// Those pushed so far.
     Coming(Vec<OwnedWcolBatch>),
-    /// All of them, the whole steps done: those yet to go on through the other steps.
+    /// All of them, or of their part, the whole steps done: those yet to go on through the
+    /// other steps.
     Leaving(GatheredRows),
 }
 
@@ -83,6 +86,24 @@ fn whole_row_bytes(steps: &[WholeStep]) -> usize {
         WholeStep::Sort(_) | WholeStep::RowsById { .. } => 0,
     };
     steps.iter().map(order).max().unwrap_or(0) + steps.iter().map(values).sum::<usize>()
+}
+
+/// The columns that may part the rows a tail of `steps` holds: those alike on them are all its
+/// whole steps need together. None where one orders every row, puts each in its place, or
+/// there is none.
+pub(crate) fn split_keys(steps: &[CoordinatorStep]) -> Vec<u32> {
+    let mut whole = steps.iter().filter(|step| {
+        matches!(
+            step,
+            CoordinatorStep::Sort(_)
+                | CoordinatorStep::Window(_)
+                | CoordinatorStep::RowsById { .. }
+        )
+    });
+    match (whole.next(), whole.next()) {
+        (Some(CoordinatorStep::Window(windows)), None) => shared_partition(windows),
+        _ => Vec::new(),
+    }
 }
 
 /// How many rows come, for each the last cut kept, before the next ([`Tail::cut`]). So a rank
@@ -198,6 +219,15 @@ impl Tail {
         self.held
     }
 
+    /// The rows held, which it holds no more.
+    pub(crate) fn take_held(&mut self) -> Vec<OwnedWcolBatch> {
+        (self.held, self.counted) = (0, HashSet::new());
+        match &mut self.rows {
+            Rows::Coming(held) => std::mem::take(held),
+            Rows::Leaving(_) => Vec::new(),
+        }
+    }
+
     /// Cut the rows held to those a rank's limit keeps, if the first whole step has one, once
     /// [`CUT_AFTER`] times as many have come as the last cut kept. Its task has been granted what
     /// they need at once ([`Self::held`]).
@@ -218,8 +248,8 @@ impl Tail {
         if came < CUT_AFTER * kept.row_count() {
             return Ok(());
         }
-        let kept = cut(std::mem::take(held), window).map_err(FinaliseError::tail)?;
-        (self.held, self.counted) = (0, HashSet::new());
+        let window = window.clone();
+        let kept = cut(self.take_held(), &window).map_err(FinaliseError::tail)?;
         self.push(kept)
     }
 
@@ -238,25 +268,47 @@ impl Tail {
         self.sink.push(batch).map_err(FinaliseError::tail)
     }
 
-    /// The rows have all been pushed: run the whole steps, the first time, then send their next
-    /// rows on, or end the sink's output once all have gone. Whether it ended: until it has, end
-    /// it again once the sink's bytes are written, so that it holds a batch of them at a time.
-    pub(crate) fn end(&mut self) -> Result<bool, FinaliseError> {
+    /// The rows, or a part of them, have all been pushed: run the whole steps, the first time,
+    /// then send their next rows on. Whether all have gone, and the next part's may come: until
+    /// they have, send again once the sink's bytes are written, so that it holds a batch of them
+    /// at a time.
+    pub(crate) fn send(&mut self) -> Result<bool, FinaliseError> {
         if let Rows::Coming(held) = &mut self.rows {
             let held = std::mem::take(held);
             self.rows = Rows::Leaving(self.run_whole(held).map_err(FinaliseError::tail)?);
         }
-        let full = |step: &Step| matches!(step, Step::Limit { fetch: Some(0), .. });
+        let full = self.full();
         if let Rows::Leaving(rows) = &mut self.rows {
-            if !self.steps.iter().any(full) {
+            if !full {
                 let next = rows.next_batch(self.batch_bytes);
                 if let Some(batch) = next.map_err(FinaliseError::tail)? {
                     return self.pass(batch).map(|()| false);
                 }
             }
         }
-        self.sink.end().map_err(FinaliseError::tail)?;
+        self.rows = Rows::Coming(Vec::new());
+        (self.held, self.counted) = (0, HashSet::new());
         Ok(true)
+    }
+
+    /// Whether a limit has all the rows it takes.
+    pub(crate) fn full(&self) -> bool {
+        let full = |step: &Step| matches!(step, Step::Limit { fetch: Some(0), .. });
+        self.steps.iter().any(full)
+    }
+
+    /// The rows have all been pushed: [`Self::send`] them, or end the sink's output once all
+    /// have gone. Whether it ended.
+    pub(crate) fn end(&mut self) -> Result<bool, FinaliseError> {
+        if !self.send()? {
+            return Ok(false);
+        }
+        self.close().map(|()| true)
+    }
+
+    /// End the sink's output: every row has gone.
+    pub(crate) fn close(&mut self) -> Result<(), FinaliseError> {
+        self.sink.end().map_err(FinaliseError::tail)
     }
 
     /// Every row of `held`, the whole steps done.

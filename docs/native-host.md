@@ -542,7 +542,15 @@ A panic in a task, as it opens, steps or ends (its sink's flush included), is th
     those, the two copies it makes of them and its order of them at the end, and twice the
     dictionaries its ports keep for rows to come (a table's room, `dictionary_bytes`), are
     granted as they arrive (`Rows::held`): it reads on only once they fit.
-  Rows have nowhere to spill, so a refused grant for them fails the task (`spill::Room`).
+  Refused a grant, a window's rows spill (`RowSpill`): those held go to a run in 16 parts by a
+  hash of the columns every one of its windows partitions by, and once its producers have ended,
+  each part is read back, its windows computed and its rows sent before the next. A part refused
+  room is split again by the hash's next digit. Its blocks are in the task's floor, so it can
+  spill whatever it is refused. As it spills only once refused, it would leave none of the pool
+  to the scans that feed it, whose text has nowhere to spill: a growth for rows that may spill
+  leaves them a quarter of their floors, or half the pool if that is less (`Pool::grant`). A
+  sort's rows, a join's, a window's with no such columns, and a part whose rows all have one
+  hash have nowhere to spill, so there a refused grant fails the task (`spill::Room`).
 - **Edges are not counted again.** An edge's two buffers are its producer's output slot and its
   consumer's input slot, already in those tasks' sums. A host's spill part buffers, where it
   has them, are already in `task_bytes`.

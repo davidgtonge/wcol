@@ -1209,6 +1209,7 @@ fn a_row_finaliser_asks_room_for_the_rows_its_sort_holds_and_fails_if_refused() 
         let mut rows = Rows {
             ports: vec![RowPort::Waiting],
             room: Room::new(0),
+            spill: None,
             scopes: Scopes::default(),
             copied: 0,
         };
@@ -1228,14 +1229,14 @@ fn a_row_finaliser_asks_room_for_the_rows_its_sort_holds_and_fails_if_refused() 
         assert_eq!(held, batches.iter().map(hold).sum::<usize>());
         match granted {
             true => {
-                rows.grown(true).unwrap();
+                rows.grown(true, &mut tail).unwrap();
                 assert_eq!(rows.growth(), None);
                 rows.feed(0, rest, &mut tail).unwrap();
                 rows.end(0).unwrap();
                 assert!(rows.ports_ended());
             }
             false => {
-                let error = rows.grown(false).unwrap_err();
+                let error = rows.grown(false, &mut tail).unwrap_err();
                 assert!(
                     matches!(&error, FinaliseError::Tail(why) if why.as_str().contains("refused"))
                 );
@@ -1307,6 +1308,129 @@ fn a_limited_rank_asks_room_for_the_rows_it_keeps() {
     assert_eq!(kept.len(), 3 * 5);
     assert_eq!(kept, every.into_iter().filter(first).collect::<Vec<_>>());
     assert!(8 * cut < whole, "{cut} of {whole}");
+}
+
+/// `windows` over `rows` rows of three streams, each USER in `users` of them, on a host whose runs
+/// take `parts` and which grants the task `room` bytes past its floor: its rows in any order, or its error, and
+/// the host.
+fn windowed(
+    windows: &[Window],
+    (rows, users): (usize, i64),
+    parts: RunParts,
+    room: u64,
+) -> (Result<Vec<Vec<String>>, WcolError>, SpillHost) {
+    // Every row's PRICE is its own, so a window ordered by it has no ties.
+    let stream = |stream: usize| {
+        let rows = (stream..rows).step_by(3).collect::<Vec<_>>();
+        row_stream(rows.chunks(1000).map(|rows| {
+            let mut batch = OwnedWcolBatch::empty();
+            let present = vec![1; rows.len()];
+            let user = |row: usize| (row as i64 * 7919) % users;
+            let text: Vec<String> = rows
+                .iter()
+                .map(|&row| format!("/{:040}", row % 97))
+                .collect();
+            let ends = text.iter().scan(0, |end, text| {
+                *end += text.len() as u32;
+                Some(*end)
+            });
+            let offsets = std::iter::once(0).chain(ends).collect();
+            batch.push_utf8_column(URL, offsets, text.concat().into_bytes(), present.clone());
+            let some = rows.iter().map(|&row| u8::from(user(row) != 5)).collect();
+            batch.push_i64_column(USER, rows.iter().map(|&row| user(row)).collect(), some);
+            let price = rows.iter().map(|&row| row as f64 / 8.0).collect();
+            batch.push_f64_column(PRICE, price, present);
+            batch.set_row_count(rows.len()).unwrap();
+            batch
+        }))
+    };
+    let inputs = [0, 1, 2].map(stream);
+    let steps = vec![CoordinatorStep::Window(windows.to_vec())];
+    let program = encode_finalise_program(&rows_program(inputs.len(), steps));
+    let session = open_pool(parts, &program, inputs.len()).unwrap();
+    let (mut host, mut granted) = (SpillHost::default(), 0);
+    let grant = |plan: GrowPlan| {
+        let fits = granted + plan.extra_bytes <= room;
+        granted += if fits { plan.extra_bytes } else { 0 };
+        fits
+    };
+    let ran = drive_pool_growing(session, &inputs, |s| host.serve(s), grant);
+    (ran.map(|(out, _)| sorted_cells(&out)), host)
+}
+
+/// A window of `function` over each value of `partition`'s rows, from the greatest PRICE.
+fn window_over(column: u32, function: WindowFunction, partition: &[u32]) -> Window {
+    Window {
+        column,
+        function,
+        partition: partition.to_vec(),
+        order: vec![sort(PRICE, true)],
+        at_most: None,
+    }
+}
+
+/// Refused room for its rows, a window's task spills them by partition and answers as it does
+/// with room for all: whether each part then fits or is split again, whatever the partition's
+/// columns, and with a rank's limit cutting each part; on a host of R2's equal parts and on one
+/// of any.
+#[test]
+fn a_window_refused_room_spills_its_rows_by_partition() {
+    let rank = window_over(20, WindowFunction::RowNumber, &[USER]);
+    let first = Window {
+        at_most: Some(2),
+        ..rank.clone()
+    };
+    let sum = WindowFunction::Aggregate {
+        kind: AggKind::Sum,
+        column: Some(USER),
+        frame: crate::program::types::Frame::Peers,
+    };
+    let cases = [
+        vec![rank.clone()],
+        vec![first],
+        // They share USER alone.
+        vec![
+            window_over(20, sum, &[URL, USER]),
+            window_over(21, WindowFunction::Rank, &[USER]),
+        ],
+        vec![window_over(20, WindowFunction::DenseRank, &[URL])],
+    ];
+    let input = (60_000, 7000);
+    for windows in cases {
+        let (whole, host) = windowed(&windows, input, RunParts::Any, u64::MAX);
+        let whole = whole.unwrap();
+        assert_eq!(host.commits, 0, "rows with room do not spill");
+        let spill = |room, parts| {
+            let (spilled, host) = windowed(&windows, input, parts, room);
+            assert!(host.commits > 0, "{windows:?} did not spill in {room}");
+            assert!(spilled.unwrap() == whole, "{windows:?} in {room}");
+            host.puts.iter().map(|put| put.3).sum::<usize>()
+        };
+        let once = spill(2 << 20, RunParts::Any);
+        spill(2 << 20, R2);
+        // A part of its rows is more than this has room for, so most are written twice, unless
+        // a rank's limit cuts them first.
+        let twice = spill(192 << 10, RunParts::Any);
+        let cut = windows[0].at_most.is_some();
+        assert!(cut || 2 * twice > 3 * once, "{twice} and {once} bytes");
+    }
+}
+
+/// Rows of one partition do not part, so a task that has no room for them fails as refused, as
+/// one whose windows share no partition does.
+#[test]
+fn a_window_whose_partition_does_not_fit_is_refused() {
+    let ranked = |partition: &[u32]| [window_over(20, WindowFunction::RowNumber, partition)];
+    let refused = |windows: &[Window], users, room| {
+        let (ran, host) = windowed(windows, (60_000, users), RunParts::Any, room);
+        let error = ran.unwrap_err();
+        assert_eq!(error.class(), ErrorClass::Refused, "{error}");
+        host.commits
+    };
+    assert!(refused(&ranked(&[USER]), 1, 2 << 20) > 0);
+    assert_eq!(refused(&ranked(&[]), 7000, 2 << 20), 0);
+    let [by_user, by_url] = [&[USER], &[URL]].map(|key| ranked(key)[0].clone());
+    assert_eq!(refused(&[by_user, by_url], 7000, 2 << 20), 0);
 }
 
 /// Sorted rows go to the sink a slot's worth at a time, each written before the next, and only

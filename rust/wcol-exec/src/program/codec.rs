@@ -447,10 +447,16 @@ pub fn encode_window(window: &Window, out: &mut Vec<u8>) {
                 }
             }
         }
-        WindowFunction::Shift { column, by } => {
+        WindowFunction::Shift {
+            column,
+            by,
+            default,
+        } => {
             out.push(5);
             push_u32(out, column);
             push_u64(out, by as u64);
+            out.push(u8::from(default.is_some()));
+            push_u32(out, default.unwrap_or(0));
         }
     }
     push_u32(out, window.partition.len() as u32);
@@ -498,6 +504,10 @@ pub fn decode_window(cur: &mut &[u8]) -> Result<Window, LogicalWireError> {
         5 => WindowFunction::Shift {
             column: read_u32(cur)?,
             by: read_u64(cur)? as i64,
+            default: {
+                let present = read_u8(cur)? != 0;
+                Some(read_u32(cur)?).filter(|_| present)
+            },
         },
         _ => return Err(LogicalWireError::UnknownTag),
     };

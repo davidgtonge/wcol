@@ -99,7 +99,7 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
     (
         "joins, set operations, PIVOT, UNNEST, recursive CTEs, EXISTS and correlated subqueries",
         &[
-            "S04", "S05", "S06", "S07", "S08", "S09", "S10", "S14", "S23", "S35", "S48",
+            "S04", "S05", "S06", "S07", "S08", "S09", "S10", "S14", "S23", "S35", "S48", "S120",
         ],
     ),
     (

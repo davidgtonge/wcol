@@ -29,7 +29,9 @@ group|SELECT RegionID, COUNT(*) AS c FROM hits GROUP BY RegionID ORDER BY c DESC
 full='count|SELECT COUNT(*) FROM hits
 minmax|SELECT MIN(EventDate), MAX(EventDate) FROM hits'
 slow='limit10 5col|SELECT WatchID, EventTime, UserID, RegionID, SearchPhrase FROM hits LIMIT 10
-limit10 *|SELECT * FROM hits LIMIT 10'
+limit10 *|SELECT * FROM hits LIMIT 10
+limit10 offset|SELECT UserID, URL FROM hits LIMIT 10 OFFSET 2000000
+rare filter limit10|SELECT UserID, URL FROM hits WHERE CounterID = 62 AND AdvEngineID = 2 LIMIT 10'
 { printf 'true\t/bin/true\n'; queries "$data/small.parquet" small <<< "$small"; queries "$data/500k.parquet" 500k <<< "$sample"; } > "$out/warm.cases"
 queries "$data/hits.parquet" full <<< "$full" > "$out/full.cases"
 queries "$data/hits.parquet" full <<< "$slow" > "$out/slow.cases"
@@ -37,5 +39,6 @@ echo "## warm, small and 500k (100 rounds)"; "$out/launch" 100 "$out/warm.cases"
 echo "## warm, full footer (60 rounds)"; "$out/launch" 60 "$out/full.cases" | tee "$out/full.txt"
 echo "## full, LIMIT (5 rounds)"; "$out/launch" 5 "$out/slow.cases" | tee "$out/slow.txt"
 echo "## cold: page cache dropped before each launch (15 rounds)"
-grep -E ' count \[| limit10 (\*|5col) \[|minmax' "$out/warm.cases" > "$out/cold.cases"; cat "$out/full.cases" >> "$out/cold.cases"
+for b in "${names[@]}"; do echo "## $b"; "$bins/$b" "$data/hits.parquet" 'SELECT * FROM hits LIMIT 10' 2>&1 | cut -c1-300 || true; "$bins/$b" "$data/500k.parquet" 'SELECT * FROM hits LIMIT 10' 2>&1 | cut -c1-300 || true; done | tee "$out/errors.txt"
+grep -E ' count \[| limit10 (\*|5col) \[|minmax' "$out/warm.cases" > "$out/cold.cases"; cat "$out/full.cases" >> "$out/cold.cases"; [ $# = 1 ] || grep "limit10 5col" "$out/slow.cases" >> "$out/cold.cases"
 DROP=1 "$out/launch" 15 "$out/cold.cases" | tee "$out/cold.txt"

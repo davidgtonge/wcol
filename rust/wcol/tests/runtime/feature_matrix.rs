@@ -104,10 +104,7 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
     ),
     ("LZ4 and Brotli pages", &["P05", "P06", "P07b"]),
     ("BYTE_STREAM_SPLIT floats", &["P10", "P10b"]),
-    (
-        "a text range or a text NOT IN the scan's fused filter does not run",
-        &["F12", "F12b", "F31", "F31b", "F31c", "F31d"],
-    ),
+    ("a text range", &["F12", "F12b"]),
     (
         "randomized ClickBench queries that read a CTE or derived table that groups or limits its \
          rows (multi-stage aggregation), besides scalar expressions",
@@ -117,8 +114,8 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
         "randomized ClickBench queries with joins, or IN, EXISTS or scalar subqueries, \
          besides the above",
         &[
-            "Ra003", "Ra056", "Ra067", "Ra076", "Ra087", "Ra091", "Rb005", "Rb009", "Rb018",
-            "Rb019", "Rb027", "Rb030", "Rb033", "Rb076", "Rb086", "Rb095",
+            "Ra003", "Ra056", "Ra067", "Ra076", "Rb005", "Rb009", "Rb018", "Rb019", "Rb027",
+            "Rb030", "Rb033", "Rb076", "Rb086", "Rb095",
         ],
     ),
     (

@@ -365,6 +365,11 @@ fn date_part(
                 Some([year, month, day][at])
             })
         }
+        DateField::Week => checked(one, out, nulls, kept, |x, _| {
+            let thursday = monday(x.div_euclid(per_day)) + 3;
+            let (year, ..) = civil_from_days(thursday);
+            Some((thursday - days_from_civil(year, 1, 1)) / 7 + 1)
+        }),
         _ if per_second == 0 => checked(one, out, nulls, kept, |_, _| Some(0)),
         _ => {
             let unit = unit * per_second;
@@ -408,12 +413,22 @@ fn date_trunc(
                 .checked_mul(per_day)?
                 .checked_mul(scale)
         }),
+        DateField::Week => checked(one, out, nulls, kept, |x, _| {
+            monday(x.div_euclid(per_day))
+                .checked_mul(per_day)?
+                .checked_mul(scale)
+        }),
         // A date's time fields leave the date as it is.
         _ if per_second == 0 => checked(one, out, nulls, kept, |x, _| x.checked_mul(scale)),
         _ => checked(one, out, nulls, kept, |x, _| {
             x.div_euclid(step).checked_mul(step)
         }),
     }
+}
+
+/// The Monday of the week that `day`, counted from Thursday 1970-01-01, is in.
+fn monday(day: i64) -> i64 {
+    day - (day + 3).rem_euclid(7)
 }
 
 /// Whether `op` holds of two values in this order.

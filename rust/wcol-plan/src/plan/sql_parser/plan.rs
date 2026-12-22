@@ -864,11 +864,16 @@ impl<'q, 'a> Columns<'q, 'a> {
         let field = match field.to_ascii_lowercase().as_str() {
             "year" => DateField::Year,
             "month" => DateField::Month,
+            "week" => DateField::Week,
             "day" => DateField::Day,
             "hour" => DateField::Hour,
             "minute" => DateField::Minute,
             "second" => DateField::Second,
-            _ => return Err(PlanError::Unsupported("a date field but year to second")),
+            _ => {
+                return Err(PlanError::Unsupported(
+                    "a date field but year to second and week",
+                ))
+            }
         };
         let column = self.resolve(value)?;
         let ticks = match self.print(column) {

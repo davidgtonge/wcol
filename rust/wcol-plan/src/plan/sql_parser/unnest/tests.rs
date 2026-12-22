@@ -124,11 +124,11 @@ fn groups_the_rows_of_an_intersect_or_except_by_their_sides() {
         (
             "SELECT k FROM t GROUP BY k",
             "EXCEPT",
-            "SELECT k FROM t WHERE a = 2 GROUP BY k HAVING SUM(v) IS NULL",
+            "SELECT k FROM t WHERE a = 2 GROUP BY k HAVING SUM(v) > 1",
             left_alone,
             [
                 "SELECT k, 0 AS \"#side\" FROM t GROUP BY k, 2",
-                "SELECT k, 1 AS \"#side\" FROM t WHERE a = 2 GROUP BY k, 2 HAVING SUM(v) IS NULL",
+                "SELECT k, 1 AS \"#side\" FROM t WHERE a = 2 GROUP BY k, 2 HAVING SUM(v) > 1",
             ],
         ),
     ] {

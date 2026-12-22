@@ -57,6 +57,7 @@
 {"id":"F45b","error":"Invalid Input Error: Option 'g' (global replace) is only valid for regexp_replace"}
 {"id":"F45c","ordered":true,"rows":[[4],[7],[8]]}
 {"id":"F48b","ordered":true,"rows":[[1],[2],[4],[5],[6],[7],[8]]}
+{"id":"F48c","ordered":true,"rows":[[1,1,1],[2,2,0],[3,0,0],[4,1,1],[5,2,0],[6,1,1],[7,1,0],[8,2,0]]}
 {"id":"F49b","ordered":true,"rows":[["",1],["Banana",1],["cherry pie",1],["naïve café",1],["word",3],["Äpfel",1]]}
 {"id":"F50","rows":[[1703]]}
 {"id":"F51","rows":[[10409]]}
@@ -158,6 +159,8 @@
 {"id":"E426","ordered":true,"rows":[[1,2.5,3,2],[2,null,null,null],[3,7.5,2,8],[4,10,5,10],[5,null,null,null],[6,15,4,15],[7,17.5,0,18],[8,2.5,3,2]]}
 {"id":"E427","ordered":true,"rows":[[1,"apple:a","a10"],[2,"Banana:b",null],[3,null,"a30"],[4,null,null],[5,":b",null],[6,"apple:c","c60"],[7,null,null],[8,"naïve café:a","a10"]]}
 {"id":"E428","ordered":true,"rows":[[1,"1.5"],[2,"2.5"],[3,null],[4,"0.0"],[5,"nan"],[6,"1e+300"],[7,"-1.0"],[8,"2.5"]]}
+{"id":"E429","ordered":true,"rows":[[1,1,1,"2019-12-30 00:00:00","2019-12-30 00:00:00"],[2,1,52,"1969-12-29 00:00:00","1999-12-27 00:00:00"]]}
+{"id":"E430","ordered":true,"rows":[["1999-12-27 00:00:00",1],["2019-12-30 00:00:00",1]]}
 {"id":"E431","ordered":true,"rows":[["a","many",50],["b","none",2],["c",null,60],[null,null,110]]}
 {"id":"E432","ordered":true,"rows":[["",0,"",1],["Banana",6,"BANANA",1],["apple",5,"APPLE",2],["cherry pie",10,"CHERRY PIE",1],["naïve café",10,"NAÏVE CAFÉ",1],["Äpfel",5,"ÄPFEL",1],[null,null,null,1]]}
 {"id":"E433","ordered":true,"rows":[["a:3:50","apple-naïve café"],["c:1:60","apple-apple"],[null,"-Banana"],[null,"cherry pie-Äpfel"]]}
@@ -170,6 +173,10 @@
 {"id":"E440","rows":[["none","none",null]]}
 {"id":"E441","ordered":true,"rows":[[1,493,493],[10,23234,88929],[100,10836,410576]]}
 {"id":"E442","rows":[["a",4,1],["b",3,2],["c",2,3]]}
+{"id":"E461","ordered":true,"rows":[[1,0.3,1,10,1.25,0,0,0.3,10],[2,0.7,2.01,30,null,0,0,0.5,null],[3,1,3.01,40,3.75,null,null,0.8,30],[4,1.4,4.02,50,5,0,0,1,40],[5,1.8,5.02,60,null,0,0,1.3,null],[6,2.1,6.03,80,7.5,7,1.4,1.5,60],[7,2.4,7.03,90,8.75,-4,-0.7,1.8,70],[8,2.8,8.04,100,1.25,0,0,2,10]]}
+{"id":"E462","ordered":true,"rows":[["a",16.7,0,10,0,6,4.2,6.94],["b",null,0.1,null,null,4,2.4,4.05],["c",60,2.5,10,100,3,2.1,3.47],[null,55,-1.2,20,100,6,3.8,6.37]]}
+{"id":"E463","ordered":true,"rows":[[1,0.4],[2,0.7],[3,1.1],[4,1.4],[5,1.8],[6,2.1],[7,2.5],[8,2.8]]}
+{"id":"E464","ordered":true,"rows":[["a",0.6],["b",0.35],["c",0.3],[null,0.55]]}
 {"id":"A01","rows":[[500000]]}
 {"id":"A02","rows":[[6,7,8]]}
 {"id":"A03","rows":[[500000]]}
@@ -315,6 +322,16 @@
 {"id":"J07","rows":[[4,1,4],[5,1,5],[6,1,6],[7,1,7],[8,1,8]]}
 {"id":"J08","rows":[[1,10,11],[8,10,11],[3,30,31],[4,40,41],[6,60,61],[7,70,71]]}
 {"id":"J09","rows":[[1,null,3],[2,null,3],[3,2,3],[3,5,3],[4,null,3],[5,null,3],[6,null,3],[7,null,3],[8,null,3]]}
+{"id":"J10","rows":[[1,null,"a",null],[2,null,"b",null],[3,null,"a",null],[4,3,null,null],[5,null,"b",null],[6,null,"c",null],[7,6,null,"apple"],[8,null,"a",null],[null,1,null,"apple"],[null,2,null,"Banana"],[null,4,null,"cherry pie"],[null,5,null,""],[null,7,null,"Äpfel"],[null,8,null,"naïve café"]]}
+{"id":"J11","rows":[[1,null],[2,null],[3,1],[4,null],[5,2],[6,null],[7,null],[8,1],[8,3],[null,4],[null,5],[null,6],[null,7],[null,8]]}
+{"id":"J12","rows":[[1,8],[2,5],[3,8],[4,7],[null,6]]}
+{"id":"J13","rows":[[1,null,null,0],[2,null,null,0]]}
+{"id":"J14","rows":[[null,null,1,"apple"],[null,null,2,"Banana"]]}
+{"id":"J15","rows":[["both",2,3,2],["left",1,1,0],["right",2,0,2]]}
+{"id":"J16","rows":[[1,1,10,null,null,null],[2,1,0,null,null,null],[3,1,30,null,null,null],[4,1,40,4,2,40],[null,null,null,5,2,0],[null,null,null,6,2,60],[null,null,null,7,2,70],[null,null,null,8,2,10]]}
+{"id":"J17","rows":[[1,1,10,10],[1,2,10,10],[1,5,10,10],[1,8,10,10],[2,null,0,10],[3,3,30,30],[4,4,40,40],[5,null,0,10],[6,6,60,60],[7,7,70,70],[8,1,10,10],[8,2,10,10],[8,5,10,10],[8,8,10,10]]}
+{"id":"J18","rows":[[8,1,"a"],[null,2,"b"],[3,3,"a"],[4,4,null],[null,5,"b"],[6,6,"c"],[7,7,null],[8,8,"a"]]}
+{"id":"J19","rows":[["a",3,4],["b",0,2],["c",1,1],[null,2,2]]}
 {"id":"S05","rows":[[500000]]}
 {"id":"S06","rows":[[755]]}
 {"id":"S07","rows":[[16]]}
@@ -482,6 +499,14 @@
 {"id":"F408","rows":[[1]]}
 {"id":"F409","rows":[[1,0,0]]}
 {"id":"F410","ordered":true,"rows":[[1],[2]]}
+{"id":"F411","rows":[[485918,67148]]}
+{"id":"F412","ordered":true,"rows":[["Convent-мененщин скейтшоп Proskater.ru - звезды услуги у BS-book Proskater.ru, мире - Яндекс.Погода пр-т,",23445],["CIVIC F 223-96 (966)402-2013 (В3",17359],["Друговицы Бритни Спирс",9493],["пекельное :: которые предприятные",8196],["Convent-мененщин скейтшоп Proskater.ru - звезды услуги у BS-book Proskater.ru, мире - Яндекс.Погода",8175]]}
+{"id":"F413","rows":[[316892]]}
+{"id":"F414","ordered":true,"rows":[]}
+{"id":"F415","ordered":true,"rows":[]}
+{"id":"F416","ordered":true,"rows":[[2,"b"],[5,"b"],[6,"c"]]}
+{"id":"F417","ordered":true,"rows":[[4],[5],[6],[7],[8]]}
+{"id":"F418","ordered":true,"rows":[[1,"a"],[2,"b"],[3,"a"],[4,null],[5,"b"],[7,null],[8,"a"]]}
 {"id":"F93","error":"Binder Error: Cannot compare values of type VARCHAR and type INTEGER_LITERAL - an explicit cast is required"}
 {"id":"P07b","rows":[[99.525,"def"]]}
 {"id":"P10b","rows":[[100,-99.45230102539062,98.98346963218356,90]]}
@@ -589,6 +614,33 @@
 {"id":"S317","ordered":true,"rows":[[1],[3],[8]]}
 {"id":"S318","ordered":true,"rows":[[1],[2],[3],[4],[5],[6],[7],[8]]}
 {"id":"S319","rows":[["a",2],["c",1],[null,2]]}
+{"id":"S320","ordered":true,"rows":[[1,1,10],[2,0,null],[3,1,10],[4,0,null],[5,0,null],[6,1,60],[7,0,null],[8,1,10]]}
+{"id":"S321","ordered":true,"rows":[[3,30]]}
+{"id":"S322","ordered":true,"rows":[[1,3,0],[null,1,20]]}
+{"id":"S323","rows":[["a",1,2,3,1],["a",null,1,3,0],["b",0,2,2,1],["c",1,1,1,1],[null,0,1,null,0],[null,1,1,null,0]]}
+{"id":"S324","rows":[["a",1,2],["a",null,2],["b",0,1],["c",1,1]]}
+{"id":"S325","rows":[["a",2,30,1],["b",2,null,0]]}
+{"id":"S326","rows":[[1,2]]}
+{"id":"S327","error":"Invalid Input Error: More than one row returned by a subquery used as an expression - scalar subqueries can only return a single row."}
+{"id":"S328","ordered":true,"rows":[[1],[3],[6],[8]]}
+{"id":"S329","ordered":true,"rows":[[2],[4],[5],[7]]}
+{"id":"S330","ordered":true,"rows":[[1],[2],[3]]}
+{"id":"S331","ordered":true,"rows":[[1],[8]]}
+{"id":"S332","ordered":true,"rows":[[1],[2],[4],[5],[6],[7]]}
+{"id":"S333","ordered":true,"rows":[[1],[2],[3],[4],[5]]}
+{"id":"S334","rows":[["a",1,10,2],["a",null,30,1],["b",0,null,1],["c",1,60,1],[null,0,70,1],[null,1,40,1]]}
+{"id":"S335","rows":[[1,2],[2,0],[3,1],[4,0],[5,4],[6,5],[7,4],[8,6]]}
+{"id":"S336","ordered":true,"rows":[["a",10,1,0],["b",null,2,0],["a",30,3,1],[null,40,4,2],["c",60,6,3],[null,70,7,4]]}
+{"id":"S337","ordered":true,"rows":[["a",3]]}
+{"id":"S338","ordered":true,"rows":[["b",2],["c",1],[null,2]]}
+{"id":"S339","ordered":true,"rows":[["a",3],["b",2],[null,2]]}
+{"id":"S340","ordered":true,"rows":[["a",3,10],["b",2,-1],["c",1,60],[null,2,-1]]}
+{"id":"S341","ordered":true,"rows":[[1],[8]]}
+{"id":"S342","ordered":true,"rows":[[4],[7]]}
+{"id":"S343","ordered":true,"rows":[[0,4,110],[1,3,100]]}
+{"id":"S349","rows":[[1],[2]]}
+{"id":"S350","ordered":true,"rows":[[1,8],[2,null],[3,null],[4,null],[5,null],[6,null],[7,null],[8,null]]}
+{"id":"S351","ordered":true,"rows":[["a",5],["c",1],[null,2]]}
 {"id":"S120","rows":[[5]]}
 {"id":"S121","error":"Binder Error: Missing ASOF JOIN inequality"}
 {"id":"S122","error":"Parser Error: syntax error at or near \"ON\""}

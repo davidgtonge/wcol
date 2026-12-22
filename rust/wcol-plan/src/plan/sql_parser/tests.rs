@@ -694,8 +694,8 @@ fn pattern_operators_are_calls() {
         ("a GLOB '*x'", "~~~", false),
         ("a SIMILAR TO 'x'", "regexp_full_match", false),
         ("a NOT SIMILAR TO 'x'", "regexp_full_match", true),
-        ("a ~ 'x'", "regexp_full_match", false),
-        ("a!~'x'", "regexp_full_match", true),
+        ("a ~ 'x'", "regexp_matches", false),
+        ("a!~'x'", "regexp_matches", true),
     ] {
         let sql = format!("SELECT COUNT(*) FROM t WHERE {sql}");
         let where_ = parse_sql_v0(&sql).unwrap().where_.unwrap();
@@ -994,11 +994,21 @@ fn parse_joins() {
         };
         assert_eq!((join.kind, join.left.alias), (kind, None));
     }
+    // A RIGHT JOIN is a LEFT one, its sides swapped.
+    let swapped = joined("SELECT x FROM u LEFT JOIN t a ON t.k = u.k");
+    for word in ["RIGHT", "RIGHT OUTER"] {
+        let sql = format!("SELECT x FROM t a {word} JOIN u ON t.k = u.k");
+        let Source::Join(join) = parse_sql_v0(&sql).unwrap().from.source else {
+            panic!("{sql}: not a join");
+        };
+        assert_eq!(*join, swapped, "{sql}");
+    }
+    let join = joined("SELECT x FROM t a FULL JOIN u ON t.k = u.k");
+    assert_eq!(join.kind, JoinKind::Full);
+    assert_eq!(join.left.alias, Some(Ident("a")));
     let join = joined("SELECT x FROM t INNER JOIN u ON t.k = u.k INNER JOIN v ON v.k = t.k");
     assert!(matches!(join.left.source, Source::Join(_)));
     for (sql, refusal) in [
-        ("SELECT x FROM t RIGHT JOIN u ON t.k = u.k", "RIGHT JOIN"),
-        ("SELECT x FROM t FULL JOIN u ON t.k = u.k", "FULL JOIN"),
         ("SELECT x FROM t CROSS JOIN u", "CROSS JOIN"),
         ("SELECT x FROM t NATURAL JOIN u", "NATURAL JOIN"),
         ("SELECT x FROM t ASOF JOIN u ON t.k >= u.k", "ASOF JOIN"),

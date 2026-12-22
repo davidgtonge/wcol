@@ -131,13 +131,26 @@ pub struct Joined<'a> {
 }
 
 /// Which rows a join keeps: `Inner` the pairs of a match, `Left` those and every left row of
-/// none, `Semi` each left row of a match, once, `Anti` each left row of none.
+/// none, `Full` those of `Left` and every right row of none, `Semi` each left row of a match,
+/// once, `Anti` each left row of none. A RIGHT JOIN is a LEFT one, its sides swapped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JoinKind {
     Inner,
     Left,
+    Full,
     Semi,
     Anti,
+}
+
+impl JoinKind {
+    /// Whether it keeps rows with the columns of its left side NULL, and of its right.
+    pub fn pads(self) -> [bool; 2] {
+        match self {
+            Self::Inner | Self::Semi | Self::Anti => [false, false],
+            Self::Left => [false, true],
+            Self::Full => [true, true],
+        }
+    }
 }
 
 /// The rows of queries, their columns matched by position and named as the first names them.

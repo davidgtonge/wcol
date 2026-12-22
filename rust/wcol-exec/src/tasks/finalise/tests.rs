@@ -206,7 +206,7 @@ fn a_damaged_finaliser_program_is_refused() {
         GroupValue::Apply(Apply {
             op: ValueOp::Round,
             left: Operand::Aggregate(0),
-            right: Operand::Int(-1),
+            right: Operand::Float(1f64.to_bits()),
         }),
     ];
     for computed in past {

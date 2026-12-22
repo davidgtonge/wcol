@@ -29,7 +29,8 @@ pub enum Answer {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Value {
     Int(i64),
-    /// A finite float: its magnitude, printed exactly, and its sign.
+    /// A finite float: its magnitude, printed exactly and with an exponent, as DuckDB reads a
+    /// DOUBLE and no DECIMAL, and its sign.
     Float {
         text: String,
         negative: bool,
@@ -40,7 +41,7 @@ pub enum Value {
 
 impl Value {
     pub fn float(value: f64) -> Option<Self> {
-        let text = format!("{:?}", value.abs());
+        let text = format!("{:e}", value.abs());
         let negative = value.is_sign_negative();
         value.is_finite().then_some(Self::Float { text, negative })
     }
@@ -117,7 +118,17 @@ pub fn subquery<'a>(
         ),
         err => err,
     })?;
-    let padded = |name| pads(outermost, id, name);
+    // A JOIN reads a table on each side. One that pads this side reads what it computes from a
+    // step's table ([`computes`]), and a FULL one the rows it keeps: a filter in the WHERE would
+    // drop the other side's rows of no match, and one in the ON keep the rows it fails.
+    let apart = |name| {
+        let joins = joined(outermost, id, name);
+        let padded = joins.iter().any(|(_, padded)| *padded);
+        let full = joins.iter().any(|(kind, _)| *kind == JoinKind::Full);
+        padded && computes(&query)
+            || full && query.where_.is_some()
+            || !joins.is_empty() && query.from.table().is_none()
+    };
     let (nesting, written) = match stands {
         Found::Value { listed: true } => (Nesting::Listed, written),
         Found::Value { listed: false } => (Nesting::Value, written),
@@ -125,9 +136,7 @@ pub fn subquery<'a>(
             let (first, count) = (operands[0].id, operands.len());
             (Nesting::Operand { first, count }, written)
         }
-        Found::Table { name, .. } if merges(&query) && !(computes(&query) && padded(name)) => {
-            (Nesting::Merged, written)
-        }
+        Found::Table { name, .. } if merges(&query) && !apart(name) => (Nesting::Merged, written),
         Found::Table { columns, .. } => (Nesting::Table, renamed(&query, written, columns)?),
     };
     // IN reads a set: a query of one column's rows, none grouped or cut, gives each value once,
@@ -239,19 +248,26 @@ fn find<'s, 'a>(
     None
 }
 
-/// Whether a LEFT JOIN in `query`, or in a query in it, reads as its right side nested query `id`,
-/// or a WITH's query by the `name` of that one.
-fn pads(query: &Written<'_>, id: usize, name: Option<Ident<'_>>) -> bool {
+/// How the JOINs in `query`, and in the queries in it, read nested query `id`, or a WITH's query
+/// by the `name` of that one: each one's kind, and whether it pads that side ([`JoinKind::pads`]).
+fn joined(query: &Written<'_>, id: usize, name: Option<Ident<'_>>) -> Vec<(JoinKind, bool)> {
     let of_it = |source: &Source<'_>| match source {
         Source::Nested { id: own, .. } => *own == id,
         Source::Named(own) => name.is_some_and(|name| same_name(*own, name)),
         _ => false,
     };
-    matches!(&query.from.source, Source::Join(join)
-        if join.kind == JoinKind::Left && of_it(&join.right.source))
-        || nested(query)
-            .into_iter()
-            .any(|nested| pads(nested, id, name))
+    let own = match &query.from.source {
+        Source::Join(join) => (join.kind.pads().into_iter())
+            .zip([&join.left, &join.right])
+            .filter(|(_, side)| of_it(&side.source))
+            .map(|(padded, _)| (join.kind, padded))
+            .collect(),
+        _ => Vec::new(),
+    };
+    let nested = nested(query).into_iter();
+    own.into_iter()
+        .chain(nested.flat_map(|nested| joined(nested, id, name)))
+        .collect()
 }
 
 /// [`inline`] of `query`, where the queries of WITHs around it, `outer`, are in scope: a later
@@ -382,19 +398,19 @@ impl<'a> Side<'a> {
     }
 }
 
-/// Whether `query`, lowered, is merged into its reader: not where it groups its rows, keeps
-/// some of them or computes windows over them, which would not be what the reader asked: its
-/// filter would run first; nor a join, which its reader does not join again. A step writes
-/// such a query's rows as a table first ([`Nesting::Table`]).
+/// Whether `query`, lowered, is merged into its reader, a join too: not where it groups its rows,
+/// keeps some of them or computes windows over them, which would not be what the reader asked:
+/// its filter would run first. A step writes such a query's rows as a table first
+/// ([`Nesting::Table`]).
 fn merges(query: &Query<'_>) -> bool {
     let windowed = query.select.iter().any(|item| has_window(&item.expr));
     let cut = query.limit.is_some() || query.offset.is_some();
-    !grouped(query) && !windowed && !cut && query.from.table().is_some()
+    !grouped(query) && !windowed && !cut
 }
 
-/// Whether `query` selects anything but plain columns. A LEFT JOIN gives such a value of its right
-/// side as NULL in a left row of no match, where the same expression of that row's NULLs may not
-/// be: a constant, a COALESCE. So its reader reads it from a step's table.
+/// Whether `query` selects anything but plain columns. A JOIN that pads it gives such a value as
+/// NULL in a row of no match, where the same expression of that row's NULLs may not be: a
+/// constant, a COALESCE. So its reader reads it from a step's table.
 fn computes(query: &Query<'_>) -> bool {
     let plain = |item: &SelectItem<'_>| matches!(item.expr, Expr::Star | Expr::Ident(_));
     !query.select.iter().all(plain)
@@ -738,6 +754,26 @@ mod tests {
         }
         let left = format!("SELECT r.k FROM ({computed}) l LEFT JOIN hits r ON l.k = r.k");
         assert_eq!(nesting(&left), Nesting::Merged);
+    }
+
+    /// Either side of a FULL JOIN is so read, and one with a filter too, which neither its WHERE
+    /// nor its ON would apply to that side's rows alone.
+    #[test]
+    fn a_full_join_reads_a_filtered_side_from_a_step() {
+        for (side, step) in [
+            ("SELECT k FROM hits", Nesting::Merged),
+            ("SELECT k, 1 AS n FROM hits", Nesting::Table),
+            ("SELECT k FROM hits WHERE n > 1", Nesting::Table),
+        ] {
+            for sql in [
+                format!("SELECT l.k FROM ({side}) l FULL JOIN hits r ON l.k = r.k"),
+                format!("SELECT l.k FROM hits l FULL JOIN ({side}) r ON l.k = r.k"),
+            ] {
+                let written = parse_sql_v0(&sql).unwrap();
+                let inlined = subquery(&written, 0, &[]).unwrap().unwrap();
+                assert_eq!(inlined.nesting, step, "{sql}");
+            }
+        }
     }
 
     /// Of a subquery's own rows IN takes the ones it keeps or groups as it keeps them; one that

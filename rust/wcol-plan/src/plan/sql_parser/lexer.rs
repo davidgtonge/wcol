@@ -29,7 +29,7 @@ pub(super) enum TokKind {
     Le,
     Gt,
     Ge,
-    /// `~`, and `!~` its negation: DuckDB's regular expression matching the whole text.
+    /// `~`, and `!~` its negation: a regular expression found anywhere in the text.
     Tilde,
     NotTilde,
 

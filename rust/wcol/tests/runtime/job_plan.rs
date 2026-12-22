@@ -2653,6 +2653,37 @@ fn a_threaded_run_fails_with_reads_in_flight() {
     }
 }
 
+/// A worker's panic ends the run with the panic's own message, as any task's error does, rather
+/// than leaving the other threads waiting on a task that never ends.
+#[test]
+fn a_panic_on_a_worker_fails_the_run_with_its_message() {
+    #[derive(Debug)]
+    struct Panics;
+    impl std::io::Write for Panics {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            panic!("the sink gave way")
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let file = fixture();
+    let sql = "SELECT d, COUNT(*) AS c, SUM(p) AS s FROM t GROUP BY d";
+    let JobPlan::Json { exec, .. } = json_job(&file, sql, 3, r#","hashReducers":2"#) else {
+        panic!("expected json");
+    };
+    for threads in thread_counts() {
+        match run_native(&exec, &[Source::Memory(&file)], threads, u64::MAX, |_| {
+            Panics
+        }) {
+            Err(NativeError::Task { error, .. }) => {
+                assert_eq!(error.as_str(), "panicked: the sink gave way", "{threads:?}")
+            }
+            other => panic!("{threads:?}: {other:?}"),
+        }
+    }
+}
+
 /// One row group of `rows` distinct `i64`s in column `v`, shuffled: big enough that edges
 /// carry more than a slot and spill runs take more than one read.
 fn big_fixture(rows: usize) -> Vec<u8> {

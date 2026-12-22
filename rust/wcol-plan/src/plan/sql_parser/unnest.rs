@@ -1,5 +1,6 @@
-//! A query as written, its joins, set operations, EXISTS and IN rewritten as what planning runs:
-//! fusion ([`super::fuse`]) where the queries they combine group one source by the keys they
+//! A query as written, rewritten as what planning runs, by each rewrite in turn ([`rewrite`]).
+//! Windows over groups or inside expressions are nested apart ([`super::split`], [`super::lift`]).
+//! Joins, set operations, EXISTS and IN become fusion ([`super::fuse`]) where the queries they combine group one source by the keys they
 //! are combined on; joins, set operations and EXISTS refused by name otherwise. A pure rewrite
 //! of the syntax tree, before [`super::inline`]. A WITH query no longer read is dropped, so that
 //! no step runs it, and the nested queries are numbered again, as the parser numbers them, which
@@ -8,12 +9,14 @@
 use super::fuse::{
     conjunction, conjuncts, fuse, names_key, null_where_absent, Branch, Keep, Nulls,
 };
-use super::inline::{children, grouped};
+use super::inline::grouped;
+use super::lift::lift;
 use super::lower::same_name;
-use super::walk::{nested_mut, visit_all, visit_mut};
+use super::split::split;
+use super::walk::{children, nested_mut, visit_all, visit_mut};
 use super::{
-    Expr, Ident, Join, JoinKind, Joined, Names, OrderItem, PlanError, Query, Scope, SelectItem,
-    SetOpKind, Source, Subquery, Written,
+    Expr, Ident, Join, JoinKind, Joined, Names, OrderItem, PlanError, Query, SelectItem, SetOpKind,
+    Source, Subquery, Written,
 };
 use wcol_predicate::CmpOp;
 
@@ -21,8 +24,8 @@ use wcol_predicate::CmpOp;
 /// which no rewrite reads through.
 type Ctes<'a> = Vec<(Ident<'a>, Option<Written<'a>>)>;
 
-/// `query` with each join, set operation, EXISTS and IN fused where it can be, else refused;
-/// the names of a fused join's columns kept in `names`.
+/// `query` with its windows nested apart, and each join, set operation, EXISTS and IN fused where
+/// it can be, else refused; the names of the columns it makes up kept in `names`.
 pub fn unnest<'a>(mut query: Written<'a>, names: &'a Names) -> Result<Written<'a>, PlanError> {
     rewrite(&mut query, &Vec::new(), names)?;
     loop {
@@ -36,12 +39,18 @@ pub fn unnest<'a>(mut query: Written<'a>, names: &'a Names) -> Result<Written<'a
     Ok(query)
 }
 
-/// [`unnest`] of `query`, the queries nested in it first, `outer` the WITH queries around it.
+/// [`unnest`] of `query`, `outer` the WITH queries around it: its windows nested apart, then the
+/// queries nested in it rewritten, those just made too, which the rest read.
 fn rewrite<'a>(
     query: &mut Written<'a>,
     outer: &Ctes<'a>,
     names: &'a Names,
 ) -> Result<(), PlanError> {
+    for windows_apart in [split, lift] {
+        if let Some(apart) = windows_apart(query, names) {
+            *query = apart;
+        }
+    }
     // A WITH query sees those before it, and the rest of `query` sees them all.
     let with = query.from.with.iter();
     let declared: Vec<_> = with.map(|cte| (cte.name, cte.columns.is_empty())).collect();
@@ -82,9 +91,9 @@ fn set_operation<'a>(query: &mut Written<'a>, ctes: &Ctes<'a>) -> Result<(), Pla
         .ok_or(PlanError::Unsupported(
             "an INTERSECT or EXCEPT but of grouped queries of one source that select their keys",
         ))?;
-    let wrapper = std::mem::replace(query, fused);
-    query.from.with = wrapper.from.with;
-    (query.order_by, query.offset, query.limit) = (wrapper.order_by, wrapper.offset, wrapper.limit);
+    // The set operation's own clauses, its WITH, ORDER BY and LIMIT, stay.
+    (query.select, query.from.source) = (fused.select, fused.from.source);
+    (query.where_, query.group_by, query.having) = (fused.where_, fused.group_by, fused.having);
     Ok(())
 }
 
@@ -99,7 +108,7 @@ fn join<'a>(query: &mut Written<'a>, ctes: &Ctes<'a>, names: &'a Names) -> Resul
         if item.expr == Expr::Star {
             return Err(PlanError::Unsupported("SELECT * of a JOIN"));
         }
-        item.alias = output_name(item);
+        item.alias = item.name();
     }
     if key_join(query, &join, ctes) {
         return Ok(());
@@ -167,7 +176,7 @@ fn join<'a>(query: &mut Written<'a>, ctes: &Ctes<'a>, names: &'a Names) -> Resul
     for ((side, items), given) in sides.zip(given) {
         for (item, given) in items.into_iter().zip(given) {
             let joined = names.add(format!("#{}", select.len()));
-            renamed.push((side, output_name(&item), given.then_some(joined)));
+            renamed.push((side, item.name(), given.then_some(joined)));
             select.push(SelectItem {
                 expr: item.expr,
                 alias: Some(joined),
@@ -271,7 +280,7 @@ fn semi_join<'a>(query: &mut Written<'a>, ctes: &Ctes<'a>) -> Result<(), PlanErr
         rest.where_ = conjunction(others.map(|(_, conjunct)| conjunct.clone()).collect());
         let mut uncut = rest.clone();
         (uncut.offset, uncut.limit, uncut.from.with) = (None, None, Vec::new());
-        let grouped = Branch::of(&uncut);
+        let grouped = Branch::of(uncut);
         let reads = grouped.is_none();
         let Some(left) = grouped.or_else(|| branch_read(&rest.from.source, ctes)) else {
             continue;
@@ -437,7 +446,7 @@ fn exists_branch<'a>(
         group_by: exprs,
         ..inner.clone()
     };
-    let branch = Branch::of(&grouped)?;
+    let branch = Branch::of(grouped)?;
     let keys = branch.keys.clone();
     Some((branch, keys))
 }
@@ -463,7 +472,9 @@ fn key_join<'a>(query: &mut Written<'a>, join: &Join<'a>, ctes: &Ctes<'a>) -> bo
         };
         let grouped_rows = branch_read(&rows.source, ctes).is_some();
         let unique = read.group_by == [item.expr.clone()] && !grouped_rows;
-        let column = output_name(item).filter(|_| unique && join.kind == JoinKind::Inner)?;
+        let column = item
+            .name()
+            .filter(|_| unique && join.kind == JoinKind::Inner)?;
         let is_key = move |expr: &Expr<'a>| {
             matches!(*expr, Expr::Qualified { table, column: own }
                 if same_name(table, name) && same_name(own, column))
@@ -472,7 +483,7 @@ fn key_join<'a>(query: &mut Written<'a>, join: &Join<'a>, ctes: &Ctes<'a>) -> bo
         let (_, key) = pairs
             .into_iter()
             .find(|(own, key)| is_key(own) && column_of(key, rows_name).is_some())?;
-        let mut keys = plain(vec![Expr::Ident(column)], side.source.clone());
+        let mut keys = Written::plain(vec![Expr::Ident(column)], side.source.clone());
         keys.alias = side.alias;
         Some((rows.clone(), (**key).clone(), keys, is_key))
     });
@@ -582,7 +593,7 @@ fn reduced<'a>(
     if !same_name(outer, read) {
         return None;
     }
-    let mut rows = plain(Vec::new(), query.from.source.clone());
+    let mut rows = Written::plain(Vec::new(), query.from.source.clone());
     (rows.alias, rows.where_) = (query.alias, conjunction(filter.to_vec()));
     let name = query.alias.unwrap_or(outer);
     let rows = grouped_by(
@@ -594,8 +605,8 @@ fn reduced<'a>(
     );
     let keys = grouped_by(inner.clone(), key.clone());
     let parts = vec![
-        (Branch::of(&rows)?, Keep::Present),
-        (Branch::of(&keys)?, Keep::Present),
+        (Branch::of(rows)?, Keep::Present),
+        (Branch::of(keys)?, Keep::Present),
     ];
     fuse(parts, Nulls::Unmatched).map(|(fused, _)| fused)
 }
@@ -609,27 +620,6 @@ fn grouped_by<'a>(mut query: Written<'a>, key: Expr<'a>) -> Written<'a> {
     (query.group_by, query.order_by) = (vec![key], Vec::new());
     (query.offset, query.limit) = (None, None);
     query
-}
-
-/// `SELECT exprs FROM source`.
-fn plain<'a>(exprs: Vec<Expr<'a>>, source: Source<'a>) -> Written<'a> {
-    Query {
-        distinct: false,
-        select: (exprs.into_iter())
-            .map(|expr| SelectItem { expr, alias: None })
-            .collect(),
-        from: Scope {
-            with: Vec::new(),
-            source,
-        },
-        alias: None,
-        where_: None,
-        group_by: Vec::new(),
-        having: None,
-        order_by: Vec::new(),
-        offset: None,
-        limit: None,
-    }
 }
 
 /// Whether `expr` holds a query of its own.
@@ -649,19 +639,32 @@ fn derived(query: Written<'_>) -> Source<'_> {
     }
 }
 
-/// `query` as a branch: itself, or the columns it selects by name of the grouped query it reads.
+/// `query` as a branch: itself, or the columns it selects by name of the grouped query it reads,
+/// in no order, as fusion reads them as a set.
 fn branch_through<'a>(query: &Written<'a>, ctes: &Ctes<'a>) -> Option<Branch<'a>> {
-    if let Some(branch) = Branch::of(query) {
+    if let Some(branch) = Branch::of(query.clone()) {
         return Some(branch);
     }
-    let clauses = query.where_.is_some() || !query.group_by.is_empty() || query.having.is_some();
-    let cut = query.limit.is_some() || query.offset.is_some();
-    if clauses || cut || query.distinct || !query.from.with.is_empty() {
+    let Query {
+        distinct,
+        select,
+        from,
+        alias,
+        where_,
+        group_by,
+        having,
+        order_by: _,
+        offset,
+        limit,
+    } = query;
+    let clauses = where_.is_some() || !group_by.is_empty() || having.is_some();
+    let cut = limit.is_some() || offset.is_some();
+    if clauses || cut || *distinct || !from.with.is_empty() {
         return None;
     }
-    let mut branch = branch_read(&query.from.source, ctes)?;
-    let name = query.alias.or(source_name(&query.from.source))?;
-    let select = (query.select.iter())
+    let mut branch = branch_read(&from.source, ctes)?;
+    let name = alias.or(source_name(&from.source))?;
+    let select = (select.iter())
         .map(|item| {
             let column = column_of(&item.expr, name)?;
             let expr = output_expr(&branch, column)?;
@@ -696,7 +699,7 @@ fn resolve<'s, 'a>(source: &'s Source<'a>, ctes: &'s Ctes<'a>) -> Option<&'s Wri
 /// The query `source` reads as a branch, for its reader to read in its place: `None` where the
 /// branch's own source would be another there ([`hidden`]).
 fn branch_read<'a>(source: &Source<'a>, ctes: &Ctes<'a>) -> Option<Branch<'a>> {
-    let branch = Branch::of(resolve(source, ctes)?)?;
+    let branch = Branch::of(resolve(source, ctes)?.clone())?;
     (!hidden(source, ctes)).then_some(branch)
 }
 
@@ -728,19 +731,9 @@ fn column_of<'a>(expr: &Expr<'a>, table: Ident<'a>) -> Option<Ident<'a>> {
     }
 }
 
-/// The name a SELECT item answers to, if any.
-fn output_name<'a>(item: &SelectItem<'a>) -> Option<Ident<'a>> {
-    match (item.alias, &item.expr) {
-        (Some(alias), _) => Some(alias),
-        (None, Expr::Ident(name) | Expr::Qualified { column: name, .. }) => Some(*name),
-        _ => None,
-    }
-}
-
 /// The expression `branch` selects as `column`.
 fn output_expr<'a>(branch: &Branch<'a>, column: Ident<'a>) -> Option<Expr<'a>> {
-    let named =
-        |item: &&SelectItem<'a>| output_name(item).is_some_and(|own| same_name(own, column));
+    let named = |item: &&SelectItem<'a>| item.name().is_some_and(|own| same_name(own, column));
     branch
         .select
         .iter()

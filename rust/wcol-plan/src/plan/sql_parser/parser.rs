@@ -10,7 +10,8 @@ const MAX_SQL_BYTES: usize = 64 * 1024;
 const MAX_EXPR_DEPTH: u16 = 64;
 const MAX_EXPR_NODES: u16 = 1024;
 /// Queries a statement nests at most, subqueries, CTEs and derived tables: each may run as a
-/// graph of its own before the query that reads it, and each is a level of nesting.
+/// graph of its own before the query that reads it, and each is a level of nesting, or three
+/// once its windows are nested apart ([`super::unnest`]).
 const MAX_NESTED: usize = 16;
 
 pub(super) struct Parser<'a> {
@@ -20,11 +21,10 @@ pub(super) struct Parser<'a> {
     nodes: u16,
     /// Nested queries closed so far, each [`Subquery::id`] the count before it.
     subqueries: usize,
-    names: &'a Names,
 }
 
 impl<'a> Parser<'a> {
-    pub(super) fn new(input: &'a str, names: &'a Names) -> PResult<Self> {
+    pub(super) fn new(input: &'a str) -> PResult<Self> {
         if input.len() > MAX_SQL_BYTES {
             return Err(ParseError {
                 msg: "sql is longer than 64 KiB",
@@ -39,7 +39,6 @@ impl<'a> Parser<'a> {
             depth: 0,
             nodes: 0,
             subqueries: 0,
-            names,
         })
     }
 
@@ -116,9 +115,7 @@ impl<'a> Parser<'a> {
                 break;
             }
         }
-        let names = self.names;
-        let query = super::split::split(query, names, || self.close())?;
-        super::lift::lift(query, names, || self.close())
+        Ok(query)
     }
 
     /// `select [INTERSECT select ...]`.
@@ -183,17 +180,11 @@ impl<'a> Parser<'a> {
         Ok(Query {
             distinct,
             select,
-            from: Scope {
-                with: Vec::new(),
-                source,
-            },
             alias,
             where_,
             group_by,
             having,
-            order_by: Vec::new(),
-            offset: None,
-            limit: None,
+            ..Written::plain(Vec::new(), source)
         })
     }
 
@@ -1118,24 +1109,8 @@ impl<'a> Parser<'a> {
 
 /// `left op right`, read as `SELECT * FROM (left op right)`.
 fn set_operation<'a>(op: SetOpKind, left: Written<'a>, right: Written<'a>) -> Written<'a> {
-    Query {
-        distinct: false,
-        select: vec![SelectItem {
-            expr: Expr::Star,
-            alias: None,
-        }],
-        from: Scope {
-            with: Vec::new(),
-            source: Source::SetOp(Box::new(SetOp { op, left, right })),
-        },
-        alias: None,
-        where_: None,
-        group_by: Vec::new(),
-        having: None,
-        order_by: Vec::new(),
-        offset: None,
-        limit: None,
-    }
+    let source = Source::SetOp(Box::new(SetOp { op, left, right }));
+    Written::plain(vec![Expr::Star], source)
 }
 
 /// The value of string literal `lex`, quotes and all: the text between them, with each `''`

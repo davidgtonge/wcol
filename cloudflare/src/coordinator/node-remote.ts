@@ -8,7 +8,6 @@ import { createLimiter } from "../../../src/runtime/concurrency.ts";
 import { COORDINATOR_SLOT, isHashReducer } from "../../../src/runtime/coordinator/execution-graph.ts";
 import type { GraphPlan } from "../../../src/runtime/coordinator/job-replay.ts";
 import {
-  NO_FAILURE,
   type GraphRemote,
   type PreparedTask,
   type RunnableTask,
@@ -246,7 +245,7 @@ export function createNodeRemote(context: NodeRemoteContext): GraphRemote {
       output.attach(handle.body);
       return {
         ...calls,
-        failure: NO_FAILURE,
+        failure: Promise.resolve(null),
         seal: async () => {
           await seal();
           return null;
@@ -262,7 +261,7 @@ export function createNodeRemote(context: NodeRemoteContext): GraphRemote {
     );
     return {
       ...calls,
-      failure: written.then(() => NO_FAILURE, (error: unknown) => error),
+      failure: written.then(() => null, (error: unknown) => ({ error })),
       seal: async () => {
         await seal();
         return await written;

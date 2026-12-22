@@ -59,9 +59,10 @@ start = time.perf_counter()
 convert = "COPY (FROM read_csv('hits.csv')) TO 'again.parquet' (COMPRESSION snappy)"
 subprocess.run(["duckdb", "-c", "SET threads = 4", "-c", convert], check=True)
 print(f"duckdb converts csv to parquet in {(time.perf_counter() - start) * 1000:.0f} ms")
-# Convert by WCOL's own writer: a query that keeps rows by a LIMIT runs first and writes a table.
-NUMBERS = "WatchID, EventTime, EventDate, CounterID, RegionID, UserID, AdvEngineID, ResolutionWidth"
-steps = f"SELECT COUNT(*) AS c FROM (SELECT {NUMBERS}, SearchPhrase FROM hits LIMIT 1000000000) t"
-for source in ("csv", "parquet"):
-    took, answer = run("wcol", f"hits.{source}", steps)
-    print(f"wcol writes nine columns of {source} as a table and counts it: {took * 1000:.0f} ms {answer}")
+# Convert by WCOL's own writer, which has no TIMESTAMP: a query that keeps rows by a LIMIT runs
+# first and writes a table.
+with open("hits.csv") as file:
+    columns = [name.strip().strip('"') for name in file.readline().split(",")]
+kept = ", ".join(name for name in columns if not name.endswith("EventTime"))
+took, answer = run("wcol", "hits.csv", f"SELECT COUNT(*) AS c FROM (SELECT {kept} FROM hits LIMIT 1000000000) t")
+print(f"wcol converts all but three columns and counts the table in {took * 1000:.0f} ms: {answer}")

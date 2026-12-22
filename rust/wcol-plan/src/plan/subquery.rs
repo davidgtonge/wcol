@@ -216,11 +216,6 @@ fn plan_nested(
     }
     let (mut exec, plan, columns) =
         plan_logical_job(planned, &objects, config.max_nodes, batch_rows, &config)?;
-    if nesting == Nesting::Table && matches!(exec, ExecutionPlan::Footer(_)) {
-        return Err(refused(
-            "a CTE or derived table the footer answers, which writes no table",
-        ));
-    }
     shift_sources(&mut exec, places.start)?;
     Ok((exec, plan, columns))
 }

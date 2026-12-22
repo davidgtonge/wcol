@@ -225,11 +225,6 @@ try {
       console.log(JSON.stringify({ label, status: "json-too-large", wallMs: Date.now() - started }));
       continue;
     }
-    if (OUTPUT_PARQUET && /footer-only answer has no Parquet export/.test(message)) {
-      // An answer read from the footer alone has no rows to export; JSON output runs it.
-      console.log(JSON.stringify({ label, status: "footer-only", wallMs: Date.now() - started }));
-      continue;
-    }
     if (posted.status !== 200 && posted.status !== 202) {
       failures.push(`${label}: ${posted.status} ${message}`);
       console.log(JSON.stringify({ label, status: posted.status, error: message, wallMs: Date.now() - started }));

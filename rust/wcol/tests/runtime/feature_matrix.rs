@@ -97,9 +97,8 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
     ),
     ("NULLS FIRST and NULLS LAST", &["O11", "O12"]),
     (
-        "a CTE or derived table the footer answers, which writes no table to read, or of no \
-         rows, which has no row group to scan",
-        &["S65", "S70"],
+        "a CTE or derived table of no rows, which has no row group to scan",
+        &["S65"],
     ),
     (
         "joins, set operations, PIVOT, UNNEST, recursive CTEs, EXISTS and correlated subqueries",

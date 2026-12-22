@@ -129,13 +129,10 @@ pub fn window_task_steps(
     steps
 }
 
-/// A row root's Parquet file for a Parquet `sink`, of columns `ids`: a scanned or computed one
-/// as `catalog` types it, a window's as its function makes it, each named as the result column
-/// in `results` it is, if any, else as `catalog` names it. The catalog types a computed column
-/// by its integer alone, so one that prints another way, as `DATE_TRUNC` does, is refused here.
+/// A row root's Parquet file for a Parquet `sink`, of the result columns `results`
+/// ([`row_export`]).
 pub fn row_file(
     sink: Sink,
-    ids: &[u32],
     catalog: &[CatalogColumn],
     windows: &[Window],
     results: &[ResultColumn],
@@ -143,25 +140,36 @@ pub fn row_file(
     let Sink::Parquet { row_group_rows } = sink else {
         return Ok(None);
     };
-    let columns = ids.iter().map(|&id| {
-        let column = match windows.iter().find(|window| window.column == id) {
-            Some(window) => window_export(window, catalog),
-            None => export_column(id, catalog)?,
-        };
-        let result = results.iter().find(|result| result.column == id);
-        if let Some(result) = result {
-            exports_date(&result.name, result.print)?;
-        }
-        let name = result.map_or(column.name, |result| result.name.clone());
-        Ok(ExportColumn { name, ..column })
-    });
     Ok(Some(CoordinatorStep::Parquet {
         target_row_group_rows: row_group_rows,
-        columns: columns.collect::<WcolResult<_>>()?,
+        columns: row_export(catalog, windows, results)?,
     }))
 }
 
-/// The Parquet column of `window`, which [`row_file`] names: a rank or count is INT64, an
+/// The Parquet column of each of a row query's result columns `results`, under its name: a
+/// scanned or computed one as `catalog` types it, a window's as its function makes it. The
+/// catalog types a computed column by its integer alone, so one that prints another way, as
+/// `DATE_TRUNC` does, is refused here.
+pub fn row_export(
+    catalog: &[CatalogColumn],
+    windows: &[Window],
+    results: &[ResultColumn],
+) -> WcolResult<Vec<ExportColumn>> {
+    let columns = results.iter().map(|result| {
+        exports_date(&result.name, result.print)?;
+        let column = match (windows.iter()).find(|window| window.column == result.column) {
+            Some(window) => window_export(window, catalog),
+            None => export_column(result.column, catalog)?,
+        };
+        Ok(ExportColumn {
+            name: result.name.clone(),
+            ..column
+        })
+    });
+    columns.collect()
+}
+
+/// The Parquet column of `window`, which [`row_export`] names: a rank or count is INT64, an
 /// integer SUM too, other SUMs and AVG are DOUBLE, and a SUM or AVG of no value is NULL. A
 /// LAG or LEAD is its column's type, NULL past its partition.
 fn window_export(window: &Window, catalog: &[CatalogColumn]) -> ExportColumn {

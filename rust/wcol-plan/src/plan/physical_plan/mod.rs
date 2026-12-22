@@ -179,7 +179,12 @@ pub fn lower_to_physical(
     }
 
     check(logical)?;
-    if let Some(values) = metadata_answer(logical, metadata)? {
+    // An export writes files, which only tasks do.
+    let answer = match config.parquet_row_group_rows {
+        None => metadata_answer(logical, metadata)?,
+        Some(_) => None,
+    };
+    if let Some(values) = answer {
         let computed = logical.aggregate().map(|agg| agg.computed.clone());
         return Ok(WcolPhysicalPlan::Footer {
             values,

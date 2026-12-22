@@ -17,6 +17,7 @@ use crate::program::compute::{
 };
 use crate::program::stream_program::{encode_catalog, plan_header, PlanCursor, OP_SCAN};
 use crate::program::types::{AggExpr, AggKind, ClaimUnit, SortKey};
+use crate::tasks::finalise::coordinator::{push_export_columns, read_export_columns, ExportColumn};
 use crate::tasks::scan::program::ingest::{IngestGroup, IngestGroupChunk};
 use crate::tasks::scan::program::scanner::{
     chunk_columns, groups_footer, Dictionaries, ScanFooter, ScannerSettings, Unscannable,
@@ -27,7 +28,7 @@ use wcol_data::catalog::CatalogColumn;
 use wcol_data::error::{WcolError, WcolResult};
 use wcol_predicate::{Literal, Predicate};
 
-const SCAN_WIRE_VERSION: u8 = 4;
+const SCAN_WIRE_VERSION: u8 = 5;
 
 /// What one scan reads: its object, its row groups' chunks, the settings it was
 /// sized with, and the units of work it may claim.
@@ -204,8 +205,13 @@ fn output_bytes(output: &ScanOutput) -> usize {
                 }
                 RowSend::Hash { keys, .. } => vec_bytes(keys),
                 RowSend::Parquet {
-                    partition_columns, ..
-                } => vec_bytes(partition_columns),
+                    columns,
+                    partition_columns,
+                    ..
+                } => {
+                    let names = columns.iter().map(|column| column.name.len());
+                    vec_bytes(columns) + names.sum::<usize>() + vec_bytes(partition_columns)
+                }
             };
             vec_bytes(&rows.columns) + top_k + send
         }
@@ -326,9 +332,11 @@ pub enum RowSend {
     /// Row frames to `partitions` tasks, one port each: a row goes to the partition its key of
     /// columns `keys` hashes to, as the aggregate's exchange sends that key's group.
     Hash { keys: Vec<u32>, partitions: u32 },
-    /// Parquet written here, on port 0. Non-empty `partition_columns` writes a file per value.
+    /// Parquet written here, on port 0, its file's `columns` the output's, in order. Non-empty
+    /// `partition_columns` writes a file per value.
     Parquet {
         row_group_rows: u32,
+        columns: Vec<ExportColumn>,
         partition_columns: Vec<u32>,
     },
     /// Kept here for a k-means model, sending nothing: the host then runs its rounds over them
@@ -535,10 +543,12 @@ pub(crate) fn encode_output(output: &ScanOutput, out: &mut Vec<u8>) {
                 }
                 RowSend::Parquet {
                     row_group_rows,
+                    columns,
                     partition_columns,
                 } => {
                     out.push(2);
                     push_u32(out, *row_group_rows);
+                    push_export_columns(out, columns);
                     push_u32_list(out, partition_columns);
                 }
                 RowSend::Hash { keys, partitions } => {
@@ -591,6 +601,7 @@ pub(crate) fn decode_output(cur: &mut &[u8]) -> Result<ScanOutput, LogicalWireEr
                 },
                 2 => RowSend::Parquet {
                     row_group_rows: read_u32(cur)?,
+                    columns: read_export_columns(cur)?,
                     partition_columns: read_list(cur, read_u32)?,
                 },
                 4 => RowSend::Hash {

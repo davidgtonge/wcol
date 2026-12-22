@@ -19,6 +19,7 @@ use wcol_data::catalog::{ColumnKind, TimeUnit};
 
 mod case;
 mod compare;
+mod day;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Column<'a> {
@@ -652,6 +653,7 @@ impl<'q, 'a> Columns<'q, 'a> {
                 }
                 return self.concat(expr);
             }
+            Expr::Cast { expr, to } if to.0.eq_ignore_ascii_case("date") => return self.day(expr),
             Expr::Cast { expr, to } => ColumnExpr::Cast {
                 column: self.number(expr)?,
                 to: cast_to(*to).ok_or(PlanError::Unsupported(
@@ -933,8 +935,8 @@ impl<'q, 'a> Columns<'q, 'a> {
 
     /// How column `id` prints: a table's as its type does; the start of a date or time as
     /// the TIMESTAMP DuckDB's `DATE_TRUNC` gives, in its input's unit or a DATE's seconds; a
-    /// `CASE` as its values, which print alike but for an always NULL one; any other computed
-    /// column plain.
+    /// TIMESTAMP cast to a DATE as that; a `CASE` as its values, which print alike but for an
+    /// always NULL one; any other computed column plain.
     fn print(&self, id: u32) -> Print {
         if let Some(column) = self.table.get(id as usize) {
             return column.print;
@@ -948,6 +950,10 @@ impl<'q, 'a> Columns<'q, 'a> {
                 },
                 print => print,
             },
+            Some(ColumnExpr::Cast {
+                to: CastTo::Date(_),
+                ..
+            }) => Print::Date,
             Some(ColumnExpr::Case {
                 branches,
                 otherwise,
@@ -985,7 +991,7 @@ fn casts_to_text(Ident(to): Ident<'_>) -> bool {
         .any(|name| to.eq_ignore_ascii_case(name))
 }
 
-fn cast_to(Ident(to): Ident<'_>) -> Option<CastTo> {
+pub(super) fn cast_to(Ident(to): Ident<'_>) -> Option<CastTo> {
     match to.to_ascii_lowercase().as_str() {
         "integer" | "int" | "int4" | "signed" => Some(CastTo::Int32),
         "bigint" | "int8" | "long" => Some(CastTo::Int64),
@@ -3418,7 +3424,8 @@ mod tests {
     }
 
     /// What the finaliser cannot compute as DuckDB does is refused: text, rounding to tens, a
-    /// column neither grouped nor aggregated, and CASE over aggregates.
+    /// column neither grouped nor aggregated, and CASE over aggregates, which a job computes as
+    /// a row query over a step's groups ([`super::super::over_groups`]).
     #[test]
     fn an_expression_over_aggregates_it_cannot_compute_is_refused() {
         for sql in [

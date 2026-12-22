@@ -58,7 +58,6 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
     ),
     ("hash and abs", &["E34", "E42"]),
     ("CASE in its simple form", &["E24"]),
-    ("CASE over aggregates", &["S106"]),
     (
         "aggregates WCOL lacks, FILTER, and SUM or AVG of DISTINCT",
         &[
@@ -110,19 +109,9 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
         &["F12", "F12b", "F31", "F31b", "F31c", "F31d"],
     ),
     (
-        "randomized ClickBench queries of scalar expressions alone: || over aggregates, and a \
-         float in CASE",
-        &["Rb074"],
-    ),
-    (
         "randomized ClickBench queries that read a CTE or derived table that groups or limits its \
          rows (multi-stage aggregation), besides scalar expressions",
-        &["Ra032", "Ra057", "Rb042", "Rb099"],
-    ),
-    (
-        "randomized ClickBench queries with windows beside another gap (|| or an expression over \
-         aggregates), besides the above",
-        &["Ra033", "Rb044"],
+        &["Ra032", "Rb042"],
     ),
     (
         "randomized ClickBench queries with joins, or IN, EXISTS or scalar subqueries, \
@@ -143,8 +132,7 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
         "randomized ClickBench queries, Rc001 on, with a FULL or CROSS JOIN, a JOIN of a JOIN, \
          or a JOIN beside another gap",
         &[
-            "Rc007", "Rc086", "Rd034", "Rd048", "Rd095", "Re002", "Re013", "Re057", "Re077",
-            "Re083", "Re088",
+            "Rc007", "Rc086", "Rd048", "Rd095", "Re002", "Re077", "Re083", "Re088",
         ],
     ),
     (
@@ -160,24 +148,22 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
         "randomized ClickBench queries, Rc001 on, with a correlated subquery, or an \
          EXISTS but correlated on one equality",
         &[
-            "Rc036", "Rc044", "Rc046", "Rc052", "Rc065", "Rc068", "Rc096", "Rd007", "Rd012",
-            "Rd018", "Rd029", "Rd037", "Rd065", "Rd074", "Rd085", "Rd090", "Re014", "Re025",
-            "Re030", "Re041", "Re055", "Re064", "Re082", "Re086", "Re089", "Re095",
+            "Rc044", "Rc046", "Rc052", "Rc065", "Rc068", "Rc096", "Rd007", "Rd012", "Rd018",
+            "Rd029", "Rd037", "Rd065", "Rd074", "Rd085", "Rd090", "Re014", "Re030", "Re041",
+            "Re055", "Re064", "Re082", "Re086", "Re089", "Re095",
         ],
     ),
     (
         "randomized ClickBench queries, Rc001 on, with an expression WCOL does not compute, \
          or a CTE or derived table that holds a TIMESTAMP",
-        &[
-            "Rc002", "Rc074", "Rd005", "Rd020", "Rd046", "Rd066", "Re010", "Re015", "Re080",
-            "Re092", "Re093",
-        ],
+        &["Rc002", "Rd005", "Rd020", "Re010"],
     ),
     (
         "a CTE that holds the average of a DECIMAL, a DOUBLE of its integers, which no Parquet \
          type names",
         &["T411"],
     ),
+    ("a float cast to text", &["E428"]),
 ];
 
 /// Cases of pages a build decodes only with one of `wcol-parquet`'s codec features, a known gap

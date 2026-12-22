@@ -9,6 +9,7 @@ use serde_json::Value;
 use wcol_data::catalog::{Logical, TimeUnit};
 
 use crate::plan::distributed::ParquetOutputPolicy;
+use crate::plan::output_plan::OutputLayout;
 use crate::plan::sql_parser::{inline, parse_statement, KMeansOptions, Names, Statement};
 
 /// One object. A prefix, a glob, and a list are not a source.
@@ -50,6 +51,8 @@ pub enum JobRequest {
         bucket: String,
         prefix: String,
         partition_by: Vec<String>,
+        /// The files the job asks for; `None` leaves them to the planner.
+        layout: Option<OutputLayout>,
         target_file_bytes: u64,
         target_row_group_rows: u32,
     },
@@ -236,6 +239,12 @@ fn parse_parquet(
             .collect::<Result<Vec<_>, _>>()?,
         Some(_) => return Err("partitionBy must be an array of column names".into()),
     };
+    let layout = match optional_string(output.get("layout"), "output.layout")?.as_deref() {
+        None => None,
+        Some("single-file" | "single_file") => Some(OutputLayout::SingleFile),
+        Some("partitioned") => Some(OutputLayout::Partitioned),
+        Some(_) => return Err("output.layout must be single-file or partitioned".into()),
+    };
     let defaults = ParquetOutputPolicy::default();
     let target_file_bytes = optional_u64(output.get("targetFileBytes"), "targetFileBytes")?
         .unwrap_or(defaults.target_file_bytes);
@@ -254,6 +263,7 @@ fn parse_parquet(
         bucket,
         prefix,
         partition_by,
+        layout,
         target_file_bytes,
         target_row_group_rows,
     })
@@ -386,7 +396,7 @@ fn required_string(value: &Value, name: &str) -> Result<String, String> {
         .ok_or_else(|| format!("output.{name} is required"))
 }
 
-fn optional_u64(value: Option<&Value>, name: &str) -> Result<Option<u64>, String> {
+pub(crate) fn optional_u64(value: Option<&Value>, name: &str) -> Result<Option<u64>, String> {
     match value {
         None | Some(Value::Null) => Ok(None),
         Some(Value::Number(number)) => number
@@ -430,6 +440,21 @@ mod tests {
         assert!(parse_job_request(r#"{"sources":{"a":{"bucket":"b","key":"a"},"c":{"bucket":"b","key":"c"}},"sql":"select 1","output":{"format":"json"}}"#).is_err());
         assert!(parse_job_request(r#"{"sources":{"hits":{"bucket":"in","key":"hits/*"}},"output":{"format":"parquet","bucket":"out","prefix":"hits/"}}"#).is_err());
         assert!(parse_job_request(r#"{"output":{"format":"concat","bucket":"out","key":"merged.parquet"},"inputs":[{"bucket":"out","key":"a.parquet"}]}"#).is_err());
+    }
+
+    #[test]
+    fn a_layout_it_does_not_know_is_rejected() {
+        let body = |layout: &str| {
+            hits().replace(
+                r#""bucket": "out""#,
+                &format!(r#""bucket": "out", "layout": {layout}"#),
+            )
+        };
+        assert!(parse_job_request(&body(r#""single-file""#)).is_ok());
+        for wrong in [r#""one-file""#, "1"] {
+            let err = parse_job_request(&body(wrong)).unwrap_err();
+            assert!(err.contains("output.layout"), "{err}");
+        }
     }
 
     #[test]

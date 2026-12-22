@@ -26,7 +26,7 @@ cd cloudflare && npx wrangler deploy --dry-run --config wrangler.node.toml && np
 The reducer container app uses the `durable_object` scheduling policy: nothing is provisioned until a reducer object starts its container, and the object destroys it once its output is read. Wrangler accepts no `max_instances` or `instance_type` for such an app, so the app has no instance cap of its own. What bounds containers:
 
 - `WCOL_MAX_REDUCERS` (`wrangler.toml`, 128): no job asks for more reducers, so no job starts more containers.
-- `WCOL_MAX_CONTAINER_INSTANCE` (`standard-3`): the largest instance a job may ask for.
+- `WCOL_MAX_CONTAINER_INSTANCE` (`standard-3`): the largest instance a job may ask for. As with every limit here, a value WCOL cannot read fails each job with a `500` that names the setting, rather than falling back to the default.
 - The account's Containers limits, for jobs that run at once.
 - `WCOL_API_TOKEN`: without it nobody can start a job.
 

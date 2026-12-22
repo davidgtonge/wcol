@@ -1,6 +1,6 @@
 use super::super::{plan_query, Body, Column, OutputSource, WcolLogicalPlan};
 use super::*;
-use crate::plan::sql_parser::{parse_sql_v0, FrameBound, OutputItem};
+use crate::plan::sql_parser::{parse_sql_v0, unnest, FrameBound, OutputItem};
 
 /// `a` and `b` integers, `t` text, `d` a DATE.
 fn columns() -> Vec<Column<'static>> {
@@ -20,7 +20,8 @@ fn columns() -> Vec<Column<'static>> {
 }
 
 fn plan(sql: &str) -> Result<(WcolLogicalPlan, Vec<OutputItem>), PlanError> {
-    plan_query(&parse_sql_v0(sql).unwrap(), &columns())
+    let query = unnest(parse_sql_v0(sql).unwrap(), Box::leak(Box::default()))?;
+    plan_query(&query, &columns())
 }
 
 fn refusal(sql: &str) -> &'static str {

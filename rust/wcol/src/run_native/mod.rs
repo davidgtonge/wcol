@@ -6,7 +6,7 @@
 //!
 //! - **A task runs until blocked:** it applies its completions, moves its edges' buffers,
 //!   steps, takes any offered read or spill op, and moves buffers again, while any of that made
-//!   progress (Workers' idle rule, `runAdvance` in `stream-pool.ts`).
+//!   progress (Workers' idle rule, `run` in `stream-pool.ts`).
 //! - **A run that cannot go on fails:** when no task is runnable or running and no I/O is
 //!   outstanding, but tasks are unfinished, it is [`NativeError::Stalled`], with what each
 //!   task waits on.

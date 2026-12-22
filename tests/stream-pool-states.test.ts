@@ -273,26 +273,42 @@ describe("a pool that is closed", () => {
     assert.deepEqual(script.calls, ["step", "free"]);
   });
 
-  test("with a read in flight: the bytes are dropped when they land", async () => {
-    for (const land of ["before the free", "after it"]) {
+  test("with a read in flight: the bytes are dropped, whether they land before the free or after", async () => {
+    for (const freedFirst of [false, true]) {
       const reading = held<Uint8Array>();
+      const yielding = held();
       const { pool, script } = open(
         { outputs: 1 },
         (wasm, n) => {
           if (n === 0) wasm.offerRead({ ticket: 5, source: 2, offset: 64, length: 4 });
           return RUNNABLE;
         },
-        { readAt: () => reading.promise },
+        // The loop's yield is what the free waits for.
+        { readAt: () => reading.promise, yieldToEventLoop: () => yielding.promise },
       );
-      await turns(3);
-      const closing = pool.close();
-      if (land === "after it") await closing;
-      reading.resolve(new Uint8Array(4));
-      await closing;
       await turns(2);
-      assert.equal(script.calls.includes("read 5"), false, land);
-      assert.equal(pool.stats().profile.reads, 1);
+      const closing = pool.close();
+      if (freedFirst) yielding.resolve();
+      await turns(2);
+      assert.equal(freed(script), freedFirst ? 1 : 0);
+      reading.resolve(new Uint8Array(4));
+      await turns(2);
+      yielding.resolve();
+      await closing;
+      assert.deepEqual(script.calls, ["step", "step", "free"]);
+      assert.equal(pool.stats().profile.readBytes, 4);
     }
+  });
+
+  test("a stream used later touches no freed session, and is told of a later abort", async () => {
+    const { pool } = open({ outputs: 1 }, (wasm) => wasm.finish());
+    await pool.finished;
+    await pool.close();
+    const reading = pool.outputStreams[0]!.getReader().read();
+    await turn();
+    const stop = new Error("stop");
+    pool.abort(stop);
+    assert.equal(await fate(reading), stop);
   });
 });
 
@@ -335,6 +351,18 @@ describe("a resident graph", () => {
     assert.equal(script.steps(), steps + 1);
     script.response.push(1);
     assert.deepEqual(await pool.request(2, none), new Uint8Array([1]));
+    await pool.close();
+  });
+
+  test("is not stepped again for what woke it while it loaded", async () => {
+    const { pool, script } = open(
+      { outputs: 1, resident: true },
+      (_, n) => (n < 16 ? PROGRESS | RUNNABLE : PARKED),
+      { yieldToEventLoop: async () => pool.wake() },
+    );
+    await pool.ready;
+    await turns(3);
+    assert.equal(script.steps(), 17);
     await pool.close();
   });
 
@@ -400,17 +428,15 @@ describe("the step loop", () => {
   });
 
   test("a wake while it yields makes it run again", async () => {
-    let woken = false;
-    const opened = open({ outputs: 1 }, () => RUNNABLE, {
+    const { pool, script } = open({ outputs: 1 }, () => RUNNABLE, {
       yieldToEventLoop: async () => {
-        if (!woken) opened.pool.wake();
-        woken = true;
+        if (script.steps() === 1) pool.wake();
         await turn();
       },
     });
     await turns(6);
-    assert.equal(opened.script.steps(), 2);
-    await opened.pool.close();
+    assert.equal(script.steps(), 2);
+    await pool.close();
   });
 
   test("a run that got somewhere is followed by another", async () => {
@@ -464,6 +490,17 @@ describe("the step loop", () => {
     });
     await pool.finished;
     assert.equal(script.steps(), 5);
+    await pool.close();
+  });
+
+  test("a wake between a run being queued and its start queues no second", async () => {
+    const { pool, script } = open({ outputs: 1 }, () => RUNNABLE);
+    await turns(3);
+    pool.wake();
+    await Promise.resolve();
+    pool.wake();
+    await turns(3);
+    assert.equal(script.steps(), 2);
     await pool.close();
   });
 
@@ -544,11 +581,16 @@ describe("a pool's inputs", () => {
   });
 });
 
-test("idle time is counted against what the pool waited on", async () => {
-  const wait = () => new Promise<void>((resolve) => setTimeout(resolve, 30));
+test("idle time is counted against what the pool waited on", async (t) => {
+  let clock = 1000;
+  t.mock.method(performance, "now", () => clock);
+  /** Let the pool come to rest, and time go by. */
+  const rest = async (ms: number) => {
+    await turns(4);
+    clock += ms;
+  };
   const reading = held<Uint8Array>();
-  // It waits on its read, then on its output's reader, then on its input.
-  const { pool, script } = open(
+  const { pool } = open(
     { inputs: 1, outputs: 1 },
     (wasm, n) => {
       if (n === 0) wasm.offerRead({ ticket: 1, source: 0, offset: 0, length: 4 });
@@ -557,19 +599,16 @@ test("idle time is counted against what the pool waited on", async () => {
     },
     { readAt: () => reading.promise },
   );
-  await wait();
+  await rest(30);
   reading.resolve(new Uint8Array(4));
-  await wait();
-  const output = pool.outputStreams[0]!.getReader();
-  await output.read();
-  await wait();
+  await rest(40);
+  await pool.outputStreams[0]!.getReader().read();
+  await rest(50);
   pool.sealInput(0);
   await pool.finished;
-  const { steps, profile } = pool.stats();
-  assert.equal(steps, script.steps());
-  for (const waited of [profile.idleReadMs, profile.idleOutputMs, profile.idleInputMs, profile.readBusyMs]) {
-    assert.ok(waited >= 15, JSON.stringify(profile));
-  }
+  const { profile } = pool.stats();
+  assert.deepEqual([profile.idleReadMs, profile.idleOutputMs, profile.idleInputMs], [30, 40, 50]);
   assert.deepEqual([profile.idleOutputPorts, profile.idleOutputExits], [1, 1]);
+  assert.deepEqual([profile.readMs, profile.readBusyMs], [30, 30]);
   await pool.close();
 });

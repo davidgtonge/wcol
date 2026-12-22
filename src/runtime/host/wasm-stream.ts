@@ -19,13 +19,12 @@ export interface PoolWasm {
     programLen: number,
     inputPorts: number,
     outputPorts: number,
-    inputKib: number,
-    outputKib: number,
     budgetShare: number,
   ): number;
   wcs_sp_close(handle: number): void;
   wcs_sp_step(handle: number, budget: number): number;
   wcs_sp_in_ptr(handle: number, port: number): number;
+  /** The bytes the host may write at `wcs_sp_in_ptr`: the port's slot size, or 0 while it is not free. */
   wcs_sp_in_free(handle: number, port: number): number;
   wcs_sp_in_commit(handle: number, port: number, length: number): number;
   wcs_sp_in_end(handle: number, port: number): number;

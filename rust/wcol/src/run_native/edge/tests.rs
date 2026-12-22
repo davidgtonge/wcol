@@ -64,7 +64,7 @@ fn an_edge_carries_a_stream_round_its_two_buffers() {
     let mut seen = std::collections::HashSet::new();
     let (mut fed, mut got) = (0, Vec::new());
     for _ in 0..200 {
-        if producer.input_free(0) == 1 {
+        if producer.input_free(0) > 0 {
             match stream.len() - fed {
                 0 => producer.input_end(0).map_or((), drop),
                 left => {

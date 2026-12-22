@@ -1,5 +1,4 @@
 import type { StreamRunStats } from "./wasm-stream.ts";
-import { INPUT_RINGS, OUTPUT_SLOTS, portKiB } from "./port-budget.ts";
 import { createStreamPool, type StreamPool } from "./stream-pool.ts";
 import { readResidentMemory } from "./resident-graph.ts";
 import type { RunStreamPoolOptions, WcolHost } from "./host-types.ts";
@@ -44,8 +43,6 @@ export async function runStreamPool(options: RunStreamPoolOptions): Promise<Stre
   const pool = createStreamPool({
     inputs: options.layout.inputs,
     outputs: options.layout.outputs,
-    inputSize: options.inputSizeKiB ?? portKiB(INPUT_RINGS, options.layout.inputs),
-    outputSize: options.outputSizeKiB ?? portKiB(OUTPUT_SLOTS, options.layout.outputs),
     wasm,
     residentMemoryLimitBytes: options.residentMemoryLimitBytes,
     graph: { program: options.plan, budgetShare: options.budgetShare },

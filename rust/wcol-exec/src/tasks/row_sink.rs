@@ -4,6 +4,7 @@
 //! so both write the same bytes for the same rows.
 
 use crate::kernels::range::{split_owned_batch, split_rows, RangePartitionPlan};
+use crate::tasks::finalise::coordinator::export_sink_columns;
 #[cfg(feature = "coordinator")]
 use crate::tasks::finalise::json::{JsonSink, ResultColumn};
 use crate::tasks::row_sink::partitioned::PartitionedParquetEncode;
@@ -11,7 +12,7 @@ use wcol_data::catalog::CatalogColumn;
 use wcol_data::error::WcolResult;
 use wcol_data::OwnedWcolBatch;
 use wcol_data::RowBatchWcsEgress;
-use wcol_parquet::{sink_columns, ParquetEncode, ParquetEncodeConfig, ParquetSinkColumn};
+use wcol_parquet::{ParquetEncode, ParquetEncodeConfig, ParquetSinkColumn};
 
 use crate::tasks::scan::combine::{route, RowHashes};
 use crate::tasks::scan::program::RowSend;
@@ -175,9 +176,10 @@ impl RowSink {
             },
             RowSend::Parquet {
                 row_group_rows,
+                columns: file,
                 partition_columns,
             } => {
-                let sink = sink_columns(catalog, columns)?;
+                let sink = export_sink_columns(file);
                 if partition_columns.is_empty() {
                     return Self::parquet(sink, *row_group_rows);
                 }

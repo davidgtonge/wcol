@@ -1,6 +1,7 @@
 use super::super::{plan_query, Body, Column, OutputSource, WcolLogicalPlan};
 use super::*;
 use crate::plan::sql_parser::{parse_sql_v0, unnest, FrameBound, OutputItem};
+use wcol_exec::program::compute::Value;
 
 /// `a` and `b` integers, `t` text, `d` a DATE.
 fn columns() -> Vec<Column<'static>> {
@@ -10,6 +11,7 @@ fn columns() -> Vec<Column<'static>> {
         integer: kind == ColumnKind::Number,
         float: false,
         print,
+        side: None,
     };
     vec![
         column("a", ColumnKind::Number, Print::Plain),
@@ -194,7 +196,6 @@ fn a_frame_ends_at_the_peers_by_default_and_as_written() {
 #[test]
 fn windows_it_does_not_compute_are_refused() {
     for sql in [
-        "SELECT min(a) OVER () FROM x",
         "SELECT count(DISTINCT a) OVER () FROM x",
         "SELECT ntile(4) OVER (ORDER BY a) FROM x",
     ] {
@@ -253,46 +254,113 @@ fn a_reader_does_not_merge_a_windowed_query() {
     );
 }
 
-/// LAG and LEAD read another row's value, a frame clause ignored; a MIN or MAX of the one row
-/// `k` before is LAG's `k`, and a SUM of it a frame. Text, a default or a negative offset are
-/// refused.
+/// LAG and LEAD read another row's value, a frame clause ignored, and a negative offset the
+/// other's.
 #[test]
-fn lag_lead_and_the_row_k_before_shift_a_column() {
+fn lag_and_lead_shift_a_column() {
     let shift = |over: &str| {
         let (logical, _) = plan(&format!("SELECT {over} FROM x")).unwrap();
         windows(&logical)[0].function
     };
-    let by = |column, by| WindowFunction::Shift { column, by };
+    let by = |column, by| WindowFunction::Shift {
+        column,
+        by,
+        default: None,
+    };
     assert_eq!(shift("lag(a) OVER (ORDER BY b)"), by(0, -1));
+    assert_eq!(shift("lag(a, -2) OVER (ORDER BY b)"), by(0, 2));
+    assert_eq!(shift("lag(d, 1) OVER (ORDER BY b)"), by(3, -1));
     assert_eq!(
         shift("lead(b, 3) OVER (PARTITION BY t ORDER BY a ROWS UNBOUNDED PRECEDING)"),
         by(1, 3)
     );
-    let before = "OVER (ORDER BY b ROWS BETWEEN 2 PRECEDING AND 2 PRECEDING)";
-    assert_eq!(shift(&format!("max(a) {before}")), by(0, -2));
-    assert_eq!(shift(&format!("min(a / 2) {before}")), by(6, -2));
-    let summed = WindowFunction::Aggregate {
-        kind: AggKind::Sum,
-        column: Some(0),
-        frame: Frame::Rows {
-            start: Some(-2),
-            end: Some(-2),
-        },
-    };
-    assert_eq!(shift(&format!("sum(a) {before}")), summed);
-    let not_a_number = "a window LAG or LEAD of a column that is not a plain number";
-    for sql in [
-        "SELECT lag(t) OVER (ORDER BY a) FROM x",
-        "SELECT lead(d) OVER (ORDER BY a) FROM x",
-        &format!("SELECT max(t) {before} FROM x"),
-    ] {
-        assert_eq!(refusal(sql), not_a_number, "{sql}");
+    for rows in ["b", "1.5"] {
+        assert_eq!(
+            refusal(&format!("SELECT lead(a, {rows}) OVER () FROM x")),
+            "a LAG or LEAD but of a whole number of rows"
+        );
     }
-    let offset = "a LAG or LEAD but of a whole number of rows, without a default";
-    assert_eq!(refusal("SELECT lag(a, 1, 0) OVER () FROM x"), offset);
-    assert_eq!(refusal("SELECT lead(a, b) OVER () FROM x"), offset);
+}
+
+/// FIRST_VALUE, LAST_VALUE, MIN and MAX read a row of their frame, which is SUM's: to the
+/// peers when ordered, else the partition, or as written. Their values print as their column's.
+/// Text is refused.
+#[test]
+fn a_value_of_a_frame_is_a_row_it_picks() {
+    let planned = |over: &str| {
+        let (logical, output) = plan(&format!("SELECT {over} FROM x")).unwrap();
+        (windows(&logical)[0].function, output[0].print)
+    };
+    let pick = |column, row, frame| WindowFunction::Pick { column, row, frame };
+    let plain = |function| (function, Print::Plain);
     assert_eq!(
-        refusal("SELECT max(a) OVER (ORDER BY b ROWS BETWEEN 2 PRECEDING AND 1 PRECEDING) FROM x"),
-        FUNCTIONS
+        planned("first_value(a) OVER (PARTITION BY t ORDER BY b)"),
+        plain(pick(0, Pick::First, Frame::Peers))
     );
+    let rows = |start, end| Frame::Rows { start, end };
+    let after = "ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING";
+    assert_eq!(
+        planned(&format!("last_value(a / 2) OVER (ORDER BY b {after})")),
+        plain(pick(6, Pick::Last, rows(Some(0), None)))
+    );
+    assert_eq!(
+        planned("max(a) OVER (ORDER BY b ROWS 6 PRECEDING)"),
+        plain(pick(0, Pick::Greatest, rows(Some(-6), Some(0))))
+    );
+    assert_eq!(
+        planned("min(d) OVER (PARTITION BY a)"),
+        (pick(3, Pick::Least, Frame::PARTITION), Print::Date)
+    );
+    for text in ["min(t)", "last_value(t)", "lag(t)"] {
+        assert_eq!(
+            refusal(&format!("SELECT {text} OVER (ORDER BY a) FROM x")),
+            "a window LAG, LEAD, FIRST_VALUE, LAST_VALUE, MIN or MAX of text",
+        );
+    }
+}
+
+/// A default is a column of its LAG's or LEAD's type, which the window reads too: an integer
+/// cast for a float, a date's text its days. One DuckDB would round, or cast between other
+/// types, is refused.
+#[test]
+fn a_shift_s_default_is_of_its_column_s_type() {
+    let planned = |shift: &str| {
+        let sql = format!("SELECT {shift} OVER (ORDER BY b) AS v FROM x");
+        let (logical, output) = plan(&sql).unwrap();
+        let window = windows(&logical)[0].clone();
+        let WindowFunction::Shift { default, .. } = window.function else {
+            panic!("{shift}: {window:?}");
+        };
+        assert!(window.inputs().any(|id| Some(id) == default), "{shift}");
+        let of = (logical.computed.iter())
+            .find(|column| Some(column.id) == default)
+            .map(|column| column.expr.clone());
+        (default, of, output[0].print)
+    };
+    assert_eq!(planned("lag(a, 1, b)"), (Some(1), None, Print::Plain));
+    assert_eq!(planned("lag(d, 1, d)"), (Some(3), None, Print::Date));
+    let int = |value| Some(ColumnExpr::Constant(Value::Int(value)));
+    assert_eq!(planned("lag(a, 1, -1)").1, int(-1));
+    assert_eq!(planned("lead(d, 1, '1970-01-03')").1, int(2));
+    let (_, of, _) = planned("lag(a / 2, 1, 0)");
+    assert!(matches!(
+        of,
+        Some(ColumnExpr::Cast {
+            to: CastTo::Float,
+            ..
+        })
+    ));
+    for default in [
+        "lag(a, 1, 0.5)",
+        "lag(a, 1, d)",
+        "lag(d, 1, a)",
+        "lag(a, 1, t)",
+    ] {
+        assert_eq!(
+            refusal(&format!("SELECT {default} OVER () FROM x")),
+            "a LAG or LEAD default of another type than its column",
+            "{default}"
+        );
+    }
+    assert!(plan("SELECT lag(d, 1, 5) OVER () FROM x").is_err());
 }

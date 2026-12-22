@@ -32,6 +32,23 @@ pub(crate) fn check_read(columns: &[u32], objects: &[(&str, &Plan)]) -> Result<(
     Ok(())
 }
 
+/// The column of `objects`, one table's, whose chunks take the fewest bytes, of those WCOL reads:
+/// what a scan that only counts rows reads.
+pub(crate) fn narrowest(objects: &[(&str, &Plan)]) -> Option<u32> {
+    let leaves = objects.first().map_or(0, |(_, footer)| footer.leaves.len());
+    let mut bytes = vec![0u64; leaves];
+    for chunk in objects.iter().flat_map(|(_, footer)| &footer.chunks) {
+        if let Some(bytes) = bytes.get_mut(chunk.leaf as usize) {
+            *bytes = bytes.saturating_add(chunk.pages.len);
+        }
+    }
+    (0u32..)
+        .zip(bytes)
+        .filter(|(column, _)| check_read(&[*column], objects).is_ok())
+        .min_by_key(|(_, bytes)| *bytes)
+        .map(|(column, _)| column)
+}
+
 /// Why WCOL does not read `leaf` as its file means it, if it does not. `fits` says whether its
 /// values lie below its physical type's sign bit; it is asked only of an unsigned integer as
 /// wide as its physical type.
@@ -130,13 +147,12 @@ fn logical(print: Print, physical: i32) -> Logical {
     }
 }
 
-/// The footer of a file a table step wrote of its result `columns`, each typed as it prints:
-/// the file holds their values, but says of a DATE alone what they mean, and of a TIMESTAMP in
-/// seconds none can.
+/// The footer of a file a table step wrote of its result `columns`, in order, each typed as it
+/// prints: the file holds their values, but says of a DATE alone what they mean, and of a
+/// TIMESTAMP in seconds none can.
 pub(crate) fn typed_step(mut footer: Plan, columns: &[ResultColumn]) -> Plan {
-    for leaf in &mut footer.leaves {
-        let written = columns.iter().find(|column| column.name == leaf.name);
-        if let Some(column) = written.filter(|column| column.print != Print::Plain) {
+    for (leaf, column) in footer.leaves.iter_mut().zip(columns) {
+        if column.print != Print::Plain {
             leaf.logical = logical(column.print, leaf.physical);
         }
     }

@@ -7,14 +7,15 @@
 //! and is refused where that cannot name its columns.
 
 use super::super::{AggFn, Expr, FrameBound, Window, WindowFrame};
-use super::{output_name, Columns, PlanError};
+use super::{column_literal, expr_to_literal, output_name, ColumnLiteral, Columns, PlanError};
 use wcol_data::catalog::ColumnKind;
-use wcol_exec::program::compute::Type;
-use wcol_exec::program::types::{self, AggKind, Frame, SortKey, SortTarget, WindowFunction};
+use wcol_exec::program::compute::{CastTo, ColumnExpr, Type};
+use wcol_exec::program::types::{self, AggKind, Frame, Pick, SortKey, SortTarget, WindowFunction};
 use wcol_exec::tasks::finalise::json::Print;
+use wcol_predicate::Literal;
 
 const FUNCTIONS: &str = "a window function other than ROW_NUMBER(), RANK(), DENSE_RANK(), LAG, \
-     LEAD, COUNT, SUM and AVG";
+     LEAD, FIRST_VALUE, LAST_VALUE, COUNT, SUM, AVG, MIN and MAX";
 
 /// `window`, in a row query of `cols`, as a column its rows gain: the caller numbers it, after
 /// every column the query computes.
@@ -22,33 +23,33 @@ pub(super) fn plan_window(
     window: &Window<'_>,
     cols: &mut Columns<'_, '_>,
 ) -> Result<types::Window, PlanError> {
-    let function = match (&window.function, one_row_before(window.frame)) {
-        // A LAG or LEAD takes no frame, as SQL ignores one.
-        (Expr::Call { name, args }, _) => match (name.0.to_ascii_lowercase().as_str(), &args[..]) {
+    let function = match &window.function {
+        // A rank, a LAG or a LEAD takes no frame, as SQL ignores one.
+        Expr::Call { name, args } => match (name.0.to_ascii_lowercase().as_str(), &args[..]) {
             ("row_number", []) => WindowFunction::RowNumber,
             ("rank", []) => WindowFunction::Rank,
             ("dense_rank", []) => WindowFunction::DenseRank,
-            ("lag", [arg, offset @ ..]) => shift(arg, -rows(offset)?, cols)?,
-            ("lead", [arg, offset @ ..]) => shift(arg, rows(offset)?, cols)?,
+            ("lag", [arg, rest @ ..]) => shift(arg, -1, rest, cols)?,
+            ("lead", [arg, rest @ ..]) => shift(arg, 1, rest, cols)?,
+            ("first_value", [arg]) => pick(arg, Pick::First, window, cols)?,
+            ("last_value", [arg]) => pick(arg, Pick::Last, window, cols)?,
             _ => return Err(PlanError::Unsupported(FUNCTIONS)),
         },
-        // A MIN or MAX of the one row `k` before is that row's value: LAG's.
-        (
-            Expr::Agg {
-                func: AggFn::Min | AggFn::Max,
-                distinct: false,
-                arg,
-            },
-            Some(k),
-        ) => shift(arg, -k, cols)?,
-        (
-            Expr::Agg {
-                func,
-                distinct: false,
-                arg,
-            },
-            _,
-        ) => {
+        Expr::Agg {
+            func: AggFn::Min,
+            distinct: false,
+            arg,
+        } => pick(arg, Pick::Least, window, cols)?,
+        Expr::Agg {
+            func: AggFn::Max,
+            distinct: false,
+            arg,
+        } => pick(arg, Pick::Greatest, window, cols)?,
+        Expr::Agg {
+            func,
+            distinct: false,
+            arg,
+        } => {
             let column = match arg.as_ref() {
                 Expr::Star => None,
                 arg => Some(cols.resolve(arg)?),
@@ -95,41 +96,92 @@ pub(super) fn plan_window(
     })
 }
 
-/// `arg`'s value `by` rows on, a plain number's.
-fn shift(arg: &Expr<'_>, by: i64, cols: &mut Columns<'_, '_>) -> Result<WindowFunction, PlanError> {
+/// LAG or LEAD of `arg`, `by` rows on for each row of its offset, if `rest` has one, and its
+/// default after it.
+fn shift(
+    arg: &Expr<'_>,
+    by: i64,
+    rest: &[Expr<'_>],
+    cols: &mut Columns<'_, '_>,
+) -> Result<WindowFunction, PlanError> {
+    let column = number(arg, cols)?;
+    let (rows, default) = match rest {
+        [] => (Some(1), None),
+        [rows] => (whole(rows), None),
+        [rows, default] => (whole(rows), Some(default_for(column, default, cols)?)),
+        _ => return Err(PlanError::Unsupported(FUNCTIONS)),
+    };
+    let by = (rows.and_then(|rows| rows.checked_mul(by))).ok_or(PlanError::Unsupported(
+        "a LAG or LEAD but of a whole number of rows",
+    ))?;
+    Ok(WindowFunction::Shift {
+        column,
+        by,
+        default,
+    })
+}
+
+/// `arg`'s value at one row of `window`'s frame.
+fn pick(
+    arg: &Expr<'_>,
+    row: Pick,
+    window: &Window<'_>,
+    cols: &mut Columns<'_, '_>,
+) -> Result<WindowFunction, PlanError> {
+    Ok(WindowFunction::Pick {
+        column: number(arg, cols)?,
+        row,
+        frame: frame(window.frame, !window.order.is_empty())?,
+    })
+}
+
+/// The column `arg` is, one of numbers: a date's or time's are of its units.
+fn number(arg: &Expr<'_>, cols: &mut Columns<'_, '_>) -> Result<u32, PlanError> {
     let column = cols.resolve(arg)?;
-    match cols.ty(column) {
-        Some(Type::Int | Type::Float) => Ok(WindowFunction::Shift { column, by }),
+    match cols.kind(column) {
+        Some(ColumnKind::Number) => Ok(column),
         _ => Err(PlanError::Unsupported(
-            "a window LAG or LEAD of a column that is not a plain number",
+            "a window LAG, LEAD, FIRST_VALUE, LAST_VALUE, MIN or MAX of text",
         )),
     }
 }
 
-/// A LAG's or LEAD's offset: 1 without one, else a whole number, and no default.
-fn rows(offset: &[Expr<'_>]) -> Result<i64, PlanError> {
-    match offset {
-        [] => Ok(1),
-        [Expr::Int(rows)] if *rows >= 0 => Ok(*rows),
-        _ => Err(PlanError::Unsupported(
-            "a LAG or LEAD but of a whole number of rows, without a default",
-        )),
-    }
-}
-
-/// `k` of a frame of the one row `k` before: `ROWS BETWEEN k PRECEDING AND k PRECEDING`.
-fn one_row_before(frame: Option<WindowFrame>) -> Option<i64> {
-    match frame? {
-        WindowFrame {
-            rows: true,
-            start: FrameBound::Preceding(start),
-            end: FrameBound::Preceding(end),
-        } if start == end => i64::try_from(start).ok(),
+/// The whole number `expr` is written as.
+fn whole(expr: &Expr<'_>) -> Option<i64> {
+    match expr_to_literal(expr)? {
+        Literal::Int(value) => Some(value),
         _ => None,
     }
 }
 
-/// The rows an aggregate's frame holds. Without a frame clause, as in SQL: to the row's last
+/// The column holding LAG's or LEAD's default `expr`, which DuckDB casts to the type of its
+/// `column`. A fraction for an integer column is refused: DuckDB rounds one.
+fn default_for(column: u32, expr: &Expr<'_>, cols: &mut Columns<'_, '_>) -> Result<u32, PlanError> {
+    const OTHER: PlanError =
+        PlanError::Unsupported("a LAG or LEAD default of another type than its column");
+    // A date's or time's text, or a DECIMAL's number, in the column's units.
+    if cols.print(column) != Print::Plain && expr_to_literal(expr).is_some() {
+        let ColumnLiteral::Scaled(literal) = column_literal(expr, column, cols)? else {
+            return Err(OTHER);
+        };
+        let units = literal.value().ok_or(OTHER)?;
+        return cols.resolve(&Expr::Int(units));
+    }
+    let default = cols.resolve(expr)?;
+    if cols.print(default) != cols.print(column) || cols.kind(default) != cols.kind(column) {
+        return Err(OTHER);
+    }
+    match (cols.ty(column), cols.ty(default)) {
+        (Some(Type::Float), Some(Type::Int)) => cols.add(ColumnExpr::Cast {
+            column: default,
+            to: CastTo::Float,
+        }),
+        (to, from) if to == from => Ok(default),
+        _ => Err(OTHER),
+    }
+}
+
+/// The rows a window's frame holds. Without a frame clause, as in SQL: to the row's last
 /// peer when the window is ordered, else the partition. A rank takes no frame.
 fn frame(frame: Option<WindowFrame>, ordered: bool) -> Result<Frame, PlanError> {
     use FrameBound::{CurrentRow, UnboundedFollowing, UnboundedPreceding};
@@ -177,6 +229,15 @@ fn offset(bound: FrameBound, unbounded: FrameBound) -> Result<Option<i64>, PlanE
 
 const FRAMES: &str = "a RANGE frame other than from the partition's first row to the current row \
                       or its last, or a GROUPS frame";
+
+/// How column `id` prints: one of `windows`' that takes another's values as that does, and any
+/// other of theirs plain.
+pub(super) fn print(id: u32, windows: &[types::Window], cols: &Columns<'_, '_>) -> Print {
+    match windows.iter().find(|window| window.column == id) {
+        Some(window) => (window.function.picks()).map_or(Print::Plain, |of| cols.print(of)),
+        None => cols.print(id),
+    }
+}
 
 /// `window`'s result column name, as DuckDB names it.
 pub(super) fn window_name(window: &Window<'_>) -> String {

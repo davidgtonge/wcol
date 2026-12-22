@@ -14,7 +14,7 @@
 
 use std::collections::BTreeSet;
 
-use crate::plan::column_types::check_read;
+use crate::plan::column_types::{check_read, narrowest};
 use crate::plan::execution_graph::{build_row_graph, row_root_program, ExecutionPlan, TaskWork};
 use crate::plan::logical::{Body, Limit, WcolLogicalPlan};
 use crate::plan::physical_plan::{PhysicalPlannerConfig, ROW_SCAN_EIGHTHS};
@@ -66,7 +66,8 @@ struct LateQuery {
     fetch: u64,
     /// The `SELECT` list's columns, each once, in order.
     projection: Vec<u32>,
-    /// Columns the filter and sort read.
+    /// Columns the pick reads: the filter's and sort's, or the narrowest where they name none, as a
+    /// scan finds its rows by a column's pages.
     narrow: Vec<u32>,
     row_id: u32,
 }
@@ -173,12 +174,17 @@ fn late_query<'a>(
     let footer = same_schema(objects)?;
     check_read(&logical.columns, objects)?;
     let row_id = footer.leaves.len() as u32;
-    let Some(query) = limited_rows(logical, row_id) else {
+    let Some(mut query) = limited_rows(logical, row_id) else {
         return Ok(None);
     };
     let table = Table::new(&logical.table, objects)?;
-    let late = worth_reading_late(&query, logical, &table, batch_rows, config)?;
-    Ok(late.then_some((query, table)))
+    if !worth_reading_late(&query, logical, &table, batch_rows, config)? {
+        return Ok(None);
+    }
+    if query.narrow.is_empty() {
+        query.narrow.extend(narrowest(objects));
+    }
+    Ok(Some((query, table)))
 }
 
 /// `project` of the rows that pass `filter`, scanning `read` too.

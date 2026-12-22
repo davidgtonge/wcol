@@ -318,6 +318,17 @@ fn readme_queries_parse_count() {
     assert_eq!(ok, README_QUERIES.len());
 }
 
+/// No rewrite touches a standard ClickBench query, so none takes a step more than it is written
+/// with.
+#[test]
+fn readme_queries_are_planned_as_written() {
+    let names = Box::leak(Box::<Names>::default());
+    for sql in README_QUERIES {
+        let written = parse_sql_v0(sql).unwrap();
+        assert_eq!(unnest(written.clone(), names), Ok(written), "{sql}");
+    }
+}
+
 #[test]
 fn parse_case_when() {
     let q = parse_sql_v0(
@@ -521,21 +532,73 @@ fn a_quoted_identifier_is_a_name_and_never_a_keyword() {
     }
 }
 
-/// A join, a set operation or a query of one row reaches no plan as written: it is refused by
-/// name ([`super::unnest`] rewrites those it can first).
+/// A set operation reaches no plan as written: it is refused by name ([`super::unnest`]
+/// rewrites those it can first). An INNER JOIN reads both its tables, each by its name.
 #[test]
-fn plans_no_join_as_written() {
-    for sql in [
-        "SELECT COUNT(*) FROM hits JOIN users ON hits.UserID = users.UserID",
-        "SELECT UserID FROM hits EXCEPT SELECT UserID FROM users",
-    ] {
-        let refused = inline(&parse_sql_v0(sql).unwrap(), &[]);
-        assert!(
-            matches!(refused, Err(PlanError::Unsupported(_))),
-            "{sql}: {refused:?}"
-        );
-    }
+fn plans_no_set_operation_as_written() {
+    let sql = "SELECT UserID FROM hits EXCEPT SELECT UserID FROM users";
+    let refused = inline(&parse_sql_v0(sql).unwrap(), &[]);
+    assert!(
+        matches!(refused, Err(PlanError::Unsupported(_))),
+        "{sql}: {refused:?}"
+    );
+    let sql = "SELECT COUNT(*) FROM hits h JOIN users ON h.UserID = users.UserID";
+    let (joined, _) = inline(&parse_sql_v0(sql).unwrap(), &[]).unwrap();
+    let sides = [
+        (Ident("hits"), Ident("h")),
+        (Ident("users"), Ident("users")),
+    ];
+    let Reads::Join(join) = &joined.from else {
+        panic!("{sql} reads {:?}", joined.from);
+    };
+    assert_eq!((join.kind, join.sides), (JoinKind::Inner, sides));
     assert!(parse_sql_v0("SELECT COUNT(*) FROM hits, users").is_err());
+}
+
+/// A LEFT, SEMI or ANTI JOIN keeps its kind. A merged side's own filter applies where the join
+/// keeps its rows: the right side's joins the ON, before rows pair, and the left side's the
+/// WHERE.
+#[test]
+fn a_join_keeps_its_kind_and_each_side_s_own_filter() {
+    for (word, kind) in [
+        ("LEFT", JoinKind::Left),
+        ("SEMI", JoinKind::Semi),
+        ("ANTI", JoinKind::Anti),
+    ] {
+        let sql = format!(
+            "SELECT a.x FROM (SELECT x, k FROM t WHERE x > 1) a {word} JOIN \
+             (SELECT k FROM u WHERE k < 5) b ON a.k = b.k WHERE a.x < 9"
+        );
+        let (joined, _) = inline(&parse_sql_v0(&sql).unwrap(), &[]).unwrap();
+        let Reads::Join(join) = &joined.from else {
+            panic!("{sql} reads {:?}", joined.from);
+        };
+        assert_eq!(join.kind, kind, "{sql}");
+        let printed = |expr: &Expr<'_>| format!("{expr:?}");
+        let (on, where_) = (printed(&join.on), printed(joined.where_.as_ref().unwrap()));
+        assert!(
+            on.contains("Int(5)") && !on.contains("Int(1)"),
+            "{sql}: ON {on}"
+        );
+        assert!(
+            where_.contains("Int(1)") && where_.contains("Int(9)"),
+            "{sql}: {where_}"
+        );
+        assert!(!where_.contains("Int(5)"), "{sql}: WHERE {where_}");
+    }
+}
+
+/// `IS NOT DISTINCT FROM` parses as its own comparison; `IS DISTINCT FROM` does not parse.
+#[test]
+fn is_not_distinct_from_parses() {
+    let query = parse_sql_v0("SELECT x FROM t WHERE a IS NOT DISTINCT FROM b + 1").unwrap();
+    assert!(
+        matches!(query.where_, Some(Expr::NotDistinct { ref right, .. })
+            if matches!(**right, Expr::Binary { .. })),
+        "{:?}",
+        query.where_
+    );
+    assert!(parse_sql_v0("SELECT x FROM t WHERE a IS DISTINCT FROM b").is_err());
 }
 
 #[test]
@@ -908,7 +971,7 @@ fn lifts_and_splits_name_as_many_columns_as_they_add() {
     assert_eq!(rewritten(&split), parse_sql_v0(&nested).unwrap());
 }
 
-/// A JOIN's sides keep their aliases, a RIGHT join its sides swapped; the words that go on with
+/// A JOIN's sides keep their aliases; the words that go on with
 /// a join alias nothing; other joins, USING and comma joins are refused by name.
 #[test]
 fn parse_joins() {
@@ -924,6 +987,13 @@ fn parse_joins() {
     assert_eq!(join.right.alias, Some(Ident("b")));
     let join = joined("SELECT x FROM t LEFT OUTER JOIN u ON t.k = u.k");
     assert_eq!((join.kind, join.left.alias), (JoinKind::Left, None));
+    for (word, kind) in [("SEMI", JoinKind::Semi), ("ANTI", JoinKind::Anti)] {
+        let sql = format!("SELECT x FROM t {word} JOIN u ON t.k = u.k");
+        let Source::Join(join) = parse_sql_v0(&sql).unwrap().from.source else {
+            panic!("{sql}: not a join");
+        };
+        assert_eq!((join.kind, join.left.alias), (kind, None));
+    }
     let join = joined("SELECT x FROM t INNER JOIN u ON t.k = u.k INNER JOIN v ON v.k = t.k");
     assert!(matches!(join.left.source, Source::Join(_)));
     for (sql, refusal) in [
@@ -931,8 +1001,6 @@ fn parse_joins() {
         ("SELECT x FROM t FULL JOIN u ON t.k = u.k", "FULL JOIN"),
         ("SELECT x FROM t CROSS JOIN u", "CROSS JOIN"),
         ("SELECT x FROM t NATURAL JOIN u", "NATURAL JOIN"),
-        ("SELECT x FROM t SEMI JOIN u ON t.k = u.k", "SEMI JOIN"),
-        ("SELECT x FROM t a ANTI JOIN u ON a.k = u.k", "ANTI JOIN"),
         ("SELECT x FROM t ASOF JOIN u ON t.k >= u.k", "ASOF JOIN"),
         ("SELECT x FROM t POSITIONAL JOIN u", "POSITIONAL JOIN"),
         ("SELECT x FROM t JOIN u USING (k)", "USING"),

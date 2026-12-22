@@ -40,6 +40,8 @@ fn a_reader_bounds_a_rank_from_above() {
         ("rn = 1", Some(1)),
         ("3 >= rn", Some(3)),
         ("4 > r.RN", Some(3)),
+        // An outer query's column, where this one is a subquery's.
+        ("o.rn <= 3", None),
         ("c > 5 AND (rn <= 2 AND a <> 0)", Some(2)),
         ("rn BETWEEN 2 AND 4", Some(4)),
         ("rn <= 0", Some(1)),
@@ -175,5 +177,35 @@ fn a_rank_past_a_star_takes_no_name_by_its_place() {
         (format!("SELECT a FROM ({after}) r WHERE rn <= 3"), Some(3)),
     ] {
         assert_eq!(limits(&sql), vec![most], "{sql}");
+    }
+}
+
+/// A JOIN reads each side: a WHERE bounds the rank of the side it names, and a rank a JOIN's
+/// side and another query read has two readers.
+#[test]
+fn a_join_bounds_the_rank_of_the_side_it_names() {
+    let rank = format!("SELECT a, ROW_NUMBER() {RANK} AS rn FROM t");
+    for (sql, found) in [
+        (
+            format!("WITH r AS ({rank}) SELECT l.a FROM t l JOIN r ON l.a = r.a WHERE r.rn = 1"),
+            vec![Some(1)],
+        ),
+        (
+            format!("SELECT l.a FROM ({rank}) l LEFT JOIN ({rank}) r ON l.a = r.a WHERE r.rn < 3"),
+            vec![None, Some(2)],
+        ),
+        (
+            format!("SELECT l.a FROM t l JOIN ({rank}) r ON l.a = r.a WHERE rn = 1"),
+            vec![None],
+        ),
+        (
+            format!(
+                "WITH r AS ({rank}) SELECT l.a FROM (SELECT a FROM r WHERE rn = 1) l JOIN r ON \
+                 l.a = r.a"
+            ),
+            vec![None],
+        ),
+    ] {
+        assert_eq!(limits(&sql), found, "{sql}");
     }
 }

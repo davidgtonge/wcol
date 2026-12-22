@@ -665,7 +665,7 @@ pub(crate) fn cmp_rows(
     std::cmp::Ordering::Equal
 }
 
-fn cmp_cell(
+pub(crate) fn cmp_cell(
     col: &PlainCol,
     a: usize,
     b: usize,

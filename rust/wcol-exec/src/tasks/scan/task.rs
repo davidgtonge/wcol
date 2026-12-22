@@ -75,7 +75,7 @@ pub enum ScanTaskError {
 }
 
 impl ScanTaskError {
-    fn open(error: impl Into<WcolError>) -> Self {
+    pub(crate) fn open(error: impl Into<WcolError>) -> Self {
         Self::Open(error.into())
     }
 
@@ -551,40 +551,52 @@ pub fn task_bytes(
     .and_then(|bytes| bytes.checked_add(computed))
     .and_then(|bytes| bytes.checked_add(residual))
     .ok_or_else(too_large)?;
-    let rows = match &program.output {
-        ScanOutput::Rows(rows) => {
-            let batch_rows = program.batch_rows as usize;
-            let config = scan_config(&program.source.scan, footer.columns.len(), batch_rows);
-            row_output_bytes(rows, batch_rows, config.string_bytes).ok_or_else(too_large)?
-        }
-        ScanOutput::Combine(_) => 0,
-    };
-    let tables = program
-        .output
-        .combines()
-        .iter()
-        .try_fold(0usize, |sum, combine| {
-            let config = combine::config(combine, &program.catalog, slots.output)
-                .map_err(ScanTaskError::Combine)?;
-            let table = Combiner::bytes_for(&config)
-                .map_err(|err| ScanTaskError::Combine(Unsupported::Config(err)))?;
-            let keying = combine::keying_bytes(&config, program.batch_rows as usize);
-            let least = combine.smallest.map_or(0, combine::least_bytes);
-            sum.checked_add(table)
-                .and_then(|sum| sum.checked_add(keying))
-                .and_then(|sum| sum.checked_add(least))
-                .ok_or_else(too_large)
-        })?;
+    let batch_rows = program.batch_rows as usize;
+    let strings = scan_config(&program.source.scan, footer.columns.len(), batch_rows).string_bytes;
+    let output = output_bytes(
+        &program.output,
+        &program.catalog,
+        batch_rows,
+        strings,
+        slots,
+    )?;
     slots
         .output
         .checked_mul(outputs)
-        .and_then(|slots| {
-            slots
-                .checked_add(scanner)?
-                .checked_add(tables)?
-                .checked_add(rows)
-        })
+        .and_then(|slots| slots.checked_add(scanner)?.checked_add(output))
         .ok_or_else(too_large)
+}
+
+/// What a scan's or a join's output stage holds, `string_bytes` of room for a rows output's
+/// text: each combine's table ([`Combiner::bytes_for`]), keying ([`combine::keying_bytes`])
+/// and least first key parts ([`combine::least_bytes`]); or a rows output's rows
+/// ([`row_output_bytes`]).
+pub(crate) fn output_bytes(
+    output: &ScanOutput,
+    catalog: &[CatalogColumn],
+    batch_rows: usize,
+    string_bytes: usize,
+    slots: Slots,
+) -> Result<usize, ScanTaskError> {
+    let too_large = || ScanTaskError::open("the output's floor is larger than memory");
+    let rows = match output {
+        ScanOutput::Rows(rows) => {
+            row_output_bytes(rows, batch_rows, string_bytes).ok_or_else(too_large)?
+        }
+        ScanOutput::Combine(_) => 0,
+    };
+    output.combines().iter().try_fold(rows, |sum, combine| {
+        let config =
+            combine::config(combine, catalog, slots.output).map_err(ScanTaskError::Combine)?;
+        let table = Combiner::bytes_for(&config)
+            .map_err(|err| ScanTaskError::Combine(Unsupported::Config(err)))?;
+        let keying = combine::keying_bytes(&config, batch_rows);
+        let least = combine.smallest.map_or(0, combine::least_bytes);
+        sum.checked_add(table)
+            .and_then(|sum| sum.checked_add(keying))
+            .and_then(|sum| sum.checked_add(least))
+            .ok_or_else(too_large)
+    })
 }
 
 /// Bytes a copied row takes in each column at most, besides its strings: its value or

@@ -11,14 +11,17 @@
 //! it stays past it whatever rows come later, and neither counts for those before it, so the
 //! rows need not all be in to drop it ([`cut`]).
 
-use super::sort::{cmp_rows, ColData, GatheredRows, PlainCol, RowSortKey};
-use crate::program::types::{AggKind, Frame, Window, WindowFunction};
+use super::sort::{cmp_cell, cmp_rows, ColData, GatheredRows, PlainCol, RowSortKey};
+use crate::program::types::{AggKind, Frame, Pick, Window, WindowFunction};
+use std::collections::VecDeque;
+use std::ops::Range;
 use wcol_data::OwnedWcolBatch;
 
 /// The most `window`'s values take for each row, each with whether it has one: a sum's, whatever
 /// it sums, before it narrows; and the place of each row a limit keeps. Its order of the rows
 /// takes a sort's room ([`SORT_ROW_BYTES`](super::sort::SORT_ROW_BYTES)), which a sliding float
-/// sum ([`Sum::leaving`]) and an integer sum as it narrows then have.
+/// sum ([`Sum::leaving`]), a sliding least value ([`Extremes`]) and integers as they narrow then
+/// have.
 pub fn window_row_bytes(window: &Window) -> usize {
     let kept = window.at_most.map_or(0, |_| size_of::<usize>());
     let value = match window.function {
@@ -29,7 +32,9 @@ pub fn window_row_bytes(window: &Window) -> usize {
             kind: AggKind::CountStar | AggKind::Count,
             ..
         } => size_of::<i64>(),
-        WindowFunction::Aggregate { .. } | WindowFunction::Shift { .. } => size_of::<i128>(),
+        WindowFunction::Aggregate { .. }
+        | WindowFunction::Shift { .. }
+        | WindowFunction::Pick { .. } => size_of::<i128>(),
     };
     1 + value + kept
 }
@@ -104,19 +109,36 @@ fn window_column(
     let order = (window.order.iter())
         .map(|order| key(RowSortKey::of(order)?))
         .collect::<Result<Vec<_>, String>>()?;
-    let arg = match window.function {
-        WindowFunction::Aggregate {
-            column: Some(column),
-            ..
+    let read = |column: Option<u32>| match column {
+        Some(column) => Ok(Some(&columns[slot(column)?])),
+        None => Ok::<_, String>(None),
+    };
+    let (arg, default) = match window.function {
+        WindowFunction::Aggregate { column, .. } => (read(column)?, None),
+        WindowFunction::Shift {
+            column, default, ..
+        } => (read(Some(column))?, read(default)?),
+        WindowFunction::Pick { column, .. } => (read(Some(column))?, None),
+        WindowFunction::RowNumber | WindowFunction::Rank | WindowFunction::DenseRank => {
+            (None, None)
         }
-        | WindowFunction::Shift { column, .. } => Some(&columns[slot(column)?]),
-        _ => None,
     };
     let mut values = Values::of(window.function, arg, sorted.len())?;
     let keys = [&partition[..], &order[..]].concat();
     sorted.sort_by(|&a, &b| cmp_rows(columns, &keys, a, b));
     let tied =
         |keys: &[(usize, RowSortKey)], a: usize, b: usize| cmp_rows(columns, keys, a, b).is_eq();
+    // Room for every row at once, where the sort's was: it never grows past it.
+    let mut extremes = Extremes {
+        places: VecDeque::with_capacity(match window.function {
+            WindowFunction::Pick {
+                row: Pick::Least | Pick::Greatest,
+                ..
+            } => sorted.len(),
+            _ => 0,
+        }),
+        read: 0,
+    };
     let mut start = 0;
     while start < sorted.len() {
         let first = sorted[start];
@@ -128,6 +150,7 @@ fn window_column(
         // holds the rows `taken`.
         let (mut peer_start, mut peer_end, mut peers) = (start, start, 0);
         let (mut taken, mut frame) = (start..start, Sum::default());
+        extremes.clear(start);
         for k in start..end {
             if k == peer_end {
                 (peer_start, peers) = (k, peers + 1);
@@ -147,40 +170,42 @@ fn window_column(
                     frame: bounds,
                     ..
                 } => {
-                    // A frame starts and ends no earlier than the last row's did: each row
-                    // joins the frame once and leaves it at most once.
-                    let place = |bound: Option<i64>, edge: usize, past: i64| {
-                        bound.map_or(edge, |by| {
-                            let to = (k as i64).saturating_add(by).saturating_add(past);
-                            to.clamp(start as i64, end as i64) as usize
-                        })
-                    };
-                    let (first, last) = match bounds {
-                        Frame::Peers => (start, peer_end),
-                        Frame::Rows {
-                            start: from,
-                            end: to,
-                        } => {
-                            let first = place(from, start, 0);
-                            (first, place(to, end, 1).max(first))
-                        }
-                    };
-                    for &row in &sorted[taken.end..last] {
+                    let rows = frame_rows(bounds, start..end, k, peer_end);
+                    for &row in &sorted[taken.end..rows.end] {
                         frame.add(arg, row);
                     }
-                    for from in taken.start..first {
-                        frame.remove_first(arg, &sorted[from..last]);
+                    for from in taken.start..rows.start {
+                        frame.remove_first(arg, &sorted[from..rows.end]);
                     }
-                    taken = first..last;
+                    taken = rows;
                     values.set_aggregate(at, kind, &frame);
+                }
+                WindowFunction::Pick {
+                    row: pick,
+                    frame: bounds,
+                    ..
+                } => {
+                    let rows = frame_rows(bounds, start..end, k, peer_end);
+                    if let Some(arg) = arg {
+                        let row = match pick {
+                            Pick::First => sorted[rows].first().copied(),
+                            Pick::Last => sorted[rows].last().copied(),
+                            Pick::Least => extremes.of(arg, sorted, rows, false),
+                            Pick::Greatest => extremes.of(arg, sorted, rows, true),
+                        };
+                        if let Some(row) = row {
+                            values.copy(at, arg, row)?;
+                        }
+                    }
                 }
                 WindowFunction::Shift { by, .. } => {
                     let to = (k as i64)
                         .checked_add(by)
-                        .and_then(|to| usize::try_from(to).ok());
-                    if let (Some(to), Some(arg)) = (to.filter(|to| (start..end).contains(to)), arg)
-                    {
-                        values.copy(at, arg, sorted[to]);
+                        .and_then(|to| usize::try_from(to).ok())
+                        .filter(|to| (start..end).contains(to));
+                    let (from, row) = to.map_or((default, at), |to| (arg, sorted[to]));
+                    if let Some(from) = from {
+                        values.copy(at, from, row)?;
                     }
                 }
             }
@@ -188,6 +213,70 @@ fn window_column(
         start = end;
     }
     Ok(values)
+}
+
+/// The places in the window's order of the rows in the frame of the row at `k`, whose
+/// `partition` it is in and whose last peer is before `peer_end`. A frame starts and ends no
+/// earlier than the last row's did: each row joins it once and leaves it at most once.
+fn frame_rows(frame: Frame, partition: Range<usize>, k: usize, peer_end: usize) -> Range<usize> {
+    let place = |by: i64, past: i64| {
+        let to = (k as i64).saturating_add(by).saturating_add(past);
+        to.clamp(partition.start as i64, partition.end as i64) as usize
+    };
+    match frame {
+        Frame::Peers => partition.start..peer_end,
+        Frame::Rows { start, end } => {
+            let first = start.map_or(partition.start, |by| place(by, 0));
+            let last = end.map_or(partition.end, |by| place(by, 1));
+            first..last.max(first)
+        }
+    }
+}
+
+/// Where a partition's sliding frame may yet have its least value, or its greatest: the places
+/// in the window's order of its rows with a value, but those with one as good at a later place,
+/// which outlasts them. So each is better than the next, and the first is the best. Each row
+/// joins and leaves at most once, so a wide frame costs no more than a narrow one.
+struct Extremes {
+    places: VecDeque<usize>,
+    /// The place after the last it has read.
+    read: usize,
+}
+
+impl Extremes {
+    /// Forget the last partition's rows, before the one that begins at `start`.
+    fn clear(&mut self, start: usize) {
+        self.places.clear();
+        self.read = start;
+    }
+
+    /// The row with the best value of `col` in the frame at `places` of `sorted`, if any has
+    /// one. A frame starts and ends no earlier than the one before it.
+    fn of(
+        &mut self,
+        col: &PlainCol,
+        sorted: &[usize],
+        places: Range<usize>,
+        greatest: bool,
+    ) -> Option<usize> {
+        for place in self.read.max(places.start)..places.end {
+            let row = sorted[place];
+            if col.nulls[row] == 0 {
+                continue;
+            }
+            let outlasts =
+                |&last: &usize| cmp_cell(col, sorted[last], row, greatest, false).is_ge();
+            while self.places.back().is_some_and(outlasts) {
+                self.places.pop_back();
+            }
+            self.places.push_back(place);
+        }
+        self.read = self.read.max(places.end);
+        while (self.places.front()).is_some_and(|&first| first < places.start) {
+            self.places.pop_front();
+        }
+        self.places.front().map(|&place| sorted[place])
+    }
 }
 
 /// What a frame's rows sum to: how many there are, how many have a value, and the sum of
@@ -274,13 +363,13 @@ impl Values {
     fn of(function: WindowFunction, arg: Option<&PlainCol>, rows: usize) -> Result<Self, String> {
         let data = arg.map(|arg| &arg.data);
         let kind = match function {
-            WindowFunction::Shift { .. } => {
+            WindowFunction::Shift { .. } | WindowFunction::Pick { .. } => {
                 return match data {
                     Some(ColData::I64(_) | ColData::Wide(_)) => {
                         Ok(Self::Wide(vec![0; rows], vec![0; rows]))
                     }
                     Some(ColData::F64(_)) => Ok(Self::Float(vec![0.0; rows], vec![0; rows])),
-                    _ => Err("a window LAG or LEAD of a column that is not a number".into()),
+                    _ => Err("a window takes values of a column that is not a number".into()),
                 }
             }
             WindowFunction::Aggregate { kind, column, .. } => {
@@ -333,10 +422,11 @@ impl Values {
         }
     }
 
-    /// `arg`'s value at `row` at `at`, as [`Self::of`] made room for it.
-    fn copy(&mut self, at: usize, arg: &PlainCol, row: usize) {
-        let present = arg.nulls[row];
-        match (self, &arg.data) {
+    /// `column`'s value at `row` at `at`. The column holds what [`Self::of`]'s does: integers
+    /// or floats.
+    fn copy(&mut self, at: usize, column: &PlainCol, row: usize) -> Result<(), String> {
+        let present = column.nulls[row];
+        match (self, &column.data) {
             (Self::Wide(values, presence), ColData::I64(from)) => {
                 (values[at], presence[at]) = (i128::from(from[row]), present)
             }
@@ -346,8 +436,9 @@ impl Values {
             (Self::Float(values, presence), ColData::F64(from)) => {
                 (values[at], presence[at]) = (from[row], present)
             }
-            _ => {}
+            _ => return Err("a window's default is not of its column's type".into()),
         }
+        Ok(())
     }
 
     /// The values as column `id`: an integer sum's as `i64` where every one fits.

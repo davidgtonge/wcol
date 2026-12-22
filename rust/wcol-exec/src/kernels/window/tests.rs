@@ -453,7 +453,11 @@ fn a_shift_reads_another_row_of_its_partition() {
     let v: &[Option<i64>] = &[Some(10), Some(20), None, Some(4), Some(1), Some(2), Some(8)];
     let rows = [batch(&[P, O, v])];
     let shift = |column, by| {
-        let function = WindowFunction::Shift { column, by };
+        let function = WindowFunction::Shift {
+            column,
+            by,
+            default: None,
+        };
         run(
             &rows,
             window(function, &[0], &[key(1, false), key(2, true)]),
@@ -481,6 +485,68 @@ fn a_shift_reads_another_row_of_its_partition() {
     assert_eq!(shift(1, 0), cells(&rows[0], 1));
 }
 
+/// Past its partition a LAG or LEAD is its default's value at the row itself, if it has one; a
+/// row it reaches is that row's value, NULL or not.
+#[test]
+fn a_shift_past_its_partition_reads_its_default() {
+    let v: &[Option<i64>] = &[Some(10), Some(20), None, Some(4), Some(1), Some(2), Some(8)];
+    let rows = [batch(&[P, O, v])];
+    let shift = |by| WindowFunction::Shift {
+        column: 2,
+        by,
+        default: Some(1),
+    };
+    let run = |by| {
+        run(
+            &rows,
+            window(shift(by), &[0], &[key(1, false), key(2, true)]),
+        )
+        .1
+    };
+    // Partition 1 is rows 0, 4, 2, partition 2 rows 1, 5, and the NULL one rows 3, 6.
+    assert_eq!(run(-1), strings(&["5", "3", "1", "1", "10", "20", "4"]));
+    assert_eq!(run(1), strings(&["1", "2", "7", "8", "NULL", "NULL", "2"]));
+    assert_eq!(run(i64::MAX), cells(&rows[0], 1));
+
+    let mut mixed = batch(&[O]);
+    mixed.push_f64_column(1, vec![0.5; O.len()], vec![1; O.len()]);
+    let function = WindowFunction::Shift {
+        column: 0,
+        by: 1,
+        default: Some(1),
+    };
+    let refused = window_rows(&[mixed], &[window(function, &[], &[])]);
+    assert!((refused.err()).is_some_and(|err| err.contains("not of its column's type")));
+}
+
+/// The bounds of ROWS frames before, around and after a row, and past its partition's edges.
+const BOUNDS: [Option<i64>; 8] = [
+    None,
+    Some(-6),
+    Some(-1),
+    Some(0),
+    Some(1),
+    Some(3),
+    Some(50),
+    Some(i64::MAX),
+];
+
+/// The rows of `row`'s frame `ROWS BETWEEN start AND end`, by brute force: its partition's rows
+/// (`p`) in order (`o`), then the slice.
+fn framed(
+    (p, o): (&[Option<i64>], &[Option<i64>]),
+    (start, end): (Option<i64>, Option<i64>),
+    row: usize,
+) -> Vec<usize> {
+    let mut peers: Vec<usize> = (0..p.len()).filter(|&r| p[r] == p[row]).collect();
+    peers.sort_by_key(|&r| o[r]);
+    let k = peers.iter().position(|&r| r == row).unwrap() as i64;
+    let len = peers.len() as i64;
+    let first = start.map_or(0, |by| k.saturating_add(by).clamp(0, len));
+    let last = end.map_or(len, |by| (k + 1).saturating_add(by).clamp(0, len));
+    peers[first as usize..last.max(first) as usize].to_vec()
+}
+
 /// A ROWS frame's SUM, COUNT and AVG are those of the rows it holds, counted afresh at each
 /// row: frames before, around and after the row, empty ones, and ones past the partition's
 /// edges, in three partitions of 40 rows, a tenth of their values NULL.
@@ -496,31 +562,9 @@ fn a_rows_frame_slides_as_its_rows_add_up() {
     let floats = v.iter().map(|v| v.unwrap_or(0) as f64).collect();
     rows.push_f64_column(3, floats, v.iter().map(|v| u8::from(v.is_some())).collect());
     let rows = [rows];
-    let bounds = [
-        None,
-        Some(-6),
-        Some(-1),
-        Some(0),
-        Some(1),
-        Some(3),
-        Some(50),
-        Some(i64::MAX),
-    ];
-    for start in bounds {
-        for end in bounds {
+    for start in BOUNDS {
+        for end in BOUNDS {
             let frame = Frame::Rows { start, end };
-            // Each row's frame, by brute force: its partition's rows in order, then the slice.
-            let framed = |row: usize| {
-                let mut peers: Vec<usize> = (0..n as usize).filter(|&r| p[r] == p[row]).collect();
-                peers.sort_by_key(|&r| o[r]);
-                let k = peers.iter().position(|&r| r == row).unwrap() as i64;
-                let len = peers.len() as i64;
-                let first = start.map_or(0, |by| k.saturating_add(by).clamp(0, len));
-                let last = end.map_or(len, |by| (k + 1).saturating_add(by).clamp(0, len));
-                let last = last.max(first);
-                let values = peers[first as usize..last as usize].iter().map(|&r| v[r]);
-                (last - first, values.flatten().collect::<Vec<_>>())
-            };
             let over = |kind, column| {
                 run(
                     &rows,
@@ -531,8 +575,9 @@ fn a_rows_frame_slides_as_its_rows_add_up() {
             let expect = |f: &dyn Fn(i64, &[i64]) -> String| {
                 (0..n as usize)
                     .map(|row| {
-                        let (len, values) = framed(row);
-                        f(len, &values)
+                        let rows = framed((&p, &o), (start, end), row);
+                        let values: Vec<_> = rows.iter().filter_map(|&r| v[r]).collect();
+                        f(rows.len() as i64, &values)
                     })
                     .collect::<Vec<_>>()
             };
@@ -569,6 +614,79 @@ fn a_rows_frame_slides_as_its_rows_add_up() {
             );
         }
     }
+}
+
+/// The first and last row of a ROWS frame, and its least and greatest value, are those a scan of
+/// the frame finds: NULLs are rows, but never the least or greatest, and NULL without a row.
+#[test]
+fn a_pick_is_a_row_of_its_frame() {
+    let n = 120;
+    let p: Vec<_> = (0..n).map(|i| Some(i % 3)).collect();
+    let o: Vec<_> = (0..n).map(|i| Some((i * 7) % n)).collect();
+    // Runs up and down, ties, and a tenth of them NULL.
+    let v: Vec<_> = (0..n)
+        .map(|i| (i % 10 != 4).then_some((i * i) % 17 - 5))
+        .collect();
+    let mut rows = batch(&[&p, &o, &v]);
+    let floats = v.iter().map(|v| v.unwrap_or(99) as f64).collect();
+    rows.push_f64_column(3, floats, v.iter().map(|v| u8::from(v.is_some())).collect());
+    let rows = [rows];
+    for start in BOUNDS {
+        for end in BOUNDS {
+            for (pick, column) in [Pick::First, Pick::Last, Pick::Least, Pick::Greatest]
+                .into_iter()
+                .flat_map(|pick| [(pick, 2), (pick, 3)])
+            {
+                let expect: Vec<String> = (0..n as usize)
+                    .map(|row| {
+                        let frame = framed((&p, &o), (start, end), row);
+                        let mut values = frame.iter().map(|&r| v[r]);
+                        let value = match pick {
+                            Pick::First => values.next().flatten(),
+                            Pick::Last => values.next_back().flatten(),
+                            Pick::Least => values.flatten().min(),
+                            Pick::Greatest => values.flatten().max(),
+                        };
+                        value.map_or("NULL".to_string(), |value| value.to_string())
+                    })
+                    .collect();
+                let function = WindowFunction::Pick {
+                    column,
+                    row: pick,
+                    frame: Frame::Rows { start, end },
+                };
+                assert_eq!(
+                    run(&rows, window(function, &[0], &[key(1, false)])).1,
+                    expect,
+                    "{pick:?} of column {column} over {start:?}..{end:?}"
+                );
+            }
+        }
+    }
+}
+
+/// The default frame ends at the row's last peer, so its last row is that peer; NaN is the
+/// greatest of floats.
+#[test]
+fn a_pick_to_the_peers_reads_the_last_of_them() {
+    let id: &[Option<i64>] = &[Some(0), Some(1), Some(2), Some(3), Some(4)];
+    let o: &[Option<i64>] = &[Some(2), Some(1), Some(2), None, Some(1)];
+    let mut rows = batch(&[id, o]);
+    rows.push_f64_column(2, vec![1.5, f64::NAN, -2.0, 0.0, 3.0], vec![1; 5]);
+    let rows = [rows];
+    let pick = |column, row| {
+        let function = WindowFunction::Pick {
+            column,
+            row,
+            frame: Frame::Peers,
+        };
+        run(&rows, window(function, &[], &[key(1, false)])).1
+    };
+    // In order: rows 1, 4 (O 1), 0, 2 (O 2), 3 (NULL).
+    assert_eq!(pick(0, Pick::Last), strings(&["2", "4", "2", "3", "4"]));
+    assert_eq!(pick(0, Pick::First), strings(&["1", "1", "1", "1", "1"]));
+    assert_eq!(pick(2, Pick::Greatest), strings(&["NaN"; 5]));
+    assert_eq!(pick(2, Pick::Least), strings(&["-2", "3", "-2", "-2", "3"]));
 }
 
 #[test]

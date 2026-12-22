@@ -417,6 +417,22 @@ impl OwnedWcolBatch {
         Ok(())
     }
 
+    /// Each column, and a dictionary column's dictionary, numbered as `to` numbers it: a
+    /// column it does not number is an error.
+    pub fn renumber(&mut self, to: impl Fn(u32) -> Option<u32>) -> Result<(), String> {
+        for col in &mut self.columns {
+            let (OwnedColumn::I64 { column, .. }
+            | OwnedColumn::F64 { column, .. }
+            | OwnedColumn::DictId { column, .. }
+            | OwnedColumn::Utf8 { column, .. }) = col;
+            *column = to(*column).ok_or_else(|| format!("no number for column {column}"))?;
+            if let OwnedColumn::DictId { column, dict, .. } = col {
+                dict.column = *column;
+            }
+        }
+        Ok(())
+    }
+
     pub fn set_scope(&mut self, scope: u32) {
         self.dict_scope = scope;
     }
@@ -557,6 +573,47 @@ impl OwnedWcolBatch {
             return Err("appended columns of dictionary ids".to_string());
         }
         self.columns.extend(other.columns);
+        Ok(())
+    }
+
+    /// One more row, NULL in every column: a value of zero (an empty string, id 0), not
+    /// present. An empty `nulls` means every row is present, so it is filled out first.
+    pub fn push_null_row(&mut self) -> Result<(), String> {
+        if self.selection.is_some() {
+            return Err("a NULL row pushed to a masked batch".to_string());
+        }
+        let rows = self.row_count;
+        for col in &mut self.columns {
+            let nulls = match col {
+                OwnedColumn::I64 { values, nulls, .. } => {
+                    match values {
+                        IntVec::I64(v) => v.push(0),
+                        IntVec::I32(v) => v.push(0),
+                        IntVec::Bools(v) => v.push(0),
+                    }
+                    nulls
+                }
+                OwnedColumn::F64 { values, nulls, .. } => {
+                    match values {
+                        FloatVec::F64(v) => v.push(0.0),
+                        FloatVec::F32(v) => v.push(0.0),
+                    }
+                    nulls
+                }
+                OwnedColumn::DictId { ids, nulls, .. } => {
+                    ids.push(0);
+                    nulls
+                }
+                OwnedColumn::Utf8 { offsets, nulls, .. } => {
+                    let end = offsets.last().copied().unwrap_or(0);
+                    offsets.resize(rows + 2, end);
+                    nulls
+                }
+            };
+            nulls.resize(rows, 1);
+            nulls.push(0);
+        }
+        self.row_count += 1;
         Ok(())
     }
 
@@ -824,14 +881,14 @@ impl OwnedWcolBatch {
     }
 
     /// Append rows `rows` of `view`, all in range, column by column: each column's room is
-    /// reserved once, for every row it gains.
+    /// reserved once, for every row it gains. Columns pair by place, as a view may hold one
+    /// column twice.
     fn gather(&mut self, view: &WcolBatch<'_>, rows: &[usize]) -> Result<(), String> {
-        for col in view.columns {
-            let dest = self
-                .columns
-                .iter_mut()
-                .find(|dest| dest.column() == col.column())
-                .ok_or("gather column id mismatch")?;
+        let ids = self.columns.iter().map(OwnedColumn::column);
+        if !ids.eq(view.columns.iter().map(WcolColumn::column)) {
+            return Err("gather of other columns".to_string());
+        }
+        for (dest, col) in self.columns.iter_mut().zip(view.columns) {
             match (dest, *col) {
                 (
                     OwnedColumn::I64 { values, nulls, .. },
@@ -1060,6 +1117,32 @@ mod tests {
     use super::*;
     use crate::{DictEntries, Entry};
     use std::sync::Arc;
+
+    /// A view that holds one column twice, as `SELECT a AS x, a AS y` does, gives both.
+    #[test]
+    fn a_column_held_twice_is_copied_twice() {
+        let column = WcolColumn::I64 {
+            column: 3,
+            values: crate::IntValues::I32(&[5, 6, 7]),
+            nulls: &[1, 0, 1],
+        };
+        let view = WcolBatch {
+            row_count: 3,
+            dict_scope: 0,
+            columns: &[column, column],
+        };
+        let mut views = Vec::new();
+        let rows = OwnedWcolBatch::from_view(&view, Some(&[0b110])).unwrap();
+        let rows = OwnedWcolBatch::concat(&[&rows, &rows]).unwrap();
+        for column in rows.view_with(&mut views).columns {
+            let WcolColumn::I64 { values, nulls, .. } = *column else {
+                panic!("an integer column")
+            };
+            assert_eq!(nulls, [0, 1, 0, 1]);
+            assert_eq!((values.get(1), values.get(3)), (7, 7));
+        }
+        assert_eq!(views.len(), 2);
+    }
 
     /// Rows copied from a view, all of them or the selected ones, keep their width, and a
     /// numeric dictionary expands at its entries' width: an owned batch never widens.

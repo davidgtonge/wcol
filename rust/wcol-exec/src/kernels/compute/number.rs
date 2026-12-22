@@ -17,7 +17,7 @@ use wcol_parquet::physical_type;
 use wcol_predicate::CmpOp;
 
 use super::read_column;
-use crate::program::compute::{ArithOp, CastTo, ColumnExpr, DateField, Type};
+use crate::program::compute::{ArithOp, CastTo, ColumnExpr, DateField, Ticks, Type};
 use crate::program::types::round;
 
 /// The integers an integer column holds, at its physical width.
@@ -189,6 +189,12 @@ impl Number {
                             Some(i64::from(holds(op, x.cmp(&y))))
                         })
                     }
+                    (Op::Cast(CastTo::Date(unit)), None) => {
+                        let per_day = Ticks::Of(unit).per_day();
+                        checked((a, present, a, present), out, nulls, kept, |x, _| {
+                            Some(x.div_euclid(per_day))
+                        })
+                    }
                     (Op::Cast(to), None) => {
                         let at = if to == CastTo::Int32 { INT32 } else { INT64 };
                         checked((a, present, a, present), out, nulls, kept, |x, _| {
@@ -221,7 +227,9 @@ impl Number {
                             CastTo::Int32 => {
                                 (f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(&x)
                             }
-                            CastTo::Int64 | CastTo::Float => (-TWO_63..TWO_63).contains(&x),
+                            CastTo::Int64 | CastTo::Float | CastTo::Date(_) => {
+                                (-TWO_63..TWO_63).contains(&x)
+                            }
                         };
                         checked((a, present, a, present), out, nulls, kept, |x, _| {
                             let x = x.round_ties_even();
@@ -408,7 +416,8 @@ fn date_trunc(
     }
 }
 
-fn holds(op: CmpOp, order: Ordering) -> bool {
+/// Whether `op` holds of two values in this order.
+pub(super) fn holds(op: CmpOp, order: Ordering) -> bool {
     match op {
         CmpOp::Eq => order.is_eq(),
         CmpOp::NotEq => order.is_ne(),

@@ -120,8 +120,8 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
         "randomized ClickBench queries with joins, or IN, EXISTS or scalar subqueries, \
          besides the above",
         &[
-            "Ra003", "Ra056", "Ra058", "Ra067", "Ra076", "Ra087", "Ra091", "Rb005", "Rb009",
-            "Rb019", "Rb027", "Rb030", "Rb033", "Rb076", "Rb095",
+            "Ra003", "Ra056", "Ra067", "Ra076", "Ra087", "Ra091", "Rb005", "Rb009", "Rb019",
+            "Rb027", "Rb030", "Rb033", "Rb076", "Rb095",
         ],
     ),
     (
@@ -131,14 +131,12 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
     (
         "randomized ClickBench queries, Rc001 on, with a FULL or CROSS JOIN, a JOIN of a \
          JOIN, or a JOIN beside another gap",
-        &[
-            "Rc007", "Rc086", "Rd048", "Rd095", "Re002", "Re077", "Re083",
-        ],
+        &["Rc007", "Rc086", "Rd048", "Rd095", "Re002", "Re077"],
     ),
     (
         "randomized ClickBench queries, Rc001 on, with a UNION, or an INTERSECT or EXCEPT \
          but of grouped queries of one source",
-        &["Rd017", "Re001", "Re035"],
+        &["Rd017", "Re035"],
     ),
     (
         "randomized ClickBench queries, Rc001 on, with a correlated subquery, or an \
@@ -152,18 +150,18 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
     (
         "randomized ClickBench queries, Rc001 on, with an expression WCOL does not compute, \
          or a CTE or derived table that holds a TIMESTAMP",
-        &["Rd005", "Rd020"],
+        &["Rd005"],
     ),
     (
         "a CTE that holds the average of a DECIMAL, a DOUBLE of its integers, which no Parquet \
          type names",
         &["T411"],
     ),
+    ("a float cast to text", &["E428"]),
     (
         "a UNION of two types in one column, or of a table's * without ALL",
         &["S232", "S245", "S263"],
     ),
-    ("a float cast to text", &["E428"]),
 ];
 
 /// Cases of pages a build decodes only with one of `wcol-parquet`'s codec features, a known gap

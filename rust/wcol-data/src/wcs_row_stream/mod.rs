@@ -122,6 +122,11 @@ impl RowBatchWcsEgress {
         !self.staged.is_empty()
     }
 
+    /// Whether its end was pushed: nothing follows what is pending.
+    pub fn ended(&self) -> bool {
+        self.stream_ended
+    }
+
     /// One batch of a single (unpartitioned) stream. Each dictionary is sent whole, once a
     /// run of its scope, but only after the run has sent as many of its rows as it has
     /// entries: until then those rows go as plain values. A filtered or limited stream (a late

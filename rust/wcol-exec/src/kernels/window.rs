@@ -34,6 +34,17 @@ pub fn window_row_bytes(window: &Window) -> usize {
     1 + value + kept
 }
 
+/// The columns every one of `windows` partitions by: rows that differ on them share no
+/// partition, so each such set of rows has its values without the others.
+pub fn shared_partition(windows: &[Window]) -> Vec<u32> {
+    let Some((first, rest)) = windows.split_first() else {
+        return Vec::new();
+    };
+    (first.partition.iter().copied())
+        .filter(|key| rest.iter().all(|window| window.partition.contains(key)))
+        .collect()
+}
+
 /// Give `rows` a column for each of `windows`, its values over all of them. Under a limit only
 /// the rows it keeps go on, in its window's order.
 pub fn add_windows(rows: &mut GatheredRows, windows: &[Window]) -> Result<(), String> {

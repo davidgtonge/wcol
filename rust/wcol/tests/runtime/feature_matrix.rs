@@ -95,7 +95,7 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
     (
         "a CTE or derived table the footer answers, which writes no table to read, or of no \
          rows, which has no row group to scan",
-        &["S65", "S70"],
+        &["S65", "S70", "Rc019"],
     ),
     (
         "joins, set operations, PIVOT, UNNEST, recursive CTEs, EXISTS and correlated subqueries",
@@ -206,11 +206,9 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
         ],
     ),
     (
-        "randomized ClickBench queries, Rc001 on, with COUNT(DISTINCT) of more than one \
-         column, or a window function WCOL does not compute",
+        "randomized ClickBench queries, Rc001 on, with a window function WCOL does not compute",
         &[
-            "Rc011", "Rc019", "Rc027", "Rc034", "Rc080", "Rd030", "Re012", "Re019", "Re021",
-            "Re027", "Re034", "Re042",
+            "Rc011", "Rd030", "Re019", "Re021", "Re034", "Re042",
         ],
     ),
     (

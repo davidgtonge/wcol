@@ -191,15 +191,10 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
         "randomized ClickBench queries, Rc001 on, with an expression WCOL does not compute, \
          or a CTE or derived table that holds a TIMESTAMP",
         &[
-            "Rc002", "Rc018", "Rc049", "Rc074", "Rc078", "Rc088", "Rd002", "Rd005", "Rd020",
-            "Rd027", "Rd046", "Rd049", "Rd058", "Rd066", "Rd091", "Re010", "Re015", "Re073",
-            "Re080", "Re092", "Re093", "Re098", "Rc011", "Re042",
+            "Rc002", "Rc011", "Rc018", "Rc049", "Rc074", "Rc078", "Rc088", "Rd002", "Rd005",
+            "Rd020", "Rd027", "Rd046", "Rd049", "Rd058", "Rd066", "Rd091", "Re010", "Re015",
+            "Re042", "Re073", "Re080", "Re092", "Re093", "Re098",
         ],
-    ),
-    (
-        "randomized ClickBench queries, Rc001 on, with a window function WCOL does not \
-         compute",
-        &["Re019"],
     ),
     (
         "a CTE that holds the average of a DECIMAL, a DOUBLE of its integers, which no Parquet \

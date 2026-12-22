@@ -22,19 +22,19 @@ export type BenchRun = {
 };
 
 /** The columns this page reads; bench-csv.ts writes them. */
-type CsvRow = Record<"run" | "commit" | "arch" | "machine" | "query" | "wcol_ms" | "duckdb_ms" | "wcol_answer", string>;
+type Column = "run" | "commit" | "arch" | "machine" | "query" | "wcol_ms" | "duckdb_ms" | "wcol_answer";
 
-function parseCsv(text: string): CsvRow[] {
+export function parseCsv<Name extends string>(text: string): Record<Name, string>[] {
   const cells = (line: string) => [...line.matchAll(/(?:^|,)(?:"([^"]*)"|([^,]*))/g)].map((m) => m[1] ?? m[2] ?? "");
   const [header = "", ...lines] = text.trim().split("\n");
   const names = cells(header);
   return lines.map((line) => {
     const values = cells(line);
-    return Object.fromEntries(names.map((name, i) => [name, values[i]])) as CsvRow;
+    return Object.fromEntries(names.map((name, i) => [name, values[i]])) as Record<Name, string>;
   });
 }
 
-function runOf(file: string, arch: string, all: readonly CsvRow[]): BenchRun {
+function runOf(file: string, arch: string, all: readonly Record<Column, string>[]): BenchRun {
   const rows = all.filter((row) => row.arch === arch);
   const first = rows[0];
   if (!first) throw new Error(`no ${arch} rows in ${file}`);
@@ -55,7 +55,7 @@ export function latestRun(dir: string): { x86: BenchRun; arm: BenchRun } {
   const newest = fs
     .readdirSync(dir)
     .filter((file) => /^ci-full-hits-\w+\.csv$/.test(file))
-    .map((file) => ({ file, rows: parseCsv(fs.readFileSync(path.join(dir, file), "utf8")) }))
+    .map((file) => ({ file, rows: parseCsv<Column>(fs.readFileSync(path.join(dir, file), "utf8")) }))
     .sort((a, b) => Number(b.rows[0]?.run) - Number(a.rows[0]?.run))[0];
   if (!newest) throw new Error(`no ci-full-hits-*.csv in ${dir}`);
   return { x86: runOf(newest.file, "x86-64", newest.rows), arm: runOf(newest.file, "arm64", newest.rows) };

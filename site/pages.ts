@@ -1,15 +1,16 @@
-/** The site's five pages. */
+/** The site's pages. Scaling is in scaling.ts. */
 
 import { type BenchRow, type BenchRun, geomean, ratioChart, timingsTable, totalSeconds } from "./bench.ts";
 
-const GITHUB = "https://github.com/davidgtonge/wcol";
-const MAIN = `${GITHUB}/blob/main`;
+export const GITHUB = "https://github.com/davidgtonge/wcol";
+export const MAIN = `${GITHUB}/blob/main`;
 
 const NAV = [
   ["/", "WCOL"],
   ["/playground/", "Playground"],
   ["/how-it-works/", "How it works"],
   ["/benchmarks/", "Benchmarks"],
+  ["/scaling/", "Scaling"],
   ["/docs/", "Docs"],
 ] as const;
 

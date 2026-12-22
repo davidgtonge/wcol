@@ -1,0 +1,54 @@
+/* The Scaling page's charts, and its dark theme: the rest of the site is light only. */
+:root {
+  --wcol: #2f66a8;
+  --duckdb: #c8691c;
+  --clickhouse: #1f8f7a;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    color-scheme: dark;
+    --bg: #191816;
+    --surface: #24221f;
+    --ink: #ece8e0;
+    --muted: #aaa499;
+    --line: #3b3833;
+    --accent: #8fb4e3;
+    --wcol: #5a8fe6;
+    --duckdb: #d9772e;
+    --clickhouse: #22a586;
+  }
+  .site-nav { background: var(--bg); border-color: var(--line); }
+  .site-nav a { color: var(--muted); }
+  .site-nav a[aria-current="page"] { color: var(--ink); }
+}
+
+.legend { display: flex; flex-wrap: wrap; gap: 0.25rem 1.25rem; font: 0.9rem/1.4 var(--sans); }
+.legend span { display: inline-flex; align-items: center; gap: 0.4rem; }
+.legend svg { width: 1.6rem; }
+
+/* Two panels a row where they fit, one on a phone. */
+.panels { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 19rem), 1fr)); gap: 1.75rem 1.5rem; }
+.panels svg { display: block; width: 100%; overflow: visible; }
+.panels text { font: 11px var(--sans); fill: var(--muted); font-variant-numeric: tabular-nums; }
+.panels .title { font-size: 13px; font-weight: 600; fill: var(--ink); }
+.panels .limit, .panels .value, .panels .end { fill: var(--ink); }
+.panels .value, .panels .end tspan { font-weight: 600; }
+.panels .grid { stroke: var(--line); }
+
+.wcol { --engine: var(--wcol); }
+.duckdb { --engine: var(--duckdb); }
+.clickhouse { --engine: var(--clickhouse); }
+.line { fill: none; stroke: var(--engine); stroke-width: 2; stroke-linejoin: round; }
+.line.wcol { stroke-width: 3; }
+.solid { fill: var(--engine); }
+.panels svg[role="group"] .solid { stroke: var(--bg); stroke-width: 1.5; paint-order: stroke; }
+.hollow { fill: var(--bg); stroke: var(--engine); stroke-width: 1.5; }
+.missing { fill: none; stroke: var(--muted); stroke-opacity: 0.5; }
+
+.readout { outline: none; }
+.hit { fill: transparent; }
+.shown { opacity: 0; pointer-events: none; }
+.readout:hover .shown, .readout:focus .shown { opacity: 1; }
+.shown > line { stroke: var(--muted); }
+.shown > rect:first-of-type { fill: var(--surface); stroke: var(--line); }

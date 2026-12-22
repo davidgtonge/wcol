@@ -1,6 +1,6 @@
 # The website
 
-Five pages, published at https://davidgtonge.github.io/wcol/. Their text is in `pages.ts`. The numbers against DuckDB come from the newest `docs/results/ci-full-hits-<commit>.csv`; the older 1 GiB and ClickHouse results are written into the text, each with a link to its source. The playground is the browser demo in `src/browser`.
+Six pages, published at https://davidgtonge.github.io/wcol/. Their text is in `pages.ts`. The numbers against DuckDB come from the newest `docs/results/ci-full-hits-<commit>.csv`; the older 1 GiB and ClickHouse results are written into the text, each with a link to its source. The Scaling page is `scaling.ts`, with its charts and text, and reads `docs/results/scaling-grid.csv`. The playground is the browser demo in `src/browser`.
 
 ## Build
 
@@ -19,6 +19,14 @@ npx tsx site/bench-csv.ts <run id>        # a bench.yml run on main, with 12 GiB
 ```
 
 This writes a new CSV, which the next build uses.
+
+The Scaling page's numbers come from the resource matrix's runner, which needs a quiet Linux machine and is on the branch `bench-matrix` ([#75](https://github.com/davidgtonge/wcol/pull/75), `docs/matrix.md` there). Run its grid, then write the CSV from the runner's records, the oldest file first:
+
+```bash
+npx tsx site/scaling-csv.ts <records.jsonl>...
+```
+
+Where two files measured an engine at the same cores and memory, the later one counts, so a run of WCOL alone can be put over an older run of all three. The page works out its numbers and dates from the CSV, but not what its sentences claim: read them again after an update.
 
 ## Publish
 

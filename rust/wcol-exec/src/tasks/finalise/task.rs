@@ -16,7 +16,7 @@
 
 use wcol_aggregate::frame;
 use wcol_aggregate::stream;
-use wcol_aggregate::stream::{StreamError, StreamState};
+use wcol_aggregate::stream::{FrameKind, StreamError, StreamState};
 use wcol_aggregate::{Config, ConfigError, Limit};
 
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
@@ -45,6 +45,8 @@ pub enum FinaliseError {
     StreamSortsOrLimits,
     /// A streaming finaliser's producer's stream that is not whole WCS1 frames.
     Stream(StreamError),
+    /// A streaming finaliser's producer sent row frames, or a dictionary for them.
+    UnexpectedFrame(FrameKind),
     /// A row finaliser's producer's row frames that are not whole, or do not decode.
     Rows(WcolError),
     Values(ValuesError),
@@ -68,6 +70,7 @@ impl From<FinaliseError> for WcolError {
             FinaliseError::Values(ValuesError::Aggregate(ref why)) => reduce::aggregate_class(why),
             FinaliseError::StreamOfPairs
             | FinaliseError::StreamSortsOrLimits
+            | FinaliseError::UnexpectedFrame(_)
             | FinaliseError::Values(ValuesError::Frame(_) | ValuesError::Batch(_)) => {
                 ErrorClass::Bug
             }
@@ -448,13 +451,17 @@ impl Stream {
     pub(crate) fn next(&mut self, tail: &mut Tail) -> Result<Streamed, FinaliseError> {
         match stream::inspect(&self.stream) {
             stream::StreamStatus::FrameReady(frame) => {
-                if frame.kind == stream::FrameKind::Partial {
-                    let payload = stream::payload(&self.stream, frame);
-                    let origin = stream::origin(&self.stream);
-                    self.values
-                        .push(payload, origin)
-                        .map_err(FinaliseError::Values)?;
-                    send_streamed(&mut self.values, tail)?;
+                match frame.kind {
+                    FrameKind::Partial => {
+                        let payload = stream::payload(&self.stream, frame);
+                        let origin = stream::origin(&self.stream);
+                        self.values
+                            .push(payload, origin)
+                            .map_err(FinaliseError::Values)?;
+                        send_streamed(&mut self.values, tail)?;
+                    }
+                    FrameKind::End => {}
+                    kind => return Err(FinaliseError::UnexpectedFrame(kind)),
                 }
                 stream::consume(&mut self.stream, frame);
                 Ok(Streamed::Frame)

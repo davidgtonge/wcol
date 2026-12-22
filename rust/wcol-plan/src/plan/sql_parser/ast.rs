@@ -334,7 +334,8 @@ pub enum Expr<'a> {
         query: Subquery<'a>,
         negated: bool,
     },
-    /// NULL, as a subquery answers it: its value without a row, or a value among its rows.
+    /// NULL, as written, or as a subquery answers it: its value without a row, or a value among
+    /// its rows.
     Null,
     /// A name that only the table's columns settle: `column`, an [`Expr::Ident`] or
     /// [`Expr::Qualified`], where there is one, else `otherwise`, what the query itself names

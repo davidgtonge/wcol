@@ -287,7 +287,10 @@ impl Window {
             WindowFunction::Shift {
                 column, default, ..
             } => (Some(column), default),
-            _ => (None, None),
+            WindowFunction::Pick { column, .. } => (Some(column), None),
+            WindowFunction::RowNumber | WindowFunction::Rank | WindowFunction::DenseRank => {
+                (None, None)
+            }
         };
         self.partition
             .iter()
@@ -318,13 +321,29 @@ pub enum WindowFunction {
         by: i64,
         default: Option<u32>,
     },
+    /// `column`'s value at one row of each row's frame, NULL without that row.
+    Pick {
+        column: u32,
+        row: Pick,
+        frame: Frame,
+    },
+}
+
+/// The row of a frame a window takes its value from: its first or last, or one with the least
+/// or greatest value, NULLs aside, in a sort's order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pick {
+    First,
+    Last,
+    Least,
+    Greatest,
 }
 
 impl WindowFunction {
     /// The column its values are values of, if it takes them from one as they are.
     pub fn picks(&self) -> Option<u32> {
         match *self {
-            Self::Shift { column, .. } => Some(column),
+            Self::Shift { column, .. } | Self::Pick { column, .. } => Some(column),
             _ => None,
         }
     }

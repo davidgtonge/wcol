@@ -98,51 +98,52 @@ fn fuses_a_set_operation_of_rows_of_one_table() {
 /// not keep.
 #[test]
 fn groups_the_rows_of_an_intersect_or_except_by_their_sides() {
-    for (op, having) in [
-        ("INTERSECT", "MIN(\"#side\") = 0 AND MAX(\"#side\") = 1"),
-        ("EXCEPT", "MAX(\"#side\") = 0"),
+    let both = "MIN(\"#side\") = 0 AND MAX(\"#side\") = 1";
+    let left_alone = "MAX(\"#side\") = 0";
+    for (left, op, right, having, sides) in [
+        (
+            "SELECT a AS k FROM t",
+            "INTERSECT",
+            "SELECT b FROM t",
+            both,
+            [
+                "SELECT DISTINCT a AS k, 0 AS \"#side\" FROM t",
+                "SELECT DISTINCT b, 1 AS \"#side\" FROM t",
+            ],
+        ),
+        (
+            "(SELECT k FROM t ORDER BY a LIMIT 5)",
+            "INTERSECT",
+            "SELECT k FROM t GROUP BY 1",
+            both,
+            [
+                "SELECT k, 0 AS \"#side\" FROM t ORDER BY a LIMIT 5",
+                "SELECT k, 1 AS \"#side\" FROM t GROUP BY 1, 2",
+            ],
+        ),
+        (
+            "SELECT k FROM t GROUP BY k",
+            "EXCEPT",
+            "SELECT k FROM t WHERE a = 2 GROUP BY k HAVING SUM(v) IS NULL",
+            left_alone,
+            [
+                "SELECT k, 0 AS \"#side\" FROM t GROUP BY k, 2",
+                "SELECT k, 1 AS \"#side\" FROM t WHERE a = 2 GROUP BY k, 2 HAVING SUM(v) IS NULL",
+            ],
+        ),
     ] {
-        for (left, right, sides) in [
-            (
-                "SELECT a AS k FROM t",
-                "SELECT b FROM t",
-                [
-                    "SELECT DISTINCT a AS k, 0 AS \"#side\" FROM t",
-                    "SELECT DISTINCT b, 1 AS \"#side\" FROM t",
-                ],
-            ),
-            (
-                "(SELECT k FROM t ORDER BY a LIMIT 5)",
-                "SELECT k FROM t GROUP BY 1",
-                [
-                    "SELECT k, 0 AS \"#side\" FROM t ORDER BY a LIMIT 5",
-                    "SELECT k, 1 AS \"#side\" FROM t GROUP BY 1, 2",
-                ],
-            ),
-            (
-                "SELECT k FROM t GROUP BY k",
-                "SELECT k FROM t WHERE a = 2 GROUP BY k HAVING SUM(v) IS NULL",
-                [
-                    "SELECT k, 0 AS \"#side\" FROM t GROUP BY k, 2",
-                    "SELECT k, 1 AS \"#side\" FROM t WHERE a = 2 GROUP BY k, 2 HAVING SUM(v) IS \
-                     NULL",
-                ],
-            ),
-        ] {
-            let sql = format!("{left} {op} {right} ORDER BY k LIMIT 3");
-            let mut found = unnested(&sql).expect("rewrites");
-            let read = Source::Named(Ident("sides"));
-            let Source::SetOp(set_op) = std::mem::replace(&mut found.from.source, read) else {
-                panic!("{sql} reads no set operation");
-            };
-            assert_eq!(set_op.op, SetOpKind::UnionAll, "{sql}");
-            let reader =
-                format!("SELECT k FROM sides GROUP BY k HAVING {having} ORDER BY k LIMIT 3");
-            assert_eq!(found, parse_query(&reader).expect("parses"), "{sql}");
-            let operands = set_op.operands.into_iter().map(|operand| *operand.query);
-            let sides = sides.map(|side| parse_query(side).expect("parses"));
-            assert_eq!(operands.collect::<Vec<_>>(), sides, "{sql}");
-        }
+        let sql = format!("{left} {op} {right} ORDER BY k LIMIT 3");
+        let mut found = unnested(&sql).expect("rewrites");
+        let read = Source::Named(Ident("sides"));
+        let Source::SetOp(set_op) = std::mem::replace(&mut found.from.source, read) else {
+            panic!("{sql} reads no set operation");
+        };
+        assert_eq!(set_op.op, SetOpKind::UnionAll, "{sql}");
+        let reader = format!("SELECT k FROM sides GROUP BY k HAVING {having} ORDER BY k LIMIT 3");
+        assert_eq!(found, parse_query(&reader).expect("parses"), "{sql}");
+        let operands = set_op.operands.into_iter().map(|operand| *operand.query);
+        let sides = sides.map(|side| parse_query(side).expect("parses"));
+        assert_eq!(operands.collect::<Vec<_>>(), sides, "{sql}");
     }
 }
 

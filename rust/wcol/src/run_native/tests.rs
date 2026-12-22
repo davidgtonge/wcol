@@ -45,7 +45,7 @@ pub(super) fn row_stream(values: std::ops::Range<i64>) -> Vec<Vec<u8>> {
 
 /// Write `bytes` into a session's free input slot and commit them.
 pub(super) fn feed(session: &mut StreamPoolSession, bytes: &[u8]) {
-    assert!(bytes.len() <= SLOT as usize && session.input_free(0) == 1);
+    assert!(bytes.len() <= SLOT as usize && session.input_free(0) == SLOT);
     // SAFETY: a free input slot has `SLOT` writable bytes until `input_commit`.
     unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), session.input_ptr(0), bytes.len()) };
     session.input_commit(0, bytes.len() as u32).unwrap();

@@ -17,6 +17,7 @@ use crate::ffi::memory::FfiSymbol;
 use crate::ffi::memory::{clear_last_error, set_last_error};
 use wcol_data::error::WcolError;
 
+use crate::transport::port_budget::Slots;
 use crate::transport::spill::{RunParts, RUN_PART_BYTES};
 use crate::transport::stream_pool::StreamPoolSession;
 
@@ -25,23 +26,13 @@ pub mod resident;
 
 pub struct StreamPoolHandle(pub StreamPoolSession);
 
-/// Input and output slot sizes in bytes, from the host's KiB counts.
-fn slot_bytes(input_kib: u32, output_kib: u32) -> wcol_data::error::WcolResult<(u32, u32)> {
-    let bytes = |kib: u32| {
-        kib.checked_mul(1024)
-            .ok_or_else(|| WcolError::from(format!("stream pool slot of {kib} KiB exceeds 4 GiB")))
-    };
-    Ok((bytes(input_kib)?, bytes(output_kib)?))
-}
-
+/// Open the task `program` runs, its slots the sizes the planner counted ([`Slots::for_ports`]).
 #[no_mangle]
 pub unsafe extern "C" fn wcs_sp_open_graph(
     program: *const u8,
     program_len: u32,
     input_ports: u32,
     output_ports: u32,
-    input_kib: u32,
-    output_kib: u32,
     budget_share: u32,
 ) -> *mut StreamPoolHandle {
     if program.is_null() || program_len == 0 {
@@ -49,18 +40,17 @@ pub unsafe extern "C" fn wcs_sp_open_graph(
         return ptr::null_mut();
     }
     let bytes = slice::from_raw_parts(program, program_len as usize);
-    let opened = slot_bytes(input_kib, output_kib).and_then(|(input, output)| {
-        StreamPoolSession::open_graph(
-            bytes,
-            input_ports,
-            output_ports,
-            input,
-            output,
-            budget_share,
-            // Workers' runs are R2 objects.
-            RunParts::Equal(RUN_PART_BYTES),
-        )
-    });
+    let slots = Slots::for_ports(input_ports as usize, output_ports as usize);
+    let opened = StreamPoolSession::open_graph(
+        bytes,
+        input_ports,
+        output_ports,
+        slots.input as u32,
+        slots.output as u32,
+        budget_share,
+        // Workers' runs are R2 objects.
+        RunParts::Equal(RUN_PART_BYTES),
+    );
     match opened {
         Ok(session) => {
             clear_last_error();
@@ -106,6 +96,8 @@ pub unsafe extern "C" fn wcs_sp_in_ptr(p: *mut StreamPoolHandle, port: u32) -> *
     (*p).0.input_ptr(port)
 }
 
+/// The bytes the host may write at `wcs_sp_in_ptr`: the port's slot size, or 0 while it is
+/// full or has ended.
 #[no_mangle]
 pub unsafe extern "C" fn wcs_sp_in_free(p: *mut StreamPoolHandle, port: u32) -> u32 {
     if p.is_null() {
@@ -493,7 +485,35 @@ pub static STREAM_POOL_FFI: [FfiSymbol; STREAM_POOL_FFI_LEN] = [
 mod tests {
     use super::*;
     use crate::ffi::memory::wcs_last_error_class;
+    use crate::tasks::finalise::{encode_finalise_program, FinaliseInput, FinaliseProgram};
     use wcol_data::error::ErrorClass;
+
+    /// A pool's slots are the planner's: a host asks how much it may write, and is told the
+    /// share of a port among as many.
+    #[test]
+    fn a_pools_slots_are_the_sizes_planned_for_its_ports() {
+        for inputs in [1, 65, 128] {
+            let program = encode_finalise_program(&FinaliseProgram {
+                producer_count: inputs,
+                input: FinaliseInput::Rows,
+                catalog: Vec::new(),
+                group_by: Vec::new(),
+                aggregates: Vec::new(),
+                computed: Vec::new(),
+                steps: Vec::new(),
+            });
+            // SAFETY: `program` outlives the open, and the handle is live until it is closed.
+            let free = unsafe {
+                let len = program.len() as u32;
+                let pool = wcs_sp_open_graph(program.as_ptr(), len, inputs, 1, 1);
+                assert!(!pool.is_null());
+                let free = wcs_sp_in_free(pool, 0);
+                wcs_sp_close(pool);
+                free
+            };
+            assert_eq!(free as usize, Slots::for_ports(inputs as usize, 1).input);
+        }
+    }
 
     #[test]
     fn a_call_on_a_null_pool_records_a_bug_not_an_earlier_calls_error() {

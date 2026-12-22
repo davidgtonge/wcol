@@ -75,8 +75,9 @@ impl PipelineStats {
 }
 
 /// Streams one pool task may take in or send out: the most scans one reducer reads, and the
-/// most reducers one scan feeds. The host splits fixed buffer totals across the ports
-/// (`port-budget.ts`), so widening a job does not grow a task's memory.
+/// most reducers one scan feeds. Fixed buffer totals are split across the ports
+/// ([`port_budget`](crate::transport::port_budget)), so widening a job does not grow a task's
+/// memory.
 pub const MAX_STREAM_INPUT_PORTS: usize = 128;
 pub const MAX_STREAM_OUTPUT_PORTS: usize = 128;
 
@@ -523,10 +524,17 @@ impl StreamPoolSession {
         }
     }
 
+    /// The bytes the host may write at [`Self::input_ptr`]: the port's slot, or 0 while it is
+    /// not free or has ended.
     pub fn input_free(&self, port: u32) -> u32 {
-        self.inputs.get(port as usize).map_or(0, |p| {
-            u32::from(matches!(p.slot, Slot::Free(_)) && !p.ended)
-        })
+        match self.inputs.get(port as usize) {
+            Some(InPort {
+                slot: Slot::Free(buf),
+                ended: false,
+                ..
+            }) => buf.len() as u32,
+            _ => 0,
+        }
     }
 
     pub fn input_commit(&mut self, port: u32, length: u32) -> WcolResult<()> {

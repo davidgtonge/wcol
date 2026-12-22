@@ -7,7 +7,6 @@ import { DuckDBInstance } from "@duckdb/node-api";
 import type { ExecutionTask } from "../../src/runtime/coordinator/execution-graph.ts";
 import { planJob, readParquetFooter, resultJson } from "../../src/runtime/coordinator/plan-dispatch.ts";
 import { claimingReadAt } from "../../src/runtime/coordinator/unit-claims.ts";
-import { OUTPUT_SLOTS, portKiB } from "../../src/runtime/host/port-budget.ts";
 import { createStreamPool, type SourceReadAt, type StreamPool } from "../../src/runtime/host/stream-pool.ts";
 import { instantiateCoordinatorWasm, slotWasm } from "../../src/runtime/host/wasm-node.ts";
 import { chunksOf, fileRangeReader } from "./streams.ts";
@@ -72,8 +71,6 @@ export async function openTask(
   const units = [...(task.work?.ownUnits ?? [])];
   return createStreamPool({
     ...ports,
-    inputSize: 64,
-    outputSize: portKiB(OUTPUT_SLOTS, ports.outputs),
     wasm: await slotWasm(task.slot),
     graph: { program: task.program },
     readAt: claimingReadAt(readAt, () => units.shift() ?? null),

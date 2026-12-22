@@ -30,8 +30,6 @@ export type RunStreamPoolOptions = {
   residentMemoryLimitBytes?: number;
   /** Ingress / egress mailbox counts for the stream pool. */
   layout: { inputs: number; outputs: number };
-  inputSizeKiB?: number;
-  outputSizeKiB?: number;
   /** Binds to the pool synchronously when it opens (for scan edges that may arrive before wasm load). */
   inputLatch?: PoolInputLatch;
   /** Called synchronously right after the pool is created. */

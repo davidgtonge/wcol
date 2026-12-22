@@ -137,7 +137,7 @@ Checked on local `main`, 2026-12-10 (first written against `reducer-v2` on 2026-
   refuses a frame larger than an empty slot) and the row egress
   (`RowBatchWcsEgress::poll_write`).
 - **End of input cannot overtake data.** `input_end` refuses a slot that still holds bytes.
-- **Port budgets** (`wcol-exec/src/transport/port_budget.rs`, `src/runtime/host/port-budget.ts`):
+- **Port budgets** (`wcol-exec/src/transport/port_budget.rs`, for Workers' pools too):
   each kind of buffer has a fixed total per task, split across its ports as a power of two
   between a floor and a ceiling (`port_bytes`, `Slots::for_ports`):
   - inputs: 4 MiB, 16 to 64 KiB each;

@@ -3,8 +3,9 @@
 //! each port's buffer instead of growing the isolate's memory. Sizes are powers of two between
 //! a floor and the size every port had before the split (still used up to 64 ports).
 //!
-//! The planner sizes each task's slots with these, so a task's memory is known before it runs
-//! (`wcol-aggregate/docs/task-memory.md`); the host opens its pool with what the plan says.
+//! The planner counts each task's slots with these, so a task's memory is known before it runs
+//! (`wcol-aggregate/docs/task-memory.md`), and its pool opens with them: on Workers in
+//! `wcs_sp_open_graph`, natively as `run_native` wires the graph.
 
 const KIB: usize = 1024;
 
@@ -71,9 +72,9 @@ pub fn edge_bytes(producer_outputs: usize, consumer_inputs: usize, least_frame: 
 mod tests {
     use super::*;
 
-    /// What `portKiB` in `src/runtime/host/port-budget.ts` gave before the rule moved here.
+    /// Every port keeps the largest size up to 64 ports, then they split the fixed total.
     #[test]
-    fn slots_are_the_hosts_sizes() {
+    fn slots_split_a_fixed_total_past_64_ports() {
         let cases = [
             // (ports, input KiB, output KiB)
             (0, 64, 128),

@@ -18,11 +18,10 @@ use crate::plan::execution_graph::{build_row_graph, row_root_program, ExecutionP
 use crate::plan::logical::{Body, Limit, WcolLogicalPlan};
 use crate::plan::physical_plan::PhysicalPlannerConfig;
 use crate::plan::query_dispatch::{
-    likely_floor, lower_rows, node_programs, plan_sql, same_schema, scan_floor, scan_graph,
-    scans_at_bounds, scans_whole, NodeProgram, Sql, Table,
+    likely_floor, lower_rows, node_programs, same_schema, scan_floor, scan_graph, scans_at_bounds,
+    scans_whole, NodeProgram, PlannedQuery, Table,
 };
 use crate::plan::result::{export_columns_of, i64_column_values, row_result_columns};
-use crate::plan::sql_parser::OutputItem;
 use wcol_data::error::WcolResult;
 use wcol_exec::program::row_id::{row_position, MAX_GROUP_ROWS, MAX_ROW_GROUPS, MAX_SOURCES};
 use wcol_exec::program::types::{SortKey, SortTarget};
@@ -168,26 +167,23 @@ fn group_bytes<'a>(
     groups.into_values()
 }
 
-/// A late query, its `SELECT` list and the table it reads.
-type Late<'a> = (LateQuery, Vec<OutputItem>, Table<'a>);
-
-/// The late query `sql` plans to over `objects`, or `None` when one pass reads it.
+/// The late query of `logical` and the table it reads, among `objects`, or `None` when one pass
+/// reads it.
 fn late_query<'a>(
-    sql: Sql<'_>,
+    logical: &WcolLogicalPlan,
     objects: &'a [(&'a str, &'a Plan)],
     batch_rows: u32,
     config: &PhysicalPlannerConfig,
-) -> WcolResult<Option<Late<'a>>> {
+) -> WcolResult<Option<(LateQuery, Table<'a>)>> {
     let footer = same_schema(objects)?;
-    let (logical, output) = plan_sql(sql, footer)?;
     check_read(&logical.columns, objects)?;
     let row_id = footer.leaves.len() as u32;
-    let Some(query) = row_topk(&logical, row_id) else {
+    let Some(query) = row_topk(logical, row_id) else {
         return Ok(None);
     };
     let table = Table::new(&logical.table, objects)?;
-    let late = worth_reading_late(&query, &logical, &table, batch_rows, config)?;
-    Ok(late.then_some((query, output, table)))
+    let late = worth_reading_late(&query, logical, &table, batch_rows, config)?;
+    Ok(late.then_some((query, table)))
 }
 
 /// `project` of the rows that pass `filter`, scanning `read` too.
@@ -251,14 +247,14 @@ impl LateQuery {
 }
 
 /// The first graph of a late row query: its winners' row ids, under one result column
-/// that names the row-id column. `None` when `sql` reads its rows in one pass.
-pub fn plan_late_pick<'s>(
-    sql: impl Into<Sql<'s>>,
+/// that names the row-id column. `None` when the query reads its rows in one pass.
+pub fn plan_late_pick(
+    (logical, _): &PlannedQuery,
     objects: &[(&str, &Plan)],
     batch_rows: u32,
     config: &PhysicalPlannerConfig,
 ) -> WcolResult<Option<(ExecutionPlan, crate::plan::ScanPlan, Vec<ResultColumn>)>> {
-    let Some((query, _, table)) = late_query(sql.into(), objects, batch_rows, config)? else {
+    let Some((query, table)) = late_query(logical, objects, batch_rows, config)? else {
         return Ok(None);
     };
     let plan = lower_rows(&query.pick(), &table, config.max_nodes, config)?;
@@ -280,22 +276,22 @@ pub enum LateOutput {
     Parquet { target_row_group_rows: u32 },
 }
 
-/// The second graph of a late row query, under the query's result columns: scans that read
+/// The second graph of a late row query, under its result columns, `items`: scans that read
 /// the `SELECT` list back for the row ids in `picked` (the first graph's row frames), one per
 /// column group and row group holding a picked row, and a root that puts the rows back
 /// together in the pick's order and sends them to `output`. With no rows picked the root
 /// runs alone and sends an empty answer.
-pub fn plan_late_read<'s>(
-    sql: impl Into<Sql<'s>>,
+pub fn plan_late_read(
+    (logical, items): &PlannedQuery,
     objects: &[(&str, &Plan)],
     picked: &[u8],
     batch_rows: u32,
     config: &PhysicalPlannerConfig,
     output: LateOutput,
 ) -> WcolResult<(ExecutionPlan, Vec<ResultColumn>)> {
-    let (query, items, table) = late_query(sql.into(), objects, batch_rows, config)?
+    let (query, table) = late_query(logical, objects, batch_rows, config)?
         .ok_or("this query does not read its rows late")?;
-    let columns = row_result_columns(&items)?;
+    let columns = row_result_columns(items)?;
     let ids = i64_column_values(picked, query.row_id)?;
     let nodes = read_back_scans(&query, objects, &ids, batch_rows, config)?;
     let mut steps = vec![

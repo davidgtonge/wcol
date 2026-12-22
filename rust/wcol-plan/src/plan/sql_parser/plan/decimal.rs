@@ -1,17 +1,21 @@
-//! What of DuckDB's ROUND a query plans. DuckDB rounds the value a DOUBLE holds, as
-//! [`types::round`](wcol_exec::program::types::round) does, and a DECIMAL by its digits. WCOL
-//! computes a DECIMAL in a double: the same value where its literals are exact there, such as
-//! `x * 0.5`, but `3 * 0.35` lies just short of 1.05, a tie, so ROUND of such a one is refused.
+//! Where a DECIMAL's result jumps at a boundary: ROUND, FLOOR, `%` and a cast to an integer.
+//! DuckDB computes a DECIMAL by its digits, WCOL in a double: the same value where its literals
+//! are exact there, such as `x * 0.5`, but `3 * 0.35` lies just short of 1.05, a tie. A jump of
+//! such a one is refused, never answered wrong. `CAST(x AS DOUBLE) * 0.35` is a DOUBLE in both.
 
 use super::{cast_to, expr_to_literal, number_text, Columns, PlanError};
 use crate::plan::sql_parser::{AggFn, BinOp, Expr};
 use wcol_exec::program::compute::{CastTo, Type};
 use wcol_predicate::Literal;
 
+/// Why a jump of a DECIMAL is refused, and what to write instead.
+const NOT_HELD: &str = "ROUND, FLOOR, % or a cast to an integer of a DECIMAL that no double \
+    holds, such as x * 0.35: write CAST(x AS DOUBLE) * 0.35";
+
 /// What DuckDB computes a number as, and how the double or integer WCOL holds stands to it. Of
 /// two operands, the greater is their result's.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Kind {
+pub(super) enum Kind {
     Integer,
     /// A DECIMAL, and the same value.
     Decimal,
@@ -21,6 +25,17 @@ enum Kind {
 }
 
 impl Columns<'_, '_> {
+    /// The kind of a result of `values` that jumps at a boundary.
+    pub(super) fn jumping<'e>(
+        &self,
+        values: impl IntoIterator<Item = &'e Expr<'e>>,
+    ) -> Result<Kind, PlanError> {
+        match self.greatest_kind(values) {
+            None | Some(Kind::Nearest) => Err(PlanError::Unsupported(NOT_HELD)),
+            Some(kind) => Ok(kind),
+        }
+    }
+
     /// The number that ROUND of `args` rounds, and to how many places after its point, or
     /// before it where negative.
     pub(super) fn rounded<'e, 'a>(
@@ -40,15 +55,12 @@ impl Columns<'_, '_> {
             }
         };
         let places = places.ok_or(PlanError::Unsupported("ROUND to places but a whole number"))?;
-        match self.number_kind(value) {
-            None | Some(Kind::Nearest) => Err(PlanError::Unsupported(
-                "ROUND of a DECIMAL that no double holds, such as x * 0.35",
-            )),
+        match self.jumping([value])? {
             // DuckDB fails where an integer's passes its type, which WCOL does not know.
-            Some(Kind::Integer | Kind::Decimal) if places < 0 => Err(PlanError::Unsupported(
+            Kind::Integer | Kind::Decimal if places < 0 => Err(PlanError::Unsupported(
                 "ROUND of a number but a DOUBLE to places before its point",
             )),
-            Some(_) => Ok((value, places)),
+            _ => Ok((value, places)),
         }
     }
 
@@ -135,9 +147,8 @@ mod tests {
     use wcol_data::catalog::ColumnKind;
     use wcol_exec::tasks::finalise::json::Print;
 
-    /// Why `ROUND(...)` of integer `n` and float `x` is refused, over the rows and, each column
-    /// under a SUM, over groups.
-    fn refusals(round: &str) -> [Option<PlanError>; 2] {
+    /// Why `SELECT value` of integer `n` and float `x` is refused.
+    fn refusal(value: &str) -> Option<PlanError> {
         let column = |name, float: bool| Column {
             name,
             kind: ColumnKind::Number,
@@ -147,15 +158,18 @@ mod tests {
             side: None,
         };
         let table = [column("n", false), column("x", true)];
+        let sql = format!("SELECT {value} AS v FROM t");
+        plan_query(&parse_sql_v0(&sql).unwrap(), &table).err()
+    }
+
+    /// The [`refusal`] of `round` over the rows and, each column under a SUM, over groups.
+    fn refusals(round: &str) -> [Option<PlanError>; 2] {
         let sums = |c: char| match c {
             'n' | 'x' => format!("SUM({c})"),
             c => c.to_string(),
         };
         let grouped: String = round.chars().map(sums).collect();
-        [round, &grouped].map(|round| {
-            let sql = format!("SELECT {round} AS v FROM t");
-            plan_query(&parse_sql_v0(&sql).unwrap(), &table).err()
-        })
+        [round, &grouped].map(refusal)
     }
 
     #[test]
@@ -176,26 +190,11 @@ mod tests {
             assert_eq!(refusals(round), [None; 2], "{round}");
         }
         for (round, why) in [
-            (
-                "ROUND(n * 0.35, 1)",
-                "ROUND of a DECIMAL that no double holds, such as x * 0.35",
-            ),
-            (
-                "ROUND(1.005, 2)",
-                "ROUND of a DECIMAL that no double holds, such as x * 0.35",
-            ),
-            (
-                "ROUND(n * 0.35 / 7, 1)",
-                "ROUND of a DECIMAL that no double holds, such as x * 0.35",
-            ),
-            (
-                "ROUND(CAST(n * 0.35 AS DOUBLE), 1)",
-                "ROUND of a DECIMAL that no double holds, such as x * 0.35",
-            ),
-            (
-                "ROUND(ROUND(n * 0.125, 2), 1)",
-                "ROUND of a DECIMAL that no double holds, such as x * 0.35",
-            ),
+            ("ROUND(n * 0.35, 1)", NOT_HELD),
+            ("ROUND(1.005, 2)", NOT_HELD),
+            ("ROUND(n * 0.35 / 7, 1)", NOT_HELD),
+            ("ROUND(CAST(n * 0.35 AS DOUBLE), 1)", NOT_HELD),
+            ("ROUND(ROUND(n * 0.125, 2), 1)", NOT_HELD),
             (
                 "ROUND(n, -1)",
                 "ROUND of a number but a DOUBLE to places before its point",
@@ -209,6 +208,36 @@ mod tests {
         ] {
             let refused = Some(PlanError::Unsupported(why));
             assert_eq!(refusals(round), [refused; 2], "{round}");
+        }
+    }
+    /// A FLOOR, a `%` and a cast to an integer jump as ROUND does; a cast to DOUBLE does not. Its
+    /// product cast is still the DECIMAL's, so the refusal says to cast what is multiplied.
+    #[test]
+    fn a_decimal_jumps_only_where_a_double_holds_it() {
+        for value in [
+            "FLOOR(n * 0.25)",
+            "FLOOR(n / 0.7)",
+            "FLOOR(CAST(n AS DOUBLE) * 0.35)",
+            "CAST(n * 0.5 AS INTEGER)",
+            "CAST(n * 3.5e-1 AS BIGINT)",
+            "CAST(n * 0.35 AS DOUBLE)",
+            "CAST(x * 0.35 AS BIGINT)",
+            "n % 7",
+            "n % 0.5",
+            "x % 0.35",
+        ] {
+            assert_eq!(refusal(value), None, "{value}");
+        }
+        for value in [
+            "FLOOR(n * 0.35 * 100)",
+            "FLOOR(CAST(n * 0.35 AS DOUBLE) * 100)",
+            "CAST(n * 0.35 AS INTEGER)",
+            "CAST(0.35 AS BIGINT)",
+            "n % 0.3",
+            "MOD(n * 0.1, 2)",
+        ] {
+            let refused = Some(PlanError::Unsupported(NOT_HELD));
+            assert_eq!(refusal(value), refused, "{value}");
         }
     }
 }

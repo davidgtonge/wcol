@@ -45,7 +45,8 @@ jobs:
       # first's and last's with the phase marks (marks.py).
       - name: Build
         run: |
-          build() { cargo build --release -p wcol --features native --bin native_run --manifest-path "$1/rust/Cargo.toml" --target-dir "$GITHUB_WORKSPACE/rust/target" && cp rust/target/release/native_run "$LAB/bins/$2"; }
+          # From the tree's own rust/, whose .cargo/config.toml sets the CPU that x86-64 builds need.
+          build() { (cd "$1/rust" && cargo build --release -p wcol --features native --bin native_run --target-dir "$GITHUB_WORKSPACE/rust/target") && cp rust/target/release/native_run "$LAB/bins/$2"; }
           for name in $(cut -d' ' -f1 scripts/startup-lab/refs); do
             scripts/startup-lab/checkout.sh "$name" "$LAB/src-$name"
             build "$LAB/src-$name" "$name"

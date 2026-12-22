@@ -7,6 +7,8 @@
 //! edges, the footer cache's file identity, and the count of the process's use.
 
 #![deny(unused, dead_code)]
+// `run_native`'s parts for `run_procs`, which Windows leaves out.
+#![cfg_attr(windows, allow(dead_code))]
 
 pub mod alloc_track;
 mod file_at;

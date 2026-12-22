@@ -1587,12 +1587,13 @@ fn text_column(expr: &Expr<'_>, cols: &mut Columns<'_, '_>) -> Result<u32, PlanE
     }
 }
 
-/// A text column matching a string pattern, by DuckDB's function of it: `regexp_matches` finds a
-/// regular expression in the text, and `regexp_full_match` (`~`, SIMILAR TO) matches all of it,
-/// each with DuckDB's options; `~~*` is ILIKE and `~~~` GLOB. NULL on NULL, so `negated` keeps no
-/// NULL either. A pattern LIKE's kernels run is planned as LIKE, which the scan fuses. Any other
-/// is a regular expression, parsed as written, since a full match's wrapping could close what
-/// it leaves open, and compiled as wrapped, so that one the executor cannot run fails planning.
+/// A text column matching a string pattern, by DuckDB's function of it: `regexp_matches` (`~`)
+/// finds a regular expression in the text, and `regexp_full_match` (SIMILAR TO) matches all of
+/// it, each with DuckDB's options; `~~*` is ILIKE and `~~~` GLOB. NULL on NULL, so `negated`
+/// keeps no NULL either. A pattern LIKE's kernels run is planned as LIKE, which the scan fuses.
+/// Any other is a regular expression, parsed as written, since a full match's wrapping could
+/// close what it leaves open, and compiled as wrapped, so that one the executor cannot run
+/// fails planning.
 fn matching(
     call: &Expr<'_>,
     negated: bool,
@@ -2963,7 +2964,8 @@ mod tests {
                 "NOT regexp_matches(URL, '^http://')",
                 like("http://%", true),
             ),
-            ("URL ~ 'abc'", like("abc", false)),
+            ("URL ~ 'abc'", like("%abc%", false)),
+            ("URL SIMILAR TO 'abc'", like("abc", false)),
             ("URL !~ '^abc$'", like("abc", true)),
             ("URL GLOB '*google*'", like("%google%", false)),
             ("regexp_matches(URL, 'a.c', 'l')", regex(r"a\.c", false)),
@@ -2980,7 +2982,7 @@ mod tests {
                 regex(r"(?is)^(?:.*goo.le\..*)$", false),
             ),
             ("URL NOT ILIKE 'a%'", regex("(?is)^(?:a.*)$", true)),
-            ("NOT URL !~ 'a.'", regex("^(?:a.)$", false)),
+            ("NOT URL !~ 'a.'", regex("a.", false)),
         ] {
             assert_eq!(filter(sql).map(|plan| plan.filter), Ok(vec![want]), "{sql}");
         }

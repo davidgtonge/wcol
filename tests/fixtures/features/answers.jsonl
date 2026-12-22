@@ -57,6 +57,7 @@
 {"id":"F45b","error":"Invalid Input Error: Option 'g' (global replace) is only valid for regexp_replace"}
 {"id":"F45c","ordered":true,"rows":[[4],[7],[8]]}
 {"id":"F48b","ordered":true,"rows":[[1],[2],[4],[5],[6],[7],[8]]}
+{"id":"F48c","ordered":true,"rows":[[1,1,1],[2,2,0],[3,0,0],[4,1,1],[5,2,0],[6,1,1],[7,1,0],[8,2,0]]}
 {"id":"F49b","ordered":true,"rows":[["",1],["Banana",1],["cherry pie",1],["naïve café",1],["word",3],["Äpfel",1]]}
 {"id":"F50","rows":[[1703]]}
 {"id":"F51","rows":[[10409]]}

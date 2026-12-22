@@ -414,10 +414,10 @@ fn rows_put_a_column_at_a_time_are_each_groups_merged_row() {
             .flat_map(|&id| merged[id as usize].clone())
             .collect();
         let mut words = vec![u64::MAX; ids.len() * rw];
-        c.put_rows(&ids, rw, &mut words[..]);
+        c.put_rows(ids.iter().copied(), (c.starts(), rw), &mut words[..]);
         assert_eq!(words, expect);
         let mut bytes = vec![0xa5; 8 * ids.len() * rw];
-        c.put_rows(&ids, rw, &mut bytes[..]);
+        c.put_rows(ids.iter().copied(), (c.starts(), rw), &mut bytes[..]);
         let le: Vec<u8> = expect.iter().flat_map(|w| w.to_le_bytes()).collect();
         assert_eq!(bytes, le);
     }

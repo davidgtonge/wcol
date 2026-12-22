@@ -319,7 +319,7 @@ impl Rows for Batch<'_> {
 }
 
 /// `words` little-endian and end to end in `out`.
-pub(crate) fn put_words(words: &[u64], out: &mut [u8]) {
+fn put_words(words: &[u64], out: &mut [u8]) {
     for (to, word) in out.chunks_exact_mut(8).zip(words) {
         to.copy_from_slice(&word.to_le_bytes());
     }

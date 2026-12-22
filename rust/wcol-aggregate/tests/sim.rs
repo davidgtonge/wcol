@@ -683,9 +683,9 @@ impl Request {
     }
 }
 
-/// `frame` encoded, as a host writes it into its slot.
+/// `frame` encoded, as a host writes it into its slot, over what the slot last held.
 fn encoded(frame: &mut OutputFrame) -> Vec<u8> {
-    let mut bytes = vec![0; frame.bytes()];
+    let mut bytes = vec![0xa5; frame.bytes()];
     frame.write(&mut bytes);
     bytes
 }

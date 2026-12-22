@@ -36,12 +36,12 @@
 use crate::agg::{AggError, Input, Runs};
 use crate::bypass::{self, Intake};
 use crate::columns::Widths;
-use crate::frame::{self, FrameStats, Label, RawRows, Rows};
+use crate::frame::{self, FrameStats, Label, RawRows};
 use crate::pack::Packing;
 use crate::raw::{self, Shape};
 use crate::schema::{group_hash, key_hash, Schema};
 use crate::stream::{HEADER_BYTES, MAX_FRAME};
-use crate::table::{self, clear, group, Bytes, GroupTable, KeyBatch, TableMemory};
+use crate::table::{self, clear, group, Bytes, GroupTable, KeyBatch, TableMemory, TableRows};
 use crate::{filled, ConfigError, Invalid};
 
 /// What a group's reducer is a hash of.
@@ -268,52 +268,6 @@ impl Forwarded<'_> {
     fn key(&self, k: usize) -> Option<&[u8]> {
         let (start, end) = (*self.key_offsets.get(k)?, *self.key_offsets.get(k + 1)?);
         self.keys.get(start as usize..end as usize)
-    }
-}
-
-/// One partition's run of a flushed table's groups, read in place for [`frame::encode`].
-struct Run<'a> {
-    table: &'a GroupTable,
-    ids: &'a [u32],
-    /// A group's row, read out of the table's columns on its way into the frame.
-    scratch: &'a mut [u64],
-}
-
-impl Run<'_> {
-    /// The first `n` of the run: what one frame holds.
-    fn take(self, n: usize) -> Self {
-        Run {
-            ids: &self.ids[..n],
-            ..self
-        }
-    }
-}
-
-impl Rows for Run<'_> {
-    fn count(&self) -> usize {
-        self.ids.len()
-    }
-
-    fn key(&self, i: usize) -> &[u8] {
-        self.table.key(self.ids[i] as usize)
-    }
-
-    fn hash(&self, i: usize) -> u64 {
-        self.table.hash(self.ids[i] as usize)
-    }
-
-    fn row(&mut self, i: usize, _words: usize) -> (&[u64], &[u8]) {
-        self.table.row(self.ids[i] as usize, self.scratch);
-        (self.scratch, self.table.sketches())
-    }
-
-    fn put_rows(&mut self, words: usize, out: &mut [u8]) {
-        self.table.put_rows(self.ids, words, out);
-    }
-
-    fn put_keys(&self, ends: &mut [u8], bytes: &mut [u8], hashes: &mut [u8]) -> usize {
-        let ids = self.ids.iter().map(|&id| id as usize);
-        self.table.put_keys(ids, ends, bytes, hashes)
     }
 }
 
@@ -800,16 +754,20 @@ impl Combiner {
             (Source::Table { .. }, _) => {
                 let (schema, payload) =
                     (&self.config.schema, self.config.frame_bytes - HEADER_BYTES);
-                let mut run = Run {
-                    table: self.table.as_ref().expect("a table drain has its table"),
-                    ids: &self.order[next..self.starts[partition as usize] as usize],
-                    scratch: &mut self.row,
+                let table = self.table.as_ref().expect("a table drain has its table");
+                let run = &self.order[next..self.starts[partition as usize] as usize];
+                let mut rows = TableRows {
+                    table,
+                    ids: run.iter().copied(),
+                    at: table.states().starts(),
+                    row: &mut self.row,
                 };
-                let (n, _) = frame::fitting(schema, payload, &mut run);
+                let (n, _) = frame::fitting(schema, payload, &mut rows);
                 if n == 0 {
                     return Err(no_room());
                 }
-                let len = frame::encode(out, schema, Label::NONE, passed, run.take(n));
+                rows.ids = run[..n].iter().copied();
+                let len = frame::encode(out, schema, Label::NONE, passed, rows);
                 self.stats.sent.note(len, n);
                 (n, Wrote::Frame { partition, len })
             }

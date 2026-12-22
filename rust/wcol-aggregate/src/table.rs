@@ -48,9 +48,9 @@ use core::ops::Range;
 use crate::agg::{self, Agg, AggError};
 use crate::arena::{self, Arena, Kind};
 use crate::bytes::{copy_short, le_u64};
-use crate::columns::{Columns, Layout, Merged, Stop, Widen, Widths};
+use crate::columns::{Columns, Layout, Merged, Stop, Widen, Widths, Words};
 use crate::fold;
-use crate::frame::put_keyed;
+use crate::frame::{self, put_keyed};
 use crate::key;
 use crate::pack::{Fixed, Packing, CANONICAL, MAX_FIXED};
 use crate::schema::{group_hash, Schema, COUNT_DISTINCT};
@@ -772,15 +772,19 @@ impl GroupTable {
         self.states.row(id, out);
     }
 
-    /// Groups `ids`' states, `rw` words each, little-endian and end to end in `out`: a frame's
-    /// rows, as [`GroupTable::row`] reads each.
-    pub(crate) fn put_rows(&self, ids: &[u32], rw: usize, out: &mut [u8]) {
+    /// Groups `ids`' states into `out`, laid out as `row` says ([`Columns::put_rows`]).
+    fn put_rows<W: Words + ?Sized>(
+        &self,
+        ids: impl Iterator<Item = u32> + Clone,
+        row: (&[usize], usize),
+        out: &mut W,
+    ) {
         let len = self.len;
         assert!(
-            ids.iter().all(|&id| (id as usize) < len),
+            ids.clone().all(|id| (id as usize) < len),
             "a group of {len}"
         );
-        self.states.put_rows(ids, rw, out);
+        self.states.put_rows(ids, row, out);
     }
 
     /// Groups `ids`' keys as stored and their hashes, as [`crate::frame::put_keyed`] lays them
@@ -788,12 +792,12 @@ impl GroupTable {
     /// bytes.
     pub(crate) fn put_keys(
         &self,
-        ids: impl Iterator<Item = usize>,
+        ids: impl Iterator<Item = u32>,
         ends: &mut [u8],
         bytes: &mut [u8],
         hashes: &mut [u8],
     ) -> usize {
-        let of = &self.keys.hashes;
+        let (ids, of) = (ids.map(|id| id as usize), &self.keys.hashes);
         match &self.keys.store {
             Store::Fixed(s) => put_keyed(ids.map(|id| (s.key(id), of[id])), ends, bytes, 0, hashes),
             Store::Var(s) => put_keyed(ids.map(|id| (s.key(id), of[id])), ends, bytes, 0, hashes),
@@ -833,6 +837,56 @@ impl GroupTable {
             "a table holding groups changed how it finds them"
         );
         self.find = find;
+    }
+}
+
+/// Groups `ids` of a table, read where they lie: what a frame is written from, a partition of
+/// a combiner's flush or a reducer's output.
+pub(crate) struct TableRows<'a, I> {
+    pub(crate) table: &'a GroupTable,
+    pub(crate) ids: I,
+    /// Each of the table's aggregates' first word in a row of the frame: where the table's own
+    /// rows have it ([`Columns::starts`]), or padded ([`crate::Config::emit`]).
+    pub(crate) at: &'a [usize],
+    /// Room for one row of the frame. Its words of no aggregate of the table are zeros.
+    pub(crate) row: &'a mut [u64],
+}
+
+impl<I: Iterator<Item = u32> + Clone> TableRows<'_, I> {
+    fn id(&self, i: usize) -> u32 {
+        self.ids.clone().nth(i).expect("a group of the frame")
+    }
+}
+
+impl<I: ExactSizeIterator<Item = u32> + Clone> frame::Rows for TableRows<'_, I> {
+    fn count(&self) -> usize {
+        self.ids.len()
+    }
+
+    fn key(&self, i: usize) -> &[u8] {
+        self.table.key(self.id(i) as usize)
+    }
+
+    fn hash(&self, i: usize) -> u64 {
+        self.table.hash(self.id(i) as usize)
+    }
+
+    fn row(&mut self, i: usize, words: usize) -> (&[u64], &[u8]) {
+        let id = core::iter::once(self.id(i));
+        self.table.put_rows(id, (self.at, words), self.row);
+        // Held states' slots still point into the table's.
+        (self.row, self.table.sketches())
+    }
+
+    fn put_rows(&mut self, words: usize, out: &mut [u8]) {
+        if words > self.table.states.row_words() {
+            out.fill(0);
+        }
+        self.table.put_rows(self.ids.clone(), (self.at, words), out);
+    }
+
+    fn put_keys(&self, ends: &mut [u8], bytes: &mut [u8], hashes: &mut [u8]) -> usize {
+        self.table.put_keys(self.ids.clone(), ends, bytes, hashes)
     }
 }
 
@@ -1467,7 +1521,8 @@ fn fold_states(
             *slot = (start + i) as u32;
         }
         let rows = &mut rows[..(end - start) * rw];
-        t.states.put_rows(&ids[..end - start], rw, rows);
+        let slice = ids[..end - start].iter().copied();
+        t.states.put_rows(slice, (t.states.starts(), rw), rows);
         staged.clear();
         let mut taken = 0;
         for (row, &pair) in rows.chunks_exact_mut(rw).zip(&pairs[start..end]) {

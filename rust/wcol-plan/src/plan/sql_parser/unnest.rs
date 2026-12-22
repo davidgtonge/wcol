@@ -102,6 +102,11 @@ fn join<'a>(query: &mut Written<'a>, ctes: &Ctes<'a>, names: &'a Names) -> Resul
     if key_join(query, &join, ctes) {
         return Ok(());
     }
+    if hidden(&join.left.source, ctes) || hidden(&join.right.source, ctes) {
+        return Err(PlanError::Unsupported(
+            "a JOIN of a WITH query that reads a table by a name another WITH query takes",
+        ));
+    }
     let refused = PlanError::Unsupported(
         "a JOIN but of two grouped queries of one source on their keys, or of rows to a query \
          that selects only its one key",
@@ -109,7 +114,7 @@ fn join<'a>(query: &mut Written<'a>, ctes: &Ctes<'a>, names: &'a Names) -> Resul
     /// A joined side's name and branch.
     fn side<'a>(joined: &Joined<'a>, ctes: &Ctes<'a>) -> Option<(Ident<'a>, Branch<'a>)> {
         let name = joined.alias.or(source_name(&joined.source))?;
-        Some((name, Branch::of(resolve(&joined.source, ctes)?)?))
+        Some((name, branch_read(&joined.source, ctes)?))
     }
     let (Some((left_name, left)), Some((right_name, mut right))) =
         (side(&join.left, ctes), side(&join.right, ctes))
@@ -264,7 +269,7 @@ fn semi_join<'a>(query: &mut Written<'a>, ctes: &Ctes<'a>) -> Result<(), PlanErr
         (uncut.offset, uncut.limit, uncut.from.with) = (None, None, Vec::new());
         let grouped = Branch::of(&uncut);
         let reads = grouped.is_none();
-        let Some(left) = grouped.or_else(|| Branch::of(resolve(&rest.from.source, ctes)?)) else {
+        let Some(left) = grouped.or_else(|| branch_read(&rest.from.source, ctes)) else {
             continue;
         };
         let column = |column: &Ident<'a>| match reads {
@@ -415,9 +420,9 @@ fn exists_branch<'a>(
     exprs: Vec<Expr<'a>>,
     ctes: &Ctes<'a>,
 ) -> Option<(Branch<'a>, Vec<Expr<'a>>)> {
-    if let Some(read) = resolve(&inner.from.source, ctes).filter(|_| inner.where_.is_none()) {
+    if inner.where_.is_none() && resolve(&inner.from.source, ctes).is_some() {
         let name = inner.alias.or(source_name(&inner.from.source))?;
-        let branch = Branch::of(read)?;
+        let branch = branch_read(&inner.from.source, ctes)?;
         let keys = exprs
             .iter()
             .map(|expr| output_expr(&branch, column_of(expr, name)?));
@@ -452,7 +457,7 @@ fn key_join<'a>(query: &mut Written<'a>, join: &Join<'a>, ctes: &Ctes<'a>) -> bo
         let [item] = read.select.as_slice() else {
             return None;
         };
-        let grouped_rows = resolve(&rows.source, ctes).and_then(Branch::of).is_some();
+        let grouped_rows = branch_read(&rows.source, ctes).is_some();
         let unique = read.group_by == [item.expr.clone()] && !grouped_rows;
         let column = output_name(item).filter(|_| unique && join.kind == JoinKind::Inner)?;
         let is_key = move |expr: &Expr<'a>| {
@@ -650,7 +655,7 @@ fn branch_through<'a>(query: &Written<'a>, ctes: &Ctes<'a>) -> Option<Branch<'a>
     if clauses || cut || query.distinct || !query.from.with.is_empty() {
         return None;
     }
-    let mut branch = Branch::of(resolve(&query.from.source, ctes)?)?;
+    let mut branch = branch_read(&query.from.source, ctes)?;
     let name = query.alias.or(source_name(&query.from.source))?;
     let select = (query.select.iter())
         .map(|item| {
@@ -682,6 +687,24 @@ fn resolve<'s, 'a>(source: &'s Source<'a>, ctes: &'s Ctes<'a>) -> Option<&'s Wri
         Source::Nested { query, columns, .. } if columns.is_empty() => Some(query),
         _ => None,
     }
+}
+
+/// The query `source` reads as a branch, for its reader to read in its place: `None` where the
+/// branch's own source would be another there ([`hidden`]).
+fn branch_read<'a>(source: &Source<'a>, ctes: &Ctes<'a>) -> Option<Branch<'a>> {
+    let branch = Branch::of(resolve(source, ctes)?)?;
+    (!hidden(source, ctes)).then_some(branch)
+}
+
+/// Whether `source` is a WITH query that reads a name no longer what it was there: its own, or
+/// that of a WITH query after it.
+fn hidden<'a>(source: &Source<'a>, ctes: &Ctes<'a>) -> bool {
+    let read = resolve(source, ctes).and_then(|query| source_name(&query.from.source));
+    let Some((name, read)) = source_name(source).zip(read) else {
+        return false;
+    };
+    let mut after = (ctes.iter().rev()).take_while(|(cte, _)| !same_name(*cte, name));
+    same_name(name, read) || after.any(|(cte, _)| same_name(*cte, read))
 }
 
 /// What a source is named when it has no alias: a table's or WITH query's name.

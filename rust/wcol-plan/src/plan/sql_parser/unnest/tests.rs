@@ -309,6 +309,26 @@ fn refuses_what_it_does_not_rewrite_by_name() {
     }
 }
 
+/// A WITH query's body stays where its table is not another WITH query: read by name, or refused.
+#[test]
+fn a_with_query_reads_the_table_its_name_was() {
+    let later =
+        "WITH a AS (SELECT k, COUNT(*) AS c FROM t GROUP BY k), t AS (SELECT k FROM t WHERE \
+                 b = 1)";
+    let own = "WITH t AS (SELECT k, COUNT(*) AS c FROM t GROUP BY k), a AS (SELECT * FROM t)";
+    for (with, left) in [(later, "a"), (own, "t")] {
+        refuses(
+            &format!(
+                "{with} SELECT l.k, l.c, r.d FROM {left} l JOIN (SELECT k, COUNT(*) AS d FROM t \
+                 GROUP BY k) r ON l.k = r.k"
+            ),
+            "a name another WITH query takes",
+        );
+    }
+    let read = format!("{later} SELECT k, COUNT(*) FROM t WHERE k IN (SELECT k FROM a) GROUP BY k");
+    rewrites(&read, &read);
+}
+
 #[test]
 fn numbers_nested_queries_as_the_parser_does() {
     // The joined queries were 0 and 1, the scalar subquery 2; the fused join is now 0.

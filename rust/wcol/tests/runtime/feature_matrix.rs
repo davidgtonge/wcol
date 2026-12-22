@@ -90,6 +90,10 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
         "EXISTS of an aggregate, or with OFFSET or LIMIT 0",
         &["S115", "S116", "S117", "S118"],
     ),
+    (
+        "a JOIN of a WITH query that reads a table by a name another WITH query takes",
+        &["S123"],
+    ),
     ("NULLS FIRST and NULLS LAST", &["O11", "O12"]),
     (
         "a CTE or derived table the footer answers, which writes no table to read, or of no \

@@ -104,18 +104,16 @@ impl From<sql_parser::PlanError> for WcolError {
 }
 
 /// Footers that disagree, or a table the request does not give, are the request's; the
-/// planner's own settings and checks are its bugs. A table of no row groups is a valid file,
-/// and a sort whose boundaries the footers do not give WCOL a valid query: WCOL refuses them.
+/// planner's own settings and checks are its bugs. A sort whose boundaries the footers do not
+/// give WCOL is a valid query: WCOL refuses it.
 impl From<physical_plan::PlanError> for WcolError {
     fn from(error: physical_plan::PlanError) -> Self {
         use physical_plan::PlanError as E;
         let class = match error {
             // Chunks that overlap past the fetch limit: WCOL cannot fetch them, however often.
-            E::Unsupported(_)
-            | E::Aggregates(_)
-            | E::OverlappingChunks
-            | E::NoRowGroups(_)
-            | E::RangeSort(_) => ErrorClass::Refused,
+            E::Unsupported(_) | E::Aggregates(_) | E::OverlappingChunks | E::RangeSort(_) => {
+                ErrorClass::Refused
+            }
             E::UnknownTable(_)
             | E::DuplicateTable(_)
             | E::DuplicateObject(_)
@@ -137,13 +135,8 @@ mod tests {
 
     #[test]
     fn a_valid_request_wcol_cannot_plan_is_refused_and_an_invalid_one_is_bad_input() {
-        let refused = [
-            PlanError::NoRowGroups("t".into()),
-            PlanError::RangeSort("sort-key sample is empty".into()),
-        ];
-        for error in refused {
-            assert_eq!(WcolError::from(error).class(), ErrorClass::Refused);
-        }
+        let refused = PlanError::RangeSort("sort-key sample is empty".into());
+        assert_eq!(WcolError::from(refused).class(), ErrorClass::Refused);
         let invalid = PlanError::UnknownTable("t".into());
         assert_eq!(WcolError::from(invalid).class(), ErrorClass::BadInput);
     }

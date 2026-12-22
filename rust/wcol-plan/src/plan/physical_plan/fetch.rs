@@ -5,8 +5,7 @@ use std::collections::BTreeSet;
 
 use super::*;
 
-/// The scan of each node `units` are placed on, in node order. A table of no row groups has
-/// none.
+/// The scan of each node `units` are placed on, in node order.
 pub(super) fn scans_by_node(
     units: Vec<Unit>,
     config: &PhysicalPlannerConfig,

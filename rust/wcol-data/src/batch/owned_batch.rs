@@ -824,14 +824,14 @@ impl OwnedWcolBatch {
     }
 
     /// Append rows `rows` of `view`, all in range, column by column: each column's room is
-    /// reserved once, for every row it gains.
+    /// reserved once, for every row it gains. Columns pair by place, as a view may hold one
+    /// column twice.
     fn gather(&mut self, view: &WcolBatch<'_>, rows: &[usize]) -> Result<(), String> {
-        for col in view.columns {
-            let dest = self
-                .columns
-                .iter_mut()
-                .find(|dest| dest.column() == col.column())
-                .ok_or("gather column id mismatch")?;
+        let ids = self.columns.iter().map(OwnedColumn::column);
+        if !ids.eq(view.columns.iter().map(WcolColumn::column)) {
+            return Err("gather of other columns".to_string());
+        }
+        for (dest, col) in self.columns.iter_mut().zip(view.columns) {
             match (dest, *col) {
                 (
                     OwnedColumn::I64 { values, nulls, .. },
@@ -1060,6 +1060,32 @@ mod tests {
     use super::*;
     use crate::{DictEntries, Entry};
     use std::sync::Arc;
+
+    /// A view that holds one column twice, as `SELECT a AS x, a AS y` does, gives both.
+    #[test]
+    fn a_column_held_twice_is_copied_twice() {
+        let column = WcolColumn::I64 {
+            column: 3,
+            values: crate::IntValues::I32(&[5, 6, 7]),
+            nulls: &[1, 0, 1],
+        };
+        let view = WcolBatch {
+            row_count: 3,
+            dict_scope: 0,
+            columns: &[column, column],
+        };
+        let mut views = Vec::new();
+        let rows = OwnedWcolBatch::from_view(&view, Some(&[0b110])).unwrap();
+        let rows = OwnedWcolBatch::concat(&[&rows, &rows]).unwrap();
+        for column in rows.view_with(&mut views).columns {
+            let WcolColumn::I64 { values, nulls, .. } = *column else {
+                panic!("an integer column")
+            };
+            assert_eq!(nulls, [0, 1, 0, 1]);
+            assert_eq!((values.get(1), values.get(3)), (7, 7));
+        }
+        assert_eq!(views.len(), 2);
+    }
 
     /// Rows copied from a view, all of them or the selected ones, keep their width, and a
     /// numeric dictionary expands at its entries' width: an owned batch never widens.

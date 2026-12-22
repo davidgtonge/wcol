@@ -3084,7 +3084,8 @@ fn a_grouping_step_plans_and_runs_within_a_hosts_memory() {
 }
 
 /// A CTE that groups its rows is a step whose graph writes Parquet; the query's graph reads
-/// those objects after the job's own. One the footer answers, or of no rows, is refused.
+/// those objects after the job's own. One the footer could answer writes its table all the same;
+/// one of no rows is refused.
 #[test]
 fn a_grouping_cte_is_a_step_whose_table_the_query_reads() {
     let file = hits_subset();
@@ -3111,12 +3112,11 @@ fn a_grouping_cte_is_a_step_whose_table_the_query_reads() {
         "{sources:?}"
     );
 
-    let footer_only = "SELECT c FROM (SELECT COUNT(*) AS c FROM t)";
-    let Err(error) = plan(footer_only, &[]) else {
-        panic!("{footer_only}: planned");
+    let counted = plan("SELECT c FROM (SELECT COUNT(*) AS c FROM t)", &[]);
+    let Ok(JobPlan::StepJson { exec, .. }) = counted else {
+        panic!("the counted table is not a step");
     };
-    assert_eq!(error.class(), ErrorClass::Refused);
-    assert!(error.as_str().contains("the footer answers"), "{error}");
+    assert_eq!(root_output(&exec), RootOutputKind::Parquet);
     let empty = "SELECT MAX(c) FROM (SELECT RegionID, COUNT(*) AS c FROM t WHERE CounterID < 0 GROUP BY RegionID)";
     let Ok(JobPlan::StepJson { exec, .. }) = plan(empty, &[]) else {
         panic!("the derived table is not a step");

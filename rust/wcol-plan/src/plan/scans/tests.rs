@@ -4,8 +4,10 @@ use crate::plan::physical_plan::{
     lower_to_physical, ChunkMeta, Fetch, Merge, ParquetMetadataCatalog, ParquetObject,
     Partitioning, PhysicalPlannerConfig, ScanPlan, Sink, TableMeta, WcolPhysicalPlan,
 };
+use wcol_data::catalog::{ColumnKind, Logical};
 use wcol_exec::program::compute::{ColumnExpr, Computed};
 use wcol_exec::program::types::{AggExpr, AggKind, SortTarget, WindowFunction};
+use wcol_exec::tasks::finalise::coordinator::ExportColumn;
 use wcol_exec::tasks::scan::program::ingest::IngestGroupChunk;
 use wcol_exec::tasks::scan::program::scanner::ScannerSettings;
 use wcol_predicate::{CmpOp, Literal, Predicate};
@@ -241,7 +243,17 @@ fn source() -> ScanSource {
 }
 
 fn output(shape: &Shape) -> ScanOutput {
-    scan_output(shape, &source(), &row_id(), &[], 4096)
+    let catalog = [0, 1].map(|column| CatalogColumn {
+        name: format!("c{column}"),
+        kind: ColumnKind::Number,
+        physical: INT64,
+        type_length: 0,
+        logical: Logical::None,
+        max_def: 0,
+        max_rep: 0,
+        null_free: true,
+    });
+    scan_output(shape, &source(), &row_id(), &catalog, 4096).unwrap()
 }
 
 fn row_id() -> [Computed; 1] {
@@ -378,6 +390,13 @@ fn rows_go_where_the_plan_sends_them() {
         written.send,
         RowSend::Parquet {
             row_group_rows: 100,
+            columns: vec![ExportColumn {
+                name: "c1".into(),
+                optional: false,
+                physical: INT64,
+                type_length: 0,
+                date: false,
+            }],
             partition_columns: vec![1],
         }
     );

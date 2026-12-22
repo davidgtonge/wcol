@@ -6,7 +6,9 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use wcol_aggregate::agg::Agg;
+#[cfg(feature = "native")]
 use wcol_aggregate::frame::{self, DecodeError, Origin};
+#[cfg(feature = "native")]
 use wcol_aggregate::stream::HEADER_BYTES;
 use wcol_aggregate::Cut;
 use wcol_data::error::{ErrorClass, WcolError};
@@ -389,6 +391,7 @@ fn a_program_needs_one_input_port_per_scan_and_absent_ports_that_had_no_input() 
 
 /// A scan's first frame, its first key's NULL mask given bits past its parts: framed as the
 /// frame was, but no key a scan writes.
+#[cfg(feature = "native")]
 fn a_frame_with_a_bad_key() -> Vec<u8> {
     let stream = scan(GROUPS, 0, 1, 10);
     let (frame, whole) = wcol_aggregate::stream::split(&stream)

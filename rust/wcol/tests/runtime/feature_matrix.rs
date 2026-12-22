@@ -114,8 +114,8 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
         "randomized ClickBench queries with joins, or IN, EXISTS or scalar subqueries, \
          besides the above",
         &[
-            "Ra003", "Ra056", "Ra067", "Ra076", "Ra087", "Rb005", "Rb009", "Rb018", "Rb019",
-            "Rb027", "Rb030", "Rb033", "Rb076", "Rb086", "Rb095",
+            "Ra003", "Ra056", "Ra067", "Ra076", "Rb005", "Rb009", "Rb018", "Rb019", "Rb027",
+            "Rb030", "Rb033", "Rb076", "Rb086", "Rb095",
         ],
     ),
     (

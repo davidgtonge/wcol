@@ -1041,7 +1041,7 @@ exchanges as for any column. Scan wire version 3.
   in seconds too, and `extract(minute FROM ...)` the minute of the hour, 0 to 59. The oracle
   reads them in DuckDB as `make_timestamp(seconds * 1e6)`.
 - `EXTRACT(field FROM x)` and `DATE_TRUNC('field', x)` of a DATE or TIMESTAMP
-  (`ColumnExpr::DatePart` and `DateTrunc`, year to second) are number columns too, each a
+  (`ColumnExpr::DatePart` and `DateTrunc`, year to second and the ISO week) are number columns too, each a
   loop over the stored integers knowing how many make a day (`Ticks`): a time field by
   division, a date field by the civil calendar (`wcol_data::date`), before 1970 as after. A
   start is a TIMESTAMP of its input's unit, of a DATE in seconds, which the planner prints as

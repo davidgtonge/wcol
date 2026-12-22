@@ -33,6 +33,7 @@ fn parquet_export(sql: &str) -> ExecutionPlan {
         bucket: "output".into(),
         prefix: "out/".into(),
         partition_by: vec![],
+        layout: None,
         target_file_bytes: 999_999_999,
         target_row_group_rows: 4096,
         idempotency_key: None,

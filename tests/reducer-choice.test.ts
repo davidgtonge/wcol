@@ -12,13 +12,15 @@ import { containerGroupBytes } from "../cloudflare/src/node/containers.ts";
 
 const MIB = 1024 * 1024;
 const GIB = 1024 * MIB;
-const auto = parseReducerRequest({});
+const auto = { runtime: "auto", instance: "basic" } as const;
 
 describe("reducer choice", () => {
   it("defaults to auto on basic containers", () => {
-    assert.deepEqual(auto, { runtime: "auto", instance: "basic" });
+    assert.deepEqual(parseReducerRequest({}), auto);
     assert.deepEqual(parseReducerRequest({ reducers: "container", reducerInstance: "lite" }), { runtime: "container", instance: "lite" });
-    assert.equal(parseReducerRequest({ reducerInstance: "huge" }).instance, "basic");
+    assert.deepEqual(parseReducerRequest({ reducerInstance: "huge" }), {
+      error: "reducerInstance must be one of lite, basic, standard-1, standard-2, standard-3, standard-4",
+    });
   });
 
   it("keeps groups that fit node reducers on Durable Objects", () => {

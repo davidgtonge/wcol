@@ -35,7 +35,7 @@ The sync budget is `WCOL_JOB_SYNC_MS` (10 s by default). With `0`, every job is 
 
 ### Tuning
 
-These are optional. Without them, the planner and the coordinator decide.
+These are optional. Without them, or with `null` or a count of `0`, the planner and the coordinator decide. A value of the wrong type, or one the field does not take, gets `400` naming the field.
 
 | Field | Meaning |
 |---|---|

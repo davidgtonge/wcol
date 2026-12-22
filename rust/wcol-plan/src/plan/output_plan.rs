@@ -98,17 +98,6 @@ pub fn concat_finalizer_for_graph_tasks(task_ids: &[u32]) -> OutputFinalizer {
     }
 }
 
-pub fn parse_layout_from_job(body: &str) -> Option<OutputLayout> {
-    let value: serde_json::Value = serde_json::from_str(body).ok()?;
-    let output = value.get("output")?;
-    let layout = output.get("layout")?.as_str()?;
-    match layout {
-        "single-file" | "single_file" => Some(OutputLayout::SingleFile),
-        "partitioned" => Some(OutputLayout::Partitioned),
-        _ => None,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

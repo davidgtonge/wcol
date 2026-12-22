@@ -8,6 +8,7 @@ import { CONTAINER_INSTANCES, type ContainerInstance } from "../node/containers.
 import type { JobSourceLocation } from "../../../src/runtime/coordinator/plan-dispatch.ts";
 import { containerPlanKnobs, parseReducerRequest, type ReducerRequest } from "./reducer-choice.ts";
 import type { GraphJobEnv } from "./record.ts";
+import { wholeSetting } from "./settings.ts";
 
 export type JobRequest = {
   /** The body as the planner reads it. */
@@ -37,21 +38,20 @@ export type JobLimits = {
 
 export type ParsedJobRequest = { kind: "ok"; request: JobRequest } | { kind: "invalid"; error: string };
 
-function positiveInteger(value: unknown): number | undefined {
-  return typeof value === "number" && Number.isFinite(value) && value >= 1 ? Math.floor(value) : undefined;
-}
-
-const envInteger = (value: string | undefined): number | undefined => (value?.trim() ? positiveInteger(Number(value)) : undefined);
-
+/** This deployment's limits. A setting it cannot read fails the request, naming it, rather than lift a limit. */
 export function jobLimits(
   env: Pick<GraphJobEnv, "WCOL_MAX_NODES" | "WCOL_MAX_REDUCERS" | "WCOL_MAX_CONTAINER_INSTANCE" | "WCOL_URL_SOURCE_HOSTS">,
 ): JobLimits {
-  const instance = CONTAINER_INSTANCES.find((name) => name === env.WCOL_MAX_CONTAINER_INSTANCE?.trim());
+  // `standard-4` (4 vCPU, 12 GiB) only where a deployment says so.
+  const largest = env.WCOL_MAX_CONTAINER_INSTANCE?.trim() || "standard-3";
+  const maxContainerInstance = CONTAINER_INSTANCES.find((name) => name === largest);
+  if (!maxContainerInstance) {
+    throw new Error(`WCOL_MAX_CONTAINER_INSTANCE must be one of ${CONTAINER_INSTANCES.join(", ")}, not ${JSON.stringify(largest)}`);
+  }
   return {
-    maxNodes: envInteger(env.WCOL_MAX_NODES) ?? 32,
-    maxReducers: envInteger(env.WCOL_MAX_REDUCERS) ?? 128,
-    // `standard-4` (4 vCPU, 12 GiB) only where a deployment says so.
-    maxContainerInstance: instance ?? "standard-3",
+    maxNodes: wholeSetting(env, "WCOL_MAX_NODES", 32, 1),
+    maxReducers: wholeSetting(env, "WCOL_MAX_REDUCERS", 128, 1),
+    maxContainerInstance,
     urlSourceHosts: new Set(
       (env.WCOL_URL_SOURCE_HOSTS ?? "")
         .split(",")
@@ -71,29 +71,41 @@ export function parseJobRequest(body: string, limits: JobLimits): ParsedJobReque
   if (value === null || typeof value !== "object" || Array.isArray(value)) return { kind: "invalid", error: "body must be a JSON object" };
   const fields = value as Record<string, unknown>;
   if (typeof fields.jobId !== "string" || fields.jobId.length === 0) return { kind: "invalid", error: "jobId required" };
-  const hashReducers = positiveInteger(fields.hashReducers);
-  if (hashReducers !== undefined && hashReducers > limits.maxReducers) {
-    return { kind: "invalid", error: `hashReducers must be at most ${limits.maxReducers}` };
+  const most = {
+    maxNodes: Number.MAX_SAFE_INTEGER,
+    minBytesPerNode: 2 ** 32 - 1, // The planner reads it as 32 bits.
+    hashReducers: limits.maxReducers,
+    targetGroupBytes: Number.MAX_SAFE_INTEGER,
+    maxActiveIngress: 64,
+  };
+  const counts: { [name in keyof typeof most]?: number } = {};
+  for (const name of Object.keys(most) as (keyof typeof most)[]) {
+    const count = fields[name] ?? 0;
+    if (typeof count !== "number" || !Number.isSafeInteger(count) || count < 0 || count > most[name]) {
+      return { kind: "invalid", error: `${name} must be a whole number of at most ${most[name]}` };
+    }
+    // 0 is no count: the planner chooses, as when the field is left out.
+    if (count > 0) counts[name] = count;
   }
   const reducers = parseReducerRequest(fields);
+  if ("error" in reducers) return { kind: "invalid", error: reducers.error };
   if (CONTAINER_INSTANCES.indexOf(reducers.instance) > CONTAINER_INSTANCES.indexOf(limits.maxContainerInstance)) {
     return { kind: "invalid", error: `reducerInstance must be at most ${limits.maxContainerInstance}` };
   }
-  const fail = fields.failFirstAttemptTaskId;
-  const ingress = positiveInteger(fields.maxActiveIngress);
+  const fail = fields.failFirstAttemptTaskId ?? undefined;
+  if (fail !== undefined && !(typeof fail === "string" && /^n\d+$/.test(fail))) {
+    return { kind: "invalid", error: 'failFirstAttemptTaskId must be "n" and a task id' };
+  }
   return {
     kind: "ok",
     request: {
       body,
       fields,
       jobId: fields.jobId,
-      failTaskId: typeof fail === "string" && /^n\d+$/.test(fail) ? Number(fail.slice(1)) : undefined,
+      failTaskId: fail === undefined ? undefined : Number(fail.slice(1)),
+      ...counts,
       // `WCOL_MAX_NODES` is the bound: a request may ask for fewer scans, not more.
-      maxNodes: Math.min(positiveInteger(fields.maxNodes) ?? limits.maxNodes, limits.maxNodes),
-      minBytesPerNode: positiveInteger(fields.minBytesPerNode),
-      hashReducers,
-      targetGroupBytes: positiveInteger(fields.targetGroupBytes),
-      maxActiveIngress: ingress !== undefined && ingress <= 64 ? ingress : undefined,
+      maxNodes: Math.min(counts.maxNodes ?? limits.maxNodes, limits.maxNodes),
       reducers,
     },
   };

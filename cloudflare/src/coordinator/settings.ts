@@ -29,16 +29,24 @@ type NumericSetting =
   | "WCOL_STALL_MS"
   | "WCOL_JSON_MAX_BYTES";
 
+/** `env`'s setting `name`, by the rule above. */
+export function wholeSetting<Name extends string>(
+  env: { readonly [name in Name]?: string },
+  name: Name,
+  fallback: number,
+  least: number,
+): number {
+  const raw = env[name]?.trim();
+  if (!raw) return fallback;
+  const value = Number(raw);
+  if (!Number.isSafeInteger(value) || value < least) {
+    throw new Error(`${name} must be a whole number of at least ${least}, not ${JSON.stringify(env[name])}`);
+  }
+  return value;
+}
+
 export function jobSettings(env: Pick<GraphJobEnv, NumericSetting>): JobSettings {
-  const read = (name: NumericSetting, fallback: number, least: number): number => {
-    const raw = env[name]?.trim();
-    if (!raw) return fallback;
-    const value = Number(raw);
-    if (!Number.isSafeInteger(value) || value < least) {
-      throw new Error(`${name} must be a whole number of at least ${least}, not ${JSON.stringify(env[name])}`);
-    }
-    return value;
-  };
+  const read = (name: NumericSetting, fallback: number, least: number) => wholeSetting(env, name, fallback, least);
   return {
     dispatchConcurrency: read("WCOL_DISPATCH_CONCURRENCY", DEFAULT_LIMITS.openingConcurrency, 1),
     maxActiveIngress: read("WCOL_MAX_ACTIVE_INGRESS", DEFAULT_LIMITS.maxActiveIngress, 1),

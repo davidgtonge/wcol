@@ -478,10 +478,9 @@ fail first at an end gone (`Slot::take_task`,
   need (`RunParts::Equal(RUN_PART_BYTES)`, which Workers pass). Tested
   by `run_native_runs_a_hash_job_to_its_gathers_rows`, `run_native_reads_long_spill_runs_back`
   and `a_spilling_reducer_on_a_file_host_puts_each_write_as_a_part`.
-  - A run has one temporary directory, `wcol-native-spill-<pid>-<n>` under `TMPDIR`
-    (`run_native/spill.rs`).
-  - Each task that spills appends its runs to one file there. A task writes one run at a
-    time, so a run is one extent, read back by offset.
+  - Each task that spills appends its runs to one temporary file under `TMPDIR`
+    (`run_native/spill.rs`). A task writes one run at a time, so a run is one extent, read back
+    by offset.
   - A put writes the reducer's write where it lies in its spill block
     (`Reducer::pending_write`), and a read lands in the reducer's read buffer: no copy.
   - Both run on an I/O thread, as buffered `pwrite` and `pread` with no `fsync`
@@ -491,9 +490,9 @@ fail first at an end gone (`Slot::take_task`,
     completion is applied: the session steps no reducer while its spill op is pending
     (`StreamPoolSession::step_reduce`), and the reducer has one pending op at a time. A commit
     needs no I/O, and completes on the worker.
-  - A task's file is created by the first put that reaches an I/O thread. The task's file goes
-    when the task ends, and the directory when the run ends, or, by `Drop`, when it fails. A
-    task that never spills creates nothing.
+  - A task's file is created by the first put that reaches an I/O thread, and has no name once
+    it is open (`file_at::temp_file`): it goes when the task ends, and when the run fails or its
+    process is killed. A task that never spills creates nothing.
   - The time each op is out, from its submission to its completion, is summed as the run's
     `spill_wait` (`native_bench`'s `spill_wait_ms`).
 

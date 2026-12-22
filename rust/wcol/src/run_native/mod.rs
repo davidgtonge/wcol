@@ -71,7 +71,7 @@ pub use memory::Memory;
 use memory::{Floor, Pool, Unsizable};
 pub use run::{BadTransition, Run};
 pub use single::Order;
-use spill::{Lent, Spill, SpillDir, SpillIo};
+use spill::{Lent, Spill, SpillIo};
 pub use threads::{outside, Event, Events, Outside, Probed};
 pub use threads::{Threads, IO_PLACES};
 use wiring::{least_frame, wire, TaskPorts, Wiring};
@@ -336,10 +336,9 @@ pub fn run_native<W: Write + Send>(
                 tasks,
                 claims,
                 pool,
-                spill_dir,
             } = prepared;
             let (tasks, memory) = single::run(tasks, claims, pool, sources, order)?;
-            finish_run(tasks, Waited::default(), memory, spill_dir)
+            finish_run(tasks, Waited::default(), memory)
         }
         Executor::Threads(threads) => run_threads(prepared, sources, threads, None),
     }
@@ -357,10 +356,9 @@ pub fn run_threads<W: Write + Send>(
         tasks,
         claims,
         pool,
-        spill_dir,
     } = prepared;
     let (tasks, waited, memory) = threads::run(tasks, claims, pool, sources, threads, outside)?;
-    finish_run(tasks, waited, memory, spill_dir)
+    finish_run(tasks, waited, memory)
 }
 
 /// Time threads waited: for a task to run, and for the scheduler's lock.
@@ -617,14 +615,12 @@ fn floor(program: &TaskProgram, ports: &TaskPorts, slots: Slots) -> Result<usize
         .ok_or_else(|| "the task's floor is larger than memory".into())
 }
 
-/// The tasks one process runs, none open yet, with its scans' claim queues, the pool left once
-/// the host's structures and every task's floor are reserved, and the directory their spill
-/// runs go to.
+/// The tasks one process runs, none open yet, with its scans' claim queues and the pool left once
+/// the host's structures and every task's floor are reserved.
 pub struct Prepared<W> {
     tasks: Vec<Slot<W>>,
     claims: Claims,
     pool: Pool,
-    spill_dir: SpillDir,
 }
 
 /// Which of a graph's tasks this process runs.
@@ -714,7 +710,6 @@ pub(crate) fn prepare<W: Write>(
         .collect();
     let mine = |at: &usize| local[*at].is_some();
     let (programs, pool) = reserve(tasks, &wiring, |at| mine(&at), executor, budget)?;
-    let spill_dir = SpillDir::new();
     let mut unopened: Vec<Unopened<W>> = tasks
         .iter()
         .zip(wiring.tasks)
@@ -728,7 +723,7 @@ pub(crate) fn prepare<W: Write>(
             slots,
             outs: Vec::new(),
             ins: Vec::new(),
-            spill: spill_dir.spill(task.id),
+            spill: Spill::default(),
             sink: ports.sink.then(|| sink(task.id)),
             ports,
         })
@@ -778,7 +773,6 @@ pub(crate) fn prepare<W: Write>(
         tasks: unopened.into_iter().map(Slot::Unopened).collect(),
         claims,
         pool,
-        spill_dir,
     };
     Ok((prepared, crossings))
 }
@@ -852,7 +846,6 @@ pub fn alone(
     let (outs, far_outputs) = (0..outputs)
         .map(|port| edge::sending(port, ring(Here::Producer, port)))
         .unzip();
-    let spill_dir = SpillDir::new();
     let unopened = Unopened {
         id: task.id,
         program,
@@ -860,14 +853,13 @@ pub fn alone(
         slots,
         outs,
         ins,
-        spill: spill_dir.spill(task.id),
+        spill: Spill::default(),
         sink: None,
     };
     let prepared = Prepared {
         tasks: vec![Slot::Unopened(unopened)],
         claims: Claims::new(tasks),
         pool,
-        spill_dir,
     };
     Ok(Alone {
         prepared,
@@ -876,16 +868,13 @@ pub fn alone(
     })
 }
 
-/// What the run measured, from its tasks' ends in plan order, and each sink's writer, once its
-/// spill directory is removed: an error if, counted, a task's heap passed what it held of the
-/// budget.
+/// What the run measured, from its tasks' ends in plan order, and each sink's writer: an error
+/// if, counted, a task's heap passed what it held of the budget.
 fn finish_run<W>(
     tasks: Vec<Ended<W>>,
     waited: Waited,
     memory: Memory,
-    spill_dir: SpillDir,
 ) -> Result<NativeRun<W>, NativeError> {
-    spill_dir.remove().map_err(NativeError::Host)?;
     let mut run = NativeRun {
         sinks: Vec::new(),
         spilled_bytes: 0,
@@ -1197,7 +1186,6 @@ impl<W: Write> Task<W> {
         let pipeline = session.pipeline_stats();
         drop(session);
         let fail = |error: String| task_error(id, error);
-        let spilled_bytes = spill.end().map_err(fail)?;
         let sink = match sink {
             Some(mut out) => {
                 out.flush().map_err(|err| fail(format!("sink: {err}")))?;
@@ -1210,7 +1198,7 @@ impl<W: Write> Task<W> {
             measured,
             held: 0,
             pipeline,
-            spilled_bytes,
+            spilled_bytes: spill.bytes,
             sink,
         })
     }

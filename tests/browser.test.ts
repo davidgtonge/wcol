@@ -192,12 +192,13 @@ test("a URL source says what its server lacks", async () => {
   // Answers every request whole, as a server without range support does.
   const whole = await listening(http.createServer((_request, response) => response.end(bytes)));
   // Answers ranges, but leaves out Content-Range, as a server that does not expose it to
-  // another origin looks: the size comes from a HEAD.
+  // another origin looks: the size comes from a HEAD. Asked for no range, it gives the gzipped
+  // size, as GitHub Pages does.
   const bare = await listening(
     http.createServer((request, response) => {
       const match = /bytes=(\d+)-(\d+)/.exec(request.headers.range ?? "");
       if (request.method === "HEAD" || !match) {
-        response.writeHead(200, { "Content-Length": String(bytes.byteLength) }).end();
+        response.writeHead(200, { "Content-Length": String(request.headers.range ? bytes.byteLength : bytes.byteLength - 1) }).end();
         return;
       }
       response.writeHead(206).end(bytes.subarray(Number(match[1]), Number(match[2]) + 1));

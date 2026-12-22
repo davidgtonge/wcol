@@ -43,6 +43,7 @@
   .pill { display: inline-block; padding: 2px 10px; border-radius: 999px; font-size: 12px; font-weight: 600; background: var(--accent-soft); color: var(--accent); }
   .pill.completed { background: var(--ok-soft); color: var(--ok); }
   .pill.failed { background: var(--bad-soft); color: var(--bad); }
+  [hidden] { display: none; }
   .muted { color: var(--muted); }
   .mono { font-family: var(--mono); }
   .small { font-size: 12px; }
@@ -91,8 +92,13 @@ LIMIT 10">Running total</button>
       <textarea id="sql" spellcheck="false">SELECT RegionID, COUNT(*) AS c FROM hits GROUP BY RegionID ORDER BY c DESC LIMIT 10</textarea>
       <div class="status">
         <button class="run" id="run">Run</button>
+        <button class="ghost" id="cancel" hidden>Cancel</button>
         <span class="muted small">Ctrl/Cmd + Enter</span>
         <span id="state"></span>
+      </div>
+      <div class="status" id="question" role="alert" hidden>
+        <span id="size"></span>
+        <button class="ghost" id="download">Download</button>
       </div>
       <div class="error" id="error"></div>
     </section>

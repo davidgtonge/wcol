@@ -5,7 +5,7 @@
  */
 
 import { instantiateWasm } from "../runtime/host/wasm.ts";
-import type { QueryAnswer, QueryMessage, ReplyMessage } from "./protocol.ts";
+import type { PageMessage, QueryAnswer, QueryMessage, WorkerMessage } from "./protocol.ts";
 import { browserProfile } from "./profile.ts";
 import { runBrowserQuery, type QueryWasm } from "./query.ts";
 import { blobSource, footerCache, FOOTER_CACHE_BYTES, urlSource } from "./source.ts";
@@ -54,6 +54,11 @@ function messageYield(): () => Promise<void> {
 
 const yieldNow = messageYield();
 
+const post = (message: WorkerMessage) => self.postMessage(message);
+
+/** Settles the question the running query waits on; one query runs at a time. */
+let confirmed: (goOn: boolean) => void = () => {};
+
 async function answer(message: QueryMessage): Promise<QueryAnswer> {
   const profile = browserProfile({ memoryBytes: message.memoryBytes, rowCap: message.rowCap });
   const wasm = await compiledWasm();
@@ -61,7 +66,13 @@ async function answer(message: QueryMessage): Promise<QueryAnswer> {
     message.source.kind === "file"
       ? { source: blobSource(message.source.file), location: { kind: "file", name: message.source.name } as const }
       : { source: await urlSource(message.source.url), location: { kind: "url", url: message.source.url } as const };
-  const { text, stats } = await runBrowserQuery(wasm, profile, { sql: message.sql, table: message.table, location }, source, footers, yieldNow);
+  const confirmDownload = (downloadBytes: number) =>
+    new Promise<boolean>((resolve) => {
+      confirmed = resolve;
+      post({ kind: "confirm", id: message.id, downloadBytes });
+    });
+  const request = { sql: message.sql, table: message.table, location };
+  const { text, stats } = await runBrowserQuery(wasm, profile, request, source, footers, yieldNow, confirmDownload);
   const parsed = JSON.parse(text) as { columns: string[]; rows: unknown[][]; truncated?: boolean };
   return { columns: parsed.columns, rows: parsed.rows, truncated: parsed.truncated === true, stats };
 }
@@ -69,15 +80,18 @@ async function answer(message: QueryMessage): Promise<QueryAnswer> {
 // One query at a time: each holds up to its whole memory budget.
 let queue: Promise<void> = Promise.resolve();
 
-self.addEventListener("message", (event: MessageEvent<QueryMessage>) => {
+self.addEventListener("message", (event: MessageEvent<PageMessage>) => {
   const message = event.data;
+  if (message.kind === "confirmed") {
+    confirmed(message.goOn);
+    return;
+  }
+  const { id } = message;
   queue = queue.then(async () => {
-    let reply: ReplyMessage;
     try {
-      reply = { id: message.id, ok: true, answer: await answer(message) };
+      post({ kind: "answer", id, answer: await answer(message) });
     } catch (error) {
-      reply = { id: message.id, ok: false, error: error instanceof Error ? error.message : String(error) };
+      post({ kind: "error", id, error: error instanceof Error ? error.message : String(error) });
     }
-    self.postMessage(reply);
   });
 });

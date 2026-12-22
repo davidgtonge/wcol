@@ -19,6 +19,8 @@ fn unknown_cardinality_uses_source_rows() {
     // 1M groups at ESTIMATED_GROUP_BYTES (384) over the 16 MiB default target need 23
     // reducers, rounded up to a power of two.
     assert_eq!(hash(&plan).map(|(_, partitions)| partitions), Some(32));
+    let need = GroupBytes::UpperBound(1_000_000 * ESTIMATED_GROUP_BYTES);
+    assert_eq!(plan.estimated_group_bytes, need);
 }
 
 #[test]
@@ -36,6 +38,8 @@ fn small_domain_product_stays_on_gather() {
         .unwrap(),
     );
     assert!(matches!(plan.shape, Shape::Gather(_)), "{plan:?}");
+    let need = GroupBytes::Estimate(1_000 * ESTIMATED_GROUP_BYTES);
+    assert_eq!(plan.estimated_group_bytes, need);
 }
 
 #[test]

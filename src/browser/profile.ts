@@ -2,8 +2,9 @@
  * How a browser plans and admits a query: plan data and pure decisions, no I/O, so Node runs
  * the same rules (`scripts/clickbench-browser.ts`). A query runs in one Web Worker, planned on
  * one node: one scan beside its root, its groups held in memory (a late read's read-back puts
- * each scan of the rows it picked on a slot of its own). The browser does not spill, so a
- * query whose groups would is refused before it runs.
+ * each scan of the rows it picked on a slot of its own). The browser does not spill: a query
+ * whose groups are known to need more memory than they may have is refused before it runs, and
+ * one that outgrows its budget is stopped as it does (`runBrowserQuery`).
  */
 
 import type { QueryPlan } from "../runtime/coordinator/job-flow.ts";
@@ -82,11 +83,12 @@ export function admit(profile: BrowserProfile, plan: JobPlan): QueryPlan {
     case "json":
       break;
   }
-  const groups = plan.groupBytes ?? 0;
+  const groups = plan.groupBytes;
   const room = groupBytesFor(profile);
-  if (groups > room) {
+  // An upper bound, a group a row, says nothing of how many there are: such a query runs.
+  if (groups?.kind === "estimate" && groups.bytes > room) {
     throw new Error(
-      `the query's groups need about ${mib(groups)}, more than the ${mib(room)} half of its ${mib(profile.memoryBytes)} budget, ` +
+      `the query's groups need about ${mib(groups.bytes)}, more than the ${mib(room)} half of its ${mib(profile.memoryBytes)} budget, ` +
         "and the browser does not spill: raise the memory budget, or group by fewer keys",
     );
   }

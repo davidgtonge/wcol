@@ -87,10 +87,14 @@ async function urlHead(url: string): Promise<{ size: number; etag: string | unde
   return { size: length, etag: strongEtag(head) };
 }
 
-/** `bytes=start-end` of `url`, which must answer 206; a server that sends the whole file is cut off. */
+/**
+ * `bytes=start-end` of `url`, which must answer 206; a server that sends the whole file is cut off.
+ * Not through the HTTP cache: Chrome's locks its one entry for a URL until a request's headers
+ * come, so a scan's reads would go out one at a time. A repeated query reads its bytes again.
+ */
 async function rangeFetch(url: string, start: number, end: number): Promise<Response> {
   const abort = new AbortController();
-  const response = await explainedFetch(url, { headers: { Range: `bytes=${start}-${end}` }, signal: abort.signal });
+  const response = await explainedFetch(url, { headers: { Range: `bytes=${start}-${end}` }, cache: "no-store", signal: abort.signal });
   if (response.status === 206) return response;
   abort.abort();
   if (response.status === 200) {

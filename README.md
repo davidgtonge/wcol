@@ -32,7 +32,7 @@ SQL → Planner → Parallel scans → Hash-partitioned streams → Reducers →
   in one Web Worker. On Cloudflare, jobs read Parquet directly from R2 and start compute on demand.
 - **Explicit memory budgets.** The native host reserves each task's minimum working memory before
   it starts and grants more as needed. Reducers can spill hash partitions to local disk or R2,
-  depending on the host. The browser refuses queries that would exceed its budget. Backpressure
+  depending on the host. The browser stops queries that exceed its budget. Backpressure
   limits how much intermediate data waits between tasks.
 - **Less data to decode and move.** Parquet statistics let scans skip row groups. Vectorised
   kernels reuse buffers and work on dictionary IDs where possible. Top-k scans can defer reading

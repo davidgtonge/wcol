@@ -6,6 +6,7 @@
 
 import { COORDINATOR_SLOT } from "../runtime/coordinator/execution-graph.ts";
 import { runQuery, type QueryHost, type QuerySource } from "../runtime/coordinator/job-flow.ts";
+import type { GraphPlan } from "../runtime/coordinator/job-replay.ts";
 import { bytesSink, runInProcess } from "../runtime/host/in-process.ts";
 import type { PoolWasm, WcolStreamWasm } from "../runtime/host/wasm-stream.ts";
 import { admit, planRequestFor, resultBytesFor, type BrowserProfile, type TableLocation } from "./profile.ts";
@@ -25,7 +26,7 @@ export type QueryRequest = { sql: string; table: string; location: TableLocation
 
 export type QueryStats = {
   planMs: number;
-  /** Running the graphs and printing the answer. */
+  /** Running the graphs and printing the answer, without the wait for `confirmDownload`. */
   runMs: number;
   /** Range reads of the source, footers included, and their bytes. */
   reads: number;
@@ -52,7 +53,11 @@ function counted(source: QuerySource): QuerySource & { reads(): number; bytes():
   };
 }
 
-/** Run `request` over `source`, its footer from `footer`; resolves with the answer's JSON text. */
+/**
+ * Run `request` over `source`, its footer from `footer`; resolves with the answer's JSON text.
+ * `confirmDownload` is asked before each graph's first read of a URL, with the bytes its plan may
+ * read of it, and ends the query if it says no.
+ */
 export async function runBrowserQuery(
   wasm: QueryWasm,
   profile: BrowserProfile,
@@ -60,6 +65,7 @@ export async function runBrowserQuery(
   source: QuerySource,
   footer: (source: QuerySource) => Promise<Uint8Array>,
   yieldNow: () => Promise<void>,
+  confirmDownload: (bytes: number) => Promise<boolean> = async () => true,
 ): Promise<{ text: string; stats: QueryStats }> {
   const reader = counted(source);
   const coordinator = await wasm.coordinator();
@@ -72,20 +78,31 @@ export async function runBrowserQuery(
     peakMemoryBytes = Math.max(peakMemoryBytes, used);
     return used;
   };
-  // Wasm memory only grows, and nothing caps it here: a sort or a top-k grows past its plan.
-  // Checked as the tasks yield, which they do every few steps.
+  // Wasm memory only grows, and nothing caps it here: groups the planner could not count, a sort
+  // or a top-k grow past its plan. Checked as the tasks yield, which they do every few steps.
   const guardedYield = async () => {
-    const used = measure();
-    if (used > profile.memoryBytes) {
-      throw new Error(`the query's Wasm memory grew to ${mib(used)}, past its ${mib(profile.memoryBytes)} budget`);
+    if (measure() > profile.memoryBytes) {
+      throw new Error(
+        `the query was stopped: it needs more than its ${mib(profile.memoryBytes)} memory budget. ` +
+          "Raise the budget, or group or sort fewer rows",
+      );
     }
     await yieldNow();
+  };
+  let waitedMs = 0;
+  const confirm = async (graph: GraphPlan) => {
+    if (request.location.kind !== "url") return;
+    const asked = performance.now();
+    const goOn = await confirmDownload(graph.tasks.reduce((bytes, task) => bytes + task.fetchedBytes, 0));
+    waitedMs += performance.now() - asked;
+    if (!goOn) throw new Error("the query was not run: its download was turned down");
   };
   const host: QueryHost = {
     footer,
     admit: (plan) => admit(profile, plan),
     run: (graph, sources) => {
       running = [coordinator];
+      let confirmed: Promise<void> | undefined;
       // Placed as Cloudflare places them: the coordinator slot's tasks on the query's own
       // coordinator instance (only that module has the root's steps), a node instance a slot.
       return runInProcess(graph, {
@@ -95,9 +112,11 @@ export async function runBrowserQuery(
           running.push(instance);
           return instance;
         },
-        readAt: (source, offset, length) => {
+        readAt: async (source, offset, length) => {
           const read = sources[source];
           if (!read) throw new Error(`ReadAt source ${source} out of range`);
+          // Not a table one of its steps wrote, which is held here.
+          if (read === reader) await (confirmed ??= confirm(graph));
           return read.read(offset, length);
         },
         openSink: () => bytesSink((bytes) => (heldBytes += bytes)),
@@ -120,7 +139,7 @@ export async function runBrowserQuery(
   measure();
   return {
     text: ran.answer.text,
-    stats: { planMs: ran.planMs, runMs: ran.runMs, reads: reader.reads(), bytesRead: reader.bytes(), peakMemoryBytes },
+    stats: { planMs: ran.planMs, runMs: ran.runMs - waitedMs, reads: reader.reads(), bytesRead: reader.bytes(), peakMemoryBytes },
   };
 }
 

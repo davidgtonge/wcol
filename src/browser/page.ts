@@ -5,10 +5,15 @@ import { createWcol, type QueryAnswer } from "./client.ts";
 const MIB = 1024 * 1024;
 /** Rows drawn as table rows; the rest are counted. */
 const DRAWN_ROWS = 2000;
+/**
+ * A download the visitor is asked about first: 16 seconds at 50 Mbit/s, and a good part of a
+ * phone's daily data. The sample is 60 MB, so its queries never ask.
+ */
+const LARGE_DOWNLOAD_BYTES = 100_000_000;
 /** The file the page starts on, served beside it. */
 const SAMPLE = "data/hits_subset_500k.parquet";
 
-const wcol = createWcol();
+let wcol = createWcol();
 let source: Blob | string | undefined;
 
 function element<T extends HTMLElement>(id: string): T {
@@ -27,7 +32,11 @@ const ui = {
   source: element<HTMLSpanElement>("source"),
   sql: element<HTMLTextAreaElement>("sql"),
   run: element<HTMLButtonElement>("run"),
+  cancel: element<HTMLButtonElement>("cancel"),
   state: element<HTMLSpanElement>("state"),
+  question: element<HTMLDivElement>("question"),
+  size: element<HTMLSpanElement>("size"),
+  download: element<HTMLButtonElement>("download"),
   error: element<HTMLDivElement>("error"),
   rowCount: element<HTMLSpanElement>("rowcount"),
   rows: element<HTMLTableElement>("rows"),
@@ -84,31 +93,65 @@ ui.run.addEventListener("click", () => void run());
 ui.sql.addEventListener("keydown", (event) => {
   if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) void run();
 });
+// The query stops with its worker, whatever it is doing; the next one has another.
+ui.cancel.addEventListener("click", () => {
+  wcol.terminate();
+  wcol = createWcol();
+});
 
 async function run(): Promise<void> {
+  if (ui.run.disabled) return;
   if (!source) {
     showError("Pick a file or give a URL first.");
     return;
   }
   ui.run.disabled = true;
+  ui.cancel.hidden = false;
   ui.error.textContent = "";
   setState("running", "");
-  const started = performance.now();
+  const client = wcol;
+  let started = performance.now();
+  let more = "";
+  const confirmDownload = async (bytes: number) => {
+    if (bytes <= LARGE_DOWNLOAD_BYTES) return true;
+    const asked = performance.now();
+    setState("waiting for you", "");
+    await downloadClicked(`This query may download up to about ${bytesText(bytes)}${more}.`);
+    setState("running", "");
+    started += performance.now() - asked;
+    more = " more";
+    return true;
+  };
   try {
-    const answer = await wcol.query(ui.sql.value, source, {
+    const answer = await client.query(ui.sql.value, source, {
       table: ui.table.value.trim() || "hits",
       memoryBytes: Number(ui.memory.value) * MIB,
       rowCap: Number(ui.rowCap.value),
+      confirmDownload,
     });
     showAnswer(answer, performance.now() - started);
     setState(answer.truncated ? "completed, cut at the row cap" : "completed", "completed");
   } catch (error) {
+    if (client !== wcol) {
+      setState("cancelled", "");
+      return;
+    }
     ui.wall.textContent = ms(performance.now() - started);
     showError(error instanceof Error ? error.message : String(error));
     setState("failed", "failed");
   } finally {
     ui.run.disabled = false;
+    ui.cancel.hidden = true;
+    ui.question.hidden = true;
   }
+}
+
+/** Shows `question` until its Download button is clicked. Cancel leaves it unanswered. */
+async function downloadClicked(question: string): Promise<void> {
+  ui.size.textContent = question;
+  ui.question.hidden = false;
+  await new Promise((resolve) => (ui.download.onclick = resolve));
+  ui.question.hidden = true;
 }
 
 function setState(text: string, kind: string): void {
@@ -157,5 +200,6 @@ function ms(value: number): string {
 function bytesText(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < MIB) return `${(bytes / 1024).toFixed(1)} KiB`;
-  return `${(bytes / MIB).toFixed(1)} MiB`;
+  if (bytes < 1024 * MIB) return `${(bytes / MIB).toFixed(1)} MiB`;
+  return `${(bytes / MIB / 1024).toFixed(1)} GiB`;
 }

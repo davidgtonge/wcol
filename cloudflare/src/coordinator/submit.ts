@@ -386,21 +386,21 @@ export async function submitGraphJob(ctx: GraphJobContext, request: JobRequest):
     return json({ ...status, idempotent: true });
   }
   // Descriptor + graph in R2 exist only for recovery. Write them beside the first attempt
-  // rather than before it; an attempt waits for them only before it commits, and writes them
-  // again (they are create-once) when they were not written.
-  const writeArtefacts = (): Promise<void> => {
-    const written = writeImmutable(ctx.env, jobId, prepared, digest);
-    written.catch(() => undefined);
-    return written;
-  };
+  // rather than before it, and again (they are create-once) before a retry when that failed.
+  // Resolves to the failure, so a write no attempt waits for is not an unhandled rejection.
+  const writeArtefacts = (): Promise<Error | undefined> =>
+    writeImmutable(ctx.env, jobId, prepared, digest).then(
+      () => undefined,
+      (error: unknown) => {
+        const failure = new Error(`recovery artefacts not written: ${errorMessage(error)}`);
+        console.warn(JSON.stringify({ event: "artefacts_not_written", jobId, error: failure.message }));
+        return failure;
+      },
+    );
   let artefacts = writeArtefacts();
   const recoverable = async (): Promise<void> => {
-    try {
-      await artefacts;
-    } catch (error) {
-      artefacts = writeArtefacts();
-      throw new Error(`recovery artefacts not written: ${errorMessage(error)}`);
-    }
+    const failure = await artefacts;
+    if (failure) throw failure;
   };
   const delivery = inlineDelivery(prepared.plan.kind === "json" ? ctx.settings.jobSyncMs : 0);
 
@@ -412,7 +412,9 @@ export async function submitGraphJob(ctx: GraphJobContext, request: JobRequest):
         return await runClaimedAttempt(ctx, jobId, prepared, attempt, {
           failTaskId: request.failTaskId,
           planSpan: attempt === 1 ? planSpan : undefined,
-          beforeCommit: recoverable,
+          // Recovery finishes a publication that began, and reads what it publishes from the
+          // descriptor. A JSON job commits in one write to its record, which ends recovery.
+          beforeCommit: prepared.plan.kind === "json" ? undefined : recoverable,
           deliverInline: delivery.answerInline,
         });
       } catch (error) {
@@ -424,6 +426,7 @@ export async function submitGraphJob(ctx: GraphJobContext, request: JobRequest):
         });
         switch (next.kind) {
           case "attempt":
+            artefacts = artefacts.then((failure) => failure && writeArtefacts());
             continue;
           case "publish":
             // Recovery finishes the publication the attempt began.

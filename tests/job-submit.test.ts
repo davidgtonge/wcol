@@ -106,19 +106,20 @@ function supersededContext(): GraphJobContext {
 
 /**
  * A coordinator Durable Object over in-memory storage, with `env`'s settings. `faults` fail
- * R2 writes, and storage writes of the values they name.
+ * R2 writes, and say why a storage write of a job record fails, if it does.
  */
 function coordinator(
   env: Record<string, string>,
-  faults: { put?: (key: string) => boolean | Promise<boolean>; store?: (value: unknown) => boolean } = {},
+  faults: { put?: (key: string) => boolean | Promise<boolean>; store?: (record: Partial<GraphJobRecord>) => string | undefined } = {},
 ) {
   const rows = new Map<string, unknown>();
   const store = {
     async get(key: string) {
-      return rows.get(key);
+      return structuredClone(rows.get(key));
     },
     async put(key: string, value: unknown) {
-      if (faults.store?.(value)) throw new Error("storage is unavailable");
+      const refused = faults.store?.(value as Partial<GraphJobRecord>);
+      if (refused) throw new Error(refused);
       rows.set(key, structuredClone(value));
     },
     async delete(key: string) {
@@ -214,17 +215,14 @@ describe("job submission", () => {
   });
 
   it("answers a failed attempt with its own cause when recording it fails too", async () => {
-    const job = coordinator(
-      {},
-      {
-        put: (key) => key.startsWith("_jobs/graph-failure/descriptor-"),
-        store: (value) => (value as Partial<GraphJobRecord>).failedAttempts === 1,
-      },
-    );
-    const response = await job.fetch(countJob("graph-failure"));
+    const store = (record: Partial<GraphJobRecord>) => {
+      if (record.state === "completed") return "the commit was lost";
+      return record.failedAttempts === 1 ? "storage is unavailable" : undefined;
+    };
+    const response = await coordinator({}, { store }).fetch(countJob("commit-failure"));
     const text = await response.text();
     assert.equal(response.status, 500, text);
-    assert.match(JSON.parse(text).error, /recovery artefacts not written: R2 refused/, text);
+    assert.equal(JSON.parse(text).error, "the commit was lost", text);
   });
 
   it("answers a repeated request with the first one's rows, which that one did not wait to store", async () => {
@@ -239,6 +237,25 @@ describe("job submission", () => {
     assert.equal(second.idempotent, true);
     assert.equal(second.state, "completed");
     assert.deepEqual(second.result?.rows, first.rows);
+  });
+
+  it("answers a repeated idempotency key with the first one's rows, though no recovery file was written", async () => {
+    const pending = new Promise<boolean>(() => undefined);
+    for (const [jobId, unwritten] of [["pending", pending], ["refused", true]] as const) {
+      let store: (failed: boolean) => void = () => undefined;
+      const held = new Promise<boolean>((resolve) => (store = resolve));
+      const put = (key: string) => (/\/(graph|descriptor)-/.test(key) ? unwritten : key.endsWith("/result.json") && held);
+      const jobs = coordinator({}, { put });
+      const keyed = () => jobs.fetch(countJob(jobId, { idempotencyKey: "once" }));
+      const first = (await (await keyed()).json()) as { rows: unknown[][] };
+      assert.deepEqual(first.rows, [[4]]);
+      const again = keyed();
+      store(false);
+      const second = (await (await again).json()) as { jobId: string; idempotent: boolean; result?: { rows: unknown[][] } };
+      assert.equal(second.idempotent, true);
+      assert.equal(second.jobId, jobId);
+      assert.deepEqual(second.result?.rows, first.rows);
+    }
   });
 
   it("answers a superseded request with where its job stands", async () => {

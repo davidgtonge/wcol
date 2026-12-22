@@ -53,8 +53,10 @@ export function playground(app: string): string {
 
 const runLink = (run: string, text: string) => `<a href="${GITHUB}/actions/runs/${run}">${text}</a>`;
 
-const DOWNLOAD = `<pre><code>curl -L ${GITHUB}/releases/download/v0.1.0/wcol-linux-$(uname -m).tar.gz | tar xz
-curl -LO ${GITHUB}/raw/v0.1.0/data/hits_subset_500k.parquet
+const LATEST = `${GITHUB}/releases/latest/download`;
+
+const DOWNLOAD = `<pre><code>curl -L ${LATEST}/wcol-linux-$(uname -m).tar.gz | tar xz
+curl -LO ${GITHUB}/raw/main/data/hits_subset_500k.parquet
 wcol-linux-$(uname -m)/native_run hits_subset_500k.parquet \\
   "SELECT RegionID, COUNT(*) AS n FROM hits GROUP BY RegionID ORDER BY n DESC LIMIT 5"</code></pre>`;
 
@@ -66,8 +68,9 @@ export function home({ x86, arm }: Runs): string {
 <p class="actions"><a href="/playground/">Try it in your browser</a><a href="#download">Download</a><a href="${GITHUB}">GitHub</a></p>
 
 <h2 id="download">Download</h2>
-<p>For Linux, on x86-64 or arm64. These lines fetch the program and a 60 MB sample file, and run a query:</p>
+<p>On Linux, x86-64 or arm64, these lines fetch the program and a 60 MB sample file, and run a query:</p>
 ${DOWNLOAD}
+<p>On a Mac with Apple silicon, use <code>wcol-macos-aarch64</code> in place of <code>wcol-linux-$(uname -m)</code>. For Windows, download <a href="${LATEST}/wcol-windows-x86_64.zip">the zip file</a>.</p>
 
 <h2>Speed</h2>
 <p>Total time for ClickBench's 43 queries over 100 million rows, with 4 threads and 12 GiB of memory for each engine:</p>

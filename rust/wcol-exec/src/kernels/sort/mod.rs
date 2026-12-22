@@ -137,23 +137,24 @@ impl GatheredRows {
     pub fn gather(mut batches: Vec<OwnedWcolBatch>) -> Result<Self, String> {
         let kinds = column_kinds(&batches)?;
         let rows = batches.iter().map(|batch| selected(batch).count()).sum();
+        // From the last column, which a batch lets go without moving its others.
         let mut columns = Vec::with_capacity(kinds.len());
-        for (id, kind) in kinds {
+        for (id, kind) in kinds.into_iter().rev() {
             let mut gathered = plain_col(id, kind);
             let text = match kind {
-                Resolved::Bytes => batches.iter().map(first_column_text).sum(),
+                Resolved::Bytes => batches.iter().map(last_column_text).sum(),
                 _ => 0,
             };
             gathered.reserve(rows, text);
             for batch in &mut batches {
-                let mut views = Vec::new();
-                if let Some(col) = batch.view_with(&mut views).columns.first() {
-                    push_rows(&mut gathered, col, selected(batch))?;
+                if let Some(col) = batch.last_column() {
+                    push_rows(&mut gathered, &col, selected(batch))?;
                 }
-                batch.drop_first_column();
+                batch.drop_last_column();
             }
             columns.push(gathered);
         }
+        columns.reverse();
         Ok(Self {
             columns,
             rows,
@@ -281,13 +282,11 @@ fn selected(batch: &OwnedWcolBatch) -> impl Iterator<Item = usize> + '_ {
     (0..batch.row_count()).filter(move |&row| mask.is_none_or(|mask| mask.is_selected(row)))
 }
 
-/// The text of `batch`'s first column in the rows its selection keeps.
-fn first_column_text(batch: &OwnedWcolBatch) -> usize {
-    let mut views = Vec::new();
-    match batch.view_with(&mut views).columns.first() {
-        Some(col) => selected(batch).map(|row| col.text(row).len()).sum(),
-        None => 0,
-    }
+/// The text of `batch`'s last column in the rows its selection keeps.
+fn last_column_text(batch: &OwnedWcolBatch) -> usize {
+    batch.last_column().map_or(0, |col| {
+        selected(batch).map(|row| col.text(row).len()).sum()
+    })
 }
 
 /// Where each of `ids` is in `columns`' row-id column `row_id`, which has each of its own once.

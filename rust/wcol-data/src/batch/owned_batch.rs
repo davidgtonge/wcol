@@ -32,6 +32,53 @@ enum OwnedColumn {
 }
 
 impl OwnedColumn {
+    /// A view of it, its slices borrowed.
+    fn view(&self) -> WcolColumn<'_> {
+        match self {
+            OwnedColumn::I64 {
+                column,
+                values,
+                nulls,
+            } => WcolColumn::I64 {
+                column: *column,
+                values: values.view(),
+                nulls: nulls.as_slice(),
+            },
+            OwnedColumn::F64 {
+                column,
+                values,
+                nulls,
+            } => WcolColumn::F64 {
+                column: *column,
+                values: values.view(),
+                nulls: nulls.as_slice(),
+            },
+            OwnedColumn::DictId {
+                column,
+                ids,
+                nulls,
+                dict,
+            } => WcolColumn::DictId {
+                column: *column,
+                ids: ids.as_slice(),
+                nulls: nulls.as_slice(),
+                dictionary: DictRef::Shared(dict),
+            },
+            OwnedColumn::Utf8 {
+                column,
+                offsets,
+                bytes,
+                nulls,
+            } => WcolColumn::Utf8 {
+                column: *column,
+                offsets: offsets.as_slice(),
+                lengths: None,
+                bytes: bytes.as_slice(),
+                nulls: nulls.as_slice(),
+            },
+        }
+    }
+
     fn column(&self) -> u32 {
         match self {
             Self::I64 { column, .. }
@@ -752,7 +799,7 @@ impl OwnedWcolBatch {
     }
 
     /// What holding it takes until its rows are gathered into plain columns with other batches',
-    /// a column at a time, each let go once it is copied ([`Self::drop_first_column`]): each
+    /// a column at a time, each let go once it is copied ([`Self::drop_last_column`]): each
     /// column as it is or as its plain copy, whichever is more, and the widest one's copy
     /// besides. `new` says which dictionaries are not counted yet
     /// ([`Self::heap_bytes_counting`]).
@@ -766,11 +813,14 @@ impl OwnedWcolBatch {
         held + widest
     }
 
-    /// Let its first column go, with its hold on a dictionary: its rows were copied elsewhere.
-    pub fn drop_first_column(&mut self) {
-        if !self.columns.is_empty() {
-            self.columns.remove(0);
-        }
+    /// A view of its last column.
+    pub fn last_column(&self) -> Option<WcolColumn<'_>> {
+        self.columns.last().map(OwnedColumn::view)
+    }
+
+    /// Let its last column go, with its hold on a dictionary: its rows were copied elsewhere.
+    pub fn drop_last_column(&mut self) {
+        self.columns.pop();
     }
 
     /// Append rows `rows` of `view`, all in range, column by column: each column's room is
@@ -865,51 +915,7 @@ impl OwnedWcolBatch {
     /// borrowed only as long as the view: a caller can keep it to reuse its room.
     pub fn view_with<'a, 'b>(&'a self, out: &'b mut Vec<WcolColumn<'a>>) -> WcolBatch<'b> {
         out.clear();
-        for col in &self.columns {
-            out.push(match col {
-                OwnedColumn::I64 {
-                    column,
-                    values,
-                    nulls,
-                } => WcolColumn::I64 {
-                    column: *column,
-                    values: values.view(),
-                    nulls: nulls.as_slice(),
-                },
-                OwnedColumn::F64 {
-                    column,
-                    values,
-                    nulls,
-                } => WcolColumn::F64 {
-                    column: *column,
-                    values: values.view(),
-                    nulls: nulls.as_slice(),
-                },
-                OwnedColumn::DictId {
-                    column,
-                    ids,
-                    nulls,
-                    dict,
-                } => WcolColumn::DictId {
-                    column: *column,
-                    ids: ids.as_slice(),
-                    nulls: nulls.as_slice(),
-                    dictionary: DictRef::Shared(dict),
-                },
-                OwnedColumn::Utf8 {
-                    column,
-                    offsets,
-                    bytes,
-                    nulls,
-                } => WcolColumn::Utf8 {
-                    column: *column,
-                    offsets: offsets.as_slice(),
-                    lengths: None,
-                    bytes: bytes.as_slice(),
-                    nulls: nulls.as_slice(),
-                },
-            });
-        }
+        out.extend(self.columns.iter().map(OwnedColumn::view));
         WcolBatch {
             row_count: self.row_count,
             dict_scope: self.dict_scope,
@@ -1355,10 +1361,12 @@ mod tests {
         let widest = all.columns.iter().map(plain).max().unwrap();
         assert_eq!(all.gather_bytes(|_| true), all.heap_bytes() + widest);
         let mut rest = all.clone();
-        rest.drop_first_column();
+        assert_eq!(rest.last_column(), want.last_column());
+        rest.drop_last_column();
+        let kept = rest.columns.len();
         assert_eq!(
             rest.view_with(&mut got_columns).columns,
-            &want.view_with(&mut want_columns).columns[1..]
+            &want.view_with(&mut want_columns).columns[..kept]
         );
     }
 }

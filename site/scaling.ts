@@ -637,7 +637,7 @@ ${timesPanels.join("\n")}
 <figcaption>How many times as fast as the other engine WCOL is, on the geometric mean, where every query counts the same. Like ClickBench, we first add 10 ms to each time. Hot is a query that has run before, and cold is its first try. A hollow mark counts only the queries that both engines finished.</figcaption>
 </figure>
 <p>Hot, WCOL was ${Math.min(...duckdbTimes).toFixed(1)} to ${Math.max(...duckdbTimes).toFixed(1)} times as fast as DuckDB. With ${memoryName(clickhouseFrom)} or more, ClickHouse was faster than WCOL, up to ${(1 / Math.min(...clickhouseTimes.map(({ times }) => times))).toFixed(1)} times as fast. With less memory WCOL was level with it or faster, up to ${Math.max(...clickhouseTimes.map(({ times }) => times)).toFixed(1)} times as fast.</p>
-<p>This build's times leave out opening the file and reading its footer, about 7&nbsp;ms a query, and the other engines' times count it. So for the shortest queries WCOL looks faster here than it is.</p>
+<p>The times of this build of WCOL leave out opening the file and reading its footer, some 7 to 11&nbsp;ms a query. The other engines' times count it. So for the shortest queries WCOL looks faster here than it is.</p>
 <details>
 <summary>The numbers in a table</summary>
 ${timesTable}

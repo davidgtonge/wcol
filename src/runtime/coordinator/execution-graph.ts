@@ -169,7 +169,8 @@ export function decodeExecutionPlanWire(out: Uint8Array): ExecutionPlan {
     const fetchedBytes = Number(view.getBigUint64(at, true));
     at += 8;
     const len = u32();
-    const program = out.subarray(at, at + len);
+    // Its own bytes, not a view of the wire: a view is sent, and then held, with all of its buffer.
+    const program = out.slice(at, at + len);
     at += len;
     const group = u32();
     let work: TaskWork | undefined;

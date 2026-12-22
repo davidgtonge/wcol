@@ -63,6 +63,15 @@ describe("execution graph wire", () => {
     assert.equal(v1.edges.length, 1);
     assert.equal(v1.edges[0]?.partition, undefined);
   });
+
+  it("gives a task a program that is sent without the rest of the graph", () => {
+    const plan = decodeExecutionPlanWire(graphWire(WIRE_TAG_EXECUTION_GRAPH_V2, 3));
+    assert.ok(plan.kind === "graph", plan.kind);
+    // As a call to another object, or a message to another Worker, copies it.
+    const sent = structuredClone(plan.tasks[0]!.program);
+    assert.equal(sent.byteLength, 1);
+    assert.equal(sent.buffer.byteLength, 1);
+  });
 });
 
 function graphWire(tag: number, partition: number): Uint8Array {

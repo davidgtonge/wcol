@@ -35,7 +35,7 @@ enum Op {
     Arith(ArithOp),
     Cast(CastTo),
     Floor,
-    Round(u32),
+    Round(i32),
     Compare(CmpOp),
     /// A date's or time's field, or its start, of values counting this many a day.
     Part(DateField, i64),

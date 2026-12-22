@@ -25,7 +25,8 @@ pub enum Answer {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Value {
     Int(i64),
-    /// A finite float: its magnitude, printed exactly, and its sign.
+    /// A finite float: its magnitude, printed exactly and with an exponent, as DuckDB reads a
+    /// DOUBLE and no DECIMAL, and its sign.
     Float {
         text: String,
         negative: bool,
@@ -36,7 +37,7 @@ pub enum Value {
 
 impl Value {
     pub fn float(value: f64) -> Option<Self> {
-        let text = format!("{:?}", value.abs());
+        let text = format!("{:e}", value.abs());
         let negative = value.is_sign_negative();
         value.is_finite().then_some(Self::Float { text, negative })
     }

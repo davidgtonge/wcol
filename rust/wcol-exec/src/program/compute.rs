@@ -143,7 +143,7 @@ pub enum ColumnExpr {
     Floor { column: u32 },
     /// A float rounded to `places` decimal places, as DuckDB's `round`
     /// ([`crate::program::types::round`]).
-    Round { column: u32, places: u32 },
+    Round { column: u32, places: i32 },
     /// Two numbers' or two texts' comparison as a value: 1 where it holds, 0 where not, NULL
     /// where either is.
     Compare { op: CmpOp, left: u32, right: u32 },
@@ -469,7 +469,7 @@ pub fn encode_computed(computed: &Computed, out: &mut Vec<u8>) {
         &ColumnExpr::Round { column, places } => {
             out.push(ROUND);
             push_var(out, u64::from(column));
-            push_var(out, u64::from(places));
+            push_var(out, u64::from(places as u32));
         }
         &ColumnExpr::Compare { op, left, right } => {
             out.push(COMPARE);
@@ -592,7 +592,7 @@ pub fn decode_computed(cur: &mut &[u8]) -> Result<Computed, LogicalWireError> {
         },
         ROUND => ColumnExpr::Round {
             column: read_var_u32(cur)?,
-            places: read_var_u32(cur)?,
+            places: read_var_u32(cur)? as i32,
         },
         COMPARE => ColumnExpr::Compare {
             op: decode_cmp(cur)?,
@@ -703,7 +703,7 @@ mod tests {
             },
             ColumnExpr::Round {
                 column: 3,
-                places: 2,
+                places: -2,
             },
             ColumnExpr::MapText {
                 text: 3,

@@ -3,6 +3,7 @@
  * the job record and the coordinator's in-memory attempt; an evicted coordinator answers
  * with the record alone.
  */
+import { readResult } from "./finish.ts";
 import type { LiveSnapshot } from "./live.ts";
 import { jobKey, readJobRecord, type GraphJobContext } from "./record.ts";
 
@@ -27,12 +28,6 @@ export async function liveSnapshot(ctx: GraphJobContext, jobId: string, now: num
     coordinatorColo: live?.coordinatorColo ?? null,
     sourceBytes: live?.sourceBytes ?? 0,
     error: record.error ?? null,
-    result: record.state === "completed" ? await readResult(ctx, record.resultKey) : null,
+    result: (await readResult(ctx, record)) ?? null,
   };
-}
-
-async function readResult(ctx: GraphJobContext, key: string | undefined): Promise<unknown> {
-  if (!key || !ctx.env.OUTPUT) return null;
-  const body = await ctx.env.OUTPUT.get(key);
-  return body && body.body !== null ? (JSON.parse(await body.text()) as unknown) : null;
 }

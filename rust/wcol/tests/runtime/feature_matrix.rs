@@ -58,6 +58,7 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
     ),
     ("hash and abs", &["E34", "E42"]),
     ("CASE in its simple form", &["E24"]),
+    ("CASE over aggregates", &["S106"]),
     (
         "aggregates WCOL lacks, FILTER, and SUM or AVG of DISTINCT",
         &[

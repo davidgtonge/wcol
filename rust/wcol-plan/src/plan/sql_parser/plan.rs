@@ -1,6 +1,6 @@
 //! Query planning against a column list. No file format, dictionaries, or execution state.
 
-use super::inline::has_window;
+use super::inline::{children, has_window};
 use super::walk::visit_all;
 use super::{AggFn, BinOp, Expr, Ident, Query};
 use crate::plan::logical::{Aggregate, Body, Limit, WcolLogicalPlan};
@@ -1348,17 +1348,12 @@ fn apply(
 }
 
 /// Whether `expr` aggregates: a SELECT item that does is a value of the one group of an
-/// aggregate without GROUP BY.
+/// aggregate without GROUP BY. A window's function is no aggregate of the rows.
 pub(super) fn has_aggregate(expr: &Expr<'_>) -> bool {
     match expr {
         Expr::Agg { .. } => true,
-        Expr::Binary { left, right, .. }
-        | Expr::Compare { left, right, .. }
-        | Expr::And(left, right)
-        | Expr::Or(left, right) => has_aggregate(left) || has_aggregate(right),
-        Expr::Call { args, .. } => args.iter().any(has_aggregate),
-        Expr::Cast { expr, .. } => has_aggregate(expr),
-        _ => false,
+        Expr::Window(_) => false,
+        _ => children(expr).into_iter().any(has_aggregate),
     }
 }
 
@@ -3343,6 +3338,8 @@ mod tests {
             "SELECT COUNT(*) + 1, URL FROM hits",
             "SELECT CounterID, CASE WHEN COUNT(*) > 1 THEN 1 ELSE 0 END FROM hits \
               GROUP BY CounterID",
+            // One group, though only its CASE aggregates: no rows to count in its place.
+            "SELECT COUNT(*) FROM (SELECT CASE WHEN COUNT(*) > 1 THEN 1 END AS n FROM hits) t",
         ] {
             assert!(
                 matches!(plan(sql), Err(PlanError::Unsupported(_))),

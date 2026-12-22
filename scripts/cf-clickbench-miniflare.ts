@@ -40,25 +40,27 @@ const TARGET_GROUP_BYTES = process.env.CLICKBENCH_TARGET_GROUP_BYTES
 
 /**
  * Spill runs every task of `jobId` committed, and the largest task Wasm memory, from its
- * progress records in R2. Two reducers can share a 128 MB isolate, so the peak is the budget.
+ * timing records in R2: written after its output, so the job's own is waited for first. Two
+ * reducers can share a 128 MB isolate, so the peak is the budget.
  */
 async function spillStatsOf(
   mf: Miniflare,
   jobId: string,
 ): Promise<{ spillRuns: number; peakWasmMiB: number; peakTask?: Record<string, unknown> }> {
-  type Progress = { spillRuns?: number; wasmMemoryBytes?: number };
+  type TaskRecord = { spillRuns?: number; wasmMemoryBytes?: number };
+  await timedRecord(getJob, jobId, 250);
   const bucket = await mf.getR2Bucket("OUTPUT");
   let spillRuns = 0;
-  let peak: Progress = {};
+  let peak: TaskRecord = {};
   let cursor: string | undefined;
   do {
     const page = await bucket.list({ prefix: `_jobs/${jobId}/`, cursor });
     for (const object of page.objects) {
-      if (!object.key.endsWith("-progress.json")) continue;
+      if (!object.key.endsWith("-slots.json")) continue;
       const body = await bucket.get(object.key);
-      const progress: Progress = body ? JSON.parse(await body.text()) : {};
-      spillRuns += progress.spillRuns ?? 0;
-      if ((progress.wasmMemoryBytes ?? 0) > (peak.wasmMemoryBytes ?? 0)) peak = progress;
+      const record: TaskRecord = body ? JSON.parse(await body.text()) : {};
+      spillRuns += record.spillRuns ?? 0;
+      if ((record.wasmMemoryBytes ?? 0) > (peak.wasmMemoryBytes ?? 0)) peak = record;
     }
     cursor = page.truncated ? page.cursor : undefined;
   } while (cursor);

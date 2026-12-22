@@ -101,7 +101,7 @@ export async function runPrepared(
     };
     // Off the critical path: the colo lookup is one fetch per isolate.
     void coloOnce().then((colo) => console.log(JSON.stringify({ ...fields, colo })));
-    ctx.waitUntil(writeAttemptTiming(ctx, job.jobId, attempt, prepared.graph, report, failure).catch(() => undefined));
+    ctx.waitUntil(writeAttemptTiming(ctx, job, attempt, prepared.graph, report, failure).catch(() => undefined));
   }
 }
 

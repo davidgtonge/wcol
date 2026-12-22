@@ -57,8 +57,6 @@ export type ReducerIngressSession = {
   waitForStream(scanIndex: number): Promise<ReadableStream<Uint8Array>>;
   ingresses(): ReadableStream<Uint8Array>[];
   acceptedScanIndexes(): number[];
-  /** Registrations in arrival order. `outstanding` is the count after this accept. */
-  admissions(): { scanIndex: number; enteredAt: number; outstanding: number }[];
   /** Scanner finished and never accepted a stream for this slot. */
   producedNothing(scanIndex: number): boolean;
   assertAttempt(jobId: string, executionAttempt: number): void;
@@ -83,7 +81,6 @@ export function createReducerIngressSession(args: ScanEdgeSessionArgs): ReducerI
   const throwIfFailed = (): void => {
     if (failure) throw failure.error;
   };
-  const admissions: { scanIndex: number; enteredAt: number; outstanding: number }[] = [];
   const consumeSignals = slots.map(() => waiter());
 
   const wake = (slot: Slot) => slot.signal.wake();
@@ -129,11 +126,6 @@ export function createReducerIngressSession(args: ScanEdgeSessionArgs): ReducerI
       if (slot.edge.kind === "accepted") throw new Error(`duplicate acceptScanEdge for scan ${scanIndex}`);
       if (slot.edge.kind === "empty") throw new Error(`acceptScanEdge for completed scan ${scanIndex}`);
       slot.edge = { kind: "accepted", stream };
-      admissions.push({
-        scanIndex,
-        enteredAt: Date.now(),
-        outstanding: slots.reduce((count, item) => count + (item.edge.kind === "accepted" ? 1 : 0), 0),
-      });
       wake(slot);
       return { accepted: true as const };
     },
@@ -213,9 +205,6 @@ export function createReducerIngressSession(args: ScanEdgeSessionArgs): ReducerI
     },
     acceptedScanIndexes() {
       return slots.flatMap((slot, index) => (slot.edge.kind === "accepted" ? [index] : []));
-    },
-    admissions() {
-      return admissions.slice();
     },
     producedNothing(scanIndex) {
       requireIndex(scanIndex, args.expectedScans);

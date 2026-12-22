@@ -587,7 +587,9 @@ impl RowBatchWcsIngress {
                     batches.push(batch);
                 }
                 FRAME_END => *stream_complete = true,
-                _ => {}
+                other => {
+                    return Err(format!("wcs: a row stream with a frame of type {other}").into())
+                }
             }
             Ok(())
         })

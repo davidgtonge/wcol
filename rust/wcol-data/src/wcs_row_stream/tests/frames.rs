@@ -114,6 +114,17 @@ fn direct_feed_includes_end() {
 }
 
 #[test]
+fn a_frame_no_row_stream_has_fails_the_reader() {
+    for frame_type in [0, crate::wcs::FRAME_PARTIAL, 7] {
+        let mut wire = [0; crate::wcs::WCS_HEADER_BYTES];
+        crate::wcs::write_header(&mut wire, frame_type, 0, 0, 0);
+        let error = RowBatchWcsIngress::new().feed(&wire).unwrap_err();
+        let type_of = format!("type {frame_type}");
+        assert!(error.as_str().contains(&type_of), "{error}");
+    }
+}
+
+#[test]
 fn fragmented_chunks_round_trip_one_batch() {
     let mut batch = OwnedWcolBatch::empty();
     batch.push_i64_column(0, vec![1, 2, 3], vec![1; 3]);

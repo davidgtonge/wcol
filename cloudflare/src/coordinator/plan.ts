@@ -10,6 +10,7 @@ import {
 import { decodeExecutionPlanWire, type ExecutionPlan } from "../../../src/runtime/coordinator/execution-graph.ts";
 import type { QueryPlan } from "../../../src/runtime/coordinator/job-flow.ts";
 import { assertNoStreamFanOut, isFullyColocated, type GraphPlan } from "../../../src/runtime/coordinator/job-replay.ts";
+import { WcolError } from "../../../src/runtime/error-class.ts";
 import { HttpRangeSource } from "../../../src/runtime/host/ports/http-range.ts";
 import { R2RangeSource } from "../../../src/runtime/host/ports/r2-read.ts";
 import { sha256Hex } from "../digest.ts";
@@ -69,9 +70,9 @@ export async function readFooter(
   }
   const bucket = r2Bucket(env, location.bucket);
   const head = await objectHead(bucket, location.key);
-  if (!head) throw new Error(`object not found: ${location.bucket}/${location.key}`);
+  if (!head) throw new WcolError("bad_input", `object not found: ${location.bucket}/${location.key}`);
   const { size: fileSize, etag } = head;
-  if (!fileSize) throw new Error(`object has no size: ${location.bucket}/${location.key}`);
+  if (!fileSize) throw new WcolError("bad_input", `object has no size: ${location.bucket}/${location.key}`);
   // An etag names one immutable version, so its footer can be reused across jobs
   // (and fetched by tooling: R2 has no ranged reads from outside a Worker).
   const cacheKey = etag ? footerCacheKey(location.bucket, location.key, etag) : null;
@@ -289,7 +290,7 @@ export async function pinnedFooters(
 ): Promise<{ fileSize: number; footer: Uint8Array }[]> {
   const pinned = await pinSources(env, sources.map((source) => source.location));
   return pinned.map((read, index) => {
-    if (read.etag !== sources[index]!.etag) throw new Error("a job source changed while the job ran");
+    if (read.etag !== sources[index]!.etag) throw new WcolError("bad_input", "a job source changed while the job ran");
     return { fileSize: read.size, footer: read.footer };
   });
 }

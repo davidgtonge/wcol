@@ -3,14 +3,20 @@
 //! ```text
 //! cargo run --release -p wcol --features native --bin native_run -- \
 //!     data/hits_subset_500k.parquet 'SELECT COUNT(*) FROM hits' [--threads N] [--nodes N] \
-//!     [--table hits] [--memory BYTES]
+//!     [--table hits] [--memory BYTES] [--share N] [--row-cap N] \
+//!     [--types COLUMN=TYPE,...]
 //! ```
 //! The query is planned for the native host on at most `--nodes` scans (default:
 //! `native_job::default_scans`, one a worker up to the host's 128 input streams) and run on
 //! `--threads` workers (default: one a core); `--threads 0` runs the single-thread
 //! executor in tier order. A graph runs within `--memory` bytes (default: three quarters of the
 //! memory it may use, or all but 1 GiB past 4 GiB, `budget_of`): refused before any task opens
-//! if its tasks' floors exceed it, and its reducers grow from the rest or spill.
+//! if its tasks' floors exceed it, and its reducers grow from the rest or spill. `--share N` says
+//! that N such processes run at once: the default workers and budget are then one's share.
+//!
+//! `--types` reads integer columns as `DATE` (days) or `TIMESTAMP_S` (seconds), as a job's
+//! source `types` do: a file such as ClickBench's stores them without a logical type. An answer
+//! of more than `--row-cap` rows (default: 100,000; 0: no cap) is cut there and marked truncated.
 //!
 //! The answer prints as the JSON a caller gets, and then the time goes to stderr: from opening
 //! the file to the answer written, so it counts reading and parsing the footer, as a process
@@ -21,7 +27,7 @@ use std::fs::File;
 use std::io::Write;
 use std::time::Instant;
 
-use serde_json::Map;
+use serde_json::{Map, Value};
 use wcol::alloc_track;
 use wcol::native_job::{default_scans, footer, json_body, plan, run_job};
 use wcol::run_native::{Executor, Order, Source, Threads};
@@ -35,10 +41,11 @@ static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 /// Workers' batch rows (`plan-dispatch.ts`).
 const BATCH_ROWS: u32 = 32_768;
-/// Rows an answer may hold before it is cut short and marked truncated.
+/// Rows an answer may hold before it is cut short and marked truncated, unless `--row-cap` says.
 const ROW_CAP: u32 = 100_000;
 const USAGE: &str = "usage: native_run <file.parquet> <sql> [--threads N] [--nodes N] \
-                     [--table NAME] [--memory BYTES]";
+                     [--table NAME] [--memory BYTES] [--share N] [--row-cap N] \
+                     [--types COLUMN=TYPE,...]";
 
 struct Args {
     path: String,
@@ -47,15 +54,20 @@ struct Args {
     threads: usize,
     nodes: u32,
     budget: u64,
+    row_cap: u32,
+    types: Map<String, Value>,
 }
 
 fn parse_args() -> Result<Args, String> {
     let mut args = std::env::args().skip(1);
     let mut positional = Vec::new();
     let mut table = "hits".to_string();
-    let mut threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let mut threads = None;
+    let mut share = 1;
     let mut nodes = None;
     let mut budget = None;
+    let mut row_cap = ROW_CAP;
+    let mut types = Map::new();
     let number = |value: Option<String>, flag: &str| {
         value
             .and_then(|v| v.parse::<usize>().ok())
@@ -63,21 +75,29 @@ fn parse_args() -> Result<Args, String> {
     };
     while let Some(arg) = args.next() {
         match arg.as_str() {
-            "--threads" => threads = number(args.next(), "--threads")?,
+            "--threads" => threads = Some(number(args.next(), "--threads")?),
+            "--share" => share = number(args.next(), "--share")?.max(1),
             "--nodes" => nodes = Some(number(args.next(), "--nodes")? as u32),
             "--table" => table = args.next().ok_or("--table needs a name")?,
             "--memory" => budget = Some(number(args.next(), "--memory")? as u64),
+            "--row-cap" => {
+                row_cap = u32::try_from(number(args.next(), "--row-cap")?)
+                    .map_err(|_| format!("--row-cap is at most {}", u32::MAX))?;
+            }
+            "--types" => types = parse_types(&args.next().ok_or("--types needs a list")?)?,
             _ => positional.push(arg),
         }
     }
     let [path, sql]: [String; 2] = positional.try_into().map_err(|_| USAGE.to_string())?;
+    let cores = || std::thread::available_parallelism().map_or(1, |n| n.get());
+    let threads = threads.unwrap_or_else(|| (cores() / share).max(1));
     let nodes = nodes.unwrap_or(default_scans(threads));
     if nodes == 0 {
         return Err("--nodes must be positive".into());
     }
     let budget = match budget {
         Some(budget) => budget,
-        None => default_budget()?,
+        None => default_budget(share as u64)?,
     };
     Ok(Args {
         path,
@@ -86,15 +106,29 @@ fn parse_args() -> Result<Args, String> {
         threads,
         nodes,
         budget,
+        row_cap,
+        types,
     })
+}
+
+/// `EventDate=DATE,EventTime=TIMESTAMP_S` as a source's `types`, which the planner checks.
+fn parse_types(list: &str) -> Result<Map<String, Value>, String> {
+    let typed = |item: &str| {
+        let (column, ty) = item
+            .split_once('=')
+            .ok_or_else(|| format!("--types takes COLUMN=TYPE, not {item:?}"))?;
+        Ok((column.to_string(), Value::from(ty)))
+    };
+    list.split(',').map(typed).collect()
 }
 
 /// The budget unless `--memory` gives one: `budget_of` the memory this process may use, the
 /// machine's physical memory or its cgroup's `memory.max` where that is less.
-fn default_budget() -> Result<u64, String> {
+fn default_budget(share: u64) -> Result<u64, String> {
     let physical = physical_memory().ok_or("cannot read the machine's memory: give --memory")?;
     Ok(budget_of(
         cgroup_limit().map_or(physical, |limit| limit.min(physical)),
+        share,
     ))
 }
 
@@ -138,13 +172,16 @@ fn physical_memory() -> Option<u64> {
     filled.then_some(status.bytes[0])
 }
 
-/// Three quarters of `limit`, or all but 1 GiB of it where that is more (past 4 GiB). The rest is
+/// The budget of each of `share` processes that run at once within `limit`: for one alone,
+/// three quarters of `limit`, or all but 1 GiB of it where that is more (past 4 GiB). The rest is
 /// for what the budget does not count (stacks, the allocator's free pages and huge pages, the
 /// footer), the page cache that holds the file, and the OS: under cgroup limits that came to at
 /// most about 125 MiB up to 4 GiB, and huge pages added 100–200 MiB past it, so a fixed 1 GiB
-/// covers a large machine without leaving a quarter of it idle.
-fn budget_of(limit: u64) -> u64 {
-    (limit / 4 * 3).max(limit.saturating_sub(1 << 30))
+/// covers a large machine without leaving a quarter of it idle. Each process past the first adds
+/// what its own budget does not count, 128 MiB.
+fn budget_of(limit: u64, share: u64) -> u64 {
+    let limit = limit.saturating_sub((share - 1) * (128 << 20));
+    (limit / 4 * 3).max(limit.saturating_sub(1 << 30)) / share
 }
 
 /// This process's cgroup v2 `memory.max`, if it has one: `None` on cgroup v1, outside Linux, or
@@ -166,10 +203,13 @@ fn run(args: &Args, out: &mut impl Write) -> Result<(), String> {
     let body = json_body(
         &args.table,
         &args.sql,
-        ROW_CAP,
+        args.row_cap,
         Some(args.budget),
         &Map::new(),
     );
+    let mut body: Value = serde_json::from_str(&body).map_err(|err| err.to_string())?;
+    body["sources"][&args.table]["types"] = Value::Object(args.types.clone());
+    let body = body.to_string();
     let request = PlanRequest {
         max_nodes: args.nodes,
         batch_rows: BATCH_ROWS,
@@ -217,17 +257,32 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::budget_of;
+    use super::{budget_of, parse_types};
 
     const GIB: u64 = 1 << 30;
 
     #[test]
     fn budget_is_three_quarters_up_to_4_gib_then_all_but_1_gib() {
-        assert_eq!(budget_of(GIB), 3 * GIB / 4);
-        assert_eq!(budget_of(2 * GIB), 3 * GIB / 2);
-        assert_eq!(budget_of(4 * GIB), 3 * GIB);
-        assert_eq!(budget_of(8 * GIB), 7 * GIB);
-        assert_eq!(budget_of(32 * GIB), 31 * GIB);
-        assert_eq!(budget_of(0), 0);
+        assert_eq!(budget_of(GIB, 1), 3 * GIB / 4);
+        assert_eq!(budget_of(2 * GIB, 1), 3 * GIB / 2);
+        assert_eq!(budget_of(4 * GIB, 1), 3 * GIB);
+        assert_eq!(budget_of(8 * GIB, 1), 7 * GIB);
+        assert_eq!(budget_of(32 * GIB, 1), 31 * GIB);
+        assert_eq!(budget_of(0, 1), 0);
+    }
+
+    #[test]
+    fn processes_that_run_at_once_split_what_128_mib_for_each_past_the_first_leaves() {
+        assert_eq!(budget_of(32 * GIB, 4), (31 * GIB - 3 * GIB / 8) / 4);
+        assert_eq!(budget_of(2 * GIB, 4), (2 * GIB - 3 * GIB / 8) / 4 * 3 / 4);
+        assert_eq!(budget_of(GIB / 4, 4), 0);
+    }
+
+    #[test]
+    fn types_are_a_list_of_columns_and_their_types() {
+        let types = parse_types("EventDate=DATE,EventTime=TIMESTAMP_S").unwrap();
+        assert_eq!(types["EventDate"], "DATE");
+        assert_eq!(types["EventTime"], "TIMESTAMP_S");
+        assert!(parse_types("EventDate").is_err());
     }
 }

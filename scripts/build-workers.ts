@@ -17,6 +17,12 @@ export const distDir = path.join(ROOT, "cloudflare", "dist");
 export const nodeOut = path.join(distDir, "node-worker.js");
 export const coordinatorOut = path.join(distDir, "coordinator-worker.js");
 
+/**
+ * What a local Miniflare runs both Workers with: their Wrangler files' date and flags, less
+ * `durable_object_io_tasks_prevent_eviction`, which its runtime does not know.
+ */
+export const LOCAL_COMPATIBILITY = { compatibilityDate: "2026-01-01", compatibilityFlags: ["enhanced_error_serialization"] };
+
 /** `cloudflare:workers` is the runtime's; each Wasm is a module rule beside the bundle. */
 function bundlePlugin(): esbuild.Plugin {
   return {

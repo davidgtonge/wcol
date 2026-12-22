@@ -88,17 +88,16 @@ pub fn plan_fusion(specs: &[Predicate], columns: &[ColumnMeta]) -> FusionPlan {
 }
 
 fn fusable(spec: &Predicate, columns: &[ColumnMeta]) -> bool {
-    let Some(meta) = columns.get(spec.column() as usize) else {
-        return false;
-    };
-    can_evaluate(spec, meta.physical)
+    evaluates(spec, columns)
         && wcol_predicate::compile(std::slice::from_ref(spec), columns).is_some()
 }
 
-/// Plan-time capability: encodings are chosen per page; unsupported pages still evaluate
-/// these shapes against that page's values.
-fn can_evaluate(spec: &Predicate, physical: i32) -> bool {
-    match physical {
+/// Whether the scanner evaluates `spec` on every page of its column, whatever the encoding.
+pub(crate) fn evaluates(spec: &Predicate, columns: &[ColumnMeta]) -> bool {
+    let Some(meta) = columns.get(spec.column() as usize) else {
+        return false;
+    };
+    match meta.physical {
         1 | 2 => matches!(
             spec,
             Predicate::Compare {

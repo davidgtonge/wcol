@@ -5,6 +5,7 @@
 
 import { DurableObject } from "cloudflare:workers";
 import { coloOnce } from "../colo.ts";
+import { errorReceipt, type ErrorReceipt } from "../../../src/runtime/error-class.ts";
 import type { ResidentGraph, ResidentMemoryStats } from "../../../src/runtime/host/resident-graph.ts";
 import {
   abortHashAttemptOnNode,
@@ -127,6 +128,8 @@ export class WcolNode extends DurableObject {
    */
   private executionAbort: AbortController | null = null;
   private lastEnd: SessionEnd | null = null;
+  /** The first failure of this object's attempt, for the abort that follows it. */
+  private failure: ErrorReceipt | undefined;
   private nextExecutionId = 1;
 
   constructor(state: DurableObjectState, env: GraphTaskEnv) {
@@ -228,6 +231,11 @@ export class WcolNode extends DurableObject {
       touchNodeLease(this.execution);
       beat();
     };
+  }
+
+  /** A task of `execution` failed: the cause, unless the attempt was already told to stop. */
+  private noteFailure(execution: NodeExecution, error: unknown): void {
+    if (!attemptSuperseded(this.aborted, null, execution)) this.failure ??= errorReceipt(error);
   }
 
   private owns(executionId: number): boolean {
@@ -449,7 +457,11 @@ export class WcolNode extends DurableObject {
         holder: this.hashIngress,
         durableObjectId: this.nodeState.id.toString(),
         waitUntil: (promise) => this.persist(execution.id, promise),
-        hooks: { onActivity: this.progress(execution, params.heartbeatMs), ownsSession: () => this.owns(execution.id) },
+        hooks: {
+          onActivity: this.progress(execution, params.heartbeatMs),
+          onFailure: (error) => this.noteFailure(execution, error),
+          ownsSession: () => this.owns(execution.id),
+        },
       });
       // Edges that arrived before this reducer was ready are waiting on its session.
       this.stateChanged();
@@ -493,11 +505,11 @@ export class WcolNode extends DurableObject {
     return { colo: await coloOnce(), runtime: "node" };
   }
 
-  async abortHashAttempt(params: HashAttemptParams & { error?: string }) {
+  async abortHashAttempt(params: HashAttemptParams & { error?: string }): Promise<ErrorReceipt | undefined> {
     noteAborted(this.aborted, params.jobId, params.executionAttempt);
     // Edges and claims waiting for this attempt fail now instead of at their timeout.
     this.stateChanged();
-    if (this.execution && !sameNodeAttempt(this.execution, params)) return;
+    if (this.execution && !sameNodeAttempt(this.execution, params)) return undefined;
     abortHashAttemptOnNode(this.hashIngress, params);
     if (this.execution && sameNodeAttempt(this.execution, params)) {
       this.releaseOwned(this.execution.id, "abortHashAttempt");
@@ -508,6 +520,7 @@ export class WcolNode extends DurableObject {
       await this.dropResidentKMeans();
       if (!this.execution && !this.residentKMeans) await this.nodeState.storage.deleteAlarm().catch(() => undefined);
     }
+    return this.failure;
   }
 
   async alarm(): Promise<void> {

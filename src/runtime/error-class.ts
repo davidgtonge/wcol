@@ -35,10 +35,13 @@ export function errorClassOfCode(code: number): ErrorClass {
 
 /**
  * A failure's class. One WCOL did not class came from the platform (an RPC, storage, an
- * isolate that went away), which another attempt may not meet.
+ * isolate that went away), which another attempt may not meet. Read as a property: a Durable
+ * Object RPC that throws a `WcolError` hands its caller a plain `Error` with the same
+ * properties (the Workers' `enhanced_error_serialization` flag; without it, the message alone).
  */
 export function classOf(error: unknown): ErrorClass {
-  return error instanceof WcolError ? error.errorClass : "retryable";
+  const errorClass = error instanceof Error && "errorClass" in error ? error.errorClass : undefined;
+  return isErrorClass(errorClass) ? errorClass : "retryable";
 }
 
 const CLASSES: ReadonlySet<unknown> = new Set<ErrorClass>(["refused", "bad_input", "retryable", "bug"]);
@@ -49,8 +52,8 @@ export function isErrorClass(value: unknown): value is ErrorClass {
 }
 
 /**
- * A failure as a receipt carries it across a Durable Object RPC, which keeps only an error's
- * message: its class rides beside it.
+ * A failure as data, for where an error cannot carry it: a stream over a Durable Object RPC,
+ * whose reader learns only that it broke.
  */
 export type ErrorReceipt = { error: string; errorClass: ErrorClass };
 

@@ -16,6 +16,7 @@ use regex_automata::util::syntax;
 use regex_automata::{Input, PatternID};
 use regex_syntax::hir::{Dot, Hir, HirKind, Look, Repetition};
 use wcol_aggregate::Fold;
+use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_data::mask::is_set;
 use wcol_data::{
     utf8_span, DictEntries, DictionaryId, DictionaryValues, Entries, WcolBatch, WcolColumn,
@@ -418,7 +419,7 @@ impl Map {
 
     /// `value` mapped, onto `out`: the map is matched once a value, and its loop over the
     /// value's bytes is its own. A replacement takes any bytes; the others need UTF-8.
-    fn map_into(&mut self, value: &[u8], out: &mut Vec<u8>) -> Result<(), String> {
+    fn map_into(&mut self, value: &[u8], out: &mut Vec<u8>) -> WcolResult<()> {
         match self {
             Self::Regexp(replace) => replace.replace_into(value, out),
             Self::Lower => cased_into(utf8(value)?, out, u8::to_ascii_lowercase, lower),
@@ -573,7 +574,7 @@ impl Text {
         batch: &WcolBatch<'_>,
         selected: Option<&[u32]>,
         nulls: &mut [u8],
-    ) -> Result<(), String> {
+    ) -> WcolResult<()> {
         let rows = batch.row_count;
         match input {
             WcolColumn::DictId { dictionary, .. } => {
@@ -638,7 +639,7 @@ impl Text {
                 Ok(())
             }
             WcolColumn::I64 { .. } | WcolColumn::F64 { .. } => {
-                Err(format!("computed column {column} needs text"))
+                Err(format!("computed column {column} needs text").into())
             }
         }
     }
@@ -648,8 +649,13 @@ fn sum(lens: impl Iterator<Item = usize>) -> Option<usize> {
     lens.into_iter().try_fold(0usize, usize::checked_add)
 }
 
-fn utf8(bytes: &[u8]) -> Result<&str, String> {
-    std::str::from_utf8(bytes).map_err(|_| "a text function of text that is not UTF-8".into())
+fn utf8(bytes: &[u8]) -> WcolResult<&str> {
+    std::str::from_utf8(bytes).map_err(|_| {
+        WcolError::new(
+            ErrorClass::BadInput,
+            "a text function of text that is not UTF-8",
+        )
+    })
 }
 
 /// Empty `bytes` with room for `most`: a batch larger than any before takes a new buffer, so
@@ -673,8 +679,8 @@ fn write_rows(
     bytes: &mut Vec<u8>,
     rows: usize,
     most: usize,
-    mut write: impl FnMut(usize, &mut Vec<u8>, &[u32]) -> Result<(), String>,
-) -> Result<(), String> {
+    mut write: impl FnMut(usize, &mut Vec<u8>, &[u32]) -> WcolResult<()>,
+) -> WcolResult<()> {
     u32::try_from(most).map_err(|_| "a batch of text past 4 GiB")?;
     make_room(bytes, most);
     offsets[0] = 0;
@@ -723,7 +729,7 @@ fn first_seen<'a>(
 }
 
 /// `entries`, each mapped by `map`, which `growth` bounds, as dictionary entries.
-fn mapped(map: &mut Map, growth: Growth, entries: Entries<'_>) -> Result<DictEntries, String> {
+fn mapped(map: &mut Map, growth: Growth, entries: Entries<'_>) -> WcolResult<DictEntries> {
     let Entries::Bytes(ends, _) = entries else {
         return Err("a text function of a column that is not text".into());
     };

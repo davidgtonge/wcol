@@ -43,7 +43,37 @@ pub enum Agg {
     MaxText,
 }
 
+/// The values an aggregate reads of its input ([`Agg::reads`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Reads {
+    /// None: only whether each is NULL.
+    Presence,
+    Ints,
+    Floats,
+    /// Integers or floats.
+    Numbers,
+    Text,
+}
+
 impl Agg {
+    /// The values this aggregate reads: what a scan's inputs ([`check_inputs`]) and a Raw
+    /// frame's columns are checked against.
+    pub(crate) const fn reads(self) -> Reads {
+        match self {
+            Agg::Count => Reads::Presence,
+            Agg::SumInt | Agg::MinInt | Agg::MaxInt => Reads::Ints,
+            Agg::SumFloat | Agg::MinFloat | Agg::MaxFloat => Reads::Floats,
+            Agg::Sketch => Reads::Numbers,
+            Agg::MinText | Agg::MaxText => Reads::Text,
+        }
+    }
+
+    /// Whether a table keeps this aggregate's state in integer columns: a count, and an integer
+    /// SUM, MIN or MAX's value.
+    pub(crate) const fn integer(self) -> bool {
+        matches!(self.reads(), Reads::Presence | Reads::Ints)
+    }
+
     /// Words this aggregate occupies in a row: its count, then an `i128` (low word first), an
     /// `f64` sum's bits, a float min/max's [`float_key`], or a held state's [`Slot::word`].
     pub const fn words(self) -> usize {
@@ -64,7 +94,13 @@ impl Agg {
         match self {
             Agg::Sketch => Some(Kind::Sketch),
             Agg::MinText | Agg::MaxText => Some(Kind::Text),
-            _ => None,
+            Agg::Count
+            | Agg::SumInt
+            | Agg::SumFloat
+            | Agg::MinInt
+            | Agg::MaxInt
+            | Agg::MinFloat
+            | Agg::MaxFloat => None,
         }
     }
 
@@ -72,7 +108,15 @@ impl Agg {
     fn side(self) -> Side {
         match self {
             Agg::MinText => Side::Min,
-            _ => Side::Max,
+            Agg::MaxText => Side::Max,
+            Agg::Count
+            | Agg::SumInt
+            | Agg::SumFloat
+            | Agg::MinInt
+            | Agg::MaxInt
+            | Agg::MinFloat
+            | Agg::MaxFloat
+            | Agg::Sketch => unreachable!("{self:?} keeps no text value"),
         }
     }
 }
@@ -587,21 +631,20 @@ fn fixed<const N: usize>(entries: &[u8], id: usize) -> [u8; N] {
     entries[id * N..id * N + N].try_into().expect("N bytes")
 }
 
-/// `Mismatch` unless there is an input for each aggregate and each reads its input: COUNT any,
-/// an integer aggregate integers, a float one floats, a sketch either, and a text one text.
+/// `Mismatch` unless there is an input for each aggregate and each reads its input
+/// ([`Agg::reads`]). A COUNT takes any but text, whose presence it is given alone
+/// ([`Input::Present`]).
 pub fn check_inputs(aggs: &[Agg], inputs: &[(Input, i8)]) -> Result<(), AggError> {
     use Input::*;
-    let reads = |agg: Agg, input: Input| match agg {
-        Agg::Count => true,
-        Agg::SumInt | Agg::MinInt | Agg::MaxInt => matches!(input, Int { .. } | IntDict { .. }),
-        Agg::SumFloat | Agg::MinFloat | Agg::MaxFloat => {
-            matches!(input, Float { .. } | FloatDict { .. })
-        }
-        Agg::Sketch => matches!(
+    let reads = |agg: Agg, input: Input| match agg.reads() {
+        Reads::Presence => !matches!(input, Text { .. } | TextDict { .. }),
+        Reads::Ints => matches!(input, Int { .. } | IntDict { .. }),
+        Reads::Floats => matches!(input, Float { .. } | FloatDict { .. }),
+        Reads::Numbers => matches!(
             input,
             Int { .. } | IntDict { .. } | Float { .. } | FloatDict { .. }
         ),
-        Agg::MinText | Agg::MaxText => matches!(input, Text { .. } | TextDict { .. }),
+        Reads::Text => matches!(input, Text { .. } | TextDict { .. }),
     };
     let reads_all = aggs
         .iter()
@@ -1052,9 +1095,16 @@ pub(crate) fn floats(
             Agg::MinFloat => kept.fold(stored.unwrap_or(u64::MAX), |m, i| {
                 each(i).map_or(m, |v| m.min(float_key(v)))
             }),
-            _ => kept.fold(stored.unwrap_or(0), |m, i| {
+            Agg::MaxFloat => kept.fold(stored.unwrap_or(0), |m, i| {
                 each(i).map_or(m, |v| m.max(float_key(v)))
             }),
+            Agg::Count
+            | Agg::SumInt
+            | Agg::MinInt
+            | Agg::MaxInt
+            | Agg::Sketch
+            | Agg::MinText
+            | Agg::MaxText => return Err(AggError::Mismatch),
         };
         if count > 0 {
             let total = w[0].checked_add(count).filter(|&c| c <= MAX_COUNT);
@@ -2246,6 +2296,22 @@ mod tests {
             values: FloatRows::F64(&[1.0]),
             present: &[1],
         };
+        let text = Input::Text {
+            values: TextRows {
+                starts: &[0],
+                lengths: Some(&[1]),
+                bytes: b"a",
+            },
+            present: &[1],
+        };
+        let texts = Input::TextDict {
+            ids: &[0],
+            entries: TextEntries {
+                ends: &[1],
+                bytes: b"a",
+            },
+            present: &[1],
+        };
         // Nothing changes, not even an aggregate before the one whose input is wrong.
         let rows_then = |input| vec![(Input::Rows, 0), (input, 0)];
         let cases = [
@@ -2256,6 +2322,9 @@ mod tests {
             ),
             (vec![Agg::Count, Agg::MaxFloat], rows_then(Input::Rows)),
             (vec![Agg::Count], vec![]),
+            // A COUNT of text is given its presence alone.
+            (vec![Agg::Count], vec![(text, 0)]),
+            (vec![Agg::Count], vec![(texts, 0)]),
         ];
         for (aggs, inputs) in cases {
             let rw = row_words(&aggs);

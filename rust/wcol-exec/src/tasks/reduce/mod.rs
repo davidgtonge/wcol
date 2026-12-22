@@ -18,6 +18,7 @@ pub(crate) use spill::{Next, Spill};
 /// refused.
 pub use wcol_aggregate::{Config, ConfigError};
 
+use wcol_aggregate::agg::AggError;
 use wcol_aggregate::stream::StreamError;
 use wcol_aggregate::{Event, Op, Reducer};
 
@@ -135,26 +136,34 @@ impl ReduceTask {
 
 /// A reducer failure's class: wcol-aggregate's errors, classed at the crate boundary.
 pub fn failure(error: wcol_aggregate::Error) -> WcolError {
-    use wcol_aggregate::agg::AggError;
     use wcol_aggregate::Error;
     let class = match &error {
         Error::OutOfMemory | Error::Io(_) => ErrorClass::Retryable,
         Error::Stream { error, .. } => stream_class(error),
-        // A key or text longer than WCOL holds is its limit on a valid request.
-        Error::Aggregate(AggError::TooLong) | Error::KeyTooLong => ErrorClass::Refused,
-        Error::Aggregate(AggError::Overflow | AggError::Unproven) | Error::PassedRowsOverflow => {
-            ErrorClass::BadInput
-        }
+        Error::Aggregate(why) => aggregate_class(why),
+        // Longer than WCOL holds: its limit on a valid request.
+        Error::KeyTooLong => ErrorClass::Refused,
+        Error::PassedRowsOverflow => ErrorClass::BadInput,
         // A run read back that does not check: storage verifies what it returns, so the
         // reducer wrote or read it wrong.
         Error::CorruptRun(_)
-        | Error::Aggregate(AggError::Mismatch | AggError::Full)
         | Error::Decode { .. }
         | Error::UnexpectedFrame { .. }
         | Error::NoSuchStream(_)
         | Error::Internal(_) => ErrorClass::Bug,
     };
     WcolError::new(class, format!("the reducer failed: {error:?}"))
+}
+
+/// An aggregate's failure's class, wherever it is folded: a scan's combiner, a reducer or the
+/// finaliser's computed values.
+pub fn aggregate_class(error: &AggError) -> ErrorClass {
+    match error {
+        // Text longer than WCOL holds: its limit on a valid request.
+        AggError::TooLong => ErrorClass::Refused,
+        AggError::Overflow | AggError::Unproven => ErrorClass::BadInput,
+        AggError::Mismatch | AggError::Full => ErrorClass::Bug,
+    }
 }
 
 /// A producer's stream's failure's class, wherever it is read. One that ended early is what a

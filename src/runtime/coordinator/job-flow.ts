@@ -8,6 +8,7 @@
 import type { GraphPlan } from "./job-replay.ts";
 import { encodeFooters, planJob, readParquetFooter, resultJson, type JobPlan, type JobPlanRequest } from "./plan-dispatch.ts";
 import { rootBytes, sinkObjects, type GraphResult, type ObjectPart } from "./run-graph.ts";
+import { WcolError } from "../error-class.ts";
 import type { WcolStreamWasm } from "../host/wasm-stream.ts";
 
 export type QueryPlan = Extract<JobPlan, { kind: "json" | "parquet" }>;
@@ -27,8 +28,10 @@ export type JobGraphs = {
   planNext(steps: readonly Uint8Array[]): QueryPlan | Promise<QueryPlan>;
 };
 
+const tooLarge = (byteCap: number) => new WcolError("bad_input", `json result exceeds ${byteCap} bytes`);
+
 function boundedJson(text: string, byteCap: number): string {
-  if (new TextEncoder().encode(text).byteLength > byteCap) throw new Error(`json result exceeds ${byteCap} bytes`);
+  if (new TextEncoder().encode(text).byteLength > byteCap) throw tooLarge(byteCap);
   return text;
 }
 
@@ -55,7 +58,7 @@ export async function runJob(wasm: WcolStreamWasm, first: QueryPlan, graphs: Job
   switch (plan.kind) {
     case "json": {
       const bytes = rootBytes(graph, result);
-      if (bytes.byteLength > byteCap) throw new Error(`json result exceeds ${byteCap} bytes`);
+      if (bytes.byteLength > byteCap) throw tooLarge(byteCap);
       return { kind: "json", text: boundedJson(resultJson(wasm, graph, bytes, plan.rowCap), byteCap) };
     }
     case "parquet":

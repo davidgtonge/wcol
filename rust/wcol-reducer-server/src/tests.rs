@@ -1,5 +1,6 @@
 use super::*;
 use wcol_data::catalog::{CatalogColumn, ColumnKind};
+use wcol_data::error::ErrorClass;
 use wcol_data::{encode_frame, FRAME_END};
 use wcol_exec::program::types::{AggExpr, AggKind};
 use wcol_exec::tasks::reduce::encode_program;
@@ -142,11 +143,57 @@ fn a_broken_edge_fails_the_reducer() {
     // The edge's request answers once the reducer has failed with its cause: had it let the
     // edge's end go first, the reducer could fail on that loss instead.
     let status = status_text(&state);
+    let retryable = format!("error {}: ", ErrorClass::Retryable.code());
     assert!(
-        status.starts_with("error: ") && status.contains("scan edge 0 closed before it ended"),
+        status.starts_with(&retryable) && status.contains("scan edge 0 closed before it ended"),
         "{status}"
     );
-    assert!(read_output(&state).is_err());
+    // The output ends as any does: a cut one would send the host away before it asks why.
+    read_output(&state).unwrap();
+}
+
+#[test]
+fn a_program_the_reducer_cannot_run_is_answered_with_its_class() {
+    let state = Arc::new(State::new());
+    let reply = call(
+        &state,
+        Method::Post,
+        "/start?inputs=1",
+        &mut &b"nonsense"[..],
+    );
+    let Reply::Text(400, why) = reply else {
+        panic!("a program that does not decode was started");
+    };
+    assert!(
+        why.starts_with(&format!("error {}: ", ErrorClass::Bug.code())),
+        "{why}"
+    );
+    assert_eq!(why, status_text(&state));
+}
+
+/// An output reader whose connection is gone.
+struct Gone;
+
+impl Write for Gone {
+    fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+        Err(io::ErrorKind::BrokenPipe.into())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn an_output_reader_that_leaves_fails_the_reducer() {
+    let state = started(1);
+    assert_eq!(put(&state, 0, &mut &ended()[..]), 200);
+    let Reply::Stream(send) = call(&state, Method::Get, "/output", &mut io::empty()) else {
+        panic!("no output stream");
+    };
+    assert!(send(&mut Gone).is_err());
+    let status = status_text(&state);
+    assert!(status.contains("the output's reader closed"), "{status}");
 }
 
 #[test]

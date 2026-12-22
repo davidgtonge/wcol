@@ -3,6 +3,8 @@
  * range, pinned to the object's etag when the plan recorded one.
  */
 
+import { WcolError } from "../../error-class.ts";
+
 export type R2RangeBucket = {
   get(
     key: string,
@@ -32,8 +34,10 @@ export class R2RangeSource {
       range: { offset, length },
       onlyIf: this.etag ? { etagMatches: this.etag } : undefined,
     });
+    // Retryable: the object may be a file of the job's own, which another attempt writes again.
+    if (!obj) throw new Error(`R2 object missing: ${this.key}`);
     // A failed `onlyIf` returns the object's metadata without a body.
-    if (!obj || obj.body == null) throw new Error(`R2 object missing or changed: ${this.key}`);
+    if (obj.body == null) throw new WcolError("bad_input", `R2 object changed: ${this.key}`);
     const buf = new Uint8Array(await obj.arrayBuffer());
     if (buf.byteLength !== length) {
       throw new Error(

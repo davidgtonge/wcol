@@ -102,6 +102,8 @@ export type GraphJobContext = {
   work: import("../../../src/runtime/coordinator/unit-claims.ts").WorkQueues;
   /** Each job's latest attempt, for the console's live view (in memory on the coordinator). */
   live: Map<string, LiveAttempt>;
+  /** JSON answers being stored after their request was answered, by key (in memory on the coordinator). */
+  storing: Map<string, Promise<unknown>>;
   /** When each running attempt last heard from a task (in memory on the coordinator). */
   liveness: Liveness;
   /** This object's coordinator Wasm: planning and the attempt's coordinator tasks. Dropped after each attempt. */

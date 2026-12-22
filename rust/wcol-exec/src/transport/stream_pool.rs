@@ -1717,6 +1717,7 @@ mod tests {
                     rows: 4,
                     chunks: vec![CopiedChunk {
                         start: 4,
+                        dictionary: 0,
                         compressed: page.len() as u64,
                         uncompressed: page.len() as u64,
                     }],

@@ -991,7 +991,7 @@ fn casts_to_text(Ident(to): Ident<'_>) -> bool {
         .any(|name| to.eq_ignore_ascii_case(name))
 }
 
-fn cast_to(Ident(to): Ident<'_>) -> Option<CastTo> {
+pub(super) fn cast_to(Ident(to): Ident<'_>) -> Option<CastTo> {
     match to.to_ascii_lowercase().as_str() {
         "integer" | "int" | "int4" | "signed" => Some(CastTo::Int32),
         "bigint" | "int8" | "long" => Some(CastTo::Int64),
@@ -3424,7 +3424,8 @@ mod tests {
     }
 
     /// What the finaliser cannot compute as DuckDB does is refused: text, rounding to tens, a
-    /// column neither grouped nor aggregated, and CASE over aggregates.
+    /// column neither grouped nor aggregated, and CASE over aggregates, which a job computes as
+    /// a row query over a step's groups ([`super::super::over_groups`]).
     #[test]
     fn an_expression_over_aggregates_it_cannot_compute_is_refused() {
         for sql in [

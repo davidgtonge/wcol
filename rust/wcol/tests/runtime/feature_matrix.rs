@@ -203,9 +203,9 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
         "randomized ClickBench queries, Rc001 on, with an expression WCOL does not \
          compute, or a CTE or derived table that holds a TIMESTAMP",
         &[
-            "Rc018", "Rc041", "Rc049", "Rc072", "Rc074", "Rc078", "Rc088", "Rd002", "Rd005",
-            "Rd020", "Rd027", "Rd046", "Rd049", "Rd058", "Rd091", "Rd099", "Re010", "Re015",
-            "Re073", "Re078", "Re080", "Re092", "Re093", "Re098",
+            "Rc002", "Rc018", "Rc041", "Rc049", "Rc072", "Rc074", "Rc078", "Rc088", "Rd002",
+            "Rd005", "Rd020", "Rd027", "Rd046", "Rd049", "Rd058", "Rd066", "Rd091", "Rd099",
+            "Re010", "Re015", "Re037", "Re073", "Re078", "Re080", "Re092", "Re093", "Re098",
         ],
     ),
     (
@@ -214,15 +214,6 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
         &[
             "Rc011", "Rc019", "Rc027", "Rc034", "Rc080", "Rd030", "Re012", "Re019", "Re021",
             "Re027", "Re034", "Re042",
-        ],
-    ),
-    (
-        "randomized ClickBench queries, Rc001 on, with a CTE or derived table of no rows \
-         on the sample, which has no row group to scan",
-        &[
-            "Rc002", "Rc009", "Rc024", "Rc042", "Rc056", "Rc082", "Rd003", "Rd010", "Rd013",
-            "Rd016", "Rd033", "Rd047", "Rd055", "Rd066", "Rd073", "Rd076", "Re018", "Re023",
-            "Re037", "Re061", "Re063", "Re065",
         ],
     ),
 ];

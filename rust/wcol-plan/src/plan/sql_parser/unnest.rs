@@ -427,12 +427,16 @@ fn correlate<'a>(
 }
 
 /// The grouped query an EXISTS's query keyed by `exprs` is: the one it reads, which selects
-/// them, where it has no other predicate, else itself grouped by them; and its keys.
+/// them, where it has no other predicate, else itself grouped by them; and its keys. `None`
+/// where it has a WITH of its own, whose names are not its reader's.
 fn exists_branch<'a>(
     inner: &Written<'a>,
     exprs: Vec<Expr<'a>>,
     ctes: &Ctes<'a>,
 ) -> Option<(Branch<'a>, Vec<Expr<'a>>)> {
+    if !inner.from.with.is_empty() {
+        return None;
+    }
     if inner.where_.is_none() && resolve(&inner.from.source, ctes).is_some() {
         let name = inner.alias.or(source_name(&inner.from.source))?;
         let branch = branch_read(&inner.from.source, ctes)?;

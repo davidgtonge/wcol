@@ -1,6 +1,5 @@
 //! Recursive-descent parser from tokens to the syntax tree.
 
-use super::plan::date_days;
 use super::*;
 use std::borrow::Cow;
 use wcol_predicate::CmpOp;
@@ -656,6 +655,11 @@ impl<'a> Parser<'a> {
         if self.cur.kind == TokKind::KwLike {
             self.bump()?;
             let pat = self.parse_expr_bp(0)?;
+            // DuckDB's function of a LIKE with an escape character.
+            if self.eat_ident_word("escape")? {
+                let args = vec![left, pat, self.parse_expr_bp(0)?];
+                return Ok(matched("like_escape", args, neg));
+            }
             return Ok(Expr::Like {
                 left: Box::new(left),
                 pattern: Box::new(pat),
@@ -712,14 +716,7 @@ impl<'a> Parser<'a> {
         };
         if let Some(name) = function {
             let args = vec![left, self.parse_expr_bp(0)?];
-            let call = Expr::Call {
-                name: Ident(name),
-                args,
-            };
-            return Ok(match neg {
-                true => Expr::Not(Box::new(call)),
-                false => call,
-            });
+            return Ok(matched(name, args, neg));
         }
         if neg {
             return Err(ParseError {
@@ -922,18 +919,10 @@ impl<'a> Parser<'a> {
             }
             TokKind::Ident => {
                 let id = self.parse_ident()?;
-                // `DATE 'YYYY-MM-DD'` is its string, which a date column reads as a date.
+                // `DATE '2020-01-02'` is its string cast to a DATE.
                 if id.0.eq_ignore_ascii_case("date") && self.cur.kind == TokKind::Str {
-                    let at = self.cur.start;
-                    let date = self.parse_primary()?;
-                    // Selected, it prints as it is written.
-                    if !matches!(&date, Expr::Str(text) if date_days(text).is_some()) {
-                        return Err(ParseError {
-                            msg: "a DATE literal but 'YYYY-MM-DD'",
-                            at,
-                        });
-                    }
-                    return Ok(date);
+                    let expr = Box::new(self.parse_primary()?);
+                    return Ok(Expr::Cast { expr, to: id });
                 }
                 if id.0.eq_ignore_ascii_case("cast") && self.eat(TokKind::LParen)? {
                     let expr = Box::new(self.parse_expr_bp(0)?);
@@ -944,16 +933,9 @@ impl<'a> Parser<'a> {
                 }
                 if self.cur.kind == TokKind::LParen {
                     self.bump()?;
-                    let from = self.cur.kind == TokKind::Ident;
-                    let args = if id.0.eq_ignore_ascii_case("extract") && from {
-                        self.parse_extract_args()?
-                    } else if self.cur.kind == TokKind::RParen {
-                        Vec::new()
-                    } else {
-                        self.parse_expr_list()?
-                    };
+                    let call = self.parse_call(id)?;
                     self.expect(TokKind::RParen)?;
-                    self.parse_over(Expr::Call { name: id, args })
+                    self.parse_over(call)
                 } else if self.eat(TokKind::Dot)? {
                     Ok(Expr::Qualified {
                         table: id,
@@ -1196,12 +1178,48 @@ impl<'a> Parser<'a> {
         })
     }
 
-    /// `extract(unit FROM expr)`'s arguments as `extract('unit', expr)` has them: the unit as a
-    /// string, then the expression.
-    fn parse_extract_args(&mut self) -> PResult<Vec<Expr<'a>>> {
-        let unit = self.parse_ident()?;
-        self.expect(TokKind::KwFrom)?;
-        Ok(vec![Expr::Str(unit.0.into()), self.parse_expr_bp(0)?])
+    /// What follows `name(`, up to its `)`: `extract(unit FROM expr)` as `extract('unit', expr)`,
+    /// `position(found IN text)` as `strpos(text, found)`, `substring(text FROM start FOR length)`
+    /// as with commas, `ifnull(a, b)` as `coalesce(a, b)`, and `if(predicate, then, otherwise)` as
+    /// the `CASE` it is.
+    fn parse_call(&mut self, name: Ident<'a>) -> PResult<Expr<'a>> {
+        let is = |function: &str| name.0.eq_ignore_ascii_case(function);
+        if is("if") {
+            let when = self.parse_or_predicate()?;
+            self.expect(TokKind::Comma)?;
+            let then = self.parse_expr_bp(0)?;
+            self.expect(TokKind::Comma)?;
+            return Ok(Expr::Case {
+                branches: vec![(when, then)],
+                otherwise: Some(Box::new(self.parse_expr_bp(0)?)),
+            });
+        }
+        if is("extract") && self.cur.kind == TokKind::Ident {
+            let unit = Expr::Str(self.parse_ident()?.0.into());
+            self.expect(TokKind::KwFrom)?;
+            let args = vec![unit, self.parse_expr_bp(0)?];
+            return Ok(Expr::Call { name, args });
+        }
+        let mut args = match self.cur.kind {
+            TokKind::RParen => Vec::new(),
+            _ => self.parse_expr_list()?,
+        };
+        if is("ifnull") && args.len() == 2 {
+            let name = Ident("coalesce");
+            return Ok(Expr::Call { name, args });
+        }
+        if is("position") && self.eat(TokKind::KwIn)? {
+            args.insert(0, self.parse_expr_bp(0)?);
+            let name = Ident("strpos");
+            return Ok(Expr::Call { name, args });
+        }
+        if is("substring") && self.eat(TokKind::KwFrom)? {
+            args.push(self.parse_expr_bp(0)?);
+            if self.eat_ident_word("for")? {
+                args.push(self.parse_expr_bp(0)?);
+            }
+        }
+        Ok(Expr::Call { name, args })
     }
 
     pub(super) fn parse_ident(&mut self) -> PResult<Ident<'a>> {
@@ -1256,6 +1274,16 @@ fn operands<'a>(op: SetOpKind, query: Written<'a>) -> Vec<Subquery<'a>> {
                 query: Box::new(Query { from, ..query }),
             }]
         }
+    }
+}
+
+/// The function `name` of `args`, a pattern's match, or its NOT.
+fn matched<'a>(name: &'a str, args: Vec<Expr<'a>>, negated: bool) -> Expr<'a> {
+    let name = Ident(name);
+    let call = Expr::Call { name, args };
+    match negated {
+        true => Expr::Not(Box::new(call)),
+        false => call,
     }
 }
 

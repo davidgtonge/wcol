@@ -2,6 +2,7 @@
 //! syntax, which knows nothing of the table's columns. Each rewrite gives what the query asked,
 //! NULLs included, in a form the planner already runs: no rewrite adds work per row.
 
+use super::fold::{cast, joined};
 use super::fuse::names_key;
 use super::walk::visit_mut;
 use super::{
@@ -402,11 +403,11 @@ fn lower_expr<'a>(expr: &Expr<'a>, names: Names<'_, 'a>) -> Result<Expr<'a>, Pla
         Ok(match link {
             Link::And(right) => Expr::And(left, lower(right)?),
             Link::Or(right) => Expr::Or(left, lower(right)?),
-            Link::Binary(op, right) => Expr::Binary {
-                op,
-                left,
-                right: lower(right)?,
-            },
+            Link::Binary(op, right) => {
+                let right = lower(right)?;
+                let text = (op == BinOp::Concat).then(|| joined(&left, &right));
+                (text.flatten()).unwrap_or(Expr::Binary { op, left, right })
+            }
         })
     })
 }
@@ -564,10 +565,7 @@ fn lower_term<'a>(expr: &Expr<'a>, names: Names<'_, 'a>) -> Result<Expr<'a>, Pla
             frame: window.frame,
             at_most: window.at_most,
         })),
-        Expr::Cast { expr, to } => Expr::Cast {
-            expr: boxed(expr)?,
-            to: *to,
-        },
+        Expr::Cast { expr, to } => cast(lower(expr)?, *to),
     })
 }
 

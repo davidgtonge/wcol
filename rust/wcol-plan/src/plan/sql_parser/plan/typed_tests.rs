@@ -75,6 +75,13 @@ fn a_literal_compares_in_its_columns_units() {
     let (all, none) = ((LtEq, int(i64::MAX)), (Gt, int(i64::MAX)));
     let cases = [
         ("dec = 1.15", (DEC, Eq, int(115))),
+        ("d = DATE '2020-01-02'", (D, Eq, int(18263))),
+        ("'2020-01-02 03:04:05'::DATE <= d", (D, GtEq, int(18263))),
+        (
+            "ts < CAST('1970-01-02' AS DATE)",
+            (TS, Lt, int(86_400_000_000)),
+        ),
+        ("n = DATE '1970-01-02'", (N, Eq, int(1))),
         ("dec > 2", (DEC, Gt, int(200))),
         ("dec < -0.5e1", (DEC, Lt, int(-500))),
         ("dec > 1.155", (DEC, Gt, int(115))),
@@ -249,7 +256,7 @@ fn dates_and_times_give_their_fields_and_starts() {
     for sql in [
         "SELECT EXTRACT(HOUR FROM n) FROM t",
         "SELECT EXTRACT(HOUR FROM t) FROM t",
-        "SELECT DATE_TRUNC('quarter', ts) FROM t",
+        "SELECT DATE_TRUNC('decade', ts) FROM t",
     ] {
         assert!(matches!(plan(sql), Err(PlanError::Unsupported(_))), "{sql}");
     }
@@ -407,7 +414,16 @@ fn a_timestamp_casts_to_its_day() {
         .0
         .computed
         .is_empty());
-    for value in ["n", "tz", "t", "dec", "u"] {
+    for value in [
+        "n",
+        "tz",
+        "t",
+        "dec",
+        "u",
+        "'2020-1-2'",
+        "'2020-02-30'",
+        "'x'",
+    ] {
         let refused = plan(&format!("SELECT CAST({value} AS DATE) FROM t"));
         assert!(matches!(refused, Err(PlanError::Unsupported(_))), "{value}");
     }

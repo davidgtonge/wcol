@@ -13,6 +13,7 @@ mod ast;
 mod beside;
 mod constants;
 mod cut;
+mod fold;
 mod fuse;
 mod inline;
 mod lexer;

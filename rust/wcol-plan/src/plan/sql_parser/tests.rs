@@ -467,12 +467,14 @@ fn concat_binds_looser_than_arithmetic() {
 }
 
 #[test]
-fn date_literal_is_its_string() {
+fn a_date_literal_is_its_string_cast() {
     let q = parse_sql_v0("SELECT COUNT(*) FROM t WHERE EventDate >= DATE '2013-07-01'").unwrap();
     let Some(Expr::Compare { right, .. }) = &q.where_ else {
         panic!("expected comparison")
     };
-    assert_eq!(right.as_ref(), &Expr::Str("2013-07-01".into()));
+    let day = Box::new(Expr::Str("2013-07-01".into()));
+    let to = Ident("DATE");
+    assert_eq!(right.as_ref(), &Expr::Cast { expr: day, to });
 }
 
 #[test]
@@ -1100,16 +1102,6 @@ fn a_query_in_brackets_is_still_a_query() {
         let sql = of(list);
         let filter = parse_sql_v0(&sql).map(|query| query.where_);
         assert!(matches!(filter, Ok(Some(Expr::In { .. }))), "{list}");
-    }
-}
-
-/// A DATE literal is its string, which prints as written where it is selected.
-#[test]
-fn a_date_literal_is_a_date_as_it_prints() {
-    assert!(parse_sql_v0("SELECT DATE '2020-01-02' FROM t").is_ok());
-    for text in ["2020-1-2", "2020-02-30", "x"] {
-        let err = parse_sql_v0(&format!("SELECT DATE '{text}' FROM t")).unwrap_err();
-        assert!(err.msg.contains("YYYY-MM-DD"), "{text}: {}", err.msg);
     }
 }
 

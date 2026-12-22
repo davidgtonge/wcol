@@ -299,8 +299,8 @@ fn plan_nested(
     Ok((exec, plan, columns))
 }
 
-/// The values of `column` in row frames `rows`, as literals, a DATE's as the text of a DATE
-/// literal, and what they take compiled.
+/// The values of `column` in row frames `rows`, as literals, and what they take
+/// compiled.
 fn values(rows: &[u8], column: &ResultColumn) -> WcolResult<(Vec<Value>, usize)> {
     let date = match column.print {
         Print::Plain => false,
@@ -330,7 +330,7 @@ fn values(rows: &[u8], column: &ResultColumn) -> WcolResult<(Vec<Value>, usize)>
                     if !(1..=9999).contains(&year) {
                         return Err(refused("a subquery's DATE outside years 1 to 9999"));
                     }
-                    Value::Text(format!("{year:04}-{month:02}-{day:02}"))
+                    Value::Date(format!("{year:04}-{month:02}-{day:02}"))
                 }
                 Some(Entry::Int(value)) => Value::Int(value),
                 Some(Entry::Float(value)) => {
@@ -384,7 +384,7 @@ pub fn one_row(
                 let value = if *negative { -value } else { value };
                 batch.push_f64_column(column, vec![value], vec![1]);
             }
-            Some(Value::Text(text)) => {
+            Some(Value::Text(text) | Value::Date(text)) => {
                 let offsets = vec![0, text.len() as u32];
                 batch.push_utf8_column(column, offsets, text.clone().into_bytes(), vec![1]);
             }

@@ -154,7 +154,12 @@ fn expr_bytes(expr: &ColumnExpr) -> usize {
                 before: a,
                 after: b,
             } => a.len() + b.len(),
-            TextMap::Lower | TextMap::Upper | TextMap::Trim | TextMap::Substring { .. } => 0,
+            TextMap::Lower
+            | TextMap::Upper
+            | TextMap::Trim
+            | TextMap::TrimStart
+            | TextMap::TrimEnd
+            | TextMap::Substring { .. } => 0,
         },
         ColumnExpr::Case { branches, .. } => {
             let branch = |branch: &Branch| {

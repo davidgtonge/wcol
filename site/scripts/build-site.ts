@@ -96,6 +96,18 @@ function siteLink(fromRel: string, href: string, routes: ReadonlyMap<string, str
   return REPO_BLOB + rel + suffix;
 }
 
+/** The ids GitHub gives a file's headings, so that its links to its own sections work here too. */
+function withHeadingIds(html: string): string {
+  const taken = new Map<string, number>();
+  return html.replace(/<(h[2-6])>(.*?)<\/\1>/g, (_, tag: string, inner: string) => {
+    const text = inner.replace(/<[^>]+>|&[a-z#0-9]+;/g, "").toLowerCase();
+    const slug = text.replace(/[^\p{L}\p{N}\s_-]/gu, "").trim().replace(/\s/g, "-");
+    const repeat = taken.get(slug) ?? 0;
+    taken.set(slug, repeat + 1);
+    return `<${tag} id="${repeat ? `${slug}-${repeat}` : slug}">${inner}</${tag}>`;
+  });
+}
+
 function md(rel: string, routes: ReadonlyMap<string, string>): string {
   const full = path.join(ROOT, rel);
   const text = fs.readFileSync(full, "utf8");
@@ -103,7 +115,7 @@ function md(rel: string, routes: ReadonlyMap<string, string>): string {
     .replace(/^# .+\n+/, "")
     .replace(/^<!--\s*area:[^>]*-->\s*\n+/, "");
   const html = marked.parse(stripped) as string;
-  return html
+  return withHeadingIds(html)
     .replace(/(href|src)="([^"]*)"/g, (_, attr: string, href: string) => `${attr}="${siteLink(rel, href, routes)}"`)
     .replaceAll("<table>", '<div class="table-scroll"><table>')
     .replaceAll("</table>", "</table></div>");
@@ -181,7 +193,7 @@ function homeBody(d: SiteData): string {
   return `
 <h1>WCOL</h1>
 <p class="lead">A columnar SQL engine for Parquet files, written in Rust.</p>
-<p>You give WCOL a memory budget, and it plans, runs and spills to fit it. One Rust planner and execution core runs natively on every core of a machine, in a browser's Web Worker, and across Cloudflare Durable Objects and Containers. The operators are not rewritten for each host.</p>
+<p>You give WCOL a memory budget. It spills to stay inside it, and refuses a query that can't. One Rust planner and execution core runs natively on every core of a machine, in a browser's Web Worker, and across Cloudflare Durable Objects and Containers. The operators are not rewritten for each host.</p>
 <p class="links-row"><a href="https://github.com/davidgtonge/wcol">GitHub</a> · <a href="/docs/">Documentation</a> · <a href="/playground/">Browser demo</a> · <a href="/benchmarks/">Benchmarks</a></p>
 
 <hr>
@@ -265,7 +277,7 @@ function homeBody(d: SiteData): string {
 </tbody>
 </table>
 </div>
-<p class="small muted">Ratios below 1.0× mean WCOL was faster (10&nbsp;ms is added to both times, as ClickBench does). GitHub's runners change CPU from run to run, so compare the two engines within a row, not rows with each other. ${answers.matched} of ${x.rows.length} answers matched DuckDB; ${answers.timedOnly.join(", ")} (unordered <code>LIMIT 10</code>, which many answers satisfy) was timed only. In a separate 1&nbsp;GiB CI run on branch <code>bench-memory</code> at <code>8c1dd40</code> (<a href="https://github.com/davidgtonge/wcol/actions/runs/50595273163">50595273163</a>), both engines completed all 43 queries; WCOL took <code>0.644×</code> DuckDB's time on x86-64 and <code>0.647×</code> on arm64.</p>
+<p class="small muted">Ratios below 1.0× mean WCOL was faster (10&nbsp;ms is added to both times, as ClickBench does). GitHub's runners change CPU from run to run, so compare the two engines within a row, not rows with each other. ${answers.matched} of ${x.rows.length} answers matched DuckDB; ${answers.timedOnly.join(", ")} (unordered <code>LIMIT 10</code>, which many answers satisfy) was timed only. In a separate 1&nbsp;GiB CI run on branch <code>bench-memory</code> at <code>8c1dd40</code> (<a href="https://github.com/davidgtonge/wcol/actions/runs/50595273163">50595273163</a>), both engines completed all 43 queries; WCOL took <code>0.644×</code> DuckDB's time on x86-64 and <code>0.647×</code> on arm64. WCOL refused 6 of the 43 at 0.5&nbsp;GiB in the same run, and 28 at 0.25&nbsp;GiB, before starting them: their tasks need more than that. That is why GitHub marks the run as failed.</p>
 
 <figure class="figure">
   ${d.memorySvg}
@@ -471,7 +483,7 @@ ${historyRows}
 </tbody>
 </table>
 </div>
-<p class="small muted">Note on runner variance: shared GitHub runners assign different CPUs across runs (EPYC 7763 / 9V74 / Xeon 6975P-C on x86-64; Neoverse-N2 / V3 on arm64) and wall-clock times move 10–20%. Always compare ratios within the same job, or across commits that drew the same CPU (e.g. <code>d6587cf</code> vs <code>dbf2467</code> above). On a separate 1&nbsp;GiB CI run (<a href="https://github.com/davidgtonge/wcol/actions/runs/50595273163">50595273163</a>), both engines finished all 43 queries with geometric means of <code>0.644×</code> (x86-64) and <code>0.647×</code> (arm64).</p>
+<p class="small muted">Note on runner variance: shared GitHub runners assign different CPUs across runs (EPYC 7763 / 9V45 / 9V74 / Xeon 6975P-C on x86-64; Neoverse-N2 / V3 on arm64) and wall-clock times move 10–20%. Always compare ratios within the same job, or across commits that drew the same CPU (e.g. <code>d6587cf</code> vs <code>dbf2467</code> above). On a separate 1&nbsp;GiB CI run (<a href="https://github.com/davidgtonge/wcol/actions/runs/50595273163">50595273163</a>), both engines finished all 43 queries with geometric means of <code>0.644×</code> (x86-64) and <code>0.647×</code> (arm64). WCOL refused 6 of the 43 at 0.5&nbsp;GiB in the same run, and 28 at 0.25&nbsp;GiB, before starting them: their tasks need more than that. That is why GitHub marks the run as failed.</p>
 
 <figure class="figure">
   ${d.ciRatioSvg}
@@ -828,10 +840,11 @@ SELECT COUNT(*) FROM hits WHERE URL LIKE '%google%'
 -- Q23: Two-pass late materialisation top-k over wide rows
 SELECT * FROM hits WHERE URL LIKE '%google%' ORDER BY EventTime LIMIT 10
 
--- Window function: rank top search phrases per region
-SELECT RegionID, SearchPhrase, ROW_NUMBER() OVER (PARTITION BY RegionID ORDER BY EventTime DESC) AS rn
+-- Window function: number each region's searches, latest first
+SELECT RegionID, SearchPhrase, ROW_NUMBER() OVER (PARTITION BY RegionID ORDER BY EventTime DESC, WatchID) AS rn
 FROM hits
 WHERE SearchPhrase &lt;&gt; ''
+ORDER BY RegionID, rn
 LIMIT 20</code></pre>
 `;
 
@@ -840,13 +853,14 @@ LIMIT 20</code></pre>
 <h1>Playground</h1>
 <p class="lead">Run SQL over Parquet directly in your browser. Wasm (${(payloadGz / 1_000_000).toFixed(2)}&nbsp;MB gzipped) loads only on this page inside a dedicated Web Worker; local files never leave your machine.</p>
 <iframe class="playground-frame" title="WCOL browser demo" src="/playground/app/"></iframe>
+<p class="small muted"><a href="/playground/app/">Open it on its own page</a>, which is easier on a phone.</p>
 ${examples}
 `;
   }
   return `
 <h1>Playground</h1>
 <p class="lead">Execute SQL over the 500k-row ClickBench Parquet sample or your own local files inside a Web Worker, reporting wall time, planning time, execution time, bytes read, and peak Wasm memory.</p>
-<p>Wasm binaries are not bundled in this HTML-only preview build so reading pages stay fast and zero-JS. Build with <code>--playground</code> (as Cloudflare Pages CI does) to embed the live interactive engine here:</p>
+<p>Wasm binaries are not bundled in this HTML-only preview build so reading pages stay fast and zero-JS. Build with <code>--playground</code> (as CI does) to embed the live interactive engine here:</p>
 <pre><code>npm run build:wasm
 npm run build:browser
 npm run build:site -- --playground

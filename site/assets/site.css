@@ -231,6 +231,13 @@ pre code { background: none; padding: 0; font-size: inherit; }
   display: block;
 }
 
+/* A figure's labels are too small to read at a phone's width: it scrolls sideways, its caption stays. */
+@media (max-width: 640px) {
+  .figure { overflow-x: auto; }
+  .figure svg, .figure img { width: 680px; max-width: none; }
+  .figure figcaption { position: sticky; left: 0; }
+}
+
 .figure figcaption {
   font-family: var(--ui);
   font-size: 0.78rem;

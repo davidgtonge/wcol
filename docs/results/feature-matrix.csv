@@ -1,2 +1,2 @@
 date,commit,run,queries,answered,source
-2026-12-22,850d8e9,50990889930,200,121,"ci.yml run 50990889930, test feature_matrix.rs: every randomized query matches DuckDB but the 79 its KNOWN_GAPS lists, and the test fails if either set changes; PR #104 prints the same 121"
+2026-12-22,dd06666,51007646682,200,121,"ci.yml run 51007646682, test feature_matrix.rs: every randomized query matches DuckDB but the 79 its KNOWN_GAPS lists, and the test fails if either set changes; PR #104 prints the same 121"

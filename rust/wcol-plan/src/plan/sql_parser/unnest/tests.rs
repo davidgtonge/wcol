@@ -192,15 +192,15 @@ fn rewrites_not_exists_as_not_in_keeping_a_null_key() {
 
 #[test]
 fn rewrites_a_join_to_a_query_of_one_key_as_in() {
-    let with = "WITH d AS (SELECT k FROM t WHERE a = 1 GROUP BY k HAVING COUNT(*) > 2)";
+    let with = "WITH d AS (SELECT k AS u FROM t WHERE a = 1 GROUP BY k HAVING COUNT(*) > 2)";
     rewrites(
         &format!(
-            "{with} SELECT h.b, d.k, COUNT(*) FROM t h JOIN d ON h.k = d.k WHERE h.c = 0 GROUP BY \
-             h.b, d.k"
+            "{with} SELECT h.b, d.u, COUNT(*) FROM t h JOIN d ON h.k = d.u WHERE h.c = 0 GROUP BY \
+             h.b, d.u"
         ),
         &format!(
-            "{with} SELECT h.b, h.k, COUNT(*) FROM t h WHERE h.k IN (SELECT k FROM d) AND h.c = 0 \
-             GROUP BY h.b, h.k"
+            "{with} SELECT h.b AS b, h.k AS u, COUNT(*) FROM t h WHERE h.k IN (SELECT u FROM d) \
+             AND h.c = 0 GROUP BY h.b, h.k"
         ),
     );
 }
@@ -248,11 +248,14 @@ fn refuses_what_it_does_not_rewrite_by_name() {
          GROUP BY k HAVING COUNT(*) > 1) r ON l.k = r.k",
         "a JOIN",
     );
-    refuses(
-        "SELECT * FROM (SELECT k FROM t GROUP BY k) l JOIN (SELECT k FROM t WHERE a = 1 GROUP \
-         BY k) r ON l.k = r.k",
-        "SELECT *",
-    );
+    for left in ["(SELECT k FROM t GROUP BY k)", "t"] {
+        refuses(
+            &format!(
+                "SELECT * FROM {left} l JOIN (SELECT k FROM t WHERE a = 1 GROUP BY k) r ON l.k = r.k"
+            ),
+            "SELECT * of a JOIN",
+        );
+    }
 }
 
 #[test]

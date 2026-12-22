@@ -10,7 +10,7 @@ use super::inline::children;
 use super::lower::same_name;
 use super::walk::{nested_mut, visit_all, visit_mut};
 use super::{
-    Expr, Ident, JoinKind, Joined, Names, OrderItem, PlanError, Query, Scope, SelectItem,
+    Expr, Ident, Join, JoinKind, Joined, Names, OrderItem, PlanError, Query, Scope, SelectItem,
     SetOpKind, Source, Subquery, Written,
 };
 use wcol_predicate::CmpOp;
@@ -86,15 +86,22 @@ fn set_operation<'a>(query: &mut Written<'a>, ctes: &Ctes<'a>) -> Result<(), Pla
     Ok(())
 }
 
-/// A JOIN of two grouped queries of one source on their keys, fused as a derived table its
-/// reader reads, each of their columns named `#0`, `#1`... in `names`.
+/// A JOIN of rows to a query of one key ([`key_join`]), or of two grouped queries of one source
+/// on their keys, fused as a derived table its reader reads, each of their columns named `#0`,
+/// `#1`... in `names`. Its reader's columns keep the names it gives them.
 fn join<'a>(query: &mut Written<'a>, ctes: &Ctes<'a>, names: &'a Names) -> Result<(), PlanError> {
-    if key_join(query, ctes) {
-        return Ok(());
-    }
-    let Source::Join(join) = &query.from.source else {
+    let Source::Join(join) = query.from.source.clone() else {
         return Ok(());
     };
+    for item in &mut query.select {
+        if item.expr == Expr::Star {
+            return Err(PlanError::Unsupported("SELECT * of a JOIN"));
+        }
+        item.alias = output_name(item);
+    }
+    if key_join(query, &join, ctes) {
+        return Ok(());
+    }
     let refused = PlanError::Unsupported(
         "a JOIN but of two grouped queries of one source on their keys, or of rows to a query \
          that selects only its one key",
@@ -126,7 +133,7 @@ fn join<'a>(query: &mut Written<'a>, ctes: &Ctes<'a>, names: &'a Names) -> Resul
         let (l, r) = pair(&a, &b).or_else(|| pair(&b, &a))?;
         (l == r).then_some(l)
     };
-    let keys = conjuncts(join.on.clone())
+    let keys = conjuncts(join.on)
         .into_iter()
         .map(equated)
         .collect::<Option<Vec<_>>>();
@@ -152,24 +159,15 @@ fn join<'a>(query: &mut Written<'a>, ctes: &Ctes<'a>, names: &'a Names) -> Resul
         }
     }
     (fused.select, fused.order_by) = (select, Vec::new());
-    rename_joined(query, &renamed)?;
+    rename_joined(query, &renamed);
     (query.from.source, query.alias) = (derived(fused), None);
     Ok(())
 }
 
 /// `query`'s names of a joined side's columns, `names` each side's name, the column's and its
-/// name in the fused join: a SELECT item's name kept as its alias. A name no one side's column
-/// answers to is left as written, for planning to refuse, or to read as an alias.
-fn rename_joined<'a>(
-    query: &mut Written<'a>,
-    names: &[(Ident<'a>, Option<Ident<'a>>, Ident<'a>)],
-) -> Result<(), PlanError> {
-    for item in &mut query.select {
-        if item.expr == Expr::Star {
-            return Err(PlanError::Unsupported("SELECT * of a JOIN"));
-        }
-        item.alias = item.alias.or(output_name(item));
-    }
+/// name in the fused join. A name no one side's column answers to is left as written, for
+/// planning to refuse, or to read as an alias.
+fn rename_joined<'a>(query: &mut Written<'a>, names: &[(Ident<'a>, Option<Ident<'a>>, Ident<'a>)]) {
     let aliases: Vec<_> = query.select.iter().filter_map(|item| item.alias).collect();
     let rename = |expr: &mut Expr<'a>, aliases: &[Ident<'a>]| {
         visit_mut(expr, &mut |expr| {
@@ -210,7 +208,6 @@ fn rename_joined<'a>(
         let key = matches!(expr, Expr::Ident(_));
         rename(expr, if key { &aliases } else { &[] });
     }
-    Ok(())
 }
 
 /// A conjunct of a WHERE that keeps the rows whose `columns` equal, in order, the `keys` of a
@@ -397,10 +394,7 @@ fn exists_branch<'a>(
 
 /// An INNER JOIN of rows, not grouped, to a query unique on the one key it selects, rewritten as
 /// those rows kept by IN of that query, its key read as the rows'; whether it was one.
-fn key_join<'a>(query: &mut Written<'a>, ctes: &Ctes<'a>) -> bool {
-    let Source::Join(join) = &query.from.source else {
-        return false;
-    };
+fn key_join<'a>(query: &mut Written<'a>, join: &Join<'a>, ctes: &Ctes<'a>) -> bool {
     let Expr::Compare {
         op: CmpOp::Eq,
         left: a,

@@ -81,6 +81,7 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
         &["G06", "G21", "G22", "G23"],
     ),
     ("DISTINCT ON", &["G26"]),
+    ("SELECT * of a JOIN", &["S107"]),
     ("NULLS FIRST and NULLS LAST", &["O11", "O12"]),
     (
         "a CTE or derived table the footer answers, which writes no table to read, or of no \

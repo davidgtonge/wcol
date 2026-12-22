@@ -276,7 +276,7 @@ pub fn plan_lowered<'a>(
                 .collect()
         })
         .transpose()?;
-    let output = output_items(&query.select, written, &cols, selected, &picked)?;
+    let output = output_items(&query.select, written, &cols, selected, &picked, &windows)?;
     let mut scanned: Vec<u32> = filter.iter().flat_map(Predicate::columns).collect();
     scanned.extend(&agg.group_by);
     scanned.extend(agg.aggregates.iter().filter_map(|agg| agg.column));
@@ -346,13 +346,14 @@ pub fn break_ties_at_limit(
 
 /// Result columns for the `SELECT` list, named as `written` names them: an aggregate query's
 /// from `grouped`, each item's key or value and how it prints; a row query's, the column
-/// `picked` gives each item (`*`, none, expands to all of the table's).
+/// `picked` gives each item (`*`, none, expands to all of the table's), some of `windows`.
 fn output_items(
     select: &[super::SelectItem<'_>],
     written: &[super::SelectItem<'_>],
     cols: &Columns<'_, '_>,
     grouped: Option<Vec<(OutputSource, Print)>>,
     picked: &[Option<u32>],
+    windows: &[types::Window],
 ) -> Result<Vec<OutputItem>, PlanError> {
     let columns = cols.table;
     let mut grouped = grouped.map(Vec::into_iter);
@@ -363,7 +364,7 @@ fn output_items(
                 .next()
                 .ok_or(PlanError::Unsupported("a SELECT item has no value"))?
         } else if let Some(Some(id)) = picked.get(at) {
-            (OutputSource::Column(*id), cols.print(*id))
+            (OutputSource::Column(*id), window::print(*id, windows, cols))
         } else {
             for (id, column) in columns.iter().enumerate() {
                 out.push(OutputItem {

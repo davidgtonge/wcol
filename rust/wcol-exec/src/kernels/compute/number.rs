@@ -186,7 +186,7 @@ impl Number {
                     (Op::Compare(op), Some(second)) => {
                         let (b, b_present, _) = ints(second, rows, b).ok_or_else(needs)?;
                         checked((a, present, b, b_present), out, nulls, kept, |x, y| {
-                            Some(i64::from(holds(op, x.cmp(&y))))
+                            Some(i64::from(op.holds(x.cmp(&y))))
                         })
                     }
                     (Op::Cast(CastTo::Date(unit)), None) => {
@@ -217,7 +217,7 @@ impl Number {
                     (Op::Compare(op), Some(second)) => {
                         let (b, b_present) = floats(second, rows, b).ok_or_else(needs)?;
                         checked((a, present, b, b_present), out, nulls, kept, |x, y| {
-                            Some(i64::from(holds(op, float_order(x, y))))
+                            Some(i64::from(op.holds(float_order(x, y))))
                         })
                     }
                     // Half to even, as DuckDB casts a DOUBLE; past the type's range, or not a
@@ -367,8 +367,20 @@ fn date_part(
         }
         DateField::Week => checked(one, out, nulls, kept, |x, _| {
             let thursday = monday(x.div_euclid(per_day)) + 3;
-            let (year, ..) = civil_from_days(thursday);
-            Some((thursday - days_from_civil(year, 1, 1)) / 7 + 1)
+            Some((day_of_year(thursday) - 1) / 7 + 1)
+        }),
+        DateField::Quarter => checked(one, out, nulls, kept, |x, _| {
+            let (_, month, _) = civil_from_days(x.div_euclid(per_day));
+            Some((month - 1) / 3 + 1)
+        }),
+        DateField::DayOfWeek => checked(one, out, nulls, kept, |x, _| {
+            Some(days_since_monday(x.div_euclid(per_day) + 1))
+        }),
+        DateField::IsoDayOfWeek => checked(one, out, nulls, kept, |x, _| {
+            Some(days_since_monday(x.div_euclid(per_day)) + 1)
+        }),
+        DateField::DayOfYear => checked(one, out, nulls, kept, |x, _| {
+            Some(day_of_year(x.div_euclid(per_day)))
         }),
         _ if per_second == 0 => checked(one, out, nulls, kept, |_, _| Some(0)),
         _ => {
@@ -399,20 +411,26 @@ fn date_trunc(
         };
     let scale = if per_day == 1 { 86_400 } else { 1 };
     match field {
-        DateField::Year | DateField::Month => {
-            let january = field == DateField::Year;
+        DateField::Year | DateField::Quarter | DateField::Month => {
+            let months = match field {
+                DateField::Year => 12,
+                DateField::Quarter => 3,
+                _ => 1,
+            };
             checked(one, out, nulls, kept, |x, _| {
                 let (year, month, _) = civil_from_days(x.div_euclid(per_day));
-                let month = if january { 1 } else { month };
-                let day = days_from_civil(year, month, 1);
+                let day = days_from_civil(year, month - (month - 1) % months, 1);
                 day.checked_mul(per_day)?.checked_mul(scale)
             })
         }
-        DateField::Day => checked(one, out, nulls, kept, |x, _| {
-            x.div_euclid(per_day)
-                .checked_mul(per_day)?
-                .checked_mul(scale)
-        }),
+        // A day's number in its week or year starts with the day.
+        DateField::Day | DateField::DayOfWeek | DateField::IsoDayOfWeek | DateField::DayOfYear => {
+            checked(one, out, nulls, kept, |x, _| {
+                x.div_euclid(per_day)
+                    .checked_mul(per_day)?
+                    .checked_mul(scale)
+            })
+        }
         DateField::Week => checked(one, out, nulls, kept, |x, _| {
             monday(x.div_euclid(per_day))
                 .checked_mul(per_day)?
@@ -428,19 +446,17 @@ fn date_trunc(
 
 /// The Monday of the week that `day`, counted from Thursday 1970-01-01, is in.
 fn monday(day: i64) -> i64 {
-    day - (day + 3).rem_euclid(7)
+    day - days_since_monday(day)
 }
 
-/// Whether `op` holds of two values in this order.
-pub(super) fn holds(op: CmpOp, order: Ordering) -> bool {
-    match op {
-        CmpOp::Eq => order.is_eq(),
-        CmpOp::NotEq => order.is_ne(),
-        CmpOp::Lt => order.is_lt(),
-        CmpOp::LtEq => order.is_le(),
-        CmpOp::Gt => order.is_gt(),
-        CmpOp::GtEq => order.is_ge(),
-    }
+fn days_since_monday(day: i64) -> i64 {
+    (day + 3).rem_euclid(7)
+}
+
+/// The number of `day` in its year, the first 1.
+fn day_of_year(day: i64) -> i64 {
+    let (year, ..) = civil_from_days(day);
+    day - days_from_civil(year, 1, 1) + 1
 }
 
 /// Floats in DuckDB's order: NaN equal to NaN and above every other number, -0 equal to 0.

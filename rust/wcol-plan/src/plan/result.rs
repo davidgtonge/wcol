@@ -145,7 +145,7 @@ pub fn row_file(
     };
     let columns = ids.iter().map(|&id| {
         let column = match windows.iter().find(|window| window.column == id) {
-            Some(window) => window_export(window, catalog),
+            Some(window) => window_export(window, catalog)?,
             None => export_column(id, catalog)?,
         };
         let result = results.iter().find(|result| result.column == id);
@@ -162,36 +162,44 @@ pub fn row_file(
 }
 
 /// The Parquet column of `window`, which [`row_file`] names: a rank or count is INT64, an
-/// integer SUM too, other SUMs and AVG are DOUBLE, and a SUM or AVG of no value is NULL. A
-/// LAG or LEAD is its column's type, NULL past its partition.
-fn window_export(window: &Window, catalog: &[CatalogColumn]) -> ExportColumn {
+/// integer SUM too, other SUMs and AVG are DOUBLE, and a SUM or AVG of no value is NULL. One
+/// that takes a column's values is typed as it, a plain number's as its SUM is, and NULL where
+/// it takes none.
+fn window_export(window: &Window, catalog: &[CatalogColumn]) -> WcolResult<ExportColumn> {
     use wcol_parquet::physical_type::{is_integer, DOUBLE, INT64};
+    if let Some(column) = window.function.picks() {
+        let column = export_column(column, catalog)?;
+        let physical = match column.date {
+            true => column.physical,
+            false if is_integer(column.physical) => INT64,
+            false => DOUBLE,
+        };
+        return Ok(ExportColumn {
+            optional: true,
+            physical,
+            ..column
+        });
+    }
     let integer = |column: u32| catalog.get(column as usize).map(|c| is_integer(c.physical));
     let (physical, optional) = match window.function {
         WindowFunction::Aggregate {
             kind: AggKind::Sum,
             column: Some(column),
             ..
-        }
-        | WindowFunction::Shift { column, .. }
-            if integer(column) == Some(true) =>
-        {
-            (INT64, true)
-        }
-        WindowFunction::Shift { .. } => (DOUBLE, true),
+        } if integer(column) == Some(true) => (INT64, true),
         WindowFunction::Aggregate {
             kind: AggKind::Sum | AggKind::Avg,
             ..
         } => (DOUBLE, true),
         _ => (INT64, false),
     };
-    ExportColumn {
+    Ok(ExportColumn {
         name: String::new(),
         optional,
         physical,
         type_length: 0,
         date: false,
-    }
+    })
 }
 
 /// The finalizer's steps for an aggregate: the truth HAVING keeps its groups by, when a count

@@ -36,13 +36,13 @@ jobs:
       - id: pages
         uses: actions/configure-pages@v5
       - name: Site
-        run: npm run build:site -- --playground --base=${{ steps.pages.outputs.base_path }}/
+        run: npm run build:site -- --base=${{ steps.pages.outputs.base_path }}/
       - uses: actions/upload-pages-artifact@v3
         with:
           path: site/dist
 
   deploy:
-    if: github.event_name == 'workflow_dispatch'
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
     needs: build
     runs-on: ubuntu-24.04
     permissions:

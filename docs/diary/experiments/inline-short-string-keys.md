@@ -1,7 +1,5 @@
 # Inline short string keys and inline `memcmp`
 
-<!-- area: aggregation -->
-
 > **Rejected** (no PR opened) · study on base `efd5f8cb`
 
 ## Hypothesis

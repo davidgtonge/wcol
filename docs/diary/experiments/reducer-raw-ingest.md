@@ -1,7 +1,5 @@
 # Merging Raw frames directly into reducer update kernels
 
-<!-- area: aggregation -->
-
 > **Rejected** (closed unmerged) · [PR #31](https://github.com/davidgtonge/wcol/pull/31)
 
 ## Hypothesis

@@ -1,7 +1,5 @@
 # Per-key aggregation cost: runs-based combiner updates & lean key loop
 
-<!-- area: aggregation -->
-
 > **Adopted** (`runs` merged; `lean` left in lab) · [PR #80](https://github.com/davidgtonge/wcol/pull/80) · [PR #89](https://github.com/davidgtonge/wcol/pull/89) · [`839b0b2b`](https://github.com/davidgtonge/wcol/commit/839b0b2b)
 
 ## Hypothesis

@@ -5,6 +5,8 @@ import { createWcol, type QueryAnswer } from "./client.ts";
 const MIB = 1024 * 1024;
 /** Rows drawn as table rows; the rest are counted. */
 const DRAWN_ROWS = 2000;
+/** The file the page starts on, served beside it. */
+const SAMPLE = "data/hits_subset_500k.parquet";
 
 const wcol = createWcol();
 let source: Blob | string | undefined;
@@ -19,7 +21,6 @@ const ui = {
   drop: element<HTMLDivElement>("drop"),
   file: element<HTMLInputElement>("file"),
   url: element<HTMLInputElement>("url"),
-  sample: element<HTMLButtonElement>("sample"),
   table: element<HTMLInputElement>("table"),
   memory: element<HTMLInputElement>("memory"),
   rowCap: element<HTMLInputElement>("rowcap"),
@@ -49,6 +50,12 @@ function useUrl(url: string): void {
   ui.source.textContent = url || "nothing yet";
 }
 
+function useSample(): void {
+  ui.table.value = "hits";
+  ui.url.value = SAMPLE;
+  useUrl(SAMPLE);
+}
+
 ui.drop.addEventListener("click", () => ui.file.click());
 ui.file.addEventListener("change", () => {
   const file = ui.file.files?.[0];
@@ -66,10 +73,13 @@ ui.drop.addEventListener("drop", (event) => {
   if (file) useFile(file);
 });
 ui.url.addEventListener("input", () => useUrl(ui.url.value.trim()));
-ui.sample.addEventListener("click", () => {
-  ui.url.value = "data/hits_subset_500k.parquet";
-  useUrl(ui.url.value);
-});
+for (const example of document.querySelectorAll<HTMLButtonElement>("button[data-sql]")) {
+  example.addEventListener("click", () => {
+    useSample();
+    ui.sql.value = example.dataset.sql ?? "";
+  });
+}
+useSample();
 ui.run.addEventListener("click", () => void run());
 ui.sql.addEventListener("keydown", (event) => {
   if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) void run();

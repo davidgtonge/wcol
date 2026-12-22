@@ -1,7 +1,5 @@
 # Snappy decoder rewrite, nightly `std::simd`, and `x86-64-v3`
 
-<!-- area: parquet-scan -->
-
 > **Partial** (safe-Rust Snappy & `x86-64-v3` merged; nightly `std::simd` rejected) · [PR #39](https://github.com/davidgtonge/wcol/pull/39) · [PR #45](https://github.com/davidgtonge/wcol/pull/45) · [PR #61](https://github.com/davidgtonge/wcol/pull/61) · [PR #66](https://github.com/davidgtonge/wcol/pull/66) · [PR #67](https://github.com/davidgtonge/wcol/pull/67)
 
 ## Hypothesis

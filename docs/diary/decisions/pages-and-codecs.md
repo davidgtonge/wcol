@@ -1,7 +1,5 @@
 # Compacting page arena and allocation-free codecs (Snappy, GZIP, libzstd)
 
-<!-- area: parquet-scan -->
-
 > **Adopted** · [pages-and-codecs.md](https://github.com/davidgtonge/wcol/blob/main/rust/wcol-parquet/docs/pages-and-codecs.md) · [PR #27](https://github.com/davidgtonge/wcol/pull/27)
 
 ## Hypothesis

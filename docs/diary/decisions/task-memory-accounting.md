@@ -1,7 +1,5 @@
 # Explicit task memory floors (`bytes_for`) and pooled growth grants
 
-<!-- area: memory-spill -->
-
 > **Adopted** · [task-memory.md](https://github.com/davidgtonge/wcol/blob/main/rust/wcol-aggregate/docs/task-memory.md) · [native-host.md](https://github.com/davidgtonge/wcol/blob/main/docs/native-host.md) · [PR #34](https://github.com/davidgtonge/wcol/pull/34) · [PR #73](https://github.com/davidgtonge/wcol/pull/73)
 
 ## Hypothesis

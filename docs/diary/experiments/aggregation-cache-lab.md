@@ -1,7 +1,5 @@
 # Set-associative aggregation cache (S3-FIFO / CLOCK / two-hit)
 
-<!-- area: aggregation -->
-
 > **Rejected** (lab closed unmerged) · [PR #32](https://github.com/davidgtonge/wcol/pull/32)
 
 ## Hypothesis

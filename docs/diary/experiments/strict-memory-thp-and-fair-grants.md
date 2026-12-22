@@ -1,7 +1,5 @@
 # Hard memory bounds: THP off below 4 GiB, fair grants, and buffer zeroing
 
-<!-- area: memory-spill -->
-
 > **Adopted** (THP off below 4 GiB & `alloc_zeroed` merged; THP off at every budget rejected; fair grants & skip-zeroing rejected) · [PR #73](https://github.com/davidgtonge/wcol/pull/73) · [PR #86](https://github.com/davidgtonge/wcol/pull/86) · [PR #106](https://github.com/davidgtonge/wcol/pull/106) · [`c45d42e6`](https://github.com/davidgtonge/wcol/commit/c45d42e6) · [`34b38e88`](https://github.com/davidgtonge/wcol/commit/34b38e88) · [`22cc4407`](https://github.com/davidgtonge/wcol/commit/22cc4407)
 
 ## Hypothesis

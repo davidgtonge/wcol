@@ -1,7 +1,5 @@
 # One Sans-I/O graph runner across native, browser, and Cloudflare
 
-<!-- area: planning-runtime -->
-
 > **Adopted** · [crate-layout.md](https://github.com/davidgtonge/wcol/blob/main/docs/crate-layout.md) · [one-host.md](https://github.com/davidgtonge/wcol/blob/main/rust/wcol-aggregate/docs/one-host.md) · [PR #6](https://github.com/davidgtonge/wcol/pull/6) · [PR #9](https://github.com/davidgtonge/wcol/pull/9) · [PR #12](https://github.com/davidgtonge/wcol/pull/12)
 
 ## Hypothesis

@@ -1,7 +1,5 @@
 # Deterministic CI speed gate (cachegrind + exact work counters)
 
-<!-- area: planning-runtime -->
-
 > **Adopted** · [speed-gate.md](https://github.com/davidgtonge/wcol/blob/main/docs/speed-gate.md) · [PR #8](https://github.com/davidgtonge/wcol/pull/8)
 
 ## Hypothesis

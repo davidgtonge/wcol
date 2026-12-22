@@ -1,7 +1,5 @@
 # Exact `COUNT(DISTINCT)` via group-partitioned pair tables
 
-<!-- area: aggregation -->
-
 > **Adopted** · [count-distinct.md](https://github.com/davidgtonge/wcol/blob/main/rust/wcol-aggregate/docs/count-distinct.md) · [PR #7](https://github.com/davidgtonge/wcol/pull/7) · [PR #11](https://github.com/davidgtonge/wcol/pull/11) · [PR #115](https://github.com/davidgtonge/wcol/pull/115)
 
 ## Hypothesis

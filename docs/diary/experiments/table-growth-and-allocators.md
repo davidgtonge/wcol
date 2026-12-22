@@ -1,7 +1,5 @@
 # Table growth: `realloc` vs alloc+copy, mimalloc purge delay, and vacant-slot rebuild
 
-<!-- area: aggregation -->
-
 > **Partial** (native alloc+copy & mimalloc adopted; #57 closed) · [PR #48](https://github.com/davidgtonge/wcol/pull/48) · [PR #57](https://github.com/davidgtonge/wcol/pull/57) · [`35b4bbb4`](https://github.com/davidgtonge/wcol/commit/35b4bbb4)
 
 ## Hypothesis

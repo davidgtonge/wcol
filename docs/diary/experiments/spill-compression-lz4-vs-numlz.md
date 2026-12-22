@@ -1,7 +1,5 @@
 # Spill block compression: `numlz` vs `lz4_flex`
 
-<!-- area: memory-spill -->
-
 > **Adopted** (`lz4_flex` on every spill block, merged in PR #93; `numlz` rejected) · [PR #93](https://github.com/davidgtonge/wcol/pull/93) · [`08bca217`](https://github.com/davidgtonge/wcol/commit/08bca217) · [`964e52cb`](https://github.com/davidgtonge/wcol/commit/964e52cb)
 
 ## Hypothesis

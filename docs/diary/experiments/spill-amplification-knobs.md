@@ -1,7 +1,5 @@
 # Spill amplification: rebuild reserve & 32/64-way fan-out
 
-<!-- area: memory-spill -->
-
 > **Rejected** (lab closed unmerged on 2026-12-21; main's 16-way fan-out and rebuilds unchanged) · [PR #85](https://github.com/davidgtonge/wcol/pull/85)
 
 ## Hypothesis

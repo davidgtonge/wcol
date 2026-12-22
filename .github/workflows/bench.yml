@@ -107,25 +107,8 @@ jobs:
           KILL_GIB: 13
           MIN_FREE_GIB: 5
         run: SPILL_ROOT="$RUNNER_TEMP/spill" npx tsx scripts/native-vs-duckdb.ts "$RUNNER_TEMP/hits.parquet"
-      - name: Export site benchmark CSV
-        if: ${{ !cancelled() }}
-        env:
-          GITHUB_SHA: ${{ github.sha }}
-          GITHUB_RUN_ID: ${{ github.run_id }}
-          ARCH: ${{ matrix.arch }}
-          RUNNER: ${{ matrix.runner }}
-          BUDGET_GIB: ${{ inputs.budget_gib || 12 }}
-        run: |
-          jsonl=$(ls -t data/native-vs-duckdb/results-*.jsonl 2>/dev/null | head -1 || true)
-          if [ -z "$jsonl" ]; then echo "no results JSONL to export"; exit 0; fi
-          CPU=$(lscpu | sed -n 's/^Model name: *//p' | head -1) npx tsx site/scripts/export-ci-bench-csv.ts "$jsonl"
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}
         with:
           name: bench-${{ matrix.arch }}
           path: data/native-vs-duckdb/
-      - uses: actions/upload-artifact@v4
-        if: ${{ !cancelled() }}
-        with:
-          name: bench-csv-${{ matrix.arch }}
-          path: docs/results/ci-full-hits-*.csv

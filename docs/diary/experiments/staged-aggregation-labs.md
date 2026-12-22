@@ -1,7 +1,5 @@
 # Staged, hot/cold, and deferred-rebuild aggregation
 
-<!-- area: aggregation -->
-
 > **Rejected** (all four variants closed unmerged) · [PR #50](https://github.com/davidgtonge/wcol/pull/50) · [PR #64](https://github.com/davidgtonge/wcol/pull/64) · [PR #68](https://github.com/davidgtonge/wcol/pull/68) · [PR #76](https://github.com/davidgtonge/wcol/pull/76) · [PR #77](https://github.com/davidgtonge/wcol/pull/77)
 
 ## Hypothesis

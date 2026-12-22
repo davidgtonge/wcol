@@ -1,7 +1,5 @@
 # Bounded two-pass ranking and key-ordered `LIMIT`
 
-<!-- area: aggregation -->
-
 > **Adopted** · [limit-and-rank.md](https://github.com/davidgtonge/wcol/blob/main/rust/wcol-aggregate/docs/limit-and-rank.md) · [PR #5](https://github.com/davidgtonge/wcol/pull/5) · [PR #51](https://github.com/davidgtonge/wcol/pull/51)
 
 ## Hypothesis

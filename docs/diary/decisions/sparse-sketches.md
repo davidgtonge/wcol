@@ -1,7 +1,5 @@
 # Sparse HLL sketches in a bump-allocated arena
 
-<!-- area: aggregation -->
-
 > **Adopted** · [sparse-sketches.md](https://github.com/davidgtonge/wcol/blob/main/rust/wcol-aggregate/docs/sparse-sketches.md) · [approx-distinct.md](https://github.com/davidgtonge/wcol/blob/main/rust/wcol-aggregate/docs/approx-distinct.md)
 
 ## Hypothesis

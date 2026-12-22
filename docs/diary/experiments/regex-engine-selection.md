@@ -1,7 +1,5 @@
 # Regex engine selection: `regex-lite` vs `regex-automata`
 
-<!-- area: parquet-scan -->
-
 > **Adopted** (`regex-automata` bounded backtracker + PikeVM, with a byte plan for simple anchored patterns) · [PR #52](https://github.com/davidgtonge/wcol/pull/52) · [PR #113](https://github.com/davidgtonge/wcol/pull/113) · [`76155240`](https://github.com/davidgtonge/wcol/commit/76155240) · [`5237dab7`](https://github.com/davidgtonge/wcol/commit/5237dab7)
 
 ## Hypothesis

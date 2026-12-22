@@ -1,7 +1,5 @@
 # Native partial frames vs PWCL wire format
 
-<!-- area: aggregation -->
-
 > **Adopted** · [native-frames.md](https://github.com/davidgtonge/wcol/blob/main/rust/wcol-aggregate/docs/native-frames.md) · [rows-input.md](https://github.com/davidgtonge/wcol/blob/main/rust/wcol-aggregate/docs/rows-input.md)
 
 ## Hypothesis

@@ -1,7 +1,5 @@
 # Partitioned spill extents vs per-block multipart runs on R2
 
-<!-- area: memory-spill -->
-
 > **Open** (prototype measured on Cloudflare; an unpublished lab)
 
 ## Hypothesis

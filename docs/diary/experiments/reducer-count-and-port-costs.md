@@ -1,7 +1,5 @@
 # Reducer count vs per-port overhead (16 / 32 / 64 vs 128)
 
-<!-- area: aggregation -->
-
 > **Rejected** (kept 128 cap; fixed port overhead instead) · [PR #16](https://github.com/davidgtonge/wcol/pull/16) · [PR #17](https://github.com/davidgtonge/wcol/pull/17) · [PR #18](https://github.com/davidgtonge/wcol/pull/18) · [PR #29](https://github.com/davidgtonge/wcol/pull/29) · [PR #33](https://github.com/davidgtonge/wcol/pull/33)
 
 ## Hypothesis

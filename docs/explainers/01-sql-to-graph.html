@@ -3,7 +3,6 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <link rel="icon" href="data:,">
     <meta name="theme-color" content="#0a1017" />
     <meta name="description" content="Explore how WCOL turns a SQL query into a distributed, bounded-memory execution graph." />
     <title>WCOL / 01 — From SQL to a distributed graph</title>
@@ -364,8 +363,6 @@ body { overflow-x: clip; }
     </header>
 
     <main id="top" class="shell main-content">
-<aside class="older-design" role="note" style="display:block;max-width:72rem;margin:1rem auto;padding:0.75rem 1rem;border:1px solid #c9a227;background:#fff8e1;color:#3d3200;font:14px/1.5 system-ui,sans-serif;border-radius:4px"><strong>Older design.</strong> This explainer shows sorted spill runs merged back together, and code paths in the old <code>rust/wcol-engine</code> crate. WCOL now spills into 16 hash partitions with no sort, and its tasks live in <code>wcol-exec</code>. See the <a href="../architecture/" style="color:inherit">architecture page</a> and <a href="https://github.com/davidgtonge/wcol/blob/main/rust/wcol-aggregate/docs/partitioned-spill.md" style="color:inherit">partitioned-spill.md</a> for the current design.</aside>
-
       <div class="hero">
         <div class="hero-copy">
           <div class="eyebrow"><span class="small-cross">✳</span> CHAPTER 01 <span class="eyebrow-index">/ SQL TO GRAPH</span></div>

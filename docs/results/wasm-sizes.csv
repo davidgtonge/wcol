@@ -1,3 +1,0 @@
-date,commit,run,artifact,features,raw_bytes,gzip_bytes,gzip_ceiling,source
-2026-12-22,dd06666,51007646682,wcol_node.wasm,snappy,1680481,633872,647000,"ci.yml run 51007646682, step npm run build (scripts/build-split-wasm.mjs output)"
-2026-12-22,dd06666,51007646682,wcol_coordinator.wasm,,2620089,1008532,,"ci.yml run 51007646682, step npm run build (scripts/build-split-wasm.mjs output)"

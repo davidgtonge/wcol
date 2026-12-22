@@ -1,7 +1,5 @@
 # Cache-sized receiving window & small-table partition rebuild
 
-<!-- area: aggregation -->
-
 > **Rejected** (closed unmerged) · [PR #20](https://github.com/davidgtonge/wcol/pull/20) · [PR #15](https://github.com/davidgtonge/wcol/pull/15)
 
 ## Hypothesis

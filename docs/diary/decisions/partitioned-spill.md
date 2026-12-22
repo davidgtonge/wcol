@@ -1,7 +1,5 @@
 # 16-way hash-partitioned spill vs sorted multiway merge
 
-<!-- area: memory-spill -->
-
 > **Adopted** · [partitioned-spill.md](https://github.com/davidgtonge/wcol/blob/main/rust/wcol-aggregate/docs/partitioned-spill.md)
 
 ## Hypothesis

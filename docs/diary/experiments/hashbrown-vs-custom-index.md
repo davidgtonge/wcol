@@ -1,7 +1,5 @@
 # Replacing WCOL's hash index with `hashbrown`
 
-<!-- area: aggregation -->
-
 > **Rejected** (kept custom columnar index + added batched probing & prefetch) · [PR #55](https://github.com/davidgtonge/wcol/pull/55) · [`839b0b2b`](https://github.com/davidgtonge/wcol/commit/839b0b2b)
 
 ## Hypothesis

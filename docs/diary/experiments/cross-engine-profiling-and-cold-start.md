@@ -1,7 +1,5 @@
 # Cross-engine profiling: hot/cold ClickBench & cgroup resource matrix
 
-<!-- area: planning-runtime -->
-
 > **Adopted** (drove footer cache, budget planner & THP fix; harnesses in PR #71 & #75) · [PR #30](https://github.com/davidgtonge/wcol/pull/30) · [PR #40](https://github.com/davidgtonge/wcol/pull/40) · [PR #59](https://github.com/davidgtonge/wcol/pull/59) · [PR #71](https://github.com/davidgtonge/wcol/pull/71) · [PR #75](https://github.com/davidgtonge/wcol/pull/75)
 
 ## Hypothesis

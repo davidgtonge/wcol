@@ -1,7 +1,5 @@
 # Streaming Sans-I/O Parquet scanner & large-page windowing
 
-<!-- area: parquet-scan -->
-
 > **Adopted** (scanner merged; large-page windowing deferred) · [scanner.md](https://github.com/davidgtonge/wcol/blob/main/rust/wcol-parquet/docs/scanner.md) · [columns.md](https://github.com/davidgtonge/wcol/blob/main/rust/wcol-parquet/docs/columns.md) · [large-pages.md](https://github.com/davidgtonge/wcol/blob/main/rust/wcol-parquet/docs/large-pages.md) · [scan-task.md](https://github.com/davidgtonge/wcol/blob/main/docs/scan-task.md)
 
 ## Hypothesis

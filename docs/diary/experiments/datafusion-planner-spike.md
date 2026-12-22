@@ -1,7 +1,5 @@
 # DataFusion Wasm SQL planner spike vs custom `wcol-plan`
 
-<!-- area: planning-runtime -->
-
 > **Rejected** (kept custom `wcol-plan` crate) · unpublished lab
 
 ## Hypothesis

@@ -296,6 +296,24 @@ fn identity_export_keeps_every_row() {
     assert_eq!(query(&parts[0], check, 1), query(&file, check, 1));
 }
 
+/// An export without SQL reads its table by the name its job gives it, whatever the name.
+#[test]
+fn an_identity_export_reads_a_table_of_any_name() {
+    let file = fixture();
+    let exported = |table: &str| {
+        let body = format!(
+            r#"{{"sources":{{{table:?}:{{"bucket":"output","key":"t.parquet"}}}},"output":{{"format":"parquet","bucket":"output","prefix":"out/"}}}}"#
+        );
+        let JobPlan::Parquet { exec, .. } = job(&body, &[&file], 1) else {
+            panic!("expected parquet");
+        };
+        exec
+    };
+    for table in ["my-table", "2024 hits", "order", "Select"] {
+        assert_eq!(exported(table), exported("t"), "{table}");
+    }
+}
+
 /// An export takes no more scans than have the host's fewest bytes each to read, as a query
 /// does.
 #[test]

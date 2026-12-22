@@ -415,10 +415,11 @@ fn plan_steps(
     }
 }
 
-/// An export's SQL. No SQL is the identity transform: every column, every row.
+/// An export's SQL. No SQL is the identity transform: every column, every row. The table's name
+/// is quoted, as it may be a keyword or hold a hyphen.
 fn export_sql(sql: &Option<String>, table: &str) -> String {
     sql.clone()
-        .unwrap_or_else(|| format!("SELECT * FROM {table}"))
+        .unwrap_or_else(|| format!("SELECT * FROM \"{table}\""))
 }
 
 /// The graph of a query job that runs next, after `steps`.

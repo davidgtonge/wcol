@@ -999,8 +999,8 @@ exchanges as for any column. Scan wire version 3.
   columns are computed, and checked, on the rows the first filter keeps, before it drops
   some: like a `CASE` value, an overflow there can fail where DuckDB's would not.
 - Arithmetic (`+`, `-`, `*`, `/`, `%`), `CAST` (or `::`) to INTEGER, BIGINT or DOUBLE,
-  `FLOOR`, `ROUND(x, places)` of a float (half away from zero, as DuckDB's; of an integer it
-  is the integer) and a comparison of two numbers as a value (1 or 0) are number columns
+  `FLOOR`, `ROUND(x, places)` of a float (half away from zero of the value it holds, as DuckDB's:
+  42.525, held as a little less, gives 42.52; of an integer it is the integer) and a comparison of two numbers as a value (1 or 0) are number columns
   (`kernels/compute/number.rs`): each operand is a column, a table's floats too, a literal
   a constant one, read as a slice of `i64` or `f64` (borrowed, or widened into a buffer the
   column opens with) and computed in one loop chosen outside it. `/` gives a float, as

@@ -188,11 +188,17 @@ impl Apply {
     }
 }
 
-/// `x` to `places` decimal places, half away from zero, as DuckDB's `round` does: `x` itself
-/// where scaling it leaves no finite value.
+/// `x` to `places` decimal places, half away from zero, as DuckDB's `round` does since its 2.0:
+/// of the value `x` holds, so 42.525, held as a little less, gives 42.52. `x` itself where
+/// scaling it leaves no finite value.
 pub fn round(x: f64, places: f64) -> f64 {
     let scale = 10f64.powf(places);
-    let rounded = (x * scale).round() / scale;
+    let scaled = x * scale;
+    let whole = scaled.trunc();
+    // `scaled` is the product rounded: at a tie, the part it dropped says whether the product
+    // lies short of it. Elsewhere both lie on one side of the tie.
+    let short = (scaled - whole).abs() == 0.5 && x.mul_add(scale, -scaled) * scaled < 0.0;
+    let rounded = if short { whole } else { scaled.round() } / scale;
     if rounded.is_finite() {
         rounded
     } else {
@@ -421,6 +427,19 @@ mod tests {
         assert_eq!(round(2.5, 0), Some(Float(3.0)));
         assert_eq!(round(-2.5, 0), Some(Float(-3.0)));
         assert_eq!(round(1601.941292, 2), Some(Float(1601.94)));
+        // Held a little below their ties, on them, and a little above.
+        for (x, places, rounded) in [
+            (42.525, 2, 42.52),
+            (-1.115, 2, -1.11),
+            (0.285, 2, 0.28),
+            (0.49999999999999994, 0, 0.0),
+            (2608.625, 2, 2608.63),
+            (-0.125, 2, -0.13),
+            (1.255, 2, 1.25),
+            (8.345, 2, 8.35),
+        ] {
+            assert_eq!(round(x, places), Some(Float(rounded)), "{x}");
+        }
         assert_eq!(round(f64::MAX, 2), Some(Float(f64::MAX)));
         assert_eq!(eval(ValueOp::Round, max, Some(Int(2))), max);
         let compare =

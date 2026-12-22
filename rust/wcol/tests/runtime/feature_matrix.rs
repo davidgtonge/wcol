@@ -209,11 +209,7 @@ const REFUSED: &[(&str, &[&str])] = &[
 ];
 
 /// Cases WCOL answers other than DuckDB today, and why.
-const KNOWN_WRONG: &[(&str, &[&str])] = &[(
-    "ROUND to decimal places rounds a double's exact value since DuckDB 2.0; WCOL's \
-         scales it first, as DuckDB's did, so a tie such as 42.525 goes up",
-    &["Ra090"],
-)];
+const KNOWN_WRONG: &[(&str, &[&str])] = &[];
 
 /// Cases the test does not run, each failing with an error that is not a refusal.
 const NOT_RUN: &[(&str, &[&str])] = &[];

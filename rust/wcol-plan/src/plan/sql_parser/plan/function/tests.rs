@@ -45,8 +45,6 @@ fn a_function_plans_as_the_expression_it_is() {
         ("SUBSTRING(a FROM 2 FOR 3)", "SUBSTRING(a, 2, 3)"),
         ("SUBSTR(a, -3)", "RIGHT(a, 3)"),
         ("POSITION('x' IN a)", "STRPOS(a, 'x')"),
-        ("CEIL(n)", "n"),
-        ("GREATEST(n, NULL, n)", "GREATEST(n)"),
         ("CONCAT('x', 'y')", "'xy'"),
         (
             "CONCAT(a, 'x')",
@@ -57,7 +55,6 @@ fn a_function_plans_as_the_expression_it_is() {
             "(EXTRACT(YEAR FROM ts) * 12 + EXTRACT(MONTH FROM ts)) \
              - (EXTRACT(YEAR FROM d) * 12 + EXTRACT(MONTH FROM d))",
         ),
-        ("ABS(n)", "CASE WHEN n < 0 THEN 0 - n ELSE n END"),
     ] {
         let (function_plan, expected) = (plan(function), plan(expression));
         assert!(expected.is_ok(), "{expression}: {expected:?}");
@@ -69,11 +66,6 @@ fn a_function_plans_as_the_expression_it_is() {
 #[test]
 fn a_function_of_what_it_does_not_take_is_refused() {
     for expr in [
-        "ABS(a)",
-        "CEIL(d)",
-        "SIGN(ts)",
-        "GREATEST(n, a)",
-        "GREATEST(n, d)",
         "CONCAT(f, 'x')",
         "CONCAT(d, 'x')",
         "CONCAT_WS(a, b)",
@@ -86,6 +78,9 @@ fn a_function_of_what_it_does_not_take_is_refused() {
         "DATE_DIFF('week', d, d)",
         "DATE_DIFF('day', n, d)",
         "SQRT(n)",
+        "ABS(n)",
+        "CEIL(f)",
+        "GREATEST(n, f)",
     ] {
         let refused = plan(expr);
         assert!(

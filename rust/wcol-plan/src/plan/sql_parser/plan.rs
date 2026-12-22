@@ -2008,10 +2008,20 @@ impl Exact {
             },
         }
     }
+
+    /// How it stands to `other`; `None` where `i128` does not hold both in one unit.
+    pub(super) fn order(self, other: Self) -> Option<std::cmp::Ordering> {
+        let frac = self.frac.max(other.frac);
+        let digits = |number: Self| {
+            let power = 10i128.checked_pow(u32::try_from(frac - number.frac).ok()?)?;
+            number.digits.checked_mul(power)
+        };
+        Some(digits(self)?.cmp(&digits(other)?))
+    }
 }
 
 /// A number literal, or one negated, exact.
-fn exact_number(value: &Expr<'_>) -> Option<Exact> {
+pub(super) fn exact_number(value: &Expr<'_>) -> Option<Exact> {
     let negate = |exact: Exact| Exact {
         digits: -exact.digits,
         ..exact

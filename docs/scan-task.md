@@ -1039,8 +1039,7 @@ exchanges as for any column. Scan wire version 3.
   `CASE WHEN a IS NOT NULL THEN a ... ELSE z END`); over aggregates they are values the
   finaliser computes, as is `ROUND`.
 - Functions that are other expressions are planned as them (`sql_parser/plan/function.rs`, one
-  table by name), so they need no kernel: `ABS`, `SIGN`, `GREATEST` and `LEAST` are `CASE`s, in
-  which the last two leave NULLs out; `CEIL` is `-FLOOR(-x)`; `IFNULL` and `IF` are what they say;
+  table by name), so they need no kernel: `IFNULL` is a `COALESCE` and `IF` a `CASE`;
   `CONCAT` and `CONCAT_WS` are `||` with a NULL as no text; `LEFT` is a `SUBSTRING`; `RIGHT` and a
   `SUBSTRING` from before the end, `REGEXP_REPLACE`s, up to about 30 characters; `STRPOS`,
   `INSTR` and `POSITION` of a text the query writes, the length before it; `YEAR(x)` and the like

@@ -1140,7 +1140,8 @@ impl<'a> Parser<'a> {
 
     /// What follows `name(`, up to its `)`: `extract(unit FROM expr)` as `extract('unit', expr)`,
     /// `position(found IN text)` as `strpos(text, found)`, `substring(text FROM start FOR length)`
-    /// as with commas, and `if(predicate, then, otherwise)` as the `CASE` it is.
+    /// as with commas, `ifnull(a, b)` as `coalesce(a, b)`, and `if(predicate, then, otherwise)` as
+    /// the `CASE` it is.
     fn parse_call(&mut self, name: Ident<'a>) -> PResult<Expr<'a>> {
         let is = |function: &str| name.0.eq_ignore_ascii_case(function);
         if is("if") {
@@ -1163,6 +1164,10 @@ impl<'a> Parser<'a> {
             TokKind::RParen => Vec::new(),
             _ => self.parse_expr_list()?,
         };
+        if is("ifnull") && args.len() == 2 {
+            let name = Ident("coalesce");
+            return Ok(Expr::Call { name, args });
+        }
         if is("position") && self.eat(TokKind::KwIn)? {
             args.insert(0, self.parse_expr_bp(0)?);
             let name = Ident("strpos");

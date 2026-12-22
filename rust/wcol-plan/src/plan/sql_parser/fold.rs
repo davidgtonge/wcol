@@ -1,9 +1,10 @@
 //! What the planner knows of a query's constants before any row: the text two of them join
 //! into, the day a text is as a DATE, and whether a comparison of two holds.
 
-use super::plan::{casts_to_text, date_days, expr_to_literal, timestamp};
-use super::{Expr, Ident, PlanError};
+use super::plan::{casts_to_text, date_days, exact_number, expr_to_literal, timestamp};
+use super::{BinOp, Expr, Ident, PlanError};
 use std::borrow::Cow;
+use std::cmp::Ordering;
 use wcol_predicate::{CmpOp, Literal};
 
 /// `left || right` of two texts, or NULL beside one or another NULL.
@@ -58,20 +59,37 @@ pub(super) fn holds(op: CmpOp, left: &Expr<'_>, right: &Expr<'_>) -> Result<bool
         as_day(left).ok_or(TYPES)?.cmp(&as_day(right).ok_or(TYPES)?)
     } else {
         match (expr_to_literal(left), expr_to_literal(right)) {
-            (Some(Literal::Int(left)), Some(Literal::Int(right))) => left.cmp(&right),
             (Some(Literal::Text(left)), Some(Literal::Text(right))) => left.cmp(&right),
-            (Some(left), Some(right)) => {
-                let (left, right) = (float(&left).ok_or(TYPES)?, float(&right).ok_or(TYPES)?);
-                left.partial_cmp(&right).ok_or(TYPES)?
-            }
-            _ => return Err(TYPES),
+            _ => numbers(left, right).ok_or(TYPES)?,
         }
     };
     Ok(op.holds(order))
 }
 
-fn float(literal: &Literal) -> Option<f64> {
-    match *literal {
+/// How two number literals stand, by their digits, or as doubles beside one written with an
+/// exponent, which DuckDB reads as a DOUBLE. `None` of another literal, or past `i128`.
+fn numbers(left: &Expr<'_>, right: &Expr<'_>) -> Option<Ordering> {
+    if is_double(left) || is_double(right) {
+        return double(left)?.partial_cmp(&double(right)?);
+    }
+    exact_number(left)?.order(exact_number(right)?)
+}
+
+fn is_double(expr: &Expr<'_>) -> bool {
+    match expr {
+        Expr::Number(text) => text.contains(['e', 'E']),
+        // A literal negated.
+        Expr::Binary {
+            op: BinOp::Sub,
+            right,
+            ..
+        } => is_double(right),
+        _ => false,
+    }
+}
+
+fn double(expr: &Expr<'_>) -> Option<f64> {
+    match expr_to_literal(expr)? {
         Literal::Int(value) => Some(value as f64),
         Literal::Float(bits) => Some(f64::from_bits(bits)),
         _ => None,
@@ -108,6 +126,25 @@ mod tests {
             (Expr::Int(1), Eq, Expr::Int(1), true),
             (Expr::Int(1), Lt, Expr::Number("1.5"), true),
             (Expr::Number("2.0"), NotEq, Expr::Int(2), false),
+            // Two DECIMALs that one double is nearest to, and a DOUBLE beside one.
+            (
+                Expr::Number("0.1"),
+                Lt,
+                Expr::Number("0.10000000000000000001"),
+                true,
+            ),
+            (
+                Expr::Int(9007199254740993),
+                Eq,
+                Expr::Number("9007199254740992.0"),
+                false,
+            ),
+            (
+                Expr::Int(9007199254740993),
+                Eq,
+                Expr::Number("9007199254740992e0"),
+                true,
+            ),
             (text("a"), Gt, text("B"), true),
             (date_of("2020-01-02"), LtEq, date_of("2020-01-01"), false),
             (date_of("2020-01-02"), Eq, text("2020-01-02 00:00:00"), true),

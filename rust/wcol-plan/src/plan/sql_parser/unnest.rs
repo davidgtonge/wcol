@@ -8,10 +8,10 @@
 use super::fuse::{conjunction, conjuncts, fuse, Branch, Keep, Nulls};
 use super::inline::children;
 use super::lower::same_name;
-use super::walk::{nested_mut, visit_mut};
+use super::walk::{nested_mut, visit_all, visit_mut};
 use super::{
-    Expr, Ident, JoinKind, Joined, Names, PlanError, Query, Scope, SelectItem, SetOpKind, Source,
-    Subquery, Written,
+    Expr, Ident, JoinKind, Joined, Names, OrderItem, PlanError, Query, Scope, SelectItem,
+    SetOpKind, Source, Subquery, Written,
 };
 use wcol_predicate::CmpOp;
 
@@ -194,9 +194,22 @@ fn rename_joined<'a>(
         .chain(&mut query.where_)
         .chain(&mut query.group_by);
     plain.for_each(|expr| rename(expr, &[]));
-    // HAVING and ORDER BY name an alias before a column.
-    let ordered = query.order_by.iter_mut().map(|item| &mut item.expr);
-    (query.having.iter_mut().chain(ordered)).for_each(|expr| rename(expr, &aliases));
+    // HAVING, but for what it aggregates, and a name that is an ORDER BY key name an alias
+    // before a column.
+    if let Some(having) = &mut query.having {
+        visit_mut(having, &mut |expr| {
+            let aggregate = matches!(expr, Expr::Agg { .. });
+            if aggregate {
+                rename(expr, &[]);
+            }
+            !aggregate
+        });
+        rename(having, &aliases);
+    }
+    for OrderItem { expr, .. } in &mut query.order_by {
+        let key = matches!(expr, Expr::Ident(_));
+        rename(expr, if key { &aliases } else { &[] });
+    }
     Ok(())
 }
 
@@ -581,18 +594,6 @@ fn nests(expr: &Expr<'_>) -> bool {
         expr,
         Expr::Subquery(_) | Expr::InQuery { .. } | Expr::Exists { .. }
     )
-}
-
-/// Visits each expression of `query`'s own clauses, as [`visit_mut`] does.
-fn visit_all<'a>(query: &mut Written<'a>, visit: &mut impl FnMut(&mut Expr<'a>) -> bool) {
-    let exprs = (query.select.iter_mut().map(|item| &mut item.expr))
-        .chain(&mut query.where_)
-        .chain(&mut query.group_by)
-        .chain(&mut query.having)
-        .chain(query.order_by.iter_mut().map(|item| &mut item.expr));
-    for expr in exprs {
-        visit_mut(expr, visit);
-    }
 }
 
 /// `query` as a derived table, numbered as [`renumber`] numbers it.

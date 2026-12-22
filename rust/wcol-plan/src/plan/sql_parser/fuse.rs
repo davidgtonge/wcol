@@ -325,11 +325,12 @@ fn distinct_counts<'e, 'a>(expr: &'e Expr<'a>, found: &mut Vec<&'e Expr<'a>>) {
     }
 }
 
-/// `expr`'s names of `select`'s aliases, as the expressions they alias.
+/// `expr`'s names of `select`'s aliases, as the expressions they alias. An aggregate reads the
+/// rows, whose columns no alias names.
 fn unalias<'a>(expr: &mut Expr<'a>, select: &[SelectItem<'a>]) {
     visit_mut(expr, &mut |expr| {
         let Expr::Ident(name) = *expr else {
-            return true;
+            return !matches!(expr, Expr::Agg { .. });
         };
         let aliases =
             |item: &&SelectItem<'a>| item.alias.is_some_and(|alias| same_name(alias, name));

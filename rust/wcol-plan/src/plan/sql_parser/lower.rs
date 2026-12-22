@@ -26,13 +26,13 @@ pub(super) struct Nested<'a> {
     pub written: Vec<SelectItem<'a>>,
     /// The name each SELECT item answers to, if any.
     pub names: Vec<Option<Ident<'a>>>,
-    /// Whether it selects `*`, by which any column of its table is one of its own.
-    pub star: bool,
+    /// Where its SELECT list has a `*`, by which any column of its table is one of its own.
+    pub star: Option<usize>,
 }
 
 impl Nested<'_> {
-    /// The SELECT item its column `name` is, if it has one: the first of several, as DuckDB
-    /// takes it, which names the later ones apart.
+    /// The SELECT item its column `name` is, if one is named so: the first of several, as
+    /// DuckDB takes it, which names the later ones apart.
     fn column(&self, name: Ident<'_>) -> Option<usize> {
         (self.names.iter()).position(|own| own.is_some_and(|own| same_name(own, name)))
     }
@@ -43,9 +43,9 @@ impl Nested<'_> {
 enum Aliases<'s, 'a> {
     /// Nowhere: SELECT and WHERE.
     None,
-    /// For a name no column has: GROUP BY.
+    /// For a name no column has: GROUP BY, and a name in an ORDER BY key.
     Last(&'s [SelectItem<'a>]),
-    /// Before any column, left for the planner, which takes an alias first: ORDER BY, HAVING.
+    /// Before any column: a name that is an ORDER BY key, and HAVING.
     First(&'s [SelectItem<'a>]),
 }
 
@@ -67,45 +67,44 @@ impl<'a> Names<'_, 'a> {
     }
 
     /// What `qualifier.name`, or `name`, is: a table's column itself, else the expression a
-    /// nested query selects under that name, or a column of its table that its `*` passes on.
+    /// nested query selects under that name, or a column of its table that its `*` passes on;
+    /// or the expression an alias names, before or after those. Which of a table's column and
+    /// another it is, only the table says ([`Expr::ColumnOr`]).
     fn resolve(self, qualifier: Option<Ident<'a>>, name: Ident<'a>) -> Result<Expr<'a>, PlanError> {
-        let column = Expr::Ident(name);
-        let (named, nested) = match self.read {
-            Read::Table { name: table, .. } => {
-                return match qualifier {
-                    Some(qualifier) if !same_name(qualifier, *table) => {
-                        Err(PlanError::UnknownTable)
-                    }
-                    _ => Ok(column),
-                }
-            }
-            Read::Nested { name, nested } => (name, nested),
+        let alias = match self.aliases {
+            Aliases::None => None,
+            Aliases::First(items) | Aliases::Last(items) => (items.iter())
+                .find(|item| item.alias.is_some_and(|own| same_name(own, name)))
+                .filter(|_| qualifier.is_none())
+                .map(|item| item.expr.clone()),
         };
-        if qualifier.is_some_and(|qualifier| !named.is_some_and(|own| same_name(own, qualifier))) {
+        let alias = match (self.aliases, alias) {
+            (Aliases::First(_), Some(aliased)) => return Ok(aliased),
+            (_, alias) => alias,
+        };
+        let column_or = |otherwise: Option<Expr<'a>>| match otherwise {
+            None => Expr::Ident(name),
+            Some(otherwise) => Expr::ColumnOr {
+                name,
+                otherwise: Box::new(otherwise),
+            },
+        };
+        let (own, nested) = match self.read {
+            Read::Table { name, .. } => (Some(*name), None),
+            Read::Nested { name, nested } => (*name, Some(nested)),
+        };
+        if qualifier.is_some_and(|qualifier| !own.is_some_and(|own| same_name(own, qualifier))) {
             return Err(PlanError::UnknownTable);
         }
-        let alias = |items: &'_ [SelectItem<'a>]| {
-            let named = |item: &&SelectItem| item.alias.is_some_and(|own| same_name(own, name));
-            items
-                .iter()
-                .find(named)
-                .filter(|_| qualifier.is_none())
-                .cloned()
+        let Some(nested) = nested else {
+            return Ok(column_or(alias));
         };
-        if let Aliases::First(items) = self.aliases {
-            if alias(items).is_some() {
-                return Ok(column);
-            }
-        }
-        if let Some(at) = nested.column(name) {
-            return Ok(nested.query.select[at].expr.clone());
-        }
-        match self.aliases {
-            _ if nested.star => Ok(column),
-            Aliases::Last(items) => alias(items)
-                .map(|item| item.expr)
-                .ok_or(PlanError::UnknownColumn),
-            Aliases::None | Aliases::First(_) => Err(PlanError::UnknownColumn),
+        let selected = |at: usize| nested.query.select[at].expr.clone();
+        match (nested.column(name), nested.star) {
+            (Some(at), Some(star)) if star < at => Ok(column_or(Some(selected(at)))),
+            (Some(at), _) => Ok(selected(at)),
+            (None, Some(_)) => Ok(column_or(alias)),
+            (None, None) => alias.ok_or(PlanError::UnknownColumn),
         }
     }
 }
@@ -119,7 +118,8 @@ pub(super) fn same_name(a: Ident<'_>, b: Ident<'_>) -> bool {
 /// written, which names its result columns:
 /// - a name is what it names in `read` ([`Names::resolve`]): over a nested query, the
 ///   expression that query selects, whose filter joins the query's and whose table it reads,
-///   and whose `*` it selects for its own;
+///   and whose `*` it selects for its own; and an alias or an ordinal is the SELECT item's
+///   expression, so that a number left in GROUP BY or ORDER BY is a constant;
 /// - `COUNT` of a constant that is not NULL is `COUNT(*)`;
 /// - `x BETWEEN a AND b` is `x >= a AND x <= b`, and `NOT BETWEEN` its negation;
 /// - `NOT p` is pushed into `p` ([`negate`]);
@@ -153,15 +153,23 @@ pub(super) fn lower<'a, From>(
         written.push(written_item(item, read));
     }
     let lowered = |expr: &Expr<'a>, aliases| lower_expr(expr, names(aliases));
+    let key = |expr: &Expr<'a>, aliases| match expr {
+        Expr::Int(ordinal) => select_ordinal(*ordinal, &select),
+        expr => lowered(expr, aliases),
+    };
     let group_by = match query.distinct {
         true => distinct_keys(query, &select)?,
         false => (query.group_by.iter())
-            .map(|expr| lowered(expr, Aliases::Last(&select)))
+            .map(|expr| key(expr, Aliases::Last(&select)))
             .collect::<Result<_, _>>()?,
     };
     let order_by = query.order_by.iter().map(|item| {
+        let aliases = match item.expr {
+            Expr::Ident(_) => Aliases::First(&select),
+            _ => Aliases::Last(&select),
+        };
         Ok(OrderItem {
-            expr: lowered(&item.expr, Aliases::First(&select))?,
+            expr: key(&item.expr, aliases)?,
             desc: item.desc,
         })
     });
@@ -211,8 +219,20 @@ fn written_item<'a>(item: &SelectItem<'a>, read: &Read<'_, 'a>) -> SelectItem<'a
     item.clone()
 }
 
-/// The GROUP BY of a `SELECT DISTINCT`: each item of its SELECT list, `select` lowered, by its
-/// ordinal, so that a group is a distinct row, with ORDER BY and LIMIT as written. DISTINCT of
+/// The expression of the SELECT item `ordinal` names, from 1 on.
+fn select_ordinal<'a>(ordinal: i64, select: &[SelectItem<'a>]) -> Result<Expr<'a>, PlanError> {
+    usize::try_from(ordinal)
+        .ok()
+        .and_then(|n| n.checked_sub(1))
+        .and_then(|index| select.get(index))
+        .map(|item| item.expr.clone())
+        .ok_or(PlanError::Unsupported(
+            "ordinal out of range of the SELECT list",
+        ))
+}
+
+/// The GROUP BY of a `SELECT DISTINCT`: each item of its SELECT list, `select` lowered, so
+/// that a group is a distinct row, with ORDER BY and LIMIT as written. DISTINCT of
 /// aggregates, of `*`, or with GROUP BY or HAVING of its own is not a grouping by the list, and
 /// is refused.
 fn distinct_keys<'a, From>(
@@ -230,7 +250,7 @@ fn distinct_keys<'a, From>(
             _ => {}
         }
     }
-    Ok((1..=select.len() as i64).map(Expr::Int).collect())
+    Ok(select.iter().map(|item| item.expr.clone()).collect())
 }
 
 /// `expr` rewritten, its names resolved as `names` resolves them. The parser builds AND, OR and
@@ -284,7 +304,12 @@ fn lower_term<'a>(expr: &Expr<'a>, names: Names<'_, 'a>) -> Result<Expr<'a>, Pla
     Ok(match expr {
         Expr::Ident(name) => names.resolve(None, *name)?,
         Expr::Qualified { table, column } => names.resolve(Some(*table), *column)?,
-        Expr::Star | Expr::Int(_) | Expr::Number(_) | Expr::Str(_) | Expr::Null => expr.clone(),
+        Expr::Star
+        | Expr::Int(_)
+        | Expr::Number(_)
+        | Expr::Str(_)
+        | Expr::Null
+        | Expr::ColumnOr { .. } => expr.clone(),
         // A subquery not yet answered stays, for the planner to refuse.
         Expr::Subquery(subquery) => match names.answer(subquery).as_deref() {
             None => expr.clone(),
@@ -324,11 +349,18 @@ fn lower_term<'a>(expr: &Expr<'a>, names: Names<'_, 'a>) -> Result<Expr<'a>, Pla
             func,
             distinct,
             arg,
-        } => Expr::Agg {
-            func: *func,
-            distinct: *distinct,
-            arg: boxed(arg)?,
-        },
+        } => {
+            // It reads the rows, not what the SELECT list makes of them.
+            let rows = Names {
+                aliases: Aliases::None,
+                ..names
+            };
+            Expr::Agg {
+                func: *func,
+                distinct: *distinct,
+                arg: Box::new(lower_expr(arg, rows)?),
+            }
+        }
         Expr::And(..) | Expr::Or(..) | Expr::Binary { .. } => lower(expr)?,
         Expr::Compare { op, left, right } => Expr::Compare {
             op: *op,

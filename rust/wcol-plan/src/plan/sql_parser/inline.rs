@@ -117,7 +117,7 @@ pub fn subquery<'a>(
     // grouped by it as `lower` groups a DISTINCT.
     let one_column = matches!(query.select.as_slice(), [item] if !matches!(item.expr, Expr::Star));
     if nesting == Nesting::Listed && one_column && merges(&query) {
-        query.group_by = vec![Expr::Int(1)];
+        query.group_by = vec![query.select[0].expr.clone()];
         query.order_by.clear();
     }
     Ok(Some(Inlined {
@@ -214,6 +214,7 @@ pub(super) fn children<'e, 'a>(expr: &'e Expr<'a>) -> Vec<&'e Expr<'a>> {
         | Expr::Not(one)
         | Expr::IsNull { left: one, .. }
         | Expr::Cast { expr: one, .. }
+        | Expr::ColumnOr { otherwise: one, .. }
         | Expr::InQuery { left: one, .. } => vec![one],
         Expr::Between {
             left, low, high, ..
@@ -350,7 +351,7 @@ fn merged<'a>(
         star: query
             .select
             .iter()
-            .any(|item| matches!(item.expr, Expr::Star)),
+            .position(|item| matches!(item.expr, Expr::Star)),
         query,
         written,
     })

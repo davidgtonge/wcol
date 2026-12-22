@@ -212,7 +212,7 @@ fn plan_nested(
     }
     let footer = same_schema(&objects)?;
     let (logical, output) =
-        plan_lowered(&query, &written, &footer_columns(footer)).map_err(sql_error)?;
+        plan_lowered(query, &written, &footer_columns(footer)).map_err(sql_error)?;
     if nesting != Nesting::Table && output.len() != 1 {
         return Err(WcolError::new(
             ErrorClass::BadInput,

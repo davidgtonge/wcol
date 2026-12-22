@@ -2,6 +2,8 @@
 //! the task that runs them.
 
 pub mod combine;
+pub mod csv;
+mod input;
 pub mod program;
 pub mod scan_memory;
 pub mod source;

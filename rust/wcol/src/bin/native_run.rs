@@ -30,7 +30,7 @@ use std::time::Instant;
 
 use serde_json::{Map, Value};
 use wcol::alloc_track;
-use wcol::native_job::{default_scans, footer, json_body, plan, run_job};
+use wcol::native_job::{csv_table, default_scans, footer, json_body, plan, run_job};
 use wcol::run_native::{Executor, Order, Source, Threads};
 use wcol_plan::plan::job_plan::PlanRequest;
 
@@ -216,13 +216,26 @@ fn run(args: &Args, out: &mut impl Write) -> Result<(), String> {
         &Map::new(),
     );
     let mut body: Value = serde_json::from_str(&body).map_err(|err| err.to_string())?;
+    let named = |why: String| format!("{}: {why}", args.path);
+    let table = if args.path.ends_with(".csv") {
+        let (table, dialect) = csv_table(&file).map_err(|why| named(why.to_string()))?;
+        body["csv"] = serde_json::json!({
+            "delimiter": dialect.delimiter,
+            "quote": dialect.quote,
+            "columns": dialect.columns,
+            "fileBytes": dialect.file_bytes,
+        });
+        std::sync::Arc::new(table)
+    } else {
+        footer(&file).map_err(named)?
+    };
     body["sources"][&args.table]["types"] = Value::Object(args.types.clone());
     let body = body.to_string();
     let request = PlanRequest {
         max_nodes: args.nodes,
         batch_rows: BATCH_ROWS,
         body: &body,
-        footers: vec![footer(&file).map_err(|why| format!("{}: {why}", args.path))?],
+        footers: vec![table],
         min_bytes_per_node: None,
         hash_reducers: None,
     };

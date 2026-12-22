@@ -2,6 +2,7 @@
 
 use super::*;
 use wcol_exec::tasks::reduce::program::SpillTarget;
+use wcol_exec::tasks::scan::csv::lines::Dialect;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PhysicalPlannerConfig {
@@ -39,6 +40,9 @@ pub struct PhysicalPlannerConfig {
     pub max_nodes: u32,
     /// When a grouped aggregate's estimated state exceeds one reducer, partition it.
     pub hash_aggregate: HashAggregateConfig,
+    /// The dialect of the job's table when it is a CSV file ([`crate::plan::csv`]), whose row
+    /// counts are estimates. Lab: a job's sources share it.
+    pub csv: Option<Dialect>,
     /// When a row top-k reads its printed columns in a second pass.
     pub late_rows: crate::plan::late_rows::LateRowsConfig,
 }
@@ -102,6 +106,7 @@ impl Default for PhysicalPlannerConfig {
             // Each scan is one input stream on a reducer, so this is also the scan ceiling.
             max_nodes: wcol_exec::transport::stream_pool::MAX_STREAM_INPUT_PORTS as u32,
             hash_aggregate: HashAggregateConfig::default(),
+            csv: None,
             late_rows: crate::plan::late_rows::LateRowsConfig::default(),
         }
     }

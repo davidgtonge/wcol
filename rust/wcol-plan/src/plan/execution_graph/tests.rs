@@ -610,6 +610,7 @@ fn a_scan_task_is_encoded_as_its_program() {
         catalog: catalog.clone(),
         source: ScanSource {
             source: 0,
+            format: wcol_exec::tasks::scan::program::Format::Parquet,
             groups: Vec::new(),
             scan: ScannerSettings {
                 page_bytes: 1 << 20,

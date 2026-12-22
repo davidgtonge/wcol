@@ -1,6 +1,7 @@
 //! Query planning and placement (Rust-owned).
 
 mod column_types;
+pub mod csv;
 mod derived_keys;
 mod distributed;
 pub mod execution_graph;

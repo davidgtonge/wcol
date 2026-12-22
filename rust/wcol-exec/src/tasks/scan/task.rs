@@ -16,9 +16,13 @@ use wcol_data::{emptied_views, WcolBatch, WcolColumn};
 use wcol_predicate::{CmpOp, Literal, Predicate};
 
 use super::combine::{self, ROW_HASH_BYTES};
+use super::csv::CsvScan;
+use super::input::Input;
 use super::program::ingest::{IngestGroup, IngestGroupChunk};
-use super::program::{predicates_bytes, RowSend, Rows, ScanOutput, ScanProgram, ScanSource};
-use super::source::{skipping_bytes, Next, ParquetScan};
+use super::program::{
+    predicates_bytes, Format, RowSend, Rows, ScanOutput, ScanProgram, ScanSource,
+};
+use super::source::{skipping_bytes, Next};
 use super::timings::{since, tick, Timings};
 use crate::tasks::output::{top_k_room, with_computed, OpenError, Output};
 use crate::tasks::reduce::Unsupported;
@@ -108,7 +112,7 @@ impl fmt::Display for ScanTaskError {
 impl std::error::Error for ScanTaskError {}
 
 pub struct ScanTask {
-    source: ParquetScan,
+    source: Input,
     /// The predicates the scanner does not fuse. Its mask is the lent batch's selection until
     /// the next batch: an output that stopped in the batch goes on in it by that mask, and the
     /// filter does not run again ([`lent_selection`]).
@@ -149,9 +153,11 @@ impl ScanTask {
         let catalog = &program.catalog;
         let batch_rows = program.batch_rows as usize;
         let dictionaries = program.output.dictionaries();
-        let mut source = ParquetScan::open(program, dictionaries).map_err(ScanTaskError::open)?;
+        let mut source = Input::open(program, dictionaries).map_err(ScanTaskError::open)?;
         let planned = source.planned_columns();
         let bounded = match &program.output {
+            // Only the Parquet scanner drops rows by a bound.
+            _ if program.source.format != Format::Parquet => None,
             ScanOutput::Rows(rows) => bound_column(rows, catalog, planned),
             ScanOutput::Combine(combines) => match combines.as_slice() {
                 [one] if one.smallest.is_some() => {
@@ -191,13 +197,9 @@ impl ScanTask {
             let planned = source.planned_columns();
             let split = split_fusion(program, planned, source.row_id_column())
                 .map_err(ScanTaskError::open)?;
-            let fused = wcol_parquet::Fusion {
-                rows: split.row_ids.map(|ids| source.rows_named(ids)),
-                ..split.fused
-            };
-            if !fused.specs.is_empty() || fused.rows.is_some() {
-                source.set_fusion(fused).map_err(ScanTaskError::open)?;
-            }
+            source
+                .fuse(split.fused, split.row_ids)
+                .map_err(ScanTaskError::open)?;
             split.remaining
         };
         let [filter, late] = early_and_late(program, filter).map(|predicates| {
@@ -527,13 +529,16 @@ pub fn task_bytes(
     let footer = program.footer().map_err(unscannable)?;
     let computed = computed_bytes(program, &footer)?;
     let residual = residual_bytes(program, &footer)?;
-    let scanner = scan_bytes(
-        &footer,
-        &program.source.scan,
-        program.batch_rows as usize,
-        program.output.dictionaries(),
-    )
-    .map_err(unscannable)?
+    let scanner = match program.source.format {
+        Format::Parquet => scan_bytes(
+            &footer,
+            &program.source.scan,
+            program.batch_rows as usize,
+            program.output.dictionaries(),
+        )
+        .map_err(unscannable)?,
+        Format::Csv(_) => CsvScan::bytes_for(program, footer.columns.len()),
+    }
     .checked_add(source_bytes(&program.source, &footer))
     .and_then(|bytes| bytes.checked_add(program.heap_bytes()))
     // A batch lends each column the scan reads, and its row ids if it has them; one that
@@ -805,6 +810,13 @@ fn split_fusion(
     planned: &[u32],
     row_id: Option<u32>,
 ) -> Result<FusionSplit, String> {
+    if let Format::Csv(_) = program.source.format {
+        return Ok(FusionSplit {
+            fused: wcol_parquet::Fusion::default(),
+            row_ids: None,
+            remaining: program.filter.clone(),
+        });
+    }
     let mut needed = needed_catalog_ids(&program.output);
     needed.extend(
         program

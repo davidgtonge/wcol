@@ -17,6 +17,7 @@ const SIZED: ScannerSettings = ScannerSettings {
 fn source() -> ScanSource {
     ScanSource {
         source: 7,
+        format: Format::Parquet,
         groups: two_row_groups(),
         scan: SIZED,
         claim_units: vec![ClaimUnit {

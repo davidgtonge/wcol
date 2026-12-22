@@ -12,6 +12,7 @@ use std::sync::Arc;
 use serde_json::{json, Map, Value};
 use wcol_data::error::WcolResult;
 use wcol_exec::tasks::finalise::json::rows_json;
+use wcol_exec::tasks::scan::csv::lines::Dialect;
 use wcol_exec::transport::stream_pool::MAX_STREAM_INPUT_PORTS;
 use wcol_parquet::{plan_footer, Plan};
 use wcol_plan::plan::execution_graph::result_json;
@@ -167,6 +168,20 @@ pub fn footer(file: &File) -> Result<Arc<Plan>, String> {
     let (n, bytes) = footer_bytes(file).map_err(|err| err.to_string())?;
     let plan = plan_footer(&bytes, n).map_err(|err| format!("{err:?}"))?;
     Ok(Arc::new(plan))
+}
+
+/// The bytes of a CSV file each scan reads at once.
+const CSV_SPLIT_BYTES: u64 = 4 << 20;
+
+/// A CSV file as a table of row groups, and its dialect ([`wcol_plan::plan::csv`]).
+pub fn csv_table(file: &File) -> WcolResult<(Plan, Dialect)> {
+    let failed = |err| storage_failed("CSV", err);
+    let bytes = file.metadata().map_err(failed)?.len();
+    wcol_plan::plan::csv::plan_csv(bytes, CSV_SPLIT_BYTES, |at, len| {
+        let mut buf = vec![0; len];
+        read_exact_at(file, &mut buf, at).map_err(failed)?;
+        Ok(buf)
+    })
 }
 
 /// A Parquet file's size and footer bytes, read from its tail.

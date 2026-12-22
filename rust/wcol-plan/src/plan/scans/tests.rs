@@ -234,6 +234,7 @@ fn source() -> ScanSource {
     let plan = grouped_plan(&[NodeId(0)]);
     ScanSource {
         source: 0,
+        format: wcol_exec::tasks::scan::program::Format::Parquet,
         groups: plan.scans[&NodeId(0)].groups[..1].to_vec(),
         scan: SIZED,
         claim_units: Vec::new(),
@@ -457,6 +458,7 @@ fn top_k_scan(keys: Vec<SortKey>) -> ScanProgram {
         catalog: Vec::new(),
         source: ScanSource {
             source: 0,
+            format: wcol_exec::tasks::scan::program::Format::Parquet,
             groups,
             scan: SIZED,
             claim_units: vec![unit(0, &[0]), unit(1, &[1, 2]), unit(3, &[3])],

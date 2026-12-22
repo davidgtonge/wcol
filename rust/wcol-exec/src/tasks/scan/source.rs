@@ -228,7 +228,7 @@ struct RowIds {
 }
 
 /// The units a claiming scan may be given.
-struct Claims {
+pub(super) struct Claims {
     /// Each unit's row groups, by footer index.
     units: BTreeMap<u32, Vec<usize>>,
     asking: Option<u32>,
@@ -245,7 +245,7 @@ enum Finished {
 
 /// What may come besides the row groups at hand.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum More {
+pub(super) enum More {
     Nothing,
     Claimable,
     Claiming,
@@ -554,19 +554,7 @@ impl ParquetScan {
 
     fn claim(&mut self) -> Result<Next<'static>, String> {
         let claims = self.claims.as_mut().ok_or("a claim without claims")?;
-        let ticket = claims.next_ticket;
-        claims.next_ticket = if ticket + 1 == CLAIM_TICKETS.end {
-            CLAIM_TICKETS.start
-        } else {
-            ticket + 1
-        };
-        claims.asking = Some(ticket);
-        Ok(Next::Read {
-            ticket,
-            source: CLAIM_SOURCE,
-            offset: 0,
-            length: 4,
-        })
+        Ok(claims.ask())
     }
 
     /// Where the host writes read `ticket`'s next bytes: the rest of the read's own buffer, so
@@ -635,11 +623,7 @@ impl ParquetScan {
                 .claims
                 .as_mut()
                 .ok_or("a claim cancel without claims")?;
-            if claims.asking != Some(ticket) {
-                return Err(format!("unknown claim ticket {ticket}"));
-            }
-            claims.asking = None;
-            return Ok(());
+            return claims.cancel(ticket);
         }
         let at = self.read_at(ticket)?;
         let (op, _) = self.reads.swap_remove(at);
@@ -660,25 +644,7 @@ impl ParquetScan {
             .claims
             .as_mut()
             .ok_or("a claim answer without claims")?;
-        if claims.asking != Some(ticket) {
-            return Err(format!("unknown claim ticket {ticket}"));
-        }
-        claims.asking = None;
-        let id = u32::from_le_bytes(
-            bytes
-                .try_into()
-                .map_err(|_| format!("a unit answer is 4 bytes, got {}", bytes.len()))?,
-        );
-        if id == NO_UNIT {
-            claims.ended = true;
-            claims.units.clear();
-            return Ok(());
-        }
-        let unit = claims
-            .units
-            .remove(&id)
-            .ok_or_else(|| format!("unit {id} is not in this scan's plan, or was given twice"))?;
-        self.ready.extend(unit);
+        self.ready.extend(claims.answer(ticket, bytes)?);
         Ok(())
     }
 }
@@ -703,7 +669,7 @@ fn ask(room: &mut DictionaryRoom, error: Error) -> bool {
     true
 }
 
-fn more(claims: Option<&Claims>) -> More {
+pub(super) fn more(claims: Option<&Claims>) -> More {
     match claims {
         None => More::Nothing,
         Some(claims) if claims.asking.is_some() => More::Claiming,
@@ -714,7 +680,7 @@ fn more(claims: Option<&Claims>) -> More {
 
 impl Claims {
     /// `units` by footer index: each names row groups of the file, `row_groups` by footer index.
-    fn new(units: &[ClaimUnit], row_groups: &[u32]) -> Result<Self, String> {
+    pub(super) fn new(units: &[ClaimUnit], row_groups: &[u32]) -> Result<Self, String> {
         let index: BTreeMap<u32, usize> = row_groups
             .iter()
             .enumerate()
@@ -744,6 +710,51 @@ impl Claims {
             next_ticket: CLAIM_TICKETS.start,
             ended: false,
         })
+    }
+
+    /// Ask the host for a unit.
+    pub(super) fn ask(&mut self) -> Next<'static> {
+        let ticket = self.next_ticket;
+        self.next_ticket = if ticket + 1 == CLAIM_TICKETS.end {
+            CLAIM_TICKETS.start
+        } else {
+            ticket + 1
+        };
+        self.asking = Some(ticket);
+        Next::Read {
+            ticket,
+            source: CLAIM_SOURCE,
+            offset: 0,
+            length: 4,
+        }
+    }
+
+    /// The host gave up on claim `ticket`, which is asked again.
+    pub(super) fn cancel(&mut self, ticket: u32) -> Result<(), String> {
+        if self.asking != Some(ticket) {
+            return Err(format!("unknown claim ticket {ticket}"));
+        }
+        self.asking = None;
+        Ok(())
+    }
+
+    /// The row groups of the unit the host answers claim `ticket` with, by footer index: a
+    /// unit's id, or [`NO_UNIT`], in 4 bytes.
+    pub(super) fn answer(&mut self, ticket: u32, bytes: &[u8]) -> Result<Vec<usize>, String> {
+        self.cancel(ticket)?;
+        let id = u32::from_le_bytes(
+            bytes
+                .try_into()
+                .map_err(|_| format!("a unit answer is 4 bytes, got {}", bytes.len()))?,
+        );
+        if id == NO_UNIT {
+            self.ended = true;
+            self.units.clear();
+            return Ok(Vec::new());
+        }
+        self.units
+            .remove(&id)
+            .ok_or_else(|| format!("unit {id} is not in this scan's plan, or was given twice"))
     }
 }
 

@@ -171,6 +171,9 @@ fn late_query<'a>(
     batch_rows: u32,
     config: &PhysicalPlannerConfig,
 ) -> WcolResult<Option<(LateQuery, Table<'a>)>> {
+    if config.csv.is_some() {
+        return Ok(None);
+    }
     let footer = same_schema(objects)?;
     check_read(&logical.columns, objects)?;
     let row_id = footer.leaves.len() as u32;

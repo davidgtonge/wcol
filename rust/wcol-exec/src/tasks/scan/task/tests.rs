@@ -20,6 +20,7 @@ use wcol_predicate::{CmpOp, Literal, Predicate};
 fn program(filter: Vec<Predicate>, output: ScanOutput) -> ScanProgram {
     let source = ScanSource {
         source: 0,
+        format: Format::Parquet,
         groups: two_row_groups(),
         scan: ScannerSettings {
             page_bytes: 1 << 20,

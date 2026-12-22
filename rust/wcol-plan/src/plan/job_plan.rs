@@ -34,6 +34,7 @@ use wcol_data::catalog::Logical;
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_exec::tasks::finalise::coordinator::CoordinatorStep;
 use wcol_exec::tasks::finalise::json::{encode_result_columns, Print, ResultColumn};
+use wcol_exec::tasks::scan::csv::lines::Dialect;
 use wcol_parquet::physical_type::{INT32, INT64};
 use wcol_parquet::Plan;
 
@@ -915,6 +916,16 @@ fn apply_planner_hints(config: &mut PhysicalPlannerConfig, body: &str) -> Result
     if let Some(reducers) = count("hashReducers")? {
         let reducers = u32::try_from(reducers).map_err(|_| "hashReducers does not fit")?;
         config.hash_aggregate.reducers = Some(reducers);
+    }
+    if let Some(csv) = value.get("csv") {
+        let field = |name: &str| optional_u64(csv.get(name), name)?.ok_or(format!("csv.{name}"));
+        let byte = |name: &str| u8::try_from(field(name)?).map_err(|_| format!("csv.{name}"));
+        config.csv = Some(Dialect {
+            delimiter: byte("delimiter")?,
+            quote: byte("quote")?,
+            columns: u32::try_from(field("columns")?).map_err(|_| "csv.columns")?,
+            file_bytes: field("fileBytes")?,
+        });
     }
     // The memory the host runs each graph within, every task's floor reserved at once.
     if let Some(memory) = count("memoryBytes")? {

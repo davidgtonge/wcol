@@ -179,7 +179,11 @@ pub fn lower_to_physical(
     }
 
     check(logical)?;
-    if let Some(values) = metadata_answer(logical, metadata)? {
+    let footer_answer = match config.csv {
+        None => metadata_answer(logical, metadata)?,
+        Some(_) => None,
+    };
+    if let Some(values) = footer_answer {
         let computed = logical.aggregate().map(|agg| agg.computed.clone());
         return Ok(WcolPhysicalPlan::Footer {
             values,

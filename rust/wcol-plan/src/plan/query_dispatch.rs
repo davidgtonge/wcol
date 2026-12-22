@@ -35,7 +35,7 @@ use wcol_exec::tasks::scan::program::scanner::{
     chunk_columns, groups_footer, size_scan, Dictionaries, Reads, ScannerSettings, Unscannable,
     SCAN_BYTES_LIMIT,
 };
-use wcol_exec::tasks::scan::program::{row_id_of, ScanOutput, ScanProgram, ScanSource};
+use wcol_exec::tasks::scan::program::{row_id_of, Format, ScanOutput, ScanProgram, ScanSource};
 use wcol_exec::tasks::scan::task::task_bytes;
 use wcol_exec::transport::port_budget::Slots;
 use wcol_parquet::Plan;
@@ -225,6 +225,11 @@ pub(crate) fn plan_logical_job(
     let logical =
         break_ties_at_limit(logical, &output).map_err(|err| WcolError::from(err).context("sql"))?;
     let table = Table::new(&logical.table, objects)?;
+    let mut logical = logical;
+    if config.csv.is_some() && logical.columns.is_empty() {
+        // A split's bytes are its chunks': a count of its rows reads one column.
+        logical.columns.push(0);
+    }
     let (logical, output) = derive_keys(logical, output, &table.metadata);
     let plan = lower(&logical, &table, node_count, config)?;
     let columns = result_columns(&plan, &output)?;
@@ -415,6 +420,9 @@ fn scan_program(
 ) -> WcolResult<ScanProgram> {
     let output = scan_output(&plan.shape, &source, computed, catalog, COMBINER_BYTES);
     let size = |limit: usize| {
+        if let Format::Csv(_) = source.format {
+            return Ok(csv_settings(&source.groups));
+        }
         // At most the window given, so it fits in a u32.
         let window = (reads.window as usize * limit / SCAN_BYTES_LIMIT).max(1) as u32;
         let reads = Reads { window, ..reads };
@@ -464,6 +472,24 @@ fn scan_program(
     let program = program(source, output);
     wcol_exec::tasks::scan::task::check(&program).map_err(Refusal::ScanTask)?;
     Ok(program)
+}
+
+/// A CSV scan's settings: a batch's text is at most its split.
+fn csv_settings(groups: &[IngestGroup]) -> ScannerSettings {
+    let chunks = groups.iter().flat_map(|group| &group.chunks);
+    let split = chunks
+        .map(|chunk| u64::from(chunk.length))
+        .max()
+        .unwrap_or(0);
+    ScannerSettings {
+        page_bytes: split,
+        dictionary_bytes: 0,
+        string_bytes: 1 << 20,
+        window: 1,
+        reads: 1,
+        read_bytes: split,
+        gap_bytes: 0,
+    }
 }
 
 /// The floor a host reserves for `program` ([`task_bytes`]), or `usize::MAX` if that is past
@@ -700,6 +726,7 @@ pub(crate) fn node_programs(
             let reads = scan_reads(config, &scan.groups);
             let source = ScanSource {
                 source: scan.source,
+                format: config.csv.map_or(Format::Parquet, Format::Csv),
                 groups: scan.groups,
                 // Unsized until `scan_program` decides the scan's output.
                 scan: ScannerSettings {

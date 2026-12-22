@@ -1,0 +1,50 @@
+name: CSV lab
+
+# Lab only (branch csv-lab): WCOL's CSV scan against DuckDB's read_csv, and both on the same rows
+# as Parquet, on four million rows of ClickBench's hits. docs/csv.md has the result.
+on:
+  push:
+    branches: [csv-lab]
+
+permissions:
+  contents: read
+
+jobs:
+  csv:
+    name: csv (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: x86-64
+            duckdb: duckdb-cli-linux-amd64.tar.gz
+            duckdb-sha256: b676268be4d39e4e41a904442c9796c9914e645cc085c7505f048f2c992b5eca
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+            duckdb: duckdb-cli-linux-arm64.tar.gz
+            duckdb-sha256: 84e37891fcc45c887e30220f51a4914995cd8174139e87f8efd311ac83c956a7
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Machine
+        run: nproc; free -g; lscpu | grep 'Model name'; df -h "$RUNNER_TEMP"
+      - name: Build
+        working-directory: rust
+        run: cargo build --release -p wcol --features native --bin native_run
+      - name: DuckDB CLI
+        run: |
+          curl -fsSL --retry 5 -o "$RUNNER_TEMP/duckdb.tar.gz" "https://github.com/duckdb/duckdb/releases/download/v2.0.1/${{ matrix.duckdb }}"
+          echo "${{ matrix.duckdb-sha256 }}  $RUNNER_TEMP/duckdb.tar.gz" | sha256sum -c
+          mkdir -p "$RUNNER_TEMP/duckdb"
+          tar -xzf "$RUNNER_TEMP/duckdb.tar.gz" -C "$RUNNER_TEMP/duckdb"
+          echo "$RUNNER_TEMP/duckdb" >> "$GITHUB_PATH"
+      - name: Data
+        run: |
+          cd "$RUNNER_TEMP"
+          for i in 0 1 2 3; do curl -fsSL --retry 5 -O "https://datasets.clickhouse.com/hits_compatible/athena_partitioned/hits_$i.parquet"; done
+          duckdb < "$GITHUB_WORKSPACE/scripts/csv-lab-data.sql"
+          ls -l hits.csv hits.parquet
+      - name: Queries
+        run: cd "$RUNNER_TEMP" && python3 "$GITHUB_WORKSPACE/scripts/csv-lab.py" "$GITHUB_WORKSPACE/rust/target/release/native_run"

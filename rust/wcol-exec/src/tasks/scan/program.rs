@@ -17,6 +17,7 @@ use crate::program::compute::{
 };
 use crate::program::stream_program::{encode_catalog, plan_header, PlanCursor, OP_SCAN};
 use crate::program::types::{AggExpr, AggKind, ClaimUnit, SortKey};
+use crate::tasks::scan::csv::lines::Dialect;
 use crate::tasks::scan::program::ingest::{IngestGroup, IngestGroupChunk};
 use crate::tasks::scan::program::scanner::{
     chunk_columns, groups_footer, Dictionaries, ScanFooter, ScannerSettings, Unscannable,
@@ -27,7 +28,7 @@ use wcol_data::catalog::CatalogColumn;
 use wcol_data::error::{WcolError, WcolResult};
 use wcol_predicate::{Literal, Predicate};
 
-const SCAN_WIRE_VERSION: u8 = 4;
+const SCAN_WIRE_VERSION: u8 = 5;
 
 /// What one scan reads: its object, its row groups' chunks, the settings it was
 /// sized with, and the units of work it may claim.
@@ -35,10 +36,19 @@ const SCAN_WIRE_VERSION: u8 = 4;
 pub struct ScanSource {
     /// ReadAt source (index into the job's sources) of the object it reads.
     pub source: u16,
+    pub format: Format,
     pub groups: Vec<IngestGroup>,
     pub scan: ScannerSettings,
     /// Empty: scan every group. Otherwise the units it may claim, which hold its groups.
     pub claim_units: Vec<ClaimUnit>,
+}
+
+/// How the object a scan reads is written.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Format {
+    Parquet,
+    /// Its row groups are splits of the file ([`super::csv`]), each chunk its whole split.
+    Csv(Dialect),
 }
 
 /// The columns a scan of `groups` that computes `computed` lends: its chunks' columns,
@@ -389,6 +399,14 @@ pub fn decode_scan_program(cur: &mut PlanCursor<'_>) -> WcolResult<ScanProgram> 
 
 fn encode_source(source: &ScanSource, out: &mut Vec<u8>) {
     push_var(out, u64::from(source.source));
+    match &source.format {
+        Format::Parquet => out.push(0),
+        Format::Csv(dialect) => {
+            out.extend([1, dialect.delimiter, dialect.quote]);
+            push_var(out, u64::from(dialect.columns));
+            push_var(out, dialect.file_bytes);
+        }
+    }
     encode_scanner_settings(&source.scan, out);
     push_var(out, source.claim_units.len() as u64);
     for unit in &source.claim_units {
@@ -423,6 +441,16 @@ fn encode_source(source: &ScanSource, out: &mut Vec<u8>) {
 
 fn decode_source(cur: &mut &[u8]) -> Result<ScanSource, LogicalWireError> {
     let source = u16::try_from(read_var(cur)?).map_err(|_| LogicalWireError::UnknownTag)?;
+    let format = match read_u8(cur)? {
+        0 => Format::Parquet,
+        1 => Format::Csv(Dialect {
+            delimiter: read_u8(cur)?,
+            quote: read_u8(cur)?,
+            columns: read_var_u32(cur)?,
+            file_bytes: read_var(cur)?,
+        }),
+        _ => return Err(LogicalWireError::UnknownTag),
+    };
     let scan = decode_scanner_settings(cur)?;
     let claim_units = read_var_list(cur, |cur| {
         Ok(ClaimUnit {
@@ -456,6 +484,7 @@ fn decode_source(cur: &mut &[u8]) -> Result<ScanSource, LogicalWireError> {
     })?;
     Ok(ScanSource {
         source,
+        format,
         groups,
         scan,
         claim_units,

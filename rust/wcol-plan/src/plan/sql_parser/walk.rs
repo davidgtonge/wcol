@@ -151,7 +151,7 @@ pub(super) fn nested<'q, 'a>(query: &'q Written<'a>) -> Vec<&'q Written<'a>> {
     for source in sources {
         match source {
             Source::Nested { query, .. } => found.push(query),
-            Source::SetOp(set_op) => found.extend([&set_op.left, &set_op.right]),
+            Source::SetOp(set_op) => found.extend(set_op.operands.iter().map(|one| &*one.query)),
             Source::Named(_) | Source::OneRow | Source::Join(_) => {}
         }
     }
@@ -203,7 +203,8 @@ pub(super) fn nested_mut<'s, 'a>(query: &'s mut Written<'a>) -> Vec<Nested<'s, '
             subqueries(&mut join.on, &mut found);
         }
         Source::SetOp(set_op) => {
-            found.extend([(None, &mut set_op.left), (None, &mut set_op.right)])
+            let operands = set_op.operands.iter_mut();
+            found.extend(operands.map(|operand| (None, &mut *operand.query)))
         }
     }
     let clauses = (where_.iter_mut()).chain(group_by).chain(having);

@@ -66,7 +66,10 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
         ],
     ),
     ("approx_count_distinct of text", &["A25", "A25b", "A25d"]),
-    ("a constant or NULL selected", &["E09", "T12", "S19"]),
+    (
+        "a NULL selected, or a constant without FROM",
+        &["T12", "S19", "S255"],
+    ),
     (
         "boolean literals and columns in WHERE",
         &["F76", "F77", "F84"],
@@ -86,9 +89,7 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
     (
         "joins, set operations, PIVOT, UNNEST, recursive CTEs, EXISTS and correlated \
          subqueries",
-        &[
-            "S06", "S07", "S09", "S10", "S14", "S23", "S35", "S48", "S314", "S318",
-        ],
+        &["S07", "S10", "S14", "S23", "S35", "S314", "S318"],
     ),
     ("QUALIFY", &["S13"]),
     (
@@ -104,57 +105,25 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
     ),
     ("LZ4 and Brotli pages", &["P05", "P06", "P07b"]),
     ("BYTE_STREAM_SPLIT floats", &["P10", "P10b"]),
-    (
-        "a text range or a text NOT IN the scan's fused filter does not run",
-        &["F12", "F12b", "F31", "F31b", "F31c", "F31d"],
-    ),
-    (
-        "randomized ClickBench queries that read a CTE or derived table that groups or limits its \
-         rows (multi-stage aggregation), besides scalar expressions",
-        &["Ra032", "Rb042"],
-    ),
+    ("a text range", &["F12", "F12b"]),
     (
         "randomized ClickBench queries with joins, or IN, EXISTS or scalar subqueries, \
          besides the above",
-        &[
-            "Ra003", "Ra056", "Ra067", "Ra076", "Ra087", "Ra091", "Rb005", "Rb009", "Rb018",
-            "Rb019", "Rb027", "Rb030", "Rb033", "Rb076", "Rb086", "Rb095",
-        ],
+        &["Rb033"],
     ),
     (
         "randomized ClickBench queries with UNION, INTERSECT or EXCEPT, besides the above",
-        &[
-            "Ra010", "Ra012", "Ra025", "Ra050", "Ra066", "Ra088", "Ra098", "Rb003", "Rb007",
-            "Rb029", "Rb056", "Rb067", "Rb087", "Rb098",
-        ],
+        &["Ra010", "Ra066", "Ra088", "Rb056"],
     ),
     (
         "randomized ClickBench queries, Rc001 on, with a FULL or CROSS JOIN, a JOIN of a \
          JOIN, or a JOIN beside another gap",
-        &["Rc007", "Rc086", "Rd048", "Rd095", "Re002", "Re077"],
+        &["Rc007", "Rd048", "Re002"],
     ),
     (
         "randomized ClickBench queries, Rc001 on, with a UNION, or an INTERSECT or EXCEPT \
          but of grouped queries of one source",
-        &[
-            "Rc006", "Rc023", "Rc039", "Rc045", "Rc064", "Rc070", "Rc084", "Rc092", "Rc099",
-            "Rd004", "Rd011", "Rd017", "Rd036", "Rd069", "Rd082", "Rd087", "Rd097", "Re001",
-            "Re005", "Re035", "Re040", "Re072", "Re091",
-        ],
-    ),
-    (
-        "randomized ClickBench queries, Rc001 on, with a correlated subquery, or an \
-         EXISTS but correlated on one equality",
-        &[
-            "Rc044", "Rc046", "Rc052", "Rc065", "Rc068", "Rc096", "Rd007", "Rd012", "Rd018",
-            "Rd029", "Rd037", "Rd065", "Rd074", "Rd085", "Rd090", "Re014", "Re030", "Re041",
-            "Re055", "Re064", "Re082", "Re086", "Re089", "Re095",
-        ],
-    ),
-    (
-        "randomized ClickBench queries, Rc001 on, with an expression WCOL does not compute, \
-         or a CTE or derived table that holds a TIMESTAMP",
-        &["Rc002", "Rd005", "Rd020", "Re010"],
+        &["Rd017", "Re035"],
     ),
     (
         "a CTE that holds the average of a DECIMAL, a DOUBLE of its integers, which no Parquet \
@@ -162,6 +131,10 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
         &["T411"],
     ),
     ("a float cast to text", &["E428"]),
+    (
+        "a UNION of two types in one column, or of a table's * without ALL",
+        &["S232", "S245", "S263"],
+    ),
 ];
 
 /// Cases of pages a build decodes only with one of `wcol-parquet`'s codec features, a known gap
@@ -179,21 +152,15 @@ const REFUSED: &[(&str, &[&str])] = &[
         "an IN subquery's values take at most 4 MiB as the IN list each scan holds",
         &["S59"],
     ),
+    (
+        "DuckDB rounds a DECIMAL by its digits; WCOL computes one in a double, which may lie on \
+         the other side of a tie",
+        &["E463", "E464"],
+    ),
 ];
 
 /// Cases WCOL answers other than DuckDB today, and why.
-const KNOWN_WRONG: &[(&str, &[&str])] = &[
-    (
-        "~ matches anywhere in the text since DuckDB 2.0; WCOL's matches the whole text, \
-         as DuckDB's did",
-        &["F48b"],
-    ),
-    (
-        "ROUND to decimal places rounds a double's exact value since DuckDB 2.0; WCOL's \
-         scales it first, as DuckDB's did, so a tie such as 42.525 goes up",
-        &["Ra090"],
-    ),
-];
+const KNOWN_WRONG: &[(&str, &[&str])] = &[];
 
 /// Cases the test does not run, each failing with an error that is not a refusal.
 const NOT_RUN: &[(&str, &[&str])] = &[];

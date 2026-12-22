@@ -249,7 +249,7 @@ fn dates_and_times_give_their_fields_and_starts() {
     for sql in [
         "SELECT EXTRACT(HOUR FROM n) FROM t",
         "SELECT EXTRACT(HOUR FROM t) FROM t",
-        "SELECT DATE_TRUNC('week', ts) FROM t",
+        "SELECT DATE_TRUNC('quarter', ts) FROM t",
     ] {
         assert!(matches!(plan(sql), Err(PlanError::Unsupported(_))), "{sql}");
     }

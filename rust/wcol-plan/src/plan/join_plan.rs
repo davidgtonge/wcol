@@ -96,6 +96,8 @@ pub(crate) fn plan_join(
         let entry = computed_catalog_column(column, &catalog)?;
         catalog.push(entry);
     }
+    // Each again, as a side that computes it for its key sends it ([`Joining::sent`]).
+    catalog.extend_from_within(catalog.len() - logical.computed.len()..);
     let metadata = joined_metadata(&tables, widths);
     let joined = &split.joined;
     let (shape, group_bytes) = join_shape(joined, &metadata, tasks as usize, rows[probe], config)?;
@@ -158,8 +160,8 @@ pub(crate) fn plan_join(
         sides: [build, probe].map(|at| split.sides[at].renamed.clone()),
         keys: (split.keys.iter())
             .map(|key| KeyPair {
-                build: key.columns[build],
-                probe: key.columns[probe],
+                build: key.sent[build],
+                probe: key.sent[probe],
                 null_safe: key.null_safe,
             })
             .collect(),
@@ -200,6 +202,8 @@ struct Side {
 /// two NULLs are equal.
 struct Key {
     columns: [u32; 2],
+    /// The columns the joined rows hold it as ([`Joining::sent`]).
+    sent: [u32; 2],
     null_safe: bool,
 }
 
@@ -234,6 +238,16 @@ impl Joining<'_> {
         self.widths[0] + self.widths[1]
     }
 
+    /// The column the joined rows hold key column `id` as: a table's as it is, and one its side
+    /// computes as another than theirs, which they compute where they read it. In a row of no
+    /// match on that side the key sent is NULL, where an expression of NULLs may not be.
+    fn sent(&self, id: u32) -> u32 {
+        match id < self.base() {
+            true => id,
+            false => id + self.computed.len() as u32,
+        }
+    }
+
     fn computed(&self, id: u32) -> Option<&Computed> {
         self.computed.iter().find(|column| column.id == id)
     }
@@ -245,11 +259,11 @@ impl Joining<'_> {
         }
     }
 
-    /// `columns` and all they are computed from, a column of `sent` arriving as it is.
-    fn needs(&self, columns: impl IntoIterator<Item = u32>, sent: &[u32]) -> BTreeSet<u32> {
+    /// `columns` and all they are computed from.
+    fn needs(&self, columns: impl IntoIterator<Item = u32>) -> BTreeSet<u32> {
         let mut needs: BTreeSet<u32> = columns.into_iter().collect();
         for column in self.computed.iter().rev() {
-            if needs.contains(&column.id) && !sent.contains(&column.id) {
+            if needs.contains(&column.id) {
                 needs.extend(column.expr.inputs());
             }
         }
@@ -312,16 +326,14 @@ fn split(
             "a JOIN but on an equality of a column of each side",
         ));
     }
-    let key_columns: Vec<u32> = keys.iter().flat_map(|key| key.columns).collect();
     let Placed {
         sides: [left, right],
         residual,
         filter,
     } = place(&joining, logical, on, kind);
 
-    // The sides compute the key: the joined rows read it as sent.
     let reads = filter.iter().flat_map(Predicate::columns);
-    let after = joining.needs(reads.chain(body_reads(logical)), &key_columns);
+    let after = joining.needs(reads.chain(body_reads(logical)));
     if matches!(kind, Kind::Semi | Kind::Anti) {
         let left_alone = |id: &u32| matches!(joining.of(*id), Of::Side(0) | Of::Neither);
         if !after.iter().all(left_alone) {
@@ -331,17 +343,16 @@ fn split(
         }
     }
     let matching = residual.iter().flat_map(Predicate::columns);
-    let used = joining.needs(after.into_iter().chain(matching), &key_columns);
-    let computed =
-        |column: &&Computed| used.contains(&column.id) && !key_columns.contains(&column.id);
+    let used = joining.needs(after.into_iter().chain(matching));
+    let computed = |column: &&Computed| used.contains(&column.id);
     let columns: Vec<u32> = (used.iter().copied())
         .filter(|&id| id < joining.base())
         .collect();
     let side = |at: usize, filter| {
         let own = |id: &u32| joining.of(*id) == Of::Side(at);
         let key = keys.iter().map(|key| key.columns[at]).collect();
-        let sent = columns.iter().copied().filter(own).collect();
-        side(&joining, at, tables[at], key, sent, filter)
+        let after = columns.iter().copied().filter(own).collect();
+        side(&joining, at, tables[at], key, after, filter)
     };
     Ok(Split {
         sides: [side(0, left)?, side(1, right)?],
@@ -366,21 +377,20 @@ fn keys(joining: &Joining<'_>, logical: &WcolLogicalPlan, on: &JoinOn, kind: Kin
     };
     let named = on.keys.iter().map(|key| {
         let [a, b] = key.columns;
-        Key {
-            columns: if joining.of(a) == Of::Side(0) {
-                [a, b]
-            } else {
-                [b, a]
-            },
-            null_safe: key.null_safe,
-        }
+        let columns = match joining.of(a) {
+            Of::Side(0) => [a, b],
+            _ => [b, a],
+        };
+        (columns, key.null_safe)
     });
     let pairs = (on.predicates.iter().chain(wheres)).filter_map(|p| joining.pair(p));
     named
-        .chain(pairs.map(|columns| Key {
+        .chain(pairs.map(|columns| (columns, false)))
+        .map(|(columns, null_safe)| Key {
             columns,
-            null_safe: false,
-        }))
+            sent: columns.map(|id| joining.sent(id)),
+            null_safe,
+        })
         .collect()
 }
 
@@ -431,7 +441,7 @@ fn side(
     after: Vec<u32>,
     filter: Vec<Predicate>,
 ) -> WcolResult<Side> {
-    let own = joining.needs(key.iter().copied(), &[]);
+    let own = joining.needs(key.iter().copied());
     let computed: Vec<&Computed> = (joining.computed.iter())
         .filter(|column| own.contains(&column.id))
         .collect();
@@ -442,8 +452,9 @@ fn side(
         None => id - offset,
     };
     let mut renamed: Vec<Renamed> = Vec::new();
-    for &to in key.iter().chain(&after) {
-        let from = local(to);
+    let keys = key.iter().map(|&id| (id, joining.sent(id)));
+    for (id, to) in keys.chain(after.iter().map(|&id| (id, id))) {
+        let from = local(id);
         if renamed.iter().all(|sent| sent.from != from) {
             renamed.push(Renamed { from, to });
         }

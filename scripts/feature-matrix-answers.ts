@@ -3,17 +3,20 @@
  * randomized ClickBench queries of `random-clickbench.jsonl`), cached beside them in
  * `answers.jsonl` so that its test (`rust/wcol/tests/runtime/feature_matrix.rs`) needs no DuckDB:
  *
- *   npx tsx scripts/feature-matrix-answers.ts
+ *   DUCKDB=/path/to/duckdb npx tsx scripts/feature-matrix-answers.ts
+ *
+ * `DUCKDB` is DuckDB's command line, `duckdb` if not given, and must be the version ClickBench
+ * publishes ([`VERSION`]).
  *
  * Run it after adding or changing a case, or a fixture. A case's file is a view named `hits`, and
  * DuckDB runs its `duckdb` spelling where it has one, else the ClickBench oracle's
  * (`clickbench-oracle.ts`): `approx_count_distinct` counted exactly, a limited ORDER BY's ties
  * broken by every output column, and ClickBench's day numbers and integer seconds. The first line
- * names the DuckDB that answered (`@duckdb/node-api`, as `package-lock.json` pins it). Then each
- * case's answer, one a line, as a WCOL job prints it: booleans as 0 and 1, integers past 2^53 and
- * non-finite floats as strings, DECIMALs as numbers, any other type as DuckDB's text; or the
- * first line of DuckDB's error. With it, how the test compares: in order or as a multiset, the
- * columns that are WCOL's estimates, and whether only the row count is checked.
+ * names the DuckDB that answered. Then each case's answer, one a line, as a WCOL job prints it:
+ * booleans as 0 and 1, integers past 2^53 and non-finite floats as strings, DECIMALs as numbers,
+ * any other type as DuckDB's text; or the first line of DuckDB's error. With it, how the test
+ * compares: in order or as a multiset, the columns that are WCOL's estimates, and whether only the
+ * row count is checked.
  *
  * A randomized ClickBench query (`randomized`) reads `hits` as ClickBench's DuckDB table types it,
  * its times a TIMESTAMP and its day numbers a DATE, and runs as ClickBench's DuckDB translation
@@ -23,9 +26,9 @@
  * DuckDB reads only files in this repository under 100 MiB: never full hits, which once took
  * the machine.
  */
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
-import { DuckDBDecimalValue, DuckDBInstance } from "@duckdb/node-api";
 import { oracleFor } from "./clickbench-oracle.ts";
 import { assert, ROOT } from "./harness.ts";
 
@@ -43,20 +46,53 @@ type Cell = number | string | null;
 
 const DIR = path.join(ROOT, "tests/fixtures/features");
 const MAX_FILE_BYTES = 100 << 20;
-const MAX_SAFE = BigInt(Number.MAX_SAFE_INTEGER);
+/** The DuckDB whose times ClickBench publishes. */
+const VERSION = "v2.0.1";
+// WCOL's date functions are UTC; DuckDB's TIMESTAMPTZ functions follow TimeZone.
+const SETTINGS = "SET memory_limit='2GB'; SET threads=2; SET TimeZone='UTC';";
 
-/** `value` as a WCOL job prints it. */
-function printed(value: unknown): Cell {
-  if (value === null) return null;
-  if (typeof value === "boolean") return value ? 1 : 0;
-  if (typeof value === "bigint") return value <= MAX_SAFE && value >= -MAX_SAFE ? Number(value) : String(value);
-  if (typeof value === "number") {
-    if (Number.isNaN(value)) return "NaN";
-    if (!Number.isFinite(value)) return value > 0 ? "Infinity" : "-Infinity";
-    return value;
+/** The cell DuckDB's quote mode prints as `literal`, a SQL literal, as a WCOL job prints it. It
+ * prints a FLOAT in fewer digits than the double a WCOL job prints, so a case that outputs one
+ * casts it in its `duckdb`. */
+function printed(literal: string): Cell {
+  if (literal.startsWith("'")) return literal.slice(1, -1).replaceAll("''", "'");
+  if (literal === "NULL") return null;
+  if (literal === "true" || literal === "false") return literal === "true" ? 1 : 0;
+  if (literal === "nan") return "NaN";
+  if (literal === "inf" || literal === "-inf") return literal.replace("inf", "Infinity");
+  const value = Number(literal);
+  assert(!Number.isNaN(value), `DuckDB printed ${literal}, which is no literal`);
+  return /^-?\d+$/.test(literal) && !Number.isSafeInteger(value) ? literal : value;
+}
+
+/** The rows of `text`, DuckDB's quote mode: a comma between cells and a line a row, but for the
+ * commas and lines in a quoted cell. */
+function rowsOf(text: string): Cell[][] {
+  const rows: Cell[][] = [[]];
+  const cell = /('[^']*(?:''[^']*)*'|[^',\n]+)([,\n])/y;
+  while (cell.lastIndex < text.length) {
+    const at = cell.lastIndex;
+    const found = cell.exec(text);
+    assert(found, `DuckDB printed no cell at ${text.slice(at, at + 80)}`);
+    rows.at(-1)!.push(printed(found[1]!));
+    if (found[2] === "\n") rows.push([]);
   }
-  if (value instanceof DuckDBDecimalValue) return Number(value.toString());
-  return String(value);
+  return rows.slice(0, -1);
+}
+
+/** DuckDB's rows for `sql` after `setup`, or its error's first line. */
+function duckdb(setup: string, sql: string): { rows: Cell[][] } | { error: string } {
+  const input = [".bail on", ".headers off", ".mode quote", SETTINGS, setup, `${sql};`, ""].join("\n");
+  const { status, stdout, stderr, error } = spawnSync(process.env.DUCKDB ?? "duckdb", ["-no-init"], {
+    input,
+    encoding: "utf8",
+    maxBuffer: 1 << 30,
+  });
+  if (error) throw error;
+  if (status === 0) return { rows: rowsOf(stdout) };
+  const message = stderr.replaceAll(ROOT + path.sep, "").split("\n")[0]!.slice(0, 300);
+  assert(/^\w.* Error: /.test(message), `DuckDB did not run: ${message}`);
+  return { error: message };
 }
 
 /** The repository file `file` names, checked small enough for DuckDB. */
@@ -105,24 +141,21 @@ function topLevel(sql: string): { items: number; orderEnd?: number } {
   const limit = order < 0 ? -1 : after(order, "LIMIT", "OFFSET");
   return { items, orderEnd: limit < 0 ? undefined : words[limit]!.at };
 }
-const duck = await (await DuckDBInstance.create(":memory:")).connect();
-await duck.run("SET memory_limit='2GB'");
-await duck.run("SET threads=2");
-// WCOL's date functions are UTC; DuckDB's TIMESTAMPTZ functions follow this setting.
-await duck.run("SET TimeZone='UTC'");
-const version = String((await duck.runAndReadAll("SELECT version()")).getRows()[0]![0]);
 
-const lines = [JSON.stringify({ duckdb: version })];
+const running = duckdb("", "SELECT version()");
+assert("rows" in running && running.rows[0]![0] === VERSION, `the answers are DuckDB ${VERSION}'s, not ${JSON.stringify(running)}`);
+
+const lines = [JSON.stringify({ duckdb: VERSION })];
 for (const c of cases) {
   const file = fixture(c.file).replaceAll("'", "''");
   const columns = randomized.has(c.id) ? CLICKBENCH_TYPES : "*";
-  await duck.run(`CREATE OR REPLACE VIEW hits AS SELECT ${columns} FROM read_parquet('${file}')`);
+  const view = `CREATE VIEW hits AS SELECT ${columns} FROM read_parquet('${file}');`;
   if (randomized.has(c.id)) {
     const written = c.duckdb ?? c.sql;
     const { items, orderEnd } = topLevel(written);
     const ties = Array.from({ length: items }, (_, index) => index + 1).join(", ");
     const sql = orderEnd === undefined ? written : `${written.slice(0, orderEnd).trimEnd()}, ${ties} ${written.slice(orderEnd)}`;
-    lines.push(await answerOf(c.id, sql, { ordered: orderEnd !== undefined || undefined }));
+    lines.push(answerOf(c.id, view, sql, { ordered: orderEnd !== undefined || undefined }));
     continue;
   }
   // A grouped LIMIT without ORDER BY has no one answer (the oracle checks it by members, or
@@ -139,19 +172,14 @@ for (const c of cases) {
   const check = c.check ?? (answer ? undefined : "count");
   const ordered = answer?.ordered || undefined;
   const estimates = answer && answer.estimates.length > 0 ? answer.estimates : undefined;
-  lines.push(await answerOf(c.id, sql, { ordered, estimates, check }));
+  lines.push(answerOf(c.id, view, sql, { ordered, estimates, check }));
 }
 
-/** DuckDB's rows for `sql` as an answer line, with how they compare, or its error. */
-async function answerOf(id: string, sql: string, compare: object): Promise<string> {
-  try {
-    const rows = (await duck.runAndReadAll(sql)).getRows().map((row) => row.map(printed));
-    return JSON.stringify({ id, ...compare, rows });
-  } catch (err) {
-    const message = String((err as Error).message ?? err).replaceAll(ROOT + path.sep, "");
-    const error = message.split("\n")[0]!.slice(0, 300);
-    return JSON.stringify({ id, error });
-  }
+/** DuckDB's rows for `sql` over `view` as an answer line, with how they compare, or its error. */
+function answerOf(id: string, view: string, sql: string, compare: object): string {
+  const answer = duckdb(view, sql);
+  return JSON.stringify("rows" in answer ? { id, ...compare, ...answer } : { id, ...answer });
 }
+
 fs.writeFileSync(path.join(DIR, "answers.jsonl"), lines.join("\n") + "\n");
-console.log(`${cases.length} answers from DuckDB ${version}`);
+console.log(`${cases.length} answers from DuckDB ${VERSION}`);

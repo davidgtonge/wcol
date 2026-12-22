@@ -92,14 +92,10 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
         "joins, set operations, PIVOT, UNNEST, recursive CTEs, EXISTS and correlated \
          subqueries",
         &[
-            "S06", "S07", "S09", "S10", "S14", "S23", "S35", "S48", "S314",
-            "S318",
+            "S06", "S07", "S09", "S10", "S14", "S23", "S35", "S48", "S314", "S318",
         ],
     ),
-    (
-        "QUALIFY",
-        &["S13"],
-    ),
+    ("QUALIFY", &["S13"]),
     (
         "USING SAMPLE, * EXCLUDE, * REPLACE and read_parquet",
         &["S15", "S16", "S17", "S20"],
@@ -112,10 +108,7 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
         &["T05", "T06"],
     ),
     ("LZ4 and Brotli pages", &["P05", "P06", "P07b"]),
-    (
-        "BYTE_STREAM_SPLIT floats",
-        &["P10b", "P10"],
-    ),
+    ("BYTE_STREAM_SPLIT floats", &["P10b", "P10"]),
     (
         "a text range or a text NOT IN the scan's fused filter does not run",
         &["F12", "F12b", "F31", "F31b", "F31c", "F31d"],
@@ -169,18 +162,17 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
          but of grouped queries of one source",
         &[
             "Rc006", "Rc023", "Rc039", "Rc045", "Rc064", "Rc070", "Rc084", "Rc092", "Rc099",
-            "Rd004", "Rd006", "Rd011", "Rd017", "Rd036", "Rd069", "Rd082", "Rd087", "Rd097",
-            "Re001", "Re005", "Re016", "Re029", "Re035", "Re040", "Re043", "Re072", "Re091",
+            "Rd004", "Rd011", "Rd017", "Rd036", "Rd069", "Rd082", "Rd087", "Rd097", "Re001",
+            "Re005", "Re035", "Re040", "Re072", "Re091",
         ],
     ),
     (
         "randomized ClickBench queries, Rc001 on, with a correlated subquery, or an \
          EXISTS but correlated on one equality",
         &[
-            "Rc029", "Rc036", "Rc044", "Rc046", "Rc052", "Rc065", "Rc068", "Rc081", "Rc096",
-            "Rd007", "Rd012", "Rd018", "Rd026", "Rd029", "Rd035", "Rd037", "Rd045", "Rd065",
-            "Rd074", "Rd085", "Rd090", "Re014", "Re025", "Re030", "Re038", "Re041", "Re044",
-            "Re055", "Re064", "Re082", "Re086", "Re089", "Re095",
+            "Rc036", "Rc044", "Rc046", "Rc052", "Rc065", "Rc068", "Rc096", "Rd007", "Rd012",
+            "Rd018", "Rd029", "Rd037", "Rd065", "Rd074", "Rd085", "Rd090", "Re014", "Re025",
+            "Re030", "Re041", "Re055", "Re064", "Re082", "Re086", "Re089", "Re095",
         ],
     ),
     (
@@ -189,7 +181,7 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
         &[
             "Rc002", "Rc018", "Rc049", "Rc074", "Rc078", "Rc088", "Rd002", "Rd005", "Rd020",
             "Rd027", "Rd046", "Rd049", "Rd058", "Rd066", "Rd091", "Re010", "Re015", "Re073",
-            "Re080", "Re092", "Re093", "Re098", "Rc011", "Re042",
+            "Re080", "Re092", "Re093", "Re098",
         ],
     ),
     (

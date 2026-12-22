@@ -6,7 +6,7 @@
 
 use super::lower::same_name;
 use super::plan::has_aggregate;
-use super::walk::{children, visit_mut};
+use super::walk::visit_mut;
 use super::{AggFn, Expr, Ident, OrderItem, Query, SelectItem, Source, Written};
 use wcol_predicate::CmpOp;
 
@@ -112,8 +112,7 @@ pub(super) type Selects<'a> = Vec<Vec<SelectItem<'a>>>;
 /// and any of their own filters, its HAVING the combination's, and its SELECT list and ORDER BY
 /// the first part's; and each part's SELECT list over its own rows. `None` where they do not
 /// fuse: their sources or keys differ, a part kept where absent has a HAVING that may be NULL or
-/// keeps every group, a part kept either way has a HAVING, or the fused query would count more
-/// than one DISTINCT, which planning refuses.
+/// keeps every group, or a part kept either way has a HAVING.
 pub(super) fn fuse<'a>(
     parts: Vec<(Branch<'a>, Keep)>,
     nulls: Nulls,
@@ -207,12 +206,6 @@ pub(super) fn fuse<'a>(
             (Keep::Either, _) => {}
         }
         selects.push(select);
-    }
-    let mut distinct: Vec<&Expr<'a>> = Vec::new();
-    let exprs = (selects.iter().flatten().map(|item| &item.expr)).chain(&having);
-    exprs.for_each(|expr| distinct_counts(expr, &mut distinct));
-    if distinct.len() > 1 {
-        return None;
     }
     let query = Query {
         select: selects[0].clone(),
@@ -317,19 +310,6 @@ fn never_null(predicate: &Expr<'_>) -> bool {
         }
         Expr::Not(predicate) => never_null(predicate),
         _ => false,
-    }
-}
-
-/// The COUNT(DISTINCT)s of `expr`, each once, onto `found`.
-fn distinct_counts<'e, 'a>(expr: &'e Expr<'a>, found: &mut Vec<&'e Expr<'a>>) {
-    match expr {
-        Expr::Agg {
-            func: AggFn::Count,
-            distinct: true,
-            ..
-        } if !found.contains(&expr) => found.push(expr),
-        Expr::Agg { .. } => {}
-        _ => (children(expr).into_iter()).for_each(|child| distinct_counts(child, found)),
     }
 }
 

@@ -37,13 +37,10 @@ fn leaves_queries_it_does_not_rewrite_as_parsed() {
         "SELECT a.k FROM (SELECT k FROM t GROUP BY k) a JOIN (SELECT j FROM t GROUP BY j) b ON \
          a.k = b.j",
         // LEFT JOINs it does not fuse: COUNT(DISTINCT) of no row is 0, and of a NULL key's
-        // group no aggregate gives NULL; two COUNT(DISTINCT)s, which planning refuses; a right
-        // side with a HAVING, which would drop the left side's groups.
+        // group no aggregate gives NULL; a right side with a HAVING, which would drop the left
+        // side's groups.
         "SELECT l.k, r.d FROM (SELECT k FROM t GROUP BY k) l LEFT JOIN (SELECT k, \
          COUNT(DISTINCT u) AS d FROM t GROUP BY k) r ON r.k = l.k",
-        "SELECT l.k, l.d, r.d AS e FROM (SELECT k, COUNT(DISTINCT u) AS d FROM t WHERE a = 1 \
-         GROUP BY k) l LEFT JOIN (SELECT k, COUNT(DISTINCT u) AS d FROM t WHERE a = 2 GROUP BY \
-         k) r ON l.k = r.k",
         "SELECT l.k FROM (SELECT k FROM t GROUP BY k) l LEFT JOIN (SELECT k FROM t WHERE a = 1 \
          GROUP BY k HAVING COUNT(*) > 1) r ON l.k = r.k",
         // SEMI and ANTI JOINs, never fused.
@@ -108,6 +105,17 @@ fn fuses_a_join_of_grouped_queries_unmatched_on_null_keys() {
          \"#2\", k AS \"#3\", MIN(CASE WHEN a = 2 THEN v END) AS \"#4\" FROM t WHERE (a = 1 OR \
          a = 2) AND k IS NOT NULL GROUP BY k HAVING COUNT(CASE WHEN a = 1 THEN 1 END) > 0 AND \
          COUNT(CASE WHEN a = 2 THEN 1 END) > 0) ORDER BY d, k",
+    );
+}
+
+#[test]
+fn fuses_two_distinct_counts() {
+    rewrites(
+        "SELECT l.k, l.d, r.d AS e FROM (SELECT k, COUNT(DISTINCT u) AS d FROM t GROUP BY k) l \
+         JOIN (SELECT k, COUNT(DISTINCT v) AS d FROM t GROUP BY k) r ON l.k = r.k",
+        "SELECT \"#0\" AS k, \"#1\" AS d, \"#3\" AS e FROM (SELECT k AS \"#0\", COUNT(DISTINCT u) \
+         AS \"#1\", k AS \"#2\", COUNT(DISTINCT v) AS \"#3\" FROM t WHERE k IS NOT NULL GROUP BY \
+         k)",
     );
 }
 

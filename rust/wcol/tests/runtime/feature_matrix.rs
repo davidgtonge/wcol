@@ -116,11 +116,6 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
         &["Rc007", "Rd048", "Re002"],
     ),
     (
-        "randomized ClickBench queries, Rc001 on, with an expression WCOL does not compute, \
-         or a CTE or derived table that holds a TIMESTAMP",
-        &["Rd005"],
-    ),
-    (
         "a CTE that holds the average of a DECIMAL, a DOUBLE of its integers, which no Parquet \
          type names",
         &["T411"],

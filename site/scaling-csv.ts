@@ -31,8 +31,9 @@ type MatrixRecord = {
   readonly hot_runs_ms: readonly (number | null)[];
   readonly startup_ms: number | null;
   readonly peak_anon_bytes: number;
-  /** What reached the disk from the engine's control group, the average of its tries. The files' own
-   * sizes would not do: WCOL's temporary files have no name, so nothing outside it sees them. */
+  /** What the engine's processes sent to storage, the average of its tries. It counts a page as it is
+   * written, so temporary data deleted before it reached the disk is in it. The files' own sizes
+   * would not do: WCOL's temporary files have no name, so nothing outside it sees them. */
   readonly spill_written_bytes: number;
   readonly disturbed: boolean;
 };

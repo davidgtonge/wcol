@@ -1,0 +1,34 @@
+name: Startup lab tests
+
+# Lab, not for merge: named tests of the branches being tried. Runs on pushes to this branch only.
+on:
+  push:
+    branches: [startup-lab-tests]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: threads, ref: 446fb473073586a0a1969d09ebf7e5e6a1b5897c, args: "-p wcol --features native --lib --test job_plan" }
+          - { name: late, ref: a4bf7ef57830783fd68fc610610d3976ee7c2b14, args: "-p wcol-plan -p wcol --features wcol/native --lib --test limit_stream --test job_plan --test limit_ties" }
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env: { CARGO_INCREMENTAL: 0, CARGO_PROFILE_DEV_DEBUG: 0, CARGO_PROFILE_TEST_DEBUG: 0 }
+    steps:
+      - uses: actions/checkout@v4
+        with: { ref: "${{ matrix.ref }}" }
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
+          shared-key: startup-lab-tests
+      - name: Lint
+        run: cd rust && cargo fmt --all --check && cargo clippy -q -p wcol-plan -p wcol --features wcol/native --all-targets -- -D warnings
+      - name: Test
+        if: ${{ !cancelled() }}
+        run: cd rust && cargo test ${{ matrix.args }} --no-fail-fast

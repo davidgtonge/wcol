@@ -945,8 +945,7 @@ fn predicates_the_scanner_cannot_evaluate_are_errors() {
         });
         assert_eq!(fused, refused, "{spec:?}");
         scanner.bound(spec.clone());
-        let mut out = rows::empty(Physical::Int64);
-        let scanned = drive(&mut scanner, &file, &mut false, &mut out);
+        let scanned = drive(&mut scanner, &file, &mut (0..1), |_| {});
         assert_eq!(scanned, refused, "{spec:?} as a bound");
     }
 }
@@ -1149,15 +1148,15 @@ fn only_a_dictionary_refused_before_its_page_is_taken_goes_on_with_more_room() {
     let _watchdog = watchdog();
     let mut rng = Rng(42);
     let layouts = [(Physical::ByteArray, false)];
-    let (file, truth) = loop {
+    let file = loop {
         let truth: Vec<Option<Value>> = (0..1000)
             .map(|_| Some(support::value(&mut rng, Physical::ByteArray, 20)))
             .collect();
-        let file = file::file_of(&mut rng, &layouts, vec![truth.clone()], Pages::Random);
+        let file = file::file_of(&mut rng, &layouts, vec![truth], Pages::Random);
         let chunk = &file.row_groups[0].chunks[0];
         // A dictionary whose room is its page, not 4 bytes an entry.
         if chunk.dictionary && chunk.dictionary_room == chunk.dictionary_size {
-            break (file, truth);
+            break file;
         }
     };
     let room = file.row_groups[0].chunks[0].dictionary_room;

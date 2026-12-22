@@ -10,6 +10,7 @@ pub use plan::{
 };
 
 mod ast;
+mod constant;
 mod cut;
 mod fuse;
 mod inline;

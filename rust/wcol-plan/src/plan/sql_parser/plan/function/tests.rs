@@ -1,0 +1,96 @@
+use super::super::{plan_query, Column, PlanError};
+use crate::plan::logical::WcolLogicalPlan;
+use crate::plan::sql_parser::parse_sql_v0;
+use wcol_data::catalog::{ColumnKind, TimeUnit};
+use wcol_exec::tasks::finalise::json::Print;
+
+/// The plan of `SELECT expr` over an integer `n`, a float `f`, two texts, a DATE and a TIMESTAMP.
+fn plan(expr: &str) -> Result<WcolLogicalPlan, PlanError> {
+    let column = |name, kind, float: bool, print| Column {
+        name,
+        kind,
+        integer: kind == ColumnKind::Number && !float,
+        float,
+        print,
+        side: None,
+    };
+    let (number, text) = (ColumnKind::Number, ColumnKind::Text);
+    let time = Print::Timestamp {
+        unit: TimeUnit::Micros,
+        utc: false,
+    };
+    let columns = [
+        column("n", number, false, Print::Plain),
+        column("f", number, true, Print::Plain),
+        column("a", text, false, Print::Plain),
+        column("b", text, false, Print::Plain),
+        column("d", number, false, Print::Date),
+        column("ts", number, false, time),
+    ];
+    let sql = format!("SELECT {expr} FROM t");
+    plan_query(&parse_sql_v0(&sql).unwrap(), &columns).map(|(plan, _)| plan)
+}
+
+/// A function that is another expression by name plans as that expression, NULLs and all.
+#[test]
+fn a_function_plans_as_the_expression_it_is() {
+    for (function, expression) in [
+        ("YEAR(ts)", "EXTRACT(YEAR FROM ts)"),
+        ("WeekOfYear(d)", "EXTRACT(WEEK FROM d)"),
+        ("DATE_PART('dow', d)", "EXTRACT(DAYOFWEEK FROM d)"),
+        ("DATETRUNC('quarter', d)", "DATE_TRUNC('quarter', d)"),
+        ("IFNULL(n, 0)", "COALESCE(n, 0)"),
+        ("IF(n > 1, a, b)", "CASE WHEN n > 1 THEN a ELSE b END"),
+        ("LEFT(a, 3)", "SUBSTRING(a, 1, 3)"),
+        ("SUBSTRING(a FROM 2 FOR 3)", "SUBSTRING(a, 2, 3)"),
+        ("SUBSTR(a, -3)", "RIGHT(a, 3)"),
+        ("POSITION('x' IN a)", "STRPOS(a, 'x')"),
+        ("CEIL(n)", "n"),
+        ("GREATEST(n, NULL, n)", "GREATEST(n)"),
+        ("CONCAT('x', 'y')", "'xy'"),
+        (
+            "CONCAT(a, 'x')",
+            "CASE WHEN a IS NOT NULL THEN a ELSE '' END || 'x'",
+        ),
+        (
+            "DATE_DIFF('month', d, ts)",
+            "(EXTRACT(YEAR FROM ts) * 12 + EXTRACT(MONTH FROM ts)) \
+             - (EXTRACT(YEAR FROM d) * 12 + EXTRACT(MONTH FROM d))",
+        ),
+        ("ABS(n)", "CASE WHEN n < 0 THEN 0 - n ELSE n END"),
+    ] {
+        let (function_plan, expected) = (plan(function), plan(expression));
+        assert!(expected.is_ok(), "{expression}: {expected:?}");
+        assert_eq!(function_plan, expected, "{function}");
+    }
+}
+
+/// What a function does not take as DuckDB does is refused as planned.
+#[test]
+fn a_function_of_what_it_does_not_take_is_refused() {
+    for expr in [
+        "ABS(a)",
+        "CEIL(d)",
+        "SIGN(ts)",
+        "GREATEST(n, a)",
+        "GREATEST(n, d)",
+        "CONCAT(f, 'x')",
+        "CONCAT(d, 'x')",
+        "CONCAT_WS(a, b)",
+        "LEFT(a, 0 - 1)",
+        "RIGHT(a, 100000)",
+        "RIGHT(n, 2)",
+        "SUBSTR(a, n)",
+        "STRPOS(a, b)",
+        "YEAR(n)",
+        "DATE_DIFF('week', d, d)",
+        "DATE_DIFF('day', n, d)",
+        "SQRT(n)",
+    ] {
+        let refused = plan(expr);
+        assert!(
+            matches!(refused, Err(PlanError::Unsupported(_))),
+            "{expr}: {refused:?}"
+        );
+    }
+}

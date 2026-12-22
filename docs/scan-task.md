@@ -1031,6 +1031,17 @@ exchanges as for any column. Scan wire version 3.
 - `NULLIF(a, b)` and `COALESCE(a, b, ...)` are `CASE`s (`CASE WHEN a <> b THEN a END`,
   `CASE WHEN a IS NOT NULL THEN a ... ELSE z END`); over aggregates they are values the
   finaliser computes, as is `ROUND`.
+- Functions that are other expressions are planned as them (`sql_parser/plan/function.rs`, one
+  table by name), so they need no kernel: `ABS`, `SIGN`, `GREATEST` and `LEAST` are `CASE`s, in
+  which the last two leave NULLs out; `CEIL` is `-FLOOR(-x)`; `IFNULL` and `IF` are what they say;
+  `CONCAT` and `CONCAT_WS` are `||` with a NULL as no text; `LEFT` is a `SUBSTRING`; `RIGHT` and a
+  `SUBSTRING` from before the end, `REGEXP_REPLACE`s, up to about 30 characters; `STRPOS`,
+  `INSTR` and `POSITION` of a text the query writes, the length before it; `YEAR(x)` and the like
+  and `DATE_PART`, `EXTRACT`s; `DATE_DIFF` in days, months, quarters or years, a subtraction. As
+  predicates, `CONTAINS`, `STARTS_WITH`, `ENDS_WITH` and `LIKE ... ESCAPE` are patterns.
+- What the query's constants settle is settled as it is planned (`sql_parser/constant.rs`): two
+  texts joined, the day a text cast to a DATE is, and a comparison of two literals, which is no
+  predicate where it holds and one no row passes where it does not.
 - What a grouped query computes over its keys and aggregates is the finaliser's where it can
   be: arithmetic, comparisons, `ROUND`, `NULLIF`, `COALESCE` and casts to DOUBLE of numbers.
   Anything else (a `CASE`, `||`, a text or date function) is a scan's expression over the
@@ -1041,8 +1052,8 @@ exchanges as for any column. Scan wire version 3.
   in seconds too, and `extract(minute FROM ...)` the minute of the hour, 0 to 59. The oracle
   reads them in DuckDB as `make_timestamp(seconds * 1e6)`.
 - `EXTRACT(field FROM x)` and `DATE_TRUNC('field', x)` of a DATE or TIMESTAMP
-  (`ColumnExpr::DatePart` and `DateTrunc`, year to second and the ISO week) are number columns too, each a
-  loop over the stored integers knowing how many make a day (`Ticks`): a time field by
+  (`ColumnExpr::DatePart` and `DateTrunc`, a `DateField`) are number columns too, each a loop
+  over the stored integers knowing how many make a day (`Ticks`): a time field by
   division, a date field by the civil calendar (`wcol_data::date`), before 1970 as after. A
   start is a TIMESTAMP of its input's unit, of a DATE in seconds, which the planner prints as
   one (`Columns::print`). `CAST(x AS DATE)` of a TIMESTAMP (`CastTo::Date`) is the days
@@ -1061,9 +1072,11 @@ exchanges as for any column. Scan wire version 3.
   checked against DuckDB 2.0.1 on every code point, they differ only on the 110 that Unicode
   16 added or paired, which DuckDB's tables do not case. ASCII runs are cased a byte at a
   time. `TRIM` takes Unicode's space separators (not tabs or line breaks) from both ends,
+  `LTRIM` and `RTRIM` from one,
   `REPLACE(text, 'from', 'to')` each `from` left to right (an empty one none), and
   `SUBSTRING(text, start[, length])` code points from the `start`th: a start before the first,
-  which DuckDB counts from the end, and a negative length are refused when planned. Each map
+  which DuckDB counts from the end, beside a length, and a negative length are refused when
+  planned. Each map
   bounds what it writes ([`Growth`]): a case half again the bytes, two for three; a
   replacement its `to` for each `from`; the others no more than the value.
   `REGEXP_REPLACE(text, 'pattern', 'rewrite')` (Q28) replaces the first match as DuckDB's

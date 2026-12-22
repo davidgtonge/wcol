@@ -1,0 +1,293 @@
+//! DuckDB's functions that are other expressions the scan computes, by name.
+
+use super::{coalesce, day, escaped, expr_to_literal, is_null, Columns, PlanError};
+use crate::plan::sql_parser::{BinOp, Expr, Ident};
+use wcol_exec::kernels::compute::Replace;
+use wcol_exec::program::compute::{ArithOp, Branch, ColumnExpr, TextMap, Type, Value};
+use wcol_predicate::{CmpOp, Literal, Predicate};
+
+impl Columns<'_, '_> {
+    /// The column computing DuckDB's function `name`, in lower case, of `args`.
+    pub(super) fn function(&mut self, name: &str, args: &[Expr<'_>]) -> Result<u32, PlanError> {
+        match (name, args) {
+            ("abs", [value]) => self.absolute(value),
+            ("sign", [value]) => self.sign(value),
+            ("ceil" | "ceiling", [value]) => self.ceiling(value),
+            ("greatest", [_, ..]) => self.furthest(CmpOp::GtEq, args),
+            ("least", [_, ..]) => self.furthest(CmpOp::LtEq, args),
+            ("ifnull", [value, other]) => {
+                self.resolve(&coalesce(std::slice::from_ref(value), other))
+            }
+
+            ("date_part" | "datepart", [field, value]) => {
+                self.resolve(&call("extract", [field.clone(), value.clone()]))
+            }
+            ("datetrunc", [field, value]) => {
+                self.resolve(&call("date_trunc", [field.clone(), value.clone()]))
+            }
+            ("date_diff" | "datediff", [Expr::Str(field), from, to]) => {
+                self.boundaries(field, from, to)
+            }
+            // `YEAR(x)` is EXTRACT(YEAR FROM x), and so for each field.
+            (field, [value]) if field == "epoch" || day::field(field).is_some() => {
+                self.resolve(&extract(field, value))
+            }
+
+            ("concat", [_, ..]) => self.resolve(&joined("", args)),
+            // Each text after its separator, but for the first separator.
+            ("concat_ws", [Expr::Str(separator), args @ ..]) if !args.is_empty() => {
+                let start = separator.chars().count() as i64 + 1;
+                let texts = joined(separator, args);
+                self.resolve(&call("substring", [texts, Expr::Int(start)]))
+            }
+            ("left", [text, length @ Expr::Int(0..)]) => self.resolve(&call(
+                "substring",
+                [text.clone(), Expr::Int(1), length.clone()],
+            )),
+            ("right", [text, Expr::Int(length @ 1..)]) => self.last(text, *length),
+            // A start below 0 counts from the end.
+            ("substring" | "substr", [text, start]) => match expr_to_literal(start) {
+                Some(Literal::Int(start @ ..0)) => self.last(text, start.saturating_neg()),
+                _ => Err(PlanError::Unsupported("SUBSTRING from other than a number")),
+            },
+            ("ltrim", [text]) => self.mapped(text, TextMap::TrimStart),
+            ("rtrim", [text]) => self.mapped(text, TextMap::TrimEnd),
+            ("strpos" | "instr", [text, Expr::Str(found)]) => self.resolve(&position(text, found)),
+            _ => Err(PlanError::Unsupported("a function WCOL does not compute")),
+        }
+    }
+
+    fn mapped(&mut self, text: &Expr<'_>, map: TextMap) -> Result<u32, PlanError> {
+        let mapped = self.map_text(text, map)?;
+        self.add(mapped)
+    }
+
+    /// `0 - value`.
+    fn opposite(&mut self, value: u32) -> Result<u32, PlanError> {
+        let left = self.add(ColumnExpr::Constant(Value::Int(0)))?;
+        self.add(ColumnExpr::Arith {
+            op: ArithOp::Sub,
+            left,
+            right: value,
+            of: self.ty(value).unwrap_or(Type::Int),
+        })
+    }
+
+    /// `value`, or its opposite where it is below 0.
+    fn absolute(&mut self, value: &Expr<'_>) -> Result<u32, PlanError> {
+        let value = self.number(value)?;
+        let below = compare(value, CmpOp::Lt, Literal::Int(0));
+        let branch = Branch {
+            when: vec![below],
+            then: self.opposite(value)?,
+        };
+        self.add(ColumnExpr::Case {
+            branches: vec![branch],
+            otherwise: Some(value),
+            of: self.ty(value).unwrap_or(Type::Int),
+        })
+    }
+
+    /// 1 above 0, -1 below it, else 0, as of NaN, which is above every number.
+    fn sign(&mut self, value: &Expr<'_>) -> Result<u32, PlanError> {
+        let value = self.number(value)?;
+        let number = compare(value, CmpOp::LtEq, Literal::float(f64::INFINITY));
+        let above = compare(value, CmpOp::Gt, Literal::Int(0));
+        let present = Predicate::IsNull {
+            column: value,
+            negated: true,
+        };
+        let above = match self.ty(value) {
+            Some(Type::Float) => vec![above, number],
+            _ => vec![above],
+        };
+        let below = vec![compare(value, CmpOp::Lt, Literal::Int(0))];
+        let mut branches = Vec::with_capacity(3);
+        for (when, sign) in [(above, 1), (below, -1), (vec![present], 0)] {
+            let then = self.add(ColumnExpr::Constant(Value::Int(sign)))?;
+            branches.push(Branch { when, then });
+        }
+        self.add(ColumnExpr::Case {
+            branches,
+            otherwise: None,
+            of: Type::Int,
+        })
+    }
+
+    /// The least whole number not below `value`: an integer is its own.
+    fn ceiling(&mut self, value: &Expr<'_>) -> Result<u32, PlanError> {
+        let value = self.number(value)?;
+        if self.ty(value) == Some(Type::Int) {
+            return Ok(value);
+        }
+        let column = self.opposite(value)?;
+        let floor = self.add(ColumnExpr::Floor { column })?;
+        self.opposite(floor)
+    }
+
+    /// The value among `args` that is `op` every other, those that are NULL aside, each cast as
+    /// a `CASE` casts its values. NULL where all are.
+    fn furthest(&mut self, op: CmpOp, args: &[Expr<'_>]) -> Result<u32, PlanError> {
+        let mut values = Vec::with_capacity(args.len());
+        for arg in args.iter().filter(|arg| !matches!(arg, Expr::Null)) {
+            let value = self.resolve(arg)?;
+            if !values.contains(&value) {
+                values.push(value);
+            }
+        }
+        let of = self.common_type(&values)?;
+        let mut branches = Vec::with_capacity(values.len());
+        for &value in &values {
+            let mut when = vec![Predicate::IsNull {
+                column: value,
+                negated: true,
+            }];
+            for &other in values.iter().filter(|&&other| other != value) {
+                when.push(self.absent_or(op, value, other)?);
+            }
+            let then = self.as_type(value, of)?;
+            branches.push(Branch { when, then });
+        }
+        self.add(ColumnExpr::Case {
+            branches,
+            otherwise: None,
+            of,
+        })
+    }
+
+    /// Whether `other` is NULL, or `value op other`.
+    fn absent_or(&mut self, op: CmpOp, value: u32, other: u32) -> Result<Predicate, PlanError> {
+        let absent = Predicate::IsNull {
+            column: other,
+            negated: false,
+        };
+        let holds = self.add(ColumnExpr::Compare {
+            op,
+            left: value,
+            right: other,
+        })?;
+        let holds = compare(holds, CmpOp::Eq, Literal::Int(1));
+        Ok(Predicate::Or(vec![vec![absent], vec![holds]]))
+    }
+
+    /// `text`'s last `length` code points, or all of it.
+    fn last(&mut self, text: &Expr<'_>, length: i64) -> Result<u32, PlanError> {
+        let (pattern, group) = (format!("(?s)^.*(.{{{length}}})$"), r"\1");
+        Replace::new(&pattern, group)
+            .map_err(|_| PlanError::Unsupported("the last of so many characters"))?;
+        self.resolve(&replaced(text, &pattern, group))
+    }
+
+    /// How many starts of a `field` lie after `from` up to `to`, as DuckDB's `DATE_DIFF` counts.
+    fn boundaries(
+        &mut self,
+        field: &str,
+        from: &Expr<'_>,
+        to: &Expr<'_>,
+    ) -> Result<u32, PlanError> {
+        let per_year = match field.to_ascii_lowercase().as_str() {
+            "year" => 1,
+            "quarter" => 4,
+            "month" => 12,
+            "day" => {
+                let mut day = |time: &Expr<'_>| {
+                    let expr = Box::new(time.clone());
+                    let to = Ident("date");
+                    self.resolve(&Expr::Cast { expr, to })
+                };
+                let (right, left) = (day(from)?, day(to)?);
+                return self.add(ColumnExpr::Arith {
+                    op: ArithOp::Sub,
+                    left,
+                    right,
+                    of: Type::Int,
+                });
+            }
+            _ => {
+                return Err(PlanError::Unsupported(
+                    "DATE_DIFF but of years, quarters, months or days",
+                ))
+            }
+        };
+        let to = counted(field, per_year, to);
+        let from = counted(field, per_year, from);
+        self.resolve(&binary(BinOp::Sub, to, from))
+    }
+}
+
+fn compare(column: u32, op: CmpOp, value: Literal) -> Predicate {
+    Predicate::Compare { column, op, value }
+}
+
+fn call<'a, const N: usize>(name: &'a str, args: [Expr<'a>; N]) -> Expr<'a> {
+    Expr::Call {
+        name: Ident(name),
+        args: args.into(),
+    }
+}
+
+fn binary<'a>(op: BinOp, left: Expr<'a>, right: Expr<'a>) -> Expr<'a> {
+    let (left, right) = (Box::new(left), Box::new(right));
+    Expr::Binary { op, left, right }
+}
+
+fn text<'a>(text: &str) -> Expr<'a> {
+    Expr::Str(text.to_string().into())
+}
+
+fn extract<'a>(field: &str, time: &Expr<'a>) -> Expr<'a> {
+    call("extract", [text(field), time.clone()])
+}
+
+/// The number of `time`'s `field`, of which a year has `per_year`, counted from the year 0.
+fn counted<'a>(field: &str, per_year: i64, time: &Expr<'a>) -> Expr<'a> {
+    let year = extract("year", time);
+    match per_year {
+        1 => year,
+        _ => binary(
+            BinOp::Add,
+            binary(BinOp::Mul, year, Expr::Int(per_year)),
+            extract(field, time),
+        ),
+    }
+}
+
+fn replaced<'a>(value: &Expr<'a>, pattern: &str, by: &str) -> Expr<'a> {
+    call("regexp_replace", [value.clone(), text(pattern), text(by)])
+}
+
+/// `before` and then the text of each of `args`, but for one that is NULL, joined.
+fn joined<'a>(before: &str, args: &[Expr<'a>]) -> Expr<'a> {
+    let part = |arg: &Expr<'a>| {
+        let cast = Expr::Cast {
+            expr: Box::new(arg.clone()),
+            to: Ident("varchar"),
+        };
+        let part = binary(BinOp::Concat, text(before), cast);
+        match arg {
+            Expr::Null => text(""),
+            Expr::Str(_) | Expr::Int(_) => part,
+            _ => Expr::Case {
+                branches: vec![(is_null(arg, true), part)],
+                otherwise: Some(Box::new(text(""))),
+            },
+        }
+    };
+    let join = |left, right| binary(BinOp::Concat, left, right);
+    args.iter().map(part).fold(text(""), join)
+}
+
+/// Where `found` first starts in `value`, in code points from 1, or 0: one more than the length
+/// of what is before it.
+fn position<'a>(value: &Expr<'a>, found: &str) -> Expr<'a> {
+    let before = replaced(value, &format!("(?s){}.*$", escaped(found)), "");
+    let at = binary(BinOp::Add, call("length", [before]), Expr::Int(1));
+    let contains = call("contains", [value.clone(), text(found)]);
+    Expr::Case {
+        branches: vec![(contains, at), (is_null(value, true), Expr::Int(0))],
+        otherwise: None,
+    }
+}
+
+#[cfg(test)]
+mod tests;

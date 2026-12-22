@@ -467,12 +467,14 @@ fn concat_binds_looser_than_arithmetic() {
 }
 
 #[test]
-fn date_literal_is_its_string() {
+fn a_date_literal_is_its_string_cast() {
     let q = parse_sql_v0("SELECT COUNT(*) FROM t WHERE EventDate >= DATE '2013-07-01'").unwrap();
     let Some(Expr::Compare { right, .. }) = &q.where_ else {
         panic!("expected comparison")
     };
-    assert_eq!(right.as_ref(), &Expr::Str("2013-07-01".into()));
+    let day = Box::new(Expr::Str("2013-07-01".into()));
+    let to = Ident("DATE");
+    assert_eq!(right.as_ref(), &Expr::Cast { expr: day, to });
 }
 
 #[test]

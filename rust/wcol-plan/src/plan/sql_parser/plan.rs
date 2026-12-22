@@ -1,5 +1,6 @@
 //! Query planning against a column list. No file format, dictionaries, or execution state.
 
+use super::constant;
 use super::inline::has_window;
 use super::lower::same_name;
 use super::walk::{children, visit_all, visit_mut};
@@ -20,6 +21,7 @@ use wcol_data::catalog::{ColumnKind, TimeUnit};
 mod case;
 mod compare;
 mod day;
+mod function;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Column<'a> {
@@ -595,6 +597,17 @@ impl<'q, 'a> Columns<'q, 'a> {
         (probe.computed.len() == self.computed.len()).then_some(id)
     }
 
+    /// The text `expr` is on every row, where planning it settles that.
+    fn constant_text(&self, expr: &Expr<'_>) -> Option<String> {
+        let mut probe = self.clone();
+        let id = probe.resolve(expr).ok()?;
+        let column = probe.computed.into_iter().find(|column| column.id == id)?;
+        match column.expr {
+            ColumnExpr::Constant(Value::Text(text)) => Some(text),
+            _ => None,
+        }
+    }
+
     /// The column `expr` is: a table column, or the column computing it, added if new.
     fn resolve(&mut self, expr: &Expr<'_>) -> Result<u32, PlanError> {
         // A negated literal is the literal: `-1` is no arithmetic on a constant column. A
@@ -653,7 +666,9 @@ impl<'q, 'a> Columns<'q, 'a> {
                 }
                 return self.concat(expr);
             }
-            Expr::Cast { expr, to } if to.0.eq_ignore_ascii_case("date") => return self.day(expr),
+            Expr::Cast { expr: time, to } if to.0.eq_ignore_ascii_case("date") => {
+                return self.day(expr, time)
+            }
             Expr::Cast { expr, to } => ColumnExpr::Cast {
                 column: self.number(expr)?,
                 to: cast_to(*to).ok_or(PlanError::Unsupported(
@@ -737,7 +752,7 @@ impl<'q, 'a> Columns<'q, 'a> {
                     };
                     self.map_text(text, TextMap::Substring { start, length })?
                 }
-                _ => return Err(PlanError::Unsupported("a function other than a column's")),
+                (name, args) => return self.function(name, args),
             },
             Expr::Case {
                 branches,
@@ -861,20 +876,14 @@ impl<'q, 'a> Columns<'q, 'a> {
         value: &Expr<'_>,
         trunc: bool,
     ) -> Result<ColumnExpr, PlanError> {
-        let field = match field.to_ascii_lowercase().as_str() {
-            "year" => DateField::Year,
-            "month" => DateField::Month,
-            "week" => DateField::Week,
-            "day" => DateField::Day,
-            "hour" => DateField::Hour,
-            "minute" => DateField::Minute,
-            "second" => DateField::Second,
-            _ => {
-                return Err(PlanError::Unsupported(
-                    "a date field but year to second and week",
-                ))
-            }
-        };
+        let field = field.to_ascii_lowercase();
+        if field == "epoch" && !trunc {
+            return self.epoch(value);
+        }
+        let field = day::field(&field).ok_or(PlanError::Unsupported(
+            "a date field but year, quarter, month, week, day, a day's number, hour, minute, \
+             second and epoch",
+        ))?;
         let column = self.resolve(value)?;
         let ticks = match self.print(column) {
             Print::Date => Ticks::Days,
@@ -990,7 +999,7 @@ enum Part {
 }
 
 /// Whether a cast to type `to` is DuckDB's VARCHAR, by one of its names.
-fn casts_to_text(Ident(to): Ident<'_>) -> bool {
+pub(super) fn casts_to_text(Ident(to): Ident<'_>) -> bool {
     ["varchar", "text", "string", "char", "bpchar"]
         .iter()
         .any(|name| to.eq_ignore_ascii_case(name))
@@ -1050,7 +1059,7 @@ fn column_id(expr: &Expr<'_>, columns: &[Column<'_>]) -> Result<u32, PlanError> 
 }
 
 /// A literal, kept exact: an integer above 2^53 must not round through `f64`.
-fn expr_to_literal(expr: &Expr<'_>) -> Option<Literal> {
+pub(super) fn expr_to_literal(expr: &Expr<'_>) -> Option<Literal> {
     match expr {
         Expr::Int(value) => Some(Literal::Int(*value)),
         Expr::Number(text) => text.parse().ok().map(Literal::float),
@@ -1444,28 +1453,47 @@ fn on_key(conjunct: &Expr<'_>, cols: &Columns<'_, '_>) -> Option<OnKey> {
     })
 }
 
-/// `pred` as a conjunction of predicates.
+/// The terms of the chain `first` is, in order: `link` gives the two sides of a link. The
+/// parser builds one left-deep, so it is walked in a loop.
+fn chain<'e, 'a>(
+    first: &'e Expr<'a>,
+    link: impl Fn(&'e Expr<'a>) -> Option<(&'e Expr<'a>, &'e Expr<'a>)>,
+) -> Vec<&'e Expr<'a>> {
+    let mut terms = Vec::new();
+    let mut rest = first;
+    while let Some((left, right)) = link(rest) {
+        terms.push(right);
+        rest = left;
+    }
+    terms.push(rest);
+    terms.reverse();
+    terms
+}
+
 /// `pred`'s conjunction: predicates on the columns, a table's or computed ones, that `cols`
 /// resolves its operands to.
 fn collect_filters(
     pred: &Expr<'_>,
     cols: &mut Columns<'_, '_>,
 ) -> Result<Vec<Predicate>, PlanError> {
-    let mut out = Vec::new();
-    collect_filters_impl(pred, cols, &mut out)?;
+    let terms = chain(pred, |pred| match pred {
+        Expr::And(left, right) => Some((left, right)),
+        _ => None,
+    });
+    let mut out = Vec::with_capacity(terms.len());
+    for term in terms {
+        collect_filter(term, cols, &mut out)?;
+    }
     Ok(out)
 }
 
-fn collect_filters_impl(
+fn collect_filter(
     pred: &Expr<'_>,
     cols: &mut Columns<'_, '_>,
     out: &mut Vec<Predicate>,
 ) -> Result<(), PlanError> {
     match pred {
-        Expr::And(left, right) => {
-            collect_filters_impl(left, cols, out)?;
-            collect_filters_impl(right, cols, out)?;
-        }
+        Expr::And(..) => out.extend(collect_filters(pred, cols)?),
         // NULL, a subquery's answer without a row, compares as NULL: so does its negation.
         Expr::Compare { left, right, .. } if matches!(**right, Expr::Null) => {
             out.extend(no_row(cols.resolve(left)?))
@@ -1473,37 +1501,7 @@ fn collect_filters_impl(
         Expr::Compare { left, right, .. } if matches!(**left, Expr::Null) => {
             out.extend(no_row(cols.resolve(right)?))
         }
-        Expr::Compare { op, left, right } => {
-            // `operand op literal`, or `literal op operand` with the comparison mirrored.
-            let literal = |expr: &Expr<'_>| expr_to_literal(expr).is_some();
-            let (operand, value, op) = match (literal(left), literal(right)) {
-                (false, true) => (left.as_ref(), right.as_ref(), *op),
-                (true, false) => (right.as_ref(), left.as_ref(), op.mirror()),
-                // Of two expressions, the column of its truth, which holds where it is 1.
-                (false, false) => {
-                    out.push(Predicate::Compare {
-                        column: cols.resolve(pred)?,
-                        op: CmpOp::Eq,
-                        value: Literal::Int(1),
-                    });
-                    return Ok(());
-                }
-                (true, true) => {
-                    return Err(PlanError::Unsupported(
-                        "comparison is not column against literal",
-                    ))
-                }
-            };
-            let column = cols.resolve(operand)?;
-            let (op, value) = match column_literal(value, column, cols)? {
-                ColumnLiteral::Plain(value) => (op, value),
-                ColumnLiteral::Scaled(value) => {
-                    let (op, value) = compare_scaled(op, value);
-                    (op, Literal::Int(value))
-                }
-            };
-            out.push(Predicate::Compare { column, op, value });
-        }
+        Expr::Compare { op, left, right } => out.extend(cols.comparison(*op, left, right)?),
         Expr::In {
             left,
             values,
@@ -1545,23 +1543,14 @@ fn collect_filters_impl(
             left,
             pattern,
             negated,
-        } => {
-            let Expr::Str(pattern) = pattern.as_ref() else {
-                return Err(PlanError::Unsupported("LIKE needs a string pattern"));
-            };
-            out.push(Predicate::Like {
-                column: text_column(left, cols)?,
-                pattern: pattern.to_string(),
-                negated: *negated,
-            });
-        }
+        } => out.extend(like(left, pattern, *negated, cols)?),
         Expr::IsNull { left, negated } => {
             out.push(Predicate::IsNull {
                 column: cols.resolve(left)?,
                 negated: *negated,
             });
         }
-        Expr::Or(..) => out.push(disjunction(pred, cols)?),
+        Expr::Or(..) => out.extend(disjunction(pred, cols)?),
         Expr::Call { .. } => out.push(matching(pred, false, cols)?),
         // NOT of a pattern's match, NULL on NULL as the match is.
         Expr::Not(call) => out.push(matching(call, true, cols)?),
@@ -1576,6 +1565,27 @@ fn collect_filters_impl(
 /// alone, as an OR's branch, is one every row passes.
 fn no_row(column: u32) -> [Predicate; 2] {
     [false, true].map(|negated| Predicate::IsNull { column, negated })
+}
+
+/// `text [NOT] LIKE pattern`, of a pattern that is one text for every row, or NULL.
+fn like(
+    text: &Expr<'_>,
+    pattern: &Expr<'_>,
+    negated: bool,
+    cols: &mut Columns<'_, '_>,
+) -> Result<Vec<Predicate>, PlanError> {
+    let column = text_column(text, cols)?;
+    if matches!(pattern, Expr::Null) {
+        return Ok(no_row(column).into());
+    }
+    let pattern = cols.constant_text(pattern).ok_or(PlanError::Unsupported(
+        "LIKE of a pattern that differs from row to row",
+    ))?;
+    Ok(vec![Predicate::Like {
+        column,
+        pattern,
+        negated,
+    }])
 }
 
 /// The text column `expr` is, which a pattern tests: DuckDB tests no number, and no kernel
@@ -1594,7 +1604,8 @@ fn text_column(expr: &Expr<'_>, cols: &mut Columns<'_, '_>) -> Result<u32, PlanE
 
 /// A text column matching a string pattern, by DuckDB's function of it: `regexp_matches` finds a
 /// regular expression in the text, and `regexp_full_match` (`~`, SIMILAR TO) matches all of it,
-/// each with DuckDB's options; `~~*` is ILIKE and `~~~` GLOB. NULL on NULL, so `negated` keeps no
+/// each with DuckDB's options; `contains`, `starts_with` and `ends_with` find a text; `~~*` is
+/// ILIKE, `~~~` GLOB and `like_escape` LIKE with an ESCAPE. NULL on NULL, so `negated` keeps no
 /// NULL either. A pattern LIKE's kernels run is planned as LIKE, which the scan fuses. Any other
 /// is a regular expression, parsed as written, since a full match's wrapping could close what
 /// it leaves open, and compiled as wrapped, so that one the executor cannot run fails planning.
@@ -1614,9 +1625,16 @@ fn matching(
         _ => return Err(PlanError::Unsupported("a function that is not a predicate")),
     };
     let name = name.0.to_ascii_lowercase();
-    let full = name != "regexp_matches";
+    let full = !matches!(
+        name.as_str(),
+        "regexp_matches" | "contains" | "starts_with" | "prefix" | "ends_with" | "suffix"
+    );
     let (pattern, flags) = match (name.as_str(), options) {
+        ("contains", "") => (escaped(pattern), "(?s)"),
+        ("starts_with" | "prefix", "") => (format!("^{}", escaped(pattern)), "(?s)"),
+        ("ends_with" | "suffix", "") => (format!("{}$", escaped(pattern)), "(?s)"),
         ("regexp_matches" | "regexp_full_match", _) => regex_options(pattern, options)?,
+        ("like_escape", _) => (escaped_like_regex(pattern, options)?, "(?s)"),
         ("~~*", "") => (like_regex(pattern), "(?is)"),
         // GLOB's `*` is LIKE's `%`; its `?`, `[` and `\` match bytes and sets LIKE has not.
         ("~~~", "") if !pattern.contains(['?', '[', '\\', '%', '_']) => {
@@ -1707,6 +1725,30 @@ fn like_regex(pattern: &str) -> String {
     pattern.split('%').map(part).collect::<Vec<_>>().join(".*")
 }
 
+/// [`like_regex`] of a pattern in which the character after each `escape` is itself.
+fn escaped_like_regex(pattern: &str, escape: &str) -> Result<String, PlanError> {
+    let mut chars = escape.chars();
+    let (escape, None) = (chars.next(), chars.next()) else {
+        return Err(PlanError::Invalid("an ESCAPE of more than one character"));
+    };
+    let mut regex = String::new();
+    // What is not escaped so far, whose `%` and `_` are LIKE's.
+    let mut like = String::new();
+    let mut pattern = pattern.chars();
+    while let Some(c) = pattern.next() {
+        if Some(c) != escape {
+            like.push(c);
+            continue;
+        }
+        let itself = pattern.next().ok_or(PlanError::Invalid(
+            "a LIKE pattern that ends with its ESCAPE",
+        ))?;
+        regex += &like_regex(&std::mem::take(&mut like));
+        regex += &escaped(itself.encode_utf8(&mut [0; 4]));
+    }
+    Ok(regex + &like_regex(&like))
+}
+
 /// The LIKE pattern a regular expression is when it is plain text but for a leading `^` and a
 /// trailing `$`, which LIKE's kernels run without a regex: `^http://` is `http://%`, and of all
 /// the text (`full`) `http://`. None for any other, or for text with LIKE's own `%` or `_`.
@@ -1722,25 +1764,26 @@ fn like_of(pattern: &str, full: bool) -> Option<String> {
     plain.then(|| format!("{}{text}{}", any(start), any(end)))
 }
 
-/// An OR chain as one predicate, each of its terms a branch. The parser builds the chain
-/// left-deep, so it is walked in a loop, and a term that is an OR gives its own branches.
-fn disjunction(pred: &Expr<'_>, cols: &mut Columns<'_, '_>) -> Result<Predicate, PlanError> {
-    let mut terms = Vec::new();
-    let mut rest = pred;
-    while let Expr::Or(left, right) = rest {
-        terms.push(right.as_ref());
-        rest = left;
-    }
-    terms.push(rest);
+/// An OR chain as one predicate, each of its terms a branch, and a term that is an OR its own
+/// branches. `None` where a term holds for every row.
+fn disjunction(
+    pred: &Expr<'_>,
+    cols: &mut Columns<'_, '_>,
+) -> Result<Option<Predicate>, PlanError> {
+    let terms = chain(pred, |pred| match pred {
+        Expr::Or(left, right) => Some((left, right)),
+        _ => None,
+    });
     let mut branches = Vec::with_capacity(terms.len());
-    for term in terms.into_iter().rev() {
+    for term in terms {
         let mut branch = collect_filters(term, cols)?;
         match branch.as_mut_slice() {
+            [] => return Ok(None),
             [Predicate::Or(inner)] => branches.append(inner),
             _ => branches.push(branch),
         }
     }
-    Ok(one_list(&branches).unwrap_or(Predicate::Or(branches)))
+    Ok(Some(one_list(&branches).unwrap_or(Predicate::Or(branches))))
 }
 
 /// An OR of equalities and IN lists on one column, as one IN list of their values, which one
@@ -1825,8 +1868,12 @@ fn column_literal(
         let exact = exact.ok_or(PlanError::LiteralType(expected))?;
         Ok(ColumnLiteral::Scaled(exact.at(digits)))
     };
+    let date = constant::date(value);
     match cols.print(column) {
         Print::Plain => {
+            if let (Some(days), Some(ColumnKind::Number)) = (date, cols.kind(column)) {
+                return Ok(ColumnLiteral::Plain(Literal::Int(days)));
+            }
             let literal = expr_to_literal(value).ok_or(PlanError::Unsupported(
                 "a value compared with a column is not a literal",
             ))?;
@@ -1837,8 +1884,11 @@ fn column_literal(
         Print::Decimal { scale } => typed(exact_number(value), scale, "a DECIMAL takes a number"),
         Print::Date => {
             const EXPECTED: &str = "a DATE takes 'YYYY-MM-DD'";
-            let days = date_days(text(EXPECTED)?).ok_or(PlanError::LiteralType(EXPECTED))?;
-            typed(Some(Exact::integer(days)), 0, EXPECTED)
+            let days = match date {
+                Some(days) => Some(days),
+                None => date_days(text(EXPECTED)?),
+            };
+            typed(days.map(Exact::integer), 0, EXPECTED)
         }
         Print::Time { unit, .. } => {
             const EXPECTED: &str = "a TIME takes 'HH:MM:SS' and any fraction of a second";
@@ -1847,7 +1897,12 @@ fn column_literal(
         Print::Timestamp { unit, utc } => {
             const EXPECTED: &str =
                 "a TIMESTAMP takes 'YYYY-MM-DD HH:MM:SS', any fraction of a second, and an offset from UTC only if adjusted to UTC";
-            typed(timestamp(text(EXPECTED)?, utc), unit.digits(), EXPECTED)
+            let time = match date {
+                Some(_) if utc => return Err(PlanError::Unsupported(TYPED)),
+                Some(days) => Some(Exact::integer(days * 86_400)),
+                None => timestamp(text(EXPECTED)?, utc),
+            };
+            typed(time, unit.digits(), EXPECTED)
         }
         Print::Uuid => Err(PlanError::Unsupported(
             "a UUID column compared with a literal",
@@ -1901,7 +1956,7 @@ fn compare_scaled(op: CmpOp, value: Scaled) -> (CmpOp, i64) {
 
 /// A literal kept exact: `digits` × 10^-`frac`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Exact {
+pub(super) struct Exact {
     digits: i128,
     frac: i32,
 }
@@ -2031,7 +2086,7 @@ fn time_of_day(text: &str) -> Option<Exact> {
 /// Seconds since 1970-01-01 00:00 of `YYYY-MM-DD`, then ` HH:MM:SS` (or with `T`) and any
 /// fraction of a second. An instant's (`utc`) may end in its offset from UTC, `Z` or
 /// `±HH[:MM]`; without one it is UTC.
-fn timestamp(text: &str, utc: bool) -> Option<Exact> {
+pub(super) fn timestamp(text: &str, utc: bool) -> Option<Exact> {
     let days = date_days(text.get(..10)?)?;
     let seconds = i128::from(days) * 86_400;
     let Some(rest) = text.get(10..).filter(|rest| !rest.is_empty()) else {
@@ -2067,7 +2122,7 @@ fn timestamp(text: &str, utc: bool) -> Option<Exact> {
 }
 
 /// Days since 1970-01-01 for an ISO `YYYY-MM-DD` date.
-fn date_days(text: &str) -> Option<i64> {
+pub(super) fn date_days(text: &str) -> Option<i64> {
     let bytes = text.as_bytes();
     if bytes.len() != 10 || bytes[4] != b'-' || bytes[7] != b'-' {
         return None;
@@ -2269,10 +2324,9 @@ mod tests {
         }
     }
 
-    /// Lowering walks a chain in a loop, and planning takes a frame a link of an AND chain and
-    /// walks an OR chain in a loop: the largest conjunction or disjunction the parser reads,
-    /// negated or not, plans on a thread with half of Wasm's 1 MiB stack, built for debugging
-    /// as for release.
+    /// Lowering and planning walk a chain in a loop: the largest conjunction or disjunction the
+    /// parser reads, negated or not, plans on a thread with half of Wasm's 1 MiB stack, built
+    /// for debugging as for release.
     #[test]
     fn the_largest_conjunction_plans_on_half_the_wasm_stack() {
         let terms = |joint| ["CounterID = 1", "Income = 2"].repeat(500).join(joint);
@@ -2871,26 +2925,67 @@ mod tests {
         }
     }
 
-    /// Text functions that cut, pad, search, reverse or case-fold text by characters are
-    /// refused as planned, wherever a query names one, rather than run over bytes: the scan
-    /// computes `length` (`char_length`), `strlen` and `REGEXP_REPLACE` of text, and no other
-    /// function.
+    /// A comparison of two constants is settled as it is planned: one that holds leaves nothing
+    /// to test, alone, in an AND or as an OR's term, and one that does not keeps no row.
+    #[test]
+    fn a_comparison_of_constants_is_settled_as_planned() {
+        let filter = |predicate: &str| {
+            let sql = format!("SELECT COUNT(*) FROM hits WHERE {predicate}");
+            plan(&sql).unwrap().filter
+        };
+        for (predicate, same) in [
+            ("1 = 1 AND CounterID = 5", "CounterID = 5"),
+            (
+                "CounterID = 5 AND ('a' < 'b' OR Income = 2)",
+                "CounterID = 5",
+            ),
+            ("NOT 1 = 2 AND CounterID = 5", "CounterID = 5"),
+            ("URL LIKE 'a' || '%'", "URL LIKE 'a%'"),
+            ("URL LIKE CONCAT('a', '%')", "URL LIKE 'a%'"),
+            (
+                "URL LIKE 'a!bc%' ESCAPE '!'",
+                "regexp_full_match(URL, 'abc.*', 's')",
+            ),
+        ] {
+            assert_eq!(filter(predicate), filter(same), "{predicate}");
+        }
+        assert_eq!(filter("1 = 1 OR CounterID = 5"), []);
+        for none in ["1 = 2", "URL LIKE NULL", "URL NOT LIKE 'a' || NULL"] {
+            let filter = filter(none);
+            let nulls = |predicate: &Predicate| match predicate {
+                Predicate::IsNull { column, negated } => (*column, *negated),
+                other => panic!("{none}: {other:?}"),
+            };
+            let [null, present] = [nulls(&filter[0]), nulls(&filter[1])];
+            assert_eq!((null.0, null.1, present.1), (present.0, false, true));
+        }
+        for pattern in [
+            "URL LIKE Title",
+            "URL LIKE 'a!' ESCAPE '!'",
+            "URL LIKE 'a' ESCAPE 'bc'",
+        ] {
+            let sql = format!("SELECT COUNT(*) FROM hits WHERE {pattern}");
+            assert!(plan(&sql).is_err(), "{pattern}");
+        }
+    }
+
+    /// Text functions the scan does not compute are refused as planned, wherever a query names
+    /// one.
     #[test]
     fn other_text_functions_are_refused() {
         for call in [
-            "left(URL, 2)",
-            "right(URL, 2)",
-            "strpos(URL, 'a')",
-            "instr(URL, 'a')",
+            "left(URL, -2)",
+            "right(URL, 100000)",
+            "strpos(URL, Title)",
             "reverse(URL)",
             "lpad(URL, 8, '*')",
             "rpad(URL, 8, '*')",
             "length_grapheme(URL)",
             "octet_length(URL)",
-            "ltrim(URL)",
+            "ltrim(URL, 'a')",
             "split_part(URL, '/', 3)",
             "regexp_extract(URL, '.', 0)",
-            "concat(URL, 'a')",
+            "concat_ws(Title, URL, 'a')",
         ] {
             for sql in [
                 format!("SELECT {call} AS k, COUNT(*) FROM hits GROUP BY k"),

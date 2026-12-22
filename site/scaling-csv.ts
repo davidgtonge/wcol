@@ -27,10 +27,15 @@ type MatrixRecord = {
   readonly correctness: string | null;
   readonly cold_ms: number | null;
   readonly hot_runs_ms: readonly (number | null)[];
+  readonly startup_ms: number | null;
+  readonly peak_anon_bytes: number;
+  readonly spill_peak_bytes: number;
   readonly disturbed: boolean;
 };
 
-const HEADER = "date,engine,version,machine,cores,memory_mib,budget_mib,query,status,answer,try1_ms,try2_ms,try3_ms,disturbed";
+/** `startup_ms` is the engine's at the row's cores and memory, the same for every query.
+ * `peak_memory_mib` is the engine's own memory, without the file cache. */
+const HEADER = "date,engine,version,machine,cores,memory_mib,budget_mib,query,status,answer,try1_ms,try2_ms,try3_ms,startup_ms,peak_memory_mib,peak_spill_mib,disturbed";
 const ENGINES = ["wcol", "duckdb", "clickhouse"];
 const MIB = 2 ** 20;
 
@@ -64,7 +69,9 @@ const row = (r: MatrixRecord) =>
     `Q${r.query}`,
     r.status,
     r.correctness ?? "",
-    ...[r.cold_ms, ...r.hot_runs_ms].map((ms) => ms ?? ""),
+    ...[r.cold_ms, ...r.hot_runs_ms, r.startup_ms].map((ms) => ms ?? ""),
+    Math.round(r.peak_anon_bytes / MIB),
+    Math.round(r.spill_peak_bytes / MIB),
     r.disturbed,
   ].join(",");
 

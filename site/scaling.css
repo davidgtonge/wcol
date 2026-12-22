@@ -29,6 +29,7 @@
 
 /* Two panels a row where they fit, one on a phone. */
 .panels { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 19rem), 1fr)); gap: 1.75rem 1.5rem; }
+.panels p { margin: 0; align-self: center; }
 .panels svg { display: block; width: 100%; overflow: visible; }
 .panels text { font: 11px var(--sans); fill: var(--muted); font-variant-numeric: tabular-nums; }
 .panels .title { font-size: 13px; font-weight: 600; fill: var(--ink); }
@@ -44,6 +45,7 @@
 .solid { fill: var(--engine); }
 .panels svg[role="group"] .solid { stroke: var(--bg); stroke-width: 1.5; paint-order: stroke; }
 .hollow { fill: var(--bg); stroke: var(--engine); stroke-width: 1.5; }
+.range { fill: none; stroke: var(--ink); stroke-width: 1.5; }
 .missing { fill: none; stroke: var(--muted); stroke-opacity: 0.5; }
 
 .readout { outline: none; }

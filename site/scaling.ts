@@ -16,6 +16,8 @@ type Answer = {
   readonly failure: string | null;
   /** The faster of the second and third tries. */
   readonly ms: number;
+  /** The first try, with the file out of the cache. */
+  readonly coldMs: number;
 };
 
 /** One engine at one number of cores and one memory limit. */
@@ -30,13 +32,15 @@ type Cell = {
   readonly answers: readonly Answer[];
   /** How many of the queries it answered. */
   readonly finished: number;
-  /** `null` unless it answered them all. */
+  /** The total of the queries' times, and of their first tries: `null` unless it answered them all. */
   readonly seconds: number | null;
+  readonly coldSeconds: number | null;
+  readonly startupMs: number;
 };
 
 export type Grid = { readonly machine: string; readonly cells: readonly Cell[] };
 
-type Column = "date" | "engine" | "version" | "machine" | "cores" | "memory_mib" | "budget_mib" | "query" | "status" | "try2_ms" | "try3_ms";
+type Column = "date" | "engine" | "version" | "machine" | "cores" | "memory_mib" | "budget_mib" | "query" | "status" | "try1_ms" | "try2_ms" | "try3_ms" | "startup_ms";
 
 /** An `incorrect_answer` is an answer all the same: the page names the one there is. */
 const FAILURE: Readonly<Record<string, string | null>> = {
@@ -51,7 +55,7 @@ const FAILURE: Readonly<Record<string, string | null>> = {
 function answerOf(row: Record<Column, string>): Answer {
   const failure = FAILURE[row.status];
   if (failure === undefined) throw new Error(`${row.query}: unknown status ${row.status}`);
-  return { query: row.query, failure, ms: Math.min(Number(row.try2_ms), Number(row.try3_ms)) };
+  return { query: row.query, failure, ms: Math.min(Number(row.try2_ms), Number(row.try3_ms)), coldMs: Number(row.try1_ms) };
 }
 
 export function readGrid(file: string): Grid {
@@ -59,9 +63,10 @@ export function readGrid(file: string): Grid {
   const cellOf = (row: Record<Column, string>) => `${row.engine} ${row.cores} ${row.memory_mib}`;
   const cells = [...new Set(rows.map(cellOf))].map((cell): Cell => {
     const group = rows.filter((row) => cellOf(row) === cell);
-    const { engine, version, cores, memory_mib, budget_mib } = group[0]!;
+    const { engine, version, cores, memory_mib, budget_mib, startup_ms } = group[0]!;
     const answers = group.map(answerOf);
     const finished = answers.filter((answer) => answer.failure === null).length;
+    const total = (of: (answer: Answer) => number) => (finished === answers.length ? answers.reduce((sum, answer) => sum + of(answer), 0) / 1000 : null);
     return {
       engine: engine as Engine,
       version,
@@ -71,7 +76,9 @@ export function readGrid(file: string): Grid {
       budgetMib: Number(budget_mib),
       answers,
       finished,
-      seconds: finished === answers.length ? answers.reduce((sum, answer) => sum + answer.ms, 0) / 1000 : null,
+      seconds: total((answer) => answer.ms),
+      coldSeconds: total((answer) => answer.coldMs),
+      startupMs: Number(startup_ms),
     };
   });
   return { machine: rows[0]!.machine, cells };
@@ -80,11 +87,17 @@ export function readGrid(file: string): Grid {
 const memoryName = (mib: number) => (mib < 1024 ? `${mib} MiB` : `${mib / 1024} GiB`);
 const coresName = (cores: number) => `${cores} core${cores === 1 ? "" : "s"}`;
 const distinct = (values: readonly number[]) => [...new Set(values)].sort((a, b) => a - b);
-/** A cell's result as text: its total time, or how many queries it finished. */
-const resultText = (cell: Cell) => (cell.seconds === null ? `${cell.finished} of ${cell.answers.length}` : `${cell.seconds.toFixed(1)} s`);
+const middleOf = (values: readonly number[]) => [...values].sort((a, b) => a - b)[Math.floor(values.length / 2)]!;
+/** One of a cell's totals as text, or how many queries it finished. */
+const totalText = (cell: Cell, seconds: number | null) => (seconds === null ? `${cell.finished} of ${cell.answers.length}` : `${seconds.toFixed(1)} s`);
+const resultText = (cell: Cell) => totalText(cell, cell.seconds);
+const lookOf = (cell: Cell): Look => (cell.finished === cell.answers.length ? "solid" : "hollow");
+
+/** Hollow: the engine did not finish every query. */
+type Look = "solid" | "hollow";
 
 /** An engine's mark: each has its own shape as well as its colour. */
-function mark(engine: Engine, x: number, y: number, look: "solid" | "hollow"): string {
+function mark(engine: Engine, x: number, y: number, look: Look): string {
   const r = 4.5;
   const shape = {
     wcol: `<circle cx="${x}" cy="${y}" r="${r}"`,
@@ -114,6 +127,22 @@ function spread(positions: readonly number[], gap: number): number[] {
 
 /** Every panel is drawn at a phone's width, in the same units, so that text is one size. */
 const WIDTH = 340;
+const BOX = 146;
+
+/** One engine's number in a chart. */
+type Item = { readonly engine: Engine; readonly look: Look; readonly text: string };
+
+/** Exact numbers, shown with `guide` while `hit` is pointed at or tapped: styles alone do it (scaling.css). */
+function readout(label: string, title: string, items: readonly Item[], hit: { readonly x: number; readonly y: number; readonly width: number; readonly height: number }, guide: string, box: { readonly x: number; readonly y: number }): string {
+  const rows = items.map(({ engine, look, text }, i) => {
+    const y = box.y + 32 + i * 17;
+    return `${mark(engine, box.x + 13, y, look)}<text x="${box.x + 23}" y="${y + 4}">${NAME[engine]}</text><text class="value" x="${box.x + BOX - 8}" y="${y + 4}" text-anchor="end">${text}</text>`;
+  });
+  return `<g class="readout" tabindex="-1" role="img" aria-label="${label}, ${title}: ${items.map((item) => `${NAME[item.engine]} ${item.text}`).join(", ")}">
+<rect class="hit" x="${hit.x}" y="${hit.y}" width="${hit.width}" height="${hit.height}"/>
+<g class="shown">${guide}<rect x="${box.x}" y="${box.y}" width="${BOX}" height="${26 + items.length * 17}" rx="4"/><text class="value" x="${box.x + 8}" y="${box.y + 16}">${title}</text>${rows.join("")}</g>
+</g>`;
+}
 
 /** What a line chart's horizontal axis shows. */
 type Axis = { readonly label: string; readonly of: (cell: Cell) => number; readonly ticks: readonly number[]; readonly tick: (value: number) => string; readonly name: (value: number) => string };
@@ -145,23 +174,73 @@ ${points.map((point) => mark(engine, point.x, point.y, "solid")).join("")}
 <text class="end" x="${end.x + 10}" y="${labels[i]! + 3.5}">${NAME[engine]} <tspan>${end.seconds.toFixed(0)} s</tspan></text>`;
   });
   const failed = unfinished.map((cell) => mark(cell.engine, x(axis.of(cell)) + (ENGINES.indexOf(cell.engine) - 1) * 10, 43, "hollow"));
-  // Pointing at a column, or tapping it, shows its numbers: styles alone do it (scaling.css).
   const step = (right - left) / axis.ticks.length;
   const readouts = distinct(cells.map(axis.of)).map((value) => {
-    const here = ENGINES.flatMap((engine) => cells.filter((cell) => cell.engine === engine && axis.of(cell) === value));
-    const [at, boxWidth] = [x(value), 146];
-    const boxLeft = at + 10 + boxWidth > WIDTH ? at - 10 - boxWidth : at + 10;
-    const rows = here.map((cell, i) => `${mark(cell.engine, boxLeft + 13, top + 36 + i * 17, cell.seconds === null ? "hollow" : "solid")}<text x="${boxLeft + 23}" y="${top + 40 + i * 17}">${NAME[cell.engine]}</text><text class="value" x="${boxLeft + boxWidth - 8}" y="${top + 40 + i * 17}" text-anchor="end">${resultText(cell)}</text>`);
-    return `<g class="readout" tabindex="-1" role="img" aria-label="${title}, ${axis.name(value)}: ${here.map((cell) => `${NAME[cell.engine]} ${resultText(cell)}`).join(", ")}">
-<rect class="hit" x="${at - step / 2}" y="${top - 26}" width="${step}" height="${bottom - top + 50}"/>
-<g class="shown"><line x1="${at}" x2="${at}" y1="${top}" y2="${bottom}"/><rect x="${boxLeft}" y="${top + 4}" width="${boxWidth}" height="${26 + here.length * 17}" rx="4"/><text class="value" x="${boxLeft + 8}" y="${top + 20}">${axis.name(value)}</text>${rows.join("")}</g>
-</g>`;
+    const items = ENGINES.flatMap((engine) => cells.filter((cell) => cell.engine === engine && axis.of(cell) === value)).map((cell): Item => ({ engine: cell.engine, look: lookOf(cell), text: resultText(cell) }));
+    const at = x(value);
+    return readout(title, axis.name(value), items, { x: at - step / 2, y: top - 26, width: step, height: bottom - top + 50 }, `<line x1="${at}" x2="${at}" y1="${top}" y2="${bottom}"/>`, { x: at + 10 + BOX > WIDTH ? at - 10 - BOX : at + 10, y: top + 4 });
   });
   return `<svg viewBox="0 0 ${WIDTH} ${bottom + 36}" role="group" aria-label="${title}">
 <text class="title" x="0" y="11">${title}</text>
 ${[strip, ...grid, ...ticks, ...marks, ...failed].join("\n")}
 <text x="${left}" y="${bottom + 34}">${axis.label}</text>
 ${readouts.join("\n")}
+</svg>`;
+}
+
+/** A configuration and its engines' values: `null` where an engine has none. */
+type Row = { readonly cores: number; readonly memoryMib: number; readonly items: readonly (Item & { readonly value: number | null })[] };
+type Scale = { readonly range: readonly [number, number]; readonly ticks: readonly number[]; readonly tick: (value: number) => string };
+
+/** A row a configuration, its engines' marks along one log scale. An engine without a value is a hollow mark in a column of its own. */
+function rowsPanel(title: string, rows: readonly Row[], { range: [least, most], ticks, tick }: Scale): string {
+  const unfinished = rows.some((row) => row.items.some((item) => item.value === null));
+  const [left, right, top, rowHeight] = [94, WIDTH - (unfinished ? 62 : 14), unfinished ? 44 : 26, 22];
+  const x = (value: number) => Math.round((left + (Math.log2(value / least) / Math.log2(most / least)) * (right - left)) * 10) / 10;
+  const groups = distinct(rows.map((row) => row.cores));
+  const placed = rows.map((row, i) => ({ ...row, name: `${coresName(row.cores)}, ${memoryName(row.memoryMib)}`, y: top + 12 + i * rowHeight + groups.indexOf(row.cores) * 8 }));
+  const bottom = placed.at(-1)!.y + 12;
+  const grid = ticks.map((value) => `<line class="grid" x1="${x(value)}" x2="${x(value)}" y1="${top}" y2="${bottom}"/><text x="${x(value)}" y="${bottom + 14}" text-anchor="middle">${tick(value)}</text>`);
+  const marks = placed.map(({ name, y, items }) => {
+    const done = items.flatMap((item) => (item.value === null ? [] : [{ ...item, x: x(item.value) }]));
+    // Marks that would cover one another move apart, up and down.
+    const crowded = done.some((one) => done.some((other) => one !== other && Math.abs(one.x - other.x) < 9));
+    const lane = (engine: Engine) => ENGINES.indexOf(engine) - 1;
+    return [
+      `<text x="0" y="${y + 4}">${name}</text><line class="grid" x1="${left}" x2="${right}" y1="${y}" y2="${y}"/>`,
+      ...done.map((item) => mark(item.engine, item.x, y + (crowded ? lane(item.engine) * 4 : 0), item.look)),
+      ...items.filter((item) => item.value === null).map((item) => mark(item.engine, WIDTH - 20 + lane(item.engine) * 13, y, "hollow")),
+    ].join("");
+  });
+  const readouts = placed.map(({ name, y, items }) => {
+    const height = 26 + items.length * 17;
+    const guide = `<line x1="${left}" x2="${right}" y1="${y}" y2="${y}"/>`;
+    return readout(title, name, items, { x: 0, y: y - rowHeight / 2, width: WIDTH, height: rowHeight }, guide, { x: left + 40, y: y + 12 + height > bottom ? y - 12 - height : y + 12 });
+  });
+  return `<svg viewBox="0 0 ${WIDTH} ${bottom + 18}" role="group" aria-label="${title}">
+<text class="title" x="0" y="11">${title}</text>
+${unfinished ? `<text x="${WIDTH}" y="25" text-anchor="end">Did not</text><text x="${WIDTH}" y="38" text-anchor="end">finish all</text>` : ""}
+${[...grid, ...marks, ...readouts].join("\n")}
+</svg>`;
+}
+
+/** Each engine's startup: a bar to the middle of its configurations' times, and a line from the least to the most. */
+function startupPanel(cells: readonly Cell[]): string {
+  const [left, right, top, rowHeight] = [66, WIDTH - 52, 22, 26];
+  const most = Math.max(...cells.map((cell) => cell.startupMs));
+  const x = (ms: number) => Math.round((left + (ms / most) * (right - left)) * 10) / 10;
+  const rows = ENGINES.map((engine, i) => {
+    const times = cells.filter((cell) => cell.engine === engine).map((cell) => cell.startupMs);
+    const [low, middle, high, y] = [Math.min(...times), middleOf(times), Math.max(...times), top + i * rowHeight + 9];
+    return {
+      label: `${NAME[engine]} ${middle.toFixed(0)} ms, from ${low.toFixed(0)} to ${high.toFixed(0)}`,
+      drawn: `<text x="0" y="${y + 4}">${NAME[engine]}</text><rect class="${engine} solid" x="${left}" y="${y - 7}" width="${(x(middle) - left).toFixed(1)}" height="14"/>
+<path class="range" d="M${x(low)} ${y}H${x(high)}M${x(low)} ${y - 4}V${y + 4}M${x(high)} ${y - 4}V${y + 4}"/><text class="value" x="${x(high) + 8}" y="${y + 4}">${middle.toFixed(0)} ms</text>`,
+    };
+  });
+  return `<svg viewBox="0 0 ${WIDTH} ${top + rows.length * rowHeight}" role="img" aria-label="Time to start. ${rows.map((row) => row.label).join("; ")}">
+<text class="title" x="0" y="11">Time to start</text>
+${rows.map((row) => row.drawn).join("\n")}
 </svg>`;
 }
 
@@ -260,8 +339,7 @@ export function scaling({ machine, cells }: Grid): string {
     return cell;
   };
   const seconds = (engine: Engine, cores: number, memoryMib: number) => `${cellAt(engine, cores, memoryMib).seconds!.toFixed(0)}&nbsp;s`;
-  /** How many times as fast an engine is on 6 cores as on `from`. */
-  const speedup = (engine: Engine, memoryMib: number, from: number) => (cellAt(engine, from, memoryMib).seconds! / cellAt(engine, 6, memoryMib).seconds!).toFixed(1);
+  const startup = (engine: Engine) => `${middleOf(cells.filter((cell) => cell.engine === engine).map((cell) => cell.startupMs)).toFixed(0)}&nbsp;ms`;
   const wcol = cells.filter((cell) => cell.engine === "wcol");
   const allCores = distinct(cells.map((cell) => cell.cores));
   const totals = cells.flatMap((cell) => cell.seconds ?? []);
@@ -278,10 +356,25 @@ export function scaling({ machine, cells }: Grid): string {
     finishedPanel(cores, failingLimits, cells.filter((cell) => cell.cores === cores && failingLimits.includes(cell.memoryMib))),
   );
 
-  const totalsTable = table(
-    ["Cores", "Memory", ...ENGINES.map((engine) => NAME[engine])],
-    wcol.map(({ cores, memoryMib }) => [`${cores}`, memoryName(memoryMib), ...ENGINES.map((engine) => resultText(cellAt(engine, cores, memoryMib)))]),
-  );
+  /** A row a configuration, with one of the cells' numbers for each engine. */
+  const byConfiguration = (text: (cell: Cell) => string) =>
+    table(
+      ["Cores", "Memory", ...ENGINES.map((engine) => NAME[engine])],
+      wcol.map(({ cores, memoryMib }) => [`${cores}`, memoryName(memoryMib), ...ENGINES.map((engine) => text(cellAt(engine, cores, memoryMib)))]),
+    );
+  const coldRows = wcol.map(({ cores, memoryMib }): Row => ({
+    cores,
+    memoryMib,
+    items: ENGINES.map((engine) => cellAt(engine, cores, memoryMib)).map((cell) => ({ engine: cell.engine, look: lookOf(cell), text: totalText(cell, cell.coldSeconds), value: cell.coldSeconds })),
+  }));
+  const coldTotals = cells.flatMap((cell) => cell.coldSeconds ?? []);
+  const coldScale: Scale = { range: [Math.min(...coldTotals) * 0.9, Math.max(...coldTotals) * 1.05], ticks: [30, 60, 120, 240], tick: (value) => `${value} s` };
+  const coldPanels = [[1, 2], [4, 6]].map((some) => rowsPanel(`${listed(some.map(String))} cores`, coldRows.filter((row) => some.includes(row.cores)), coldScale));
+  const coldTotalsAt = ({ cores, memoryMib }: Cell) => ENGINES.flatMap((engine) => cellAt(engine, cores, memoryMib).coldSeconds ?? []);
+  const alone = (cell: Cell) => coldTotalsAt(cell).length === 1;
+  const [wcolLowest, clickhouseLowest] = (["wcol", "clickhouse"] as const).map((engine) =>
+    cells.filter((cell) => cell.engine === engine && cell.coldSeconds !== null && cell.coldSeconds === Math.min(...coldTotalsAt(cell))),
+  ) as [Cell[], Cell[]];
   const failuresTable = table(
     ["Cores", "Memory", "Engine", "Queries it did not finish"],
     failing.map((cell) => {
@@ -302,6 +395,7 @@ export function scaling({ machine, cells }: Grid): string {
 <h1>Scaling</h1>
 <p>How long do ClickBench's 43 queries take as an engine gets more memory and more cores, and which engines still finish when it has little? We ran WCOL, DuckDB and ClickHouse on one machine, under the same limits.</p>
 <p>With plenty of memory, ClickHouse is the fastest. On 6 cores with 32 GiB it took ${seconds("clickhouse", 6, 32768)}, WCOL ${seconds("wcol", 6, 32768)} and DuckDB ${seconds("duckdb", 6, 32768)}. With less memory, WCOL slows down the least. On 6 cores with 2 GiB it took ${seconds("wcol", 6, 2048)}, ClickHouse ${seconds("clickhouse", 6, 2048)} and DuckDB ${seconds("duckdb", 6, 2048)}.</p>
+<p>These numbers are from ${daysOf(cells)}, with an older build of WCOL. We will measure all three again and replace them.</p>
 ${legend}
 
 <h2>More memory</h2>
@@ -314,17 +408,8 @@ ${memoryPanels.join("\n")}
 <details>
 <summary>The numbers in a table</summary>
 <p>Total time, or how many of the 43 queries the engine finished:</p>
-${totalsTable}
+${byConfiguration(resultText)}
 </details>
-
-<h2>More cores</h2>
-<figure>
-<div class="panels">
-${corePanels.join("\n")}
-</div>
-<figcaption>The same totals by number of cores, with 2 GiB and with 4 GiB. Memory stays the same as cores are added, so each core has less of it.</figcaption>
-</figure>
-<p>With 2 GiB, going from 1 core to 6 made WCOL ${speedup("wcol", 2048, 1)} times as fast, DuckDB ${speedup("duckdb", 2048, 1)} and ClickHouse ${speedup("clickhouse", 2048, 1)}. With 32 GiB the order is different: going from 4 cores to 6 made DuckDB ${speedup("duckdb", 32768, 4)} times as fast, ClickHouse ${speedup("clickhouse", 32768, 4)} and WCOL ${speedup("wcol", 32768, 4)}.</p>
 
 <h2>Little memory</h2>
 <figure>
@@ -338,6 +423,38 @@ ${finishedPanels.join("\n")}
 <summary>Which queries failed, and why</summary>
 ${failuresTable}
 </details>
+
+<h2>Startup and cold queries</h2>
+<figure>
+<div class="panels">
+${startupPanel(cells)}
+<p>WCOL starts and answers a small query in ${startup("wcol")}, and DuckDB in ${startup("duckdb")}. ClickHouse is a server, and it takes ${startup("clickhouse")} until it answers. That happens once, not for every query.</p>
+</div>
+<figcaption>The middle time of the ${wcol.length} configurations, with nothing in the file cache. The thin line goes from the shortest to the longest.</figcaption>
+</figure>
+<figure>
+<div class="panels">
+${coldPanels.join("\n")}
+</div>
+<figcaption>Total time for the 43 queries run cold: the first try of each, with the data file not yet in memory. Further left is faster. A hollow mark is an engine that did not finish every query, so it has no total.</figcaption>
+</figure>
+<p>WCOL had the lowest cold total in ${wcolLowest.length} of the ${wcol.length} configurations. In ${wcolLowest.filter(alone).length} of those it was the only engine to finish every query. ClickHouse had the lowest in ${clickhouseLowest.length}: ${configurations(clickhouseLowest)}.</p>
+<details>
+<summary>The numbers in a table</summary>
+<p>Time to start:</p>
+${byConfiguration((cell) => `${cell.startupMs.toFixed(0)} ms`)}
+<p>Total time for the first try, or how many of the 43 queries the engine finished:</p>
+${byConfiguration((cell) => totalText(cell, cell.coldSeconds))}
+</details>
+
+<h2>More cores</h2>
+<figure>
+<div class="panels">
+${corePanels.join("\n")}
+</div>
+<figcaption>The same totals by number of cores, with 2 GiB and with 4 GiB. Memory stays the same as cores are added, so each core has less of it.</figcaption>
+</figure>
+<p>The disk appears to have changed speed partway through these runs, which changes the time of a query that writes to it. Compare the engines at one number of cores, but not one number of cores with another.</p>
 
 <h2>Where WCOL is behind</h2>
 <p>ClickHouse's total was lower than WCOL's in ${clickhouseAhead.length} of the ${wcol.length} configurations: ${configurations(clickhouseAhead)}.</p>

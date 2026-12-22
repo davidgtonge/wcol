@@ -265,6 +265,10 @@ fail first at an end gone (`Slot::take_task`,
 `a_task_that_fails_to_open_fails_the_run_with_its_open_not_its_neighbours_echo`). Any other transition is a
 `BadTransition`, a scheduler bug, reported as `NativeError::Scheduler`.
 
+A panic in a task, as it opens, steps or ends (its sink's flush included), is that task's error
+(`threads.rs`, `caught`), and a thread the OS refuses, as a container's process limit does, is
+`NativeError::Host` (`start_threads`). Either way the run fails and its other threads leave.
+
 - **`wake` and `park` are pure,** and stay so whatever synchronises them.
 - **One mutex guards all scheduling state together,** with a `Condvar` for idle workers:
   - every task's run state;

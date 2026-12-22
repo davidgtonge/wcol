@@ -26,7 +26,7 @@ import path from "node:path";
 import { clickbenchQueries } from "./clickbench-catalog.ts";
 import { assert, ROOT } from "./harness.ts";
 
-const LOCK = "/Users/addmaple/sites/dtonge/wcol-phase6/data/bench.lock";
+const LOCK = path.join(ROOT, "data/bench.lock");
 const MAX_LOAD = 3;
 const MAX_RESIDENT = 6 * 2 ** 30;
 /** The brief's floor for free disk: spill goes to the temporary directory. */

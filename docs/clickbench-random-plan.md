@@ -86,14 +86,14 @@ Everything below is in the `random/` folder of `ClickHouse/ClickBench`. Pin comm
 
 ## Rules
 
-Read `/private/tmp/claude-501/s/184434821001/scratchpad/agents/RULES.md` and the repo's `AGENTS.md` before you start; they apply in full. In short:
+Read the repo's `AGENTS.md` before you start; it applies in full. In short:
 
-- **Where you work:** your own worktree `/Users/addmaple/sites/dtonge/wcol-challenger`.
+- **Where you work:** your own worktree.
   - Branch `clickbench-random` from `origin/clickbench-entry` for the entry files and `native_run` flags.
   - One branch from `origin/main` per engine fix.
-  - Never touch `/Users/addmaple/sites/dtonge/wcol` (the user's checkout) or `/Users/addmaple/sites/dtonge/wcol-cbentry` (#62's worktree).
+  - Never touch the user's checkout or another worktree.
   - Never `git stash`.
-- **Building:** every build and test goes through `/private/tmp/claude-501/s/184434821001/scratchpad/agents/slot.sh`.
+- **Building:** every build and test takes a build slot, as you were told outside this repo.
   - No local wall-clock timing.
   - Never run DuckDB or ClickHouse on full hits on the Mac. The 500k and 2M samples are fine.
 - **Commits and PRs:**
@@ -176,13 +176,13 @@ Each fix is its own small draft PR from `origin/main`, with a test.
 
 ## Step 4: rehearsal on the Hetzner box
 
-The user has approved this box (`ssh -o BatchMode=yes cursor-public`, as root) for benchmarking.
+The user has approved this box for benchmarking. How to reach it is not in this repo.
 
 **Its rules:**
 
-- It is shared: GitHub runners for `addmaple/turbo`, Docker build containers, and another Claude session. Never touch them.
-- Work only under `/root/wcol-bench/challenger`. Keep at least 10 GB free at all times, and never touch swap.
-- `/tmp` is tmpfs, so data and spill go under `/root/wcol-bench`.
+- It is shared. Never touch anything you did not start.
+- Work only in the folder you were given. Keep at least 10 GB free at all times, and never touch swap.
+- `/tmp` is tmpfs, so data and spill go in that folder.
 - There is no `node`; use `python3`, or copy results back to the Mac.
 - It has 6 cores (12 threads) and 62 GB. ClickHouse 26.12.2.9 is what `scripts/matrix/setup.sh` on branch `bench-matrix` pins, and `scripts/matrix/` there shows how earlier runs used cgroups v2 limits on this box. Reuse that, don't rebuild it.
 
@@ -208,7 +208,7 @@ The user has approved this box (`ssh -o BatchMode=yes cursor-public`, as root) f
 6. **Grade:** compute the level with `production.py`'s own `check()` on these results. Report:
    - crashes, restarts, timeouts, errors, wrong answers and unsupported queries, each with its query id and the reason;
    - the random gap, the standard gap and the widening.
-7. **Clean up:** remove the generated data and ClickHouse databases. Copy results and logs to `/private/tmp/claude-501/s/184434821001/scratchpad/challenger/` on the Mac.
+7. **Clean up:** remove the generated data and ClickHouse databases. Copy results and logs back to the Mac.
 
 If something crashes, fix it as in step 3 and rerun only the affected queries before the full rerun.
 

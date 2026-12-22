@@ -935,8 +935,8 @@ impl<'q, 'a> Columns<'q, 'a> {
 
     /// How column `id` prints: a table's as its type does; the start of a date or time as
     /// the TIMESTAMP DuckDB's `DATE_TRUNC` gives, in its input's unit or a DATE's seconds; a
-    /// TIMESTAMP cast to a DATE as that; a `CASE` as its values, which print alike but for an always NULL one; any other computed
-    /// column plain.
+    /// TIMESTAMP cast to a DATE as that; a `CASE` as its values, which print alike but for an
+    /// always NULL one; any other computed column plain.
     fn print(&self, id: u32) -> Print {
         if let Some(column) = self.table.get(id as usize) {
             return column.print;

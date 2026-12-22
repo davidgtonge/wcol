@@ -33,8 +33,7 @@
     "loc": "tsx scripts/loc.ts",
     "sync:diary": "tsx site/scripts/sync-diary.ts",
     "build:site": "tsx site/scripts/build-site.ts",
-    "build:site:full": "npm run build:site && npm run build:wasm && npm run build:browser && npm run build:site -- --playground",
-    "deploy:site": "npm run build:site:full && wrangler pages deploy site/dist --project-name=wcol"
+    "build:site:full": "npm run build:wasm && npm run build:browser && npm run build:site -- --playground"
   },
   "devDependencies": {
     "@duckdb/node-api": "^1.5.3-r.3",

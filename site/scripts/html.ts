@@ -21,6 +21,7 @@ export function page(title: string, path: string, body: string, opts?: { wide?: 
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>${escapeHtml(title)} · WCOL</title>
 <meta name="description" content="${escapeHtml(desc)}">
+<link rel="icon" href="data:,">
 <link rel="stylesheet" href="/assets/site.css">
 </head>
 <body>

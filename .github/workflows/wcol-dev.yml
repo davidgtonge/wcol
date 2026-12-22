@@ -1,7 +1,8 @@
 name: wcol.dev
 
-# Run by hand only until the Cloudflare Pages project, the wcol.dev domain and the
-# CLOUDFLARE_API_TOKEN / CLOUDFLARE_ACCOUNT_ID secrets exist.
+# The same site on Cloudflare Pages, instead of GitHub Pages (pages.yml). By hand only: it needs
+# a Pages project named `wcol` and the CLOUDFLARE_API_TOKEN / CLOUDFLARE_ACCOUNT_ID secrets,
+# none of which exist yet.
 on:
   workflow_dispatch:
 
@@ -28,6 +29,12 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y binaryen
       - name: Wasm, browser, static site
         run: npm run build:wasm && npm run build:browser && npm run build:site -- --playground
+      # Cloudflare Pages refuses files over 25 MiB; the playground's sample is 57 MiB.
+      - name: Playground sample from GitHub
+        run: |
+          sample=playground/app/data/hits_subset_500k.parquet
+          rm "site/dist/$sample"
+          echo "/$sample https://raw.githubusercontent.com/davidgtonge/wcol/main/data/hits_subset_500k.parquet 302" > site/dist/_redirects
       - name: Cloudflare Pages
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}

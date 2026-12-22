@@ -67,7 +67,7 @@ ui.drop.addEventListener("drop", (event) => {
 });
 ui.url.addEventListener("input", () => useUrl(ui.url.value.trim()));
 ui.sample.addEventListener("click", () => {
-  ui.url.value = "/data/hits_subset_500k.parquet";
+  ui.url.value = "data/hits_subset_500k.parquet";
   useUrl(ui.url.value);
 });
 ui.run.addEventListener("click", () => void run());

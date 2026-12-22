@@ -1,5 +1,6 @@
 /**
- * Local soak: 100×100 stream pool with late attach + slow egress, then multi-spill hash job.
+ * Local soak: the most inputs and outputs a plan gives a pool, attached late and read slowly,
+ * then a multi-spill hash job.
  */
 import fs from "node:fs";
 import os from "node:os";
@@ -11,8 +12,9 @@ import { planJob, readParquetFooter, resultJson } from "../src/runtime/coordinat
 import { runLocalGraph } from "./helpers/in-process.ts";
 import { instantiateCoordinatorWasm, instantiateNodeWasm } from "../src/runtime/host/wasm-node.ts";
 import { createMemoryR2SpillBucket } from "./helpers/memory-r2-spill-bucket.ts";
-import { createStreamPool } from "../src/runtime/host/stream-pool.ts";
-import { streamFromBytes } from "../src/runtime/host/pool-streams.ts";
+import { concatBytes } from "../src/runtime/host/bytes.ts";
+import { openTask, planTasks, scanStreams } from "./helpers/planned-tasks.ts";
+import { chunksOf, readableFrom } from "./helpers/streams.ts";
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
@@ -21,46 +23,46 @@ function heapMb(): number {
 }
 
 describe("stream pool local stress", { concurrency: 1 }, () => {
-  it("100 attachInput ports with staggered arrival and slow egress", { timeout: 120_000 }, async () => {
-    const wasm = await instantiateNodeWasm();
-    const ports = 100;
+  it("100 inputs attached at intervals, and an output read slowly", { timeout: 120_000 }, async (t) => {
+    const scans = 100;
+    const scanRows = 2048;
+    const planned = await planTasks(t, { columns: "i::BIGINT AS k", scans, scanRows, sql: "SELECT k FROM t" });
+    const streams = await scanStreams(planned);
     const heapBefore = heapMb();
-    const pool = createStreamPool({
-      inputs: ports,
-      inputSize: 64,
-      outputs: ports,
-      outputSize: 64,
-      wasm,
-      echo: true,
-      yieldToEventLoop: () => sleep(0),
-    });
-
-    const outputDone = pool.outputStreams.map(async (stream, port) => {
-      await sleep(port % 7);
-      const reader = stream.getReader();
-      let bytes = 0;
-      for (;;) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        bytes += value.byteLength;
-        if (port % 3 === 0) await sleep(0);
-      }
-      return bytes;
-    });
-
-    for (let port = 0; port < ports; port++) {
-      if (port % 11 === 0) await sleep(0);
-      pool.attachInput(port, streamFromBytes(new Uint8Array([port & 0xff])));
+    const pool = await openTask(planned.root, { inputs: scans, outputs: 1 }, planned.readAt, () => sleep(0));
+    const output = chunksOf(pool.outputStreams[0]!, 1);
+    for (const [port, chunks] of streams.entries()) {
+      if (port % 11 === 0) await sleep(1);
+      pool.attachInput(port, readableFrom(chunks));
     }
-
-    const [, ...counts] = await Promise.all([pool.finished, ...outputDone]);
-    assert.ok(counts.every((n) => n === 1), "each echo port should return one byte");
-    pool.close();
+    const [, chunks] = await Promise.all([pool.finished, output]);
+    await pool.close();
     const heapAfter = heapMb();
-    assert.ok(
-      heapAfter - heapBefore < 64,
-      `heap grew ${(heapAfter - heapBefore).toFixed(1)} MiB during 100×100 echo soak`,
-    );
+    assert.equal(planned.rowsOf(concatBytes(chunks)).length, scans * scanRows);
+    assert.ok(heapAfter - heapBefore < 64, `heap grew ${(heapAfter - heapBefore).toFixed(1)} MiB over 100 inputs`);
+  });
+
+  it("64 outputs, each read late and slowly", { timeout: 120_000 }, async (t) => {
+    const outputs = 64;
+    // Groups enough that every port fills its slot more than once.
+    const planned = await planTasks(t, {
+      columns: "hash(i)::VARCHAR AS k",
+      scans: 2,
+      scanRows: 256 * 2048,
+      sql: "SELECT k, COUNT(*) AS c FROM t GROUP BY k",
+      hashReducers: outputs,
+    });
+    const heapBefore = heapMb();
+    const pool = await openTask(planned.scans[0]!, { inputs: 0, outputs }, planned.readAt, () => sleep(0));
+    const ports = pool.outputStreams.map(async (stream, port) => {
+      await sleep(port % 7);
+      return (await chunksOf(stream, port % 3)).length;
+    });
+    const [, ...chunks] = await Promise.all([pool.finished, ...ports]);
+    await pool.close();
+    const heapAfter = heapMb();
+    assert.ok(chunks.every((n) => n > 1), `each port sends more than a slot: ${chunks.join(" ")}`);
+    assert.ok(heapAfter - heapBefore < 64, `heap grew ${(heapAfter - heapBefore).toFixed(1)} MiB over 64 outputs`);
   });
 
   it("hash group-by with R2 spill uses streaming upload without huge JS buffers", { timeout: 300_000 }, async (t) => {

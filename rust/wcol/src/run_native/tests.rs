@@ -1,12 +1,67 @@
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 
+use wcol_data::{OwnedWcolBatch, RowBatchWcsEgress};
+use wcol_exec::tasks::finalise::{encode_finalise_program, FinaliseInput, FinaliseProgram};
+
 use super::*;
 
-/// Every slot in these tests: an edge's two buffers are this size.
-const SLOT: u32 = 64;
+/// Every slot in these tests, an edge's two buffers among them: a row frame of one value and
+/// its stream's end fit, two row frames do not.
+pub(super) const SLOT: u32 = 128;
 
-fn echo(id: u32, sink: bool) -> Task<Vec<u8>> {
-    let session = StreamPoolSession::open_echo(1, 1, SLOT, SLOT).unwrap();
+/// A session of a small real program, a row finaliser with no steps: the row frames that
+/// arrive on its input port leave on output port 0, then the stream's end.
+pub(super) fn passing_rows(output_ports: u32) -> StreamPoolSession {
+    let program = encode_finalise_program(&FinaliseProgram {
+        producer_count: 1,
+        input: FinaliseInput::Rows,
+        catalog: Vec::new(),
+        group_by: Vec::new(),
+        aggregates: Vec::new(),
+        computed: Vec::new(),
+        steps: Vec::new(),
+    });
+    StreamPoolSession::open_graph(&program, 1, output_ports, SLOT, SLOT, 1, RunParts::Any).unwrap()
+}
+
+/// A stream of rows, one value each: a frame for each of `values`, its last with the stream's
+/// end after it.
+pub(super) fn row_stream(values: std::ops::Range<i64>) -> Vec<Vec<u8>> {
+    let last = values.end - 1;
+    let mut egress = RowBatchWcsEgress::with_frame_bytes(SLOT as usize);
+    values
+        .map(|value| {
+            let mut batch = OwnedWcolBatch::empty();
+            batch.push_i64_column(0, vec![value], vec![1]);
+            batch.set_row_count(1).unwrap();
+            egress.push_batch(batch).unwrap();
+            if value == last {
+                egress.push_end().unwrap();
+            }
+            egress.drain_to_vec().unwrap()
+        })
+        .collect()
+}
+
+/// Write `bytes` into a session's free input slot and commit them.
+pub(super) fn feed(session: &mut StreamPoolSession, bytes: &[u8]) {
+    assert!(bytes.len() <= SLOT as usize && session.input_free(0) == 1);
+    // SAFETY: a free input slot has `SLOT` writable bytes until `input_commit`.
+    unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), session.input_ptr(0), bytes.len()) };
+    session.input_commit(0, bytes.len() as u32).unwrap();
+}
+
+/// Feed a session the last of its stream and end its input: it has read the bytes, and writes
+/// them with its own stream's end, in one slot, when it next steps.
+pub(super) fn feed_last(session: &mut StreamPoolSession, bytes: &[u8]) {
+    feed(session, bytes);
+    // An input slot takes its end only once its bytes are read.
+    session.step(1);
+    session.input_end(0).unwrap();
+}
+
+/// A task that passes its rows on.
+fn passing(id: u32, sink: bool) -> Task<Vec<u8>> {
     let ports = TaskPorts {
         inputs: 1,
         outputs: 1,
@@ -15,7 +70,7 @@ fn echo(id: u32, sink: bool) -> Task<Vec<u8>> {
     };
     Task {
         id,
-        session,
+        session: passing_rows(1),
         ports,
         outs: Vec::new(),
         ins: Vec::new(),
@@ -25,18 +80,17 @@ fn echo(id: u32, sink: bool) -> Task<Vec<u8>> {
     }
 }
 
-/// An echo task whose own input, fed by no edge, held `bytes` and has ended: it writes them.
+/// A passing task whose own input, fed by no edge, held `bytes`, a whole stream, and has
+/// ended: it writes them.
 fn fed(id: u32, bytes: &[u8]) -> Task<Vec<u8>> {
-    let mut task = echo(id, false);
-    let session = &mut task.session;
-    // SAFETY: a free input slot has `SLOT` writable bytes until `input_commit`.
-    let at = session.input_ptr(0);
-    unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), at, bytes.len()) };
-    session.input_commit(0, bytes.len() as u32).unwrap();
-    // An input slot takes its end only once its bytes are read.
-    session.step(STEP_WORK);
-    session.input_end(0).unwrap();
+    let mut task = passing(id, false);
+    feed_last(&mut task.session, bytes);
     task
+}
+
+/// A stream of one row, whole.
+fn one_row() -> Vec<u8> {
+    row_stream(7..8).concat()
 }
 
 /// Task 0 feeding task 1 on one edge, both open already.
@@ -75,7 +129,7 @@ fn unbounded(tasks: usize) -> Pool {
 fn a_stalled_graph_fails_with_each_tasks_wait() {
     for (name, run) in executors() {
         // The producer's own input is fed by no edge, so it never ends.
-        let tasks = chain(echo(1, false), echo(2, true));
+        let tasks = chain(passing(1, false), passing(2, true));
         assert_eq!(
             run(tasks),
             Err(NativeError::Stalled {
@@ -85,7 +139,7 @@ fn a_stalled_graph_fails_with_each_tasks_wait() {
         );
 
         // The consumer's output goes nowhere: it fills it, and waits.
-        let tasks = chain(fed(1, &[7; 10]), echo(2, false));
+        let tasks = chain(fed(1, &one_row()), passing(2, false));
         assert_eq!(
             run(tasks),
             Err(NativeError::Stalled {
@@ -99,7 +153,7 @@ fn a_stalled_graph_fails_with_each_tasks_wait() {
 /// Task 0, whose program does not decode, feeding task 1 on one edge.
 fn unopenable() -> Vec<Slot<Vec<u8>>> {
     let (out, into) = edge::edge(0, 0, 1, 0);
-    let mut consumer = echo(1, true);
+    let mut consumer = passing(1, true);
     consumer.ins.push(into);
     let producer = Unopened {
         id: 0,
@@ -125,7 +179,7 @@ fn unopenable() -> Vec<Slot<Vec<u8>>> {
 /// A task that fails to open stays in its slot with its edge ends until the run has failed,
 /// so the run fails with its open, never with its consumer finding the end gone first.
 #[test]
-fn a_task_that_fails_to_open_fails_the_run_with_its_open_not_its_neighbours_echo() {
+fn a_task_that_fails_to_open_fails_the_run_with_its_open_not_its_neighbours() {
     let mut slots = unopenable();
     assert!(matches!(
         slots[0].take_task(),
@@ -220,9 +274,9 @@ fn relay(bell: Receiver<()>, sending: Sending, receiving: Receiving, events: Eve
 /// stalling.
 #[test]
 fn a_crossing_edge_carries_its_stream_through_a_transport_outside_the_executor() {
-    let bytes: Vec<u8> = (0..60).collect();
+    let bytes = one_row();
     let (bell_tx, bell_rx) = sync_channel(1);
-    let (tasks, sending, receiving) = crossing(fed(1, &bytes), echo(2, true), &bell_tx);
+    let (tasks, sending, receiving) = crossing(fed(1, &bytes), passing(2, true), &bell_tx);
     drop(bell_tx);
     let (events, outside) = outside(2, 8);
     let ended = std::thread::scope(|scope| {
@@ -250,7 +304,7 @@ fn a_run_stalls_only_once_its_crossing_ends_are_released() {
     for fail in [false, true] {
         let (bell, _rings) = sync_channel(1);
         // The transport's halves stay, moving nothing, until the run is over.
-        let (tasks, _sending, _receiving) = crossing(fed(1, &[7; 10]), echo(2, true), &bell);
+        let (tasks, _sending, _receiving) = crossing(fed(1, &one_row()), passing(2, true), &bell);
         let (events, outside) = outside(2, 8);
         let ran = std::thread::scope(|scope| {
             scope.spawn(move || {

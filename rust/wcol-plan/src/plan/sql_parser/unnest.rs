@@ -4,13 +4,13 @@
 //! fusion ([`super::fuse`]) where the queries they combine group one source by the keys they are
 //! combined on; otherwise a join stays, for a hash join to run, and EXISTS and correlated
 //! subqueries are refused by name. The operands of a UNION, and of an INTERSECT or EXCEPT not
-//! fused, write one table ([`super::union`]), and constants beside aggregates are keys, or apart
+//! fused, write one table ([`super::union`]), and a constant beside keys is one more
 //! ([`super::constants`]). A pure rewrite of the syntax tree, before [`super::inline`]. A WITH
 //! query no longer read is dropped, so that no step runs it, and the nested queries are numbered
 //! again, as the parser numbers them, which is the order their steps run in. A rank whose reader
 //! keeps only the first rows is then told so ([`super::cut`]).
 
-use super::constants::constants_apart;
+use super::constants::constant_keys;
 use super::cut::cut_ranks;
 use super::fuse::{
     conjunction, conjuncts, fuse, names_key, null_where_absent, Branch, Keep, Nulls,
@@ -18,6 +18,7 @@ use super::fuse::{
 use super::inline::grouped;
 use super::lift::lift;
 use super::lower::same_name;
+use super::over_groups::expressions_apart;
 use super::scalar::{extremes, groups_apart, scalars};
 use super::split::split;
 use super::union::{each_once, sides, union, unwrap};
@@ -38,11 +39,13 @@ pub(super) const NOT_EQUAL: PlanError = PlanError::Unsupported(
 pub(super) type Ctes<'a> = Vec<(Ident<'a>, Option<Written<'a>>)>;
 
 /// `query` with its windows nested apart, and each join, set operation, EXISTS, IN and correlated
-/// subquery fused where it can be, else refused, and its ranks cut to what their readers keep; the names of the columns
-/// it makes up kept in `names`.
+/// subquery fused where it can be, else refused, its expressions over groups that the finaliser
+/// does not compute apart from them, a constant beside its keys one of them, and its ranks cut to
+/// what their readers keep; the names of the columns it makes up kept in `names`.
 pub fn unnest<'a>(mut query: Written<'a>, names: &'a Names) -> Result<Written<'a>, PlanError> {
     rewrite(&mut query, &Vec::new(), names)?;
-    constants_apart(&mut query, names);
+    expressions_apart(&mut query, names);
+    constant_keys(&mut query);
     loop {
         let mut read = Vec::new();
         names_read(&mut query, &mut read);

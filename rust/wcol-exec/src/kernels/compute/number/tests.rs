@@ -389,6 +389,13 @@ fn dates_and_times_give_their_fields_and_starts() {
             }
         };
     }
+    let day = |column, ticks| match ticks {
+        Ticks::Of(unit) => ColumnExpr::Cast {
+            column,
+            to: CastTo::Date(unit),
+        },
+        Ticks::Days => unreachable!("a DATE is its own"),
+    };
     let time = of(0, seconds);
     assert_eq!(time(part!(Year)), [2013, 1969]);
     assert_eq!(time(part!(Month)), [7, 12]);
@@ -407,4 +414,6 @@ fn dates_and_times_give_their_fields_and_starts() {
     let micros = of(2, Ticks::Of(TimeUnit::Micros));
     assert_eq!(micros(part!(Second)), [7, 59]);
     assert_eq!(micros(trunc!(Second)), [1_373_864_767_000_000, -1_000_000]);
+    assert_eq!(time(day), [15_901, -1]);
+    assert_eq!(micros(day), [15_901, -1]);
 }

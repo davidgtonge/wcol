@@ -40,6 +40,8 @@ fn a_reader_bounds_a_rank_from_above() {
         ("rn = 1", Some(1)),
         ("3 >= rn", Some(3)),
         ("4 > r.RN", Some(3)),
+        // An outer query's column, where this one is a subquery's.
+        ("o.rn <= 3", None),
         ("c > 5 AND (rn <= 2 AND a <> 0)", Some(2)),
         ("rn BETWEEN 2 AND 4", Some(4)),
         ("rn <= 0", Some(1)),

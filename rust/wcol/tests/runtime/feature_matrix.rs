@@ -183,11 +183,6 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
         ],
     ),
     (
-        "randomized ClickBench queries, Rc001 on, with a window function WCOL does not \
-         compute",
-        &["Re019"],
-    ),
-    (
         "a CTE that holds the average of a DECIMAL, a DOUBLE of its integers, which no Parquet \
          type names",
         &["T411"],

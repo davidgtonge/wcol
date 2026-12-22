@@ -5,7 +5,7 @@
 //! predicate has one encoding.
 
 use super::stream_program::{encode_catalog, PlanCursor};
-use super::types::{AggExpr, AggKind, Frame, SortKey, SortTarget, Window, WindowFunction};
+use super::types::{AggExpr, AggKind, Frame, Pick, SortKey, SortTarget, Window, WindowFunction};
 use wcol_aggregate::CountBound;
 use wcol_data::catalog::CatalogColumn;
 use wcol_data::error::{WcolError, WcolResult};
@@ -436,16 +436,7 @@ pub fn encode_window(window: &Window, out: &mut Vec<u8>) {
             encode_agg_kind(kind, out);
             out.push(u8::from(column.is_some()));
             push_u32(out, column.unwrap_or(0));
-            match frame {
-                Frame::Peers => out.push(2),
-                Frame::Rows { start, end } => {
-                    out.push(4);
-                    for bound in [start, end] {
-                        out.push(u8::from(bound.is_some()));
-                        push_u64(out, bound.unwrap_or(0) as u64);
-                    }
-                }
-            }
+            encode_frame(frame, out);
         }
         WindowFunction::Shift {
             column,
@@ -457,6 +448,17 @@ pub fn encode_window(window: &Window, out: &mut Vec<u8>) {
             push_u64(out, by as u64);
             out.push(u8::from(default.is_some()));
             push_u32(out, default.unwrap_or(0));
+        }
+        WindowFunction::Pick { column, row, frame } => {
+            out.push(6);
+            push_u32(out, column);
+            out.push(match row {
+                Pick::First => 1,
+                Pick::Last => 2,
+                Pick::Least => 3,
+                Pick::Greatest => 4,
+            });
+            encode_frame(frame, out);
         }
     }
     push_u32(out, window.partition.len() as u32);
@@ -471,6 +473,36 @@ pub fn encode_window(window: &Window, out: &mut Vec<u8>) {
     push_u64(out, window.at_most.unwrap_or(0));
 }
 
+fn encode_frame(frame: Frame, out: &mut Vec<u8>) {
+    match frame {
+        Frame::Peers => out.push(2),
+        Frame::Rows { start, end } => {
+            out.push(4);
+            for bound in [start, end] {
+                out.push(u8::from(bound.is_some()));
+                push_u64(out, bound.unwrap_or(0) as u64);
+            }
+        }
+    }
+}
+
+fn decode_frame(cur: &mut &[u8]) -> Result<Frame, LogicalWireError> {
+    match read_u8(cur)? {
+        2 => Ok(Frame::Peers),
+        4 => {
+            let mut bound = || -> Result<_, LogicalWireError> {
+                let bounded = read_u8(cur)? != 0;
+                Ok(Some(read_u64(cur)? as i64).filter(|_| bounded))
+            };
+            Ok(Frame::Rows {
+                start: bound()?,
+                end: bound()?,
+            })
+        }
+        _ => Err(LogicalWireError::UnknownTag),
+    }
+}
+
 pub fn decode_window(cur: &mut &[u8]) -> Result<Window, LogicalWireError> {
     let column = read_u32(cur)?;
     let function = match read_u8(cur)? {
@@ -481,24 +513,10 @@ pub fn decode_window(cur: &mut &[u8]) -> Result<Window, LogicalWireError> {
             let kind = decode_agg_kind(cur)?;
             let present = read_u8(cur)? != 0;
             let column = read_u32(cur)?;
-            let frame = match read_u8(cur)? {
-                2 => Frame::Peers,
-                4 => {
-                    let mut bound = || -> Result<_, LogicalWireError> {
-                        let bounded = read_u8(cur)? != 0;
-                        Ok(Some(read_u64(cur)? as i64).filter(|_| bounded))
-                    };
-                    Frame::Rows {
-                        start: bound()?,
-                        end: bound()?,
-                    }
-                }
-                _ => return Err(LogicalWireError::UnknownTag),
-            };
             WindowFunction::Aggregate {
                 kind,
                 column: present.then_some(column),
-                frame,
+                frame: decode_frame(cur)?,
             }
         }
         5 => WindowFunction::Shift {
@@ -508,6 +526,17 @@ pub fn decode_window(cur: &mut &[u8]) -> Result<Window, LogicalWireError> {
                 let present = read_u8(cur)? != 0;
                 Some(read_u32(cur)?).filter(|_| present)
             },
+        },
+        6 => WindowFunction::Pick {
+            column: read_u32(cur)?,
+            row: match read_u8(cur)? {
+                1 => Pick::First,
+                2 => Pick::Last,
+                3 => Pick::Least,
+                4 => Pick::Greatest,
+                _ => return Err(LogicalWireError::UnknownTag),
+            },
+            frame: decode_frame(cur)?,
         },
         _ => return Err(LogicalWireError::UnknownTag),
     };

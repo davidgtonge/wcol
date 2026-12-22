@@ -223,10 +223,11 @@ pub(crate) fn plan_logical_job(
     if node_count == 0 {
         return Err("query needs at least one node slot".into());
     }
-    // The footer counts the rows of a client's one group. Any other plan counts them by a scan,
-    // which reads a column.
+    // The footer counts the rows of a client's one group, and does nothing else without a column.
+    // Any other plan has a scan, which reads one.
     let one_group = logical.aggregate().is_some_and(|a| a.group_by.is_empty());
-    let counted = one_group && config.parquet_row_group_rows.is_none();
+    let counted =
+        one_group && logical.computed.is_empty() && config.parquet_row_group_rows.is_none();
     if logical.columns.is_empty() && !counted {
         logical.columns.extend(narrowest(objects));
     }

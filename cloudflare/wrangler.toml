@@ -73,4 +73,5 @@ WCOL_MAX_REDUCERS = "128"
 WCOL_MAX_CONTAINER_INSTANCE = "standard-3"
 # Hostnames a job's `{ "url": ... }` sources may name, comma-separated. Unset or empty:
 # URL sources are refused, so a job cannot make the coordinator fetch arbitrary hosts.
+# Redirects are not followed: list the host that serves the file.
 WCOL_URL_SOURCE_HOSTS = ""

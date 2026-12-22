@@ -251,6 +251,18 @@ pub fn fit_pages_to_budget(budget: Option<u64>) {
     let _ = budget; // Only Linux has transparent huge pages.
 }
 
+/// Give the OS back what the process has freed, now. mimalloc keeps freed pages a second for its
+/// next allocations, which is faster, but a scan that opens on the memory another just freed is
+/// then charged beside it: Q23 at a 104 MB budget reached 183 MB. For a host out of memory, not
+/// for every task: giving pages back at once made short queries 1.6 to 1.8 times as long.
+pub fn give_back_freed() {
+    #[cfg(feature = "native")]
+    // SAFETY: `mi_collect` frees only what no one holds, and any thread may call it.
+    unsafe {
+        libmimalloc_sys::mi_collect(true)
+    };
+}
+
 /// The smallest budget at which the native binaries keep huge pages.
 #[cfg(feature = "native")]
 pub const HUGE_PAGES_FROM: u64 = 4 << 30;

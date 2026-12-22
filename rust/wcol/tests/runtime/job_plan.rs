@@ -1017,71 +1017,46 @@ fn full_hits_plans_within_256_mib() {
     assert_eq!(planned, 43);
 }
 
-/// Under a budget, Q23's read-back column groups short of their footer bounds share the
-/// scans' memory by what their columns likely need, not evenly: its widest group's scanner
-/// holds several times what a group of one text column's does, where an even share gave the
-/// text column more.
+/// Q23's read-back plans each of its scans as if alone in the memory, as the host runs them in
+/// turns where they do not fit together: 128 MiB plans the scans that 12 GiB does, a page a
+/// chunk (the sample's Title: 27 MiB) or not.
 #[test]
-#[ignore = "needs data/hits.footer.bin (full ClickBench footer, gitignored)"]
-fn full_hits_read_back_shares_memory_by_need() {
-    let exec = q23_read_back(full_hits_footer(), 256 << 20, |index| index * 20);
-    // Each scan's columns, and its scanner's room for pages and dictionaries.
-    let scans: Vec<(usize, u64)> = scan_tasks(&exec)
-        .into_iter()
-        .map(|(_, program)| {
-            let scan = &program.source.scan;
-            let columns = program.footer().unwrap().columns.len();
-            (columns, scan.page_bytes + scan.dictionary_bytes)
-        })
-        .collect();
-    let widest = scans.iter().max_by_key(|(columns, _)| *columns).unwrap();
-    let texts: Vec<u64> = (scans.iter())
-        .filter(|(columns, _)| *columns == 1)
-        .map(|(_, room)| *room)
-        .collect();
-    assert!(texts.len() > 1, "{scans:?}");
-    assert!(texts.iter().all(|&text| widest.1 > 2 * text), "{scans:?}");
-}
-
-/// A read-back group whose scans an even share leaves their footer bounds keeps them. The
-/// sample's writer makes a page a chunk, so a text column's page is its bound (Title: 27 MiB),
-/// however little a column likely needs elsewhere.
-#[test]
-fn read_back_keeps_groups_at_their_bounds() {
-    use wcol_exec::tasks::scan::program::scanner::at_bounds;
-    let path =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data/hits_subset_500k.parquet");
-    let (_, footer) = wcol_parquet::open_plan(&path).expect("committed hits sample");
-    let exec = q23_read_back(footer, 384 << 20, |index| index % 5);
-    let scans = scan_tasks(&exec);
-    assert!(scans.len() > 1);
-    for (task, program) in scans {
-        let footer = program.footer().unwrap();
-        assert!(
-            at_bounds(&footer, &program.source.scan).unwrap(),
-            "task {}",
-            task.id
-        );
-    }
-}
-
-/// A read-back's graph has no reducers, so its scans share all of a host's memory but what its
-/// root holds, not an aggregate's five eighths. On the sample within 128 MiB on one thread,
-/// Q23's read-back gave the group holding Referer, whose page is its 10.7 MB chunk, 15 MB for
-/// two such pages, and it failed when the second came (`PageTooLarge`).
-#[test]
-fn a_read_back_gives_its_scans_the_memory_no_reducer_takes() {
-    let run = FileRun {
-        table: "t",
-        types: &[],
-        batch_rows: LATE_BATCH_ROWS,
-        nodes: 1,
-        executor: Threads::new(1).into(),
-        budget: Some(128 << 20),
-        hash_reducers: None,
+fn a_read_back_plans_each_scan_as_if_alone() {
+    let scans = |memory: u64| {
+        let (_, footer) = wcol_parquet::open_plan(&hits_subset_path()).expect("hits sample");
+        let exec = q23_read_back(footer, memory, |index| index % 5);
+        let scans = scan_tasks(&exec);
+        assert!(scans.len() > 1);
+        (scans.into_iter())
+            .map(|(_, program)| program.source.scan)
+            .collect::<Vec<_>>()
     };
-    let answer = table_answer(&hits_subset_path(), Q23, &run).unwrap_or_else(|err| panic!("{err}"));
-    assert_q23_rows(&answer);
+    assert_eq!(scans(128 << 20), scans(12 << 30));
+}
+
+/// Within a budget that does not hold Q23's read-back scans at once, they take turns, on every
+/// executor. Sharing 128 MiB out gave the group holding Referer, whose page is its 10.7 MB
+/// chunk, 15 MB for two such pages, and it failed when the second came (`PageTooLarge`).
+#[test]
+fn a_read_back_answers_in_a_budget_its_scans_do_not_fit_together() {
+    for executor in [
+        Order::Tiers.into(),
+        Threads::new(1).into(),
+        Threads::new(4).into(),
+    ] {
+        let run = FileRun {
+            table: "t",
+            types: &[],
+            batch_rows: LATE_BATCH_ROWS,
+            nodes: 4,
+            executor,
+            budget: Some(128 << 20),
+            hash_reducers: None,
+        };
+        let answer = table_answer(&hits_subset_path(), Q23, &run)
+            .unwrap_or_else(|err| panic!("{executor:?}: {err}"));
+        assert_q23_rows(&answer);
+    }
 }
 
 /// Q23's read-back on `footer` within `memory` bytes, its ten picks in row groups

@@ -16,10 +16,10 @@ use std::collections::BTreeSet;
 use crate::plan::column_types::check_read;
 use crate::plan::execution_graph::{build_row_graph, row_root_program, ExecutionPlan, TaskWork};
 use crate::plan::logical::{Body, Limit, WcolLogicalPlan};
-use crate::plan::physical_plan::PhysicalPlannerConfig;
+use crate::plan::physical_plan::{PhysicalPlannerConfig, ROW_SCAN_EIGHTHS};
 use crate::plan::query_dispatch::{
-    likely_floor, lower_rows, node_programs, same_schema, scan_floor, scan_graph, scans_at_bounds,
-    scans_whole, NodeProgram, PlannedQuery, Table,
+    lower_rows, node_programs, same_schema, scan_graph, scans_whole, NodeProgram, PlannedQuery,
+    Table,
 };
 use crate::plan::result::{export_columns_of, i64_column_values, row_result_columns};
 use wcol_data::error::WcolResult;
@@ -33,10 +33,6 @@ use wcol_predicate::{Literal, Predicate};
 
 /// Largest `OFFSET + LIMIT` read late: the second graph filters by a list of this many ids.
 pub const LATE_MAX_ROWS: u64 = 1024;
-/// Of the memory a host runs a read-back within, the share its scans' floors may take: it has
-/// no reducers, only a root joining at most [`LATE_MAX_ROWS`] rows, which the eighth left holds.
-const READ_BACK_SCAN_SHARE: f64 = 7.0 / 8.0;
-
 /// Rows in a read-back scan's batches under the scanner, which holds a batch of every column it
 /// reads. A read-back keeps at most [`LATE_MAX_ROWS`] rows, so a larger batch only holds more
 /// of the rows it drops.
@@ -384,46 +380,24 @@ fn read_back_scans(
         .iter()
         .map(|group| lower_rows(&query.read_back(group, ids), &table, holders, &group_config))
         .collect::<WcolResult<Vec<_>>>()?;
-    let programs = |memory: &dyn Fn(usize) -> Option<usize>| {
-        let mut group_config = group_config.clone();
-        plans
-            .iter()
-            .enumerate()
-            .map(|(index, plan)| {
-                group_config.scans_memory = memory(index);
-                node_programs(plan, &table, read_back_rows, &group_config)
-            })
-            .collect::<WcolResult<Vec<_>>>()
-    };
-    // And the scans' memory, `READ_BACK_SCAN_SHARE` of the graph's: evenly, then, where that
-    // leaves some groups' scans short of their footer bounds, by need. A group at its bounds keeps
-    // what its scans were planned in, as a file whose writer made a page a chunk needs its bounds;
-    // the others share the rest in proportion to what their scans likely need (`likely_floor`):
-    // one text column needs a fraction of what thirty small ones do.
-    let scans_memory = config
+    // Each scan is planned as if alone in the scans' memory: those that do not fit it together
+    // take turns ([`ROW_SCAN_EIGHTHS`]), so no page is refused for the scans beside its own.
+    let alone = config
         .memory
-        .map(|memory| (memory as f64 * READ_BACK_SCAN_SHARE) as usize);
-    let even = scans_memory.map(|memory| memory / plans.len().max(1));
-    let mut planned = programs(&|_| even)?;
-    let needs: Option<Vec<Need>> = planned.iter().map(|nodes| need(nodes)).collect();
-    if let (Some(memory), Some(needs)) = (scans_memory, needs) {
-        let kept: usize = needs.iter().map(Need::kept).sum();
-        let likely: usize = needs.iter().map(Need::likely).sum();
-        if likely > 0 && kept < memory {
-            let rest = (memory - kept) as u128;
-            let share = |index: usize| match needs[index] {
-                Need::Kept(bytes) => Some(bytes),
-                Need::Likely(bytes) => Some((rest * bytes as u128 / likely as u128) as usize),
-            };
-            planned = programs(&share)?;
-        }
-    }
+        .map(|memory| memory / 8 * ROW_SCAN_EIGHTHS as usize);
+    let planned = plans.iter().map(|plan| {
+        let config = PhysicalPlannerConfig {
+            scans_memory: alone.map(|memory| memory.saturating_mul(plan.scans.len())),
+            ..group_config.clone()
+        };
+        node_programs(plan, &table, read_back_rows, &config)
+    });
     let mut nodes: Vec<NodeProgram> = Vec::new();
-    for (index, programs) in planned.into_iter().enumerate() {
+    for (index, programs) in planned.enumerate() {
         // Every group plans nodes from 0: shift them so each scan has its own slot. Its scans
         // balance among themselves only: another group's units are not in their catalog.
         let base = nodes.len() as u32;
-        nodes.extend(programs.into_iter().map(|program| NodeProgram {
+        nodes.extend(programs?.into_iter().map(|program| NodeProgram {
             node: NodeId(base + program.node.0),
             work: program.work.map(|work| TaskWork {
                 group: ((index as u32) << 16) | work.group,
@@ -433,44 +407,6 @@ fn read_back_scans(
         }));
     }
     Ok(nodes)
-}
-
-/// What a read-back column group's scans need of the scans' memory.
-enum Need {
-    /// At their footer bounds: the memory they were planned in, which plans them alike.
-    Kept(usize),
-    /// Short of them: their floors with the scanner at its likely needs.
-    Likely(usize),
-}
-
-impl Need {
-    fn kept(&self) -> usize {
-        match self {
-            Need::Kept(bytes) => *bytes,
-            Need::Likely(_) => 0,
-        }
-    }
-
-    fn likely(&self) -> usize {
-        match self {
-            Need::Kept(_) => 0,
-            Need::Likely(bytes) => *bytes,
-        }
-    }
-}
-
-/// What a group's scans, planned in an even share, need of it; `None` if the scanner cannot
-/// size one. Each scan of a group gets an even part of its memory, so scans at their bounds
-/// are planned alike in as many parts of their largest floor.
-fn need(nodes: &[NodeProgram]) -> Option<Need> {
-    if nodes.iter().all(|node| scans_at_bounds(&node.program)) {
-        let most = nodes.iter().map(|node| scan_floor(&node.program)).max()?;
-        return Some(Need::Kept(most.saturating_mul(nodes.len())));
-    }
-    (nodes.iter())
-        .map(|node| likely_floor(&node.program))
-        .sum::<Option<usize>>()
-        .map(Need::Likely)
 }
 
 /// The (source, row group) of every id.

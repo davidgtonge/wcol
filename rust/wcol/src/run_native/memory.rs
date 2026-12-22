@@ -9,6 +9,10 @@
 //! - **A task's memory is credited only once it is freed:** its floor and grants when it ends,
 //!   but for its output slots, which its consumers may still hold and free only later. Those
 //!   stay counted until the run ends.
+//! - **Scans of a graph of rows alone may take turns:** where their floors pass
+//!   [`ROW_SCAN_EIGHTHS`] of the budget, each is reserved when its scan opens ([`Pool::open`]),
+//!   and a scan there is no room for waits until another ends. Rows have nowhere to spill, so
+//!   the rest of the budget is kept for what the graph's root asks to hold.
 //! - **What a task held is kept past its end:** its floor, its grants and the most temporary
 //!   bytes it held at once, the bytes its heap may reach (checked on a counted run).
 //! - **Each reducer table has an even share of the pool** ([`share`]), sized when the graph
@@ -17,21 +21,26 @@
 
 use wcol_exec::tasks::reduce::{self, ConfigError, SharedTable};
 use wcol_exec::transport::spill::GrowPlan;
+use wcol_plan::plan::physical_plan::ROW_SCAN_EIGHTHS;
 
 use super::NativeError;
+use crate::alloc_track;
 
 /// A task's floor, and the part of it in its output slots.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct Floor {
     pub bytes: u64,
     pub outputs: u64,
+    /// A scan's in a graph of rows alone: it may wait for others to end.
+    pub may_wait: bool,
 }
 
 /// What the host's memory did over a run.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Memory {
     pub budget: u64,
-    /// Every task's floor, summed: what the host reserved for its tasks before it opened any.
+    /// What the host set aside for its tasks before it opened any: every task's floor, summed,
+    /// or, where scans take turns, the room they take them in and the other tasks' floors.
     pub floors: u64,
     /// The host's own structures, reserved with the floors and held until the run ends.
     pub host: u64,
@@ -79,6 +88,10 @@ pub(super) fn size_tables(
     movers: u64,
 ) -> Result<Vec<Option<SharedTable>>, Unsizable> {
     let count = tables.iter().flatten().count() as u64;
+    if count == 0 {
+        // Nothing to size: [`Pool::new`] refuses what does not fit.
+        return Ok(vec![None; tables.len()]);
+    }
     let whole = share(budget, floors, host, 0, count).ok_or(Unsizable::OverBudget)?;
     let most_move = at_share(tables, whole)?
         .iter()
@@ -121,6 +134,11 @@ fn at_share(
 /// The pool, and what each task holds of the budget.
 pub(super) struct Pool {
     free: u64,
+    /// Room for the floors of the scans that take turns, while any waits.
+    turns: u64,
+    /// The scans whose floors are not reserved yet, and those of them that found no room.
+    waiting: usize,
+    refused: Vec<usize>,
     tasks: Vec<Held>,
     memory: Memory,
 }
@@ -128,6 +146,8 @@ pub(super) struct Pool {
 #[derive(Clone, Copy, Debug, Default)]
 struct Held {
     floor: Floor,
+    /// Its floor is not reserved yet.
+    waits: bool,
     extra: u64,
     temporary: u64,
     /// The most temporary bytes held at once.
@@ -135,21 +155,32 @@ struct Held {
 }
 
 impl Pool {
-    /// Reserve the host's own structures, `host` bytes, and every task's floor from `budget`: a
-    /// graph whose floors and host exceed it opens nothing.
+    /// Reserve the host's own structures, `host` bytes, and every task's floor from `budget`, or
+    /// room for scans to take turns in: a graph that needs more opens nothing.
     pub fn new(budget: u64, host: u64, floors: Vec<Floor>) -> Result<Self, NativeError> {
-        let floor_bytes = floors
-            .iter()
-            .fold(0u64, |sum, floor| sum.saturating_add(floor.bytes));
+        let (scans, others): (Vec<&Floor>, Vec<&Floor>) =
+            floors.iter().partition(|floor| floor.may_wait);
+        let sum = |bytes: &mut dyn Iterator<Item = u64>| bytes.fold(0u64, u64::saturating_add);
+        let all = sum(&mut scans.iter().map(|floor| floor.bytes));
+        let others = sum(&mut others.iter().map(|floor| floor.bytes));
+        // The largest scan opens at the latest once the others left only their output slots.
+        let largest = scans.iter().map(|floor| floor.bytes - floor.outputs).max();
+        let least = sum(&mut scans.iter().map(|floor| floor.outputs).chain(largest));
+        let left = budget.saturating_sub(others.saturating_add(host));
+        let most = left.min(budget / 8 * ROW_SCAN_EIGHTHS);
+        let take_turns = all > most;
+        let turns = if take_turns { most.max(least) } else { all };
+        let floor_bytes = others.saturating_add(turns);
         let total = floor_bytes.saturating_add(host);
         let free = budget.checked_sub(total).ok_or(NativeError::OverBudget {
             floors: total,
             budget,
         })?;
-        let tasks = floors
+        let tasks: Vec<Held> = floors
             .into_iter()
             .map(|floor| Held {
                 floor,
+                waits: take_turns && floor.may_wait,
                 ..Held::default()
             })
             .collect();
@@ -162,9 +193,40 @@ impl Pool {
         };
         Ok(Self {
             free,
+            turns: if take_turns { turns } else { 0 },
+            waiting: tasks.iter().filter(|held| held.waits).count(),
+            refused: Vec::new(),
             tasks,
             memory,
         })
+    }
+
+    /// Whether task `at` may open: its floor is reserved, now if it takes turns and there is
+    /// room, which the process then gets back from what ended tasks freed. If not, it is one of
+    /// the next [`Self::woken`].
+    pub fn open(&mut self, at: usize) -> bool {
+        let held = &mut self.tasks[at];
+        if !held.waits {
+            return true;
+        }
+        let Some(left) = self.turns.checked_sub(held.floor.bytes) else {
+            self.refused.push(at);
+            return false;
+        };
+        alloc_track::give_back_freed();
+        held.waits = false;
+        self.turns = left;
+        self.waiting -= 1;
+        if self.waiting == 0 {
+            // No scan needs the room any more: growths may.
+            self.free += std::mem::take(&mut self.turns);
+        }
+        true
+    }
+
+    /// The tasks that found no room since a task last ended: there may be room now.
+    pub fn woken(&mut self) -> Vec<usize> {
+        std::mem::take(&mut self.refused)
     }
 
     /// Grant task `at` its growth if the pool holds all of it, both what stays and what goes
@@ -196,7 +258,12 @@ impl Pool {
     pub fn ended(&mut self, at: usize) -> u64 {
         let held = std::mem::take(&mut self.tasks[at]);
         let freed = held.floor.bytes - held.floor.outputs;
-        self.free += freed + held.extra + held.temporary;
+        self.free += held.extra + held.temporary;
+        if held.floor.may_wait && self.waiting > 0 {
+            self.turns += freed;
+        } else {
+            self.free += freed;
+        }
         held.floor.bytes + held.extra + held.most_temporary
     }
 
@@ -218,7 +285,11 @@ mod tests {
     use wcol_exec::tasks::reduce::program::{HashReducerProgram, SpillTarget};
 
     fn floor(bytes: u64, outputs: u64) -> Floor {
-        Floor { bytes, outputs }
+        Floor {
+            bytes,
+            outputs,
+            may_wait: false,
+        }
     }
 
     fn plan(extra_bytes: u64, temporary_bytes: u64) -> GrowPlan {
@@ -245,6 +316,64 @@ mod tests {
             Err(NativeError::OverBudget {
                 floors: 101,
                 budget: 100
+            })
+        ));
+    }
+
+    /// A root and three scans of rows, each with 50 bytes of output slots.
+    fn rows_graph() -> Vec<Floor> {
+        let scan = |bytes| Floor {
+            may_wait: true,
+            ..floor(bytes, 50)
+        };
+        vec![floor(60, 0), scan(400), scan(400), scan(300)]
+    }
+
+    #[test]
+    fn scans_of_rows_that_do_not_fit_together_take_turns() {
+        // Seven eighths of the budget, 700, for the scans' 1,100 bytes, and 40 left to grow in.
+        let mut pool = Pool::new(800, 0, rows_graph()).unwrap();
+        assert_eq!(pool.memory().floors, 760);
+        assert!(pool.open(0) && pool.open(1));
+        assert!(!pool.open(2));
+        assert!(pool.open(3));
+        assert!(!pool.grant(0, plan(41, 0)));
+        // What a scan frees goes to the one waiting, which has room once both others end.
+        pool.ended(3);
+        assert_eq!(pool.woken(), [2]);
+        assert!(!pool.open(2));
+        assert!(!pool.grant(0, plan(41, 0)));
+        pool.ended(1);
+        assert_eq!(pool.woken(), [2]);
+        assert!(pool.open(2));
+        // None waits now, so the room left over is for growths: 40 and 200.
+        assert!(!pool.grant(0, plan(241, 0)));
+        assert!(pool.grant(0, plan(240, 0)));
+        assert_eq!(pool.memory().peak, 800);
+    }
+
+    #[test]
+    fn scans_of_rows_that_fit_together_are_all_reserved() {
+        let mut pool = Pool::new(1_400, 0, rows_graph()).unwrap();
+        assert_eq!(pool.memory().floors, 1_160);
+        assert!((0..4).all(|at| pool.open(at)));
+        assert!(pool.grant(0, plan(240, 0)));
+    }
+
+    /// The least a graph of rows runs in: its largest scan beside its root and the output slots
+    /// of every scan that ended. Its scans run one by one.
+    #[test]
+    fn scans_of_rows_are_refused_only_if_one_does_not_fit_alone() {
+        let mut pool = Pool::new(560, 0, rows_graph()).unwrap();
+        for scan in 1..4 {
+            assert!(pool.open(scan), "{scan}");
+            pool.ended(scan);
+        }
+        assert!(matches!(
+            Pool::new(559, 0, rows_graph()),
+            Err(NativeError::OverBudget {
+                floors: 560,
+                budget: 559
             })
         ));
     }

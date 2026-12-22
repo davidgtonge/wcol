@@ -23,7 +23,8 @@
 //! - **A task's memory goes when it ends:** its session, edge ends and spill file are dropped
 //!   then, not when the graph ends, and only what it measured is kept ([`Ended`]).
 //! - **Memory is a budget** ([`memory`]): every task's floor is reserved before any opens, and
-//!   a reducer whose table fills asks the rest of the budget for more, spilling if refused.
+//!   a reducer whose table fills asks the rest of the budget for more, spilling if refused. The
+//!   scans of a graph with no table take turns where the budget does not hold them all.
 //! - **Time** is measured where it goes: opening the sessions, each task's steps, and the
 //!   host's buffer moves on edges (`native_bench`, native-host.md stage 0).
 //! - **A process may run one task alone** ([`alone`]): the reducer server's, on this threaded
@@ -378,9 +379,9 @@ fn movers(executor: Executor) -> u64 {
     }
 }
 
-/// `exec`'s tasks' floors and the host's own structures, summed, if within `budget`: what the
-/// host reserves before it opens any task on `executor` (`docs/native-host.md` section 6), its
-/// I/O queue's places included. Each floor counts its task's slots, so an edge, its producer's
+/// `exec`'s tasks' floors, or the room its scans take turns in, and the host's own structures,
+/// summed, if within `budget`: what the host reserves before it opens any task on `executor`
+/// (`docs/native-host.md` section 6), its I/O queue's places included. Each floor counts its task's slots, so an edge, its producer's
 /// output slot and its consumer's input slot, is not counted again.
 pub fn check_budget(
     exec: &ExecutionPlan,
@@ -417,8 +418,14 @@ fn reserve(
             error: error.into(),
         }
     };
+    let only_rows = tasks.iter().all(|task| only_rows(&task.program));
     let floor_of = |at: usize, program: &TaskProgram| {
-        task_floor(program, &wiring.tasks[at], wiring.slots[at]).map_err(opened(at))
+        task_floor(program, &wiring.tasks[at], wiring.slots[at])
+            .map(|floor| Floor {
+                may_wait: only_rows && matches!(program, TaskProgram::Scan(_)),
+                ..floor
+            })
+            .map_err(opened(at))
     };
     let mut floors = tasks
         .iter()
@@ -462,6 +469,18 @@ fn reserve(
         programs[at] = encoded;
     }
     Ok((programs, Pool::new(budget, host, floors)?))
+}
+
+/// Whether `program`'s task moves rows and groups none: a scan, or a finaliser of rows. The
+/// scans of a graph of such tasks may take turns for memory ([`Pool::open`]).
+fn only_rows(program: &TaskProgram) -> bool {
+    match program {
+        TaskProgram::Scan(_) => true,
+        TaskProgram::Finaliser(finaliser) => {
+            matches!(finaliser.input, finalise::FinaliseInput::Rows)
+        }
+        TaskProgram::Reducer(_) => false,
+    }
 }
 
 /// The config of the table `program`'s task holds, which the host sizes to a share: a
@@ -530,6 +549,7 @@ fn task_floor(program: &TaskProgram, ports: &TaskPorts, slots: Slots) -> Result<
     Ok(Floor {
         bytes: floor(program, ports, slots)? as u64,
         outputs: (ports.outputs as u64).saturating_mul(slots.output as u64),
+        may_wait: false,
     })
 }
 

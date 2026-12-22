@@ -639,7 +639,8 @@ mod tests {
     }
 
     /// A subquery answered is its literals: IN's its values, a value's its one row, and NULL
-    /// without one; a float's a DOUBLE, which its exponent says. More than one row for a value is the request's mistake, as DuckDB has it.
+    /// without one; a float's a DOUBLE, which its exponent says. More than one row for a value is
+    /// the request's mistake, as DuckDB has it.
     #[test]
     fn a_subquery_answered_is_its_literals() {
         use crate::plan::sql_parser::{Answer, Value};

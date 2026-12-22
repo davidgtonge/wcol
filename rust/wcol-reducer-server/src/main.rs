@@ -357,10 +357,9 @@ impl Claimed {
             Ok(()) => text(200, "ok"),
             Err(Broken::Body(e)) => {
                 let error = format!("scan edge {} closed before it ended: {e}", self.port);
-                self.edge.events.send(Event::Fail(NativeError::Closed {
-                    process: self.port as u32,
-                    error: error.clone(),
-                }));
+                self.edge
+                    .events
+                    .send(Event::Fail(NativeError::Closed(error.clone())));
                 state.settled();
                 text(400, &error)
             }

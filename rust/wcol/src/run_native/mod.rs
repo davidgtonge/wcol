@@ -26,10 +26,9 @@
 //!   a reducer whose table fills asks the rest of the budget for more, spilling if refused.
 //! - **Time** is measured where it goes: opening the sessions, each task's steps, and the
 //!   host's buffer moves on edges (`native_bench`, native-host.md stage 0).
-//! - **A process may run part of a graph** ([`Part`]): the multiprocess host (`run_procs`) runs
-//!   the tasks a placement puts in each process on this threaded executor, and an edge that
-//!   crosses to another process is an edge in each, whose far half a transport moves
-//!   ([`Crossing`]), waking tasks from outside the executor ([`Outside`]).
+//! - **A process may run one task alone** ([`alone`]): the reducer server's, on this threaded
+//!   executor. Each of its edges crosses to another process, and a transport moves the edge's far
+//!   half, waking the task from outside the executor ([`Outside`]).
 
 mod claims;
 mod edge;
@@ -72,7 +71,7 @@ use memory::{Floor, Pool, Unsizable};
 pub use run::{BadTransition, Run};
 pub use single::Order;
 use spill::{Lent, Spill, SpillDir, SpillIo};
-pub use threads::{outside, Event, Events, Outside, Probed};
+pub use threads::{outside, Event, Events, Outside};
 pub use threads::{Threads, IO_PLACES};
 use wiring::{least_frame, wire, TaskPorts, Wiring};
 
@@ -179,18 +178,9 @@ pub enum NativeError {
         floors: u64,
         budget: u64,
     },
-    /// The connection to another process of the run failed here: that process broke its
-    /// protocol, or an edge it carries failed.
-    Peer {
-        process: u32,
-        error: String,
-    },
-    /// The connection to another process of the run closed, or its socket failed: what that
+    /// An edge from another process closed before it ended, or its connection failed: what that
     /// process's end, whatever ended it, looks like from here.
-    Closed {
-        process: u32,
-        error: String,
-    },
+    Closed(String),
     /// Counted, a task's heap passed what it held of the budget, its floor and grants: memory
     /// the budget did not count.
     OverHeld {
@@ -229,9 +219,7 @@ impl core::fmt::Display for NativeError {
                 f,
                 "task {task}'s heap reached {heap} bytes, past the {held} its floor and grants hold"
             ),
-            Self::Peer { process, error } | Self::Closed { process, error } => {
-                write!(f, "process {process}: {error}")
-            }
+            Self::Closed(why) => f.write_str(why),
         }
     }
 }
@@ -243,7 +231,7 @@ impl NativeError {
             Self::Open { error, .. } | Self::Task { error, .. } => error.class(),
             // The same graph's floors exceed the same budget again.
             Self::OverBudget { .. } => ErrorClass::Refused,
-            Self::Host(_) | Self::Peer { .. } | Self::Closed { .. } => ErrorClass::Retryable,
+            Self::Host(_) | Self::Closed(_) => ErrorClass::Retryable,
             Self::Graph(_) | Self::Stalled { .. } | Self::Scheduler(_) | Self::OverHeld { .. } => {
                 ErrorClass::Bug
             }
@@ -329,7 +317,7 @@ pub fn run_native<W: Write + Send>(
     sink: impl FnMut(u32) -> W,
 ) -> Result<NativeRun<W>, NativeError> {
     let executor = executor.into();
-    let (prepared, _) = prepare(exec, budget, Part::Whole, executor, sink)?;
+    let prepared = prepare(exec, budget, executor, sink)?;
     match executor {
         Executor::Single(order) => {
             let Prepared {
@@ -401,15 +389,14 @@ pub fn check_budget(
         return Err(NativeError::Graph("a metadata answer runs no task".into()));
     };
     let wiring = wire(tasks, edges).map_err(NativeError::Graph)?;
-    let (_, pool) = reserve(tasks, &wiring, |_| true, executor.into(), budget)?;
+    let (_, pool) = reserve(tasks, &wiring, wiring.wires.len(), executor.into(), budget)?;
     Ok(pool.memory().floors + pool.memory().host)
 }
 
-/// The encoded program of each task `here` takes (by plan index), its table sized to its share
-/// of `budget` ([`memory::size_tables`]), and the pool left once the host's own structures for
-/// them and their floors are reserved from `budget`. The host holds both channels of every edge
-/// with an end here: a crossing edge's far half is the link's; and `executor`'s I/O submission
-/// queue.
+/// Each task's encoded program, its table sized to its share of `budget`
+/// ([`memory::size_tables`]), and the pool left once the host's own structures for them and their
+/// floors are reserved from `budget`. The host holds both channels of `edges` edges, and
+/// `executor`'s I/O submission queue.
 ///
 /// Every table's share comes from the planned floors (section 6): a table's floor counts its
 /// opening size, not its share. Each sized table's floor and growth fit its planned floor and
@@ -418,28 +405,10 @@ pub fn check_budget(
 fn reserve(
     tasks: &[ExecutionTask],
     wiring: &Wiring,
-    here: impl Fn(usize) -> bool,
-    executor: Executor,
-    budget: u64,
-) -> Result<(Vec<Vec<u8>>, Pool), NativeError> {
-    let edges = wiring
-        .wires
-        .iter()
-        .filter(|wire| here(wire.from) || here(wire.to))
-        .count();
-    reserve_edges(tasks, wiring, here, edges, executor, budget)
-}
-
-/// [`reserve`], the host holding the channels of `edges` edges.
-fn reserve_edges(
-    tasks: &[ExecutionTask],
-    wiring: &Wiring,
-    here: impl Fn(usize) -> bool,
     edges: usize,
     executor: Executor,
     budget: u64,
 ) -> Result<(Vec<Vec<u8>>, Pool), NativeError> {
-    let mine: Vec<usize> = (0..tasks.len()).filter(|&at| here(at)).collect();
     let opened = |at: usize| {
         move |error: String| NativeError::Open {
             task: tasks[at].id,
@@ -449,15 +418,17 @@ fn reserve_edges(
     let floor_of = |at: usize, program: &TaskProgram| {
         task_floor(program, &wiring.tasks[at], wiring.slots[at]).map_err(opened(at))
     };
-    let mut floors = mine
+    let mut floors = tasks
         .iter()
-        .map(|&at| floor_of(at, &tasks[at].program))
+        .enumerate()
+        .map(|(at, task)| floor_of(at, &task.program))
         .collect::<Result<Vec<_>, _>>()?;
-    let tables = mine
+    let tables = tasks
         .iter()
-        .map(|&at| table_config(&tasks[at].program, wiring.slots[at]).map_err(opened(at)))
+        .enumerate()
+        .map(|(at, task)| table_config(&task.program, wiring.slots[at]).map_err(opened(at)))
         .collect::<Result<Vec<_>, _>>()?;
-    let mut programs: Vec<Vec<u8>> = mine.iter().map(|&at| tasks[at].program.encode()).collect();
+    let mut programs: Vec<Vec<u8>> = tasks.iter().map(|task| task.program.encode()).collect();
     // A sized program encodes as long as its planned one: only its spill target changes.
     let host = host_bytes(
         programs.iter().map(Vec::capacity),
@@ -474,19 +445,19 @@ fn reserve_edges(
                     floors: planned.saturating_add(host),
                     budget,
                 },
-                Unsizable::Table { at, error } => opened(mine[at])(format!("{error:?}")),
+                Unsizable::Table { at, error } => opened(at)(format!("{error:?}")),
             }
         })?;
     // Only a sized table's program changes: its floor is counted, and it is encoded, again.
-    for (i, (table, &at)) in sized.iter().zip(&mine).enumerate() {
+    for (at, table) in sized.iter().enumerate() {
         let Some(table) = table else {
             continue;
         };
         let program = with_target(&tasks[at].program, table.target);
-        floors[i] = floor_of(at, &program)?;
+        floors[at] = floor_of(at, &program)?;
         let encoded = program.encode();
-        debug_assert_eq!(encoded.capacity(), programs[i].capacity());
-        programs[i] = encoded;
+        debug_assert_eq!(encoded.capacity(), programs[at].capacity());
+        programs[at] = encoded;
     }
     Ok((programs, Pool::new(budget, host, floors)?))
 }
@@ -552,38 +523,6 @@ fn host_bytes(programs: impl Iterator<Item = usize>, edges: usize, places: usize
     encoded + count * TASK_HOST_BYTES + edges as u64 * EDGE_HOST_BYTES + queue as u64
 }
 
-/// Each of `exec`'s tasks' tier, in plan order: its longest path from a scan.
-pub(crate) fn tiers(exec: &ExecutionPlan) -> Result<Vec<u32>, NativeError> {
-    let ExecutionPlan::Graph { tasks, edges, .. } = exec else {
-        return Err(NativeError::Graph("a metadata answer runs no task".into()));
-    };
-    let wiring = wire(tasks, edges).map_err(NativeError::Graph)?;
-    Ok(wiring.tasks.iter().map(|ports| ports.tier).collect())
-}
-
-/// What each of `processes` reserves before any of its tasks opens, with `exec`'s tasks on
-/// `place` (by plan index): its tasks' floors and the host's structures for them, as
-/// [`prepare`] reserves them from its budget.
-pub(crate) fn reserved(
-    exec: &ExecutionPlan,
-    place: &[u32],
-    processes: u32,
-) -> Result<Vec<u64>, NativeError> {
-    let ExecutionPlan::Graph { tasks, edges, .. } = exec else {
-        return Err(NativeError::Graph("a metadata answer runs no task".into()));
-    };
-    let wiring = wire(tasks, edges).map_err(NativeError::Graph)?;
-    (0..processes)
-        .map(|process| {
-            let here = |at| place[at] == process;
-            // Unbounded, a budget sizes no table below its plan: only the queue's places count.
-            let executor = Executor::Threads(Threads::new(1));
-            let (_, pool) = reserve(tasks, &wiring, here, executor, u64::MAX)?;
-            Ok(pool.memory().floors + pool.memory().host)
-        })
-        .collect()
-}
-
 /// A task's floor, and the part of it in its output slots.
 fn task_floor(program: &TaskProgram, ports: &TaskPorts, slots: Slots) -> Result<Floor, String> {
     Ok(Floor {
@@ -617,7 +556,7 @@ fn floor(program: &TaskProgram, ports: &TaskPorts, slots: Slots) -> Result<usize
         .ok_or_else(|| "the task's floor is larger than memory".into())
 }
 
-/// The tasks one process runs, none open yet, with its scans' claim queues, the pool left once
+/// The tasks to run, none open yet, with their scans' claim queues, the pool left once
 /// the host's structures and every task's floor are reserved, and the directory their spill
 /// runs go to.
 pub struct Prepared<W> {
@@ -627,20 +566,6 @@ pub struct Prepared<W> {
     spill_dir: SpillDir,
 }
 
-/// Which of a graph's tasks this process runs.
-pub(crate) enum Part<'a> {
-    /// Every task.
-    Whole,
-    /// The tasks `place` (by plan index) puts on process `here`; `ring` gives each edge that
-    /// crosses to another process the transport's doorbell, by the edge's index among the
-    /// graph's edges, the other task's process, and which end is here.
-    Placed {
-        place: &'a [u32],
-        here: u32,
-        ring: &'a mut dyn FnMut(usize, u32, Here) -> Ring,
-    },
-}
-
 /// Which end of a crossing edge is in this process.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Here {
@@ -648,81 +573,28 @@ pub enum Here {
     Consumer,
 }
 
-/// An edge between a task here and a task in another process.
-pub(crate) struct Crossing {
-    /// Its index among the graph's edges, the same in every process.
-    pub wire: usize,
-    /// The task here, by its index among this process's tasks.
-    pub task: usize,
-    /// The other task's process.
-    pub process: u32,
-    /// The transport's half of its queues.
-    pub far: Far,
-}
-
-pub(crate) enum Far {
-    /// The producer is here.
-    Sending(Sending),
-    /// The consumer is here.
-    Receiving(Receiving),
-}
-
-impl Part<'_> {
-    fn is_here(&self, at: usize) -> bool {
-        match self {
-            Part::Whole => true,
-            Part::Placed { place, here, .. } => place[at] == *here,
-        }
-    }
-}
-
-/// Reserve the host's structures, `executor`'s I/O submission queue among them, and
-/// the floor of every task `part` puts here from `budget` ([`reserve`]), so a part refused opens
-/// nothing, then make each task, its ports the size of its edges and a sink with its writer, and
-/// give each edge's ends to its tasks: both, between two tasks here, or one, and the transport's
-/// half as a [`Crossing`], between a task here and one elsewhere. A task opens on the thread
-/// that first runs it ([`Unopened::open`]).
-pub(crate) fn prepare<W: Write>(
+/// Reserve the host's structures, `executor`'s I/O submission queue among them, and every task's
+/// floor from `budget` ([`reserve`]), so a graph refused opens nothing, then make each task, its
+/// ports the size of its edges and a sink with its writer, and give each edge's ends to its
+/// tasks. A task opens on the thread that first runs it ([`Unopened::open`]).
+fn prepare<W: Write>(
     exec: &ExecutionPlan,
     budget: u64,
-    mut part: Part<'_>,
     executor: Executor,
     mut sink: impl FnMut(u32) -> W,
-) -> Result<(Prepared<W>, Vec<Crossing>), NativeError> {
+) -> Result<Prepared<W>, NativeError> {
     let ExecutionPlan::Graph { tasks, edges, .. } = exec else {
         return Err(NativeError::Graph("a metadata answer runs no task".into()));
     };
-    if let Part::Placed { place, .. } = &part {
-        if place.len() != tasks.len() {
-            return Err(NativeError::Graph(format!(
-                "{} tasks placed of {}",
-                place.len(),
-                tasks.len()
-            )));
-        }
-    }
     let wiring = wire(tasks, edges).map_err(NativeError::Graph)?;
-    // Each task's index among this process's tasks.
-    let mut here = 0;
-    let local: Vec<Option<usize>> = (0..tasks.len())
-        .map(|at| {
-            part.is_here(at).then(|| {
-                here += 1;
-                here - 1
-            })
-        })
-        .collect();
-    let mine = |at: &usize| local[*at].is_some();
-    let (programs, pool) = reserve(tasks, &wiring, |at| mine(&at), executor, budget)?;
+    let (programs, pool) = reserve(tasks, &wiring, wiring.wires.len(), executor, budget)?;
     let spill_dir = SpillDir::new();
     let mut unopened: Vec<Unopened<W>> = tasks
         .iter()
         .zip(wiring.tasks)
         .zip(wiring.slots)
-        .enumerate()
-        .filter(|(at, _)| mine(at))
         .zip(programs)
-        .map(|((_, ((task, ports), slots)), program)| Unopened {
+        .map(|(((task, ports), slots), program)| Unopened {
             id: task.id,
             program,
             slots,
@@ -733,59 +605,22 @@ pub(crate) fn prepare<W: Write>(
             ports,
         })
         .collect();
-    let mut crossings = Vec::new();
-    for (index, wire) in wiring.wires.iter().enumerate() {
-        match (local[wire.from], local[wire.to], &mut part) {
-            (Some(from), Some(to), _) => {
-                let (out, into) = edge::edge(from, wire.output, to, wire.input);
-                unopened[to].ins.push(into);
-                unopened[from].outs.push(out);
-            }
-            (Some(from), None, Part::Placed { place, ring, .. }) => {
-                let process = place[wire.to];
-                let (out, far) = edge::sending(wire.output, ring(index, process, Here::Producer));
-                unopened[from].outs.push(out);
-                crossings.push(Crossing {
-                    wire: index,
-                    task: from,
-                    process,
-                    far: Far::Sending(far),
-                });
-            }
-            (None, Some(to), Part::Placed { place, ring, .. }) => {
-                let process = place[wire.from];
-                let (far, into) = edge::receiving(wire.input, ring(index, process, Here::Consumer));
-                unopened[to].ins.push(into);
-                crossings.push(Crossing {
-                    wire: index,
-                    task: to,
-                    process,
-                    far: Far::Receiving(far),
-                });
-            }
-            // Neither end is here; or, for the whole graph, both are.
-            _ => {}
-        }
+    for wire in &wiring.wires {
+        let (out, into) = edge::edge(wire.from, wire.output, wire.to, wire.input);
+        unopened[wire.to].ins.push(into);
+        unopened[wire.from].outs.push(out);
     }
-    let claims = Claims::new(
-        tasks
-            .iter()
-            .enumerate()
-            .filter(|(at, _)| mine(at))
-            .map(|(_, task)| task),
-    );
-    let prepared = Prepared {
+    Ok(Prepared {
         tasks: unopened.into_iter().map(Slot::Unopened).collect(),
-        claims,
+        claims: Claims::new(tasks),
         pool,
         spill_dir,
-    };
-    Ok((prepared, crossings))
+    })
 }
 
 /// A task alone in this process, each of its edges crossing to another: the container reducer
 /// (`wcol-reducer-server`), whose scans and finaliser run elsewhere. It runs on the threaded
-/// executor as a placed part of a graph does ([`run_threads`]), its transport waking it from
+/// executor as a graph does ([`run_threads`]), its transport waking it from
 /// outside ([`outside`]) as it moves each edge's far half.
 pub struct Alone {
     pub prepared: Prepared<io::Sink>,
@@ -800,7 +635,7 @@ pub struct Alone {
 /// Task `program`, as [`TaskProgram::encode`] encodes it, alone with `inputs` input and
 /// `outputs` output ports, each an edge to another process whose transport `ring` gives a
 /// doorbell, by the end here and its port: reserved from `budget` as [`prepare`] reserves a
-/// part's tasks. No edge within this process sizes its ports, so they are its share of the
+/// graph's tasks. No edge within this process sizes its ports, so they are its share of the
 /// port budget ([`Slots::for_ports`]), an output at least its longest whole frame, as an
 /// edge's is ([`edge_bytes`]); what reaches an input comes cut, however its producer framed
 /// it, and the task carries the frames cut.
@@ -841,7 +676,7 @@ pub fn alone(
     };
     let tasks = std::slice::from_ref(&task);
     let edges = (inputs + outputs) as usize;
-    let (programs, pool) = reserve_edges(tasks, &wiring, |_| true, edges, executor, budget)?;
+    let (programs, pool) = reserve(tasks, &wiring, edges, executor, budget)?;
     let program = programs
         .into_iter()
         .next()

@@ -1107,8 +1107,12 @@ exchanges as for any column. Scan wire version 3.
 - A constant is written once when the scan opens: an integer on every row, or text as a
   dictionary of one entry that every row's id picks, under each batch's scope.
 - `CASE WHEN p1 THEN v1 WHEN p2 THEN v2 ... ELSE v END` (`kernels/compute/case.rs`, Q39 and
-  the randomized queries) holds values of one type, integers or text, each a column the scan
-  reads or computes before it (a literal is a constant column). Each branch's predicates, a
+  the randomized queries) holds values of one type, each a column the scan reads or computes
+  before it (a literal is a constant column): text, integers, floats (an integer among them is
+  cast to DOUBLE, as DuckDB casts it), or dates, times, timestamps or decimals of one type,
+  which it holds as the integers they are stored as and prints as its values do. A literal
+  `NULL` is a value of any type: an `ELSE NULL` is no `ELSE`, and a branch's is a `CASE` of no
+  branches, which is always NULL. Each branch's predicates, a
   conjunction as a `WHERE` has, test the table's columns or computed ones before it
   (`LOWER(URL) LIKE '%.html%'`), and run as the scan's filter does (`BatchFilter::select`) on the
   rows the filter keeps that no branch before took, into the branch's mask; the rows none

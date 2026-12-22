@@ -8,7 +8,7 @@ use crate::plan::logical::{Aggregate, Body, Limit, WcolLogicalPlan};
 use wcol_aggregate::CountBound;
 use wcol_exec::kernels::compute::{parses, Regex, Replace};
 use wcol_exec::program::compute::{
-    ArithOp, Branch, CastTo, ColumnExpr, Computed, DateField, TextMap, Ticks, Type, Value,
+    ArithOp, CastTo, ColumnExpr, Computed, DateField, TextMap, Ticks, Type, Value,
 };
 use wcol_exec::program::types::{self, AggExpr, AggKind, SortKey, SortTarget};
 use wcol_exec::tasks::finalise::json::Print;
@@ -17,6 +17,7 @@ use wcol_predicate::{CmpOp, Literal, Predicate};
 
 use wcol_data::catalog::{ColumnKind, TimeUnit};
 
+mod case;
 mod compare;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -739,27 +740,7 @@ impl<'q, 'a> Columns<'q, 'a> {
             Expr::Case {
                 branches,
                 otherwise,
-            } => {
-                let mut resolved = Vec::with_capacity(branches.len());
-                for (when, then) in branches {
-                    let when = collect_filters(when, self)?;
-                    let then = self.resolve(then)?;
-                    resolved.push(Branch { when, then });
-                }
-                let otherwise = otherwise.as_deref().map(|value| self.resolve(value));
-                let otherwise = otherwise.transpose()?;
-                let mut types = (resolved.iter().map(|branch| branch.then).chain(otherwise))
-                    .map(|id| self.ty(id));
-                let of = types.next().flatten().filter(|&of| of != Type::Float);
-                let of = of.filter(|&of| types.all(|ty| ty == Some(of))).ok_or(
-                    PlanError::Unsupported("CASE of values but integers or text, all of one"),
-                )?;
-                ColumnExpr::Case {
-                    branches: resolved,
-                    otherwise,
-                    of,
-                }
-            }
+            } => self.case(branches, otherwise.as_deref())?,
             _ => {
                 return Err(PlanError::Unsupported(
                     "an expression the scan cannot compute",
@@ -951,8 +932,9 @@ impl<'q, 'a> Columns<'q, 'a> {
     }
 
     /// How column `id` prints: a table's as its type does; the start of a date or time as
-    /// the TIMESTAMP DuckDB's `DATE_TRUNC` gives, in its input's unit or a DATE's seconds;
-    /// any other computed column plain.
+    /// the TIMESTAMP DuckDB's `DATE_TRUNC` gives, in its input's unit or a DATE's seconds; a
+    /// `CASE` as its values, which print alike but for an always NULL one; any other computed
+    /// column plain.
     fn print(&self, id: u32) -> Print {
         if let Some(column) = self.table.get(id as usize) {
             return column.print;
@@ -966,6 +948,14 @@ impl<'q, 'a> Columns<'q, 'a> {
                 },
                 print => print,
             },
+            Some(ColumnExpr::Case {
+                branches,
+                otherwise,
+                ..
+            }) => (branches.iter().map(|branch| branch.then).chain(*otherwise))
+                .map(|value| self.print(value))
+                .find(|&print| print != Print::Plain)
+                .unwrap_or(Print::Plain),
             _ => Print::Plain,
         }
     }
@@ -2100,6 +2090,7 @@ mod window;
 mod tests {
     use super::*;
     use crate::plan::sql_parser::parse_sql_v0;
+    use wcol_exec::program::compute::Branch;
     use wcol_predicate::CmpOp;
 
     fn columns() -> Vec<Column<'static>> {
@@ -2560,11 +2551,12 @@ mod tests {
         ] {
             assert!(plan(sql).is_ok(), "{sql}");
         }
-        // Values of one type, integers or text, and predicates on the table's columns.
+        // Values of one type, and predicates on the table's columns.
         for sql in [
             "SELECT CASE WHEN CounterID = 1 THEN Income ELSE '' END AS s FROM hits GROUP BY s",
             "SELECT CASE WHEN CounterID = 1 THEN URL ELSE 0 END AS s FROM hits GROUP BY s",
-            "SELECT CASE WHEN CounterID = 1 THEN 1.5 END AS s FROM hits GROUP BY s",
+            "SELECT CASE WHEN CounterID = 1 THEN 1.5 ELSE URL END AS s FROM hits GROUP BY s",
+            "SELECT CASE WHEN CounterID = 1 THEN NULL END AS s FROM hits GROUP BY s",
             "SELECT CASE WHEN Nope = 1 THEN URL END AS s FROM hits GROUP BY s",
         ] {
             assert!(plan(sql).is_err(), "{sql}");
@@ -2684,7 +2676,6 @@ mod tests {
             "SELECT CAST(Income AS SMALLINT), COUNT(*) FROM hits GROUP BY 1",
             "SELECT CAST(SUM(Income) AS BIGINT) FROM hits",
             "SELECT SUM(Income) % 2 FROM hits",
-            "SELECT CASE WHEN Income > 1 THEN Income / 2 END, COUNT(*) FROM hits GROUP BY 1",
         ] {
             assert!(matches!(plan(sql), Err(PlanError::Unsupported(_))), "{sql}");
         }

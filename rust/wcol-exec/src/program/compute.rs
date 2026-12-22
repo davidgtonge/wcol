@@ -173,7 +173,7 @@ pub enum ColumnExpr {
     Concat { parts: Vec<u32> },
     /// `CASE WHEN .. THEN .. ELSE otherwise END`: each row takes the value of the first branch
     /// whose predicates all hold on it, else `otherwise`'s, NULL without one. A predicate on
-    /// NULL does not hold. Its values are all of type `of`.
+    /// NULL does not hold. Its values are all of type `of`. Of no branches it is always NULL.
     Case {
         branches: Vec<Branch>,
         otherwise: Option<u32>,

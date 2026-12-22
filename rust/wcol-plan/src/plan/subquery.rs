@@ -14,7 +14,7 @@ use std::sync::Arc;
 use crate::plan::distributed::ParquetOutputPolicy;
 use crate::plan::execution_graph::{ExecutionPlan, TaskProgram};
 use crate::plan::job_plan::take_footers;
-use crate::plan::physical_plan::{PhysicalPlannerConfig, WcolPhysicalPlan};
+use crate::plan::physical_plan::{GroupBytes, PhysicalPlannerConfig, WcolPhysicalPlan};
 use crate::plan::query_dispatch::{plan_inlined, plan_logical_job, same_schema, sql_error};
 use crate::plan::result::row_frames;
 use crate::plan::sql_parser::{
@@ -129,11 +129,7 @@ pub enum Answered<'s> {
     All(Vec<Answer>, &'s [&'s [u8]]),
     /// The graph of the next to run, under its result columns, and its estimated group-state
     /// bytes.
-    Next(
-        ExecutionPlan,
-        Vec<ResultColumn>,
-        crate::plan::physical_plan::GroupBytes,
-    ),
+    Next(ExecutionPlan, Vec<ResultColumn>, GroupBytes),
 }
 
 /// The queries nested in `written`, answered in id order over `sources`: from the footer where it

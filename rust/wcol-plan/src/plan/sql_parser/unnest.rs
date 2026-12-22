@@ -6,7 +6,7 @@
 //! is the order their steps run in.
 
 use super::fuse::{conjunction, conjuncts, fuse, null_where_absent, Branch, Keep, Nulls};
-use super::inline::children;
+use super::inline::{children, grouped};
 use super::lower::same_name;
 use super::walk::{nested_mut, visit_all, visit_mut};
 use super::{
@@ -340,15 +340,33 @@ fn semi<'a>(
 
 /// `inner`, an EXISTS's query, split on its equalities with the query named `outer`: the outer
 /// columns, the expressions they equal, and the query without them. Any other name of an outer
-/// column is a correlation WCOL does not rewrite, refused.
+/// column is a correlation WCOL does not rewrite, refused, as is a clause by which the query has
+/// other rows than those its WHERE keeps.
 fn correlate<'a>(
     inner: &Written<'a>,
     outer: Ident<'a>,
 ) -> Result<(Vec<Ident<'a>>, Vec<Expr<'a>>, Written<'a>), PlanError> {
-    if !inner.group_by.is_empty() || inner.having.is_some() || inner.distinct {
-        return Err(PlanError::Unsupported("an EXISTS of a grouped query"));
+    let Query {
+        distinct,
+        from,
+        alias,
+        where_,
+        offset,
+        limit,
+        select: _,
+        group_by: _,
+        having: _,
+        order_by: _,
+    } = inner;
+    if *distinct || grouped(inner) {
+        return Err(PlanError::Unsupported(
+            "an EXISTS of a query that groups or aggregates",
+        ));
     }
-    let own = inner.alias.or(source_name(&inner.from.source));
+    if offset.is_some_and(|rows| rows > 0) || *limit == Some(0) {
+        return Err(PlanError::Unsupported("an EXISTS with OFFSET or LIMIT 0"));
+    }
+    let own = alias.or(source_name(&from.source));
     let outer_column = |expr: &Expr<'a>| match *expr {
         Expr::Qualified { table, column }
             if same_name(table, outer) && !own.is_some_and(|own| same_name(own, table)) =>
@@ -359,7 +377,7 @@ fn correlate<'a>(
     };
     let reads_outer = |expr: &Expr<'a>| reads(expr, &|expr| outer_column(expr).is_some());
     let (mut columns, mut exprs, mut rest) = (Vec::new(), Vec::new(), Vec::new());
-    for conjunct in inner.where_.clone().map_or_else(Vec::new, conjuncts) {
+    for conjunct in where_.clone().map_or_else(Vec::new, conjuncts) {
         let pair = match &conjunct {
             Expr::Compare {
                 op: CmpOp::Eq,

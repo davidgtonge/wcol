@@ -86,6 +86,10 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
         "a LEFT JOIN's right-hand key or COALESCE, which fusion would not make NULL without a row",
         &["S109", "S110", "S111"],
     ),
+    (
+        "EXISTS of an aggregate, or with OFFSET or LIMIT 0",
+        &["S115", "S116", "S117", "S118"],
+    ),
     ("NULLS FIRST and NULLS LAST", &["O11", "O12"]),
     (
         "a CTE or derived table the footer answers, which writes no table to read, or of no \

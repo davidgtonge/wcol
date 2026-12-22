@@ -231,6 +231,37 @@ fn refuses_what_it_does_not_rewrite_by_name() {
         "SELECT k FROM t WHERE EXISTS (SELECT 1 FROM t WHERE a = 1)",
         "correlated on one equality",
     );
+    for (clauses, refused) in [
+        (
+            "SELECT COUNT(*) FROM t e WHERE e.k = h.k",
+            "groups or aggregates",
+        ),
+        (
+            "SELECT CASE WHEN MAX(a) > 1 THEN 1 END FROM t e WHERE e.k = h.k",
+            "groups or aggregates",
+        ),
+        (
+            "SELECT 1 FROM t e WHERE e.k = h.k GROUP BY e.a",
+            "groups or aggregates",
+        ),
+        (
+            "SELECT 1 FROM t e WHERE e.k = h.k OFFSET 1",
+            "OFFSET or LIMIT 0",
+        ),
+        (
+            "SELECT 1 FROM t e WHERE e.k = h.k LIMIT 0",
+            "OFFSET or LIMIT 0",
+        ),
+    ] {
+        for exists in ["EXISTS", "NOT EXISTS"] {
+            for grouped in ["", "GROUP BY k"] {
+                refuses(
+                    &format!("SELECT k FROM t h WHERE {exists} ({clauses}) {grouped}"),
+                    refused,
+                );
+            }
+        }
+    }
     // A part grouped by position, which fusion does not read.
     refuses(
         "SELECT k FROM t GROUP BY 1 INTERSECT SELECT k FROM t GROUP BY k",

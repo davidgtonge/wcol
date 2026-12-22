@@ -1,0 +1,38 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 400">
+  <style>
+    text { font: 11.5px system-ui, -apple-system, "Segoe UI", sans-serif; fill: #5a564e; text-anchor: middle; }
+    .name { font-size: 13.5px; font-weight: 600; fill: #1a1a1a; }
+    rect { fill: #fdfcf9; stroke: #1a1a1a; }
+    .split { fill: #e6edf4; stroke: #3d5a80; }
+    path { stroke: #3d5a80; stroke-width: 1.4; fill: none; marker-end: url(#arrow); }
+  </style>
+  <marker id="arrow" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto"><path d="M0,0.5 L6.5,3.5 L0,6.5 Z" style="fill:#3d5a80;stroke:none;marker-end:none"/></marker>
+
+  <rect x="120" y="1" width="160" height="42" rx="4"/>
+  <text class="name" x="200" y="19">Parquet file</text>
+  <text x="200" y="35">row groups</text>
+  <path d="M160 43 L75 74"/><path d="M200 43 L200 74"/><path d="M240 43 L325 74"/>
+
+  <rect x="15" y="76" width="118" height="56" rx="4"/><rect x="141" y="76" width="118" height="56" rx="4"/><rect x="267" y="76" width="118" height="56" rx="4"/>
+  <text class="name" x="74" y="95">Scan</text><text x="74" y="110">read, filter,</text><text x="74" y="124">start grouping</text>
+  <text class="name" x="200" y="95">Scan</text><text x="200" y="110">read, filter,</text><text x="200" y="124">start grouping</text>
+  <text class="name" x="326" y="95">Scan</text><text x="326" y="110">read, filter,</text><text x="326" y="124">start grouping</text>
+  <path d="M74 132 L74 156"/><path d="M200 132 L200 156"/><path d="M326 132 L326 156"/>
+
+  <rect class="split" x="15" y="158" width="370" height="28" rx="4"/>
+  <text class="name" x="200" y="177">split by a hash of the group key</text>
+  <path d="M110 186 L110 210"/><path d="M290 186 L290 210"/>
+
+  <rect x="30" y="212" width="160" height="56" rx="4"/><rect x="210" y="212" width="160" height="56" rx="4"/>
+  <text class="name" x="110" y="231">Reducer</text><text x="110" y="246">merge its own groups,</text><text x="110" y="260">spill if memory is full</text>
+  <text class="name" x="290" y="231">Reducer</text><text x="290" y="246">merge its own groups,</text><text x="290" y="260">spill if memory is full</text>
+  <path d="M110 268 L170 298"/><path d="M290 268 L230 298"/>
+
+  <rect x="110" y="300" width="180" height="42" rx="4"/>
+  <text class="name" x="200" y="318">Final step</text>
+  <text x="200" y="334">sort, limit, format</text>
+  <path d="M200 342 L200 366"/>
+
+  <rect class="split" x="140" y="368" width="120" height="30" rx="4"/>
+  <text class="name" x="200" y="388">Answer</text>
+</svg>

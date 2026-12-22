@@ -30,7 +30,8 @@
     "gate:speed": "node scripts/speed-gate.ts",
     "clickbench:cloudflare": "tsx scripts/cf-production-jobs.ts",
     "analyze:node-wasm": "node scripts/analyze-node-wasm.mjs",
-    "loc": "tsx scripts/loc.ts"
+    "loc": "tsx scripts/loc.ts",
+    "build:site": "tsx site/build.ts"
   },
   "devDependencies": {
     "@duckdb/node-api": "^1.5.3-r.3",

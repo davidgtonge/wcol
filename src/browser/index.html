@@ -3,6 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" href="data:,">
 <title>WCOL in the browser</title>
 <style>
   :root {
@@ -27,7 +28,7 @@
   section + section { margin-top: 16px; }
   h2 { font-size: 12px; text-transform: uppercase; letter-spacing: .6px; color: var(--muted); margin: 0 0 10px; font-weight: 600; }
   textarea, input, button { font: inherit; color: var(--ink); }
-  textarea { width: 100%; min-height: 120px; resize: vertical; font-family: var(--mono); font-size: 13px; padding: 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); }
+  textarea { width: 100%; min-height: 200px; resize: vertical; font-family: var(--mono); font-size: 13px; padding: 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); }
   input { padding: 6px 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); }
   .controls { display: flex; flex-wrap: wrap; gap: 10px 14px; align-items: end; margin-top: 10px; }
   .controls label { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--muted); }
@@ -38,7 +39,7 @@
   button.ghost { padding: 4px 10px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); font-size: 12px; }
   .drop { border: 1px dashed var(--line); border-radius: 8px; padding: 18px; text-align: center; color: var(--muted); cursor: pointer; }
   .drop.over { border-color: var(--accent); background: var(--accent-soft); color: var(--accent); }
-  .status { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-top: 10px; }
+  .status { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin: 10px 0; }
   .pill { display: inline-block; padding: 2px 10px; border-radius: 999px; font-size: 12px; font-weight: 600; background: var(--accent-soft); color: var(--accent); }
   .pill.completed { background: var(--ok-soft); color: var(--ok); }
   .pill.failed { background: var(--bad-soft); color: var(--bad); }
@@ -64,23 +65,29 @@
 <main>
   <div>
     <section>
-      <h2>Source</h2>
-      <div class="drop" id="drop">Drop a Parquet file here, or click to pick one<input type="file" id="file" accept=".parquet" hidden></div>
-      <div class="controls">
-        <label class="wide">or its URL (the server must answer range requests)
-          <input id="url" class="mono" placeholder="https://example.com/hits.parquet">
-        </label>
-        <button class="ghost" id="sample" title="Served by scripts/serve-browser.ts">500k-row sample</button>
-      </div>
-      <div class="controls">
-        <label>Table name <input id="table" value="hits" size="12"></label>
-        <label>Memory (MiB) <input id="memory" type="number" value="1024" min="64" max="4096" step="64" size="6"></label>
-        <label>Row cap <input id="rowcap" type="number" value="1000" min="1" step="100" size="6"></label>
-      </div>
-      <div class="status small"><span class="muted">Reading</span> <span id="source" class="mono">nothing yet</span></div>
-    </section>
-    <section>
       <h2>Query</h2>
+      <div class="status small">
+        <span class="muted">Try, on 500,000 rows of web page views:</span>
+        <button class="ghost" data-sql="SELECT RegionID, COUNT(DISTINCT UserID) AS users
+FROM hits
+GROUP BY RegionID
+ORDER BY users DESC
+LIMIT 10">Users by region</button>
+        <button class="ghost" data-sql="SELECT MobilePhoneModel, COUNT(DISTINCT UserID) AS users
+FROM hits
+WHERE MobilePhoneModel &lt;&gt; ''
+GROUP BY MobilePhoneModel
+ORDER BY users DESC
+LIMIT 5">Users by phone</button>
+        <button class="ghost" data-sql="WITH regions AS (
+  SELECT RegionID, COUNT(*) AS views FROM hits GROUP BY RegionID
+)
+SELECT RegionID, views,
+  SUM(views) OVER (ORDER BY views DESC, RegionID) AS running_total
+FROM regions
+ORDER BY views DESC, RegionID
+LIMIT 10">Running total</button>
+      </div>
       <textarea id="sql" spellcheck="false">SELECT RegionID, COUNT(*) AS c FROM hits GROUP BY RegionID ORDER BY c DESC LIMIT 10</textarea>
       <div class="status">
         <button class="run" id="run">Run</button>
@@ -106,6 +113,21 @@
         <div class="stat"><b id="peak">–</b><span>peak Wasm memory</span></div>
       </div>
       <p class="muted small">The first query also downloads and compiles the Wasm. Wall time includes it and the trip to the worker.</p>
+    </section>
+    <section>
+      <h2>Your own file</h2>
+      <div class="drop" id="drop">Drop a Parquet file here, or click to pick one<input type="file" id="file" accept=".parquet" hidden></div>
+      <div class="controls">
+        <label class="wide">or its URL (the server must answer range requests)
+          <input id="url" class="mono" placeholder="https://example.com/hits.parquet">
+        </label>
+      </div>
+      <div class="controls">
+        <label>Table name <input id="table" value="hits" size="12"></label>
+        <label>Memory (MiB) <input id="memory" type="number" value="1024" min="64" max="4096" step="64" size="6"></label>
+        <label>Row cap <input id="rowcap" type="number" value="1000" min="1" step="100" size="6"></label>
+      </div>
+      <div class="status small"><span class="muted">Reading</span> <span id="source" class="mono">nothing yet</span></div>
     </section>
   </div>
 </main>

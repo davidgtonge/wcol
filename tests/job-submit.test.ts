@@ -239,6 +239,25 @@ describe("job submission", () => {
     assert.deepEqual(second.result?.rows, first.rows);
   });
 
+  it("answers a repeated idempotency key with the first one's rows, though no recovery file was written", async () => {
+    const pending = new Promise<boolean>(() => undefined);
+    for (const [jobId, unwritten] of [["pending", pending], ["refused", true]] as const) {
+      let store: (failed: boolean) => void = () => undefined;
+      const held = new Promise<boolean>((resolve) => (store = resolve));
+      const put = (key: string) => (/\/(graph|descriptor)-/.test(key) ? unwritten : key.endsWith("/result.json") && held);
+      const jobs = coordinator({}, { put });
+      const keyed = () => jobs.fetch(countJob(jobId, { idempotencyKey: "once" }));
+      const first = (await (await keyed()).json()) as { rows: unknown[][] };
+      assert.deepEqual(first.rows, [[4]]);
+      const again = keyed();
+      store(false);
+      const second = (await (await again).json()) as { jobId: string; idempotent: boolean; result?: { rows: unknown[][] } };
+      assert.equal(second.idempotent, true);
+      assert.equal(second.jobId, jobId);
+      assert.deepEqual(second.result?.rows, first.rows);
+    }
+  });
+
   it("answers a superseded request with where its job stands", async () => {
     const body = JSON.stringify({
       jobId: "job",

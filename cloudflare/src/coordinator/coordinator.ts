@@ -33,6 +33,7 @@ export class WcolCoordinator extends DurableObject<ShardCoordinatorEnv> {
   /** Scan work queues for this job's attempts. In memory: an attempt ends if this object restarts. */
   private readonly work: WorkQueues = new Map();
   private readonly live = new Map<string, LiveAttempt>();
+  private readonly storing = new Map<string, Promise<unknown>>();
   /** Each running attempt's last heartbeat. In memory: an attempt ends if this object restarts. */
   private readonly liveness: Liveness = new Map();
   /** Never the isolate's: its memory holds this job's sessions, outputs and last error. */
@@ -80,6 +81,7 @@ export class WcolCoordinator extends DurableObject<ShardCoordinatorEnv> {
       list: (prefix: string) => storage.list({ prefix }),
       work: this.work,
       live: this.live,
+      storing: this.storing,
       liveness: this.liveness,
       wasm: this.wasm,
       settings: jobSettings(this.env),

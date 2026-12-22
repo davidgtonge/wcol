@@ -123,7 +123,7 @@ impl Output {
     /// The host granted the growth it asked for, or refused it, which fails its task.
     pub(crate) fn grown(&mut self, ok: bool) -> WcolResult<()> {
         match self {
-            Output::Rows(rows) => Ok(rows.room.answer(ok)?),
+            Output::Rows(rows) => rows.room.answer(ok),
             Output::Combine(_) => Err("a growth answered with none asked for".into()),
         }
     }

@@ -1217,6 +1217,7 @@ fn a_row_finaliser_asks_room_for_the_rows_its_sort_holds_and_fails_if_refused() 
                 assert!(
                     matches!(&error, FinaliseError::Tail(why) if why.as_str().contains("refused"))
                 );
+                assert_eq!(WcolError::from(error).class(), ErrorClass::Refused);
             }
         }
     }

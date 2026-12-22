@@ -2,9 +2,9 @@
 //! on (`docs/native-frames.md`).
 //!
 //! A frame is of one of two kinds, fixed width and little-endian after a header. A States frame
-//! is a [`Batch`] written out: a table's groups, as a scan's combiner flushes them, a reducer
-//! outputs them, or a spill run's are staged. A Raw frame is a forwarding scan's rows, its
-//! aggregates' inputs sent as the scan's columns hold them ([`crate::raw`]).
+//! is a [`Batch`] written out: a table's groups, as a scan's combiner flushes them or a reducer
+//! outputs them. A Raw frame is a forwarding scan's rows, its aggregates' inputs sent as the
+//! scan's columns hold them ([`crate::raw`]).
 //!
 //! ```text
 //! header     "V2PF", version 5, flags (bit 0: ranked, bit 1: raw), 2 zero bytes, the schema's
@@ -36,7 +36,7 @@
 use core::ops::Range;
 
 use crate::agg::{self, Agg, MAX_COUNT};
-use crate::arena::{self, Arena, Slot};
+use crate::arena::{self, Slot};
 use crate::bytes::{copy_short, le_u32, le_u64};
 use crate::pack::{Fixed, Packing};
 use crate::raw;
@@ -245,54 +245,6 @@ pub fn row_sketch_bytes(schema: &Schema, row: &[u64], sketches: &[u8]) -> usize 
         .filter(|(_, span)| row[span.start] != 0)
         .map(|(kind, span)| agg::held_in(kind, &row[span], sketches).len())
         .sum()
-}
-
-/// A frame being filled group by group, in buffers its sender owns: its first rows' key
-/// offsets (from 0), keys as the frame's schema stores them, their hashes and rows, and their
-/// sketches. The keys [`stage`] is given are stored as `packing` says.
-pub struct Staged<'a> {
-    pub key_offsets: &'a mut [u32],
-    pub keys: &'a mut [u8],
-    pub hashes: &'a mut [u64],
-    pub rows: &'a mut [u64],
-    pub sketches: &'a mut Arena,
-    pub packing: &'a Packing,
-}
-
-/// Add the group of `key` and its hash, and `row` (its sketches in `sketches`), to `frame`,
-/// which holds `n` rows of `schema`, when a frame of one more row still [`fits`] `payload`. The
-/// key goes as `schema`'s tables store it. `Ok(false)`, with nothing changed, when it does not.
-/// The buffers hold such a frame's most rows, keys and sketches, so whatever fits the frame fits
-/// them; `Full` means they do not.
-pub fn stage(
-    schema: &Schema,
-    payload: usize,
-    frame: &mut Staged,
-    n: usize,
-    (key, hash): (&[u8], u64),
-    row: &[u64],
-    sketches: &[u8],
-) -> Result<bool, arena::Full> {
-    // A frame's first group puts its key first, whatever slice the workspace held before: a
-    // rebuild's decoded slices start where they lie in their block.
-    if n == 0 {
-        frame.key_offsets[0] = 0;
-    }
-    let (start, stored) = (frame.key_offsets[n] as usize, schema.packing());
-    let end = start + stored.stored_len(frame.packing, key);
-    let sketch_bytes = frame.sketches.used() + row_sketch_bytes(schema, row, sketches);
-    if !fits(schema, payload, n + 1, end, sketch_bytes) {
-        return Ok(false);
-    }
-    stored.store(frame.packing, key, &mut frame.keys[start..]);
-    frame.hashes[n] = hash;
-    // `end` is within a payload.
-    frame.key_offsets[n + 1] = end as u32;
-    let rw = schema.row_words();
-    let dst = &mut frame.rows[n * rw..][..rw];
-    dst.copy_from_slice(row);
-    agg::copy_held(schema.aggs(), dst, sketches, frame.sketches)?;
-    Ok(true)
 }
 
 /// The groups a frame is written from, in frame order: a [`Batch`], or a sender's own store

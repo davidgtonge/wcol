@@ -107,7 +107,8 @@ function mark(engine: Engine, x: number, y: number, look: Look): string {
   return `${shape} class="${engine} ${look}"/>`;
 }
 
-const legend = `<p class="legend">${ENGINES.map((engine) => `<span><svg viewBox="0 0 24 12" aria-hidden="true"><path class="${engine} line" d="M1 6H23"/>${mark(engine, 12, 6, "solid")}</svg>${NAME[engine]}</span>`).join("")}</p>`;
+const legend = (engines: readonly Engine[], name: (engine: Engine) => string) =>
+  `<p class="legend">${engines.map((engine) => `<span><svg viewBox="0 0 24 12" aria-hidden="true"><path class="${engine} line" d="M1 6H23"/>${mark(engine, 12, 6, "solid")}</svg>${name(engine)}</span>`).join("")}</p>`;
 
 /** Positions moved apart, as little as will do, until none is closer than `gap` to the next. */
 function spread(positions: readonly number[], gap: number): number[] {
@@ -190,26 +191,33 @@ ${readouts.join("\n")}
 
 /** A configuration and its engines' values: `null` where an engine has none. */
 type Row = { readonly cores: number; readonly memoryMib: number; readonly items: readonly (Item & { readonly value: number | null })[] };
-type Scale = { readonly range: readonly [number, number]; readonly ticks: readonly number[]; readonly tick: (value: number) => string };
+type Scale = {
+  readonly range: readonly [number, number];
+  readonly ticks: readonly number[];
+  readonly tick: (value: number) => string;
+  /** A value where the meaning turns, and what lies on each side of it. */
+  readonly turn?: { readonly at: number; readonly below: string; readonly above: string };
+};
 
 /** A row a configuration, its engines' marks along one log scale. An engine without a value is a hollow mark in a column of its own. */
-function rowsPanel(title: string, rows: readonly Row[], { range: [least, most], ticks, tick }: Scale): string {
+function rowsPanel(title: string, rows: readonly Row[], { range: [least, most], ticks, tick, turn }: Scale): string {
   const unfinished = rows.some((row) => row.items.some((item) => item.value === null));
-  const [left, right, top, rowHeight] = [94, WIDTH - (unfinished ? 62 : 14), unfinished ? 44 : 26, 22];
+  const [left, right, top, rowHeight] = [94, WIDTH - (unfinished ? 62 : 14), unfinished ? 44 : turn ? 34 : 26, 22];
   const x = (value: number) => Math.round((left + (Math.log2(value / least) / Math.log2(most / least)) * (right - left)) * 10) / 10;
   const groups = distinct(rows.map((row) => row.cores));
   const placed = rows.map((row, i) => ({ ...row, name: `${coresName(row.cores)}, ${memoryName(row.memoryMib)}`, y: top + 12 + i * rowHeight + groups.indexOf(row.cores) * 8 }));
   const bottom = placed.at(-1)!.y + 12;
   const grid = ticks.map((value) => `<line class="grid" x1="${x(value)}" x2="${x(value)}" y1="${top}" y2="${bottom}"/><text x="${x(value)}" y="${bottom + 14}" text-anchor="middle">${tick(value)}</text>`);
+  const sides = turn ? `<line class="turn" x1="${x(turn.at)}" x2="${x(turn.at)}" y1="${top - 12}" y2="${bottom}"/><text x="${x(turn.at) - 6}" y="${top - 5}" text-anchor="end">${turn.below}</text><text x="${x(turn.at) + 6}" y="${top - 5}">${turn.above}</text>` : "";
   const marks = placed.map(({ name, y, items }) => {
     const done = items.flatMap((item) => (item.value === null ? [] : [{ ...item, x: x(item.value) }]));
     // Marks that would cover one another move apart, up and down.
     const crowded = done.some((one) => done.some((other) => one !== other && Math.abs(one.x - other.x) < 9));
-    const lane = (engine: Engine) => ENGINES.indexOf(engine) - 1;
+    const lane = (i: number) => (crowded ? -4 + (8 * i) / (items.length - 1) : 0);
     return [
       `<text x="0" y="${y + 4}">${name}</text><line class="grid" x1="${left}" x2="${right}" y1="${y}" y2="${y}"/>`,
-      ...done.map((item) => mark(item.engine, item.x, y + (crowded ? lane(item.engine) * 4 : 0), item.look)),
-      ...items.filter((item) => item.value === null).map((item) => mark(item.engine, WIDTH - 20 + lane(item.engine) * 13, y, "hollow")),
+      ...done.map((item) => mark(item.engine, item.x, y + lane(items.findIndex(({ engine }) => engine === item.engine)), item.look)),
+      ...items.filter((item) => item.value === null).map((item) => mark(item.engine, WIDTH - 33 + ENGINES.indexOf(item.engine) * 13, y, "hollow")),
     ].join("");
   });
   const readouts = placed.map(({ name, y, items }) => {
@@ -220,7 +228,7 @@ function rowsPanel(title: string, rows: readonly Row[], { range: [least, most], 
   return `<svg viewBox="0 0 ${WIDTH} ${bottom + 18}" role="group" aria-label="${title}">
 <text class="title" x="0" y="11">${title}</text>
 ${unfinished ? `<text x="${WIDTH}" y="25" text-anchor="end">Did not</text><text x="${WIDTH}" y="38" text-anchor="end">finish all</text>` : ""}
-${[...grid, ...marks, ...readouts].join("\n")}
+${[...grid, sides, ...marks, ...readouts].join("\n")}
 </svg>`;
 }
 
@@ -305,6 +313,15 @@ function costliest(slow: Cell, fast: Cell): { readonly queries: readonly string[
   return { queries, seconds };
 }
 
+/** How many times as fast as `other` an engine is, on the geometric mean over the queries both answered. Like ClickBench, it adds 10 ms to each time, so that the shortest queries do not decide it. */
+function timesAsFast(one: Cell, other: Cell, of: (answer: Answer) => number): { readonly times: number; readonly queries: number } {
+  const ratios = one.answers.flatMap((answer, i) => {
+    const against = other.answers[i]!;
+    return answer.failure === null && against.failure === null ? [Math.log((of(against) + 10) / (of(answer) + 10))] : [];
+  });
+  return { times: Math.exp(ratios.reduce((sum, ratio) => sum + ratio, 0) / ratios.length), queries: ratios.length };
+}
+
 const fasterOn = (one: Cell, other: Cell) => one.answers.filter((answer, i) => answer.ms < other.answers[i]!.ms).length;
 const listed = (items: readonly string[]) => (items.length < 2 ? items.join() : `${items.slice(0, -1).join(", ")} and ${items.at(-1)}`);
 const versionOf = (cells: readonly Cell[], engine: Engine) => cells.find((cell) => cell.engine === engine)!.version;
@@ -384,6 +401,36 @@ export function scaling({ machine, cells }: Grid): string {
     }),
   );
 
+  const TRIES = [{ title: "Hot", of: (answer: Answer) => answer.ms }, { title: "Cold", of: (answer: Answer) => answer.coldMs }] as const;
+  const OTHERS = ["duckdb", "clickhouse"] as const;
+  const against = (cell: Cell, engine: Engine, of: (answer: Answer) => number) => timesAsFast(cell, cellAt(engine, cell.cores, cell.memoryMib), of);
+  const timesText = (times: number) => `${times.toFixed(2)}×`;
+  const timesScale: Scale = { range: [0.45, 4.2], ticks: [0.5, 1, 2, 4], tick: (value) => `${value}×`, turn: { at: 1, below: "WCOL slower", above: "WCOL faster" } };
+  const timesPanels = TRIES.map(({ title, of }) => {
+    const rows = wcol.map((cell): Row => ({
+      cores: cell.cores,
+      memoryMib: cell.memoryMib,
+      items: OTHERS.map((engine) => {
+        const { times, queries } = against(cell, engine, of);
+        return { engine, look: queries === cell.answers.length ? "solid" : "hollow", text: timesText(times), value: times };
+      }),
+    }));
+    return rowsPanel(title, rows, timesScale);
+  });
+  const timesTable = table(
+    ["Cores", "Memory", ...OTHERS.flatMap((engine) => TRIES.map(({ title }) => `${NAME[engine]}, ${title.toLowerCase()}`))],
+    wcol.map((cell) => [
+      `${cell.cores}`,
+      memoryName(cell.memoryMib),
+      ...OTHERS.flatMap((engine) => TRIES.map(({ of }) => against(cell, engine, of)).map(({ times, queries }) => `${timesText(times)}${queries === cell.answers.length ? "" : ` (${queries} queries)`}`)),
+    ]),
+  );
+  const hotAgainst = (engine: Engine) => wcol.map((cell) => ({ memoryMib: cell.memoryMib, times: against(cell, engine, TRIES[0].of).times }));
+  const [duckdbTimes, clickhouseTimes] = [hotAgainst("duckdb").map(({ times }) => times), hotAgainst("clickhouse")];
+  /** ClickHouse is the faster one from this limit up, and at none below it. */
+  const clickhouseFrom = Math.min(...clickhouseTimes.filter(({ times }) => times < 0.995).map(({ memoryMib }) => memoryMib));
+  if (Math.min(...duckdbTimes) < 1 || clickhouseTimes.some(({ memoryMib, times }) => memoryMib >= clickhouseFrom && times >= 0.995)) throw new Error("the text beside the times-as-fast chart is no longer true");
+
   const [wcolMost, clickhouseMost] = [cellAt("wcol", 6, 32768), cellAt("clickhouse", 6, 32768)];
   const gap = costliest(wcolMost, clickhouseMost);
   const clickhouseAhead = wcol.filter((cell) => {
@@ -396,7 +443,7 @@ export function scaling({ machine, cells }: Grid): string {
 <p>How long do ClickBench's 43 queries take as an engine gets more memory and more cores, and which engines still finish when it has little? We ran WCOL, DuckDB and ClickHouse on one machine, under the same limits.</p>
 <p>With plenty of memory, ClickHouse is the fastest. On 6 cores with 32 GiB it took ${seconds("clickhouse", 6, 32768)}, WCOL ${seconds("wcol", 6, 32768)} and DuckDB ${seconds("duckdb", 6, 32768)}. With less memory, WCOL slows down the least. On 6 cores with 2 GiB it took ${seconds("wcol", 6, 2048)}, ClickHouse ${seconds("clickhouse", 6, 2048)} and DuckDB ${seconds("duckdb", 6, 2048)}.</p>
 <p>These numbers are from ${daysOf(cells)}, with an older build of WCOL. We will measure all three again and replace them.</p>
-${legend}
+${legend(ENGINES, (engine) => NAME[engine])}
 
 <h2>More memory</h2>
 <figure>
@@ -455,6 +502,20 @@ ${corePanels.join("\n")}
 <figcaption>The same totals by number of cores, with 2 GiB and with 4 GiB. Memory stays the same as cores are added, so each core has less of it.</figcaption>
 </figure>
 <p>The disk appears to have changed speed partway through these runs, which changes the time of a query that writes to it. Compare the engines at one number of cores, but not one number of cores with another.</p>
+
+<h2>WCOL against DuckDB and ClickHouse</h2>
+<figure>
+${legend(OTHERS, (engine) => `Against ${NAME[engine]}`)}
+<div class="panels">
+${timesPanels.join("\n")}
+</div>
+<figcaption>How many times as fast as the other engine WCOL is, on the geometric mean, where every query counts the same. Like ClickBench, we first add 10 ms to each time. Hot is a query that has run before, and cold is its first try. A hollow mark counts only the queries that both engines finished.</figcaption>
+</figure>
+<p>Hot, WCOL was ${Math.min(...duckdbTimes).toFixed(1)} to ${Math.max(...duckdbTimes).toFixed(1)} times as fast as DuckDB. With ${memoryName(clickhouseFrom)} or more, ClickHouse was faster than WCOL, up to ${(1 / Math.min(...clickhouseTimes.map(({ times }) => times))).toFixed(1)} times as fast. With less memory WCOL was level with it or faster, up to ${Math.max(...clickhouseTimes.map(({ times }) => times)).toFixed(1)} times as fast.</p>
+<details>
+<summary>The numbers in a table</summary>
+${timesTable}
+</details>
 
 <h2>Where WCOL is behind</h2>
 <p>ClickHouse's total was lower than WCOL's in ${clickhouseAhead.length} of the ${wcol.length} configurations: ${configurations(clickhouseAhead)}.</p>

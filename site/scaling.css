@@ -36,6 +36,7 @@
 .panels .limit, .panels .value, .panels .end { fill: var(--ink); }
 .panels .value, .panels .end tspan { font-weight: 600; }
 .panels .grid { stroke: var(--line); }
+.panels .turn { stroke: var(--muted); stroke-width: 1.5; }
 
 .wcol { --engine: var(--wcol); }
 .duckdb { --engine: var(--duckdb); }

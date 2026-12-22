@@ -128,7 +128,7 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
     (
         "randomized ClickBench queries whose CTE or derived table holds a TIMESTAMP, which WCOL \
          does not write to Parquet",
-        &["Ra051", "Ra097", "Rb052"],
+        &["Ra097"],
     ),
     (
         "randomized ClickBench queries that read a CTE or derived table that groups or limits its \
@@ -188,17 +188,22 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
         ],
     ),
     (
-        "randomized ClickBench queries, Rc001 on, with an expression WCOL does not compute, \
-         or a CTE or derived table that holds a TIMESTAMP",
+        "randomized ClickBench queries, Rc001 on, with an expression WCOL does not \
+         compute, or a CTE or derived table that holds a TIMESTAMP",
         &[
-            "Rc018", "Rc041", "Rc049", "Rc072", "Rc074", "Rc078", "Rc088", "Rd002", "Rd005",
-            "Rd020", "Rd027", "Rd046", "Rd049", "Rd058", "Rd091", "Rd099", "Re010", "Re015",
-            "Re073", "Re078", "Re080", "Re092", "Re093", "Re098", "Rc002", "Rd066", "Re037",
+            "Rc002", "Rc018", "Rc049", "Rc074", "Rc078", "Rc088", "Rd002", "Rd005", "Rd020",
+            "Rd027", "Rd046", "Rd049", "Rd058", "Rd066", "Rd091", "Re010", "Re015", "Re073",
+            "Re080", "Re092", "Re093", "Re098",
         ],
     ),
     (
         "randomized ClickBench queries, Rc001 on, with a window function WCOL does not compute",
         &["Rc011", "Rd030", "Re019", "Re021", "Re034", "Re042"],
+    ),
+    (
+        "a CTE that holds the average of a DECIMAL, a DOUBLE of its integers, which no Parquet \
+         type names",
+        &["T411"],
     ),
 ];
 

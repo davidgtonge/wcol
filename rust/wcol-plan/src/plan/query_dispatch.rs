@@ -15,7 +15,7 @@ use crate::plan::physical_plan::{
 };
 use crate::plan::refusal::Refusal;
 use crate::plan::result::{
-    export_steps, exports_date, finalize_steps, result_columns, row_file, row_frames, row_steps,
+    export_steps, finalize_steps, result_columns, row_file, row_frames, row_steps,
     window_task_steps,
 };
 use crate::plan::scans::{best_units_first, node_scans, scan_output, top_k_ranges};
@@ -547,7 +547,6 @@ pub(crate) fn scan_graph(
             // ([`wcol_parquet::sink_columns`]): each under its result column's name.
             let mut programs = scans()?;
             for column in columns {
-                exports_date(&column.name, column.print)?;
                 for scan in &mut programs {
                     if let Some(entry) = scan.program.catalog.get_mut(column.column as usize) {
                         entry.name.clone_from(&column.name);

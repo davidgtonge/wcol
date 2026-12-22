@@ -28,6 +28,7 @@ use crate::plan::physical_plan::{
 use crate::plan::query_dispatch::{
     parse_sql, plan_inlined, plan_logical_job, same_schema, sql_error, PlannedQuery,
 };
+use crate::plan::result::check_exported;
 use crate::plan::sql_parser::{inline, Answer, KMeansOptions, Names, Query, SelectItem, Written};
 use crate::plan::subquery::{answer_subqueries, one_row, shift_sources, Answered, Sources};
 use wcol_data::catalog::Logical;
@@ -347,7 +348,10 @@ fn plan_steps(
                         "a SELECT without FROM has no Parquet export",
                     ))
                 }
-                Next::Query(planned, places) => (planned, places),
+                Next::Query(planned, places) => {
+                    check_exported(&planned.1)?;
+                    (planned, places)
+                }
             };
             let objects = sources.objects(places.clone());
             let rows = footers.iter().map(|footer| footer.rows).sum();
@@ -475,6 +479,10 @@ fn next_graph(
             Some(_) => err,
             None => err.context("sql"),
         })?;
+    // Before the pick runs, not once its rows are to be written.
+    if let Some(LateOutput::Parquet { .. }) = late {
+        check_exported(&planned.1)?;
+    }
     // A step left after the nested queries' is the pick's: only a late read runs one.
     match (late, steps) {
         (Some(_), []) => match plan_late_pick(&planned, &objects, batch_rows, config)? {

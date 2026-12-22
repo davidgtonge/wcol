@@ -2,7 +2,7 @@
 //! stored.
 
 use super::{
-    column_literal, compare_scaled, constant, expr_to_literal, no_row, ColumnLiteral, Columns,
+    column_literal, compare_scaled, expr_to_literal, fold, no_row, ColumnLiteral, Columns,
     PlanError, TYPED,
 };
 use crate::plan::sql_parser::Expr;
@@ -21,7 +21,7 @@ impl Columns<'_, '_> {
         right: &Expr<'_>,
     ) -> Result<Vec<Predicate>, PlanError> {
         let literal =
-            |expr: &Expr<'_>| expr_to_literal(expr).is_some() || constant::date(expr).is_some();
+            |expr: &Expr<'_>| expr_to_literal(expr).is_some() || fold::date(expr).is_some();
         let (operand, value, op) = match (literal(left), literal(right)) {
             // `literal op operand` is the comparison mirrored.
             (false, true) => (left, right, op),
@@ -33,7 +33,7 @@ impl Columns<'_, '_> {
                 let (op, value) = (CmpOp::Eq, Literal::Int(1));
                 return Ok(vec![Predicate::Compare { column, op, value }]);
             }
-            (true, true) if constant::holds(op, left, right)? => return Ok(Vec::new()),
+            (true, true) if fold::holds(op, left, right)? => return Ok(Vec::new()),
             (true, true) => return Ok(no_row(self.resolve(left)?).into()),
         };
         let column = self.resolve(operand)?;

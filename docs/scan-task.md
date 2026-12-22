@@ -999,8 +999,9 @@ exchanges as for any column. Scan wire version 3.
   columns are computed, and checked, on the rows the first filter keeps, before it drops
   some: like a `CASE` value, an overflow there can fail where DuckDB's would not.
 - Arithmetic (`+`, `-`, `*`, `/`, `%`), `CAST` (or `::`) to INTEGER, BIGINT or DOUBLE,
-  `FLOOR`, `ROUND(x, places)` of a float (half away from zero, as DuckDB's; of an integer it
-  is the integer) and a comparison of two numbers as a value (1 or 0) are number columns
+  `FLOOR`, `ROUND(x, places)` of a float (half away from zero of the value it holds, as
+  DuckDB's: 42.525, held as a little less, gives 42.52; of an integer it is the integer) and a
+  comparison of two numbers as a value (1 or 0) are number columns
   (`kernels/compute/number.rs`): each operand is a column, a table's floats too, a literal
   a constant one, read as a slice of `i64` or `f64` (borrowed, or widened into a buffer the
   column opens with) and computed in one loop chosen outside it. `/` gives a float, as
@@ -1028,6 +1029,12 @@ exchanges as for any column. Scan wire version 3.
 - A rows output (no top-k) keeps its dictionaries past their row group: a derived
   dictionary is shared, as the scanner's are, so its rows keep it too. A row query's
   computed columns are named in its Parquet output by their result names.
+- DuckDB computes a DECIMAL, which a number written with a point is, by its digits, and the
+  scan in a double. `ROUND`, `FLOOR`, `%` and a cast to an integer jump at a boundary, so of a
+  DECIMAL no double holds, such as `x * 0.35`, they are refused, and the refusal says to write
+  `CAST(x AS DOUBLE) * 0.35`, a DOUBLE in both (`sql_parser/plan/decimal.rs`). A comparison
+  is not: `x * 0.35 = 1.05` is false here where `x` is 3. Nor is a jump of such a DECIMAL read
+  from a step's table, which holds a float.
 - `NULLIF(a, b)` and `COALESCE(a, b, ...)` are `CASE`s (`CASE WHEN a <> b THEN a END`,
   `CASE WHEN a IS NOT NULL THEN a ... ELSE z END`); over aggregates they are values the
   finaliser computes, as is `ROUND`.
@@ -1039,7 +1046,7 @@ exchanges as for any column. Scan wire version 3.
   `INSTR` and `POSITION` of a text the query writes, the length before it; `YEAR(x)` and the like
   and `DATE_PART`, `EXTRACT`s; `DATE_DIFF` in days, months, quarters or years, a subtraction. As
   predicates, `CONTAINS`, `STARTS_WITH`, `ENDS_WITH` and `LIKE ... ESCAPE` are patterns.
-- What the query's constants settle is settled as it is planned (`sql_parser/constant.rs`): two
+- What the query's constants settle is settled as it is planned (`sql_parser/fold.rs`): two
   texts joined, the day a text cast to a DATE is, and a comparison of two literals, which is no
   predicate where it holds and one no row passes where it does not.
 - What a grouped query computes over its keys and aggregates is the finaliser's where it can

@@ -6,44 +6,50 @@ use wcol_exec::kernels::compute::Replace;
 use wcol_exec::program::compute::{ArithOp, Branch, ColumnExpr, TextMap, Type, Value};
 use wcol_predicate::{CmpOp, Literal, Predicate};
 
+/// DuckDB's function `name`, in lower case, of `args` as the expression it is, where it is one
+/// whatever its arguments' types.
+pub(super) fn expression<'a>(name: &str, args: &[Expr<'a>]) -> Option<Expr<'a>> {
+    Some(match (name, args) {
+        ("ifnull", [value, other]) => coalesce(std::slice::from_ref(value), other),
+
+        ("date_part" | "datepart", [field, value]) => {
+            call("extract", [field.clone(), value.clone()])
+        }
+        ("datetrunc", [field, value]) => call("date_trunc", [field.clone(), value.clone()]),
+        // `YEAR(x)` is EXTRACT(YEAR FROM x), and so for each field.
+        (field, [value]) if field == "epoch" || day::field(field).is_some() => {
+            extract(field, value)
+        }
+
+        ("concat", [_, ..]) => joined("", args),
+        // Each text after its separator, but for the first separator.
+        ("concat_ws", [Expr::Str(separator), args @ ..]) if !args.is_empty() => {
+            let start = separator.chars().count() as i64 + 1;
+            call("substring", [joined(separator, args), Expr::Int(start)])
+        }
+        ("left", [text, length @ Expr::Int(0..)]) => {
+            call("substring", [text.clone(), Expr::Int(1), length.clone()])
+        }
+        ("strpos" | "instr", [text, Expr::Str(found)]) => position(text, found),
+        _ => return None,
+    })
+}
+
 impl Columns<'_, '_> {
     /// The column computing DuckDB's function `name`, in lower case, of `args`.
     pub(super) fn function(&mut self, name: &str, args: &[Expr<'_>]) -> Result<u32, PlanError> {
+        if let Some(expr) = expression(name, args) {
+            return self.resolve(&expr);
+        }
         match (name, args) {
             ("abs", [value]) => self.absolute(value),
             ("sign", [value]) => self.sign(value),
             ("ceil" | "ceiling", [value]) => self.ceiling(value),
             ("greatest", [_, ..]) => self.furthest(CmpOp::GtEq, args),
             ("least", [_, ..]) => self.furthest(CmpOp::LtEq, args),
-            ("ifnull", [value, other]) => {
-                self.resolve(&coalesce(std::slice::from_ref(value), other))
-            }
-
-            ("date_part" | "datepart", [field, value]) => {
-                self.resolve(&call("extract", [field.clone(), value.clone()]))
-            }
-            ("datetrunc", [field, value]) => {
-                self.resolve(&call("date_trunc", [field.clone(), value.clone()]))
-            }
             ("date_diff" | "datediff", [Expr::Str(field), from, to]) => {
                 self.boundaries(field, from, to)
             }
-            // `YEAR(x)` is EXTRACT(YEAR FROM x), and so for each field.
-            (field, [value]) if field == "epoch" || day::field(field).is_some() => {
-                self.resolve(&extract(field, value))
-            }
-
-            ("concat", [_, ..]) => self.resolve(&joined("", args)),
-            // Each text after its separator, but for the first separator.
-            ("concat_ws", [Expr::Str(separator), args @ ..]) if !args.is_empty() => {
-                let start = separator.chars().count() as i64 + 1;
-                let texts = joined(separator, args);
-                self.resolve(&call("substring", [texts, Expr::Int(start)]))
-            }
-            ("left", [text, length @ Expr::Int(0..)]) => self.resolve(&call(
-                "substring",
-                [text.clone(), Expr::Int(1), length.clone()],
-            )),
             ("right", [text, Expr::Int(length @ 1..)]) => self.last(text, *length),
             // A start below 0 counts from the end.
             ("substring" | "substr", [text, start]) => match expr_to_literal(start) {
@@ -52,7 +58,6 @@ impl Columns<'_, '_> {
             },
             ("ltrim", [text]) => self.mapped(text, TextMap::TrimStart),
             ("rtrim", [text]) => self.mapped(text, TextMap::TrimEnd),
-            ("strpos" | "instr", [text, Expr::Str(found)]) => self.resolve(&position(text, found)),
             _ => Err(PlanError::Unsupported("a function WCOL does not compute")),
         }
     }
@@ -90,6 +95,7 @@ impl Columns<'_, '_> {
 
     /// 1 above 0, -1 below it, else 0, as of NaN, which is above every number.
     fn sign(&mut self, value: &Expr<'_>) -> Result<u32, PlanError> {
+        self.jumping([value])?;
         let value = self.number(value)?;
         let number = compare(value, CmpOp::LtEq, Literal::float(f64::INFINITY));
         let above = compare(value, CmpOp::Gt, Literal::Int(0));
@@ -116,6 +122,7 @@ impl Columns<'_, '_> {
 
     /// The least whole number not below `value`: an integer is its own.
     fn ceiling(&mut self, value: &Expr<'_>) -> Result<u32, PlanError> {
+        self.jumping([value])?;
         let value = self.number(value)?;
         if self.ty(value) == Some(Type::Int) {
             return Ok(value);

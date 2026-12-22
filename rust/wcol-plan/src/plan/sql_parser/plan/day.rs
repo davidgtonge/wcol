@@ -1,6 +1,6 @@
 //! The day a time is in, DuckDB's cast to a DATE, and the names of a date's fields.
 
-use super::{constant, Columns, PlanError};
+use super::{fold, Columns, PlanError};
 use crate::plan::sql_parser::Expr;
 use wcol_data::catalog::TimeUnit;
 use wcol_exec::program::compute::{ArithOp, CastTo, ColumnExpr, DateField, Type, Value};
@@ -28,7 +28,7 @@ impl Columns<'_, '_> {
     /// `cast`, `CAST(time AS DATE)`: of a text the query writes, the day it is; of a DATE,
     /// itself; or of a local TIMESTAMP. An instant's day is a time zone's.
     pub(super) fn day(&mut self, cast: &Expr<'_>, time: &Expr<'_>) -> Result<u32, PlanError> {
-        if let Some(days) = constant::date(cast) {
+        if let Some(days) = fold::date(cast) {
             let column = self.add(ColumnExpr::Constant(Value::Int(days * 86_400)))?;
             let to = CastTo::Date(TimeUnit::Seconds);
             return self.add(ColumnExpr::Cast { column, to });

@@ -8,7 +8,8 @@ use compact_parquet_thrift::encode::{
 use wcol_data::OwnedWcolBatch;
 use wcol_data::{utf8_span, Entries, EntryKind, WcolColumn};
 
-const FOOTER_BUDGET: usize = 64 * 1024;
+/// The room a file's footer is first given.
+const FOOTER_ROOM: usize = 64 * 1024;
 
 #[derive(Clone)]
 struct SchemaCol {
@@ -76,7 +77,6 @@ pub struct ParquetEncode {
     file_offset: u64,
     page_scratch: Vec<u8>,
     snappy_table: Vec<u32>,
-    footer_buf: Vec<u8>,
     pending: Vec<u8>,
     copy: CopyState,
     schema_checked: bool,
@@ -99,7 +99,7 @@ impl Default for ParquetEncodeConfig {
 }
 
 impl ParquetEncodeConfig {
-    /// Full-file row sink: larger groups, footer grows up to 1 MiB.
+    /// Full-file row sink: larger groups, and more of them.
     pub const FULL_FILE: Self = Self {
         max_row_group_rows: 65_536,
         max_row_groups: 8_192,
@@ -214,7 +214,6 @@ impl ParquetEncode {
             // needs the full-group worst case, and a shard export opens before its first row.
             page_scratch: Vec::new(),
             snappy_table: Vec::new(),
-            footer_buf: vec![0; FOOTER_BUDGET],
             pending: Vec::new(),
             copy: CopyState::None,
             schema_checked: false,
@@ -579,22 +578,20 @@ impl ParquetEncode {
                 places: &done.places,
             })
             .collect();
+        // Encoded straight into the output queue, as a row group is, in room doubled until it
+        // fits. No other limit: the footer comes last, so one would fail a file already written.
+        let queued = self.pending.len();
+        let mut room = FOOTER_ROOM;
         let footer_len = loop {
-            match write_footer(&mut self.footer_buf, &schema_cols, &footers) {
+            self.pending.resize(queued.saturating_add(room), 0);
+            match write_footer(&mut self.pending[queued..], &schema_cols, &footers) {
                 Ok(n) => break n,
-                Err(EncodeError::OutputFull) if self.footer_buf.len() < 1024 * 1024 => {
-                    let next = self
-                        .footer_buf
-                        .len()
-                        .saturating_mul(2)
-                        .max(self.footer_buf.len() + 4096);
-                    self.footer_buf.resize(next.min(1024 * 1024), 0);
-                }
+                Err(EncodeError::OutputFull) => room = room.saturating_mul(2),
                 Err(err) => return Err(Self::encode_err(err)),
             }
         };
-        let chunk = self.footer_buf[..footer_len].to_vec();
-        self.queue_bytes(&chunk);
+        self.pending.truncate(queued + footer_len);
+        self.mark_queued();
         self.file_offset = self
             .file_offset
             .checked_add(footer_len as u64)

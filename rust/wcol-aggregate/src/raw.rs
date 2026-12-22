@@ -17,7 +17,7 @@
 
 use core::ops::Range;
 
-use crate::agg::{self, Agg, AggError, FloatEntries, FloatRows, Input, IntEntries, IntRows};
+use crate::agg::{self, Agg, AggError, FloatEntries, FloatRows, Input, IntEntries, IntRows, Reads};
 use wcol_data::holds_null;
 
 /// The slot of an aggregate that reads no column: COUNT(*).
@@ -62,13 +62,12 @@ impl Kind {
 
     /// Whether `agg` can read a column of this kind.
     fn feeds(self, agg: Agg) -> bool {
-        match agg {
-            Agg::Count => true,
-            Agg::SumInt | Agg::MinInt | Agg::MaxInt => {
-                matches!(self, Kind::I64 | Kind::I32 | Kind::Bool)
-            }
-            Agg::SumFloat | Agg::MinFloat | Agg::MaxFloat => matches!(self, Kind::F64 | Kind::F32),
-            Agg::Sketch | Agg::MinText | Agg::MaxText => false,
+        match agg.reads() {
+            Reads::Presence => true,
+            Reads::Ints => matches!(self, Kind::I64 | Kind::I32 | Kind::Bool),
+            Reads::Floats => matches!(self, Kind::F64 | Kind::F32),
+            // Held states stay on their scan's table ([`sends`]).
+            Reads::Numbers | Reads::Text => false,
         }
     }
 
@@ -467,7 +466,7 @@ impl States<'_> {
     }
 
     fn ints(self, agg: Agg, offset: i8, present: Option<&[u8]>, value: impl Fn(usize) -> i64) {
-        debug_assert!(matches!(agg, Agg::SumInt | Agg::MinInt | Agg::MaxInt));
+        debug_assert_eq!(agg.reads(), Reads::Ints);
         self.each(present, |w, r| {
             w[0] = 1;
             agg::set_int(w, i128::from(value(r)) + i128::from(offset));
@@ -477,7 +476,14 @@ impl States<'_> {
     fn floats(self, agg: Agg, offset: i8, present: Option<&[u8]>, value: impl Fn(usize) -> f64) {
         let bits = match agg {
             Agg::SumFloat => f64::to_bits,
-            _ => agg::float_key,
+            Agg::MinFloat | Agg::MaxFloat => agg::float_key,
+            Agg::Count
+            | Agg::SumInt
+            | Agg::MinInt
+            | Agg::MaxInt
+            | Agg::Sketch
+            | Agg::MinText
+            | Agg::MaxText => unreachable!("a checked frame feeds {agg:?} no floats"),
         };
         self.each(present, |w, r| {
             w[0] = 1;

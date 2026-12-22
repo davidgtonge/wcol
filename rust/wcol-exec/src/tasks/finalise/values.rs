@@ -519,7 +519,8 @@ fn kinds(schema: &Schema) -> Vec<(Resolved, bool)> {
             Agg::Count | Agg::Sketch => (Resolved::I64, false),
             Agg::MinText | Agg::MaxText => (Resolved::Bytes, false),
             Agg::SumInt | Agg::MinInt | Agg::MaxInt if extreme => (Resolved::Wide, false),
-            _ => (Resolved::F64, extreme),
+            Agg::SumInt | Agg::MinInt | Agg::MaxInt => (Resolved::F64, false),
+            Agg::SumFloat | Agg::MinFloat | Agg::MaxFloat => (Resolved::F64, extreme),
         }
     });
     keys.chain(aggregates).collect()

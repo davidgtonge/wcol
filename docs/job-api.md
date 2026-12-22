@@ -35,7 +35,7 @@ The sync budget is `WCOL_JOB_SYNC_MS` (10 s by default). With `0`, every job is 
 
 ### Tuning
 
-These are optional. Without them, the planner and the coordinator decide.
+These are optional. Without them, or with `null` or a count of `0`, the planner and the coordinator decide. A value of the wrong type, or one the field does not take, gets `400` naming the field.
 
 | Field | Meaning |
 |---|---|
@@ -83,7 +83,7 @@ A query that reads any other column (another logical type, such as INTERVAL, FLO
 { "format": "json", "rowCap": 1000 }
 ```
 
-Returns rows. Without a `LIMIT`, the coordinator stops at `rowCap`.
+Returns rows. Without a `LIMIT`, the coordinator stops at `rowCap` (default 1000; 0 for no cap).
 
 ### `parquet`
 

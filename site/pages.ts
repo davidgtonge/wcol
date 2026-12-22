@@ -1,4 +1,4 @@
-/** The site's pages. Scaling is in scaling.ts. */
+/** The site's pages, but for the home page (home.ts) and Scaling (scaling.ts). */
 
 import { shellHtml } from "../src/browser/highlight.ts";
 import { type BenchRow, type BenchRun, geomean, ratioChart, timingsTable, totalSeconds } from "./bench.ts";
@@ -38,7 +38,7 @@ export function page(route: Route, title: string, body: string): string {
 </head>
 <body>
 ${nav(route)}
-<main>
+<main${route === "/" ? ' class="home"' : ""}>
 ${body}
 </main>
 </body>
@@ -56,47 +56,15 @@ export function playground(app: string): string {
 
 const runLink = (run: string, text: string) => `<a href="${GITHUB}/actions/runs/${run}">${text}</a>`;
 
-const LATEST = `${GITHUB}/releases/latest/download`;
-
-const DOWNLOADS = [
-  ["wcol-linux-x86_64.tar.gz", "Linux x64"],
-  ["wcol-linux-aarch64.tar.gz", "Linux arm64"],
-  ["wcol-macos-aarch64.tar.gz", "Mac (Apple silicon)"],
-  ["wcol-windows-x86_64.zip", "Windows x64"],
-] as const;
+export const LATEST = `${GITHUB}/releases/latest/download`;
 
 const snippet = (commands: string) => `<div class="snippet"><pre><code>${shellHtml(commands)}</code></pre></div>`;
 
-const QUICKSTART = snippet(`curl -L ${LATEST}/wcol-linux-$(uname -m).tar.gz |
+export const QUICKSTART = snippet(`curl -L ${LATEST}/wcol-linux-$(uname -m).tar.gz |
   tar xz
 curl -LO ${GITHUB}/raw/main/data/hits_subset_500k.parquet
 wcol-linux-$(uname -m)/native_run hits_subset_500k.parquet \\
   "SELECT RegionID, COUNT(*) AS n FROM hits GROUP BY RegionID ORDER BY n DESC LIMIT 5"`);
-
-export function home({ x86, arm }: Runs): string {
-  const row = (arch: string, run: BenchRun) =>
-    `<tr><td>${arch} (${run.cpu})</td><td>${totalSeconds(run, "wcolMs")}</td><td>${totalSeconds(run, "duckdbMs")}</td></tr>`;
-  return `<h1>WCOL</h1>
-<p>WCOL is a SQL engine for Parquet files, written in Rust. The same engine runs as a native program, in the browser, and on Cloudflare.</p>
-<p class="actions"><a class="primary" href="/playground/">Try it in your browser</a><a href="#download">Download</a><a href="${GITHUB}">GitHub</a></p>
-
-<h2 id="download">Download</h2>
-<p class="actions">${DOWNLOADS.map(([file, label]) => `<a href="${LATEST}/${file}">${label}</a>`).join("")}</p>
-<p>Or, on Linux, fetch it with a 60 MB sample file and run a query:</p>
-${QUICKSTART}
-<p>On a Mac, use <code>wcol-macos-aarch64</code> in place of <code>wcol-linux-$(uname -m)</code>. If macOS blocks a copy you downloaded with a browser, run <code>xattr -d com.apple.quarantine native_run</code> in its folder.</p>
-
-<h2>Speed</h2>
-<p>Total time for ClickBench's 43 queries over 100 million rows, with 4 threads and 12 GiB of memory for each engine:</p>
-<div class="scroll"><table>
-<thead><tr><th>CPU</th><th>WCOL</th><th>DuckDB 2.0.1</th></tr></thead>
-<tbody>${row("x86-64", x86)}${row("arm64", arm)}</tbody>
-</table></div>
-<p>ClickHouse is still faster. In a test on 19 December, an older build of WCOL took 2.0 times as long on x86-64 and 1.6 times on arm64 (<a href="${MAIN}/docs/benchmarks.md#against-clickhouse-in-a-lab-run">source</a>). These are our own runs, not ClickBench results. See ${runLink(x86.run, "the CI run")} or <a href="/benchmarks/">more detail</a>.</p>
-
-<h2>Limits</h2>
-<p>WCOL is experimental. Each query reads one table, and general joins are not supported. Unsupported SQL is refused with an error.</p>`;
-}
 
 export function howItWorks(): string {
   return `<h1>How it works</h1>

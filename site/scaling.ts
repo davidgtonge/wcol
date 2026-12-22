@@ -4,11 +4,11 @@ import fs from "node:fs";
 import { parseCsv } from "./bench.ts";
 import { GITHUB, MAIN } from "./pages.ts";
 
-const ENGINES = ["wcol", "duckdb", "clickhouse"] as const;
-type Engine = (typeof ENGINES)[number];
+export const ENGINES = ["wcol", "duckdb", "clickhouse"] as const;
+export type Engine = (typeof ENGINES)[number];
 /** The runner and its method are on a branch of their own, in draft pull request #75. */
 const METHOD = `${GITHUB}/blob/f37e657df0ced23344d103f8f59100968a34c10b/docs/matrix.md`;
-const NAME: Readonly<Record<Engine, string>> = { wcol: "WCOL", duckdb: "DuckDB", clickhouse: "ClickHouse" };
+export const NAME: Readonly<Record<Engine, string>> = { wcol: "WCOL", duckdb: "DuckDB", clickhouse: "ClickHouse" };
 
 type Answer = {
   readonly query: string;
@@ -19,7 +19,7 @@ type Answer = {
 };
 
 /** One engine at one number of cores and one memory limit. */
-type Cell = {
+export type Cell = {
   readonly engine: Engine;
   readonly version: string;
   readonly dates: readonly string[];
@@ -231,7 +231,7 @@ const listed = (items: readonly string[]) => (items.length < 2 ? items.join() : 
 const versionOf = (cells: readonly Cell[], engine: Engine) => cells.find((cell) => cell.engine === engine)!.version;
 
 /** The days the cells were measured, such as "20 and 21 December". */
-function daysOf(cells: readonly Cell[]): string {
+export function daysOf(cells: readonly Cell[]): string {
   const days = [...new Set(cells.flatMap((cell) => cell.dates))].sort().map((date) => new Date(date).toLocaleDateString("en-GB", { day: "numeric", month: "long", timeZone: "UTC" }));
   const month = days[0]!.split(" ")[1]!;
   return days.every((day) => day.endsWith(month)) ? `${listed(days.map((day) => day.split(" ")[0]!))} ${month}` : listed(days);

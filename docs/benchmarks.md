@@ -105,6 +105,23 @@ Milliseconds, the fastest of 5 runs, at `f185ecd` (run 50579494962). The ratio a
 
 </details>
 
+### In 96 MB of memory
+
+WCOL answered all 43 ClickBench queries on the full `hits.parquet` (100 million rows, 14.8 GB) with the memory of each query's process capped at 96 MB, and at 128, 160 and 200 MB. `main` at `5a0c1e4`, 2026-12-22, one worker thread.
+
+| Memory limit | WCOL's budget | Right | All 43 | WCOL's own memory, at most | Spill written, all 43 | Spill on disk, at most |
+|--:|--:|--:|--:|--:|--:|--:|
+| 200 MB | 128 MB | 43 of 43 | 352 s | 150 MB | 26.4 GB | 5.3 GB |
+| 160 MB | 96 MB | 43 of 43 | 396 s | 121 MB | 31.7 GB | 6.2 GB |
+| 128 MB | 72 MB | 43 of 43 | 476 s | 93 MB | 36.3 GB | 6.6 GB |
+| 96 MB | 48 MB | 43 of 43 | 588 s | 65 MB | 40.1 GB | 7.2 GB |
+| 200 MB, again | 128 MB | 43 of 43 | 350 s | 154 MB | 26.4 GB | 5.3 GB |
+
+- The limit is a hard one from Linux (cgroup `memory.max`), with no swap, and it covers the file cache too. WCOL's own memory leaves that cache out, and was read every 50 ms, so a shorter peak could be missed.
+- What does not fit in memory goes to temporary files, so this needs a disk. The machine was a 6-core AMD Ryzen 5 3600 with local NVMe drives. Other work ran on it at times.
+- Each query ran once a pass, one at a time. The answers match DuckDB 2.0.1's. Q17 has an unordered `LIMIT`, so DuckDB counted the groups that WCOL named. Where a `LIMIT` cuts through tied rows, DuckDB was given WCOL's order for the ties.
+- Every query's time, memory and spill is in [docs/results/low-memory-5a0c1e4.csv](results/low-memory-5a0c1e4.csv).
+
 ### Against ClickHouse, in a lab run
 
 This is one lab run, not a ClickBench submission, and CI does not repeat it. Draft PR [#59](https://github.com/davidgtonge/wcol/pull/59) ran ClickHouse 27.1.1.914, DuckDB 2.0.1 and WCOL on one CI runner per architecture, query by query, at `main`'s `dbf2467` on 2026-12-19 (run [50533226879](https://github.com/davidgtonge/wcol/actions/runs/50533226879)). Each engine ran as ClickBench runs it: the page cache dropped before each query's first of three tries, and the hot time the faster of the second and third. ClickHouse ran as ClickBench's `clickhouse-parquet` entry, one server for a query's three tries, with its default settings. DuckDB ran as `duckdb-parquet`, a new process for each try. WCOL ran in one process for each query's three tries, as a server would, with 4 threads and 12 GiB. The run did not check answers; CI's bench of the same commit did. Its rows are in [docs/results/hot-lab-clickhouse-dbf2467.csv](results/hot-lab-clickhouse-dbf2467.csv).

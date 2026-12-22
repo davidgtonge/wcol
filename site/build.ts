@@ -7,7 +7,8 @@
 import fs from "node:fs";
 import path from "node:path";
 import { latestRun } from "./bench.ts";
-import { benchmarks, docs, home, howItWorks, page, playground } from "./pages.ts";
+import { home } from "./home.ts";
+import { benchmarks, docs, howItWorks, page, playground } from "./pages.ts";
 import { readGrid, scaling } from "./scaling.ts";
 
 const SITE = import.meta.dirname;
@@ -31,10 +32,11 @@ if (!fs.existsSync(APP)) throw new Error("no dist/browser: run npm run build:was
 fs.rmSync(DIST, { recursive: true, force: true });
 
 const run = latestRun(path.join(ROOT, "docs/results"));
-write("index.html", page("/", "WCOL: SQL for Parquet files", home(run)));
+const grid = readGrid(path.join(ROOT, "docs/results/scaling-grid.csv"));
+write("index.html", page("/", "WCOL: SQL for Parquet files", home(run, grid)));
 write("how-it-works/index.html", page("/how-it-works/", "How it works", howItWorks()));
 write("benchmarks/index.html", page("/benchmarks/", "Benchmarks", benchmarks(run)));
-write("scaling/index.html", page("/scaling/", "Scaling", scaling(readGrid(path.join(ROOT, "docs/results/scaling-grid.csv")))));
+write("scaling/index.html", page("/scaling/", "Scaling", scaling(grid)));
 write("docs/index.html", page("/docs/", "Docs", docs()));
 
 fs.cpSync(APP, path.join(DIST, "playground"), { recursive: true });

@@ -7,6 +7,7 @@ use std::borrow::Cow;
 
 use super::lower::{lower, same_name, Nested, Read};
 use super::plan::has_aggregate;
+use super::walk::children;
 use super::{BinOp, Cte, Expr, Ident, PlanError, Query, SelectItem, Source, Written};
 
 /// What a nested query gave, by its id, once the steps before it ran.
@@ -198,51 +199,6 @@ fn find<'s, 'a>(
     None
 }
 
-/// The expressions `expr` holds, its subquery's aside.
-pub(super) fn children<'e, 'a>(expr: &'e Expr<'a>) -> Vec<&'e Expr<'a>> {
-    match expr {
-        Expr::Binary { left, right, .. }
-        | Expr::Compare { left, right, .. }
-        | Expr::Like {
-            left,
-            pattern: right,
-            ..
-        }
-        | Expr::And(left, right)
-        | Expr::Or(left, right) => vec![left, right],
-        Expr::Agg { arg: one, .. }
-        | Expr::Not(one)
-        | Expr::IsNull { left: one, .. }
-        | Expr::Cast { expr: one, .. }
-        | Expr::ColumnOr { otherwise: one, .. }
-        | Expr::InQuery { left: one, .. } => vec![one],
-        Expr::Between {
-            left, low, high, ..
-        } => vec![left, low, high],
-        Expr::In { left, values, .. } => std::iter::once(&**left).chain(values).collect(),
-        Expr::Call { args, .. } => args.iter().collect(),
-        Expr::Case {
-            branches,
-            otherwise,
-        } => (branches.iter().flat_map(|(when, then)| [when, then]))
-            .chain(otherwise.as_deref())
-            .collect(),
-        Expr::Window(window) => std::iter::once(&window.function)
-            .chain(&window.partition)
-            .chain(window.order.iter().map(|item| &item.expr))
-            .collect(),
-        Expr::Star
-        | Expr::Ident(_)
-        | Expr::Qualified { .. }
-        | Expr::Int(_)
-        | Expr::Number(_)
-        | Expr::Str(_)
-        | Expr::Subquery(_)
-        | Expr::Exists { .. }
-        | Expr::Null => Vec::new(),
-    }
-}
-
 /// [`inline`] of `query`, where the queries of WITHs around it, `outer`, are in scope: a later
 /// one hides an earlier of its name. Nesting is bounded by the parser's count of nested queries.
 fn inline_in<'s, 'a>(
@@ -341,13 +297,8 @@ fn merged<'a>(
         ));
     }
     let written = renamed(&query, written, columns)?;
-    let names = written.iter().map(|item| match (item.alias, &item.expr) {
-        (Some(alias), _) => Some(alias),
-        (None, Expr::Ident(name) | Expr::Qualified { column: name, .. }) => Some(*name),
-        (None, _) => None,
-    });
     Ok(Nested {
-        names: names.collect(),
+        names: written.iter().map(SelectItem::name).collect(),
         star: query
             .select
             .iter()

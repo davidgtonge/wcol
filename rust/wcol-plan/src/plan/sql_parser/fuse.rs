@@ -4,10 +4,9 @@
 //! combination keeps. A pure rewrite of the syntax tree, which [`super::unnest`] applies where
 //! it fits.
 
-use super::inline::children;
 use super::lower::same_name;
-use super::walk::visit_mut;
-use super::{AggFn, Expr, Ident, OrderItem, Query, Scope, SelectItem, Source, Written};
+use super::walk::{children, visit_mut};
+use super::{AggFn, Expr, Ident, OrderItem, Query, SelectItem, Source, Written};
 use wcol_predicate::CmpOp;
 
 /// A grouped query of one source, its names unqualified: what fusion combines.
@@ -206,19 +205,12 @@ pub(super) fn fuse<'a>(
         return None;
     }
     let query = Query {
-        distinct: false,
         select: selects[0].clone(),
-        from: Scope {
-            with: Vec::new(),
-            source: Source::Named(source),
-        },
-        alias: None,
         where_: conjunction(where_),
         group_by: keys,
         having: conjunction(having),
         order_by,
-        offset: None,
-        limit: None,
+        ..Written::plain(Vec::new(), Source::Named(source))
     };
     Some((query, selects))
 }

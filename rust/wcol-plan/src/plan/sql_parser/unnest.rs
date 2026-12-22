@@ -8,12 +8,12 @@
 use super::fuse::{
     conjunction, conjuncts, fuse, names_key, null_where_absent, Branch, Keep, Nulls,
 };
-use super::inline::{children, grouped};
+use super::inline::grouped;
 use super::lower::same_name;
-use super::walk::{nested_mut, visit_all, visit_mut};
+use super::walk::{children, nested_mut, visit_all, visit_mut};
 use super::{
-    Expr, Ident, Join, JoinKind, Joined, Names, OrderItem, PlanError, Query, Scope, SelectItem,
-    SetOpKind, Source, Subquery, Written,
+    Expr, Ident, Join, JoinKind, Joined, Names, OrderItem, PlanError, Query, SelectItem, SetOpKind,
+    Source, Subquery, Written,
 };
 use wcol_predicate::CmpOp;
 
@@ -99,7 +99,7 @@ fn join<'a>(query: &mut Written<'a>, ctes: &Ctes<'a>, names: &'a Names) -> Resul
         if item.expr == Expr::Star {
             return Err(PlanError::Unsupported("SELECT * of a JOIN"));
         }
-        item.alias = output_name(item);
+        item.alias = item.name();
     }
     if key_join(query, &join, ctes) {
         return Ok(());
@@ -167,7 +167,7 @@ fn join<'a>(query: &mut Written<'a>, ctes: &Ctes<'a>, names: &'a Names) -> Resul
     for ((side, items), given) in sides.zip(given) {
         for (item, given) in items.into_iter().zip(given) {
             let joined = names.add(format!("#{}", select.len()));
-            renamed.push((side, output_name(&item), given.then_some(joined)));
+            renamed.push((side, item.name(), given.then_some(joined)));
             select.push(SelectItem {
                 expr: item.expr,
                 alias: Some(joined),
@@ -463,7 +463,9 @@ fn key_join<'a>(query: &mut Written<'a>, join: &Join<'a>, ctes: &Ctes<'a>) -> bo
         };
         let grouped_rows = branch_read(&rows.source, ctes).is_some();
         let unique = read.group_by == [item.expr.clone()] && !grouped_rows;
-        let column = output_name(item).filter(|_| unique && join.kind == JoinKind::Inner)?;
+        let column = item
+            .name()
+            .filter(|_| unique && join.kind == JoinKind::Inner)?;
         let is_key = move |expr: &Expr<'a>| {
             matches!(*expr, Expr::Qualified { table, column: own }
                 if same_name(table, name) && same_name(own, column))
@@ -472,7 +474,7 @@ fn key_join<'a>(query: &mut Written<'a>, join: &Join<'a>, ctes: &Ctes<'a>) -> bo
         let (_, key) = pairs
             .into_iter()
             .find(|(own, key)| is_key(own) && column_of(key, rows_name).is_some())?;
-        let mut keys = plain(vec![Expr::Ident(column)], side.source.clone());
+        let mut keys = Written::plain(vec![Expr::Ident(column)], side.source.clone());
         keys.alias = side.alias;
         Some((rows.clone(), (**key).clone(), keys, is_key))
     });
@@ -582,7 +584,7 @@ fn reduced<'a>(
     if !same_name(outer, read) {
         return None;
     }
-    let mut rows = plain(Vec::new(), query.from.source.clone());
+    let mut rows = Written::plain(Vec::new(), query.from.source.clone());
     (rows.alias, rows.where_) = (query.alias, conjunction(filter.to_vec()));
     let name = query.alias.unwrap_or(outer);
     let rows = grouped_by(
@@ -609,27 +611,6 @@ fn grouped_by<'a>(mut query: Written<'a>, key: Expr<'a>) -> Written<'a> {
     (query.group_by, query.order_by) = (vec![key], Vec::new());
     (query.offset, query.limit) = (None, None);
     query
-}
-
-/// `SELECT exprs FROM source`.
-fn plain<'a>(exprs: Vec<Expr<'a>>, source: Source<'a>) -> Written<'a> {
-    Query {
-        distinct: false,
-        select: (exprs.into_iter())
-            .map(|expr| SelectItem { expr, alias: None })
-            .collect(),
-        from: Scope {
-            with: Vec::new(),
-            source,
-        },
-        alias: None,
-        where_: None,
-        group_by: Vec::new(),
-        having: None,
-        order_by: Vec::new(),
-        offset: None,
-        limit: None,
-    }
 }
 
 /// Whether `expr` holds a query of its own.
@@ -741,19 +722,9 @@ fn column_of<'a>(expr: &Expr<'a>, table: Ident<'a>) -> Option<Ident<'a>> {
     }
 }
 
-/// The name a SELECT item answers to, if any.
-fn output_name<'a>(item: &SelectItem<'a>) -> Option<Ident<'a>> {
-    match (item.alias, &item.expr) {
-        (Some(alias), _) => Some(alias),
-        (None, Expr::Ident(name) | Expr::Qualified { column: name, .. }) => Some(*name),
-        _ => None,
-    }
-}
-
 /// The expression `branch` selects as `column`.
 fn output_expr<'a>(branch: &Branch<'a>, column: Ident<'a>) -> Option<Expr<'a>> {
-    let named =
-        |item: &&SelectItem<'a>| output_name(item).is_some_and(|own| same_name(own, column));
+    let named = |item: &&SelectItem<'a>| item.name().is_some_and(|own| same_name(own, column));
     branch
         .select
         .iter()

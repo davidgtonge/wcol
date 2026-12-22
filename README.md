@@ -67,8 +67,11 @@ cargo run --release -p wcol --features native --bin native_run -- \
   --memory 1073741824 --threads 4
 ```
 
-The query prints JSON. For older x86-64 Linux CPUs and optional Parquet codecs, see the
-[native build notes](docs/native-host.md) and [codec support](rust/wcol-parquet/docs/pages-and-codecs.md).
+The query prints JSON and reports elapsed time to stderr, from opening the file through
+flushing the answer. The memory budget defaults to three quarters of the memory it may use (physical memory, or its
+cgroup's `memory.max` where that is less), or all of it but 1 GiB above 4 GiB.
+See the [native build notes](docs/native-host.md) and [codec support](rust/wcol-parquet/docs/pages-and-codecs.md)
+for older x86-64 Linux CPUs and optional Parquet codecs.
 
 ### Build and test
 

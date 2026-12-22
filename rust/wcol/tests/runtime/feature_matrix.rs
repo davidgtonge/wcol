@@ -131,9 +131,7 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
     (
         "randomized ClickBench queries, Rc001 on, with a FULL or CROSS JOIN, a JOIN of a \
          JOIN, or a JOIN beside another gap",
-        &[
-            "Rc007", "Rc086", "Rd048", "Rd095", "Re002", "Re077", "Re083",
-        ],
+        &["Rc007", "Rc086", "Rd048", "Rd095", "Re002", "Re077"],
     ),
     (
         "randomized ClickBench queries, Rc001 on, with a UNION, or an INTERSECT or EXCEPT \
@@ -159,11 +157,11 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
          type names",
         &["T411"],
     ),
+    ("a float cast to text", &["E428"]),
     (
         "a UNION of two types in one column, or of a table's * without ALL",
         &["S232", "S245", "S263"],
     ),
-    ("a float cast to text", &["E428"]),
 ];
 
 /// Cases of pages a build decodes only with one of `wcol-parquet`'s codec features, a known gap

@@ -19,7 +19,7 @@ use wcol_plan::plan::execution_graph::RootOutputKind;
 use wcol_plan::plan::job_plan::{plan_next, JobPlan, PlanRequest};
 use wcol_plan::plan::{ExecutionPlan, TaskProgram};
 
-use crate::file_at::{read_exact_at, temp_file};
+use crate::file_at::{read_exact_at, storage_failed, temp_file};
 use crate::run_native::{run_native, Executor, NativeRun, SinkOutput, Source};
 
 /// One graph's run: each task's kind, in plan order, beside what `run_native` measured. A JSON
@@ -91,8 +91,9 @@ impl StepTables {
                 .iter()
                 .filter(|task| edges.iter().all(|edge| edge.from != task.id));
             for task in sinks {
-                let file = temp_file().map_err(|err| format!("a step's file: {err}"))?;
-                files.push((task.id, file.try_clone().map_err(|err| err.to_string())?));
+                let failed = |err| storage_failed("a step's file", err);
+                let file = temp_file().map_err(failed)?;
+                files.push((task.id, file.try_clone().map_err(failed)?));
                 self.files.push(file);
             }
         }
@@ -163,16 +164,16 @@ pub fn json_body(
 /// A Parquet file's footer, read from its tail and parsed: its length and magic, then the
 /// footer itself.
 pub fn footer(file: &File) -> Result<Arc<Plan>, String> {
-    let (n, bytes) = footer_bytes(file)?;
+    let (n, bytes) = footer_bytes(file).map_err(|err| err.to_string())?;
     let plan = plan_footer(&bytes, n).map_err(|err| format!("{err:?}"))?;
     Ok(Arc::new(plan))
 }
 
 /// A Parquet file's size and footer bytes, read from its tail.
-fn footer_bytes(file: &File) -> Result<(u64, Vec<u8>), String> {
-    let read =
-        |buf: &mut [u8], offset: u64| read_exact_at(file, buf, offset).map_err(|e| e.to_string());
-    let n = file.metadata().map_err(|err| err.to_string())?.len();
+fn footer_bytes(file: &File) -> WcolResult<(u64, Vec<u8>)> {
+    let failed = |err| storage_failed("footer", err);
+    let read = |buf: &mut [u8], offset: u64| read_exact_at(file, buf, offset).map_err(failed);
+    let n = file.metadata().map_err(failed)?.len();
     let mut tail = [0u8; 8];
     if n < 12 {
         return Err("not a Parquet file".into());

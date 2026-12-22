@@ -1,3 +1,5 @@
+use wcol_data::error::ErrorClass;
+
 use super::*;
 
 /// `bytes`, lent as a put's or a read's.
@@ -5,11 +7,11 @@ fn lent(bytes: &mut [u8]) -> Lent {
     Lent::new(bytes.as_mut_ptr(), bytes.len()).unwrap()
 }
 
-fn put(spill: &mut Spill, key: &str, mut bytes: Vec<u8>) -> Result<(), String> {
+fn put(spill: &mut Spill, key: &str, mut bytes: Vec<u8>) -> WcolResult<()> {
     spill.put(key, lent(&mut bytes))?.run()
 }
 
-fn read(spill: &Spill, key: &str, offset: u64, buf: &mut [u8]) -> Result<(), String> {
+fn read(spill: &Spill, key: &str, offset: u64, buf: &mut [u8]) -> WcolResult<()> {
     spill.read(key, offset, lent(buf))?.run()
 }
 
@@ -58,4 +60,31 @@ fn placed_ops_run_in_any_order_on_any_thread() {
     read(&spill, "a", 0, &mut back).unwrap();
     assert!(back[..4096].iter().all(|&b| b == 1) && back[4096..].iter().all(|&b| b == 2));
     assert_eq!(spill.bytes, 4196);
+}
+
+/// Storage that fails a put or a read is not the engine's bug: the op fails as one another
+/// attempt may finish, and says why.
+#[test]
+fn a_spill_file_that_fails_may_be_retried() {
+    let mut spill = Spill::default();
+    put(&mut spill, "a", vec![1; 8]).unwrap();
+    spill.file.file().unwrap().set_len(4).unwrap();
+    let cut = read(&spill, "a", 0, &mut [0; 8]).unwrap_err();
+    assert!(cut.as_str().starts_with("spill read at 0: "), "{cut}");
+
+    // Any file opened for reads alone: this test's own program.
+    let unwritable = File::open(std::env::current_exe().unwrap()).unwrap();
+    let mut spill = Spill {
+        file: Arc::new(RunFile(OnceLock::from(unwritable))),
+        ..Spill::default()
+    };
+    let refused = put(&mut spill, "a", vec![1; 8]).unwrap_err();
+    assert!(
+        refused.as_str().starts_with("spill write at 0: "),
+        "{refused}"
+    );
+    assert_eq!(
+        [cut, refused].map(|err| err.class()),
+        [ErrorClass::Retryable; 2]
+    );
 }

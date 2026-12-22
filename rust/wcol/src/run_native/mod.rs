@@ -45,8 +45,8 @@ use std::io::{self, ErrorKind, Write};
 use std::time::{Duration, Instant};
 
 use crate::alloc_track;
-use crate::file_at::read_exact_at;
-use wcol_data::error::{ErrorClass, WcolError};
+use crate::file_at::{read_exact_at, storage_failed};
+use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_exec::program::types::{CLAIM_SOURCE, NO_UNIT};
 use wcol_exec::tasks::reduce::frame_bytes;
 use wcol_exec::tasks::reduce::program::SpillTarget;
@@ -281,16 +281,20 @@ pub enum Source<'a> {
 }
 
 impl Source<'_> {
-    /// Fill `buf` with the source's bytes from `offset`.
-    fn read_exact_at(self, buf: &mut [u8], offset: u64) -> Result<(), String> {
+    /// Fill `buf` with the source's bytes from `offset`. A read past its end is the input's
+    /// fault: its footer names bytes it does not have.
+    fn read_exact_at(self, buf: &mut [u8], offset: u64) -> WcolResult<()> {
         let len = buf.len();
-        let out_of_range = || format!("read at {offset}+{len} is out of range");
+        let out_of_range = || {
+            let message = format!("read at {offset}+{len} is out of range");
+            WcolError::new(ErrorClass::BadInput, message)
+        };
         match self {
             Source::File(file) => read_exact_at(file, buf, offset).map_err(|err| {
                 if err.kind() == ErrorKind::UnexpectedEof {
                     out_of_range()
                 } else {
-                    format!("read at {offset}+{len}: {err}")
+                    storage_failed(format_args!("read at {offset}+{len}"), err)
                 }
             }),
             Source::Memory(bytes) => {
@@ -884,7 +888,7 @@ enum Completion {
     /// (`ok`) or refused.
     Spill { ok: bool, waited: Duration },
     /// The I/O operation failed.
-    Failed(String),
+    Failed(WcolError),
 }
 
 /// What a task's run needs from the executor running it. The run itself, its session's steps
@@ -1020,10 +1024,10 @@ impl<W: Write> Task<W> {
         } = self;
         let pipeline = session.pipeline_stats();
         drop(session);
-        let fail = |error: String| task_error(id, error);
         let sink = match sink {
             Some(mut out) => {
-                out.flush().map_err(|err| fail(format!("sink: {err}")))?;
+                out.flush()
+                    .map_err(|err| task_error(id, storage_failed("sink", err)))?;
                 Some(out)
             }
             None => None,
@@ -1138,7 +1142,6 @@ impl<W: Write> Task<W> {
     /// Write what a sink's `port` holds to its writer: whether there was anything. A port with
     /// neither an edge nor a sink keeps what it holds, and its task waits ([`Self::wait`]).
     fn write_sink(&mut self, port: u32) -> Result<bool, NativeError> {
-        let fail = |error: String| task_error(self.id, error);
         let Some(sink) = self.sink.as_mut().filter(|_| port == 0) else {
             return Ok(false);
         };
@@ -1147,7 +1150,7 @@ impl<W: Write> Task<W> {
             return Ok(false);
         }
         sink.write_all(bytes)
-            .map_err(|err| fail(format!("sink: {err}")))?;
+            .map_err(|err| task_error(self.id, storage_failed("sink", err)))?;
         self.session
             .output_release(port)
             .map_err(|err| task_error(self.id, err))?;
@@ -1301,19 +1304,16 @@ fn read(sources: &[Source], read: Read) -> Completion {
         into,
     } = read;
     let Some(&from) = sources.get(source) else {
-        return Completion::Failed(format!("read of source {source}, which the run lacks"));
+        return Completion::Failed(format!("read of source {source}, which the run lacks").into());
     };
     let mut buf = into;
     let read = match buf.get_mut(..len) {
         Some(room) => from.read_exact_at(room, offset),
-        None => Err(format!(
-            "a {len}-byte read into a {}-byte buffer",
-            buf.len()
-        )),
+        None => Err(format!("a {len}-byte read into a {}-byte buffer", buf.len()).into()),
     };
     match read {
         Ok(()) => Completion::Read { ticket, buf, len },
-        Err(why) => Completion::Failed(format!("source {source}: {why}")),
+        Err(why) => Completion::Failed(why.context(format_args!("source {source}"))),
     }
 }
 

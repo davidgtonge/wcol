@@ -102,10 +102,7 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
             "S04", "S05", "S06", "S07", "S08", "S09", "S10", "S14", "S23", "S35", "S48", "S120",
         ],
     ),
-    (
-        "QUALIFY",
-        &["S13"],
-    ),
+    ("QUALIFY", &["S13"]),
     (
         "USING SAMPLE, * EXCLUDE, * REPLACE and read_parquet",
         &["S15", "S16", "S17", "S20"],
@@ -136,16 +133,12 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
     (
         "randomized ClickBench queries that read a CTE or derived table that groups or limits its \
          rows (multi-stage aggregation), besides scalar expressions",
-        &[
-            "Ra032", "Ra057", "Ra073", "Rb042", "Rb099",
-        ],
+        &["Ra032", "Ra057", "Ra073", "Rb042", "Rb099"],
     ),
     (
         "randomized ClickBench queries with windows beside another gap (|| or an expression over \
          aggregates), besides the above",
-        &[
-            "Ra033", "Rb044",
-        ],
+        &["Ra033", "Rb044"],
     ),
     (
         "randomized ClickBench queries with joins, or IN, EXISTS or scalar subqueries, \
@@ -198,9 +191,9 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
         "randomized ClickBench queries, Rc001 on, with an expression WCOL does not \
          compute, or a CTE or derived table that holds a TIMESTAMP",
         &[
-            "Rc002", "Rc018", "Rc049", "Rc074", "Rc078", "Rc088", "Rd002",
-            "Rd005", "Rd020", "Rd027", "Rd046", "Rd049", "Rd058", "Rd066", "Rd091",
-            "Re010", "Re015", "Re073", "Re080", "Re092", "Re093", "Re098",
+            "Rc002", "Rc018", "Rc049", "Rc074", "Rc078", "Rc088", "Rd002", "Rd005", "Rd020",
+            "Rd027", "Rd046", "Rd049", "Rd058", "Rd066", "Rd091", "Re010", "Re015", "Re073",
+            "Re080", "Re092", "Re093", "Re098",
         ],
     ),
     (

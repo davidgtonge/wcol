@@ -1,5 +1,6 @@
 //! Recursive-descent parser from tokens to the syntax tree.
 
+use super::plan::date_days;
 use super::*;
 use std::borrow::Cow;
 use wcol_predicate::CmpOp;
@@ -666,7 +667,7 @@ impl<'a> Parser<'a> {
         if self.cur.kind == TokKind::KwIn {
             self.bump()?;
             self.expect(TokKind::LParen)?;
-            if self.opens_query() {
+            if self.opens_query()? {
                 return Ok(Expr::InQuery {
                     left: Box::new(left),
                     query: self.parse_subquery()?,
@@ -779,10 +780,50 @@ impl<'a> Parser<'a> {
         Ok(nested)
     }
 
-    /// Whether the token after a `(` begins a query.
-    fn opens_query(&self) -> bool {
-        self.cur.kind == TokKind::KwSelect
-            || (self.cur.kind == TokKind::Ident && self.cur.lex.eq_ignore_ascii_case("with"))
+    /// Whether what follows a `(` is a query through its `)`, which may begin with queries in
+    /// brackets of their own: `(SELECT 1) EXCEPT SELECT 2`, but not `(SELECT 1) + 1`.
+    fn opens_query(&mut self) -> PResult<bool> {
+        let (at, cur) = (self.lx.i, self.cur);
+        let opens = self.skip_query();
+        (self.lx.i, self.cur) = (at, cur);
+        opens
+    }
+
+    /// Whether a query begins here, its leading brackets each closed where a query goes on or
+    /// ends, with the parser moved past the last of them.
+    fn skip_query(&mut self) -> PResult<bool> {
+        let mut leading = 0;
+        while self.eat(TokKind::LParen)? {
+            leading += 1;
+        }
+        if self.cur.kind != TokKind::KwSelect && !self.cur_is("with") {
+            return Ok(false);
+        }
+        let mut open = leading;
+        while leading > 0 {
+            match self.cur.kind {
+                TokKind::Eof => return Ok(false),
+                TokKind::LParen => open += 1,
+                TokKind::RParen => open -= 1,
+                _ => {}
+            }
+            self.bump()?;
+            if open < leading {
+                leading = open;
+                let ends = matches!(
+                    self.cur.kind,
+                    TokKind::RParen | TokKind::KwOrder | TokKind::KwLimit | TokKind::KwOffset
+                );
+                if !ends
+                    && !["union", "intersect", "except"]
+                        .iter()
+                        .any(|op| self.cur_is(op))
+                {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
     }
 
     /// A subquery after its `(`, through its `)`, numbered as it closes.
@@ -883,7 +924,16 @@ impl<'a> Parser<'a> {
                 let id = self.parse_ident()?;
                 // `DATE 'YYYY-MM-DD'` is its string, which a date column reads as a date.
                 if id.0.eq_ignore_ascii_case("date") && self.cur.kind == TokKind::Str {
-                    return self.parse_primary();
+                    let at = self.cur.start;
+                    let date = self.parse_primary()?;
+                    // Selected, it prints as it is written.
+                    if !matches!(&date, Expr::Str(text) if date_days(text).is_some()) {
+                        return Err(ParseError {
+                            msg: "a DATE literal but 'YYYY-MM-DD'",
+                            at,
+                        });
+                    }
+                    return Ok(date);
                 }
                 if id.0.eq_ignore_ascii_case("cast") && self.eat(TokKind::LParen)? {
                     let expr = Box::new(self.parse_expr_bp(0)?);
@@ -954,7 +1004,7 @@ impl<'a> Parser<'a> {
 
             TokKind::LParen => {
                 self.bump()?;
-                if self.opens_query() {
+                if self.opens_query()? {
                     return self.parse_subquery().map(Expr::Subquery);
                 }
                 let e = self.parse_expr_bp(0)?;

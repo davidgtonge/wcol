@@ -1070,6 +1070,49 @@ fn set_operation(query: &Written<'_>) -> String {
     }
 }
 
+/// Brackets around a query, or around the first of a set operation, leave it a query, which IN
+/// takes as a set; around a value in an expression or a list they do not.
+#[test]
+fn a_query_in_brackets_is_still_a_query() {
+    let of = |set: &str| format!("SELECT k FROM t WHERE k IN ({set})");
+    for (query, expected) in [
+        ("(SELECT k FROM a)", "a"),
+        ("((SELECT k FROM a))", "a"),
+        ("(SELECT k FROM a) EXCEPT SELECT k FROM b", "(a EXCEPT b)"),
+        (
+            "((SELECT k FROM a LIMIT 1) UNION SELECT f(k) FROM b) INTERSECT (SELECT k FROM c)",
+            "(([a] UNION b) INTERSECT c)",
+        ),
+        ("(SELECT k FROM a) ORDER BY k LIMIT 1", "a"),
+    ] {
+        let sql = of(query);
+        let Ok(Some(Expr::InQuery { query: set, .. })) = parse_sql_v0(&sql).map(|q| q.where_)
+        else {
+            panic!("{query} is not read as a query");
+        };
+        assert_eq!(set_operation(&set.query), expected, "{query}");
+    }
+    for list in [
+        "(SELECT MIN(k) FROM a), 5",
+        "((SELECT MIN(k) FROM a) + 1)",
+        "(1 + 1)",
+    ] {
+        let sql = of(list);
+        let filter = parse_sql_v0(&sql).map(|query| query.where_);
+        assert!(matches!(filter, Ok(Some(Expr::In { .. }))), "{list}");
+    }
+}
+
+/// A DATE literal is its string, which prints as written where it is selected.
+#[test]
+fn a_date_literal_is_a_date_as_it_prints() {
+    assert!(parse_sql_v0("SELECT DATE '2020-01-02' FROM t").is_ok());
+    for text in ["2020-1-2", "2020-02-30", "x"] {
+        let err = parse_sql_v0(&format!("SELECT DATE '{text}' FROM t")).unwrap_err();
+        assert!(err.msg.contains("YYYY-MM-DD"), "{text}: {}", err.msg);
+    }
+}
+
 /// A chain of one UNION is one operation: of UNION ALLs, and of what a UNION drops the
 /// duplicates of anyway. An operand in parentheses is a nested query where it orders or cuts its
 /// rows, or has a WITH.

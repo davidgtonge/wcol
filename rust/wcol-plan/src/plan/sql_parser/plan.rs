@@ -2072,7 +2072,7 @@ fn timestamp(text: &str, utc: bool) -> Option<Exact> {
 }
 
 /// Days since 1970-01-01 for an ISO `YYYY-MM-DD` date.
-fn date_days(text: &str) -> Option<i64> {
+pub(super) fn date_days(text: &str) -> Option<i64> {
     let bytes = text.as_bytes();
     if bytes.len() != 10 || bytes[4] != b'-' || bytes[7] != b'-' {
         return None;

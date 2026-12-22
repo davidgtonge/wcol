@@ -482,6 +482,14 @@
 {"id":"F408","rows":[[1]]}
 {"id":"F409","rows":[[1,0,0]]}
 {"id":"F410","ordered":true,"rows":[[1],[2]]}
+{"id":"F411","rows":[[485918,67148]]}
+{"id":"F412","ordered":true,"rows":[["Convent-мененщин скейтшоп Proskater.ru - звезды услуги у BS-book Proskater.ru, мире - Яндекс.Погода пр-т,",23445],["CIVIC F 223-96 (966)402-2013 (В3",17359],["Друговицы Бритни Спирс",9493],["пекельное :: которые предприятные",8196],["Convent-мененщин скейтшоп Proskater.ru - звезды услуги у BS-book Proskater.ru, мире - Яндекс.Погода",8175]]}
+{"id":"F413","rows":[[316892]]}
+{"id":"F414","ordered":true,"rows":[]}
+{"id":"F415","ordered":true,"rows":[]}
+{"id":"F416","ordered":true,"rows":[[2,"b"],[5,"b"],[6,"c"]]}
+{"id":"F417","ordered":true,"rows":[[4],[5],[6],[7],[8]]}
+{"id":"F418","ordered":true,"rows":[[1,"a"],[2,"b"],[3,"a"],[4,null],[5,"b"],[7,null],[8,"a"]]}
 {"id":"F93","error":"Binder Error: Cannot compare values of type VARCHAR and type INTEGER_LITERAL - an explicit cast is required"}
 {"id":"P07b","rows":[[99.525,"def"]]}
 {"id":"P10b","rows":[[100,-99.45230102539062,98.98346963218356,90]]}

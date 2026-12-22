@@ -1006,8 +1006,13 @@ exchanges as for any column. Scan wire version 3.
   column opens with) and computed in one loop chosen outside it. `/` gives a float, as
   DuckDB's does, and so does any arithmetic with one; floats follow IEEE 754, as DuckDB's
   do, an infinity or NaN by zero too, and an integer remainder by zero is NULL. A float
-  casts to an integer half to even, as DuckDB casts one. A comparison of two expressions in a `CASE` branch is such a column
-  tested for 1. The floor counts each column's rows and two operands' widened.
+  casts to an integer half to even, as DuckDB casts one. A comparison of two expressions, in
+  `WHERE` or a `CASE` branch, is such a column tested for 1. The floor counts each column's
+  rows and two operands' widened.
+- Two texts compare byte by byte, as DuckDB's VARCHARs do, on the rows the filter keeps
+  (`kernels/compute/compare.rs`), so `OriginalURL <> URL` and `TRIM(x) <> x` are columns of
+  1 and 0 too. Two DATEs, TIMESTAMPs or DECIMALs of one type compare as the integers they are
+  stored as, and a DATE beside a local TIMESTAMP as its midnight.
 - Integer arithmetic, casts and a minute's start are checked on the rows the filter keeps,
   so an overflow DuckDB reports fails the scan, and rows the filter drops cannot fail it.
   It is computed at the wider operand's width, a literal's the narrowest that holds it, as

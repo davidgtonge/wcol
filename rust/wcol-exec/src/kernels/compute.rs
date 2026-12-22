@@ -3,19 +3,19 @@
 //! the input's width chosen outside them. A dictionary column's expression is applied once an
 //! entry, its rows keeping their ids: entries that become equal stay apart in the dictionary,
 //! and a group is found by its value, never by its id. Text expressions are in [`text`],
-//! arithmetic, casts and comparisons of numbers in [`number`].
+//! arithmetic, casts and comparisons of numbers in [`number`], and of texts in [`compare`].
 
 use std::mem;
 use std::sync::Arc;
 
-use wcol_data::catalog::CatalogColumn;
+use wcol_data::catalog::{CatalogColumn, ColumnKind};
 use wcol_data::emptied_views;
 use wcol_data::error::{WcolError, WcolResult};
 use wcol_data::mask::words_for;
 
 use wcol_data::{
-    DictEntries, DictRef, DictionaryId, DictionaryValues, Entries, FloatValues, IntValues,
-    WcolBatch, WcolColumn,
+    DictEntries, DictRef, DictionaryId, DictionaryValues, Entries, EntryKind, FloatValues,
+    IntValues, WcolBatch, WcolColumn,
 };
 
 use crate::kernels::filter::BatchFilter;
@@ -23,10 +23,12 @@ use crate::program::compute::{Branch, ColumnExpr, Computed, TextMap, Type, Value
 use crate::program::row_id::{row_id, RowPosition};
 
 mod case;
+mod compare;
 mod concat;
 mod number;
 mod text;
 use case::Case;
+use compare::TextCompare;
 use concat::{Concat, DIGITS};
 use number::Number;
 pub use text::{parses, Growth, Regex, Replace, REGEX_BYTES};
@@ -126,6 +128,7 @@ enum Kind {
     Text(Box<Text>),
     Case(Box<Case>),
     Number(Box<Number>),
+    TextCompare(Box<TextCompare>),
     Concat(Box<Concat>),
     /// The same text on every row: each row's id 0, of a dictionary of it alone, which takes
     /// each batch's scope.
@@ -175,6 +178,8 @@ impl Computing {
     ) -> Result<Self, String> {
         let batch_rows = limits.batch_rows;
         let bounds = bounds(computed, limits);
+        let of_text =
+            |id: u32| (catalog.get(id as usize)).is_some_and(|c| c.kind == ColumnKind::Text);
         let mut columns: Vec<Column> = Vec::with_capacity(computed.len());
         for (Computed { id, expr }, bound) in computed.iter().zip(bounds) {
             if *expr == ColumnExpr::RowId {
@@ -206,6 +211,9 @@ impl Computing {
                 } => Kind::Case(Box::new(Case::new(
                     branches, *otherwise, *of, catalog, batch_rows, bound.rows,
                 )?)),
+                ColumnExpr::Compare { op, left, right } if of_text(*left) => {
+                    Kind::TextCompare(Box::new(TextCompare::new(*op, *left, *right, batch_rows)))
+                }
                 ColumnExpr::Arith { .. }
                 | ColumnExpr::Cast { .. }
                 | ColumnExpr::Floor { .. }
@@ -287,7 +295,7 @@ impl Computing {
                 | ColumnExpr::ByteLength { .. }
                 | ColumnExpr::CharLength { .. } => ints + 2 * dictionary_bytes + dictionary,
                 ColumnExpr::RowId | ColumnExpr::Constant(Value::Int(_) | Value::Float(_)) => ints,
-                // Its rows, and each operand's widened.
+                // Its rows, and each operand's widened, which is more than two texts' mask.
                 ColumnExpr::Arith { .. }
                 | ColumnExpr::Cast { .. }
                 | ColumnExpr::Floor { .. }
@@ -361,6 +369,11 @@ impl Computing {
                 (Kind::Number(number), _) => with_lent(&mut self.room, done, batch, |lent| {
                     number.compute(id, lent, selected, nulls)
                 })?,
+                (Kind::TextCompare(compare), _) => {
+                    with_lent(&mut self.room, done, batch, |lent| {
+                        Ok(compare.compute(id, lent, selected, nulls)?)
+                    })?
+                }
                 (Kind::Concat(concat), _) => with_lent(&mut self.room, done, batch, |lent| {
                     Ok(concat.compute(id, lent, selected, nulls)?)
                 })?,
@@ -423,6 +436,15 @@ fn read_column<'a>(batch: &WcolBatch<'a>, id: u32) -> Result<WcolColumn<'a>, Str
         .ok_or_else(|| format!("column {id} was not decoded"))
 }
 
+/// Whether `column`'s rows are text: plain, or ids of a dictionary of it.
+fn is_text(column: WcolColumn<'_>) -> bool {
+    match column {
+        WcolColumn::Utf8 { .. } => true,
+        WcolColumn::DictId { dictionary, .. } => dictionary.as_entries().kind() == EntryKind::Bytes,
+        WcolColumn::I64 { .. } | WcolColumn::F64 { .. } => false,
+    }
+}
+
 /// The computed column at `at` as a view of `batch`'s rows.
 fn view<'a>(
     columns: &'a [Column],
@@ -471,6 +493,7 @@ fn view<'a>(
         },
         Kind::Case(case) => case.view(id, rows, nulls),
         Kind::Number(number) => number.view(id, rows, nulls),
+        Kind::TextCompare(compare) => compare.view(id, rows, nulls),
         Kind::Concat(concat) => concat.view(id, rows, nulls),
         Kind::Word { ids, dictionary } => dict((&ids[..rows], nulls), dictionary),
         Kind::Float(values) => WcolColumn::F64 {

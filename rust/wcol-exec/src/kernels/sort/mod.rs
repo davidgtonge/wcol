@@ -6,6 +6,7 @@
 //! as their resolved values, so ids from different scopes are not mixed.
 
 use crate::program::types::{SortKey, SortTarget};
+use wcol_aggregate::Fold;
 use wcol_data::{utf8_span, Entry, EntryKind, OwnedWcolBatch, WcolColumn};
 use wcol_predicate::float_key::float_key;
 
@@ -75,6 +76,32 @@ impl PlainCol {
             ColData::F64(_) => size_of::<f64>(),
             ColData::Wide(_) => size_of::<i128>(),
             ColData::Bytes { .. } => size_of::<u32>(),
+        }
+    }
+
+    /// Fold each row's value into its place in `folds`, whether it has one first.
+    fn fold(&self, folds: &mut [Fold]) {
+        fn each(folds: &mut [Fold], nulls: &[u8], value: impl Fn(Fold, usize) -> Fold) {
+            for (row, (fold, &present)) in folds.iter_mut().zip(nulls).enumerate() {
+                *fold = match present {
+                    0 => fold.word(0),
+                    _ => value(fold.word(1), row),
+                };
+            }
+        }
+        let nulls = &self.nulls;
+        match &self.data {
+            ColData::I64(values) => each(folds, nulls, |fold, row| fold.word(values[row] as u64)),
+            ColData::F64(values) => {
+                each(folds, nulls, |fold, row| fold.word(float_key(values[row])));
+            }
+            ColData::Wide(values) => each(folds, nulls, |fold, row| {
+                let value = values[row];
+                fold.word(value as u64).word((value >> 64) as u64)
+            }),
+            ColData::Bytes { offsets, bytes } => each(folds, nulls, |fold, row| {
+                fold.string(&bytes[offsets[row] as usize..offsets[row + 1] as usize])
+            }),
         }
     }
 
@@ -234,6 +261,19 @@ impl GatheredRows {
         self.order = Some(order);
     }
 
+    /// A hash of each row's values of `columns`, in the order the rows came: alike for rows a
+    /// sort by them would leave as they were, NULL with NULL and floats by [`float_key`].
+    pub(crate) fn hashes(&self, columns: &[u32]) -> Result<Vec<u64>, String> {
+        let mut folds = vec![Fold::START; self.rows];
+        for id in columns {
+            let col = (self.columns.iter())
+                .find(|col| col.id == *id)
+                .ok_or_else(|| format!("hashed column {id} was not decoded"))?;
+            col.fold(&mut folds);
+        }
+        Ok(folds.into_iter().map(Fold::finish).collect())
+    }
+
     /// Order the rows by `keys`, those equal on every key as they were.
     pub fn sort(&mut self, keys: &[RowSortKey]) -> Result<(), String> {
         if keys.is_empty() {
@@ -260,7 +300,16 @@ impl GatheredRows {
 
     /// The next rows to leave: as many as `bytes` hold, and at least one. `None` once all have.
     pub fn next_batch(&mut self, bytes: usize) -> Result<Option<OwnedWcolBatch>, String> {
-        if self.left == self.rows {
+        self.next_batch_to(self.rows, bytes)
+    }
+
+    /// [`Self::next_batch`] of the first `end` rows in the order they leave.
+    pub(crate) fn next_batch_to(
+        &mut self,
+        end: usize,
+        bytes: usize,
+    ) -> Result<Option<OwnedWcolBatch>, String> {
+        if self.left == end {
             return Ok(None);
         }
         let fixed: usize = self.columns.iter().map(PlainCol::row_bytes).sum();
@@ -277,7 +326,7 @@ impl GatheredRows {
         };
         let mut next = Vec::new();
         let mut room = bytes;
-        while let Some(at) = Some(self.left + next.len()).filter(|&at| at < self.rows) {
+        while let Some(at) = Some(self.left + next.len()).filter(|&at| at < end) {
             let row = self.order.as_ref().map_or(at, |order| order[at]);
             let takes = fixed + text(row);
             if takes > room && !next.is_empty() {

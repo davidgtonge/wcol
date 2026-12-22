@@ -12,6 +12,12 @@ pub fn rewrites(sql: &str, expected: &str) {
     assert_eq!(unnested(sql).expect("rewrites"), expected, "{sql}");
 }
 
+/// Whether `sql`'s JOIN is fused.
+fn fuses(sql: &str) -> bool {
+    let query = unnested(sql).expect("rewrites");
+    !matches!(query.from.source, super::Source::Join(_))
+}
+
 /// Whether `sql` is refused, naming `construct`.
 pub fn refuses(sql: &str, construct: &str) {
     match unnested(sql) {
@@ -27,6 +33,24 @@ fn leaves_queries_it_does_not_rewrite_as_parsed() {
         "WITH s AS (SELECT a FROM t), u AS (SELECT a FROM s) SELECT (SELECT MAX(a) FROM u), \
          a FROM (SELECT a FROM s WHERE a > (SELECT MIN(a) FROM t)) x WHERE a IN (SELECT a FROM \
          s) ORDER BY (SELECT MAX(b) FROM t)",
+        // An INNER JOIN it does not fuse, which a hash join runs.
+        "SELECT a.k FROM (SELECT k FROM t GROUP BY k) a JOIN (SELECT j FROM t GROUP BY j) b ON \
+         a.k = b.j",
+        // LEFT JOINs it does not fuse: COUNT(DISTINCT) of no row is 0, and of a NULL key's
+        // group no aggregate gives NULL; two COUNT(DISTINCT)s, which planning refuses; a right
+        // side with a HAVING, which would drop the left side's groups.
+        "SELECT l.k, r.d FROM (SELECT k FROM t GROUP BY k) l LEFT JOIN (SELECT k, \
+         COUNT(DISTINCT u) AS d FROM t GROUP BY k) r ON r.k = l.k",
+        "SELECT l.k, l.d, r.d AS e FROM (SELECT k, COUNT(DISTINCT u) AS d FROM t WHERE a = 1 \
+         GROUP BY k) l LEFT JOIN (SELECT k, COUNT(DISTINCT u) AS d FROM t WHERE a = 2 GROUP BY \
+         k) r ON l.k = r.k",
+        "SELECT l.k FROM (SELECT k FROM t GROUP BY k) l LEFT JOIN (SELECT k FROM t WHERE a = 1 \
+         GROUP BY k HAVING COUNT(*) > 1) r ON l.k = r.k",
+        // SEMI and ANTI JOINs, never fused.
+        "SELECT l.k FROM (SELECT k FROM t GROUP BY k) l SEMI JOIN (SELECT k FROM t GROUP BY k) \
+         r ON l.k = r.k",
+        "SELECT l.k FROM (SELECT k FROM t GROUP BY k) l ANTI JOIN (SELECT k FROM t GROUP BY k) \
+         r ON l.k = r.k",
     ];
     for sql in sqls {
         rewrites(sql, sql);
@@ -107,8 +131,9 @@ fn a_left_join_gives_what_is_null_where_the_right_side_is_absent() {
              FROM t WHERE b = 1 GROUP BY k) r ON r.k = l.k"
         )
     };
-    assert!(unnested(&read("l.k, r.s, COALESCE(s, 0) AS o")).is_ok());
-    // A key is the left side's; a count of no row is 0, and so is this COALESCE.
+    assert!(fuses(&read("l.k, r.s, COALESCE(s, 0) AS o")));
+    // A key is the left side's; a count of no row is 0, and so is this COALESCE: a hash join
+    // gives them.
     for column in [
         "r.k",
         "r.d",
@@ -116,12 +141,12 @@ fn a_left_join_gives_what_is_null_where_the_right_side_is_absent() {
         "l.k, MAX(z)",
         "CASE WHEN r.k IS NULL THEN 1 END",
     ] {
-        refuses(&read(column), "a column of a LEFT JOIN's right side");
+        rewrites(&read(column), &read(column));
     }
     // Each group of the left is one of the right, but for a NULL key's, whose key is NULL.
     let matched = "SELECT r.k FROM (SELECT k FROM t WHERE a = 1 AND b = 1 GROUP BY k) l LEFT JOIN \
                    (SELECT k FROM t WHERE b = 1 GROUP BY k) r ON r.k = l.k";
-    assert!(unnested(matched).is_ok());
+    assert!(fuses(matched));
 }
 
 #[test]
@@ -288,11 +313,6 @@ fn refuses_what_it_does_not_rewrite_by_name() {
         "INTERSECT or EXCEPT",
     );
     refuses(
-        "SELECT a.k FROM (SELECT k FROM t GROUP BY k) a JOIN (SELECT j FROM t GROUP BY j) b ON \
-         a.k = b.j",
-        "a JOIN",
-    );
-    refuses(
         "SELECT k FROM t h WHERE EXISTS (SELECT 1 FROM t e WHERE e.k <> h.k) GROUP BY k",
         "correlated subquery",
     );
@@ -302,30 +322,9 @@ fn refuses_what_it_does_not_rewrite_by_name() {
          HAVING SUM(v) > 0",
         "INTERSECT or EXCEPT",
     );
-    // Two COUNT(DISTINCT)s, which planning refuses.
-    refuses(
-        "SELECT l.k, l.d, r.d AS e FROM (SELECT k, COUNT(DISTINCT u) AS d FROM t WHERE a = 1 \
-         GROUP BY k) l JOIN (SELECT k, COUNT(DISTINCT u) AS d FROM t WHERE a = 2 GROUP BY k) r \
-         ON l.k = r.k",
-        "a JOIN",
-    );
-    // A LEFT join's right side with a HAVING, which would drop the left side's groups.
-    refuses(
-        "SELECT l.k FROM (SELECT k FROM t GROUP BY k) l LEFT JOIN (SELECT k FROM t WHERE a = 1 \
-         GROUP BY k HAVING COUNT(*) > 1) r ON l.k = r.k",
-        "a JOIN",
-    );
-    for left in ["(SELECT k FROM t GROUP BY k)", "t"] {
-        refuses(
-            &format!(
-                "SELECT * FROM {left} l JOIN (SELECT k FROM t WHERE a = 1 GROUP BY k) r ON l.k = r.k"
-            ),
-            "SELECT * of a JOIN",
-        );
-    }
 }
 
-/// A WITH query's body stays where its table is not another WITH query: read by name, or refused.
+/// A WITH query's body stays where its table is not another WITH query: a JOIN reads it by name.
 #[test]
 fn a_with_query_reads_the_table_its_name_was() {
     let later =
@@ -333,13 +332,11 @@ fn a_with_query_reads_the_table_its_name_was() {
                  b = 1)";
     let own = "WITH t AS (SELECT k, COUNT(*) AS c FROM t GROUP BY k), a AS (SELECT * FROM t)";
     for (with, left) in [(later, "a"), (own, "t")] {
-        refuses(
-            &format!(
-                "{with} SELECT l.k, l.c, r.d FROM {left} l JOIN (SELECT k, COUNT(*) AS d FROM t \
-                 GROUP BY k) r ON l.k = r.k"
-            ),
-            "a name another WITH query takes",
+        let read = format!(
+            "{with} SELECT l.k, l.c, r.d FROM {left} l JOIN (SELECT k, COUNT(*) AS d FROM t \
+             GROUP BY k) r ON l.k = r.k"
         );
+        assert!(!fuses(&read));
     }
     let read = format!("{later} SELECT k, COUNT(*) FROM t WHERE k IN (SELECT k FROM a) GROUP BY k");
     rewrites(&read, &read);

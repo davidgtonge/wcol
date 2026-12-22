@@ -368,6 +368,18 @@ pub fn auto_reducer_count(
     Ok(memory.max(input).min(largest))
 }
 
+/// How many tasks a hash join runs (`docs/hash-join-plan.md`): enough that each holds at most
+/// `target_group_bytes` of the build side's `build_bytes`, and joins at most
+/// [`ROWS_PER_REDUCER`] of the probe side's `probe_rows`, as a power of two the host fans out
+/// to, at most `max_reducers`: a task's build rows past its memory fail it.
+pub fn join_task_count(build_bytes: u64, probe_rows: u64, hash: &HashAggregateConfig) -> u32 {
+    let memory = build_bytes.div_ceil(hash.target_group_bytes.max(1));
+    let input = probe_rows.div_ceil(ROWS_PER_REDUCER);
+    let need = memory.max(input).max(1).next_power_of_two();
+    let largest = largest_reducer_count(hash.max_reducers);
+    u32::try_from(need).map_or(largest, |need| need.min(largest))
+}
+
 /// Distinct-group upper bound for `keys`. Falls back to `source_rows` when any
 /// grouping column has no safe footer bound. The product of per-column bounds
 /// is a joint-key upper bound; it is not a joint NDV estimate.

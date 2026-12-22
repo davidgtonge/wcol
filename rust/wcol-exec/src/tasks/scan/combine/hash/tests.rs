@@ -77,3 +77,47 @@ fn a_rows_hash_is_its_groups() {
         }
     }
 }
+
+/// A batch's keys are written where each starts, whatever the batch before held: a batch of
+/// short texts after one of long texts hashes as it would alone.
+#[test]
+fn a_batch_hashes_alike_after_another() {
+    let text_batch = |texts: &[&str]| {
+        let mut offsets = vec![0u32];
+        let mut bytes = Vec::new();
+        for text in texts {
+            bytes.extend_from_slice(text.as_bytes());
+            offsets.push(bytes.len() as u32);
+        }
+        (offsets, bytes, vec![1u8; texts.len()])
+    };
+    let long = "x".repeat(200);
+    let mut hashers = [
+        RowHashes::new(&[1], &catalog()).unwrap(),
+        RowHashes::new(&[1], &catalog()).unwrap(),
+    ];
+    let mut got = Vec::new();
+    for (texts, at) in [
+        (vec![long.as_str(), "a", long.as_str()], 0),
+        (vec!["b", "c"], 0),
+        (vec!["b", "c"], 1),
+    ] {
+        let hashes = &mut hashers[at];
+        let (offsets, bytes, nulls) = text_batch(&texts);
+        let columns = [WcolColumn::Utf8 {
+            column: 1,
+            offsets: &offsets,
+            lengths: None,
+            bytes: &bytes,
+            nulls: &nulls,
+        }];
+        let batch = WcolBatch {
+            row_count: texts.len(),
+            dict_scope: 0,
+            columns: &columns,
+        };
+        let rows: Vec<u32> = (0..texts.len() as u32).collect();
+        got.push(hashes.hash(&batch, &rows).unwrap().to_vec());
+    }
+    assert_eq!(got[1], got[2]);
+}

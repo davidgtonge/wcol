@@ -97,6 +97,41 @@ fn each_annotation_is_read_or_refused_on_its_physical_type() {
     }
 }
 
+/// A step's table reads back as the types its columns print as, which its file does not say.
+#[test]
+fn a_step_types_what_its_file_leaves_plain() {
+    use Physical as P;
+    let seconds = Print::Timestamp {
+        unit: TimeUnit::Seconds,
+        utc: false,
+    };
+    let time = Print::Time {
+        unit: TimeUnit::Micros,
+        utc: true,
+    };
+    let columns = [
+        (P::Int32, Print::Decimal { scale: 9 }),
+        (P::Int64, Print::Decimal { scale: 9 }),
+        (P::Int32, Print::Date),
+        (P::Int64, time),
+        (P::Int64, seconds),
+        (P::FixedLenByteArray(16), Print::Uuid),
+        (P::ByteArray, Print::Plain),
+    ];
+    let typed = |physical, printed| {
+        let stored = leaf(physical, Logical::None);
+        leaf(physical, logical(printed, stored.physical))
+    };
+    for (physical, printed) in columns {
+        let typed = typed(physical, printed);
+        assert_eq!(print(typed.logical), printed);
+        assert_eq!(unread(&typed, || true), None, "{}", typed.logical);
+    }
+    // An average of a DECIMAL is a DOUBLE of its integers, which no Parquet type names.
+    let average = typed(P::Double, Print::Decimal { scale: 2 });
+    assert!(unread(&average, || true).is_some());
+}
+
 /// A typed column prints, and reads its literals, as its type says; any other plainly.
 #[test]
 fn each_type_read_prints_as_it_means() {

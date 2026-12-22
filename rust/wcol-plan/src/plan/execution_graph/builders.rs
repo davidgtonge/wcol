@@ -604,3 +604,74 @@ pub(crate) fn build_range_sort_graph(
         RootOutputKind::Parquet,
     ))
 }
+
+/// `exec`, the graph that runs what a join's tasks feed, built over them as producers in
+/// scans' places, its producers made join tasks by `join`, after each side's `scans`, the
+/// build side's first: each sends its rows to every join task, one port a task, by its key's
+/// hash. A join task's input ports are the build side's scans', then the probe side's.
+pub(crate) fn build_join_graph(
+    exec: ExecutionPlan,
+    scans: [Vec<NodeProgram>; 2],
+    join: impl Fn(ScanProgram) -> JoinProgram,
+    config: &PhysicalPlannerConfig,
+) -> WcolResult<ExecutionPlan> {
+    let ExecutionPlan::Graph {
+        tasks: joined,
+        edges: after,
+        root_task_id,
+        root_output,
+        ..
+    } = exec
+    else {
+        return Err("a join's tasks run in a graph".into());
+    };
+    let producers: Vec<&ExecutionTask> = (joined.iter())
+        .filter(|task| matches!(task.program, TaskProgram::Scan(_)))
+        .collect();
+    let scan_count = (scans.iter().map(Vec::len).sum::<usize>()) as u32;
+    check_stream_pool_layout(0, producers.len() as u32, "join side scan")?;
+    check_stream_pool_layout(scan_count, 1, "join task")?;
+    // Each scan on a slot of its own, after the graph's.
+    let used = (joined.iter().map(|task| task.slot))
+        .filter(|&slot| slot != COORDINATOR_SLOT)
+        .map(|slot| slot.0 + 1)
+        .max()
+        .unwrap_or(0);
+    let mut tasks = scan_tasks(scans.into_iter().flatten().collect(), false);
+    for (task, slot) in tasks.iter_mut().zip(used..) {
+        task.slot = SlotId(slot);
+    }
+    let mut edges = Vec::with_capacity(tasks.len() * producers.len() + after.len());
+    for scan in &tasks {
+        for (partition, task) in (0..).zip(&producers) {
+            edges.push(ExecutionEdge {
+                from: scan.id,
+                to: scan_count + task.id,
+                transport: edge_transport(scan.slot, task.slot, config),
+                partition,
+            });
+        }
+    }
+    edges.extend(after.into_iter().map(|edge| ExecutionEdge {
+        from: scan_count + edge.from,
+        to: scan_count + edge.to,
+        ..edge
+    }));
+    for task in joined {
+        let program = match task.program {
+            TaskProgram::Scan(program) => TaskProgram::Join(join(program)),
+            program => program,
+        };
+        tasks.push(ExecutionTask {
+            id: scan_count + task.id,
+            program,
+            ..task
+        });
+    }
+    Ok(execution_graph(
+        tasks,
+        edges,
+        scan_count + root_task_id,
+        root_output,
+    ))
+}

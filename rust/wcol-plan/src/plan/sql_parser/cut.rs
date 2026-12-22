@@ -10,12 +10,18 @@
 
 use super::fuse::conjuncts;
 use super::lower::same_name;
+use super::unnest::source_name;
 use super::walk::{nested_mut, visit_all};
-use super::{Expr, Ident, Query, Source, Window, Written};
+use super::{Expr, Ident, Join, Joined, Query, Source, Window, Written};
 use wcol_predicate::CmpOp;
 
-/// The most a WHERE lets a column be.
-type Bound<'a> = (Ident<'a>, u64);
+/// The most a WHERE lets a column be, and the table it names it with.
+#[derive(Clone, Copy)]
+struct Bound<'a> {
+    table: Option<Ident<'a>>,
+    column: Ident<'a>,
+    most: u64,
+}
 
 /// Limits each rank in `query`'s nested queries that its one reader bounds.
 pub(super) fn cut_ranks(query: &mut Written<'_>) {
@@ -24,10 +30,12 @@ pub(super) fn cut_ranks(query: &mut Written<'_>) {
     cut_nested(query, &reads);
 }
 
-/// Each name `query`, and each query in it, reads in its FROM, with what its WHERE bounds.
+/// Each name `query`, and each query in it, reads in its FROM, with what its WHERE bounds of it.
 fn named_reads<'a>(query: &mut Written<'a>, reads: &mut Vec<(Ident<'a>, Vec<Bound<'a>>)>) {
-    if let Source::Named(name) = query.from.source {
-        reads.push((name, bounds(query)));
+    for (source, bounds) in sources(query) {
+        if let Source::Named(name) = source {
+            reads.push((*name, bounds));
+        }
     }
     for (_, nested) in nested_mut(query) {
         named_reads(nested, reads);
@@ -37,15 +45,16 @@ fn named_reads<'a>(query: &mut Written<'a>, reads: &mut Vec<(Ident<'a>, Vec<Boun
 /// A WITH query has one reader where one FROM of the statement names it, whatever a WITH nearer
 /// that FROM hides: a name it hides is read by none.
 fn cut_nested<'a>(query: &mut Written<'a>, reads: &[(Ident<'a>, Vec<Bound<'a>>)]) {
-    let own = bounds(query);
     for cte in &mut query.from.with {
         let mut named = reads.iter().filter(|(name, _)| same_name(*name, cte.name));
         if let (Some((_, bounds)), None) = (named.next(), named.next()) {
             cut(&mut cte.query, &cte.columns, bounds);
         }
     }
-    if let Source::Nested { query, columns, .. } = &mut query.from.source {
-        cut(query, columns, &own);
+    for (source, bounds) in sources(query) {
+        if let Source::Nested { query, columns, .. } = source {
+            cut(query, columns, &bounds);
+        }
     }
     for (_, nested) in nested_mut(query) {
         cut_nested(nested, reads);
@@ -86,8 +95,8 @@ fn cut<'a>(query: &mut Written<'a>, columns: &[Ident<'a>], bounds: &[Bound<'a>])
         .collect();
     let bounded = windows.iter().find_map(|&(name, window)| {
         let name = name?;
-        let (_, most) = bounds.iter().find(|(column, _)| same_name(*column, name))?;
-        Some((window.clone(), *most))
+        let bound = bounds.iter().find(|bound| same_name(bound.column, name))?;
+        Some((window.clone(), bound.most))
     });
     let Some((rank, most)) = bounded else {
         return;
@@ -117,15 +126,31 @@ fn is_rank(window: &Window<'_>) -> bool {
     args.is_empty() && ranks.iter().any(|rank| name.0.eq_ignore_ascii_case(rank))
 }
 
-/// The columns `query`'s WHERE bounds from above.
-fn bounds<'a>(query: &Written<'a>) -> Vec<Bound<'a>> {
+/// Each source `query`'s FROM reads, with the columns its WHERE bounds of it: in a JOIN, those it
+/// names with that side's name. The WHERE keeps no joined row where such a column is NULL, so a
+/// side's row past the bound leaves none, whether or not the join finds it a match.
+fn sources<'q, 'a>(query: &'q mut Written<'a>) -> Vec<(&'q mut Source<'a>, Vec<Bound<'a>>)> {
     let conjuncts = query.where_.clone().map_or_else(Vec::new, conjuncts);
-    conjuncts.iter().filter_map(bound).collect()
+    let bounds: Vec<_> = conjuncts.iter().filter_map(bound).collect();
+    let of_side = |joined: &'q mut Joined<'a>| {
+        let name = joined.alias.or(source_name(&joined.source));
+        let of_it = |bound: &&Bound<'a>| {
+            (bound.table.zip(name)).is_some_and(|(table, name)| same_name(table, name))
+        };
+        let own = bounds.iter().filter(of_it).copied().collect();
+        (&mut joined.source, own)
+    };
+    match &mut query.from.source {
+        Source::Join(join) => {
+            let Join { left, right, .. } = &mut **join;
+            vec![of_side(left), of_side(right)]
+        }
+        source => vec![(source, bounds)],
+    }
 }
 
 /// `conjunct` as a column's bound: `rn <= 3`, `rn < 4`, `rn = 3`, either way round, or `rn
-/// BETWEEN 2 AND 3`. At least 1, which a partition's first row has: a step that writes no rows
-/// is refused.
+/// BETWEEN 2 AND 3`. At least 1, which a partition's first row has.
 fn bound<'a>(conjunct: &Expr<'a>) -> Option<Bound<'a>> {
     let (left, op, right) = match conjunct {
         Expr::Compare { op, left, right } if matches!(**left, Expr::Int(_)) => {
@@ -140,17 +165,21 @@ fn bound<'a>(conjunct: &Expr<'a>) -> Option<Bound<'a>> {
         } => (left, CmpOp::LtEq, high),
         _ => return None,
     };
-    let (Expr::Ident(column) | Expr::Qualified { column, .. }, Expr::Int(value)) =
-        (&**left, &**right)
-    else {
-        return None;
+    let (table, column, value) = match (&**left, &**right) {
+        (Expr::Ident(column), Expr::Int(value)) => (None, *column, *value),
+        (Expr::Qualified { table, column }, Expr::Int(value)) => (Some(*table), *column, *value),
+        _ => return None,
     };
     let most = match op {
         CmpOp::Lt => value.saturating_sub(1),
-        CmpOp::LtEq | CmpOp::Eq => *value,
+        CmpOp::LtEq | CmpOp::Eq => value,
         CmpOp::Gt | CmpOp::GtEq | CmpOp::NotEq => return None,
     };
-    Some((*column, most.max(1).unsigned_abs()))
+    Some(Bound {
+        table,
+        column,
+        most: most.max(1).unsigned_abs(),
+    })
 }
 
 #[cfg(test)]

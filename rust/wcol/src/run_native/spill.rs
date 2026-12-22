@@ -1,16 +1,16 @@
 //! Spill runs on disk (`docs/native-host.md` section 5): each task's runs in one temporary
-//! file ([`temp_file`]), served through the reducer's own spill ops (`SPILL_OP_RUN_*`), so the
-//! reducer sees what it sees on R2.
+//! file ([`temp_file`]), served through the task's own spill ops (`SPILL_OP_RUN_*`), so a
+//! reducer, or a window's rows, see what they see on R2.
 //!
-//! - **A run is one extent of its task's file.** A task writes one run at a time (the reducer
-//!   seals a run before it starts the next), so a run's parts arrive in order at the file's
+//! - **A run is one extent of its task's file.** A task writes one run at a time (it seals a
+//!   run before it starts the next), so a run's parts arrive in order at the file's
 //!   end, and a read of a run is a read of its extent.
 //! - **The worker plans, the I/O pool writes and reads.** [`Spill`] places each put and read in
 //!   the file on the worker that takes the op, and the I/O pool runs it ([`SpillIo`]), so no
 //!   worker waits on a file. The first put makes the file, on the I/O thread that runs it.
 //! - **Nothing outlives the task,** failed or killed: its file goes with its last handle.
-//! - **No copy:** a put is written from the reducer's own spill block, and a read lands in its
-//!   own merge block ([`Lent`]). Buffered `pwrite` and `pread`, no `fsync`: a run lives only
+//! - **No copy:** a put is written from the task's own spill block, and a read lands in its
+//!   own block too ([`Lent`]). Buffered `pwrite` and `pread`, no `fsync`: a run lives only
 //!   as long as its task.
 
 use std::collections::HashMap;
@@ -86,11 +86,11 @@ impl RunFile {
     }
 }
 
-/// Bytes of a reducer's own block, which the host holds while the spill op naming them is
-/// out: the pending put's write in its spill block, or the pending read's room in its merge
-/// block (`StreamPoolSession::spill_run_upload_body`, `spill_run_read_slot`). The reducer
-/// cannot reach them until the op completes: its session steps no reducer while a spill op
-/// waits on the host (`step_reduce`), and the host keeps the session until every op it took
+/// Bytes of a task's own block, which the host holds while the spill op naming them is out:
+/// the pending put's write in a reducer's spill block or a row spill's, or the pending read's
+/// room in its merge block or the row spill's (`StreamPoolSession::spill_run_upload_body`,
+/// `spill_run_read_slot`). The task cannot reach them until the op completes: its session steps
+/// no reducer, nor a finaliser's rows, while a spill op waits on the host, and the host keeps the session until every op it took
 /// has completed (a task with an op out never finishes; a failed run joins the I/O threads
 /// before it drops any task).
 pub(super) struct Lent {
@@ -110,7 +110,7 @@ impl Lent {
     }
 }
 
-/// A spill op the I/O pool runs: a put from, or a read into, a reducer's own block.
+/// A spill op the I/O pool runs: a put from, or a read into, a task's own block.
 pub(super) enum SpillIo {
     Put {
         file: Arc<RunFile>,

@@ -48,16 +48,49 @@ pub(super) fn resolve(
         // answers from an input that filters to nothing, as any other empty match does.
         kept.extend(groups.first());
     }
-    let units = kept
-        .into_iter()
+    if kept.is_empty() {
+        let object = objects.first().filter(|_| !plan.columns.is_empty());
+        return Ok(object
+            .map(|object| no_rows(plan, metadata, object))
+            .into_iter()
+            .collect());
+    }
+    kept.into_iter()
         .map(|(object, row_group, chunks)| {
             row_group_unit(plan, metadata, object, *row_group, chunks)
         })
-        .collect::<Result<Vec<_>, _>>()?;
-    if units.is_empty() && !plan.columns.is_empty() {
-        return Err(PlanError::NoRowGroups(plan.table.clone()));
+        .collect()
+}
+
+/// `object`, of a table without a row group, read as one of no rows: its scan reads none of the
+/// file's bytes, and answers as one that keeps no row.
+fn no_rows(
+    plan: &WcolLogicalPlan,
+    metadata: &ParquetMetadataCatalog,
+    object: &ParquetObject,
+) -> Unit {
+    let read = (plan.columns.iter()).filter(|&&column| Some(column) != metadata.row_id_column());
+    let chunks = read.map(|&column| IngestGroupChunk {
+        column,
+        // Past the file's magic, where a footer may place a page.
+        offset: 4,
+        codec: 0,
+        length: 0,
+        dict_encoded: false,
+        uncompressed: 0,
+        encodings: None,
+        dictionary_bytes: None,
+        int_range: None,
+    });
+    Unit {
+        node: NodeId(0),
+        object_id: object.object_id.clone(),
+        row_group: 0,
+        rows: 0,
+        chunks: chunks.collect(),
+        origin: 0,
+        weight: 1,
     }
-    Ok(units)
 }
 
 /// No row of the row group whose `chunks` these are can pass every predicate, by the footer

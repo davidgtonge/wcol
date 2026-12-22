@@ -118,8 +118,8 @@ pub fn parse_job_request(body: &str) -> Result<JobRequest, String> {
             let source = one_source(sources)?;
             // A query the planner does not read is refused as planning refuses it.
             if let Ok((query, _)) = unnest(*query, &names).and_then(|query| inline(&query, &[])) {
-                if query.from.0 != source.table {
-                    return Err(format!("FROM {} is not a table in sources", query.from.0));
+                if let Some(table) = query.from.table().filter(|table| table.0 != source.table) {
+                    return Err(format!("FROM {} is not a table in sources", table.0));
                 }
             }
             if name.contains('/') || name.contains('\\') || name == "." || name == ".." {

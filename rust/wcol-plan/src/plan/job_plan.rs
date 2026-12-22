@@ -16,6 +16,7 @@ use crate::plan::execution_graph::{
     RootOutputKind, TaskProgram,
 };
 use crate::plan::job::{optional_u64, parse_job_request, JobRequest, NamedObject, ObjectLocation};
+use crate::plan::join_plan::plan_join;
 use crate::plan::late_rows::{plan_late_pick, plan_late_read, LateOutput};
 use crate::plan::output_plan::{
     concat_finalizer_for_graph_tasks, default_layout_for_parquet_job, OutputFinalizer,
@@ -28,7 +29,8 @@ use crate::plan::physical_plan::{
 use crate::plan::query_dispatch::{
     parse_sql, plan_inlined, plan_logical_job, same_schema, sql_error, PlannedQuery,
 };
-use crate::plan::sql_parser::{inline, Answer, KMeansOptions, Names, Query, SelectItem, Written};
+use crate::plan::result::check_exported;
+use crate::plan::sql_parser::{inline, KMeansOptions, Names, Query, Reads};
 use crate::plan::subquery::{answer_subqueries, one_row, shift_sources, Answered, Sources};
 use wcol_data::catalog::Logical;
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
@@ -177,8 +179,8 @@ fn plan_steps(
             let sources = job_tables(source, footers)?;
             let names = Names::default();
             let written = parse_sql(query_sql, &names)?;
-            let (query, items, places) = table_query(&written, &[], &sources)?;
-            let objects = sources.objects(places);
+            let (query, items) = inline(&written, &[]).map_err(sql_error)?;
+            let objects = sources.objects(table_places(&query, &sources)?);
             let planned = plan_inlined(query, &items, same_schema(&objects)?)
                 .map_err(|err| err.context("sql"))?;
             let (mut exec, plan, columns) =
@@ -273,6 +275,16 @@ fn plan_steps(
                         group_bytes: GroupBytes::NONE,
                     });
                 }
+                Next::Joined(mut exec, columns, group_bytes) => {
+                    tighten_root_row_cap(&mut exec, *row_cap)?;
+                    write_json_at_root(&mut exec, &columns, *row_cap)?;
+                    return Ok(JobPlan::Json {
+                        exec,
+                        columns,
+                        row_cap: *row_cap,
+                        group_bytes,
+                    });
+                }
                 Next::Query(planned, places) => (planned, places),
             };
             let objects = sources.objects(places.clone());
@@ -347,7 +359,16 @@ fn plan_steps(
                         "a SELECT without FROM has no Parquet export",
                     ))
                 }
-                Next::Query(planned, places) => (planned, places),
+                Next::Joined(..) => {
+                    return Err(WcolError::new(
+                        ErrorClass::Refused,
+                        "a JOIN's Parquet export",
+                    ))
+                }
+                Next::Query(planned, places) => {
+                    check_exported(&planned.1)?;
+                    (planned, places)
+                }
             };
             let objects = sources.objects(places.clone());
             let rows = footers.iter().map(|footer| footer.rows).sum();
@@ -438,6 +459,8 @@ enum Next {
     ReadBack(ExecutionPlan, Vec<ResultColumn>),
     /// The one row of a query without FROM, which reads nothing ([`one_row`]).
     OneRow(ExecutionPlan, Vec<ResultColumn>),
+    /// A JOIN's one graph ([`plan_join`]), of its estimated group bytes.
+    Joined(ExecutionPlan, Vec<ResultColumn>, GroupBytes),
     /// The query, its nested queries answered, for the caller to place in one graph over the
     /// objects at these places among the job's.
     Query(PlannedQuery, Range<usize>),
@@ -466,7 +489,12 @@ fn next_graph(
     if let Some((exec, columns)) = one_row(&written, &answers)? {
         return Ok(Next::OneRow(exec, columns));
     }
-    let (query, items, places) = table_query(&written, &answers, sources)?;
+    let (query, items) = inline(&written, &answers).map_err(sql_error)?;
+    if let Reads::Join(_) = query.from {
+        let (exec, plan, columns) = plan_join(query, &items, sources, batch_rows, config)?;
+        return Ok(Next::Joined(exec, columns, plan.estimated_group_bytes()));
+    }
+    let places = table_places(&query, sources)?;
     let objects = sources.objects(places.clone());
     // A late read reads the job's own table back, first among its sources.
     let late = late.filter(|_| places.start == 0);
@@ -475,6 +503,10 @@ fn next_graph(
             Some(_) => err,
             None => err.context("sql"),
         })?;
+    // Before the pick runs, not once its rows are to be written.
+    if let Some(LateOutput::Parquet { .. }) = late {
+        check_exported(&planned.1)?;
+    }
     // A step left after the nested queries' is the pick's: only a late read runs one.
     match (late, steps) {
         (Some(_), []) => match plan_late_pick(&planned, &objects, batch_rows, config)? {
@@ -619,16 +651,12 @@ fn typed_footer(footer: &Arc<Plan>, types: &[(String, Logical)]) -> WcolResult<A
     Ok(Arc::new(typed))
 }
 
-/// `written`, its nested queries answered, as a query of one table and its SELECT list as
-/// written, and the places among `sources` of the objects of that table: one of the job's.
-fn table_query<'a>(
-    written: &Written<'a>,
-    answers: &'a [Answer],
-    sources: &Sources,
-) -> WcolResult<(Query<'a>, Vec<SelectItem<'a>>, Range<usize>)> {
-    let (query, items) = inline(written, answers).map_err(sql_error)?;
-    let places = sources.read(query.from.0)?;
-    Ok((query, items, places))
+/// The places among `sources` of the objects of the one table `query` reads.
+fn table_places(query: &Query<'_>, sources: &Sources) -> WcolResult<Range<usize>> {
+    let Reads::Table(table) = query.from else {
+        return Err(WcolError::new(ErrorClass::Refused, "a model of a JOIN"));
+    };
+    sources.read(table.0)
 }
 
 /// `{"kind":..,"sources":[{"bucket":..,"key":..} | {"url":..}]}` for the host.

@@ -14,9 +14,11 @@ use std::fs::File;
 
 use jobs::{hits_subset_path, table_answer, FileRun};
 use serde_json::{Map, Value};
-use wcol::native_job::{footer, json_body, plan, run_job, run_job_on, task_kind, GraphRun, Out};
+use wcol::native_job::{
+    footer, json_body, plan, run_job, run_job_on, task_kind, GraphRun, JobRun, Out,
+};
 use wcol::run_native::{run_native, Executor, Order, Source, Threads};
-use wcol_data::error::ErrorClass;
+use wcol_data::error::{ErrorClass, WcolResult};
 use wcol_plan::plan::job_plan::PlanRequest;
 use wcol_plan::plan::ExecutionPlan;
 
@@ -153,41 +155,114 @@ fn a_merged_step_holds_its_parquet_sink_within_its_floor() {
     );
 }
 
+/// `sql` run on the hits subset within `budget`, on `executor`, its windows on `tasks` tasks if
+/// any are fixed.
+fn answer(
+    sql: &str,
+    budget: Option<u64>,
+    (executor, tasks): (Executor, Option<u32>),
+) -> WcolResult<JobRun> {
+    let file = File::open(hits_subset_path()).unwrap();
+    let body = json_body("hits", sql, ROW_CAP, budget, &Map::new());
+    let request = PlanRequest {
+        max_nodes: 1,
+        batch_rows: BATCH_ROWS,
+        body: &body,
+        footers: vec![footer(&file).unwrap()],
+        min_bytes_per_node: None,
+        hash_reducers: tasks,
+    };
+    run_job(
+        &[Source::File(&file)],
+        &request,
+        &plan(&request)?,
+        executor,
+        budget,
+    )
+}
+
+/// The rows of [`answer`], and what its tasks spilled.
+fn within(sql: &str, budget: Option<u64>, on: (Executor, Option<u32>)) -> WcolResult<(Value, u64)> {
+    let ran = answer(sql, budget, on)?;
+    let json: Value = serde_json::from_str(&ran.json).unwrap();
+    let spilled = ran.graphs.iter().map(|graph| graph.run.spilled_bytes);
+    Ok((json["rows"].clone(), spilled.sum()))
+}
+
 /// Queries that keep the first rows of each partition. Their window tasks drop the others as
-/// they come, so they run within a budget that refuses the same window under a filter that says
-/// as much but is no bound, and answer as it does with no limit.
+/// they come, so they hold them all within a budget that makes the same window spill under a
+/// filter that says as much but is no bound. Both answer as with no limit.
 #[test]
 fn a_bounded_rank_holds_the_rows_it_keeps() {
-    const BUDGET: u64 = 128 << 20;
+    const BUDGET: u64 = 160 << 20;
     for (rank, order) in [
         ("ROW_NUMBER", "EventTime DESC, WatchID"),
         ("RANK", "EventTime DESC"),
         ("DENSE_RANK", "EventTime DESC"),
     ] {
-        let within = |filter: &str, budget| {
-            let run = FileRun {
-                table: "hits",
-                types: &[],
-                batch_rows: BATCH_ROWS,
-                nodes: 1,
-                executor: Executor::Single(Order::Tiers),
-                budget,
-                hash_reducers: None,
-            };
+        let ranked = |filter: &str, budget| {
             let sql = format!(
                 "SELECT RegionID, URL, Referer, rn FROM (SELECT RegionID, URL, Referer, \
                  {rank}() OVER (PARTITION BY RegionID ORDER BY {order}) AS rn FROM hits) t \
                  WHERE {filter} ORDER BY RegionID, rn, URL, Referer"
             );
-            table_answer(&hits_subset_path(), &sql, &run)
+            within(&sql, budget, (Order::Tiers.into(), None))
+                .unwrap_or_else(|why| panic!("{rank} where {filter}: {why:?}"))
         };
-        let rows = |json: String| serde_json::from_str::<Value>(&json).unwrap()["rows"].clone();
         let (bound, no_bound) = ("rn <= 3", "(rn <= 3 OR rn <= 2)");
-        let kept = within(bound, Some(BUDGET)).unwrap_or_else(|why| panic!("{rank}: {why:?}"));
-        assert_eq!(rows(kept), rows(within(no_bound, None).unwrap()), "{rank}");
-        let refused = within(no_bound, Some(BUDGET)).unwrap_err();
-        assert_eq!(refused.class(), ErrorClass::Refused, "{rank}: {refused:?}");
+        let (whole, _) = ranked(no_bound, None);
+        assert_eq!(ranked(bound, Some(BUDGET)), (whole.clone(), 0), "{rank}");
+        let (rows, spilled) = ranked(no_bound, Some(BUDGET));
+        assert_eq!(rows, whole, "{rank}");
+        assert!(spilled > 0, "{rank} spilled nothing");
     }
+}
+
+/// Windows whose rows do not fit spill them by partition, on one window task and on four that
+/// share the budget, on one thread and on four, and answer as they do with no limit. So does
+/// one with a partition for each row or two. One partition of every row does not spill: it is
+/// refused.
+#[test]
+fn windows_spill_the_rows_they_have_no_room_for() {
+    /// What the windows and their scans may ask for past the graph's floors.
+    const ROOM: u64 = 24 << 20;
+    let over = |partition: &str| {
+        format!(
+            "SELECT COUNT(*), SUM(n), SUM(before), MAX(URL) FROM (SELECT URL, \
+             ROW_NUMBER() OVER (PARTITION BY {partition} ORDER BY EventTime, WatchID) AS n, \
+             LAG(EventTime) OVER (PARTITION BY {partition} ORDER BY EventTime, WatchID) AS before \
+             FROM hits) t"
+        )
+    };
+    let one = (Order::Tiers.into(), None);
+    let four = (Executor::Threads(Threads::new(4)), Some(4));
+    let floors = |sql: &str, on| {
+        let ran = answer(sql, Some(4 << 30), on).unwrap();
+        let memory = ran.graphs.iter().map(|graph| graph.run.memory);
+        memory
+            .map(|memory| memory.floors + memory.host)
+            .max()
+            .unwrap()
+    };
+    for partition in [
+        "UserID",
+        "CounterID, UserID",
+        "WatchID",
+        "SearchPhrase, UserID",
+    ] {
+        let sql = over(partition);
+        let (whole, _) = within(&sql, None, one).unwrap();
+        for on in [one, four] {
+            let budget = floors(&sql, on) + ROOM;
+            let (rows, spilled) = within(&sql, Some(budget), on)
+                .unwrap_or_else(|why| panic!("by {partition} on {on:?}: {why:?}"));
+            assert_eq!(rows, whole, "by {partition} on {on:?}");
+            assert!(spilled > 0, "by {partition} on {on:?} spilled nothing");
+        }
+    }
+    let all = over("AdvEngineID * 0");
+    let refused = within(&all, Some(floors(&all, one) + ROOM), one).unwrap_err();
+    assert_eq!(refused.class(), ErrorClass::Refused, "{refused:?}");
 }
 
 /// Two randomized ClickBench queries over windows. A window task holds its partitions' rows

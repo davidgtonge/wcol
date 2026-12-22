@@ -9,6 +9,7 @@ use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_exec::tasks::finalise::coordinator::CoordinatorStep;
 use wcol_exec::tasks::finalise::json::{rows_json, ResultColumn};
 use wcol_exec::tasks::finalise::{encode_finalise_program, FinaliseInput, FinaliseProgram};
+use wcol_exec::tasks::join::{encode_join_program, JoinProgram};
 use wcol_exec::tasks::reduce::program::{HashReducerProgram, SpillTarget};
 use wcol_exec::tasks::scan::program::{encode_scan_program, ScanProgram};
 use wcol_exec::transport::stream_pool::{MAX_STREAM_INPUT_PORTS, MAX_STREAM_OUTPUT_PORTS};
@@ -89,6 +90,8 @@ pub enum TaskProgram {
     /// The hash reducer of one partition.
     Reducer(HashReducerProgram),
     Finaliser(FinaliseProgram),
+    /// One partition of a hash join ([`wcol_exec::tasks::join`]).
+    Join(JoinProgram),
 }
 
 impl TaskProgram {
@@ -97,6 +100,7 @@ impl TaskProgram {
             Self::Scan(scan) => encode_scan_program(scan),
             Self::Reducer(reducer) => wcol_exec::tasks::reduce::encode_program(reducer),
             Self::Finaliser(finaliser) => encode_finalise_program(finaliser),
+            Self::Join(join) => encode_join_program(join),
         }
     }
 }

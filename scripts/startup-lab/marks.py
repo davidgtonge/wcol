@@ -41,8 +41,10 @@ sub("run_native/mod.rs",[
  ("    let prepared = prepare(exec, budget, executor, sink)?;","    let prepared = prepare(exec, budget, executor, sink)?;\n    crate::marks::mark(\"prepared\");"),
  ("    finish_run(tasks, waited, memory)\n}\n\n/// Time threads","    crate::marks::mark(\"joined\");\n    finish_run(tasks, waited, memory)\n}\n\n/// Time threads"),
 ])
+# `threads`, or `count` once a run starts only the threads it has work for.
+most="count" if "start_threads(scope, &shared, count, events)" in open(root+"run_native/threads.rs").read() else "threads"
 sub("run_native/threads.rs",[
- ("        if let Err(why) = start_threads(scope, &shared, threads, events) {","        let started = start_threads(scope, &shared, threads, events);\n        crate::marks::mark(\"threads_started\");\n        if let Err(why) = started {"),
+ ("        if let Err(why) = start_threads(scope, &shared, %s, events) {"%most,"        let started = start_threads(scope, &shared, %s, events);\n        crate::marks::mark(\"threads_started\");\n        if let Err(why) = started {"%most),
  ("        state.running += 1;\n        drop(state);\n        let mut task = match take_task(&mut slot) {","        state.running += 1;\n        drop(state);\n        if matches!(slot, Slot::Unopened(_)) { crate::marks::mark(\"task_opening\"); }\n        let opened = matches!(slot, Slot::Unopened(_));\n        let taken = take_task(&mut slot);\n        if opened { crate::marks::mark(\"task_opened\"); }\n        let mut task = match taken {"),
  ("            if state.unfinished == 0 {","            crate::marks::mark(\"task_ended\");\n            if state.unfinished == 0 {\n                crate::marks::mark(\"all_ended\");"),
 ])

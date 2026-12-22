@@ -32,7 +32,9 @@ slow='limit10 5col|SELECT WatchID, EventTime, UserID, RegionID, SearchPhrase FRO
 limit10 *|SELECT * FROM hits LIMIT 10
 limit10 offset|SELECT UserID, URL FROM hits LIMIT 10 OFFSET 2000000
 rare filter limit10|SELECT UserID, URL FROM hits WHERE CounterID = 62 AND AdvEngineID = 2 LIMIT 10'
+nodes() { sed -n 's/^\([^\t]*\)\[threads\]\t\(.*\)$/\1[threads n1]\t\2'"$S--nodes$S"'1/p' <<< "$1"; } # each case of the build `threads`, on one scan
 { printf 'true\t/bin/true\n'; queries "$data/small.parquet" small <<< "$small"; queries "$data/500k.parquet" 500k <<< "$sample"; } > "$out/warm.cases"
+nodes "$(grep -E "filter|group" "$out/warm.cases")" >> "$out/warm.cases"
 queries "$data/hits.parquet" full <<< "$full" > "$out/full.cases"
 queries "$data/hits.parquet" full <<< "$slow" > "$out/slow.cases"
 echo "## warm, small and 500k (100 rounds)"; "$out/launch" 100 "$out/warm.cases" | tee "$out/warm.txt"

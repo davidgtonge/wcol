@@ -216,6 +216,7 @@ export async function runProgram(options: RunProgramOptions): Promise<TaskTiming
       },
       readAt: (source, offset, length) => readSource(source, Number(offset), length),
       yieldToEventLoop: heartbeat,
+      onFailure: options.onFailure,
       onProgress: (info) => {
         publishProgress({
           pollIterations: info.pollIterations,

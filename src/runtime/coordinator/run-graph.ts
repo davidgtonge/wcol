@@ -113,7 +113,8 @@ export type PreparedTask = {
   completeInput(input: number): Promise<void>;
   /** No more inputs come. Resolves once the output is settled: with what a sink wrote, else null. */
   seal(): Promise<SinkOutput | null>;
-  abort(error: unknown): Promise<void>;
+  /** Stop the task. Resolves with the failure it had first, if its output cannot carry one. */
+  abort(error: unknown): Promise<unknown>;
   /**
    * Resolves with the task's error once it fails, also before it is sealed: a task nothing
    * waits on yet (a finalizer, a sink) must still fail the attempt. Never resolves otherwise.
@@ -359,6 +360,15 @@ export async function runGraph(options: GraphRunOptions): Promise<GraphResult> {
     }
   };
 
+  /** Abort a prepared task, bounded, and note the failure it had before this one reached it. */
+  const abortPrepared = (handle: PreparedTask, error: unknown): Promise<void> =>
+    settleWithin(
+      handle.abort(error).then((own) => {
+        if (own) failures.note(own);
+      }),
+      ABORT_BOUND_MS,
+    );
+
   /** Prepare `task`; once it is up an abort reaches it, also one that came while it opened. */
   const prepare = async (task: RunnableTask, inputs: number, output: TaskOutput): Promise<PreparedTask> => {
     const handle = await timeline.span("prepareReducer", { taskId: task.taskId }, () => remote.prepareTask(task, inputs, output));
@@ -366,7 +376,7 @@ export async function runGraph(options: GraphRunOptions): Promise<GraphResult> {
     preparedHandles.set(task.taskId, handle);
     void handle.failure.then((error) => failures.note(error));
     const failure = failures.current();
-    if (failure) await settleWithin(handle.abort(failure), ABORT_BOUND_MS);
+    if (failure) await abortPrepared(handle, failure);
     return handle;
   };
 
@@ -423,7 +433,7 @@ export async function runGraph(options: GraphRunOptions): Promise<GraphResult> {
     const others = [...scans.map((scan) => scan.task), ...consumers.map((consumer) => consumer.task), ...(finalizer ? [finalizer.task] : [])]
       .filter((task) => !preparedHandles.has(task.taskId));
     await Promise.all([
-      ...[...preparedHandles.values()].map((handle) => settleWithin(handle.abort(error), ABORT_BOUND_MS)),
+      ...[...preparedHandles.values()].map((handle) => abortPrepared(handle, error)),
       ...(abortTask ? others.map((task) => settleWithin(abortTask(task, error), ABORT_BOUND_MS)) : []),
     ]);
     // Tasks still preparing abort themselves as they come up; scans on a stuck isolate may
@@ -529,7 +539,8 @@ export async function runGraph(options: GraphRunOptions): Promise<GraphResult> {
   } catch (error) {
     failures.note(error);
     await abortAttempt(failures.current());
-    // A cause can arrive while the attempt aborts, such as a stall a lost read was waiting on.
+    // A cause can arrive while the attempt aborts: a task's own failure, or a stall a lost
+    // read was waiting on.
     throw failures.current();
   } finally {
     running = false;

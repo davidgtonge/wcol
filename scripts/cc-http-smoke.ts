@@ -8,7 +8,7 @@
  */
 import { Miniflare } from "miniflare";
 import path from "node:path";
-import { coordinatorOut, distDir, nodeOut } from "./build-workers.ts";
+import { coordinatorOut, distDir, LOCAL_COMPATIBILITY, nodeOut } from "./build-workers.ts";
 import { asText, type JobRecord, jobRows, waitForJob } from "./harness.ts";
 
 const URLS = [0, 1, 2].map(
@@ -31,7 +31,7 @@ function miniflare(): Miniflare {
           { type: "ESModule", path: coordinatorOut },
           { type: "CompiledWasm", path: path.join(distDir, "wcol_coordinator.wasm") },
         ],
-        compatibilityDate: "2026-01-01",
+        ...LOCAL_COMPATIBILITY,
         bindings: {
           WCOL_ALLOW_ANONYMOUS: "1",
           WCOL_MAX_NODES: "4",
@@ -53,7 +53,7 @@ function miniflare(): Miniflare {
           { type: "ESModule", path: nodeOut },
           { type: "CompiledWasm", path: path.join(distDir, "wcol_node.wasm") },
         ],
-        compatibilityDate: "2026-01-01",
+        ...LOCAL_COMPATIBILITY,
         durableObjects: {
           WCOL_NODE: { className: "WcolNode", useSQLite: true },
           WCOL_COORDINATOR: { className: "WcolCoordinator", scriptName: "wcol-coordinator" },

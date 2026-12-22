@@ -1,10 +1,11 @@
 /**
  * Miniflare Durable Objects for rpc-stream-reject.test.ts.
  * A caller streams bytes into a callee RPC that refuses them without reading.
- * Reports whether the caller's call settles.
+ * Reports whether the caller's call settles, or what the caller reads of an error thrown to it.
  */
 
 import { DurableObject } from "cloudflare:workers";
+import { errorReceipt, WcolError } from "../src/runtime/error-class.ts";
 
 type Outcome = { settled: boolean; value?: unknown; error?: string };
 
@@ -14,6 +15,7 @@ type RejectEnv = {
     get(id: unknown): {
       rejectByReturning(stream: ReadableStream<Uint8Array>): Promise<unknown>;
       acceptAndRead(stream: ReadableStream<Uint8Array>): Promise<unknown>;
+      fail(): Promise<never>;
     };
   };
   CALLER: {
@@ -33,11 +35,18 @@ export class Callee extends DurableObject<RejectEnv> {
     for await (const chunk of stream) bytes += chunk.byteLength;
     return { accepted: true, bytes };
   }
+
+  async fail(): Promise<never> {
+    throw new WcolError("refused", "wcs: unsupported encoding");
+  }
 }
 
 export class Caller extends DurableObject<RejectEnv> {
   async call(mode: string): Promise<Outcome> {
     const callee = this.env.CALLEE.get(this.env.CALLEE.idFromName("callee"));
+    if (mode === "throw") {
+      return callee.fail().catch((error: unknown) => ({ settled: true, value: errorReceipt(error) }));
+    }
     const pipe = new TransformStream<Uint8Array, Uint8Array>();
     // Like a scan: keep producing into the edge while the RPC is open.
     void (async () => {

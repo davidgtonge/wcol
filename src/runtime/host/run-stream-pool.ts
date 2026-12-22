@@ -98,6 +98,9 @@ export async function runStreamPool(options: RunStreamPoolOptions): Promise<Stre
       spillRuns: spillIo?.commits ?? 0,
       spillDiag: spillIo && { pollIterations, io: spillIo },
     };
+  } catch (error) {
+    options.onFailure?.(error);
+    throw error;
   } finally {
     if (!retained) await pool.close();
     // Only a task that spilled has runs to delete: the others skip the R2 LIST.

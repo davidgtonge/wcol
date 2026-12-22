@@ -96,8 +96,10 @@ def queries(columns):
             templates.append("SELECT SUM({c}) FROM t")
         # DuckDB's json_array would nest a JSON value; WCOL prints its text.
         duck = quote(name) + ("::VARCHAR" if kind == "JSON" else "")
+        # Unquoted, a name such as CAST(-128 AS TINYINT) asks for the expression, not the column.
+        ours = name if re.fullmatch(r"[A-Za-z_]\w*", name, re.ASCII) else quote(name)
         for template in templates:
-            yield name, kind, template.format(c=name), template.format(c=duck)
+            yield name, kind, template.format(c=ours), template.format(c=duck)
 
 
 def error_of(result):

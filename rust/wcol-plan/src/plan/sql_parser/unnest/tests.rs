@@ -1,6 +1,4 @@
-use super::super::{
-    parse_query, unnest, Expr, Ident, PlanError, SelectItem, SetOpKind, Source, Written,
-};
+use super::super::{parse_query, unnest, Expr, Ident, PlanError, SetOpKind, Source, Written};
 
 /// `sql` parsed and rewritten.
 pub fn unnested(sql: &str) -> Result<Written<'_>, PlanError> {

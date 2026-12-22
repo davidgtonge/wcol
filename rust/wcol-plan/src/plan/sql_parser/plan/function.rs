@@ -1,10 +1,10 @@
 //! DuckDB's functions that are other expressions the scan computes, by name.
 
-use super::{coalesce, day, escaped, expr_to_literal, is_null, Columns, PlanError};
+use super::{day, escaped, expr_to_literal, is_null, Columns, PlanError};
 use crate::plan::sql_parser::{BinOp, Expr, Ident};
 use wcol_exec::kernels::compute::Replace;
-use wcol_exec::program::compute::{ArithOp, Branch, ColumnExpr, TextMap, Type, Value};
-use wcol_predicate::{CmpOp, Literal, Predicate};
+use wcol_exec::program::compute::{ArithOp, ColumnExpr, TextMap, Type};
+use wcol_predicate::Literal;
 
 /// DuckDB's function `name`, in lower case, of `args` as the expression it is, where it is one
 /// whatever its arguments' types.

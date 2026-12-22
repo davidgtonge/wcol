@@ -41,17 +41,19 @@ jobs:
         with:
           workspaces: rust
           shared-key: startup-lab-${{ matrix.arch }}
-      # scripts/startup-lab/refs: `<name> <git ref>` a line, each built as native_run, and main's
-      # with the phase marks (marks.py).
+      # scripts/startup-lab/refs: `<name> <git ref>...` a line, each built as native_run, and the
+      # first's and last's with the phase marks (marks.py).
       - name: Build
         run: |
           build() { cargo build --release -p wcol --features native --bin native_run --manifest-path "$1/rust/Cargo.toml" --target-dir "$GITHUB_WORKSPACE/rust/target" && cp rust/target/release/native_run "$LAB/bins/$2"; }
-          while read -r name ref; do
-            git worktree add --detach "$LAB/src-$name" "$ref"
+          for name in $(cut -d' ' -f1 scripts/startup-lab/refs); do
+            scripts/startup-lab/checkout.sh "$name" "$LAB/src-$name"
             build "$LAB/src-$name" "$name"
+          done
+          for name in main all; do
             python3 scripts/startup-lab/marks.py "$LAB/src-$name"
             build "$LAB/src-$name" "marks-$name"
-          done < scripts/startup-lab/refs
+          done
           ls -l "$LAB/bins"
       - name: Small file
         run: |
@@ -68,7 +70,7 @@ jobs:
           DUCK="$LAB/duckdb" scripts/startup-lab/run.sh "$LAB/bins" "$DATA" "$LAB/out" "${names[@]}"
       - name: Phases
         run: |
-          for name in $(cut -d' ' -f1 scripts/startup-lab/refs); do echo "## $name"; python3 scripts/startup-lab/phases.py "$LAB/bins/marks-$name" "$DATA" 40; done | tee "$LAB/out/phases.txt"
+          for name in main all; do echo "## $name"; python3 scripts/startup-lab/phases.py "$LAB/bins/marks-$name" "$DATA" 40; done | tee "$LAB/out/phases.txt"
       - name: Instructions
         run: |
           sudo apt-get update -qq && sudo apt-get install -y -qq valgrind
@@ -79,7 +81,7 @@ jobs:
           name: startup-${{ matrix.arch }}
           path: lab/out/*.txt
 
-  # The tests of the crates a branch changes.
+  # The branches together: they touch the same crates.
   tests:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
@@ -93,16 +95,9 @@ jobs:
           shared-key: startup-lab-tests
       - name: Test
         run: |
-          fail=0
-          while read -r name ref; do
-            [ "$name" = main ] && continue
-            git worktree add --detach "$RUNNER_TEMP/$name" "$ref"
-            cd "$RUNNER_TEMP/$name/rust"
-            run() { echo "## $name: cargo $*"; CARGO_TARGET_DIR="$GITHUB_WORKSPACE/rust/target" cargo "$@" || { echo "FAILED $name: cargo $*"; fail=1; }; }
-            run fmt --all --check
-            run clippy -q -p wcol-plan -p wcol --features wcol/native --all-targets -- -D warnings
-            run test -q -p wcol-plan
-            run test -q -p wcol --features native --test limit_stream --test job_plan
-            cd "$GITHUB_WORKSPACE"
-          done < scripts/startup-lab/refs
-          exit $fail
+          scripts/startup-lab/checkout.sh all "$RUNNER_TEMP/all"
+          cd "$RUNNER_TEMP/all/rust"
+          export CARGO_TARGET_DIR="$GITHUB_WORKSPACE/rust/target"
+          cargo fmt --all --check
+          cargo clippy -q -p wcol-parquet -p wcol-exec -p wcol-plan -p wcol --features wcol/native --all-targets -- -D warnings
+          cargo test -q -p wcol-plan -p wcol --features wcol/native --lib --test limit_stream --test limit_ties --test job_plan

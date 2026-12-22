@@ -432,6 +432,16 @@
 {"id":"F90","rows":[[2]]}
 {"id":"F91","rows":[[1]]}
 {"id":"F92","rows":[[3]]}
+{"id":"F401","ordered":true,"rows":[[1],[8]]}
+{"id":"F402","ordered":true,"rows":[[2],[7]]}
+{"id":"F403","ordered":true,"rows":[["a",0,0,3],["b",1,2,2],["c",0,1,1],[null,1,0,2]]}
+{"id":"F404","rows":[[464884,32594,464884]]}
+{"id":"F405","ordered":true,"rows":[["a","apple","naïve café"],["b","","Banana"],[null,"cherry pie","Äpfel"]]}
+{"id":"F406","ordered":true,"rows":[[0,6],[1,2]]}
+{"id":"F407","ordered":true,"rows":[[1],[2]]}
+{"id":"F408","rows":[[1]]}
+{"id":"F409","rows":[[1,0,0]]}
+{"id":"F410","ordered":true,"rows":[[1],[2]]}
 {"id":"F93","error":"Binder Error: Cannot compare values of type VARCHAR and type INTEGER_LITERAL - an explicit cast is required"}
 {"id":"P07b","rows":[[99.525,"def"]]}
 {"id":"P10b","rows":[[100,-99.45230102539062,98.98346963218356,90]]}

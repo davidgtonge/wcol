@@ -116,15 +116,14 @@ export type PreparedTask = {
   /** Stop the task. Resolves with the failure it had first, if its output cannot carry one. */
   abort(error: unknown): Promise<unknown>;
   /**
-   * Resolves with the task's error once it fails, also before it is sealed: a task nothing
-   * waits on yet (a finalizer, a sink) must still fail the attempt. Never resolves otherwise.
+   * The task's failure, also before it is sealed: a task nothing waits on yet (a finalizer, a
+   * sink) must still fail the attempt. Null once it has ended without one, and at once for a
+   * task whose failures reach the runner another way. It must settle: what waits on it holds
+   * the attempt, and with it the attempt's Wasm memory.
    */
-  failure: Promise<unknown>;
+  failure: Promise<{ error: unknown } | null>;
   invokedSlots: number[];
 };
-
-/** A `failure` for a task whose failures reach the runner another way. */
-export const NO_FAILURE: Promise<unknown> = new Promise(() => undefined);
 
 /** Bounds tasks being opened. A scan opens inside it and runs outside it. */
 export type OpenLimit = <T>(open: () => Promise<T>) => Promise<T>;
@@ -374,7 +373,9 @@ export async function runGraph(options: GraphRunOptions): Promise<GraphResult> {
     const handle = await timeline.span("prepareReducer", { taskId: task.taskId }, () => remote.prepareTask(task, inputs, output));
     for (const slot of handle.invokedSlots) invoked.add(slot);
     preparedHandles.set(task.taskId, handle);
-    void handle.failure.then((error) => failures.note(error));
+    void handle.failure.then((failed) => {
+      if (failed) failures.note(failed.error);
+    });
     const failure = failures.current();
     if (failure) await abortPrepared(handle, failure);
     return handle;

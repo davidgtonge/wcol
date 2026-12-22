@@ -12,7 +12,7 @@ import { describe, it } from "node:test";
 import { DuckDBInstance } from "@duckdb/node-api";
 import type { ExecutionPlan } from "../src/runtime/coordinator/execution-graph.ts";
 import { planJob, readParquetFooter, resultJson } from "../src/runtime/coordinator/plan-dispatch.ts";
-import { NO_FAILURE, bySlot, rootBytes, runGraph, type GraphRemote, type PreparedTask } from "../src/runtime/coordinator/run-graph.ts";
+import { bySlot, rootBytes, runGraph, type GraphRemote, type PreparedTask } from "../src/runtime/coordinator/run-graph.ts";
 import { claimingReadAt, localWork } from "../src/runtime/coordinator/unit-claims.ts";
 import { createInProcessRemote } from "../src/runtime/host/in-process.ts";
 import { runScanStreamPool } from "../src/runtime/host/run-scan-stream-pool.ts";
@@ -144,7 +144,7 @@ describe("native hash reducers", { skip: (!fs.existsSync(reducerBin) && "build w
             await fetch(`${base}/stop`, { method: "POST" }).catch(() => undefined);
           },
           // A failed reducer fails its output stream, and with it the finalizer.
-          failure: NO_FAILURE,
+          failure: Promise.resolve(null),
         };
         reducerFor(task.taskId).resolve(reducer);
         return reducer;

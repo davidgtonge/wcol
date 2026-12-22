@@ -5,10 +5,8 @@
 //! host that answers many jobs keeps its files' parsed footers in a
 //! [`FooterCache`](crate::footer_cache::FooterCache).
 
-use std::fs::{self, File};
+use std::fs::File;
 use std::io::{self, Write};
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use serde_json::{json, Map, Value};
@@ -21,7 +19,7 @@ use wcol_plan::plan::execution_graph::RootOutputKind;
 use wcol_plan::plan::job_plan::{plan_next, JobPlan, PlanRequest};
 use wcol_plan::plan::{ExecutionPlan, TaskProgram};
 
-use crate::file_at::read_exact_at;
+use crate::file_at::{read_exact_at, temp_file};
 use crate::run_native::{run_native, Executor, NativeRun, SinkOutput, Source};
 
 /// One graph's run: each task's kind, in plan order, beside what `run_native` measured. A JSON
@@ -69,25 +67,13 @@ impl Write for Out {
 }
 
 /// The tables a job's steps wrote, one temporary file for each object, in the order written:
-/// the job's graphs read them after its own sources. Their directory goes when the job ends,
-/// failed or not.
+/// the job's graphs read them after its own sources. They go when the job ends ([`temp_file`]).
+#[derive(Default)]
 pub struct StepTables {
-    dir: PathBuf,
     files: Vec<File>,
 }
 
 impl StepTables {
-    fn new() -> Self {
-        // Names differ between the jobs of a process, which tests run at once.
-        static JOBS: AtomicU64 = AtomicU64::new(0);
-        let job = JOBS.fetch_add(1, Ordering::Relaxed);
-        let name = format!("wcol-native-steps-{}-{job}", std::process::id());
-        Self {
-            dir: std::env::temp_dir().join(name),
-            files: Vec::new(),
-        }
-    }
-
     /// The tables' files as sources, after the job's own.
     fn sources(&self) -> impl Iterator<Item = Source<'_>> {
         self.files.iter().map(Source::File)
@@ -101,15 +87,11 @@ impl StepTables {
             let ExecutionPlan::Graph { tasks, edges, .. } = exec else {
                 unreachable!("a table step is a graph");
             };
-            fs::create_dir_all(&self.dir).map_err(|err| err.to_string())?;
             let sinks = tasks
                 .iter()
                 .filter(|task| edges.iter().all(|edge| edge.from != task.id));
             for task in sinks {
-                let path = self.dir.join(format!("{}.parquet", self.files.len()));
-                let mut options = File::options();
-                options.create_new(true).read(true).append(true);
-                let file = options.open(&path).map_err(|err| err.to_string())?;
+                let file = temp_file().map_err(|err| format!("a step's file: {err}"))?;
                 files.push((task.id, file.try_clone().map_err(|err| err.to_string())?));
                 self.files.push(file);
             }
@@ -134,14 +116,6 @@ impl StepTables {
             out.extend(footer);
         }
         Ok(out)
-    }
-}
-
-impl Drop for StepTables {
-    /// Best effort, and none made for a job of no table: the job's own error, if it failed, is
-    /// the one to report.
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.dir);
     }
 }
 
@@ -251,7 +225,7 @@ pub fn run_job_on(
     job: &JobPlan,
     mut run_graph: impl FnMut(&ExecutionPlan, &mut StepTables) -> WcolResult<GraphRun>,
 ) -> WcolResult<JobRun> {
-    let mut tables = StepTables::new();
+    let mut tables = StepTables::default();
     let mut graphs = Vec::new();
     let mut steps: Vec<Vec<u8>> = Vec::new();
     let mut next = None;

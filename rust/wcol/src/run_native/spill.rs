@@ -1,5 +1,5 @@
-//! Spill runs on disk (`docs/native-host.md` section 5): each task's runs in one file of the
-//! run's spill directory, served through the reducer's own spill ops (`SPILL_OP_RUN_*`), so the
+//! Spill runs on disk (`docs/native-host.md` section 5): each task's runs in one temporary
+//! file ([`temp_file`]), served through the reducer's own spill ops (`SPILL_OP_RUN_*`), so the
 //! reducer sees what it sees on R2.
 //!
 //! - **A run is one extent of its task's file.** A task writes one run at a time (the reducer
@@ -8,87 +8,20 @@
 //! - **The worker plans, the I/O pool writes and reads.** [`Spill`] places each put and read in
 //!   the file on the worker that takes the op, and the I/O pool runs it ([`SpillIo`]), so no
 //!   worker waits on a file. The first put makes the file, on the I/O thread that runs it.
-//! - **One directory per run of a graph,** made at the first spill and removed when the run
-//!   ends, failed or not: nothing outlives the run.
+//! - **Nothing outlives the task,** failed or killed: its file goes with its last handle.
 //! - **No copy:** a put is written from the reducer's own spill block, and a read lands in its
 //!   own merge block ([`Lent`]). Buffered `pwrite` and `pread`, no `fsync`: a run lives only
 //!   as long as its task.
 
 use std::collections::HashMap;
-use std::fs::{self, File};
-use std::io::ErrorKind;
-use std::path::{Path, PathBuf};
+use std::fs::File;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
-use crate::file_at::{read_exact_at, write_all_at};
-
-/// The run's spill directory, under the system's temporary directory (`TMPDIR`), made by the
-/// first task that spills: a run that never spills names it and nothing more. [`SpillDir::remove`]
-/// removes it when the run succeeds; dropped without that, on failure or a panic, it is removed
-/// all the same.
-pub(super) struct SpillDir {
-    run: u64,
-    removed: bool,
-}
-
-impl SpillDir {
-    pub fn new() -> Self {
-        // Names must differ between runs of one process, which tests run at once on several
-        // threads, before any directory exists: a count is the one shared state that gives that.
-        static RUNS: AtomicU64 = AtomicU64::new(0);
-        Self {
-            run: RUNS.fetch_add(1, Ordering::Relaxed),
-            removed: false,
-        }
-    }
-
-    /// Task `id`'s runs, kept in this directory.
-    pub fn spill(&self, id: u32) -> Spill {
-        Spill {
-            file: Arc::new(RunFile {
-                path: dir(self.run).join(format!("task-{id}.runs")),
-                file: OnceLock::new(),
-            }),
-            runs: HashMap::new(),
-            bytes: 0,
-            pending: false,
-            growing: false,
-        }
-    }
-
-    /// Remove the directory, if a task made it.
-    pub fn remove(mut self) -> Result<(), String> {
-        self.removed = true;
-        remove(&dir(self.run))
-    }
-}
-
-impl Drop for SpillDir {
-    /// The run failed, and its error is the one to report: removing is best effort.
-    fn drop(&mut self) {
-        if !self.removed {
-            let _ = remove(&dir(self.run));
-        }
-    }
-}
-
-fn dir(run: u64) -> PathBuf {
-    let name = format!("wcol-native-spill-{}-{run}", std::process::id());
-    std::env::temp_dir().join(name)
-}
-
-fn remove(dir: &Path) -> Result<(), String> {
-    match fs::remove_dir_all(dir) {
-        Err(err) if err.kind() != ErrorKind::NotFound => {
-            Err(format!("spill directory {}: {err}", dir.display()))
-        }
-        _ => Ok(()),
-    }
-}
+use crate::file_at::{read_exact_at, temp_file, write_all_at};
 
 /// A task's spill runs: where each lies in its file, which its first put makes.
+#[derive(Default)]
 pub(super) struct Spill {
     file: Arc<RunFile>,
     /// Each run's extent: where it starts in the file, and how long it is.
@@ -134,45 +67,21 @@ impl Spill {
             into,
         })
     }
-
-    /// The task has ended, with no op out: remove its file, the host's sweep of its runs
-    /// (hosting decision 3), and say how many bytes it spilled.
-    pub fn end(self) -> Result<u64, String> {
-        if self.file.file.get().is_some() {
-            let path = &self.file.path;
-            fs::remove_file(path).map_err(|err| format!("spill file {}: {err}", path.display()))?;
-        }
-        Ok(self.bytes)
-    }
 }
 
 /// A task's spill file, made by the first put that runs. A task has one spill op out at a
 /// time, so no two threads make it at once.
-pub(super) struct RunFile {
-    path: PathBuf,
-    file: OnceLock<File>,
-}
+#[derive(Default)]
+pub(super) struct RunFile(OnceLock<File>);
 
 impl RunFile {
     fn file(&self) -> std::io::Result<&File> {
-        if let Some(file) = self.file.get() {
+        if let Some(file) = self.0.get() {
             return Ok(file);
         }
-        let made = create(&self.path)?;
-        Ok(self.file.get_or_init(|| made))
+        let made = temp_file()?;
+        Ok(self.0.get_or_init(|| made))
     }
-}
-
-/// A new file at `path`, and its directory if it has none yet.
-fn create(path: &Path) -> std::io::Result<File> {
-    if let Some(dir) = path.parent() {
-        fs::create_dir_all(dir)?;
-    }
-    File::options()
-        .read(true)
-        .write(true)
-        .create_new(true)
-        .open(path)
 }
 
 /// Bytes of a reducer's own block, which the host holds while the spill op naming them is

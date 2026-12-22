@@ -18,6 +18,9 @@ pub const SPILL_OP_GROW: u8 = 8;
 pub struct GrowPlan {
     pub extra_bytes: u64,
     pub temporary_bytes: u64,
+    /// The room is for rows the task spills if it is refused, so its host keeps some back from
+    /// it for the tasks a refusal fails. A table's growth, which its share bounds, is not this.
+    pub or_spill_rows: bool,
 }
 
 impl GrowPlan {
@@ -33,9 +36,10 @@ const ROOM_STEP: u64 = 64 << 10;
 
 /// What a task may keep past its step that its host grants as it grows ([`SPILL_OP_GROW`]),
 /// as a reducer's table grows: a top-k's kept rows, a rows output's batch of text, or the rows
-/// a row finaliser's sort or join holds and the dictionaries its ports keep. Rows have nowhere
-/// to spill, so a refused growth fails the task: memory stays bounded and counted, but a run
-/// may be refused while it runs, not only before it opens.
+/// a row finaliser's sort or join holds and the dictionaries its ports keep. A window's rows
+/// spill when a growth is refused ([`RowSpill`](crate::tasks::row_spill::RowSpill)). Others have
+/// nowhere to, so it fails the task: memory stays bounded and counted, but a run may be refused
+/// while it runs, not only before it opens.
 #[derive(Debug)]
 pub(crate) struct Room {
     /// What the task may keep: its floor's part, and each growth granted.
@@ -61,6 +65,15 @@ impl Room {
     /// Ask the host for room to keep `needs` bytes, and at least [`ROOM_STEP`] more. Extra:
     /// the task keeps it until it ends.
     pub(crate) fn ask(&mut self, needs: usize) {
+        self.ask_for(needs, false);
+    }
+
+    /// [`Self::ask`], for rows the task spills if it is refused.
+    pub(crate) fn ask_or_spill(&mut self, needs: usize) {
+        self.ask_for(needs, true);
+    }
+
+    fn ask_for(&mut self, needs: usize, or_spill_rows: bool) {
         let extra = (needs as u64)
             .saturating_sub(self.bytes)
             .max(ROOM_STEP)
@@ -68,6 +81,7 @@ impl Room {
         let plan = GrowPlan {
             extra_bytes: extra,
             temporary_bytes: 0,
+            or_spill_rows,
         };
         self.asking = Some((extra, encode_grow(plan)));
     }
@@ -77,7 +91,8 @@ impl Room {
         self.asking.as_ref().map(|(_, plan)| plan.as_slice())
     }
 
-    /// The host granted the growth asked for, or refused it, which fails the task.
+    /// The host granted the growth asked for, or refused it: an error, for a task whose rows
+    /// have nowhere to go.
     pub(crate) fn answer(&mut self, ok: bool) -> WcolResult<()> {
         let (extra, _) = self
             .asking
@@ -101,6 +116,7 @@ pub fn encode_grow(plan: GrowPlan) -> Vec<u8> {
     [plan.extra_bytes, plan.temporary_bytes]
         .iter()
         .flat_map(|n| n.to_le_bytes())
+        .chain([u8::from(plan.or_spill_rows)])
         .collect()
 }
 
@@ -111,12 +127,15 @@ pub fn decode_grow(payload: &[u8]) -> Result<GrowPlan, String> {
             .and_then(|bytes| bytes.try_into().ok())
             .map(u64::from_le_bytes)
     };
-    match (word(0), word(8), payload.len()) {
-        (Some(extra_bytes), Some(temporary_bytes), 16) => Ok(GrowPlan {
-            extra_bytes,
-            temporary_bytes,
-        }),
-        _ => Err(format!("a growth plan of {} bytes, not 16", payload.len())),
+    match (word(0), word(8), payload.get(16..)) {
+        (Some(extra_bytes), Some(temporary_bytes), Some(&[or_spill_rows @ (0 | 1)])) => {
+            Ok(GrowPlan {
+                extra_bytes,
+                temporary_bytes,
+                or_spill_rows: or_spill_rows == 1,
+            })
+        }
+        _ => Err(format!("a growth plan of {} bytes, not 17", payload.len())),
     }
 }
 

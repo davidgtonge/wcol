@@ -1,5 +1,6 @@
 //! The reducer's spill runs as the host's R2 run operations (`SPILL_OP_RUN_*`), one at a time,
-//! and its growths as the host's grants (`SPILL_OP_GROW`).
+//! and its growths as the host's grants (`SPILL_OP_GROW`). Spilled rows' runs are written and
+//! read through it too ([`RowSpill`](crate::tasks::row_spill::RowSpill)).
 //!
 //! The reducer writes a run in pieces of its `io_bytes`, and the host says how it takes a run's
 //! parts ([`RunParts`]). R2 takes a run as one put, or as multipart parts that are all equal and

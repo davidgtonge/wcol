@@ -1,10 +1,14 @@
 //! Reads and writes at an offset of a file that threads share: `pread` and `pwrite` on Unix,
 //! and on Windows calls that carry their offset too, so no thread depends on the file's cursor.
-//! And the temporary files a run writes ([`temp_file`]).
+//! The temporary files a run writes ([`temp_file`]), and the class of a failed operation
+//! ([`storage_failed`]).
 
+use std::fmt::Display;
 use std::fs::File;
 use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
+
+use wcol_data::error::{ErrorClass, WcolError};
 
 /// A new file in the system's temporary directory (`TMPDIR`, made if missing) that goes with its
 /// last handle, however the process ends: on Unix it has no name once it is open, and Windows
@@ -29,6 +33,12 @@ pub(crate) fn temp_file() -> io::Result<File> {
     #[cfg(unix)]
     std::fs::remove_file(&path)?;
     Ok(file)
+}
+
+/// `what` failed with `err`: the system's failure, not the engine's, so another attempt may
+/// succeed.
+pub(crate) fn storage_failed(what: impl Display, err: io::Error) -> WcolError {
+    WcolError::new(ErrorClass::Retryable, format!("{what}: {err}"))
 }
 
 /// Fill `buf` with `file`'s bytes from `offset`; past its end is `UnexpectedEof`.

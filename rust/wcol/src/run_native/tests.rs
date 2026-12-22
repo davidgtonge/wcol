@@ -198,21 +198,28 @@ fn a_task_that_fails_to_open_fails_the_run_with_its_open_not_its_neighbours() {
 }
 
 /// A file and the same bytes in memory read alike, into a buffer of the read's length, and a
-/// read past the end fails as out of range from either.
+/// read past the end fails as out of range from either: the input is at fault. A file the
+/// system cannot read fails as one another attempt may finish.
 #[test]
 fn a_file_reads_as_its_bytes_in_memory() {
     let bytes: Vec<u8> = (0..=255u8).cycle().take(10_000).collect();
     let path = std::env::temp_dir().join(format!("wcol-source-{}.bin", std::process::id()));
     std::fs::write(&path, &bytes).unwrap();
     let file = File::open(&path).unwrap();
+    let unreadable = File::options().write(true).open(&path).unwrap();
     std::fs::remove_file(&path).unwrap();
     for source in [Source::File(&file), Source::Memory(&bytes)] {
         let mut buf = [0u8; 300];
         source.read_exact_at(&mut buf, 9_000).unwrap();
         assert_eq!(buf, bytes[9_000..9_300], "{source:?}");
         let past = source.read_exact_at(&mut buf, 9_800).unwrap_err();
-        assert!(past.contains("out of range"), "{source:?}: {past}");
+        assert!(past.as_str().contains("out of range"), "{source:?}: {past}");
+        assert_eq!(past.class(), ErrorClass::BadInput);
     }
+    let failed = Source::File(&unreadable)
+        .read_exact_at(&mut [0], 0)
+        .unwrap_err();
+    assert_eq!(failed.class(), ErrorClass::Retryable, "{failed}");
 }
 
 /// Task 0 feeding task 1 on an edge that crosses to "another process": each end rings `bell`,

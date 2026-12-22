@@ -80,23 +80,13 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
     ("SELECT * of a JOIN", &["S107"]),
     ("an ordinal from a * on", &["S130"]),
     (
-        "a LEFT JOIN's right-hand key or COALESCE, which fusion would not make NULL without a row",
-        &["S109", "S110", "S111"],
-    ),
-    (
         "EXISTS of an aggregate, or with OFFSET or LIMIT 0",
         &["S115", "S116", "S117", "S118"],
-    ),
-    (
-        "a JOIN of a WITH query that reads a table by a name another WITH query takes",
-        &["S123"],
     ),
     ("NULLS FIRST and NULLS LAST", &["O11", "O12"]),
     (
         "joins, set operations, PIVOT, UNNEST, recursive CTEs, EXISTS and correlated subqueries",
-        &[
-            "S04", "S05", "S06", "S07", "S08", "S09", "S10", "S14", "S23", "S35", "S48", "S120",
-        ],
+        &["S06", "S07", "S09", "S10", "S14", "S23", "S35", "S48"],
     ),
     ("QUALIFY", &["S13"]),
     (
@@ -140,10 +130,9 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
         "randomized ClickBench queries with joins, or IN, EXISTS or scalar subqueries, \
          besides the above",
         &[
-            "Ra001", "Ra003", "Ra004", "Ra009", "Ra011", "Ra015", "Ra021", "Ra029", "Ra053",
-            "Ra056", "Ra058", "Ra062", "Ra067", "Ra071", "Ra074", "Ra076", "Ra079", "Ra087",
-            "Ra091", "Rb001", "Rb005", "Rb008", "Rb009", "Rb018", "Rb019", "Rb022", "Rb027",
-            "Rb030", "Rb033", "Rb058", "Rb069", "Rb075", "Rb076", "Rb086", "Rb095",
+            "Ra003", "Ra056", "Ra058", "Ra067", "Ra076", "Ra079", "Ra087", "Ra091", "Rb001",
+            "Rb005", "Rb009", "Rb018", "Rb019", "Rb027", "Rb030", "Rb033", "Rb076", "Rb086",
+            "Rb095",
         ],
     ),
     (
@@ -154,14 +143,11 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
         ],
     ),
     (
-        "randomized ClickBench queries, Rc001 on, with a JOIN but of two grouped queries \
-         of one source on their keys, or a FULL or CROSS JOIN",
+        "randomized ClickBench queries, Rc001 on, with a FULL or CROSS JOIN, a JOIN of a JOIN, \
+         or a JOIN beside another gap",
         &[
-            "Rc001", "Rc007", "Rc013", "Rc016", "Rc025", "Rc028", "Rc035", "Rc050", "Rc055",
-            "Rc062", "Rc071", "Rc077", "Rc086", "Rd001", "Rd009", "Rd014", "Rd031", "Rd034",
-            "Rd038", "Rd048", "Rd054", "Rd060", "Rd081", "Rd095", "Re002", "Re007", "Re009",
-            "Re013", "Re020", "Re024", "Re039", "Re047", "Re053", "Re057", "Re067", "Re077",
-            "Re083", "Re088", "Re094",
+            "Rc007", "Rc086", "Rd034", "Rd048", "Rd095", "Re002", "Re013", "Re057", "Re077",
+            "Re083", "Re088",
         ],
     ),
     (

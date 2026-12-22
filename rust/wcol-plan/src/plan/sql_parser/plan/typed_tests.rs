@@ -25,6 +25,7 @@ fn columns() -> Vec<Column<'static>> {
         integer: kind == ColumnKind::Number,
         float: false,
         print,
+        side: None,
     };
     let number = ColumnKind::Number;
     vec![

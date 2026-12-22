@@ -1,0 +1,103 @@
+name: Release binaries
+
+# native_run for Linux on x86-64 and arm64, attached to a release that exists already:
+#   gh workflow run release.yml -f tag=v0.1.0
+# A pull request that changes this file builds and tests the same archives and publishes nothing.
+on:
+  pull_request:
+    paths: [.github/workflows/release.yml]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Tag of the release to build and attach the binaries to
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: build (${{ matrix.arch }})
+    strategy:
+      matrix:
+        # Ubuntu 22.04's glibc (2.35), so the binary runs there and on anything newer.
+        include:
+          - runner: ubuntu-22.04
+            arch: x86_64
+          - runner: ubuntu-22.04-arm
+            arch: aarch64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    env:
+      ARCHIVE: wcol-linux-${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || '' }}
+      # In rust/, so that .cargo/config.toml's target CPU applies, as it does to a source build.
+      - name: Build
+        working-directory: rust
+        run: cargo build --release --locked -p wcol --features native --bin native_run
+      # The binary links these crates and the C libraries inside them, whose licences ask for
+      # their text to go with it.
+      - name: Third-party licences
+        working-directory: rust
+        run: |
+          cargo tree --locked -p wcol --features native -e normal --prefix none --format '{p}' | grep -v '(/' > "$RUNNER_TEMP/linked"
+          cargo metadata --locked --all-features --format-version 1 | python3 -c '
+          import json, pathlib, sys
+          linked = {tuple(line.split()[:2]) for line in open(sys.argv[1])}
+          for p in json.load(sys.stdin)["packages"]:
+              crate = (p["name"], "v" + p["version"])
+              if crate not in linked:
+                  continue
+              linked.remove(crate)
+              print("=" * 80, p["name"], p["version"], p["license"], sep="\n")
+              root = pathlib.Path(p["manifest_path"]).parent
+              for f in sorted(root.rglob("*")):
+                  if f.is_file() and f.name.upper().startswith(("LICENSE", "LICENCE", "COPYING", "NOTICE")):
+                      print("-" * 80, f.relative_to(root), f.read_text(errors="replace"), sep="\n")
+          sys.exit(f"no licence for {linked}" if linked else 0)
+          ' "$RUNNER_TEMP/linked" > "$RUNNER_TEMP/THIRD-PARTY-LICENSES"
+          grep -c '^=' "$RUNNER_TEMP/THIRD-PARTY-LICENSES"
+      - name: Archive
+        run: |
+          mkdir "$ARCHIVE"
+          cp rust/target/release/native_run LICENSE "$RUNNER_TEMP/THIRD-PARTY-LICENSES" "$ARCHIVE/"
+          tar czf "$ARCHIVE.tar.gz" "$ARCHIVE"
+          ls -l "$ARCHIVE" "$ARCHIVE.tar.gz"
+          objdump -T "$ARCHIVE/native_run" | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1
+      # On images with no Rust and nothing installed: the archive alone must answer.
+      - name: Run on clean images
+        run: |
+          for image in ubuntu:22.04 ubuntu:24.04; do
+            docker run --rm -v "$PWD:/repo:ro" "$image" bash -ec '
+              tar xzf "/repo/$1.tar.gz" -C /tmp
+              "/tmp/$1/native_run" /repo/data/hits_subset_500k.parquet \
+                "SELECT RegionID, COUNT(DISTINCT UserID) AS u FROM hits GROUP BY RegionID ORDER BY u DESC, RegionID LIMIT 3"
+            ' _ "$ARCHIVE" | tee "$RUNNER_TEMP/answer"
+            grep -q RegionID "$RUNNER_TEMP/answer"
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.ARCHIVE }}
+          path: ${{ env.ARCHIVE }}.tar.gz
+
+  publish:
+    if: github.event_name == 'workflow_dispatch'
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+      # No --clobber: a published file never changes.
+      - name: Attach to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          sha256sum *.tar.gz | tee SHA256SUMS
+          gh release upload "$TAG" *.tar.gz SHA256SUMS --repo "$GITHUB_REPOSITORY"

@@ -21,6 +21,7 @@ use super::lift::lift;
 use super::lower::same_name;
 use super::nest_join::nest_join;
 use super::over_groups::expressions_apart;
+use super::plan::output_name;
 use super::ranks::ranks;
 use super::scalar::{extremes, groups_apart, scalars, sets_as_exists};
 use super::split::split;
@@ -149,9 +150,7 @@ fn join<'a>(query: &mut Written<'a>, ctes: &Ctes<'a>, names: &'a Names) {
         return;
     }
     let mut reader = query.clone();
-    for item in &mut reader.select {
-        item.alias = item.name();
-    }
+    keep_names(&mut reader.select, names);
     if key_join(&mut reader, join, ctes) || fused_join(&mut reader, join, ctes, names) {
         *query = reader;
     }
@@ -722,6 +721,15 @@ pub(super) fn nests(expr: &Expr<'_>) -> bool {
         expr,
         Expr::Subquery(_) | Expr::InQuery { .. } | Expr::Exists { .. }
     )
+}
+
+/// Each item of `select` but a `*` under the name its column has as written, whatever its
+/// expression becomes.
+pub(super) fn keep_names<'a>(select: &mut [SelectItem<'a>], names: &'a Names) {
+    for item in select.iter_mut().filter(|item| item.expr != Expr::Star) {
+        let name = item.name();
+        item.alias = name.or_else(|| Some(names.add(output_name(&item.expr))));
+    }
 }
 
 /// `query` as a derived table, numbered as [`renumber`] numbers it.

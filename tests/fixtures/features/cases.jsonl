@@ -263,7 +263,7 @@
 {"id":"S17","group":"6. Query shapes","feature":"SELECT * REPLACE","file":"data/hits_subset_500k.parquet","sql":"SELECT * REPLACE (ResolutionWidth + 1 AS ResolutionWidth) FROM hits ORDER BY WatchID LIMIT 2"}
 {"id":"S18","group":"6. Query shapes","feature":"COLUMNS(...)","file":"data/hits_subset_500k.parquet","sql":"SELECT MAX(COLUMNS('Resolution.*')) FROM hits"}
 {"id":"S19","group":"6. Query shapes","feature":"SELECT without FROM","file":"data/hits_subset_500k.parquet","sql":"SELECT 1"}
-{"id":"S20","group":"6. Query shapes","feature":"read_parquet() in FROM","file":"data/hits_subset_500k.parquet","sql":"SELECT COUNT(*) FROM read_parquet('/Users/addmaple/sites/dtonge/wcol-matrix/data/hits_subset_500k.parquet')"}
+{"id":"S20","group":"6. Query shapes","feature":"read_parquet() in FROM","file":"data/hits_subset_500k.parquet","sql":"SELECT COUNT(*) FROM read_parquet('hits.parquet')","duckdb":"SELECT COUNT(*) FROM hits"}
 {"id":"S21","group":"6. Query shapes","feature":"table alias (FROM hits h)","file":"data/hits_subset_500k.parquet","sql":"SELECT COUNT(*) FROM hits h WHERE h.AdvEngineID <> 0"}
 {"id":"S22","group":"6. Query shapes","feature":"FROM hits AS h","file":"data/hits_subset_500k.parquet","sql":"SELECT COUNT(*) FROM hits AS h"}
 {"id":"S23","group":"6. Query shapes","feature":"LATERAL / UNNEST","file":"data/hits_subset_500k.parquet","sql":"SELECT COUNT(*) FROM (SELECT unnest([1, 2, 3]) AS x)"}

@@ -6,15 +6,18 @@ use std::fs::File;
 use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// A new file in the system's temporary directory (`TMPDIR`) that goes with its last handle,
-/// however the process ends: on Unix it has no name once it is open, and Windows deletes it when
-/// it is closed. So no run cleans up after itself, and one that is killed leaves nothing.
+/// A new file in the system's temporary directory (`TMPDIR`, made if missing) that goes with its
+/// last handle, however the process ends: on Unix it has no name once it is open, and Windows
+/// deletes it when it is closed. So no run cleans up after itself, and one that is killed leaves
+/// nothing.
 pub(crate) fn temp_file() -> io::Result<File> {
     // Files are made at once by several threads and runs: a count is the one shared state that
     // names them apart.
     static FILES: AtomicU64 = AtomicU64::new(0);
     let file = FILES.fetch_add(1, Ordering::Relaxed);
-    let path = std::env::temp_dir().join(format!("wcol-temp-{}-{file}", std::process::id()));
+    let dir = std::env::temp_dir();
+    std::fs::create_dir_all(&dir)?;
+    let path = dir.join(format!("wcol-temp-{}-{file}", std::process::id()));
     let mut options = File::options();
     options.read(true).write(true).create_new(true);
     #[cfg(windows)]

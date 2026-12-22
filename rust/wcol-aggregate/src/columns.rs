@@ -1348,9 +1348,37 @@ fn apply_folds(
         Place::Int { count, value } => (count, Some(value)),
         Place::Words(_) => return Err(AggError::Mismatch),
     };
-    let op = layout.ops[value.unwrap_or(count)];
     let (feeds, k) = (layout.feeds_count(a), i128::from(offset));
-    let (counts, mut values) = widest(stores, count, value)?;
+    let columns = widest(stores, count, value)?;
+    // Chosen once: each has a loop of its own.
+    match layout.aggs[a] {
+        Agg::Count => apply_each(columns, feeds, folds, |at, _| Some(at)),
+        Agg::SumInt => apply_each(columns, feeds, folds, |at, f| {
+            at.checked_add(f.sum + k * i128::from(f.count))
+        }),
+        Agg::MinInt => apply_each(columns, feeds, folds, |at, f| {
+            Some(at.min(i128::from(f.min) + k))
+        }),
+        Agg::MaxInt => apply_each(columns, feeds, folds, |at, f| {
+            Some(at.max(i128::from(f.max) + k))
+        }),
+        Agg::SumFloat
+        | Agg::MinFloat
+        | Agg::MaxFloat
+        | Agg::Sketch
+        | Agg::MinText
+        | Agg::MaxText => Err(AggError::Mismatch),
+    }
+}
+
+/// Apply `folds` to a count column, when `feeds`, and a value column, when there is one, each
+/// value as `apply` gives it: none is an overflow.
+fn apply_each(
+    (counts, mut values): (&mut [u64], Option<&mut [i128]>),
+    feeds: bool,
+    folds: &[(usize, agg::Ints)],
+    apply: impl Fn(i128, agg::Ints) -> Option<i128>,
+) -> Result<(), AggError> {
     for &(g, f) in folds.iter().filter(|(_, f)| f.count > 0) {
         let n = match feeds {
             true => counts[g].checked_add(f.count).filter(|&n| n <= MAX_COUNT),
@@ -1358,15 +1386,7 @@ fn apply_folds(
         };
         let n = n.ok_or(AggError::Overflow)?;
         if let Some(values) = values.as_deref_mut() {
-            let at = &mut values[g];
-            *at = match op {
-                Op::Sum => at
-                    .checked_add(f.sum + k * i128::from(f.count))
-                    .ok_or(AggError::Overflow)?,
-                Op::Min => (*at).min(i128::from(f.min) + k),
-                Op::Max => (*at).max(i128::from(f.max) + k),
-                Op::Count | Op::Words(_) => return Err(AggError::Mismatch),
-            };
+            values[g] = apply(values[g], f).ok_or(AggError::Overflow)?;
         }
         counts[g] = n;
     }

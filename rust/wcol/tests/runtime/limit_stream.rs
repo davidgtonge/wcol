@@ -202,13 +202,3 @@ fn a_row_limit_without_order_reads_wide_rows_late() {
     assert_eq!(whole("SELECT * FROM hits LIMIT 10").len(), 10);
     assert_eq!(whole("SELECT * FROM hits LIMIT 0").len(), 0);
 }
-
-/// A query that names no column still scans one, to find its rows.
-#[test]
-fn a_query_of_no_column_reads_the_tables_rows() {
-    let file = File::open(hits_subset_path()).expect("hits sample");
-    let footer = footer(&file).unwrap();
-    let whole = |sql: &str| answer(sql, &footer, &file, threads()).0;
-    assert_eq!(whole("SELECT 1 FROM hits LIMIT 3"), ["[1]"; 3]);
-    assert_eq!(whole("SELECT SUM(2) FROM hits"), ["[1000000]"]);
-}

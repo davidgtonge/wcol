@@ -29,6 +29,9 @@ use values::{Kind, Mistyped, Values};
 /// would leave the cache in between.
 const BATCH_ROWS: usize = 4096;
 
+/// The most bytes of a field an error shows.
+const SHOWN_BYTES: usize = 64;
+
 /// The buffers a scan reads into: the split it parses and the next.
 const BUFFERS: usize = 2;
 
@@ -285,7 +288,8 @@ impl CsvScan {
                 .fill(kind, bytes, starts, lengths)
                 .map_err(|Mistyped(row)| {
                     let (start, length) = (starts[row] as usize, lengths[row] as usize);
-                    let field = String::from_utf8_lossy(&bytes[start..start + length]);
+                    let shown = length.min(SHOWN_BYTES);
+                    let field = String::from_utf8_lossy(&bytes[start..start + shown]);
                     let name = &names[k];
                     bad(
                         start,

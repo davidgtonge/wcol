@@ -54,7 +54,35 @@ jobs:
           ) FROM read_parquet('hits_*.parquet');
           COPY (FROM hits) TO 'hits.csv' (HEADER);
           COPY (FROM read_csv('hits.csv')) TO 'hits.parquet' (COMPRESSION snappy);
+          COPY (SELECT RegionID, UserID, AdvEngineID FROM hits, range(10)) TO 'narrow.csv' (HEADER);
+          COPY (FROM read_csv('narrow.csv')) TO 'narrow.parquet' (COMPRESSION snappy);
+          COPY (SELECT WatchID, URL, Title, Referer FROM hits) TO 'text.csv' (HEADER);
+          COPY (FROM read_csv('text.csv')) TO 'text.parquet' (COMPRESSION snappy);
           SQL
-          ls -l hits.csv hits.parquet
+          ls -l *.csv {hits,narrow,text}.parquet
       - name: Queries
         run: cd "$RUNNER_TEMP" && python3 "$GITHUB_WORKSPACE/scripts/csv-lab.py" "$GITHUB_WORKSPACE/rust/target/release/native_run"
+  # The Wasm before and after, the planner's sampling reached through an export for its size.
+  size:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Build
+        run: |
+          sudo apt-get install -y -q binaryen >/dev/null
+          (cd rust && rustup show active-toolchain && rustup target add wasm32-unknown-unknown && cargo fetch -q)
+          cat scripts/csv-lab-probe.rs >> rust/wcol-plan/src/plan/host_ffi.rs
+          git worktree add -q "$RUNNER_TEMP/base" ba14bc6d
+          for tree in "$RUNNER_TEMP/base" "$PWD"; do
+            (cd "$tree/rust"
+            for p in node coordinator; do
+              RUSTFLAGS='-C panic=abort -C target-feature=+simd128' cargo build -q -p wcol-$p-wasm --target wasm32-unknown-unknown --release --features kmeans
+              wasm-opt -O3 --strip-debug --strip-producers --enable-simd --enable-bulk-memory --enable-multivalue --enable-nontrapping-float-to-int --enable-sign-ext target/wasm32-unknown-unknown/release/wcol_$p.wasm -o out-$p.wasm
+              echo "SIZE $tree $p $(stat -c %s out-$p.wasm) gzip $(gzip -9c out-$p.wasm | wc -c)"
+            done
+            cargo build -q --release -p wcol --features native --bin native_run
+            echo "SIZE $tree native_run $(stat -c %s target/release/native_run)")
+          done

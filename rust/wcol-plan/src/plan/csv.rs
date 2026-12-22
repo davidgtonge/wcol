@@ -21,6 +21,12 @@ const CUT_ROWS: usize = 8;
 const DELIMITERS: [u8; 4] = [b',', b'|', b';', b'\t'];
 const QUOTE: u8 = b'"';
 
+/// Whether `table` is of a CSV file. Lab: a chunk of one declares no encodings; for main, a
+/// table should say its format.
+pub fn is_csv(table: &Plan) -> bool {
+    (table.chunks.first()).is_some_and(|chunk| chunk.pages.encodings.is_none())
+}
+
 /// The table of the CSV file of `file_bytes` bytes that `read` reads at an offset, cut into
 /// splits of about `split_bytes`.
 pub fn plan_csv(
@@ -233,7 +239,7 @@ fn table(names: &[String], kinds: &[Candidates], splits: &[(u64, u64)], row_byte
             uncompressed: splits[row_group].1,
             dictionary: None,
             codec: 0,
-            encodings: Some(1),
+            encodings: None,
         },
         has_page_index: false,
         min_i64: None,

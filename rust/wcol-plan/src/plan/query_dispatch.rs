@@ -3,6 +3,7 @@
 //! the finished answer. Placement, reads and the shape all come from [`lower_to_physical`].
 
 use crate::plan::column_types::{check_read, print};
+use crate::plan::csv::is_csv;
 use crate::plan::derived_keys::derive_keys;
 use crate::plan::execution_graph::{
     build_aggregate_graph, build_hash_graph, build_hash_window_graph, build_parquet_parts,
@@ -225,6 +226,12 @@ pub(crate) fn plan_logical_job(
     let logical =
         break_ties_at_limit(logical, &output).map_err(|err| WcolError::from(err).context("sql"))?;
     let table = Table::new(&logical.table, objects)?;
+    let config = &PhysicalPlannerConfig {
+        csv: config
+            .csv
+            .filter(|_| objects.iter().all(|(_, table)| is_csv(table))),
+        ..config.clone()
+    };
     let mut logical = logical;
     if config.csv.is_some() && logical.columns.is_empty() {
         // A split's bytes are its chunks': a count of its rows reads one column.

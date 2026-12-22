@@ -484,7 +484,7 @@ fn a_value_past_its_types_width_fails_as_bad_input() {
             u64::MAX,
             |_| Vec::new(),
         );
-        let err = run.err().expect(sql);
+        let err = run.expect_err(sql);
         assert_eq!(err.class(), ErrorClass::BadInput, "{sql}: {err}");
         assert!(err.to_string().contains(why), "{sql}: {err}");
     }

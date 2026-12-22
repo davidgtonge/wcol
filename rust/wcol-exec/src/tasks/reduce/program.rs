@@ -80,9 +80,10 @@ pub struct HashReducerProgram {
     pub having: Option<CountBound>,
     /// The spill target and the partition, when spill is on.
     pub spill: Option<(SpillTarget, u32)>,
-    /// When set, output frames are projected onto this aggregate list (the query's union
-    /// schema) so complementary producers merge at the finaliser. `None` emits `aggregates`
-    /// as `Schema::output` does today.
+    /// When set, output frames are padded to this aggregate list, folded (the query's union
+    /// schema), so complementary producers merge at the finaliser. Each of `aggregates` takes
+    /// the next of it alike, unfolded, so a COUNT(DISTINCT c) and a COUNT(c) keep their places.
+    /// `None` emits `aggregates` as `Schema::output` does today.
     pub emit_aggregates: Option<Vec<AggExpr>>,
 }
 

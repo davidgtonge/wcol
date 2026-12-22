@@ -99,8 +99,45 @@ jobs:
         env:
           ORACLE_MEMORY: 10GB
         run: npx tsx scripts/clickbench-entry/answers.ts "$CB/wcol" out/answers.jsonl | tee out/answers.txt
+      # ClickBench's smallest machine is a t3a.small: 2 vCPUs, 2 GiB. Every query must answer there,
+      # with native_run's own defaults, which read the container's limits as they would a machine's.
+      - name: 2 CPUs and 2 GiB
+        if: ${{ !cancelled() }}
+        run: |
+          docker run --rm --cpus 2 --memory 2g --memory-swap 2g -v "$CB/wcol:/wcol" -w /wcol ubuntu:24.04 bash -c '
+            n=0; failed=0
+            while IFS= read -r sql; do
+              if err=$(./query <<<"$sql" 2>&1 >/dev/null); then
+                echo "Q$n $(tail -n1 <<<"$err") s"
+              else
+                echo "Q$n FAILED: $err"; failed=$((failed + 1))
+              fi
+              n=$((n + 1))
+            done < queries.sql
+            echo "$((n - failed)) of $n answered"
+            [ "$n" -eq 43 ] && [ "$failed" -eq 0 ]' | tee out/small.txt
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}
         with:
           name: clickbench-entry-${{ matrix.arch }}
           path: out/
+
+  # The entry's install as ClickBench's cloud-init runs it: as root, on an Ubuntu 24.04 with nothing
+  # but the packages cloud-init adds, in a t3a.small's 2 GiB of memory (cloud-init adds 16 GiB of
+  # swap; the runner has 4).
+  install:
+    name: install as root (2 GiB)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      WCOL_REF: ${{ inputs.wcol_ref || github.event.pull_request.head.sha || github.sha }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          free -g
+          docker run --rm --memory 2g --memory-swap 18g -e WCOL_REF -e HOME=/root \
+            -e DEBIAN_FRONTEND=noninteractive -v "$PWD/clickbench/wcol:/wcol" -w /wcol ubuntu:24.04 bash -ec '
+              apt-get update -y && apt-get install -y wget curl git jq
+              ./install
+              ./check
+              ls -l native_run'

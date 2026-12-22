@@ -34,7 +34,7 @@ use wcol_aggregate::stream::{FrameKind, StreamError, HEADER_BYTES, MAX_FRAME, MA
 use wcol_aggregate::table::{Batch, Bytes};
 use wcol_aggregate::{
     input_carried, input_lend, input_reclaim, step, Action, Config, ConfigError, CountBound, Cut,
-    Error, Event, Invalid, Limit, Op, OutputFrame, Reducer, Widths,
+    Emit, Error, Event, Invalid, Limit, Op, OutputFrame, Reducer, Widths,
 };
 use wcol_data::wcs::{encode_frame, FRAME_DATA_BATCH, FRAME_END, FRAME_PARTIAL};
 
@@ -752,7 +752,7 @@ impl Host {
             self.carries += live_bytes() - before;
             drop(reclaimed);
             let before = allocs();
-            let lent = input_lend(r, s, buf, len);
+            let lent = input_lend(r, s, buf, len, frame::Origin::Outside);
             assert_eq!(allocs(), before, "input_lend allocated");
             match lent {
                 Ok(()) => {
@@ -1329,30 +1329,61 @@ fn a_corrupt_run_fails_the_reducer() {
     for (tamper, case) in cases {
         assert_eq!(attempt(tamper).err(), Some(Error::CorruptRun(0)), "{case}");
     }
-    // A block of run 0 a copy of the one before it in its segment: each passed its check where
-    // it was written, so only its place gives the copy away. Numeric groups, one a block, make
-    // blocks of one length. A block does not know its segment, so a copy into the next
-    // segment's first block is not caught.
-    let repeat: Tamper = |run, b, writes| {
-        if run == 0 {
-            let blocks = blocks(b, writes);
-            // A write that opens a segment starts with its header before its block.
-            let second = (1..blocks.len())
-                .find(|&i| {
-                    writes[i].start == blocks[i].start && blocks[i - 1].len() == blocks[i].len()
-                })
-                .expect("two blocks of one length in a segment");
-            b.copy_within(blocks[second - 1].clone(), blocks[second].start);
-        }
-    };
+    // Numeric groups' blocks are LZ4: a changed bit of one's payload is caught before it is
+    // decoded. Two of run 0's swapped in their segment: each passed its check where it was
+    // written, so only its place gives the swap away, whatever their lengths. A block does not
+    // know its segment, so a block moved into another segment's place is not caught.
+    let lz4_cases: [(Tamper, &str); 2] = [
+        (
+            |run, b, writes| {
+                if run == 0 {
+                    let first = blocks(b, writes)[0].start;
+                    assert_eq!(b[first + 12], LZ4, "an LZ4 block");
+                    b[first + BLOCK_HEAD + 9] ^= 1;
+                }
+            },
+            "a changed bit of an LZ4 block",
+        ),
+        (
+            |run, b, writes| {
+                if run == 0 {
+                    let blocks = blocks(b, writes);
+                    // A write that opens a segment starts with its header before its block.
+                    let second = (1..blocks.len())
+                        .find(|&i| writes[i].start == blocks[i].start)
+                        .expect("two blocks in a segment");
+                    let (one, two) = (&blocks[second - 1], &blocks[second]);
+                    assert_eq!((b[one.start + 12], b[two.start + 12]), (LZ4, LZ4));
+                    b[one.start..two.end].rotate_left(one.len());
+                }
+            },
+            "two LZ4 blocks swapped",
+        ),
+    ];
     let (bytes, _) = input(&mut rng, Keys::Numeric, 2, 100, 120);
     let c = config(Keys::Numeric.schema(), 1, 20, 0);
-    let got = run_tampered(c, vec![bytes], 3, 1_000, NEVER, repeat, AS_ASKED);
-    assert_eq!(
-        got.err(),
-        Some(Error::CorruptRun(0)),
-        "a block repeating the one before it"
+    let intact = run_tampered(
+        c.clone(),
+        vec![bytes.clone()],
+        3,
+        1_000,
+        NEVER,
+        INTACT,
+        AS_ASKED,
     );
+    assert!(intact.is_ok());
+    for (tamper, case) in lz4_cases {
+        let got = run_tampered(
+            c.clone(),
+            vec![bytes.clone()],
+            3,
+            1_000,
+            NEVER,
+            tamper,
+            AS_ASKED,
+        );
+        assert_eq!(got.err(), Some(Error::CorruptRun(0)), "{case}");
+    }
 }
 
 #[test]
@@ -1384,6 +1415,8 @@ fn a_corrupt_block_past_the_first_is_caught_in_the_rebuild() {
 const HEADER: usize = 8 + 32 + 2 * 8;
 /// Bytes of a block's head: its check, group count, payload length and encoding.
 const BLOCK_HEAD: usize = 13;
+/// The encoding of a payload stored as LZ4.
+const LZ4: u8 = 1;
 
 /// Where each block of the run `b`, written as `writes`, lies: each write is a block, after its
 /// segment's header for a segment's first.
@@ -1441,7 +1474,7 @@ fn assert_hashes_carried(schema: &Schema, bytes: &[u8], case: &str) {
             continue;
         }
         let payload = &bytes[at + HEADER_BYTES..][..len];
-        let header = frame::open(payload, schema).unwrap();
+        let header = frame::open(payload, schema, frame::Origin::Outside).unwrap();
         let n = header.rows;
         let (mut offsets, mut hashes) = (vec![0; n + 1], vec![0; n]);
         let mut rows = vec![0; n * schema.row_words()];
@@ -1499,12 +1532,14 @@ fn output_frames_carry_each_groups_hash_resident_or_spilled() {
             specs,
         )
         .unwrap();
+        let at = (1..union.specs().len()).collect();
+        let union = Emit { schema: union, at };
         for (groups, emit) in [(100_000, None), (20, None), (20, Some(union))] {
             let c = Config {
                 emit: emit.clone(),
                 ..config(schema.clone(), 1, groups, 64)
             };
-            let written = emit.unwrap_or(schema.clone());
+            let written = emit.map_or(schema.clone(), |emit| emit.schema);
             let (out, _) = run(c, vec![stream.clone()], 3, 1_000, NEVER).unwrap();
             assert_hashes_carried(&written, &out, &format!("{keys:?}, {groups} groups"));
         }
@@ -1567,22 +1602,23 @@ fn output_frames_are_at_most_the_frame_bytes_resident_or_spilled() {
 #[test]
 fn an_output_padded_to_a_union_holds_empty_states_for_the_aggregates_it_lacks() {
     // As Q9's families do: each reducer pads its output to the union of their aggregates, so
-    // one reducer later merges their streams. An aggregate an output lacks is empty in it.
+    // one reducer later merges their streams. An aggregate an output lacks is empty in it, even
+    // one alike to its own, as a folded COUNT(DISTINCT c) is to a COUNT(c): placed, not matched.
     let mut rng = Rng(8);
     let (stream, payloads) = input(&mut rng, Keys::Numeric, 3, 200, 300);
     let (expect, expect_passed) = oracle(&grouped_aggs(), &payloads);
     let schema = grouped_schema();
-    let lacked = AggSpec {
-        kind: 2,
-        column: 9,
-        agg: Agg::SumInt,
-    };
+    let lacked = schema.specs()[0];
     let specs = [vec![lacked], schema.specs().to_vec()].concat();
     let union = Schema::new(2, 0b10, 0, specs).unwrap();
-    let at = union.specs().iter().position(|s| *s == lacked).unwrap();
+    let at = 0;
+    let emit = Emit {
+        at: (1..union.specs().len()).collect(),
+        schema: union.clone(),
+    };
     for groups in [100_000, 20] {
         let c = Config {
-            emit: Some(union.clone()),
+            emit: Some(emit.clone()),
             ..config(schema.clone(), 1, groups, 64)
         };
         let (out, _) = run(c, vec![stream.clone()], 3, 1_000, NEVER).unwrap();
@@ -1617,7 +1653,8 @@ fn a_group_whose_key_no_output_frame_holds_fails_the_reducer() {
 }
 
 #[test]
-fn a_frame_short_of_a_group_or_an_emit_that_drops_an_aggregate_or_repacks_keys_is_invalid() {
+fn a_frame_short_of_a_group_or_an_emit_that_drops_or_twice_places_an_aggregate_or_repacks_keys_is_invalid(
+) {
     let sketched = config(Approx::A4.schema(), 1, 4, 0);
     let schema = &sketched.schema;
     let key = schema.min_stored_key_bytes();
@@ -1629,11 +1666,20 @@ fn a_frame_short_of_a_group_or_an_emit_that_drops_an_aggregate_or_repacks_keys_i
     assert!(Reducer::bytes_for(&fits).is_ok());
     let dropped = Schema::new(1, 0, 0, schema.specs()[1..].to_vec()).unwrap();
     let rekeyed = Schema::new(2, 0, 0, schema.specs().to_vec()).unwrap();
+    let every = |schema: Schema| Emit {
+        at: (0..schema.specs().len()).collect(),
+        schema,
+    };
+    let twice = Emit {
+        at: vec![0; schema.specs().len()],
+        schema: schema.clone(),
+    };
     let cases = [
         (smallest - 1, None, Invalid::FrameBytes),
         (MAX_FRAME + 1, None, Invalid::FrameBytes),
-        (MAX_FRAME, Some(dropped), Invalid::Emit),
-        (MAX_FRAME, Some(rekeyed), Invalid::Emit),
+        (MAX_FRAME, Some(every(dropped)), Invalid::Emit),
+        (MAX_FRAME, Some(every(rekeyed)), Invalid::Emit),
+        (MAX_FRAME, Some(twice), Invalid::Emit),
     ];
     for (frame_bytes, emit, why) in cases {
         let c = Config {
@@ -1648,7 +1694,7 @@ fn a_frame_short_of_a_group_or_an_emit_that_drops_an_aggregate_or_repacks_keys_i
     }
     // Keys packed by other proofs: a table's keys go into its frames as they lie.
     let repacked = Config {
-        emit: Some(narrow_schema(1)),
+        emit: Some(every(narrow_schema(1))),
         ..config(grouped_schema(), 1, 4, 0)
     };
     assert_eq!(
@@ -2665,6 +2711,38 @@ fn count_distinct_matches_the_oracle_resident_spilled_and_ranked() {
     }
 }
 
+/// Folding a few groups' many pairs adds their counts and sums up past what any pair's row
+/// holds, and their sketches and text up past the arena: the reducer widens the table's columns
+/// and grows its arena before it folds, or, refused, spills the pairs and folds fewer at a
+/// time. Its groups are the oracle's whichever it does.
+#[test]
+fn folding_many_pairs_into_few_groups_widens_or_spills_first() {
+    for (seed, pairs) in [Pairs::Numeric, Pairs::Strings].into_iter().enumerate() {
+        let mut rng = Rng(90 + seed as u64);
+        let schema = pairs.schema_of(DISTINCT_KINDS.len());
+        let snaps = |rng: &mut Rng| {
+            let snaps = (0..2)
+                .map(|_| distinct_snapshot(rng, pairs, DISTINCT_KINDS.len(), 2_000, 3, 1_000));
+            stream_of(&schema, snaps.collect())
+        };
+        let streams: Vec<_> = (0..2).map(|_| snaps(&mut rng)).collect();
+        let payloads: Vec<PartialSnapshot> = streams.iter().flat_map(|(_, p)| p.clone()).collect();
+        let (all, _, all_pairs) = distinct_oracle(&payloads);
+        let bytes: Vec<Vec<u8>> = streams.into_iter().map(|(b, _)| b).collect();
+        // Resident; in a table of every pair, with no room past it; and spilled.
+        for (groups, io) in [(100_000, 64), (all_pairs, 64), (500, 7)] {
+            let c = config(schema.clone(), 2, groups, io);
+            let (out, stats) = run(c, bytes.clone(), 1, 2_000, NEVER).unwrap();
+            let (got, ..) = read_output(&schema, &out);
+            assert_same(
+                &got,
+                &all,
+                &format!("{pairs:?}, {groups} groups: {stats:?}"),
+            );
+        }
+    }
+}
+
 /// A combiner of COUNT(DISTINCT)s alone updates no state: every pair it sends counts 0, the
 /// pairs of NULL values among them, and the reducer counts each group's present values,
 /// resident or spilled, as the rows hold them. Ungrouped, as Q4, and grouped, as Q8.
@@ -3498,7 +3576,7 @@ fn a_refused_carry_fails_the_reducer_out_of_memory() {
     assert!(matches!(step(&mut r, Event::Poll), Action::NeedInput));
     // A buffer that ends just past the first frame's header.
     let cut = HEADER_BYTES + 1;
-    input_lend(&mut r, 0, bytes[..cut].into(), cut).unwrap();
+    input_lend(&mut r, 0, bytes[..cut].into(), cut, frame::Origin::Outside).unwrap();
     assert!(matches!(step(&mut r, Event::Poll), Action::NeedInput));
     LIMIT.with(|limit| limit.set(live_bytes()));
     let reclaimed = input_reclaim(&mut r, 0);

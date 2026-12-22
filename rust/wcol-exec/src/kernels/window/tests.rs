@@ -122,7 +122,7 @@ fn sums_and_counts_end_at_the_partition_the_peers_or_the_row() {
         .1
     };
     assert_eq!(
-        sum(Frame::Partition, &[]),
+        sum(Frame::PARTITION, &[]),
         strings(&["11", "22", "11", "12", "11", "22", "12"])
     );
     // Partition 1 by O ascending: 5 (10), then the peers 7 (NULL) and 7 (1).
@@ -133,11 +133,24 @@ fn sums_and_counts_end_at_the_partition_the_peers_or_the_row() {
     );
     // Row by row the tied 7s keep the order they came: NULL, then 1.
     assert_eq!(
-        sum(Frame::Row, &up),
+        sum(
+            Frame::Rows {
+                start: None,
+                end: Some(0)
+            },
+            &up
+        ),
         strings(&["10", "20", "10", "4", "11", "22", "12"])
     );
     let count = |kind, column| {
-        let function = aggregate(kind, column, Frame::Row);
+        let function = aggregate(
+            kind,
+            column,
+            Frame::Rows {
+                start: None,
+                end: Some(0),
+            },
+        );
         run(&rows, window(function, &[0], &up)).1
     };
     assert_eq!(
@@ -156,12 +169,19 @@ fn a_frame_of_nulls_sums_to_null_and_averages_to_null() {
     let p: &[Option<i64>] = &[Some(1), Some(1), Some(2), Some(2)];
     let rows = [batch(&[p, v])];
     let over = |kind| {
-        let function = aggregate(kind, Some(1), Frame::Row);
+        let function = aggregate(
+            kind,
+            Some(1),
+            Frame::Rows {
+                start: None,
+                end: Some(0),
+            },
+        );
         run(&rows, window(function, &[0], &[])).1
     };
     assert_eq!(over(AggKind::Sum), strings(&["NULL", "3", "NULL", "4"]));
     assert_eq!(over(AggKind::Avg), strings(&["NULL", "3", "NULL", "4"]));
-    let avg = aggregate(AggKind::Avg, Some(1), Frame::Partition);
+    let avg = aggregate(AggKind::Avg, Some(1), Frame::PARTITION);
     assert_eq!(
         run(&rows, window(avg, &[], &[])).1,
         strings(&["3.5", "3.5", "3.5", "3.5"])
@@ -172,7 +192,7 @@ fn a_frame_of_nulls_sums_to_null_and_averages_to_null() {
 fn an_integer_sum_past_i64_is_exact_text() {
     let v: &[Option<i64>] = &[Some(i64::MAX), Some(i64::MAX)];
     let rows = [batch(&[v])];
-    let sum = aggregate(AggKind::Sum, Some(0), Frame::Partition);
+    let sum = aggregate(AggKind::Sum, Some(0), Frame::PARTITION);
     assert_eq!(
         run(&rows, window(sum, &[], &[])).1,
         strings(&["18446744073709551614"; 2])
@@ -220,8 +240,126 @@ fn a_sum_of_text_is_refused() {
     let mut rows = OwnedWcolBatch::empty();
     rows.push_utf8_column(0, vec![0, 1], b"a".to_vec(), vec![1]);
     rows.set_row_count(1).unwrap();
-    let sum = aggregate(AggKind::Sum, Some(0), Frame::Partition);
+    let sum = aggregate(AggKind::Sum, Some(0), Frame::PARTITION);
     assert!(window_rows(std::slice::from_ref(&rows), &[window(sum, &[], &[])]).is_err());
-    let count = aggregate(AggKind::Count, Some(0), Frame::Partition);
+    let count = aggregate(AggKind::Count, Some(0), Frame::PARTITION);
     assert_eq!(run(&[rows], window(count, &[], &[])).1, strings(&["1"]));
+}
+
+/// A LAG or LEAD reads the row `k` places back or on in its partition, in the window's order,
+/// ties broken by a second key; NULL past the partition's first or last row, and where that
+/// row's value is NULL.
+#[test]
+fn a_shift_reads_another_row_of_its_partition() {
+    let v: &[Option<i64>] = &[Some(10), Some(20), None, Some(4), Some(1), Some(2), Some(8)];
+    let rows = [batch(&[P, O, v])];
+    let shift = |column, by| {
+        let function = WindowFunction::Shift { column, by };
+        run(
+            &rows,
+            window(function, &[0], &[key(1, false), key(2, true)]),
+        )
+        .1
+    };
+    // By O, then V descending: partition 1 is rows 0, 4, 2 (O 5, 7, 7; V 10, 1, NULL);
+    // partition 2 rows 1, 5 (O 3, NULL); the NULL partition rows 3, 6.
+    assert_eq!(
+        shift(2, -1),
+        strings(&["NULL", "NULL", "1", "NULL", "10", "20", "4"])
+    );
+    assert_eq!(
+        shift(2, 1),
+        strings(&["1", "2", "NULL", "8", "NULL", "NULL", "NULL"])
+    );
+    assert_eq!(
+        shift(1, 2),
+        strings(&["7", "NULL", "NULL", "NULL", "NULL", "NULL", "NULL"])
+    );
+    assert_eq!(
+        shift(1, -2),
+        strings(&["NULL", "NULL", "5", "NULL", "NULL", "NULL", "NULL"])
+    );
+    assert_eq!(shift(1, 0), cells(&rows[0], 1));
+}
+
+/// A ROWS frame's SUM, COUNT and AVG are those of the rows it holds, counted afresh at each
+/// row: frames before, around and after the row, empty ones, and ones past the partition's
+/// edges, in three partitions of 40 rows, a tenth of their values NULL.
+#[test]
+fn a_rows_frame_slides_as_its_rows_add_up() {
+    let n = 120;
+    let p: Vec<_> = (0..n).map(|i| Some(i % 3)).collect();
+    let o: Vec<_> = (0..n).map(|i| Some((i * 7) % n)).collect();
+    let v: Vec<_> = (0..n)
+        .map(|i| (i % 10 != 4).then_some(i * i - 50))
+        .collect();
+    let rows = [batch(&[&p, &o, &v])];
+    let bounds = [
+        None,
+        Some(-6),
+        Some(-1),
+        Some(0),
+        Some(1),
+        Some(3),
+        Some(50),
+    ];
+    for start in bounds {
+        for end in bounds {
+            let frame = Frame::Rows { start, end };
+            // Each row's frame, by brute force: its partition's rows in order, then the slice.
+            let framed = |row: usize| {
+                let mut peers: Vec<usize> = (0..n as usize).filter(|&r| p[r] == p[row]).collect();
+                peers.sort_by_key(|&r| o[r]);
+                let k = peers.iter().position(|&r| r == row).unwrap() as i64;
+                let len = peers.len() as i64;
+                let first = start.map_or(0, |by| (k + by).clamp(0, len));
+                let last = end.map_or(len, |by| (k + by + 1).clamp(0, len)).max(first);
+                let values = peers[first as usize..last as usize].iter().map(|&r| v[r]);
+                (last - first, values.flatten().collect::<Vec<_>>())
+            };
+            let over = |kind, column| {
+                run(
+                    &rows,
+                    window(aggregate(kind, column, frame), &[0], &[key(1, false)]),
+                )
+                .1
+            };
+            let expect = |f: &dyn Fn(i64, &[i64]) -> String| {
+                (0..n as usize)
+                    .map(|row| {
+                        let (len, values) = framed(row);
+                        f(len, &values)
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let null = |values: &[i64], f: &dyn Fn(i64) -> String| match values {
+                [] => "NULL".to_string(),
+                _ => f(values.iter().sum()),
+            };
+            let label = format!("{start:?}..{end:?}");
+            assert_eq!(
+                over(AggKind::Sum, Some(2)),
+                expect(&|_, values| null(values, &|sum| sum.to_string())),
+                "{label}"
+            );
+            assert_eq!(
+                over(AggKind::Avg, Some(2)),
+                expect(
+                    &|_, values| null(values, &|sum| (sum as f64 / values.len() as f64)
+                        .to_string())
+                ),
+                "{label}"
+            );
+            assert_eq!(
+                over(AggKind::Count, Some(2)),
+                expect(&|_, values| values.len().to_string()),
+                "{label}"
+            );
+            assert_eq!(
+                over(AggKind::CountStar, None),
+                expect(&|len, _| len.to_string()),
+                "{label}"
+            );
+        }
+    }
 }

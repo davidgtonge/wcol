@@ -8,6 +8,10 @@ into its table, and they take the resident path: sorted by `sort_groups`, folded
 ranked offered to a round (`rank::offer`). Where what follows says "the final merge pass",
 "the final runs" or `Sink::Run`, it is the record of the design before.
 
+Superseded in part 2026-12-21: pairs fold in the table, in place, by hash, not sorted
+(decision 4). Where what follows says `sort_pairs`, `fold_run`, a pass's `Source` or `Sink`, or
+a rank's rounds over folded pairs (`rank::offer`), it is the record of the design before.
+
 Superseded in part 2026-12-18: a pair counts once in each COUNT(DISTINCT) of its group when its
 value is present, whatever its count. The count is never read, so a scan's combiner whose every
 aggregate is a COUNT(DISTINCT) updates no state, and sends its pairs' counts empty; the fold of
@@ -145,10 +149,31 @@ the final sinks.
 3. **The fold is a contribution and `merge_row`**, not a second set of merge rules. It folds
    only at the final output: before the last pass, a pair can still be in two runs, and its two
    contributions would count its value twice.
-4. **Resident pairs are sorted, and go through the spilled path's sinks.** That costs one sort
-   of the pairs at finish, which spilling already pays for every run. It also means resident
-   distinct output needs no `cut_table` of its own. A second table keyed
-   by group would need memory the budget does not have.
+4. **Pairs fold in the table, in place, by their groups' hashes** (replaced 2026-12-21; it
+   was: resident pairs are sorted, and go through the spilled path's sinks). A table of whole
+   pairs, resident or a partition rebuilt, re-indexes its pairs by group part
+   (`table::group_pairs`), which names each pair's group; the pairs' contributions merge into
+   each group's first pair's row (`table::fold_pairs`), and its key becomes its group part,
+   as the output stores it. The table then holds its groups, and they go out as any table's
+   groups do: HAVING, the owed cut and `rank::cut_table`, then frames read where they lie. A
+   pair spilled into two runs still counts once: the fold happens only once a partition's
+   rebuild has met every copy of a key, as before. One group's pairs split by key over several
+   partitions (`Fold::Continues`) fold into `ws.folded` and go back into the table at the last.
+
+   What this needs is known before folding: a count or sum column as wide as all its pairs'
+   values add up to, a COUNT(DISTINCT)'s count as wide as the pairs, and arena room for the
+   held states the merges copy (`table::fold_widen`, `table::fold_room`). The reducer asks the
+   host for them as a merge that stops would, and spills when refused, so no memory goes
+   unbudgeted. The sort, the record arena of a rank's rounds over folded pairs, and the rounds
+   go, about 260 production lines fewer net. A rank's bytes are now `keep` counts.
+
+   Why: the sort was most of the fold. On full hits at 6 GiB and 6 threads, medians of 3 runs
+   interleaved with main on one shared Mac, finalize ms main → this: Q13 1687 → 536, Q9
+   422 → 232, Q8 333 → 260, Q10 38 → 20, Q11 38 → 19; Q4 and Q5, one group each, 60 → 52 and
+   17 → 18. Q13's wall 689 → 494 ms and CPU 4101 → 2898 ms (−29%).
+   Answers byte-identical, no spill, peaks unchanged or lower. At 256 MiB and 1 thread,
+   spilling: Q13 finalize 1234 → 715 ms, CPU 5905 → 5229 ms; Q8 and Q9 spill 2% more bytes
+   (395 → 403 MiB, 601 → 612 MiB; not traced); answers byte-identical.
 5. **Approx distinct gets its own design.** Its sketch is up to 16 KiB per group and varies in
    size, and v2's rows are a fixed number of words. Once this design is done, A2 to A4 are the
    only ClickBench queries left on the engine's reducer.

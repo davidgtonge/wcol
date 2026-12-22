@@ -627,9 +627,12 @@ fn hits_exchange_keys(sql: &str) -> wcol_plan::plan::HashKeys {
     let (_, plan, _) = plan_query_job(sql, &[("hits", &footer)], 32, 1024, &config).unwrap();
     match plan {
         WcolPhysicalPlan::Scans(ScanPlan {
-            shape: Shape::Hash { keys, .. },
+            shape: Shape::Hash {
+                partitioning,
+                merge,
+            },
             ..
-        }) => keys,
+        }) => partitioning.partial_keys(&merge.aggregate.group_by),
         other => panic!("{sql}: no hash exchange\n{other:#?}"),
     }
 }
@@ -809,9 +812,13 @@ fn full_hits_distinct_exchange_keys() {
         let (_, plan, _) = plan_query_job(sql, &[("hits", &footer)], 32, 1024, &config).unwrap();
         match plan {
             WcolPhysicalPlan::Scans(ScanPlan {
-                shape: Shape::Hash { keys, .. },
+                shape:
+                    Shape::Hash {
+                        partitioning,
+                        merge,
+                    },
                 ..
-            }) => keys,
+            }) => partitioning.partial_keys(&merge.aggregate.group_by),
             other => panic!("no hash exchange: {other:?}"),
         }
     };
@@ -977,6 +984,25 @@ fn read_back_keeps_groups_at_their_bounds() {
     }
 }
 
+/// A read-back's graph has no reducers, so its scans share all of a host's memory but what its
+/// root holds, not an aggregate's five eighths. On the sample within 128 MiB on one thread,
+/// Q23's read-back gave the group holding Referer, whose page is its 10.7 MB chunk, 15 MB for
+/// two such pages, and it failed when the second came (`PageTooLarge`).
+#[test]
+fn a_read_back_gives_its_scans_the_memory_no_reducer_takes() {
+    let run = FileRun {
+        table: "t",
+        types: &[],
+        batch_rows: LATE_BATCH_ROWS,
+        nodes: 1,
+        executor: Threads::new(1).into(),
+        budget: Some(128 << 20),
+        hash_reducers: None,
+    };
+    let answer = table_answer(&hits_subset_path(), Q23, &run).unwrap_or_else(|err| panic!("{err}"));
+    assert_q23_rows(&answer);
+}
+
 /// Q23's read-back on `footer` within `memory` bytes, its ten picks in row groups
 /// `row_group(index)`.
 fn q23_read_back(
@@ -1078,9 +1104,9 @@ fn full_hits_grouped_sketches_partition_by_size() {
         let (_, plan, _) = plan_query_job(sql, &[("hits", &footer)], 32, 1024, &config).unwrap();
         match plan {
             WcolPhysicalPlan::Scans(ScanPlan {
-                shape: Shape::Hash { partitions, .. },
+                shape: Shape::Hash { partitioning, .. },
                 ..
-            }) => partitions,
+            }) => partitioning.partitions,
             _ => 1,
         }
     };
@@ -2544,7 +2570,9 @@ fn a_wide_rows_scan_reads_ahead_less_rather_than_cut_its_pages() {
     let settings = scan.source.scan;
     assert_eq!(settings.page_bytes, bound.page_bytes as u64);
     assert_eq!(settings.dictionary_bytes, bound.dictionary_bytes as u64);
-    assert!(settings.window < 8, "{settings:?}");
+    // Less read ahead than R2's eight reads of 2 MiB, in however many buffers.
+    let window = u64::from(settings.window) * settings.read_bytes;
+    assert!(window < 8 << 21, "{settings:?}");
     let answer = native_answer(&file, &plan, Order::Tiers);
     assert_eq!(json_rows(&answer, false).len(), 10, "{answer:.400}");
 }
@@ -2857,6 +2885,7 @@ fn a_grouping_step_plans_and_runs_within_a_hosts_memory() {
             nodes: 4,
             executor: Threads::new(4).into(),
             budget,
+            hash_reducers: None,
         };
         table_answer(&hits_subset_path(), sql, &run).unwrap()
     };
@@ -2923,6 +2952,7 @@ fn more_workers_than_input_streams_answer() {
         nodes,
         executor,
         budget: None,
+        hash_reducers: None,
     };
     for sql in [
         "SELECT COUNT(*) FROM t",
@@ -2938,4 +2968,95 @@ fn more_workers_than_input_streams_answer() {
         &run(WORKERS as u32, Threads::new(WORKERS).into()),
     );
     assert_eq!(refused.unwrap_err().class(), ErrorClass::BadInput);
+}
+
+/// One row group of `rows` rows, uncompressed, in column `v`: a dictionary of `rows` distinct
+/// `i64`s, `3i` each, its page `8 * rows` bytes, and each entry's id once, shuffled.
+fn dictionary_fixture(rows: usize) -> Vec<u8> {
+    use compact_parquet_thrift::encode::{
+        scratch_len, write_file, ChunkPlace, Column, ColumnValues, UNCOMPRESSED,
+    };
+    let dictionary: Vec<i64> = (0..rows as i64).map(|i| 3 * i).collect();
+    let ids: Vec<u32> = (0..rows).map(|i| ((i * 7_919) % rows) as u32).collect();
+    let column = Column {
+        name: "v",
+        rows,
+        codec: UNCOMPRESSED,
+        present: None,
+        values: ColumnValues::DictI64 {
+            dictionary: &dictionary,
+            ids: &ids,
+        },
+    };
+    let mut places = [ChunkPlace::default()];
+    let mut scratch = vec![0u8; scratch_len(rows, rows * 8).unwrap()];
+    let mut table = vec![0u32; 256];
+    let mut file = vec![0u8; rows * 16 + (1 << 20)];
+    let n = write_file(
+        &mut file,
+        rows as i64,
+        std::slice::from_ref(&column),
+        &mut places,
+        &mut scratch,
+        &mut table,
+    )
+    .unwrap();
+    file.truncate(n);
+    file
+}
+
+/// A scan reserves a dictionary what one likely needs, 2 MiB, not its footer's bound. A larger
+/// one, here 4 MiB, grows the scan's room by a grant up to that bound and the scan answers;
+/// where the budget leaves nothing to grant, it is refused as it was before it could grow.
+#[test]
+fn a_dictionary_past_its_likely_room_grows_by_a_grant() {
+    let rows = 1 << 19;
+    let file = dictionary_fixture(rows);
+    let sum = 3 * (rows as u64) * (rows as u64 - 1) / 2;
+    // An aggregate lends the scanner's dictionaries; a rows scan copies them.
+    let queries = [
+        (
+            "SELECT COUNT(*), SUM(v) FROM t",
+            vec![format!("[{rows},{sum}]")],
+        ),
+        (
+            "SELECT v FROM t WHERE v < 9",
+            vec!["[0]".into(), "[3]".into(), "[6]".into()],
+        ),
+    ];
+    for (sql, expected) in queries {
+        let JobPlan::Json {
+            exec,
+            columns,
+            row_cap,
+            ..
+        } = json_job(&file, sql, 1, "")
+        else {
+            panic!("expected json");
+        };
+        for executor in [Executor::from(Order::Tiers), Threads::new(2).into()] {
+            let floors = check_budget(&exec, executor, u64::MAX).unwrap();
+            let run = |budget: u64| {
+                run_native(&exec, &[Source::Memory(&file)], executor, budget, |_| {
+                    Vec::new()
+                })
+            };
+            let ran = run(u64::MAX).unwrap_or_else(|err| panic!("{sql} {executor:?}: {err}"));
+            let answer = result_json(&exec, &columns, &ran.sinks[0].out, row_cap).unwrap();
+            assert_eq!(json_rows(&answer, true), expected, "{sql} {executor:?}");
+            assert!(
+                ran.memory.grants > 0,
+                "{sql} {executor:?}: {:?}",
+                ran.memory
+            );
+            match run(floors) {
+                Err(NativeError::Task { error, .. }) => assert!(
+                    error.class() == ErrorClass::Refused
+                        && error.as_str().contains("DictionaryTooLarge"),
+                    "{sql} {executor:?}: {error}"
+                ),
+                other => panic!("{sql} {executor:?}: {:?}", other.map(|run| run.memory)),
+            }
+        }
+    }
 }

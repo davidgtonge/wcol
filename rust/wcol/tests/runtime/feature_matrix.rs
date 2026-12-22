@@ -93,8 +93,8 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
         ],
     ),
     (
-        "QUALIFY, LAG and LEAD, and frames that do not start at the partition's first row",
-        &["S13", "S79", "S80"],
+        "QUALIFY",
+        &["S13"],
     ),
     (
         "USING SAMPLE, * EXCLUDE, * REPLACE and read_parquet",
@@ -131,21 +131,19 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
         ],
     ),
     (
-        "randomized ClickBench queries with window functions WCOL does not compute (in an \
-         expression, LAG, LEAD, MAX, sliding frames), or beside another gap (a step of no rows, \
-         || or an expression over aggregates), besides the above",
+        "randomized ClickBench queries with windows beside another gap (a step of no rows, || or \
+         an expression over aggregates), besides the above",
         &[
-            "Ra014", "Ra026", "Ra033", "Ra064", "Ra081", "Ra092", "Rb010", "Rb031", "Rb037",
-            "Rb041", "Rb044", "Rb062", "Rb065", "Rb072", "Rb079",
+            "Ra033", "Rb031", "Rb044", "Rb079",
         ],
     ),
     (
         "randomized ClickBench queries with joins, or IN, EXISTS or scalar subqueries, besides the \
          above",
         &[
-            "Ra001", "Ra003", "Ra004", "Ra009", "Ra011", "Ra013", "Ra015", "Ra021", "Ra023",
-            "Ra029", "Ra036", "Ra046", "Ra053", "Ra056", "Ra058", "Ra062", "Ra067", "Ra071",
-            "Ra074", "Ra076", "Ra079", "Ra080", "Ra087", "Ra091", "Rb001", "Rb004", "Rb005",
+            "Ra001", "Ra003", "Ra004", "Ra009", "Ra011", "Ra013", "Ra015", "Ra021", "Ra029",
+            "Ra036", "Ra046", "Ra053", "Ra056", "Ra058", "Ra062", "Ra067", "Ra071", "Ra074",
+            "Ra076", "Ra079", "Ra080", "Ra087", "Ra091", "Rb001", "Rb005",
             "Rb008", "Rb009", "Rb013", "Rb018", "Rb019", "Rb022", "Rb027", "Rb030", "Rb033",
             "Rb034", "Rb048", "Rb054", "Rb058", "Rb069", "Rb075", "Rb076", "Rb086", "Rb095",
         ],
@@ -171,7 +169,7 @@ const REFUSED: &[(&str, &[&str])] = &[
         &["F13", "F90", "F91", "F92"],
     ),
     (
-        "an IN subquery gives at most 10,000 values, which each scan holds as literals",
+        "an IN subquery's values take at most 4 MiB as the IN list each scan holds",
         &["S59"],
     ),
 ];
@@ -329,6 +327,17 @@ fn executors() -> [(&'static str, u32, Executor); 2] {
 
 /// How a run of `case` ended against DuckDB's `answer`, and the stage it stopped at.
 fn run(case: &Case, answer: &Answer, nodes: u32, executor: Executor) -> (Stage, Ended) {
+    run_with(case, answer, nodes, executor, None)
+}
+
+/// [`run`], its exchanges fixed at `hash_reducers` reducers or window tasks, if any.
+fn run_with(
+    case: &Case,
+    answer: &Answer,
+    nodes: u32,
+    executor: Executor,
+    hash_reducers: Option<u32>,
+) -> (Stage, Ended) {
     let run = FileRun {
         table: "hits",
         types: if case.clickbench {
@@ -340,6 +349,7 @@ fn run(case: &Case, answer: &Answer, nodes: u32, executor: Executor) -> (Stage, 
         nodes,
         executor,
         budget: None,
+        hash_reducers,
     };
     let path = root().join(&case.file);
     let ours = catch_unwind(AssertUnwindSafe(|| staged_answer(&path, &case.sql, &run)));
@@ -568,6 +578,37 @@ fn every_case_ends_as_the_matrix_expects() {
     assert!(
         failures.is_empty(),
         "{} failures ({tally}):\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}
+
+/// Every window case that matches DuckDB matches it too with its windows' rows exchanged by
+/// their partition keys' hash to four window tasks, the plan a large table's would take, on one
+/// thread and on four; as does every other case of those queries' exchanges, fixed at four.
+#[test]
+fn window_cases_match_through_the_window_exchange() {
+    let (cases, _) = cases();
+    let answers = answers();
+    let windowed = (cases.iter().zip(&answers)).filter(|(case, answer)| {
+        case.sql.contains(" OVER") && expectation(case, answer) == Expect::Match
+    });
+    let mut failures = Vec::new();
+    let mut ran = 0;
+    for (case, answer) in windowed {
+        ran += 1;
+        for (on, nodes, executor) in executors() {
+            let (_, ended) = run_with(case, answer, nodes, executor, Some(4));
+            if !ended.is(Expect::Match) {
+                failures.push(format!("{}\t{on}\t{ended}\t{}", case.id, case.sql));
+            }
+        }
+    }
+    println!("{ran} window cases through four window tasks");
+    assert!(ran > 0, "no window case matches");
+    assert!(
+        failures.is_empty(),
+        "{} of {ran}:\n{}",
         failures.len(),
         failures.join("\n")
     );

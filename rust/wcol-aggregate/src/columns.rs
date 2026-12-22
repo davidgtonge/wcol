@@ -673,6 +673,52 @@ impl Columns {
         }
     }
 
+    /// Empty groups `ids`' states, as [`Columns::extend`] gives a new group's: what a group
+    /// folded from pairs starts from ([`crate::table::fold_pairs`]).
+    pub(crate) fn empty(&mut self, ids: Range<usize>) {
+        for (store, &op) in self.stores.iter_mut().zip(&self.layout.ops) {
+            match store {
+                Store::Values(v) => each!(v, v => v[ids.clone()].fill(Value::identity(op))),
+                Store::Words(w) => w[2 * ids.start..2 * ids.end].fill(0),
+            }
+        }
+    }
+
+    /// The first column too narrow for what the first `n` rows, (group, value) pairs, may add
+    /// up to in a group they fold into, and that much: the count of an aggregate `distinct`
+    /// names, a COUNT(DISTINCT), counts at most every pair once; any other count or sum adds at
+    /// most all of their values' magnitudes. A MIN or MAX takes one of its values, which fit.
+    /// Past a count's widest, its widest, so that only a sum that does overflow fails the fold.
+    pub(crate) fn fold_widen(&self, n: usize, distinct: impl Fn(usize) -> bool) -> Option<Widen> {
+        let layout = &self.layout;
+        let counts_distinct = |c: usize| {
+            let mut places = layout.places.iter().enumerate();
+            places.any(|(a, &place)| place == Place::Count(c) && distinct(a))
+        };
+        for (c, store) in self.stores.iter().enumerate() {
+            let (op, Store::Values(v)) = (layout.ops[c], store) else {
+                continue;
+            };
+            if !op.adds() {
+                continue;
+            }
+            let need = match counts_distinct(c) {
+                true => n as i128,
+                false => {
+                    each!(v, v => v[..n].iter().fold(0i128, |sum, x| sum.saturating_add(x.get().abs())))
+                }
+            };
+            let need = match op {
+                Op::Count => need.min(i128::from(MAX_COUNT)),
+                _ => need,
+            };
+            if width_of(op, need).is_some_and(|to| to > v.width()) {
+                return Some(Widen { column: c, need });
+            }
+        }
+        None
+    }
+
     pub(crate) fn truncate(&mut self, len: usize) {
         for store in &mut self.stores {
             match store {

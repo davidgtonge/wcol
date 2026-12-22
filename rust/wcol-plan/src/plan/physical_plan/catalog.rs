@@ -147,7 +147,7 @@ impl ParquetMetadataCatalog {
             }
             ColumnExpr::RowId => (None, None),
             ColumnExpr::Constant(Value::Int(value)) => (Some(1), Some((value, value))),
-            ColumnExpr::Constant(Value::Text(_)) => (Some(1), None),
+            ColumnExpr::Constant(Value::Float(_) | Value::Text(_)) => (Some(1), None),
             ColumnExpr::Arith {
                 op,
                 left,

@@ -65,21 +65,30 @@ pub fn split_owned_batch(
     batch: &OwnedWcolBatch,
 ) -> Result<Vec<OwnedWcolBatch>, String> {
     let mut staging = vec![Vec::new(); plan.partitions as usize];
-    if batch.row_count() == 0 {
-        // An empty batch may have no columns at all.
-        return Ok(staging
-            .into_iter()
-            .map(|_| OwnedWcolBatch::empty())
-            .collect());
+    if batch.row_count() > 0 {
+        let mut columns = Vec::new();
+        let view = batch.view_with(&mut columns);
+        let keys = key_columns(&view, &plan.keys)?;
+        let mask = batch.effective_selection_mask();
+        for row in (0..view.row_count).filter(|&row| mask.is_selected(row)) {
+            staging[partition_for_row(&keys, row, plan)?].push(row);
+        }
+    }
+    split_rows(batch, staging)
+}
+
+/// `batch`'s rows as one batch a part, each of the rows `parts` lists for it. Empty parts are
+/// empty batches: an empty batch may have no columns at all.
+pub fn split_rows(
+    batch: &OwnedWcolBatch,
+    parts: Vec<Vec<usize>>,
+) -> Result<Vec<OwnedWcolBatch>, String> {
+    if parts.iter().all(Vec::is_empty) {
+        return Ok(parts.iter().map(|_| OwnedWcolBatch::empty()).collect());
     }
     let mut columns = Vec::new();
     let view = batch.view_with(&mut columns);
-    let keys = key_columns(&view, &plan.keys)?;
-    let mask = batch.effective_selection_mask();
-    for row in (0..view.row_count).filter(|&row| mask.is_selected(row)) {
-        staging[partition_for_row(&keys, row, plan)?].push(row);
-    }
-    staging
+    parts
         .into_iter()
         .map(|indices| {
             let mut part = OwnedWcolBatch::empty();

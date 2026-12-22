@@ -2,6 +2,8 @@
 //! frames and every Parquet file are checked byte for byte against outputs recorded from the
 //! old engine's finaliser (`testutil::assert_golden`); row inputs against rows worked out here.
 
+use super::Scopes;
+use wcol_aggregate::frame::Origin;
 use wcol_aggregate::Reducer;
 
 use super::{config, task_bytes, Merge};
@@ -544,7 +546,7 @@ fn a_group_dropped_as_it_lands_still_types_the_columns() {
     for stream in &streams {
         for (kind, payload) in wcs_frames(stream) {
             if kind == FrameKind::Partial {
-                values.push(payload).unwrap();
+                values.push(payload, Origin::Outside).unwrap();
             }
         }
     }
@@ -568,7 +570,7 @@ fn a_frame_refused_while_the_tail_waits_is_taken_once_when_offered_again() {
         .collect();
     let frames: Vec<_> = partials
         .iter()
-        .map(|payload| frames::decode(&schema, payload).unwrap())
+        .map(|payload| frames::decode(&schema, payload, Origin::Outside).unwrap())
         .collect();
     let groups: usize = frames.iter().map(|frame| frame.groups().len()).sum();
     assert!(frames.len() > 2, "several frames");
@@ -1188,7 +1190,7 @@ fn a_row_finaliser_asks_room_for_the_rows_its_sort_holds_and_fails_if_refused() 
         let mut rows = Rows {
             ports: vec![RowPort::Waiting],
             room: Room::new(0),
-            scope: None,
+            scopes: Scopes::default(),
             copied: 0,
         };
         let (first, rest) = bytes.split_at(bytes.len() / 2);
@@ -1263,7 +1265,7 @@ fn rows_wait_for_room_between_two_sorts() {
     let mut rows = Rows {
         ports: vec![RowPort::Waiting],
         room: Room::new(0),
-        scope: None,
+        scopes: Scopes::default(),
         copied: 0,
     };
     rows.feed(0, &input, &mut tail).unwrap();

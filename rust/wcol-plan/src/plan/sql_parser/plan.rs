@@ -576,9 +576,20 @@ impl<'q, 'a> Columns<'q, 'a> {
 
     /// The column `expr` is: a table column, or the column computing it, added if new.
     fn resolve(&mut self, expr: &Expr<'_>) -> Result<u32, PlanError> {
-        // A negated literal is the literal: `-1` is no arithmetic on a constant column.
-        if let (Expr::Binary { .. }, Some(Literal::Int(value))) = (expr, expr_to_literal(expr)) {
-            return self.resolve(&Expr::Int(value));
+        // A negated literal is the literal: `-1` is no arithmetic on a constant column. A
+        // float is DuckDB's DOUBLE, as a subquery's float answer is; DuckDB reads one written
+        // with a point as a DECIMAL, which agrees with it to about 15 digits.
+        match (expr, expr_to_literal(expr)) {
+            (Expr::Binary { .. }, Some(Literal::Int(value))) => {
+                return self.resolve(&Expr::Int(value))
+            }
+            (Expr::Binary { .. } | Expr::Number(_), Some(Literal::Float(bits))) => {
+                return match f64::from_bits(bits).is_finite() {
+                    true => self.add(ColumnExpr::Constant(Value::Float(bits))),
+                    false => Err(PlanError::Unsupported("a number past DOUBLE's range")),
+                };
+            }
+            _ => {}
         }
         let computed = match expr {
             Expr::Ident(Ident(name)) => return find_column(name, self.table),
@@ -2553,6 +2564,23 @@ mod tests {
         };
         assert_eq!(planned.computed[4], Computed { id: 8, expr: case });
         assert_eq!(planned.aggregate().unwrap().group_by, vec![8]);
+    }
+
+    /// A float literal is a constant DOUBLE column, a negated one too, and arithmetic with
+    /// it a float; one past DOUBLE's range is refused.
+    #[test]
+    fn a_float_literal_is_a_float_constant() {
+        let planned = plan("SELECT Income - 0.5 AS a, Income * -2.5 AS b FROM hits").unwrap();
+        let float = |value: f64| ColumnExpr::Constant(Value::Float(value.to_bits()));
+        let exprs: Vec<_> = planned.computed.iter().map(|c| c.expr.clone()).collect();
+        assert_eq!(exprs[0], float(0.5));
+        assert_eq!(exprs[2], float(-2.5));
+        let of = |expr: &ColumnExpr| expr.ty();
+        assert_eq!((of(&exprs[1]), of(&exprs[3])), (Type::Float, Type::Float));
+        assert_eq!(
+            plan("SELECT Income * 1e999 AS a FROM hits").err(),
+            Some(PlanError::Unsupported("a number past DOUBLE's range"))
+        );
     }
 
     /// Arithmetic, casts, FLOOR and comparisons of numbers are number columns the scan

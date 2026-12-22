@@ -141,6 +141,15 @@ impl Dictionaries {
             .saturating_add(bytes / 4)
     }
 
+    /// Room for `bytes` bytes of dictionaries in all, keeping those the row group holds where
+    /// they are in it: a scan's host may grant more than its planner gave
+    /// ([`crate::Scanner::grow_dictionaries`]).
+    pub fn grow(&mut self, bytes: usize) -> Result<(), Error> {
+        grow_to(&mut self.bytes, bytes)?;
+        grow_to(&mut self.ends, bytes / 4)?;
+        grow_to(&mut self.accept, bytes / 4)
+    }
+
     /// Bytes of the room the row group's dictionaries take.
     pub fn used(&self) -> usize {
         self.used
@@ -161,11 +170,8 @@ impl Dictionaries {
         entries: u32,
     ) -> Result<Dictionary, Problem> {
         let n = entries as usize;
-        let (at, free) = (self.used, self.bytes.len() - self.used);
-        let needs = n.saturating_mul(4).max(page.len());
-        if needs > free {
-            return Err(Problem::DictionaryTooLarge { needs, free });
-        }
+        let at = self.used;
+        let needs = self.room_for(entries, page.len())?;
         let room = &mut self.bytes[at..at + needs];
         let copy = |room: &mut [u8], width: usize| {
             // `4 * n` fits `free`, so `width * n` cannot overflow.
@@ -200,6 +206,17 @@ impl Dictionaries {
         })
     }
 
+    /// The room a dictionary page of `entries` entries decompressing to `size` bytes takes, if
+    /// the free room holds it.
+    fn room_for(&self, entries: u32, size: usize) -> Result<usize, Problem> {
+        let free = self.bytes.len() - self.used;
+        let needs = (entries as usize).saturating_mul(4).max(size);
+        match needs > free {
+            true => Err(Problem::DictionaryTooLarge { needs, free }),
+            false => Ok(needs),
+        }
+    }
+
     /// Acceptance bytes for `dictionary`, one per entry.
     fn accept(&self, dictionary: Dictionary) -> &[u8] {
         &self.accept[dictionary.accept_at..][..dictionary.entries as usize]
@@ -222,6 +239,14 @@ impl Dictionaries {
         fill_acceptance(accept, entries, preds);
         accept.contains(&1)
     }
+}
+
+/// `v` lengthened to `len` with zeros, if it is shorter.
+fn grow_to<T: Clone + Default>(v: &mut Vec<T>, len: usize) -> Result<(), Error> {
+    let more = len.saturating_sub(v.len());
+    v.try_reserve_exact(more)?;
+    v.resize(v.len() + more, T::default());
+    Ok(())
 }
 
 /// `dictionary`'s entries in `bytes` (and, for byte arrays, their ends in `ends`).
@@ -766,6 +791,10 @@ impl ChunkReader {
         match page::header(&cx.header[..gathered], self.column)? {
             Some((header, len)) => {
                 let start = self.next - held as u64;
+                // Before the page is taken, so that a scan given room for it goes on from here.
+                if let (Kind::Dictionary { entries }, 0) = (header.kind, start) {
+                    cx.dictionaries.room_for(entries, header.size)?;
+                }
                 self.next = start + len as u64;
                 self.begin(header, start, cx)
             }

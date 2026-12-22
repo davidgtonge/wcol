@@ -6,6 +6,8 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use wcol_aggregate::agg::Agg;
+use wcol_aggregate::frame::{self, DecodeError, Origin};
+use wcol_aggregate::stream::HEADER_BYTES;
 use wcol_aggregate::Cut;
 use wcol_data::error::{ErrorClass, WcolError};
 
@@ -384,6 +386,79 @@ fn a_program_needs_one_input_port_per_scan_and_absent_ports_that_had_no_input() 
     assert!(error.as_str().contains("AbsentAfterInput"), "{error:?}");
     // A port absent after its input is the host's broken promise, not an input or a lost peer.
     assert_eq!(error.class(), ErrorClass::Bug);
+}
+
+/// A scan's first frame, its first key's NULL mask given bits past its parts: framed as the
+/// frame was, but no key a scan writes.
+fn a_frame_with_a_bad_key() -> Vec<u8> {
+    let stream = scan(GROUPS, 0, 1, 10);
+    let (frame, whole) = wcol_aggregate::stream::split(&stream)
+        .next()
+        .unwrap()
+        .unwrap();
+    let mut whole = whole.to_vec();
+    let payload = &whole[HEADER_BYTES..HEADER_BYTES + frame.len];
+    let schema = &reducer_config(GROUPS).schema;
+    let header = frame::open(payload, schema, Origin::Outside).unwrap();
+    let key = header.keys(payload).as_ptr() as usize - payload.as_ptr() as usize;
+    whole[HEADER_BYTES + key] = 0xff;
+    let payload = &whole[HEADER_BYTES..];
+    assert_eq!(
+        frame::open(payload, schema, Origin::Outside),
+        Err(DecodeError::Key)
+    );
+    whole
+}
+
+/// A frame is checked as its port says it came: bytes the host commits, as Workers' transport
+/// does, are checked whole, so a key a scan would not write fails the
+/// reducer; a buffer a native host moves from a task of this process has its offsets checked
+/// but no key read, and the reducer takes it.
+#[cfg(feature = "native")]
+#[test]
+fn a_port_checks_a_frame_as_its_origin_says() {
+    let (program, bad) = (program(RESIDENT), a_frame_with_a_bad_key());
+    let open = || {
+        let parts = RunParts::Equal(RUN_PART_BYTES);
+        StreamPoolSession::open_graph(&program, INPUTS as u32, 1, SLOT_BYTES, SLOT_BYTES, 1, parts)
+            .unwrap()
+    };
+    let mut committed = open();
+    // SAFETY: a free slot has `SLOT_BYTES` writable bytes until `input_commit`.
+    unsafe { std::slice::from_raw_parts_mut(committed.input_ptr(0), bad.len()) }
+        .copy_from_slice(&bad);
+    committed.input_commit(0, bad.len() as u32).unwrap();
+    assert_eq!(committed.step(STEP_WORK) & STEP_FAILED, STEP_FAILED);
+    let error = committed.error().unwrap();
+    assert!(error.as_str().contains("Key"), "{error:?}");
+    assert_eq!(error.class(), ErrorClass::Bug);
+
+    let mut given = open();
+    let mut buf = given.input_take(0).unwrap();
+    buf[..bad.len()].copy_from_slice(&bad);
+    given
+        .input_give(0, buf, bad.len(), Origin::Process)
+        .unwrap();
+    assert_eq!(
+        given.step(STEP_WORK) & STEP_FAILED,
+        0,
+        "{:?}",
+        given.error()
+    );
+    assert_eq!(given.pipeline_stats().reduce.taken.frames, 1);
+
+    // The same buffer's offsets are still checked.
+    let mut given = open();
+    let mut buf = given.input_take(0).unwrap();
+    buf[..bad.len()].copy_from_slice(&bad);
+    let rows = HEADER_BYTES + 32;
+    buf[rows] ^= 1;
+    given
+        .input_give(0, buf, bad.len(), Origin::Process)
+        .unwrap();
+    assert_eq!(given.step(STEP_WORK) & STEP_FAILED, STEP_FAILED);
+    let error = given.error().unwrap();
+    assert!(error.as_str().contains("Decode"), "{error:?}");
 }
 
 #[test]

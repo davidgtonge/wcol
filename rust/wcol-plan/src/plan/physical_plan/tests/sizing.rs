@@ -141,6 +141,7 @@ fn a_memory_budget_bounds_the_reducers_and_shares_the_scans_part() {
     let small = within(256 << 20);
     assert_eq!(small.hash_aggregate.max_reducers, 16);
     assert_eq!(small.scans_memory, Some(160 << 20));
+    assert_eq!(small.memory, Some(256 << 20));
     // A few GiB leave the reducers as the stream limit has them.
     let large = within(12 << 30);
     assert_eq!(large.hash_aggregate.max_reducers, 128);

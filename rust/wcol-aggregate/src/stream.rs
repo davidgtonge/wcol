@@ -21,6 +21,7 @@
 //!
 //! This module knows nothing about payload contents, aggregation or memory policy.
 
+use crate::frame::Origin;
 use wcol_data::wcs::{self, FRAME_DATA_BATCH, FRAME_DICTIONARY, FRAME_END, FRAME_PARTIAL};
 use wcol_data::wcs_frame::{read_header, Carry, HeaderError};
 
@@ -84,6 +85,9 @@ pub struct StreamState {
     carry: Carry,
     /// The buffer the host lent.
     lent: Option<Lent>,
+    /// The least trusted origin of the bytes lent so far: a frame cut across two buffers is of
+    /// the less trusted.
+    origin: Origin,
     life: Life,
 }
 
@@ -120,6 +124,7 @@ impl StreamState {
         Self {
             carry: Carry::with_storage(carry.into()),
             lent: None,
+            origin: Origin::Process,
             life: Life::Unopened,
         }
     }
@@ -184,9 +189,15 @@ pub fn consume(s: &mut StreamState, frame: Frame) {
     }
 }
 
-/// Lend the stream the host's next `len` bytes, at the start of `buf`, until [`reclaim`] gives
-/// `buf` back. The rest of a frame the last buffer's end cut is copied from `buf` first.
-pub fn lend(s: &mut StreamState, buf: Box<[u8]>, len: usize) -> Result<(), StreamError> {
+/// Lend the stream the host's next `len` bytes, from `origin`, at the start of `buf`, until
+/// [`reclaim`] gives `buf` back. The rest of a frame the last buffer's end cut is copied from
+/// `buf` first.
+pub fn lend(
+    s: &mut StreamState,
+    buf: Box<[u8]>,
+    len: usize,
+    origin: Origin,
+) -> Result<(), StreamError> {
     if closed(s) {
         return Err(StreamError::InputAfterEof);
     }
@@ -201,6 +212,7 @@ pub fn lend(s: &mut StreamState, buf: Box<[u8]>, len: usize) -> Result<(), Strea
     }
     let read = s.carry.complete(&buf[..len]);
     s.lent = Some(Lent { buf, read, len });
+    s.origin = s.origin.min(origin);
     Ok(())
 }
 
@@ -219,6 +231,11 @@ pub fn reclaim(s: &mut StreamState) -> Option<Box<[u8]>> {
         }
     }
     s.lent.take().map(|lent| lent.buf)
+}
+
+/// Where the stream's frames come from: the least trusted origin of the bytes lent to it.
+pub fn origin(s: &StreamState) -> Origin {
+    s.origin
 }
 
 /// Bytes the stream has copied from lent buffers: the frames their ends cut.
@@ -373,7 +390,7 @@ mod tests {
                         continue;
                     }
                     let n = next().min(input.len() - at);
-                    lend(&mut s, input[at..at + n].into(), n).unwrap();
+                    lend(&mut s, input[at..at + n].into(), n, Origin::Outside).unwrap();
                     at += n;
                 }
                 done => return (out, done, carried(&s)),
@@ -388,7 +405,7 @@ mod tests {
 
     /// Lend `bytes` as a buffer of its own.
     fn lend_all(s: &mut StreamState, bytes: &[u8]) {
-        lend(s, bytes.into(), bytes.len()).unwrap();
+        lend(s, bytes.into(), bytes.len(), Origin::Outside).unwrap();
     }
 
     fn ready(s: &StreamState) -> Frame {
@@ -500,6 +517,24 @@ mod tests {
         assert_eq!(carried(&s), cut.len() as u64);
     }
 
+    /// A stream's frames are of the least trusted origin lent to it, so a frame cut across an
+    /// in-process buffer and one from outside is checked whole.
+    #[test]
+    fn a_stream_is_of_the_least_trusted_origin_lent_to_it() {
+        let mut s = stream();
+        let cut = frame(4, &[3; 100]);
+        lend(&mut s, cut[..10].into(), 10, Origin::Process).unwrap();
+        assert_eq!(origin(&s), Origin::Process);
+        assert!(reclaim(&mut s).is_some());
+        lend(&mut s, cut[10..].into(), cut.len() - 10, Origin::Outside).unwrap();
+        assert_eq!(payload(&s, ready(&s)), [3; 100]);
+        assert_eq!(origin(&s), Origin::Outside);
+        skip(&mut s);
+        assert!(reclaim(&mut s).is_some());
+        lend(&mut s, end_frame().into(), HEADER_BYTES, Origin::Process).unwrap();
+        assert_eq!(origin(&s), Origin::Outside);
+    }
+
     /// A frame longer than several buffers is completed across them.
     #[test]
     fn a_frame_spanning_buffers_is_completed_from_each() {
@@ -523,12 +558,12 @@ mod tests {
     fn the_host_cannot_give_bytes_while_a_buffer_is_lent_or_after_the_end() {
         let mut s = stream();
         assert_eq!(
-            lend(&mut s, vec![0; 4].into(), 5),
+            lend(&mut s, vec![0; 4].into(), 5, Origin::Outside),
             Err(StreamError::Overfilled)
         );
         lend_all(&mut s, &frame(4, b"rows"));
         assert_eq!(
-            lend(&mut s, frame(4, b"more").into(), 0),
+            lend(&mut s, frame(4, b"more").into(), 0, Origin::Outside),
             Err(StreamError::StillLent)
         );
         assert_eq!(absent(&mut s), Err(StreamError::AbsentAfterInput));
@@ -536,7 +571,7 @@ mod tests {
         skip(&mut s);
         assert!(reclaim(&mut s).is_some());
         assert_eq!(
-            lend(&mut s, vec![].into(), 0),
+            lend(&mut s, vec![].into(), 0, Origin::Outside),
             Err(StreamError::InputAfterEof)
         );
     }
@@ -585,7 +620,7 @@ mod tests {
         assert_eq!(inspect(&s), StreamStatus::Ended);
         assert!(reclaim(&mut s).is_some());
         assert_eq!(
-            lend(&mut s, vec![].into(), 0),
+            lend(&mut s, vec![].into(), 0, Origin::Outside),
             Err(StreamError::InputAfterEof)
         );
     }

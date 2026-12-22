@@ -9,12 +9,17 @@ pub struct PhysicalPlannerConfig {
     pub max_gap_bytes: u64,
     /// Do not grow a coalesced request past this many bytes.
     pub max_request_bytes: u64,
-    /// A scan's reads in flight at once, and row groups queued: its scanner's read window.
+    /// A scan's read window, in reads of `max_request_bytes`: what its buffers hold together.
     pub fetch_depth: usize,
+    /// Where set, a scan's window is split into a buffer for each column it reads and this many
+    /// more, its reads ahead, at most [`WINDOW_BUFFERS`] in all; else `fetch_depth` buffers.
+    pub reads_ahead: Option<usize>,
     /// The most a graph's scans' floors may take in all, evenly between them, when its host
     /// runs it within a memory budget ([`Self::within`]): a scanner holds less than its own
     /// limit if its scan's floor must.
     pub scans_memory: Option<usize>,
+    /// The memory its host runs each graph within ([`Self::within`]), if it has a budget.
+    pub memory: Option<usize>,
     /// How edges between different slots move.
     pub cross_slot: CrossSlot,
     /// When set, the plan ends in a Parquet sink with this many rows per row group.
@@ -87,7 +92,9 @@ impl Default for PhysicalPlannerConfig {
             // flight, and in flight plus resident at most sixteen, cap a node's read
             // buffering at 32 MiB.
             fetch_depth: 8,
+            reads_ahead: None,
             scans_memory: None,
+            memory: None,
             cross_slot: CrossSlot::DoRpcWcs,
             parquet_row_group_rows: None,
             partition_columns: Vec::new(),
@@ -129,6 +136,21 @@ impl PhysicalPlannerConfig {
     }
 }
 
+/// The native host's read window, in 2 MiB reads: it `pread`s a local file, whose reads take
+/// tens of microseconds where R2's take 170 ms, so two reads' worth keeps a scan fed
+/// (`fetch_depth` 8 is for R2). Each read less leaves a scan's floor 2 MiB smaller, for the
+/// reducers.
+pub const NATIVE_FETCH_DEPTH: usize = 2;
+
+/// The native host's reads ahead: its window is split into a buffer for each column a scan
+/// reads and one more. With two buffers in all, a scan of several columns drops buffers it has read to
+/// make room for the column it waits on, and reads them again: Q22 read 8.6 GiB, 6.0 at eight.
+pub const NATIVE_READS_AHEAD: usize = 1;
+
+/// The most buffers a scan's window is split into: R2's eight 2 MiB reads. A wide scan's
+/// columns share them, as smaller buffers would make reads too small.
+pub const WINDOW_BUFFERS: usize = 8;
+
 /// Of the memory a host runs a graph within, the eighths its scans' floors may take, evenly
 /// between them. The rest opens the reducers and the finaliser, and grows the reducers'
 /// tables.
@@ -150,6 +172,7 @@ impl PhysicalPlannerConfig {
         let shards = largest_reducer_count(u32::try_from(sinks).unwrap_or(u32::MAX));
         hash.max_shards = hash.max_shards.min(shards);
         self.scans_memory = Some(usize::try_from(scans).unwrap_or(usize::MAX));
+        self.memory = Some(usize::try_from(memory).unwrap_or(usize::MAX));
     }
 
     pub fn validate(&self) -> Result<(), PlanError> {

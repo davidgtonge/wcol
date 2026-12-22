@@ -230,6 +230,70 @@ fn ordered_parquet_range_graph_has_one_writer_per_partition() {
     );
 }
 
+/// A window partitioned by a column, on the native host with its window tasks fixed: each
+/// scan sends a port to each window task, each task's rows go whole to one root, and a window
+/// task computes the windows and keeps the LIMIT's rows, the root ordering, limiting and
+/// projecting them.
+#[test]
+fn a_partitioned_window_runs_on_window_tasks_then_one_root() {
+    let path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/duckdb_nulls.parquet");
+    let (_, footer) = open_plan(&path).unwrap();
+    let mut config = PhysicalPlannerConfig {
+        min_bytes_per_node: 1,
+        cross_slot: CrossSlot::Thread,
+        ..PhysicalPlannerConfig::for_coordinator(2)
+    };
+    config.hash_aggregate.reducers = Some(4);
+    let (exec, plan, _) = crate::plan::plan_query_job(
+        "SELECT d, row_number() OVER (PARTITION BY p ORDER BY d) AS r FROM t ORDER BY r LIMIT 3",
+        &[("t", &footer)],
+        2,
+        1024,
+        &config,
+    )
+    .unwrap();
+    let Shape::HashWindows { partitioning, .. } = shape(&plan) else {
+        panic!("{plan:?}");
+    };
+    assert_eq!(partitioning.partitions, 4);
+    let ExecutionPlan::Graph {
+        tasks,
+        edges,
+        root_task_id,
+        ..
+    } = exec
+    else {
+        panic!("expected graph");
+    };
+    let scans: Vec<_> = (tasks.iter())
+        .filter(|task| matches!(task.program, TaskProgram::Scan(_)))
+        .collect();
+    let finalisers = |steps: &dyn Fn(&[CoordinatorStep]) -> bool| {
+        (tasks.iter())
+            .filter(|task| matches!(&task.program, TaskProgram::Finaliser(f) if steps(&f.steps)))
+            .count()
+    };
+    let windowed =
+        |steps: &[CoordinatorStep]| matches!(steps.first(), Some(CoordinatorStep::Window(_)));
+    assert_eq!(finalisers(&windowed), 4);
+    assert_eq!(tasks.len(), scans.len() + 5);
+    assert_eq!(edges.len(), scans.len() * 4 + 4);
+    let root = tasks.iter().find(|task| task.id == root_task_id).unwrap();
+    let TaskProgram::Finaliser(root) = &root.program else {
+        panic!("a row root");
+    };
+    assert_eq!(root.producer_count, 4);
+    assert!(!root
+        .steps
+        .iter()
+        .any(|step| matches!(step, CoordinatorStep::Window(_))));
+    let (into_root, into_windows): (Vec<_>, Vec<_>) =
+        edges.iter().partition(|edge| edge.to == root_task_id);
+    assert!(into_root.iter().all(|edge| edge.partition == WHOLE_STREAM));
+    assert!(into_windows.iter().all(|edge| edge.partition < 4));
+}
+
 #[test]
 fn host_stream_cap_is_128() {
     assert!(check_stream_pool_layout(128, 128, "test").is_ok());
@@ -519,7 +583,7 @@ fn a_v2_mixed_distinct_scan_feeds_two_reducer_families() {
 }
 
 #[test]
-fn ranks_only_a_limit_whose_counts_and_keys_fit_a_mebibyte() {
+fn ranks_only_a_limit_whose_counts_fit_a_mebibyte() {
     let config = |fetch| {
         let reducer = HashReducerProgram {
             fetch,
@@ -529,7 +593,9 @@ fn ranks_only_a_limit_whose_counts_and_keys_fit_a_mebibyte() {
     };
     assert!(rank_fits(&config(Some(10))));
     assert!(rank_fits(&config(None)), "no cut holds nothing");
-    assert!(!rank_fits(&config(Some(1 << 15))));
+    // 8 bytes a count.
+    assert!(rank_fits(&config(Some(1 << 17))));
+    assert!(!rank_fits(&config(Some((1 << 17) + 1))));
 }
 
 #[test]
@@ -550,6 +616,7 @@ fn a_scan_task_is_encoded_as_its_program() {
                 dictionary_bytes: 1 << 20,
                 string_bytes: 1 << 20,
                 window: 4,
+                reads: 4,
                 read_bytes: 1 << 20,
                 gap_bytes: 1 << 10,
             },
@@ -887,7 +954,13 @@ fn a_parquet_export_of_complementary_families_is_written_by_one_merge() {
 /// The count a hash graph's reducers rank its groups by, and how they order its ties.
 fn rank(plan: &WcolPhysicalPlan) -> Option<(u32, Vec<u32>)> {
     match shape(plan) {
-        Shape::Hash { keys, merge, .. } => builders::rank_count_aggregate(*keys, merge),
+        Shape::Hash {
+            partitioning,
+            merge,
+        } => {
+            let keys = partitioning.partial_keys(&merge.aggregate.group_by);
+            builders::rank_count_aggregate(keys, merge)
+        }
         other => panic!("{other:?}"),
     }
 }

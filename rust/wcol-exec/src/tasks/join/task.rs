@@ -1,0 +1,398 @@
+//! The join task (`Driver::Join`): one partition of a hash join. It reads its build ports'
+//! row frames to their ends, holding the rows plain, builds its table over them, then reads
+//! its probe ports, joining each probe batch's rows with the build rows of an equal key. Each
+//! joined batch, the probe row's columns then the build row's, passes the program's filter and
+//! goes to the same output stage a scan ends in ([`Output`]). No I/O: [`JoinTask::step`] says
+//! what it needs, and its host feeds or drains a port and calls again. While it reads the
+//! build side its probe ports' slots stay full, which holds the probe producers back.
+
+use std::collections::VecDeque;
+use std::mem;
+use std::ops::Range;
+
+use wcol_data::error::{WcolError, WcolResult};
+use wcol_data::{emptied_views, OwnedWcolBatch, RowBatchWcsIngress, WcolColumn};
+
+use super::program::{JoinKind, JoinProgram, KeyPair};
+use super::table::{int_keys, table_bytes, BuildTable};
+use crate::kernels::filter::BatchFilter;
+use crate::tasks::finalise::Scopes;
+use crate::tasks::output::{OpenError, Output};
+use crate::tasks::scan::combine::RowHashes;
+use crate::tasks::scan::task::Written;
+use crate::transport::spill::Room;
+
+/// What the task needs of its host.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JoinAction {
+    /// Bytes wait for `port`: take them with [`JoinTask::write`].
+    Write { port: u32 },
+    /// The task did work and can do more.
+    Progress,
+    /// The next bytes, or end, of one of [`JoinTask::input_ports`].
+    Input,
+    /// Nothing can be done until the host answers the growth it asks for
+    /// ([`JoinTask::growth`]).
+    Grow,
+    /// Every byte the task sends has been taken.
+    Finished,
+}
+
+pub struct JoinTask {
+    key: KeyPair,
+    batch_rows: usize,
+    build_ports: usize,
+    ports: Vec<Port>,
+    /// Probe batches leave in scopes of their own: producers number theirs alike.
+    scopes: Scopes,
+    build: Build,
+    /// Probe batches decoded and not yet joined: those of the last slot read.
+    probes: VecDeque<OwnedWcolBatch>,
+    probe: Option<Probe>,
+    /// The joined batch lent to the output, which it may stop in and go on in.
+    joined: Option<OwnedWcolBatch>,
+    build_hashes: RowHashes,
+    probe_hashes: RowHashes,
+    filter: Option<BatchFilter>,
+    output: Output,
+    /// What its build rows and table may take, which grows as its host grants it.
+    room: Room,
+    ended: bool,
+    /// Room for a joined batch's column views, kept across batches.
+    views: Vec<WcolColumn<'static>>,
+}
+
+/// An input port's stream.
+enum Port {
+    Waiting,
+    Reading(RowBatchWcsIngress),
+    Ended,
+}
+
+/// The build side: its rows as they arrive, then its table.
+enum Build {
+    Rows(Vec<OwnedWcolBatch>),
+    Table(BuildTable),
+}
+
+/// A probe batch being joined: each row's key and hash, and where its chain walk stopped.
+struct Probe {
+    batch: OwnedWcolBatch,
+    keys: Vec<i64>,
+    /// Each row's hash; `None` for a NULL key, which matches nothing.
+    hashes: Vec<Option<u64>>,
+    row: usize,
+    /// The row's chain position to go on from; `None` before its chain starts.
+    at: Option<u32>,
+}
+
+// A worker thread of the native host may run the task next (`docs/native-host.md`).
+const _: fn() = || {
+    fn assert_send<T: Send>() {}
+    assert_send::<JoinTask>();
+};
+
+impl JoinTask {
+    /// Open `program`, its output ports' slots `slot_bytes` each.
+    pub fn open(program: &JoinProgram, slot_bytes: usize) -> WcolResult<Self> {
+        let JoinKind::Inner = program.kind;
+        let key = program.key()?;
+        let catalog = &program.catalog;
+        let batch_rows = (program.batch_rows as usize).max(1);
+        let output = Output::open(&program.output, catalog, slot_bytes, batch_rows, 0, None)
+            .map_err(|why| match why {
+                OpenError::Combine(why) => WcolError::new(why.class(), format!("{why:?}")),
+                OpenError::Rows(why) => why,
+            })?;
+        let filter = match program.filter.is_empty() {
+            true => None,
+            false => BatchFilter::from_predicates(&program.filter, catalog, batch_rows)?,
+        };
+        if !program.filter.is_empty() && filter.is_none() {
+            return Err("a join's filter the batch kernel does not run".into());
+        }
+        Ok(Self {
+            key,
+            batch_rows,
+            build_ports: program.build_ports as usize,
+            ports: (0..program.input_ports()).map(|_| Port::Waiting).collect(),
+            scopes: Scopes::default(),
+            build: Build::Rows(Vec::new()),
+            probes: VecDeque::new(),
+            probe: None,
+            joined: None,
+            build_hashes: RowHashes::new(&[key.build], catalog)?,
+            probe_hashes: RowHashes::new(&[key.probe], catalog)?,
+            filter,
+            output,
+            room: Room::new(0),
+            ended: false,
+            views: Vec::new(),
+        })
+    }
+
+    /// The ports it reads now: its build side's until each has ended, then its probe side's.
+    pub fn input_ports(&self) -> Range<usize> {
+        match self.build {
+            Build::Rows(_) => 0..self.build_ports,
+            Build::Table(_) => self.build_ports..self.ports.len(),
+        }
+    }
+
+    /// Make one step: output waiting for a port goes first, then a joined batch the output
+    /// stopped in, then the next joined batch.
+    pub fn step(&mut self) -> WcolResult<JoinAction> {
+        if let Some(port) = self.output.pending_port() {
+            return Ok(JoinAction::Write { port });
+        }
+        if self.growth().is_some() {
+            return Ok(JoinAction::Grow);
+        }
+        if self.output.holding() {
+            self.offer(true)?;
+            return Ok(JoinAction::Progress);
+        }
+        if self.ended {
+            return Ok(JoinAction::Finished);
+        }
+        if let Build::Rows(chunks) = &mut self.build {
+            if !ended(&self.ports[..self.build_ports]) {
+                return Ok(JoinAction::Input);
+            }
+            // Room for the rows copied once more and the table over them, before either.
+            let held: usize = chunks.iter().map(OwnedWcolBatch::heap_bytes).sum();
+            let rows: usize = chunks.iter().map(OwnedWcolBatch::row_count).sum();
+            let needs = held.saturating_mul(2).saturating_add(table_bytes(rows));
+            if needs > self.room.bytes() {
+                self.room.ask(needs);
+                return Ok(JoinAction::Grow);
+            }
+            let chunks = mem::take(chunks);
+            let rows = OwnedWcolBatch::concat(&chunks.iter().collect::<Vec<_>>())?;
+            drop(chunks);
+            let table = BuildTable::new(rows, self.key.build, &mut self.build_hashes)?;
+            self.build = Build::Table(table);
+            return Ok(JoinAction::Progress);
+        }
+        if self.probe.is_some() {
+            return self.join_next().map(|()| JoinAction::Progress);
+        }
+        if let Some(batch) = self.probes.pop_front() {
+            self.probe = self.start_probe(batch)?;
+            return Ok(JoinAction::Progress);
+        }
+        if ended(&self.ports[self.build_ports..]) {
+            self.output.end()?;
+            self.ended = true;
+            return Ok(JoinAction::Progress);
+        }
+        Ok(JoinAction::Input)
+    }
+
+    /// The next bytes of input `port`'s stream: its rows, decoded, held for the build or
+    /// queued to probe.
+    pub fn feed(&mut self, port: usize, bytes: &[u8]) -> WcolResult<()> {
+        let state = self
+            .ports
+            .get_mut(port)
+            .ok_or("a join input port it lacks")?;
+        if matches!(state, Port::Waiting) {
+            *state = Port::Reading(RowBatchWcsIngress::new());
+        }
+        let Port::Reading(ingress) = state else {
+            return Err("a join's row frames after their end".into());
+        };
+        ingress.feed(bytes)?;
+        for rows in ingress.take_batches() {
+            self.take_rows(port, rows)?;
+        }
+        Ok(())
+    }
+
+    /// Input `port`'s stream has ended: after its end frame, or with nothing at all, as a
+    /// partition no row reaches sends.
+    pub fn end(&mut self, port: usize) -> WcolResult<()> {
+        let state = self
+            .ports
+            .get_mut(port)
+            .ok_or("a join input port it lacks")?;
+        match mem::replace(state, Port::Ended) {
+            Port::Waiting => Ok(()),
+            Port::Reading(ingress) => ingress.finish_feed(),
+            Port::Ended => Err("a join input ended twice".into()),
+        }
+    }
+
+    /// Write what waits for `port` into `out`: a combine's forwarded rows are read where they
+    /// lie in the joined batch.
+    pub fn write(&mut self, port: u32, out: &mut [u8]) -> WcolResult<Written> {
+        let Self {
+            output,
+            joined,
+            views: room,
+            ..
+        } = self;
+        let mut views = emptied_views(mem::take(room));
+        let written = match (output.needs_rows(port), joined.as_ref()) {
+            (true, Some(joined)) => {
+                let view = joined.view_with(&mut views);
+                output.write(port, out, Some(&view))
+            }
+            _ => output.write(port, out, None),
+        };
+        *room = emptied_views(views);
+        written
+    }
+
+    /// The growth it waits on its host for, encoded: room for its build rows and table, or
+    /// for the rows its output holds.
+    pub fn growth(&self) -> Option<&[u8]> {
+        self.room.asking().or_else(|| self.output.growing())
+    }
+
+    /// The host granted the growth asked for, or refused it, which fails the task.
+    pub fn grown(&mut self, ok: bool) -> WcolResult<()> {
+        match self.room.asking() {
+            Some(_) => Ok(self.room.answer(ok)?),
+            None => self.output.grown(ok),
+        }
+    }
+
+    /// The output ports it writes, as its output stage's.
+    pub fn ports(&self) -> u32 {
+        self.output.ports()
+    }
+
+    /// Hold build `rows` plain, or queue probe `rows`, arrived on `port`.
+    fn take_rows(&mut self, port: usize, mut rows: OwnedWcolBatch) -> WcolResult<()> {
+        let mask = rows.effective_selection_mask();
+        let selected: Vec<usize> = (0..rows.row_count())
+            .filter(|&row| mask.is_selected(row))
+            .collect();
+        if port >= self.build_ports {
+            self.scopes.rescope(port, &mut rows)?;
+            rows.expand_dicts(&[self.key.probe])?;
+            if selected.len() < rows.row_count() {
+                let mut views = Vec::new();
+                let mut kept = OwnedWcolBatch::empty();
+                kept.refill_from(&rows.view_with(&mut views), &selected)?;
+                rows = kept;
+            }
+            self.probes.push_back(rows);
+            return Ok(());
+        }
+        let Build::Rows(chunks) = &mut self.build else {
+            return Err("build rows after the build ended".into());
+        };
+        // Plain, so build rows of every producer's dictionaries share one batch.
+        let mut views = Vec::new();
+        let mut plain = OwnedWcolBatch::empty();
+        plain.refill_resolved(&rows.view_with(&mut views), &selected)?;
+        chunks.push(plain);
+        let held: usize = chunks.iter().map(OwnedWcolBatch::heap_bytes).sum();
+        if held > self.room.bytes() {
+            self.room.ask(held);
+        }
+        Ok(())
+    }
+
+    /// `batch` to probe: each row's key and its hash, a NULL key's none.
+    fn start_probe(&mut self, batch: OwnedWcolBatch) -> WcolResult<Option<Probe>> {
+        if batch.row_count() == 0 {
+            return Ok(None);
+        }
+        let (keys, hashes) = {
+            let mut views = Vec::new();
+            let view = batch.view_with(&mut views);
+            let (keys, present) = int_keys(&view, self.key.probe)?;
+            let rows: Vec<u32> = (0..view.row_count as u32)
+                .filter(|&row| present[row as usize])
+                .collect();
+            let mut hashes = vec![None; view.row_count];
+            for (&row, &hash) in rows.iter().zip(self.probe_hashes.hash(&view, &rows)?) {
+                hashes[row as usize] = Some(hash);
+            }
+            (keys, hashes)
+        };
+        Ok(Some(Probe {
+            batch,
+            keys,
+            hashes,
+            row: 0,
+            at: None,
+        }))
+    }
+
+    /// The next batch of the probe's pairs, at most `batch_rows`, joined and offered to the
+    /// output; the probe is done once every row's chain is.
+    fn join_next(&mut self) -> WcolResult<()> {
+        let (Some(probe), Build::Table(table)) = (self.probe.as_mut(), &self.build) else {
+            return Err("a probe with no table".into());
+        };
+        let (mut probe_rows, mut build_rows) = (Vec::new(), Vec::new());
+        while probe.row < probe.keys.len() && probe_rows.len() < self.batch_rows {
+            let Some(hash) = probe.hashes[probe.row] else {
+                probe.row += 1;
+                continue;
+            };
+            let at = probe.at.unwrap_or_else(|| table.start(hash));
+            match table.next_match(at, hash, probe.keys[probe.row]) {
+                Some((build, after)) => {
+                    probe_rows.push(probe.row);
+                    build_rows.push(build as usize);
+                    probe.at = Some(after);
+                }
+                None => {
+                    probe.row += 1;
+                    probe.at = None;
+                }
+            }
+        }
+        if !probe_rows.is_empty() {
+            let mut views = Vec::new();
+            let mut joined = OwnedWcolBatch::empty();
+            joined.refill_from(&probe.batch.view_with(&mut views), &probe_rows)?;
+            let mut views = Vec::new();
+            let mut build = OwnedWcolBatch::empty();
+            build.refill_from(&table.rows().view_with(&mut views), &build_rows)?;
+            joined.append_columns(build)?;
+            self.joined = Some(joined);
+            self.offer(false)?;
+        }
+        if self.probe.as_ref().is_some_and(|p| p.row >= p.keys.len()) {
+            self.probe = None;
+        }
+        Ok(())
+    }
+
+    /// The joined batch to the output: its rows the filter keeps, which it marks once
+    /// (`resume`: again, by the same mask, where the output stopped in it).
+    fn offer(&mut self, resume: bool) -> WcolResult<()> {
+        let Self {
+            joined,
+            filter,
+            output,
+            views: room,
+            ..
+        } = self;
+        let joined = joined.as_ref().ok_or("no joined batch to offer")?;
+        let mut views = emptied_views(mem::take(room));
+        let view = joined.view_with(&mut views);
+        let offered = match (filter, resume) {
+            (None, false) => output.take(&view, None),
+            (None, true) => output.resume(&view, None),
+            (Some(filter), false) => match filter.select(&view, None) {
+                Ok(selected) => output.take(&view, Some(selected)),
+                Err(why) => Err(why.into()),
+            },
+            (Some(filter), true) => output.resume(&view, Some(filter.mask())),
+        };
+        *room = emptied_views(views);
+        offered
+    }
+}
+
+/// Whether each of `ports` has ended.
+fn ended(ports: &[Port]) -> bool {
+    ports.iter().all(|port| matches!(port, Port::Ended))
+}

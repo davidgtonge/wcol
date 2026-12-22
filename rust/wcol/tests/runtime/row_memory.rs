@@ -1,9 +1,10 @@
-//! Row queries hold no more than their tasks' floors and grants. Built with the counting
-//! allocator (`alloc-track-native`), `run_native` measures each task's heap around its own calls
-//! and fails one whose heap passed what it held (`NativeError::OverHeld`). Each query once
-//! failed so on the hits subset: a scan copied the URLs its PLAIN pages lend with no room for
-//! them, a row finaliser decoded a slot's rows to more than twice the slot and kept its
-//! producers' dictionaries uncounted, and a sort's order and text were not counted.
+//! Row queries, and a grouped step, hold no more than their tasks' floors and grants. Built with
+//! the counting allocator (`alloc-track-native`), `run_native` measures each task's heap around
+//! its own calls and fails one whose heap passed what it held (`NativeError::OverHeld`). Each
+//! query once failed so on the hits subset: a scan copied the URLs its PLAIN pages lend with no
+//! room for them, a row finaliser decoded a slot's rows to more than twice the slot and kept its
+//! producers' dictionaries uncounted, a sort's order and text were not counted, and a merging
+//! finaliser's Parquet sink was not counted.
 
 #[path = "../common/jobs.rs"]
 mod jobs;
@@ -12,7 +13,7 @@ use std::fs::File;
 
 use jobs::hits_subset_path;
 use serde_json::{Map, Value};
-use wcol::native_job::{footer, json_body, plan, run_job_on, task_kind, GraphRun, Out};
+use wcol::native_job::{footer, json_body, plan, run_job, run_job_on, task_kind, GraphRun, Out};
 use wcol::run_native::{run_native, Executor, Order, Source, Threads};
 use wcol_plan::plan::job_plan::PlanRequest;
 use wcol_plan::plan::ExecutionPlan;
@@ -72,6 +73,23 @@ fn run(sql: &str, nodes: u32, executor: Executor) -> Result<String, String> {
     Ok(ran.json)
 }
 
+/// A scan holds the list an IN subquery gives it within its floor: the list compiled, beside
+/// the copy of it the scan compiles, once more than the floor held.
+#[test]
+fn a_scan_holds_an_in_list_within_its_floor() {
+    let sql = "SELECT TraficSourceID, COUNT(*) FROM hits WHERE UserID IN \
+               (SELECT UserID FROM hits WHERE AdvEngineID <> 0 GROUP BY UserID) \
+               GROUP BY TraficSourceID";
+    for (nodes, executor) in [
+        (1, Executor::Single(Order::Tiers)),
+        (4, Executor::Threads(Threads::new(4))),
+    ] {
+        if let Err(why) = run(sql, nodes, executor) {
+            panic!("on {nodes}: {why}");
+        }
+    }
+}
+
 #[test]
 fn row_queries_stay_within_what_their_tasks_hold() {
     let mut failed = Vec::new();
@@ -93,4 +111,42 @@ fn row_queries_stay_within_what_their_tasks_hold() {
         }
     }
     assert!(failed.is_empty(), "{}", failed.join("\n"));
+}
+
+/// A grouped step whose HAVING only its merging finaliser applies writes its groups for the
+/// next step through a Parquet sink, which holds them until a row group is full: its floor
+/// counts the sink as a stream's does. Its table, small enough to spill, leaves no grants that
+/// could hide the sink's rows.
+#[test]
+fn a_merged_step_holds_its_parquet_sink_within_its_floor() {
+    let file = File::open(hits_subset_path()).unwrap();
+    let hints = serde_json::from_str(r#"{"hashReducers":4,"targetGroupBytes":65536}"#).unwrap();
+    let rows = |sql: &str| -> Result<Value, String> {
+        let body = json_body("hits", sql, ROW_CAP, None, &hints);
+        let request = PlanRequest {
+            max_nodes: 1,
+            batch_rows: BATCH_ROWS,
+            body: &body,
+            footers: vec![footer(&file).unwrap()],
+            min_bytes_per_node: None,
+            hash_reducers: None,
+        };
+        let job = plan(&request).map_err(|e| e.to_string())?;
+        let ran = run_job(
+            &[Source::File(&file)],
+            &request,
+            &job,
+            Order::Tiers.into(),
+            None,
+        )
+        .map_err(|e| e.to_string())?;
+        let answer: Value = serde_json::from_str(&ran.json).map_err(|e| e.to_string())?;
+        Ok(answer["rows"].clone())
+    };
+    let every_group = "SELECT COUNT(*) FROM (SELECT WatchID FROM hits GROUP BY WatchID \
+                       HAVING SUM(AdvEngineID) >= 0 AND COUNT(*) > 0) x";
+    assert_eq!(
+        rows(every_group),
+        rows("SELECT COUNT(DISTINCT WatchID) FROM hits")
+    );
 }

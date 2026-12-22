@@ -1040,6 +1040,121 @@ fn row_groups_given_wrongly_are_errors() {
     assert!(matches!(scanner.step(Event::NoMoreRowGroups), Action::Done));
 }
 
+/// Drive `scanner` over `file`'s one row group, reads completed at once, its batches' first
+/// column going to `out`, until it is done or fails. `given` says whether the row group has
+/// been given, so that a scan that goes on after a failure is not given it twice.
+fn drive(
+    scanner: &mut Scanner,
+    file: &file::File,
+    given: &mut bool,
+    out: &mut Rows,
+) -> Result<(), Error> {
+    let mut event = Event::Poll;
+    loop {
+        event = match scanner.step(event) {
+            Action::Read { op, offset, len } => {
+                let buf = scanner.read_buffer(op).expect("a read just asked for");
+                buf.copy_from_slice(&file.bytes[offset as usize..][..len]);
+                Event::Done(op)
+            }
+            Action::NeedRowGroups { .. } if !*given => {
+                *given = true;
+                Event::RowGroups(&[0])
+            }
+            Action::NeedRowGroups { .. } => Event::NoMoreRowGroups,
+            Action::Batch(batch) => {
+                rows::append(out, batch.column(0, 0, 0));
+                Event::Poll
+            }
+            Action::Done => return Ok(()),
+            Action::Failed(error) => return Err(error),
+            Action::Wait => panic!("waiting with every read done"),
+        };
+    }
+}
+
+/// A dictionary too large for its room fails the scan before its page is taken, and the scan
+/// goes on from that page once the room grows ([`Scanner::grow_dictionaries`]). A dictionary
+/// page that decompresses past the size its header gives, which the room was checked against,
+/// is malformed: growing the room leaves that failure as it is.
+#[test]
+fn only_a_dictionary_refused_before_its_page_is_taken_goes_on_with_more_room() {
+    let _watchdog = watchdog();
+    let mut rng = Rng(42);
+    let layouts = [(Physical::ByteArray, false)];
+    let (file, truth) = loop {
+        let truth: Vec<Option<Value>> = (0..1000)
+            .map(|_| Some(support::value(&mut rng, Physical::ByteArray, 20)))
+            .collect();
+        let file = file::file_of(&mut rng, &layouts, vec![truth.clone()], Pages::Random);
+        let chunk = &file.row_groups[0].chunks[0];
+        // A dictionary whose room is its page, not 4 bytes an entry.
+        if chunk.dictionary && chunk.dictionary_room == chunk.dictionary_size {
+            break (file, truth);
+        }
+    };
+    let room = file.row_groups[0].chunks[0].dictionary_room;
+    let config = Config {
+        columns: vec![0],
+        batch_rows: 100,
+        page_bytes: file.page_bytes(),
+        dictionary_bytes: room - 1,
+        string_bytes: file.string_bytes(&[0], 0),
+        window: 2,
+        ahead: 1,
+        read_bytes: 64,
+        gap_bytes: 0,
+        header_bytes: HEADER_BYTES,
+        queued_row_groups: 1,
+    };
+    let refused = |problem| {
+        Err(Error::Column(ColumnError {
+            column: 0,
+            row_group: 0,
+            problem,
+        }))
+    };
+    let too_large = Problem::DictionaryTooLarge {
+        needs: room,
+        free: room - 1,
+    };
+    // Refused, then given the room: every row, as written.
+    let mut scanner = Scanner::new(file.footer.clone(), config.clone()).unwrap();
+    let (mut given, mut out) = (false, rows::empty(Physical::ByteArray));
+    let first = drive(&mut scanner, &file, &mut given, &mut out);
+    assert_eq!(first, refused(too_large));
+    scanner.grow_dictionaries(room).unwrap();
+    assert_eq!(drive(&mut scanner, &file, &mut given, &mut out), Ok(()));
+    let want = rows::expected(Physical::ByteArray, &truth);
+    assert_eq!(first_difference(&out, &want), None);
+    // The dictionary page's header says one byte less than it decompresses to, so its room
+    // passes the check before the page is taken.
+    let start = file.row_groups[0].starts[0] as usize;
+    let column = file.row_groups[0].types[0];
+    let (header, len) = wcol_parquet::page::header(&file.bytes[start..], column)
+        .unwrap()
+        .unwrap();
+    let wcol_parquet::page::Kind::Dictionary { entries } = header.kind else {
+        panic!("{header:?}");
+    };
+    let size = (header.size - 1) as i32;
+    let short = support::dictionary_header(size, header.stored as i32, entries as i32, PLAIN);
+    assert_eq!(short.len(), len, "the header keeps its length");
+    let mut bad = file;
+    bad.bytes[start..start + len].copy_from_slice(&short);
+    let mut scanner = Scanner::new(bad.footer.clone(), config).unwrap();
+    let (mut given, mut out) = (false, rows::empty(Physical::ByteArray));
+    let malformed = Problem::Malformed(wcol_parquet::Malformed::PageSize);
+    let first = drive(&mut scanner, &bad, &mut given, &mut out);
+    assert_eq!(first, refused(malformed));
+    scanner.grow_dictionaries(2 * room).unwrap();
+    let again = scanner.step(Event::Poll);
+    assert!(
+        matches!(again, Action::Failed(e) if Err(e) == first),
+        "{again:?}"
+    );
+}
+
 /// A column's fused predicates keep exactly the rows that pass all of them, however its pages
 /// are encoded, whether or not its values are kept, and beside a string column that may end
 /// batches early. Several predicates on one column are one conjunction, which every page

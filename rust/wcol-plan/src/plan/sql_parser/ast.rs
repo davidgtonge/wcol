@@ -1,6 +1,7 @@
 //! Syntax tree of the hand-written SQL subset.
 
 use std::borrow::Cow;
+use std::cell::OnceCell;
 
 /// A SELECT over `From`: a table's name in the query the planner plans, or a [`Scope`] in a
 /// query as written, which [`super::inline`] makes a query of one table.
@@ -143,6 +144,25 @@ pub struct OrderItem<'a> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Ident<'a>(pub &'a str);
+
+/// Names the rewrites make up (`#g0`, `#w0`, `#0`), kept beside the SQL so that a syntax tree
+/// borrows them as it borrows the SQL: a list of cells, as a name handed out must stay put
+/// while the next is added.
+#[derive(Default)]
+pub struct Names {
+    name: OnceCell<Box<str>>,
+    rest: OnceCell<Box<Names>>,
+}
+
+impl Names {
+    /// `name`, kept as long as these names are.
+    pub(super) fn add(&self, name: String) -> Ident<'_> {
+        if self.name.get().is_some() {
+            return self.rest.get_or_init(Box::default).add(name);
+        }
+        Ident(self.name.get_or_init(|| name.into()))
+    }
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Expr<'a> {

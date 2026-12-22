@@ -26,6 +26,20 @@ pub enum Shape {
         project: Option<Vec<u32>>,
         sink: Sink,
     },
+    /// Rows whose windows all partition by the exchange's keys, at least one column: the scans
+    /// send each row by its keys' hash ([`RowSend::Hash`](wcol_exec::tasks::scan::program::RowSend),
+    /// a rows [`Exchange`]) to the window task of its partition, each computing the windows
+    /// over the whole partitions it holds and, under a LIMIT, keeping its first `skip + fetch`
+    /// rows; one root then sorts, limits, projects and sends them to `sink`, as
+    /// [`Shape::Rows`]'s does. Native only.
+    HashWindows {
+        partitioning: Partitioning,
+        windows: Vec<Window>,
+        sort: Vec<SortKey>,
+        limit: Option<Limit>,
+        project: Option<Vec<u32>>,
+        sink: Sink,
+    },
     /// A sorted export without LIMIT or OFFSET on two or more nodes: the scans split their rows
     /// by `sort` at `splits`, and each of `splits.len() + 1` range workers sorts its range,
     /// projects it and writes it.
@@ -37,14 +51,31 @@ pub enum Shape {
     },
     /// The scans combine, and send their partials to one finaliser.
     Gather(Merge),
-    /// The scans combine, and partition their partials by `keys` over `partitions` reducers,
-    /// at least two (one reducer's aggregate is a gather), which a finaliser, or one for each
-    /// partition's shard of an export, merges.
+    /// The scans combine, and partition their partials through a partials [`Exchange`] over
+    /// at least two reducers (one reducer's aggregate is a gather), which a finaliser, or one
+    /// for each partition's shard of an export, merges.
     Hash {
-        keys: HashKeys,
-        partitions: u32,
+        partitioning: Partitioning,
         merge: Merge,
     },
+}
+
+impl Shape {
+    /// The hash exchange after the scans, if the shape has one: a partials exchange to an
+    /// aggregate's reducers, or a rows exchange to window tasks.
+    pub fn exchange(&self) -> Option<Exchange> {
+        let (partitioning, payload) = match self {
+            Self::Hash { partitioning, .. } => (partitioning, Payload::Partials),
+            Self::HashWindows { partitioning, .. } => (partitioning, Payload::Rows),
+            Self::Parts { .. } | Self::Rows { .. } | Self::RangeSort { .. } | Self::Gather(_) => {
+                return None
+            }
+        };
+        Some(Exchange {
+            partitioning: partitioning.clone(),
+            payload,
+        })
+    }
 }
 
 /// What a hash exchange partitions an aggregate's partials by.
@@ -328,7 +359,7 @@ pub(super) fn plan_shape(
                 limit,
                 sink,
             };
-            let hash = hash_exchange_for(
+            let hash = aggregate_exchange(
                 plan,
                 &config.hash_aggregate,
                 estimated_groups,
@@ -337,9 +368,8 @@ pub(super) fn plan_shape(
                 merge.shards(),
             )?;
             return Ok(match hash {
-                Some((keys, partitions)) => Shape::Hash {
-                    keys,
-                    partitions,
+                Some(partitioning) => Shape::Hash {
+                    partitioning,
                     merge,
                 },
                 None => Shape::Gather(merge),
@@ -347,6 +377,19 @@ pub(super) fn plan_shape(
         }
         Body::Rows { project, windows } => (project.clone(), windows.clone()),
     };
+    let row_bytes = window_row_bytes(plan.columns.len(), windows.len());
+    if let Some(partitioning) =
+        window_exchange_for(&windows, source_rows, row_bytes, config, metadata)?
+    {
+        return Ok(Shape::HashWindows {
+            partitioning,
+            windows,
+            sort,
+            limit,
+            project,
+            sink,
+        });
+    }
     // One root computes a window over every row: no scan or range holds them all.
     let (Sink::Parquet { row_group_rows }, true) = (sink, windows.is_empty()) else {
         return Ok(Shape::Rows {

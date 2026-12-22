@@ -20,7 +20,7 @@ use wcol_aggregate::stream::{StreamError, StreamState};
 use wcol_aggregate::{Config, ConfigError, Limit};
 
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
-use wcol_data::{RowBatchWcsIngress, DECODED_PER_FRAME_BYTE};
+use wcol_data::{OwnedWcolBatch, RowBatchWcsIngress, DECODED_PER_FRAME_BYTE};
 
 use super::coordinator::CoordinatorStep;
 use super::tail::{Ended, Tail};
@@ -106,13 +106,13 @@ pub fn config(
 /// Everything a finaliser of `program` holds before it runs, the floor a host reserves, with
 /// its pool's slots, one per input and one output: a merge's as a reducer's on a host whose
 /// runs take `parts` ([`reduce::task_bytes`]) and one frame's final values
-/// ([`values::frame_bytes`]), all a merge with no sort holds of them; a stream's the slots, as
-/// each frame is read where it lies in its slot; rows' the slots and the rows they decode
-/// ([`rows_held_bytes`]); and a stream's or rows' sink ([`sink_held_bytes`]). A host whose
-/// slots cut frames adds up to a frame a port: the carry allocated the first time a slot's end
-/// cuts one. Native slots hold whole frames.
-/// A merge's row tail allocates on top of this. The final values of a merge that sorts hold
-/// groups past a frame: under a limit, room for them but for their text is in the floor
+/// ([`values::frame_bytes`]), all a merge with no sort holds of them, and its Parquet sink
+/// ([`merge_sink_bytes`]); a stream's the slots, as each frame is read where it lies in its
+/// slot; rows' the slots and the rows they decode ([`rows_held_bytes`]); and a stream's or
+/// rows' sink ([`sink_held_bytes`]). A host whose slots cut frames adds up to a frame a port:
+/// the carry allocated the first time a slot's end cuts one. Native slots hold whole frames.
+/// A merge's client JSON text allocates on top of this. The final values of a merge that sorts
+/// hold groups past a frame: under a limit, room for them but for their text is in the floor
 /// ([`values::sort_room`]); their text, and every group a sort without a limit holds, grow
 /// that room by grants ([`Merge::offer`]). A stream's final values are bounded by a frame.
 pub fn task_bytes(
@@ -127,11 +127,13 @@ pub fn task_bytes(
             let config = config(program, spill_target, budget_share)?;
             let (schema, computed) = (config.schema.output(), program.computed.len());
             let (order, _) = GroupOrder::split(&program.steps).map_err(FinaliseError::tail)?;
-            let room = values::sort_room(schema, computed, &order).ok_or(too_large.clone())?;
+            let values = values::sort_room(schema, computed, &order)
+                .and_then(|room| room.checked_add(values::frame_bytes(schema, computed)))
+                .ok_or(too_large.clone())?;
             reduce::task_bytes(&config, slots, parts)
                 .map_err(|e| FinaliseError::Unsupported(Unsupported::Config(e)))?
-                .checked_add(values::frame_bytes(schema, computed))
-                .and_then(|bytes| bytes.checked_add(room))
+                .checked_add(values)
+                .and_then(|bytes| bytes.checked_add(merge_sink_bytes(program, values)?))
                 .ok_or(too_large)
         }
         FinaliseInput::Stream | FinaliseInput::Rows => {
@@ -164,6 +166,18 @@ fn rows_held_bytes(slots: Slots) -> Option<usize> {
 /// The most a slot's row frames decode to ([`DECODED_PER_FRAME_BYTE`]).
 fn decoded_bytes(slots: Slots) -> Option<usize> {
     slots.input.checked_mul(DECODED_PER_FRAME_BYTE)
+}
+
+/// What a merge's Parquet sink holds past [`SINK_BYTES`], given batches of its final values,
+/// at most `values` bytes each ([`parquet_sink_bytes`]): it holds its rows until a row group
+/// is full, which the merge's table does not bound.
+fn merge_sink_bytes(program: &FinaliseProgram, values: usize) -> Option<usize> {
+    let parquet = |step: &CoordinatorStep| matches!(step, CoordinatorStep::Parquet { .. });
+    if program.steps.iter().any(parquet) {
+        parquet_sink_bytes(values)
+    } else {
+        Some(0)
+    }
 }
 
 /// What a stream's or rows' sink holds past [`SINK_BYTES`]: a Parquet sink's held rows, given
@@ -213,15 +227,35 @@ pub(crate) struct Stream {
 pub(crate) struct Rows {
     ports: Vec<RowPort>,
     room: Room,
-    /// The (port, scope) the last rows arrived in, and the scope they left in. Producers number
-    /// their scopes from their own row groups, so two can send the same scope with different
-    /// dictionaries: rows leave in a fresh scope each time the (port, scope) they arrive in
-    /// changes. The output stream and its reader keep only the current scope's dictionaries
-    /// (`RowBatchWcsEgress`), so a (port, scope) that returns starts over either way, and a
-    /// fresh scope needs no table of those seen.
-    scope: Option<((usize, u32), u32)>,
+    scopes: Scopes,
     /// Bytes the decoders of ended ports copied.
     copied: u64,
+}
+
+/// The scope rows from several producers leave in. Producers number their scopes from their
+/// own row groups, so two can send the same scope with different dictionaries: rows leave in a
+/// fresh scope each time the (port, scope) they arrive in changes. An output stream and its
+/// reader keep only the current scope's dictionaries (`RowBatchWcsEgress`), so a (port, scope)
+/// that returns starts over either way, and a fresh scope needs no table of those seen.
+#[derive(Default)]
+pub(crate) struct Scopes {
+    /// The (port, scope) the last rows arrived in, and the scope they left in.
+    last: Option<((usize, u32), u32)>,
+}
+
+impl Scopes {
+    /// Give `rows`, arrived on `port`, the scope they leave in.
+    pub(crate) fn rescope(&mut self, port: usize, rows: &mut OwnedWcolBatch) -> Result<(), String> {
+        let arrived = (port, rows.dict_scope());
+        let left = match self.last {
+            Some((from, left)) if from == arrived => left,
+            Some((_, left)) => left.checked_add(1).ok_or("more scopes than a u32 holds")?,
+            None => 0,
+        };
+        self.last = Some((arrived, left));
+        rows.rescope(left);
+        Ok(())
+    }
 }
 
 enum RowPort {
@@ -320,7 +354,7 @@ impl FinaliseTask {
             FinaliseInput::Rows => Input::Rows(Rows {
                 ports: (0..input_ports).map(|_| RowPort::Waiting).collect(),
                 room: Room::new(0),
-                scope: None,
+                scopes: Scopes::default(),
                 copied: 0,
             }),
         };
@@ -415,7 +449,10 @@ impl Stream {
             stream::StreamStatus::FrameReady(frame) => {
                 if frame.kind == stream::FrameKind::Partial {
                     let payload = stream::payload(&self.stream, frame);
-                    self.values.push(payload).map_err(FinaliseError::Values)?;
+                    let origin = stream::origin(&self.stream);
+                    self.values
+                        .push(payload, origin)
+                        .map_err(FinaliseError::Values)?;
                     send_streamed(&mut self.values, tail)?;
                 }
                 stream::consume(&mut self.stream, frame);
@@ -492,7 +529,7 @@ impl Rows {
         bytes: &[u8],
         tail: &mut Tail,
     ) -> Result<(), FinaliseError> {
-        let Self { ports, scope, .. } = self;
+        let Self { ports, scopes, .. } = self;
         let state = &mut ports[port];
         if matches!(state, RowPort::Waiting) {
             *state = RowPort::Reading(RowBatchWcsIngress::new());
@@ -503,16 +540,9 @@ impl Rows {
         // Each frame is read where it lies in the slot; one after the end frame fails.
         ingress.feed(bytes).map_err(FinaliseError::Rows)?;
         for mut rows in ingress.take_batches() {
-            let arrived = (port, rows.dict_scope());
-            let left = match *scope {
-                Some((from, left)) if from == arrived => left,
-                Some((_, left)) => left
-                    .checked_add(1)
-                    .ok_or_else(|| FinaliseError::Rows("more scopes than a u32 holds".into()))?,
-                None => 0,
-            };
-            *scope = Some((arrived, left));
-            rows.rescope(left);
+            scopes
+                .rescope(port, &mut rows)
+                .map_err(|why| FinaliseError::Rows(why.into()))?;
             tail.push(rows)?;
         }
         self.ask(tail);

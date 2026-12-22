@@ -274,7 +274,7 @@ pub struct Window {
 }
 
 impl Window {
-    /// The columns it reads: its partition's, its order's and its aggregate's.
+    /// The columns it reads: its partition's, its order's and its argument's.
     pub fn inputs(&self) -> impl Iterator<Item = u32> + '_ {
         let ordered = self.order.iter().filter_map(|key| match key.target {
             SortTarget::Column(column) => Some(column),
@@ -282,6 +282,7 @@ impl Window {
         });
         let aggregated = match self.function {
             WindowFunction::Aggregate { column, .. } => column,
+            WindowFunction::Shift { column, .. } => Some(column),
             _ => None,
         };
         self.partition
@@ -304,18 +305,35 @@ pub enum WindowFunction {
         column: Option<u32>,
         frame: Frame,
     },
+    /// `column`'s value at the row `by` places on in its partition, in the window's order,
+    /// NULL past the partition: LAG's `by` is negative, LEAD's positive.
+    Shift {
+        column: u32,
+        by: i64,
+    },
 }
 
-/// Where a row's frame ends. Each starts at its partition's first row.
+/// The rows of a row's partition its frame holds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Frame {
-    /// At the partition's last row: a window without ORDER BY.
-    Partition,
-    /// At the row's last peer: ORDER BY's default, `RANGE BETWEEN UNBOUNDED PRECEDING AND
-    /// CURRENT ROW`.
+    /// From the partition's first row to the row's last peer: ORDER BY's default, `RANGE
+    /// BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW`.
     Peers,
-    /// At the row: `ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW`.
-    Row,
+    /// `ROWS BETWEEN start AND end`: each bound the row this many places on from the row,
+    /// back where negative, or the partition's edge without one (UNBOUNDED). Without ORDER BY a
+    /// window's frame is its partition: both unbounded.
+    Rows {
+        start: Option<i64>,
+        end: Option<i64>,
+    },
+}
+
+impl Frame {
+    /// The whole partition.
+    pub const PARTITION: Self = Self::Rows {
+        start: None,
+        end: None,
+    };
 }
 
 /// Scan work one scan claims at run time: row groups whose fetches serve no other unit.

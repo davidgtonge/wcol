@@ -350,7 +350,7 @@ fn a_q32_row_is_28_bytes_and_opens_to_its_states() {
     let len = frame::close_raw(&mut out, &s, room, held, 9);
     assert_eq!(len, crate::stream::HEADER_BYTES + bytes(n));
     let payload = &out[crate::stream::HEADER_BYTES..len];
-    let header = frame::open(payload, &s).unwrap();
+    let header = frame::open(payload, &s, frame::Origin::Outside).unwrap();
     assert_eq!((header.rows, header.passed_rows), (n, 9));
     assert!(header.sketches(payload).is_empty());
     let rw = s.row_words();
@@ -374,5 +374,8 @@ fn a_q32_row_is_28_bytes_and_opens_to_its_states() {
     let mut bad = payload.to_vec();
     let at = bad.len() - shape.bytes(3, n) + 3;
     bad[at] = NONE;
-    assert_eq!(frame::open(&bad, &s), Err(DecodeError::Inputs));
+    assert_eq!(
+        frame::open(&bad, &s, frame::Origin::Outside),
+        Err(DecodeError::Inputs)
+    );
 }

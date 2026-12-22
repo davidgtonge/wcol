@@ -20,10 +20,11 @@ pub(super) struct Parser<'a> {
     nodes: u16,
     /// Nested queries closed so far, each [`Subquery::id`] the count before it.
     subqueries: usize,
+    names: &'a Names,
 }
 
 impl<'a> Parser<'a> {
-    pub(super) fn new(input: &'a str) -> PResult<Self> {
+    pub(super) fn new(input: &'a str, names: &'a Names) -> PResult<Self> {
         if input.len() > MAX_SQL_BYTES {
             return Err(ParseError {
                 msg: "sql is longer than 64 KiB",
@@ -38,6 +39,7 @@ impl<'a> Parser<'a> {
             depth: 0,
             nodes: 0,
             subqueries: 0,
+            names,
         })
     }
 
@@ -114,7 +116,9 @@ impl<'a> Parser<'a> {
                 break;
             }
         }
-        super::split::split(query, || self.close())
+        let names = self.names;
+        let query = super::split::split(query, names, || self.close())?;
+        super::lift::lift(query, names, || self.close())
     }
 
     /// `select [INTERSECT select ...]`.

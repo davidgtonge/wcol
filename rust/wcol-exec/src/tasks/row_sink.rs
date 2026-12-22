@@ -1,9 +1,9 @@
-//! Where a task's rows go: row frames for the coordinator, row frames by range, Parquet
-//! bytes, client JSON (a root on the coordinator's slot), or a resident k-means (the `kmeans`
+//! Where a task's rows go: row frames for the coordinator, row frames by range or by key hash,
+//! Parquet bytes, client JSON (a root on the coordinator's slot), or a resident k-means (the `kmeans`
 //! feature). The scan task's row output and the finaliser's row tail both write through it,
 //! so both write the same bytes for the same rows.
 
-use crate::kernels::range::{split_owned_batch, RangePartitionPlan};
+use crate::kernels::range::{split_owned_batch, split_rows, RangePartitionPlan};
 #[cfg(feature = "coordinator")]
 use crate::tasks::finalise::json::{JsonSink, ResultColumn};
 use crate::tasks::row_sink::partitioned::PartitionedParquetEncode;
@@ -13,6 +13,7 @@ use wcol_data::OwnedWcolBatch;
 use wcol_data::RowBatchWcsEgress;
 use wcol_parquet::{sink_columns, ParquetEncode, ParquetEncodeConfig, ParquetSinkColumn};
 
+use crate::tasks::scan::combine::{route, RowHashes};
 use crate::tasks::scan::program::RowSend;
 
 /// What a sink, and the task writing rows through it, keep besides the rows: the egress's
@@ -43,7 +44,13 @@ pub(crate) enum RowSink {
     /// nothing, not even its end: its port just finishes.
     Ranges {
         plan: RangePartitionPlan,
-        ports: Vec<RangePort>,
+        ports: Vec<PartPort>,
+    },
+    /// Row frames tagged with their partition, one port per partition: a row goes to the one
+    /// its key hashes to ([`route`]). A partition no row reaches sends nothing, as a range.
+    Hash {
+        hashes: Box<RowHashes>,
+        ports: Vec<PartPort>,
     },
     /// Parquet bytes on port 0: one file, or `partitioned.rs`'s frames for several.
     Parquet {
@@ -61,7 +68,8 @@ pub(crate) enum RowSink {
     Resident(Box<crate::tasks::iterative::ResidentExec>),
 }
 
-pub(crate) struct RangePort {
+/// A port of rows split by range or hash: its egress, and whether a row has reached it.
+pub(crate) struct PartPort {
     egress: RowBatchWcsEgress,
     opened: bool,
 }
@@ -158,14 +166,13 @@ impl RowSink {
                 let plan = RangePartitionPlan::new(keys.clone(), partitions, splits)?;
                 Self::Ranges {
                     plan,
-                    ports: (0..partitions)
-                        .map(|_| RangePort {
-                            egress: RowBatchWcsEgress::with_frame_bytes(slot_bytes),
-                            opened: false,
-                        })
-                        .collect(),
+                    ports: part_ports(partitions, slot_bytes),
                 }
             }
+            RowSend::Hash { keys, partitions } => Self::Hash {
+                hashes: Box::new(RowHashes::new(keys, catalog)?),
+                ports: part_ports(*partitions, slot_bytes),
+            },
             RowSend::Parquet {
                 row_group_rows,
                 partition_columns,
@@ -198,7 +205,7 @@ impl RowSink {
 
     pub(crate) fn ports(&self) -> u32 {
         match self {
-            Self::Ranges { ports, .. } => ports.len() as u32,
+            Self::Ranges { ports, .. } | Self::Hash { ports, .. } => ports.len() as u32,
             Self::Coordinator(_) | Self::Parquet { .. } => 1,
             #[cfg(feature = "coordinator")]
             Self::Json(_) => 1,
@@ -219,6 +226,8 @@ impl RowSink {
             #[cfg(feature = "coordinator")]
             Self::Json(_) => 1,
             Self::Ranges { .. } => 2,
+            // And its keys written to hash them.
+            Self::Hash { .. } => 3,
             Self::Parquet { .. } => 6,
         }
     }
@@ -226,17 +235,17 @@ impl RowSink {
     pub(crate) fn push(&mut self, batch: OwnedWcolBatch) -> WcolResult<()> {
         match self {
             Self::Coordinator(egress) => egress.push_batch(batch),
-            Self::Ranges { plan, ports } => {
-                for (part, (rows, port)) in split_owned_batch(plan, &batch)?
-                    .into_iter()
-                    .zip(ports.iter_mut())
-                    .enumerate()
-                {
-                    if rows.row_count() == 0 {
-                        continue;
+            Self::Ranges { plan, ports } => push_parts(ports, split_owned_batch(plan, &batch)?),
+            // A key's rows are spread over every scan's row groups, so a part's dictionary
+            // ids are few of its entries: sent plain until the whole dictionary pays, as the
+            // coordinator's rows are, not as each part's own chunk of entries.
+            Self::Hash { hashes, ports } => {
+                let parts = split_by_hash(hashes, ports.len(), &batch)?;
+                for (rows, port) in parts.into_iter().zip(ports.iter_mut()) {
+                    if rows.row_count() > 0 {
+                        port.egress.push_batch(rows)?;
+                        port.opened = true;
                     }
-                    port.egress.push_batch_partition(rows, part as u32)?;
-                    port.opened = true;
                 }
                 Ok(())
             }
@@ -258,7 +267,7 @@ impl RowSink {
     pub(crate) fn end(&mut self) -> WcolResult<()> {
         match self {
             Self::Coordinator(egress) => egress.push_end(),
-            Self::Ranges { ports, .. } => {
+            Self::Ranges { ports, .. } | Self::Hash { ports, .. } => {
                 for (part, port) in ports.iter_mut().enumerate() {
                     if port.opened {
                         port.egress.push_end_partition(part as u32)?;
@@ -285,7 +294,7 @@ impl RowSink {
     pub(crate) fn pending_port(&self) -> Option<u32> {
         match self {
             Self::Coordinator(egress) => egress.has_pending_output().then_some(0),
-            Self::Ranges { ports, .. } => ports
+            Self::Ranges { ports, .. } | Self::Hash { ports, .. } => ports
                 .iter()
                 .position(|port| port.egress.has_pending_output())
                 .map(|port| port as u32),
@@ -300,7 +309,9 @@ impl RowSink {
     pub(crate) fn write(&mut self, port: u32, out: &mut [u8]) -> WcolResult<usize> {
         match self {
             Self::Coordinator(egress) if port == 0 => egress.poll_write(out),
-            Self::Ranges { ports, .. } if (port as usize) < ports.len() => {
+            Self::Ranges { ports, .. } | Self::Hash { ports, .. }
+                if (port as usize) < ports.len() =>
+            {
                 ports[port as usize].egress.poll_write(out)
             }
             Self::Parquet { bytes, sent, .. } if port == 0 => {
@@ -320,13 +331,61 @@ impl RowSink {
     }
 }
 
+/// `partitions` ports of row frames, each at most a `slot_bytes` slot, none reached yet.
+fn part_ports(partitions: u32, slot_bytes: usize) -> Vec<PartPort> {
+    (0..partitions)
+        .map(|_| PartPort {
+            egress: RowBatchWcsEgress::with_frame_bytes(slot_bytes),
+            opened: false,
+        })
+        .collect()
+}
+
+/// Send each of `parts` on its port, tagged with its partition: none of an empty part.
+fn push_parts(ports: &mut [PartPort], parts: Vec<OwnedWcolBatch>) -> WcolResult<()> {
+    for (part, (rows, port)) in parts.into_iter().zip(ports.iter_mut()).enumerate() {
+        if rows.row_count() == 0 {
+            continue;
+        }
+        port.egress.push_batch_partition(rows, part as u32)?;
+        port.opened = true;
+    }
+    Ok(())
+}
+
+/// `batch`'s selected rows split over `partitions` by their keys' hashes: one batch each.
+fn split_by_hash(
+    hashes: &mut RowHashes,
+    partitions: usize,
+    batch: &OwnedWcolBatch,
+) -> WcolResult<Vec<OwnedWcolBatch>> {
+    let mut staging = vec![Vec::new(); partitions];
+    let mask = batch.effective_selection_mask();
+    let rows: Vec<u32> = (0..batch.row_count())
+        .filter(|&row| mask.is_selected(row))
+        .map(|row| row as u32)
+        .collect();
+    if rows.is_empty() {
+        return Ok(split_rows(batch, staging)?);
+    }
+    let mut columns = Vec::new();
+    let view = batch.view_with(&mut columns);
+    for (&row, &hash) in rows.iter().zip(hashes.hash(&view, &rows)?) {
+        staging[route(hash, partitions as u32) as usize].push(row as usize);
+    }
+    Ok(split_rows(batch, staging)?)
+}
+
 #[cfg(feature = "kmeans")]
 impl RowSink {
     /// The resident k-means the rows load into, if they stay here.
     pub(crate) fn resident(&self) -> Option<&crate::tasks::iterative::ResidentExec> {
         match self {
             Self::Resident(resident) => Some(resident),
-            Self::Coordinator(_) | Self::Ranges { .. } | Self::Parquet { .. } => None,
+            Self::Coordinator(_)
+            | Self::Ranges { .. }
+            | Self::Hash { .. }
+            | Self::Parquet { .. } => None,
             #[cfg(feature = "coordinator")]
             Self::Json(_) => None,
         }
@@ -335,7 +394,10 @@ impl RowSink {
     pub(crate) fn resident_mut(&mut self) -> Option<&mut crate::tasks::iterative::ResidentExec> {
         match self {
             Self::Resident(resident) => Some(resident),
-            Self::Coordinator(_) | Self::Ranges { .. } | Self::Parquet { .. } => None,
+            Self::Coordinator(_)
+            | Self::Ranges { .. }
+            | Self::Hash { .. }
+            | Self::Parquet { .. } => None,
             #[cfg(feature = "coordinator")]
             Self::Json(_) => None,
         }

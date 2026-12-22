@@ -918,6 +918,22 @@ impl Scanner {
         self.rows.is_some() || self.plans.iter().any(|plan| !plan.preds.is_empty())
     }
 
+    /// Give the row group's dictionaries `bytes` of room in all, at least what they have. A
+    /// scan that failed for a dictionary too large for its room ([`Problem::DictionaryTooLarge`])
+    /// goes on: the column took nothing of the dictionary's page, and loads it again.
+    pub fn grow_dictionaries(&mut self, bytes: usize) -> Result<(), Error> {
+        self.dictionaries.grow(bytes)?;
+        self.config.dictionary_bytes = self.config.dictionary_bytes.max(bytes);
+        if let Some(Error::Column(ColumnError {
+            problem: Problem::DictionaryTooLarge { .. },
+            ..
+        })) = self.failed
+        {
+            self.failed = None;
+        }
+        Ok(())
+    }
+
     /// Encoding-level kernel coverage for this scan so far.
     pub fn counters(&self) -> Counters {
         self.counters

@@ -12,6 +12,7 @@ fn reads() -> Reads {
         window: 8,
         read_bytes: 2 << 20,
         gap_bytes: 128 << 10,
+        buffers: 1,
     }
 }
 
@@ -101,6 +102,7 @@ fn a_sized_scan_is_the_footers_budgets_and_the_reads_its_chunks_need() {
             window: 2,
             read_bytes: 2000,
             gap_bytes: 128 << 10,
+            reads: 2,
         }
     );
     let config = scan_config(&scan, 2, 1024);
@@ -110,6 +112,28 @@ fn a_sized_scan_is_the_footers_budgets_and_the_reads_its_chunks_need() {
         (2, 1, 2)
     );
     assert_eq!(config.header_bytes, HEADER_BYTES);
+}
+
+/// A scan that asks for more buffers than its window holds reads gets the same bytes split
+/// between them: a buffer for each of its columns and its reads ahead.
+#[test]
+fn a_scan_splits_its_window_into_the_buffers_it_asks_for() {
+    let footer = groups_footer(&two_row_groups(), None, &catalog()).unwrap();
+    let sized = |buffers| {
+        let reads = Reads { buffers, ..reads() };
+        let scan = size_scan(&footer, reads, 1024, Dictionaries::Lent, SCAN_BYTES_LIMIT).unwrap();
+        let config = scan_config(&scan, 2, 1024);
+        (
+            scan.window,
+            scan.read_bytes,
+            config.ahead,
+            config.queued_row_groups,
+        )
+    };
+    // Two reads of 2000 bytes, as two buffers or as four of 1000; either reads one ahead and
+    // queues two row groups.
+    assert_eq!(sized(2), (2, 2000, 1, 2));
+    assert_eq!(sized(4), (4, 1000, 1, 2));
 }
 
 #[test]
@@ -255,6 +279,32 @@ fn share_what_the_limit_leaves(held: Dictionaries) {
     let before = bytes(&fixed);
     assert_eq!(sized(before), Err(too_large(before)));
     assert_eq!(sized(before - 1), Err(too_large(before - 1)));
+}
+
+/// A footer bounds a dictionary by what its page could decompress to. However much room a
+/// scan has, it reserves its dictionaries only what they likely need, and its pages their bound.
+#[test]
+fn a_scan_reserves_its_dictionaries_what_they_likely_need() {
+    let mut groups = two_row_groups();
+    for (at, chunk) in groups
+        .iter_mut()
+        .flat_map(|group| &mut group.chunks)
+        .enumerate()
+    {
+        chunk.offset = (at as u64 + 1) * (64 << 20);
+        chunk.length = 32 << 20;
+        chunk.uncompressed = 64 << 20;
+        chunk.dictionary_bytes = chunk.dictionary_bytes.map(|_| 16 << 20);
+    }
+    let footer = groups_footer(&groups, None, &catalog()).unwrap();
+    let scan = size_scan(&footer, reads(), 1024, Dictionaries::Lent, usize::MAX).unwrap();
+    let bounds = bounds(&footer, reads()).unwrap();
+    let page = LIKELY_PAGE_BYTES as u64;
+    assert!(bounds.dictionary_bytes > page);
+    assert_eq!(
+        (scan.page_bytes, scan.dictionary_bytes),
+        (bounds.page_bytes, page)
+    );
 }
 
 /// A footer bounds a page by its whole chunk, far past what a writer puts in one. Under a

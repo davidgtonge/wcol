@@ -59,7 +59,8 @@ fn window_column(columns: &[PlainCol], rows: &[usize], window: &Window) -> Resul
         WindowFunction::Aggregate {
             column: Some(column),
             ..
-        } => Some(&columns[slot(column)?]),
+        }
+        | WindowFunction::Shift { column, .. } => Some(&columns[slot(column)?]),
         _ => None,
     };
     let mut values = Values::of(window.function, arg, rows.len())?;
@@ -78,9 +79,9 @@ fn window_column(columns: &[PlainCol], rows: &[usize], window: &Window) -> Resul
                 .take_while(|&&at| tied(&partition, first, at))
                 .count();
         // The current row's peers are `peer_start..peer_end`, the `peers`th of them; the frame
-        // has taken the rows before `taken`.
+        // holds the rows `taken`.
         let (mut peer_start, mut peer_end, mut peers) = (start, start, 0);
-        let (mut taken, mut frame) = (start, Sum::default());
+        let (mut taken, mut frame) = (start..start, Sum::default());
         for k in start..end {
             if k == peer_end {
                 (peer_start, peers) = (k, peers + 1);
@@ -96,20 +97,44 @@ fn window_column(columns: &[PlainCol], rows: &[usize], window: &Window) -> Resul
                 WindowFunction::Rank => values.set_int(at, peer_start - start + 1),
                 WindowFunction::DenseRank => values.set_int(at, peers),
                 WindowFunction::Aggregate {
-                    kind, frame: ends, ..
+                    kind,
+                    frame: bounds,
+                    ..
                 } => {
-                    // Every frame starts at the partition's first row, and ends no earlier
-                    // than the last row's did: each row adds to the frame once.
-                    let frame_end = match ends {
-                        Frame::Partition => end,
-                        Frame::Peers => peer_end,
-                        Frame::Row => k + 1,
+                    // A frame starts and ends no earlier than the last row's did: each row
+                    // joins the frame once and leaves it at most once.
+                    let place = |bound: Option<i64>, edge: usize, past: i64| {
+                        bound.map_or(edge, |by| {
+                            (k as i64 + by + past).clamp(start as i64, end as i64) as usize
+                        })
                     };
-                    for &row in &sorted[taken..frame_end] {
+                    let (first, last) = match bounds {
+                        Frame::Peers => (start, peer_end),
+                        Frame::Rows {
+                            start: from,
+                            end: to,
+                        } => {
+                            let first = place(from, start, 0);
+                            (first, place(to, end, 1).max(first))
+                        }
+                    };
+                    for &row in &sorted[taken.end..last] {
                         frame.add(arg, rows[row]);
                     }
-                    taken = frame_end;
+                    for &row in &sorted[taken.start..first] {
+                        frame.remove(arg, rows[row]);
+                    }
+                    taken = first..last;
                     values.set_aggregate(at, kind, &frame);
+                }
+                WindowFunction::Shift { by, .. } => {
+                    let to = (k as i64)
+                        .checked_add(by)
+                        .and_then(|to| usize::try_from(to).ok());
+                    if let (Some(to), Some(arg)) = (to.filter(|to| (start..end).contains(to)), arg)
+                    {
+                        values.copy(at, arg, rows[sorted[to]]);
+                    }
                 }
             }
         }
@@ -143,10 +168,28 @@ impl Sum {
             ColData::Bytes { .. } => {}
         }
     }
+
+    /// The frame without `row`, which [`Self::add`] took. A float sum of no value is exactly
+    /// zero again, whatever its additions and removals rounded.
+    fn remove(&mut self, arg: Option<&PlainCol>, row: usize) {
+        self.rows -= 1;
+        let Some(col) = arg.filter(|col| col.nulls[row] != 0) else {
+            return;
+        };
+        self.count -= 1;
+        match &col.data {
+            ColData::I64(values) => self.int -= i128::from(values[row]),
+            ColData::Wide(values) => self.int -= values[row],
+            ColData::F64(_) if self.count == 0 => self.float = 0.0,
+            ColData::F64(values) => self.float -= values[row],
+            ColData::Bytes { .. } => {}
+        }
+    }
 }
 
 /// A window's column as it fills: counts and ranks, an integer sum, which may outgrow `i64`,
-/// or a float sum or an average, each with whether a row's frame had a value.
+/// or a float sum or an average, each with whether a row's frame had a value; or another
+/// row's number, with whether it has one.
 enum Values {
     Int(Vec<i64>),
     Wide(Vec<i128>, Vec<u8>),
@@ -156,7 +199,17 @@ enum Values {
 impl Values {
     /// Room for `function`'s value at `rows` rows, `arg` the column it aggregates.
     fn of(function: WindowFunction, arg: Option<&PlainCol>, rows: usize) -> Result<Self, String> {
+        let data = arg.map(|arg| &arg.data);
         let kind = match function {
+            WindowFunction::Shift { .. } => {
+                return match data {
+                    Some(ColData::I64(_) | ColData::Wide(_)) => {
+                        Ok(Self::Wide(vec![0; rows], vec![0; rows]))
+                    }
+                    Some(ColData::F64(_)) => Ok(Self::Float(vec![0.0; rows], vec![0; rows])),
+                    _ => Err("a window LAG or LEAD of a column that is not a number".into()),
+                }
+            }
             WindowFunction::Aggregate { kind, column, .. } => {
                 if (kind == AggKind::CountStar) != column.is_none() {
                     return Err(format!("window {kind:?} with the wrong column"));
@@ -167,7 +220,6 @@ impl Values {
                 AggKind::CountStar
             }
         };
-        let data = arg.map(|arg| &arg.data);
         Ok(match (kind, data) {
             (AggKind::CountStar | AggKind::Count, _) => Self::Int(vec![0; rows]),
             (AggKind::Sum, Some(ColData::I64(_) | ColData::Wide(_))) => {
@@ -206,6 +258,23 @@ impl Values {
                 };
                 presence[at] = present;
             }
+        }
+    }
+
+    /// `arg`'s value at `row` at `at`, as [`Self::of`] made room for it.
+    fn copy(&mut self, at: usize, arg: &PlainCol, row: usize) {
+        let present = arg.nulls[row];
+        match (self, &arg.data) {
+            (Self::Wide(values, presence), ColData::I64(from)) => {
+                (values[at], presence[at]) = (i128::from(from[row]), present)
+            }
+            (Self::Wide(values, presence), ColData::Wide(from)) => {
+                (values[at], presence[at]) = (from[row], present)
+            }
+            (Self::Float(values, presence), ColData::F64(from)) => {
+                (values[at], presence[at]) = (from[row], present)
+            }
+            _ => {}
         }
     }
 

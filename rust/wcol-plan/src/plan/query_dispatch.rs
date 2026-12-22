@@ -5,22 +5,23 @@
 use crate::plan::column_types::{check_read, print};
 use crate::plan::derived_keys::derive_keys;
 use crate::plan::execution_graph::{
-    build_aggregate_graph, build_hash_graph, build_parquet_parts, build_range_sort_graph,
-    build_row_graph, row_root_program, ExecutionPlan, TaskWork,
+    build_aggregate_graph, build_hash_graph, build_hash_window_graph, build_parquet_parts,
+    build_range_sort_graph, build_row_graph, row_root_program, ExecutionPlan, TaskWork,
 };
 use crate::plan::logical::WcolLogicalPlan;
 use crate::plan::physical_plan::{
     lower_to_physical, row_id_column, ChunkMeta, Merge, ParquetMetadataCatalog,
-    PhysicalPlannerConfig, ScanPlan, Shape, Sink, WcolPhysicalPlan,
+    PhysicalPlannerConfig, ScanPlan, Shape, Sink, WcolPhysicalPlan, WINDOW_BUFFERS,
 };
 use crate::plan::refusal::Refusal;
 use crate::plan::result::{
     export_steps, exports_date, finalize_steps, result_columns, row_file, row_frames, row_steps,
+    window_task_steps,
 };
 use crate::plan::scans::{best_units_first, node_scans, scan_output, top_k_ranges};
 use crate::plan::sql_parser::{
-    break_ties_at_limit, inline, parse_sql_v0, plan_lowered, unnest, Answer, Column, OutputItem,
-    PlanError, Written,
+    break_ties_at_limit, inline, parse_query, plan_lowered, unnest, Answer, Column, Names,
+    OutputItem, PlanError, Written,
 };
 use wcol_data::catalog::{CatalogColumn, ColumnKind, Logical};
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
@@ -31,8 +32,8 @@ use wcol_exec::tasks::finalise::coordinator::CoordinatorStep;
 use wcol_exec::tasks::finalise::json::ResultColumn;
 use wcol_exec::tasks::scan::program::ingest::IngestGroup;
 use wcol_exec::tasks::scan::program::scanner::{
-    at_bounds, groups_footer, likely_scan, size_scan, Dictionaries, Reads, ScannerSettings,
-    Unscannable, SCAN_BYTES_LIMIT,
+    at_bounds, chunk_columns, groups_footer, likely_scan, size_scan, Dictionaries, Reads,
+    ScannerSettings, Unscannable, SCAN_BYTES_LIMIT,
 };
 use wcol_exec::tasks::scan::program::{row_id_of, ScanOutput, ScanProgram, ScanSource};
 use wcol_exec::tasks::scan::task::task_bytes;
@@ -259,15 +260,16 @@ pub(crate) fn lower_rows(
 const UNSUPPORTED: &str = "sql is not supported by the planner";
 
 /// `sql` parsed, or why the planner does not read it.
-/// `sql` parsed, its joins, set operations and EXISTS rewritten ([`unnest`]).
-pub(crate) fn parse_sql(sql: &str) -> WcolResult<Written<'_>> {
-    let written = parse_sql_v0(sql).map_err(|err| {
+/// `sql` parsed, its joins, set operations and EXISTS rewritten ([`unnest`]); the names the
+/// rewrites make up kept in `names`.
+pub(crate) fn parse_sql<'s>(sql: &'s str, names: &'s Names) -> WcolResult<Written<'s>> {
+    let written = parse_query(sql, names).map_err(|err| {
         WcolError::new(
             ErrorClass::Refused,
             format!("{UNSUPPORTED}: {} at {}", err.msg, err.at),
         )
     })?;
-    unnest(written).map_err(sql_error)
+    unnest(written, names).map_err(sql_error)
 }
 
 /// A planning error as a job reports it: only what the planner does not run is unsupported; a
@@ -300,7 +302,8 @@ pub fn plan_sql<'s>(
     footer: &Plan,
 ) -> WcolResult<(WcolLogicalPlan, Vec<OutputItem>)> {
     let sql = sql.into();
-    let query = parse_sql(sql.text)?;
+    let names = Names::default();
+    let query = parse_sql(sql.text, &names)?;
     let (query, written) = inline(&query, sql.answers).map_err(sql_error)?;
     plan_lowered(&query, &written, &footer_columns(footer)).map_err(sql_error)
 }
@@ -344,13 +347,19 @@ pub(crate) fn same_schema<'a>(objects: &[(&str, &'a Plan)]) -> WcolResult<&'a Pl
     Ok(first)
 }
 
-/// The planner's fetch settings, as the scanner takes them.
-fn scan_reads(config: &PhysicalPlannerConfig) -> Result<Reads, String> {
-    Ok(Reads {
-        window: u32::try_from(config.fetch_depth).map_err(|_| "fetch depth is too large")?,
+/// The planner's fetch settings for a scan of `groups`, as the scanner takes them: its window,
+/// split into a buffer for each column it reads and the reads ahead where the host reads
+/// ahead so ([`PhysicalPlannerConfig::reads_ahead`]), at most [`WINDOW_BUFFERS`].
+fn scan_reads(config: &PhysicalPlannerConfig, groups: &[IngestGroup]) -> Reads {
+    // One buffer asks for no split: the window's own reads.
+    let buffers =
+        (config.reads_ahead).map_or(1, |ahead| chunk_columns(groups).len().saturating_add(ahead));
+    Reads {
+        window: u32::try_from(config.fetch_depth).unwrap_or(u32::MAX),
         read_bytes: config.max_request_bytes,
         gap_bytes: config.max_gap_bytes,
-    })
+        buffers: buffers.min(WINDOW_BUFFERS) as u32,
+    }
 }
 
 /// The scan of `groups`, holding its dictionaries as `held`, sized from their chunks in at
@@ -380,11 +389,11 @@ pub(crate) fn scans_whole(
     config: &PhysicalPlannerConfig,
 ) -> WcolResult<bool> {
     let plan = lower_rows(logical, table, 1, config)?;
-    let reads = scan_reads(config)?;
     // One pass returns rows, and a rows scan copies its dictionaries.
     let held = Dictionaries::Copied;
     Ok(plan.scans.values().all(|scan| {
         let groups = &scan.groups;
+        let reads = scan_reads(config, groups);
         let sized =
             |limit| size_groups(groups, None, &table.catalog, reads, batch_rows, held, limit);
         matches!((sized(SCAN_BYTES_LIMIT), sized(usize::MAX)), (Ok(scan), Ok(bounds)) if scan == bounds)
@@ -610,19 +619,44 @@ pub(crate) fn scan_graph(
             let root = row_root_program(programs.len() as u32, steps);
             build_row_graph(programs, root, config)
         }
+        // Each window task computes the windows of the partitions it holds, then the root
+        // orders, limits, projects and sinks their rows.
+        Shape::HashWindows {
+            partitioning,
+            windows,
+            sort,
+            limit,
+            project,
+            sink,
+        } => {
+            let programs = scans()?;
+            let project = project.as_deref();
+            let ids = project.unwrap_or(&plan.columns);
+            let file = row_file(*sink, ids, catalog(&programs), windows, columns)?;
+            let window = window_task_steps(windows, sort, *limit, project);
+            let root = row_steps(&[], sort, *limit, project, file);
+            build_hash_window_graph(programs, config, window, root, partitioning.partitions)
+        }
         Shape::Gather(merge) => {
             let programs = scans()?;
             let steps = merge_steps(merge, columns, catalog(&programs))?;
             build_aggregate_graph(programs, merge, config, steps)
         }
         Shape::Hash {
-            keys,
-            partitions,
+            partitioning,
             merge,
         } => {
             let programs = scans()?;
             let steps = merge_steps(merge, columns, catalog(&programs))?;
-            build_hash_graph(programs, *keys, *partitions, merge, config, steps)
+            let keys = partitioning.partial_keys(&merge.aggregate.group_by);
+            build_hash_graph(
+                programs,
+                keys,
+                partitioning.partitions,
+                merge,
+                config,
+                steps,
+            )
         }
     }
 }
@@ -686,7 +720,6 @@ pub(crate) fn node_programs(
             .binary_search_by_key(&(row_group, leaf), |chunk| (chunk.row_group, chunk.leaf))
             .map_or(0, |at| footer.chunks[at].pages.uncompressed)
     })?;
-    let reads = scan_reads(config)?;
     let memory = config
         .scans_memory
         .map(|memory| memory / scans.len().max(1));
@@ -695,6 +728,7 @@ pub(crate) fn node_programs(
         .map(|scan| {
             let node = scan.node;
             let mut own_units = scan.own_units;
+            let reads = scan_reads(config, &scan.groups);
             let source = ScanSource {
                 source: scan.source,
                 groups: scan.groups,
@@ -704,6 +738,7 @@ pub(crate) fn node_programs(
                     dictionary_bytes: 0,
                     string_bytes: 0,
                     window: 0,
+                    reads: 0,
                     read_bytes: 0,
                     gap_bytes: 0,
                 },
@@ -783,6 +818,7 @@ fn footer_rows(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use wcol_exec::tasks::scan::program::ingest::IngestGroupChunk;
 
     const MIB: usize = 1 << 20;
 
@@ -797,5 +833,43 @@ mod tests {
         assert_eq!(fit_scan(40 * MIB, floor), 20 * MIB);
         // None fits: its own limit, for the host to refuse.
         assert_eq!(fit_scan(MIB, |limit| Some(limit + MIB)), SCAN_BYTES_LIMIT);
+    }
+
+    /// A scan's window holds `fetch_depth` reads' bytes, split into a buffer for each column it
+    /// reads and the reads ahead: on the native host two reads, on R2 eight.
+    #[test]
+    fn a_scan_splits_its_window_into_a_buffer_a_column_and_its_reads_ahead() {
+        let chunk = |column| IngestGroupChunk {
+            column,
+            offset: 0,
+            codec: 0,
+            length: 1,
+            dict_encoded: false,
+            uncompressed: 1,
+            encodings: None,
+            dictionary_bytes: None,
+            int_range: None,
+        };
+        let window = |columns: u32, fetch_depth, reads_ahead| {
+            let groups = [IngestGroup {
+                row_group: 0,
+                rows: 1,
+                chunks: (0..columns).map(chunk).collect(),
+            }];
+            let config = PhysicalPlannerConfig {
+                fetch_depth,
+                reads_ahead,
+                ..PhysicalPlannerConfig::default()
+            };
+            let reads = scan_reads(&config, &groups);
+            (reads.window, reads.buffers)
+        };
+        // Native: two reads' bytes, in a buffer a column and one ahead.
+        assert_eq!(window(1, 2, Some(1)), (2, 2));
+        assert_eq!(window(3, 2, Some(1)), (2, 4));
+        assert_eq!(window(105, 2, Some(1)), (2, 8));
+        // R2, and a read-back: the window's own reads, unsplit.
+        assert_eq!((window(1, 8, None), window(105, 8, None)), ((8, 1), (8, 1)));
+        assert_eq!(window(105, 2, None), (2, 1));
     }
 }

@@ -34,7 +34,7 @@ use wcol_aggregate::agg;
 use wcol_aggregate::agg::{Agg, State};
 use wcol_aggregate::arena::Kind;
 use wcol_aggregate::frame;
-use wcol_aggregate::frame::{DecodeError, Rows};
+use wcol_aggregate::frame::{DecodeError, Origin, Rows};
 use wcol_aggregate::pack::MAX_FIXED;
 use wcol_aggregate::schema::{read_key, Part, Schema};
 use wcol_aggregate::stream::MAX_PAYLOAD;
@@ -215,10 +215,10 @@ impl FinalValues {
         })
     }
 
-    /// Write the groups of `payload`, a partial frame, onto the columns. Nothing of it is kept:
-    /// a sketch is read to its estimate here.
-    pub(crate) fn push(&mut self, payload: &[u8]) -> Result<(), ValuesError> {
-        let frame = frames::decode(&self.schema, payload).map_err(ValuesError::Frame)?;
+    /// Write the groups of `payload`, a partial frame from `origin`, onto the columns. Nothing
+    /// of it is kept: a sketch is read to its estimate here.
+    pub(crate) fn push(&mut self, payload: &[u8], origin: Origin) -> Result<(), ValuesError> {
+        let frame = frames::decode(&self.schema, payload, origin).map_err(ValuesError::Frame)?;
         self.push_groups(frame.groups())
     }
 

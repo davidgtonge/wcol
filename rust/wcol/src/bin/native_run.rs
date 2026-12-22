@@ -9,8 +9,8 @@
 //! `native_job::default_scans`, one a worker up to the host's 128 input streams) and run on
 //! `--threads` workers (default: one a core); `--threads 0` runs the single-thread
 //! executor in tier order. A graph runs within `--memory` bytes (default: three quarters of the
-//! memory it may use, or all but 1 GiB past 4 GiB, `budget_of`): refused before any task opens if its tasks' floors exceed it,
-//! and its reducers grow from the rest or spill.
+//! memory it may use, or all but 1 GiB past 4 GiB, `budget_of`): refused before any task opens
+//! if its tasks' floors exceed it, and its reducers grow from the rest or spill.
 //!
 //! The answer prints as the JSON a caller gets, and then the time goes to stderr: from opening
 //! the file to the answer written, so it counts reading and parsing the footer, as a process

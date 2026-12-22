@@ -30,9 +30,10 @@ pub fn result_columns(
             Shape::Gather(merge) | Shape::Hash { merge, .. } => {
                 merge.aggregate.group_by.len() as u32
             }
-            Shape::Parts { .. } | Shape::Rows { .. } | Shape::RangeSort { .. } => {
-                return row_result_columns(output)
-            }
+            Shape::Parts { .. }
+            | Shape::Rows { .. }
+            | Shape::HashWindows { .. }
+            | Shape::RangeSort { .. } => return row_result_columns(output),
         },
     };
     output
@@ -95,6 +96,39 @@ pub fn row_steps(
     steps
 }
 
+/// A window task's steps, before a root runs [`row_steps`] without its windows over every
+/// task's rows: its `windows`, then, under a LIMIT, its first `skip + fetch` rows by `sort`
+/// (any, unsorted), then the columns the root reads, `project`'s and `sort`'s.
+pub fn window_task_steps(
+    windows: &[Window],
+    sort: &[SortKey],
+    limit: Option<Limit>,
+    project: Option<&[u32]>,
+) -> Vec<CoordinatorStep> {
+    let mut steps = vec![CoordinatorStep::Window(windows.to_vec())];
+    if let Some(Limit {
+        skip,
+        fetch: Some(fetch),
+    }) = limit
+    {
+        let first = Limit {
+            skip: 0,
+            fetch: Some(skip.saturating_add(fetch)),
+        };
+        steps.extend(order_steps(sort.to_vec(), Some(first)));
+    }
+    if let Some(project) = project {
+        let sorted = sort.iter().filter_map(|key| match key.target {
+            SortTarget::Column(column) => Some(column),
+            SortTarget::Aggregate(_) => None,
+        });
+        let mut read = project.to_vec();
+        read.extend(sorted.filter(|column| !project.contains(column)));
+        steps.push(CoordinatorStep::Project(read));
+    }
+    steps
+}
+
 /// A row root's Parquet file for a Parquet `sink`, of columns `ids`: a scanned or computed one
 /// as `catalog` types it, a window's as its function makes it, each named as the result column
 /// in `results` it is, if any, else as `catalog` names it.
@@ -124,7 +158,8 @@ pub fn row_file(
 }
 
 /// The Parquet column of `window`, which [`row_file`] names: a rank or count is INT64, an
-/// integer SUM too, other SUMs and AVG are DOUBLE, and a SUM or AVG of no value is NULL.
+/// integer SUM too, other SUMs and AVG are DOUBLE, and a SUM or AVG of no value is NULL. A
+/// LAG or LEAD is its column's type, NULL past its partition.
 fn window_export(window: &Window, catalog: &[CatalogColumn]) -> ExportColumn {
     use wcol_parquet::physical_type::{is_integer, DOUBLE, INT64};
     let integer = |column: u32| catalog.get(column as usize).map(|c| is_integer(c.physical));
@@ -133,7 +168,13 @@ fn window_export(window: &Window, catalog: &[CatalogColumn]) -> ExportColumn {
             kind: AggKind::Sum,
             column: Some(column),
             ..
-        } if integer(column) == Some(true) => (INT64, true),
+        }
+        | WindowFunction::Shift { column, .. }
+            if integer(column) == Some(true) =>
+        {
+            (INT64, true)
+        }
+        WindowFunction::Shift { .. } => (DOUBLE, true),
         WindowFunction::Aggregate {
             kind: AggKind::Sum | AggKind::Avg,
             ..

@@ -72,8 +72,8 @@ impl BatchFilter {
 
     /// What a filter of `predicates` holds over batches of `batch_rows` rows: its mask, room
     /// for a batch's words; a byte for each of `entries` entries of the dictionary each
-    /// predicate last tested; each regular expression's [`REGEX_BYTES`]; and each OR's
-    /// branches' own.
+    /// predicate last tested; each regular expression's [`REGEX_BYTES`]; each IN's compiled
+    /// list ([`wcol_predicate::in_bytes`]); and each OR's branches' own.
     pub fn bytes_for(predicates: &[Predicate], batch_rows: usize, entries: usize) -> usize {
         let mask = words_for(batch_rows) * size_of::<u32>();
         predicates.iter().fold(mask, |bytes, predicate| {
@@ -82,6 +82,9 @@ impl BatchFilter {
                     .map(|branch| Self::bytes_for(branch, batch_rows, entries))
                     .fold(0, usize::saturating_add),
                 Predicate::Regex { .. } => entries.saturating_add(REGEX_BYTES),
+                Predicate::In { values, .. } => {
+                    entries.saturating_add(wcol_predicate::in_bytes(values))
+                }
                 _ => entries,
             };
             bytes.saturating_add(held)

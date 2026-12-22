@@ -1,4 +1,4 @@
-use wcol_aggregate::frame::open;
+use wcol_aggregate::frame::{open, Origin};
 use wcol_aggregate::stream::MAX_FRAME;
 use wcol_aggregate::{Cut, Invalid};
 
@@ -199,8 +199,8 @@ fn the_config_opens_a_scans_frames_for_every_clickbench_shape() {
         let (mut passed, mut groups) = (0, 0);
         let stream = scan_frames(program);
         for (_, frame) in wcs_frames(&stream).filter(|(kind, _)| *kind == FrameKind::Partial) {
-            let header =
-                open(frame, &config.schema).unwrap_or_else(|e| panic!("{e:?} for {program:?}"));
+            let header = open(frame, &config.schema, Origin::Outside)
+                .unwrap_or_else(|e| panic!("{e:?} for {program:?}"));
             passed += header.passed_rows;
             groups += groups_of(&config.schema, frame).len();
         }
@@ -658,4 +658,24 @@ fn the_catalog_proves_int32_keys_four_bytes_and_required_columns_count_every_row
         .clone();
     assert_eq!(p.nullable_keys, 0, "neither key part may be NULL");
     assert_eq!(p.counts_rows, [true, true, false, true]);
+}
+
+#[test]
+fn a_family_pads_each_aggregate_to_its_own_place_in_the_union() {
+    // A folded COUNT(DISTINCT UserID) and a COUNT(UserID) are alike in the union's schema:
+    // each family's is placed where its own aggregate is, not at the first alike.
+    let distinct = agg(Kind::CountDistinct, Some(USER));
+    let count = agg(Kind::Count, Some(USER));
+    let union = vec![distinct, agg(Kind::CountStar, None), count, distinct];
+    let place = |aggregates: Vec<AggExpr>| {
+        let program = HashReducerProgram {
+            emit_aggregates: Some(union.clone()),
+            ..program(&[REGION], aggregates)
+        };
+        let emit = config(&program, 1, MAX_FRAME).unwrap().emit.unwrap();
+        assert_eq!(emit.schema.specs()[0], emit.schema.specs()[2]);
+        emit.at
+    };
+    assert_eq!(place(vec![agg(Kind::CountStar, None), count]), [1, 2]);
+    assert_eq!(place(vec![distinct, distinct]), [0, 3]);
 }

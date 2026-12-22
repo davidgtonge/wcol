@@ -351,6 +351,8 @@ pub fn scan_output(
             let top_k = top_k(sort, *limit).filter(|_| windows.is_empty());
             rows(&None, top_k, RowSend::Coordinator)
         }
+        // A window task holds whole partitions: no scan may cut them to a top-k.
+        Shape::HashWindows { partitioning, .. } => rows(&None, None, partitioning.row_send()),
         Shape::RangeSort { sort, splits, .. } => rows(
             &None,
             None,
@@ -368,14 +370,14 @@ pub fn scan_output(
         }
         // Several computations need several output ports.
         Shape::Hash {
-            keys,
-            partitions,
+            partitioning,
             merge,
         } => {
             let group_by = &merge.aggregate.group_by;
             let parts = scan_computations(group_by, &merge.aggregate.aggregates);
             let smallest = smallest(merge, catalog, computed).filter(|_| parts.len() == 1);
-            combines(parts, *partitions, route(*keys), table_bytes, smallest)
+            let route = route(partitioning.partial_keys(group_by));
+            combines(parts, partitioning.partitions, route, table_bytes, smallest)
         }
     }
 }

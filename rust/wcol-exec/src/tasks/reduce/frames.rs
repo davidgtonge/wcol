@@ -2,7 +2,7 @@
 //! decoded, their keys as the schema's tables store them ([`Schema::packing`]).
 
 use wcol_aggregate::frame;
-use wcol_aggregate::frame::{DecodeError, Header};
+use wcol_aggregate::frame::{DecodeError, Header, Origin};
 use wcol_aggregate::schema::Schema;
 use wcol_aggregate::table::Batch;
 
@@ -15,9 +15,14 @@ pub(crate) struct Decoded<'p> {
     rows: Vec<u64>,
 }
 
-/// `payload`, a partial frame of `schema`, checked whole and decoded.
-pub(crate) fn decode<'p>(schema: &Schema, payload: &'p [u8]) -> Result<Decoded<'p>, DecodeError> {
-    let header = frame::open(payload, schema)?;
+/// `payload`, a partial frame of `schema` from `origin`, checked as [`frame::open`] checks it
+/// and decoded.
+pub(crate) fn decode<'p>(
+    schema: &Schema,
+    payload: &'p [u8],
+    origin: Origin,
+) -> Result<Decoded<'p>, DecodeError> {
+    let header = frame::open(payload, schema, origin)?;
     let (n, row_words) = (header.rows, schema.row_words());
     let (mut offsets, mut hashes) = (vec![0; n + 1], vec![0; n]);
     let mut rows = vec![0; n * row_words];

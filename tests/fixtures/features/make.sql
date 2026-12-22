@@ -35,3 +35,8 @@ COPY slice TO 'codec_zstd.parquet' (FORMAT parquet, COMPRESSION zstd);
 COPY slice TO 'codec_lz4.parquet' (FORMAT parquet, COMPRESSION lz4);
 COPY slice TO 'codec_brotli.parquet' (FORMAT parquet, COMPRESSION brotli);
 COPY (SELECT *, ResolutionWidth / 7.0 AS ratio FROM slice) TO 'codec_v2.parquet' (FORMAT parquet, PARQUET_VERSION V2);
+-- Days: a twentieth of the 500k sample, which holds one day, its rows spread over 45 days from
+-- 2013-06-20 by WatchID, for windows over more than one day (S94-S96); by DuckDB 1.5.3.
+COPY (SELECT UserID, DATE '2013-06-20' + CAST((WatchID // 7) % 45 AS INTEGER) AS EventDate, IsMobile
+  FROM read_parquet('../../../data/hits_subset_500k.parquet') WHERE WatchID % 20 = 0
+  ORDER BY EventDate, UserID) TO 'days.parquet' (FORMAT parquet);

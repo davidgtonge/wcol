@@ -560,28 +560,42 @@ fail first at an end gone (`Slot::take_task`,
   Parquet shards (a CTE's table, a grouped export) than the three eighths the scans leave hold
   the shards' sinks, about 85 MiB each (`max_shards`), and the scans' floors within five eighths
   of it, evenly between a graph's scans (`scans_memory`), or a read-back's column groups by
-  need (below). A scan whose floor at its
-  scanner's own limit (60 MiB) passes its share gets the largest limit, in whole MiB, at which
-  it fits, its read window shrinking with it (`fit_scan`). At a few GiB nothing changes: the 43
+  need (below). A scan whose
+  floor at its scanner's own limit (60 MiB) passes its share gets the largest limit, in whole
+  MiB, at which it fits, its read window shrinking with it (`fit_scan`). Natively the read
+  window is two reads of 2 MiB (`NATIVE_FETCH_DEPTH`), not R2's eight: a `pread` of the local
+  file needs no more ahead, and each read is 2 MiB of floor. Those bytes are split into a
+  buffer for each column the scan reads and one more (`NATIVE_READS_AHEAD`, at most eight
+  buffers): in two buffers, a scan of more columns dropped buffers it had read and read them
+  again (Q22 read 8.6 GiB, 5.6 in five buffers). A read-back, which takes a few rows' pages of
+  each chunk, keeps two. A scan reserves its dictionaries what they likely need (below), never
+  their footer bound (`wanted`): Q18's bound reserved 21 MiB where it used 7. Together these
+  took Q18's floors at 768 MiB on four threads from 425 to 327 MiB and its splits from 447 to 354. At a few GiB nothing changes: the 43
   ClickBench plans at 12 GiB are those planned without a budget. At 256 MiB on four threads
   every one plans within it (`full_hits_plans_within_256_mib`), Q28's floors at 196 MiB where
-  they were 753. A scanner below its footer's bounds refuses a page or dictionary its room does
-  not hold when it reads it (`PageTooLarge`, `DictionaryTooLarge`). The footer bounds a page
+  they were 753. A scanner below its footer's bounds refuses a page its room does not hold
+  when it reads it (`PageTooLarge`). A dictionary its room does not hold asks the host for the
+  rest as a grant, up to the footer's bound, and the scan goes on from that dictionary's page
+  (`DictionaryRoom`); refused, the scan fails as before (`DictionaryTooLarge`). The footer bounds a page
   by its whole chunk and a dictionary by what its page could decompress to, five to a hundred
   times what ClickBench's file holds, so below the bounds a scan is sized for what its columns
   likely need: a page and a dictionary page each of at most 2 MiB, twice the writers' default
   (`size_scan`). It keeps as many read buffers as leave its pages and dictionaries that; its
   pages take at most half the room but leave the dictionaries theirs, and with less room
   than both the two share it in proportion. A row top-k's read-back runs its column groups at
-  once, each with an even share of the scans' memory; where that leaves some short of their
+  once. Its graph has no reducers, only a root that joins at most 1,024 rows, so its scans take
+  seven eighths of the budget rather than five (`READ_BACK_SCAN_SHARE`), each group an even
+  share of them; where that leaves some short of their
   bounds, a group at its bounds keeps what it was planned in, and the others share the rest
   in proportion to what their scans likely need (`read_back_scans`): one text column needs a
   fraction of thirty small ones. The 2 MiB is a guess at the writer, and a guess is no reason
   to take a group off its bounds: DuckDB, which wrote the 500k sample, makes a page a chunk,
   and its Title pages are 27 MiB. On full hits Q18 and Q22, whose user ids' dictionaries went
-  short at 192 MiB with the room split in half, fit at 192; Q23's read-back fits at 384 MiB,
-  where its groups once got an even 20 MiB and the widest needed more. At 256 it does not:
-  two of its one-text-column groups get 1.14 MiB for pages of up to 1.26.
+  short at 192 MiB with the room split in half, fit at 192. Q23's read-back, eleven groups
+  at once, answers at one thread within 176 MiB; within 192 MiB at five eighths its scans had
+  120 MiB, a two-column group 0.96 MB for WatchID's 1 MiB pages, and it failed when one came
+  (`PageTooLarge`). Below the bounds no plan can promise a page fits: the footer gives no page
+  sizes.
 - **A plan over budget is a typed error.** Nothing falls back, and the host shrinks nothing to
   fit.
 - **Two measurements, reported apart:**

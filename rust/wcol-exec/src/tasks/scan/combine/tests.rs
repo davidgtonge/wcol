@@ -7,6 +7,7 @@ use crate::program::aggregates::text_hash;
 use crate::program::types::{AggExpr, AggKind};
 use wcol_aggregate::canonical_key_hash;
 use wcol_aggregate::combine::{CombineMode, Route};
+use wcol_aggregate::frame::Origin;
 use wcol_aggregate::pack::{Packing, CANONICAL, MAX_FIXED};
 use wcol_aggregate::schema::{put_key, read_key, Part};
 use wcol_aggregate::stream::MAX_FRAME;
@@ -1172,7 +1173,10 @@ fn every_kept_row_updates_its_group_once_flushes_and_all() {
                 let (mut merged, mut passed) = (BTreeMap::<String, Vec<Stat>>::new(), 0);
                 let mut partition_of = BTreeMap::new();
                 for (port, payload) in &frames {
-                    passed += decode(&schema, payload).unwrap().header.passed_rows;
+                    passed += decode(&schema, payload, Origin::Outside)
+                        .unwrap()
+                        .header
+                        .passed_rows;
                     for group in groups_of(&schema, payload) {
                         let key = format!("{:?}", group.key);
                         assert_eq!(*partition_of.entry(key.clone()).or_insert(*port), *port);
@@ -1745,13 +1749,16 @@ fn a_group_of_only_null_distinct_values_still_arrives_from_the_ordinary_stream()
     let ord_schema = config(&ordinary, &catalog, SLOT).unwrap().schema;
     let dist_schema = config(&distinct, &catalog, SLOT).unwrap().schema;
     // Each family's reducer pads its output to the union, and ends its stream.
-    let to_union = |schema: Schema, mut frames: Vec<u8>| {
+    let to_union = |schema: Schema, at: usize, mut frames: Vec<u8>| {
         end_stream(&mut frames);
-        let emit = Some(union.clone());
+        let emit = Some(wcol_aggregate::Emit {
+            schema: union.clone(),
+            at: vec![at],
+        });
         reduce(schema, emit, &[&frames], 4 << 20, 0, None, None).unwrap()
     };
-    let ord_union = to_union(ord_schema, ord_frames).bytes;
-    let dist_union = to_union(dist_schema, dist_frames).bytes;
+    let ord_union = to_union(ord_schema, 0, ord_frames).bytes;
+    let dist_union = to_union(dist_schema, 1, dist_frames).bytes;
     let merged = reduce(
         union.clone(),
         None,

@@ -14,7 +14,8 @@ use wcol_data::error::{WcolError, WcolResult};
 use wcol_data::mask::words_for;
 
 use wcol_data::{
-    DictEntries, DictRef, DictionaryId, DictionaryValues, Entries, IntValues, WcolBatch, WcolColumn,
+    DictEntries, DictRef, DictionaryId, DictionaryValues, Entries, FloatValues, IntValues,
+    WcolBatch, WcolColumn,
 };
 
 use crate::kernels::filter::BatchFilter;
@@ -120,6 +121,8 @@ struct Column {
 /// What a column computes, and where it holds the last batch's rows.
 enum Kind {
     Int(Ints),
+    /// The same float on every row, written once.
+    Float(Vec<f64>),
     Text(Box<Text>),
     Case(Box<Case>),
     Number(Box<Number>),
@@ -224,6 +227,9 @@ impl Computing {
                 ColumnExpr::Constant(Value::Int(value)) => {
                     Kind::Int(Ints::new(expr, *value, batch_rows))
                 }
+                ColumnExpr::Constant(Value::Float(bits)) => {
+                    Kind::Float(vec![f64::from_bits(*bits); batch_rows])
+                }
                 ColumnExpr::Constant(Value::Text(text)) => Kind::Word {
                     ids: vec![0; batch_rows],
                     dictionary: DictionaryValues {
@@ -245,10 +251,6 @@ impl Computing {
             columns,
             room: Vec::new(),
         })
-    }
-
-    pub fn computes(&self, id: u32) -> bool {
-        self.columns.iter().any(|column| column.id == id)
     }
 
     /// What `computed` holds at most in `limits`: each column's rows, and the dictionary it
@@ -284,7 +286,7 @@ impl Computing {
                 ColumnExpr::MinuteOfHour { .. }
                 | ColumnExpr::ByteLength { .. }
                 | ColumnExpr::CharLength { .. } => ints + 2 * dictionary_bytes + dictionary,
-                ColumnExpr::RowId | ColumnExpr::Constant(Value::Int(_)) => ints,
+                ColumnExpr::RowId | ColumnExpr::Constant(Value::Int(_) | Value::Float(_)) => ints,
                 // Its rows, and each operand's widened.
                 ColumnExpr::Arith { .. }
                 | ColumnExpr::Cast { .. }
@@ -361,6 +363,7 @@ impl Computing {
                     concat.compute(id, lent, selected, nulls)
                 })?,
                 (Kind::Word { dictionary, .. }, _) => dictionary.scope = batch.dict_scope,
+                (Kind::Float(_), _) => {}
             }
         }
         Ok(())
@@ -468,6 +471,11 @@ fn view<'a>(
         Kind::Number(number) => number.view(id, rows, nulls),
         Kind::Concat(concat) => concat.view(id, rows, nulls),
         Kind::Word { ids, dictionary } => dict((&ids[..rows], nulls), dictionary),
+        Kind::Float(values) => WcolColumn::F64 {
+            column: id,
+            values: FloatValues::F64(&values[..rows]),
+            nulls,
+        },
     })
 }
 

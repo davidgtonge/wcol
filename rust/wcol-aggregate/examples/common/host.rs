@@ -4,6 +4,7 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
+use wcol_aggregate::frame::Origin;
 use wcol_aggregate::schema::Schema;
 use wcol_aggregate::stream::MAX_FRAME;
 use wcol_aggregate::{
@@ -110,7 +111,8 @@ pub fn run_full(inputs: &[Vec<u8>], config: Config) -> (Vec<u8>, RunStats, Reduc
                         .unwrap_or_else(|| vec![0; 2 * MAX_FRAME].into_boxed_slice());
                     let len = buf.len().min(input.len() - fed[i]);
                     buf[..len].copy_from_slice(&input[fed[i]..fed[i] + len]);
-                    input_lend(&mut r, i, buf, len).expect("the reducer takes the next buffer");
+                    input_lend(&mut r, i, buf, len, Origin::Outside)
+                        .expect("the reducer takes the next buffer");
                     fed[i] += len;
                     Event::Poll
                 }

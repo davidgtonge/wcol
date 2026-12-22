@@ -22,9 +22,11 @@ type Answer = {
 type Cell = {
   readonly engine: Engine;
   readonly version: string;
-  readonly date: string;
+  readonly dates: readonly string[];
   readonly cores: number;
   readonly memoryMib: number;
+  /** What the engine was told to use of the limit. */
+  readonly budgetMib: number;
   readonly answers: readonly Answer[];
   /** How many of the queries it answered. */
   readonly finished: number;
@@ -34,7 +36,7 @@ type Cell = {
 
 export type Grid = { readonly machine: string; readonly cells: readonly Cell[] };
 
-type Column = "date" | "engine" | "version" | "machine" | "cores" | "memory_mib" | "query" | "status" | "try2_ms" | "try3_ms";
+type Column = "date" | "engine" | "version" | "machine" | "cores" | "memory_mib" | "budget_mib" | "query" | "status" | "try2_ms" | "try3_ms";
 
 /** An `incorrect_answer` is an answer all the same: the page names the one there is. */
 const FAILURE: Readonly<Record<string, string | null>> = {
@@ -57,15 +59,16 @@ export function readGrid(file: string): Grid {
   const cellOf = (row: Record<Column, string>) => `${row.engine} ${row.cores} ${row.memory_mib}`;
   const cells = [...new Set(rows.map(cellOf))].map((cell): Cell => {
     const group = rows.filter((row) => cellOf(row) === cell);
-    const { engine, version, date, cores, memory_mib } = group[0]!;
+    const { engine, version, cores, memory_mib, budget_mib } = group[0]!;
     const answers = group.map(answerOf);
     const finished = answers.filter((answer) => answer.failure === null).length;
     return {
       engine: engine as Engine,
       version,
-      date,
+      dates: group.map((row) => row.date),
       cores: Number(cores),
       memoryMib: Number(memory_mib),
+      budgetMib: Number(budget_mib),
       answers,
       finished,
       seconds: finished === answers.length ? answers.reduce((sum, answer) => sum + answer.ms, 0) / 1000 : null,
@@ -227,9 +230,28 @@ const fasterOn = (one: Cell, other: Cell) => one.answers.filter((answer, i) => a
 const listed = (items: readonly string[]) => (items.length < 2 ? items.join() : `${items.slice(0, -1).join(", ")} and ${items.at(-1)}`);
 const versionOf = (cells: readonly Cell[], engine: Engine) => cells.find((cell) => cell.engine === engine)!.version;
 
-/** The days the cells were measured, such as "20 December and 21 December". */
-const daysOf = (cells: readonly Cell[]) =>
-  listed([...new Set(cells.map((cell) => cell.date))].sort().map((date) => new Date(date).toLocaleDateString("en-GB", { day: "numeric", month: "long", timeZone: "UTC" })));
+/** The days the cells were measured, such as "20 and 21 December". */
+function daysOf(cells: readonly Cell[]): string {
+  const days = [...new Set(cells.flatMap((cell) => cell.dates))].sort().map((date) => new Date(date).toLocaleDateString("en-GB", { day: "numeric", month: "long", timeZone: "UTC" }));
+  const month = days[0]!.split(" ")[1]!;
+  return days.every((day) => day.endsWith(month)) ? `${listed(days.map((day) => day.split(" ")[0]!))} ${month}` : listed(days);
+}
+
+/** The budgets: three quarters of the limit, and the limits where they were something else. */
+function budgets(cells: readonly Cell[]): string {
+  const others = distinct(cells.filter((cell) => cell.budgetMib !== cell.memoryMib * 0.75).map((cell) => cell.memoryMib)).map((mib) => {
+    const [budget, ...more] = distinct(cells.filter((cell) => cell.memoryMib === mib).map((cell) => cell.budgetMib));
+    if (more.length > 0) throw new Error(`the engines' budgets differ at ${mib} MiB`);
+    return `${memoryName(budget!)} of ${memoryName(mib)}`;
+  });
+  return `three quarters of it${others.length > 0 ? `, but ${listed(others)}` : ""}`;
+}
+
+/** Cells by cores, such as "1 core with 1 GiB and 2 GiB; 2 cores with 4 GiB". */
+const configurations = (cells: readonly Cell[]) =>
+  distinct(cells.map((cell) => cell.cores))
+    .map((cores) => `${coresName(cores)} with ${listed(distinct(cells.filter((cell) => cell.cores === cores).map((cell) => cell.memoryMib)).map(memoryName))}`)
+    .join("; ");
 
 export function scaling({ machine, cells }: Grid): string {
   const cellAt = (engine: Engine, cores: number, memoryMib: number): Cell => {
@@ -271,7 +293,10 @@ export function scaling({ machine, cells }: Grid): string {
 
   const [wcolMost, clickhouseMost] = [cellAt("wcol", 6, 32768), cellAt("clickhouse", 6, 32768)];
   const gap = costliest(wcolMost, clickhouseMost);
-  const others = cells.filter((cell) => cell.engine !== "wcol");
+  const clickhouseAhead = wcol.filter((cell) => {
+    const { seconds } = cellAt("clickhouse", cell.cores, cell.memoryMib);
+    return seconds !== null && cell.seconds !== null && seconds < cell.seconds;
+  });
 
   return `<link rel="stylesheet" href="/scaling.css">
 <h1>Scaling</h1>
@@ -315,16 +340,17 @@ ${failuresTable}
 </details>
 
 <h2>Where WCOL is behind</h2>
+<p>ClickHouse's total was lower than WCOL's in ${clickhouseAhead.length} of the ${wcol.length} configurations: ${configurations(clickhouseAhead)}.</p>
 <p>On 6 cores with 32 GiB, ClickHouse was faster than WCOL on ${fasterOn(clickhouseMost, wcolMost)} of the 43 queries. ${gap.queries.length} of them, ${listed(gap.queries)}, make up ${gap.seconds.toFixed(0)} of the ${(wcolMost.seconds! - clickhouseMost.seconds!).toFixed(0)} seconds between the two. They group by columns with many different values, such as URLs and user IDs.</p>
 <p>A few slow queries decide a total. On 6 cores with 4 GiB WCOL's total is lower than ClickHouse's, yet ClickHouse was still faster on ${fasterOn(cellAt("clickhouse", 6, 4096), cellAt("wcol", 6, 4096))} of the 43.</p>
 
 <h2>How we measured</h2>
 <ul>
 <li>The machine: ${machine} of memory. The data is ClickBench's single Parquet file: 14.8 GB and 100 million rows.</li>
-<li>WCOL is commit <a href="${GITHUB}/commit/${wcol[0]!.version}">${wcol[0]!.version}</a>, measured on ${daysOf(wcol)}. DuckDB is ${versionOf(cells, "duckdb")} and ClickHouse ${versionOf(cells, "clickhouse")}. We measured those two on ${daysOf(others.filter((cell) => cell.memoryMib <= 4096))}, and again at 8 and 32 GiB on ${daysOf(others.filter((cell) => cell.memoryMib > 4096))}.</li>
-<li>Each engine ran one thread a core, with no swap. The memory limit is a hard one, and it covers the engine's file cache too. We told each engine to use three quarters of it, or all but 1 GiB above 4 GiB.</li>
+<li>WCOL is commit <a href="${GITHUB}/commit/${wcol[0]!.version}">${wcol[0]!.version}</a>, DuckDB is ${versionOf(cells, "duckdb")} and ClickHouse is ${versionOf(cells, "clickhouse")}. We measured all three on ${daysOf(cells)}.</li>
+<li>Each engine ran one thread a core, with no swap. The memory limit is a hard one, and it covers the engine's file cache too. We told each engine to use ${budgets(cells)}.</li>
 <li>Each query ran three times, the first with the file out of the cache. We show the faster of the second and third. A run was stopped after 300 seconds.</li>
-<li>We checked the answers against DuckDB's, and WCOL's all matched. ClickHouse's answer to Q3 is wrong, because its sum overflows. Its time still counts here.</li>
+<li>We checked the answers against a stored set of DuckDB's. WCOL's all matched. ClickHouse's answer to Q3 is wrong, because its sum overflows, and its time still counts here. Q24 is checked for WCOL only: it sorts by a column it does not return, so we cannot tell a tie in another order from a mistake.</li>
 </ul>
 <p>These are our own runs, not ClickBench results. See <a href="${MAIN}/docs/results/scaling-grid.csv">every measurement in one CSV file</a> and <a href="${METHOD}">the full method</a>.</p>`;
 }

@@ -58,7 +58,6 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
     ),
     ("hash and abs", &["E34", "E42"]),
     ("CASE in its simple form", &["E24"]),
-    ("CASE over aggregates", &["S106"]),
     (
         "aggregates WCOL lacks, FILTER, and SUM or AVG of DISTINCT",
         &[
@@ -133,8 +132,7 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
         "randomized ClickBench queries, Rc001 on, with a FULL or CROSS JOIN, a JOIN of a JOIN, \
          or a JOIN beside another gap",
         &[
-            "Rc007", "Rc086", "Rd034", "Rd048", "Rd095", "Re002", "Re013", "Re057", "Re077",
-            "Re083", "Re088",
+            "Rc007", "Rc086", "Rd048", "Rd095", "Re002", "Re077", "Re083", "Re088",
         ],
     ),
     (

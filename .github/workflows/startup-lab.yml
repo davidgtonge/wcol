@@ -1,0 +1,68 @@
+name: Startup lab
+
+# Lab, not for merge: where native_run's time goes between launch and exit, on full hits' footer
+# and on small files, warm and cold, beside DuckDB. Runs on pushes to the lab branch only.
+on:
+  push:
+    branches: [startup-lab]
+
+permissions:
+  contents: read
+
+jobs:
+  startup:
+    name: startup (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: ubuntu-24.04, arch: x86-64, duckdb: duckdb-cli-linux-amd64.tar.gz, sha: b676268be4d39e4e41a904442c9796c9914e645cc085c7505f048f2c992b5eca }
+          - { runner: ubuntu-24.04-arm, arch: arm64, duckdb: duckdb-cli-linux-arm64.tar.gz, sha: 84e37891fcc45c887e30220f51a4914995cd8174139e87f8efd311ac83c956a7 }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    defaults: { run: { shell: bash } }
+    env:
+      LAB: ${{ github.workspace }}/lab
+      DATA: ${{ github.workspace }}/lab/data
+      HITS_URL: https://datasets.clickhouse.com/hits_compatible/hits.parquet
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      - name: Machine
+        run: |
+          lscpu | grep 'Model name'; nproc; free -g; uname -r; cat /sys/kernel/mm/transparent_hugepage/enabled
+          mkdir -p "$LAB/bins" "$DATA"
+          curl -fsSL --retry 5 --retry-all-errors -o "$DATA/hits.parquet" "$HITS_URL" &
+          curl -fsSL --retry 5 -o "$LAB/duckdb.tar.gz" "https://github.com/duckdb/duckdb/releases/download/v2.0.1/${{ matrix.duckdb }}"
+          echo "${{ matrix.sha }}  $LAB/duckdb.tar.gz" | sha256sum -c
+          tar -xzf "$LAB/duckdb.tar.gz" -C "$LAB"
+          wait %1
+      - uses: Swatinem/rust-cache@v2
+        with: { workspaces: rust, shared-key: startup-lab-${{ matrix.arch }} }
+      # scripts/startup-lab/refs: `<name> <git ref>` a line, each built as native_run, and main's
+      # with the phase marks (marks.py).
+      - name: Build
+        run: |
+          build() { cargo build --release -p wcol --features native --bin native_run --manifest-path "$1/rust/Cargo.toml" --target-dir "$GITHUB_WORKSPACE/rust/target" && cp rust/target/release/native_run "$LAB/bins/$2"; }
+          while read -r name ref; do
+            git worktree add --detach "$LAB/src-$name" "$ref"
+            build "$LAB/src-$name" "$name"
+            python3 scripts/startup-lab/marks.py "$LAB/src-$name"
+            build "$LAB/src-$name" "marks-$name"
+          done < scripts/startup-lab/refs
+          ls -l "$LAB/bins"
+      - name: Small file
+        run: |
+          cp data/hits_subset_500k.parquet "$DATA/500k.parquet"
+          "$LAB/duckdb" -c "COPY (SELECT EventDate, EventTime, UserID, RegionID, AdvEngineID, SearchPhrase, ResolutionWidth, CounterID FROM 'data/hits_subset_500k.parquet') TO '$DATA/small.parquet' (FORMAT parquet)"
+          ls -l "$DATA"
+      - name: Launch to first byte and exit
+        run: |
+          mapfile -t names < <(cut -d' ' -f1 scripts/startup-lab/refs)
+          DUCK="$LAB/duckdb" scripts/startup-lab/run.sh "$LAB/bins" "$DATA" "$LAB/out" "${names[@]}"
+      - name: Phases
+        run: |
+          for name in $(cut -d' ' -f1 scripts/startup-lab/refs); do echo "## $name"; python3 scripts/startup-lab/phases.py "$LAB/bins/marks-$name" "$DATA" 40; done | tee "$LAB/out/phases.txt"
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with: { name: "startup-${{ matrix.arch }}", path: lab/out/*.txt }

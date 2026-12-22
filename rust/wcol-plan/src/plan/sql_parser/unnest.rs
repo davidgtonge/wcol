@@ -1,15 +1,17 @@
 //! A query as written, rewritten as what planning runs, by each rewrite in turn ([`rewrite`]).
 //! Windows over groups or inside expressions are nested apart ([`super::split`], [`super::lift`]).
-//! Joins, set operations, EXISTS, IN and correlated subqueries ([`super::scalar`]) become fusion
-//! ([`super::fuse`]) where the queries they combine group one source by the keys they are combined
-//! on. Otherwise a join stays, for a hash join to run, a correlated subquery becomes one
-//! ([`super::beside`]) or a rank ([`super::ranks`]), and a set operation is refused by name. A
-//! pure rewrite of the syntax tree, before [`super::inline`]. A WITH query no longer read is
-//! dropped, so that no step runs it, and the nested queries are numbered again, as the parser
-//! numbers them, which is the order their steps run in. A rank whose reader keeps only the first
-//! rows is then told so ([`super::cut`]).
+//! Joins, INTERSECT, EXCEPT, EXISTS, IN and correlated subqueries ([`super::scalar`]) become
+//! fusion ([`super::fuse`]) where the queries they combine group one source by the keys they are
+//! combined on. Otherwise a join stays, for a hash join to run, a correlated subquery becomes one
+//! ([`super::beside`]) or a rank ([`super::ranks`]), and an INTERSECT or EXCEPT is refused by
+//! name. A UNION's operands write one table ([`super::union`]), and a constant beside keys is one
+//! more ([`super::constants`]). A pure rewrite of the syntax tree, before [`super::inline`]. A
+//! WITH query no longer read is dropped, so that no step runs it, and the nested queries are
+//! numbered again, as the parser numbers them, which is the order their steps run in. A rank whose
+//! reader keeps only the first rows is then told so ([`super::cut`]).
 
 use super::beside::exists_join;
+use super::constants::constant_keys;
 use super::cut::cut_ranks;
 use super::fuse::{
     conjunction, conjuncts, fuse, names_key, null_where_absent, Branch, Keep, Nulls,
@@ -21,6 +23,7 @@ use super::over_groups::expressions_apart;
 use super::ranks::ranks;
 use super::scalar::{extremes, groups_apart, scalars, sets_as_exists};
 use super::split::split;
+use super::union::union;
 use super::walk::{children, nested_mut, visit_all, visit_mut};
 use super::{
     Expr, Ident, Join, JoinKind, Joined, Names, OrderItem, PlanError, Query, SelectItem, SetOpKind,
@@ -34,11 +37,12 @@ pub(super) type Ctes<'a> = Vec<(Ident<'a>, Option<Written<'a>>)>;
 
 /// `query` with its windows nested apart, and each join, set operation, EXISTS, IN and correlated
 /// subquery fused where it can be, else joined or refused, its expressions over groups that the
-/// finaliser does not compute apart from them, and its ranks cut to what their readers keep; the
-/// names of the columns it makes up kept in `names`.
+/// finaliser does not compute apart from them, a constant beside its keys one of them, and its
+/// ranks cut to what their readers keep; the names of the columns it makes up kept in `names`.
 pub fn unnest<'a>(mut query: Written<'a>, names: &'a Names) -> Result<Written<'a>, PlanError> {
     rewrite(&mut query, &Vec::new(), names)?;
     expressions_apart(&mut query, names);
+    constant_keys(&mut query);
     loop {
         let mut read = Vec::new();
         names_read(&mut query, &mut read);
@@ -75,6 +79,7 @@ fn rewrite<'a>(
         }
     }
     set_operation(query, &ctes)?;
+    union(query, &ctes, names)?;
     join(query, &ctes, names);
     sets_as_exists(query);
     extremes(query);
@@ -85,8 +90,8 @@ fn rewrite<'a>(
     exists_join(query, names)
 }
 
-/// `SELECT * FROM (left op right)` fused, its operands grouped queries of one source that
-/// select their keys alike.
+/// `SELECT * FROM (left op right)` of an INTERSECT or EXCEPT fused, its operands grouped queries of
+/// one source that select their keys alike.
 fn set_operation<'a>(query: &mut Written<'a>, ctes: &Ctes<'a>) -> Result<(), PlanError> {
     let Source::SetOp(set_op) = &query.from.source else {
         return Ok(());
@@ -94,6 +99,7 @@ fn set_operation<'a>(query: &mut Written<'a>, ctes: &Ctes<'a>) -> Result<(), Pla
     let keep = match set_op.op {
         SetOpKind::Intersect => Keep::Present,
         SetOpKind::Except => Keep::Absent,
+        SetOpKind::Union | SetOpKind::UnionAll => return Ok(()),
     };
     // Both select their keys, alike.
     let alike = |(left, right): &(Branch<'a>, Branch<'a>)| {
@@ -103,7 +109,10 @@ fn set_operation<'a>(query: &mut Written<'a>, ctes: &Ctes<'a>) -> Result<(), Pla
         let (keys, other) = (selected(left), selected(right));
         keys == other && covers(&keys, left) && covers(&other, right)
     };
-    let branches = branch_through(&set_op.left, ctes).zip(branch_through(&set_op.right, ctes));
+    let branches = match set_op.operands.as_slice() {
+        [left, right] => branch_through(&left.query, ctes).zip(branch_through(&right.query, ctes)),
+        _ => None,
+    };
     let (fused, _) = (branches.filter(alike))
         .and_then(|(left, right)| fuse(vec![(left, Keep::Present), (right, keep)], Nulls::Equal))
         .ok_or(PlanError::Unsupported(
@@ -846,12 +855,19 @@ fn prune<'a>(query: &mut Written<'a>, read: &[Ident<'a>]) -> bool {
 }
 
 /// Numbers the queries nested in `query` from `next` on, each after those in it, in the order
-/// the parser closes them.
+/// the parser closes them; a set operation's operands, whose rows are one table, one after
+/// another, after all those in them.
 fn renumber(query: &mut Written<'_>, next: &mut usize) {
     for (id, nested) in nested_mut(query) {
         renumber(nested, next);
         if let Some(id) = id {
             *id = *next;
+            *next += 1;
+        }
+    }
+    if let Source::SetOp(set_op) = &mut query.from.source {
+        for operand in &mut set_op.operands {
+            operand.id = *next;
             *next += 1;
         }
     }

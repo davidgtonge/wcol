@@ -8,14 +8,18 @@ use std::borrow::Cow;
 use super::lower::{lower, same_name, Nested, Read};
 use super::plan::has_aggregate;
 use super::walk::{children, exprs, nested};
-use super::{BinOp, Cte, Expr, Ident, JoinKind, PlanError, Query, SelectItem, Source, Written};
+use super::{
+    BinOp, Cte, Expr, Ident, JoinKind, PlanError, Query, SelectItem, SetOp, Source, Subquery,
+    Written,
+};
 
 /// What a nested query gave, by its id, once the steps before it ran.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Answer {
     /// A subquery's values: of its one column, in each of its rows.
     Values(Vec<Value>),
-    /// The name of the table a step wrote a CTE's or derived table's rows to ([`merges`]).
+    /// The name of the table a step wrote a CTE's or derived table's rows to ([`merges`]), or a
+    /// UNION ALL's operand its own.
     Table(String),
     /// A CTE or derived table its readers merge into themselves.
     Merged,
@@ -70,6 +74,7 @@ pub fn inline<'a>(
 }
 
 /// A nested query made a query of one table, as [`inline`] makes one.
+#[derive(Clone)]
 pub struct Inlined<'a> {
     pub query: Query<'a>,
     /// Its SELECT list as written, renamed by a CTE's or derived table's column names: it names
@@ -89,6 +94,9 @@ pub enum Nesting {
     Table,
     /// A CTE or derived table its readers merge into themselves.
     Merged,
+    /// An operand of a UNION ALL, `count` of them numbered from `first`, each a step that writes
+    /// its rows to the one table their reader reads.
+    Operand { first: usize, count: usize },
 }
 
 /// Nested query `id` of `query` made a query of one table where it stands, the WITHs around it
@@ -123,6 +131,10 @@ pub fn subquery<'a>(
     let (nesting, written) = match stands {
         Found::Value { listed: true } => (Nesting::Listed, written),
         Found::Value { listed: false } => (Nesting::Value, written),
+        Found::Operand(operands) => {
+            let (first, count) = (operands[0].id, operands.len());
+            (Nesting::Operand { first, count }, written)
+        }
         Found::Table { name, .. } if merges(&query) && !apart(name) => (Nesting::Merged, written),
         Found::Table { columns, .. } => (Nesting::Table, renamed(&query, written, columns)?),
     };
@@ -140,8 +152,8 @@ pub fn subquery<'a>(
     }))
 }
 
-/// What a nested query is where it stands: a subquery in an expression, or a CTE or derived
-/// table with names for its columns.
+/// What a nested query is where it stands: a subquery in an expression, a CTE or derived table
+/// with names for its columns, or one of a UNION ALL's operands.
 #[derive(Clone, Copy)]
 enum Found<'s, 'a> {
     Value {
@@ -152,6 +164,7 @@ enum Found<'s, 'a> {
         /// A CTE's name.
         name: Option<Ident<'a>>,
     },
+    Operand(&'s [Subquery<'a>]),
 }
 
 /// Nested query `id` in `query`, what it is, and the WITH queries in scope where it stands,
@@ -201,6 +214,16 @@ fn find<'s, 'a>(
         }
         if let Some(found) = find(query, id, &scope) {
             return Some(found);
+        }
+    }
+    if let Source::SetOp(SetOp { operands, .. }) = &query.from.source {
+        for operand in operands {
+            if operand.id == id {
+                return Some((&operand.query, Found::Operand(operands), scope));
+            }
+            if let Some(found) = find(&operand.query, id, &scope) {
+                return Some(found);
+            }
         }
     }
     let mut exprs = exprs(query);
@@ -309,11 +332,18 @@ fn side<'s, 'a>(
             columns,
         } => (*id, alias, &**inner, scope, columns),
         Source::Join(_) => return Err(PlanError::Unsupported("a JOIN of a JOIN")),
-        Source::SetOp(_) => {
-            return Err(PlanError::Unsupported(
-                "an INTERSECT or EXCEPT WCOL does not rewrite",
-            ))
-        }
+        // The table its operands' steps wrote, under the first's number.
+        Source::SetOp(SetOp { operands, .. }) => match answers.get(operands[0].id) {
+            Some(Answer::Table(table)) => {
+                let table = Ident(table);
+                return Ok(Side::Table { table, name: table });
+            }
+            _ => {
+                return Err(PlanError::Unsupported(
+                    "a UNION, INTERSECT or EXCEPT outside a query job",
+                ))
+            }
+        },
         Source::OneRow => {
             return Err(PlanError::Unsupported(
                 "a SELECT without FROM, but of subqueries' values in the query a job answers",

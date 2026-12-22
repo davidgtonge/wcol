@@ -13,6 +13,9 @@ const MAX_EXPR_NODES: u16 = 1024;
 /// graph of its own before the query that reads it, and each is a level of nesting, or three
 /// once its windows are nested apart ([`super::unnest`]).
 const MAX_NESTED: usize = 16;
+/// Queries a statement's set operations combine at most, in all: each may run as a graph of its
+/// own, and one in another's is a level of nesting.
+const MAX_OPERANDS: usize = 32;
 
 pub(super) struct Parser<'a> {
     pub(super) lx: Lexer<'a>,
@@ -21,6 +24,7 @@ pub(super) struct Parser<'a> {
     nodes: u16,
     /// Nested queries closed so far, each [`Subquery::id`] the count before it.
     subqueries: usize,
+    set_operations: usize,
 }
 
 impl<'a> Parser<'a> {
@@ -39,6 +43,7 @@ impl<'a> Parser<'a> {
             depth: 0,
             nodes: 0,
             subqueries: 0,
+            set_operations: 0,
         })
     }
 
@@ -89,13 +94,13 @@ impl<'a> Parser<'a> {
     }
 
     /// `[WITH ...] select [op select ...] [ORDER BY ...] [LIMIT ...]`: a query, INTERSECT binding
-    /// tighter than EXCEPT, and its ORDER BY and LIMIT the whole set operation's.
+    /// tighter than UNION and EXCEPT, and its ORDER BY and LIMIT the whole set operation's.
     pub(super) fn parse_select(&mut self) -> PResult<Written<'a>> {
         let with = self.parse_with()?;
         let mut query = self.parse_intersection()?;
-        while let Some(op) = self.parse_set_op(SetOpKind::Except)? {
+        while let Some(op) = self.parse_set_op(&[SetOpKind::Union, SetOpKind::Except])? {
             let right = self.parse_intersection()?;
-            query = set_operation(op, query, right);
+            query = self.set_operation(op, query, right)?;
         }
         query.from.with = with;
         if self.cur.kind == TokKind::KwOrder {
@@ -118,35 +123,80 @@ impl<'a> Parser<'a> {
         Ok(query)
     }
 
-    /// `select [INTERSECT select ...]`.
+    /// `operand [INTERSECT operand ...]`.
     fn parse_intersection(&mut self) -> PResult<Written<'a>> {
-        let mut query = self.parse_select_core()?;
-        while let Some(op) = self.parse_set_op(SetOpKind::Intersect)? {
-            let right = self.parse_select_core()?;
-            query = set_operation(op, query, right);
+        let mut query = self.parse_operand()?;
+        while let Some(op) = self.parse_set_op(&[SetOpKind::Intersect])? {
+            let right = self.parse_operand()?;
+            query = self.set_operation(op, query, right)?;
         }
         Ok(query)
     }
 
-    /// `op [DISTINCT]`, if the token is `op`; UNION, and either with ALL, refused.
-    fn parse_set_op(&mut self, op: SetOpKind) -> PResult<Option<SetOpKind>> {
-        let at = self.cur.start;
-        let refused = |msg| Err(ParseError { msg, at });
-        if self.cur_is("union") {
-            return refused("UNION is not supported");
+    /// `select`, or `(query)`: read as `SELECT * FROM (query)` where it has clauses that a set
+    /// operation, or what follows it, would take for their own.
+    fn parse_operand(&mut self) -> PResult<Written<'a>> {
+        if self.cur.kind != TokKind::LParen {
+            return self.parse_select_core();
         }
-        let word = match op {
+        self.bump()?;
+        let query = self.deeper(Self::parse_select)?;
+        self.expect(TokKind::RParen)?;
+        let cut = query.limit.is_some() || query.offset.is_some();
+        if !cut && query.order_by.is_empty() && query.from.with.is_empty() {
+            return Ok(query);
+        }
+        let source = Source::Nested {
+            id: self.close()?,
+            query: Box::new(query),
+            columns: Vec::new(),
+        };
+        Ok(Written::plain(vec![Expr::Star], source))
+    }
+
+    /// `op [ALL | DISTINCT]`, if the token is one of `ops`; ALL but of a UNION is refused.
+    fn parse_set_op(&mut self, ops: &[SetOpKind]) -> PResult<Option<SetOpKind>> {
+        let word = |op: &SetOpKind| match op {
+            SetOpKind::Union | SetOpKind::UnionAll => "union",
             SetOpKind::Intersect => "intersect",
             SetOpKind::Except => "except",
         };
-        if !self.eat_ident_word(word)? {
+        let Some(&op) = ops.iter().find(|op| self.cur_is(word(op))) else {
             return Ok(None);
+        };
+        self.bump()?;
+        let at = self.cur.start;
+        if !self.eat_ident_word("all")? {
+            self.eat(TokKind::KwDistinct)?;
+            return Ok(Some(op));
         }
-        if self.cur_is("all") {
-            return refused("INTERSECT ALL and EXCEPT ALL are not supported");
+        match op {
+            SetOpKind::Union | SetOpKind::UnionAll => Ok(Some(SetOpKind::UnionAll)),
+            SetOpKind::Intersect | SetOpKind::Except => Err(ParseError {
+                msg: "INTERSECT ALL and EXCEPT ALL are not supported",
+                at,
+            }),
         }
-        self.eat(TokKind::KwDistinct)?;
-        Ok(Some(op))
+    }
+
+    /// `left op right`, read as `SELECT * FROM (left op right)`.
+    fn set_operation(
+        &mut self,
+        op: SetOpKind,
+        left: Written<'a>,
+        right: Written<'a>,
+    ) -> PResult<Written<'a>> {
+        self.set_operations += 1;
+        if self.set_operations >= MAX_OPERANDS {
+            return Err(ParseError {
+                msg: "set operations of more than 32 queries",
+                at: self.cur.start,
+            });
+        }
+        let mut operands = operands(op, left);
+        operands.extend(self::operands(op, right));
+        let source = Source::SetOp(SetOp { op, operands });
+        Ok(Written::plain(vec![Expr::Star], source))
     }
 
     /// `SELECT ... [FROM source ...] [WHERE ...] [GROUP BY ...] [HAVING ...]`, its source a
@@ -1133,10 +1183,29 @@ impl<'a> Parser<'a> {
     }
 }
 
-/// `left op right`, read as `SELECT * FROM (left op right)`.
-fn set_operation<'a>(op: SetOpKind, left: Written<'a>, right: Written<'a>) -> Written<'a> {
-    let source = Source::SetOp(Box::new(SetOp { op, left, right }));
-    Written::plain(vec![Expr::Star], source)
+/// `query` as operands of `op`: its own where it is a UNION in a UNION that drops no duplicate the
+/// outer one keeps, else itself.
+fn operands<'a>(op: SetOpKind, query: Written<'a>) -> Vec<Subquery<'a>> {
+    match query.from.source {
+        Source::SetOp(SetOp {
+            op: SetOpKind::UnionAll,
+            operands,
+        }) if matches!(op, SetOpKind::Union | SetOpKind::UnionAll) => operands,
+        Source::SetOp(SetOp {
+            op: SetOpKind::Union,
+            operands,
+        }) if op == SetOpKind::Union => operands,
+        source => {
+            let from = Scope {
+                source,
+                ..query.from
+            };
+            vec![Subquery {
+                id: 0,
+                query: Box::new(Query { from, ..query }),
+            }]
+        }
+    }
 }
 
 /// The value of string literal `lex`, quotes and all: the text between them, with each `''`

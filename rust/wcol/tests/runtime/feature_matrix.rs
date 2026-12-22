@@ -66,7 +66,10 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
         ],
     ),
     ("approx_count_distinct of text", &["A25", "A25b", "A25d"]),
-    ("a constant or NULL selected", &["E09", "T12", "S19"]),
+    (
+        "a NULL selected, or a constant without FROM",
+        &["T12", "S19", "S255"],
+    ),
     (
         "boolean literals and columns in WHERE",
         &["F76", "F77", "F84"],
@@ -86,7 +89,7 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
     (
         "joins, set operations, PIVOT, UNNEST, recursive CTEs, EXISTS and correlated \
          subqueries",
-        &["S07", "S09", "S10", "S14", "S23", "S35", "S314", "S318"],
+        &["S07", "S10", "S14", "S23", "S35", "S314", "S318"],
     ),
     ("QUALIFY", &["S13"]),
     (
@@ -106,14 +109,11 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
     (
         "randomized ClickBench queries with joins, or IN, EXISTS or scalar subqueries, \
          besides the above",
-        &["Rb018", "Rb033", "Rb086"],
+        &["Rb033"],
     ),
     (
         "randomized ClickBench queries with UNION, INTERSECT or EXCEPT, besides the above",
-        &[
-            "Ra010", "Ra012", "Ra025", "Ra050", "Ra066", "Ra088", "Ra098", "Rb003", "Rb007",
-            "Rb029", "Rb056", "Rb067", "Rb087", "Rb098",
-        ],
+        &["Ra010", "Ra066", "Ra088", "Rb056"],
     ),
     (
         "randomized ClickBench queries, Rc001 on, with a FULL or CROSS JOIN, a JOIN of a \
@@ -123,16 +123,12 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
     (
         "randomized ClickBench queries, Rc001 on, with a UNION, or an INTERSECT or EXCEPT \
          but of grouped queries of one source",
-        &[
-            "Rc006", "Rc023", "Rc039", "Rc045", "Rc064", "Rc070", "Rc084", "Rc092", "Rc099",
-            "Rd004", "Rd011", "Rd017", "Rd036", "Rd069", "Rd082", "Rd087", "Rd097", "Re001",
-            "Re005", "Re035", "Re040", "Re072", "Re091",
-        ],
+        &["Rd017", "Re035"],
     ),
     (
         "randomized ClickBench queries, Rc001 on, with an expression WCOL does not compute, \
          or a CTE or derived table that holds a TIMESTAMP",
-        &["Rc002", "Rd005", "Rd020", "Re010"],
+        &["Rd005"],
     ),
     (
         "a CTE that holds the average of a DECIMAL, a DOUBLE of its integers, which no Parquet \
@@ -140,6 +136,10 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
         &["T411"],
     ),
     ("a float cast to text", &["E428"]),
+    (
+        "a UNION of two types in one column, or of a table's * without ALL",
+        &["S232", "S245", "S263"],
+    ),
 ];
 
 /// Cases of pages a build decodes only with one of `wcol-parquet`'s codec features, a known gap

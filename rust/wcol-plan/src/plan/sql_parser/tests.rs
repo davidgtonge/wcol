@@ -1021,15 +1021,11 @@ fn parse_joins() {
     }
 }
 
-/// INTERSECT binds tighter than EXCEPT, which groups from the left; ORDER BY and LIMIT after the
-/// last operand are the whole operation's, and a WITH before the first is too. UNION and ALL are
-/// refused by name.
+/// INTERSECT binds tighter than UNION and EXCEPT, which group from the left; ORDER BY and LIMIT
+/// after the last operand are the whole operation's, and a WITH before the first is too.
+/// INTERSECT ALL and EXCEPT ALL are refused by name.
 #[test]
 fn parse_set_operations() {
-    let set_op = |query: &Written<'static>| match &query.from.source {
-        Source::SetOp(set_op) => (**set_op).clone(),
-        other => panic!("not a set operation: {other:?}"),
-    };
     let q = parse_sql_v0(
         "WITH w AS (SELECT k FROM t) SELECT k FROM w EXCEPT SELECT k FROM u \
          INTERSECT DISTINCT SELECT k FROM v EXCEPT SELECT k FROM x ORDER BY k LIMIT 3",
@@ -1040,25 +1036,80 @@ fn parse_set_operations() {
         (q.from.with.len(), q.order_by.len(), q.limit),
         (1, 1, Some(3))
     );
-    let last = set_op(&q);
-    assert_eq!((last.op, table(&last.right)), (SetOpKind::Except, "x"));
-    let first = set_op(&last.left);
-    assert_eq!((first.op, table(&first.left)), (SetOpKind::Except, "w"));
-    let intersect = set_op(&first.right);
-    assert_eq!(intersect.op, SetOpKind::Intersect);
-    assert_eq!(
-        (table(&intersect.left), table(&intersect.right)),
-        ("u", "v")
-    );
+    assert_eq!(set_operation(&q), "((w EXCEPT (u INTERSECT v)) EXCEPT x)");
     for (sql, refusal) in [
-        ("SELECT k FROM t UNION SELECT k FROM u", "UNION"),
-        ("SELECT k FROM t INTERSECT ALL SELECT k FROM u", "ALL"),
+        ("SELECT k FROM t EXCEPT ALL SELECT k FROM u", "EXCEPT ALL"),
+        (
+            "SELECT k FROM t INTERSECT ALL SELECT k FROM u",
+            "INTERSECT ALL",
+        ),
     ] {
         let err = parse_sql_v0(sql).unwrap_err();
         assert!(err.msg.contains(refusal), "{sql}: {}", err.msg);
     }
-    // An operand's own ORDER BY or LIMIT is in a nested query.
+    // An operand's own ORDER BY or LIMIT is in parentheses.
     assert!(parse_sql_v0("SELECT k FROM t LIMIT 1 EXCEPT SELECT k FROM u").is_err());
+}
+
+/// The tables `query` reads, with its set operations between them.
+fn set_operation(query: &Written<'_>) -> String {
+    match &query.from.source {
+        Source::SetOp(set_op) => {
+            let op = match set_op.op {
+                SetOpKind::UnionAll => " UNION ALL ",
+                SetOpKind::Union => " UNION ",
+                SetOpKind::Intersect => " INTERSECT ",
+                SetOpKind::Except => " EXCEPT ",
+            };
+            let operands = set_op.operands.iter();
+            let operands: Vec<_> = operands.map(|o| set_operation(&o.query)).collect();
+            format!("({})", operands.join(op))
+        }
+        Source::Nested { query, .. } => format!("[{}]", set_operation(query)),
+        _ => table(query).to_string(),
+    }
+}
+
+/// A chain of one UNION is one operation: of UNION ALLs, and of what a UNION drops the
+/// duplicates of anyway. An operand in parentheses is a nested query where it orders or cuts its
+/// rows, or has a WITH.
+#[test]
+fn a_chain_of_unions_is_one_operation() {
+    let select = |table: &str| format!("SELECT k FROM {table}");
+    let [a, b, c] = ["a", "b", "c"].map(select);
+    for (sql, expected) in [
+        (
+            format!("{a} UNION ALL {b} UNION ALL {c}"),
+            "(a UNION ALL b UNION ALL c)",
+        ),
+        (
+            format!("{a} UNION ALL {b} UNION {c}"),
+            "(a UNION b UNION c)",
+        ),
+        (
+            format!("{a} UNION {b} UNION ALL {c}"),
+            "((a UNION b) UNION ALL c)",
+        ),
+        (
+            format!("{a} UNION ALL ({b} UNION ALL {c})"),
+            "(a UNION ALL b UNION ALL c)",
+        ),
+        (
+            format!("{a} UNION ALL {b} INTERSECT {c}"),
+            "(a UNION ALL (b INTERSECT c))",
+        ),
+        (
+            format!("({a} LIMIT 1) UNION ALL ({b}) UNION ALL (WITH c AS ({b}) {c})"),
+            "([a] UNION ALL b UNION ALL [c])",
+        ),
+    ] {
+        let query = parse_sql_v0(&sql).unwrap_or_else(|e| panic!("{sql}: {}", e.msg));
+        assert_eq!(set_operation(&query), expected, "{sql}");
+    }
+    let chain = |operands: usize| vec![a.as_str(); operands].join(" UNION ALL ");
+    assert!(parse_sql_v0(&chain(32)).is_ok());
+    let err = parse_sql_v0(&chain(33)).unwrap_err();
+    assert!(err.msg.contains("32"), "{}", err.msg);
 }
 
 /// `[NOT] EXISTS (query)` is a predicate, NOT folded into it; a SELECT without FROM reads one row.

@@ -1,12 +1,13 @@
 //! A grouped query's expressions over its keys and aggregates that the finaliser does not compute
-//! (`CASE WHEN COUNT(*) > 1 ...`, `LENGTH(key)`, `a || b`), rewritten as if a row query had been
-//! written over the groups: it reads the keys and aggregates from the grouped query nested in it
-//! and computes everything over them as a scan computes any row's expressions. Nested in a
+//! (`CASE WHEN COUNT(*) > 1 ...`, `LENGTH(key)`, `a || b`), or constants beside aggregates alone,
+//! rewritten as if a row query had been written over the groups: it reads the keys and aggregates
+//! from the grouped query nested in it and computes everything over them as a scan computes any row's expressions. Nested in a
 //! reader, that row query merges into it, so a CTE's or derived table's expressions cost no step
 //! more than its groups do. A pure rewrite of the syntax tree, which [`super::unnest`] applies
 //! last, so that every other rewrite reads a grouped query as written. A query that reads
 //! anything but its keys and aggregates is left as it is, which the planner refuses.
 
+use super::constants::constant;
 use super::inline::{grouped, has_window};
 use super::lower::same_name;
 use super::plan::{cast_to, output_name};
@@ -45,10 +46,15 @@ fn apart<'a>(query: &Written<'a>, names: &'a Names) -> Option<Written<'a>> {
     let kept = having
         .as_ref()
         .is_none_or(|having| groups.finalised(having));
-    let order = query.order_by.iter().map(|item| &item.expr);
-    let mut computed = (query.select.iter().map(|item| &item.expr)).chain(order);
-    // A text alone is a constant beside the groups, not computed over them.
-    if kept && computed.all(|expr| matches!(expr, Expr::Str(_)) || groups.finalised(expr)) {
+    // Beside keys a constant is one more of them ([`super::constants`]), which an aggregate's one
+    // group, there even of no rows, cannot have.
+    let selected = |item: &SelectItem<'a>| match constant(&item.expr) {
+        true => !query.group_by.is_empty(),
+        false => groups.finalised(&item.expr),
+    };
+    let ordered =
+        |item: &OrderItem<'a>| matches!(item.expr, Expr::Str(_)) || groups.finalised(&item.expr);
+    if kept && query.select.iter().all(selected) && query.order_by.iter().all(ordered) {
         return None;
     }
 

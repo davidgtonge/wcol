@@ -11,6 +11,7 @@ pub use plan::{
 
 mod ast;
 mod beside;
+mod constants;
 mod cut;
 mod fuse;
 mod inline;
@@ -24,6 +25,7 @@ mod scalar;
 mod split;
 #[cfg(test)]
 mod tests;
+mod union;
 mod unnest;
 mod walk;
 

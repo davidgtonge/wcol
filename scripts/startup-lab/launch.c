@@ -1,5 +1,7 @@
 // launch N ROUNDS: each round runs every command of a file (one per line: label<TAB>argv words
-// split by \x1f) once, in turn, and reports per label: time from spawn to the first stdout byte,
+// split by \x1f) once, in an order drawn afresh each round (what ran just before a launch, DuckDB
+// above all, changes its time by up to 2 ms, so a fixed order favours one build), and reports per
+// label: time from spawn to the first stdout byte,
 // to EOF, to exit reaped; user+sys CPU; minor faults; context switches. Medians and minima.
 #define _GNU_SOURCE
 #include <fcntl.h>
@@ -30,7 +32,11 @@ int main(int argc, char **argv) {
     args[n++] = av;
   }
   double *v = calloc((size_t)n * FIELDS * rounds, sizeof *v); int failed[256] = {0};
-  for (int r = 0; r < rounds; r++) for (int c = 0; c < n; c++) {
+  int order[256]; for (int c = 0; c < n; c++) order[c] = c;
+  srand(7);
+  for (int r = 0; r < rounds; r++) for (int i = 0; i < n; i++) {
+    if (i == 0) for (int k = n - 1; k > 0; k--) { int j = rand() % (k + 1), was = order[k]; order[k] = order[j]; order[j] = was; }
+    int c = order[i];
     if (failed[c]) continue;
     if (getenv("DROP") && system("sync; echo 3 | sudo tee /proc/sys/vm/drop_caches > /dev/null")) return 1;
     int p[2]; if (pipe2(p, O_CLOEXEC)) return 1;

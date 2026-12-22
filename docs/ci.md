@@ -127,14 +127,21 @@ RUNS=5 THREADS=4 BUDGET_GIB=12 KILL_GIB=13 MIN_FREE_GIB=5 \
   is listed in the table but fails nothing: it is not WCOL's to fix. Speed never fails it.
   DuckDB runs each query whatever WCOL's result, so every query has its time.
 
+## `native host`
+
+The native host's own tests (`cargo test -p wcol --lib --bin native_run`), on macOS and Windows.
+`check` runs them on Linux with the rest. Windows leaves out what `native_run` does not use
+(`rust/wcol/src/lib.rs`).
+
 ## Release binaries
 
-`.github/workflows/release.yml` builds `native_run` for Linux on x86-64 (AVX2 and later) and
-arm64, runs it on clean Ubuntu 22.04 and 24.04 images, and attaches the archives and their
-SHA-256 sums to a release that exists already. Run it by hand after tagging:
+`.github/workflows/release.yml` builds `native_run` for Linux (x86-64 and arm64), macOS (Apple
+silicon) and Windows (x86-64), and attaches the archives and their SHA-256 sums to a release that
+exists already. x86-64 builds need AVX2. Nothing is published unless every platform gives the
+same answers to ClickBench's queries on the 500k sample. Run it by hand after tagging:
 
 ```bash
-gh workflow run release.yml -f tag=v0.1.0
+gh workflow run release.yml -f tag=v0.1.1
 ```
 
 ## Durations

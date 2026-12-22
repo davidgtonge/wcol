@@ -31,6 +31,9 @@ use std::fmt;
 use std::process::ExitStatus;
 use std::time::Duration;
 
+use wcol_data::error::WcolResult;
+
+use crate::native_job::RanGraph;
 use crate::run_native::{Memory, NativeError, SinkOutput};
 
 pub use coordinator::{run_procs, start, Procs, Running};
@@ -45,6 +48,15 @@ pub struct ProcsRun {
     pub placement: Placement,
     /// What each process measured, by process.
     pub processes: Vec<ProcessRun>,
+}
+
+impl RanGraph for ProcsRun {
+    fn root(&self) -> WcolResult<&[u8]> {
+        match self.sinks.as_slice() {
+            [root] => Ok(&root.out),
+            sinks => Err(format!("{} sinks where the root is one", sinks.len()).into()),
+        }
+    }
 }
 
 /// What one process measured of its part of a run.

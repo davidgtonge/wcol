@@ -1,7 +1,7 @@
 name: Release binaries
 
-# native_run for Linux on x86-64 and arm64, attached to a release that exists already:
-#   gh workflow run release.yml -f tag=v0.1.0
+# native_run for Linux, macOS and Windows, attached to a release that exists already:
+#   gh workflow run release.yml -f tag=v0.1.1
 # A pull request that changes this file builds and tests the same archives and publishes nothing.
 on:
   pull_request:
@@ -17,19 +17,26 @@ permissions:
 
 jobs:
   build:
-    name: build (${{ matrix.arch }})
+    name: build (${{ matrix.target }})
     strategy:
+      fail-fast: false
       matrix:
         # Ubuntu 22.04's glibc (2.35), so the binary runs there and on anything newer.
         include:
-          - runner: ubuntu-22.04
-            arch: x86_64
-          - runner: ubuntu-22.04-arm
-            arch: aarch64
+          - { runner: ubuntu-22.04, target: linux-x86_64 }
+          - { runner: ubuntu-22.04-arm, target: linux-aarch64 }
+          - { runner: macos-15, target: macos-aarch64 }
+          - { runner: windows-2022, target: windows-x86_64, exe: .exe }
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
     env:
-      ARCHIVE: wcol-linux-${{ matrix.arch }}
+      NAME: wcol-${{ matrix.target }}
+      BIN: native_run${{ matrix.exe }}
+      PYTHONUTF8: "1"
+      MSYS_NO_PATHCONV: "1" # Git Bash would rewrite the slashes in a query
     steps:
       - uses: actions/checkout@v4
         with:
@@ -43,7 +50,7 @@ jobs:
       - name: Third-party licences
         working-directory: rust
         run: |
-          cargo tree --locked -p wcol --features native -e normal --prefix none --format '{p}' | grep -v '(/' > "$RUNNER_TEMP/linked"
+          cargo tree --locked -p wcol --features native -e normal --prefix none --format '{p}' | grep -v '(.*[/\\]' > "$RUNNER_TEMP/linked"
           cargo metadata --locked --all-features --format-version 1 | python3 -c '
           import json, pathlib, sys
           linked = {tuple(line.split()[:2]) for line in open(sys.argv[1])}
@@ -62,36 +69,68 @@ jobs:
           grep -c '^=' "$RUNNER_TEMP/THIRD-PARTY-LICENSES"
       - name: Archive
         run: |
-          mkdir "$ARCHIVE"
-          cp rust/target/release/native_run LICENSE "$RUNNER_TEMP/THIRD-PARTY-LICENSES" "$ARCHIVE/"
-          tar czf "$ARCHIVE.tar.gz" "$ARCHIVE"
-          ls -l "$ARCHIVE" "$ARCHIVE.tar.gz"
-          objdump -T "$ARCHIVE/native_run" | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1
-      # On images with no Rust and nothing installed: the archive alone must answer.
+          mkdir "$NAME"
+          cp "rust/target/release/$BIN" LICENSE "$RUNNER_TEMP/THIRD-PARTY-LICENSES" "$NAME/"
+          if [ "$RUNNER_OS" = Windows ]; then 7z a "$NAME.zip" "$NAME"; else tar czf "$NAME.tar.gz" "$NAME"; fi
+          ls -l "$NAME" "$NAME".*
+      # Images with no Rust and nothing installed: the archive alone must answer.
       - name: Run on clean images
+        if: runner.os == 'Linux'
         run: |
+          objdump -T "$NAME/$BIN" | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1
           for image in ubuntu:22.04 ubuntu:24.04; do
             docker run --rm -v "$PWD:/repo:ro" "$image" bash -ec '
               tar xzf "/repo/$1.tar.gz" -C /tmp
-              "/tmp/$1/native_run" /repo/data/hits_subset_500k.parquet \
-                "SELECT RegionID, COUNT(DISTINCT UserID) AS u FROM hits GROUP BY RegionID ORDER BY u DESC, RegionID LIMIT 3"
-            ' _ "$ARCHIVE" | tee "$RUNNER_TEMP/answer"
-            grep -q RegionID "$RUNNER_TEMP/answer"
+              "/tmp/$1/native_run" /repo/data/hits_subset_500k.parquet "SELECT COUNT(*) FROM hits"
+            ' _ "$NAME" | grep 500000
           done
+      - name: ClickBench's answers on the 500k sample
+        run: |
+          n=0
+          while IFS= read -r sql; do
+            answer=$("$NAME/$BIN" data/hits_subset_500k.parquet "${sql%$'\r'}" --threads 4 2>/dev/null) || answer=failed
+            echo "Q$n ${answer%$'\r'}"
+            n=$((n + 1))
+          done < clickbench/wcol/queries.sql > "$NAME.answers"
+          [ "$n" -eq 43 ] && ! grep ' failed$' "$NAME.answers"
       - uses: actions/upload-artifact@v4
         with:
-          name: ${{ env.ARCHIVE }}
-          path: ${{ env.ARCHIVE }}.tar.gz
+          name: ${{ env.NAME }}
+          path: |
+            ${{ env.NAME }}.tar.gz
+            ${{ env.NAME }}.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: answers-${{ matrix.target }}
+          path: ${{ env.NAME }}.answers
+
+  # CI checks Linux's answers against DuckDB's; here every platform must give the same ones.
+  # Q17's LIMIT has no order, so any of its rows is right.
+  answers:
+    name: same answers everywhere
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: answers-*
+          merge-multiple: true
+      - run: |
+          for f in *.answers; do
+            echo "$f"
+            diff <(grep -v '^Q17 ' wcol-linux-x86_64.answers) <(grep -v '^Q17 ' "$f")
+          done
 
   publish:
     if: github.event_name == 'workflow_dispatch'
-    needs: build
+    needs: [build, answers]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
     steps:
       - uses: actions/download-artifact@v4
         with:
+          pattern: wcol-*
           merge-multiple: true
       # No --clobber: a published file never changes.
       - name: Attach to the release
@@ -99,5 +138,5 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ inputs.tag }}
         run: |
-          sha256sum *.tar.gz | tee SHA256SUMS
-          gh release upload "$TAG" *.tar.gz SHA256SUMS --repo "$GITHUB_REPOSITORY"
+          sha256sum wcol-* | tee SHA256SUMS
+          gh release upload "$TAG" wcol-* SHA256SUMS --repo "$GITHUB_REPOSITORY"

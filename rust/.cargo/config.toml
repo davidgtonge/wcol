@@ -7,3 +7,8 @@ rustflags = ["-C", "panic=abort"]
 # RUSTFLAGS replaces this: `RUSTFLAGS='-C target-cpu=x86-64'` builds for an older CPU.
 [target.'cfg(all(target_arch = "x86_64", target_os = "linux"))']
 rustflags = ["-C", "target-cpu=x86-64-v3"]
+
+# The released Windows binary: the same instructions, and the C runtime linked in, so that it
+# runs without Visual C++'s redistributable.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-cpu=x86-64-v3", "-C", "target-feature=+crt-static"]

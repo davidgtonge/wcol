@@ -43,10 +43,10 @@ mod wiring;
 use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{self, ErrorKind, Write};
-use std::os::unix::fs::FileExt;
 use std::time::{Duration, Instant};
 
 use crate::alloc_track;
+use crate::file_at::read_exact_at;
 use wcol_data::error::{ErrorClass, WcolError};
 use wcol_exec::program::types::{CLAIM_SOURCE, NO_UNIT};
 use wcol_exec::tasks::reduce::frame_bytes;
@@ -286,7 +286,7 @@ impl From<Threads> for Executor {
 /// buffer, so no source is ever held whole.
 #[derive(Clone, Copy, Debug)]
 pub enum Source<'a> {
-    /// A file, read in place by any thread (`pread`).
+    /// A file, read in place by any thread ([`file_at`](crate::file_at)).
     File(&'a File),
     /// Bytes already in memory: a test fake for fixtures. Production callers read files.
     Memory(&'a [u8]),
@@ -298,7 +298,7 @@ impl Source<'_> {
         let len = buf.len();
         let out_of_range = || format!("read at {offset}+{len} is out of range");
         match self {
-            Source::File(file) => file.read_exact_at(buf, offset).map_err(|err| {
+            Source::File(file) => read_exact_at(file, buf, offset).map_err(|err| {
                 if err.kind() == ErrorKind::UnexpectedEof {
                     out_of_range()
                 } else {

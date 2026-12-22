@@ -56,6 +56,23 @@ jobs:
       - name: ClickBench on Miniflare
         run: npm run clickbench:local
 
+  # The released binaries' other systems: the native host's own tests, spilling included.
+  host:
+    name: native host (${{ matrix.runner }})
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-15, windows-2022]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
+      - working-directory: rust
+        run: cargo test --locked -p wcol --features native --lib --bin native_run
+
   # native_bench's work counters and instruction counts on the 500k sample, against
   # scripts/speed-gate-baseline.json (docs/speed-gate.md). Its own job, beside `check`.
   speed-gate:

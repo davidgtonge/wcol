@@ -659,7 +659,12 @@ pub(crate) fn build_join_graph(
     }));
     for task in joined {
         let program = match task.program {
-            TaskProgram::Scan(program) => TaskProgram::Join(join(program)),
+            TaskProgram::Scan(program) => {
+                let program = join(program);
+                // Refused here, not once its task opens.
+                program.keys()?;
+                TaskProgram::Join(program)
+            }
             program => program,
         };
         tasks.push(ExecutionTask {

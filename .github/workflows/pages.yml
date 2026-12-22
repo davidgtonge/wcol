@@ -1,6 +1,6 @@
 name: Pages
 
-# The project's site (site/) on GitHub Pages, https://davidgtonge.github.io/wcol/. Published by
+# The project's site (site/) on GitHub Pages, https://wcol.dev/. Published by
 # hand only, from main, so that merging never publishes. A pull request that changes the site
 # builds it the same way and keeps the result as the `github-pages` artifact, to look at first.
 on:

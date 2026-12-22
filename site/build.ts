@@ -7,14 +7,16 @@
 import fs from "node:fs";
 import path from "node:path";
 import { latestRun } from "./bench.ts";
-import { benchmarks, docs, home, howItWorks, page, playground } from "./pages.ts";
+import { home } from "./home.ts";
+import { benchmarks, docs, howItWorks, page, playground } from "./pages.ts";
+import { readGrid, scaling } from "./scaling.ts";
 
 const SITE = import.meta.dirname;
 const ROOT = path.dirname(SITE);
 const DIST = path.join(SITE, "dist");
 const APP = path.join(ROOT, "dist/browser");
 const SAMPLE = "data/hits_subset_500k.parquet";
-/** The path the site is served under: `/wcol/` at davidgtonge.github.io. */
+/** The path the site is served under: `/` at wcol.dev, `/<repository>/` on a fork without a domain. */
 const BASE = process.argv.find((arg) => arg.startsWith("--base="))?.slice("--base=".length) ?? "/";
 /** Pages this site replaced, whose addresses were public. */
 const MOVED = ["01-sql-to-graph", "02-exchanges", "03-parquet", "04-streaming", "05-one-graph-two-hosts", "v2-data-flow"];
@@ -30,16 +32,18 @@ if (!fs.existsSync(APP)) throw new Error("no dist/browser: run npm run build:was
 fs.rmSync(DIST, { recursive: true, force: true });
 
 const run = latestRun(path.join(ROOT, "docs/results"));
-write("index.html", page("/", "WCOL: SQL for Parquet files", home(run)));
+const grid = readGrid(path.join(ROOT, "docs/results/scaling-grid.csv"));
+write("index.html", page("/", "WCOL: SQL for Parquet files", home(run, grid)));
 write("how-it-works/index.html", page("/how-it-works/", "How it works", howItWorks()));
 write("benchmarks/index.html", page("/benchmarks/", "Benchmarks", benchmarks(run)));
+write("scaling/index.html", page("/scaling/", "Scaling", scaling(grid)));
 write("docs/index.html", page("/docs/", "Docs", docs()));
 
 fs.cpSync(APP, path.join(DIST, "playground"), { recursive: true });
 write("playground/index.html", playground(fs.readFileSync(path.join(APP, "index.html"), "utf8")));
 fs.cpSync(path.join(ROOT, SAMPLE), path.join(DIST, "playground", SAMPLE));
 
-for (const file of ["site.css", "nav.css", "query.svg"]) fs.copyFileSync(path.join(SITE, file), path.join(DIST, file));
+for (const file of ["site.css", "nav.css", "scaling.css", "copy.js", "query.svg"]) fs.copyFileSync(path.join(SITE, file), path.join(DIST, file));
 for (const name of MOVED) {
   write(
     `${name}.html`,

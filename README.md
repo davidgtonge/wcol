@@ -13,7 +13,7 @@ The performance figures are provisional project benchmarks on four-vCPU CI runne
 ClickBench workload uses about 100 million rows in a single 14.8 GB Parquet file.
 [Benchmark details](#performance)
 
-[Website](https://davidgtonge.github.io/wcol/) ·
+[Website](https://wcol.dev/) ·
 [Architecture documentation](docs/architecture.md) ·
 [Deploy to Cloudflare](docs/deploy.md)
 

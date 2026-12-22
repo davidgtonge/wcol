@@ -4,7 +4,8 @@
  * All benchmark tables and SVG charts are generated directly from docs/results/*.csv.
  *
  *   npm run build:site
- *   npm run build:site -- --playground   # also embeds dist/browser when present
+ *   npm run build:site -- --playground     # also embeds dist/browser when present
+ *   npm run build:site -- --base=/wcol/    # for a host that serves the site under a path
  */
 
 import { execFileSync } from "node:child_process";
@@ -16,6 +17,8 @@ import {
   type BenchRun,
   ciRatioProfileSvg,
   coreScalingSvg,
+  type FeatureMatrix,
+  featureMatrix,
   geomean,
   loadAllCiRuns,
   loadClickHouseLab,
@@ -42,6 +45,8 @@ const SITE = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const ROOT = path.resolve(SITE, "..");
 const DIST = path.join(SITE, "dist");
 const withPlayground = process.argv.includes("--playground");
+/** The path the site is served under, with its slashes: `/wcol/` at davidgtonge.github.io. */
+const BASE = process.argv.find((arg) => arg.startsWith("--base="))?.slice("--base=".length) ?? "/";
 
 marked.setOptions({ gfm: true, breaks: false });
 
@@ -49,7 +54,20 @@ function writeRoute(urlPath: string, html: string) {
   const dir = urlPath === "/" ? DIST : path.join(DIST, urlPath.replace(/^\//, "").replace(/\/$/, ""));
   fs.mkdirSync(dir, { recursive: true });
   const file = urlPath === "/" ? path.join(DIST, "index.html") : path.join(dir, "index.html");
-  fs.writeFileSync(file, html);
+  // Pages link from the site's root; the host's path goes in front here, once.
+  fs.writeFileSync(file, html.replace(/\b(href|src)="\/(?!\/)/g, `$1="${BASE}`));
+}
+
+/** GitHub Pages served the explainers at its root before this site: keep those links working. */
+function redirectOldExplainers() {
+  for (const name of fs.readdirSync(path.join(DIST, "explainers"))) {
+    if (!name.endsWith(".html") || name === "index.html") continue;
+    const to = `explainers/${name}`;
+    fs.writeFileSync(
+      path.join(DIST, name),
+      `<!DOCTYPE html>\n<meta charset="utf-8">\n<title>Moved</title>\n<meta http-equiv="refresh" content="0; url=${to}">\n<a href="${to}">This page has moved.</a>\n`,
+    );
+  }
 }
 
 function copyTree(src: string, dest: string, keep: (name: string) => boolean = () => true) {
@@ -142,6 +160,7 @@ type SiteData = {
   cfCold: ReturnType<typeof loadCloudflareAthena>;
   cfHot: ReturnType<typeof loadCloudflareAthena>;
   wasmSizes: ReturnType<typeof wasmSizeData>;
+  matrix: FeatureMatrix;
   loc: number;
   memorySvg: string;
   scalingSvg: string;
@@ -161,8 +180,8 @@ function homeBody(d: SiteData): string {
 
   return `
 <h1>WCOL</h1>
-<p class="lead">A lightweight, high-performance columnar SQL execution engine written in Rust.</p>
-<p>WCOL is designed around bounded memory, explicit execution roles, and runtime-independent computation. The same compiled Rust execution core runs inside native multi-threaded processes, browser Web Workers, and distributed serverless environments on Cloudflare Durable Objects and Containers—without rewriting operators for each host.</p>
+<p class="lead">A columnar SQL engine for Parquet files, written in Rust.</p>
+<p>You give WCOL a memory budget, and it plans, runs and spills to fit it. One Rust planner and execution core runs natively on every core of a machine, in a browser's Web Worker, and across Cloudflare Durable Objects and Containers. The operators are not rewritten for each host.</p>
 <p class="links-row"><a href="https://github.com/davidgtonge/wcol">GitHub</a> · <a href="/docs/">Documentation</a> · <a href="/playground/">Browser demo</a> · <a href="/benchmarks/">Benchmarks</a></p>
 
 <hr>
@@ -191,9 +210,9 @@ function homeBody(d: SiteData): string {
   <tr><th></th><th>Native</th><th>Browser</th><th>Distributed (Cloudflare)</th></tr>
 </thead>
 <tbody>
-  <tr><td>Execution units</td><td>OS threads</td><td>Web Workers</td><td>Durable Objects + Containers</td></tr>
-  <tr><td>Data transfer</td><td>In-process moved buffers</td><td>Worker messaging</td><td>Streaming RPC (64 KiB WCS)</td></tr>
-  <tr><td>Storage</td><td>Local files / object storage</td><td>Local File / HTTP Range</td><td>R2 object storage</td></tr>
+  <tr><td>Execution units</td><td>OS threads, or processes</td><td>One Web Worker</td><td>Durable Objects + Containers</td></tr>
+  <tr><td>Data transfer</td><td>Buffers moved between threads</td><td>Bounded pipes inside the worker</td><td>Streaming RPC (64 KiB WCS)</td></tr>
+  <tr><td>Storage</td><td>Local files</td><td>Local File / HTTP Range</td><td>R2 object storage</td></tr>
   <tr><td>Spill</td><td>Temporary local files</td><td>Refused pre-open if over budget</td><td>R2 sorted/partitioned runs or container NVMe</td></tr>
   <tr><td>Execution core</td><td>Rust (native)</td><td>Rust / Wasm</td><td>Rust / Wasm (+ native container reducer)</td></tr>
 </tbody>
@@ -202,7 +221,7 @@ function homeBody(d: SiteData): string {
 
 <h3>Why these choices matter</h3>
 <ul>
-  <li><strong>Sans-I/O state machines separate computation from transport.</strong> Every task is a <code>StreamPoolSession</code> driven by a pure <code>step()</code> loop that never performs I/O or allocates inside hot loops. The host only supplies bytes and drains ports, so the same graph executes deterministically on one thread for testing, across native CPU cores, or across hundreds of Durable Objects.</li>
+  <li><strong>Sans-I/O state machines separate computation from transport.</strong> Every task is a <code>StreamPoolSession</code> driven by a <code>step()</code> loop that does no I/O. The host only supplies bytes and drains ports, so the same graph runs on one thread in a fixed order for testing, across native CPU cores, or across Durable Objects (as configured, up to 32 scans and 128 reducers).</li>
   <li><strong>Zero-copy locally, bounded streams remotely.</strong> Native edges move ownership of double-buffered <code>Vec</code> frames between threads without serialising. Distributed edges stream fixed-cap 64 KiB WCS frames with at most one pending read and one ready chunk per port, propagating backpressure from a slow reducer all the way back to R2 range requests.</li>
   <li><strong>Memory is accounted for before work begins.</strong> Before any task opens, the host reserves every task's minimum floor; graphs exceeding the budget fail immediately instead of crashing mid-query. Additional memory is granted from a shared pool or refused, triggering 16-way hash-partitioned spill whose in-memory blocks share the exact format of disk and R2 spill blocks.</li>
   <li><strong>Columnar kernels avoid materialisation.</strong> Parquet pages decompress directly into a single compacting arena and lend borrowed views to filters and combiners. Dictionary-encoded strings remain integer IDs through predicates and partial aggregation; wide top-k queries defer reading output-only columns to a second pass over only the winning row IDs.</li>
@@ -212,7 +231,7 @@ function homeBody(d: SiteData): string {
 <hr>
 
 <h2>Performance</h2>
-<p>On GitHub CI's 4-vCPU runners over the full 100M-row ClickBench <code>hits.parquet</code> file (14.8&nbsp;GB), across all ${x.rows.length} queries WCOL took ${x.geoMean.toFixed(2)}× DuckDB's time on x86-64${arm ? ` and ${arm.geoMean.toFixed(2)}× on arm64` : ""} (geometric mean).</p>
+<p>On GitHub CI's 4-vCPU runners over the full 100M-row ClickBench <code>hits.parquet</code> file (14.8&nbsp;GB), across all ${x.rows.length} queries WCOL took ${x.geoMean.toFixed(2)}× DuckDB's time on x86-64 (${escapeHtml(x.cpu)})${arm ? ` and ${arm.geoMean.toFixed(2)}× on arm64 (${escapeHtml(arm.cpu)})` : ""}, by geometric mean. These are the project's own runs of ClickBench's queries and data, not results ClickBench has published.</p>
 
 <p class="meta">Established CI · warm metadata on both engines · 4 threads, 12 GiB · commit <code>${x.commit}</code> · run <a href="https://github.com/davidgtonge/wcol/actions/runs/${x.run}">${x.run}</a></p>
 <div class="table-scroll">
@@ -246,7 +265,7 @@ function homeBody(d: SiteData): string {
 </tbody>
 </table>
 </div>
-<p class="small muted">Ratios below 1.0× mean WCOL was faster (+10&nbsp;ms shift per ClickBench scoring). ${answers.matched} of ${x.rows.length} answers matched DuckDB; ${answers.timedOnly.join(", ")} (unordered <code>LIMIT 10</code>, which many answers satisfy) was timed only. In a separate 1&nbsp;GiB CI run on branch <code>bench-memory</code> at <code>8c1dd40</code> (<a href="https://github.com/davidgtonge/wcol/actions/runs/50595273163">50595273163</a>), both engines completed all 43 queries; WCOL took <code>0.644×</code> DuckDB's time on x86-64 and <code>0.647×</code> on arm64.</p>
+<p class="small muted">Ratios below 1.0× mean WCOL was faster (10&nbsp;ms is added to both times, as ClickBench does). GitHub's runners change CPU from run to run, so compare the two engines within a row, not rows with each other. ${answers.matched} of ${x.rows.length} answers matched DuckDB; ${answers.timedOnly.join(", ")} (unordered <code>LIMIT 10</code>, which many answers satisfy) was timed only. In a separate 1&nbsp;GiB CI run on branch <code>bench-memory</code> at <code>8c1dd40</code> (<a href="https://github.com/davidgtonge/wcol/actions/runs/50595273163">50595273163</a>), both engines completed all 43 queries; WCOL took <code>0.644×</code> DuckDB's time on x86-64 and <code>0.647×</code> on arm64.</p>
 
 <figure class="figure">
   ${d.memorySvg}
@@ -275,10 +294,10 @@ function homeBody(d: SiteData): string {
 <h2>Project status</h2>
 <p>WCOL is open-source research software under active development, not a drop-in warehouse replacement.</p>
 <ul>
-  <li><strong>Implemented SQL:</strong> <code>SELECT</code> over one source table (one or multiple Parquet files with identical schema); predicates, arithmetic, string functions, <code>LIKE</code>, regex (<code>REGEXP_REPLACE</code> / <code>WHERE</code>), <code>CASE WHEN</code>; <code>GROUP BY</code>, <code>HAVING</code>, <code>COUNT(DISTINCT)</code>, <code>APPROX_COUNT_DISTINCT</code> (HLL); <code>ORDER BY</code>, <code>LIMIT</code>/<code>OFFSET</code>; CTEs (<code>WITH</code>) and non-correlated subqueries (<code>IN</code>, scalar); window functions (<code>ROW_NUMBER</code>, <code>RANK</code>, <code>DENSE_RANK</code>, <code>COUNT</code>/<code>SUM</code>/<code>AVG OVER</code>, <code>LAG</code>/<code>LEAD</code> of a number); JSON and Hive-partitioned Parquet output; optional <code>CREATE MODEL</code> k-means. In CI, ${answers.matched} of the ${x.rows.length} ClickBench answers match DuckDB's; ${answers.timedOnly.join(", ")} is timed only. Of 200 randomized ClickBench-style queries in the feature matrix (<code>cargo test -p wcol --features native,kmeans --test feature_matrix</code>), WCOL answers 119 at <code>9ffb34e</code>, all as DuckDB does.</li>
+  <li><strong>Implemented SQL:</strong> <code>SELECT</code> over one source table (one or multiple Parquet files with identical schema); predicates, arithmetic, string functions, <code>LIKE</code>, regex (<code>REGEXP_REPLACE</code> / <code>WHERE</code>), <code>CASE WHEN</code>; <code>GROUP BY</code>, <code>HAVING</code>, <code>COUNT(DISTINCT)</code>, <code>APPROX_COUNT_DISTINCT</code> (HLL); <code>ORDER BY</code>, <code>LIMIT</code>/<code>OFFSET</code>; CTEs (<code>WITH</code>) and non-correlated subqueries (<code>IN</code>, scalar); window functions (<code>ROW_NUMBER</code>, <code>RANK</code>, <code>DENSE_RANK</code>, <code>COUNT</code>/<code>SUM</code>/<code>AVG OVER</code> with running and sliding <code>ROWS</code> frames, <code>LAG</code>/<code>LEAD</code> of a number); JSON and Hive-partitioned Parquet output; optional <code>CREATE MODEL</code> k-means. In CI, ${answers.matched} of the ${x.rows.length} ClickBench answers match DuckDB's; ${answers.timedOnly.join(", ")} is timed only. Of ${d.matrix.queries} randomized ClickBench-style queries in the feature matrix (<code>cargo test -p wcol --features native,kmeans --test feature_matrix</code>), WCOL answers ${d.matrix.answered} at <code>${d.matrix.commit}</code>, all as DuckDB does, and refuses the rest (<a href="https://github.com/davidgtonge/wcol/actions/runs/${d.matrix.run}">CI run</a>).</li>
   <li><strong>Supported formats &amp; hosts:</strong> Parquet (flat columns: booleans, integers, floats, strings/JSON/ENUM, <code>DATE</code>, <code>TIME</code>, <code>TIMESTAMP</code>, <code>DECIMAL</code> up to 18 digits, <code>UUID</code>; Uncompressed, Snappy, optional GZIP and ZSTD). Native Linux/macOS (x86-64-v3 &amp; arm64), Browser WebAssembly, and Cloudflare Workers / Durable Objects / Containers.</li>
-  <li><strong>Current limitations:</strong> One source table per job; joins, <code>INTERSECT</code>/<code>EXCEPT</code> and <code>EXISTS</code> only where they fuse on that table's group keys; no <code>UNION</code>, <code>RIGHT</code>/<code>FULL</code>/<code>CROSS</code> joins, nested columns or <code>WITH RECURSIVE</code> yet. Window functions are limited (no <code>MIN</code>/<code>MAX OVER</code>, sliding frames or <code>LAG</code>/<code>LEAD</code> of text yet).</li>
-  <li><strong>Planned (not implemented):</strong> General hash joins, broader SQL coverage, production Cloudflare re-deployment of the latest 43-query <code>main</code> build, and external ecosystem integrations such as Spark and dbt adapters.</li>
+  <li><strong>Current limitations:</strong> A query reads one table. General joins are not supported: a <code>JOIN</code>, <code>INTERSECT</code>, <code>EXCEPT</code> or <code>EXISTS</code> runs only where the planner can rewrite it as one pass over that table's groups. There is no <code>UNION</code>, <code>WITH RECURSIVE</code> or nested column, and no <code>MIN</code>/<code>MAX OVER</code> or <code>LAG</code>/<code>LEAD</code> of text. Queries WCOL can't run are refused with an error that says why.</li>
+  <li><strong>Planned (not implemented):</strong> General hash joins (a join task is in the code, but no query uses it yet), broader SQL coverage, and a new Cloudflare benchmark: the one above ran an older build.</li>
 </ul>
 
 <hr>
@@ -295,7 +314,7 @@ ${recentNotes}
 function architectureBody(loc: number): string {
   return `
 <h1>Execution Architecture</h1>
-<p class="lead">One sans-I/O Rust core composed into four explicit roles, mapped onto native threads, browser workers, or Cloudflare Durable Objects.</p>
+<p class="lead">One sans-I/O Rust core composed into four explicit roles, mapped onto native threads, a browser's Web Worker, or Cloudflare Durable Objects.</p>
 
 <figure class="figure">
   <img src="/assets/architecture.svg" alt="WCOL execution roles and data flow" width="820" height="400">
@@ -303,12 +322,13 @@ function architectureBody(loc: number): string {
 </figure>
 
 <h2>1. Physical planning shapes</h2>
-<p><code>wcol-plan</code> reads the Parquet footer via a zero-allocation Thrift Compact Protocol walker (<a href="https://crates.io/crates/compact-parquet-thrift"><code>compact-parquet-thrift</code></a>), prunes row groups using column chunk statistics, and lowers the query into one of five physical shapes:</p>
+<p><code>wcol-plan</code> reads the Parquet footer via a zero-allocation Thrift Compact Protocol walker (<a href="https://crates.io/crates/compact-parquet-thrift"><code>compact-parquet-thrift</code></a>), prunes row groups using column chunk statistics, and lowers the query into one of these physical shapes:</p>
 <ul>
-  <li><strong>Metadata only:</strong> <code>COUNT(*)</code> or integer <code>MIN</code>/<code>MAX</code> when every row group carries statistics. Answered straight from the footer with zero data reads (ClickBench Q0 and Q6 take &lt;1&nbsp;ms).</li>
+  <li><strong>Metadata only:</strong> <code>COUNT(*)</code> or integer <code>MIN</code>/<code>MAX</code> when every row group carries statistics. Answered straight from the footer with zero data reads (ClickBench's Q0 and Q6 take about 1&nbsp;ms in CI).</li>
   <li><strong>Gather:</strong> Scans aggregate locally and stream partial states straight to the finaliser when estimated group state fits in one node.</li>
   <li><strong>Hash:</strong> Scans partition partial aggregates by 64-bit group key hash across a power-of-two reducer count. Reducers merge, optionally rank top-k groups, and feed the finaliser.</li>
   <li><strong>Rows (and two-pass late materialisation):</strong> Scans filter and apply local top-k or limits before forwarding row frames to the coordinator root, which performs final sorting and window functions. For wide top-k queries (e.g. Q23 returning all 105 columns), pass 1 scans only filter and sort keys to find winning row IDs; pass 2 fetches output-only columns solely for those winning rows.</li>
+  <li><strong>Hash windows (native only):</strong> When a query's window functions all partition by the same columns, scans send each row to a window task by the hash of those columns, and one root then sorts and limits. On other hosts the root computes the windows.</li>
   <li><strong>Parts &amp; Range sort:</strong> Unordered Parquet exports write one file per scan task (optionally Hive-partitioned by column values). Sorted multi-node Parquet exports sample composite sort keys from footers, range-partition rows across workers, sort per range, and publish an atomic manifest.</li>
 </ul>
 
@@ -318,9 +338,9 @@ function architectureBody(loc: number): string {
 <h2>3. Inside a sans-I/O task</h2>
 <figure class="figure">
   <img src="/assets/task-session.svg" alt="Inside a StreamPoolSession: imperative host shell, sans-I/O step loop, double-buffered ports, compacting page arena, kernels, widening group table, and memory budget" width="820" height="316">
-  <figcaption>Fig. 2 — Boundary between the imperative host and the sans-I/O <code>StreamPoolSession</code>. Counting-allocator tests enforce zero allocations inside <code>step()</code>.</figcaption>
+  <figcaption>Fig. 2 — Boundary between the imperative host and the sans-I/O <code>StreamPoolSession</code>. A test with a counting allocator checks that decoding pages allocates nothing.</figcaption>
 </figure>
-<p>Every scan, reducer, finaliser, and page-copy task is a <code>StreamPoolSession</code> in <code>wcol-exec</code>. The host calls <code>step(max_work)</code> in a run-until-blocked loop and services the returned actions (storage reads, port transfers, spill puts/gets).</p>
+<p>Every task is a <code>StreamPoolSession</code> in <code>wcol-exec</code>. The host calls <code>step(max_work)</code> in a run-until-blocked loop and services the returned actions (storage reads, port transfers, spill puts/gets).</p>
 <ul>
   <li><strong>One compacting page arena per scan:</strong> Rather than allocating a worst-case buffer per column, <code>wcol-parquet</code> allocates one arena sized from the footer. Live decompressed pages live at offsets inside that arena; when space runs low, live pages compact to the front in place and column decoders update only their base offset. A page that cannot fit fails with an explicit error naming column, row group, and sizes.</li>
   <li><strong>Borrowed column views and dictionary preservation:</strong> Decoded batches are lent directly from the scanner's arena as canonical <code>Batch&lt;'a&gt;</code> slices until the next <code>step()</code>. Dictionary-encoded string columns stay as integer IDs through predicate evaluation (including regex predicates, which test each dictionary entry once) and partial aggregation.</li>
@@ -332,13 +352,13 @@ function architectureBody(loc: number): string {
 <ol>
   <li><strong>Floors reserved up front:</strong> Every task declares its exact minimum working memory (opening hash table, spill block, merge buffers, page arena). <code>check_budget</code> reserves the sum of all floors before any task opens; if the sum exceeds the host budget, the query is refused immediately without allocating.</li>
   <li><strong>Whole grants from a shared pool:</strong> When a reducer's active table fills, it requests a growth grant from the remaining budget. A grant succeeds whole or is refused immediately.</li>
-  <li><strong>Widening columnar group tables:</strong> Group aggregate columns start narrow (<code>u8</code> counts) and widen whole-column (<code>u8 → u16 → u32 → u64</code>) only when a value overflows, keeping per-group memory tiny and hot loops branch-free.</li>
+  <li><strong>Widening columnar group tables:</strong> Group aggregate columns start narrow (<code>u8</code> counts) and widen whole-column (<code>u8 → u16 → u32 → u64</code>) only when a value overflows, which keeps per-group memory small.</li>
   <li><strong>16-way radix hash spill (no sort-merge):</strong> When a growth is refused, WCOL partitions the active table into 16 hash buckets by 4 bits of the stored 64-bit key hash—never sorting by key. Blocks stay in RAM while the host grants block memory, and overflow to temporary files or R2 using the exact same block format. Once inputs finish, each partition is rebuilt one at a time in the emptied table (recursing on the next 4 hash bits if a skewed partition still overflows). Replacing sorted multiway merge with hash-partitioned spill improved cache locality and deleted the spill sort and merge heap.</li>
 </ol>
 
 <h2>5. Distributed reliability on Cloudflare</h2>
 <ul>
-  <li><strong>Split Wasm binaries:</strong> <code>wcol-node-wasm</code> excludes the SQL planner (enforced by CI export checks); <code>wcol-coordinator-wasm</code> excludes the Parquet scanner. Both stay compact and cold-start quickly.</li>
+  <li><strong>Split Wasm binaries:</strong> <code>wcol-node-wasm</code> excludes the SQL planner (enforced by CI export checks); <code>wcol-coordinator-wasm</code> excludes the Parquet scanner, so each stays small.</li>
   <li><strong>Durable Object + Container tiering:</strong> With <code>"reducers": "auto"</code>, the coordinator compares estimated group state against Durable Object capacity (128 DOs × 16&nbsp;MiB target). Larger group states automatically route to Cloudflare Containers running <code>wcol-reducer-server</code>—the exact same native Rust reducer over HTTP with instance RAM and local-disk spill.</li>
   <li><strong>Attempt fencing and recovery:</strong> Each job attempt claims a lease in coordinator SQLite and addresses fresh node DOs by <code>graph:{job}:a{attempt}:s{slot}</code>. Every error carries a typed <code>ErrorClass</code> (<code>refused</code>, <code>bad_input</code>, <code>retryable</code>, <code>bug</code>). Only <code>retryable</code> infrastructure errors trigger a new attempt (up to 3); superseded attempts cannot commit. Parquet outputs stage manifests before atomic pointer publication.</li>
   <li><strong>Scale to zero:</strong> Coordinators and nodes clear alarms on completion and hibernate (&lt;200&nbsp;ms wake); containers are destroyed immediately after output is read. Nothing runs between jobs.</li>
@@ -676,8 +696,8 @@ npx wrangler secret put WCOL_API_TOKEN --config cloudflare/wrangler.toml</code><
   </tr>
   <tr>
     <td>Expressions</td>
-    <td>Arithmetic, comparisons, <code>AND</code>/<code>OR</code>/<code>NOT</code>, <code>IS [NOT] NULL</code>, <code>IN</code>, <code>BETWEEN</code>, <code>LIKE</code>, <code>LENGTH</code>, <code>REGEXP_REPLACE</code> &amp; regex filters, single-branch <code>CASE WHEN</code>, <code>EXTRACT</code>, <code>DATE_TRUNC</code>, <code>ROUND</code></td>
-    <td>Arbitrary multi-branch <code>CASE</code>, RE2 ASCII shorthand classes (<code>\\w</code>, <code>\\d</code>, <code>\\s</code>, <code>\\b</code> refused for semantic parity)</td>
+    <td>Arithmetic, comparisons, <code>AND</code>/<code>OR</code>/<code>NOT</code>, <code>IS [NOT] NULL</code>, <code>IN</code>, <code>BETWEEN</code>, <code>LIKE</code>, <code>LENGTH</code>, <code>LOWER</code>/<code>UPPER</code>, <code>TRIM</code>, <code>REPLACE</code>, <code>SUBSTRING</code>, <code>||</code>, <code>REGEXP_REPLACE</code> &amp; regex filters, <code>CASE WHEN</code> of integers or text, <code>COALESCE</code>, <code>NULLIF</code>, <code>EXTRACT</code>, <code>DATE_TRUNC</code>, <code>ROUND</code></td>
+    <td><code>CASE x WHEN v</code>, floats in <code>CASE</code>, <code>LIKE ... ESCAPE</code>, RE2 ASCII shorthand classes (<code>\\w</code>, <code>\\d</code>, <code>\\s</code>, <code>\\b</code> refused for semantic parity)</td>
   </tr>
   <tr>
     <td>Subqueries &amp; CTEs</td>
@@ -686,8 +706,8 @@ npx wrangler secret put WCOL_API_TOKEN --config cloudflare/wrangler.toml</code><
   </tr>
   <tr>
     <td>Window functions</td>
-    <td><code>ROW_NUMBER()</code>, <code>RANK()</code>, <code>DENSE_RANK()</code>, <code>COUNT</code>/<code>SUM</code>/<code>AVG OVER</code> (computed in root), <code>LAG</code>/<code>LEAD(x[, k])</code> of a plain number</td>
-    <td><code>MIN</code>/<code>MAX OVER</code>, sliding frame bounds, <code>LAG</code>/<code>LEAD</code> of text, with a default or a column offset</td>
+    <td><code>ROW_NUMBER()</code>, <code>RANK()</code>, <code>DENSE_RANK()</code>, <code>COUNT</code>/<code>SUM</code>/<code>AVG OVER</code> with any <code>ROWS</code> frame, <code>LAG</code>/<code>LEAD(x[, k])</code> of a plain number</td>
+    <td><code>MIN</code>/<code>MAX OVER</code> (but of a single row <code>k</code> before), <code>RANGE</code> frames with offsets, <code>GROUPS</code> frames, <code>LAG</code>/<code>LEAD</code> of text, with a default or a column offset</td>
   </tr>
   <tr>
     <td>Parquet types</td>
@@ -843,6 +863,7 @@ function main() {
   copyTree(path.join(SITE, "assets"), path.join(DIST, "assets"));
   // Markdown there is draft prose (doing-less-work.md), not a published page.
   copyTree(path.join(ROOT, "docs/explainers"), path.join(DIST, "explainers"), (name) => !name.endsWith(".md"));
+  redirectOldExplainers();
   copyTree(path.join(ROOT, "docs/results"), path.join(DIST, "results"));
 
   const resultsDir = path.join(ROOT, "docs/results");
@@ -854,6 +875,7 @@ function main() {
   const cfCold = loadCloudflareAthena(path.join(resultsDir, "cloudflare-vs-athena-cold.csv"), "cold");
   const cfHot = loadCloudflareAthena(path.join(resultsDir, "cloudflare-vs-athena-hot.csv"), "hot");
   const wasmSizes = wasmSizeData(path.join(resultsDir, "wasm-sizes.csv"));
+  const matrix = featureMatrix(path.join(resultsDir, "feature-matrix.csv"));
   const loc = productionLoc();
 
   const memorySvg = memoryBudgetSvg(memorySweep);
@@ -868,12 +890,10 @@ function main() {
 
   const browserBuilt = withPlayground && fs.existsSync(path.join(ROOT, "dist/browser/index.html"));
   if (browserBuilt) {
-    copyTree(path.join(ROOT, "dist/browser"), path.join(DIST, "playground/app"));
-    const sample = path.join(ROOT, "data/hits_subset_500k.parquet");
-    if (fs.existsSync(sample)) {
-      fs.mkdirSync(path.join(DIST, "data"), { recursive: true });
-      fs.copyFileSync(sample, path.join(DIST, "data/hits_subset_500k.parquet"));
-    }
+    const app = path.join(DIST, "playground/app");
+    copyTree(path.join(ROOT, "dist/browser"), app);
+    fs.mkdirSync(path.join(app, "data"));
+    fs.copyFileSync(path.join(ROOT, "data/hits_subset_500k.parquet"), path.join(app, "data/hits_subset_500k.parquet"));
   }
 
   const data: SiteData = {
@@ -885,6 +905,7 @@ function main() {
     cfCold,
     cfHot,
     wasmSizes,
+    matrix,
     loc,
     memorySvg,
     scalingSvg,

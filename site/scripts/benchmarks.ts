@@ -362,6 +362,15 @@ export function loadCloudflareAthena(csvPath: string, mode: "cold" | "hot"): Clo
   return out;
 }
 
+export type FeatureMatrix = { commit: string; run: string; queries: number; answered: number };
+
+/** How many of the randomized queries WCOL answers, all as DuckDB does (`docs/results/feature-matrix.csv`). */
+export function featureMatrix(csvPath: string): FeatureMatrix {
+  const { header, rows } = parseCsv(csvPath);
+  const col = (name: string) => rows[0]![header.indexOf(name)]!;
+  return { commit: col("commit"), run: col("run"), queries: Number(col("queries")), answered: Number(col("answered")) };
+}
+
 /** Wasm sizes as CI's `npm run build` printed them (`docs/results/wasm-sizes.csv`). */
 export function wasmSizeData(csvPath: string): WasmSizeEntry[] {
   const { header, rows } = parseCsv(csvPath);

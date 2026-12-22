@@ -205,7 +205,7 @@ pub fn answer_subqueries<'s, 'a>(
             written = set_joined(&written, id).ok_or_else(|| {
                 refused(format!(
                     "a subquery's values, {bytes} bytes or more as an IN list in each scan, past \
-                     its cap of {MAX_SET_BYTES}, but as a conjunct of WHERE"
+                     its cap of {MAX_SET_BYTES}, but in a condition of WHERE or CASE"
                 ))
             })?;
             continue;

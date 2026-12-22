@@ -352,14 +352,14 @@ impl<'a> Side<'a> {
     }
 }
 
-/// Whether `query`, lowered, is merged into its reader: not where it groups its rows, keeps
-/// some of them or computes windows over them, which would not be what the reader asked: its
-/// filter would run first; nor a join, which its reader does not join again. A step writes
-/// such a query's rows as a table first ([`Nesting::Table`]).
+/// Whether `query`, lowered, is merged into its reader, a join too: not where it groups its rows,
+/// keeps some of them or computes windows over them, which would not be what the reader asked:
+/// its filter would run first. A step writes such a query's rows as a table first
+/// ([`Nesting::Table`]).
 fn merges(query: &Query<'_>) -> bool {
     let windowed = query.select.iter().any(|item| has_window(&item.expr));
     let cut = query.limit.is_some() || query.offset.is_some();
-    !grouped(query) && !windowed && !cut && query.from.table().is_some()
+    !grouped(query) && !windowed && !cut
 }
 
 /// Whether `query` selects anything but plain columns. A LEFT JOIN gives such a value of its right

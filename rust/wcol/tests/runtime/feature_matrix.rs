@@ -88,7 +88,7 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
         "joins, set operations, PIVOT, UNNEST, recursive CTEs, EXISTS and correlated \
          subqueries",
         &[
-            "S06", "S07", "S09", "S10", "S14", "S23", "S35", "S48", "S314", "S318",
+            "S06", "S07", "S09", "S10", "S14", "S23", "S35", "S314", "S318",
         ],
     ),
     ("QUALIFY", &["S13"]),
@@ -122,7 +122,7 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
     (
         "randomized ClickBench queries that read a CTE or derived table that groups or limits its \
          rows (multi-stage aggregation), besides scalar expressions",
-        &["Ra032", "Ra057", "Ra073", "Rb042", "Rb099"],
+        &["Ra057", "Ra073", "Rb099"],
     ),
     (
         "randomized ClickBench queries with windows beside another gap (|| or an expression over \
@@ -133,9 +133,7 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
         "randomized ClickBench queries with joins, or IN, EXISTS or scalar subqueries, \
          besides the above",
         &[
-            "Ra003", "Ra056", "Ra058", "Ra067", "Ra076", "Ra079", "Ra087", "Ra091", "Rb001",
-            "Rb005", "Rb009", "Rb018", "Rb019", "Rb027", "Rb030", "Rb033", "Rb076", "Rb086",
-            "Rb095",
+            "Ra058", "Ra079", "Ra087", "Ra091", "Rb018", "Rb033", "Rb086", "Rb095",
         ],
     ),
     (
@@ -150,7 +148,7 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
          or a JOIN beside another gap",
         &[
             "Rc007", "Rc086", "Rd034", "Rd048", "Rd095", "Re002", "Re013", "Re057", "Re077",
-            "Re083", "Re088",
+            "Re083",
         ],
     ),
     (
@@ -165,11 +163,7 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
     (
         "randomized ClickBench queries, Rc001 on, with a correlated subquery, or an \
          EXISTS but correlated on one equality",
-        &[
-            "Rc036", "Rc044", "Rc046", "Rc052", "Rc065", "Rc068", "Rc096", "Rd007", "Rd012",
-            "Rd018", "Rd029", "Rd037", "Rd065", "Rd074", "Rd085", "Rd090", "Re014", "Re025",
-            "Re030", "Re041", "Re055", "Re064", "Re082", "Re086", "Re089", "Re095",
-        ],
+        &["Rc036", "Re025"],
     ),
     (
         "randomized ClickBench queries, Rc001 on, with an expression WCOL does not compute, \

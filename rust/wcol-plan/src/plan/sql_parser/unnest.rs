@@ -2,13 +2,14 @@
 //! Windows over groups or inside expressions are nested apart ([`super::split`], [`super::lift`]).
 //! Joins, set operations, EXISTS, IN and correlated subqueries ([`super::scalar`]) become fusion
 //! ([`super::fuse`]) where the queries they combine group one source by the keys they are combined
-//! on; otherwise a join stays, for a hash join to run, and all but IN are refused by name. A pure
-//! rewrite of the syntax tree, before [`super::inline`]. A WITH query no longer read is dropped,
-//! so that no step runs it, and the nested queries are numbered again, as the parser numbers
-//! them, which is the order their steps run in. A rank whose reader keeps only the first rows is
-//! then told so
-//! ([`super::cut`]).
+//! on. Otherwise a join stays, for a hash join to run, a correlated subquery becomes one
+//! ([`super::beside`]) or a rank ([`super::ranks`]), and a set operation is refused by name. A
+//! pure rewrite of the syntax tree, before [`super::inline`]. A WITH query no longer read is
+//! dropped, so that no step runs it, and the nested queries are numbered again, as the parser
+//! numbers them, which is the order their steps run in. A rank whose reader keeps only the first
+//! rows is then told so ([`super::cut`]).
 
+use super::beside::exists_join;
 use super::cut::cut_ranks;
 use super::fuse::{
     conjunction, conjuncts, fuse, names_key, null_where_absent, Branch, Keep, Nulls,
@@ -16,7 +17,8 @@ use super::fuse::{
 use super::inline::grouped;
 use super::lift::lift;
 use super::lower::same_name;
-use super::scalar::{extremes, groups_apart, scalars};
+use super::ranks::ranks;
+use super::scalar::{extremes, groups_apart, scalars, sets_as_exists};
 use super::split::split;
 use super::walk::{children, nested_mut, visit_all, visit_mut};
 use super::{
@@ -25,18 +27,13 @@ use super::{
 };
 use wcol_predicate::CmpOp;
 
-/// Why a subquery correlated on other than equalities is refused.
-pub(super) const NOT_EQUAL: PlanError = PlanError::Unsupported(
-    "a correlated subquery but on equalities of its columns with the outer query's",
-);
-
 /// The WITH queries in scope, by name, each rewritten: `None` for one that names its columns,
 /// which no rewrite reads through.
 pub(super) type Ctes<'a> = Vec<(Ident<'a>, Option<Written<'a>>)>;
 
 /// `query` with its windows nested apart, and each join, set operation, EXISTS, IN and correlated
-/// subquery fused where it can be, else refused, and its ranks cut to what their readers keep; the names of the columns
-/// it makes up kept in `names`.
+/// subquery fused where it can be, else joined or refused, and its ranks cut to what their readers
+/// keep; the names of the columns it makes up kept in `names`.
 pub fn unnest<'a>(mut query: Written<'a>, names: &'a Names) -> Result<Written<'a>, PlanError> {
     rewrite(&mut query, &Vec::new(), names)?;
     loop {
@@ -52,7 +49,8 @@ pub fn unnest<'a>(mut query: Written<'a>, names: &'a Names) -> Result<Written<'a
 }
 
 /// [`unnest`] of `query`, `outer` the WITH queries around it: its windows and its groups'
-/// subqueries nested apart, then the queries nested in it rewritten, those just made too, which the rest read.
+/// subqueries nested apart, then the queries nested in it rewritten, those just made too, which
+/// the rest read.
 fn rewrite<'a>(
     query: &mut Written<'a>,
     outer: &Ctes<'a>,
@@ -75,10 +73,13 @@ fn rewrite<'a>(
     }
     set_operation(query, &ctes)?;
     join(query, &ctes, names);
+    sets_as_exists(query);
     extremes(query);
-    scalars(query, &ctes, names)?;
     semi_join(query, &ctes)?;
-    exists_to_in(query, &ctes)
+    exists_to_in(query, &ctes)?;
+    ranks(query, &ctes, names);
+    scalars(query, &ctes, names)?;
+    exists_join(query, names)
 }
 
 /// `SELECT * FROM (left op right)` fused, its operands grouped queries of one source that
@@ -327,7 +328,7 @@ fn semi_join<'a>(query: &mut Written<'a>, ctes: &Ctes<'a>) -> Result<(), PlanErr
 }
 
 /// `conjunct` as a semi-join of the query named `outer`, if it is one whose query is grouped,
-/// or groups, by its keys. An EXISTS correlated other than on equalities is refused.
+/// or groups, by its keys.
 fn semi<'a>(
     conjunct: &Expr<'a>,
     outer: Ident<'a>,
@@ -335,14 +336,19 @@ fn semi<'a>(
 ) -> Result<Option<Semi<'a>>, PlanError> {
     let (columns, branch, keys, keep) = match conjunct {
         Expr::Exists { query, negated } => {
-            let (columns, exprs, inner) = exists_on(&query.query, outer)?;
+            let split = exists_on(&query.query, outer)?;
+            let column = |expr| column_of(expr, outer);
+            let columns = split.outer.iter().map(column).collect::<Option<Vec<_>>>();
+            let equal = !split.outer.is_empty() && split.residual.is_empty();
+            let Some(columns) = columns.filter(|_| equal) else {
+                return Ok(None);
+            };
             let keep = if *negated {
                 Keep::Absent
             } else {
                 Keep::Present
             };
-            let branch = (!columns.is_empty()).then(|| exists_branch(&inner, exprs, ctes));
-            let Some((branch, keys)) = branch.flatten() else {
+            let Some((branch, keys)) = exists_branch(&split.query, split.keys, ctes) else {
                 return Ok(None);
             };
             (columns, branch, keys, keep)
@@ -376,8 +382,8 @@ fn semi<'a>(
 
 /// A query nested in another, split on what its WHERE reads of that one.
 pub(super) struct Correlated<'a> {
-    /// The outer query's columns it equates with expressions of its own rows, and those.
-    pub columns: Vec<Ident<'a>>,
+    /// The expressions of the outer query it equates with expressions of its own rows, and those.
+    pub outer: Vec<Expr<'a>>,
     pub keys: Vec<Expr<'a>>,
     /// Its other conjuncts that read the outer query.
     pub residual: Vec<Expr<'a>>,
@@ -387,39 +393,83 @@ pub(super) struct Correlated<'a> {
 
 /// `inner`, nested in the query named `outer`, split on what its WHERE reads of it.
 pub(super) fn correlate<'a>(inner: &Written<'a>, outer: Ident<'a>) -> Correlated<'a> {
-    let outer_column = |expr: &Expr<'a>| outer_column(inner, outer, expr);
-    let reads_outer = |expr: &Expr<'a>| reads(expr, &|expr| outer_column(expr).is_some());
     let mut split = Correlated {
-        columns: Vec::new(),
+        outer: Vec::new(),
         keys: Vec::new(),
         residual: Vec::new(),
         query: inner.clone(),
     };
     let mut rest = Vec::new();
     for conjunct in inner.where_.clone().map_or_else(Vec::new, conjuncts) {
-        let pair = match &conjunct {
-            Expr::Compare {
-                op: CmpOp::Eq,
-                left,
-                right,
-            } => match (outer_column(left), outer_column(right)) {
-                (Some(column), None) if !reads_outer(right) => Some((column, (**right).clone())),
-                (None, Some(column)) if !reads_outer(left) => Some((column, (**left).clone())),
-                _ => None,
-            },
-            _ => None,
-        };
-        if let Some((column, key)) = pair {
-            split.columns.push(column);
-            split.keys.push(key);
-        } else if reads_outer(&conjunct) {
-            split.residual.push(conjunct);
-        } else {
-            rest.push(conjunct);
+        match (
+            sided(inner, outer, &conjunct),
+            reads_of(inner, outer, &conjunct),
+        ) {
+            (Some((CmpOp::Eq, own, other)), _) => {
+                split.outer.push(other.clone());
+                split.keys.push(own.clone());
+            }
+            (_, Side { outer: true, .. }) => split.residual.push(conjunct),
+            _ => rest.push(conjunct),
         }
     }
     split.query.where_ = conjunction(rest);
     split
+}
+
+/// Whether an expression reads the rows of the query it is in, or of the one around that.
+struct Side {
+    own: bool,
+    outer: bool,
+}
+
+/// What `expr`, in the query `inner` nested in the one named `outer`, reads. A query in it may
+/// read either.
+fn reads_of<'a>(inner: &Written<'a>, outer: Ident<'a>, expr: &Expr<'a>) -> Side {
+    let of_outer = |expr: &Expr<'a>| outer_column(inner, outer, expr).is_some();
+    let of_own = |expr: &Expr<'a>| {
+        matches!(expr, Expr::Ident(_) | Expr::Qualified { .. }) && !of_outer(expr) || nests(expr)
+    };
+    Side {
+        own: reads(expr, &of_own),
+        outer: reads(expr, &of_outer),
+    }
+}
+
+/// `expr`, in the query `inner` nested in the one named `outer`, as a comparison of an expression
+/// of `inner`'s rows alone, its left side, with one of the outer query's alone.
+pub(super) fn sided<'e, 'a>(
+    inner: &Written<'a>,
+    outer: Ident<'a>,
+    expr: &'e Expr<'a>,
+) -> Option<(CmpOp, &'e Expr<'a>, &'e Expr<'a>)> {
+    let Expr::Compare { op, left, right } = expr else {
+        return None;
+    };
+    let side = |expr| reads_of(inner, outer, expr);
+    match (side(left), side(right)) {
+        (
+            Side {
+                own: true,
+                outer: false,
+            },
+            Side {
+                own: false,
+                outer: true,
+            },
+        ) => Some((*op, left, right)),
+        (
+            Side {
+                own: false,
+                outer: true,
+            },
+            Side {
+                own: true,
+                outer: false,
+            },
+        ) => Some((op.mirror(), right, left)),
+        _ => None,
+    }
 }
 
 /// The column of the query named `outer` that `expr`, in the query `inner` nested in it, names, if
@@ -440,12 +490,9 @@ pub(super) fn outer_column<'a>(
     }
 }
 
-/// [`correlate`] of an EXISTS's query: its columns, keys and rest. A correlation but on equalities
-/// is refused, as is a clause by which the query has other rows than those its WHERE keeps.
-fn exists_on<'a>(
-    inner: &Written<'a>,
-    outer: Ident<'a>,
-) -> Result<(Vec<Ident<'a>>, Vec<Expr<'a>>, Written<'a>), PlanError> {
+/// [`correlate`] of an EXISTS's query. A clause by which the query has other rows than those its
+/// WHERE keeps is refused.
+fn exists_on<'a>(inner: &Written<'a>, outer: Ident<'a>) -> Result<Correlated<'a>, PlanError> {
     if inner.distinct || grouped(inner) {
         return Err(PlanError::Unsupported(
             "an EXISTS of a query that groups or aggregates",
@@ -454,13 +501,7 @@ fn exists_on<'a>(
     if inner.offset.is_some_and(|rows| rows > 0) || inner.limit == Some(0) {
         return Err(PlanError::Unsupported("an EXISTS with OFFSET or LIMIT 0"));
     }
-    let of_outer = |expr: &Expr<'a>| outer_column(inner, outer, expr).is_some();
-    let split = correlate(inner, outer);
-    let selects_outer = inner.select.iter().any(|item| reads(&item.expr, &of_outer));
-    if !split.residual.is_empty() || selects_outer {
-        return Err(NOT_EQUAL);
-    }
-    Ok((split.columns, split.keys, split.query))
+    Ok(correlate(inner, outer))
 }
 
 /// The grouped query an EXISTS's query keyed by `exprs` is: the one it reads, which selects
@@ -552,9 +593,9 @@ fn key_join<'a>(query: &mut Written<'a>, join: &Join<'a>, ctes: &Ctes<'a>) -> bo
     true
 }
 
-/// Each `[NOT] EXISTS` left in `query`'s WHERE, correlated on one equality, as IN of the keys its
-/// rows have: where it and `query` read one table, only those `query`'s rows have too, fused
-/// ([`reduced`]). NOT EXISTS keeps a NULL key, which NOT IN would not.
+/// Each `[NOT] EXISTS` left in `query`'s WHERE, correlated on one equality alone, as IN of the
+/// keys its rows have: where it and `query` read one table, only those `query`'s rows have too,
+/// fused ([`reduced`]). NOT EXISTS keeps a NULL key, which NOT IN would not.
 fn exists_to_in<'a>(query: &mut Written<'a>, ctes: &Ctes<'a>) -> Result<(), PlanError> {
     let Some(outer) = query.alias.or(source_name(&query.from.source)) else {
         return Ok(());
@@ -566,29 +607,22 @@ fn exists_to_in<'a>(query: &mut Written<'a>, ctes: &Ctes<'a>) -> Result<(), Plan
         .collect();
     let mut rewritten = Vec::with_capacity(all.len());
     for conjunct in all {
-        let Expr::Exists {
-            query: inner,
-            negated,
-        } = conjunct
-        else {
+        let Expr::Exists { query: of, negated } = &conjunct else {
             rewritten.push(conjunct);
             continue;
         };
-        let (columns, exprs, inner) = exists_on(&inner.query, outer)?;
-        let ([column], [key]) = (columns.as_slice(), exprs.as_slice()) else {
-            return Err(PlanError::Unsupported(
-                "an EXISTS but correlated on one equality",
-            ));
+        let negated = *negated;
+        let split = exists_on(&of.query, outer)?;
+        let ([left], [key], []) = (&split.outer[..], &split.keys[..], &split.residual[..]) else {
+            rewritten.push(conjunct);
+            continue;
         };
-        let left = Expr::Qualified {
-            table: outer,
-            column: *column,
-        };
+        let (left, inner) = (left.clone(), split.query);
         let not_null = Expr::IsNull {
             left: Box::new(key.clone()),
             negated: true,
         };
-        let keys = reduced(query, &plain_filter, *column, &inner, key, ctes).unwrap_or_else(|| {
+        let keys = reduced(query, &plain_filter, &left, &inner, key, ctes).unwrap_or_else(|| {
             let mut keys = grouped_by(inner, key.clone());
             keys.where_ =
                 conjunction([keys.where_.take().into_iter().collect(), vec![not_null]].concat());
@@ -615,13 +649,13 @@ fn exists_to_in<'a>(query: &mut Written<'a>, ctes: &Ctes<'a>) -> Result<(), Plan
     Ok(())
 }
 
-/// The keys both `query`'s rows that `filter` keeps and `inner`'s rows have, `column` of the one
+/// The keys both `query`'s rows that `filter` keeps and `inner`'s rows have, `left` of the one
 /// and `key` of the other, as one grouped query of the table both read: fewer than `inner`'s
 /// keys alone, where few of them are `query`'s.
 fn reduced<'a>(
     query: &Written<'a>,
     filter: &[Expr<'a>],
-    column: Ident<'a>,
+    left: &Expr<'a>,
     inner: &Written<'a>,
     key: &Expr<'a>,
     ctes: &Ctes<'a>,
@@ -636,14 +670,7 @@ fn reduced<'a>(
     }
     let mut rows = Written::plain(Vec::new(), query.from.source.clone());
     (rows.alias, rows.where_) = (query.alias, conjunction(filter.to_vec()));
-    let name = query.alias.unwrap_or(outer);
-    let rows = grouped_by(
-        rows,
-        Expr::Qualified {
-            table: name,
-            column,
-        },
-    );
+    let rows = grouped_by(rows, left.clone());
     let keys = grouped_by(inner.clone(), key.clone());
     let parts = vec![
         (Branch::of(rows)?, Keep::Present),

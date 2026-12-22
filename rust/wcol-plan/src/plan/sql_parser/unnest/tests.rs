@@ -278,7 +278,7 @@ fn rewrites_a_join_to_a_query_of_one_key_as_in() {
 fn refuses_what_it_does_not_rewrite_by_name() {
     refuses(
         "SELECT k FROM t WHERE EXISTS (SELECT 1 FROM t WHERE a = 1)",
-        "correlated on one equality",
+        "but on an equality",
     );
     for (clauses, refused) in [
         (
@@ -322,7 +322,7 @@ fn refuses_what_it_does_not_rewrite_by_name() {
     );
     refuses(
         "SELECT k FROM t h WHERE EXISTS (SELECT 1 FROM t e WHERE e.k <> h.k) GROUP BY k",
-        "correlated subquery",
+        "but on an equality",
     );
     // A part kept where absent whose HAVING may be NULL, which NOT would not keep.
     refuses(

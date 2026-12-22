@@ -10,6 +10,7 @@ pub use plan::{
 };
 
 mod ast;
+mod beside;
 mod cut;
 mod fuse;
 mod inline;
@@ -17,6 +18,7 @@ mod lexer;
 mod lift;
 mod lower;
 mod parser;
+mod ranks;
 mod scalar;
 mod split;
 #[cfg(test)]

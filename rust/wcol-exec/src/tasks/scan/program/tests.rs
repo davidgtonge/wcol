@@ -89,6 +89,16 @@ fn rows(columns: Vec<u32>, top_k: Option<TopK>, send: RowSend) -> ScanOutput {
     })
 }
 
+fn int64(column: u32) -> ExportColumn {
+    ExportColumn {
+        name: format!("c{column}"),
+        optional: column == 0,
+        physical: 2,
+        type_length: 0,
+        date: false,
+    }
+}
+
 fn round_trip(program: &ScanProgram) -> ScanProgram {
     let bytes = encode_scan_program(program);
     let (op, mut cur) = plan_operator(&bytes).unwrap();
@@ -191,6 +201,7 @@ fn every_output_round_trips() {
     };
     let parquet = RowSend::Parquet {
         row_group_rows: 1000,
+        columns: [2, 0].map(int64).to_vec(),
         partition_columns: vec![1],
     };
     let or = Predicate::Or(vec![vec![gt(0, 1)], vec![gt(2, 3), gt(0, 4)]]);

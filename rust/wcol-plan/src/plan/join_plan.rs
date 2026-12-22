@@ -120,7 +120,7 @@ pub(crate) fn plan_join(
         &joined.computed,
         &catalog,
         COMBINER_BYTES,
-    );
+    )?;
     let producers = (0..tasks)
         .map(|task| producer(task, batch_rows, &catalog, joined, stage.clone()))
         .collect();

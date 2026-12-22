@@ -85,10 +85,6 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
     ),
     ("NULLS FIRST and NULLS LAST", &["O11", "O12"]),
     (
-        "a CTE or derived table the footer answers, which writes no table to read",
-        &["S70"],
-    ),
-    (
         "joins, set operations, PIVOT, UNNEST, recursive CTEs, EXISTS and correlated \
          subqueries",
         &[

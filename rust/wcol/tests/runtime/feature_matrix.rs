@@ -1,6 +1,6 @@
 //! The feature matrix: every case of `tests/fixtures/features/cases.jsonl`, a query over a small
 //! file beside it, a vendored DuckDB test file or the 500k ClickBench sample (as table `hits`),
-//! then every query of two randomized ClickBench runs (`random-clickbench.jsonl`, as written, with
+//! then every query of five randomized ClickBench runs (`random-clickbench.jsonl`, as written, with
 //! their source), run on one thread over one scan and on four threads over four. On both it must
 //! end as expected, or the test fails:
 //!
@@ -126,8 +126,8 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
          signed type, which the planner refuses rather than widen",
         &["T05", "T06"],
     ),
-    ("LZ4_RAW and Brotli pages", &["P05", "P06"]),
-    ("BYTE_STREAM_SPLIT floats", &["P10b"]),
+    ("LZ4 and Brotli pages", &["P05", "P06", "P07b"]),
+    ("BYTE_STREAM_SPLIT floats", &["P10", "P10b"]),
     (
         "a text range or a text NOT IN the scan's fused filter does not run",
         &["F12", "F12b", "F31", "F31b", "F31c", "F31d"],
@@ -174,6 +174,53 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
             "Rb007", "Rb029", "Rb040", "Rb056", "Rb067", "Rb087", "Rb098",
         ],
     ),
+    (
+        "randomized ClickBench queries, Rc001 on, with a JOIN but of two grouped queries \
+         of one source on their keys, or a FULL or CROSS JOIN",
+        &[
+            "Rc001", "Rc007", "Rc013", "Rc016", "Rc025", "Rc028", "Rc035", "Rc050", "Rc055",
+            "Rc062", "Rc071", "Rc077", "Rc086", "Rd001", "Rd009", "Rd014", "Rd031", "Rd034",
+            "Rd038", "Rd048", "Rd054", "Rd060", "Rd081", "Rd095", "Re002", "Re007", "Re009",
+            "Re013", "Re020", "Re024", "Re039", "Re047", "Re053", "Re057", "Re067", "Re077",
+            "Re083", "Re088", "Re094",
+        ],
+    ),
+    (
+        "randomized ClickBench queries, Rc001 on, with a UNION, or an INTERSECT or EXCEPT \
+         but of grouped queries of one source",
+        &[
+            "Rc006", "Rc023", "Rc039", "Rc045", "Rc064", "Rc070", "Rc084", "Rc092", "Rc099",
+            "Rd004", "Rd006", "Rd011", "Rd017", "Rd036", "Rd069", "Rd082", "Rd087", "Rd097",
+            "Re001", "Re005", "Re016", "Re029", "Re035", "Re040", "Re043", "Re072", "Re091",
+        ],
+    ),
+    (
+        "randomized ClickBench queries, Rc001 on, with a correlated subquery, or an \
+         EXISTS but correlated on one equality",
+        &[
+            "Rc029", "Rc036", "Rc044", "Rc046", "Rc052", "Rc065", "Rc068", "Rc081", "Rc096",
+            "Rd007", "Rd012", "Rd018", "Rd026", "Rd029", "Rd035", "Rd037", "Rd045", "Rd065",
+            "Rd074", "Rd085", "Rd090", "Re014", "Re025", "Re030", "Re038", "Re041", "Re044",
+            "Re055", "Re064", "Re082", "Re086", "Re089", "Re095",
+        ],
+    ),
+    (
+        "randomized ClickBench queries, Rc001 on, with an expression WCOL does not \
+         compute, or a CTE or derived table that holds a TIMESTAMP",
+        &[
+            "Rc002", "Rc018", "Rc041", "Rc049", "Rc072", "Rc074", "Rc078", "Rc088", "Rd002",
+            "Rd005", "Rd020", "Rd027", "Rd046", "Rd049", "Rd058", "Rd066", "Rd091", "Rd099",
+            "Re010", "Re015", "Re037", "Re073", "Re078", "Re080", "Re092", "Re093", "Re098",
+        ],
+    ),
+    (
+        "randomized ClickBench queries, Rc001 on, with COUNT(DISTINCT) of more than one \
+         column, or a window function WCOL does not compute",
+        &[
+            "Rc011", "Rc019", "Rc027", "Rc034", "Rc080", "Rd030", "Re012", "Re019", "Re021",
+            "Re027", "Re034", "Re042",
+        ],
+    ),
 ];
 
 /// Cases of pages a build decodes only with one of `wcol-parquet`'s codec features, a known gap
@@ -194,10 +241,18 @@ const REFUSED: &[(&str, &[&str])] = &[
 ];
 
 /// Cases WCOL answers other than DuckDB today, and why.
-const KNOWN_WRONG: &[(&str, &[&str])] = &[(
-    "DuckDB cannot read Hadoop's LZ4 framing; WCOL answers from the footer alone",
-    &["P07"],
-)];
+const KNOWN_WRONG: &[(&str, &[&str])] = &[
+    (
+        "~ matches anywhere in the text since DuckDB 2.0; WCOL's matches the whole text, \
+         as DuckDB's did",
+        &["F48b"],
+    ),
+    (
+        "ROUND to decimal places rounds a double's exact value since DuckDB 2.0; WCOL's \
+         scales it first, as DuckDB's did, so a tie such as 42.525 goes up",
+        &["Ra090"],
+    ),
+];
 
 /// Cases the test does not run, each failing with an error that is not a refusal.
 const NOT_RUN: &[(&str, &[&str])] = &[];

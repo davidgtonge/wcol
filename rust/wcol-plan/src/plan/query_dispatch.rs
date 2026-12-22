@@ -32,8 +32,8 @@ use wcol_exec::tasks::finalise::coordinator::CoordinatorStep;
 use wcol_exec::tasks::finalise::json::ResultColumn;
 use wcol_exec::tasks::scan::program::ingest::IngestGroup;
 use wcol_exec::tasks::scan::program::scanner::{
-    at_bounds, chunk_columns, groups_footer, likely_scan, size_scan, Dictionaries, Reads,
-    ScannerSettings, Unscannable, SCAN_BYTES_LIMIT,
+    chunk_columns, groups_footer, size_scan, Dictionaries, Reads, ScannerSettings, Unscannable,
+    SCAN_BYTES_LIMIT,
 };
 use wcol_exec::tasks::scan::program::{row_id_of, ScanOutput, ScanProgram, ScanSource};
 use wcol_exec::tasks::scan::task::task_bytes;
@@ -468,36 +468,13 @@ fn scan_program(
 
 /// The floor a host reserves for `program` ([`task_bytes`]), or `usize::MAX` if that is past
 /// counting.
-pub(crate) fn scan_floor(program: &ScanProgram) -> usize {
+fn scan_floor(program: &ScanProgram) -> usize {
     // A host reserves a slot for each of the scan's outputs.
     let outputs = match &program.output {
         ScanOutput::Combine(combines) => combines.iter().map(|c| c.partitions as usize).sum(),
         ScanOutput::Rows(_) => 1,
     };
     task_bytes(program, Slots::for_ports(0, outputs), outputs).unwrap_or(usize::MAX)
-}
-
-/// `program`'s floor with its scanner at its likely needs ([`likely_scan`]), or `None` if the
-/// scanner cannot scan it or its floor is past counting.
-pub(crate) fn likely_floor(program: &ScanProgram) -> Option<usize> {
-    let footer = program.footer().ok()?;
-    let scan = likely_scan(&footer, &program.source.scan).ok()?;
-    let likely = ScanProgram {
-        source: ScanSource {
-            scan,
-            ..program.source.clone()
-        },
-        ..program.clone()
-    };
-    Some(scan_floor(&likely)).filter(|&floor| floor < usize::MAX)
-}
-
-/// Whether `program`'s scanner leaves its pages and dictionaries their footer bounds
-/// ([`at_bounds`]); `false` if it cannot tell.
-pub(crate) fn scans_at_bounds(program: &ScanProgram) -> bool {
-    (program.footer().ok())
-        .and_then(|footer| at_bounds(&footer, &program.source.scan).ok())
-        .unwrap_or(false)
 }
 
 /// The largest scanner limit, in whole MiB up to [`SCAN_BYTES_LIMIT`], at which a scan's

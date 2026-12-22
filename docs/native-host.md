@@ -35,7 +35,7 @@ unchanged.
 | 4. Edges move two buffers | Implemented, tested | `edge.rs` (`edge`, `Out::moves`, `In::moves`, `Item`); pool calls `output_take`, `output_give`, `input_give`, `input_take` (`wcol-exec/src/transport/stream_pool.rs`); `edge/tests.rs` |
 | 5. A transport of its own | Implemented, tested | `EdgeTransport::Thread`, `CrossSlot::Thread` from a job's `"host": "native"` (`wcol-plan/src/plan/job_plan.rs`, `apply_planner_hints`); `wiring::wire` refuses Durable Object transports; `cross_slot_edges_take_the_configs_transport`, `a_native_plan_moves_edges_between_slots_on_threads`, `graphs_the_ports_cannot_carry_are_refused` |
 | 6. I/O threads | Implemented, tested | `pread` on the job's file (`Source::File`); `threads.rs` (`io`, `Host::reserve`, `Host::submit`, `Threads::io_places`); reads land in the scan's own buffer (`read_lend`, `read_give_back`); claims inline (`claims.rs`, `Claims::next`); `thread_counts()` runs with read jitter and a one-place queue; `a_threaded_run_fails_with_reads_in_flight` |
-| 7. Floors at open, each byte once | Implemented, tested | `run_native::check_budget`, `NativeError::OverBudget`; `run_native/memory.rs` reserves every floor before any task opens and grants the rest (`floors_over_the_budget_open_nothing`, `a_growth_is_granted_whole_or_refused`); a reducer's floor is its opening table, its spill block and two merge blocks. Outstanding: process memory is not checked against the budget |
+| 7. Floors at open, each byte once | Implemented, tested | `run_native::check_budget`, `NativeError::OverBudget`; `run_native/memory.rs` reserves every floor before any task opens, but for scans of rows that take turns, and grants the rest (`floors_over_the_budget_open_nothing`, `a_growth_is_granted_whole_or_refused`); a reducer's floor is its opening table, its spill block and two merge blocks. Outstanding: process memory is not checked against the budget |
 | 8. Placement | Implemented | `wcol/src/run_native/` behind `wcol`'s `native` feature; the pool calls behind `wcol-exec`'s, so not in the node Wasm; `wcol::native_job` and the `native_run` command (`wcol/src/bin/native_run.rs`) |
 | 9. `Send` without `unsafe` | Implemented, checked at compile time | `assert_send` on `StreamPoolSession`, `ReduceTask`, `ScanTask` and `FinaliseTask` |
 | 10. Copies before scheduler tuning | Implemented | stage 5's copies are out (but Workers' scan reads); no scheduler tuning was made |
@@ -185,7 +185,8 @@ Checked on local `main`, 2026-12-10 (first written against `reducer-v2` on 2026-
   `StreamPoolSession` Workers opens, from the same program bytes.
 - **A task opens on the thread that first runs it,** outside the scheduler's lock, so tasks
   open in parallel and a worker starts on its first task as soon as that one is open. Every
-  task's floor is reserved before any opens, so a graph over its budget opens nothing; edges
+  task's floor is reserved before any opens, so a graph over its budget opens nothing, but
+  scans of rows alone that do not fit together take turns (section 6); edges
   are made before either of their tasks opens (section 4).
 - **Slots stay plan data.** A slot is still where the plan puts a task, and on this host every
   slot is in this process. Threads are the host's CPUs, as machines are under Durable Objects. A
@@ -561,8 +562,8 @@ A panic in a task, as it opens, steps or ends (its sink's flush included), is th
   reducers than the budget holds tables of their 16 MiB target, no more partitions written as
   Parquet shards (a CTE's table, a grouped export) than the three eighths the scans leave hold
   the shards' sinks, about 85 MiB each (`max_shards`), and the scans' floors within five eighths
-  of it, evenly between a graph's scans (`scans_memory`), or a read-back's column groups by
-  need (below). A scan whose
+  of it, evenly between a graph's scans (`scans_memory`), or each of a read-back's scans
+  within what its scans may take together (below). A scan whose
   floor at its scanner's own limit (60 MiB) passes its share gets the largest limit, in whole
   MiB, at which it fits, its read window shrinking with it (`fit_scan`). Natively the read
   window is two reads of 2 MiB (`NATIVE_FETCH_DEPTH`), not R2's eight: a `pread` of the local
@@ -584,20 +585,24 @@ A panic in a task, as it opens, steps or ends (its sink's flush included), is th
   likely need: a page and a dictionary page each of at most 2 MiB, twice the writers' default
   (`size_scan`). It keeps as many read buffers as leave its pages and dictionaries that; its
   pages take at most half the room but leave the dictionaries theirs, and with less room
-  than both the two share it in proportion. A row top-k's read-back runs its column groups at
-  once. Its graph has no reducers, only a root that joins at most 1,024 rows, so its scans take
-  seven eighths of the budget rather than five (`READ_BACK_SCAN_SHARE`), each group an even
-  share of them; where that leaves some short of their
-  bounds, a group at its bounds keeps what it was planned in, and the others share the rest
-  in proportion to what their scans likely need (`read_back_scans`): one text column needs a
-  fraction of thirty small ones. The 2 MiB is a guess at the writer, and a guess is no reason
-  to take a group off its bounds: DuckDB, which wrote the 500k sample, makes a page a chunk,
-  and its Title pages are 27 MiB. On full hits Q18 and Q22, whose user ids' dictionaries went
-  short at 192 MiB with the room split in half, fit at 192. Q23's read-back, eleven groups
-  at once, answers at one thread within 176 MiB; within 192 MiB at five eighths its scans had
-  120 MiB, a two-column group 0.96 MB for WatchID's 1 MiB pages, and it failed when one came
-  (`PageTooLarge`). Below the bounds no plan can promise a page fits: the footer gives no page
-  sizes.
+  than both the two share it in proportion. On full hits Q18 and Q22, whose user ids'
+  dictionaries went short at 192 MiB with the room split in half, fit at 192. Below the bounds
+  no plan can promise a page fits: the footer gives no page sizes.
+- **Scans of rows take turns when they do not fit together** (`Pool::open`). A graph of scans
+  and a finaliser of rows has no table: nothing in it spills, and its scans need not run at
+  once. Where their floors pass seven eighths of the budget (`ROW_SCAN_EIGHTHS`), or what its
+  root and the host's structures leave, the host reserves the room and not the floors: a scan's
+  floor is reserved when a worker first runs it, and a scan there is no room for is queued
+  again when a task ends. The rest of the budget holds the rows the root asks for. Such a graph
+  is refused only if its largest scan does not fit beside its root and every other scan's
+  output slots. A row top-k's read-back is this graph, a scan or more for each of its column
+  groups, so each is planned as if alone in the seven eighths (`read_back_scans`). Sharing them
+  out instead gave each scan less than its pages: Q23's nine groups on ten row groups of hits
+  had 0.7 MB for WatchID's 1 MiB pages at a 128 MB budget, and it failed when one came
+  (`PageTooLarge`). A scan that takes a turn first has mimalloc give back what ended tasks
+  freed (`alloc_track::give_back_freed`), which it otherwise keeps for a second: at a 104 MB
+  budget and two threads Q23's anonymous memory reached 162 to 183 MB, and 80 to 88 with it.
+  A budget that holds every scan at once plans and runs as before.
 - **A plan over budget is a typed error.** Nothing falls back, and the host shrinks nothing to
   fit.
 - **Two measurements, reported apart:**

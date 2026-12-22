@@ -371,6 +371,10 @@ fn work<W: Write>(shared: &Shared<W>) {
             continue;
         };
         let at = state.ready.swap_remove(index);
+        if !state.pool.open(at) {
+            // Queued again once a task ends.
+            continue;
+        }
         let held = start(state.run[at]).map(|run| {
             state.run[at] = run;
             std::mem::replace(&mut state.tasks[at], Slot::Running)
@@ -413,6 +417,9 @@ fn work<W: Write>(shared: &Shared<W>) {
                 Ok(mut end) => {
                     end.held = state.pool.ended(at);
                     state.tasks[at] = Slot::Ended(end);
+                    let woken = state.pool.woken();
+                    state.ready.extend(&woken);
+                    woken.iter().for_each(|_| shared.workers.notify_one());
                 }
                 Err(error) => shared.fail(&mut state, error),
             }

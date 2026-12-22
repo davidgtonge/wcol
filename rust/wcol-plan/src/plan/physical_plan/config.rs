@@ -156,6 +156,11 @@ pub const WINDOW_BUFFERS: usize = 8;
 /// tables.
 const SCAN_EIGHTHS: u64 = 5;
 
+/// Of the memory a host runs a graph of rows alone within, with no table, the eighths its
+/// scans' floors may take at once: scans past it take turns (`run_native::memory`). The rest
+/// holds its root and the rows the root asks for as they come.
+pub const ROW_SCAN_EIGHTHS: u64 = 7;
+
 impl PhysicalPlannerConfig {
     /// Size the plan for a host that runs each graph within `memory` bytes, every task's floor
     /// reserved before any opens (`docs/native-host.md` section 6): no more reducers than

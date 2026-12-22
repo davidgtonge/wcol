@@ -74,6 +74,10 @@ pub(super) fn run<W: Write>(
             return Err(NativeError::Stalled { waiting });
         };
         sched.clock += 1;
+        if !sched.pool.open(at) {
+            // Queued again once a task ends.
+            continue;
+        }
         sched.run[at] = start(sched.run[at])?;
         let mut task = slots[at].take_task()?;
         loop {
@@ -89,6 +93,7 @@ pub(super) fn run<W: Write>(
             Run::Finished => {
                 let mut end = task.end()?;
                 end.held = sched.pool.ended(at);
+                sched.ready.extend(sched.pool.woken());
                 Slot::Ended(end)
             }
             _ => Slot::Parked(task),

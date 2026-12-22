@@ -111,9 +111,9 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
         &["Rb033"],
     ),
     (
-        "randomized ClickBench queries, Rc001 on, with a FULL or CROSS JOIN, a JOIN of a \
-         JOIN, or a JOIN beside another gap",
-        &["Rd048", "Re002"],
+        "randomized ClickBench queries, Rc001 on, with a CROSS JOIN, or a JOIN beside another \
+         gap",
+        &["Rd048"],
     ),
     (
         "a CTE that holds the average of a DECIMAL, a DOUBLE of its integers, which no Parquet \

@@ -15,7 +15,8 @@
  * CLICKBENCH_TSV=1 runs every planner-supported query in scripts/clickbench-queries.tsv
  * (stage c). ORACLE=cached checks only queries whose DuckDB answer is already cached and
  * runs no new full-hits DuckDB query; other results are reported as unverified. Failures
- * are recorded per query and the run continues.
+ * are recorded per query and the run continues; it exits 1 if any query failed or its answer
+ * differed.
  *
  * HOT=1 runs each query three times back to back and reports run 1, and hot as the best of
  * runs 2 and 3 (`wallMs`), as ClickBench reports hot runs. Each run also records its server
@@ -435,3 +436,4 @@ await Promise.all(
 
 const failed = results.filter((line) => line.ok !== true).map((line) => line.name);
 console.log(JSON.stringify({ ok: failed.length === 0, stage, hitsKey, queries: results.length, failed }));
+if (failed.length > 0) process.exitCode = 1;

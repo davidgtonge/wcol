@@ -11,7 +11,7 @@ use crate::plan::execution_graph::{build_join_graph, ExecutionPlan};
 use crate::plan::logical::{Body, WcolLogicalPlan};
 use crate::plan::physical_plan::{
     join_shape, join_task_count, row_id_column, CrossSlot, ParquetMetadataCatalog,
-    PhysicalPlannerConfig, ScanPlan, Shape, WcolPhysicalPlan,
+    PhysicalPlannerConfig, ScanPlan, WcolPhysicalPlan,
 };
 use crate::plan::query_dispatch::{
     computed_catalog_column, footer_columns, lower_rows, node_programs, row_id_catalog_column,
@@ -99,9 +99,6 @@ pub(crate) fn plan_join(
     let metadata = joined_metadata(&tables, widths);
     let joined = &split.joined;
     let (shape, group_bytes) = join_shape(joined, &metadata, tasks as usize, rows[probe], config)?;
-    if matches!(shape, Shape::Parts { .. } | Shape::RangeSort { .. }) {
-        return Err(refused("a JOIN whose rows are written as Parquet"));
-    }
     let plan = ScanPlan {
         shape,
         scans: Default::default(),

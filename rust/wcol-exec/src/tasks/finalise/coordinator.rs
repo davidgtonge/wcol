@@ -13,8 +13,8 @@ use crate::program::types::{SortKey, Window};
 #[cfg(feature = "coordinator")]
 use crate::tasks::finalise::json::{push_result_columns, read_result_columns, ResultColumn};
 
-/// 4: a LAG or LEAD says the column of its default.
-const COORDINATOR_WIRE_VERSION: u8 = 4;
+/// 5: a window may take its value from a row of its frame.
+const COORDINATOR_WIRE_VERSION: u8 = 5;
 
 /// One column of a Parquet file a task writes, in output order.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -231,10 +231,10 @@ mod tests {
     }
 
     /// Each window function crosses the wire whole, a LEAD's offset and a LAG's negative one, a
-    /// default, and a rank's limit.
+    /// default, a row of a frame, and a rank's limit.
     #[test]
     fn a_window_step_round_trips() {
-        use crate::program::types::{AggKind, Frame, SortTarget, WindowFunction};
+        use crate::program::types::{AggKind, Frame, Pick, SortTarget, WindowFunction};
         let window = |column, function| Window {
             column,
             function,
@@ -269,6 +269,17 @@ mod tests {
             ),
             window(
                 9,
+                WindowFunction::Pick {
+                    column: 5,
+                    row: Pick::Greatest,
+                    frame: Frame::Rows {
+                        start: Some(-6),
+                        end: None,
+                    },
+                },
+            ),
+            window(
+                10,
                 WindowFunction::Aggregate {
                     kind: AggKind::Sum,
                     column: Some(3),

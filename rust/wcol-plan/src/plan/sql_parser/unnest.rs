@@ -17,6 +17,7 @@ use super::fuse::{
 use super::inline::grouped;
 use super::lift::lift;
 use super::lower::same_name;
+use super::over_groups::expressions_apart;
 use super::ranks::ranks;
 use super::scalar::{extremes, groups_apart, scalars, sets_as_exists};
 use super::split::split;
@@ -32,10 +33,12 @@ use wcol_predicate::CmpOp;
 pub(super) type Ctes<'a> = Vec<(Ident<'a>, Option<Written<'a>>)>;
 
 /// `query` with its windows nested apart, and each join, set operation, EXISTS, IN and correlated
-/// subquery fused where it can be, else joined or refused, and its ranks cut to what their readers
-/// keep; the names of the columns it makes up kept in `names`.
+/// subquery fused where it can be, else joined or refused, its expressions over groups that the
+/// finaliser does not compute apart from them, and its ranks cut to what their readers keep; the
+/// names of the columns it makes up kept in `names`.
 pub fn unnest<'a>(mut query: Written<'a>, names: &'a Names) -> Result<Written<'a>, PlanError> {
     rewrite(&mut query, &Vec::new(), names)?;
+    expressions_apart(&mut query, names);
     loop {
         let mut read = Vec::new();
         names_read(&mut query, &mut read);

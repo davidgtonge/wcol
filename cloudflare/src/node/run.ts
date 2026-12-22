@@ -6,6 +6,7 @@ import { runConcatProgram } from "../../../src/runtime/host/run-parquet-concat.t
 import { type NodeWasm } from "./session.ts";
 import {
   type GraphTaskEnv,
+  type RunProgramOptions,
   type RunResidentTaskOnNodeOptions,
   type RunParquetShardParams,
   type RunConcatTaskParams,
@@ -38,9 +39,10 @@ export async function runParquetShardTaskOnNode(options: {
   env: GraphTaskEnv;
   wasm: NodeWasm;
   params: RunParquetShardParams;
+  background: RunProgramOptions["background"];
   onActivity?: () => void;
 }): Promise<{ objects: ExportObject[] }> {
-  const { env, params, onActivity } = options;
+  const { env, params, background, onActivity } = options;
   const bucket = outputBucketFor(env, params.outputBucket);
   const sink = exportSink(params.layout, (key) => r2BindingSession(bucket, key), params.objectKey);
   let written = 0;
@@ -54,6 +56,7 @@ export async function runParquetShardTaskOnNode(options: {
         return sink.writePort(port, chunk);
       },
       chunks: () => written,
+      background,
       onActivity,
       poolLayout: { inputs: 0, outputs: 1 },
     });

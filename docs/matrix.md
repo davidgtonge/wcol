@@ -148,17 +148,21 @@ given RE2's `s` flag (`(?s)`) for it, and Q28's few referers with a newline grou
 groups them. A wrong value is still wrong: ClickHouse's Q3, `avg` of an `Int64` that overflows,
 is recorded as `incorrect_answer`.
 
-A grid that is not every CPU count by every limit is a list of cells, run in its order
-(`--cells 4x32GiB,4x8GiB,6x2GiB`), so that a run cut short has the cells that matter most.
+A grid that is not every CPU count by every limit is a list of cells, run in its order (`--cells
+4x32GiB,4x8GiB,6x2GiB`), so that a run cut short has the cells that matter most. With `--seed <n>`
+each query runs on every cell before the next query, the cells and their engines in an order drawn
+anew for each query: a disk that slows down during a long run then slows whole queries, not one
+cell's total.
 
-Before each configuration the runner waits for the machine to be quiet: no other CI job (a GitHub
-runner's `Runner.Worker`) and under `--max-foreign-cores` of CPU used outside the runner. During each
-query it records the load averages, the most CI jobs seen, and the CPU used outside its own cgroup
+Before each configuration (each query, with `--seed`), and after any measurement other work
+disturbed, the runner waits for the machine to be quiet: no other CI job (a GitHub runner's
+`Runner.Worker`) and under `--max-foreign-cores` of CPU used outside the runner. During each query
+it records the load averages, the most CI jobs seen, and the CPU used outside its own cgroup
 (`foreign_cpu_cores`); a query that saw another job, or other work using more than that, is marked
-`disturbed`, and run once more after the rest of the run; the summary keeps the undisturbed
-record. Load averages count the engines' own threads, so they are recorded
-but not used for that. A query whose spill takes free disk under `--min-free-gib` is stopped and
-recorded as failed for it; the run stops if free disk is under it before a query.
+`disturbed`, and run once more after the rest of the run; the summary keeps the undisturbed record.
+Load averages count the engines' own threads, so they are recorded but not used for that. A query
+whose spill takes free disk under `--min-free-gib` is stopped and recorded as failed for it; the run
+stops if free disk is under it before a query.
 
 ## Charts
 

@@ -8,7 +8,7 @@
  *     [--wcol-bench <native_bench>] [--wcol-variants 'label=<dir>[:NAME=VALUE...];...']
  *     [--spill-counters yes]
  *     [--duckdb <duckdb>] [--clickhouse <clickhouse>] [--cpus 4] [--memory 1GiB,2GiB] [--cells 4x8GiB,6x2GiB]
- *     [--queries 0-42] [--tries 3] [--timeout 600] [--out <file.jsonl>]
+ *     [--queries 0-42] [--seed <n>] [--tries 3] [--timeout 600] [--out <file.jsonl>]
  *     [--host <name>] [--max-foreign-cores 0.5] [--wait-minutes 30] [--min-free-gib 10]
  *     [--reference-memory 8GB]
  *
@@ -26,7 +26,9 @@
  * cgroup: the data file's and the engine's pages dropped from the page cache, a server started
  * inside, then `--tries` tries, the first cold. A try past `--timeout` seconds, or thrashing
  * (`PRESSURE_LIMIT`), is stopped; a query ends at its first failed try. Each answer is checked against DuckDB's (`answers.ts`).
- * A measurement that other work disturbed is made once more after the rest.
+ * After a measurement that other work disturbed the runner waits for quiet, and makes it once more
+ * after the rest. `--seed` runs each query on every configuration before the next query, in an
+ * order drawn from it (`roundsOf`).
  */
 import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
@@ -40,7 +42,7 @@ import { verdict } from "./answers.ts";
 import { counters, create, delegated, deviceOf, inScope, remove, sample, totals, type Counters } from "./cgroup.ts";
 import { specsOf, variantsOf, type EngineSpill, type Invocation, type Settings, type Spec, type WcolBuild } from "./engines.ts";
 import { reference } from "./reference.ts";
-import { budgetOf, cellsOf, cpuList, cpusFor, enginesOf, queriesOf, rotate, statusOfTries, type Core, type Try } from "./plan.ts";
+import { budgetOf, cellsOf, cpuList, cpusFor, enginesOf, queriesOf, roundsOf, statusOfTries, type Cell, type Core, type Try } from "./plan.ts";
 import type { Correctness, Methodology, Result, TryCost } from "./schema.ts";
 import { SCHEMA_VERSION } from "./schema.ts";
 
@@ -64,6 +66,7 @@ const dataset = arg("dataset");
 const engines = enginesOf(arg("engines", "wcol,duckdb,clickhouse"));
 const cells = cellsOf(args.get("cells"), arg("cpus", "4"), arg("memory", "none"));
 const queries = queriesOf(arg("queries", "0-42"));
+const seed = args.has("seed") ? Number(arg("seed")) : null;
 const tries = Number(arg("tries", "3"));
 const timeoutMs = Number(arg("timeout", "600")) * 1000;
 const maxForeign = Number(arg("max-foreign-cores", "0.5"));
@@ -515,6 +518,7 @@ async function quiet(): Promise<void> {
 const diskLine = (result: Result) => (result.try_costs ?? []).map((cost) => `${(cost.disk_read_bytes / 2 ** 20).toFixed(0)}/${(cost.disk_written_bytes / 2 ** 20).toFixed(0)}`).join(" ");
 const stallLine = (result: Result) => (result.try_costs ?? []).map((cost) => cost.memory_full_ms).join("/");
 console.log(`${run}: ${engines.join(", ")} on ${dataset}; ${cpuModel}, ${cores.length} cores; results to ${out}`);
+const nameOf = ({ vcpus, cpus, limit }: Config) => `${vcpus} vCPUs (${cpus}), ${limit === null ? "no limit" : `${limit / 2 ** 20} MiB`}`;
 /** One measurement to make: an engine's query in a configuration. */
 type Job = { readonly spec: Spec; readonly config: Config; readonly query: number; readonly startupMs: number | null };
 
@@ -523,7 +527,7 @@ async function record(job: Job): Promise<Result> {
   fs.appendFileSync(out, JSON.stringify(result) + "\n");
   const times = [result.cold_ms, ...result.hot_runs_ms].map((ms) => (ms === null ? "-" : ms.toFixed(0))).join("/");
   console.log(
-    `  Q${job.query} ${job.spec.name.padEnd(10)} ${result.status}${result.correctness ? ` ${result.correctness}` : ""} ${times} ms` +
+    `  Q${job.query}${seed === null ? "" : ` ${nameOf(job.config)}`} ${job.spec.name.padEnd(10)} ${result.status}${result.correctness ? ` ${result.correctness}` : ""} ${times} ms` +
       ` peak ${(result.peak_cgroup_memory_bytes! / 2 ** 20).toFixed(0)} MiB (anon ${(result.peak_anon_bytes! / 2 ** 20).toFixed(0)})` +
       ` spill ${((result.spill_peak_bytes ?? 0) / 2 ** 20).toFixed(0)} MiB` +
       ` disk read/written ${diskLine(result)} MiB, stalled ${stallLine(result)} ms` +
@@ -536,13 +540,13 @@ async function record(job: Job): Promise<Result> {
   return result;
 }
 
-let stopped = false;
-const disturbed: Job[] = [];
-for (const { vcpus, limit } of cells) {
-  if (stopped || freeGib() < minFreeGib) {
-    stopped = true;
-    break;
-  }
+/** A cell's settings and its engines' startup times, measured when the run first comes to it. */
+type Ready = { readonly config: Config; readonly startups: ReadonlyMap<string, number | null> };
+const ready = new Map<Cell, Ready>();
+async function readyFor(cell: Cell): Promise<Ready> {
+  const known = ready.get(cell);
+  if (known !== undefined) return known;
+  const { vcpus, limit } = cell;
   const { cpus, physical } = cpusFor(vcpus, cores);
   const config: Config = {
     vcpus,
@@ -551,19 +555,29 @@ for (const { vcpus, limit } of cells) {
     limit,
     settings: { threads: vcpus, budget: budgetOf(limit), spill: path.join(work, "spill") },
   };
-  await quiet();
   const startups = new Map<string, number | null>();
   for (const spec of specs) startups.set(spec.name, await startup(spec, config));
-  console.log(`${vcpus} vCPUs (${config.cpus}), ${limit === null ? "no limit" : `${limit / 2 ** 20} MiB`}: startup ${[...startups].map(([name, ms]) => `${name} ${ms?.toFixed(0) ?? "-"} ms`).join(", ")}`);
-  for (const query of queries) {
+  console.log(`${nameOf(config)}: startup ${[...startups].map(([name, ms]) => `${name} ${ms?.toFixed(0) ?? "-"} ms`).join(", ")}`);
+  const made = { config, startups };
+  ready.set(cell, made);
+  return made;
+}
+
+let stopped = false;
+const disturbed: Job[] = [];
+for (const round of roundsOf(cells, specs, queries, seed)) {
+  if (stopped) break;
+  await quiet();
+  for (const { cell, engine: spec, query } of round) {
     if (freeGib() < minFreeGib) {
       stopped = true;
       break;
     }
-    for (const spec of rotate(specs, query)) {
-      const job = { spec, config, query, startupMs: startups.get(spec.name) ?? null };
-      if ((await record(job)).disturbed) disturbed.push(job);
-    }
+    const { config, startups } = await readyFor(cell);
+    const job = { spec, config, query, startupMs: startups.get(spec.name) ?? null };
+    if (!(await record(job)).disturbed) continue;
+    disturbed.push(job);
+    await quiet();
   }
 }
 // Each measurement other work disturbed, once more at the end: the summary keeps an undisturbed

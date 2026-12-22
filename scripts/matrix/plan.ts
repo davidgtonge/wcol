@@ -67,6 +67,41 @@ export const budgetOf = (limit: number | null): number | null =>
  * first after another's run. */
 export const rotate = <T>(items: readonly T[], query: number): T[] => items.map((_, at) => items[(at + query) % items.length]!);
 
+/** Numbers in [0, 1) drawn from `seed` (mulberry32): the same seed, the same numbers. */
+function randomOf(seed: number): () => number {
+  let state = seed | 0;
+  return () => {
+    state = (state + 0x6d2b79f5) | 0;
+    let mixed = Math.imul(state ^ (state >>> 15), 1 | state);
+    mixed = (mixed + Math.imul(mixed ^ (mixed >>> 7), 61 | mixed)) ^ mixed;
+    return ((mixed ^ (mixed >>> 14)) >>> 0) / 2 ** 32;
+  };
+}
+
+/** `items` in an order `random` picks (Fisher-Yates). */
+function shuffled<T>(items: readonly T[], random: () => number): T[] {
+  const order = [...items];
+  for (let at = order.length - 1; at > 0; at--) {
+    const other = Math.floor(random() * (at + 1));
+    [order[at], order[other]] = [order[other]!, order[at]!];
+  }
+  return order;
+}
+
+/** One measurement of a run: an engine's query in a configuration. */
+export type Step<E> = { readonly cell: Cell; readonly engine: E; readonly query: number };
+
+/** A run's measurements in order, in rounds that each wait once for a quiet machine. Without a
+ * seed a round is a configuration, its queries on each engine in turn. With one a round is a
+ * query on every configuration and engine, in an order drawn anew for each query: a machine
+ * whose disk slows down or speeds up during the run then does so for whole queries, not for one
+ * configuration's total. An engine's neighbours are the others in its configuration. */
+export function roundsOf<E>(cells: readonly Cell[], engines: readonly E[], queries: readonly number[], seed: number | null): Step<E>[][] {
+  if (seed === null) return cells.map((cell) => queries.flatMap((query) => rotate(engines, query).map((engine) => ({ cell, engine, query }))));
+  const random = randomOf(seed);
+  return queries.map((query) => shuffled(cells, random).flatMap((cell) => shuffled(engines, random).map((engine) => ({ cell, engine, query }))));
+}
+
 /** A try as the runner saw it. */
 export type Try =
   | { readonly kind: "ok"; readonly ms: number; readonly rows: string[][] }

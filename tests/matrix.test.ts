@@ -10,7 +10,7 @@ import { canonical, parseCsv, parseTsv, verdict } from "../scripts/matrix/answer
 import { byCpu, CHARTS, chartA, chartB } from "../scripts/matrix/charts.ts";
 import { envOf, statusOf } from "../scripts/matrix/ci-results.ts";
 import { dotMatchesNewline, variantsOf, wcolSpillOf } from "../scripts/matrix/engines.ts";
-import { budgetOf, cellsOf, cpuList, cpusFor, memoryOf, queriesOf, rotate, statusOfTries, type Core, type Try } from "../scripts/matrix/plan.ts";
+import { budgetOf, cellsOf, cpuList, cpusFor, memoryOf, queriesOf, rotate, roundsOf, statusOfTries, type Core, type Try } from "../scripts/matrix/plan.ts";
 import { parseResult, QUERIES, SCHEMA_VERSION, type Result } from "../scripts/matrix/schema.ts";
 import { pointsOf, speedups } from "../scripts/matrix/summary.ts";
 
@@ -102,6 +102,32 @@ describe("matrix plans", () => {
     assert.equal(budgetOf(null), null);
   });
 
+  it("runs a configuration's queries together without a seed", () => {
+    const cells = cellsOf("1x1GiB,2x2GiB", "", "");
+    const rounds = roundsOf(cells, ["a", "b"], [0, 1], null);
+    assert.deepEqual(
+      rounds.map((round) => round.map(({ cell, engine, query }) => `${cell.vcpus}${engine}${query}`)),
+      [
+        ["1a0", "1b0", "1b1", "1a1"],
+        ["2a0", "2b0", "2b1", "2a1"],
+      ],
+    );
+  });
+  it("runs a query everywhere before the next with a seed, in an order that repeats", () => {
+    const cells = cellsOf("1x1GiB,2x2GiB,4x2GiB,6x2GiB", "", "");
+    const engines = ["a", "b", "c"];
+    const queries = queriesOf("0-42");
+    const names = (seed: number) => roundsOf(cells, engines, queries, seed).map((round) => round.map(({ cell, engine, query }) => `${query} ${cell.vcpus}${engine}`));
+    const rounds = names(7);
+    const all = (query: number) => cells.flatMap((cell) => engines.map((engine) => `${query} ${cell.vcpus}${engine}`)).sort();
+    assert.deepEqual(rounds.map((round) => [...round].sort()), queries.map(all));
+    assert.deepEqual(rounds, names(7));
+    assert.notDeepEqual(rounds, names(8));
+    assert.ok(new Set(rounds.map((round) => round.map((step) => step.split(" ")[1]).join())).size > 30, "the order changes from query to query");
+    // Each engine comes first in its configuration about as often as the others.
+    const first = rounds.flatMap((round) => round.filter((_, at) => at % engines.length === 0).map((step) => step.at(-1)));
+    for (const engine of engines) assert.ok(first.filter((one) => one === engine).length > first.length / 5, engine);
+  });
   it("rotates engines a place a query", () => {
     assert.deepEqual(rotate(["a", "b", "c"], 0), ["a", "b", "c"]);
     assert.deepEqual(rotate(["a", "b", "c"], 1), ["b", "c", "a"]);

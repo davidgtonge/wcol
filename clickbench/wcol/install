@@ -3,7 +3,7 @@ set -eo pipefail
 
 # Download native_run from WCOL's release (https://github.com/davidgtonge/wcol, MIT).
 # Idempotent: only if ./native_run is missing.
-WCOL_VERSION="${WCOL_VERSION:-v0.1.1}"
+WCOL_VERSION="${WCOL_VERSION:-v0.1.2}"
 
 if [ ! -x native_run ]; then
     dir="wcol-linux-$(uname -m)" # x86_64 or aarch64

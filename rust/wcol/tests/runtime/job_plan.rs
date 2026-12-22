@@ -411,6 +411,10 @@ fn a_date_exports_as_a_date_and_other_typed_columns_are_refused() {
         "SELECT SUM(dec18) AS s FROM t",
         "SELECT MIN(ts) AS lo FROM t WHERE i > 2",
         "SELECT uuid FROM t ORDER BY i",
+        "SELECT DATE_TRUNC('month', ts) AS m FROM t",
+        "SELECT DATE_TRUNC('month', ts) AS m FROM t ORDER BY m LIMIT 10",
+        "SELECT DATE_TRUNC('month', d) AS m, i FROM t ORDER BY i",
+        "SELECT DATE_TRUNC('month', ts) AS m, COUNT(*) AS n FROM t GROUP BY m",
     ] {
         let body = for_native(&format!(
             r#"{{"sources":{{"t":{{"bucket":"output","key":"t.parquet"}}}},"sql":{sql:?},"output":{{"format":"parquet","bucket":"output","prefix":"out/"}}}}"#

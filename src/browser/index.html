@@ -100,7 +100,7 @@ ORDER BY views DESC, RegionID
 LIMIT 10">Running total</button>
       </div>
       <div class="status small">
-        <span class="muted">Or on a public file, read straight from its host:</span>
+        <span class="muted">Or on a public file, read from its host:</span>
         <button class="ghost" data-table="trains" data-url="https://blobs.duckdb.org/nl-railway/services-2023.parquet" data-sql="-- Every train stop in the Netherlands in 2023, a 323 MB file from DuckDB.
 -- Only December is read: the file's statistics rule out the other months.
 SELECT &quot;Stop:Station name&quot; AS station, COUNT(*) AS trains,

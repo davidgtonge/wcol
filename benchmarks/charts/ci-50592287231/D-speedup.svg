@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1080" height="316" viewBox="0 0 1080 316" role="img" aria-label="D. WCOL's speedup over each engine">
+<title>D. WCOL's speedup over each engine</title>
+<style>
+.bg{fill:#ffffff;stroke:rgba(11,11,11,0.10)}
+.ink{fill:#191919}.ink2{fill:#666666}
+.grid{stroke:#e7e7e7;stroke-width:1}.axis{stroke:#c2c2c2;stroke-width:1}
+.cell-none{fill:#f3f3f3}.cell-ink-none{fill:#5c5c5c}.cell-ink-light{fill:#ffffff}.cell-ink-dark{fill:#191919}
+.e-wcol{--c:#257de0}.e-duckdb{--c:#f47230}.e-clickhouse{--c:#00b894}.e-polars{--c:#f2a600}.e-datafusion{--c:#ee7fac}
+.line{fill:none;stroke:var(--c);stroke-width:2;stroke-linejoin:round;stroke-linecap:round}
+.mark{fill:var(--c);stroke:#ffffff;stroke-width:2}.hollow{fill:#ffffff;stroke:var(--c);stroke-width:2}
+.bar{fill:var(--c)}
+.ref{stroke:#9c9c9c;stroke-width:1}
+.s1{fill:#cce3fd}.s2{fill:#9dc8f7}.s3{fill:#6aabf1}.s4{fill:#338ced}.s5{fill:#2370cd}.s6{fill:#1757ac}.s7{fill:#0e3d7e}
+text{font-family:system-ui,-apple-system,"Segoe UI",sans-serif;font-variant-numeric:tabular-nums}
+@media (prefers-color-scheme: dark){
+.bg{fill:#191919;stroke:rgba(255,255,255,0.10)}
+.ink{fill:#efefef}.ink2{fill:#9c9c9c}
+.grid{stroke:#303030}.axis{stroke:#474747}
+.cell-none{fill:#262626}.cell-ink-none{fill:#bdbdbd}
+.e-wcol{--c:#338ced}.e-duckdb{--c:#e76624}.e-clickhouse{--c:#00a888}.e-polars{--c:#d28e05}.e-datafusion{--c:#e24d8b}
+.mark{stroke:#191919}.hollow{fill:#191919}
+.ref{stroke:#666666}
+}</style>
+<rect class="bg" x="0.5" y="0.5" width="1079" height="315" rx="8"/>
+<text class="ink" x="20" y="28" font-size="16" font-weight="600">D. WCOL's speedup over each engine</text>
+<text class="ink2" x="20" y="48" font-size="12">The geometric mean over the queries both engines ran of their time over WCOL's, each plus 10 ms as ClickBench adds; right of 1× WCOL is faster. Only engines</text>
+<text class="ink2" x="20" y="64" font-size="12">measured on the same machine and configuration are compared.</text>
+<g transform="translate(0 74)"><rect class="e-duckdb mark" x="22" y="4" width="8" height="8" rx="1"><title>against DuckDB</title></rect><text class="ink2" x="36" y="12" font-size="11">against DuckDB</text><circle class="ink2" cx="150.8" cy="8" r="4"/><text class="ink2" x="160.8" y="12" font-size="11">filled: the full workload, all 43 queries</text><circle cx="443" cy="8" r="3.5" style="fill:none;stroke:#888;stroke-width:1.5"/><text class="ink2" x="453" y="12" font-size="11">hollow: only the queries both ran (n)</text><text class="ink" x="20" y="46" font-size="12" font-weight="600">Hot: each query's fastest hot try</text><line class="ref" x1="610.5" x2="610.5" y1="56" y2="120"/><text class="ink2" x="610.5" y="134" font-size="10" text-anchor="middle">1×</text><text class="ink2" x="604.5" y="148" font-size="10" text-anchor="end">← other engine faster</text><text class="ink2" x="616.5" y="148" font-size="10">WCOL faster →</text><line class="grid" x1="470" x2="1020" y1="72" y2="72"/><text class="ink2" x="460" y="76" font-size="10" text-anchor="end">WCOL 24ba58a3 · arm64 Neoverse-N2 · 4 cores · 12 GiB budget</text><rect class="e-duckdb mark" x="875.5" y="68" width="8" height="8" rx="1"><title>WCOL 24ba58a3 against DuckDB v2.0.1: 1.57× over 43 queries (full workload)</title></rect><text class="ink" x="886.5" y="67" font-size="9.5">1.57×</text><line class="grid" x1="470" x2="1020" y1="104" y2="104"/><text class="ink2" x="460" y="108" font-size="10" text-anchor="end">WCOL 24ba58a3 · x86-64 AMD EPYC 7763 64-Core Processor · 4 vCPUs · 12 GiB budget</text><rect class="e-duckdb mark" x="806.2" y="100" width="8" height="8" rx="1"><title>WCOL 24ba58a3 against DuckDB v2.0.1: 1.40× over 43 queries (full workload)</title></rect><text class="ink" x="817.2" y="99" font-size="9.5">1.40×</text></g>
+<text class="ink2" x="20" y="252" font-size="10.5">github-ubuntu-24.04-arm: arm64 Neoverse-N2; x86-64 AMD EPYC 7763 64-Core Processor. ClickBench's 43 queries on hits.parquet, measured 2026-12-20 (runs ci-50592287231).</text>
+<text class="ink2" x="20" y="266" font-size="10.5">Filled: both engines ran all 43 queries. Hollow: a common subset of n queries, so not the whole workload.</text>
+<text class="ink2" x="20" y="280" font-size="10.5">CI bench.yml (scripts/native-vs-duckdb.ts): the engine's own budget and threads on a 4 vCPU, 16 GB GitHub runner, not cgroup-enforced; a process per query and engine, the file's</text>
+<text class="ink2" x="20" y="294" font-size="10.5">metadata kept between runs; hot = fastest of the runs (WCOL after one untimed counted run); no cold run. The runner's CPU model varies from job to job.</text>
+</svg>

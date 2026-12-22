@@ -8,6 +8,11 @@ name: Cold bench
 # are recorded beside the engine's own time; then startup by kind, WCOL's cold runs split by
 # native_bench --timing, and every WCOL answer against DuckDB's. A runner has 4 vCPUs and 16 GB;
 # ClickBench's c6a.4xlarge has 16 vCPUs and 32 GiB.
+#
+# Mode `matrix` runs the resource matrix (docs/matrix.md) on the same engines instead:
+# scripts/matrix/run.ts, every engine under a hard cgroup limit on CPUs and memory at each of the
+# `cpus` and `memory` given, its answers checked against DuckDB's, then its records, charts and
+# report.
 on:
   workflow_dispatch:
     inputs:
@@ -28,6 +33,19 @@ on:
         description: Memory limit in GiB for every engine that takes one (empty, every engine's default)
         type: string
         default: ""
+      mode:
+        description: "clickbench: ClickBench's driver, each engine on its own settings; matrix: hard cgroup limits at each cpus and memory (docs/matrix.md)"
+        type: choice
+        options: [clickbench, matrix]
+        default: clickbench
+      cpus:
+        description: "Matrix: CPU counts, comma-separated"
+        type: string
+        default: "4"
+      memory:
+        description: "Matrix: cgroup memory limits, comma-separated (256MiB to 8GiB on a 16 GB runner)"
+        type: string
+        default: 1GiB,4GiB
 
 permissions:
   contents: read
@@ -42,7 +60,7 @@ jobs:
   # 4 vCPUs. It runs here, once per version and arch, and the bench takes the binary.
   datafusion:
     name: datafusion-cli (${{ matrix.arch }})
-    if: contains(inputs.engines, 'datafusion')
+    if: contains(inputs.engines, 'datafusion') && inputs.mode == 'clickbench'
     strategy:
       fail-fast: false
       matrix:
@@ -78,7 +96,7 @@ jobs:
           if-no-files-found: error
 
   bench:
-    name: cold bench (${{ matrix.arch }})
+    name: ${{ inputs.mode == 'matrix' && 'resource matrix' || 'cold bench' }} (${{ matrix.arch }})
     needs: datafusion
     # Without DataFusion if its build failed: the other engines still run.
     if: ${{ !cancelled() }}
@@ -98,11 +116,14 @@ jobs:
       # What ClickBench's download script fetches; the bench checks it is the same file.
       HITS_CLICKBENCH_URL: https://datasets.clickhouse.com/hits_compatible/athena/hits.parquet
       DUCKDB_VERSION: v2.0.1
-      CLICKHOUSE_VERSION: 26.12.1.2964
+      CLICKHOUSE_VERSION: 26.12.2.9
       POLARS_VERSION: 2.2.0
       ENGINES: ${{ inputs.engines }}
       THREADS: ${{ inputs.threads }}
       MEMORY_GIB: ${{ inputs.memory_gib }}
+      MODE: ${{ inputs.mode }}
+      MATRIX_CPUS: ${{ inputs.cpus }}
+      MATRIX_MEMORY: ${{ inputs.memory }}
       # The entry's install builds native_run at the run's commit, as native_bench is built here.
       WCOL_REF: ${{ github.sha }}
       MACHINE: GitHub ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
@@ -121,6 +142,17 @@ jobs:
           done
           [[ -z "$THREADS" || ( "$THREADS" =~ ^[0-9]+$ && "$THREADS" -ge 1 && "$THREADS" -le $(nproc) ) ]] || { echo "::error::threads must be 1 to $(nproc)"; exit 1; }
           [[ -z "$MEMORY_GIB" || "$MEMORY_GIB" =~ ^[0-9]+$ ]] || { echo "::error::memory_gib must be whole GiB"; exit 1; }
+          if [ "$MODE" = matrix ]; then
+            [ -z "$THREADS$MEMORY_GIB" ] || { echo "::error::threads and memory_gib are for mode clickbench: the matrix takes cpus and memory"; exit 1; }
+            engines=
+            for system in ${ENGINES//,/ }; do
+              case "$system" in
+                wcol | duckdb-parquet | clickhouse-parquet) engines+="${engines:+,}${system%-parquet}" ;;
+                *) echo "::error::$system is not in the matrix yet (docs/matrix.md, \"Adding an engine\")"; exit 1 ;;
+              esac
+            done
+            echo "MATRIX_ENGINES=$engines" >> "$GITHUB_ENV"
+          fi
           threads=${THREADS:-$(nproc)}
           physical=$(($(getconf _PHYS_PAGES) * $(getconf PAGESIZE)))
           # Every engine runs on the first `threads` cores; native_bench as native_run would.
@@ -142,10 +174,14 @@ jobs:
             echo "Memory: $(free -b | awk '/^Mem:/ { printf "%.1f GiB", $2 / 2^30 }')"
             echo "Kernel: $(uname -r)"
             echo "Disk: $(df -h --output=source,size,avail "$GITHUB_WORKSPACE" | tail -n 1)"
-            if [ -n "$THREADS" ]; then threads="$THREADS for every engine"; else threads="each engine's default"; fi
-            if [ -n "$MEMORY_GIB" ]; then memory="$MEMORY_GIB GiB for every engine that takes one"; else memory="each engine's default"; fi
-            echo "Threads: $threads, on cores $CPUS"
-            echo "Memory limit: $memory"
+            if [ "$MODE" = matrix ]; then
+              echo "Limits: a cgroup per query at CPUs $MATRIX_CPUS by memory $MATRIX_MEMORY (scripts/matrix/run.ts)"
+            else
+              if [ -n "$THREADS" ]; then threads="$THREADS for every engine"; else threads="each engine's default"; fi
+              if [ -n "$MEMORY_GIB" ]; then memory="$MEMORY_GIB GiB for every engine that takes one"; else memory="each engine's default"; fi
+              echo "Threads: $threads, on cores $CPUS"
+              echo "Memory limit: $memory"
+            fi
             echo "Run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
           } | tee "$OUT/machine.txt"
       - name: ClickBench
@@ -191,8 +227,8 @@ jobs:
         if: contains(inputs.engines, 'clickhouse-parquet')
         run: |
           case "${{ matrix.arch }}" in
-            x86-64) arch=amd64 sha=32324b144ff6095ac80332ecfbaa313d3a99f642ad4bbfdd82f12cebae6bff55 ;;
-            arm64) arch=arm64 sha=10bb430784305775a53496f25301c50dfea272e4e2205394b58ede135dff88af ;;
+            x86-64) arch=amd64 sha=b21252d1699d392613fbace82eec63200767cb6a6cb25327ff922a99666776a5 ;;
+            arm64) arch=arm64 sha=31b57115710458a39e9fe0c67d964ab561ba4f282d503c1e0939ced8fbd50841 ;;
           esac
           name="clickhouse-common-static-$CLICKHOUSE_VERSION-$arch.tgz"
           curl -fsSL --retry 5 -o "$RUNNER_TEMP/$name" "https://github.com/ClickHouse/ClickHouse/releases/download/v$CLICKHOUSE_VERSION-stable/$name"
@@ -242,6 +278,7 @@ jobs:
           [ ! -d "$CB/polars/myenv" ] || "$CB/polars/myenv/bin/pip" freeze > "$OUT/polars-freeze.txt"
       - name: native_bench
         id: native_bench
+        # In matrix mode the runner reads WCOL's spill counters from it.
         if: contains(inputs.engines, 'wcol')
         working-directory: rust
         run: |
@@ -251,7 +288,7 @@ jobs:
       # One engine at a time, each on the machine alone, in this order; one that fails does not
       # stop the next, but nothing runs if the setup failed.
       - name: WCOL
-        if: ${{ !cancelled() && steps.install.outcome == 'success' && contains(inputs.engines, 'wcol') }}
+        if: ${{ !cancelled() && steps.install.outcome == 'success' && contains(inputs.engines, 'wcol') && inputs.mode == 'clickbench' }}
         run: taskset -c "$CPUS" scripts/cold-bench/engine.sh "$CB" wcol "$MACHINE" "$OUT"
       - name: WCOL's cold runs, split
         if: ${{ !cancelled() && steps.native_bench.outcome == 'success' }}
@@ -259,16 +296,16 @@ jobs:
           # shellcheck disable=SC2086
           taskset -c "$CPUS" scripts/cold-bench/wcol-split.sh "$CB" "$RUNNER_TEMP/native_bench" "$OUT/wcol-split.jsonl" $NATIVE_BENCH_FLAGS
       - name: DuckDB (Parquet, single)
-        if: ${{ !cancelled() && steps.install.outcome == 'success' && contains(inputs.engines, 'duckdb-parquet') }}
+        if: ${{ !cancelled() && steps.install.outcome == 'success' && contains(inputs.engines, 'duckdb-parquet') && inputs.mode == 'clickbench' }}
         run: taskset -c "$CPUS" scripts/cold-bench/engine.sh "$CB" duckdb-parquet "$MACHINE" "$OUT"
       - name: ClickHouse (Parquet, single)
-        if: ${{ !cancelled() && steps.install.outcome == 'success' && contains(inputs.engines, 'clickhouse-parquet') }}
+        if: ${{ !cancelled() && steps.install.outcome == 'success' && contains(inputs.engines, 'clickhouse-parquet') && inputs.mode == 'clickbench' }}
         run: taskset -c "$CPUS" scripts/cold-bench/engine.sh "$CB" clickhouse-parquet "$MACHINE" "$OUT"
       - name: Polars
-        if: ${{ !cancelled() && steps.install.outcome == 'success' && contains(inputs.engines, 'polars') }}
+        if: ${{ !cancelled() && steps.install.outcome == 'success' && contains(inputs.engines, 'polars') && inputs.mode == 'clickbench' }}
         run: taskset -c "$CPUS" scripts/cold-bench/engine.sh "$CB" polars "$MACHINE" "$OUT"
       - name: DataFusion
-        if: ${{ !cancelled() && steps.install.outcome == 'success' && contains(inputs.engines, 'datafusion') }}
+        if: ${{ !cancelled() && steps.install.outcome == 'success' && contains(inputs.engines, 'datafusion') && inputs.mode == 'clickbench' }}
         run: |
           [ -x "$CB/datafusion/arrow-datafusion/target/release/datafusion-cli" ] || exit 0
           taskset -c "$CPUS" scripts/cold-bench/engine.sh "$CB" datafusion "$MACHINE" "$OUT"
@@ -278,14 +315,33 @@ jobs:
           node-version: 22
           cache: npm
       - name: Answers against DuckDB
-        if: ${{ !cancelled() && steps.install.outcome == 'success' && contains(inputs.engines, 'wcol') }}
+        if: ${{ !cancelled() && steps.install.outcome == 'success' && contains(inputs.engines, 'wcol') && inputs.mode == 'clickbench' }}
         env:
           ORACLE_MEMORY: 10GB
         run: |
           npm ci
           npx tsx scripts/clickbench-entry/answers.ts "$CB/wcol" "$OUT/answers.jsonl" | tee "$OUT/answers.txt"
+      # A shared runner is never quiet for long: no wait; other work is recorded, not waited out.
+      - name: Resource matrix
+        if: ${{ !cancelled() && steps.install.outcome == 'success' && inputs.mode == 'matrix' }}
+        run: |
+          npm ci
+          npx tsx scripts/matrix/run.ts --data "$CB/hits.parquet" --dataset hits --clickbench "$CB" --work "$RUNNER_TEMP/matrix" \
+            --engines "$MATRIX_ENGINES" --cpus "$MATRIX_CPUS" --memory "$MATRIX_MEMORY" --timeout 300 --wait-minutes 0 \
+            --wcol "$CB/wcol/native_run" --wcol-commit "$WCOL_REF" \
+            $([ -x "$RUNNER_TEMP/native_bench" ] && echo --wcol-bench "$RUNNER_TEMP/native_bench") --duckdb /opt/duckdb/duckdb --clickhouse "$CB/clickhouse-parquet/clickhouse" \
+            --host "github-${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}" \
+            --out "$OUT/results/github-${{ matrix.arch }}-$GITHUB_RUN_ID.jsonl" 2>&1 | tee "$OUT/matrix.log"
+      - name: Matrix report
+        if: ${{ !cancelled() && steps.install.outcome == 'success' && inputs.mode == 'matrix' }}
+        run: |
+          sudo chown -R "$USER" "$OUT" "$RUNNER_TEMP/matrix"
+          cp -R "$RUNNER_TEMP/matrix/logs" "$OUT/logs"
+          npx tsx scripts/matrix/report.ts "$OUT/results" "$OUT/report"
+          npx tsx scripts/matrix/csv.ts "$OUT"/results/*.jsonl > "$OUT/results.csv"
+          grep -v '^!\[' "$OUT/report/README.md" >> "$GITHUB_STEP_SUMMARY"
       - name: Report
-        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.install.outcome == 'success' && inputs.mode == 'clickbench' }}
         run: |
           [ -d node_modules ] || npm ci
           for system in ${ENGINES//,/ }; do
@@ -297,5 +353,5 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}
         with:
-          name: cold-bench-${{ matrix.arch }}
+          name: ${{ inputs.mode == 'matrix' && 'matrix' || 'cold-bench' }}-${{ matrix.arch }}
           path: out/

@@ -28,6 +28,9 @@
     "bench:scaling": "tsx scripts/native-scaling.ts",
     "bench:partitions": "tsx scripts/native-partitions.ts",
     "gate:speed": "node scripts/speed-gate.ts",
+    "matrix:run": "node scripts/matrix/run.ts",
+    "matrix:report": "node scripts/matrix/report.ts",
+    "matrix:import": "node scripts/matrix/import.ts",
     "clickbench:cloudflare": "tsx scripts/cf-production-jobs.ts",
     "analyze:node-wasm": "node scripts/analyze-node-wasm.mjs",
     "loc": "tsx scripts/loc.ts"

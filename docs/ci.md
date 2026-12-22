@@ -140,7 +140,7 @@ each engine's own default on the whole machine, as on ClickBench).
   times. Its startup time is the median of three cold starts: a server's launch to its first
   answer, or a process's trivial query through `./query`.
 - **Pinned.** ClickBench's installs fetch the latest DuckDB and ClickHouse (a master build); the
-  workflow puts DuckDB 2.0.1 and ClickHouse's 26.12.1.2964 release in place first (SHA-256
+  workflow puts DuckDB 2.0.1 and ClickHouse's 26.12.2.9 release in place first (SHA-256
   checked), and Polars 2.2.0 in the entry's venv, so the installs find them and fetch nothing.
   DataFusion is the 54.0.0 ClickBench's install builds, built once per arch in its own job and
   cached. WCOL's install builds `native_run` at the run's commit. `versions.txt` has them all.
@@ -179,6 +179,12 @@ each engine's own default on the whole machine, as on ClickBench).
   `tries.csv`, `startup.csv` and `queries.json` with every measure.
 - **Not ClickBench's machine.** A runner has 4 vCPUs and 16 GB; ClickBench's c6a.4xlarge has 16
   vCPUs and 32 GiB, and its disk is EBS (`Cold read` in the machine table is the runner's).
+- **Mode `matrix`.** The same job, engines and dataset, measured by the resource matrix
+  (docs/matrix.md) instead of ClickBench's driver: `scripts/matrix/run.ts` runs each query under a
+  hard cgroup limit at each of the `cpus` and `memory` given (WCOL, DuckDB and ClickHouse), checks
+  every answer against DuckDB's, records WCOL's own spill counters from `native_bench` (built in
+  both modes), and writes its records, charts and report (`results/`, `report/`, also the run's
+  summary). `scripts/matrix/import.ts` reads either mode's artifact.
 
 ## Durations
 

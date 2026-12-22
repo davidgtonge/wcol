@@ -83,7 +83,7 @@ A query that reads any other column (another logical type, such as INTERVAL, FLO
 { "format": "json", "rowCap": 1000 }
 ```
 
-Returns rows. Without a `LIMIT`, the coordinator stops at `rowCap`.
+Returns rows. Without a `LIMIT`, the coordinator stops at `rowCap` (default 1000; 0 for no cap).
 
 ### `parquet`
 

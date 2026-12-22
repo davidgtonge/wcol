@@ -1,8 +1,13 @@
 /**
  * The dry run's copy of ClickBench's result parser and score (`scripts/clickbench-entry/clickbench.ts`),
- * on logs laid out as ClickBench's driver and cloud-init write them.
+ * on logs laid out as ClickBench's driver and cloud-init write them, and the randomized benchmark's
+ * `query` (`clickbench/wcol/random`) around a stand-in for native_run.
  */
 import { strict as assert } from "node:assert";
+import { spawnSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { describe, it } from "node:test";
 import { QUERIES, resultFromLog, score, total, type Result } from "../scripts/clickbench-entry/clickbench.ts";
 
@@ -69,5 +74,43 @@ describe("ClickBench's score", () => {
     const hot = total(missing, "hot");
     assert.equal(hot.missing, 1);
     assert.ok(Math.abs(hot.seconds - 0.1 * (QUERIES - 1)) < 1e-9);
+  });
+});
+
+describe("the randomized benchmark's query", () => {
+  /** The script on `sql` with `nativeRun` as its native_run, for `workers` at once if the harness says. */
+  const run = (nativeRun: string, sql: string, workers?: string) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "wcol-random-query-"));
+    try {
+      fs.copyFileSync("clickbench/wcol/random/query", path.join(dir, "query"));
+      fs.writeFileSync(path.join(dir, "native_run"), `#!/bin/bash\n${nativeRun}\n`, { mode: 0o755 });
+      const { RANDOM_PARALLEL_QUERIES: _, ...env } = process.env;
+      const ran = spawnSync("./query", {
+        cwd: dir,
+        input: sql,
+        encoding: "utf8",
+        env: workers === undefined ? env : { ...env, RANDOM_PARALLEL_QUERIES: workers },
+      });
+      return { ...ran, dir: fs.realpathSync(dir) };
+    } finally {
+      fs.rmSync(dir, { recursive: true });
+    }
+  };
+
+  it("gives each process its share, the dates' types, no row cap, and a spill folder beside the data", () => {
+    const echo = `printf '%s\\n' "$@" "$(cd "$TMPDIR" && pwd -P)"; echo '12.5 ms, 3 tasks on 2 workers' >&2`;
+    const sql = "SELECT 'a  b', \"c\" FROM hits";
+    const { status, stdout, stderr, dir } = run(echo, sql, "8");
+    assert.equal(status, 0);
+    const types = "EventDate=DATE,EventTime=TIMESTAMP_S,ClientEventTime=TIMESTAMP_S,LocalEventTime=TIMESTAMP_S";
+    const args = ["hits.parquet", sql, "--share", "8", "--types", types, "--row-cap", "0"];
+    assert.deepEqual(stdout.trimEnd().split("\n"), [...args, path.join(dir, "spill")]);
+    assert.equal(stderr, "0.0125\n");
+    assert.match(run(echo, sql).stdout, /--share\n4\n/);
+  });
+
+  it("fails with native_run's own error and status, and no time", () => {
+    const { status, stdout, stderr } = run("echo 'no such column' >&2; exit 3", "SELECT x FROM hits");
+    assert.deepEqual([status, stdout, stderr], [3, "", "no such column\n"]);
   });
 });

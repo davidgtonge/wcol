@@ -195,9 +195,8 @@ fn parse_json(
         Some(Value::Number(number)) => number
             .as_u64()
             .and_then(|value| u32::try_from(value).ok())
-            .filter(|value| *value > 0)
-            .ok_or_else(|| "rowCap must be a positive integer".to_string())?,
-        Some(_) => return Err("rowCap must be a positive integer".into()),
+            .ok_or_else(|| "rowCap must be a whole number, 0 for no cap".to_string())?,
+        Some(_) => return Err("rowCap must be a whole number, 0 for no cap".into()),
     };
     Ok(JobRequest::Json {
         idempotency_key,

@@ -120,15 +120,31 @@ impl IntVec {
         }
     }
 
-    /// Append `values`' rows `rows`, which must be of this width.
-    pub fn gather(&mut self, values: IntValues<'_>, rows: &[usize]) -> Result<(), String> {
-        match (self, values) {
+    /// Append `values`' rows `rows`: at 64 bits, these and those it holds, where the widths
+    /// differ. A column's do from batch to batch: an INT32 dictionary's entries keep their width
+    /// in a row frame, and plain values do not.
+    pub fn gather(&mut self, values: IntValues<'_>, rows: &[usize]) {
+        match (&mut *self, values) {
             (Self::I64(v), IntValues::I64(from)) => gather(v, from, rows),
             (Self::I32(v), IntValues::I32(from)) => gather(v, from, rows),
             (Self::Bools(v), IntValues::Bools(from)) => gather(v, from, rows),
-            _ => return Err("integer columns of different widths".to_string()),
+            (Self::I64(v), from) => v.extend(rows.iter().map(|&row| from.get(row))),
+            (own, from) => {
+                *own = Self::I64(own.widened());
+                own.gather(from, rows);
+            }
         }
-        Ok(())
+    }
+
+    /// Its values at 64 bits, with room for as many rows as it has room for.
+    fn widened(&self) -> Vec<i64> {
+        let mut wide = Vec::with_capacity(match self {
+            Self::I64(v) => v.capacity(),
+            Self::I32(v) => v.capacity(),
+            Self::Bools(v) => v.capacity(),
+        });
+        wide.extend(self.view().iter());
+        wide
     }
 
     /// None yet, at this width, with room for `rows`.
@@ -209,14 +225,27 @@ impl FloatVec {
         }
     }
 
-    /// Append `values`' rows `rows`, which must be of this width.
-    pub fn gather(&mut self, values: FloatValues<'_>, rows: &[usize]) -> Result<(), String> {
-        match (self, values) {
+    /// Append `values`' rows `rows`, as [`IntVec::gather`] does.
+    pub fn gather(&mut self, values: FloatValues<'_>, rows: &[usize]) {
+        match (&mut *self, values) {
             (Self::F64(v), FloatValues::F64(from)) => gather(v, from, rows),
             (Self::F32(v), FloatValues::F32(from)) => gather(v, from, rows),
-            _ => return Err("float columns of different widths".to_string()),
+            (Self::F64(v), from) => v.extend(rows.iter().map(|&row| from.get(row))),
+            (own, from) => {
+                *own = Self::F64(own.widened());
+                own.gather(from, rows);
+            }
         }
-        Ok(())
+    }
+
+    /// Its values at 64 bits, with room for as many rows as it has room for.
+    fn widened(&self) -> Vec<f64> {
+        let mut wide = Vec::with_capacity(match self {
+            Self::F64(v) => v.capacity(),
+            Self::F32(v) => v.capacity(),
+        });
+        wide.extend(self.view().iter());
+        wide
     }
 
     pub fn with_capacity(&self, rows: usize) -> Self {

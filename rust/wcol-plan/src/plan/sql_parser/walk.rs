@@ -13,6 +13,21 @@ pub(super) fn visit_mut<'a>(expr: &mut Expr<'a>, visit: &mut impl FnMut(&mut Exp
     }
 }
 
+/// Visits each expression of `query`'s own clauses, as [`visit_mut`] does.
+pub(super) fn visit_all<'a, From>(
+    query: &mut Query<'a, From>,
+    visit: &mut impl FnMut(&mut Expr<'a>) -> bool,
+) {
+    let exprs = (query.select.iter_mut().map(|item| &mut item.expr))
+        .chain(&mut query.where_)
+        .chain(&mut query.group_by)
+        .chain(&mut query.having)
+        .chain(query.order_by.iter_mut().map(|item| &mut item.expr));
+    for expr in exprs {
+        visit_mut(expr, visit);
+    }
+}
+
 /// The expressions `expr` holds, to change in place, as [`super::inline::children`] gives them;
 /// its nested queries aside.
 pub(super) fn children_mut<'e, 'a>(expr: &'e mut Expr<'a>) -> Vec<&'e mut Expr<'a>> {
@@ -30,6 +45,7 @@ pub(super) fn children_mut<'e, 'a>(expr: &'e mut Expr<'a>) -> Vec<&'e mut Expr<'
         | Expr::Not(one)
         | Expr::IsNull { left: one, .. }
         | Expr::Cast { expr: one, .. }
+        | Expr::ColumnOr { otherwise: one, .. }
         | Expr::InQuery { left: one, .. } => vec![one],
         Expr::Between {
             left, low, high, ..

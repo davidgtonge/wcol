@@ -305,7 +305,7 @@ pub fn plan_sql<'s>(
     let names = Names::default();
     let query = parse_sql(sql.text, &names)?;
     let (query, written) = inline(&query, sql.answers).map_err(sql_error)?;
-    plan_lowered(&query, &written, &footer_columns(footer)).map_err(sql_error)
+    plan_lowered(query, &written, &footer_columns(footer)).map_err(sql_error)
 }
 
 /// What the SQL frontend knows of `footer`'s columns.

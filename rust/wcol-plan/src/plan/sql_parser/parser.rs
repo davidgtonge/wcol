@@ -198,7 +198,7 @@ impl<'a> Parser<'a> {
     }
 
     /// A FROM's source and its alias: a table or nested query, or a join of them, which has
-    /// none of its own. RIGHT, FULL, CROSS, NATURAL and comma joins are refused.
+    /// none of its own. Any but an INNER or a LEFT JOIN is refused by name ([`Self::parse_join`]).
     fn parse_from(&mut self) -> PResult<(Source<'a>, Option<Ident<'a>>)> {
         let (mut source, mut alias) = self.parse_table()?;
         while let Some(kind) = self.parse_join()? {
@@ -247,6 +247,10 @@ impl<'a> Parser<'a> {
                 ("full", "FULL JOIN is not supported"),
                 ("cross", "CROSS JOIN is not supported"),
                 ("natural", "NATURAL JOIN is not supported"),
+                ("semi", "SEMI JOIN is not supported; use EXISTS"),
+                ("anti", "ANTI JOIN is not supported; use NOT EXISTS"),
+                ("asof", "ASOF JOIN is not supported"),
+                ("positional", "POSITIONAL JOIN is not supported"),
             ] {
                 if self.cur_is(word) {
                     return Err(ParseError { msg, at });
@@ -286,7 +290,8 @@ impl<'a> Parser<'a> {
     /// Whether the token is a name that may alias what precedes it: not a word that goes on
     /// with a join or a set operation.
     fn alias_follows(&self) -> bool {
-        let words = "join inner left right full cross natural on using union intersect except";
+        let words = "join inner left right full cross natural semi anti asof positional on using \
+                     union intersect except";
         self.cur.kind == TokKind::Ident && !words.split(' ').any(|word| self.cur_is(word))
     }
 

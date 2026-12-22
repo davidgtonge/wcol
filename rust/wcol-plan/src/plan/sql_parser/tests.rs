@@ -909,7 +909,7 @@ fn lifts_and_splits_name_as_many_columns_as_they_add() {
 }
 
 /// A JOIN's sides keep their aliases, a RIGHT join its sides swapped; the words that go on with
-/// a join alias nothing; FULL, CROSS, NATURAL, USING and comma joins are refused by name.
+/// a join alias nothing; other joins, USING and comma joins are refused by name.
 #[test]
 fn parse_joins() {
     let joined = |sql| match parse_sql_v0(sql).unwrap().from.source {
@@ -931,6 +931,10 @@ fn parse_joins() {
         ("SELECT x FROM t FULL JOIN u ON t.k = u.k", "FULL JOIN"),
         ("SELECT x FROM t CROSS JOIN u", "CROSS JOIN"),
         ("SELECT x FROM t NATURAL JOIN u", "NATURAL JOIN"),
+        ("SELECT x FROM t SEMI JOIN u ON t.k = u.k", "SEMI JOIN"),
+        ("SELECT x FROM t a ANTI JOIN u ON a.k = u.k", "ANTI JOIN"),
+        ("SELECT x FROM t ASOF JOIN u ON t.k >= u.k", "ASOF JOIN"),
+        ("SELECT x FROM t POSITIONAL JOIN u", "POSITIONAL JOIN"),
         ("SELECT x FROM t JOIN u USING (k)", "USING"),
         ("SELECT x FROM t, u WHERE t.k = u.k", "commas"),
     ] {

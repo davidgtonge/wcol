@@ -96,12 +96,32 @@ fn a_left_join_gives_null_not_zero_counts_where_the_right_side_is_absent() {
          \"#1\", k AS \"#2\", SUM(CASE WHEN k IS NOT NULL THEN 1 END) AS \"#3\" FROM t GROUP \
          BY k)",
     );
-    // COUNT(DISTINCT) of no row is 0, and of a NULL key's group no aggregate gives NULL.
-    refuses(
-        "SELECT l.k, r.d FROM (SELECT k FROM t GROUP BY k) l LEFT JOIN (SELECT k, COUNT(DISTINCT \
-         u) AS d FROM t GROUP BY k) r ON r.k = l.k",
-        "a JOIN",
-    );
+}
+
+#[test]
+fn a_left_join_gives_what_is_null_where_the_right_side_is_absent() {
+    let read = |select: &str| {
+        format!(
+            "SELECT {select} FROM (SELECT k FROM t WHERE a = 1 GROUP BY k) l LEFT JOIN (SELECT k, \
+             COUNT(DISTINCT u) AS d, COALESCE(SUM(v), 0) AS z, round(COUNT(u) + SUM(v), 1) AS s \
+             FROM t WHERE b = 1 GROUP BY k) r ON r.k = l.k"
+        )
+    };
+    assert!(unnested(&read("l.k, r.s, COALESCE(s, 0) AS o")).is_ok());
+    // A key is the left side's; a count of no row is 0, and so is this COALESCE.
+    for column in [
+        "r.k",
+        "r.d",
+        "r.z",
+        "l.k, MAX(z)",
+        "CASE WHEN r.k IS NULL THEN 1 END",
+    ] {
+        refuses(&read(column), "a column of a LEFT JOIN's right side");
+    }
+    // Each group of the left is one of the right, but for a NULL key's, whose key is NULL.
+    let matched = "SELECT r.k FROM (SELECT k FROM t WHERE a = 1 AND b = 1 GROUP BY k) l LEFT JOIN \
+                   (SELECT k FROM t WHERE b = 1 GROUP BY k) r ON r.k = l.k";
+    assert!(unnested(matched).is_ok());
 }
 
 #[test]
@@ -192,15 +212,15 @@ fn rewrites_not_exists_as_not_in_keeping_a_null_key() {
 
 #[test]
 fn rewrites_a_join_to_a_query_of_one_key_as_in() {
-    let with = "WITH d AS (SELECT k FROM t WHERE a = 1 GROUP BY k HAVING COUNT(*) > 2)";
+    let with = "WITH d AS (SELECT k AS u FROM t WHERE a = 1 GROUP BY k HAVING COUNT(*) > 2)";
     rewrites(
         &format!(
-            "{with} SELECT h.b, d.k, COUNT(*) FROM t h JOIN d ON h.k = d.k WHERE h.c = 0 GROUP BY \
-             h.b, d.k"
+            "{with} SELECT h.b, d.u, COUNT(*) FROM t h JOIN d ON h.k = d.u WHERE h.c = 0 GROUP BY \
+             h.b, d.u"
         ),
         &format!(
-            "{with} SELECT h.b, h.k, COUNT(*) FROM t h WHERE h.k IN (SELECT k FROM d) AND h.c = 0 \
-             GROUP BY h.b, h.k"
+            "{with} SELECT h.b AS b, h.k AS u, COUNT(*) FROM t h WHERE h.k IN (SELECT u FROM d) \
+             AND h.c = 0 GROUP BY h.b, h.k"
         ),
     );
 }
@@ -211,6 +231,37 @@ fn refuses_what_it_does_not_rewrite_by_name() {
         "SELECT k FROM t WHERE EXISTS (SELECT 1 FROM t WHERE a = 1)",
         "correlated on one equality",
     );
+    for (clauses, refused) in [
+        (
+            "SELECT COUNT(*) FROM t e WHERE e.k = h.k",
+            "groups or aggregates",
+        ),
+        (
+            "SELECT CASE WHEN MAX(a) > 1 THEN 1 END FROM t e WHERE e.k = h.k",
+            "groups or aggregates",
+        ),
+        (
+            "SELECT 1 FROM t e WHERE e.k = h.k GROUP BY e.a",
+            "groups or aggregates",
+        ),
+        (
+            "SELECT 1 FROM t e WHERE e.k = h.k OFFSET 1",
+            "OFFSET or LIMIT 0",
+        ),
+        (
+            "SELECT 1 FROM t e WHERE e.k = h.k LIMIT 0",
+            "OFFSET or LIMIT 0",
+        ),
+    ] {
+        for exists in ["EXISTS", "NOT EXISTS"] {
+            for grouped in ["", "GROUP BY k"] {
+                refuses(
+                    &format!("SELECT k FROM t h WHERE {exists} ({clauses}) {grouped}"),
+                    refused,
+                );
+            }
+        }
+    }
     // A part grouped by position, which fusion does not read.
     refuses(
         "SELECT k FROM t GROUP BY 1 INTERSECT SELECT k FROM t GROUP BY k",
@@ -248,11 +299,34 @@ fn refuses_what_it_does_not_rewrite_by_name() {
          GROUP BY k HAVING COUNT(*) > 1) r ON l.k = r.k",
         "a JOIN",
     );
-    refuses(
-        "SELECT * FROM (SELECT k FROM t GROUP BY k) l JOIN (SELECT k FROM t WHERE a = 1 GROUP \
-         BY k) r ON l.k = r.k",
-        "SELECT *",
-    );
+    for left in ["(SELECT k FROM t GROUP BY k)", "t"] {
+        refuses(
+            &format!(
+                "SELECT * FROM {left} l JOIN (SELECT k FROM t WHERE a = 1 GROUP BY k) r ON l.k = r.k"
+            ),
+            "SELECT * of a JOIN",
+        );
+    }
+}
+
+/// A WITH query's body stays where its table is not another WITH query: read by name, or refused.
+#[test]
+fn a_with_query_reads_the_table_its_name_was() {
+    let later =
+        "WITH a AS (SELECT k, COUNT(*) AS c FROM t GROUP BY k), t AS (SELECT k FROM t WHERE \
+                 b = 1)";
+    let own = "WITH t AS (SELECT k, COUNT(*) AS c FROM t GROUP BY k), a AS (SELECT * FROM t)";
+    for (with, left) in [(later, "a"), (own, "t")] {
+        refuses(
+            &format!(
+                "{with} SELECT l.k, l.c, r.d FROM {left} l JOIN (SELECT k, COUNT(*) AS d FROM t \
+                 GROUP BY k) r ON l.k = r.k"
+            ),
+            "a name another WITH query takes",
+        );
+    }
+    let read = format!("{later} SELECT k, COUNT(*) FROM t WHERE k IN (SELECT k FROM a) GROUP BY k");
+    rewrites(&read, &read);
 }
 
 #[test]

@@ -1,6 +1,7 @@
 //! Query planning against a column list. No file format, dictionaries, or execution state.
 
-use super::inline::has_window;
+use super::inline::{children, has_window};
+use super::walk::visit_all;
 use super::{AggFn, BinOp, Expr, Ident, Query};
 use crate::plan::logical::{Aggregate, Body, Limit, WcolLogicalPlan};
 use wcol_aggregate::CountBound;
@@ -83,13 +84,27 @@ pub fn plan_query(
     columns: &[Column<'_>],
 ) -> Result<(WcolLogicalPlan, Vec<OutputItem>), PlanError> {
     let (query, written) = super::inline(query, &[])?;
-    plan_lowered(&query, &written, columns)
+    plan_lowered(query, &written, columns)
+}
+
+/// `query`, each of its names that only `columns` settle ([`Expr::ColumnOr`]) settled.
+fn settled<'a>(mut query: Query<'a>, columns: &[Column<'_>]) -> Query<'a> {
+    visit_all(&mut query, &mut |expr| {
+        while let Expr::ColumnOr { name, otherwise } = expr {
+            *expr = match find_column(name.0, columns) {
+                Ok(_) => Expr::Ident(*name),
+                Err(_) => std::mem::replace(otherwise, Expr::Null),
+            };
+        }
+        true
+    });
+    query
 }
 
 /// [`plan_query`] of a query of one table in the forms [`super::inline`] gives, whose result columns
 /// are named as `written`, its SELECT list before lowering, names them.
 pub fn plan_lowered<'a>(
-    query: &'a Query<'a>,
+    query: Query<'a>,
     written: &[super::SelectItem<'_>],
     columns: &[Column<'a>],
 ) -> Result<(WcolLogicalPlan, Vec<OutputItem>), PlanError> {
@@ -98,6 +113,7 @@ pub fn plan_lowered<'a>(
             .map(u64::from)
             .map_err(|_| PlanError::Unsupported("LIMIT or OFFSET above 2^32 - 1"))
     };
+    let query = &settled(query, columns);
     let fetch = query.limit.map(row_count).transpose()?;
     let skip = row_count(query.offset.unwrap_or(0))?;
     let limit = (fetch.is_some() || skip != 0).then_some(Limit { skip, fetch });
@@ -114,17 +130,6 @@ pub fn plan_lowered<'a>(
         keep: None,
     };
     for expr in &query.group_by {
-        // `GROUP BY 1` names the first SELECT item, and `GROUP BY m` the one aliased `m` when
-        // no column is named so.
-        let expr = match expr {
-            Expr::Int(ordinal) => &select_ordinal(*ordinal, &query.select)?.expr,
-            Expr::Ident(Ident(name)) if find_column(name, columns).is_err() => query
-                .select
-                .iter()
-                .find(|item| item.alias.is_some_and(|alias| same_name(alias.0, name)))
-                .map_or(expr, |item| &item.expr),
-            other => other,
-        };
         let id = cols.resolve(expr)?;
         if agg.group_by.contains(&id) {
             continue;
@@ -150,7 +155,7 @@ pub fn plan_lowered<'a>(
     let mut picked = Vec::with_capacity(query.select.len());
     for item in &query.select {
         if aggregate_query {
-            selected.push(group_operand(&item.expr, &[], &mut cols, &mut agg)?);
+            selected.push(group_operand(&item.expr, &mut cols, &mut agg)?);
             continue;
         }
         picked.push(match &item.expr {
@@ -179,7 +184,7 @@ pub fn plan_lowered<'a>(
                 Ok(()) => (cols, agg.aggregates, agg.having) = (bounded, aggregates, bound),
                 // Any other HAVING keeps a group by its truth, once the group's values are final.
                 Err(PlanError::Unsupported(_)) => {
-                    agg.keep = match group_operand(having, &query.select, &mut cols, &mut agg)? {
+                    agg.keep = match group_operand(having, &mut cols, &mut agg)? {
                         Operand::Computed(at) => Some(at),
                         _ => return Err(PlanError::Unsupported("HAVING is not a comparison")),
                     };
@@ -198,25 +203,15 @@ pub fn plan_lowered<'a>(
     let (mut ordered, mut ordered_rows) = (Vec::new(), Vec::new());
     for item in order_by {
         if grouped {
-            // An ordinal names a SELECT item, and a name an alias before a column.
-            let (expr, aliases) = match &item.expr {
-                Expr::Int(ordinal) => (&select_ordinal(*ordinal, &query.select)?.expr, &[][..]),
-                expr => (expr, &query.select[..]),
-            };
-            ordered.push((
-                group_operand(expr, aliases, &mut cols, &mut agg)?,
-                item.desc,
-            ));
+            ordered.push((group_operand(&item.expr, &mut cols, &mut agg)?, item.desc));
             continue;
         }
-        // A SELECT item's alias or ordinal orders by its column; any other expression, by the
-        // column it is.
-        let expr = order_by_target(&item.expr, &query.select)?;
+        // A SELECT item orders by its column; any other expression, by the column it is.
         let column = match (query.select.iter().zip(&picked))
-            .find(|(selected, _)| std::ptr::eq(&selected.expr, expr))
+            .find(|(selected, _)| selected.expr == item.expr)
         {
             Some((_, Some(column))) => *column,
-            _ => RowColumn::Read(cols.resolve(expr)?),
+            _ => RowColumn::Read(cols.resolve(&item.expr)?),
         };
         ordered_rows.push((column, item.desc));
     }
@@ -344,36 +339,6 @@ pub fn break_ties_at_limit(
         }
     }
     Ok(plan)
-}
-
-fn select_ordinal<'q, 'a>(
-    ordinal: i64,
-    select: &'q [super::SelectItem<'a>],
-) -> Result<&'q super::SelectItem<'a>, PlanError> {
-    usize::try_from(ordinal)
-        .ok()
-        .and_then(|n| n.checked_sub(1))
-        .and_then(|index| select.get(index))
-        .ok_or(PlanError::Unsupported(
-            "ordinal out of range of the SELECT list",
-        ))
-}
-
-/// The expression an `ORDER BY` item names: a SELECT ordinal or alias resolves to that
-/// item's expression (an alias wins over a source column of the same name), anything else
-/// is itself.
-fn order_by_target<'q, 'a>(
-    order_expr: &'q Expr<'a>,
-    select: &'q [super::SelectItem<'a>],
-) -> Result<&'q Expr<'a>, PlanError> {
-    Ok(match order_expr {
-        Expr::Int(ordinal) => &select_ordinal(*ordinal, select)?.expr,
-        Expr::Ident(Ident(name)) => select
-            .iter()
-            .find(|item| item.alias.is_some_and(|alias| same_name(alias.0, name)))
-            .map_or(order_expr, |item| &item.expr),
-        other => other,
-    })
 }
 
 /// Result columns for the `SELECT` list, named as `written` names them: an aggregate query's
@@ -1233,41 +1198,29 @@ fn offset_arg(expr: &Expr, columns: &[Column<'_>]) -> Option<(u32, i8)> {
 }
 
 /// What a grouped query's `expr` reads of each group: a key, an aggregate, a number, or a
-/// value computed from them ([`Apply`]), its aggregates and values joining `agg` if new. A
-/// name is an alias among `aliases` before it is a column: the alias's expression, whose own
-/// names are columns.
+/// value computed from them ([`Apply`]), its aggregates and values joining `agg` if new.
 fn group_operand(
     expr: &Expr<'_>,
-    aliases: &[super::SelectItem<'_>],
     cols: &mut Columns<'_, '_>,
     agg: &mut Aggregate,
 ) -> Result<Operand, PlanError> {
-    match expr {
-        Expr::Agg {
-            func,
-            arg,
-            distinct,
-        } => {
-            let Some((column, offset)) = sum_plus(*func, arg, cols.table) else {
-                let aggregate = aggregate_of(*func, arg, *distinct, cols)?;
-                return Ok(Operand::Aggregate(add_new(&mut agg.aggregates, aggregate)));
-            };
-            let [base, times] = sum_and_count(column).map(|a| add_new(&mut agg.aggregates, a));
-            let value = GroupValue::AddMultiple(AddMultiple {
-                base,
-                times,
-                factor: offset.into(),
-            });
-            return Ok(Operand::Computed(add_new(&mut agg.computed, value)));
-        }
-        Expr::Ident(Ident(name)) => {
-            let alias =
-                |item: &&super::SelectItem| item.alias.is_some_and(|a| same_name(a.0, name));
-            if let Some(item) = aliases.iter().find(alias) {
-                return group_operand(&item.expr, &[], cols, agg);
-            }
-        }
-        _ => {}
+    if let Expr::Agg {
+        func,
+        arg,
+        distinct,
+    } = expr
+    {
+        let Some((column, offset)) = sum_plus(*func, arg, cols.table) else {
+            let aggregate = aggregate_of(*func, arg, *distinct, cols)?;
+            return Ok(Operand::Aggregate(add_new(&mut agg.aggregates, aggregate)));
+        };
+        let [base, times] = sum_and_count(column).map(|a| add_new(&mut agg.aggregates, a));
+        let value = GroupValue::AddMultiple(AddMultiple {
+            base,
+            times,
+            factor: offset.into(),
+        });
+        return Ok(Operand::Computed(add_new(&mut agg.computed, value)));
     }
     if let Some(key) = (cols.find(expr)).and_then(|id| agg.group_by.iter().position(|&k| k == id)) {
         return Ok(Operand::Key(key as u32));
@@ -1301,7 +1254,7 @@ fn group_operand(
                     "a cast over aggregates but to DOUBLE",
                 ));
             }
-            let value = group_operand(value, aliases, cols, agg)?;
+            let value = group_operand(value, cols, agg)?;
             let one = Operand::Float(1f64.to_bits());
             return apply(ValueOp::Mul, value, one, cols, agg);
         }
@@ -1318,15 +1271,15 @@ fn group_operand(
                     ))
                 }
             };
-            let value = group_operand(value, aliases, cols, agg)?;
+            let value = group_operand(value, cols, agg)?;
             return apply(ValueOp::Round, value, Operand::Int(places), cols, agg);
         }
         Expr::Call { name, args } if name.0.eq_ignore_ascii_case("nullif") => {
             let [value, other] = &args[..] else {
                 return Err(PlanError::Invalid("NULLIF of other than two values"));
             };
-            let value = group_operand(value, aliases, cols, agg)?;
-            let other = group_operand(other, aliases, cols, agg)?;
+            let value = group_operand(value, cols, agg)?;
+            let other = group_operand(other, cols, agg)?;
             return apply(ValueOp::NullIf, value, other, cols, agg);
         }
         // COALESCE(a, b, c) is COALESCE(a, COALESCE(b, c)).
@@ -1334,9 +1287,9 @@ fn group_operand(
             let Some((last, values)) = args.split_last() else {
                 return Err(PlanError::Invalid("COALESCE of no value"));
             };
-            let mut rest = group_operand(last, aliases, cols, agg)?;
+            let mut rest = group_operand(last, cols, agg)?;
             for value in values.iter().rev() {
-                let value = group_operand(value, aliases, cols, agg)?;
+                let value = group_operand(value, cols, agg)?;
                 rest = apply(ValueOp::Coalesce, value, rest, cols, agg)?;
             }
             return Ok(rest);
@@ -1352,8 +1305,8 @@ fn group_operand(
             ))
         }
     };
-    let left = group_operand(left, aliases, cols, agg)?;
-    let right = group_operand(right, aliases, cols, agg)?;
+    let left = group_operand(left, cols, agg)?;
+    let right = group_operand(right, cols, agg)?;
     apply(op, left, right, cols, agg)
 }
 
@@ -1395,17 +1348,12 @@ fn apply(
 }
 
 /// Whether `expr` aggregates: a SELECT item that does is a value of the one group of an
-/// aggregate without GROUP BY.
+/// aggregate without GROUP BY. A window's function is no aggregate of the rows.
 pub(super) fn has_aggregate(expr: &Expr<'_>) -> bool {
     match expr {
         Expr::Agg { .. } => true,
-        Expr::Binary { left, right, .. }
-        | Expr::Compare { left, right, .. }
-        | Expr::And(left, right)
-        | Expr::Or(left, right) => has_aggregate(left) || has_aggregate(right),
-        Expr::Call { args, .. } => args.iter().any(has_aggregate),
-        Expr::Cast { expr, .. } => has_aggregate(expr),
-        _ => false,
+        Expr::Window(_) => false,
+        _ => children(expr).into_iter().any(has_aggregate),
     }
 }
 
@@ -2109,7 +2057,7 @@ mod tests {
         let filter = |sql: &str, values: Vec<Value>| {
             let answers = [Answer::Values(values)];
             let (query, written) = inline(&parse_sql_v0(sql).unwrap(), &answers).unwrap();
-            plan_lowered(&query, &written, &columns()).unwrap().0.filter
+            plan_lowered(query, &written, &columns()).unwrap().0.filter
         };
         let null = |negated| Predicate::IsNull { column: 1, negated };
         let none = vec![null(false), null(true)];
@@ -3019,6 +2967,51 @@ mod tests {
         assert_eq!(ordinal.project(), Some(&[2, 1][..]));
     }
 
+    /// A name is one thing: in an aggregate, or an expression to order by, the column before an
+    /// alias, as a HAVING's is where the query groups by it; of a nested query that selects `*` first, the table's column before the item; and a
+    /// nested query's constant is no ordinal.
+    #[test]
+    fn a_name_an_alias_and_a_column_share_is_one_of_them() {
+        let same = |sql: &str, unshared: &str| {
+            assert_eq!(plan(sql).unwrap(), plan(unshared).unwrap(), "{sql}");
+        };
+        same(
+            "SELECT URL, SUM(Income) AS n, MIN(Income) AS Income FROM hits GROUP BY URL HAVING \
+             AVG(Income) > 1 ORDER BY SUM(Income) + n",
+            "SELECT URL, SUM(Income), MIN(Income) FROM hits GROUP BY URL HAVING AVG(Income) > 1 \
+             ORDER BY SUM(Income) + SUM(Income)",
+        );
+        for key in ["Income", "hits.Income", "1"] {
+            same(
+                &format!(
+                    "SELECT Income AS n, SUM(CounterID) AS Income FROM hits GROUP BY {key} \
+                     HAVING Income > 1"
+                ),
+                "SELECT Income, SUM(CounterID) FROM hits GROUP BY Income HAVING hits.Income > 1",
+            );
+        }
+        same(
+            "SELECT 1 - Income AS Income, 2 - Income AS n FROM hits ORDER BY Income + 3, n + 4",
+            "SELECT 1 - Income, 2 - Income FROM hits ORDER BY hits.Income + 3, (2 - Income) + 4",
+        );
+        same(
+            "SELECT URL, n FROM (SELECT Income + 1 AS CounterID, *, length(URL) AS URL, Income + 2 \
+             AS n FROM hits) t WHERE CounterID = 5",
+            "SELECT URL, Income + 2 FROM hits WHERE Income + 1 = 5",
+        );
+        same(
+            "SELECT URL FROM (SELECT URL, Income, 2 AS n FROM hits) t ORDER BY n + Income",
+            "SELECT URL FROM hits ORDER BY 2 + Income",
+        );
+        let constant = "SELECT URL, COUNT(*) FROM (SELECT URL, 9 AS n FROM hits) t GROUP BY URL, n";
+        let grouped = plan(constant).unwrap();
+        assert_eq!(
+            grouped.computed[0].expr,
+            ColumnExpr::Constant(Value::Int(9))
+        );
+        assert_eq!(grouped.aggregate().unwrap().group_by, vec![2, 4]);
+    }
+
     #[test]
     fn an_ungrouped_aggregate_ignores_its_order_by() {
         let plan = plan("SELECT SUM(Income) FROM hits ORDER BY 1 LIMIT 5").unwrap();
@@ -3354,6 +3347,10 @@ mod tests {
             "SELECT COUNT(*) + 1, URL FROM hits",
             "SELECT CounterID, CASE WHEN COUNT(*) > 1 THEN 1 ELSE 0 END FROM hits \
               GROUP BY CounterID",
+            // The table's second column, which `*` does not say.
+            "SELECT *, Income AS n FROM hits ORDER BY 2",
+            // One group, though only its CASE aggregates: no rows to count in its place.
+            "SELECT COUNT(*) FROM (SELECT CASE WHEN COUNT(*) > 1 THEN 1 END AS n FROM hits) t",
         ] {
             assert!(
                 matches!(plan(sql), Err(PlanError::Unsupported(_))),

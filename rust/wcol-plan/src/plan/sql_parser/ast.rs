@@ -263,6 +263,13 @@ pub enum Expr<'a> {
     },
     /// NULL, as a subquery answers it: its value without a row, or a value among its rows.
     Null,
+    /// A name that only the table's columns settle: its column `name` where it has one, else
+    /// `otherwise`, what the query itself names so. Lowering gives it ([`super::lower`]), and
+    /// planning, which knows the columns, settles it.
+    ColumnOr {
+        name: Ident<'a>,
+        otherwise: Box<Expr<'a>>,
+    },
     /// `function OVER (...)`: a window function's value at each row.
     Window(Box<Window<'a>>),
 }

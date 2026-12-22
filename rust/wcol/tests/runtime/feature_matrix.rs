@@ -58,6 +58,7 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
     ),
     ("hash and abs", &["E34", "E42"]),
     ("CASE in its simple form", &["E24"]),
+    ("CASE over aggregates", &["S106"]),
     (
         "aggregates WCOL lacks, FILTER, and SUM or AVG of DISTINCT",
         &[
@@ -80,6 +81,20 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
         &["G06", "G21", "G22", "G23"],
     ),
     ("DISTINCT ON", &["G26"]),
+    ("SELECT * of a JOIN", &["S107"]),
+    ("an ordinal from a * on", &["S130"]),
+    (
+        "a LEFT JOIN's right-hand key or COALESCE, which fusion would not make NULL without a row",
+        &["S109", "S110", "S111"],
+    ),
+    (
+        "EXISTS of an aggregate, or with OFFSET or LIMIT 0",
+        &["S115", "S116", "S117", "S118"],
+    ),
+    (
+        "a JOIN of a WITH query that reads a table by a name another WITH query takes",
+        &["S123"],
+    ),
     ("NULLS FIRST and NULLS LAST", &["O11", "O12"]),
     (
         "a CTE or derived table the footer answers, which writes no table to read, or of no \
@@ -89,7 +104,7 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
     (
         "joins, set operations, PIVOT, UNNEST, recursive CTEs, EXISTS and correlated subqueries",
         &[
-            "S04", "S05", "S06", "S07", "S08", "S09", "S10", "S14", "S23", "S35", "S48",
+            "S04", "S05", "S06", "S07", "S08", "S09", "S10", "S14", "S23", "S35", "S48", "S120",
         ],
     ),
     (

@@ -43,7 +43,7 @@
 {"id":"F43","group":"1. Filters (WHERE)","feature":"GLOB","file":"data/hits_subset_500k.parquet","sql":"SELECT COUNT(*) FROM hits WHERE URL GLOB '*google*'"}
 {"id":"F44","group":"1. Filters (WHERE)","feature":"regexp_matches(col, re)","file":"data/hits_subset_500k.parquet","sql":"SELECT COUNT(*) FROM hits WHERE regexp_matches(URL, 'google\\.(com|ru)')"}
 {"id":"F45","group":"1. Filters (WHERE)","feature":"regexp_matches with 'i' flag","file":"data/hits_subset_500k.parquet","sql":"SELECT COUNT(*) FROM hits WHERE regexp_matches(Title, 'GOOGLE', 'i')"}
-{"id":"F46","group":"1. Filters (WHERE)","feature":"~ (regex full match)","file":"data/hits_subset_500k.parquet","sql":"SELECT COUNT(*) FROM hits WHERE URL ~ 'http://.*google.*'"}
+{"id":"F46","group":"1. Filters (WHERE)","feature":"~ (regex anywhere in the text)","file":"data/hits_subset_500k.parquet","sql":"SELECT COUNT(*) FROM hits WHERE URL ~ 'http://.*google.*'"}
 {"id":"F47","group":"1. Filters (WHERE)","feature":"!~","file":"data/hits_subset_500k.parquet","sql":"SELECT COUNT(*) FROM hits WHERE URL !~ 'http://.*google.*'"}
 {"id":"F48","group":"1. Filters (WHERE)","feature":"regexp_full_match","file":"data/hits_subset_500k.parquet","sql":"SELECT COUNT(*) FROM hits WHERE regexp_full_match(URL, 'https?://[^/]+/')"}
 {"id":"F49","group":"1. Filters (WHERE)","feature":"NOT regexp_matches","file":"data/hits_subset_500k.parquet","sql":"SELECT COUNT(*) FROM hits WHERE NOT regexp_matches(URL, 'google')"}

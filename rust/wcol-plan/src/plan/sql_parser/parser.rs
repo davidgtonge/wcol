@@ -632,7 +632,8 @@ impl<'a> Parser<'a> {
                 negated: neg,
             });
         }
-        // ILIKE, GLOB, SIMILAR TO and `~` (`!~` its NOT), as the functions DuckDB names them.
+        // ILIKE, GLOB, SIMILAR TO and `~` (`!~` its NOT), as the functions DuckDB names them,
+        // `~` since its 2.0 the one that matches anywhere in the text.
         let function = if self.eat_ident_word("ilike")? {
             Some("~~*")
         } else if self.eat_ident_word("glob")? {
@@ -643,7 +644,7 @@ impl<'a> Parser<'a> {
         } else if !neg && matches!(self.cur.kind, TokKind::Tilde | TokKind::NotTilde) {
             neg = self.cur.kind == TokKind::NotTilde;
             self.bump()?;
-            Some("regexp_full_match")
+            Some("regexp_matches")
         } else {
             None
         };

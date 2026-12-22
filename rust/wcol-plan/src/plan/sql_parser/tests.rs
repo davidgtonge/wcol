@@ -683,8 +683,8 @@ fn pattern_operators_are_calls() {
         ("a GLOB '*x'", "~~~", false),
         ("a SIMILAR TO 'x'", "regexp_full_match", false),
         ("a NOT SIMILAR TO 'x'", "regexp_full_match", true),
-        ("a ~ 'x'", "regexp_full_match", false),
-        ("a!~'x'", "regexp_full_match", true),
+        ("a ~ 'x'", "regexp_matches", false),
+        ("a!~'x'", "regexp_matches", true),
     ] {
         let sql = format!("SELECT COUNT(*) FROM t WHERE {sql}");
         let where_ = parse_sql_v0(&sql).unwrap().where_.unwrap();

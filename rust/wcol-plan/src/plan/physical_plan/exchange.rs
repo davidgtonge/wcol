@@ -82,6 +82,9 @@ impl Exchange {
     /// Whether a producer laid out as `input` already holds what this exchange would send each
     /// partition: the same keys, hash and partitions. Its partition `p` then feeds partition
     /// `p` directly, with no exchange.
+    ///
+    /// Not for an aggregate with `COUNT(DISTINCT)`s of several columns: each is partitioned on
+    /// its own value ([`exchange_keys`]), and its partitioning here names only the first.
     pub fn skipped_after(&self, input: Option<&Partitioning>) -> bool {
         input == Some(&self.partitioning)
     }

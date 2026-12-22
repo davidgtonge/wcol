@@ -353,7 +353,7 @@
 {"id":"P07","group":"8. Files","feature":"Hadoop LZ4 (parquet-testing)","file":"tests/fixtures/duckdb/parquet-testing/arrow/hadoop_lz4_compressed.parquet","sql":"SELECT COUNT(*), MIN(c0) FROM hits"}
 {"id":"P08","group":"8. Files","feature":"Parquet V2 writer (DELTA_BINARY_PACKED)","file":"tests/fixtures/features/codec_v2.parquet","sql":"SELECT COUNT(*), SUM(EventTime - 1373832000), COUNT(DISTINCT URL), MAX(Title) FROM hits"}
 {"id":"P09","group":"8. Files","feature":"data page V2 (parquet-testing)","file":"tests/fixtures/duckdb/parquet-testing/arrow/datapage_v2.snappy.parquet","sql":"SELECT COUNT(*), COUNT(a), MIN(a), MAX(b), SUM(c), SUM(d) FROM hits"}
-{"id":"P10","group":"8. Files","feature":"BYTE_STREAM_SPLIT","file":"tests/fixtures/duckdb/parquet-testing/byte_stream_split.parquet","sql":"SELECT COUNT(*), MIN(floats), MAX(doubles), SUM(ints), MAX(longs) FROM hits"}
+{"id":"P10","group":"8. Files","feature":"BYTE_STREAM_SPLIT","file":"tests/fixtures/duckdb/parquet-testing/byte_stream_split.parquet","sql":"SELECT COUNT(*), MIN(floats), MAX(doubles), SUM(ints), MAX(longs) FROM hits","duckdb":"SELECT COUNT(*), MIN(floats)::DOUBLE, MAX(doubles), SUM(ints), MAX(longs) FROM hits"}
 {"id":"P11","group":"8. Files","feature":"flat columns of a file with nested columns","file":"tests/fixtures/features/nested.parquet","sql":"SELECT COUNT(*), SUM(id) FROM hits"}
 {"id":"P12","group":"8. Files","feature":"a LIST column","file":"tests/fixtures/features/nested.parquet","sql":"SELECT id, l FROM hits ORDER BY id"}
 {"id":"P13","group":"8. Files","feature":"a STRUCT field","file":"tests/fixtures/features/nested.parquet","sql":"SELECT st.a FROM hits ORDER BY id"}
@@ -411,7 +411,7 @@
 {"id":"F92","group":"1. Filters (WHERE)","feature":"text column IN integer list","file":"tests/fixtures/features/numtext.parquet","sql":"SELECT COUNT(*) FROM hits WHERE code IN (5, 7)"}
 {"id":"F93","group":"1. Filters (WHERE)","feature":"text column > integer literal","file":"tests/fixtures/features/numtext.parquet","sql":"SELECT COUNT(*) FROM hits WHERE code > 5"}
 {"id":"P07b","group":"8. Files","feature":"Hadoop LZ4 pages decoded","file":"tests/fixtures/duckdb/parquet-testing/arrow/hadoop_lz4_compressed.parquet","sql":"SELECT SUM(v11), MAX(c1) FROM hits"}
-{"id":"P10b","group":"8. Files","feature":"BYTE_STREAM_SPLIT floats and doubles","file":"tests/fixtures/duckdb/parquet-testing/byte_stream_split.parquet","sql":"SELECT COUNT(*), MIN(floats), MAX(doubles), COUNT(nullable_floats) FROM hits"}
+{"id":"P10b","group":"8. Files","feature":"BYTE_STREAM_SPLIT floats and doubles","file":"tests/fixtures/duckdb/parquet-testing/byte_stream_split.parquet","sql":"SELECT COUNT(*), MIN(floats), MAX(doubles), COUNT(nullable_floats) FROM hits","duckdb":"SELECT COUNT(*), MIN(floats)::DOUBLE, MAX(doubles), COUNT(nullable_floats) FROM hits"}
 {"id":"O15b","group":"5. Ordering","feature":"LIMIT without ORDER BY, narrow column","file":"data/hits_subset_500k.parquet","sql":"SELECT WatchID FROM hits LIMIT 5","check":"count"}
 {"id":"O15c","group":"5. Ordering","feature":"LIMIT without ORDER BY, with a filter","file":"data/hits_subset_500k.parquet","sql":"SELECT URL FROM hits WHERE URL LIKE '%google%' LIMIT 5","check":"count"}
 {"id":"X13","group":"9. Syntax","feature":"-- comment that is a number, after a grouped key","file":"data/hits_subset_500k.parquet","sql":"SELECT ResolutionWidth --1\n AS w, COUNT(*) AS c FROM hits GROUP BY w ORDER BY c DESC, w LIMIT 3"}

@@ -109,13 +109,16 @@ pub fn subquery<'a>(
         ),
         err => err,
     })?;
-    let padded = |name| pads(outermost, id, name);
+    // A JOIN reads a table on each side, and a LEFT JOIN pads what its right side computes.
+    let apart = |name| {
+        let joins = joined(outermost, id, name);
+        let padded = joins.contains(&(JoinKind::Left, true));
+        padded && computes(&query) || !joins.is_empty() && query.from.table().is_none()
+    };
     let (nesting, written) = match stands {
         Found::Value { listed: true } => (Nesting::Listed, written),
         Found::Value { listed: false } => (Nesting::Value, written),
-        Found::Table { name, .. } if merges(&query) && !(computes(&query) && padded(name)) => {
-            (Nesting::Merged, written)
-        }
+        Found::Table { name, .. } if merges(&query) && !apart(name) => (Nesting::Merged, written),
         Found::Table { columns, .. } => (Nesting::Table, renamed(&query, written, columns)?),
     };
     // IN reads a set: a query of one column's rows, none grouped or cut, gives each value once,
@@ -216,19 +219,26 @@ fn find<'s, 'a>(
     None
 }
 
-/// Whether a LEFT JOIN in `query`, or in a query in it, reads as its right side nested query `id`,
-/// or a WITH's query by the `name` of that one.
-fn pads(query: &Written<'_>, id: usize, name: Option<Ident<'_>>) -> bool {
+/// How the JOINs in `query`, and in the queries in it, read nested query `id`, or a WITH's query
+/// by the `name` of that one: each one's kind, and whether as its right side.
+fn joined(query: &Written<'_>, id: usize, name: Option<Ident<'_>>) -> Vec<(JoinKind, bool)> {
     let of_it = |source: &Source<'_>| match source {
         Source::Nested { id: own, .. } => *own == id,
         Source::Named(own) => name.is_some_and(|name| same_name(*own, name)),
         _ => false,
     };
-    matches!(&query.from.source, Source::Join(join)
-        if join.kind == JoinKind::Left && of_it(&join.right.source))
-        || nested(query)
+    let own = match &query.from.source {
+        Source::Join(join) => [(&join.left, false), (&join.right, true)]
             .into_iter()
-            .any(|nested| pads(nested, id, name))
+            .filter(|(side, _)| of_it(&side.source))
+            .map(|(_, right)| (join.kind, right))
+            .collect(),
+        _ => Vec::new(),
+    };
+    let nested = nested(query).into_iter();
+    own.into_iter()
+        .chain(nested.flat_map(|nested| joined(nested, id, name)))
+        .collect()
 }
 
 /// [`inline`] of `query`, where the queries of WITHs around it, `outer`, are in scope: a later

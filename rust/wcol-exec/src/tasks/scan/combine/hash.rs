@@ -58,22 +58,22 @@ impl RowHashes {
         let n = rows.len();
         let strings = self.schema.string_keys();
         let texts = (0..self.schema.key_parts()).filter(|&p| strings >> p & 1 == 1);
-        let text_bytes: usize = rows
-            .iter()
-            .map(|&row| {
-                (texts.clone())
-                    .map(|p| build::text_len(columns.key(p), row as usize))
-                    .sum::<usize>()
-            })
-            .sum();
+        // Each key's start, where a canonical key is written ([`build::write_keys`]).
+        self.offsets.clear();
+        self.offsets.push(0);
+        let mut end = 0;
+        for &row in rows {
+            let text: usize = (texts.clone())
+                .map(|p| build::text_len(columns.key(p), row as usize))
+                .sum();
+            end += self.schema.min_stored_key_bytes() + text;
+            self.offsets.push(end as u32);
+        }
         self.heads.clear();
         self.heads.extend_from_slice(rows);
         self.words.resize(n, 0);
         self.folds.resize(n, Fold::START);
-        self.offsets.resize(n + 1, 0);
-        self.offsets[0] = 0;
-        self.keys
-            .resize(n * self.schema.min_stored_key_bytes() + text_bytes, 0);
+        self.keys.resize(end, 0);
         self.hashes.resize(n, 0);
         let scratch = build::Scratch {
             heads: &self.heads,

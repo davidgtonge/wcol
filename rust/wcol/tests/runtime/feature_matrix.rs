@@ -80,26 +80,15 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
     ("SELECT * of a JOIN", &["S107"]),
     ("an ordinal from a * on", &["S130"]),
     (
-        "a LEFT JOIN's right-hand key or COALESCE, which fusion would not make NULL without a row",
-        &["S109", "S110", "S111"],
-    ),
-    (
         "EXISTS of an aggregate, or with OFFSET or LIMIT 0",
         &["S115", "S116", "S117", "S118"],
     ),
-    (
-        "a JOIN of a WITH query that reads a table by a name another WITH query takes",
-        &["S123"],
-    ),
     ("NULLS FIRST and NULLS LAST", &["O11", "O12"]),
     (
-        "a CTE or derived table the footer answers, which writes no table to read",
-        &["S70"],
-    ),
-    (
-        "joins, set operations, PIVOT, UNNEST, recursive CTEs, EXISTS and correlated subqueries",
+        "joins, set operations, PIVOT, UNNEST, recursive CTEs, EXISTS and correlated \
+         subqueries",
         &[
-            "S04", "S05", "S06", "S07", "S08", "S09", "S10", "S14", "S23", "S35", "S48", "S120",
+            "S06", "S07", "S09", "S10", "S14", "S23", "S35", "S48", "S314", "S318",
         ],
     ),
     ("QUALIFY", &["S13"]),
@@ -123,7 +112,7 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
     (
         "randomized ClickBench queries of scalar expressions alone: || over aggregates, and a \
          float in CASE",
-        &["Rb074", "Rb100"],
+        &["Rb074"],
     ),
     (
         "randomized ClickBench queries whose CTE or derived table holds a TIMESTAMP, which WCOL \
@@ -144,28 +133,24 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
         "randomized ClickBench queries with joins, or IN, EXISTS or scalar subqueries, \
          besides the above",
         &[
-            "Ra001", "Ra003", "Ra004", "Ra009", "Ra011", "Ra015", "Ra021", "Ra029", "Ra053",
-            "Ra056", "Ra058", "Ra062", "Ra067", "Ra071", "Ra074", "Ra076", "Ra079", "Ra087",
-            "Ra091", "Rb001", "Rb005", "Rb008", "Rb009", "Rb018", "Rb019", "Rb022", "Rb027",
-            "Rb030", "Rb033", "Rb058", "Rb069", "Rb075", "Rb076", "Rb086", "Rb095",
+            "Ra003", "Ra056", "Ra058", "Ra067", "Ra076", "Ra079", "Ra087", "Ra091", "Rb001",
+            "Rb005", "Rb009", "Rb018", "Rb019", "Rb027", "Rb030", "Rb033", "Rb076", "Rb086",
+            "Rb095",
         ],
     ),
     (
         "randomized ClickBench queries with UNION, INTERSECT or EXCEPT, besides the above",
         &[
-            "Ra010", "Ra012", "Ra025", "Ra050", "Ra066", "Ra082", "Ra088", "Ra098", "Rb003",
-            "Rb007", "Rb029", "Rb056", "Rb067", "Rb087", "Rb098",
+            "Ra010", "Ra012", "Ra025", "Ra050", "Ra066", "Ra088", "Ra098", "Rb003", "Rb007",
+            "Rb029", "Rb056", "Rb067", "Rb087", "Rb098",
         ],
     ),
     (
-        "randomized ClickBench queries, Rc001 on, with a JOIN but of two grouped queries \
-         of one source on their keys, or a FULL or CROSS JOIN",
+        "randomized ClickBench queries, Rc001 on, with a FULL or CROSS JOIN, a JOIN of a JOIN, \
+         or a JOIN beside another gap",
         &[
-            "Rc001", "Rc007", "Rc013", "Rc016", "Rc025", "Rc028", "Rc035", "Rc050", "Rc055",
-            "Rc062", "Rc071", "Rc077", "Rc086", "Rd001", "Rd009", "Rd014", "Rd031", "Rd034",
-            "Rd038", "Rd048", "Rd054", "Rd060", "Rd081", "Rd095", "Re002", "Re007", "Re009",
-            "Re013", "Re020", "Re024", "Re039", "Re047", "Re053", "Re057", "Re067", "Re077",
-            "Re083", "Re088", "Re094",
+            "Rc007", "Rc086", "Rd034", "Rd048", "Rd095", "Re002", "Re013", "Re057", "Re077",
+            "Re083", "Re088",
         ],
     ),
     (
@@ -173,27 +158,25 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
          but of grouped queries of one source",
         &[
             "Rc006", "Rc023", "Rc039", "Rc045", "Rc064", "Rc070", "Rc084", "Rc092", "Rc099",
-            "Rd004", "Rd006", "Rd011", "Rd017", "Rd036", "Rd069", "Rd082", "Rd087", "Rd097",
-            "Re001", "Re005", "Re016", "Re029", "Re035", "Re040", "Re043", "Re072", "Re091",
+            "Rd004", "Rd011", "Rd017", "Rd036", "Rd069", "Rd082", "Rd087", "Rd097", "Re001",
+            "Re005", "Re035", "Re040", "Re072", "Re091",
         ],
     ),
     (
         "randomized ClickBench queries, Rc001 on, with a correlated subquery, or an \
          EXISTS but correlated on one equality",
         &[
-            "Rc029", "Rc036", "Rc044", "Rc046", "Rc052", "Rc065", "Rc068", "Rc081", "Rc096",
-            "Rd007", "Rd012", "Rd018", "Rd026", "Rd029", "Rd035", "Rd037", "Rd045", "Rd065",
-            "Rd074", "Rd085", "Rd090", "Re014", "Re025", "Re030", "Re038", "Re041", "Re044",
-            "Re055", "Re064", "Re082", "Re086", "Re089", "Re095",
+            "Rc036", "Rc044", "Rc046", "Rc052", "Rc065", "Rc068", "Rc096", "Rd007", "Rd012",
+            "Rd018", "Rd029", "Rd037", "Rd065", "Rd074", "Rd085", "Rd090", "Re014", "Re025",
+            "Re030", "Re041", "Re055", "Re064", "Re082", "Re086", "Re089", "Re095",
         ],
     ),
     (
         "randomized ClickBench queries, Rc001 on, with an expression WCOL does not compute, \
          or a CTE or derived table that holds a TIMESTAMP",
         &[
-            "Rc002", "Rc011", "Rc018", "Rc049", "Rc074", "Rc078", "Rc088", "Rd002", "Rd005",
-            "Rd020", "Rd027", "Rd046", "Rd049", "Rd058", "Rd066", "Rd091", "Re010", "Re015",
-            "Re042", "Re073", "Re080", "Re092", "Re093", "Re098",
+            "Rc002", "Rc018", "Rc074", "Rd002", "Rd005", "Rd020", "Rd046", "Rd066", "Rd091",
+            "Re010", "Re015", "Re073", "Re080", "Re092", "Re093",
         ],
     ),
     (

@@ -1,5 +1,6 @@
 use super::*;
 use crate::program::types::{AggExpr, AggKind, SortKey, SortTarget};
+use crate::tasks::finalise::coordinator::ExportColumn;
 use crate::tasks::output::{Combines, RowOutput};
 use crate::tasks::reduce::Unsupported;
 use crate::tasks::row_sink::RowSink;
@@ -124,11 +125,25 @@ fn a_combine_writes_a_port_per_partition_and_needs_a_slot_a_group_fits() {
     assert_eq!(check(&count), Ok(()));
 }
 
+/// The file columns of catalog columns `ids`.
+fn file(ids: &[u32]) -> Vec<ExportColumn> {
+    let sink = wcol_parquet::sink_columns(&catalog(), ids).unwrap();
+    let columns = sink.into_iter().map(|column| ExportColumn {
+        name: column.name,
+        optional: column.optional,
+        physical: column.physical,
+        type_length: column.type_length,
+        date: column.date,
+    });
+    columns.collect()
+}
+
 /// Each row output writes its ports: one, or one per range.
 #[test]
 fn row_outputs_write_their_ports() {
     let parquet = |partition_columns| RowSend::Parquet {
         row_group_rows: 100,
+        columns: file(&[0, 2]),
         partition_columns,
     };
     let ranges = RowSend::Ranges {
@@ -482,14 +497,15 @@ fn parquet_bytes_wait_on_the_port_as_rows_arrive() {
         batch
     };
     for partition_columns in [Vec::new(), vec![0]] {
-        let send = RowSend::Parquet {
-            row_group_rows: 2,
-            partition_columns: partition_columns.clone(),
-        };
         let columns = if partition_columns.is_empty() {
             vec![0]
         } else {
             vec![0, 1]
+        };
+        let send = RowSend::Parquet {
+            row_group_rows: 2,
+            columns: file(&columns),
+            partition_columns: partition_columns.clone(),
         };
         let mut sink = RowSink::open(&send, &columns, &catalog(), 1 << 16).unwrap();
         let mut batch = rows(vec![1, 2, 3, 4]);

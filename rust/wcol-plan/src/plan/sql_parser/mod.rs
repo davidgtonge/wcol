@@ -4,7 +4,10 @@
 mod plan;
 #[cfg(test)]
 pub use plan::plan_query;
-pub use plan::{break_ties_at_limit, plan_lowered, Column, OutputItem, OutputSource, PlanError};
+pub use plan::{
+    break_ties_at_limit, plan_lowered, plan_lowered_join, Column, JoinOn, OutputItem, OutputSource,
+    PlanError,
+};
 
 mod ast;
 mod cut;
@@ -14,6 +17,7 @@ mod lexer;
 mod lift;
 mod lower;
 mod parser;
+mod scalar;
 mod split;
 #[cfg(test)]
 mod tests;

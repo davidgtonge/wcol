@@ -28,23 +28,42 @@ pub(super) fn visit_all<'a, From>(
     }
 }
 
+/// The expressions of `query`'s own clauses, a JOIN's ON among them.
+pub(super) fn exprs<'q, 'a>(query: &'q Written<'a>) -> Vec<&'q Expr<'a>> {
+    let on = match &query.from.source {
+        Source::Join(join) => Some(&join.on),
+        _ => None,
+    };
+    (query.select.iter().map(|item| &item.expr))
+        .chain(on)
+        .chain(&query.where_)
+        .chain(&query.group_by)
+        .chain(&query.having)
+        .chain(query.order_by.iter().map(|item| &item.expr))
+        .collect()
+}
+
 /// The expressions `expr` holds, its subquery's aside.
 pub(super) fn children<'e, 'a>(expr: &'e Expr<'a>) -> Vec<&'e Expr<'a>> {
     match expr {
         Expr::Binary { left, right, .. }
         | Expr::Compare { left, right, .. }
+        | Expr::NotDistinct { left, right }
         | Expr::Like {
             left,
             pattern: right,
             ..
         }
         | Expr::And(left, right)
-        | Expr::Or(left, right) => vec![left, right],
+        | Expr::Or(left, right)
+        | Expr::ColumnOr {
+            column: left,
+            otherwise: right,
+        } => vec![left, right],
         Expr::Agg { arg: one, .. }
         | Expr::Not(one)
         | Expr::IsNull { left: one, .. }
         | Expr::Cast { expr: one, .. }
-        | Expr::ColumnOr { otherwise: one, .. }
         | Expr::InQuery { left: one, .. } => vec![one],
         Expr::Between {
             left, low, high, ..
@@ -78,18 +97,22 @@ pub(super) fn children_mut<'e, 'a>(expr: &'e mut Expr<'a>) -> Vec<&'e mut Expr<'
     match expr {
         Expr::Binary { left, right, .. }
         | Expr::Compare { left, right, .. }
+        | Expr::NotDistinct { left, right }
         | Expr::Like {
             left,
             pattern: right,
             ..
         }
         | Expr::And(left, right)
-        | Expr::Or(left, right) => vec![left, right],
+        | Expr::Or(left, right)
+        | Expr::ColumnOr {
+            column: left,
+            otherwise: right,
+        } => vec![left, right],
         Expr::Agg { arg: one, .. }
         | Expr::Not(one)
         | Expr::IsNull { left: one, .. }
         | Expr::Cast { expr: one, .. }
-        | Expr::ColumnOr { otherwise: one, .. }
         | Expr::InQuery { left: one, .. } => vec![one],
         Expr::Between {
             left, low, high, ..
@@ -116,6 +139,32 @@ pub(super) fn children_mut<'e, 'a>(expr: &'e mut Expr<'a>) -> Vec<&'e mut Expr<'
         | Expr::Exists { .. }
         | Expr::Null => Vec::new(),
     }
+}
+
+/// The queries `query` nests directly.
+pub(super) fn nested<'q, 'a>(query: &'q Written<'a>) -> Vec<&'q Written<'a>> {
+    let mut found: Vec<_> = query.from.with.iter().map(|cte| &cte.query).collect();
+    let sources = match &query.from.source {
+        Source::Join(join) => vec![&join.left.source, &join.right.source],
+        source => vec![source],
+    };
+    for source in sources {
+        match source {
+            Source::Nested { query, .. } => found.push(query),
+            Source::SetOp(set_op) => found.extend([&set_op.left, &set_op.right]),
+            Source::Named(_) | Source::OneRow | Source::Join(_) => {}
+        }
+    }
+    let mut exprs = exprs(query);
+    while let Some(expr) = exprs.pop() {
+        if let Expr::Subquery(query) | Expr::InQuery { query, .. } | Expr::Exists { query, .. } =
+            expr
+        {
+            found.push(&query.query);
+        }
+        exprs.extend(children(expr));
+    }
+    found
 }
 
 /// A query nested in another, with its number: `None` for a set operation's operand.

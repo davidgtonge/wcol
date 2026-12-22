@@ -15,11 +15,12 @@ use crate::plan::column_types::typed_step;
 use crate::plan::distributed::ParquetOutputPolicy;
 use crate::plan::execution_graph::{ExecutionPlan, TaskProgram};
 use crate::plan::job_plan::take_footers;
+use crate::plan::join_plan::plan_join;
 use crate::plan::physical_plan::{GroupBytes, PhysicalPlannerConfig, WcolPhysicalPlan};
 use crate::plan::query_dispatch::{plan_inlined, plan_logical_job, same_schema, sql_error};
 use crate::plan::result::row_frames;
 use crate::plan::sql_parser::{
-    one_value, subquery, Answer, Expr, Inlined, Nesting, Source, Value, Written,
+    one_value, subquery, Answer, Expr, Inlined, Nesting, Reads, Source, Value, Written,
 };
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_data::{Entry, OwnedWcolBatch, RowBatchWcsIngress};
@@ -167,7 +168,7 @@ pub fn answer_subqueries<'s>(
     }
 }
 
-/// The graph of `nested`, a query of one table among `sources`. A subquery's root prints its
+/// The graph of `nested`, a query of one table among `sources`, or a JOIN of two. A subquery's root prints its
 /// one column, at most one row past what is taken: past [`MAX_VALUES`] for IN, past one for a
 /// value, so that more are refused. A table step's tasks write its rows as Parquet.
 fn plan_nested(
@@ -181,10 +182,7 @@ fn plan_nested(
         written,
         nesting,
     } = nested;
-    let places = sources.read(query.from.0)?;
-    let objects = sources.objects(places.clone());
     let mut config = config.clone();
-    config.max_nodes = sources.nodes(&places, config.max_nodes);
     match nesting {
         Nesting::Listed | Nesting::Value => {
             let cap = if nesting == Nesting::Listed {
@@ -199,22 +197,26 @@ fn plan_nested(
             config.parquet_row_group_rows = Some(rows as u32);
         }
     }
-    let planned = plan_inlined(query, &written, same_schema(&objects)?)?;
-    let width = planned.1.len();
+    let (exec, plan, columns) = match query.from {
+        Reads::Join(_) => plan_join(query, &written, sources, batch_rows, &config)?,
+        Reads::Table(table) => {
+            let places = sources.read(table.0)?;
+            let objects = sources.objects(places.clone());
+            config.max_nodes = sources.nodes(&places, config.max_nodes);
+            let planned = plan_inlined(query, &written, same_schema(&objects)?)?;
+            let (mut exec, plan, columns) =
+                plan_logical_job(planned, &objects, config.max_nodes, batch_rows, &config)?;
+            shift_sources(&mut exec, places.start)?;
+            (exec, plan, columns)
+        }
+    };
+    let width = columns.len();
     if nesting != Nesting::Table && width != 1 {
         return Err(WcolError::new(
             ErrorClass::BadInput,
             format!("a subquery of {width} columns, not one"),
         ));
     }
-    let (mut exec, plan, columns) =
-        plan_logical_job(planned, &objects, config.max_nodes, batch_rows, &config)?;
-    if nesting == Nesting::Table && matches!(exec, ExecutionPlan::Footer(_)) {
-        return Err(refused(
-            "a CTE or derived table the footer answers, which writes no table",
-        ));
-    }
-    shift_sources(&mut exec, places.start)?;
     Ok((exec, plan, columns))
 }
 

@@ -14,7 +14,7 @@ const ROOT = path.dirname(SITE);
 const DIST = path.join(SITE, "dist");
 const APP = path.join(ROOT, "dist/browser");
 const SAMPLE = "data/hits_subset_500k.parquet";
-/** The path the site is served under: `/wcol/` at davidgtonge.github.io. */
+/** The path the site is served under: `/` at wcol.dev, `/<repository>/` on a fork without a domain. */
 const BASE = process.argv.find((arg) => arg.startsWith("--base="))?.slice("--base=".length) ?? "/";
 /** Pages this site replaced, whose addresses were public. */
 const MOVED = ["01-sql-to-graph", "02-exchanges", "03-parquet", "04-streaming", "05-one-graph-two-hosts", "v2-data-flow"];
@@ -39,7 +39,7 @@ fs.cpSync(APP, path.join(DIST, "playground"), { recursive: true });
 write("playground/index.html", playground(fs.readFileSync(path.join(APP, "index.html"), "utf8")));
 fs.cpSync(path.join(ROOT, SAMPLE), path.join(DIST, "playground", SAMPLE));
 
-for (const file of ["site.css", "nav.css", "query.svg"]) fs.copyFileSync(path.join(SITE, file), path.join(DIST, file));
+for (const file of ["site.css", "nav.css", "copy.js", "query.svg"]) fs.copyFileSync(path.join(SITE, file), path.join(DIST, file));
 for (const name of MOVED) {
   write(
     `${name}.html`,

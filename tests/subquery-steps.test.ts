@@ -30,7 +30,7 @@ let source: Uint8Array;
 before(async () => {
   dir = fs.mkdtempSync(path.join(os.tmpdir(), "wcol-subquery-steps-"));
   source = await parquetOf(
-    `SELECT (i % 50)::INTEGER AS k, (i * 7919 % 1000)::INTEGER AS v, 'w' || (i % 13) AS s FROM range(${ROWS}) r(i)`,
+    `SELECT i::INTEGER AS i, (i % 50)::INTEGER AS k, (i * 7919 % 1000)::INTEGER AS v, 'w' || (i % 13) AS s FROM range(${ROWS}) r(i)`,
     dir,
   );
 });
@@ -68,17 +68,18 @@ describe("subqueries on the coordinator", () => {
     assert.equal((await jobs.status("subquery-retry")).executionAttempt, 2);
   });
 
-  it("exports Parquet from the last graph of a job of steps", { timeout: 60_000 }, async () => {
-    const bucket = jobBucket(source);
+  /** Export through a step over `bucket` and check the files' rows; the attempt that did, and how many files. */
+  const exported = async (bucket: ReturnType<typeof jobBucket>, jobId: string) => {
     const jobs = inProcessCluster(bucket);
-    const sql = "SELECT k, v, s FROM t WHERE k NOT IN (SELECT k FROM t WHERE v > 990)";
-    const output = { format: "parquet", bucket: "output", prefix: "out/" };
-    const accepted = await jobs.submit(job("subquery-parquet", sql, output));
+    // The step reads one row group, so one scan; the export reads them all, on two.
+    const sql = "SELECT i, k, v, s FROM t WHERE k NOT IN (SELECT k FROM t WHERE i < 10)";
+    const output = { format: "parquet", bucket: "output", prefix: "out/", targetFileBytes: 65_536 };
+    const accepted = await jobs.submit(job(jobId, sql, output));
     assert.equal(accepted.status, 202, JSON.stringify(accepted.body).slice(0, 500));
-    let record = await jobs.status("subquery-parquet");
+    let record = await jobs.status(jobId);
     for (let wait = 0; record.state !== "completed" && record.state !== "failed" && wait < 600; wait++) {
       await new Promise((resolve) => setTimeout(resolve, 50));
-      record = await jobs.status("subquery-parquet");
+      record = await jobs.status(jobId);
     }
     assert.equal(record.state, "completed", JSON.stringify(record).slice(0, 500));
     const manifest = JSON.parse(new TextDecoder().decode(bucket.objects.get(String(record.manifestKey)) as Uint8Array)) as {
@@ -89,10 +90,29 @@ describe("subqueries on the coordinator", () => {
       fs.writeFileSync(file, bucket.objects.get(objectKey) as Uint8Array);
       return file;
     });
-    const summary = "SELECT COUNT(*), SUM(k), SUM(v), COUNT(DISTINCT s) FROM t";
+    const summary = "SELECT COUNT(*), SUM(k), SUM(v), COUNT(DISTINCT s), COUNT(DISTINCT i) FROM t";
     const expected = await duckRows(summary.replace("FROM t", `FROM (${sql})`), [path.join(dir, SOURCE)]);
     assert.deepEqual(await duckRows(summary, files), expected);
     assert.ok(Number(expected[0]?.[0]) > 0);
+    return { attempt: record.executionAttempt, files: files.length };
+  };
+
+  it("exports Parquet from the last graph of a job of steps", { timeout: 60_000 }, async () => {
+    await exported(jobBucket(source), "subquery-parquet");
+  });
+
+  it("exports every file again after an attempt that wrote them all and published none", { timeout: 60_000 }, async () => {
+    const bucket = jobBucket(source);
+    const put = bucket.put;
+    bucket.put = async function (key, ...rest) {
+      if (key === "_jobs/subquery-lost/a1/manifest.json") throw new Error("network connection lost");
+      return put.call(this, key, ...rest);
+    };
+    const { attempt, files } = await exported(bucket, "subquery-lost");
+    assert.equal(attempt, 2);
+    // The step's one sink is task 1, as is the export's second file: found, it must not pass
+    // for the whole export.
+    assert.equal(files, 2);
   });
 });
 

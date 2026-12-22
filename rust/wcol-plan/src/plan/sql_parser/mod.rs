@@ -18,6 +18,7 @@ mod lexer;
 mod lift;
 mod lower;
 mod parser;
+mod scalar;
 mod split;
 #[cfg(test)]
 mod tests;

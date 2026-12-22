@@ -33,6 +33,12 @@ function query(sql: string, source: QuerySource, memoryBytes = 1024 * MIB, foote
   return runBrowserQuery(wasm, browserProfile({ memoryBytes }), { sql, table: "hits", location: { kind: "file", name: "hits.parquet" } }, source, footers, yieldNow);
 }
 
+/** `sql` over `source` at a URL, `confirm` asked before each graph reads it. */
+function queryUrl(sql: string, source: QuerySource, confirm: (bytes: number) => Promise<boolean>) {
+  const request = { sql, table: "hits", location: { kind: "url", url: "http://example.invalid/hits.parquet" } } as const;
+  return runBrowserQuery(wasm, browserProfile(), request, source, footerCache(0), yieldNow, confirm);
+}
+
 test("a browser budget is 64 MiB to 4 GiB", () => {
   assert.equal(browserProfile().memoryBytes, 1024 * MIB);
   assert.throws(() => browserProfile({ memoryBytes: 32 * MIB }), /64 MiB to 4096 MiB/);
@@ -48,12 +54,31 @@ test("the browser refuses Parquet output before it runs", async () => {
   assert.throws(() => admit(browserProfile(), plan), /Parquet output does not run in the browser/);
 });
 
-test("a query whose groups would spill is refused before it runs", async () => {
+test("a query whose groups are known to need more than their memory is refused before it runs", async () => {
   const source = blobSource(await openAsBlob(SAMPLE));
+  const reads = source.read;
+  let bytes = 0;
+  source.read = async (offset, length) => {
+    bytes += length;
+    return reads(offset, length);
+  };
   await assert.rejects(
-    query("SELECT WatchID, ClientIP, COUNT(*) AS c FROM hits GROUP BY WatchID, ClientIP ORDER BY c DESC LIMIT 10", source, 64 * MIB),
-    /more than the 32 MiB half of its 64 MiB budget, and the browser does not spill/,
+    query("SELECT OS, UserAgent, AdvEngineID, COUNT(*) FROM hits GROUP BY OS, UserAgent, AdvEngineID", source, 64 * MIB),
+    /groups need about \d+ MiB, more than the 32 MiB half of its 64 MiB budget, and the browser does not spill/,
   );
+  assert.ok(bytes < 1 * MIB, `read ${bytes} bytes, its footer`);
+});
+
+// All the planner knows of a UserID's or a WatchID's distinct values is the file's row count.
+test("a query whose groups the planner cannot count runs, and is stopped if it outgrows its budget", async () => {
+  const source = blobSource(await openAsBlob(SAMPLE));
+  const { text, stats } = await query("SELECT UserID, COUNT(*) AS c FROM hits GROUP BY UserID ORDER BY c DESC LIMIT 1", source, 64 * MIB);
+  assert.equal(JSON.parse(text).rows.length, 1);
+  assert.ok(stats.peakMemoryBytes <= 64 * MIB, `held ${stats.peakMemoryBytes} bytes`);
+  const by = (keys: string) => query(`SELECT ${keys}, COUNT(*) AS c FROM hits GROUP BY ${keys} ORDER BY c DESC LIMIT 1`, source, 64 * MIB);
+  // One's groups fill the half of the budget they may have, the other's rows take all of it first.
+  await assert.rejects(by("WatchID, URL"), /was stopped: its groups outgrew their part of its memory budget/);
+  await assert.rejects(by("WatchID, URL, Title"), /was stopped: it needs more than its 64 MiB memory budget/);
 });
 
 test("a file and its URL give the same answer, read in ranges", async () => {
@@ -89,6 +114,41 @@ test("a CTE that groups its rows is a table the query holds in memory", async ()
   assert.deepEqual(JSON.parse((await query(sql, source)).text).rows, [[34070, 532]]);
 });
 
+test("each graph that reads a URL asks first, with the bytes it plans to read", async () => {
+  const file = blobSource(await openAsBlob(SAMPLE));
+  let read = 0;
+  const source: QuerySource = {
+    size: file.size,
+    read: (offset, length) => {
+      read += length;
+      return file.read(offset, length);
+    },
+  };
+  const footer = (await readParquetFooter(file.read, file.size)).byteLength + 8;
+  const asked: { bytes: number; readBefore: number }[] = [];
+  const goOn = async (bytes: number) => {
+    asked.push({ bytes, readBefore: read });
+    return true;
+  };
+  const planned = () => asked.reduce((sum, { bytes }) => sum + bytes, 0);
+
+  // Two graphs read the file, a subquery's and the query's.
+  await queryUrl("SELECT COUNT(*) FROM hits WHERE UserID IN (SELECT UserID FROM hits WHERE MobilePhoneModel = 'iPhone')", source, goOn);
+  assert.equal(asked.length, 2);
+  assert.equal(asked[0]?.readBefore, footer, "asked before it reads any column");
+  assert.equal(read, footer + planned());
+
+  // A CTE's rows are held here: the graph that reads them downloads nothing.
+  asked.length = read = 0;
+  await queryUrl("WITH u AS (SELECT UserID, COUNT(*) AS c FROM hits GROUP BY UserID) SELECT COUNT(*), MAX(c) FROM u WHERE c > 1", source, goOn);
+  assert.equal(asked.length, 1);
+  assert.equal(read, footer + planned());
+
+  read = 0;
+  await assert.rejects(queryUrl("SELECT MAX(URL) FROM hits", source, async () => false), /was not run: its download was turned down/);
+  assert.equal(read, footer);
+});
+
 test("a warm query of a URL reads no footer, until its file changes", async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "wcol-footers-"));
   const file = path.join(dir, "t.parquet");
@@ -107,6 +167,24 @@ test("a warm query of a URL reads no footer, until its file changes", async () =
     await served.close();
     fs.rmSync(dir, { recursive: true });
   }
+});
+
+// Node's fetch has no HTTP cache to wait on, so this checks what a browser is asked for.
+test("a URL's range reads skip the browser's HTTP cache, which would send them one at a time", async () => {
+  const served = await listening(rangeServer([{ prefix: "/", dir: path.dirname(SAMPLE) }]));
+  const { fetch } = globalThis;
+  const caches: (RequestCache | undefined)[] = [];
+  globalThis.fetch = (input, init) => {
+    caches.push(init?.cache);
+    return fetch(input, init);
+  };
+  try {
+    await (await urlSource(`${served.url}/${path.basename(SAMPLE)}`)).read(0, 4);
+  } finally {
+    globalThis.fetch = fetch;
+    await served.close();
+  }
+  assert.deepEqual(caches, ["no-store", "no-store"]);
 });
 
 test("a URL source says what its server lacks", async () => {

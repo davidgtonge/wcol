@@ -25,6 +25,7 @@
 
 use std::fs::File;
 use std::io::Write;
+use std::path::Path;
 use std::time::Instant;
 
 use serde_json::{Map, Value};
@@ -123,7 +124,7 @@ fn parse_types(list: &str) -> Result<Map<String, Value>, String> {
 }
 
 /// The budget unless `--memory` gives one: `budget_of` the memory this process may use, the
-/// machine's physical memory or its cgroup's `memory.max` where that is less.
+/// machine's physical memory or its cgroups' `memory.max` where that is less.
 fn default_budget(share: u64) -> Result<u64, String> {
     let physical = physical_memory().ok_or("cannot read the machine's memory: give --memory")?;
     Ok(budget_of(
@@ -184,16 +185,23 @@ fn budget_of(limit: u64, share: u64) -> u64 {
     (limit / 4 * 3).max(limit.saturating_sub(1 << 30)) / share
 }
 
-/// This process's cgroup v2 `memory.max`, if it has one: `None` on cgroup v1, outside Linux, or
-/// where it is `max`.
+/// The least cgroup v2 `memory.max` this process is held to: `None` on cgroup v1, outside Linux,
+/// or where every one it can see is `max`. A container may see no cgroup above its own.
 fn cgroup_limit() -> Option<u64> {
     let cgroups = std::fs::read_to_string("/proc/self/cgroup").ok()?;
-    let path = cgroups.lines().find_map(|line| line.strip_prefix("0::"))?;
-    std::fs::read_to_string(format!("/sys/fs/cgroup{path}/memory.max"))
-        .ok()?
-        .trim()
-        .parse()
-        .ok()
+    let path = cgroups.lines().find_map(|line| line.strip_prefix("0::/"))?;
+    least_limit(Path::new(path), |cgroup| {
+        let max = Path::new("/sys/fs/cgroup").join(cgroup).join("memory.max");
+        std::fs::read_to_string(max).ok()
+    })
+}
+
+/// The least limit of the cgroup at `path` and of those it lies in, which hold it too, as
+/// `max_of` reads each one's `memory.max`. One that reads `max`, or has none, sets no limit.
+fn least_limit(path: &Path, max_of: impl Fn(&Path) -> Option<String>) -> Option<u64> {
+    path.ancestors()
+        .filter_map(|cgroup| max_of(cgroup)?.trim().parse().ok())
+        .min()
 }
 
 /// Run the query and write its answer to `out`, then its time to stderr.
@@ -257,7 +265,9 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{budget_of, parse_types};
+    use std::path::Path;
+
+    use super::{budget_of, least_limit, parse_types};
 
     const GIB: u64 = 1 << 30;
 
@@ -276,6 +286,28 @@ mod tests {
         assert_eq!(budget_of(32 * GIB, 4), (31 * GIB - 3 * GIB / 8) / 4);
         assert_eq!(budget_of(2 * GIB, 4), (2 * GIB - 3 * GIB / 8) / 4 * 3 / 4);
         assert_eq!(budget_of(GIB / 4, 4), 0);
+    }
+
+    /// A cgroup without a limit is held to those above it, and one with its own to the least.
+    #[test]
+    fn a_cgroup_is_held_to_every_limit_above_it() {
+        let max_of = |cgroup: &Path| {
+            let max = match cgroup.to_str()? {
+                "job" => "1000\n",
+                "job/wide" => "2000\n",
+                "job/narrow" => "500\n",
+                "job/open" => "max\n",
+                _ => return None,
+            };
+            Some(max.to_string())
+        };
+        let limit = |path| least_limit(Path::new(path), max_of);
+        assert_eq!(limit("job/open"), Some(1000));
+        assert_eq!(limit("job/open/no-controller"), Some(1000));
+        assert_eq!(limit("job/wide"), Some(1000));
+        assert_eq!(limit("job/narrow"), Some(500));
+        assert_eq!(limit("other"), None);
+        assert_eq!(limit(""), None);
     }
 
     #[test]

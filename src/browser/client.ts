@@ -4,7 +4,7 @@
  * a server that answers range requests.
  */
 
-import type { QueryAnswer, QueryMessage, ReplyMessage } from "./protocol.ts";
+import type { PageMessage, QueryAnswer, WorkerMessage } from "./protocol.ts";
 
 export type { QueryAnswer } from "./protocol.ts";
 export type { QueryStats } from "./query.ts";
@@ -16,6 +16,17 @@ export type QueryOptions = {
   memoryBytes?: number;
   /** Rows the answer may hold; 10,000 unless set. */
   rowCap?: number;
+  /**
+   * Asked before each graph of the query that reads its URL, with the bytes the graph's plan may
+   * read of it: false ends the query there. A query runs unasked without it.
+   */
+  confirmDownload?: (bytes: number) => boolean | Promise<boolean>;
+};
+
+type Waiter = {
+  resolve: (answer: QueryAnswer) => void;
+  reject: (error: unknown) => void;
+  confirmDownload: NonNullable<QueryOptions["confirmDownload"]>;
 };
 
 export type Wcol = {
@@ -27,27 +38,42 @@ export type Wcol = {
 /** A client with its own worker, `worker.js` beside this script unless `workerUrl` says. */
 export function createWcol(workerUrl: string | URL = new URL("./worker.js", import.meta.url)): Wcol {
   const worker = new Worker(workerUrl, { type: "module" });
-  const pending = new Map<number, { resolve: (answer: QueryAnswer) => void; reject: (error: Error) => void }>();
+  const post = (message: PageMessage) => worker.postMessage(message);
+  const pending = new Map<number, Waiter>();
   let nextId = 1;
   const failAll = (error: Error) => {
     for (const { reject } of pending.values()) reject(error);
     pending.clear();
   };
-  worker.addEventListener("message", (event: MessageEvent<ReplyMessage>) => {
-    const reply = event.data;
-    const waiter = pending.get(reply.id);
+  const confirm = async (id: number, bytes: number, waiter: Waiter) => {
+    let goOn = false;
+    try {
+      goOn = await waiter.confirmDownload(bytes);
+    } catch (error) {
+      waiter.reject(error);
+    }
+    post({ kind: "confirmed", id, goOn });
+  };
+  worker.addEventListener("message", (event: MessageEvent<WorkerMessage>) => {
+    const message = event.data;
+    const waiter = pending.get(message.id);
     if (!waiter) return;
-    pending.delete(reply.id);
-    if (reply.ok) waiter.resolve(reply.answer);
-    else waiter.reject(new Error(reply.error));
+    if (message.kind === "confirm") {
+      void confirm(message.id, message.downloadBytes, waiter);
+      return;
+    }
+    pending.delete(message.id);
+    if (message.kind === "answer") waiter.resolve(message.answer);
+    else waiter.reject(new Error(message.error));
   });
   worker.addEventListener("error", (event) => failAll(new Error(`query worker failed: ${event.message || "it did not load"}`)));
   return {
     query: (sql, source, options = {}) =>
       new Promise((resolve, reject) => {
         const id = nextId++;
-        pending.set(id, { resolve, reject });
-        const message: QueryMessage = {
+        pending.set(id, { resolve, reject, confirmDownload: options.confirmDownload ?? (() => true) });
+        post({
+          kind: "query",
           id,
           sql,
           table: options.table ?? "hits",
@@ -57,8 +83,7 @@ export function createWcol(workerUrl: string | URL = new URL("./worker.js", impo
               : { kind: "file", file: source, name: source instanceof File ? source.name : "blob.parquet" },
           memoryBytes: options.memoryBytes,
           rowCap: options.rowCap,
-        };
-        worker.postMessage(message);
+        });
       }),
     terminate: () => {
       worker.terminate();

@@ -1250,21 +1250,23 @@ fn shard_exports_write_the_rows_a_gather_writes() {
 
 #[test]
 fn json_job_reports_the_aggregate_memory_estimate() {
+    use wcol_plan::plan::physical_plan::GroupBytes;
     let file = fixture();
     let grouped = r#"{"sources":{"t":{"key":"http://x/t.parquet"}},"sql":"SELECT d, COUNT(*) AS c FROM t GROUP BY d","output":{"format":"json"}}"#;
     let JobPlan::Json { group_bytes, .. } = job(grouped, &[&file], 4) else {
         panic!("expected json");
     };
     assert!(
-        group_bytes > 0,
-        "a GROUP BY carries its group-state estimate"
+        matches!(group_bytes, GroupBytes::Estimate(1..)),
+        "a GROUP BY carries its group-state estimate: {group_bytes:?}"
     );
 
     let rows = r#"{"sources":{"t":{"key":"http://x/t.parquet"}},"sql":"SELECT d FROM t LIMIT 3","output":{"format":"json"}}"#;
     let JobPlan::Json { group_bytes, .. } = job(rows, &[&file], 4) else {
         panic!("expected json");
     };
-    assert_eq!(group_bytes, 0, "a plan without an aggregate has none");
+    let none = "a plan without an aggregate has none";
+    assert_eq!(group_bytes, GroupBytes::NONE, "{none}");
 }
 
 #[test]
@@ -2728,9 +2730,56 @@ fn a_threaded_run_fails_with_reads_in_flight() {
                 assert!(
                     error.as_str().contains("out of range"),
                     "{threads:?}: {error}"
-                )
+                );
+                assert_eq!(error.class(), ErrorClass::BadInput, "{threads:?}: {error}");
             }
             other => panic!("{threads:?}: {other:?}"),
+        }
+    }
+}
+
+/// A sink on a full disk, which fails its first write, or, `buffered`, only the flush.
+#[derive(Clone, Copy, Debug)]
+struct FullDisk {
+    buffered: bool,
+}
+
+impl std::io::Write for FullDisk {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        if self.buffered {
+            Ok(bytes.len())
+        } else {
+            Err(std::io::ErrorKind::StorageFull.into())
+        }
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Err(std::io::ErrorKind::StorageFull.into())
+    }
+}
+
+/// Storage that fails is not the engine's bug: a run whose sink cannot take its output fails as
+/// one another attempt may finish, and says why.
+#[test]
+fn a_sink_on_a_full_disk_fails_a_run_that_may_be_retried() {
+    let file = fixture();
+    let sql = "SELECT d, COUNT(*) AS c FROM t GROUP BY d";
+    let JobPlan::Json { exec, .. } = json_job(&file, sql, 3, "") else {
+        panic!("expected json");
+    };
+    for executor in executors() {
+        for buffered in [false, true] {
+            let sink = |_| FullDisk { buffered };
+            match run_native(&exec, &[Source::Memory(&file)], executor, u64::MAX, sink) {
+                Err(NativeError::Task { error, .. }) => {
+                    assert_eq!(
+                        error.class(),
+                        ErrorClass::Retryable,
+                        "{executor:?}: {error}"
+                    );
+                    assert_eq!(error.as_str(), "sink: no storage space");
+                }
+                other => panic!("{executor:?}: {other:?}"),
+            }
         }
     }
 }

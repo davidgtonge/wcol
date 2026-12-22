@@ -303,7 +303,7 @@ async function planReducers(
   }
   const nodePlan = await planPinned(wasm, ctx.settings, request, pinned, fingerprint);
   const plan = nodePlan.plan;
-  const groupBytes = plan.kind === "json" || plan.kind === "parquet" ? (plan.groupBytes ?? 0) : 0;
+  const groupBytes = plan.kind === "json" || plan.kind === "parquet" ? (plan.groupBytes?.bytes ?? 0) : 0;
   const reducers = chooseReducers(request.reducers, groupBytes);
   return { prepared: reducers.runtime === "container" ? await planFor(reducers) : nodePlan, reducers };
 }

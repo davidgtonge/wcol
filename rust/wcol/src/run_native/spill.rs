@@ -18,7 +18,9 @@ use std::fs::File;
 use std::ptr::NonNull;
 use std::sync::{Arc, OnceLock};
 
-use crate::file_at::{read_exact_at, temp_file, write_all_at};
+use wcol_data::error::WcolResult;
+
+use crate::file_at::{read_exact_at, storage_failed, temp_file, write_all_at};
 
 /// A task's spill runs: where each lies in its file, which its first put makes.
 #[derive(Default)]
@@ -124,21 +126,21 @@ pub(super) enum SpillIo {
 
 impl SpillIo {
     /// Write or read the file, on whichever thread runs it.
-    pub fn run(self) -> Result<(), String> {
+    pub fn run(self) -> WcolResult<()> {
         match self {
             // SAFETY: the bytes are lent for the op ([`Lent`]), which this is.
             SpillIo::Put { file, at, from } => {
                 let bytes = unsafe { std::slice::from_raw_parts(from.at.as_ptr(), from.len) };
                 file.file()
                     .and_then(|f| write_all_at(f, bytes, at))
-                    .map_err(|err| format!("spill write at {at}: {err}"))
+                    .map_err(|err| storage_failed(format_args!("spill write at {at}"), err))
             }
             // SAFETY: as for a put; the read alone writes them until it completes.
             SpillIo::Read { file, at, into } => {
                 let bytes = unsafe { std::slice::from_raw_parts_mut(into.at.as_ptr(), into.len) };
                 file.file()
                     .and_then(|f| read_exact_at(f, bytes, at))
-                    .map_err(|err| format!("spill read at {at}: {err}"))
+                    .map_err(|err| storage_failed(format_args!("spill read at {at}"), err))
             }
         }
     }

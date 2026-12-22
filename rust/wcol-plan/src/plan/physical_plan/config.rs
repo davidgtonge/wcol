@@ -234,6 +234,31 @@ fn shard_bytes() -> u64 {
 /// Bytes charged per group when no measured size is available, hash-table overhead included.
 pub const ESTIMATED_GROUP_BYTES: u64 = 384;
 
+/// What the footers tell of the bytes an aggregate's groups take.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GroupBytes {
+    /// From bounds on its keys' distinct values.
+    Estimate(u64),
+    /// From a group for every row it reads, as its keys have no smaller bound: the most they
+    /// can take, which ignores filters and repeated keys.
+    UpperBound(u64),
+}
+
+impl GroupBytes {
+    /// Of no aggregate, or one without keys.
+    pub const NONE: Self = Self::Estimate(0);
+
+    /// Of `groups` ([`estimated_distinct_groups`] over `source_rows`), each of `bytes_per_group`.
+    pub(super) fn of(groups: u64, source_rows: u64, bytes_per_group: u64) -> Self {
+        let bytes = groups.saturating_mul(bytes_per_group);
+        if groups < source_rows {
+            Self::Estimate(bytes)
+        } else {
+            Self::UpperBound(bytes)
+        }
+    }
+}
+
 /// Power-of-two reducer count for `groups` distinct keys. `1` keeps the gather plan.
 pub fn hash_reducer_count(
     groups: u64,
@@ -305,24 +330,24 @@ pub(super) fn largest_reducer_count(max_reducers: u32) -> u32 {
 /// Memory decides *whether* to hash-partition: groups within [`GATHER_GROUP_BYTES`] stay on
 /// the gather plan, where scans pre-aggregate. Once partitioned, the count also scales with input rows so every
 /// reducer ingests a bounded share in parallel. A memory need above the host limit is capped
-/// instead of refused when spill can absorb the excess, or when the estimate is only the
-/// row-count fallback (a key without a footer bound): that bound ignores filters and
-/// duplicate keys, and a reducer that really overflows fails with the group-budget error.
+/// instead of refused when spill can absorb the excess, or when the need is only an upper
+/// bound: a reducer that really overflows fails with the group-budget error.
 pub fn auto_reducer_count(
     groups: u64,
     source_rows: u64,
     bytes_per_group: u64,
     hash: &HashAggregateConfig,
 ) -> Result<u32, PlanError> {
-    // A row-count fallback (`groups >= source_rows`) bounds nothing: it stays partitioned.
-    if groups < source_rows && groups.saturating_mul(bytes_per_group) <= GATHER_GROUP_BYTES {
+    let need = GroupBytes::of(groups, source_rows, bytes_per_group);
+    // An upper bound tells nothing: it stays partitioned.
+    if matches!(need, GroupBytes::Estimate(bytes) if bytes <= GATHER_GROUP_BYTES) {
         return Ok(1);
     }
     let largest = largest_reducer_count(hash.max_reducers);
     let memory = match hash_reducer_count(groups, bytes_per_group, hash.target_group_bytes, largest)
     {
         Ok(count) => count,
-        Err(_) if hash.group_spill_enabled || groups >= source_rows => largest,
+        Err(_) if hash.group_spill_enabled || matches!(need, GroupBytes::UpperBound(_)) => largest,
         Err(err) => return Err(err),
     };
     if memory <= 1 {

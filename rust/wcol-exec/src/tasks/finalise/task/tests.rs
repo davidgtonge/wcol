@@ -1158,6 +1158,22 @@ fn a_streamed_finaliser_whose_producer_is_cut_off_may_be_retried() {
     }
 }
 
+/// Frames of the other kind of finaliser's input, which only a wiring mistake sends, fail the
+/// task: skipped, their rows would be missing from an answer that looks whole.
+#[test]
+fn a_finaliser_refuses_frames_it_does_not_read() {
+    let q = query(&[USER], || vec![agg(AggKind::CountStar, None)]);
+    let partials = stream_of(q, std::iter::once(batch(300, |r| Some(r as i64))));
+    let rows = row_batches(|b, r| (b * 300 + r) as i64);
+    for (reads, sent) in [
+        (rows_program(1, Vec::new()), partials),
+        (stream_program(q), rows),
+    ] {
+        let error = v2_rows_of(&reads, &[sent], no_spill).unwrap_err();
+        assert_eq!(error.class(), ErrorClass::Bug, "{error}");
+    }
+}
+
 /// A row finaliser reads a slot at a time, whatever its inputs, and sends its rows on before
 /// the next: its floor holds its slots, one slot's rows decoded and copied once, and its
 /// sink's state, client JSON's text among it.

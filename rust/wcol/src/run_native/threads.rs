@@ -500,7 +500,9 @@ fn io<W>(shared: &Shared<W>, mut jitter: Option<(SplitMix, Duration)>) {
         }
         // Panicking I/O still returns its place and wakes its task, which then fails.
         let completion = catch_unwind(AssertUnwindSafe(|| run_io(shared.sources, job)))
-            .unwrap_or_else(|panic| Completion::Failed(format!("I/O {}", panicked(&*panic))));
+            .unwrap_or_else(|panic| {
+                Completion::Failed(format!("I/O {}", panicked(&*panic)).into())
+            });
         state = shared.lock();
         state.completions[at].push_back(completion);
         shared.pending[at].store(true, Ordering::Release);

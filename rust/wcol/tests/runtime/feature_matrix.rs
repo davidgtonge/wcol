@@ -118,7 +118,7 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
     (
         "randomized ClickBench queries, Rc001 on, with a FULL or CROSS JOIN, a JOIN of a \
          JOIN, or a JOIN beside another gap",
-        &["Rc007", "Rd048", "Re002"],
+        &["Rd048", "Re002"],
     ),
     (
         "randomized ClickBench queries, Rc001 on, with a UNION, or an INTERSECT or EXCEPT \
@@ -149,8 +149,8 @@ const REFUSED: &[(&str, &[&str])] = &[
         &["F13", "F90", "F91", "F92"],
     ),
     (
-        "an IN subquery's values take at most 4 MiB as the IN list each scan holds",
-        &["S59"],
+        "a NOT IN of a set past the 4 MiB of an IN list, which has a NULL",
+        &["S348"],
     ),
     (
         "DuckDB rounds a DECIMAL by its digits; WCOL computes one in a double, which may lie on \

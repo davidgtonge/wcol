@@ -137,16 +137,12 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
          besides the above",
         &[
             "Ra003", "Ra056", "Ra058", "Ra067", "Ra076", "Ra079", "Ra087", "Ra091", "Rb001",
-            "Rb005", "Rb009", "Rb018", "Rb019", "Rb027", "Rb030", "Rb033", "Rb076", "Rb086",
-            "Rb095",
+            "Rb005", "Rb009", "Rb019", "Rb027", "Rb030", "Rb033", "Rb076", "Rb095",
         ],
     ),
     (
         "randomized ClickBench queries with UNION, INTERSECT or EXCEPT, besides the above",
-        &[
-            "Ra010", "Ra012", "Ra025", "Ra050", "Ra066", "Ra088", "Ra098", "Rb003", "Rb007",
-            "Rb029", "Rb056", "Rb067", "Rb087", "Rb098",
-        ],
+        &["Ra010", "Ra066", "Ra088", "Rb056"],
     ),
     (
         "randomized ClickBench queries, Rc001 on, with a FULL or CROSS JOIN, a JOIN of a JOIN, \
@@ -159,11 +155,7 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
     (
         "randomized ClickBench queries, Rc001 on, with a UNION, or an INTERSECT or EXCEPT \
          but of grouped queries of one source",
-        &[
-            "Rc006", "Rc023", "Rc039", "Rc045", "Rc064", "Rc070", "Rc084", "Rc092", "Rc099",
-            "Rd004", "Rd011", "Rd017", "Rd036", "Rd069", "Rd082", "Rd087", "Rd097", "Re001",
-            "Re005", "Re035", "Re040", "Re072", "Re091",
-        ],
+        &["Rd017", "Re001", "Re035"],
     ),
     (
         "randomized ClickBench queries, Rc001 on, with a correlated subquery, or an \
@@ -178,8 +170,8 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
         "randomized ClickBench queries, Rc001 on, with an expression WCOL does not compute, \
          or a CTE or derived table that holds a TIMESTAMP",
         &[
-            "Rc002", "Rc018", "Rc074", "Rd002", "Rd005", "Rd020", "Rd046", "Rd066", "Rd091",
-            "Re010", "Re015", "Re073", "Re080", "Re092", "Re093",
+            "Rc018", "Rc074", "Rd002", "Rd005", "Rd020", "Rd046", "Rd066", "Rd091", "Re015",
+            "Re073", "Re080", "Re092", "Re093",
         ],
     ),
     (

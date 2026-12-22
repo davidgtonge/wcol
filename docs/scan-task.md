@@ -98,7 +98,8 @@ Checked in `wcol-phase6`:
        short take means flush, drain, then ask again for the rest.
      - `pass` counts the selected rows.
    - **Rows:**
-     - project copies the selected rows once;
+     - project copies the selected rows once, under a LIMIT with no order only as many as it
+       takes, and the scan then ends;
      - then top-k, a range split, or Parquet;
      - then the egress or the encoder.
 

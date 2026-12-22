@@ -10,6 +10,7 @@ mod jobs;
 use std::collections::HashSet;
 use std::fs::File;
 use std::sync::Arc;
+use std::time::Duration;
 
 use jobs::{hits_subset_path, BATCH_ROWS};
 use serde_json::{Map, Value};
@@ -143,7 +144,13 @@ fn a_row_limit_without_order_scans_only_until_it_has_its_rows() {
             TABLE / 2,
         ),
     ];
-    for executor in [threads(), Order::Tiers.into()] {
+    // The last two land reads late, some for scans that have ended.
+    let late = Threads {
+        io_jitter: Some((7, Duration::from_millis(2))),
+        ..Threads::new(NODES as usize)
+    };
+    let orders = [Order::Tiers, Order::Seeded(3)].map(Executor::from);
+    for executor in [threads(), orders[0], orders[1], late.into()] {
         for (sql, want, most) in cases {
             let (rows, scanned) = answer(sql, &footer, &file, executor);
             assert_eq!(rows.len(), want, "{sql}");

@@ -20,6 +20,7 @@ use wcol_data::catalog::{ColumnKind, TimeUnit};
 mod case;
 mod compare;
 mod day;
+mod round;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Column<'a> {
@@ -676,15 +677,8 @@ impl<'q, 'a> Columns<'q, 'a> {
                     column: self.number(value)?,
                 },
                 // DuckDB's ROUND of an integer is the integer.
-                ("round", [value, places @ ..]) => {
-                    let places = match places {
-                        [] => Some(0),
-                        [Expr::Int(places)] => u32::try_from(*places).ok(),
-                        _ => None,
-                    };
-                    let places = places.ok_or(PlanError::Unsupported(
-                        "ROUND to places but a whole number >= 0",
-                    ))?;
+                ("round", args) => {
+                    let (value, places) = self.rounded(args)?;
                     let column = self.number(value)?;
                     if self.ty(column) == Some(Type::Int) {
                         return Ok(column);
@@ -1325,17 +1319,15 @@ fn group_operand(
         Expr::And(left, right) => (ValueOp::And, left, right),
         Expr::Or(left, right) => (ValueOp::Or, left, right),
         Expr::Call { name, args } if name.0.eq_ignore_ascii_case("round") => {
-            let (value, places) = match &args[..] {
-                [value] => (value, 0),
-                [value, Expr::Int(places @ 0..)] => (value, *places),
-                _ => {
-                    return Err(PlanError::Unsupported(
-                        "ROUND to places but a whole number >= 0",
-                    ))
-                }
-            };
+            let (value, places) = cols.rounded(args)?;
             let value = group_operand(value, cols, agg)?;
-            return apply(ValueOp::Round, value, Operand::Int(places), cols, agg);
+            return apply(
+                ValueOp::Round,
+                value,
+                Operand::Int(places.into()),
+                cols,
+                agg,
+            );
         }
         Expr::Call { name, args } if name.0.eq_ignore_ascii_case("nullif") => {
             let [value, other] = &args[..] else {
@@ -1592,12 +1584,13 @@ fn text_column(expr: &Expr<'_>, cols: &mut Columns<'_, '_>) -> Result<u32, PlanE
     }
 }
 
-/// A text column matching a string pattern, by DuckDB's function of it: `regexp_matches` finds a
-/// regular expression in the text, and `regexp_full_match` (`~`, SIMILAR TO) matches all of it,
-/// each with DuckDB's options; `~~*` is ILIKE and `~~~` GLOB. NULL on NULL, so `negated` keeps no
-/// NULL either. A pattern LIKE's kernels run is planned as LIKE, which the scan fuses. Any other
-/// is a regular expression, parsed as written, since a full match's wrapping could close what
-/// it leaves open, and compiled as wrapped, so that one the executor cannot run fails planning.
+/// A text column matching a string pattern, by DuckDB's function of it: `regexp_matches` (`~`)
+/// finds a regular expression in the text, and `regexp_full_match` (SIMILAR TO) matches all of
+/// it, each with DuckDB's options; `~~*` is ILIKE and `~~~` GLOB. NULL on NULL, so `negated`
+/// keeps no NULL either. A pattern LIKE's kernels run is planned as LIKE, which the scan fuses.
+/// Any other is a regular expression, parsed as written, since a full match's wrapping could
+/// close what it leaves open, and compiled as wrapped, so that one the executor cannot run
+/// fails planning.
 fn matching(
     call: &Expr<'_>,
     negated: bool,
@@ -2693,7 +2686,7 @@ mod tests {
     }
 
     /// A table's floats are numbers the scan computes with as they are. ROUND of a float rounds
-    /// it there, of an integer is the integer, and to places but a whole number is refused.
+    /// it there, and of an integer is the integer.
     #[test]
     fn a_tables_floats_compute_and_round() {
         let mut table = columns();
@@ -2730,8 +2723,6 @@ mod tests {
             ]
         );
         assert_eq!(planned.project(), Some(&[7, 1, 8][..]));
-        let refused = plan("SELECT ROUND(share, -1) FROM hits").unwrap();
-        assert!(matches!(refused, Err(PlanError::Unsupported(_))));
     }
 
     /// `||` of one text column and constants maps the column's values, the constants run
@@ -2968,7 +2959,8 @@ mod tests {
                 "NOT regexp_matches(URL, '^http://')",
                 like("http://%", true),
             ),
-            ("URL ~ 'abc'", like("abc", false)),
+            ("URL ~ 'abc'", like("%abc%", false)),
+            ("URL SIMILAR TO 'abc'", like("abc", false)),
             ("URL !~ '^abc$'", like("abc", true)),
             ("URL GLOB '*google*'", like("%google%", false)),
             ("regexp_matches(URL, 'a.c', 'l')", regex(r"a\.c", false)),
@@ -2985,7 +2977,7 @@ mod tests {
                 regex(r"(?is)^(?:.*goo.le\..*)$", false),
             ),
             ("URL NOT ILIKE 'a%'", regex("(?is)^(?:a.*)$", true)),
-            ("NOT URL !~ 'a.'", regex("^(?:a.)$", false)),
+            ("NOT URL !~ 'a.'", regex("a.", false)),
         ] {
             assert_eq!(filter(sql).map(|plan| plan.filter), Ok(vec![want]), "{sql}");
         }
@@ -3428,16 +3420,16 @@ mod tests {
         assert_eq!(ungrouped.aggregate().unwrap().computed.len(), 2);
     }
 
-    /// What the finaliser cannot compute as DuckDB does is refused: text, rounding to tens, a
-    /// column neither grouped nor aggregated, and CASE over aggregates, which a job computes as
-    /// a row query over a step's groups ([`super::super::over_groups`]).
+    /// What the finaliser cannot compute as DuckDB does is refused: text, a count rounded to
+    /// tens, a column neither grouped nor aggregated, and CASE over aggregates, which a job
+    /// computes as a row query over a step's groups ([`super::super::over_groups`]).
     #[test]
     fn an_expression_over_aggregates_it_cannot_compute_is_refused() {
         for sql in [
             "SELECT CounterID FROM hits GROUP BY CounterID HAVING MIN(URL) = MAX(URL)",
             "SELECT URL, COUNT(*) FROM hits GROUP BY URL HAVING URL > 1",
             "SELECT CounterID, COUNT(*) + 'a' FROM hits GROUP BY CounterID",
-            "SELECT CounterID, round(AVG(Income), -1) FROM hits GROUP BY CounterID",
+            "SELECT CounterID, round(COUNT(*), -1) FROM hits GROUP BY CounterID",
             "SELECT CounterID, COUNT(*) / Income FROM hits GROUP BY CounterID",
             "SELECT COUNT(*) + 1, URL FROM hits",
             "SELECT CounterID, CASE WHEN COUNT(*) > 1 THEN 1 ELSE 0 END FROM hits \

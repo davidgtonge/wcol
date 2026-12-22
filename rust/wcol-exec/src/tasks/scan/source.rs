@@ -9,9 +9,10 @@ use std::collections::{BTreeMap, VecDeque};
 use std::mem::size_of;
 use std::ops::Range;
 
+use wcol_parquet::arena::TooLarge;
 use wcol_parquet::column::{ColumnError, Problem};
 use wcol_parquet::schedule::Op;
-use wcol_parquet::{footer_budgets, reservation, Action, Batch, Error, Event, Scanner};
+use wcol_parquet::{footer_budgets, reservation, Action, Batch, Budgets, Error, Event, Scanner};
 
 use super::scan_memory::ScanMemory;
 
@@ -46,8 +47,8 @@ pub enum Next<'s> {
     Rows(WcolBatch<'s>, Option<&'s [u32]>),
     /// The scan moved on, with nothing for the host.
     Stepped,
-    /// Nothing can be done until the host answers the growth its dictionaries ask for
-    /// ([`ParquetScan::growth`]).
+    /// Nothing can be done until the host answers the growth the scanner's pages or dictionaries
+    /// ask for ([`ParquetScan::growth`]).
     Grow,
     /// Reads are in flight, and nothing else can be done until one completes.
     Reading,
@@ -77,16 +78,17 @@ pub struct ParquetScan {
     skipping: Skipping,
     /// What the scan reserved at open; peaks come from its counters.
     reserved: ScanMemory,
-    dictionaries: DictionaryRoom,
+    room: ScannerRoom,
 }
 
-/// The room a row group's dictionaries take, which grows as the host grants it, up to the
-/// footer's bound. A scan reserves its dictionaries what they likely need (`size_scan`), not
-/// that bound, so a larger dictionary asks its host for the rest rather than failing the scan.
-struct DictionaryRoom {
+/// The room the columns' pages and a row group's dictionaries take, which grows as the host
+/// grants it, up to the footer's bounds. A scan reserves what they likely need (`size_scan`),
+/// not those bounds, so a larger page or dictionary asks its host for the rest rather than
+/// failing the scan.
+struct ScannerRoom {
     /// The scanner's room, and the most it grows to.
-    bytes: usize,
-    bound: usize,
+    now: Budgets,
+    bound: Budgets,
     /// What the room takes, as its floor charged it and as each growth granted.
     held: Room,
     /// Bytes a rows scan's copy of the dictionaries takes for a byte of room: its widest
@@ -95,26 +97,63 @@ struct DictionaryRoom {
     /// [`dictionary_copy_bytes`]: crate::tasks::scan::program::scanner::dictionary_copy_bytes
     copy: usize,
     /// The room asked of the host, and the failure a refusal fails the scan with.
-    asked: Option<(usize, Error)>,
+    asked: Option<(Budgets, Error)>,
 }
 
-impl DictionaryRoom {
-    fn new(bytes: usize, bound: usize, copy: usize) -> Self {
+impl ScannerRoom {
+    fn new(now: Budgets, bound: Budgets, copy: usize) -> Self {
         let mut room = Self {
-            bytes,
-            bound: bound.max(bytes),
+            now,
+            bound,
             held: Room::new(0),
             copy,
             asked: None,
         };
-        room.held = Room::new(room.charge(bytes));
+        room.held = Room::new(room.charge(now));
         room
     }
 
-    /// What a room of `bytes` takes: the scanner's dictionaries and the copy's growth.
-    fn charge(&self, bytes: usize) -> usize {
-        wcol_parquet::column::Dictionaries::bytes_for(bytes)
-            .saturating_add(bytes.saturating_mul(self.copy))
+    /// What `room` takes: the scanner's pages and dictionaries, and the copy's growth.
+    fn charge(&self, room: Budgets) -> usize {
+        room.page_bytes
+            .saturating_add(wcol_parquet::column::Dictionaries::bytes_for(
+                room.dictionary_bytes,
+            ))
+            .saturating_add(room.dictionary_bytes.saturating_mul(self.copy))
+    }
+
+    /// Whether a scan that failed with `error` asks its host for more room: for a page or a
+    /// dictionary past the scanner's free room, room for it beside the others held, if the
+    /// footer's bounds hold them. Any other failure fails the scan.
+    fn ask(&mut self, error: Error) -> bool {
+        let Error::Column(ColumnError { problem, .. }) = error else {
+            return false;
+        };
+        let now = self.now;
+        let (wanted, moved) = match problem {
+            Problem::PageTooLarge(TooLarge { page, held, .. }) => {
+                let page_bytes = held.saturating_add(page);
+                (Budgets { page_bytes, ..now }, now.page_bytes)
+            }
+            Problem::DictionaryTooLarge { needs, free } => {
+                let dictionary_bytes = (now.dictionary_bytes - free).saturating_add(needs);
+                (
+                    Budgets {
+                        dictionary_bytes,
+                        ..now
+                    },
+                    0,
+                )
+            }
+            _ => return false,
+        };
+        let within = wanted.page_bytes <= self.bound.page_bytes.max(now.page_bytes)
+            && wanted.dictionary_bytes <= self.bound.dictionary_bytes.max(now.dictionary_bytes);
+        if within {
+            self.held.ask_to_move(self.charge(wanted), moved);
+            self.asked = Some((wanted, error));
+        }
+        within
     }
 }
 
@@ -325,11 +364,15 @@ impl ParquetScan {
         let skipping = Skipping::new(&source.groups, &footer.columns, config.queued_row_groups);
         let all: Vec<usize> = (0..footer.columns.len()).collect();
         let bound = footer_budgets(&footer.footer, &all)
-            .map_err(|error| describe(error, &names, &footer.row_groups))?
-            .dictionary_bytes;
+            .map_err(|error| describe(error, &names, &footer.row_groups))?;
         let copy =
             dictionaries.copy_bytes(&footer.footer, 1) - dictionaries.copy_bytes(&footer.footer, 0);
-        let room = DictionaryRoom::new(config.dictionary_bytes, bound, copy);
+        let now = Budgets {
+            page_bytes: config.page_bytes,
+            dictionary_bytes: config.dictionary_bytes,
+            string_bytes: config.string_bytes,
+        };
+        let room = ScannerRoom::new(now, bound, copy);
         let scanner = Scanner::new(footer.footer, config)
             .map_err(|error| describe(error, &names, &footer.row_groups))?;
         Ok(Self {
@@ -359,7 +402,7 @@ impl ParquetScan {
             },
             skipping,
             reserved,
-            dictionaries: room,
+            room,
         })
     }
 
@@ -424,7 +467,7 @@ impl ParquetScan {
     /// Make at most one scanner step: tell it a finished read or the answer to its ask, and
     /// say what it needs. `views` holds a lent batch's columns.
     pub fn next<'s, 'v>(&'s mut self, views: &'v mut Vec<WcolColumn<'s>>) -> WcolResult<Next<'v>> {
-        if self.dictionaries.asked.is_some() {
+        if self.room.asked.is_some() {
             return Ok(Next::Grow);
         }
         let event = match self.finished.pop_front() {
@@ -494,31 +537,31 @@ impl ParquetScan {
                 }
             }
             Action::Done => Ok(Next::Done),
-            Action::Failed(error) => match ask(&mut self.dictionaries, error) {
+            Action::Failed(error) => match self.room.ask(error) {
                 true => Ok(Next::Grow),
                 false => Err(describe(error, &self.names, &self.lending.row_groups)),
             },
         }
     }
 
-    /// The growth the scan's dictionaries wait on the host for, encoded
+    /// The growth the scanner's pages or dictionaries wait on the host for, encoded
     /// ([`crate::transport::spill`]).
     pub fn growth(&self) -> Option<&[u8]> {
-        self.dictionaries.held.asking()
+        self.room.held.asking()
     }
 
-    /// The host granted the growth [`Self::growth`] asks for, and the scanner's dictionaries
-    /// grow by it, or refused it, which fails the scan as the dictionary's room did.
+    /// The host granted the growth [`Self::growth`] asks for, and the scanner's room grows by
+    /// it, or refused it, which fails the scan as the page or dictionary did.
     pub fn grown(&mut self, ok: bool) -> WcolResult<()> {
-        let (bytes, error) = (self.dictionaries.asked.take())
-            .ok_or("a dictionary growth answered with none asked for")?;
+        let (room, error) =
+            (self.room.asked.take()).ok_or("a scan's growth answered with none asked for")?;
         let describe = |error| describe(error, &self.names, &self.lending.row_groups);
-        self.dictionaries
+        self.room
             .held
             .answer(ok)
-            .map_err(|_| describe(error))?;
-        self.scanner.grow_dictionaries(bytes).map_err(describe)?;
-        self.dictionaries.bytes = bytes;
+            .map_err(|refused| describe(error).context(refused))?;
+        self.scanner.grow(room).map_err(describe)?;
+        self.room.now = room;
         Ok(())
     }
 
@@ -681,26 +724,6 @@ impl ParquetScan {
         self.ready.extend(unit);
         Ok(())
     }
-}
-
-/// Whether a scan that failed with `error` asks its host to grow its dictionaries' room: for
-/// a dictionary past the scanner's free room, room for it beside the row group's others, if
-/// the footer's bound holds them. Any other failure fails the scan.
-fn ask(room: &mut DictionaryRoom, error: Error) -> bool {
-    let Error::Column(ColumnError {
-        problem: Problem::DictionaryTooLarge { needs, free },
-        ..
-    }) = error
-    else {
-        return false;
-    };
-    let bytes = (room.bytes - free).saturating_add(needs);
-    if bytes > room.bound {
-        return false;
-    }
-    room.held.ask(room.charge(bytes));
-    room.asked = Some((bytes, error));
-    true
 }
 
 fn more(claims: Option<&Claims>) -> More {

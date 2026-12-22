@@ -2444,6 +2444,101 @@ fn a_group_key_over_a_reducers_edge_fails_and_one_that_fits_arrives_whole() {
     assert_long_keys(reducer_edge, r#","hashReducers":128"#, "KeyTooLong");
 }
 
+/// `sql` over `file` planned on `nodes` scans to run within `budget` bytes, and run in them on as
+/// many threads.
+fn run_within(
+    file: &[u8],
+    sql: &str,
+    nodes: u32,
+    budget: u64,
+) -> Result<(String, wcol::run_native::Memory), NativeError> {
+    use wcol::native_job::json_body as native_body;
+    let body = native_body("t", sql, 100, Some(budget), &serde_json::Map::new());
+    let request = PlanRequest {
+        max_nodes: nodes,
+        batch_rows: 32_768,
+        body: &body,
+        footers: vec![footer(file)],
+        min_bytes_per_node: Some(1),
+        hash_reducers: None,
+    };
+    let Ok(JobPlan::Json {
+        exec,
+        columns,
+        row_cap,
+        ..
+    }) = wcol::native_job::plan(&request)
+    else {
+        panic!("{sql}: expected json");
+    };
+    assert_eq!(scan_programs_in(&exec), nodes as usize);
+    let threads = Threads::new(nodes as usize);
+    let ran = run_native(&exec, &[Source::Memory(file)], threads, budget, |_| {
+        Vec::new()
+    })?;
+    let answer = result_json(&exec, &columns, &ran.sinks[0].out, row_cap).unwrap();
+    Ok((answer, ran.memory))
+}
+
+/// A page past its scan's room, a data page or a dictionary's, grows the room by a grant, up to
+/// the footer's bound, and the scan answers. Where the budget has no room for it, the run fails
+/// with what it lacked. Eight scans growing at once stay within the budget together.
+#[test]
+fn a_page_past_its_room_grows_by_a_grant_within_the_budget() {
+    let rows = 1 << 20;
+    let sum = |n: u64| n * (n - 1) / 2;
+    let groups = 1 << 19;
+    // `d` cycles through 4 values.
+    let cycled = 8 * (groups as u64 / 4) * 6;
+    let cases = [
+        // One page of 8 MiB, and a dictionary of as much.
+        (
+            big_fixture(rows),
+            "SELECT SUM(v) FROM t",
+            1,
+            sum(rows as u64),
+        ),
+        (
+            dictionary_fixture(rows),
+            "SELECT SUM(v) FROM t",
+            1,
+            3 * sum(rows as u64),
+        ),
+        // Eight pages of 4 MiB, a scan each.
+        (
+            many_groups_fixture(8, groups),
+            "SELECT SUM(d) FROM t",
+            8,
+            cycled,
+        ),
+    ];
+    for (file, sql, nodes, sum) in cases {
+        let (mut grew, mut refused) = (0, 0);
+        for mib in (8..=128).step_by(4) {
+            let budget = mib << 20;
+            match run_within(&file, sql, nodes, budget) {
+                Ok((answer, memory)) => {
+                    assert_eq!(json_rows(&answer, false), [format!("[{sum}]")], "{mib} MiB");
+                    assert!(memory.peak <= budget, "{mib} MiB: {memory:?}");
+                    grew += usize::from(memory.grants > 0);
+                }
+                Err(NativeError::OverBudget { .. }) => {}
+                Err(NativeError::Task { error, .. }) => {
+                    let why = error.as_str();
+                    assert_eq!(error.class(), ErrorClass::Refused, "{mib} MiB: {why}");
+                    assert!(
+                        why.contains("memory budget refused") && why.contains("TooLarge"),
+                        "{mib} MiB: {why}"
+                    );
+                    refused += 1;
+                }
+                Err(other) => panic!("{mib} MiB: {other:?}"),
+            }
+        }
+        assert!(grew > 0 && refused > 0, "{nodes} scans: {grew} {refused}");
+    }
+}
+
 /// `groups` row groups of `rows` rows, each holding every key: `d` cycles through 4 values and
 /// `p` through 7, so that the plan has a scan for each group.
 fn many_groups_fixture(groups: usize, rows: usize) -> Vec<u8> {

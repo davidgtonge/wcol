@@ -26,6 +26,7 @@ use support::Value;
 use support::{file, watchdog, Pages, Rng};
 use support::{DELTA_BYTE_ARRAY, DELTA_LENGTH_BYTE_ARRAY, PLAIN};
 use wcol_data::{Entries, WcolColumn};
+use wcol_parquet::arena::TooLarge;
 use wcol_parquet::column::{ColumnError, Problem};
 use wcol_parquet::encoding::Physical;
 use wcol_parquet::footer;
@@ -33,8 +34,8 @@ use wcol_parquet::footer::{Footer, Unsupported};
 use wcol_parquet::schedule::Op;
 use wcol_parquet::selection::GAP_WORDS;
 use wcol_parquet::{
-    bytes_for, footer_budgets, Action, Batch, ColumnRole, Config, Counters, Error, Event, Fusion,
-    Scanner, Setting,
+    bytes_for, footer_budgets, Action, Batch, Budgets, ColumnRole, Config, Counters, Error, Event,
+    Fusion, Scanner, Setting,
 };
 use wcol_predicate::{CmpOp, Literal, Predicate};
 
@@ -314,6 +315,33 @@ fn synthetic(rng: &mut Rng) -> (file::File, Config, Vec<usize>) {
     (file, config, order)
 }
 
+/// No rows yet of each of `planned`'s columns, in each of `file`'s row groups.
+fn no_rows(file: &file::File, planned: &[usize]) -> Vec<Vec<Rows>> {
+    let empty = |&c: &usize| rows::empty(file.footer.layout(c).unwrap().physical);
+    let group = |_| planned.iter().map(empty).collect();
+    file.row_groups.iter().map(group).collect()
+}
+
+/// `batch`'s rows after those `results` holds of its row group.
+fn append_batch(results: &mut [Vec<Rows>], batch: &Batch) {
+    for (k, ours) in results[batch.row_group].iter_mut().enumerate() {
+        rows::append(ours, batch.column(k, k as u32, 0));
+    }
+}
+
+/// `results`, a scan of `planned`'s columns of the `f`th file, are the rows it was written from.
+fn assert_written(f: usize, file: &file::File, planned: &[usize], results: &[Vec<Rows>]) {
+    for (g, group) in file.row_groups.iter().enumerate() {
+        for (k, &c) in planned.iter().enumerate() {
+            let physical = file.footer.layout(c).unwrap().physical;
+            let want = rows::expected(physical, &group.truths[c]);
+            if let Some(diff) = first_difference(&results[g][k], &want) {
+                panic!("file {f}, row group {g}, column {c}: {diff}");
+            }
+        }
+    }
+}
+
 #[test]
 fn synthetic_files_decode_to_what_was_written() {
     let _watchdog = watchdog();
@@ -322,12 +350,7 @@ fn synthetic_files_decode_to_what_was_written() {
     for f in 0..300 {
         let (file, config, order) = synthetic(&mut rng);
         let planned = config.columns.clone();
-        let physical = |c: usize| file.footer.layout(c).unwrap().physical;
-        let mut results: Vec<Vec<Rows>> = file
-            .row_groups
-            .iter()
-            .map(|_| planned.iter().map(|&c| rows::empty(physical(c))).collect())
-            .collect();
+        let mut results = no_rows(&file, &planned);
         let footer = file.footer.clone();
         scan(
             &file.bytes,
@@ -337,21 +360,10 @@ fn synthetic_files_decode_to_what_was_written() {
             &mut rng,
             &mut seen,
             false,
-            |batch| {
-                for (k, ours) in results[batch.row_group].iter_mut().enumerate() {
-                    rows::append(ours, batch.column(k, k as u32, 0));
-                }
-            },
+            |batch| append_batch(&mut results, batch),
         )
         .unwrap();
-        for (g, group) in file.row_groups.iter().enumerate() {
-            for (k, &c) in planned.iter().enumerate() {
-                let want = rows::expected(physical(c), &group.truths[c]);
-                if let Some(diff) = first_difference(&results[g][k], &want) {
-                    panic!("file {f}, row group {g}, column {c}: {diff}");
-                }
-            }
-        }
+        assert_written(f, &file, &planned, &results);
     }
     println!("{seen:?}");
     let Seen {
@@ -1092,16 +1104,17 @@ fn row_groups_given_wrongly_are_errors() {
     assert!(matches!(scanner.step(Event::NoMoreRowGroups), Action::Done));
 }
 
-/// Drive `scanner` over `file`'s one row group, reads completed at once, its batches' first
-/// column going to `out`, until it is done or fails. `given` says whether the row group has
-/// been given, so that a scan that goes on after a failure is not given it twice.
+/// Drive `scanner` over `file`, reads completed at once, each batch going to `to`, until it is
+/// done or fails. `groups` are the row groups it has yet to be given, so that a scan that goes
+/// on after a failure is not given one twice.
 fn drive(
     scanner: &mut Scanner,
     file: &file::File,
-    given: &mut bool,
-    out: &mut Rows,
+    groups: &mut impl Iterator<Item = usize>,
+    mut to: impl FnMut(&Batch),
 ) -> Result<(), Error> {
     let mut event = Event::Poll;
+    let mut group;
     loop {
         event = match scanner.step(event) {
             Action::Read { op, offset, len } => {
@@ -1109,13 +1122,15 @@ fn drive(
                 buf.copy_from_slice(&file.bytes[offset as usize..][..len]);
                 Event::Done(op)
             }
-            Action::NeedRowGroups { .. } if !*given => {
-                *given = true;
-                Event::RowGroups(&[0])
-            }
-            Action::NeedRowGroups { .. } => Event::NoMoreRowGroups,
+            Action::NeedRowGroups { .. } => match groups.next() {
+                Some(g) => {
+                    group = [g];
+                    Event::RowGroups(&group)
+                }
+                None => Event::NoMoreRowGroups,
+            },
             Action::Batch(batch) => {
-                rows::append(out, batch.column(0, 0, 0));
+                to(&batch);
                 Event::Poll
             }
             Action::Done => return Ok(()),
@@ -1126,7 +1141,7 @@ fn drive(
 }
 
 /// A dictionary too large for its room fails the scan before its page is taken, and the scan
-/// goes on from that page once the room grows ([`Scanner::grow_dictionaries`]). A dictionary
+/// goes on from that page once the room grows ([`Scanner::grow`]). A dictionary
 /// page that decompresses past the size its header gives, which the room was checked against,
 /// is malformed: growing the room leaves that failure as it is.
 #[test]
@@ -1170,15 +1185,20 @@ fn only_a_dictionary_refused_before_its_page_is_taken_goes_on_with_more_room() {
         needs: room,
         free: room - 1,
     };
+    let grown = |dictionary_bytes: usize| Budgets {
+        page_bytes: config.page_bytes,
+        dictionary_bytes,
+        string_bytes: config.string_bytes,
+    };
     // Refused, then given the room: every row, as written.
     let mut scanner = Scanner::new(file.footer.clone(), config.clone()).unwrap();
-    let (mut given, mut out) = (false, rows::empty(Physical::ByteArray));
-    let first = drive(&mut scanner, &file, &mut given, &mut out);
+    let (mut groups, mut results) = (0..1, no_rows(&file, &[0]));
+    let mut to = |batch: &Batch| append_batch(&mut results, batch);
+    let first = drive(&mut scanner, &file, &mut groups, &mut to);
     assert_eq!(first, refused(too_large));
-    scanner.grow_dictionaries(room).unwrap();
-    assert_eq!(drive(&mut scanner, &file, &mut given, &mut out), Ok(()));
-    let want = rows::expected(Physical::ByteArray, &truth);
-    assert_eq!(first_difference(&out, &want), None);
+    scanner.grow(grown(room)).unwrap();
+    assert_eq!(drive(&mut scanner, &file, &mut groups, &mut to), Ok(()));
+    assert_written(0, &file, &[0], &results);
     // The dictionary page's header says one byte less than it decompresses to, so its room
     // passes the check before the page is taken.
     let start = file.row_groups[0].starts[0] as usize;
@@ -1194,17 +1214,73 @@ fn only_a_dictionary_refused_before_its_page_is_taken_goes_on_with_more_room() {
     assert_eq!(short.len(), len, "the header keeps its length");
     let mut bad = file;
     bad.bytes[start..start + len].copy_from_slice(&short);
-    let mut scanner = Scanner::new(bad.footer.clone(), config).unwrap();
-    let (mut given, mut out) = (false, rows::empty(Physical::ByteArray));
+    let mut scanner = Scanner::new(bad.footer.clone(), config.clone()).unwrap();
     let malformed = Problem::Malformed(wcol_parquet::Malformed::PageSize);
-    let first = drive(&mut scanner, &bad, &mut given, &mut out);
+    let first = drive(&mut scanner, &bad, &mut (0..1), |_| {});
     assert_eq!(first, refused(malformed));
-    scanner.grow_dictionaries(2 * room).unwrap();
+    scanner.grow(grown(2 * room)).unwrap();
     let again = scanner.step(Event::Poll);
     assert!(
         matches!(again, Action::Failed(e) if Err(e) == first),
         "{again:?}"
     );
+}
+
+/// A page its room does not hold fails the scan before any of it is taken, wherever in its chunk
+/// it is, and the scan goes on from it once the room grows: a scan that opens with no room for
+/// pages or dictionaries, and is given what each refusal names, returns every row and never needs
+/// more than the footer's bounds.
+#[test]
+fn a_scan_given_the_room_each_refusal_names_returns_every_row() {
+    let _watchdog = watchdog();
+    let mut rng = Rng(43);
+    let (mut pages, mut dictionaries) = (0, 0);
+    for f in 0..300 {
+        let (file, config, order) = synthetic(&mut rng);
+        let planned = config.columns.clone();
+        let bound = footer_budgets(&file.footer, &planned).unwrap();
+        let mut room = Budgets {
+            page_bytes: 0,
+            dictionary_bytes: 0,
+            string_bytes: config.string_bytes,
+        };
+        let config = Config {
+            page_bytes: 0,
+            dictionary_bytes: 0,
+            ..config
+        };
+        let mut scanner = Scanner::new(file.footer.clone(), config).unwrap();
+        let (mut groups, mut results) = (order.iter().copied(), no_rows(&file, &planned));
+        while let Err(error) = drive(&mut scanner, &file, &mut groups, |batch| {
+            append_batch(&mut results, batch)
+        }) {
+            match error {
+                Error::Column(ColumnError {
+                    problem: Problem::PageTooLarge(TooLarge { page, held, arena }),
+                    ..
+                }) => {
+                    assert!(arena == room.page_bytes && held + page > arena, "{error:?}");
+                    room.page_bytes = held + page;
+                    pages += 1;
+                }
+                Error::Column(ColumnError {
+                    problem: Problem::DictionaryTooLarge { needs, free },
+                    ..
+                }) => {
+                    room.dictionary_bytes += needs - free;
+                    dictionaries += 1;
+                }
+                other => panic!("file {f}: {other:?}"),
+            }
+            scanner.grow(room).unwrap();
+        }
+        assert_written(f, &file, &planned, &results);
+        assert!(
+            room.page_bytes <= bound.page_bytes && room.dictionary_bytes <= bound.dictionary_bytes,
+            "file {f}: {room:?} past {bound:?}"
+        );
+    }
+    assert!(pages > 1000 && dictionaries > 300, "{pages} {dictionaries}");
 }
 
 /// A column's fused predicates keep exactly the rows that pass all of them, however its pages

@@ -761,21 +761,32 @@ impl Columns {
     /// Group `id`'s states as a row of [`agg::spans`] holds them: an empty one all zeros.
     pub(crate) fn row(&self, id: usize, out: &mut [u64]) {
         // Ids are below `u32::MAX` ([`crate::table::bytes_for`]).
-        self.put_rows(&[id as u32], 0, out);
+        self.put_rows(core::iter::once(id as u32), (self.starts(), 0), out);
     }
 
-    /// Groups `ids`' states into `out` as rows of `rw` words, row `k` group `ids[k]`'s as
-    /// [`Columns::row`] reads it: a column at a time, so each column's width is matched once and
-    /// its loop does no more than copy.
-    pub(crate) fn put_rows<W: Words + ?Sized>(&self, ids: &[u32], rw: usize, out: &mut W) {
+    /// Each aggregate's first word in a row.
+    pub(crate) fn starts(&self) -> &[usize] {
+        &self.layout.at
+    }
+
+    /// Groups `ids`' states into `out`, a row of `rw` words each: aggregate `a`'s words from
+    /// word `at[a]` of it, as [`Columns::row`] reads them. Words of no aggregate are left as
+    /// they are. A column at a time, so each column's width is matched once and its loop does no
+    /// more than copy.
+    pub(crate) fn put_rows<W: Words + ?Sized>(
+        &self,
+        ids: impl Iterator<Item = u32> + Clone,
+        (at, rw): (&[usize], usize),
+        out: &mut W,
+    ) {
         let s = &self.stores;
-        for (&place, &w) in self.layout.places.iter().zip(&self.layout.at) {
+        for (&place, &w) in self.layout.places.iter().zip(at) {
             let (count, value) = match place {
                 Place::Count(c) => (c, None),
                 Place::Int { count, value } => (count, Some(value)),
                 Place::Words(c) => {
                     let Store::Words(words) = &s[c] else { continue };
-                    for (k, &id) in ids.iter().enumerate() {
+                    for (k, id) in ids.clone().enumerate() {
                         let state = &words[at_words(id as usize)];
                         out.set(k * rw + w, state[0]);
                         out.set(k * rw + w + 1, state[1]);
@@ -784,13 +795,13 @@ impl Columns {
                 }
             };
             if let Store::Values(v) = &s[count] {
-                each!(v, v => for (k, &id) in ids.iter().enumerate() {
+                each!(v, v => for (k, id) in ids.clone().enumerate() {
                     out.set(k * rw + w, v[id as usize].get() as u64);
                 });
             }
             // A state with no values is all zeros: its count, just put, says which.
             if let Some(Store::Values(v)) = value.map(|c| &s[c]) {
-                each!(v, v => for (k, &id) in ids.iter().enumerate() {
+                each!(v, v => for (k, id) in ids.clone().enumerate() {
                     let at = k * rw + w;
                     let x = match out.get(at) {
                         0 => 0,

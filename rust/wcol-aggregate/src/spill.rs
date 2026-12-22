@@ -615,8 +615,7 @@ pub(crate) fn spill(
     let (ids, block) = (&ids[..groups], &mut ws.spill[at..at + room]);
     let mut fill = run::Fill::new(groups, key_bytes);
     let keys = run::keys_mut(block, shape, fill);
-    let each = ids.iter().map(|&id| id as usize);
-    let key_len = table.put_keys(each, keys.ends, keys.bytes, keys.hashes);
+    let key_len = table.put_keys(ids.iter().copied(), keys.ends, keys.bytes, keys.hashes);
     debug_assert_eq!(key_len, keys.bytes.len());
     if shape.sketches > 0 {
         for &id in ids {
@@ -1253,7 +1252,7 @@ pub(crate) fn send(r: &mut Reducer, next: usize) -> Result<(), Error> {
         output_done(r);
         return Ok(());
     }
-    let mut rows = table_rows(&r.table, &mut r.ws, r.emit_from.as_deref(), next..end);
+    let mut rows = table_rows(&r.table, &r.written_at, &mut r.ws, next..end);
     let (groups, bytes) = frame::fitting(r.config.written(), r.dims.payload, &mut rows);
     // An empty frame takes a group's row and sketches at their largest: only a key longer than a
     // frame holds does not fit it.
@@ -1308,13 +1307,6 @@ fn hold(aggs: &[Agg], g: &mut Group, hash: u64, row: &[u64], sketches: &[u8]) ->
     g.sketches.clear();
     agg::copy_held(aggs, &mut g.row, sketches, &mut g.sketches)
         .map_err(|_| Error::Internal("a row's sketches do not fit an empty group"))
-}
-
-/// `row`, an output row, padded to [`crate::Config::emit`] in `out`, as `from` maps its words.
-pub(crate) fn pad(from: &[Option<u32>], row: &[u64], out: &mut [u64]) {
-    for (word, from) in out.iter_mut().zip(from) {
-        *word = from.map_or(0, |at| row[at as usize]);
-    }
 }
 
 fn new_run(r: &mut Reducer) -> Run {

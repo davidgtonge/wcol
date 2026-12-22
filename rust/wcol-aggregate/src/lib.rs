@@ -62,6 +62,8 @@ pub mod table;
 mod testutil;
 pub mod text;
 
+use core::ops::Range;
+
 use agg::AggError;
 use arena::Arena;
 use columns::Widen;
@@ -75,7 +77,7 @@ pub use spill::{SpillStats, Volume};
 use stream::{
     Frame, FrameKind, StreamError, StreamState, StreamStatus, HEADER_BYTES, MAX_FRAME, MAX_PAYLOAD,
 };
-use table::{upsert, Batch, Consumed, GroupTable, Part};
+use table::{upsert, Batch, Consumed, GroupTable, Part, TableRows};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Config {
@@ -253,52 +255,7 @@ struct Partial<'a> {
     schema: &'a Schema,
     label: frame::Label,
     passed: u64,
-    groups: TableRows<'a>,
-}
-
-/// The table's groups `ids`, in id order: each row read out of the table's columns into `row`,
-/// and with [`Config::emit`] padded into `padded` as `from` maps its words.
-struct TableRows<'a> {
-    table: &'a GroupTable,
-    ids: core::ops::Range<usize>,
-    row: &'a mut [u64],
-    emit: Option<(&'a [Option<u32>], &'a mut [u64])>,
-}
-
-impl frame::Rows for TableRows<'_> {
-    fn count(&self) -> usize {
-        self.ids.len()
-    }
-
-    fn key(&self, i: usize) -> &[u8] {
-        self.table.key(self.ids.start + i)
-    }
-
-    fn hash(&self, i: usize) -> u64 {
-        self.table.hash(self.ids.start + i)
-    }
-
-    fn row(&mut self, i: usize, _words: usize) -> (&[u64], &[u8]) {
-        self.table.row(self.ids.start + i, self.row);
-        // Padding moves sketch slots as they are: they still point into the table's sketches.
-        match &mut self.emit {
-            Some((from, padded)) => {
-                spill::pad(from, self.row, padded);
-                (padded, self.table.sketches())
-            }
-            None => (self.row, self.table.sketches()),
-        }
-    }
-
-    fn put_rows(&mut self, words: usize, out: &mut [u8]) {
-        for i in 0..self.count() {
-            frame::put_words(self.row(i, words).0, &mut out[8 * words * i..]);
-        }
-    }
-
-    fn put_keys(&self, ends: &mut [u8], bytes: &mut [u8], hashes: &mut [u8]) -> usize {
-        self.table.put_keys(self.ids.clone(), ends, bytes, hashes)
-    }
+    groups: TableRows<'a, Range<u32>>,
 }
 
 impl<'a> OutputFrame<'a> {
@@ -585,8 +542,8 @@ pub struct Reducer {
     pending: Option<(Op, Io)>,
     next_op: u64,
     ws: Workspace,
-    /// With [`Config::emit`], each of its row words: the output row's word it takes, or none.
-    emit_from: Option<Box<[Option<u32>]>>,
+    /// Each of the output's aggregates' first word in a row of [`Config::written`].
+    written_at: Box<[usize]>,
     stats: ReduceStats,
     clock: Tick,
     step_at: Tick,
@@ -820,8 +777,8 @@ struct Workspace {
     /// The widths of the segment being read, then of the run being written: one byte a column
     /// ([`columns::Layout::put_state`]).
     widths: Box<[u8]>,
-    /// An output row padded to [`Config::emit`]. Empty without one.
-    padded: Box<[u64]>,
+    /// A row of [`Config::written`]: one an output frame is measured by, or is read from.
+    written: Box<[u64]>,
     /// The highest counts of the resident groups a rank cuts: [`Rank::keep`] of them, or none.
     top: Box<[u64]>,
 }
@@ -968,7 +925,7 @@ impl Reducer {
             record: filled(rw, 0)?,
             state: filled(8 * rw, 0)?,
             widths: filled(2 * s.columns().columns(), 0)?,
-            padded: filled(padded_words(&config), 0)?,
+            written: filled(config.written().row_words(), 0)?,
             top: filled(dims.rank.map_or(0, |rank| rank.keep), 0)?,
         };
         Ok(Self {
@@ -993,7 +950,7 @@ impl Reducer {
             pending: None,
             next_op: 0,
             ws,
-            emit_from: emit_from(&config)?,
+            written_at: written_at(&config)?,
             stats: ReduceStats::default(),
             clock: tick(),
             step_at: tick(),
@@ -1494,9 +1451,10 @@ fn bytes(config: &Config, d: &Dims, held: usize, growth: usize) -> Result<usize,
         (d.frame_rows, size_of::<u32>()),
         (mul(d.frame_rows, d.row_words)?, 8),
         (1, d.sink_sketches),
-        // `record` and `state`, `padded` and `emit_from`.
+        // `record` and `state`, `written` and `written_at`.
         (2, mul(d.row_words, 8)?),
-        (padded_words(config), 8 + size_of::<Option<u32>>()),
+        (config.written().row_words(), size_of::<u64>()),
+        (s.output().aggs().len(), size_of::<usize>()),
         (1, group_bytes(Some(held_key(d)), s)?),
         (1, group_bytes(d.folded_key, s)?),
         (1, Reducer::spill_bytes(config)?),
@@ -1643,31 +1601,16 @@ fn pads(out: &Schema, emit: &Emit) -> bool {
         && once
 }
 
-/// Words of an output row padded to [`Config::emit`]: none without one.
-fn padded_words(config: &Config) -> usize {
-    config
-        .emit
-        .as_ref()
-        .map_or(0, |emit| emit.schema.row_words())
-}
-
-/// Each row word of [`Config::emit`], the word of an output row it takes, or none for an
-/// aggregate the output lacks, which stays empty: zero words.
-fn emit_from(config: &Config) -> Result<Option<Box<[Option<u32>]>>, ConfigError> {
-    let Some(emit) = &config.emit else {
-        return Ok(None);
-    };
-    let out = config.schema.output();
-    let at: Vec<_> = agg::spans(out.aggs()).map(|(_, span)| span).collect();
-    let mut from = vec_with(emit.schema.row_words())?;
-    for (j, (_, span)) in agg::spans(emit.schema.aggs()).enumerate() {
-        match emit.at.iter().position(|&place| place == j) {
-            // Row words fit a `u32`: a row fits a frame.
-            Some(i) => from.extend(at[i].clone().map(|word| Some(word as u32))),
-            None => from.extend(span.map(|_| None)),
-        }
+/// Each of the output's aggregates' first word in a row of [`Config::written`]: its own, or
+/// its place's in [`Config::emit`].
+fn written_at(config: &Config) -> Result<Box<[usize]>, ConfigError> {
+    let mut at = vec_with(config.schema.output().aggs().len())?;
+    let starts = agg::spans(config.written().aggs()).map(|(_, span)| span.start);
+    match &config.emit {
+        None => at.extend(starts),
+        Some(emit) => at.extend(emit.at.iter().filter_map(|&j| starts.clone().nth(j))),
     }
-    Ok(Some(from.into_boxed_slice()))
+    Ok(at.into_boxed_slice())
 }
 
 /// Lend `stream` the host's next `len` bytes, from `origin`, at the start of `buf`, then step
@@ -2162,28 +2105,29 @@ fn close(r: &mut Reducer) {
 
 /// The table's groups `ids` as a Partial frame, labelled as every output is. The first frame
 /// sent carries every input's passed rows; later frames carry none.
-fn sent(r: &mut Reducer, ids: core::ops::Range<usize>) -> Partial<'_> {
+fn sent(r: &mut Reducer, ids: Range<usize>) -> Partial<'_> {
     Partial {
         schema: r.config.written(),
         label: r.dims.label,
         passed: if r.frame_sent { 0 } else { r.passed_rows },
-        groups: table_rows(&r.table, &mut r.ws, r.emit_from.as_deref(), ids),
+        groups: table_rows(&r.table, &r.written_at, &mut r.ws, ids),
     }
 }
 
-/// `table`'s groups `ids`, read through the workspace's row, and padded row as `emit_from` maps
-/// its words.
+/// `table`'s groups `ids`, as rows of [`Config::written`], which have its aggregates `at` these
+/// words ([`Reducer::written_at`]).
 pub(crate) fn table_rows<'a>(
     table: &'a GroupTable,
+    at: &'a [usize],
     ws: &'a mut Workspace,
-    emit_from: Option<&'a [Option<u32>]>,
-    ids: core::ops::Range<usize>,
-) -> TableRows<'a> {
+    ids: Range<usize>,
+) -> TableRows<'a, Range<u32>> {
     TableRows {
         table,
-        ids,
-        row: &mut ws.record,
-        emit: emit_from.map(|from| (from, &mut ws.padded[..])),
+        // Ids are below `u32::MAX` ([`table::bytes_for`]).
+        ids: ids.start as u32..ids.end as u32,
+        at,
+        row: &mut ws.written,
     }
 }
 

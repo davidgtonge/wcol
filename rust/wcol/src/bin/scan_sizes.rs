@@ -139,6 +139,7 @@ fn main() {
         window: config.fetch_depth as u32,
         read_bytes: config.max_request_bytes,
         gap_bytes: config.max_gap_bytes,
+        buffers: 1,
     };
     let limit = SCAN_BYTES_LIMIT as f64 / MIB;
     println!(

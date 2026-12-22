@@ -202,6 +202,7 @@ fn output_bytes(output: &ScanOutput) -> usize {
                             .map(literals_bytes)
                             .sum::<usize>()
                 }
+                RowSend::Hash { keys, .. } => vec_bytes(keys),
                 RowSend::Parquet {
                     partition_columns, ..
                 } => vec_bytes(partition_columns),
@@ -322,6 +323,9 @@ pub enum RowSend {
         keys: Vec<SortKey>,
         splits: Vec<Vec<Literal>>,
     },
+    /// Row frames to `partitions` tasks, one port each: a row goes to the partition its key of
+    /// columns `keys` hashes to, as the aggregate's exchange sends that key's group.
+    Hash { keys: Vec<u32>, partitions: u32 },
     /// Parquet written here, on port 0. Non-empty `partition_columns` writes a file per value.
     Parquet {
         row_group_rows: u32,
@@ -495,7 +499,7 @@ fn decode_combine(cur: &mut &[u8]) -> Result<Combine, LogicalWireError> {
     })
 }
 
-fn encode_output(output: &ScanOutput, out: &mut Vec<u8>) {
+pub(crate) fn encode_output(output: &ScanOutput, out: &mut Vec<u8>) {
     match output {
         ScanOutput::Combine(combines) if combines.len() == 1 => {
             out.push(0);
@@ -537,6 +541,11 @@ fn encode_output(output: &ScanOutput, out: &mut Vec<u8>) {
                     push_u32(out, *row_group_rows);
                     push_u32_list(out, partition_columns);
                 }
+                RowSend::Hash { keys, partitions } => {
+                    out.push(4);
+                    push_u32_list(out, keys);
+                    push_u32(out, *partitions);
+                }
                 #[cfg(feature = "kmeans")]
                 RowSend::Resident(config) => {
                     out.push(3);
@@ -550,7 +559,7 @@ fn encode_output(output: &ScanOutput, out: &mut Vec<u8>) {
     }
 }
 
-fn decode_output(cur: &mut &[u8]) -> Result<ScanOutput, LogicalWireError> {
+pub(crate) fn decode_output(cur: &mut &[u8]) -> Result<ScanOutput, LogicalWireError> {
     Ok(match read_u8(cur)? {
         0 => ScanOutput::Combine(vec![decode_combine(cur)?]),
         2 => {
@@ -583,6 +592,10 @@ fn decode_output(cur: &mut &[u8]) -> Result<ScanOutput, LogicalWireError> {
                 2 => RowSend::Parquet {
                     row_group_rows: read_u32(cur)?,
                     partition_columns: read_list(cur, read_u32)?,
+                },
+                4 => RowSend::Hash {
+                    keys: read_list(cur, read_u32)?,
+                    partitions: read_u32(cur)?,
                 },
                 #[cfg(feature = "kmeans")]
                 3 => RowSend::Resident(crate::kernels::kmeans::KMeansConfig {

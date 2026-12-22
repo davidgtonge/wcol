@@ -227,18 +227,6 @@ impl Schema {
         &self.packing
     }
 
-    /// How the keys a reducer of this schema outputs are held until a frame stores them: as
-    /// its table stores them, or, for pairs, as their group parts lie in the pairs' stored keys
-    /// ([`Schema::pair_group`]). Packed pairs pack their group parts as the output schema's
-    /// tables pack its keys: the same parts, proven alike ([`Schema::with_proofs`]).
-    pub fn output_packing(&self) -> &Packing {
-        match (&self.keys, &self.packing) {
-            (Keys::Groups(_), _) => &self.packing,
-            (Keys::Pairs { output, .. }, Packing::Fixed(_)) => output.packing(),
-            (Keys::Pairs { .. }, Packing::Canonical) => &CANONICAL,
-        }
-    }
-
     /// Canonical keys when some part is a string; otherwise each segment's mask and numeric
     /// parts at the widths [`Schema::proofs`] gives.
     fn packing_of(&self) -> Packing {
@@ -325,8 +313,9 @@ impl Schema {
     }
 
     /// For pairs, of a pair's key as the tables store it: the length of its group part, which
-    /// is its group's key as [`Schema::output_packing`] holds it, and whether its value is
-    /// present (not NULL). Read where they lie: a packed pair is not unpacked.
+    /// is its group's key, packed as [`Schema::output`] packs it when the pair is packed, and
+    /// canonical when it is not; and whether its value is present (not NULL). Read where they
+    /// lie: a packed pair is not unpacked.
     pub(crate) fn pair_group(&self, stored: &[u8]) -> Option<(usize, bool)> {
         let Keys::Pairs { output, .. } = &self.keys else {
             return None;
@@ -524,12 +513,6 @@ pub fn canonical_key_hash(schema: &Schema, key: &[u8]) -> u64 {
 /// key's, otherwise.
 pub(crate) fn group_hash(schema: &Schema, key: &[u8]) -> u64 {
     fold(schema, schema.packing(), key, 1).finish()
-}
-
-/// The hash of a group folded from pairs of `schema`, its key held as
-/// [`Schema::output_packing`] says: the [`group_hash`] of its pairs.
-pub(crate) fn folded_key_hash(schema: &Schema, key: &[u8]) -> u64 {
-    fold(schema.output(), schema.output_packing(), key, 2).finish()
 }
 
 /// The fold of `key`'s first `segments` segments, `key` stored as `packing` says.

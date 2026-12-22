@@ -1,0 +1,545 @@
+//! A task's output stage (`ScanOutput`): what it makes of the rows it keeps, batch by batch,
+//! with their selection words. A combine of partial aggregates partitioned over its ports, or
+//! the program's columns of the rows, or a top-k of them, sent through a [`RowSink`]. The scan
+//! task and the join task both end in it: each lends it a batch, which it may stop in, for room
+//! or a full port, and go on in when lent the same batch again.
+
+use std::mem;
+
+use crate::kernels::compute::Computing;
+use crate::kernels::project::ProjectOp;
+use crate::kernels::sort::RowSortKey;
+use crate::kernels::topk::{Offered, TopKOp};
+use crate::tasks::reduce::Unsupported;
+use crate::tasks::row_sink::RowSink;
+use crate::tasks::scan::combine::CombineOutput;
+use crate::tasks::scan::program::{Combine, Rows, ScanOutput};
+use crate::tasks::scan::task::{rows_bytes, Written};
+use crate::tasks::scan::timings::Timings;
+use crate::transport::spill::Room;
+use wcol_data::catalog::CatalogColumn;
+use wcol_data::error::{WcolError, WcolResult};
+use wcol_data::{emptied_views, OwnedWcolBatch, WcolBatch, WcolColumn};
+use wcol_predicate::{CmpOp, Literal, Predicate};
+
+/// Each output is boxed: they differ in size by more than clippy's `large_enum_variant` allows,
+/// whichever is larger.
+pub(crate) enum Output {
+    Rows(Box<RowOutput>),
+    Combine(Box<Combines>),
+}
+
+/// Sequential computations on one lent batch. Decode and filter run once; each computation
+/// consumes the same columns and selection. Backpressure keeps the batch and resumes the
+/// active computation without repeating work the others have already done.
+pub(crate) struct Combines {
+    items: Vec<CombineOutput>,
+    /// Computation currently consuming the lent batch.
+    active: usize,
+    /// The planned column the smallest groups' bound filters in the scanner: their first key
+    /// part's, when one computation wants only its smallest groups.
+    bounded: Option<u32>,
+}
+
+/// `Rows`: the program's columns of each batch's selected rows, or the top-k of them, sent
+/// where the program says.
+pub(crate) struct RowOutput {
+    columns: ProjectOp,
+    pub(crate) top_k: Option<TopKOp>,
+    /// What the rows it holds may take past their floor, which grows as its host grants it: a
+    /// top-k's kept rows, or else the text of the batch it copies.
+    pub(crate) room: Room,
+    /// The row of the lent batch it stopped at for room, which it goes on from there: a top-k
+    /// offers it next, and a copy, which takes the batch whole, starts it again.
+    stopped: Option<usize>,
+    /// The planned column the top-k's bound filters in the scanner.
+    bounded: Option<u32>,
+    pub(crate) sink: RowSink,
+    /// Room for the program's columns of each batch, as its task's for the batch's.
+    pub(crate) views: Vec<WcolColumn<'static>>,
+}
+
+/// The room a top-k of `n` rows of `columns` columns starts with, in its task's floor: the
+/// rows with no strings, each a batch of its own, kept and copied once at the end. A top-k
+/// whose rows need more asks its host as it keeps them ([`Offered::Needs`]).
+pub(crate) fn top_k_room(n: usize, columns: usize) -> Option<usize> {
+    rows_bytes(n, n, columns)?.checked_mul(2)
+}
+
+/// `f` of `batch` with the columns `computing` last filled for it: of `batch` itself when the
+/// task computes none, so it pays one check a batch.
+pub(crate) fn with_computed<T>(
+    batch: &WcolBatch<'_>,
+    computing: &mut Option<Box<Computing>>,
+    f: impl FnOnce(&WcolBatch<'_>) -> WcolResult<T>,
+) -> WcolResult<T> {
+    match computing {
+        None => f(batch),
+        Some(computing) => computing.with(batch, f),
+    }
+}
+
+impl Output {
+    /// Open `output` over `catalog`'s columns, its frames at most `slot_bytes`, its batches at
+    /// most `batch_rows` rows: a rows output's text has `string_bytes` of room before it asks
+    /// for more. `bounded`: the planned column a bound on its first key filters in a scanner.
+    pub(crate) fn open(
+        output: &ScanOutput,
+        catalog: &[CatalogColumn],
+        slot_bytes: usize,
+        batch_rows: usize,
+        string_bytes: usize,
+        bounded: Option<u32>,
+    ) -> Result<Self, OpenError> {
+        Ok(match output {
+            ScanOutput::Rows(rows) => Self::Rows(Box::new(
+                RowOutput::open(rows, catalog, slot_bytes, string_bytes, bounded)
+                    .map_err(OpenError::Rows)?,
+            )),
+            ScanOutput::Combine(combines) => {
+                let mut open = Combines::open(combines, catalog, slot_bytes, batch_rows)
+                    .map_err(OpenError::Combine)?;
+                open.bounded = bounded;
+                Self::Combine(Box::new(open))
+            }
+        })
+    }
+
+    pub(crate) fn pending_port(&self) -> Option<u32> {
+        match self {
+            Output::Rows(rows) => rows.sink.pending_port(),
+            Output::Combine(combines) => combines.pending_port(),
+        }
+    }
+
+    /// The growth it waits on its host for, encoded: room for the rows a rows output holds.
+    pub(crate) fn growing(&self) -> Option<&[u8]> {
+        match self {
+            Output::Rows(rows) => rows.growing(),
+            Output::Combine(_) => None,
+        }
+    }
+
+    /// The host granted the growth it asked for, or refused it, which fails its task.
+    pub(crate) fn grown(&mut self, ok: bool) -> WcolResult<()> {
+        match self {
+            Output::Rows(rows) => Ok(rows.room.answer(ok)?),
+            Output::Combine(_) => Err("a growth answered with none asked for".into()),
+        }
+    }
+
+    /// Whether it stopped in the lent batch, and goes on in it ([`Self::resume`]).
+    pub(crate) fn holding(&self) -> bool {
+        match self {
+            Output::Rows(rows) => rows.holding(),
+            Output::Combine(combines) => combines.holding(),
+        }
+    }
+
+    /// Take `batch`'s rows that `selected` keeps (mask words; all without).
+    pub(crate) fn take(
+        &mut self,
+        batch: &WcolBatch<'_>,
+        selected: Option<&[u32]>,
+    ) -> WcolResult<()> {
+        match self {
+            Output::Rows(rows) => rows.take(batch, selected),
+            Output::Combine(combines) => combines.begin(batch, selected),
+        }
+    }
+
+    /// Go on in `batch`, the one it stopped in, by the same `selected` as it took it.
+    pub(crate) fn resume(
+        &mut self,
+        batch: &WcolBatch<'_>,
+        selected: Option<&[u32]>,
+    ) -> WcolResult<()> {
+        match self {
+            Output::Rows(rows) => rows.offer(batch, selected),
+            Output::Combine(combines) => combines.feed(batch, selected),
+        }
+    }
+
+    /// Whether writing `port` reads the lent batch's rows where they lie: a combine's
+    /// forwarded rows.
+    pub(crate) fn needs_rows(&mut self, port: u32) -> bool {
+        match self {
+            Output::Rows(_) => false,
+            Output::Combine(combines) => combines.needs_rows(port),
+        }
+    }
+
+    /// Write what waits for `port` into `out`; `batch` is the lent batch, where
+    /// [`Self::needs_rows`].
+    pub(crate) fn write(
+        &mut self,
+        port: u32,
+        out: &mut [u8],
+        batch: Option<&WcolBatch<'_>>,
+    ) -> WcolResult<Written> {
+        match self {
+            Output::Rows(rows) => rows.sink.write(port, out).map(Written::Bytes),
+            Output::Combine(combines) => combines.write(port, out, batch),
+        }
+    }
+
+    pub(crate) fn end(&mut self) -> WcolResult<()> {
+        match self {
+            Output::Rows(rows) => rows.end(),
+            Output::Combine(combines) => {
+                combines.end();
+                Ok(())
+            }
+        }
+    }
+
+    /// Close the frames a combine left open for more forwarded rows.
+    pub(crate) fn close(&mut self) {
+        match self {
+            Output::Rows(_) => {}
+            Output::Combine(combines) => combines.close(),
+        }
+    }
+
+    pub(crate) fn bound(&self) -> Option<Predicate> {
+        match self {
+            Output::Rows(rows) => rows.bound(),
+            Output::Combine(combines) => combines.bound(),
+        }
+    }
+
+    /// The output ports it writes: one, one per range or partition; none for a resident
+    /// k-means.
+    pub(crate) fn ports(&self) -> u32 {
+        match self {
+            Output::Rows(rows) => rows.sink.ports(),
+            Output::Combine(combines) => combines.ports(),
+        }
+    }
+
+    /// Combiner traffic: empty when it sends rows rather than frames.
+    pub(crate) fn combine_stats(&self) -> wcol_aggregate::CombineStats {
+        match self {
+            Output::Rows(_) => wcol_aggregate::CombineStats::default(),
+            Output::Combine(combines) => combines.stats(),
+        }
+    }
+
+    /// Its combines' keying: empty when it sends rows rather than frames.
+    pub(crate) fn keying_stats(&self) -> crate::tasks::scan::KeyingStats {
+        match self {
+            Output::Rows(_) => crate::tasks::scan::KeyingStats::default(),
+            Output::Combine(combines) => combines.keying_stats(),
+        }
+    }
+
+    /// Its combines' timings; `None` when it sends rows, which its task times as its build.
+    pub(crate) fn combine_timings(&self) -> Option<Timings> {
+        match self {
+            Output::Rows(_) => None,
+            Output::Combine(combines) => Some(combines.timings()),
+        }
+    }
+}
+
+/// Why an output cannot open: its combine, or its rows' top-k or sink.
+#[derive(Debug)]
+pub(crate) enum OpenError {
+    Combine(Unsupported),
+    Rows(WcolError),
+}
+
+#[cfg(feature = "kmeans")]
+impl Output {
+    /// The k-means its rows load into (`RowSend::Resident`).
+    pub(crate) fn resident(&self) -> Option<&crate::tasks::iterative::ResidentExec> {
+        match self {
+            Output::Rows(rows) => rows.sink.resident(),
+            Output::Combine(_) => None,
+        }
+    }
+
+    pub(crate) fn resident_mut(&mut self) -> Option<&mut crate::tasks::iterative::ResidentExec> {
+        match self {
+            Output::Rows(rows) => rows.sink.resident_mut(),
+            Output::Combine(_) => None,
+        }
+    }
+}
+
+impl Combines {
+    pub(crate) fn open(
+        combines: &[Combine],
+        catalog: &[CatalogColumn],
+        slot_bytes: usize,
+        batch_rows: usize,
+    ) -> Result<Self, Unsupported> {
+        if combines.is_empty() {
+            return Err(Unsupported::Invalid(
+                "a scan combine has no computations".into(),
+            ));
+        }
+        let mut items = Vec::with_capacity(combines.len());
+        let mut base = 0u32;
+        for combine in combines {
+            let mut item = CombineOutput::open(combine, catalog, slot_bytes, batch_rows)?;
+            item.set_port_base(base);
+            base += combine.partitions;
+            items.push(item);
+        }
+        Ok(Self {
+            items,
+            active: 0,
+            bounded: None,
+        })
+    }
+
+    /// The smallest groups' bound on their first key part, for the scanner to drop the rows
+    /// past it ([`super::combine::Least`]).
+    fn bound(&self) -> Option<Predicate> {
+        let value = self.items.first()?.least()?.bound()?;
+        Some(Predicate::Compare {
+            column: self.bounded?,
+            op: CmpOp::LtEq,
+            value: Literal::Int(value),
+        })
+    }
+
+    /// Whether the current batch is still lent: `items[active]` stopped in it, and it and the
+    /// computations after it have rows of it left. [`Self::feed`] leaves the first that stops
+    /// active.
+    pub(crate) fn holding(&self) -> bool {
+        self.items
+            .get(self.active)
+            .is_some_and(CombineOutput::resuming)
+    }
+
+    pub(crate) fn pending_port(&self) -> Option<u32> {
+        self.items.iter().find_map(CombineOutput::pending_port)
+    }
+
+    pub(crate) fn ports(&self) -> u32 {
+        self.items.iter().map(CombineOutput::ports).sum()
+    }
+
+    fn item(&mut self, port: u32) -> Result<&mut CombineOutput, String> {
+        self.items
+            .iter_mut()
+            .find(|item| (item.port_base()..item.port_base() + item.ports()).contains(&port))
+            .ok_or_else(|| format!("no computation writes port {port}"))
+    }
+
+    fn needs_rows(&mut self, port: u32) -> bool {
+        self.item(port).is_ok_and(|item| item.needs_rows())
+    }
+
+    pub(crate) fn write(
+        &mut self,
+        port: u32,
+        out: &mut [u8],
+        batch: Option<&WcolBatch<'_>>,
+    ) -> WcolResult<Written> {
+        self.item(port)?.write(port, out, batch)
+    }
+
+    pub(crate) fn end(&mut self) {
+        for item in &mut self.items {
+            item.end();
+        }
+    }
+
+    fn close(&mut self) {
+        for item in &mut self.items {
+            item.close();
+        }
+    }
+
+    fn stats(&self) -> wcol_aggregate::CombineStats {
+        let mut stats = wcol_aggregate::CombineStats::default();
+        for item in &self.items {
+            stats.absorb(item.stats());
+        }
+        stats
+    }
+
+    fn keying_stats(&self) -> crate::tasks::scan::KeyingStats {
+        let mut stats = crate::tasks::scan::KeyingStats::default();
+        for item in &self.items {
+            stats.absorb(item.keying_stats());
+        }
+        stats
+    }
+
+    fn timings(&self) -> Timings {
+        let mut timings = Timings::default();
+        for item in &self.items {
+            timings.absorb(item.timings());
+        }
+        timings
+    }
+
+    /// Feed `batch`'s rows that `words` selects (mask words; all without) to every computation.
+    pub(crate) fn begin(&mut self, batch: &WcolBatch<'_>, words: Option<&[u32]>) -> WcolResult<()> {
+        self.active = 0;
+        self.feed(batch, words)
+    }
+
+    /// Feed `batch`, by the same `words` as it began with, to `items[active]` and those after.
+    pub(crate) fn feed(&mut self, batch: &WcolBatch<'_>, words: Option<&[u32]>) -> WcolResult<()> {
+        let passed = match words {
+            None => batch.row_count as u64,
+            Some(w) => w.iter().map(|word| u64::from(word.count_ones())).sum(),
+        };
+        loop {
+            let item = &mut self.items[self.active];
+            if item.resuming() {
+                item.resume(batch)?;
+            } else {
+                item.take_words(batch, words, passed)?;
+            }
+            if item.resuming() {
+                return Ok(());
+            }
+            if self.active + 1 >= self.items.len() {
+                self.active = 0;
+                return Ok(());
+            }
+            self.active += 1;
+        }
+    }
+}
+
+impl RowOutput {
+    /// Open `rows`, its frames at most `slot_bytes`; a batch's text has `string_bytes` of room
+    /// before it asks for more, as its floor counts.
+    pub(crate) fn open(
+        rows: &Rows,
+        catalog: &[CatalogColumn],
+        slot_bytes: usize,
+        string_bytes: usize,
+        bounded: Option<u32>,
+    ) -> WcolResult<Self> {
+        let columns = ProjectOp::from_columns(rows.columns.clone())?;
+        let (top_k, room) = match &rows.top_k {
+            None => (None, string_bytes),
+            Some(top) => {
+                let keys = top
+                    .keys
+                    .iter()
+                    .map(RowSortKey::of)
+                    .collect::<Result<Vec<_>, _>>()?;
+                let n = usize::try_from(top.n)
+                    .map_err(|_| WcolError::from(format!("top-k {} does not fit", top.n)))?;
+                let room = top_k_room(n, rows.columns.len())
+                    .ok_or_else(|| WcolError::from(format!("top-k {n} does not fit")))?;
+                (Some(TopKOp::new(keys, n)), room)
+            }
+        };
+        let sink = RowSink::open(&rows.send, &rows.columns, catalog, slot_bytes)?;
+        Ok(Self {
+            columns,
+            top_k,
+            room: Room::new(room),
+            stopped: None,
+            bounded,
+            sink,
+            views: Vec::new(),
+        })
+    }
+
+    /// The growth it waits for, encoded.
+    pub(crate) fn growing(&self) -> Option<&[u8]> {
+        self.room.asking()
+    }
+
+    /// Whether it stopped in the lent batch for room, and goes on in it.
+    pub(crate) fn holding(&self) -> bool {
+        self.stopped.is_some()
+    }
+
+    /// The top-k's bound on its planned column, for the scanner to drop the rows that fail it.
+    fn bound(&self) -> Option<Predicate> {
+        let column = self.bounded?;
+        let mut bound = self.top_k.as_ref()?.bound()?;
+        bound.set_column(column);
+        Some(bound)
+    }
+
+    /// The program's columns of `batch`'s rows that `selected` keeps (mask words; all
+    /// without): to the top-k, which copies those it keeps, or copied once and queued as
+    /// frames.
+    pub(crate) fn take(
+        &mut self,
+        batch: &WcolBatch<'_>,
+        selected: Option<&[u32]>,
+    ) -> WcolResult<()> {
+        self.offer_from(batch, selected, 0)
+    }
+
+    /// Go on in `batch`, where it stopped in it for room, by the same `selected` as it took the
+    /// batch.
+    pub(crate) fn offer(
+        &mut self,
+        batch: &WcolBatch<'_>,
+        selected: Option<&[u32]>,
+    ) -> WcolResult<()> {
+        let from = self.stopped.take().ok_or("no batch to go on in")?;
+        self.offer_from(batch, selected, from)
+    }
+
+    /// Take `batch`'s rows that `selected` keeps from row `from`, or stop there, asking its
+    /// host for room: a top-k where a row it keeps needs more than it has, and a copy before
+    /// it copies text its room cannot hold ([`OwnedWcolBatch::text_bytes`], as many times
+    /// over as its sink holds it, [`RowSink::text_copies`]).
+    fn offer_from(
+        &mut self,
+        batch: &WcolBatch<'_>,
+        selected: Option<&[u32]>,
+        from: usize,
+    ) -> WcolResult<()> {
+        let (top_k, room) = (&mut self.top_k, self.room.bytes());
+        let copies = self.sink.text_copies();
+        let mut columns = emptied_views(mem::take(&mut self.views));
+        let offered = self
+            .columns
+            .select(batch, &mut columns)
+            .and_then(|view| match top_k {
+                Some(op) => op
+                    .push_batch(&view, selected, room, from)
+                    .map(|offered| (offered, None)),
+                None => match OwnedWcolBatch::text_bytes(&view, selected).saturating_mul(copies) {
+                    bytes if bytes > room => Ok((Offered::Needs { bytes, row: 0 }, None)),
+                    _ => OwnedWcolBatch::from_view(&view, selected)
+                        .map(|rows| (Offered::All, Some(rows))),
+                },
+            });
+        self.views = emptied_views(columns);
+        let (offered, copied) = offered?;
+        if let Offered::Needs { bytes, row } = offered {
+            self.room.ask(bytes);
+            self.stopped = Some(row);
+        }
+        copied.map_or(Ok(()), |rows| self.send(rows))
+    }
+
+    /// The top-k's rows, if any, then the end of every stream.
+    fn end(&mut self) -> WcolResult<()> {
+        if let Some(batch) = self
+            .top_k
+            .as_mut()
+            .map(TopKOp::finish)
+            .transpose()?
+            .flatten()
+        {
+            self.send(batch)?;
+        }
+        self.sink.end()
+    }
+
+    fn send(&mut self, batch: OwnedWcolBatch) -> WcolResult<()> {
+        if batch.row_count() == 0 {
+            return Ok(());
+        }
+        self.sink.push(batch)
+    }
+}

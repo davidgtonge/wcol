@@ -10,17 +10,16 @@ use super::inline::{grouped, has_window};
 use super::lower::same_name;
 use super::split::{is_alias, nest, Parts};
 use super::walk::children_mut;
-use super::{Expr, Ident, PResult, SelectItem, Written};
+use super::{Expr, Ident, Names, PResult, SelectItem, Written};
 
-/// Names of the windows a lift adds to the query it nests, which SQL cannot write.
-const WINDOWS: [&str; 8] = ["#w0", "#w1", "#w2", "#w3", "#w4", "#w5", "#w6", "#w7"];
-
-/// `query`, its windows lifted out of its expressions; `close` numbers the query it nests.
+/// `query`, its windows lifted out of its expressions, each named `#w0`, `#w1`... in `names`;
+/// `close` numbers the query it nests.
 pub(super) fn lift<'a>(
     query: Written<'a>,
+    names: &'a Names,
     mut close: impl FnMut() -> PResult<usize>,
 ) -> PResult<Written<'a>> {
-    match lift_windows(&query) {
+    match lift_windows(&query, names) {
         Some(parts) => nest(query, parts, &mut close),
         None => Ok(query),
     }
@@ -29,7 +28,7 @@ pub(super) fn lift<'a>(
 /// `query`'s windows and each column its expressions read, and the query over them that
 /// computes its SELECT list and ORDER BY, which read them by name. `None` where no window
 /// stands inside an expression, which the planner computes as written.
-fn lift_windows<'a>(query: &Written<'a>) -> Option<Parts<'a>> {
+fn lift_windows<'a>(query: &Written<'a>, names: &'a Names) -> Option<Parts<'a>> {
     let inside = |expr: &Expr<'_>| has_window(expr) && !matches!(expr, Expr::Window(_));
     let selected = |expr: &Expr<'_>| query.select.iter().any(|item| item.expr == *expr);
     let in_select = query.select.iter().any(|item| inside(&item.expr));
@@ -47,11 +46,11 @@ fn lift_windows<'a>(query: &Written<'a>) -> Option<Parts<'a>> {
     let mut inner = Vec::new();
     let mut outer = query.select.clone();
     for item in &mut outer {
-        lift_reads(&mut item.expr, &mut inner)?;
+        lift_reads(&mut item.expr, &mut inner, names)?;
     }
     let mut order = query.order_by.clone();
     for item in (order.iter_mut()).filter(|item| !is_alias(&item.expr, &query.select)) {
-        lift_reads(&mut item.expr, &mut inner)?;
+        lift_reads(&mut item.expr, &mut inner, names)?;
     }
     Some(Parts {
         inner,
@@ -61,14 +60,21 @@ fn lift_windows<'a>(query: &Written<'a>) -> Option<Parts<'a>> {
 }
 
 /// `expr` over `inner`: each window and column it reads an item of `inner`, read by name.
-fn lift_reads<'a>(expr: &mut Expr<'a>, inner: &mut Vec<SelectItem<'a>>) -> Option<()> {
+fn lift_reads<'a>(
+    expr: &mut Expr<'a>,
+    inner: &mut Vec<SelectItem<'a>>,
+    names: &'a Names,
+) -> Option<()> {
     let name = match expr {
         Expr::Ident(name) | Expr::Qualified { column: name, .. } => *name,
         Expr::Window(_) => {
             let lifted = inner.iter().filter(|item| has_window(&item.expr)).count();
-            Ident(WINDOWS.get(lifted)?)
+            names.add(format!("#w{lifted}"))
         }
-        _ => return (children_mut(expr).into_iter()).try_for_each(|part| lift_reads(part, inner)),
+        _ => {
+            return (children_mut(expr).into_iter())
+                .try_for_each(|part| lift_reads(part, inner, names))
+        }
     };
     *expr = Expr::Ident(column(expr, name, inner)?);
     Some(())

@@ -21,9 +21,10 @@ use crate::plan::output_plan::{
 };
 use crate::plan::physical_plan::{
     CrossSlot, PhysicalPlannerConfig, Tables, WcolPhysicalPlan, NATIVE_FETCH_DEPTH,
+    NATIVE_READS_AHEAD,
 };
 use crate::plan::query_dispatch::{parse_sql, plan_query_job, sql_error, Sql};
-use crate::plan::sql_parser::{inline, Answer, KMeansOptions};
+use crate::plan::sql_parser::{inline, Answer, KMeansOptions, Names};
 use crate::plan::subquery::{answer_subqueries, one_row, shift_sources, Answered, Sources};
 use wcol_data::catalog::Logical;
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
@@ -613,7 +614,8 @@ fn typed_footer(footer: &Arc<Plan>, types: &[(String, Logical)]) -> WcolResult<A
 /// The places among `sources` of the objects of the table `sql`'s query reads: one of the
 /// job's. SQL the planner cannot read is refused, as planning it refuses it.
 fn table_of(sql: Sql<'_>, sources: &Sources) -> WcolResult<Range<usize>> {
-    let (query, _) = inline(&parse_sql(sql.text)?, sql.answers).map_err(sql_error)?;
+    let names = Names::default();
+    let (query, _) = inline(&parse_sql(sql.text, &names)?, sql.answers).map_err(sql_error)?;
     sources.read(query.from.0)
 }
 
@@ -865,6 +867,7 @@ fn apply_planner_hints(config: &mut PhysicalPlannerConfig, body: &str) -> Result
         Some(host) if host.as_str() == Some("native") => {
             config.cross_slot = CrossSlot::Thread;
             config.fetch_depth = NATIVE_FETCH_DEPTH;
+            config.reads_ahead = Some(NATIVE_READS_AHEAD);
             true
         }
         Some(host) => return Err(format!("unknown host {host}: only \"native\" is a host")),
@@ -1001,13 +1004,16 @@ mod tests {
 
     #[test]
     fn a_native_host_reads_one_buffer_ahead() {
-        let depth = |body: &str| {
+        let window = |body: &str| {
             let mut config = PhysicalPlannerConfig::default();
             apply_planner_hints(&mut config, body).unwrap();
-            config.fetch_depth
+            (config.fetch_depth, config.reads_ahead)
         };
-        assert_eq!(depth(r#"{"sql":"SELECT 1"}"#), 8);
-        assert_eq!(depth(r#"{"host":"native"}"#), NATIVE_FETCH_DEPTH);
+        assert_eq!(window(r#"{"sql":"SELECT 1"}"#), (8, None));
+        assert_eq!(
+            window(r#"{"host":"native"}"#),
+            (NATIVE_FETCH_DEPTH, Some(NATIVE_READS_AHEAD))
+        );
     }
 
     #[test]

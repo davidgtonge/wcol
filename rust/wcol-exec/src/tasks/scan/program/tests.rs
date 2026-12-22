@@ -9,6 +9,7 @@ const SIZED: ScannerSettings = ScannerSettings {
     dictionary_bytes: 2 << 20,
     string_bytes: 3 << 20,
     window: 4,
+    reads: 4,
     read_bytes: 5 << 20,
     gap_bytes: 6 << 10,
 };
@@ -174,6 +175,17 @@ fn every_output_round_trips() {
         ),
         program(vec![gt(1, 3)], rows(vec![0, 2, 3], None, ranges)),
         program(Vec::new(), rows(vec![2, 0], None, parquet)),
+        program(
+            Vec::new(),
+            rows(
+                vec![0, 2],
+                None,
+                RowSend::Hash {
+                    keys: vec![2, 0],
+                    partitions: 8,
+                },
+            ),
+        ),
     ];
     for program in &programs {
         assert_eq!(&round_trip(program), program);

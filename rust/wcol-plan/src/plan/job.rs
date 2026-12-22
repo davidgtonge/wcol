@@ -9,7 +9,7 @@ use serde_json::Value;
 use wcol_data::catalog::{Logical, TimeUnit};
 
 use crate::plan::distributed::ParquetOutputPolicy;
-use crate::plan::sql_parser::{inline, parse_statement, KMeansOptions, Statement};
+use crate::plan::sql_parser::{inline, parse_statement, KMeansOptions, Names, Statement};
 
 /// One object. A prefix, a glob, and a list are not a source.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -105,7 +105,7 @@ pub fn parse_job_request(body: &str) -> Result<JobRequest, String> {
             options,
             query,
             query_sql,
-        } = parse_statement(sql_text)
+        } = parse_statement(sql_text, &Names::default())
             .map_err(|err| format!("sql parse error at {}: {}", err.at, err.msg))?
         {
             if obj.get("output").is_some() {

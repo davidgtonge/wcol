@@ -216,6 +216,23 @@ fn entries_for(n: usize) -> usize {
     n.next_power_of_two().clamp(MIN_ENTRIES, SPARSE_MAX)
 }
 
+/// The entries of `sketch`, or none when it is dense: how many registers it adds to a union.
+pub(crate) fn sparse_entries(sketch: &[u8]) -> Option<usize> {
+    (sketch[0] == SPARSE).then(|| entries(sketch))
+}
+
+/// The most bytes merging sketches of `entries` entries in all, any of them `dense`, one at a
+/// time into none, allocates: sparse slots, each at most twice its sketch's entries and twice
+/// the last, so under twice the last in all, and an abandoned head each ([`SLACK`]); and once
+/// the union is dense, a dense one.
+pub(crate) fn fold_bytes(entries: usize, dense: bool) -> usize {
+    let sparse = 2 * at(entries_for(entries.min(SPARSE_MAX))) + SLACK;
+    match dense || entries > SPARSE_MAX {
+        true => sparse + DENSE_BYTES,
+        false => sparse,
+    }
+}
+
 /// Bytes merging `src` into the sketch at `dst` allocates in `arena`: 0 when it merges in
 /// place. A caller merging several sketches checks their sum against the arena's room first,
 /// so that either all merge or none.

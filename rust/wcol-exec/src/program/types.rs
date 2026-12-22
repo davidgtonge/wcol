@@ -313,16 +313,27 @@ pub enum WindowFunction {
     },
 }
 
-/// Where a row's frame ends. Each starts at its partition's first row.
+/// The rows of a row's partition its frame holds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Frame {
-    /// At the partition's last row: a window without ORDER BY.
-    Partition,
-    /// At the row's last peer: ORDER BY's default, `RANGE BETWEEN UNBOUNDED PRECEDING AND
-    /// CURRENT ROW`.
+    /// From the partition's first row to the row's last peer: ORDER BY's default, `RANGE
+    /// BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW`.
     Peers,
-    /// At the row: `ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW`.
-    Row,
+    /// `ROWS BETWEEN start AND end`: each bound the row this many places on from the row,
+    /// back where negative, or the partition's edge without one (UNBOUNDED). Without ORDER BY a
+    /// window's frame is its partition: both unbounded.
+    Rows {
+        start: Option<i64>,
+        end: Option<i64>,
+    },
+}
+
+impl Frame {
+    /// The whole partition.
+    pub const PARTITION: Self = Self::Rows {
+        start: None,
+        end: None,
+    };
 }
 
 /// Scan work one scan claims at run time: row groups whose fetches serve no other unit.

@@ -21,10 +21,13 @@ pub struct ScannerSettings {
     pub page_bytes: u64,
     pub dictionary_bytes: u64,
     pub string_bytes: u64,
-    /// Reads in flight at once, and row groups queued.
+    /// Read buffers.
     pub window: u32,
     pub read_bytes: u64,
     pub gap_bytes: u64,
+    /// The reads the window's bytes make, at most `window`: one and the reads ahead, and the
+    /// row groups queued. Fewer than `window` where the window is split a column.
+    pub reads: u32,
 }
 
 pub fn encode_scanner_settings(settings: &ScannerSettings, out: &mut Vec<u8>) {
@@ -34,6 +37,7 @@ pub fn encode_scanner_settings(settings: &ScannerSettings, out: &mut Vec<u8>) {
     push_var(out, u64::from(settings.window));
     push_var(out, settings.read_bytes);
     push_var(out, settings.gap_bytes);
+    push_var(out, u64::from(settings.reads));
 }
 
 pub fn decode_scanner_settings(cur: &mut &[u8]) -> Result<ScannerSettings, LogicalWireError> {
@@ -44,6 +48,7 @@ pub fn decode_scanner_settings(cur: &mut &[u8]) -> Result<ScannerSettings, Logic
         window: read_var_u32(cur)?,
         read_bytes: read_var(cur)?,
         gap_bytes: read_var(cur)?,
+        reads: read_var_u32(cur)?,
     })
 }
 
@@ -75,6 +80,8 @@ pub struct Reads {
     pub window: u32,
     pub read_bytes: u64,
     pub gap_bytes: u64,
+    /// The buffers the window's bytes are split into, where that is more than `window`.
+    pub buffers: u32,
 }
 
 /// The footer of the chunks a scan reads: its columns, ascending, by its row groups, in its
@@ -198,10 +205,12 @@ pub fn groups_footer(
 }
 
 /// The scanner's config for a scan of every column of its footer, `columns` of them.
-/// It queues as many row groups as reads can be in flight, and reads ahead all but one.
+/// It queues as many row groups as its window's bytes make reads, and reads ahead all but one
+/// of them, however many buffers hold them.
 pub fn scan_config(scan: &ScannerSettings, columns: usize, batch_rows: usize) -> Config {
     let size = |bytes: u64| usize::try_from(bytes).unwrap_or(usize::MAX);
     let window = scan.window as usize;
+    let reads = (scan.reads.min(scan.window) as usize).max(1);
     Config {
         columns: (0..columns).collect(),
         batch_rows,
@@ -209,11 +218,11 @@ pub fn scan_config(scan: &ScannerSettings, columns: usize, batch_rows: usize) ->
         dictionary_bytes: size(scan.dictionary_bytes),
         string_bytes: size(scan.string_bytes),
         window,
-        ahead: window.saturating_sub(1),
+        ahead: reads - 1,
         read_bytes: size(scan.read_bytes),
         gap_bytes: scan.gap_bytes,
         header_bytes: HEADER_BYTES,
-        queued_row_groups: window,
+        queued_row_groups: reads,
     }
 }
 
@@ -327,6 +336,7 @@ pub fn likely_scan(
         window: 1,
         read_bytes: scan.read_bytes,
         gap_bytes: scan.gap_bytes,
+        buffers: 1,
     };
     likely(footer, bounds(footer, reads)?)
 }
@@ -338,6 +348,7 @@ pub fn at_bounds(footer: &ScanFooter, scan: &ScannerSettings) -> Result<bool, Un
         window: 1,
         read_bytes: scan.read_bytes,
         gap_bytes: scan.gap_bytes,
+        buffers: 1,
     };
     let bounds = bounds(footer, reads)?;
     Ok(scan.page_bytes >= bounds.page_bytes && scan.dictionary_bytes >= bounds.dictionary_bytes)
@@ -356,14 +367,18 @@ fn bounds(footer: &ScanFooter, reads: Reads) -> Result<ScannerSettings, Unscanna
         reads.gap_bytes,
     )
     .map_err(Unscannable::Scanner)?;
+    // The same bytes in more, smaller buffers, where the scan asks for them.
+    let buffers = (reads.buffers as usize).max(window);
+    let read_bytes = (window * read_bytes / buffers).max(1);
     Ok(ScannerSettings {
         page_bytes: budgets.page_bytes as u64,
         dictionary_bytes: budgets.dictionary_bytes as u64,
         string_bytes: budgets.string_bytes as u64,
-        // At most the window given, so it fits in a u32.
-        window: window as u32,
+        // At most the window given or the buffers asked for, so it fits in a u32.
+        window: buffers as u32,
         read_bytes: read_bytes as u64,
         gap_bytes: reads.gap_bytes,
+        reads: window as u32,
     })
 }
 

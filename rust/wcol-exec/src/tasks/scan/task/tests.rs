@@ -1,10 +1,13 @@
 use super::*;
 use crate::program::types::{AggExpr, AggKind, SortKey, SortTarget};
+use crate::tasks::output::{Combines, RowOutput};
 use crate::tasks::reduce::Unsupported;
+use crate::tasks::row_sink::RowSink;
 use crate::tasks::scan::program::scanner::fixtures::{catalog, two_row_groups};
 use crate::tasks::scan::program::scanner::ScannerSettings;
 use crate::tasks::scan::program::{Combine, RowSend, Rows, ScanOutput, ScanProgram, ScanSource};
 use crate::tasks::scan::split_combine::{end_stream, group_rows, reduce};
+use crate::transport::spill::Room;
 use wcol_aggregate::combine::Route;
 use wcol_aggregate::stream::HEADER_BYTES;
 use wcol_data::catalog::{CatalogColumn, ColumnKind};
@@ -23,6 +26,7 @@ fn program(filter: Vec<Predicate>, output: ScanOutput) -> ScanProgram {
             dictionary_bytes: 1 << 20,
             string_bytes: 1 << 20,
             window: 4,
+            reads: 4,
             read_bytes: 1 << 20,
             gap_bytes: 1 << 10,
         },

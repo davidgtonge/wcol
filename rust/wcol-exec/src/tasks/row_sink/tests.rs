@@ -88,3 +88,58 @@ fn a_partition_column_wcol_cannot_split_on_is_refused() {
     assert!(error.as_str().contains("floating-point"), "{error}");
     assert_eq!(error.class(), wcol_data::error::ErrorClass::Refused);
 }
+
+/// A hash split sends each selected row to the partition its key hashes to, every row of a key
+/// to one partition, and drops the rows the selection drops.
+#[test]
+fn a_hash_split_sends_each_key_to_one_partition() {
+    use wcol_data::catalog::{ColumnKind, Logical};
+    use wcol_data::{IntValues, SelectionMask, WcolColumn};
+    let catalog = vec![CatalogColumn {
+        name: "k".into(),
+        kind: ColumnKind::Number,
+        physical: 2,
+        type_length: 0,
+        logical: Logical::None,
+        max_def: 1,
+        max_rep: 0,
+        null_free: false,
+    }];
+    let keys: Vec<i64> = (0..200).map(|row| row % 37).collect();
+    let mut batch = OwnedWcolBatch::empty();
+    batch.push_i64_column(0, keys.clone(), vec![1; 200]);
+    batch.set_row_count(200).unwrap();
+    let mut mask = SelectionMask::all(200);
+    (0..200)
+        .step_by(5)
+        .for_each(|row| mask.set_selected(row, false));
+    batch.set_selection_mask(mask);
+    let mut hashes = RowHashes::new(&[0], &catalog).unwrap();
+    let parts = split_by_hash(&mut hashes, 4, &batch).unwrap();
+    assert_eq!(parts.iter().filter(|rows| rows.row_count() > 0).count(), 4);
+    let mut seen = Vec::new();
+    for (part, rows) in parts.iter().enumerate() {
+        if rows.row_count() == 0 {
+            continue;
+        }
+        let mut columns = Vec::new();
+        let view = rows.view_with(&mut columns);
+        let WcolColumn::I64 {
+            values: IntValues::I64(values),
+            ..
+        } = view.columns[0]
+        else {
+            panic!("an integer column");
+        };
+        let all: Vec<u32> = (0..rows.row_count() as u32).collect();
+        for &hash in hashes.hash(&view, &all).unwrap() {
+            assert_eq!(route(hash, 4) as usize, part);
+        }
+        seen.extend(values.iter().map(|&key| (key, part)));
+    }
+    let kept = (0..200).filter(|row| row % 5 != 0).count();
+    assert_eq!(seen.len(), kept);
+    seen.sort_unstable();
+    seen.dedup();
+    assert_eq!(seen.len(), 37, "each key in one partition: {seen:?}");
+}

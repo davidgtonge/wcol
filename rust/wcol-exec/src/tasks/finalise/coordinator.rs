@@ -246,7 +246,10 @@ mod tests {
                 WindowFunction::Aggregate {
                     kind: AggKind::Sum,
                     column: Some(3),
-                    frame: Frame::Row,
+                    frame: Frame::Rows {
+                        start: None,
+                        end: Some(0),
+                    },
                 },
             ),
         ])];

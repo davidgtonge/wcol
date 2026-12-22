@@ -18,8 +18,10 @@ fn parse_simple_count() {
 
 #[test]
 fn parse_create_model_uses_select_parser_and_defaults() {
+    let names = Names::default();
     let statement = parse_statement(
         "CREATE MODEL customer_segments OPTIONS (model_type = 'kmeans', num_clusters = 12) AS SELECT income, spending FROM customers WHERE income > 0;",
+        &names,
     ).unwrap();
     let Statement::CreateModel {
         name,
@@ -49,7 +51,10 @@ fn create_model_rejects_unknown_duplicate_and_invalid_options() {
         "CREATE MODEL m OPTIONS (model_type='regression') AS SELECT x FROM t",
         "CREATE MODEL m OPTIONS (model_type='kmeans', num_clusters=0) AS SELECT x FROM t",
     ] {
-        assert!(parse_statement(sql).is_err(), "accepted {sql}");
+        assert!(
+            parse_statement(sql, &Names::default()).is_err(),
+            "accepted {sql}"
+        );
     }
 }
 
@@ -875,6 +880,32 @@ fn windows_in_expressions_are_lifted_into_a_nested_query() {
             "{written}"
         );
     }
+}
+
+/// Each window a lift adds and each column a split adds takes a name of its own, past eight.
+#[test]
+fn lifts_and_splits_name_as_many_columns_as_they_add() {
+    let list = |item: &dyn Fn(usize) -> String| (0..10).map(item).collect::<Vec<_>>().join(", ");
+    let lifted = format!(
+        "SELECT {} FROM x",
+        list(&|i| format!("a - RANK() OVER (ORDER BY b{i}) AS d{i}"))
+    );
+    let nested = format!(
+        "SELECT {} FROM (SELECT a AS a, {} FROM x)",
+        list(&|i| format!("a - \"#w{i}\" AS d{i}")),
+        list(&|i| format!("RANK() OVER (ORDER BY b{i}) AS \"#w{i}\""))
+    );
+    assert_eq!(parse_sql_v0(&lifted), parse_sql_v0(&nested));
+    let split = format!(
+        "SELECT k, RANK() OVER (ORDER BY {}) AS r FROM t GROUP BY k",
+        list(&|i| format!("SUM(b{i})"))
+    );
+    let nested = format!(
+        "SELECT k, RANK() OVER (ORDER BY {}) AS r FROM (SELECT k, {} FROM t GROUP BY k)",
+        list(&|i| format!("\"#g{i}\"")),
+        list(&|i| format!("SUM(b{i}) AS \"#g{i}\""))
+    );
+    assert_eq!(parse_sql_v0(&split), parse_sql_v0(&nested));
 }
 
 /// A JOIN's sides keep their aliases, a RIGHT join its sides swapped; the words that go on with

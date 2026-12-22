@@ -62,22 +62,22 @@
 
 use crate::agg::{self, merge_row, Agg, AggError};
 use crate::bypass;
-use crate::bytes::copy_short;
 use crate::columns::Widen;
 use crate::fold;
 use crate::frame;
 use crate::key;
-use crate::pack::{Packing, MAX_FIXED};
+use crate::pack::{Packing, CANONICAL, MAX_FIXED};
 use crate::rank;
 use crate::run::{self, Next, Segment, Shape};
-use crate::schema::{folded_key_hash, group_hash, Keys, Schema};
+use crate::schema::{group_hash, Keys, Schema};
 use crate::stream::HEADER_BYTES;
 use crate::table::{
-    clear, retain_counts, retain_ids, upsert, Batch, Consumed, Find, GroupTable, Part,
+    self, clear, retain_counts, retain_ids, upsert, Batch, Consumed, Find, FoldError, GroupTable,
+    Part,
 };
 use crate::{
-    filled, give_back, issue, make_room, output, refit, table_rows, upserted, vec_with, Charge,
-    Config, Error, Group, Growth, Io, Pass, Phase, Reducer, Run, Sink, Source, Stage, Then,
+    ask_to_grow, ask_to_widen, filled, give_back, issue, make_room, refit, table_rows, upserted,
+    vec_with, Charge, Config, Error, Group, Growth, Io, Phase, Reducer, Run, Then,
 };
 
 /// What a reducer's spill moved, counted as each write and read is issued: a failed one fails
@@ -451,7 +451,7 @@ pub(crate) fn start_spill(r: &mut Reducer, then: Then, widen: Option<Widen>) -> 
 fn open_partitions(r: &mut Reducer) -> Result<Split, Error> {
     // Pairs all of one group, which no hash of their group splits. Groups are told apart by
     // their hashes: two sharing 64 bits in one partition would fold as one, which the output
-    // refuses (`fold_run`).
+    // refuses ([`fold`]).
     let split = match &r.rebuild {
         None => receiving(&r.config.schema),
         Some(b) if b.split.by == By::Group && matches!(b.shared, Shared::One(_)) => Split {
@@ -1074,55 +1074,175 @@ fn fitting(
 }
 
 /// Output the table's groups, which are whole: those that never spilled, or a rebuilt
-/// partition's. Groups go in table order, straight from the table, those a HAVING drops gone
-/// and a rank having cut them first without sorting them all, or a cut to any to the first it
-/// still owes. Pairs go in their groups' hash order, so that each group's pairs are adjacent
-/// and fold, unless the pairs have no group parts: then they are all of the one group, and fold
-/// in table order.
+/// partition's. Pairs fold into their groups first ([`fold`]). Groups go in table order,
+/// straight from the table, those a HAVING drops gone and a rank having cut them first without
+/// sorting them all, or a cut to any to the first it still owes.
 pub(crate) fn output_table(r: &mut Reducer) {
+    match r.config.schema.pairs() {
+        true => r.phase = Phase::Folding,
+        false => output_groups(r),
+    }
+}
+
+fn output_groups(r: &mut Reducer) {
     r.charge(Charge::Finalize);
     let ws = &mut r.ws;
-    if let Keys::Groups(_) = r.config.schema.keys() {
-        if let Some(having) = r.config.limit.having {
-            let word = agg::row_words(&r.config.schema.aggs()[..having.aggregate]);
-            retain_counts(&mut r.table, word, having.min..=having.max, &mut ws.order);
-        }
-        if let Some(owed) = r.owed {
-            let kept = r.table.len().min(owed);
-            if kept < r.table.len() {
-                let first = &mut ws.order[..kept];
-                for (id, slot) in first.iter_mut().enumerate() {
-                    *slot = id as u32;
-                }
-                retain_ids(&mut r.table, first);
+    if let Some(having) = r.config.limit.having {
+        let word = agg::row_words(&r.config.schema.aggs()[..having.aggregate]);
+        retain_counts(&mut r.table, word, having.min..=having.max, &mut ws.order);
+    }
+    if let Some(owed) = r.owed {
+        let kept = r.table.len().min(owed);
+        if kept < r.table.len() {
+            let first = &mut ws.order[..kept];
+            for (id, slot) in first.iter_mut().enumerate() {
+                *slot = id as u32;
             }
-            r.owed = Some(owed - kept);
+            retain_ids(&mut r.table, first);
         }
-        if let Some(rank) = r.dims.rank {
-            rank::cut_table(
-                &mut r.table,
-                rank.word,
-                r.config.ties(),
-                &mut ws.top,
-                &mut ws.order,
-                &mut ws.held.key,
-            );
+        r.owed = Some(owed - kept);
+    }
+    if let Some(rank) = r.dims.rank {
+        rank::cut_table(
+            &mut r.table,
+            rank.word,
+            r.config.ties(),
+            &mut ws.top,
+            &mut ws.order,
+            &mut ws.held.key,
+        );
+    }
+    r.phase = Phase::Sending { next: 0 };
+}
+
+/// Fold the table's pairs into their groups, in place, and output the groups. Pairs of one
+/// group fold into `ws.folded` instead, which holds any count or sum at its widest: a
+/// partition whose pairs are one group's, split by their own hash ([`Fold`]), leaves the group
+/// there for the next one's to fold into, and the last outputs it from the emptied table. Each
+/// pair is a group's once: a pair spilled twice met itself in this partition's rebuild, whose
+/// table holds each key once.
+///
+/// When the table has too narrow a column ([`table::fold_widen`]), or too little arena
+/// ([`table::fold_room`]), for what folding its pairs adds up to, it asks to grow first, as a
+/// merge that stops would, and folds once the host grants it; refused, it spills the pairs,
+/// splitting them, and each partition folds fewer. A partition of one group's pairs, which
+/// fold into `ws.folded`, widens nothing.
+pub(crate) fn fold(r: &mut Reducer) -> Result<(), Error> {
+    r.charge(Charge::Finalize);
+    let grouped = r.config.schema.output().grouped();
+    let one_group = !grouped || r.fold == Fold::Continues || r.carried.is_some();
+    if !one_group {
+        if let Some(w) = table::fold_widen(&r.table, &r.config.schema) {
+            return ask_to_widen(r, w);
         }
-        r.phase = Phase::Sending { next: 0 };
-        return;
     }
-    if r.config.schema.group_layout().fixed() == 0 {
-        table_order(&mut ws.order[..r.table.len()]);
-    } else {
-        sort_pairs(&r.table, &r.config.schema, &mut ws.order);
+    let (s, t, ws) = (&r.config.schema, &mut r.table, &mut r.ws);
+    let groups = table::group_pairs(t, s, &mut ws.order);
+    if groups == 1 {
+        fold_one(r)?;
+        return match r.fold {
+            Fold::Continues => {
+                output_done(r);
+                Ok(())
+            }
+            Fold::Ends => {
+                unfold_carried(r)?;
+                output_groups(r);
+                Ok(())
+            }
+        };
     }
-    let stage = match r.dims.rank {
-        Some(_) => Stage::Counts {
-            round: rank::Round::default(),
-        },
-        None => Stage::Frames,
+    if r.fold == Fold::Continues || r.carried.is_some() {
+        return Err(Error::Internal("pairs split by their hash hold two groups"));
+    }
+    if table::fold_room(t, s, &mut ws.order, groups, &mut ws.record).is_some() {
+        table::reindex(t);
+        return ask_to_grow(r, Part::Sketches);
+    }
+    let staging = (&mut ws.rows[..], &mut ws.ids[..], &mut ws.sink);
+    let order = (&mut ws.order[..], groups);
+    table::fold_pairs(t, s, order, s.output().packing(), staging).map_err(|error| match error {
+        FoldError::Aggregate(error) => Error::Aggregate(error),
+        FoldError::NoRoom => Error::Internal("a fold stopped short of the room it checked"),
+    })?;
+    output_groups(r);
+    Ok(())
+}
+
+/// Fold the table's pairs, every one of one group, into `ws.folded`, which holds the group a
+/// partition before left, or starts it, keyed as [`Schema::output`] stores it
+/// ([`Schema::pair_group`]). A pair's contribution merges into it ([`fold::contribute`]); when
+/// every aggregate is a COUNT(DISTINCT), that is counting the present values, reading no state.
+fn fold_one(r: &mut Reducer) -> Result<(), Error> {
+    let (s, t, ws) = (&r.config.schema, &r.table, &mut r.ws);
+    let (pair, g) = (t.key(0), &mut ws.folded);
+    let at = s.pair_group(pair).map_or(0, |(at, _)| at);
+    let out = s.output().packing();
+    let mut key = [0; MAX_FIXED];
+    // A canonical pair's group part packs when its group's key does.
+    let group = match (s.packing(), out) {
+        (Packing::Canonical, Packing::Fixed(_)) => {
+            let len = out.stored_len(&CANONICAL, &pair[..at]);
+            out.store(&CANONICAL, &pair[..at], &mut key);
+            &key[..len]
+        }
+        _ => &pair[..at],
     };
-    r.phase = pass(r, Source::Table { next: 0 }, stage);
+    match r.carried {
+        Some(len) if g.key[..len] != *group => {
+            return Err(Error::Internal("pairs split by their hash hold two groups"))
+        }
+        Some(_) => {}
+        None => {
+            g.key[..group.len()].copy_from_slice(group);
+            (g.hash, r.carried) = (group_hash(s, pair), Some(group.len()));
+            g.row.fill(0);
+            g.sketches.clear();
+        }
+    }
+    let present = |id: usize| s.pair_group(t.key(id)).is_some_and(|(_, present)| present);
+    if s.counts_only() {
+        // Each word, a COUNT(DISTINCT), counts the present values.
+        let values = (0..t.len()).filter(|&id| present(id)).count() as u64;
+        g.row.iter_mut().for_each(|count| *count += values);
+        return Ok(());
+    }
+    for id in 0..t.len() {
+        t.row(id, &mut ws.record);
+        fold::contribute(s, present(id), &mut ws.record);
+        merge_into(s.aggs(), g, &ws.record, t.sketches())?;
+    }
+    Ok(())
+}
+
+/// The group the partitions of one group's pairs folded into, in `ws.folded`, back as the
+/// emptied table's one group, its columns widened to hold it: an empty table widens in place,
+/// storing its pairs ([`refit`]).
+fn unfold_carried(r: &mut Reducer) -> Result<(), Error> {
+    let len = r
+        .carried
+        .take()
+        .ok_or(Error::Internal("no carried group"))?;
+    clear(&mut r.table);
+    loop {
+        let g = &r.ws.folded;
+        let batch = Batch {
+            key_offsets: &[0, len as u32],
+            keys: &g.key[..len],
+            hashes: &[g.hash],
+            rows: &g.row,
+            sketches: g.sketches.bytes(),
+        };
+        table::store_as(&mut r.table, r.config.schema.output().packing());
+        match upsert(&mut r.table, batch, &mut r.ws.ids) {
+            Ok(Consumed::All) => return Ok(()),
+            Ok(Consumed::Narrow(0, w)) => {
+                table::store_as(&mut r.table, r.config.schema.packing());
+                refit(r, w)?;
+            }
+            _ => return Err(Error::Internal("a group does not fit its own table again")),
+        }
+    }
 }
 
 /// Send the table's groups from `next` as one frame, as many as fit it, read where they lie;
@@ -1151,186 +1271,16 @@ pub(crate) fn send(r: &mut Reducer, next: usize) -> Result<(), Error> {
     Ok(())
 }
 
-/// A pass over `source` from its start into `stage`: a pass over the table goes on folding the
-/// group the last partition's left.
-fn pass(r: &mut Reducer, source: Source, stage: Stage) -> Phase {
-    let folded = match source {
-        Source::Table { .. } => r.carried.take(),
-        Source::Kept { .. } => None,
-    };
-    Phase::Outputting(Pass {
-        source,
-        sink: Sink { stage, folded },
-        held: None,
-        buffered: 0,
-    })
-}
-
-/// One step of an output pass: fold the table's next run of one group's pairs, or put the next
-/// kept group, sending the buffer first when the group does not fit.
-pub(crate) fn output_step(r: &mut Reducer, mut m: Pass) -> Result<(), Error> {
-    match m.source {
-        Source::Table { next } if next == r.table.len() => return drain(r, m),
-        Source::Table { next } => {
-            let folded = fold_run(r, &mut m, next)?;
-            m.source = Source::Table {
-                next: next + folded,
-            };
-        }
-        Source::Kept { next, round } if next == round.kept() => return drain(r, m),
-        Source::Kept { next, round } => {
-            let held = match m.held {
-                Some(held) => held,
-                None => hold_kept(r, next)?,
-            };
-            m.held = Some(held);
-            if put(r, &mut m, Held::Group(held))? {
-                m.held = None;
-                m.source = Source::Kept {
-                    next: next + 1,
-                    round,
-                };
-            }
-        }
-    }
-    r.phase = Phase::Outputting(m);
-    Ok(())
-}
-
-/// The source is exhausted: put the folded group unless it goes on into the next partition,
-/// send the buffer, then end the pass.
-fn drain(r: &mut Reducer, mut m: Pass) -> Result<(), Error> {
-    match (m.sink.folded, r.fold) {
-        (Some(folded), Fold::Ends) => {
-            if put(r, &mut m, Held::Folded(folded))? {
-                m.sink.folded = None;
-            }
-        }
-        _ if m.buffered > 0 => flush(r, &m)?,
-        _ => {
-            // Only a pass over the table folds: a pass over a rank's kept groups leaves the
-            // group the table's pass carries into the next partition. A partition that carries
-            // one holds that group alone, which a rank keeps in one round.
-            if let Source::Table { .. } = m.source {
-                r.carried = m.sink.folded;
-            }
-            return end_pass(r, m);
-        }
-    }
-    r.phase = Phase::Outputting(m);
-    Ok(())
-}
-
-/// A pass is done: output the groups a rank's round kept, or take another round when long keys
-/// left room for fewer than the rank keeps; or, every group output, take the next partition.
-fn end_pass(r: &mut Reducer, m: Pass) -> Result<(), Error> {
-    match (m.source, m.sink.stage) {
-        (_, Stage::Counts { round }) => {
-            r.phase = pass(r, Source::Kept { next: 0, round }, Stage::Frames);
-        }
-        (Source::Kept { mut round, .. }, Stage::Frames) => {
-            let ws = &mut r.ws;
-            let mut top = rank::Top {
-                kept: &mut ws.kept,
-                arena: &mut ws.arena,
-                ties: r.config.ties(),
-            };
-            match rank::end_round(&mut top, &mut round) {
-                true => output_done(r),
-                false => r.phase = pass(r, Source::Table { next: 0 }, Stage::Counts { round }),
-            }
-        }
-        (Source::Table { .. }, Stage::Frames) => output_done(r),
-    }
-    Ok(())
-}
-
-/// The table's groups are output: empty it for the next partition.
+/// The table's groups are output, or carried: empty it, storing keys as the schema does again
+/// where its pairs folded ([`table::store_as`]), for the next partition.
 fn output_done(r: &mut Reducer) {
     clear(&mut r.table);
+    table::store_as(&mut r.table, r.config.schema.packing());
     match r.owed {
         // A cut to any has output every group it keeps: the partitions left go unread.
         Some(0) => r.phase = Phase::Closing,
         _ => next_partition(r),
     }
-}
-
-/// Fold the pairs from `next` in `ws.order` that are of one group into the folded group, and
-/// return how many: the run of the folded group's pairs, or, when the pair at `next` is of
-/// another group, none, having put the folded group in the sink's buffer, or sent the buffer
-/// when it does not fit ([`put`]). With no group folded, the pair at `next` starts one, empty.
-/// A pair's contribution merges into it ([`fold::contribute`]); when every aggregate is a
-/// COUNT(DISTINCT), that is counting the run's present values, reading no state.
-///
-/// A pair folds by its key as stored: its group part is its group's key as the output holds it
-/// ([`Schema::pair_group`]), so a packed pair is never unpacked.
-fn fold_run(r: &mut Reducer, m: &mut Pass, next: usize) -> Result<usize, Error> {
-    let (schema, table) = (&r.config.schema, &r.table);
-    let pair = table.key(r.ws.order[next] as usize);
-    let (group, _) = schema.pair_group(pair).ok_or(Error::Internal(
-        "a pass over the table holds groups, not pairs",
-    ))?;
-    let folding = m.sink.folded;
-    if folding != Some(group) || !same_group(&r.ws.folded.key[..group], &pair[..group]) {
-        if let Some(folded) = folding {
-            if r.fold == Fold::Continues {
-                return Err(Error::Internal("pairs split by their hash hold two groups"));
-            }
-            // The folded group goes first, which takes the whole reducer.
-            if put(r, m, Held::Folded(folded))? {
-                m.sink.folded = None;
-            }
-            return Ok(0);
-        }
-        let g = &mut r.ws.folded;
-        g.key[..group].copy_from_slice(&pair[..group]);
-        g.hash = group_hash(schema, pair);
-        g.row.fill(0);
-        g.sketches.clear();
-        m.sink.folded = Some(group);
-    }
-    let (ws, aggs, counts_only) = (&mut r.ws, schema.aggs(), schema.counts_only());
-    // Each pair is matched to the run's first, whose group part is the folded group's.
-    let first = &pair[..group];
-    let (mut folded, mut values) = (0, 0);
-    for &id in &ws.order[next..table.len()] {
-        let (id, pair) = (id as usize, table.key(id as usize));
-        let present = match schema.pair_group(pair) {
-            Some((g, present)) if g == group && same_group(&pair[..g], first) => present,
-            _ => break,
-        };
-        if counts_only {
-            values += u64::from(present);
-        } else {
-            table.row(id, &mut ws.record);
-            fold::contribute(schema, present, &mut ws.record);
-            merge_into(aggs, &mut ws.folded, &ws.record, table.sketches())?;
-        }
-        folded += 1;
-    }
-    // Each word, a COUNT(DISTINCT), counts the run's present values.
-    if counts_only {
-        ws.folded.row.iter_mut().for_each(|count| *count += values);
-    }
-    Ok(folded)
-}
-
-/// Whether `a` and `b`, the group parts of pairs, are one group's. Empty parts, those of
-/// ungrouped pairs, are not compared: the folded group's key then has no bytes and its pointer
-/// dangles, and glibc's AVX-512 memcmp loads from its pointers even for no bytes, which faults,
-/// suppressed but slowly; and a run's pairs skip a call each.
-fn same_group(a: &[u8], b: &[u8]) -> bool {
-    a.is_empty() && b.is_empty() || a == b
-}
-
-/// Start `g` afresh on `row`, whose sketches are in `sketches`, its key's hash `hash`; the
-/// caller sets its key.
-fn hold(aggs: &[Agg], g: &mut Group, hash: u64, row: &[u64], sketches: &[u8]) -> Result<(), Error> {
-    g.hash = hash;
-    g.row.copy_from_slice(row);
-    g.sketches.clear();
-    agg::copy_held(aggs, &mut g.row, sketches, &mut g.sketches)
-        .map_err(|_| Error::Internal("a row's sketches do not fit an empty group"))
 }
 
 /// Merge `row`, whose sketches are in `sketches`, into `g`, moving `g`'s sketches to its spare
@@ -1350,103 +1300,14 @@ fn merge_into(aggs: &[Agg], g: &mut Group, row: &[u64], sketches: &[u8]) -> Resu
     })
 }
 
-/// Hold group `i` of those a rank's round kept, from its record; its key is this many bytes.
-/// A record keeps no hash: its key, a group folded from pairs as the output holds it
-/// ([`Schema::output_packing`]), is hashed here, once a kept group.
-fn hold_kept(r: &mut Reducer, i: usize) -> Result<usize, Error> {
-    let (ws, schema) = (&mut r.ws, &r.config.schema);
-    let record = ws.kept[i].record(&ws.arena);
-    let (key, (state, sketches)) = (
-        rank::record_key(record),
-        rank::record_parts(record, r.dims.row_words),
-    );
-    rank::get_words(state, &mut ws.record);
-    agg::locate_held(schema.aggs(), &mut ws.record, sketches, 0);
-    ws.held.key[..key.len()].copy_from_slice(key);
-    let hash = folded_key_hash(schema, key);
-    hold(schema.aggs(), &mut ws.held, hash, &ws.record, sketches)?;
-    Ok(key.len())
-}
-
-/// Which held group to put, and its key's length: the pass's, or the group pairs fold into.
-#[derive(Clone, Copy)]
-enum Held {
-    Group(usize),
-    Folded(usize),
-}
-
-/// Put a held group in the sink's buffer, or, when it does not fit, send the buffer instead.
-/// True when the group was put, which includes a rank's round offering it; the caller then lets
-/// go of it.
-fn put(r: &mut Reducer, m: &mut Pass, which: Held) -> Result<bool, Error> {
-    let (d, n, s) = (r.dims, m.buffered, &r.config.schema);
-    let ws = &mut r.ws;
-    let (key, group) = match which {
-        Held::Group(len) => (&ws.held.key[..len], &ws.held),
-        Held::Folded(len) => (&ws.folded.key[..len], &ws.folded),
-    };
-    let hash = group.hash;
-    let (row, sketches, aggs) = (&group.row[..], group.sketches.bytes(), s.aggs());
-    let put = match &mut m.sink.stage {
-        Stage::Counts { round } => {
-            // A rank's round runs only under a rank.
-            let count = d
-                .rank
-                .and_then(|rank| rank.word)
-                .map_or(0, |word| row[word]);
-            let mut top = rank::Top {
-                kept: &mut ws.kept,
-                arena: &mut ws.arena,
-                ties: r.config.ties(),
-            };
-            let (state, sketches) = (
-                &mut ws.state[..8 * row.len()],
-                agg::row_held(aggs, row, sketches),
-            );
-            rank::put_words(row, state);
-            rank::offer(&mut top, round, count, key, state, sketches);
-            return Ok(true);
-        }
-        Stage::Frames => {
-            let row = match &r.emit_from {
-                Some(from) => {
-                    pad(from, row, &mut ws.padded);
-                    &ws.padded[..]
-                }
-                None => row,
-            };
-            // The workspace holds a frame's groups: at most `frame_rows` of them, their string
-            // values and sketches within a payload.
-            let mut frame = frame::Staged {
-                key_offsets: &mut ws.key_offsets,
-                keys: &mut ws.keys,
-                hashes: &mut ws.hashes,
-                rows: &mut ws.rows,
-                sketches: &mut ws.sink,
-                packing: r.config.schema.output_packing(),
-            };
-            frame::stage(
-                r.config.written(),
-                d.payload,
-                &mut frame,
-                n,
-                (key, hash),
-                row,
-                sketches,
-            )
-            .map_err(|_| Error::Internal("a frame's sketches do not fit its sink"))?
-        }
-    };
-    if put {
-        m.buffered += 1;
-    } else if n == 0 {
-        // An empty frame takes a group's row and sketches at their largest: only a key longer
-        // than a frame holds does not fit it.
-        return Err(Error::KeyTooLong);
-    } else {
-        flush(r, m)?;
-    }
-    Ok(put)
+/// Start `g` afresh on `row`, whose sketches are in `sketches`, its key's hash `hash`; the
+/// caller sets its key.
+fn hold(aggs: &[Agg], g: &mut Group, hash: u64, row: &[u64], sketches: &[u8]) -> Result<(), Error> {
+    g.hash = hash;
+    g.row.copy_from_slice(row);
+    g.sketches.clear();
+    agg::copy_held(aggs, &mut g.row, sketches, &mut g.sketches)
+        .map_err(|_| Error::Internal("a row's sketches do not fit an empty group"))
 }
 
 /// `row`, an output row, padded to [`crate::Config::emit`] in `out`, as `from` maps its words.
@@ -1454,14 +1315,6 @@ pub(crate) fn pad(from: &[Option<u32>], row: &[u64], out: &mut [u64]) {
     for (word, from) in out.iter_mut().zip(from) {
         *word = from.map_or(0, |at| row[at as usize]);
     }
-}
-
-fn flush(r: &mut Reducer, m: &Pass) -> Result<(), Error> {
-    match m.sink.stage {
-        Stage::Frames => output(r, m.buffered),
-        Stage::Counts { .. } => return Err(Error::Internal("a rank's round buffers no groups")),
-    }
-    Ok(())
 }
 
 fn new_run(r: &mut Reducer) -> Run {
@@ -1475,331 +1328,6 @@ fn new_run(r: &mut Reducer) -> Run {
     }
 }
 
-/// Words of `ws.order` a group: while sorting, each group's sort word as two, or while spilling
-/// its id and its partition; after, its id.
+/// Words of `ws.order` a group: while spilling, its id and its partition; while folding pairs,
+/// a pair's group and a group's pairs.
 pub(crate) const ORDER_WORDS: usize = 2;
-
-/// Put the table's pair ids at the start of `order`, which holds [`ORDER_WORDS`] a pair, so
-/// that each group's pairs are adjacent, as folding them needs ([`fold_run`]). Each pair sorts
-/// as one word with its id in the low bits the ids need, so sorting reads no key: on a table
-/// larger than the cache, reading a key is a miss. The word is the bytes of the key's group
-/// part where they pack into the bytes above the ids, which so name the group; else its group's
-/// hash ([`group_hash`]), whose ties are one group's pairs but where hashes collide there
-/// ([`part_collisions`]). Only the groups need be apart, so the words sort by the bits above
-/// the ids alone ([`radix_sort`]), a group's pairs in no order.
-fn sort_pairs(t: &GroupTable, s: &Schema, order: &mut [u32]) {
-    let n = t.len();
-    let ids = u64::MAX >> (u64::BITS - (usize::BITS - (n.max(2) - 1).leading_zeros()));
-    // The bytes of a packed pair's group part, when they lie above the ids.
-    let named = match s.packing() {
-        Packing::Fixed(fixed) => Some(fixed.start(fixed.mask_field(1)))
-            .filter(|&group| group <= (ids.leading_zeros() / 8) as usize),
-        Packing::Canonical => None,
-    };
-    let (words, _) = order[..ORDER_WORDS * n].as_chunks_mut::<ORDER_WORDS>();
-    for (id, word) in words.iter_mut().enumerate() {
-        let key = t.key(id);
-        let w = match named {
-            Some(group) => prefix(&key[..group]),
-            None => group_hash(s, key),
-        };
-        let w = (w & !ids) | id as u64;
-        *word = [(w >> 32) as u32, w as u32];
-    }
-    radix_sort(words, !ids);
-    if named.is_none() {
-        part_collisions(t, s, words, ids);
-    }
-    // Id `i` lands in word `i / 2`, which step `i / 2` has already read.
-    for i in 0..n {
-        order[i] = order[ORDER_WORDS * i + 1] & ids as u32;
-    }
-}
-
-/// A key's first 8 bytes as a big-endian word, zero-padded.
-fn prefix(key: &[u8]) -> u64 {
-    let (mut word, n) = ([0; 8], key.len().min(8));
-    copy_short(&mut word[..n], &key[..n]);
-    u64::from_be_bytes(word)
-}
-
-fn sort_word(w: &[u32; ORDER_WORDS]) -> u64 {
-    (u64::from(w[0]) << 32) | u64::from(w[1])
-}
-
-/// Buckets of at most this many words are sorted by comparison, not split by their next byte:
-/// a split walks its 256 buckets three times, which costs more than sorting so few.
-const RADIX_SMALL: usize = 256;
-
-/// Sort `words` by their bits in `keep`, ties in no order, in place: by each byte from the
-/// highest where two words differ to the lowest, a bucket of words that tie on the bytes before
-/// put in order by the next byte, its words swapped along cycles, then each of its buckets by
-/// the byte after (an in-place MSD radix sort). A pair table's words take a few bytes to tell
-/// its groups apart, where a comparison sort reads every word at each of `log n` levels.
-fn radix_sort(words: &mut [[u32; ORDER_WORDS]], keep: u64) {
-    let Some(first) = words.first().map(|w| sort_word(w) & keep) else {
-        return;
-    };
-    let differ = words
-        .iter()
-        .fold(0, |differ, w| differ | ((sort_word(w) & keep) ^ first));
-    if differ != 0 {
-        let (high, low) = (63 - differ.leading_zeros(), differ.trailing_zeros());
-        sort_bytes(words, keep, high / 8 * 8, low / 8 * 8);
-    }
-}
-
-/// [`radix_sort`] of `words`, which tie on their bytes above `shift`, by their byte at `shift`
-/// and then each lower one to `last`.
-fn sort_bytes(words: &mut [[u32; ORDER_WORDS]], keep: u64, shift: u32, last: u32) {
-    if words.len() <= RADIX_SMALL {
-        words.sort_unstable_by_key(|w| sort_word(w) & keep);
-        return;
-    }
-    let digit = |w: &[u32; ORDER_WORDS]| ((sort_word(w) & keep) >> shift) as u8 as usize;
-    // Each bucket's end, then its start; the words fit `u32` ids.
-    let mut ends = [0u32; 256];
-    for w in words.iter() {
-        ends[digit(w)] += 1;
-    }
-    let mut starts = [0u32; 256];
-    let mut at = 0;
-    for (start, end) in starts.iter_mut().zip(&mut ends) {
-        (*start, at) = (at, at + *end);
-        *end = at;
-    }
-    // Each bucket's next word out of place: the word there goes to its own bucket's next, and
-    // the word that was there on along the cycle, until one is of this bucket.
-    let mut next = starts;
-    for b in 0..256 {
-        while next[b] < ends[b] {
-            let mut w = words[next[b] as usize];
-            let mut d = digit(&w);
-            while d != b {
-                core::mem::swap(&mut w, &mut words[next[d] as usize]);
-                next[d] += 1;
-                d = digit(&w);
-            }
-            words[next[b] as usize] = w;
-            next[b] += 1;
-        }
-    }
-    if shift > last {
-        for (&start, &end) in starts.iter().zip(&ends) {
-            if end - start > 1 {
-                sort_bytes(
-                    &mut words[start as usize..end as usize],
-                    keep,
-                    shift - 8,
-                    last,
-                );
-            }
-        }
-    }
-}
-
-/// Of `words`, sorted, those that tie above the `ids` bits and hold pairs of more than one
-/// group, sorted by key: a group part is no other's prefix, so key order has each group's
-/// pairs adjacent too. The rest stay as they lie.
-fn part_collisions(t: &GroupTable, s: &Schema, words: &mut [[u32; ORDER_WORDS]], ids: u64) {
-    let id = |w: &[u32; ORDER_WORDS]| (sort_word(w) & ids) as usize;
-    let group = |id: usize| {
-        let pair = t.key(id);
-        &pair[..s.pair_group(pair).map_or(pair.len(), |(at, _)| at)]
-    };
-    for tied in words.chunk_by_mut(|a, b| (sort_word(a) ^ sort_word(b)) & !ids == 0) {
-        let first = group(id(&tied[0]));
-        if tied[1..].iter().any(|w| group(id(w)) != first) {
-            tied.sort_unstable_by(|a, b| key::cmp(t.key(id(a)), t.key(id(b))));
-        }
-    }
-}
-
-fn table_order(order: &mut [u32]) {
-    for (id, slot) in order.iter_mut().enumerate() {
-        *slot = id as u32;
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use crate::testutil::hll::Hll;
-
-    use super::*;
-    use crate::arena::Slot;
-    use crate::testutil::{open, upsert, Groups, Rng};
-
-    /// The pairs of `keys`, canonical keys of `s`'s pairs, each group's adjacent once sorted,
-    /// whatever their words; and once sorted by key, where every word ties as if all hashes
-    /// collided.
-    fn assert_groups_adjacent(s: &Schema, keys: &[Vec<u8>]) {
-        let n = keys.len();
-        let mut rows = Groups::new(1);
-        for key in keys {
-            rows.push(key, &[1]);
-        }
-        let mut t = open(n, n * 64 + 64, 0, &[Agg::Count], s.packing()).unwrap();
-        upsert(&mut t, rows.stored(s.packing()).all()).unwrap();
-        let adjacent = |ids: &mut dyn Iterator<Item = u32>| {
-            let mut seen: Vec<&[u8]> = Vec::new();
-            let mut all: Vec<u32> = Vec::new();
-            for id in ids {
-                let key = t.key(id as usize);
-                let group = &key[..s.pair_group(key).unwrap().0];
-                if seen.last() != Some(&group) {
-                    assert!(!seen.contains(&group), "{n} pairs: a group's pairs apart");
-                    seen.push(group);
-                }
-                all.push(id);
-            }
-            all.sort_unstable();
-            assert_eq!(all, (0..n as u32).collect::<Vec<_>>(), "every pair once");
-        };
-        let mut order = vec![0; ORDER_WORDS * n];
-        sort_pairs(&t, s, &mut order);
-        adjacent(&mut order[..n].iter().copied());
-        let (words, _) = order.as_chunks_mut::<ORDER_WORDS>();
-        for (id, word) in words.iter_mut().enumerate() {
-            *word = [0, id as u32];
-        }
-        part_collisions(&t, s, words, u64::MAX);
-        adjacent(&mut words.iter().map(|w| w[1]));
-    }
-
-    /// Pairs of string groups, sorted by their groups' hashes, and of integer groups packed
-    /// so narrow that a key's first bytes name its group. Sizes about powers of two change the
-    /// bits the ids take.
-    #[test]
-    fn a_groups_pairs_are_adjacent() {
-        let specs = vec![crate::schema::AggSpec {
-            kind: crate::schema::COUNT_DISTINCT,
-            column: 1,
-            agg: Agg::Count,
-        }];
-        let strings = Schema::new(2, 0, 0b01, specs.clone()).unwrap();
-        let proofs = crate::schema::Proofs {
-            key_widths: vec![2, 8],
-            nullable_keys: 0,
-            ..crate::schema::Proofs::none(2, &specs)
-        };
-        let packed = Schema::new(2, 0, 0, specs.clone()).unwrap();
-        let packed = packed.with_proofs(proofs).unwrap();
-        let text = |group: &[u8], value: u64| {
-            let len = (group.len() as u32).to_be_bytes();
-            [&[0; 4], &len, group, &[0; 4], &value.to_be_bytes()].concat()
-        };
-        let integer = |group: u64, value: u64| {
-            [
-                [0; 4].as_slice(),
-                &group.to_be_bytes(),
-                &[0; 4],
-                &value.to_be_bytes(),
-            ]
-            .concat()
-        };
-        let mut rng = Rng::new(5);
-        for n in [1, 2, 3, 255, 256, 257, 1000] {
-            let (mut texts, mut integers): (Vec<Vec<u8>>, Vec<Vec<u8>>) = (Vec::new(), Vec::new());
-            while texts.len() < n {
-                let group: Vec<u8> = (0..rng.below(4))
-                    .map(|_| b'a' + rng.below(3) as u8)
-                    .collect();
-                let key = text(&group, rng.below(40));
-                if !texts.contains(&key) {
-                    texts.push(key);
-                }
-            }
-            while integers.len() < n {
-                let key = integer(rng.below(40), rng.below(40));
-                if !integers.contains(&key) {
-                    integers.push(key);
-                }
-            }
-            assert_groups_adjacent(&strings, &texts);
-            assert_groups_adjacent(&packed, &integers);
-        }
-    }
-
-    /// Words sort by their kept bits as a comparison sort orders them, ties in any order and
-    /// every word kept: none, one, few kept values and many, and bytes that never differ.
-    #[test]
-    fn radix_sort_orders_words_by_their_kept_bits() {
-        let mut rng = Rng::new(9);
-        let sizes = [
-            (0, 1),
-            (1, 1),
-            (257, 2),
-            (1000, 3),
-            (5000, 300),
-            (100_000, 1 << 40),
-        ];
-        for (n, values) in sizes {
-            for keep in [u64::MAX << 16, 0xff00_ff00_0000_0000] {
-                let words: Vec<[u32; ORDER_WORDS]> = (0..n)
-                    .map(|id| {
-                        let value = rng.below(values).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-                        let w = (value & keep) | id;
-                        [(w >> 32) as u32, w as u32]
-                    })
-                    .collect();
-                let mut sorted = words.clone();
-                radix_sort(&mut sorted, keep);
-                let kept = |w: &[u32; ORDER_WORDS]| sort_word(w) & keep;
-                let ordered = sorted.windows(2).all(|p| kept(&p[0]) <= kept(&p[1]));
-                assert!(ordered, "{n} words of {values} values, kept {keep:x}");
-                let (mut all, mut back) = (words, sorted);
-                all.sort_unstable();
-                back.sort_unstable();
-                assert_eq!(all, back, "{n} words of {values} values: every word once");
-            }
-        }
-    }
-
-    /// A group taking two small sketches of new values at a time, each growing from empty to
-    /// dense, abandons a slot at every doubling and fills its arena: the sketches move to the
-    /// spare and the merge goes on. At every step they are the model's sketches of their values.
-    #[test]
-    fn a_group_whose_arena_fills_moves_its_sketches_to_the_spare_and_merges_on() {
-        let spec = |column| crate::schema::AggSpec {
-            kind: crate::schema::APPROX_DISTINCT,
-            column,
-            agg: Agg::Sketch,
-        };
-        let schema = crate::schema::Schema::new(1, 0, 0, vec![spec(1), spec(2)]).unwrap();
-        let aggs = schema.aggs();
-        let mut g = Group::new(Some(8), &schema).unwrap();
-        let (mut all, mut moves) = ([Hll::new(), Hll::new()], 0);
-        for i in 0..1_000 {
-            let (mut row, mut sketches) = (Vec::new(), Vec::new());
-            for (j, all) in all.iter_mut().enumerate() {
-                let mut part = Hll::new();
-                for v in 8 * i..8 * i + 8 {
-                    let v = v + j as i64 * 1_000_000;
-                    part.insert_i64(v);
-                    all.insert_i64(v);
-                }
-                let sketch = encoded(&part);
-                let at = sketches.len();
-                row.extend([1, Slot::of(at..at + sketch.len()).word()]);
-                sketches.extend(sketch);
-            }
-            let arena = g.sketches.bytes().as_ptr();
-            match i {
-                0 => hold(aggs, &mut g, 0, &row, &sketches),
-                _ => merge_into(aggs, &mut g, &row, &sketches),
-            }
-            .unwrap();
-            moves += usize::from(g.sketches.bytes().as_ptr() != arena);
-            let got: Vec<_> = agg::row_held(aggs, &g.row, g.sketches.bytes()).collect();
-            assert_eq!(got, all.each_ref().map(encoded), "after {i} merges");
-        }
-        assert_eq!(encoded(&all[0])[0], 1, "the sketches end dense");
-        assert!(moves >= 2, "the arena filled {moves} times");
-    }
-
-    fn encoded(hll: &Hll) -> Vec<u8> {
-        let mut bytes = Vec::new();
-        hll.encode(&mut bytes);
-        bytes
-    }
-}

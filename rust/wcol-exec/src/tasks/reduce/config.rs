@@ -9,7 +9,7 @@ use wcol_aggregate::combine::{CombineMode, Combiner, CombinerConfig, Route};
 use wcol_aggregate::pack::Packing;
 use wcol_aggregate::schema::{AggSpec, Proofs, Schema};
 use wcol_aggregate::stream::MAX_FRAME;
-use wcol_aggregate::{table, Config, ConfigError, Limit, Reducer, Widths};
+use wcol_aggregate::{table, Config, ConfigError, Emit, Limit, Reducer, Widths};
 
 use crate::program::aggregates::{distinct_column, hashes_text_distinct, kind_tag};
 use crate::program::types::AggExpr;
@@ -94,13 +94,15 @@ pub fn config(
     frame_bytes: usize,
 ) -> Result<Config, Unsupported> {
     let (spill_target, _partition) = program.spill.ok_or(Unsupported::SpillOff)?;
-    let of = |aggregates| schema(&program.group_by, aggregates, &program.catalog);
-    let emit = program.emit_aggregates.as_deref().map(of).transpose()?;
+    let of = |aggregates: &[AggExpr]| schema(&program.group_by, aggregates, &program.catalog);
     let schema = of(&program.aggregates)?;
-    let emit = emit.filter(|emit| {
-        let out = schema.output();
-        emit.specs() != out.specs() || emit.key_parts() != out.key_parts()
-    });
+    let emit = match program.emit_aggregates.as_deref() {
+        Some(union) if union != program.aggregates => Some(Emit {
+            schema: of(&folded(union))?,
+            at: places(&program.aggregates, union)?,
+        }),
+        _ => None,
+    };
     let limit = Limit {
         skip: program.skip,
         fetch: program.fetch,
@@ -113,11 +115,26 @@ pub fn config(
     sized_config(schema, inputs, limit, spill_target, budget_share, output)
 }
 
+/// Where each of `own`, one computation's aggregates, is in `union`, every computation's: the
+/// first alike not yet taken, so two alike take two places.
+fn places(own: &[AggExpr], union: &[AggExpr]) -> Result<Vec<usize>, Unsupported> {
+    let mut taken = vec![false; union.len()];
+    let mut place = |agg: &AggExpr| {
+        let at = (0..union.len()).find(|&j| !taken[j] && union[j] == *agg)?;
+        taken[at] = true;
+        Some(at)
+    };
+    let missing = || Unsupported::Invalid("an aggregate is not in the union it pads to".into());
+    own.iter()
+        .map(|agg| place(agg).ok_or_else(missing))
+        .collect()
+}
+
 /// How a reducer writes its output frames: at most `frame_bytes` each, in its schema's output,
 /// or padded to `emit` ([`Config::frame_bytes`], [`Config::emit`]).
 pub(crate) struct Output {
     pub(crate) frame_bytes: usize,
-    pub(crate) emit: Option<Schema>,
+    pub(crate) emit: Option<Emit>,
 }
 
 impl Output {

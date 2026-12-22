@@ -263,7 +263,7 @@ const UNSUPPORTED: &str = "sql is not supported by the planner";
 /// `sql` parsed, its joins, set operations and EXISTS rewritten ([`unnest`]); the names the
 /// rewrites make up kept in `names`.
 pub(crate) fn parse_sql<'s>(sql: &'s str, names: &'s Names) -> WcolResult<Written<'s>> {
-    let written = parse_query(sql, names).map_err(|err| {
+    let written = parse_query(sql).map_err(|err| {
         WcolError::new(
             ErrorClass::Refused,
             format!("{UNSUPPORTED}: {} at {}", err.msg, err.at),

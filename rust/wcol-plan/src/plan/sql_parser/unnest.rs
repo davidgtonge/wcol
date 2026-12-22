@@ -1,5 +1,6 @@
-//! A query as written, its joins, set operations, EXISTS and IN rewritten as what planning runs:
-//! fusion ([`super::fuse`]) where the queries they combine group one source by the keys they
+//! A query as written, rewritten as what planning runs, by each rewrite in turn ([`rewrite`]).
+//! Windows over groups or inside expressions are nested apart ([`super::split`], [`super::lift`]).
+//! Joins, set operations, EXISTS and IN become fusion ([`super::fuse`]) where the queries they combine group one source by the keys they
 //! are combined on; joins, set operations and EXISTS refused by name otherwise. A pure rewrite
 //! of the syntax tree, before [`super::inline`]. A WITH query no longer read is dropped, so that
 //! no step runs it, and the nested queries are numbered again, as the parser numbers them, which
@@ -9,7 +10,9 @@ use super::fuse::{
     conjunction, conjuncts, fuse, names_key, null_where_absent, Branch, Keep, Nulls,
 };
 use super::inline::grouped;
+use super::lift::lift;
 use super::lower::same_name;
+use super::split::split;
 use super::walk::{children, nested_mut, visit_all, visit_mut};
 use super::{
     Expr, Ident, Join, JoinKind, Joined, Names, OrderItem, PlanError, Query, SelectItem, SetOpKind,
@@ -21,8 +24,8 @@ use wcol_predicate::CmpOp;
 /// which no rewrite reads through.
 type Ctes<'a> = Vec<(Ident<'a>, Option<Written<'a>>)>;
 
-/// `query` with each join, set operation, EXISTS and IN fused where it can be, else refused;
-/// the names of a fused join's columns kept in `names`.
+/// `query` with its windows nested apart, and each join, set operation, EXISTS and IN fused where
+/// it can be, else refused; the names of the columns it makes up kept in `names`.
 pub fn unnest<'a>(mut query: Written<'a>, names: &'a Names) -> Result<Written<'a>, PlanError> {
     rewrite(&mut query, &Vec::new(), names)?;
     loop {
@@ -36,12 +39,18 @@ pub fn unnest<'a>(mut query: Written<'a>, names: &'a Names) -> Result<Written<'a
     Ok(query)
 }
 
-/// [`unnest`] of `query`, the queries nested in it first, `outer` the WITH queries around it.
+/// [`unnest`] of `query`, `outer` the WITH queries around it: its windows nested apart, then the
+/// queries nested in it rewritten, those just made too, which the rest read.
 fn rewrite<'a>(
     query: &mut Written<'a>,
     outer: &Ctes<'a>,
     names: &'a Names,
 ) -> Result<(), PlanError> {
+    for windows_apart in [split, lift] {
+        if let Some(apart) = windows_apart(query, names) {
+            *query = apart;
+        }
+    }
     // A WITH query sees those before it, and the rest of `query` sees them all.
     let with = query.from.with.iter();
     let declared: Vec<_> = with.map(|cte| (cte.name, cte.columns.is_empty())).collect();

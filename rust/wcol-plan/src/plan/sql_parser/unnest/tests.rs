@@ -3,12 +3,12 @@ use super::super::{parse_query, unnest, PlanError};
 /// `sql` parsed and rewritten.
 fn unnested(sql: &str) -> Result<super::Written<'_>, PlanError> {
     let names = Box::leak(Box::default());
-    unnest(parse_query(sql, names).expect("parses"), names)
+    unnest(parse_query(sql).expect("parses"), names)
 }
 
 /// Whether `sql` rewrites to what `expected` parses to, its nested queries numbered alike.
 fn rewrites(sql: &str, expected: &str) {
-    let expected = parse_query(expected, Box::leak(Box::default())).expect("expected parses");
+    let expected = parse_query(expected).expect("expected parses");
     assert_eq!(unnested(sql).expect("rewrites"), expected, "{sql}");
 }
 

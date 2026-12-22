@@ -26,19 +26,15 @@ pub use lower::one_value;
 use parser::*;
 pub use unnest::unnest;
 
-/// `input` parsed, the names its rewrites make up kept in `names`.
-pub fn parse_query<'a>(input: &'a str, names: &'a Names) -> PResult<Written<'a>> {
-    Parser::new(input, names)?.parse_query()
+pub fn parse_query(input: &str) -> PResult<Written<'_>> {
+    Parser::new(input)?.parse_query()
 }
 
-/// [`parse_query`], the names it makes up kept for the rest of the test.
 #[cfg(test)]
-pub fn parse_sql_v0(input: &str) -> PResult<Written<'_>> {
-    parse_query(input, Box::leak(Box::default()))
-}
+pub use parse_query as parse_sql_v0;
 
-pub fn parse_statement<'a>(input: &'a str, names: &'a Names) -> PResult<Statement<'a>> {
-    let mut parser = Parser::new(input, names)?;
+pub fn parse_statement(input: &str) -> PResult<Statement<'_>> {
+    let mut parser = Parser::new(input)?;
     if parser.cur.kind == TokKind::Ident && parser.cur.lex.eq_ignore_ascii_case("CREATE") {
         parser.parse_create_model()
     } else {

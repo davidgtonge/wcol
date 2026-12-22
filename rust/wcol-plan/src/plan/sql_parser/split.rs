@@ -66,18 +66,25 @@ fn split_groups<'a>(query: &Written<'a>, names: &'a Names) -> Option<Parts<'a>> 
 /// `query` reading `parts.inner` as a query nested in it, which takes its FROM, WHERE,
 /// GROUP BY and HAVING; its WITH, DISTINCT, ORDER BY and LIMIT stay, its WITH for both to read.
 pub(super) fn nest<'a>(
-    mut query: Written<'a>,
+    query: Written<'a>,
     parts: Parts<'a>,
     close: &mut impl FnMut() -> PResult<usize>,
 ) -> PResult<Written<'a>> {
-    let with = std::mem::take(&mut query.from.with);
+    let Scope { with, source } = query.from;
     let inner = Query {
         distinct: false,
         select: parts.inner,
+        from: Scope {
+            with: Vec::new(),
+            source,
+        },
+        alias: query.alias,
+        where_: query.where_,
+        group_by: query.group_by,
+        having: query.having,
         order_by: Vec::new(),
         offset: None,
         limit: None,
-        ..query.clone()
     };
     let source = Source::Nested {
         id: close()?,
@@ -85,13 +92,16 @@ pub(super) fn nest<'a>(
         columns: Vec::new(),
     };
     Ok(Query {
+        distinct: query.distinct,
         select: parts.outer,
         from: Scope { with, source },
+        alias: query.alias,
         where_: None,
         group_by: Vec::new(),
         having: None,
         order_by: parts.order,
-        ..query
+        offset: query.offset,
+        limit: query.limit,
     })
 }
 

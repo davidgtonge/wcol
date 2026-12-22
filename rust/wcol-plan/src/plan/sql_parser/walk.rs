@@ -81,13 +81,16 @@ pub(super) type Nested<'s, 'a> = (Option<&'s mut usize>, &'s mut Written<'a>);
 /// those of its SELECT list, FROM, WHERE, GROUP BY, HAVING and ORDER BY.
 pub(super) fn nested_mut<'s, 'a>(query: &'s mut Written<'a>) -> Vec<Nested<'s, 'a>> {
     let Query {
+        distinct: _,
         select,
         from,
+        alias: _,
         where_,
         group_by,
         having,
         order_by,
-        ..
+        offset: _,
+        limit: _,
     } = query;
     let mut found: Vec<Nested<'s, 'a>> = (from.with.iter_mut())
         .map(|cte| (Some(&mut cte.id), &mut cte.query))

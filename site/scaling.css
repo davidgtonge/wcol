@@ -1,8 +1,5 @@
 /* The Scaling page's charts, and its dark theme: the rest of the site is light only. */
 :root {
-  --wcol: #2f66a8;
-  --duckdb: #c8691c;
-  --clickhouse: #1f8f7a;
   --heat: #5a2a6b;
 }
 

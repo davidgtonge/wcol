@@ -15,7 +15,7 @@ import { createServer } from "node:http";
 import fs from "node:fs";
 import path from "node:path";
 import { Miniflare } from "miniflare";
-import { buildWorkers, coordinatorOut, distDir, nodeOut } from "./build-workers.ts";
+import { buildWorkers, coordinatorOut, distDir, LOCAL_COMPATIBILITY, nodeOut } from "./build-workers.ts";
 import { tsvQueries, UNSUPPORTED } from "./clickbench-catalog.ts";
 import { expectedSql, oracleFor, rowsMatch } from "./clickbench-oracle.ts";
 import { assert, asText, hashPartitions, type JobRecord, jobRows, localDuckDb, ROOT, timedRecord, waitForJob } from "./harness.ts";
@@ -129,7 +129,7 @@ function miniflare(): Miniflare {
           { type: "ESModule", path: coordinatorOut },
           { type: "CompiledWasm", path: path.join(distDir, "wcol_coordinator.wasm") },
         ],
-        compatibilityDate: "2026-01-01",
+        ...LOCAL_COMPATIBILITY,
         bindings: {
           WCOL_ALLOW_ANONYMOUS: "1",
           WCOL_MAX_NODES: MAX_NODES,
@@ -154,7 +154,7 @@ function miniflare(): Miniflare {
           { type: "ESModule", path: nodeOut },
           { type: "CompiledWasm", path: path.join(distDir, "wcol_node.wasm") },
         ],
-        compatibilityDate: "2026-01-01",
+        ...LOCAL_COMPATIBILITY,
         durableObjects: {
           WCOL_NODE: { className: "WcolNode", useSQLite: true },
           // Hash scans claim their units on the job's coordinator, as in wrangler.node.toml.

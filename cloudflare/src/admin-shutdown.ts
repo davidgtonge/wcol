@@ -22,11 +22,11 @@ export type ShutdownEnv = R2Env & {
 type AbortParams = { jobId: string; executionAttempt: number; error?: string };
 
 type NodeStub = {
-  abortHashAttempt(params: AbortParams): Promise<void>;
+  abortHashAttempt(params: AbortParams): Promise<unknown>;
   purgeStorage(): Promise<{ ok: true; tablesBefore: number }>;
 };
 
-type ReducerStub = { abortHashAttempt(params: AbortParams): Promise<void> };
+type ReducerStub = { abortHashAttempt(params: AbortParams): Promise<unknown> };
 
 type CoordinatorStub = { purgeStorage(): Promise<{ ok: true }> };
 

@@ -1,5 +1,6 @@
 import type { ContainerInstance } from "./containers.ts";
 import type { ReducerRuntime } from "./session.ts";
+import type { ErrorReceipt } from "../../../src/runtime/error-class.ts";
 import type { HostBytes } from "../../../src/runtime/host/host-bytes.ts";
 import type { ReducerIngressSession } from "../../../src/runtime/host/scan-edge-session.ts";
 import type { StreamRunStats } from "../../../src/runtime/host/wasm-stream.ts";
@@ -103,7 +104,7 @@ export type PrepareReducerParams = {
 /**
  * A prepared task's output: its RPC body, or Parquet objects it uploads (through the shard
  * export the plan puts after it, `exportProgram`, when set); the body then carries only the
- * receipt, `{ objects }` or `{ error, errorClass }` (`errorReceipt`).
+ * receipt, `{ objects }`. A body that fails tells its reader nothing: `abortHashAttempt` does.
  */
 export type PreparedOutput =
   | { kind: "body" }
@@ -160,7 +161,8 @@ export type GraphTaskNode = {
   waitConsumeReady(params: HashAttemptParams): Promise<void>;
   completeScan(params: HashAttemptParams): Promise<void>;
   sealReducer(params: HashAttemptParams): Promise<void>;
-  abortHashAttempt(params: HashAttemptParams & { error?: string }): Promise<void>;
+  /** Stop the attempt here. Answers with the first failure its tasks had here before this. */
+  abortHashAttempt(params: HashAttemptParams & { error?: string }): Promise<ErrorReceipt | undefined>;
   /** Asked after `prepareReducer`, off the job's critical path. */
   placement(): Promise<ReducerPlacementFacts>;
 };
@@ -193,6 +195,7 @@ export type RunProgramOptions = {
   chunks: () => number;
   closePort?: (port: number) => void | Promise<void>;
   onActivity?: () => void;
+  onFailure?: (error: unknown) => void;
   /**
    * Keep the object in memory until a diagnostic write lands. The task does not wait for it,
    * and it does not hold the node (`PrepareReducerOnNodeOptions.waitUntil` does).
@@ -240,6 +243,8 @@ export type RunResidentTaskOnNodeOptions = {
 
 export type NodeRunHooks = {
   onActivity?: () => void;
+  /** Told the task's failure when it happens, before the clean-up and records that wait on R2. */
+  onFailure?: (error: unknown) => void;
   /** False once a newer execution owns the node. Wasm and ingress stay with that owner. */
   ownsSession?: () => boolean;
   /** Fires when the node releases this execution (abort, lease expiry, failure). */

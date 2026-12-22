@@ -21,6 +21,8 @@ export type JobRecord = {
   jobId?: string;
   state?: string;
   error?: string;
+  errorClass?: string;
+  executionAttempt?: number;
   nodeCount?: number;
   rows?: unknown[][];
   truncated?: boolean;

@@ -88,18 +88,24 @@ export async function prepareReducerOnNode(options: PrepareReducerOnNodeOptions)
           write: writePort,
           chunks,
           onActivity: hooks?.onActivity,
+          onFailure: hooks?.onFailure,
           background,
           inputLatch,
           hostBytes,
           poolLayout: { inputs: session.expectedScans, outputs: 1 },
         });
-      const output = params.output ?? { kind: "body" };
-      if (output.kind === "body") {
-        await runReducer(async (_port, chunk) => write(chunk));
-        return;
+      try {
+        const output = params.output ?? { kind: "body" };
+        if (output.kind === "body") {
+          await runReducer(async (_port, chunk) => write(chunk));
+          return;
+        }
+        const objects = await exportReducerOutput(env, () => options.wasm.load(), params.taskId, output, runReducer);
+        await write(new TextEncoder().encode(JSON.stringify({ objects })));
+      } catch (error) {
+        hooks?.onFailure?.(error);
+        throw error;
       }
-      const objects = await exportReducerOutput(env, () => options.wasm.load(), params.taskId, output, runReducer);
-      await write(new TextEncoder().encode(JSON.stringify({ objects })));
     },
     releaseOwned,
     owns,

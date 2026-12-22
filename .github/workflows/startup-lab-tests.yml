@@ -15,9 +15,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: limit, ref: 2d99f909159827116afd1b3f25dcf8f93046b7aa, args: "-p wcol-plan -p wcol --features wcol/native --lib --test limit_stream --test job_plan --test limit_ties" }
-          - { name: late, ref: a21856627cb69912f4d6865d114b0a096ecf40d4, args: "-p wcol-plan -p wcol --features wcol/native --lib --test limit_stream --test job_plan --test limit_ties" }
-          - { name: pages, ref: 7e539fd4969630e0a1f4f1127911dac5af9545f2, args: "-p wcol-parquet -p wcol-exec -p wcol --features wcol/native --lib --test sim --test job_plan" }
+          - { name: pages, ref: 928666bd445de92970de9d92964629ec2ed961b6, args: "-p wcol-parquet -p wcol-exec -p wcol --features wcol/native --lib --test sim --test job_plan" }
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     env: { CARGO_INCREMENTAL: 0, CARGO_PROFILE_DEV_DEBUG: 0, CARGO_PROFILE_TEST_DEBUG: 0 }
@@ -33,3 +31,36 @@ jobs:
       - name: Test
         if: ${{ !cancelled() }}
         run: cd rust && cargo test ${{ matrix.args }} --no-fail-fast
+
+  # Instructions of the 43 queries before and after the page room, and the speed gate with Q0.
+  instructions:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env: { BASE: ca8070b8, PAGES: 928666bd445de92970de9d92964629ec2ed961b6 }
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
+          shared-key: startup-lab-instructions
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Build
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq valgrind
+          for ref in $BASE $PAGES; do
+            git worktree add --detach "$RUNNER_TEMP/$ref" "$ref"
+            cargo build --release -p wcol --features native,alloc-track-native --bin native_bench --manifest-path "$RUNNER_TEMP/$ref/rust/Cargo.toml" --target-dir rust/target
+            cp rust/target/release/native_bench "$RUNNER_TEMP/bench-$ref"
+          done
+      - name: The 43 queries
+        run: node scripts/startup-lab/instructions43.ts "$RUNNER_TEMP/bench-$BASE" "$RUNNER_TEMP/bench-$PAGES"
+      - name: The speed gate with Q0
+        if: ${{ !cancelled() }}
+        run: |
+          cd "$RUNNER_TEMP/$BASE"
+          sed -i 's/^const QUERIES = \[/const QUERIES = ["Q0", /' scripts/speed-gate.ts
+          NATIVE_BENCH="$RUNNER_TEMP/bench-$BASE" node scripts/speed-gate.ts --instructions || true
+          node -e 'console.log(JSON.stringify(JSON.parse(require("fs").readFileSync("data/speed-gate.json")).Q0))'

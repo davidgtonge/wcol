@@ -1,6 +1,7 @@
 /**
  * One object behind an http(s) URL, read by byte ranges. Under Node the request goes through
  * a keep-alive `node:http(s)` agent; elsewhere through `fetch`. Both share one retry policy.
+ * Neither follows a redirect: the caller checked this URL's host, not where it might lead.
  */
 
 import { WcolError } from "../../error-class.ts";
@@ -100,7 +101,12 @@ async function nodeGet(url: string, headers: Record<string, string>): Promise<Ra
 
 /** One ranged GET over `fetch`. Network errors and the timeout reject. */
 async function fetchGet(url: string, headers: Record<string, string>): Promise<RangeResponse> {
-  const response = await fetch(url, { cache: "no-store", headers, signal: AbortSignal.timeout(RANGE_TIMEOUT_MS) });
+  const response = await fetch(url, {
+    cache: "no-store",
+    headers,
+    redirect: "manual",
+    signal: AbortSignal.timeout(RANGE_TIMEOUT_MS),
+  });
   const record: Headers = {};
   response.headers.forEach((value, key) => {
     record[key] = value;
@@ -160,9 +166,9 @@ async function withRetry(what: string, send: () => Promise<RangeResponse>): Prom
 
 /** A non-206 answer to a range request: 200 means the server ignored the range. */
 function rangeRefused(what: string, status: number): Error {
-  return status === 200
-    ? new Error(`${what}: range request was ignored (status 200)`)
-    : new Error(`${what} failed with status ${status}`);
+  if (status === 200) return new Error(`${what}: range request was ignored (status 200)`);
+  if (status >= 300 && status < 400) return new Error(`${what}: redirected (status ${status}), and redirects are not followed`);
+  return new Error(`${what} failed with status ${status}`);
 }
 
 const CONTENT_RANGE = /^bytes (\d+)-(\d+)\/(\d+)$/;

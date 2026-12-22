@@ -6,7 +6,7 @@ import path from "node:path";
 import { DuckDBInstance } from "@duckdb/node-api";
 import { planJob, readParquetFooter } from "../src/runtime/coordinator/plan-dispatch.ts";
 import { COORDINATOR_SLOT, type ExecutionPlan } from "../src/runtime/coordinator/execution-graph.ts";
-import { NO_FAILURE, bySlot, runGraph, type GraphRemote, type PreparedTask } from "../src/runtime/coordinator/run-graph.ts";
+import { bySlot, runGraph, type GraphRemote, type PreparedTask } from "../src/runtime/coordinator/run-graph.ts";
 import { localWork } from "../src/runtime/coordinator/unit-claims.ts";
 import { WcolError } from "../src/runtime/error-class.ts";
 import { createInProcessRemote } from "../src/runtime/host/in-process.ts";
@@ -151,7 +151,7 @@ describe("hash job failure propagation", () => {
                 completeInput: async () => undefined,
                 seal: async () => null,
                 abort: async () => undefined,
-                failure: NO_FAILURE,
+                failure: Promise.resolve(null),
               };
             },
             runScan: (task) =>

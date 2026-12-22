@@ -1,38 +1,18 @@
 //! A grouped query's windows, which the planner cannot run where they stand, split from its
 //! groups as if they had been written so: the windows read the groups from the grouped query
 //! nested in their own, which runs as a step that writes a table ([`super::Nesting::Table`]).
-//! A pure rewrite of the syntax tree as the parser closes the query, so that the query it
-//! nests takes the next id, before its reader's. A query of another shape, or whose columns
-//! cannot all be named, is left as written, which the planner refuses.
+//! A pure rewrite of the syntax tree, which [`super::unnest`] applies. A query of another
+//! shape, or whose columns cannot all be named, is left as written, which the planner refuses.
 
 use super::inline::{grouped, has_window};
 use super::lower::same_name;
 use super::walk::children_mut;
-use super::{Expr, Ident, Names, OrderItem, PResult, Query, Scope, SelectItem, Source, Written};
+use super::{Expr, Ident, Names, OrderItem, Query, Scope, SelectItem, Source, Written};
 
-/// The nested query's SELECT list, and its reader's, with its reader's ORDER BY.
-pub(super) struct Parts<'a> {
-    pub(super) inner: Vec<SelectItem<'a>>,
-    pub(super) outer: Vec<SelectItem<'a>>,
-    pub(super) order: Vec<OrderItem<'a>>,
-}
-
-/// `query`, its groups split from its windows, each column it adds named `#g0`, `#g1`... in
-/// `names`; `close` numbers the query it nests.
-pub(super) fn split<'a>(
-    query: Written<'a>,
-    names: &'a Names,
-    mut close: impl FnMut() -> PResult<usize>,
-) -> PResult<Written<'a>> {
-    match split_groups(&query, names) {
-        Some(parts) => nest(query, parts, &mut close),
-        None => Ok(query),
-    }
-}
-
-/// `query`'s groups, each item without a window and each value a window reads, and the row
-/// query over them that computes its windows, which read them by name.
-fn split_groups<'a>(query: &Written<'a>, names: &'a Names) -> Option<Parts<'a>> {
+/// `query`'s groups, each item without a window and each value a window reads, nested in the row
+/// query that computes its windows, which read them by name: `#g0`, `#g1`... in `names` for each
+/// column it adds.
+pub(super) fn split<'a>(query: &Written<'a>, names: &'a Names) -> Option<Written<'a>> {
     let windowed = query.select.iter().any(|item| has_window(&item.expr));
     // An ordinal key counts the items as written, which the grouped query no longer holds.
     let ordinal = query.group_by.iter().any(|key| matches!(key, Expr::Int(_)));
@@ -56,43 +36,50 @@ fn split_groups<'a>(query: &Written<'a>, names: &'a Names) -> Option<Parts<'a>> 
     for item in (order.iter_mut()).filter(|item| !is_alias(&item.expr, &query.select)) {
         lift_groups(&mut item.expr, &mut inner, names)?;
     }
-    Some(Parts {
-        inner,
-        outer,
-        order,
-    })
+    Some(nest(query.clone(), inner, outer, order))
 }
 
-/// `query` reading `parts.inner` as a query nested in it, which takes its FROM, WHERE,
-/// GROUP BY and HAVING; its WITH, DISTINCT, ORDER BY and LIMIT stay, its WITH for both to read.
+/// `query` selecting `outer`, by `order`, from a query of `inner` nested in it, which takes its
+/// FROM, WHERE, GROUP BY and HAVING; its WITH, DISTINCT and LIMIT stay, its WITH for both to read.
 pub(super) fn nest<'a>(
-    mut query: Written<'a>,
-    parts: Parts<'a>,
-    close: &mut impl FnMut() -> PResult<usize>,
-) -> PResult<Written<'a>> {
-    let with = std::mem::take(&mut query.from.with);
+    query: Written<'a>,
+    inner: Vec<SelectItem<'a>>,
+    outer: Vec<SelectItem<'a>>,
+    order: Vec<OrderItem<'a>>,
+) -> Written<'a> {
+    let Scope { with, source } = query.from;
     let inner = Query {
         distinct: false,
-        select: parts.inner,
+        select: inner,
+        from: Scope {
+            with: Vec::new(),
+            source,
+        },
+        alias: query.alias,
+        where_: query.where_,
+        group_by: query.group_by,
+        having: query.having,
         order_by: Vec::new(),
         offset: None,
         limit: None,
-        ..query.clone()
     };
     let source = Source::Nested {
-        id: close()?,
+        id: 0,
         query: Box::new(inner),
         columns: Vec::new(),
     };
-    Ok(Query {
-        select: parts.outer,
+    Query {
+        distinct: query.distinct,
+        select: outer,
         from: Scope { with, source },
+        alias: query.alias,
         where_: None,
         group_by: Vec::new(),
         having: None,
-        order_by: parts.order,
-        ..query
-    })
+        order_by: order,
+        offset: query.offset,
+        limit: query.limit,
+    }
 }
 
 /// `expr` over groups, a column of `inner` read by name unless a literal; a window's
@@ -120,37 +107,32 @@ fn lift_groups<'a>(
             (children_mut(expr).into_iter()).try_for_each(|part| lift_groups(part, inner, names))
         }
         _ => {
-            *expr = Expr::Ident(column(expr, inner, names)?);
+            let hidden = |item: &&SelectItem<'_>| item.alias.is_some_and(|a| a.0.starts_with("#g"));
+            let name = names.add(format!("#g{}", inner.iter().filter(hidden).count()));
+            *expr = Expr::Ident(column(expr, name, inner)?);
             Some(())
         }
     }
 }
 
-/// The name of the item of `inner` that is `expr`, added under the next hidden name if none is.
-fn column<'a>(
+/// The name of the item of `inner` that is `expr`, added as `name` if none is: `None` where that
+/// item has no name, or another has `name`.
+pub(super) fn column<'a>(
     expr: &Expr<'a>,
+    name: Ident<'a>,
     inner: &mut Vec<SelectItem<'a>>,
-    names: &'a Names,
 ) -> Option<Ident<'a>> {
     if let Some(item) = inner.iter().find(|item| item.expr == *expr) {
-        return name(item);
+        return item.name();
     }
-    let hidden = |item: &&SelectItem<'_>| item.alias.is_some_and(|alias| alias.0.starts_with("#g"));
-    let alias = names.add(format!("#g{}", inner.iter().filter(hidden).count()));
+    if (inner.iter()).any(|item| item.alias.is_some_and(|alias| same_name(alias, name))) {
+        return None;
+    }
     inner.push(SelectItem {
         expr: expr.clone(),
-        alias: Some(alias),
+        alias: Some(name),
     });
-    Some(alias)
-}
-
-/// The name an item gives its column, if it is a column's or it has an alias.
-fn name<'a>(item: &SelectItem<'a>) -> Option<Ident<'a>> {
-    match (&item.alias, &item.expr) {
-        (Some(alias), _) => Some(*alias),
-        (None, Expr::Ident(name) | Expr::Qualified { column: name, .. }) => Some(*name),
-        _ => None,
-    }
+    Some(name)
 }
 
 /// Whether `expr` names one of `select`'s aliases, which an ORDER BY reads first.

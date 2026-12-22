@@ -15,7 +15,7 @@ import { WcolReducer } from "../cloudflare/src/node/reducer-container.ts";
 import { installNodeWasm } from "../cloudflare/src/wasm.ts";
 import type { ExecutionPlan } from "../src/runtime/coordinator/execution-graph.ts";
 import { planJob, readParquetFooter } from "../src/runtime/coordinator/plan-dispatch.ts";
-import { NO_FAILURE, runGraph, sinkObjects, type GraphRemote, type ObjectPart, type PreparedTask, type SinkObject } from "../src/runtime/coordinator/run-graph.ts";
+import { runGraph, sinkObjects, type GraphRemote, type ObjectPart, type PreparedTask, type SinkObject } from "../src/runtime/coordinator/run-graph.ts";
 import { claimingReadAt, localWork } from "../src/runtime/coordinator/unit-claims.ts";
 import { runScanStreamPool } from "../src/runtime/host/run-scan-stream-pool.ts";
 import { instantiateCoordinatorWasm, instantiateNodeWasm } from "../src/runtime/host/wasm-node.ts";
@@ -159,7 +159,7 @@ async function exportWithContainers(sql: string, output: MemoryR2SpillBucket, sp
           },
           abort: (error) => reducer.abortHashAttempt({ ...attempt, error: String(error) }),
           // A failed container fails its receipt, which the seal awaits.
-          failure: NO_FAILURE,
+          failure: Promise.resolve(null),
         };
         reducerFor(task.taskId).resolve(prepared);
         return prepared;

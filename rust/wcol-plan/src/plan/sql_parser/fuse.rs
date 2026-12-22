@@ -4,10 +4,9 @@
 //! combination keeps. A pure rewrite of the syntax tree, which [`super::unnest`] applies where
 //! it fits.
 
-use super::inline::children;
 use super::lower::same_name;
-use super::walk::visit_mut;
-use super::{AggFn, Expr, Ident, OrderItem, Query, Scope, SelectItem, Source, Written};
+use super::walk::{children, visit_mut};
+use super::{AggFn, Expr, Ident, OrderItem, Query, SelectItem, Source, Written};
 use wcol_predicate::CmpOp;
 
 /// A grouped query of one source, its names unqualified: what fusion combines.
@@ -27,24 +26,32 @@ impl<'a> Branch<'a> {
     /// `query` as a branch: a query of a table or WITH query that groups by expressions, neither
     /// DISTINCT, cut nor windowed, and nesting no query; `None` otherwise. A HAVING's name of a
     /// SELECT alias is the aliased expression, as planning reads it.
-    pub fn of(query: &Written<'a>) -> Option<Self> {
-        let Source::Named(source) = query.from.source else {
+    pub fn of(query: Written<'a>) -> Option<Self> {
+        let Query {
+            distinct,
+            mut select,
+            from,
+            alias,
+            where_,
+            group_by: mut keys,
+            mut having,
+            mut order_by,
+            offset,
+            limit,
+        } = query;
+        let Source::Named(source) = from.source else {
             return None;
         };
-        let cut = query.limit.is_some() || query.offset.is_some();
-        let ordinal = query.group_by.iter().any(|key| matches!(key, Expr::Int(_)));
-        if cut || query.distinct || ordinal || !query.from.with.is_empty() {
+        let cut = limit.is_some() || offset.is_some();
+        let ordinal = keys.iter().any(|key| matches!(key, Expr::Int(_)));
+        if cut || distinct || ordinal || !from.with.is_empty() {
             return None;
         }
-        let mut select = query.select.clone();
-        let mut keys = query.group_by.clone();
-        let mut having = query.having.clone();
         if let Some(having) = &mut having {
             unalias(having, &select, &keys);
         }
-        let mut filter = query.where_.clone().map_or_else(Vec::new, conjuncts);
-        let mut order_by = query.order_by.clone();
-        let name = query.alias.unwrap_or(source);
+        let mut filter = where_.map_or_else(Vec::new, conjuncts);
+        let name = alias.unwrap_or(source);
         let exprs = (select.iter_mut().map(|item| &mut item.expr))
             .chain(&mut filter)
             .chain(&mut keys)
@@ -198,19 +205,12 @@ pub(super) fn fuse<'a>(
         return None;
     }
     let query = Query {
-        distinct: false,
         select: selects[0].clone(),
-        from: Scope {
-            with: Vec::new(),
-            source: Source::Named(source),
-        },
-        alias: None,
         where_: conjunction(where_),
         group_by: keys,
         having: conjunction(having),
         order_by,
-        offset: None,
-        limit: None,
+        ..Written::plain(Vec::new(), Source::Named(source))
     };
     Some((query, selects))
 }

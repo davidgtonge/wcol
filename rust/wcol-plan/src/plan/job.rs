@@ -10,7 +10,7 @@ use wcol_data::catalog::{Logical, TimeUnit};
 
 use crate::plan::distributed::ParquetOutputPolicy;
 use crate::plan::output_plan::OutputLayout;
-use crate::plan::sql_parser::{inline, parse_statement, KMeansOptions, Names, Statement};
+use crate::plan::sql_parser::{inline, parse_statement, unnest, KMeansOptions, Names, Statement};
 
 /// One object. A prefix, a glob, and a list are not a source.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -103,12 +103,13 @@ pub fn parse_job_request(body: &str) -> Result<JobRequest, String> {
         .as_deref()
         .filter(|text| text.trim_start().to_ascii_uppercase().starts_with("CREATE"))
     {
+        let names = Names::default();
         if let Statement::CreateModel {
             name,
             options,
             query,
             query_sql,
-        } = parse_statement(sql_text, &Names::default())
+        } = parse_statement(sql_text)
             .map_err(|err| format!("sql parse error at {}: {}", err.at, err.msg))?
         {
             if obj.get("output").is_some() {
@@ -116,7 +117,7 @@ pub fn parse_job_request(body: &str) -> Result<JobRequest, String> {
             }
             let source = one_source(sources)?;
             // A query the planner does not read is refused as planning refuses it.
-            if let Ok((query, _)) = inline(&query, &[]) {
+            if let Ok((query, _)) = unnest(*query, &names).and_then(|query| inline(&query, &[])) {
                 if query.from.0 != source.table {
                     return Err(format!("FROM {} is not a table in sources", query.from.0));
                 }

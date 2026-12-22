@@ -8,7 +8,6 @@
 
 import type { GraphPlan } from "../coordinator/job-replay.ts";
 import {
-  NO_FAILURE,
   runGraph,
   type GraphRemote,
   type GraphResult,
@@ -272,7 +271,7 @@ export function createInProcessRemote(options: InProcessOptions): InProcessRemot
           await out.fail(error);
           await running.catch(() => undefined);
         },
-        failure: running.then(() => NO_FAILURE, (error: unknown) => error),
+        failure: running.then(() => null, (error: unknown) => ({ error })),
         invokedSlots: [task.slot],
       };
       ready.resolve(handle);

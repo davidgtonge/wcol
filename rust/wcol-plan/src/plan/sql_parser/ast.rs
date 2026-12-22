@@ -24,6 +24,29 @@ pub struct Query<'a, From = Ident<'a>> {
 /// A query as written: its FROM may name a query of its WITH, or nest one.
 pub type Written<'a> = Query<'a, Scope<'a>>;
 
+impl<'a> Written<'a> {
+    /// `SELECT exprs FROM source`.
+    pub(super) fn plain(exprs: Vec<Expr<'a>>, source: Source<'a>) -> Self {
+        Self {
+            distinct: false,
+            select: (exprs.into_iter())
+                .map(|expr| SelectItem { expr, alias: None })
+                .collect(),
+            from: Scope {
+                with: Vec::new(),
+                source,
+            },
+            alias: None,
+            where_: None,
+            group_by: Vec::new(),
+            having: None,
+            order_by: Vec::new(),
+            offset: None,
+            limit: None,
+        }
+    }
+}
+
 /// What a written query reads: its FROM, after the queries its WITH names, which its FROM and
 /// any query nested in it may read, each of them those named before it.
 #[derive(Debug, Clone, PartialEq)]
@@ -134,6 +157,17 @@ impl Default for KMeansOptions {
 pub struct SelectItem<'a> {
     pub expr: Expr<'a>,
     pub alias: Option<Ident<'a>>,
+}
+
+impl<'a> SelectItem<'a> {
+    /// The name it answers to, if any: its alias, else its column's.
+    pub(super) fn name(&self) -> Option<Ident<'a>> {
+        match (self.alias, &self.expr) {
+            (Some(alias), _) => Some(alias),
+            (None, Expr::Ident(name) | Expr::Qualified { column: name, .. }) => Some(*name),
+            (None, _) => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]

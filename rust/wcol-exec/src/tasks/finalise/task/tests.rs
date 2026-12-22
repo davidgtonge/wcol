@@ -37,6 +37,16 @@ const R2: RunParts = RunParts::Equal(RUN_PART_BYTES);
 /// The planner's group target, a reducer's and a merging finaliser's.
 const TARGET: u64 = 16 << 20;
 
+/// Write what `tail`'s sink holds to `out`.
+fn drain(tail: &mut Tail, out: &mut Vec<u8>) {
+    while tail.sink.pending_port().is_some() {
+        let mut slot = vec![0; SLOT_BYTES as usize];
+        let n = tail.sink.write(0, &mut slot).unwrap();
+        assert!(n > 0, "a frame fits a slot");
+        out.extend_from_slice(&slot[..n]);
+    }
+}
+
 /// A merging finaliser of `INPUTS` producers.
 fn program(query: Query) -> FinaliseProgram {
     FinaliseProgram {
@@ -578,13 +588,6 @@ fn a_frame_refused_while_the_tail_waits_is_taken_once_when_offered_again() {
     let mut room = Room::new(0);
     let mut tail = Tail::open(&[], false, 4096).unwrap();
     let mut out = Vec::new();
-    let drain = |tail: &mut Tail, out: &mut Vec<u8>| {
-        while tail.sink.pending_port().is_some() {
-            let mut slot = vec![0; 4096];
-            let n = tail.sink.write(0, &mut slot).unwrap();
-            out.extend_from_slice(&slot[..n]);
-        }
-    };
     for frame in &frames {
         assert!(Merge::offer(&mut values, &mut room, &mut tail, frame.groups()).unwrap());
         assert!(tail.sink.pending_port().is_some(), "the frame's rows wait");
@@ -1218,7 +1221,9 @@ fn a_row_finaliser_asks_room_for_the_rows_its_sort_holds_and_fails_if_refused() 
         ingress.feed(first).unwrap();
         let batches = ingress.take_batches();
         let hold = |batch: &OwnedWcolBatch| {
-            batch.heap_bytes() + 2 * batch.plain_bytes() + batch.row_count() * SORT_ROW_BYTES
+            2 * size_of::<OwnedWcolBatch>()
+                + batch.gather_bytes(|_| true)
+                + batch.row_count() * SORT_ROW_BYTES
         };
         assert_eq!(held, batches.iter().map(hold).sum::<usize>());
         match granted {
@@ -1226,7 +1231,8 @@ fn a_row_finaliser_asks_room_for_the_rows_its_sort_holds_and_fails_if_refused() 
                 rows.grown(true).unwrap();
                 assert_eq!(rows.growth(), None);
                 rows.feed(0, rest, &mut tail).unwrap();
-                assert!(rows.end(0, &mut tail).unwrap());
+                rows.end(0).unwrap();
+                assert!(rows.ports_ended());
             }
             false => {
                 let error = rows.grown(false).unwrap_err();
@@ -1247,57 +1253,72 @@ fn a_sort_holds_a_dictionary_its_batches_share_once() {
     let first = dictionary_batch(0, 300, (0..1000).collect());
     let shared = first.clone();
     let own = dictionary_batch(0, 300, (0..1000).collect());
-    let order = |batch: &OwnedWcolBatch| batch.row_count() * SORT_ROW_BYTES;
-    let hold = |batch: &OwnedWcolBatch| batch.heap_bytes() + 2 * batch.plain_bytes() + order(batch);
-    let unshared =
-        shared.heap_bytes_counting(|_| false) + 2 * shared.plain_bytes() + order(&shared);
+    let hold = |batch: &OwnedWcolBatch, new: bool| {
+        2 * size_of::<OwnedWcolBatch>()
+            + batch.gather_bytes(|_| new)
+            + batch.row_count() * SORT_ROW_BYTES
+    };
+    let unshared = hold(&shared, false);
     assert!(
-        unshared + 8000 < hold(&shared),
+        unshared + 6000 < hold(&shared, true),
         "the entries are most of it"
     );
-    let want = hold(&first) + unshared + hold(&own);
+    let want = hold(&first, true) + unshared + hold(&own, true);
     for batch in [first, shared, own] {
         tail.push(batch).unwrap();
     }
     assert_eq!(tail.held(), want);
 }
 
-/// Rows a sort releases at the end wait for room before a later sort holds them, and go on
-/// once the host grants it.
+/// Sorted rows go to the sink a slot's worth at a time, each written before the next, and only
+/// as many as a limit takes.
 #[test]
-fn rows_wait_for_room_between_two_sorts() {
-    use super::{RowPort, Rows};
+fn sorted_rows_leave_a_slot_at_a_time() {
     let input = row_batches(|b, r| (b * 300 + r) as i64);
+    let steps = |fetch| {
+        [
+            CoordinatorStep::Sort(vec![sort(USER, true)]),
+            CoordinatorStep::Limit { skip: 0, fetch },
+        ]
+    };
+    let sends = |fetch| {
+        let steps = steps(fetch);
+        let mut tail = Tail::open(&steps.iter().collect::<Vec<_>>(), false, 4096).unwrap();
+        let mut ingress = RowBatchWcsIngress::new();
+        ingress.feed(&input).unwrap();
+        for batch in ingress.take_batches() {
+            tail.push(batch).unwrap();
+        }
+        let (mut sends, mut out) = (0, Vec::new());
+        while !tail.end().unwrap() {
+            assert!(tail.sink.pending_port().is_some());
+            drain(&mut tail, &mut out);
+            sends += 1;
+        }
+        sends
+    };
+    let (all, ten) = (sends(None), sends(Some(10)));
+    assert!(all > 1, "{all}");
+    assert_eq!(ten, 1);
+}
+
+/// A limit's rows go on in batches, which a sort, window or join after it would have to gather
+/// again: no plan has one.
+#[test]
+fn a_sort_after_a_limit_is_refused() {
     let steps = [
-        CoordinatorStep::Sort(vec![sort(USER, false)]),
+        CoordinatorStep::Limit {
+            skip: 0,
+            fetch: Some(1),
+        },
         CoordinatorStep::Sort(vec![sort(USER, true)]),
-        CoordinatorStep::Project(vec![REGION, USER]),
     ];
-    let mut tail = Tail::open(
+    assert!(Tail::open(
         &steps.iter().collect::<Vec<_>>(),
         false,
-        SLOT_BYTES as usize,
+        SLOT_BYTES as usize
     )
-    .unwrap();
-    let mut rows = Rows {
-        ports: vec![RowPort::Waiting],
-        room: Room::new(0),
-        scopes: Scopes::default(),
-        copied: 0,
-    };
-    rows.feed(0, &input, &mut tail).unwrap();
-    rows.grown(true).unwrap();
-    let held = tail.held();
-    assert!(!rows.end(0, &mut tail).unwrap(), "the second sort waits");
-    assert!(rows.growth().is_some());
-    assert_eq!(tail.held(), held, "nothing more held before the room");
-    rows.grown(true).unwrap();
-    assert!(rows.end_tail(&mut tail).unwrap());
-    assert!(tail.held() > held);
-    // Through a pool, which grants each growth, the rows come out by the second sort.
-    let out = row_tail(steps.to_vec(), &[input]);
-    let want = limited((0..900).rev(), (0, None), |user| user % 3);
-    assert_eq!(rows_in_order(&out), want);
+    .is_err());
 }
 
 /// A late read's row-id column in these tests.

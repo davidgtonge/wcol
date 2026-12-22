@@ -169,7 +169,7 @@ user approved two changes:
   per grow; 4.3 s of the default's 50.2 s on full hits). No other layout change.
 
 - **One timed run at a time.** Wrap every timed run in
-  `flock /Users/addmaple/sites/dtonge/wcol-phase6/data/bench.lock …` and start it only at load
+  `flock data/bench.lock …` and start it only at load
   under 3; record the load. Builds and tests take no lock.
 - **DuckDB on full hits** only through the comparison driver: the same budget, 4 threads, one
   query per process, killed past 6 GiB resident. Never uncapped.
@@ -333,16 +333,17 @@ spill follow the excess over the budget whatever the sizes; not started. Data:
   If free space (`df -h /System/Volumes/Data`) falls under 15 GB, stop and report it rather
   than deleting anything.
 
-- Data is untracked, so it is not in your worktree. Read it from these, and never write there:
-  - `/Users/addmaple/sites/dtonge/wcol-phase6/data/hits_subset_500k.parquet` (5 row groups);
-  - `/Users/addmaple/sites/dtonge/wcol/data/hits_subset_2m.parquet` (17 row groups);
-  - `/Users/addmaple/sites/dtonge/wcol-phase6/data/hits_subset_2m_rg32k.parquet` (the same 2M
+- Data is untracked, so it is not in your worktree. Read it from the main checkout's, and never
+  write there:
+  - `data/hits_subset_500k.parquet` (5 row groups);
+  - `data/hits_subset_2m.parquet` (17 row groups);
+  - `data/hits_subset_2m_rg32k.parquet` (the same 2M
     rows in 62 row groups);
-  - `/Users/addmaple/sites/dtonge/wcol/data/hits_subset.parquet` (6M rows, 49 row groups);
-  - `/Users/addmaple/sites/dtonge/wcol-phase6/data/hits-full/hits.parquet` (full hits, 100M rows;
+  - `data/hits_subset.parquet` (6M rows, 49 row groups);
+  - `data/hits-full/hits.parquet` (full hits, 100M rows;
     see round two before using it).
 - `node_modules` is untracked too. For npm scripts, link it:
-  `ln -s /Users/addmaple/sites/dtonge/wcol-phase6/node_modules node_modules`.
+  `ln -s <main checkout>/node_modules node_modules`.
 - Never run the DuckDB oracle on the full hits dataset without asking the user: it has crashed
   this machine. The subsets above are fine; on the 6M one, cap DuckDB's memory
   (`ORACLE_MEMORY=4GB`).
@@ -385,7 +386,7 @@ cd rust && cargo build -p wcol-reducer-server
 local ClickBench run whatever planner was last built. Build it before them.
 
 ```bash
-RUNS=3 npm run -s bench:native -- /Users/addmaple/sites/dtonge/wcol-phase6/data/hits_subset_500k.parquet
+RUNS=3 npm run -s bench:native -- data/hits_subset_500k.parquet
 ```
 
 `npm test`, and `npm run -s clickbench:local` for both JSON and `CLICKBENCH_OUTPUT=parquet`,

@@ -222,8 +222,9 @@ export class WcolReducer extends DurableObject<GraphTaskEnv> {
    * the container cannot reach the coordinator, and a reducer merging spilled runs sends
    * nothing else for minutes. Looks twice per interval, one look at a time.
    */
-  private beatWhileRunning(params: PrepareReducerParams): () => void {
-    const beat = coordinatorHeartbeat(this.env, params, params.heartbeatMs);
+  private beatWhileRunning({ jobId, executionAttempt, heartbeatMs }: PrepareReducerParams): () => void {
+    // Not `params` below: the closure outlives the attempt, and would hold its program.
+    const beat = coordinatorHeartbeat(this.env, { jobId, executionAttempt }, heartbeatMs);
     let seen = 0;
     let stopped = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -234,9 +235,9 @@ export class WcolReducer extends DurableObject<GraphTaskEnv> {
         seen = steps;
         beat();
       }
-      if (!stopped) timer = setTimeout(look, params.heartbeatMs / 2);
+      if (!stopped) timer = setTimeout(look, heartbeatMs / 2);
     };
-    timer = setTimeout(look, params.heartbeatMs / 2);
+    timer = setTimeout(look, heartbeatMs / 2);
     return () => {
       stopped = true;
       clearTimeout(timer);

@@ -103,3 +103,52 @@ texts here (5,000 of 122,880 rows, not 10,000).
 
 Not measured: the time any of these costs, how far back Snappy copies reach in real files (2 and 3
 rely on 64 KiB), and pages from writers other than DuckDB 1.3.2.
+
+# A slow GROUP BY on a few long texts
+
+Found on the way, not worked on. Grouping 200,000 rows by a text column of 5,000 distinct texts of
+1,200 characters takes about 0.9 s. DuckDB takes 0.02 s.
+
+| Texts (distinct x characters) | main, ms |
+|---|--:|
+| 2,000 x 300 | 22 |
+| 5,000 x 300 | 39 |
+| 5,000 x 500 | 92 |
+| 2,000 x 900 | 95 |
+| 2,000 x 1,200 | 176 |
+| 5,000 x 1,200 | 863 to 951, three runs |
+| 10,000 x 300, which DuckDB wrote as PLAIN | 97 |
+
+One run each but for the 0.9 s. main is 218393bc in the arm64 container (6 cores, on a busy Mac).
+DuckDB is 1.3.2 on the same Mac outside the container: 17 to 21 ms in three runs. So the two are not
+the same machine, and the ratio is rough.
+
+```sh
+D=5000; N=1200   # and the other sizes
+duckdb -c "SET memory_limit='2GB'; SET threads=2; COPY (WITH t AS (SELECT row_number() OVER () AS k, repeat(Title||' '||URL||' '||Referer||' ', 1+(1300/(1+length(Title||URL||Referer)))::INT)[:($N-8)] AS s FROM '$H' WHERE length(Title||URL)>20 LIMIT $D) SELECT i AS id, lpad(k::VARCHAR,8,'0')||s AS body FROM range(200000) r(i) JOIN t ON t.k = 1 + i % $D ORDER BY id) TO 'dict5000x1200.parquet' (FORMAT parquet)"
+Q="SELECT body, COUNT(*) AS n FROM hits GROUP BY body ORDER BY n DESC, body LIMIT 3"
+native_run dict5000x1200.parquet "$Q"
+duckdb -c ".timer on" -c "SELECT count(n), max(n) FROM (${Q/hits/'dict5000x1200.parquet'})"
+valgrind --tool=callgrind --callgrind-out-file=cg.out native_run dict5000x1200.parquet "$Q" --threads 1
+callgrind_annotate cg.out | head -40
+```
+
+The profile, 3.34 billion instructions on one thread, its largest lines:
+
+| Share | Function | Source |
+|--:|---|---|
+| 23.4% | `lz4_flex` `compress_internal` | `block/compress.rs` |
+| 15.2% | `wcol_aggregate::drive` | `core/ptr/mod.rs`, inlined |
+| 14.1% | `wcol_aggregate::drive` | `lz4_flex` `block/decompress.rs`, inlined |
+| 8.2% | `memcpy` | libc |
+| 5.8% | `lz4_flex` `compress_internal` | `core/ptr/mod.rs`, inlined |
+| 3.9% | `lz4_flex` `compress_internal` | `block/hashtable.rs`, inlined |
+| 3.1% | `memcmp` | libc |
+| 2.2% | `xxh3_64_long_with_seed` | `xxhash_rust` |
+
+So about a third of the instructions compress, and at least a seventh decompress.
+
+A guess, not checked: the 5,000 texts take about 8 MB, twice what a scan's combiner holds
+(`COMBINER_BYTES`, 4 MiB). The combiner would then send its groups on again and again, each time with
+their whole keys. The jump between 2,000 and 5,000 texts of 1,200 characters fits that. Counting the
+combiner's flushes would settle it.

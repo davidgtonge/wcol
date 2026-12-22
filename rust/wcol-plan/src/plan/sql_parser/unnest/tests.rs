@@ -1,19 +1,19 @@
-use super::super::{parse_query, unnest, PlanError};
+use super::super::{parse_query, unnest, PlanError, Written};
 
 /// `sql` parsed and rewritten.
-fn unnested(sql: &str) -> Result<super::Written<'_>, PlanError> {
+pub fn unnested(sql: &str) -> Result<Written<'_>, PlanError> {
     let names = Box::leak(Box::default());
     unnest(parse_query(sql).expect("parses"), names)
 }
 
 /// Whether `sql` rewrites to what `expected` parses to, its nested queries numbered alike.
-fn rewrites(sql: &str, expected: &str) {
+pub fn rewrites(sql: &str, expected: &str) {
     let expected = parse_query(expected).expect("expected parses");
     assert_eq!(unnested(sql).expect("rewrites"), expected, "{sql}");
 }
 
 /// Whether `sql` is refused, naming `construct`.
-fn refuses(sql: &str, construct: &str) {
+pub fn refuses(sql: &str, construct: &str) {
     match unnested(sql) {
         Err(PlanError::Unsupported(message)) => assert!(message.contains(construct), "{message}"),
         other => panic!("{sql}: {other:?}"),
@@ -147,6 +147,22 @@ fn fuses_exists_of_a_grouped_query_the_outer_query_reads() {
     );
 }
 
+/// Where the outer query groups by other columns than the EXISTS is on, and where the grouped
+/// query it reads is a DISTINCT, which groups by what it selects.
+#[test]
+fn fuses_exists_with_the_grouped_query_a_grouped_query_reads() {
+    let having = "HAVING COUNT(CASE WHEN a = 1 THEN 1 END) > 0 AND NOT (COUNT(CASE WHEN b = 1 AND \
+                  j IS NOT NULL AND k IS NOT NULL THEN 1 END) > 0)";
+    rewrites(
+        "WITH s AS (SELECT DISTINCT j, k FROM t WHERE a = 1) SELECT j, COUNT(*) FROM s WHERE NOT \
+         EXISTS (SELECT 1 FROM t WHERE t.k = s.k AND t.j = s.j AND b = 1) GROUP BY j",
+        &format!(
+            "SELECT j, COUNT(*) FROM (SELECT j, k FROM t WHERE a = 1 OR (b = 1 AND j IS NOT NULL \
+             AND k IS NOT NULL) GROUP BY j, k {having}) s GROUP BY j"
+        ),
+    );
+}
+
 #[test]
 fn fuses_in_of_the_outer_query_s_one_key() {
     rewrites(
@@ -277,7 +293,7 @@ fn refuses_what_it_does_not_rewrite_by_name() {
         "a JOIN",
     );
     refuses(
-        "SELECT k FROM t h WHERE EXISTS (SELECT 1 FROM t e WHERE e.k > h.k) GROUP BY k",
+        "SELECT k FROM t h WHERE EXISTS (SELECT 1 FROM t e WHERE e.k <> h.k) GROUP BY k",
         "correlated subquery",
     );
     // A part kept where absent whose HAVING may be NULL, which NOT would not keep.

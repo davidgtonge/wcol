@@ -418,7 +418,7 @@ fn source_print(source: OutputSource, cols: &Columns<'_, '_>, agg: &Aggregate) -
 
 /// DuckDB's column name for an unaliased expression: `count_star()`, `sum(a)`,
 /// `count(DISTINCT a)`, `sum((a + 1))`.
-fn output_name(expr: &Expr<'_>) -> String {
+pub(super) fn output_name(expr: &Expr<'_>) -> String {
     match expr {
         Expr::Star => "*".to_string(),
         Expr::Ident(Ident(name)) => name.to_string(),

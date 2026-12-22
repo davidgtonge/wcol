@@ -105,6 +105,7 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
         "joins, set operations, PIVOT, UNNEST, recursive CTEs, EXISTS and correlated subqueries",
         &[
             "S04", "S05", "S06", "S07", "S08", "S09", "S10", "S14", "S23", "S35", "S48", "S120",
+            "S314", "S318",
         ],
     ),
     (
@@ -166,7 +167,7 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
     (
         "randomized ClickBench queries with UNION, INTERSECT or EXCEPT, besides the above",
         &[
-            "Ra010", "Ra012", "Ra025", "Ra050", "Ra066", "Ra082", "Ra088", "Ra098", "Rb003",
+            "Ra010", "Ra012", "Ra025", "Ra050", "Ra066", "Ra088", "Ra098", "Rb003",
             "Rb007", "Rb012", "Rb029", "Rb040", "Rb056", "Rb067", "Rb087", "Rb092", "Rb098",
         ],
     ),

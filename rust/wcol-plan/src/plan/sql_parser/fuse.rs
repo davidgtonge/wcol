@@ -5,6 +5,7 @@
 //! it fits.
 
 use super::lower::same_name;
+use super::plan::has_aggregate;
 use super::walk::{children, visit_mut};
 use super::{AggFn, Expr, Ident, OrderItem, Query, SelectItem, Source, Written};
 use wcol_predicate::CmpOp;
@@ -23,9 +24,10 @@ pub(super) struct Branch<'a> {
 }
 
 impl<'a> Branch<'a> {
-    /// `query` as a branch: a query of a table or WITH query that groups by expressions, neither
-    /// DISTINCT, cut nor windowed, and nesting no query; `None` otherwise. A HAVING's name of a
-    /// SELECT alias is the aliased expression, as planning reads it.
+    /// `query` as a branch: a query of a table or WITH query that groups by expressions, or by its
+    /// SELECT list as DISTINCT does, neither cut nor windowed, and nesting no query; `None`
+    /// otherwise. A HAVING's name of a SELECT alias is the aliased expression, as planning reads
+    /// it.
     pub fn of(query: Written<'a>) -> Option<Self> {
         let Query {
             distinct,
@@ -44,8 +46,16 @@ impl<'a> Branch<'a> {
         };
         let cut = limit.is_some() || offset.is_some();
         let ordinal = keys.iter().any(|key| matches!(key, Expr::Int(_)));
-        if cut || distinct || ordinal || !from.with.is_empty() {
+        if cut || ordinal || !from.with.is_empty() {
             return None;
+        }
+        if distinct {
+            let keyless =
+                |item: &SelectItem<'_>| item.expr == Expr::Star || has_aggregate(&item.expr);
+            if !keys.is_empty() || having.is_some() || select.iter().any(keyless) {
+                return None;
+            }
+            keys = select.iter().map(|item| item.expr.clone()).collect();
         }
         if let Some(having) = &mut having {
             unalias(having, &select, &keys);
@@ -333,7 +343,7 @@ pub(super) fn names_key(keys: &[Expr<'_>], name: Ident<'_>) -> bool {
 
 /// A HAVING's names of `select`'s aliases, as the expressions they alias, but for a key's. An
 /// aggregate reads the rows, whose columns no alias names.
-fn unalias<'a>(expr: &mut Expr<'a>, select: &[SelectItem<'a>], keys: &[Expr<'a>]) {
+pub(super) fn unalias<'a>(expr: &mut Expr<'a>, select: &[SelectItem<'a>], keys: &[Expr<'a>]) {
     visit_mut(expr, &mut |expr| {
         let Expr::Ident(name) = *expr else {
             return !matches!(expr, Expr::Agg { .. });

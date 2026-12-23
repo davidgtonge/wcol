@@ -88,9 +88,10 @@ jobs:
         with:
           name: npm-${{ matrix.platform }}
           path: packages
-      - name: glibc 2.28 and older
+      - name: Exports one symbol, needs glibc 2.28 or older
         if: runner.os == 'Linux'
         run: |
+          [ "$(nm -D --defined-only "$ADDON/wcol.node" | awk '{ print $NF }')" = napi_register_module_v1 ]
           needs=$(objdump -T "$ADDON/wcol.node" | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1)
           echo "$needs"
           [ "$(printf '%s\nGLIBC_2.28\n' "$needs" | sort -V | tail -1)" = GLIBC_2.28 ]

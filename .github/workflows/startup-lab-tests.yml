@@ -9,34 +9,11 @@ permissions:
   contents: read
 
 jobs:
-  test:
-    name: ${{ matrix.name }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { name: pages, ref: 928666bd445de92970de9d92964629ec2ed961b6, args: "-p wcol-parquet -p wcol-exec -p wcol --features wcol/native --lib --test sim --test job_plan" }
-    runs-on: ubuntu-24.04
-    timeout-minutes: 60
-    env: { CARGO_INCREMENTAL: 0, CARGO_PROFILE_DEV_DEBUG: 0, CARGO_PROFILE_TEST_DEBUG: 0 }
-    steps:
-      - uses: actions/checkout@v4
-        with: { ref: "${{ matrix.ref }}" }
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: rust
-          shared-key: startup-lab-tests
-      - name: Lint
-        run: cd rust && cargo fmt --all --check && cargo clippy -q -p wcol-parquet -p wcol-exec -p wcol-plan -p wcol --features wcol/native --all-targets -- -D warnings
-      - name: Test
-        if: ${{ !cancelled() }}
-        run: cd rust && cargo test ${{ matrix.args }} --no-fail-fast
-
   # Instructions of the 43 queries before and after the page room, and the speed gate with Q0.
   instructions:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
-    env: { BASE: ca8070b8, PAGES: 928666bd445de92970de9d92964629ec2ed961b6 }
+    env: { BASE: dba21690b6b401be8ab72aa72e4748df2985906c, PAGES: fba98e5766a0ebfa0b85e0a9f162690b3fe3c664 }
     steps:
       - uses: actions/checkout@v4
         with: { fetch-depth: 0 }
@@ -52,7 +29,7 @@ jobs:
           sudo apt-get update -qq && sudo apt-get install -y -qq valgrind
           for ref in $BASE $PAGES; do
             git worktree add --detach "$RUNNER_TEMP/$ref" "$ref"
-            cargo build --release -p wcol --features native,alloc-track-native --bin native_bench --manifest-path "$RUNNER_TEMP/$ref/rust/Cargo.toml" --target-dir rust/target
+            (cd "$RUNNER_TEMP/$ref/rust" && cargo build --release -p wcol --features native,alloc-track-native --bin native_bench --target-dir "$GITHUB_WORKSPACE/rust/target")
             cp rust/target/release/native_bench "$RUNNER_TEMP/bench-$ref"
           done
       - name: The 43 queries

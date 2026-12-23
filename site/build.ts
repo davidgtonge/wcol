@@ -52,7 +52,7 @@ const engineBytes = fs
   .readdirSync(APP)
   .filter((file) => file.endsWith(".wasm"))
   .reduce((sum, file) => sum + gzipSync(fs.readFileSync(path.join(APP, file))).length, 0);
-write("index.html", page("/", "WCOL: SQL for Parquet files", home(run, grid, engineBytes)));
+write("index.html", page("/", "WCOL: SQL on Parquet, CSV and Iceberg", home(run, grid, engineBytes)));
 write("how-it-works/index.html", page("/how-it-works/", "How it works", howItWorks(fs.readFileSync(path.join(SITE, "query.svg"), "utf8"))));
 for (const { route, title, body } of walkthroughs(await record(fs.readFileSync(path.join(ROOT, SAMPLE))))) write(`${route.slice(1)}index.html`, page("/how-it-works/", title, body));
 write("benchmarks/index.html", page("/benchmarks/", "Benchmarks", benchmarks(run, grid)));

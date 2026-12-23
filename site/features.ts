@@ -22,7 +22,7 @@ const FEATURES: readonly { readonly group: string; readonly rows: readonly Featu
       ["A file at a URL", ["no", "yes", "yes"], "Its server must answer range requests."],
       ["Several files read as one table", ["yes", "no", "yes"]],
       ["CSV", ["yes", "no", "no"], "A table of CSV has one file."],
-      ["Iceberg tables", ["soon", "soon", "soon"]],
+      ["Iceberg tables", ["soon", "soon", "yes"], `They need <a href="/docs/deploy/#iceberg-catalogs">a build with Iceberg</a>.`],
     ],
   },
   {

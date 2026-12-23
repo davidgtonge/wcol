@@ -88,8 +88,8 @@ fn a_query_holds_its_memory_while_unread_and_nothing_once_dropped() {
     println!("{read} MiB read, {at_most} held at most, {unread} while unread");
     assert_eq!(rows, 1_000_000);
     assert!(bytes > 2 * peak);
-    // The reader's batch, the one that waits for it, and the one the query has in hand.
-    assert!(peak < MEMORY + 3 * most);
+    // The reader's batch, the four that wait for it, and one in each scan's hands.
+    assert!(peak < MEMORY + 7 * most);
     assert_gone(none);
 
     // Dropped as it waits for its reader; as it writes temporary files; and cancelled there.

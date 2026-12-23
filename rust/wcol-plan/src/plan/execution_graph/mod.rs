@@ -247,6 +247,35 @@ pub fn write_json_at_root(
     Ok(())
 }
 
+/// Drop a root that would only pass its producers' rows on: each of them is then a sink, whose
+/// rows a host that reads several streams at once reads beside the others'.
+#[cfg(feature = "native")]
+pub fn write_rows_at_producers(exec: &mut ExecutionPlan) {
+    let ExecutionPlan::Graph {
+        tasks,
+        edges,
+        root_task_id,
+        ..
+    } = exec
+    else {
+        return;
+    };
+    let root = *root_task_id;
+    let idle = tasks.iter().any(|task| match &task.program {
+        TaskProgram::Finaliser(program) if task.id == root => {
+            program.input == FinaliseInput::Rows && program.steps.is_empty()
+        }
+        _ => false,
+    });
+    let producer = edges.iter().find(|edge| edge.to == root);
+    let Some(first) = producer.filter(|_| idle).map(|edge| edge.from) else {
+        return;
+    };
+    tasks.retain(|task| task.id != root);
+    edges.retain(|edge| edge.to != root);
+    *root_task_id = first;
+}
+
 /// The client JSON of a JSON job, from its root's bytes: as the root wrote it, or printed from
 /// its row frames (a root on a node, or the footer's row for a footer answer).
 pub fn result_json(

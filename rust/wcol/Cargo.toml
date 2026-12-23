@@ -54,8 +54,6 @@ arrow = [
     "dep:arrow-schema",
     "dep:simdutf8",
 ]
-# Portable SIMD in scanner v2. Requires nightly-2026-05-01.
-simd = ["wcol-exec/simd"]
 # `CREATE MODEL`'s k-means, which the native binaries leave out; the tests turn it on.
 kmeans = ["wcol-exec/kmeans", "wcol-plan/kmeans"]
 # Iceberg tables in a job, which no native host reads yet; the tests turn it on.

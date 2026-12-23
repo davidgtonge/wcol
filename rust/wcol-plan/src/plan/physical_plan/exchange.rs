@@ -78,12 +78,13 @@ pub(super) fn range_exchange_for(
     if node_count < 2 || plan.limit.is_some() {
         return Ok(None);
     }
-    let partitions = crate::plan::range_sort::partition_count_for_sort(
-        estimated_sort_bytes.max(1),
+    let partitions = crate::plan::range_sort::sort_partitions(
+        estimated_sort_bytes,
         wcol_exec::transport::stream_pool::MAX_STREAM_OUTPUT_PORTS as u32,
-    );
-    crate::plan::range_sort::refuse_if_exceeds_sort_capacity(estimated_sort_bytes, partitions, 0.9)
-        .map_err(|_| PlanError::Unsupported("sort working set exceeds partition memory budget"))?;
+    )
+    .ok_or(PlanError::Unsupported(
+        "sort working set exceeds partition memory budget",
+    ))?;
     let splits =
         crate::plan::range_sample::boundaries_from_catalog(&plan.sort, partitions, metadata)
             .map_err(PlanError::RangeSort)?;

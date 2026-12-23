@@ -13,8 +13,6 @@ publish = false
 default = ["gzip", "zstd"]
 gzip = ["dep:miniz_oxide", "dep:crc32fast"]
 zstd = ["dep:zstd-sys"]
-# Portable SIMD kernels in wcol-predicate. Requires nightly-2026-05-01.
-simd = ["wcol-predicate/simd"]
 
 [dependencies]
 # gzip pages: the core inflate only, which writes into the caller's buffer. Without its default
@@ -30,8 +28,10 @@ crc32fast = { version = "1.5", optional = true }
 # formats: a static context cannot decode them.
 zstd-sys = { version = "2.2", default-features = false, features = ["experimental"], optional = true }
 # Page headers and the footer: an allocation-free Thrift Compact reader.
-compact-parquet-thrift = "0.4.2"
+compact-parquet-thrift = "0.4.4"
 wcol-predicate = { path = "../wcol-predicate" }
+# Hashes the byte arrays of a dictionary the encoder builds.
+xxhash-rust = { version = "0.8", features = ["xxh3"] }
 # The encoder writes batches.
 wcol-data = { path = "../wcol-data" }
 

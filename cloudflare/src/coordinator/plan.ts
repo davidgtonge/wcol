@@ -63,7 +63,7 @@ export async function readFooter(
   location: JobSourceLocation,
 ): Promise<{ fileSize: number; footer: Uint8Array; etag: string }> {
   if ("url" in location) {
-    const http = new HttpRangeSource(location.url, { rangeOnly: true });
+    const http = new HttpRangeSource(location.url);
     const fileSize = await http.contentLength();
     const footer = await readParquetFooter((offset, length) => http.read(offset, length), fileSize);
     return { fileSize, footer, etag: http.validator() ?? "" };
@@ -212,7 +212,7 @@ export async function pinsMatch(ctx: GraphJobContext, descriptor: JobDescriptor)
   for (const source of descriptor.sources) {
     if (!source.etag) return false;
     if ("url" in source.location) {
-      const http = new HttpRangeSource(source.location.url, { rangeOnly: true, etag: source.etag });
+      const http = new HttpRangeSource(source.location.url, { etag: source.etag });
       const size = await http.contentLength();
       if (http.validator() !== source.etag || size !== source.size) return false;
     } else {
@@ -262,7 +262,7 @@ export async function loadPrepared(ctx: GraphJobContext, jobId: string, descript
 export function readSources(env: GraphJobEnv, pinned: PinnedSource[]) {
   const readers = pinned.map((source) => {
     if ("url" in source.location) {
-      const http = new HttpRangeSource(source.location.url, { rangeOnly: true, etag: source.etag || null });
+      const http = new HttpRangeSource(source.location.url, { etag: source.etag || null });
       return (offset: number, length: number) => http.read(offset, length);
     }
     const range = new R2RangeSource(sourceBucket(env, source.location.bucket), source.location.key, source.etag || undefined);

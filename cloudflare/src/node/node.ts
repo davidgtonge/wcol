@@ -14,7 +14,6 @@ import {
   completeScanOnNode,
   prepareReducerOnNode,
   sealReducerOnNode,
-  waitConsumeReadyOnNode,
 } from "./reducer.ts";
 import { runResidentTaskOnNode, runConcatTaskOnNode, runParquetShardTaskOnNode } from "./run.ts";
 import { runTaskOnNode } from "./scan.ts";
@@ -512,10 +511,6 @@ export class WcolNode extends DurableObject {
       refuseScanEdge(params.stream);
       throw error;
     }
-  }
-
-  async waitConsumeReady(params: HashSessionParams) {
-    return this.withSession(params, () => waitConsumeReadyOnNode(this.hashIngress, params));
   }
 
   async completeScan(params: HashSessionParams) {

@@ -1,5 +1,7 @@
 //! The row groups and column chunks a node's scan reads, from its fragment.
 
+use wcol_parquet::footer::Chunk;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IngestGroupChunk {
     pub column: u32,
@@ -21,6 +23,29 @@ pub struct IngestGroupChunk {
     /// row group by them: a top-k's first key's, which its bound tests
     /// (`ParquetScan::bound`). `None` elsewhere.
     pub int_range: Option<(i64, i64)>,
+}
+
+impl IngestGroupChunk {
+    /// The read of a column its file lacks ([`wcol_parquet::footer::Chunk::ABSENT`]): the scan
+    /// makes its rows, all NULL.
+    pub fn absent(column: u32) -> Self {
+        let pages = Chunk::ABSENT;
+        Self {
+            column,
+            offset: pages.start,
+            codec: pages.codec,
+            length: 0,
+            dict_encoded: false,
+            uncompressed: pages.uncompressed,
+            encodings: pages.encodings,
+            dictionary_bytes: pages.dictionary,
+            int_range: None,
+        }
+    }
+
+    pub fn is_absent(&self) -> bool {
+        self.length == 0
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

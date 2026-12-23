@@ -1,27 +1,30 @@
 {
  "names": {
-  "s3://warehouse/db/events/metadata/00007-7b2fbd6b-664d-429f-b05d-d25de2187c90.metadata.json": "metadata.json",
-  "s3://warehouse/db/events/metadata/snap-7135182694069606217-0-36b5694b-2a5b-4236-b152-8050c509942d.avro": "manifest-list.avro",
-  "s3://warehouse/db/events/metadata/36b5694b-2a5b-4236-b152-8050c509942d-m0.avro": "manifest-0.avro",
-  "s3://warehouse/db/events/metadata/36b5694b-2a5b-4236-b152-8050c509942d-m1.avro": "manifest-1.avro",
-  "s3://warehouse/db/events/metadata/4242c1b9-8c95-4538-879d-06fd4d5812e7-m0.avro": "manifest-2.avro",
-  "s3://warehouse/db/events/metadata/8163c10d-5f1d-4824-a0b4-74d670eeb1a8-m0.avro": "manifest-3.avro",
-  "s3://warehouse/db/events/metadata/6fa5f157-31e2-485d-a026-1fe855ad0e23-m0.avro": "manifest-4.avro"
+  "s3://warehouse/db/events/metadata/00007-34a78466-76d0-45f6-bbf3-413f65517e16.metadata.json": "metadata.json",
+  "s3://warehouse/db/events/metadata/snap-1847456766401000851-0-9696ba2f-358f-48a5-b992-0e047b51c075.avro": "manifest-list.avro",
+  "s3://warehouse/db/events/metadata/9696ba2f-358f-48a5-b992-0e047b51c075-m0.avro": "manifest-0.avro",
+  "s3://warehouse/db/events/metadata/9696ba2f-358f-48a5-b992-0e047b51c075-m1.avro": "manifest-1.avro",
+  "s3://warehouse/db/events/metadata/0350f519-66ab-4d8c-850b-784106d8dffb-m0.avro": "manifest-2.avro",
+  "s3://warehouse/db/events/metadata/83bdf6d0-f8dc-4df7-bc13-f37f0c2c469c-m0.avro": "manifest-3.avro",
+  "s3://warehouse/db/events/metadata/ee4c8607-77c2-442d-9cc8-0bca887cb5aa-m0.avro": "manifest-4.avro",
+  "s3://warehouse/db/events/data/00000-0-83bdf6d0-f8dc-4df7-bc13-f37f0c2c469c.parquet": "data-0.parquet",
+  "s3://warehouse/db/events/data/00000-0-9696ba2f-358f-48a5-b992-0e047b51c075.parquet": "data-1.parquet",
+  "s3://warehouse/db/events/data/00000-0-ee4c8607-77c2-442d-9cc8-0bca887cb5aa.parquet": "data-2.parquet"
  },
  "files": [
   [
-   "s3://warehouse/db/events/data/00000-0-36b5694b-2a5b-4236-b152-8050c509942d.parquet",
+   "s3://warehouse/db/events/data/00000-0-83bdf6d0-f8dc-4df7-bc13-f37f0c2c469c.parquet",
+   1520,
+   100
+  ],
+  [
+   "s3://warehouse/db/events/data/00000-0-9696ba2f-358f-48a5-b992-0e047b51c075.parquet",
    1531,
    99
   ],
   [
-   "s3://warehouse/db/events/data/00000-0-6fa5f157-31e2-485d-a026-1fe855ad0e23.parquet",
+   "s3://warehouse/db/events/data/00000-0-ee4c8607-77c2-442d-9cc8-0bca887cb5aa.parquet",
    1259,
-   100
-  ],
-  [
-   "s3://warehouse/db/events/data/00000-0-8163c10d-5f1d-4824-a0b4-74d670eeb1a8.parquet",
-   1520,
    100
   ]
  ]

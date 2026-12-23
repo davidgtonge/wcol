@@ -120,8 +120,7 @@ impl From<physical_plan::PlanError> for WcolError {
             | E::MissingColumn { .. }
             | E::DuplicateColumn { .. }
             | E::InconsistentRows { .. }
-            | E::Overflow
-            | E::EmptyRange => ErrorClass::BadInput,
+            | E::Overflow => ErrorClass::BadInput,
             E::EmptyNodes | E::DuplicateNode | E::BadConfig => ErrorClass::Bug,
         };
         WcolError::new(class, error.to_string())

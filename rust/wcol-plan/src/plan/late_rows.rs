@@ -343,6 +343,7 @@ fn read_back_scans(
         .map(|(source, (_, footer))| Plan {
             rows: footer.rows,
             leaves: footer.leaves.clone(),
+            field_ids: footer.field_ids.clone(),
             row_groups: footer.row_groups.clone(),
             chunks: footer
                 .chunks

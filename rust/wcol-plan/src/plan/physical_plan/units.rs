@@ -69,18 +69,7 @@ pub(super) fn resolve(
 /// none of the file's bytes, and answers as one that keeps no row.
 fn no_rows(plan: &WcolLogicalPlan, metadata: &ParquetMetadataCatalog) -> Unit {
     let read = (plan.columns.iter()).filter(|&&column| Some(column) != metadata.row_id_column());
-    let chunks = read.map(|&column| IngestGroupChunk {
-        column,
-        // Past the file's magic, where a footer may place a page.
-        offset: 4,
-        codec: 0,
-        length: 0,
-        dict_encoded: false,
-        uncompressed: 0,
-        encodings: None,
-        dictionary_bytes: None,
-        int_range: None,
-    });
+    let chunks = read.map(|&column| IngestGroupChunk::absent(column));
     Unit {
         node: NodeId(0),
         source: 0,
@@ -173,9 +162,6 @@ pub(super) fn row_group_unit(
             });
         }
         range_end(chunk.offset, chunk.length)?;
-        if chunk.length == 0 {
-            return Err(PlanError::EmptyRange);
-        }
         reads.push(IngestGroupChunk {
             column,
             offset: chunk.offset,
@@ -194,7 +180,8 @@ pub(super) fn row_group_unit(
             .then(left.offset.cmp(&right.offset))
             .then(u8::from(left.dict_encoded).cmp(&u8::from(right.dict_encoded)))
     });
-    if let Some(first) = reads.iter().map(|read| read.offset).min() {
+    let held = reads.iter().filter(|read| !read.is_absent());
+    if let Some(first) = held.map(|read| read.offset).min() {
         origin = first;
     }
     let mut bytes = 0u64;
@@ -248,6 +235,7 @@ pub(super) fn estimated_requests(
 ) -> u64 {
     let mut spans: Vec<(u64, u64)> = chunks
         .iter()
+        .filter(|chunk| !chunk.is_absent())
         .map(|chunk| (chunk.offset, u64::from(chunk.length)))
         .collect();
     spans.sort_unstable();

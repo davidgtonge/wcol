@@ -31,6 +31,7 @@ use wcol_exec::transport::stream_pool::{
 };
 use wcol_parquet::{plan_footer, Plan};
 use wcol_plan::plan::execution_graph::{result_json, EdgeTransport};
+use wcol_plan::plan::iceberg_files::as_table;
 use wcol_plan::plan::job_plan::{job_sources, plan_job, plan_next, JobPlan, PlanRequest};
 use wcol_plan::plan::{
     concat_program_from_footers, ExecutionPlan, ExecutionTask, RootOutputKind, TaskProgram,
@@ -3477,25 +3478,30 @@ fn a_table_of_more_files_than_scans_answers_as_one_file() {
     }
 }
 
-/// Files of one row group each: a scan of several reads row group 0 after row group 0, whose
-/// dictionaries differ. Each file is a row group of the sample, by a footer that names it alone.
-#[test]
-fn files_of_one_row_group_keep_their_own_dictionaries() {
-    let bytes = hits_subset();
-    let whole = footer(&bytes);
-    let files: Vec<_> = (0..)
+/// Each row group of the file `bytes` as a file of its own, by a footer that names it alone.
+fn row_group_files<'a>(bytes: &'a [u8], whole: &Plan) -> Vec<(&'a [u8], Arc<Plan>)> {
+    (0..)
         .zip(&whole.row_groups)
         .map(|(row_group, &rows)| {
-            let mut alone = Plan::clone(&whole);
+            let mut alone = whole.clone();
             alone.rows = rows;
             alone.row_groups = vec![rows];
             alone.chunks.retain(|chunk| chunk.row_group == row_group);
             for chunk in &mut alone.chunks {
                 chunk.row_group = 0;
             }
-            (bytes.as_slice(), Arc::new(alone))
+            (bytes, Arc::new(alone))
         })
-        .collect();
+        .collect()
+}
+
+/// Files of one row group each: a scan of several reads row group 0 after row group 0, whose
+/// dictionaries differ.
+#[test]
+fn files_of_one_row_group_keep_their_own_dictionaries() {
+    let bytes = hits_subset();
+    let whole = footer(&bytes);
+    let files = row_group_files(&bytes, &whole);
     assert_eq!(files.len(), 5);
     let texts = "SELECT WatchID, SearchPhrase FROM t WHERE SearchPhrase <> '' \
                  ORDER BY WatchID LIMIT 1000";
@@ -3505,5 +3511,114 @@ fn files_of_one_row_group_keep_their_own_dictionaries() {
             let answer = files_answer(&files, sql, nodes);
             assert!(same_answer(&answer, &expected, true), "{sql} on {nodes}");
         }
+    }
+}
+
+/// The hits sample as an Iceberg table of five files of a row group each, the first and third
+/// written before `SearchPhrase`, `RegionID` and `UserID` were added: those rows are NULL there.
+#[test]
+fn files_written_before_a_column_was_added_read_it_as_null() {
+    let bytes = hits_subset();
+    let whole = footer(&bytes);
+    let lacks = |row_group: u32, leaf: u32| {
+        let name = whole.leaves[leaf as usize].name.as_str();
+        matches!(row_group, 0 | 2) && matches!(name, "SearchPhrase" | "RegionID" | "UserID")
+    };
+    let mut files = row_group_files(&bytes, &whole);
+    for (row_group, (_, file)) in (0..).zip(&mut files) {
+        let file = Arc::make_mut(file);
+        for chunk in &mut file.chunks {
+            if lacks(row_group, chunk.leaf) {
+                chunk.pages = wcol_parquet::footer::Chunk::ABSENT;
+                (chunk.min_i64, chunk.max_i64) = (None, None);
+                (chunk.null_count, chunk.distinct_count) = (Some(file.rows), Some(0));
+            }
+        }
+    }
+    let absent = files[0].1.rows + files[2].1.rows;
+    let having: Vec<_> = [1, 3, 4].map(|at| files[at].clone()).into();
+    for nodes in [1, 3, 5] {
+        // No NULL passes a comparison, so the files that lack the column add no row.
+        for sql in [
+            "SELECT SearchPhrase, COUNT(*) AS c, MIN(URL) FROM t WHERE SearchPhrase <> '' \
+             GROUP BY SearchPhrase ORDER BY c DESC, SearchPhrase LIMIT 20",
+            "SELECT RegionID, SUM(UserID % 1000), COUNT(DISTINCT UserID) AS u FROM t \
+             WHERE RegionID > 0 GROUP BY RegionID ORDER BY u DESC, RegionID LIMIT 20",
+            "SELECT * FROM t WHERE SearchPhrase <> '' ORDER BY EventTime, WatchID LIMIT 5",
+            "SELECT COUNT(SearchPhrase), MAX(RegionID), COUNT(DISTINCT SearchPhrase) FROM t",
+        ] {
+            let (got, want) = (
+                files_answer(&files, sql, nodes),
+                files_answer(&having, sql, 1),
+            );
+            assert!(same_answer(&got, &want, true), "{sql} on {nodes}");
+        }
+        let rows = |sql: &str| {
+            let answer: serde_json::Value =
+                serde_json::from_str(&files_answer(&files, sql, nodes)).unwrap();
+            answer["rows"].clone()
+        };
+        let sql = "SELECT COUNT(*), COUNT(UserID) FROM t WHERE SearchPhrase IS NULL";
+        assert_eq!(rows(sql), serde_json::json!([[absent, 0]]), "{nodes}");
+        let sql = "SELECT COUNT(*), COUNT(RegionID) FROM t";
+        assert_eq!(
+            rows(sql),
+            serde_json::json!([[whole.rows, whole.rows - absent]])
+        );
+        // Read alone, by a scan of those files alone: nothing to fetch.
+        let sql = "SELECT RegionID, COUNT(*) FROM t GROUP BY RegionID ORDER BY 2 DESC LIMIT 1";
+        assert_eq!(rows(sql), serde_json::json!([[null, absent]]));
+    }
+}
+
+/// The table PyIceberg wrote (`tests/fixtures/iceberg/make.py`), from its metadata to answers:
+/// ids 100 to 399 but 150, a column renamed and one added after the file of 200 to 299.
+#[test]
+fn an_iceberg_table_of_renamed_and_added_columns_answers() {
+    let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/iceberg");
+    let read = |name: &str| std::fs::read(fixtures.join(name)).unwrap();
+    let expected: serde_json::Value = serde_json::from_slice(&read("expected.json")).unwrap();
+    let at = |path: &str| read(expected["names"][path].as_str().unwrap());
+
+    let table = wcol_iceberg::Table::parse(&read("metadata.json")).unwrap();
+    let mut files = wcol_iceberg::TableFiles::default();
+    let list = at(table.manifest_list.as_ref().unwrap());
+    for manifest in wcol_iceberg::manifests(&list).unwrap() {
+        files.read(&manifest, &at(&manifest.path)).unwrap();
+    }
+    let data: Vec<Vec<u8>> = files.data.iter().map(|file| at(&file.path)).collect();
+    let footers: Vec<Arc<Plan>> = data.iter().map(|file| footer(file)).collect();
+    let footers: Vec<&Plan> = footers.iter().map(AsRef::as_ref).collect();
+    let footers = as_table(&table.columns, &footers).unwrap();
+    let files: Vec<(&[u8], Arc<Plan>)> = (data.iter().map(Vec::as_slice))
+        .zip(footers.into_iter().map(Arc::new))
+        .collect();
+
+    let ids = || (100..400).filter(|id| *id != 150);
+    for nodes in [1, 2, 3] {
+        let rows = |sql: &str| {
+            let answer = files_answer(&files, sql, nodes);
+            serde_json::from_str::<serde_json::Value>(&answer).unwrap()["rows"].clone()
+        };
+        assert_eq!(
+            rows("SELECT COUNT(*), SUM(id), COUNT(country) FROM t"),
+            serde_json::json!([[299, ids().sum::<i64>(), 100]])
+        );
+        let named = |name: i64| ids().filter(|id| id % 5 == name).count();
+        let names: Vec<_> = (0..5)
+            .map(|name| serde_json::json!([format!("user{name}"), named(name)]))
+            .collect();
+        assert_eq!(
+            rows("SELECT user_name, COUNT(*) FROM t GROUP BY user_name ORDER BY user_name"),
+            serde_json::Value::from(names)
+        );
+        assert_eq!(
+            rows("SELECT * FROM t WHERE id IN (149, 150, 299, 300) ORDER BY id"),
+            serde_json::json!([
+                [149, "user4", null],
+                [299, "user4", null],
+                [300, "user0", "GB"]
+            ])
+        );
     }
 }

@@ -50,8 +50,6 @@ pub enum PlanError {
     InconsistentRows { object: String, row_group: u32 },
     #[error("byte range overflows")]
     Overflow,
-    #[error("column chunk length must be non-zero")]
-    EmptyRange,
     #[error("{0}")]
     Unsupported(&'static str),
     #[error("{0}")]

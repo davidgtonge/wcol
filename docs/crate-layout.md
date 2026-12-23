@@ -50,7 +50,8 @@ wcol-aggregate   → wcol-data (the WCS1 envelope only)
 wcol-predicate   → wcol-data
 wcol-parquet     → wcol-data, wcol-predicate
 wcol-exec        → wcol-data, wcol-predicate, wcol-parquet, wcol-aggregate
-wcol-plan        → wcol-exec, wcol-parquet, wcol-aggregate, wcol-predicate, wcol-data
+wcol-iceberg     → nothing of WCOL's
+wcol-plan        → wcol-exec, wcol-parquet, wcol-aggregate, wcol-predicate, wcol-data, wcol-iceberg
 entry points     → wcol-exec, and wcol-plan where they plan
 wcol-reducer-server → wcol (the native host it runs its reducer on)
 ```

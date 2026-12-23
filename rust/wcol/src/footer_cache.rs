@@ -107,6 +107,7 @@ fn plan_bytes(plan: &Plan) -> u64 {
     let bytes = size_of_val(plan.chunks.as_slice())
         + size_of_val(plan.row_groups.as_slice())
         + size_of_val(plan.leaves.as_slice())
+        + size_of_val(plan.field_ids.as_slice())
         + names
         + bounds(&plan.min_bytes)
         + bounds(&plan.max_bytes);

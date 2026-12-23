@@ -8,6 +8,7 @@ license = "MIT"
 [dependencies]
 wcol-aggregate = { path = "../wcol-aggregate" }
 wcol-predicate = { path = "../wcol-predicate" }
+wcol-iceberg = { path = "../wcol-iceberg" }
 wcol-parquet = { path = "../wcol-parquet", default-features = false }
 wcol-data = { path = "../wcol-data" }
 wcol-exec = { path = "../wcol-exec", features = ["coordinator"] }

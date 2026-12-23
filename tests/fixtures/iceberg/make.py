@@ -1,6 +1,5 @@
 """Write this directory's table metadata with PyIceberg: python make.py <empty work directory>
-Paths in it are s3://warehouse/..., which the FileIO below keeps in the work directory. The data
-files are not kept: only the metadata is read. Made with pyiceberg 0.12.0."""
+Paths in it are s3://warehouse/..., which the FileIO below keeps in the work directory. Made with pyiceberg 0.12.0."""
 import gzip, json, pathlib, shutil, sys
 
 import pyarrow as pa
@@ -51,8 +50,10 @@ if __name__ == "__main__":
 
     snapshot = table.current_snapshot()
     manifests = snapshot.manifests(table.io)
+    data = sorted(f.file.file_path for f in table.scan().plan_files())
     names = {table.metadata_location: "metadata.json", snapshot.manifest_list: "manifest-list.avro"}
     names |= {m.manifest_path: f"manifest-{i}.avro" for i, m in enumerate(manifests)}
+    names |= {path: f"data-{i}.parquet" for i, path in enumerate(data)}
     for path, name in names.items():
         shutil.copy(local(path), here / name)
     # As Cloudflare's catalog keeps it.

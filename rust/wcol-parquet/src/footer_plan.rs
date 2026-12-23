@@ -30,6 +30,8 @@ pub struct Chunk {
 pub struct Plan {
     pub rows: u64,
     pub leaves: Vec<Leaf>,
+    /// Each leaf's `field_id`, by which a table format names its column.
+    pub field_ids: Vec<Option<i32>>,
     /// Each row group's rows.
     pub row_groups: Vec<u64>,
     /// In the footer's order: by row group, then by leaf.
@@ -69,6 +71,7 @@ pub fn plan_footer(metadata: &[u8], file_size: u64) -> Result<Plan, Error> {
     Ok(Plan {
         rows: footer.rows,
         leaves: footer.leaves,
+        field_ids: footer.field_ids,
         row_groups: footer.row_groups,
         chunks: footer.chunks,
         min_bytes,

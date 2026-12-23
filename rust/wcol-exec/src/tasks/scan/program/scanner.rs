@@ -9,6 +9,7 @@ use wcol_parquet::footer::{Chunk, Footer, FooterError, Leaf};
 use wcol_parquet::{bytes_for, fit_reads, footer_budgets, Config, Error, HEADER_BYTES};
 
 use crate::program::codec::{push_var, read_var, read_var_u32, LogicalWireError};
+use crate::tasks::scan::program::absent;
 use crate::tasks::scan::program::ingest::IngestGroup;
 use wcol_data::catalog::CatalogColumn;
 
@@ -95,7 +96,7 @@ pub struct RowGroupAt {
 /// The scanner reads one file, so a scan of several gives it their bytes as one address space:
 /// each source's from `source << OFFSET_BITS`. No read joins two sources, as a file and the gap
 /// a read bridges are far shorter than a source's share ([`address`] checks the file).
-const OFFSET_BITS: u32 = 48;
+pub(super) const OFFSET_BITS: u32 = 48;
 
 /// The scanner's address of `len` bytes at `offset` of `source`; `None` past a source's share.
 fn address(source: u16, offset: u64, len: u64) -> Option<u64> {
@@ -218,6 +219,10 @@ pub fn groups_footer(
                     row_group: group.row_group,
                     column,
                 })?;
+            if chunk.is_absent() && group.rows > 0 {
+                chunks.push(absent_chunk(group, column, catalog)?);
+                continue;
+            }
             let len = u64::from(chunk.length);
             let start = address(group.source, chunk.offset, len).ok_or(Unscannable::TooFar {
                 row_group: group.row_group,
@@ -247,6 +252,22 @@ pub fn groups_footer(
             .collect(),
         row_id,
     })
+}
+
+/// The chunk of `column`, which `group`'s file lacks. Only an optional column has levels to say
+/// so by.
+fn absent_chunk(
+    group: &IngestGroup,
+    column: u32,
+    catalog: &[CatalogColumn],
+) -> Result<Chunk, Unscannable> {
+    if catalog[column as usize].max_def == 0 {
+        return Err(Unscannable::MissingChunk {
+            row_group: group.row_group,
+            column,
+        });
+    }
+    absent::chunk(group.rows).ok_or(Unscannable::Footer(FooterError::Rows))
 }
 
 /// The scanner's config for a scan of every column of its footer, `columns` of them.

@@ -20,6 +20,7 @@ use crate::kernels::compute;
 use crate::program::row_id::{row_position, RowPosition};
 use crate::program::types::ClaimUnit;
 use crate::program::types::{CLAIM_SOURCE, CLAIM_TICKETS, NO_UNIT};
+use crate::tasks::scan::program::absent::{self, ABSENT_SOURCE};
 use crate::tasks::scan::program::scanner::{scan_config, source_offset, Dictionaries, RowGroupAt};
 use crate::transport::spill::Room;
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
@@ -284,6 +285,8 @@ struct Claims {
 #[derive(Clone, Copy, Debug)]
 enum Finished {
     Done(Op),
+    /// A read of absent columns' pages, which the scan fills itself, from this offset.
+    Absent(Op, u64),
     Failed(Op),
 }
 
@@ -476,6 +479,14 @@ impl ParquetScan {
         }
         let event = match self.finished.pop_front() {
             Some(Finished::Done(op)) => Event::Done(op),
+            Some(Finished::Absent(op, offset)) => {
+                let buffer = self.scanner.read_buffer(op);
+                absent::read(
+                    offset,
+                    buffer.ok_or("the scanner has no buffer for its read")?,
+                );
+                Event::Done(op)
+            }
             Some(Finished::Failed(op)) => Event::Failed(op),
             None => match self.answer_bounded() {
                 Some(Answer::Give(count)) => {
@@ -495,10 +506,14 @@ impl ParquetScan {
         // Only fields apart from the scanner below: a lent batch borrows it until `'s`.
         match self.scanner.step(event) {
             Action::Read { op, offset, len } => {
+                let (source, offset) = source_offset(offset);
+                if source == ABSENT_SOURCE {
+                    self.finished.push_back(Finished::Absent(op, offset));
+                    return Ok(Next::Stepped);
+                }
                 self.reads.push((op, 0));
                 let length =
                     u32::try_from(len).map_err(|_| format!("a {len}-byte read does not fit"))?;
-                let (source, offset) = source_offset(offset);
                 Ok(Next::Read {
                     ticket: read_ticket(op),
                     source,

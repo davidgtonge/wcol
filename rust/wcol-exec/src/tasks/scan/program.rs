@@ -1,6 +1,7 @@
 //! The scan task program (`docs/scan-task.md`): what one scan reads, the rows it
 //! keeps, and where they go. The planner builds one for each scan of its physical plan.
 
+pub(crate) mod absent;
 pub mod ingest;
 pub mod scanner;
 

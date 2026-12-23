@@ -2,7 +2,7 @@
 
 import { type BenchRun, totalSeconds } from "./bench.ts";
 import { GITHUB, LATEST, MAIN, QUICKSTART } from "./pages.ts";
-import { type Cell, daysOf, type Engine, ENGINES, type Grid, NAME } from "./scaling.ts";
+import { bestScored, type Cell, cellAt, daysOf, type Engine, ENGINES, type Grid, middleStartup, NAME } from "./scaling.ts";
 
 const DOWNLOADS = [
   ["wcol-linux-x86_64.tar.gz", "Linux x64"],
@@ -12,13 +12,6 @@ const DOWNLOADS = [
 ] as const;
 
 const seconds = (run: BenchRun, engine: "wcolMs" | "duckdbMs") => run.rows.reduce((sum, row) => sum + row[engine], 0);
-
-/** One engine's results at one size; the page must not outlive the numbers it quotes. */
-function at(grid: Grid, engine: Engine, cores: number, memoryMib: number): Cell {
-  const cell = grid.cells.find((c) => c.engine === engine && c.cores === cores && c.memoryMib === memoryMib);
-  if (!cell) throw new Error(`the scaling grid has no ${engine} at ${cores} cores and ${memoryMib} MiB`);
-  return cell;
-}
 
 const point = (title: string, text: string, href: string, link: string) =>
   `<li><h2>${title}</h2><p>${text} <a href="${href}">${link}</a></p></li>`;
@@ -34,8 +27,10 @@ function race(title: string, cells: readonly Cell[], longest: number): string {
 
 export function home({ x86, arm }: { readonly x86: BenchRun; readonly arm: BenchRun }, grid: Grid): string {
   const speedup = Math.min(...[x86, arm].map((run) => seconds(run, "duckdbMs") / seconds(run, "wcolMs")));
-  const small = (engine: Engine) => at(grid, engine, 1, 256).finished;
-  const [little, plenty] = [2, 32].map((gib) => ENGINES.map((engine) => at(grid, engine, 6, gib * 1024)));
+  const small = (engine: Engine) => cellAt(grid.cells, engine, 1, 256).finished;
+  const startup = (engine: Engine) => (middleStartup(grid.cells, engine) / 1000).toFixed(2);
+  if (bestScored(grid.cells, "wcol", "with startup").length !== grid.cells.length / ENGINES.length) throw new Error("WCOL's cold score is no longer the best at every size: change the text on starting up");
+  const [little, plenty] = [2, 32].map((gib) => ENGINES.map((engine) => cellAt(grid.cells, engine, 6, gib * 1024)));
   const longest = Math.max(...[...little!, ...plenty!].map((cell) => cell.seconds ?? 0));
   return `<h1>Fast SQL on Parquet files, in very little memory</h1>
 <p class="lead">WCOL is a query engine written in Rust. The same engine runs on your machine, in your browser and on Cloudflare.</p>
@@ -57,8 +52,8 @@ ${[
     "Every query",
   ),
   point(
-    "Starts in 0.04 seconds",
-    "DuckDB takes 0.11&nbsp;s and ClickHouse 0.28&nbsp;s. By ClickBench's cold score, which counts starting up, WCOL came first at every size we tested.",
+    `Starts in ${startup("wcol")} seconds`,
+    `DuckDB takes ${startup("duckdb")}&nbsp;s and ClickHouse ${startup("clickhouse")}&nbsp;s. By ClickBench's cold score, which counts starting up, WCOL came first at every size we tested.`,
     "/scaling/#startup",
     "Startup and cold times",
   ),
@@ -82,7 +77,7 @@ ${[
 <figure class="race">
 ${race("With 2 GiB of memory", little!, longest)}
 ${race("With 32 GiB of memory", plenty!, longest)}
-<figcaption>Total time for ClickBench's 43 queries over 100 million rows, on 6 cores. Shorter is faster. Measured on ${daysOf(little!)}, with an older build. With plenty of memory, ClickHouse is the fastest of the three. <a href="/scaling/">See all the scaling charts</a>.</figcaption>
+<figcaption>Total time for ClickBench's 43 queries over 100 million rows, on 6 cores. Shorter is faster. Measured on ${daysOf(little!)}. With plenty of memory, ClickHouse is the fastest of the three. <a href="/scaling/">See all the scaling charts</a>.</figcaption>
 </figure>
 
 <h2>Try it</h2>

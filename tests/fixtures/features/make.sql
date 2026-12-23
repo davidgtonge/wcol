@@ -52,3 +52,15 @@ COPY (FROM visits WHERE id < 170 ORDER BY id) TO 'visits_1.parquet' (FORMAT parq
 COPY (FROM visits WHERE id >= 170 ORDER BY id) TO 'visits_2.parquet' (FORMAT parquet);
 COPY (SELECT * FROM (VALUES ('Oslo', 'Norway'), ('Rome', 'Italy'), ('Paris', 'France')) t(city, country))
   TO 'cities.parquet' (FORMAT parquet);
+
+-- DECIMALs of 32 and 64 bits and of four scales, some NULL, beside a DOUBLE and an INTEGER.
+COPY (
+  SELECT i AS id, i % 5 AS g,
+    CASE WHEN i % 11 = 0 THEN NULL ELSE ((i * 7919 % 20011 - 10005) / 100)::DECIMAL(9, 2) END AS s,
+    CASE WHEN i % 13 = 0 THEN NULL ELSE ((i * 104729 % 2000003 - 1000001) / 100)::DECIMAL(15, 2) END AS m,
+    ((i * 31 % 1000) / 10000)::DECIMAL(15, 4) AS r,
+    (i * 65537 % 2000003 - 1000001)::DECIMAL(9, 0) AS w,
+    ((i * 15485863 % 32452843 - 16226421) * 250000000)::DECIMAL(18, 2) AS big,
+    (i * 37 % 101) / 8 AS x, (i * 53 % 211)::INTEGER AS n
+  FROM range(150) t(i)
+) TO 'tests/fixtures/features/decimals.parquet' (FORMAT parquet, COMPRESSION snappy);

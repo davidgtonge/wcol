@@ -370,9 +370,6 @@ fn write_value(out: &mut String, value: Entry<'_>, print: Print) -> WcolResult<(
             let quoted = !(-MAX_SAFE_INTEGER..=MAX_SAFE_INTEGER).contains(&value);
             write_decimal(out, value < 0, &value.unsigned_abs(), scale, quoted);
         }
-        (Print::Decimal { scale }, Entry::Float(value)) => {
-            write_f64(out, value / 10f64.powi(i32::from(scale)));
-        }
         // A SUM past `i64`, as the finaliser prints it: an integer's decimal text.
         (Print::Decimal { scale }, Entry::Bytes(text)) => {
             let (negative, digits) = match text.strip_prefix(b"-") {
@@ -604,7 +601,6 @@ mod tests {
             (Entry::Int(-5), decimal(3), "-0.005"),
             (Entry::Int(1234), decimal(0), "1234"),
             (Entry::Int(1 << 53), decimal(2), r#""90071992547409.92""#),
-            (Entry::Float(150.0), decimal(2), "1.5"),
             (
                 Entry::Bytes(b"-123456789012345678901"),
                 decimal(3),

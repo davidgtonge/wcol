@@ -331,6 +331,7 @@ pub(crate) fn footer_columns<'a>(footer: &'a Plan, numbers: &[NumberKind]) -> Ve
                 ColumnKind::Number
             },
             integer: wcol_parquet::physical_type::is_integer(leaf.physical),
+            narrow: leaf.physical == wcol_parquet::physical_type::INT32,
             float: wcol_parquet::physical_type::is_float(leaf.physical).then(|| number(at)),
             print: print(leaf.logical),
             side: None,

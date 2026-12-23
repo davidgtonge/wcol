@@ -161,6 +161,7 @@ mod tests {
                 integer: kind == ColumnKind::Number,
                 float: None,
                 print: wcol_exec::tasks::finalise::json::Print::Plain,
+                narrow: false,
                 side: None,
             })
             .collect();

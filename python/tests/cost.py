@@ -34,9 +34,13 @@ READ = {
 
 
 def one(way, name):
+    def read(sql):
+        return READ[way](wcol.query({"hits": [HITS, HITS]}, sql, threads=4))
+
+    # Before the clock starts, as a library loads parts of itself when it is first used.
+    assert read("SELECT COUNT(*) FROM hits") == 1
     began, used = time.perf_counter(), time.process_time()
-    rows = READ[way](wcol.query({"hits": [HITS, HITS]}, QUERIES[name], threads=4))
-    assert rows == 1_000_000
+    assert read(QUERIES[name]) == 1_000_000
     spent = {"wall ms": time.perf_counter() - began, "cpu ms": time.process_time() - used}
     print(json.dumps({what: 1000 * seconds for what, seconds in spent.items()}))
 

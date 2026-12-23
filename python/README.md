@@ -45,7 +45,7 @@ duckdb.sql("SELECT * FROM answer WHERE visits > 1000")
 for row in wcol.query(tables, sql): ...
 ```
 
-Arrow is many times as fast as rows, so use it for large answers.
+Arrow is several times as fast as rows, so use it for large answers.
 
 The query waits for its reader, so a large answer does not fill memory. To read one as Arrow a
 batch at a time, use `pyarrow.RecordBatchReader.from_stream(answer)`. Leave a loop early, or close

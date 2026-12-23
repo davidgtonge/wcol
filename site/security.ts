@@ -9,28 +9,51 @@ const RUST = path.join(import.meta.dirname, "../rust");
 
 /** What each crate does here. A crate with no entry stops the build, so none is added unseen. */
 const USES: Readonly<Record<string, string>> = {
+  ahash: "Hashes keys, for arrow-array",
+  "arrow-array": "Holds an answer's columns as Arrow, for the Python package and for Rust programs that ask for it",
+  "arrow-buffer": "Memory that Arrow columns share, for arrow-array",
+  "arrow-data": "What an Arrow column is made of, for arrow-array",
+  "arrow-schema": "Names and types of Arrow columns",
+  bitflags: "Sets of options, for arrow-schema",
+  bytes: "Shares memory, for arrow-buffer",
   "cfg-if": "Picks code for each platform, for dlmalloc and libloading",
+  chrono: "Turns dates and times into Python's, and is part of arrow-array",
   "compact-parquet-thrift": "Reads Parquet's metadata. Written by WCOL's author",
+  "core-foundation-sys": "Calls macOS, for iana-time-zone",
   cty: "C's types, for mimalloc",
   dlmalloc: "Allocates memory in WebAssembly and in the container",
+  getrandom: "Random numbers, for ahash",
+  half: "16-bit numbers, for arrow-array",
+  hashbrown: "Hash tables, for arrow-array",
   httparse: "Reads HTTP requests in the container",
+  "iana-time-zone": "Finds the system's time zone, for chrono",
   itoa: "Writes integers as text, for serde_json",
   libc: "Asks the system about memory and CPU time",
   libloading: "Finds Node.js's functions, in the Node.js package",
+  libm: "Mathematical functions, for num-traits",
   "libmimalloc-sys": "mimalloc itself, which is C",
   lz4_flex: "Compresses groups that spill",
   memchr: "Searches text",
   mimalloc: "Allocates memory",
   "napi-sys": "Calls Node.js, in the Node.js package",
+  "num-bigint": "Arithmetic on large integers, for arrow-buffer",
+  "num-complex": "Complex numbers, for arrow-array",
+  "num-integer": "Arithmetic on integers, for arrow-array",
+  "num-traits": "What kinds of number have in common, for arrow-array",
+  once_cell: "Makes a value once, for PyO3",
+  pyo3: "Calls Python, in the Python package",
+  "pyo3-ffi": "Python's functions as C has them, for PyO3",
   "regex-automata": "Runs regular expressions",
   "regex-syntax": "Parses regular expressions",
   "rustc-hash": "Hashes the values in a filter's list",
   serde: "Reads what the Node.js package is asked",
   serde_core: "What serde_json is built on",
   serde_json: "Reads and writes JSON",
+  simdutf8: "Checks that text in an Arrow answer is UTF-8",
   thiserror: "Defines error messages",
   "windows-link": "Finds Windows' functions, for libloading",
   "xxhash-rust": "Hashes group keys and distinct values",
+  zerocopy: "Reads numbers from bytes, for half",
   zmij: "Writes decimals as text, for serde_json",
   "zstd-sys": "Reads ZSTD pages with Facebook's zstd, which is C",
 };
@@ -52,7 +75,7 @@ function crates(...build: readonly string[]): readonly Crate[] {
 const RELEASED = ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", "aarch64-apple-darwin", "x86_64-pc-windows-msvc"];
 
 function dependencyTable(): string {
-  const machine = crates("--package=wcol", "--package=wcol-nodejs", ...RELEASED.map((target) => `--target=${target}`));
+  const machine = crates("--package=wcol", "--package=wcol-nodejs", "--package=wcol-python", ...RELEASED.map((target) => `--target=${target}`));
   const browser = crates("--package=wcol-node-wasm", "--package=wcol-coordinator-wasm", "--target=wasm32-unknown-unknown");
   const container = crates("--package=wcol-reducer-server", "--target=x86_64-unknown-linux-musl");
   const hosts = [machine, browser, [...browser, ...container]].map((host) => new Set(host.map(({ name }) => name)));

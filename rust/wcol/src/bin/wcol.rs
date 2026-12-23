@@ -4,7 +4,7 @@
 //! cargo run --release -p wcol -- \
 //!     data/hits_subset_500k.parquet 'SELECT COUNT(*) FROM hits' [--threads N] [--nodes N] \
 //!     [--table hits] [--memory BYTES] [--share N] [--row-cap N] \
-//!     [--types COLUMN=TYPE,...] \
+//!     [--timeout SECONDS] [--types COLUMN=TYPE,...] \
 //!     [--output FILE | --output FOLDER/ [--partition-by COLUMN,...] [--target-file-bytes N]] \
 //!     [--target-row-group-rows N]
 //! cargo run --release -p wcol -- \
@@ -27,6 +27,9 @@
 //! source `types` do: a file such as ClickBench's stores them without a logical type. An answer
 //! of more than `--row-cap` rows (default: 100,000; 0: no cap) is cut there and marked truncated.
 //!
+//! `--timeout` ends the process, with an error, once it has run that many seconds (default: no
+//! limit): a small file can claim billions of rows.
+//!
 //! `--output` writes the answer as Parquet instead of printing it (`wcol::export`): to one file,
 //! or to a folder of files, a name that ends in `/`. Nothing may have the name yet, and nothing
 //! has it until the export is whole. `--row-cap` does not cut it. The options after it are those
@@ -40,8 +43,9 @@
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::Write;
-use std::path::{Path, MAIN_SEPARATOR};
-use std::time::Instant;
+use std::path::{Path, PathBuf, MAIN_SEPARATOR};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
 use wcol::alloc_track;
 use wcol::export::{self, parquet_job, run_export, Options, Target, Unfinished};
@@ -63,7 +67,7 @@ const BATCH_ROWS: u32 = 32_768;
 const ROW_CAP: u32 = 100_000;
 const USAGE: &str = "usage: wcol <file.parquet> | --source NAME=FILE,... <sql> \
                      [--threads N] [--nodes N] [--table NAME] [--memory BYTES] [--share N] \
-                     [--row-cap N] [--types COLUMN=TYPE,...] \
+                     [--row-cap N] [--timeout SECONDS] [--types COLUMN=TYPE,...] \
                      [--output FILE | --output FOLDER/ [--partition-by COLUMN,...] \
                      [--target-file-bytes N]] [--target-row-group-rows N]";
 
@@ -76,6 +80,8 @@ struct Args {
     nodes: u32,
     budget: u64,
     row_cap: u32,
+    /// How long the process may run, if it is limited.
+    timeout: Option<Duration>,
     types: BTreeMap<String, Logical>,
     /// Where the answer goes as Parquet; none prints it as JSON.
     output: Option<(Target, Options)>,
@@ -91,6 +97,7 @@ fn parse_args() -> Result<Args, String> {
     let mut nodes = None;
     let mut budget = None;
     let mut row_cap = ROW_CAP;
+    let mut timeout = None;
     let mut types = BTreeMap::new();
     let mut output = None;
     let mut options = Options::default();
@@ -109,6 +116,13 @@ fn parse_args() -> Result<Args, String> {
             "--row-cap" => {
                 row_cap = u32::try_from(number(args.next(), "--row-cap")?)
                     .map_err(|_| format!("--row-cap is at most {}", u32::MAX))?;
+            }
+            "--timeout" => {
+                let seconds = number(args.next(), "--timeout")? as u64;
+                if seconds == 0 {
+                    return Err("--timeout must be positive".into());
+                }
+                timeout = Some(Duration::from_secs(seconds));
             }
             "--source" => {
                 let source = args.next().ok_or("--source needs NAME=FILE,...")?;
@@ -173,6 +187,7 @@ fn parse_args() -> Result<Args, String> {
         nodes,
         budget,
         row_cap,
+        timeout,
         types,
         output,
     })
@@ -314,8 +329,8 @@ fn least_limit(path: &Path, max_of: impl Fn(&Path) -> Option<String>) -> Option<
 }
 
 /// Run the query and write its answer to `out`, or as Parquet where `--output` says, then its
-/// time to stderr.
-fn run(args: &Args, out: &mut impl Write) -> Result<(), String> {
+/// time to stderr. An export's folder is noted in `unfinished` once it is there.
+fn run(args: &Args, out: &mut impl Write, unfinished: &OnceLock<PathBuf>) -> Result<(), String> {
     let started = Instant::now();
     let open = |path: &String| File::open(path).map_err(|err| format!("{path}: {err}"));
     let paths = || args.tables.values().flatten();
@@ -371,6 +386,7 @@ fn run(args: &Args, out: &mut impl Write) -> Result<(), String> {
             #[cfg(unix)]
             let signals = hold_signals();
             let to = Unfinished::begin(target.clone()).map_err(|why| why.to_string())?;
+            unfinished.get_or_init(|| to.folder().to_path_buf());
             #[cfg(unix)]
             if let Some(signals) = signals {
                 remove_if_stopped(signals, to.folder().to_path_buf());
@@ -393,6 +409,35 @@ fn run(args: &Args, out: &mut impl Write) -> Result<(), String> {
     };
     eprintln!("{ms:.1} ms, {tasks} tasks on {on}{wrote}");
     Ok(())
+}
+
+/// End the process with an error once `limit` has passed, and remove the folder of an export
+/// that is `unfinished`; the system deletes a run's temporary files however it ends. A thread of
+/// its own does it, rather than the run being cancelled, so that the limit also holds while a
+/// file is opened, its footer read or the query planned, and in a step that never returns.
+fn end_after(limit: Duration, unfinished: Arc<OnceLock<PathBuf>>) -> Result<(), String> {
+    let end = move || {
+        // It starts before an export holds them, and one that came here would end the process
+        // before [`remove_if_stopped`] saw it.
+        #[cfg(unix)]
+        hold_signals();
+        std::thread::sleep(limit);
+        if let Some(folder) = unfinished.get() {
+            remove_unfinished(folder);
+        }
+        eprintln!("the query took longer than --timeout {}", limit.as_secs());
+        std::process::exit(1);
+    };
+    (std::thread::Builder::new().spawn(end))
+        .map(drop)
+        .map_err(|why| format!("start a thread: {why}"))
+}
+
+/// Remove `folder`, an unfinished export's, whose tasks still write: it may gain a file while it
+/// is removed.
+fn remove_unfinished(folder: &Path) {
+    const TRIES: usize = 100;
+    let _ = (0..TRIES).any(|_| std::fs::remove_dir_all(folder).is_ok() || !folder.exists());
 }
 
 /// Block the signals that stop the process, as Ctrl-C does, in this thread and those it starts:
@@ -433,16 +478,14 @@ fn ignored(signal: libc::c_int) -> bool {
 /// Have the first of `signals`, which every thread holds, remove `folder`, an unfinished export's,
 /// and then stop the process as it would have.
 #[cfg(unix)]
-fn remove_if_stopped(signals: libc::sigset_t, folder: std::path::PathBuf) {
+fn remove_if_stopped(signals: libc::sigset_t, folder: PathBuf) {
     std::thread::spawn(move || {
         let mut signal = 0;
         // SAFETY: `signals` holds valid signals, and `signal` takes the one that came.
         if unsafe { libc::sigwait(&signals, &mut signal) } != 0 {
             return;
         }
-        // Its tasks still write, so it may gain a file while it is removed.
-        const TRIES: usize = 100;
-        let _ = (0..TRIES).any(|_| std::fs::remove_dir_all(&folder).is_ok() || !folder.exists());
+        remove_unfinished(&folder);
         // SAFETY: the signal, no longer blocked here, ends the process.
         unsafe {
             libc::pthread_sigmask(libc::SIG_UNBLOCK, &signals, std::ptr::null_mut());
@@ -453,8 +496,12 @@ fn remove_if_stopped(signals: libc::sigset_t, folder: std::path::PathBuf) {
 
 fn main() {
     let ran = parse_args().and_then(|args| {
+        let unfinished = Arc::new(OnceLock::new());
+        if let Some(limit) = args.timeout {
+            end_after(limit, Arc::clone(&unfinished))?;
+        }
         alloc_track::fit_pages_to_budget(Some(args.budget));
-        run(&args, &mut std::io::stdout().lock())
+        run(&args, &mut std::io::stdout().lock(), &unfinished)
     });
     if let Err(why) = ran {
         eprintln!("{why}");

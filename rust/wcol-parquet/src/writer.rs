@@ -654,7 +654,7 @@ pub fn sink_columns(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use compact_parquet_thrift::Reader;
+    use compact_parquet_thrift::{Error as ThriftError, Reader, WireType};
     use wcol_data::catalog::TimeUnit;
 
     fn column(name: &str, optional: bool, physical: i32) -> ParquetSinkColumn {
@@ -736,10 +736,8 @@ mod tests {
         assert!(open([1, 1, 2, 1, 2]).is_err());
     }
 
-    /// A `RowGroup` says where its first page starts, here a dictionary's (field 5,
-    /// `file_offset`), and what its chunks take compressed (field 6, `total_compressed_size`).
-    #[test]
-    fn each_row_group_says_where_it_starts_and_what_it_takes() {
+    /// A file of two row groups, of a column of dictionary ids and one of integers.
+    fn two_row_groups() -> Vec<u8> {
         let config = ParquetEncodeConfig {
             max_row_group_rows: 2,
             ..ParquetEncodeConfig::default()
@@ -759,47 +757,71 @@ mod tests {
         file.finish_file().unwrap();
         let mut bytes = Vec::new();
         file.take_output(&mut bytes);
-        let footer_len = u32::from_le_bytes(bytes[bytes.len() - 8..][..4].try_into().unwrap());
-        let footer = &bytes[bytes.len() - 8 - footer_len as usize..bytes.len() - 8];
-
-        let plan = crate::plan_footer(footer, bytes.len() as u64).unwrap();
-        let expected: Vec<_> = [0, 1]
-            .map(|group| {
-                let chunks = plan.chunks.iter().filter(|chunk| chunk.row_group == group);
-                let pages: Vec<_> = chunks.map(|chunk| chunk.pages).collect();
-                assert!(pages[0].dictionary.is_some());
-                let taken: u64 = pages.iter().map(|pages| pages.len).sum();
-                (Some(pages[0].start as i64), Some(taken as i64))
-            })
-            .into();
-        assert_eq!(row_group_places(footer).unwrap(), expected);
+        bytes
     }
 
-    /// Fields 5 and 6 of each `RowGroup` in `footer`.
-    fn row_group_places(
-        footer: &[u8],
-    ) -> Result<Vec<(Option<i64>, Option<i64>)>, compact_parquet_thrift::Error> {
+    fn footer_of(file: &[u8]) -> &[u8] {
+        let (rest, trailer) = file.split_at(file.len() - 8);
+        let len = u32::from_le_bytes(trailer[..4].try_into().unwrap());
+        &rest[rest.len() - len as usize..]
+    }
+
+    /// A struct's fields by id: an i64's value, and none for a field of another type.
+    type Fields = Vec<(i16, Option<i64>)>;
+
+    /// Each struct in the list that is `footer`'s field `id`.
+    fn listed(footer: &[u8], id: i16) -> Result<Vec<Fields>, ThriftError> {
         let mut reader = Reader::new(footer);
         let mut file = reader.structure()?;
-        let mut places = Vec::new();
         while let Some(field) = file.next_field()? {
-            if field.id != 4 {
+            if field.id != id {
                 file.skip(field.kind)?;
                 continue;
             }
-            for _ in 0..file.list_header()?.len {
-                let (mut group, mut start, mut taken) = (file.structure()?, None, None);
-                while let Some(field) = group.next_field()? {
-                    match field.id {
-                        5 => start = Some(group.i64()?),
-                        6 => taken = Some(group.i64()?),
-                        _ => group.skip(field.kind)?,
-                    }
+            let len = file.list_header()?.len;
+            let read = |_| {
+                let mut item = file.structure()?;
+                let mut fields = Vec::new();
+                while let Some(field) = item.next_field()? {
+                    let value = match field.kind {
+                        WireType::I64 => Some(item.i64()?),
+                        kind => item.skip(kind).map(|()| None)?,
+                    };
+                    fields.push((field.id, value));
                 }
-                places.push((start, taken));
-            }
+                Ok(fields)
+            };
+            return (0..len).map(read).collect();
         }
-        Ok(places)
+        Ok(Vec::new())
+    }
+
+    /// A `RowGroup` says where its first page starts, here a dictionary's (field 5,
+    /// `file_offset`), and what its chunks take compressed (field 6, `total_compressed_size`).
+    #[test]
+    fn each_row_group_says_where_it_starts_and_what_it_takes() {
+        let file = two_row_groups();
+        let footer = footer_of(&file);
+        let plan = crate::plan_footer(footer, file.len() as u64).unwrap();
+        let groups = listed(footer, 4).unwrap();
+        assert_eq!(groups.len(), 2);
+        for (at, group) in (0..).zip(&groups) {
+            let chunks = plan.chunks.iter().filter(|chunk| chunk.row_group == at);
+            let pages: Vec<_> = chunks.map(|chunk| chunk.pages).collect();
+            assert!(pages[0].dictionary.is_some());
+            let taken: u64 = pages.iter().map(|pages| pages.len).sum();
+            assert!(group.contains(&(5, Some(pages[0].start as i64))));
+            assert!(group.contains(&(6, Some(taken as i64))));
+        }
+    }
+
+    /// `column_orders` (field 7) says of each column that its bounds are in its type's order
+    /// (`TYPE_ORDER`, field 1), without which they mean nothing.
+    #[test]
+    fn each_column_says_what_order_its_bounds_are_in() {
+        let file = two_row_groups();
+        let orders = listed(footer_of(&file), 7).unwrap();
+        assert_eq!(orders, [[(1, None)], [(1, None)]]);
     }
 
     /// A shard export opens its sink when the reducer starts, long before its first row:

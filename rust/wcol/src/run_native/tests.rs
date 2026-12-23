@@ -113,7 +113,16 @@ fn executors() -> [(&'static str, Executes); 2] {
         }),
         ("threads", |tasks| {
             let pool = unbounded(tasks.len());
-            threads::run(tasks, Claims::new(&[]), pool, &[], Threads::new(3), None).map(drop)
+            threads::run(
+                tasks,
+                Claims::new(&[]),
+                pool,
+                &[],
+                Threads::new(3),
+                None,
+                &AtomicBool::new(false),
+            )
+            .map(drop)
         }),
     ]
 }
@@ -296,6 +305,7 @@ fn a_crossing_edge_carries_its_stream_through_a_transport_outside_the_executor()
             &[],
             Threads::new(2),
             Some(outside),
+            &AtomicBool::new(false),
         )
     })
     .unwrap();
@@ -332,6 +342,7 @@ fn a_run_stalls_only_once_its_crossing_ends_are_released() {
                 &[],
                 Threads::new(2),
                 Some(outside),
+                &AtomicBool::new(false),
             )
         });
         let expected = if fail {

@@ -8,11 +8,12 @@
 
 use std::fs::File;
 use std::io::{self, Write};
+use std::path::Path;
 use std::sync::Arc;
 
 use wcol_data::catalog::Logical;
-use wcol_data::error::WcolResult;
-use wcol_exec::tasks::finalise::json::rows_json;
+use wcol_data::error::{ErrorClass, WcolError, WcolResult};
+use wcol_exec::tasks::finalise::json::{rows_json, ResultColumn};
 use wcol_exec::transport::stream_pool::MAX_STREAM_INPUT_PORTS;
 use wcol_parquet::{plan_footer, Plan};
 #[cfg(feature = "csv")]
@@ -85,7 +86,7 @@ impl StepTables {
 
     /// Where each sink of `exec` writes, by task id: for a table step a new file each, kept
     /// here, else memory.
-    fn outs(&mut self, exec: &ExecutionPlan) -> WcolResult<impl FnMut(u32) -> Out> {
+    pub(crate) fn outs(&mut self, exec: &ExecutionPlan) -> WcolResult<impl FnMut(u32) -> Out> {
         let mut files = Vec::new();
         if writes_table(exec) {
             let ExecutionPlan::Graph { tasks, edges, .. } = exec else {
@@ -191,7 +192,7 @@ pub fn json_job(tables: &[NativeTable<'_>], sql: &str, row_cap: u32, hints: Plan
 
 /// What planning reads of a table's `file`, at `path`: samples of a CSV file, by its name, or
 /// else a Parquet file's footer.
-pub fn table_file(path: &str, file: &File) -> WcolResult<TableFile> {
+pub fn table_file(path: &Path, file: &File) -> WcolResult<TableFile> {
     #[cfg(feature = "csv")]
     if is_csv(path) {
         let size = file
@@ -207,13 +208,14 @@ pub fn table_file(path: &str, file: &File) -> WcolResult<TableFile> {
     }
     #[cfg(not(feature = "csv"))]
     let _ = path;
-    Ok(TableFile::Parquet(footer(file)?))
+    let footer = footer(file).map_err(|why| WcolError::new(ErrorClass::BadInput, why))?;
+    Ok(TableFile::Parquet(footer))
 }
 
 /// Whether `path` names a CSV file, or a compressed one, which is then refused as such.
 #[cfg(feature = "csv")]
-fn is_csv(path: &str) -> bool {
-    let name = path.to_ascii_lowercase();
+fn is_csv(path: &Path) -> bool {
+    let name = path.to_string_lossy().to_ascii_lowercase();
     let compressed = name.strip_suffix(".gz").or(name.strip_suffix(".zst"));
     let plain = compressed.unwrap_or(&name);
     plain.ends_with(".csv") || plain.ends_with(".tsv")
@@ -288,25 +290,45 @@ pub fn run_job_on(
         mut graphs,
         last,
     } = run_steps(job, |steps| plan_next(request, steps), &mut run_graph)?;
-    let JobPlan::Json {
+    let LastGraph {
         exec,
         columns,
         row_cap,
-        ..
-    } = last.as_ref().unwrap_or(job)
-    else {
-        return Err("not a JSON job".into());
-    };
+    } = last_graph(last.as_ref().unwrap_or(job))?;
     let json = match exec {
-        ExecutionPlan::Footer(rows) => rows_json(columns, rows, *row_cap)?,
+        ExecutionPlan::Footer(rows) => rows_json(columns, rows, row_cap)?,
         ExecutionPlan::Graph { .. } => {
             let graph = run_graph(exec, &mut tables)?;
-            let json = result_json(exec, columns, graph.root()?, *row_cap)?;
+            let json = result_json(exec, columns, graph.root()?, row_cap)?;
             graphs.push(graph);
             json
         }
     };
     Ok(JobRun { json, graphs })
+}
+
+/// A JSON job's last graph, whose root gives the answer.
+pub(crate) struct LastGraph<'a> {
+    pub exec: &'a ExecutionPlan,
+    pub columns: &'a [ResultColumn],
+    pub row_cap: u32,
+}
+
+/// `job` as the last graph of a JSON job.
+pub(crate) fn last_graph(job: &JobPlan) -> WcolResult<LastGraph<'_>> {
+    match job {
+        JobPlan::Json {
+            exec,
+            columns,
+            row_cap,
+            ..
+        } => Ok(LastGraph {
+            exec,
+            columns,
+            row_cap: *row_cap,
+        }),
+        _ => Err("not a JSON job".into()),
+    }
 }
 
 /// What a job's steps left: the tables they wrote, their graphs, and the graph planned after
@@ -356,13 +378,17 @@ pub(crate) fn run_graph(
     budget: Option<u64>,
     tables: &mut StepTables,
 ) -> WcolResult<GraphRun> {
-    let ExecutionPlan::Graph { tasks, .. } = exec else {
-        return Err("a footer answer has no graph".into());
-    };
     let budget = budget.unwrap_or(u64::MAX);
     let outs = tables.outs(exec)?;
     let sources: Vec<Source> = sources.iter().copied().chain(tables.sources()).collect();
-    let run = run_native(exec, &sources, executor, budget, outs)?;
+    graph_run(exec, run_native(exec, &sources, executor, budget, outs)?)
+}
+
+/// `exec`'s `run`, each task beside its kind.
+pub(crate) fn graph_run(exec: &ExecutionPlan, run: NativeRun<Out>) -> WcolResult<GraphRun> {
+    let ExecutionPlan::Graph { tasks, .. } = exec else {
+        return Err("a footer answer has no graph".into());
+    };
     Ok(GraphRun {
         kinds: tasks.iter().map(|task| task_kind(&task.program)).collect(),
         run,

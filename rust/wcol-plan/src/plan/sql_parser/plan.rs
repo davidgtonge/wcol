@@ -28,6 +28,11 @@ mod day;
 mod decimal;
 mod function;
 mod scaled;
+#[cfg(feature = "native")]
+pub(super) use {
+    function::expression,
+    scaled::{literal as decimal_literal, result_scale},
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Column<'a> {

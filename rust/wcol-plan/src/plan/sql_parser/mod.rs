@@ -27,6 +27,8 @@ mod over_groups;
 mod parser;
 mod qualify;
 mod ranks;
+#[cfg(feature = "native")]
+mod result_types;
 mod scalar;
 mod split;
 #[cfg(test)]
@@ -41,6 +43,8 @@ pub use inline::{inline, subquery, Answer, Inlined, Nesting, Value};
 use lexer::*;
 pub use lower::one_value;
 use parser::*;
+#[cfg(feature = "native")]
+pub use result_types::{result_types, ResultType};
 pub use unnest::unnest;
 
 /// What a query's rewrites know of a table before it is planned: its columns' names, its rows,

@@ -1,0 +1,31 @@
+// What a program in TypeScript may write: checked by `npm run typecheck`, never run.
+
+import { query, WcolError, type Batch, type Row } from '../index.js';
+
+export async function reads(signal: AbortSignal): Promise<number> {
+  const tables = { hits: { files: ['a.parquet', 'b.parquet'], types: { EventDate: 'DATE' } } } as const;
+  // @ts-expect-error: DATETIME is not a type a column can be read as.
+  query({ hits: { files: 'a.parquet', types: { EventDate: 'DATETIME' } } }, 'SELECT 1');
+
+  for await (const row of query(tables, 'SELECT 1', { signal, threads: 2 })) {
+    const value: Row[string] = row.x;
+    if (typeof value === 'bigint') return Number(value);
+  }
+
+  const rows = await query<{ n: number; s: bigint }>({ hits: 'a.parquet' }, 'SELECT 1').all();
+  const sum: bigint = rows[0].s;
+
+  let total = Number(sum);
+  for await (const batch of query({ hits: 'a.parquet' }, 'SELECT 1').columns()) total += added(batch);
+  return total;
+}
+
+function added({ rows, columns: [column] }: Batch): number {
+  if (column.type === 'int64') return Number(column.values[0]);
+  if (column.type === 'timestamp') return column.unit === 'ms' ? 1 : Number(column.values[0]);
+  if (column.type === 'text') return column.values[0]?.length ?? 0;
+  return rows;
+}
+
+export const refused = (error: unknown) =>
+  error instanceof WcolError && error.code === 'WCOL_REFUSED';

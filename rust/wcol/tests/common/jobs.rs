@@ -193,8 +193,7 @@ pub fn staged_tables_answer<'a>(
     let files = paths.map(|path| File::open(path).map_err(|err| failed(err.to_string())));
     let files: Vec<File> = files.collect::<Result<_, _>>()?;
     let paths = tables.iter().flat_map(|(_, paths)| paths);
-    let read = (paths.zip(&files))
-        .map(|(path, file)| native_job::table_file(&path.to_string_lossy(), file));
+    let read = (paths.zip(&files)).map(|(path, file)| native_job::table_file(path, file));
     let read = read.collect::<Result<_, _>>().map_err(planning)?;
     let types = |name: &str| match name == run.table {
         true => run.types,

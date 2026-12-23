@@ -14,7 +14,15 @@ use wcol_parquet::physical_type::{BYTE_ARRAY, FIXED_LEN_BYTE_ARRAY, INT32, INT64
 
 use crate::plan::physical_plan::int_range;
 use crate::plan::refusal::{Refusal, Unread};
+#[cfg(feature = "native")]
+use crate::plan::sql_parser::ResultType;
 use crate::plan::table_files::TableFiles;
+#[cfg(feature = "native")]
+use wcol_parquet::physical_type::{DOUBLE, FLOAT};
+
+/// Parquet's code of BOOLEAN, which the planner has no other use for.
+#[cfg(feature = "native")]
+const BOOLEAN: i32 = 0;
 
 /// Refuse a query reading `columns` of `files`, one table's, unless WCOL reads each as its
 /// files mean it. Columns past the leaves (row ids, computed columns) are WCOL's own.
@@ -129,6 +137,31 @@ pub(crate) fn print(logical: Logical) -> Print {
         Logical::Timestamp { unit, utc } => Print::Timestamp { unit, utc },
         Logical::Uuid => Print::Uuid,
         _ => Print::Plain,
+    }
+}
+
+/// The type of `leaf`'s values, once [`check_read`] honours it.
+#[cfg(feature = "native")]
+pub(crate) fn stored_type(leaf: &Leaf) -> ResultType {
+    match (leaf.logical, leaf.physical) {
+        (Logical::Decimal { precision, scale }, _) => ResultType::Decimal { precision, scale },
+        (Logical::Date, _) => ResultType::Date,
+        (Logical::Time { unit, utc }, _) => ResultType::Time { unit, utc },
+        (Logical::Timestamp { unit, utc }, _) => ResultType::Timestamp { unit, utc },
+        (Logical::Uuid, _) => ResultType::Uuid,
+        (
+            Logical::Integer {
+                bits: 32,
+                signed: false,
+            },
+            _,
+        ) => ResultType::Int53,
+        (_, BOOLEAN) => ResultType::Boolean,
+        (_, INT32) => ResultType::Int32,
+        (_, INT64) => ResultType::Int64,
+        (_, FLOAT) => ResultType::Float32,
+        (_, DOUBLE) => ResultType::Float64,
+        _ => ResultType::Text,
     }
 }
 

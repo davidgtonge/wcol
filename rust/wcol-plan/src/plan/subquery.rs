@@ -28,6 +28,7 @@ use crate::plan::sql_parser::{
 use crate::plan::table_files::{TableFile, TableFiles};
 use crate::plan::union_table::{cast_floats, union_columns, written_columns};
 use wcol_data::catalog::CatalogColumn;
+use wcol_data::date::days_from_text;
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_data::{Entry, OwnedWcolBatch, RowBatchWcsIngress};
 use wcol_exec::tasks::finalise::coordinator::ExportFormat;
@@ -513,7 +514,12 @@ pub fn one_row(
                     }
                 }
             }
-            Some(Value::Text(text) | Value::Date(text)) => {
+            Some(Value::Date(text)) => {
+                print = Print::Date;
+                let days = days_from_text(text.as_bytes()).ok_or("a subquery's DATE")?;
+                batch.push_i64_column(column, vec![days], vec![1]);
+            }
+            Some(Value::Text(text)) => {
                 let offsets = vec![0, text.len() as u32];
                 batch.push_utf8_column(column, offsets, text.clone().into_bytes(), vec![1]);
             }

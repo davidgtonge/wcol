@@ -1,8 +1,7 @@
 //! An answer as Arrow record batches (`docs/arrow.md`), one reader of [`Query::rows`]. The schema
 //! follows from the columns' types ([`ResultType`]), so never from the rows, and each array from
-//! its field. Vectors that are
-//! already as Arrow has them become its buffers uncopied: 64-bit numbers, and text with its
-//! offsets. NULLs, a byte a row, are packed to bits.
+//! its field. Vectors that are already as Arrow has them become its buffers uncopied: 64-bit
+//! numbers, and text with its offsets. NULLs, a byte a row, are packed to bits.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};

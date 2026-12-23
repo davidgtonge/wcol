@@ -361,7 +361,7 @@ pub fn cell<'c>(column: &WcolColumn<'c>, row: usize) -> WcolResult<Option<Entry<
 }
 
 /// One value, printed as `print` says.
-fn write_value(out: &mut String, value: Entry<'_>, print: Print) -> WcolResult<()> {
+pub fn write_value(out: &mut String, value: Entry<'_>, print: Print) -> WcolResult<()> {
     match (print, value) {
         (Print::Plain, Entry::Int(value)) => write_i64(out, value),
         (Print::Plain, Entry::Float(value)) => write_f64(out, value),

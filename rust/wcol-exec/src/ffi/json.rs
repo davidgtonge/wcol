@@ -10,9 +10,8 @@
 
 use std::cell::RefCell;
 
-use super::memory::{bytes_at, clear_last_error, set_last_error, FfiSymbol};
+use super::memory::{bytes_at, clear_last_error, fail, FfiSymbol};
 use crate::tasks::finalise::json::{decode_result_columns, rows_json};
-use wcol_data::error::WcolError;
 
 thread_local! {
     static RESULT_OUTPUT: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
@@ -64,11 +63,6 @@ pub unsafe extern "C" fn wcol_result_json(
 #[cfg_attr(target_arch = "wasm32", no_mangle)]
 pub extern "C" fn wcol_result_output_ptr() -> *const u8 {
     RESULT_OUTPUT.with(|cell| cell.borrow().as_ptr())
-}
-
-fn fail(error: impl Into<WcolError>) -> u32 {
-    set_last_error(error.into());
-    0
 }
 
 pub static JSON_FFI: [FfiSymbol; 2] = [

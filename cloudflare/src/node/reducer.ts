@@ -53,6 +53,7 @@ async function runIntoEdges(
     acceptHashPartition(env, {
       jobId: params.jobId,
       executionAttempt: params.executionAttempt,
+      step: params.step,
       scanTaskId: params.taskId,
       scanIndex: output.input,
       dest: destinationForPort(output.destinations, partition),
@@ -91,6 +92,7 @@ export async function prepareReducerOnNode(options: PrepareReducerOnNodeOptions)
   const runParams: RunTaskParams = {
     jobId: params.jobId,
     executionAttempt: params.executionAttempt,
+    step: params.step,
     deployId: params.deployId,
     heartbeatMs: params.heartbeatMs,
     taskId: params.taskId,

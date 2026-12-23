@@ -195,11 +195,12 @@ function taskState(name: string, alarms: Alarms, waitUntil: WaitUntil, container
 }
 
 /**
- * Node objects by name. A stub's calls reach the object's current instance. When `replaced`
- * says so of an object whose `prepareReducer` has returned, a new instance on the same storage
- * takes its later calls, and the one that was prepared runs on: nothing tells its caller.
+ * Node objects by name. A stub's calls reach the object's current instance, a `prepareReducer`
+ * after `prepareMs`. When `replaced` says so of an object whose `prepareReducer` has returned, a
+ * new instance on the same storage takes its later calls, and the one that was prepared runs
+ * on: nothing tells its caller.
  */
-function nodeNamespace(make: (name: string) => WcolNode, replaced: (name: string) => boolean) {
+function nodeNamespace(make: (name: string) => WcolNode, replaced: (name: string) => boolean, prepareMs: number) {
   const instances = new Map<string, WcolNode>();
   const current = (name: string): WcolNode => {
     const instance = instances.get(name) ?? make(name);
@@ -207,6 +208,7 @@ function nodeNamespace(make: (name: string) => WcolNode, replaced: (name: string
     return instance;
   };
   const prepareReducer = async (name: string, params: Parameters<WcolNode["prepareReducer"]>[0]) => {
+    if (prepareMs > 0) await sleep(prepareMs);
     const handle = await current(name).prepareReducer(params);
     if (replaced(name)) instances.delete(name);
     return handle;
@@ -236,6 +238,8 @@ export function inProcessCluster(
     Coordinator?: CoordinatorClass;
     /** Which node objects lose their instance once prepared (see `nodeNamespace`); none unless set. */
     replaced?: (name: string) => boolean;
+    /** How long each node's `prepareReducer` is on its way; edges can overtake it. */
+    prepareMs?: number;
   } = {},
 ) {
   const env: Record<string, unknown> = { OUTPUT: output, WCOL_JOB_SYNC_MS: "120000", ...options.env };
@@ -260,6 +264,7 @@ export function inProcessCluster(
   env.WCOL_NODE = nodeNamespace(
     (name) => new WcolNode(taskState(name, alarms, waitUntil), { ...env, WCOL_COORDINATOR: beatingAs("node") } as never),
     options.replaced ?? (() => false),
+    options.prepareMs ?? 0,
   );
   env.WCOL_REDUCER_CONTAINER = namespace(
     (name) => new WcolReducer(taskState(name, alarms, waitUntil, options.containers?.container()), { ...env, WCOL_COORDINATOR: beatingAs("reducer") } as never),

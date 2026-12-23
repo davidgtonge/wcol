@@ -4,6 +4,10 @@ use crate::tasks::scan::program::ingest::IngestGroupChunk;
 use wcol_data::{DictEntries, Entries};
 use wcol_parquet::column::Problem;
 
+fn at(source: u16, row_group: u32) -> RowGroupAt {
+    RowGroupAt { source, row_group }
+}
+
 #[test]
 fn row_ids_name_rows_of_the_scans_own_row_groups() {
     let id = |source, row_group, row| {
@@ -14,7 +18,8 @@ fn row_ids_name_rows_of_the_scans_own_row_groups() {
         })
         .unwrap()
     };
-    // The scan reads row groups 7 and 2 of object 1, in that order.
+    // The scan reads row groups 7 and 2 of object 1 and 7 of object 0, in that order.
+    let scanned = [at(1, 7), at(1, 2), at(0, 7)];
     let ids = vec![
         id(1, 2, 40),
         id(1, 7, 3),
@@ -24,8 +29,8 @@ fn row_ids_name_rows_of_the_scans_own_row_groups() {
         id(1, 2, 40),
         -1,
     ];
-    assert_eq!(rows_named(ids, 1, &[7, 2]), [vec![3], vec![5, 40]]);
-    assert_eq!(rows_named(vec![], 1, &[7, 2]), [Vec::<u64>::new(), vec![]]);
+    assert_eq!(rows_named(ids, &scanned), [vec![3], vec![5, 40], vec![1]]);
+    assert_eq!(rows_named(vec![], &scanned), vec![Vec::<u64>::new(); 3]);
 }
 
 #[test]
@@ -59,6 +64,12 @@ fn a_claiming_scan_knows_its_units_by_footer_index() {
     assert_eq!(more(None), More::Nothing);
     let unplanned = Claims::new(&units, &[3, 7]).err().unwrap();
     assert!(unplanned.contains("row group 9"), "{unplanned}");
+}
+
+#[test]
+fn units_are_of_one_object() {
+    assert_eq!(of_one_object(&[at(1, 3), at(1, 7)]), Ok(vec![3, 7]));
+    assert!(of_one_object(&[at(0, 3), at(0, 7), at(1, 9)]).is_err());
 }
 
 #[test]
@@ -173,7 +184,7 @@ fn errors_name_the_catalog_column_and_the_file_row_group() {
         row_group: 1,
         problem: Problem::HeaderTooLarge,
     });
-    let described = describe(error, &names, &[40, 41]);
+    let described = describe(error, &names, &[at(0, 40), at(0, 41)]);
     assert_eq!(
         described.as_str(),
         "scanner: column URL in row group 41: HeaderTooLarge"
@@ -186,7 +197,7 @@ fn errors_name_the_catalog_column_and_the_file_row_group() {
         problem: Problem::Rows,
     });
     assert_eq!(
-        describe(invalid, &names, &[40]).class(),
+        describe(invalid, &names, &[at(0, 40)]).class(),
         ErrorClass::BadInput
     );
 }
@@ -211,9 +222,11 @@ fn a_bound_passes_over_the_row_groups_its_column_bounds_exclude() {
         .into_iter()
         .enumerate()
         .map(|(g, range)| IngestGroup {
+            source: 0,
             row_group: g as u32,
             rows: 10,
             chunks: vec![chunk(4, None), chunk(7, range)],
+            deleted: Default::default(),
         })
         .collect();
     let mut skipping = Skipping::new(&groups, &[4, 7], 8);

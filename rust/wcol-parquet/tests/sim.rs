@@ -35,7 +35,7 @@ use wcol_parquet::schedule::Op;
 use wcol_parquet::selection::GAP_WORDS;
 use wcol_parquet::{
     bytes_for, footer_budgets, Action, Batch, Budgets, ColumnRole, Config, Counters, Error, Event,
-    Fusion, Scanner, Setting,
+    Fusion, Listed, Scanner, Setting,
 };
 use wcol_predicate::{CmpOp, Literal, Predicate};
 
@@ -1357,7 +1357,7 @@ fn fused_predicates_keep_the_rows_that_pass_all_of_them() {
             Fusion {
                 roles,
                 specs,
-                rows: None,
+                rows: Listed::All,
             },
             &[0],
             &mut rng,
@@ -1469,7 +1469,7 @@ fn columns_after_the_filters_read_only_the_rows_they_keep() {
             let fusion = Fusion {
                 roles,
                 specs: specs.clone(),
-                rows: None,
+                rows: Listed::All,
             };
             let config = config(rng, columns, budgets);
             // Runs kept apart need batches long enough to hold a gap of `GAP_WORDS` words.
@@ -1668,7 +1668,7 @@ fn pages_failing_every_row_drop_their_rows_after_those_passed_over() {
                     value: Literal::Int(10),
                 },
             ],
-            rows: None,
+            rows: Listed::All,
         };
         let columns: Vec<usize> = (0..layouts.len()).collect();
         let budgets = footer_budgets(&file.footer, &columns).unwrap();
@@ -1744,14 +1744,15 @@ fn a_scan_keeps_only_the_rows_it_is_given() {
                     .collect(),
             );
         }
-        // A few rows apart, runs of rows, or none.
-        let keep: Vec<bool> = match seed % 3 {
+        // A few rows apart, runs of rows, none, or all but a few.
+        let keep: Vec<bool> = match seed % 4 {
             0 => (0..rows).map(|_| rng.one_in(200)).collect(),
             1 => {
                 let run = 1 + rng.below(300) as usize;
                 (0..rows).map(|r| (r / run).is_multiple_of(3)).collect()
             }
-            _ => vec![false; rows],
+            2 => vec![false; rows],
+            _ => (0..rows).map(|_| !rng.one_in(50)).collect(),
         };
         let mut cuts: Vec<usize> = (0..rng.below(3))
             .map(|_| rng.below(rows as u64) as usize)
@@ -1769,15 +1770,28 @@ fn a_scan_keeps_only_the_rows_it_is_given() {
             Pages::Random,
             file::Listing::Nothing,
         );
-        let kept_by_group: Vec<Vec<u64>> = cuts
-            .windows(2)
-            .map(|cut| {
-                (cut[0]..cut[1])
-                    .filter(|&r| keep[r])
-                    .map(|r| (r - cut[0]) as u64)
-                    .collect()
+        // The same rows, listed as those to keep or those to drop.
+        let marked = &keep;
+        let by_group = |listed: bool| {
+            cuts.windows(2).map(move |cut| {
+                let (from, to) = (cut[0], cut[1]);
+                (from..to)
+                    .filter(move |&r| marked[r] == listed)
+                    .map(move |r| r - from)
             })
-            .collect();
+        };
+        let listed = match rng.one_in(2) {
+            true => Listed::Only(
+                by_group(true)
+                    .map(|g| g.map(|r| r as u64).collect())
+                    .collect(),
+            ),
+            false => Listed::AllBut(
+                by_group(false)
+                    .map(|g| g.map(|r| r as u32).collect())
+                    .collect(),
+            ),
+        };
         let order: Vec<usize> = (0..cuts.len() - 1).collect();
         let columns: Vec<usize> = (0..layouts.len()).collect();
         let budgets = footer_budgets(&file.footer, &columns).unwrap();
@@ -1794,7 +1808,7 @@ fn a_scan_keeps_only_the_rows_it_is_given() {
         let fusion = Fusion {
             roles: Vec::new(),
             specs: Vec::new(),
-            rows: Some(kept_by_group),
+            rows: listed,
         };
         let mut got: Vec<Rows> = layouts.iter().map(|&(p, _)| rows::empty(p)).collect();
         let mut kept = Vec::with_capacity(rows);
@@ -1951,7 +1965,7 @@ fn a_bound_filters_the_row_groups_begun_after_it() {
             Fusion {
                 roles,
                 specs,
-                rows: None,
+                rows: Listed::All,
             },
             &order,
             &mut rng,

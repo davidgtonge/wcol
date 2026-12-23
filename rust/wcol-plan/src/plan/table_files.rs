@@ -21,6 +21,15 @@ pub enum TableFile {
 }
 
 impl TableFile {
+    /// A Parquet file's.
+    pub(crate) fn footer(&self) -> Option<&Plan> {
+        match self {
+            Self::Parquet(footer) => Some(footer),
+            #[cfg(feature = "csv")]
+            Self::Csv(_) => None,
+        }
+    }
+
     pub(crate) fn leaves(&self) -> &[Leaf] {
         match self {
             Self::Parquet(footer) => &footer.leaves,
@@ -54,7 +63,7 @@ pub(crate) enum TableFiles<'a> {
     /// Its objects, each an id and its footer, in job-source order.
     Parquet(Vec<(&'a str, &'a Plan)>),
     #[cfg(feature = "csv")]
-    Csv(&'a str, &'a CsvFile),
+    Csv(&'a CsvFile),
 }
 
 impl<'a> TableFiles<'a> {
@@ -62,14 +71,10 @@ impl<'a> TableFiles<'a> {
     /// ([`crate::plan::job_plan`]).
     pub fn of(files: &'a [(String, TableFile)]) -> Self {
         #[cfg(feature = "csv")]
-        if let [(id, TableFile::Csv(csv))] = files {
-            return Self::Csv(id, csv);
+        if let [(_, TableFile::Csv(csv))] = files {
+            return Self::Csv(csv);
         }
-        let footer = |(id, file): &'a (String, TableFile)| match file {
-            TableFile::Parquet(footer) => Some((id.as_str(), footer.as_ref())),
-            #[cfg(feature = "csv")]
-            TableFile::Csv(_) => None,
-        };
+        let footer = |(id, file): &'a (String, TableFile)| Some((id.as_str(), file.footer()?));
         Self::Parquet(files.iter().filter_map(footer).collect())
     }
 
@@ -78,15 +83,7 @@ impl<'a> TableFiles<'a> {
         match self {
             Self::Parquet(objects) => objects,
             #[cfg(feature = "csv")]
-            Self::Csv(..) => &[],
-        }
-    }
-
-    pub fn ids(&self) -> Vec<&'a str> {
-        match self {
-            Self::Parquet(objects) => objects.iter().map(|(id, _)| *id).collect(),
-            #[cfg(feature = "csv")]
-            Self::Csv(id, _) => vec![id],
+            Self::Csv(_) => &[],
         }
     }
 
@@ -95,7 +92,7 @@ impl<'a> TableFiles<'a> {
         let objects = match self {
             Self::Parquet(objects) => objects,
             #[cfg(feature = "csv")]
-            Self::Csv(_, csv) => return Ok(&csv.leaves),
+            Self::Csv(csv) => return Ok(&csv.leaves),
         };
         let [(_, first), rest @ ..] = objects.as_slice() else {
             return Err(WcolError::new(
@@ -124,7 +121,7 @@ impl<'a> TableFiles<'a> {
                 wcol_parquet::leaf_null_free(leaves, &chunks)
             }
             #[cfg(feature = "csv")]
-            Self::Csv(..) => vec![false; leaves.len()],
+            Self::Csv(_) => vec![false; leaves.len()],
         };
         let column = |(leaf, null_free): (&Leaf, bool)| CatalogColumn {
             name: leaf.name.clone(),
@@ -147,7 +144,7 @@ impl<'a> TableFiles<'a> {
         match self {
             Self::Parquet(objects) => objects.iter().map(|(_, footer)| footer.rows).sum(),
             #[cfg(feature = "csv")]
-            Self::Csv(_, csv) => csv.rows(),
+            Self::Csv(csv) => csv.rows(),
         }
     }
 
@@ -159,7 +156,7 @@ impl<'a> TableFiles<'a> {
                 .filter(|chunk| read(chunk.leaf))
                 .fold(0, |sum, chunk| sum.saturating_add(chunk.pages.uncompressed)),
             #[cfg(feature = "csv")]
-            Self::Csv(_, csv) => {
+            Self::Csv(csv) => {
                 let columns = csv.leaves.len().max(1) as u64;
                 let share = (0..csv.leaves.len() as u32).filter(|&column| read(column));
                 csv.bytes() / columns * share.count() as u64
@@ -173,7 +170,7 @@ impl<'a> TableFiles<'a> {
         match self {
             Self::Parquet(objects) => ParquetMetadataCatalog::from_footers(name, objects),
             #[cfg(feature = "csv")]
-            Self::Csv(_, csv) => ParquetMetadataCatalog::without_statistics(&csv.leaves),
+            Self::Csv(csv) => ParquetMetadataCatalog::without_statistics(&csv.leaves),
         }
     }
 }

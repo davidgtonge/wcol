@@ -18,7 +18,8 @@ export function destinationForPort<T extends { partition: number }>(destinations
   return dest;
 }
 
-async function acceptHashPartition(
+/** Send one partition's stream, a scan's or a join's, to the task that takes it. */
+export async function acceptHashPartition(
   env: GraphTaskEnv,
   params: {
     jobId: string;

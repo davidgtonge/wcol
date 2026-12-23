@@ -37,6 +37,14 @@ function open(
   return { pool, script };
 }
 
+/** Rust `encode_grow`: `extra` bytes to keep, for rows the task spills if refused or for others. */
+function growPlan(extra: number, orSpillRows: boolean): Uint8Array {
+  const plan = new Uint8Array(17);
+  new DataView(plan.buffer).setBigUint64(0, BigInt(extra), true);
+  plan[16] = Number(orSpillRows);
+  return plan;
+}
+
 /** What a promise has come to by the end of this turn. */
 async function fate(promise: Promise<unknown>): Promise<unknown> {
   let seen: unknown = "pending";
@@ -453,13 +461,31 @@ describe("the step loop", () => {
       (wasm, n) => {
         if (n === 20) return wasm.finish();
         wasm.spillOp = SPILL_OP_GROW;
+        wasm.spillPlan = growPlan(1, false);
         return SPILL | PROGRESS;
       },
-      { yieldToEventLoop: async () => void (yields += 1) },
+      { yieldToEventLoop: async () => void (yields += 1), rowMemoryBytes: 0 },
     );
     await pool.finished;
     assert.equal(script.calls.filter((call) => call === "grown").length, 20);
     assert.equal(yields, 0);
+    await pool.close();
+  });
+
+  test("refuses rows that may spill the growth past their bound, and only those", async () => {
+    const asks = [growPlan(60, true), growPlan(50, true), growPlan(500, false), growPlan(40, true), growPlan(1, true)];
+    const { pool, script } = open(
+      { outputs: 1 },
+      (wasm, n) => {
+        if (n === asks.length) return wasm.finish();
+        wasm.spillOp = SPILL_OP_GROW;
+        wasm.spillPlan = asks[n]!;
+        return SPILL | PROGRESS;
+      },
+      { rowMemoryBytes: 100 },
+    );
+    await pool.finished;
+    assert.deepEqual(script.calls.filter((call) => call === "grown" || call === "refused"), ["grown", "refused", "grown", "grown", "refused"]);
     await pool.close();
   });
 

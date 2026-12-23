@@ -228,17 +228,24 @@ pub(super) fn metadata_answer(
         for chunk in &object.chunks {
             seen.entry(chunk.row_group).or_insert(chunk.rows);
         }
-        for count in seen.values() {
-            rows = rows.checked_add(*count).ok_or(PlanError::Overflow)?;
+        for (&row_group, count) in &seen {
+            let live = count - object.deleted(row_group).len() as u64;
+            rows = rows.checked_add(live).ok_or(PlanError::Overflow)?;
         }
     }
+    // A footer's bounds may be a deleted row's.
+    let deletes = table
+        .objects
+        .iter()
+        .any(|object| !object.deleted.is_empty());
     let rows = i64::try_from(rows).map_err(|_| PlanError::Overflow)?;
     let mut values = Vec::with_capacity(agg.aggregates.len());
     for aggregate in &agg.aggregates {
         let value = match (aggregate.kind, aggregate.column, aggregate.offset) {
             (AggKind::CountStar, None, _) => rows,
             (kind @ (AggKind::Min | AggKind::Max), Some(column), 0)
-                if matches!(metadata.leaf_physical.get(column as usize), Some(1 | 2)) =>
+                if !deletes
+                    && matches!(metadata.leaf_physical.get(column as usize), Some(1 | 2)) =>
             {
                 match (kind, table_int_range(table, column)) {
                     (_, None) => return Ok(None),

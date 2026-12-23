@@ -243,10 +243,12 @@ fn unsigned(chunks: &[(Option<i64>, Option<i64>, Option<u64>)]) -> Plan {
     Plan {
         rows: 10 * chunks.len() as u64,
         leaves: vec![leaf(Physical::Int32, logical)],
+        field_ids: Vec::new(),
         row_groups: vec![10; chunks.len()],
         chunks,
         min_bytes: Vec::new(),
         max_bytes: Vec::new(),
+        deleted: Vec::new(),
     }
 }
 

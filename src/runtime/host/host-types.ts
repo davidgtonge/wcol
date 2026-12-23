@@ -24,6 +24,8 @@ export type RunStreamPoolOptions = {
   host: WcolHost;
   /** Tasks sharing this isolate's memory, this one included; see the stream pool's `graph`. */
   budgetShare?: number;
+  /** The bytes of rows the isolate's tasks hold before they spill, on a host that spills. */
+  rowMemoryBytes?: number;
   /** Counts the host's edge, spill-upload and spill read-ahead bytes. */
   hostBytes?: HostBytes;
   /** Cap peak resident feature allocations, including normalization overlap. */

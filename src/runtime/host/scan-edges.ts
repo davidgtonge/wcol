@@ -1,7 +1,7 @@
 /**
- * A scan's edges: every partition stream the scan opens reaches its consumer through a bounded
- * pipe, so the scan's Wasm never waits on how its consumer is reached (an RPC on Cloudflare, a
- * latch in this process). A scan that waited on an unread RPC body while its reducer sat in
+ * A scan's edges, or a join's: every partition stream the task opens reaches its consumer
+ * through a bounded pipe, so the task's Wasm never waits on how its consumer is reached (an RPC
+ * on Cloudflare, a latch in this process). A scan that waited on an unread RPC body while its reducer sat in
  * sync Wasm deadlocked; the pipe takes the bytes while the send is in flight or the consumer
  * is busy.
  */
@@ -23,6 +23,10 @@ const SCAN_PIPE_CAP_BYTES = 2 * 1024 * 1024;
 export type ScanEdges = {
   /** The scan pool's `onPartitionStream`: pipe `body` and send the pipe on. */
   open(partition: number, body: ReadableStream<Uint8Array>): void;
+  /** A chunk of a partition's stream, which its first opens, for a task that writes its ports. */
+  write(partition: number, chunk: Uint8Array): Promise<void>;
+  /** The end of a partition's stream, if any chunk opened it. */
+  close(partition: number): Promise<void>;
   /** Every send and pump settled; rejects with the first failure. */
   settled(): Promise<void>;
   /** Partitions opened, in the order they opened. */
@@ -46,6 +50,7 @@ export function createScanEdges(
 ): ScanEdges {
   const pool = createSharedBytePool(SCAN_PIPE_BUDGET_BYTES);
   const pipes: { partition: number; pipe: BoundedBytePipe }[] = [];
+  const writers = new Map<number, WritableStreamDefaultWriter<Uint8Array>>();
   const pending: Promise<void>[] = [];
   const watch = (work: Promise<void>): void => {
     const watched = work.catch((error: unknown) => {
@@ -62,12 +67,29 @@ export function createScanEdges(
   };
   if (scan.signal.aborted) cut();
   else scan.signal.addEventListener("abort", cut, { once: true });
+  /** The writer of a new pipe, sent on. */
+  const openPipe = (partition: number): WritableStreamDefaultWriter<Uint8Array> => {
+    const pipe = createBoundedBytePipe({ maxBufferedBytes: SCAN_PIPE_CAP_BYTES, pool, owner: `${owner}-p${partition}` });
+    pipes.push({ partition, pipe });
+    if (scan.signal.aborted) pipe.abort(scan.signal.reason);
+    watch(send(partition, pipe.readable));
+    return pipe.writable.getWriter();
+  };
   return {
     open(partition, body) {
-      const pipe = createBoundedBytePipe({ maxBufferedBytes: SCAN_PIPE_CAP_BYTES, pool, owner: `${owner}-p${partition}` });
-      pipes.push({ partition, pipe });
-      watch(send(partition, pipe.readable));
-      watch(pumpReadableToWriter(body, pipe.writable.getWriter()));
+      watch(pumpReadableToWriter(body, openPipe(partition)));
+    },
+    async write(partition, chunk) {
+      let writer = writers.get(partition);
+      if (!writer) {
+        writer = openPipe(partition);
+        void writer.closed.catch(() => undefined);
+        writers.set(partition, writer);
+      }
+      await writer.write(chunk);
+    },
+    async close(partition) {
+      await writers.get(partition)?.close();
     },
     settled: async () => {
       await Promise.all(pending);

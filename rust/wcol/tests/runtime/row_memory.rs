@@ -70,6 +70,7 @@ fn run_batches(
         batch_rows,
         job,
         files: vec![TableFile::Parquet(footer)],
+        iceberg: Vec::new(),
         min_bytes_per_node: None,
         hash_reducers: None,
     };
@@ -178,6 +179,7 @@ fn a_merged_step_holds_its_parquet_sink_within_its_floor() {
             batch_rows: BATCH_ROWS,
             job,
             files: vec![TableFile::Parquet(footer(&file).unwrap())],
+            iceberg: Vec::new(),
             min_bytes_per_node: None,
             hash_reducers: None,
         };
@@ -226,6 +228,7 @@ fn answer_of(
         batch_rows: BATCH_ROWS,
         job,
         files: vec![TableFile::Parquet(footer(&file).unwrap())],
+        iceberg: Vec::new(),
         min_bytes_per_node: None,
         hash_reducers: tasks,
     };

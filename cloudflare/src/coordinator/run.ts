@@ -23,7 +23,7 @@ import { attemptObjectKeyJobs } from "../../../src/runtime/host/parquet-attempt-
 import { r2BindingSession } from "../r2.ts";
 import { type GraphJobContext, type GraphJobRecord, type LiveAttempt, toTaskSource } from "./record.ts";
 import { liveGraph } from "./live.ts";
-import { isHashReducer } from "../../../src/runtime/coordinator/execution-graph.ts";
+import { takesEdges } from "../../../src/runtime/coordinator/execution-graph.ts";
 import { type AttemptReport, writeAttemptTiming } from "./attempt-timing.ts";
 import { runKMeansModel } from "./kmeans.ts";
 import { abortAttempt, createNodeRemote } from "./node-remote.ts";
@@ -45,7 +45,7 @@ export type GraphRun = {
 
 /** Show this attempt in the console, replacing the job's previous one. */
 function registerLive(ctx: GraphJobContext, jobId: string, attempt: number, prepared: Prepared, report: AttemptReport): void {
-  const graph = prepared.graph?.kind === "graph" ? liveGraph(prepared.graph, isHashReducer) : { tasks: [], edges: [], rootTaskId: 0 };
+  const graph = prepared.graph?.kind === "graph" ? liveGraph(prepared.graph, takesEdges) : { tasks: [], edges: [], rootTaskId: 0 };
   const entry: LiveAttempt = {
     attempt,
     startedAt: Date.now(),

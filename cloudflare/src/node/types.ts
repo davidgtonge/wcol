@@ -102,12 +102,14 @@ export type PrepareReducerParams = {
 };
 
 /**
- * A prepared task's output: its RPC body, or Parquet objects it uploads (through the shard
+ * A prepared task's output: its RPC body, edges it sends as input `input` of the tasks they
+ * reach, as a scan does (the body then only ends once they are taken), or Parquet objects it uploads (through the shard
  * export the plan puts after it, `exportProgram`, when set); the body then carries only the
  * receipt, `{ objects }`. A body that fails tells its reader nothing: `abortHashAttempt` does.
  */
 export type PreparedOutput =
   | { kind: "body" }
+  | { kind: "edges"; input: number; destinations: HashScanDestination[]; reducerRuntime: ReducerRuntime }
   | {
       kind: "parquet";
       objectKey: string;

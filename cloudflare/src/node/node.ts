@@ -60,7 +60,7 @@ export {
   prepareNodeSession,
   releaseNodeSession,
 } from "./session.ts";
-export { r2Bucket } from "./program.ts";
+export { r2Bucket, sourceBucket } from "./program.ts";
 export type {
   GraphJobSource,
   GraphTaskEnv,

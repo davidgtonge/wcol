@@ -49,7 +49,7 @@ export interface Tables {
 }
 
 export interface Table {
-  /** Paths of its files, at most 128, which have the same columns. */
+  /** Paths of its files, which have the same columns. */
   files: string | readonly string[];
   /**
    * Integer columns that hold days or seconds since 1970, where the file does not say so. Of a

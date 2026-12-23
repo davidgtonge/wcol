@@ -58,6 +58,8 @@ arrow = [
 simd = ["wcol-exec/simd"]
 # `CREATE MODEL`'s k-means, which the native binaries leave out; the tests turn it on.
 kmeans = ["wcol-exec/kmeans", "wcol-plan/kmeans"]
+# Iceberg tables in a job, which no native host reads yet; the tests turn it on.
+iceberg = ["wcol-plan/iceberg"]
 
 [[test]]
 name = "clickbench_exec_group"
@@ -129,6 +131,11 @@ path = "tests/runtime/job_plan.rs"
 [[test]]
 name = "limit_ties"
 path = "tests/runtime/limit_ties.rs"
+
+[[test]]
+name = "iceberg"
+path = "tests/runtime/iceberg.rs"
+required-features = ["native"]
 
 [[test]]
 name = "csv"

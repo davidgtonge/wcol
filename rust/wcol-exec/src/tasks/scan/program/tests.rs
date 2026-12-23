@@ -17,7 +17,6 @@ const SIZED: ScannerSettings = ScannerSettings {
 
 fn source() -> ScanSource {
     ScanSource {
-        source: 7,
         input: ScanInput::Parquet(RowGroups {
             groups: two_row_groups(),
             scan: SIZED,
@@ -117,9 +116,13 @@ fn a_scan_lends_its_chunks_columns_then_those_it_computes() {
         [0, 2, 3, 4]
     );
     let footer = program.footer().unwrap();
+    let at = |row_group| crate::tasks::scan::program::scanner::RowGroupAt {
+        source: 7,
+        row_group,
+    };
     assert_eq!(
         (footer.columns, footer.row_groups, footer.row_id),
-        (vec![0, 2], vec![5, 3], Some(3))
+        (vec![0, 2], vec![at(5), at(3)], Some(3))
     );
 }
 

@@ -114,6 +114,13 @@ test("a CTE that groups its rows is a table the query holds in memory", async ()
   assert.deepEqual(JSON.parse((await query(sql, source)).text).rows, [[34070, 532]]);
 });
 
+test("a file joins itself", async () => {
+  const source = blobSource(await openAsBlob(SAMPLE));
+  const sql =
+    "SELECT a.RegionID, COUNT(*) AS n FROM hits a JOIN hits b ON a.UserID = b.UserID WHERE a.AdvEngineID = 2 AND b.IsRefresh = 1 GROUP BY a.RegionID ORDER BY n DESC, a.RegionID LIMIT 3";
+  assert.deepEqual(JSON.parse((await query(sql, source)).text).rows, [[229, 36147], [2, 27722], [1, 3902]]);
+});
+
 test("each graph that reads a URL asks first, with the bytes it plans to read", async () => {
   const file = blobSource(await openAsBlob(SAMPLE));
   let read = 0;

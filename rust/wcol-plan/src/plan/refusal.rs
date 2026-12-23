@@ -111,19 +111,16 @@ impl From<physical_plan::PlanError> for WcolError {
         use physical_plan::PlanError as E;
         let class = match error {
             // Chunks that overlap past the fetch limit: WCOL cannot fetch them, however often.
-            E::Unsupported(_)
-            | E::TooManyFiles { .. }
-            | E::Aggregates(_)
-            | E::OverlappingChunks
-            | E::RangeSort(_) => ErrorClass::Refused,
+            E::Unsupported(_) | E::Aggregates(_) | E::OverlappingChunks | E::RangeSort(_) => {
+                ErrorClass::Refused
+            }
             E::UnknownTable(_)
             | E::DuplicateTable(_)
             | E::DuplicateObject(_)
             | E::MissingColumn { .. }
             | E::DuplicateColumn { .. }
             | E::InconsistentRows { .. }
-            | E::Overflow
-            | E::EmptyRange => ErrorClass::BadInput,
+            | E::Overflow => ErrorClass::BadInput,
             E::EmptyNodes | E::DuplicateNode | E::BadConfig => ErrorClass::Bug,
         };
         WcolError::new(class, error.to_string())

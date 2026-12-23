@@ -6,7 +6,7 @@ use std::fmt;
 
 use wcol_parquet::encoding::{Encoding, Physical};
 use wcol_parquet::footer::{Chunk, Footer, FooterError, Leaf};
-use wcol_parquet::{bytes_for, fit_reads, footer_budgets, Config, Error, HEADER_BYTES};
+use wcol_parquet::{bytes_for, fit_reads, footer_budgets, Budgets, Config, Error, HEADER_BYTES};
 
 use crate::program::codec::{push_var, read_var, read_var_u32, LogicalWireError};
 use crate::tasks::scan::program::absent;
@@ -16,8 +16,9 @@ use wcol_data::catalog::CatalogColumn;
 /// The most memory a scan may hold ([`scan_bytes`]): what a node can give a scan.
 pub const SCAN_BYTES_LIMIT: usize = 60 << 20;
 
-/// The scanner's settings for one scan, besides its columns and batch size.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// The scanner's settings for one scan, besides its columns and batch size. The default holds
+/// nothing: a scan not yet sized, or one of nothing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ScannerSettings {
     pub page_bytes: u64,
     pub dictionary_bytes: u64,
@@ -270,22 +271,32 @@ fn absent_chunk(
     absent::chunk(group.rows).ok_or(Unscannable::Footer(FooterError::Rows))
 }
 
+/// The scanner's room for pages, dictionaries and strings.
+pub fn scan_budgets(scan: &ScannerSettings) -> Budgets {
+    let size = |bytes: u64| usize::try_from(bytes).unwrap_or(usize::MAX);
+    Budgets {
+        page_bytes: size(scan.page_bytes),
+        dictionary_bytes: size(scan.dictionary_bytes),
+        string_bytes: size(scan.string_bytes),
+    }
+}
+
 /// The scanner's config for a scan of every column of its footer, `columns` of them.
 /// It queues as many row groups as its window's bytes make reads, and reads ahead all but one
 /// of them, however many buffers hold them.
 pub fn scan_config(scan: &ScannerSettings, columns: usize, batch_rows: usize) -> Config {
-    let size = |bytes: u64| usize::try_from(bytes).unwrap_or(usize::MAX);
+    let budgets = scan_budgets(scan);
     let window = scan.window as usize;
     let reads = (scan.reads.min(scan.window) as usize).max(1);
     Config {
         columns: (0..columns).collect(),
         batch_rows,
-        page_bytes: size(scan.page_bytes),
-        dictionary_bytes: size(scan.dictionary_bytes),
-        string_bytes: size(scan.string_bytes),
+        page_bytes: budgets.page_bytes,
+        dictionary_bytes: budgets.dictionary_bytes,
+        string_bytes: budgets.string_bytes,
         window,
         ahead: reads - 1,
-        read_bytes: size(scan.read_bytes),
+        read_bytes: usize::try_from(scan.read_bytes).unwrap_or(usize::MAX),
         gap_bytes: scan.gap_bytes,
         header_bytes: HEADER_BYTES,
         queued_row_groups: reads,

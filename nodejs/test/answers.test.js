@@ -5,21 +5,12 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { after, describe, test } from 'node:test';
+import { TYPES } from '../examples/server.js';
 import { query } from '../index.js';
-import { wcol } from './command.js';
-import { FEATURES, HITS } from './files.js';
+import { CLICKBENCH, json, LIMITS, mayTie, same } from './expected.js';
+import { FEATURES } from './files.js';
 
 const ROOT = join(import.meta.dirname, '../..');
-/** The types ClickBench's tables give the integers `hits` stores. */
-const CLICKBENCH = {
-  EventDate: 'DATE',
-  EventTime: 'TIMESTAMP_S',
-  ClientEventTime: 'TIMESTAMP_S',
-  LocalEventTime: 'TIMESTAMP_S',
-};
-const threads = 2;
-const memory = 2 ** 30;
-
 /** The queries of `list`, each over its `tables` or over `file` as table `hits`. */
 const cases = (/** @type {string} */ list, types = {}) =>
   readFileSync(join(FEATURES, list), 'utf8')
@@ -32,22 +23,6 @@ const cases = (/** @type {string} */ list, types = {}) =>
       });
       return { id, sql, tables: Object.fromEntries(named) };
     });
-const clickbench = readFileSync(join(ROOT, 'clickbench/wcol/queries.sql'), 'utf8')
-  .trim()
-  .split('\n')
-  .map((sql, n) => ({ id: `Q${n}`, sql, tables: { hits: { files: [HITS], types: CLICKBENCH } } }));
-
-/** The JSON's parsed answer, all of its rows, or an error that says what the command said. */
-async function json({ sql, tables }) {
-  const args = ['--row-cap', '0', '--threads', `${threads}`, '--memory', `${memory}`];
-  for (const [name, { files }] of Object.entries(tables)) args.push('--source', `${name}=${files}`);
-  const typed = Object.entries(tables.hits?.types ?? {}).map(([column, type]) => `${column}=${type}`);
-  if (typed.length > 0) args.push('--types', typed.join());
-  const { status, stdout, stderr } = await wcol(...args, sql);
-  if (status !== 0) throw new Error(stderr.trimEnd());
-  return JSON.parse(stdout);
-}
-
 /** A number that a double may not hold is text in the JSON. */
 const integer = (/** @type {bigint} */ value) =>
   Number.isSafeInteger(Number(value)) ? Number(value) : String(value);
@@ -115,8 +90,7 @@ function cell(type, value) {
 
 /** The answer in both forms, as the JSON's rows. */
 async function both({ sql, tables }) {
-  const options = { threads, memory };
-  const batches = await Array.fromAsync(query(tables, sql, options).columns());
+  const batches = await Array.fromAsync(query(tables, sql, LIMITS).columns());
   const columns = batches.flatMap(({ rows, columns }) =>
     Array.from({ length: rows }, (_, row) =>
       columns.map((column) => (column.valid[row] === 0 ? null : printed(column, row))),
@@ -124,32 +98,16 @@ async function both({ sql, tables }) {
   );
   const named = batches[0].columns.map((column) => column.type);
   const rows = [];
-  for await (const row of query(tables, sql, options)) {
+  for await (const row of query(tables, sql, LIMITS)) {
     rows.push(Object.values(row).map((value, at) => cell(named[at], value)));
   }
   return { names: batches[0].columns.map((column) => column.name), columns, rows };
 }
 
-const lines = (rows) => rows.map((row) => JSON.stringify(row)).sort();
-const near = (x, y) =>
-  x === y || (typeof x === 'number' && Math.abs(x - y) <= 1e-9 * Math.max(Math.abs(x), Math.abs(y)));
-
-/** Whether `ours` are the rows `theirs`, in some order: threads add doubles in any. */
-function same(ours, theirs) {
-  const [a, b] = [lines(ours), lines(theirs)];
-  if (a.length !== b.length) return false;
-  if (a.every((line, at) => line === b[at])) return true;
-  const values = (line) => JSON.parse(line);
-  return a.every((line, at) => values(line).every((x, i) => near(x, values(b[at])[i])));
-}
-
-/** Whether which rows `sql` gives, of those that tie, is its run's to choose. */
-const mayTie = (sql) => /LIMIT|ROW_NUMBER|LAG|LEAD|FIRST_VALUE|LAST_VALUE/i.test(sql);
-
 const lists = {
   'the feature matrix': cases('cases.jsonl'),
-  'randomized ClickBench': cases('random-clickbench.jsonl', CLICKBENCH),
-  ClickBench: clickbench,
+  'randomized ClickBench': cases('random-clickbench.jsonl', TYPES),
+  ClickBench: CLICKBENCH,
 };
 for (const [name, queries] of Object.entries(lists)) {
   describe(name, { concurrency: 4 }, () => {

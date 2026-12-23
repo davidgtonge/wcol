@@ -1,5 +1,6 @@
-//! The `wcol` command (`docs/command.md`): run one SQL query over Parquet files on the native
-//! host. The binary and the npm package's `wcol` both call [`run`].
+//! The `wcol` command (`docs/command.md`): run one SQL query over Parquet or CSV files on the
+//! native host. A file whose name ends in `.csv` or `.tsv` is read as CSV (`docs/csv.md`). The
+//! binary and the npm package's `wcol` both call [`run`].
 //!
 //! ```text
 //! cargo run --release -p wcol -- \
@@ -14,19 +15,20 @@
 //! ```
 //! `--source NAME=FILE,...` names a table and its files, of one schema, and may be given for
 //! several tables; `<file.parquet>` is the one file of the table `--table` names, whose columns
-//! `--types` types. A query reads either.
+//! `--types` types. A query reads either. A table of CSV has one file.
 //!
 //! The query is planned for the native host on at most `--nodes` scans (default:
-//! `native_job::default_scans`, one a worker up to the host's 128 input streams; a table of more
-//! files takes one a file) and run on `--threads` workers (default: one a core); `--threads 0`
-//! runs the single-thread executor in tier order. A graph runs within `--memory` bytes (default: three quarters of the
-//! memory it may use, or all but 1 GiB past 4 GiB, `budget_of`): refused before any task opens
-//! if its tasks' floors exceed it, and its reducers grow from the rest or spill. `--share N` says
-//! that N such processes run at once: the default workers and budget are then one's share.
+//! `native_job::default_scans`, one a worker up to the host's 128 input streams) and run on
+//! `--threads` workers (default: one a core); `--threads 0` runs the single-thread executor in
+//! tier order. A graph runs within `--memory` bytes (default: three quarters of the memory it may
+//! use, or all but 1 GiB past 4 GiB, `budget_of`): refused before any task opens if its tasks'
+//! floors exceed it, and its reducers grow from the rest or spill. `--share N` says that N such
+//! processes run at once: the default workers and budget are then one's share.
 //!
 //! `--types` reads integer columns as `DATE` (days) or `TIMESTAMP_S` (seconds), as a job's
-//! source `types` do: a file such as ClickBench's stores them without a logical type. An answer
-//! of more than `--row-cap` rows (default: 100,000; 0: no cap) is cut there and marked truncated.
+//! source `types` do: a file such as ClickBench's stores them without a logical type. It reads a
+//! column of a CSV file as `VARCHAR`, where the rows sampled make it another type. An answer of
+//! more than `--row-cap` rows (default: 100,000; 0: no cap) is cut there and marked truncated.
 //!
 //! `--timeout` ends the process, with an error, once it has run that many seconds (default: no
 //! limit): a small file can claim billions of rows.
@@ -55,22 +57,28 @@ use std::time::{Duration, Instant};
 
 use wcol_data::catalog::Logical;
 use wcol_data::error::WcolResult;
-use wcol_plan::plan::job::source_type;
+use wcol_plan::plan::job::{source_type, SOURCE_TYPES};
 
 use crate::alloc_track;
 use crate::export::{Options, Target, Unfinished};
 use crate::native_job::default_scans;
-use crate::query::{Limits, Query, Table};
+use crate::query::{Limits, Query, Table, Tables};
 use crate::run_native::{Executor, Order, Threads};
 use crate::usable_memory::{budget_of, usable_memory};
 
 /// Rows an answer may hold before it is cut short and marked truncated, unless `--row-cap` says.
 const ROW_CAP: u32 = 100_000;
-const USAGE: &str = "usage: wcol <file.parquet> | --source NAME=FILE,... <sql> \
+const USAGE: &str = "usage: wcol <file.parquet | file.csv> | --source NAME=FILE,... <sql> \
                      [--threads N] [--nodes N] [--table NAME] [--memory BYTES] [--share N] \
                      [--row-cap N] [--timeout SECONDS] [--types COLUMN=TYPE,...] \
                      [--output FILE | --output FOLDER/ [--partition-by COLUMN,...] \
-                     [--target-file-bytes N]] [--target-row-group-rows N]";
+                     [--target-file-bytes N]] [--target-row-group-rows N]
+       wcol --help | --version";
+/// The release's tag, which its workflow gives the build: no file here holds a version.
+const VERSION: &str = match option_env!("WCOL_VERSION") {
+    Some(tag) => tag,
+    None => "development build",
+};
 
 struct Args {
     /// Each table's files, by its name.
@@ -79,6 +87,8 @@ struct Args {
     table: String,
     threads: usize,
     nodes: u32,
+    /// Whether a CSV file is read as one split: `--nodes 1` asks for it, one thread does not.
+    uncut: bool,
     budget: u64,
     row_cap: u32,
     /// How long the process may run, if it is limited.
@@ -86,6 +96,15 @@ struct Args {
     types: BTreeMap<String, Logical>,
     /// Where the answer goes as Parquet; none prints it as JSON.
     output: Option<(Target, Options)>,
+}
+
+/// The answer when `args` ask of the command itself.
+fn about(args: &[String]) -> Option<String> {
+    match args {
+        [flag] if flag == "--help" || flag == "-h" => Some(USAGE.into()),
+        [flag] if flag == "--version" => Some(format!("wcol {VERSION}")),
+        _ => None,
+    }
 }
 
 fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
@@ -169,6 +188,7 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
     }
     let cores = || std::thread::available_parallelism().map_or(1, |n| n.get());
     let threads = threads.unwrap_or_else(|| (cores() / share).max(1));
+    let uncut = nodes == Some(1);
     let nodes = nodes.unwrap_or(default_scans(threads));
     if nodes == 0 {
         return Err("--nodes must be positive".into());
@@ -184,6 +204,7 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
         table,
         threads,
         nodes,
+        uncut,
         budget,
         row_cap,
         timeout,
@@ -239,8 +260,8 @@ fn parse_types(list: &str) -> Result<BTreeMap<String, Logical>, String> {
         let (column, ty) = item
             .split_once('=')
             .ok_or_else(|| format!("--types takes COLUMN=TYPE, not {item:?}"))?;
-        let ty = source_type(ty)
-            .ok_or_else(|| format!("--types: {column} must be DATE or TIMESTAMP_S"))?;
+        let ty =
+            source_type(ty).ok_or_else(|| format!("--types: {column} must be {SOURCE_TYPES}"))?;
         Ok((column.to_string(), ty))
     };
     list.split(',').map(typed).collect()
@@ -263,13 +284,18 @@ fn answer(args: &Args, out: &mut impl Write, unfinished: &OnceLock<PathBuf>) -> 
             true => args.types.clone().into_iter().collect(),
             false => Vec::new(),
         },
+        uncut: args.uncut,
     };
-    let tables: Vec<Table> = args.tables.iter().map(table).collect();
+    let tables = Tables::open(args.tables.iter().map(table).collect());
     let limits = Limits {
         scans: args.nodes,
         memory: args.budget,
     };
-    let query = Query::open(&tables, &args.sql, limits).map_err(|why| why.to_string())?;
+    let query = Query {
+        tables: Arc::new(tables.map_err(|why| why.to_string())?),
+        sql: args.sql.clone(),
+        limits,
+    };
     let executor = match args.threads {
         0 => Executor::Single(Order::Tiers),
         workers => Executor::Threads(Threads::new(workers)),
@@ -403,12 +429,20 @@ fn remove_if_stopped(mut stopped: PipeReader, folder: PathBuf) {
 /// Run the command with `args`, what follows its name: the process's exit code. It has the
 /// process to itself, whose standard output and error it writes to.
 pub fn run(args: impl Iterator<Item = String>) -> u8 {
-    let ran = parse_args(args).and_then(|args| {
+    let args: Vec<_> = args.collect();
+    if let Some(told) = about(&args) {
+        println!("{told}");
+        return 0;
+    }
+    let ran = parse_args(args.into_iter()).and_then(|args| {
         let unfinished = Arc::new(OnceLock::new());
         if let Some(limit) = args.timeout {
             end_after(limit, Arc::clone(&unfinished))?;
         }
         alloc_track::fit_pages_to_budget(Some(args.budget));
+        if args.output.is_some() {
+            alloc_track::free_at_once(args.budget);
+        }
         answer(&args, &mut std::io::stdout().lock(), &unfinished)
     });
     match ran {

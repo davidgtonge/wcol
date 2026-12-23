@@ -24,8 +24,9 @@ jobs:
           rustup show active-toolchain
           rustup target add wasm32-unknown-unknown
           cargo fetch
-      - name: Binaryen (wasm-opt)
-        run: sudo apt-get update && sudo apt-get install -y binaryen
+      # clang and llvm-ar compile libzstd's C, for ZSTD pages, to Wasm.
+      - name: Binaryen (wasm-opt), clang and LLVM
+        run: sudo apt-get update && sudo apt-get install -y binaryen clang llvm
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22

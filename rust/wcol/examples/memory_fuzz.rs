@@ -41,6 +41,7 @@ use wcol_data::{DictEntries, DictionaryValues, OwnedWcolBatch};
 use wcol_parquet::{ParquetEncode, ParquetEncodeConfig, ParquetSinkColumn, Plan};
 use wcol_plan::plan::job::PlannerHints;
 use wcol_plan::plan::job_plan::PlanRequest;
+use wcol_plan::plan::TableFile;
 
 /// The most live heap a case may reach before it is stopped: far past what its data needs, and
 /// little enough that the machine never notices.
@@ -247,7 +248,8 @@ fn answer(
         max_nodes: nodes,
         batch_rows,
         job,
-        footers: vec![footer.clone()],
+        files: vec![TableFile::Parquet(footer.clone())],
+        iceberg: Vec::new(),
         min_bytes_per_node: None,
         hash_reducers: None,
     };

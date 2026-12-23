@@ -8,20 +8,23 @@
 
 use std::fs::File;
 use std::io::{self, Write};
+use std::path::Path;
 use std::sync::Arc;
 
 use wcol_data::catalog::Logical;
-use wcol_data::error::WcolResult;
+use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_exec::tasks::finalise::json::{rows_json, ResultColumn};
 use wcol_exec::transport::stream_pool::MAX_STREAM_INPUT_PORTS;
 use wcol_parquet::{plan_footer, Plan};
+#[cfg(feature = "csv")]
+use wcol_plan::plan::csv::CsvFile;
 use wcol_plan::plan::execution_graph::result_json;
 use wcol_plan::plan::execution_graph::{ExecutionEdge, RootOutputKind};
 use wcol_plan::plan::job::{
     Job, JobRequest, NamedObject, ObjectLocation, PlannerHints, TableLocation,
 };
 use wcol_plan::plan::job_plan::{plan_next, JobPlan, PlanRequest};
-use wcol_plan::plan::{ExecutionPlan, ExecutionTask, TaskProgram};
+use wcol_plan::plan::{ExecutionPlan, ExecutionTask, TableFile, TaskProgram};
 
 use crate::file_at::{read_exact_at, storage_failed, temp_file};
 use crate::run_native::{run_native, Executor, NativeRun, SinkOutput, Source};
@@ -143,8 +146,8 @@ pub struct JobRun {
     pub graphs: Vec<GraphRun>,
 }
 
-/// A table of a native job: its name, how many Parquet files it has, and its integer columns
-/// read as other types. A job's files are listed table by table, in the tables' order.
+/// A table of a native job: its name, how many files it has, and its columns read as other
+/// types. A job's files are listed table by table, in the tables' order.
 pub struct NativeTable<'a> {
     pub name: &'a str,
     pub files: usize,
@@ -187,6 +190,38 @@ pub fn json_job(tables: &[NativeTable<'_>], sql: &str, row_cap: u32, hints: Plan
         },
         hints,
     }
+}
+
+/// What planning reads of a table's `file`, at `path`: samples of a CSV file, by its name, or
+/// else a Parquet file's footer.
+pub fn table_file(path: &Path, file: &File) -> WcolResult<TableFile> {
+    #[cfg(feature = "csv")]
+    if is_csv(path) {
+        let about = file.metadata().map_err(|err| storage_failed("CSV", err))?;
+        if !about.is_file() {
+            let why = "CSV: a pipe is not read, only a file";
+            return Err(WcolError::new(ErrorClass::Refused, why));
+        }
+        let csv = CsvFile::open(about.len(), |offset, len| {
+            let mut bytes = vec![0; len];
+            read_exact_at(file, &mut bytes, offset).map_err(|err| storage_failed("CSV", err))?;
+            Ok(bytes)
+        })?;
+        return Ok(TableFile::Csv(Arc::new(csv)));
+    }
+    #[cfg(not(feature = "csv"))]
+    let _ = path;
+    let footer = footer(file).map_err(|why| WcolError::new(ErrorClass::BadInput, why))?;
+    Ok(TableFile::Parquet(footer))
+}
+
+/// Whether `path` names a CSV file, or a compressed one, which is then refused as such.
+#[cfg(feature = "csv")]
+fn is_csv(path: &Path) -> bool {
+    let name = path.to_string_lossy().to_ascii_lowercase();
+    let compressed = name.strip_suffix(".gz").or(name.strip_suffix(".zst"));
+    let plain = compressed.unwrap_or(&name);
+    plain.ends_with(".csv") || plain.ends_with(".tsv")
 }
 
 /// A Parquet file's footer, read from its tail and parsed: its length and magic, then the

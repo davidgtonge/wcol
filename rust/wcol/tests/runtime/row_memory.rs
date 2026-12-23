@@ -19,6 +19,7 @@ use wcol::run_native::{Executor, Order, Source, Threads};
 use wcol_data::error::{ErrorClass, WcolResult};
 use wcol_plan::plan::job::PlannerHints;
 use wcol_plan::plan::job_plan::PlanRequest;
+use wcol_plan::plan::TableFile;
 
 /// The native binaries' batch rows.
 const BATCH_ROWS: u32 = 32_768;
@@ -68,7 +69,7 @@ fn run_batches(
         max_nodes: nodes,
         batch_rows,
         job,
-        footers: vec![footer],
+        files: vec![TableFile::Parquet(footer)],
         iceberg: Vec::new(),
         min_bytes_per_node: None,
         hash_reducers: None,
@@ -177,7 +178,7 @@ fn a_merged_step_holds_its_parquet_sink_within_its_floor() {
             max_nodes: 1,
             batch_rows: BATCH_ROWS,
             job,
-            footers: vec![footer(&file).unwrap()],
+            files: vec![TableFile::Parquet(footer(&file).unwrap())],
             iceberg: Vec::new(),
             min_bytes_per_node: None,
             hash_reducers: None,
@@ -226,7 +227,7 @@ fn answer_of(
         max_nodes: nodes,
         batch_rows: BATCH_ROWS,
         job,
-        footers: vec![footer(&file).unwrap()],
+        files: vec![TableFile::Parquet(footer(&file).unwrap())],
         iceberg: Vec::new(),
         min_bytes_per_node: None,
         hash_reducers: tasks,

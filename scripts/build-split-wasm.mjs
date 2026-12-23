@@ -4,15 +4,11 @@
  *
  *   node scripts/build-split-wasm.mjs node
  *   node scripts/build-split-wasm.mjs node gzip
- *   node scripts/build-split-wasm.mjs node zstd
- *   node scripts/build-split-wasm.mjs node gzip,zstd
  *   node scripts/build-split-wasm.mjs coordinator
- *   node scripts/build-split-wasm.mjs coordinator zstd
- *   node scripts/build-split-wasm.mjs coordinator iceberg,zstd
+ *   node scripts/build-split-wasm.mjs coordinator iceberg
  *
- * `gzip` and `zstd` enable the scanner's gzip and ZSTD page decoders. The coordinator runs a
- * small job's scan itself, so a deployment builds both modules with the same ones. The default
- * builds leave them off.
+ * Both builds read ZSTD pages: a job of one scan runs it on the coordinator. `gzip` adds the
+ * scanner's gzip page decoder to the node build alone, which such a job does not use.
  *
  * `iceberg` lets the coordinator plan over Iceberg tables. The node's scans need nothing for it.
  *
@@ -35,28 +31,11 @@ import { NODE_ENTRY_EXPORT, PLANNER_EXPORTS, wasmExportNames } from "./node-wasm
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const rustDir = path.join(root, "rust");
 const which = process.argv[2];
-const FEATURES = { node: ["gzip", "zstd"], coordinator: ["gzip", "zstd", "iceberg"] };
-
-function optional(arg) {
-  if (arg === undefined) return [];
-  const names = arg
-    .split(",")
-    .map((name) => name.trim())
-    .filter(Boolean);
-  const unique = new Set(names);
-  if (
-    names.length === 0 ||
-    unique.size !== names.length ||
-    names.some((name) => !FEATURES[which]?.includes(name))
-  ) {
-    return null;
-  }
-  return names;
-}
-
-const features = optional(process.argv[3]);
-if ((which !== "node" && which !== "coordinator") || features === null) {
-  console.error("usage: build-split-wasm.mjs node|coordinator [gzip,zstd], and iceberg for the coordinator");
+/** What each module may take beside what it always has. */
+const OPTIONAL = { node: "gzip", coordinator: "iceberg" };
+const option = process.argv[3];
+if (!(which in OPTIONAL) || (option !== undefined && option !== OPTIONAL[which])) {
+  console.error("usage: build-split-wasm.mjs node [gzip] | coordinator [iceberg]");
   process.exit(2);
 }
 
@@ -72,10 +51,10 @@ const cargo = [
   "--release",
   "--offline",
 ];
-cargo.push("--features", ["kmeans", ...features].join(","));
+cargo.push("--features", ["kmeans", ...(option ? [option] : [])].join(","));
 /** The C toolchain for libzstd: the environment's, or on macOS Homebrew's LLVM. */
 function wasmC() {
-  if (!features.includes("zstd") || process.env.CC_wasm32_unknown_unknown) return {};
+  if (process.env.CC_wasm32_unknown_unknown) return {};
   if (process.platform !== "darwin") return {};
   const llvm = "/opt/homebrew/opt/llvm/bin";
   if (!fs.existsSync(path.join(llvm, "clang"))) {
@@ -166,7 +145,6 @@ if (which === "node") {
   // Unicode's simple case folding, 48,044 / 22,625 of it): measured 1,428,181 / 547,344, gzip
   // 1,465,178 / 572,600. Each keeps the margin the ceilings before it had over main's build
   // then (1,104,769 / 424,273, gzip 1,141,705 / 450,067): 24.9% / 18.1%, gzip 24.8% / 18.0%.
-  const codecKey = [...features].sort().join(",");
   //
   // ZSTD pages (libzstd's decoder, C compiled for wasm32) were added on 2026-12-19 with ceilings
   // of their own: the default's and gzip's, plus ZSTD's measured cost with a fifth more room.
@@ -176,17 +154,11 @@ if (which === "node") {
   // The default's gzip ceiling was raised to 655,000 with the user's approval on 2026-12-23, for
   // scans that stop at a LIMIT and grow their page room: main measured 646,400 on CI before.
   //
-  // Then the default's were raised to 1,800,000 / 680,000, and zstd's gzip ceiling to 717,000,
-  // with the user's approval on 2026-12-23, for the join task on Workers: measured
-  // 1,788,033 / 674,121, zstd 1,891,430 / 710,665. gzip's gzipped ceiling went to 710,000 for
-  // the same: measured 1,823,112 / 703,683.
-  const ceilings = {
-    "": [1_800_000, 680_000],
-    gzip: [1_829_000, 710_000],
-    zstd: [1_912_000, 717_000],
-    "gzip,zstd": [1_958_000, 719_000],
-  };
-  const [budget, gzipBudget] = ceilings[codecKey];
+  // Every node build has ZSTD since 2026-12-23, so with the user's approval the default and gzip
+  // builds took the ceilings that ZSTD's builds had: 1,912,000 / 690,000 and 1,958,000 / 719,000.
+  // The default's gzipped ceiling is the 717,000 the user approved the same day for ZSTD with the
+  // join task on Workers.
+  const [budget, gzipBudget] = option === "gzip" ? [1_958_000, 719_000] : [1_912_000, 717_000];
   const banned = exports.filter((name) => PLANNER_EXPORTS.includes(name));
   if (banned.length) {
     console.error(`node wasm exports planner symbols: ${banned.join(", ")}`);

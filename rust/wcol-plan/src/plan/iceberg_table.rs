@@ -17,10 +17,11 @@ use crate::plan::iceberg_files::{as_table, with_deleted, without_rows};
 use crate::plan::job::TableLocation;
 use crate::plan::job_plan::{job_sources, take_byte_list, take_bytes, take_u32};
 use crate::plan::physical_plan::no_row_can_pass;
-use crate::plan::query_dispatch::{footer_columns, parse_sql};
+use crate::plan::query_dispatch::{leaf_columns, parse_sql};
 use crate::plan::sql_parser::{
     inline, read_filters, subquery, Answer, Ident, Names, Nesting, TableShape,
 };
+use crate::plan::TableFile;
 
 /// The deleted rows a table may have: the coordinator holds them all, and plans each scan with
 /// those of the row groups it reads.
@@ -146,7 +147,7 @@ fn ranges_rule_out(test: &Predicate, id: i32, ranges: &Ranges) -> bool {
 /// query that does not plan, which planning the job then says.
 fn table_filters(name: &str, sql: &str, columns: &[Column]) -> Vec<Vec<Predicate>> {
     let footer = without_rows(columns);
-    let columns = footer_columns(&footer, &[]);
+    let columns = leaf_columns(&footer.leaves, &[]);
     let shape = TableShape {
         name,
         columns: columns.iter().map(|column| column.name).collect(),
@@ -300,14 +301,15 @@ impl IcebergTable {
         without_rows(&self.columns)
     }
 
-    /// `files`, its data files' own footers, as footers of its schema without its deleted rows.
-    pub(crate) fn footers(&self, files: &[Arc<Plan>]) -> WcolResult<Vec<Arc<Plan>>> {
-        let files: Vec<&Plan> = files.iter().map(AsRef::as_ref).collect();
+    /// `files`, its data files, each with the table's columns and without the rows it deletes.
+    pub(crate) fn data_files(&self, files: &[TableFile]) -> WcolResult<Vec<TableFile>> {
+        let footers: Option<Vec<_>> = files.iter().map(TableFile::footer).collect();
+        let footers = footers.ok_or("an Iceberg table's data file is not Parquet")?;
         let deleted = self.deleted.iter().map(Vec::as_slice);
-        as_table(&self.columns, &files)?
+        as_table(&self.columns, &footers)?
             .into_iter()
             .zip(deleted.chain(std::iter::repeat(&[][..])))
-            .map(|(file, rows)| with_deleted(file, rows).map(Arc::new))
+            .map(|(file, rows)| Ok(TableFile::Parquet(Arc::new(with_deleted(file, rows)?))))
             .collect()
     }
 }

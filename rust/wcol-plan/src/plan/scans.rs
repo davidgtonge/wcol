@@ -200,7 +200,9 @@ pub fn top_k_ranges(program: &mut ScanProgram, objects: &[ParquetObject]) {
     let Some((column, _)) = first_key(program) else {
         return;
     };
-    let sources: BTreeSet<u16> = program.source.groups.iter().map(|g| g.source).collect();
+    let sources: BTreeSet<u16> = (program.source.input.row_groups().iter())
+        .map(|g| g.source)
+        .collect();
     let ranges: BTreeMap<(u16, u32), (i64, i64)> = sources
         .into_iter()
         .filter_map(|source| Some((source, objects.get(usize::from(source))?)))
@@ -208,7 +210,12 @@ pub fn top_k_ranges(program: &mut ScanProgram, objects: &[ParquetObject]) {
         .filter(|(_, chunk)| chunk.column == column)
         .filter_map(|(source, chunk)| Some(((source, chunk.row_group), chunk.int_range?)))
         .collect();
-    for group in &mut program.source.groups {
+    let groups = program
+        .source
+        .input
+        .parquet_mut()
+        .map(|parquet| &mut parquet.groups);
+    for group in groups.into_iter().flatten() {
         let range = ranges.get(&(group.source, group.row_group)).copied();
         for chunk in group
             .chunks
@@ -231,7 +238,8 @@ pub fn best_units_first(units: &mut [u32], program: &ScanProgram) {
     };
     let ranges: BTreeMap<u32, Option<(i64, i64)>> = program
         .source
-        .groups
+        .input
+        .row_groups()
         .iter()
         .map(|group| {
             let chunk = group.chunks.iter().find(|chunk| chunk.column == column);

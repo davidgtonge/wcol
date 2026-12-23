@@ -465,7 +465,7 @@ fn a_topk_scan_passes_over_the_row_groups_its_bound_excludes() {
     for ((sql, names, _), expected) in queries.iter().zip(&answers) {
         let scan = scans(&path, sql, 1).remove(0);
         assert!(
-            scan.program.source.scan.window >= 3,
+            scan.program.source.input.parquet().unwrap().scan.window >= 3,
             "a window of every row group"
         );
         let sent = run_task(&file, &scan, PLAIN).unwrap();
@@ -478,7 +478,8 @@ fn a_topk_scan_passes_over_the_row_groups_its_bound_excludes() {
         assert_eq!(rows, json_rows(expected, true), "{sql}");
         let read = footer.rows - footer.row_groups[2];
         assert!(
-            sent.counters.rows_decoded <= read * scan.program.source.groups[0].chunks.len() as u64,
+            sent.counters.rows_decoded
+                <= read * scan.program.source.input.row_groups()[0].chunks.len() as u64,
             "{sql}: {} rows decoded, of two row groups' {read}",
             sent.counters.rows_decoded,
         );

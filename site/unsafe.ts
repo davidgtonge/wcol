@@ -44,6 +44,11 @@ const USES: readonly Use[] = [
     files: ["wcol-nodejs/src/napi.rs"],
   },
   {
+    what: "Text in Arrow answers",
+    why: "WCOL checks that text is UTF-8, then tells the Arrow library not to check it again. Only a Rust program that turns on the arrow feature has this",
+    files: ["wcol/src/arrow.rs"],
+  },
+  {
     what: "Temporary files",
     why: "Lends a block of memory to another thread while it is written or read",
     files: ["wcol/src/run_native/spill.rs"],

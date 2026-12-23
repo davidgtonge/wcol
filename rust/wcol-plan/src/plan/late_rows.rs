@@ -19,10 +19,10 @@ use crate::plan::execution_graph::{build_row_graph, row_root_program, ExecutionP
 use crate::plan::logical::{Body, Limit, WcolLogicalPlan};
 use crate::plan::physical_plan::{PhysicalPlannerConfig, MAX_SCANS};
 use crate::plan::query_dispatch::{
-    lower_rows, node_programs, same_schema, scan_graph, scans_whole, NodeProgram, PlannedQuery,
-    Table,
+    lower_rows, node_programs, scan_graph, scans_whole, NodeProgram, PlannedQuery, Table,
 };
 use crate::plan::result::{export_columns_of, i64_column_values, row_result_columns};
+use crate::plan::table_files::TableFiles;
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_exec::program::row_id::{row_position, MAX_GROUP_ROWS, MAX_ROW_GROUPS};
 use wcol_exec::program::types::{SortKey, SortTarget};
@@ -126,7 +126,7 @@ fn worth_reading_late(
     batch_rows: u32,
     config: &PhysicalPlannerConfig,
 ) -> WcolResult<bool> {
-    let objects = table.objects;
+    let objects = table.files.objects();
     let wide: Vec<u32> = query
         .projection
         .iter()
@@ -166,22 +166,22 @@ fn group_bytes<'a>(
 /// reads it.
 fn late_query<'a>(
     logical: &WcolLogicalPlan,
-    objects: &'a [(&'a str, &'a Plan)],
+    objects: &[(&'a str, &'a Plan)],
     batch_rows: u32,
     config: &PhysicalPlannerConfig,
 ) -> WcolResult<Option<(LateQuery, Table<'a>)>> {
-    let footer = same_schema(objects)?;
-    check_read(&logical.columns, objects)?;
-    let row_id = footer.leaves.len() as u32;
+    let files = TableFiles::Parquet(objects.to_vec());
+    check_read(&logical.columns, &files)?;
+    let row_id = files.leaves()?.len() as u32;
     let Some(mut query) = limited_rows(logical, row_id) else {
         return Ok(None);
     };
-    let table = Table::new(&logical.table, objects)?;
+    let table = Table::new(&logical.table, files)?;
     if !worth_reading_late(&query, logical, &table, batch_rows, config)? {
         return Ok(None);
     }
     if query.narrow.is_empty() {
-        query.narrow.extend(narrowest(objects));
+        query.narrow.extend(narrowest(&table.files));
     }
     Ok(Some((query, table)))
 }
@@ -357,19 +357,18 @@ fn read_back_scans(
             max_bytes: footer.max_bytes.clone(),
         })
         .collect();
-    let narrowed: Vec<(&str, &Plan)> = objects
-        .iter()
-        .zip(&narrowed)
-        .map(|((id, _), footer)| (*id, footer))
-        .collect();
     let width = |column: u32| {
         narrowed
             .iter()
-            .flat_map(|(_, footer)| group_bytes(footer, std::slice::from_ref(&column), |_| true))
+            .flat_map(|footer| group_bytes(footer, std::slice::from_ref(&column), |_| true))
             .max()
             .unwrap_or(0)
     };
-    let table = Table::new(&query.table, &narrowed)?;
+    let ids_of = objects.iter().map(|(id, _)| *id);
+    let table = Table::new(
+        &query.table,
+        TableFiles::Parquet(ids_of.zip(&narrowed).collect()),
+    )?;
     let groups = column_groups(
         &query.projection,
         width,

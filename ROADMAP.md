@@ -24,9 +24,9 @@ ClickBench has a language model write new queries over its data, so that no engi
 
 ## 4. Read CSV files
 
-- **Today:** in work. A prototype reads CSV on the native host.
-- **Next:** finish it there, and convert CSV files to Parquet.
-- **Done when:** a query can name a CSV file and gives the same answer as DuckDB, and one command turns that file into Parquet.
+- **Today:** the native command reads a CSV file as a table, and turns it into Parquet in little memory ([docs/csv.md](docs/csv.md)).
+- **Next:** what it still refuses, such as compressed files, and several CSV files as one table.
+- **Done when:** those give the same answers as DuckDB.
 
 ## 5. Read Iceberg tables directly
 

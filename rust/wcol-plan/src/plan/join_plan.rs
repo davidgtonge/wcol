@@ -13,7 +13,7 @@ use crate::plan::physical_plan::{
     ScanPlan, WcolPhysicalPlan, MAX_SIDE_SCANS,
 };
 use crate::plan::query_dispatch::{
-    computed_catalog_column, footer_columns, lower_rows, node_programs, row_id_catalog_column,
+    computed_catalog_column, leaf_columns, lower_rows, node_programs, row_id_catalog_column,
     shape_graph, sql_error, NodeProgram, Table, COMBINER_BYTES,
 };
 use crate::plan::result::result_columns;
@@ -23,13 +23,14 @@ use crate::plan::sql_parser::{
     SelectItem,
 };
 use crate::plan::subquery::{Sources, StepColumns};
+use crate::plan::table_files::TableFiles;
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_exec::program::compute::{ColumnExpr, Computed};
 use wcol_exec::program::types::{NodeId, SortTarget, Window};
 use wcol_exec::tasks::join::{JoinKind, JoinProgram, KeyPair, Renamed};
-use wcol_exec::tasks::scan::program::scanner::ScannerSettings;
-use wcol_exec::tasks::scan::program::{Keep, RowSend, Rows, ScanOutput, ScanProgram, ScanSource};
-use wcol_parquet::Plan;
+use wcol_exec::tasks::scan::program::{
+    Keep, RowGroups, RowSend, Rows, ScanInput, ScanOutput, ScanProgram, ScanSource,
+};
 use wcol_predicate::{CmpOp, Literal, Predicate};
 
 /// The graph of `query`, a JOIN of two of `sources`' tables, whose result columns
@@ -46,18 +47,19 @@ pub(crate) fn plan_join(
     };
     let (kind, sides) = (join.kind, join.sides);
     let places = [sources.read(sides[0].0 .0)?, sources.read(sides[1].0 .0)?];
-    let objects = places.clone().map(|places| sources.objects(places));
+    let [left, right] = places.clone().map(|places| sources.files(places));
     let tables = [
-        Table::new(sides[0].0 .0, &objects[0])?,
-        Table::new(sides[1].0 .0, &objects[1])?,
+        Table::new(sides[0].0 .0, left)?,
+        Table::new(sides[1].0 .0, right)?,
     ];
-    let columns: Vec<Column<'_>> = (sides.iter().zip(&objects))
-        .flat_map(|((table, name), objects)| {
+    let leaves = [tables[0].files.leaves()?, tables[1].files.leaves()?];
+    let columns: Vec<Column<'_>> = (sides.iter().zip(leaves))
+        .flat_map(|((table, name), leaves)| {
             let named = |column| Column {
                 side: Some(name.0),
                 ..column
             };
-            footer_columns(objects[0].1, sources.numbers(table.0))
+            leaf_columns(leaves, sources.numbers(table.0))
                 .into_iter()
                 .map(named)
         })
@@ -66,11 +68,11 @@ pub(crate) fn plan_join(
     let logical = break_ties_at_limit(logical, &output).map_err(sql_error)?;
     let widths = tables.each_ref().map(|table| table.catalog.len() as u32);
     let split = split(&logical, &on, kind, widths, sides.map(|(table, _)| table.0))?;
-    for (side, objects) in split.sides.iter().zip(&objects) {
-        crate::plan::column_types::check_read(&side.plan.columns, objects)?;
+    for (side, table) in split.sides.iter().zip(&tables) {
+        crate::plan::column_types::check_read(&side.plan.columns, &table.files)?;
     }
-    let bytes = [0, 1].map(|at| sent_bytes(&objects[at], &split.sides[at].plan));
-    let rows = objects.each_ref().map(|objects| table_rows(objects));
+    let bytes = [0, 1].map(|at| sent_bytes(&tables[at].files, &split.sides[at].plan));
+    let rows = tables.each_ref().map(|table| table.files.rows());
     // The join holds its build side's rows: the smaller side of an INNER or a FULL JOIN, which
     // treat both alike, else the right, whose rows match or not, while the left's are kept
     // either way.
@@ -521,23 +523,18 @@ fn body_reads(logical: &WcolLogicalPlan) -> Vec<u32> {
     reads
 }
 
-/// What a side's scan of `objects` sends, `side`: its columns' bytes once decompressed, and
+/// What a side's scan of `files` sends, `side`: its columns' bytes once decompressed, and
 /// eight bytes a row of each it computes.
-fn sent_bytes(objects: &[(&str, &Plan)], side: &WcolLogicalPlan) -> u64 {
+fn sent_bytes(files: &TableFiles<'_>, side: &WcolLogicalPlan) -> u64 {
     let sent = side.project().unwrap_or(&[]);
     let computed = (side.computed.iter())
         .filter(|column| sent.contains(&column.id))
         .count() as u64;
-    let rows = table_rows(objects);
-    let chunks = objects.iter().flat_map(|(_, footer)| &footer.chunks);
-    (chunks.filter(|chunk| sent.contains(&{ chunk.leaf })))
-        .fold(rows.saturating_mul(8 * computed), |sum, chunk| {
-            sum.saturating_add(chunk.pages.uncompressed)
-        })
-}
-
-fn table_rows(objects: &[(&str, &Plan)]) -> u64 {
-    objects.iter().map(|(_, footer)| footer.rows).sum()
+    let read = files.uncompressed_bytes(|column| sent.contains(&column));
+    files
+        .rows()
+        .saturating_mul(8 * computed)
+        .saturating_add(read)
 }
 
 /// The statistics of a join's columns, each side's after the other's, `widths` wide.
@@ -582,16 +579,7 @@ fn producer(
     output: ScanOutput,
 ) -> NodeProgram {
     let source = ScanSource {
-        groups: Vec::new(),
-        scan: ScannerSettings {
-            page_bytes: 0,
-            dictionary_bytes: 0,
-            string_bytes: 0,
-            window: 0,
-            reads: 0,
-            read_bytes: 0,
-            gap_bytes: 0,
-        },
+        input: ScanInput::Parquet(RowGroups::default()),
         claim_units: Vec::new(),
     };
     NodeProgram {

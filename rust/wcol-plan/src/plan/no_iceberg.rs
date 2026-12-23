@@ -1,10 +1,10 @@
 //! `iceberg_table` in a build without the `iceberg` feature: no Iceberg table can be read, so
 //! none is, and a job that names one is refused.
 
-use std::sync::Arc;
-
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_parquet::footer_plan::Plan;
+
+use crate::plan::TableFile;
 
 /// None there is.
 #[derive(Clone, Debug, PartialEq)]
@@ -23,7 +23,7 @@ impl IcebergTable {
         match *self {}
     }
 
-    pub(crate) fn footers(&self, _: &[Arc<Plan>]) -> WcolResult<Vec<Arc<Plan>>> {
+    pub(crate) fn data_files(&self, _: &[TableFile]) -> WcolResult<Vec<TableFile>> {
         match *self {}
     }
 }

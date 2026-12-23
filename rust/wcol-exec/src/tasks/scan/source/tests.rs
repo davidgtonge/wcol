@@ -55,16 +55,21 @@ fn a_claiming_scan_knows_its_units_by_footer_index() {
             row_groups: vec![3],
         },
     ];
-    let claims = Claims::new(&units, &[at(1, 3), at(1, 7), at(1, 9)]).unwrap();
+    let claims = Claims::new(&units, &[3, 7, 9]).unwrap();
     assert_eq!(
         claims.units,
         BTreeMap::from([(3, vec![0]), (7, vec![1, 2])])
     );
     assert_eq!(more(Some(&claims)), More::Claimable);
     assert_eq!(more(None), More::Nothing);
-    let unplanned = Claims::new(&units, &[at(1, 3), at(1, 7)]).err().unwrap();
+    let unplanned = Claims::new(&units, &[3, 7]).err().unwrap();
     assert!(unplanned.contains("row group 9"), "{unplanned}");
-    assert!(Claims::new(&units, &[at(0, 3), at(0, 7), at(1, 9)]).is_err());
+}
+
+#[test]
+fn units_are_of_one_object() {
+    assert_eq!(of_one_object(&[at(1, 3), at(1, 7)]), Ok(vec![3, 7]));
+    assert!(of_one_object(&[at(0, 3), at(0, 7), at(1, 9)]).is_err());
 }
 
 #[test]

@@ -20,6 +20,8 @@ serde_json = "1"
 [features]
 default = []
 native = []
+# Tables of CSV files (`docs/csv.md`), which only the native host opens.
+csv = ["wcol-exec/csv"]
 # `CREATE MODEL`: plans its k-means. Without it the planner refuses the job.
 kmeans = ["wcol-exec/kmeans"]
 # Iceberg tables: reads their metadata. Without it the planner refuses a job that names one.

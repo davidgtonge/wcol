@@ -668,8 +668,8 @@ impl<'q, 'a> Columns<'q, 'a> {
                     CastTo::Float => self.operand(expr)?,
                     _ => self.number(expr)?,
                 };
-                if self.scale(column).is_some() {
-                    return self.float(column);
+                if let scale @ Some(_) = self.scale(column) {
+                    return self.float(column, scale);
                 }
                 // DuckDB rounds a DECIMAL's tie away from zero, a DOUBLE's to even, as a cast does.
                 if to != CastTo::Float && self.jumping([&**expr])? == NumberKind::Decimal {

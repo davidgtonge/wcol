@@ -31,7 +31,7 @@
 //! `--output` writes the answer as Parquet instead of printing it (`wcol::export`): to one file,
 //! or to a folder of files, a name that ends in `/`. Nothing may have the name yet, and nothing
 //! has it until the export is whole. `--row-cap` does not cut it. The options after it are those
-//! of a job's `parquet` output (`docs/job-api.md`).
+//! of a job's `parquet` output (`docs/transform.md`).
 //!
 //! The answer prints as the JSON a caller gets, and then the time goes to stderr: from opening
 //! the file to the answer written, so it counts reading and parsing the footer, as a process
@@ -40,7 +40,13 @@
 
 use std::collections::BTreeMap;
 use std::io::Write;
+#[cfg(unix)]
+use std::io::{PipeReader, Read};
+#[cfg(unix)]
+use std::os::fd::IntoRawFd;
 use std::path::{PathBuf, MAIN_SEPARATOR};
+#[cfg(unix)]
+use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::Instant;
 
 use wcol_data::catalog::Logical;
@@ -287,67 +293,62 @@ fn answer(args: &Args, out: &mut impl Write) -> Result<(), String> {
 /// Begin the export to `target`, of which nothing is left if the process is stopped.
 fn begin(target: &Target) -> WcolResult<Unfinished> {
     #[cfg(unix)]
-    let signals = hold_signals();
+    let stopped = hold_signals().map_err(|err| format!("handling signals: {err}"))?;
     let to = Unfinished::begin(target.clone())?;
     #[cfg(unix)]
-    if let Some(signals) = signals {
-        remove_if_stopped(signals, to.folder().to_path_buf());
-    }
+    remove_if_stopped(stopped, to.folder().to_path_buf());
     Ok(to)
 }
 
-/// Block the signals that stop the process, as Ctrl-C does, in this thread and those it starts:
-/// what [`remove_if_stopped`] waits for. None if the process ignores them all.
+/// The pipe that [`tell`] writes to.
+#[cfg(unix)]
+static TOLD: AtomicI32 = AtomicI32::new(-1);
+
+/// Handle a signal by writing its number to a pipe, which a handler may do.
+#[cfg(unix)]
+extern "C" fn tell(signal: libc::c_int) {
+    let number = signal as u8;
+    // SAFETY: it reads the one byte of `number`. The pipe is never closed.
+    unsafe { libc::write(TOLD.load(Ordering::Acquire), (&raw const number).cast(), 1) };
+}
+
+/// Have the signals that stop the process, as Ctrl-C does, tell the pipe this returns instead:
+/// what [`remove_if_stopped`] waits for. One the process ignores, as SIGHUP under `nohup`, still
+/// stops nothing.
 ///
-/// One it ignores, as SIGHUP under `nohup`, stops nothing and is not held: Linux keeps a blocked
-/// signal for `sigwait` even then.
+/// They have a handler and are not blocked for `sigwait`, because under Node.js they may come to
+/// threads that this one did not start.
 #[cfg(unix)]
-fn hold_signals() -> Option<libc::sigset_t> {
-    let stops = [libc::SIGINT, libc::SIGTERM, libc::SIGHUP];
-    let mut stops = stops.into_iter().filter(|&stop| !ignored(stop)).peekable();
-    stops.peek()?;
-    // SAFETY: an all-zero `sigset_t` is a valid place for `sigemptyset` to fill, and the calls
-    // touch only the set and this thread's mask.
-    unsafe {
-        let mut signals: libc::sigset_t = std::mem::zeroed();
-        libc::sigemptyset(&mut signals);
-        for signal in stops {
-            libc::sigaddset(&mut signals, signal);
+fn hold_signals() -> std::io::Result<PipeReader> {
+    let (stopped, told) = std::io::pipe()?;
+    TOLD.store(told.into_raw_fd(), Ordering::Release);
+    for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+        // SAFETY: `tell` is a handler of a signal's number, and does only what one may.
+        unsafe {
+            if libc::signal(signal, libc::SIG_IGN) != libc::SIG_IGN {
+                libc::signal(signal, tell as *const () as libc::sighandler_t);
+            }
         }
-        libc::pthread_sigmask(libc::SIG_BLOCK, &signals, std::ptr::null_mut());
-        Some(signals)
     }
+    Ok(stopped)
 }
 
-/// Whether the process ignores `signal`, as whatever started it may have set.
+/// Have the first signal that `stopped` tells of remove `folder`, an unfinished export's, and then
+/// stop the process as it would have.
 #[cfg(unix)]
-fn ignored(signal: libc::c_int) -> bool {
-    // SAFETY: an all-zero `sigaction` is a valid place for the call to fill, and with no new
-    // action it changes nothing.
-    unsafe {
-        let mut action: libc::sigaction = std::mem::zeroed();
-        libc::sigaction(signal, std::ptr::null(), &mut action);
-        action.sa_sigaction == libc::SIG_IGN
-    }
-}
-
-/// Have the first of `signals`, which every thread holds, remove `folder`, an unfinished export's,
-/// and then stop the process as it would have.
-#[cfg(unix)]
-fn remove_if_stopped(signals: libc::sigset_t, folder: PathBuf) {
+fn remove_if_stopped(mut stopped: PipeReader, folder: PathBuf) {
     std::thread::spawn(move || {
-        let mut signal = 0;
-        // SAFETY: `signals` holds valid signals, and `signal` takes the one that came.
-        if unsafe { libc::sigwait(&signals, &mut signal) } != 0 {
+        let mut signal = [0];
+        if stopped.read_exact(&mut signal).is_err() {
             return;
         }
         // Its tasks still write, so it may gain a file while it is removed.
         const TRIES: usize = 100;
         let _ = (0..TRIES).any(|_| std::fs::remove_dir_all(&folder).is_ok() || !folder.exists());
-        // SAFETY: the signal, no longer blocked here, ends the process.
+        // SAFETY: the signal, no longer handled, ends the process.
         unsafe {
-            libc::pthread_sigmask(libc::SIG_UNBLOCK, &signals, std::ptr::null_mut());
-            libc::raise(signal);
+            libc::signal(signal[0].into(), libc::SIG_DFL);
+            libc::raise(signal[0].into());
         }
     });
 }

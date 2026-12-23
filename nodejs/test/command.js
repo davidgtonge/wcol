@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process';
 import { join } from 'node:path';
 
-const CLI = join(import.meta.dirname, '../cli.js');
+export const CLI = join(import.meta.dirname, '../cli.js');
 
 /**
  * Run the package's `wcol` command with `args`: its exit code, and what it printed.

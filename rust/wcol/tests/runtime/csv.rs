@@ -112,10 +112,19 @@ fn a_query_that_would_answer_wrong_fails() {
         ),
         ("1,a,b\n", "a row of 3 fields, where rows have 2"),
         ("1,\"a\n", "a row runs past the end of its split"),
+        // An identifier, and no number.
+        ("007,a\n", "column n is BIGINT, but holds \"007\""),
+        ("+7,a\n", "column n is BIGINT, but holds \"+7\""),
     ] {
         let text = format!("n,s\n{rows}{last}");
         let failed = answer("late", text.as_bytes(), "SELECT SUM(n) FROM t").unwrap_err();
         assert!(failed.contains(why), "{failed}");
+    }
+    for last in ["007.5", "+7.5", "7.5 "] {
+        let text = format!("n,s\n{}{last},a\n", "1.5,a\n".repeat(400_000));
+        let failed = answer("late", text.as_bytes(), "SELECT MAX(n) FROM t").unwrap_err();
+        let why = format!("column n is DOUBLE, but holds {last:?}");
+        assert!(failed.contains(&why), "{failed}");
     }
     let huge = b"a,b\n1,12345678901234567890\n";
     assert!(answer("huge", huge, "SELECT SUM(a) FROM t").is_ok());

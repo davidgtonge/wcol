@@ -22,6 +22,8 @@ pub enum Kind {
     Text,
     /// An integer past 64 bits. No scan reads one: a query of its column is refused.
     Huge,
+    /// A date, a time or a number in a form that a scan reads as text.
+    Figures,
 }
 
 impl Kind {
@@ -47,7 +49,7 @@ impl Kind {
             Self::Float => (DOUBLE, Logical::None),
             Self::Date => (INT32, Logical::Date),
             Self::Timestamp => (INT64, timestamp),
-            Self::Text => (BYTE_ARRAY, Logical::String),
+            Self::Text | Self::Figures => (BYTE_ARRAY, Logical::String),
             Self::Huge => (
                 BYTE_ARRAY,
                 Logical::Integer {
@@ -65,7 +67,7 @@ impl Kind {
             Self::Float => "DOUBLE",
             Self::Date => "DATE",
             Self::Timestamp => "TIMESTAMP",
-            Self::Text => "VARCHAR",
+            Self::Text | Self::Figures => "VARCHAR",
             Self::Huge => "an integer past 64 bits",
         }
     }
@@ -80,16 +82,18 @@ impl Kind {
     pub fn of_field(field: &[u8]) -> Self {
         match Self::READ.into_iter().find(|kind| kind.reads(field)) {
             Some(Self::Float) if whole(field.trim_ascii()) => Self::Huge,
+            Some(Self::Text) if figures(field.trim_ascii()) => Self::Figures,
             kind => kind.unwrap_or(Self::Text),
         }
     }
 
     /// The kind that reads the fields of both.
     pub fn with(self, other: Self) -> Self {
-        use Kind::{Date, Float, Huge, Integer, Text, Timestamp};
+        use Kind::{Date, Figures, Float, Huge, Integer, Text, Timestamp};
         match (self, other) {
             (a, b) if a == b => a,
             (Date | Timestamp, Date | Timestamp) => Timestamp,
+            (Date | Timestamp | Figures, Date | Timestamp | Figures) => Figures,
             (Integer | Huge, Integer | Huge) => Huge,
             (Integer | Huge | Float, Integer | Huge | Float) => Float,
             _ => Text,
@@ -100,21 +104,33 @@ impl Kind {
     pub fn reads(self, field: &[u8]) -> bool {
         match self {
             Self::Boolean => boolean(field).is_some(),
-            Self::Integer => !padded(field.trim_ascii()) && spaced(field, integer).is_some(),
-            Self::Float => !padded(field) && float(field).is_some(),
-            Self::Date => spaced(field, date).is_some(),
-            Self::Timestamp => spaced(field, timestamp).is_some(),
+            Self::Integer => integer(field).is_some(),
+            Self::Float => float(field).is_some(),
+            Self::Date => date(field).is_some(),
+            Self::Timestamp => timestamp(field).is_some(),
             Self::Text => true,
             Self::Huge => whole(field.trim_ascii()),
+            Self::Figures => figures(field.trim_ascii()),
         }
     }
 }
 
-/// Whether `field` is text although it parses as a number: an identifier such as 007, a signed
-/// +7, or a word for infinity.
+/// Whether `field` is text although it parses as a number: an identifier such as 007, or +7.
+#[inline]
 fn padded(field: &[u8]) -> bool {
-    let digits = field.strip_prefix(b"-").unwrap_or(field);
-    matches!(digits, [b'0', b'0'..=b'9', ..] | [b'+' | b'i' | b'I', ..])
+    matches!(field, [b'0', b'0'..=b'9', ..] | [b'+', ..])
+}
+
+/// Whether `field` is digits with a `:` or two other marks among them, such as 1/2/2020, 12:30 or
+/// 2020-01-02T03:04:05Z, or a number such as 0x10.
+fn figures(field: &[u8]) -> bool {
+    let marks = |of: &[u8]| field.iter().filter(|byte| of.contains(byte)).count();
+    let dated = || {
+        field.first().is_some_and(u8::is_ascii_digit)
+            && field.len() == marks(b"0123456789:/-. +TZ")
+            && (marks(b":") > 0 || marks(b"/-. ") > 1)
+    };
+    matches!(field, [b'0', b'x' | b'b', _, ..]) || dated()
 }
 
 fn whole(field: &[u8]) -> bool {
@@ -146,7 +162,7 @@ impl Values {
             Kind::Date => Self::Ints(IntVec::I32(vec![0; rows])),
             Kind::Integer | Kind::Timestamp => Self::Ints(IntVec::I64(vec![0; rows])),
             Kind::Float => Self::Floats(FloatVec::F64(vec![0.0; rows])),
-            Kind::Text | Kind::Huge => Self::Text,
+            Kind::Text | Kind::Huge | Kind::Figures => Self::Text,
         }
     }
 
@@ -160,17 +176,11 @@ impl Values {
     ) -> Result<(), Mistyped> {
         match (self, kind) {
             (Self::Ints(IntVec::Bools(out)), _) => each(out, bytes, starts, lengths, boolean),
-            (Self::Ints(IntVec::I32(out)), _) => {
-                each(out, bytes, starts, lengths, |field| spaced(field, date))
-            }
+            (Self::Ints(IntVec::I32(out)), _) => each(out, bytes, starts, lengths, date),
             (Self::Ints(IntVec::I64(out)), Kind::Timestamp) => {
-                each(out, bytes, starts, lengths, |field| {
-                    spaced(field, timestamp)
-                })
+                each(out, bytes, starts, lengths, timestamp)
             }
-            (Self::Ints(IntVec::I64(out)), _) => {
-                each(out, bytes, starts, lengths, |field| spaced(field, integer))
-            }
+            (Self::Ints(IntVec::I64(out)), _) => each(out, bytes, starts, lengths, integer),
             (Self::Floats(FloatVec::F64(out)), _) => each(out, bytes, starts, lengths, float),
             (Self::Floats(FloatVec::F32(_)) | Self::Text, _) => text(bytes, starts, lengths),
         }
@@ -215,14 +225,19 @@ fn boolean(field: &[u8]) -> Option<u8> {
     }
 }
 
-#[inline]
+#[inline(always)]
 fn integer(field: &[u8]) -> Option<i64> {
+    spaced(field, whole_number)
+}
+
+#[inline]
+fn whole_number(field: &[u8]) -> Option<i64> {
     let (negative, digits) = match field {
         [b'-', digits @ ..] => (true, digits),
         digits => (false, digits),
     };
     // 19 digits fit in a u64.
-    if digits.is_empty() || digits.len() > 19 {
+    if digits.is_empty() || digits.len() > 19 || padded(field) {
         return None;
     }
     let mut value = 0u64;
@@ -239,17 +254,27 @@ fn integer(field: &[u8]) -> Option<i64> {
     }
 }
 
+/// A number, `inf` or `nan`, with or without spaces before it. DuckDB takes one with spaces
+/// after it for text.
 fn float(field: &[u8]) -> Option<f64> {
-    std::str::from_utf8(field).ok()?.parse().ok()
+    let number = field.trim_ascii_start();
+    match padded(number) {
+        true => None,
+        false => std::str::from_utf8(number).ok()?.parse().ok(),
+    }
 }
 
 fn date(field: &[u8]) -> Option<i32> {
-    i32::try_from(days_from_text(field)?).ok()
+    i32::try_from(spaced(field, days_from_text)?).ok()
+}
+
+fn timestamp(field: &[u8]) -> Option<i64> {
+    spaced(field, day_and_time)
 }
 
 /// `YYYY-MM-DD`, alone or with ` HH:MM` or ` HH:MM:SS` after it, `T` for the space, and up to
 /// nine digits of the second's fraction, in microseconds since 1970: what is finer is cut off.
-fn timestamp(field: &[u8]) -> Option<i64> {
+fn day_and_time(field: &[u8]) -> Option<i64> {
     let (day, time) = field.split_at_checked(10)?;
     let days = days_from_text(day)?;
     let (hour, minute, rest) = match time {
@@ -279,7 +304,8 @@ fn timestamp(field: &[u8]) -> Option<i64> {
 mod tests {
     use super::*;
 
-    /// Each as DuckDB 2.0.1 reads it, but for those of [`Kind::Huge`], its HUGEINT.
+    /// Each as DuckDB 2.0.1 reads it, but for those of [`Kind::Huge`], its HUGEINT, of
+    /// [`Kind::Figures`], its TIME, DATE, TIMESTAMP, BIGINT or text, and `inf`, its DATE.
     #[test]
     fn a_field_is_of_the_strictest_kind_that_reads_it() {
         for (field, expected) in [
@@ -288,25 +314,33 @@ mod tests {
             ("-12", Kind::Integer),
             ("0", Kind::Integer),
             (" 7 ", Kind::Integer),
-            (" 7.5", Kind::Text),
+            (" 7.5", Kind::Float),
+            ("7.5 ", Kind::Text),
             (" ", Kind::Text),
             ("-", Kind::Text),
             ("007", Kind::Text),
+            ("007.5", Kind::Text),
             ("+7", Kind::Text),
+            ("-007", Kind::Integer),
             ("-9223372036854775808", Kind::Integer),
             ("9223372036854775808", Kind::Huge),
             ("1e3", Kind::Float),
             (".5", Kind::Float),
             ("nan", Kind::Float),
-            ("inf", Kind::Text),
+            ("inf", Kind::Float),
             ("1_000", Kind::Text),
             ("2000-02-29", Kind::Date),
-            ("1900-02-29", Kind::Text),
+            ("1900-02-29", Kind::Figures),
             ("2020-01-02 03:04", Kind::Timestamp),
             ("2020-01-02 03:04:05 ", Kind::Timestamp),
             ("2020-01-02T03:04:05.25", Kind::Timestamp),
-            ("2020-01-02 03:04:60", Kind::Text),
-            ("2020-01-02 03:04.5", Kind::Text),
+            ("2020-01-02 3:04", Kind::Figures),
+            ("2020-01-02T03:04:05Z", Kind::Figures),
+            ("1/2/2020", Kind::Figures),
+            ("12:30", Kind::Figures),
+            ("0x10", Kind::Figures),
+            ("2019-20", Kind::Text),
+            ("24h", Kind::Text),
         ] {
             assert_eq!(Kind::of_field(field.as_bytes()), expected, "{field}");
         }
@@ -320,6 +354,8 @@ mod tests {
             (Kind::Huge, Kind::Integer, Kind::Huge),
             (Kind::Huge, Kind::Float, Kind::Float),
             (Kind::Boolean, Kind::Integer, Kind::Text),
+            (Kind::Figures, Kind::Integer, Kind::Text),
+            (Kind::Figures, Kind::Date, Kind::Figures),
             (Kind::Date, Kind::Date, Kind::Date),
         ] {
             assert_eq!((a.with(b), b.with(a)), (both, both));

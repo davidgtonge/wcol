@@ -1036,8 +1036,10 @@ exchanges as for any column. Scan wire version 3.
 - A rows output (no top-k) keeps its dictionaries past their row group: a derived
   dictionary is shared, as the scanner's are, so its rows keep it too. A row query's
   computed columns are named in its Parquet output by their result names.
-- DuckDB computes a DECIMAL, which a number written with a point is, by its digits, and the
-  scan in a double. `ROUND`, `FLOOR`, `CEIL`, `SIGN`, `%` and a cast to an integer jump at a
+- Arithmetic of a DECIMAL column is of the integers it is stored as, the planner keeping each
+  result's scale (`sql_parser/plan/scaled.rs`): the kernels are the integers' own, in 64 bits.
+- DuckDB computes a DECIMAL, which a number written with a point is, by its digits. Where no
+  DECIMAL column is beside one, the scan computes it in a double. `ROUND`, `FLOOR`, `CEIL`, `SIGN`, `%` and a cast to an integer jump at a
   boundary, so of a DECIMAL no double holds, such as `x * 0.35`, they are refused, and the
   refusal says to write `CAST(x AS DOUBLE) * 0.35`, a DOUBLE in both
   (`sql_parser/plan/decimal.rs`). A comparison is not: `x * 0.35 = 1.05` is false here where `x`

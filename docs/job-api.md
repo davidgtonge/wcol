@@ -101,7 +101,7 @@ Refused:
 - `EXISTS`, or an `IN` that depends on the outer row, inside an `OR`; `EXISTS` in `SELECT` or in a query that joins.
 - `EXISTS` of an aggregate, or with `OFFSET` or `LIMIT 0`.
 - A value that depends on the outer row by an inequality, or that may be several rows, such as `… ORDER BY id LIMIT 1`.
-- A subquery of a `TIME`, `TIMESTAMP`, `DECIMAL` or `UUID` column.
+- A subquery of a `TIME`, `TIMESTAMP` or `UUID` column.
 - `NOT IN` of more than 4 MiB of values (about 65,000 numbers) with a NULL among them.
 - `GROUP BY` or `HAVING` of an alias beside several subqueries that depend on the outer row. Write the expression out.
 
@@ -130,7 +130,7 @@ Runs:
 Refused:
 
 - `ROUND`, `FLOOR`, `CEIL`, `SIGN`, `%` and casts to an integer of a number such as `x * 0.35`, which DuckDB computes in decimal digits and WCOL in a double: the two may fall on either side of a tie. Write `CAST(x AS DOUBLE) * 0.35`.
-- Arithmetic and functions of a `DECIMAL` or of its `SUM`, and `HAVING` of that `SUM`.
+- `FLOOR`, `CEIL`, a cast to an integer or text, and `ROUND` to fewer places than it has, of a `DECIMAL` or its `SUM`: cast it to `DOUBLE` first.
 - A text compared with a number, even in quotes: `id = '1'`.
 - Casts of a text to a number or of a float to a text, casts to `DECIMAL`, and `TRY_CAST`.
 - `CASE x WHEN 1 THEN …`: write `CASE WHEN x = 1 THEN …`.
@@ -140,9 +140,10 @@ Refused:
 
 ### Differences from DuckDB
 
-- A number written with a point is a DOUBLE, where DuckDB makes it a DECIMAL. So `x * 0.35 = 1.05` is false for `x = 3`, where DuckDB finds it true: compare with a range instead. A `DECIMAL` column itself compares exactly.
+- A number written with a point is a DOUBLE, where DuckDB makes it a DECIMAL, unless it is beside a DECIMAL. So `x * 0.35 = 1.05` is false for `x = 3`, where DuckDB finds it true: compare with a range instead. A `DECIMAL` column itself compares exactly.
 - Beside such a number, as in `UserID + 0.5` or `CASE WHEN p THEN 1.5 ELSE UserID END`, an integer past 2^53 loses its last digits, which DuckDB keeps.
 - An integer `% 0` is NULL, where DuckDB fails the query.
+- A row's DECIMAL past 64 bits fails the query, where DuckDB has 128: three columns of 18 digits multiplied, say. A `SUM` may pass them, as may arithmetic of it. A DECIMAL has at most 18 digits after its point, where DuckDB has 38.
 
 ## Column types
 
@@ -165,9 +166,11 @@ These print as DuckDB casts them to text, and a DECIMAL as DuckDB's JSON prints 
 - `TRUE` and `FALSE` are the 1 and 0 a BOOLEAN column holds, in a condition or a comparison. A number is a condition, true where it is not 0, so `WHERE b`, `NOT b` and `CASE WHEN b` read a BOOLEAN; a text is not.
 - `TIMESTAMP '2020-01-02 03:04:05'` and `CAST('…' AS TIMESTAMP)` compare with a local TIMESTAMP or a DATE, and `TIMESTAMPTZ '…'` with an instant; none is a value to select. Of a time in text, digits past a microsecond are dropped, as DuckDB drops them, but beside a column of nanoseconds.
 - `DATE '2020-01-02'` and `CAST('2020-01-02' AS DATE)` are a DATE, any time in the text left off; another form of a date in text is a planning error, and so is a cast of a text column to a DATE.
-- MIN, MAX, COUNT, COUNT(DISTINCT), GROUP BY and ORDER BY take any of them; SUM and AVG a DECIMAL, its AVG computed in a double. Arithmetic, other functions, `LIKE`, SUM or AVG of another typed column, and comparing a UUID with a literal are planning errors.
+- MIN, MAX, COUNT, COUNT(DISTINCT), GROUP BY and ORDER BY take any of them; SUM and AVG a DECIMAL, its AVG a DOUBLE.
+- Arithmetic of a DECIMAL is exact, as DuckDB's: `+`, `-` and `%` have the longer fraction of the two sides, and `*` both together. Beside a DOUBLE, or divided, it is a DOUBLE. `ABS`, `SIGN`, `GREATEST`, `LEAST`, `CASE`, `COALESCE` and `NULLIF` take one too.
+- Of other typed columns, arithmetic, other functions, `LIKE`, SUM or AVG, and comparing a UUID with a literal are planning errors.
 - `EXTRACT(YEAR|QUARTER|MONTH|WEEK|DAY|DOW|ISODOW|DOY|HOUR|MINUTE|SECOND FROM x)` of a DATE or TIMESTAMP is an integer (a DATE's time 0, a second whole, a week ISO 8601's), its `EPOCH` a DOUBLE of seconds, and `DATE_TRUNC('year'|...|'second', x)` a TIMESTAMP in the same unit, or in seconds of a DATE, as DuckDB's are. `CAST(x AS DATE)` of a TIMESTAMP without a time zone is its day. Other fields, and either of a TIME, are planning errors.
-- A `parquet` export writes a DATE as a DATE. Exporting another typed column, or training `CREATE MODEL` on one, is a planning error. A CTE or query in `FROM` may hold any of them but the average of a DECIMAL: its readers know the types its columns have.
+- A `parquet` export writes a DATE as a DATE. Exporting another typed column, or training `CREATE MODEL` on one, is a planning error. A CTE or query in `FROM` may hold any of them: its readers know the types its columns have.
 
 A query that reads any other column (another logical type, such as INTERVAL, FLOAT16, or a DECIMAL wider than 18 digits or in a FIXED_LEN_BYTE_ARRAY; a nested column; an unsigned integer its statistics do not prove) fails as it is planned, naming the column and its type, even where the footer alone would answer it. A column the query does not read may be of any type. A `'YYYY-MM-DD'` literal compared with a plain integer column means days since 1970-01-01.
 

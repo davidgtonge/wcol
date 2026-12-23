@@ -35,6 +35,12 @@ pub enum Value {
         text: String,
         negative: bool,
     },
+    /// A DECIMAL: its magnitude's digits, `scale` of them after the point, and its sign.
+    Decimal {
+        text: String,
+        scale: u8,
+        negative: bool,
+    },
     Text(String),
     /// A day, as `YYYY-MM-DD`.
     Date(String),
@@ -46,17 +52,36 @@ impl Value {
     pub fn float(value: f64, number: NumberKind) -> Option<Self> {
         let text = match number {
             NumberKind::Integer | NumberKind::Double => format!("{:e}", value.abs()),
-            NumberKind::Decimal | NumberKind::Nearest | NumberKind::Near => value.abs().to_string(),
+            NumberKind::Scaled | NumberKind::Decimal | NumberKind::Nearest | NumberKind::Near => {
+                value.abs().to_string()
+            }
         };
         let negative = value.is_sign_negative();
         value.is_finite().then_some(Self::Float { text, negative })
+    }
+
+    /// The DECIMAL of `units` of 10^-`scale`.
+    pub fn decimal(units: i128, scale: u8) -> Self {
+        let places = usize::from(scale);
+        let digits = format!("{:0>1$}", units.unsigned_abs(), places + 1);
+        let (whole, fraction) = digits.split_at(digits.len() - places);
+        let text = match places {
+            0 => format!("{whole}."),
+            _ => format!("{whole}.{fraction}"),
+        };
+        Self::Decimal {
+            text,
+            scale,
+            negative: units < 0,
+        }
     }
 
     /// The literal the parser reads for it.
     pub(super) fn expr(&self) -> Expr<'_> {
         match self {
             Self::Int(value) => Expr::Int(*value),
-            Self::Float { text, negative } => match negative {
+            Self::Float { text, negative } | Self::Decimal { text, negative, .. } => match negative
+            {
                 false => Expr::Number(text),
                 true => Expr::Binary {
                     op: BinOp::Sub,

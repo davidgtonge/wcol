@@ -410,11 +410,8 @@ fn values(
     let date = match column.print {
         Print::Plain => false,
         Print::Date => true,
-        _ => {
-            return Err(refused(
-                "a subquery of a TIME, TIMESTAMP, DECIMAL or UUID column",
-            ))
-        }
+        Print::Decimal { .. } => false,
+        _ => return Err(refused("a subquery of a TIME, TIMESTAMP or UUID column")),
     };
     let mut ingress = RowBatchWcsIngress::new();
     ingress.feed(rows)?;
@@ -437,13 +434,23 @@ fn values(
                     }
                     Value::Date(format!("{year:04}-{month:02}-{day:02}"))
                 }
-                Some(Entry::Int(value)) => Value::Int(value),
+                Some(Entry::Int(value)) => match column.print {
+                    Print::Decimal { scale } => Value::decimal(value.into(), scale),
+                    _ => Value::Int(value),
+                },
                 Some(Entry::Float(value)) => Value::float(value, number)
                     .ok_or_else(|| refused("a subquery's NaN or infinity"))?,
                 Some(Entry::Bytes(bytes)) => {
                     let text = std::str::from_utf8(bytes)
                         .map_err(|_| refused("a subquery's text that is not UTF-8"))?;
-                    Value::Text(text.to_owned())
+                    match column.print {
+                        // A SUM past `i64`, as the finaliser writes it.
+                        Print::Decimal { scale } => {
+                            let units = text.parse().map_err(|_| "a subquery's DECIMAL")?;
+                            Value::decimal(units, scale)
+                        }
+                        _ => Value::Text(text.to_owned()),
+                    }
                 }
             };
             let text = match &value {
@@ -481,12 +488,29 @@ pub fn one_row(
         let Some(Answer::Values(values)) = answers.get(subquery.id) else {
             return Err("a subquery used as a value has no answer".into());
         };
+        let mut print = Print::Plain;
         match one_value(values).map_err(sql_error)? {
             Some(Value::Int(value)) => batch.push_i64_column(column, vec![*value], vec![1]),
             Some(Value::Float { text, negative }) => {
                 let value: f64 = text.parse().map_err(|_| "a subquery's float")?;
                 let value = if *negative { -value } else { value };
                 batch.push_f64_column(column, vec![value], vec![1]);
+            }
+            Some(Value::Decimal {
+                text,
+                scale,
+                negative,
+            }) => {
+                print = Print::Decimal { scale: *scale };
+                let digits: i128 = (text.replace('.', "").parse()).map_err(|_| "a DECIMAL")?;
+                let units = if *negative { -digits } else { digits };
+                match i64::try_from(units) {
+                    Ok(units) => batch.push_i64_column(column, vec![units], vec![1]),
+                    Err(_) => {
+                        let text = units.to_string().into_bytes();
+                        batch.push_utf8_column(column, vec![0, text.len() as u32], text, vec![1]);
+                    }
+                }
             }
             Some(Value::Text(text) | Value::Date(text)) => {
                 let offsets = vec![0, text.len() as u32];
@@ -497,7 +521,7 @@ pub fn one_row(
         columns.push(ResultColumn {
             name: item.alias.map_or("?column?", |alias| alias.0).to_string(),
             column,
-            print: Print::Plain,
+            print,
         });
     }
     batch.set_row_count(1)?;

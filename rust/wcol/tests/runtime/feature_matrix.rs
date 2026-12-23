@@ -105,11 +105,6 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
          besides the above",
         &["Rb033"],
     ),
-    (
-        "a CTE that holds the average of a DECIMAL, a DOUBLE of its integers, which no Parquet \
-         type names",
-        &["T411"],
-    ),
     ("a float cast to text", &["E428"]),
     (
         "a set operation of two types in one column, or of a table's * but by UNION ALL",

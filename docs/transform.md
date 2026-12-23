@@ -240,5 +240,3 @@ In names, letters, digits and `- _ .` stay as they are, and other characters are
 - **Types.** Whole numbers, floats, booleans, text, dates and timestamps keep their types. Times of day, decimals, UUIDs and timestamps [in whole seconds](command.md#dates-kept-as-numbers) cannot be written yet. Such a query is refused.
 - **Compression.** The command compresses with Snappy. Cloudflare does not compress, so its files are larger than those from other writers.
 - **Statistics.** A row group has the lowest and highest value of each column of whole numbers, booleans, dates or timestamps, so a reader can skip the row groups it does not need. Text and floats have none, and neither has a file that Cloudflare joins from several.
-
-A join cannot be written yet.

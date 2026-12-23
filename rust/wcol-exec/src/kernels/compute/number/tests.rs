@@ -400,15 +400,18 @@ fn dates_and_times_give_their_fields_and_starts() {
     assert_eq!(time(part!(Year)), [2013, 1969]);
     assert_eq!(time(part!(Month)), [7, 12]);
     assert_eq!(time(part!(Day)), [15, 31]);
+    assert_eq!(time(part!(Week)), [29, 1]);
     assert_eq!(time(part!(Hour)), [5, 23]);
     assert_eq!(time(part!(Minute)), [6, 59]);
     assert_eq!(time(part!(Second)), [7, 59]);
     assert_eq!(time(trunc!(Hour)), [1_373_864_400, -3600]);
     assert_eq!(time(trunc!(Month)), [1_372_636_800, -2_678_400]);
+    assert_eq!(time(trunc!(Week)), [1_373_846_400, -259_200]);
     let date = of(1, Ticks::Days);
     assert_eq!(date(part!(Day)), [15, 31]);
     assert_eq!(date(part!(Hour)), [0, 0]);
     assert_eq!(date(trunc!(Day)), [1_373_846_400, -86_400]);
+    assert_eq!(date(trunc!(Week)), [1_373_846_400, -259_200]);
     assert_eq!(date(trunc!(Year)), [1_356_998_400, -31_536_000]);
     assert_eq!(date(trunc!(Minute)), [1_373_846_400, -86_400]);
     let micros = of(2, Ticks::Of(TimeUnit::Micros));

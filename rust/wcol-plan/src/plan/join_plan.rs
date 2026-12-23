@@ -1,9 +1,9 @@
 //! A JOIN's graph: each side's scans send the
 //! columns the join reads by their key's hash to the join's tasks, which join each partition
 //! and run the rest of the query over the joined rows through a scan's output stage, into the
-//! shape a scan's rows would feed. An INNER JOIN builds its smaller side; a LEFT, SEMI or ANTI
-//! JOIN its right side, and probes with the left, whose rows it keeps. Only the native host
-//! runs a join's tasks.
+//! shape a scan's rows would feed. An INNER or FULL JOIN builds its smaller side; a LEFT, SEMI
+//! or ANTI JOIN its right side, and probes with the left, whose rows it keeps. Only the native
+//! host runs a join's tasks.
 
 use std::collections::BTreeSet;
 
@@ -74,19 +74,20 @@ pub(crate) fn plan_join(
     }
     let bytes = [0, 1].map(|at| sent_bytes(&objects[at], &split.sides[at].plan));
     let rows = objects.each_ref().map(|objects| table_rows(objects));
-    // The join holds its build side's rows: an INNER JOIN's smaller side, else the right,
-    // whose rows match or not, while the left's are kept either way.
+    // The join holds its build side's rows: the smaller side of an INNER or a FULL JOIN, which
+    // treat both alike, else the right, whose rows match or not, while the left's are kept
+    // either way.
     let build = match kind {
-        Kind::Inner => usize::from(bytes[1] < bytes[0]),
+        Kind::Inner | Kind::Full => usize::from(bytes[1] < bytes[0]),
         Kind::Left | Kind::Semi | Kind::Anti => 1,
     };
     let probe = 1 - build;
     let tasks = join_task_count(bytes[build], rows[probe], &config.hash_aggregate);
 
     let mut catalog = [&tables[0].catalog[..], &tables[1].catalog[..]].concat();
-    if kind == Kind::Left {
-        // The right side's columns are NULL in a left row of no match.
-        for column in &mut catalog[widths[0] as usize..] {
+    let (left, right) = catalog.split_at_mut(widths[0] as usize);
+    for (padded, columns) in kind.pads().into_iter().zip([left, right]) {
+        for column in columns.iter_mut().filter(|_| padded) {
             column.max_def = column.max_def.max(1);
             column.null_free = false;
         }
@@ -152,6 +153,7 @@ pub(crate) fn plan_join(
         kind: match kind {
             Kind::Inner => JoinKind::Inner,
             Kind::Left => JoinKind::Left,
+            Kind::Full => JoinKind::Full,
             Kind::Semi => JoinKind::Semi,
             Kind::Anti => JoinKind::Anti,
         },
@@ -373,7 +375,7 @@ fn split(
 fn keys(joining: &Joining<'_>, logical: &WcolLogicalPlan, on: &JoinOn, kind: Kind) -> Vec<Key> {
     let wheres = match kind {
         Kind::Inner => &logical.filter[..],
-        Kind::Left | Kind::Semi | Kind::Anti => &[],
+        Kind::Left | Kind::Full | Kind::Semi | Kind::Anti => &[],
     };
     let named = on.keys.iter().map(|key| {
         let [a, b] = key.columns;
@@ -417,6 +419,9 @@ fn place(joining: &Joining<'_>, logical: &WcolLogicalPlan, on: &JoinOn, kind: Ki
         let to = match (kind, in_on, joining.tests(predicate)) {
             (Kind::Inner, _, Some(side)) => &mut placed.sides[side],
             (Kind::Inner, ..) => &mut placed.filter,
+            // A row of either side that fails keeps its place, paired with none.
+            (Kind::Full, true, _) => &mut placed.residual,
+            (Kind::Full, false, _) => &mut placed.filter,
             // The right side's ON predicates choose which of its rows pair; a left row they
             // all fail keeps no pair, as a SEMI JOIN's left ON predicate would.
             (_, true, Some(1)) => &mut placed.sides[1],

@@ -476,9 +476,9 @@ fn next_graph(
 ) -> WcolResult<Next> {
     let names = Names::default();
     let written = parse_sql(sql, &names)?;
-    let answered = answer_subqueries(&written, sources, steps, batch_rows, config)?;
-    let (answers, steps) = match answered {
-        Answered::All(answers, steps) => (answers, steps),
+    let answered = answer_subqueries(written, sources, steps, batch_rows, config)?;
+    let (written, answers, steps) = match answered {
+        Answered::All(written, answers, steps) => (written, answers, steps),
         Answered::Next(exec, columns, group_bytes) => {
             return Ok(Next::Subquery(exec, columns, group_bytes))
         }

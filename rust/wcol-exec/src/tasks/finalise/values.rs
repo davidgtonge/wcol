@@ -670,7 +670,12 @@ fn value_kind(
         }
         GroupValue::Constant(_) => Some((Resolved::I64, true)),
         GroupValue::Apply(Apply { op, left, right }) => {
+            // An integer's ROUND is itself, which to places before its point it is not.
+            let before_point = op == ValueOp::Round && matches!(right, Operand::Int(..0));
             let (left, right) = (number(left)?, number(right)?);
+            if before_point && left != Resolved::F64 {
+                return None;
+            }
             let kind = match op {
                 ValueOp::Compare(_) | ValueOp::And | ValueOp::Or => Resolved::I64,
                 _ if op.floats(left == Resolved::F64, right == Resolved::F64) => Resolved::F64,

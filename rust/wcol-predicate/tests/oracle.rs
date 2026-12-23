@@ -227,12 +227,22 @@ fn every_text_compare_in_and_like_shape() {
         vec![1, 2, 3, 4, 5]
     );
 
-    let inn = Predicate::In {
+    let listed = |texts: &[&str], negated| Predicate::In {
         column: 0,
-        values: vec![Literal::Text("aa".into()), Literal::Text("abc".into())],
-        negated: false,
+        values: (texts.iter())
+            .map(|text| Literal::Text(text.to_string()))
+            .collect(),
+        negated,
     };
-    assert_eq!(eval_text(inn, values), vec![1, 4]);
+    assert_eq!(eval_text(listed(&["aa", "abc"], false), values), vec![1, 4]);
+    assert_eq!(
+        eval_text(listed(&["aa", "abc"], true), values),
+        vec![0, 2, 3, 5]
+    );
+    // Over eight texts are hashed.
+    let many = ["aa", "abc", "", "c", "d", "e", "f", "g", "h", "i"];
+    assert_eq!(eval_text(listed(&many, false), values), vec![0, 1, 4]);
+    assert_eq!(eval_text(listed(&many, true), values), vec![2, 3, 5]);
 
     let like = |pattern: &str| Predicate::Like {
         column: 0,
@@ -334,7 +344,7 @@ fn compiled_float_pred_variants_cover_the_enum() {
 
 #[test]
 fn compiled_text_pred_variants_cover_the_enum() {
-    use wcol_predicate::text::{compile_like, compile_text_compare, compile_text_in};
+    use wcol_predicate::text::{compile_like, compile_text_compare, compile_text_in, TextList};
     assert!(matches!(
         compile_text_compare(CmpOp::Eq, "x").unwrap(),
         TextPred::Eq(_)
@@ -347,14 +357,26 @@ fn compiled_text_pred_variants_cover_the_enum() {
         compile_text_compare(CmpOp::Eq, "").unwrap(),
         TextPred::Empty(true)
     ));
-    assert!(matches!(compile_text_in(&[]), TextPred::Never));
-    assert!(matches!(compile_text_in(&["a"]), TextPred::InSmall(_)));
+    assert!(matches!(compile_text_in(&[], false), TextPred::Never));
+    let small = |values: &[&str], not: bool| {
+        matches!(
+            compile_text_in(values, not),
+            TextPred::In { list: TextList::Small(_), negated } if negated == not
+        )
+    };
+    assert!(small(&["a"], false) && small(&["a"], true) && small(&[], true));
     let many: Vec<&str> = (0..12).map(|_| "x").collect();
     // After dedup this is one value.
-    assert!(matches!(compile_text_in(&many), TextPred::InSmall(_)));
+    assert!(small(&many, false));
     let distinct: Vec<String> = (0..12).map(|i| format!("v{i}")).collect();
     let refs: Vec<&str> = distinct.iter().map(|s| s.as_str()).collect();
-    assert!(matches!(compile_text_in(&refs), TextPred::InSet(_)));
+    assert!(matches!(
+        compile_text_in(&refs, true),
+        TextPred::In {
+            list: TextList::Set(_),
+            negated: true
+        }
+    ));
     assert!(matches!(compile_like("%", false), TextPred::Like { .. }));
 }
 

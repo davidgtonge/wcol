@@ -180,6 +180,16 @@ impl PhysicalPlannerConfig {
         self.memory = Some(usize::try_from(memory).unwrap_or(usize::MAX));
     }
 
+    /// Size the plan to write its share of one table's files, `plans` writing it in turn: a graph
+    /// that reads the table takes a scan for each file, and no more than a host has input streams.
+    pub fn share_files(&mut self, plans: usize) {
+        let files = wcol_exec::transport::stream_pool::MAX_STREAM_INPUT_PORTS / plans.max(1);
+        let files = u32::try_from(files).map_or(u32::MAX, |files| files.max(1));
+        self.max_nodes = self.max_nodes.min(files);
+        let hash = &mut self.hash_aggregate;
+        hash.max_shards = hash.max_shards.min(largest_reducer_count(files));
+    }
+
     pub fn validate(&self) -> Result<(), PlanError> {
         if self.max_request_bytes == 0 {
             return Err(PlanError::BadConfig);

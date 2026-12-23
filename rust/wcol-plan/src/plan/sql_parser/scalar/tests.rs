@@ -83,7 +83,14 @@ fn a_grouped_query_s_subqueries_are_computed_over_its_groups() {
     );
     refuses(
         &format!("SELECT k AS j, v AS k, {sum} AS s FROM t o GROUP BY k, v"),
-        "a correlated subquery",
+        "a grouped query's correlated subquery",
+    );
+    // Constants stay above, and each part of HAVING where it can run: this EXISTS on the key.
+    rewrites(
+        "SELECT o.k, COALESCE(SUM(v), 0 - 1) AS s FROM t o GROUP BY o.k HAVING EXISTS (SELECT 1 \
+         FROM t i WHERE i.k = o.k AND i.v > 6)",
+        "SELECT k AS k, s AS s FROM (SELECT k AS k, COALESCE(SUM(v), 0 - 1) AS s FROM t WHERE k \
+         IS NOT NULL GROUP BY k HAVING COUNT(CASE WHEN v > 6 THEN 1 END) > 0) o",
     );
 }
 
@@ -109,7 +116,6 @@ fn an_exists_on_an_inequality_compares_the_most_or_least_of_its_rows() {
         &exists("NOT", "<="),
         &compared("MAX", "\"#s0.0\" IS NULL OR s.m IS NULL OR \"#s0.0\" < s.m"),
     );
-    refuses(&exists("", "<>"), "but on equalities");
     // With no equality, the most of all the rows is one value.
     rewrites(
         "SELECT k FROM t o WHERE EXISTS (SELECT 1 FROM t i WHERE i.v > o.v)",
@@ -117,7 +123,7 @@ fn an_exists_on_an_inequality_compares_the_most_or_least_of_its_rows() {
     );
     refuses(
         "SELECT k FROM t o WHERE NOT EXISTS (SELECT 1 FROM t i WHERE i.v > o.v)",
-        "but on equalities",
+        "but on an equality",
     );
 }
 
@@ -127,9 +133,8 @@ fn refuses_a_correlated_subquery_it_does_not_rewrite_by_name() {
     let of = |subquery: &str| {
         format!("SELECT o.k, ({subquery}) AS s FROM (SELECT k, SUM(v) AS n FROM t GROUP BY k) o")
     };
-    let one_row = "but of aggregates, which alone give one row";
+    let one_row = "may give more than one row";
     let clauses = "with WITH, DISTINCT, GROUP BY, HAVING, OFFSET or LIMIT 0";
-    let table = "but of the table whose groups its reader reads";
     for (subquery, construct) in [
         ("SELECT i.v FROM t i WHERE i.k = o.k", one_row),
         ("SELECT i.v FROM t i WHERE i.k = o.k LIMIT 1", one_row),
@@ -151,9 +156,6 @@ fn refuses_a_correlated_subquery_it_does_not_rewrite_by_name() {
             "SELECT SUM(i.v * o.n) FROM t i WHERE i.k = o.k",
             "whose aggregate reads the outer",
         ),
-        ("SELECT COUNT(*) FROM u i WHERE i.k = o.k", table),
-        ("SELECT COUNT(*) FROM t i WHERE i.k = o.n", table),
-        ("SELECT COUNT(*) FROM t i WHERE i.v = o.k", table),
     ] {
         refuses(&of(subquery), construct);
     }
@@ -162,4 +164,24 @@ fn refuses_a_correlated_subquery_it_does_not_rewrite_by_name() {
         "SELECT SUM(i.v) / o.n FROM t i WHERE i.k = o.k LIMIT 1"
     ))
     .is_ok());
+}
+
+/// IN of rows that its reader's choose is an EXISTS on one equality more; NOT IN holds only where
+/// neither side of it may be NULL.
+#[test]
+fn a_correlated_in_is_the_exists_it_is() {
+    for (listed, exists) in [
+        (
+            "o.v IN (SELECT DISTINCT i.w FROM t i WHERE i.k = o.k)",
+            "EXISTS (SELECT 1 FROM t i WHERE i.k = o.k AND i.w = o.v)",
+        ),
+        (
+            "v NOT IN (SELECT i.w FROM t i WHERE i.k = o.k)",
+            "NOT EXISTS (SELECT 1 FROM t i WHERE i.k = o.k AND (i.w = o.v OR i.w IS NULL OR o.v \
+             IS NULL))",
+        ),
+    ] {
+        let of = |predicate: &str| format!("SELECT id FROM t o WHERE {predicate}");
+        assert_eq!(unnested(&of(listed)), unnested(&of(exists)), "{listed}");
+    }
 }

@@ -12,7 +12,7 @@ mod jobs;
 use jobs::footer;
 use wcol::run_native::{check_budget, run_native, Order, Source};
 use wcol_data::catalog::Logical;
-use wcol_data::OwnedWcolBatch;
+use wcol_data::{DictEntries, DictionaryValues, OwnedWcolBatch};
 use wcol_parquet::{ParquetEncode, ParquetEncodeConfig, ParquetSinkColumn};
 use wcol_plan::plan::job_plan::{job_sources, plan_job, JobPlan};
 
@@ -21,21 +21,31 @@ const COLUMNS: usize = 105;
 /// Rows of the wide table: past a row group of the default 65,536.
 const ROWS: usize = 70_000;
 
-/// A Parquet file of `COLUMNS` BIGINT columns and `ROWS` rows, every value distinct.
-fn wide_file() -> Vec<u8> {
+/// A Parquet file of `COLUMNS` columns and `ROWS` rows, `group_rows` to a row group: BIGINTs all
+/// distinct, or the same thousand texts over and over, which reach a sink as dictionary ids.
+fn wide_file(logical: Logical, group_rows: usize) -> Vec<u8> {
+    let texts = logical == Logical::String;
     let columns = (0..COLUMNS)
         .map(|column| ParquetSinkColumn {
             name: format!("c{column}"),
             optional: false,
-            physical: 2,
+            physical: if texts { 6 } else { 2 },
             type_length: 0,
-            logical: Logical::None,
+            logical,
         })
         .collect();
     let config = ParquetEncodeConfig {
-        max_row_group_rows: 8192,
+        max_row_group_rows: group_rows,
+        held_bytes: usize::MAX,
         max_row_groups: 64,
         ..ParquetEncodeConfig::default()
+    };
+    let entries: Vec<_> = (0..1000).map(|n| format!("text {n}")).collect();
+    let entries: Vec<_> = entries.iter().map(|text| text.as_bytes()).collect();
+    let dictionary = DictionaryValues {
+        scope: 0,
+        column: 0,
+        entries: DictEntries::byte_arrays(&entries),
     };
     let mut encode = ParquetEncode::open_typed(columns, config).unwrap();
     let mut file = Vec::new();
@@ -43,10 +53,15 @@ fn wide_file() -> Vec<u8> {
         let rows = (ROWS - start).min(8192);
         let mut batch = OwnedWcolBatch::empty();
         for column in 0..COLUMNS {
-            let values = (start..start + rows)
-                .map(|row| (row * COLUMNS + column) as i64)
-                .collect();
-            batch.push_i64_column(column as u32, values, vec![1; rows]);
+            let numbers = (start..start + rows).map(|row| row * COLUMNS + column);
+            let valid = vec![1; rows];
+            if texts {
+                let ids = numbers.map(|number| (number % 1000) as u32).collect();
+                batch.push_dict_id_column(column as u32, ids, valid, dictionary.clone());
+            } else {
+                let values = numbers.map(|number| number as i64).collect();
+                batch.push_i64_column(column as u32, values, valid);
+            }
         }
         batch.set_row_count(rows).unwrap();
         encode.push_rows(&batch).unwrap();
@@ -81,24 +96,35 @@ fn peak_and_floors(exec: &wcol_plan::plan::ExecutionPlan, file: &[u8]) -> (usize
 /// hold about 60 MiB of cells.
 #[test]
 fn a_wide_single_file_export_stays_within_its_floors() {
-    let file = wide_file();
-    for batch_rows in [1024, 32_768] {
-        for sql in ["SELECT * FROM t", "SELECT * FROM t LIMIT 69000"] {
-            let body = format!(
-                r#"{{"host":"native","sources":{{"t":{{"key":"http://x/t.parquet"}}}},"sql":{sql:?},"output":{{"format":"parquet","bucket":"output","prefix":"out/"}}}}"#
-            );
-            let (request, _) = job_sources(&body).unwrap();
-            let footers = [footer(&file)];
-            let plan = plan_job(&request, &footers, 1, batch_rows, None, None, &body).unwrap();
-            let JobPlan::Parquet { exec, .. } = plan else {
-                panic!("{sql}: not a parquet plan");
-            };
-            let (peak, floors) = peak_and_floors(&exec, &file);
-            let name = format!("{sql} in batches of {batch_rows}");
-            assert!(
-                peak as u64 <= floors,
-                "{name}: {peak} bytes past floors of {floors}"
-            );
-        }
+    let plain = wide_file(Logical::None, 8192);
+    let coded = wide_file(Logical::String, ROWS);
+    // (the file, rows a batch, the query, the memory it is planned for: 0 for any)
+    let whole = "SELECT * FROM t";
+    let limited = "SELECT * FROM t LIMIT 69000";
+    for (file, batch_rows, sql, memory) in [
+        (&plain, 1024, whole, 0),
+        (&plain, 1024, whole, 64 << 20),
+        (&plain, 1024, limited, 0),
+        (&plain, 32_768, whole, 0),
+        (&plain, 32_768, limited, 0),
+        (&coded, 1024, whole, 0),
+        (&coded, 1024, whole, 64 << 20),
+        (&coded, 1024, limited, 0),
+    ] {
+        let body = format!(
+            r#"{{"host":"native","memoryBytes":{memory},"sources":{{"t":{{"key":"http://x/t.parquet"}}}},"sql":{sql:?},"output":{{"format":"parquet","bucket":"output","prefix":"out/"}}}}"#
+        );
+        let (request, _) = job_sources(&body).unwrap();
+        let footers = [footer(file)];
+        let plan = plan_job(&request, &footers, 1, batch_rows, None, None, &body).unwrap();
+        let JobPlan::Parquet { exec, .. } = plan else {
+            panic!("{sql}: not a parquet plan");
+        };
+        let (peak, floors) = peak_and_floors(&exec, file);
+        let name = format!("{sql} in batches of {batch_rows}, planned for {memory}");
+        assert!(
+            peak as u64 <= floors,
+            "{name}: {peak} bytes past floors of {floors}"
+        );
     }
 }

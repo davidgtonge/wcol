@@ -16,7 +16,7 @@ use crate::tasks::finalise::json::{push_result_columns, read_result_columns, Res
 use wcol_data::catalog::Logical;
 use wcol_parquet::codec::Codec;
 
-const COORDINATOR_WIRE_VERSION: u8 = 7;
+const COORDINATOR_WIRE_VERSION: u8 = 8;
 
 /// One column of a Parquet file a task writes, in output order.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -34,14 +34,22 @@ pub struct ExportColumn {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ExportFormat {
     pub row_group_rows: u32,
+    /// The encoded bytes a row group gathers before it ends short of its rows. At 0 it ends with
+    /// the first rows encoded.
+    pub row_group_bytes: u32,
+    /// The bytes of rows held before they are encoded.
+    pub held_bytes: u32,
     pub codec: Codec,
 }
 
 impl ExportFormat {
-    /// Row groups of at most `row_group_rows` rows, uncompressed.
+    /// Row groups of at most `row_group_rows` rows, a page a column, uncompressed. Rows past
+    /// 16 MiB end one early.
     pub fn plain(row_group_rows: u32) -> Self {
         Self {
             row_group_rows,
+            row_group_bytes: 0,
+            held_bytes: 16 << 20,
             codec: Codec::Uncompressed,
         }
     }
@@ -63,12 +71,16 @@ pub fn export_sink_columns(columns: &[ExportColumn]) -> Vec<wcol_parquet::Parque
 
 pub(crate) fn push_export_format(out: &mut Vec<u8>, format: ExportFormat) {
     push_u32(out, format.row_group_rows);
+    push_u32(out, format.row_group_bytes);
+    push_u32(out, format.held_bytes);
     push_u32(out, format.codec.code() as u32);
 }
 
 pub(crate) fn read_export_format(bytes: &mut &[u8]) -> Result<ExportFormat, LogicalWireError> {
     Ok(ExportFormat {
         row_group_rows: read_u32(bytes)?,
+        row_group_bytes: read_u32(bytes)?,
+        held_bytes: read_u32(bytes)?,
         codec: Codec::from_code(read_i32(bytes)?).ok_or(LogicalWireError::UnknownTag)?,
     })
 }

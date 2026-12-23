@@ -189,12 +189,11 @@ fn decoded_bytes(slots: Slots) -> Option<usize> {
 /// at most `values` bytes each ([`parquet_sink_bytes`]): it holds its rows until a row group
 /// is full, which the merge's table does not bound.
 fn merge_sink_bytes(program: &FinaliseProgram, values: usize) -> Option<usize> {
-    let parquet = |step: &CoordinatorStep| matches!(step, CoordinatorStep::Parquet { .. });
-    if program.steps.iter().any(parquet) {
-        parquet_sink_bytes(values)
-    } else {
-        Some(0)
-    }
+    let parquet = program.steps.iter().find_map(|step| match step {
+        CoordinatorStep::Parquet { format, .. } => Some(*format),
+        _ => None,
+    });
+    parquet.map_or(Some(0), |format| parquet_sink_bytes(format, values))
 }
 
 /// What a stream's or rows' sink holds past [`SINK_BYTES`]: a Parquet sink's held rows, given
@@ -205,8 +204,8 @@ fn sink_held_bytes(program: &FinaliseProgram, slots: Slots) -> Option<usize> {
         .steps
         .iter()
         .try_fold(0usize, |bytes, step| match step {
-            CoordinatorStep::Parquet { .. } => {
-                bytes.checked_add(parquet_sink_bytes(decoded_bytes(slots)?)?)
+            CoordinatorStep::Parquet { format, .. } => {
+                bytes.checked_add(parquet_sink_bytes(*format, decoded_bytes(slots)?)?)
             }
             #[cfg(feature = "coordinator")]
             CoordinatorStep::Json { .. } => {

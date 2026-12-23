@@ -206,6 +206,7 @@ wcol hits.parquet "SELECT * FROM t" --table t --output by-region --partition-by 
 - `--partition-by COLUMN,...`, `--target-file-bytes N` (a folder only) and `--target-row-group-rows N` are `partitionBy`, `targetFileBytes` and `targetRowGroupRows`. Without `--target-file-bytes` every scan writes, up to one for each thread.
 - Nothing is replaced: an export to a name that exists fails, and so does one into a folder that does not. The name appears once every file is whole, so a folder needs no manifest and has none.
 - Pages are compressed with Snappy. Files written on Workers are not compressed.
+- A row group has at most 122,880 rows, or `--target-row-group-rows`, and ends sooner once it holds 16 MiB, or an eighth of `--memory` if that is less, down to 2 MiB. Its columns may have several pages each. With `--partition-by`, a row group is what a file's open share of the 16 MiB budget held, as on Workers.
 - Nothing prints to stdout. The rows, bytes and files written follow the time on stderr.
 
 ### `CREATE MODEL`

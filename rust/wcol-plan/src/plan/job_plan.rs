@@ -323,10 +323,7 @@ fn plan_steps(
             let sql = export_sql(sql, &source.table);
             // A top-k a JSON answer reads late is exported from the same two graphs. A
             // partitioned export of a top-k is refused below, as one pass refuses it.
-            let format = ExportFormat {
-                row_group_rows: *target_row_group_rows,
-                codec: export_codec(config.cross_slot),
-            };
+            let format = export_format(*target_row_group_rows, !partition_by.is_empty(), &config);
             let late = (partition_by.is_empty()).then_some(LateOutput::Parquet(format));
             let next = next_graph(&sql, &mut sources, steps, batch_rows, &config, late)?;
             let step = |exec, columns, group_bytes| JobPlan::StepParquet {
@@ -910,12 +907,29 @@ pub fn plan_job_wire(input: &[u8]) -> WcolResult<Vec<u8>> {
     )?))
 }
 
-/// What a job's exported files are compressed with. The native host writes them to a disk, where
-/// Snappy makes ClickBench's hits six times smaller; on Workers they stay as they were, plain.
-fn export_codec(cross_slot: CrossSlot) -> Codec {
-    match cross_slot {
-        CrossSlot::Thread => Codec::Snappy,
-        CrossSlot::DoRpcWcs | CrossSlot::DoFetchWcs => Codec::Uncompressed,
+/// How a job writes its files. On Workers they stay as they were. The native host writes them to a
+/// disk, where Snappy makes ClickBench's hits a third of the size or less, and in fewer row groups:
+/// the file's footer grows by each of them, and is held until the end. A row group gathers there,
+/// in pages of the rows held, up to an eighth of the memory. A partitioned export's scan has
+/// several files open, so theirs end with each write.
+fn export_format(rows: u32, partitioned: bool, config: &PhysicalPlannerConfig) -> ExportFormat {
+    let plain = ExportFormat::plain(rows);
+    match config.cross_slot {
+        CrossSlot::DoRpcWcs | CrossSlot::DoFetchWcs => plain,
+        CrossSlot::Thread if partitioned => ExportFormat {
+            codec: Codec::Snappy,
+            ..plain
+        },
+        CrossSlot::Thread => {
+            let share = config.memory.unwrap_or(usize::MAX) / 8;
+            let row_group_bytes = share.clamp(2 << 20, 16 << 20) as u32;
+            ExportFormat {
+                row_group_rows: rows,
+                row_group_bytes,
+                held_bytes: row_group_bytes / 4,
+                codec: Codec::Snappy,
+            }
+        }
     }
 }
 
@@ -1083,14 +1097,30 @@ mod tests {
 
     /// Workers' files stay as they are, uncompressed.
     #[test]
-    fn only_a_native_hosts_export_is_compressed() {
-        let codec = |body: &str| {
+    fn only_a_native_hosts_export_is_compressed_and_gathers_its_row_groups() {
+        let format = |body: &str, partitioned| {
             let mut config = PhysicalPlannerConfig::default();
             apply_planner_hints(&mut config, body).unwrap();
-            export_codec(config.cross_slot)
+            export_format(1000, partitioned, &config)
         };
-        assert_eq!(codec(r#"{"host":"native"}"#), Codec::Snappy);
-        assert_eq!(codec("{}"), Codec::Uncompressed);
+        let plain = ExportFormat::plain(1000);
+        assert_eq!(format("{}", false), plain);
+        assert_eq!(format(r#"{"memoryBytes":67108864}"#, false), plain);
+        let gathered = |memory: &str| {
+            let format = format(memory, false);
+            assert_eq!((format.row_group_rows, format.codec), (1000, Codec::Snappy));
+            (format.row_group_bytes >> 20, format.held_bytes >> 20)
+        };
+        assert_eq!(gathered(r#"{"host":"native"}"#), (16, 4));
+        assert_eq!(
+            gathered(r#"{"host":"native","memoryBytes":67108864}"#),
+            (8, 2)
+        );
+        let snappy = ExportFormat {
+            codec: Codec::Snappy,
+            ..plain
+        };
+        assert_eq!(format(r#"{"host":"native"}"#, true), snappy);
     }
 
     #[test]

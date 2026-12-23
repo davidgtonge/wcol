@@ -27,9 +27,10 @@ use crate::native_job::{footer, job_body, run_graph, run_steps, sinks};
 use crate::run_native::{run_native, Executor, Source};
 use split::SplitFiles;
 
-/// Rows of a scan's batches, a quarter of a JSON job's: a scan that writes Parquet holds six
-/// batches' room from the start (`parquet_sink_bytes`). One thread exports ClickBench's 105
-/// columns within 320 MiB, not 768, and in 2% fewer instructions.
+/// Rows of a scan's batches, a quarter of a JSON job's: a scan that writes Parquet holds five
+/// batches' room from the start (`parquet_sink_bytes`), so they decide how little memory a wide
+/// export runs in. One thread exports ClickBench's 105 columns from Parquet within 320 MiB, most
+/// of it the reader's.
 pub const BATCH_ROWS: u32 = 8192;
 
 /// Where an export goes: a name that nothing has yet.
@@ -38,6 +39,10 @@ pub enum Target {
     File(PathBuf),
     Folder(PathBuf),
 }
+
+/// The rows a row group has at most without `target_row_group_rows`: as DuckDB's, which reads a
+/// file a row group to a thread.
+const ROW_GROUP_ROWS: u32 = 122_880;
 
 /// The options of a job's `parquet` output, by its names for them.
 #[derive(Clone, Debug, Default)]
@@ -70,7 +75,7 @@ pub fn parquet_body(
         "layout": layout,
         "partitionBy": options.partition_by,
         "targetFileBytes": options.target_file_bytes.unwrap_or(1),
-        "targetRowGroupRows": options.target_row_group_rows,
+        "targetRowGroupRows": options.target_row_group_rows.unwrap_or(ROW_GROUP_ROWS),
     });
     job_body(table, sql, output, memory, hints)
 }

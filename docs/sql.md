@@ -27,8 +27,18 @@ Refused:
 
 ## Set operations, `WITH` and nested queries
 
-- Runs: `UNION`, `UNION ALL`, `INTERSECT` and `EXCEPT` of at most 32 queries, an integer beside a float as a float; and `WITH` queries and queries in `FROM`, at most 16 with the subqueries.
-- Refused: two other types in one column; `INTERSECT ALL`, `EXCEPT ALL` and `BY NAME`; `SELECT *` of the table but in `UNION ALL`; `WITH RECURSIVE` and `AS MATERIALIZED`; a `SELECT` without `FROM`, unless each item is a subquery's value.
+Runs:
+
+- `UNION`, `UNION ALL`, `INTERSECT` and `EXCEPT` of at most 32 queries. A column may hold an integer in one and a float in another, and is then a float.
+- `WITH` queries and queries in `FROM`: at most 16, counting subqueries.
+
+Refused:
+
+- Any other two types in one column.
+- `INTERSECT ALL`, `EXCEPT ALL` and `BY NAME`.
+- `SELECT *` of the table, but in `UNION ALL`.
+- `WITH RECURSIVE` and `AS MATERIALIZED`.
+- A `SELECT` without `FROM`, unless each item is a subquery's value.
 
 ## Subqueries
 
@@ -52,13 +62,38 @@ Refused:
 
 ## Window functions
 
-- Runs: `ROW_NUMBER`, `RANK`, `DENSE_RANK`, `LAG`, `LEAD`, `FIRST_VALUE`, `LAST_VALUE`, `COUNT`, `SUM`, `AVG`, `MIN` and `MAX`, also within expressions and over aggregates, `RANK() OVER (ORDER BY COUNT(*) DESC)`; any `ROWS` frame, and a `RANGE` frame from the partition's start to the current row or the partition's end.
-- Refused: `NTILE`, `NTH_VALUE`, `PERCENT_RANK` and `CUME_DIST`; `LAG`, `LEAD`, `FIRST_VALUE`, `LAST_VALUE`, `MIN` and `MAX` of a text; `SUM` and `AVG` of a `DECIMAL`; `DISTINCT`, `FILTER`, `IGNORE NULLS`, `GROUPS`, other `RANGE` frames and the `WINDOW` clause; `QUALIFY`, or a window in `WHERE`. For the last two, compute the window in a query in `FROM` and filter outside.
+Runs:
+
+- `ROW_NUMBER`, `RANK`, `DENSE_RANK`, `LAG`, `LEAD`, `FIRST_VALUE`, `LAST_VALUE`, `COUNT`, `SUM`, `AVG`, `MIN` and `MAX`.
+- All of these within an expression, and over aggregates: `RANK() OVER (ORDER BY COUNT(*) DESC)`.
+- Any `ROWS` frame, and a `RANGE` frame from the partition's start to the current row or the partition's end.
+
+Refused:
+
+- `NTILE`, `NTH_VALUE`, `PERCENT_RANK` and `CUME_DIST`.
+- `LAG`, `LEAD`, `FIRST_VALUE`, `LAST_VALUE`, `MIN` and `MAX` of a text; `SUM` and `AVG` of a `DECIMAL`.
+- `DISTINCT`, `FILTER`, `IGNORE NULLS`, `GROUPS`, other `RANGE` frames and the `WINDOW` clause.
+- `QUALIFY`, or a window in `WHERE`: compute the window in a query in `FROM`, and filter outside it.
 
 ## Aggregates, `ORDER BY` and `LIMIT`
 
-- Runs: any number of `COUNT`, `SUM`, `AVG`, `MIN`, `MAX`, `COUNT(DISTINCT x)` (in the browser, of one column a query) and, of numbers, `APPROX_COUNT_DISTINCT`; `GROUP BY` and `ORDER BY` of columns, expressions, aliases and positions; `HAVING`, `SELECT DISTINCT`, `LIMIT` and `OFFSET`. NULLs sort last, with `DESC` too. Rows that `ORDER BY` leaves tied come in any order.
-- Refused: every other aggregate, such as `MEDIAN`, `STDDEV`, `ANY_VALUE`, `ARG_MAX` and `STRING_AGG`; `SUM(DISTINCT x)`, `AVG(DISTINCT x)` and `COUNT(DISTINCT (a, b))`; `FILTER (WHERE …)`, for which write `COUNT(CASE WHEN … THEN 1 END)`; `GROUP BY ALL`, `ROLLUP`, `CUBE`, `GROUPING SETS` and `DISTINCT ON`; `HAVING` without `GROUP BY`; `NULLS FIRST`, `NULLS LAST` and `ORDER BY ALL`; a position after a `*`.
+Runs:
+
+- Any number of `COUNT`, `SUM`, `AVG`, `MIN`, `MAX` and `COUNT(DISTINCT x)`, and, of numbers, `APPROX_COUNT_DISTINCT`. In the browser, `COUNT(DISTINCT x)` of one column a query.
+- `GROUP BY` and `ORDER BY` of columns, expressions, aliases and positions.
+- `HAVING`, `SELECT DISTINCT`, `LIMIT` and `OFFSET`.
+
+NULLs sort last, with `DESC` too. Rows that `ORDER BY` leaves tied come in any order.
+
+Refused:
+
+- Every other aggregate, such as `MEDIAN`, `STDDEV`, `ANY_VALUE`, `ARG_MAX` and `STRING_AGG`.
+- `SUM(DISTINCT x)`, `AVG(DISTINCT x)` and `COUNT(DISTINCT (a, b))`.
+- `FILTER (WHERE …)`: write `COUNT(CASE WHEN … THEN 1 END)`.
+- `GROUP BY ALL`, `ROLLUP`, `CUBE`, `GROUPING SETS` and `DISTINCT ON`.
+- `HAVING` without `GROUP BY`.
+- `NULLS FIRST`, `NULLS LAST` and `ORDER BY ALL`.
+- A position after a `*`.
 
 `WHERE` reads the table's columns, not the aliases of `SELECT`. Where an alias and a column share a name, `ORDER BY` of the name alone and `HAVING` outside an aggregate read the alias, unless the query groups by that column. Everything else reads the column.
 
@@ -89,23 +124,44 @@ A query reads each column as its Parquet file declares it. WCOL reads flat colum
 
 | Logical type | Physical types | Printed |
 |---|---|---|
-| none; a signed INT of any width; an unsigned INT(8) or INT(16) | BOOLEAN, INT32, INT64, FLOAT, DOUBLE | a number, an integer past ±(2^53 − 1) as a string |
-| an unsigned INT(32) or INT(64) whose row groups' statistics show every value below 2^31 or 2^63 | INT32, INT64 | a number, as above |
+| none, or an integer of any width ([unsigned ones](#columns-it-cannot-read) with a limit) | BOOLEAN, INT32, INT64, FLOAT, DOUBLE | a number; a whole number past ±(2⁵³ − 1) as text |
 | none, STRING, ENUM, JSON | BYTE_ARRAY | text |
 | DATE | INT32 | `"2020-01-02"` |
-| TIME (MILLIS in INT32; MICROS or NANOS in INT64) | INT32, INT64 | `"12:30:00.5"`, trailing zeros dropped; isAdjustedToUTC, `"12:30:00.5+00"` |
-| TIMESTAMP (MILLIS, MICROS or NANOS); a column [declared](command.md#dates-kept-as-numbers) `TIMESTAMP_S` | INT64 | `"2020-01-02 12:30:00.5"`; isAdjustedToUTC in UTC, `"2020-01-02 12:30:00.5+00"` |
-| DECIMAL of up to 18 digits | INT32, INT64 | a number, `1.15`; a string past ±(2^53 − 1) unscaled |
+| TIME (MILLIS in INT32; MICROS or NANOS in INT64) | INT32, INT64 | `"12:30:00.5"`, or `"12:30:00.5+00"` in UTC |
+| TIMESTAMP (MILLIS, MICROS or NANOS); a column [declared](command.md#dates-kept-as-numbers) `TIMESTAMP_S` | INT64 | `"2020-01-02 12:30:00.5"`, or `"2020-01-02 12:30:00.5+00"` in UTC |
+| DECIMAL of up to 18 digits | INT32, INT64 | a number, `1.15`; one of more than about 15 digits as text |
 | UUID | FIXED_LEN_BYTE_ARRAY(16) | `"cfcd2084-95d5-65ef-66e7-dff9f98764da"` |
 
-These print as DuckDB casts them to text, and a DECIMAL as DuckDB's JSON prints it: a year before 1 as `"0001-12-31 (BC)"`. A TIME or TIMESTAMP that only a legacy converted type annotates prints without `+00`, as DuckDB reads it. A TIME outside a day fails the query as bad input.
+"In UTC" is what Parquet calls `isAdjustedToUTC`. Dates and times print as DuckDB writes them: a year before 1 is `"0001-12-31 (BC)"`, and zeros at the end of a second are left out. Times from older files, which have only Parquet's legacy "converted type", print without `+00`. A `TIME` outside a day is an error.
 
-- A literal compared with a typed column is read as its type: `'2020-01-02'` for a DATE; `'12:30:00.5'` for a TIME; `'2020-01-02 12:30:00.5'` or `'2020-01-02T12:30:00.5'` for a TIMESTAMP, with an offset (`Z`, `+01`, `-05:30`) only for one adjusted to UTC, in which no offset means UTC; a number for a DECIMAL. One between two stored values compares exactly: `dec = 1.155` on a DECIMAL(4, 2) matches no row, `dec > 1.155` the rows above 1.15. A literal of another type is an error.
-- `TRUE` and `FALSE` are the 1 and 0 a BOOLEAN column holds, in a condition or a comparison. A number is a condition, true where it is not 0, so `WHERE b`, `NOT b` and `CASE WHEN b` read a BOOLEAN; a text is not.
-- `TIMESTAMP '2020-01-02 03:04:05'` and `CAST('…' AS TIMESTAMP)` compare with a local TIMESTAMP or a DATE, and `TIMESTAMPTZ '…'` with an instant; none is a value to select. Of a time in text, digits past a microsecond are dropped, as DuckDB drops them, but beside a column of nanoseconds.
-- `DATE '2020-01-02'` and `CAST('2020-01-02' AS DATE)` are a DATE, any time in the text left off; another form of a date in text is an error, and so is a cast of a text column to a DATE.
-- MIN, MAX, COUNT, COUNT(DISTINCT), GROUP BY and ORDER BY take any of them; SUM and AVG a DECIMAL, its AVG computed in a double. Arithmetic, other functions, `LIKE`, SUM or AVG of another typed column, and comparing a UUID with a literal are errors.
-- `EXTRACT(YEAR|QUARTER|MONTH|WEEK|DAY|DOW|ISODOW|DOY|HOUR|MINUTE|SECOND FROM x)` of a DATE or TIMESTAMP is an integer (a DATE's time 0, a second whole, a week ISO 8601's), its `EPOCH` a DOUBLE of seconds, and `DATE_TRUNC('year'|...|'second', x)` a TIMESTAMP in the same unit, or in seconds of a DATE, as DuckDB's are. `CAST(x AS DATE)` of a TIMESTAMP without a time zone is its day. Other fields, and either of a TIME, are errors.
-- [Written to Parquet](transform.md), a DATE stays a DATE. Writing another typed column, or training a [model](job-api.md#create-model) on one, is an error. A CTE or query in `FROM` may hold any of them but the average of a DECIMAL: its readers know the types its columns have.
+### Comparing
 
-A query that reads any other column (another logical type, such as INTERVAL, FLOAT16, or a DECIMAL wider than 18 digits or in a FIXED_LEN_BYTE_ARRAY; a nested column; an unsigned integer its statistics do not prove) fails before it starts, and names the column and its type, even where the file's statistics alone would answer it. A column the query does not read may be of any type. A `'YYYY-MM-DD'` literal compared with a plain integer column means days since 1970-01-01.
+- A text in quotes is read as the type of the column next to it: `'2020-01-02'` for a `DATE`, `'12:30:00.5'` for a `TIME`, and `'2020-01-02 12:30:00.5'` or `'2020-01-02T12:30:00.5'` for a `TIMESTAMP`. Any other form is an error.
+- For a `TIMESTAMP` in UTC, the text may end in an offset (`Z`, `+01` or `-05:30`). Without one, it means UTC.
+- `DATE '2020-01-02'` and `CAST('2020-01-02' AS DATE)` are a `DATE`. A time in the text is left out.
+- `TIMESTAMP '2020-01-02 03:04:05'` and `CAST('…' AS TIMESTAMP)` compare with a `DATE`, or with a `TIMESTAMP` that is not in UTC. `TIMESTAMPTZ '…'` compares with one in UTC. None of them can be a column of the answer.
+- Digits past a microsecond are dropped, as in DuckDB, except next to a column of nanoseconds.
+- A column of plain whole numbers next to `'2020-01-02'` is read as days since 1970.
+- A `DECIMAL` compares exactly: `dec = 1.155` on a `DECIMAL(4, 2)` matches no row, and `dec > 1.155` matches the rows above 1.15.
+- `TRUE` and `FALSE` are the numbers 1 and 0, which a `BOOLEAN` column holds. In a condition any number but 0 is true, so `WHERE b` and `NOT b` work. A text is not a condition.
+- A `UUID` cannot be compared with a text.
+
+### Computing
+
+- `MIN`, `MAX`, `COUNT`, `COUNT(DISTINCT x)`, `GROUP BY` and `ORDER BY` take every type.
+- `SUM` and `AVG` take numbers and `DECIMAL`. The `AVG` of a `DECIMAL` is a float.
+- `EXTRACT` takes the `YEAR`, `QUARTER`, `MONTH`, `WEEK`, `DAY`, `DOW`, `ISODOW`, `DOY`, `HOUR`, `MINUTE` or `SECOND` of a `DATE` or `TIMESTAMP`, as a whole number. Weeks are those of ISO 8601. `EPOCH` is a float, in seconds.
+- `DATE_TRUNC` of a `DATE` or `TIMESTAMP`, from `'year'` to `'second'`, is a `TIMESTAMP`.
+- `CAST(x AS DATE)` of a `TIMESTAMP` that is not in UTC is its day. A text column cannot be cast to a `DATE`.
+- Arithmetic, `LIKE` and other functions of a date, time, `DECIMAL` or `UUID` are errors.
+- A query in `FROM` or `WITH` may hold every type, but not the average of a `DECIMAL`.
+- [Written to Parquet](transform.md), a `DATE` stays a `DATE`. Other dates and times, `DECIMAL` and `UUID` cannot be written, and a [model](job-api.md#create-model) cannot be trained on them.
+
+### Columns it cannot read
+
+- Nested columns.
+- `INTERVAL`, `FLOAT16` and INT96 timestamps.
+- `DECIMAL` of more than 18 digits, or stored as FIXED_LEN_BYTE_ARRAY.
+- Unsigned integers of 32 or 64 bits, unless the file's statistics show that all values are below 2³¹ or 2⁶³.
+
+A query that reads one fails before it starts, and names the column and its type. A column that the query does not read may be of any type.

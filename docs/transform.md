@@ -4,25 +4,25 @@ A query's answer can be Parquet files in place of JSON. So you can filter, resha
 
 Today only Cloudflare writes Parquet. On your machine and in the browser, the answer is always JSON.
 
-These examples use the address and token from [the Cloudflare API](job-api.md), and a bucket called `my-bucket`. This one counts views and users for each region:
+These examples use the address and token from [the Cloudflare API](job-api.md), and a bucket called `my-bucket`. This one counts the users of each region:
 
 ```sh
 curl -s "$WCOL_URL/jobs" -H "Authorization: Bearer $WCOL_API_TOKEN" -d '{
-  "jobId": "by-region",
+  "jobId": "totals",
   "sources": { "hits": { "bucket": "output", "key": "hits.parquet" } },
-  "sql": "SELECT RegionID, COUNT(*) AS views, COUNT(DISTINCT UserID) AS users FROM hits GROUP BY RegionID",
-  "output": { "format": "parquet", "bucket": "output", "prefix": "exports/by-region/" }
+  "sql": "SELECT RegionID, COUNT(DISTINCT UserID) AS users FROM hits GROUP BY RegionID",
+  "output": { "format": "parquet", "bucket": "output", "prefix": "exports/totals/" }
 }'
 ```
 
 ```json
-{"jobId":"by-region","kind":"parquet","state":"accepted"}
+{"jobId":"totals","kind":"parquet","state":"accepted"}
 ```
 
 The job goes on after the request returns. Ask until it is done:
 
 ```sh
-until curl -s "$WCOL_URL/jobs/by-region" -H "Authorization: Bearer $WCOL_API_TOKEN" |
+until curl -s "$WCOL_URL/jobs/totals" -H "Authorization: Bearer $WCOL_API_TOKEN" |
   jq -ce '{state, error, outputObjects} | select(.state == "completed" or .state == "failed")'
 do sleep 1; done
 ```
@@ -36,7 +36,7 @@ do sleep 1; done
 The files are not under your `prefix`. What is there is one small file, `_manifest.json`, which lists them:
 
 ```sh
-npx wrangler r2 object get my-bucket/exports/by-region/_manifest.json --pipe --remote |
+npx wrangler r2 object get my-bucket/exports/totals/_manifest.json --pipe --remote |
   jq '{layout, parts: [.parts[] | {objectKey, bytes}]}'
 ```
 
@@ -45,8 +45,8 @@ npx wrangler r2 object get my-bucket/exports/by-region/_manifest.json --pipe --r
   "layout": "partitioned",
   "parts": [
     {
-      "objectKey": "_jobs/by-region/2200000000000000/1/part.parquet",
-      "bytes": 15444
+      "objectKey": "_jobs/totals/1200000000000000/1/part.parquet",
+      "bytes": 9313
     }
   ]
 }
@@ -62,17 +62,17 @@ WCOL writes the manifest last, when every file is complete. So if the manifest i
 Pass the files in the manifest to the next query as its source:
 
 ```sh
-KEYS=$(npx wrangler r2 object get my-bucket/exports/by-region/_manifest.json --pipe --remote |
+KEYS=$(npx wrangler r2 object get my-bucket/exports/totals/_manifest.json --pipe --remote |
   jq -c '[.parts[].objectKey]')
 curl -s "$WCOL_URL/jobs" -H "Authorization: Bearer $WCOL_API_TOKEN" -d '{
   "sources": { "regions": { "bucket": "output", "keys": '"$KEYS"' } },
-  "sql": "SELECT RegionID, views, users FROM regions WHERE users > 1000 ORDER BY users DESC",
+  "sql": "SELECT RegionID, users FROM regions ORDER BY users DESC LIMIT 3",
   "output": { "format": "json" }
 }' | jq -c '{columns, rows}'
 ```
 
 ```json
-{"columns":["RegionID","views","users"],"rows":[[229,235008,13529],[2,89540,5575],[208,17519,1375],[1,21015,1055]]}
+{"columns":["RegionID","users"],"rows":[[229,13529],[2,5575],[208,1375]]}
 ```
 
 Other programs can read them too. They are ordinary Parquet files.
@@ -88,10 +88,8 @@ Other programs can read them too. They are ordinary Parquet files.
 To decide yourself, add one of these to `output`:
 
 - `"layout": "single-file"` writes one file, whatever the query.
-- `"layout": "partitioned"` writes several.
+- `"layout": "partitioned"` lets it write several.
 - `"targetFileBytes"` is the size to aim for, 512 MiB unless set. It is not a limit: files can come out smaller or larger.
-
-Without `sql`, a job copies every row and column. With several files in `keys` and `"layout": "single-file"`, that joins small files into one.
 
 ## Sorted files
 
@@ -99,27 +97,61 @@ With `ORDER BY`, the rows in the file are in order. For a large result, add `"la
 
 ```sh
 curl -s "$WCOL_URL/jobs" -H "Authorization: Bearer $WCOL_API_TOKEN" -d '{
-  "jobId": "by-time",
+  "jobId": "sorted",
   "sources": { "hits": { "bucket": "output", "key": "hits.parquet" } },
   "sql": "SELECT EventTime, UserID, URL FROM hits ORDER BY EventTime",
-  "output": { "format": "parquet", "bucket": "output", "prefix": "exports/by-time/", "layout": "partitioned" }
+  "output": { "format": "parquet", "bucket": "output", "prefix": "exports/sorted/",
+    "layout": "partitioned" }
 }'
 ```
 
 ```json
-{"jobId":"by-time","kind":"parquet","state":"accepted"}
+{"jobId":"sorted","kind":"parquet","state":"accepted"}
 ```
 
 ```sh
-until npx wrangler r2 object get my-bucket/exports/by-time/_manifest.json --pipe --remote 2>/dev/null |
-  jq -ce '.parts[] | {objectKey, bytes}'
+until npx wrangler r2 object get my-bucket/exports/sorted/_manifest.json --pipe --remote \
+  2>/dev/null | jq -ce '.parts[] | {objectKey, bytes}'
 do sleep 1; done
 ```
 
 ```json
-{"objectKey":"_jobs/by-time/0200000000000000/1/part.parquet","bytes":25519761}
-{"objectKey":"_jobs/by-time/0300000000000000/1/part.parquet","bytes":22719215}
+{"objectKey":"_jobs/sorted/0200000000000000/1/part.parquet","bytes":25519761}
+{"objectKey":"_jobs/sorted/0300000000000000/1/part.parquet","bytes":22719215}
 ```
+
+## Join small files
+
+Without `sql`, a job copies every row and column. Give it several files and `"layout": "single-file"`, and they become one. This joins the two files from above:
+
+```sh
+KEYS=$(npx wrangler r2 object get my-bucket/exports/sorted/_manifest.json --pipe --remote |
+  jq -c '[.parts[].objectKey]')
+curl -s "$WCOL_URL/jobs" -H "Authorization: Bearer $WCOL_API_TOKEN" -d '{
+  "jobId": "joined",
+  "sources": { "hits": { "bucket": "output", "keys": '"$KEYS"' } },
+  "output": { "format": "parquet", "bucket": "output", "prefix": "exports/joined/",
+    "layout": "single-file", "targetFileBytes": 1 }
+}'
+```
+
+```json
+{"jobId":"joined","kind":"parquet","state":"accepted"}
+```
+
+```sh
+until npx wrangler r2 object get my-bucket/exports/joined/_manifest.json --pipe --remote \
+  2>/dev/null | jq -ce '.parts[] | {objectKey, bytes}'
+do sleep 1; done
+```
+
+```json
+{"objectKey":"_jobs/joined/finalizer/1/result.parquet","bytes":48237744}
+```
+
+`"targetFileBytes": 1` is there because each source file needs a scan of its own, and WCOL starts fewer scans when it expects little output. Without it, small files can be refused with `the table has more objects than scan nodes`. Any Parquet job that reads several small files needs it, with `sql` or without.
+
+[One job](job-api.md#limits) reads at most 32 files.
 
 ## A folder for each value
 
@@ -131,7 +163,8 @@ curl -s "$WCOL_URL/jobs" -H "Authorization: Bearer $WCOL_API_TOKEN" -d '{
   "maxNodes": 1,
   "sources": { "hits": { "bucket": "output", "key": "hits.parquet" } },
   "sql": "SELECT RegionID, UserID, EventTime FROM hits WHERE RegionID IN (1, 2, 229)",
-  "output": { "format": "parquet", "bucket": "output", "prefix": "exports/split/", "partitionBy": ["RegionID"] }
+  "output": { "format": "parquet", "bucket": "output", "prefix": "exports/split/",
+    "partitionBy": ["RegionID"] }
 }'
 ```
 
@@ -140,8 +173,8 @@ curl -s "$WCOL_URL/jobs" -H "Authorization: Bearer $WCOL_API_TOKEN" -d '{
 ```
 
 ```sh
-until npx wrangler r2 object get my-bucket/exports/split/_manifest.json --pipe --remote 2>/dev/null |
-  jq -ce '.parts[] | {objectKey, rows}'
+until npx wrangler r2 object get my-bucket/exports/split/_manifest.json --pipe --remote \
+  2>/dev/null | jq -ce '.parts[] | {objectKey, rows}'
 do sleep 1; done
 ```
 

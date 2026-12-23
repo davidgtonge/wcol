@@ -219,7 +219,7 @@ Some things have no other way to write them yet: medians and percentiles, `STDDE
 In three places the answer is not DuckDB's:
 
 - A number with a point, such as `0.35`, is a float. DuckDB makes it an exact decimal. So `x * 0.35 = 1.05` is false for `x = 3`, where DuckDB finds it true. Compare with a range instead. For the same reason WCOL refuses `ROUND(x * 0.35)`, and runs `ROUND(CAST(x AS DOUBLE) * 0.35)`. A `DECIMAL` column does compare exactly.
-- Next to such a number, as in `UserID + 0.5`, a whole number past 2^53 loses its last digits. DuckDB keeps them.
+- Next to such a number, as in `UserID + 0.5`, a whole number past 2⁵³ loses its last digits. DuckDB keeps them.
 - A whole number `% 0` is `NULL`. DuckDB stops the query with an error.
 
 Rows that `ORDER BY` leaves tied can come in any order, in both.

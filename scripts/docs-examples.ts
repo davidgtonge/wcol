@@ -55,7 +55,7 @@ export function table(json: string): string {
 
 const outputOf = (command: string, args: readonly string[], env: NodeJS.ProcessEnv): Promise<Output> =>
   new Promise((resolve) => {
-    execFile(command, args, { cwd: DATA, env }, (error, stdout, stderr) => resolve(error ? { ok: false, text: stderr } : { ok: true, text: stdout }));
+    execFile(command, args, { cwd: DATA, env, timeout: 60_000 }, (error, stdout, stderr) => resolve(error ? { ok: false, text: stderr } : { ok: true, text: stdout }));
   });
 
 /** What the wrangler file sets for the coordinator. */

@@ -141,7 +141,7 @@ Each attempt writes its files under names of its own. A result counts only once 
 
 ## Stop a job
 
-There is no request to cancel one job politely. The secret `WCOL_SHUTDOWN_SECRET`, if you set one, allows a hard stop: it ends the job at once, and WCOL forgets it.
+A job cannot be paused or cancelled gently. It can be stopped hard: it ends at once, and WCOL forgets it. This needs a second secret, `WCOL_SHUTDOWN_SECRET`, which you set [as you set the token](deploy.md#4-set-a-token):
 
 ```sh
 curl -s "$WCOL_URL/admin/shutdown" -H "x-wcol-shutdown: $WCOL_SHUTDOWN_SECRET" \
@@ -197,6 +197,7 @@ curl -s "$WCOL_URL/jobs" -H "Authorization: Bearer $WCOL_API_TOKEN" -d '{
 
 - A JSON answer stops at 1000 rows and says `"truncated": true`. Set `"rowCap"` in `output` for more, or to `0` for all.
 - A JSON answer can be 1 MiB. Ask for [Parquet](transform.md) if yours is larger.
+- A job reads at most 32 files, because each needs a scan of its own.
 - A name of a file in the bucket can have letters, digits and `. _ = % - /`, and no spaces.
 - Finished jobs are not removed. Their records stay until you delete them.
 

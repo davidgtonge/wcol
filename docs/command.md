@@ -47,7 +47,7 @@ When the query is done, the time and the number of tasks go to standard error, a
 
 Most values look as you would expect. A few need care:
 
-- A whole number past 2^53 is text, because many JSON readers would round it. IDs are often this large.
+- A whole number past 2⁵³ is text, because many JSON readers would round it. IDs are often this large.
 - Dates and times are text, as in `"2013-07-15"`.
 - `NULL` is `null`. The floats that JSON has no number for are text, such as `"Infinity"`.
 

@@ -1,9 +1,12 @@
 /* The Docs pages (docs.ts). */
 pre { border-radius: 6px; }
 :not(.snippet) > pre { margin: 0 0 1rem; }
+.snippet + pre { margin-top: -0.6rem; } /* what the commands print, close under them */
+@media (min-width: 52rem) { :not(.snippet) > pre { margin-inline: -2rem; } } /* as wide as they are */
 ol { margin: 0 0 1rem; padding-left: 1.25rem; }
-li { margin-bottom: 0.25rem; }
+li:not(#contents *) { margin-bottom: 0.25rem; }
 [align="right"] { text-align: right; }
+td code { overflow-wrap: break-word; } /* a column is as wide as its longest word */
 
 /* A query's answer, under the query. */
 .snippet + .scroll table { width: auto; }

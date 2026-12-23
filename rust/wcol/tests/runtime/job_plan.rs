@@ -426,10 +426,10 @@ fn aggregate_export_is_written_by_the_finalizer() {
     );
 }
 
-/// An export of distinct counts beside other aggregates, and alone, writes a shard for each
-/// partition of the groups, each group whole and in one shard, and shards without rows where the
-/// filter keeps none. With a HAVING, which the finalisers apply, it writes shards of many groups,
-/// each those its partition keeps, and one file of few.
+/// An export of distinct counts beside other aggregates, and alone, writes one file of few
+/// groups, whose values are spread over the partitions, and none of its rows where the filter
+/// keeps none. Of many groups it writes a shard for each partition, each group whole and in one
+/// shard; with a HAVING, which the finalisers apply, those each partition keeps.
 #[test]
 fn an_export_of_distinct_counts_writes_each_partitions_groups() {
     use serde_json::Value;
@@ -443,11 +443,11 @@ fn an_export_of_distinct_counts_writes_each_partitions_groups() {
     let every = "SELECT d, COUNT(*) AS n, COUNT(DISTINCT p) AS u, SUM(p) AS s FROM t";
     let alone = "SELECT d, COUNT(DISTINCT d) AS n, COUNT(DISTINCT p) AS u, 0 AS s FROM t";
     let users = "SELECT UserID AS d, COUNT(*) AS n, COUNT(DISTINCT URLHash) AS u, \
-                   SUM(OS) AS s FROM t GROUP BY UserID";
+                   SUM(OS) AS s FROM t";
     for (file, sql, files, kept) in [
-        (&nulls, format!("{every} GROUP BY d"), 4, 51),
-        (&nulls, format!("{alone} GROUP BY d"), 4, 51),
-        (&nulls, format!("{every} WHERE d < 0 GROUP BY d"), 4, 0),
+        (&nulls, format!("{every} GROUP BY d"), 1, 51),
+        (&nulls, format!("{alone} GROUP BY d"), 1, 51),
+        (&nulls, format!("{every} WHERE d < 0 GROUP BY d"), 1, 0),
         (
             &nulls,
             format!("{every} GROUP BY d HAVING COUNT(DISTINCT p) > 180"),
@@ -456,7 +456,15 @@ fn an_export_of_distinct_counts_writes_each_partitions_groups() {
         ),
         (
             &hits,
-            format!("{users} HAVING COUNT(DISTINCT URLHash) > 9 AND SUM(OS) > 9999"),
+            format!("{users} WHERE RegionID = 226 GROUP BY UserID"),
+            4,
+            543,
+        ),
+        (
+            &hits,
+            format!(
+                "{users} GROUP BY UserID HAVING COUNT(DISTINCT URLHash) > 9 AND SUM(OS) > 9999"
+            ),
             4,
             93,
         ),

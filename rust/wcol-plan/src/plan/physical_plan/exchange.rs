@@ -269,8 +269,8 @@ pub(super) fn many_groups(
 }
 
 /// The hash exchange of an aggregate: its keys and partitions, at least two, or `None` for the
-/// gather plan. `shards`: the result is written as one Parquet shard per partition, so a
-/// partition must hold whole groups.
+/// gather plan. `shards`: the result is written as one Parquet shard per partition, so there are
+/// no more of them than memory holds writers for.
 pub(super) fn hash_exchange_for(
     plan: &WcolLogicalPlan,
     hash: &HashAggregateConfig,
@@ -359,7 +359,7 @@ pub(super) fn hash_exchange_for(
     // alone would put each large model's users on one reducer.
     let group_only = keys.len() > agg.group_by.len()
         && !agg.group_by.is_empty()
-        && (shards || many_groups(&agg.group_by, reducers, metadata, source_rows));
+        && many_groups(&agg.group_by, reducers, metadata, source_rows);
     let keys = match keys.get(agg.group_by.len()) {
         Some(&value) if !group_only => HashKeys::GroupsAndValue(value),
         _ => HashKeys::Groups,

@@ -134,28 +134,44 @@ fn a_small_dictionary_keeps_the_value_in_the_keys() {
     assert_eq!(keys_for(600_000), HashKeys::Groups);
 }
 
+/// Without ORDER BY or LIMIT, each partition of many groups writes its own Parquet shard. Few are
+/// spread by value too, as an answer's are, however much of the rows one of them has, and one
+/// finaliser writes them.
 #[test]
-fn a_distinct_written_as_shards_partitions_on_the_group_alone() {
-    // Without ORDER BY or LIMIT, each partition writes its own Parquet shard: a group's values
-    // must all be on its partition, however few the groups.
-    let keys_for = |parquet_row_group_rows| {
-        let config = PhysicalPlannerConfig {
-            parquet_row_group_rows,
-            ..four_nodes_four_reducers()
-        };
-        let plan = placed(
-            lower_to_physical(
-                &grouped_distinct(vec![0], true),
-                &few_groups(),
-                &nodes(1),
-                &config,
-            )
-            .unwrap(),
-        );
-        hash(&plan).unwrap().0
+fn a_distinct_is_written_as_shards_only_of_many_groups() {
+    let config = PhysicalPlannerConfig {
+        parquet_row_group_rows: Some(4096),
+        ..four_nodes_four_reducers()
     };
-    assert_eq!(keys_for(None), HashKeys::GroupsAndValue(1));
-    assert_eq!(keys_for(Some(4096)), HashKeys::Groups);
+    let written = |meta: &ParquetMetadataCatalog| {
+        let distinct = grouped_distinct(vec![0], true);
+        let plan = placed(lower_to_physical(&distinct, meta, &nodes(1), &config).unwrap());
+        let Shape::Hash { merge, .. } = &plan.shape else {
+            panic!("{plan:?}");
+        };
+        (hash(&plan).unwrap(), merge.shards)
+    };
+    let few = (HashKeys::GroupsAndValue(1), 4);
+    assert_eq!(written(&few_groups()), (few, false));
+    assert_eq!(written(&million_row_keys()), ((HashKeys::Groups, 4), true));
+}
+
+/// Memory that holds one writer has no room for reducers beside it, however few the groups: the
+/// scans pre-aggregate for one finaliser.
+#[test]
+fn a_distinct_written_where_memory_holds_one_writer_is_gathered() {
+    let gathered = |max_shards: u32| {
+        let mut config = PhysicalPlannerConfig {
+            parquet_row_group_rows: Some(4096),
+            ..PhysicalPlannerConfig::for_coordinator(4)
+        };
+        config.hash_aggregate.max_shards = max_shards;
+        let distinct = grouped_distinct(vec![0], true);
+        let plan = lower_to_physical(&distinct, &few_groups(), &nodes(1), &config).unwrap();
+        matches!(placed(plan).shape, Shape::Gather(_))
+    };
+    assert!(gathered(1));
+    assert!(!gathered(4));
 }
 
 #[test]

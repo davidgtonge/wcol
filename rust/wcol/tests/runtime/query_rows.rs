@@ -96,8 +96,13 @@ fn queries() -> Vec<Asked> {
 /// The answer to `query`: its columns, its rows as the JSON has them, and a batch column that is
 /// not of its type, if any.
 fn rows(query: &Query) -> WcolResult<(Vec<Column>, Vec<Value>, Option<String>)> {
+    rows_on(THREADS, query)
+}
+
+/// [`rows`], on `threads`.
+fn rows_on(threads: usize, query: &Query) -> WcolResult<(Vec<Column>, Vec<Value>, Option<String>)> {
     let (columns, taken) = (OnceLock::new(), Mutex::new((Vec::new(), None)));
-    query.rows(Threads::new(THREADS), &AtomicBool::new(false), |named| {
+    query.rows(Threads::new(threads), &AtomicBool::new(false), |named| {
         let columns = columns.get_or_init(|| named);
         Ok(|batch: Batch| {
             let (rows, odd) = &mut *taken.lock().unwrap();
@@ -331,6 +336,62 @@ fn a_reader_that_fails_ends_the_query_with_its_own_error() {
         Ok(|_| Err(why.clone()))
     });
     assert_eq!(ran.unwrap_err(), why);
+}
+
+/// Scans that hand their rows over side by side give each of them once, whatever the threads.
+#[test]
+fn an_answers_rows_do_not_depend_on_its_threads() {
+    let hits = || table("hits", &[HITS, HITS]);
+    let cases = [
+        (
+            vec![hits()],
+            "SELECT WatchID, URL FROM hits WHERE RegionID = 229",
+        ),
+        (vec![table("t", &[DECIMALS; 5])], "SELECT * FROM t"),
+        (
+            vec![hits(), table("one", &[HITS])],
+            "SELECT hits.WatchID, one.URL FROM hits JOIN one ON hits.WatchID = one.WatchID \
+             WHERE hits.RegionID = 39",
+        ),
+    ];
+    for (tables, sql) in cases {
+        let answer = |threads: usize| {
+            let mut query = query(tables.clone(), sql).unwrap();
+            query.limits.scans = threads as u32;
+            let (_, rows, odd) = rows_on(threads, &query).unwrap();
+            assert_eq!(odd, None, "{sql}");
+            sorted(rows)
+        };
+        let one = answer(1);
+        assert!(one.len() > 1, "{sql}");
+        for threads in [2, 8] {
+            assert!(answer(threads) == one, "{sql} on {threads} threads");
+        }
+    }
+}
+
+/// One scan's file is damaged: the query ends with that error, though the other scans wait for
+/// a reader that takes its time.
+#[test]
+fn a_scan_that_fails_ends_the_ones_that_wait() {
+    let mut bytes = std::fs::read(root().join(HITS)).unwrap();
+    let end = bytes.len() - (1 << 20);
+    bytes[1 << 20..end].fill(0xff);
+    let name = format!("wcol-damaged-{}.parquet", std::process::id());
+    let damaged = std::env::temp_dir().join(name);
+    std::fs::write(&damaged, bytes).unwrap();
+    let mut hits = table("hits", &[HITS; 3]);
+    hits.files.push(damaged.clone());
+    let mut query = query(vec![hits], EVERY_ROW).unwrap();
+    query.limits.scans = 4;
+    let ran = query.rows(Threads::new(4), &AtomicBool::new(false), |_| {
+        Ok(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            Ok(())
+        })
+    });
+    std::fs::remove_file(damaged).unwrap();
+    assert_eq!(ran.unwrap_err().class(), ErrorClass::BadInput);
 }
 
 /// A TIME outside the day ends the query as it ends the JSON, whoever reads the rows.

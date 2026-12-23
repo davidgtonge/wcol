@@ -268,7 +268,8 @@ impl ParquetEncode {
     /// from the start of a chunk that gathers go to a dictionary instead, for as long as it pays.
     fn encode_held(&mut self, which: fn(&Held) -> bool) -> Result<(), String> {
         let mut encoder = PageEncoder::new(self.config.codec);
-        let gathers = self.config.row_group_bytes > 0;
+        // Wasm goes without dictionaries of its own: its module's size is limited.
+        let gathers = cfg!(not(target_arch = "wasm32")) && self.config.row_group_bytes > 0;
         let most = self.config.row_group_bytes / 4;
         let columns = self.held.iter_mut().zip(&self.schema).zip(&mut self.pages);
         for ((held, schema), pages) in columns {

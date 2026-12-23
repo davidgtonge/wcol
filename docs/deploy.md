@@ -77,17 +77,28 @@ npx wrangler secret put WCOL_API_TOKEN --config cloudflare/wrangler.toml
 
 ## 5. Send a query
 
+Set the address and your token:
+
 ```sh
 export WCOL_URL=https://wcol-coordinator.YOUR-SUBDOMAIN.workers.dev
 export WCOL_API_TOKEN=YOUR-TOKEN
+```
+
+Then count the views and users in the file. [jq](https://jqlang.org) picks the answer out of what comes back:
+
+```sh
 curl -s "$WCOL_URL/jobs" -H "Authorization: Bearer $WCOL_API_TOKEN" -d '{
   "sources": { "hits": { "bucket": "output", "key": "hits.parquet" } },
   "sql": "SELECT COUNT(*) AS views, COUNT(DISTINCT UserID) AS users FROM hits",
   "output": { "format": "json" }
-}'
+}' | jq -c '{columns, rows}'
 ```
 
-The answer has `"columns":["views","users"],"rows":[[500000,34565]]`. In the request, `"bucket": "output"` always stands for the bucket you set in step 2, whatever its name.
+```json
+{"columns":["views","users"],"rows":[[500000,34565]]}
+```
+
+In the request, `"bucket": "output"` always stands for the bucket you set in step 2, whatever its name.
 
 You can also open the address in a browser. That is the console: enter the token, send a query, and watch its tasks run.
 

@@ -1,15 +1,18 @@
 //! Correlated subqueries that do not fuse with the query that reads them, as a hash join of what
 //! it reads with the rows they read: a value's as a LEFT JOIN of its aggregates by their keys
 //! ([`beside`]), an EXISTS as a SEMI JOIN, and NOT EXISTS an ANTI JOIN, of the rows' distinct keys
-//! ([`exists_join`]). Pure rewrites, one rule each, which [`super::unnest`] applies after those
-//! that need no join. A set `IN` tests that is too large to list is joined so too, once its size
-//! is known ([`set_joined`]).
+//! ([`exists_joins`]), several of them nested ([`joins_apart`]). Pure rewrites, one rule each,
+//! which [`super::unnest`] applies after those that need no join. A set `IN` tests that is too
+//! large to list is joined so too, once its size is known ([`set_joined`]).
 
 use super::fuse::{conjunction, conjuncts, fuse, Branch, Keep, Nulls};
 use super::inline::grouped;
+use super::lower::same_name;
+use super::nest_join::nest_join;
 use super::scalar::{Lookup, FIRST_GROUPS};
 use super::unnest::{
-    correlate, derived, nests, outer_column, reads, resolve, source_name, Correlated, Ctes,
+    column_of, correlate, derived, nests, outer_column, reads, resolve, source_name, Correlated,
+    Ctes,
 };
 use super::walk::{children, exprs, nested, nested_mut, visit_all, visit_mut};
 use super::{
@@ -24,37 +27,41 @@ const READ: Ident<'static> = Ident("#o");
 /// What it names the one column of a set.
 const VALUE: Ident<'static> = Ident("#v");
 
-/// `query`, which names what it reads `outer`, LEFT JOINed to one grouping of the rows `lookups`
-/// read by the keys they are correlated on, so that each of its rows has one row there or none.
-/// Where it reads few rows, their first key's are the only ones grouped. `None` where `lookups`
-/// are not of one source and the same keys.
+/// `query`, which names what it reads `outer`, LEFT JOINed to the rows `lookups` read, grouped by
+/// the keys they are correlated on, so that each of its rows has one row there or none: to one
+/// grouping where they are all of one source and the same keys, else to one each. Where it reads
+/// few rows, their first key's are the only ones grouped.
 pub(super) fn beside<'a>(
     query: &mut Written<'a>,
     outer: Ident<'a>,
     lookups: &[&Lookup<'a>],
     ctes: &Ctes<'a>,
     names: &'a Names,
-) -> Option<()> {
-    let of_outer = &lookups.first()?.outer;
-    let mut groups = one_grouping(lookups)?;
-    if few(&query.from.source, ctes) {
-        let mut read = Written::plain(vec![of_outer.first()?.clone()], query.from.source.clone());
-        read.alias = Some(outer);
-        let listed = Expr::InQuery {
-            left: Box::new(groups.group_by.first()?.clone()),
-            query: Subquery {
-                id: 0,
-                query: Box::new(read),
-            },
-            negated: false,
-        };
-        groups.where_ = conjunction([listed].into_iter().chain(groups.where_).collect());
+) {
+    let few = few(&query.from.source, ctes).then(|| query.from.source.clone());
+    let groupings = match one_grouping(lookups) {
+        Some(groups) => vec![(&lookups[0].outer, groups)],
+        None => (lookups.iter().map(|one| (&one.outer, one.groups.clone()))).collect(),
+    };
+    for (of_outer, mut groups) in groupings {
+        if let Some(source) = &few {
+            let mut read = Written::plain(vec![of_outer[0].clone()], source.clone());
+            read.alias = Some(outer);
+            let listed = Expr::InQuery {
+                left: Box::new(groups.group_by[0].clone()),
+                query: Subquery {
+                    id: 0,
+                    query: Box::new(read),
+                },
+                negated: false,
+            };
+            groups.where_ = conjunction([listed].into_iter().chain(groups.where_).collect());
+        }
+        let beside = next_name(query, names);
+        let (selected, on) = equated(of_outer, groups.group_by.clone(), beside, names);
+        groups.select.splice(0..0, selected);
+        joined(query, outer, JoinKind::Left, (derived(groups), beside), on);
     }
-    let keys = groups.group_by.clone();
-    let (selected, on) = equated(of_outer, keys, names);
-    groups.select.splice(0..0, selected);
-    joined(query, outer, JoinKind::Left, derived(groups), on);
-    Some(())
 }
 
 /// Whether `source` is a query that a LIMIT cuts to [`FIRST_GROUPS`] rows or fewer.
@@ -83,43 +90,56 @@ fn one_grouping<'a>(lookups: &[&Lookup<'a>]) -> Option<Written<'a>> {
     Some(fused)
 }
 
-/// `query`'s one `[NOT] EXISTS` that is still a conjunct of its WHERE, correlated on several
+/// Each `[NOT] EXISTS` that is still a conjunct of `query`'s WHERE, correlated on several
 /// equalities or on more than equalities, as a SEMI or ANTI JOIN with the distinct values the ON
-/// reads of its rows. Several are refused, and one with no equality.
-pub(super) fn exists_join<'a>(query: &mut Written<'a>, names: &'a Names) -> Result<(), PlanError> {
-    let Some(outer) = query.alias.or(source_name(&query.from.source)) else {
+/// reads of its rows. One with no equality is refused.
+pub(super) fn exists_joins<'a>(query: &mut Written<'a>, names: &'a Names) -> Result<(), PlanError> {
+    let Some(outer) = query.alias.or(joined_name(&query.from.source)) else {
         return Ok(());
     };
-    let all = query.where_.clone().map_or_else(Vec::new, conjuncts);
-    let (found, rest): (Vec<_>, Vec<_>) =
-        (all.into_iter()).partition(|conjunct| matches!(conjunct, Expr::Exists { .. }));
-    let (inner, negated) = match found.as_slice() {
-        [] => return Ok(()),
-        [Expr::Exists { query, negated }] => (query, *negated),
-        _ => {
-            return Err(PlanError::Unsupported(
-                "several EXISTS on more than one equality each in one query",
-            ))
+    let all = query.where_.take().map_or_else(Vec::new, conjuncts);
+    let mut rest = Vec::with_capacity(all.len());
+    for conjunct in all {
+        match conjunct {
+            Expr::Exists {
+                query: inner,
+                negated,
+            } => exists_join(query, outer, &inner.query, negated, names)?,
+            conjunct => rest.push(conjunct),
         }
-    };
+    }
+    query.where_ = conjunction(rest);
+    Ok(())
+}
+
+/// `query`, which names what it reads `outer`, as its SEMI JOIN with the distinct values of the
+/// rows of `inner`, an EXISTS's query, or if `negated` its ANTI JOIN.
+fn exists_join<'a>(
+    query: &mut Written<'a>,
+    outer: Ident<'a>,
+    inner: &Written<'a>,
+    negated: bool,
+    names: &'a Names,
+) -> Result<(), PlanError> {
     let Correlated {
         outer: of_outer,
         keys,
         mut residual,
         query: mut rows,
-    } = correlate(&inner.query, outer);
+    } = correlate(inner, outer);
     if of_outer.is_empty() || residual.iter().any(|expr| reads(expr, &nests)) {
         return Err(PlanError::Unsupported(
             "a correlated EXISTS but on an equality of its columns with the outer query's",
         ));
     }
-    let (mut selected, mut on) = equated(&of_outer, keys, names);
+    let beside = next_name(query, names);
+    let (mut selected, mut on) = equated(&of_outer, keys, beside, names);
     for conjunct in &mut residual {
         visit_mut(conjunct, &mut |expr| {
             let column = matches!(expr, Expr::Ident(_) | Expr::Qualified { .. })
-                && outer_column(&inner.query, outer, expr).is_none();
+                && outer_column(inner, outer, expr).is_none();
             if column {
-                *expr = beside_column(expr, &mut selected, names);
+                *expr = beside_column(expr, &mut selected, beside, names);
             }
             !column
         });
@@ -131,9 +151,48 @@ pub(super) fn exists_join<'a>(query: &mut Written<'a>, names: &'a Names) -> Resu
         false => JoinKind::Semi,
         true => JoinKind::Anti,
     };
-    query.where_ = conjunction(rest);
-    joined(query, outer, kind, derived(rows), on);
+    joined(query, outer, kind, (derived(rows), beside), on);
     Ok(())
+}
+
+/// `query`, where it is joined here more than once, reading a query of all but the last join
+/// ([`nest_join`]), each column it names bare named with its table. A name after WHERE that is an
+/// item's alias stays: which of the two it is, only the table's columns settle.
+pub(super) fn joins_apart<'a>(query: &mut Written<'a>, names: &'a Names) -> Result<(), PlanError> {
+    let mut made: Vec<(Ident<'a>, Vec<Ident<'a>>)> = Vec::new();
+    let mut source = &query.from.source;
+    while let Source::Join(join) = source {
+        if let (Some(name), Source::Nested { query, .. }) = (join.right.alias, &join.right.source) {
+            let columns = query.select.iter().filter_map(|item| item.alias);
+            made.push((name, columns.collect()));
+        }
+        source = &join.left.source;
+    }
+    let Some(outer) = joined_name(&query.from.source).filter(|_| made.len() > 1) else {
+        return Ok(());
+    };
+    let computed = |item: &&SelectItem<'a>| column_of(&item.expr, outer) != item.alias;
+    let aliases = (query.select.iter().filter(computed)).filter_map(|item| item.alias);
+    let aliases: Vec<_> = aliases.collect();
+    let with_table = |expr: &mut Expr<'a>, aliases: &[Ident<'a>]| {
+        visit_mut(expr, &mut |expr| {
+            match *expr {
+                Expr::Ident(column) if !aliases.iter().any(|own| same_name(*own, column)) => {
+                    let own = made.iter().find(|(_, columns)| columns.contains(&column));
+                    let table = own.map_or(outer, |(table, _)| *table);
+                    *expr = Expr::Qualified { table, column };
+                }
+                _ => {}
+            }
+            true
+        })
+    };
+    let rows = (query.select.iter_mut().map(|item| &mut item.expr)).chain(&mut query.where_);
+    rows.for_each(|expr| with_table(expr, &[]));
+    let keys = query.order_by.iter_mut().map(|item| &mut item.expr);
+    let groups = query.group_by.iter_mut().chain(&mut query.having);
+    (groups.chain(keys)).for_each(|expr| with_table(expr, &aliases));
+    nest_join(query, names)
 }
 
 /// `query`, or the query in it that tests `x [NOT] IN` nested query `id`, joined to that query's
@@ -208,7 +267,13 @@ fn join_set(query: &mut Written<'_>, id: usize) -> Option<()> {
         query: Box::new(rows),
         columns: vec![VALUE],
     };
-    joined(query, outer.unwrap_or(READ), kind, source, vec![on]);
+    joined(
+        query,
+        outer.unwrap_or(READ),
+        kind,
+        (source, BESIDE),
+        vec![on],
+    );
     Some(())
 }
 
@@ -312,10 +377,12 @@ fn listed<'e, 'a>(
 }
 
 /// Each of `of_outer`, expressions of the outer query, equated with that of `keys`, of a
-/// subquery's rows, in its place: the SELECT items that name `keys`, and the ON's conjuncts.
+/// subquery's rows named `beside`, in its place: the SELECT items that name `keys`, and the ON's
+/// conjuncts.
 fn equated<'a>(
     of_outer: &[Expr<'a>],
     keys: Vec<Expr<'a>>,
+    beside: Ident<'a>,
     names: &'a Names,
 ) -> (Vec<SelectItem<'a>>, Vec<Expr<'a>>) {
     let mut selected = Vec::with_capacity(keys.len());
@@ -323,7 +390,7 @@ fn equated<'a>(
         .map(|(own, key)| Expr::Compare {
             op: CmpOp::Eq,
             left: Box::new(own.clone()),
-            right: Box::new(beside_column(key, &mut selected, names)),
+            right: Box::new(beside_column(key, &mut selected, beside, names)),
         })
         .collect();
     (selected, on)
@@ -334,6 +401,7 @@ fn equated<'a>(
 fn beside_column<'a>(
     expr: &Expr<'a>,
     selected: &mut Vec<SelectItem<'a>>,
+    beside: Ident<'a>,
     names: &'a Names,
 ) -> Expr<'a> {
     let named = selected.iter().find(|item| item.expr == *expr);
@@ -346,31 +414,57 @@ fn beside_column<'a>(
         name
     });
     Expr::Qualified {
-        table: BESIDE,
+        table: beside,
         column,
     }
 }
 
-/// `query`, which names what it reads `outer`, reading it joined to `rows` on `on` instead.
+/// `query`, which names what it reads `outer`, reading it joined to `rows`, under their name, on
+/// `on` instead: the joins it has already, if it has.
 fn joined<'a>(
     query: &mut Written<'a>,
     outer: Ident<'a>,
     kind: JoinKind,
-    rows: Source<'a>,
+    (rows, beside): (Source<'a>, Ident<'a>),
     on: Vec<Expr<'a>>,
 ) {
     let source = std::mem::replace(&mut query.from.source, Source::OneRow);
-    let side = |source, alias| Joined {
-        source,
-        alias: Some(alias),
-    };
+    let alias = (!matches!(source, Source::Join(_))).then_some(outer);
     query.from.source = Source::Join(Box::new(Join {
         kind,
-        left: side(source, outer),
-        right: side(rows, BESIDE),
+        left: Joined { source, alias },
+        right: Joined {
+            source: rows,
+            alias: Some(beside),
+        },
         on: conjunction(on),
     }));
     query.alias = None;
+}
+
+/// What the next join made of `query` here names the rows it reads.
+fn next_name<'a>(query: &Written<'a>, names: &'a Names) -> Ident<'a> {
+    let mut joins = 0;
+    let mut source = &query.from.source;
+    while let Source::Join(join) = source {
+        (joins, source) = (joins + 1, &join.left.source);
+    }
+    match joins {
+        0 => BESIDE,
+        joins => names.add(format!("#s{joins}")),
+    }
+}
+
+/// What a query that reads `source` names it: its own name, or where it is joined here
+/// ([`joined`]), the one it had before.
+fn joined_name<'a>(source: &Source<'a>) -> Option<Ident<'a>> {
+    match source {
+        Source::Join(join) => match &join.left.source {
+            Source::Join(_) => joined_name(&join.left.source),
+            _ => join.left.alias.filter(|_| join.right.alias == Some(BESIDE)),
+        },
+        source => source_name(source),
+    }
 }
 
 #[cfg(test)]

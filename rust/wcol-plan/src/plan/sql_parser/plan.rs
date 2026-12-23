@@ -16,7 +16,7 @@ use wcol_exec::tasks::finalise::json::Print;
 use wcol_predicate::float_key::float_text_literal;
 use wcol_predicate::{CmpOp, Literal, Predicate};
 
-use decimal::Kind;
+pub use decimal::NumberKind;
 use wcol_data::catalog::{ColumnKind, TimeUnit};
 
 mod case;
@@ -31,8 +31,9 @@ pub struct Column<'a> {
     pub kind: ColumnKind,
     /// Whether it holds integers, whose sums are exact.
     pub integer: bool,
-    /// Whether it holds floats, which arithmetic reads as they are.
-    pub float: bool,
+    /// What DuckDB computes the floats it holds as, which arithmetic reads as they are: a
+    /// file's as a DOUBLE, a step's as what it wrote them of. `None` of other than floats.
+    pub float: Option<NumberKind>,
     /// How its values print, which says too what a literal compared with them means. Any
     /// other than plain is a type that no function, and no aggregate but a count, MIN or
     /// MAX (and a DECIMAL's SUM and AVG), takes.
@@ -47,6 +48,8 @@ pub struct OutputItem {
     pub name: String,
     pub source: OutputSource,
     pub print: Print,
+    /// What DuckDB computes it as, where it is a number.
+    pub number: NumberKind,
 }
 
 /// Where one result column comes from.
@@ -416,7 +419,7 @@ fn output_items(
     let columns = cols.table;
     let mut grouped = grouped.map(Vec::into_iter);
     let mut out = Vec::with_capacity(select.len());
-    for (at, (_, written)) in select.iter().zip(written).enumerate() {
+    for (at, (item, written)) in select.iter().zip(written).enumerate() {
         let (source, print) = if let Some(sources) = &mut grouped {
             sources
                 .next()
@@ -429,6 +432,7 @@ fn output_items(
                     name: column.name.to_string(),
                     source: OutputSource::Column(id as u32),
                     print: column.print,
+                    number: cols.held_as(id as u32),
                 });
             }
             continue;
@@ -452,6 +456,7 @@ fn output_items(
             name,
             source,
             print,
+            number: cols.number_kind(&item.expr),
         });
     }
     Ok(out)
@@ -682,7 +687,7 @@ impl<'q, 'a> Columns<'q, 'a> {
                 ))?;
                 let mut column = self.number(expr)?;
                 // DuckDB rounds a DECIMAL's tie away from zero, a DOUBLE's to even, as a cast does.
-                if to != CastTo::Float && self.jumping([&**expr])? == Kind::Decimal {
+                if to != CastTo::Float && self.jumping([&**expr])? == NumberKind::Decimal {
                     column = self.add(ColumnExpr::Round { column, places: 0 })?;
                 }
                 ColumnExpr::Cast { column, to }
@@ -947,7 +952,7 @@ impl<'q, 'a> Columns<'q, 'a> {
         }
         match self.table.get(id as usize) {
             Some(column) if column.kind == ColumnKind::Text => Some(Type::Text),
-            Some(column) if column.float => Some(Type::Float),
+            Some(column) if column.float.is_some() => Some(Type::Float),
             Some(column) => column.integer.then_some(Type::Int),
             None => (self.computed.iter())
                 .find(|column| column.id == id)
@@ -2182,7 +2187,7 @@ mod tests {
                 name: "CounterID",
                 kind: ColumnKind::Number,
                 integer: true,
-                float: false,
+                float: None,
                 print: Print::Plain,
                 side: None,
             },
@@ -2190,7 +2195,7 @@ mod tests {
                 name: "Income",
                 kind: ColumnKind::Number,
                 integer: true,
-                float: false,
+                float: None,
                 print: Print::Plain,
                 side: None,
             },
@@ -2198,7 +2203,7 @@ mod tests {
                 name: "URL",
                 kind: ColumnKind::Text,
                 integer: false,
-                float: false,
+                float: None,
                 print: Print::Plain,
                 side: None,
             },
@@ -2397,7 +2402,7 @@ mod tests {
             name,
             kind: ColumnKind::Number,
             integer: true,
-            float: false,
+            float: None,
             print: Print::Plain,
             side: None,
         });
@@ -2772,7 +2777,7 @@ mod tests {
             name: "share",
             kind: ColumnKind::Number,
             integer: false,
-            float: true,
+            float: Some(NumberKind::Double),
             print: Print::Plain,
             side: None,
         });
@@ -2981,6 +2986,34 @@ mod tests {
         ] {
             let sql = format!("SELECT COUNT(*) FROM hits WHERE {pattern}");
             assert!(plan(&sql).is_err(), "{pattern}");
+        }
+    }
+
+    /// A text is ordered with a literal as with another column, and the filters find one equal to
+    /// a literal.
+    #[test]
+    fn a_text_is_ordered_with_a_literal_as_a_column() {
+        let planned = |predicate: &str| {
+            plan(&format!("SELECT COUNT(*) FROM hits WHERE {predicate}")).unwrap()
+        };
+        for (predicate, op) in [
+            ("URL > 'a'", CmpOp::Gt),
+            ("'a' > URL", CmpOp::Lt),
+            ("URL >= 'a'", CmpOp::GtEq),
+            ("URL <= 'a'", CmpOp::LtEq),
+        ] {
+            let plan = planned(predicate);
+            let truth = plan.computed.iter().find_map(|column| match column.expr {
+                ColumnExpr::Compare { op, .. } => Some((column.id, op)),
+                _ => None,
+            });
+            let (column, found) = truth.unwrap();
+            assert_eq!(found, op, "{predicate}");
+            let (op, value) = (CmpOp::Eq, Literal::Int(1));
+            assert_eq!(plan.filter, [Predicate::Compare { column, op, value }]);
+        }
+        for predicate in ["URL = 'a'", "URL <> 'a'"] {
+            assert!(planned(predicate).computed.is_empty(), "{predicate}");
         }
     }
 
@@ -3442,7 +3475,7 @@ mod tests {
                 name: "Price",
                 kind: ColumnKind::Number,
                 integer: false,
-                float: false,
+                float: None,
                 print: Print::Plain,
                 side: None,
             },

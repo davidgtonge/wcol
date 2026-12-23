@@ -3,8 +3,8 @@
 use super::{day, escaped, expr_to_literal, is_null, Columns, PlanError};
 use crate::plan::sql_parser::{BinOp, Expr, Ident};
 use wcol_exec::kernels::compute::Replace;
-use wcol_exec::program::compute::{ArithOp, ColumnExpr, TextMap, Type};
-use wcol_predicate::Literal;
+use wcol_exec::program::compute::{ArithOp, Branch, ColumnExpr, TextMap, Type, Value};
+use wcol_predicate::{CmpOp, Literal, Predicate};
 
 /// DuckDB's function `name`, in lower case, of `args` as the expression it is, where it is one
 /// whatever its arguments' types.
@@ -40,6 +40,11 @@ impl Columns<'_, '_> {
             return self.resolve(&expr);
         }
         match (name, args) {
+            ("abs", [value]) => self.absolute(value),
+            ("sign", [value]) => self.sign(value),
+            ("ceil" | "ceiling", [value]) => self.ceiling(value),
+            ("greatest", [_, ..]) => self.furthest(CmpOp::GtEq, args),
+            ("least", [_, ..]) => self.furthest(CmpOp::LtEq, args),
             ("date_diff" | "datediff", [Expr::Str(field), from, to]) => {
                 self.boundaries(field, from, to)
             }
@@ -58,6 +63,116 @@ impl Columns<'_, '_> {
     fn mapped(&mut self, text: &Expr<'_>, map: TextMap) -> Result<u32, PlanError> {
         let mapped = self.map_text(text, map)?;
         self.add(mapped)
+    }
+
+    /// `0 - value`.
+    fn opposite(&mut self, value: u32) -> Result<u32, PlanError> {
+        let left = self.add(ColumnExpr::Constant(Value::Int(0)))?;
+        self.add(ColumnExpr::Arith {
+            op: ArithOp::Sub,
+            left,
+            right: value,
+            of: self.ty(value).unwrap_or(Type::Int),
+        })
+    }
+
+    /// `value`, or its opposite where it is below 0.
+    fn absolute(&mut self, value: &Expr<'_>) -> Result<u32, PlanError> {
+        let value = self.number(value)?;
+        let below = compare(value, CmpOp::Lt, Literal::Int(0));
+        let branch = Branch {
+            when: vec![below],
+            then: self.opposite(value)?,
+        };
+        self.add(ColumnExpr::Case {
+            branches: vec![branch],
+            otherwise: Some(value),
+            of: self.ty(value).unwrap_or(Type::Int),
+        })
+    }
+
+    /// 1 above 0, -1 below it, else 0, as of NaN, which is above every number.
+    fn sign(&mut self, value: &Expr<'_>) -> Result<u32, PlanError> {
+        self.jumping([value])?;
+        let value = self.number(value)?;
+        let number = compare(value, CmpOp::LtEq, Literal::float(f64::INFINITY));
+        let above = compare(value, CmpOp::Gt, Literal::Int(0));
+        let present = Predicate::IsNull {
+            column: value,
+            negated: true,
+        };
+        let above = match self.ty(value) {
+            Some(Type::Float) => vec![above, number],
+            _ => vec![above],
+        };
+        let below = vec![compare(value, CmpOp::Lt, Literal::Int(0))];
+        let mut branches = Vec::with_capacity(3);
+        for (when, sign) in [(above, 1), (below, -1), (vec![present], 0)] {
+            let then = self.add(ColumnExpr::Constant(Value::Int(sign)))?;
+            branches.push(Branch { when, then });
+        }
+        self.add(ColumnExpr::Case {
+            branches,
+            otherwise: None,
+            of: Type::Int,
+        })
+    }
+
+    /// The least whole number not below `value`: an integer is its own.
+    fn ceiling(&mut self, value: &Expr<'_>) -> Result<u32, PlanError> {
+        self.jumping([value])?;
+        let value = self.number(value)?;
+        if self.ty(value) == Some(Type::Int) {
+            return Ok(value);
+        }
+        let column = self.opposite(value)?;
+        let floor = self.add(ColumnExpr::Floor { column })?;
+        self.opposite(floor)
+    }
+
+    /// The value among `args` that is `op` every other, those that are NULL aside, each cast as
+    /// a `CASE` casts its values. NULL where all are.
+    fn furthest(&mut self, op: CmpOp, args: &[Expr<'_>]) -> Result<u32, PlanError> {
+        let mut values = Vec::with_capacity(args.len());
+        for arg in args.iter().filter(|arg| !matches!(arg, Expr::Null)) {
+            let value = self.resolve(arg)?;
+            if !values.contains(&value) {
+                values.push(value);
+            }
+        }
+        let of = self.common_type(&values)?;
+        let mut branches = Vec::with_capacity(values.len());
+        for &value in &values {
+            let mut when = vec![Predicate::IsNull {
+                column: value,
+                negated: true,
+            }];
+            for &other in values.iter().filter(|&&other| other != value) {
+                when.push(self.absent_or(op, value, other)?);
+            }
+            let then = self.as_type(value, of)?;
+            branches.push(Branch { when, then });
+        }
+        self.add(ColumnExpr::Case {
+            branches,
+            otherwise: None,
+            of,
+        })
+    }
+
+    /// Whether `other` is NULL, or `value op other`.
+    fn absent_or(&mut self, op: CmpOp, value: u32, other: u32) -> Result<Predicate, PlanError> {
+        let absent = Predicate::IsNull {
+            column: other,
+            negated: false,
+        };
+        let holds = self.add(ColumnExpr::Compare {
+            op,
+            left: value,
+            right: other,
+        })?;
+        let holds = compare(holds, CmpOp::Eq, Literal::Int(1));
+        Ok(Predicate::Or(vec![vec![absent], vec![holds]]))
     }
 
     /// `text`'s last `length` code points, or all of it.
@@ -103,6 +218,10 @@ impl Columns<'_, '_> {
         let from = counted(field, per_year, from);
         self.resolve(&binary(BinOp::Sub, to, from))
     }
+}
+
+fn compare(column: u32, op: CmpOp, value: Literal) -> Predicate {
+    Predicate::Compare { column, op, value }
 }
 
 fn call<'a, const N: usize>(name: &'a str, args: [Expr<'a>; N]) -> Expr<'a> {

@@ -1012,8 +1012,10 @@ exchanges as for any column. Scan wire version 3.
   rows and two operands' widened.
 - Two texts compare byte by byte, as DuckDB's VARCHARs do, on the rows the filter keeps
   (`kernels/compute/compare.rs`), so `OriginalURL <> URL` and `TRIM(x) <> x` are columns of
-  1 and 0 too. Two DATEs, TIMESTAMPs or DECIMALs of one type compare as the integers they are
-  stored as, and a DATE beside a local TIMESTAMP as its midnight.
+  1 and 0 too. A text ordered with a literal, `x > 'a'`, is one as well, the literal a constant
+  column, and skips no row group by its statistics. Two DATEs, TIMESTAMPs or DECIMALs of one
+  type compare as the integers they are stored as, and a DATE beside a local TIMESTAMP as its
+  midnight.
 - Integer arithmetic, casts and a minute's start are checked on the rows the filter keeps,
   so an overflow DuckDB reports fails the scan, and rows the filter drops cannot fail it.
   It is computed at the wider operand's width, a literal's the narrowest that holds it, as
@@ -1030,16 +1032,19 @@ exchanges as for any column. Scan wire version 3.
   dictionary is shared, as the scanner's are, so its rows keep it too. A row query's
   computed columns are named in its Parquet output by their result names.
 - DuckDB computes a DECIMAL, which a number written with a point is, by its digits, and the
-  scan in a double. `ROUND`, `FLOOR`, `%` and a cast to an integer jump at a boundary, so of a
-  DECIMAL no double holds, such as `x * 0.35`, they are refused, and the refusal says to write
-  `CAST(x AS DOUBLE) * 0.35`, a DOUBLE in both (`sql_parser/plan/decimal.rs`). A comparison
-  is not: `x * 0.35 = 1.05` is false here where `x` is 3. Nor is a jump of such a DECIMAL read
-  from a step's table, which holds a float.
+  scan in a double. `ROUND`, `FLOOR`, `CEIL`, `SIGN`, `%` and a cast to an integer jump at a
+  boundary, so of a DECIMAL no double holds, such as `x * 0.35`, they are refused, and the
+  refusal says to write `CAST(x AS DOUBLE) * 0.35`, a DOUBLE in both
+  (`sql_parser/plan/decimal.rs`). A comparison is not: `x * 0.35 = 1.05` is false here where `x`
+  is 3. A step's table holds a float, so its reader is told what DuckDB computes each column as
+  (`NumberKind`), and a subquery's value is a literal of its kind.
 - `NULLIF(a, b)` and `COALESCE(a, b, ...)` are `CASE`s (`CASE WHEN a <> b THEN a END`,
   `CASE WHEN a IS NOT NULL THEN a ... ELSE z END`); over aggregates they are values the
   finaliser computes, as is `ROUND`.
 - Functions that are other expressions are planned as them (`sql_parser/plan/function.rs`, one
-  table by name), so they need no kernel: `IFNULL` is a `COALESCE` and `IF` a `CASE`;
+  table by name), so they need no kernel: `ABS`, `SIGN`, `GREATEST` and `LEAST` are `CASE`s, in
+  which the last two leave NULLs out; `CEIL` is `-FLOOR(-x)`; `IFNULL` is a `COALESCE` and `IF` a
+  `CASE`;
   `CONCAT` and `CONCAT_WS` are `||` with a NULL as no text; `LEFT` is a `SUBSTRING`; `RIGHT` and a
   `SUBSTRING` from before the end, `REGEXP_REPLACE`s, up to about 30 characters; `STRPOS`,
   `INSTR` and `POSITION` of a text the query writes, the length before it; `YEAR(x)` and the like

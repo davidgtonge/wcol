@@ -55,7 +55,7 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
         "date and time functions and literals",
         &["E29", "E30", "E31", "E32", "F59", "F60", "F61", "F62"],
     ),
-    ("hash and abs", &["E34", "E42"]),
+    ("hash", &["E34"]),
     ("CASE in its simple form", &["E24"]),
     (
         "aggregates WCOL lacks, FILTER, and SUM or AVG of DISTINCT",
@@ -103,7 +103,6 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
     ),
     ("LZ4 and Brotli pages", &["P05", "P06", "P07b"]),
     ("BYTE_STREAM_SPLIT floats", &["P10", "P10b"]),
-    ("a text range", &["F12", "F12b"]),
     (
         "randomized ClickBench queries with joins, or IN, EXISTS or scalar subqueries, \
          besides the above",
@@ -137,9 +136,17 @@ const REFUSED: &[(&str, &[&str])] = &[
         &["S348"],
     ),
     (
+        "a GROUP BY of an alias in a query joined to several correlated subqueries: only the \
+         table's columns settle whether it is one of them",
+        &["S360"],
+    ),
+    (
         "DuckDB rounds a DECIMAL by its digits; WCOL computes one in a double, which may lie on \
          the other side of a tie or a whole number",
-        &["E463", "E464", "E467", "E468", "E469"],
+        &[
+            "E463", "E464", "E467", "E468", "E469", "E473", "E474", "E475", "E476", "E477", "E478",
+            "E479", "E490", "E491", "E492", "E493", "E494", "E495",
+        ],
     ),
 ];
 

@@ -30,7 +30,7 @@ fn units(scale: u8) -> Result<i64, PlanError> {
 
 /// `expr` as DuckDB reads a number beside a DECIMAL, its units and their scale: an integer or a
 /// number written with a point, or arithmetic of them; not one with an exponent, a DOUBLE.
-pub(super) fn literal(expr: &Expr<'_>) -> Option<(i64, u8)> {
+pub(in crate::plan::sql_parser) fn literal(expr: &Expr<'_>) -> Option<(i64, u8)> {
     if fold::is_double(expr) {
         return None;
     }
@@ -40,7 +40,10 @@ pub(super) fn literal(expr: &Expr<'_>) -> Option<(i64, u8)> {
 }
 
 /// The scale of a result of `op` on DECIMALs of `scales`, and the scale each is brought to first.
-fn result_scale(multiplies: bool, [left, right]: [u8; 2]) -> Result<(u8, [u8; 2]), PlanError> {
+pub(in crate::plan::sql_parser) fn result_scale(
+    multiplies: bool,
+    [left, right]: [u8; 2],
+) -> Result<(u8, [u8; 2]), PlanError> {
     let (scale, operands) = match multiplies {
         true => (left + right, [left, right]),
         false => (left.max(right), [left.max(right); 2]),
@@ -95,13 +98,14 @@ impl Columns<'_, '_> {
                 of,
             });
         };
-        if let (false, [Some(a), Some(b)]) = (op == ArithOp::Div, scales) {
+        let [a, b] = scales;
+        if let (false, Some(a), Some(b)) = (op == ArithOp::Div, a, b) {
             let (scale, [to_a, to_b]) = result_scale(op == ArithOp::Mul, [a, b])?;
             let left = self.rescaled(left, a, to_a)?;
             let right = self.rescaled(right, b, to_b)?;
             return self.integers(op, left, right, scale);
         }
-        let (left, right) = (self.float(left)?, self.float(right)?);
+        let (left, right) = (self.float(left, a)?, self.float(right, b)?);
         self.add(ColumnExpr::Arith {
             op,
             left,
@@ -214,16 +218,19 @@ impl Columns<'_, '_> {
         self.integers(ArithOp::Mul, id, by, to)
     }
 
-    /// Number `id` as a double.
-    pub(super) fn float(&mut self, id: u32) -> Result<u32, PlanError> {
-        match self.scale(id) {
-            None => self.as_type(id, Type::Float),
-            Some(0) => self.add(ColumnExpr::Cast {
-                column: id,
-                to: CastTo::Float,
-            }),
-            Some(scale) => {
-                let right = self.add(ColumnExpr::Constant(Value::Int(units(scale)?)))?;
+    /// Number `id` as a double, `scale` of its digits after the point where it is held by them.
+    pub(super) fn float(&mut self, id: u32, scale: Option<u8>) -> Result<u32, PlanError> {
+        let units = match scale {
+            None | Some(0) => return self.as_type(id, Type::Float),
+            Some(scale) => units(scale)?,
+        };
+        match self.constant(id) {
+            Some(digits) => {
+                let value = digits as f64 / units as f64;
+                self.add(ColumnExpr::Constant(Value::Float(value.to_bits())))
+            }
+            None => {
+                let right = self.add(ColumnExpr::Constant(Value::Int(units)))?;
                 self.add(ColumnExpr::Arith {
                     op: ArithOp::Div,
                     left: id,
@@ -256,7 +263,7 @@ impl Columns<'_, '_> {
         for (id, scale) in ids.iter_mut().zip(scales) {
             *id = match (floats, scale) {
                 (false, Some(scale)) => self.printed(*id, scale, to)?,
-                _ => self.float(*id)?,
+                (_, scale) => self.float(*id, scale)?,
             };
         }
         Ok((ids, if floats { Type::Float } else { Type::Int }))

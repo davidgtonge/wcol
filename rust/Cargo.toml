@@ -5,6 +5,7 @@ members = [
   "wcol-exec",
   "wcol-plan",
   "wcol-node-wasm",
+  "wcol-nodejs",
   "wcol-coordinator-wasm",
   "wcol-reducer-server",
   "wcol-aggregate",

@@ -282,6 +282,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 
 [[package]]
+name = "libloading"
+version = "0.9.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a1832accd5a4ca2795ace4d05d15c4039be15b62d3b950eff99746a990e3cc10"
+dependencies = [
+ "cfg-if",
+ "windows-link",
+]
+
+[[package]]
 name = "libmimalloc-sys"
 version = "0.1.49"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -320,6 +330,15 @@ checksum = "1fa76a2c86f704bdb222d66965fb3d63269ce38518b83cb0575fca855ebb6316"
 dependencies = [
  "adler2",
  "simd-adler32",
+]
+
+[[package]]
+name = "napi-sys"
+version = "3.4.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d153beb7d5c973f4b9395be8a83054a28968b61188f1dd1a2cc2321af22daea2"
+dependencies = [
+ "libloading",
 ]
 
 [[package]]
@@ -612,6 +631,21 @@ version = "0.1.0"
 dependencies = [
  "dlmalloc",
  "wcol-exec",
+]
+
+[[package]]
+name = "wcol-nodejs"
+version = "0.1.0"
+dependencies = [
+ "libmimalloc-sys",
+ "mimalloc",
+ "napi-sys",
+ "serde",
+ "serde_json",
+ "wcol",
+ "wcol-data",
+ "wcol-exec",
+ "wcol-plan",
 ]
 
 [[package]]

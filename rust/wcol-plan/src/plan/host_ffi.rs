@@ -20,8 +20,9 @@ thread_local! {
 }
 
 /// A `POST /jobs` body (UTF-8 JSON) → `{"kind":..,"sources":[..]}`: the objects whose footers
-/// [`wcol_plan_job`] needs, in order, and the Iceberg tables whose data files are. Output at [`wcol_plan_output_ptr`].
-#[no_mangle]
+/// [`wcol_plan_job`] needs, in order, and the Iceberg tables whose data files are. Output at
+/// [`wcol_plan_output_ptr`].
+#[cfg_attr(target_arch = "wasm32", no_mangle)]
 pub unsafe extern "C" fn wcol_job_sources(ptr: *const u8, len: u32) -> u32 {
     // SAFETY: the host's request, lent for the call.
     let Some(request @ [_, ..]) = (unsafe { bytes_at(ptr, len) }) else {
@@ -45,7 +46,7 @@ pub unsafe extern "C" fn wcol_job_sources(ptr: *const u8, len: u32) -> u32 {
 /// files read so far, a `u32` count then each one's bytes, → what to read next, or the table
 /// ([`read_table_wire`](crate::plan::iceberg_table::read_table_wire)), as JSON at
 /// [`wcol_plan_output_ptr`].
-#[no_mangle]
+#[cfg_attr(target_arch = "wasm32", no_mangle)]
 pub unsafe extern "C" fn wcol_iceberg_table(ptr: *const u8, len: u32) -> u32 {
     // SAFETY: the host's request, lent for the call.
     let Some(input @ [_, ..]) = (unsafe { bytes_at(ptr, len) }) else {
@@ -58,7 +59,7 @@ pub unsafe extern "C" fn wcol_iceberg_table(ptr: *const u8, len: u32) -> u32 {
 }
 
 /// Build a page-compact concat program from shard footers (preserve row groups).
-#[no_mangle]
+#[cfg_attr(target_arch = "wasm32", no_mangle)]
 pub unsafe extern "C" fn wcol_concat_program(ptr: *const u8, len: u32) -> u32 {
     // SAFETY: the host's request, lent for the call.
     let Some(request @ [_, ..]) = (unsafe { bytes_at(ptr, len) }) else {
@@ -72,7 +73,7 @@ pub unsafe extern "C" fn wcol_concat_program(ptr: *const u8, len: u32) -> u32 {
 
 /// Plan a job's next graph, after the steps run so far (see
 /// [`plan_job_wire`](crate::plan::job_plan::plan_job_wire)). Output at [`wcol_plan_output_ptr`].
-#[no_mangle]
+#[cfg_attr(target_arch = "wasm32", no_mangle)]
 pub unsafe extern "C" fn wcol_plan_job(ptr: *const u8, len: u32) -> u32 {
     // SAFETY: the host's request, lent for the call.
     let Some(request @ [_, ..]) = (unsafe { bytes_at(ptr, len) }) else {
@@ -96,7 +97,7 @@ fn set_plan_output(out: Vec<u8>) -> u32 {
 }
 
 /// Bytes of the last planner call's result; valid until the next call.
-#[no_mangle]
+#[cfg_attr(target_arch = "wasm32", no_mangle)]
 pub extern "C" fn wcol_plan_output_ptr() -> *const u8 {
     PLAN_OUTPUT.with(|cell| cell.borrow().as_ptr())
 }

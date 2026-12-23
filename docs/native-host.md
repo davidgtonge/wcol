@@ -36,7 +36,7 @@ unchanged.
 | 5. A transport of its own | Implemented, tested | `EdgeTransport::Thread`, `CrossSlot::Thread` from a job's `"host": "native"` (`wcol-plan/src/plan/job_plan.rs`, `apply_planner_hints`); `wiring::wire` refuses Durable Object transports; `cross_slot_edges_take_the_configs_transport`, `a_native_plan_moves_edges_between_slots_on_threads`, `graphs_the_ports_cannot_carry_are_refused` |
 | 6. I/O threads | Implemented, tested | `pread` on the job's file (`Source::File`); `threads.rs` (`io`, `Host::reserve`, `Host::submit`, `Threads::io_places`); reads land in the scan's own buffer (`read_lend`, `read_give_back`); claims inline (`claims.rs`, `Claims::next`); `thread_counts()` runs with read jitter and a one-place queue; `a_threaded_run_fails_with_reads_in_flight` |
 | 7. Floors at open, each byte once | Implemented, tested | `run_native::check_budget`, `NativeError::OverBudget`; `run_native/memory.rs` reserves every floor before any task opens, but for scans of rows that take turns, and grants the rest (`floors_over_the_budget_open_nothing`, `a_growth_is_granted_whole_or_refused`); a reducer's floor is its opening table, its spill block and two merge blocks. Outstanding: process memory is not checked against the budget |
-| 8. Placement | Implemented | `wcol/src/run_native/` behind `wcol`'s `native` feature; the pool calls behind `wcol-exec`'s, so not in the node Wasm; `wcol::native_job` and the `wcol` command (`wcol/src/bin/wcol.rs`) |
+| 8. Placement | Implemented | `wcol/src/run_native/` behind `wcol`'s `native` feature; the pool calls behind `wcol-exec`'s, so not in the node Wasm; `wcol::native_job` and the `wcol` command (`wcol/src/command.rs`) |
 | 9. `Send` without `unsafe` | Implemented, checked at compile time | `assert_send` on `StreamPoolSession`, `ReduceTask`, `ScanTask` and `FinaliseTask` |
 | 10. Copies before scheduler tuning | Implemented | stage 5's copies are out (but Workers' scan reads); no scheduler tuning was made |
 
@@ -469,7 +469,7 @@ A panic in a task, as it opens, steps or ends (its sink's flush included), is th
   - **Whole or not there.** Each task that writes has its own file, in a hidden folder beside
     the target (`.<name>.wcol-<pid>`, `Unfinished`). Only a whole export gets its target's name:
     a folder by a rename, a file by a hard link, which fails on a name taken. A failure removes
-    the hidden folder, and so do Ctrl-C, SIGTERM and SIGHUP in the command, but for one that it
+    the hidden folder, and so do `--timeout`, Ctrl-C, SIGTERM and SIGHUP in the command, but for one that it
     was started to ignore, as SIGHUP under `nohup`. SIGKILL and a power cut leave the folder.
     Nothing is synced, so a power cut soon after may still lose a finished export.
   - **A folder's files** are `part-00000.parquet` on, in the order of a sorted export's rows, or
@@ -636,10 +636,22 @@ A panic in a task, as it opens, steps or ends (its sink's flush included), is th
 - **Such a scan waits for room to grow** (`Pool::grow`). It has nowhere to spill, so a refusal
   fails the run, though the scans beside it may hold what it lacks only while they move a
   buffer. Its growth is answered once a task has grown or ended and it fits, and is refused only
-  when no task runs that could give memory back. Before, a larger budget could fail where a
-  smaller one ran: 500k rows of ClickBench's hits, 105 columns, to Parquet on four threads ran at
-  512 MiB, one scan at a time, and failed at 1 GiB, where three scans of 258 MiB shared 128 MiB to
-  grow in and each asked for 59 at once (`a_larger_budget_refuses_no_export_that_ran`).
+  when no task runs that could give memory back. Where the eighth kept for growths lacks room,
+  it may have what the scans' seven eighths have left (`Pool::lent`), and no other scan opens
+  while it waits. Before, a larger budget could fail where a smaller one ran: 500k rows of
+  ClickBench's hits, 105 columns, to Parquet on four threads ran at 512 MiB, one scan at a time,
+  and failed at 1 GiB, where three scans of 258 MiB shared 128 MiB to grow in and each asked for
+  59 at once (`a_larger_budget_refuses_no_export_that_ran`). And 2M rows with pages of 34 MiB,
+  which DuckDB wrote, failed at 1 GiB with 119 MiB of the scans' room idle.
+- **A scan opens beside another only where one could still grow** (`Pool::left_by`). Scans that
+  all wait for room are all refused, since none can end. So past the first, a scan opens only if
+  what is left holds the most any scan has asked for past its floor, and no less than half a
+  floor, as scans open before any has asked: 2M rows that DuckDB wrote asked for two fifths of
+  one. Before, four scans of long text that each asked for 18 MiB ran at 40 to 112 MiB and from
+  136, and failed at 120 and 128, where two opened with 15 MiB left. This is an estimate, not a
+  promise: where scans ask for more than half a floor, or for more than those before them did,
+  an export may still fail at a budget above one where it ran. Texts of 10 KiB, which ask for 60
+  MiB past floors of 57, ran at 128 to 152 MiB and failed at 160 to 184.
 - **A plan over budget is a typed error.** Nothing falls back, and the host shrinks nothing to
   fit.
 - **Two measurements, reported apart:**

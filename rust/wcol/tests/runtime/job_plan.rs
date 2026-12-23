@@ -2606,8 +2606,9 @@ fn a_page_past_its_room_grows_by_a_grant_within_the_budget() {
     }
 }
 
-/// An export that runs within a budget runs within a larger one, where more of its scans run at
-/// once: each asks for room for its rows' text, and waits for what the others hold.
+/// An export that runs within a budget runs within the larger ones too, where more of its scans
+/// run at once: each asks for room for its rows' text, and waits for what the others hold. These
+/// ask for no more than half a floor where two scans fit, which is what `Pool::left_by` allows for.
 #[test]
 fn a_larger_budget_refuses_no_export_that_ran() {
     use compact_parquet_thrift::encode::{Column, ColumnValues, SNAPPY};
@@ -2644,8 +2645,8 @@ fn a_larger_budget_refuses_no_export_that_ran() {
                 Err(other) => panic!("{mib} MiB: {other:?}"),
             }
         };
-        // At the least of them one scan alone asks for more than is left; the most holds all four.
-        let ran: Vec<bool> = (128..=640).step_by(32).map(runs).collect();
+        // The least holds a scan but not its text, the next one scan's, and the most all four's.
+        let ran: Vec<bool> = (32..=640).step_by(8).map(runs).collect();
         assert_eq!((ran[0], ran[1]), (false, true), "seed {seed}");
         assert!(ran.is_sorted(), "seed {seed}: {ran:?}");
     }

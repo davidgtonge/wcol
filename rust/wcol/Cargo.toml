@@ -10,7 +10,7 @@ default-run = "wcol"
 wcol-parquet = { path = "../wcol-parquet", default-features = false }
 wcol-data = { path = "../wcol-data" }
 wcol-exec = { path = "../wcol-exec", features = ["coordinator", "native"] }
-wcol-plan = { path = "../wcol-plan" }
+wcol-plan = { path = "../wcol-plan", features = ["native"] }
 serde_json = "1"
 # The process's CPU time and resident peak (`getrusage`), and the machine's memory.
 libc = "0.2"
@@ -45,6 +45,10 @@ kmeans = ["wcol-exec/kmeans", "wcol-plan/kmeans"]
 [[test]]
 name = "clickbench_exec_group"
 path = "tests/runtime/clickbench_exec_group.rs"
+[[test]]
+name = "command"
+path = "tests/runtime/command.rs"
+required-features = ["native"]
 [[test]]
 name = "duckdb_fixture"
 path = "tests/runtime/duckdb_fixture.rs"
@@ -89,7 +93,7 @@ required-features = ["native"]
 
 [[bin]]
 name = "wcol"
-path = "src/bin/wcol.rs"
+path = "src/main.rs"
 required-features = ["native"]
 
 [[bin]]
@@ -130,6 +134,11 @@ required-features = ["native", "alloc-track-native"]
 [[test]]
 name = "feature_matrix"
 path = "tests/runtime/feature_matrix.rs"
+
+[[test]]
+name = "query_rows"
+path = "tests/runtime/query_rows.rs"
+required-features = ["native"]
 
 [[example]]
 name = "memory_fuzz"

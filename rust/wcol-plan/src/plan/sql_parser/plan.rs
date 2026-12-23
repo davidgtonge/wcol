@@ -27,6 +27,11 @@ mod day;
 mod decimal;
 mod function;
 mod scaled;
+#[cfg(feature = "native")]
+pub(super) use {
+    function::expression,
+    scaled::{literal as decimal_literal, result_scale},
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Column<'a> {
@@ -776,8 +781,8 @@ impl<'q, 'a> Columns<'q, 'a> {
                     CastTo::Float => self.operand(expr)?,
                     _ => self.number(expr)?,
                 };
-                if self.scale(column).is_some() {
-                    return self.float(column);
+                if let scale @ Some(_) = self.scale(column) {
+                    return self.float(column, scale);
                 }
                 // DuckDB rounds a DECIMAL's tie away from zero, a DOUBLE's to even, as a cast does.
                 if to != CastTo::Float && self.jumping([&**expr])? == NumberKind::Decimal {
@@ -2256,7 +2261,7 @@ pub(super) fn timestamp(text: &str, utc: bool) -> Option<Exact> {
 }
 
 /// Days since 1970-01-01 for an ISO `YYYY-MM-DD` date.
-pub(super) fn date_days(text: &str) -> Option<i64> {
+pub(in crate::plan) fn date_days(text: &str) -> Option<i64> {
     let bytes = text.as_bytes();
     if bytes.len() != 10 || bytes[4] != b'-' || bytes[7] != b'-' {
         return None;

@@ -23,10 +23,8 @@ jobs:
           python-version: "3.14"
       - name: Build before and after
         run: |
-          git apply python/bench/forward.patch python/bench/batch.patch
-          for which in after deep; do
-            [ $which = after ] || sed -i 's/^const WAITING: usize = 1;/const WAITING: usize = 4096;/' rust/wcol/src/arrow.rs
-            grep '^const WAITING' rust/wcol/src/arrow.rs
+          for which in base scans; do
+            git apply python/bench/$which.patch
             python -m venv "$RUNNER_TEMP/$which"
             . "$RUNNER_TEMP/$which/bin/activate"
             pip install --quiet maturin==1.17.0 -r python/tests/requirements.txt
@@ -37,9 +35,14 @@ jobs:
           done
       - name: Data
         run: |
-          "$RUNNER_TEMP/after/bin/python" python/bench/compare.py data 10 "$RUNNER_TEMP/data"
+          "$RUNNER_TEMP/scans/bin/python" python/bench/compare.py data 10 "$RUNNER_TEMP/data"
           cat "$RUNNER_TEMP"/data/*.parquet > /dev/null
-      - name: Waiting
+      - name: Python tests
         run: |
-          set -o pipefail; lscpu | grep 'Model name'; W="$PWD"; T="$RUNNER_TEMP"; cd "$T"
-          after/bin/python "$W/python/bench/wait.py" "$T/data/hits.parquet" "$T/after/bin/python" "$T/deep/bin/python"
+          . "$RUNNER_TEMP/scans/bin/activate"
+          python -m pytest -q python/tests || echo "::error::python tests failed"
+      - name: Compare
+        run: |
+          set -o pipefail; lscpu | grep 'Model name'; T="$RUNNER_TEMP"; W="$PWD"; cd "$T"
+          "$T/scans/bin/python" "$W/python/bench/ab.py" "$T/data/hits.parquet" 5 "$T/base/bin/python" "$T/scans/bin/python"
+          "$T/scans/bin/python" "$W/python/bench/wait.py" "$T/data/hits.parquet" "$T/base/bin/python" "$T/scans/bin/python"

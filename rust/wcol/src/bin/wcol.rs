@@ -37,7 +37,7 @@ use std::time::Instant;
 
 use serde_json::{Map, Value};
 use wcol::alloc_track;
-use wcol::export::{parquet_body, run_export, Options, Target, Unfinished};
+use wcol::export::{self, parquet_body, run_export, Options, Target, Unfinished};
 use wcol::native_job::{default_scans, footer, json_body, plan, run_job};
 use wcol::run_native::{Executor, Order, Source, Threads};
 use wcol_plan::plan::job_plan::PlanRequest;
@@ -48,7 +48,7 @@ use wcol_plan::plan::job_plan::PlanRequest;
 #[global_allocator]
 static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-/// Workers' batch rows (`plan-dispatch.ts`).
+/// Rows of a JSON job's batches, as Workers have them (`plan-dispatch.ts`).
 const BATCH_ROWS: u32 = 32_768;
 /// Rows an answer may hold before it is cut short and marked truncated, unless `--row-cap` says.
 const ROW_CAP: u32 = 100_000;
@@ -271,16 +271,22 @@ fn run(args: &Args, out: &mut impl Write) -> Result<(), String> {
     let started = Instant::now();
     let file = File::open(&args.path).map_err(|err| format!("{}: {err}", args.path))?;
     let (table, sql, memory, hints) = (&args.table, &args.sql, Some(args.budget), Map::new());
-    let body = match &args.output {
-        None => json_body(table, sql, args.row_cap, memory, &hints),
-        Some((target, options)) => parquet_body(table, sql, target, options, memory, &hints),
+    let (body, batch_rows) = match &args.output {
+        None => {
+            let body = json_body(table, sql, args.row_cap, memory, &hints);
+            (body, BATCH_ROWS)
+        }
+        Some((target, options)) => {
+            let body = parquet_body(table, sql, target, options, memory, &hints);
+            (body, export::BATCH_ROWS)
+        }
     };
     let mut body: Value = serde_json::from_str(&body).map_err(|err| err.to_string())?;
     body["sources"][&args.table]["types"] = Value::Object(args.types.clone());
     let body = body.to_string();
     let request = PlanRequest {
         max_nodes: args.nodes,
-        batch_rows: BATCH_ROWS,
+        batch_rows,
         body: &body,
         footers: vec![footer(&file).map_err(|why| format!("{}: {why}", args.path))?],
         min_bytes_per_node: None,

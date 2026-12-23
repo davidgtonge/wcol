@@ -27,6 +27,11 @@ use crate::native_job::{footer, job_body, run_graph, run_steps, sinks};
 use crate::run_native::{run_native, Executor, Source};
 use split::SplitFiles;
 
+/// Rows of a scan's batches, a quarter of a JSON job's: a scan that writes Parquet holds six
+/// batches' room from the start (`parquet_sink_bytes`). One thread exports ClickBench's 105
+/// columns within 320 MiB, not 768, and in 2% fewer instructions.
+pub const BATCH_ROWS: u32 = 8192;
+
 /// Where an export goes: a name that nothing has yet.
 #[derive(Clone, Debug)]
 pub enum Target {

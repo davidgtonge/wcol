@@ -132,7 +132,7 @@ fn printed(columns: &[Column], batch: &Batch, row: usize) -> Value {
 fn entry(column: &OwnedColumn, row: usize) -> Option<Entry<'_>> {
     let (nulls, entry) = match column {
         OwnedColumn::I64 { values, nulls, .. } => {
-            let value = values.view().iter().nth(row).unwrap();
+            let value = values.view().get(row);
             (nulls, Entry::Int(value))
         }
         OwnedColumn::F64 { values, nulls, .. } => {

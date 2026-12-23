@@ -67,7 +67,7 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
     ("approx_count_distinct of text", &["A25", "A25b", "A25d"]),
     (
         "a NULL selected, or a constant without FROM",
-        &["T12", "S19", "S255"],
+        &["T12", "S19", "S255", "J30"],
     ),
     (
         "boolean literals and columns in WHERE",

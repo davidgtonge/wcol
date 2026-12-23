@@ -11,6 +11,7 @@ on:
   pull_request:
     paths:
       - .github/workflows/npm.yml
+      - clickbench/wcol/queries.sql
       - nodejs/**
       - rust/Cargo.lock
       - rust/wcol-nodejs/**
@@ -127,6 +128,9 @@ jobs:
       - name: What an answer costs
         if: ${{ !cancelled() && env.ADDON && github.event_name == 'pull_request' }}
         run: node nodejs/test/cost.js
+      - name: What a connection saves
+        if: ${{ !cancelled() && env.ADDON && github.event_name == 'pull_request' }}
+        run: node nodejs/test/connection-cost.js
 
   # The packages alone, in an empty folder, on images with nothing else.
   install:

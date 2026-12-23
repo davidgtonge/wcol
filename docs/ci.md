@@ -71,12 +71,14 @@ its tests run (`npm run test:nodejs` on your machine):
 - every query of the feature matrix, the randomized ClickBench list and ClickBench, in rows and in
   typed arrays, each value against the `wcol` command's JSON;
 - what a query holds: its threads, files and memory when it is unread, read slowly, left early,
-  aborted, or forgotten.
+  aborted, or forgotten;
+- a connection's queue, and files that change under it. The example server gets ClickBench's 43
+  queries at once, and no two may run at the same time.
 
 On x86-64 Linux the package also runs under an emulated Nehalem, which has no AVX2: any AVX2
 instruction before the add-on has looked at the CPU would end the process, and the test expects the
 message instead. On a PR, `nodejs/test/cost.js` measures what an answer of a million rows costs in
-JavaScript each way. `install` runs the packages alone on clean images: Node.js 22, 24 and 26, glibc
+JavaScript each way, and `nodejs/test/connection-cost.js` what a connection saves a query. `install` runs the packages alone on clean images: Node.js 22, 24 and 26, glibc
 2.28, and Alpine, where it expects the message that WCOL needs glibc.
 
 Publishing to npm is in the workflow and off, until the repository variable `NPM_PUBLISH` is `on`.

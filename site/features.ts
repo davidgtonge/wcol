@@ -78,7 +78,7 @@ const FEATURES: readonly { readonly group: string; readonly rows: readonly Featu
     group: "Output and tools",
     rows: [
       ["Rows as JSON", EVERYWHERE],
-      ["Results as Parquet files", ["yes", "no", "yes"], "Not of a join yet."],
+      ["Results as Parquet files", ["yes", "no", "yes"]],
       [`<a href="/docs/install/#nodejs">A Node.js package</a>`, ["yes", "no", "no"]],
       ["Answers as Arrow, for programs in Rust", ["yes", "no", "no"], `In <a href="${MAIN}/docs/arrow.md">a build with Arrow</a>.`],
       ["A dbt adapter", ["soon", "no", "no"]],

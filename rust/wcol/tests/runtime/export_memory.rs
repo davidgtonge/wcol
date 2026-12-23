@@ -26,9 +26,10 @@ const COLUMNS: usize = 105;
 /// Rows of the wide table: past a row group of the default 65,536.
 const ROWS: usize = 70_000;
 
-/// A Parquet file of `COLUMNS` columns and `ROWS` rows, `group_rows` to a row group: BIGINTs all
-/// distinct, or the same thousand texts over and over, which reach a sink as dictionary ids.
-fn wide_file(logical: Logical, group_rows: usize) -> Vec<u8> {
+/// A Parquet file of `COLUMNS` columns and `ROWS` rows, `group_rows` to a row group: BIGINTs, the
+/// same `distinct` over and over, or the same thousand texts, which reach a sink as dictionary
+/// ids.
+fn wide_file(logical: Logical, distinct: usize, group_rows: usize) -> Vec<u8> {
     let texts = logical == Logical::String;
     let columns = (0..COLUMNS)
         .map(|column| ParquetSinkColumn {
@@ -64,7 +65,7 @@ fn wide_file(logical: Logical, group_rows: usize) -> Vec<u8> {
                 let ids = numbers.map(|number| (number % 1000) as u32).collect();
                 batch.push_dict_id_column(column as u32, ids, valid, dictionary.clone());
             } else {
-                let values = numbers.map(|number| number as i64).collect();
+                let values = numbers.map(|number| (number % distinct) as i64).collect();
                 batch.push_i64_column(column as u32, values, valid);
             }
         }
@@ -100,8 +101,11 @@ fn peak_and_floors(exec: &wcol_plan::plan::ExecutionPlan, file: &[u8]) -> (usize
 /// the native binaries'. Row groups are the default 65,536 rows, which at 105 columns would
 /// hold about 60 MiB of cells.
 fn a_wide_single_file_export_stays_within_its_floors() {
-    let plain = wide_file(Logical::None, 8192);
-    let coded = wide_file(Logical::String, ROWS);
+    let plain = wide_file(Logical::None, usize::MAX, 8192);
+    // Plain values that the sink builds dictionaries of: few entries, and many.
+    let few = wide_file(Logical::None, 1000, 8192);
+    let many = wide_file(Logical::None, 1_000_003, 8192);
+    let coded = wide_file(Logical::String, 1000, ROWS);
     // (the file, rows a batch, the query, the memory it is planned for: 0 for any)
     let whole = "SELECT * FROM t";
     let limited = "SELECT * FROM t LIMIT 69000";
@@ -111,6 +115,11 @@ fn a_wide_single_file_export_stays_within_its_floors() {
         (&plain, 1024, limited, 0),
         (&plain, 32_768, whole, 0),
         (&plain, 32_768, limited, 0),
+        (&few, 1024, whole, 0),
+        (&few, 1024, whole, 64 << 20),
+        (&few, 32_768, whole, 0),
+        (&few, 1024, limited, 0),
+        (&many, 1024, whole, 0),
         (&coded, 1024, whole, 0),
         (&coded, 1024, whole, 64 << 20),
         (&coded, 1024, limited, 0),
@@ -175,7 +184,7 @@ fn the_end_of_an_export_holds_no_more_than_its_writing() {
     const TINY: u32 = 32;
     // Past what the counting itself and the names of the files take.
     const BESIDES: usize = 64 << 10;
-    let file = wide_file(Logical::None, 8192);
+    let file = wide_file(Logical::None, usize::MAX, 8192);
     for scans in [1, 3] {
         let (writing, all) = exported(&file, TINY, scans).unwrap();
         assert!(

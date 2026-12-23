@@ -102,6 +102,20 @@ fn a_decimal_beside_a_double_is_one() {
     }
 }
 
+/// A literal's digits are its own number again where a double is asked of them.
+#[test]
+fn a_literal_beside_a_decimal_made_a_double_keeps_its_point() {
+    for (of, literal) in [
+        ("m / 2.5", 2.5f64),
+        ("23.4 / m", 23.4),
+        ("m / 12", 12.0),
+        ("COALESCE(m, x, 0.25)", 0.25),
+    ] {
+        let literal = ColumnExpr::Constant(Value::Float(literal.to_bits()));
+        assert!(value(of).1.contains(&literal), "{of}");
+    }
+}
+
 /// The values of a `CASE`, GREATEST and ABS are DECIMALs of one unit, a literal's too.
 #[test]
 fn values_beside_a_decimal_are_of_its_unit() {

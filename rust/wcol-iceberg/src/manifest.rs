@@ -92,6 +92,9 @@ pub struct DataFile {
     /// Of the columns asked for ([`TableFiles::read`]), where it is known: what its writer said,
     /// then its partition.
     pub ranges: Ranges,
+    /// The columns, by field id, whose one value in the file its partition holds, if not NULL: the
+    /// file itself may lack them.
+    pub partitioned: Vec<i32>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -182,7 +185,7 @@ impl TableFiles {
         room: &mut Room,
     ) -> Result<(), Error> {
         let mut wanted = entry::ALL.to_vec();
-        let spec = spec(&table.specs, manifest.spec).filter(|_| !ranged.is_empty());
+        let spec = spec(&table.specs, manifest.spec);
         if !ranged.is_empty() {
             wanted.extend(entry::LOWER_BOUNDS.iter().chain(&entry::UPPER_BOUNDS));
         }
@@ -207,16 +210,19 @@ impl TableFiles {
             let Some(Value::Record(file)) = record.get(entry::DATA_FILE) else {
                 return Err(Malformed("a manifest entry without a file"));
             };
+            let partition = match (spec, file.get(entry::PARTITION)) {
+                (Some(spec), Some(Value::Record(values))) => Some((spec, values)),
+                _ => None,
+            };
             let ranges = || {
                 let said = ranged.iter();
                 let said = said.filter_map(|column| Some((column.id, range(file, column)?)));
-                let partition = match (spec, file.get(entry::PARTITION)) {
-                    (Some(spec), Some(Value::Record(values))) => spec.of_file(values, ranged),
-                    _ => Vec::new(),
-                };
-                said.chain(partition).collect()
+                let of_file = partition.map(|(spec, values)| spec.of_file(values, ranged));
+                said.chain(of_file.into_iter().flatten()).collect()
             };
-            self.add(file, sequence_number, manifest.deletes, ranges)
+            let partitioned =
+                partition.map_or_else(Vec::new, |(spec, values)| spec.columns_held(values));
+            self.add(file, sequence_number, manifest.deletes, ranges, partitioned)
         })
     }
 
@@ -227,6 +233,7 @@ impl TableFiles {
         sequence_number: i64,
         deletes: bool,
         ranges: impl FnOnce() -> Ranges,
+        partitioned: Vec<i32>,
     ) -> Result<u64, Error> {
         if file.get(entry::KEY_METADATA).is_some() {
             return Err(Unsupported("encrypted files".into()));
@@ -245,12 +252,15 @@ impl TableFiles {
             (0, "parquet") => {
                 let ranges = ranges();
                 bytes += range_bytes(&ranges);
+                // Here, then as text for the host and as what it gives back.
+                bytes += 32 * partitioned.capacity() as u64;
                 self.data.push(DataFile {
                     path,
                     length,
                     records,
                     sequence_number,
                     ranges,
+                    partitioned,
                 });
             }
             (1, "parquet" | "puffin") => self.deletes.push(DeleteFile {

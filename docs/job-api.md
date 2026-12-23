@@ -67,6 +67,7 @@ WCOL refuses a table that it cannot read in full, and says why:
 - Its metadata, deletes included, is over 16 MiB, or takes over 40 MiB of memory once read. A table may have about 50,000 data files, 12,000 snapshots or 1.3 million deleted rows. To make its metadata smaller, expire old snapshots, rewrite its manifests and compact its deletes.
 - A data file is not Parquet, is encrypted, has no field ids, or is in a bucket that the catalog's settings do not list.
 - A column's type was widened after some files were written, or older files need its default value.
+- A data file leaves out a column whose value its partition holds, as a table moved from Hive may have.
 
 A nested column is refused only if the query reads it.
 

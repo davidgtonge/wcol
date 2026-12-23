@@ -56,6 +56,9 @@ pub struct IcebergTable {
     /// The deleted rows of each data file, by their index in it, ascending. Empty when the
     /// table has none.
     pub deleted: Vec<Vec<u64>>,
+    /// The columns of each data file, by field id, whose value its partition holds. Empty when no
+    /// file has one.
+    pub partitioned: Vec<Vec<i32>>,
 }
 
 /// The table whose metadata file, then manifest list, then manifests, then files of deleted
@@ -233,6 +236,10 @@ fn whole(schema: &Value, files: TableFiles, deleted: &[Vec<u64>]) -> TableRead {
     if deleted.iter().any(|rows| !rows.is_empty()) {
         table["deleted"] = deleted.iter().map(|rows| gaps(rows)).collect();
     }
+    if files.data.iter().any(|file| !file.partitioned.is_empty()) {
+        let partitioned = files.data.iter().map(|file| file.partitioned.as_slice());
+        table["partitioned"] = partitioned.collect();
+    }
     TableRead::Whole {
         table: table.to_string(),
         files: files.data.into_iter().map(|file| file.path).collect(),
@@ -264,7 +271,7 @@ fn rows_of_gaps(text: &str) -> Option<Vec<u64>> {
 impl IcebergTable {
     /// The table of `text`, which [`read_table`] gave.
     pub fn parse(text: &[u8]) -> WcolResult<Self> {
-        let table: Value = serde_json::from_slice(text).map_err(|_| "a table is not JSON")?;
+        let mut table: Value = serde_json::from_slice(text).map_err(|_| "a table is not JSON")?;
         let deleted = match table.get("deleted") {
             None => Some(Vec::new()),
             Some(deleted) => deleted.as_array().and_then(|files| {
@@ -279,8 +286,17 @@ impl IcebergTable {
         if !deleted.is_empty() && deleted.len() as u64 != files {
             return Err("an Iceberg table's deleted rows are not of its files".into());
         }
+        let partitioned: Vec<Vec<i32>> = match table.get_mut("partitioned") {
+            None => Vec::new(),
+            Some(files) => serde_json::from_value(files.take())
+                .map_err(|_| "a table's partitioned columns are not its planner's")?,
+        };
+        if !partitioned.is_empty() && partitioned.len() as u64 != files {
+            return Err("an Iceberg table's partitioned columns are not of its files".into());
+        }
         Ok(Self {
             files: files as usize,
+            partitioned,
             columns: wcol_iceberg::columns(&table["schema"]).map_err(classed)?,
             deleted,
         })
@@ -300,7 +316,7 @@ impl IcebergTable {
         let footers: Option<Vec<_>> = files.iter().map(TableFile::footer).collect();
         let footers = footers.ok_or("an Iceberg table's data file is not Parquet")?;
         let deleted = self.deleted.iter().map(Vec::as_slice);
-        as_table(&self.columns, &footers)?
+        as_table(&self.columns, &footers, &self.partitioned)?
             .into_iter()
             .zip(deleted.chain(std::iter::repeat(&[][..])))
             .map(|(file, rows)| Ok(TableFile::Parquet(Arc::new(with_deleted(file, rows)?))))

@@ -3949,6 +3949,8 @@ mod iceberg {
     #[test]
     fn an_iceberg_table_is_read_without_the_partitions_a_filter_rules_out() {
         let (whole, all, _) = iceberg_fixture("partitioned/metadata.json", None);
+        let read = IcebergTable::parse(whole.as_bytes()).unwrap();
+        assert_eq!(read.partitioned, vec![vec![3]; all.len()]);
         assert_eq!(all.len(), 6);
         let cases = [
             ("country = 'DE'", 3),

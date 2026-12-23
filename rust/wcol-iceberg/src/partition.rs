@@ -135,6 +135,15 @@ impl Spec {
         bounds.collect()
     }
 
+    /// The columns whose one value in a file `partition`, the file's, holds: NULLs aside.
+    pub(crate) fn columns_held(&self, partition: &Record<'_>) -> Vec<i32> {
+        (self.fields.iter())
+            .filter(|field| field.transform == Transform::Identity)
+            .filter(|field| partition.get(field.id).is_some())
+            .map(|field| field.source)
+            .collect()
+    }
+
     /// The bounds that `partition`, a file's, gives each of `ranged`'s columns.
     pub(crate) fn of_file(&self, partition: &Record<'_>, ranged: &[&Column]) -> Ranges {
         let bounds = self.fields.iter().filter_map(|field| {

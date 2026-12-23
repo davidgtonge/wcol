@@ -81,6 +81,8 @@ fn partitions_bound_the_columns_of_manifests_and_files() {
         assert_eq!(manifest.ranges[1], countries("DE", "GB"));
         for (file, country) in files.data.iter().zip(["GB", "DE"]) {
             assert_eq!(file.ranges, [of_day.clone(), countries(country, country)]);
+            // The day is computed from its column, so says no value of it.
+            assert_eq!(file.partitioned, [3]);
         }
         assert_eq!(files.data.len(), 2);
         days.push(of_day);

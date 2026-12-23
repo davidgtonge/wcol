@@ -26,12 +26,14 @@ use crate::plan::physical_plan::{
     CrossSlot, GroupBytes, PhysicalPlannerConfig, Tables, WcolPhysicalPlan, NATIVE_FETCH_DEPTH,
     NATIVE_READS_AHEAD,
 };
+#[cfg(feature = "native")]
+use crate::plan::query_dispatch::catalog_from_footers;
 use crate::plan::query_dispatch::{
     parse_sql, plan_inlined, plan_logical_job, same_schema, sql_error, PlannedQuery,
 };
 use crate::plan::result::check_exported;
 #[cfg(feature = "native")]
-use crate::plan::result_types::{catalog, held_types, result_types, row_types, ResultType};
+use crate::plan::result_types::{held_types, result_types, row_types, ResultType};
 use crate::plan::sql_parser::{inline, KMeansOptions, Names, Query, Reads};
 use crate::plan::subquery::{answer_subqueries, one_row, shift_sources, Answered, Sources};
 use wcol_data::catalog::Logical;
@@ -276,7 +278,11 @@ fn plan_steps(
                     #[cfg(feature = "native")]
                     let types = match &exec {
                         ExecutionPlan::Footer(rows) => held_types(rows, &columns)?,
-                        graph => row_types(catalog(graph), &[], &columns)?,
+                        // The job's own table, read back: by no scan where the pick had no row.
+                        _ => {
+                            let own: Vec<_> = footers.iter().map(|own| ("", &**own)).collect();
+                            row_types(&catalog_from_footers(&own), &[], &columns)?
+                        }
                     };
                     if !typed_rows(job_body) {
                         write_json_at_root(&mut exec, &columns, *row_cap)?;

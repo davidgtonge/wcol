@@ -57,6 +57,20 @@ fn queries_run_at_once_over_one_session() {
     });
 }
 
+/// Rows read late, by a pick that finds none: the answer's columns are the file's all the same.
+#[test]
+fn an_empty_late_read_has_its_columns() {
+    let sql = "SELECT * FROM hits WHERE CounterID = -1 ORDER BY EventTime LIMIT 5";
+    let answer = hits().query(sql).unwrap();
+    let schema = Arc::clone(answer.schema());
+    assert_eq!(
+        *schema.field_with_name("URL").unwrap().data_type(),
+        DataType::Utf8
+    );
+    let rows: usize = answer.map(|batch| batch.unwrap().num_rows()).sum();
+    assert_eq!(rows, 0);
+}
+
 #[test]
 fn a_cancelled_query_ends_with_an_error() {
     let mut answer = hits()

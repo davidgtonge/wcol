@@ -182,7 +182,7 @@ pub(crate) fn held_types(rows: &[u8], columns: &[ResultColumn]) -> WcolResult<Ve
 }
 
 /// The catalog the result's rows are numbered by: a join's, or the scans'.
-pub(crate) fn catalog(exec: &ExecutionPlan) -> &[CatalogColumn] {
+fn catalog(exec: &ExecutionPlan) -> &[CatalogColumn] {
     let ExecutionPlan::Graph { tasks, .. } = exec else {
         return &[];
     };

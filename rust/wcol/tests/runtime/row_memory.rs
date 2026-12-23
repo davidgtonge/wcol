@@ -155,17 +155,23 @@ fn a_merged_step_holds_its_parquet_sink_within_its_floor() {
     );
 }
 
-/// `sql` run on the hits subset within `budget`, on `executor`, its windows on `tasks` tasks if
-/// any are fixed.
-fn answer(
+/// `sql` run on the hits subset with one scan within `budget`, on `executor`, its windows on
+/// `tasks` tasks if any are fixed.
+fn answer(sql: &str, budget: Option<u64>, on: (Executor, Option<u32>)) -> WcolResult<JobRun> {
+    answer_of(sql, 1, budget, on)
+}
+
+/// [`answer`], with at most `nodes` scans.
+fn answer_of(
     sql: &str,
+    nodes: u32,
     budget: Option<u64>,
     (executor, tasks): (Executor, Option<u32>),
 ) -> WcolResult<JobRun> {
     let file = File::open(hits_subset_path()).unwrap();
     let body = json_body("hits", sql, ROW_CAP, budget, &Map::new());
     let request = PlanRequest {
-        max_nodes: 1,
+        max_nodes: nodes,
         batch_rows: BATCH_ROWS,
         body: &body,
         footers: vec![footer(&file).unwrap()],
@@ -263,6 +269,51 @@ fn windows_spill_the_rows_they_have_no_room_for() {
     let all = over("AdvEngineID * 0");
     let refused = within(&all, Some(floors(&all, one) + ROOM), one).unwrap_err();
     assert_eq!(refused.class(), ErrorClass::Refused, "{refused:?}");
+}
+
+/// Distinct counts beside other aggregates, and alone, of many groups. The reducers that join them
+/// read scans that still run beside reducers that end only once every scan has, and take from
+/// each what it sends: on one thread, two and eight, with tasks picked and reads delayed at
+/// random, on one scan and on one for each row group, and with little more memory than the
+/// graph's floors. Each run ends with the rows of one with no limit.
+#[test]
+fn reducers_join_distinct_counts_beside_running_scans() {
+    /// What a scan may ask for past its floor.
+    const ASKS: u64 = 12 << 20;
+    let queries = [
+        "SELECT UserID, COUNT(*) AS c, SUM(ResolutionWidth) AS s, COUNT(DISTINCT RegionID) AS u \
+         FROM hits GROUP BY UserID ORDER BY u DESC, UserID LIMIT 20",
+        "SELECT UserID, COUNT(*) AS c, MIN(SearchPhrase) AS p, COUNT(DISTINCT EventTime) AS u \
+         FROM hits GROUP BY UserID HAVING COUNT(*) > 100 ORDER BY UserID",
+        "SELECT UserID, COUNT(DISTINCT EventTime) AS u, COUNT(DISTINCT SearchPhrase) AS p \
+         FROM hits GROUP BY UserID ORDER BY u DESC, UserID LIMIT 20",
+    ];
+    let executors = [
+        Executor::Single(Order::Tiers),
+        Executor::Single(Order::Seeded(1)),
+        Executor::Single(Order::Seeded(2)),
+        Executor::Threads(Threads::new(1)),
+        Executor::Threads(Threads::new(2)),
+        Executor::Threads(Threads::new(8)),
+    ];
+    let rows = |ran: &JobRun| serde_json::from_str::<Value>(&ran.json).unwrap()["rows"].clone();
+    for sql in queries {
+        let whole = rows(&answer(sql, None, (Order::Tiers.into(), None)).unwrap());
+        assert!(!whole.as_array().unwrap().is_empty(), "{sql}");
+        for (nodes, executor) in [1, 5].into_iter().flat_map(|n| executors.map(|on| (n, on))) {
+            let within = |budget| {
+                let ran = answer_of(sql, nodes, Some(budget), (executor, Some(4)))
+                    .unwrap_or_else(|why| panic!("{sql} {nodes} {executor:?} {budget}: {why:?}"));
+                assert_eq!(rows(&ran), whole, "{sql} {nodes} {executor:?} {budget}");
+                ran.graphs.into_iter().next().unwrap()
+            };
+            let graph = within(16 << 30);
+            let scans = graph.kinds.iter().filter(|kind| **kind == "scan").count();
+            assert_eq!(scans, nodes as usize);
+            let memory = graph.run.memory;
+            within(memory.floors + memory.host + ASKS * u64::from(nodes));
+        }
+    }
 }
 
 /// Two randomized ClickBench queries over windows. A window task holds its partitions' rows

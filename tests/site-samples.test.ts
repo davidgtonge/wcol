@@ -17,8 +17,8 @@ type Rows = readonly (readonly string[])[];
 type Printed = { readonly rows: Rows } | { readonly error: string };
 
 const ENTITIES: Readonly<Record<string, string>> = { "&lt;": "<", "&gt;": ">", "&quot;": '"', "&#39;": "'", "&amp;": "&" };
-/** What a reader sees of `html`, and so what the page's script reads. */
-const textOf = (html: string) => html.replace(/<[^>]*>|&(?:lt|gt|quot|amp|#39);/g, (found) => ENTITIES[found] ?? "");
+/** What a reader sees of `html`, and so what the page's script reads: the text between its tags. */
+const textOf = (html: string) => (html.match(/[^<>]+(?=<|$)/g) ?? []).join("").replace(/&(?:lt|gt|quot|amp|#39);/g, (entity) => ENTITIES[entity]!);
 
 const asText = (rows: readonly (readonly unknown[])[]): Rows => rows.map((row) => row.map((value) => String(value ?? "NULL")));
 

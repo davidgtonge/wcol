@@ -922,14 +922,22 @@ impl Scanner {
         self.rows.is_some() || self.plans.iter().any(|plan| !plan.preds.is_empty())
     }
 
-    /// Give the row group's dictionaries `bytes` of room in all, at least what they have. A
-    /// scan that failed for a dictionary too large for its room ([`Problem::DictionaryTooLarge`])
-    /// goes on: the column took nothing of the dictionary's page, and loads it again.
-    pub fn grow_dictionaries(&mut self, bytes: usize) -> Result<(), Error> {
-        self.dictionaries.grow(bytes)?;
-        self.config.dictionary_bytes = self.config.dictionary_bytes.max(bytes);
+    /// Give the scan's pages and its row group's dictionaries the room `budgets` gives them, each
+    /// at least what it has. A scan that failed for a page or a dictionary too large for its room
+    /// ([`Problem::PageTooLarge`], [`Problem::DictionaryTooLarge`]) goes on: the column took
+    /// nothing of the page, and loads it again.
+    pub fn grow(&mut self, budgets: Budgets) -> Result<(), Error> {
+        let config = &mut self.config;
+        if budgets.page_bytes > config.page_bytes {
+            self.arena.grow(budgets.page_bytes)?;
+            config.page_bytes = budgets.page_bytes;
+        }
+        if budgets.dictionary_bytes > config.dictionary_bytes {
+            self.dictionaries.grow(budgets.dictionary_bytes)?;
+            config.dictionary_bytes = budgets.dictionary_bytes;
+        }
         if let Some(Error::Column(ColumnError {
-            problem: Problem::DictionaryTooLarge { .. },
+            problem: Problem::PageTooLarge(_) | Problem::DictionaryTooLarge { .. },
             ..
         })) = self.failed
         {

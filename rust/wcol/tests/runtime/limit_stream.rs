@@ -177,3 +177,28 @@ fn a_row_limit_without_order_scans_only_until_it_has_its_rows() {
         }
     }
 }
+
+/// The sample's pages, one a column chunk, do not all fit a scan at once: a few whole rows of it
+/// are picked by the filter's columns, then read back.
+#[test]
+fn a_row_limit_without_order_reads_wide_rows_late() {
+    let file = File::open(hits_subset_path()).expect("hits sample");
+    let footer = footer(&file).unwrap();
+    let few = "SELECT * FROM hits WHERE AdvEngineID = 52";
+    let whole = |sql: &str| answer(sql, &footer, &file, threads()).0;
+    let every: HashSet<String> = whole(&format!("{few} ORDER BY EventTime LIMIT 100"))
+        .into_iter()
+        .collect();
+    assert_eq!(every.len(), 32);
+    for (limit, want) in [
+        (" LIMIT 20", 20),
+        (" LIMIT 40", 32),
+        (" LIMIT 5 OFFSET 30", 2),
+    ] {
+        let rows: HashSet<String> = whole(&format!("{few}{limit}")).into_iter().collect();
+        assert_eq!(rows.len(), want, "{limit}: each row once");
+        assert!(rows.is_subset(&every), "{limit}");
+    }
+    assert_eq!(whole("SELECT * FROM hits LIMIT 10").len(), 10);
+    assert_eq!(whole("SELECT * FROM hits LIMIT 0").len(), 0);
+}

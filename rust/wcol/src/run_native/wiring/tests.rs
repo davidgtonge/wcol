@@ -138,16 +138,23 @@ fn each_edges_two_ends_are_one_size() {
     let wiring = wire(&tasks, &edges).unwrap();
     for wire in &wiring.wires {
         let (output, input) = (wiring.slots[wire.from].output, wiring.slots[wire.to].input);
-        assert_eq!(output, input, "{wire:?}");
-        assert_eq!(
-            output,
-            edge_bytes(
-                wiring.tasks[wire.from].outputs as usize,
-                wiring.tasks[wire.to].inputs as usize,
-                0
-            )
-        );
+        assert_eq!((output, input), (EDGE_BYTES, EDGE_BYTES), "{wire:?}");
     }
+}
+
+/// A scan may feed reducers of different fan-ins: a COUNT(DISTINCT)'s, with an input a scan, and
+/// those of the aggregates beside it, which take its groups too.
+#[test]
+fn a_task_feeds_consumers_of_64_and_of_65_inputs() {
+    let (distinct, joining) = (65, 66);
+    let tasks: Vec<_> = (1..=joining).map(task).collect();
+    let mut edges = vec![edge(distinct, joining, WHOLE_STREAM)];
+    for scan in 1..=64 {
+        edges.extend([edge(scan, distinct, 0), edge(scan, joining, 1)]);
+    }
+    let wiring = wire(&tasks, &edges).unwrap();
+    let inputs = |id: u32| wiring.tasks[id as usize - 1].inputs;
+    assert_eq!([inputs(distinct), inputs(joining)], [64, 65]);
 }
 
 #[test]

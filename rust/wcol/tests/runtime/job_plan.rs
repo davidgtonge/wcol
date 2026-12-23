@@ -22,7 +22,7 @@ use wcol_data::error::ErrorClass;
 use wcol_exec::tasks::finalise::coordinator::CoordinatorStep;
 use wcol_exec::tasks::finalise::json::rows_json;
 use wcol_exec::tasks::scan::program::ScanProgram;
-use wcol_exec::transport::port_budget::edge_bytes;
+use wcol_exec::transport::port_budget::EDGE_BYTES;
 use wcol_exec::transport::spill::RunParts;
 use wcol_exec::transport::stream_pool::{
     StreamPoolSession, STEP_FAILED, STEP_FINISHED, STEP_PROGRESS,
@@ -2351,10 +2351,9 @@ fn a_native_plan_moves_edges_between_slots_on_threads() {
     ));
 }
 
-/// A reducer's frames are cut to its output edge, which narrows with the finaliser's fan-in:
-/// past 64 reducers to 32 KiB, under one group with two approximate distinct sketches. The
-/// edge holds one widest group, so 128 reducers (counts are powers of two) answer as two do,
-/// and the finaliser's input slots, which share one size, are counted in the budget at it.
+/// A reducer's frames are cut to its output edge, which holds one widest group, two approximate
+/// distinct sketches of over 32 KiB, whatever the finaliser's fan-in: 128 reducers (counts are
+/// powers of two) answer as two do, and the finaliser's input slots are counted in the budget.
 #[test]
 fn many_reducers_carry_their_widest_group() {
     let file = fixture();
@@ -2461,42 +2460,126 @@ fn group_long_key(
 }
 
 /// A group key's size is not known when its tasks open: a string value can be any length. A
-/// frame is never split across buffers, so a key that just fits its edge arrives whole, and
-/// one a byte longer fails the run with a typed error naming it, rather than being cut or
-/// carried in pieces. `limit` is the edge whose frames hold it; `refused` what the task's
-/// error says.
-fn assert_long_keys(limit: usize, hints: &str, refused: &str) {
-    let fits = longest_key_value(limit);
-    for executor in [Executor::from(Order::Tiers), Threads::new(4).into()] {
-        assert_eq!(
-            group_long_key(fits, hints, executor),
-            Ok(vec![(1, 1), (1, 2), (fits, 1)]),
-            "{executor:?}"
-        );
-        match group_long_key(fits + 1, hints, executor) {
-            Err(NativeError::Task { error, .. }) => {
-                assert!(error.as_str().contains(refused), "{executor:?}: {error}")
+/// frame is never split across buffers, and every edge is one size, so a key that just fits its
+/// frame arrives whole, however many reducers its scan feeds and they feed the root. One a
+/// byte longer fails the run with a typed error naming it (`CombineError::KeyTooLong`), rather
+/// than being cut or carried in pieces.
+#[test]
+fn a_group_key_a_frame_holds_arrives_whole_and_a_longer_one_fails() {
+    let fits = longest_key_value(EDGE_BYTES);
+    for hints in ["", r#","hashReducers":128"#] {
+        for executor in [Executor::from(Order::Tiers), Threads::new(4).into()] {
+            assert_eq!(
+                group_long_key(fits, hints, executor),
+                Ok(vec![(1, 1), (1, 2), (fits, 1)]),
+                "{executor:?}"
+            );
+            match group_long_key(fits + 1, hints, executor) {
+                Err(NativeError::Task { error, .. }) => {
+                    let why = error.as_str();
+                    assert!(why.contains("longer than a frame holds"), "{why}")
+                }
+                other => panic!("{executor:?}: a key over a frame gave {other:?}"),
             }
-            other => panic!("{executor:?}: a key over the edge gave {other:?}"),
         }
     }
 }
 
-/// On a gather plan the scan's combiner writes groups to the root: its edge is 64 KiB, and the
-/// combiner refuses a longer key (`CombineError::KeyTooLong`).
+/// A page past its scan's room, a data page or a dictionary's, grows the room by a grant, up to
+/// the footer's bound, and the scan answers. Where the budget has no room for it, the run fails
+/// with what it lacked. Eight scans growing at once stay within the budget together.
 #[test]
-fn a_group_key_over_the_scans_edge_fails_and_one_that_fits_arrives_whole() {
-    assert_long_keys(edge_bytes(1, 1, 0), "", "longer than a frame holds");
-}
-
-/// At 128 reducers the reducers' edges to the root are 32 KiB, half the scan's to its reducer:
-/// the combiner passes a key the reducer's output cannot hold, and the reducer refuses it
-/// (`Error::KeyTooLong`).
-#[test]
-fn a_group_key_over_a_reducers_edge_fails_and_one_that_fits_arrives_whole() {
-    let (scan_edge, reducer_edge) = (edge_bytes(128, 1, 0), edge_bytes(1, 128, 0));
-    assert!(longest_key_value(reducer_edge) < longest_key_value(scan_edge));
-    assert_long_keys(reducer_edge, r#","hashReducers":128"#, "KeyTooLong");
+fn a_page_past_its_room_grows_by_a_grant_within_the_budget() {
+    use wcol::native_job::json_body as native_body;
+    let rows = 1 << 20;
+    let sum = |n: u64| (0..n).sum::<u64>();
+    // The sum of a column of eight row groups that cycles through `n` values.
+    let cycled = |n: u64| 8 * (rows / n * sum(n) + sum(rows % n));
+    let one = "SELECT SUM(v) FROM t";
+    let two = "SELECT SUM(d), SUM(p) FROM t";
+    let cases = [
+        // One page of 8 MiB, and a dictionary of as much.
+        (
+            big_fixture(rows as usize),
+            one,
+            1,
+            format!("[{}]", sum(rows)),
+        ),
+        (
+            dictionary_fixture(rows as usize),
+            one,
+            1,
+            format!("[{}]", 3 * sum(rows)),
+        ),
+        // Two pages of 8 MiB in each of eight scans.
+        (
+            many_groups_fixture(8, rows as usize),
+            two,
+            8,
+            format!("[{},{}]", cycled(4), cycled(7)),
+        ),
+    ];
+    for (file, sql, nodes, row) in cases {
+        let plan_within = |mib: u64| {
+            let body = native_body("t", sql, 100, Some(mib << 20), &serde_json::Map::new());
+            wcol::native_job::plan(&PlanRequest {
+                max_nodes: nodes,
+                batch_rows: 32_768,
+                body: &body,
+                footers: vec![footer(&file)],
+                min_bytes_per_node: Some(1),
+                hash_reducers: None,
+            })
+            .ok()
+        };
+        let run = |planned: &JobPlan, mib: u64| {
+            let JobPlan::Json {
+                exec,
+                columns,
+                row_cap,
+                ..
+            } = planned
+            else {
+                panic!("{sql}: expected json");
+            };
+            assert_eq!(scan_programs_in(exec), nodes as usize);
+            let threads = Threads::new(nodes as usize);
+            let sources = [Source::Memory(&file)];
+            let ran = run_native(exec, &sources, threads, mib << 20, |_| Vec::new())?;
+            let answer = result_json(exec, columns, &ran.sinks[0].out, *row_cap).unwrap();
+            Ok((json_rows(&answer, false), ran.memory))
+        };
+        // The least memory whose plan opens gives its scans less room than their pages need.
+        let (least, planned) = (4..=256)
+            .step_by(4)
+            .filter_map(|mib| Some((mib, plan_within(mib)?)))
+            .find(|(mib, plan)| !matches!(run(plan, *mib), Err(NativeError::OverBudget { .. })))
+            .expect("a plan that opens");
+        let (mut grew, mut refused) = (0, 0);
+        for mib in (least..least + 256).step_by(8) {
+            match run(&planned, mib) {
+                Ok((rows, memory)) => {
+                    assert_eq!(rows, [row.as_str()], "{mib} MiB");
+                    assert!(memory.peak <= mib << 20, "{mib} MiB: {memory:?}");
+                    grew += usize::from(memory.grants > 0);
+                }
+                Err(NativeError::Task { error, .. }) => {
+                    let why = error.as_str();
+                    assert_eq!(error.class(), ErrorClass::Refused, "{mib} MiB: {why}");
+                    assert!(
+                        why.contains("memory budget refused") && why.contains("TooLarge"),
+                        "{mib} MiB: {why}"
+                    );
+                    refused += 1;
+                }
+                Err(other) => panic!("{mib} MiB: {other:?}"),
+            }
+        }
+        assert!(
+            grew > 0 && refused > 0,
+            "{nodes} scans from {least} MiB: {grew} grew, {refused} refused"
+        );
+    }
 }
 
 /// `groups` row groups of `rows` rows, each holding every key: `d` cycles through 4 values and
@@ -2691,10 +2774,9 @@ fn a_wide_rows_scan_reads_ahead_less_rather_than_cut_its_pages() {
     assert_eq!(json_rows(&answer, false).len(), 10, "{answer:.400}");
 }
 
-/// A combine's frames are cut to its output edge, which narrows with the reducer's fan-in:
-/// past 64 scans to 32 KiB, under one group with two approximate distinct sketches. The edge
-/// holds one widest group, so 65 and 128 scans answer as two do, and each reducer's input
-/// slots, which share one size, are counted in the budget at it.
+/// A combine's frames are cut to its output edge, which holds one widest group, two approximate
+/// distinct sketches of over 32 KiB, whatever the reducer's fan-in: 65 and 128 scans answer as
+/// two do, and each reducer's input slots are counted in the budget.
 #[test]
 fn many_scans_carry_their_widest_group() {
     let sql = "SELECT d, APPROX_COUNT_DISTINCT(p) AS a, APPROX_COUNT_DISTINCT(d) AS b \

@@ -132,16 +132,16 @@ Checked in `wcol-phase6`:
      format, and the reducers, are unchanged. No memory is added: the slot is the buffer.
    - **Frames are capped at the slot's size (changed 2026-12-06, the user's choice (b)).**
      - The task passes its output slot size to the combiner as a frame cap. On Workers that is
-       `port_bytes(OUTPUT_SLOTS, outputs)`; natively, at stage 5, the edge's `edge_bytes`.
+       `port_bytes(OUTPUT_SLOTS, outputs)`; natively, at stage 5, the edge's `EDGE_BYTES`.
      - The combiner never returns a frame longer than the cap. It sizes its buffers and
        `bytes_for` from the cap, and refuses at open a cap smaller than one group needs.
      - Open still checks that a slot holds the cap, and fails with a typed error if not.
 5. **Memory is fixed at open on the scan side.**
    - **Allocated at open:** the scanner (`bytes_for`), the engine's dictionary copies and row
      ids (`scan_bytes`), and for Combine the combiner (`Combiner::bytes_for`) and the
-     one-row-state scratch. (Changed 2026-12-21: a dictionary past the room the scanner was
-     sized with asks a grant for the rest, up to the footer's bound, and the scanner's
-     dictionaries grow by it: `Scanner::grow_dictionaries`.)
+     one-row-state scratch. (Changed 2026-12-21 for dictionaries, 2026-12-23 for pages:
+     one past the room the scanner was sized with asks a grant for more, up to the footer's
+     bound, and the scanner grows by it: `Scanner::grow`.)
    - **Rows outputs** allocate as the old path does: the top-k heap, Parquet's held row group,
      and the egress queue. This change doesn't bound them further. (Changed 2026-12-19: a
      batch's copied text, which PLAIN pages lend without a string buffer, asks a grant

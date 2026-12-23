@@ -336,8 +336,8 @@ impl ScanTask {
     }
 
     /// The growth the task waits on its host for, encoded ([`crate::transport::spill`]): room
-    /// for a dictionary past the scanner's, for the rows its top-k keeps, or for a batch's
-    /// text. Until it is answered the task does nothing.
+    /// for a page or a dictionary past the scanner's, for the rows its top-k keeps, or for a
+    /// batch's text. Until it is answered the task does nothing.
     pub fn growth(&self) -> Option<&[u8]> {
         self.source.growth().or_else(|| self.output.growing())
     }
@@ -497,21 +497,6 @@ pub fn check(program: &ScanProgram) -> Result<(), ScanTaskError> {
             Ok(())
         }
     }
-}
-
-/// The longest frame a scan of `program` cannot cut, which its output slots must hold: its
-/// widest combine's frame of one group ([`combine::least_frame_bytes`]). Row frames are cut to
-/// any slot.
-pub fn least_frame_bytes(program: &ScanProgram) -> Result<usize, ScanTaskError> {
-    program
-        .output
-        .combines()
-        .iter()
-        .try_fold(0, |most, combine| {
-            let least = combine::least_frame_bytes(combine, &program.catalog)
-                .map_err(ScanTaskError::Combine)?;
-            Ok(most.max(least))
-        })
 }
 
 /// Everything a scan of `program` holds, the floor a host reserves, with its pool's `outputs`

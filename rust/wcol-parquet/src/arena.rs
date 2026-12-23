@@ -48,6 +48,16 @@ impl Arena {
         })
     }
 
+    /// Room for `bytes` bytes of pages in all, at least what it has, keeping the live ones where
+    /// they are in it: a scan's host may grant more than its planner gave
+    /// ([`crate::Scanner::grow`]).
+    pub fn grow(&mut self, bytes: usize) -> Result<(), Error> {
+        let mut grown = zeroed(bytes.max(self.bytes.len()))?;
+        grown[..self.end].copy_from_slice(&self.bytes[..self.end]);
+        self.bytes = grown;
+        Ok(())
+    }
+
     /// What [`Self::new`] allocates.
     pub fn bytes_for(bytes: usize, slots: usize) -> usize {
         let slot = size_of::<Option<Range<usize>>>() + size_of::<usize>();

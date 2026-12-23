@@ -17,4 +17,4 @@ pub use program::{
     decode_join_program, encode_join_program, JoinKind, JoinProgram, KeyPair, Renamed,
 };
 #[cfg(feature = "native")]
-pub use task::{least_frame_bytes, task_bytes, JoinAction, JoinTask};
+pub use task::{task_bytes, JoinAction, JoinTask};

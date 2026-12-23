@@ -145,7 +145,7 @@ impl Dictionaries {
 
     /// Room for `bytes` bytes of dictionaries in all, keeping those the row group holds where
     /// they are in it: a scan's host may grant more than its planner gave
-    /// ([`crate::Scanner::grow_dictionaries`]).
+    /// ([`crate::Scanner::grow`]).
     pub fn grow(&mut self, bytes: usize) -> Result<(), Error> {
         grow_to(&mut self.bytes, bytes)?;
         grow_to(&mut self.ends, bytes / 4)?;
@@ -793,12 +793,14 @@ impl ChunkReader {
         match page::header(&cx.header[..gathered], self.column)? {
             Some((header, len)) => {
                 let start = self.next - held as u64;
-                // Before the page is taken, so that a scan given room for it goes on from here.
                 if let (Kind::Dictionary { entries }, 0) = (header.kind, start) {
                     cx.dictionaries.room_for(entries, header.size)?;
                 }
+                let refused = self.next;
                 self.next = start + len as u64;
+                // A page refused is not taken, so that a scan given room for it goes on from here.
                 self.begin(header, start, cx)
+                    .inspect_err(|_| self.next = refused)
             }
             None if n == left => Err(match gathered {
                 0 => Problem::Rows,

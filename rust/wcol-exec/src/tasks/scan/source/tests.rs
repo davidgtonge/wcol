@@ -264,3 +264,36 @@ fn a_bound_passes_over_the_row_groups_its_column_bounds_exclude() {
     assert!(unbounded.ranges.is_empty() && unbounded.room(7) == 7);
     assert_eq!(skipping_bytes(&unbounded_groups, 1), 0);
 }
+
+/// A page's room doubles at least, holds the refused page beside the others, and stops at the
+/// footer's bound; a dictionary's grows by what it lacks; nothing else asks for room.
+#[test]
+fn a_scan_asks_for_room_up_to_its_footers_bound() {
+    let budgets = |page_bytes, dictionary_bytes| Budgets {
+        page_bytes,
+        dictionary_bytes,
+        string_bytes: 7,
+    };
+    let (now, bound) = (budgets(100, 50), budgets(450, 80));
+    let page = |page, held| {
+        Problem::PageTooLarge(TooLarge {
+            page,
+            held,
+            arena: 100,
+        })
+    };
+    let dictionary = |needs| Problem::DictionaryTooLarge { needs, free: 10 };
+    for (problem, wanted) in [
+        (page(30, 90), Some(budgets(200, 50))),
+        (page(300, 90), Some(budgets(390, 50))),
+        (page(360, 90), Some(budgets(450, 50))),
+        (page(361, 90), None),
+        (dictionary(40), Some(budgets(100, 80))),
+        (dictionary(41), None),
+        (Problem::Rows, None),
+    ] {
+        assert_eq!(room_for(problem, now, bound), wanted, "{problem:?}");
+    }
+    let near = budgets(150, 80);
+    assert_eq!(room_for(page(30, 90), now, near), Some(budgets(150, 50)));
+}

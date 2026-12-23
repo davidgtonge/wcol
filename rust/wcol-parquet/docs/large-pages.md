@@ -1,7 +1,9 @@
 # Large pages: design
 
 Status: proposed. Nothing is built yet. Code references are to the scanner,
-`rust/wcol-parquet`.
+`rust/wcol-parquet`. Since this was written, a scan that meets a page past its room asks its host
+for more ([`Scanner::grow`](../src/lib.rs)), so it fails only where the budget has none. What
+streaming would still bring is less memory.
 
 ## Why
 

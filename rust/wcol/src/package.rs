@@ -40,6 +40,7 @@ pub fn table<'a>(
         name: name.into(),
         files,
         types: types.into_iter().map(typed).collect::<WcolResult<_>>()?,
+        uncut: false,
     })
 }
 

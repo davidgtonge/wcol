@@ -387,7 +387,7 @@ fn read_back_scans(
         .iter()
         .map(|group| lower_rows(&query.read_back(group, ids), &table, holders, &group_config))
         .collect::<WcolResult<Vec<_>>>()?;
-    // So no page is refused for the scans beside its own either.
+    // Each scan is planned as if alone, so no page is refused for the scans beside its own.
     let alone = config.row_scan_memory();
     let planned = plans.iter().map(|plan| {
         let config = PhysicalPlannerConfig {

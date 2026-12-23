@@ -65,9 +65,8 @@ pub(super) fn join(file: &File, parts: &[File], executor: Executor) -> WcolResul
     };
     let copied = std::thread::scope(|scope| {
         let workers: Vec<_> = (0..workers).map(|_| scope.spawn(copy)).collect();
-        let ends = workers.into_iter().map(|worker| worker.join());
-        ends.map(|end| end.unwrap_or_else(|panic| std::panic::resume_unwind(panic)))
-            .collect::<std::io::Result<()>>()
+        let mut ends = workers.into_iter().map(|worker| worker.join());
+        ends.try_for_each(|end| end.unwrap_or_else(|panic| std::panic::resume_unwind(panic)))
     });
     copied
         .and_then(|()| write_all_at(file, &footer, end))

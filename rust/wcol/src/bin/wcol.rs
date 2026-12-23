@@ -22,8 +22,8 @@
 //!
 //! `--output` writes the answer as Parquet instead of printing it (`wcol::export`): to one file,
 //! or to a folder of files, a name that ends in `/`. Nothing may have the name yet, and nothing
-//! has it until the export is whole. The options after it are those of a job's `parquet` output
-//! (`docs/job-api.md`).
+//! has it until the export is whole. `--row-cap` does not cut it. The options after it are those
+//! of a job's `parquet` output (`docs/job-api.md`).
 //!
 //! The answer prints as the JSON a caller gets, and then the time goes to stderr: from opening
 //! the file to the answer written, so it counts reading and parsing the footer, as a process

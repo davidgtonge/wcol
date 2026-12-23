@@ -32,13 +32,17 @@ slow='limit10 5col|SELECT WatchID, EventTime, UserID, RegionID, SearchPhrase FRO
 limit10 *|SELECT * FROM hits LIMIT 10
 limit10 offset|SELECT UserID, URL FROM hits LIMIT 10 OFFSET 2000000
 rare filter limit10 *|SELECT * FROM hits WHERE CounterID = 62 AND AdvEngineID = 2 LIMIT 10
-rare filter limit10|SELECT UserID, URL FROM hits WHERE CounterID = 62 AND AdvEngineID = 2 LIMIT 10'
+rare filter limit10|SELECT UserID, URL FROM hits WHERE CounterID = 62 AND AdvEngineID = 2 LIMIT 10
+like|SELECT COUNT(*) FROM hits WHERE URL LIKE '"'%google%'"'
+like limit10 *|SELECT * FROM hits WHERE URL LIKE '"'%google%'"' LIMIT 10'
 wide='limit10 *|SELECT * FROM hits LIMIT 10
 point *|SELECT * FROM hits WHERE id = 150000
 like|SELECT COUNT(*) FROM hits WHERE body LIKE '"'%google%'"'
 filter limit10 *|SELECT * FROM hits WHERE title LIKE '"'%google%'"' LIMIT 10'
 sample_wide='limit10 *|SELECT * FROM hits LIMIT 10
-filter limit10 *|SELECT * FROM hits WHERE AdvEngineID <> 0 LIMIT 10'
+filter limit10 *|SELECT * FROM hits WHERE AdvEngineID <> 0 LIMIT 10
+like|SELECT COUNT(*) FROM hits WHERE URL LIKE '"'%google%'"'
+like limit10 *|SELECT * FROM hits WHERE URL LIKE '"'%google%'"' LIMIT 10'
 onerg='sum|SELECT SUM(ResolutionWidth), AVG(UserID) FROM hits
 group user|SELECT UserID, COUNT(*) AS c FROM hits GROUP BY UserID ORDER BY c DESC LIMIT 10
 group url|SELECT URL, COUNT(*) AS c FROM hits GROUP BY URL ORDER BY c DESC LIMIT 10

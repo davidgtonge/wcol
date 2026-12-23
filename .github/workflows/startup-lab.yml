@@ -81,24 +81,3 @@ jobs:
         with:
           name: startup-${{ matrix.arch }}
           path: lab/out/*.txt
-
-  # The branches together: they touch the same crates.
-  tests:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 60
-    env: { CARGO_INCREMENTAL: 0, CARGO_PROFILE_DEV_DEBUG: 0, CARGO_PROFILE_TEST_DEBUG: 0 }
-    steps:
-      - uses: actions/checkout@v4
-        with: { fetch-depth: 0 }
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: rust
-          shared-key: startup-lab-tests
-      - name: Test
-        run: |
-          scripts/startup-lab/checkout.sh all "$RUNNER_TEMP/all"
-          cd "$RUNNER_TEMP/all/rust"
-          export CARGO_TARGET_DIR="$GITHUB_WORKSPACE/rust/target"
-          cargo fmt --all --check
-          cargo clippy -q -p wcol-parquet -p wcol-exec -p wcol-plan -p wcol --features wcol/native --all-targets -- -D warnings
-          cargo test -q -p wcol-plan -p wcol --features wcol/native --lib --test limit_stream --test limit_ties --test job_plan

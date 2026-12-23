@@ -38,7 +38,7 @@ test("the contents and the links from elsewhere lead to headings of the Benchmar
   const contents = html.slice(html.indexOf('<nav id="contents"'), html.indexOf("</nav>"));
   assert.deepEqual([...contents.matchAll(/href="#([^"]+)"/g)].map((match) => match[1]), ids);
   assert.equal(new Set(ids).size, ids.length);
-  const links = [...`${home(run, grid)}${read("site/build.ts")}`.matchAll(/"\/benchmarks\/#([^"]+)"/g)].map((match) => match[1]!);
+  const links = [...`${home(run, grid, 0)}${read("site/build.ts")}`.matchAll(/"\/benchmarks\/#([^"]+)"/g)].map((match) => match[1]!);
   // The Scaling page, now part of this one, had the first two.
   for (const id of ["cores", "startup", ...links]) assert.ok(ids.includes(id), id);
 });

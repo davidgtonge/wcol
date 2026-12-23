@@ -7,7 +7,7 @@
 import type { HostBytes } from "./host-bytes.ts";
 import type { PoolWasm } from "./wasm-stream.ts";
 import { errorClassOfCode, WcolError } from "../error-class.ts";
-import { wasmLastError } from "./wasm.ts";
+import { wasmLastError, wasmMemoryU8 } from "./wasm.ts";
 import { stepAsk, type StepAsk } from "./pool-step.ts";
 import { pumpReadableToWriter } from "./pool-streams.ts";
 import { createPoolTiming, type PoolStats, type PoolTiming } from "./pool-timing.ts";
@@ -211,7 +211,7 @@ async function request(pool: Pool, kind: number, bytes: Uint8Array): Promise<Uin
 function response({ phase, resident, wasm, handle }: Pool): Uint8Array {
   if (phase.kind === "closed" || !resident) throw new Error("resident graph is unavailable");
   const length = wasm.wcs_sp_response_len(handle);
-  return viewAt(wasm.memory, wasm.wcs_sp_response_ptr(handle), length).slice();
+  return wasmMemoryU8(wasm, wasm.wcs_sp_response_ptr(handle), length).slice();
 }
 
 function finish(pool: Pool): void {
@@ -409,7 +409,7 @@ function landRead(pool: Pool, ticket: number, bytes: Uint8Array): void {
   // A scan's read is written straight into the scan's own read buffer (copy 1).
   const room = wasm.wcs_sp_read_room(handle, ticket, length);
   if (!room && wasm.wcs_last_error_len()) throw wasmLastError(wasm, `ReadAt ticket ${ticket} has no room`);
-  if (room) viewAt(wasm.memory, room, length).set(bytes);
+  if (room) wasmMemoryU8(wasm, room, length).set(bytes);
   // A claim's answer or a page copy's read has no room: the session keeps the buffer it comes in,
   // whether it accepts the read or not.
   const taken = room
@@ -485,7 +485,7 @@ function fillInput(pool: Pool, port: number, bytes: Uint8Array): number {
   const length = Math.min(wasm.wcs_sp_in_free(handle, port), bytes.byteLength);
   const ptr = wasm.wcs_sp_in_ptr(handle, port);
   if (!ptr) throw new Error(`missing input slot ${port}`);
-  viewAt(wasm.memory, ptr, length).set(bytes.subarray(0, length));
+  wasmMemoryU8(wasm, ptr, length).set(bytes.subarray(0, length));
   if (wasm.wcs_sp_in_commit(handle, port, length) !== 0) throw sessionError(pool);
   timing.inputTaken(length);
   options.hostBytes?.add("edges", -length);
@@ -507,7 +507,7 @@ function outputStream(pool: Pool, port: number): ReadableStream<Uint8Array> {
         const ptr = wasm.wcs_sp_out_ptr(handle, port);
         if (!ptr) throw new Error(`missing output slot ${port}`);
         timing.outputSent(length);
-        controller.enqueue(viewAt(wasm.memory, ptr, length).slice());
+        controller.enqueue(wasmMemoryU8(wasm, ptr, length).slice());
         if (wasm.wcs_sp_out_release(handle, port) !== 0) throw sessionError(pool);
         wake(pool);
       },
@@ -548,16 +548,12 @@ function sealInput(pool: Pool, port: number): void {
   wake(pool);
 }
 
-function viewAt(memory: WebAssembly.Memory, ptr: number, len: number): Uint8Array {
-  return new Uint8Array(memory.buffer, ptr, len);
-}
-
 /** A copy of `bytes` in a Wasm buffer of its own; 0 for none. */
 function copyIn(wasm: PoolWasm, what: string, bytes: Uint8Array): number {
   const length = bytes.byteLength;
   const ptr = length ? wasm.wcs_alloc(length) : 0;
   if (length && !ptr) throw new Error(`wcs_alloc failed for a ${length}-byte ${what}`);
-  viewAt(wasm.memory, ptr, length).set(bytes);
+  wasmMemoryU8(wasm, ptr, length).set(bytes);
   return ptr;
 }
 
@@ -615,6 +611,6 @@ function sessionError({ wasm, handle }: Pool): WcolError {
   const ptr = wasm.wcs_sp_error_ptr(handle);
   const len = wasm.wcs_sp_error_len(handle);
   if (!ptr || !len) return wasmLastError(wasm, "stream pool failed");
-  const message = new TextDecoder().decode(viewAt(wasm.memory, ptr, len));
+  const message = new TextDecoder().decode(wasmMemoryU8(wasm, ptr, len));
   return new WcolError(errorClassOfCode(wasm.wcs_sp_error_class(handle)), message);
 }

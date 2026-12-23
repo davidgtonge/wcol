@@ -11,10 +11,8 @@
 // The shared contract above covers each `unsafe extern "C"` export.
 #![allow(clippy::missing_safety_doc)]
 
-use super::memory::{clear_last_error, set_last_error, FfiSymbol};
+use super::memory::{bytes_at, clear_last_error, set_last_error, FfiSymbol};
 use std::cell::RefCell;
-
-use std::slice;
 
 use crate::kernels::kmeans::{IterativeKernel, KMeansConfig, KMeansKernel};
 
@@ -43,20 +41,23 @@ pub unsafe extern "C" fn wcol_iterative_kmeans_merge_moments(
     right_len: u32,
     dimensions: u32,
 ) -> u32 {
-    if left_ptr.is_null() || right_ptr.is_null() || dimensions == 0 {
+    // SAFETY: the host's bytes, lent for the call.
+    let (left, right) = unsafe { (bytes_at(left_ptr, left_len), bytes_at(right_ptr, right_len)) };
+    let (Some(left @ [_, ..]), Some(right @ [_, ..])) = (left, right) else {
+        return fail("invalid K-means moments merge request");
+    };
+    if dimensions == 0 {
         return fail("invalid K-means moments merge request");
     }
     let dims = dimensions as usize;
-    let (mut left, mut left_sample) =
-        match decode_kmeans_moments(slice::from_raw_parts(left_ptr, left_len as usize), dims) {
-            Ok(value) => value,
-            Err(error) => return fail(error),
-        };
-    let (right, right_sample) =
-        match decode_kmeans_moments(slice::from_raw_parts(right_ptr, right_len as usize), dims) {
-            Ok(value) => value,
-            Err(error) => return fail(error),
-        };
+    let (mut left, mut left_sample) = match decode_kmeans_moments(left, dims) {
+        Ok(value) => value,
+        Err(error) => return fail(error),
+    };
+    let (right, right_sample) = match decode_kmeans_moments(right, dims) {
+        Ok(value) => value,
+        Err(error) => return fail(error),
+    };
     if let Err(error) = left.merge(&right) {
         return fail(format!("iterative moments merge: {error:?}"));
     }
@@ -76,19 +77,15 @@ pub unsafe extern "C" fn wcol_iterative_kmeans_prepare(
     tolerance: f64,
     seed: u64,
 ) -> u32 {
-    if moments_ptr.is_null()
-        || moments_len == 0
-        || dimensions == 0
-        || clusters == 0
-        || max_iterations == 0
-    {
+    // SAFETY: the host's bytes, lent for the call.
+    let Some(moments @ [_, ..]) = (unsafe { bytes_at(moments_ptr, moments_len) }) else {
+        return fail("invalid K-means prepare request");
+    };
+    if dimensions == 0 || clusters == 0 || max_iterations == 0 {
         return fail("invalid K-means prepare request");
     }
     let dims = dimensions as usize;
-    let (moments, sample) = match decode_kmeans_moments(
-        slice::from_raw_parts(moments_ptr, moments_len as usize),
-        dims,
-    ) {
+    let (moments, sample) = match decode_kmeans_moments(moments, dims) {
         Ok(value) => value,
         Err(error) => return fail(error),
     };
@@ -149,14 +146,12 @@ pub unsafe extern "C" fn wcol_iterative_kmeans_merge(
     max_iterations: u32,
     tolerance: f64,
 ) -> u32 {
-    if left_ptr.is_null()
-        || right_ptr.is_null()
-        || left_len == 0
-        || right_len == 0
-        || dimensions == 0
-        || clusters == 0
-        || max_iterations == 0
-    {
+    // SAFETY: the host's bytes, lent for the call.
+    let (left, right) = unsafe { (bytes_at(left_ptr, left_len), bytes_at(right_ptr, right_len)) };
+    let (Some(left @ [_, ..]), Some(right @ [_, ..])) = (left, right) else {
+        return fail("invalid iterative partial merge request");
+    };
+    if dimensions == 0 || clusters == 0 || max_iterations == 0 {
         return fail("invalid iterative partial merge request");
     }
     let kernel = KMeansKernel {
@@ -167,11 +162,11 @@ pub unsafe extern "C" fn wcol_iterative_kmeans_merge(
             tolerance,
         },
     };
-    let left = match kernel.decode_partial(slice::from_raw_parts(left_ptr, left_len as usize)) {
+    let left = match kernel.decode_partial(left) {
         Ok(partial) => partial,
         Err(error) => return fail(format!("iterative partial decode: {error:?}")),
     };
-    let right = match kernel.decode_partial(slice::from_raw_parts(right_ptr, right_len as usize)) {
+    let right = match kernel.decode_partial(right) {
         Ok(partial) => partial,
         Err(error) => return fail(format!("iterative partial decode: {error:?}")),
     };
@@ -197,14 +192,17 @@ pub unsafe extern "C" fn wcol_iterative_kmeans_update(
     max_iterations: u32,
     tolerance: f64,
 ) -> u32 {
-    if state_ptr.is_null()
-        || partial_ptr.is_null()
-        || state_len == 0
-        || partial_len == 0
-        || dimensions == 0
-        || clusters == 0
-        || max_iterations == 0
-    {
+    // SAFETY: the host's bytes, lent for the call.
+    let (state, partial) = unsafe {
+        (
+            bytes_at(state_ptr, state_len),
+            bytes_at(partial_ptr, partial_len),
+        )
+    };
+    let (Some(state @ [_, ..]), Some(partial @ [_, ..])) = (state, partial) else {
+        return fail("invalid iterative global update request");
+    };
+    if dimensions == 0 || clusters == 0 || max_iterations == 0 {
         return fail("invalid iterative global update request");
     }
     let kernel = KMeansKernel {
@@ -215,16 +213,14 @@ pub unsafe extern "C" fn wcol_iterative_kmeans_update(
             tolerance,
         },
     };
-    let mut state = match kernel.decode_state(slice::from_raw_parts(state_ptr, state_len as usize))
-    {
+    let mut state = match kernel.decode_state(state) {
         Ok(state) => state,
         Err(error) => return fail(format!("iterative state decode: {error:?}")),
     };
-    let partial =
-        match kernel.decode_partial(slice::from_raw_parts(partial_ptr, partial_len as usize)) {
-            Ok(partial) => partial,
-            Err(error) => return fail(format!("iterative partial decode: {error:?}")),
-        };
+    let partial = match kernel.decode_partial(partial) {
+        Ok(partial) => partial,
+        Err(error) => return fail(format!("iterative partial decode: {error:?}")),
+    };
     let inertia = partial.inertia;
     let converged = match kernel.update(&mut state, partial) {
         Ok(converged) => converged,
@@ -253,7 +249,11 @@ pub unsafe extern "C" fn wcol_iterative_kmeans_centroids_json(
     max_iterations: u32,
     tolerance: f64,
 ) -> u32 {
-    if state_ptr.is_null() || state_len == 0 || dimensions == 0 || clusters == 0 {
+    // SAFETY: the host's bytes, lent for the call.
+    let Some(state @ [_, ..]) = (unsafe { bytes_at(state_ptr, state_len) }) else {
+        return fail("invalid iterative state serialization request");
+    };
+    if dimensions == 0 || clusters == 0 {
         return fail("invalid iterative state serialization request");
     }
     let kernel = KMeansKernel {
@@ -264,7 +264,7 @@ pub unsafe extern "C" fn wcol_iterative_kmeans_centroids_json(
             tolerance,
         },
     };
-    let state = match kernel.decode_state(slice::from_raw_parts(state_ptr, state_len as usize)) {
+    let state = match kernel.decode_state(state) {
         Ok(state) => state,
         Err(error) => return fail(format!("iterative state decode: {error:?}")),
     };

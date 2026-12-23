@@ -75,13 +75,13 @@ pub struct StepTables {
 
 impl StepTables {
     /// The tables' files as sources, after the job's own.
-    fn sources(&self) -> impl Iterator<Item = Source<'_>> {
+    pub(crate) fn sources(&self) -> impl Iterator<Item = Source<'_>> {
         self.files.iter().map(Source::File)
     }
 
     /// Where each sink of `exec` writes, by task id: for a table step a new file each, kept
     /// here, else memory.
-    fn outs(&mut self, exec: &ExecutionPlan) -> WcolResult<impl FnMut(u32) -> Out> {
+    pub(crate) fn outs(&mut self, exec: &ExecutionPlan) -> WcolResult<impl FnMut(u32) -> Out> {
         let mut files = Vec::new();
         if writes_table(exec) {
             let ExecutionPlan::Graph { tasks, edges, .. } = exec else {
@@ -228,47 +228,52 @@ pub fn run_job_on(
 ) -> WcolResult<JobRun> {
     let mut tables = StepTables::default();
     let mut graphs = Vec::new();
+    let last = run_steps(request, job, &mut tables, &mut graphs, &mut run_graph)?;
+    let JobPlan::Json {
+        exec,
+        columns,
+        row_cap,
+        ..
+    } = last.as_ref().unwrap_or(job)
+    else {
+        return Err("not a JSON job".into());
+    };
+    let json = match exec {
+        ExecutionPlan::Footer(rows) => rows_json(columns, rows, *row_cap)?,
+        graph => {
+            let ran = run_graph(graph, &mut tables)?;
+            let json = result_json(exec, columns, ran.root()?, *row_cap)?;
+            graphs.push(ran);
+            json
+        }
+    };
+    Ok(JobRun { json, graphs })
+}
+
+/// Run `job`'s steps, each planned from what those before it printed or wrote, until its last
+/// graph is planned: `None` when that is `job` itself.
+pub(crate) fn run_steps(
+    request: &PlanRequest<'_>,
+    job: &JobPlan,
+    tables: &mut StepTables,
+    graphs: &mut Vec<GraphRun>,
+    run_graph: &mut impl FnMut(&ExecutionPlan, &mut StepTables) -> WcolResult<GraphRun>,
+) -> WcolResult<Option<JobPlan>> {
     let mut steps: Vec<Vec<u8>> = Vec::new();
     let mut next = None;
-    loop {
-        match next.as_ref().unwrap_or(job) {
-            JobPlan::StepJson { exec, .. } => {
-                let kept = tables.files.len();
-                let graph = run_graph(exec, &mut tables)?;
-                steps.push(if writes_table(exec) {
-                    tables.footers(kept)?
-                } else {
-                    graph.root()?.to_vec()
-                });
-                graphs.push(graph);
-            }
-            JobPlan::Json {
-                exec: ExecutionPlan::Footer(rows),
-                columns,
-                row_cap,
-                ..
-            } => {
-                let json = rows_json(columns, rows, *row_cap)?;
-                return Ok(JobRun { json, graphs });
-            }
-            JobPlan::Json {
-                exec,
-                columns,
-                row_cap,
-                ..
-            } => {
-                let graph = run_graph(exec, &mut tables)?;
-                let json = result_json(exec, columns, graph.root()?, *row_cap)?;
-                graphs.push(graph);
-                return Ok(JobRun { json, graphs });
-            }
-            JobPlan::Parquet { .. } | JobPlan::StepParquet { .. } | JobPlan::CreateModel { .. } => {
-                return Err("not a JSON job".into())
-            }
-        }
+    while let JobPlan::StepJson { exec, .. } = next.as_ref().unwrap_or(job) {
+        let kept = tables.files.len();
+        let graph = run_graph(exec, tables)?;
+        steps.push(if writes_table(exec) {
+            tables.footers(kept)?
+        } else {
+            graph.root()?.to_vec()
+        });
+        graphs.push(graph);
         let ran: Vec<&[u8]> = steps.iter().map(Vec::as_slice).collect();
         next = Some(plan_next(request, &ran)?);
     }
+    Ok(next)
 }
 
 fn run_graph(

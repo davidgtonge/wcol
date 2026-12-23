@@ -9,7 +9,7 @@ license = "MIT"
 wcol-parquet = { path = "../wcol-parquet", default-features = false }
 wcol-data = { path = "../wcol-data" }
 wcol-exec = { path = "../wcol-exec", features = ["coordinator", "native"] }
-wcol-plan = { path = "../wcol-plan" }
+wcol-plan = { path = "../wcol-plan", features = ["native"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 base64 = "0.22"
@@ -18,6 +18,10 @@ libc = "0.2"
 # The native binaries' allocator (`alloc_track`), C built by `cc` as libzstd is.
 mimalloc = { version = "0.1.52", optional = true }
 libmimalloc-sys = { version = "0.1.49", features = ["extended"], optional = true }
+# Rows out as Arrow record batches, and record batches in as a table (`docs/arrow.md`).
+arrow-array = { version = "60.2", optional = true, default-features = false }
+arrow-buffer = { version = "60.2", optional = true }
+arrow-schema = { version = "60.2", optional = true, default-features = false }
 
 [dev-dependencies]
 # The scan-split example reads its combiner stats.
@@ -35,6 +39,8 @@ gzip = ["wcol-exec/gzip"]
 # Parquet ZSTD pages, libzstd's C. On in every native build, which has a C compiler at hand; the
 # reducer server, built for musl from no features, leaves it off, as it does mimalloc.
 zstd = ["wcol-exec/zstd"]
+# The library's sessions and their Arrow batches. Native only: no Wasm crate depends on `wcol`.
+arrow = ["native", "dep:arrow-array", "dep:arrow-buffer", "dep:arrow-schema"]
 native = ["zstd", "dep:mimalloc", "dep:libmimalloc-sys"]
 # Portable SIMD in scanner v2. Requires nightly-2026-05-01.
 simd = ["wcol-exec/simd"]
@@ -81,6 +87,10 @@ required-features = ["native"]
 name = "hand_parser_clickbench"
 path = "tests/plan/hand_parser_clickbench.rs"
 required-features = ["native"]
+
+[[example]]
+name = "arrow"
+required-features = ["arrow"]
 
 [[bin]]
 name = "scan_sizes"

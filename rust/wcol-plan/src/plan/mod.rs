@@ -18,6 +18,8 @@ mod range_sample;
 mod range_sort;
 mod refusal;
 pub mod result;
+#[cfg(feature = "native")]
+pub mod result_types;
 mod scans;
 mod sql_parser;
 mod subquery;

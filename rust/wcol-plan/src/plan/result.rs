@@ -255,8 +255,25 @@ pub fn export_steps(
     catalog: &[CatalogColumn],
     target_row_group_rows: u32,
 ) -> WcolResult<Vec<CoordinatorStep>> {
-    let (group_by, aggregates) = (&merge.aggregate.group_by, &merge.aggregate.aggregates);
     let mut steps = finalize_steps(merge)?;
+    let export = merge_export(merge, columns, catalog)?;
+    steps.push(CoordinatorStep::Project(
+        columns.iter().map(|c| c.column).collect(),
+    ));
+    steps.push(CoordinatorStep::Parquet {
+        target_row_group_rows,
+        columns: export,
+    });
+    Ok(steps)
+}
+
+/// The Parquet column of each of an aggregate's result `columns`, typed as [`export_steps`] says.
+pub(crate) fn merge_export(
+    merge: &Merge,
+    columns: &[ResultColumn],
+    catalog: &[CatalogColumn],
+) -> WcolResult<Vec<ExportColumn>> {
+    let (group_by, aggregates) = (&merge.aggregate.group_by, &merge.aggregate.aggregates);
     let leaf = |column: u32| {
         catalog
             .get(column as usize)
@@ -333,14 +350,7 @@ pub fn export_steps(
             date,
         });
     }
-    steps.push(CoordinatorStep::Project(
-        columns.iter().map(|c| c.column).collect(),
-    ));
-    steps.push(CoordinatorStep::Parquet {
-        target_row_group_rows,
-        columns: export,
-    });
-    Ok(steps)
+    Ok(export)
 }
 
 /// Whether `operand` of `merge`'s groups is a float, as the finaliser types it: an AVG, a

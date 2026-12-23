@@ -1,0 +1,330 @@
+//! SQL over a Parquet file, its answer as Arrow record batches (`docs/arrow.md`).
+//!
+//! ```text
+//! cargo run --release -p wcol --features arrow --example arrow -- FILE TABLE SQL
+//! cargo run --release -p wcol --features arrow --example arrow -- check ROOT CASES.jsonl...
+//! ```
+//!
+//! The first prints the schema and the rows. The second runs each case's `sql` over its `file`
+//! (from `ROOT`) both ways, and compares the record batches with the JSON answer, value for
+//! value: each Arrow value is read with Arrow's own accessors and written as JSON prints it.
+
+use std::collections::BTreeMap;
+use std::error::Error;
+use std::fs::File;
+use std::path::Path;
+
+use arrow_array::cast::AsArray;
+use arrow_array::types::*;
+use arrow_array::{Array, ArrowPrimitiveType, RecordBatch};
+use arrow_schema::{DataType, TimeUnit};
+use serde_json::{json, Map, Value};
+use wcol::native_job::{footer, json_body, plan, run_job};
+use wcol::run_native::{Executor, Source, Threads};
+use wcol::session::Session;
+use wcol_data::error::ErrorClass;
+use wcol_plan::plan::job_plan::PlanRequest;
+
+type Failure = Box<dyn Error>;
+
+fn main() -> Result<(), Failure> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match &args[..] {
+        [check, root, cases @ ..] if check == "check" => check_all(Path::new(root), cases),
+        [file, table, sql] => print(file, table, sql),
+        _ => Err("usage: arrow FILE TABLE SQL | arrow check ROOT CASES.jsonl...".into()),
+    }
+}
+
+fn print(file: &str, table: &str, sql: &str) -> Result<(), Failure> {
+    let answer = Session::parquet(table, file)?.query(sql)?;
+    for field in answer.schema().fields() {
+        println!("{}: {}", field.name(), field.data_type());
+    }
+    for batch in answer {
+        for row in rows(&batch?) {
+            println!("{}", Value::Array(row));
+        }
+    }
+    Ok(())
+}
+
+/// What the comparison covered: queries by how they ended, and values by Arrow type.
+#[derive(Default)]
+struct Covered {
+    ends: BTreeMap<&'static str, usize>,
+    values: BTreeMap<String, (usize, usize)>,
+    batches: usize,
+}
+
+fn check_all(root: &Path, cases: &[String]) -> Result<(), Failure> {
+    let mut covered = Covered::default();
+    let mut wrong = 0;
+    for path in cases {
+        for line in std::fs::read_to_string(path)?.lines() {
+            let case: Value = serde_json::from_str(line)?;
+            let Some(sql) = case["sql"].as_str() else {
+                continue;
+            };
+            let file = case["file"]
+                .as_str()
+                .unwrap_or("data/hits_subset_500k.parquet");
+            let hits = sql.contains("hits");
+            let table = case["table"]
+                .as_str()
+                .unwrap_or(if hits { "hits" } else { "t" });
+            let beside = Path::new(path).parent().unwrap_or(root);
+            let file = [root.join(file), beside.join(file)]
+                .into_iter()
+                .find(|file| file.exists())
+                .ok_or_else(|| format!("no file {file}"))?;
+            match check(&file, table, sql, &mut covered) {
+                Ok(end) => *covered.ends.entry(end).or_default() += 1,
+                Err(why) => {
+                    wrong += 1;
+                    println!("WRONG {} {sql}\n    {why}", file.display());
+                }
+            }
+        }
+    }
+    println!(
+        "{:?}, {wrong} wrong, {} batches",
+        covered.ends, covered.batches
+    );
+    for (ty, (values, nulls)) in &covered.values {
+        println!("{ty}: {values} values, {nulls} NULL");
+    }
+    match wrong {
+        0 => Ok(()),
+        wrong => Err(format!("{wrong} answers differ").into()),
+    }
+}
+
+const THREADS: usize = 2;
+const MEMORY: u64 = 1 << 30;
+
+/// Run `sql` both ways and compare: how it ended, or how the answers differ.
+fn check(
+    file: &Path,
+    table: &str,
+    sql: &str,
+    covered: &mut Covered,
+) -> Result<&'static str, String> {
+    let json = json_answer(file, table, sql);
+    let arrow = Session::parquet(table, file)
+        .and_then(|session| session.threads(THREADS).memory(MEMORY).query(sql))
+        .and_then(|answer| {
+            let schema = answer.schema().clone();
+            Ok((schema, answer.collect::<Result<Vec<_>, _>>()?))
+        });
+    let (json, (schema, batches)) = match (json, arrow) {
+        (Err(_), Err(_)) => return Ok("refused both ways"),
+        (Ok(_), Err(why)) if why.class() == ErrorClass::BadInput => {
+            println!("ARROW ALONE REFUSES {sql}: {why}");
+            return Ok("refused by Arrow alone");
+        }
+        (Ok(_), Err(why)) => return Err(format!("Arrow alone failed: {why}")),
+        (Err(why), Ok(_)) => return Err(format!("JSON alone failed: {why}")),
+        (Ok(json), Ok(arrow)) => (json, arrow),
+    };
+    let names: Vec<&str> = schema
+        .fields()
+        .iter()
+        .map(|field| field.name().as_str())
+        .collect();
+    if json["columns"] != json!(names) {
+        return Err(format!("columns {} and {names:?}", json["columns"]));
+    }
+    if let Some(odd) = batches.iter().find(|batch| batch.schema() != schema) {
+        return Err(format!("a batch of schema {}", odd.schema()));
+    }
+    for batch in &batches {
+        for column in batch.columns() {
+            let (values, nulls) = covered
+                .values
+                .entry(column.data_type().to_string())
+                .or_default();
+            *values += column.len();
+            *nulls += column.null_count();
+        }
+    }
+    covered.batches += batches.len();
+    let mut wanted: Vec<Vec<Value>> = serde_json::from_value(json["rows"].clone()).unwrap();
+    let mut given: Vec<Vec<Value>> = batches.iter().flat_map(rows).collect();
+    if wanted == given {
+        return Ok("equal in order");
+    }
+    // Two threads give an unordered answer's rows in either order.
+    let key = |row: &Vec<Value>| Value::Array(row.clone()).to_string();
+    wanted.sort_by_cached_key(key);
+    given.sort_by_cached_key(key);
+    match wanted
+        .iter()
+        .zip(&given)
+        .find(|(wanted, given)| wanted != given)
+    {
+        _ if wanted.len() != given.len() => Err(format!(
+            "{} rows, and {} in Arrow",
+            wanted.len(),
+            given.len()
+        )),
+        None => Ok("equal in another order"),
+        // Which rows a LIMIT keeps among equals is either run's to choose.
+        Some(_) if sql.to_uppercase().contains("LIMIT") => Ok("as many rows of a LIMIT with ties"),
+        Some((wanted, given)) => Err(format!("{wanted:?}, and in Arrow {given:?}")),
+    }
+}
+
+fn json_answer(file: &Path, table: &str, sql: &str) -> Result<Value, String> {
+    let file = File::open(file).map_err(|err| err.to_string())?;
+    let body = json_body(table, sql, 0, Some(MEMORY), &Map::new());
+    let request = PlanRequest {
+        max_nodes: THREADS as u32,
+        batch_rows: 32_768,
+        body: &body,
+        footers: vec![footer(&file)?],
+        min_bytes_per_node: None,
+        hash_reducers: None,
+    };
+    let job = plan(&request).map_err(|err| err.to_string())?;
+    let executor = Executor::Threads(Threads::new(THREADS));
+    let ran = run_job(
+        &[Source::File(&file)],
+        &request,
+        &job,
+        executor,
+        Some(MEMORY),
+    );
+    let json = ran.map_err(|err| err.to_string())?.json;
+    serde_json::from_str(&json).map_err(|err| err.to_string())
+}
+
+/// `batch`'s rows as WCOL's JSON prints them.
+fn rows(batch: &RecordBatch) -> Vec<Vec<Value>> {
+    let row = |row| {
+        batch
+            .columns()
+            .iter()
+            .map(|column| cell(column, row))
+            .collect()
+    };
+    (0..batch.num_rows()).map(row).collect()
+}
+
+fn cell(array: &dyn Array, row: usize) -> Value {
+    if array.is_null(row) {
+        return Value::Null;
+    }
+    fn at<T: ArrowPrimitiveType>(array: &dyn Array, row: usize) -> T::Native {
+        array.as_primitive::<T>().value(row)
+    }
+    match array.data_type() {
+        DataType::Boolean => json!(i32::from(array.as_boolean().value(row))),
+        DataType::Int32 => json!(at::<Int32Type>(array, row)),
+        DataType::Int64 => integer(at::<Int64Type>(array, row)),
+        DataType::Float32 => float(f64::from(at::<Float32Type>(array, row))),
+        DataType::Float64 => float(at::<Float64Type>(array, row)),
+        DataType::Utf8 => json!(array.as_string::<i32>().value(row)),
+        DataType::Date32 => {
+            let date = array
+                .as_primitive::<Date32Type>()
+                .value_as_date(row)
+                .unwrap();
+            json!(date.format("%Y-%m-%d").to_string())
+        }
+        DataType::Time32(_) => time(
+            array
+                .as_primitive::<Time32MillisecondType>()
+                .value_as_time(row),
+        ),
+        DataType::Time64(TimeUnit::Microsecond) => time(
+            array
+                .as_primitive::<Time64MicrosecondType>()
+                .value_as_time(row),
+        ),
+        DataType::Time64(_) => time(
+            array
+                .as_primitive::<Time64NanosecondType>()
+                .value_as_time(row),
+        ),
+        DataType::Timestamp(unit, zone) => {
+            let at = match unit {
+                TimeUnit::Second => array
+                    .as_primitive::<TimestampSecondType>()
+                    .value_as_datetime(row),
+                TimeUnit::Millisecond => array
+                    .as_primitive::<TimestampMillisecondType>()
+                    .value_as_datetime(row),
+                TimeUnit::Microsecond => array
+                    .as_primitive::<TimestampMicrosecondType>()
+                    .value_as_datetime(row),
+                TimeUnit::Nanosecond => array
+                    .as_primitive::<TimestampNanosecondType>()
+                    .value_as_datetime(row),
+            };
+            let mut text = trimmed(at.unwrap().format("%Y-%m-%d %H:%M:%S%.9f").to_string());
+            if zone.is_some() {
+                text.push_str("+00");
+            }
+            json!(text)
+        }
+        DataType::Decimal128(..) => {
+            let decimal = array.as_primitive::<Decimal128Type>();
+            let (text, units) = (decimal.value_as_string(row), decimal.value(row));
+            match units.unsigned_abs() < 1 << 53 {
+                true => serde_json::from_str(&text).unwrap(),
+                false => json!(text),
+            }
+        }
+        DataType::FixedSizeBinary(16) => {
+            let hex = |bytes: &[u8]| {
+                bytes
+                    .iter()
+                    .map(|byte| format!("{byte:02x}"))
+                    .collect::<String>()
+            };
+            let uuid = array.as_fixed_size_binary().value(row);
+            let parts = [
+                &uuid[..4],
+                &uuid[4..6],
+                &uuid[6..8],
+                &uuid[8..10],
+                &uuid[10..],
+            ];
+            json!(parts.map(hex).join("-"))
+        }
+        other => panic!("no answer has {other}"),
+    }
+}
+
+/// Past 2^53 an integer prints as text, as every JSON client reads numbers as doubles.
+fn integer(value: i64) -> Value {
+    match value.unsigned_abs() < 1 << 53 {
+        true => json!(value),
+        false => json!(value.to_string()),
+    }
+}
+
+fn float(value: f64) -> Value {
+    match value {
+        _ if value.is_nan() => json!("NaN"),
+        f64::INFINITY => json!("Infinity"),
+        f64::NEG_INFINITY => json!("-Infinity"),
+        // As the JSON writer prints a double, whose whole numbers have no point.
+        _ if value == 0.0 => json!(0),
+        value => serde_json::from_str(&value.to_string()).unwrap(),
+    }
+}
+
+fn time(time: Option<impl std::fmt::Display>) -> Value {
+    let text = time.unwrap().to_string();
+    match text.contains('.') {
+        true => json!(trimmed(text)),
+        false => json!(text),
+    }
+}
+
+/// A time of day without its fraction's trailing zeros.
+fn trimmed(text: String) -> String {
+    text.trim_end_matches('0').trim_end_matches('.').to_string()
+}

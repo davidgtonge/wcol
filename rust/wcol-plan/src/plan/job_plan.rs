@@ -30,6 +30,8 @@ use crate::plan::query_dispatch::{
     parse_sql, plan_inlined, plan_logical_job, same_schema, sql_error, PlannedQuery,
 };
 use crate::plan::result::check_exported;
+#[cfg(feature = "native")]
+use crate::plan::result_types::{catalog, held_types, result_types, row_types, ResultType};
 use crate::plan::sql_parser::{inline, KMeansOptions, Names, Query, Reads};
 use crate::plan::subquery::{answer_subqueries, one_row, shift_sources, Answered, Sources};
 use wcol_data::catalog::Logical;
@@ -56,6 +58,10 @@ pub enum JobPlan {
         row_cap: u32,
         /// What the aggregate's groups take ([`WcolPhysicalPlan::estimated_group_bytes`]).
         group_bytes: GroupBytes,
+        /// What each column holds, for a host that hands typed rows on. Its body asks for them
+        /// (`output.rows`), and the root then sends row frames in place of the client JSON.
+        #[cfg(feature = "native")]
+        types: Vec<ResultType>,
     },
     /// A step of a JSON job, from which [`plan_next`] plans the job's next graph: a graph whose
     /// root prints rows, under `columns`, a subquery's values ([`crate::plan::subquery`]) or the
@@ -267,22 +273,41 @@ fn plan_steps(
                     return Ok(step(exec, columns, group_bytes));
                 }
                 Next::ReadBack(mut exec, columns) | Next::OneRow(mut exec, columns) => {
-                    write_json_at_root(&mut exec, &columns, *row_cap)?;
+                    #[cfg(feature = "native")]
+                    let types = match &exec {
+                        ExecutionPlan::Footer(rows) => held_types(rows, &columns)?,
+                        graph => row_types(catalog(graph), &[], &columns)?,
+                    };
+                    if !typed_rows(job_body) {
+                        write_json_at_root(&mut exec, &columns, *row_cap)?;
+                    }
                     return Ok(JobPlan::Json {
                         exec,
                         columns,
                         row_cap: *row_cap,
                         group_bytes: GroupBytes::NONE,
+                        #[cfg(feature = "native")]
+                        types,
                     });
                 }
-                Next::Joined(mut exec, columns, group_bytes) => {
+                Next::Joined {
+                    mut exec,
+                    columns,
+                    group_bytes,
+                    #[cfg(feature = "native")]
+                    types,
+                } => {
                     tighten_root_row_cap(&mut exec, *row_cap)?;
-                    write_json_at_root(&mut exec, &columns, *row_cap)?;
+                    if !typed_rows(job_body) {
+                        write_json_at_root(&mut exec, &columns, *row_cap)?;
+                    }
                     return Ok(JobPlan::Json {
                         exec,
                         columns,
                         row_cap: *row_cap,
                         group_bytes,
+                        #[cfg(feature = "native")]
+                        types,
                     });
                 }
                 Next::Query(planned, places) => (planned, places),
@@ -294,16 +319,22 @@ fn plan_steps(
             };
             let (mut exec, plan, columns) =
                 plan_logical_job(planned, &objects, config.max_nodes, batch_rows, &config)?;
+            #[cfg(feature = "native")]
+            let types = result_types(&plan, &exec, &columns)?;
             shift_sources(&mut exec, places.start)?;
             // One extra row lets the JSON formatter see that the cap hid more rows.
             // A smaller SQL limit stays in place: the root fetch is min(limit, rowCap + 1).
             tighten_root_row_cap(&mut exec, *row_cap)?;
-            write_json_at_root(&mut exec, &columns, *row_cap)?;
+            if !typed_rows(job_body) {
+                write_json_at_root(&mut exec, &columns, *row_cap)?;
+            }
             Ok(JobPlan::Json {
                 exec,
                 columns,
                 row_cap: *row_cap,
                 group_bytes: plan.estimated_group_bytes(),
+                #[cfg(feature = "native")]
+                types,
             })
         }
         JobRequest::Parquet {
@@ -359,7 +390,7 @@ fn plan_steps(
                         "a SELECT without FROM has no Parquet export",
                     ))
                 }
-                Next::Joined(..) => {
+                Next::Joined { .. } => {
                     return Err(WcolError::new(
                         ErrorClass::Refused,
                         "a JOIN's Parquet export",
@@ -439,6 +470,12 @@ fn plan_steps(
     }
 }
 
+/// Whether the host asks for typed rows (`"output": {"rows": true}`): only a native one does.
+fn typed_rows(job_body: &str) -> bool {
+    cfg!(feature = "native")
+        && serde_json::from_str::<Value>(job_body).is_ok_and(|job| job["output"]["rows"] == true)
+}
+
 /// An export's SQL. No SQL is the identity transform: every column, every row. The table's name
 /// is quoted, as it may be a keyword or hold a hyphen.
 fn export_sql(sql: &Option<String>, table: &str) -> String {
@@ -457,7 +494,13 @@ enum Next {
     /// The one row of a query without FROM, which reads nothing ([`one_row`]).
     OneRow(ExecutionPlan, Vec<ResultColumn>),
     /// A JOIN's one graph ([`plan_join`]), of its estimated group bytes.
-    Joined(ExecutionPlan, Vec<ResultColumn>, GroupBytes),
+    Joined {
+        exec: ExecutionPlan,
+        columns: Vec<ResultColumn>,
+        group_bytes: GroupBytes,
+        #[cfg(feature = "native")]
+        types: Vec<ResultType>,
+    },
     /// The query, its nested queries answered, for the caller to place in one graph over the
     /// objects at these places among the job's.
     Query(PlannedQuery, Range<usize>),
@@ -489,11 +532,15 @@ fn next_graph(
     let (query, items) = inline(&written, &answers).map_err(sql_error)?;
     if let Reads::Join(_) = query.from {
         let (exec, plan, columns) = plan_join(query, &items, sources, batch_rows, config)?;
-        return Ok(Next::Joined(
+        #[cfg(feature = "native")]
+        let types = result_types(&plan, &exec, &columns.results)?;
+        return Ok(Next::Joined {
             exec,
-            columns.results,
-            plan.estimated_group_bytes(),
-        ));
+            columns: columns.results,
+            group_bytes: plan.estimated_group_bytes(),
+            #[cfg(feature = "native")]
+            types,
+        });
     }
     let table = one_table(&query)?;
     let places = sources.read(table)?;
@@ -777,6 +824,7 @@ pub fn encode_job_plan(plan: &JobPlan) -> Vec<u8> {
             columns,
             row_cap,
             group_bytes,
+            ..
         } => {
             out.push(0);
             out.extend_from_slice(&row_cap.to_le_bytes());

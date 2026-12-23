@@ -162,6 +162,7 @@ pub(super) fn run<W: Write + Send>(
     sources: &[Source],
     threads: Threads,
     outside: Option<Outside>,
+    stop: &AtomicBool,
 ) -> Result<(Vec<Ended<W>>, Waited, Memory), NativeError> {
     let count = tasks.len();
     let places = threads.io_places.max(1);
@@ -198,6 +199,7 @@ pub(super) fn run<W: Write + Send>(
         io: Condvar::new(),
         pending: (0..count).map(|_| AtomicBool::new(false)).collect(),
         cancelled: AtomicBool::new(false),
+        stop,
         lock_wait: AtomicU64::new(0),
         passes,
         own,
@@ -290,6 +292,9 @@ struct Shared<'a, W> {
     pending: Vec<AtomicBool>,
     /// The run is over: a running task stops at its next pass.
     cancelled: AtomicBool,
+    /// Its caller wants no answer: the next task to stop fails the run with
+    /// [`NativeError::Cancelled`].
+    stop: &'a AtomicBool,
     /// Nanoseconds threads waited for `state`'s lock, summed: the scheduler's contention.
     lock_wait: AtomicU64,
     /// Passes that made progress, for [`Events::passes`].
@@ -502,6 +507,10 @@ fn run_task<'scope, W: Write + Send>(
         let ran = caught(task.id, || {
             task.run_until_blocked(at, &mut Worker { scope, shared })
         });
+        let ran = match shared.stop.load(Ordering::Relaxed) {
+            true => Err(NativeError::Cancelled),
+            false => ran,
+        };
         let mut state = shared.lock();
         let run = state.run[at];
         let next = ran.and_then(|finished| Ok(if finished { finish(run)? } else { park(run)? }));
@@ -694,7 +703,7 @@ impl<W: Send> Host for Worker<'_, '_, '_, W> {
     }
 
     fn cancelled(&self) -> bool {
-        self.shared.cancelled.load(Ordering::Relaxed)
+        self.shared.cancelled.load(Ordering::Relaxed) || self.shared.stop.load(Ordering::Relaxed)
     }
 }
 

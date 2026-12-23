@@ -89,7 +89,7 @@ ${race("Total time with 32 GiB, on 6 cores", plenty!, longest)}
 <h2>Try it</h2>
 <p>On Linux, this fetches WCOL and a 60 MB sample file, and runs a query:</p>
 ${QUICKSTART}
-<p class="small">On a Mac, use <code>wcol-macos-aarch64</code> in place of <code>wcol-linux-$(uname -m)</code>. If macOS blocks a copy you downloaded with a browser, run <code>xattr -d com.apple.quarantine native_run</code> in its folder.</p>
+<p class="small">On a Mac, use <code>wcol-macos-aarch64</code> in place of <code>wcol-linux-$(uname -m)</code>. If macOS blocks a copy you downloaded with a browser, run <code>xattr -d com.apple.quarantine wcol</code> in its folder.</p>
 
 <h2>When WCOL fits</h2>
 <ul>

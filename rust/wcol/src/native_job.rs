@@ -1,7 +1,7 @@
 //! A JSON job on the native host (`docs/native-host.md` stage 3): its body asks for a native
 //! plan, so edges between slots move between threads; its graphs run through `run_native`, each
 //! step's before the next is planned from its rows or the table it wrote ([`StepTables`]); and
-//! its answer is the JSON a caller gets. The bench and the `native_run` command share it, and a
+//! its answer is the JSON a caller gets. The bench and the `wcol` command share it, and a
 //! host that answers many jobs keeps its files' parsed footers in a
 //! [`FooterCache`](crate::footer_cache::FooterCache).
 

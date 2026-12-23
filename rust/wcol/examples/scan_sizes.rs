@@ -157,7 +157,7 @@ fn main() {
          dictionaries MiB (budget / bound)\tlimit {limit} MiB\tcolumn names"
     );
     let mib = |bytes: u64| bytes as f64 / MIB;
-    let queries = include_str!("../../../../scripts/clickbench-queries.tsv");
+    let queries = include_str!("../../../scripts/clickbench-queries.tsv");
     for (label, sql) in queries.lines().filter_map(|line| line.split_once('\t')) {
         let (programs, late) = match node_programs(sql, &footer, nodes, &config) {
             Ok(planned) => planned,

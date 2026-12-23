@@ -1,7 +1,7 @@
 [target.wasm32-unknown-unknown]
 rustflags = ["-C", "panic=abort"]
 
-# Every native x86-64 Linux build (tests, native_bench, native_run, the container reducer) needs
+# Every native x86-64 Linux build (tests, native_bench, wcol, the container reducer) needs
 # x86-64-v3: AVX2, BMI2, FMA and MOVBE, Haswell (2013) and later. On full hits it cut CI's x86
 # geomean time 4%, and Q1's 20%, with no code change; x86-64-v2 gained 0.5% (PR #61).
 # RUSTFLAGS replaces this: `RUSTFLAGS='-C target-cpu=x86-64'` builds for an older CPU.

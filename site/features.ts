@@ -17,7 +17,7 @@ const FEATURES: readonly { readonly group: string; readonly rows: readonly Featu
     rows: [
       ["Parquet, with Snappy or no compression", EVERYWHERE],
       ["Parquet with ZSTD", ["yes", "no", "no"]],
-      ["Parquet with GZIP, LZ4 or Brotli", NOWHERE, "On your machine, GZIP needs a build from source with <code>--features native,gzip</code>."],
+      ["Parquet with GZIP, LZ4 or Brotli", NOWHERE, "On your machine, GZIP needs a build from source with <code>--features gzip</code>."],
       ["Numbers, booleans, text, dates, times, UUIDs, and decimals of up to 18 digits", EVERYWHERE],
       ["Nested columns, wider decimals, intervals and INT96 timestamps", NOWHERE],
       ["A file at a URL", ["no", "yes", "yes"], "Its server must answer range requests."],

@@ -52,7 +52,7 @@ use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_exec::program::types::{CLAIM_SOURCE, NO_UNIT};
 use wcol_exec::tasks::reduce::frame_bytes;
 use wcol_exec::tasks::reduce::program::SpillTarget;
-use wcol_exec::tasks::{finalise, reduce, scan};
+use wcol_exec::tasks::{finalise, join, reduce, scan};
 use wcol_exec::transport::port_budget::Slots;
 use wcol_exec::transport::spill::{
     decode_grow, decode_run_put_open, decode_run_read_open, GrowPlan, RunParts, SPILL_OP_GROW,
@@ -428,7 +428,7 @@ fn reserve(
                     asks: floor.bytes / memory::SCAN_ASKS,
                     ..floor
                 },
-                TaskProgram::Reducer(_) | TaskProgram::Finaliser(_) => floor,
+                TaskProgram::Reducer(_) | TaskProgram::Finaliser(_) | TaskProgram::Join(_) => floor,
             })
             .map_err(opened(at))
     };
@@ -484,7 +484,7 @@ fn only_rows(program: &TaskProgram) -> bool {
         TaskProgram::Finaliser(finaliser) => {
             matches!(finaliser.input, finalise::FinaliseInput::Rows)
         }
-        TaskProgram::Reducer(_) => false,
+        TaskProgram::Reducer(_) | TaskProgram::Join(_) => false,
     }
 }
 
@@ -505,7 +505,7 @@ fn table_config(program: &TaskProgram, slots: Slots) -> Result<Option<reduce::Co
             }
             finalise::FinaliseInput::Stream | finalise::FinaliseInput::Rows => Ok(None),
         },
-        TaskProgram::Reducer(_) | TaskProgram::Scan(_) => Ok(None),
+        TaskProgram::Reducer(_) | TaskProgram::Scan(_) | TaskProgram::Join(_) => Ok(None),
     }
 }
 
@@ -533,7 +533,7 @@ fn with_target(program: &TaskProgram, target: u64) -> TaskProgram {
             }),
             finalise::FinaliseInput::Stream | finalise::FinaliseInput::Rows => program.clone(),
         },
-        TaskProgram::Scan(_) => program.clone(),
+        TaskProgram::Scan(_) | TaskProgram::Join(_) => program.clone(),
     }
 }
 
@@ -578,6 +578,9 @@ fn floor(program: &TaskProgram, ports: &TaskPorts, slots: Slots) -> Result<usize
         TaskProgram::Finaliser(program) => {
             finalise::task_bytes(program, BUDGET_SHARE, slots, RUN_PARTS)
                 .map_err(|e| format!("{e:?}"))
+        }
+        TaskProgram::Join(program) => {
+            join::task_bytes(program, slots, ports.outputs as usize).map_err(|e| e.to_string())
         }
     }?;
     kind.checked_add(session)

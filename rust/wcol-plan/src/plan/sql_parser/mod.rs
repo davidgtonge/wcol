@@ -4,23 +4,34 @@
 mod plan;
 #[cfg(test)]
 pub use plan::plan_query;
-pub use plan::{break_ties_at_limit, plan_lowered, Column, OutputItem, OutputSource, PlanError};
+pub use plan::{
+    break_ties_at_limit, plan_lowered, plan_lowered_join, Column, JoinOn, OutputItem, OutputSource,
+    PlanError,
+};
 
 mod ast;
+mod beside;
+mod constants;
 mod cut;
 mod fuse;
 mod inline;
 mod lexer;
 mod lift;
 mod lower;
+mod nest_join;
+mod over_groups;
 mod parser;
+mod ranks;
+mod scalar;
 mod split;
 #[cfg(test)]
 mod tests;
+mod union;
 mod unnest;
 mod walk;
 
 pub use ast::*;
+pub use beside::{excluded, set_joined};
 pub use inline::{inline, subquery, Answer, Inlined, Nesting, Value};
 use lexer::*;
 pub use lower::one_value;

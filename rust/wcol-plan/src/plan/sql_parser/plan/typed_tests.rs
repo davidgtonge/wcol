@@ -4,6 +4,7 @@
 use super::*;
 use crate::plan::sql_parser::parse_sql_v0;
 use wcol_data::catalog::TimeUnit;
+use wcol_exec::program::compute::Branch;
 
 const TIME: Print = Print::Time {
     unit: TimeUnit::Millis,
@@ -15,6 +16,12 @@ const D: u32 = 1;
 const T: u32 = 2;
 const TS: u32 = 3;
 const TZ: u32 = 4;
+const N: u32 = 6;
+
+const TIMESTAMP: Print = Print::Timestamp {
+    unit: TimeUnit::Micros,
+    utc: false,
+};
 
 /// A DECIMAL(18, 2), a DATE, a TIME in milliseconds, a local TIMESTAMP in microseconds, an
 /// instant in milliseconds, a UUID and a plain integer.
@@ -25,20 +32,14 @@ fn columns() -> Vec<Column<'static>> {
         integer: kind == ColumnKind::Number,
         float: false,
         print,
+        side: None,
     };
     let number = ColumnKind::Number;
     vec![
         column("dec", number, Print::Decimal { scale: 2 }),
         column("d", number, Print::Date),
         column("t", number, TIME),
-        column(
-            "ts",
-            number,
-            Print::Timestamp {
-                unit: TimeUnit::Micros,
-                utc: false,
-            },
-        ),
+        column("ts", number, TIMESTAMP),
         column(
             "tz",
             number,
@@ -248,7 +249,7 @@ fn dates_and_times_give_their_fields_and_starts() {
     for sql in [
         "SELECT EXTRACT(HOUR FROM n) FROM t",
         "SELECT EXTRACT(HOUR FROM t) FROM t",
-        "SELECT DATE_TRUNC('week', ts) FROM t",
+        "SELECT DATE_TRUNC('quarter', ts) FROM t",
     ] {
         assert!(matches!(plan(sql), Err(PlanError::Unsupported(_))), "{sql}");
     }
@@ -283,4 +284,131 @@ fn a_result_prints_as_the_column_it_holds_or_aggregates() {
         [Print::Uuid, Print::Plain]
     );
     assert_eq!(prints("SELECT * FROM t")[..3], [decimal, Print::Date, TIME]);
+}
+
+/// Two columns compare as they are stored where they are of one type, and a DATE beside a local
+/// TIMESTAMP as its midnight in that TIMESTAMP's unit. Other pairs are refused.
+#[test]
+fn two_columns_compare_as_one_type() {
+    let exprs = |filter: &str| -> Vec<ColumnExpr> {
+        let (planned, _) = plan(&format!("SELECT COUNT(*) FROM t WHERE {filter}")).unwrap();
+        planned.computed.into_iter().map(|c| c.expr).collect()
+    };
+    let compare = |op, left, right| ColumnExpr::Compare { op, left, right };
+    assert_eq!(exprs("d < d"), [compare(CmpOp::Lt, D, D)]);
+    assert_eq!(exprs("tz >= tz"), [compare(CmpOp::GtEq, TZ, TZ)]);
+    let midnight = [
+        ColumnExpr::DateTrunc {
+            column: D,
+            field: DateField::Day,
+            ticks: Ticks::Days,
+        },
+        ColumnExpr::Constant(Value::Int(1_000_000)),
+        ColumnExpr::Arith {
+            op: ArithOp::Mul,
+            left: 8,
+            right: 9,
+            of: Type::Int,
+        },
+    ];
+    let with = |last| [&midnight[..], &[last]].concat();
+    assert_eq!(exprs("ts = d"), with(compare(CmpOp::Eq, TS, 10)));
+    assert_eq!(exprs("d > ts"), with(compare(CmpOp::Gt, 10, TS)));
+    // The start of a DATE's day is a TIMESTAMP of seconds already.
+    let seconds = exprs("DATE_TRUNC('month', d) = d");
+    assert_eq!(seconds[2..], [compare(CmpOp::Eq, 8, 9)]);
+    for filter in [
+        "tz > d", "ts = tz", "dec > n", "t < ts", "u = u", "n = d", "n > u",
+    ] {
+        let refused = plan(&format!("SELECT COUNT(*) FROM t WHERE {filter}")).err();
+        assert_eq!(refused, Some(PlanError::Unsupported(TYPED)), "{filter}");
+    }
+}
+
+/// A `CASE` prints as its values do. An integer beside a float is cast to DOUBLE, a constant
+/// where it is written; a NULL branch is a `CASE` of none, and `ELSE NULL` is no `ELSE`.
+#[test]
+fn a_case_is_of_its_values_type() {
+    let select = |value: &str| plan(&format!("SELECT {value} FROM t"));
+    let print = |value: &str| select(value).unwrap().1[0].print;
+    assert_eq!(print("CASE WHEN n > 1 THEN d END"), Print::Date);
+    assert_eq!(print("CASE WHEN n > 1 THEN NULL ELSE ts END"), TIMESTAMP);
+    assert_eq!(print("COALESCE(dec, dec)"), Print::Decimal { scale: 2 });
+    assert_eq!(print("CASE WHEN d IS NULL THEN n END"), Print::Plain);
+    let exprs = |value: &str| -> Vec<ColumnExpr> {
+        let computed = select(value).unwrap().0.computed;
+        computed.into_iter().map(|c| c.expr).collect()
+    };
+    let float = |value: f64| ColumnExpr::Constant(Value::Float(value.to_bits()));
+    let case = |thens: &[u32], otherwise, of| match &exprs("CASE WHEN n > 1 THEN 1.5 END")[1] {
+        ColumnExpr::Case { branches, .. } => ColumnExpr::Case {
+            branches: (thens.iter())
+                .map(|&then| Branch {
+                    then,
+                    ..branches[0].clone()
+                })
+                .collect(),
+            otherwise,
+            of,
+        },
+        expr => panic!("{expr:?}"),
+    };
+    let mixed = exprs("CASE WHEN n > 1 THEN 1.5 WHEN n > 1 THEN n ELSE 0 END");
+    let cast = ColumnExpr::Cast {
+        column: N,
+        to: CastTo::Float,
+    };
+    let [first, zero, zero_float, casted, whole] = &mixed[..] else {
+        panic!("{mixed:?}")
+    };
+    assert_eq!(*first, float(1.5));
+    assert_eq!(*zero, ColumnExpr::Constant(Value::Int(0)));
+    assert_eq!((zero_float, casted), (&float(0.0), &cast));
+    assert_eq!(*whole, case(&[8, 11], Some(10), Type::Float));
+    let null = exprs("CASE WHEN n > 1 THEN NULL WHEN n > 1 THEN n ELSE NULL END");
+    let none = ColumnExpr::Case {
+        branches: Vec::new(),
+        otherwise: None,
+        of: Type::Int,
+    };
+    assert_eq!(null, [none, case(&[8, N], None, Type::Int)]);
+    for value in [
+        "CASE WHEN n > 1 THEN d ELSE ts END",
+        "CASE WHEN n > 1 THEN d ELSE 0 END",
+        "CASE WHEN n > 1 THEN n ELSE dec END",
+        "CASE WHEN n > 1 THEN u END",
+        "CASE WHEN n > 1 THEN NULL END",
+    ] {
+        assert!(
+            matches!(select(value), Err(PlanError::Unsupported(_))),
+            "{value}"
+        );
+    }
+}
+
+/// A TIMESTAMP cast to a DATE is its day, by its unit, and prints as one; a DATE is itself.
+#[test]
+fn a_timestamp_casts_to_its_day() {
+    let day = |unit| ColumnExpr::Cast {
+        column: TS,
+        to: CastTo::Date(unit),
+    };
+    let (planned, output) = plan("SELECT CAST(ts AS DATE), COUNT(*) FROM t GROUP BY 1").unwrap();
+    assert_eq!(planned.computed[0].expr, day(TimeUnit::Micros));
+    assert_eq!(output[0].print, Print::Date);
+    let (planned, output) = plan("SELECT CAST(DATE_TRUNC('month', d) AS DATE) FROM t").unwrap();
+    let ColumnExpr::Cast { column: 8, to } = planned.computed[1].expr else {
+        panic!("{:?}", planned.computed)
+    };
+    assert_eq!(to, CastTo::Date(TimeUnit::Seconds));
+    assert_eq!(output[0].print, Print::Date);
+    assert!(plan("SELECT CAST(d AS DATE) FROM t")
+        .unwrap()
+        .0
+        .computed
+        .is_empty());
+    for value in ["n", "tz", "t", "dec", "u"] {
+        let refused = plan(&format!("SELECT CAST({value} AS DATE) FROM t"));
+        assert!(matches!(refused, Err(PlanError::Unsupported(_))), "{value}");
+    }
 }

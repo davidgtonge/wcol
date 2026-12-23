@@ -29,7 +29,8 @@ pub enum ArithOp {
     Rem,
 }
 
-/// A field of a date or time, as DuckDB's `EXTRACT` and `DATE_TRUNC` name it.
+/// A field of a date or time, as DuckDB's `EXTRACT` and `DATE_TRUNC` name it. A week is ISO
+/// 8601's: it starts on a Monday, and is its year's first if that year has its Thursday.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DateField {
     Year,
@@ -38,6 +39,7 @@ pub enum DateField {
     Hour,
     Minute,
     Second,
+    Week,
 }
 
 /// What a date or time column counts since 1970-01-01: a DATE's days, or a TIMESTAMP's unit.
@@ -57,12 +59,14 @@ impl Ticks {
     }
 }
 
-/// The type a [`ColumnExpr::Cast`] makes: DuckDB's INTEGER, BIGINT or DOUBLE.
+/// The type a [`ColumnExpr::Cast`] makes: DuckDB's INTEGER, BIGINT or DOUBLE of a number, or its
+/// DATE of a TIMESTAMP counting this unit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CastTo {
     Int32,
     Int64,
     Float,
+    Date(TimeUnit),
 }
 
 /// A literal, which a constant column holds on every row: a float by its bits, as
@@ -135,14 +139,15 @@ pub enum ColumnExpr {
         of: Type,
     },
     /// A number as type `to`: a float rounded half to even, as DuckDB casts one; past `to`'s
-    /// range the scan fails.
+    /// range the scan fails. Or the day a TIMESTAMP is in.
     Cast { column: u32, to: CastTo },
     /// A number rounded down, a float: DuckDB's `floor`.
     Floor { column: u32 },
     /// A float rounded to `places` decimal places, as DuckDB's `round`
     /// ([`crate::program::types::round`]).
-    Round { column: u32, places: u32 },
-    /// Two numbers' comparison as a value: 1 where it holds, 0 where not, NULL where either is.
+    Round { column: u32, places: i32 },
+    /// Two numbers' or two texts' comparison as a value: 1 where it holds, 0 where not, NULL
+    /// where either is.
     Compare { op: CmpOp, left: u32, right: u32 },
     /// Seconds since the epoch, UTC, down to their minute.
     TruncMinute { seconds: u32 },
@@ -172,7 +177,7 @@ pub enum ColumnExpr {
     Concat { parts: Vec<u32> },
     /// `CASE WHEN .. THEN .. ELSE otherwise END`: each row takes the value of the first branch
     /// whose predicates all hold on it, else `otherwise`'s, NULL without one. A predicate on
-    /// NULL does not hold. Its values are all of type `of`.
+    /// NULL does not hold. Its values are all of type `of`. Of no branches it is always NULL.
     Case {
         branches: Vec<Branch>,
         otherwise: Option<u32>,
@@ -207,6 +212,47 @@ impl ColumnExpr {
                 Some(text)
             }
         }
+    }
+
+    /// It, each column it reads numbered `to`: `None` where a CASE's predicate tests more than
+    /// one column, which [`Predicate::set_column`] does not renumber.
+    pub fn renumbered(&self, to: impl Fn(u32) -> u32) -> Option<Self> {
+        let mut expr = self.clone();
+        match &mut expr {
+            Self::RowId | Self::Constant(_) => {}
+            Self::Arith { left, right, .. } | Self::Compare { left, right, .. } => {
+                (*left, *right) = (to(*left), to(*right));
+            }
+            Self::Cast { column, .. }
+            | Self::Floor { column }
+            | Self::Round { column, .. }
+            | Self::DatePart { column, .. }
+            | Self::DateTrunc { column, .. }
+            | Self::TruncMinute { seconds: column }
+            | Self::MinuteOfHour { seconds: column }
+            | Self::ByteLength { text: column }
+            | Self::CharLength { text: column }
+            | Self::MapText { text: column, .. } => *column = to(*column),
+            Self::Concat { parts } => parts.iter_mut().for_each(|part| *part = to(*part)),
+            Self::Case {
+                branches,
+                otherwise,
+                ..
+            } => {
+                for branch in branches {
+                    branch.then = to(branch.then);
+                    for test in &mut branch.when {
+                        let column = test.column();
+                        if test.columns().any(|other| other != column) {
+                            return None;
+                        }
+                        test.set_column(to(column));
+                    }
+                }
+                *otherwise = otherwise.map(&to);
+            }
+        }
+        Some(expr)
     }
 
     /// Every column it reads: its input or operands or values, then those its predicates test.
@@ -302,14 +348,23 @@ const ARITH_OPS: [ArithOp; 5] = [
     ArithOp::Div,
     ArithOp::Rem,
 ];
-const CASTS: [CastTo; 3] = [CastTo::Int32, CastTo::Int64, CastTo::Float];
-const FIELDS: [DateField; 6] = [
+const CASTS: [CastTo; 7] = [
+    CastTo::Int32,
+    CastTo::Int64,
+    CastTo::Float,
+    CastTo::Date(TimeUnit::Seconds),
+    CastTo::Date(TimeUnit::Millis),
+    CastTo::Date(TimeUnit::Micros),
+    CastTo::Date(TimeUnit::Nanos),
+];
+const FIELDS: [DateField; 7] = [
     DateField::Year,
     DateField::Month,
     DateField::Day,
     DateField::Hour,
     DateField::Minute,
     DateField::Second,
+    DateField::Week,
 ];
 /// A [`Ticks`] by its place: days, then each [`TimeUnit`].
 const TICKS: [Ticks; 5] = [
@@ -349,6 +404,11 @@ fn push_type(out: &mut Vec<u8>, ty: Type) {
 fn read_tag<T: Copy>(cur: &mut &[u8], all: &[T]) -> Result<T, LogicalWireError> {
     let at = read_u8(cur)? as usize;
     all.get(at).copied().ok_or(LogicalWireError::UnknownTag)
+}
+
+/// The place of `value` in `all`, which has each value of its type.
+fn push_tag<T: PartialEq>(out: &mut Vec<u8>, all: &[T], value: T) {
+    out.push(all.iter().position(|at| *at == value).unwrap_or(0) as u8);
 }
 
 fn push_option(out: &mut Vec<u8>, value: Option<u32>) {
@@ -403,7 +463,7 @@ pub fn encode_computed(computed: &Computed, out: &mut Vec<u8>) {
         &ColumnExpr::Cast { column, to } => {
             out.push(CAST);
             push_var(out, u64::from(column));
-            out.push(to as u8);
+            push_tag(out, &CASTS, to);
         }
         &ColumnExpr::Floor { column } => {
             out.push(FLOOR);
@@ -412,7 +472,7 @@ pub fn encode_computed(computed: &Computed, out: &mut Vec<u8>) {
         &ColumnExpr::Round { column, places } => {
             out.push(ROUND);
             push_var(out, u64::from(column));
-            push_var(out, u64::from(places));
+            push_var(out, u64::from(places as u32));
         }
         &ColumnExpr::Compare { op, left, right } => {
             out.push(COMPARE);
@@ -442,8 +502,7 @@ pub fn encode_computed(computed: &Computed, out: &mut Vec<u8>) {
             out.push(if trunc { DATE_TRUNC } else { DATE_PART });
             push_var(out, u64::from(column));
             out.push(field as u8);
-            // Every `Ticks` has its place in `TICKS`.
-            out.push(TICKS.iter().position(|&at| at == ticks).unwrap_or(0) as u8);
+            push_tag(out, &TICKS, ticks);
         }
         &ColumnExpr::ByteLength { text } => {
             out.push(BYTE_LENGTH);
@@ -536,7 +595,7 @@ pub fn decode_computed(cur: &mut &[u8]) -> Result<Computed, LogicalWireError> {
         },
         ROUND => ColumnExpr::Round {
             column: read_var_u32(cur)?,
-            places: read_var_u32(cur)?,
+            places: read_var_u32(cur)? as i32,
         },
         COMPARE => ColumnExpr::Compare {
             op: decode_cmp(cur)?,
@@ -647,7 +706,7 @@ mod tests {
             },
             ColumnExpr::Round {
                 column: 3,
-                places: 2,
+                places: -2,
             },
             ColumnExpr::MapText {
                 text: 3,
@@ -713,6 +772,10 @@ mod tests {
             ColumnExpr::Cast {
                 column: 4,
                 to: CastTo::Float,
+            },
+            ColumnExpr::Cast {
+                column: 4,
+                to: CastTo::Date(TimeUnit::Micros),
             },
             ColumnExpr::Floor { column: 5 },
             ColumnExpr::Compare {

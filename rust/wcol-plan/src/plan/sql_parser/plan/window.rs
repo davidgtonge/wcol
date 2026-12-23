@@ -10,12 +10,12 @@ use super::super::{AggFn, Expr, FrameBound, Window, WindowFrame};
 use super::{column_literal, expr_to_literal, output_name, ColumnLiteral, Columns, PlanError};
 use wcol_data::catalog::ColumnKind;
 use wcol_exec::program::compute::{CastTo, ColumnExpr, Type};
-use wcol_exec::program::types::{self, AggKind, Frame, SortKey, SortTarget, WindowFunction};
+use wcol_exec::program::types::{self, AggKind, Frame, Pick, SortKey, SortTarget, WindowFunction};
 use wcol_exec::tasks::finalise::json::Print;
 use wcol_predicate::Literal;
 
 const FUNCTIONS: &str = "a window function other than ROW_NUMBER(), RANK(), DENSE_RANK(), LAG, \
-     LEAD, COUNT, SUM and AVG";
+     LEAD, FIRST_VALUE, LAST_VALUE, COUNT, SUM, AVG, MIN and MAX";
 
 /// `window`, in a row query of `cols`, as a column its rows gain: the caller numbers it, after
 /// every column the query computes.
@@ -23,33 +23,33 @@ pub(super) fn plan_window(
     window: &Window<'_>,
     cols: &mut Columns<'_, '_>,
 ) -> Result<types::Window, PlanError> {
-    let function = match (&window.function, one_row_before(window.frame)) {
-        // A LAG or LEAD takes no frame, as SQL ignores one.
-        (Expr::Call { name, args }, _) => match (name.0.to_ascii_lowercase().as_str(), &args[..]) {
+    let function = match &window.function {
+        // A rank, a LAG or a LEAD takes no frame, as SQL ignores one.
+        Expr::Call { name, args } => match (name.0.to_ascii_lowercase().as_str(), &args[..]) {
             ("row_number", []) => WindowFunction::RowNumber,
             ("rank", []) => WindowFunction::Rank,
             ("dense_rank", []) => WindowFunction::DenseRank,
             ("lag", [arg, rest @ ..]) => shift(arg, -1, rest, cols)?,
             ("lead", [arg, rest @ ..]) => shift(arg, 1, rest, cols)?,
+            ("first_value", [arg]) => pick(arg, Pick::First, window, cols)?,
+            ("last_value", [arg]) => pick(arg, Pick::Last, window, cols)?,
             _ => return Err(PlanError::Unsupported(FUNCTIONS)),
         },
-        // A MIN or MAX of the one row `k` before is that row's value: LAG's.
-        (
-            Expr::Agg {
-                func: AggFn::Min | AggFn::Max,
-                distinct: false,
-                arg,
-            },
-            Some(k),
-        ) => shift(arg, -k, &[], cols)?,
-        (
-            Expr::Agg {
-                func,
-                distinct: false,
-                arg,
-            },
-            _,
-        ) => {
+        Expr::Agg {
+            func: AggFn::Min,
+            distinct: false,
+            arg,
+        } => pick(arg, Pick::Least, window, cols)?,
+        Expr::Agg {
+            func: AggFn::Max,
+            distinct: false,
+            arg,
+        } => pick(arg, Pick::Greatest, window, cols)?,
+        Expr::Agg {
+            func,
+            distinct: false,
+            arg,
+        } => {
             let column = match arg.as_ref() {
                 Expr::Star => None,
                 arg => Some(cols.resolve(arg)?),
@@ -97,17 +97,14 @@ pub(super) fn plan_window(
 }
 
 /// LAG or LEAD of `arg`, `by` rows on for each row of its offset, if `rest` has one, and its
-/// default after it. A date or time is a number of its units.
+/// default after it.
 fn shift(
     arg: &Expr<'_>,
     by: i64,
     rest: &[Expr<'_>],
     cols: &mut Columns<'_, '_>,
 ) -> Result<WindowFunction, PlanError> {
-    let column = cols.resolve(arg)?;
-    if cols.kind(column) != Some(ColumnKind::Number) {
-        return Err(PlanError::Unsupported("a window LAG or LEAD of text"));
-    }
+    let column = number(arg, cols)?;
     let (rows, default) = match rest {
         [] => (Some(1), None),
         [rows] => (whole(rows), None),
@@ -122,6 +119,31 @@ fn shift(
         by,
         default,
     })
+}
+
+/// `arg`'s value at one row of `window`'s frame.
+fn pick(
+    arg: &Expr<'_>,
+    row: Pick,
+    window: &Window<'_>,
+    cols: &mut Columns<'_, '_>,
+) -> Result<WindowFunction, PlanError> {
+    Ok(WindowFunction::Pick {
+        column: number(arg, cols)?,
+        row,
+        frame: frame(window.frame, !window.order.is_empty())?,
+    })
+}
+
+/// The column `arg` is, one of numbers: a date's or time's are of its units.
+fn number(arg: &Expr<'_>, cols: &mut Columns<'_, '_>) -> Result<u32, PlanError> {
+    let column = cols.resolve(arg)?;
+    match cols.kind(column) {
+        Some(ColumnKind::Number) => Ok(column),
+        _ => Err(PlanError::Unsupported(
+            "a window LAG, LEAD, FIRST_VALUE, LAST_VALUE, MIN or MAX of text",
+        )),
+    }
 }
 
 /// The whole number `expr` is written as.
@@ -159,19 +181,7 @@ fn default_for(column: u32, expr: &Expr<'_>, cols: &mut Columns<'_, '_>) -> Resu
     }
 }
 
-/// `k` of a frame of the one row `k` before: `ROWS BETWEEN k PRECEDING AND k PRECEDING`.
-fn one_row_before(frame: Option<WindowFrame>) -> Option<i64> {
-    match frame? {
-        WindowFrame {
-            rows: true,
-            start: FrameBound::Preceding(start),
-            end: FrameBound::Preceding(end),
-        } if start == end => i64::try_from(start).ok(),
-        _ => None,
-    }
-}
-
-/// The rows an aggregate's frame holds. Without a frame clause, as in SQL: to the row's last
+/// The rows a window's frame holds. Without a frame clause, as in SQL: to the row's last
 /// peer when the window is ordered, else the partition. A rank takes no frame.
 fn frame(frame: Option<WindowFrame>, ordered: bool) -> Result<Frame, PlanError> {
     use FrameBound::{CurrentRow, UnboundedFollowing, UnboundedPreceding};

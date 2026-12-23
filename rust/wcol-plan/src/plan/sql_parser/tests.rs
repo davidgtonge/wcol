@@ -318,6 +318,17 @@ fn readme_queries_parse_count() {
     assert_eq!(ok, README_QUERIES.len());
 }
 
+/// No rewrite touches a standard ClickBench query, so none takes a step more than it is written
+/// with.
+#[test]
+fn readme_queries_are_planned_as_written() {
+    let names = Box::leak(Box::<Names>::default());
+    for sql in README_QUERIES {
+        let written = parse_sql_v0(sql).unwrap();
+        assert_eq!(unnest(written.clone(), names), Ok(written), "{sql}");
+    }
+}
+
 #[test]
 fn parse_case_when() {
     let q = parse_sql_v0(
@@ -521,21 +532,73 @@ fn a_quoted_identifier_is_a_name_and_never_a_keyword() {
     }
 }
 
-/// A join, a set operation or a query of one row reaches no plan as written: it is refused by
-/// name ([`super::unnest`] rewrites those it can first).
+/// A set operation reaches no plan as written: it is refused by name ([`super::unnest`]
+/// rewrites those it can first). An INNER JOIN reads both its tables, each by its name.
 #[test]
-fn plans_no_join_as_written() {
-    for sql in [
-        "SELECT COUNT(*) FROM hits JOIN users ON hits.UserID = users.UserID",
-        "SELECT UserID FROM hits EXCEPT SELECT UserID FROM users",
-    ] {
-        let refused = inline(&parse_sql_v0(sql).unwrap(), &[]);
-        assert!(
-            matches!(refused, Err(PlanError::Unsupported(_))),
-            "{sql}: {refused:?}"
-        );
-    }
+fn plans_no_set_operation_as_written() {
+    let sql = "SELECT UserID FROM hits EXCEPT SELECT UserID FROM users";
+    let refused = inline(&parse_sql_v0(sql).unwrap(), &[]);
+    assert!(
+        matches!(refused, Err(PlanError::Unsupported(_))),
+        "{sql}: {refused:?}"
+    );
+    let sql = "SELECT COUNT(*) FROM hits h JOIN users ON h.UserID = users.UserID";
+    let (joined, _) = inline(&parse_sql_v0(sql).unwrap(), &[]).unwrap();
+    let sides = [
+        (Ident("hits"), Ident("h")),
+        (Ident("users"), Ident("users")),
+    ];
+    let Reads::Join(join) = &joined.from else {
+        panic!("{sql} reads {:?}", joined.from);
+    };
+    assert_eq!((join.kind, join.sides), (JoinKind::Inner, sides));
     assert!(parse_sql_v0("SELECT COUNT(*) FROM hits, users").is_err());
+}
+
+/// A LEFT, SEMI or ANTI JOIN keeps its kind. A merged side's own filter applies where the join
+/// keeps its rows: the right side's joins the ON, before rows pair, and the left side's the
+/// WHERE.
+#[test]
+fn a_join_keeps_its_kind_and_each_side_s_own_filter() {
+    for (word, kind) in [
+        ("LEFT", JoinKind::Left),
+        ("SEMI", JoinKind::Semi),
+        ("ANTI", JoinKind::Anti),
+    ] {
+        let sql = format!(
+            "SELECT a.x FROM (SELECT x, k FROM t WHERE x > 1) a {word} JOIN \
+             (SELECT k FROM u WHERE k < 5) b ON a.k = b.k WHERE a.x < 9"
+        );
+        let (joined, _) = inline(&parse_sql_v0(&sql).unwrap(), &[]).unwrap();
+        let Reads::Join(join) = &joined.from else {
+            panic!("{sql} reads {:?}", joined.from);
+        };
+        assert_eq!(join.kind, kind, "{sql}");
+        let printed = |expr: &Expr<'_>| format!("{expr:?}");
+        let (on, where_) = (printed(&join.on), printed(joined.where_.as_ref().unwrap()));
+        assert!(
+            on.contains("Int(5)") && !on.contains("Int(1)"),
+            "{sql}: ON {on}"
+        );
+        assert!(
+            where_.contains("Int(1)") && where_.contains("Int(9)"),
+            "{sql}: {where_}"
+        );
+        assert!(!where_.contains("Int(5)"), "{sql}: WHERE {where_}");
+    }
+}
+
+/// `IS NOT DISTINCT FROM` parses as its own comparison; `IS DISTINCT FROM` does not parse.
+#[test]
+fn is_not_distinct_from_parses() {
+    let query = parse_sql_v0("SELECT x FROM t WHERE a IS NOT DISTINCT FROM b + 1").unwrap();
+    assert!(
+        matches!(query.where_, Some(Expr::NotDistinct { ref right, .. })
+            if matches!(**right, Expr::Binary { .. })),
+        "{:?}",
+        query.where_
+    );
+    assert!(parse_sql_v0("SELECT x FROM t WHERE a IS DISTINCT FROM b").is_err());
 }
 
 #[test]
@@ -631,8 +694,8 @@ fn pattern_operators_are_calls() {
         ("a GLOB '*x'", "~~~", false),
         ("a SIMILAR TO 'x'", "regexp_full_match", false),
         ("a NOT SIMILAR TO 'x'", "regexp_full_match", true),
-        ("a ~ 'x'", "regexp_full_match", false),
-        ("a!~'x'", "regexp_full_match", true),
+        ("a ~ 'x'", "regexp_matches", false),
+        ("a!~'x'", "regexp_matches", true),
     ] {
         let sql = format!("SELECT COUNT(*) FROM t WHERE {sql}");
         let where_ = parse_sql_v0(&sql).unwrap().where_.unwrap();
@@ -908,7 +971,7 @@ fn lifts_and_splits_name_as_many_columns_as_they_add() {
     assert_eq!(rewritten(&split), parse_sql_v0(&nested).unwrap());
 }
 
-/// A JOIN's sides keep their aliases, a RIGHT join its sides swapped; the words that go on with
+/// A JOIN's sides keep their aliases; the words that go on with
 /// a join alias nothing; other joins, USING and comma joins are refused by name.
 #[test]
 fn parse_joins() {
@@ -924,15 +987,30 @@ fn parse_joins() {
     assert_eq!(join.right.alias, Some(Ident("b")));
     let join = joined("SELECT x FROM t LEFT OUTER JOIN u ON t.k = u.k");
     assert_eq!((join.kind, join.left.alias), (JoinKind::Left, None));
+    for (word, kind) in [("SEMI", JoinKind::Semi), ("ANTI", JoinKind::Anti)] {
+        let sql = format!("SELECT x FROM t {word} JOIN u ON t.k = u.k");
+        let Source::Join(join) = parse_sql_v0(&sql).unwrap().from.source else {
+            panic!("{sql}: not a join");
+        };
+        assert_eq!((join.kind, join.left.alias), (kind, None));
+    }
+    // A RIGHT JOIN is a LEFT one, its sides swapped.
+    let swapped = joined("SELECT x FROM u LEFT JOIN t a ON t.k = u.k");
+    for word in ["RIGHT", "RIGHT OUTER"] {
+        let sql = format!("SELECT x FROM t a {word} JOIN u ON t.k = u.k");
+        let Source::Join(join) = parse_sql_v0(&sql).unwrap().from.source else {
+            panic!("{sql}: not a join");
+        };
+        assert_eq!(*join, swapped, "{sql}");
+    }
+    let join = joined("SELECT x FROM t a FULL JOIN u ON t.k = u.k");
+    assert_eq!(join.kind, JoinKind::Full);
+    assert_eq!(join.left.alias, Some(Ident("a")));
     let join = joined("SELECT x FROM t INNER JOIN u ON t.k = u.k INNER JOIN v ON v.k = t.k");
     assert!(matches!(join.left.source, Source::Join(_)));
     for (sql, refusal) in [
-        ("SELECT x FROM t RIGHT JOIN u ON t.k = u.k", "RIGHT JOIN"),
-        ("SELECT x FROM t FULL JOIN u ON t.k = u.k", "FULL JOIN"),
         ("SELECT x FROM t CROSS JOIN u", "CROSS JOIN"),
         ("SELECT x FROM t NATURAL JOIN u", "NATURAL JOIN"),
-        ("SELECT x FROM t SEMI JOIN u ON t.k = u.k", "SEMI JOIN"),
-        ("SELECT x FROM t a ANTI JOIN u ON a.k = u.k", "ANTI JOIN"),
         ("SELECT x FROM t ASOF JOIN u ON t.k >= u.k", "ASOF JOIN"),
         ("SELECT x FROM t POSITIONAL JOIN u", "POSITIONAL JOIN"),
         ("SELECT x FROM t JOIN u USING (k)", "USING"),
@@ -943,15 +1021,11 @@ fn parse_joins() {
     }
 }
 
-/// INTERSECT binds tighter than EXCEPT, which groups from the left; ORDER BY and LIMIT after the
-/// last operand are the whole operation's, and a WITH before the first is too. UNION and ALL are
-/// refused by name.
+/// INTERSECT binds tighter than UNION and EXCEPT, which group from the left; ORDER BY and LIMIT
+/// after the last operand are the whole operation's, and a WITH before the first is too.
+/// INTERSECT ALL and EXCEPT ALL are refused by name.
 #[test]
 fn parse_set_operations() {
-    let set_op = |query: &Written<'static>| match &query.from.source {
-        Source::SetOp(set_op) => (**set_op).clone(),
-        other => panic!("not a set operation: {other:?}"),
-    };
     let q = parse_sql_v0(
         "WITH w AS (SELECT k FROM t) SELECT k FROM w EXCEPT SELECT k FROM u \
          INTERSECT DISTINCT SELECT k FROM v EXCEPT SELECT k FROM x ORDER BY k LIMIT 3",
@@ -962,25 +1036,80 @@ fn parse_set_operations() {
         (q.from.with.len(), q.order_by.len(), q.limit),
         (1, 1, Some(3))
     );
-    let last = set_op(&q);
-    assert_eq!((last.op, table(&last.right)), (SetOpKind::Except, "x"));
-    let first = set_op(&last.left);
-    assert_eq!((first.op, table(&first.left)), (SetOpKind::Except, "w"));
-    let intersect = set_op(&first.right);
-    assert_eq!(intersect.op, SetOpKind::Intersect);
-    assert_eq!(
-        (table(&intersect.left), table(&intersect.right)),
-        ("u", "v")
-    );
+    assert_eq!(set_operation(&q), "((w EXCEPT (u INTERSECT v)) EXCEPT x)");
     for (sql, refusal) in [
-        ("SELECT k FROM t UNION SELECT k FROM u", "UNION"),
-        ("SELECT k FROM t INTERSECT ALL SELECT k FROM u", "ALL"),
+        ("SELECT k FROM t EXCEPT ALL SELECT k FROM u", "EXCEPT ALL"),
+        (
+            "SELECT k FROM t INTERSECT ALL SELECT k FROM u",
+            "INTERSECT ALL",
+        ),
     ] {
         let err = parse_sql_v0(sql).unwrap_err();
         assert!(err.msg.contains(refusal), "{sql}: {}", err.msg);
     }
-    // An operand's own ORDER BY or LIMIT is in a nested query.
+    // An operand's own ORDER BY or LIMIT is in parentheses.
     assert!(parse_sql_v0("SELECT k FROM t LIMIT 1 EXCEPT SELECT k FROM u").is_err());
+}
+
+/// The tables `query` reads, with its set operations between them.
+fn set_operation(query: &Written<'_>) -> String {
+    match &query.from.source {
+        Source::SetOp(set_op) => {
+            let op = match set_op.op {
+                SetOpKind::UnionAll => " UNION ALL ",
+                SetOpKind::Union => " UNION ",
+                SetOpKind::Intersect => " INTERSECT ",
+                SetOpKind::Except => " EXCEPT ",
+            };
+            let operands = set_op.operands.iter();
+            let operands: Vec<_> = operands.map(|o| set_operation(&o.query)).collect();
+            format!("({})", operands.join(op))
+        }
+        Source::Nested { query, .. } => format!("[{}]", set_operation(query)),
+        _ => table(query).to_string(),
+    }
+}
+
+/// A chain of one UNION is one operation: of UNION ALLs, and of what a UNION drops the
+/// duplicates of anyway. An operand in parentheses is a nested query where it orders or cuts its
+/// rows, or has a WITH.
+#[test]
+fn a_chain_of_unions_is_one_operation() {
+    let select = |table: &str| format!("SELECT k FROM {table}");
+    let [a, b, c] = ["a", "b", "c"].map(select);
+    for (sql, expected) in [
+        (
+            format!("{a} UNION ALL {b} UNION ALL {c}"),
+            "(a UNION ALL b UNION ALL c)",
+        ),
+        (
+            format!("{a} UNION ALL {b} UNION {c}"),
+            "(a UNION b UNION c)",
+        ),
+        (
+            format!("{a} UNION {b} UNION ALL {c}"),
+            "((a UNION b) UNION ALL c)",
+        ),
+        (
+            format!("{a} UNION ALL ({b} UNION ALL {c})"),
+            "(a UNION ALL b UNION ALL c)",
+        ),
+        (
+            format!("{a} UNION ALL {b} INTERSECT {c}"),
+            "(a UNION ALL (b INTERSECT c))",
+        ),
+        (
+            format!("({a} LIMIT 1) UNION ALL ({b}) UNION ALL (WITH c AS ({b}) {c})"),
+            "([a] UNION ALL b UNION ALL [c])",
+        ),
+    ] {
+        let query = parse_sql_v0(&sql).unwrap_or_else(|e| panic!("{sql}: {}", e.msg));
+        assert_eq!(set_operation(&query), expected, "{sql}");
+    }
+    let chain = |operands: usize| vec![a.as_str(); operands].join(" UNION ALL ");
+    assert!(parse_sql_v0(&chain(32)).is_ok());
+    let err = parse_sql_v0(&chain(33)).unwrap_err();
+    assert!(err.msg.contains("32"), "{}", err.msg);
 }
 
 /// `[NOT] EXISTS (query)` is a predicate, NOT folded into it; a SELECT without FROM reads one row.

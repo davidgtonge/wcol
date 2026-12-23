@@ -180,6 +180,16 @@ impl PhysicalPlannerConfig {
         self.memory = Some(usize::try_from(memory).unwrap_or(usize::MAX));
     }
 
+    /// Size the plan to write its share of one table's files, `plans` writing it in turn: a graph
+    /// that reads the table takes a scan for each file, and no more than a host has input streams.
+    pub fn share_files(&mut self, plans: usize) {
+        let files = wcol_exec::transport::stream_pool::MAX_STREAM_INPUT_PORTS / plans.max(1);
+        let files = u32::try_from(files).map_or(u32::MAX, |files| files.max(1));
+        self.max_nodes = self.max_nodes.min(files);
+        let hash = &mut self.hash_aggregate;
+        hash.max_shards = hash.max_shards.min(largest_reducer_count(files));
+    }
+
     pub fn validate(&self) -> Result<(), PlanError> {
         if self.max_request_bytes == 0 {
             return Err(PlanError::BadConfig);
@@ -366,6 +376,18 @@ pub fn auto_reducer_count(
     )
     .unwrap_or(largest);
     Ok(memory.max(input).min(largest))
+}
+
+/// How many tasks a hash join runs (`docs/hash-join-plan.md`): enough that each holds at most
+/// `target_group_bytes` of the build side's `build_bytes`, and joins at most
+/// [`ROWS_PER_REDUCER`] of the probe side's `probe_rows`, as a power of two the host fans out
+/// to, at most `max_reducers`: a task's build rows past its memory fail it.
+pub fn join_task_count(build_bytes: u64, probe_rows: u64, hash: &HashAggregateConfig) -> u32 {
+    let memory = build_bytes.div_ceil(hash.target_group_bytes.max(1));
+    let input = probe_rows.div_ceil(ROWS_PER_REDUCER);
+    let need = memory.max(input).max(1).next_power_of_two();
+    let largest = largest_reducer_count(hash.max_reducers);
+    u32::try_from(need).map_or(largest, |need| need.min(largest))
 }
 
 /// Distinct-group upper bound for `keys`. Falls back to `source_rows` when any

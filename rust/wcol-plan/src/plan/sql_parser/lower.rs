@@ -2,8 +2,11 @@
 //! syntax, which knows nothing of the table's columns. Each rewrite gives what the query asked,
 //! NULLs included, in a form the planner already runs: no rewrite adds work per row.
 
+use super::fuse::names_key;
+use super::walk::visit_mut;
 use super::{
-    AggFn, Answer, BinOp, Expr, Ident, OrderItem, PlanError, Query, SelectItem, Subquery, Window,
+    AggFn, Answer, BinOp, Expr, Ident, JoinKind, JoinReads, OrderItem, PlanError, Query, Reads,
+    SelectItem, Subquery, Window,
 };
 use wcol_predicate::CmpOp;
 
@@ -15,6 +18,12 @@ pub(super) enum Read<'s, 'a> {
     Nested {
         name: Option<Ident<'a>>,
         nested: &'s Nested<'a>,
+    },
+    /// The two reads a JOIN reads, each under its name, which rows it keeps, and its ON.
+    Join {
+        sides: &'s [(Ident<'a>, Read<'s, 'a>); 2],
+        kind: JoinKind,
+        on: &'s Expr<'a>,
     },
 }
 
@@ -78,10 +87,12 @@ impl<'a> Names<'_, 'a> {
                 .map(|item| item.expr.clone()),
         };
         let column = |alias| self.column(qualifier, name, alias);
-        // A key is the column alone where GROUP BY qualifies it or gives its ordinal.
+        // A key is the column alone where GROUP BY qualifies it or gives its ordinal. In a join it
+        // may be qualified, where this name is not.
         let is_key = |keys: &[Expr<'a>]| {
             let mut forms = [alias.clone(), None].into_iter().map(column);
-            forms.any(|form| form.is_ok_and(|form| keys.contains(&form)))
+            let named = |form: &Expr<'a>| *form == Expr::Ident(name) && names_key(keys, name);
+            forms.any(|form| form.is_ok_and(|form| keys.contains(&form) || named(&form)))
         };
         match (self.aliases, &alias) {
             (Aliases::First(_, keys), Some(alias)) if !is_key(keys) => Ok(alias.clone()),
@@ -99,16 +110,11 @@ impl<'a> Names<'_, 'a> {
         name: Ident<'a>,
         alias: Option<Expr<'a>>,
     ) -> Result<Expr<'a>, PlanError> {
-        let column_or = |otherwise: Option<Expr<'a>>| match otherwise {
-            None => Expr::Ident(name),
-            Some(otherwise) => Expr::ColumnOr {
-                name,
-                otherwise: Box::new(otherwise),
-            },
-        };
+        let column_or = |otherwise| column_or(Expr::Ident(name), otherwise);
         let (own, nested) = match self.read {
             Read::Table { name, .. } => (Some(*name), None),
             Read::Nested { name, nested } => (*name, Some(nested)),
+            Read::Join { sides, .. } => return self.joined(sides, qualifier, name, alias),
         };
         if qualifier.is_some_and(|qualifier| !own.is_some_and(|own| same_name(own, qualifier))) {
             return Err(PlanError::UnknownTable);
@@ -124,6 +130,70 @@ impl<'a> Names<'_, 'a> {
             (None, None) => alias.ok_or(PlanError::UnknownColumn),
         }
     }
+
+    /// [`Self::column`] in a join of `sides`: a side's column, qualified with its side's
+    /// name ([`qualified`]). Which of two tables an unqualified name is of, only the planner,
+    /// which knows their columns, says.
+    fn joined(
+        self,
+        sides: &[(Ident<'a>, Read<'_, 'a>); 2],
+        qualifier: Option<Ident<'a>>,
+        name: Ident<'a>,
+        alias: Option<Expr<'a>>,
+    ) -> Result<Expr<'a>, PlanError> {
+        let of_side = |at: usize| {
+            let (own, read) = &sides[at];
+            let names = Names { read, ..self };
+            Ok(qualified(names.column(None, name, None)?, *own))
+        };
+        if let Some(qualifier) = qualifier {
+            let at = (sides.iter()).position(|(own, _)| same_name(*own, qualifier));
+            return of_side(at.ok_or(PlanError::UnknownTable)?);
+        }
+        let selects = |nested: &Nested<'a>| nested.column(name).is_some();
+        let which = |has: &dyn Fn(&Read<'_, 'a>) -> bool| -> Vec<usize> {
+            (0..2).filter(|&at| has(&sides[at].1)).collect()
+        };
+        let sure = which(&|read| matches!(read, Read::Nested { nested, .. } if selects(nested)));
+        let may = which(&|read| match read {
+            Read::Table { .. } => true,
+            Read::Nested { nested, .. } => selects(nested) || nested.star.is_some(),
+            Read::Join { .. } => false,
+        });
+        match (&sure[..], &may[..]) {
+            ([at], _) => of_side(*at),
+            ([], [at]) => Ok(column_or(of_side(*at)?, alias)),
+            ([], []) => alias.ok_or(PlanError::UnknownColumn),
+            ([], _) => Ok(column_or(Expr::Ident(name), alias)),
+            _ => alias.ok_or(PlanError::AmbiguousColumn),
+        }
+    }
+}
+
+/// `column`, or `otherwise`, if any, where the table has no such column.
+fn column_or<'a>(column: Expr<'a>, otherwise: Option<Expr<'a>>) -> Expr<'a> {
+    match otherwise {
+        None => column,
+        Some(otherwise) => Expr::ColumnOr {
+            column: Box::new(column),
+            otherwise: Box::new(otherwise),
+        },
+    }
+}
+
+/// `expr`, a side's, each column it names qualified with the side's `name`.
+pub(super) fn qualified<'a>(mut expr: Expr<'a>, name: Ident<'a>) -> Expr<'a> {
+    visit_mut(&mut expr, &mut |expr| match *expr {
+        Expr::Ident(column) => {
+            *expr = Expr::Qualified {
+                table: name,
+                column,
+            };
+            false
+        }
+        _ => true,
+    });
+    expr
 }
 
 /// Whether two names are one: SQL names in either case of ASCII letters.
@@ -154,6 +224,9 @@ pub(super) fn lower<'a, From>(
     let mut select = Vec::with_capacity(query.select.len());
     let mut written = Vec::with_capacity(query.select.len());
     for item in &query.select {
+        if let (Expr::Star, Read::Join { .. }) = (&item.expr, read) {
+            return Err(PlanError::Unsupported("SELECT * of a JOIN"));
+        }
         if let (Expr::Star, Read::Nested { nested, .. }) = (&item.expr, read) {
             let items = nested.query.select.iter().map(|item| SelectItem {
                 expr: item.expr.clone(),
@@ -197,15 +270,47 @@ pub(super) fn lower<'a, From>(
     let where_ = (query.where_.as_ref())
         .map(|expr| lowered(expr, Aliases::None))
         .transpose()?;
+    let and = |inner: Option<Expr<'a>>, outer: Option<Expr<'a>>| match (inner, outer) {
+        (Some(inner), Some(outer)) => Some(Expr::And(Box::new(inner), Box::new(outer))),
+        (inner, outer) => inner.or(outer),
+    };
     let (from, alias, where_) = match read {
-        Read::Table { table, .. } => (*table, query.alias, where_),
+        Read::Table { table, .. } => (Reads::Table(*table), query.alias, where_),
         Read::Nested { nested, .. } => {
             let inner = &nested.query;
-            let where_ = match (inner.where_.clone(), where_) {
-                (Some(inner), Some(outer)) => Some(Expr::And(Box::new(inner), Box::new(outer))),
-                (inner, outer) => inner.or(outer),
+            (
+                inner.from.clone(),
+                inner.alias,
+                and(inner.where_.clone(), where_),
+            )
+        }
+        // A merged side's filter is its own, and its table the join's: the left side's joins
+        // the WHERE, the right side's the ON, which a join that keeps unmatched rows applies
+        // before it pairs them.
+        Read::Join { sides, kind, on } => {
+            let mut filters = [where_, Some(lowered(on, Aliases::None)?)];
+            let mut tables = [(Ident(""), Ident("")); 2];
+            for (at, ((name, read), table)) in sides.iter().zip(&mut tables).enumerate() {
+                let side = match read {
+                    Read::Table { table, .. } => Some(*table),
+                    Read::Nested { nested, .. } => {
+                        let filter = nested.query.where_.clone();
+                        let filter = filter.map(|filter| qualified(filter, *name));
+                        filters[at] = and(filter, filters[at].take());
+                        nested.query.from.table()
+                    }
+                    Read::Join { .. } => None,
+                };
+                let side = side.ok_or(PlanError::Unsupported("a JOIN of a JOIN"))?;
+                *table = (side, *name);
+            }
+            let [where_, on] = filters;
+            let join = JoinReads {
+                kind: *kind,
+                sides: tables,
+                on: on.ok_or(PlanError::Invalid("a JOIN without its ON"))?,
             };
-            (inner.from, inner.alias, where_)
+            (Reads::Join(Box::new(join)), None, where_)
         }
     };
     let query = Query {
@@ -226,6 +331,13 @@ pub(super) fn lower<'a, From>(
 /// `item` as written, which names its result column: a nested query's column is named as
 /// that query names it, unless aliased.
 fn written_item<'a>(item: &SelectItem<'a>, read: &Read<'_, 'a>) -> SelectItem<'a> {
+    if let (Read::Join { sides, .. }, None, Expr::Qualified { table, .. }) =
+        (read, item.alias, &item.expr)
+    {
+        if let Some((_, read)) = sides.iter().find(|(own, _)| same_name(*own, *table)) {
+            return written_item(item, read);
+        }
+    }
     if let (Read::Nested { nested, .. }, None) = (read, item.alias) {
         if let Expr::Ident(name) | Expr::Qualified { column: name, .. } = item.expr {
             if let Some(at) = nested.column(name) {
@@ -387,6 +499,10 @@ fn lower_term<'a>(expr: &Expr<'a>, names: Names<'_, 'a>) -> Result<Expr<'a>, Pla
             }
         }
         Expr::And(..) | Expr::Or(..) | Expr::Binary { .. } => lower(expr)?,
+        Expr::NotDistinct { left, right } => Expr::NotDistinct {
+            left: boxed(left)?,
+            right: boxed(right)?,
+        },
         Expr::Compare { op, left, right } => Expr::Compare {
             op: *op,
             left: boxed(left)?,
@@ -523,7 +639,8 @@ mod tests {
     }
 
     /// A subquery answered is its literals: IN's its values, a value's its one row, and NULL
-    /// without one. More than one row for a value is the request's mistake, as DuckDB has it.
+    /// without one; a float's a DOUBLE, which its exponent says. More than one row for a value is
+    /// the request's mistake, as DuckDB has it.
     #[test]
     fn a_subquery_answered_is_its_literals() {
         use crate::plan::sql_parser::{Answer, Value};
@@ -538,7 +655,7 @@ mod tests {
             vec![Value::Int(1), text],
             Value::float(-2.5).into_iter().collect(),
         ]);
-        let literals = "SELECT COUNT(*) FROM hits WHERE x IN (1, 'a''b') AND y > 0 - 2.5";
+        let literals = "SELECT COUNT(*) FROM hits WHERE x IN (1, 'a''b') AND y > 0 - 2.5e0";
         let answered = inline(&written, &answers).map(|(query, _)| query);
         assert_eq!(answered, lowered(literals));
         let answers = answers_of([vec![Value::Null], vec![]]);

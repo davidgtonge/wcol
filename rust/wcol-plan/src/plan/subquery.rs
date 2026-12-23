@@ -15,12 +15,18 @@ use crate::plan::column_types::typed_step;
 use crate::plan::distributed::ParquetOutputPolicy;
 use crate::plan::execution_graph::{ExecutionPlan, TaskProgram};
 use crate::plan::job_plan::take_footers;
+use crate::plan::join_plan::plan_join;
 use crate::plan::physical_plan::{GroupBytes, PhysicalPlannerConfig, WcolPhysicalPlan};
-use crate::plan::query_dispatch::{plan_inlined, plan_logical_job, same_schema, sql_error};
+use crate::plan::query_dispatch::{
+    catalog_from_footers, plan_inlined, plan_logical_job, same_schema, sql_error,
+};
 use crate::plan::result::row_frames;
 use crate::plan::sql_parser::{
-    one_value, subquery, Answer, Expr, Inlined, Nesting, Source, Value, Written,
+    excluded, one_value, set_joined, subquery, Answer, Expr, Inlined, Nesting, Reads, Source,
+    Value, Written,
 };
+use crate::plan::union_table::{cast_floats, union_columns, written_columns};
+use wcol_data::catalog::CatalogColumn;
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_data::{Entry, OwnedWcolBatch, RowBatchWcsIngress};
 use wcol_exec::tasks::finalise::json::{cell, Print, ResultColumn};
@@ -79,7 +85,8 @@ impl Sources {
     }
 
     /// The table nested query `id` wrote of its result `columns`, from `step`, the footers its
-    /// host read of the objects it kept: its name.
+    /// host read of the objects it kept: its name. Its next objects, where the step before this
+    /// one wrote it too.
     fn add(&mut self, id: usize, mut step: &[u8], columns: &[ResultColumn]) -> WcolResult<String> {
         let name = format!("#{id}");
         let start = self.objects.len();
@@ -87,12 +94,16 @@ impl Sources {
         if !step.is_empty() {
             return Err("trailing bytes after a table step's footers".into());
         }
-        let ids = (0..footers.len()).map(|at| format!("{name}#{at}"));
+        let ids = (start..).map(|at| format!("{name}#{at}"));
         let typed = footers
             .into_iter()
             .map(|footer| Arc::new(typed_step(Arc::unwrap_or_clone(footer), columns)));
         self.objects.extend(ids.zip(typed));
-        self.tables.push((name.clone(), start..self.objects.len()));
+        let end = self.objects.len();
+        match self.tables.last_mut() {
+            Some((last, places)) if *last == name => places.end = end,
+            _ => self.tables.push((name.clone(), start..end)),
+        }
         Ok(name)
     }
 }
@@ -117,9 +128,9 @@ pub(crate) fn shift_sources(exec: &mut ExecutionPlan, start: usize) -> WcolResul
 }
 
 /// What a query job's nested queries answered, from the steps run so far.
-pub enum Answered<'s> {
-    /// Each one's answer, by id, and the steps after theirs.
-    All(Vec<Answer>, &'s [&'s [u8]]),
+pub enum Answered<'s, 'a> {
+    /// The query that reads them, each one's answer, by id, and the steps after theirs.
+    All(Written<'a>, Vec<Answer>, &'s [&'s [u8]]),
     /// The graph of the next to run, under its result columns, and its estimated group-state
     /// bytes.
     Next(ExecutionPlan, Vec<ResultColumn>, GroupBytes),
@@ -128,27 +139,39 @@ pub enum Answered<'s> {
 /// The queries nested in `written`, answered in id order over `sources`: from the footer where it
 /// answers a subquery, else from the next of `steps`, the root rows of a subquery's graph or the
 /// footers of the table a table step wrote, which `sources` gains. The first left without an
-/// answer is the graph to run next.
-pub fn answer_subqueries<'s>(
-    written: &Written<'_>,
+/// answer is the graph to run next. A set an IN tests that is past its cap runs again, as a table
+/// that query is then joined to ([`set_joined`]).
+pub fn answer_subqueries<'s, 'a>(
+    mut written: Written<'a>,
     sources: &mut Sources,
     steps: &'s [&'s [u8]],
     batch_rows: u32,
     config: &PhysicalPlannerConfig,
-) -> WcolResult<Answered<'s>> {
+) -> WcolResult<Answered<'s, 'a>> {
     let mut answers: Vec<Answer> = Vec::new();
     let mut ran = 0;
     loop {
         let id = answers.len();
-        let Some(nested) = subquery(written, id, &answers).map_err(sql_error)? else {
-            return Ok(Answered::All(answers, &steps[ran..]));
+        let Some(nested) = subquery(&written, id, &answers).map_err(sql_error)? else {
+            return Ok(Answered::All(written, answers, &steps[ran..]));
         };
         let nesting = nested.nesting;
         if nesting == Nesting::Merged {
             answers.push(Answer::Merged);
             continue;
         }
-        let (exec, plan, columns) = plan_nested(nested, sources, batch_rows, config)?;
+        let (exec, plan, columns) = match nesting {
+            Nesting::Operand { first, count } => {
+                let operand = |id| {
+                    let found = subquery(&written, id, &answers).map_err(sql_error)?;
+                    found.ok_or_else(|| WcolError::from("a UNION's operands are not numbered"))
+                };
+                let operands = (first..first + count).map(operand);
+                let operands = operands.collect::<WcolResult<_>>()?;
+                plan_operand(operands, id - first, sources, batch_rows, config)?
+            }
+            _ => plan_nested(nested, sources, batch_rows, config)?,
+        };
         let step = match (&exec, steps.get(ran)) {
             (ExecutionPlan::Footer(rows), _) => rows.as_slice(),
             (ExecutionPlan::Graph { .. }, Some(step)) => {
@@ -160,16 +183,70 @@ pub fn answer_subqueries<'s>(
                 return Ok(Answered::Next(exec, columns, group_bytes));
             }
         };
-        answers.push(match nesting {
-            Nesting::Table => Answer::Table(sources.add(id, step, &columns)?),
-            _ => Answer::Values(values(step, &columns[0])?),
-        });
+        let table = match nesting {
+            Nesting::Table => Some(id),
+            Nesting::Operand { first, .. } => Some(first),
+            _ => None,
+        };
+        if let Some(table) = table {
+            let table = sources.add(table, step, &columns)?;
+            let objects = sources.objects(sources.read(&table)?);
+            let null = |column: &CatalogColumn| column.may_be_null();
+            if excluded(&written, id) && catalog_from_footers(&objects).iter().any(null) {
+                return Err(refused(
+                    "NOT IN of a set past an IN list's cap that has a NULL, which keeps no row",
+                ));
+            }
+            answers.push(Answer::Table(table));
+            continue;
+        }
+        let (values, bytes) = values(step, &columns[0])?;
+        if bytes > MAX_SET_BYTES {
+            written = set_joined(&written, id).ok_or_else(|| {
+                refused(format!(
+                    "a subquery's values, {bytes} bytes or more as an IN list in each scan, past \
+                     its cap of {MAX_SET_BYTES}, but as a conjunct of WHERE"
+                ))
+            })?;
+            continue;
+        }
+        answers.push(Answer::Values(values));
     }
 }
 
-/// The graph of `nested`, a query of one table among `sources`. A subquery's root prints its
-/// one column, at most one row past what is taken: past [`MAX_VALUES`] for IN, past one for a
-/// value, so that more are refused. A table step's tasks write its rows as Parquet.
+/// The graph of operand `at` of a UNION ALL's `operands`, which writes its rows as they all write
+/// theirs, to one table ([`union_columns`]).
+fn plan_operand(
+    mut operands: Vec<Inlined<'_>>,
+    at: usize,
+    sources: &Sources,
+    batch_rows: u32,
+    config: &PhysicalPlannerConfig,
+) -> WcolResult<(ExecutionPlan, WcolPhysicalPlan, Vec<ResultColumn>)> {
+    let plan = |operand: &Inlined<'_>| plan_nested(operand.clone(), sources, batch_rows, config);
+    let mut files = Vec::with_capacity(operands.len());
+    for operand in &operands {
+        let (mut exec, _, columns) = plan(operand)?;
+        let written = written_columns(&mut exec).into_iter().next();
+        let written = std::mem::take(written.ok_or("an operand of a UNION writes no file")?);
+        let prints = columns.into_iter().map(|column| column.print);
+        files.push(written.into_iter().zip(prints).collect::<Vec<_>>());
+    }
+    let table = union_columns(&files)?;
+    let operand = &mut operands[at];
+    cast_floats(&mut operand.query, &files[at], &table)?;
+    let (mut exec, physical, columns) = plan(operand)?;
+    let table: Vec<_> = table.into_iter().map(|(column, _)| column).collect();
+    for columns in written_columns(&mut exec) {
+        columns.clone_from(&table);
+    }
+    Ok((exec, physical, columns))
+}
+
+/// The graph of `nested`, a query of one table among `sources`, or a JOIN of two. A subquery's
+/// root prints its one column, at most one row past what is taken: past [`MAX_VALUES`] for IN,
+/// past one for a value, so that more are refused. A table step's tasks write its rows as
+/// Parquet.
 fn plan_nested(
     nested: Inlined<'_>,
     sources: &Sources,
@@ -181,10 +258,7 @@ fn plan_nested(
         written,
         nesting,
     } = nested;
-    let places = sources.read(query.from.0)?;
-    let objects = sources.objects(places.clone());
     let mut config = config.clone();
-    config.max_nodes = sources.nodes(&places, config.max_nodes);
     match nesting {
         Nesting::Listed | Nesting::Value => {
             let cap = if nesting == Nesting::Listed {
@@ -194,33 +268,40 @@ fn plan_nested(
             };
             query.limit = Some(query.limit.map_or(cap, |limit| limit.min(cap)));
         }
-        Nesting::Table | Nesting::Merged => {
+        Nesting::Table | Nesting::Merged | Nesting::Operand { .. } => {
             let rows = ParquetOutputPolicy::default().target_row_group_rows;
             config.parquet_row_group_rows = Some(rows as u32);
         }
     }
-    let planned = plan_inlined(query, &written, same_schema(&objects)?)?;
-    let width = planned.1.len();
-    if nesting != Nesting::Table && width != 1 {
+    if let Nesting::Operand { count, .. } = nesting {
+        config.share_files(count);
+    }
+    let (exec, plan, columns) = match query.from {
+        Reads::Join(_) => plan_join(query, &written, sources, batch_rows, &config)?,
+        Reads::Table(table) => {
+            let places = sources.read(table.0)?;
+            let objects = sources.objects(places.clone());
+            config.max_nodes = sources.nodes(&places, config.max_nodes);
+            let planned = plan_inlined(query, &written, same_schema(&objects)?)?;
+            let (mut exec, plan, columns) =
+                plan_logical_job(planned, &objects, config.max_nodes, batch_rows, &config)?;
+            shift_sources(&mut exec, places.start)?;
+            (exec, plan, columns)
+        }
+    };
+    let width = columns.len();
+    if matches!(nesting, Nesting::Listed | Nesting::Value) && width != 1 {
         return Err(WcolError::new(
             ErrorClass::BadInput,
             format!("a subquery of {width} columns, not one"),
         ));
     }
-    let (mut exec, plan, columns) =
-        plan_logical_job(planned, &objects, config.max_nodes, batch_rows, &config)?;
-    if nesting == Nesting::Table && matches!(exec, ExecutionPlan::Footer(_)) {
-        return Err(refused(
-            "a CTE or derived table the footer answers, which writes no table",
-        ));
-    }
-    shift_sources(&mut exec, places.start)?;
     Ok((exec, plan, columns))
 }
 
-/// The values of `column` in row frames `rows`, as literals, at most [`MAX_SET_BYTES`] of them
-/// compiled: a DATE's as the text of a DATE literal.
-fn values(rows: &[u8], column: &ResultColumn) -> WcolResult<Vec<Value>> {
+/// The values of `column` in row frames `rows`, as literals, a DATE's as the text of a DATE
+/// literal, and what they take compiled.
+fn values(rows: &[u8], column: &ResultColumn) -> WcolResult<(Vec<Value>, usize)> {
     let date = match column.print {
         Print::Plain => false,
         Print::Date => true,
@@ -269,13 +350,7 @@ fn values(rows: &[u8], column: &ResultColumn) -> WcolResult<Vec<Value>> {
             values.push(value);
         }
     }
-    if listed > MAX_SET_BYTES {
-        return Err(refused(format!(
-            "a subquery's values, {listed} bytes or more as an IN list in each scan, past its \
-             cap of {MAX_SET_BYTES}"
-        )));
-    }
-    Ok(values)
+    Ok((values, listed))
 }
 
 /// The one row of `written` without FROM, each SELECT item a subquery's value from `answers`, as a

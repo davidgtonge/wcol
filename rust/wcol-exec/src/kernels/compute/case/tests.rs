@@ -22,6 +22,7 @@ fn catalog() -> Vec<CatalogColumn> {
         column(ColumnKind::Number, 1),
         column(ColumnKind::Number, 2),
         column(ColumnKind::Text, 6),
+        column(ColumnKind::Number, 5),
     ]
 }
 
@@ -54,6 +55,20 @@ fn case(id: u32, branches: Vec<Branch>, otherwise: Option<u32>, of: Type) -> Com
 fn ints(column: &WcolColumn<'_>) -> Vec<Option<i64>> {
     let WcolColumn::I64 {
         values: IntValues::I64(values),
+        nulls,
+        ..
+    } = *column
+    else {
+        panic!("{column:?}")
+    };
+    (values.iter().zip(nulls))
+        .map(|(&value, &present)| (present != 0).then_some(value))
+        .collect()
+}
+
+fn floats(column: &WcolColumn<'_>) -> Vec<Option<f64>> {
+    let WcolColumn::F64 {
+        values: FloatValues::F64(values),
         nulls,
         ..
     } = *column
@@ -350,7 +365,12 @@ fn a_value_of_another_type_fails() {
         dict_scope: 0,
         columns: &columns,
     };
-    for (then, of) in [(0, Type::Text), (2, Type::Int)] {
+    for (then, of) in [
+        (0, Type::Text),
+        (2, Type::Int),
+        (0, Type::Float),
+        (2, Type::Float),
+    ] {
         let branch = Branch {
             when: Vec::new(),
             then,
@@ -362,7 +382,7 @@ fn a_value_of_another_type_fails() {
 }
 
 /// xorshift64: the same numbers for the same seed.
-/// Random `CASE`s of integers and of text, over plain and dictionary columns with NULLs and
+/// Random `CASE`s of integers, floats and text, over plain and dictionary columns with NULLs and
 /// random selections, give what a row-by-row reading of SQL gives on every selected row.
 #[test]
 fn cases_match_a_row_by_row_reference() {
@@ -394,6 +414,13 @@ fn cases_match_a_row_by_row_reference() {
             scope: 1,
             column: 1,
             entries: DictEntries::int64(&numbers),
+        };
+        let halves: Vec<f64> = numbers.iter().map(|&v| v as f64 / 2.0).collect();
+        let narrow: Vec<f32> = halves.iter().map(|&v| v as f32).collect();
+        let float_entries = DictionaryValues {
+            scope: 1,
+            column: 3,
+            entries: DictEntries::double(&halves),
         };
         let row_ids: Vec<u32> = (0..rows as u32).collect();
         let (mut offsets, mut bytes) = (vec![0u32], Vec::new());
@@ -436,13 +463,31 @@ fn cases_match_a_row_by_row_reference() {
                     dictionary: DictRef::Shared(&words),
                 },
             },
+            match round % 3 {
+                0 => WcolColumn::F64 {
+                    column: 3,
+                    values: FloatValues::F64(&halves),
+                    nulls: &nulls,
+                },
+                1 => WcolColumn::F64 {
+                    column: 3,
+                    values: FloatValues::F32(&narrow),
+                    nulls: &nulls,
+                },
+                _ => WcolColumn::DictId {
+                    column: 3,
+                    ids: &row_ids,
+                    nulls: &nulls,
+                    dictionary: DictRef::Shared(&float_entries),
+                },
+            },
         ];
         let batch = WcolBatch {
             row_count: rows,
             dict_scope: 1,
             columns: &columns,
         };
-        // Constants 10 and 11 of each type, then a CASE of each with the same branches.
+        // Two constants of each type, then a CASE of each with the same branches.
         let mut whens = Vec::new();
         for _ in 0..1 + rng.below(4) {
             let op = OPS[rng.below(6) as usize];
@@ -464,19 +509,25 @@ fn cases_match_a_row_by_row_reference() {
             constant(11, Value::Int(-7)),
             constant(12, Value::Text("x".into())),
             constant(13, Value::Text("yz".into())),
-            case_of(14, 1, 10, Type::Int),
-            case_of(15, 2, 12, Type::Text),
+            constant(14, Value::Float(0.5f64.to_bits())),
+            constant(15, Value::Float((-0.5f64).to_bits())),
+            case_of(16, 1, 10, Type::Int),
+            case_of(17, 2, 12, Type::Text),
+            case_of(18, 3, 14, Type::Float),
         ];
-        let mut computing = Computing::open(&exprs, &catalog(), |id| id < 3, limits(70)).unwrap();
+        let mut computing = Computing::open(&exprs, &catalog(), |id| id < 4, limits(70)).unwrap();
         let mut mask = vec![0u32; words_for(rows)];
         (0..rows)
             .filter(|&row| selected[row])
             .for_each(|row| mask[row / 32] |= 1 << (row % 32));
         computing.fill(&batch, Some(&mask)).unwrap();
         let got = computing.with(&batch, |lent| {
-            Ok((ints(&lent.columns[7]), strings(&lent.columns[8])))
+            let [.., int, text, float] = lent.columns else {
+                panic!("three CASEs")
+            };
+            Ok((ints(int), strings(text), floats(float)))
         });
-        let (got_ints, got_texts) = got.unwrap();
+        let (got_ints, got_texts, got_floats) = got.unwrap();
         for row in (0..rows).filter(|&row| is_set(&mask, row)) {
             let x = i64::from(tested[row]);
             let holds = |&&(op, value, _): &&(CmpOp, i64, bool)| {
@@ -489,15 +540,16 @@ fn cases_match_a_row_by_row_reference() {
             };
             let present = nulls[row] != 0;
             let expected = match pick {
-                Pick::Null => (None, None),
+                Pick::Null => (None, None, None),
                 Pick::Column => (
                     present.then_some(numbers[row]),
                     present.then(|| WORDS[ids[row] as usize].to_string()),
+                    present.then_some(halves[row]),
                 ),
-                Pick::Branch => (Some(7), Some("x".to_string())),
-                Pick::Else => (Some(-7), Some("yz".to_string())),
+                Pick::Branch => (Some(7), Some("x".to_string()), Some(0.5)),
+                Pick::Else => (Some(-7), Some("yz".to_string()), Some(-0.5)),
             };
-            let got = (got_ints[row], got_texts[row].clone());
+            let got = (got_ints[row], got_texts[row].clone(), got_floats[row]);
             assert_eq!(got, expected, "round {round} row {row}");
         }
     }

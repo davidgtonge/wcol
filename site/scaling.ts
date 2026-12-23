@@ -7,7 +7,7 @@ import { GITHUB, MAIN } from "./pages.ts";
 export const ENGINES = ["wcol", "duckdb", "clickhouse"] as const;
 export type Engine = (typeof ENGINES)[number];
 /** The runner and its method are on a branch of their own, in draft pull request #75. */
-const METHOD = `${GITHUB}/blob/f37e657df0ced23344d103f8f59100968a34c10b/docs/matrix.md`;
+const METHOD = `${GITHUB}/blob/ff5251f5/docs/matrix.md`;
 export const NAME: Readonly<Record<Engine, string>> = { wcol: "WCOL", duckdb: "DuckDB", clickhouse: "ClickHouse" };
 
 type Answer = {
@@ -20,12 +20,13 @@ type Answer = {
   readonly coldMs: number;
 };
 
-/** One engine at one number of cores and one memory limit. */
+/** One engine with one number of threads and one memory limit. */
 export type Cell = {
   readonly engine: Engine;
   readonly version: string;
   readonly dates: readonly string[];
-  readonly cores: number;
+  /** One on each core, and past the machine's cores two on each: 12 threads are six cores. */
+  readonly threads: number;
   readonly memoryMib: number;
   /** What the engine was told to use of the limit. */
   readonly budgetMib: number;
@@ -36,14 +37,15 @@ export type Cell = {
   readonly seconds: number | null;
   readonly coldSeconds: number | null;
   readonly startupMs: number;
-  /** The most of its own memory, without the file cache, and the most on disk at one time, that a query took. */
+  /** The most of its own memory, without the file cache, that a query took. */
   readonly peakMemoryMib: number;
-  readonly peakSpillMib: number;
+  /** The most a query wrote to disk. */
+  readonly writtenMib: number;
 };
 
 export type Grid = { readonly machine: string; readonly cells: readonly Cell[] };
 
-type Column = "date" | "engine" | "version" | "machine" | "cores" | "memory_mib" | "budget_mib" | "query" | "status" | "try1_ms" | "try2_ms" | "try3_ms" | "startup_ms" | "peak_memory_mib" | "peak_spill_mib";
+type Column = "date" | "engine" | "version" | "machine" | "threads" | "memory_mib" | "budget_mib" | "query" | "status" | "try1_ms" | "try2_ms" | "try3_ms" | "startup_ms" | "peak_memory_mib" | "written_mib";
 
 /** An `incorrect_answer` is an answer all the same: the page names the one there is. */
 const FAILURE: Readonly<Record<string, string | null>> = {
@@ -63,10 +65,10 @@ function answerOf(row: Record<Column, string>): Answer {
 
 export function readGrid(file: string): Grid {
   const rows = parseCsv<Column>(fs.readFileSync(file, "utf8"));
-  const cellOf = (row: Record<Column, string>) => `${row.engine} ${row.cores} ${row.memory_mib}`;
+  const cellOf = (row: Record<Column, string>) => `${row.engine} ${row.threads} ${row.memory_mib}`;
   const cells = [...new Set(rows.map(cellOf))].map((cell): Cell => {
     const group = rows.filter((row) => cellOf(row) === cell);
-    const { engine, version, cores, memory_mib, budget_mib, startup_ms } = group[0]!;
+    const { engine, version, threads, memory_mib, budget_mib, startup_ms } = group[0]!;
     const answers = group.map(answerOf);
     const finished = answers.filter((answer) => answer.failure === null).length;
     const total = (of: (answer: Answer) => number) => (finished === answers.length ? answers.reduce((sum, answer) => sum + of(answer), 0) / 1000 : null);
@@ -74,7 +76,7 @@ export function readGrid(file: string): Grid {
       engine: engine as Engine,
       version,
       dates: group.map((row) => row.date),
-      cores: Number(cores),
+      threads: Number(threads),
       memoryMib: Number(memory_mib),
       budgetMib: Number(budget_mib),
       answers,
@@ -83,15 +85,19 @@ export function readGrid(file: string): Grid {
       coldSeconds: total((answer) => answer.coldMs),
       startupMs: Number(startup_ms),
       peakMemoryMib: Math.max(...group.map((row) => Number(row.peak_memory_mib))),
-      peakSpillMib: Math.max(...group.map((row) => Number(row.peak_spill_mib))),
+      writtenMib: Math.max(...group.map((row) => Number(row.written_mib))),
     };
   });
   return { machine: rows[0]!.machine, cells };
 }
 
 const memoryName = (mib: number) => (mib < 1024 ? `${mib} MiB` : `${mib / 1024} GiB`);
-const coresName = (cores: number) => `${cores} core${cores === 1 ? "" : "s"}`;
+/** The machine's cores. */
+const CORES = 6;
+const threadsName = (threads: number) => (threads > CORES ? `${threads} threads` : `${threads} core${threads === 1 ? "" : "s"}`);
 const distinct = (values: readonly number[]) => [...new Set(values)].sort((a, b) => a - b);
+/** The middle of the times an engine took to start. */
+export const middleStartup = (cells: readonly Cell[], engine: Engine): number => middleOf(cells.filter((cell) => cell.engine === engine).map((cell) => cell.startupMs));
 const middleOf = (values: readonly number[]) => [...values].sort((a, b) => a - b)[Math.floor(values.length / 2)]!;
 /** One of a cell's totals as text, or how many queries it finished. */
 const totalText = (cell: Cell, seconds: number | null) => (seconds === null ? `${cell.finished} of ${cell.answers.length}` : `${seconds.toFixed(1)} s`);
@@ -151,7 +157,15 @@ function readout(label: string, title: string, items: readonly Item[], hit: { re
 }
 
 /** What a line chart's horizontal axis shows. */
-type Axis = { readonly label: string; readonly of: (cell: Cell) => number; readonly ticks: readonly number[]; readonly tick: (value: number) => string; readonly name: (value: number) => string };
+type Axis = {
+  readonly label: string;
+  readonly of: (cell: Cell) => number;
+  readonly ticks: readonly number[];
+  readonly tick: (value: number) => string;
+  readonly name: (value: number) => string;
+  /** Lines are dashed past this value. */
+  readonly solidTo?: number;
+};
 
 /** What a line chart's vertical axis shows. */
 type Measure = {
@@ -182,7 +196,7 @@ function linePanel(title: string, cells: readonly Cell[], axis: Axis, measure: M
     const own = cells.filter((cell) => cell.engine === engine).sort((a, b) => axis.of(a) - axis.of(b));
     const points = own.flatMap((cell) => {
       const value = measure.of(cell);
-      return value === null ? [] : [{ x: x(axis.of(cell)), y: y(value), value, look: lookOf(cell) }];
+      return value === null ? [] : [{ x: x(axis.of(cell)), y: y(value), value, look: lookOf(cell), dashed: axis.of(cell) > (axis.solidTo ?? Infinity) }];
     });
     return { engine, points };
   }).filter((line) => line.points.length > 0);
@@ -191,7 +205,9 @@ function linePanel(title: string, cells: readonly Cell[], axis: Axis, measure: M
   const lift = Math.max(0, Math.max(...labels) - bottom);
   const marks = lines.map(({ engine, points }, i) => {
     const end = points.at(-1)!;
-    return `<path class="${engine} line" d="M${points.map((point) => `${point.x} ${point.y}`).join("L")}"/>
+    const line = (some: typeof points, look: string) => `<path class="${engine} line${look}" d="M${some.map((point) => `${point.x} ${point.y}`).join("L")}"/>`;
+    const solid = points.filter((point) => !point.dashed);
+    return `${line(solid, "")}${solid.length < points.length ? line(points.slice(solid.length - 1), " dashed") : ""}
 ${points.map((point) => mark(engine, point.x, point.y, point.look)).join("")}
 <text class="end" x="${end.x + 10}" y="${labels[i]! - lift + 3.5}">${NAME[engine]} <tspan>${measure.end(end.value)}</tspan></text>`;
   });
@@ -211,7 +227,7 @@ ${readouts.join("\n")}
 }
 
 /** A configuration and its engines' values: `null` where an engine has none. */
-type Row = { readonly cores: number; readonly memoryMib: number; readonly items: readonly (Item & { readonly value: number | null })[] };
+type Row = { readonly threads: number; readonly memoryMib: number; readonly items: readonly (Item & { readonly value: number | null })[] };
 type Scale = {
   readonly range: readonly [number, number];
   readonly ticks: readonly number[];
@@ -223,10 +239,10 @@ type Scale = {
 /** A row a configuration, its engines' marks along one log scale. An engine without a value is a hollow mark in a column of its own. */
 function rowsPanel(title: string, rows: readonly Row[], { range: [least, most], ticks, tick, turn }: Scale): string {
   const unfinished = rows.some((row) => row.items.some((item) => item.value === null));
-  const [left, right, top, rowHeight] = [94, WIDTH - (unfinished ? 62 : 14), unfinished ? 44 : turn ? 34 : 26, 22];
+  const [left, right, top, rowHeight] = [106, WIDTH - (unfinished ? 58 : 14), unfinished ? 44 : turn ? 34 : 26, 22];
   const x = (value: number) => Math.round((left + (Math.log2(value / least) / Math.log2(most / least)) * (right - left)) * 10) / 10;
-  const groups = distinct(rows.map((row) => row.cores));
-  const placed = rows.map((row, i) => ({ ...row, name: `${coresName(row.cores)}, ${memoryName(row.memoryMib)}`, y: top + 12 + i * rowHeight + groups.indexOf(row.cores) * 8 }));
+  const groups = distinct(rows.map((row) => row.threads));
+  const placed = rows.map((row, i) => ({ ...row, name: `${threadsName(row.threads)}, ${memoryName(row.memoryMib)}`, y: top + 12 + i * rowHeight + groups.indexOf(row.threads) * 8 }));
   const bottom = placed.at(-1)!.y + 12;
   const grid = ticks.map((value) => `<line class="grid" x1="${x(value)}" x2="${x(value)}" y1="${top}" y2="${bottom}"/><text x="${x(value)}" y="${bottom + 14}" text-anchor="middle">${tick(value)}</text>`);
   const sides = turn ? `<line class="turn" x1="${x(turn.at)}" x2="${x(turn.at)}" y1="${top - 12}" y2="${bottom}"/><text x="${x(turn.at) - 6}" y="${top - 5}" text-anchor="end">${turn.below}</text><text x="${x(turn.at) + 6}" y="${top - 5}">${turn.above}</text>` : "";
@@ -274,12 +290,12 @@ ${rows.map((row) => row.drawn).join("\n")}
 }
 
 /** Which queries each engine finished, at the memory limits where one of them did not finish all. */
-function finishedPanel(cores: number, limits: readonly number[], cells: readonly Cell[]): string {
+function finishedPanel(threads: number, limits: readonly number[], cells: readonly Cell[]): string {
   const [left, right, top] = [66, WIDTH - 26, 38];
   const count = cells[0]!.answers.length;
   const step = (right - left) / count;
   const groupHeight = 72;
-  const title = coresName(cores);
+  const title = threadsName(threads);
   const ticks = [0, 10, 20, 30, 40].map((query) => `<text x="${left + (query + 0.5) * step}" y="${top - 8}" text-anchor="middle">Q${query}</text>`);
   const groups = limits.map((memoryMib, g) => {
     const y = top + g * groupHeight;
@@ -412,20 +428,36 @@ function budgets(cells: readonly Cell[]): string {
 
 /** Cells by cores, such as "1 core with 1 GiB and 2 GiB; 2 cores with 4 GiB". */
 const configurations = (cells: readonly Cell[]) =>
-  distinct(cells.map((cell) => cell.cores))
-    .map((cores) => `${coresName(cores)} with ${listed(distinct(cells.filter((cell) => cell.cores === cores).map((cell) => cell.memoryMib)).map(memoryName))}`)
+  distinct(cells.map((cell) => cell.threads))
+    .map((threads) => `${threadsName(threads)} with ${listed(distinct(cells.filter((cell) => cell.threads === threads).map((cell) => cell.memoryMib)).map(memoryName))}`)
     .join("; ");
 
+/** A page must not outlive the numbers it quotes. */
+export function cellAt(cells: readonly Cell[], engine: Engine, threads: number, memoryMib: number): Cell {
+  const cell = cells.find((one) => one.engine === engine && one.threads === threads && one.memoryMib === memoryMib);
+  if (!cell) throw new Error(`the scaling grid has no ${engine} with ${threads} threads and ${memoryMib} MiB`);
+  return cell;
+}
+
+/** The engines' cold scores at a cell's configuration. */
+const scoresAt = (cells: readonly Cell[], { threads, memoryMib }: Cell, startup: "with startup" | "without startup") => coldScores(ENGINES.map((engine) => cellAt(cells, engine, threads, memoryMib)), startup);
+
+/** An engine's cells at the configurations where its cold score is the best. */
+export const bestScored = (cells: readonly Cell[], engine: Engine, startup: "with startup" | "without startup"): Cell[] =>
+  cells.filter((cell) => {
+    const scores = scoresAt(cells, cell, startup);
+    return cell.engine === engine && scores[ENGINES.indexOf(engine)] === Math.min(...scores);
+  });
+
 export function scaling({ machine, cells }: Grid): string {
-  const cellAt = (engine: Engine, cores: number, memoryMib: number): Cell => {
-    const cell = cells.find((one) => one.engine === engine && one.cores === cores && one.memoryMib === memoryMib);
-    if (!cell) throw new Error(`no ${engine} at ${cores} cores and ${memoryMib} MiB`);
-    return cell;
-  };
-  const seconds = (engine: Engine, cores: number, memoryMib: number) => `${cellAt(engine, cores, memoryMib).seconds!.toFixed(0)}&nbsp;s`;
-  const startup = (engine: Engine) => `${middleOf(cells.filter((cell) => cell.engine === engine).map((cell) => cell.startupMs)).toFixed(0)}&nbsp;ms`;
+  const at = (engine: Engine, threads: number, memoryMib: number) => cellAt(cells, engine, threads, memoryMib);
+  const seconds = (engine: Engine, threads: number, memoryMib: number) => `${at(engine, threads, memoryMib).seconds!.toFixed(0)}&nbsp;s`;
+  const startup = (engine: Engine) => `${middleStartup(cells, engine).toFixed(0)}&nbsp;ms`;
   const wcol = cells.filter((cell) => cell.engine === "wcol");
-  const allCores = distinct(cells.map((cell) => cell.cores));
+  /** The limits at which the number of cores was varied. */
+  const [LITTLE, PLENTY] = [2048, 32768];
+  const atCores = cells.filter((cell) => cell.threads === CORES);
+  const byCoresAt = (memoryMib: number) => cells.filter((cell) => cell.memoryMib === memoryMib);
   const totals = cells.flatMap((cell) => cell.seconds ?? []);
   const [least, most] = [Math.min(...totals) * 0.95, Math.max(...totals) * 1.1];
   /** Twice the time is a step up of the same size anywhere. */
@@ -438,42 +470,69 @@ export function scaling({ machine, cells }: Grid): string {
     end: (seconds) => `${seconds.toFixed(0)} s`,
   };
 
-  const byMemory: Axis = { label: "Memory limit, GiB", of: (cell) => cell.memoryMib, ticks: distinct(cells.map((cell) => cell.memoryMib)), tick: (mib) => `${mib / 1024}`, name: memoryName };
-  const byCores: Axis = { label: "Cores", of: (cell) => cell.cores, ticks: allCores, tick: String, name: coresName };
-  const memoryPanels = allCores.map((cores) => linePanel(coresName(cores), cells.filter((cell) => cell.cores === cores), byMemory, totalTime));
-  const corePanels = [2048, 4096].map((mib) => linePanel(memoryName(mib), cells.filter((cell) => cell.memoryMib === mib), byCores, totalTime));
+  const byMemory: Axis = { label: "Memory limit, GiB", of: (cell) => cell.memoryMib, ticks: distinct(atCores.map((cell) => cell.memoryMib)), tick: (mib) => `${mib / 1024}`, name: memoryName };
+  const byCores = (memoryMib: number): Axis => ({
+    label: "Cores",
+    of: (cell) => cell.threads,
+    ticks: distinct(byCoresAt(memoryMib).map((cell) => cell.threads)),
+    tick: (threads) => (threads > CORES ? threadsName(threads) : `${threads}`),
+    name: threadsName,
+    solidTo: CORES,
+  });
+  /** How many times faster a cell is than its engine on one core with as much memory. */
+  const gainOf = (cell: Cell) => at(cell.engine, 1, cell.memoryMib).seconds! / cell.seconds!;
+  const gain: Measure = {
+    of: gainOf,
+    text: (cell) => `${gainOf(cell).toFixed(1)}×`,
+    height: (times) => Math.log2(times) / Math.log2(CORES),
+    ticks: byCores(LITTLE).ticks,
+    tick: (times) => `${times}×`,
+    end: (times) => `${times.toFixed(1)}×`,
+    guide: (x, y) => `<path class="cap" d="M${x(1)} ${y(1)}L${x(CORES)} ${y(CORES)}"/><text x="${x(2.8) - 14}" y="${y(2.8) + 3.5}" text-anchor="end">Perfect scaling</text>`,
+  };
+  /** The engines by what they gain from all the cores, the most first. */
+  const gains = (memoryMib: number) => ENGINES.map((engine) => ({ engine, times: gainOf(at(engine, CORES, memoryMib)) })).sort((a, b) => b.times - a.times);
+  const gainsText = (memoryMib: number) => {
+    const [first, ...rest] = gains(memoryMib);
+    return `${NAME[first!.engine]} got ${first!.times.toFixed(1)} times faster, ${listed(rest.map(({ engine, times }) => `${NAME[engine]} ${times.toFixed(1)}`))}`;
+  };
+  const scaleBetter = gains(PLENTY).slice(0, gains(PLENTY).findIndex(({ engine }) => engine === "wcol")).map(({ engine }) => NAME[engine]);
+  /** What WCOL's queries of a second or more on one core gain from all the cores, the least first. */
+  const queryGains = at("wcol", 1, PLENTY)
+    .answers.map((answer, i) => ({ query: answer.query, oneCoreMs: answer.ms, times: answer.ms / at("wcol", CORES, PLENTY).answers[i]!.ms }))
+    .filter(({ oneCoreMs }) => oneCoreMs >= 1000)
+    .sort((a, b) => a.times - b.times);
+  /** The part of its total an engine saves with two threads a core. */
+  const threadsSave = (engine: Engine) => {
+    const percent = Math.round(100 * (1 - at(engine, 2 * CORES, PLENTY).seconds! / at(engine, CORES, PLENTY).seconds!));
+    return percent > 0 ? `${percent}%` : "nothing";
+  };
+  /** WCOL's total over ClickHouse's at each number of cores, with plenty of memory. */
+  const behind = byCoresAt(PLENTY).filter((cell) => cell.engine === "wcol").map((cell) => cell.seconds! / at("clickhouse", cell.threads, PLENTY).seconds!);
+  if (Math.min(...behind) < 1) throw new Error("the text on more cores is no longer true: ClickHouse is not the faster at every step");
 
   const failing = cells.filter((cell) => cell.seconds === null);
   const failingLimits = distinct(failing.map((cell) => cell.memoryMib)).reverse();
-  const finishedPanels = distinct(failing.map((cell) => cell.cores)).map((cores) =>
-    finishedPanel(cores, failingLimits, cells.filter((cell) => cell.cores === cores && failingLimits.includes(cell.memoryMib))),
+  const finishedPanels = distinct(failing.map((cell) => cell.threads)).map((threads) =>
+    finishedPanel(threads, failingLimits, cells.filter((cell) => cell.threads === threads && failingLimits.includes(cell.memoryMib))),
   );
 
   /** A row a configuration, with one of the cells' numbers for each engine. */
   const byConfiguration = (text: (cell: Cell) => string) =>
     table(
       ["Cores", "Memory", ...ENGINES.map((engine) => NAME[engine])],
-      wcol.map(({ cores, memoryMib }) => [`${cores}`, memoryName(memoryMib), ...ENGINES.map((engine) => text(cellAt(engine, cores, memoryMib)))]),
+      wcol.map(({ threads, memoryMib }) => [threadsName(threads), memoryName(memoryMib), ...ENGINES.map((engine) => text(at(engine, threads, memoryMib)))]),
     );
-  const coldRows = wcol.map(({ cores, memoryMib }): Row => ({
-    cores,
+  const coldRows = wcol.map(({ threads, memoryMib }): Row => ({
+    threads,
     memoryMib,
-    items: ENGINES.map((engine) => cellAt(engine, cores, memoryMib)).map((cell) => ({ engine: cell.engine, look: lookOf(cell), text: totalText(cell, cell.coldSeconds), value: cell.coldSeconds })),
+    items: ENGINES.map((engine) => at(engine, threads, memoryMib)).map((cell) => ({ engine: cell.engine, look: lookOf(cell), text: totalText(cell, cell.coldSeconds), value: cell.coldSeconds })),
   }));
-  const scoresAt = (cell: Cell, startup: "with startup" | "without startup") => coldScores(ENGINES.map((engine) => cellAt(engine, cell.cores, cell.memoryMib)), startup);
-  /** The configurations where an engine's score is the best one. */
-  const best = (engine: Engine, startup: "with startup" | "without startup") =>
-    wcol.filter((cell) => {
-      const scores = scoresAt(cell, startup);
-      return scores[ENGINES.indexOf(engine)] === Math.min(...scores);
-    });
-  const scoredFirst = best("wcol", "with startup").length;
-  const clickhouseBest = best("clickhouse", "without startup");
+  const scoredFirst = bestScored(cells, "wcol", "with startup").length;
+  const clickhouseBest = bestScored(cells, "clickhouse", "without startup");
   const coldTotals = cells.flatMap((cell) => cell.coldSeconds ?? []);
   const coldScale: Scale = { range: [Math.min(...coldTotals) * 0.9, Math.max(...coldTotals) * 1.05], ticks: [30, 60, 120, 240], tick: (value) => `${value} s` };
-  const coldPanels = [[1, 2], [4, 6]].map((some) => rowsPanel(`${listed(some.map(String))} cores`, coldRows.filter((row) => some.includes(row.cores)), coldScale));
-  const coldTotalsAt = ({ cores, memoryMib }: Cell) => ENGINES.flatMap((engine) => cellAt(engine, cores, memoryMib).coldSeconds ?? []);
-  const alone = (cell: Cell) => coldTotalsAt(cell).length === 1;
+  const coldTotalsAt = ({ threads, memoryMib }: Cell) => ENGINES.flatMap((engine) => at(engine, threads, memoryMib).coldSeconds ?? []);
   const [wcolLowest, clickhouseLowest] = (["wcol", "clickhouse"] as const).map((engine) =>
     cells.filter((cell) => cell.engine === engine && cell.coldSeconds !== null && cell.coldSeconds === Math.min(...coldTotalsAt(cell))),
   ) as [Cell[], Cell[]];
@@ -482,18 +541,18 @@ export function scaling({ machine, cells }: Grid): string {
     failing.map((cell) => {
       const missing = cell.answers.filter((answer) => answer.failure !== null);
       const reasons = [...new Set(missing.map((answer) => answer.failure))].map((reason) => `${shortened(missing.filter((answer) => answer.failure === reason).map((answer) => answer.query))} (${reason})`);
-      return [`${cell.cores}`, memoryName(cell.memoryMib), NAME[cell.engine], reasons.join("; ")];
+      return [threadsName(cell.threads), memoryName(cell.memoryMib), NAME[cell.engine], reasons.join("; ")];
     }),
   );
 
   const TRIES = [{ title: "Hot", of: (answer: Answer) => answer.ms }, { title: "Cold", of: (answer: Answer) => answer.coldMs }] as const;
   const OTHERS = ["duckdb", "clickhouse"] as const;
-  const against = (cell: Cell, engine: Engine, of: (answer: Answer) => number) => timesAsFast(cell, cellAt(engine, cell.cores, cell.memoryMib), of);
+  const against = (cell: Cell, engine: Engine, of: (answer: Answer) => number) => timesAsFast(cell, at(engine, cell.threads, cell.memoryMib), of);
   const timesText = (times: number) => `${times.toFixed(2)}×`;
   const timesScale: Scale = { range: [0.45, 4.2], ticks: [0.5, 1, 2, 4], tick: (value) => `${value}×`, turn: { at: 1, below: "WCOL slower", above: "WCOL faster" } };
   const timesPanels = TRIES.map(({ title, of }) => {
     const rows = wcol.map((cell): Row => ({
-      cores: cell.cores,
+      threads: cell.threads,
       memoryMib: cell.memoryMib,
       items: OTHERS.map((engine) => {
         const { times, queries } = against(cell, engine, of);
@@ -505,19 +564,20 @@ export function scaling({ machine, cells }: Grid): string {
   const timesTable = table(
     ["Cores", "Memory", ...OTHERS.flatMap((engine) => TRIES.map(({ title }) => `${NAME[engine]}, ${title.toLowerCase()}`))],
     wcol.map((cell) => [
-      `${cell.cores}`,
+      threadsName(cell.threads),
       memoryName(cell.memoryMib),
       ...OTHERS.flatMap((engine) => TRIES.map(({ of }) => against(cell, engine, of)).map(({ times, queries }) => `${timesText(times)}${queries === cell.answers.length ? "" : ` (${queries} queries)`}`)),
     ]),
   );
-  const hotAgainst = (engine: Engine) => wcol.map((cell) => ({ memoryMib: cell.memoryMib, times: against(cell, engine, TRIES[0].of).times }));
+  /** Hot, where both engines finished every query. */
+  const hotAgainst = (engine: Engine) =>
+    wcol.filter((cell) => cell.seconds !== null && at(engine, cell.threads, cell.memoryMib).seconds !== null).map((cell) => ({ memoryMib: cell.memoryMib, times: against(cell, engine, TRIES[0].of).times }));
   const [duckdbTimes, clickhouseTimes] = [hotAgainst("duckdb").map(({ times }) => times), hotAgainst("clickhouse")];
   /** ClickHouse is the faster one from this limit up, and at none below it. */
   const clickhouseFrom = Math.min(...clickhouseTimes.filter(({ times }) => times < 0.995).map(({ memoryMib }) => memoryMib));
-  if (Math.min(...duckdbTimes) < 1 || clickhouseTimes.some(({ memoryMib, times }) => memoryMib >= clickhouseFrom && times >= 0.995)) throw new Error("the text beside the times-as-fast chart is no longer true");
+  if (Math.min(...duckdbTimes) < 1 || clickhouseTimes.some(({ memoryMib, times }) => memoryMib >= clickhouseFrom && times >= 0.995)) throw new Error("the text beside the times-faster chart is no longer true");
 
-  const QUERY_CORES = 4;
-  const heat = ENGINES.map((engine) => cells.filter((cell) => cell.engine === engine && cell.cores === QUERY_CORES));
+  const heat = ENGINES.map((engine) => atCores.filter((cell) => cell.engine === engine));
   const heatLimits = heat[0]!.map((cell) => cell.memoryMib);
   const heatTable = table(
     ["Query", ...heat.flat().map((cell) => `${NAME[cell.engine]}, ${memoryName(cell.memoryMib)}`)],
@@ -528,35 +588,31 @@ export function scaling({ machine, cells }: Grid): string {
 
   const inGib = (mib: number) => (mib / 1024).toFixed(1);
   const sizeText = (mib: number) => (mib === 0 ? "none" : `${inGib(mib)} GiB`);
-  const [memoryLeast, memoryMost] = [Math.min(...cells.map((cell) => cell.peakMemoryMib)) * 0.9, 9 * 1024];
+  const [memoryLeast, memoryMost] = [Math.min(...atCores.map((cell) => cell.peakMemoryMib)) * 0.9, 9 * 1024];
   const peakMemory: Measure = {
     of: (cell) => cell.peakMemoryMib,
     text: (cell) => sizeText(cell.peakMemoryMib),
     height: (mib) => Math.log2(mib / memoryLeast) / Math.log2(memoryMost / memoryLeast),
-    ticks: [256, 512, 1024, 2048, 4096, 8192],
+    ticks: [1024, 2048, 4096, 8192],
     tick: (mib) => `${mib / 1024}`,
     end: inGib,
-    guide: (x, y) => `<path class="cap" d="M${x(256)} ${y(256)}L${x(8192)} ${y(8192)}"/><text x="${x(5793) - 9}" y="${y(5793) + 3.5}" text-anchor="end">The limit</text>`,
+    guide: (x, y) => `<path class="cap" d="M${x(2048)} ${y(2048)}L${x(8192)} ${y(8192)}"/><text x="${x(5793) - 9}" y="${y(5793) + 3.5}" text-anchor="end">The limit</text>`,
   };
-  const spillMost = Math.max(...cells.map((cell) => cell.peakSpillMib)) * 1.05;
-  const peakSpill: Measure = {
-    of: (cell) => cell.peakSpillMib,
-    text: (cell) => sizeText(cell.peakSpillMib),
-    height: (mib) => mib / spillMost,
-    ticks: [0, 1024, 2048, 3072, 4096],
+  const writtenMost = Math.max(...atCores.map((cell) => cell.writtenMib)) * 1.05;
+  const written: Measure = {
+    of: (cell) => cell.writtenMib,
+    text: (cell) => sizeText(cell.writtenMib),
+    height: (mib) => mib / writtenMost,
+    ticks: [0, 1024, 2048, 3072, 4096].filter((mib) => mib < writtenMost),
     tick: (mib) => `${mib / 1024}`,
     end: inGib,
   };
-  const peakPanels = [1, QUERY_CORES].flatMap((cores) => {
-    const here = cells.filter((cell) => cell.cores === cores);
-    return [linePanel(`${coresName(cores)}: memory, GiB`, here, byMemory, peakMemory), linePanel(`${coresName(cores)}: on disk, GiB`, here, byMemory, peakSpill)];
-  });
-  const spillAt = (engine: Engine) => sizeText(cellAt(engine, QUERY_CORES, 4096).peakSpillMib);
+  const writtenAt = (engine: Engine) => sizeText(at(engine, CORES, 4096).writtenMib);
 
-  const [wcolMost, clickhouseMost] = [cellAt("wcol", 6, 32768), cellAt("clickhouse", 6, 32768)];
+  const [wcolMost, clickhouseMost] = [at("wcol", 6, 32768), at("clickhouse", 6, 32768)];
   const gap = costliest(wcolMost, clickhouseMost);
   const clickhouseAhead = wcol.filter((cell) => {
-    const { seconds } = cellAt("clickhouse", cell.cores, cell.memoryMib);
+    const { seconds } = at("clickhouse", cell.threads, cell.memoryMib);
     return seconds !== null && cell.seconds !== null && seconds < cell.seconds;
   });
 
@@ -564,15 +620,15 @@ export function scaling({ machine, cells }: Grid): string {
 <h1>Scaling</h1>
 <p>How long do ClickBench's 43 queries take as an engine gets more memory and more cores, and which engines still finish when it has little? We ran WCOL, DuckDB and ClickHouse on one machine, under the same limits.</p>
 <p>With plenty of memory, ClickHouse is the fastest. On 6 cores with 32 GiB it took ${seconds("clickhouse", 6, 32768)}, WCOL ${seconds("wcol", 6, 32768)} and DuckDB ${seconds("duckdb", 6, 32768)}. With less memory, WCOL slows down the least. On 6 cores with 2 GiB it took ${seconds("wcol", 6, 2048)}, ClickHouse ${seconds("clickhouse", 6, 2048)} and DuckDB ${seconds("duckdb", 6, 2048)}.</p>
-<p>These numbers are from ${daysOf(cells)}, with an older build of WCOL. We will measure all three again and replace them.</p>
 ${legend(ENGINES, (engine) => NAME[engine])}
 
 <h2>More memory</h2>
 <figure>
 <div class="panels">
-${memoryPanels.join("\n")}
+${linePanel(threadsName(CORES), atCores, byMemory, totalTime)}
+<p>With ${memoryName(PLENTY)} most queries run in memory. With less, the ones that group many different values have to write to disk, and that costs DuckDB and ClickHouse more time than WCOL.</p>
 </div>
-<figcaption>Total time for the 43 queries. Lower is faster, and each line on the scale is twice the time of the line below it. A hollow mark above a chart is an engine that did not finish every query there, so it has no total. Point at a chart, or tap it, for the exact numbers.</figcaption>
+<figcaption>Total time for the 43 queries. Lower is faster, and each line on the scale is twice the time of the line below it. Point at a chart, or tap it, for the exact numbers.</figcaption>
 </figure>
 <details>
 <summary>The numbers in a table</summary>
@@ -580,14 +636,39 @@ ${memoryPanels.join("\n")}
 ${byConfiguration(resultText)}
 </details>
 
+<h2 id="cores">More cores</h2>
+<figure>
+<div class="panels">
+${linePanel(`${memoryName(PLENTY)}: times faster than on 1 core`, byCoresAt(PLENTY), byCores(PLENTY), gain)}
+${linePanel(`${memoryName(PLENTY)}: total time`, byCoresAt(PLENTY), byCores(PLENTY), totalTime)}
+</div>
+<figcaption>The first chart sets each engine against its own time on 1 core. With perfect scaling, twice the cores would take half the time. The second shows the times themselves, because an engine that scales well can still be the slower one. The machine has ${CORES} cores and ${2 * CORES} threads, two on each core. So the last step, the dashed one, adds threads and not cores.</figcaption>
+</figure>
+<p>From 1 core to ${CORES}, ${gainsText(PLENTY)}.${scaleBetter.length === 0 ? "" : ` So ${listed(scaleBetter)} ${scaleBetter.length === 1 ? "scales" : "scale"} better than WCOL here.`} Of WCOL's queries that take a second or more on 1 core, ${listed(queryGains.slice(0, 3).map(({ query, times }) => `${query} (${times.toFixed(1)} times)`))} gain the least.</p>
+<p>ClickHouse was the fastest at every step: WCOL took ${Math.min(...behind).toFixed(1)} to ${Math.max(...behind).toFixed(1)} times as long. Going from ${CORES} threads to ${2 * CORES} on the same ${CORES} cores saved WCOL ${threadsSave("wcol")} of its time, DuckDB ${threadsSave("duckdb")} and ClickHouse ${threadsSave("clickhouse")}.</p>
+<figure>
+<div class="panels">
+${linePanel(`${memoryName(LITTLE)}: total time`, byCoresAt(LITTLE), byCores(LITTLE), totalTime)}
+<p>With ${memoryName(LITTLE)}, more cores share the same small memory, and the disk does not get faster. From 1 core to ${CORES}, ${gainsText(LITTLE)}.${at("wcol", CORES, LITTLE).seconds! > at("wcol", 4, LITTLE).seconds! ? ` WCOL was no faster on ${CORES} cores than on 4.` : ""}</p>
+</div>
+</figure>
+<details>
+<summary>The numbers in a table</summary>
+<p>Total time, and how many times faster that is than the same engine on 1 core with as much memory:</p>
+${table(
+  ["Cores", "Memory", ...ENGINES.map((engine) => NAME[engine])],
+  [PLENTY, LITTLE].flatMap((memoryMib) => wcol.filter((cell) => cell.memoryMib === memoryMib)).map(({ threads, memoryMib }) => [threadsName(threads), memoryName(memoryMib), ...ENGINES.map((engine) => at(engine, threads, memoryMib)).map((cell) => `${resultText(cell)} (${gainOf(cell).toFixed(2)}×)`)]),
+)}
+</details>
+
 <h2>Little memory</h2>
 <figure>
 <div class="panels">
 ${finishedPanels.join("\n")}
+<p>With 256 MiB on one core, WCOL finished ${at("wcol", 1, 256).seconds === null ? `${at("wcol", 1, 256).finished} of the` : "all"} 43 queries, DuckDB ${at("duckdb", 1, 256).finished} and ClickHouse ${at("clickhouse", 1, 256).finished}. ClickHouse is a server, and the server alone takes most of that memory. In the other configurations all three finished every query.</p>
 </div>
-<figcaption>Each block is a query, from Q0 to Q42. An empty block is one the engine did not finish. The number is how many it did.</figcaption>
+<figcaption>Each block is a query, from Q0 to Q42. An empty block is one the engine did not finish.</figcaption>
 </figure>
-<p>All three engines finished every query in the other configurations. ClickHouse is a server, and at 256 MiB the server alone takes most of the memory.</p>
 <details>
 <summary>Which queries failed, and why</summary>
 ${failuresTable}
@@ -603,11 +684,11 @@ ${startupPanel(cells)}
 </figure>
 <figure>
 <div class="panels">
-${coldPanels.join("\n")}
+${rowsPanel("All 43 queries, cold", coldRows, coldScale)}
+<p>WCOL had the lowest cold total in ${wcolLowest.length} of the ${wcol.length} configurations, and ClickHouse in ${clickhouseLowest.length}: ${configurations(clickhouseLowest)}.</p>
 </div>
-<figcaption>Total time for the 43 queries run cold: the first try of each, with the data file not yet in memory. Further left is faster. A hollow mark is an engine that did not finish every query, so it has no total.</figcaption>
+<figcaption>Total time for the 43 queries run cold: the first try of each, with the data file not yet in memory. Further left is faster. A hollow mark is an engine that did not finish every query, so it has no total. 12 threads are two on each of the ${CORES} cores.</figcaption>
 </figure>
-<p>WCOL had the lowest cold total in ${wcolLowest.length} of the ${wcol.length} configurations. In ${wcolLowest.filter(alone).length} of those it was the only engine to finish every query. ClickHouse had the lowest in ${clickhouseLowest.length}: ${configurations(clickhouseLowest)}.</p>
 <p>ClickBench's cold score adds the time to start to the first try of every query, and then counts every query the same. By that score WCOL came first in ${scoredFirst === wcol.length ? "all" : `${scoredFirst} of the`} ${wcol.length} configurations. Without the time to start, ClickHouse would come first in ${clickhouseBest.length} of them, all with ${memoryName(Math.min(...clickhouseBest.map((cell) => cell.memoryMib)))} or more.</p>
 <details>
 <summary>The numbers in a table</summary>
@@ -616,17 +697,8 @@ ${byConfiguration((cell) => `${cell.startupMs.toFixed(0)} ms`)}
 <p>Total time for the first try, or how many of the 43 queries the engine finished:</p>
 ${byConfiguration((cell) => totalText(cell, cell.coldSeconds))}
 <p>ClickBench's cold score, where 1.00 is the fastest engine at every query:</p>
-${byConfiguration((cell) => scoresAt(cell, "with startup")[ENGINES.indexOf(cell.engine)]!.toFixed(2))}
+${byConfiguration((cell) => scoresAt(cells, cell, "with startup")[ENGINES.indexOf(cell.engine)]!.toFixed(2))}
 </details>
-
-<h2>More cores</h2>
-<figure>
-<div class="panels">
-${corePanels.join("\n")}
-</div>
-<figcaption>The same totals by number of cores, with 2 GiB and with 4 GiB. Memory stays the same as cores are added, so each core has less of it.</figcaption>
-</figure>
-<p>The disk appears to have changed speed partway through these runs, which changes the time of a query that writes to it. Compare the engines at one number of cores, but not one number of cores with another.</p>
 
 <h2>WCOL against DuckDB and ClickHouse</h2>
 <figure>
@@ -636,8 +708,7 @@ ${timesPanels.join("\n")}
 </div>
 <figcaption>How many times faster than the other engine WCOL is, on the geometric mean, where every query counts the same. Like ClickBench, we first add 10 ms to each time. Hot is a query that has run before, and cold is its first try. A hollow mark counts only the queries that both engines finished.</figcaption>
 </figure>
-<p>Hot, WCOL was ${Math.min(...duckdbTimes).toFixed(1)} to ${Math.max(...duckdbTimes).toFixed(1)} times faster than DuckDB. With ${memoryName(clickhouseFrom)} or more, ClickHouse was up to ${(1 / Math.min(...clickhouseTimes.map(({ times }) => times))).toFixed(1)} times faster than WCOL. With less memory WCOL was level with it or up to ${Math.max(...clickhouseTimes.map(({ times }) => times)).toFixed(1)} times faster.</p>
-<p>This build's times leave out opening the file and reading its footer, about 7&nbsp;ms a query, and the other engines' times count it. So for the shortest queries WCOL looks faster here than it is.</p>
+<p>Hot, where both engines finished every query, WCOL was ${Math.min(...duckdbTimes).toFixed(1)} to ${Math.max(...duckdbTimes).toFixed(1)} times faster than DuckDB. With ${memoryName(clickhouseFrom)} or more, ClickHouse was up to ${(1 / Math.min(...clickhouseTimes.map(({ times }) => times))).toFixed(1)} times faster than WCOL. With less memory WCOL was level with it or up to ${Math.max(...clickhouseTimes.map(({ times }) => times)).toFixed(1)} times faster.</p>
 <details>
 <summary>The numbers in a table</summary>
 ${timesTable}
@@ -648,7 +719,7 @@ ${timesTable}
 <div class="panels">
 ${[...heat.map(heatPanel), heatScale].join("\n")}
 </div>
-<figcaption>Each block is a query on ${coresName(QUERY_CORES)}, from Q0 to Q42. The stronger its colour, the longer it took.</figcaption>
+<figcaption>Each block is a query on ${threadsName(CORES)}, from Q0 to Q42. The stronger its colour, the longer it took.</figcaption>
 </figure>
 <p>With ${memoryName(heatLimits[0]!)} instead of ${memoryName(heatLimits.at(-1)!)}, ${slowed[0]} of WCOL's 43 queries took more than twice as long, ${slowed[1]} of DuckDB's and ${slowed[2]} of ClickHouse's.</p>
 <details>
@@ -659,30 +730,34 @@ ${heatTable}
 <h2>Memory and disk used</h2>
 <figure>
 <div class="panels">
-${peakPanels.join("\n")}
+${linePanel("Memory, GiB", atCores, byMemory, peakMemory)}
+${linePanel("Written to disk, GiB", atCores, byMemory, written)}
 </div>
-<figcaption>The most memory, and the most space on disk, that an engine used at one time for any of the queries. Memory is the engine's own, without the file cache. A hollow mark is an engine that did not finish every query.</figcaption>
+<figcaption>The most memory that an engine used at one time for any of the queries, and the most that any of them wrote to disk, on ${threadsName(CORES)}. Memory is the engine's own, without the file cache.</figcaption>
 </figure>
-<p>What does not fit in memory is written to disk. On ${coresName(QUERY_CORES)} with 4 GiB, WCOL had at most ${spillAt("wcol")} there at one time, DuckDB ${spillAt("duckdb")} and ClickHouse ${spillAt("clickhouse")}. We set ClickHouse to start writing at half of the memory it was told to use, so it uses less memory and writes sooner.</p>
+<p>What does not fit in memory is written to disk. With 4 GiB, the most that one query wrote was ${writtenAt("duckdb")} for DuckDB, ${writtenAt("clickhouse")} for ClickHouse and ${writtenAt("wcol")} for WCOL. We set ClickHouse to start writing at half of the memory it was told to use, so it uses less memory and writes sooner.</p>
 <details>
 <summary>The numbers in a table</summary>
 <p>Memory:</p>
 ${byConfiguration((cell) => sizeText(cell.peakMemoryMib))}
-<p>On disk:</p>
-${byConfiguration((cell) => sizeText(cell.peakSpillMib))}
+<p>Written to disk:</p>
+${byConfiguration((cell) => sizeText(cell.writtenMib))}
 </details>
 
 <h2>Where WCOL is behind</h2>
 <p>ClickHouse's total was lower than WCOL's in ${clickhouseAhead.length} of the ${wcol.length} configurations: ${configurations(clickhouseAhead)}.</p>
-<p>On 6 cores with 32 GiB, ClickHouse was faster than WCOL on ${fasterOn(clickhouseMost, wcolMost)} of the 43 queries. ${gap.queries.length} of them, ${listed(gap.queries)}, make up ${gap.seconds.toFixed(0)} of the ${(wcolMost.seconds! - clickhouseMost.seconds!).toFixed(0)} seconds between the two. They group by columns with many different values, such as URLs and user IDs.</p>
-<p>A few slow queries decide a total. On 6 cores with 4 GiB WCOL's total is lower than ClickHouse's, yet ClickHouse was still faster on ${fasterOn(cellAt("clickhouse", 6, 4096), cellAt("wcol", 6, 4096))} of the 43.</p>
+<p>On 6 cores with 32 GiB, ClickHouse was faster than WCOL on ${fasterOn(clickhouseMost, wcolMost)} of the 43 queries. ${gap.queries.length} of them, ${listed(gap.queries)}, make up ${gap.seconds.toFixed(0)} of the ${(wcolMost.seconds! - clickhouseMost.seconds!).toFixed(0)} seconds between the two. Most of them group or count columns with many different values, such as URLs and user IDs.</p>
+<p>A few slow queries decide a total. On 6 cores with 4 GiB WCOL's total is lower than ClickHouse's, yet ClickHouse was still faster on ${fasterOn(at("clickhouse", 6, 4096), at("wcol", 6, 4096))} of the 43.</p>
 
 <h2>How we measured</h2>
 <ul>
 <li>The machine: ${machine} of memory. The data is ClickBench's single Parquet file: 14.8 GB and 100 million rows.</li>
 <li>WCOL is commit <a href="${GITHUB}/commit/${wcol[0]!.version}">${wcol[0]!.version}</a>, DuckDB is ${versionOf(cells, "duckdb")} and ClickHouse is ${versionOf(cells, "clickhouse")}. We measured all three on ${daysOf(cells)}.</li>
-<li>Each engine ran one thread a core, with no swap. The memory limit is a hard one, and it covers the engine's file cache too. We told each engine to use ${budgets(cells)}.</li>
+<li>Each engine ran one thread a core, or two with 12 threads, and had no swap. The memory limit is a hard one, and it covers the engine's file cache too. We told each engine to use ${budgets(cells)}.</li>
 <li>Each query ran three times, the first with the file out of the cache. We show the faster of the second and third. A run was stopped after 300 seconds.</li>
+<li>We ran one query in every configuration on every engine, in an order drawn at random, and then the next query. So a change in the machine touches them all alike. The configurations with 32 GiB and 1, 2, 4 or 12 threads ran the same way, right after the rest. Before and after them we ran eight queries with 32 GiB on 6 cores again, and each engine's total came out within 2% of the first.</li>
+<li>Queries that write to disk vary the most. We ran DuckDB's seven again at the end, on 2 cores with 2 GiB: their total came out 2% lower, but single queries moved by up to 48%. WCOL's hot total on 6 cores with 2 GiB is even higher than its cold one, ${at("wcol", CORES, LITTLE).seconds!.toFixed(0)} against ${at("wcol", CORES, LITTLE).coldSeconds!.toFixed(0)} seconds.</li>
+<li>WCOL's times count opening the file and reading its footer, some 7 to 11&nbsp;ms a query, as the other engines' times do. The numbers we showed here first left it out for WCOL.</li>
 <li>We checked the answers against a stored set of DuckDB's. WCOL's all matched. ClickHouse's answer to Q3 is wrong, because its sum overflows, and its time still counts here. Q24 is checked for WCOL only: it sorts by a column it does not return, so we cannot tell a tie in another order from a mistake.</li>
 </ul>
 <p>These are our own runs, not ClickBench results. See <a href="${MAIN}/docs/results/scaling-grid.csv">every measurement in one CSV file</a> and <a href="${METHOD}">the full method</a>.</p>`;

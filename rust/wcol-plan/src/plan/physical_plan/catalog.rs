@@ -1,6 +1,8 @@
 //! Cached Parquet footer metadata the planner reads instead of files.
 
-use wcol_exec::program::compute::{ArithOp, CastTo, ColumnExpr, Computed, DateField, Type, Value};
+use wcol_exec::program::compute::{
+    ArithOp, CastTo, ColumnExpr, Computed, DateField, Ticks, Type, Value,
+};
 use wcol_parquet::physical_type;
 
 /// One column chunk from cached footer metadata.
@@ -192,14 +194,20 @@ impl ParquetMetadataCatalog {
             ColumnExpr::Cast { column: id, to } => {
                 let (_, distinct, range) = column(id);
                 let int32 = i64::from(i32::MIN)..=i64::from(i32::MAX);
-                let range = match to {
+                match to {
                     CastTo::Int32 => {
-                        range.filter(|(min, max)| int32.contains(min) && int32.contains(max))
+                        let fits = |&(min, max): &_| int32.contains(&min) && int32.contains(&max);
+                        (distinct, range.filter(fits))
                     }
-                    CastTo::Int64 => range,
-                    CastTo::Float => None,
-                };
-                (distinct, range)
+                    CastTo::Int64 => (distinct, range),
+                    CastTo::Float => (distinct, None),
+                    CastTo::Date(unit) => {
+                        let day = |value: i64| value.div_euclid(Ticks::Of(unit).per_day());
+                        let range = range.map(|(min, max)| (day(min), day(max)));
+                        let days = range.and_then(|(min, max)| u64::try_from(max - min + 1).ok());
+                        (min_known(distinct, days), range)
+                    }
+                }
             }
             ColumnExpr::Floor { column: id } | ColumnExpr::Round { column: id, .. } => {
                 (column(id).1, None)
@@ -224,6 +232,7 @@ impl ParquetMetadataCatalog {
                     DateField::Year => None,
                     DateField::Month => Some((1, 12)),
                     DateField::Day => Some((1, 31)),
+                    DateField::Week => Some((1, 53)),
                     DateField::Hour => Some((0, 23)),
                     DateField::Minute | DateField::Second => Some((0, 59)),
                 };

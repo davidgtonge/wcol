@@ -25,6 +25,22 @@ wcol totals.parquet "SELECT RegionID, users FROM hits ORDER BY users DESC LIMIT 
 
 Nothing is replaced. If the name exists, the command fails and leaves it alone. The name appears only when every file is complete, so a file that is there is whole. The rows, bytes and files written go to standard error, after the time.
 
+### From CSV
+
+A [CSV file](command.md#csv-files) becomes a Parquet file in the same way, with every row and column:
+
+```sh
+printf 'name,city,joined\nAda,London,2024-03-01\nLin,Taipei,2025-07-19\n' > people.csv
+wcol people.csv "SELECT * FROM hits" --output people.parquet
+wcol people.parquet "SELECT city, joined FROM hits WHERE name = 'Lin'"
+```
+
+```json
+{"columns":["city","joined"],"rows":[["Taipei","2025-07-19"]]}
+```
+
+This takes little memory, whatever the size of the file: [how little](csv.md#converting-to-parquet).
+
 ## On Cloudflare
 
 These examples use the address and token from [the Cloudflare API](job-api.md), and a bucket called `my-bucket`. This one counts the users of each region:

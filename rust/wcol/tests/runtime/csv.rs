@@ -6,7 +6,7 @@ mod jobs;
 #[path = "../common/temp.rs"]
 mod temp;
 
-use jobs::{table_answer, FileRun, FILE_BUDGET};
+use jobs::{fixture_path, staged_tables_answer, table_answer, FileRun, FILE_BUDGET};
 use temp::TempPath;
 use wcol::run_native::Threads;
 
@@ -23,9 +23,20 @@ fn typed_answer(
     sql: &str,
     types: &[(&str, &str)],
 ) -> Result<String, String> {
+    let file = csv_file(name, text);
+    table_answer(&file, sql, &run(types)).map_err(|err| err.as_str().to_owned())
+}
+
+/// A file `<name>.csv` of `text`.
+fn csv_file(name: &str, text: &[u8]) -> TempPath {
     let file = TempPath::new(&format!("{name}.csv"));
     std::fs::write(&*file, text).unwrap();
-    let run = FileRun {
+    file
+}
+
+/// By three scans, table `t`'s columns typed by `types`.
+fn run<'a>(types: &'a [(&'a str, &'a str)]) -> FileRun<'a> {
+    FileRun {
         table: "t",
         types,
         batch_rows: 4096,
@@ -33,8 +44,7 @@ fn typed_answer(
         executor: Threads::new(3).into(),
         budget: Some(FILE_BUDGET),
         hash_reducers: None,
-    };
-    table_answer(&file, sql, &run).map_err(|err| err.as_str().to_owned())
+    }
 }
 
 #[test]
@@ -185,4 +195,36 @@ fn queries_of_every_shape_read_a_csv_file() {
         let rows = read.split_once(r#""rows":"#).unwrap().1;
         assert_eq!(rows, format!("[{expected}]}}"), "{sql}");
     }
+}
+
+#[test]
+fn a_query_joins_csv_files_with_each_other_and_with_parquet() {
+    let people = csv_file("people", b"id,name\n1,Ada\n2,Lin\n3,Sam\n");
+    let trips = csv_file(
+        "trips",
+        b"person,city\n2,Taipei\n1,London\n2,Kyoto\n9,Oslo\n",
+    );
+    let numbers = fixture_path("duckdb_nulls.parquet");
+    let tables = [
+        ("numbers", vec![numbers]),
+        ("people", vec![people.to_path_buf()]),
+        ("trips", vec![trips.to_path_buf()]),
+    ];
+    let rows = |sql: &str| {
+        let read = staged_tables_answer(&tables, sql, &run(&[])).unwrap();
+        read.split_once(r#""rows":"#).unwrap().1.to_owned()
+    };
+    let joined = "SELECT name, city FROM people JOIN trips ON id = person ORDER BY name, city";
+    assert_eq!(
+        rows(joined),
+        r#"[["Ada","London"],["Lin","Kyoto"],["Lin","Taipei"]]}"#
+    );
+    let joined = "SELECT name, COUNT(*), MIN(p) FROM people JOIN numbers ON id = d \
+                  GROUP BY name ORDER BY name";
+    let counted = r#"[["Ada",188,6727803],["Lin",188,39260642],["Sam",188,14533415]]}"#;
+    assert_eq!(rows(joined), counted);
+    // A table's files share one list of columns, which each CSV file's samples guess apart.
+    let several = [("t", vec![people.to_path_buf(), trips.to_path_buf()])];
+    let (_, err) = staged_tables_answer(&several, "SELECT * FROM t", &run(&[])).unwrap_err();
+    assert!(err.as_str().contains("a table of CSV has one"), "{err:?}");
 }

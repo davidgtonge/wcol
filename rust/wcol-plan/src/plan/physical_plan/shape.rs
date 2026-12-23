@@ -3,6 +3,7 @@
 
 use super::*;
 use wcol_exec::program::types::{check_aggregates, check_values};
+use wcol_exec::tasks::finalise::coordinator::ExportFormat;
 use wcol_exec::tasks::scan::program::{Keep, TopK};
 
 /// What runs after a plan's scans, decided once by [`lower_to_physical`]. Each graph is built by
@@ -14,7 +15,7 @@ pub enum Shape {
     /// (output ordinals); the host keeps one object open per distinct value of them.
     Parts {
         project: Option<Vec<u32>>,
-        row_group_rows: u32,
+        format: ExportFormat,
         partition_columns: Vec<u32>,
     },
     /// The scans send their rows to one root, which computes their `windows`, sorts them,
@@ -48,7 +49,7 @@ pub enum Shape {
         sort: Vec<SortKey>,
         splits: Vec<Vec<Literal>>,
         project: Option<Vec<u32>>,
-        row_group_rows: u32,
+        format: ExportFormat,
     },
     /// The scans combine, and send their partials to one finaliser.
     Gather(Merge),
@@ -107,8 +108,8 @@ pub struct Merge {
 pub enum Sink {
     /// Row frames, for a JSON answer.
     Rows,
-    /// One Parquet object, its row groups at most `row_group_rows` rows.
-    Parquet { row_group_rows: u32 },
+    /// One Parquet object.
+    Parquet(ExportFormat),
 }
 
 /// Check `plan` before it is placed: an aggregate has keys or aggregates, each aggregate's
@@ -350,7 +351,7 @@ pub(super) fn plan_shape(
     metadata: &ParquetMetadataCatalog,
 ) -> Result<Shape, PlanError> {
     let ordered = !plan.sort.is_empty() || plan.limit.is_some();
-    let written = config.parquet_row_group_rows;
+    let written = config.parquet;
     if !config.partition_columns.is_empty() {
         if written.is_none() {
             return Err(PlanError::Unsupported(
@@ -365,7 +366,7 @@ pub(super) fn plan_shape(
         }
     }
     let sink = match written {
-        Some(row_group_rows) => Sink::Parquet { row_group_rows },
+        Some(format) => Sink::Parquet(format),
         None => Sink::Rows,
     };
     let (sort, limit) = (plan.sort.clone(), plan.limit);
@@ -427,7 +428,7 @@ pub(super) fn plan_shape(
         });
     }
     // One root computes a window over every row: no scan or range holds them all.
-    let (Sink::Parquet { row_group_rows }, true) = (sink, windows.is_empty()) else {
+    let (Sink::Parquet(format), true) = (sink, windows.is_empty()) else {
         return Ok(Shape::Rows {
             windows,
             sort,
@@ -439,7 +440,7 @@ pub(super) fn plan_shape(
     if !ordered {
         return Ok(Shape::Parts {
             project,
-            row_group_rows,
+            format,
             partition_columns: config.partition_columns.clone(),
         });
     }
@@ -450,7 +451,7 @@ pub(super) fn plan_shape(
                 sort,
                 splits,
                 project,
-                row_group_rows,
+                format,
             },
             None => Shape::Rows {
                 windows: Vec::new(),

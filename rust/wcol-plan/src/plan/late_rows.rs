@@ -17,17 +17,17 @@ use std::collections::BTreeSet;
 use crate::plan::column_types::{check_read, narrowest};
 use crate::plan::execution_graph::{build_row_graph, row_root_program, ExecutionPlan, TaskWork};
 use crate::plan::logical::{Body, Limit, WcolLogicalPlan};
-use crate::plan::physical_plan::{PhysicalPlannerConfig, ROW_SCAN_EIGHTHS};
+use crate::plan::physical_plan::{PhysicalPlannerConfig, MAX_SCANS};
 use crate::plan::query_dispatch::{
     lower_rows, node_programs, same_schema, scan_graph, scans_whole, NodeProgram, PlannedQuery,
     Table,
 };
 use crate::plan::result::{export_columns_of, i64_column_values, row_result_columns};
-use wcol_data::error::WcolResult;
-use wcol_exec::program::row_id::{row_position, MAX_GROUP_ROWS, MAX_ROW_GROUPS, MAX_SOURCES};
+use wcol_data::error::{ErrorClass, WcolError, WcolResult};
+use wcol_exec::program::row_id::{row_position, MAX_GROUP_ROWS, MAX_ROW_GROUPS};
 use wcol_exec::program::types::{SortKey, SortTarget};
 use wcol_exec::program::NodeId;
-use wcol_exec::tasks::finalise::coordinator::CoordinatorStep;
+use wcol_exec::tasks::finalise::coordinator::{CoordinatorStep, ExportFormat};
 use wcol_exec::tasks::finalise::json::{Print, ResultColumn};
 use wcol_parquet::Plan;
 use wcol_predicate::{Literal, Predicate};
@@ -133,13 +133,12 @@ fn worth_reading_late(
         .copied()
         .filter(|column| !query.narrow.contains(column))
         .collect();
-    let fits_ids = objects.len() as u64 <= u64::from(MAX_SOURCES)
-        && objects.iter().all(|(_, footer)| {
-            footer.chunks.iter().all(|chunk| {
-                chunk.row_group < MAX_ROW_GROUPS
-                    && footer.row_groups[chunk.row_group as usize] < MAX_GROUP_ROWS
-            })
-        });
+    let fits_ids = objects.iter().all(|(_, footer)| {
+        footer.chunks.iter().all(|chunk| {
+            chunk.row_group < MAX_ROW_GROUPS
+                && footer.row_groups[chunk.row_group as usize] < MAX_GROUP_ROWS
+        })
+    });
     if query.skip.saturating_add(query.fetch) > LATE_MAX_ROWS || wide.is_empty() || !fits_ids {
         return Ok(false);
     }
@@ -275,18 +274,20 @@ pub fn plan_late_pick(
 pub enum LateOutput {
     /// Row frames, for a JSON answer.
     Rows,
-    /// One Parquet file, its row groups at most `target_row_group_rows` rows.
-    Parquet { target_row_group_rows: u32 },
+    /// One Parquet file.
+    Parquet(ExportFormat),
 }
 
 /// The second graph of a late row query, under its result columns, `items`: scans that read
 /// the `SELECT` list back for the row ids in `picked` (the first graph's row frames), one per
 /// column group and row group holding a picked row, and a root that puts the rows back
 /// together in the pick's order and sends them to `output`. With no rows picked the root
-/// runs alone and sends an empty answer.
+/// runs alone and sends an empty answer. The pick read `objects` as the job's sources from
+/// `start` on, which its row ids name.
 pub fn plan_late_read(
     (logical, items): &PlannedQuery,
     objects: &[(&str, &Plan)],
+    start: usize,
     picked: &[u8],
     batch_rows: u32,
     config: &PhysicalPlannerConfig,
@@ -296,7 +297,7 @@ pub fn plan_late_read(
         .ok_or("this query does not read its rows late")?;
     let columns = row_result_columns(items)?;
     let ids = i64_column_values(picked, query.row_id)?;
-    let nodes = read_back_scans(&query, objects, &ids, batch_rows, config)?;
+    let nodes = read_back_scans(&query, objects, start, &ids, batch_rows, config)?;
     let mut steps = vec![
         CoordinatorStep::RowsById {
             row_id: query.row_id,
@@ -304,12 +305,9 @@ pub fn plan_late_read(
         },
         CoordinatorStep::Project(query.projection.clone()),
     ];
-    if let LateOutput::Parquet {
-        target_row_group_rows,
-    } = output
-    {
+    if let LateOutput::Parquet(format) = output {
         steps.push(CoordinatorStep::Parquet {
-            target_row_group_rows,
+            format,
             columns: export_columns_of(&query.projection, &table.catalog)?,
         });
     }
@@ -322,6 +320,7 @@ pub fn plan_late_read(
 fn read_back_scans(
     query: &LateQuery,
     objects: &[(&str, &Plan)],
+    start: usize,
     ids: &[i64],
     batch_rows: u32,
     config: &PhysicalPlannerConfig,
@@ -339,8 +338,8 @@ fn read_back_scans(
     let winners = winning_groups(ids)?;
     let narrowed: Vec<Plan> = objects
         .iter()
-        .enumerate()
-        .map(|(source, (_, footer))| Plan {
+        .zip(start..)
+        .map(|((_, footer), source)| Plan {
             rows: footer.rows,
             leaves: footer.leaves.clone(),
             field_ids: footer.field_ids.clone(),
@@ -381,8 +380,21 @@ fn read_back_scans(
         },
     );
     // The job's scan budget, shared by the column groups: each group spreads its winning row
-    // groups over its share, so no scan decodes every row group holding a pick.
-    let share = (config.max_nodes / groups.len().max(1) as u32).max(1);
+    // groups over its share, so no scan decodes every row group holding a pick. A scan reads one
+    // object, so a group takes at least one for each that holds a pick.
+    let read: BTreeSet<u16> = winners.iter().map(|(source, _)| *source).collect();
+    let read = read.len() as u32;
+    if read.saturating_mul(groups.len() as u32) > MAX_SCANS {
+        return Err(WcolError::new(
+            ErrorClass::Refused,
+            format!(
+                "a LIMIT of rows this wide from {read} files, read back in {} scans of each: \
+                 more than {MAX_SCANS} scans",
+                groups.len()
+            ),
+        ));
+    }
+    let share = (config.max_nodes / groups.len().max(1) as u32).max(read);
     let holders = (winners.len() as u32).clamp(1, share);
     let mut group_config = config.clone();
     group_config.max_nodes = holders;
@@ -390,11 +402,8 @@ fn read_back_scans(
         .iter()
         .map(|group| lower_rows(&query.read_back(group, ids), &table, holders, &group_config))
         .collect::<WcolResult<Vec<_>>>()?;
-    // Each scan is planned as if alone in the scans' memory: those that do not fit it together
-    // take turns ([`ROW_SCAN_EIGHTHS`]), so no page is refused for the scans beside its own.
-    let alone = config
-        .memory
-        .map(|memory| memory / 8 * ROW_SCAN_EIGHTHS as usize);
+    // Each scan is planned as if alone, so no page is refused for the scans beside its own.
+    let alone = config.row_scan_memory();
     let planned = plans.iter().map(|plan| {
         let config = PhysicalPlannerConfig {
             scans_memory: alone.map(|memory| memory.saturating_mul(plan.scans.len())),

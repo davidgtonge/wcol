@@ -118,24 +118,24 @@ export async function pinSources(env: GraphJobEnv, locations: readonly JobSource
   );
 }
 
-/** A job's sources as it planned them: the objects, and the Iceberg table they hold. */
-export type PinnedTable = { objects: readonly PinnedFooter[]; icebergTable?: string };
+/** A job's sources as it planned them: the objects, and the Iceberg tables whose files some of them are. */
+export type PinnedTables = { objects: readonly PinnedFooter[]; icebergTables: readonly string[] };
 
 /** Plan `request` over its pinned sources. No I/O beyond loading the planner. */
 export async function planPinned(
   wasm: WcolStreamWasm,
   settings: JobSettings,
   request: JobRequest,
-  { objects, icebergTable }: PinnedTable,
+  { objects, icebergTables }: PinnedTables,
   fingerprint: string,
 ): Promise<Prepared> {
-  const plan = planJob(wasm, planRequest(request, objects.map((item) => ({ fileSize: item.size, footer: item.footer })), icebergTable));
+  const plan = planJob(wasm, planRequest(request, objects.map((item) => ({ fileSize: item.size, footer: item.footer })), icebergTables));
   const graph = plan.graph.kind === "graph" ? plan.graph : null;
   if (graph) assertNoStreamFanOut(graph);
   const descriptor: JobDescriptor = {
     fingerprint,
     sources: objects.map(({ location, etag, size }) => ({ location, etag, size })),
-    icebergTable,
+    icebergTables,
     rowCap: plan.kind === "json" ? plan.rowCap : 0,
     byteCap: settings.jsonMaxBytes,
     kind: plan.kind,
@@ -279,12 +279,12 @@ export function readSources(env: GraphJobEnv, pinned: PinnedSource[]) {
 export function planRequest(
   request: Pick<JobRequest, "body" | "maxNodes" | "minBytesPerNode" | "hashReducers">,
   footers: { fileSize: number; footer: Uint8Array }[],
-  icebergTable: string | undefined,
+  icebergTables: readonly string[] | undefined,
 ): JobPlanRequest {
   return {
     body: request.body,
     footers,
-    icebergTable,
+    icebergTables,
     maxNodes: request.maxNodes,
     minBytesPerNode: request.minBytesPerNode,
     hashReducers: request.hashReducers,
@@ -310,7 +310,7 @@ export async function planNext(ctx: GraphJobContext, prepared: Prepared, steps: 
   const job = parseJobRequest(stepBody, jobLimits(ctx.env));
   if (job.kind === "invalid") throw new Error(`stored job request is invalid: ${job.error}`);
   const footers = await pinnedFooters(ctx.env, prepared.descriptor.sources);
-  const plan = planJob(await ctx.wasm.load(), planRequest(job.request, footers, prepared.descriptor.icebergTable), steps);
+  const plan = planJob(await ctx.wasm.load(), planRequest(job.request, footers, prepared.descriptor.icebergTables), steps);
   if (plan.kind !== prepared.plan.kind) throw new Error(`a ${prepared.plan.kind} job planned a ${plan.kind} graph`);
   if (plan.kind === "model") throw new Error("a model runs no steps");
   if (plan.graph.kind === "graph") assertNoStreamFanOut(plan.graph);

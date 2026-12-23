@@ -69,16 +69,16 @@ fn a_rewrite_names_groups_the_pattern_has() {
     assert!(Replace::new("(?s)a", "").is_ok());
 }
 
-/// RE2 reads `\w`, `\d`, `\s` and `\b` as ASCII, where `regex-automata` with Unicode's
-/// classes would read them as Unicode (`\w` on `é`): built without them, it refuses each.
+/// RE2 reads `\b` as ASCII's, where `regex-automata` with Unicode's classes would read it as
+/// Unicode: built without them, it refuses it.
 #[test]
-fn perl_classes_are_refused_rather_than_read_as_unicode() {
-    for pattern in [r"\w", r"\d", r"\s", r"\b", r"\W", r"a\B"] {
+fn word_boundaries_are_refused_rather_than_read_as_unicode() {
+    for pattern in [r"\b", r"a\B"] {
         assert!(Replace::new(pattern, "").is_err(), "accepted {pattern}");
     }
-    // Their ASCII spellings run, as RE2's do.
     assert_eq!(replaced_text("[[:word:]]", "X", "éa"), "éX");
-    assert_eq!(replaced_text("[0-9]", "X", "٣3"), "٣X");
+    assert_eq!(replaced_text(r"\w", "X", "éa"), "éX");
+    assert_eq!(replaced_text(r"\d", "X", "٣3"), "٣X");
 }
 
 /// `.` and a negated class match a codepoint, as in RE2, never part of one.
@@ -135,8 +135,37 @@ fn a_regex_finds_a_match_in_short_and_long_values() {
         );
     }
     assert!(Regex::new("[а-я]+").unwrap().is_match("фильм".as_bytes()));
-    assert!(Regex::new(r"\d").is_err() && parses(r"\d") && parses(r"\pL"));
+    assert!(Regex::new(r"\b").is_err() && parses(r"\b") && parses(r"\pL"));
     assert!(!parses("google(") && !parses("a{2,1}") && !parses("*"));
+}
+
+/// `\d`, `\w` and `\s` are ASCII's, as RE2 reads them, alone, negated and in a bracketed class;
+/// an escaped backslash before the letter is no class, and a range to one is no expression.
+#[test]
+fn perl_classes_are_ascii() {
+    let cases = [
+        (r"^\d+$", "2013", true),
+        (r"^\d$", "\u{663}", false),
+        (r"^\D$", "\u{663}", true),
+        (r"^\w+$", "aZ_9", true),
+        (r"^\w$", "ж", false),
+        (r"^\W$", "ж", true),
+        (r"^\s+$", "\t\n\u{c}\r ", true),
+        (r"^\s$", "\u{b}", false),
+        (r"^\s$", "\u{a0}", false),
+        (r"^\S$", "\u{a0}", true),
+        (r"^[\d.-]+$", "1.2-3", true),
+        (r"^[^\d\s]+$", "ab", true),
+        (r"^[^\d\s]+$", "a 1", false),
+        (r"^[\D]$", "7", false),
+        (r"^\\d$", r"\d", true),
+        (r"^\\d$", "7", false),
+    ];
+    for (pattern, value, expected) in cases {
+        let found = Regex::new(pattern).unwrap().is_match(value.as_bytes());
+        assert_eq!(found, expected, "{pattern} in {value:?}");
+    }
+    assert!(Regex::new(r"[!-\d]").is_err());
 }
 
 /// A pattern ending in `.*$` matches as the same pattern ending in `.*?$` does, through which

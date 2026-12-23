@@ -31,7 +31,7 @@ Each request to `/jobs` starts a job. A small job answers at once, as here. A lo
 
 | Field | Meaning |
 |---|---|
-| `sources` | The table's name, and the files it is made of |
+| `sources` | Each table's name, and the files it is made of |
 | `sql` | The query. [Queries](queries.md) shows what it may hold |
 | `output` | `{ "format": "json" }`, or [a Parquet output](transform.md) |
 | `jobId` | Your own name for the job: up to 64 letters, digits, `_` and `-`. Without it, WCOL makes one up |
@@ -39,7 +39,7 @@ Each request to `/jobs` starts a job. A small job answers at once, as here. A lo
 
 There are a few [settings](#tuning) too. Most jobs do not need them.
 
-A job reads one table. Its source is one of these:
+A job reads one table or several. `CREATE MODEL`, and a Parquet output without `sql`, take one. A table's source is one of these:
 
 - `{ "bucket": "output", "key": "hits.parquet" }` is one file. `output` is always the bucket's name here: it stands for the R2 bucket that you deployed with.
 - `{ "bucket": "output", "keys": ["a.parquet", "b.parquet"] }` is several files with the same columns, read as one table. List each file. There are no wildcards.

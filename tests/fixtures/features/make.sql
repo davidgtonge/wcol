@@ -40,3 +40,27 @@ COPY (SELECT *, ResolutionWidth / 7.0 AS ratio FROM slice) TO 'codec_v2.parquet'
 COPY (SELECT UserID, DATE '2013-06-20' + CAST((WatchID // 7) % 45 AS INTEGER) AS EventDate, IsMobile
   FROM read_parquet('../../../data/hits_subset_500k.parquet') WHERE WatchID % 20 = 0
   ORDER BY EventDate, UserID) TO 'days.parquet' (FORMAT parquet);
+-- Tables of their own schemas, for queries of several (the MT cases): people, and their visits in
+-- two files, some of no person and one of nobody known; both have an `id` and a `day`.
+COPY (SELECT i::BIGINT AS id, 'person ' || i AS name, ['Oslo', 'Rome', NULL, 'Lima'][i % 4 + 1] AS city,
+             DATE '2020-01-01' + i::INTEGER AS day, i / 4.0::DOUBLE AS score
+      FROM range(40) t(i)) TO 'people.parquet' (FORMAT parquet);
+CREATE TABLE visits AS SELECT i::INTEGER AS id, CASE WHEN i % 11 = 0 THEN NULL ELSE (i * 7) % 45 END::BIGINT AS person,
+             DATE '2020-01-01' + (i % 60)::INTEGER AS day, (i % 9)::INTEGER AS pages, (i * 1.25)::DECIMAL(10,2) AS price
+      FROM range(300) t(i);
+COPY (FROM visits WHERE id < 170 ORDER BY id) TO 'visits_1.parquet' (FORMAT parquet);
+COPY (FROM visits WHERE id >= 170 ORDER BY id) TO 'visits_2.parquet' (FORMAT parquet);
+COPY (SELECT * FROM (VALUES ('Oslo', 'Norway'), ('Rome', 'Italy'), ('Paris', 'France')) t(city, country))
+  TO 'cities.parquet' (FORMAT parquet);
+
+-- DECIMALs of 32 and 64 bits and of four scales, some NULL, beside a DOUBLE and an INTEGER.
+COPY (
+  SELECT i AS id, i % 5 AS g,
+    CASE WHEN i % 11 = 0 THEN NULL ELSE ((i * 7919 % 20011 - 10005) / 100)::DECIMAL(9, 2) END AS s,
+    CASE WHEN i % 13 = 0 THEN NULL ELSE ((i * 104729 % 2000003 - 1000001) / 100)::DECIMAL(15, 2) END AS m,
+    ((i * 31 % 1000) / 10000)::DECIMAL(15, 4) AS r,
+    (i * 65537 % 2000003 - 1000001)::DECIMAL(9, 0) AS w,
+    ((i * 15485863 % 32452843 - 16226421) * 250000000)::DECIMAL(18, 2) AS big,
+    (i * 37 % 101) / 8 AS x, (i * 53 % 211)::INTEGER AS n
+  FROM range(150) t(i)
+) TO 'tests/fixtures/features/decimals.parquet' (FORMAT parquet, COMPRESSION snappy);

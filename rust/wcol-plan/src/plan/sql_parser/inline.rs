@@ -35,6 +35,12 @@ pub enum Value {
         text: String,
         negative: bool,
     },
+    /// A DECIMAL: its magnitude's digits, `scale` of them after the point, and its sign.
+    Decimal {
+        text: String,
+        scale: u8,
+        negative: bool,
+    },
     Text(String),
     /// A day, as `YYYY-MM-DD`.
     Date(String),
@@ -46,17 +52,36 @@ impl Value {
     pub fn float(value: f64, number: NumberKind) -> Option<Self> {
         let text = match number {
             NumberKind::Integer | NumberKind::Double => format!("{:e}", value.abs()),
-            NumberKind::Decimal | NumberKind::Nearest | NumberKind::Near => value.abs().to_string(),
+            NumberKind::Scaled | NumberKind::Decimal | NumberKind::Nearest | NumberKind::Near => {
+                value.abs().to_string()
+            }
         };
         let negative = value.is_sign_negative();
         value.is_finite().then_some(Self::Float { text, negative })
+    }
+
+    /// The DECIMAL of `units` of 10^-`scale`.
+    pub fn decimal(units: i128, scale: u8) -> Self {
+        let places = usize::from(scale);
+        let digits = format!("{:0>1$}", units.unsigned_abs(), places + 1);
+        let (whole, fraction) = digits.split_at(digits.len() - places);
+        let text = match places {
+            0 => format!("{whole}."),
+            _ => format!("{whole}.{fraction}"),
+        };
+        Self::Decimal {
+            text,
+            scale,
+            negative: units < 0,
+        }
     }
 
     /// The literal the parser reads for it.
     pub(super) fn expr(&self) -> Expr<'_> {
         match self {
             Self::Int(value) => Expr::Int(*value),
-            Self::Float { text, negative } => match negative {
+            Self::Float { text, negative } | Self::Decimal { text, negative, .. } => match negative
+            {
                 false => Expr::Number(text),
                 true => Expr::Binary {
                     op: BinOp::Sub,
@@ -151,7 +176,7 @@ pub fn subquery<'a>(
     };
     // IN reads a set: a query of one column's rows, none grouped or cut, gives each value once,
     // grouped by it as `lower` groups a DISTINCT.
-    let one_column = matches!(query.select.as_slice(), [item] if !matches!(item.expr, Expr::Star));
+    let one_column = matches!(query.select.as_slice(), [item] if !item.expr.is_star());
     if nesting == Nesting::Listed && one_column && merges(&query) {
         query.group_by = vec![query.select[0].expr.clone()];
         query.order_by.clear();
@@ -422,7 +447,7 @@ fn merges(query: &Query<'_>) -> bool {
 /// NULL in a row of no match, where the same expression of that row's NULLs may not be: a
 /// constant, a COALESCE. So its reader reads it from a step's table.
 fn computes(query: &Query<'_>) -> bool {
-    let plain = |item: &SelectItem<'_>| matches!(item.expr, Expr::Star | Expr::Ident(_));
+    let plain = |item: &SelectItem<'_>| item.expr.is_star() || matches!(item.expr, Expr::Ident(_));
     !query.select.iter().all(plain)
 }
 
@@ -453,10 +478,7 @@ fn merged<'a>(
     let written = renamed(&query, written, columns)?;
     Ok(Nested {
         names: written.iter().map(SelectItem::name).collect(),
-        star: query
-            .select
-            .iter()
-            .position(|item| matches!(item.expr, Expr::Star)),
+        star: query.select.iter().position(|item| item.expr.is_star()),
         query,
         written,
     })
@@ -468,10 +490,7 @@ fn renamed<'a>(
     written: Vec<SelectItem<'a>>,
     columns: &[Ident<'a>],
 ) -> Result<Vec<SelectItem<'a>>, PlanError> {
-    let star = query
-        .select
-        .iter()
-        .any(|item| matches!(item.expr, Expr::Star));
+    let star = query.select.iter().any(|item| item.expr.is_star());
     if star && !columns.is_empty() {
         return Err(PlanError::Unsupported(
             "names for the columns of a query of *",

@@ -246,6 +246,7 @@ impl<'a> Groups<'_, 'a> {
                 .map(|(item, order)| OrderItem {
                     expr: expr(item),
                     desc: order.desc,
+                    nulls_first: order.nulls_first,
                 })
                 .collect()
         })

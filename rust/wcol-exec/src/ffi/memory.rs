@@ -5,7 +5,7 @@
 //!
 //! Every export shares one contract: each `(ptr, len)` pair names `len` valid bytes in Wasm
 //! memory, a pointer passed to `wcs_dealloc` came from `wcs_alloc` with the same length, a
-//! handle pointer is null or live (not yet closed), and the host is single-threaded and never
+//! handle is null or live (not yet closed), and the host is single-threaded and never
 //! calls in re-entrantly.
 
 // The shared contract above covers each `unsafe extern "C"` export.
@@ -15,6 +15,7 @@ use std::alloc::{alloc, dealloc, handle_alloc_error, Layout};
 
 use std::cell::RefCell;
 use std::ptr;
+use std::slice;
 
 use wcol_data::error::{ErrorClass, WcolError};
 
@@ -26,6 +27,7 @@ pub extern "C" fn wcs_alloc(len: u32) -> *mut u8 {
     let layout = Layout::from_size_align(len as usize, 1).unwrap();
     // Hosts write through the pointer without checking it: out of memory must trap here,
     // not hand back null.
+    // SAFETY: `len` is not 0.
     let p = unsafe { alloc(layout) };
     if p.is_null() {
         handle_alloc_error(layout);
@@ -39,18 +41,33 @@ pub unsafe extern "C" fn wcs_dealloc(p: *mut u8, len: u32) {
         return;
     }
     let layout = Layout::from_size_align(len as usize, 1).unwrap();
-    dealloc(p, layout);
+    // SAFETY: `p` came from `wcs_alloc(len)`, which allocates with this layout.
+    unsafe { dealloc(p, layout) };
+}
+
+/// The `len` bytes the host lends at `ptr`, or `None` for a null address with a length.
+///
+/// # Safety
+///
+/// `ptr` is null, or names `len` bytes that stay valid and unwritten while the slice is held.
+pub unsafe fn bytes_at<'a>(ptr: *const u8, len: u32) -> Option<&'a [u8]> {
+    match (len, ptr.is_null()) {
+        (0, _) => Some(&[]),
+        (_, true) => None,
+        // SAFETY: the caller's promise.
+        (_, false) => Some(unsafe { slice::from_raw_parts(ptr, len as usize) }),
+    }
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn wcs_last_error_ptr() -> *const u8 {
+pub extern "C" fn wcs_last_error_ptr() -> *const u8 {
     last_error_bytes()
         .map(|(ptr, _)| ptr)
         .unwrap_or(ptr::null())
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn wcs_last_error_len() -> u32 {
+pub extern "C" fn wcs_last_error_len() -> u32 {
     last_error_bytes().map(|(_, len)| len).unwrap_or(0)
 }
 
@@ -111,9 +128,8 @@ impl FfiSymbol {
     }
 }
 
+// SAFETY: the pointer is never read.
 unsafe impl Sync for FfiSymbol {}
-
-unsafe impl Send for FfiSymbol {}
 
 /// Node and coordinator cdylib exports: allocation and the last error. The stream pool's are
 /// `crate::ffi::pool::STREAM_POOL_FFI`.

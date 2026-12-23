@@ -5,7 +5,7 @@
  * a job names a catalog, never a URL, a token or a bucket of its own.
  */
 import { createLimiter } from "../../../src/runtime/concurrency.ts";
-import { type IcebergName, type IcebergRead, type JobSourceLocation, readIcebergTable } from "../../../src/runtime/coordinator/plan-dispatch.ts";
+import { type IcebergName, type IcebergRead, type JobSource, type JobSourceLocation, readIcebergTable } from "../../../src/runtime/coordinator/plan-dispatch.ts";
 import { WcolError } from "../../../src/runtime/error-class.ts";
 import type { WcolStreamWasm } from "../../../src/runtime/host/wasm-stream.ts";
 import { sourceBucket } from "../node/node.ts";
@@ -87,11 +87,10 @@ async function metadataLocation(catalog: IcebergCatalog, token: string, name: Ic
 }
 
 /**
- * Table `name` as of its current snapshot (`table`, the planner's own text) and its data files
- * that a job of `body` reads.
- * They are read once per job: what follows plans and runs from these.
+ * Table `name`, number `at` of those of a job of `body`, as of its current snapshot (`table`, the
+ * planner's own text) and its data files that the job reads.
  */
-export async function icebergTable(env: GraphJobEnv, wasm: WcolStreamWasm, body: string, name: IcebergName): Promise<{ table: string; sources: JobSourceLocation[] }> {
+async function icebergTable(env: GraphJobEnv, wasm: WcolStreamWasm, body: string, name: IcebergName, at: number): Promise<{ table: string; sources: JobSourceLocation[] }> {
   const catalog = icebergCatalog(env, name.catalog);
   const secret = `WCOL_ICEBERG_TOKEN_${name.catalog.toUpperCase()}`;
   const token = (env as Readonly<Record<string, unknown>>)[secret];
@@ -115,8 +114,33 @@ export async function icebergTable(env: GraphJobEnv, wasm: WcolStreamWasm, body:
 
   const metadata: Uint8Array[] = [await read({ path: await metadataLocation(catalog, token, name) })];
   for (;;) {
-    const table = readIcebergTable(wasm, body, metadata);
+    const table = readIcebergTable(wasm, body, at, metadata);
     if ("table" in table) return { table: table.table, sources: table.files.map((path) => fileLocation(catalog, path)) };
     metadata.push(...(await Promise.all(table.read.map(read))));
   }
+}
+
+/**
+ * A job's sources with each Iceberg table's data files in its place, and those tables, in order.
+ * They are found once per job: what follows plans and runs from these.
+ */
+export async function withIcebergFiles(
+  env: GraphJobEnv,
+  wasm: WcolStreamWasm,
+  body: string,
+  sources: readonly JobSource[],
+): Promise<{ sources: JobSourceLocation[]; tables: string[] }> {
+  const found: JobSourceLocation[] = [];
+  const tables: string[] = [];
+  // One at a time: each may hold METADATA_MAX_BYTES.
+  for (const source of sources) {
+    if (!("iceberg" in source)) {
+      found.push(source);
+      continue;
+    }
+    const { table, sources: files } = await icebergTable(env, wasm, body, source.iceberg, tables.length);
+    tables.push(table);
+    for (const file of files) found.push(file);
+  }
+  return { sources: found, tables };
 }

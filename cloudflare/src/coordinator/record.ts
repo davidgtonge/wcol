@@ -185,8 +185,8 @@ export type PinnedSource = { location: JobSourceLocation; etag: string; size: nu
 export type JobDescriptor = {
   fingerprint: string;
   sources: PinnedSource[];
-  /** The Iceberg table whose data files the sources are, in the planner's own text. */
-  icebergTable?: string;
+  /** The Iceberg tables whose data files are among the sources, in the planner's own text. */
+  icebergTables?: readonly string[];
   rowCap: number;
   byteCap: number;
   bucket?: string;

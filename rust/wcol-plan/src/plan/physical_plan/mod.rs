@@ -174,7 +174,7 @@ pub fn lower_to_physical(
 
     check(logical)?;
     // An export writes files, which only tasks do.
-    let answer = match config.parquet_row_group_rows {
+    let answer = match config.parquet {
         None => metadata_answer(logical, metadata)?,
         Some(_) => None,
     };

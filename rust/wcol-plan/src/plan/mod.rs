@@ -29,7 +29,7 @@ mod union_table;
 pub use execution_graph::{
     ExecutionPlan, ExecutionTask, RootOutputKind, SlotId, TaskProgram, COORDINATOR_SLOT,
 };
-pub use parquet_concat::concat_program_from_footers;
+pub use parquet_concat::{chunk_stats, concat_program, concat_program_from_footers};
 pub use physical_plan::{
     lower_to_physical, CrossSlot, Exchange, HashKeys, KeyHash, Merge, ParquetMetadataCatalog,
     Partitioning, Payload, PhysicalPlannerConfig, ScanPlan, Shape, Sink, Tables, WcolPhysicalPlan,

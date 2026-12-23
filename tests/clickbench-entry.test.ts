@@ -1,7 +1,7 @@
 /**
  * The dry run's copy of ClickBench's result parser and score (`scripts/clickbench-entry/clickbench.ts`),
  * on logs laid out as ClickBench's driver and cloud-init write them, and the randomized benchmark's
- * `query` (`clickbench/wcol/random`) around a stand-in for native_run.
+ * `query` (`clickbench/wcol/random`) around a stand-in for wcol.
  */
 import { strict as assert } from "node:assert";
 import { spawnSync } from "node:child_process";
@@ -78,12 +78,12 @@ describe("ClickBench's score", () => {
 });
 
 describe("the randomized benchmark's query", () => {
-  /** The script on `sql` with `nativeRun` as its native_run, for `workers` at once if the harness says. */
-  const run = (nativeRun: string, sql: string, workers?: string) => {
+  /** The script on `sql` with `program` as its `wcol`, for `workers` at once if the harness says. */
+  const run = (program: string, sql: string, workers?: string) => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "wcol-random-query-"));
     try {
       fs.copyFileSync("clickbench/wcol/random/query", path.join(dir, "query"));
-      fs.writeFileSync(path.join(dir, "native_run"), `#!/bin/bash\n${nativeRun}\n`, { mode: 0o755 });
+      fs.writeFileSync(path.join(dir, "wcol"), `#!/bin/bash\n${program}\n`, { mode: 0o755 });
       const { RANDOM_PARALLEL_QUERIES: _, ...env } = process.env;
       const ran = spawnSync("./query", {
         cwd: dir,
@@ -109,7 +109,7 @@ describe("the randomized benchmark's query", () => {
     assert.match(run(echo, sql).stdout, /--share\n4\n/);
   });
 
-  it("fails with native_run's own error and status, and no time", () => {
+  it("fails with wcol's own error and status, and no time", () => {
     const { status, stdout, stderr } = run("echo 'no such column' >&2; exit 3", "SELECT x FROM hits");
     assert.deepEqual([status, stdout, stderr], [3, "", "no such column\n"]);
   });

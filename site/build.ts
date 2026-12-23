@@ -12,6 +12,7 @@ import { docsPages } from "./docs.ts";
 import { home } from "./home.ts";
 import { howItWorks, page, playground } from "./pages.ts";
 import { latestRun, readGrid } from "./results.ts";
+import { security } from "./security.ts";
 import { walkthroughs } from "./walkthroughs/index.ts";
 import { record } from "./walkthroughs/record.ts";
 
@@ -55,6 +56,7 @@ write("how-it-works/index.html", page("/how-it-works/", "How it works", howItWor
 for (const { route, title, body } of walkthroughs(await record(fs.readFileSync(path.join(ROOT, SAMPLE))))) write(`${route.slice(1)}index.html`, page("/how-it-works/", title, body));
 write("benchmarks/index.html", page("/benchmarks/", "Benchmarks", benchmarks(run, grid)));
 for (const { route, title, body } of docsPages()) write(`${route.slice(1)}index.html`, page("/docs/", title, body));
+write("security/index.html", page("/security/", "Security", security()));
 
 fs.cpSync(APP, path.join(DIST, "playground"), { recursive: true });
 write("playground/index.html", playground(fs.readFileSync(path.join(APP, "index.html"), "utf8")));

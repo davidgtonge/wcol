@@ -1,4 +1,5 @@
 use super::*;
+use wcol_exec::tasks::finalise::coordinator::ExportFormat;
 use wcol_predicate::CmpOp;
 
 mod exchange;
@@ -276,7 +277,7 @@ pub(super) fn hash(plan: &ScanPlan) -> Option<(HashKeys, u32)> {
 
 pub(super) fn export_config(partitioned: bool) -> PhysicalPlannerConfig {
     PhysicalPlannerConfig {
-        parquet_row_group_rows: Some(1024),
+        parquet: Some(ExportFormat::plain(1024)),
         partition_columns: if partitioned { vec![0] } else { Vec::new() },
         ..PhysicalPlannerConfig::default()
     }

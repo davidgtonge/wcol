@@ -1,0 +1,507 @@
+//! Arithmetic of DECIMALs by their digits, as DuckDB computes them. A DECIMAL is held as an
+//! integer counting units of 10^-scale: two are added, compared or divided for a remainder in the
+//! smaller of their units, and multiplied as they are, their scales added. An integer is one of
+//! scale 0, and a literal written with a point one of its own digits. Divided, or beside a
+//! DOUBLE, a DECIMAL is the double nearest it. A row's result past 64 bits, or a group's past
+//! 128, fails the query.
+
+use super::{exact_number, fold, group_operand, Columns, OutputSource, PlanError, TYPED};
+use crate::plan::logical::Aggregate;
+use crate::plan::sql_parser::Expr;
+use wcol_data::catalog::ColumnKind;
+use wcol_exec::program::compute::{ArithOp, CastTo, ColumnExpr, Type, Value};
+use wcol_exec::program::types::{AggExpr, AggKind, Apply, GroupValue, Operand, ValueOp};
+use wcol_exec::tasks::finalise::json::Print;
+
+const PAST: PlanError =
+    PlanError::Unsupported("a DECIMAL of more than 18 digits after its point, or past 64 bits");
+
+/// Why a DECIMAL is not rounded: no kernel rounds an integer by its digits.
+pub(super) const ROUNDED: &str =
+    "ROUND of a DECIMAL to fewer places than it has: write ROUND(CAST(x AS DOUBLE), 1)";
+
+/// The most digits after its point a DECIMAL of 64 bits has.
+const MAX_SCALE: u8 = 18;
+
+/// 10^`scale`.
+fn units(scale: u8) -> Result<i64, PlanError> {
+    10i64.checked_pow(scale.into()).ok_or(PAST)
+}
+
+/// `expr` as DuckDB reads a number beside a DECIMAL, its units and their scale: an integer or a
+/// number written with a point, or arithmetic of them; not one with an exponent, a DOUBLE.
+pub(super) fn literal(expr: &Expr<'_>) -> Option<(i64, u8)> {
+    if fold::is_double(expr) {
+        return None;
+    }
+    let exact = exact_number(expr)?;
+    let scale = u8::try_from(exact.frac).ok().filter(|&s| s <= MAX_SCALE)?;
+    Some((i64::try_from(exact.digits).ok()?, scale))
+}
+
+/// The scale of a result of `op` on DECIMALs of `scales`, and the scale each is brought to first.
+fn result_scale(multiplies: bool, [left, right]: [u8; 2]) -> Result<(u8, [u8; 2]), PlanError> {
+    let (scale, operands) = match multiplies {
+        true => (left + right, [left, right]),
+        false => (left.max(right), [left.max(right); 2]),
+    };
+    (scale <= MAX_SCALE)
+        .then_some((scale, operands))
+        .ok_or(PAST)
+}
+
+/// Columns, and the scale of each where one is a DECIMAL.
+type Scaled<Ids, Scales> = (Ids, Option<Scales>);
+
+impl Columns<'_, '_> {
+    /// The scale of column `id` if it is a DECIMAL.
+    pub(super) fn scale(&self, id: u32) -> Option<u8> {
+        match self.print(id) {
+            Print::Decimal { scale } => Some(scale),
+            _ => None,
+        }
+    }
+
+    /// The column of a number that arithmetic reads: an integer, a float or a DECIMAL.
+    pub(super) fn operand(&mut self, expr: &Expr<'_>) -> Result<u32, PlanError> {
+        let id = self.resolve(expr)?;
+        match (self.kind(id), self.scale(id)) {
+            (Some(ColumnKind::Number), Some(_)) => Ok(id),
+            _ => self.number(expr),
+        }
+    }
+
+    /// `left op right`.
+    pub(super) fn arithmetic(
+        &mut self,
+        op: ArithOp,
+        left: &Expr<'_>,
+        right: &Expr<'_>,
+    ) -> Result<u32, PlanError> {
+        let ([left, right], scales) = self.pair(left, right, Self::operand)?;
+        let Some(scales) = scales else {
+            let float = [left, right]
+                .iter()
+                .any(|&id| self.ty(id) == Some(Type::Float));
+            // DuckDB's `/` gives a float, of integers too.
+            let of = match op == ArithOp::Div || float {
+                true => Type::Float,
+                false => Type::Int,
+            };
+            return self.add(ColumnExpr::Arith {
+                op,
+                left,
+                right,
+                of,
+            });
+        };
+        if let (false, [Some(a), Some(b)]) = (op == ArithOp::Div, scales) {
+            let (scale, [to_a, to_b]) = result_scale(op == ArithOp::Mul, [a, b])?;
+            let left = self.rescaled(left, a, to_a)?;
+            let right = self.rescaled(right, b, to_b)?;
+            return self.integers(op, left, right, scale);
+        }
+        let (left, right) = (self.float(left)?, self.float(right)?);
+        self.add(ColumnExpr::Arith {
+            op,
+            left,
+            right,
+            of: Type::Float,
+        })
+    }
+
+    /// The columns of `left` and `right`, each resolved by `resolve`, and their scales where
+    /// either is a DECIMAL: `None` of a float. A literal beside a DECIMAL is its digits.
+    fn pair(
+        &mut self,
+        left: &Expr<'_>,
+        right: &Expr<'_>,
+        resolve: impl Fn(&mut Self, &Expr<'_>) -> Result<u32, PlanError>,
+    ) -> Result<Scaled<[u32; 2], [Option<u8>; 2]>, PlanError> {
+        let (ids, scales) = self.beside(&[left, right], resolve)?;
+        let scales = scales.map(|scales| [scales[0], scales[1]]);
+        Ok(([ids[0], ids[1]], scales))
+    }
+
+    /// [`Self::pair`] of any number of values.
+    pub(super) fn beside(
+        &mut self,
+        exprs: &[&Expr<'_>],
+        resolve: impl Fn(&mut Self, &Expr<'_>) -> Result<u32, PlanError>,
+    ) -> Result<Scaled<Vec<u32>, Vec<Option<u8>>>, PlanError> {
+        // A literal is a column of what it is beside, so it is resolved last.
+        let mut ids = Vec::with_capacity(exprs.len());
+        for expr in exprs {
+            ids.push(match literal(expr) {
+                Some(_) => None,
+                None => Some(resolve(self, expr)?),
+            });
+        }
+        let decimal = ids.iter().flatten().any(|&id| self.scale(id).is_some());
+        let (mut columns, mut scales) = (Vec::new(), Vec::new());
+        for (expr, id) in exprs.iter().zip(ids) {
+            let (id, scale) = match (id, literal(expr)) {
+                (None, Some((value, scale))) if decimal => (
+                    self.add(ColumnExpr::Constant(Value::Int(value)))?,
+                    Some(scale),
+                ),
+                (id, _) => {
+                    let id = id.map_or_else(|| resolve(self, expr), Ok)?;
+                    let integer = (self.ty(id) == Some(Type::Int)).then_some(0);
+                    (id, self.scale(id).or(integer))
+                }
+            };
+            columns.push(id);
+            scales.push(scale);
+        }
+        Ok((columns, decimal.then_some(scales)))
+    }
+
+    /// `left op right` of integers in units of 10^-`scale`, computed in 64 bits.
+    pub(super) fn integers(
+        &mut self,
+        op: ArithOp,
+        left: u32,
+        right: u32,
+        scale: u8,
+    ) -> Result<u32, PlanError> {
+        // Two of 32 bits are computed in 32, but a DECIMAL's digits do not end there.
+        let left = match self.narrow(left) && self.narrow(right) {
+            true => self.add(ColumnExpr::Cast {
+                column: left,
+                to: CastTo::Int64,
+            })?,
+            false => left,
+        };
+        let expr = ColumnExpr::Arith {
+            op,
+            left,
+            right,
+            of: Type::Int,
+        };
+        self.add_scaled(expr, Some(scale))
+    }
+
+    /// Whether the scan computes column `id` in 32 bits: a table's INT32, or a constant it holds.
+    fn narrow(&self, id: u32) -> bool {
+        match self.table.get(id as usize) {
+            Some(column) => column.narrow,
+            None => self
+                .constant(id)
+                .is_some_and(|value| i32::try_from(value).is_ok()),
+        }
+    }
+
+    /// The integer column `id` is on every row, if it is a constant.
+    pub(super) fn constant(&self, id: u32) -> Option<i64> {
+        match self.expr(id)? {
+            ColumnExpr::Constant(Value::Int(value)) => Some(*value),
+            _ => None,
+        }
+    }
+
+    /// Integers in units of 10^-`from` in units of 10^-`to`, no larger.
+    pub(super) fn rescaled(&mut self, id: u32, from: u8, to: u8) -> Result<u32, PlanError> {
+        if from == to {
+            return Ok(id);
+        }
+        let by = units(to - from)?;
+        if let Some(value) = self.constant(id) {
+            let value = value.checked_mul(by).ok_or(PAST)?;
+            return self.add(ColumnExpr::Constant(Value::Int(value)));
+        }
+        let by = self.add(ColumnExpr::Constant(Value::Int(by)))?;
+        self.integers(ArithOp::Mul, id, by, to)
+    }
+
+    /// Number `id` as a double.
+    pub(super) fn float(&mut self, id: u32) -> Result<u32, PlanError> {
+        match self.scale(id) {
+            None => self.as_type(id, Type::Float),
+            Some(0) => self.add(ColumnExpr::Cast {
+                column: id,
+                to: CastTo::Float,
+            }),
+            Some(scale) => {
+                let right = self.add(ColumnExpr::Constant(Value::Int(units(scale)?)))?;
+                self.add(ColumnExpr::Arith {
+                    op: ArithOp::Div,
+                    left: id,
+                    right,
+                    of: Type::Float,
+                })
+            }
+        }
+    }
+
+    /// `exprs` as columns of one type, as DuckDB casts a `CASE`'s values, and that type: DECIMALs
+    /// among them in the smallest of their units, or floats beside one.
+    pub(super) fn alike(&mut self, exprs: &[&Expr<'_>]) -> Result<(Vec<u32>, Type), PlanError> {
+        let (mut ids, scales) = self.beside(exprs, Self::resolve)?;
+        let Some(scales) = scales else {
+            let of = self.common_type(&ids)?;
+            for id in &mut ids {
+                *id = self.as_type(*id, of)?;
+            }
+            return Ok((ids, of));
+        };
+        let floats = (ids.iter().zip(&scales))
+            .any(|(&id, scale)| scale.is_none() && self.ty(id) == Some(Type::Float));
+        let typed = (ids.iter().zip(&scales))
+            .any(|(&id, scale)| scale.is_none() && self.ty(id) != Some(Type::Float));
+        if typed {
+            return Err(PlanError::Unsupported(TYPED));
+        }
+        let to = scales.iter().flatten().copied().max().unwrap_or(0);
+        for (id, scale) in ids.iter_mut().zip(scales) {
+            *id = match (floats, scale) {
+                (false, Some(scale)) => self.printed(*id, scale, to)?,
+                _ => self.float(*id)?,
+            };
+        }
+        Ok((ids, if floats { Type::Float } else { Type::Int }))
+    }
+
+    /// [`Self::rescaled`], a column that prints as the DECIMAL it is.
+    fn printed(&mut self, id: u32, from: u8, to: u8) -> Result<u32, PlanError> {
+        let id = self.rescaled(id, from, to)?;
+        match (self.scale(id), self.constant(id)) {
+            (Some(_), _) => Ok(id),
+            (None, Some(value)) => {
+                self.add_scaled(ColumnExpr::Constant(Value::Int(value)), Some(to))
+            }
+            (None, None) => {
+                let cast = ColumnExpr::Cast {
+                    column: id,
+                    to: CastTo::Int64,
+                };
+                self.add_scaled(cast, Some(to))
+            }
+        }
+    }
+}
+
+/// How a group's number is held.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Held {
+    /// An integer in units of 10^-scale.
+    Decimal(u8),
+    Int,
+    Float,
+}
+
+impl Held {
+    /// What `op` gives of two numbers held so, neither a DECIMAL.
+    fn result(op: ValueOp, [left, right]: [Self; 2]) -> Self {
+        match op {
+            ValueOp::Div => Self::Float,
+            ValueOp::Compare(_) | ValueOp::And | ValueOp::Or => Self::Int,
+            ValueOp::Round | ValueOp::NullIf => left,
+            ValueOp::Add | ValueOp::Sub | ValueOp::Mul | ValueOp::Coalesce => match left {
+                Self::Float => left,
+                _ => right,
+            },
+        }
+    }
+}
+
+/// An aggregate query's keys, aggregates and values as they join it.
+#[derive(Clone)]
+pub(super) struct Groups {
+    pub agg: Aggregate,
+    /// How each of `agg.computed` is held.
+    held: Vec<Held>,
+}
+
+impl Groups {
+    pub fn new() -> Self {
+        Self {
+            agg: Aggregate {
+                group_by: Vec::new(),
+                aggregates: Vec::new(),
+                computed: Vec::new(),
+                having: None,
+                keep: None,
+            },
+            held: Vec::new(),
+        }
+    }
+
+    /// `value`, held as `held`, added if new.
+    pub fn add(&mut self, value: GroupValue, held: Held) -> Operand {
+        let mut have = self.agg.computed.iter().zip(&self.held);
+        let found = have.position(|have| have == (&value, &held));
+        let at = found.unwrap_or_else(|| {
+            self.agg.computed.push(value);
+            self.held.push(held);
+            self.held.len() - 1
+        });
+        Operand::Computed(at as u32)
+    }
+
+    fn apply(&mut self, op: ValueOp, left: Operand, right: Operand, held: Held) -> Operand {
+        self.add(GroupValue::Apply(Apply { op, left, right }), held)
+    }
+
+    /// How result column `source` prints: as the column it is, or the column a SUM, MIN or MAX
+    /// aggregates, or the DECIMAL computed; any other value, or a count, plain.
+    pub fn print(&self, source: OutputSource, cols: &Columns<'_, '_>) -> Print {
+        let column = match source {
+            OutputSource::Column(id) => Some(id),
+            OutputSource::Key(at) => self.agg.group_by.get(at as usize).copied(),
+            OutputSource::Aggregate(at) => match self.agg.aggregates.get(at as usize) {
+                Some(of) if matches!(of.kind, AggKind::Sum | AggKind::Min | AggKind::Max) => {
+                    of.column
+                }
+                Some(_) => None,
+                None => match self.held.get(at as usize - self.agg.aggregates.len()) {
+                    Some(&Held::Decimal(scale)) => return Print::Decimal { scale },
+                    _ => None,
+                },
+            },
+        };
+        column.map_or(Print::Plain, |id| cols.print(id))
+    }
+
+    /// How `operand` is held. A date's or time's integer is not the value it prints, and a text
+    /// is no number: either is refused.
+    fn held(&self, operand: Operand, cols: &Columns<'_, '_>) -> Result<Held, PlanError> {
+        let column = |id: Option<u32>| {
+            let id = id.ok_or(PlanError::UnknownColumn)?;
+            match (cols.kind(id), cols.print(id), cols.ty(id)) {
+                (_, Print::Decimal { scale }, _) => Ok(Held::Decimal(scale)),
+                (Some(ColumnKind::Text), Print::Plain, _) => Err(PlanError::Unsupported(
+                    "text in an expression over aggregates",
+                )),
+                (_, Print::Plain, Some(Type::Float)) => Ok(Held::Float),
+                (_, Print::Plain, _) => Ok(Held::Int),
+                _ => Err(PlanError::Unsupported(TYPED)),
+            }
+        };
+        match operand {
+            Operand::Int(_) => Ok(Held::Int),
+            Operand::Float(_) => Ok(Held::Float),
+            Operand::Key(at) => column(self.agg.group_by.get(at as usize).copied()),
+            Operand::Computed(at) => Ok(self.held[at as usize]),
+            Operand::Aggregate(at) => match self.agg.aggregates[at as usize] {
+                AggExpr {
+                    kind: AggKind::Sum | AggKind::Min | AggKind::Max,
+                    column: id,
+                    ..
+                } => column(id),
+                AggExpr {
+                    kind: AggKind::Avg, ..
+                } => Ok(Held::Float),
+                _ => Ok(Held::Int),
+            },
+        }
+    }
+
+    /// `left op right`, each a group's number.
+    pub fn compute(
+        &mut self,
+        op: ValueOp,
+        left: &Expr<'_>,
+        right: &Expr<'_>,
+        cols: &mut Columns<'_, '_>,
+    ) -> Result<Operand, PlanError> {
+        let operands = [
+            group_operand(left, cols, self)?,
+            group_operand(right, cols, self)?,
+        ];
+        self.combine(op, operands, [literal(left), literal(right)], cols)
+    }
+
+    /// `op` of `operands`, those a query writes as numbers `literals`.
+    pub fn combine(
+        &mut self,
+        op: ValueOp,
+        [mut left, mut right]: [Operand; 2],
+        literals: [Option<(i64, u8)>; 2],
+        cols: &Columns<'_, '_>,
+    ) -> Result<Operand, PlanError> {
+        let mut both = [self.held(left, cols)?, self.held(right, cols)?];
+        if !both.iter().any(|held| matches!(held, Held::Decimal(_))) {
+            return Ok(self.apply(op, left, right, Held::result(op, both)));
+        }
+        for (at, operand) in [&mut left, &mut right].into_iter().enumerate() {
+            if let Some((value, scale)) = literals[at] {
+                (*operand, both[at]) = (Operand::Int(value), Held::Decimal(scale));
+            }
+        }
+        let scale = |held| match held {
+            Held::Decimal(scale) => Some(scale),
+            Held::Int => Some(0),
+            Held::Float => None,
+        };
+        let (false, [Some(a), Some(b)]) = (op == ValueOp::Div, both.map(scale)) else {
+            let left = self.float(left, both[0])?;
+            let right = self.float(right, both[1])?;
+            let held = Held::result(op, [Held::Float; 2]);
+            return Ok(self.apply(op, left, right, held));
+        };
+        let (scale, [to_a, to_b]) = result_scale(op == ValueOp::Mul, [a, b])?;
+        let left = self.rescaled(left, a, to_a)?;
+        let right = self.rescaled(right, b, to_b)?;
+        let held = Held::result(op, [Held::Decimal(scale); 2]);
+        Ok(self.apply(op, left, right, held))
+    }
+
+    fn rescaled(&mut self, operand: Operand, from: u8, to: u8) -> Result<Operand, PlanError> {
+        if from == to {
+            return Ok(operand);
+        }
+        let by = units(to - from)?;
+        Ok(match operand {
+            Operand::Int(value) => Operand::Int(value.checked_mul(by).ok_or(PAST)?),
+            operand => self.apply(ValueOp::Mul, operand, Operand::Int(by), Held::Decimal(to)),
+        })
+    }
+
+    /// `operand` as a double, or as the integer it is, which is one beside a double.
+    pub fn float(&mut self, operand: Operand, held: Held) -> Result<Operand, PlanError> {
+        Ok(match held {
+            Held::Decimal(scale) => {
+                let by = Operand::Int(units(scale)?);
+                self.apply(ValueOp::Div, operand, by, Held::Float)
+            }
+            Held::Int | Held::Float => operand,
+        })
+    }
+
+    /// `operand` cast to a DOUBLE.
+    pub fn cast_float(
+        &mut self,
+        operand: Operand,
+        cols: &Columns<'_, '_>,
+    ) -> Result<Operand, PlanError> {
+        match self.held(operand, cols)? {
+            held @ Held::Decimal(_) => self.float(operand, held),
+            // A number times 1.0 is the float it casts to.
+            Held::Int | Held::Float => {
+                let one = Operand::Float(1f64.to_bits());
+                Ok(self.apply(ValueOp::Mul, operand, one, Held::Float))
+            }
+        }
+    }
+
+    /// `operand` rounded to `places` after its point: a DECIMAL of no more is itself.
+    pub fn round(
+        &mut self,
+        operand: Operand,
+        places: i32,
+        cols: &Columns<'_, '_>,
+    ) -> Result<Operand, PlanError> {
+        match self.held(operand, cols)? {
+            Held::Decimal(scale) if i32::from(scale) <= places => Ok(operand),
+            Held::Decimal(_) => Err(PlanError::Unsupported(ROUNDED)),
+            held => {
+                let places = Operand::Int(places.into());
+                Ok(self.apply(ValueOp::Round, operand, places, held))
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

@@ -21,6 +21,7 @@ use crate::testutil::{
 use crate::transport::port_budget::Slots;
 use crate::transport::stream_pool::StreamPoolSession;
 use wcol_aggregate::stream::{FrameKind, HEADER_BYTES};
+use wcol_data::catalog::Logical;
 use wcol_data::error::{ErrorClass, WcolError};
 
 use crate::kernels::sort::SORT_ROW_BYTES;
@@ -28,8 +29,7 @@ use crate::program::types::{
     AggExpr, AggKind, Apply, GroupValue, Operand, SortKey, SortTarget, ValueOp, Window,
     WindowFunction,
 };
-use crate::tasks::finalise::coordinator::CoordinatorStep;
-use crate::tasks::finalise::coordinator::ExportColumn;
+use crate::tasks::finalise::coordinator::{CoordinatorStep, ExportColumn, ExportFormat};
 use crate::transport::spill::{GrowPlan, Room, RunParts, RUN_PART_BYTES};
 use wcol_data::wcs::{encode_frame, FRAME_END};
 use wcol_data::{utf8_span, DictEntries, DictionaryValues, IntValues, OwnedWcolBatch, WcolColumn};
@@ -250,10 +250,10 @@ fn a_streamed_export_keeps_the_schema_types_of_columns_of_nulls() {
         optional: true,
         physical,
         type_length: 0,
-        date: false,
+        logical: Logical::None,
     };
     let parquet = CoordinatorStep::Parquet {
-        target_row_group_rows: 64,
+        format: ExportFormat::plain(64),
         columns: vec![column("URL", 6), column("RegionID", 2), column("m", 5)],
     };
     let p = FinaliseProgram {
@@ -719,10 +719,10 @@ fn parquet_query() -> (Query, CoordinatorStep) {
         optional: true,
         physical,
         type_length: 0,
-        date: false,
+        logical: Logical::None,
     };
     let parquet = CoordinatorStep::Parquet {
-        target_row_group_rows: 2,
+        format: ExportFormat::plain(2),
         columns: vec![column("RegionID", 2), column("c", 2), column("s", 5)],
     };
     (q, parquet)
@@ -761,10 +761,10 @@ fn a_streamed_shard_export_equals_its_golden() {
         optional: true,
         physical: 2,
         type_length: 0,
-        date: false,
+        logical: Logical::None,
     };
     let parquet = CoordinatorStep::Parquet {
-        target_row_group_rows: 64,
+        format: ExportFormat::plain(64),
         columns: vec![column("UserID"), column("c"), column("s")],
     };
     let batches = (0..3).map(|b| batch(300, move |r| Some((b * 300 + r) as i64)));
@@ -1157,10 +1157,10 @@ fn row_parquet_bytes_equal_their_golden() {
         optional: true,
         physical: 2,
         type_length: 0,
-        date: false,
+        logical: Logical::None,
     };
     let parquet = CoordinatorStep::Parquet {
-        target_row_group_rows: 128,
+        format: ExportFormat::plain(128),
         columns: vec![column("RegionID"), column("UserID")],
     };
     let steps = vec![CoordinatorStep::Project(vec![REGION, USER]), parquet];
@@ -1410,17 +1410,6 @@ fn window_over(column: u32, function: WindowFunction, partition: &[u32]) -> Wind
     }
 }
 
-/// A task asks for room once what it holds passes what it has: for its rows, which it spills if
-/// refused, only once what cannot spill has room.
-#[test]
-fn a_task_needs_room_first_for_what_it_cannot_spill() {
-    use super::{needs, Needs};
-    assert_eq!(needs(100, 40, 100, true), Needs::Nothing);
-    assert_eq!(needs(101, 40, 100, true), Needs::RoomOrSpill(101));
-    assert_eq!(needs(300, 101, 100, true), Needs::Room(101));
-    assert_eq!(needs(101, 40, 100, false), Needs::Room(101));
-}
-
 /// Refused room for its rows, a window's task spills them by partition and answers as it does
 /// with room for all: whether each part then fits or is split again, whatever the partition's
 /// columns, and with a rank's limit cutting each part; on a host of R2's equal parts and on one
@@ -1595,13 +1584,13 @@ fn a_row_finaliser_of_no_producers_writes_its_empty_answer() {
     };
     assert_eq!(row_tail(vec![join()], &[]), row_stream([]));
     let parquet = CoordinatorStep::Parquet {
-        target_row_group_rows: 128,
+        format: ExportFormat::plain(128),
         columns: vec![ExportColumn {
             name: "UserID".into(),
             optional: true,
             physical: 2,
             type_length: 0,
-            date: false,
+            logical: Logical::None,
         }],
     };
     let steps = vec![join(), CoordinatorStep::Project(vec![USER]), parquet];

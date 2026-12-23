@@ -10,7 +10,8 @@ use wcol_predicate::Predicate;
 
 use crate::plan::iceberg_deletes::position_rows;
 use crate::plan::iceberg_files::without_rows;
-use crate::plan::job_plan::{job_sources, take_byte_list, take_bytes};
+use crate::plan::job::TableLocation;
+use crate::plan::job_plan::{job_sources, take_byte_list, take_bytes, take_u32};
 use crate::plan::physical_plan::no_row_can_pass;
 use crate::plan::query_dispatch::plan_sql;
 
@@ -42,14 +43,17 @@ pub struct MetadataFile {
 #[derive(Clone, Debug, PartialEq)]
 pub struct IcebergTable {
     pub columns: Vec<Column>,
+    /// How many data files it has, of those the job reads.
+    pub files: usize,
     /// The deleted rows of each data file, by their index in it, ascending. Empty when the
     /// table has none.
     pub deleted: Vec<Vec<u64>>,
 }
 
 /// The table whose metadata file, then manifest list, then manifests, then files of deleted
-/// rows, in the order asked for, are `read`, as far as they were read, for a job of `sql`.
-pub fn read_table(sql: Option<&str>, read: &[&[u8]]) -> WcolResult<TableRead> {
+/// rows, in the order asked for, are `read`, as far as they were read, for a job of `sql` that
+/// calls it `name`.
+pub fn read_table(name: &str, sql: Option<&str>, read: &[&[u8]]) -> WcolResult<TableRead> {
     let Some((metadata, read)) = read.split_first() else {
         return Err("no table metadata".into());
     };
@@ -69,7 +73,7 @@ pub fn read_table(sql: Option<&str>, read: &[&[u8]]) -> WcolResult<TableRead> {
         return Err("a table's manifests were not all read".into());
     };
     let columns = wcol_iceberg::columns(&table.schema).map_err(classed)?;
-    let filter = sql.map_or_else(Vec::new, |sql| table_filter(sql, &columns));
+    let filter = sql.map_or_else(Vec::new, |sql| table_filter(name, sql, &columns));
     let mut tested = Vec::new();
     columns_tested(&filter, &mut tested);
     let tested: Vec<&Column> = (tested.iter())
@@ -117,13 +121,12 @@ pub fn read_table(sql: Option<&str>, read: &[&[u8]]) -> WcolResult<TableRead> {
     Ok(whole(&table.schema, files, &deleted))
 }
 
-/// What `sql` keeps of the rows of its table, of `columns`. Nothing is known (an empty filter) of
-/// a query that waits on another's answer or reads the table more than once, nor of one that
-/// does not plan, which planning the job then says.
-fn table_filter(sql: &str, columns: &[Column]) -> Vec<Predicate> {
+/// What `sql` keeps of the rows of table `name`, of `columns`. Nothing is known (an empty filter) of
+/// a query that waits on another's answer or reads several tables, nor of one that does not plan,
+/// which planning the job then says.
+fn table_filter(name: &str, sql: &str, columns: &[Column]) -> Vec<Predicate> {
     match plan_sql(sql, &without_rows(columns)) {
-        // A JOIN plans too, as of no table.
-        Ok((logical, _)) if !logical.table.is_empty() => logical.filter,
+        Ok((logical, _)) if logical.table == name => logical.filter,
         _ => Vec::new(),
     }
 }
@@ -178,7 +181,7 @@ fn deleted_rows(files: &TableFiles, read: &[&[u8]]) -> WcolResult<Vec<Vec<u64>>>
 }
 
 fn whole(schema: &Value, files: TableFiles, deleted: &[Vec<u64>]) -> TableRead {
-    let mut table = serde_json::json!({ "schema": schema });
+    let mut table = serde_json::json!({ "schema": schema, "files": files.data.len() });
     if deleted.iter().any(|rows| !rows.is_empty()) {
         table["deleted"] = deleted.iter().map(|rows| gaps(rows)).collect();
     }
@@ -221,21 +224,34 @@ impl IcebergTable {
                 files.map(|rows| rows_of_gaps(rows.as_str()?)).collect()
             }),
         };
+        let files = table["files"]
+            .as_u64()
+            .ok_or("a table without its count of files")?;
+        let deleted = deleted.ok_or("a table's deleted rows are not its planner's")?;
+        if !deleted.is_empty() && deleted.len() as u64 != files {
+            return Err("an Iceberg table's deleted rows are not of its files".into());
+        }
         Ok(Self {
+            files: files as usize,
             columns: wcol_iceberg::columns(&table["schema"]).map_err(classed)?,
-            deleted: deleted.ok_or("a table's deleted rows are not its planner's")?,
+            deleted,
         })
     }
 }
 
-/// [`read_table`] from host input: bytes job JSON, then the files read as a `u32` count and each
-/// one's bytes. Output: [`table_read_json`].
+/// [`read_table`] from host input: bytes job JSON, `u32` which of its Iceberg tables, then the files
+/// read as a `u32` count and each one's bytes. Output: [`table_read_json`].
 pub fn read_table_wire(input: &[u8]) -> WcolResult<String> {
     let mut cur = input;
     let body = std::str::from_utf8(take_bytes(&mut cur)?).map_err(|_| "job is not UTF-8")?;
     let (job, _) = job_sources(body)?;
+    let at = take_u32(&mut cur)? as usize;
+    let mut tables = (job.request.sources().iter())
+        .filter(|source| matches!(source.location, TableLocation::Iceberg(_)));
+    let source = tables.nth(at).ok_or("no such Iceberg table in the job")?;
     let read = take_byte_list(&mut cur)?;
-    Ok(table_read_json(&read_table(job.sql(), &read)?))
+    let read = read_table(&source.table, job.request.sql(), &read)?;
+    Ok(table_read_json(&read))
 }
 
 /// `{"read": [{"path", "offset", "length"}, ..]}`, the last two only for a part of a file, or

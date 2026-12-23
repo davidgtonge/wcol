@@ -8,7 +8,9 @@ use std::path::Path;
 use std::process::Command;
 
 use temp::TempPath;
+use wcol_data::catalog::Logical;
 use wcol_data::{DictEntries, DictionaryValues, OwnedWcolBatch, WcolColumn};
+use wcol_parquet::codec::Codec;
 use wcol_parquet::{open_plan, ParquetEncode, ParquetEncodeConfig, ParquetSinkColumn};
 
 fn encode_file(enc: &mut ParquetEncode, batches: Vec<OwnedWcolBatch>) -> Result<Vec<u8>, String> {
@@ -27,14 +29,14 @@ fn col(
     optional: bool,
     physical: i32,
     type_length: i32,
-    date: bool,
+    logical: Logical,
 ) -> ParquetSinkColumn {
     ParquetSinkColumn {
         name: name.to_string(),
         optional,
         physical,
         type_length,
-        date,
+        logical,
     }
 }
 
@@ -107,17 +109,17 @@ fn sample_batch() -> OwnedWcolBatch {
 
 fn schema() -> Vec<ParquetSinkColumn> {
     vec![
-        col("flag", true, 0, 0, false),
-        col("i32", false, 1, 0, false),
-        col("i64", false, 2, 0, false),
-        col("day", false, 1, 0, true),
-        col("f32", false, 4, 0, false),
-        col("f64", true, 5, 0, false),
-        col("text", true, 6, 0, false),
-        col("fixed", false, 7, 2, false),
-        col("dbytes", false, 6, 0, false),
-        col("di64", false, 2, 0, false),
-        col("df64", false, 5, 0, false),
+        col("flag", true, 0, 0, Logical::None),
+        col("i32", false, 1, 0, Logical::None),
+        col("i64", false, 2, 0, Logical::None),
+        col("day", false, 1, 0, Logical::Date),
+        col("f32", false, 4, 0, Logical::None),
+        col("f64", true, 5, 0, Logical::None),
+        col("text", true, 6, 0, Logical::None),
+        col("fixed", false, 7, 2, Logical::None),
+        col("dbytes", false, 6, 0, Logical::None),
+        col("di64", false, 2, 0, Logical::None),
+        col("df64", false, 5, 0, Logical::None),
     ]
 }
 
@@ -303,9 +305,17 @@ fn duckdb_column(path: &Path, name: &str, float: bool) -> Option<Vec<String>> {
 
 #[test]
 fn typed_sink_round_trips_every_physical_type() {
+    for codec in [Codec::Uncompressed, Codec::Snappy] {
+        round_trips_every_physical_type(codec);
+    }
+}
+
+fn round_trips_every_physical_type(codec: Codec) {
     let config = ParquetEncodeConfig {
         max_row_group_rows: 2,
         max_row_groups: 8,
+        codec,
+        ..ParquetEncodeConfig::default()
     };
     let mut enc = ParquetEncode::open_typed(schema(), config).unwrap();
     let bytes = encode_file(&mut enc, vec![sample_batch()]).unwrap();
@@ -334,6 +344,7 @@ fn typed_sink_round_trips_every_physical_type() {
     assert_eq!(groups.iter().filter(|group| **group == 1).count(), 11);
     assert_eq!(plan.row_groups, [2, 2]);
     for chunk in &plan.chunks {
+        assert_eq!(chunk.pages.codec, codec.code());
         let dictionary = matches!(chunk.leaf, 8..=10);
         assert_eq!(
             chunk.pages.dictionary.is_some(),
@@ -428,13 +439,90 @@ fn typed_sink_round_trips_every_physical_type() {
     }
 }
 
+/// Rows encoded as they come gather in one row group, as further pages of its columns' chunks,
+/// until it has its rows or its bytes. Dictionary ids wait for its one dictionary.
+#[test]
+fn a_row_group_gathers_the_pages_of_rows_held_apart() {
+    let path = TempPath::new("gathered.parquet");
+    let write = |batches: usize, row_group_bytes: usize| {
+        let config = ParquetEncodeConfig {
+            max_row_group_rows: 8,
+            max_row_groups: 8,
+            codec: Codec::Snappy,
+            held_bytes: 1,
+            row_group_bytes,
+        };
+        let mut enc = ParquetEncode::open_typed(schema(), config).unwrap();
+        let batches = (0..batches).map(|_| sample_batch()).collect();
+        fs::write(&path, encode_file(&mut enc, batches).unwrap()).unwrap();
+        let (_, plan) = open_plan(&path).unwrap();
+        (plan.row_groups, read_back(&path))
+    };
+    let (_, once) = write(1, 0);
+    for (row_group_bytes, row_groups) in [(1 << 20, vec![8, 4]), (0, vec![4, 4, 4])] {
+        let (groups, columns) = write(3, row_group_bytes);
+        assert_eq!(groups, row_groups);
+        for (column, once) in columns.iter().zip(&once) {
+            assert!(column.chunks(4).all(|rows| rows == &once[..]));
+            assert_eq!(column.len(), 12);
+        }
+    }
+}
+
+/// A chunk's bounds and count of NULLs are of all its pages, so that a reader skips the row group
+/// only if none of them has what it looks for.
+#[test]
+fn a_gathered_chunks_bounds_cover_all_its_pages() {
+    let schema = vec![
+        col("big", true, 2, 0, Logical::None),
+        col("small", true, 1, 0, Logical::None),
+        col("flag", true, 0, 0, Logical::None),
+        col("text", true, 6, 0, Logical::None),
+    ];
+    let config = ParquetEncodeConfig {
+        held_bytes: 1,
+        row_group_bytes: 1 << 20,
+        ..ParquetEncodeConfig::default()
+    };
+    let mut enc = ParquetEncode::open_typed(schema, config).unwrap();
+    // The middle page of each column is all NULL, and the last has both of its bounds.
+    let pages = [
+        ([5, 0, 7], [1, 0, 1]),
+        ([0; 3], [0; 3]),
+        ([-3, 4, 9], [1; 3]),
+    ];
+    let batches = pages.map(|(values, present)| {
+        let (values, present) = (values.to_vec(), present.to_vec());
+        let flags = values.iter().map(|&value| i64::from(value > 4)).collect();
+        let mut batch = OwnedWcolBatch::empty();
+        batch.push_i64_column(0, values.clone(), present.clone());
+        batch.push_i64_column(1, values, present.clone());
+        batch.push_i64_column(2, flags, present.clone());
+        batch.push_utf8_column(3, vec![0, 1, 2, 3], b"abc".to_vec(), present);
+        batch.set_row_count(3).unwrap();
+        batch
+    });
+    let path = TempPath::new("bounds.parquet");
+    fs::write(&path, encode_file(&mut enc, batches.into()).unwrap()).unwrap();
+    let (_, plan) = open_plan(&path).unwrap();
+    assert_eq!(plan.row_groups, [9]);
+    let said = |chunk: &wcol_parquet::footer_plan::Chunk| {
+        (chunk.null_count, chunk.min_i64.zip(chunk.max_i64))
+    };
+    let said: Vec<_> = plan.chunks.iter().map(said).collect();
+    let nulls = Some(4);
+    assert_eq!(said[..2], [(nulls, Some((-3, 9))); 2]);
+    assert_eq!((said[2].0, said[3]), (nulls, (nulls, None)));
+}
+
 #[test]
 fn required_null_is_rejected() {
     let mut enc = ParquetEncode::open_typed(
-        vec![col("n", false, 2, 0, false)],
+        vec![col("n", false, 2, 0, Logical::None)],
         ParquetEncodeConfig {
             max_row_group_rows: 8,
             max_row_groups: 2,
+            ..ParquetEncodeConfig::default()
         },
     )
     .unwrap();
@@ -450,8 +538,10 @@ fn a_changed_dictionary_starts_a_new_row_group() {
     let config = ParquetEncodeConfig {
         max_row_group_rows: 100,
         max_row_groups: 4,
+        ..ParquetEncodeConfig::default()
     };
-    let mut enc = ParquetEncode::open_typed(vec![col("s", false, 6, 0, false)], config).unwrap();
+    let mut enc =
+        ParquetEncode::open_typed(vec![col("s", false, 6, 0, Logical::None)], config).unwrap();
     let mut first = OwnedWcolBatch::empty();
     first.push_dict_id_column(0, vec![0], vec![1], dict_bytes(0, &[b"one"]));
     first.set_row_count(1).unwrap();
@@ -487,8 +577,10 @@ fn long_strings_cut_row_groups_by_bytes() {
     let config = ParquetEncodeConfig {
         max_row_group_rows: 65_536,
         max_row_groups: 64,
+        ..ParquetEncodeConfig::default()
     };
-    let mut enc = ParquetEncode::open_typed(vec![col("s", false, 6, 0, false)], config).unwrap();
+    let mut enc =
+        ParquetEncode::open_typed(vec![col("s", false, 6, 0, Logical::None)], config).unwrap();
     let mut offsets = vec![0u32];
     let mut bytes = Vec::new();
     for row in 0..ROWS {

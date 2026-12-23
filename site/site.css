@@ -87,9 +87,10 @@ th { color: var(--muted); font-weight: 600; }
 .features thead > tr > * { position: sticky; top: 0; background: var(--bg); }
 .features thead td { width: 40%; }
 .features [scope="rowgroup"] { padding-top: 1.4rem; color: var(--ink); font-size: 1rem; }
-.features [scope="row"] { color: var(--ink); font-weight: 400; }
-.features small { display: block; color: var(--muted); font-size: min(1em, 0.8rem); }
+:is(.features, .counts) [scope="row"] { color: var(--ink); font-weight: 400; }
+:is(.features, .counts) small { display: block; color: var(--muted); font-size: min(1em, 0.8rem); }
 .features :is(.yes, .soon, .no)::before { display: inline-block; width: 1.25em; font-weight: 700; }
+.counts { margin: 0 0 1rem; }
 .features .yes { color: var(--ok); }
 .features .yes::before { content: "✓" / ""; }
 .features .soon { color: var(--warn); }

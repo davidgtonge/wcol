@@ -8,8 +8,6 @@
 use std::ops::Range;
 use std::sync::Arc;
 
-use serde_json::Value;
-
 use crate::plan::distributed::{estimate_output_bytes, workers_for_target_file};
 use crate::plan::execution_graph::{
     attach_output_plan, encode_execution_plan_wire, write_json_at_root, ExecutionPlan,
@@ -18,7 +16,7 @@ use crate::plan::execution_graph::{
 use crate::plan::iceberg_files::{as_table, with_deleted, without_rows};
 use crate::plan::iceberg_table::IcebergTable;
 use crate::plan::job::{
-    optional_u64, parse_job_request, JobRequest, NamedObject, ObjectLocation, TableLocation,
+    parse_job, Host, Job, JobRequest, NamedObject, ObjectLocation, PlannerHints, TableLocation,
 };
 use crate::plan::join_plan::plan_join;
 use crate::plan::late_rows::{plan_late_pick, plan_late_read, LateOutput};
@@ -38,8 +36,10 @@ use crate::plan::sql_parser::{inline, KMeansOptions, Names, Query, Reads};
 use crate::plan::subquery::{answer_subqueries, one_row, shift_sources, Answered, Sources};
 use wcol_data::catalog::Logical;
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
-use wcol_exec::tasks::finalise::coordinator::CoordinatorStep;
+use wcol_exec::program::row_id::MAX_SOURCES;
+use wcol_exec::tasks::finalise::coordinator::{CoordinatorStep, ExportFormat};
 use wcol_exec::tasks::finalise::json::{encode_result_columns, Print, ResultColumn};
+use wcol_parquet::codec::Codec;
 use wcol_parquet::physical_type::{INT32, INT64};
 use wcol_parquet::Plan;
 
@@ -92,58 +92,49 @@ pub enum JobPlan {
     },
 }
 
-/// The parsed request and the objects whose footers [`plan_job`] needs, in order. An Iceberg
-/// table's are its data files, which its metadata names
-/// ([`read_table`](crate::plan::iceberg_table::read_table)).
-pub fn job_sources(body: &str) -> WcolResult<(JobRequest, Vec<ObjectLocation>)> {
-    let request = parse_job_request(body).map_err(|e| WcolError::new(ErrorClass::BadInput, e))?;
-    let sources = match &request.source().location {
+/// The parsed job and the objects whose footers [`plan_job`] needs, in order. An Iceberg table's
+/// are its data files, which its metadata names
+/// ([`read_table`](crate::plan::iceberg_table::read_table)): none here.
+pub fn job_sources(body: &str) -> WcolResult<(Job, Vec<ObjectLocation>)> {
+    let job = parse_job(body).map_err(|e| WcolError::new(ErrorClass::BadInput, e))?;
+    let locations = |source: &NamedObject| match &source.location {
         TableLocation::Objects(objects) => objects.clone(),
         TableLocation::Iceberg(_) => Vec::new(),
     };
-    Ok((request, sources))
+    let sources = job.request.sources().iter().flat_map(locations).collect();
+    Ok((job, sources))
 }
 
-/// The first graph of `request`, over `footers`, one per [`job_sources`] entry.
+/// The first graph of `job`, over `footers`, one per [`job_sources`] entry.
 pub fn plan_job(
-    request: &JobRequest,
+    job: &Job,
     footers: &[Arc<Plan>],
     max_nodes: u32,
     batch_rows: u32,
     min_bytes_per_node: Option<u64>,
     hash_reducers: Option<u32>,
-    job_body: &str,
 ) -> WcolResult<JobPlan> {
     let host = PlanRequest {
         max_nodes,
         batch_rows,
-        body: job_body,
+        job: job.clone(),
         footers: footers.to_vec(),
-        iceberg: None,
+        iceberg: Vec::new(),
         min_bytes_per_node,
         hash_reducers,
     };
-    plan_steps(request, &host, &[])
+    plan_next(&host, &[])
 }
 
 /// The graph of the job `host` asks for that runs after `steps`, what its step graphs
 /// ([`JobPlan::StepJson`], [`JobPlan::StepParquet`]) gave in the order they ran: root rows, or
 /// a table's footers. Planned again from the job alone, as each was: a new attempt runs every
 /// step again.
-pub fn plan_next(host: &PlanRequest<'_>, steps: &[&[u8]]) -> WcolResult<JobPlan> {
-    let (job, _) = job_sources(host.body)?;
-    plan_steps(&job, host, steps)
-}
-
-fn plan_steps(
-    request: &JobRequest,
-    host: &PlanRequest<'_>,
-    steps: &[&[u8]],
-) -> WcolResult<JobPlan> {
+pub fn plan_next(host: &PlanRequest, steps: &[&[u8]]) -> WcolResult<JobPlan> {
     let &PlanRequest {
         max_nodes,
         batch_rows,
-        body: job_body,
+        ref job,
         ref footers,
         ref iceberg,
         min_bytes_per_node,
@@ -166,9 +157,9 @@ fn plan_steps(
             ));
         }
     }
-    let config = job_config(max_nodes, min_bytes_per_node, hash_reducers, job_body)
+    let config = job_config(max_nodes, min_bytes_per_node, hash_reducers, &job.hints)
         .map_err(|e| WcolError::new(ErrorClass::BadInput, e))?;
-    match request {
+    match &job.request {
         #[cfg(not(feature = "kmeans"))]
         JobRequest::CreateModel { .. } => Err(WcolError::new(
             ErrorClass::Refused,
@@ -176,16 +167,15 @@ fn plan_steps(
         )),
         #[cfg(feature = "kmeans")]
         JobRequest::CreateModel {
-            source,
             query_sql,
             name,
             options,
             ..
         } => {
             use crate::plan::physical_plan::Shape;
-            let sources = job_tables(source, footers, iceberg)?;
+            let sources = job_tables(&job.request, footers, iceberg)?;
             let names = Names::default();
-            let written = parse_sql(query_sql, &names)?;
+            let written = parse_sql(query_sql, &sources.shapes(), &names)?;
             let (query, items) = inline(&written, &[]).map_err(sql_error)?;
             let objects = sources.objects(sources.read(one_table(&query)?)?);
             let planned = plan_inlined(query, &items, same_schema(&objects)?, &[])
@@ -250,13 +240,8 @@ fn plan_steps(
                 options: options.clone(),
             })
         }
-        JobRequest::Json {
-            source,
-            sql,
-            row_cap,
-            ..
-        } => {
-            let mut sources = job_tables(source, footers, iceberg)?;
+        JobRequest::Json { sql, row_cap, .. } => {
+            let mut sources = job_tables(&job.request, footers, iceberg)?;
             let late = Some(LateOutput::Rows);
             let next = next_graph(sql, &mut sources, steps, batch_rows, &config, late)?;
             let step = |exec, columns, group_bytes| JobPlan::StepJson {
@@ -310,7 +295,6 @@ fn plan_steps(
             })
         }
         JobRequest::Parquet {
-            source,
             sql,
             bucket,
             prefix,
@@ -320,16 +304,12 @@ fn plan_steps(
             target_row_group_rows,
             ..
         } => {
-            let mut sources = job_tables(source, footers, iceberg)?;
-            let own = sources.objects(sources.read(&source.table)?);
-            let rows = own.iter().map(|(_, footer)| footer.rows).sum();
-            let leaves = own.first().map_or(0, |(_, footer)| footer.leaves.len());
-            let sql = export_sql(sql, &source.table);
+            let mut sources = job_tables(&job.request, footers, iceberg)?;
+            let sql = export_sql(sql, &job.request.sources()[0].table);
             // A top-k a JSON answer reads late is exported from the same two graphs. A
             // partitioned export of a top-k is refused below, as one pass refuses it.
-            let late = partition_by.is_empty().then_some(LateOutput::Parquet {
-                target_row_group_rows: *target_row_group_rows,
-            });
+            let format = export_format(*target_row_group_rows, !partition_by.is_empty(), &config);
+            let late = (partition_by.is_empty()).then_some(LateOutput::Parquet(format));
             let next = next_graph(&sql, &mut sources, steps, batch_rows, &config, late)?;
             let step = |exec, columns, group_bytes| JobPlan::StepParquet {
                 exec,
@@ -376,13 +356,15 @@ fn plan_steps(
                 }
             };
             let objects = sources.objects(places.clone());
+            let rows = objects.iter().map(|(_, footer)| footer.rows).sum();
+            let leaves = same_schema(&objects)?.leaves.len();
             let bytes_per_row = 16u64.saturating_mul(leaves.max(1) as u64);
             let estimated = estimate_output_bytes(rows, 1_000_000, bytes_per_row);
             let workers =
                 workers_for_target_file(estimated, *target_file_bytes, max_nodes as usize) as u32;
             let mut config = PhysicalPlannerConfig {
                 max_nodes: workers.max(1),
-                parquet_row_group_rows: Some(*target_row_group_rows),
+                parquet: Some(format),
                 ..config
             };
             let place = |config: &PhysicalPlannerConfig| {
@@ -399,7 +381,8 @@ fn plan_steps(
                 // `partitionBy` names output columns, which only the plan knows: plan once to
                 // learn them, then again with the sink told which ordinals split the files.
                 let names: Vec<String> = placed.2.iter().map(|col| col.name.clone()).collect();
-                config.partition_columns = request
+                config.partition_columns = job
+                    .request
                     .bind_partition_by(&names)
                     .map_err(|e| WcolError::new(ErrorClass::BadInput, e))?;
                 // A path holds a stored integer or text, not a typed column's printed value.
@@ -479,7 +462,7 @@ fn next_graph(
     late: Option<LateOutput>,
 ) -> WcolResult<Next> {
     let names = Names::default();
-    let written = parse_sql(sql, &names)?;
+    let written = parse_sql(sql, &sources.shapes(), &names)?;
     let answered = answer_subqueries(written, sources, steps, batch_rows, config)?;
     let (written, answers, steps) = match answered {
         Answered::All(written, answers, steps) => (written, answers, steps),
@@ -502,28 +485,32 @@ fn next_graph(
     let table = one_table(&query)?;
     let places = sources.read(table)?;
     let (objects, numbers) = (sources.objects(places.clone()), sources.numbers(table));
-    // A late read reads the job's own table back, first among its sources.
-    let late = late.filter(|_| places.start == 0);
+    // A late read reads one of the job's own tables back, by row ids that name its sources.
+    let late = late.filter(|_| sources.is_own(&places) && places.end <= MAX_SOURCES as usize);
     let planned =
         plan_inlined(query, &items, same_schema(&objects)?, numbers).map_err(|err| match late {
             Some(_) => err,
             None => err.context("sql"),
         })?;
     // Before the pick runs, not once its rows are to be written.
-    if let Some(LateOutput::Parquet { .. }) = late {
+    if let Some(LateOutput::Parquet(_)) = late {
         check_exported(&planned.1)?;
     }
     // A step left after the nested queries' is the pick's: only a late read runs one.
     match (late, steps) {
         (Some(_), []) => match plan_late_pick(&planned, &objects, batch_rows, config)? {
-            Some((exec, plan, columns)) => {
+            Some((mut exec, plan, columns)) => {
+                shift_sources(&mut exec, sources, &places)?;
                 Ok(Next::Pick(exec, columns, plan.estimated_group_bytes))
             }
             None => Ok(Next::Query(planned, places)),
         },
         (Some(output), [picked]) => {
-            let (exec, columns) =
-                plan_late_read(&planned, &objects, picked, batch_rows, config, output)?;
+            let start = places.start;
+            let (mut exec, columns) = plan_late_read(
+                &planned, &objects, start, picked, batch_rows, config, output,
+            )?;
+            shift_sources(&mut exec, sources, &places)?;
             Ok(Next::ReadBack(exec, columns))
         }
         (None, []) => Ok(Next::Query(planned, places)),
@@ -565,10 +552,10 @@ fn job_config(
     max_nodes: u32,
     min_bytes_per_node: Option<u64>,
     hash_reducers: Option<u32>,
-    job_body: &str,
+    hints: &PlannerHints,
 ) -> Result<PhysicalPlannerConfig, String> {
     let mut config = PhysicalPlannerConfig::for_coordinator(max_nodes);
-    apply_planner_hints(&mut config, job_body)?;
+    apply_planner_hints(&mut config, hints);
     if let Some(bytes) = min_bytes_per_node {
         if bytes == 0 {
             return Err("min_bytes_per_node must be at least 1".into());
@@ -612,51 +599,68 @@ fn finalizer_for_single_file_layout(
     OutputFinalizer::None
 }
 
-/// Planner object ids, in job-source order. One object keeps the table's name.
-fn object_ids(table: &str, footers: &[Arc<Plan>]) -> Result<Vec<String>, String> {
-    match footers.len() {
-        0 => Err("the job's table has no objects".into()),
-        1 => Ok(vec![table.to_string()]),
-        n => Ok((0..n).map(|index| format!("{table}#{index}")).collect()),
+/// Planner ids of a table's `objects`, in its order. One object keeps the table's name.
+fn object_ids(table: &str, objects: usize) -> Vec<String> {
+    match objects {
+        1 => vec![table.to_string()],
+        n => (0..n).map(|index| format!("{table}#{index}")).collect(),
     }
 }
 
-/// The job's table `source`, its objects `footers` with the columns it types read so, before
-/// any table step's. An Iceberg table's are the data files of `iceberg`.
+/// The tables of `request`, their objects `footers` in the tables' order, each table's columns
+/// read as it types them, before any table step's. An Iceberg table's objects are the data files
+/// of its own of `iceberg`, which are in the tables' order too.
 fn job_tables(
-    source: &NamedObject,
+    request: &JobRequest,
     footers: &[Arc<Plan>],
-    iceberg: &Option<IcebergTable>,
+    iceberg: &[IcebergTable],
 ) -> WcolResult<Sources> {
-    let table = &source.table;
-    let as_columns;
-    let footers = match (&source.location, iceberg) {
-        (TableLocation::Objects(_), None) => footers,
-        (TableLocation::Iceberg(_), Some(iceberg)) if footers.is_empty() => {
-            return Ok(Sources::without_files(
-                table,
-                without_rows(&iceberg.columns),
-            ));
-        }
-        (TableLocation::Iceberg(_), Some(iceberg)) => {
-            let files: Vec<&Plan> = footers.iter().map(AsRef::as_ref).collect();
-            if !iceberg.deleted.is_empty() && iceberg.deleted.len() != files.len() {
-                return Err("an Iceberg table's deleted rows are not of its files".into());
-            }
-            let deleted = iceberg.deleted.iter().map(Vec::as_slice);
-            let files = as_table(&iceberg.columns, &files)?.into_iter();
-            as_columns = files
-                .zip(deleted.chain(std::iter::repeat(&[][..])))
-                .map(|(file, rows)| with_deleted(file, rows).map(Arc::new))
-                .collect::<WcolResult<Vec<_>>>()?;
-            &as_columns
-        }
-        _ => return Err("an Iceberg table's metadata comes with it, and no other's does".into()),
+    let mut sources = Sources::default();
+    let (mut rest, mut iceberg) = (footers, iceberg.iter());
+    let mut take = |files: usize| {
+        let (own, after) = rest
+            .split_at_checked(files)
+            .ok_or("fewer footers than the job has source objects")?;
+        rest = after;
+        WcolResult::Ok(own)
     };
-    let ids = object_ids(table, footers).map_err(|e| WcolError::new(ErrorClass::BadInput, e))?;
-    let typed = |footer| typed_footer(footer, &source.types);
-    let footers: Vec<_> = footers.iter().map(typed).collect::<WcolResult<_>>()?;
-    Ok(Sources::new(table, ids, &footers))
+    for source in request.sources() {
+        let table = &source.table;
+        let typed: Vec<_> = match &source.location {
+            TableLocation::Objects(objects) => {
+                let own = take(objects.len())?.iter();
+                own.map(|footer| typed_footer(footer, &source.types))
+                    .collect::<WcolResult<_>>()?
+            }
+            TableLocation::Iceberg(_) => {
+                let iceberg = iceberg
+                    .next()
+                    .ok_or("an Iceberg table without its metadata")?;
+                if iceberg.files == 0 {
+                    sources.add_empty(table, without_rows(&iceberg.columns));
+                    continue;
+                }
+                iceberg_footers(iceberg, take(iceberg.files)?)?
+            }
+        };
+        sources.add_own(table, object_ids(table, typed.len()), typed);
+    }
+    if !rest.is_empty() || iceberg.next().is_some() {
+        return Err("more footers or Iceberg tables than the job has".into());
+    }
+    Ok(sources)
+}
+
+/// The footers `files` of the data files of `table`, each with the table's columns and without
+/// the rows it deletes.
+fn iceberg_footers(table: &IcebergTable, files: &[Arc<Plan>]) -> WcolResult<Vec<Arc<Plan>>> {
+    let files: Vec<&Plan> = files.iter().map(AsRef::as_ref).collect();
+    let deleted = table.deleted.iter().map(Vec::as_slice);
+    as_table(&table.columns, &files)?
+        .into_iter()
+        .zip(deleted.chain(std::iter::repeat(&[][..])))
+        .map(|(file, rows)| with_deleted(file, rows).map(Arc::new))
+        .collect()
 }
 
 /// `footer` with each column `types` names read as its type: a DATE of an INT32, a TIMESTAMP
@@ -693,21 +697,28 @@ fn one_table<'a>(query: &Query<'a>) -> WcolResult<&'a str> {
     }
 }
 
-/// `{"kind":..,"sources":[{"bucket":..,"key":..} | {"url":..}]}` for the host, and `"iceberg"`,
-/// the table whose data files are the sources, where a catalog names one.
-pub fn job_sources_json(request: &JobRequest, sources: &[ObjectLocation]) -> String {
+/// `{"kind":..,"sources":[{"bucket":..,"key":..} | {"url":..} | {"iceberg":..}]}` for the host, in
+/// the tables' order: where a catalog names a table, its data files are the sources there.
+pub fn job_sources_json(request: &JobRequest) -> String {
     let kind = match request {
         JobRequest::Json { .. } => "json",
         JobRequest::Parquet { .. } => "parquet",
         JobRequest::CreateModel { .. } => "model",
     };
-    let sources: Vec<serde_json::Value> = sources
-        .iter()
-        .map(|location| match location {
-            ObjectLocation::Bucket { bucket, key } => {
-                serde_json::json!({ "bucket": bucket, "key": key })
-            }
-            ObjectLocation::Url(url) => serde_json::json!({ "url": url }),
+    let object = |location: &ObjectLocation| match location {
+        ObjectLocation::Bucket { bucket, key } => {
+            serde_json::json!({ "bucket": bucket, "key": key })
+        }
+        ObjectLocation::Url(url) => serde_json::json!({ "url": url }),
+    };
+    let sources: Vec<serde_json::Value> = (request.sources().iter())
+        .flat_map(|source| match &source.location {
+            TableLocation::Objects(objects) => objects.iter().map(object).collect(),
+            TableLocation::Iceberg(name) => vec![serde_json::json!({ "iceberg": {
+                "catalog": name.catalog,
+                "namespace": name.namespace,
+                "table": name.table,
+            } })],
         })
         .collect();
     let mut value = serde_json::json!({ "kind": kind, "sources": sources });
@@ -718,13 +729,6 @@ pub fn job_sources_json(request: &JobRequest, sources: &[ObjectLocation]) -> Str
             "maxIterations": options.max_iterations,
             "seed": options.seed,
             "tolerance": options.tolerance,
-        });
-    }
-    if let TableLocation::Iceberg(name) = &request.source().location {
-        value["iceberg"] = serde_json::json!({
-            "catalog": name.catalog,
-            "namespace": name.namespace,
-            "table": name.table,
         });
     }
     if let Some(key) = request.idempotency_key() {
@@ -877,34 +881,36 @@ pub fn encode_job_plan(plan: &JobPlan) -> Vec<u8> {
 }
 
 /// A host planning request: the job, its footers, and the host's planner overrides.
-pub struct PlanRequest<'a> {
+pub struct PlanRequest {
     pub max_nodes: u32,
     pub batch_rows: u32,
-    pub body: &'a str,
-    /// One footer per [`job_sources`] entry, in that order: shared, as a long-lived host keeps
+    pub job: Job,
+    /// One footer per object of the job's tables, in their order: shared, as a long-lived host keeps
     /// its parsed footers between jobs.
     pub footers: Vec<Arc<Plan>>,
-    /// The Iceberg table whose data files those objects are, from the metadata that names them.
-    pub iceberg: Option<IcebergTable>,
+    /// The job's Iceberg tables, in the order it names them: their data files are among those
+    /// objects, where the job names the table.
+    pub iceberg: Vec<IcebergTable>,
     pub min_bytes_per_node: Option<u64>,
     pub hash_reducers: Option<u32>,
 }
 
 /// Host input: `u32` max nodes, `u32` batch rows, bytes job JSON, `u32` footer count, then
-/// per footer `u64` file size and bytes footer (in [`job_sources`] order), then bytes table: an
-/// Iceberg one, as [`read_table`](crate::plan::iceberg_table::read_table) gave it, else none.
-/// Optional trailing `u32` min bytes per node; a second trailing `u32` is a hash-reducer override (`0` omits).
-fn parse_plan_request(input: &[u8]) -> WcolResult<PlanRequest<'_>> {
+/// per footer `u64` file size and bytes footer (each table's in the job's order), then `u32`
+/// table count and bytes per table: its Iceberg ones, as
+/// [`read_table`](crate::plan::iceberg_table::read_table) gave them. Optional trailing `u32` min
+/// bytes per node; a second trailing `u32` is a hash-reducer override (`0` omits).
+fn parse_plan_request(input: &[u8]) -> WcolResult<PlanRequest> {
     let mut cur = input;
     let max_nodes = take_u32(&mut cur)?;
     let batch_rows = take_u32(&mut cur)?;
     let body = std::str::from_utf8(take_bytes(&mut cur)?)
         .map_err(|_| WcolError::new(ErrorClass::BadInput, "job is not UTF-8"))?;
+    let (job, _) = job_sources(body)?;
     let footers = take_footers(&mut cur)?;
-    let iceberg = match take_bytes(&mut cur)? {
-        [] => None,
-        table => Some(IcebergTable::parse(table)?),
-    };
+    let iceberg = (take_byte_list(&mut cur)?.into_iter())
+        .map(IcebergTable::parse)
+        .collect::<WcolResult<_>>()?;
     let min_raw = if cur.is_empty() {
         None
     } else {
@@ -933,7 +939,7 @@ fn parse_plan_request(input: &[u8]) -> WcolResult<PlanRequest<'_>> {
     Ok(PlanRequest {
         max_nodes,
         batch_rows,
-        body,
+        job,
         footers,
         iceberg,
         min_bytes_per_node,
@@ -952,50 +958,56 @@ pub fn plan_job_wire(input: &[u8]) -> WcolResult<Vec<u8>> {
     )?))
 }
 
-fn apply_planner_hints(config: &mut PhysicalPlannerConfig, body: &str) -> Result<(), String> {
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(body) else {
-        return Ok(());
-    };
-    // A job planned for the native host moves its cross-slot edges between threads. Workers
-    // refuse the plan (the coordinator does not know the transport), so nothing runs it there.
-    let native = match value.get("host") {
-        None => false,
-        Some(host) if host.as_str() == Some("native") => {
-            config.cross_slot = CrossSlot::Thread;
-            config.fetch_depth = NATIVE_FETCH_DEPTH;
-            config.reads_ahead = Some(NATIVE_READS_AHEAD);
-            true
+/// How a job writes its files. On Workers they stay as they were. The native host writes them to a
+/// disk, where Snappy makes ClickBench's hits a third of the size or less, and in fewer row groups:
+/// the file's footer grows by each of them, and is held until the end. A row group gathers there,
+/// in pages of the rows held, up to an eighth of the memory. A partitioned export's scan has
+/// several files open, so theirs end with each write.
+fn export_format(rows: u32, partitioned: bool, config: &PhysicalPlannerConfig) -> ExportFormat {
+    let plain = ExportFormat::plain(rows);
+    match config.cross_slot {
+        CrossSlot::DoRpcWcs | CrossSlot::DoFetchWcs => plain,
+        CrossSlot::Thread if partitioned => ExportFormat {
+            codec: Codec::Snappy,
+            ..plain
+        },
+        CrossSlot::Thread => {
+            let share = config.memory.unwrap_or(usize::MAX) / 8;
+            let row_group_bytes = share.clamp(2 << 20, 16 << 20) as u32;
+            ExportFormat {
+                row_group_rows: rows,
+                row_group_bytes,
+                held_bytes: row_group_bytes / 4,
+                codec: Codec::Snappy,
+            }
         }
-        Some(host) => return Err(format!("unknown host {host}: only \"native\" is a host")),
-    };
-    // Spill is the default; `groupSpill: false` keeps reducers in memory and fails on budget.
-    match value.get("groupSpill") {
-        None | Some(Value::Null) => {}
-        Some(&Value::Bool(enabled)) => config.hash_aggregate.group_spill_enabled = enabled,
-        Some(_) => return Err("groupSpill must be true or false".into()),
     }
-    // 0 is no count, as when the field is left out.
-    let count = |name: &str| {
-        optional_u64(value.get(name), name).map(|count| count.filter(|&count| count > 0))
-    };
-    let target = count("targetGroupBytes")?;
-    if let Some(bytes) = target {
+}
+
+fn apply_planner_hints(config: &mut PhysicalPlannerConfig, hints: &PlannerHints) {
+    if let Some(enabled) = hints.group_spill {
+        config.hash_aggregate.group_spill_enabled = enabled;
+    }
+    if let Some(bytes) = hints.target_group_bytes {
         config.hash_aggregate.target_group_bytes = bytes;
     }
-    // A native host sizes its reducers' tables when it opens the graph, unless the job fixes
-    // their target.
-    if native && target.is_none() {
-        config.hash_aggregate.tables = Tables::HostShare;
+    // A job planned for the native host moves its cross-slot edges between threads. Workers
+    // refuse the plan (the coordinator does not know the transport), so nothing runs it there.
+    if hints.host == Host::Native {
+        config.cross_slot = CrossSlot::Thread;
+        config.fetch_depth = NATIVE_FETCH_DEPTH;
+        config.reads_ahead = Some(NATIVE_READS_AHEAD);
+        // It sizes its reducers' tables when it opens the graph, unless the job fixes their target.
+        if hints.target_group_bytes.is_none() {
+            config.hash_aggregate.tables = Tables::HostShare;
+        }
     }
-    if let Some(reducers) = count("hashReducers")? {
-        let reducers = u32::try_from(reducers).map_err(|_| "hashReducers does not fit")?;
+    if let Some(reducers) = hints.hash_reducers {
         config.hash_aggregate.reducers = Some(reducers);
     }
-    // The memory the host runs each graph within, every task's floor reserved at once.
-    if let Some(memory) = count("memoryBytes")? {
+    if let Some(memory) = hints.memory_bytes {
         config.within(memory);
     }
-    Ok(())
 }
 
 /// Host input: `u32` footer count, then per footer `u64` file_size + bytes thrift footer.
@@ -1064,10 +1076,17 @@ pub(crate) fn take_bytes<'a>(cur: &mut &'a [u8]) -> Result<&'a [u8], String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::plan::job::parse_hints;
+
+    fn hint(config: &mut PhysicalPlannerConfig, body: &str) -> Result<(), String> {
+        let hints = parse_hints(&serde_json::from_str(body).unwrap())?;
+        apply_planner_hints(config, &hints);
+        Ok(())
+    }
 
     fn hinted(body: &str) -> Result<crate::plan::physical_plan::HashAggregateConfig, String> {
         let mut config = PhysicalPlannerConfig::default();
-        apply_planner_hints(&mut config, body)?;
+        hint(&mut config, body)?;
         Ok(config.hash_aggregate)
     }
 
@@ -1080,8 +1099,8 @@ mod tests {
     #[test]
     fn create_model_without_kmeans_is_refused() {
         let body = r#"{"sources":{"t":{"key":"http://x/t.parquet"}},"sql":"CREATE MODEL m OPTIONS (model_type='kmeans', num_clusters=2) AS SELECT d, p FROM t"}"#;
-        let (request, _) = job_sources(body).unwrap();
-        let Err(error) = plan_job(&request, &[], 4, 1024, None, None, body) else {
+        let (job, _) = job_sources(body).unwrap();
+        let Err(error) = plan_job(&job, &[], 4, 1024, None, None) else {
             panic!("CREATE MODEL planned without the kmeans feature");
         };
         assert_eq!(error.class(), ErrorClass::Refused);
@@ -1120,11 +1139,39 @@ mod tests {
         assert_eq!(tables(fixed), Tables::Planned);
     }
 
+    /// Workers' files stay as they are, uncompressed.
+    #[test]
+    fn only_a_native_hosts_export_is_compressed_and_gathers_its_row_groups() {
+        let format = |body: &str, partitioned| {
+            let mut config = PhysicalPlannerConfig::default();
+            hint(&mut config, body).unwrap();
+            export_format(1000, partitioned, &config)
+        };
+        let plain = ExportFormat::plain(1000);
+        assert_eq!(format("{}", false), plain);
+        assert_eq!(format(r#"{"memoryBytes":67108864}"#, false), plain);
+        let gathered = |memory: &str| {
+            let format = format(memory, false);
+            assert_eq!((format.row_group_rows, format.codec), (1000, Codec::Snappy));
+            (format.row_group_bytes >> 20, format.held_bytes >> 20)
+        };
+        assert_eq!(gathered(r#"{"host":"native"}"#), (16, 4));
+        assert_eq!(
+            gathered(r#"{"host":"native","memoryBytes":67108864}"#),
+            (8, 2)
+        );
+        let snappy = ExportFormat {
+            codec: Codec::Snappy,
+            ..plain
+        };
+        assert_eq!(format(r#"{"host":"native"}"#, true), snappy);
+    }
+
     #[test]
     fn a_native_host_reads_one_buffer_ahead() {
         let window = |body: &str| {
             let mut config = PhysicalPlannerConfig::default();
-            apply_planner_hints(&mut config, body).unwrap();
+            hint(&mut config, body).unwrap();
             (config.fetch_depth, config.reads_ahead)
         };
         assert_eq!(window(r#"{"sql":"SELECT 1"}"#), (8, None));
@@ -1138,7 +1185,7 @@ mod tests {
     fn a_hosts_memory_sizes_the_plan_to_it() {
         let config = |body: &str| {
             let mut config = PhysicalPlannerConfig::for_coordinator(4);
-            apply_planner_hints(&mut config, body).unwrap();
+            hint(&mut config, body).unwrap();
             config
         };
         let mut within = PhysicalPlannerConfig::for_coordinator(4);

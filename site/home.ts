@@ -101,7 +101,7 @@ ${quickstart()}
 
 <h2>When it does not</h2>
 <ul>
-<li>You need to join two files. Each query reads one table, and SQL that WCOL cannot run is refused with an error. <a href="/docs/#features">What is supported</a></li>
+<li>You need SQL that WCOL does not run. It is refused with an error. <a href="/docs/#features">What is supported</a></li>
 <li>You need a database to write to. WCOL does not change the files it reads.</li>
 <li>You have plenty of memory and want the most speed. ClickHouse is faster then.</li>
 </ul>

@@ -7,50 +7,40 @@ use wcol_exec::program::compute::{Branch, CastTo, ColumnExpr, Type, Value};
 use wcol_exec::tasks::finalise::json::Print;
 
 impl Columns<'_, '_> {
-    /// `CASE WHEN .. THEN .. ELSE otherwise END` of `branches`: all text; integers; floats, the
-    /// integers among them cast to DOUBLE; or columns stored as integers of one logical type,
+    /// `CASE WHEN .. THEN .. ELSE otherwise END` of `branches`: all text; integers; DECIMALs and
+    /// integers, in one unit; floats, the other numbers among them cast to DOUBLE; or columns stored as integers of one logical type,
     /// as dates and times are. NULL is a value of any, and `ELSE NULL` is no `ELSE`.
     pub(super) fn case(
         &mut self,
         branches: &[(Expr<'_>, Expr<'_>)],
         otherwise: Option<&Expr<'_>>,
     ) -> Result<ColumnExpr, PlanError> {
-        let mut resolved = Vec::with_capacity(branches.len());
-        for (when, then) in branches {
-            resolved.push((collect_filters(when, self)?, self.value(then)?));
+        let mut whens = Vec::with_capacity(branches.len());
+        for (when, _) in branches {
+            whens.push(collect_filters(when, self)?);
         }
-        let otherwise = match otherwise {
-            Some(value) => self.value(value)?,
-            None => None,
-        };
-        let values = resolved.iter().filter_map(|(_, then)| *then);
-        let of = self.common_type(&values.chain(otherwise).collect::<Vec<_>>())?;
-        let otherwise = (otherwise.map(|value| self.as_type(value, of))).transpose()?;
-        let mut branches = Vec::with_capacity(resolved.len());
-        for (when, then) in resolved {
-            let then = match then {
-                Some(value) => self.as_type(value, of)?,
+        let given = |value: &&Expr<'_>| !matches!(value, Expr::Null);
+        let thens = branches.iter().map(|(_, then)| then);
+        let values: Vec<_> = thens.chain(otherwise).filter(given).collect();
+        let (values, of) = self.alike(&values)?;
+        let mut values = values.into_iter();
+        let mut resolved = Vec::with_capacity(branches.len());
+        for (when, (_, then)) in whens.into_iter().zip(branches) {
+            let then = match given(&then).then(|| values.next()).flatten() {
+                Some(value) => value,
                 None => self.add(ColumnExpr::Case {
                     branches: Vec::new(),
                     otherwise: None,
                     of,
                 })?,
             };
-            branches.push(Branch { when, then });
+            resolved.push(Branch { when, then });
         }
         Ok(ColumnExpr::Case {
-            branches,
-            otherwise,
+            branches: resolved,
+            otherwise: values.next(),
             of,
         })
-    }
-
-    /// The column of a value `CASE` gives: `None` for NULL.
-    fn value(&mut self, value: &Expr<'_>) -> Result<Option<u32>, PlanError> {
-        match value {
-            Expr::Null => Ok(None),
-            value => self.resolve(value).map(Some),
-        }
     }
 
     /// The type every one of `values` is, or is cast to.
@@ -78,13 +68,7 @@ impl Columns<'_, '_> {
         if of != Type::Float || self.ty(value) == Some(Type::Float) {
             return Ok(value);
         }
-        let constant = (self.computed.iter())
-            .find(|column| column.id == value)
-            .and_then(|column| match column.expr {
-                ColumnExpr::Constant(Value::Int(int)) => Some(int),
-                _ => None,
-            });
-        self.add(match constant {
+        self.add(match self.constant(value) {
             Some(int) => ColumnExpr::Constant(Value::Float((int as f64).to_bits())),
             None => ColumnExpr::Cast {
                 column: value,

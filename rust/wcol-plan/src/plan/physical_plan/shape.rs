@@ -372,17 +372,22 @@ pub(super) fn plan_shape(
             let exchange = |shards| {
                 aggregate_exchange(plan, hash, estimated_groups, source_rows, metadata, shards)
             };
-            // An export without ORDER BY or LIMIT needs no one writer to see every group. Where
-            // the finaliser applies its HAVING, shards may cost partitions: memory may hold fewer
-            // sinks than reducers, and a COUNT(DISTINCT) of few groups is spread by value too. So
-            // it takes them only for many groups, and only more than one.
-            let many = |hash: Partitioning| {
-                many_groups(&aggregate.group_by, hash.partitions, metadata, source_rows)
-            };
+            // An export without ORDER BY or LIMIT needs no one writer to see every group: each
+            // partition writes its own as a shard. Not where partitions hold parts of groups: a
+            // COUNT(DISTINCT) of few is spread by value too, and one finaliser merges it. Where
+            // the finaliser applies its HAVING, shards may cost partitions, as memory may hold
+            // fewer sinks than reducers: it takes them only for many groups, and only more than
+            // one.
+            let group_by = &aggregate.group_by;
+            let whole = |by: Partitioning| by.partial_keys(group_by) == HashKeys::Groups;
+            let many =
+                |by: Partitioning| many_groups(group_by, by.partitions, metadata, source_rows);
             let shards = written.is_some()
                 && !ordered
-                && (aggregate.keep.is_none()
-                    || (hash.max_shards > 1 && exchange(false)?.is_some_and(many)));
+                && match aggregate.keep {
+                    None => exchange(true)?.is_none_or(whole),
+                    Some(_) => hash.max_shards > 1 && exchange(false)?.is_some_and(many),
+                };
             let merge = Merge {
                 aggregate: aggregate.clone(),
                 sort,

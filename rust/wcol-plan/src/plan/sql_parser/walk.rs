@@ -1,7 +1,7 @@
 //! The syntax tree's parts: the expressions an expression holds, and, to change in place, the
 //! queries a query nests, in the order the parser numbers them.
 
-use super::{Expr, Query, Source, Subquery, Written};
+use super::{Expr, Join, Query, Source, Subquery, Written};
 
 /// Calls `visit` on `expr` and, where it returns true, on each expression in it, its nested
 /// queries aside.
@@ -22,10 +22,38 @@ pub(super) fn visit_all<'a, From>(
         .chain(&mut query.where_)
         .chain(&mut query.group_by)
         .chain(&mut query.having)
+        .chain(&mut query.qualify)
         .chain(query.order_by.iter_mut().map(|item| &mut item.expr));
     for expr in exprs {
         visit_mut(expr, visit);
     }
+}
+
+/// The expressions of `query`'s own clauses, the ON of each of its JOINs among them, to change in
+/// place.
+pub(super) fn exprs_mut<'q, 'a>(query: &'q mut Written<'a>) -> Vec<&'q mut Expr<'a>> {
+    (ons_mut(&mut query.from.source).into_iter())
+        .chain(query.select.iter_mut().map(|item| &mut item.expr))
+        .chain(&mut query.where_)
+        .chain(&mut query.group_by)
+        .chain(&mut query.having)
+        .chain(&mut query.qualify)
+        .chain(query.order_by.iter_mut().map(|item| &mut item.expr))
+        .collect()
+}
+
+/// The ON of `source`, a JOIN, and of each JOIN that is a side of it.
+pub(super) fn ons_mut<'q, 'a>(source: &'q mut Source<'a>) -> Vec<&'q mut Expr<'a>> {
+    let Source::Join(join) = source else {
+        return Vec::new();
+    };
+    let Join {
+        left, right, on, ..
+    } = &mut **join;
+    (on.iter_mut())
+        .chain(ons_mut(&mut left.source))
+        .chain(ons_mut(&mut right.source))
+        .collect()
 }
 
 /// The expressions of `query`'s own clauses, a JOIN's ON among them.
@@ -39,6 +67,7 @@ pub(super) fn exprs<'q, 'a>(query: &'q Written<'a>) -> Vec<&'q Expr<'a>> {
         .chain(&query.where_)
         .chain(&query.group_by)
         .chain(&query.having)
+        .chain(&query.qualify)
         .chain(query.order_by.iter().map(|item| &item.expr))
         .collect()
 }
@@ -81,6 +110,7 @@ pub(super) fn children<'e, 'a>(expr: &'e Expr<'a>) -> Vec<&'e Expr<'a>> {
             .chain(window.order.iter().map(|item| &item.expr))
             .collect(),
         Expr::Star
+        | Expr::StarBut(_)
         | Expr::Ident(_)
         | Expr::Qualified { .. }
         | Expr::Int(_)
@@ -90,6 +120,11 @@ pub(super) fn children<'e, 'a>(expr: &'e Expr<'a>) -> Vec<&'e Expr<'a>> {
         | Expr::Exists { .. }
         | Expr::Null => Vec::new(),
     }
+}
+
+/// How many expressions `expr` is, itself among them.
+pub(super) fn size(expr: &Expr<'_>) -> usize {
+    1 + children(expr).into_iter().map(size).sum::<usize>()
 }
 
 /// [`children`], to change in place.
@@ -130,6 +165,7 @@ pub(super) fn children_mut<'e, 'a>(expr: &'e mut Expr<'a>) -> Vec<&'e mut Expr<'
             .chain(window.order.iter_mut().map(|item| &mut item.expr))
             .collect(),
         Expr::Star
+        | Expr::StarBut(_)
         | Expr::Ident(_)
         | Expr::Qualified { .. }
         | Expr::Int(_)
@@ -171,7 +207,7 @@ pub(super) fn nested<'q, 'a>(query: &'q Written<'a>) -> Vec<&'q Written<'a>> {
 pub(super) type Nested<'s, 'a> = (Option<&'s mut usize>, &'s mut Written<'a>);
 
 /// The queries `query` nests directly, in the order the parser closes them: its WITH's, then
-/// those of its SELECT list, FROM, WHERE, GROUP BY, HAVING and ORDER BY.
+/// those of its SELECT list, FROM, WHERE, GROUP BY, HAVING, QUALIFY and ORDER BY.
 pub(super) fn nested_mut<'s, 'a>(query: &'s mut Written<'a>) -> Vec<Nested<'s, 'a>> {
     let Query {
         distinct: _,
@@ -181,6 +217,7 @@ pub(super) fn nested_mut<'s, 'a>(query: &'s mut Written<'a>) -> Vec<Nested<'s, '
         where_,
         group_by,
         having,
+        qualify,
         order_by,
         offset: _,
         limit: _,
@@ -209,7 +246,10 @@ pub(super) fn nested_mut<'s, 'a>(query: &'s mut Written<'a>) -> Vec<Nested<'s, '
             found.extend(operands.map(|operand| (None, &mut *operand.query)))
         }
     }
-    let clauses = (where_.iter_mut()).chain(group_by).chain(having);
+    let clauses = (where_.iter_mut())
+        .chain(group_by)
+        .chain(having)
+        .chain(qualify);
     for expr in clauses.chain(order_by.iter_mut().map(|item| &mut item.expr)) {
         subqueries(expr, &mut found);
     }

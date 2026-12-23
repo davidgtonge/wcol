@@ -279,13 +279,10 @@ fn a_spilling_reducer_on_a_file_host_puts_each_write_as_a_part() {
 fn workers_ffi_opens_reducers_whose_runs_go_in_r2_parts() {
     let program = program(SPILLED);
     let inputs = scans(GROUPS, 4, 12_000);
-    // SAFETY: `program` outlives the call, and the handle is taken back once, here.
-    let session = unsafe {
-        let len = program.len() as u32;
-        let handle = crate::ffi::pool::wcs_sp_open_graph(program.as_ptr(), len, 4, 1, 1);
-        assert!(!handle.is_null());
-        Box::from_raw(handle).0
-    };
+    let len = program.len() as u32;
+    // SAFETY: `program` outlives the call.
+    let handle = unsafe { crate::ffi::pool::wcs_sp_open_graph(program.as_ptr(), len, 4, 1, 1) };
+    let session = handle.expect("the pool opens").0;
     let mut host = SpillHost::default();
     let (got, _) = testutil::drive_pool(session, &inputs, |s| host.serve(s)).unwrap();
     assert!(host.commits > 1);

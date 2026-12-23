@@ -9,7 +9,7 @@ wcol hits_subset_500k.parquet \
 {"columns":["RegionID","n"],"rows":[[229,235008],[2,89540],[1,21015]]}
 ```
 
-`wcol` reads one Parquet file, answers one query, and stops. It never changes the file. These examples use the sample file from the [install](install.md) page.
+`wcol` reads Parquet files, answers one query, and stops. It never changes a file. These examples use the sample file from the [install](install.md) page.
 
 In the query, the file is a table called `hits`. Use `--table` to give it a better name:
 
@@ -21,6 +21,18 @@ wcol hits_subset_500k.parquet "SELECT COUNT(*) AS views FROM visits" --table vis
 {"columns":["views"],"rows":[[500000]]}
 ```
 
+## Several files
+
+`--source` names a table and its files, in place of the one file before the query. Give it once for each table:
+
+```sh
+wcol --source orders=o1.parquet,o2.parquet --source customer=customer.parquet \
+  "SELECT c.name, COUNT(*) AS orders FROM orders AS o
+   JOIN customer AS c ON o.custkey = c.custkey GROUP BY c.name"
+```
+
+Here `orders` is the rows of both its files. The files of a table need the same columns.
+
 ## Options
 
 Options come before or after the file and the query, which are always in that order. Put a space between an option and its value, not `=`.
@@ -28,7 +40,8 @@ Options come before or after the file and the query, which are always in that or
 | Option | Without it | Meaning |
 |---|---|---|
 | `--table NAME` | `hits` | What the query calls the file |
-| `--types COLUMN=TYPE,…` | the file's own types | Reads whole numbers [as dates or times](#dates-kept-as-numbers) |
+| `--source NAME=FILE,…` | the file before the query | A table's name and [its files](#several-files), once for each table |
+| `--types COLUMN=TYPE,…` | the file's own types | Reads whole numbers [as dates or times](#dates-kept-as-numbers). With `--source`, these are columns of the table that `--table` names |
 | `--row-cap N` | 100,000 | The most rows to print. `0` prints them all |
 | `--memory BYTES` | most of the machine's memory | [The memory budget](#memory-and-threads), in bytes |
 | `--threads N` | one a core | How many threads work on the query |
@@ -119,9 +132,9 @@ unknown column
 
 | Message | What to do |
 |---|---|
-| `usage: wcol <file.parquet> <sql> …` | The file or the query is missing, or an option is misspelled |
+| `usage: wcol <file.parquet> …` | The file or the query is missing, or an option is misspelled |
 | `not a Parquet file` | Check the path. WCOL reads only Parquet |
 | `unknown column` | Check the name. Case does not matter |
-| `FROM … is not a table in sources` | Call the table `hits`, or name it with `--table` |
+| `FROM … is not a table in sources` | Call the table `hits`, or name it with `--table` or `--source` |
 | `sql is not supported by the planner: …` | WCOL [does not run this SQL](queries.md#write-this-instead). The rest of the message says which part |
 | `… over the host's budget of …` | Raise `--memory`, or lower `--threads` |

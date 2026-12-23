@@ -23,7 +23,7 @@
 //! - **A task's memory goes when it ends:** its session, edge ends and spill file are dropped
 //!   then, not when the graph ends, and only what it measured is kept ([`Ended`]).
 //! - **Memory is a budget** ([`memory`]): every task's floor is reserved before any opens, and
-//!   a reducer whose table fills, or a window with more rows to hold, asks the rest of the
+//!   a reducer whose table fills, or a window or join with more rows to hold, asks the rest of the
 //!   budget for more, spilling if refused. The scans of a graph with no table take turns where
 //!   the budget does not hold them all.
 //! - **Time** is measured where it goes: opening the sessions, each task's steps, and the

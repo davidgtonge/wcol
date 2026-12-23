@@ -11,6 +11,7 @@ mod jobs;
 
 use jobs::footer;
 use wcol::run_native::{check_budget, run_native, Order, Source};
+use wcol_data::catalog::Logical;
 use wcol_data::OwnedWcolBatch;
 use wcol_parquet::{ParquetEncode, ParquetEncodeConfig, ParquetSinkColumn};
 use wcol_plan::plan::job_plan::{job_sources, plan_job, JobPlan};
@@ -28,7 +29,7 @@ fn wide_file() -> Vec<u8> {
             optional: false,
             physical: 2,
             type_length: 0,
-            date: false,
+            logical: Logical::None,
         })
         .collect();
     let config = ParquetEncodeConfig {
@@ -85,9 +86,9 @@ fn a_wide_single_file_export_stays_within_its_floors() {
             let body = format!(
                 r#"{{"host":"native","sources":{{"t":{{"key":"http://x/t.parquet"}}}},"sql":{sql:?},"output":{{"format":"parquet","bucket":"output","prefix":"out/"}}}}"#
             );
-            let (request, _) = job_sources(&body).unwrap();
+            let (job, _) = job_sources(&body).unwrap();
             let footers = [footer(&file)];
-            let plan = plan_job(&request, &footers, 1, batch_rows, None, None, &body).unwrap();
+            let plan = plan_job(&job, &footers, 1, batch_rows, None, None).unwrap();
             let JobPlan::Parquet { exec, .. } = plan else {
                 panic!("{sql}: not a parquet plan");
             };

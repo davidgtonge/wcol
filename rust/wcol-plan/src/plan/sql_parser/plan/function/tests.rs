@@ -12,6 +12,7 @@ fn plan(expr: &str) -> Result<WcolLogicalPlan, PlanError> {
         integer: kind == ColumnKind::Number && !float,
         float: float.then_some(NumberKind::Double),
         print,
+        narrow: false,
         side: None,
     };
     let (number, text) = (ColumnKind::Number, ColumnKind::Text);

@@ -72,7 +72,9 @@ WCOL needs little memory, and writes to temporary files what does not fit: see [
 
 ## Check a download
 
-Each release has a file of checksums. With the archive in the same folder:
+Releases after v0.1.3 carry a signed record of how they were built, which [shows that the download came from this repository](../SECURITY.md#verify-a-download).
+
+Each release has a file of checksums too. With the archive in the same folder:
 
 ```sh
 curl -LO https://github.com/davidgtonge/wcol/releases/latest/download/SHA256SUMS

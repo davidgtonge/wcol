@@ -33,11 +33,11 @@ fn validate(footers: &[Plan]) -> Result<(), String> {
     let Some(first) = footers.first() else {
         return Err("concat requires at least one footer".to_string());
     };
-    // Page copy writes a footer of its own, which annotates a DATE and text alone.
+    // Page copy writes a footer of its own, which annotates no other type.
     let annotated = |leaf: &&Leaf| {
         !matches!(
             leaf.logical,
-            Logical::None | Logical::String | Logical::Date
+            Logical::None | Logical::String | Logical::Date | Logical::Timestamp { .. }
         )
     };
     if let Some(leaf) = first.leaves.iter().find(annotated) {

@@ -395,8 +395,8 @@ A panic in a task, as it opens, steps or ends (its sink's flush included), is th
     `a_group_key_over_a_reducers_edge_fails_and_one_that_fits_arrives_whole`). Sketch states
     have a bound known at open (`MAX_SKETCH` each), so they are sized then: a reducer's edge
     floor holds its widest group, and a slot too small for a combine's is refused at open
-    (`Invalid(FrameBytes)`). A row longer than a slot's payload is the row codec's
-    `single_row_too_large`.
+    (`Invalid(FrameBytes)`). A row longer than a slot's payload is refused by
+    the row codec, which gives the row's bytes and the most a frame holds.
 - **How each host implements an edge,** all with the Free → Writing → Published → Reading →
   Free cycle and the same pool contract:
 
@@ -533,12 +533,15 @@ A panic in a task, as it opens, steps or ends (its sink's flush included), is th
   Refused a grant, a window's rows spill (`RowSpill`): those held go to a run in 16 parts by a
   hash of the columns every one of its windows partitions by, and once its producers have ended,
   each part is read back, its windows computed and its rows sent before the next. A part refused
-  room is split again by the hash's next digit. Its blocks are in the task's floor, so it can
-  spill whatever it is refused. As it spills only once refused, it would leave none of the pool
+  room is split again by the hash's next digit. A join task's rows spill the same way by its
+  key's hash: refused room for its build rows or their table, it writes those, the build rows
+  still to come and then all its probe rows to the same 16 parts, and joins a part at a time,
+  build rows first. One that is granted its room spills nothing. Its blocks are in the task's
+  floor, so it can spill whatever it is refused. As it spills only once refused, it would leave none of the pool
   to the scans that feed it, whose text has nowhere to spill: a growth for rows that may spill
   leaves them a quarter of their floors, or half the pool if that is less (`Pool::grant`). A
-  sort's rows, a join's, a window's with no such columns, and a part whose rows all have one
-  hash have nowhere to spill, so there a refused grant fails the task (`spill::Room`).
+  sort's rows, a window's with no such columns, and a part whose rows (a join's build rows) all
+  have one hash have nowhere to spill, so there a refused grant fails the task (`spill::Room`).
 - **Edges are not counted again.** An edge's two buffers are its producer's output slot and its
   consumer's input slot, already in those tasks' sums. A host's spill part buffers, where it
   has them, are already in `task_bytes`.
@@ -553,6 +556,10 @@ A panic in a task, as it opens, steps or ends (its sink's flush included), is th
   `native_bench` fails a job whose engine peak passes what its graphs reserved, and reports
   each task's heap and holding (`task_heap_bytes`, `task_held_bytes`). Timed runs count
   nothing.
+  `memory_fuzz` (`rust/wcol/examples/memory_fuzz.rs`) holds random queries over random files to
+  the same checks, each at about the least budget that answers it, and to their answers with no
+  budget: `cargo run --release -p wcol --example memory_fuzz --features
+  native,alloc-track-native -- --seconds 60`, then `--seed N` to run a failure again.
 - **The planner sizes a graph to the host's budget** when the job carries it (`memoryBytes`,
   which `native_bench` and `wcol --memory` set; `PhysicalPlannerConfig::within`): no more
   reducers than the budget holds tables of their 16 MiB target, no more partitions written as

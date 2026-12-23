@@ -1,14 +1,21 @@
-//! Run one SQL query over a Parquet file on the native host (`docs/native-host.md` stage 3).
+//! Run one SQL query over Parquet files on the native host (`docs/native-host.md` stage 3).
 //!
 //! ```text
 //! cargo run --release -p wcol -- \
 //!     data/hits_subset_500k.parquet 'SELECT COUNT(*) FROM hits' [--threads N] [--nodes N] \
 //!     [--table hits] [--memory BYTES] [--share N] [--row-cap N] \
 //!     [--types COLUMN=TYPE,...]
+//! cargo run --release -p wcol -- \
+//!     --source orders=o1.parquet,o2.parquet --source customer=customer.parquet \
+//!     'SELECT COUNT(*) FROM orders o JOIN customer c ON o.custkey = c.custkey' [...]
 //! ```
+//! `--source NAME=FILE,...` names a table and its files, of one schema, and may be given for
+//! several tables; `<file.parquet>` is the one file of the table `--table` names, whose columns
+//! `--types` types. A query reads either.
+//!
 //! The query is planned for the native host on at most `--nodes` scans (default:
-//! `native_job::default_scans`, one a worker up to the host's 128 input streams) and run on
-//! `--threads` workers (default: one a core); `--threads 0` runs the single-thread
+//! `native_job::default_scans`, one a worker up to the host's 128 input streams; a table of more
+//! files takes one a file) and run on `--threads` workers (default: one a core); `--threads 0` runs the single-thread
 //! executor in tier order. A graph runs within `--memory` bytes (default: three quarters of the
 //! memory it may use, or all but 1 GiB past 4 GiB, `budget_of`): refused before any task opens
 //! if its tasks' floors exceed it, and its reducers grow from the rest or spill. `--share N` says
@@ -23,15 +30,17 @@
 //! that starts with nothing cached must. ClickBench's entry (`clickbench/wcol`) runs one
 //! process a try and reports this time.
 
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::Write;
 use std::path::Path;
 use std::time::Instant;
 
-use serde_json::{Map, Value};
 use wcol::alloc_track;
-use wcol::native_job::{default_scans, footer, json_body, plan, run_job};
+use wcol::native_job::{default_scans, footer, json_job, plan, run_job, NativeTable};
 use wcol::run_native::{Executor, Order, Source, Threads};
+use wcol_data::catalog::Logical;
+use wcol_plan::plan::job::{check_table_names, source_type, PlannerHints};
 use wcol_plan::plan::job_plan::PlanRequest;
 
 /// mimalloc, which `native_bench` measures; built with `alloc-track-native`, the counting
@@ -44,31 +53,34 @@ static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 const BATCH_ROWS: u32 = 32_768;
 /// Rows an answer may hold before it is cut short and marked truncated, unless `--row-cap` says.
 const ROW_CAP: u32 = 100_000;
-const USAGE: &str = "usage: wcol <file.parquet> <sql> [--threads N] [--nodes N] \
-                     [--table NAME] [--memory BYTES] [--share N] [--row-cap N] \
+const USAGE: &str = "usage: wcol <file.parquet> | --source NAME=FILE,... <sql> \
+                     [--threads N] [--nodes N] [--table NAME] [--memory BYTES] [--share N] \
+                     [--row-cap N] \
                      [--types COLUMN=TYPE,...]";
 
 struct Args {
-    path: String,
+    /// Each table's files, by its name.
+    tables: BTreeMap<String, Vec<String>>,
     sql: String,
     table: String,
     threads: usize,
     nodes: u32,
     budget: u64,
     row_cap: u32,
-    types: Map<String, Value>,
+    types: BTreeMap<String, Logical>,
 }
 
 fn parse_args() -> Result<Args, String> {
     let mut args = std::env::args().skip(1);
     let mut positional = Vec::new();
     let mut table = "hits".to_string();
+    let mut tables = BTreeMap::new();
     let mut threads = None;
     let mut share = 1;
     let mut nodes = None;
     let mut budget = None;
     let mut row_cap = ROW_CAP;
-    let mut types = Map::new();
+    let mut types = BTreeMap::new();
     let number = |value: Option<String>, flag: &str| {
         value
             .and_then(|v| v.parse::<usize>().ok())
@@ -85,11 +97,34 @@ fn parse_args() -> Result<Args, String> {
                 row_cap = u32::try_from(number(args.next(), "--row-cap")?)
                     .map_err(|_| format!("--row-cap is at most {}", u32::MAX))?;
             }
+            "--source" => {
+                let source = args.next().ok_or("--source needs NAME=FILE,...")?;
+                let (name, files) = parse_source(&source)?;
+                if tables.insert(name, files).is_some() {
+                    return Err(format!("--source {source}: its table is given twice"));
+                }
+            }
             "--types" => types = parse_types(&args.next().ok_or("--types needs a list")?)?,
             _ => positional.push(arg),
         }
     }
-    let [path, sql]: [String; 2] = positional.try_into().map_err(|_| USAGE.to_string())?;
+    let sql = match (<[String; 2]>::try_from(positional), tables.is_empty()) {
+        (Ok([path, sql]), true) => {
+            tables.insert(table.clone(), vec![path]);
+            sql
+        }
+        (Err(positional), false) if positional.len() == 1 => positional.concat(),
+        _ => return Err(USAGE.to_string()),
+    };
+    check_table_names(tables.keys().map(String::as_str))?;
+    if !types.is_empty() && !tables.contains_key(&table) {
+        return Err(format!(
+            "--types types table {table}, which no --source names"
+        ));
+    }
+    if sql.trim().is_empty() {
+        return Err("the query is empty".into());
+    }
     let cores = || std::thread::available_parallelism().map_or(1, |n| n.get());
     let threads = threads.unwrap_or_else(|| (cores() / share).max(1));
     let nodes = nodes.unwrap_or(default_scans(threads));
@@ -101,7 +136,7 @@ fn parse_args() -> Result<Args, String> {
         None => default_budget(share as u64)?,
     };
     Ok(Args {
-        path,
+        tables,
         sql,
         table,
         threads,
@@ -112,13 +147,24 @@ fn parse_args() -> Result<Args, String> {
     })
 }
 
-/// `EventDate=DATE,EventTime=TIMESTAMP_S` as a source's `types`, which the planner checks.
-fn parse_types(list: &str) -> Result<Map<String, Value>, String> {
+/// `orders=a.parquet,b.parquet` as a table's name and its files.
+fn parse_source(source: &str) -> Result<(String, Vec<String>), String> {
+    let (name, files) = source
+        .split_once('=')
+        .filter(|(name, files)| !name.is_empty() && !files.split(',').any(str::is_empty))
+        .ok_or_else(|| format!("--source takes NAME=FILE,..., not {source:?}"))?;
+    Ok((name.into(), files.split(',').map(str::to_string).collect()))
+}
+
+/// `EventDate=DATE,EventTime=TIMESTAMP_S` as a source's `types`.
+fn parse_types(list: &str) -> Result<BTreeMap<String, Logical>, String> {
     let typed = |item: &str| {
         let (column, ty) = item
             .split_once('=')
             .ok_or_else(|| format!("--types takes COLUMN=TYPE, not {item:?}"))?;
-        Ok((column.to_string(), Value::from(ty)))
+        let ty = source_type(ty)
+            .ok_or_else(|| format!("--types: {column} must be DATE or TIMESTAMP_S"))?;
+        Ok((column.to_string(), ty))
     };
     list.split(',').map(typed).collect()
 }
@@ -207,22 +253,34 @@ fn least_limit(path: &Path, max_of: impl Fn(&Path) -> Option<String>) -> Option<
 /// Run the query and write its answer to `out`, then its time to stderr.
 fn run(args: &Args, out: &mut impl Write) -> Result<(), String> {
     let started = Instant::now();
-    let file = File::open(&args.path).map_err(|err| format!("{}: {err}", args.path))?;
-    let body = json_body(
-        &args.table,
+    let open = |path: &String| File::open(path).map_err(|err| format!("{path}: {err}"));
+    let paths = || args.tables.values().flatten();
+    let files = paths().map(open).collect::<Result<Vec<File>, _>>()?;
+    let footers = (paths().zip(&files))
+        .map(|(path, file)| footer(file).map_err(|why| format!("{path}: {why}")))
+        .collect::<Result<_, _>>()?;
+    let types = args.types.clone().into_iter().collect::<Vec<_>>();
+    let tables: Vec<_> = (args.tables.iter())
+        .map(|(name, files)| NativeTable {
+            name,
+            files: files.len(),
+            types: match *name == args.table {
+                true => types.clone(),
+                false => Vec::new(),
+            },
+        })
+        .collect();
+    let job = json_job(
+        &tables,
         &args.sql,
         args.row_cap,
-        Some(args.budget),
-        &Map::new(),
+        PlannerHints::native(Some(args.budget)),
     );
-    let mut body: Value = serde_json::from_str(&body).map_err(|err| err.to_string())?;
-    body["sources"][&args.table]["types"] = Value::Object(args.types.clone());
-    let body = body.to_string();
     let request = PlanRequest {
         max_nodes: args.nodes,
         batch_rows: BATCH_ROWS,
-        body: &body,
-        footers: vec![footer(&file).map_err(|why| format!("{}: {why}", args.path))?],
+        job,
+        footers,
         min_bytes_per_node: None,
         hash_reducers: None,
     };
@@ -231,14 +289,9 @@ fn run(args: &Args, out: &mut impl Write) -> Result<(), String> {
         workers => Executor::Threads(Threads::new(workers)),
     };
     let job = plan(&request).map_err(|why| why.to_string())?;
-    let ran = run_job(
-        &[Source::File(&file)],
-        &request,
-        &job,
-        executor,
-        Some(args.budget),
-    )
-    .map_err(|why| why.to_string())?;
+    let sources: Vec<_> = files.iter().map(Source::File).collect();
+    let ran = run_job(&sources, &request, &job, executor, Some(args.budget))
+        .map_err(|why| why.to_string())?;
     writeln!(out, "{}", ran.json)
         .and_then(|()| out.flush())
         .map_err(|err| format!("writing the answer: {err}"))?;
@@ -267,7 +320,7 @@ fn main() {
 mod tests {
     use std::path::Path;
 
-    use super::{budget_of, least_limit, parse_types};
+    use super::{budget_of, least_limit, parse_source, parse_types, source_type};
 
     const GIB: u64 = 1 << 30;
 
@@ -286,6 +339,16 @@ mod tests {
         assert_eq!(budget_of(32 * GIB, 4), (31 * GIB - 3 * GIB / 8) / 4);
         assert_eq!(budget_of(2 * GIB, 4), (2 * GIB - 3 * GIB / 8) / 4 * 3 / 4);
         assert_eq!(budget_of(GIB / 4, 4), 0);
+    }
+
+    #[test]
+    fn a_source_is_a_table_and_its_files() {
+        let files = vec!["a.parquet".to_string(), "b=1/c.parquet".to_string()];
+        let source = parse_source("orders=a.parquet,b=1/c.parquet");
+        assert_eq!(source, Ok(("orders".to_string(), files)));
+        for wrong in ["orders", "=a.parquet", "orders=", "orders=a.parquet,"] {
+            assert!(parse_source(wrong).is_err(), "{wrong}");
+        }
     }
 
     /// A cgroup without a limit is held to those above it, and one with its own to the least.
@@ -313,8 +376,9 @@ mod tests {
     #[test]
     fn types_are_a_list_of_columns_and_their_types() {
         let types = parse_types("EventDate=DATE,EventTime=TIMESTAMP_S").unwrap();
-        assert_eq!(types["EventDate"], "DATE");
-        assert_eq!(types["EventTime"], "TIMESTAMP_S");
+        assert_eq!(types["EventDate"], source_type("DATE").unwrap());
+        assert_eq!(types["EventTime"], source_type("TIMESTAMP_S").unwrap());
         assert!(parse_types("EventDate").is_err());
+        assert!(parse_types("EventDate=TIME").is_err());
     }
 }

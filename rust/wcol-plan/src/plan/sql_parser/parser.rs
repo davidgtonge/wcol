@@ -1,6 +1,7 @@
 //! Recursive-descent parser from tokens to the syntax tree.
 
 use super::fold::is_number;
+use super::walk::size;
 use super::*;
 use std::borrow::Cow;
 use wcol_predicate::CmpOp;
@@ -200,8 +201,8 @@ impl<'a> Parser<'a> {
         Ok(Written::plain(vec![Expr::Star], source))
     }
 
-    /// `SELECT ... [FROM source ...] [WHERE ...] [GROUP BY ...] [HAVING ...]`, its source a
-    /// name, a nested query or a join of them; one row without FROM.
+    /// `SELECT ... [FROM source ...] [WHERE ...] [GROUP BY ...] [HAVING ...] [QUALIFY ...]`, its
+    /// source a name, a nested query or a join of them; one row without FROM.
     fn parse_select_core(&mut self) -> PResult<Written<'a>> {
         self.expect(TokKind::KwSelect)?;
         let distinct = self.eat(TokKind::KwDistinct)?;
@@ -228,6 +229,10 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
+        let qualify = match self.eat_ident_word("QUALIFY")? {
+            true => Some(self.parse_or_predicate()?),
+            false => None,
+        };
         Ok(Query {
             distinct,
             select,
@@ -235,13 +240,34 @@ impl<'a> Parser<'a> {
             where_,
             group_by,
             having,
+            qualify,
             ..Written::plain(Vec::new(), source)
         })
     }
 
     /// A FROM's source and its alias: a table or nested query, or a join of them, which has
-    /// none of its own. A RIGHT JOIN is read as a LEFT one, its sides swapped.
+    /// none of its own. A comma is a CROSS JOIN that binds less than a JOIN.
     fn parse_from(&mut self) -> PResult<(Source<'a>, Option<Ident<'a>>)> {
+        let (mut source, mut alias) = self.parse_joined()?;
+        while self.eat(TokKind::Comma)? {
+            let (right, right_alias) = self.parse_joined()?;
+            source = Source::Join(Box::new(Join {
+                kind: JoinKind::Inner,
+                left: Joined { source, alias },
+                right: Joined {
+                    source: right,
+                    alias: right_alias,
+                },
+                on: None,
+            }));
+            alias = None;
+        }
+        Ok((source, alias))
+    }
+
+    /// A table or nested query, and what JOINs join to it. A RIGHT JOIN is read as a LEFT one,
+    /// its sides swapped.
+    fn parse_joined(&mut self) -> PResult<(Source<'a>, Option<Ident<'a>>)> {
         let (mut source, mut alias) = self.parse_table()?;
         loop {
             let crossed = self.eat_ident_word("cross")?;
@@ -279,12 +305,6 @@ impl<'a> Parser<'a> {
                 on,
             }));
             alias = None;
-        }
-        if self.cur.kind == TokKind::Comma {
-            return Err(ParseError {
-                msg: "a join of tables listed by commas is not supported; name it with JOIN ... ON",
-                at: self.cur.start,
-            });
         }
         Ok((source, alias))
     }
@@ -357,8 +377,8 @@ impl<'a> Parser<'a> {
     /// with a join or a set operation.
     fn alias_follows(&self) -> bool {
         let words = "join inner left right full cross natural semi anti asof positional on using \
-                     union intersect except";
-        self.cur.kind == TokKind::Ident && !words.split(' ').any(|word| self.cur_is(word))
+                     union intersect except qualify";
+        self.is_name() && !words.split(' ').any(|word| self.cur_is(word))
     }
 
     /// Whether the token is `word`, an identifier in any case.
@@ -545,7 +565,9 @@ impl<'a> Parser<'a> {
         let mut items = Vec::new();
         loop {
             let expr = self.parse_expr_bp(0)?;
-            let alias = if self.eat(TokKind::KwAs)? || self.alias_follows() {
+            let alias = if self.eat(TokKind::KwAs)? {
+                Some(self.parse_alias()?)
+            } else if self.alias_follows() {
                 Some(self.parse_ident()?)
             } else {
                 None
@@ -571,7 +593,19 @@ impl<'a> Parser<'a> {
             } else {
                 false
             };
-            items.push(OrderItem { expr, desc });
+            let nulls_first = match self.eat_ident_word("NULLS")? {
+                true if self.eat_ident_word("FIRST")? => true,
+                true => {
+                    self.expect_ident_word("LAST")?;
+                    false
+                }
+                false => false,
+            };
+            items.push(OrderItem {
+                expr,
+                desc,
+                nulls_first,
+            });
             if !self.eat(TokKind::Comma)? {
                 break;
             }
@@ -1004,6 +1038,11 @@ impl<'a> Parser<'a> {
             | TokKind::KwMin
             | TokKind::KwMax
             | TokKind::KwApproxCountDistinct => {
+                let name = self.cur.lex;
+                if !self.calls() {
+                    self.bump()?;
+                    return Ok(Expr::Ident(Ident(name)));
+                }
                 let aggregate = self.parse_aggregate()?;
                 self.parse_over(aggregate)
             }
@@ -1087,10 +1126,32 @@ impl<'a> Parser<'a> {
             });
         }
 
+        let arg = Box::new(match self.eat_ident_word("FILTER")? {
+            true => self.parse_filter(arg)?,
+            false => arg,
+        });
         Ok(Expr::Agg {
             func,
             distinct,
-            arg: Box::new(arg),
+            arg,
+        })
+    }
+
+    /// `(WHERE p)`, after an aggregate's `FILTER`, as the argument that is NULL on the rows `p`
+    /// does not keep, which every aggregate leaves out: `CASE WHEN p THEN arg END`, of `*` a 1.
+    fn parse_filter(&mut self, arg: Expr<'a>) -> PResult<Expr<'a>> {
+        self.grow()?;
+        self.expect(TokKind::LParen)?;
+        self.expect(TokKind::KwWhere)?;
+        let when = self.parse_or_predicate()?;
+        self.expect(TokKind::RParen)?;
+        let then = match arg {
+            Expr::Star => Expr::Int(1),
+            arg => arg,
+        };
+        Ok(Expr::Case {
+            branches: vec![(when, then)],
+            otherwise: None,
         })
     }
 
@@ -1136,6 +1197,7 @@ impl<'a> Parser<'a> {
             order,
             frame,
             at_most: None,
+            alias: None,
         })))
     }
 
@@ -1174,13 +1236,31 @@ impl<'a> Parser<'a> {
         Ok(name)
     }
 
-    /// `CASE WHEN p THEN x ... [ELSE y] END`, from its `CASE`.
+    /// `CASE WHEN p THEN x ... [ELSE y] END`, from its `CASE`. `CASE value WHEN x THEN ...` is
+    /// read as `CASE WHEN value = x THEN ...`.
     fn parse_case(&mut self) -> PResult<Expr<'a>> {
         self.expect(TokKind::KwCase)?;
+        let value = match self.cur.kind {
+            TokKind::KwWhen => None,
+            _ => Some(self.parse_case_value()?),
+        };
         let mut branches = Vec::new();
         while self.eat(TokKind::KwWhen)? {
             self.grow()?;
-            let when = self.parse_or_predicate()?;
+            let when = match &value {
+                None => self.parse_or_predicate()?,
+                Some((value, size)) => {
+                    // Each branch holds a copy, whose nodes count as if written out.
+                    for _ in 1..*size {
+                        self.grow()?;
+                    }
+                    Expr::Compare {
+                        op: CmpOp::Eq,
+                        left: Box::new(value.clone()),
+                        right: Box::new(self.parse_expr_bp(0)?),
+                    }
+                }
+            };
             self.expect(TokKind::KwThen)?;
             branches.push((when, self.parse_expr_bp(0)?));
         }
@@ -1200,6 +1280,21 @@ impl<'a> Parser<'a> {
             branches,
             otherwise,
         })
+    }
+
+    /// The value a `CASE` compares with each `WHEN`'s, and how many nodes it is. One with a
+    /// subquery is refused: each branch's copy would be the same numbered query.
+    fn parse_case_value(&mut self) -> PResult<(Expr<'a>, usize)> {
+        let (at, subqueries) = (self.cur.start, self.subqueries);
+        let value = self.parse_expr_bp(0)?;
+        if self.subqueries != subqueries {
+            return Err(ParseError {
+                msg: "CASE of a subquery's value is not supported",
+                at,
+            });
+        }
+        let size = size(&value);
+        Ok((value, size))
     }
 
     /// What follows `name(`, up to its `)`: `extract(unit FROM expr)` as `extract('unit', expr)`,
@@ -1246,8 +1341,39 @@ impl<'a> Parser<'a> {
         Ok(Expr::Call { name, args })
     }
 
+    /// Whether a `(` follows the token, which calls the aggregate it names.
+    fn calls(&self) -> bool {
+        let mut rest = Lexer::new(self.lx.s);
+        rest.i = self.lx.i;
+        rest.next().is_ok_and(|next| next.kind == TokKind::LParen)
+    }
+
+    /// Whether the token is a name: an aggregate's too, which SQL keeps for no other use.
+    fn is_name(&self) -> bool {
+        let aggregates = [
+            TokKind::KwCount,
+            TokKind::KwSum,
+            TokKind::KwAvg,
+            TokKind::KwMin,
+            TokKind::KwMax,
+            TokKind::KwApproxCountDistinct,
+        ];
+        self.cur.kind == TokKind::Ident || aggregates.contains(&self.cur.kind)
+    }
+
+    /// A name after a SELECT item's `AS`, where any word is one.
+    fn parse_alias(&mut self) -> PResult<Ident<'a>> {
+        let word = self.cur.lex.bytes().next().is_some_and(is_ident_start);
+        if !word {
+            return self.parse_ident();
+        }
+        let name = Ident(self.cur.lex);
+        self.bump()?;
+        Ok(name)
+    }
+
     pub(super) fn parse_ident(&mut self) -> PResult<Ident<'a>> {
-        if self.cur.kind == TokKind::Ident {
+        if self.is_name() {
             let t = self.cur;
             self.bump()?;
             Ok(Ident(t.lex))

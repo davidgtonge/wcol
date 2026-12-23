@@ -7,6 +7,8 @@
 //! (`wcol-aggregate/docs/task-memory.md`), and its pool opens with them on Workers, in
 //! `wcs_sp_open_graph`. Natively an edge's slots are [`EDGE_BYTES`].
 
+use wcol_data::DECODED_PER_FRAME_BYTE;
+
 const KIB: usize = 1024;
 
 /// A kind of port buffer: its total across a task's ports, and each port's floor and ceiling.
@@ -53,6 +55,11 @@ impl Slots {
             input: port_bytes(INPUT_SLOTS, inputs),
             output: port_bytes(OUTPUT_SLOTS, outputs),
         }
+    }
+
+    /// The most an input slot's row frames decode to ([`DECODED_PER_FRAME_BYTE`]).
+    pub fn decoded_input(&self) -> Option<usize> {
+        self.input.checked_mul(DECODED_PER_FRAME_BYTE)
     }
 }
 

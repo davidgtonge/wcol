@@ -98,7 +98,10 @@ fn next_part(
 fn a_part_holds_its_keys_rows_in_the_order_they_came() {
     let key = |place: i64| place * 31 % 1000 - 1;
     for deep in [false, true] {
-        let (mut spill, mut runs) = (RowSpill::new(vec![KEY], RunParts::Any), HashMap::new());
+        let (mut spill, mut runs) = (
+            RowSpill::new(vec![vec![KEY]], RunParts::Any),
+            HashMap::new(),
+        );
         assert!(matches!(spill.next_step().unwrap(), Step::Send));
         for turn in 0..3 {
             let held = (0..4).map(|at| {
@@ -138,7 +141,10 @@ fn a_part_holds_its_keys_rows_in_the_order_they_came() {
 /// A part of one key does not split; the input may, as only a spill tells its keys.
 #[test]
 fn a_part_of_one_key_does_not_split() {
-    let (mut spill, mut runs) = (RowSpill::new(vec![KEY], RunParts::Any), HashMap::new());
+    let (mut spill, mut runs) = (
+        RowSpill::new(vec![vec![KEY]], RunParts::Any),
+        HashMap::new(),
+    );
     assert!(spill.splits());
     spill_rows(&mut spill, vec![rows(0..100, |_| 7)], &mut runs);
     assert_eq!(next_part(&mut spill, &mut runs).unwrap().len(), 1);
@@ -149,12 +155,15 @@ fn a_part_of_one_key_does_not_split() {
 /// A run the host fails to write, or to read, fails for a retry.
 #[test]
 fn a_failed_operation_may_be_retried() {
-    let (mut spill, mut runs) = (RowSpill::new(vec![KEY], RunParts::Any), HashMap::new());
+    let (mut spill, mut runs) = (
+        RowSpill::new(vec![vec![KEY]], RunParts::Any),
+        HashMap::new(),
+    );
     spill.start(vec![rows(0..100, |place| place)]).unwrap();
     assert!(spill.write().unwrap());
     let failed = spill.complete(false).unwrap_err();
     assert_eq!(failed.class(), ErrorClass::Retryable);
-    let mut spill = RowSpill::new(vec![KEY], RunParts::Any);
+    let mut spill = RowSpill::new(vec![vec![KEY]], RunParts::Any);
     spill_rows(&mut spill, vec![rows(0..100, |place| place)], &mut runs);
     assert!(spill.next_part().unwrap());
     assert!(matches!(spill.next_step().unwrap(), Step::Wait));
@@ -190,7 +199,7 @@ fn rows_are_ordered_by_part() {
 #[test]
 fn a_parts_own_parts_are_read_back_before_the_rest() {
     let part = |digit, run| Part {
-        extents: vec![Extent { run, at: 0, end: 9 }],
+        extents: [vec![Extent { run, at: 0, end: 9 }], Vec::new()],
         ..Part::new(digit)
     };
     let mut split: Split = Box::new(std::array::from_fn(|_| Part::new(2)));
@@ -212,4 +221,14 @@ fn rows_split_until_one_hash_or_no_digit_is_left() {
     assert!(splits(DIGITS - 1, Hashes(1, 2)));
     assert!(!splits(DIGITS, Hashes(1, 2)));
     assert!(!splits(1, Hashes(2, 2)));
+}
+
+/// A task asks for room once what it holds passes what it has: for its rows, which it spills if
+/// refused, only once what cannot spill has room.
+#[test]
+fn a_task_needs_room_first_for_what_it_cannot_spill() {
+    assert_eq!(needs(100, 40, 100, true), Needs::Nothing);
+    assert_eq!(needs(101, 40, 100, true), Needs::RoomOrSpill(101));
+    assert_eq!(needs(300, 101, 100, true), Needs::Room(101));
+    assert_eq!(needs(101, 40, 100, false), Needs::Room(101));
 }

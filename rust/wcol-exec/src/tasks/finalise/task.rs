@@ -21,7 +21,7 @@ use wcol_aggregate::stream::{FrameKind, StreamError, StreamState};
 use wcol_aggregate::{Config, ConfigError, Limit};
 
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
-use wcol_data::{OwnedWcolBatch, RowBatchWcsIngress, DECODED_PER_FRAME_BYTE};
+use wcol_data::{OwnedWcolBatch, RowBatchWcsIngress};
 
 use super::coordinator::CoordinatorStep;
 use super::tail::{split_keys, Tail};
@@ -32,9 +32,9 @@ use crate::tasks::reduce;
 use crate::tasks::reduce::program::SpillTarget;
 use crate::tasks::reduce::{schema, sized_config, Output, ReduceTask, Unsupported};
 use crate::tasks::row_sink::{parquet_sink_bytes, SINK_BYTES};
-use crate::tasks::row_spill::{self, RowSpill, Step};
+use crate::tasks::row_spill::{self, needs, Needs, RowSpill, Step};
 use crate::transport::port_budget::Slots;
-use crate::transport::spill::{Room, RunParts, SPILL_OP_RUN_READ};
+use crate::transport::spill::{Room, RunParts};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FinaliseError {
@@ -161,13 +161,14 @@ pub fn task_bytes(
 }
 
 /// What a rows finaliser holds besides its slots that its program bounds: the rows of the one
-/// slot it reads at a time, decoded ([`decoded_bytes`]) and copied once by a step, and its
+/// slot it reads at a time, decoded ([`Slots::decoded_input`]) and copied once by a step, and its
 /// sink's state. Its rows go to port 0 before it reads the next slot. The rows a sort, a window
 /// or a late read's join holds until the end, past those, and the dictionaries its ports keep
 /// for rows to come grow its room by grants ([`Rows`]), as its program carries neither the
 /// rows' width (its catalog is empty) nor its producers' dictionaries.
 fn rows_held_bytes(slots: Slots) -> Option<usize> {
-    decoded_bytes(slots)?
+    slots
+        .decoded_input()?
         .checked_mul(2)?
         .checked_add(SINK_BYTES)
 }
@@ -178,11 +179,6 @@ fn spill_floor(keys: &[u32]) -> usize {
         [] => 0,
         _ => row_spill::FLOOR_BYTES,
     }
-}
-
-/// The most a slot's row frames decode to ([`DECODED_PER_FRAME_BYTE`]).
-fn decoded_bytes(slots: Slots) -> Option<usize> {
-    slots.input.checked_mul(DECODED_PER_FRAME_BYTE)
 }
 
 /// What a merge's Parquet sink holds past [`SINK_BYTES`], given batches of its final values,
@@ -206,7 +202,7 @@ fn sink_held_bytes(program: &FinaliseProgram, slots: Slots) -> Option<usize> {
         .iter()
         .try_fold(0usize, |bytes, step| match step {
             CoordinatorStep::Parquet { .. } => {
-                bytes.checked_add(parquet_sink_bytes(decoded_bytes(slots)?)?)
+                bytes.checked_add(parquet_sink_bytes(slots.decoded_input()?)?)
             }
             #[cfg(feature = "coordinator")]
             CoordinatorStep::Json { .. } => {
@@ -378,7 +374,7 @@ impl FinaliseTask {
                     room: Room::new(spill_floor(&keys)),
                     spill: Some(keys)
                         .filter(|keys| !keys.is_empty())
-                        .map(|keys| RowSpill::new(keys, parts)),
+                        .map(|keys| RowSpill::new(vec![keys], parts)),
                     scopes: Scopes::default(),
                     copied: 0,
                 }))
@@ -495,28 +491,6 @@ impl Stream {
     }
 }
 
-/// What a task that keeps rows needs before it reads on.
-#[derive(Debug, PartialEq)]
-enum Needs {
-    Nothing,
-    /// Room for this many bytes, or it fails.
-    Room(usize),
-    /// Room for this many bytes, or it spills the rows it holds.
-    RoomOrSpill(usize),
-}
-
-/// What a task that holds `held` bytes needs, `besides` of them not its rows, with room for
-/// `room`. Where its rows may spill, as `splits` says, what cannot must have room first: a
-/// spill needs its blocks and leaves the dictionaries.
-fn needs(held: usize, besides: usize, room: usize, splits: bool) -> Needs {
-    match splits {
-        _ if held <= room => Needs::Nothing,
-        true if besides <= room => Needs::RoomOrSpill(held),
-        true => Needs::Room(besides),
-        false => Needs::Room(held),
-    }
-}
-
 impl Rows {
     /// The growth it waits on its host for, encoded: room for the rows its tail holds.
     pub(crate) fn growth(&self) -> Option<&[u8]> {
@@ -530,9 +504,7 @@ impl Rows {
 
     /// Where the bytes of the run read it waits on go.
     pub(crate) fn read_into(&mut self) -> Option<&mut [u8]> {
-        (self.spill.as_mut())
-            .filter(|spill| spill.host().op_code() == SPILL_OP_RUN_READ)?
-            .read_into()
+        self.spill.as_mut()?.read_into()
     }
 
     /// The host has answered the growth it waited on, or run the run operation.
@@ -608,7 +580,7 @@ impl Rows {
         match self.needs(tail) {
             Needs::Nothing => {}
             Needs::Room(bytes) => self.room.ask(bytes),
-            Needs::RoomOrSpill(bytes) => self.room.ask_or_spill(bytes),
+            Needs::RoomOrSpill(bytes) => self.room.ask_or_spill(bytes, 0),
         }
     }
 

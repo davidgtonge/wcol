@@ -113,7 +113,7 @@ function orderKeysSelected(sql: string): boolean {
   });
   return order[1]!
     .split(",")
-    .map((key) => normal(key.replace(/\s+(asc|desc)\s*$/i, "")))
+    .map((key) => normal(key.replace(/(\s+(asc|desc))?(\s+nulls\s+(first|last))?\s*$/i, "")))
     .every((key) => /^\d+$/.test(key) || outputs.includes(key));
 }
 

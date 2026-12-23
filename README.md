@@ -8,6 +8,7 @@ runs on your machine, in your browser and on Cloudflare.
 [Docs](https://wcol.dev/docs/) ·
 [Architecture documentation](docs/architecture.md) ·
 [Deploy to Cloudflare](docs/deploy.md) ·
+[Verify a download](SECURITY.md#verify-a-download) ·
 [Roadmap](ROADMAP.md)
 
 - **100 million rows in 96 MB of memory.** WCOL answered all 43 ClickBench queries on a 14.8 GB
@@ -17,7 +18,7 @@ runs on your machine, in your browser and on Cloudflare.
 - **Starts in 0.05 seconds.** DuckDB takes 0.15 s, and ClickHouse 0.17 s or more.
 - **Runs on Cloudflare.** One query spreads over many Durable Objects and reads Parquet straight
   from R2. Nothing runs between queries. This is the newest part, and still experimental.
-- **Runs in a browser tab.** The engine is 1.8 MB of WebAssembly, and your file stays on your
+- **Runs in a browser tab.** The engine is under 2 MB of WebAssembly, and your file stays on your
   computer.
 - **A 2 MB download.** One program for Linux, Mac and Windows, with no server to run.
 
@@ -50,6 +51,13 @@ cargo install --git https://github.com/davidgtonge/wcol --locked wcol
 wcol file.parquet 'SELECT COUNT(*) FROM t' --table t
 ```
 
+A query of several tables, or of a table of several files, names them with `--source`:
+
+```bash
+wcol --source orders=o1.parquet,o2.parquet --source customer=customer.parquet \
+  'SELECT c.name, COUNT(*) AS orders FROM orders o JOIN customer c ON o.custkey = c.custkey GROUP BY c.name'
+```
+
 `cargo install` does not read this repository's build settings. On an x86-64 CPU with AVX2, set
 `RUSTFLAGS='-C target-cpu=x86-64-v3'` for the instructions the released binaries use.
 
@@ -60,8 +68,8 @@ quarters of the memory, or all but 1 GiB on a machine with more than 4 GiB. `--t
 ## What it runs
 
 `GROUP BY`, `HAVING`, `ORDER BY`, `DISTINCT`, `WITH`, subqueries, set operations, window functions,
-and joins of a file with itself. Files are Parquet, uncompressed or with Snappy or
-ZSTD. Joins of several files, CSV and Iceberg are on the [roadmap](ROADMAP.md).
+and on your machine, joins of several files. Files are Parquet, uncompressed or with Snappy or
+ZSTD. CSV and Iceberg are on the [roadmap](ROADMAP.md).
 
 [What is supported](https://wcol.dev/docs/#features) lists this for each place WCOL runs, and
 [SQL in full](docs/sql.md) has the detail. WCOL is young, and refuses what it cannot run

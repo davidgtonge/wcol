@@ -301,10 +301,12 @@ pub fn hash_reducer_count(
     Ok(reducers)
 }
 
+/// The most scans of a table: a task takes an input stream from each.
+pub const MAX_SCANS: u32 = wcol_exec::transport::stream_pool::MAX_STREAM_INPUT_PORTS as u32;
+
 /// The most scans of either table of a JOIN: a join task takes an input stream from each scan of
 /// both.
-pub const MAX_SIDE_SCANS: u32 =
-    wcol_exec::transport::stream_pool::MAX_STREAM_INPUT_PORTS as u32 / 2;
+pub const MAX_SIDE_SCANS: u32 = MAX_SCANS / 2;
 
 /// Who sizes a reducer's table.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

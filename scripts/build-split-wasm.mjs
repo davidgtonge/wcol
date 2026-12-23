@@ -51,7 +51,7 @@ const cargo = [
   "--release",
   "--offline",
 ];
-cargo.push("--features", ["kmeans", "zstd", ...(codec ? [codec] : [])].join(","));
+cargo.push("--features", ["kmeans", ...(codec ? [codec] : [])].join(","));
 /** The C toolchain for libzstd: the environment's, or on macOS Homebrew's LLVM. */
 function wasmC() {
   if (process.env.CC_wasm32_unknown_unknown) return {};

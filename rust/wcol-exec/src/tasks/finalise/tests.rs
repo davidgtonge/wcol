@@ -1,7 +1,7 @@
 use super::*;
 use crate::program::types::{AddMultiple, AggKind, Apply, GroupValue, Operand, ValueOp};
 use crate::tasks::reduce::program::{HashReducerProgram, SpillTarget};
-use wcol_data::catalog::ColumnKind;
+use wcol_data::catalog::{ColumnKind, Logical};
 
 fn column(name: &str, kind: ColumnKind, physical: i32) -> CatalogColumn {
     CatalogColumn {
@@ -87,14 +87,14 @@ fn program() -> FinaliseProgram {
                         optional: true,
                         physical: 6,
                         type_length: 0,
-                        date: false,
+                        logical: Logical::None,
                     },
                     ExportColumn {
                         name: "EventDate".into(),
                         optional: false,
                         physical: 1,
                         type_length: 0,
-                        date: true,
+                        logical: Logical::Date,
                     },
                 ],
             },

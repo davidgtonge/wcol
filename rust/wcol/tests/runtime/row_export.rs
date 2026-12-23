@@ -8,6 +8,7 @@ mod temp;
 use std::io::Write;
 
 use temp::TempPath;
+use wcol_data::catalog::Logical;
 use wcol_data::OwnedWcolBatch;
 use wcol_parquet::{open_plan, ParquetEncode, ParquetEncodeConfig, ParquetSinkColumn};
 use wcol_plan::plan::{plan_query_graph, PhysicalPlannerConfig, ScanPlan, Shape, WcolPhysicalPlan};
@@ -33,7 +34,7 @@ fn source_bytes() -> Vec<u8> {
             optional: false,
             physical: 2,
             type_length: 0,
-            date: false,
+            logical: Logical::None,
         }],
         ParquetEncodeConfig {
             max_row_group_rows: 10,

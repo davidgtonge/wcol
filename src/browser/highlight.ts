@@ -15,7 +15,7 @@ const SHELL = new RegExp(
   "gm",
 );
 
-const escaped = (text: string) => text.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
+export const escaped = (text: string) => text.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
 
 /** `text` as HTML that reads the same, each of the grammar's named groups in a span of its own. */
 function paint(text: string, grammar: RegExp): string {

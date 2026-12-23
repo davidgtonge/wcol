@@ -61,6 +61,8 @@ pub(super) enum TokKind {
     KwIn,
     KwIs,
     KwNull,
+    KwTrue,
+    KwFalse,
     KwBetween,
     KwCase,
     KwWhen,
@@ -391,6 +393,10 @@ pub(super) fn keyword_kind(lex: &str) -> Option<TokKind> {
         TokKind::KwIs
     } else if eq_kw(lex, "null") {
         TokKind::KwNull
+    } else if eq_kw(lex, "true") {
+        TokKind::KwTrue
+    } else if eq_kw(lex, "false") {
+        TokKind::KwFalse
     } else if eq_kw(lex, "between") {
         TokKind::KwBetween
     } else if eq_kw(lex, "case") {

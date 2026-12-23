@@ -97,16 +97,9 @@ pub struct Merge {
     pub sort: Vec<SortKey>,
     pub limit: Option<Limit>,
     pub sink: Sink,
-}
-
-impl Merge {
-    /// Whether the groups may go out as a Parquet shard per hash partition: an export without
-    /// ORDER BY or LIMIT, which no one writer needs to see whole, or a HAVING only a merge's
-    /// final values keep by.
-    pub fn shards(&self) -> bool {
-        let unordered = self.sort.is_empty() && self.limit.is_none();
-        matches!(self.sink, Sink::Parquet { .. }) && unordered && self.aggregate.keep.is_none()
-    }
+    /// Whether the groups go out as a Parquet shard per hash partition, where each is whole on
+    /// one, rather than through one writer.
+    pub shards: bool,
 }
 
 /// Where a graph's root sends the rows it finishes.
@@ -375,20 +368,29 @@ pub(super) fn plan_shape(
                 true => smallest_groups_first(aggregate, limit, metadata),
                 false => sort,
             };
+            let hash = &config.hash_aggregate;
+            let exchange = |shards| {
+                aggregate_exchange(plan, hash, estimated_groups, source_rows, metadata, shards)
+            };
+            // An export without ORDER BY or LIMIT needs no one writer to see every group. Where
+            // the finaliser applies its HAVING, shards may cost partitions: memory may hold fewer
+            // sinks than reducers, and a COUNT(DISTINCT) of few groups is spread by value too. So
+            // it takes them only for many groups, and only more than one.
+            let many = |hash: Partitioning| {
+                many_groups(&aggregate.group_by, hash.partitions, metadata, source_rows)
+            };
+            let shards = written.is_some()
+                && !ordered
+                && (aggregate.keep.is_none()
+                    || (hash.max_shards > 1 && exchange(false)?.is_some_and(many)));
             let merge = Merge {
                 aggregate: aggregate.clone(),
                 sort,
                 limit,
                 sink,
+                shards,
             };
-            let hash = aggregate_exchange(
-                plan,
-                &config.hash_aggregate,
-                estimated_groups,
-                source_rows,
-                metadata,
-                merge.shards(),
-            )?;
+            let hash = exchange(shards)?;
             return Ok(match hash {
                 Some(partitioning) => Shape::Hash {
                     partitioning,

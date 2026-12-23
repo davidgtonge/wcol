@@ -5,9 +5,11 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{sync_channel, Receiver};
+use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError};
 use std::sync::Arc;
+use std::task::Poll;
 use std::thread::{Builder, JoinHandle};
+use std::time::Duration;
 
 use arrow_array::{
     make_array, new_null_array, ArrayRef, BinaryArray, RecordBatch, RecordBatchReader, StringArray,
@@ -90,6 +92,18 @@ struct Running {
 }
 
 impl RecordBatches {
+    /// As `next`, but `Pending` once `time` has passed with nothing to give: for a reader that has
+    /// something else to look at while it waits.
+    pub fn next_within(&mut self, time: Duration) -> Poll<Option<<Self as Iterator>::Item>> {
+        let running = self.running.as_ref();
+        match running.map(|running| running.batches.recv_timeout(time)) {
+            Some(Ok(batch)) => Poll::Ready(Some(Ok(batch))),
+            Some(Err(RecvTimeoutError::Timeout)) => Poll::Pending,
+            // The query has ended, and `next` says how.
+            Some(Err(RecvTimeoutError::Disconnected)) | None => Poll::Ready(self.next()),
+        }
+    }
+
     fn receive(&mut self) -> Option<WcolResult<RecordBatch>> {
         if let Ok(batch) = self.running.as_ref()?.batches.recv() {
             return Some(Ok(batch));

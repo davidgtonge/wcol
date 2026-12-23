@@ -5,7 +5,6 @@
 //! or every task (or the root) writes a Parquet object. No SQL reaches a node. Some jobs run
 //! steps first, graphs whose root rows the host hands back to [`plan_next`] for the next.
 
-use std::ops::Range;
 use std::sync::Arc;
 
 #[cfg(feature = "native")]
@@ -39,7 +38,7 @@ use crate::plan::result::check_exported;
 use crate::plan::sql_parser::{inline, KMeansOptions, Names, Query, Reads};
 #[cfg(feature = "native")]
 use crate::plan::sql_parser::{parse_query, result_types, ResultType};
-use crate::plan::subquery::{answer_subqueries, one_row, shift_sources, Answered, Sources};
+use crate::plan::subquery::{answer_subqueries, one_row, Answered, SourceTable, Sources};
 use crate::plan::table_files::TableFile;
 use wcol_data::catalog::Logical;
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
@@ -168,7 +167,7 @@ pub fn answer_types(host: &PlanRequest, columns: &[ResultColumn]) -> WcolResult<
     let sources = job_tables(&host.job.request, &host.files, &host.iceberg)?;
     let mut tables = Vec::new();
     for NamedObject { table, .. } in host.job.request.sources() {
-        let leaves = sources.files(sources.read(table)?).leaves()?;
+        let leaves = sources.table(table)?.files().leaves()?;
         let columns = leaves
             .iter()
             .map(|leaf| (leaf.name.as_str(), stored_type(leaf)));
@@ -234,7 +233,7 @@ pub fn plan_rows(host: &PlanRequest, steps: &[&[u8]]) -> WcolResult<JobPlan> {
             let names = Names::default();
             let written = parse_sql(query_sql, &sources.shapes(), &names)?;
             let (query, items) = inline(&written, &[]).map_err(sql_error)?;
-            let files = sources.files(sources.read(one_table(&query)?)?);
+            let files = sources.table(one_table(&query)?)?.files();
             let planned = plan_inlined(query, &items, files.leaves()?, &[])
                 .map_err(|err| err.context("sql"))?;
             let (mut exec, plan, columns) =
@@ -307,7 +306,7 @@ pub fn plan_rows(host: &PlanRequest, steps: &[&[u8]]) -> WcolResult<JobPlan> {
                 row_cap: *row_cap,
                 group_bytes,
             };
-            let (planned, places) = match next {
+            let (planned, table) = match next {
                 Next::Subquery(exec, columns, group_bytes) => {
                     return Ok(step(exec, columns, group_bytes))
                 }
@@ -332,12 +331,12 @@ pub fn plan_rows(host: &PlanRequest, steps: &[&[u8]]) -> WcolResult<JobPlan> {
                         group_bytes,
                     });
                 }
-                Next::Query(planned, places) => (planned, places),
+                Next::Query(planned, table) => (planned, table),
             };
-            let files = sources.files(places.clone());
+            let files = table.files();
             let (mut exec, plan, columns) =
                 plan_logical_job(planned, files, config.max_nodes, batch_rows, &config)?;
-            shift_sources(&mut exec, &sources, &places)?;
+            table.place(&mut exec)?;
             // One extra row lets the JSON formatter see that the cap hid more rows.
             // A smaller SQL limit stays in place: the root fetch is min(limit, rowCap + 1).
             tighten_root_row_cap(&mut exec, *row_cap)?;
@@ -372,7 +371,7 @@ pub fn plan_rows(host: &PlanRequest, steps: &[&[u8]]) -> WcolResult<JobPlan> {
                 prefix: prefix.clone(),
                 group_bytes,
             };
-            let (planned, places) = match next {
+            let (planned, table) = match next {
                 Next::Subquery(exec, columns, group_bytes) => {
                     return Ok(step(exec, columns, group_bytes))
                 }
@@ -404,12 +403,12 @@ pub fn plan_rows(host: &PlanRequest, steps: &[&[u8]]) -> WcolResult<JobPlan> {
                         "a JOIN's Parquet export",
                     ))
                 }
-                Next::Query(planned, places) => {
+                Next::Query(planned, table) => {
                     check_exported(&planned.1)?;
-                    (planned, places)
+                    (planned, table)
                 }
             };
-            let files = sources.files(places.clone());
+            let files = table.files();
             let bytes_per_row = 16u64.saturating_mul(files.leaves()?.len().max(1) as u64);
             let estimated = estimate_output_bytes(files.rows(), 1_000_000, bytes_per_row);
             let workers =
@@ -453,7 +452,7 @@ pub fn plan_rows(host: &PlanRequest, steps: &[&[u8]]) -> WcolResult<JobPlan> {
                 placed = place(&config)?;
             }
             let (mut exec, plan, columns) = placed;
-            shift_sources(&mut exec, &sources, &places)?;
+            table.place(&mut exec)?;
             let WcolPhysicalPlan::Scans(plan) = &plan else {
                 return Err("a Parquet export the footer answers".into());
             };
@@ -486,7 +485,7 @@ fn export_sql(sql: &Option<String>, table: &str) -> String {
 }
 
 /// The graph of a query job that runs next, after `steps`.
-enum Next {
+enum Next<'s> {
     /// A nested query's step, of its estimated group bytes.
     Subquery(ExecutionPlan, Vec<ResultColumn>, GroupBytes),
     /// A late read's first step, which picks its rows.
@@ -497,22 +496,22 @@ enum Next {
     OneRow(ExecutionPlan, Vec<ResultColumn>),
     /// A JOIN's one graph ([`plan_join`]), of its estimated group bytes.
     Joined(ExecutionPlan, Vec<ResultColumn>, GroupBytes),
-    /// The query, its nested queries answered, for the caller to place in one graph over the
-    /// objects at these places among the job's.
-    Query(PlannedQuery, Range<usize>),
+    /// The query, its nested queries answered, for the caller to place in one graph over this
+    /// table's objects.
+    Query(PlannedQuery, &'s SourceTable),
 }
 
 /// What of a query job of `sql` over `sources` runs after `steps`: each nested query that runs
 /// first, in order ([`answer_subqueries`]), then a late read's two graphs where `late` says
 /// where its rows go and the query reads late, else the query's one graph.
-fn next_graph(
+fn next_graph<'s>(
     sql: &str,
-    sources: &mut Sources,
+    sources: &'s mut Sources,
     steps: &[&[u8]],
     batch_rows: u32,
     config: &PhysicalPlannerConfig,
     late: Option<LateOutput>,
-) -> WcolResult<Next> {
+) -> WcolResult<Next<'s>> {
     let names = Names::default();
     let written = parse_sql(sql, &sources.shapes(), &names)?;
     let answered = answer_subqueries(written, sources, steps, batch_rows, config)?;
@@ -534,20 +533,21 @@ fn next_graph(
             plan.estimated_group_bytes(),
         ));
     }
-    let table = one_table(&query)?;
-    let places = sources.read(table)?;
-    let (files, numbers) = (sources.files(places.clone()), sources.numbers(table));
+    let table = sources.table(one_table(&query)?)?;
+    let files = table.files();
     let objects = files.objects();
     // A late read reads one of the job's own tables back, by the row ids of Parquet objects, which
     // name its sources.
     let late = late.filter(|_| {
-        !objects.is_empty() && sources.is_own(&places) && places.end <= MAX_SOURCES as usize
+        !objects.is_empty() && table.is_own() && table.places().end <= MAX_SOURCES as usize
     });
     let planned =
-        plan_inlined(query, &items, files.leaves()?, numbers).map_err(|err| match late {
-            Some(_) => err,
-            None => err.context("sql"),
-        })?;
+        plan_inlined(query, &items, files.leaves()?, table.numbers()).map_err(
+            |err| match late {
+                Some(_) => err,
+                None => err.context("sql"),
+            },
+        )?;
     // Before the pick runs, not once its rows are to be written.
     if let Some(LateOutput::Parquet(_)) = late {
         check_exported(&planned.1)?;
@@ -556,19 +556,19 @@ fn next_graph(
     match (late, steps) {
         (Some(_), []) => match plan_late_pick(&planned, objects, batch_rows, config)? {
             Some((mut exec, plan, columns)) => {
-                shift_sources(&mut exec, sources, &places)?;
+                table.place(&mut exec)?;
                 Ok(Next::Pick(exec, columns, plan.estimated_group_bytes))
             }
-            None => Ok(Next::Query(planned, places)),
+            None => Ok(Next::Query(planned, table)),
         },
         (Some(output), [picked]) => {
-            let start = places.start;
+            let start = table.places().start;
             let (mut exec, columns) =
                 plan_late_read(&planned, objects, start, picked, batch_rows, config, output)?;
-            shift_sources(&mut exec, sources, &places)?;
+            table.place(&mut exec)?;
             Ok(Next::ReadBack(exec, columns))
         }
-        (None, []) => Ok(Next::Query(planned, places)),
+        (None, []) => Ok(Next::Query(planned, table)),
         _ => Err("more step results than the job has steps".into()),
     }
 }

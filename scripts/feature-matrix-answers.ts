@@ -8,7 +8,8 @@
  * `DUCKDB` is DuckDB's command line, `duckdb` if not given, and must be the version ClickBench
  * publishes ([`VERSION`]).
  *
- * Run it after adding or changing a case, or a fixture. A case's file is a view named `hits`, and
+ * Run it after adding or changing a case, or a fixture. A case's file is a view named `hits`, or
+ * each of its `tables` one of its own name, and
  * DuckDB runs its `duckdb` spelling where it has one, else the ClickBench oracle's
  * (`clickbench-oracle.ts`): `approx_count_distinct` counted exactly, a limited ORDER BY's ties
  * broken by every output column, and ClickBench's day numbers and integer seconds. The first line
@@ -34,7 +35,10 @@ import { assert, ROOT } from "./harness.ts";
 
 type Case = {
   id: string;
-  file: string;
+  /** The file of its one table, `hits`, where `tables` names none. */
+  file?: string;
+  /** Its tables' files, by name. */
+  tables?: Record<string, string[]>;
   sql: string;
   /** DuckDB's own spelling, run as written. */
   duckdb?: string;
@@ -147,9 +151,15 @@ assert("rows" in running && running.rows[0]![0] === VERSION, `the answers are Du
 
 const lines = [JSON.stringify({ duckdb: VERSION })];
 for (const c of cases) {
-  const file = fixture(c.file).replaceAll("'", "''");
   const columns = randomized.has(c.id) ? CLICKBENCH_TYPES : "*";
-  const view = `CREATE VIEW hits AS SELECT ${columns} FROM read_parquet('${file}');`;
+  assert(c.tables || c.file, `${c.id} names no file`);
+  const tables = c.tables ?? { hits: [c.file!] };
+  const view = Object.entries(tables)
+    .map(([name, files]) => {
+      const list = files.map((file) => `'${fixture(file).replaceAll("'", "''")}'`).join(", ");
+      return `CREATE VIEW ${name} AS SELECT ${columns} FROM read_parquet([${list}]);`;
+    })
+    .join("\n");
   if (randomized.has(c.id)) {
     const written = c.duckdb ?? c.sql;
     const { items, orderEnd } = topLevel(written);

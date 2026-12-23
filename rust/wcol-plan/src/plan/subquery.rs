@@ -16,7 +16,9 @@ use crate::plan::distributed::ParquetOutputPolicy;
 use crate::plan::execution_graph::{ExecutionPlan, TaskProgram};
 use crate::plan::job_plan::take_footers;
 use crate::plan::join_plan::plan_join;
-use crate::plan::physical_plan::{GroupBytes, PhysicalPlannerConfig, WcolPhysicalPlan};
+use crate::plan::physical_plan::{
+    CrossSlot, GroupBytes, PhysicalPlannerConfig, WcolPhysicalPlan, MAX_SCANS,
+};
 use crate::plan::query_dispatch::{
     catalog_from_footers, plan_inlined, plan_logical_job, same_schema, sql_error,
 };
@@ -39,12 +41,16 @@ const MAX_SET_BYTES: usize = 4 << 20;
 /// The most values a list within [`MAX_SET_BYTES`] holds: as many numbers.
 const MAX_VALUES: u64 = (MAX_SET_BYTES / wcol_predicate::in_value_bytes(None)) as u64;
 
-/// The tables a job's graphs read, each a run of objects: its own, then each table step's, in
-/// the order the steps ran. An object's place among them all is the ReadAt source its scans
-/// read, so a host lists the objects it keeps in the same order, after the job's sources.
+/// The tables a job's graphs read, each a run of objects: its own, in its request's order, then
+/// each table step's, in the order the steps ran. An object's place among them all is the ReadAt
+/// source its scans read, so a host lists the objects it keeps in the same order, after the job's
+/// sources.
+#[derive(Default)]
 pub struct Sources {
     objects: Vec<(String, Arc<Plan>)>,
     tables: Vec<SourceTable>,
+    /// How many of the objects are the job's own, the first.
+    own: usize,
 }
 
 struct SourceTable {
@@ -70,17 +76,22 @@ impl StepColumns {
 }
 
 impl Sources {
-    /// The job's table `table`, its objects `ids` with their `footers`.
-    pub fn new(table: &str, ids: Vec<String>, footers: &[Arc<Plan>]) -> Self {
-        let objects: Vec<_> = ids.into_iter().zip(footers.iter().cloned()).collect();
-        Self {
-            tables: vec![SourceTable {
-                name: table.to_string(),
-                places: 0..objects.len(),
-                numbers: Vec::new(),
-            }],
-            objects,
-        }
+    /// The job's next table, `table`, its objects `ids` with their `footers`: each before any
+    /// step's.
+    pub fn add_own(&mut self, table: &str, ids: Vec<String>, footers: Vec<Arc<Plan>>) {
+        let start = self.objects.len();
+        self.objects.extend(ids.into_iter().zip(footers));
+        self.own = self.objects.len();
+        self.tables.push(SourceTable {
+            name: table.to_string(),
+            places: start..self.own,
+            numbers: Vec::new(),
+        });
+    }
+
+    /// Whether the objects at `places` are a table of the job's own, not one a step wrote.
+    pub fn is_own(&self, places: &Range<usize>) -> bool {
+        places.start < self.own
     }
 
     /// The places of the objects of table `from`.
@@ -109,14 +120,22 @@ impl Sources {
             .collect()
     }
 
-    /// The scan nodes a plan over the objects at `places` takes at most, of the job's
-    /// `max_nodes`. A scan reads one object, and a table step's are as many as the tasks that
-    /// wrote them, which may be more: its reducers, say.
-    pub fn nodes(&self, places: &Range<usize>, max_nodes: u32) -> u32 {
-        match places.start {
-            0 => max_nodes,
-            _ => max_nodes.max(places.len() as u32),
+    /// The scan nodes a plan over the objects at `places` takes at most, of `max_nodes`. A scan
+    /// reads one object, so a table of more objects takes one each, up to `most`, the input
+    /// streams of the task that reads them all: a step's, which are as many as the tasks that
+    /// wrote them, and on the native host, whose nodes are only tasks, the job's own too.
+    pub fn nodes(
+        &self,
+        places: &Range<usize>,
+        max_nodes: u32,
+        most: u32,
+        cross_slot: CrossSlot,
+    ) -> u32 {
+        if self.is_own(places) && cross_slot != CrossSlot::Thread {
+            return max_nodes.min(most);
         }
+        let objects = u32::try_from(places.len()).unwrap_or(u32::MAX);
+        max_nodes.max(objects).min(most)
     }
 
     /// The table nested query `id` wrote of its `columns`, from `step`, the footers its
@@ -329,7 +348,8 @@ fn plan_nested(
         Reads::Table(table) => {
             let places = sources.read(table.0)?;
             let objects = sources.objects(places.clone());
-            config.max_nodes = sources.nodes(&places, config.max_nodes);
+            config.max_nodes =
+                sources.nodes(&places, config.max_nodes, MAX_SCANS, config.cross_slot);
             let numbers = sources.numbers(table.0);
             let planned = plan_inlined(query, &written, same_schema(&objects)?, numbers)?;
             let output = planned.1.clone();
@@ -461,6 +481,34 @@ fn refused(why: impl Into<String>) -> WcolError {
 mod tests {
     use super::*;
     use crate::plan::sql_parser::parse_sql_v0;
+
+    /// A table of more files than the job's nodes takes a scan a file on the native host, up to
+    /// what its reader takes; elsewhere only a table a step wrote does.
+    #[test]
+    fn a_table_of_many_files_takes_a_scan_for_each() {
+        let empty = Arc::new(Plan {
+            rows: 0,
+            leaves: Vec::new(),
+            row_groups: Vec::new(),
+            chunks: Vec::new(),
+            min_bytes: Default::default(),
+            max_bytes: Default::default(),
+        });
+        let mut sources = Sources::default();
+        for (table, files) in [("a", 1), ("b", 70)] {
+            let footers = vec![Arc::clone(&empty); files];
+            sources.add_own(table, vec![String::new(); files], footers);
+        }
+        // A step's objects follow the job's own.
+        let (one, many, step) = (0..1, 1..71, 71..111);
+        assert!(sources.is_own(&many) && !sources.is_own(&step));
+        let nodes = |places, most, cross_slot| sources.nodes(places, 8, most, cross_slot);
+        assert_eq!(nodes(&one, MAX_SCANS, CrossSlot::Thread), 8);
+        assert_eq!(nodes(&many, MAX_SCANS, CrossSlot::Thread), 70);
+        assert_eq!(nodes(&many, 64, CrossSlot::Thread), 64);
+        assert_eq!(nodes(&many, MAX_SCANS, CrossSlot::DoRpcWcs), 8);
+        assert_eq!(nodes(&step, MAX_SCANS, CrossSlot::DoRpcWcs), 40);
+    }
 
     /// More than one row for a value is the request's mistake without FROM, as it is with one.
     #[test]

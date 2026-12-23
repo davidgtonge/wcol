@@ -919,6 +919,7 @@ fn wide_rows_are_read_late_when_one_pass_does_not_fit() {
     ) = plan_late_read(
         &planned,
         &objects,
+        0,
         &picked,
         32_768,
         &config,
@@ -1031,7 +1032,7 @@ fn picks(row_id_column: u32, row_group: impl Fn(u32) -> u32) -> Vec<u8> {
 fn full_hits_plans_within_256_mib() {
     use serde_json::Map;
     use std::sync::Arc;
-    use wcol::native_job::{json_body as native_body, plan};
+    use wcol::native_job::{json_body as native_body, plan, NativeTable};
     const MEMORY: u64 = 256 << 20;
     let footer = Arc::new(full_hits_footer());
     let tsv = std::fs::read_to_string(
@@ -1048,7 +1049,13 @@ fn full_hits_plans_within_256_mib() {
             continue;
         }
         let sql = sql.trim().trim_end_matches(';');
-        let body = native_body("hits", sql, 100_000, Some(MEMORY), &Map::new());
+        let body = native_body(
+            &[NativeTable::one("hits")],
+            sql,
+            100_000,
+            Some(MEMORY),
+            &Map::new(),
+        );
         let request = PlanRequest {
             max_nodes: 4,
             batch_rows: 32_768,
@@ -1131,9 +1138,15 @@ fn q23_read_back(
 ) -> ExecutionPlan {
     use serde_json::Map;
     use std::sync::Arc;
-    use wcol::native_job::{json_body as native_body, plan};
+    use wcol::native_job::{json_body as native_body, plan, NativeTable};
     let sql = "SELECT * FROM hits WHERE URL LIKE '%google%' ORDER BY EventTime LIMIT 10";
-    let body = native_body("hits", sql, 100_000, Some(memory), &Map::new());
+    let body = native_body(
+        &[NativeTable::one("hits")],
+        sql,
+        100_000,
+        Some(memory),
+        &Map::new(),
+    );
     let request = PlanRequest {
         max_nodes: 4,
         batch_rows: 32_768,
@@ -1191,9 +1204,16 @@ fn full_hits_wide_topk_reads_rows_late() {
     }
     // Ten winners in the largest row groups: each read-back scan stays near its budget.
     let picked = ten_picks(row_id_column);
-    let (ExecutionPlan::Graph { tasks, edges, .. }, columns) =
-        plan_late_read(&planned, &objects, &picked, 1024, &config, LateOutput::Rows).unwrap()
-    else {
+    let (ExecutionPlan::Graph { tasks, edges, .. }, columns) = plan_late_read(
+        &planned,
+        &objects,
+        0,
+        &picked,
+        1024,
+        &config,
+        LateOutput::Rows,
+    )
+    .unwrap() else {
         panic!("Q23 reads its rows back in a graph");
     };
     assert_eq!(columns.len(), footer.leaves.len());
@@ -2499,7 +2519,7 @@ fn a_group_key_a_frame_holds_arrives_whole_and_a_longer_one_fails() {
 /// with what it lacked. Eight scans growing at once stay within the budget together.
 #[test]
 fn a_page_past_its_room_grows_by_a_grant_within_the_budget() {
-    use wcol::native_job::json_body as native_body;
+    use wcol::native_job::{json_body as native_body, NativeTable};
     let rows = 1 << 20;
     let sum = |n: u64| (0..n).sum::<u64>();
     // The sum of a column of eight row groups that cycles through `n` values.
@@ -2530,7 +2550,13 @@ fn a_page_past_its_room_grows_by_a_grant_within_the_budget() {
     ];
     for (file, sql, nodes, row) in cases {
         let plan_within = |mib: u64| {
-            let body = native_body("t", sql, 100, Some(mib << 20), &serde_json::Map::new());
+            let body = native_body(
+                &[NativeTable::one("t")],
+                sql,
+                100,
+                Some(mib << 20),
+                &serde_json::Map::new(),
+            );
             wcol::native_job::plan(&PlanRequest {
                 max_nodes: nodes,
                 batch_rows: 32_768,

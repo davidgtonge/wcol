@@ -25,13 +25,14 @@
 mod jobs;
 
 use std::cmp::Ordering;
+use std::collections::BTreeMap;
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::mpsc;
 use std::time::Duration;
 
-use jobs::{staged_answer, Failed, FileRun};
+use jobs::{staged_tables_answer, Failed, FileRun};
 use serde::Deserialize;
 use serde_json::Value;
 use wcol::run_native::{Executor, Order, Threads};
@@ -153,11 +154,29 @@ const WORKERS: usize = 4;
 struct Case {
     id: String,
     feature: String,
+    /// The file of its one table, `hits`, where `tables` names none.
+    #[serde(default)]
     file: String,
+    /// Its tables' files, by name.
+    #[serde(default)]
+    tables: BTreeMap<String, Vec<String>>,
     sql: String,
     /// A randomized ClickBench query, which reads `hits` with [`CLICKBENCH_TYPES`].
     #[serde(skip)]
     clickbench: bool,
+}
+
+impl Case {
+    /// Each table's name and files.
+    fn tables(&self) -> Vec<(&str, Vec<PathBuf>)> {
+        if self.tables.is_empty() {
+            return vec![("hits", vec![root().join(&self.file)])];
+        }
+        let paths = |files: &Vec<String>| files.iter().map(|file| root().join(file)).collect();
+        (self.tables.iter())
+            .map(|(name, files)| (name.as_str(), paths(files)))
+            .collect()
+    }
 }
 
 /// The types ClickBench's DuckDB table gives the integers the sample stores, as the oracle's
@@ -310,8 +329,10 @@ fn run_with(
         budget: None,
         hash_reducers,
     };
-    let path = root().join(&case.file);
-    let ours = catch_unwind(AssertUnwindSafe(|| staged_answer(&path, &case.sql, &run)));
+    let tables = case.tables();
+    let ours = catch_unwind(AssertUnwindSafe(|| {
+        staged_tables_answer(&tables, &case.sql, &run)
+    }));
     let json = match ours {
         Err(_) => return (Stage::Execution, Ended::Failed("panicked".into())),
         Ok(Err((failed, err))) => {
@@ -576,7 +597,8 @@ fn window_cases_match_through_the_window_exchange() {
 #[test]
 fn a_case_file_is_in_the_repository() {
     for case in cases().0 {
-        let path = root().join(&case.file);
-        assert!(Path::new(&path).is_file(), "{}: {}", case.id, case.file);
+        for path in case.tables().iter().flat_map(|(_, paths)| paths) {
+            assert!(path.is_file(), "{}: {}", case.id, path.display());
+        }
     }
 }

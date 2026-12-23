@@ -24,11 +24,11 @@ fn parquet_export(sql: &str) -> ExecutionPlan {
         r#"{{"sources":{{"t":{{"key":"http://x/t.parquet"}}}},"sql":"{sql}","output":{{"format":"parquet","bucket":"output","prefix":"out/","targetRowGroupRows":4096,"targetFileBytes":999999999}},"hashReducers":2}}"#
     );
     let request = JobRequest::Parquet {
-        source: NamedObject {
+        sources: vec![NamedObject {
             table: "t".into(),
             locations: vec![ObjectLocation::Url("http://x/t.parquet".into())],
             types: vec![],
-        },
+        }],
         sql: Some(sql.into()),
         bucket: "output".into(),
         prefix: "out/".into(),

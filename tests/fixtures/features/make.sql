@@ -40,3 +40,15 @@ COPY (SELECT *, ResolutionWidth / 7.0 AS ratio FROM slice) TO 'codec_v2.parquet'
 COPY (SELECT UserID, DATE '2013-06-20' + CAST((WatchID // 7) % 45 AS INTEGER) AS EventDate, IsMobile
   FROM read_parquet('../../../data/hits_subset_500k.parquet') WHERE WatchID % 20 = 0
   ORDER BY EventDate, UserID) TO 'days.parquet' (FORMAT parquet);
+-- Tables of their own schemas, for queries of several (the MT cases): people, and their visits in
+-- two files, some of no person and one of nobody known; both have an `id` and a `day`.
+COPY (SELECT i::BIGINT AS id, 'person ' || i AS name, ['Oslo', 'Rome', NULL, 'Lima'][i % 4 + 1] AS city,
+             DATE '2020-01-01' + i::INTEGER AS day, i / 4.0::DOUBLE AS score
+      FROM range(40) t(i)) TO 'people.parquet' (FORMAT parquet);
+CREATE TABLE visits AS SELECT i::INTEGER AS id, CASE WHEN i % 11 = 0 THEN NULL ELSE (i * 7) % 45 END::BIGINT AS person,
+             DATE '2020-01-01' + (i % 60)::INTEGER AS day, (i % 9)::INTEGER AS pages, (i * 1.25)::DECIMAL(10,2) AS price
+      FROM range(300) t(i);
+COPY (FROM visits WHERE id < 170 ORDER BY id) TO 'visits_1.parquet' (FORMAT parquet);
+COPY (FROM visits WHERE id >= 170 ORDER BY id) TO 'visits_2.parquet' (FORMAT parquet);
+COPY (SELECT * FROM (VALUES ('Oslo', 'Norway'), ('Rome', 'Italy'), ('Paris', 'France')) t(city, country))
+  TO 'cities.parquet' (FORMAT parquet);

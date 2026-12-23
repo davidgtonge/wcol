@@ -1,9 +1,9 @@
-//! Day-1 coordinator job request: one source object, a sink, and attempt publication.
+//! A coordinator job request: its source tables, a sink, and attempt publication.
 //!
 //! SQL still chooses the rows. This module checks the request and, once the caller
 //! has the query's output field names, binds `partitionBy` to those fields.
 
-use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 
 use serde_json::Value;
 use wcol_data::catalog::{Logical, TimeUnit};
@@ -19,8 +19,9 @@ pub enum ObjectLocation {
     Url(String),
 }
 
-/// The single table a json or parquet job reads: one object, or several with one schema
-/// (`"keys": [...]` in one bucket, or http(s) URLs with no bucket). Order is the job's source order.
+/// A table a job reads: one object, or several with one schema (`"keys": [...]` in one bucket, or
+/// http(s) URLs with no bucket). A job's objects are its tables' in the tables' order, each one's
+/// in the order listed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NamedObject {
     pub table: String,
@@ -40,13 +41,13 @@ pub enum JobRequest {
     },
     Json {
         idempotency_key: Option<String>,
-        source: NamedObject,
+        sources: Vec<NamedObject>,
         sql: String,
         row_cap: u32,
     },
     Parquet {
         idempotency_key: Option<String>,
-        source: NamedObject,
+        sources: Vec<NamedObject>,
         sql: Option<String>,
         bucket: String,
         prefix: String,
@@ -73,6 +74,14 @@ impl JobRequest {
         }
     }
 
+    /// The tables the job reads, at least one, in the order their objects are listed to the host.
+    pub fn sources(&self) -> &[NamedObject] {
+        match self {
+            JobRequest::CreateModel { source, .. } => std::slice::from_ref(source),
+            JobRequest::Json { sources, .. } | JobRequest::Parquet { sources, .. } => sources,
+        }
+    }
+
     /// Output ordinals for a parquet `partitionBy`. Empty means one file per task.
     pub fn bind_partition_by(&self, output_fields: &[String]) -> Result<Vec<u32>, String> {
         match self {
@@ -86,7 +95,7 @@ impl JobRequest {
     }
 }
 
-/// Parse a `POST /jobs` body. Day 1 executes one source table.
+/// Parse a `POST /jobs` body.
 pub fn parse_job_request(body: &str) -> Result<JobRequest, String> {
     let value: Value = serde_json::from_str(body).map_err(|err| format!("job json: {err}"))?;
     let obj = value
@@ -115,7 +124,8 @@ pub fn parse_job_request(body: &str) -> Result<JobRequest, String> {
             if obj.get("output").is_some() {
                 return Err("CREATE MODEL does not take an output sink".into());
             }
-            let source = one_source(sources)?;
+            let [source] = <[NamedObject; 1]>::try_from(sources)
+                .map_err(|_| "CREATE MODEL reads one source table".to_string())?;
             // A query the planner does not read is refused as planning refuses it.
             if let Ok((query, _)) = unnest(*query, &names).and_then(|query| inline(&query, &[])) {
                 if let Some(table) = query.from.table().filter(|table| table.0 != source.table) {
@@ -186,14 +196,13 @@ pub fn bind_partition_columns(
 fn parse_json(
     idempotency_key: Option<String>,
     sql: Option<String>,
-    sources: BTreeMap<String, NamedObject>,
+    sources: Vec<NamedObject>,
     output: &Value,
 ) -> Result<JobRequest, String> {
     if output.get("partitionBy").is_some() {
         return Err("partitionBy is only valid on a parquet sink".into());
     }
     let sql = sql.ok_or_else(|| "json output requires sql".to_string())?;
-    let source = one_source(sources)?;
     let row_cap = match output.get("rowCap") {
         None => 1000,
         Some(Value::Number(number)) => number
@@ -204,7 +213,7 @@ fn parse_json(
     };
     Ok(JobRequest::Json {
         idempotency_key,
-        source,
+        sources,
         sql,
         row_cap,
     })
@@ -213,10 +222,12 @@ fn parse_json(
 fn parse_parquet(
     idempotency_key: Option<String>,
     sql: Option<String>,
-    sources: BTreeMap<String, NamedObject>,
+    sources: Vec<NamedObject>,
     output: &Value,
 ) -> Result<JobRequest, String> {
-    let source = one_source(sources)?;
+    if sql.is_none() && sources.len() > 1 {
+        return Err("an export of several tables needs sql".into());
+    }
     let bucket = required_string(output, "bucket")?;
     let prefix = required_string(output, "prefix")?;
     if prefix.is_empty() {
@@ -258,7 +269,7 @@ fn parse_parquet(
         .map_err(|_| "targetRowGroupRows does not fit".to_string())?;
     Ok(JobRequest::Parquet {
         idempotency_key,
-        source,
+        sources,
         sql,
         bucket,
         prefix,
@@ -269,34 +280,37 @@ fn parse_parquet(
     })
 }
 
-fn parse_sources(value: Option<&Value>) -> Result<BTreeMap<String, NamedObject>, String> {
-    let Some(value) = value else {
-        return Ok(BTreeMap::new());
-    };
-    let obj = value
+/// The tables of `sources`, by name. A query finds a table by its name in either case of ASCII
+/// letters, and names of `#` are the planner's own, a step's table's.
+fn parse_sources(value: Option<&Value>) -> Result<Vec<NamedObject>, String> {
+    let tables = value
+        .ok_or("sources is required")?
         .as_object()
-        .ok_or_else(|| "sources must be an object of table names".to_string())?;
-    let mut sources = BTreeMap::new();
-    for (table, location) in obj {
+        .filter(|tables| !tables.is_empty())
+        .ok_or("sources must be an object of table names")?;
+    let mut names = BTreeSet::new();
+    let source = |(table, location): (&String, &Value)| {
         if table.is_empty() {
-            return Err("source table name is empty".into());
+            return Err("source table name is empty".to_string());
+        }
+        if table.starts_with('#') {
+            return Err(format!(
+                "sources.{table}: a table's name cannot start with #"
+            ));
+        }
+        if !names.insert(table.to_ascii_lowercase()) {
+            return Err(format!(
+                "sources.{table}: another table's name but for case"
+            ));
         }
         let what = format!("sources.{table}");
-        let source = NamedObject {
+        Ok(NamedObject {
             table: table.clone(),
             locations: parse_table_objects(location, &what)?,
             types: parse_types(location.get("types"), &what)?,
-        };
-        sources.insert(table.clone(), source);
-    }
-    Ok(sources)
-}
-
-fn one_source(sources: BTreeMap<String, NamedObject>) -> Result<NamedObject, String> {
-    if sources.len() != 1 {
-        return Err("day 1 runs one source table".into());
-    }
-    Ok(sources.into_values().next().unwrap())
+        })
+    };
+    tables.iter().map(source).collect()
 }
 
 /// `"types": {"EventDate": "DATE", "EventTime": "TIMESTAMP_S"}`: integer columns read as days
@@ -437,9 +451,40 @@ mod tests {
 
     #[test]
     fn request_shape_rejections() {
-        assert!(parse_job_request(r#"{"sources":{"a":{"bucket":"b","key":"a"},"c":{"bucket":"b","key":"c"}},"sql":"select 1","output":{"format":"json"}}"#).is_err());
         assert!(parse_job_request(r#"{"sources":{"hits":{"bucket":"in","key":"hits/*"}},"output":{"format":"parquet","bucket":"out","prefix":"hits/"}}"#).is_err());
         assert!(parse_job_request(r#"{"output":{"format":"concat","bucket":"out","key":"merged.parquet"},"inputs":[{"bucket":"out","key":"a.parquet"}]}"#).is_err());
+    }
+
+    #[test]
+    fn a_job_may_name_several_tables() {
+        let body = |tables: &[&str], rest: &str| {
+            let source =
+                |name: &&str| format!(r#""{name}":{{"bucket":"b","key":"{name}.parquet"}}"#);
+            let sources: Vec<String> = tables.iter().map(source).collect();
+            parse_job_request(&format!(
+                r#"{{"sources":{{{}}},{rest}}}"#,
+                sources.join(",")
+            ))
+        };
+        let json = r#""sql":"select 1","output":{"format":"json"}"#;
+        let job = body(&["orders", "customer"], json).unwrap();
+        let names: Vec<_> = job.sources().iter().map(|source| &source.table).collect();
+        assert_eq!(names, ["customer", "orders"]);
+        for (tables, why) in [
+            (&["orders", "Orders"][..], "but for case"),
+            (&["#0"][..], "cannot start with #"),
+            (&[][..], "sources must be"),
+        ] {
+            let err = body(tables, json).unwrap_err();
+            assert!(err.contains(why), "{tables:?}: {err}");
+        }
+        let export = r#""output":{"format":"parquet","bucket":"out","prefix":"p/"}"#;
+        assert!(body(&["a"], export).is_ok());
+        let err = body(&["a", "b"], export).unwrap_err();
+        assert!(err.contains("needs sql"), "{err}");
+        let model = r#""sql":"CREATE MODEL m OPTIONS (model_type='kmeans', num_clusters=2) AS SELECT x FROM a""#;
+        let err = body(&["a", "b"], model).unwrap_err();
+        assert!(err.contains("one source table"), "{err}");
     }
 
     #[test]
@@ -465,7 +510,7 @@ mod tests {
                 &format!(r#""key": "hits.parquet", "types": {types}"#),
             );
             parse_job_request(&body).map(|job| match job {
-                JobRequest::Parquet { source, .. } => source.types,
+                JobRequest::Parquet { mut sources, .. } => sources.remove(0).types,
                 _ => panic!("a parquet job"),
             })
         };
@@ -529,14 +574,14 @@ mod tests {
                 r#"{{"sources":{{"hits":{source}}},"sql":"select count(*) from hits","output":{{"format":"json"}}}}"#
             )
         };
-        let JobRequest::Json { source, .. } = parse_job_request(&body(
+        let JobRequest::Json { sources, .. } = parse_job_request(&body(
             r#"{"bucket":"b","keys":["p/0.parquet","p/1.parquet"]}"#,
         ))
         .unwrap() else {
             panic!("not json");
         };
         assert_eq!(
-            source.locations,
+            sources[0].locations,
             vec![
                 ObjectLocation::Bucket {
                     bucket: "b".into(),
@@ -548,14 +593,14 @@ mod tests {
                 },
             ]
         );
-        let JobRequest::Json { source, .. } = parse_job_request(&body(
+        let JobRequest::Json { sources, .. } = parse_job_request(&body(
             r#"{"keys":["https://data.example/a.parquet","http://data.example/b.parquet"]}"#,
         ))
         .unwrap() else {
             panic!("not json");
         };
         assert_eq!(
-            source.locations,
+            sources[0].locations,
             vec![
                 ObjectLocation::Url("https://data.example/a.parquet".into()),
                 ObjectLocation::Url("http://data.example/b.parquet".into()),

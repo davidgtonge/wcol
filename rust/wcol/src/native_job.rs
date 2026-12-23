@@ -133,24 +133,51 @@ pub struct JobRun {
     pub graphs: Vec<GraphRun>,
 }
 
-/// The body of a JSON job of `sql` over one Parquet `table`, of at most `row_cap` rows, planned
-/// for the native host, with planner `hints` (`hashReducers`, `targetGroupBytes`, ...). A host
+/// A table of a native job: its name, how many Parquet files it has, and its integer columns
+/// read as other types, as a job's source `types` name them. A job's files are listed table by
+/// table in the order of the tables' names.
+pub struct NativeTable<'a> {
+    pub name: &'a str,
+    pub files: usize,
+    pub types: Map<String, Value>,
+}
+
+impl<'a> NativeTable<'a> {
+    /// Table `name` of one file, its columns as the file types them.
+    pub fn one(name: &'a str) -> Self {
+        Self {
+            name,
+            files: 1,
+            types: Map::new(),
+        }
+    }
+}
+
+/// The body of a JSON job of `sql` over `tables`, of at most `row_cap` rows, planned for the
+/// native host, with planner `hints` (`hashReducers`, `targetGroupBytes`, ...). A host
 /// that runs each graph within `memory` bytes (none: no limit) plans its graphs' floors to fit
 /// it (`memoryBytes`), and sizes its reducers' tables to it when it opens each graph.
 pub fn json_body(
-    table: &str,
+    tables: &[NativeTable<'_>],
     sql: &str,
     row_cap: u32,
     memory: Option<u64>,
     hints: &Map<String, Value>,
 ) -> String {
+    // The planner reads only the footers it is given, so the keys name files it never opens.
+    let source = |table: &NativeTable<'_>| {
+        let key = |file| format!("http://x/{}/{file}.parquet", table.name);
+        let keys: Vec<String> = (0..table.files).map(key).collect();
+        let source = json!({"keys": keys, "types": table.types});
+        (table.name.to_string(), source)
+    };
     let mut body = hints.clone();
     body.extend(memory.map(|bytes| ("memoryBytes".into(), json!(bytes))));
     body.extend([
         ("host".into(), json!("native")),
         (
             "sources".into(),
-            json!({ table: {"key": format!("http://x/{table}.parquet")} }),
+            Value::Object(tables.iter().map(source).collect()),
         ),
         ("sql".into(), json!(sql)),
         (

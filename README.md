@@ -50,6 +50,13 @@ cargo install --git https://github.com/davidgtonge/wcol --locked wcol
 wcol file.parquet 'SELECT COUNT(*) FROM t' --table t
 ```
 
+A query of several tables, or of a table of several files, names them with `--source`:
+
+```bash
+wcol --source orders=o1.parquet,o2.parquet --source customer=customer.parquet \
+  'SELECT c.name, COUNT(*) AS orders FROM orders o JOIN customer c ON o.custkey = c.custkey GROUP BY c.name'
+```
+
 `cargo install` does not read this repository's build settings. On an x86-64 CPU with AVX2, set
 `RUSTFLAGS='-C target-cpu=x86-64-v3'` for the instructions the released binaries use.
 

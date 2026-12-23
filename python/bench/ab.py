@@ -1,4 +1,4 @@
-"""Before and after, on one machine, alternating run by run: ab.py <before python> <after python> <parquet> [rounds]"""
+"""Builds on one machine, alternating run by run: ab.py <parquet> <rounds> <python>..., the first the one the rest are compared with"""
 import json, statistics, subprocess, sys
 
 ONE = r'''
@@ -24,23 +24,25 @@ for _ in range(3):
 digest = None if job == "polars" else [frame.height] + [str(frame[c].hash(1).sum()) for c in frame.columns]
 print(json.dumps([min(o[0] for o in out), min(o[1] for o in out), digest]))
 '''
-before, after, path = sys.argv[1:4]
-rounds = int(sys.argv[4]) if len(sys.argv) > 4 else 5
+path, rounds, builds = sys.argv[1], int(sys.argv[2]), sys.argv[3:]
 def one(python, job, threads):
     ran = subprocess.run([python, "-c", ONE, path, job, str(threads)], capture_output=True, text=True)
     if ran.returncode:
         sys.exit(ran.stderr)
     return json.loads(ran.stdout)
-print("| job | threads | before wall / CPU ms | after wall / CPU ms | wall change | CPU change |\n|---|--:|--:|--:|--:|--:|")
+names = [build.split("/")[-3] for build in builds]
+print("| job | threads | " + " | ".join(names) + " |\n|---|--:|" + "--:|" * len(names))
 mid = lambda runs, at: statistics.median(run[at] for run in runs)
 for job, threads in [("load", 1), ("load", 2), ("load", 4), ("text", 4), ("region", 4), ("group", 4)]:
-    b, a = [], []
+    runs = {build: [] for build in builds}
     for r in range(rounds):
-        for which, runs in ([(before, b), (after, a)] if r % 2 == 0 else [(after, a), (before, b)]):
-            runs.append(one(which, job, threads))
-    if any(run[2] != b[0][2] for run in b + a):
+        for build in builds[r % len(builds):] + builds[:r % len(builds)]:
+            runs[build].append(one(build, job, threads))
+    every = [run for of in runs.values() for run in of]
+    if any(run[2] != every[0][2] for run in every):
         sys.exit(f"{job}: the answers differ")
-    w, c = mid(a, 0) / mid(b, 0) - 1, mid(a, 1) / mid(b, 1) - 1
-    print(f"| {job} | {threads} | {mid(b,0):.0f} / {mid(b,1):.0f} | {mid(a,0):.0f} / {mid(a,1):.0f} | {w:+.0%} | {c:+.0%} |", flush=True)
-p = [one(after, "polars", 4) for _ in range(rounds)]
-print(f"\nPolars streaming, load: {mid(p,0):.0f} / {mid(p,1):.0f} ms. All answers equal before and after.")
+    first = mid(runs[builds[0]], 0)
+    cells = [f"{mid(of,0):.0f} / {mid(of,1):.0f} ({mid(of,0)/first-1:+.0%})" for of in runs.values()]
+    print(f"| {job} | {threads} | " + " | ".join(cells) + " |", flush=True)
+p = [one(builds[-1], "polars", 4) for _ in range(rounds)]
+print(f"\nWall / CPU ms. Polars streaming, load: {mid(p,0):.0f} / {mid(p,1):.0f}. Every build's answers are equal.")

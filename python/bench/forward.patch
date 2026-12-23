@@ -753,3 +753,93 @@ index efacc444..2d63aa29 100644
              copied: 0,
          };
          let (first, rest) = bytes.split_at(bytes.len() / 2);
+diff --git a/rust/wcol-plan/src/plan/query_dispatch.rs b/rust/wcol-plan/src/plan/query_dispatch.rs
+index 68e530cd..abc4c0da 100644
+--- a/rust/wcol-plan/src/plan/query_dispatch.rs
++++ b/rust/wcol-plan/src/plan/query_dispatch.rs
+@@ -608,7 +608,10 @@ pub(crate) fn shape_graph(
+             project,
+             sink,
+         } => {
+-            let project = root_project(*sink, project, columns);
++            // An answer's reader finds each column by its id, so rows that hold just those it has
++            // need no projection, and with no other step their frames pass on whole.
++            let project = root_project(*sink, project, columns)
++                .filter(|project| *sink != Sink::Rows || !send_just(&programs, project));
+             let file = row_file(*sink, catalog(&programs), windows, columns)?;
+             let steps = row_steps(windows, sort, *limit, project.as_deref(), file);
+             let root = row_root_program(programs.len() as u32, steps);
+@@ -652,6 +655,17 @@ pub(crate) fn shape_graph(
+     }
+ }
+ 
++/// Whether every one of `programs` sends rows of just `columns`, in any order.
++fn send_just(programs: &[NodeProgram], columns: &[u32]) -> bool {
++    programs.iter().all(|node| match &node.program.output {
++        ScanOutput::Rows(rows) => {
++            rows.columns.iter().all(|column| columns.contains(column))
++                && columns.iter().all(|column| rows.columns.contains(column))
++        }
++        ScanOutput::Combine(_) => false,
++    })
++}
++
+ /// What a row query's root projects its rows to, in the order of `columns`: a file has every
+ /// result column, though two be one column of the rows, which an answer holds once.
+ fn root_project(
+diff --git a/rust/wcol/tests/runtime/job_plan.rs b/rust/wcol/tests/runtime/job_plan.rs
+index 7410195a..a63011cb 100644
+--- a/rust/wcol/tests/runtime/job_plan.rs
++++ b/rust/wcol/tests/runtime/job_plan.rs
+@@ -29,7 +29,9 @@ use wcol_exec::transport::stream_pool::{
+ };
+ use wcol_parquet::plan_footer;
+ use wcol_plan::plan::execution_graph::{result_json, EdgeTransport};
+-use wcol_plan::plan::job_plan::{job_sources, plan_job, plan_next, JobPlan, PlanRequest};
++use wcol_plan::plan::job_plan::{
++    job_sources, plan_job, plan_next, plan_rows, JobPlan, PlanRequest,
++};
+ 
+ use wcol_plan::plan::{
+     concat_program_from_footers, ExecutionPlan, ExecutionTask, RootOutputKind, TableFile,
+@@ -84,6 +86,40 @@ fn scan_sends(exec: &ExecutionPlan) -> Vec<wcol_exec::tasks::scan::program::RowS
+         .collect()
+ }
+ 
++/// The steps of the root of `sql` over the hits sample, as rows.
++fn rows_root_steps(sql: &str) -> Vec<CoordinatorStep> {
++    use wcol::native_job::{json_job as native_job, NativeTable};
++    use wcol_plan::plan::job::PlannerHints;
++
++    let request = PlanRequest {
++        max_nodes: 2,
++        batch_rows: 1024,
++        job: native_job(&[NativeTable::one("t")], sql, 0, PlannerHints::native(None)),
++        files: vec![TableFile::Parquet(footer(&hits_subset()))],
++        min_bytes_per_node: None,
++        hash_reducers: None,
++    };
++    let JobPlan::Json { exec, .. } = plan_rows(&request, &[]).unwrap() else {
++        panic!("one graph gives the rows");
++    };
++    root_steps(&exec)
++}
++
++/// Rows whose scans send just the columns asked for need no step at the root, whatever their
++/// order, so their frames pass on whole. A column only a sort reads leaves there.
++#[test]
++fn a_root_projects_only_columns_its_scans_send_besides_the_answers() {
++    for sql in [
++        "SELECT UserID, EventTime, RegionID FROM t",
++        "SELECT UserID, UserID AS u, EventTime FROM t WHERE RegionID = 229",
++    ] {
++        assert_eq!(rows_root_steps(sql), [], "{sql}");
++    }
++    let sorted = rows_root_steps("SELECT UserID FROM t ORDER BY EventTime");
++    let projects = |step: &CoordinatorStep| matches!(step, CoordinatorStep::Project(_));
++    assert!(sorted.iter().any(projects), "{sorted:?}");
++}
++
+ /// How many of `exec`'s tasks run a scan program.
+ fn scan_programs_in(exec: &ExecutionPlan) -> usize {
+     scan_tasks(exec).len()

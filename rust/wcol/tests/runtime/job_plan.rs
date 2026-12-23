@@ -2599,8 +2599,9 @@ fn a_page_past_its_room_grows_by_a_grant_within_the_budget() {
     }
 }
 
-/// An export that runs within a budget runs within a larger one, where more of its scans run at
-/// once: each asks for room for its rows' text, and waits for what the others hold.
+/// An export that runs within a budget runs within the larger ones too, where more of its scans
+/// run at once: each asks for room for its rows' text, and waits for what the others hold. These
+/// ask for no more than half a floor where two scans fit, which is what `Pool::left_by` allows for.
 #[test]
 fn a_larger_budget_refuses_no_export_that_ran() {
     use compact_parquet_thrift::encode::{Column, ColumnValues, SNAPPY};

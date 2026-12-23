@@ -61,6 +61,7 @@ use wcol_data::error::ErrorClass;
 use wcol_parquet::Plan;
 use wcol_plan::plan::job::{parse_hints, Host, Job, PlannerHints};
 use wcol_plan::plan::job_plan::PlanRequest;
+use wcol_plan::plan::TableFile;
 
 /// Workers' batch rows (`plan-dispatch.ts`).
 const BATCH_ROWS: u32 = 32_768;
@@ -228,7 +229,7 @@ fn request(job: Job, footer: Arc<Plan>, args: &Args) -> PlanRequest {
         max_nodes: args.nodes,
         batch_rows: BATCH_ROWS,
         job,
-        footers: vec![footer],
+        files: vec![TableFile::Parquet(footer)],
         iceberg: Vec::new(),
         min_bytes_per_node: None,
         hash_reducers: None,

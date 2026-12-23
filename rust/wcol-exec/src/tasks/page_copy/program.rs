@@ -107,8 +107,9 @@ fn check(program: &PageCopyProgram) -> WcolResult<()> {
             program.inputs
         )));
     }
-    if program.columns.is_empty() || program.row_groups.is_empty() {
-        return Err(WcolError::from("a page copy needs columns and row groups"));
+    // Inputs of no rows may have no row groups: neither then has the copy.
+    if program.columns.is_empty() {
+        return Err(WcolError::from("a page copy needs columns"));
     }
     let ends = |chunk: &CopiedChunk| {
         chunk.start.checked_add(chunk.compressed).is_some() && chunk.dictionary <= chunk.compressed

@@ -35,10 +35,10 @@ jobs:
       # Includes the memory-plateau harness (`--features memory-plateau`).
       - name: Tests
         run: npm run test:rust
-      # The steps above and the Wasm build turn on the optional `kmeans` feature (CREATE
-      # MODEL). The native default leaves it out: lint that build, and check it refuses a model.
-      - name: Without k-means
-        run: npm run test:rust:no-kmeans
+      # The steps above turn on the optional `kmeans` (CREATE MODEL) and `iceberg` features. The
+      # native default leaves both out: lint that build, and check it refuses what needs them.
+      - name: Without the optional features
+        run: npm run test:rust:default
 
   # The Wasm, the Workers and the TypeScript, and what those run beside: the native binaries.
   check:
@@ -54,8 +54,9 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: rust
-      - name: Binaryen (wasm-opt)
-        run: sudo apt-get update && sudo apt-get install -y binaryen
+      # clang and llvm-ar compile libzstd's C, for ZSTD pages, to Wasm.
+      - name: Binaryen (wasm-opt), clang and LLVM
+        run: sudo apt-get update && sudo apt-get install -y binaryen clang llvm
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
@@ -81,6 +82,11 @@ jobs:
       # sample, with DuckDB as the oracle.
       - name: ClickBench on Miniflare
         run: npm run clickbench:local
+      # Last, as it puts another coordinator in the default one's place.
+      - name: Iceberg jobs
+        run: |
+          node scripts/build-split-wasm.mjs coordinator iceberg
+          npx tsx --test tests/iceberg-job.test.ts
 
   # The native host's own tests, spilling included, on Windows. macOS runs them before a
   # release (release.yml): GitHub has too few of its runners for every PR to wait for one.

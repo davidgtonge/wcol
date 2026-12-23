@@ -65,40 +65,6 @@ pub fn encode_kmeans_moments(moments: &FeatureMoments, sample: &[f64]) -> Vec<u8
     wire
 }
 
-pub fn kmeans_normalization(moments: &FeatureMoments) -> (Vec<f64>, Vec<f64>) {
-    let means: Vec<f64> = moments
-        .counts
-        .iter()
-        .enumerate()
-        .map(|(column, count)| {
-            if *count == 0 {
-                0.0
-            } else {
-                moments.sums[column] / *count as f64
-            }
-        })
-        .collect();
-    let scales: Vec<f64> = moments
-        .counts
-        .iter()
-        .enumerate()
-        .map(|(column, count)| {
-            if *count == 0 {
-                return 0.0;
-            }
-            let variance = (moments.sum_squares[column] / *count as f64
-                - means[column] * means[column])
-                .max(0.0);
-            if variance <= f64::EPSILON {
-                0.0
-            } else {
-                variance.sqrt()
-            }
-        })
-        .collect();
-    (means, scales)
-}
-
 pub fn encode_kmeans_normalization(means: &[f64], scales: &[f64]) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(8 + means.len() * 16);
     bytes.extend_from_slice(b"WKN1");

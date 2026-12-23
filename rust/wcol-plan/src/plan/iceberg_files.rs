@@ -16,12 +16,28 @@ use wcol_parquet::physical_type::{
 
 /// `files`' footers, each with the leaves of a table of `columns`, in order: its own chunks
 /// where it has the column, by field id, and [`footer::Chunk::ABSENT`] where it was written
-/// before the column was added.
-pub fn as_table(columns: &[Column], files: &[&Plan]) -> WcolResult<Vec<Plan>> {
+/// before the column was added. `partitioned` has the columns, by field id, whose value in each
+/// file its partition holds; it may be empty.
+pub fn as_table(
+    columns: &[Column],
+    files: &[&Plan],
+    partitioned: &[Vec<i32>],
+) -> WcolResult<Vec<Plan>> {
     let places = files
         .iter()
         .map(|file| places(file))
         .collect::<WcolResult<Vec<_>>>()?;
+    for column in columns {
+        let left_out = |(places, partitioned): (&BTreeMap<i32, usize>, &Vec<i32>)| {
+            partitioned.contains(&column.id) && !places.contains_key(&column.id)
+        };
+        if places.iter().zip(partitioned).any(left_out) {
+            return Err(refused(format!(
+                "column {}, whose value a data file leaves to its partition",
+                column.name
+            )));
+        }
+    }
     let leaves = columns
         .iter()
         .map(|column| table_leaf(column, files, &places))

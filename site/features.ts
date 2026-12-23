@@ -15,15 +15,14 @@ const FEATURES: readonly { readonly group: string; readonly rows: readonly Featu
   {
     group: "Files",
     rows: [
-      ["Parquet, with Snappy or no compression", EVERYWHERE],
-      ["Parquet with ZSTD", ["yes", "no", "no"]],
+      ["Parquet, with Snappy, ZSTD or no compression", EVERYWHERE],
       ["Parquet with GZIP, LZ4 or Brotli", NOWHERE, "On your machine, GZIP needs a build from source with <code>--features gzip</code>."],
       ["Numbers, booleans, text, dates, times, UUIDs, and decimals of up to 18 digits", EVERYWHERE],
       ["Nested columns, wider decimals, intervals and INT96 timestamps", NOWHERE],
       ["A file at a URL", ["no", "yes", "yes"], "Its server must answer range requests."],
       ["Several files read as one table", ["yes", "no", "yes"]],
-      ["CSV", ["soon", "no", "no"]],
-      ["Iceberg tables", ["soon", "soon", "soon"]],
+      ["CSV", ["yes", "no", "no"], "A table of CSV has one file."],
+      ["Iceberg tables", ["soon", "soon", "yes"], `They need <a href="/docs/deploy/#iceberg-catalogs">a build with Iceberg</a>.`],
     ],
   },
   {
@@ -77,7 +76,7 @@ const FEATURES: readonly { readonly group: string; readonly rows: readonly Featu
     group: "Output and tools",
     rows: [
       ["Rows as JSON", EVERYWHERE],
-      ["Results as Parquet files", ["yes", "no", "yes"], "Not of a join yet."],
+      ["Results as Parquet files", ["yes", "no", "yes"]],
       ["A dbt adapter", ["soon", "no", "no"]],
     ],
   },

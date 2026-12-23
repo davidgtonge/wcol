@@ -5,6 +5,7 @@
 use serde_json::Value as Json;
 
 use crate::inflate::inflate;
+use crate::room::{json_bytes, Room};
 use crate::Error::{self, Malformed, Unsupported};
 
 const CUT_SHORT: Error = Malformed("an Avro file is cut short");
@@ -67,13 +68,18 @@ impl<'a> Record<'a> {
     }
 }
 
-/// Give `each` every record of `file`, with the fields named by `wanted`.
+/// Give `each` every record of `file`, with the fields named by `wanted`. It returns the bytes
+/// it keeps of the record, which are taken from `room`.
 pub(crate) fn for_each_record(
     file: &[u8],
     wanted: &[i32],
-    mut each: impl FnMut(&Record<'_>) -> Result<(), Error>,
+    room: &mut Room,
+    mut each: impl FnMut(&Record<'_>) -> Result<u64, Error>,
 ) -> Result<(), Error> {
-    let mut input = Input(file);
+    let mut input = Input {
+        left: file,
+        room: *room,
+    };
     if input.take(4)? != b"Obj\x01" {
         return Err(Malformed("not an Avro file"));
     }
@@ -87,11 +93,16 @@ pub(crate) fn for_each_record(
         }
         Ok(())
     })?;
-    let schema = serde_json::from_slice(schema.ok_or(Malformed("an Avro file without a schema"))?)
-        .map_err(|_| Malformed("an Avro schema that is not JSON"))?;
+    let schema = schema.ok_or(Malformed("an Avro file without a schema"))?;
+    // Resolved, it takes less than as JSON.
+    let schema_bytes = json_bytes(schema);
+    room.less(schema_bytes)?;
+    let schema =
+        serde_json::from_slice(schema).map_err(|_| Malformed("an Avro schema that is not JSON"))?;
     let Schema::Record(fields) = resolve(&schema, wanted)? else {
         return Err(Malformed("an Avro file of values that are not records"));
     };
+    drop(schema);
     let deflated = match codec {
         b"null" => false,
         b"deflate" => true,
@@ -102,24 +113,30 @@ pub(crate) fn for_each_record(
     };
     let sync = input.take(16)?;
     let mut inflated = Vec::new();
-    while !input.0.is_empty() {
+    while !input.left.is_empty() {
         let records = input.long()?;
         let block = input.bytes()?;
         if input.take(16)? != sync {
             return Err(Malformed("an Avro block without its sync marker"));
         }
-        let mut block = Input(match deflated {
-            true => inflate(block, &mut inflated)?,
-            false => block,
-        });
+        let (left, beside) = match deflated {
+            true => inflate(block, &mut inflated, *room)?,
+            false => (block, *room),
+        };
+        let mut beside = beside.less(schema_bytes)?;
+        let mut block = Input { left, room: beside };
         for _ in 0..records {
             // Each takes a byte at least, so a false count ends here.
-            if block.0.is_empty() {
+            if block.left.is_empty() {
                 return Err(CUT_SHORT);
             }
-            each(&block.record(&fields)?)?;
+            // The values of the record before are let go of.
+            block.room = beside;
+            let kept = each(&block.record(&fields)?)?;
+            beside = beside.less(kept)?;
+            *room = room.less(kept)?;
         }
-        if records < 0 || !block.0.is_empty() {
+        if records < 0 || !block.left.is_empty() {
             return Err(Malformed("an Avro block of another number of records"));
         }
     }
@@ -170,13 +187,17 @@ fn resolve(json: &Json, wanted: &[i32]) -> Result<Schema, Error> {
     })
 }
 
-/// The bytes not yet read.
-struct Input<'a>(&'a [u8]);
+struct Input<'a> {
+    /// The bytes not yet read.
+    left: &'a [u8],
+    /// For the values read of them.
+    room: Room,
+}
 
 impl<'a> Input<'a> {
     fn take(&mut self, len: usize) -> Result<&'a [u8], Error> {
-        let (taken, rest) = self.0.split_at_checked(len).ok_or(CUT_SHORT)?;
-        self.0 = rest;
+        let (taken, rest) = self.left.split_at_checked(len).ok_or(CUT_SHORT)?;
+        self.left = rest;
         Ok(taken)
     }
 
@@ -214,12 +235,12 @@ impl<'a> Input<'a> {
             for _ in 0..count.unsigned_abs() {
                 // The list's closing zero is still to come, so a false count ends here even if
                 // its items take no bytes.
-                if self.0.is_empty() {
+                if self.left.is_empty() {
                     return Err(CUT_SHORT);
                 }
-                let before = self.0.len();
+                let before = self.left.len();
                 item(self)?;
-                if self.0.len() == before {
+                if self.left.len() == before {
                     return Err(Malformed("an Avro list of items without bytes"));
                 }
             }
@@ -227,7 +248,9 @@ impl<'a> Input<'a> {
     }
 
     fn record(&mut self, fields: &[(Option<i32>, Schema)]) -> Result<Record<'a>, Error> {
-        let mut values = Vec::new();
+        let wanted = fields.iter().filter(|(id, _)| id.is_some()).count();
+        self.room = (self.room).less((wanted * size_of::<(i32, Value<'_>)>()) as u64)?;
+        let mut values = Vec::with_capacity(wanted);
         for (id, schema) in fields {
             match id {
                 Some(id) => values.push((*id, self.value(schema)?)),
@@ -255,6 +278,8 @@ impl<'a> Input<'a> {
             Schema::Array(items) => {
                 let mut values = Vec::new();
                 self.blocks(|input| {
+                    // Twice its size, as the list grows by doubling.
+                    input.room = input.room.less(2 * size_of::<Value<'_>>() as u64)?;
                     values.push(input.value(items)?);
                     Ok(())
                 })?;

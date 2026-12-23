@@ -5,15 +5,15 @@
 //! here every worker copies.
 
 use std::fs::File;
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 
-use wcol_data::error::WcolResult;
-use wcol_exec::tasks::page_copy::{self, program::PageCopyProgram};
-use wcol_parquet::Plan;
+use wcol_data::error::{ErrorClass, WcolError, WcolResult};
+use wcol_exec::tasks::page_copy::{program::CopiedChunk, CopiedFooter};
+use wcol_parquet::{footer_plan::Chunk, Plan};
 use wcol_plan::plan::{chunk_stats, concat_program};
 
 use crate::file_at::{read_exact_at, storage_failed, write_all_at};
-use crate::native_job::footer;
+use crate::native_job::{footer, footer_counts, FooterCounts};
 use crate::run_native::Executor;
 
 /// Where a file's pages start: after its magic, `PAR1`.
@@ -31,18 +31,29 @@ struct Run {
     len: u64,
 }
 
-/// Put the rows of `parts` after those of `file`, on as many threads as `executor` has workers.
-pub(super) fn join(file: &File, parts: &[File], executor: Executor) -> WcolResult<()> {
-    let plans = std::iter::once(file).chain(parts);
-    let plans: Vec<Plan> = plans
-        .map(|file| Ok(Plan::clone(&*footer(file)?)))
-        .collect::<WcolResult<_>>()?;
-    if plans[1..].iter().all(|part| part.chunks.is_empty()) {
+/// Put the rows of `parts` after those of `file`, on as many threads as `executor` has workers,
+/// within `budget` (none: no limit). Copying holds less than the tasks that wrote the parts did.
+pub(super) fn join(
+    file: &File,
+    parts: &[File],
+    executor: Executor,
+    budget: Option<u64>,
+) -> WcolResult<()> {
+    let files = || std::iter::once(file).chain(parts);
+    let counts = (files().map(footer_counts)).collect::<WcolResult<Vec<_>>>()?;
+    if counts[1..].iter().all(|part| part.chunks == 0) {
         return Ok(());
     }
-    let program = concat_program(&plans)?;
-    let footer = page_copy::footer(&program, chunk_stats(&plans))?;
-    let runs = runs(&program);
+    let takes = joining_bytes(&counts);
+    if let Some(budget) = budget.filter(|&budget| takes > budget) {
+        let why = format!(
+            "joining the export's parts takes {takes} bytes for their footers, over the host's \
+             budget of {budget}"
+        );
+        return Err(WcolError::new(ErrorClass::Refused, why));
+    }
+    let Joined { footer, runs } = joined(files())?;
+    let footer = footer.finish()?;
     if runs.iter().any(|run| run.input == 0 && run.from != run.to) {
         return Err("the first part's pages do not lie together".into());
     }
@@ -68,24 +79,61 @@ pub(super) fn join(file: &File, parts: &[File], executor: Executor) -> WcolResul
         let mut ends = workers.into_iter().map(|worker| worker.join());
         ends.try_for_each(|end| end.unwrap_or_else(|panic| std::panic::resume_unwind(panic)))
     });
-    copied
-        .and_then(|()| write_all_at(file, &footer, end))
-        .and_then(|()| file.set_len(end + footer.len() as u64))
-        .map_err(|err| storage_failed("joining the export's parts", err))
+    let written = copied.and_then(|()| {
+        let mut at = end;
+        for piece in footer {
+            write_all_at(file, &piece, at)?;
+            at += piece.len() as u64;
+        }
+        file.set_len(at)
+    });
+    written.map_err(|err| storage_failed("joining the export's parts", err))
 }
 
-/// The program's chunks, laid one after another from the end of the magic, as the runs they make.
-fn runs(program: &PageCopyProgram) -> Vec<Run> {
-    let mut to = PAGES_START;
-    let mut runs: Vec<Run> = Vec::new();
-    for group in &program.row_groups {
-        for chunk in &group.chunks {
-            let input = usize::from(group.input);
-            match runs.last_mut() {
+/// What [`joined`] holds at its most of files whose footers count `counts`: the joined footer so
+/// far, and the plan of the file it adds, in a list that doubles as it grows, with the program
+/// made of it.
+fn joining_bytes(counts: &[FooterCounts]) -> u64 {
+    let mut footer = 0;
+    let takes = counts.iter().map(|file| {
+        footer += file.bytes;
+        footer
+            + file.chunks.next_power_of_two() * size_of::<Chunk>() as u64
+            + 2 * file.chunks * size_of::<CopiedChunk>() as u64
+    });
+    takes.max().unwrap_or(0)
+}
+
+/// The one file of several: its footer, and the runs its chunks make.
+#[derive(Default)]
+struct Joined {
+    footer: CopiedFooter,
+    runs: Vec<Run>,
+}
+
+/// `files` as one, in turn. A file's plan takes several times its footer, so each is dropped before
+/// the next is made.
+fn joined<'a>(files: impl Iterator<Item = &'a File>) -> WcolResult<Joined> {
+    let mut joined = Joined::default();
+    for (input, file) in files.enumerate() {
+        joined.push(input, Arc::unwrap_or_clone(footer(file)?))?;
+    }
+    Ok(joined)
+}
+
+impl Joined {
+    /// Lay the chunks of `plan`, the file `input`, after those before them.
+    fn push(&mut self, input: usize, plan: Plan) -> WcolResult<()> {
+        let plan = [plan];
+        let program = concat_program(&plan)?;
+        self.footer.push(&program, chunk_stats(&plan))?;
+        let mut to = (self.runs.last()).map_or(PAGES_START, |run| run.to + run.len);
+        for chunk in program.row_groups.iter().flat_map(|group| &group.chunks) {
+            match self.runs.last_mut() {
                 Some(run) if run.input == input && run.from + run.len == chunk.start => {
                     run.len += chunk.compressed;
                 }
-                _ => runs.push(Run {
+                _ => self.runs.push(Run {
                     input,
                     from: chunk.start,
                     to,
@@ -94,8 +142,8 @@ fn runs(program: &PageCopyProgram) -> Vec<Run> {
             }
             to += chunk.compressed;
         }
+        Ok(())
     }
-    runs
 }
 
 /// `run` cut into pieces of at most [`COPY_BYTES`].
@@ -114,6 +162,20 @@ fn pieces(run: Run) -> impl Iterator<Item = Run> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::run_native::Order;
+
+    #[test]
+    fn a_join_past_its_budget_is_refused() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/fixtures/flat.parquet"
+        );
+        let open = || File::open(path).unwrap();
+        let executor = Executor::Single(Order::Tiers);
+        let refused = join(&open(), &[open()], executor, Some(1)).unwrap_err();
+        assert_eq!(refused.class(), ErrorClass::Refused);
+        assert!(refused.to_string().ends_with("budget of 1"), "{refused}");
+    }
 
     #[test]
     fn a_run_is_cut_into_pieces_that_cover_it() {

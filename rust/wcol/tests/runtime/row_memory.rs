@@ -12,13 +12,14 @@ mod jobs;
 
 use std::fs::File;
 
-use jobs::{hits_subset_path, table_answer, FileRun};
+use jobs::{fixture_path, hits_subset_path, table_answer, FileRun};
 use serde_json::Value;
 use wcol::native_job::{footer, json_job, plan, run_job, JobRun, NativeTable};
 use wcol::run_native::{Executor, Order, Source, Threads};
 use wcol_data::error::{ErrorClass, WcolResult};
 use wcol_plan::plan::job::PlannerHints;
 use wcol_plan::plan::job_plan::PlanRequest;
+use wcol_plan::plan::TableFile;
 
 /// The native binaries' batch rows.
 const BATCH_ROWS: u32 = 32_768;
@@ -68,7 +69,7 @@ fn run_batches(
         max_nodes: nodes,
         batch_rows,
         job,
-        footers: vec![footer],
+        files: vec![TableFile::Parquet(footer)],
         iceberg: Vec::new(),
         min_bytes_per_node: None,
         hash_reducers: None,
@@ -177,7 +178,7 @@ fn a_merged_step_holds_its_parquet_sink_within_its_floor() {
             max_nodes: 1,
             batch_rows: BATCH_ROWS,
             job,
-            footers: vec![footer(&file).unwrap()],
+            files: vec![TableFile::Parquet(footer(&file).unwrap())],
             iceberg: Vec::new(),
             min_bytes_per_node: None,
             hash_reducers: None,
@@ -226,7 +227,7 @@ fn answer_of(
         max_nodes: nodes,
         batch_rows: BATCH_ROWS,
         job,
-        footers: vec![footer(&file).unwrap()],
+        files: vec![TableFile::Parquet(footer(&file).unwrap())],
         iceberg: Vec::new(),
         min_bytes_per_node: None,
         hash_reducers: tasks,
@@ -458,4 +459,41 @@ fn windows_hold_their_rows_once() {
         let rows = |json: String| serde_json::from_str::<Value>(&json).unwrap()["rows"].clone();
         assert_eq!(rows(within(Some(BUDGET))), rows(within(None)));
     }
+}
+
+/// A table of several hundred tiny files is read in little more memory than one of a file a scan:
+/// what each file adds to a scan is counted, and small.
+#[test]
+fn many_tiny_files_are_read_in_little_memory() {
+    const BUDGET: u64 = 64 << 20;
+    let bytes = std::fs::read(fixture_path("features/tiny.parquet")).unwrap();
+    let footer = jobs::footer(&bytes);
+    let sql = "SELECT s, COUNT(*) AS c, SUM(n) FROM tiny GROUP BY s ORDER BY c DESC, s LIMIT 2";
+    let ran = |files: usize| {
+        let table = NativeTable {
+            name: "tiny",
+            files,
+            types: Vec::new(),
+        };
+        let request = PlanRequest {
+            max_nodes: 4,
+            batch_rows: BATCH_ROWS,
+            job: json_job(&[table], sql, ROW_CAP, PlannerHints::native(Some(BUDGET))),
+            files: vec![TableFile::Parquet(footer.clone()); files],
+            iceberg: Vec::new(),
+            min_bytes_per_node: None,
+            hash_reducers: None,
+        };
+        let sources = vec![Source::Memory(&bytes); files];
+        let job = plan(&request).unwrap();
+        let on = Executor::Threads(Threads::new(4));
+        let ran = run_job(&sources, &request, &job, on, Some(BUDGET))
+            .unwrap_or_else(|why| panic!("{files} files: {why:?}"));
+        let answer: Value = serde_json::from_str(&ran.json).unwrap();
+        let expected = serde_json::json!([["apple", 2 * files, 70 * files], ["", files, null]]);
+        assert_eq!(answer["rows"], expected);
+        ran.graphs[0].run.memory.peak
+    };
+    let (four, many) = (ran(4), ran(400));
+    assert!(many <= four + 400 * 1024, "{four} bytes, then {many}");
 }

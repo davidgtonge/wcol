@@ -120,7 +120,9 @@ fn read(deletes: bool, files: &[File]) -> Result<TableFiles, Error> {
         ranges: Vec::new(),
     };
     let mut read = TableFiles::default();
-    read.read(&table(), &manifest, &manifest_of(files), &[])?;
+    read.read(&table(), &manifest, &manifest_of(files), &[], &mut {
+        Room::WHOLE
+    })?;
     Ok(read)
 }
 
@@ -203,7 +205,7 @@ fn a_manifest_cut_short_or_damaged_is_an_error_and_never_a_panic() {
     let read = |bytes: &[u8]| {
         let mut files = TableFiles::default();
         files
-            .read(&table(), &manifest, bytes, &[])
+            .read(&table(), &manifest, bytes, &[], &mut { Room::WHOLE })
             .map(|()| files.data.len())
     };
     assert_eq!(read(&whole), Ok(2));

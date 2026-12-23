@@ -18,7 +18,7 @@ import type { Miniflare } from "miniflare";
 import { buildWorkers } from "./build-workers.ts";
 import { tsvQueries, UNSUPPORTED } from "./clickbench-catalog.ts";
 import { expectedSql, oracleFor, rowsMatch } from "./clickbench-oracle.ts";
-import { assert, asText, hashPartitions, type JobRecord, jobRows, localDuckDb, ROOT, timedRecord, waitForJob } from "./harness.ts";
+import { assert, asText, hashPartitions, type JobRecord, jobRows, localDuckDb, postJob, ROOT, timedRecord, waitForJob } from "./harness.ts";
 import { localWorkers } from "./local-workers.ts";
 
 const parquet = process.argv[2] ?? path.join(ROOT, "data/hits_subset_500k.parquet");
@@ -132,22 +132,6 @@ function miniflare(): Miniflare {
     // Exposes the V8 inspector, one target per worker, for heap profiling a query.
     process.env.MINIFLARE_INSPECTOR_PORT ? { inspectorPort: Number(process.env.MINIFLARE_INSPECTOR_PORT) } : {},
   );
-}
-
-async function postJob(mf: Miniflare, body: unknown): Promise<{ status: number; body: JobRecord }> {
-  const response = await mf.dispatchFetch("http://wcol.local/jobs", {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify(body),
-  });
-  const text = await response.text();
-  let parsed: JobRecord = {};
-  try {
-    parsed = JSON.parse(text) as JobRecord;
-  } catch {
-    parsed = { error: text.slice(0, 500) };
-  }
-  return { status: response.status, body: parsed };
 }
 
 assert(fs.existsSync(parquet), `missing ${parquet}`);

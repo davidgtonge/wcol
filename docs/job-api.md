@@ -52,7 +52,7 @@ If a file keeps [dates as plain numbers](command.md#dates-kept-as-numbers), say 
 
 ## Iceberg tables
 
-First [set up the catalog](deploy.md#iceberg-catalogs). A request then names it, and never holds its address or token. `namespace` is a name, or a list of names if one is inside another, with the outermost first.
+First [build WCOL with Iceberg and set up the catalog](deploy.md#iceberg-catalogs). A request then names it, and never holds its address or token. `namespace` is a name, or a list of names if one is inside another, with the outermost first.
 
 A job reads the table as it was when the job was sent:
 
@@ -63,9 +63,11 @@ A job reads the table as it was when the job was sent:
 
 WCOL refuses a table that it cannot read in full, and says why:
 
-- It has equality deletes, or more than 4,194,304 deleted rows. Compacting the table removes them.
+- It has equality deletes. Compacting the table removes them.
+- Its metadata, deletes included, is over 16 MiB, or takes over 40 MiB of memory once read. A table may have about 50,000 data files, 12,000 snapshots or 1.3 million deleted rows. To make its metadata smaller, expire old snapshots, rewrite its manifests and compact its deletes.
 - A data file is not Parquet, is encrypted, has no field ids, or is in a bucket that the catalog's settings do not list.
 - A column's type was widened after some files were written, or older files need its default value.
+- A data file leaves out a column whose value its partition holds, as a table moved from Hive may have.
 
 A nested column is refused only if the query reads it.
 

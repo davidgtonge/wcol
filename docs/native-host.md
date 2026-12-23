@@ -478,8 +478,8 @@ A panic in a task, as it opens, steps or ends (its sink's flush included), is th
   - **One file from several tasks** (`export/join.rs`): once all have ended, the workers copy the
     other tasks' pages after those of the first one's file, 1 MiB at a time and none decoded, and
     one footer places every row group, by the plan of a bucket export's concat
-    (`concat_program`). It keeps each chunk's statistics. Until it ends, the disk holds the
-    other tasks' pages twice.
+    (`concat_program`), made a part at a time, as a part's plan takes several times its footer. It
+    keeps each chunk's statistics. Until it ends, the disk holds the other tasks' pages twice.
   - **Memory:** a scan's sink holds at most a row group's encoded pages, 16 MiB, and a quarter as
     much of rows and a batch: less within a small budget (`export_format`), and in a partitioned
     export 16 MiB of rows. So an unordered export needs no more memory for more rows, but for the
@@ -701,6 +701,15 @@ A panic in a task, as it opens, steps or ends (its sink's flush included), is th
   (`purge_delay` 0) saved another 10 to 20 MiB but cost 1.41x over those nine queries, 1.6 to
   1.8x on the short ones, which fault their pages in again every run; CI's bench, with both,
   went from 0.63 to 0.80 of DuckDB's time on arm64.
+- **An export under a budget below 256 MiB gives freed pages back at once** (2026-12-23,
+  `alloc_track::free_at_once`). It frees batches and encoded pages all the time, so mimalloc's
+  second of kept pages holds 50 to 130 MB of them however small the budget. Converting 105
+  columns of CSV on six threads at a 72 MB budget took 145 MB of anonymous memory, and takes 43
+  now; at 192 MB and up the budget covers them. In an arm64 container limited to 96 MiB, with
+  four threads, the kernel stopped the conversion before and not after, but one CI machine
+  [still stopped some](csv.md#how-little-memory). It costs an export 10 to 30% of its time (the
+  same container), so larger budgets keep the pages. A query's tables stay until it ends, and
+  `purge_delay` 0 cost short queries more, as above: they keep them at any budget.
 - **Spill is on disk, not in engine memory.** It is reported as bytes spilled, apart from the
   budget. It goes under `TMPDIR`: where that is a tmpfs, as `/tmp` is on many Linux hosts,
   spill is memory after all, charged to a cgroup as shared memory, so such a host needs

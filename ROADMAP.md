@@ -24,14 +24,14 @@ ClickBench has a language model write new queries over its data, so that no engi
 
 ## 4. Read CSV files
 
-- **Today:** in work. A prototype reads CSV on the native host.
-- **Next:** finish it there, and convert CSV files to Parquet.
-- **Done when:** a query can name a CSV file and gives the same answer as DuckDB, and one command turns that file into Parquet.
+- **Today:** the native command reads a CSV file as a table, and turns it into Parquet in little memory ([docs/csv.md](docs/csv.md)).
+- **Next:** what it still refuses, such as compressed files, and several CSV files as one table.
+- **Done when:** those give the same answers as DuckDB.
 
 ## 5. Read Iceberg tables directly
 
-- **Today:** on Cloudflare, a job can name a table in a REST catalog whose files are in R2. It reads the current snapshot, with renamed and added columns and without deleted rows, and skips files by column statistics.
-- **Next:** the same on your machine and from S3, a chosen snapshot, skipping by partition, equality deletes and widened columns. Reading comes first, writing later.
+- **Today:** on Cloudflare, with a build option, a job can name a table in a REST catalog whose files are in R2. It reads the current snapshot, with renamed and added columns and without deleted rows, and skips files by their partitions and column statistics.
+- **Next:** the same on your machine and from S3, a chosen snapshot, equality deletes and widened columns. Reading comes first, writing later.
 - **Done when:** a query can name an Iceberg table in object storage or a REST catalog, and gives the same answer as another engine, deleted rows included.
 
 ## 6. Run dbt models

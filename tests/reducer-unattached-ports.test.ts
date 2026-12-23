@@ -287,16 +287,7 @@ describe("reducer progresses with unattached scan ports", { concurrency: 1 }, ()
       // to send. These keep each productive scan's edges busy while reducers stay small.
       `COPY (SELECT (i % 100000)::BIGINT AS k FROM range(${totalRows}) t(i)) TO '${idleParquet.replaceAll("'", "''")}' (FORMAT PARQUET, ROW_GROUP_SIZE ${ROWS_PER_SCAN})`,
     );
-    const readAt = async (offset: number, length: number) => {
-      const fh = await fs.promises.open(idleParquet, "r");
-      try {
-        const out = new Uint8Array(length);
-        await fh.read(out, 0, length, offset);
-        return out;
-      } finally {
-        await fh.close();
-      }
-    };
+    const readAt = fileRangeReader(idleParquet);
     const node = await instantiateNodeWasm();
     const coordinator = await instantiateCoordinatorWasm();
     const size = fs.statSync(idleParquet).size;

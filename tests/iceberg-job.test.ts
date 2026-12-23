@@ -70,7 +70,12 @@ const job = (jobId: string, sql: string, table = "events", fields: Record<string
   ...fields,
 });
 
-describe("a job over an Iceberg table", () => {
+/** Why the coordinator these tests run refuses an Iceberg table, if it was built without them. */
+const notBuilt = await cluster()
+  .submit(job("iceberg-built", "SELECT 1 AS n FROM t"))
+  .then(({ body }) => /built without the iceberg feature/.test(String(body.error)) && "build the coordinator with iceberg first");
+
+describe("a job over an Iceberg table", { skip: notBuilt }, () => {
   it("answers on the coordinator and on nodes, in one graph and in steps", { timeout: 60_000 }, async () => {
     const jobs = cluster();
     const ids = Array.from({ length: 300 }, (_, i) => i + 100).filter((id) => id !== 150);
@@ -153,6 +158,15 @@ describe("a job over an Iceberg table", () => {
     await refused("no-catalog", /no Iceberg catalog main/, "bad_input", "events", { WCOL_ICEBERG_CATALOGS: "" });
     const elsewhere = JSON.stringify({ main: { uri, warehouse: "w", buckets: { other: "lake" } } });
     await refused("other-bucket", /bucket warehouse, which its catalog does not list/, "refused", "events", { WCOL_ICEBERG_CATALOGS: elsewhere });
+  });
+
+  it("refuses more metadata than the coordinator has memory for, and says what to do", { timeout: 60_000 }, async () => {
+    const bucket = lake();
+    bucket.objects.set(tables.events!.replace("s3://warehouse/", ""), new Uint8Array(16 * 1024 * 1024 + 1));
+    const answer = await cluster({ R2_LAKE: bucket }).submit(job("large", "SELECT COUNT(*) FROM t"));
+    assert.equal(answer.status, 400);
+    assert.match(String(answer.body.error), /more than 16 MiB; expiring old snapshots/);
+    assert.equal(answer.body.errorClass, "refused");
   });
 
   it("reads only the buckets its catalog lists, by keys the Workers read", () => {

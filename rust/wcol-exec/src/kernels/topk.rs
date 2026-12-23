@@ -11,8 +11,7 @@ use std::collections::BinaryHeap;
 
 use wcol_data::mask::is_set;
 use wcol_data::{
-    emptied_views, utf8_span, Entry, EntryKind, OwnedWcolBatch, SelectionMask, WcolBatch,
-    WcolColumn,
+    emptied_views, Entry, EntryKind, OwnedWcolBatch, SelectionMask, WcolBatch, WcolColumn,
 };
 use wcol_predicate::float_key::float_key;
 use wcol_predicate::{CmpOp, Literal, Predicate};
@@ -398,52 +397,13 @@ fn cmp_part(a: Part<'_>, b: Part<'_>, key: &RowSortKey) -> Ordering {
     )
 }
 
-fn cell_part<'a>(col: &'a WcolColumn<'_>, row: usize) -> Result<Part<'a>, String> {
-    match col {
-        WcolColumn::I64 { values, nulls, .. } => {
-            if nulls[row] == 0 {
-                Ok(Part::Null)
-            } else {
-                Ok(Part::Int(values.get(row)))
-            }
-        }
-        WcolColumn::F64 { values, nulls, .. } => {
-            if nulls[row] == 0 {
-                Ok(Part::Null)
-            } else {
-                Ok(Part::Float(float_key(values.get(row))))
-            }
-        }
-        WcolColumn::Utf8 {
-            offsets,
-            lengths,
-            bytes,
-            nulls,
-            ..
-        } => {
-            if nulls[row] == 0 {
-                Ok(Part::Null)
-            } else {
-                Ok(Part::Bytes(utf8_span(offsets, *lengths, bytes, row)))
-            }
-        }
-        WcolColumn::DictId {
-            ids,
-            nulls,
-            dictionary,
-            ..
-        } => {
-            if nulls[row] == 0 {
-                return Ok(Part::Null);
-            }
-            let entry = dictionary.as_entries().get(ids[row] as usize);
-            Ok(match entry.ok_or("dictionary index out of range")? {
-                Entry::Int(value) => Part::Int(value),
-                Entry::Float(value) => Part::Float(float_key(value)),
-                Entry::Bytes(bytes) => Part::Bytes(bytes),
-            })
-        }
-    }
+fn cell_part<'a>(col: &WcolColumn<'a>, row: usize) -> Result<Part<'a>, String> {
+    Ok(match col.entry(row)? {
+        None => Part::Null,
+        Some(Entry::Int(value)) => Part::Int(value),
+        Some(Entry::Float(value)) => Part::Float(float_key(value)),
+        Some(Entry::Bytes(bytes)) => Part::Bytes(bytes),
+    })
 }
 
 #[cfg(test)]

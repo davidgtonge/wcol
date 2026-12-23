@@ -94,7 +94,6 @@ export function streamed(
   waitUntil: (promise: Promise<unknown>) => void,
   meta: { env: R2Env; wasm: NodeWasm; jobId: string; attempt: number; taskId: number; slot: number },
   run: (write: (chunk: Uint8Array) => Promise<void>, chunks: () => number) => Promise<void>,
-  onDone?: () => void,
   ownsSession: () => boolean = () => true,
   deliverError = false,
 ): ReadableStream<Uint8Array> {
@@ -122,9 +121,7 @@ export function streamed(
     })
     .finally(() => {
       // A newer execution may already own this object. Do not reset its Wasm.
-      if (!ownsSession()) return;
-      onDone?.();
-      meta.wasm.reset();
+      if (ownsSession()) meta.wasm.reset();
     });
   waitUntil(work);
   return rpc.readable;

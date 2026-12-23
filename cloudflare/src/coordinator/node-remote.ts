@@ -23,6 +23,7 @@ import { reducerStub, type ReducerRuntime } from "../node/session.ts";
 import type { PreparedOutput } from "../node/types.ts";
 import { raceTimeout } from "../timeout.ts";
 import type { AttemptReport } from "./attempt-timing.ts";
+import type { TaskFacts } from "./live.ts";
 import type { Prepared } from "./plan.ts";
 import type { GraphJobContext, GraphJobRecord } from "./record.ts";
 import { heartbeatMs } from "./renewal.ts";
@@ -145,6 +146,37 @@ function parseReceipt(bytes: Uint8Array): ExportObject[] {
   return receipt.objects;
 }
 
+/** What a scan's node says of its run, once every edge has taken what it sent. */
+type ScanReceipt = {
+  openedPartitions?: number[];
+  bytes?: number;
+  invokedSlots?: number[];
+  error?: string;
+  errorClass?: unknown;
+  sourceReads?: number;
+  sourceReadBytes?: number;
+  partitionBytes?: Record<string, number>;
+  colo?: string;
+  /** Each edge's send, and how long its reducer took to accept all of it. */
+  admits?: { partition: number; waitMs: number; sentAt: number }[];
+};
+
+/** A scan's receipt as the attempt reports it. */
+function scanFacts(receipt: ScanReceipt, reportedAt: number): TaskFacts {
+  return {
+    kind: "scan",
+    reportedAt,
+    colo: receipt.colo ?? "unknown",
+    sourceReads: receipt.sourceReads ?? 0,
+    sourceReadBytes: receipt.sourceReadBytes ?? 0,
+    partitionBytes: receipt.partitionBytes ?? {},
+    edgeTimes: Object.fromEntries(
+      (receipt.admits ?? []).map((admit) => [admit.partition, [admit.sentAt, admit.sentAt + admit.waitMs] as const]),
+    ),
+    outputBytes: receipt.bytes ?? 0,
+  };
+}
+
 export function createNodeRemote(context: NodeRemoteContext): GraphRemote {
   const { ctx, job, prepared, graph, attempt, step, failTaskId, stalled, report } = context;
   const trace = ctx.env.WCOL_DISPATCH_TRACE === "1";
@@ -209,6 +241,7 @@ export function createNodeRemote(context: NodeRemoteContext): GraphRemote {
       stub.prepareReducer({
         jobId: job.jobId,
         executionAttempt: attempt,
+        step,
         deployId: ctx.env.WCOL_DEPLOY_ID ?? "",
         heartbeatMs: beatMs,
         taskId: task.taskId,
@@ -230,23 +263,23 @@ export function createNodeRemote(context: NodeRemoteContext): GraphRemote {
     );
     const rpc = <T>(method: string, work: () => Promise<T>) =>
       callRpc(method, { taskId: null, scanIndex: null }, target, Date.now(), work);
-    const attemptParams = { jobId: job.jobId, executionAttempt: attempt };
+    const graphParams = { jobId: job.jobId, executionAttempt: attempt, step };
     const calls = {
       invokedSlots: handle.invokedSlots,
       accept: async (input: number, stream: ReadableStream<Uint8Array>) => {
         await rpc("acceptScanEdge", () =>
-          stub.acceptScanEdge({ ...attemptParams, scanTaskId: task.taskId, scanIndex: input, partition: 0, stream }),
+          stub.acceptScanEdge({ ...graphParams, scanTaskId: task.taskId, scanIndex: input, partition: 0, stream }),
         );
       },
       completeInput: async (input: number) => {
-        await rpc("completeScan", () => stub.completeScan({ ...attemptParams, scanIndex: input }));
+        await rpc("completeScan", () => stub.completeScan({ ...graphParams, scanIndex: input }));
       },
       abort: async (error: unknown) => {
-        const failed = await rpc("abortHashAttempt", () => stub.abortHashAttempt({ ...attemptParams, error: message(error) }));
+        const failed = await rpc("abortHashAttempt", () => stub.abortHashAttempt({ ...graphParams, error: message(error) }));
         return failed && receiptError(failed);
       },
     };
-    const seal = () => rpc("sealReducer", () => stub.sealReducer(attemptParams));
+    const seal = () => rpc("sealReducer", () => stub.sealReducer(graphParams));
     if (output.kind === "stream") {
       // A failed task fails its body, and with it the task that body streams into.
       output.attach(handle.body);
@@ -307,6 +340,7 @@ export function createNodeRemote(context: NodeRemoteContext): GraphRemote {
       const params = {
         jobId: job.jobId,
         executionAttempt: attempt,
+        step,
         deployId: ctx.env.WCOL_DEPLOY_ID ?? "",
         heartbeatMs: beatMs,
         taskId: task.taskId,
@@ -336,33 +370,10 @@ export function createNodeRemote(context: NodeRemoteContext): GraphRemote {
         }),
       );
       try {
-        const receipt = JSON.parse(new TextDecoder().decode(await readBytes(handle.body, stalled))) as {
-          openedPartitions?: number[];
-          bytes?: number;
-          invokedSlots?: number[];
-          error?: string;
-          errorClass?: unknown;
-          sourceReads?: number;
-          sourceReadBytes?: number;
-          partitionBytes?: Record<string, number>;
-          colo?: string;
-          /** Each edge's send, and how long its reducer took to accept all of it. */
-          admits?: { partition: number; waitMs: number; sentAt: number }[];
-        };
+        const receipt = JSON.parse(new TextDecoder().decode(await readBytes(handle.body, stalled))) as ScanReceipt;
         const failed = receiptError(receipt);
         if (failed) throw failed;
-        report.facts.set(task.taskId, {
-          kind: "scan",
-          reportedAt: Date.now(),
-          colo: receipt.colo ?? "unknown",
-          sourceReads: receipt.sourceReads ?? 0,
-          sourceReadBytes: receipt.sourceReadBytes ?? 0,
-          partitionBytes: receipt.partitionBytes ?? {},
-          edgeTimes: Object.fromEntries(
-            (receipt.admits ?? []).map((admit) => [admit.partition, [admit.sentAt, admit.sentAt + admit.waitMs] as const]),
-          ),
-          outputBytes: receipt.bytes ?? 0,
-        });
+        report.facts.set(task.taskId, scanFacts(receipt, Date.now()));
         return {
           kind: "edges",
           openedPartitions: receipt.openedPartitions ?? [],

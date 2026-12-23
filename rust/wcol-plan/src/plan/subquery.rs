@@ -17,16 +17,16 @@ use crate::plan::execution_graph::{ExecutionPlan, TaskProgram};
 use crate::plan::job_plan::take_footers;
 use crate::plan::join_plan::plan_join;
 use crate::plan::physical_plan::{GroupBytes, PhysicalPlannerConfig, WcolPhysicalPlan};
-use crate::plan::query_dispatch::{
-    catalog_from_footers, plan_inlined, plan_logical_job, same_schema, sql_error,
-};
+use crate::plan::query_dispatch::{plan_inlined, plan_logical_job, sql_error};
 use crate::plan::result::row_frames;
 use crate::plan::sql_parser::{
-    date_days, excluded, one_value, set_joined, subquery, Answer, Expr, Inlined, Nesting,
-    NumberKind, OutputItem, Reads, Source, TableShape, Value, Written,
+    excluded, one_value, set_joined, subquery, Answer, Expr, Inlined, Nesting, NumberKind,
+    OutputItem, Reads, Source, TableShape, Value, Written,
 };
+use crate::plan::table_files::{TableFile, TableFiles};
 use crate::plan::union_table::{cast_floats, union_columns, written_columns};
 use wcol_data::catalog::CatalogColumn;
+use wcol_data::date::days_from_text;
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_data::{Entry, OwnedWcolBatch, RowBatchWcsIngress};
 use wcol_exec::tasks::finalise::coordinator::ExportFormat;
@@ -40,25 +40,18 @@ const MAX_SET_BYTES: usize = 4 << 20;
 /// The most values a list within [`MAX_SET_BYTES`] holds: as many numbers.
 const MAX_VALUES: u64 = (MAX_SET_BYTES / wcol_predicate::in_value_bytes(None)) as u64;
 
-/// The tables a job's graphs read, each a run of objects: its own, in its request's order, then
-/// each table step's, in the order the steps ran. An object's place among them all is the ReadAt
-/// source its scans read, so a host lists the objects it keeps in the same order, after the job's
-/// sources.
+/// The tables a job's graphs read: its own, in its request's order, then each table step's, in
+/// the order the steps ran.
 #[derive(Default)]
 pub struct Sources {
-    objects: Vec<(String, Arc<Plan>)>,
     tables: Vec<SourceTable>,
-    /// How many of the objects are the job's own, the first.
-    own: usize,
-    /// The places of those the host has none for: each, of no rows, stands for a table of the
-    /// job's that has no data files.
-    unhosted: Vec<usize>,
 }
 
-/// How many integers there are from the least to the greatest of column `leaf` in `objects`, where
+/// How many integers there are from the least to the greatest of column `leaf` in `files`, where
 /// every row group's statistics have both.
-fn integers_between(objects: &[(String, Arc<Plan>)], leaf: usize) -> Option<u64> {
-    let chunks = objects.iter().flat_map(|(_, footer)| &footer.chunks);
+fn integers_between(files: &[(String, TableFile)], leaf: usize) -> Option<u64> {
+    let files = TableFiles::of(files);
+    let chunks = (files.objects().iter()).flat_map(|(_, footer)| &footer.chunks);
     let (mut least, mut most) = (i64::MAX, i64::MIN);
     for chunk in chunks.filter(|chunk| chunk.leaf as usize == leaf) {
         least = least.min(chunk.min_i64?);
@@ -67,12 +60,17 @@ fn integers_between(objects: &[(String, Arc<Plan>)], leaf: usize) -> Option<u64>
     (least <= most).then(|| most.abs_diff(least).saturating_add(1))
 }
 
-struct SourceTable {
+/// A table a job's graphs read.
+pub struct SourceTable {
     name: String,
-    /// Its objects' places.
+    /// Its files by id, whose columns are the table's: of a table that has no data files, one of
+    /// no rows, which no host has.
+    files: Vec<(String, TableFile)>,
+    /// Where its objects are among those of all the tables, in their order: the ReadAt sources
+    /// its scans read. A host lists the objects it keeps so, after the job's sources.
     places: Range<usize>,
-    /// A step's: what DuckDB computes the numbers of each of its columns as.
-    numbers: Vec<NumberKind>,
+    /// Of a step's table, what DuckDB computes the numbers of each of its columns as.
+    numbers: Option<Vec<NumberKind>>,
 }
 
 /// The columns a step writes.
@@ -89,80 +87,102 @@ impl StepColumns {
     }
 }
 
+impl SourceTable {
+    pub(crate) fn files(&self) -> TableFiles<'_> {
+        TableFiles::of(&self.files)
+    }
+
+    pub fn places(&self) -> &Range<usize> {
+        &self.places
+    }
+
+    /// Whether it is one of the job's own, not one a step wrote.
+    pub fn is_own(&self) -> bool {
+        self.numbers.is_none()
+    }
+
+    /// What DuckDB computes the numbers of its columns as: of a step's table alone.
+    pub fn numbers(&self) -> &[NumberKind] {
+        self.numbers.as_deref().unwrap_or(&[])
+    }
+
+    /// `exec`'s scans reading the table's objects where they are among all the tables': planned
+    /// over its files alone, they read from 0.
+    pub(crate) fn place(&self, exec: &mut ExecutionPlan) -> WcolResult<()> {
+        let start = self.places.start;
+        let ExecutionPlan::Graph { tasks, .. } = exec else {
+            return Ok(());
+        };
+        for task in tasks {
+            if let TaskProgram::Scan(scan) = &mut task.program {
+                scan.source.shift(start)?;
+            }
+            if let Some(work) = &mut task.work {
+                work.group += start as u32;
+            }
+        }
+        Ok(())
+    }
+}
+
 impl Sources {
-    /// The job's next table, `table`, its objects `ids` with their `footers`: each before any
-    /// step's.
-    pub fn add_own(&mut self, table: &str, ids: Vec<String>, footers: Vec<Arc<Plan>>) {
-        let start = self.objects.len();
-        self.objects.extend(ids.into_iter().zip(footers));
-        self.own = self.objects.len();
+    /// The next table, `name`, of `files` by id, of which a host has the first `hosted`.
+    fn push(
+        &mut self,
+        name: &str,
+        files: Vec<(String, TableFile)>,
+        hosted: usize,
+        numbers: Option<Vec<NumberKind>>,
+    ) {
+        let start = self.tables.last().map_or(0, |table| table.places.end);
         self.tables.push(SourceTable {
-            name: table.to_string(),
-            places: start..self.own,
-            numbers: Vec::new(),
+            name: name.to_string(),
+            files,
+            places: start..start + hosted,
+            numbers,
         });
+    }
+
+    /// The job's next table, `table`, its files `files` by id: each before any step's.
+    pub fn add_own(&mut self, table: &str, files: Vec<(String, TableFile)>) {
+        let hosted = files.len();
+        self.push(table, files, hosted, None);
     }
 
     /// The job's next table, `table`, which has no data files, and `columns`' schema: a footer of
     /// no rows.
     pub fn add_empty(&mut self, table: &str, columns: Plan) {
-        self.unhosted.push(self.objects.len());
-        self.add_own(table, vec![table.to_string()], vec![Arc::new(columns)]);
-    }
-
-    /// Where the host lists the object at `place`, or the next it lists.
-    fn hosted(&self, place: usize) -> usize {
-        place - self.unhosted.partition_point(|&unhosted| unhosted < place)
+        let file = TableFile::Parquet(Arc::new(columns));
+        self.push(table, vec![(table.to_string(), file)], 0, None);
     }
 
     /// What a query's rewrites know of the job's own tables.
     pub fn shapes(&self) -> Vec<TableShape<'_>> {
-        let own = self
-            .tables
-            .iter()
-            .filter(|table| self.is_own(&table.places));
+        let own = self.tables.iter().filter(|table| table.is_own());
         own.filter_map(|table| {
-            let objects = &self.objects[table.places.clone()];
-            let (_, first) = objects.first()?;
+            let files = &table.files;
+            let (_, first) = files.first()?;
             Some(TableShape {
                 name: &table.name,
-                columns: first.leaves.iter().map(|leaf| leaf.name.as_str()).collect(),
-                rows: objects.iter().map(|(_, footer)| footer.rows).sum(),
-                values: Box::new(|leaf| integers_between(objects, leaf)),
+                columns: first
+                    .leaves()
+                    .iter()
+                    .map(|leaf| leaf.name.as_str())
+                    .collect(),
+                rows: files.iter().map(|(_, file)| file.rows()).sum(),
+                values: Box::new(|leaf| integers_between(files, leaf)),
             })
         })
         .collect()
     }
 
-    /// Whether the objects at `places` are a table of the job's own, not one a step wrote.
-    pub fn is_own(&self, places: &Range<usize>) -> bool {
-        places.start < self.own
-    }
-
-    /// The places of the objects of table `from`.
-    pub fn read(&self, from: &str) -> WcolResult<Range<usize>> {
-        self.table(from)
-            .map(|table| table.places.clone())
-            .ok_or_else(|| {
-                let message = format!("FROM {from} is not a table in sources");
-                WcolError::new(ErrorClass::BadInput, message)
-            })
-    }
-
-    /// What DuckDB computes the numbers of table `from`'s columns as: of a step's table alone.
-    pub fn numbers(&self, from: &str) -> &[NumberKind] {
-        self.table(from).map_or(&[], |table| &table.numbers)
-    }
-
-    fn table(&self, name: &str) -> Option<&SourceTable> {
-        self.tables.iter().find(|table| table.name == name)
-    }
-
-    pub fn objects(&self, places: Range<usize>) -> Vec<(&str, &Plan)> {
-        let objects = self.objects[places].iter();
-        objects
-            .map(|(id, footer)| (id.as_str(), footer.as_ref()))
-            .collect()
+    /// Table `from`.
+    pub fn table(&self, from: &str) -> WcolResult<&SourceTable> {
+        let table = self.tables.iter().find(|table| table.name == from);
+        table.ok_or_else(|| {
+            let message = format!("FROM {from} is not a table in sources");
+            WcolError::new(ErrorClass::BadInput, message)
+        })
     }
 
     /// The table nested query `id` wrote of its `columns`, from `step`, the footers its
@@ -170,49 +190,30 @@ impl Sources {
     /// one wrote it too.
     fn add(&mut self, id: usize, mut step: &[u8], columns: StepColumns) -> WcolResult<String> {
         let name = format!("#{id}");
-        let start = self.objects.len();
         let footers = take_footers(&mut step)?;
         if !step.is_empty() {
             return Err("trailing bytes after a table step's footers".into());
         }
-        let ids = (start..).map(|at| format!("{name}#{at}"));
-        let typed = footers
-            .into_iter()
-            .map(|footer| Arc::new(typed_step(Arc::unwrap_or_clone(footer), &columns.results)));
-        self.objects.extend(ids.zip(typed));
-        let end = self.objects.len();
-        match self.tables.last_mut() {
-            Some(last) if last.name == name => last.places.end = end,
-            _ => self.tables.push(SourceTable {
-                name: name.clone(),
-                places: start..end,
-                numbers: columns.numbers,
-            }),
+        let typed = footers.into_iter().map(|footer| {
+            let typed = typed_step(Arc::unwrap_or_clone(footer), &columns.results);
+            TableFile::Parquet(Arc::new(typed))
+        });
+        let last = self.tables.last_mut().filter(|last| last.name == name);
+        let first = last.as_ref().map_or(0, |table| table.files.len());
+        let ids = (first..).map(|at| format!("{name}#{at}"));
+        let files: Vec<_> = ids.zip(typed).collect();
+        match last {
+            Some(table) => {
+                table.places.end += files.len();
+                table.files.extend(files);
+            }
+            None => {
+                let hosted = files.len();
+                self.push(&name, files, hosted, Some(columns.numbers));
+            }
         }
         Ok(name)
     }
-}
-
-/// `exec`'s scans reading the objects of their table, at `places`, where they stand among a
-/// job's: planned over that table's alone, they read from 0.
-pub(crate) fn shift_sources(
-    exec: &mut ExecutionPlan,
-    sources: &Sources,
-    places: &Range<usize>,
-) -> WcolResult<()> {
-    let start = sources.hosted(places.start);
-    let ExecutionPlan::Graph { tasks, .. } = exec else {
-        return Ok(());
-    };
-    for task in tasks {
-        if let TaskProgram::Scan(scan) = &mut task.program {
-            scan.source.shift(start)?;
-        }
-        if let Some(work) = &mut task.work {
-            work.group += start as u32;
-        }
-    }
-    Ok(())
 }
 
 /// What a query job's nested queries answered, from the steps run so far.
@@ -278,9 +279,9 @@ pub fn answer_subqueries<'s, 'a>(
         };
         if let Some(table) = table {
             let table = sources.add(table, step, columns)?;
-            let objects = sources.objects(sources.read(&table)?);
+            let files = sources.table(&table)?.files();
             let null = |column: &CatalogColumn| column.may_be_null();
-            if excluded(&written, id) && catalog_from_footers(&objects).iter().any(null) {
+            if excluded(&written, id) && files.catalog()?.iter().any(null) {
                 return Err(refused(
                     "NOT IN of a set past an IN list's cap that has a NULL, which keeps no row",
                 ));
@@ -374,16 +375,15 @@ fn plan_nested(
         }
     }
     let (exec, plan, columns) = match query.from {
-        Reads::Join(_) => plan_join(query, &written, sources, batch_rows, &config)?,
+        Reads::Join(_) => plan_join(query, &written, sources)?.place(batch_rows, &config)?,
         Reads::Table(table) => {
-            let places = sources.read(table.0)?;
-            let objects = sources.objects(places.clone());
-            let numbers = sources.numbers(table.0);
-            let planned = plan_inlined(query, &written, same_schema(&objects)?, numbers)?;
+            let table = sources.table(table.0)?;
+            let files = table.files();
+            let planned = plan_inlined(query, &written, files.leaves()?, table.numbers())?;
             let output = planned.1.clone();
             let (mut exec, plan, results) =
-                plan_logical_job(planned, &objects, config.max_nodes, batch_rows, &config)?;
-            shift_sources(&mut exec, sources, &places)?;
+                plan_logical_job(planned, files, config.max_nodes, batch_rows, &config)?;
+            table.place(&mut exec)?;
             (exec, plan, StepColumns::new(results, &output))
         }
     };
@@ -432,7 +432,10 @@ fn values(
                     Value::Date(format!("{year:04}-{month:02}-{day:02}"))
                 }
                 Some(Entry::Int(value)) => match column.print {
-                    Print::Decimal { scale } => Value::decimal(value.into(), scale),
+                    Print::Decimal { scale } => Value::Decimal {
+                        units: value.into(),
+                        scale,
+                    },
                     _ => Value::Int(value),
                 },
                 Some(Entry::Float(value)) => Value::float(value, number)
@@ -444,7 +447,7 @@ fn values(
                         // A SUM past `i64`, as the finaliser writes it.
                         Print::Decimal { scale } => {
                             let units = text.parse().map_err(|_| "a subquery's DECIMAL")?;
-                            Value::decimal(units, scale)
+                            Value::Decimal { units, scale }
                         }
                         _ => Value::Text(text.to_owned()),
                     }
@@ -488,19 +491,11 @@ pub fn one_row(
         let mut print = Print::Plain;
         match one_value(values).map_err(sql_error)? {
             Some(Value::Int(value)) => batch.push_i64_column(column, vec![*value], vec![1]),
-            Some(Value::Float { text, negative }) => {
-                let value: f64 = text.parse().map_err(|_| "a subquery's float")?;
-                let value = if *negative { -value } else { value };
-                batch.push_f64_column(column, vec![value], vec![1]);
+            Some(Value::Float(value, _)) => {
+                batch.push_f64_column(column, vec![*value], vec![1]);
             }
-            Some(Value::Decimal {
-                text,
-                scale,
-                negative,
-            }) => {
-                print = Print::Decimal { scale: *scale };
-                let digits: i128 = (text.replace('.', "").parse()).map_err(|_| "a DECIMAL")?;
-                let units = if *negative { -digits } else { digits };
+            Some(&Value::Decimal { units, scale }) => {
+                print = Print::Decimal { scale };
                 match i64::try_from(units) {
                     Ok(units) => batch.push_i64_column(column, vec![units], vec![1]),
                     Err(_) => {
@@ -511,7 +506,7 @@ pub fn one_row(
             }
             Some(Value::Date(text)) => {
                 print = Print::Date;
-                let days = date_days(text).ok_or("a subquery's DATE")?;
+                let days = days_from_text(text.as_bytes()).ok_or("a subquery's DATE")?;
                 batch.push_i64_column(column, vec![days], vec![1]);
             }
             Some(Value::Text(text)) => {

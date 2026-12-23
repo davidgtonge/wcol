@@ -190,6 +190,23 @@ impl Tail {
         Ok(tail)
     }
 
+    /// Whether rows leave it as they came, as row frames.
+    pub(crate) fn passes_on(&self) -> bool {
+        self.whole.is_empty()
+            && self.steps.is_empty()
+            && matches!(self.sink, RowSink::Coordinator(_))
+    }
+
+    /// Send on `frames`, whole row frames, if it [passes them on](Self::passes_on).
+    pub(crate) fn pass_on(&mut self, frames: Vec<u8>) -> Result<(), FinaliseError> {
+        match &mut self.sink {
+            RowSink::Coordinator(egress) => egress.push_frames(frames).map_err(FinaliseError::tail),
+            _ => Err(FinaliseError::tail(
+                "row frames to a sink that decodes them",
+            )),
+        }
+    }
+
     /// Run `batch` through the steps into the sink, or hold it for the whole ones.
     pub(crate) fn push(&mut self, batch: OwnedWcolBatch) -> Result<(), FinaliseError> {
         if self.whole.is_empty() {

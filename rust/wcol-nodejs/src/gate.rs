@@ -1,7 +1,7 @@
 //! What a query's threads and its JavaScript reader share.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Condvar, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 
 /// Batches a query makes before its reader has taken any: one to read and one on its way.
 const AHEAD: usize = 2;
@@ -52,6 +52,15 @@ impl Gate {
         }
         *room -= 1;
         true
+    }
+}
+
+/// A query as its JavaScript reader holds it: once that is garbage, nobody reads on.
+pub struct Reader(pub Arc<Gate>);
+
+impl Drop for Reader {
+    fn drop(&mut self) {
+        self.0.stop();
     }
 }
 

@@ -115,7 +115,7 @@ fn direct_feed_includes_end() {
 
 #[test]
 fn a_frame_no_row_stream_has_fails_the_reader() {
-    for frame_type in [0, crate::wcs::FRAME_PARTIAL, 7] {
+    for frame_type in [0, crate::wcs::FRAME_PARTIAL, 9] {
         let mut wire = [0; crate::wcs::WCS_HEADER_BYTES];
         crate::wcs::write_header(&mut wire, frame_type, 0, 0, 0);
         let error = RowBatchWcsIngress::new().feed(&wire).unwrap_err();

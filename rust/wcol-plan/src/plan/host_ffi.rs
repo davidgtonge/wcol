@@ -44,7 +44,7 @@ pub unsafe extern "C" fn wcol_job_sources(ptr: *const u8, len: u32) -> u32 {
 
 /// A job's JSON body as bytes, a `u32`, which of its Iceberg tables, then that table's metadata
 /// files read so far, a `u32` count then each one's bytes, → what to read next, or the table
-/// ([`read_table_wire`](crate::plan::iceberg_table::read_table_wire)), as JSON at
+/// (`iceberg_table`), as JSON at
 /// [`wcol_plan_output_ptr`].
 #[cfg_attr(target_arch = "wasm32", no_mangle)]
 pub unsafe extern "C" fn wcol_iceberg_table(ptr: *const u8, len: u32) -> u32 {

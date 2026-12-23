@@ -1,5 +1,5 @@
 import type { ContainerInstance } from "./containers.ts";
-import type { ReducerRuntime } from "./session.ts";
+import type { AttemptGraph, ReducerRuntime } from "./session.ts";
 import type { ErrorReceipt } from "../../../src/runtime/error-class.ts";
 import type { HostBytes } from "../../../src/runtime/host/host-bytes.ts";
 import type { ReducerIngressSession } from "../../../src/runtime/host/scan-edge-session.ts";
@@ -12,9 +12,7 @@ export type GraphJobSource = { url: string } | { bucket: string; key: string };
 
 export type HashScanDestination = { partition: number; slot: number; taskId?: number };
 
-export type RunTaskParams = {
-  jobId: string;
-  executionAttempt: number;
+export type RunTaskParams = AttemptGraph & {
   /** Where this job's hash reducers run; scans send their edges there. Default `node`. */
   reducerRuntime?: ReducerRuntime;
   /** The coordinator's deploy; a node instance from another deploy resets itself. */
@@ -80,9 +78,7 @@ export type RunConcatTaskParams = {
   outputBucket: string;
 };
 
-export type PrepareReducerParams = {
-  jobId: string;
-  executionAttempt: number;
+export type PrepareReducerParams = AttemptGraph & {
   /** The coordinator's deploy; a node instance from another deploy resets itself. */
   deployId: string;
   /** How often, at most, the reducer's progress beats on its coordinator (`coordinator/renewal.ts`). */
@@ -119,9 +115,7 @@ export type PreparedOutput =
       exportProgram?: Uint8Array;
     };
 
-export type AcceptScanEdgeParams = {
-  jobId: string;
-  executionAttempt: number;
+export type AcceptScanEdgeParams = AttemptGraph & {
   scanTaskId: number;
   scanIndex: number;
   partition: number;
@@ -133,6 +127,9 @@ export type HashAttemptParams = {
   executionAttempt: number;
   scanIndex?: number;
 };
+
+/** A call for the session of one graph's task, not for whatever its attempt runs on the node. */
+export type HashSessionParams = HashAttemptParams & AttemptGraph;
 
 export type RunTaskHandle = {
   invokedSlots: number[];
@@ -160,9 +157,9 @@ export type GraphTaskNode = {
   runConcatTask(params: RunConcatTaskParams): Promise<{ bytes: number }>;
   prepareReducer(params: PrepareReducerParams): Promise<PrepareReducerHandle>;
   acceptScanEdge(params: AcceptScanEdgeParams): Promise<{ accepted: true }>;
-  waitConsumeReady(params: HashAttemptParams): Promise<void>;
-  completeScan(params: HashAttemptParams): Promise<void>;
-  sealReducer(params: HashAttemptParams): Promise<void>;
+  waitConsumeReady(params: HashSessionParams): Promise<void>;
+  completeScan(params: HashSessionParams): Promise<void>;
+  sealReducer(params: HashSessionParams): Promise<void>;
   /** Stop the attempt here. Answers with the first failure its tasks had here before this. */
   abortHashAttempt(params: HashAttemptParams & { error?: string }): Promise<ErrorReceipt | undefined>;
   /** Asked after `prepareReducer`, off the job's critical path. */
@@ -247,7 +244,7 @@ export type NodeRunHooks = {
   onActivity?: () => void;
   /** Told the task's failure when it happens, before the clean-up and records that wait on R2. */
   onFailure?: (error: unknown) => void;
-  /** False once a newer execution owns the node. Wasm and ingress stay with that owner. */
+  /** False once a newer execution owns the node. Its Wasm stays with that owner. */
   ownsSession?: () => boolean;
   /** Fires when the node releases this execution (abort, lease expiry, failure). */
   signal?: AbortSignal;

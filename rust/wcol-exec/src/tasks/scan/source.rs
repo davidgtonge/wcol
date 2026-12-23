@@ -28,7 +28,7 @@ use wcol_data::{DictRef, DictionaryValues, IntValues, WcolBatch, WcolColumn};
 use wcol_predicate::Predicate;
 
 use super::program::ingest::IngestGroup;
-use super::program::ScanProgram;
+use super::program::{RowGroups, ScanProgram};
 
 /// The tickets of this scan's reads, apart from claim tickets.
 const READ_TICKETS: Range<u32> = 0x6000_0000..0x8000_0000;
@@ -273,7 +273,7 @@ struct RowIds {
 }
 
 /// The units a claiming scan may be given.
-struct Claims {
+pub(super) struct Claims {
     /// Each unit's row groups, by footer index.
     units: BTreeMap<u32, Vec<usize>>,
     asking: Option<u32>,
@@ -292,7 +292,7 @@ enum Finished {
 
 /// What may come besides the row groups at hand.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum More {
+pub(super) enum More {
     Nothing,
     Claimable,
     Claiming,
@@ -336,9 +336,13 @@ fn read_ticket(op: Op) -> u32 {
 pub type Lent<'s> = (WcolBatch<'s>, Option<&'s [u32]>);
 
 impl ParquetScan {
-    /// Open a scan of `source` with the settings its planner sized: its claim units if it has
-    /// any, else its row groups in order.
-    pub fn open(program: &ScanProgram, dictionaries: Dictionaries) -> WcolResult<Self> {
+    /// Open a scan of `program`'s row groups with the settings its planner sized: its claim
+    /// units if it has any, else its row groups in order.
+    pub fn open(
+        program: &ScanProgram,
+        RowGroups { groups, scan }: &RowGroups,
+        dictionaries: Dictionaries,
+    ) -> WcolResult<Self> {
         let (source, catalog) = (&program.source, &program.catalog);
         let batch_rows = program.batch_rows as usize;
         let footer = program.footer().map_err(|err| err.to_string())?;
@@ -347,11 +351,11 @@ impl ParquetScan {
             .iter()
             .map(|&id| catalog[id as usize].name.clone())
             .collect();
-        let config = scan_config(&source.scan, footer.columns.len(), batch_rows);
+        let config = scan_config(scan, footer.columns.len(), batch_rows);
         let (ready, claims) = if source.claim_units.is_empty() {
             ((0..footer.row_groups.len()).collect(), None)
         } else {
-            let claims = Claims::new(&source.claim_units, &footer.row_groups)?;
+            let claims = Claims::new(&source.claim_units, &of_one_object(&footer.row_groups)?)?;
             (VecDeque::new(), Some(claims))
         };
         let row_ids = footer.row_id.map(|column| RowIds {
@@ -369,7 +373,7 @@ impl ParquetScan {
             }),
             ..ScanMemory::default()
         };
-        let skipping = Skipping::new(&source.groups, &footer.columns, config.queued_row_groups);
+        let skipping = Skipping::new(groups, &footer.columns, config.queued_row_groups);
         let all: Vec<usize> = (0..footer.columns.len()).collect();
         let bound = footer_budgets(&footer.footer, &all)
             .map_err(|error| describe(error, &names, &footer.row_groups))?;
@@ -454,16 +458,6 @@ impl ParquetScan {
     /// Exclusive nanoseconds of page load versus value decode.
     pub fn source_ns(&self) -> wcol_parquet::SourceNs {
         self.scanner.source_ns()
-    }
-
-    /// Footer-order catalog ids, so a program filter column can be mapped to a planned index.
-    pub fn planned_columns(&self) -> &[u32] {
-        &self.lending.columns
-    }
-
-    /// The column the scan fills with row ids, if any.
-    pub fn row_id_column(&self) -> Option<u32> {
-        self.lending.row_ids.as_ref().map(|ids| ids.column)
     }
 
     /// The rows of each of the scan's row groups that `ids` names ([`rows_named`]).
@@ -617,19 +611,7 @@ impl ParquetScan {
 
     fn claim(&mut self) -> Result<Next<'static>, String> {
         let claims = self.claims.as_mut().ok_or("a claim without claims")?;
-        let ticket = claims.next_ticket;
-        claims.next_ticket = if ticket + 1 == CLAIM_TICKETS.end {
-            CLAIM_TICKETS.start
-        } else {
-            ticket + 1
-        };
-        claims.asking = Some(ticket);
-        Ok(Next::Read {
-            ticket,
-            source: CLAIM_SOURCE,
-            offset: 0,
-            length: 4,
-        })
+        Ok(claims.ask())
     }
 
     /// Where the host writes read `ticket`'s next bytes: the rest of the read's own buffer, so
@@ -698,11 +680,7 @@ impl ParquetScan {
                 .claims
                 .as_mut()
                 .ok_or("a claim cancel without claims")?;
-            if claims.asking != Some(ticket) {
-                return Err(format!("unknown claim ticket {ticket}"));
-            }
-            claims.asking = None;
-            return Ok(());
+            return claims.cancel(ticket);
         }
         let at = self.read_at(ticket)?;
         let (op, _) = self.reads.swap_remove(at);
@@ -723,30 +701,12 @@ impl ParquetScan {
             .claims
             .as_mut()
             .ok_or("a claim answer without claims")?;
-        if claims.asking != Some(ticket) {
-            return Err(format!("unknown claim ticket {ticket}"));
-        }
-        claims.asking = None;
-        let id = u32::from_le_bytes(
-            bytes
-                .try_into()
-                .map_err(|_| format!("a unit answer is 4 bytes, got {}", bytes.len()))?,
-        );
-        if id == NO_UNIT {
-            claims.ended = true;
-            claims.units.clear();
-            return Ok(());
-        }
-        let unit = claims
-            .units
-            .remove(&id)
-            .ok_or_else(|| format!("unit {id} is not in this scan's plan, or was given twice"))?;
-        self.ready.extend(unit);
+        self.ready.extend(claims.answer(ticket, bytes)?);
         Ok(())
     }
 }
 
-fn more(claims: Option<&Claims>) -> More {
+pub(super) fn more(claims: Option<&Claims>) -> More {
     match claims {
         None => More::Nothing,
         Some(claims) if claims.asking.is_some() => More::Claiming,
@@ -755,17 +715,21 @@ fn more(claims: Option<&Claims>) -> More {
     }
 }
 
+/// The numbers of `row_groups` in the one object they are in, as claim units name them.
+fn of_one_object(row_groups: &[RowGroupAt]) -> Result<Vec<u32>, String> {
+    if (row_groups.windows(2)).any(|two| two[0].source != two[1].source) {
+        return Err("a scan of several objects claims units".into());
+    }
+    Ok(row_groups.iter().map(|at| at.row_group).collect())
+}
+
 impl Claims {
-    /// `units` by footer index: each names row groups of the one file `row_groups`, by footer
-    /// index, are in.
-    fn new(units: &[ClaimUnit], row_groups: &[RowGroupAt]) -> Result<Self, String> {
-        if row_groups.windows(2).any(|w| w[0].source != w[1].source) {
-            return Err("a scan of several objects claims units".into());
-        }
-        let index: BTreeMap<u32, usize> = row_groups
+    /// `units` by the place in `members` of each row group or split they name.
+    pub(super) fn new(units: &[ClaimUnit], members: &[u32]) -> Result<Self, String> {
+        let index: BTreeMap<u32, usize> = members
             .iter()
             .enumerate()
-            .map(|(at, group)| (group.row_group, at))
+            .map(|(at, &member)| (member, at))
             .collect();
         let units = units
             .iter()
@@ -791,6 +755,51 @@ impl Claims {
             next_ticket: CLAIM_TICKETS.start,
             ended: false,
         })
+    }
+
+    /// Ask the host for a unit.
+    pub(super) fn ask(&mut self) -> Next<'static> {
+        let ticket = self.next_ticket;
+        self.next_ticket = if ticket + 1 == CLAIM_TICKETS.end {
+            CLAIM_TICKETS.start
+        } else {
+            ticket + 1
+        };
+        self.asking = Some(ticket);
+        Next::Read {
+            ticket,
+            source: CLAIM_SOURCE,
+            offset: 0,
+            length: 4,
+        }
+    }
+
+    /// The host gave up on claim `ticket`, which may be asked again.
+    pub(super) fn cancel(&mut self, ticket: u32) -> Result<(), String> {
+        if self.asking != Some(ticket) {
+            return Err(format!("unknown claim ticket {ticket}"));
+        }
+        self.asking = None;
+        Ok(())
+    }
+
+    /// The host's answer to claim `ticket`: a unit's row groups, by footer index, or none when
+    /// no unit is left.
+    pub(super) fn answer(&mut self, ticket: u32, bytes: &[u8]) -> Result<Vec<usize>, String> {
+        self.cancel(ticket)?;
+        let id = u32::from_le_bytes(
+            bytes
+                .try_into()
+                .map_err(|_| format!("a unit answer is 4 bytes, got {}", bytes.len()))?,
+        );
+        if id == NO_UNIT {
+            self.ended = true;
+            self.units.clear();
+            return Ok(Vec::new());
+        }
+        self.units
+            .remove(&id)
+            .ok_or_else(|| format!("unit {id} is not in this scan's plan, or was given twice"))
     }
 }
 

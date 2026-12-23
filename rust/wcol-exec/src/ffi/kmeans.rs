@@ -25,7 +25,7 @@ fn fail(error: impl Into<WcolError>) -> u32 {
 }
 
 use crate::kernels::kmeans::wire::{
-    decode_kmeans_moments, encode_kmeans_moments, encode_kmeans_normalization, kmeans_normalization,
+    decode_kmeans_moments, encode_kmeans_moments, encode_kmeans_normalization,
 };
 
 thread_local! {
@@ -96,7 +96,7 @@ pub unsafe extern "C" fn wcol_iterative_kmeans_prepare(
             "K-means initialization sample is empty",
         ));
     }
-    let (means, scales) = kmeans_normalization(&moments);
+    let (means, scales) = moments.normalization();
     let normalized: Vec<f32> = sample
         .chunks_exact(dims)
         .flat_map(|row| {

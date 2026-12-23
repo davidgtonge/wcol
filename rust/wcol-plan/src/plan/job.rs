@@ -46,7 +46,7 @@ pub enum TableLocation {
 pub struct NamedObject {
     pub table: String,
     pub location: TableLocation,
-    /// Its integer columns read as another type ([`parse_types`]).
+    /// Its columns read as another type ([`parse_types`]).
     pub types: Vec<(String, Logical)>,
 }
 
@@ -424,7 +424,8 @@ fn parse_sources(value: Option<&Value>) -> Result<Vec<NamedObject>, String> {
 
 /// `"types": {"EventDate": "DATE", "EventTime": "TIMESTAMP_S"}`: integer columns read as days
 /// since 1970-01-01, or as seconds since 1970-01-01 00:00, as a view's casts would read them.
-/// ClickBench's tables so type the integers its Parquet file stores.
+/// ClickBench's tables so type the integers its Parquet file stores. A CSV file's columns can be
+/// typed `VARCHAR`, whatever its samples hold.
 fn parse_types(value: Option<&Value>, what: &str) -> Result<Vec<(String, Logical)>, String> {
     let Some(value) = value else {
         return Ok(Vec::new());
@@ -435,7 +436,7 @@ fn parse_types(value: Option<&Value>, what: &str) -> Result<Vec<(String, Logical
     let typed = |(column, ty): (&String, &Value)| {
         let logical = ty.as_str().and_then(source_type);
         let logical =
-            logical.ok_or_else(|| format!("{what}.types.{column} must be DATE or TIMESTAMP_S"))?;
+            logical.ok_or_else(|| format!("{what}.types.{column} must be {SOURCE_TYPES}"))?;
         Ok((column.clone(), logical))
     };
     types.iter().map(typed).collect()
@@ -452,21 +453,29 @@ fn parse_iceberg(name: &Value, source: &Value, what: &str) -> Result<IcebergName
         text.map(str::to_owned)
             .ok_or_else(|| format!("{what}.iceberg.{field} is required"))
     };
+    // Both are parts of a URL of the catalog, which these would make another of.
+    let name_in_url = |value: &Value, field: &str| match text(value, field)?.as_str() {
+        dots @ ("." | "..") => Err(format!("{what}.iceberg.{field} cannot be {dots}")),
+        name => Ok(name.to_owned()),
+    };
     let namespace = match &name["namespace"] {
         Value::Array(levels) if !levels.is_empty() => levels
             .iter()
-            .map(|level| text(level, "namespace"))
+            .map(|level| name_in_url(level, "namespace"))
             .collect::<Result<_, _>>()?,
-        level => vec![text(level, "namespace")?],
+        level => vec![name_in_url(level, "namespace")?],
     };
     Ok(IcebergName {
         catalog: text(&name["catalog"], "catalog")?,
         namespace,
-        table: text(&name["table"], "table")?,
+        table: name_in_url(&name["table"], "table")?,
     })
 }
 
-/// The type a source's `types` names.
+/// The types a source's `types` may name.
+pub const SOURCE_TYPES: &str = "DATE, TIMESTAMP_S or VARCHAR";
+
+/// The type a source's `types` names: one of [`SOURCE_TYPES`].
 pub fn source_type(name: &str) -> Option<Logical> {
     match name {
         "DATE" => Some(Logical::Date),
@@ -474,6 +483,7 @@ pub fn source_type(name: &str) -> Option<Logical> {
             unit: TimeUnit::Seconds,
             utc: false,
         }),
+        "VARCHAR" => Some(Logical::String),
         _ => None,
     }
 }
@@ -664,11 +674,15 @@ mod tests {
             utc: false,
         };
         assert_eq!(
-            typed(r#"{"d": "DATE", "t": "TIMESTAMP_S"}"#).unwrap(),
-            [("d".into(), Logical::Date), ("t".into(), seconds)]
+            typed(r#"{"d": "DATE", "s": "VARCHAR", "t": "TIMESTAMP_S"}"#).unwrap(),
+            [
+                ("d".into(), Logical::Date),
+                ("s".into(), Logical::String),
+                ("t".into(), seconds)
+            ]
         );
         let err = typed(r#"{"t": "TIMESTAMP"}"#).unwrap_err();
-        assert_eq!(err, "sources.hits.types.t must be DATE or TIMESTAMP_S");
+        assert!(err.contains("types.t must be DATE, TIMESTAMP_S or VARCHAR"));
         assert!(typed(r#"["d"]"#).is_err());
     }
 
@@ -769,6 +783,9 @@ mod tests {
             r#"{"iceberg":{"catalog":"c","namespace":[],"table":"t"}}"#,
             r#"{"iceberg":{"catalog":"c","namespace":"a"}}"#,
             r#"{"iceberg":{"catalog":"c","namespace":"a","table":"t"},"types":{"d":"DATE"}}"#,
+            r#"{"iceberg":{"catalog":"c","namespace":"..","table":"t"}}"#,
+            r#"{"iceberg":{"catalog":"c","namespace":["a","."],"table":"t"}}"#,
+            r#"{"iceberg":{"catalog":"c","namespace":"a","table":".."}}"#,
             r#"{"iceberg":"t"}"#,
             r#"{"bucket":"b","keys":[]}"#,
             r#"{"keys":["p/0.parquet"]}"#,

@@ -9,6 +9,7 @@ This is the newest part of WCOL, and still experimental. There is no hosted serv
 - A Cloudflare account on the [Workers Paid plan](https://developers.cloudflare.com/workers/platform/pricing/), with R2 switched on. The free plan has no containers.
 - [Node](https://nodejs.org) 22.12 or newer and [Rust](https://rustup.rs).
 - `wasm-opt`, from the package `binaryen`.
+- `clang` and `llvm-ar`, from the packages `clang` and `llvm`, or on a Mac from Homebrew's `llvm`. WCOL compiles its ZSTD reader with them.
 - [Docker](https://docs.docker.com/get-started/get-docker/), running. `docker buildx version` has to print a version. Docker Desktop has this. With Homebrew's `docker`, run `brew install docker-buildx` and follow what it prints.
 
 ## 1. Get the code
@@ -76,17 +77,28 @@ npx wrangler secret put WCOL_API_TOKEN --config cloudflare/wrangler.toml
 
 ## 5. Send a query
 
+Set the address and your token:
+
 ```sh
 export WCOL_URL=https://wcol-coordinator.YOUR-SUBDOMAIN.workers.dev
 export WCOL_API_TOKEN=YOUR-TOKEN
+```
+
+Then count the views and users in the file. [jq](https://jqlang.org) picks the answer out of what comes back:
+
+```sh
 curl -s "$WCOL_URL/jobs" -H "Authorization: Bearer $WCOL_API_TOKEN" -d '{
   "sources": { "hits": { "bucket": "output", "key": "hits.parquet" } },
   "sql": "SELECT COUNT(*) AS views, COUNT(DISTINCT UserID) AS users FROM hits",
   "output": { "format": "json" }
-}'
+}' | jq -c '{columns, rows}'
 ```
 
-The answer has `"columns":["views","users"],"rows":[[500000,34565]]`. In the request, `"bucket": "output"` always stands for the bucket you set in step 2, whatever its name.
+```json
+{"columns":["views","users"],"rows":[[500000,34565]]}
+```
+
+In the request, `"bucket": "output"` always stands for the bucket you set in step 2, whatever its name.
 
 You can also open the address in a browser. That is the console: enter the token, send a query, and watch its tasks run.
 
@@ -158,10 +170,10 @@ Jobs can read [Iceberg tables](job-api.md#iceberg-tables) from R2 Data Catalog, 
    npx wrangler secret put WCOL_ICEBERG_TOKEN_MAIN --config cloudflare/wrangler.toml
    ```
 
-4. Build with ZSTD, which most Iceberg writers use, and deploy. This build needs `clang` and `llvm`:
+4. Build with Iceberg, which the default build leaves out, and deploy:
 
    ```sh
-   npm run build:wasm:zstd
+   npm run build:wasm:iceberg
    npm run deploy
    ```
 
@@ -175,6 +187,8 @@ npm ci
 npm run build:wasm
 npm run deploy
 ```
+
+If you read Iceberg tables, build with `npm run build:wasm:iceberg` here too.
 
 Your changes to the two `wrangler` files stay, unless the new version changes the same lines. Git tells you if so.
 

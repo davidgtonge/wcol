@@ -1,10 +1,12 @@
 use super::*;
 use crate::plan::refusal::Refusal;
+use crate::plan::table_files::TableFiles;
 use crate::plan::{
     plan_query_graph, CrossSlot, Merge, PhysicalPlannerConfig, Shape, Tables, WcolPhysicalPlan,
 };
 use std::path::PathBuf;
 use wcol_aggregate::Cut;
+use wcol_data::catalog::CatalogColumn;
 use wcol_exec::program::stream_program::{
     OP_FINALISE, OP_HASH_REDUCER, OP_JOIN, OP_SCAN, PROGRAM_TAG,
 };
@@ -84,6 +86,10 @@ fn root_program(exec: &ExecutionPlan) -> &FinaliseProgram {
         TaskProgram::Finaliser(finaliser) => finaliser,
         other => panic!("the root is not a finaliser: {other:?}"),
     }
+}
+
+fn catalog_from_footers(objects: &[(&str, &Plan)]) -> Vec<CatalogColumn> {
+    (TableFiles::Parquet(objects.to_vec()).catalog()).unwrap()
 }
 
 fn flat_footer() -> Plan {
@@ -412,7 +418,7 @@ fn the_reducer_accepts_every_clickbench_reducer() {
 fn count_by_a(spill: Option<(u64, u32)>) -> HashReducerProgram {
     HashReducerProgram {
         producer_count: 2,
-        catalog: crate::plan::catalog_from_footers(&[("", &flat_footer())]),
+        catalog: catalog_from_footers(&[("", &flat_footer())]),
         group_by: vec![0],
         aggregates: vec![wcol_exec::program::types::AggExpr {
             kind: wcol_exec::program::types::AggKind::CountStar,
@@ -606,23 +612,27 @@ fn ranks_only_a_limit_whose_counts_fit_a_mebibyte() {
 fn a_scan_task_is_encoded_as_its_program() {
     use wcol_exec::program::stream_program::PlanCursor;
     use wcol_exec::tasks::scan::program::scanner::ScannerSettings;
-    use wcol_exec::tasks::scan::program::{decode_scan_program, Keep, RowSend, Rows, ScanSource};
-    let catalog = crate::plan::catalog_from_footers(&[("", &flat_footer())]);
+    use wcol_exec::tasks::scan::program::{
+        decode_scan_program, Keep, RowGroups, RowSend, Rows, ScanInput, ScanSource,
+    };
+    let catalog = catalog_from_footers(&[("", &flat_footer())]);
     let program = ScanProgram {
         computed: Vec::new(),
         batch_rows: 512,
         catalog: catalog.clone(),
         source: ScanSource {
-            groups: Vec::new(),
-            scan: ScannerSettings {
-                page_bytes: 1 << 20,
-                dictionary_bytes: 1 << 20,
-                string_bytes: 1 << 20,
-                window: 4,
-                reads: 4,
-                read_bytes: 1 << 20,
-                gap_bytes: 1 << 10,
-            },
+            input: ScanInput::Parquet(RowGroups {
+                groups: Vec::new(),
+                scan: ScannerSettings {
+                    page_bytes: 1 << 20,
+                    dictionary_bytes: 1 << 20,
+                    string_bytes: 1 << 20,
+                    window: 4,
+                    reads: 4,
+                    read_bytes: 1 << 20,
+                    gap_bytes: 1 << 10,
+                },
+            }),
             claim_units: Vec::new(),
         },
         filter: Vec::new(),
@@ -768,7 +778,7 @@ fn a_finaliser_v2_cannot_read_is_refused() {
     let err = finaliser_program(
         1,
         FinaliseInput::Stream,
-        crate::plan::catalog_from_footers(&[("", &flat_footer())]),
+        catalog_from_footers(&[("", &flat_footer())]),
         vec![9],
         Vec::new(),
         Vec::new(),
@@ -1380,7 +1390,7 @@ fn every_clickbench_count_by_a_limit_ranks_with_its_keys() {
 #[test]
 fn a_column_is_null_free_when_every_footer_counts_no_null() {
     let footer = flat_footer();
-    let one = crate::plan::catalog_from_footers(&[("a", &footer)]);
+    let one = catalog_from_footers(&[("a", &footer)]);
     let free = one
         .iter()
         .position(|column| column.null_free)
@@ -1393,7 +1403,7 @@ fn a_column_is_null_free_when_every_footer_counts_no_null() {
         for chunk in other.chunks.iter_mut().filter(|c| c.leaf as usize == free) {
             chunk.null_count = count;
         }
-        let both = crate::plan::catalog_from_footers(&[("a", &footer), ("b", &other)]);
+        let both = catalog_from_footers(&[("a", &footer), ("b", &other)]);
         assert!(!both[free].null_free, "a chunk counting {count:?}");
         assert_eq!(frees(&both), frees(&one) - 1, "a chunk counting {count:?}");
     }

@@ -7,7 +7,8 @@ use crate::plan::physical_plan::{CrossSlot, HashAggregateConfig, ROWS_PER_REDUCE
 use crate::plan::query_dispatch::parse_sql;
 use crate::plan::sql_parser::{inline, Names};
 use crate::plan::subquery::{answer_subqueries, Answered};
-use wcol_parquet::open_plan;
+use crate::plan::table_files::TableFile;
+use wcol_parquet::{open_plan, Plan};
 
 /// The feature matrix's `tiny.parquet`: eight rows, `n` repeated and NULL.
 fn tiny() -> Plan {
@@ -22,6 +23,13 @@ fn plan(sql: &str, footer: Plan, cross_slot: CrossSlot) -> WcolResult<ExecutionP
     plan_on(4, sql, footer, cross_slot)
 }
 
+fn hits(footer: Plan) -> Sources {
+    let file = TableFile::Parquet(Arc::new(footer));
+    let mut sources = Sources::default();
+    sources.add_own("hits", vec![("hits".into(), file)]);
+    sources
+}
+
 fn plan_on(
     max_nodes: u32,
     sql: &str,
@@ -31,14 +39,13 @@ fn plan_on(
     let names = Names::default();
     let written = parse_sql(sql, &[], &names).unwrap();
     let (query, written) = inline(&written, &[]).unwrap();
-    let mut sources = Sources::default();
-    sources.add_own("hits", vec!["hits".into()], vec![Arc::new(footer)]);
+    let sources = hits(footer);
     let config = PhysicalPlannerConfig {
         cross_slot,
         max_nodes,
         ..PhysicalPlannerConfig::default()
     };
-    let (exec, _, _) = plan_join(query, &written, &sources, 8192, &config)?;
+    let (exec, _, _) = plan_join(query, &written, &sources)?.place(8192, &config)?;
     Ok(exec)
 }
 
@@ -127,8 +134,7 @@ fn a_step_writes_no_more_files_than_a_side_has_scans() {
     let names = Names::default();
     let sql = "SELECT COUNT(*) FROM (SELECT n, COUNT(*) AS c FROM hits GROUP BY n) a \
                JOIN hits b ON a.c = b.n";
-    let mut sources = Sources::default();
-    sources.add_own("hits", vec!["hits".into()], vec![Arc::new(large())]);
+    let mut sources = hits(large());
     let config = PhysicalPlannerConfig {
         cross_slot: CrossSlot::Thread,
         max_nodes: 128,

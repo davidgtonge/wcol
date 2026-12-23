@@ -127,6 +127,7 @@ Other programs can read them too. They are ordinary Parquet files.
 | The query | It writes |
 |---|---|
 | Picks rows and columns | A file for each scan |
+| Picks rows and columns from a `JOIN` | A file for each task that joins |
 | Has `GROUP BY` or an aggregate | One file. If WCOL expects a large result, a file for each reducer |
 | Has `ORDER BY` or `LIMIT` | One file |
 

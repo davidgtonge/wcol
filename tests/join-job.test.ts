@@ -191,30 +191,47 @@ describe("joins of two tables on the coordinator", () => {
     assert.deepEqual(sorted(answer.body.rows as unknown[][]), await duckRows(QUERIES.grouped!, inputs()));
   });
 
-  it("spills a join's build rows past the memory it may hold, and answers the same", { timeout: 60_000 }, async () => {
+  /** `sql` over the orders, planned to `output` for one node. */
+  async function planned(sql: string, output: Record<string, unknown>) {
     const [coordinator, bytes] = [await instantiateCoordinatorWasm(), files.get("orders")!];
     const readAt = async (offset: number, length: number) => bytes.slice(offset, offset + length);
-    const sql = "SELECT a.amount, COUNT(*) AS n, SUM(b.id) AS total FROM orders a JOIN orders b ON a.id = b.customer GROUP BY a.amount";
     const footer = await readParquetFooter(readAt, bytes.byteLength);
-    const planned = planJob(coordinator, {
-      body: JSON.stringify({ sources: { orders: { key: "http://example.invalid/orders.parquet" } }, sql, output: { format: "json" } }),
+    const plan = planJob(coordinator, {
+      body: JSON.stringify({ sources: { orders: { key: "http://example.invalid/orders.parquet" } }, sql, output }),
       footers: [{ fileSize: bytes.byteLength, footer }],
       maxNodes: 1,
       batchRows: 1024,
       minBytesPerNode: 1,
     });
-    if (planned.kind !== "json" || planned.graph.kind !== "graph") throw new Error("the join planned no graph");
-    const { graph, rowCap } = planned;
+    if (plan.kind === "model" || plan.graph.kind !== "graph") throw new Error("the join planned no graph");
+    const { graph } = plan;
+    /** What the graph's root wrote, and how many runs its tasks spilled. */
     const run = async (rowMemoryBytes?: number) => {
       const runs = new Map<number, number>();
       const result = await runLocalGraph(graph, readAt, { rowMemoryBytes, onProgress: ({ taskId, spillRuns }) => runs.set(taskId, spillRuns) });
-      const { rows } = JSON.parse(resultJson(coordinator, graph, result.bytes, rowCap)) as { rows: unknown[][] };
-      return { rows: sorted(rows), spillRuns: [...runs.values()].reduce((sum, count) => sum + count, 0) };
+      return { bytes: result.bytes, spillRuns: [...runs.values()].reduce((sum, count) => sum + count, 0) };
     };
+    return { coordinator, graph, run };
+  }
+
+  it("spills a join's build rows past the memory it may hold, and answers the same", { timeout: 60_000 }, async () => {
+    const sql = "SELECT a.amount, COUNT(*) AS n, SUM(b.id) AS total FROM orders a JOIN orders b ON a.id = b.customer GROUP BY a.amount";
+    const { coordinator, graph, run } = await planned(sql, { format: "json" });
     const [held, spilled] = [await run(), await run(0)];
+    const rows = ({ bytes }: { bytes: Uint8Array }) => sorted((JSON.parse(resultJson(coordinator, graph, bytes, 0)) as { rows: unknown[][] }).rows);
     const expected = await duckRows(sql, inputs());
-    assert.deepEqual([held.rows, held.spillRuns], [expected, 0]);
-    assert.deepEqual(spilled.rows, expected);
+    assert.deepEqual([rows(held), held.spillRuns], [expected, 0]);
+    assert.deepEqual(rows(spilled), expected);
     assert.ok(spilled.spillRuns > 0, "the join wrote no runs");
+  });
+
+  it("exports the same rows when the join spills", { timeout: 60_000 }, async () => {
+    const sql = "SELECT a.id, b.id AS other, b.code FROM orders a LEFT JOIN orders b ON a.id = b.customer";
+    const { run } = await planned(sql, { format: "parquet", bucket: "output", prefix: "out/" });
+    const { bytes, spillRuns } = await run(0);
+    const file = path.join(dir, "spilled.parquet");
+    fs.writeFileSync(file, bytes);
+    assert.ok(spillRuns > 0, "the join wrote no runs");
+    assert.deepEqual(await duckRows("SELECT * FROM out", { out: [file] }), await duckRows(sql, inputs()));
   });
 });

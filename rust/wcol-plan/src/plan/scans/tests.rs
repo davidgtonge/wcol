@@ -10,7 +10,7 @@ use wcol_exec::program::types::{AggExpr, AggKind, SortTarget, WindowFunction};
 use wcol_exec::tasks::finalise::coordinator::{ExportColumn, ExportFormat};
 use wcol_exec::tasks::scan::program::ingest::IngestGroupChunk;
 use wcol_exec::tasks::scan::program::scanner::ScannerSettings;
-use wcol_exec::tasks::scan::program::{lent_columns, ScanSource, TopK};
+use wcol_exec::tasks::scan::program::{lent_columns, RowGroups, ScanInput, ScanSource, TopK};
 use wcol_predicate::{CmpOp, Literal, Predicate};
 
 fn sample_meta() -> ParquetMetadataCatalog {
@@ -237,8 +237,10 @@ fn source() -> ScanSource {
     let plan = grouped_plan(&[NodeId(0)]);
     ScanSource {
         source: 0,
-        groups: plan.scans[&NodeId(0)].groups[..1].to_vec(),
-        scan: SIZED,
+        input: ScanInput::Parquet(RowGroups {
+            groups: plan.scans[&NodeId(0)].groups[..1].to_vec(),
+            scan: SIZED,
+        }),
         claim_units: Vec::new(),
     }
 }
@@ -254,7 +256,7 @@ fn output(shape: &Shape) -> ScanOutput {
         max_rep: 0,
         null_free: true,
     });
-    let lent = lent_columns(&source().groups, &row_id());
+    let lent = lent_columns(source().input.columns(), &row_id());
     scan_output(shape, &lent, &row_id(), &catalog, 4096).unwrap()
 }
 
@@ -481,8 +483,10 @@ fn top_k_scan(keys: Vec<SortKey>) -> ScanProgram {
         catalog: Vec::new(),
         source: ScanSource {
             source: 0,
-            groups,
-            scan: SIZED,
+            input: ScanInput::Parquet(RowGroups {
+                groups,
+                scan: SIZED,
+            }),
             claim_units: vec![unit(0, &[0]), unit(1, &[1, 2]), unit(3, &[3])],
         },
         computed: Vec::new(),
@@ -521,7 +525,8 @@ fn a_top_k_scan_carries_its_first_keys_bounds_and_claims_its_best_units_first() 
     let ranges_of = |program: &ScanProgram, column| -> Vec<Option<(i64, i64)>> {
         program
             .source
-            .groups
+            .input
+            .row_groups()
             .iter()
             .flat_map(|group| group.chunks.iter().filter(|c| c.column == column))
             .map(|chunk| chunk.int_range)

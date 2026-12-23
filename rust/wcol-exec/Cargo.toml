@@ -28,6 +28,8 @@ default = []
 gzip = ["wcol-parquet/gzip"]
 # Decode Parquet ZSTD pages (Common Crawl from CC-MAIN-2026-30), with libzstd's C.
 zstd = ["wcol-parquet/zstd"]
+# Scan CSV files as well as Parquet (`docs/csv.md`). Only the native host turns it on.
+csv = []
 # The coordinator build's exports: the client JSON writer with its export. The node cdylib
 # leaves this off.
 coordinator = []

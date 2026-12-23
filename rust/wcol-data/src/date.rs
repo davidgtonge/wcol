@@ -26,9 +26,58 @@ pub fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
     era * 146_097 + doe - 719_468
 }
 
+/// The days after 1970-01-01 of a date written `YYYY-MM-DD`; none if `text` is not one.
+#[inline]
+pub fn days_from_text(text: &[u8]) -> Option<i64> {
+    let &[a, b, c, d, b'-', e, f, b'-', g, h] = text else {
+        return None;
+    };
+    let (year, month, day) = (digits(&[a, b, c, d])?, digits(&[e, f])?, digits(&[g, h])?);
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let last = match month {
+        2 => 28 + i64::from(leap),
+        4 | 6 | 9 | 11 => 30,
+        1..=12 => 31,
+        _ => return None,
+    };
+    ((1..=last).contains(&day)).then(|| days_from_civil(year, month, day))
+}
+
+/// The number that `text`'s digits write, at most 18 of them, if they are all digits.
+#[inline]
+pub fn digits(text: &[u8]) -> Option<i64> {
+    text.iter()
+        .try_fold(0, |value, byte| match byte.wrapping_sub(b'0') {
+            digit @ 0..=9 => Some(value * 10 + i64::from(digit)),
+            _ => None,
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_text_is_a_date_or_none() {
+        for (text, days) in [
+            ("1970-01-01", Some(0)),
+            ("1969-12-31", Some(-1)),
+            ("2013-07-01", Some(15_887)),
+            ("2000-02-29", Some(11_016)),
+            ("0000-01-01", Some(-719_528)),
+            ("2013-02-29", None),
+            ("1900-02-29", None),
+            ("2013-13-01", None),
+            ("2013-04-31", None),
+            ("2013-01-00", None),
+            ("2013-7-1", None),
+            ("2013/07/01", None),
+            ("+013-07-01", None),
+            ("2013-07-01 ", None),
+        ] {
+            assert_eq!(days_from_text(text.as_bytes()), days, "{text}");
+        }
+    }
 
     /// Each day from 2000 BC to AD 3000 names the date that names it, one after the other.
     #[test]

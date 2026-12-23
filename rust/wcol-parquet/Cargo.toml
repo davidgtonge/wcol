@@ -7,8 +7,8 @@ description = "Parquet read and write: the sans-I/O scanner, the footer plan, an
 publish = false
 
 # gzip and ZSTD pages, on by default so that the crate's own tests cover them. `wcol-exec` turns
-# the default off and asks for each with a feature of its own, so the default node Wasm stays
-# Snappy only; without one, its chunks are unsupported, an error when a scan opens.
+# the default off and asks for each with a feature of its own, so the default node Wasm leaves
+# gzip out; without one, its chunks are unsupported, an error when a scan opens.
 [features]
 default = ["gzip", "zstd"]
 gzip = ["dep:miniz_oxide", "dep:crc32fast"]

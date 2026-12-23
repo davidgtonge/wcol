@@ -1,7 +1,7 @@
-use super::super::{plan_query, Column, Literal, OutputItem, Predicate};
+use super::super::{plan_lowered, plan_query, Column, Literal, OutputItem, Predicate};
 use super::*;
 use crate::plan::logical::WcolLogicalPlan;
-use crate::plan::sql_parser::parse_sql_v0;
+use crate::plan::sql_parser::{self, inline, parse_sql_v0, Answer, NumberKind};
 use wcol_predicate::CmpOp;
 
 /// A DECIMAL(15, 2), a DECIMAL(9, 1) of 32 bits, an integer and a DOUBLE; a row id follows.
@@ -11,7 +11,7 @@ fn columns() -> Vec<Column<'static>> {
         kind: ColumnKind::Number,
         integer: !float,
         narrow,
-        float: float.then_some(crate::plan::sql_parser::NumberKind::Double),
+        float: float.then_some(NumberKind::Double),
         print,
         side: None,
     };
@@ -182,6 +182,88 @@ fn a_groups_decimals_are_computed_by_their_digits() {
         panic!("{agg:?}");
     };
     assert_eq!(kept.right, Operand::Int(30_000));
+}
+
+/// How `sql`, whose one subquery gave `answer`, prints its first column, and as what number.
+fn answered(sql: &str, answer: sql_parser::Value) -> Result<(Print, NumberKind), PlanError> {
+    let answers = [Answer::Values(vec![answer])];
+    let written = parse_sql_v0(sql).unwrap();
+    let (query, items) = inline(&written, &answers).unwrap();
+    plan_lowered(query, &items, &columns()).map(|(_, output)| (output[0].print, output[0].number))
+}
+
+/// A subquery's number goes on as it is held: a DECIMAL by its digits, alone too, and one that
+/// a double holds as that double, still known as a DECIMAL.
+#[test]
+fn a_subquerys_number_keeps_how_it_is_held() {
+    let scaled = |units| sql_parser::Value::Decimal { units, scale: 2 };
+    let near = || sql_parser::Value::Float(23.400000000000002, NumberKind::Near);
+    let decimal = |scale| Ok((Print::Decimal { scale }, NumberKind::Scaled));
+    let max = "(SELECT MAX(m) FROM t)";
+    for (sql, expected) in [
+        (format!("SELECT {max} FROM t"), decimal(2)),
+        (format!("SELECT -{max} FROM t"), decimal(2)),
+        (format!("SELECT n * {max} FROM t"), decimal(2)),
+        (format!("SELECT s * {max} FROM t"), decimal(3)),
+        (format!("SELECT {max}, COUNT(*) FROM t"), decimal(2)),
+        (
+            format!("SELECT SUM(n) * {max} FROM t GROUP BY n"),
+            decimal(2),
+        ),
+        (
+            format!("SELECT x * {max} FROM t"),
+            Ok((Print::Plain, NumberKind::Double)),
+        ),
+    ] {
+        assert_eq!(answered(&sql, scaled(-361)), expected, "{sql}");
+    }
+    for sql in [
+        format!("SELECT {max} FROM t"),
+        format!("SELECT m * {max} FROM t"),
+        format!("SELECT SUM(m) * {max} FROM t"),
+    ] {
+        assert_eq!(
+            answered(&sql, near()),
+            Ok((Print::Plain, NumberKind::Near)),
+            "{sql}"
+        );
+    }
+    for sql in [
+        format!("SELECT FLOOR({max}) FROM t"),
+        format!("SELECT ROUND(n * {max}, 1) FROM t"),
+    ] {
+        let refused = answered(&sql, near());
+        assert!(
+            matches!(refused, Err(PlanError::Unsupported(_))),
+            "{sql}: {refused:?}"
+        );
+    }
+}
+
+/// A SUM past 64 bits divides as the double nearest it, but is no row's DECIMAL.
+#[test]
+fn a_subquerys_decimal_past_64_bits_is_a_double_or_refused() {
+    let past = || sql_parser::Value::Decimal {
+        units: i128::from(i64::MAX) + 1,
+        scale: 2,
+    };
+    let (print, _) = answered("SELECT m / (SELECT SUM(m) FROM t) FROM t", past()).unwrap();
+    assert_eq!(print, Print::Plain);
+    assert_eq!(
+        answered("SELECT (SELECT SUM(m) FROM t) FROM t", past()),
+        Err(PAST)
+    );
+}
+
+/// The remainder by 0 of a DECIMAL that a double holds is NULL, as NULLIF makes the divisor.
+#[test]
+fn a_remainder_by_zero_of_a_decimal_in_a_double_is_null() {
+    let null_if = |exprs: &[ColumnExpr]| {
+        let case = |expr: &ColumnExpr| matches!(expr, ColumnExpr::Case { .. });
+        exprs.iter().any(case)
+    };
+    assert!(null_if(&value("2.5 % n").1));
+    assert!(!null_if(&value("x % n").1));
 }
 
 /// What no kernel computes by its digits is refused, not answered in a double.

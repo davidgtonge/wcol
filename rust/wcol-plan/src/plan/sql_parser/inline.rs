@@ -9,7 +9,7 @@ use super::lower::{lower, same_name, Nested, Read};
 use super::plan::has_aggregate;
 use super::walk::{children, exprs, nested};
 use super::{
-    BinOp, Cte, Expr, Ident, JoinKind, NumberKind, PlanError, Query, SelectItem, SetOp, Source,
+    Cte, Expr, Ident, JoinKind, Number, NumberKind, PlanError, Query, SelectItem, SetOp, Source,
     Subquery, Written,
 };
 
@@ -29,18 +29,13 @@ pub enum Answer {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Value {
     Int(i64),
-    /// A finite float: its magnitude, printed exactly, a DOUBLE's with an exponent and a
-    /// DECIMAL's without, as DuckDB reads each, and its sign.
-    Float {
-        text: String,
-        negative: bool,
-    },
-    /// A DECIMAL: its magnitude's digits, `scale` of them after the point, and its sign.
+    /// A DECIMAL, `units` of 10^-`scale`.
     Decimal {
-        text: String,
+        units: i128,
         scale: u8,
-        negative: bool,
     },
+    /// A finite double, and what DuckDB computes it as.
+    Float(f64, NumberKind),
     Text(String),
     /// A day, as `YYYY-MM-DD`.
     Date(String),
@@ -48,47 +43,21 @@ pub enum Value {
 }
 
 impl Value {
-    /// The finite `value`, a `number` in DuckDB.
+    /// The finite `value`, a `number` in DuckDB, or a DOUBLE where that is no fraction.
     pub fn float(value: f64, number: NumberKind) -> Option<Self> {
-        let text = match number {
-            NumberKind::Integer | NumberKind::Double => format!("{:e}", value.abs()),
-            NumberKind::Scaled | NumberKind::Decimal | NumberKind::Nearest | NumberKind::Near => {
-                value.abs().to_string()
-            }
+        let kind = match number {
+            NumberKind::Integer => NumberKind::Double,
+            kind => kind,
         };
-        let negative = value.is_sign_negative();
-        value.is_finite().then_some(Self::Float { text, negative })
+        value.is_finite().then_some(Self::Float(value, kind))
     }
 
-    /// The DECIMAL of `units` of 10^-`scale`.
-    pub fn decimal(units: i128, scale: u8) -> Self {
-        let places = usize::from(scale);
-        let digits = format!("{:0>1$}", units.unsigned_abs(), places + 1);
-        let (whole, fraction) = digits.split_at(digits.len() - places);
-        let text = match places {
-            0 => format!("{whole}."),
-            _ => format!("{whole}.{fraction}"),
-        };
-        Self::Decimal {
-            text,
-            scale,
-            negative: units < 0,
-        }
-    }
-
-    /// The literal the parser reads for it.
+    /// The literal that stands for it.
     pub(super) fn expr(&self) -> Expr<'_> {
         match self {
             Self::Int(value) => Expr::Int(*value),
-            Self::Float { text, negative } | Self::Decimal { text, negative, .. } => match negative
-            {
-                false => Expr::Number(text),
-                true => Expr::Binary {
-                    op: BinOp::Sub,
-                    left: Box::new(Expr::Int(0)),
-                    right: Box::new(Expr::Number(text)),
-                },
-            },
+            &Self::Decimal { units, scale } => Expr::Number(Number::Scaled { units, scale }),
+            &Self::Float(value, kind) => Expr::Number(Number::Double(value, kind)),
             Self::Text(text) => Expr::Str(Cow::Borrowed(text)),
             Self::Date(day) => Expr::Cast {
                 expr: Box::new(Expr::Str(Cow::Borrowed(day))),

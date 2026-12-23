@@ -40,6 +40,8 @@ jobs:
       # In rust/, so that .cargo/config.toml's target CPU applies, as it does to a source build.
       - name: Build
         working-directory: rust
+        env:
+          WCOL_VERSION: ${{ github.ref_type == 'tag' && github.ref_name || 'development build' }}
         run: cargo build --release --locked -p wcol --bin wcol
       # The binary links these crates and the C libraries inside them, whose licences ask for
       # their text to go with it.

@@ -54,7 +54,7 @@ was built to, its phases and its decisions are in `docs/plan.md`.
 - Never run DuckDB on the full hits file without asking first: it once took down the machine. On the subset, cap its memory and cache its answers in the tests.
 - Commands, from this directory (a member of the `rust/` workspace, whose `target/` is `../target`):
   - `cargo test`, `cargo clippy --all-targets -- -D warnings`, `cargo fmt --check`
-  - Without gzip and ZSTD, as the default node Wasm has it: `cargo test --no-default-features` and `cargo clippy --no-default-features --all-targets -- -D warnings`. With ZSTD, a build compiles libzstd's C, so it needs a C compiler for its target (`README.md` says which for Wasm).
+  - Without gzip and ZSTD: `cargo test --no-default-features` and `cargo clippy --no-default-features --all-targets -- -D warnings`. With ZSTD, a build compiles libzstd's C, so it needs a C compiler for its target (`README.md` says which for Wasm).
   - Benchmark of the scanner: `cargo run --release --example scan` (the workspace's release profile: fat LTO, one codegen unit), and under simulated read latency: `--example latency`.
   - Memory as Wasm: `cargo +stable build --release --example wasm_memory --target wasm32-wasip1`, then `wasmtime --dir=<repository root> ../target/wasm32-wasip1/release/examples/wasm_memory.wasm`.
 - Benchmarks on battery or in Low Power Mode run about half speed, and their times swing too much to compare; a sleeping laptop stalls them.

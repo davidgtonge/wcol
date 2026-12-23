@@ -9,21 +9,6 @@ export type PoolInputLatch = {
   bind(pool: StreamPool): void;
 };
 
-export function streamFromBytes(bytes: Uint8Array): ReadableStream<Uint8Array> {
-  return new ReadableStream<Uint8Array>({
-    start(controller) {
-      if (bytes.byteLength > 0) controller.enqueue(bytes);
-      controller.close();
-    },
-  });
-}
-
-/** `onPoolReady` for a task whose inputs are whole buffers, one per ingress port; none without inputs. */
-export function attachBytesInputs(inputs: readonly Uint8Array[]): ((pool: StreamPool) => void) | undefined {
-  if (inputs.length === 0) return undefined;
-  return (pool) => inputs.forEach((bytes, port) => pool.attachInput(port, streamFromBytes(bytes)));
-}
-
 /**
  * An abort reaches the pool whenever it comes: before `bind` it is held and applied on bind,
  * so a pool opened after its attempt failed starts failed instead of waiting for inputs.

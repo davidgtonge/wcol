@@ -251,6 +251,22 @@ pub fn fit_pages_to_budget(budget: Option<u64>) {
     let _ = budget; // Only Linux has transparent huge pages.
 }
 
+/// Have mimalloc give the OS back pages as they are freed, under a small budget, for an export.
+/// Called where [`fit_pages_to_budget`] is.
+///
+/// mimalloc keeps freed pages a second for its next allocations. An export frees batches and
+/// pages all the time, so however small its budget it holds 50 to 130 MB of them: converting 105
+/// columns of CSV at a 72 MB budget took 145 MB on six threads, and 43 with pages given back at
+/// once. That takes 10 to 30% longer, so a budget of [`KEEP_FREED_FROM`] or more, which covers
+/// them, keeps them.
+#[cfg(feature = "native")]
+pub fn free_at_once(budget: u64) {
+    if budget < KEEP_FREED_FROM {
+        // SAFETY: any thread may set an option, and mimalloc reads this one as it frees.
+        unsafe { libmimalloc_sys::mi_option_set(PURGE_DELAY, 0) };
+    }
+}
+
 /// Give the OS back what the process has freed, now. mimalloc keeps freed pages a second for its
 /// next allocations, which is faster, but a scan that opens on the memory another just freed is
 /// then charged beside it: Q23 at a 104 MB budget reached 183 MB. For a host out of memory, not
@@ -279,3 +295,21 @@ pub fn init_thread() {
 /// The smallest budget at which the native binaries keep huge pages.
 #[cfg(feature = "native")]
 pub const HUGE_PAGES_FROM: u64 = 4 << 30;
+
+/// The smallest budget at which an export lets mimalloc keep freed pages.
+#[cfg(feature = "native")]
+const KEEP_FREED_FROM: u64 = 256 << 20;
+
+/// mimalloc's `mi_option_purge_delay`, which `libmimalloc-sys` does not name.
+#[cfg(feature = "native")]
+const PURGE_DELAY: libmimalloc_sys::mi_option_t = 15;
+
+#[cfg(all(test, feature = "native"))]
+mod tests {
+    #[test]
+    fn the_purge_delay_is_the_option_that_starts_at_a_second() {
+        // SAFETY: any thread may read an option.
+        let delay = unsafe { libmimalloc_sys::mi_option_get(super::PURGE_DELAY) };
+        assert_eq!(delay, 1000);
+    }
+}

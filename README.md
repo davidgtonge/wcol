@@ -18,7 +18,7 @@ runs on your machine, in your browser and on Cloudflare.
 - **Starts in 0.05 seconds.** DuckDB takes 0.15 s, and ClickHouse 0.17 s or more.
 - **Runs on Cloudflare.** One query spreads over many Durable Objects and reads Parquet straight
   from R2. Nothing runs between queries. This is the newest part, and still experimental.
-- **Runs in a browser tab.** The engine is 1.8 MB of WebAssembly, and your file stays on your
+- **Runs in a browser tab.** The engine is under 2 MB of WebAssembly, and your file stays on your
   computer.
 - **A 2 MB download.** One program for Linux, Mac and Windows, with no server to run.
 
@@ -68,8 +68,9 @@ quarters of the memory, or all but 1 GiB on a machine with more than 4 GiB. `--t
 ## What it runs
 
 `GROUP BY`, `HAVING`, `ORDER BY`, `DISTINCT`, `WITH`, subqueries, set operations, window functions,
-and on your machine, joins of several files. Files are Parquet, uncompressed or with Snappy, and on
-your machine with ZSTD too. CSV and Iceberg are on the [roadmap](ROADMAP.md).
+and on your machine, joins of several files. Files are Parquet, uncompressed or with Snappy or
+ZSTD. On your machine they can also be [CSV](docs/csv.md), which one command turns into Parquet.
+Iceberg is on the [roadmap](ROADMAP.md).
 
 [What is supported](https://wcol.dev/docs/#features) lists this for each place WCOL runs, and
 [SQL in full](docs/sql.md) has the detail. WCOL is young, and refuses what it cannot run
@@ -118,7 +119,9 @@ SQL → Planner → Parallel scans → Hash-partitioned streams → Reducers →
 
 ## Build and test
 
-For the browser or Cloudflare builds, install Node 22.12 or newer and `wasm-opt` from Binaryen.
+For the browser or Cloudflare builds, install Node 22.12 or newer, `wasm-opt` from Binaryen,
+and a clang that compiles to Wasm: `apt-get install binaryen clang llvm` on Ubuntu, or
+`brew install binaryen llvm` on a Mac.
 
 ```bash
 (cd rust && rustup target add wasm32-unknown-unknown && cargo fetch)
@@ -131,8 +134,8 @@ npm run test:rust
 Run `npm run build:browser && npm run serve:browser` after the build to open the local browser
 demo at [localhost:8790](http://localhost:8790/). Drop in a Parquet file or enter its URL.
 
-See the [contributor guidelines](AGENTS.md), and [codec support](rust/wcol-parquet/docs/pages-and-codecs.md)
-for the Parquet codecs that are optional.
+See the [contributor guidelines](AGENTS.md), [WCOL in a Rust program](docs/arrow.md), and
+[codec support](rust/wcol-parquet/docs/pages-and-codecs.md) for the Parquet codecs that are optional.
 
 ## License
 

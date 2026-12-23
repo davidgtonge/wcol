@@ -2,6 +2,7 @@
 
 import { shellHtml } from "../src/browser/highlight.ts";
 import { featureTable } from "./features.ts";
+import { walkthroughList } from "./walkthroughs/index.ts";
 
 export const GITHUB = "https://github.com/davidgtonge/wcol";
 export const MAIN = `${GITHUB}/blob/main`;
@@ -106,6 +107,9 @@ export function howItWorks(diagram: string): string {
 <li><strong>Cloudflare:</strong> as WebAssembly in Durable Objects, which are small servers started on demand. They read files from R2 and stream to one another. Large groupings can go to containers.</li>
 </ul>
 
+<h2>Step by step</h2>
+<p>Four pages show the parts at work, with real data:</p>
+${walkthroughList}
 <p>Read more in the <a href="${MAIN}/docs/architecture.md">architecture document</a> and the <a href="${GITHUB}/tree/main/docs/diary">notes on what we tried</a>.</p>`;
 }
 

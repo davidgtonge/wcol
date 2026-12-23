@@ -1,6 +1,8 @@
 # The website
 
-Five pages, published at https://wcol.dev/. Their text is in `pages.ts`, but for the home page (`home.ts`) and Benchmarks (`benchmarks.ts`, with its charts in `charts.ts`). The numbers come from `docs/results` (`results.ts`): against DuckDB from the newest `ci-full-hits-<commit>.csv`, and with other amounts of memory and cores from `scaling-grid.csv`. The older 1 GiB and ClickHouse results are written into the text, each with a link to its source. The playground is the browser demo in `src/browser`.
+Five pages and four walkthroughs, published at https://wcol.dev/. The pages' text is in `pages.ts`, but for the home page (`home.ts`) and Benchmarks (`benchmarks.ts`, with its charts in `charts.ts`). The numbers come from `docs/results` (`results.ts`): against DuckDB from the newest `ci-full-hits-<commit>.csv`, and with other amounts of memory and cores from `scaling-grid.csv`. The older 1 GiB and ClickHouse results are written into the text, each with a link to its source. The playground is the browser demo in `src/browser`.
+
+The walkthroughs, under How it works, are in `walkthroughs/`, a file for each page. What they show is real: `record.ts` plans and runs queries over the sample with the engine's Wasm as the site is built, and `parquet-bytes.ts` names the bytes of a small Parquet file that WCOL wrote. A walkthrough shows one part at a time, picked by radio buttons (`parts.ts`), which work without scripts. The numbers follow the engine, but the sentences do not: read them again when a plan or a host changes.
 
 Every page is light or dark, as the system is set or as the visitor picks with the toggle (`theme.js`). `src/browser/theme.css` names each colour once, for both; the other styles use its names.
 

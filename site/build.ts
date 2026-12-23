@@ -10,6 +10,8 @@ import { benchmarks } from "./benchmarks.ts";
 import { home } from "./home.ts";
 import { docs, howItWorks, page, playground } from "./pages.ts";
 import { latestRun, readGrid } from "./results.ts";
+import { walkthroughs } from "./walkthroughs/index.ts";
+import { record } from "./walkthroughs/record.ts";
 
 const SITE = import.meta.dirname;
 const ROOT = path.dirname(SITE);
@@ -20,7 +22,12 @@ const SAMPLE = "data/hits_subset_500k.parquet";
 const BASE = process.argv.find((arg) => arg.startsWith("--base="))?.slice("--base=".length) ?? "/";
 /** Files whose addresses were public, and the pages that took their place. */
 const MOVED = [
-  ...["01-sql-to-graph", "02-exchanges", "03-parquet", "04-streaming", "05-one-graph-two-hosts", "v2-data-flow"].map((name) => [`${name}.html`, "/how-it-works/"] as const),
+  ["01-sql-to-graph.html", "/how-it-works/plan/"],
+  ["02-exchanges.html", "/how-it-works/group-by/"],
+  ["03-parquet.html", "/how-it-works/parquet/"],
+  ["04-streaming.html", "/how-it-works/hosts/"],
+  ["05-one-graph-two-hosts.html", "/how-it-works/hosts/"],
+  ["v2-data-flow.html", "/how-it-works/"],
   ["scaling/index.html", "/benchmarks/#one-machine"],
 ] as const;
 
@@ -38,6 +45,7 @@ const run = latestRun(path.join(ROOT, "docs/results"));
 const grid = readGrid(path.join(ROOT, "docs/results/scaling-grid.csv"));
 write("index.html", page("/", "WCOL: SQL for Parquet files", home(run, grid)));
 write("how-it-works/index.html", page("/how-it-works/", "How it works", howItWorks(fs.readFileSync(path.join(SITE, "query.svg"), "utf8"))));
+for (const { route, title, body } of walkthroughs(await record(fs.readFileSync(path.join(ROOT, SAMPLE))))) write(`${route.slice(1)}index.html`, page("/how-it-works/", title, body));
 write("benchmarks/index.html", page("/benchmarks/", "Benchmarks", benchmarks(run, grid)));
 write("docs/index.html", page("/docs/", "Docs", docs()));
 
@@ -45,7 +53,7 @@ fs.cpSync(APP, path.join(DIST, "playground"), { recursive: true });
 write("playground/index.html", playground(fs.readFileSync(path.join(APP, "index.html"), "utf8")));
 fs.cpSync(path.join(ROOT, SAMPLE), path.join(DIST, "playground", SAMPLE));
 
-for (const file of ["site.css", "nav.css", "benchmarks.css", "theme.js", "copy.js", "contents.js"]) fs.copyFileSync(path.join(SITE, file), path.join(DIST, file));
+for (const file of ["site.css", "nav.css", "benchmarks.css", "walkthroughs.css", "walkthroughs.js", "theme.js", "copy.js", "contents.js"]) fs.copyFileSync(path.join(SITE, file), path.join(DIST, file));
 for (const [file, to] of MOVED) {
   write(
     file,

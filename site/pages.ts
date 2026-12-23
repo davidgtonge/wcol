@@ -1,13 +1,13 @@
-/** The site's pages, but for the home page (home.ts) and Benchmarks (benchmarks.ts). */
+/** What every page shares, and the How it works page. */
 
 import { shellHtml } from "../src/browser/highlight.ts";
-import { featureTable } from "./features.ts";
+import { walkthroughList } from "./walkthroughs/index.ts";
 
 export const GITHUB = "https://github.com/davidgtonge/wcol";
 export const MAIN = `${GITHUB}/blob/main`;
 export const LATEST = `${GITHUB}/releases/latest/download`;
 /** The latest release, for the footer and the features. */
-const RELEASE = "v0.1.3";
+export const RELEASE = "v0.1.3";
 
 const NAV = [
   ["/", "WCOL"],
@@ -64,13 +64,8 @@ export function playground(app: string): string {
     .replace(/<title>.*<\/title>/, "<title>Playground · WCOL</title>");
 }
 
-export const snippet = (commands: string) => `<div class="snippet"><pre><code>${shellHtml(commands)}</code></pre></div>`;
-
-export const QUICKSTART = snippet(`curl -L ${LATEST}/wcol-linux-$(uname -m).tar.gz |
-  tar xz
-curl -LO ${GITHUB}/raw/main/data/hits_subset_500k.parquet
-wcol-linux-$(uname -m)/wcol hits_subset_500k.parquet \\
-  "SELECT RegionID, COUNT(*) AS n FROM hits GROUP BY RegionID ORDER BY n DESC LIMIT 5"`);
+/** Code with a button to copy it (copy.js). `draw` gives its HTML. */
+export const snippet = (code: string, draw = shellHtml) => `<div class="snippet"><pre><code>${draw(code)}</code></pre></div>`;
 
 /** `diagram` is query.svg, part of the page so that it takes the page's colours. */
 export function howItWorks(diagram: string): string {
@@ -106,36 +101,8 @@ export function howItWorks(diagram: string): string {
 <li><strong>Cloudflare:</strong> as WebAssembly in Durable Objects, which are small servers started on demand. They read files from R2 and stream to one another. Large groupings can go to containers.</li>
 </ul>
 
+<h2>Step by step</h2>
+<p>Four pages show the parts at work, with real data:</p>
+${walkthroughList}
 <p>Read more in the <a href="${MAIN}/docs/architecture.md">architecture document</a> and the <a href="${GITHUB}/tree/main/docs/diary">notes on what we tried</a>.</p>`;
-}
-
-export function docs(): string {
-  return `<h1>Docs</h1>
-
-<h2>Quickstart</h2>
-<p>On Linux (glibc 2.35 or newer; on x86-64, a CPU with AVX2), download the program and query a sample file. For a Mac or Windows, see the <a href="/#download">downloads</a>.</p>
-${QUICKSTART}
-<p>The answer is printed as JSON, and the time taken goes to stderr. To query your own file, pass its path and call the table <code>hits</code>, or name it yourself:</p>
-<ul>
-<li><code>--table NAME</code> sets the table's name.</li>
-<li><code>--memory BYTES</code> sets the memory budget. The default leaves some of the machine's memory free.</li>
-<li><code>--threads N</code> sets the number of threads. The default is one per core.</li>
-</ul>
-<p>To build from source instead, with <a href="https://rustup.rs">Rust</a> installed:</p>
-${snippet(`git clone ${GITHUB}.git
-cd wcol/rust
-cargo build --release --locked -p wcol --bin wcol
-target/release/wcol ../data/hits_subset_500k.parquet "SELECT COUNT(*) FROM hits"`)}
-
-<h2 id="features">What is supported</h2>
-<p>This is what ${RELEASE} runs. What it cannot run, it refuses with an error that says why.</p>
-${featureTable()}
-
-<h2>Reference</h2>
-<ul>
-<li><a href="${MAIN}/docs/job-api.md">SQL and job API</a>: the full rules for SQL and types, and the HTTP API on Cloudflare</li>
-<li><a href="${MAIN}/docs/deploy.md">Deploying to Cloudflare</a></li>
-<li><a href="${MAIN}/docs/architecture.md">Architecture</a></li>
-<li><a href="${MAIN}/docs/benchmarks.md">Benchmark notes</a>, with older results</li>
-</ul>`;
 }

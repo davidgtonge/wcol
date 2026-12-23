@@ -60,6 +60,11 @@ pub(super) fn run<W: Write>(
                 sched.clock = due;
                 continue;
             }
+            let refused = sched.pool.refuse_waiting();
+            if !refused.is_empty() {
+                sched.answer_waiting(refused, false);
+                continue;
+            }
             let waiting: Vec<(u32, Wait)> = slots
                 .iter()
                 .filter_map(|slot| match slot {
@@ -94,6 +99,7 @@ pub(super) fn run<W: Write>(
                 let mut end = task.end()?;
                 end.held = sched.pool.ended(at);
                 sched.ready.extend(sched.pool.woken());
+                sched.grant_waiting();
                 Slot::Ended(end)
             }
             _ => Slot::Parked(task),
@@ -151,6 +157,21 @@ impl Sched<'_> {
         }
     }
 
+    /// Answer the growths of `tasks`, which waited.
+    fn answer_waiting(&mut self, tasks: Vec<usize>, ok: bool) {
+        for &at in &tasks {
+            let waited = Duration::ZERO;
+            self.completions[at].push_back(Completion::Spill { ok, waited });
+        }
+        self.wake(&tasks);
+    }
+
+    /// Grant the waiting growths that memory given back has room for.
+    fn grant_waiting(&mut self) {
+        let granted = self.pool.granted();
+        self.answer_waiting(granted, true);
+    }
+
     fn deliver_due(&mut self) {
         let clock = self.clock;
         let (due, later): (Vec<Pending>, Vec<Pending>) = std::mem::take(&mut self.pending)
@@ -201,15 +222,16 @@ impl Host for Sched<'_> {
         self.complete(at, Completion::Spill { ok: true, waited });
     }
 
-    fn grow(&mut self, at: usize, plan: GrowPlan) -> bool {
-        let ok = self.pool.grant(at, plan);
-        let waited = Duration::ZERO;
-        self.complete(at, Completion::Spill { ok, waited });
-        ok
+    fn grow(&mut self, at: usize, plan: GrowPlan) {
+        if let Some(ok) = self.pool.grow(at, plan) {
+            let waited = Duration::ZERO;
+            self.complete(at, Completion::Spill { ok, waited });
+        }
     }
 
     fn grown(&mut self, at: usize) {
         self.pool.grown(at);
+        self.grant_waiting();
     }
 
     fn cancelled(&self) -> bool {

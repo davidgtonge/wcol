@@ -481,7 +481,8 @@ A panic in a task, as it opens, steps or ends (its sink's flush included), is th
     (`concat_program`). It keeps each chunk's statistics. Until it ends, the disk holds the
     other tasks' pages twice.
   - **Memory:** a scan's sink holds at most 16 MiB of rows and a batch, so an unordered export
-    of any size runs within its budget. Its scans take turns where they do not fit together
+    needs no more memory for more rows. Its scans take turns where they do not fit together, and
+    wait for room for a large page or long text, which a small budget may still refuse
     (section 6). A sort holds its rows, as it does for a JSON answer, and spills none.
 - **Spill:** reducer v2's three spill ops (run put, commit, read) go to files. They use the
   same op codes as the R2 pool driver, so v2 sees no difference. A file takes parts of any
@@ -596,7 +597,8 @@ A panic in a task, as it opens, steps or ends (its sink's flush included), is th
   rest as a grant, up to the footer's bound, and the scan goes on from that page (`ScannerRoom`).
   The pages' room at least doubles, so a scan of many large pages moves them few times.
   DuckDB writes a chunk's texts in pages of up to 100 MiB, past any scan's floor. Refused, the
-  scan fails, and says how much it lacked (`PageTooLarge`, `DictionaryTooLarge`). The footer bounds a page
+  scan fails, and says how much it lacked (`PageTooLarge`, `DictionaryTooLarge`); in a graph of
+  rows alone it first waits (below). The footer bounds a page
   by its whole chunk and a dictionary by what its page could decompress to, five to a hundred
   times what ClickBench's file holds, so below the bounds a scan is sized for what its columns
   likely need: a page and a dictionary page each of at most 2 MiB, twice the writers' default
@@ -621,6 +623,13 @@ A panic in a task, as it opens, steps or ends (its sink's flush included), is th
   freed (`alloc_track::give_back_freed`), which it otherwise keeps for a second: at a 104 MB
   budget and two threads Q23's anonymous memory reached 162 to 183 MB, and 80 to 88 with it.
   A budget that holds every scan at once plans and runs as before.
+- **Such a scan waits for room to grow** (`Pool::grow`). It has nowhere to spill, so a refusal
+  fails the run, though the scans beside it may hold what it lacks only while they move a
+  buffer. Its growth is answered once a task has grown or ended and it fits, and is refused only
+  when no task runs that could give memory back. Before, a larger budget could fail where a
+  smaller one ran: 500k rows of ClickBench's hits, 105 columns, to Parquet on four threads ran at
+  512 MiB, one scan at a time, and failed at 1 GiB, where three scans of 258 MiB shared 128 MiB to
+  grow in and each asked for 59 at once (`a_larger_budget_refuses_no_export_that_ran`).
 - **A plan over budget is a typed error.** Nothing falls back, and the host shrinks nothing to
   fit.
 - **Two measurements, reported apart:**

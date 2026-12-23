@@ -931,8 +931,8 @@ trait Host {
     /// Task `at`'s spill op needs no I/O: complete it.
     fn spilled(&mut self, at: usize);
     /// Grant task `at` its growth from the pool, or refuse it, and complete the op with the
-    /// answer: whether it was granted.
-    fn grow(&mut self, at: usize, plan: GrowPlan) -> bool;
+    /// answer: now, or once memory comes back.
+    fn grow(&mut self, at: usize, plan: GrowPlan);
     /// Task `at` has grown: its growth's temporary bytes go back to the pool.
     fn grown(&mut self, at: usize);
     /// Another task failed, and the run stops.
@@ -1115,6 +1115,7 @@ impl<W: Write> Task<W> {
                     .heap(|| session.read_give_back(ticket, buf, len)),
                 Completion::Spill { ok, waited } => {
                     self.spill.pending = false;
+                    self.spill.growing &= ok;
                     self.measured.spill_wait += waited;
                     self.measured.heap(|| session.complete_spill(ok))
                 }
@@ -1235,7 +1236,8 @@ impl<W: Write> Task<W> {
             SPILL_OP_GROW => {
                 let plan = decode_grow(session.spill_append_bytes()).map_err(fail)?;
                 spill.pending = true;
-                spill.growing = host.grow(at, plan);
+                spill.growing = true;
+                host.grow(at, plan);
                 return Ok(true);
             }
             // Each part is written once its put completes, and nothing syncs a run that lives

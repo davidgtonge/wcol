@@ -12,7 +12,6 @@ on:
       - clickbench/**
       - scripts/clickbench-entry/**
       - scripts/clickbench-oracle.ts
-      - rust/wcol/src/command.rs
       - .github/workflows/clickbench-entry.yml
   workflow_dispatch:
     inputs:

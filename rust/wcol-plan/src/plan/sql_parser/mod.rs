@@ -5,8 +5,8 @@ mod plan;
 #[cfg(test)]
 pub use plan::plan_query;
 pub use plan::{
-    break_ties_at_limit, plan_lowered, plan_lowered_join, Column, JoinOn, OutputItem, OutputSource,
-    PlanError,
+    break_ties_at_limit, plan_lowered, plan_lowered_join, Column, JoinOn, NumberKind, OutputItem,
+    OutputSource, PlanError,
 };
 
 mod ast;

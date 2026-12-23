@@ -3,9 +3,9 @@
 //! are exact there, such as `x * 0.5`, but `3 * 0.35` lies just short of 1.05, a tie. A jump of
 //! such a one is refused, never answered wrong. `CAST(x AS DOUBLE) * 0.35` is a DOUBLE in both.
 
-use super::{cast_to, expr_to_literal, function, number_text, Columns, PlanError};
+use super::{cast_to, column_id, expr_to_literal, function, number_text, Columns, PlanError};
 use crate::plan::sql_parser::{AggFn, BinOp, Expr};
-use wcol_exec::program::compute::{CastTo, Type};
+use wcol_exec::program::compute::CastTo;
 use wcol_predicate::Literal;
 
 /// Why a jump of a DECIMAL is refused, and what to write instead.
@@ -14,14 +14,36 @@ const NOT_HELD: &str = "ROUND, FLOOR, % or a cast to an integer of a DECIMAL tha
 
 /// What DuckDB computes a number as, and how the double or integer WCOL holds stands to it. Of
 /// two operands, the greater is their result's.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) enum Kind {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum NumberKind {
     Integer,
     /// A DECIMAL, and the same value.
     Decimal,
     /// A DECIMAL, and the double nearest it: a literal such as 0.35.
     Nearest,
     Double,
+    /// A DECIMAL computed from a [`NumberKind::Nearest`], and a double that may be neither its
+    /// value nor the nearest to it.
+    Near,
+}
+use NumberKind::{Decimal, Double, Integer, Near, Nearest};
+
+impl NumberKind {
+    /// The kind of a result computed from this one, otherwise of its kind.
+    fn computed(self) -> Self {
+        match self {
+            Nearest => Near,
+            kind => kind,
+        }
+    }
+
+    /// The kind of this one cast to `kind`: DuckDB casts a DECIMAL to the double nearest it.
+    fn cast(self, kind: Self) -> Self {
+        match self {
+            Near => Near,
+            _ => kind,
+        }
+    }
 }
 
 impl Columns<'_, '_> {
@@ -29,10 +51,10 @@ impl Columns<'_, '_> {
     pub(super) fn jumping<'e>(
         &self,
         values: impl IntoIterator<Item = &'e Expr<'e>>,
-    ) -> Result<Kind, PlanError> {
+    ) -> Result<NumberKind, PlanError> {
         match self.greatest_kind(values) {
-            None | Some(Kind::Nearest) => Err(PlanError::Unsupported(NOT_HELD)),
-            Some(kind) => Ok(kind),
+            Nearest | Near => Err(PlanError::Unsupported(NOT_HELD)),
+            kind => Ok(kind),
         }
     }
 
@@ -57,7 +79,7 @@ impl Columns<'_, '_> {
         let places = places.ok_or(PlanError::Unsupported("ROUND to places but a whole number"))?;
         match self.jumping([value])? {
             // DuckDB fails where an integer's passes its type, which WCOL does not know.
-            Kind::Integer | Kind::Decimal if places < 0 => Err(PlanError::Unsupported(
+            Integer | Decimal if places < 0 => Err(PlanError::Unsupported(
                 "ROUND of a number but a DOUBLE to places before its point",
             )),
             _ => Ok((value, places)),
@@ -65,21 +87,18 @@ impl Columns<'_, '_> {
     }
 
     /// The kind of a value that is one of `values`.
-    fn greatest_kind<'e>(&self, values: impl IntoIterator<Item = &'e Expr<'e>>) -> Option<Kind> {
-        (values.into_iter()).try_fold(Kind::Integer, |greatest, value| {
-            Some(greatest.max(self.number_kind(value)?))
-        })
+    fn greatest_kind<'e>(&self, values: impl IntoIterator<Item = &'e Expr<'e>>) -> NumberKind {
+        let kinds = values.into_iter().map(|value| self.number_kind(value));
+        kinds.max().unwrap_or(Integer)
     }
 
-    /// What `expr` is as a number; `None` where it reads a DECIMAL computed from a
-    /// [`Kind::Nearest`], which may be neither its value nor the double nearest it.
-    fn number_kind(&self, expr: &Expr<'_>) -> Option<Kind> {
-        let computed = |kind| (kind != Kind::Nearest).then_some(kind);
+    /// What `expr` is as a number: of one that is none, [`Integer`].
+    pub(super) fn number_kind(&self, expr: &Expr<'_>) -> NumberKind {
         match expr {
             // DuckDB reads a number with an exponent as a DOUBLE.
-            Expr::Number(text) if text.contains(['e', 'E']) => Some(Kind::Double),
-            Expr::Number(text) if held(text) => Some(Kind::Decimal),
-            Expr::Number(_) => Some(Kind::Nearest),
+            Expr::Number(text) if text.contains(['e', 'E']) => Double,
+            Expr::Number(text) if held(text) => Decimal,
+            Expr::Number(_) => Nearest,
             // A literal negated.
             Expr::Binary {
                 op: BinOp::Sub,
@@ -87,24 +106,25 @@ impl Columns<'_, '_> {
                 right,
             } if **left == Expr::Int(0) => self.number_kind(right),
             Expr::Binary { op, left, right } => {
-                let kind = self.greatest_kind([&**left, &**right])?;
+                let kind = self.greatest_kind([&**left, &**right]);
                 match op {
-                    BinOp::Div => Some(Kind::Double),
-                    _ => computed(kind),
+                    BinOp::Div => kind.cast(Double),
+                    _ => kind.computed(),
                 }
             }
             Expr::Agg { func, arg, .. } => match func {
-                AggFn::Count | AggFn::ApproxDistinct => Some(Kind::Integer),
-                AggFn::Avg => computed(self.number_kind(arg)?).map(|_| Kind::Double),
-                AggFn::Sum | AggFn::Min | AggFn::Max => computed(self.number_kind(arg)?),
+                AggFn::Count | AggFn::ApproxDistinct => Integer,
+                AggFn::Avg => self.number_kind(arg).computed().cast(Double),
+                AggFn::Sum | AggFn::Min | AggFn::Max => self.number_kind(arg).computed(),
             },
-            Expr::Cast { expr, to } => {
-                self.number_kind(expr)?;
-                Some(match cast_to(*to) {
-                    Some(CastTo::Float) => Kind::Double,
-                    _ => Kind::Integer,
-                })
-            }
+            Expr::Window(window) => match &window.function {
+                Expr::Call { args, .. } => self.greatest_kind(args),
+                function => self.number_kind(function),
+            },
+            Expr::Cast { expr, to } => self.number_kind(expr).cast(match cast_to(*to) {
+                Some(CastTo::Float) => Double,
+                _ => Integer,
+            }),
             Expr::Case {
                 branches,
                 otherwise,
@@ -114,26 +134,31 @@ impl Columns<'_, '_> {
             }
             Expr::Call { name, args } => match (&*name.0.to_ascii_lowercase(), &args[..]) {
                 ("coalesce", args) => self.greatest_kind(args),
-                ("mod", args) => computed(self.greatest_kind(args)?),
-                ("floor" | "nullif", args) => self.number_kind(args.first()?),
+                ("mod", args) => self.greatest_kind(args).computed(),
+                ("floor" | "nullif", [value, ..]) => self.number_kind(value),
                 // Of 0.125, the double nearest 0.13.
-                ("round", args) => match self.number_kind(args.first()?)? {
-                    Kind::Decimal => Some(Kind::Nearest),
-                    kind => Some(kind),
+                ("round", [value, ..]) => match self.number_kind(value) {
+                    Decimal => Nearest,
+                    kind => kind,
                 },
-                ("extract", [Expr::Str(field), _]) if field.eq_ignore_ascii_case("epoch") => {
-                    Some(Kind::Double)
-                }
+                ("extract", [Expr::Str(field), _]) if field.eq_ignore_ascii_case("epoch") => Double,
                 (name, args) => match function::expression(name, args) {
                     Some(expr) => self.number_kind(&expr),
-                    None => Some(Kind::Integer),
+                    None => Integer,
                 },
             },
-            _ => match self.find(expr).and_then(|id| self.ty(id)) {
-                Some(Type::Float) => Some(Kind::Double),
-                _ => Some(Kind::Integer),
-            },
+            Expr::ColumnOr { column, otherwise } => self.greatest_kind([&**column, &**otherwise]),
+            Expr::Ident(_) | Expr::Qualified { .. } => {
+                column_id(expr, self.table).map_or(Integer, |id| self.held_as(id))
+            }
+            _ => Integer,
         }
+    }
+
+    /// What the numbers of table column `id` are.
+    pub(super) fn held_as(&self, id: u32) -> NumberKind {
+        let column = self.table.get(id as usize);
+        column.and_then(|column| column.float).unwrap_or(Integer)
     }
 }
 
@@ -153,17 +178,24 @@ mod tests {
     use wcol_data::catalog::ColumnKind;
     use wcol_exec::tasks::finalise::json::Print;
 
-    /// Why `SELECT value` of integer `n` and float `x` is refused.
+    /// Why `SELECT value` is refused, of integer `n`, a DOUBLE `x`, and two DECIMALs in a
+    /// step's doubles: `half`, which they hold, and `near`, which they do not.
     fn refusal(value: &str) -> Option<PlanError> {
-        let column = |name, float: bool| Column {
+        let column = |name, float: Option<NumberKind>| Column {
             name,
             kind: ColumnKind::Number,
-            integer: !float,
+            integer: float.is_none(),
             float,
             print: Print::Plain,
             side: None,
         };
-        let table = [column("n", false), column("x", true)];
+        let step = |name, kind| column(name, Some(kind));
+        let table = [
+            column("n", None),
+            step("x", Double),
+            step("half", Decimal),
+            step("near", Near),
+        ];
         let sql = format!("SELECT {value} AS v FROM t");
         plan_query(&parse_sql_v0(&sql).unwrap(), &table).err()
     }
@@ -216,6 +248,32 @@ mod tests {
             assert_eq!(refusals(round), [refused; 2], "{round}");
         }
     }
+    /// A step's column is what its query computed it as.
+    #[test]
+    fn a_steps_decimal_jumps_only_where_a_double_holds_it() {
+        for value in [
+            "FLOOR(half * 100)",
+            "CAST(half AS INTEGER)",
+            "ROUND(AVG(half), 1)",
+            "near * 100",
+        ] {
+            assert_eq!(refusal(value), None, "{value}");
+        }
+        for value in [
+            "FLOOR(near)",
+            "ROUND(near * 100, 1)",
+            "ROUND(SUM(near), 1)",
+            "ROUND(AVG(near), 1)",
+            "CAST(COALESCE(near, 0) AS INTEGER)",
+            "FLOOR(near / 7)",
+            "FLOOR(half * 0.35)",
+            "near % 1",
+        ] {
+            let refused = Some(PlanError::Unsupported(NOT_HELD));
+            assert_eq!(refusal(value), refused, "{value}");
+        }
+    }
+
     /// A FLOOR, a `%` and a cast to an integer jump as ROUND does; a cast to DOUBLE does not. Its
     /// product cast is still the DECIMAL's, so the refusal says to cast what is multiplied.
     #[test]

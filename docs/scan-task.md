@@ -1033,8 +1033,9 @@ exchanges as for any column. Scan wire version 3.
   scan in a double. `ROUND`, `FLOOR`, `%` and a cast to an integer jump at a boundary, so of a
   DECIMAL no double holds, such as `x * 0.35`, they are refused, and the refusal says to write
   `CAST(x AS DOUBLE) * 0.35`, a DOUBLE in both (`sql_parser/plan/decimal.rs`). A comparison
-  is not: `x * 0.35 = 1.05` is false here where `x` is 3. Nor is a jump of such a DECIMAL read
-  from a step's table, which holds a float.
+  is not: `x * 0.35 = 1.05` is false here where `x` is 3. A step's table holds a float, so its
+  reader is told what DuckDB computes each column as (`NumberKind`), and a subquery's value is a
+  literal of its kind.
 - `NULLIF(a, b)` and `COALESCE(a, b, ...)` are `CASE`s (`CASE WHEN a <> b THEN a END`,
   `CASE WHEN a IS NOT NULL THEN a ... ELSE z END`); over aggregates they are values the
   finaliser computes, as is `ROUND`.

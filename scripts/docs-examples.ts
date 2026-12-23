@@ -81,8 +81,9 @@ export async function openHost(): Promise<Host> {
   const workers = localWorkers(
     { ...shippedSettings(), ...secrets },
     {
-      r2Persist: path.join(stored, "v3/r2"),
-      handleRuntimeStdio: (...logs) => logs.forEach((log) => log.resume()),
+      // Where `wrangler --persist-to` looks.
+      resourcePersistencePath: path.join(stored, "v3"),
+      handleStructuredLogs: () => {},
     },
   );
   const url = await workers.ready;

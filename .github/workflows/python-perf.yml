@@ -23,18 +23,19 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.14"
-      - name: Build main
+      - name: Build main and the PR
         run: |
-          git rm -rq --cached rust; rm -rf rust/*/src; git checkout -q 3797a9d8 -- rust
-          (cd rust && cargo build --release --locked -p wcol --bin wcol)
-          pip install --quiet duckdb==2.0.1 polars==2.2.0 pyarrow==27.0.0 numpy
-      - name: Data
-        run: |
-          python python/bench/compare.py data 10 "$RUNNER_TEMP/data"
-          cat "$RUNNER_TEMP"/data/*.parquet > /dev/null
-      - name: Parquet to Parquet
-        run: |
-          set -o pipefail; lscpu | grep 'Model name'; free -g | head -2; mkdir /dev/shm/out
-          for threads in 4 1; do
-            python python/bench/to_parquet.py "$RUNNER_TEMP/data/hits.parquet" "$PWD/rust/target/release/wcol" /dev/shm/out $((threads == 4 ? 5 : 3)) $threads
+          for build in main:40d0f03b dict:a1235b18b467b6ac7b637757b806c32de8d88c14; do
+            git rm -rq --cached rust; rm -rf rust/*/src; git checkout -q ${build#*:} -- rust
+            (cd rust && cargo build --release --locked -p wcol --bin wcol)
+            cp rust/target/release/wcol "$RUNNER_TEMP/wcol-${build%%:*}"
           done
+      - name: Copies of a file whose text is plain
+        run: |
+          lscpu | grep 'Model name'; T="$RUNNER_TEMP"; mkdir /dev/shm/out
+          curl -fsSL --retry 5 -o "$T/hits.parquet" https://datasets.clickhouse.com/hits_compatible/athena_partitioned/hits_1.parquet
+          for threads in 1 4; do for i in 1 2 3 4 5 6 7; do for w in main dict; do
+            for q in '*' 'URL, Title, UserID' 'WatchID, UserID, EventTime, RegionID, ResolutionWidth'; do
+              echo "RUN|$threads|$q|$w|$("$T/wcol-$w" "$T/hits.parquet" "SELECT $q FROM t" --table t --threads $threads --output /dev/shm/out/x.parquet 2>&1 | tr -d '\n')"
+              rm -f /dev/shm/out/x.parquet
+          done; done; done; done

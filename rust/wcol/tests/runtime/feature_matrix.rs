@@ -42,26 +42,19 @@ use wcol_parquet::codec::Codec;
 const KNOWN_GAPS: &[(&str, &[&str])] = &[
     ("a table named in another case", &["X02"]),
     (
-        "regular expressions with the classes the regex build leaves out: \\d, \\w, \\s, \\b \
-         and \\p",
-        &["F44f"],
-    ),
-    (
-        "text functions: regexp_extract, split_part, and regexp_replace with flags or a class \
-         the regex build leaves out",
-        &["E14", "E15", "E17", "E18"],
+        "text functions: regexp_extract, split_part, and regexp_replace with flags",
+        &["E14", "E17", "E18"],
     ),
     (
         "date and time functions and literals",
         &["E29", "E30", "E31", "E32", "F59", "F60", "F61", "F62"],
     ),
     ("hash", &["E34"]),
-    ("CASE in its simple form", &["E24"]),
     (
-        "aggregates WCOL lacks, FILTER, and SUM or AVG of DISTINCT",
+        "aggregates WCOL lacks, and SUM or AVG of DISTINCT",
         &[
             "A22", "A23", "A24", "A27", "A28", "A29", "A30", "A31", "A32", "A33", "A34", "A35",
-            "A36", "A46", "A47", "A51", "S18",
+            "A46", "A47", "A51", "S18",
         ],
     ),
     ("approx_count_distinct of text", &["A25", "A25b", "A25d"]),

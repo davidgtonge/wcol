@@ -92,6 +92,11 @@ pub(super) fn children<'e, 'a>(expr: &'e Expr<'a>) -> Vec<&'e Expr<'a>> {
     }
 }
 
+/// How many expressions `expr` is, itself among them.
+pub(super) fn size(expr: &Expr<'_>) -> usize {
+    1 + children(expr).into_iter().map(size).sum::<usize>()
+}
+
 /// [`children`], to change in place.
 pub(super) fn children_mut<'e, 'a>(expr: &'e mut Expr<'a>) -> Vec<&'e mut Expr<'a>> {
     match expr {

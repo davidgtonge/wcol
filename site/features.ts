@@ -51,9 +51,9 @@ const FEATURES: readonly { readonly group: string; readonly rows: readonly Featu
   {
     group: "Aggregates",
     rows: [
-      ["<code>COUNT</code>, <code>SUM</code>, <code>AVG</code>, <code>MIN</code>, <code>MAX</code>", EVERYWHERE],
+      ["<code>COUNT</code>, <code>SUM</code>, <code>AVG</code>, <code>MIN</code>, <code>MAX</code>, and <code>FILTER (WHERE …)</code>", EVERYWHERE],
       ["<code>COUNT(DISTINCT x)</code> and, of numbers, <code>APPROX_COUNT_DISTINCT</code>", EVERYWHERE, "In the browser, <code>COUNT(DISTINCT x)</code> of one column a query."],
-      ["Medians, percentiles, <code>STDDEV</code>, <code>STRING_AGG</code>, <code>FILTER</code>", NOWHERE],
+      ["Medians, percentiles, <code>STDDEV</code>, <code>STRING_AGG</code>", NOWHERE],
     ],
   },
   {
@@ -67,10 +67,10 @@ const FEATURES: readonly { readonly group: string; readonly rows: readonly Featu
   {
     group: "Expressions",
     rows: [
-      ["Arithmetic, <code>CASE WHEN</code>, <code>COALESCE</code>, <code>ROUND</code>, casts of numbers", EVERYWHERE],
-      ["<code>LIKE</code>, regular expressions and common text functions", EVERYWHERE, "Without <code>\\d</code>, <code>\\w</code> and <code>\\s</code>: write <code>[0-9]</code> and the like."],
+      ["Arithmetic, <code>CASE WHEN</code>, <code>CASE x WHEN</code>, <code>COALESCE</code>, <code>ROUND</code>, casts of numbers", EVERYWHERE],
+      ["<code>LIKE</code>, regular expressions and common text functions", EVERYWHERE, "Without <code>\\b</code> and <code>\\p</code>."],
       ["<code>EXTRACT</code>, <code>DATE_TRUNC</code>, <code>DATE_DIFF</code>, and comparing dates", EVERYWHERE],
-      ["<code>CASE x WHEN</code>, <code>INTERVAL</code>, <code>TRY_CAST</code>, <code>SQRT</code>, <code>SPLIT_PART</code>, <code>STRFTIME</code>", NOWHERE],
+      ["<code>INTERVAL</code>, <code>TRY_CAST</code>, <code>SQRT</code>, <code>SPLIT_PART</code>, <code>STRFTIME</code>", NOWHERE],
     ],
   },
   {

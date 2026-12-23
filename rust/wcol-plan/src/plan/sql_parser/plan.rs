@@ -2929,7 +2929,7 @@ mod tests {
             "SELECT REGEXP_REPLACE(URL, URL, 'b') AS k FROM hits GROUP BY k",
             "SELECT REGEXP_REPLACE(URL, '(', 'b') AS k FROM hits GROUP BY k",
             "SELECT REGEXP_REPLACE(URL, 'a', '\\1') AS k FROM hits GROUP BY k",
-            "SELECT REGEXP_REPLACE(URL, '\\w', 'b') AS k FROM hits GROUP BY k",
+            "SELECT REGEXP_REPLACE(URL, '\\b', 'b') AS k FROM hits GROUP BY k",
         ] {
             assert!(plan(sql).is_err(), "{sql}");
         }
@@ -3152,6 +3152,7 @@ mod tests {
             ),
             ("URL NOT ILIKE 'a%'", regex("(?is)^(?:a.*)$", true)),
             ("NOT URL !~ 'a.'", regex("a.", false)),
+            (r"URL ~ '\d+'", regex(r"\d+", false)),
         ] {
             assert_eq!(filter(sql).map(|plan| plan.filter), Ok(vec![want]), "{sql}");
         }
@@ -3164,7 +3165,7 @@ mod tests {
             assert!(matches!(filter(sql), Err(PlanError::Invalid(_))), "{sql}");
         }
         for sql in [
-            r"regexp_matches(URL, '\d+')",
+            r"regexp_matches(URL, '\b1')",
             r"regexp_matches(URL, '\pL')",
             "URL GLOB 'a?b'",
             "regexp_matches(URL, 'a', URL)",

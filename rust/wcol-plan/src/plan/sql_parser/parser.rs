@@ -1,6 +1,7 @@
 //! Recursive-descent parser from tokens to the syntax tree.
 
 use super::fold::is_number;
+use super::walk::size;
 use super::*;
 use std::borrow::Cow;
 use wcol_predicate::CmpOp;
@@ -1087,10 +1088,32 @@ impl<'a> Parser<'a> {
             });
         }
 
+        let arg = Box::new(match self.eat_ident_word("FILTER")? {
+            true => self.parse_filter(arg)?,
+            false => arg,
+        });
         Ok(Expr::Agg {
             func,
             distinct,
-            arg: Box::new(arg),
+            arg,
+        })
+    }
+
+    /// `(WHERE p)`, after an aggregate's `FILTER`, as the argument that is NULL on the rows `p`
+    /// does not keep, which every aggregate leaves out: `CASE WHEN p THEN arg END`, of `*` a 1.
+    fn parse_filter(&mut self, arg: Expr<'a>) -> PResult<Expr<'a>> {
+        self.grow()?;
+        self.expect(TokKind::LParen)?;
+        self.expect(TokKind::KwWhere)?;
+        let when = self.parse_or_predicate()?;
+        self.expect(TokKind::RParen)?;
+        let then = match arg {
+            Expr::Star => Expr::Int(1),
+            arg => arg,
+        };
+        Ok(Expr::Case {
+            branches: vec![(when, then)],
+            otherwise: None,
         })
     }
 
@@ -1174,13 +1197,31 @@ impl<'a> Parser<'a> {
         Ok(name)
     }
 
-    /// `CASE WHEN p THEN x ... [ELSE y] END`, from its `CASE`.
+    /// `CASE WHEN p THEN x ... [ELSE y] END`, from its `CASE`. `CASE value WHEN x THEN ...` is
+    /// read as `CASE WHEN value = x THEN ...`.
     fn parse_case(&mut self) -> PResult<Expr<'a>> {
         self.expect(TokKind::KwCase)?;
+        let value = match self.cur.kind {
+            TokKind::KwWhen => None,
+            _ => Some(self.parse_case_value()?),
+        };
         let mut branches = Vec::new();
         while self.eat(TokKind::KwWhen)? {
             self.grow()?;
-            let when = self.parse_or_predicate()?;
+            let when = match &value {
+                None => self.parse_or_predicate()?,
+                Some((value, size)) => {
+                    // Each branch holds a copy, whose nodes count as if written out.
+                    for _ in 1..*size {
+                        self.grow()?;
+                    }
+                    Expr::Compare {
+                        op: CmpOp::Eq,
+                        left: Box::new(value.clone()),
+                        right: Box::new(self.parse_expr_bp(0)?),
+                    }
+                }
+            };
             self.expect(TokKind::KwThen)?;
             branches.push((when, self.parse_expr_bp(0)?));
         }
@@ -1200,6 +1241,21 @@ impl<'a> Parser<'a> {
             branches,
             otherwise,
         })
+    }
+
+    /// The value a `CASE` compares with each `WHEN`'s, and how many nodes it is. One with a
+    /// subquery is refused: each branch's copy would be the same numbered query.
+    fn parse_case_value(&mut self) -> PResult<(Expr<'a>, usize)> {
+        let (at, subqueries) = (self.cur.start, self.subqueries);
+        let value = self.parse_expr_bp(0)?;
+        if self.subqueries != subqueries {
+            return Err(ParseError {
+                msg: "CASE of a subquery's value is not supported",
+                at,
+            });
+        }
+        let size = size(&value);
+        Ok((value, size))
     }
 
     /// What follows `name(`, up to its `)`: `extract(unit FROM expr)` as `extract('unit', expr)`,

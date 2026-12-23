@@ -72,7 +72,7 @@ Refused:
 
 - `NTILE`, `NTH_VALUE`, `PERCENT_RANK` and `CUME_DIST`.
 - `LAG`, `LEAD`, `FIRST_VALUE`, `LAST_VALUE`, `MIN` and `MAX` of a text; `SUM` and `AVG` of a `DECIMAL`.
-- `DISTINCT`, `FILTER`, `IGNORE NULLS`, `GROUPS`, other `RANGE` frames and the `WINDOW` clause.
+- `DISTINCT`, `IGNORE NULLS`, `GROUPS`, other `RANGE` frames and the `WINDOW` clause.
 - `QUALIFY`, or a window in `WHERE`: compute the window in a query in `FROM`, and filter outside it.
 
 ## Aggregates, `ORDER BY` and `LIMIT`
@@ -80,6 +80,7 @@ Refused:
 Runs:
 
 - Any number of `COUNT`, `SUM`, `AVG`, `MIN`, `MAX` and `COUNT(DISTINCT x)`, and, of numbers, `APPROX_COUNT_DISTINCT`. In the browser, `COUNT(DISTINCT x)` of one column a query.
+- Each of these with a `FILTER (WHERE …)`.
 - `GROUP BY` and `ORDER BY` of columns, expressions, aliases and positions.
 - `HAVING`, `SELECT DISTINCT`, `LIMIT` and `OFFSET`.
 
@@ -89,7 +90,6 @@ Refused:
 
 - Every other aggregate, such as `MEDIAN`, `STDDEV`, `ANY_VALUE`, `ARG_MAX` and `STRING_AGG`.
 - `SUM(DISTINCT x)`, `AVG(DISTINCT x)` and `COUNT(DISTINCT (a, b))`.
-- `FILTER (WHERE …)`: write `COUNT(CASE WHEN … THEN 1 END)`.
 - `GROUP BY ALL`, `ROLLUP`, `CUBE`, `GROUPING SETS` and `DISTINCT ON`.
 - `HAVING` without `GROUP BY`.
 - `NULLS FIRST`, `NULLS LAST` and `ORDER BY ALL`.
@@ -102,7 +102,7 @@ Refused:
 Runs:
 
 - `+`, `-`, `*`, `/`, `%`, `ABS`, `SIGN`, `ROUND`, `FLOOR`, `CEIL`, `GREATEST`, `LEAST`.
-- `CASE WHEN`, `IF`, `COALESCE`, `IFNULL`, `NULLIF`; casts of numbers to `INTEGER`, `BIGINT` and `DOUBLE`, and of integers to `VARCHAR`.
+- `CASE WHEN`, `CASE x WHEN`, `IF`, `COALESCE`, `IFNULL`, `NULLIF`; casts of numbers to `INTEGER`, `BIGINT` and `DOUBLE`, and of integers to `VARCHAR`.
 - `LENGTH`, `LOWER`, `UPPER`, `TRIM`, `LTRIM`, `RTRIM`, `LEFT`, `RIGHT`, `SUBSTRING`, `REPLACE`, `REGEXP_REPLACE`, `STRPOS`, `CONCAT`, `CONCAT_WS`, `||`.
 - `EXTRACT`, `DATE_TRUNC`, `EPOCH`, `YEAR`, `MONTH` and the like, and `DATE_DIFF` in days, months, quarters or years ([Column types](#column-types)).
 - In conditions: comparisons, `BETWEEN`, `IN`, `IS NULL`, `AND`, `OR`, `NOT`, `LIKE`, `ILIKE`, `CONTAINS`, `STARTS_WITH`, `ENDS_WITH`, `REGEXP_MATCHES`, `~` and `SIMILAR TO`.
@@ -113,9 +113,9 @@ Refused:
 - Arithmetic and functions of a `DECIMAL` or of its `SUM`, and `HAVING` of that `SUM`.
 - A text compared with a number, even in quotes: `id = '1'`.
 - Casts of a text to a number or of a float to a text, casts to `DECIMAL`, and `TRY_CAST`.
-- `CASE x WHEN 1 THEN …`: write `CASE WHEN x = 1 THEN …`.
+- `CASE x WHEN` where `x` holds a subquery.
 - A comparison, `LIKE`, `TRUE` or `NULL` as a column of the answer: write `CASE WHEN a > b THEN 1 ELSE 0 END`.
-- `\d`, `\w`, `\s`, `\b` and `\p` in a regular expression, for which write `[0-9]` and the like; flags; `LIKE` of a column's pattern.
+- `\b` and `\p` in a regular expression; the flags of `REGEXP_REPLACE`; `LIKE` of a column's pattern.
 - `IS DISTINCT FROM`, `* EXCLUDE`, `* REPLACE`, `COLUMNS`, `INTERVAL` and every other function, such as `SQRT`, `POWER`, `SPLIT_PART`, `REGEXP_EXTRACT`, `STRFTIME` and `HASH`.
 
 ## Column types

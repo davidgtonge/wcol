@@ -1174,3 +1174,55 @@ fn parse_exists_and_one_row() {
     assert_eq!(q.from.source, Source::OneRow);
     assert_eq!(q.select[0].alias, Some(Ident("n")));
 }
+
+/// `CASE x WHEN v` and `FILTER (WHERE p)` are other spellings of `CASE WHEN`.
+#[test]
+fn simple_case_and_filter_read_as_case_when() {
+    for (written, same) in [
+        (
+            "CASE a + 1 WHEN 2 THEN b WHEN c THEN d ELSE e END",
+            "CASE WHEN a + 1 = 2 THEN b WHEN a + 1 = c THEN d ELSE e END",
+        ),
+        (
+            "COUNT(*) FILTER (WHERE a = 1 OR b = 2)",
+            "COUNT(CASE WHEN a = 1 OR b = 2 THEN 1 END)",
+        ),
+        (
+            "COUNT(DISTINCT c) FILTER (WHERE a = 1)",
+            "COUNT(DISTINCT CASE WHEN a = 1 THEN c END)",
+        ),
+        (
+            "SUM(c) FILTER (WHERE a = 1) OVER (ORDER BY b)",
+            "SUM(CASE WHEN a = 1 THEN c END) OVER (ORDER BY b)",
+        ),
+    ] {
+        let select = |expr: &str| {
+            let sql = format!("SELECT {expr} FROM t");
+            format!("{:?}", parse_sql_v0(&sql).unwrap().select)
+        };
+        assert_eq!(select(written), select(same), "{written}");
+    }
+}
+
+/// Each `WHEN` holds a copy of the value its `CASE` tests, so the copies count toward the most
+/// nodes an expression has: nested in one another, they would double at each level.
+#[test]
+fn a_simple_case_is_bounded_with_its_copies() {
+    let mut nested = "a".to_string();
+    for _ in 0..30 {
+        nested = format!("CASE {nested} WHEN 1 THEN 1 WHEN 2 THEN 2 END");
+    }
+    let wide = format!(
+        "CASE coalesce({}) {} END",
+        vec!["a"; 500].join(", "),
+        "WHEN 1 THEN 1 ".repeat(500)
+    );
+    for expr in [
+        nested.as_str(),
+        &wide,
+        "CASE (SELECT 1) WHEN 1 THEN 1 END",
+        "CASE a THEN 1 END",
+    ] {
+        assert!(parse_sql_v0(&format!("SELECT {expr} FROM t")).is_err());
+    }
+}

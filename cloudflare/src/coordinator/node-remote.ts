@@ -23,6 +23,7 @@ import { reducerStub, type ReducerRuntime } from "../node/session.ts";
 import type { PreparedOutput } from "../node/types.ts";
 import { raceTimeout } from "../timeout.ts";
 import type { AttemptReport } from "./attempt-timing.ts";
+import type { TaskFacts } from "./live.ts";
 import type { Prepared } from "./plan.ts";
 import type { GraphJobContext, GraphJobRecord } from "./record.ts";
 import { heartbeatMs } from "./renewal.ts";
@@ -143,6 +144,37 @@ function parseReceipt(bytes: Uint8Array): ExportObject[] {
   const receipt = JSON.parse(new TextDecoder().decode(bytes)) as { objects?: ExportObject[] };
   if (!receipt.objects) throw new Error("parquet upload produced no receipt");
   return receipt.objects;
+}
+
+/** What a scan's node says of its run, once every edge has taken what it sent. */
+type ScanReceipt = {
+  openedPartitions?: number[];
+  bytes?: number;
+  invokedSlots?: number[];
+  error?: string;
+  errorClass?: unknown;
+  sourceReads?: number;
+  sourceReadBytes?: number;
+  partitionBytes?: Record<string, number>;
+  colo?: string;
+  /** Each edge's send, and how long its reducer took to accept all of it. */
+  admits?: { partition: number; waitMs: number; sentAt: number }[];
+};
+
+/** A scan's receipt as the attempt reports it. */
+function scanFacts(receipt: ScanReceipt, reportedAt: number): TaskFacts {
+  return {
+    kind: "scan",
+    reportedAt,
+    colo: receipt.colo ?? "unknown",
+    sourceReads: receipt.sourceReads ?? 0,
+    sourceReadBytes: receipt.sourceReadBytes ?? 0,
+    partitionBytes: receipt.partitionBytes ?? {},
+    edgeTimes: Object.fromEntries(
+      (receipt.admits ?? []).map((admit) => [admit.partition, [admit.sentAt, admit.sentAt + admit.waitMs] as const]),
+    ),
+    outputBytes: receipt.bytes ?? 0,
+  };
 }
 
 export function createNodeRemote(context: NodeRemoteContext): GraphRemote {
@@ -336,33 +368,10 @@ export function createNodeRemote(context: NodeRemoteContext): GraphRemote {
         }),
       );
       try {
-        const receipt = JSON.parse(new TextDecoder().decode(await readBytes(handle.body, stalled))) as {
-          openedPartitions?: number[];
-          bytes?: number;
-          invokedSlots?: number[];
-          error?: string;
-          errorClass?: unknown;
-          sourceReads?: number;
-          sourceReadBytes?: number;
-          partitionBytes?: Record<string, number>;
-          colo?: string;
-          /** Each edge's send, and how long its reducer took to accept all of it. */
-          admits?: { partition: number; waitMs: number; sentAt: number }[];
-        };
+        const receipt = JSON.parse(new TextDecoder().decode(await readBytes(handle.body, stalled))) as ScanReceipt;
         const failed = receiptError(receipt);
         if (failed) throw failed;
-        report.facts.set(task.taskId, {
-          kind: "scan",
-          reportedAt: Date.now(),
-          colo: receipt.colo ?? "unknown",
-          sourceReads: receipt.sourceReads ?? 0,
-          sourceReadBytes: receipt.sourceReadBytes ?? 0,
-          partitionBytes: receipt.partitionBytes ?? {},
-          edgeTimes: Object.fromEntries(
-            (receipt.admits ?? []).map((admit) => [admit.partition, [admit.sentAt, admit.sentAt + admit.waitMs] as const]),
-          ),
-          outputBytes: receipt.bytes ?? 0,
-        });
+        report.facts.set(task.taskId, scanFacts(receipt, Date.now()));
         return {
           kind: "edges",
           openedPartitions: receipt.openedPartitions ?? [],

@@ -312,8 +312,15 @@ export function graphShape(plan: GraphPlan): GraphShape {
   return { scans, tiers, finalizer };
 }
 
-/** The best failure seen so far (see `preferHashFailure`), and a promise that wakes on the first. */
-function failureLatch(): { note(error: unknown): void; current(): unknown; failed: Promise<void> } {
+type FailureLatch = {
+  note(error: unknown): void;
+  current(): unknown;
+  /** `work`, unless the attempt fails (or stalls) first: then the attempt's failure. */
+  gate<T>(work: Promise<T>): Promise<T>;
+};
+
+/** The best failure seen so far (see `preferHashFailure`), the first of which ends every `gate`. */
+function failureLatch(): FailureLatch {
   let failure: unknown = null;
   let wake!: () => void;
   const failed = new Promise<void>((resolve) => {
@@ -325,7 +332,23 @@ function failureLatch(): { note(error: unknown): void; current(): unknown; faile
       wake();
     },
     current: () => failure,
-    failed,
+    async gate(work) {
+      const winner = await Promise.race([
+        work.then(
+          (value) => ({ kind: "value" as const, value }),
+          (error: unknown) => ({ kind: "error" as const, error }),
+        ),
+        failed.then(() => ({ kind: "failed" as const })),
+      ]);
+      switch (winner.kind) {
+        case "value":
+          return winner.value;
+        case "error":
+          throw winner.error;
+        case "failed":
+          throw failure;
+      }
+    },
   };
 }
 
@@ -374,25 +397,6 @@ export async function runGraph(options: GraphRunOptions): Promise<GraphResult> {
     await options.onStall?.(stall).catch(() => undefined);
     failures.note(stall);
   });
-
-  /** `work`, unless the attempt fails (or stalls) first: then the attempt's failure. */
-  const gate = async <T>(work: Promise<T>): Promise<T> => {
-    const winner = await Promise.race([
-      work.then(
-        (value) => ({ kind: "value" as const, value }),
-        (error: unknown) => ({ kind: "error" as const, error }),
-      ),
-      failures.failed.then(() => ({ kind: "failed" as const })),
-    ]);
-    switch (winner.kind) {
-      case "value":
-        return winner.value;
-      case "error":
-        throw winner.error;
-      case "failed":
-        throw failures.current();
-    }
-  };
 
   /** Abort a prepared task, bounded, and note the failure it had before this one reached it. */
   const abortPrepared = (handle: PreparedTask, error: unknown): Promise<void> =>
@@ -518,7 +522,7 @@ export async function runGraph(options: GraphRunOptions): Promise<GraphResult> {
 
   /**
    * Scans in order: each starts within `scanWindow` of the oldest unfinished one, at most
-   * `maxActiveScans` at once. Returns when all finished; a failure throws through `gate`.
+   * `maxActiveScans` at once. Returns when all finished; a failure throws through `failures.gate`.
    */
   const scheduleScans = async (): Promise<{ peakSimultaneous: number; openedEdges: number }> => {
     const closed = new Array<boolean>(scans.length).fill(false);
@@ -541,7 +545,7 @@ export async function runGraph(options: GraphRunOptions): Promise<GraphResult> {
       }
       void prepareConsumers();
       if (activeScans.size === 0) break;
-      await gate(Promise.race(activeScans));
+      await failures.gate(Promise.race(activeScans));
     }
     const failure = failures.current();
     if (failure) throw failure;
@@ -551,7 +555,7 @@ export async function runGraph(options: GraphRunOptions): Promise<GraphResult> {
   try {
     const scanStartedAt = performance.now();
     const scheduled = await scheduleScans();
-    const prepared = await gate(prepareConsumers());
+    const prepared = await failures.gate(prepareConsumers());
     // A tier at a time: once one has ended, no more edges reach the next.
     const sealTiers = async (): Promise<(SinkOutput | null)[]> => {
       const sealed: (SinkOutput | null)[] = [];
@@ -561,16 +565,16 @@ export async function runGraph(options: GraphRunOptions): Promise<GraphResult> {
       }
       return sealed;
     };
-    const sealed = await gate(timeline.span("seal", {}, sealTiers));
+    const sealed = await failures.gate(timeline.span("seal", {}, sealTiers));
     consumers.forEach((consumer, index) => {
       if (consumer.output.kind === "sink") sinks.push(sinkOf(consumer.task.taskId, sealed[index] ?? null));
       if (consumer.output.kind === "export") sinks.push(sinkOf(consumer.output.taskId, sealed[index] ?? null));
     });
     if (finalizer && finalizerHandle) {
       // The finalizer ran alongside the scans; this is the drain after the last seal.
-      const handle = await gate(finalizerHandle);
-      await gate(Promise.all(attaching));
-      const output = await gate(timeline.span("finalize", { taskId: finalizer.task.taskId }, () => handle.seal()));
+      const handle = await failures.gate(finalizerHandle);
+      await failures.gate(Promise.all(attaching));
+      const output = await failures.gate(timeline.span("finalize", { taskId: finalizer.task.taskId }, () => handle.seal()));
       sinks.push(sinkOf(finalizer.task.taskId, output));
     }
     const timing: GraphTiming = {

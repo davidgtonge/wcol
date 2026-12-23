@@ -171,12 +171,6 @@ export function plannerWasm(wasm: WcolStreamWasm, what: string): PlannerWasm {
   return wasm as PlannerWasm;
 }
 
-/** Coordinator plans and reduces. The node Wasm runs fragment programs. */
-export type GraphWasm = {
-  node: WcolStreamWasm;
-  coordinator: WcolStreamWasm;
-};
-
 export type StreamRunStats = {
   /** Epoch ms when every input had ended; the rest of the run is finish work (eg. spill merge). */
   inputsEndedAt?: number;

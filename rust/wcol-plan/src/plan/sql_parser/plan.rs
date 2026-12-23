@@ -291,19 +291,10 @@ pub fn plan_lowered_join<'a>(
     let skip = row_count(query.offset.unwrap_or(0))?;
     let limit = (fetch.is_some() || skip != 0).then_some(Limit { skip, fetch });
     let mut cols = Columns::new(columns);
-    let mut on = JoinOn::default();
-    if let Reads::Join(join) = &query.from {
-        let mut conjuncts: Vec<_> = join.on.iter().collect();
-        while let Some(conjunct) = conjuncts.pop() {
-            match conjunct {
-                Expr::And(left, right) => conjuncts.extend([&**right, &**left]),
-                _ => match on_key(conjunct, &cols) {
-                    Some(key) => on.keys.push(key),
-                    None => on.predicates.extend(collect_filters(conjunct, &mut cols)?),
-                },
-            }
-        }
-    }
+    let on = match &query.from {
+        Reads::Join(join) => join_on(join.on.as_ref(), &mut cols)?,
+        Reads::Table(_) => JoinOn::default(),
+    };
     let filter = match &query.where_ {
         Some(pred) => collect_filters(pred, &mut cols)?,
         None => Vec::new(),
@@ -354,26 +345,7 @@ pub fn plan_lowered_join<'a>(
     match &query.having {
         None => {}
         Some(_) if !grouped => return Err(PlanError::Unsupported("HAVING without GROUP BY")),
-        Some(having) => {
-            let (mut bounded, mut aggregates, mut bound) =
-                (cols.clone(), groups.agg.aggregates.clone(), None);
-            match count_bound(having, &mut bounded, &mut aggregates, &mut bound) {
-                Ok(()) => {
-                    (cols, groups.agg.aggregates, groups.agg.having) = (bounded, aggregates, bound)
-                }
-                Err(PlanError::Unsupported(_)) => {}
-                Err(other) => return Err(other),
-            }
-            // Any other HAVING keeps a group by its truth, once the group's values are final. So
-            // does one beside a COUNT(DISTINCT), whose partials are pairs that no bound applies to.
-            let distinct = (groups.agg.aggregates.iter()).any(|a| a.kind == AggKind::CountDistinct);
-            if groups.agg.having.is_none() || distinct {
-                groups.agg.keep = match group_operand(having, &mut cols, &mut groups)? {
-                    Operand::Computed(at) => Some(at),
-                    _ => return Err(PlanError::Unsupported("HAVING is not a comparison")),
-                };
-            }
-        }
+        Some(having) => plan_having(having, &mut cols, &mut groups)?,
     }
 
     // An ungrouped aggregate is one row: its ORDER BY is a no-op.
@@ -492,6 +464,48 @@ pub fn plan_lowered_join<'a>(
         limit,
     };
     Ok((logical, output, on))
+}
+
+/// A JOIN's ON, split into the keys it equates and the rest of its conjuncts, in order.
+fn join_on(on: Option<&Expr<'_>>, cols: &mut Columns<'_, '_>) -> Result<JoinOn, PlanError> {
+    let mut split = JoinOn::default();
+    let mut conjuncts: Vec<_> = on.into_iter().collect();
+    while let Some(conjunct) = conjuncts.pop() {
+        match conjunct {
+            Expr::And(left, right) => conjuncts.extend([&**right, &**left]),
+            _ => match on_key(conjunct, cols) {
+                Some(key) => split.keys.push(key),
+                None => split.predicates.extend(collect_filters(conjunct, cols)?),
+            },
+        }
+    }
+    Ok(split)
+}
+
+/// Put a grouped query's HAVING in `groups`: a bound on a count, which partial groups can be
+/// held to, or the value that keeps a group.
+fn plan_having(
+    having: &Expr<'_>,
+    cols: &mut Columns<'_, '_>,
+    groups: &mut Groups,
+) -> Result<(), PlanError> {
+    let (mut bounded, mut aggregates, mut bound) =
+        (cols.clone(), groups.agg.aggregates.clone(), None);
+    match count_bound(having, &mut bounded, &mut aggregates, &mut bound) {
+        Ok(()) => (*cols, groups.agg.aggregates, groups.agg.having) = (bounded, aggregates, bound),
+        Err(PlanError::Unsupported(_)) => {}
+        Err(other) => return Err(other),
+    }
+    // Any other HAVING keeps a group by its truth, once the group's values are final. So
+    // does one beside a COUNT(DISTINCT), whose partials are pairs that no bound applies to.
+    let distinct = (groups.agg.aggregates.iter()).any(|a| a.kind == AggKind::CountDistinct);
+    if groups.agg.having.is_none() || distinct {
+        groups.agg.keep = match group_operand(having, cols, groups)? {
+            Operand::Computed(at) => Some(at),
+            _ => return Err(PlanError::Unsupported("HAVING is not a comparison")),
+        };
+    }
+    Ok(())
 }
 
 /// `plan` ordered as its LIMIT cuts it: after the query's own ORDER BY keys, every result

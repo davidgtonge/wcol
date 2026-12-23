@@ -1,6 +1,8 @@
 use super::ResultType::*;
 use super::*;
-use crate::plan::sql_parser::{parse_sql_v0, plan_query, Column, NumberKind};
+use crate::plan::sql_parser::{
+    inline, parse_sql_v0, plan_lowered, plan_query, Answer, Column, NumberKind, Value,
+};
 use wcol_data::catalog::ColumnKind;
 
 const PRICE: ResultType = Decimal {
@@ -236,10 +238,8 @@ fn a_join_of_tables_names_the_columns_of_each() {
     assert_eq!(types(sql), [Text, RATE, product, Int64]);
 }
 
-/// The scale the query gives a DECIMAL, which one that is always NULL has, is the one its plan
-/// computes it in, and no other column has one.
-#[test]
-fn a_decimals_scale_is_its_plans() {
+/// [`columns`] as a plan reads them.
+fn planned() -> Vec<Column<'static>> {
     let column = |(name, ty): (_, ResultType)| Column {
         name,
         kind: match ty {
@@ -252,7 +252,14 @@ fn a_decimals_scale_is_its_plans() {
         print: ty.print(),
         side: None,
     };
-    let columns: Vec<Column<'_>> = columns().into_iter().map(column).collect();
+    columns().into_iter().map(column).collect()
+}
+
+/// The scale the query gives a DECIMAL, which one that is always NULL has, is the one its plan
+/// computes it in, and no other column has one.
+#[test]
+fn a_decimals_scale_is_its_plans() {
+    let columns = planned();
     for value in [
         "price",
         "0 - price",
@@ -298,5 +305,35 @@ fn a_decimals_scale_is_its_plans() {
             panic!("{value} has no plan");
         };
         assert_eq!(of(value).print(), output[0].print, "{value}");
+    }
+}
+
+/// So is the scale of what a subquery's DECIMAL is computed into, by then its answer.
+#[test]
+fn a_subquerys_decimal_is_typed_as_it_is_planned() {
+    let answers = [Answer::Values(vec![Value::Decimal {
+        units: 361,
+        scale: 2,
+    }])];
+    let scaled = |scale| Print::Decimal { scale };
+    for (value, print) in [
+        ("(SELECT MAX(price) FROM t)", scaled(2)),
+        ("0 - (SELECT MAX(price) FROM t)", scaled(2)),
+        ("small * (SELECT MAX(price) FROM t)", scaled(2)),
+        ("price * (SELECT MAX(price) FROM t)", scaled(4)),
+        ("COALESCE(price, (SELECT MAX(price) FROM t))", scaled(2)),
+        ("COUNT(*) + (SELECT MAX(price) FROM t)", scaled(2)),
+        ("x * (SELECT MAX(price) FROM t)", Print::Plain),
+        ("price / (SELECT MAX(price) FROM t)", Print::Plain),
+    ] {
+        let query = format!("SELECT {value} AS v FROM t");
+        let query = parse_sql_v0(&query).unwrap();
+        let (query, written) = inline(&query, &answers).unwrap();
+        let (_, output) = plan_lowered(query, &written, &planned()).unwrap();
+        assert_eq!(
+            (of(value).print(), output[0].print),
+            (print, print),
+            "{value}"
+        );
     }
 }

@@ -62,7 +62,7 @@ use wcol_plan::plan::job::{source_type, SOURCE_TYPES};
 use crate::alloc_track;
 use crate::export::{Options, Target, Unfinished};
 use crate::native_job::default_scans;
-use crate::query::{Limits, Query, Table};
+use crate::query::{Limits, Query, Table, Tables};
 use crate::run_native::{Executor, Order, Threads};
 use crate::usable_memory::{budget_of, usable_memory};
 
@@ -271,12 +271,16 @@ fn answer(args: &Args, out: &mut impl Write, unfinished: &OnceLock<PathBuf>) -> 
         },
         uncut: args.uncut,
     };
-    let tables: Vec<Table> = args.tables.iter().map(table).collect();
+    let tables = Tables::open(args.tables.iter().map(table).collect());
     let limits = Limits {
         scans: args.nodes,
         memory: args.budget,
     };
-    let query = Query::open(&tables, &args.sql, limits).map_err(|why| why.to_string())?;
+    let query = Query {
+        tables: Arc::new(tables.map_err(|why| why.to_string())?),
+        sql: args.sql.clone(),
+        limits,
+    };
     let executor = match args.threads {
         0 => Executor::Single(Order::Tiers),
         workers => Executor::Threads(Threads::new(workers)),

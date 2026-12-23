@@ -3,11 +3,11 @@
 use std::collections::VecDeque;
 use std::fs::File;
 use std::mem::size_of_val;
-use std::os::unix::fs::MetadataExt;
 use std::sync::Arc;
 
 use wcol_parquet::Plan;
 
+use crate::file_version::FileVersion;
 use crate::native_job::footer;
 
 /// The bytes of parsed footers a long-lived host keeps: full hits' 2.4 MB footer, of 23,730
@@ -19,38 +19,14 @@ pub const FOOTER_CACHE_BYTES: u64 = 64 << 20;
 /// each. The host session owns it and hands it to each job. A host resource: derived from the
 /// files alone, it holds nothing of any job.
 ///
-/// Each footer is kept for one version of its file (`FileKey`), so a changed file misses and
-/// is read again, and its newer footer replaces the older. At most `max_bytes` of parsed
+/// Each footer is kept for one version of its file (`FileVersion`) as its open handle sees it,
+/// which is what the scans read: a changed file misses and is read again, and its newer footer
+/// replaces the older. At most `max_bytes` of parsed
 /// footers are held, by `plan_bytes`: past that the oldest go first, and a footer larger than
 /// all of it is not kept.
 pub struct FooterCache {
     max_bytes: u64,
-    kept: VecDeque<(FileKey, u64, Arc<Plan>)>,
-}
-
-/// A file's version as its open handle sees it. A write changes its size or modification time,
-/// and its change time even when the modification time is set back; a file renamed over the
-/// path is another inode. The path is not part of it: the handle is what the scans read.
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct FileKey {
-    device: u64,
-    inode: u64,
-    size: u64,
-    modified: (i64, i64),
-    changed: (i64, i64),
-}
-
-impl FileKey {
-    fn of(file: &File) -> Result<Self, String> {
-        let m = file.metadata().map_err(|err| err.to_string())?;
-        Ok(Self {
-            device: m.dev(),
-            inode: m.ino(),
-            size: m.size(),
-            modified: (m.mtime(), m.mtime_nsec()),
-            changed: (m.ctime(), m.ctime_nsec()),
-        })
-    }
+    kept: VecDeque<(FileVersion, u64, Arc<Plan>)>,
 }
 
 impl FooterCache {
@@ -65,26 +41,25 @@ impl FooterCache {
     /// version is taken before the read: a file that changes while its footer is read leaves
     /// the newer footer under the older version, which no later lookup can match.
     pub fn footer(&mut self, file: &File) -> Result<Arc<Plan>, String> {
-        let key = FileKey::of(file)?;
-        if let Some(plan) = self.get(key) {
+        let version = file.metadata().and_then(|file| FileVersion::of(&file));
+        let version = version.map_err(|err| err.to_string())?;
+        if let Some(plan) = self.get(version) {
             return Ok(plan);
         }
         let plan = footer(file)?;
-        self.keep(key, &plan);
+        self.keep(version, &plan);
         Ok(plan)
     }
 
-    fn get(&self, key: FileKey) -> Option<Arc<Plan>> {
-        let (_, _, plan) = self.kept.iter().find(|(kept, ..)| *kept == key)?;
+    fn get(&self, version: FileVersion) -> Option<Arc<Plan>> {
+        let (_, _, plan) = self.kept.iter().find(|(kept, ..)| *kept == version)?;
         Some(Arc::clone(plan))
     }
 
-    /// Keep `plan` as `key`'s footer, in place of its file's older one, dropping the oldest
+    /// Keep `plan` as `version`'s footer, in place of its file's older one, dropping the oldest
     /// others until it fits.
-    fn keep(&mut self, key: FileKey, plan: &Arc<Plan>) {
-        let file = (key.device, key.inode);
-        self.kept
-            .retain(|(kept, ..)| (kept.device, kept.inode) != file);
+    fn keep(&mut self, version: FileVersion, plan: &Arc<Plan>) {
+        self.kept.retain(|(kept, ..)| kept.file != version.file);
         let bytes = plan_bytes(plan);
         if bytes > self.max_bytes {
             return;
@@ -92,7 +67,7 @@ impl FooterCache {
         while self.kept.iter().map(|(_, held, _)| held).sum::<u64>() + bytes > self.max_bytes {
             self.kept.pop_front();
         }
-        self.kept.push_back((key, bytes, Arc::clone(plan)));
+        self.kept.push_back((version, bytes, Arc::clone(plan)));
     }
 }
 

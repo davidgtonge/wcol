@@ -437,7 +437,10 @@ fn values(
                     Value::Date(format!("{year:04}-{month:02}-{day:02}"))
                 }
                 Some(Entry::Int(value)) => match column.print {
-                    Print::Decimal { scale } => Value::decimal(value.into(), scale),
+                    Print::Decimal { scale } => Value::Decimal {
+                        units: value.into(),
+                        scale,
+                    },
                     _ => Value::Int(value),
                 },
                 Some(Entry::Float(value)) => Value::float(value, number)
@@ -449,7 +452,7 @@ fn values(
                         // A SUM past `i64`, as the finaliser writes it.
                         Print::Decimal { scale } => {
                             let units = text.parse().map_err(|_| "a subquery's DECIMAL")?;
-                            Value::decimal(units, scale)
+                            Value::Decimal { units, scale }
                         }
                         _ => Value::Text(text.to_owned()),
                     }
@@ -493,19 +496,11 @@ pub fn one_row(
         let mut print = Print::Plain;
         match one_value(values).map_err(sql_error)? {
             Some(Value::Int(value)) => batch.push_i64_column(column, vec![*value], vec![1]),
-            Some(Value::Float { text, negative }) => {
-                let value: f64 = text.parse().map_err(|_| "a subquery's float")?;
-                let value = if *negative { -value } else { value };
-                batch.push_f64_column(column, vec![value], vec![1]);
+            Some(Value::Float(value, _)) => {
+                batch.push_f64_column(column, vec![*value], vec![1]);
             }
-            Some(Value::Decimal {
-                text,
-                scale,
-                negative,
-            }) => {
-                print = Print::Decimal { scale: *scale };
-                let digits: i128 = (text.replace('.', "").parse()).map_err(|_| "a DECIMAL")?;
-                let units = if *negative { -digits } else { digits };
+            Some(&Value::Decimal { units, scale }) => {
+                print = Print::Decimal { scale };
                 match i64::try_from(units) {
                     Ok(units) => batch.push_i64_column(column, vec![units], vec![1]),
                     Err(_) => {

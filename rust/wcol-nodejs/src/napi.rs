@@ -3,10 +3,11 @@
 //! Node.js calls what is here on one JavaScript thread for each environment, the process's main
 //! thread or a worker's, and an environment's values stay on its thread. Only a [`Callback`]
 //! leaves it. Two things keep that sound that no type says:
-//! - `nodejs/` is the only code that loads the add-on, and gives [`Call::gate`] nothing but what
-//!   `start` returned;
+//! - `nodejs/` is the only code that loads the add-on, and gives [`Call::held`] nothing but what
+//!   the add-on returned;
 //! - a query's thread has ended before its environment has ([`leave`]).
 
+use std::any::{type_name, Any};
 use std::cell::Cell;
 use std::ffi::{c_char, c_void};
 use std::mem::MaybeUninit;
@@ -27,8 +28,8 @@ pub enum Js {
     Text(String),
     /// An `ArrayBuffer` over these numbers where they are.
     Numbers(Box<dyn Numbers>),
-    /// A query, whose opaque value stops it once it is garbage.
-    Query(Arc<Gate>),
+    /// What JavaScript can only give back ([`Call::held`]), dropped once it is garbage.
+    Held(Box<dyn Any>),
 }
 
 impl From<&str> for Js {
@@ -65,7 +66,7 @@ pub type Function = fn(&Call) -> Result<Js, String>;
 /// One call of an exported function.
 pub struct Call {
     env: napi_env,
-    args: [napi_value; 2],
+    args: [napi_value; 3],
 }
 
 impl Call {
@@ -85,16 +86,17 @@ impl Call {
         String::from_utf8(bytes).map_err(|err| err.to_string())
     }
 
-    /// Argument `at`, what `start` returned.
-    pub fn gate(&self, at: usize) -> Result<&Gate, String> {
+    /// Argument `at`, a [`Js::Held`] of a `T`.
+    pub fn held<T: 'static>(&self, at: usize) -> Result<&T, String> {
         // SAFETY: `events.js` passes what `external` made, which lives while JavaScript holds it,
         // as this call's arguments do.
-        unsafe {
-            let gate = given("a query", |to| {
-                sys::napi_get_value_external(self.env, self.args[at], to)
-            })?;
-            Ok(&*gate.cast::<Arc<Gate>>())
-        }
+        let held = unsafe {
+            let (env, value) = (self.env, self.args[at]);
+            let held = |to| sys::napi_get_value_external(env, value, to);
+            &*given("a held value", held)?.cast::<Box<dyn Any>>()
+        };
+        let other = || format!("argument {at} is not a {}", type_name::<T>());
+        held.downcast_ref().ok_or_else(other)
     }
 
     /// Run `work` on a thread of its own, giving it argument `at`, a function, to call. `gate`
@@ -260,7 +262,7 @@ unsafe fn js(env: napi_env, value: Js) -> Result<napi_value, String> {
             Js::Number(value) => given("a number", |to| sys::napi_create_double(env, value, to)),
             Js::Text(value) => text(env, value),
             Js::Numbers(values) => numbers(env, values),
-            Js::Query(gate) => external(env, gate),
+            Js::Held(held) => external(env, held),
         }
     }
 }
@@ -298,21 +300,21 @@ unsafe fn numbers(env: napi_env, mut values: Box<dyn Numbers>) -> Result<napi_va
 
 /// # Safety
 /// As [`js`].
-unsafe fn external(env: napi_env, gate: Arc<Gate>) -> Result<napi_value, String> {
-    unsafe extern "C" fn unread(_: napi_env, gate: *mut c_void, _: *mut c_void) {
+unsafe fn external(env: napi_env, held: Box<dyn Any>) -> Result<napi_value, String> {
+    unsafe extern "C" fn free(_: napi_env, held: *mut c_void, _: *mut c_void) {
         // SAFETY: boxed below, and freed once.
-        unsafe { Box::from_raw(gate.cast::<Arc<Gate>>()) }.stop();
+        drop(unsafe { Box::from_raw(held.cast::<Box<dyn Any>>()) });
     }
-    let gate = Box::into_raw(Box::new(gate));
+    let held = Box::into_raw(Box::new(held));
     // SAFETY: the caller's.
-    given("a query", |to| unsafe {
-        sys::napi_create_external(env, gate.cast(), Some(unread), null_mut(), to)
+    given("a held value", |to| unsafe {
+        sys::napi_create_external(env, held.cast(), Some(free), null_mut(), to)
     })
 }
 
 /// Every exported function's way in: `data` is the [`Function`].
 unsafe extern "C" fn enter(env: napi_env, info: napi_callback_info) -> napi_value {
-    let (mut count, mut args, mut data) = (2, [null_mut(); 2], null_mut());
+    let (mut count, mut args, mut data) = (3, [null_mut(); 3], null_mut());
     // SAFETY: Node.js passes the call's own `info`, and `data` as `register` gave it. An argument
     // left out is undefined.
     unsafe {

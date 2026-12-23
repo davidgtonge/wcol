@@ -801,15 +801,16 @@ fn footer_rows(
 ) -> Result<OwnedWcolBatch, String> {
     let mut numbers: Vec<Option<Num>> = values.iter().map(|&v| Some(Num::Int(v.into()))).collect();
     for value in computed {
-        let GroupValue::Apply(apply) = value else {
-            return Err(format!("a footer answer computes {value:?}"));
-        };
         let read = |operand| match operand {
             Operand::Aggregate(at) => numbers.get(at as usize).copied().flatten(),
             Operand::Computed(at) => numbers.get(values.len() + at as usize).copied().flatten(),
             Operand::Key(_) | Operand::Int(_) | Operand::Float(_) => None,
         };
-        let number = apply.eval(read).map_err(|err| format!("{err:?}"))?;
+        let number = match value {
+            GroupValue::Constant(value) => Some(Num::Int((*value).into())),
+            GroupValue::Apply(apply) => apply.eval(read).map_err(|err| format!("{err:?}"))?,
+            _ => return Err(format!("a footer answer computes {value:?}")),
+        };
         numbers.push(number);
     }
     let mut batch = OwnedWcolBatch::empty();

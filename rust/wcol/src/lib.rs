@@ -5,8 +5,8 @@
 //! (`arrow`, a feature), and the memory a process may use (`usable_memory`); and the allocator
 //! probe and the OS's count of the process's use they measure with.
 //!
-//! Windows has what `wcol` needs. The rest is Unix only: the footer cache's file identity
-//! and the count of the process's use.
+//! Windows has what `wcol` needs. The rest is Unix only: the footer cache, which tells files by
+//! their inodes, and the count of the process's use.
 
 #![deny(unused, dead_code)]
 
@@ -17,6 +17,7 @@ pub mod arrow;
 pub mod command;
 pub mod export;
 mod file_at;
+mod file_version;
 #[cfg(unix)]
 pub mod footer_cache;
 pub mod native_job;

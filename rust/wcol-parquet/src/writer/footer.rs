@@ -20,8 +20,7 @@ const RLE_DICTIONARY: i32 = 8;
 const UTF8: i32 = 0;
 const DATE: i32 = 6;
 
-/// The end of `FileMetaData` after its row groups, field 4: field 6, `created_by`, and STOP.
-const CREATED_BY: &[u8] = b"\x28\x16compact-parquet-thrift\0";
+const CREATED_BY: &[u8] = b"compact-parquet-thrift";
 
 /// The row groups of a file written so far.
 #[derive(Default)]
@@ -82,10 +81,26 @@ impl FileFooter {
         })?;
         // Its STOP: the struct goes on with the row groups.
         head.pop();
+        // The fields after them follow a field 4 here as well, since each says how far its id is
+        // from the last one's: an empty list, of two bytes, which the row groups stand in for.
+        let tail = encoded(|w| {
+            w.field_header(4, WireType::List)?;
+            w.list_header(WireType::Struct, 0)?;
+            w.field_binary(6, CREATED_BY)?;
+            w.field_header(7, WireType::List)?;
+            w.list_header(WireType::Struct, count(columns)?)?;
+            for _ in columns {
+                // `ColumnOrder.TYPE_ORDER`: a column's least and greatest value are those of its
+                // type's order. Without it they mean nothing.
+                w.structure(|w| w.field_struct(1, |_| Ok(())))?;
+            }
+            Ok(())
+        })?;
+        let tail = &tail[2..];
         let groups: usize = self.groups.iter().map(Vec::len).sum();
-        let len = u32::try_from(head.len() + groups + CREATED_BY.len())
+        let len = u32::try_from(head.len() + groups + tail.len())
             .map_err(|_| "a footer of more than 4 GiB")?;
-        let tail = [CREATED_BY, &len.to_le_bytes(), b"PAR1"].concat();
+        let tail = [tail, &len.to_le_bytes(), b"PAR1"].concat();
         let mut pieces = self.groups;
         pieces.insert(0, head);
         pieces.push(tail);

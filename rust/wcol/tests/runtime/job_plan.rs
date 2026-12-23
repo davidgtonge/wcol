@@ -97,6 +97,7 @@ fn rows_graph(sql: &str) -> ExecutionPlan {
         batch_rows: 1024,
         job: native_job(&[NativeTable::one("t")], sql, 0, PlannerHints::native(None)),
         files: vec![TableFile::Parquet(footer(&hits_subset()))],
+        iceberg: Vec::new(),
         min_bytes_per_node: None,
         hash_reducers: None,
     };

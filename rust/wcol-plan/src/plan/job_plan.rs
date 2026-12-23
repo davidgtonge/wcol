@@ -182,11 +182,10 @@ pub fn answer_types(host: &PlanRequest, columns: &[ResultColumn]) -> WcolResult<
 pub fn plan_rows(host: &PlanRequest, steps: &[&[u8]]) -> WcolResult<JobPlan> {
     let &PlanRequest {
         max_nodes,
-        batch_rows,
         ref job,
-        ref files,
         min_bytes_per_node,
         hash_reducers,
+        ..
     } = host;
     let host_stream_cap = wcol_exec::transport::stream_pool::MAX_STREAM_INPUT_PORTS as u32;
     if max_nodes > host_stream_cap {
@@ -219,112 +218,107 @@ pub fn plan_rows(host: &PlanRequest, steps: &[&[u8]]) -> WcolResult<JobPlan> {
             name,
             options,
             ..
-        } => {
-            use crate::plan::physical_plan::Shape;
-            let sources = job_tables(&job.request, files)?;
-            let names = Names::default();
-            let written = parse_sql(query_sql, &sources.shapes(), &names)?;
-            let (query, items) = inline(&written, &[]).map_err(sql_error)?;
-            let files = sources.files(sources.read(one_table(&query)?)?);
-            let planned = plan_inlined(query, &items, files.leaves()?, &[])
-                .map_err(|err| err.context("sql"))?;
-            let (mut exec, plan, columns) =
-                plan_logical_job(planned, files, config.max_nodes, batch_rows, &config)?;
-            let WcolPhysicalPlan::Scans(plan) = &plan else {
-                return Err(WcolError::new(
-                    ErrorClass::Refused,
-                    "CREATE MODEL query must produce rows",
-                ));
-            };
-            // K-means reads each feature's stored integer as its value.
-            if let Some(typed) = columns.iter().find(|column| column.print != Print::Plain) {
-                return Err(WcolError::new(
-                    ErrorClass::Refused,
-                    format!(
-                        "CREATE MODEL takes plain numbers, and {} is a DATE, TIME, TIMESTAMP, DECIMAL or UUID",
-                        typed.name
-                    ),
-                ));
-            }
-            let unordered_rows = matches!(&plan.shape, Shape::Rows { windows, sort, limit: None, .. }
-                    if windows.is_empty() && sort.is_empty());
-            if !unordered_rows {
-                return Err(WcolError::new(
-                    ErrorClass::Refused,
-                    "CREATE MODEL requires an unordered, unaggregated row query without LIMIT",
-                ));
-            }
-            if let ExecutionPlan::Graph {
-                tasks,
-                edges,
-                root_task_id,
-                ..
-            } = &mut exec
-            {
-                let resident_ids: Vec<u32> = tasks
-                    .iter()
-                    .filter(|task| !edges.iter().any(|edge| edge.to == task.id))
-                    .map(|task| task.id)
-                    .collect();
-                tasks.retain(|task| resident_ids.contains(&task.id));
-                for task in tasks.iter_mut() {
-                    keep_resident(
-                        &mut task.program,
-                        wcol_exec::kernels::kmeans::KMeansConfig {
-                            dimensions: columns.len(),
-                            clusters: options.clusters as usize,
-                            max_iterations: options.max_iterations,
-                            tolerance: options.tolerance,
-                        },
-                    )?;
-                }
-                edges.clear();
-                *root_task_id = tasks.first().ok_or("model has no resident tasks")?.id;
-            }
-            Ok(JobPlan::CreateModel {
-                exec,
-                columns,
-                name: name.clone(),
-                options: options.clone(),
-            })
+        } => plan_model(host, &config, query_sql, name, options),
+        JobRequest::Json { sql, row_cap, .. } => plan_json(host, steps, config, sql, *row_cap),
+        JobRequest::Parquet { .. } => plan_export(host, steps, config),
+    }
+}
+
+/// A CREATE MODEL's one graph: scans that keep the rows of `query_sql` for k-means.
+#[cfg(feature = "kmeans")]
+fn plan_model(
+    host: &PlanRequest,
+    config: &PhysicalPlannerConfig,
+    query_sql: &str,
+    name: &str,
+    options: &KMeansOptions,
+) -> WcolResult<JobPlan> {
+    use crate::plan::physical_plan::Shape;
+    let sources = job_tables(&host.job.request, &host.files)?;
+    let names = Names::default();
+    let written = parse_sql(query_sql, &sources.shapes(), &names)?;
+    let (query, items) = inline(&written, &[]).map_err(sql_error)?;
+    let files = sources.files(sources.read(one_table(&query)?)?);
+    let planned =
+        plan_inlined(query, &items, files.leaves()?, &[]).map_err(|err| err.context("sql"))?;
+    let (mut exec, plan, columns) =
+        plan_logical_job(planned, files, config.max_nodes, host.batch_rows, config)?;
+    let WcolPhysicalPlan::Scans(plan) = &plan else {
+        return Err(WcolError::new(
+            ErrorClass::Refused,
+            "CREATE MODEL query must produce rows",
+        ));
+    };
+    // K-means reads each feature's stored integer as its value.
+    if let Some(typed) = columns.iter().find(|column| column.print != Print::Plain) {
+        return Err(WcolError::new(
+            ErrorClass::Refused,
+            format!(
+                "CREATE MODEL takes plain numbers, and {} is a DATE, TIME, TIMESTAMP, DECIMAL or UUID",
+                typed.name
+            ),
+        ));
+    }
+    let unordered_rows = matches!(&plan.shape, Shape::Rows { windows, sort, limit: None, .. }
+            if windows.is_empty() && sort.is_empty());
+    if !unordered_rows {
+        return Err(WcolError::new(
+            ErrorClass::Refused,
+            "CREATE MODEL requires an unordered, unaggregated row query without LIMIT",
+        ));
+    }
+    let kmeans = wcol_exec::kernels::kmeans::KMeansConfig {
+        dimensions: columns.len(),
+        clusters: options.clusters as usize,
+        max_iterations: options.max_iterations,
+        tolerance: options.tolerance,
+    };
+    keep_scans_resident(&mut exec, kmeans)?;
+    Ok(JobPlan::CreateModel {
+        exec,
+        columns,
+        name: name.to_string(),
+        options: options.clone(),
+    })
+}
+
+/// The next graph of a JSON job of `sql`, its answer capped at `row_cap` rows.
+fn plan_json(
+    host: &PlanRequest,
+    steps: &[&[u8]],
+    config: PhysicalPlannerConfig,
+    sql: &str,
+    row_cap: u32,
+) -> WcolResult<JobPlan> {
+    let batch_rows = host.batch_rows;
+    let mut sources = job_tables(&host.job.request, &host.files)?;
+    let late = Some(LateOutput::Rows);
+    let step = |exec, columns, group_bytes| JobPlan::StepJson {
+        exec,
+        columns,
+        row_cap,
+        group_bytes,
+    };
+    let answer = |exec, columns, group_bytes| JobPlan::Json {
+        exec,
+        columns,
+        row_cap,
+        group_bytes,
+    };
+    match next_graph(sql, &mut sources, steps, batch_rows, &config, late)? {
+        Next::Subquery(exec, columns, group_bytes) => Ok(step(exec, columns, group_bytes)),
+        Next::Pick(mut exec, columns, group_bytes) => {
+            tighten_root_row_cap(&mut exec, row_cap)?;
+            Ok(step(exec, columns, group_bytes))
         }
-        JobRequest::Json { sql, row_cap, .. } => {
-            let mut sources = job_tables(&job.request, files)?;
-            let late = Some(LateOutput::Rows);
-            let next = next_graph(sql, &mut sources, steps, batch_rows, &config, late)?;
-            let step = |exec, columns, group_bytes| JobPlan::StepJson {
-                exec,
-                columns,
-                row_cap: *row_cap,
-                group_bytes,
-            };
-            let (planned, places) = match next {
-                Next::Subquery(exec, columns, group_bytes) => {
-                    return Ok(step(exec, columns, group_bytes))
-                }
-                Next::Pick(mut exec, columns, group_bytes) => {
-                    tighten_root_row_cap(&mut exec, *row_cap)?;
-                    return Ok(step(exec, columns, group_bytes));
-                }
-                Next::ReadBack(exec, columns) | Next::OneRow(exec, columns) => {
-                    return Ok(JobPlan::Json {
-                        exec,
-                        columns,
-                        row_cap: *row_cap,
-                        group_bytes: GroupBytes::NONE,
-                    });
-                }
-                Next::Joined(mut exec, columns, group_bytes) => {
-                    tighten_root_row_cap(&mut exec, *row_cap)?;
-                    return Ok(JobPlan::Json {
-                        exec,
-                        columns,
-                        row_cap: *row_cap,
-                        group_bytes,
-                    });
-                }
-                Next::Query(planned, places) => (planned, places),
-            };
+        Next::ReadBack(exec, columns) | Next::OneRow(exec, columns) => {
+            Ok(answer(exec, columns, GroupBytes::NONE))
+        }
+        Next::Joined(mut exec, columns, group_bytes) => {
+            tighten_root_row_cap(&mut exec, row_cap)?;
+            Ok(answer(exec, columns, group_bytes))
+        }
+        Next::Query(planned, places) => {
             let files = sources.files(places.clone());
             let config = PhysicalPlannerConfig {
                 max_nodes: sources.nodes(&places, config.max_nodes, MAX_SCANS, config.cross_slot),
@@ -335,142 +329,146 @@ pub fn plan_rows(host: &PlanRequest, steps: &[&[u8]]) -> WcolResult<JobPlan> {
             shift_sources(&mut exec, places.start)?;
             // One extra row lets the JSON formatter see that the cap hid more rows.
             // A smaller SQL limit stays in place: the root fetch is min(limit, rowCap + 1).
-            tighten_root_row_cap(&mut exec, *row_cap)?;
-            Ok(JobPlan::Json {
-                exec,
-                columns,
-                row_cap: *row_cap,
-                group_bytes: plan.estimated_group_bytes(),
-            })
-        }
-        JobRequest::Parquet {
-            sql,
-            bucket,
-            prefix,
-            partition_by,
-            layout,
-            target_file_bytes,
-            target_row_group_rows,
-            ..
-        } => {
-            let mut sources = job_tables(&job.request, files)?;
-            let sql = export_sql(sql, &job.request.sources()[0].table);
-            // A top-k a JSON answer reads late is exported from the same two graphs. A
-            // partitioned export of a top-k is refused below, as one pass refuses it.
-            let format = export_format(*target_row_group_rows, !partition_by.is_empty(), &config);
-            let late = (partition_by.is_empty()).then_some(LateOutput::Parquet(format));
-            let next = next_graph(&sql, &mut sources, steps, batch_rows, &config, late)?;
-            let step = |exec, columns, group_bytes| JobPlan::StepParquet {
-                exec,
-                columns,
-                bucket: bucket.clone(),
-                prefix: prefix.clone(),
-                group_bytes,
-            };
-            let (planned, places) = match next {
-                Next::Subquery(exec, columns, group_bytes) => {
-                    return Ok(step(exec, columns, group_bytes))
-                }
-                // The pick carries the export's output plan, as the read-back does.
-                Next::Pick(exec, columns, group_bytes) => {
-                    let output = late_output_plan(bucket, prefix, layout);
-                    let exec = attach_output_plan(exec, output, OutputFinalizer::None)?;
-                    return Ok(step(exec, columns, group_bytes));
-                }
-                Next::ReadBack(exec, columns) => {
-                    let output = late_output_plan(bucket, prefix, layout);
-                    return Ok(JobPlan::Parquet {
-                        exec: attach_output_plan(exec, output, OutputFinalizer::None)?,
-                        columns,
-                        bucket: bucket.clone(),
-                        prefix: prefix.clone(),
-                        group_bytes: GroupBytes::NONE,
-                    });
-                }
-                Next::OneRow(..) => {
-                    return Err(WcolError::new(
-                        ErrorClass::Refused,
-                        "a SELECT without FROM has no Parquet export",
-                    ))
-                }
-                Next::Joined(..) => {
-                    return Err(WcolError::new(
-                        ErrorClass::Refused,
-                        "a JOIN's Parquet export",
-                    ))
-                }
-                Next::Query(planned, places) => {
-                    check_exported(&planned.1)?;
-                    (planned, places)
-                }
-            };
-            let files = sources.files(places.clone());
-            let bytes_per_row = 16u64.saturating_mul(files.leaves()?.len().max(1) as u64);
-            let estimated = estimate_output_bytes(files.rows(), 1_000_000, bytes_per_row);
-            let workers =
-                workers_for_target_file(estimated, *target_file_bytes, max_nodes as usize) as u32;
-            let mut config = PhysicalPlannerConfig {
-                max_nodes: sources.nodes(&places, workers.max(1), MAX_SCANS, config.cross_slot),
-                parquet: Some(format),
-                ..config
-            };
-            let place = |config: &PhysicalPlannerConfig| {
-                plan_logical_job(
-                    planned.clone(),
-                    files.clone(),
-                    config.max_nodes,
-                    batch_rows,
-                    config,
-                )
-            };
-            let mut placed = place(&config)?;
-            if !partition_by.is_empty() {
-                // `partitionBy` names output columns, which only the plan knows: plan once to
-                // learn them, then again with the sink told which ordinals split the files.
-                let names: Vec<String> = placed.2.iter().map(|col| col.name.clone()).collect();
-                config.partition_columns = job
-                    .request
-                    .bind_partition_by(&names)
-                    .map_err(|e| WcolError::new(ErrorClass::BadInput, e))?;
-                // A path holds a stored integer or text, not a typed column's printed value.
-                let typed = (config.partition_columns.iter())
-                    .filter_map(|&index| placed.2.get(index as usize))
-                    .find(|column| column.print != Print::Plain);
-                if let Some(typed) = typed {
-                    return Err(WcolError::new(
-                        ErrorClass::Refused,
-                        format!(
-                            "partitionBy {} is a DATE, TIME, TIMESTAMP, DECIMAL or UUID, which a path does not print",
-                            typed.name
-                        ),
-                    ));
-                }
-                placed = place(&config)?;
-            }
-            let (mut exec, plan, columns) = placed;
-            shift_sources(&mut exec, places.start)?;
-            let WcolPhysicalPlan::Scans(plan) = &plan else {
-                return Err("a Parquet export the footer answers".into());
-            };
-            let layout = if partition_by.is_empty() {
-                layout.clone().unwrap_or_else(|| {
-                    default_layout_for_parquet_job(&plan.shape, estimated, *target_file_bytes)
-                })
-            } else {
-                OutputLayout::Hive
-            };
-            let output = OutputPlan::parquet(bucket.clone(), prefix.clone(), layout.clone());
-            let finalizer = finalizer_for_single_file_layout(&exec, &layout);
-            let exec = attach_output_plan(exec, output, finalizer)?;
-            Ok(JobPlan::Parquet {
-                exec,
-                columns,
-                bucket: bucket.clone(),
-                prefix: prefix.clone(),
-                group_bytes: plan.estimated_group_bytes,
-            })
+            tighten_root_row_cap(&mut exec, row_cap)?;
+            Ok(answer(exec, columns, plan.estimated_group_bytes()))
         }
     }
+}
+
+/// The next graph of a Parquet export.
+fn plan_export(
+    host: &PlanRequest,
+    steps: &[&[u8]],
+    config: PhysicalPlannerConfig,
+) -> WcolResult<JobPlan> {
+    let request = &host.job.request;
+    let JobRequest::Parquet {
+        sql,
+        bucket,
+        prefix,
+        partition_by,
+        layout,
+        target_file_bytes,
+        target_row_group_rows,
+        ..
+    } = request
+    else {
+        return Err("only a Parquet job plans an export".into());
+    };
+    let batch_rows = host.batch_rows;
+    let mut sources = job_tables(request, &host.files)?;
+    let sql = export_sql(sql, &request.sources()[0].table);
+    // A top-k a JSON answer reads late is exported from the same two graphs. A
+    // partitioned export of a top-k is refused below, as one pass refuses it.
+    let format = export_format(*target_row_group_rows, !partition_by.is_empty(), &config);
+    let late = (partition_by.is_empty()).then_some(LateOutput::Parquet(format));
+    let step = |exec, columns, group_bytes| JobPlan::StepParquet {
+        exec,
+        columns,
+        bucket: bucket.clone(),
+        prefix: prefix.clone(),
+        group_bytes,
+    };
+    let export = |exec, columns, group_bytes| JobPlan::Parquet {
+        exec,
+        columns,
+        bucket: bucket.clone(),
+        prefix: prefix.clone(),
+        group_bytes,
+    };
+    let late_output = |exec| {
+        let output = late_output_plan(bucket, prefix, layout);
+        attach_output_plan(exec, output, OutputFinalizer::None)
+    };
+    let (planned, places) = match next_graph(&sql, &mut sources, steps, batch_rows, &config, late)?
+    {
+        Next::Subquery(exec, columns, group_bytes) => return Ok(step(exec, columns, group_bytes)),
+        // The pick carries the export's output plan, as the read-back does.
+        Next::Pick(exec, columns, group_bytes) => {
+            return Ok(step(late_output(exec)?, columns, group_bytes))
+        }
+        Next::ReadBack(exec, columns) => {
+            return Ok(export(late_output(exec)?, columns, GroupBytes::NONE))
+        }
+        Next::OneRow(..) => {
+            return Err(WcolError::new(
+                ErrorClass::Refused,
+                "a SELECT without FROM has no Parquet export",
+            ))
+        }
+        Next::Joined(..) => {
+            return Err(WcolError::new(
+                ErrorClass::Refused,
+                "a JOIN's Parquet export",
+            ))
+        }
+        Next::Query(planned, places) => (planned, places),
+    };
+    check_exported(&planned.1)?;
+    let files = sources.files(places.clone());
+    let bytes_per_row = 16u64.saturating_mul(files.leaves()?.len().max(1) as u64);
+    let estimated = estimate_output_bytes(files.rows(), 1_000_000, bytes_per_row);
+    let workers =
+        workers_for_target_file(estimated, *target_file_bytes, host.max_nodes as usize) as u32;
+    let mut config = PhysicalPlannerConfig {
+        max_nodes: sources.nodes(&places, workers.max(1), MAX_SCANS, config.cross_slot),
+        parquet: Some(format),
+        ..config
+    };
+    let place = |config: &PhysicalPlannerConfig| {
+        plan_logical_job(
+            planned.clone(),
+            files.clone(),
+            config.max_nodes,
+            batch_rows,
+            config,
+        )
+    };
+    let mut placed = place(&config)?;
+    if !partition_by.is_empty() {
+        // `partitionBy` names output columns, which only the plan knows: plan once to
+        // learn them, then again with the sink told which ordinals split the files.
+        config.partition_columns = partition_columns(request, &placed.2)?;
+        placed = place(&config)?;
+    }
+    let (mut exec, plan, columns) = placed;
+    shift_sources(&mut exec, places.start)?;
+    let WcolPhysicalPlan::Scans(plan) = &plan else {
+        return Err("a Parquet export the footer answers".into());
+    };
+    let layout = if partition_by.is_empty() {
+        layout.clone().unwrap_or_else(|| {
+            default_layout_for_parquet_job(&plan.shape, estimated, *target_file_bytes)
+        })
+    } else {
+        OutputLayout::Hive
+    };
+    let output = OutputPlan::parquet(bucket.clone(), prefix.clone(), layout.clone());
+    let finalizer = finalizer_for_single_file_layout(&exec, &layout);
+    let exec = attach_output_plan(exec, output, finalizer)?;
+    Ok(export(exec, columns, plan.estimated_group_bytes))
+}
+
+/// Which of an export's output `columns` its `partitionBy` splits the files by.
+fn partition_columns(request: &JobRequest, columns: &[ResultColumn]) -> WcolResult<Vec<u32>> {
+    let names: Vec<String> = columns.iter().map(|col| col.name.clone()).collect();
+    let split = request
+        .bind_partition_by(&names)
+        .map_err(|e| WcolError::new(ErrorClass::BadInput, e))?;
+    // A path holds a stored integer or text, not a typed column's printed value.
+    let typed = (split.iter())
+        .filter_map(|&index| columns.get(index as usize))
+        .find(|column| column.print != Print::Plain);
+    if let Some(typed) = typed {
+        return Err(WcolError::new(
+            ErrorClass::Refused,
+            format!(
+                "partitionBy {} is a DATE, TIME, TIMESTAMP, DECIMAL or UUID, which a path does not print",
+                typed.name
+            ),
+        ));
+    }
+    Ok(split)
 }
 
 /// An export's SQL. No SQL is the identity transform: every column, every row. The table's name
@@ -577,6 +575,30 @@ fn next_graph(
 fn late_output_plan(bucket: &str, prefix: &str, layout: &Option<OutputLayout>) -> OutputPlan {
     let layout = layout.clone().unwrap_or(OutputLayout::SingleFile);
     OutputPlan::parquet(bucket.to_string(), prefix.to_string(), layout)
+}
+
+/// Cut a model's graph down to its scans, each keeping its rows for k-means.
+#[cfg(feature = "kmeans")]
+fn keep_scans_resident(
+    exec: &mut ExecutionPlan,
+    kmeans: wcol_exec::kernels::kmeans::KMeansConfig,
+) -> Result<(), String> {
+    let ExecutionPlan::Graph {
+        tasks,
+        edges,
+        root_task_id,
+        ..
+    } = exec
+    else {
+        return Ok(());
+    };
+    tasks.retain(|task| !edges.iter().any(|edge| edge.to == task.id));
+    for task in tasks.iter_mut() {
+        keep_resident(&mut task.program, kmeans.clone())?;
+    }
+    edges.clear();
+    *root_task_id = tasks.first().ok_or("model has no resident tasks")?.id;
+    Ok(())
 }
 
 /// Make `program`, a scan of a model's rows, keep them for its k-means instead of sending them.

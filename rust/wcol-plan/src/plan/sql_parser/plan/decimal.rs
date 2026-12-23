@@ -3,7 +3,7 @@
 //! are exact there, such as `x * 0.5`, but `3 * 0.35` lies just short of 1.05, a tie. A jump of
 //! such a one is refused, never answered wrong. `CAST(x AS DOUBLE) * 0.35` is a DOUBLE in both.
 
-use super::{cast_to, expr_to_literal, number_text, Columns, PlanError};
+use super::{cast_to, expr_to_literal, function, number_text, Columns, PlanError};
 use crate::plan::sql_parser::{AggFn, BinOp, Expr};
 use wcol_exec::program::compute::{CastTo, Type};
 use wcol_predicate::Literal;
@@ -112,16 +112,22 @@ impl Columns<'_, '_> {
                 let values = branches.iter().map(|(_, value)| value);
                 self.greatest_kind(values.chain(otherwise.as_deref()))
             }
-            Expr::Call { name, args } => match &*name.0.to_ascii_lowercase() {
-                "coalesce" => self.greatest_kind(args),
-                "mod" => computed(self.greatest_kind(args)?),
-                "floor" | "nullif" => self.number_kind(args.first()?),
+            Expr::Call { name, args } => match (&*name.0.to_ascii_lowercase(), &args[..]) {
+                ("coalesce", args) => self.greatest_kind(args),
+                ("mod", args) => computed(self.greatest_kind(args)?),
+                ("floor" | "nullif", args) => self.number_kind(args.first()?),
                 // Of 0.125, the double nearest 0.13.
-                "round" => match self.number_kind(args.first()?)? {
+                ("round", args) => match self.number_kind(args.first()?)? {
                     Kind::Decimal => Some(Kind::Nearest),
                     kind => Some(kind),
                 },
-                _ => Some(Kind::Integer),
+                ("extract", [Expr::Str(field), _]) if field.eq_ignore_ascii_case("epoch") => {
+                    Some(Kind::Double)
+                }
+                (name, args) => match function::expression(name, args) {
+                    Some(expr) => self.number_kind(&expr),
+                    None => Some(Kind::Integer),
+                },
             },
             _ => match self.find(expr).and_then(|id| self.ty(id)) {
                 Some(Type::Float) => Some(Kind::Double),
@@ -225,6 +231,7 @@ mod tests {
             "n % 7",
             "n % 0.5",
             "x % 0.35",
+            "FLOOR(IFNULL(x, 0.35) * 0.35)",
         ] {
             assert_eq!(refusal(value), None, "{value}");
         }
@@ -235,6 +242,7 @@ mod tests {
             "CAST(0.35 AS BIGINT)",
             "n % 0.3",
             "MOD(n * 0.1, 2)",
+            "FLOOR(IFNULL(n * 0.35, 0) * 100)",
         ] {
             let refused = Some(PlanError::Unsupported(NOT_HELD));
             assert_eq!(refusal(value), refused, "{value}");

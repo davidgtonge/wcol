@@ -2,6 +2,7 @@
 //! syntax, which knows nothing of the table's columns. Each rewrite gives what the query asked,
 //! NULLs included, in a form the planner already runs: no rewrite adds work per row.
 
+use super::fold::{cast, joined};
 use super::fuse::names_key;
 use super::walk::visit_mut;
 use super::{
@@ -23,7 +24,7 @@ pub(super) enum Read<'s, 'a> {
     Join {
         sides: &'s [(Ident<'a>, Read<'s, 'a>); 2],
         kind: JoinKind,
-        on: &'s Expr<'a>,
+        on: Option<&'s Expr<'a>>,
     },
 }
 
@@ -288,7 +289,8 @@ pub(super) fn lower<'a, From>(
         // the WHERE, the right side's the ON, which a join that keeps unmatched rows applies
         // before it pairs them.
         Read::Join { sides, kind, on } => {
-            let mut filters = [where_, Some(lowered(on, Aliases::None)?)];
+            let on = on.map(|on| lowered(on, Aliases::None)).transpose()?;
+            let mut filters = [where_, on];
             let mut tables = [(Ident(""), Ident("")); 2];
             for (at, ((name, read), table)) in sides.iter().zip(&mut tables).enumerate() {
                 let side = match read {
@@ -308,7 +310,7 @@ pub(super) fn lower<'a, From>(
             let join = JoinReads {
                 kind: *kind,
                 sides: tables,
-                on: on.ok_or(PlanError::Invalid("a JOIN without its ON"))?,
+                on,
             };
             (Reads::Join(Box::new(join)), None, where_)
         }
@@ -402,11 +404,11 @@ fn lower_expr<'a>(expr: &Expr<'a>, names: Names<'_, 'a>) -> Result<Expr<'a>, Pla
         Ok(match link {
             Link::And(right) => Expr::And(left, lower(right)?),
             Link::Or(right) => Expr::Or(left, lower(right)?),
-            Link::Binary(op, right) => Expr::Binary {
-                op,
-                left,
-                right: lower(right)?,
-            },
+            Link::Binary(op, right) => {
+                let right = lower(right)?;
+                let text = (op == BinOp::Concat).then(|| joined(&left, &right));
+                (text.flatten()).unwrap_or(Expr::Binary { op, left, right })
+            }
         })
     })
 }
@@ -564,10 +566,7 @@ fn lower_term<'a>(expr: &Expr<'a>, names: Names<'_, 'a>) -> Result<Expr<'a>, Pla
             frame: window.frame,
             at_most: window.at_most,
         })),
-        Expr::Cast { expr, to } => Expr::Cast {
-            expr: boxed(expr)?,
-            to: *to,
-        },
+        Expr::Cast { expr, to } => cast(lower(expr)?, *to),
     })
 }
 

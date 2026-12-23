@@ -46,11 +46,10 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
          and \\p",
         &["F44f"],
     ),
-    ("LIKE with ESCAPE", &["F41"]),
     (
-        "text functions: regexp_extract, split_part, starts_with, contains, strpos, and \
-         regexp_replace with flags or a class the regex build leaves out",
-        &["E14", "E15", "E17", "E18", "F52", "F53", "F55"],
+        "text functions: regexp_extract, split_part, and regexp_replace with flags or a class \
+         the regex build leaves out",
+        &["E14", "E15", "E17", "E18"],
     ),
     (
         "date and time functions and literals",
@@ -68,7 +67,7 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
     ("approx_count_distinct of text", &["A25", "A25b", "A25d"]),
     (
         "a NULL selected, or a constant without FROM",
-        &["T12", "S19", "S255"],
+        &["T12", "S19", "S255", "J30"],
     ),
     (
         "boolean literals and columns in WHERE",
@@ -109,11 +108,6 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
         "randomized ClickBench queries with joins, or IN, EXISTS or scalar subqueries, \
          besides the above",
         &["Rb033"],
-    ),
-    (
-        "randomized ClickBench queries, Rc001 on, with a CROSS JOIN, or a JOIN beside another \
-         gap",
-        &["Rd048"],
     ),
     (
         "a CTE that holds the average of a DECIMAL, a DOUBLE of its integers, which no Parquet \

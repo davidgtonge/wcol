@@ -20,7 +20,9 @@ use super::inline::grouped;
 use super::lift::lift;
 use super::lower::same_name;
 use super::nest_join::nest_join;
+use super::one_row::one_row;
 use super::over_groups::expressions_apart;
+use super::plan::output_name;
 use super::ranks::ranks;
 use super::scalar::{extremes, groups_apart, scalars, sets_as_exists};
 use super::split::split;
@@ -64,6 +66,7 @@ fn rewrite<'a>(
     outer: &Ctes<'a>,
     names: &'a Names,
 ) -> Result<(), PlanError> {
+    one_row(query, outer, names)?;
     for apart in [split, lift, groups_apart] {
         if let Some(apart) = apart(query, names) {
             *query = apart;
@@ -149,9 +152,7 @@ fn join<'a>(query: &mut Written<'a>, ctes: &Ctes<'a>, names: &'a Names) {
         return;
     }
     let mut reader = query.clone();
-    for item in &mut reader.select {
-        item.alias = item.name();
-    }
+    keep_names(&mut reader.select, names);
     if key_join(&mut reader, join, ctes) || fused_join(&mut reader, join, ctes, names) {
         *query = reader;
     }
@@ -199,10 +200,8 @@ fn fused_join<'a>(
         let (l, r) = pair(&a, &b).or_else(|| pair(&b, &a))?;
         (l == r).then_some(l)
     };
-    let keys = conjuncts(join.on.clone())
-        .into_iter()
-        .map(equated)
-        .collect::<Option<Vec<_>>>();
+    let on = join.on.clone().map(conjuncts);
+    let keys = on.and_then(|on| on.into_iter().map(equated).collect::<Option<Vec<_>>>());
     let keyed = keys.is_some_and(|keys| covers(&keys, &left) && covers(&keys, &right));
     // What the reader may read: of a LEFT JOIN's right side, what is NULL where it has no row, and
     // its keys if it has one for each of the left's, but for a NULL key's.
@@ -562,11 +561,11 @@ fn exists_branch<'a>(
 /// An INNER JOIN of rows, not grouped, to a query unique on the one key it selects, rewritten as
 /// those rows kept by IN of that query, its key read as the rows'; whether it was one.
 fn key_join<'a>(query: &mut Written<'a>, join: &Join<'a>, ctes: &Ctes<'a>) -> bool {
-    let Expr::Compare {
+    let Some(Expr::Compare {
         op: CmpOp::Eq,
         left: a,
         right: b,
-    } = &join.on
+    }) = &join.on
     else {
         return false;
     };
@@ -722,6 +721,15 @@ pub(super) fn nests(expr: &Expr<'_>) -> bool {
         expr,
         Expr::Subquery(_) | Expr::InQuery { .. } | Expr::Exists { .. }
     )
+}
+
+/// Each item of `select` but a `*` under the name its column has as written, whatever its
+/// expression becomes.
+pub(super) fn keep_names<'a>(select: &mut [SelectItem<'a>], names: &'a Names) {
+    for item in select.iter_mut().filter(|item| item.expr != Expr::Star) {
+        let name = item.name();
+        item.alias = name.or_else(|| Some(names.add(output_name(&item.expr))));
+    }
 }
 
 /// `query` as a derived table, numbered as [`renumber`] numbers it.

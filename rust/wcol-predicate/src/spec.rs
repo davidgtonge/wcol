@@ -63,6 +63,19 @@ impl CmpOp {
             Self::GtEq => Self::Lt,
         }
     }
+
+    /// Whether the comparison holds of two values in this order.
+    #[inline]
+    pub fn holds(self, order: std::cmp::Ordering) -> bool {
+        match self {
+            Self::Eq => order.is_eq(),
+            Self::NotEq => order.is_ne(),
+            Self::Lt => order.is_lt(),
+            Self::LtEq => order.is_le(),
+            Self::Gt => order.is_gt(),
+            Self::GtEq => order.is_ge(),
+        }
+    }
 }
 
 /// A value: a predicate's literal, or a range split's bound. Integers stay exact, not rounded

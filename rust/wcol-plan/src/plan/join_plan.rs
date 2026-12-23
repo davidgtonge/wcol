@@ -325,7 +325,8 @@ fn split(
     let keys = keys(&joining, logical, on, kind);
     if keys.is_empty() {
         return Err(refused(
-            "a JOIN but on an equality of a column of each side",
+            "a JOIN but on an equality of a column of each side, or a CROSS JOIN but with one, or \
+             with a query of one row",
         ));
     }
     let Placed {

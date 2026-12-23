@@ -168,8 +168,8 @@ fn a_scope_left_is_forgotten_at_both_ends_and_may_return() {
     egress.push_end().unwrap();
     let wire = egress.drain_to_vec().unwrap();
     let mut dictionaries = 0;
-    crate::wcs_frame::feed(&mut Default::default(), &wire, |frame_type, _| {
-        dictionaries += usize::from(frame_type == FRAME_DICTIONARY);
+    crate::wcs_frame::feed(&mut Default::default(), &wire, |header, _| {
+        dictionaries += usize::from(header.frame_type == FRAME_DICTIONARY);
         Ok(())
     })
     .unwrap();
@@ -219,8 +219,8 @@ fn an_empty_dictionary_goes_as_a_frame_of_no_entries() {
     egress.push_end().unwrap();
     let mut dictionaries = 0;
     let wire = egress.drain_to_vec().unwrap();
-    crate::wcs_frame::feed(&mut Default::default(), &wire, |frame_type, _| {
-        dictionaries += usize::from(frame_type == FRAME_DICTIONARY);
+    crate::wcs_frame::feed(&mut Default::default(), &wire, |header, _| {
+        dictionaries += usize::from(header.frame_type == FRAME_DICTIONARY);
         Ok(())
     })
     .unwrap();
@@ -329,4 +329,84 @@ fn random_mixed_batches_round_trip() {
         assert_eq!(back.len(), 1);
         assert_same_batch(&batch, &back[0]);
     }
+}
+
+/// Two producers of the same scopes, their frames interleaved as they are passed on: each
+/// batch comes back with its own producer's entries, and the reader keeps one scope's
+/// dictionaries a source, none of a source that ended.
+#[test]
+fn interleaved_frames_passed_on_keep_each_source_s_dictionaries() {
+    let batch = |scope: u32, entries: &[&[u8]]| {
+        let mut batch = OwnedWcolBatch::empty();
+        batch.set_scope(scope);
+        batch.push_dict_id_column(0, vec![1, 0], vec![1; 2], dict_bytes(scope, 0, entries));
+        batch.set_row_count(2).unwrap();
+        batch
+    };
+    let sent = [
+        [
+            batch(0, &[b"a", b"b"]),
+            batch(0, &[b"a", b"b"]),
+            batch(1, &[b"c", b"d"]),
+        ],
+        [
+            batch(0, &[b"w", b"x"]),
+            batch(0, &[b"w", b"x"]),
+            batch(1, &[b"y", b"z"]),
+        ],
+    ];
+    let mut egresses = [RowBatchWcsEgress::new(), RowBatchWcsEgress::new()];
+    let mut forwards = [RowFrameForward::default(), RowFrameForward::default()];
+    let mut out = RowBatchWcsEgress::new();
+    let mut ingress = RowBatchWcsIngress::new();
+    let mut next_scope = 0;
+    let mut pass = |source: usize, wire: &[u8], out: &mut RowBatchWcsEgress| {
+        // Cut anywhere, as a slot may cut a frame.
+        for part in wire.chunks(37) {
+            let mut frames = Vec::new();
+            forwards[source]
+                .feed(part, source as u32, &mut next_scope, &mut frames)
+                .unwrap();
+            out.push_frames(frames).unwrap();
+        }
+        forwards[source].dictionary_bytes()
+    };
+    for (at, source) in (0..3).flat_map(|at| [(at, 0), (at, 1)]) {
+        let batch = &sent[source][at];
+        egresses[source].push_batch(batch.clone()).unwrap();
+        let wire = egresses[source].drain_to_vec().unwrap();
+        assert!(pass(source, &wire, &mut out) > 0);
+        ingress.feed(&out.drain_to_vec().unwrap()).unwrap();
+        let back = ingress.take_batches();
+        assert_eq!(back.len(), 1);
+        assert_eq!(dict_values(&back[0]), dict_values(batch));
+        assert!(ingress.dicts.len() <= 2, "one scope's a source");
+    }
+    for (source, left) in [(0, 1), (1, 0)] {
+        egresses[source].push_end().unwrap();
+        let wire = egresses[source].drain_to_vec().unwrap();
+        pass(source, &wire, &mut out);
+        ingress.feed(&out.drain_to_vec().unwrap()).unwrap();
+        assert_eq!(ingress.dicts.len(), left);
+        assert!(!ingress.stream_complete());
+    }
+    out.push_end().unwrap();
+    ingress.feed(&out.drain_to_vec().unwrap()).unwrap();
+    ingress.finish_feed().unwrap();
+}
+
+/// A producer lost before its END, or that goes on after it, fails where its frames pass on.
+#[test]
+fn frames_passed_on_must_end_whole() {
+    let mut egress = RowBatchWcsEgress::new();
+    egress.push_end().unwrap();
+    let wire = egress.drain_to_vec().unwrap();
+    let feed =
+        |forward: &mut RowFrameForward, wire: &[u8]| forward.feed(wire, 0, &mut 0, &mut Vec::new());
+    let mut forward = RowFrameForward::default();
+    let lost = forward.finish_feed().unwrap_err();
+    assert_eq!(lost.class(), ErrorClass::Retryable);
+    feed(&mut forward, &wire).unwrap();
+    forward.finish_feed().unwrap();
+    assert!(feed(&mut forward, &wire).is_err());
 }

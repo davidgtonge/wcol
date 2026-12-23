@@ -16,7 +16,8 @@ use crate::tasks::row_sink::SINK_BYTES;
 use crate::testutil::wcs_frames;
 use crate::testutil::{
     agg, assert_golden, catalog, drive_pool_growing, open_pool, run_pool, scan, scans, stream_of,
-    Query, SpillHost, BATCH_ROWS, GROUPS, INPUTS, PRICE, REGION, SLOT_BYTES, URL, USER,
+    Query, SpillHost, BATCH_ROWS, GROUPS, INPUTS, OUTPUT_SLOT_BYTES, PRICE, REGION, SLOT_BYTES,
+    URL, USER,
 };
 use crate::transport::port_budget::Slots;
 use crate::transport::stream_pool::StreamPoolSession;
@@ -1006,9 +1007,10 @@ fn a_finalisers_floor_is_its_input_and_its_slots() {
     }
 }
 
-/// `batches` as a scan's row output sends them.
+/// `batches` as a scan's row output sends them, each frame within an
+/// output slot.
 fn row_stream(batches: impl IntoIterator<Item = OwnedWcolBatch>) -> Vec<u8> {
-    let mut egress = RowBatchWcsEgress::new();
+    let mut egress = RowBatchWcsEgress::with_frame_bytes(OUTPUT_SLOT_BYTES as usize);
     for batch in batches {
         egress.push_batch(batch).unwrap();
     }
@@ -1252,6 +1254,7 @@ fn a_row_finaliser_asks_room_for_the_rows_its_sort_holds_and_fails_if_refused() 
             room: Room::new(0),
             spill: None,
             scopes: Scopes::default(),
+            next_scope: 0,
             copied: 0,
         };
         let (first, rest) = bytes.split_at(bytes.len() / 2);

@@ -14,11 +14,14 @@ use crate::projection::{
 };
 use crate::wcs;
 use crate::wcs::{
-    DATA_BATCH_PREFIX, FRAME_DATA_BATCH, FRAME_DICTIONARY, FRAME_END, MAX_WCS_PAYLOAD,
-    WCS_HEADER_BYTES,
+    DATA_BATCH_PREFIX, FRAME_DATA_BATCH, FRAME_DICTIONARY, FRAME_END, FRAME_SOURCE_END,
+    MAX_WCS_PAYLOAD, WCS_HEADER_BYTES,
 };
-use crate::wcs_frame::{self, Carry};
+use crate::wcs_frame::{self, Carry, Header};
 use crate::{DictRef, DictionaryValues, OwnedWcolBatch, WcolBatch, WcolColumn};
+
+mod forward;
+pub use forward::RowFrameForward;
 
 /// Work that has not been written yet, in frame order.
 enum Staged {
@@ -34,13 +37,19 @@ enum Staged {
         next_row: usize,
         partition: u32,
     },
+    /// Whole frames another stream's reader passed on ([`RowFrameForward`]).
+    Frames {
+        wire: Vec<u8>,
+        /// Where the next one starts.
+        at: usize,
+    },
     End {
         partition: u32,
     },
 }
 
 /// The next frame laid out, not yet written: its payload's length, and the row or entry its
-/// staged work stands at after it.
+/// staged work, or the byte its passed-on frames, stand at after it.
 #[derive(Clone, Copy)]
 struct Next {
     payload: usize,
@@ -155,6 +164,17 @@ impl RowBatchWcsEgress {
             next_row: 0,
             partition,
         });
+        self.lay_out_next()
+    }
+
+    /// Frames `RowFrameForward` passed on, to go as they are but for their sequence.
+    pub fn push_frames(&mut self, wire: Vec<u8>) -> WcolResult<()> {
+        if self.stream_ended {
+            return Err(WcolError::from("WCS stream already ended"));
+        }
+        if !wire.is_empty() {
+            self.staged.push_back(Staged::Frames { wire, at: 0 });
+        }
         self.lay_out_next()
     }
 
@@ -331,6 +351,16 @@ impl RowBatchWcsEgress {
             };
             self.next = Some(match stage {
                 Staged::End { .. } => Next { payload: 0, end: 0 },
+                Staged::Frames { wire, at } => {
+                    let header = passed_on(&wire[*at..])?;
+                    if header.payload > self.payload {
+                        return Err(WcolError::from("a passed-on frame larger than its slot"));
+                    }
+                    Next {
+                        payload: header.payload,
+                        end: at + header.whole(),
+                    }
+                }
                 Staged::Dictionary {
                     dictionary,
                     next_entry,
@@ -363,6 +393,12 @@ impl RowBatchWcsEgress {
         let (frame_type, partition, done) = match self.staged.front_mut() {
             None => return Err(WcolError::from("no staged work to write")),
             Some(Staged::End { partition }) => (FRAME_END, *partition, true),
+            Some(Staged::Frames { wire, at }) => {
+                let passed = passed_on(&wire[*at..])?;
+                payload.copy_from_slice(&wire[*at + WCS_HEADER_BYTES..next.end]);
+                *at = next.end;
+                (passed.frame_type, passed.partition, next.end == wire.len())
+            }
             Some(Staged::Dictionary {
                 dictionary,
                 next_entry,
@@ -420,6 +456,15 @@ impl RowBatchWcsEgress {
             self.write(next, &mut wire[at..])?;
         }
         Ok(wire)
+    }
+}
+
+/// The header of the frame that starts `wire`.
+fn passed_on(wire: &[u8]) -> WcolResult<Header> {
+    let header = wire.first_chunk().map(wcs_frame::read_header);
+    match header {
+        Some(Ok(header)) if wire.len() >= header.whole() => Ok(header),
+        _ => Err(WcolError::from("passed-on row frames that are not whole")),
     }
 }
 
@@ -513,12 +558,14 @@ pub struct RowBatchWcsIngress {
     pub rows_received: u64,
     pub batches_received: u64,
     batches: Vec<OwnedWcolBatch>,
-    /// The dictionaries of the scope the last rows were in, and of the next, whose frames
-    /// come before its rows. Rows in another scope forget the rest, as the sender does
-    /// (`RowBatchWcsEgress::scope`): a decoded batch holds its own, so none is needed again.
+    /// The dictionaries of the scope each source's last rows were in, and of its next, whose
+    /// frames come before its rows. A source's rows in another scope forget its last one's, as
+    /// the sender does (`RowBatchWcsEgress::scope`): a decoded batch holds its own, so none is
+    /// needed again.
     dicts: HashMap<(u32, u32), DictionaryValues>,
-    /// The scope of the last rows.
-    scope: Option<u32>,
+    /// The scope of the last rows of each source, by its frames' partition: one, unless a task
+    /// passed on several producers' frames ([`RowFrameForward`]), no two of a scope.
+    scopes: HashMap<u32, u32>,
 }
 
 impl Default for RowBatchWcsIngress {
@@ -536,7 +583,7 @@ impl RowBatchWcsIngress {
             batches_received: 0,
             batches: Vec::new(),
             dicts: HashMap::new(),
-            scope: None,
+            scopes: HashMap::new(),
         }
     }
 
@@ -573,23 +620,29 @@ impl RowBatchWcsIngress {
             batches_received,
             batches,
             dicts,
-            scope,
+            scopes,
         } = self;
-        wcs_frame::feed(carry, input, |frame_type, payload| {
+        wcs_frame::feed(carry, input, |header, payload| {
             if *stream_complete {
                 return Err(WcolError::from("WCS frame after END"));
             }
-            match frame_type {
+            match header.frame_type {
                 FRAME_DICTIONARY => apply_dictionary_payload(dicts, payload)?,
                 FRAME_DATA_BATCH => {
                     let batch = owned_batch_from_projection_body_with_dicts(payload, dicts)?;
-                    if *scope != Some(batch.dict_scope()) {
-                        *scope = Some(batch.dict_scope());
-                        dicts.retain(|&(dict_scope, _), _| dict_scope == batch.dict_scope());
+                    let scope = batch.dict_scope();
+                    let last = scopes.insert(header.partition, scope);
+                    if let Some(last) = last.filter(|last| *last != scope) {
+                        dicts.retain(|&(scope, _), _| scope != last);
                     }
                     *rows_received += batch.row_count() as u64;
                     *batches_received += 1;
                     batches.push(batch);
+                }
+                FRAME_SOURCE_END => {
+                    if let Some(last) = scopes.remove(&header.partition) {
+                        dicts.retain(|&(scope, _), _| scope != last);
+                    }
                 }
                 FRAME_END => *stream_complete = true,
                 other => {
@@ -603,19 +656,17 @@ impl RowBatchWcsIngress {
     /// Whether the stream has ended whole: its END frame, and nothing cut after it. One cut
     /// short is what a lost producer looks like from here.
     pub fn finish_feed(&self) -> WcolResult<()> {
-        if !self.stream_complete {
-            return Err(WcolError::new(
-                ErrorClass::Retryable,
-                "WCS stream ended without END frame",
-            ));
-        }
-        if !self.carry.is_empty() {
-            return Err(WcolError::new(
-                ErrorClass::Retryable,
-                "WCS stream ended mid-frame",
-            ));
-        }
-        Ok(())
+        ended_whole(self.stream_complete, &self.carry)
+    }
+}
+
+/// Whether a stream whose END frame has `ended` it, or not yet, stopped there, nothing cut after.
+fn ended_whole(ended: bool, carry: &Carry) -> WcolResult<()> {
+    let cut = |why| Err(WcolError::new(ErrorClass::Retryable, why));
+    match (ended, carry.is_empty()) {
+        (false, _) => cut("WCS stream ended without END frame"),
+        (true, false) => cut("WCS stream ended mid-frame"),
+        (true, true) => Ok(()),
     }
 }
 

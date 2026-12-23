@@ -171,8 +171,11 @@ if (which === "node") {
   // of their own: the default's and gzip's, plus ZSTD's measured cost with a fifth more room.
   // Measured then: default 1,520,239 / 568,852, zstd 1,624,326 / 604,299 (+104,087 / +35,447),
   // gzip 1,555,397 / 592,706, gzip,zstd 1,659,660 / 629,504.
+  //
+  // The default's gzip ceiling was raised to 655,000 with the user's approval on 2026-12-23, for
+  // scans that stop at a LIMIT and grow their page room: main measured 646,400 on CI before.
   const ceilings = {
-    "": [1_784_000, 647_000],
+    "": [1_784_000, 655_000],
     gzip: [1_829_000, 676_000],
     zstd: [1_912_000, 690_000],
     "gzip,zstd": [1_958_000, 719_000],

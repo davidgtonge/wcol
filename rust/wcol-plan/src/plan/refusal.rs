@@ -37,7 +37,7 @@ pub enum Unread {
 }
 
 /// A Parquet physical type's name, by its Thrift code.
-fn physical_name(code: i32) -> String {
+pub(crate) fn physical_name(code: i32) -> String {
     let name = match code {
         0 => "BOOLEAN",
         1 => "INT32",

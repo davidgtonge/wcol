@@ -670,6 +670,38 @@ mod tests {
     }
 
     #[test]
+    fn an_iceberg_output_is_an_append_and_nothing_else() {
+        let request = |output: &str| {
+            let body = format!(
+                r#"{{"sources": {{"t": {{"bucket": "output", "key": "t.parquet"}}}}, "output": {output}}}"#
+            );
+            parse_job_request(&body)
+        };
+        let table = r#""iceberg": {"catalog": "c", "namespace": "db", "table": "t"}"#;
+        let append = format!(r#"{{"format": "iceberg", {table}, "mode": "append"}}"#);
+        assert!(matches!(
+            request(&append).unwrap(),
+            JobRequest::Parquet {
+                to: ExportTo::Append(_),
+                ..
+            }
+        ));
+        for (more, why) in [
+            ("", "output.mode must be"),
+            (r#", "mode": "overwrite""#, "output.mode must be"),
+            (r#", "mode": "append", "prefix": "p/""#, "takes no prefix"),
+            (
+                r#", "mode": "append", "partitionBy": ["a"]"#,
+                "takes no partitionBy",
+            ),
+        ] {
+            let output = format!(r#"{{"format": "iceberg", {table}{more}}}"#);
+            let error = request(&output).unwrap_err();
+            assert!(error.contains(why), "{error}");
+        }
+    }
+
+    #[test]
     fn parquet_request_binds_the_output_alias() {
         let job = parse_job_request(hits()).unwrap();
         let fields = vec!["Day".into(), "UserID".into()];

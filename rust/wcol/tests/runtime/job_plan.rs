@@ -4017,7 +4017,10 @@ mod iceberg {
 #[test]
 fn an_iceberg_table_is_refused_without_its_feature() {
     let body = r#"{"sources": {"t": {"iceberg": {"catalog": "c", "namespace": "db", "table": "t"}}}, "sql": "SELECT COUNT(*) FROM t", "output": {"format": "json"}}"#;
-    let refused = job_sources(body).unwrap_err();
-    assert_eq!(refused.class(), ErrorClass::Refused);
-    assert!(refused.to_string().contains("iceberg feature"));
+    let append = r#"{"sources": {"t": {"bucket": "output", "key": "t.parquet"}}, "output": {"format": "iceberg", "iceberg": {"catalog": "c", "namespace": "db", "table": "t"}, "mode": "append"}}"#;
+    for body in [body, append] {
+        let refused = job_sources(body).unwrap_err();
+        assert_eq!(refused.class(), ErrorClass::Refused);
+        assert!(refused.to_string().contains("iceberg feature"));
+    }
 }

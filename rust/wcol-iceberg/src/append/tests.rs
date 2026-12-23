@@ -81,10 +81,7 @@ fn append(
     if let Some(first) = snapshot["first-row-id"].as_i64() {
         metadata["next-row-id"] = (first + snapshot["added-rows"].as_i64().unwrap()).into();
     }
-    metadata["snapshots"]
-        .as_array_mut()
-        .unwrap()
-        .push(snapshot);
+    metadata["snapshots"].as_array_mut().unwrap().push(snapshot);
     (manifest, list.file, request)
 }
 

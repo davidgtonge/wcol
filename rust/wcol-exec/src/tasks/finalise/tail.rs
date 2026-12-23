@@ -174,7 +174,7 @@ impl Tail {
                 }),
                 CoordinatorStep::Keep(_) => {
                     return Err(FinaliseError::tail(
-                        "only a merge's final values keep groups",
+                        "only final values keep groups, before any other step",
                     ));
                 }
                 CoordinatorStep::Parquet {

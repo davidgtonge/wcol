@@ -255,6 +255,19 @@ pub(super) fn group_state_bytes(aggregates: &[AggExpr]) -> u64 {
     ESTIMATED_GROUP_BYTES + sketches * wcol_aggregate::agg::REGISTERS as u64
 }
 
+/// Whether each of `partitions` holds many groups of `group_by`, at least
+/// [`GROUP_ONLY_DISTINCT_MIN_GROUPS`] on average, as far as the footer tells.
+pub(super) fn many_groups(
+    group_by: &[u32],
+    partitions: u32,
+    metadata: &ParquetMetadataCatalog,
+    source_rows: u64,
+) -> bool {
+    !group_by.iter().all(|key| few_valued_key(*key, metadata))
+        && estimated_distinct_groups(group_by, metadata, source_rows)
+            >= u64::from(partitions).saturating_mul(GROUP_ONLY_DISTINCT_MIN_GROUPS)
+}
+
 /// The hash exchange of an aggregate: its keys and partitions, at least two, or `None` for the
 /// gather plan. `shards`: the result is written as one Parquet shard per partition, so a
 /// partition must hold whole groups.
@@ -344,14 +357,9 @@ pub(super) fn hash_exchange_for(
     }
     // Few-valued keys (Q10/Q11 by MobilePhoneModel) keep the value in the keys: grouping
     // alone would put each large model's users on one reducer.
-    let many_groups = !agg
-        .group_by
-        .iter()
-        .all(|key| few_valued_key(*key, metadata))
-        && estimated_distinct_groups(&agg.group_by, metadata, source_rows)
-            >= u64::from(reducers).saturating_mul(GROUP_ONLY_DISTINCT_MIN_GROUPS);
-    let group_only =
-        keys.len() > agg.group_by.len() && !agg.group_by.is_empty() && (shards || many_groups);
+    let group_only = keys.len() > agg.group_by.len()
+        && !agg.group_by.is_empty()
+        && (shards || many_groups(&agg.group_by, reducers, metadata, source_rows));
     let keys = match keys.get(agg.group_by.len()) {
         Some(&value) if !group_only => HashKeys::GroupsAndValue(value),
         _ => HashKeys::Groups,

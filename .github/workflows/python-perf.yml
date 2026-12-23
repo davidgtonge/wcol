@@ -6,8 +6,8 @@ on:
 permissions:
   contents: read
 jobs:
-  profile:
-    name: profile (${{ matrix.runner }})
+  compare:
+    name: before and after (${{ matrix.runner }})
     strategy:
       fail-fast: false
       matrix:
@@ -22,36 +22,28 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.14"
-      - name: Build
+      - name: Build before and after
         run: |
-          python -m venv "$RUNNER_TEMP/env"
-          . "$RUNNER_TEMP/env/bin/activate"
-          pip install --quiet maturin==1.17.0 -r python/tests/requirements.txt
-          npm run build:python
+          for which in before after; do
+            [ $which = after ] && git apply python/bench/fix.patch
+            python -m venv "$RUNNER_TEMP/$which"
+            . "$RUNNER_TEMP/$which/bin/activate"
+            pip install --quiet maturin==1.17.0 -r python/tests/requirements.txt
+            export RUSTUP_TOOLCHAIN=$(cd rust && rustup show active-toolchain | cut -d' ' -f1)
+            (cd python && maturin build --release --locked --out "$RUNNER_TEMP/wheels-$which")
+            pip install --quiet --no-deps "$RUNNER_TEMP"/wheels-$which/*.whl
+            deactivate
+          done
+      - name: Python tests, after
+        run: |
+          . "$RUNNER_TEMP/after/bin/activate"
+          python -m pytest -q python/tests || echo "::error::python tests failed"
       - name: Data
         run: |
-          . "$RUNNER_TEMP/env/bin/activate"
-          python python/bench/compare.py data 10 "$RUNNER_TEMP/data"
+          "$RUNNER_TEMP/after/bin/python" python/bench/compare.py data 10 "$RUNNER_TEMP/data"
           cat "$RUNNER_TEMP"/data/*.parquet > /dev/null
-      - name: Stages
+      - name: Before and after
         run: |
-          . "$RUNNER_TEMP/env/bin/activate"
-          lscpu | grep 'Model name'
-          python python/bench/stages.py "$RUNNER_TEMP/data/hits.parquet"
-      - name: Profile
-        run: |
-          . "$RUNNER_TEMP/env/bin/activate"
-          sudo apt-get update -q >/dev/null; sudo apt-get install -yq linux-tools-common "linux-tools-$(uname -r)" >/dev/null
-          sudo sysctl -q kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0
-          cat > load.py <<'P'
-          import sys, time, wcol, polars
-          end = time.time() + 8
-          while time.time() < end:
-              polars.DataFrame(wcol.query({"hits": sys.argv[1]}, "SELECT UserID, EventTime, RegionID, ResolutionWidth FROM hits", threads=4))
-          P
-          perf record -q -e cpu-clock -F 999 --call-graph fp -o perf.data python load.py "$RUNNER_TEMP/data/hits.parquet"
-          perf report -i perf.data --no-children --stdio -g none --percent-limit 1 2>/dev/null | grep -v '^#' | head -40
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: perf-${{ matrix.runner }}
-          path: perf.data
+          set -o pipefail; lscpu | grep 'Model name'
+          cd "$RUNNER_TEMP"
+          "$RUNNER_TEMP/after/bin/python" "$GITHUB_WORKSPACE/python/bench/ab.py" "$RUNNER_TEMP/before/bin/python" "$RUNNER_TEMP/after/bin/python" "$RUNNER_TEMP/data/hits.parquet" 5 | tee -a "$GITHUB_STEP_SUMMARY"

@@ -1,7 +1,2 @@
 main origin/main
-threads origin/main origin/threads-for-work
-plan origin/main origin/plan-row-groups-in-place
-limit origin/main origin/limit-stops-early
-late origin/main origin/limit-reads-late
-pages origin/main origin/limit-stops-early origin/pages-ask-for-room
 all origin/main origin/limit-stops-early origin/threads-for-work origin/plan-row-groups-in-place origin/limit-reads-late origin/pages-ask-for-room

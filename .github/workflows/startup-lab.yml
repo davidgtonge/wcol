@@ -46,7 +46,9 @@ jobs:
       - name: Build
         run: |
           # From the tree's own rust/, whose .cargo/config.toml sets the CPU that x86-64 builds need.
-          build() { (cd "$1/rust" && cargo build --release -p wcol --features native --bin native_run --target-dir "$GITHUB_WORKSPACE/rust/target") && cp rust/target/release/native_run "$LAB/bins/$2"; }
+          # Touched first: the trees share a target, and cargo takes a file older than its last build,
+          # another tree's, for unchanged.
+          build() { find "$1/rust" -name '*.rs' -exec touch {} + ; (cd "$1/rust" && cargo build --release -p wcol --features native --bin native_run --target-dir "$GITHUB_WORKSPACE/rust/target") && cp rust/target/release/native_run "$LAB/bins/$2"; }
           for name in $(cut -d' ' -f1 scripts/startup-lab/refs); do
             scripts/startup-lab/checkout.sh "$name" "$LAB/src-$name"
             build "$LAB/src-$name" "$name"

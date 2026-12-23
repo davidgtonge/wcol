@@ -66,13 +66,18 @@ Runs:
 - `INNER`, `LEFT`, `RIGHT`, `FULL`, `SEMI` and `ANTI JOIN … ON`, several in one query: native only. `ON` needs an equality of the two sides, and may add conditions with `AND`.
 - `INNER` and `LEFT JOIN` everywhere, where both sides group one table by the join's keys, or an inner join's one side selects only the one column it groups by.
 - `CROSS JOIN` with a query of one row, or (native only) with an equality of the two sides in `WHERE`.
+- Tables separated by commas, `FROM a, b WHERE a.k = b.k`: each comma is a `CROSS JOIN`, which binds less than a `JOIN`.
+
+A column needs no table's name where one table alone has it. One that two tables have is refused. In a subquery, a column its own tables lack is the outer query's.
+
+Inner joins of three or more tables run in the order that is estimated, from the files' footers, to make the fewest rows, however they are written.
 
 Refused:
 
 - `ON` with no equality, or with it inside an `OR`: every pair of rows would have to be compared.
 - An equality of floats or of two types between the sides.
-- `USING`, `NATURAL`, `ASOF`, `POSITIONAL` and `LATERAL` joins, and tables separated by commas.
-- `SELECT *` of a join. In a `SEMI` or `ANTI JOIN`, name each column with its table.
+- `USING`, `NATURAL`, `ASOF`, `POSITIONAL` and `LATERAL` joins.
+- `SELECT *` of a join.
 - `VALUES`, `UNNEST`, `PIVOT`, `USING SAMPLE`, table functions, and a table's name in another case.
 
 ### Set operations, `WITH` and nested queries

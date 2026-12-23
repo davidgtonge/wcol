@@ -12,8 +12,8 @@ ClickBench has a language model write new queries over its data, so that no engi
 
 ## 2. Join several tables
 
-- **Today:** a query reads several tables, each of one or more files. The native host joins them in memory: `INNER`, `LEFT`, `RIGHT`, `FULL`, `SEMI` and `ANTI`, several in a query. Cloudflare and the browser run only a few forms.
-- **Next:** take TPC-H as it is written: tables separated by commas, columns named without their table, and the best join order. Then let a join spill to disk when memory is short, and run the same joins on Cloudflare and in the browser.
+- **Today:** a query reads several tables, each of one or more files. The native host joins them in memory: `INNER`, `LEFT`, `RIGHT`, `FULL`, `SEMI` and `ANTI`, several in a query, inner ones in the order it estimates is best. Cloudflare and the browser run only a few forms.
+- **Next:** run all of TPC-H: arithmetic on DECIMAL columns, equalities inside an `OR`, and the subqueries still refused. Then let a join spill to disk when memory is short, and run the same joins on Cloudflare and in the browser.
 - **Done when:** the 22 queries of TPC-H give the right answers on all three.
 
 ## 3. Test on more data

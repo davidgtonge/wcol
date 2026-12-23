@@ -175,7 +175,7 @@ fn plan_steps(
             use crate::plan::physical_plan::Shape;
             let sources = job_tables(request, footers)?;
             let names = Names::default();
-            let written = parse_sql(query_sql, &names)?;
+            let written = parse_sql(query_sql, &sources.shapes(), &names)?;
             let (query, items) = inline(&written, &[]).map_err(sql_error)?;
             let objects = sources.objects(sources.read(one_table(&query)?)?);
             let planned = plan_inlined(query, &items, same_schema(&objects)?, &[])
@@ -466,7 +466,7 @@ fn next_graph(
     late: Option<LateOutput>,
 ) -> WcolResult<Next> {
     let names = Names::default();
-    let written = parse_sql(sql, &names)?;
+    let written = parse_sql(sql, &sources.shapes(), &names)?;
     let answered = answer_subqueries(written, sources, steps, batch_rows, config)?;
     let (written, answers, steps) = match answered {
         Answered::All(written, answers, steps) => (written, answers, steps),

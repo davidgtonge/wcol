@@ -559,7 +559,13 @@ fn plans_no_set_operation_as_written() {
         panic!("{sql} reads {:?}", joined.from);
     };
     assert_eq!((join.kind, join.sides), (JoinKind::Inner, sides));
-    assert!(parse_sql_v0("SELECT COUNT(*) FROM hits, users").is_err());
+    // A comma is a CROSS JOIN, which binds less than a JOIN.
+    let listed = parse_sql_v0("SELECT 1 FROM a, b JOIN c ON b.k = c.k").unwrap();
+    let Source::Join(join) = &listed.from.source else {
+        panic!("tables listed by commas are joined");
+    };
+    assert!(join.kind == JoinKind::Inner && join.on.is_none());
+    assert!(matches!(join.right.source, Source::Join(_)));
 }
 
 /// A LEFT, SEMI or ANTI JOIN keeps its kind. A merged side's own filter applies where the join
@@ -1025,7 +1031,6 @@ fn parse_joins() {
         ("SELECT x FROM t ASOF JOIN u ON t.k >= u.k", "ASOF JOIN"),
         ("SELECT x FROM t POSITIONAL JOIN u", "POSITIONAL JOIN"),
         ("SELECT x FROM t JOIN u USING (k)", "USING"),
-        ("SELECT x FROM t, u WHERE t.k = u.k", "commas"),
     ] {
         let err = parse_sql_v0(sql).unwrap_err();
         assert!(err.msg.contains(refusal), "{sql}: {}", err.msg);

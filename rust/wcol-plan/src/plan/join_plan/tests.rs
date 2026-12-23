@@ -29,7 +29,7 @@ fn plan_on(
     cross_slot: CrossSlot,
 ) -> WcolResult<ExecutionPlan> {
     let names = Names::default();
-    let written = parse_sql(sql, &names).unwrap();
+    let written = parse_sql(sql, &[], &names).unwrap();
     let (query, written) = inline(&written, &[]).unwrap();
     let mut sources = Sources::default();
     sources.add_own("hits", vec!["hits".into()], vec![Arc::new(footer)]);
@@ -134,7 +134,7 @@ fn a_step_writes_no_more_files_than_a_side_has_scans() {
         max_nodes: 128,
         ..PhysicalPlannerConfig::default()
     };
-    let written = parse_sql(sql, &names).unwrap();
+    let written = parse_sql(sql, &[], &names).unwrap();
     let step = answer_subqueries(written, &mut sources, &[], 8192, &config).unwrap();
     let Answered::Next(ExecutionPlan::Graph { tasks, .. }, ..) = step else {
         panic!("the derived table is a step");

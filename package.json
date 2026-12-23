@@ -34,13 +34,13 @@
     "build:site": "tsx site/build.ts"
   },
   "devDependencies": {
-    "@duckdb/node-api": "^1.5.3-r.3",
-    "@types/node": "^25.1.0",
-    "esbuild": "^0.25.1",
+    "@duckdb/node-api": "^2.0.0-r.1",
+    "@types/node": "^26.6.12",
+    "esbuild": "^0.28.2",
     "marked": "^18.4.4",
     "miniflare": "^5.20261217.1",
-    "tsx": "^4.21.0",
-    "typescript": "^5.9.3",
+    "tsx": "^4.23.16",
+    "typescript": "^7.1.2",
     "wrangler": "^4.177.0"
   }
 }

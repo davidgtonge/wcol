@@ -9,7 +9,7 @@ wcol hits_subset_500k.parquet \
 {"columns":["RegionID","n"],"rows":[[229,235008],[2,89540],[1,21015]]}
 ```
 
-`wcol` reads Parquet files, answers one query, and stops. It never changes a file. These examples use the sample file from the [install](install.md) page.
+`wcol` reads Parquet files, answers one query, and stops. It never changes a file. It prints the answer, or [writes it to Parquet files](transform.md#on-your-machine). These examples use the sample file from the [install](install.md) page.
 
 In the query, the file is a table called `hits`. Use `--table` to give it a better name:
 
@@ -44,6 +44,10 @@ Options come before or after the file and the query, which are always in that or
 | `--types COLUMN=TYPE,…` | the file's own types | Reads whole numbers [as dates or times](#dates-kept-as-numbers). With `--source`, these are columns of the table that `--table` names |
 | `--row-cap N` | 100,000 | The most rows to print. `0` prints them all |
 | `--memory BYTES` | most of the machine's memory | [The memory budget](#memory-and-threads), in bytes |
+| `--output FILE` or `FOLDER/` | the answer is printed | [Writes the answer](transform.md#on-your-machine) as a Parquet file, or a folder of them. It replaces nothing |
+| `--partition-by COLUMN,…` | all rows together | With `--output`, [a folder for each value](transform.md#a-folder-for-each-value) |
+| `--target-file-bytes N` | a file for each task that writes | With `--output FOLDER/`, the size of file to aim for |
+| `--target-row-group-rows N` | 122,880 | With `--output`, the most rows of a [row group](transform.md#what-is-in-a-file) |
 | `--threads N` | one a core | How many threads work on the query |
 | `--share N` | 1 | How many copies of `wcol` run at once. Each then takes its share of the memory and threads |
 | `--nodes N` | one a thread, up to 128 | The most scans to split the file between. There is rarely a reason to set it |
@@ -120,7 +124,7 @@ Temporary files go to the folder that `TMPDIR` names, or `/tmp`.
 
 ## Errors
 
-`wcol` exits with 0 when it has printed the answer. For any problem it exits with 1, prints nothing to standard output, and says what is wrong on standard error:
+`wcol` exits with 0 when it has printed or written the answer. For any problem it exits with 1, prints nothing to standard output, and says what is wrong on standard error:
 
 ```sh
 wcol hits_subset_500k.parquet "SELECT Region FROM hits"
@@ -133,6 +137,7 @@ unknown column
 | Message | What to do |
 |---|---|
 | `usage: wcol <file.parquet> …` | The file or the query is missing, or an option is misspelled |
+| `…: exists, and an export replaces nothing` | Give `--output` another name, or delete what is there |
 | `not a Parquet file` | Check the path. WCOL reads only Parquet |
 | `unknown column` | Check the name. Case does not matter |
 | `FROM … is not a table in sources` | Call the table `hits`, or name it with `--table` or `--source` |

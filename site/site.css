@@ -82,6 +82,27 @@ table { width: 100%; border-collapse: collapse; font: 0.9rem/1.45 var(--sans); f
 th, td { padding: 0.45rem 0.75rem 0.45rem 0; border-bottom: 1px solid var(--line); text-align: left; vertical-align: top; }
 th { color: var(--muted); font-weight: 600; }
 
+/* What each host runs: a mark and a word a cell, with the hosts in sight as it scrolls. */
+.features { table-layout: fixed; margin: 0 0 1rem; }
+.features thead > tr > * { position: sticky; top: 0; background: var(--bg); }
+.features thead td { width: 40%; }
+.features [scope="rowgroup"] { padding-top: 1.4rem; color: var(--ink); font-size: 1rem; }
+.features [scope="row"] { color: var(--ink); font-weight: 400; }
+.features small { display: block; color: var(--muted); font-size: min(1em, 0.8rem); }
+.features :is(.yes, .soon, .no)::before { display: inline-block; width: 1.25em; font-weight: 700; }
+.features .yes { color: var(--ok); }
+.features .yes::before { content: "✓" / ""; }
+.features .soon { color: var(--warn); }
+.features .soon::before { content: "○" / ""; }
+.features .no { color: var(--muted); }
+.features .no::before { content: "✕" / ""; }
+@media (max-width: 40rem) {
+  .features { font-size: 0.75rem; }
+  .features :is(th, td) { padding-right: 0.4rem; }
+  .features thead td { width: 42%; }
+  .features :is(.yes, .soon, .no)::before { display: block; }
+}
+
 figure { margin: 1.5rem 0; }
 figcaption { color: var(--muted); font-size: 0.9rem; margin-top: 0.5rem; }
 .query { display: block; width: 100%; max-width: 27rem; margin: 0 auto; }

@@ -4,7 +4,7 @@ import path from "node:path";
 import { test } from "node:test";
 import { benchmarks } from "../site/benchmarks.ts";
 import { home } from "../site/home.ts";
-import { page, playground } from "../site/pages.ts";
+import { docs, page, playground } from "../site/pages.ts";
 import { latestRun, readGrid } from "../site/results.ts";
 import { ROOT } from "../scripts/harness.ts";
 
@@ -28,6 +28,13 @@ test("theme.css alone names colours, each for light and for dark", () => {
     assert.doesNotMatch(read(file), COLOUR, file);
     if (file !== "site/theme.js") assert.doesNotMatch(read(file), /prefers-color-scheme/, file);
   }
+});
+
+test("the home page's links to the Docs page lead to its headings", () => {
+  const results = path.join(ROOT, "docs/results");
+  const links = [...home(latestRun(results), readGrid(path.join(results, "scaling-grid.csv"))).matchAll(/"\/docs\/#([^"]+)"/g)].map((match) => match[1]!);
+  assert.ok(links.includes("features"));
+  for (const id of links) assert.match(docs(), new RegExp(`<h2 id="${id}"`));
 });
 
 test("the contents and the links from elsewhere lead to headings of the Benchmarks page", () => {

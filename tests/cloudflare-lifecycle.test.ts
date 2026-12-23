@@ -88,6 +88,29 @@ function edgeStream(chunks: number) {
   return { stream, seen };
 }
 
+/** A node on which a task of a job's step 0 is about to end: its output, and the work that ends it there. */
+async function endingNode() {
+  const work: Promise<unknown>[] = [];
+  const waitUntil = (promise: Promise<unknown>) => void work.push(promise);
+  const storage = { setAlarm: async () => undefined, deleteAlarm: async () => undefined };
+  const node = new WcolNode({ id: "node", storage, waitUntil } as unknown as DurableObjectState, {} as never);
+  // A task with no program ends as soon as it is prepared.
+  const empty = { taskId: 1, slot: 1, program: new Uint8Array(), sources: [], expectedScans: 1 };
+  const { body } = await node.prepareReducer({ jobId: "job", executionAttempt: 1, step: 0, deployId: "", heartbeatMs: 1_000, ...empty });
+  return { node, output: new Response(body).arrayBuffer(), ended: Promise.all(work) };
+}
+
+describe("a reducer that ends", () => {
+  it("takes its seal at any moment of its end", async () => {
+    for (let ticks = 0; ticks < 20; ticks++) {
+      const { node, output } = await endingNode();
+      await output;
+      for (let tick = 0; tick < ticks; tick++) await null;
+      await node.sealReducer({ jobId: "job", executionAttempt: 1, step: 0 });
+    }
+  });
+});
+
 describe("refused scan edges", () => {
   it("are read to their end, not cancelled: a cancelled RPC stream leaves the call open", async () => {
     const { stream, seen } = edgeStream(3);
@@ -126,13 +149,10 @@ describe("refused scan edges", () => {
   });
 
   it("are refused by a node their step ended on, and wait on it for a later step's reducer", { timeout: 10_000 }, async () => {
-    const storage = { setAlarm: async () => undefined, deleteAlarm: async () => undefined };
-    const node = new WcolNode({ id: "node", storage, waitUntil: () => undefined } as unknown as DurableObjectState, {} as never);
+    const { node, ended } = await endingNode();
+    // Its body ends first; the node has ended the step once this work is done.
+    await ended;
     const attempt = { jobId: "job", executionAttempt: 1 };
-    // A task with no program ends as soon as it is prepared.
-    const empty = { taskId: 1, slot: 1, program: new Uint8Array(), sources: [], expectedScans: 1 };
-    const { body } = await node.prepareReducer({ ...attempt, step: 0, deployId: "", heartbeatMs: 1_000, ...empty });
-    assert.equal((await new Response(body).arrayBuffer()).byteLength, 0);
     const sendEdge = (step: number) =>
       node.acceptScanEdge({ ...attempt, step, scanTaskId: 0, scanIndex: 0, partition: 0, stream: edgeStream(1).stream });
     await assert.rejects(sendEdge(0), /not the active node session/);

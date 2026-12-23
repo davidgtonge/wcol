@@ -156,6 +156,35 @@ fn node_shares_give_every_object_a_node_and_the_rest_by_weight() {
     assert_eq!(node_shares(&[0, 0], 3).iter().sum::<usize>(), 3);
 }
 
+/// Tables of objects of these row groups, each row group of about 1.5 MB but an object's of one,
+/// which has a twentieth, as a file of 5,000 rows beside row groups of 100,000.
+#[test]
+fn a_large_object_beside_a_few_small_ones_is_split_across_their_nodes() {
+    let shares = |row_groups: &[usize], nodes: usize| {
+        let weight = |&count: &usize| if count == 1 { 74_500 } else { 1_490_000 };
+        let weights: Vec<u64> = (row_groups.iter())
+            .flat_map(|count| vec![weight(count); *count])
+            .collect();
+        let ends = row_groups.iter().scan(0, |end, count| {
+            *end += count;
+            Some(*end - count..*end)
+        });
+        object_shares(&weights, &ends.collect::<Vec<_>>(), nodes)
+    };
+    // One node of four would read all but 0.1% of the table, and nine of 48 would.
+    assert_eq!(shares(&[1, 500, 1, 1], 4), None);
+    assert_eq!(shares(&[&[1; 19][..], &[500], &[1; 20]].concat(), 48), None);
+    // Objects not far from one size keep their nodes.
+    assert_eq!(shares(&[100, 200, 400], 4), Some(vec![1, 1, 2]));
+    assert_eq!(shares(&[10; 100], 100), Some(vec![1; 100]));
+    assert!(shares(&[10; 100], 128).is_some());
+    // So does a table of one object, however few its units.
+    assert_eq!(shares(&[500], 4), Some(vec![4]));
+    assert_eq!(shares(&[3], 48), Some(vec![48]));
+    // More objects than nodes share them.
+    assert_eq!(shares(&[10; 100], 4), None);
+}
+
 #[test]
 fn a_scan_node_reads_one_object_of_a_split_table_while_there_are_enough() {
     let logical = scan(vec![0]);

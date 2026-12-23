@@ -2,6 +2,7 @@
 
 use super::*;
 use std::collections::BTreeSet;
+use std::ops::Range;
 use std::sync::Arc;
 
 use wcol_exec::program::types::CLAIM_SOURCE;
@@ -290,9 +291,8 @@ pub(super) fn object_count(units: &[Unit]) -> usize {
     objects.len()
 }
 
-/// Each object gets its own nodes (at least one; the rest in proportion to its weight),
-/// and its units are split across those nodes as one object's would be. A table of more objects
-/// than nodes is split as if it were one object: a node's units may then be of several.
+/// Each object gets its own nodes, and its units are split across them ([`object_shares`]); or the
+/// table is split as if it were one object, and a node's units may then be of several.
 pub(super) fn place(units: &mut [Unit], nodes: &[NodeId]) {
     units.sort_by(|left, right| {
         left.source
@@ -300,30 +300,54 @@ pub(super) fn place(units: &mut [Unit], nodes: &[NodeId]) {
             .then(left.origin.cmp(&right.origin))
             .then(left.row_group.cmp(&right.row_group))
     });
-    let mut runs: Vec<std::ops::Range<usize>> = Vec::new();
+    let mut objects: Vec<Range<usize>> = Vec::new();
     for (index, unit) in units.iter().enumerate() {
-        match runs.last_mut() {
+        match objects.last_mut() {
             Some(run) if units[run.start].source == unit.source => run.end = index + 1,
-            _ => runs.push(index..index + 1),
+            _ => objects.push(index..index + 1),
         }
     }
-    if runs.len() > nodes.len() {
-        runs = std::iter::once(0..units.len()).collect();
-    }
-    let weight = |run: &std::ops::Range<usize>| {
-        units[run.clone()]
-            .iter()
-            .fold(0u64, |sum, unit| sum.saturating_add(unit.weight))
+    let weights: Vec<u64> = units.iter().map(|unit| unit.weight).collect();
+    let runs = match object_shares(&weights, &objects, nodes.len()) {
+        Some(shares) => objects.into_iter().zip(shares).collect(),
+        None => vec![(0..units.len(), nodes.len())],
     };
-    let shares = node_shares(&runs.iter().map(weight).collect::<Vec<_>>(), nodes.len());
     let mut base = 0;
-    for (run, share) in runs.into_iter().zip(shares) {
-        let weights: Vec<u64> = units[run.clone()].iter().map(|unit| unit.weight).collect();
-        for (unit, slot) in units[run].iter_mut().zip(assign(&weights, share)) {
+    for (run, share) in runs {
+        let slots = assign(&weights[run.clone()], share);
+        for (unit, slot) in units[run].iter_mut().zip(slots) {
             unit.node = nodes[base + slot];
         }
         base += share;
     }
+}
+
+/// How many of `nodes` each of `objects`, runs of the units' `weights`, has to itself. None where
+/// there are more objects than nodes, or where one node would read far more than if the table were
+/// split as one object: a large object beside a few small ones.
+pub(super) fn object_shares(
+    weights: &[u64],
+    objects: &[Range<usize>],
+    nodes: usize,
+) -> Option<Vec<usize>> {
+    if objects.len() > nodes {
+        return None;
+    }
+    let totals: Vec<u64> = (objects.iter())
+        .map(|run| {
+            weights[run.clone()]
+                .iter()
+                .copied()
+                .fold(0, u64::saturating_add)
+        })
+        .collect();
+    let shares = node_shares(&totals, nodes);
+    let per_node = totals.iter().zip(&shares);
+    let largest = per_node.map(|(&total, &share)| total.div_ceil(share as u64));
+    // Under three quarters, as objects of about one size keep their nodes: scans of one object take
+    // units from each other as they run, and those of several cannot.
+    let split = u128::from(smallest_cap(weights, nodes)) * 4;
+    (split >= u128::from(largest.max().unwrap_or(0)) * 3).then_some(shares)
 }
 
 /// `nodes` split across objects of these weights: one each, the rest by largest remainder.
@@ -368,6 +392,11 @@ pub(super) fn assign(weights: &[u64], node_count: usize) -> Vec<usize> {
     if node_count <= 1 {
         return vec![0; weights.len()];
     }
+    greedy_slots(weights, smallest_cap(weights, node_count), node_count)
+}
+
+/// The largest node load of the contiguous partition that minimises it.
+fn smallest_cap(weights: &[u64], node_count: usize) -> u64 {
     let total: u64 = weights
         .iter()
         .fold(0, |sum, weight| sum.saturating_add(*weight));
@@ -381,7 +410,7 @@ pub(super) fn assign(weights: &[u64], node_count: usize) -> Vec<usize> {
             lo = mid + 1;
         }
     }
-    greedy_slots(weights, lo, node_count)
+    lo
 }
 
 pub(super) fn nodes_for_cap(weights: &[u64], cap: u64) -> usize {

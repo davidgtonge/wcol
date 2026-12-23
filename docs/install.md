@@ -95,4 +95,4 @@ cargo install --git https://github.com/davidgtonge/wcol --locked wcol
 - Add `--features gzip` to read Parquet files compressed with GZIP.
 - Add `--tag` and a version to build [a release](https://github.com/davidgtonge/wcol/releases) instead.
 
-To work on WCOL itself, see [build and test](../README.md#build-and-test).
+To work on WCOL itself, see [build and test](../CONTRIBUTING.md#build-and-test).

@@ -244,7 +244,7 @@ export type NodeRunHooks = {
   onActivity?: () => void;
   /** Told the task's failure when it happens, before the clean-up and records that wait on R2. */
   onFailure?: (error: unknown) => void;
-  /** False once a newer execution owns the node. Wasm and ingress stay with that owner. */
+  /** False once a newer execution owns the node. Its Wasm stays with that owner. */
   ownsSession?: () => boolean;
   /** Fires when the node releases this execution (abort, lease expiry, failure). */
   signal?: AbortSignal;

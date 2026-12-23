@@ -18,11 +18,13 @@ export function destinationForPort<T extends { partition: number }>(destinations
   return dest;
 }
 
-async function acceptHashPartition(
+/** Send one partition's stream, a scan's or a join's, to the task that takes it. */
+export async function acceptHashPartition(
   env: GraphTaskEnv,
   params: {
     jobId: string;
     executionAttempt: number;
+    step: number | undefined;
     scanTaskId: number;
     scanIndex: number;
     dest: { slot: number };
@@ -35,6 +37,7 @@ async function acceptHashPartition(
   await stub.acceptScanEdge({
     jobId: params.jobId,
     executionAttempt: params.executionAttempt,
+    step: params.step,
     scanTaskId: params.scanTaskId,
     scanIndex: params.scanIndex,
     partition: params.partition,
@@ -65,6 +68,7 @@ export async function runTaskOnNode(options: RunTaskOnNodeOptions): Promise<RunT
     return acceptHashPartition(env, {
       jobId: params.jobId,
       executionAttempt: params.executionAttempt,
+      step: params.step,
       scanTaskId: params.taskId,
       scanIndex: params.hashScanIndex ?? 0,
       dest,

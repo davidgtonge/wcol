@@ -1,5 +1,6 @@
 /** The demo page: a source, a SQL box, and the answer with its timing. */
 
+import { bytesText, errorText, msText, tableRows } from "./answer.ts";
 import { createWcol, type QueryAnswer } from "./client.ts";
 import { sqlHtml } from "./highlight.ts";
 
@@ -148,8 +149,8 @@ async function run(): Promise<void> {
       setState("cancelled", "");
       return;
     }
-    ui.wall.textContent = ms(performance.now() - started);
-    showError(error instanceof Error ? error.message : String(error));
+    ui.wall.textContent = msText(performance.now() - started);
+    showError(errorText(error));
     setState("failed", "failed");
   } finally {
     ui.run.disabled = false;
@@ -177,9 +178,9 @@ function showError(text: string): void {
 
 function showAnswer(answer: QueryAnswer, wallMs: number): void {
   const { stats } = answer;
-  ui.wall.textContent = ms(wallMs);
-  ui.plan.textContent = ms(stats.planMs);
-  ui.exec.textContent = ms(stats.runMs);
+  ui.wall.textContent = msText(wallMs);
+  ui.plan.textContent = msText(stats.planMs);
+  ui.exec.textContent = msText(stats.runMs);
   ui.bytes.textContent = bytesText(stats.bytesRead);
   ui.share.textContent = `read, ${(stats.bytesRead / stats.fileBytes).toLocaleString(undefined, { style: "percent", maximumSignificantDigits: 2 })} of the file's ${bytesText(stats.fileBytes)}`;
   ui.reads.textContent = String(stats.reads);
@@ -187,32 +188,5 @@ function showAnswer(answer: QueryAnswer, wallMs: number): void {
   const drawn = answer.rows.slice(0, DRAWN_ROWS);
   ui.rowCount.textContent =
     `${answer.rows.length}${answer.truncated ? "+" : ""}` + (drawn.length < answer.rows.length ? `, first ${drawn.length} shown` : "");
-  const head = document.createElement("tr");
-  for (const column of answer.columns) head.append(cell("th", column));
-  const body = drawn.map((row) => {
-    const tr = document.createElement("tr");
-    for (const value of row) tr.append(cell("td", value));
-    return tr;
-  });
-  ui.rows.replaceChildren(head, ...body);
-}
-
-function cell(tag: "th" | "td", value: unknown): HTMLElement {
-  const td = document.createElement(tag);
-  const text = value === null ? "NULL" : typeof value === "object" ? JSON.stringify(value) : String(value);
-  td.textContent = text;
-  td.title = text;
-  if (tag === "td" && (typeof value === "number" || (typeof value === "string" && /^-?\d+$/.test(value)))) td.className = "num";
-  return td;
-}
-
-function ms(value: number): string {
-  return value < 10 ? value.toFixed(1) : Math.round(value).toLocaleString();
-}
-
-function bytesText(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < MIB) return `${(bytes / 1024).toFixed(1)} KiB`;
-  if (bytes < 1024 * MIB) return `${(bytes / MIB).toFixed(1)} MiB`;
-  return `${(bytes / MIB / 1024).toFixed(1)} GiB`;
+  ui.rows.replaceChildren(...tableRows({ columns: answer.columns, rows: drawn }));
 }

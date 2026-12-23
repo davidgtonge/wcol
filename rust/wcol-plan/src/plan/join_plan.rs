@@ -2,16 +2,15 @@
 //! columns the join reads by their key's hash to the join's tasks, which join each partition
 //! and run the rest of the query over the joined rows through a scan's output stage, into the
 //! shape a scan's rows would feed. An INNER or FULL JOIN builds its smaller side; a LEFT, SEMI
-//! or ANTI JOIN its right side, and probes with the left, whose rows it keeps. Only the native
-//! host runs a join's tasks.
+//! or ANTI JOIN its right side, and probes with the left, whose rows it keeps.
 
 use std::collections::BTreeSet;
 
 use crate::plan::execution_graph::{build_join_graph, ExecutionPlan};
 use crate::plan::logical::{Body, WcolLogicalPlan};
 use crate::plan::physical_plan::{
-    join_shape, join_task_count, row_id_column, CrossSlot, ParquetMetadataCatalog,
-    PhysicalPlannerConfig, ScanPlan, WcolPhysicalPlan, MAX_SIDE_SCANS,
+    join_shape, join_task_count, row_id_column, ParquetMetadataCatalog, PhysicalPlannerConfig,
+    ScanPlan, WcolPhysicalPlan, MAX_SIDE_SCANS,
 };
 use crate::plan::query_dispatch::{
     computed_catalog_column, leaf_columns, lower_rows, node_programs, row_id_catalog_column,
@@ -47,25 +46,19 @@ pub(crate) fn plan_join(
         return Err("a join's plan of a query of one table".into());
     };
     let (kind, sides) = (join.kind, join.sides);
-    if config.cross_slot != CrossSlot::Thread {
-        return Err(refused("a JOIN, which only the native host runs"));
-    }
-    let places = [sources.read(sides[0].0 .0)?, sources.read(sides[1].0 .0)?];
-    let [left, right] = places.clone().map(|places| sources.files(places));
+    let read = [sources.table(sides[0].0 .0)?, sources.table(sides[1].0 .0)?];
     let tables = [
-        Table::new(sides[0].0 .0, left)?,
-        Table::new(sides[1].0 .0, right)?,
+        Table::new(sides[0].0 .0, read[0].files())?,
+        Table::new(sides[1].0 .0, read[1].files())?,
     ];
     let leaves = [tables[0].files.leaves()?, tables[1].files.leaves()?];
-    let columns: Vec<Column<'_>> = (sides.iter().zip(leaves))
-        .flat_map(|((table, name), leaves)| {
+    let columns: Vec<Column<'_>> = (sides.iter().zip(read).zip(leaves))
+        .flat_map(|(((_, name), table), leaves)| {
             let named = |column| Column {
                 side: Some(name.0),
                 ..column
             };
-            leaf_columns(leaves, sources.numbers(table.0))
-                .into_iter()
-                .map(named)
+            leaf_columns(leaves, table.numbers()).into_iter().map(named)
         })
         .collect();
     let (logical, output, on) = plan_lowered_join(query, written, &columns).map_err(sql_error)?;
@@ -133,12 +126,7 @@ pub(crate) fn plan_join(
     let mut side_scans = [Vec::new(), Vec::new()];
     for at in [build, probe] {
         let config = PhysicalPlannerConfig {
-            max_nodes: sources.nodes(
-                &places[at],
-                config.max_nodes,
-                MAX_SIDE_SCANS,
-                config.cross_slot,
-            ),
+            max_nodes: config.max_nodes.min(MAX_SIDE_SCANS),
             scans_memory: config.scans_memory.map(|memory| memory / 2),
             parquet: None,
             partition_columns: Vec::new(),
@@ -152,7 +140,8 @@ pub(crate) fn plan_join(
                 .plan
                 .project()
                 .ok_or("a join side's scan sends its columns")?;
-            sent_by_key(program, sent, &side.hashed, tasks, places[at].start, at)?;
+            let start = read[at].places().start;
+            sent_by_key(program, sent, &side.hashed, tasks, start, at)?;
         }
         side_scans[usize::from(at == probe)] = programs;
     }
@@ -588,7 +577,6 @@ fn producer(
     output: ScanOutput,
 ) -> NodeProgram {
     let source = ScanSource {
-        source: 0,
         input: ScanInput::Parquet(RowGroups::default()),
         claim_units: Vec::new(),
     };
@@ -630,11 +618,9 @@ fn sent_by_key(
             partitions: tasks,
         },
     };
-    let start = u16::try_from(start).map_err(|_| "more than 65536 source objects")?;
-    let source = scan.program.source.source.checked_add(start);
-    scan.program.source.source = source.ok_or("more than 65536 source objects")?;
+    scan.program.source.shift(start)?;
     if let Some(work) = &mut scan.work {
-        work.group = ((side as u32) << 16) | (work.group + u32::from(start));
+        work.group = ((side as u32) << 16) | (work.group + start as u32);
     }
     Ok(())
 }

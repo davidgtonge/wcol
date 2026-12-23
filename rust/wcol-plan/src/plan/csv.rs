@@ -134,6 +134,7 @@ impl CsvFile {
     /// The input of a scan of `columns`, which may claim any split.
     pub fn input(&self, columns: &[u32]) -> CsvInput {
         CsvInput {
+            source: 0,
             dialect: self.dialect,
             columns: columns.to_vec(),
             splits: self.splits.clone(),

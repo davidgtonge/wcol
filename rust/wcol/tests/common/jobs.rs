@@ -214,6 +214,7 @@ pub fn staged_tables_answer<'a>(
         batch_rows: run.batch_rows,
         job,
         files: read,
+        iceberg: Vec::new(),
         min_bytes_per_node: None,
         hash_reducers: run.hash_reducers,
     };

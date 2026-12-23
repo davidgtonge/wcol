@@ -51,8 +51,7 @@ pub struct Table {
 /// How much of the machine a query's graphs take.
 #[derive(Clone, Copy)]
 pub struct Limits {
-    /// The most scans a graph has ([`default_scans`](crate::native_job::default_scans)), but for
-    /// a table of more files, which has one for each.
+    /// The most scans a graph has ([`default_scans`](crate::native_job::default_scans)).
     pub scans: u32,
     /// Bytes each graph runs within.
     pub memory: u64,
@@ -159,6 +158,7 @@ impl Query {
             files: (self.tables.files.iter())
                 .map(|open| open.read.clone())
                 .collect(),
+            iceberg: Vec::new(),
             min_bytes_per_node: None,
             hash_reducers: None,
         }

@@ -2,8 +2,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use super::*;
-use crate::plan::execution_graph::{ExecutionTask, TaskProgram};
-use crate::plan::physical_plan::{HashAggregateConfig, ROWS_PER_REDUCER};
+use crate::plan::execution_graph::{EdgeTransport, ExecutionTask, TaskProgram, COORDINATOR_SLOT};
+use crate::plan::physical_plan::{CrossSlot, HashAggregateConfig, ROWS_PER_REDUCER};
 use crate::plan::query_dispatch::parse_sql;
 use crate::plan::sql_parser::{inline, Names};
 use crate::plan::subquery::{answer_subqueries, Answered};
@@ -199,10 +199,39 @@ fn the_join_task_count_is_a_power_of_two_within_the_reducer_cap() {
     assert_eq!(join_task_count(3 * target, 0, &hash), 4.min(most));
 }
 
+/// On Workers a small join runs whole on the coordinator; a larger one's joins and scans each on a
+/// node of their own, and what takes the joins' whole streams on the coordinator.
 #[test]
-fn only_the_native_host_runs_a_join() {
-    let refused = plan(SELF_JOIN, tiny(), CrossSlot::DoRpcWcs).unwrap_err();
-    assert_eq!(refused.class(), ErrorClass::Refused);
+fn workers_run_a_join_on_the_coordinator_or_on_nodes_of_its_own() {
+    let slots = |exec: &ExecutionPlan| {
+        let ExecutionPlan::Graph { tasks, edges, .. } = exec else {
+            panic!("a join plans a graph");
+        };
+        let slot_of = |id: u32| tasks.iter().find(|task| task.id == id).unwrap().slot;
+        for edge in edges {
+            let same = slot_of(edge.from) == slot_of(edge.to);
+            assert_eq!(edge.transport == EdgeTransport::InProcess, same);
+            let whole = edge.partition == u32::MAX;
+            assert!(whole || same || slot_of(edge.to) != COORDINATOR_SLOT);
+        }
+        tasks.iter().map(|task| task.slot).collect::<Vec<_>>()
+    };
+    let small = slots(&plan(SELF_JOIN, tiny(), CrossSlot::DoRpcWcs).unwrap());
+    assert!(small.iter().all(|&slot| slot == COORDINATOR_SLOT));
+
+    let sql = "SELECT a.n, COUNT(*) FROM hits a JOIN hits b ON a.n = b.n GROUP BY a.n";
+    for (nodes, sql) in [(128, SELF_JOIN), (128, sql)] {
+        let exec = plan_on(nodes, sql, large(), CrossSlot::DoRpcWcs).unwrap();
+        assert!(joins(&exec).len() > 1);
+        let mut slots = slots(&exec);
+        let root = slots.pop();
+        assert_eq!(root, Some(COORDINATOR_SLOT));
+        let tasks = slots.len();
+        slots.sort_unstable_by_key(|slot| slot.0);
+        slots.dedup();
+        assert_eq!(slots.len(), tasks);
+        assert!(!slots.contains(&COORDINATOR_SLOT));
+    }
 }
 
 #[test]

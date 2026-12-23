@@ -176,15 +176,55 @@ function coordinatorState(waitUntil: WaitUntil): DurableObjectState {
   return { storage, waitUntil } as unknown as DurableObjectState;
 }
 
+/** Each object's alarm, by its name: storage outlives the instance that wrote it. None fires here. */
+type Alarms = Map<string, number>;
+
 /** A node or container-reducer object's state. */
-function taskState(name: string, waitUntil: WaitUntil, container?: unknown): DurableObjectState {
+function taskState(name: string, alarms: Alarms, waitUntil: WaitUntil, container?: unknown): DurableObjectState {
   return {
     id: { toString: () => name },
-    storage: { setAlarm: async () => {}, deleteAlarm: async () => {} },
+    storage: {
+      setAlarm: async (at: number) => void alarms.set(name, at),
+      getAlarm: async () => alarms.get(name) ?? null,
+      deleteAlarm: async () => void alarms.delete(name),
+    },
     container,
     waitUntil,
     abort() {},
   } as unknown as DurableObjectState;
+}
+
+/**
+ * Node objects by name. A stub's calls reach the object's current instance, a `prepareReducer`
+ * after `prepareMs`. When `replaced` says so of an object whose `prepareReducer` has returned, a
+ * new instance on the same storage takes its later calls, and the one that was prepared runs
+ * on: nothing tells its caller.
+ */
+function nodeNamespace(make: (name: string) => WcolNode, replaced: (name: string) => boolean, prepareMs: number) {
+  const instances = new Map<string, WcolNode>();
+  const current = (name: string): WcolNode => {
+    const instance = instances.get(name) ?? make(name);
+    instances.set(name, instance);
+    return instance;
+  };
+  const prepareReducer = async (name: string, params: Parameters<WcolNode["prepareReducer"]>[0]) => {
+    if (prepareMs > 0) await sleep(prepareMs);
+    const handle = await current(name).prepareReducer(params);
+    if (replaced(name)) instances.delete(name);
+    return handle;
+  };
+  return {
+    idFromName: (name: string) => name,
+    get: (name: string) =>
+      new Proxy({} as WcolNode, {
+        get(_, method) {
+          if (method === "prepareReducer") return (params: Parameters<WcolNode["prepareReducer"]>[0]) => prepareReducer(name, params);
+          const instance = current(name);
+          const call: unknown = Reflect.get(instance, method);
+          return typeof call === "function" ? call.bind(instance) : call;
+        },
+      }),
+  };
 }
 
 type CoordinatorClass = new (state: DurableObjectState, env: never) => { fetch(request: Request): Promise<Response> };
@@ -192,7 +232,15 @@ type CoordinatorClass = new (state: DurableObjectState, env: never) => { fetch(r
 /** One coordinator per job id, wired to nodes and reducers by their bindings. */
 export function inProcessCluster(
   output: ReturnType<typeof jobBucket>,
-  options: { env?: Record<string, string>; containers?: ReturnType<typeof nativeContainers>; Coordinator?: CoordinatorClass } = {},
+  options: {
+    env?: Record<string, string>;
+    containers?: ReturnType<typeof nativeContainers>;
+    Coordinator?: CoordinatorClass;
+    /** Which node objects lose their instance once prepared (see `nodeNamespace`); none unless set. */
+    replaced?: (name: string) => boolean;
+    /** How long each node's `prepareReducer` is on its way; edges can overtake it. */
+    prepareMs?: number;
+  } = {},
 ) {
   const env: Record<string, unknown> = { OUTPUT: output, WCOL_JOB_SYNC_MS: "120000", ...options.env };
   const Coordinator = options.Coordinator ?? WcolCoordinator;
@@ -212,9 +260,14 @@ export function inProcessCluster(
       }),
   });
   env.WCOL_COORDINATOR = coordinators;
-  env.WCOL_NODE = namespace((name) => new WcolNode(taskState(name, waitUntil), { ...env, WCOL_COORDINATOR: beatingAs("node") } as never));
+  const alarms: Alarms = new Map();
+  env.WCOL_NODE = nodeNamespace(
+    (name) => new WcolNode(taskState(name, alarms, waitUntil), { ...env, WCOL_COORDINATOR: beatingAs("node") } as never),
+    options.replaced ?? (() => false),
+    options.prepareMs ?? 0,
+  );
   env.WCOL_REDUCER_CONTAINER = namespace(
-    (name) => new WcolReducer(taskState(name, waitUntil, options.containers?.container()), { ...env, WCOL_COORDINATOR: beatingAs("reducer") } as never),
+    (name) => new WcolReducer(taskState(name, alarms, waitUntil, options.containers?.container()), { ...env, WCOL_COORDINATOR: beatingAs("reducer") } as never),
   );
   return {
     beats,

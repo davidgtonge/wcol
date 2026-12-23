@@ -417,20 +417,24 @@ fn a_time_outside_the_day_is_refused() {
     }
 }
 
-/// A table is all its files, more than there are scans included, up to the most WCOL reads. A
-/// file that is not there is named.
+/// A table is all its files, more than there are scans or a task has ports included, as a side of a
+/// join too. A file that is not there is named.
 #[test]
 fn a_table_is_all_its_files() {
     let sum = |files: &[&str]| json(&query(vec![table("t", files)], "SELECT SUM(id) FROM t")?);
     let tiny = "tests/fixtures/features/tiny.parquet";
     let total = |files: &[&str]| sum(files).unwrap()["rows"][0][0].as_u64().unwrap();
     let one = total(&[tiny]);
-    for files in [2, 5, MAX_STREAM_INPUT_PORTS] {
+    let many = MAX_STREAM_INPUT_PORTS + 1;
+    for files in [2, 5, many] {
         assert_eq!(total(&vec![tiny; files]), files as u64 * one);
     }
-    let many = sum(&[tiny; MAX_STREAM_INPUT_PORTS + 1]).unwrap_err();
-    assert_eq!(many.class(), ErrorClass::Refused);
-    assert!(many.as_str().contains("a table of 129 files"), "{many}");
+    let joined = |files| {
+        let sides = vec![table("a", &vec![tiny; files]), table("b", &[tiny])];
+        let sql = "SELECT COUNT(*) FROM a JOIN b ON a.id = b.id";
+        json(&query(sides, sql).unwrap()).unwrap()["rows"][0][0].as_u64()
+    };
+    assert_eq!(joined(many), joined(1).map(|rows| rows * many as u64));
     let missing = sum(&[tiny, "none.parquet"]).unwrap_err();
     assert_eq!(missing.class(), ErrorClass::BadInput);
     assert!(missing.as_str().contains("none.parquet: "), "{missing}");

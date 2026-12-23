@@ -8,7 +8,9 @@
 
 import type { GraphPlan } from "../coordinator/job-replay.ts";
 import {
+  portCount,
   runGraph,
+  type EdgeDestination,
   type GraphRemote,
   type GraphResult,
   type GraphRunOptions,
@@ -26,7 +28,7 @@ import { createBoundedBytePipe } from "./ports/rpc.ts";
 import type { R2OutputBucket } from "./ports/r2-bucket.ts";
 import { runScanStreamPool } from "./run-scan-stream-pool.ts";
 import { runStreamPool } from "./run-stream-pool.ts";
-import { createScanEdges } from "./scan-edges.ts";
+import { createScanEdges, type ScanEdges } from "./scan-edges.ts";
 import { startTaskExport, type Sink } from "./task-export.ts";
 import { createReducerIngressSession } from "./scan-edge-session.ts";
 import { createSharedBytePool } from "./shared-byte-pool.ts";
@@ -77,6 +79,8 @@ export type InProcessOptions = {
   openSink?: (task: RunnableTask) => TaskSink;
   /** Where a task that merges groups spills. Without it this host does not spill: a task that must, fails. */
   spill?: (task: RunnableTask) => { bucket: R2OutputBucket; keyPrefix?: string };
+  /** The rows a task holds before it spills them (`runStreamPool`'s own bound unless set). */
+  rowMemoryBytes?: number;
   /** One task-to-task pipe's bytes (`TASK_PIPE_BYTES` unless set). */
   taskPipeBytes?: number;
   yieldToEventLoop?: () => Promise<void>;
@@ -90,7 +94,11 @@ export type InProcessRemote = GraphRemote & {
 
 /** A prepared task's output: where its chunks go, and what it wrote once it ends. */
 type Output = {
+  /** The task's output ports. */
+  ports: number;
   write(port: number, chunk: Uint8Array): Promise<void>;
+  /** The task has written all of `port`. */
+  closePort?(port: number): Promise<void>;
   /** The task finished: close what it writes to, and wait for what reads that. */
   end(): Promise<void>;
   fail(error: unknown): Promise<void>;
@@ -161,6 +169,7 @@ export function createInProcessRemote(options: InProcessOptions): InProcessRemot
     const { pipe, writer } = pipeTo(`task-${task.taskId}`);
     attach(pipe.readable);
     return {
+      ports: 1,
       write: (_port, chunk) => writer.write(chunk),
       end: () => writer.close(),
       fail: async (error) => pipe.abort(error),
@@ -188,6 +197,7 @@ export function createInProcessRemote(options: InProcessOptions): InProcessRemot
         throw error;
       }));
     return {
+      ports: 1,
       write: exported.write,
       end: async () => {
         await end();
@@ -197,10 +207,34 @@ export function createInProcessRemote(options: InProcessOptions): InProcessRemot
     };
   };
 
+  /** The pipes of a task's edges, each accepted by its consumer, as input `input`, once it is prepared. */
+  const edgesTo = (task: RunnableTask, input: number, destinations: readonly EdgeDestination[], abort: AbortController): ScanEdges =>
+    createScanEdges(`task-${task.taskId}`, abort, async (partition, stream) => {
+      const destination = destinations.find((item) => item.partition === partition);
+      if (!destination) throw new Error(`task ${task.taskId} has no destination for partition ${partition}`);
+      const consumer = await untilAborted(preparedTask(destination.taskId).promise, abort.signal);
+      await consumer.accept(input, stream);
+    });
+
+  const edgesOutput = (task: RunnableTask, { input, destinations }: Extract<TaskOutput, { kind: "edges" }>): Output => {
+    const abort = new AbortController();
+    const edges = edgesTo(task, input, destinations, abort);
+    return {
+      ports: portCount(destinations),
+      write: edges.write,
+      closePort: edges.close,
+      end: edges.settled,
+      fail: async (error) => abort.abort(error),
+      result: async () => null,
+    };
+  };
+
   const outputFor = (task: RunnableTask, output: TaskOutput, wasm: PoolWasm): Output => {
     switch (output.kind) {
       case "stream":
         return streamOutput(task, output.attach);
+      case "edges":
+        return edgesOutput(task, output);
       case "sink":
         return sinkOutput(openSink(task));
       case "export":
@@ -233,10 +267,11 @@ export function createInProcessRemote(options: InProcessOptions): InProcessRemot
       const running = runStreamPool({
         wasm,
         plan: task.program,
-        layout: { inputs, outputs: 1 },
+        layout: { inputs, outputs: out.ports },
         inputLatch: latch,
         readAt: options.readAt,
-        host: { writePort: out.write, yield: yieldNow, ...spillHost(task) },
+        rowMemoryBytes: options.rowMemoryBytes,
+        host: { writePort: out.write, closePort: out.closePort, yield: yieldNow, ...spillHost(task) },
         onProgress: (info) => report(task, wasm, info),
       }).then(
         async (stats) => {
@@ -306,17 +341,12 @@ export function createInProcessRemote(options: InProcessOptions): InProcessRemot
     const abort = new AbortController();
     scans.set(task.taskId, abort);
     try {
-      const edges = createScanEdges(`scan-${task.taskId}`, abort, async (partition, stream) => {
-        const destination = output.destinations.find((item) => item.partition === partition);
-        if (!destination) throw new Error(`scan ${task.taskId} has no destination for partition ${partition}`);
-        const consumer = await untilAborted(preparedTask(destination.taskId).promise, abort.signal);
-        await consumer.accept(scanIndex, stream);
-      });
+      const edges = edgesTo(task, scanIndex, output.destinations, abort);
       const stats = await runScanStreamPool({
         signal: abort.signal,
         wasm,
         program: task.program,
-        partitionCount: Math.max(...output.destinations.map((destination) => destination.partition)) + 1,
+        partitionCount: portCount(output.destinations),
         readAt,
         yieldToEventLoop: yieldNow,
         onPartitionStream: edges.open,

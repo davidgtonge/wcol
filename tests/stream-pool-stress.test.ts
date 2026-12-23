@@ -14,7 +14,7 @@ import { instantiateCoordinatorWasm, instantiateNodeWasm } from "../src/runtime/
 import { createMemoryR2SpillBucket } from "./helpers/memory-r2-spill-bucket.ts";
 import { concatBytes } from "../src/runtime/host/bytes.ts";
 import { openTask, planTasks, scanStreams } from "./helpers/planned-tasks.ts";
-import { chunksOf, readableFrom } from "./helpers/streams.ts";
+import { chunksOf, fileRangeReader, readableFrom } from "./helpers/streams.ts";
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
@@ -76,16 +76,7 @@ describe("stream pool local stress", { concurrency: 1 }, () => {
       ) TO '${parquet.replaceAll("'", "''")}' (FORMAT PARQUET)`,
     );
 
-    const readAt = async (offset: number, length: number): Promise<Uint8Array> => {
-      const fh = await fs.promises.open(parquet, "r");
-      try {
-        const out = new Uint8Array(length);
-        await fh.read(out, 0, length, offset);
-        return out;
-      } finally {
-        await fh.close();
-      }
-    };
+    const readAt = fileRangeReader(parquet);
 
     const node = await instantiateNodeWasm();
     const coordinator = await instantiateCoordinatorWasm();

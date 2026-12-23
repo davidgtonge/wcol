@@ -19,18 +19,18 @@ it starts neither `ci.yml` nor `bench.yml`.
 
 ## `rust`
 
-Lint and the Rust tests, with the optional `kmeans` feature on as the Wasm builds have it, and
-with `arrow` ([arrow.md](arrow.md)) for lint and for the tests of memory and of record batches.
-Then the native default without either (`npm run test:rust:no-kmeans`: clippy over `wcol-exec`,
-`wcol-plan` and `wcol`, and `wcol-plan`'s unit tests, one of which checks `CREATE MODEL` is
-refused).
+Lint and the Rust tests, with the optional `kmeans` and `iceberg` features on, and with `arrow`
+([arrow.md](arrow.md)) for lint and for the tests of memory and of record batches. Then the native
+default without any (`npm run test:rust:default`: clippy over `wcol-exec`, `wcol-plan` and `wcol`,
+and `wcol-plan`'s unit tests, and that `CREATE MODEL` and an Iceberg table are refused).
 
 ## `check`
 
 The native reducer server and command, the Wasm and Workers build, the typecheck and
 `npm test`. Then `npm run clickbench:local`: the real coordinator and node Workers on
 Miniflare, as Wasm, against the committed 500k sample, checked against live DuckDB under
-`scripts/clickbench-oracle.ts`'s rules.
+`scripts/clickbench-oracle.ts`'s rules. Last, a coordinator built with `iceberg`, and
+`tests/iceberg-job.test.ts`, which `npm test` skips on the default one.
 
 ## `speed-gate`
 

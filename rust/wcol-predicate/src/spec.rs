@@ -207,6 +207,48 @@ impl Predicate {
             | Self::Or(_) => true,
         }
     }
+
+    /// Whether a text from `min` to `max`, by their bytes, may pass, as
+    /// [`Self::may_pass_int_range`] says of an integer. Only comparisons with a text, `IN` lists
+    /// of texts and a LIKE of a text's beginning say `false`.
+    pub fn may_pass_text_range(&self, min: &[u8], max: &[u8]) -> bool {
+        let within = |value: &[u8]| min <= value && value <= max;
+        match self {
+            Self::Compare {
+                op,
+                value: Literal::Text(value),
+                ..
+            } => match op {
+                CmpOp::Eq => within(value.as_bytes()),
+                CmpOp::NotEq => true,
+                CmpOp::Lt => min < value.as_bytes(),
+                CmpOp::LtEq => min <= value.as_bytes(),
+                CmpOp::Gt => max > value.as_bytes(),
+                CmpOp::GtEq => max >= value.as_bytes(),
+            },
+            Self::In {
+                values,
+                negated: false,
+                ..
+            } => (values.iter())
+                .any(|value| !matches!(value, Literal::Text(value) if !within(value.as_bytes()))),
+            Self::Like {
+                pattern,
+                negated: false,
+                ..
+            } => {
+                let begins = pattern.split(['%', '_', '\\']).next().unwrap_or("");
+                let begins = begins.as_bytes();
+                begins <= max && &min[..min.len().min(begins.len())] <= begins
+            }
+            Self::Compare { .. }
+            | Self::In { .. }
+            | Self::Like { .. }
+            | Self::IsNull { .. }
+            | Self::Regex { .. }
+            | Self::Or(_) => true,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -219,6 +261,71 @@ mod tests {
             op,
             value: Literal::Int(value),
         }
+    }
+
+    /// Against every text of a few letters between the bounds.
+    #[test]
+    fn a_text_range_is_ruled_out_only_where_none_in_it_passes() {
+        let letters = ["", "a", "b", "c"];
+        let texts: Vec<String> = (letters.iter())
+            .flat_map(|a| letters.iter().map(move |b| [*a, *b]))
+            .flat_map(|two| letters.iter().map(move |c| [two[0], two[1], c].concat()))
+            .collect();
+        let text = |value: &str| Literal::Text(value.into());
+        let ops = [
+            CmpOp::Eq,
+            CmpOp::NotEq,
+            CmpOp::Lt,
+            CmpOp::LtEq,
+            CmpOp::Gt,
+            CmpOp::GtEq,
+        ];
+        type Passes<'a> = Box<dyn Fn(&str) -> bool + 'a>;
+        let mut cases: Vec<(Predicate, Passes<'_>)> = Vec::new();
+        for value in &texts {
+            for op in ops {
+                let compare = Predicate::Compare {
+                    column: 0,
+                    op,
+                    value: text(value),
+                };
+                cases.push((
+                    compare,
+                    Box::new(move |it| op.holds(it.cmp(value.as_str()))),
+                ));
+            }
+            for negated in [false, true] {
+                let like = Predicate::Like {
+                    column: 0,
+                    pattern: format!("{value}%"),
+                    negated,
+                };
+                cases.push((
+                    like,
+                    Box::new(move |it| it.starts_with(value.as_str()) != negated),
+                ));
+                let values = vec![text(value), text("zz")];
+                let listed = Predicate::In {
+                    column: 0,
+                    values,
+                    negated,
+                };
+                cases.push((listed, Box::new(move |it| (it == value) != negated)));
+            }
+        }
+        let mut ruled_out = 0;
+        for min in &texts {
+            for max in texts.iter().filter(|max| *max >= min) {
+                let within: Vec<_> = texts.iter().filter(|it| (min..=max).contains(it)).collect();
+                for (predicate, passes) in &cases {
+                    let may = predicate.may_pass_text_range(min.as_bytes(), max.as_bytes());
+                    let any = within.iter().any(|it| passes(it));
+                    assert!(may || !any, "{predicate:?} in {min}..={max}");
+                    ruled_out += usize::from(!may);
+                }
+            }
+        }
+        assert!(ruled_out > 1000);
     }
 
     #[test]

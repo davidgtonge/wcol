@@ -339,8 +339,7 @@ impl RowSpill {
         BLOCKS + extents * size_of::<Extent>()
     }
 
-    /// The side the rows coming now are of. Only a join's come on two, on the native host.
-    #[cfg(feature = "native")]
+    /// The side the rows coming now are of. Only a join's come on two.
     pub(crate) fn side(&self) -> usize {
         self.side
     }

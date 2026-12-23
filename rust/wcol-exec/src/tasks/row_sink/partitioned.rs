@@ -19,7 +19,7 @@ use std::collections::HashMap;
 
 use crate::kernels::project::ProjectOp;
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
-use wcol_data::{utf8_span, Entry, OwnedWcolBatch, SelectionMask, WcolColumn};
+use wcol_data::{Entry, OwnedWcolBatch, SelectionMask, WcolColumn};
 
 use wcol_parquet::{ParquetEncode, ParquetEncodeConfig, ParquetSinkColumn};
 
@@ -344,49 +344,15 @@ impl PartitionedParquetEncode {
 }
 
 fn cell<'a>(col: &WcolColumn<'a>, row: usize) -> WcolResult<PartitionValue<'a>> {
-    let present = |nulls: &[u8]| nulls.get(row).copied().unwrap_or(1) != 0;
-    match *col {
-        WcolColumn::I64 { values, nulls, .. } => Ok(if present(nulls) {
-            let value = (row < values.len()).then(|| values.get(row));
-            PartitionValue::Int(value.ok_or("partition row missing")?)
-        } else {
-            PartitionValue::Null
-        }),
-        WcolColumn::Utf8 {
-            offsets,
-            lengths,
-            bytes,
-            nulls,
-            ..
-        } => {
-            if !present(nulls) {
-                return Ok(PartitionValue::Null);
-            }
-            Ok(PartitionValue::Bytes(utf8_span(
-                offsets, lengths, bytes, row,
-            )))
-        }
-        WcolColumn::DictId {
-            ids,
-            nulls,
-            dictionary,
-            ..
-        } => {
-            if !present(nulls) {
-                return Ok(PartitionValue::Null);
-            }
-            let id = *ids.get(row).ok_or("partition row missing")? as usize;
-            match dictionary
-                .as_entries()
-                .get(id)
-                .ok_or("dictionary id out of range")?
-            {
-                Entry::Int(value) => Ok(PartitionValue::Int(value)),
-                Entry::Bytes(bytes) => Ok(PartitionValue::Bytes(bytes)),
-                Entry::Float(_) => Err(floats_refused()),
-            }
-        }
-        WcolColumn::F64 { .. } => Err(floats_refused()),
+    // A float column is refused even where its row is NULL.
+    if matches!(col, WcolColumn::F64 { .. }) {
+        return Err(floats_refused());
+    }
+    match col.entry(row)? {
+        None => Ok(PartitionValue::Null),
+        Some(Entry::Int(value)) => Ok(PartitionValue::Int(value)),
+        Some(Entry::Bytes(bytes)) => Ok(PartitionValue::Bytes(bytes)),
+        Some(Entry::Float(_)) => Err(floats_refused()),
     }
 }
 

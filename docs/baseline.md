@@ -78,11 +78,23 @@ ZSTD pages (libzstd, opt-in like gzip) were added on 2026-12-19, measured then:
 |---|---:|---:|---:|
 | Node | 1,520,239 | 568,852 | 1,784,000 / 647,000 |
 | Node with gzip pages | 1,555,397 | 592,706 | 1,829,000 / 676,000 |
-| Node with ZSTD pages | 1,624,326 | 604,299 | 1,912,000 / 690,000 |
+| Node with ZSTD pages | 1,624,326 | 604,299 | 1,912,000 / 693,000 |
 | Node with gzip and ZSTD pages | 1,659,660 | 629,504 | 1,958,000 / 719,000 |
 
 On 2026-12-23 the default's gzipped budget was raised to 655,000, with the user's approval: main
 measured 646,400 on CI, before scans that stop at a `LIMIT` and grow their page room.
+
+Later that day ZSTD pages went into every build, so the default took the budget of its ZSTD build,
+1,912,000 / 693,000, and the gzip build 1,958,000 / 719,000. The coordinator, which runs the scan
+of a job of one, has ZSTD too. Built with nightly-2026-05-01, not the pinned toolchain:
+
+| Build | Without ZSTD | With ZSTD |
+|---|---:|---:|
+| Node | 1,671,919 / 635,092 | 1,775,965 / 670,028 |
+| Coordinator | 2,865,365 / 1,110,025 | 2,969,393 / 1,146,073 |
+
+With the joins and decimals that main then had, CI measured the node at 1,842,605 / 692,138, over
+its budget. Leaving out libzstd's second decoder, for long histories only, saves 3,911 gzipped.
 
 ## Native bench
 

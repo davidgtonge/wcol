@@ -5,14 +5,15 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Arc;
 
 use serde::Deserialize;
 use serde_json::Value;
-use wcol::query::{Answer, Batch, Column, Limits, Query, Table};
+use wcol::query::{Answer, Batch, Column, Limits, Query, Table, Tables};
 use wcol::run_native::{Executor, Threads};
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_data::{holds_null, Entry, FloatVec, OwnedColumn};
-use wcol_exec::tasks::finalise::json::write_value;
+use wcol_exec::tasks::finalise::json::{write_value, Print};
 use wcol_exec::transport::stream_pool::MAX_STREAM_INPUT_PORTS;
 use wcol_plan::plan::ResultType;
 
@@ -23,6 +24,7 @@ const LIMITS: Limits = Limits {
     memory: 1 << 30,
 };
 const HITS: &str = "data/hits_subset_500k.parquet";
+const DECIMALS: &str = "tests/fixtures/features/decimals.parquet";
 
 fn root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
@@ -34,12 +36,22 @@ fn table(name: &str, files: &[&str]) -> Table {
         name: name.into(),
         files: files.iter().map(|file| root().join(file)).collect(),
         types: Vec::new(),
+        uncut: false,
     }
+}
+
+/// `sql` over `tables`.
+fn query(tables: Vec<Table>, sql: &str) -> WcolResult<Query> {
+    Ok(Query {
+        tables: Arc::new(Tables::open(tables)?),
+        sql: sql.into(),
+        limits: LIMITS,
+    })
 }
 
 /// `sql` over table `hits`, one file.
 fn open(file: &str, sql: &str) -> WcolResult<Query> {
-    Query::open(&[table("hits", &[file])], sql, LIMITS)
+    query(vec![table("hits", &[file])], sql)
 }
 
 fn json(query: &Query) -> WcolResult<Value> {
@@ -67,8 +79,7 @@ impl Asked {
         let named = |(name, files): (&String, &Vec<String>)| {
             table(name, &files.iter().map(String::as_str).collect::<Vec<_>>())
         };
-        let tables: Vec<Table> = self.tables.iter().map(named).collect();
-        Query::open(&tables, &self.sql, LIMITS)
+        query(self.tables.iter().map(named).collect(), &self.sql)
     }
 }
 
@@ -266,6 +277,32 @@ fn every_answers_rows_are_its_jsons_and_of_their_declared_types() {
     assert!(same > queries.len() / 2, "most queries have an answer");
 }
 
+/// A subquery without a row is a NULL of no type to the plan: what is beside it is of the column's
+/// type still.
+#[test]
+fn a_value_beside_an_empty_subquery_is_of_its_columns_type() {
+    for (value, print) in [
+        ("MIN(m)", Print::Decimal { scale: 2 }),
+        ("MIN(x)", Print::Plain),
+    ] {
+        let none = format!("SELECT {value} FROM hits WHERE id < 0");
+        let sql = format!("SELECT COALESCE(id, ({none})) AS v FROM hits WHERE id = 7");
+        let (columns, rows, odd) = rows(&open(DECIMALS, &sql).unwrap()).unwrap();
+        assert_eq!((columns[0].ty.print(), odd), (print, None), "{sql}");
+        assert_eq!(rows[0][0].as_f64(), Some(7.0), "{sql}");
+    }
+}
+
+/// Its digits are not known where only a double holds it, as the message says.
+#[test]
+fn a_subquerys_decimal_past_64_bits_is_refused_but_as_a_double() {
+    let past = "NULLIF(id, 1) + (SELECT SUM(big) * 1.00001 FROM hits)";
+    let refused = rows(&open(DECIMALS, &format!("SELECT {past} FROM hits")).unwrap());
+    assert_eq!(refused.unwrap_err().class(), ErrorClass::Refused);
+    let double = format!("SELECT CAST({past} AS DOUBLE) AS v FROM hits");
+    assert_eq!(rows(&open(DECIMALS, &double).unwrap()).unwrap().2, None);
+}
+
 const EVERY_ROW: &str = "SELECT WatchID, URL FROM hits";
 
 /// A run ends with an error, not a short answer, once its caller sets the flag.
@@ -325,10 +362,7 @@ fn a_time_outside_the_day_is_refused() {
 /// file that is not there is named.
 #[test]
 fn a_table_is_all_its_files() {
-    let sum = |files: &[&str]| {
-        let query = Query::open(&[table("t", files)], "SELECT SUM(id) FROM t", LIMITS)?;
-        json(&query)
-    };
+    let sum = |files: &[&str]| json(&query(vec![table("t", files)], "SELECT SUM(id) FROM t")?);
     let tiny = "tests/fixtures/features/tiny.parquet";
     let total = |files: &[&str]| sum(files).unwrap()["rows"][0][0].as_u64().unwrap();
     let one = total(&[tiny]);

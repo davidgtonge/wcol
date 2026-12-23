@@ -2,7 +2,6 @@
 //! No dependencies, so it stays small in Wasm; strict about what it accepts.
 
 mod plan;
-pub(super) use plan::date_days;
 #[cfg(test)]
 pub use plan::plan_query;
 pub use plan::{

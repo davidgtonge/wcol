@@ -42,7 +42,9 @@ gzip = ["wcol-exec/gzip"]
 # Parquet ZSTD pages, libzstd's C. On in every native build, which has a C compiler at hand; the
 # reducer server, built for musl without the default features, leaves it off, as it does mimalloc.
 zstd = ["wcol-exec/zstd"]
-native = ["zstd", "dep:mimalloc", "dep:libmimalloc-sys"]
+# Tables of CSV files (`docs/csv.md`).
+csv = ["wcol-exec/csv", "wcol-plan/csv"]
+native = ["csv", "zstd", "dep:mimalloc", "dep:libmimalloc-sys"]
 # `Query::record_batches`. Off by default, so that the `wcol` command builds without Arrow.
 arrow = [
     "native",
@@ -60,6 +62,10 @@ kmeans = ["wcol-exec/kmeans", "wcol-plan/kmeans"]
 [[test]]
 name = "clickbench_exec_group"
 path = "tests/runtime/clickbench_exec_group.rs"
+[[test]]
+name = "command"
+path = "tests/runtime/command.rs"
+required-features = ["native"]
 [[test]]
 name = "duckdb_fixture"
 path = "tests/runtime/duckdb_fixture.rs"
@@ -123,6 +129,11 @@ path = "tests/runtime/job_plan.rs"
 [[test]]
 name = "limit_ties"
 path = "tests/runtime/limit_ties.rs"
+
+[[test]]
+name = "csv"
+path = "tests/runtime/csv.rs"
+required-features = ["native"]
 
 [[test]]
 name = "duckdb_parquet"

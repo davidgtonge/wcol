@@ -1,8 +1,8 @@
 # WCOL in a Rust program, with Arrow out
 
-The `wcol` crate answers SQL over Parquet files as [Arrow](https://arrow.apache.org) record
-batches, inside your program. It is behind the cargo feature `arrow`, which is off by default. It
-is native only, and new: its names may still change.
+The `wcol` crate answers SQL over Parquet and CSV files as [Arrow](https://arrow.apache.org)
+record batches, inside your program. It is behind the cargo feature `arrow`, which is off by
+default. It is native only, and new: its names may still change.
 
 It is not on crates.io. The crate called `wcol` there is another project. Depend on the repository,
 at a commit of your choice:
@@ -23,27 +23,31 @@ worth having where speed matters.
 use std::sync::{atomic::AtomicBool, Arc};
 
 use arrow_array::RecordBatchReader;
-use wcol::query::{Limits, Query, Table};
+use wcol::query::{Limits, Query, Table, Tables};
 use wcol::run_native::Threads;
 
 let table = Table {
     name: "hits".into(),
     files: vec!["hits.parquet".into()],
     types: Vec::new(),
+    uncut: false,
 };
-let limits = Limits { scans: 8, memory: 4 << 30 };
-let sql = "SELECT URL, COUNT(*) AS c FROM hits GROUP BY URL";
+let query = Query {
+    tables: Arc::new(Tables::open(vec![table])?),
+    sql: "SELECT URL, COUNT(*) AS c FROM hits GROUP BY URL".into(),
+    limits: Limits { scans: 8, memory: 4 << 30 },
+};
 let stop = Arc::new(AtomicBool::new(false));
 
-let answer = Query::open(&[table], sql, limits)?
-    .record_batches(Threads::new(8), Arc::clone(&stop))?;
+let answer = query.record_batches(Threads::new(8), Arc::clone(&stop))?;
 println!("{}", answer.schema());
 for batch in answer {
     println!("{} rows", batch?.num_rows());
 }
 ```
 
-- **A query may join tables.** Give `Query::open` each of them, and each all its files.
+- **A query may join tables.** Give `Tables::open` each of them, and each all its files. Later
+  queries can share the same `Tables`, which keeps the files open and their footers read.
 - **It streams.** Batches come as they are made, and are of any size. The query makes two ahead of
   you, then waits. What it holds stays within `memory`. Those two batches, and the ones you keep,
   are on top.

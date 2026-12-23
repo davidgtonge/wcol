@@ -9,6 +9,7 @@ This is the newest part of WCOL, and still experimental. There is no hosted serv
 - A Cloudflare account on the [Workers Paid plan](https://developers.cloudflare.com/workers/platform/pricing/), with R2 switched on. The free plan has no containers.
 - [Node](https://nodejs.org) 22.12 or newer and [Rust](https://rustup.rs).
 - `wasm-opt`, from the package `binaryen`.
+- `clang` and `llvm-ar`, from the packages `clang` and `llvm`, or on a Mac from Homebrew's `llvm`. WCOL compiles its ZSTD reader with them.
 - [Docker](https://docs.docker.com/get-started/get-docker/), running. `docker buildx version` has to print a version. Docker Desktop has this. With Homebrew's `docker`, run `brew install docker-buildx` and follow what it prints.
 
 ## 1. Get the code

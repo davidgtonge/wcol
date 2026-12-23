@@ -4,7 +4,7 @@
  */
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { Miniflare } from "miniflare";
+import { convertV4MiniflareOptions, Miniflare } from "miniflare";
 
 const probe = `
 import { DurableObject } from "cloudflare:workers";
@@ -48,12 +48,12 @@ export default {
 `;
 
 test("conditional put loses as null and a missed conditional get is not a body", async () => {
-  const mf = new Miniflare({
+  const mf = new Miniflare(convertV4MiniflareOptions({
     modules: true,
     script: `export default { fetch() { return new Response("ok"); } }`,
     compatibilityDate: "2026-01-01",
     r2Buckets: ["OUTPUT"],
-  });
+  }));
   try {
     const bucket = (await mf.getR2Bucket("OUTPUT")) as unknown as {
       put(key: string, value: string, options?: { onlyIf?: { etagDoesNotMatch?: string; etagMatches?: string } }): Promise<{ etag?: string; httpEtag?: string } | null>;
@@ -77,12 +77,12 @@ test("conditional put loses as null and a missed conditional get is not a body",
 });
 
 test("a SQLite transaction commits the job row and alarm together, and an abort leaves neither", async () => {
-  const mf = new Miniflare({
+  const mf = new Miniflare(convertV4MiniflareOptions({
     modules: true,
     script: probe,
     compatibilityDate: "2026-01-01",
     durableObjects: { PROBE: { className: "Probe", useSQLite: true } },
-  });
+  }));
   try {
     const committed = await mf.dispatchFetch("http://probe.local/commit?name=committed");
     const commitText = await committed.text();

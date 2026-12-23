@@ -8,3 +8,12 @@ updates:
     groups:
       actions:
         patterns: ["*"]
+  # Development tools only: miniflare and wrangler pin their own dependencies, so an alert in
+  # one of those clears only when they move.
+  - package-ecosystem: npm
+    directory: /
+    schedule:
+      interval: monthly
+    groups:
+      npm:
+        patterns: ["*"]

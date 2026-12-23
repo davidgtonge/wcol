@@ -227,9 +227,13 @@ fn array(column: OwnedColumn, to: &DataType) -> WcolResult<ArrayRef> {
 
 /// Integers at the width of `to`. They come 64 bits wide, as row frames have them.
 fn integers(values: IntVec, nulls: &[u8], to: &DataType) -> WcolResult<Buffer> {
-    let values = match values {
-        IntVec::I64(values) => values,
-        narrower => narrower.view().iter().collect(),
+    let values = match (values, to) {
+        // As wide as they are to be: moved, not copied.
+        (IntVec::I32(values), DataType::Int32 | DataType::Date32 | DataType::Time32(_)) => {
+            return Ok(values.into())
+        }
+        (IntVec::I64(values), _) => values,
+        (narrower, _) => narrower.view().iter().collect(),
     };
     Ok(match to {
         DataType::Boolean => {

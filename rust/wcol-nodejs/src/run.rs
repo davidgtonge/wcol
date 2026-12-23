@@ -5,44 +5,45 @@
 //! - `"batch"`, its count of rows, then three arguments a column ([`values::column`]);
 //! - `"failed"`, a code and a message, or `"ended"`: last.
 
-use std::collections::BTreeMap;
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::path::PathBuf;
+use std::thread::available_parallelism;
 
 use serde::Deserialize;
-use wcol::package::{code, limits, table};
-use wcol::query::{Answer, Query};
-use wcol_data::error::WcolResult;
+use wcol::native_job::default_scans;
+use wcol::query::{Answer, Limits, Query};
+use wcol::run_native::Threads;
+use wcol::usable_memory::usable_memory;
+use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 
+use crate::connection::Connection;
 use crate::gate::Gate;
 use crate::napi::{Callback, Js};
 use crate::values::{column, describe, Form};
 
-/// What `index.js` asks for, its own defaults left out.
+/// What `index.js` asks of a connection.
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(deny_unknown_fields)]
 pub struct Request {
-    /// By name.
-    tables: BTreeMap<String, Files>,
     sql: String,
-    /// Threads that run it, and bytes it runs within ([`limits`]).
+    /// Threads that run it: a core each, if not said.
     threads: Option<usize>,
-    memory: Option<u64>,
+    memory: Memory,
     /// How its answer goes to JavaScript.
     form: Form,
 }
 
-/// A table's files, and what their integer columns hold, by name ([`table`]).
+/// The memory a query runs within.
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Files {
-    files: Vec<PathBuf>,
-    types: BTreeMap<String, String>,
+#[serde(rename_all = "camelCase")]
+enum Memory {
+    Bytes(u64),
+    /// One of so many parts of what the process may use.
+    Part(u64),
 }
 
-/// Run `request`'s query, telling `to` its events, as far as `gate` lets it.
-pub fn run(request: &Request, gate: &Gate, to: &Callback) {
-    let ran = catch_unwind(AssertUnwindSafe(|| answer(request, gate, to)));
+/// Run `request`'s query of `connection`, telling `to` its events, as far as `gate` lets it.
+pub fn run(connection: &Connection, request: Request, gate: &Gate, to: &Callback) {
+    let ran = catch_unwind(AssertUnwindSafe(|| answer(connection, request, gate, to)));
     let ran = ran.unwrap_or_else(|_| Err("a panic, whose message is on stderr".into()));
     to.call(match ran {
         Ok(()) => vec![Js::from("ended")],
@@ -54,15 +55,29 @@ pub fn run(request: &Request, gate: &Gate, to: &Callback) {
     });
 }
 
-/// A query's memory, if it is not told: a quarter of what the process may use.
-const PARTS: u64 = 4;
+fn code(class: ErrorClass) -> &'static str {
+    match class {
+        ErrorClass::Refused => "WCOL_REFUSED",
+        ErrorClass::BadInput => "WCOL_BAD_INPUT",
+        ErrorClass::Retryable => "WCOL_RETRYABLE",
+        ErrorClass::Bug => "WCOL_BUG",
+    }
+}
 
-fn answer(request: &Request, gate: &Gate, to: &Callback) -> WcolResult<()> {
-    let tables = request.tables.iter();
-    let tables = tables.map(|(name, given)| table(name, given.files.clone(), &given.types));
-    let tables = tables.collect::<WcolResult<Vec<_>>>()?;
-    let (threads, limits) = limits(request.threads, request.memory, PARTS)?;
-    let query = Query::open(&tables, &request.sql, limits)?;
+fn answer(connection: &Connection, request: Request, gate: &Gate, to: &Callback) -> WcolResult<()> {
+    let cores = || available_parallelism().map_or(1, usize::from);
+    let threads = Threads::new(request.threads.unwrap_or_else(cores));
+    let query = Query {
+        tables: connection.tables()?,
+        sql: request.sql,
+        limits: Limits {
+            scans: default_scans(threads.workers),
+            memory: match request.memory {
+                Memory::Bytes(bytes) => bytes,
+                Memory::Part(of) => usable()? / of,
+            },
+        },
+    };
     let mut columns = Vec::new();
     query.rows(threads, gate.stopped(), |answer| {
         match answer {
@@ -86,4 +101,12 @@ fn answer(request: &Request, gate: &Gate, to: &Callback) -> WcolResult<()> {
         }
         Ok(())
     })
+}
+
+fn usable() -> WcolResult<u64> {
+    let unknown = || {
+        let why = "cannot read the machine's memory: give `memory`";
+        WcolError::new(ErrorClass::BadInput, why)
+    };
+    usable_memory().ok_or_else(unknown)
 }

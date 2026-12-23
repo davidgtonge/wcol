@@ -25,4 +25,6 @@ pub use batch::{
 };
 pub use mask::SelectionMask;
 pub use wcs_projection::owned_batch_from_projection_body_with_dicts;
-pub use wcs_row_stream::{RowBatchWcsEgress, RowBatchWcsIngress, DECODED_PER_FRAME_BYTE};
+pub use wcs_row_stream::{
+    RowBatchWcsEgress, RowBatchWcsIngress, RowFrameForward, DECODED_PER_FRAME_BYTE,
+};

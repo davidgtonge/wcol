@@ -1,9 +1,9 @@
-import { events } from './events.js';
+import { Connection } from './events.js';
 
 export { WcolError } from './error.js';
 
 /**
- * @import { Batch, Column, Options, Query as QueryOf, Row, Tables } from './index.d.ts'
+ * @import { Batch, Column, Connection as Connected, Limits, Options, Query as QueryOf, Row, Tables } from './index.d.ts'
  *
  * A result column as the add-on describes it: `Column` without its values.
  * @typedef {{ name: string, type: Column['type'], [detail: string]: unknown }} Named
@@ -73,12 +73,12 @@ function rowMaker(names) {
   return /** @type {any} */ (new Function('columns', 'row', `return { ${fields.join(', ')} }`));
 }
 
-/** The answer's rows, an array a batch. */
-async function* rowBatches(/** @type {object} */ request, /** @type {AbortSignal=} */ signal) {
+/** The rows of an answer's events, an array a batch. */
+async function* rowBatches(/** @type {AsyncIterable<any[]>} */ events) {
   /** @type {Named[]} */
   let columns = [];
   let make = rowMaker([]);
-  for await (const [kind, ...rest] of events({ ...request, form: 'rows' }, signal)) {
+  for await (const [kind, ...rest] of events) {
     if (kind === 'columns') {
       columns = JSON.parse(rest[0]);
       make = rowMaker(distinct(columns));
@@ -93,12 +93,12 @@ async function* rowBatches(/** @type {object} */ request, /** @type {AbortSignal
   }
 }
 
-/** The answer's batches of typed arrays, at least one. */
-async function* columnBatches(/** @type {object} */ request, /** @type {AbortSignal=} */ signal) {
+/** The batches of typed arrays of an answer's events, at least one. */
+async function* columnBatches(/** @type {AsyncIterable<any[]>} */ events) {
   /** @type {Named[]} */
   let columns = [];
   let empty = true;
-  for await (const [kind, ...rest] of events({ ...request, form: 'columns' }, signal)) {
+  for await (const [kind, ...rest] of events) {
     if (kind === 'columns') {
       columns = JSON.parse(rest[0]);
       continue;
@@ -147,8 +147,8 @@ class Rows {
   /** @type {Row[]} */
   #rows = [];
   #at = 0;
-  /** @type {Promise<any>} */
-  #last = Promise.resolve();
+  /** @type {Promise<any> | undefined} */
+  #last;
 
   constructor(/** @type {AsyncGenerator<Row[], void>} */ batches) {
     this.#batches = batches;
@@ -163,8 +163,9 @@ class Rows {
     if (this.#at < this.#rows.length) {
       return Promise.resolve({ value: this.#rows[this.#at++], done: false });
     }
-    // Reads that wait for a batch take turns.
-    this.#last = this.#last.then(() => this.#take());
+    // Reads that wait for a batch take turns. The first starts the query now, so that queries
+    // run in the order they are read.
+    this.#last = this.#last ? this.#last.then(() => this.#take()) : this.#take();
     return this.#last;
   }
 
@@ -187,60 +188,84 @@ class Rows {
 
 /** @implements {QueryOf<Row>} */
 class Query {
-  #request;
-  #signal;
+  #run;
   #read = false;
 
-  constructor(/** @type {object} */ request, /** @type {AbortSignal=} */ signal) {
-    this.#request = request;
-    this.#signal = signal;
+  /** @param {(form: 'rows' | 'columns') => AsyncIterable<any[]>} run gives its events */
+  constructor(run) {
+    this.#run = run;
   }
 
-  /**
-   * @template T
-   * @param {(request: object, signal?: AbortSignal) => T} how
-   */
-  #once(how) {
+  #once(/** @type {'rows' | 'columns'} */ form) {
     if (this.#read) throw new TypeError('This query was read before: call query() again.');
     this.#read = true;
-    return how(this.#request, this.#signal);
+    return this.#run(form);
   }
 
   [Symbol.asyncIterator]() {
-    return new Rows(this.#once(rowBatches));
+    return new Rows(rowBatches(this.#once('rows')));
   }
 
   async all() {
     const batches = [];
-    for await (const rows of this.#once(rowBatches)) batches.push(rows);
+    for await (const rows of rowBatches(this.#once('rows'))) batches.push(rows);
     return batches.flat();
   }
 
   columns() {
-    return this.#once(columnBatches);
+    return columnBatches(this.#once('columns'));
   }
 }
 
-/**
- * What the add-on is asked to run: `Request` of `rust/wcol-nodejs/src/run.rs`, without its form.
- * @param {Tables} tables
- * @param {string} sql
- * @param {Options} options
- */
-function request(tables, sql, { threads, memory }) {
+/** A connection to `tables`, as `index.d.ts` takes them. */
+function opened(/** @type {Tables} */ tables) {
   const named = Object.entries(tables).map(([name, given]) => {
     const { files, types = {} } =
       typeof given === 'string' || Array.isArray(given) ? { files: given } : given;
     return [name, { files: [files].flat(), types }];
   });
   if (named.length === 0) throw new TypeError('A query reads at least one table.');
-  if (typeof sql !== 'string') throw new TypeError('The SQL must be a string.');
+  return new Connection(Object.fromEntries(named));
+}
+
+/**
+ * What a query runs within, as the add-on takes it: without `memory`, one of `parts` parts of what
+ * the process may use.
+ * @param {Limits} limits
+ * @param {number} parts
+ */
+function limitsOf({ threads, memory }, parts) {
   for (const [name, value] of Object.entries({ threads, memory })) {
     if (value !== undefined && !(Number.isSafeInteger(value) && value > 0)) {
       throw new TypeError(`${name} must be a whole number above 0.`);
     }
   }
-  return { tables: Object.fromEntries(named), sql, threads, memory };
+  return { threads, memory: memory === undefined ? { part: parts } : { bytes: memory } };
+}
+
+function checked(/** @type {string} */ sql) {
+  if (typeof sql !== 'string') throw new TypeError('The SQL must be a string.');
+  return sql;
+}
+
+/**
+ * @param {Tables} tables
+ * @param {Limits} [options]
+ * @returns {Connected}
+ */
+export function connect(tables, options = {}) {
+  const connection = opened(tables);
+  // Its queries never run together, so one may use more than each of `query`'s, which may.
+  const limits = limitsOf(options, 2);
+  return {
+    query(sql, { signal } = {}) {
+      const request = { sql: checked(sql), ...limits };
+      return /** @type {any} */ (
+        new Query((form) => connection.events({ ...request, form }, signal))
+      );
+    },
+    close: () => connection.close(),
+  };
 }
 
 /**
@@ -249,6 +274,14 @@ function request(tables, sql, { threads, memory }) {
  * @param {Options} [options]
  * @returns {any}
  */
-export function query(tables, sql, options = {}) {
-  return new Query(request(tables, sql, options), options.signal);
+export function query(tables, sql, { signal, ...options } = {}) {
+  const connection = opened(tables);
+  const request = { sql: checked(sql), ...limitsOf(options, 4) };
+  return new Query(async function* (form) {
+    try {
+      yield* connection.events({ ...request, form }, signal);
+    } finally {
+      connection.close();
+    }
+  });
 }

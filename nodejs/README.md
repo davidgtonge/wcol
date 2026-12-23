@@ -1,8 +1,8 @@
 # wcol
 
-SQL over Parquet files on disk, inside Node.js. The [WCOL](https://wcol.dev) engine is written in
-Rust and runs on every core of your machine, in the same process as your code. There is no server
-and no database file.
+SQL over Parquet and CSV files on disk, inside Node.js. The [WCOL](https://wcol.dev) engine is
+written in Rust and runs on every core of your machine, in the same process as your code. There is
+no server and no database file.
 
 ```sh
 npm install wcol
@@ -54,6 +54,44 @@ for await (const { rows, columns } of query(tables, sql).columns()) {
 
 Leave the loop early, with `break` or an error, and the query stops.
 
+## A connection
+
+`connect` keeps the files open for many queries, which run one at a time:
+
+```js
+import { connect } from 'wcol';
+
+const db = connect({ hits: 'hits.parquet' });
+const [visits, regions] = await Promise.all([
+  db.query('SELECT COUNT(*) AS n FROM hits').all(),
+  db.query('SELECT DISTINCT RegionID FROM hits').all(),
+]);
+await db.close();
+```
+
+- **Order.** A query takes its place in the queue when you start to read its answer. The next one
+  starts once it has ended, failed or been stopped. A `signal` takes a waiting query out of the
+  queue: `db.query(sql, { signal })`.
+- **Do not wait for a query inside a loop over another's rows.** The second waits for the first to
+  end, and the first waits for your loop. With a small first answer it works, and once that answer
+  grows it hangs. Read the first with `all()`, or use `query()` for one of them.
+- **Memory.** `connect(tables, { threads, memory })` sets them for every query. As only one runs,
+  `memory` is the limit for all of them together. The default is half of what the process may use.
+- **Files that change.** Each query reads the files as they are when it starts. If one of them is
+  written to while a query reads it, that query fails with `WCOL_RETRYABLE`.
+- **Closing.** `close()` waits for the answers being read, then closes the files. A query read after
+  it fails with `WCOL_CLOSED`. A program can exit without it.
+
+`query()` is for one query, and many of them may run at once. With one file, a connection saves
+little: it is for the queue, and for tables of many files, which it opens only once. In the queue,
+queries asked at once do not share out the CPU and memory between them.
+
+[`examples/server.js`](https://github.com/davidgtonge/wcol/blob/main/nodejs/examples/server.js) puts
+a connection behind HTTP, and
+[`examples/clickbench.js`](https://github.com/davidgtonge/wcol/blob/main/nodejs/examples/clickbench.js)
+sends it the 43 queries of ClickBench all at once. The server has no login: it is for your own
+machine.
+
 ## Values
 
 What a value is depends on its column's type, never on the value.
@@ -99,6 +137,9 @@ query(tables, sql, {
 - A table has at most 128 files. Each is read on its own, so more files need more memory.
 - Integer columns that hold dates can be named:
   `{ hits: { files: 'hits.parquet', types: { EventDate: 'DATE', EventTime: 'TIMESTAMP_S' } } }`.
+- A table can be one CSV file, whose name ends in `.csv`. Its columns' types come from samples of
+  it, and `types: { Code: 'VARCHAR' }` reads a column as text instead. See
+  [how CSV is read](https://github.com/davidgtonge/wcol/blob/main/docs/csv.md).
 - For TypeScript, `query<{ RegionID: number; visits: number }>(…)` types the rows.
 
 ## Errors
@@ -106,8 +147,9 @@ query(tables, sql, {
 A query that fails throws a `WcolError` with a `code`:
 
 - `WCOL_REFUSED`: WCOL does not support this SQL, or cannot run it in this much memory.
-- `WCOL_BAD_INPUT`: a file or column that is not there, or a file that is not valid Parquet.
-- `WCOL_RETRYABLE`: the machine failed, such as a full disk.
+- `WCOL_BAD_INPUT`: a file or column that is not there, or a file that is not valid Parquet or CSV.
+- `WCOL_RETRYABLE`: the machine failed, such as a full disk, or a file was written to meanwhile.
+- `WCOL_CLOSED`: the connection was closed before the query was read.
 - `WCOL_BUG`: a fault in WCOL. Please [report it](https://github.com/davidgtonge/wcol/issues).
 
 ## Where it runs

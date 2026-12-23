@@ -13,7 +13,7 @@ use wcol::query::{Answer, Batch, Column, Limits, Query, Table, Tables};
 use wcol::run_native::{Executor, Threads};
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_data::{holds_null, Entry, FloatVec, OwnedColumn};
-use wcol_exec::tasks::finalise::json::write_value;
+use wcol_exec::tasks::finalise::json::{write_value, Print};
 use wcol_exec::transport::stream_pool::MAX_STREAM_INPUT_PORTS;
 use wcol_plan::plan::ResultType;
 
@@ -24,6 +24,7 @@ const LIMITS: Limits = Limits {
     memory: 1 << 30,
 };
 const HITS: &str = "data/hits_subset_500k.parquet";
+const DECIMALS: &str = "tests/fixtures/features/decimals.parquet";
 
 fn root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
@@ -273,6 +274,32 @@ fn every_answers_rows_are_its_jsons_and_of_their_declared_types() {
     println!("{same} of {} queries answered", queries.len());
     assert!(wrong.is_empty(), "{}:\n{}", wrong.len(), wrong.join("\n"));
     assert!(same > queries.len() / 2, "most queries have an answer");
+}
+
+/// A subquery without a row is a NULL of no type to the plan: what is beside it is of the column's
+/// type still.
+#[test]
+fn a_value_beside_an_empty_subquery_is_of_its_columns_type() {
+    for (value, print) in [
+        ("MIN(m)", Print::Decimal { scale: 2 }),
+        ("MIN(x)", Print::Plain),
+    ] {
+        let none = format!("SELECT {value} FROM hits WHERE id < 0");
+        let sql = format!("SELECT COALESCE(id, ({none})) AS v FROM hits WHERE id = 7");
+        let (columns, rows, odd) = rows(&open(DECIMALS, &sql).unwrap()).unwrap();
+        assert_eq!((columns[0].ty.print(), odd), (print, None), "{sql}");
+        assert_eq!(rows[0][0].as_f64(), Some(7.0), "{sql}");
+    }
+}
+
+/// Its digits are not known where only a double holds it, as the message says.
+#[test]
+fn a_subquerys_decimal_past_64_bits_is_refused_but_as_a_double() {
+    let past = "NULLIF(id, 1) + (SELECT SUM(big) * 1.00001 FROM hits)";
+    let refused = rows(&open(DECIMALS, &format!("SELECT {past} FROM hits")).unwrap());
+    assert_eq!(refused.unwrap_err().class(), ErrorClass::Refused);
+    let double = format!("SELECT CAST({past} AS DOUBLE) AS v FROM hits");
+    assert_eq!(rows(&open(DECIMALS, &double).unwrap()).unwrap().2, None);
 }
 
 const EVERY_ROW: &str = "SELECT WatchID, URL FROM hits";

@@ -12,7 +12,7 @@ use arrow_array::{Array, RecordBatch, RecordBatchReader};
 use arrow_schema::{ArrowError, DataType, SchemaRef, TimeUnit as ArrowUnit};
 use serde_json::{json, Value};
 use wcol::arrow::RecordBatches;
-use wcol::query::{Limits, Query, Table};
+use wcol::query::{Limits, Query, Table, Tables};
 use wcol::run_native::{Executor, Threads};
 use wcol_data::catalog::TimeUnit;
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
@@ -37,10 +37,19 @@ fn table(name: &str, files: impl IntoIterator<Item = impl AsRef<Path>>) -> Table
     }
 }
 
+/// `sql` over `tables`.
+fn query(tables: Vec<Table>, sql: &str) -> WcolResult<Query> {
+    Ok(Query {
+        tables: Arc::new(Tables::open(tables)?),
+        sql: sql.into(),
+        limits: LIMITS,
+    })
+}
+
 /// `sql` over `file` as table `hits` or, if it reads none, `t`.
 fn open(file: impl AsRef<Path>, sql: &str) -> WcolResult<Query> {
     let name = if sql.contains("hits") { "hits" } else { "t" };
-    Query::open(&[table(name, [file])], sql, LIMITS)
+    query(vec![table(name, [file])], sql)
 }
 
 fn root() -> PathBuf {
@@ -90,7 +99,7 @@ fn cases(list: &str, under: &str, name: &str) -> Vec<(Vec<Table>, String)> {
 
 /// Whether `sql` over `tables` has an answer, the same both ways: if not, what is different.
 fn compare(tables: &[Table], sql: &str) -> Result<bool, String> {
-    let Ok(query) = Query::open(tables, sql, LIMITS) else {
+    let Ok(query) = query(tables.to_vec(), sql) else {
         return Ok(false);
     };
     let json = query.json(0, Executor::Threads(Threads::new(1)));
@@ -263,7 +272,7 @@ fn a_type_is_what_the_plan_computes() {
     ];
     let types = |select: &str| {
         let sql = format!("SELECT {select} FROM visits v JOIN people p ON v.person = p.id");
-        let (schema, _) = answer(Query::open(&tables, &sql, LIMITS).unwrap()).unwrap();
+        let (schema, _) = answer(query(tables.to_vec(), &sql).unwrap()).unwrap();
         let types = schema
             .fields()
             .iter()

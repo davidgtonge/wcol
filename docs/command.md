@@ -43,6 +43,7 @@ Options come before or after the file and the query, which are always in that or
 | `--source NAME=FILE,…` | the file before the query | A table's name and [its files](#several-files), once for each table |
 | `--types COLUMN=TYPE,…` | the file's own types | Reads whole numbers [as dates or times](#dates-kept-as-numbers). With `--source`, these are columns of the table that `--table` names |
 | `--row-cap N` | 100,000 | The most rows to print. `0` prints them all |
+| `--timeout SECONDS` | no limit | How long the command may run, in whole seconds. Past that it stops [with an error](#errors) |
 | `--memory BYTES` | most of the machine's memory | [The memory budget](#memory-and-threads), in bytes |
 | `--output FILE` or `FOLDER/` | the answer is printed | [Writes the answer](transform.md#on-your-machine) as a Parquet file, or a folder of them. It replaces nothing |
 | `--partition-by COLUMN,…` | all rows together | With `--output`, [a folder for each value](transform.md#a-folder-for-each-value) |
@@ -103,7 +104,7 @@ wcol hits_subset_500k.parquet \
 
 ## Memory and threads
 
-A query keeps to a memory budget. It is three quarters of the machine's memory, or all but 1 GiB of it on a machine with more than 4 GiB. In a container, the container's limit counts as the machine's memory. What does not fit in the budget goes to temporary files, which are gone when the command ends.
+A query keeps to a memory budget. It is three quarters of the machine's memory, or all but 1 GiB of it on a machine with more than 4 GiB. In a container, the container's limit counts as the machine's memory. What does not fit in the budget goes to temporary files, which only your user can open and which are gone when the command ends.
 
 To leave more for other programs, set a smaller budget. This is 256 MiB, on two threads:
 
@@ -121,6 +122,10 @@ The budget covers the query's own data. The program needs up to about 125 MiB on
 A query that cannot run in its budget is refused before it starts, with a message that says how much it needs. Fewer threads need less.
 
 Temporary files go to the folder that `TMPDIR` names, or `/tmp`.
+
+## Files you do not trust
+
+A file of a few hundred bytes can claim billions of rows, which take minutes to add up. Set `--timeout` when a file or a query comes from someone else, so that it cannot run for ever. The time counts from when the command starts, and includes printing the answer. An answer that is still printing when it runs out is cut short, so check that the command exited with 0. An export that runs out of time leaves no file.
 
 ## Errors
 
@@ -142,4 +147,5 @@ unknown column
 | `unknown column` | Check the name. Case does not matter |
 | `FROM … is not a table in sources` | Call the table `hits`, or name it with `--table` or `--source` |
 | `sql is not supported by the planner: …` | WCOL [does not run this SQL](queries.md#write-this-instead). The rest of the message says which part |
+| `the query took longer than --timeout …` | Raise `--timeout`, or ask for less |
 | `… over the host's budget of …` | Raise `--memory`, or lower `--threads` |

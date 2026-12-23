@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use wcol::alloc_track::{reset_peak, snapshot};
 use wcol::arrow::RecordBatches;
-use wcol::query::{Limits, Query, Table};
+use wcol::query::{Limits, Query, Table, Tables};
 use wcol::run_native::Threads;
 
 const MIB: usize = 1 << 20;
@@ -29,7 +29,11 @@ fn query(sql: &str, stop: &Arc<AtomicBool>) -> RecordBatches {
         scans: 2,
         memory: MEMORY as u64,
     };
-    let query = Query::open(&[table], sql, limits).unwrap();
+    let query = Query {
+        tables: Arc::new(Tables::open(vec![table]).unwrap()),
+        sql: sql.into(),
+        limits,
+    };
     query
         .record_batches(Threads::new(4), Arc::clone(stop))
         .unwrap()

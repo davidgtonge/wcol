@@ -82,9 +82,9 @@ await db.close();
 - **Closing.** `close()` waits for the answers being read, then closes the files. A query read after
   it fails with `WCOL_CLOSED`. A program can exit without it.
 
-`query()` is for one query, and many of them may run at once. A connection saves opening the files
-again, which matters most with many files. Its main use is the queue: queries asked at once do not
-share out the CPU and memory between them.
+`query()` is for one query, and many of them may run at once. With one file, a connection saves
+little: it is for the queue, and for tables of many files, which it opens only once. In the queue,
+queries asked at once do not share out the CPU and memory between them.
 
 [`examples/server.js`](https://github.com/davidgtonge/wcol/blob/main/nodejs/examples/server.js) puts
 a connection behind HTTP, and

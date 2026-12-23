@@ -511,6 +511,7 @@ fn a_stopped_command_leaves_nothing() {
         &["--output", "out.parquet"][..],
         &["--output", "out/"],
         &["--output", "out", "--partition-by", "b"],
+        &["--output", "out/", "--timeout", "600"],
     ] {
         for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
             let args = [&[source, sql, "--table", "t"], options].concat();
@@ -520,9 +521,27 @@ fn a_stopped_command_leaves_nothing() {
             }
             // SAFETY: the child is not waited for yet, so its id is its own.
             unsafe { libc::kill(child.id() as libc::pid_t, signal) };
-            assert_eq!(child.wait().unwrap().signal(), Some(signal));
+            let ended = child.wait().unwrap();
+            assert_eq!(ended.signal(), Some(signal), "{options:?}: {ended}");
             assert_eq!(folder.names(), ["source.parquet"], "{options:?}");
         }
+    }
+}
+
+/// So does its time limit.
+#[test]
+fn a_command_out_of_time_leaves_nothing() {
+    let folder = Folder::new("out-of-time");
+    let source = fixture_path("rows/billions_of_rows.parquet");
+    let source = source.to_str().unwrap();
+    for to in ["out.parquet", "out/"] {
+        let args = [source, "SELECT v FROM t", "--table", "t", "--threads", "2"];
+        let args = [&args[..], &["--output", to, "--timeout", "1"]].concat();
+        let output = wcol(&args).current_dir(&folder.0).output().unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        let why = "the query took longer than --timeout 1\n";
+        assert_eq!(said(&output), ("", why));
+        assert!(folder.names().is_empty(), "{:?}", folder.names());
     }
 }
 

@@ -61,6 +61,10 @@ kmeans = ["wcol-exec/kmeans", "wcol-plan/kmeans"]
 name = "clickbench_exec_group"
 path = "tests/runtime/clickbench_exec_group.rs"
 [[test]]
+name = "command"
+path = "tests/runtime/command.rs"
+required-features = ["native"]
+[[test]]
 name = "duckdb_fixture"
 path = "tests/runtime/duckdb_fixture.rs"
 [[test]]

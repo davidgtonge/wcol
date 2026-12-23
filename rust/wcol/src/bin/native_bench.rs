@@ -55,11 +55,12 @@ use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use wcol::alloc_track;
 use wcol::footer_cache::{FooterCache, FOOTER_CACHE_BYTES};
-use wcol::native_job::{json_body, plan, run_job, GraphRun, Out};
+use wcol::native_job::{json_job, plan, run_job, GraphRun, Out};
 use wcol::run_native::{Executor, Memory, NativeRun, Order, Source, Threads};
 use wcol::usage::usage;
 use wcol_data::error::ErrorClass;
 use wcol_parquet::Plan;
+use wcol_plan::plan::job::{parse_hints, Host, Job, PlannerHints};
 use wcol_plan::plan::job_plan::PlanRequest;
 
 /// Workers' batch rows (`plan-dispatch.ts`).
@@ -80,7 +81,8 @@ struct Args {
     runs: usize,
     nodes: u32,
     executor: Executor,
-    hints: Map<String, Value>,
+    /// The jobs' hints: the native host's, its budget, and what `--hints` adds.
+    hints: PlannerHints,
     budget: Option<u64>,
     footer_cache: u64,
 }
@@ -92,7 +94,7 @@ fn parse_args() -> Result<Args, String> {
     let mut nodes = 1;
     let mut workers = 0;
     let mut io = None;
-    let mut hints = Map::new();
+    let mut hints = PlannerHints::default();
     let mut budget = None;
     let mut footer_cache = FOOTER_CACHE_BYTES;
     let number = |value: Option<String>, flag: &str| {
@@ -109,10 +111,11 @@ fn parse_args() -> Result<Args, String> {
             "--memory" => budget = Some(number(args.next(), "--memory")? as u64),
             "--footer-cache" => footer_cache = number(args.next(), "--footer-cache")? as u64,
             "--hints" => {
-                hints = args
+                let given: Map<String, Value> = args
                     .next()
                     .and_then(|v| serde_json::from_str(&v).ok())
-                    .ok_or("--hints needs a JSON object")?
+                    .ok_or("--hints needs a JSON object")?;
+                hints = parse_hints(&Value::Object(given))?;
             }
             _ if path.is_none() => path = Some(arg),
             other => return Err(format!("unexpected argument {other}")),
@@ -140,7 +143,11 @@ fn parse_args() -> Result<Args, String> {
         runs,
         nodes,
         executor,
-        hints,
+        hints: PlannerHints {
+            host: Host::Native,
+            memory_bytes: budget.or(hints.memory_bytes).filter(|&bytes| bytes > 0),
+            ..hints
+        },
         budget,
         footer_cache,
     })
@@ -199,18 +206,18 @@ fn line(report: Map<String, Value>, answer: Option<&str>) -> String {
 
 /// A query planned, and its counted run: what it allocated, and its answer's JSON.
 struct Counted {
-    body: String,
+    job: Job,
     plan_ms: f64,
     memory: Value,
     answer: String,
 }
 
-/// The plan request for a job `body` over the file whose footer is `footer`.
-fn request<'a>(body: &'a str, footer: Arc<Plan>, args: &Args) -> PlanRequest<'a> {
+/// The plan request for `job` over the file whose footer is `footer`.
+fn request(job: Job, footer: Arc<Plan>, args: &Args) -> PlanRequest {
     PlanRequest {
         max_nodes: args.nodes,
         batch_rows: BATCH_ROWS,
-        body,
+        job,
         footers: vec![footer],
         min_bytes_per_node: None,
         hash_reducers: None,
@@ -225,11 +232,11 @@ fn counted(
     sql: &str,
     args: &Args,
 ) -> Result<Counted, Map<String, Value>> {
-    let body = json_body("hits", sql, ROW_CAP, args.budget, &args.hints);
+    let job = json_job("hits", Vec::new(), sql, ROW_CAP, args.hints);
     let footer = footers
         .footer(file)
         .map_err(|why| report("run failed", why))?;
-    let request = request(&body, footer, args);
+    let request = request(job, footer, args);
     let planning = Instant::now();
     let planned = plan(&request);
     let plan_ms = ms(planning.elapsed());
@@ -280,7 +287,7 @@ fn counted(
         "process": process.map(|process| process.json(before.live_bytes)),
     });
     Ok(Counted {
-        body,
+        job: request.job,
         plan_ms,
         memory,
         answer: ran.json,
@@ -302,7 +309,7 @@ fn timed(
             Ok(footer) => footer,
             Err(why) => return (report("run failed", why), None),
         };
-        let request = request(&counted.body, footer, args);
+        let request = request(counted.job.clone(), footer, args);
         let job = match plan(&request) {
             Ok(job) => job,
             Err(why) => return (report("plan failed", why.to_string()), None),

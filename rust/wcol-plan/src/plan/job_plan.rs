@@ -8,14 +8,14 @@
 use std::ops::Range;
 use std::sync::Arc;
 
-use serde_json::Value;
-
 use crate::plan::distributed::{estimate_output_bytes, workers_for_target_file};
 use crate::plan::execution_graph::{
     attach_output_plan, encode_execution_plan_wire, write_json_at_root, ExecutionPlan,
     RootOutputKind, TaskProgram,
 };
-use crate::plan::job::{optional_u64, parse_job_request, JobRequest, NamedObject, ObjectLocation};
+use crate::plan::job::{
+    parse_job, Host, Job, JobRequest, NamedObject, ObjectLocation, PlannerHints,
+};
 use crate::plan::join_plan::plan_join;
 use crate::plan::late_rows::{plan_late_pick, plan_late_read, LateOutput};
 use crate::plan::output_plan::{
@@ -88,56 +88,46 @@ pub enum JobPlan {
     },
 }
 
-/// The parsed request and the objects whose footers [`plan_job`] needs, in order.
-pub fn job_sources(body: &str) -> WcolResult<(JobRequest, Vec<ObjectLocation>)> {
-    let request = parse_job_request(body).map_err(|e| WcolError::new(ErrorClass::BadInput, e))?;
-    let sources = match &request {
+/// The parsed job and the objects whose footers [`plan_job`] needs, in order.
+pub fn job_sources(body: &str) -> WcolResult<(Job, Vec<ObjectLocation>)> {
+    let job = parse_job(body).map_err(|e| WcolError::new(ErrorClass::BadInput, e))?;
+    let sources = match &job.request {
         JobRequest::Json { source, .. }
         | JobRequest::Parquet { source, .. }
         | JobRequest::CreateModel { source, .. } => source.locations.clone(),
     };
-    Ok((request, sources))
+    Ok((job, sources))
 }
 
-/// The first graph of `request`, over `footers`, one per [`job_sources`] entry.
+/// The first graph of `job`, over `footers`, one per [`job_sources`] entry.
 pub fn plan_job(
-    request: &JobRequest,
+    job: &Job,
     footers: &[Arc<Plan>],
     max_nodes: u32,
     batch_rows: u32,
     min_bytes_per_node: Option<u64>,
     hash_reducers: Option<u32>,
-    job_body: &str,
 ) -> WcolResult<JobPlan> {
     let host = PlanRequest {
         max_nodes,
         batch_rows,
-        body: job_body,
+        job: job.clone(),
         footers: footers.to_vec(),
         min_bytes_per_node,
         hash_reducers,
     };
-    plan_steps(request, &host, &[])
+    plan_next(&host, &[])
 }
 
 /// The graph of the job `host` asks for that runs after `steps`, what its step graphs
 /// ([`JobPlan::StepJson`], [`JobPlan::StepParquet`]) gave in the order they ran: root rows, or
 /// a table's footers. Planned again from the job alone, as each was: a new attempt runs every
 /// step again.
-pub fn plan_next(host: &PlanRequest<'_>, steps: &[&[u8]]) -> WcolResult<JobPlan> {
-    let (job, _) = job_sources(host.body)?;
-    plan_steps(&job, host, steps)
-}
-
-fn plan_steps(
-    request: &JobRequest,
-    host: &PlanRequest<'_>,
-    steps: &[&[u8]],
-) -> WcolResult<JobPlan> {
+pub fn plan_next(host: &PlanRequest, steps: &[&[u8]]) -> WcolResult<JobPlan> {
     let &PlanRequest {
         max_nodes,
         batch_rows,
-        body: job_body,
+        ref job,
         ref footers,
         min_bytes_per_node,
         hash_reducers,
@@ -159,9 +149,9 @@ fn plan_steps(
             ));
         }
     }
-    let config = job_config(max_nodes, min_bytes_per_node, hash_reducers, job_body)
+    let config = job_config(max_nodes, min_bytes_per_node, hash_reducers, &job.hints)
         .map_err(|e| WcolError::new(ErrorClass::BadInput, e))?;
-    match request {
+    match &job.request {
         #[cfg(not(feature = "kmeans"))]
         JobRequest::CreateModel { .. } => Err(WcolError::new(
             ErrorClass::Refused,
@@ -395,7 +385,8 @@ fn plan_steps(
                 // `partitionBy` names output columns, which only the plan knows: plan once to
                 // learn them, then again with the sink told which ordinals split the files.
                 let names: Vec<String> = placed.2.iter().map(|col| col.name.clone()).collect();
-                config.partition_columns = request
+                config.partition_columns = job
+                    .request
                     .bind_partition_by(&names)
                     .map_err(|e| WcolError::new(ErrorClass::BadInput, e))?;
                 // A path holds a stored integer or text, not a typed column's printed value.
@@ -561,10 +552,10 @@ fn job_config(
     max_nodes: u32,
     min_bytes_per_node: Option<u64>,
     hash_reducers: Option<u32>,
-    job_body: &str,
+    hints: &PlannerHints,
 ) -> Result<PhysicalPlannerConfig, String> {
     let mut config = PhysicalPlannerConfig::for_coordinator(max_nodes);
-    apply_planner_hints(&mut config, job_body)?;
+    apply_planner_hints(&mut config, hints);
     if let Some(bytes) = min_bytes_per_node {
         if bytes == 0 {
             return Err("min_bytes_per_node must be at least 1".into());
@@ -837,10 +828,10 @@ pub fn encode_job_plan(plan: &JobPlan) -> Vec<u8> {
 }
 
 /// A host planning request: the job, its footers, and the host's planner overrides.
-pub struct PlanRequest<'a> {
+pub struct PlanRequest {
     pub max_nodes: u32,
     pub batch_rows: u32,
-    pub body: &'a str,
+    pub job: Job,
     /// One footer per [`job_sources`] entry, in that order: shared, as a long-lived host keeps
     /// its parsed footers between jobs.
     pub footers: Vec<Arc<Plan>>,
@@ -851,12 +842,13 @@ pub struct PlanRequest<'a> {
 /// Host input: `u32` max nodes, `u32` batch rows, bytes job JSON, `u32` footer count, then
 /// per footer `u64` file size and bytes footer (in [`job_sources`] order). Optional trailing
 /// `u32` min bytes per node; a second trailing `u32` is a hash-reducer override (`0` omits).
-fn parse_plan_request(input: &[u8]) -> WcolResult<PlanRequest<'_>> {
+fn parse_plan_request(input: &[u8]) -> WcolResult<PlanRequest> {
     let mut cur = input;
     let max_nodes = take_u32(&mut cur)?;
     let batch_rows = take_u32(&mut cur)?;
     let body = std::str::from_utf8(take_bytes(&mut cur)?)
         .map_err(|_| WcolError::new(ErrorClass::BadInput, "job is not UTF-8"))?;
+    let (job, _) = job_sources(body)?;
     let footers = take_footers(&mut cur)?;
     let min_raw = if cur.is_empty() {
         None
@@ -886,7 +878,7 @@ fn parse_plan_request(input: &[u8]) -> WcolResult<PlanRequest<'_>> {
     Ok(PlanRequest {
         max_nodes,
         batch_rows,
-        body,
+        job,
         footers,
         min_bytes_per_node,
         hash_reducers: hash_raw.filter(|&count| count > 0),
@@ -907,50 +899,30 @@ pub fn plan_job_wire(input: &[u8]) -> WcolResult<Vec<u8>> {
     )?))
 }
 
-fn apply_planner_hints(config: &mut PhysicalPlannerConfig, body: &str) -> Result<(), String> {
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(body) else {
-        return Ok(());
-    };
-    // A job planned for the native host moves its cross-slot edges between threads. Workers
-    // refuse the plan (the coordinator does not know the transport), so nothing runs it there.
-    let native = match value.get("host") {
-        None => false,
-        Some(host) if host.as_str() == Some("native") => {
-            config.cross_slot = CrossSlot::Thread;
-            config.fetch_depth = NATIVE_FETCH_DEPTH;
-            config.reads_ahead = Some(NATIVE_READS_AHEAD);
-            true
-        }
-        Some(host) => return Err(format!("unknown host {host}: only \"native\" is a host")),
-    };
-    // Spill is the default; `groupSpill: false` keeps reducers in memory and fails on budget.
-    match value.get("groupSpill") {
-        None | Some(Value::Null) => {}
-        Some(&Value::Bool(enabled)) => config.hash_aggregate.group_spill_enabled = enabled,
-        Some(_) => return Err("groupSpill must be true or false".into()),
+fn apply_planner_hints(config: &mut PhysicalPlannerConfig, hints: &PlannerHints) {
+    if let Some(enabled) = hints.group_spill {
+        config.hash_aggregate.group_spill_enabled = enabled;
     }
-    // 0 is no count, as when the field is left out.
-    let count = |name: &str| {
-        optional_u64(value.get(name), name).map(|count| count.filter(|&count| count > 0))
-    };
-    let target = count("targetGroupBytes")?;
-    if let Some(bytes) = target {
+    if let Some(bytes) = hints.target_group_bytes {
         config.hash_aggregate.target_group_bytes = bytes;
     }
-    // A native host sizes its reducers' tables when it opens the graph, unless the job fixes
-    // their target.
-    if native && target.is_none() {
-        config.hash_aggregate.tables = Tables::HostShare;
+    // A job planned for the native host moves its cross-slot edges between threads. Workers
+    // refuse the plan (the coordinator does not know the transport), so nothing runs it there.
+    if hints.host == Host::Native {
+        config.cross_slot = CrossSlot::Thread;
+        config.fetch_depth = NATIVE_FETCH_DEPTH;
+        config.reads_ahead = Some(NATIVE_READS_AHEAD);
+        // It sizes its reducers' tables when it opens the graph, unless the job fixes their target.
+        if hints.target_group_bytes.is_none() {
+            config.hash_aggregate.tables = Tables::HostShare;
+        }
     }
-    if let Some(reducers) = count("hashReducers")? {
-        let reducers = u32::try_from(reducers).map_err(|_| "hashReducers does not fit")?;
+    if let Some(reducers) = hints.hash_reducers {
         config.hash_aggregate.reducers = Some(reducers);
     }
-    // The memory the host runs each graph within, every task's floor reserved at once.
-    if let Some(memory) = count("memoryBytes")? {
+    if let Some(memory) = hints.memory_bytes {
         config.within(memory);
     }
-    Ok(())
 }
 
 /// Host input: `u32` footer count, then per footer `u64` file_size + bytes thrift footer.
@@ -1013,10 +985,17 @@ pub(crate) fn take_bytes<'a>(cur: &mut &'a [u8]) -> Result<&'a [u8], String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::plan::job::parse_hints;
+
+    fn hint(config: &mut PhysicalPlannerConfig, body: &str) -> Result<(), String> {
+        let hints = parse_hints(&serde_json::from_str(body).unwrap())?;
+        apply_planner_hints(config, &hints);
+        Ok(())
+    }
 
     fn hinted(body: &str) -> Result<crate::plan::physical_plan::HashAggregateConfig, String> {
         let mut config = PhysicalPlannerConfig::default();
-        apply_planner_hints(&mut config, body)?;
+        hint(&mut config, body)?;
         Ok(config.hash_aggregate)
     }
 
@@ -1029,8 +1008,8 @@ mod tests {
     #[test]
     fn create_model_without_kmeans_is_refused() {
         let body = r#"{"sources":{"t":{"key":"http://x/t.parquet"}},"sql":"CREATE MODEL m OPTIONS (model_type='kmeans', num_clusters=2) AS SELECT d, p FROM t"}"#;
-        let (request, _) = job_sources(body).unwrap();
-        let Err(error) = plan_job(&request, &[], 4, 1024, None, None, body) else {
+        let (job, _) = job_sources(body).unwrap();
+        let Err(error) = plan_job(&job, &[], 4, 1024, None, None) else {
             panic!("CREATE MODEL planned without the kmeans feature");
         };
         assert_eq!(error.class(), ErrorClass::Refused);
@@ -1073,7 +1052,7 @@ mod tests {
     fn a_native_host_reads_one_buffer_ahead() {
         let window = |body: &str| {
             let mut config = PhysicalPlannerConfig::default();
-            apply_planner_hints(&mut config, body).unwrap();
+            hint(&mut config, body).unwrap();
             (config.fetch_depth, config.reads_ahead)
         };
         assert_eq!(window(r#"{"sql":"SELECT 1"}"#), (8, None));
@@ -1087,7 +1066,7 @@ mod tests {
     fn a_hosts_memory_sizes_the_plan_to_it() {
         let config = |body: &str| {
             let mut config = PhysicalPlannerConfig::for_coordinator(4);
-            apply_planner_hints(&mut config, body).unwrap();
+            hint(&mut config, body).unwrap();
             config
         };
         let mut within = PhysicalPlannerConfig::for_coordinator(4);

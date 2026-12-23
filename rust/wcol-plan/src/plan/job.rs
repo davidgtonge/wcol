@@ -1,4 +1,5 @@
 //! Day-1 coordinator job request: one source object, a sink, and attempt publication.
+//! A host in the same process makes a [`Job`]; the others send its JSON ([`parse_job`]).
 //!
 //! SQL still chooses the rows. This module checks the request and, once the caller
 //! has the query's output field names, binds `partitionBy` to those fields.
@@ -58,6 +59,45 @@ pub enum JobRequest {
     },
 }
 
+/// A job: what it asks for, and its hints to the planner.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Job {
+    pub request: JobRequest,
+    pub hints: PlannerHints,
+}
+
+/// What runs a job's plan: Wasm in a Durable Object or a browser, or the native host.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Host {
+    #[default]
+    Wasm,
+    Native,
+}
+
+/// What a job tells the planner beside its request. An unset hint, `None`, is the planner's to
+/// choose; no count is 0.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PlannerHints {
+    pub host: Host,
+    /// Spill is the default; `false` keeps reducers in memory and fails on budget.
+    pub group_spill: Option<bool>,
+    pub target_group_bytes: Option<u64>,
+    pub hash_reducers: Option<u32>,
+    /// The memory the host runs each graph within, every task's floor reserved at once.
+    pub memory_bytes: Option<u64>,
+}
+
+impl PlannerHints {
+    /// The native host's, which runs each graph within `memory` bytes (none: no limit).
+    pub fn native(memory: Option<u64>) -> Self {
+        Self {
+            host: Host::Native,
+            memory_bytes: memory.filter(|&bytes| bytes > 0),
+            ..Self::default()
+        }
+    }
+}
+
 impl JobRequest {
     pub fn idempotency_key(&self) -> Option<&str> {
         match self {
@@ -86,9 +126,44 @@ impl JobRequest {
     }
 }
 
-/// Parse a `POST /jobs` body. Day 1 executes one source table.
-pub fn parse_job_request(body: &str) -> Result<JobRequest, String> {
+/// Parse a `POST /jobs` body.
+pub fn parse_job(body: &str) -> Result<Job, String> {
     let value: Value = serde_json::from_str(body).map_err(|err| format!("job json: {err}"))?;
+    Ok(Job {
+        request: parse_request(&value)?,
+        hints: parse_hints(&value)?,
+    })
+}
+
+/// The hints among a job body's fields. A count of 0 is none, as when the field is left out.
+pub fn parse_hints(value: &Value) -> Result<PlannerHints, String> {
+    let host = match value.get("host") {
+        None => Host::Wasm,
+        Some(host) if host.as_str() == Some("native") => Host::Native,
+        Some(host) => return Err(format!("unknown host {host}: only \"native\" is a host")),
+    };
+    let group_spill = match value.get("groupSpill") {
+        None | Some(Value::Null) => None,
+        Some(&Value::Bool(enabled)) => Some(enabled),
+        Some(_) => return Err("groupSpill must be true or false".into()),
+    };
+    let count = |name: &str| {
+        optional_u64(value.get(name), name).map(|count| count.filter(|&count| count > 0))
+    };
+    Ok(PlannerHints {
+        host,
+        group_spill,
+        target_group_bytes: count("targetGroupBytes")?,
+        hash_reducers: count("hashReducers")?
+            .map(u32::try_from)
+            .transpose()
+            .map_err(|_| "hashReducers does not fit")?,
+        memory_bytes: count("memoryBytes")?,
+    })
+}
+
+/// Day 1 executes one source table.
+fn parse_request(value: &Value) -> Result<JobRequest, String> {
     let obj = value
         .as_object()
         .ok_or_else(|| "job body must be an object".to_string())?;
@@ -310,17 +385,24 @@ fn parse_types(value: Option<&Value>, what: &str) -> Result<Vec<(String, Logical
         .as_object()
         .ok_or_else(|| format!("{what}.types must be an object of column names"))?;
     let typed = |(column, ty): (&String, &Value)| {
-        let logical = match ty.as_str() {
-            Some("DATE") => Logical::Date,
-            Some("TIMESTAMP_S") => Logical::Timestamp {
-                unit: TimeUnit::Seconds,
-                utc: false,
-            },
-            _ => return Err(format!("{what}.types.{column} must be DATE or TIMESTAMP_S")),
-        };
+        let logical = ty.as_str().and_then(source_type);
+        let logical =
+            logical.ok_or_else(|| format!("{what}.types.{column} must be DATE or TIMESTAMP_S"))?;
         Ok((column.clone(), logical))
     };
     types.iter().map(typed).collect()
+}
+
+/// The type a source's `types` names.
+pub fn source_type(name: &str) -> Option<Logical> {
+    match name {
+        "DATE" => Some(Logical::Date),
+        "TIMESTAMP_S" => Some(Logical::Timestamp {
+            unit: TimeUnit::Seconds,
+            utc: false,
+        }),
+        _ => None,
+    }
 }
 
 /// `{bucket, key}`, `{key: url}`, `{bucket, keys: [...]}`, or `{keys: [url, ...]}`.
@@ -396,7 +478,7 @@ fn required_string(value: &Value, name: &str) -> Result<String, String> {
         .ok_or_else(|| format!("output.{name} is required"))
 }
 
-pub(crate) fn optional_u64(value: Option<&Value>, name: &str) -> Result<Option<u64>, String> {
+fn optional_u64(value: Option<&Value>, name: &str) -> Result<Option<u64>, String> {
     match value {
         None | Some(Value::Null) => Ok(None),
         Some(Value::Number(number)) => number
@@ -410,6 +492,10 @@ pub(crate) fn optional_u64(value: Option<&Value>, name: &str) -> Result<Option<u
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn parse_job_request(body: &str) -> Result<JobRequest, String> {
+        parse_job(body).map(|job| job.request)
+    }
 
     fn hits() -> &'static str {
         r#"{

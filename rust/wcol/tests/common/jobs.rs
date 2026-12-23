@@ -20,6 +20,7 @@ use wcol_exec::transport::stream_pool::{
 };
 use wcol_parquet::{plan_footer, Plan};
 use wcol_plan::plan::execution_graph::result_json;
+use wcol_plan::plan::job::{source_type, PlannerHints};
 use wcol_plan::plan::job_plan::{job_sources, plan_job, JobPlan, PlanRequest};
 use wcol_plan::plan::ExecutionPlan;
 
@@ -58,10 +59,10 @@ pub fn for_native(body: &str) -> String {
 /// scans of `batch_rows` rows.
 pub fn plan(body: &str, files: &[&[u8]], nodes: u32, batch_rows: u32) -> WcolResult<JobPlan> {
     let body = &for_native(body);
-    let (request, sources) = job_sources(body)?;
+    let (job, sources) = job_sources(body)?;
     assert_eq!(sources.len(), files.len());
     let footers: Vec<_> = files.iter().map(|file| footer(file)).collect();
-    plan_job(&request, &footers, nodes, batch_rows, None, None, body)
+    plan_job(&job, &footers, nodes, batch_rows, None, None)
 }
 
 pub fn job(body: &str, files: &[&[u8]], nodes: u32) -> JobPlan {
@@ -177,18 +178,16 @@ pub fn staged_answer(
 ) -> Result<String, (Failed, WcolError)> {
     let planning = |err: WcolError| (Failed::Planning, err);
     let file = File::open(path).map_err(|err| planning(err.to_string().into()))?;
-    let body = native_job::json_body(run.table, sql, 100_000, run.budget, &serde_json::Map::new());
-    let mut body: serde_json::Value = serde_json::from_str(&body).unwrap();
     let types = run
         .types
         .iter()
-        .map(|&(column, ty)| (column.into(), ty.into()));
-    body["sources"][run.table]["types"] = serde_json::Value::Object(types.collect());
-    let body = body.to_string();
+        .map(|&(column, ty)| (column.into(), source_type(ty).expect("a source's type")));
+    let hints = PlannerHints::native(run.budget);
+    let job = native_job::json_job(run.table, types.collect(), sql, 100_000, hints);
     let request = PlanRequest {
         max_nodes: run.nodes,
         batch_rows: run.batch_rows,
-        body: &body,
+        job,
         footers: vec![native_job::footer(&file).map_err(|err| planning(err.into()))?],
         min_bytes_per_node: None,
         hash_reducers: run.hash_reducers,

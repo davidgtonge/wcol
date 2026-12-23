@@ -5,7 +5,7 @@ use std::sync::Arc;
 use wcol_exec::tasks::finalise::FinaliseInput;
 use wcol_parquet::{open_plan, plan_footer, Plan};
 use wcol_plan::plan::execution_graph::{ExecutionPlan, RootOutputKind, WHOLE_STREAM};
-use wcol_plan::plan::job::{JobRequest, NamedObject, ObjectLocation};
+use wcol_plan::plan::job::{Job, JobRequest, NamedObject, ObjectLocation, PlannerHints};
 use wcol_plan::plan::job_plan::{plan_job, JobPlan};
 use wcol_plan::plan::{PhysicalPlannerConfig, ScanPlan, Shape, TaskProgram, WcolPhysicalPlan};
 
@@ -20,9 +20,6 @@ fn duckdb_footer() -> Arc<Plan> {
 
 /// `sql` over the NULL fixture, written as Parquet through two hash reducers.
 fn parquet_export(sql: &str) -> ExecutionPlan {
-    let body = format!(
-        r#"{{"sources":{{"t":{{"key":"http://x/t.parquet"}}}},"sql":"{sql}","output":{{"format":"parquet","bucket":"output","prefix":"out/","targetRowGroupRows":4096,"targetFileBytes":999999999}},"hashReducers":2}}"#
-    );
     let request = JobRequest::Parquet {
         source: NamedObject {
             table: "t".into(),
@@ -38,7 +35,12 @@ fn parquet_export(sql: &str) -> ExecutionPlan {
         target_row_group_rows: 4096,
         idempotency_key: None,
     };
-    let planned = plan_job(&request, &[duckdb_footer()], 2, 1024, None, Some(2), &body).unwrap();
+    let hints = PlannerHints {
+        hash_reducers: Some(2),
+        ..PlannerHints::default()
+    };
+    let job = Job { request, hints };
+    let planned = plan_job(&job, &[duckdb_footer()], 2, 1024, None, Some(2)).unwrap();
     let JobPlan::Parquet { exec, .. } = planned else {
         panic!("expected parquet job plan");
     };

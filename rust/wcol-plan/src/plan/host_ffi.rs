@@ -33,8 +33,8 @@ pub unsafe extern "C" fn wcol_job_sources(ptr: *const u8, len: u32) -> u32 {
         ));
     };
     match crate::plan::job_plan::job_sources(body) {
-        Ok((request, sources)) => set_plan_output(
-            crate::plan::job_plan::job_sources_json(&request, &sources).into_bytes(),
+        Ok((job, sources)) => set_plan_output(
+            crate::plan::job_plan::job_sources_json(&job.request, &sources).into_bytes(),
         ),
         Err(err) => fail(err.context("job")),
     }

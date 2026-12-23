@@ -448,7 +448,8 @@ A panic in a task, as it opens, steps or ends (its sink's flush included), is th
   - A scan's read lands in its own read buffer: the session lends it with the read
     (`StreamPoolSession::read_lend`), the I/O thread fills it, and the completion gives it
     back (`read_give_back`), so the host copies nothing (copy 1). Only a page copy reads into
-    no buffer of its own, and none runs natively: a read with no buffer lent fails the run.
+    no buffer of its own, and none runs as a native task (an export joins its files itself,
+    below): a read with no buffer lent fails the run.
   - The bins open the file and read its footer once, from its tail. Nothing reads the whole
     file. `Source::Memory`, bytes already in memory, is a test fake.
   - An I/O thread that panics fails the run as a failed read: its place comes back and its
@@ -463,6 +464,24 @@ A panic in a task, as it opens, steps or ends (its sink's flush included), is th
     its own. The writer moves with its task, is flushed when the task ends, and comes back in
     `SinkOutput { task, out }`.
   - It writes on the worker. `native_job` gives a `Vec`, since a JSON root is decoded whole.
+- **Parquet files** (`wcol::export`, `wcol --output`): the last graph of a job whose output is
+  `parquet`, planned as Workers plan it, each of its sinks writing to a file.
+  - **Whole or not there.** An export is written under a hidden name beside its target
+    (`.<name>.wcol-<pid>`, `Unfinished`) and gets its target's name at the end: a file by a hard
+    link, which fails on a name taken, and a folder by a rename. A failure removes it, and so do
+    Ctrl-C, SIGTERM and SIGHUP in the command. SIGKILL and a power cut leave the hidden name.
+    Nothing is synced, so a power cut soon after may still lose a finished export.
+  - **A folder** holds a file for each task that writes, `part-00000.parquet` on, in the order of
+    a sorted export's rows, or a folder for each `partitionBy` value (`export/split.rs`). It has
+    no manifest: once it has its name, every file in it is whole.
+  - **One file from several tasks** (`export/join.rs`): the first writes it, and each other one
+    an unnamed file in the same folder. Once all have ended, the workers copy those files' pages
+    after the first one's, 1 MiB at a time and none decoded, and one footer places every row
+    group, by the plan of a bucket export's concat (`concat_program`). It keeps each chunk's
+    statistics. The copy needs disk for the other tasks' files twice until it ends.
+  - **Memory:** a scan's sink holds at most 16 MiB of rows and a batch, so an unordered export
+    of any size runs within its budget. Its scans take turns where they do not fit together
+    (section 6). A sort holds its rows, as it does for a JSON answer, and spills none.
 - **Spill:** reducer v2's three spill ops (run put, commit, read) go to files. They use the
   same op codes as the R2 pool driver, so v2 sees no difference. A file takes parts of any
   size, so the host opens each session with `RunParts::Any` (`run_native::RUN_PARTS`): each of
@@ -593,7 +612,8 @@ A panic in a task, as it opens, steps or ends (its sink's flush included), is th
   again when a task ends. The rest of the budget holds the rows the root asks for. Such a graph
   is refused only if its largest scan does not fit beside its root and every other scan's
   output slots. A row top-k's read-back is this graph, a scan or more for each of its column
-  groups, so each is planned as if alone in the seven eighths (`read_back_scans`). Sharing them
+  groups, so each is planned as if alone in the seven eighths (`row_scan_memory`), as is a scan that
+  writes its own Parquet file. Sharing them
   out instead gave each scan less than its pages: Q23's nine groups on ten row groups of hits
   had 0.7 MB for WatchID's 1 MiB pages at a 128 MB budget, and it failed when one came
   (`PageTooLarge`). A scan that takes a turn first has mimalloc give back what ended tasks

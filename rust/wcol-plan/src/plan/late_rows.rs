@@ -17,7 +17,7 @@ use std::collections::BTreeSet;
 use crate::plan::column_types::{check_read, narrowest};
 use crate::plan::execution_graph::{build_row_graph, row_root_program, ExecutionPlan, TaskWork};
 use crate::plan::logical::{Body, Limit, WcolLogicalPlan};
-use crate::plan::physical_plan::{PhysicalPlannerConfig, ROW_SCAN_EIGHTHS};
+use crate::plan::physical_plan::PhysicalPlannerConfig;
 use crate::plan::query_dispatch::{
     lower_rows, node_programs, same_schema, scan_graph, scans_whole, NodeProgram, PlannedQuery,
     Table,
@@ -387,11 +387,8 @@ fn read_back_scans(
         .iter()
         .map(|group| lower_rows(&query.read_back(group, ids), &table, holders, &group_config))
         .collect::<WcolResult<Vec<_>>>()?;
-    // Each scan is planned as if alone in the scans' memory: those that do not fit it together
-    // take turns ([`ROW_SCAN_EIGHTHS`]), so no page is refused for the scans beside its own.
-    let alone = config
-        .memory
-        .map(|memory| memory / 8 * ROW_SCAN_EIGHTHS as usize);
+    // So no page is refused for the scans beside its own either.
+    let alone = config.row_scan_memory();
     let planned = plans.iter().map(|plan| {
         let config = PhysicalPlannerConfig {
             scans_memory: alone.map(|memory| memory.saturating_mul(plan.scans.len())),

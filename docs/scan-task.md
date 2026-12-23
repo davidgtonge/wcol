@@ -75,11 +75,15 @@ Checked in `wcol-phase6`:
    ```rust
    enum ScanOutput {
        Combine(Vec<Combine>),
-       Rows { project: Vec<u32>, top_k: Option<(Vec<SortKey>, u64)>, send: RowSend },
+       Rows { project: Vec<u32>, keep: Keep, send: RowSend },
    }
+   enum Keep { All, Any(u64), Top(TopK) }
    struct Combine { group_by, aggregates, partitions: u32, table_bytes: u64 }
    enum RowSend { Coordinator, Ranges(RangePartitionPlan), Parquet { row_group_rows, columns, partition_columns }, Resident(KMeansConfig) }
    ```
+
+   A scan of rows under a LIMIT keeps the first by its sort (`Top`) or, without one, any that
+   many (`Any`), and ends once it has them.
 
    A scan may combine more than one computation on the same decoded, filtered batch.
    Each computation has its own combiner and `partitions` ports. Decode and filter do

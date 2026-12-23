@@ -32,7 +32,7 @@ test("theme.css alone names colours, each for light and for dark", () => {
 
 test("the home page's links to the Docs page lead to its headings", () => {
   const results = path.join(ROOT, "docs/results");
-  const links = [...home(latestRun(results), readGrid(path.join(results, "scaling-grid.csv"))).matchAll(/"\/docs\/#([^"]+)"/g)].map((match) => match[1]!);
+  const links = [...home(latestRun(results), readGrid(path.join(results, "scaling-grid.csv")), 0).matchAll(/"\/docs\/#([^"]+)"/g)].map((match) => match[1]!);
   assert.ok(links.includes("features"));
   for (const id of links) assert.match(docs(), new RegExp(`<h2 id="${id}"`));
 });
@@ -45,7 +45,7 @@ test("the contents and the links from elsewhere lead to headings of the Benchmar
   const contents = html.slice(html.indexOf('<nav id="contents"'), html.indexOf("</nav>"));
   assert.deepEqual([...contents.matchAll(/href="#([^"]+)"/g)].map((match) => match[1]), ids);
   assert.equal(new Set(ids).size, ids.length);
-  const links = [...`${home(run, grid)}${read("site/build.ts")}`.matchAll(/"\/benchmarks\/#([^"]+)"/g)].map((match) => match[1]!);
+  const links = [...`${home(run, grid, 0)}${read("site/build.ts")}`.matchAll(/"\/benchmarks\/#([^"]+)"/g)].map((match) => match[1]!);
   // The Scaling page, now part of this one, had the first two.
   for (const id of ["cores", "startup", ...links]) assert.ok(ids.includes(id), id);
 });

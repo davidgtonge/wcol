@@ -44,7 +44,8 @@ test('an answer larger than the memory waits for a slow reader', async () => {
   const [before, memory] = [process.memoryUsage().rss, 128 * MIB];
   const wide = `SELECT WatchID, ${[...'abcdefgh'].map((name) => `URL AS ${name}`)} FROM hits`;
   let [rows, bytes, most] = [0, 0, 0];
-  for await (const batch of query({ hits: [HITS, HITS] }, wide, { threads: 2, memory }).columns()) {
+  const tables = { hits: Array(4).fill(HITS) };
+  for await (const batch of query(tables, wide, { threads: 2, memory }).columns()) {
     if (rows === 0) await sleep(500);
     rows += batch.rows;
     for (const { values } of batch.columns) {
@@ -52,10 +53,11 @@ test('an answer larger than the memory waits for a slow reader', async () => {
     }
     most = Math.max(most, process.memoryUsage().rss);
   }
-  assert.equal(rows, 1_000_000);
+  assert.equal(rows, 2_000_000);
   const grew = most - before;
   console.log(`${Math.round(bytes / MIB)} MiB read, ${Math.round(grew / MIB)} MiB held at most`);
-  assert.ok(bytes > 4 * memory);
+  assert.ok(bytes > 8 * memory);
+  // Up to some 350 MiB of it is strings that V8 has not collected yet, whatever the answer's size.
   assert.ok(grew < bytes - memory);
   await assertQuiet(idle);
 });

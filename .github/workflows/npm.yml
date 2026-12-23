@@ -81,13 +81,22 @@ jobs:
           mkdir packages
           addon=$(node nodejs/pack.js addon nodejs/node_modules)
           npm pack --pack-destination packages "$addon"
-          npm pack --pack-destination packages "$(node nodejs/pack.js wcol "$RUNNER_TEMP/packed")"
           ls -l packages "$addon"
           echo "ADDON=$addon" >> "$GITHUB_ENV"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: npm-${{ matrix.platform }}
           path: packages
+      # The same for every platform, so packed once: a Windows checkout ends its lines with CRLF,
+      # which no other system takes in a command's first line.
+      - name: Package wcol
+        if: matrix.platform == 'linux-x64'
+        run: npm pack --pack-destination "$RUNNER_TEMP" "$(node nodejs/pack.js wcol "$RUNNER_TEMP/packed")"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: matrix.platform == 'linux-x64'
+        with:
+          name: npm-wcol
+          path: ${{ runner.temp }}/wcol-*.tgz
       - name: Exports one symbol, needs glibc 2.28 or older
         if: runner.os == 'Linux'
         run: |
@@ -135,7 +144,8 @@ jobs:
           node-version: 22
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          name: npm-${{ matrix.platform }}
+          pattern: npm-{wcol,${{ matrix.platform }}}
+          merge-multiple: true
           path: packages
       - name: Install
         run: |

@@ -6,7 +6,8 @@ use std::collections::HashMap;
 use wcol_data::batch::WcolColumn;
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_parquet::footer::{metadata_range, Footer, FooterError};
-use wcol_parquet::footer_plan;
+use wcol_parquet::footer_plan::{self, Plan};
+use wcol_parquet::physical_type::BYTE_ARRAY;
 use wcol_parquet::{bytes_for, footer_budgets, plan_footer, Action, Batch, Config, Event, Scanner};
 
 /// The field ids Iceberg reserves for a position-delete file's columns.
@@ -34,10 +35,7 @@ pub fn position_rows(
     if plan.rows != records {
         return Err(malformed("has other rows than its manifest counts"));
     }
-    let leaf = |id| plan.field_ids.iter().position(|&at| at == Some(id));
-    let (Some(path), Some(position)) = (leaf(PATH), leaf(POSITION)) else {
-        return Err(malformed("lacks a column of positions or of paths"));
-    };
+    let [path, position] = path_and_position(&plan)?;
     let columns = vec![path.min(position), path.max(position)];
     let (path, position) = (usize::from(path > position), usize::from(position > path));
     let row_groups: Vec<usize> = (0..plan.row_groups.len()).collect();
@@ -96,6 +94,19 @@ pub fn position_rows(
     }
 }
 
+/// The leaves of a position-delete file's paths and positions. A path of another type than text
+/// would name no data file, and its rows would stay.
+fn path_and_position(file: &Plan) -> WcolResult<[usize; 2]> {
+    let leaf = |id| file.field_ids.iter().position(|&at| at == Some(id));
+    let (Some(path), Some(position)) = (leaf(PATH), leaf(POSITION)) else {
+        return Err(malformed("lacks a column of positions or of paths"));
+    };
+    match file.leaves[path].physical {
+        BYTE_ARRAY => Ok([path, position]),
+        _ => Err(malformed("has paths that are not text")),
+    }
+}
+
 fn add_rows(
     batch: &Batch<'_>,
     path: usize,
@@ -142,4 +153,31 @@ fn unreadable(error: wcol_parquet::Error) -> WcolError {
 
 fn malformed(what: &str) -> WcolError {
     WcolError::new(ErrorClass::BadInput, format!("the file {what}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::plan::iceberg_files::without_rows;
+    use wcol_iceberg::{Column, ColumnType};
+
+    #[test]
+    fn a_delete_file_of_paths_that_are_not_text_is_malformed() {
+        let file = |path| {
+            let column = |id, column_type| Column {
+                id,
+                name: String::new(),
+                required: true,
+                column_type,
+                initial_default: None,
+            };
+            without_rows(&[column(POSITION, ColumnType::Long), column(PATH, path)])
+        };
+        assert_eq!(
+            path_and_position(&file(ColumnType::String)).unwrap(),
+            [1, 0]
+        );
+        let error = path_and_position(&file(ColumnType::Long)).unwrap_err();
+        assert_eq!(error.class(), ErrorClass::BadInput, "{error}");
+    }
 }

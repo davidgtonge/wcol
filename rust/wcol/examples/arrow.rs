@@ -4,6 +4,7 @@
 //! cargo run --release -p wcol --features arrow --example arrow -- FILE TABLE SQL
 //! cargo run --release -p wcol --features arrow --example arrow -- check ROOT CASES.jsonl...
 //! cargo run --release -p wcol --features arrow --example arrow -- held ROOT CASES.jsonl...
+//! cargo run --release -p wcol --features arrow --example arrow -- cost HOW FILE TABLE SQL [SQL]
 //! ```
 //!
 //! The first prints the schema and the rows. The second runs each case's `sql` over its `file`
@@ -11,7 +12,8 @@
 //! value: each Arrow value is read with Arrow's own accessors and written as JSON prints it.
 //! The third reads each case's whole file into record batches, cuts them so that some start at
 //! an offset, makes every other text column a dictionary, and compares the case's answer over
-//! them with its answer over the file.
+//! them with its answer over the file. The fourth is for counting instructions: it runs `SQL` on
+//! one thread and takes its answer one way ([`cost`]).
 
 use std::collections::BTreeMap;
 use std::error::Error;
@@ -20,19 +22,25 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use arrow_array::cast::AsArray;
+use arrow_array::ffi_stream::{FFI_ArrowArrayStream, RecordBatchStreamReader};
 use arrow_array::types::*;
 use arrow_array::{
     Array, ArrayRef, ArrowPrimitiveType, Int32Array, Int32DictionaryArray, RecordBatch, StringArray,
 };
 use arrow_schema::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use serde_json::{json, Map, Value};
+use wcol::arrow_table::ArrowTable;
 use wcol::native_job::{footer, json_body, plan, run_job};
 use wcol::run_native::{Executor, Source, Threads};
-use wcol::session::Session;
+use wcol::session::{Reader, Session};
 use wcol_data::error::ErrorClass;
 use wcol_plan::plan::job_plan::PlanRequest;
 
 type Failure = Box<dyn Error>;
+
+/// The allocator WCOL's own binaries use. A library leaves the choice to its program.
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 fn main() -> Result<(), Failure> {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -44,6 +52,7 @@ fn main() -> Result<(), Failure> {
                 held_in(&mut tables, file, table, sql, covered)
             })
         }
+        [cost_, how, file, table, sql @ ..] if cost_ == "cost" => cost(how, file, table, sql),
         [file, table, sql] => print(file, table, sql),
         _ => Err("usage: arrow FILE TABLE SQL | arrow check ROOT CASES.jsonl...".into()),
     }
@@ -60,6 +69,65 @@ fn print(file: &str, table: &str, sql: &str) -> Result<(), Failure> {
         }
     }
     Ok(())
+}
+
+/// Run a query on one thread and take its answer `how`: `json`, its text; `rows`, WCOL's own
+/// batches; `arrow`, record batches; `stream`, record batches through Arrow's C stream
+/// interface and back. Or hold its record batches: `kept`, only that; `held`, as a table too;
+/// and `over`, a table the second query runs over.
+fn cost(how: &str, file: &str, table: &str, sql: &[String]) -> Result<(), Failure> {
+    let first = sql.first().ok_or("no SQL")?;
+    if how == "json" {
+        let (_, bytes) = json_text(Path::new(file), table, first, 1)?;
+        println!("{bytes} bytes of JSON");
+        return Ok(());
+    }
+    let session = Session::parquet(table, file)?.threads(1).memory(MEMORY);
+    let mut answer = session.query(first)?;
+    let rows = match how {
+        "rows" => {
+            let mut rows = 0;
+            while let Some(batch) = answer.next_rows() {
+                rows += batch?.row_count();
+            }
+            rows
+        }
+        "arrow" => counted(answer)?,
+        "stream" => {
+            let stream = FFI_ArrowArrayStream::new(Box::new(Reader(answer)));
+            counted(RecordBatchStreamReader::try_new(stream)?)?
+        }
+        _ => {
+            let schema = answer.schema().clone();
+            let batches = answer.collect::<Result<Vec<_>, _>>()?;
+            let kept = batches.iter().map(RecordBatch::num_rows).sum();
+            if how != "kept" {
+                let bytes: usize = batches.iter().map(RecordBatch::get_array_memory_size).sum();
+                let held = ArrowTable::new(&schema, &batches)?;
+                println!("{} bytes made beside {bytes} held", held.copied);
+            }
+            match (how, sql.get(1)) {
+                ("kept" | "held", _) => kept,
+                ("over", Some(second)) => {
+                    let held = Session::arrow(table, &schema, &batches)?;
+                    counted(held.threads(1).memory(MEMORY).query(second)?)?
+                }
+                _ => return Err(format!("no way {how}").into()),
+            }
+        }
+    };
+    println!("{rows} rows");
+    Ok(())
+}
+
+fn counted<E: Error + 'static>(
+    batches: impl Iterator<Item = Result<RecordBatch, E>>,
+) -> Result<usize, Failure> {
+    let mut rows = 0;
+    for batch in batches {
+        rows += batch?.num_rows();
+    }
+    Ok(rows)
 }
 
 /// What the comparison covered: queries by how they ended, and values by Arrow type.
@@ -282,10 +350,21 @@ fn dictionary(text: &StringArray) -> ArrayRef {
 }
 
 fn json_answer(file: &Path, table: &str, sql: &str) -> Result<Value, String> {
+    let (json, _) = json_text(file, table, sql, THREADS)?;
+    serde_json::from_str(&json).map_err(|err| err.to_string())
+}
+
+/// The JSON answer to `sql`, and its length.
+fn json_text(
+    file: &Path,
+    table: &str,
+    sql: &str,
+    threads: usize,
+) -> Result<(String, usize), String> {
     let file = File::open(file).map_err(|err| err.to_string())?;
     let body = json_body(table, sql, 0, Some(MEMORY), &Map::new());
     let request = PlanRequest {
-        max_nodes: THREADS as u32,
+        max_nodes: threads as u32,
         batch_rows: 32_768,
         body: &body,
         footers: vec![footer(&file)?],
@@ -293,16 +372,12 @@ fn json_answer(file: &Path, table: &str, sql: &str) -> Result<Value, String> {
         hash_reducers: None,
     };
     let job = plan(&request).map_err(|err| err.to_string())?;
-    let executor = Executor::Threads(Threads::new(THREADS));
-    let ran = run_job(
-        &[Source::File(&file)],
-        &request,
-        &job,
-        executor,
-        Some(MEMORY),
-    );
+    let executor = Executor::Threads(Threads::new(threads));
+    let sources = [Source::File(&file)];
+    let ran = run_job(&sources, &request, &job, executor, Some(MEMORY));
     let json = ran.map_err(|err| err.to_string())?.json;
-    serde_json::from_str(&json).map_err(|err| err.to_string())
+    let bytes = json.len();
+    Ok((json, bytes))
 }
 
 /// `batch`'s rows as WCOL's JSON prints them.

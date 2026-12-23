@@ -19,7 +19,7 @@ libc = "0.2"
 mimalloc = { version = "0.1.52", optional = true }
 libmimalloc-sys = { version = "0.1.49", features = ["extended"], optional = true }
 # Rows out as Arrow record batches, and record batches in as a table (`docs/arrow.md`).
-arrow-array = { version = "60.2", optional = true, default-features = false }
+arrow-array = { version = "60.2", optional = true, default-features = false, features = ["ffi"] }
 arrow-buffer = { version = "60.2", optional = true }
 arrow-schema = { version = "60.2", optional = true, default-features = false }
 

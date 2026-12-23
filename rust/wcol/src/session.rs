@@ -9,8 +9,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 use std::sync::Arc;
 
-use arrow_array::RecordBatch;
-use arrow_schema::SchemaRef;
+use arrow_array::{RecordBatch, RecordBatchReader};
+use arrow_schema::{ArrowError, SchemaRef};
 use serde_json::{Map, Value};
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_data::{OwnedWcolBatch, RowBatchWcsIngress};
@@ -163,24 +163,57 @@ impl Answer {
     }
 }
 
+impl Answer {
+    /// The next rows as WCOL holds them, each column of its type in [`Self::types`]: what every
+    /// reader of an answer starts from, Arrow's record batches too.
+    pub fn next_rows(&mut self) -> Option<WcolResult<OwnedWcolBatch>> {
+        if self.ended {
+            return None;
+        }
+        let rows = match self.from.recv() {
+            Ok(Sent::Rows(rows)) => return Some(Ok(rows)),
+            Ok(Sent::Ended) => None,
+            Ok(Sent::Failed(why)) => Some(Err(why)),
+            Ok(Sent::Columns(..)) | Err(_) => {
+                Some(Err("a query ended without its answer's end".into()))
+            }
+        };
+        self.ended = true;
+        rows
+    }
+
+    pub fn types(&self) -> &[ResultType] {
+        &self.types
+    }
+}
+
 impl Iterator for Answer {
     type Item = WcolResult<RecordBatch>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        if self.ended {
-            return None;
-        }
-        let batch = match self.from.recv() {
-            Ok(Sent::Rows(rows)) => record_batch(&self.schema, &self.columns, &self.types, rows),
-            Ok(Sent::Ended) => {
-                self.ended = true;
-                return None;
-            }
-            Ok(Sent::Failed(why)) => Err(why),
-            Ok(Sent::Columns(..)) | Err(_) => Err("a query ended without its answer's end".into()),
-        };
-        self.ended = batch.is_err();
+        let rows = self.next_rows()?;
+        let batch =
+            rows.and_then(|rows| record_batch(&self.schema, &self.columns, &self.types, rows));
+        self.ended |= batch.is_err();
         Some(batch)
+    }
+}
+
+/// An answer as Arrow's own reader, which its C stream interface takes.
+pub struct Reader(pub Answer);
+
+impl Iterator for Reader {
+    type Item = Result<RecordBatch, ArrowError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let batch = self.0.next()?;
+        Some(batch.map_err(|why| ArrowError::ExternalError(Box::new(why))))
+    }
+}
+
+impl RecordBatchReader for Reader {
+    fn schema(&self) -> SchemaRef {
+        Arc::clone(&self.0.schema)
     }
 }
 

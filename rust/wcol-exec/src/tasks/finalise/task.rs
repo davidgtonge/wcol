@@ -21,7 +21,7 @@ use wcol_aggregate::stream::{FrameKind, StreamError, StreamState};
 use wcol_aggregate::{Config, ConfigError, Limit};
 
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
-use wcol_data::{OwnedWcolBatch, RowBatchWcsIngress, DECODED_PER_FRAME_BYTE};
+use wcol_data::{OwnedWcolBatch, RowBatchWcsIngress};
 
 use super::coordinator::CoordinatorStep;
 use super::tail::{split_keys, Tail};
@@ -161,13 +161,14 @@ pub fn task_bytes(
 }
 
 /// What a rows finaliser holds besides its slots that its program bounds: the rows of the one
-/// slot it reads at a time, decoded ([`decoded_bytes`]) and copied once by a step, and its
+/// slot it reads at a time, decoded ([`Slots::decoded_input`]) and copied once by a step, and its
 /// sink's state. Its rows go to port 0 before it reads the next slot. The rows a sort, a window
 /// or a late read's join holds until the end, past those, and the dictionaries its ports keep
 /// for rows to come grow its room by grants ([`Rows`]), as its program carries neither the
 /// rows' width (its catalog is empty) nor its producers' dictionaries.
 fn rows_held_bytes(slots: Slots) -> Option<usize> {
-    decoded_bytes(slots)?
+    slots
+        .decoded_input()?
         .checked_mul(2)?
         .checked_add(SINK_BYTES)
 }
@@ -178,11 +179,6 @@ fn spill_floor(keys: &[u32]) -> usize {
         [] => 0,
         _ => row_spill::FLOOR_BYTES,
     }
-}
-
-/// The most a slot's row frames decode to ([`DECODED_PER_FRAME_BYTE`]).
-fn decoded_bytes(slots: Slots) -> Option<usize> {
-    slots.input.checked_mul(DECODED_PER_FRAME_BYTE)
 }
 
 /// What a merge's Parquet sink holds past [`SINK_BYTES`], given batches of its final values,
@@ -206,7 +202,7 @@ fn sink_held_bytes(program: &FinaliseProgram, slots: Slots) -> Option<usize> {
         .iter()
         .try_fold(0usize, |bytes, step| match step {
             CoordinatorStep::Parquet { .. } => {
-                bytes.checked_add(parquet_sink_bytes(decoded_bytes(slots)?)?)
+                bytes.checked_add(parquet_sink_bytes(slots.decoded_input()?)?)
             }
             #[cfg(feature = "coordinator")]
             CoordinatorStep::Json { .. } => {

@@ -287,11 +287,16 @@ struct Keyed {
     stats: KeyingStats,
 }
 
+/// What a combine holds for each key part and aggregate besides its keying, at most: its
+/// schema's, and where a batch has its column. About 130 bytes measured.
+const PART_BYTES: usize = 256;
+
 /// What a combine of `config` keying `batch_rows` a batch holds besides its combiner's table
-/// ([`Combiner::bytes_for`]): its keying, and its aggregates' inputs ([`Keyed::bytes`]). A
-/// scan's floor counts it.
+/// ([`Combiner::bytes_for`]): itself, its schema, its keying, and its aggregates' inputs
+/// ([`Keyed::bytes`]). A scan's floor counts it.
 pub fn keying_bytes(config: &CombinerConfig, batch_rows: usize) -> usize {
-    Keyed::bytes(config, batch_rows)
+    let parts = config.schema.key_parts() + config.schema.aggs().len();
+    size_of::<CombineOutput>() + parts * PART_BYTES + Keyed::bytes(config, batch_rows)
 }
 
 /// The combiner `combine` runs with, writing into slots of `slot_bytes`: what the planner
@@ -797,7 +802,7 @@ impl Keyed {
         inputs: &Inputs,
         columns: Columns<'_, '_>,
         rows: Range<usize>,
-    ) -> Result<usize, String> {
+    ) -> WcolResult<usize> {
         (self.n_keys, self.given, self.key_offsets[0]) = (0, 0, 0);
         let Some(first) = KeptRows::new(&self.kept, rows.clone()).next(&self.kept) else {
             return Ok(rows.end);
@@ -811,7 +816,9 @@ impl Keyed {
         }
         // The segment's first kept row starts a run, whatever the row before it.
         self.starts[first >> 5] |= 1 << (first & 31);
-        let end = self.heads(schema, columns, rows.clone())?;
+        let end = self
+            .heads(schema, columns, rows.clone())
+            .map_err(|e| combine_error(e, inputs))?;
         self.point_at_runs(rows.start..end);
         let n = self.n_keys;
         let scratch = build::Scratch {
@@ -852,7 +859,7 @@ impl Keyed {
         schema: &Schema,
         columns: Columns<'_, '_>,
         rows: Range<usize>,
-    ) -> Result<usize, String> {
+    ) -> Result<usize, CombineError> {
         let (base, strings) = (schema.min_stored_key_bytes(), schema.string_keys());
         let texts = (0..schema.key_parts()).filter(|&p| strings >> p & 1 == 1);
         let (heads, offsets, room) = (
@@ -873,9 +880,7 @@ impl Keyed {
                 }
             };
             if need > self.longest {
-                return Err(format!(
-                    "a group key of {need} bytes, longer than a frame holds"
-                ));
+                return Err(CombineError::KeyTooLong);
             }
             if at + need > room {
                 // The segment's key bytes are full: the next segment takes this row.

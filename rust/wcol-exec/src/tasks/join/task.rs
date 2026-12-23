@@ -641,9 +641,9 @@ fn computes(computed: &[Computed], id: u32) -> bool {
 
 /// Everything a join task of `program` holds before it asks its host for more, the floor a
 /// host reserves, with its pool's `outputs` slots: those and output stage ([`output_bytes`]),
-/// its columns computed over a joined batch ([`Computing::bytes_for`]), its filter's, a probe
-/// batch and a joined batch of `batch_rows` rows, its row hashes, the build rows and table it
-/// starts with, and the program itself.
+/// its columns computed over a joined batch ([`Computing::bytes_for`]), its filter's, an input
+/// slot's rows, however many batches they are, and a joined batch of `batch_rows` rows, its row
+/// hashes, the build rows and table it starts with, and the program itself.
 pub fn task_bytes(
     program: &JoinProgram,
     slots: Slots,
@@ -675,7 +675,10 @@ pub fn task_bytes(
         Some(words_for(batch_rows) * size_of::<u32>() + batch_rows * (1 + size_of::<usize>())),
         // A probe batch's keys, a text part's bytes within its rows'.
         Some(batch_rows * (program.keys.len() * KEY_PART_BYTES + size_of::<usize>() + 1)),
-        rows_bytes(2, 2 * batch_rows, columns),
+        // The rows of the one slot it reads at a time, decoded, and copied once as it takes
+        // them; then a joined batch.
+        slots.decoded_input().and_then(|rows| rows.checked_mul(2)),
+        rows_bytes(1, batch_rows, columns),
         Some(2 * batch_rows * combine::ROW_HASH_BYTES),
         Some(BUILD_FLOOR_BYTES),
         Some(size_of_val(program) + program.catalog.len() * size_of::<CatalogColumn>()),

@@ -2484,6 +2484,7 @@ fn a_group_key_a_frame_holds_arrives_whole_and_a_longer_one_fails() {
             );
             match group_long_key(fits + 1, hints, executor) {
                 Err(NativeError::Task { error, .. }) => {
+                    assert_eq!(error.class(), ErrorClass::Refused, "{error}");
                     let why = error.as_str();
                     assert!(why.contains("longer than a frame holds"), "{why}")
                 }

@@ -196,8 +196,18 @@ impl Keys {
                 }
             })
             .collect::<Result<Vec<_>, _>>()?;
+        // Room for all of them at once, as the task's room counts them ([`table_bytes`]): a
+        // join's own batches hold no text but their rows'.
+        let text = |column: &WcolColumn<'_>| match column {
+            WcolColumn::Utf8 { bytes, .. } => bytes.len(),
+            _ => 0,
+        };
+        let bytes = columns
+            .iter()
+            .map(|(column, _)| n * KEY_PART_BYTES + text(column))
+            .sum();
         let mut keys = Self {
-            bytes: Vec::new(),
+            bytes: Vec::with_capacity(bytes),
             ends: Vec::with_capacity(n),
             present: vec![true; n],
         };

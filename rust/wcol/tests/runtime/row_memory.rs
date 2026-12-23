@@ -14,13 +14,10 @@ use std::fs::File;
 
 use jobs::{hits_subset_path, table_answer, FileRun};
 use serde_json::{Map, Value};
-use wcol::native_job::{
-    footer, json_body, plan, run_job, run_job_on, task_kind, GraphRun, JobRun, Out,
-};
-use wcol::run_native::{run_native, Executor, Order, Source, Threads};
+use wcol::native_job::{footer, json_body, plan, run_job, JobRun};
+use wcol::run_native::{Executor, Order, Source, Threads};
 use wcol_data::error::{ErrorClass, WcolResult};
 use wcol_plan::plan::job_plan::PlanRequest;
-use wcol_plan::plan::ExecutionPlan;
 
 /// The native binaries' batch rows.
 const BATCH_ROWS: u32 = 32_768;
@@ -48,32 +45,30 @@ const QUERIES: [(&str, usize); 5] = [
 /// `sql`'s answer on the hits subset, planned for `nodes` and run on `executor`, or why a graph
 /// failed.
 fn run(sql: &str, nodes: u32, executor: Executor) -> Result<String, String> {
+    run_batches(sql, nodes, executor, BATCH_ROWS)
+}
+
+/// [`run`], in batches of `batch_rows` rows.
+fn run_batches(
+    sql: &str,
+    nodes: u32,
+    executor: Executor,
+    batch_rows: u32,
+) -> Result<String, String> {
     let file = File::open(hits_subset_path()).unwrap();
     let footer = footer(&file).unwrap();
     let body = json_body("hits", sql, ROW_CAP, None, &Map::new());
     let request = PlanRequest {
         max_nodes: nodes,
-        batch_rows: BATCH_ROWS,
+        batch_rows,
         body: &body,
         footers: vec![footer],
         min_bytes_per_node: None,
         hash_reducers: None,
     };
     let job = plan(&request).map_err(|e| e.to_string())?;
-    let mut at = 0;
-    let ran = run_job_on(&request, &job, |exec, _| {
-        let ExecutionPlan::Graph { tasks, .. } = exec else {
-            return Err("no graph".into());
-        };
-        let kinds: Vec<&str> = tasks.iter().map(|task| task_kind(&task.program)).collect();
-        let run = run_native(exec, &[Source::File(&file)], executor, u64::MAX, |_| {
-            Out::Rows(Vec::new())
-        })
-        .map_err(|err| format!("graph {at} {kinds:?}: {err}"))?;
-        at += 1;
-        Ok(GraphRun { kinds, run })
-    })
-    .map_err(|err| err.as_str().to_owned())?;
+    let ran = run_job(&[Source::File(&file)], &request, &job, executor, None)
+        .map_err(|err| err.as_str().to_owned())?;
     Ok(ran.json)
 }
 
@@ -91,6 +86,46 @@ fn a_scan_holds_an_in_list_within_its_floor() {
         if let Err(why) = run(sql, nodes, executor) {
             panic!("on {nodes}: {why}");
         }
+    }
+}
+
+/// A join holds an input slot's rows within its floor, however small the batches they come in:
+/// a slot of small batches holds many.
+#[test]
+fn a_join_holds_a_slot_of_small_batches_within_its_floor() {
+    let sql = "SELECT a.RegionID, COUNT(*) AS c FROM hits a JOIN \
+               (SELECT RegionID, COUNT(*) AS n FROM hits GROUP BY RegionID) b \
+               ON a.RegionID = b.RegionID GROUP BY a.RegionID";
+    for batch_rows in [1024, 8192, BATCH_ROWS] {
+        if let Err(why) = run_batches(sql, 1, Executor::Single(Order::Tiers), batch_rows) {
+            panic!("batches of {batch_rows}: {why}");
+        }
+    }
+}
+
+/// A scan that splits its rows by a text key's hash holds the keys it writes within the room
+/// it asks for its text.
+#[test]
+fn a_scan_splits_long_text_keys_within_its_room() {
+    let sql = "SELECT a.RegionID, COUNT(*) AS c FROM hits a LEFT JOIN \
+               (SELECT URL, COUNT(*) AS n FROM hits GROUP BY URL) b \
+               ON a.URL = b.URL GROUP BY a.RegionID";
+    for batch_rows in [1024, 8192, BATCH_ROWS] {
+        if let Err(why) = run_batches(sql, 1, Executor::Single(Order::Tiers), batch_rows) {
+            panic!("batches of {batch_rows}: {why}");
+        }
+    }
+}
+
+/// A scan of several computations, one for each COUNT(DISTINCT)'s column, holds each one's own
+/// state within its floor.
+#[test]
+fn a_scan_holds_each_of_its_combines_within_its_floor() {
+    let sql =
+        "SELECT COUNT(DISTINCT UserID), COUNT(DISTINCT RegionID), COUNT(DISTINCT CounterID), \
+               COUNT(DISTINCT OS), COUNT(DISTINCT Age), COUNT(DISTINCT UserAgent) FROM hits";
+    if let Err(why) = run(sql, 1, Executor::Single(Order::Tiers)) {
+        panic!("{why}");
     }
 }
 

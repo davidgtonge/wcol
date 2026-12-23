@@ -6,7 +6,7 @@ use super::fold;
 use super::inline::has_window;
 use super::lower::same_name;
 use super::walk::{children, visit_all, visit_mut};
-use super::{AggFn, BinOp, Expr, Ident, Query, Reads};
+use super::{AggFn, BinOp, Expr, Ident, Number, Query, Reads};
 use crate::plan::logical::{Body, Limit, WcolLogicalPlan};
 use wcol_aggregate::CountBound;
 use wcol_exec::kernels::compute::{parses, Regex, Replace};
@@ -476,9 +476,7 @@ pub(super) fn output_name(expr: &Expr<'_>) -> String {
         Expr::Ident(Ident(name)) => name.to_string(),
         Expr::Qualified { table, column } => format!("{}.{}", table.0, column.0),
         Expr::Int(value) => value.to_string(),
-        Expr::Number(text) => text
-            .parse::<f64>()
-            .map_or(text.to_string(), |v| v.to_string()),
+        Expr::Number(number) => number.double().unwrap_or_default().to_string(),
         Expr::Str(value) => format!("'{value}'"),
         Expr::Agg {
             func: AggFn::Count,
@@ -611,9 +609,13 @@ impl<'q, 'a> Columns<'q, 'a> {
 
     /// The column `expr` is: a table column, or the column computing it, added if new.
     fn resolve(&mut self, expr: &Expr<'_>) -> Result<u32, PlanError> {
+        if let Expr::Number(number @ Number::Scaled { .. }) = expr {
+            let (units, scale) = number.scaled().ok_or(scaled::PAST)?;
+            return self.add_scaled(ColumnExpr::Constant(Value::Int(units)), Some(scale));
+        }
         // A negated literal is the literal: `-1` is no arithmetic on a constant column. A
-        // float is DuckDB's DOUBLE, as a subquery's float answer is; DuckDB reads one written
-        // with a point as a DECIMAL, which agrees with it to about 15 digits.
+        // float is DuckDB's DOUBLE; DuckDB reads one written with a point as a DECIMAL, which
+        // agrees with it to about 15 digits.
         match (expr, expr_to_literal(expr)) {
             (Expr::Binary { .. }, Some(Literal::Int(value))) => {
                 return self.resolve(&Expr::Int(value))
@@ -639,8 +641,9 @@ impl<'q, 'a> Columns<'q, 'a> {
                     BinOp::Rem => ArithOp::Rem,
                     BinOp::Concat => return self.concat(expr),
                 };
-                if op == ArithOp::Rem {
-                    self.jumping([&**left, &**right])?;
+                if op == ArithOp::Rem && self.jumping([&**left, &**right])? == NumberKind::Decimal {
+                    // By 0 it is NULL, of a DECIMAL held in a double too, not the double's NaN.
+                    return self.arithmetic(op, left, &null_if(right, &Expr::Int(0)));
                 }
                 return self.arithmetic(op, left, right);
             }
@@ -1073,7 +1076,7 @@ fn column_id(expr: &Expr<'_>, columns: &[Column<'_>]) -> Result<u32, PlanError> 
 pub(super) fn expr_to_literal(expr: &Expr<'_>) -> Option<Literal> {
     match expr {
         Expr::Int(value) => Some(Literal::Int(*value)),
-        Expr::Number(text) => text.parse().ok().map(Literal::float),
+        Expr::Number(number) => number.double().map(Literal::float),
         Expr::Str(value) => Some(Literal::Text(value.to_string())),
         Expr::Binary {
             op: BinOp::Sub,
@@ -1081,8 +1084,11 @@ pub(super) fn expr_to_literal(expr: &Expr<'_>) -> Option<Literal> {
             right,
         } => match (left.as_ref(), right.as_ref()) {
             (Expr::Int(0), Expr::Int(value)) => value.checked_neg().map(Literal::Int),
-            (Expr::Int(0), Expr::Number(text)) => {
-                text.parse::<f64>().ok().map(|v| Literal::float(-v))
+            // A subquery's DECIMAL negated is a DECIMAL's arithmetic.
+            (Expr::Int(0), Expr::Number(number)) if !matches!(number, Number::Scaled { .. }) => {
+                // Only a DOUBLE's zero has a sign.
+                let zero = if number.is_double() { -0.0 } else { 0.0 };
+                number.double().map(|value| Literal::float(zero - value))
             }
             _ => None,
         },
@@ -1315,6 +1321,11 @@ fn group_operand(
         (cols.find(expr)).and_then(|id| groups.agg.group_by.iter().position(|&k| k == id))
     {
         return Ok(Operand::Key(key as u32));
+    }
+    if let Expr::Number(number) = expr {
+        if let Some((units, scale)) = number.scaled() {
+            return Ok(groups.add(GroupValue::Constant(units), Held::Decimal(scale)));
+        }
     }
     match expr_to_literal(expr) {
         Some(Literal::Int(value)) => return Ok(Operand::Int(value)),
@@ -2031,7 +2042,7 @@ impl Exact {
 pub(super) fn exact_number(value: &Expr<'_>) -> Option<Exact> {
     match value {
         Expr::Int(value) => Some(Exact::integer(*value)),
-        Expr::Number(text) => number_text(text),
+        Expr::Number(number) => exact(*number),
         Expr::Binary { op, left, right } => {
             let (left, right) = (exact_number(left)?, exact_number(right)?);
             let frac = left.frac.max(right.frac);
@@ -2053,6 +2064,22 @@ pub(super) fn exact_number(value: &Expr<'_>) -> Option<Exact> {
             })
         }
         _ => None,
+    }
+}
+
+/// `number` by its digits, a double's as few as tell it from the next.
+fn exact(number: Number<'_>) -> Option<Exact> {
+    match number {
+        Number::Written(text) => number_text(text),
+        Number::Scaled { units, scale } => Some(Exact {
+            digits: units,
+            frac: scale.into(),
+        }),
+        Number::Double(value, _) => {
+            let Exact { digits, frac } = number_text(&format!("{:e}", value.abs()))?;
+            let digits = if value < 0.0 { -digits } else { digits };
+            Some(Exact { digits, frac })
+        }
     }
 }
 

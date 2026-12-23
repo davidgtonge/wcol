@@ -137,10 +137,10 @@ fn numbers(left: &Expr<'_>, right: &Expr<'_>) -> Option<Ordering> {
     exact_number(left)?.order(exact_number(right)?)
 }
 
-/// Whether a number `expr` writes with an exponent makes it a DOUBLE.
+/// Whether a DOUBLE among the numbers of `expr` makes it one.
 pub(super) fn is_double(expr: &Expr<'_>) -> bool {
     match expr {
-        Expr::Number(text) => text.contains(['e', 'E']),
+        Expr::Number(number) => number.is_double(),
         Expr::Binary { left, right, .. } => is_double(left) || is_double(right),
         _ => false,
     }
@@ -157,9 +157,14 @@ fn double(expr: &Expr<'_>) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::plan::sql_parser::Number;
 
     fn text(text: &str) -> Expr<'_> {
         Expr::Str(text.into())
+    }
+
+    fn number(text: &str) -> Expr<'_> {
+        Expr::Number(Number::Written(text))
     }
 
     fn date_of(day: &str) -> Expr<'_> {
@@ -182,25 +187,20 @@ mod tests {
         use CmpOp::{Eq, Gt, Lt, LtEq, NotEq};
         for (left, op, right, expected) in [
             (Expr::Int(1), Eq, Expr::Int(1), true),
-            (Expr::Int(1), Lt, Expr::Number("1.5"), true),
-            (Expr::Number("2.0"), NotEq, Expr::Int(2), false),
+            (Expr::Int(1), Lt, number("1.5"), true),
+            (number("2.0"), NotEq, Expr::Int(2), false),
             // Two DECIMALs that one double is nearest to, and a DOUBLE beside one.
-            (
-                Expr::Number("0.1"),
-                Lt,
-                Expr::Number("0.10000000000000000001"),
-                true,
-            ),
+            (number("0.1"), Lt, number("0.10000000000000000001"), true),
             (
                 Expr::Int(9007199254740993),
                 Eq,
-                Expr::Number("9007199254740992.0"),
+                number("9007199254740992.0"),
                 false,
             ),
             (
                 Expr::Int(9007199254740993),
                 Eq,
-                Expr::Number("9007199254740992e0"),
+                number("9007199254740992e0"),
                 true,
             ),
             (text("a"), Gt, text("B"), true),

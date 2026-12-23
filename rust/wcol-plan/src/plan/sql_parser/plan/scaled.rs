@@ -98,13 +98,14 @@ impl Columns<'_, '_> {
                 of,
             });
         };
-        if let (false, [Some(a), Some(b)]) = (op == ArithOp::Div, scales) {
+        let [a, b] = scales;
+        if let (false, Some(a), Some(b)) = (op == ArithOp::Div, a, b) {
             let (scale, [to_a, to_b]) = result_scale(op == ArithOp::Mul, [a, b])?;
             let left = self.rescaled(left, a, to_a)?;
             let right = self.rescaled(right, b, to_b)?;
             return self.integers(op, left, right, scale);
         }
-        let (left, right) = (self.float(left)?, self.float(right)?);
+        let (left, right) = (self.float(left, a)?, self.float(right, b)?);
         self.add(ColumnExpr::Arith {
             op,
             left,
@@ -217,16 +218,19 @@ impl Columns<'_, '_> {
         self.integers(ArithOp::Mul, id, by, to)
     }
 
-    /// Number `id` as a double.
-    pub(super) fn float(&mut self, id: u32) -> Result<u32, PlanError> {
-        match self.scale(id) {
-            None => self.as_type(id, Type::Float),
-            Some(0) => self.add(ColumnExpr::Cast {
-                column: id,
-                to: CastTo::Float,
-            }),
-            Some(scale) => {
-                let right = self.add(ColumnExpr::Constant(Value::Int(units(scale)?)))?;
+    /// Number `id` as a double, `scale` of its digits after the point where it is held by them.
+    pub(super) fn float(&mut self, id: u32, scale: Option<u8>) -> Result<u32, PlanError> {
+        let units = match scale {
+            None | Some(0) => return self.as_type(id, Type::Float),
+            Some(scale) => units(scale)?,
+        };
+        match self.constant(id) {
+            Some(digits) => {
+                let value = digits as f64 / units as f64;
+                self.add(ColumnExpr::Constant(Value::Float(value.to_bits())))
+            }
+            None => {
+                let right = self.add(ColumnExpr::Constant(Value::Int(units)))?;
                 self.add(ColumnExpr::Arith {
                     op: ArithOp::Div,
                     left: id,
@@ -259,7 +263,7 @@ impl Columns<'_, '_> {
         for (id, scale) in ids.iter_mut().zip(scales) {
             *id = match (floats, scale) {
                 (false, Some(scale)) => self.printed(*id, scale, to)?,
-                _ => self.float(*id)?,
+                (_, scale) => self.float(*id, scale)?,
             };
         }
         Ok((ids, if floats { Type::Float } else { Type::Int }))

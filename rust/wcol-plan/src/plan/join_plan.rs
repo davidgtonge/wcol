@@ -23,11 +23,10 @@ use crate::plan::sql_parser::{
     break_ties_at_limit, plan_lowered_join, Column, JoinKind as Kind, JoinOn, Query, Reads,
     SelectItem,
 };
-use crate::plan::subquery::Sources;
+use crate::plan::subquery::{Sources, StepColumns};
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_exec::program::compute::{ColumnExpr, Computed};
 use wcol_exec::program::types::{NodeId, SortTarget, Window};
-use wcol_exec::tasks::finalise::json::ResultColumn;
 use wcol_exec::tasks::join::{JoinKind, JoinProgram, KeyPair, Renamed};
 use wcol_exec::tasks::scan::program::scanner::ScannerSettings;
 use wcol_exec::tasks::scan::program::{Keep, RowSend, Rows, ScanOutput, ScanProgram, ScanSource};
@@ -42,7 +41,7 @@ pub(crate) fn plan_join(
     sources: &Sources,
     batch_rows: u32,
     config: &PhysicalPlannerConfig,
-) -> WcolResult<(ExecutionPlan, WcolPhysicalPlan, Vec<ResultColumn>)> {
+) -> WcolResult<(ExecutionPlan, WcolPhysicalPlan, StepColumns)> {
     let Reads::Join(join) = &query.from else {
         return Err("a join's plan of a query of one table".into());
     };
@@ -57,12 +56,14 @@ pub(crate) fn plan_join(
         Table::new(sides[1].0 .0, &objects[1])?,
     ];
     let columns: Vec<Column<'_>> = (sides.iter().zip(&objects))
-        .flat_map(|((_, name), objects)| {
+        .flat_map(|((table, name), objects)| {
             let named = |column| Column {
                 side: Some(name.0),
                 ..column
             };
-            footer_columns(objects[0].1).into_iter().map(named)
+            footer_columns(objects[0].1, sources.numbers(table.0))
+                .into_iter()
+                .map(named)
         })
         .collect();
     let (logical, output, on) = plan_lowered_join(query, written, &columns).map_err(sql_error)?;
@@ -175,7 +176,8 @@ pub(crate) fn plan_join(
         output: scan.output,
     };
     let exec = build_join_graph(exec, side_scans, join, config)?;
-    Ok((exec, WcolPhysicalPlan::Scans(plan), result))
+    let columns = StepColumns::new(result, &output);
+    Ok((exec, WcolPhysicalPlan::Scans(plan), columns))
 }
 
 /// A JOIN's plan split where it runs.
@@ -325,7 +327,8 @@ fn split(
     let keys = keys(&joining, logical, on, kind);
     if keys.is_empty() {
         return Err(refused(
-            "a JOIN but on an equality of a column of each side",
+            "a JOIN but on an equality of a column of each side, or a CROSS JOIN but with one, or \
+             with a query of one row",
         ));
     }
     let Placed {

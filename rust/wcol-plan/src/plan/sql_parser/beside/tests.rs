@@ -13,11 +13,6 @@ fn a_row_query_s_subqueries_are_columns_of_one_left_join() {
          \"#s1.1\" FROM t GROUP BY k) \"#s\" ON o.k = \"#s\".\"#k0\" WHERE o.b > \"#s1.0\" - \
          coalesce(\"#s1.1\", 0)",
     );
-    refuses(
-        "SELECT (SELECT COUNT(*) FROM t i WHERE i.k = o.k), (SELECT COUNT(*) FROM t i WHERE i.j \
-         = o.j) FROM t o",
-        "on several keys",
-    );
 }
 
 /// A subquery on some of the groups' keys is joined to them. Where they are few, it groups the
@@ -73,10 +68,31 @@ fn an_exists_on_several_columns_is_a_semi_join_of_their_distinct_values() {
          t i GROUP BY i.k, i.d, i.v) \"#s\" ON o.k = \"#s\".\"#k0\" AND \"#s\".\"#k1\" < o.d AND \
          \"#s\".\"#k2\" >= o.v + \"#s\".\"#k0\"",
     );
-    let on = "SELECT 1 FROM t i WHERE i.k = o.k AND i.j = o.j";
+}
+
+/// Joins past the first read a query of those before, which has what the rest reads of it. An
+/// ORDER BY key that is an alias stays one; in GROUP BY it may be a column, and is refused.
+#[test]
+fn a_query_joined_twice_reads_the_first_join_as_a_query() {
+    let exists = "EXISTS (SELECT 1 FROM t i WHERE i.k = o.k AND i.j = o.j)";
+    let pairs = "(SELECT i.k AS \"#k0\", i.j AS \"#k1\" FROM t i GROUP BY i.k, i.j)";
+    rewrites(
+        &format!(
+            "SELECT id, a + 1 AS b, (SELECT MAX(v) FROM t j WHERE j.k = o.k) AS m FROM t o WHERE c \
+             = 1 AND {exists} ORDER BY b, d"
+        ),
+        &format!(
+            "SELECT \"#j\".\"#j0\" AS id, \"#j\".\"#j1\" + 1 AS b, \"#j\".\"#j2\" AS m FROM (SELECT \
+             o.id AS \"#j0\", o.a AS \"#j1\", \"#s\".\"#s0.0\" AS \"#j2\", o.k AS \"#j3\", o.j AS \
+             \"#j4\", o.d AS \"#j5\" FROM t o LEFT JOIN (SELECT j.k AS \"#k0\", MAX(v) AS \"#s0.0\" \
+             FROM t j GROUP BY j.k) \"#s\" ON o.k = \"#s\".\"#k0\" WHERE o.c = 1) \"#j\" SEMI JOIN \
+             {pairs} \"#s1\" ON \"#j\".\"#j3\" = \"#s1\".\"#k0\" AND \"#j\".\"#j4\" = \
+             \"#s1\".\"#k1\" ORDER BY b, \"#j\".\"#j5\""
+        ),
+    );
     refuses(
-        &format!("SELECT id FROM t o WHERE EXISTS ({on}) AND NOT EXISTS ({on} AND i.a = 1)"),
-        "several EXISTS",
+        &format!("SELECT a + 1 AS b, COUNT(*) FROM t o WHERE {exists} AND NOT {exists} GROUP BY b"),
+        "named without its table",
     );
 }
 
@@ -113,10 +129,39 @@ fn a_set_too_large_to_list_is_joined() {
         assert_eq!(set_joined(&read, 0), Some(expected.clone()), "{listed}");
         assert_eq!(excluded(&expected, 0), listed.contains("NOT IN"));
     }
-    for elsewhere in [
-        format!("SELECT k FROM t WHERE a = 1 OR u IN ({set})"),
-        format!("SELECT CASE WHEN u IN ({set}) THEN 1 END FROM t"),
+}
+
+/// A test in a condition that is no conjunct asks whether a LEFT JOIN found the value, once.
+#[test]
+fn a_set_tested_within_a_condition_is_left_joined() {
+    let rows = "SELECT u AS w FROM t GROUP BY u HAVING COUNT(*) > 1";
+    let on = format!("LEFT JOIN ({rows}) AS \"#s\" (\"#v\") ON u = \"#s\".\"#v\"");
+    for (listed, expected) in [
+        (
+            format!("SELECT SUM(CASE WHEN u IN ({rows}) AND a = 1 THEN 1 ELSE 0 END) AS n FROM t"),
+            format!("SELECT SUM(CASE WHEN \"#s\".\"#v\" IS NOT NULL AND a = 1 THEN 1 ELSE 0 END) AS n FROM t t {on}"),
+        ),
+        (
+            format!("SELECT k FROM t o WHERE a = 1 OR u IN ({rows})"),
+            format!("SELECT k FROM t o {on} WHERE a = 1 OR \"#s\".\"#v\" IS NOT NULL"),
+        ),
+        (
+            format!("SELECT CASE WHEN u NOT IN ({rows}) THEN 1 END AS n FROM t"),
+            format!("SELECT CASE WHEN u IS NOT NULL AND \"#s\".\"#v\" IS NULL THEN 1 END AS n FROM t t {on}"),
+        ),
     ] {
-        assert_eq!(set_joined(&unnested(&elsewhere).expect("parses"), 0), None);
+        let expected = unnested(&expected).expect("parses");
+        let read = unnested(&listed).expect("parses");
+        assert_eq!(set_joined(&read, 0), Some(expected.clone()), "{listed}");
+        assert_eq!(excluded(&expected, 0), listed.contains("NOT IN"));
+    }
+    for elsewhere in [
+        "SELECT CASE WHEN NOT (u IN (SELECT u FROM t)) THEN 1 END AS n FROM t",
+        "SELECT CASE WHEN u IN (SELECT u FROM t GROUP BY u, k) THEN 1 END AS n FROM t",
+        "SELECT CASE WHEN u IN (SELECT u FROM t LIMIT 9) THEN 1 END AS n FROM t",
+        "SELECT CASE WHEN o.u IN (SELECT u FROM t) THEN 1 END AS n FROM t o JOIN t p ON o.k = p.k",
+    ] {
+        let read = unnested(elsewhere).expect("parses");
+        assert_eq!(set_joined(&read, 0), None, "{elsewhere}");
     }
 }

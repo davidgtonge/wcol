@@ -207,8 +207,7 @@ impl ScanTask {
             }
             let filter = BatchFilter::from_predicates(&predicates, catalog, batch_rows)
                 .map_err(ScanTaskError::open)?;
-            // A predicate no kernel runs, such as a text range: what the filters do not run is
-            // refused, as the planner refuses it.
+            // A predicate no kernel runs is refused, as the planner refuses it.
             filter.map(Some).ok_or_else(|| {
                 ScanTaskError::open(WcolError::new(
                     ErrorClass::Refused,

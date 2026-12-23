@@ -9,7 +9,7 @@ fn columns() -> Vec<Column<'static>> {
         name,
         kind,
         integer: kind == ColumnKind::Number,
-        float: false,
+        float: None,
         print,
         side: None,
     };

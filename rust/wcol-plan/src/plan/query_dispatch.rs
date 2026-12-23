@@ -20,8 +20,8 @@ use crate::plan::result::{
 };
 use crate::plan::scans::{best_units_first, node_scans, scan_output, top_k_ranges};
 use crate::plan::sql_parser::{
-    break_ties_at_limit, inline, parse_query, plan_lowered, unnest, Column, Names, OutputItem,
-    PlanError, Query, SelectItem, Written,
+    break_ties_at_limit, inline, parse_query, plan_lowered, unnest, Column, Names, NumberKind,
+    OutputItem, PlanError, Query, SelectItem, Written,
 };
 use wcol_data::catalog::{CatalogColumn, ColumnKind, Logical};
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
@@ -298,24 +298,27 @@ pub type PlannedQuery = (WcolLogicalPlan, Vec<OutputItem>);
 pub fn plan_sql(sql: &str, footer: &Plan) -> WcolResult<PlannedQuery> {
     let names = Names::default();
     let (query, written) = inline(&parse_sql(sql, &names)?, &[]).map_err(sql_error)?;
-    plan_inlined(query, &written, footer)
+    plan_inlined(query, &written, footer, &[])
 }
 
-/// [`plan_sql`] of `query`, inlined, its SELECT list as `written`.
+/// [`plan_sql`] of `query`, inlined, its SELECT list as `written`, of a table whose numbers are
+/// `numbers` ([`footer_columns`]).
 pub(crate) fn plan_inlined(
     query: Query<'_>,
     written: &[SelectItem<'_>],
     footer: &Plan,
+    numbers: &[NumberKind],
 ) -> WcolResult<PlannedQuery> {
-    plan_lowered(query, written, &footer_columns(footer)).map_err(sql_error)
+    plan_lowered(query, written, &footer_columns(footer, numbers)).map_err(sql_error)
 }
 
-/// What the SQL frontend knows of `footer`'s columns.
-pub(crate) fn footer_columns(footer: &Plan) -> Vec<Column<'_>> {
-    footer
-        .leaves
-        .iter()
-        .map(|leaf| Column {
+/// What the SQL frontend knows of `footer`'s columns: of a step's, `numbers` too, what DuckDB
+/// computes each as, for a file says of a DECIMAL held in a double only that it is one. A file's
+/// own doubles are DOUBLEs.
+pub(crate) fn footer_columns<'a>(footer: &'a Plan, numbers: &[NumberKind]) -> Vec<Column<'a>> {
+    let number = |at: usize| numbers.get(at).copied().unwrap_or(NumberKind::Double);
+    (footer.leaves.iter().enumerate())
+        .map(|(at, leaf)| Column {
             name: leaf.name.as_str(),
             kind: if wcol_parquet::physical_type::is_bytes(leaf.physical) {
                 ColumnKind::Text
@@ -323,7 +326,7 @@ pub(crate) fn footer_columns(footer: &Plan) -> Vec<Column<'_>> {
                 ColumnKind::Number
             },
             integer: wcol_parquet::physical_type::is_integer(leaf.physical),
-            float: wcol_parquet::physical_type::is_float(leaf.physical),
+            float: wcol_parquet::physical_type::is_float(leaf.physical).then(|| number(at)),
             print: print(leaf.logical),
             side: None,
         })

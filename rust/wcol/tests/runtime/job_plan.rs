@@ -427,50 +427,47 @@ fn aggregate_export_is_written_by_the_finalizer() {
 }
 
 /// An export of distinct counts beside other aggregates, and alone, writes a shard for each
-/// partition of the groups: each group whole and in one shard, those HAVING keeps, and shards
-/// without rows where it or the filter keeps none.
+/// partition of the groups, each group whole and in one shard, and shards without rows where the
+/// filter keeps none. With a HAVING, which the finaliser applies, it writes one file.
 #[test]
 fn an_export_of_distinct_counts_writes_each_partitions_groups() {
     use serde_json::Value;
     let file = fixture();
-    let rows = |file: &[u8], sql: &str| {
+    let rows = |file: &[u8], sql: &str| -> Vec<String> {
         let answer: Value = serde_json::from_str(&query(file, sql, 1)).unwrap();
-        answer["rows"].as_array().unwrap().clone()
+        let rows = answer["rows"].as_array().unwrap();
+        rows.iter().map(Value::to_string).collect()
     };
     let hints = r#","hashReducers":4,"groupSpill":true"#;
     let every = "SELECT d, COUNT(*) AS n, COUNT(DISTINCT p) AS u, SUM(p) AS s FROM t";
     let alone = "SELECT d, COUNT(DISTINCT d) AS n, COUNT(DISTINCT p) AS u, 0 AS s FROM t";
-    for (sql, kept) in [
-        (format!("{every} GROUP BY d"), true),
+    for (sql, files, kept) in [
+        (format!("{every} GROUP BY d"), 4, 51),
+        (format!("{alone} GROUP BY d"), 4, 51),
+        (format!("{every} WHERE d < 0 GROUP BY d"), 4, 0),
         (
-            format!("{every} GROUP BY d HAVING COUNT(*) > 187 AND COUNT(DISTINCT p) > 180"),
-            true,
+            format!("{every} GROUP BY d HAVING COUNT(DISTINCT p) > 180"),
+            1,
+            14,
         ),
-        (
-            format!("{every} GROUP BY d HAVING COUNT(*) > 100000"),
-            false,
-        ),
-        (format!("{every} WHERE d < 0 GROUP BY d"), false),
-        (format!("{alone} GROUP BY d"), true),
     ] {
         let sql = sql.as_str();
         let exec = export_plan(&file, Some(sql), 4, 1, "", hints, Some(1));
-        let (output, shards) = run_graph(&file, &exec);
+        let (output, parts) = run_graph(&file, &exec);
         assert_eq!(
-            (output, shards.len()),
-            (RootOutputKind::Parquet, 4),
+            (output, parts.len()),
+            (RootOutputKind::Parquet, files),
             "{sql}"
         );
-        let mut written: Vec<String> = shards
+        let mut written: Vec<String> = parts
             .iter()
-            .flat_map(|shard| rows(shard, "SELECT d, n, u, s FROM t"))
-            .map(|row| row.to_string())
+            .flat_map(|part| rows(part, "SELECT d, n, u, s FROM t"))
             .collect();
         written.sort();
-        let mut asked: Vec<String> = rows(&file, sql).iter().map(Value::to_string).collect();
+        let mut asked = rows(&file, sql);
         asked.sort();
         assert_eq!(written, asked, "{sql}");
-        assert_eq!(asked.is_empty(), !kept, "{sql}");
+        assert_eq!(asked.len(), kept, "{sql}");
     }
 }
 

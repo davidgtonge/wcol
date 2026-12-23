@@ -110,14 +110,11 @@ export async function prepareReducerOnNode(options: PrepareReducerOnNodeOptions)
   session.readyToAccept();
   const meta = { env, wasm: options.wasm, jobId: params.jobId, attempt: params.executionAttempt, taskId: params.taskId, slot: params.slot };
   const owns = hooks?.ownsSession ?? (() => true);
-  const releaseOwned = () => {
-    if (owns()) releaseHashIngress(holder);
-  };
   if (params.program.byteLength === 0) {
     return {
       ready: true,
       invokedSlots: [params.slot],
-      body: streamed(waitUntil, meta, async () => undefined, releaseOwned, owns),
+      body: streamed(waitUntil, meta, async () => undefined, owns),
     };
   }
   const body = streamed(
@@ -162,7 +159,6 @@ export async function prepareReducerOnNode(options: PrepareReducerOnNodeOptions)
         throw error;
       }
     },
-    releaseOwned,
     owns,
   );
   return { ready: true, invokedSlots: [params.slot], body };

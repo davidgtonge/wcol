@@ -203,8 +203,9 @@ export class WcolNode extends DurableObject {
    * Scans start alongside reducer setup, so an edge can arrive before its graph's reducer is
    * prepared here, when this node may still hold or remember a step before it. Wait for the
    * session instead of refusing; a graph whose task already ended here will not come back.
+   * `use` starts in the same turn as the last check, so the session cannot end between them.
    */
-  private async awaitSession(params: AttemptGraph): Promise<void> {
+  private async withSession<T>(params: AttemptGraph, use: () => T | Promise<T>): Promise<T> {
     await this.refuseLostSession(params);
     await this.whenReady(
       () =>
@@ -215,6 +216,7 @@ export class WcolNode extends DurableObject {
     );
     this.refuseSuperseded(params);
     this.requireActive(params);
+    return use();
   }
 
   /**
@@ -505,8 +507,7 @@ export class WcolNode extends DurableObject {
 
   async acceptScanEdge(params: AcceptScanEdgeParams) {
     try {
-      await this.awaitSession(params);
-      return await acceptScanEdgeOnNode(this.hashIngress, params);
+      return await this.withSession(params, () => acceptScanEdgeOnNode(this.hashIngress, params));
     } catch (error) {
       refuseScanEdge(params.stream);
       throw error;
@@ -514,13 +515,11 @@ export class WcolNode extends DurableObject {
   }
 
   async waitConsumeReady(params: HashSessionParams) {
-    await this.awaitSession(params);
-    return waitConsumeReadyOnNode(this.hashIngress, params);
+    return this.withSession(params, () => waitConsumeReadyOnNode(this.hashIngress, params));
   }
 
   async completeScan(params: HashSessionParams) {
-    await this.awaitSession(params);
-    completeScanOnNode(this.hashIngress, params);
+    return this.withSession(params, () => completeScanOnNode(this.hashIngress, params));
   }
 
   async sealReducer(params: HashSessionParams) {

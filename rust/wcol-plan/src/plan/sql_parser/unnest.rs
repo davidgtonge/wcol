@@ -10,7 +10,7 @@
 //! numbered again, as the parser numbers them, which is the order their steps run in. A rank whose
 //! reader keeps only the first rows is then told so ([`super::cut`]).
 
-use super::beside::exists_join;
+use super::beside::{exists_joins, joins_apart};
 use super::constants::constant_keys;
 use super::cut::cut_ranks;
 use super::fuse::{
@@ -92,7 +92,8 @@ fn rewrite<'a>(
     exists_to_in(query, &ctes)?;
     ranks(query, &ctes, names);
     scalars(query, &ctes, names)?;
-    exists_join(query, names)
+    exists_joins(query, names)?;
+    joins_apart(query, names)
 }
 
 /// `SELECT * FROM (left op right)` of an INTERSECT or EXCEPT, fused where its operands are grouped

@@ -3,6 +3,7 @@
 import { execFileSync } from "node:child_process";
 import path from "node:path";
 import { GITHUB, MAIN, snippet } from "./pages.ts";
+import { unsafeTable } from "./unsafe.ts";
 
 const RUST = path.join(import.meta.dirname, "../rust");
 
@@ -90,10 +91,23 @@ ${snippet(`gh attestation verify wcol-linux-x86_64.tar.gz \\
 ${dependencyTable()}
 <p>The versions are those in <a href="${MAIN}/rust/Cargo.lock">Cargo.lock</a> when this page was built. Each release has its own list, with the full licences, in the <code>THIRD-PARTY-LICENSES</code> file in its archive. Tools that only build or test WCOL are not listed.</p>
 
+<h2 id="unsafe">Unsafe Rust</h2>
+<p>Rust checks that a program uses memory correctly. Code marked <code>unsafe</code> does something the compiler cannot check, so its author has to get it right. These are all the places WCOL uses it:</p>
+${unsafeTable()}
+<p>Code that only tests or benchmarks WCOL is not counted, except where the table says so. Some of the libraries above have <code>unsafe</code> code of their own.</p>
+
+<h3>The WebAssembly calls</h3>
+<p>Most of the uses are these. They are many small functions that do the same thing: take a number from JavaScript and turn it back into data.</p>
+<ul>
+<li><strong>What Rust checks:</strong> when JavaScript fills or empties one of WCOL's own buffers, Rust checks which buffer it is and how many bytes it holds. A wrong number gives an error.</li>
+<li><strong>What it trusts:</strong> the addresses themselves. Only WCOL's own JavaScript passes them, never your query or your file. A mistake there could crash a query or give a wrong answer.</li>
+<li><strong>What contains a mistake:</strong> WebAssembly can only reach its own memory, not the rest of the page or your computer. In the browser each query starts with fresh memory, and on Cloudflare each attempt at a job does.</li>
+</ul>
+
 <h2>What to know</h2>
 <ul>
 <li>WCOL is young, and nobody outside the project has audited it.</li>
-<li>It is mostly safe Rust. Some of the fastest code uses <code>unsafe</code> Rust, and mimalloc and zstd are written in C.</li>
+<li>mimalloc and zstd are written in C, which has none of Rust's checks. WCOL's <code>unsafe</code> code is <a href="#unsafe">listed above</a>. We do not yet run Miri, which finds mistakes in such code, or fuzz tests.</li>
 <li>The <code>wcol</code> command does not isolate itself from your system. Take care with Parquet files from people you do not trust. The playground runs inside your browser's sandbox.</li>
 </ul>
 

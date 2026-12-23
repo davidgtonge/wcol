@@ -608,7 +608,10 @@ pub(crate) fn shape_graph(
             project,
             sink,
         } => {
-            let project = root_project(*sink, project, columns);
+            // An answer's reader finds each column by its id, so rows that hold just those it has
+            // need no projection, and with no other step their frames pass on whole.
+            let project = root_project(*sink, project, columns)
+                .filter(|project| *sink != Sink::Rows || !send_just(&programs, project));
             let file = row_file(*sink, catalog(&programs), windows, columns)?;
             let steps = row_steps(windows, sort, *limit, project.as_deref(), file);
             let root = row_root_program(programs.len() as u32, steps);
@@ -650,6 +653,17 @@ pub(crate) fn shape_graph(
             )
         }
     }
+}
+
+/// Whether every one of `programs` sends rows of just `columns`, in any order.
+fn send_just(programs: &[NodeProgram], columns: &[u32]) -> bool {
+    programs.iter().all(|node| match &node.program.output {
+        ScanOutput::Rows(rows) => {
+            rows.columns.iter().all(|column| columns.contains(column))
+                && columns.iter().all(|column| rows.columns.contains(column))
+        }
+        ScanOutput::Combine(_) => false,
+    })
 }
 
 /// What a row query's root projects its rows to, in the order of `columns`: a file has every

@@ -27,7 +27,7 @@ fn agg(kind: AggKind, column: Option<u32>) -> AggExpr {
 /// A finaliser with every kind of step.
 fn program() -> FinaliseProgram {
     use crate::program::types::{SortKey, SortTarget};
-    use crate::tasks::finalise::coordinator::ExportColumn;
+    use crate::tasks::finalise::coordinator::{ExportColumn, ExportFormat};
     FinaliseProgram {
         producer_count: 4,
         input: FinaliseInput::Merge {
@@ -80,7 +80,7 @@ fn program() -> FinaliseProgram {
                 ids: vec![-1, 7, 1 << 40],
             },
             CoordinatorStep::Parquet {
-                target_row_group_rows: 4096,
+                format: ExportFormat::plain(4096),
                 columns: vec![
                     ExportColumn {
                         name: "URL".into(),

@@ -1,6 +1,7 @@
 //! Planner configuration and the reducer and node-count heuristics.
 
 use super::*;
+use wcol_exec::tasks::finalise::coordinator::ExportFormat;
 use wcol_exec::tasks::reduce::program::SpillTarget;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -22,11 +23,11 @@ pub struct PhysicalPlannerConfig {
     pub memory: Option<usize>,
     /// How edges between different slots move.
     pub cross_slot: CrossSlot,
-    /// When set, the plan ends in a Parquet sink with this many rows per row group.
+    /// When set, the plan ends in a Parquet sink that writes this format.
     /// Placement follows the query: scan, filter, and projection sinks sit on the
     /// nodes; an aggregate, `ORDER BY`, or `LIMIT` sinks on the coordinator after
     /// that final step.
-    pub parquet_row_group_rows: Option<u32>,
+    pub parquet: Option<ExportFormat>,
     /// Output ordinals for `partitionBy`, in request order. Empty means one file
     /// per node. Non-empty is allowed only when every node already emits final
     /// rows. Aggregates, global `ORDER BY`, and `LIMIT` are rejected.
@@ -96,7 +97,7 @@ impl Default for PhysicalPlannerConfig {
             scans_memory: None,
             memory: None,
             cross_slot: CrossSlot::DoRpcWcs,
-            parquet_row_group_rows: None,
+            parquet: None,
             partition_columns: Vec::new(),
             min_bytes_per_node: 1,
             // Each scan is one input stream on a reducer, so this is also the scan ceiling.
@@ -205,7 +206,10 @@ impl PhysicalPlannerConfig {
         if self.fetch_depth == 0 {
             return Err(PlanError::BadConfig);
         }
-        if self.parquet_row_group_rows == Some(0) {
+        if self
+            .parquet
+            .is_some_and(|format| format.row_group_rows == 0)
+        {
             return Err(PlanError::BadConfig);
         }
         if self.min_bytes_per_node == 0 || self.max_nodes == 0 {
@@ -245,7 +249,7 @@ fn shard_bytes() -> u64 {
         aggregates: Vec::new(),
         computed: Vec::new(),
         steps: vec![CoordinatorStep::Parquet {
-            target_row_group_rows: 1,
+            format: ExportFormat::plain(1),
             columns: Vec::new(),
         }],
     };

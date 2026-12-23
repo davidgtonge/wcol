@@ -2,6 +2,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use wcol_exec::tasks::finalise::coordinator::ExportFormat;
 use wcol_exec::tasks::finalise::FinaliseInput;
 use wcol_parquet::{open_plan, plan_footer, Plan};
 use wcol_plan::plan::execution_graph::{ExecutionPlan, RootOutputKind, WHOLE_STREAM};
@@ -92,7 +93,7 @@ fn ordered_parquet_scan_plans_range_exchange() {
     let (_, footer) = open_plan(&path).unwrap();
     let config = PhysicalPlannerConfig {
         min_bytes_per_node: 1,
-        parquet_row_group_rows: Some(4096),
+        parquet: Some(ExportFormat::plain(4096)),
         ..PhysicalPlannerConfig::for_coordinator(4)
     };
     let sql = "SELECT d, p FROM t ORDER BY d, p";

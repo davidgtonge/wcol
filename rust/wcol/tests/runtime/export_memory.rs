@@ -35,6 +35,7 @@ fn wide_file() -> Vec<u8> {
     let config = ParquetEncodeConfig {
         max_row_group_rows: 8192,
         max_row_groups: 64,
+        ..ParquetEncodeConfig::default()
     };
     let mut encode = ParquetEncode::open_typed(columns, config).unwrap();
     let mut file = Vec::new();

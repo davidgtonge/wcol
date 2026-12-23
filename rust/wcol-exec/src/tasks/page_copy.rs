@@ -10,7 +10,7 @@ pub mod program;
 use std::collections::VecDeque;
 
 use crate::tasks::page_copy::program::PageCopyProgram;
-use compact_parquet_thrift::encode::{ChunkPlace, ChunkStats, MAGIC_LEN, UNCOMPRESSED};
+use compact_parquet_thrift::encode::{ChunkPlace, ChunkStats, MAGIC_LEN};
 use wcol_parquet::{sink_columns, FileFooter};
 
 use crate::tasks::scan::task::Action;
@@ -183,7 +183,7 @@ pub fn footer(
             });
             at = end;
         }
-        footer.push(&columns, UNCOMPRESSED, group.rows, &places)?;
+        footer.push(&columns, program.codec.code(), group.rows, &places)?;
     }
     Ok(footer.finish(&columns)?.concat())
 }
@@ -193,6 +193,7 @@ mod tests {
     use super::*;
     use crate::tasks::page_copy::program::{CopiedChunk, CopiedRowGroup};
     use wcol_data::catalog::{CatalogColumn, ColumnKind};
+    use wcol_parquet::codec::Codec;
 
     /// Two inputs' one-chunk row groups: input 1's chunk takes two reads.
     fn program() -> PageCopyProgram {
@@ -218,6 +219,7 @@ mod tests {
                 max_rep: 0,
                 null_free: false,
             }],
+            codec: Codec::Uncompressed,
             row_groups: vec![group(0, 4, 10), group(1, 100, READ_BYTES + 5)],
         }
     }

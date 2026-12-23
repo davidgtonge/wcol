@@ -205,6 +205,7 @@ wcol hits.parquet "SELECT * FROM t" --table t --output by-region --partition-by 
 - `--output FILE` writes one file, however many threads wrote its rows. `--output FOLDER/`, with a `/` at the end, writes a folder of files, one for each task that writes. In a sorted export their names (`part-00000.parquet` and on) are in the order of the rows.
 - `--partition-by COLUMN,...`, `--target-file-bytes N` (a folder only) and `--target-row-group-rows N` are `partitionBy`, `targetFileBytes` and `targetRowGroupRows`. Without `--target-file-bytes` every scan writes, up to one for each thread.
 - Nothing is replaced: an export to a name that exists fails, and so does one into a folder that does not. The name appears once every file is whole, so a folder needs no manifest and has none.
+- Pages are compressed with Snappy. Files written on Workers are not compressed.
 - Nothing prints to stdout. The rows, bytes and files written follow the time on stderr.
 
 ### `CREATE MODEL`

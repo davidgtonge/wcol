@@ -201,7 +201,7 @@ fn every_output_round_trips() {
         splits: vec![vec![Literal::Int(0)], vec![Literal::Int(1)]],
     };
     let parquet = RowSend::Parquet {
-        row_group_rows: 1000,
+        format: ExportFormat::plain(1000),
         columns: [2, 0].map(int64).to_vec(),
         partition_columns: vec![1],
     };

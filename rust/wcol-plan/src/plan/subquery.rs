@@ -29,6 +29,7 @@ use crate::plan::union_table::{cast_floats, union_columns, written_columns};
 use wcol_data::catalog::CatalogColumn;
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_data::{Entry, OwnedWcolBatch, RowBatchWcsIngress};
+use wcol_exec::tasks::finalise::coordinator::ExportFormat;
 use wcol_exec::tasks::finalise::json::{cell, Print, ResultColumn};
 use wcol_parquet::Plan;
 
@@ -317,7 +318,7 @@ fn plan_nested(
         }
         Nesting::Table | Nesting::Merged | Nesting::Operand { .. } => {
             let rows = ParquetOutputPolicy::default().target_row_group_rows;
-            config.parquet_row_group_rows = Some(rows as u32);
+            config.parquet = Some(ExportFormat::plain(rows as u32));
             config.share_files(match nesting {
                 Nesting::Operand { count, .. } => count,
                 _ => 1,

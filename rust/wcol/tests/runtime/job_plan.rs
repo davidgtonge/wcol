@@ -3068,7 +3068,7 @@ fn run_native_carries_streams_longer_than_a_slot() {
     for order in [Order::Tiers, Order::Seeded(0), Order::Seeded(1)] {
         let got = native(&file, &exec, order);
         assert_eq!(got.len(), 1);
-        assert!(got[0].len() > 1 << 20, "{} bytes", got[0].len());
+        assert!(got[0].len() > 512 << 10, "{} bytes", got[0].len());
         assert_eq!(rows(&got), rows(&expected), "{order:?}");
         let order_by = "SELECT v FROM t LIMIT 3 OFFSET 150000";
         assert_eq!(

@@ -685,15 +685,6 @@ pub fn task_bytes(
         .ok_or_else(too_large)
 }
 
-/// The longest frame a join task of `program` cannot cut: its combines', as a scan's.
-pub fn least_frame_bytes(program: &JoinProgram) -> Result<usize, ScanTaskError> {
-    (program.output.combines().iter()).try_fold(0, |most, combine| {
-        let least = combine::least_frame_bytes(combine, &program.catalog)
-            .map_err(ScanTaskError::Combine)?;
-        Ok(most.max(least))
-    })
-}
-
 /// Whether each of `ports` has ended.
 fn ended(ports: &[Port]) -> bool {
     ports.iter().all(|port| matches!(port, Port::Ended))

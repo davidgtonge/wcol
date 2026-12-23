@@ -11,7 +11,6 @@ wcol-parquet = { path = "../wcol-parquet", default-features = false }
 wcol-data = { path = "../wcol-data" }
 wcol-exec = { path = "../wcol-exec", features = ["coordinator", "native"] }
 wcol-plan = { path = "../wcol-plan" }
-serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # The process's CPU time and resident peak (`getrusage`), and the machine's memory.
 libc = "0.2"
@@ -23,6 +22,7 @@ libmimalloc-sys = { version = "0.1.49", features = ["extended"], optional = true
 # The scan-split example reads its combiner stats.
 wcol-aggregate = { path = "../wcol-aggregate" }
 compact-parquet-thrift = "0.4.0"
+serde = { version = "1", features = ["derive"] }
 # Tests read answers back exactly: WCOL writes a double in all its digits, and serde_json's
 # default parser overflows on f64::MAX's 309.
 serde_json = { version = "1", features = ["float_roundtrip"] }

@@ -39,9 +39,10 @@ jobs:
       # MODEL). The native default leaves it out: lint that build, and check it refuses a model.
       - name: Rust without k-means
         run: npm run test:rust:no-kmeans
-      # tests/native-reducer.test.ts runs this binary as its hash reducers.
-      - name: Native reducer
-        run: cd rust && cargo build -p wcol-reducer-server
+      # tests/native-reducer.test.ts runs the first as its hash reducers, and
+      # tests/docs-examples.test.ts the docs' examples on the second.
+      - name: Native reducer and command
+        run: cd rust && cargo build -p wcol-reducer-server && cargo build -p wcol --bin wcol
 
       - name: Build Wasm and Workers
         run: |

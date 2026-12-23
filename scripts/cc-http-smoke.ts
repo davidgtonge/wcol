@@ -6,10 +6,9 @@
  *
  *   npx tsx scripts/cc-http-smoke.ts
  */
-import { Miniflare } from "miniflare";
-import path from "node:path";
-import { coordinatorOut, distDir, LOCAL_COMPATIBILITY, nodeOut } from "./build-workers.ts";
+import type { Miniflare } from "miniflare";
 import { asText, type JobRecord, jobRows, waitForJob } from "./harness.ts";
+import { localWorkers } from "./local-workers.ts";
 
 const URLS = [0, 1, 2].map(
   (part) =>
@@ -20,49 +19,6 @@ const QUERIES = [
   "SELECT fetch_status, COUNT(*) AS c FROM cc GROUP BY fetch_status ORDER BY c DESC",
   "SELECT url_host_tld, COUNT(*) AS c FROM cc GROUP BY url_host_tld ORDER BY c DESC",
 ];
-
-function miniflare(): Miniflare {
-  return new Miniflare({
-    workers: [
-      {
-        name: "wcol-coordinator",
-        modulesRoot: distDir,
-        modules: [
-          { type: "ESModule", path: coordinatorOut },
-          { type: "CompiledWasm", path: path.join(distDir, "wcol_coordinator.wasm") },
-        ],
-        ...LOCAL_COMPATIBILITY,
-        bindings: {
-          WCOL_ALLOW_ANONYMOUS: "1",
-          WCOL_MAX_NODES: "4",
-          WCOL_MAX_ACTIVE_SCANS: "4",
-          WCOL_JOB_SYNC_MS: "180000",
-          WCOL_JSON_MAX_BYTES: String(8 * 1024 * 1024),
-          WCOL_URL_SOURCE_HOSTS: "data.commoncrawl.org",
-        },
-        durableObjects: {
-          WCOL_COORDINATOR: { className: "WcolCoordinator", useSQLite: true },
-          WCOL_NODE: { className: "WcolNode", scriptName: "wcol-node", useSQLite: true },
-        },
-        r2Buckets: ["OUTPUT"],
-      },
-      {
-        name: "wcol-node",
-        modulesRoot: distDir,
-        modules: [
-          { type: "ESModule", path: nodeOut },
-          { type: "CompiledWasm", path: path.join(distDir, "wcol_node.wasm") },
-        ],
-        ...LOCAL_COMPATIBILITY,
-        durableObjects: {
-          WCOL_NODE: { className: "WcolNode", useSQLite: true },
-          WCOL_COORDINATOR: { className: "WcolCoordinator", scriptName: "wcol-coordinator" },
-        },
-        r2Buckets: ["OUTPUT"],
-      },
-    ],
-  });
-}
 
 async function oracle(sql: string): Promise<string[][]> {
   const { DuckDBInstance } = await import("@duckdb/node-api");
@@ -89,7 +45,14 @@ async function postJob(mf: Miniflare, body: unknown): Promise<{ status: number; 
   return { status: response.status, body: parsed };
 }
 
-const mf = miniflare();
+const mf = localWorkers({
+  WCOL_ALLOW_ANONYMOUS: "1",
+  WCOL_MAX_NODES: "4",
+  WCOL_MAX_ACTIVE_SCANS: "4",
+  WCOL_JOB_SYNC_MS: "180000",
+  WCOL_JSON_MAX_BYTES: String(8 * 1024 * 1024),
+  WCOL_URL_SOURCE_HOSTS: "data.commoncrawl.org",
+});
 const getJob = async (jobId: string) =>
   (await (await mf.dispatchFetch(`http://wcol.local/jobs/${jobId}`)).json()) as JobRecord;
 

@@ -11,7 +11,7 @@ use crate::plan::execution_graph::{build_join_graph, ExecutionPlan};
 use crate::plan::logical::{Body, WcolLogicalPlan};
 use crate::plan::physical_plan::{
     join_shape, join_task_count, row_id_column, CrossSlot, ParquetMetadataCatalog,
-    PhysicalPlannerConfig, ScanPlan, WcolPhysicalPlan,
+    PhysicalPlannerConfig, ScanPlan, WcolPhysicalPlan, MAX_SIDE_SCANS,
 };
 use crate::plan::query_dispatch::{
     computed_catalog_column, footer_columns, lower_rows, node_programs, row_id_catalog_column,
@@ -131,7 +131,7 @@ pub(crate) fn plan_join(
     let mut side_scans = [Vec::new(), Vec::new()];
     for at in [build, probe] {
         let config = PhysicalPlannerConfig {
-            max_nodes: sources.nodes(&places[at], config.max_nodes),
+            max_nodes: sources.nodes(&places[at], config.max_nodes.min(MAX_SIDE_SCANS)),
             scans_memory: config.scans_memory.map(|memory| memory / 2),
             parquet_row_group_rows: None,
             partition_columns: Vec::new(),

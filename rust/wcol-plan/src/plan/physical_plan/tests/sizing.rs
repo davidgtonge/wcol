@@ -249,7 +249,8 @@ fn bounds_across_the_sign_bit_are_not_trusted() {
     assert_eq!(int_range(Some(-3), Some(7)), Some((-3, 7)));
 }
 
-/// The plans that write one table in turn write no more files than a graph that reads it scans.
+/// The plans that write one table in turn write no more files than a JOIN's graph that reads two
+/// such tables scans.
 #[test]
 fn plans_of_one_table_share_its_files() {
     use wcol_exec::transport::stream_pool::MAX_STREAM_INPUT_PORTS;
@@ -258,7 +259,7 @@ fn plans_of_one_table_share_its_files() {
         config.share_files(plans);
         let files = config.max_nodes.max(config.hash_aggregate.max_shards) as usize;
         assert!(
-            files > 0 && files * plans <= MAX_STREAM_INPUT_PORTS,
+            files > 0 && 2 * files * plans <= MAX_STREAM_INPUT_PORTS,
             "{files}"
         );
     }

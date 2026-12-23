@@ -11,7 +11,7 @@ use super::{misused, StreamPoolHandle};
 use crate::ffi::memory::{clear_last_error, set_last_error, FfiSymbol};
 
 /// The planned graph retains its sink between explicit commands.
-#[no_mangle]
+#[cfg_attr(target_arch = "wasm32", no_mangle)]
 pub unsafe extern "C" fn wcs_sp_is_resident(p: *mut StreamPoolHandle) -> u32 {
     if p.is_null() {
         return 0;
@@ -19,7 +19,7 @@ pub unsafe extern "C" fn wcs_sp_is_resident(p: *mut StreamPoolHandle) -> u32 {
     u32::from((*p).0.is_resident())
 }
 
-#[no_mangle]
+#[cfg_attr(target_arch = "wasm32", no_mangle)]
 pub unsafe extern "C" fn wcs_sp_command(
     p: *mut StreamPoolHandle,
     kind: u32,
@@ -46,7 +46,7 @@ pub unsafe extern "C" fn wcs_sp_command(
     }
 }
 
-#[no_mangle]
+#[cfg_attr(target_arch = "wasm32", no_mangle)]
 pub unsafe extern "C" fn wcs_sp_response_ptr(p: *mut StreamPoolHandle) -> *const u8 {
     if p.is_null() {
         return ptr::null();
@@ -54,7 +54,7 @@ pub unsafe extern "C" fn wcs_sp_response_ptr(p: *mut StreamPoolHandle) -> *const
     (*p).0.resident_response().as_ptr()
 }
 
-#[no_mangle]
+#[cfg_attr(target_arch = "wasm32", no_mangle)]
 pub unsafe extern "C" fn wcs_sp_response_len(p: *mut StreamPoolHandle) -> u32 {
     if p.is_null() {
         return 0;

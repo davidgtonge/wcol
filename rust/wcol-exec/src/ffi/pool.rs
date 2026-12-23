@@ -27,7 +27,7 @@ pub mod resident;
 pub struct StreamPoolHandle(pub StreamPoolSession);
 
 /// Open the task `program` runs, its slots the sizes the planner counted ([`Slots::for_ports`]).
-#[no_mangle]
+#[cfg_attr(target_arch = "wasm32", no_mangle)]
 pub unsafe extern "C" fn wcs_sp_open_graph(
     program: *const u8,
     program_len: u32,
@@ -63,7 +63,7 @@ pub unsafe extern "C" fn wcs_sp_open_graph(
     }
 }
 
-#[no_mangle]
+#[cfg_attr(target_arch = "wasm32", no_mangle)]
 pub unsafe extern "C" fn wcs_sp_close(p: *mut StreamPoolHandle) {
     if !p.is_null() {
         drop(Box::from_raw(p));
@@ -80,7 +80,7 @@ fn misused<T>(call: &str, failed: T) -> T {
     failed
 }
 
-#[no_mangle]
+#[cfg_attr(target_arch = "wasm32", no_mangle)]
 pub unsafe extern "C" fn wcs_sp_step(p: *mut StreamPoolHandle, budget: u32) -> u32 {
     if p.is_null() {
         return 0;
@@ -88,7 +88,7 @@ pub unsafe extern "C" fn wcs_sp_step(p: *mut StreamPoolHandle, budget: u32) -> u
     (*p).0.step(budget)
 }
 
-#[no_mangle]
+#[cfg_attr(target_arch = "wasm32", no_mangle)]
 pub unsafe extern "C" fn wcs_sp_in_ptr(p: *mut StreamPoolHandle, port: u32) -> *mut u8 {
     if p.is_null() {
         return ptr::null_mut();
@@ -98,7 +98,7 @@ pub unsafe extern "C" fn wcs_sp_in_ptr(p: *mut StreamPoolHandle, port: u32) -> *
 
 /// The bytes the host may write at `wcs_sp_in_ptr`: the port's slot size, or 0 while it is
 /// full or has ended.
-#[no_mangle]
+#[cfg_attr(target_arch = "wasm32", no_mangle)]
 pub unsafe extern "C" fn wcs_sp_in_free(p: *mut StreamPoolHandle, port: u32) -> u32 {
     if p.is_null() {
         return 0;
@@ -106,7 +106,7 @@ pub unsafe extern "C" fn wcs_sp_in_free(p: *mut StreamPoolHandle, port: u32) -> 
     (*p).0.input_free(port)
 }
 
-#[no_mangle]
+#[cfg_attr(target_arch = "wasm32", no_mangle)]
 pub unsafe extern "C" fn wcs_sp_in_commit(p: *mut StreamPoolHandle, port: u32, length: u32) -> i32 {
     if p.is_null() {
         return misused("wcs_sp_in_commit", -1);
@@ -123,7 +123,7 @@ pub unsafe extern "C" fn wcs_sp_in_commit(p: *mut StreamPoolHandle, port: u32, l
     }
 }
 
-#[no_mangle]
+#[cfg_attr(target_arch = "wasm32", no_mangle)]
 pub unsafe extern "C" fn wcs_sp_in_end(p: *mut StreamPoolHandle, port: u32) -> i32 {
     if p.is_null() {
         return misused("wcs_sp_in_end", -1);
@@ -140,7 +140,7 @@ pub unsafe extern "C" fn wcs_sp_in_end(p: *mut StreamPoolHandle, port: u32) -> i
     }
 }
 
-#[no_mangle]
+#[cfg_attr(target_arch = "wasm32", no_mangle)]
 pub unsafe extern "C" fn wcs_sp_in_absent(p: *mut StreamPoolHandle, port: u32) -> i32 {
     if p.is_null() {
         return misused("wcs_sp_in_absent", -1);
@@ -157,7 +157,7 @@ pub unsafe extern "C" fn wcs_sp_in_absent(p: *mut StreamPoolHandle, port: u32) -
     }
 }
 
-#[no_mangle]
+#[cfg_attr(target_arch = "wasm32", no_mangle)]
 pub unsafe extern "C" fn wcs_sp_out_len(p: *mut StreamPoolHandle, port: u32) -> u32 {
     if p.is_null() {
         return 0;
@@ -165,7 +165,7 @@ pub unsafe extern "C" fn wcs_sp_out_len(p: *mut StreamPoolHandle, port: u32) -> 
     (*p).0.output_len(port)
 }
 
-#[no_mangle]
+#[cfg_attr(target_arch = "wasm32", no_mangle)]
 pub unsafe extern "C" fn wcs_sp_out_ptr(p: *mut StreamPoolHandle, port: u32) -> *const u8 {
     if p.is_null() {
         return ptr::null();
@@ -173,7 +173,7 @@ pub unsafe extern "C" fn wcs_sp_out_ptr(p: *mut StreamPoolHandle, port: u32) -> 
     (*p).0.output_ptr(port)
 }
 
-#[no_mangle]
+#[cfg_attr(target_arch = "wasm32", no_mangle)]
 pub unsafe extern "C" fn wcs_sp_out_release(p: *mut StreamPoolHandle, port: u32) -> i32 {
     if p.is_null() {
         return misused("wcs_sp_out_release", -1);
@@ -190,7 +190,7 @@ pub unsafe extern "C" fn wcs_sp_out_release(p: *mut StreamPoolHandle, port: u32)
     }
 }
 
-#[no_mangle]
+#[cfg_attr(target_arch = "wasm32", no_mangle)]
 pub unsafe extern "C" fn wcs_sp_out_done(p: *mut StreamPoolHandle, port: u32) -> u32 {
     if p.is_null() {
         return 0;
@@ -200,7 +200,7 @@ pub unsafe extern "C" fn wcs_sp_out_done(p: *mut StreamPoolHandle, port: u32) ->
 
 /// The next output port with news, or -1 for none: the only ports whose waits the host checks
 /// ([`StreamPoolSession::changed_output`]).
-#[no_mangle]
+#[cfg_attr(target_arch = "wasm32", no_mangle)]
 pub unsafe extern "C" fn wcs_sp_out_changed(p: *mut StreamPoolHandle) -> i32 {
     if p.is_null() {
         return -1;
@@ -208,7 +208,7 @@ pub unsafe extern "C" fn wcs_sp_out_changed(p: *mut StreamPoolHandle) -> i32 {
     (*p).0.changed_output().map_or(-1, |port| port as i32)
 }
 
-#[no_mangle]
+#[cfg_attr(target_arch = "wasm32", no_mangle)]
 pub unsafe extern "C" fn wcs_sp_read_at_ticket(p: *mut StreamPoolHandle) -> u32 {
     if p.is_null() {
         return 0;
@@ -216,7 +216,7 @@ pub unsafe extern "C" fn wcs_sp_read_at_ticket(p: *mut StreamPoolHandle) -> u32 
     (*p).0.read_at().0
 }
 
-#[no_mangle]
+#[cfg_attr(target_arch = "wasm32", no_mangle)]
 pub unsafe extern "C" fn wcs_sp_read_at_source(p: *mut StreamPoolHandle) -> u16 {
     if p.is_null() {
         return 0;
@@ -224,7 +224,7 @@ pub unsafe extern "C" fn wcs_sp_read_at_source(p: *mut StreamPoolHandle) -> u16 
     (*p).0.read_at().1
 }
 
-#[no_mangle]
+#[cfg_attr(target_arch = "wasm32", no_mangle)]
 pub unsafe extern "C" fn wcs_sp_read_at_offset(p: *mut StreamPoolHandle) -> u64 {
     if p.is_null() {
         return 0;
@@ -232,7 +232,7 @@ pub unsafe extern "C" fn wcs_sp_read_at_offset(p: *mut StreamPoolHandle) -> u64 
     (*p).0.read_at().2
 }
 
-#[no_mangle]
+#[cfg_attr(target_arch = "wasm32", no_mangle)]
 pub unsafe extern "C" fn wcs_sp_read_at_len(p: *mut StreamPoolHandle) -> u32 {
     if p.is_null() {
         return 0;
@@ -241,7 +241,7 @@ pub unsafe extern "C" fn wcs_sp_read_at_len(p: *mut StreamPoolHandle) -> u32 {
 }
 
 /// Claim the exposed ReadAt so the next step can expose another.
-#[no_mangle]
+#[cfg_attr(target_arch = "wasm32", no_mangle)]
 pub unsafe extern "C" fn wcs_sp_take_read_at(p: *mut StreamPoolHandle) {
     if !p.is_null() {
         (*p).0.take_read_at();
@@ -251,7 +251,7 @@ pub unsafe extern "C" fn wcs_sp_take_read_at(p: *mut StreamPoolHandle) {
 /// Complete a claim's or a page copy's ReadAt with `len` bytes at `buf`, which must come from
 /// `wcs_alloc(len)`. The pool takes the allocation over (the host must not free it), so a
 /// fetch is kept without a second copy. A scan's read goes to `wcs_sp_read_room`.
-#[no_mangle]
+#[cfg_attr(target_arch = "wasm32", no_mangle)]
 pub unsafe extern "C" fn wcs_sp_complete_read_at(
     p: *mut StreamPoolHandle,
     ticket: u32,
@@ -285,7 +285,7 @@ pub unsafe extern "C" fn wcs_sp_complete_read_at(
 /// `wcs_sp_read_landed`; the room stays the read's until then. Null with no error for a read
 /// that has no room (a claim, a page copy), whose bytes go to `wcs_sp_complete_read_at`; null
 /// with an error when the read has fewer than `len` bytes left.
-#[no_mangle]
+#[cfg_attr(target_arch = "wasm32", no_mangle)]
 pub unsafe extern "C" fn wcs_sp_read_room(
     p: *mut StreamPoolHandle,
     ticket: u32,
@@ -307,7 +307,7 @@ pub unsafe extern "C" fn wcs_sp_read_room(
 }
 
 /// The host wrote `len` of ReadAt `ticket`'s bytes where `wcs_sp_read_room` said.
-#[no_mangle]
+#[cfg_attr(target_arch = "wasm32", no_mangle)]
 pub unsafe extern "C" fn wcs_sp_read_landed(
     p: *mut StreamPoolHandle,
     ticket: u32,
@@ -328,7 +328,7 @@ pub unsafe extern "C" fn wcs_sp_read_landed(
     }
 }
 
-#[no_mangle]
+#[cfg_attr(target_arch = "wasm32", no_mangle)]
 pub unsafe extern "C" fn wcs_sp_error_ptr(p: *mut StreamPoolHandle) -> *const u8 {
     if p.is_null() {
         return ptr::null();
@@ -339,7 +339,7 @@ pub unsafe extern "C" fn wcs_sp_error_ptr(p: *mut StreamPoolHandle) -> *const u8
     }
 }
 
-#[no_mangle]
+#[cfg_attr(target_arch = "wasm32", no_mangle)]
 pub unsafe extern "C" fn wcs_sp_error_len(p: *mut StreamPoolHandle) -> u32 {
     if p.is_null() {
         return 0;
@@ -349,7 +349,7 @@ pub unsafe extern "C" fn wcs_sp_error_len(p: *mut StreamPoolHandle) -> u32 {
 
 /// The session's error's [`ErrorClass::code`](wcol_data::error::ErrorClass::code); 0 when it
 /// has none.
-#[no_mangle]
+#[cfg_attr(target_arch = "wasm32", no_mangle)]
 pub unsafe extern "C" fn wcs_sp_error_class(p: *mut StreamPoolHandle) -> u32 {
     if p.is_null() {
         return 0;
@@ -357,7 +357,7 @@ pub unsafe extern "C" fn wcs_sp_error_class(p: *mut StreamPoolHandle) -> u32 {
     (*p).0.error().map_or(0, |err| err.class().code())
 }
 
-#[no_mangle]
+#[cfg_attr(target_arch = "wasm32", no_mangle)]
 pub unsafe extern "C" fn wcs_sp_spill_op(p: *mut StreamPoolHandle) -> u8 {
     if p.is_null() {
         return 0;
@@ -365,7 +365,7 @@ pub unsafe extern "C" fn wcs_sp_spill_op(p: *mut StreamPoolHandle) -> u8 {
     (*p).0.spill_op()
 }
 
-#[no_mangle]
+#[cfg_attr(target_arch = "wasm32", no_mangle)]
 pub unsafe extern "C" fn wcs_sp_spill_append_len(p: *mut StreamPoolHandle) -> u32 {
     if p.is_null() {
         return 0;
@@ -373,7 +373,7 @@ pub unsafe extern "C" fn wcs_sp_spill_append_len(p: *mut StreamPoolHandle) -> u3
     (*p).0.spill_append_bytes().len() as u32
 }
 
-#[no_mangle]
+#[cfg_attr(target_arch = "wasm32", no_mangle)]
 pub unsafe extern "C" fn wcs_sp_spill_append_ptr(p: *mut StreamPoolHandle) -> *const u8 {
     if p.is_null() {
         return ptr::null();
@@ -386,7 +386,7 @@ pub unsafe extern "C" fn wcs_sp_spill_append_ptr(p: *mut StreamPoolHandle) -> *c
     }
 }
 
-#[no_mangle]
+#[cfg_attr(target_arch = "wasm32", no_mangle)]
 pub unsafe extern "C" fn wcs_sp_spill_run_upload_len(p: *mut StreamPoolHandle) -> u32 {
     if p.is_null() {
         return 0;
@@ -394,7 +394,7 @@ pub unsafe extern "C" fn wcs_sp_spill_run_upload_len(p: *mut StreamPoolHandle) -
     (*p).0.spill_run_upload_body().len() as u32
 }
 
-#[no_mangle]
+#[cfg_attr(target_arch = "wasm32", no_mangle)]
 pub unsafe extern "C" fn wcs_sp_spill_run_upload_ptr(p: *mut StreamPoolHandle) -> *const u8 {
     if p.is_null() {
         return ptr::null();
@@ -408,7 +408,7 @@ pub unsafe extern "C" fn wcs_sp_spill_run_upload_ptr(p: *mut StreamPoolHandle) -
 }
 
 /// Buffer for the pending run read; null on error. Fill it, then `wcs_sp_spill_complete`.
-#[no_mangle]
+#[cfg_attr(target_arch = "wasm32", no_mangle)]
 pub unsafe extern "C" fn wcs_sp_spill_read_slot(p: *mut StreamPoolHandle, len: u32) -> *mut u8 {
     if p.is_null() {
         return misused("wcs_sp_spill_read_slot", ptr::null_mut());
@@ -425,7 +425,7 @@ pub unsafe extern "C" fn wcs_sp_spill_read_slot(p: *mut StreamPoolHandle, len: u
     }
 }
 
-#[no_mangle]
+#[cfg_attr(target_arch = "wasm32", no_mangle)]
 pub unsafe extern "C" fn wcs_sp_spill_complete(p: *mut StreamPoolHandle, ok: u32) -> i32 {
     if p.is_null() {
         return misused("wcs_sp_spill_complete", -1);

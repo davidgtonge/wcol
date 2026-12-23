@@ -35,7 +35,7 @@ thread_local! {
 }
 
 /// Merge compact per-resident moments and bounded initialization samples in Rust.
-#[no_mangle]
+#[cfg_attr(target_arch = "wasm32", no_mangle)]
 pub unsafe extern "C" fn wcol_iterative_kmeans_merge_moments(
     left_ptr: *const u8,
     left_len: u32,
@@ -66,7 +66,7 @@ pub unsafe extern "C" fn wcol_iterative_kmeans_merge_moments(
 }
 
 /// Compute global normalization and deterministic initial centroids in Rust.
-#[no_mangle]
+#[cfg_attr(target_arch = "wasm32", no_mangle)]
 pub unsafe extern "C" fn wcol_iterative_kmeans_prepare(
     moments_ptr: *const u8,
     moments_len: u32,
@@ -138,7 +138,7 @@ pub unsafe extern "C" fn wcol_iterative_kmeans_prepare(
 }
 
 /// Merge two versioned K-means partials using the shared Rust kernel.
-#[no_mangle]
+#[cfg_attr(target_arch = "wasm32", no_mangle)]
 pub unsafe extern "C" fn wcol_iterative_kmeans_merge(
     left_ptr: *const u8,
     left_len: u32,
@@ -186,7 +186,7 @@ pub unsafe extern "C" fn wcol_iterative_kmeans_merge(
 
 /// Apply one merged partial to global state. Output: `WKR1`, convergence byte, state length,
 /// encoded state, then this round's inertia as f64.
-#[no_mangle]
+#[cfg_attr(target_arch = "wasm32", no_mangle)]
 pub unsafe extern "C" fn wcol_iterative_kmeans_update(
     state_ptr: *const u8,
     state_len: u32,
@@ -244,7 +244,7 @@ pub unsafe extern "C" fn wcol_iterative_kmeans_update(
 }
 
 /// Decode global state inside Rust and serialize the centroid values for the model artifact.
-#[no_mangle]
+#[cfg_attr(target_arch = "wasm32", no_mangle)]
 pub unsafe extern "C" fn wcol_iterative_kmeans_centroids_json(
     state_ptr: *const u8,
     state_len: u32,
@@ -288,7 +288,7 @@ fn store_iterative_output(output: Vec<u8>) -> u32 {
     }
 }
 
-#[no_mangle]
+#[cfg_attr(target_arch = "wasm32", no_mangle)]
 pub extern "C" fn wcol_iterative_kmeans_output_ptr() -> *const u8 {
     ITERATIVE_OUTPUT.with(|output| output.borrow().as_ptr())
 }

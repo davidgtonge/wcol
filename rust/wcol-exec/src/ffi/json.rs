@@ -25,7 +25,7 @@ thread_local! {
 /// the root task's WCS1 row frames. `row_cap` (`0`: none) bounds the rows printed; a capped
 /// body carries `"truncated":true`.
 /// Returns the byte length (read it at [`wcol_result_output_ptr`]), or `0` with the last error.
-#[no_mangle]
+#[cfg_attr(target_arch = "wasm32", no_mangle)]
 pub unsafe extern "C" fn wcol_result_json(
     columns_ptr: *const u8,
     columns_len: u32,
@@ -61,7 +61,7 @@ pub unsafe extern "C" fn wcol_result_json(
 }
 
 /// Bytes of the last [`wcol_result_json`] result; valid until the next call.
-#[no_mangle]
+#[cfg_attr(target_arch = "wasm32", no_mangle)]
 pub extern "C" fn wcol_result_output_ptr() -> *const u8 {
     RESULT_OUTPUT.with(|cell| cell.borrow().as_ptr())
 }

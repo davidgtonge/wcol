@@ -935,13 +935,63 @@ fn a_parquet_export_writes_shards_only_of_groups_having_kept() {
     let exports = finalisers(&exec);
     assert_eq!(exports.len(), 1);
     assert_eq!(exports[0].steps.first(), Some(&CoordinatorStep::Keep(3)));
-    // A HAVING no count bounds: one finaliser merges the groups, keeps them by its truth, the
-    // value after the key and both aggregates, and writes them.
+    // A HAVING no count bounds, over few groups: one finaliser merges the groups, keeps them by
+    // its truth, the value after the key and both aggregates, and writes them.
     let kept = "SELECT a, COUNT(*) FROM flat GROUP BY a HAVING SUM(a) > 2";
     let (exec, _) = built(kept, 2, Some(4096));
     let exports = finalisers(&exec);
     assert_eq!(exports.len(), 1);
     assert_eq!(exports[0].steps.first(), Some(&CoordinatorStep::Keep(3)));
+}
+
+#[test]
+fn a_having_of_no_one_count_is_written_in_shards_of_many_groups() {
+    let path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data/hits_subset_500k.parquet");
+    let footer = open_plan(&path).unwrap().1;
+    // The reducers of a native host with `memory`, and its finalisers.
+    let planned = |sql: &str, memory: u64| {
+        let mut config = PhysicalPlannerConfig {
+            cross_slot: CrossSlot::Thread,
+            parquet_row_group_rows: Some(4096),
+            ..PhysicalPlannerConfig::for_coordinator(1)
+        };
+        config.within(memory);
+        let exec = plan_query_graph(sql, "hits", &footer, 1, 1024, &config).unwrap();
+        let reducer = |task: &&ExecutionTask| matches!(task.program, TaskProgram::Reducer(_));
+        let reducers = graph_tasks(&exec.0).iter().filter(reducer).count();
+        (reducers, finalisers(&exec.0).into_iter().cloned().collect())
+    };
+    let by = |key: &str, having: &str| {
+        format!(
+            "SELECT {key}, COUNT(*), COUNT(DISTINCT URLHash) FROM hits GROUP BY {key} \
+             HAVING COUNT(*) > 2 AND {having}"
+        )
+    };
+    let two = "COUNT(DISTINCT URLHash) > 1";
+    // Each partition's shard keeps its own of the users, by the truth after the key, the
+    // aggregates and the truths of its two sides.
+    let (reducers, shards): (_, Vec<FinaliseProgram>) = planned(&by("UserID", two), 8 << 30);
+    assert_eq!(reducers, 3 * shards.len());
+    assert!(shards.len() > 1);
+    for shard in shards {
+        assert_eq!(shard.input, FinaliseInput::Stream);
+        assert_eq!(shard.steps.first(), Some(&CoordinatorStep::Keep(5)));
+    }
+    // One merge writes the users where memory holds one shard, from no fewer reducers for it;
+    // the regions, whose users are spread over the partitions; and the least of the users.
+    let ordered = by("UserID", two) + " ORDER BY UserID LIMIT 9";
+    for (sql, memory) in [
+        (by("UserID", two), 256 << 20),
+        (by("RegionID", two), 8 << 30),
+        (ordered, 8 << 30),
+    ] {
+        let (reducers, merges): (_, Vec<FinaliseProgram>) = planned(&sql, memory);
+        assert!(reducers > 1, "{sql}");
+        assert_eq!(merges.len(), 1, "{sql}");
+        assert!(matches!(merges[0].input, FinaliseInput::Merge { .. }));
+        assert_eq!(merges[0].steps.first(), Some(&CoordinatorStep::Keep(5)));
+    }
 }
 
 #[test]

@@ -121,6 +121,18 @@ impl GroupOrder {
         }
         Ok((order, rest))
     }
+
+    /// The order a stream's final values take from `steps`, their leading keep, and the steps
+    /// left to its tail. A sort or limit stays with the tail, which refuses it: one stream is a
+    /// partition of the groups.
+    pub(crate) fn of_stream(steps: &[CoordinatorStep]) -> (Self, Vec<&CoordinatorStep>) {
+        let (keep, rest) = match steps {
+            [CoordinatorStep::Keep(column), rest @ ..] => (Some(*column), rest),
+            _ => (None, steps),
+        };
+        let order = Self { keep, ..Self::KEYS };
+        (order, rest.iter().collect())
+    }
 }
 
 /// What the groups since the last take, kept or dropped, said of a column's type.

@@ -8,8 +8,8 @@
 //!   planned group target as a reducer's is, and past it the task spills as a reducer does,
 //!   the coordinator serving the runs. A host that cannot serve spill refuses the first
 //!   operation, which fails the task.
-//! - **Stream**: one reducer's final groups, each frame's values sent as it lands. No table, so
-//!   no bound on the input.
+//! - **Stream**: one reducer's final groups, the values of those HAVING keeps sent as each frame
+//!   lands. No table, so no bound on the input.
 //! - **Rows**: each producer's row frames, decoded with that producer's dictionaries, each
 //!   slot's rows sent as it lands. A sort holds them all, and so do a window and a late read's
 //!   join. Refused room for them, a window's spill by partition ([`RowSpill`]), and the others
@@ -325,14 +325,14 @@ impl FinaliseTask {
                 program.producer_count
             )));
         }
-        // A merge's final values take its leading sort and limit; the tail runs the rest.
+        // Final values keep the groups HAVING does, and a merge's take its leading sort and
+        // limit; the tail runs the rest.
         let (order, steps) = match program.input {
             FinaliseInput::Merge { .. } => {
                 GroupOrder::split(&program.steps).map_err(FinaliseError::tail)?
             }
-            FinaliseInput::Stream | FinaliseInput::Rows => {
-                (GroupOrder::KEYS, program.steps.iter().collect())
-            }
+            FinaliseInput::Stream => GroupOrder::of_stream(&program.steps),
+            FinaliseInput::Rows => (GroupOrder::KEYS, program.steps.iter().collect()),
         };
         let streamed = program.input == FinaliseInput::Stream;
         let mut tail = Tail::open(&steps, streamed, slot_bytes)?;

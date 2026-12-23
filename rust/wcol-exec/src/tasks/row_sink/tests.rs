@@ -59,7 +59,10 @@ fn a_row_no_frame_holds_keeps_its_class() {
     batch.set_row_count(1).unwrap();
     let mut sink = RowSink::rows(1024);
     let error = sink.push(batch).unwrap_err();
-    assert!(error.as_str().contains("single_row_too_large"), "{error}");
+    assert!(
+        error.as_str().contains("WCOL can send in one frame"),
+        "{error}"
+    );
     assert_eq!(error.class(), wcol_data::error::ErrorClass::Refused);
 }
 

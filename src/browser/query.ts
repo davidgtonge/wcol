@@ -31,6 +31,8 @@ export type QueryStats = {
   /** Range reads of the source, footers included, and their bytes. */
   reads: number;
   bytesRead: number;
+  /** The size of the source. */
+  fileBytes: number;
   /** The most Wasm memory the query's instances held together. */
   peakMemoryBytes: number;
 };
@@ -139,7 +141,7 @@ export async function runBrowserQuery(
   measure();
   return {
     text: ran.answer.text,
-    stats: { planMs: ran.planMs, runMs: ran.runMs - waitedMs, reads: reader.reads(), bytesRead: reader.bytes(), peakMemoryBytes },
+    stats: { planMs: ran.planMs, runMs: ran.runMs - waitedMs, reads: reader.reads(), bytesRead: reader.bytes(), fileBytes: source.size, peakMemoryBytes },
   };
 }
 

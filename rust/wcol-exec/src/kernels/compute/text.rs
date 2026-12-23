@@ -237,7 +237,11 @@ impl Growth {
             TextMap::Replace { from, to } if to.len() > from.len() && !from.is_empty() => {
                 times(to.len(), from.len())
             }
-            TextMap::Trim | TextMap::Replace { .. } | TextMap::Substring { .. } => times(1, 1),
+            TextMap::Trim
+            | TextMap::TrimStart
+            | TextMap::TrimEnd
+            | TextMap::Replace { .. }
+            | TextMap::Substring { .. } => times(1, 1),
             TextMap::Affix { before, after } => Self {
                 text: before.len() + after.len(),
                 ..times(1, 1)
@@ -370,6 +374,8 @@ enum Map {
     Lower,
     Upper,
     Trim,
+    TrimStart,
+    TrimEnd,
     Replace {
         from: String,
         to: String,
@@ -394,6 +400,8 @@ impl Map {
             TextMap::Lower => Self::Lower,
             TextMap::Upper => Self::Upper,
             TextMap::Trim => Self::Trim,
+            TextMap::TrimStart => Self::TrimStart,
+            TextMap::TrimEnd => Self::TrimEnd,
             TextMap::Replace { from, to } => Self::Replace {
                 from: from.clone(),
                 to: to.clone(),
@@ -425,6 +433,12 @@ impl Map {
             Self::Lower => cased_into(utf8(value)?, out, u8::to_ascii_lowercase, lower),
             Self::Upper => cased_into(utf8(value)?, out, u8::to_ascii_uppercase, upper),
             Self::Trim => out.extend_from_slice(utf8(value)?.trim_matches(is_space).as_bytes()),
+            Self::TrimStart => {
+                out.extend_from_slice(utf8(value)?.trim_start_matches(is_space).as_bytes())
+            }
+            Self::TrimEnd => {
+                out.extend_from_slice(utf8(value)?.trim_end_matches(is_space).as_bytes())
+            }
             Self::Replace { from, to } => replaced_into(utf8(value)?, from, to, out),
             &mut Self::Substring { skip, length } => {
                 let value = utf8(value)?;

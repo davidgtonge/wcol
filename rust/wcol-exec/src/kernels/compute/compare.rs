@@ -8,7 +8,6 @@ use wcol_data::{IntValues, WcolBatch, WcolColumn};
 use wcol_predicate::CmpOp;
 
 use super::case::kept_rows;
-use super::number::holds;
 use super::{is_text, read_column};
 
 pub struct TextCompare {
@@ -53,7 +52,7 @@ impl TextCompare {
         match self.op {
             CmpOp::Eq => each_pair(left, right, kept, out, nulls, |a, b| a == b),
             CmpOp::NotEq => each_pair(left, right, kept, out, nulls, |a, b| a != b),
-            op => each_pair(left, right, kept, out, nulls, |a, b| holds(op, a.cmp(b))),
+            op => each_pair(left, right, kept, out, nulls, |a, b| op.holds(a.cmp(b))),
         }
         Ok(())
     }

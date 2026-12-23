@@ -1017,8 +1017,10 @@ exchanges as for any column. Scan wire version 3.
   rows and two operands' widened.
 - Two texts compare byte by byte, as DuckDB's VARCHARs do, on the rows the filter keeps
   (`kernels/compute/compare.rs`), so `OriginalURL <> URL` and `TRIM(x) <> x` are columns of
-  1 and 0 too. Two DATEs, TIMESTAMPs or DECIMALs of one type compare as the integers they are
-  stored as, and a DATE beside a local TIMESTAMP as its midnight.
+  1 and 0 too. A text ordered with a literal, `x > 'a'`, is one as well, the literal a constant
+  column, and skips no row group by its statistics. Two DATEs, TIMESTAMPs or DECIMALs of one
+  type compare as the integers they are stored as, and a DATE beside a local TIMESTAMP as its
+  midnight.
 - Integer arithmetic, casts and a minute's start are checked on the rows the filter keeps,
   so an overflow DuckDB reports fails the scan, and rows the filter drops cannot fail it.
   It is computed at the wider operand's width, a literal's the narrowest that holds it, as
@@ -1035,14 +1037,27 @@ exchanges as for any column. Scan wire version 3.
   dictionary is shared, as the scanner's are, so its rows keep it too. A row query's
   computed columns are named in its Parquet output by their result names.
 - DuckDB computes a DECIMAL, which a number written with a point is, by its digits, and the
-  scan in a double. `ROUND`, `FLOOR`, `%` and a cast to an integer jump at a boundary, so of a
-  DECIMAL no double holds, such as `x * 0.35`, they are refused, and the refusal says to write
-  `CAST(x AS DOUBLE) * 0.35`, a DOUBLE in both (`sql_parser/plan/decimal.rs`). A comparison
-  is not: `x * 0.35 = 1.05` is false here where `x` is 3. Nor is a jump of such a DECIMAL read
-  from a step's table, which holds a float.
+  scan in a double. `ROUND`, `FLOOR`, `CEIL`, `SIGN`, `%` and a cast to an integer jump at a
+  boundary, so of a DECIMAL no double holds, such as `x * 0.35`, they are refused, and the
+  refusal says to write `CAST(x AS DOUBLE) * 0.35`, a DOUBLE in both
+  (`sql_parser/plan/decimal.rs`). A comparison is not: `x * 0.35 = 1.05` is false here where `x`
+  is 3. A step's table holds a float, so its reader is told what DuckDB computes each column as
+  (`NumberKind`), and a subquery's value is a literal of its kind.
 - `NULLIF(a, b)` and `COALESCE(a, b, ...)` are `CASE`s (`CASE WHEN a <> b THEN a END`,
   `CASE WHEN a IS NOT NULL THEN a ... ELSE z END`); over aggregates they are values the
   finaliser computes, as is `ROUND`.
+- Functions that are other expressions are planned as them (`sql_parser/plan/function.rs`, one
+  table by name), so they need no kernel: `ABS`, `SIGN`, `GREATEST` and `LEAST` are `CASE`s, in
+  which the last two leave NULLs out; `CEIL` is `-FLOOR(-x)`; `IFNULL` is a `COALESCE` and `IF` a
+  `CASE`;
+  `CONCAT` and `CONCAT_WS` are `||` with a NULL as no text; `LEFT` is a `SUBSTRING`; `RIGHT` and a
+  `SUBSTRING` from before the end, `REGEXP_REPLACE`s, up to about 30 characters; `STRPOS`,
+  `INSTR` and `POSITION` of a text the query writes, the length before it; `YEAR(x)` and the like
+  and `DATE_PART`, `EXTRACT`s; `DATE_DIFF` in days, months, quarters or years, a subtraction. As
+  predicates, `CONTAINS`, `STARTS_WITH`, `ENDS_WITH` and `LIKE ... ESCAPE` are patterns.
+- What the query's constants settle is settled as it is planned (`sql_parser/fold.rs`): two
+  texts joined, the day a text cast to a DATE is, and a comparison of two literals, which is no
+  predicate where it holds and one no row passes where it does not.
 - What a grouped query computes over its keys and aggregates is the finaliser's where it can
   be: arithmetic, comparisons, `ROUND`, `NULLIF`, `COALESCE` and casts to DOUBLE of numbers.
   Anything else (a `CASE`, `||`, a text or date function) is a scan's expression over the
@@ -1053,8 +1068,8 @@ exchanges as for any column. Scan wire version 3.
   in seconds too, and `extract(minute FROM ...)` the minute of the hour, 0 to 59. The oracle
   reads them in DuckDB as `make_timestamp(seconds * 1e6)`.
 - `EXTRACT(field FROM x)` and `DATE_TRUNC('field', x)` of a DATE or TIMESTAMP
-  (`ColumnExpr::DatePart` and `DateTrunc`, year to second and the ISO week) are number columns too, each a
-  loop over the stored integers knowing how many make a day (`Ticks`): a time field by
+  (`ColumnExpr::DatePart` and `DateTrunc`, a `DateField`) are number columns too, each a loop
+  over the stored integers knowing how many make a day (`Ticks`): a time field by
   division, a date field by the civil calendar (`wcol_data::date`), before 1970 as after. A
   start is a TIMESTAMP of its input's unit, of a DATE in seconds, which the planner prints as
   one (`Columns::print`). `CAST(x AS DATE)` of a TIMESTAMP (`CastTo::Date`) is the days
@@ -1073,9 +1088,11 @@ exchanges as for any column. Scan wire version 3.
   checked against DuckDB 2.0.1 on every code point, they differ only on the 110 that Unicode
   16 added or paired, which DuckDB's tables do not case. ASCII runs are cased a byte at a
   time. `TRIM` takes Unicode's space separators (not tabs or line breaks) from both ends,
+  `LTRIM` and `RTRIM` from one,
   `REPLACE(text, 'from', 'to')` each `from` left to right (an empty one none), and
   `SUBSTRING(text, start[, length])` code points from the `start`th: a start before the first,
-  which DuckDB counts from the end, and a negative length are refused when planned. Each map
+  which DuckDB counts from the end, beside a length, and a negative length are refused when
+  planned. Each map
   bounds what it writes ([`Growth`]): a case half again the bytes, two for three; a
   replacement its `to` for each `from`; the others no more than the value.
   `REGEXP_REPLACE(text, 'pattern', 'rewrite')` (Q28) replaces the first match as DuckDB's

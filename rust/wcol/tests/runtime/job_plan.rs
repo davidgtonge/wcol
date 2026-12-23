@@ -426,6 +426,51 @@ fn aggregate_export_is_written_by_the_finalizer() {
     );
 }
 
+/// An export of distinct counts beside other aggregates, and alone, writes a shard for each
+/// partition of the groups, each group whole and in one shard, and shards without rows where the
+/// filter keeps none. With a HAVING, which the finaliser applies, it writes one file.
+#[test]
+fn an_export_of_distinct_counts_writes_each_partitions_groups() {
+    use serde_json::Value;
+    let file = fixture();
+    let rows = |file: &[u8], sql: &str| -> Vec<String> {
+        let answer: Value = serde_json::from_str(&query(file, sql, 1)).unwrap();
+        let rows = answer["rows"].as_array().unwrap();
+        rows.iter().map(Value::to_string).collect()
+    };
+    let hints = r#","hashReducers":4,"groupSpill":true"#;
+    let every = "SELECT d, COUNT(*) AS n, COUNT(DISTINCT p) AS u, SUM(p) AS s FROM t";
+    let alone = "SELECT d, COUNT(DISTINCT d) AS n, COUNT(DISTINCT p) AS u, 0 AS s FROM t";
+    for (sql, files, kept) in [
+        (format!("{every} GROUP BY d"), 4, 51),
+        (format!("{alone} GROUP BY d"), 4, 51),
+        (format!("{every} WHERE d < 0 GROUP BY d"), 4, 0),
+        (
+            format!("{every} GROUP BY d HAVING COUNT(DISTINCT p) > 180"),
+            1,
+            14,
+        ),
+    ] {
+        let sql = sql.as_str();
+        let exec = export_plan(&file, Some(sql), 4, 1, "", hints, Some(1));
+        let (output, parts) = run_graph(&file, &exec);
+        assert_eq!(
+            (output, parts.len()),
+            (RootOutputKind::Parquet, files),
+            "{sql}"
+        );
+        let mut written: Vec<String> = parts
+            .iter()
+            .flat_map(|part| rows(part, "SELECT d, n, u, s FROM t"))
+            .collect();
+        written.sort();
+        let mut asked = rows(&file, sql);
+        asked.sort();
+        assert_eq!(written, asked, "{sql}");
+        assert_eq!(asked.len(), kept, "{sql}");
+    }
+}
+
 /// A DATE exports as a DATE, from a scan and from a finalizer, and concatenates; WCOL's
 /// Parquet writer annotates no other logical type, so exporting any other typed column, or
 /// concatenating a file holding one, or splitting files by one, is refused as it is planned.

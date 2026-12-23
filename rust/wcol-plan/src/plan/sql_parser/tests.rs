@@ -467,12 +467,14 @@ fn concat_binds_looser_than_arithmetic() {
 }
 
 #[test]
-fn date_literal_is_its_string() {
+fn a_date_literal_is_its_string_cast() {
     let q = parse_sql_v0("SELECT COUNT(*) FROM t WHERE EventDate >= DATE '2013-07-01'").unwrap();
     let Some(Expr::Compare { right, .. }) = &q.where_ else {
         panic!("expected comparison")
     };
-    assert_eq!(right.as_ref(), &Expr::Str("2013-07-01".into()));
+    let day = Box::new(Expr::Str("2013-07-01".into()));
+    let to = Ident("DATE");
+    assert_eq!(right.as_ref(), &Expr::Cast { expr: day, to });
 }
 
 #[test]
@@ -575,7 +577,10 @@ fn a_join_keeps_its_kind_and_each_side_s_own_filter() {
         };
         assert_eq!(join.kind, kind, "{sql}");
         let printed = |expr: &Expr<'_>| format!("{expr:?}");
-        let (on, where_) = (printed(&join.on), printed(joined.where_.as_ref().unwrap()));
+        let (on, where_) = (
+            printed(join.on.as_ref().unwrap()),
+            printed(joined.where_.as_ref().unwrap()),
+        );
         assert!(
             on.contains("Int(5)") && !on.contains("Int(1)"),
             "{sql}: ON {on}"
@@ -1008,8 +1013,9 @@ fn parse_joins() {
     assert_eq!(join.left.alias, Some(Ident("a")));
     let join = joined("SELECT x FROM t INNER JOIN u ON t.k = u.k INNER JOIN v ON v.k = t.k");
     assert!(matches!(join.left.source, Source::Join(_)));
+    let join = joined("SELECT x FROM t a CROSS JOIN u");
+    assert_eq!((join.kind, join.on), (JoinKind::Inner, None));
     for (sql, refusal) in [
-        ("SELECT x FROM t CROSS JOIN u", "CROSS JOIN"),
         ("SELECT x FROM t NATURAL JOIN u", "NATURAL JOIN"),
         ("SELECT x FROM t ASOF JOIN u ON t.k >= u.k", "ASOF JOIN"),
         ("SELECT x FROM t POSITIONAL JOIN u", "POSITIONAL JOIN"),
@@ -1067,6 +1073,39 @@ fn set_operation(query: &Written<'_>) -> String {
         }
         Source::Nested { query, .. } => format!("[{}]", set_operation(query)),
         _ => table(query).to_string(),
+    }
+}
+
+/// Brackets around a query, or around the first of a set operation, leave it a query, which IN
+/// takes as a set; around a value in an expression or a list they do not.
+#[test]
+fn a_query_in_brackets_is_still_a_query() {
+    let of = |set: &str| format!("SELECT k FROM t WHERE k IN ({set})");
+    for (query, expected) in [
+        ("(SELECT k FROM a)", "a"),
+        ("((SELECT k FROM a))", "a"),
+        ("(SELECT k FROM a) EXCEPT SELECT k FROM b", "(a EXCEPT b)"),
+        (
+            "((SELECT k FROM a LIMIT 1) UNION SELECT f(k) FROM b) INTERSECT (SELECT k FROM c)",
+            "(([a] UNION b) INTERSECT c)",
+        ),
+        ("(SELECT k FROM a) ORDER BY k LIMIT 1", "a"),
+    ] {
+        let sql = of(query);
+        let Ok(Some(Expr::InQuery { query: set, .. })) = parse_sql_v0(&sql).map(|q| q.where_)
+        else {
+            panic!("{query} is not read as a query");
+        };
+        assert_eq!(set_operation(&set.query), expected, "{query}");
+    }
+    for list in [
+        "(SELECT MIN(k) FROM a), 5",
+        "((SELECT MIN(k) FROM a) + 1)",
+        "(1 + 1)",
+    ] {
+        let sql = of(list);
+        let filter = parse_sql_v0(&sql).map(|query| query.where_);
+        assert!(matches!(filter, Ok(Some(Expr::In { .. }))), "{list}");
     }
 }
 

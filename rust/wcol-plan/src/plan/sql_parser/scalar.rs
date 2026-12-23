@@ -97,9 +97,8 @@ pub(super) fn scalars<'a>(
     if apart.is_empty() {
         return Ok(());
     }
-    beside(query, outer, &apart, ctes, names).ok_or(PlanError::Unsupported(
-        "correlated subqueries of several sources or on several keys in one query",
-    ))
+    beside(query, outer, &apart, ctes, names);
+    Ok(())
 }
 
 /// `lookup`'s value where its reader may have no row of its groups: a COUNT is then 0.

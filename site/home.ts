@@ -1,6 +1,7 @@
 /** The home page: what WCOL is good at, each point with its evidence, and the downloads. */
 
-import { GITHUB, LATEST, MAIN, QUICKSTART } from "./pages.ts";
+import { quickstart } from "./docs.ts";
+import { GITHUB, LATEST, MAIN } from "./pages.ts";
 import { type BenchRun, bestScored, type Cell, cellAt, daysOf, type Engine, ENGINES, type Grid, middleStartup, NAME, totalSeconds } from "./results.ts";
 
 const DOWNLOADS = [
@@ -29,7 +30,7 @@ const race = (title: string, cells: readonly Cell[], longest: number) =>
     longest,
   );
 
-export function home({ x86, arm }: { readonly x86: BenchRun; readonly arm: BenchRun }, grid: Grid): string {
+export function home({ x86, arm }: { readonly x86: BenchRun; readonly arm: BenchRun }, grid: Grid, engineBytes: number): string {
   const speedup = Math.min(...[x86, arm].map((run) => seconds(run, "duckdbMs") / seconds(run, "wcolMs")));
   const startup = (engine: Engine) => (middleStartup(grid.cells, engine) / 1000).toFixed(2);
   if (bestScored(grid.cells, "wcol", "with startup").length !== grid.cells.length / ENGINES.length) throw new Error("WCOL's cold score is no longer the best at every size: change the text on starting up");
@@ -65,16 +66,16 @@ ${[
   point(
     "Runs on Cloudflare",
     "One query spreads over many Durable Objects and reads Parquet straight from R2. Nothing runs between queries. This is the newest part, and still experimental.",
-    `${MAIN}/docs/deploy.md`,
+    "/docs/deploy/",
     "Deploy it",
   ),
   point(
     "Runs in a browser tab",
-    "Open a Parquet file and query it on the page. The engine is 1.3 MB of WebAssembly, and your file stays on your computer.",
+    `Open a Parquet file and query it on the page. The engine is ${(engineBytes / 1e6).toFixed(1)} MB of WebAssembly, and your file stays on your computer.`,
     "/playground/",
     "Playground",
   ),
-  point("A 2 MB download", "One small open source program for Linux, Mac and Windows, about 4 MB unpacked, with no server to run.", "/docs/", "Docs"),
+  point("A 2 MB download", "One small open source program for Linux, Mac and Windows, about 4 MB unpacked, with no server to run.", "/docs/install/", "Install it"),
 ].join("\n")}
 </ul>
 
@@ -88,8 +89,8 @@ ${race("Total time with 32 GiB, on 6 cores", plenty!, longest)}
 
 <h2>Try it</h2>
 <p>On Linux, this fetches WCOL and a 60 MB sample file, and runs a query:</p>
-${QUICKSTART}
-<p class="small">On a Mac, use <code>wcol-macos-aarch64</code> in place of <code>wcol-linux-$(uname -m)</code>. If macOS blocks a copy you downloaded with a browser, run <code>xattr -d com.apple.quarantine wcol</code> in its folder.</p>
+${quickstart()}
+<p class="small">For a Mac or Windows, or to build it yourself, see <a href="/docs/install/">Install</a>.</p>
 <p class="small">Releases after v0.1.3 carry a signed record of how they were built: <a href="/security/#verify">verify a download</a>.</p>
 
 <h2>When WCOL fits</h2>

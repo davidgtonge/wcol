@@ -7,7 +7,7 @@ const reading = new IntersectionObserver(
   (entries) => {
     for (const { target, isIntersecting } of entries) {
       if (!isIntersecting) continue;
-      contents.querySelector("[aria-current]")?.removeAttribute("aria-current");
+      contents.querySelector('[aria-current="true"]')?.removeAttribute("aria-current");
       contents.querySelector(`[href="#${target.firstElementChild.id}"]`).setAttribute("aria-current", "true");
     }
   },

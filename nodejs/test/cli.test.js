@@ -57,6 +57,6 @@ test('it exits with 1, and says why, if it has no answer', async () => {
   const failed = await wcol(TINY, 'SELECT nope FROM hits');
   assert.deepEqual(failed, { status: 1, stdout: '', stderr: 'unknown column\n' });
   const mistyped = await wcol();
-  assert.match(mistyped.stderr, /^usage: wcol <file\.parquet> /);
+  assert.match(mistyped.stderr, /^usage: wcol <file\.parquet \| file\.csv> /);
   assert.deepEqual([mistyped.status, mistyped.stdout], [1, '']);
 });

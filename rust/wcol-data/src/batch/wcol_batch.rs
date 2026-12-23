@@ -457,6 +457,29 @@ impl<'a> WcolColumn<'a> {
             Self::DictId { .. } | Self::I64 { .. } | Self::F64 { .. } => &[],
         }
     }
+
+    /// The bytes of `rows`' texts ([`Self::text`]) in all, a row counted each time it is there:
+    /// from their lengths alone, as it runs for every batch of rows a join copies.
+    pub fn text_len(&self, rows: &[usize]) -> usize {
+        match *self {
+            Self::Utf8 {
+                offsets,
+                lengths: None,
+                ..
+            } => (rows.iter())
+                .map(|&row| (offsets[row + 1] - offsets[row]) as usize)
+                .sum(),
+            Self::Utf8 {
+                lengths: Some(lengths),
+                ..
+            } => rows.iter().map(|&row| lengths[row] as usize).sum(),
+            Self::DictId { dictionary, .. } => match dictionary.as_entries() {
+                Entries::Bytes(..) => rows.iter().map(|&row| self.text(row).len()).sum(),
+                _ => 0,
+            },
+            Self::I64 { .. } | Self::F64 { .. } => 0,
+        }
+    }
 }
 
 /// Row-aligned batch passed between decode, query operators, and sinks.

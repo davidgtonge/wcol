@@ -68,21 +68,23 @@ impl AppendTarget {
                     "the table requires column {name}, which the result lacks"
                 )));
             }
-            if self.write_default(column.id) {
+            if self.has_default(column.id) {
                 return Err(refused(format!(
-                    "column {name} has a write default, which WCOL does not write: select it"
+                    "column {name} has a default, which WCOL does not write: select it"
                 )));
             }
         }
         Ok(())
     }
 
-    /// Whether writers must give column `id` a value when a row has none.
-    fn write_default(&self, id: i32) -> bool {
+    /// Whether column `id` is not NULL in a file without it: writers must give a write default,
+    /// and readers take the initial default.
+    fn has_default(&self, id: i32) -> bool {
         let fields = self.0.schema["fields"].as_array().into_iter().flatten();
         fields
             .into_iter()
-            .any(|field| field["id"] == id && !field["write-default"].is_null())
+            .filter(|field| field["id"] == id)
+            .any(|field| !field["write-default"].is_null() || !field["initial-default"].is_null())
     }
 }
 
@@ -245,14 +247,14 @@ fn file_column(plan: &Plan, leaf: u32, column: &Column) -> FileColumn {
 /// One step of an append, from host input: a `u32` count of byte strings, each a `u32` length
 /// then its bytes. The first is JSON naming the step in `op`:
 ///
-/// - `target`, with a catalog's load-table answer: `{"target": ..}`, the table the job appends
-///   to, or why it cannot.
+/// - `target`, with a catalog's load-table answer: `{"target": text}`, the table the job appends
+///   to, or why it cannot. The later steps take that text as it is.
 /// - `manifest`, `{target, snapshotId, files: [{path, length}]}` with each file's footer:
 ///   `{"added": {..} | null, "empty": [..]}` and the manifest of those with rows. `empty` are
 ///   the places of those without, which the table is not given; `added` is null if all are.
 /// - `head`, `{target, snapshotId}` with a load-table answer: `{"committed": true}` if the table
-///   has the snapshot, else `{"committed": false, "manifestList": path | null}` of the snapshot
-///   a commit would build on. A table no longer the target is an error.
+///   has the snapshot, else `{"committed": false, "manifestList": path | null, "state": text}` of
+///   the snapshot a commit would build on. `state` differs once any branch has a new commit. A table no longer the target is an error.
 /// - `commit`, `{target, snapshotId, added, manifestList, nowMs, jobId}` with the load-table
 ///   answer and that manifest list (empty if none): `{"request": text}`, the update-table
 ///   request's body, and the new manifest list to write at `manifestList` first.
@@ -268,7 +270,10 @@ pub fn append_wire(input: &[u8]) -> WcolResult<Vec<u8>> {
         Some("target") => {
             let loaded = loaded(rest.first(), &mut Room::WHOLE.clone())?;
             let target = loaded.target().map_err(classed)?;
-            (json!({ "target": target.to_json() }), Vec::new())
+            (
+                json!({ "target": target.to_json().to_string() }),
+                Vec::new(),
+            )
         }
         Some("manifest") => manifest_step(&step, rest)?,
         Some("head") => {
@@ -297,6 +302,10 @@ fn number(json: &Value, key: &str) -> WcolResult<u64> {
     number.ok_or_else(|| format!("an append step without {key}").into())
 }
 
+fn target_of(step: &Value) -> WcolResult<Target> {
+    Ok(AppendTarget::parse(text(step, "target")?.as_bytes())?.0)
+}
+
 fn snapshot_id(step: &Value) -> WcolResult<i64> {
     let id = text(step, "snapshotId")?.parse().ok();
     id.filter(|&id| id > 0)
@@ -304,7 +313,7 @@ fn snapshot_id(step: &Value) -> WcolResult<i64> {
 }
 
 fn manifest_step(step: &Value, footers: &[&[u8]]) -> WcolResult<(Value, Vec<u8>)> {
-    let target = Target::parse(&step["target"]).map_err(classed)?;
+    let target = target_of(step)?;
     let columns = target.columns().map_err(classed)?;
     let named = step["files"].as_array().ok_or("an append without files")?;
     if named.len() != footers.len() {
@@ -351,10 +360,10 @@ fn head_step(step: &Value, loaded: &Loaded) -> WcolResult<Value> {
     if loaded.has_snapshot(snapshot_id(step)?) {
         return Ok(json!({ "committed": true }));
     }
-    let target = Target::parse(&step["target"]).map_err(classed)?;
+    let target = target_of(step)?;
     unchanged(&target, loaded)?;
     let head = loaded.head().map_err(classed)?;
-    Ok(json!({ "committed": false, "manifestList": head.manifest_list }))
+    Ok(json!({ "committed": false, "manifestList": head.manifest_list, "state": head.state() }))
 }
 
 fn commit_step(step: &Value, rest: &[&[u8]]) -> WcolResult<(Value, Vec<u8>)> {
@@ -363,7 +372,7 @@ fn commit_step(step: &Value, rest: &[&[u8]]) -> WcolResult<(Value, Vec<u8>)> {
     };
     let mut room = Room::WHOLE;
     let loaded = loaded(Some(response), &mut room)?;
-    let target = Target::parse(&step["target"]).map_err(classed)?;
+    let target = target_of(step)?;
     unchanged(&target, &loaded)?;
     let head = loaded.head().map_err(classed)?;
     let added = &step["added"];

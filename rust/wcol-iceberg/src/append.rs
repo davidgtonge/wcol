@@ -190,6 +190,16 @@ impl Loaded {
     }
 }
 
+impl Head {
+    /// What a commit takes from the table: another commit, on any branch, changes it.
+    pub fn state(&self) -> String {
+        format!(
+            "{:?} {} {}",
+            self.parent, self.sequence_number, self.next_row_id
+        )
+    }
+}
+
 impl Target {
     /// Its columns.
     pub fn columns(&self) -> Result<Vec<Column>, Error> {

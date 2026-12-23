@@ -100,7 +100,12 @@ fn a_result_the_table_cannot_take_is_refused() {
         (
             table(json!({"id": 2, "name": "d", "type": "long", "write-default": 1})),
             vec![long()],
-            "write default",
+            "column d has a default",
+        ),
+        (
+            table(json!({"id": 2, "name": "d", "type": "long", "initial-default": 1})),
+            vec![long()],
+            "column d has a default",
         ),
         (
             table(field(2, "d", false, "long")),

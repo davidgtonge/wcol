@@ -54,7 +54,7 @@ const FIELDS = [
 ];
 
 /** What the next commit meets instead of being applied and answered. */
-type Fault = "lost" | "failed-after" | "failed-before" | "rejected" | (() => Promise<void>);
+type Fault = "stale" | "lost" | "failed-after" | "failed-before" | "rejected" | (() => Promise<void>);
 
 /** A REST catalog of tables in `lake`, each written there as its metadata file. */
 function fakeCatalog(lake: ReturnType<typeof jobBucket>) {
@@ -150,6 +150,11 @@ function fakeCatalog(lake: ReturnType<typeof jobBucket>) {
     commits.push(commit);
     const fault = faults.shift();
     if (fault === "failed-before") return answer(502);
+    if (fault === "stale") {
+      // Another branch's commit, which takes the sequence number this one has, as some catalogs answer it.
+      table.metadata["last-sequence-number"] += 1;
+      return answer(400, { error: { type: "ValidationException" } });
+    }
     if (fault === "rejected") return answer(400, { error: { message: TOKEN } });
     if (typeof fault === "function") await fault();
     if (!apply(name, commit)) return answer(409, { error: { type: "CommitFailedException" } });
@@ -384,6 +389,38 @@ describe("a job that appends to an Iceberg table", { skip: notBuilt }, () => {
     assert.deepEqual(await select(jobs, "read-late", TOTALS, "late"), [totals(ids)]);
   });
 
+  it("builds again when another branch took its sequence number", { timeout: 60_000 }, async () => {
+    catalog.create("branched");
+    const { jobs } = cluster(lake, uri);
+    const before = catalog.commits.length;
+    catalog.faults.push("stale");
+    const answer = await run(jobs, append("branched", `SELECT ${COLUMNS} FROM t`, "branched"));
+    assert.equal(answer.state, "completed", JSON.stringify(answer));
+    assert.equal(catalog.commits.length - before, 2);
+    assert.equal(catalog.metadata("branched").snapshots[0]["sequence-number"], 2);
+    assert.equal(snapshots("branched"), 1);
+  });
+
+  it("appends to a table whose schema has numbers that JavaScript would write otherwise", { timeout: 60_000 }, async () => {
+    const { rawJSON } = JSON as unknown as { rawJSON(text: string): unknown };
+    catalog.create("defaults", (metadata) => {
+      metadata.schemas[0].fields[3]["write-default"] = rawJSON("1.0");
+      metadata.schemas[0].fields[0]["initial-default"] = rawJSON("9007199254740993");
+    });
+    const { jobs } = cluster(lake, uri);
+    const answer = await run(jobs, append("defaults", `SELECT ${COLUMNS} FROM t`, "defaults"));
+    assert.equal(answer.state, "completed", JSON.stringify(answer));
+    assert.equal(snapshots("defaults"), 1);
+  });
+
+  it("appends to a table whose files are at its bucket's root", { timeout: 60_000 }, async () => {
+    catalog.create("rooted", (metadata) => (metadata.properties["write.data.path"] = "s3://warehouse"));
+    const { jobs } = cluster(lake, uri);
+    const answer = await run(jobs, append("rooted", `SELECT ${COLUMNS} FROM t`, "rooted"));
+    assert.equal(answer.state, "completed", JSON.stringify(answer));
+    assert.deepEqual(await select(jobs, "read-rooted", TOTALS, "rooted"), [totals(ids)]);
+  });
+
   it("leaves a commit it cannot settle to recovery, which appends once", { timeout: 120_000 }, async () => {
     // Applied, then the catalog is gone; and never applied by any of the tries.
     const cases = [
@@ -422,7 +459,7 @@ describe("a job that appends to an Iceberg table", { skip: notBuilt }, () => {
     for (let alarm = 0; alarm < 2; alarm++) await jobs.alarm("exhausted");
     const failed = await jobs.status("exhausted");
     assert.equal(failed.state, "failed", JSON.stringify(failed));
-    assert.match(String(failed.error), /publishing failed 3 times: appending snapshot \d+: .* if the table has that snapshot, it has the job's rows/);
+    assert.match(String(failed.error), /publishing failed 3 times: appending snapshot \d+: a commit went unanswered \(the Iceberg catalog answered 502 .*\), the last of 4; if the table has that snapshot, it has the job's rows/);
     assert.equal(snapshots("unreachable"), 0);
     assert.equal(catalog.faults.length, 0);
   });

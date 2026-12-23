@@ -103,7 +103,7 @@ A column of the table that the result lacks is `NULL` in the new rows.
 WCOL refuses, and leaves the table as it was, when:
 
 - The table is partitioned, has a sort order, is encrypted, or has a format version other than 2 or 3.
-- The result has a column that the table does not, or lacks one that the table requires or gives a write default.
+- The result has a column that the table does not, or lacks one that the table requires or gives a default.
 - A type differs, or is one that WCOL cannot write: decimals, `time`, `uuid`, `binary`, `fixed` and nested types.
 - A required column would get a `NULL`.
 - The table's schema, partitioning, sort order or location changed while the job ran.

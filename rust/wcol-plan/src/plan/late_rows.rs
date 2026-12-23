@@ -1,9 +1,10 @@
-//! Late materialization for a row top-k over wide rows (`SELECT * … ORDER BY … LIMIT k`).
+//! Late materialization for a few of a table's wide rows (`SELECT * … LIMIT k`), the first by
+//! an `ORDER BY` or, without one, any.
 //!
 //! Decoding every selected column of a row group at once does not fit a node when the row
 //! is wide. So the query runs as two ordinary row graphs:
 //!
-//! 1. The filter and sort columns pick the winners. The graph prints only their row ids, in
+//! 1. The filter and sort columns pick the rows. The graph prints only their row ids, in
 //!    result order.
 //! 2. Scans read the `SELECT` list back for those ids only. Each scan reads a group of
 //!    columns sized to fit a node, over the row groups that hold winners.
@@ -13,7 +14,7 @@
 
 use std::collections::BTreeSet;
 
-use crate::plan::column_types::check_read;
+use crate::plan::column_types::{check_read, narrowest};
 use crate::plan::execution_graph::{build_row_graph, row_root_program, ExecutionPlan, TaskWork};
 use crate::plan::logical::{Body, Limit, WcolLogicalPlan};
 use crate::plan::physical_plan::{PhysicalPlannerConfig, ROW_SCAN_EIGHTHS};
@@ -38,7 +39,7 @@ pub const LATE_MAX_ROWS: u64 = 1024;
 /// of the rows it drops.
 pub const READ_BACK_BATCH_ROWS: u32 = 4096;
 
-/// Memory bounds that decide how a row top-k reads its printed columns late. It reads them
+/// Memory bounds that decide how a limited row query reads its printed columns late. It reads them
 /// late when one pass does not fit the scanner whole (`query_dispatch::scans_whole`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LateRowsConfig {
@@ -55,7 +56,7 @@ impl Default for LateRowsConfig {
     }
 }
 
-/// A row top-k whose printed columns are worth reading late.
+/// A limited row query whose printed columns are worth reading late.
 #[derive(Debug, PartialEq)]
 struct LateQuery {
     table: String,
@@ -65,13 +66,15 @@ struct LateQuery {
     fetch: u64,
     /// The `SELECT` list's columns, each once, in order.
     projection: Vec<u32>,
-    /// Columns the filter and sort read.
+    /// Columns the pick reads: the filter's and sort's, or the narrowest where they name none, as a
+    /// scan finds its rows by a column's pages.
     narrow: Vec<u32>,
     row_id: u32,
 }
 
-/// The parts of a row query that keeps a prefix of its sorted rows, or `None` for any other.
-fn row_topk(plan: &WcolLogicalPlan, row_id: u32) -> Option<LateQuery> {
+/// The parts of a row query that keeps a few of its rows, the first by its sort or any, or
+/// `None` for any other.
+fn limited_rows(plan: &WcolLogicalPlan, row_id: u32) -> Option<LateQuery> {
     // A window reads every row, not the winners alone; and the graphs compute no column.
     let Body::Rows { project, windows } = &plan.body else {
         return None;
@@ -86,9 +89,6 @@ fn row_topk(plan: &WcolLogicalPlan, row_id: u32) -> Option<LateQuery> {
     else {
         return None;
     };
-    if plan.sort.is_empty() {
-        return None;
-    }
     let mut narrow = BTreeSet::new();
     for key in &plan.sort {
         let SortTarget::Column(column) = key.target else {
@@ -117,7 +117,7 @@ fn row_topk(plan: &WcolLogicalPlan, row_id: u32) -> Option<LateQuery> {
     })
 }
 
-/// Whether `query` (`logical`) over `table` reads its printed columns late: a small top-k,
+/// Whether `query` (`logical`) over `table` reads its printed columns late: a small LIMIT,
 /// rows that fit a row id, and printed-only columns too large to decode with the filter.
 fn worth_reading_late(
     query: &LateQuery,
@@ -174,12 +174,17 @@ fn late_query<'a>(
     let footer = same_schema(objects)?;
     check_read(&logical.columns, objects)?;
     let row_id = footer.leaves.len() as u32;
-    let Some(query) = row_topk(logical, row_id) else {
+    let Some(mut query) = limited_rows(logical, row_id) else {
         return Ok(None);
     };
     let table = Table::new(&logical.table, objects)?;
-    let late = worth_reading_late(&query, logical, &table, batch_rows, config)?;
-    Ok(late.then_some((query, table)))
+    if !worth_reading_late(&query, logical, &table, batch_rows, config)? {
+        return Ok(None);
+    }
+    if query.narrow.is_empty() {
+        query.narrow.extend(narrowest(objects));
+    }
+    Ok(Some((query, table)))
 }
 
 /// `project` of the rows that pass `filter`, scanning `read` too.
@@ -219,8 +224,10 @@ impl LateQuery {
             descending: false,
             nulls_first: false,
         };
+        // Without keys any rows do, and its scans end once they have enough.
+        let position = (!self.keys.is_empty()).then_some(by_position);
         WcolLogicalPlan {
-            sort: self.keys.iter().cloned().chain([by_position]).collect(),
+            sort: self.keys.iter().cloned().chain(position).collect(),
             limit: Some(Limit {
                 skip: self.skip,
                 fetch: Some(self.fetch),
@@ -472,7 +479,7 @@ mod tests {
     }
 
     #[test]
-    fn only_a_sorted_limited_scan_is_a_row_topk() {
+    fn only_a_limited_scan_is_read_late() {
         let scan = scan_plan(
             "t",
             &[0, 1, 2],
@@ -498,10 +505,17 @@ mod tests {
             }),
             ..sorted.clone()
         };
-        let query = row_topk(&topk, 3).unwrap();
+        let query = limited_rows(&topk, 3).unwrap();
         assert_eq!(query.projection, vec![0, 1, 2]);
         assert_eq!(query.narrow, vec![1, 2]);
-        assert!(row_topk(&sorted, 3).is_none());
-        assert!(row_topk(&scan, 3).is_none());
+        assert!(limited_rows(&sorted, 3).is_none());
+        assert!(limited_rows(&scan, 3).is_none());
+        let unordered = WcolLogicalPlan {
+            limit: topk.limit,
+            ..scan
+        };
+        let query = limited_rows(&unordered, 3).unwrap();
+        assert_eq!(query.narrow, vec![2]);
+        assert!(query.pick().sort.is_empty(), "any rows do");
     }
 }

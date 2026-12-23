@@ -5,25 +5,27 @@ use std::collections::HashMap;
 
 use wcol_data::batch::WcolColumn;
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
+use wcol_iceberg::Room;
 use wcol_parquet::footer::{metadata_range, Footer, FooterError};
 use wcol_parquet::footer_plan::{self, Plan};
 use wcol_parquet::physical_type::BYTE_ARRAY;
 use wcol_parquet::{bytes_for, footer_budgets, plan_footer, Action, Batch, Config, Event, Scanner};
 
+use crate::plan::iceberg_table::classed;
+
 /// The field ids Iceberg reserves for a position-delete file's columns.
 const PATH: i32 = 2_147_483_546;
 const POSITION: i32 = 2_147_483_545;
-/// The memory reading one file may take, in the coordinator, beside the file itself.
-const MAX_SCAN_BYTES: usize = 48 << 20;
 const BATCH_ROWS: usize = 8192;
 const READ_BYTES: usize = 256 << 10;
 
 /// Add the rows the position-delete file `bytes`, of `records` of them, deletes of the data
-/// files `paths` to `deleted`, at the index `paths` gives each.
+/// files `paths` to `deleted`, at the index `paths` gives each. Reading it takes from `room`.
 pub fn position_rows(
     bytes: &[u8],
     records: u64,
     paths: &HashMap<&[u8], usize>,
+    room: Room,
     deleted: &mut [Vec<u64>],
 ) -> WcolResult<()> {
     let tail = bytes
@@ -55,12 +57,8 @@ pub fn position_rows(
         header_bytes: wcol_parquet::HEADER_BYTES,
         queued_row_groups: 1,
     };
-    if bytes_for(&footer, &config).map_err(unreadable)? > MAX_SCAN_BYTES {
-        return Err(WcolError::new(
-            ErrorClass::Refused,
-            "a position-delete file of row groups too large to read while planning",
-        ));
-    }
+    let scanner_bytes = bytes_for(&footer, &config).map_err(unreadable)?;
+    room.less(scanner_bytes as u64).map_err(classed)?;
     let mut scanner = Scanner::new(footer, config).map_err(unreadable)?;
     let mut given = 0;
     let mut event = Event::Poll;

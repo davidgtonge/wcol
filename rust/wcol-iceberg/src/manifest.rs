@@ -1,6 +1,7 @@
 //! A snapshot's manifest list, and the files its manifests name.
 
 use crate::avro::{for_each_record, Record, Value};
+use crate::room::Room;
 use crate::table::Column;
 use crate::Error::{self, Malformed, Unsupported};
 
@@ -99,12 +100,20 @@ pub enum Deletes {
     },
 }
 
-/// The manifests a snapshot's manifest list names.
-pub fn manifests(list: &[u8]) -> Result<Vec<Manifest>, Error> {
+/// What an item of a list takes that names the file `path`: the list grows by doubling, and the
+/// path is copied into what the host is told, a text that does.
+fn listed_bytes<T>(path: &str) -> u64 {
+    (2 * size_of::<T>() + 4 * path.len()) as u64
+}
+
+/// The manifests a snapshot's manifest list names, kept in `room`.
+pub fn manifests(list: &[u8], room: &mut Room) -> Result<Vec<Manifest>, Error> {
     let mut manifests = Vec::new();
-    for_each_record(list, &listed::ALL, |record| {
+    for_each_record(list, &listed::ALL, room, |record| {
+        let path = required_string(record, listed::PATH)?;
+        let bytes = listed_bytes::<Manifest>(&path);
         manifests.push(Manifest {
-            path: required_string(record, listed::PATH)?,
+            path,
             length: count(record, listed::LENGTH)?,
             // Version 1 has neither: its files are all data, from before any delete.
             sequence_number: record.long(listed::SEQUENCE_NUMBER)?.unwrap_or(0),
@@ -114,7 +123,7 @@ pub fn manifests(list: &[u8]) -> Result<Vec<Manifest>, Error> {
                 _ => return Err(Unsupported("a manifest of unknown content".into())),
             },
         });
-        Ok(())
+        Ok(bytes)
     })?;
     Ok(manifests)
 }
@@ -132,23 +141,24 @@ impl DeleteFile {
 
 impl TableFiles {
     /// Add the live files `manifest`, whose bytes are `bytes`, names, with the ranges of
-    /// `ranged`'s columns.
+    /// `ranged`'s columns, in `room`.
     pub fn read(
         &mut self,
         manifest: &Manifest,
         bytes: &[u8],
         ranged: &[&Column],
+        room: &mut Room,
     ) -> Result<(), Error> {
         let mut wanted = entry::ALL.to_vec();
         if !ranged.is_empty() {
             wanted.extend(entry::LOWER_BOUNDS.iter().chain(&entry::UPPER_BOUNDS));
         }
-        for_each_record(bytes, &wanted, |record| {
+        for_each_record(bytes, &wanted, room, |record| {
             let inherits = match record.long(entry::STATUS)? {
                 Some(0) => false,
                 Some(1) => true,
                 // Deleted by the commit that wrote the manifest.
-                Some(2) => return Ok(()),
+                Some(2) => return Ok(0),
                 _ => return Err(Malformed("a manifest entry without a status")),
             };
             let sequence_number = match record.long(entry::SEQUENCE_NUMBER)? {
@@ -164,17 +174,21 @@ impl TableFiles {
         })
     }
 
+    /// Add `file`, and return the bytes it takes here.
     fn add(
         &mut self,
         file: &Record<'_>,
         sequence_number: i64,
         deletes: bool,
         ranged: &[&Column],
-    ) -> Result<(), Error> {
+    ) -> Result<u64, Error> {
         if file.get(entry::KEY_METADATA).is_some() {
             return Err(Unsupported("encrypted files".into()));
         }
         let path = required_string(file, entry::PATH)?;
+        let referenced = file.string(entry::REFERENCED_FILE)?.map_or(0, str::len);
+        let ranges = ranged.len() * size_of::<(i32, (i64, i64))>();
+        let bytes = listed_bytes::<DeleteFile>(&path) + (referenced + ranges) as u64;
         let length = count(file, entry::LENGTH)?;
         let records = count(file, entry::RECORDS)?;
         let content = file.long(entry::CONTENT)?.unwrap_or(0);
@@ -203,7 +217,7 @@ impl TableFiles {
             (2, _) => return Err(Unsupported("equality deletes".into())),
             _ => return Err(Unsupported(format!("{format} files"))),
         }
-        Ok(())
+        Ok(bytes)
     }
 }
 

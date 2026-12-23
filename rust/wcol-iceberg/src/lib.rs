@@ -9,10 +9,12 @@
 mod avro;
 mod inflate;
 mod manifest;
+mod room;
 mod table;
 mod vector;
 
 pub use manifest::{manifests, DataFile, DeleteFile, Deletes, Manifest, TableFiles};
+pub use room::Room;
 pub use table::{columns, Column, ColumnType, Table};
 pub use vector::vector_rows;
 

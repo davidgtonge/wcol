@@ -3,6 +3,7 @@
 use serde_json::Value;
 
 use crate::inflate::{gzipped, inflate};
+use crate::room::{json_bytes, Room};
 use crate::Error::{self, Malformed, Unsupported};
 
 /// A table as its metadata file describes it. The file is immutable, so its location pins all of
@@ -85,13 +86,14 @@ impl ColumnType {
 }
 
 impl Table {
-    /// The table a metadata file, plain or gzipped, describes.
-    pub fn parse(file: &[u8]) -> Result<Self, Error> {
+    /// The table a metadata file, plain or gzipped, describes, kept in `room`.
+    pub fn parse(file: &[u8], room: &mut Room) -> Result<Self, Error> {
         let mut inflated = Vec::new();
-        let json = match gzipped(file)? {
-            Some(deflated) => inflate(deflated, &mut inflated)?,
-            None => file,
+        let (json, parsing) = match gzipped(file)? {
+            Some(deflated) => inflate(deflated, &mut inflated, *room)?,
+            None => (file, *room),
         };
+        let parsing = parsing.less(json_bytes(json))?;
         let json: Value =
             serde_json::from_slice(json).map_err(|_| Malformed("table metadata is not JSON"))?;
         match json["format-version"].as_i64() {
@@ -101,6 +103,10 @@ impl Table {
         }
         let schema = current_schema(&json)?;
         columns(schema)?;
+        // Kept beside the whole file at first, whose snapshots and other schemas are let go of here.
+        let kept = json_bytes(schema.to_string().as_bytes());
+        parsing.less(kept)?;
+        *room = room.less(kept)?;
         Ok(Self {
             schema: schema.clone(),
             manifest_list: manifest_list(&json)?,
@@ -222,7 +228,7 @@ mod tests {
     use serde_json::json;
 
     fn parse(json: Value) -> Result<Table, Error> {
-        Table::parse(json.to_string().as_bytes())
+        Table::parse(json.to_string().as_bytes(), &mut { Room::WHOLE })
     }
 
     #[test]
@@ -292,6 +298,9 @@ mod tests {
             parse(json!({"format-version": 4})),
             Err(Unsupported(_))
         ));
-        assert!(matches!(Table::parse(b"{"), Err(Malformed(_))));
+        assert!(matches!(
+            Table::parse(b"{", &mut { Room::WHOLE }),
+            Err(Malformed(_))
+        ));
     }
 }

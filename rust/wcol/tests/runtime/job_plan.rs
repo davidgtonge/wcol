@@ -1732,8 +1732,8 @@ fn range_scans_send_each_row_to_one_range() {
 }
 
 /// The tasks that write a single-file export's shards are its Parquet sinks: a gather's
-/// root or a range sort's range workers. A hash export's are each named by its reducer, whose
-/// node writes its groups under the reducer's id (`node/reducer.ts`).
+/// root, a range sort's range workers or a hash export's shard exports, never a hash reducer,
+/// which sends on.
 #[test]
 fn shard_writers_are_the_parquet_sinks() {
     use wcol_plan::plan::execution_graph::parquet_export_shard_task_ids;
@@ -1768,13 +1768,12 @@ fn shard_writers_are_the_parquet_sinks() {
         }
         assert_eq!(shards.len(), writers, "{sql}{hints} on {nodes}: {shards:?}");
         for id in &shards {
+            assert!(
+                !edges.iter().any(|edge| edge.from == *id),
+                "{sql}: {id} sends on"
+            );
             let task = tasks.iter().find(|task| task.id == *id).unwrap();
-            let to: Vec<u32> = (edges.iter().filter(|edge| edge.from == *id))
-                .map(|edge| edge.to)
-                .collect();
-            assert_eq!(is_reducer(task), !to.is_empty(), "{sql}: {id} sends on");
-            let sinks = to.iter().all(|to| !edges.iter().any(|edge| edge.from == *to));
-            assert!(sinks, "{sql}: a reducer's shard export sends on");
+            assert!(!is_reducer(task), "{sql}: a reducer writes");
         }
         if writers == 1 {
             assert_eq!(shards, [*root_task_id], "{sql}: the gather's root");

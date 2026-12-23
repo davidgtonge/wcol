@@ -149,6 +149,20 @@ const CASES: [Cases; 4] = [
                 1,
             ),
             ("SELECT COUNT(*) AS c, MAX(e) AS top FROM t", 1),
+            // Joins: of rows as they come, sorted, and grouped.
+            (
+                "SELECT a.n, b.s FROM t AS a LEFT JOIN t AS b ON a.n = b.n AND b.e > 2 \
+                 WHERE a.n % 100 = 0",
+                1,
+            ),
+            (
+                "SELECT a.n, b.e FROM t AS a JOIN t AS b ON a.n = b.n ORDER BY a.n LIMIT 50",
+                1,
+            ),
+            (
+                "SELECT b.s, COUNT(*) AS c FROM t AS a JOIN t AS b ON a.n = b.n GROUP BY b.s",
+                1,
+            ),
             // No rows.
             ("SELECT * FROM t WHERE e < 0", 1),
             (

@@ -87,6 +87,12 @@ jobs:
         run: |
           node scripts/build-split-wasm.mjs coordinator iceberg
           npx tsx --test tests/iceberg-job.test.ts
+      # On the Wasm of the step above, as one of its models reads an Iceberg table.
+      - name: dbt adapter
+        run: |
+          python3 -m venv dbt/.venv
+          dbt/.venv/bin/pip install --quiet -e 'dbt[test]'
+          dbt/.venv/bin/pytest -rs dbt/tests
 
   # The native host's own tests, spilling included, on Windows. macOS runs them before a
   # release (release.yml): GitHub has too few of its runners for every PR to wait for one.

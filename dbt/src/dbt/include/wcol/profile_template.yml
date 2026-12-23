@@ -1,0 +1,21 @@
+fixed:
+  type: wcol
+prompts:
+  url:
+    hint: "the coordinator's address, https://wcol-coordinator.YOUR-SUBDOMAIN.workers.dev"
+  token:
+    hint: "WCOL_API_TOKEN; better as {{ env_var('WCOL_API_TOKEN') }}"
+  bucket:
+    hint: "the R2 bucket that WCOL is deployed with"
+  s3_endpoint_url:
+    hint: "https://ACCOUNT-ID.r2.cloudflarestorage.com"
+  s3_access_key_id:
+    hint: "of an R2 token that may read and write the bucket"
+  s3_secret_access_key:
+    hint: "its secret"
+  schema:
+    hint: "where models go, such as analytics"
+  threads:
+    hint: "1 or more"
+    type: "int"
+    default: 4

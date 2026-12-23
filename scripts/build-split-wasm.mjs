@@ -165,7 +165,11 @@ if (which === "node") {
   // builds took the ceilings that ZSTD's builds had: 1,912,000 / 690,000 and 1,958,000 / 719,000.
   // The default's gzipped ceiling is the 717,000 the user approved the same day for ZSTD with the
   // join task on Workers.
-  const [budget, gzipBudget] = option === "gzip" ? [1_958_000, 719_000] : [1_912_000, 717_000];
+  //
+  // Raised again that day with the user's approval, as main had 228 gzipped bytes left: measured
+  // 1,909,028 / 717,073 on CI. The gzip build, which CI does not make, was past its ceiling, and
+  // keeps the room it had over the default's.
+  const [budget, gzipBudget] = option === "gzip" ? [2_006_000, 769_000] : [1_960_000, 740_000];
   const banned = exports.filter((name) => PLANNER_EXPORTS.includes(name));
   if (banned.length) {
     console.error(`node wasm exports planner symbols: ${banned.join(", ")}`);

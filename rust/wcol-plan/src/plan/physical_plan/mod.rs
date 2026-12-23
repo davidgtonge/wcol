@@ -236,9 +236,6 @@ fn check_placed(
     if nodes.is_empty() {
         return Err(PlanError::EmptyNodes);
     }
-    if config.max_request_bytes == 0 {
-        return Err(PlanError::BadConfig);
-    }
     config.validate()?;
     let mut seen = nodes.to_vec();
     seen.sort();

@@ -17,7 +17,7 @@ use std::cell::RefCell;
 use std::ptr;
 use std::slice;
 
-use wcol_data::error::{ErrorClass, WcolError};
+use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 
 #[cfg_attr(target_arch = "wasm32", no_mangle)]
 pub extern "C" fn wcs_alloc(len: u32) -> *mut u8 {
@@ -107,6 +107,27 @@ pub fn set_last_error(err: WcolError) {
 
 pub fn clear_last_error() {
     LAST_ERROR.set(None);
+}
+
+/// `result`'s value, the last error cleared; `None` for its error, recorded.
+pub(crate) fn recorded<T>(result: WcolResult<T>) -> Option<T> {
+    match result {
+        Ok(value) => {
+            clear_last_error();
+            Some(value)
+        }
+        Err(err) => {
+            set_last_error(err);
+            None
+        }
+    }
+}
+
+/// Record `error`, a bare message a bug, and answer the failure of a call that returns a length.
+#[cfg(feature = "coordinator")]
+pub(crate) fn fail(error: impl Into<WcolError>) -> u32 {
+    set_last_error(error.into());
+    0
 }
 
 /// Pointer and length into this thread's last-error buffer (valid until its next

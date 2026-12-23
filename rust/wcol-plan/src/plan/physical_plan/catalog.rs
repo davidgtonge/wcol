@@ -99,10 +99,6 @@ pub fn row_id_column(leaves: usize) -> Option<u32> {
 }
 
 impl ParquetMetadataCatalog {
-    pub fn row_id_column(&self) -> Option<u32> {
-        self.row_id
-    }
-
     /// These statistics and `computed`'s, each bounded from its input's as its expression
     /// maps them, so the planner sizes a computed column as any other.
     pub fn with_computed(&self, computed: &[Computed]) -> Self {

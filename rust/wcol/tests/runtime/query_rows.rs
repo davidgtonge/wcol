@@ -12,7 +12,7 @@ use serde_json::Value;
 use wcol::query::{Batch, Column, Limits, Query, Table, Tables};
 use wcol::run_native::{Executor, Threads};
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
-use wcol_data::{holds_null, Entry, FloatVec, OwnedColumn};
+use wcol_data::{holds_null, Entry, FloatVec, OwnedColumn, OwnedData};
 use wcol_exec::tasks::finalise::json::{write_value, Print};
 use wcol_exec::transport::stream_pool::MAX_STREAM_INPUT_PORTS;
 use wcol_plan::plan::ResultType;
@@ -130,30 +130,16 @@ fn printed(columns: &[Column], batch: &Batch, row: usize) -> Value {
 }
 
 fn entry(column: &OwnedColumn, row: usize) -> Option<Entry<'_>> {
-    let (nulls, entry) = match column {
-        OwnedColumn::I64 { values, nulls, .. } => {
-            let value = values.view().get(row);
-            (nulls, Entry::Int(value))
+    let entry = match &column.data {
+        OwnedData::I64(values) => Entry::Int(values.view().get(row)),
+        OwnedData::F64(FloatVec::F64(values)) => Entry::Float(values[row]),
+        OwnedData::F64(FloatVec::F32(values)) => Entry::Float(values[row].into()),
+        OwnedData::Utf8 { offsets, bytes } => {
+            Entry::Bytes(&bytes[offsets[row] as usize..offsets[row + 1] as usize])
         }
-        OwnedColumn::F64 { values, nulls, .. } => {
-            let value = match values {
-                FloatVec::F64(values) => values[row],
-                FloatVec::F32(values) => values[row].into(),
-            };
-            (nulls, Entry::Float(value))
-        }
-        OwnedColumn::Utf8 {
-            offsets,
-            bytes,
-            nulls,
-            ..
-        } => {
-            let span = offsets[row] as usize..offsets[row + 1] as usize;
-            (nulls, Entry::Bytes(&bytes[span]))
-        }
-        OwnedColumn::DictId { .. } => panic!("a dictionary's ids"),
+        OwnedData::DictId { .. } => panic!("a dictionary's ids"),
     };
-    (nulls[row] != 0).then_some(entry)
+    (column.nulls[row] != 0).then_some(entry)
 }
 
 fn misfit(columns: &[Column], batch: &Batch) -> Option<String> {
@@ -171,8 +157,9 @@ fn misfit(columns: &[Column], batch: &Batch) -> Option<String> {
 
 /// Whether `rows` values are of `ty`.
 fn fits(ty: ResultType, column: &OwnedColumn, rows: usize) -> bool {
-    match column {
-        OwnedColumn::I64 { values, nulls, .. } => {
+    let nulls = &column.nulls;
+    match &column.data {
+        OwnedData::I64(values) => {
             let (least, most) = match ty {
                 ResultType::Boolean => (0, 1),
                 ResultType::Int32 | ResultType::Date => (i32::MIN.into(), i32::MAX.into()),
@@ -189,10 +176,10 @@ fn fits(ty: ResultType, column: &OwnedColumn, rows: usize) -> bool {
             nulls.len() == rows
                 && held.all(|(valid, value)| *valid == 0 || (least..=most).contains(&value))
         }
-        OwnedColumn::F64 { nulls, .. } => {
+        OwnedData::F64(_) => {
             matches!(ty, ResultType::Float32 | ResultType::Float64) && nulls.len() == rows
         }
-        OwnedColumn::Utf8 { offsets, nulls, .. } => {
+        OwnedData::Utf8 { offsets, .. } => {
             let text = match ty {
                 ResultType::Text
                 | ResultType::Bytes
@@ -205,7 +192,7 @@ fn fits(ty: ResultType, column: &OwnedColumn, rows: usize) -> bool {
             };
             text && nulls.len() == rows && offsets.len() == rows + 1
         }
-        OwnedColumn::DictId { .. } => false,
+        OwnedData::DictId { .. } => false,
     }
 }
 

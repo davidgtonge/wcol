@@ -4,7 +4,7 @@ use std::cmp::Ordering;
 
 use crate::kernels::sort::cmp_sort_presence;
 use crate::program::types::{SortKey, SortTarget};
-use wcol_data::{utf8_span, Entry, OwnedWcolBatch, WcolBatch, WcolColumn};
+use wcol_data::{Entry, OwnedWcolBatch, WcolBatch, WcolColumn};
 use wcol_predicate::Literal;
 
 /// Range shuffle parameters: composite sort keys and interior split points.
@@ -140,14 +140,14 @@ fn cmp_row_split(
     split: &[Option<Literal>],
 ) -> Result<Ordering, String> {
     for ((column, key), bound) in columns.iter().zip(keys).zip(split) {
-        let cell = key_cell(column, row)?;
+        let value = column.entry(row)?;
         let ordering = cmp_sort_presence(
-            cell.is_some(),
+            value.is_some(),
             bound.is_some(),
             key.nulls_first,
             key.descending,
-            || match (cell, bound) {
-                (Some(cell), Some(bound)) => cell.cmp_literal(bound),
+            || match (value, bound) {
+                (Some(value), Some(bound)) => cmp_literal(value, bound),
                 _ => Ordering::Equal,
             },
         );
@@ -158,49 +158,14 @@ fn cmp_row_split(
     Ok(Ordering::Equal)
 }
 
-/// A key's value in one row, where it lies.
-#[derive(Clone, Copy)]
-enum KeyCell<'a> {
-    Int(i64),
-    Float(f64),
-    /// Text, compared by its bytes, as the sort compares it.
-    Bytes(&'a [u8]),
-}
-
-impl KeyCell<'_> {
-    fn cmp_literal(self, bound: &Literal) -> Ordering {
-        match (self, bound) {
-            (Self::Int(value), _) => Literal::Int(value).cmp_value(bound),
-            (Self::Float(value), _) => Literal::float(value).cmp_value(bound),
-            (Self::Bytes(bytes), Literal::Text(text)) => bytes.cmp(text.as_bytes()),
-            (Self::Bytes(_), _) => Ordering::Equal,
-        }
+/// A key's value against a split's, text by its bytes, as the sort compares it.
+fn cmp_literal(value: Entry<'_>, bound: &Literal) -> Ordering {
+    match (value, bound) {
+        (Entry::Int(value), _) => Literal::Int(value).cmp_value(bound),
+        (Entry::Float(value), _) => Literal::float(value).cmp_value(bound),
+        (Entry::Bytes(bytes), Literal::Text(text)) => bytes.cmp(text.as_bytes()),
+        (Entry::Bytes(_), _) => Ordering::Equal,
     }
-}
-
-/// `col`'s value at `row`, or `None` for a null.
-fn key_cell<'a>(col: &WcolColumn<'a>, row: usize) -> Result<Option<KeyCell<'a>>, String> {
-    if col.nulls()[row] == 0 {
-        return Ok(None);
-    }
-    Ok(Some(match *col {
-        WcolColumn::I64 { values, .. } => KeyCell::Int(values.get(row)),
-        WcolColumn::F64 { values, .. } => KeyCell::Float(values.get(row)),
-        WcolColumn::Utf8 {
-            offsets,
-            lengths,
-            bytes,
-            ..
-        } => KeyCell::Bytes(utf8_span(offsets, lengths, bytes, row)),
-        WcolColumn::DictId {
-            ids, dictionary, ..
-        } => match dictionary.as_entries().get(ids[row] as usize) {
-            Some(Entry::Int(value)) => KeyCell::Int(value),
-            Some(Entry::Float(value)) => KeyCell::Float(value),
-            Some(Entry::Bytes(bytes)) => KeyCell::Bytes(bytes),
-            None => return Err("dictionary index out of range".to_string()),
-        },
-    }))
 }
 
 /// Two composite keys in `keys`' order, as the sort orders rows: split points, and the

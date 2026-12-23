@@ -1,40 +1,7 @@
-//! Stateful iterative kernels. Resident graph sinks own their feature partitions; kernels
-//! define local rounds, partial merging, and global updates.
+//! The k-means kernel. Resident graph sinks own their feature partitions; the kernel defines
+//! local rounds, partial merging, and global updates.
 
 pub mod wire;
-
-/// An algorithm executed as coordinated rounds over resident worker partitions.
-///
-/// `GlobalState` and `Partial` remain typed inside the kernel. Implementations provide
-/// explicit wire encodings because RPC messages and durable checkpoints outlive one call.
-pub trait IterativeKernel {
-    type Resident;
-    type GlobalState;
-    type Partial;
-    type Error;
-
-    fn load(&self, values: &[f32], dimensions: usize) -> Result<Self::Resident, Self::Error>;
-    fn compute(
-        &self,
-        resident: &Self::Resident,
-        state: &Self::GlobalState,
-        iteration: u64,
-    ) -> Result<Self::Partial, Self::Error>;
-    fn merge(
-        &self,
-        left: Self::Partial,
-        right: Self::Partial,
-    ) -> Result<Self::Partial, Self::Error>;
-    fn update(
-        &self,
-        state: &mut Self::GlobalState,
-        partial: Self::Partial,
-    ) -> Result<bool, Self::Error>;
-    fn encode_state(&self, state: &Self::GlobalState) -> Result<Vec<u8>, Self::Error>;
-    fn decode_state(&self, bytes: &[u8]) -> Result<Self::GlobalState, Self::Error>;
-    fn encode_partial(&self, partial: &Self::Partial) -> Result<Vec<u8>, Self::Error>;
-    fn decode_partial(&self, bytes: &[u8]) -> Result<Self::Partial, Self::Error>;
-}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct KMeansConfig {
@@ -79,7 +46,8 @@ pub enum KMeansError {
     InvalidWire,
 }
 
-/// K-means local work and global update for the resident iterative runtime.
+/// K-means local work and global update for the resident iterative runtime. States and partials
+/// have explicit wire encodings because RPC messages and durable checkpoints outlive one call.
 #[derive(Clone, Debug)]
 pub struct KMeansKernel {
     pub config: KMeansConfig,
@@ -203,6 +171,163 @@ impl KMeansKernel {
         }
         Ok(())
     }
+
+    pub fn compute(
+        &self,
+        resident: &KMeansResident,
+        state: &KMeansState,
+    ) -> Result<KMeansPartial, KMeansError> {
+        self.validate_state(state)?;
+        if resident.dimensions != self.config.dimensions
+            || resident.values.len() != resident.rows * resident.dimensions
+        {
+            return Err(KMeansError::InvalidMatrix);
+        }
+        let k = self.config.clusters;
+        let d = self.config.dimensions;
+        let mut partial = KMeansPartial {
+            sums: vec![0.0; k * d],
+            counts: vec![0; k],
+            inertia: 0.0,
+        };
+        for row in resident.values.chunks_exact(d) {
+            let mut best_cluster = 0;
+            let mut best_distance = f64::INFINITY;
+            for cluster in 0..k {
+                let centroid = &state.centroids[cluster * d..(cluster + 1) * d];
+                let distance = row.iter().zip(centroid).fold(0.0, |sum, (value, center)| {
+                    let delta = f64::from(*value) - center;
+                    sum + delta * delta
+                });
+                if distance < best_distance {
+                    best_distance = distance;
+                    best_cluster = cluster;
+                }
+            }
+            partial.counts[best_cluster] += 1;
+            partial.inertia += best_distance;
+            for (dimension, value) in row.iter().enumerate() {
+                partial.sums[best_cluster * d + dimension] += f64::from(*value);
+            }
+        }
+        Ok(partial)
+    }
+
+    pub fn merge(
+        &self,
+        mut left: KMeansPartial,
+        right: KMeansPartial,
+    ) -> Result<KMeansPartial, KMeansError> {
+        self.validate_partial(&left)?;
+        self.validate_partial(&right)?;
+        for (a, b) in left.sums.iter_mut().zip(right.sums) {
+            *a += b;
+        }
+        for (a, b) in left.counts.iter_mut().zip(right.counts) {
+            *a = a.checked_add(b).ok_or(KMeansError::InvalidPartial)?;
+        }
+        left.inertia += right.inertia;
+        if !left.inertia.is_finite() {
+            return Err(KMeansError::InvalidPartial);
+        }
+        Ok(left)
+    }
+
+    pub fn update(
+        &self,
+        state: &mut KMeansState,
+        partial: KMeansPartial,
+    ) -> Result<bool, KMeansError> {
+        self.validate_state(state)?;
+        self.validate_partial(&partial)?;
+        let d = self.config.dimensions;
+        let mut max_movement = 0.0f64;
+        for cluster in 0..self.config.clusters {
+            let count = partial.counts[cluster];
+            if count == 0 {
+                continue;
+            }
+            for dimension in 0..d {
+                let at = cluster * d + dimension;
+                let next = partial.sums[at] / count as f64;
+                let delta = next - state.centroids[at];
+                max_movement = max_movement.max(delta * delta);
+                state.centroids[at] = next;
+            }
+        }
+        Ok(max_movement.sqrt() <= self.config.tolerance)
+    }
+
+    pub fn encode_state(&self, state: &KMeansState) -> Result<Vec<u8>, KMeansError> {
+        self.validate_state(state)?;
+        let mut out = wire_header(1, state.centroids.len())?;
+        for value in &state.centroids {
+            out.extend_from_slice(&value.to_le_bytes());
+        }
+        Ok(out)
+    }
+
+    pub fn decode_state(&self, bytes: &[u8]) -> Result<KMeansState, KMeansError> {
+        let count = read_wire_header(bytes, 1)?;
+        if count != self.config.clusters * self.config.dimensions || bytes.len() != 9 + count * 8 {
+            return Err(KMeansError::InvalidWire);
+        }
+        let centroids = bytes[9..]
+            .chunks_exact(8)
+            .map(|chunk| f64::from_le_bytes(chunk.try_into().unwrap()))
+            .collect();
+        self.initial_state(centroids)
+    }
+
+    pub fn encode_partial(&self, partial: &KMeansPartial) -> Result<Vec<u8>, KMeansError> {
+        self.validate_partial(partial)?;
+        let mut out = wire_header(2, partial.sums.len())?;
+        out.extend_from_slice(&(partial.counts.len() as u32).to_le_bytes());
+        out.extend_from_slice(&partial.inertia.to_le_bytes());
+        for value in &partial.sums {
+            out.extend_from_slice(&value.to_le_bytes());
+        }
+        for value in &partial.counts {
+            out.extend_from_slice(&value.to_le_bytes());
+        }
+        Ok(out)
+    }
+
+    pub fn decode_partial(&self, bytes: &[u8]) -> Result<KMeansPartial, KMeansError> {
+        if bytes.len() < 20 || &bytes[..4] != b"WIT1" || bytes[4] != 2 {
+            return Err(KMeansError::InvalidWire);
+        }
+        let sums = u32::from_le_bytes(bytes[5..9].try_into().unwrap()) as usize;
+        let counts = u32::from_le_bytes(bytes[9..13].try_into().unwrap()) as usize;
+        if sums != self.config.clusters * self.config.dimensions
+            || counts != self.config.clusters
+            || bytes.len() != 21 + sums * 8 + counts * 8
+        {
+            return Err(KMeansError::InvalidWire);
+        }
+        let inertia = f64::from_le_bytes(bytes[13..21].try_into().unwrap());
+        let mut at = 21;
+        let read_f64s = |at: &mut usize, n: usize| {
+            let values = bytes[*at..*at + n * 8]
+                .chunks_exact(8)
+                .map(|chunk| f64::from_le_bytes(chunk.try_into().unwrap()))
+                .collect::<Vec<_>>();
+            *at += n * 8;
+            values
+        };
+        let sum_values = read_f64s(&mut at, sums);
+        let count_values = bytes[at..]
+            .chunks_exact(8)
+            .map(|chunk| u64::from_le_bytes(chunk.try_into().unwrap()))
+            .collect();
+        let partial = KMeansPartial {
+            sums: sum_values,
+            counts: count_values,
+            inertia,
+        };
+        self.validate_partial(&partial)?;
+        Ok(partial)
+    }
 }
 
 impl FeatureMoments {
@@ -267,31 +392,26 @@ impl FeatureMoments {
             })
             .unzip()
     }
+}
 
-    /// Nulls become zero after centering; constant and all-null columns become zero.
-    pub fn standardize(&self, values: &[f64]) -> Result<Vec<f32>, KMeansError> {
-        let dimensions = self.counts.len();
-        if dimensions == 0 || !values.len().is_multiple_of(dimensions) {
-            return Err(KMeansError::InvalidMatrix);
-        }
-        let (means, scales) = self.normalization();
-        let mut output = Vec::with_capacity(values.len());
-        for row in values.chunks_exact(dimensions) {
-            for (column, value) in row.iter().enumerate() {
-                let standardized = if scales[column] == 0.0 || value.is_nan() {
-                    0.0
-                } else {
-                    (value - means[column]) / scales[column]
-                };
-                let value = standardized as f32;
-                if !value.is_finite() {
-                    return Err(KMeansError::InvalidMatrix);
-                }
-                output.push(value);
+/// Row-major `values`, each centred on its column's mean and divided by its scale. A null is
+/// zero, and so is every value of a constant or all-null column. One past `f32` comes out
+/// infinite, which the kernel refuses: [`KMeansKernel::load_owned`] and
+/// [`KMeansKernel::seeded_centroids`] take only finite values.
+pub fn standardize(values: &[f64], means: &[f64], scales: &[f64]) -> Vec<f32> {
+    let dimensions = means.len();
+    values
+        .iter()
+        .enumerate()
+        .map(|(index, value)| {
+            let column = index % dimensions;
+            if value.is_nan() || scales[column] == 0.0 {
+                0.0
+            } else {
+                ((value - means[column]) / scales[column]) as f32
             }
-        }
-        Ok(output)
-    }
+        })
+        .collect()
 }
 
 struct SplitMix64(u64);
@@ -307,175 +427,6 @@ impl SplitMix64 {
 
     fn unit(&mut self) -> f64 {
         (self.next() >> 11) as f64 / (1u64 << 53) as f64
-    }
-}
-
-impl IterativeKernel for KMeansKernel {
-    type Resident = KMeansResident;
-    type GlobalState = KMeansState;
-    type Partial = KMeansPartial;
-    type Error = KMeansError;
-
-    fn load(&self, values: &[f32], dimensions: usize) -> Result<Self::Resident, Self::Error> {
-        self.load_owned(values.to_vec(), dimensions)
-    }
-
-    fn compute(
-        &self,
-        resident: &Self::Resident,
-        state: &Self::GlobalState,
-        _iteration: u64,
-    ) -> Result<Self::Partial, Self::Error> {
-        self.validate_state(state)?;
-        if resident.dimensions != self.config.dimensions
-            || resident.values.len() != resident.rows * resident.dimensions
-        {
-            return Err(KMeansError::InvalidMatrix);
-        }
-        let k = self.config.clusters;
-        let d = self.config.dimensions;
-        let mut partial = KMeansPartial {
-            sums: vec![0.0; k * d],
-            counts: vec![0; k],
-            inertia: 0.0,
-        };
-        for row in resident.values.chunks_exact(d) {
-            let mut best_cluster = 0;
-            let mut best_distance = f64::INFINITY;
-            for cluster in 0..k {
-                let centroid = &state.centroids[cluster * d..(cluster + 1) * d];
-                let distance = row.iter().zip(centroid).fold(0.0, |sum, (value, center)| {
-                    let delta = f64::from(*value) - center;
-                    sum + delta * delta
-                });
-                if distance < best_distance {
-                    best_distance = distance;
-                    best_cluster = cluster;
-                }
-            }
-            partial.counts[best_cluster] += 1;
-            partial.inertia += best_distance;
-            for (dimension, value) in row.iter().enumerate() {
-                partial.sums[best_cluster * d + dimension] += f64::from(*value);
-            }
-        }
-        Ok(partial)
-    }
-
-    fn merge(
-        &self,
-        mut left: Self::Partial,
-        right: Self::Partial,
-    ) -> Result<Self::Partial, Self::Error> {
-        self.validate_partial(&left)?;
-        self.validate_partial(&right)?;
-        for (a, b) in left.sums.iter_mut().zip(right.sums) {
-            *a += b;
-        }
-        for (a, b) in left.counts.iter_mut().zip(right.counts) {
-            *a = a.checked_add(b).ok_or(KMeansError::InvalidPartial)?;
-        }
-        left.inertia += right.inertia;
-        if !left.inertia.is_finite() {
-            return Err(KMeansError::InvalidPartial);
-        }
-        Ok(left)
-    }
-
-    fn update(
-        &self,
-        state: &mut Self::GlobalState,
-        partial: Self::Partial,
-    ) -> Result<bool, Self::Error> {
-        self.validate_state(state)?;
-        self.validate_partial(&partial)?;
-        let d = self.config.dimensions;
-        let mut max_movement = 0.0f64;
-        for cluster in 0..self.config.clusters {
-            let count = partial.counts[cluster];
-            if count == 0 {
-                continue;
-            }
-            for dimension in 0..d {
-                let at = cluster * d + dimension;
-                let next = partial.sums[at] / count as f64;
-                let delta = next - state.centroids[at];
-                max_movement = max_movement.max(delta * delta);
-                state.centroids[at] = next;
-            }
-        }
-        Ok(max_movement.sqrt() <= self.config.tolerance)
-    }
-
-    fn encode_state(&self, state: &Self::GlobalState) -> Result<Vec<u8>, Self::Error> {
-        self.validate_state(state)?;
-        let mut out = wire_header(1, state.centroids.len())?;
-        for value in &state.centroids {
-            out.extend_from_slice(&value.to_le_bytes());
-        }
-        Ok(out)
-    }
-
-    fn decode_state(&self, bytes: &[u8]) -> Result<Self::GlobalState, Self::Error> {
-        let count = read_wire_header(bytes, 1)?;
-        if count != self.config.clusters * self.config.dimensions || bytes.len() != 9 + count * 8 {
-            return Err(KMeansError::InvalidWire);
-        }
-        let centroids = bytes[9..]
-            .chunks_exact(8)
-            .map(|chunk| f64::from_le_bytes(chunk.try_into().unwrap()))
-            .collect();
-        self.initial_state(centroids)
-    }
-
-    fn encode_partial(&self, partial: &Self::Partial) -> Result<Vec<u8>, Self::Error> {
-        self.validate_partial(partial)?;
-        let mut out = wire_header(2, partial.sums.len())?;
-        out.extend_from_slice(&(partial.counts.len() as u32).to_le_bytes());
-        out.extend_from_slice(&partial.inertia.to_le_bytes());
-        for value in &partial.sums {
-            out.extend_from_slice(&value.to_le_bytes());
-        }
-        for value in &partial.counts {
-            out.extend_from_slice(&value.to_le_bytes());
-        }
-        Ok(out)
-    }
-
-    fn decode_partial(&self, bytes: &[u8]) -> Result<Self::Partial, Self::Error> {
-        if bytes.len() < 20 || &bytes[..4] != b"WIT1" || bytes[4] != 2 {
-            return Err(KMeansError::InvalidWire);
-        }
-        let sums = u32::from_le_bytes(bytes[5..9].try_into().unwrap()) as usize;
-        let counts = u32::from_le_bytes(bytes[9..13].try_into().unwrap()) as usize;
-        if sums != self.config.clusters * self.config.dimensions
-            || counts != self.config.clusters
-            || bytes.len() != 21 + sums * 8 + counts * 8
-        {
-            return Err(KMeansError::InvalidWire);
-        }
-        let inertia = f64::from_le_bytes(bytes[13..21].try_into().unwrap());
-        let mut at = 21;
-        let read_f64s = |at: &mut usize, n: usize| {
-            let values = bytes[*at..*at + n * 8]
-                .chunks_exact(8)
-                .map(|chunk| f64::from_le_bytes(chunk.try_into().unwrap()))
-                .collect::<Vec<_>>();
-            *at += n * 8;
-            values
-        };
-        let sum_values = read_f64s(&mut at, sums);
-        let count_values = bytes[at..]
-            .chunks_exact(8)
-            .map(|chunk| u64::from_le_bytes(chunk.try_into().unwrap()))
-            .collect();
-        let partial = KMeansPartial {
-            sums: sum_values,
-            counts: count_values,
-            inertia,
-        };
-        self.validate_partial(&partial)?;
-        Ok(partial)
     }
 }
 
@@ -517,13 +468,13 @@ mod tests {
     #[test]
     fn resident_round_merges_and_updates_centroids() {
         let kernel = kernel(2, 1);
-        let resident = kernel.load(&[0.0, 1.0, 9.0, 10.0], 1).unwrap();
+        let resident = kernel.load_owned(vec![0.0, 1.0, 9.0, 10.0], 1).unwrap();
         let mut state = kernel.initial_state(vec![0.0, 10.0]).unwrap();
-        let partial = kernel.compute(&resident, &state, 1).unwrap();
+        let partial = kernel.compute(&resident, &state).unwrap();
         assert_eq!(partial.counts, vec![2, 2]);
         assert!(!kernel.update(&mut state, partial).unwrap());
         assert_eq!(state.centroids, vec![0.5, 9.5]);
-        let partial = kernel.compute(&resident, &state, 2).unwrap();
+        let partial = kernel.compute(&resident, &state).unwrap();
         assert!(kernel.update(&mut state, partial).unwrap());
     }
 
@@ -561,7 +512,7 @@ mod tests {
     fn invalid_matrix_and_wire_are_rejected() {
         let kernel = kernel(2, 2);
         assert_eq!(
-            kernel.load(&[1.0, 2.0, 3.0], 2),
+            kernel.load_owned(vec![1.0, 2.0, 3.0], 2),
             Err(KMeansError::InvalidMatrix)
         );
         assert_eq!(kernel.decode_state(b"bad"), Err(KMeansError::InvalidWire));
@@ -569,19 +520,31 @@ mod tests {
 
     #[test]
     fn feature_moments_impute_nulls_and_zero_constant_columns() {
-        let moments =
-            FeatureMoments::from_nullable_rows(&[1.0, f64::NAN, 3.0, 7.0, 5.0, 7.0], 2).unwrap();
-        let normalized = moments
-            .standardize(&[1.0, f64::NAN, 3.0, 7.0, 5.0, 7.0])
-            .unwrap();
+        let standardized = |values: &[f64], dimensions| {
+            let moments = FeatureMoments::from_nullable_rows(values, dimensions).unwrap();
+            let (means, scales) = moments.normalization();
+            standardize(values, &means, &scales)
+        };
+        let normalized = standardized(&[1.0, f64::NAN, 3.0, 7.0, 5.0, 7.0], 2);
         assert!((normalized[0] + 1.224_744_9).abs() < 1e-6);
         assert_eq!(&normalized[1..4], &[0.0, 0.0, 0.0]);
         assert!((normalized[4] - 1.224_744_9).abs() < 1e-6);
         assert_eq!(normalized[5], 0.0);
-        let all_null = FeatureMoments::from_nullable_rows(&[f64::NAN, f64::NAN], 1).unwrap();
+        assert_eq!(standardized(&[f64::NAN, f64::NAN], 1), vec![0.0, 0.0]);
+    }
+
+    #[test]
+    fn a_value_standardized_past_f32_is_refused_by_the_kernel() {
+        let values = standardize(&[1.0, 1e300], &[0.0], &[1.0]);
+        assert_eq!(values, [1.0, f32::INFINITY]);
+        let kernel = kernel(1, 1);
         assert_eq!(
-            all_null.standardize(&[f64::NAN, f64::NAN]).unwrap(),
-            vec![0.0, 0.0]
+            kernel.seeded_centroids(&values, 42),
+            Err(KMeansError::InvalidMatrix)
+        );
+        assert_eq!(
+            kernel.load_owned(values, 1),
+            Err(KMeansError::InvalidMatrix)
         );
     }
 

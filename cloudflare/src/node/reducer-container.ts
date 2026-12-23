@@ -117,10 +117,6 @@ export class WcolReducer extends DurableObject<GraphTaskEnv> {
     return { colo: await coloOnce(), runtime: "container", instance: this.instance, readyMs: this.readyMs };
   }
 
-  async waitConsumeReady(_params: HashAttemptParams): Promise<void> {
-    await this.started.promise;
-  }
-
   async acceptScanEdge(params: AcceptScanEdgeParams): Promise<{ accepted: true }> {
     try {
       await this.started.promise;

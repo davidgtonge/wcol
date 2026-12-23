@@ -1,0 +1,66 @@
+version: 2
+
+models:
+  - name: stg_orders
+    columns:
+      - name: id
+        data_tests:
+          - not_null
+          - unique
+      - name: customer_id
+        data_tests:
+          - relationships:
+              arguments:
+                to: ref('customers')
+                field: id
+      - name: status
+        data_tests:
+          - accepted_values:
+              arguments:
+                values: [new, paid, shipped]
+      - name: amount
+        data_tests:
+          - accepted_values:
+              arguments:
+                values: [0]
+                quote: false
+              config:
+                where: "amount < 1"
+      - name: day
+        data_tests:
+          - not_null:
+              config:
+                where: "day >= '2026-01-15'"
+                limit: 10
+  - name: paid_by_customer
+    columns:
+      - name: customer_id
+        data_tests:
+          - unique
+          - relationships:
+              arguments:
+                to: source('raw', 'customers')
+                field: id
+      - name: total
+        data_tests: [not_null]
+      - name: mean
+        data_tests:
+          - relationships:
+              name: float_keys
+              arguments:
+                to: ref('paid_by_customer')
+                field: mean
+              config:
+                enabled: "{{ var('refused_tests', false) }}"
+      - name: orders
+        data_tests:
+          - accepted_values:
+              name: quoted_numbers
+              arguments:
+                values: [1]
+              config:
+                enabled: "{{ var('refused_tests', false) }}"
+  - name: no_orders
+    columns:
+      - name: id
+        data_tests: [not_null, unique]

@@ -359,9 +359,6 @@ fn joined<'a>(
     rows: Source<'a>,
     on: Vec<Expr<'a>>,
 ) {
-    let Some(on) = conjunction(on) else {
-        return;
-    };
     let source = std::mem::replace(&mut query.from.source, Source::OneRow);
     let side = |source, alias| Joined {
         source,
@@ -371,7 +368,7 @@ fn joined<'a>(
         kind,
         left: side(source, outer),
         right: side(rows, BESIDE),
-        on,
+        on: conjunction(on),
     }));
     query.alias = None;
 }

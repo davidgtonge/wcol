@@ -309,7 +309,7 @@ fn inline_in<'s, 'a>(
     let read = Read::Join {
         sides: &sides,
         kind: join.kind,
-        on: &join.on,
+        on: join.on.as_ref(),
     };
     lower(query, &read, answers)
 }

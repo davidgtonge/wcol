@@ -112,7 +112,9 @@ fn settled<'a>(mut query: Query<'a>, columns: &[Column<'_>]) -> Query<'a> {
     };
     visit_all(&mut query, &mut settle);
     if let Reads::Join(join) = &mut query.from {
-        visit_mut(&mut join.on, &mut settle);
+        for on in &mut join.on {
+            visit_mut(on, &mut settle);
+        }
     }
     query
 }
@@ -163,7 +165,7 @@ pub fn plan_lowered_join<'a>(
     let mut cols = Columns::new(columns);
     let mut on = JoinOn::default();
     if let Reads::Join(join) = &query.from {
-        let mut conjuncts = vec![&join.on];
+        let mut conjuncts: Vec<_> = join.on.iter().collect();
         while let Some(conjunct) = conjuncts.pop() {
             match conjunct {
                 Expr::And(left, right) => conjuncts.extend([&**right, &**left]),

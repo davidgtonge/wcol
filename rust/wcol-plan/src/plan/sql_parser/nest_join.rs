@@ -58,7 +58,7 @@ pub(super) fn nest_join<'a>(query: &mut Written<'a>, names: &'a Names) -> Result
     let mut columns: Vec<(Expr<'a>, Ident<'a>)> = Vec::new();
     let mut unnamed = false;
     let exprs = (select.iter_mut().map(|item| &mut item.expr))
-        .chain([on])
+        .chain(on)
         .chain(where_)
         .chain(group_by)
         .chain(having)
@@ -107,14 +107,14 @@ pub(super) fn nest_join<'a>(query: &mut Written<'a>, names: &'a Names) -> Result
 }
 
 /// The names of the tables and queries `side` joins, or its own.
-fn tables<'a>(side: &Joined<'a>) -> Vec<Ident<'a>> {
+pub(super) fn tables<'a>(side: &Joined<'a>) -> Vec<Ident<'a>> {
     match &side.source {
         Source::Join(join) => [tables(&join.left), tables(&join.right)].concat(),
         source => side.alias.or(source_name(source)).into_iter().collect(),
     }
 }
 
-fn named(name: Ident<'_>, names: &[Ident<'_>]) -> bool {
+pub(super) fn named(name: Ident<'_>, names: &[Ident<'_>]) -> bool {
     names.iter().any(|own| same_name(*own, name))
 }
 

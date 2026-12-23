@@ -31,7 +31,7 @@ pub(super) fn visit_all<'a, From>(
 /// The expressions of `query`'s own clauses, a JOIN's ON among them.
 pub(super) fn exprs<'q, 'a>(query: &'q Written<'a>) -> Vec<&'q Expr<'a>> {
     let on = match &query.from.source {
-        Source::Join(join) => Some(&join.on),
+        Source::Join(join) => join.on.as_ref(),
         _ => None,
     };
     (query.select.iter().map(|item| &item.expr))
@@ -200,7 +200,9 @@ pub(super) fn nested_mut<'s, 'a>(query: &'s mut Written<'a>) -> Vec<Nested<'s, '
                     found.push((Some(id), query));
                 }
             }
-            subqueries(&mut join.on, &mut found);
+            for on in &mut join.on {
+                subqueries(on, &mut found);
+            }
         }
         Source::SetOp(set_op) => {
             let operands = set_op.operands.iter_mut();

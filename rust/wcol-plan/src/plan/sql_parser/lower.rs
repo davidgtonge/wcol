@@ -24,7 +24,7 @@ pub(super) enum Read<'s, 'a> {
     Join {
         sides: &'s [(Ident<'a>, Read<'s, 'a>); 2],
         kind: JoinKind,
-        on: &'s Expr<'a>,
+        on: Option<&'s Expr<'a>>,
     },
 }
 
@@ -289,7 +289,8 @@ pub(super) fn lower<'a, From>(
         // the WHERE, the right side's the ON, which a join that keeps unmatched rows applies
         // before it pairs them.
         Read::Join { sides, kind, on } => {
-            let mut filters = [where_, Some(lowered(on, Aliases::None)?)];
+            let on = on.map(|on| lowered(on, Aliases::None)).transpose()?;
+            let mut filters = [where_, on];
             let mut tables = [(Ident(""), Ident("")); 2];
             for (at, ((name, read), table)) in sides.iter().zip(&mut tables).enumerate() {
                 let side = match read {
@@ -309,7 +310,7 @@ pub(super) fn lower<'a, From>(
             let join = JoinReads {
                 kind: *kind,
                 sides: tables,
-                on: on.ok_or(PlanError::Invalid("a JOIN without its ON"))?,
+                on,
             };
             (Reads::Join(Box::new(join)), None, where_)
         }

@@ -20,6 +20,7 @@ mod lexer;
 mod lift;
 mod lower;
 mod nest_join;
+mod one_row;
 mod over_groups;
 mod parser;
 mod ranks;

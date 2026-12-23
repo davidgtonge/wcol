@@ -242,15 +242,27 @@ impl<'a> Parser<'a> {
     /// none of its own. A RIGHT JOIN is read as a LEFT one, its sides swapped.
     fn parse_from(&mut self) -> PResult<(Source<'a>, Option<Ident<'a>>)> {
         let (mut source, mut alias) = self.parse_table()?;
-        while let Some((kind, swapped)) = self.parse_join()? {
+        loop {
+            let crossed = self.eat_ident_word("cross")?;
+            let (kind, swapped) = if crossed {
+                self.expect_ident_word("join")?;
+                (JoinKind::Inner, false)
+            } else if let Some(join) = self.parse_join()? {
+                join
+            } else {
+                break;
+            };
             let (right, right_alias) = self.parse_table()?;
-            if !self.eat_ident_word("on")? {
-                return Err(ParseError {
-                    msg: "a JOIN but with ON, such as USING, is not supported",
-                    at: self.cur.start,
-                });
-            }
-            let on = self.parse_or_predicate()?;
+            let on = match crossed {
+                true => None,
+                false if self.eat_ident_word("on")? => Some(self.parse_or_predicate()?),
+                false => {
+                    return Err(ParseError {
+                        msg: "a JOIN but with ON, such as USING, is not supported",
+                        at: self.cur.start,
+                    })
+                }
+            };
             let mut left = Joined { source, alias };
             let mut right = Joined {
                 source: right,
@@ -301,7 +313,6 @@ impl<'a> Parser<'a> {
             JoinKind::Anti
         } else {
             for (word, msg) in [
-                ("cross", "CROSS JOIN is not supported"),
                 ("natural", "NATURAL JOIN is not supported"),
                 ("asof", "ASOF JOIN is not supported"),
                 ("positional", "POSITIONAL JOIN is not supported"),

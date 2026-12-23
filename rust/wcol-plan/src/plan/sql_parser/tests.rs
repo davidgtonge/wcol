@@ -577,7 +577,10 @@ fn a_join_keeps_its_kind_and_each_side_s_own_filter() {
         };
         assert_eq!(join.kind, kind, "{sql}");
         let printed = |expr: &Expr<'_>| format!("{expr:?}");
-        let (on, where_) = (printed(&join.on), printed(joined.where_.as_ref().unwrap()));
+        let (on, where_) = (
+            printed(join.on.as_ref().unwrap()),
+            printed(joined.where_.as_ref().unwrap()),
+        );
         assert!(
             on.contains("Int(5)") && !on.contains("Int(1)"),
             "{sql}: ON {on}"
@@ -1010,8 +1013,9 @@ fn parse_joins() {
     assert_eq!(join.left.alias, Some(Ident("a")));
     let join = joined("SELECT x FROM t INNER JOIN u ON t.k = u.k INNER JOIN v ON v.k = t.k");
     assert!(matches!(join.left.source, Source::Join(_)));
+    let join = joined("SELECT x FROM t a CROSS JOIN u");
+    assert_eq!((join.kind, join.on), (JoinKind::Inner, None));
     for (sql, refusal) in [
-        ("SELECT x FROM t CROSS JOIN u", "CROSS JOIN"),
         ("SELECT x FROM t NATURAL JOIN u", "NATURAL JOIN"),
         ("SELECT x FROM t ASOF JOIN u ON t.k >= u.k", "ASOF JOIN"),
         ("SELECT x FROM t POSITIONAL JOIN u", "POSITIONAL JOIN"),

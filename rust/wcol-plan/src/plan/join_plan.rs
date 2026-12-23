@@ -138,7 +138,7 @@ pub(crate) fn plan_join(
                 config.cross_slot,
             ),
             scans_memory: config.scans_memory.map(|memory| memory / 2),
-            parquet_row_group_rows: None,
+            parquet: None,
             partition_columns: Vec::new(),
             ..config.clone()
         };

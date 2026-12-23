@@ -4,7 +4,9 @@
 //! cargo run --release -p wcol -- \
 //!     data/hits_subset_500k.parquet 'SELECT COUNT(*) FROM hits' [--threads N] [--nodes N] \
 //!     [--table hits] [--memory BYTES] [--share N] [--row-cap N] \
-//!     [--timeout SECONDS] [--types COLUMN=TYPE,...]
+//!     [--timeout SECONDS] [--types COLUMN=TYPE,...] \
+//!     [--output FILE | --output FOLDER/ [--partition-by COLUMN,...] [--target-file-bytes N]] \
+//!     [--target-row-group-rows N]
 //! cargo run --release -p wcol -- \
 //!     --source orders=o1.parquet,o2.parquet --source customer=customer.parquet \
 //!     'SELECT COUNT(*) FROM orders o JOIN customer c ON o.custkey = c.custkey' [...]
@@ -28,18 +30,25 @@
 //! `--timeout` ends the process, with an error, once it has run that many seconds (default: no
 //! limit): a small file can claim billions of rows.
 //!
+//! `--output` writes the answer as Parquet instead of printing it (`wcol::export`): to one file,
+//! or to a folder of files, a name that ends in `/`. Nothing may have the name yet, and nothing
+//! has it until the export is whole. `--row-cap` does not cut it. The options after it are those
+//! of a job's `parquet` output (`docs/job-api.md`).
+//!
 //! The answer prints as the JSON a caller gets, and then the time goes to stderr: from opening
 //! the file to the answer written, so it counts reading and parsing the footer, as a process
 //! that starts with nothing cached must. ClickBench's entry (`clickbench/wcol`) runs one
-//! process a try and reports this time.
+//! process a try and reports this time. An export's rows, bytes and files follow it.
 
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf, MAIN_SEPARATOR};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use wcol::alloc_track;
+use wcol::export::{self, parquet_job, run_export, Options, Target, Unfinished};
 use wcol::native_job::{default_scans, footer, json_job, plan, run_job, NativeTable};
 use wcol::run_native::{Executor, Order, Source, Threads};
 use wcol_data::catalog::Logical;
@@ -52,14 +61,15 @@ use wcol_plan::plan::job_plan::PlanRequest;
 #[global_allocator]
 static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-/// Workers' batch rows (`plan-dispatch.ts`).
+/// Rows of a JSON job's batches, as Workers have them (`plan-dispatch.ts`).
 const BATCH_ROWS: u32 = 32_768;
 /// Rows an answer may hold before it is cut short and marked truncated, unless `--row-cap` says.
 const ROW_CAP: u32 = 100_000;
 const USAGE: &str = "usage: wcol <file.parquet> | --source NAME=FILE,... <sql> \
                      [--threads N] [--nodes N] [--table NAME] [--memory BYTES] [--share N] \
-                     [--row-cap N] [--timeout SECONDS] \
-                     [--types COLUMN=TYPE,...]";
+                     [--row-cap N] [--timeout SECONDS] [--types COLUMN=TYPE,...] \
+                     [--output FILE | --output FOLDER/ [--partition-by COLUMN,...] \
+                     [--target-file-bytes N]] [--target-row-group-rows N]";
 
 struct Args {
     /// Each table's files, by its name.
@@ -73,6 +83,8 @@ struct Args {
     /// How long the process may run, if it is limited.
     timeout: Option<Duration>,
     types: BTreeMap<String, Logical>,
+    /// Where the answer goes as Parquet; none prints it as JSON.
+    output: Option<(Target, Options)>,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -87,6 +99,8 @@ fn parse_args() -> Result<Args, String> {
     let mut row_cap = ROW_CAP;
     let mut timeout = None;
     let mut types = BTreeMap::new();
+    let mut output = None;
+    let mut options = Options::default();
     let number = |value: Option<String>, flag: &str| {
         value
             .and_then(|v| v.parse::<usize>().ok())
@@ -118,6 +132,22 @@ fn parse_args() -> Result<Args, String> {
                 }
             }
             "--types" => types = parse_types(&args.next().ok_or("--types needs a list")?)?,
+            "--output" => output = Some(args.next().ok_or("--output needs a file or folder")?),
+            "--partition-by" => {
+                let list = args.next().ok_or("--partition-by needs a list")?;
+                options.partition_by = list.split(',').map(str::to_string).collect();
+            }
+            "--target-file-bytes" => {
+                options.target_file_bytes =
+                    Some(number(args.next(), "--target-file-bytes")? as u64);
+            }
+            "--target-row-group-rows" => {
+                let rows = number(args.next(), "--target-row-group-rows")?;
+                options.target_row_group_rows = Some(
+                    u32::try_from(rows)
+                        .map_err(|_| format!("--target-row-group-rows is at most {}", u32::MAX))?,
+                );
+            }
             _ => positional.push(arg),
         }
     }
@@ -148,6 +178,7 @@ fn parse_args() -> Result<Args, String> {
         Some(budget) => budget,
         None => default_budget(share as u64)?,
     };
+    let output = parse_output(output, options)?;
     Ok(Args {
         tables,
         sql,
@@ -158,6 +189,7 @@ fn parse_args() -> Result<Args, String> {
         row_cap,
         timeout,
         types,
+        output,
     })
 }
 
@@ -168,6 +200,38 @@ fn parse_source(source: &str) -> Result<(String, Vec<String>), String> {
         .filter(|(name, files)| !name.is_empty() && !files.split(',').any(str::is_empty))
         .ok_or_else(|| format!("--source takes NAME=FILE,..., not {source:?}"))?;
     Ok((name.into(), files.split(',').map(str::to_string).collect()))
+}
+
+/// Where `--output` sends the answer: a folder if its name ends in a separator or its files are
+/// split by `--partition-by`, else one file.
+fn parse_output(
+    output: Option<String>,
+    options: Options,
+) -> Result<Option<(Target, Options)>, String> {
+    let Some(name) = output else {
+        return match options {
+            Options {
+                target_file_bytes: None,
+                target_row_group_rows: None,
+                partition_by,
+            } if partition_by.is_empty() => Ok(None),
+            _ => Err("--partition-by and the --target options are --output's".into()),
+        };
+    };
+    if options.target_file_bytes == Some(0) || options.target_row_group_rows == Some(0) {
+        return Err("--target-file-bytes and --target-row-group-rows must be positive".into());
+    }
+    let folder = name.ends_with(['/', MAIN_SEPARATOR]) || !options.partition_by.is_empty();
+    if !folder && options.target_file_bytes.is_some() {
+        return Err(
+            "--target-file-bytes is for a folder of files: end --output's name in /".into(),
+        );
+    }
+    let target = match folder {
+        true => Target::Folder(name.into()),
+        false => Target::File(name.into()),
+    };
+    Ok(Some((target, options)))
 }
 
 /// `EventDate=DATE,EventTime=TIMESTAMP_S` as a source's `types`.
@@ -264,8 +328,9 @@ fn least_limit(path: &Path, max_of: impl Fn(&Path) -> Option<String>) -> Option<
         .min()
 }
 
-/// Run the query and write its answer to `out`, then its time to stderr.
-fn run(args: &Args, out: &mut impl Write) -> Result<(), String> {
+/// Run the query and write its answer to `out`, or as Parquet where `--output` says, then its
+/// time to stderr. An export's folder is noted in `unfinished` once it is there.
+fn run(args: &Args, out: &mut impl Write, unfinished: &OnceLock<PathBuf>) -> Result<(), String> {
     let started = Instant::now();
     let open = |path: &String| File::open(path).map_err(|err| format!("{path}: {err}"));
     let paths = || args.tables.values().flatten();
@@ -284,15 +349,18 @@ fn run(args: &Args, out: &mut impl Write) -> Result<(), String> {
             },
         })
         .collect();
-    let job = json_job(
-        &tables,
-        &args.sql,
-        args.row_cap,
-        PlannerHints::native(Some(args.budget)),
-    );
+    let (sql, memory) = (&args.sql, Some(args.budget));
+    let hints = PlannerHints::native(memory);
+    let (job, batch_rows) = match &args.output {
+        None => (json_job(&tables, sql, args.row_cap, hints), BATCH_ROWS),
+        Some((target, options)) => {
+            let job = parquet_job(&tables, sql, target, options, hints);
+            (job, export::BATCH_ROWS)
+        }
+    };
     let request = PlanRequest {
         max_nodes: args.nodes,
-        batch_rows: BATCH_ROWS,
+        batch_rows,
         job,
         footers,
         min_bytes_per_node: None,
@@ -304,28 +372,59 @@ fn run(args: &Args, out: &mut impl Write) -> Result<(), String> {
     };
     let job = plan(&request).map_err(|why| why.to_string())?;
     let sources: Vec<_> = files.iter().map(Source::File).collect();
-    let ran = run_job(&sources, &request, &job, executor, Some(args.budget))
-        .map_err(|why| why.to_string())?;
-    writeln!(out, "{}", ran.json)
-        .and_then(|()| out.flush())
-        .map_err(|err| format!("writing the answer: {err}"))?;
+    let (tasks, wrote) = match &args.output {
+        None => {
+            let ran = run_job(&sources, &request, &job, executor, memory)
+                .map_err(|why| why.to_string())?;
+            writeln!(out, "{}", ran.json)
+                .and_then(|()| out.flush())
+                .map_err(|err| format!("writing the answer: {err}"))?;
+            let tasks = ran.graphs.iter().map(|graph| graph.kinds.len()).sum();
+            (tasks, String::new())
+        }
+        Some((target, _)) => {
+            #[cfg(unix)]
+            let signals = hold_signals();
+            let to = Unfinished::begin(target.clone()).map_err(|why| why.to_string())?;
+            unfinished.get_or_init(|| to.folder().to_path_buf());
+            #[cfg(unix)]
+            if let Some(signals) = signals {
+                remove_if_stopped(signals, to.folder().to_path_buf());
+            }
+            let ran = run_export(&sources, &request, &job, executor, memory, to)
+                .map_err(|why| why.to_string())?;
+            let wrote = ran.written;
+            let s = if wrote.files == 1 { "" } else { "s" };
+            let wrote = format!(
+                ", {} rows, {} bytes, {} file{s}",
+                wrote.rows, wrote.bytes, wrote.files
+            );
+            (ran.tasks, wrote)
+        }
+    };
     let ms = started.elapsed().as_secs_f64() * 1000.0;
-    let tasks: usize = ran.graphs.iter().map(|graph| graph.kinds.len()).sum();
     let on = match args.threads {
         0 => "one thread".to_string(),
         workers => format!("{workers} workers"),
     };
-    eprintln!("{ms:.1} ms, {tasks} tasks on {on}");
+    eprintln!("{ms:.1} ms, {tasks} tasks on {on}{wrote}");
     Ok(())
 }
 
-/// End the process with an error once `limit` has passed. A thread of its own does it, rather
-/// than the run being cancelled, so that the limit also holds while a file is opened, its footer
-/// read or the query planned, and in a step that never returns. Nothing is left to clean up: the
-/// system deletes a run's temporary files however the process ends.
-fn end_after(limit: Duration) -> Result<(), String> {
+/// End the process with an error once `limit` has passed, and remove the folder of an export
+/// that is `unfinished`; the system deletes a run's temporary files however it ends. A thread of
+/// its own does it, rather than the run being cancelled, so that the limit also holds while a
+/// file is opened, its footer read or the query planned, and in a step that never returns.
+fn end_after(limit: Duration, unfinished: Arc<OnceLock<PathBuf>>) -> Result<(), String> {
     let end = move || {
+        // It starts before an export holds them, and one that came here would end the process
+        // before [`remove_if_stopped`] saw it.
+        #[cfg(unix)]
+        hold_signals();
         std::thread::sleep(limit);
+        if let Some(folder) = unfinished.get() {
+            remove_unfinished(folder);
+        }
         eprintln!("the query took longer than --timeout {}", limit.as_secs());
         std::process::exit(1);
     };
@@ -334,11 +433,75 @@ fn end_after(limit: Duration) -> Result<(), String> {
         .map_err(|why| format!("start a thread: {why}"))
 }
 
+/// Remove `folder`, an unfinished export's, whose tasks still write: it may gain a file while it
+/// is removed.
+fn remove_unfinished(folder: &Path) {
+    const TRIES: usize = 100;
+    let _ = (0..TRIES).any(|_| std::fs::remove_dir_all(folder).is_ok() || !folder.exists());
+}
+
+/// Block the signals that stop the process, as Ctrl-C does, in this thread and those it starts:
+/// what [`remove_if_stopped`] waits for. None if the process ignores them all.
+///
+/// One it ignores, as SIGHUP under `nohup`, stops nothing and is not held: Linux keeps a blocked
+/// signal for `sigwait` even then.
+#[cfg(unix)]
+fn hold_signals() -> Option<libc::sigset_t> {
+    let stops = [libc::SIGINT, libc::SIGTERM, libc::SIGHUP];
+    let mut stops = stops.into_iter().filter(|&stop| !ignored(stop)).peekable();
+    stops.peek()?;
+    // SAFETY: an all-zero `sigset_t` is a valid place for `sigemptyset` to fill, and the calls
+    // touch only the set and this thread's mask.
+    unsafe {
+        let mut signals: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut signals);
+        for signal in stops {
+            libc::sigaddset(&mut signals, signal);
+        }
+        libc::pthread_sigmask(libc::SIG_BLOCK, &signals, std::ptr::null_mut());
+        Some(signals)
+    }
+}
+
+/// Whether the process ignores `signal`, as whatever started it may have set.
+#[cfg(unix)]
+fn ignored(signal: libc::c_int) -> bool {
+    // SAFETY: an all-zero `sigaction` is a valid place for the call to fill, and with no new
+    // action it changes nothing.
+    unsafe {
+        let mut action: libc::sigaction = std::mem::zeroed();
+        libc::sigaction(signal, std::ptr::null(), &mut action);
+        action.sa_sigaction == libc::SIG_IGN
+    }
+}
+
+/// Have the first of `signals`, which every thread holds, remove `folder`, an unfinished export's,
+/// and then stop the process as it would have.
+#[cfg(unix)]
+fn remove_if_stopped(signals: libc::sigset_t, folder: PathBuf) {
+    std::thread::spawn(move || {
+        let mut signal = 0;
+        // SAFETY: `signals` holds valid signals, and `signal` takes the one that came.
+        if unsafe { libc::sigwait(&signals, &mut signal) } != 0 {
+            return;
+        }
+        remove_unfinished(&folder);
+        // SAFETY: the signal, no longer blocked here, ends the process.
+        unsafe {
+            libc::pthread_sigmask(libc::SIG_UNBLOCK, &signals, std::ptr::null_mut());
+            libc::raise(signal);
+        }
+    });
+}
+
 fn main() {
     let ran = parse_args().and_then(|args| {
-        args.timeout.map_or(Ok(()), end_after)?;
+        let unfinished = Arc::new(OnceLock::new());
+        if let Some(limit) = args.timeout {
+            end_after(limit, Arc::clone(&unfinished))?;
+        }
         alloc_track::fit_pages_to_budget(Some(args.budget));
-        run(&args, &mut std::io::stdout().lock())
+        run(&args, &mut std::io::stdout().lock(), &unfinished)
     });
     if let Err(why) = ran {
         eprintln!("{why}");

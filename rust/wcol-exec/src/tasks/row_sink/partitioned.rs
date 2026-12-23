@@ -18,7 +18,6 @@
 use std::collections::HashMap;
 
 use crate::kernels::project::ProjectOp;
-use crate::tasks::row_sink::PARQUET_HELD_BYTES;
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_data::{utf8_span, Entry, OwnedWcolBatch, SelectionMask, WcolColumn};
 
@@ -105,6 +104,9 @@ impl PartitionedParquetEncode {
         }
         if partition.len() >= columns.len() {
             return Err("partitionBy leaves no column to write".into());
+        }
+        if config.row_group_bytes > 0 {
+            return Err("a partitioned file's row groups end with each write".into());
         }
         let keep: Vec<usize> = (0..columns.len())
             .filter(|i| !partition.contains(i))
@@ -250,7 +252,7 @@ impl PartitionedParquetEncode {
                 .values()
                 .map(|file| file.encode.held_bytes())
                 .sum();
-            if held <= PARQUET_HELD_BYTES {
+            if held <= self.config.held_bytes {
                 return Ok(());
             }
             let Some((path, slot)) = self

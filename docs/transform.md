@@ -2,7 +2,30 @@
 
 A query's answer can be Parquet files in place of JSON. So you can filter, reshape or sum up large files, and query the result again.
 
-Today only Cloudflare writes Parquet. On your machine and in the browser, the answer is always JSON.
+The command and Cloudflare write Parquet. In the browser, the answer is always JSON.
+
+## On your machine
+
+Add `--output` to [the command](command.md), and the answer goes to a file. This one counts the users of each region:
+
+```sh
+wcol hits_subset_500k.parquet \
+  "SELECT RegionID, COUNT(DISTINCT UserID) AS users FROM hits GROUP BY RegionID" \
+  --output totals.parquet
+wcol totals.parquet "SELECT RegionID, users FROM hits ORDER BY users DESC LIMIT 3"
+```
+
+```json
+{"columns":["RegionID","users"],"rows":[[229,13529],[2,5575],[208,1375]]}
+```
+
+- `--output FILE` writes one file, however many threads wrote its rows.
+- `--output FOLDER/`, with a `/` at the end, writes a folder of files, one for each task that writes. With `ORDER BY`, their names are in the order of the rows: `part-00000.parquet` has the first.
+- `--output FOLDER --partition-by COLUMN` writes [a folder for each value](#a-folder-for-each-value).
+
+Nothing is replaced. If the name exists, the command fails and leaves it alone. The name appears only when every file is complete, so a file that is there is whole. The rows, bytes and files written go to standard error, after the time.
+
+## On Cloudflare
 
 These examples use the address and token from [the Cloudflare API](job-api.md), and a bucket called `my-bucket`. This one counts the users of each region:
 
@@ -31,7 +54,7 @@ do sleep 1; done
 {"state":"completed","error":null,"outputObjects":1}
 ```
 
-## Find the files
+### Find the files
 
 The files are not under your `prefix`. What is there is one small file, `_manifest.json`, which lists them:
 
@@ -57,7 +80,7 @@ WCOL writes the manifest last, when every file is complete. So if the manifest i
 - The files themselves are under `_jobs/`, in a folder named after the job. If you set a rule in R2 that deletes old files, keep `_jobs/` out of it, or copy the files first.
 - Use a new `prefix` for each result. A job whose `prefix` already has a manifest fails with `bad_input`, and changes nothing.
 
-## Query the result
+### Query the result
 
 Pass the files in the manifest to the next query as its source:
 
@@ -77,7 +100,7 @@ curl -s "$WCOL_URL/jobs" -H "Authorization: Bearer $WCOL_API_TOKEN" -d '{
 
 Other programs can read them too. They are ordinary Parquet files.
 
-## One file or several
+### One file or several
 
 | The query | It writes |
 |---|---|
@@ -91,7 +114,7 @@ To decide yourself, add one of these to `output`:
 - `"layout": "partitioned"` lets it write several.
 - `"targetFileBytes"` is the size to aim for, 512 MiB unless set. It is not a limit: files can come out smaller or larger.
 
-## Sorted files
+### Sorted files
 
 With `ORDER BY`, the rows in the file are in order. For a large result, add `"layout": "partitioned"`. WCOL then sorts on several machines and writes several files. Each one is sorted, and they are in order too: the first file in the manifest has the first rows.
 
@@ -120,7 +143,7 @@ do sleep 1; done
 {"objectKey":"_jobs/sorted/0300000000000000/1/part.parquet","bytes":22719273}
 ```
 
-## Join small files
+### Join small files
 
 Without `sql`, a job copies every row and column. Give it several files and `"layout": "single-file"`, and they become one. This joins the two files from above:
 
@@ -155,7 +178,7 @@ do sleep 1; done
 
 ## A folder for each value
 
-`partitionBy` splits the rows by the value of a column, and puts the value in the file's name. Tools such as Hive, Spark and DuckDB know these names.
+`partitionBy`, or `--partition-by` of the command, splits the rows by the value of a column, and puts the value in the file's name. Tools such as Hive, Spark and DuckDB know these names. On Cloudflare:
 
 ```sh
 curl -s "$WCOL_URL/jobs" -H "Authorization: Bearer $WCOL_API_TOKEN" -d '{
@@ -185,7 +208,7 @@ do sleep 1; done
 ```
 
 - The column is in the name and no longer in the file. WCOL does not read it back from the name. To keep it, select it twice: `SELECT RegionID AS region, RegionID, …`, and partition by `region`.
-- Each scan writes its own file for each value, so the more scans, the more files. `"maxNodes": 1` above leaves one a value. A scan that would write more than 4096 files fails.
+- Each scan writes its own file for each value, so the more scans, the more files. `"maxNodes": 1` above leaves one a value, as `--nodes 1` does for the command. A scan that would write more than 4096 files fails.
 - It works best if the rows of one value are close together in the source. If they are scattered over many values, a scan has to close files and start new ones, and you get many small files.
 - Partition by whole numbers or text. Floats, dates, times, decimals and UUIDs are refused.
 - The query can only pick rows and columns. To partition the result of a `GROUP BY` or `ORDER BY`, write that result first, and partition it with a second job.
@@ -194,8 +217,9 @@ In names, letters, digits and `- _ .` stay as they are, and other characters are
 
 ## What is in a file
 
-- **Row groups.** A row group is a slice of rows that a reader can take on its own. It has 65,536 rows, or as many as `"targetRowGroupRows"` in `output` says. It ends earlier if a text column in it reaches 2 MiB.
+- **Row groups.** A row group is a slice of rows that a reader can take on its own. From the command it has up to 122,880 rows, and ends earlier once it holds 16 MiB, or less under a small `--memory`. On Cloudflare it has up to 65,536, and ends earlier if a text column in it reaches 2 MiB. To set the rows yourself, use `--target-row-group-rows`, or `"targetRowGroupRows"` in `output`.
 - **Types.** Whole numbers, floats, booleans, text, dates and timestamps keep their types. Times of day, decimals, UUIDs and timestamps [in whole seconds](command.md#dates-kept-as-numbers) cannot be written yet. Such a query is refused.
-- **No compression, and no statistics.** Files are larger than those from other writers, and a reader cannot skip row groups by their lowest and highest values.
+- **Compression.** The command compresses with Snappy. Cloudflare does not compress, so its files are larger than those from other writers.
+- **Statistics.** A row group has the lowest and highest value of each column of whole numbers, booleans, dates or timestamps, so a reader can skip the row groups it does not need.
 
-A join cannot be written yet either.
+A join cannot be written yet.

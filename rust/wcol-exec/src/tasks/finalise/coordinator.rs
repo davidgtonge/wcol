@@ -14,9 +14,9 @@ use crate::program::types::{SortKey, Window};
 #[cfg(feature = "coordinator")]
 use crate::tasks::finalise::json::{push_result_columns, read_result_columns, ResultColumn};
 use wcol_data::catalog::Logical;
+use wcol_parquet::codec::Codec;
 
-/// 6: an exported column carries its logical type.
-const COORDINATOR_WIRE_VERSION: u8 = 6;
+const COORDINATOR_WIRE_VERSION: u8 = 8;
 
 /// One column of a Parquet file a task writes, in output order.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -27,6 +27,32 @@ pub struct ExportColumn {
     pub type_length: i32,
     /// What its values mean: the file says so of a DATE and a TIMESTAMP.
     pub logical: Logical,
+}
+
+/// How a task writes a Parquet file: row groups of at most `row_group_rows` rows, their pages
+/// compressed with `codec`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExportFormat {
+    pub row_group_rows: u32,
+    /// The encoded bytes a row group gathers before it ends short of its rows. At 0 it ends with
+    /// the first rows encoded.
+    pub row_group_bytes: u32,
+    /// The bytes of rows held before they are encoded.
+    pub held_bytes: u32,
+    pub codec: Codec,
+}
+
+impl ExportFormat {
+    /// Row groups of at most `row_group_rows` rows, a page a column, uncompressed. Rows past
+    /// 16 MiB end one early.
+    pub fn plain(row_group_rows: u32) -> Self {
+        Self {
+            row_group_rows,
+            row_group_bytes: 0,
+            held_bytes: 16 << 20,
+            codec: Codec::Uncompressed,
+        }
+    }
 }
 
 /// The sink columns a task's Parquet file names, in order.
@@ -41,6 +67,22 @@ pub fn export_sink_columns(columns: &[ExportColumn]) -> Vec<wcol_parquet::Parque
             logical: column.logical,
         })
         .collect()
+}
+
+pub(crate) fn push_export_format(out: &mut Vec<u8>, format: ExportFormat) {
+    push_u32(out, format.row_group_rows);
+    push_u32(out, format.row_group_bytes);
+    push_u32(out, format.held_bytes);
+    push_u32(out, format.codec.code() as u32);
+}
+
+pub(crate) fn read_export_format(bytes: &mut &[u8]) -> Result<ExportFormat, LogicalWireError> {
+    Ok(ExportFormat {
+        row_group_rows: read_u32(bytes)?,
+        row_group_bytes: read_u32(bytes)?,
+        held_bytes: read_u32(bytes)?,
+        codec: Codec::from_code(read_i32(bytes)?).ok_or(LogicalWireError::UnknownTag)?,
+    })
 }
 
 pub(crate) fn push_export_columns(out: &mut Vec<u8>, columns: &[ExportColumn]) {
@@ -82,7 +124,7 @@ pub enum CoordinatorStep {
         fetch: Option<u64>,
     },
     Parquet {
-        target_row_group_rows: u32,
+        format: ExportFormat,
         columns: Vec<ExportColumn>,
     },
     /// The rows `ids` names, in that order, put back together from a late read's column
@@ -139,12 +181,9 @@ pub fn encode_coordinator_steps(steps: &[CoordinatorStep]) -> Vec<u8> {
                     None => out.push(0),
                 }
             }
-            CoordinatorStep::Parquet {
-                target_row_group_rows,
-                columns,
-            } => {
+            CoordinatorStep::Parquet { format, columns } => {
                 out.push(4);
-                push_u32(&mut out, *target_row_group_rows);
+                push_export_format(&mut out, *format);
                 push_export_columns(&mut out, columns);
             }
             CoordinatorStep::RowsById { row_id, ids } => {
@@ -209,7 +248,7 @@ fn decode_coordinator_step(bytes: &mut &[u8]) -> Result<CoordinatorStep, Logical
             CoordinatorStep::Limit { skip, fetch }
         }
         4 => CoordinatorStep::Parquet {
-            target_row_group_rows: read_u32(bytes)?,
+            format: read_export_format(bytes)?,
             columns: read_export_columns(bytes)?,
         },
         5 => CoordinatorStep::RowsById {

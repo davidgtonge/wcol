@@ -1,0 +1,308 @@
+//! A query's rows as Parquet files on this machine's disk: one file, or a folder of them. The
+//! plan and its tasks are those of a job that exports to a bucket (`docs/job-api.md`); only
+//! where each task writes is decided here.
+//!
+//! - **Each task that writes has its file,** or, by `partitionBy`, one or more for each value
+//!   ([`split`]), in a hidden folder beside the target ([`Unfinished`]).
+//! - **Nothing has the target's name until it is whole.** A folder is then renamed to it. For one
+//!   file, the others' pages are first copied after those of the first ([`join`]), which gets the
+//!   name. If the run fails, the hidden folder goes with all it holds.
+
+mod join;
+mod split;
+
+use std::collections::BTreeMap;
+use std::fs::{self, File};
+use std::io::{self, ErrorKind, Write};
+use std::path::{Path, PathBuf};
+
+use wcol_data::error::{ErrorClass, WcolError, WcolResult};
+use wcol_plan::plan::job::{Job, JobRequest, PlannerHints};
+use wcol_plan::plan::job_plan::{plan_next, JobPlan, PlanRequest};
+use wcol_plan::plan::output_plan::OutputLayout;
+use wcol_plan::plan::ExecutionPlan;
+
+use crate::file_at::storage_failed;
+use crate::native_job::{footer, run_graph, run_steps, sinks, NativeTable};
+use crate::run_native::{run_native, Executor, Source};
+use split::SplitFiles;
+
+/// Rows of a scan's batches, a quarter of a JSON job's: a scan that writes Parquet holds five
+/// batches' room from the start (`parquet_sink_bytes`), so they decide how little memory a wide
+/// export runs in. One thread exports ClickBench's 105 columns from Parquet within 320 MiB, most
+/// of it the reader's.
+pub const BATCH_ROWS: u32 = 8192;
+
+/// Where an export goes: a name that nothing has yet.
+#[derive(Clone, Debug)]
+pub enum Target {
+    File(PathBuf),
+    Folder(PathBuf),
+}
+
+/// The rows a row group has at most without `target_row_group_rows`: as DuckDB's, which reads a
+/// file a row group to a thread.
+const ROW_GROUP_ROWS: u32 = 122_880;
+
+/// The options of a job's `parquet` output, by its names for them. No size is 0.
+#[derive(Clone, Debug, Default)]
+pub struct Options {
+    pub partition_by: Vec<String>,
+    /// The bytes a folder's files are planned to have. Without it every scan writes one.
+    pub target_file_bytes: Option<u64>,
+    pub target_row_group_rows: Option<u32>,
+}
+
+/// The job that exports `sql` over `tables` to `target`: as [`json_job`](crate::native_job::json_job)
+/// asks for one that answers in JSON.
+pub fn parquet_job(
+    tables: &[NativeTable<'_>],
+    sql: &str,
+    target: &Target,
+    options: &Options,
+    hints: PlannerHints,
+) -> Job {
+    let layout = match target {
+        Target::File(_) => OutputLayout::SingleFile,
+        Target::Folder(_) => OutputLayout::Partitioned,
+    };
+    Job {
+        request: JobRequest::Parquet {
+            idempotency_key: None,
+            sources: tables.iter().map(NativeTable::source).collect(),
+            sql: Some(sql.into()),
+            bucket: "disk".into(),
+            prefix: "export".into(),
+            partition_by: options.partition_by.clone(),
+            layout: Some(layout),
+            // The planner takes as many scans as files of this size need. One byte needs them all.
+            target_file_bytes: options.target_file_bytes.unwrap_or(1),
+            target_row_group_rows: options.target_row_group_rows.unwrap_or(ROW_GROUP_ROWS),
+        },
+        hints,
+    }
+}
+
+/// An export that is not whole yet: its files, in a hidden folder beside its target. Dropped, the
+/// folder is removed with what is left in it.
+pub struct Unfinished {
+    folder: PathBuf,
+    target: Target,
+}
+
+impl Unfinished {
+    /// Begin the export to `target`: refused if anything has its name, or its folder is not there.
+    pub fn begin(target: Target) -> WcolResult<Self> {
+        let (Target::File(to) | Target::Folder(to)) = &target;
+        let bad = |why: &str| {
+            let message = format!("{}: {why}", to.display());
+            WcolError::new(ErrorClass::BadInput, message)
+        };
+        let name = to.file_name().ok_or_else(|| bad("names no file"))?;
+        // Without the separator a folder's name may end in, which hides a file that has it.
+        if to.with_file_name(name).symlink_metadata().is_ok() {
+            return Err(bad("exists, and an export replaces nothing"));
+        }
+        let hidden = format!(".{}.wcol-{}", name.to_string_lossy(), std::process::id());
+        let folder = to.with_file_name(hidden);
+        fs::create_dir(&folder).map_err(|err| match err.kind() {
+            ErrorKind::NotFound => bad("the folder it goes in does not exist"),
+            _ => storage_failed(folder.display(), err),
+        })?;
+        Ok(Self { folder, target })
+    }
+
+    /// The hidden folder.
+    pub fn folder(&self) -> &Path {
+        &self.folder
+    }
+
+    /// Where the `at`th of the tasks that write writes, as `layout` says.
+    fn out(&self, layout: &OutputLayout, at: usize) -> io::Result<Out> {
+        Ok(match layout {
+            OutputLayout::SingleFile | OutputLayout::Partitioned => {
+                Out::File(new_file(&self.file(at))?)
+            }
+            OutputLayout::Hive => Out::Split(SplitFiles::new(self.folder.clone(), at)),
+        })
+    }
+
+    /// The path of the `at`th task's file.
+    fn file(&self, at: usize) -> PathBuf {
+        self.folder.join(format!("part-{at:05}.parquet"))
+    }
+
+    /// Give it its target's name, unless something took that while it was written: the folder,
+    /// or its first file.
+    fn finish(self) -> WcolResult<()> {
+        let named = match &self.target {
+            // A link fails on a name taken, where a rename would replace the file that has it.
+            Target::File(to) => fs::hard_link(self.file(0), to).or_else(|err| {
+                match err.kind() == ErrorKind::AlreadyExists || to.symlink_metadata().is_ok() {
+                    true => Err(err),
+                    // A file system with no links.
+                    false => fs::rename(self.file(0), to),
+                }
+            }),
+            // A folder replaces no file, and no folder that holds any.
+            Target::Folder(to) => fs::rename(&self.folder, to),
+        };
+        let (Target::File(to) | Target::Folder(to)) = &self.target;
+        named.map_err(|err| storage_failed(to.display(), err))
+    }
+}
+
+impl Drop for Unfinished {
+    fn drop(&mut self) {
+        // One that has its target's name is not there.
+        let _ = fs::remove_dir_all(&self.folder);
+    }
+}
+
+/// A new file at `path`, to write and to read back.
+fn new_file(path: &Path) -> io::Result<File> {
+    let mut options = File::options();
+    options.read(true).write(true).create_new(true).open(path)
+}
+
+/// Where a task that writes Parquet writes it.
+enum Out {
+    File(File),
+    /// The files `partitionBy` splits its rows into.
+    Split(SplitFiles),
+}
+
+impl Out {
+    /// Its one file.
+    fn whole(self) -> WcolResult<File> {
+        match self {
+            Self::File(file) => Ok(file),
+            Self::Split(_) => Err("partitionBy writes a folder of files, not one".into()),
+        }
+    }
+}
+
+impl Write for Out {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        match self {
+            Self::File(file) => file.write(bytes),
+            Self::Split(files) => files.write(bytes),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Self::File(file) => file.flush(),
+            Self::Split(files) => files.flush(),
+        }
+    }
+}
+
+/// What was written: rows, and files with their bytes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Written {
+    pub rows: u64,
+    pub bytes: u64,
+    pub files: usize,
+}
+
+impl Written {
+    fn and(self, other: Self) -> Self {
+        Self {
+            rows: self.rows + other.rows,
+            bytes: self.bytes + other.bytes,
+            files: self.files + other.files,
+        }
+    }
+
+    /// What one whole Parquet file holds, by its footer.
+    fn file(file: &File) -> WcolResult<Self> {
+        let bytes = file
+            .metadata()
+            .map_err(|err| storage_failed("export", err))?;
+        Ok(Self {
+            rows: footer(file)?.rows,
+            bytes: bytes.len(),
+            files: 1,
+        })
+    }
+}
+
+/// An export's end: what it wrote, and the tasks its graphs ran.
+#[derive(Clone, Copy, Debug)]
+pub struct Exported {
+    pub written: Written,
+    pub tasks: usize,
+}
+
+/// Run `job`, which `request` planned of a [`parquet_job`], over `sources` on `executor`, each
+/// graph within `budget` (none: no limit), and write its rows to `to`, which then has its
+/// target's name. If it fails, nothing is left of it.
+pub fn run_export(
+    sources: &[Source],
+    request: &PlanRequest,
+    job: &JobPlan,
+    executor: Executor,
+    budget: Option<u64>,
+    to: Unfinished,
+) -> WcolResult<Exported> {
+    let steps = run_steps(
+        job,
+        |steps| plan_next(request, steps),
+        |exec, tables| run_graph(sources, exec, executor, budget, tables),
+    )?;
+    let JobPlan::Parquet { exec, .. } = steps.last.as_ref().unwrap_or(job) else {
+        return Err("not a job that exports Parquet".into());
+    };
+    let ExecutionPlan::Graph {
+        tasks,
+        edges,
+        output: Some(output),
+        ..
+    } = exec
+    else {
+        return Err("an export with no graph, or no output plan".into());
+    };
+    // By id: the order their rows have where the export is sorted.
+    let mut writers: Vec<u32> = sinks(tasks, edges).collect();
+    writers.sort_unstable();
+    let failed = |err| storage_failed(to.folder.display(), err);
+    let outs =
+        (writers.iter().enumerate()).map(|(at, &task)| Ok((task, to.out(&output.layout, at)?)));
+    let mut outs: BTreeMap<u32, Out> = outs.collect::<io::Result<_>>().map_err(failed)?;
+    let sources: Vec<Source> = (sources.iter().copied())
+        .chain(steps.tables.sources())
+        .collect();
+    let mut run = run_native(
+        exec,
+        &sources,
+        executor,
+        budget.unwrap_or(u64::MAX),
+        |task| outs.remove(&task).expect("each sink is a writer"),
+    )?;
+    run.sinks.sort_unstable_by_key(|sink| sink.task);
+    let outs = run.sinks.into_iter().map(|sink| sink.out);
+    let written = match &to.target {
+        Target::File(_) => {
+            let files = outs.map(Out::whole).collect::<WcolResult<Vec<File>>>()?;
+            let [file, parts @ ..] = &files[..] else {
+                return Err("an export that no task writes".into());
+            };
+            join::join(file, parts, executor)?;
+            Written::file(file)?
+        }
+        // Each file is closed once counted: Windows renames no folder that has one open.
+        Target::Folder(_) => outs
+            .map(|out| match out {
+                Out::File(file) => Written::file(&file),
+                Out::Split(files) => files.written(),
+            })
+            .try_fold(Written::default(), |all, one| WcolResult::Ok(all.and(one?)))?,
+    };
+    to.finish()?;
+    let ran: usize = steps.graphs.iter().map(|graph| graph.kinds.len()).sum();
+    Ok(Exported {
+        written,
+        tasks: ran + tasks.len(),
+    })
+}

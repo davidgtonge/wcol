@@ -322,6 +322,7 @@ fn encode_shard(batch: &OwnedWcolBatch) -> Vec<u8> {
         ParquetEncodeConfig {
             max_row_group_rows: 8,
             max_row_groups: 64,
+            ..ParquetEncodeConfig::default()
         },
     )
     .unwrap();

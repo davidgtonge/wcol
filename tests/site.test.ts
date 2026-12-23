@@ -23,7 +23,7 @@ test("every page has the toggle, the script before its body, and the footer", ()
 
 test("theme.css alone names colours, each for light and for dark", () => {
   assert.doesNotMatch(read(THEME).replace(/light-dark\(#\w+, #\w+\)/g, ""), COLOUR);
-  const site = fs.readdirSync(path.join(ROOT, "site")).filter((name) => /\.(css|js|svg|ts)$/.test(name)).map((name) => `site/${name}`);
+  const site = ["site", "site/walkthroughs"].flatMap((folder) => fs.readdirSync(path.join(ROOT, folder)).filter((name) => /\.(css|js|svg|ts)$/.test(name)).map((name) => `${folder}/${name}`));
   for (const file of [...site, "src/browser/index.html", "src/browser/page.ts"]) {
     assert.doesNotMatch(read(file), COLOUR, file);
     if (file !== "site/theme.js") assert.doesNotMatch(read(file), /prefers-color-scheme/, file);

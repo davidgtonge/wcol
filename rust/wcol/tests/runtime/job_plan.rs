@@ -3830,7 +3830,48 @@ fn an_iceberg_table_is_read_without_the_files_a_filter_rules_out() {
         ),
         ("SELECT COUNT(*) FROM t WHERE NOT id < 300", 1),
         ("SELECT COUNT(*) FROM t WHERE country IS NULL", 3),
-        // Each reads the table more than once.
+        ("SELECT COUNT(*) FROM t WHERE user_name > 'user4'", 0),
+        ("SELECT COUNT(*) FROM t WHERE user_name LIKE 'v%'", 0),
+        ("SELECT COUNT(*) FROM t WHERE NOT user_name <= 'user4'", 0),
+        (
+            "SELECT COUNT(*) FROM t WHERE CASE WHEN user_name > 'user4' THEN 1 ELSE 0 END = 0",
+            3,
+        ),
+        (
+            "SELECT COUNT(*) FROM t WHERE user_name < 'user' OR id >= 300",
+            1,
+        ),
+        ("SELECT COUNT(*) FROM t WHERE user_name LIKE 'user3%'", 3),
+        // A test of a computed column says nothing, and those beside it still do.
+        (
+            "SELECT COUNT(*) FROM t WHERE LENGTH(user_name) = 5 AND id + 1 > 5 AND id >= 300",
+            1,
+        ),
+        // Each reads the table more than once: a file is read if any of them may need it.
+        (
+            "SELECT COUNT(*) FROM t WHERE id < 200 AND id > (SELECT MIN(id) FROM t WHERE id < 120)",
+            1,
+        ),
+        (
+            "SELECT COUNT(*) FROM t WHERE id >= 300 AND user_name IN \
+             (SELECT user_name FROM t WHERE id = 101)",
+            2,
+        ),
+        (
+            "SELECT COUNT(*) FROM t WHERE id >= 300 AND user_name NOT IN \
+             (SELECT user_name FROM t WHERE id = 101)",
+            2,
+        ),
+        (
+            "WITH n AS (SELECT user_name, COUNT(*) AS c FROM t WHERE id < 200 GROUP BY user_name) \
+             SELECT COUNT(*), SUM(c) FROM t JOIN n ON t.user_name = n.user_name WHERE id >= 300",
+            2,
+        ),
+        (
+            "SELECT COUNT(*) FROM t WHERE id >= 300 UNION ALL \
+             SELECT COUNT(*) FROM t WHERE id >= 350",
+            1,
+        ),
         (
             "WITH n AS (SELECT user_name, COUNT(*) AS c FROM t GROUP BY user_name) \
              SELECT COUNT(*), SUM(c) FROM t JOIN n ON t.user_name = n.user_name WHERE id >= 300",
@@ -3855,6 +3896,67 @@ fn an_iceberg_table_is_read_without_the_files_a_filter_rules_out() {
         for nodes in [1, 3] {
             let answer = iceberg_answer(&table, &data, sql, nodes);
             assert_eq!(answer, iceberg_answer(&whole, &all, sql, nodes), "{sql}");
+        }
+    }
+}
+
+/// The files that a query may need of a table are those that any of its reads may, by its own
+/// conditions: a JOIN's sides are read by theirs, and one it pads by its ON alone.
+#[test]
+fn each_read_of_an_iceberg_table_in_a_join_says_which_files_it_needs() {
+    let u = "JOIN u ON t.id = u.id";
+    let cases = [
+        (format!("SELECT COUNT(*) FROM t {u} WHERE t.id >= 300"), 1),
+        // Which table has the column is not known here.
+        (format!("SELECT COUNT(*) FROM t {u} WHERE id >= 300"), 3),
+        (format!("SELECT COUNT(*) FROM t {u} WHERE u.id >= 300"), 3),
+        (format!("SELECT COUNT(*) FROM t {u} AND t.id < 200"), 1),
+        (format!("SELECT COUNT(*) FROM t LEFT {u} AND t.id < 200"), 3),
+        (format!("SELECT COUNT(*) FROM t LEFT {u} WHERE t.id < 200"), 1),
+        ("SELECT COUNT(*) FROM u LEFT JOIN t ON t.id = u.id AND t.id < 200".into(), 1),
+        ("SELECT COUNT(*) FROM u LEFT JOIN t ON t.id = u.id WHERE t.id IS NULL OR t.id < 200".into(), 3),
+        ("SELECT COUNT(*) FROM u LEFT JOIN t ON t.id = u.id WHERE t.id < 200".into(), 3),
+        (format!("SELECT COUNT(*) FROM t FULL {u} WHERE t.id < 200"), 3),
+        ("SELECT COUNT(*) FROM t AS a JOIN t AS b ON a.id = b.id WHERE a.id >= 300 AND b.id < 200".into(), 2),
+        ("SELECT COUNT(*) FROM u WHERE EXISTS (SELECT 1 FROM t WHERE t.id = u.id AND t.id >= 300)".into(), 1),
+        ("SELECT COUNT(*) FROM u WHERE NOT EXISTS (SELECT 1 FROM t WHERE t.id = u.id AND t.id >= 300)".into(), 1),
+        ("SELECT COUNT(*) FROM u WHERE x IN (SELECT id FROM t WHERE id >= 300)".into(), 1),
+        ("SELECT COUNT(*) FROM u JOIN (SELECT id FROM t WHERE id >= 300) AS n ON n.id = u.id".into(), 1),
+        // Not planned: every file, and planning the job says why.
+        ("SELECT nonsense(".into(), 3),
+    ];
+    for (sql, files) in cases {
+        let (_, data, _) = iceberg_fixture("metadata.json", Some(&sql));
+        assert_eq!(data.len(), files, "{sql}");
+    }
+}
+
+/// Of a table partitioned by day and country, a manifest a day, whose files have no bounds.
+#[test]
+fn an_iceberg_table_is_read_without_the_partitions_a_filter_rules_out() {
+    let (whole, all, _) = iceberg_fixture("partitioned/metadata.json", None);
+    assert_eq!(all.len(), 6);
+    let cases = [
+        ("country = 'DE'", 3),
+        ("country > 'GB'", 0),
+        ("country LIKE 'G%'", 3),
+        ("at >= TIMESTAMP '2026-03-02 00:00:00'", 4),
+        ("at < TIMESTAMP '2026-03-02 00:00:00' AND country <> 'x'", 2),
+        ("at < TIMESTAMP '2026-03-02 00:00:01' AND country = 'GB'", 2),
+        ("at > TIMESTAMP '2026-04-01 00:00:00'", 0),
+        ("id < 100", 6),
+        (
+            "(at < TIMESTAMP '2026-03-02 00:00:00' AND country = 'GB') OR country = 'FR'",
+            1,
+        ),
+    ];
+    for (filter, files) in cases {
+        let sql = format!("SELECT COUNT(*), SUM(id), MIN(country) FROM t WHERE {filter}");
+        let (table, data, _) = iceberg_fixture("partitioned/metadata.json", Some(&sql));
+        assert_eq!(data.len(), files, "{sql}");
+        for nodes in [1, 3] {
+            let answer = iceberg_answer(&table, &data, &sql, nodes);
+            assert_eq!(answer, iceberg_answer(&whole, &all, &sql, nodes), "{sql}");
         }
     }
 }

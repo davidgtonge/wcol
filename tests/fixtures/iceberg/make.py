@@ -1,7 +1,8 @@
 """Write this directory's table metadata with PyIceberg: python make.py <empty work directory>
 Paths in it are s3://warehouse/..., which the FileIO below keeps in the work directory. Made with pyiceberg 0.12.0
-and pyroaring 1.2.0."""
+and pyroaring 1.2.0, with the pyiceberg-core extra."""
 import gzip, json, pathlib, shutil, struct, sys, zlib
+from datetime import datetime, timedelta
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -11,6 +12,7 @@ from pyiceberg.io.pyarrow import PyArrowFileIO
 from pyiceberg.avro.file import AvroOutputFile
 from pyiceberg.manifest import (DataFile, DataFileContent, FileFormat, ManifestContent, ManifestEntry,
                                 ManifestEntryStatus, ManifestWriterV2, write_manifest_list)
+from pyiceberg.transforms import DayTransform, IdentityTransform
 from pyiceberg.typedef import Record
 from pyiceberg.types import StringType
 from pyroaring import BitMap64
@@ -128,6 +130,35 @@ def write_deletes(table, manifests, data):
             sorted(ids[path][row] for path, rows in deleted.items() for row in rows))
 
 
+def write_partitioned(catalog):
+    """A table partitioned by day and country, an append a day, in partitioned/. Its files' metadata has no bounds of
+    columns, so that only the partitions say what is in them."""
+    out = here / "partitioned"
+    shutil.rmtree(out, ignore_errors=True)
+    out.mkdir()
+    schema = pa.schema([("id", pa.int64()), ("at", pa.timestamp("us")), ("country", pa.string())])
+    table = catalog.create_table("db.visits", schema=schema, properties={
+        "write.parquet.compression-codec": "snappy", "write.metadata.metrics.default": "none"})
+    with table.update_spec() as update:
+        update.add_field("at", DayTransform())
+        update.add_field("country", IdentityTransform())
+    for day in range(3):
+        ids = range(day * 100, day * 100 + 100)
+        table.append(pa.table({
+            "id": pa.array(ids, pa.int64()),
+            "at": pa.array([datetime(2026, 3, 1 + day) + timedelta(minutes=14 * (i % 100)) for i in ids]),
+            "country": ["DE" if i % 2 else "GB" for i in ids],
+        }, schema=schema))
+    snapshot = table.current_snapshot()
+    files = sorted(f.file.file_path for f in table.scan().plan_files())
+    names = {table.metadata_location: "metadata.json", snapshot.manifest_list: "manifest-list.avro"}
+    names |= {m.manifest_path: f"manifest-{i}.avro" for i, m in enumerate(snapshot.manifests(table.io))}
+    names |= {path: f"data-{i}.parquet" for i, path in enumerate(files)}
+    for path, name in names.items():
+        shutil.copy(local(path), out / name)
+    return {path: f"partitioned/{name}" for path, name in names.items()}
+
+
 if __name__ == "__main__":
     sys.modules["make"] = sys.modules["__main__"]
     catalog = load_catalog("local", type="sql", uri="sqlite://", warehouse="s3://warehouse",
@@ -158,7 +189,7 @@ if __name__ == "__main__":
     files = sorted([f.file.file_path, f.file.file_size_in_bytes, f.file.record_count] for f in table.scan().plan_files())
     assert sum(f[2] for f in files) == 299
     delete_names, deleted_ids = write_deletes(table, manifests, data)
-    names |= delete_names
+    names |= delete_names | write_partitioned(catalog)
     # One of each kind of container, and a row past the first 2^32.
     vector = [5, 100, *range(65536, 66000), *range(131072, 141072, 2), 2**32 + 7]
     (here / "vector.bin").write_bytes(deletion_vector(vector))

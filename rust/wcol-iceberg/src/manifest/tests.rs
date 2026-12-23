@@ -18,6 +18,15 @@ fn text(out: &mut Vec<u8>, value: &str) {
     out.extend_from_slice(value.as_bytes());
 }
 
+/// A table that is not partitioned.
+fn table() -> Table {
+    Table {
+        schema: json!({"fields": []}),
+        manifest_list: None,
+        specs: Vec::new(),
+    }
+}
+
 /// A manifest entry's file; `None`s are null.
 #[derive(Clone, Copy)]
 struct File {
@@ -107,9 +116,11 @@ fn read(deletes: bool, files: &[File]) -> Result<TableFiles, Error> {
         length: 0,
         sequence_number: 9,
         deletes,
+        spec: 0,
+        ranges: Vec::new(),
     };
     let mut read = TableFiles::default();
-    read.read(&manifest, &manifest_of(files), &[])?;
+    read.read(&table(), &manifest, &manifest_of(files), &[])?;
     Ok(read)
 }
 
@@ -186,10 +197,14 @@ fn a_manifest_cut_short_or_damaged_is_an_error_and_never_a_panic() {
         length: 0,
         sequence_number: 1,
         deletes: false,
+        spec: 0,
+        ranges: Vec::new(),
     };
     let read = |bytes: &[u8]| {
         let mut files = TableFiles::default();
-        files.read(&manifest, bytes, &[]).map(|()| files.data.len())
+        files
+            .read(&table(), &manifest, bytes, &[])
+            .map(|()| files.data.len())
     };
     assert_eq!(read(&whole), Ok(2));
     // Cut right after the header it is a file of no blocks, which Avro allows.

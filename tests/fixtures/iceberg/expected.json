@@ -15,7 +15,18 @@
   "s3://warehouse/db/events/deletes/metadata.json": "deletes/metadata.json",
   "s3://warehouse/db/events/deletes/positions.parquet": "deletes/positions.parquet",
   "s3://warehouse/db/events/deletes/stale.parquet": "deletes/stale.parquet",
-  "s3://warehouse/db/events/deletes/vectors.puffin": "deletes/vectors.puffin"
+  "s3://warehouse/db/events/deletes/vectors.puffin": "deletes/vectors.puffin",
+  "s3://warehouse/db/visits/metadata/00004-6143cfcc-df4d-4df4-bd39-0b126ca0de6f.metadata.json": "partitioned/metadata.json",
+  "s3://warehouse/db/visits/metadata/snap-4831371632303302874-0-645f4288-66bc-4498-86cf-5b045cd76671.avro": "partitioned/manifest-list.avro",
+  "s3://warehouse/db/visits/metadata/645f4288-66bc-4498-86cf-5b045cd76671-m0.avro": "partitioned/manifest-0.avro",
+  "s3://warehouse/db/visits/metadata/bb743493-ac48-4ee2-8daa-86c8b3083c16-m0.avro": "partitioned/manifest-1.avro",
+  "s3://warehouse/db/visits/metadata/dfedcd77-3717-4a18-b282-028fbb5f75f4-m0.avro": "partitioned/manifest-2.avro",
+  "s3://warehouse/db/visits/data/at_day=2026-03-01/country=DE/00000-1-dfedcd77-3717-4a18-b282-028fbb5f75f4.parquet": "partitioned/data-0.parquet",
+  "s3://warehouse/db/visits/data/at_day=2026-03-01/country=GB/00000-0-dfedcd77-3717-4a18-b282-028fbb5f75f4.parquet": "partitioned/data-1.parquet",
+  "s3://warehouse/db/visits/data/at_day=2026-03-02/country=DE/00000-1-bb743493-ac48-4ee2-8daa-86c8b3083c16.parquet": "partitioned/data-2.parquet",
+  "s3://warehouse/db/visits/data/at_day=2026-03-02/country=GB/00000-0-bb743493-ac48-4ee2-8daa-86c8b3083c16.parquet": "partitioned/data-3.parquet",
+  "s3://warehouse/db/visits/data/at_day=2026-03-03/country=DE/00000-1-645f4288-66bc-4498-86cf-5b045cd76671.parquet": "partitioned/data-4.parquet",
+  "s3://warehouse/db/visits/data/at_day=2026-03-03/country=GB/00000-0-645f4288-66bc-4498-86cf-5b045cd76671.parquet": "partitioned/data-5.parquet"
  },
  "files": [
   [

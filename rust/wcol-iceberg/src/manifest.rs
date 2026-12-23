@@ -1,16 +1,28 @@
 //! A snapshot's manifest list, and the files its manifests name.
 
 use crate::avro::{for_each_record, Record, Value};
-use crate::table::Column;
+use crate::partition::{spec, Bounds, Ranges, LOWER, UPPER};
+use crate::table::{Column, ColumnType, Table};
 use crate::Error::{self, Malformed, Unsupported};
 
 /// Field ids of a manifest list's records.
 mod listed {
     pub const PATH: i32 = 500;
     pub const LENGTH: i32 = 501;
+    pub const SPEC: i32 = 502;
+    pub const PARTITIONS: i32 = 507;
+    pub const PARTITION: i32 = 508;
     pub const SEQUENCE_NUMBER: i32 = 515;
     pub const CONTENT: i32 = 517;
-    pub const ALL: [i32; 4] = [PATH, LENGTH, SEQUENCE_NUMBER, CONTENT];
+    pub const ALL: [i32; 7] = [
+        PATH,
+        LENGTH,
+        SPEC,
+        PARTITIONS,
+        PARTITION,
+        SEQUENCE_NUMBER,
+        CONTENT,
+    ];
 }
 
 /// Field ids of a manifest's records, and of the data file within each.
@@ -20,6 +32,7 @@ mod entry {
     pub const SEQUENCE_NUMBER: i32 = 3;
     pub const PATH: i32 = 100;
     pub const FORMAT: i32 = 101;
+    pub const PARTITION: i32 = 102;
     pub const RECORDS: i32 = 103;
     pub const LENGTH: i32 = 104;
     pub const LOWER_BOUNDS: [i32; 3] = [125, 126, 127];
@@ -53,7 +66,11 @@ pub struct Manifest {
     /// Its commit's, which files it added inherit.
     sequence_number: i64,
     /// Whether it names delete files, rather than data files.
-    deletes: bool,
+    pub deletes: bool,
+    /// How its files are partitioned.
+    spec: i64,
+    /// Of the rows of its files, what their partitions say of the columns asked for.
+    pub ranges: Ranges,
 }
 
 /// The files of a snapshot. Its rows are those of `data` that `deletes` does not delete.
@@ -71,9 +88,9 @@ pub struct DataFile {
     pub records: u64,
     /// When its rows were added: only deletes of this sequence number or a later one apply.
     pub sequence_number: i64,
-    /// By field id, the least and greatest values its rows may hold of the columns asked for
-    /// ([`TableFiles::read`]), where it is known: NULLs aside, and as the column's integers.
-    pub ranges: Vec<(i32, (i64, i64))>,
+    /// Of the columns asked for ([`TableFiles::read`]), where it is known: what its writer said,
+    /// then its partition.
+    pub ranges: Ranges,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -99,10 +116,17 @@ pub enum Deletes {
     },
 }
 
-/// The manifests a snapshot's manifest list names.
-pub fn manifests(list: &[u8]) -> Result<Vec<Manifest>, Error> {
+/// The manifests that `list`, the manifest list of `table`'s snapshot, names, with the ranges of
+/// `ranged`'s columns.
+pub fn manifests(table: &Table, list: &[u8], ranged: &[&Column]) -> Result<Vec<Manifest>, Error> {
     let mut manifests = Vec::new();
-    for_each_record(list, &listed::ALL, |record| {
+    let wanted = [&listed::ALL[..], &[LOWER, UPPER]].concat();
+    for_each_record(list, &wanted, |record| {
+        let of_spec = record.long(listed::SPEC)?.unwrap_or(0);
+        let ranges = match (spec(&table.specs, of_spec), record.get(listed::PARTITIONS)) {
+            (Some(spec), Some(Value::Array(summaries))) => spec.summarised(summaries, ranged),
+            _ => Vec::new(),
+        };
         manifests.push(Manifest {
             path: required_string(record, listed::PATH)?,
             length: count(record, listed::LENGTH)?,
@@ -113,6 +137,8 @@ pub fn manifests(list: &[u8]) -> Result<Vec<Manifest>, Error> {
                 1 => true,
                 _ => return Err(Unsupported("a manifest of unknown content".into())),
             },
+            spec: of_spec,
+            ranges,
         });
         Ok(())
     })?;
@@ -131,17 +157,23 @@ impl DeleteFile {
 }
 
 impl TableFiles {
-    /// Add the live files `manifest`, whose bytes are `bytes`, names, with the ranges of
-    /// `ranged`'s columns.
+    /// Add the live files that `manifest` of `table`, whose bytes are `bytes`, names, with the
+    /// ranges of `ranged`'s columns.
     pub fn read(
         &mut self,
+        table: &Table,
         manifest: &Manifest,
         bytes: &[u8],
         ranged: &[&Column],
     ) -> Result<(), Error> {
         let mut wanted = entry::ALL.to_vec();
+        let spec = spec(&table.specs, manifest.spec).filter(|_| !ranged.is_empty());
         if !ranged.is_empty() {
             wanted.extend(entry::LOWER_BOUNDS.iter().chain(&entry::UPPER_BOUNDS));
+        }
+        if let Some(spec) = spec {
+            wanted.push(entry::PARTITION);
+            wanted.extend(spec.fields.iter().map(|field| field.id));
         }
         for_each_record(bytes, &wanted, |record| {
             let inherits = match record.long(entry::STATUS)? {
@@ -160,7 +192,16 @@ impl TableFiles {
             let Some(Value::Record(file)) = record.get(entry::DATA_FILE) else {
                 return Err(Malformed("a manifest entry without a file"));
             };
-            self.add(file, sequence_number, manifest.deletes, ranged)
+            let ranges = || {
+                let said = ranged.iter();
+                let said = said.filter_map(|column| Some((column.id, range(file, column)?)));
+                let partition = match (spec, file.get(entry::PARTITION)) {
+                    (Some(spec), Some(Value::Record(values))) => spec.of_file(values, ranged),
+                    _ => Vec::new(),
+                };
+                said.chain(partition).collect()
+            };
+            self.add(file, sequence_number, manifest.deletes, ranges)
         })
     }
 
@@ -169,7 +210,7 @@ impl TableFiles {
         file: &Record<'_>,
         sequence_number: i64,
         deletes: bool,
-        ranged: &[&Column],
+        ranges: impl FnOnce() -> Ranges,
     ) -> Result<(), Error> {
         if file.get(entry::KEY_METADATA).is_some() {
             return Err(Unsupported("encrypted files".into()));
@@ -188,10 +229,7 @@ impl TableFiles {
                 length,
                 records,
                 sequence_number,
-                ranges: ranged
-                    .iter()
-                    .filter_map(|column| Some((column.id, range(file, column)?)))
-                    .collect(),
+                ranges: ranges(),
             }),
             (1, "parquet" | "puffin") => self.deletes.push(DeleteFile {
                 path,
@@ -208,7 +246,7 @@ impl TableFiles {
 }
 
 /// The least and greatest values `file` may hold of `column`, if its writer said.
-fn range(file: &Record<'_>, column: &Column) -> Option<(i64, i64)> {
+fn range(file: &Record<'_>, column: &Column) -> Option<Bounds> {
     let bound = |[bounds, key, value]: [i32; 3]| {
         let Value::Array(bounds) = file.get(bounds)? else {
             return None;
@@ -219,12 +257,20 @@ fn range(file: &Record<'_>, column: &Column) -> Option<(i64, i64)> {
         });
         let of_column = |bound: &&Record<'_>| matches!(bound.get(key), Some(Value::Long(id)) if *id == i64::from(column.id));
         match bounds.into_iter().find(of_column)?.get(value)? {
-            Value::Bytes(value) => column.column_type.integer(value),
+            Value::Bytes(value) => Some(*value),
             _ => None,
         }
     };
-    let range = (bound(entry::LOWER_BOUNDS)?, bound(entry::UPPER_BOUNDS)?);
-    (range.0 <= range.1).then_some(range)
+    let (lower, upper) = (bound(entry::LOWER_BOUNDS)?, bound(entry::UPPER_BOUNDS)?);
+    match column.column_type {
+        ColumnType::String => {
+            (lower <= upper).then(|| Bounds::Text(lower.to_vec(), upper.to_vec()))
+        }
+        of => {
+            let (lower, upper) = (of.integer(lower)?, of.integer(upper)?);
+            (lower <= upper).then_some(Bounds::Int(lower, upper))
+        }
+    }
 }
 
 /// How a file of deleted positions holds them.

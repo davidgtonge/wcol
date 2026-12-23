@@ -4,7 +4,7 @@
 use std::path::PathBuf;
 
 use serde_json::Value;
-use wcol_iceberg::{columns, manifests, Table, TableFiles};
+use wcol_iceberg::{columns, manifests, Bounds, Table, TableFiles};
 
 fn read(name: &str) -> Vec<u8> {
     let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/iceberg");
@@ -25,21 +25,60 @@ fn a_table_gives_the_columns_and_live_files_pyiceberg_does() {
     assert_eq!(names, [(1, "id"), (2, "user_name"), (3, "country")]);
 
     let mut files = TableFiles::default();
-    for manifest in manifests(&at(&table.manifest_list.unwrap())).unwrap() {
+    for manifest in manifests(&table, &at(table.manifest_list.as_ref().unwrap()), &[]).unwrap() {
         let bytes = at(&manifest.path);
         assert_eq!(manifest.length, bytes.len() as u64);
-        files.read(&manifest, &bytes, &[&columns[0]]).unwrap();
+        (files.read(&table, &manifest, &bytes, &[&columns[0], &columns[1]])).unwrap();
     }
     assert_eq!(files.deletes, []);
     let mut ranges: Vec<_> = files.data.iter().flat_map(|file| &file.ranges).collect();
-    ranges.sort();
+    ranges.sort_by_key(|range| format!("{range:?}"));
+    let ids = |least, most| (1, Bounds::Int(least, most));
+    let names = (2, Bounds::Text(b"user0".into(), b"user4".into()));
     assert_eq!(
         ranges,
-        [&(1, (100, 199)), &(1, (200, 299)), &(1, (300, 399))]
+        [
+            &ids(100, 199),
+            &ids(200, 299),
+            &ids(300, 399),
+            &names,
+            &names,
+            &names
+        ]
     );
     let mut data: Vec<_> = (files.data.iter())
         .map(|file| serde_json::json!([file.path, file.length, file.records]))
         .collect();
     data.sort_by_key(|file| file[0].to_string());
     assert_eq!(Value::from(data), expected["files"]);
+}
+
+/// A table partitioned by day and country, a manifest for each day, whose files have no bounds.
+#[test]
+fn partitions_bound_the_columns_of_manifests_and_files() {
+    let expected: Value = serde_json::from_slice(&read("expected.json")).unwrap();
+    let at = |path: &str| read(expected["names"][path].as_str().unwrap());
+    let table = Table::parse(&read("partitioned/metadata.json")).unwrap();
+    let columns = columns(&table.schema).unwrap();
+    let ranged: Vec<_> = columns.iter().collect();
+    let list = at(table.manifest_list.as_ref().unwrap());
+    let day = |day: i64| {
+        let start = day * 86_400_000_000;
+        (2, Bounds::Int(start, start + 86_400_000_000 - 1))
+    };
+    let countries = |least: &str, most: &str| (3, Bounds::Text(least.into(), most.into()));
+    let mut days = Vec::new();
+    for manifest in manifests(&table, &list, &ranged).unwrap() {
+        let mut files = TableFiles::default();
+        (files.read(&table, &manifest, &at(&manifest.path), &ranged)).unwrap();
+        let of_day = manifest.ranges[0].clone();
+        assert_eq!(manifest.ranges[1], countries("DE", "GB"));
+        for (file, country) in files.data.iter().zip(["GB", "DE"]) {
+            assert_eq!(file.ranges, [of_day.clone(), countries(country, country)]);
+        }
+        assert_eq!(files.data.len(), 2);
+        days.push(of_day);
+    }
+    // 2026-03-03 and before.
+    assert_eq!(days, [day(20515), day(20514), day(20513)]);
 }

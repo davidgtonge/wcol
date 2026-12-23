@@ -51,11 +51,14 @@ pub(super) fn resolve(
     let mut kept: Vec<_> = groups
         .iter()
         .filter(|(_, _, chunks)| {
-            let range_of = |column| {
+            let ruled_out = |test: &Predicate| {
                 let mut chunks = chunks.iter();
-                chunks.find(|chunk| chunk.column == column)?.int_range
+                let chunk = chunks.find(|chunk| chunk.column == test.column());
+                chunk
+                    .and_then(|chunk| chunk.int_range)
+                    .is_some_and(|(min, max)| !test.may_pass_int_range(min, max))
             };
-            !no_row_can_pass(&plan.filter, &range_of)
+            !no_row_can_pass(&plan.filter, &ruled_out)
         })
         .collect();
     if kept.is_empty() {
@@ -111,20 +114,19 @@ pub(super) fn units_read(plan: &WcolLogicalPlan, units: &[Unit]) -> usize {
     units.len().min(short + 1)
 }
 
-/// No row can pass every predicate, of rows whose columns hold integers in the ranges `range_of`
-/// knows ([`Predicate::may_pass_int_range`]): an OR, none of its branches.
+/// No row can pass every predicate, where `ruled_out` says of a test of one column that no row
+/// passes it, as statistics do ([`Predicate::may_pass_int_range`]): an OR, none of its branches.
 pub(crate) fn no_row_can_pass(
     predicates: &[Predicate],
-    range_of: &dyn Fn(u32) -> Option<(i64, i64)>,
+    ruled_out: &dyn Fn(&Predicate) -> bool,
 ) -> bool {
     predicates.iter().any(|predicate| {
         if let Predicate::Or(branches) = predicate {
             return branches
                 .iter()
-                .all(|branch| no_row_can_pass(branch, range_of));
+                .all(|branch| no_row_can_pass(branch, ruled_out));
         }
-        range_of(predicate.column())
-            .is_some_and(|(min, max)| !predicate.may_pass_int_range(min, max))
+        ruled_out(predicate)
     })
 }
 

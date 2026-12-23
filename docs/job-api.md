@@ -58,7 +58,8 @@ A job reads the table as it was when the job was sent:
 
 - Rows that were deleted are left out, whether by deletion vectors or by position-delete files.
 - A column that was renamed has its new name in every file. One that was added later is `NULL` in older files.
-- Data files that the `WHERE` rules out are not read, if it compares whole numbers, dates, times or timestamps. A query with a subquery or a join opens every file first.
+- Data files that the query's conditions rule out are not read, by their partitions and by the least and greatest values the table's metadata gives. The conditions can compare text, whole numbers, dates, times or timestamps, or match the start of a text with `LIKE`. Partitions by `bucket` rule out nothing.
+- In a query that reads the table more than once, as with a subquery or a join, a file is not read if every use of the table rules it out. In a join, name the column with its table, as in `orders.day`.
 
 WCOL refuses a table that it cannot read in full, and says why:
 

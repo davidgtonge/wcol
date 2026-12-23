@@ -21,8 +21,8 @@ const { names, deleted_ids: deletedIds } = JSON.parse(fs.readFileSync(path.join(
   deleted_ids: number[];
 };
 const located = (file: string) => Object.keys(names).find((name) => names[name] === file)!;
-/** The metadata of each table the catalog has: `trimmed` is `events` with 18 more rows deleted. */
-const tables: Record<string, string> = { events: located("metadata.json"), trimmed: located("deletes/metadata.json") };
+/** The metadata of each table the catalog has: `trimmed` is `events` with 18 more rows deleted, and `visits` is partitioned by day and country. */
+const tables: Record<string, string> = { events: located("metadata.json"), trimmed: located("deletes/metadata.json"), visits: located("partitioned/metadata.json") };
 const TOKEN = "a-secret-token";
 
 /** The table's files, under the keys its metadata gives them. */
@@ -96,16 +96,29 @@ describe("a job over an Iceberg table", () => {
     const read = new Set<string>();
     const get = bucket.get.bind(bucket);
     bucket.get = (key, options) => {
-      if (/\/data\/.*\.parquet$/.test(key)) read.add(key);
+      if (/\/data\/.*\.parquet$|-m0\.avro$/.test(key)) read.add(key);
       return get(key, options);
     };
     const jobs = cluster({ R2_LAKE: bucket });
-    for (const [index, [where, rows, files]] of ([["id >= 300", 100, 1], ["id > 1000", 0, 0], ["id >= 199", 201, 3]] as const).entries()) {
+    const march = (day: number) => `at >= TIMESTAMP '2026-03-0${day} 00:00:00'`;
+    const cases = [
+      ["events", "id >= 300", 100, 1],
+      ["events", "id > 1000", 0, 0],
+      ["events", "id >= 199", 201, 3],
+      ["events", "user_name > 'user4'", 0, 0],
+      ["events", "id >= 300 AND id IN (SELECT MAX(id) FROM t WHERE id >= 350)", 1, 1],
+      ["visits", "country = 'GB'", 150, 3],
+      ["visits", march(3), 100, 2],
+      ["visits", `${march(2)} AND country = 'DE'`, 100, 2],
+    ] as const;
+    for (const [index, [table, where, rows, files]] of cases.entries()) {
       read.clear();
-      const answer = await jobs.submit(job(`skipping-${index}`, `SELECT COUNT(*) FROM t WHERE ${where}`));
+      const answer = await jobs.submit(job(`skipping-${index}`, `SELECT COUNT(*) FROM t WHERE ${where}`, table));
       assert.equal(answer.status, 200, JSON.stringify(answer.body).slice(0, 500));
       assert.equal(Number((answer.body.rows as unknown[][])[0]![0]), rows, where);
-      assert.equal(read.size, files, where);
+      assert.equal([...read].filter((key) => key.endsWith(".parquet")).length, files, where);
+      // A manifest of a day that the filter rules out is not read either.
+      if (where === march(3)) assert.equal(read.size, files + 1);
     }
   });
 

@@ -5,7 +5,9 @@ use std::fmt::Write;
 
 use serde_json::Value;
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
-use wcol_iceberg::{manifests, vector_rows, Column, Deletes, Error, Table, TableFiles};
+use wcol_iceberg::{
+    manifests, vector_rows, Bounds, Column, Deletes, Error, Ranges, Table, TableFiles,
+};
 use wcol_predicate::Predicate;
 
 use crate::plan::iceberg_deletes::position_rows;
@@ -13,7 +15,10 @@ use crate::plan::iceberg_files::without_rows;
 use crate::plan::job::TableLocation;
 use crate::plan::job_plan::{job_sources, take_byte_list, take_bytes, take_u32};
 use crate::plan::physical_plan::no_row_can_pass;
-use crate::plan::query_dispatch::plan_sql;
+use crate::plan::query_dispatch::{footer_columns, parse_sql};
+use crate::plan::sql_parser::{
+    inline, read_filters, subquery, Answer, Ident, Names, Nesting, TableShape,
+};
 
 /// The deleted rows a table may have: the coordinator holds them all, and plans each scan with
 /// those of the row groups it reads.
@@ -58,13 +63,31 @@ pub fn read_table(name: &str, sql: Option<&str>, read: &[&[u8]]) -> WcolResult<T
         return Err("no table metadata".into());
     };
     let table = Table::parse(metadata).map_err(classed)?;
-    let Some(list) = table.manifest_list else {
+    let Some(list) = &table.manifest_list else {
         return Ok(whole(&table.schema, TableFiles::default(), &[]));
     };
     let Some((named, read)) = read.split_first() else {
-        return Ok(TableRead::Next(vec![all_of(list)]));
+        return Ok(TableRead::Next(vec![all_of(list.clone())]));
     };
-    let named = manifests(named).map_err(classed)?;
+    let columns = wcol_iceberg::columns(&table.schema).map_err(classed)?;
+    let reads = sql.map_or_else(Vec::new, |sql| table_filters(name, sql, &columns));
+    let mut tested = Vec::new();
+    (reads.iter()).for_each(|filter| columns_tested(filter, &mut tested));
+    let tested: Vec<&Column> = (tested.iter())
+        .filter_map(|&at| columns.get(at as usize))
+        .collect();
+    let may_hold_rows = |ranges: &Ranges| {
+        let ruled_out = |test: &Predicate| {
+            let column = columns.get(test.column() as usize);
+            column.is_some_and(|column| ranges_rule_out(test, column.id, ranges))
+        };
+        reads.is_empty()
+            || !reads
+                .iter()
+                .all(|filter| no_row_can_pass(filter, &ruled_out))
+    };
+    let mut named = manifests(&table, named, &tested).map_err(classed)?;
+    named.retain(|manifest| manifest.deletes || may_hold_rows(&manifest.ranges));
     if read.is_empty() && !named.is_empty() {
         let manifests = named.into_iter().map(|manifest| all_of(manifest.path));
         return Ok(TableRead::Next(manifests.collect()));
@@ -72,24 +95,10 @@ pub fn read_table(name: &str, sql: Option<&str>, read: &[&[u8]]) -> WcolResult<T
     let Some((manifests, read)) = read.split_at_checked(named.len()) else {
         return Err("a table's manifests were not all read".into());
     };
-    let columns = wcol_iceberg::columns(&table.schema).map_err(classed)?;
-    let filter = sql.map_or_else(Vec::new, |sql| table_filter(name, sql, &columns));
-    let mut tested = Vec::new();
-    columns_tested(&filter, &mut tested);
-    let tested: Vec<&Column> = (tested.iter())
-        .filter_map(|&at| columns.get(at as usize))
-        .collect();
     let mut files = TableFiles::default();
     for (manifest, bytes) in named.iter().zip(manifests) {
-        files.read(manifest, bytes, &tested).map_err(classed)?;
-        files.data.retain(|file| {
-            let range_of = |at: u32| {
-                let id = columns.get(at as usize)?.id;
-                let (_, range) = file.ranges.iter().find(|(column, _)| *column == id)?;
-                Some(*range)
-            };
-            !no_row_can_pass(&filter, &range_of)
-        });
+        (files.read(&table, manifest, bytes, &tested)).map_err(classed)?;
+        files.data.retain(|file| may_hold_rows(&file.ranges));
     }
     // Of files skipped, and of files gone: writers leave their deletes behind.
     let data = &files.data;
@@ -121,14 +130,56 @@ pub fn read_table(name: &str, sql: Option<&str>, read: &[&[u8]]) -> WcolResult<T
     Ok(whole(&table.schema, files, &deleted))
 }
 
-/// What `sql` keeps of the rows of table `name`, of `columns`. Nothing is known (an empty filter) of
-/// a query that waits on another's answer or reads several tables, nor of one that does not plan,
-/// which planning the job then says.
-fn table_filter(name: &str, sql: &str, columns: &[Column]) -> Vec<Predicate> {
-    match plan_sql(sql, &without_rows(columns)) {
-        Ok((logical, _)) if logical.table == name => logical.filter,
-        _ => Vec::new(),
+/// Whether `ranges` say that no row passes `test`, of column `id`.
+fn ranges_rule_out(test: &Predicate, id: i32, ranges: &Ranges) -> bool {
+    let mut of_column = ranges.iter().filter(|(column, _)| *column == id);
+    of_column.any(|(_, bounds)| match bounds {
+        Bounds::Int(least, most) => !test.may_pass_int_range(*least, *most),
+        Bounds::Text(least, most) => !test.may_pass_text_range(least, most),
+    })
+}
+
+/// What `sql` keeps of the rows of table `name`, of `columns`, each time it reads them
+/// ([`read_filters`]): a row that passes none is not needed. Nothing is known (no list) of a
+/// query that does not plan, which planning the job then says.
+fn table_filters(name: &str, sql: &str, columns: &[Column]) -> Vec<Vec<Predicate>> {
+    let footer = without_rows(columns);
+    let columns = footer_columns(&footer, &[]);
+    let shape = TableShape {
+        name,
+        columns: columns.iter().map(|column| column.name).collect(),
+        rows: 0,
+        values: Box::new(|_| None),
+    };
+    let names = Names::default();
+    let Ok(written) = parse_sql(sql, &[shape], &names) else {
+        return Vec::new();
+    };
+    let mut filters = Vec::new();
+    let mut answers: Vec<Answer> = Vec::new();
+    loop {
+        let id = answers.len();
+        let answer = match subquery(&written, id, &answers) {
+            Err(_) => return Vec::new(),
+            Ok(None) => break,
+            // Its readers read what it reads.
+            Ok(Some(nested)) if nested.nesting == Nesting::Merged => Answer::Merged,
+            Ok(Some(nested)) => {
+                filters.extend(read_filters(&nested.query, Ident(name), &columns));
+                match nested.nesting {
+                    Nesting::Table | Nesting::Operand { .. } => Answer::Table(format!("#{id}")),
+                    // It has no answer yet, so what tests its values stays, and does not plan.
+                    Nesting::Listed | Nesting::Value | Nesting::Merged => Answer::Merged,
+                }
+            }
+        };
+        answers.push(answer);
     }
+    match inline(&written, &answers) {
+        Ok((query, _)) => filters.extend(read_filters(&query, Ident(name), &columns)),
+        Err(_) => return Vec::new(),
+    }
+    filters
 }
 
 fn columns_tested(filter: &[Predicate], tested: &mut Vec<u32>) {

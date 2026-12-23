@@ -3,6 +3,7 @@
 use serde_json::Value;
 
 use crate::inflate::{gzipped, inflate};
+use crate::partition::{specs, Spec};
 use crate::Error::{self, Malformed, Unsupported};
 
 /// A table as its metadata file describes it. The file is immutable, so its location pins all of
@@ -14,6 +15,7 @@ pub struct Table {
     /// The current snapshot's manifest list; none for a table without a snapshot, which has no
     /// rows.
     pub manifest_list: Option<String>,
+    pub(crate) specs: Vec<Spec>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -104,6 +106,7 @@ impl Table {
         Ok(Self {
             schema: schema.clone(),
             manifest_list: manifest_list(&json)?,
+            specs: specs(&json),
         })
     }
 }

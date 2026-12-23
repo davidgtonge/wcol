@@ -9,6 +9,7 @@ const RUST = path.join(import.meta.dirname, "../rust");
 
 /** What each crate does here. A crate with no entry stops the build, so none is added unseen. */
 const USES: Readonly<Record<string, string>> = {
+  adler2: "Checks zlib data, for miniz_oxide",
   "cfg-if": "Picks code for each platform, for dlmalloc",
   "compact-parquet-thrift": "Reads Parquet's metadata. Written by WCOL's author",
   cty: "C's types, for mimalloc",
@@ -20,6 +21,7 @@ const USES: Readonly<Record<string, string>> = {
   lz4_flex: "Compresses groups that spill",
   memchr: "Searches text",
   mimalloc: "Allocates memory",
+  miniz_oxide: "Decompresses GZIP pages and Iceberg metadata",
   "regex-automata": "Runs regular expressions",
   "regex-syntax": "Parses regular expressions",
   "rustc-hash": "Hashes the values in a filter's list",

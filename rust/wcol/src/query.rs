@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use wcol_data::catalog::Logical;
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
-use wcol_data::{OwnedColumn, OwnedWcolBatch, RowBatchWcsIngress};
+use wcol_data::{FloatVec, IntVec, OwnedColumn, OwnedWcolBatch, RowBatchWcsIngress};
 use wcol_exec::tasks::finalise::json::{check_time_of_day, Print, ResultColumn};
 use wcol_parquet::Plan;
 use wcol_plan::plan::job::{check_table_names, Job, PlannerHints};
@@ -241,11 +241,11 @@ impl<To: FnMut(Answer) -> WcolResult<()>> Rows<'_, To> {
     fn take(&mut self, frames: &[u8]) -> WcolResult<()> {
         self.frames.feed(frames)?;
         for batch in self.frames.take_batches() {
-            let batch = in_order(batch, &self.ids)?;
-            for (column, (ty, print)) in batch.columns.iter().zip(&self.types) {
-                check(column, *ty, *print)?;
-            }
-            (self.to)(Answer::Rows(batch))?;
+            let Batch { rows, columns } = in_order(batch, &self.ids)?;
+            let columns = (columns.into_iter().zip(&self.types))
+                .map(|(column, (ty, print))| typed(column, *ty, *print))
+                .collect::<WcolResult<_>>()?;
+            (self.to)(Answer::Rows(Batch { rows, columns }))?;
         }
         Ok(())
     }
@@ -265,6 +265,61 @@ impl<To: FnMut(Answer) -> WcolResult<()>> io::Write for Rows<'_, To> {
     }
 }
 
+/// `column`, which its plan prints as `print`, held as `ty` is. A subquery without a row is a
+/// NULL of no type to the plan, which holds an integer beside it as one.
+fn typed(column: OwnedColumn, ty: ResultType, print: Print) -> WcolResult<OwnedColumn> {
+    let past = || WcolError::new(ErrorClass::Refused, PAST);
+    match (column, ty) {
+        (
+            OwnedColumn::I64 {
+                column,
+                values,
+                nulls,
+            },
+            ResultType::Float64,
+        ) => {
+            let values = values.view().iter().map(|value| value as f64);
+            Ok(OwnedColumn::F64 {
+                column,
+                values: FloatVec::F64(values.collect()),
+                nulls,
+            })
+        }
+        (
+            OwnedColumn::I64 {
+                column,
+                values,
+                nulls,
+            },
+            ResultType::Decimal { scale, .. },
+        ) if print == Print::Plain => {
+            let units = 10i64.checked_pow(scale.into()).ok_or_else(past)?;
+            let scaled = |(value, valid): (i64, &u8)| match valid {
+                0 => Ok(0),
+                _ => value.checked_mul(units).ok_or_else(past),
+            };
+            let values = values.view().iter().zip(&nulls).map(scaled);
+            Ok(OwnedColumn::I64 {
+                column,
+                values: IntVec::I64(values.collect::<WcolResult<_>>()?),
+                nulls,
+            })
+        }
+        (OwnedColumn::F64 { nulls, .. }, ResultType::Decimal { .. }) if has_value(&nulls) => {
+            Err(past())
+        }
+        (column, _) => check(&column, ty, print).map(|()| column),
+    }
+}
+
+/// Why a DECIMAL that JSON prints as the double nearest it is no typed value.
+const PAST: &str = "a DECIMAL past 64 bits as a typed value: write CAST(x AS DOUBLE)";
+
+/// Whether a presence vector marks a row that is not NULL.
+fn has_value(nulls: &[u8]) -> bool {
+    nulls.iter().any(|valid| *valid != 0)
+}
+
 /// Refuse the values of a column of `ty`, printed as `print`, that no reader should have to: a
 /// time outside the day, as the JSON does, and, of a type that is not what the plan prints, any
 /// but NULL.
@@ -273,7 +328,7 @@ fn check(column: &OwnedColumn, ty: ResultType, print: Print) -> WcolResult<()> {
     | OwnedColumn::F64 { nulls, .. }
     | OwnedColumn::Utf8 { nulls, .. }
     | OwnedColumn::DictId { nulls, .. }) = column;
-    if ty.print() != print && nulls.iter().any(|valid| *valid != 0) {
+    if ty.print() != print && has_value(nulls) {
         return Err(format!("a column of {ty:?} has values that print as {print:?}").into());
     }
     let (ResultType::Time { unit, .. }, OwnedColumn::I64 { values, .. }) = (ty, column) else {

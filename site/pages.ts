@@ -15,6 +15,7 @@ const NAV = [
   ["/how-it-works/", "How it works"],
   ["/benchmarks/", "Benchmarks"],
   ["/docs/", "Docs"],
+  ["/security/", "Security"],
 ] as const;
 
 type Route = (typeof NAV)[number][0];

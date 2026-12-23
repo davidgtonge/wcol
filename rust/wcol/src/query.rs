@@ -12,7 +12,7 @@ use std::sync::Arc;
 use serde_json::{json, Map, Value};
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_data::{OwnedColumn, OwnedWcolBatch, RowBatchWcsIngress};
-use wcol_exec::tasks::finalise::json::ResultColumn;
+use wcol_exec::tasks::finalise::json::{check_time_of_day, ResultColumn};
 use wcol_exec::transport::stream_pool::MAX_STREAM_INPUT_PORTS;
 use wcol_parquet::Plan;
 use wcol_plan::plan::job_plan::{answer_types, plan_rows, PlanRequest};
@@ -151,11 +151,12 @@ impl Query {
             graph_run(exec, run)
         })?;
         let last = last_graph(steps.last.as_ref().unwrap_or(&job))?;
-        to(Answer::Columns(named(last.columns, types)?))?;
+        to(Answer::Columns(named(last.columns, &types)?))?;
         let mut failed = None;
         let mut rows = Some(Rows {
             frames: RowBatchWcsIngress::new(),
             columns: last.columns.iter().map(|column| column.column).collect(),
+            types,
             to,
             failed: &mut failed,
         });
@@ -185,13 +186,13 @@ fn open_file(path: &Path) -> WcolResult<(File, Arc<Plan>)> {
 }
 
 /// `columns`, each with its type.
-fn named(columns: &[ResultColumn], types: Vec<ResultType>) -> WcolResult<Vec<Column>> {
+fn named(columns: &[ResultColumn], types: &[ResultType]) -> WcolResult<Vec<Column>> {
     if columns.len() != types.len() {
         return Err(format!("{} types for {} columns", types.len(), columns.len()).into());
     }
-    let named = |(column, ty): (&ResultColumn, ResultType)| Column {
+    let named = |(column, ty): (&ResultColumn, &ResultType)| Column {
         name: column.name.clone(),
-        ty,
+        ty: *ty,
     };
     Ok(columns.iter().zip(types).map(named).collect())
 }
@@ -201,6 +202,7 @@ struct Rows<'a, To> {
     frames: RowBatchWcsIngress,
     /// The answer's columns, by the ids their rows carry. One may be there twice.
     columns: Vec<u32>,
+    types: Vec<ResultType>,
     to: To,
     /// Why it took no more, which the run's own error says only in words.
     failed: &'a mut Option<WcolError>,
@@ -210,7 +212,11 @@ impl<To: FnMut(Answer) -> WcolResult<()>> Rows<'_, To> {
     fn take(&mut self, frames: &[u8]) -> WcolResult<()> {
         self.frames.feed(frames)?;
         for batch in self.frames.take_batches() {
-            (self.to)(Answer::Rows(in_order(batch, &self.columns)?))?;
+            let batch = in_order(batch, &self.columns)?;
+            for (column, ty) in batch.columns.iter().zip(&self.types) {
+                check(column, *ty)?;
+            }
+            (self.to)(Answer::Rows(batch))?;
         }
         Ok(())
     }
@@ -228,6 +234,17 @@ impl<To: FnMut(Answer) -> WcolResult<()>> io::Write for Rows<'_, To> {
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
     }
+}
+
+/// Refuse the values that the JSON refuses of a column of `ty`, so that no reader has to.
+fn check(column: &OwnedColumn, ty: ResultType) -> WcolResult<()> {
+    let (ResultType::Time { unit, .. }, OwnedColumn::I64 { values, nulls, .. }) = (ty, column)
+    else {
+        return Ok(());
+    };
+    (values.view().iter().zip(nulls))
+        .filter(|(_, valid)| **valid != 0)
+        .try_for_each(|(value, _)| check_time_of_day(value, unit))
 }
 
 /// `batch`'s columns in the order of `ids`, with their dictionaries' entries in place.

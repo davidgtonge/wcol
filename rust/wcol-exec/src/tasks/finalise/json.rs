@@ -392,11 +392,7 @@ pub fn write_value(out: &mut String, value: Entry<'_>, print: Print) -> WcolResu
             out.push('"');
         }
         (Print::Time { unit, utc }, Entry::Int(value)) => {
-            // DuckDB prints a time past 24:00:00, or before midnight, as garbage.
-            if !(0..=ticks_per_day(unit)).contains(&value) {
-                let why = format!("TIME {value} in {unit} is not a time of day");
-                return Err(WcolError::new(ErrorClass::BadInput, why));
-            }
+            check_time_of_day(value, unit)?;
             out.push('"');
             write_time_of_day(out, value, unit);
             if utc {
@@ -428,6 +424,15 @@ pub fn write_value(out: &mut String, value: Entry<'_>, print: Print) -> WcolResu
         (print, value) => return Err(format!("{value:?} cannot print as {print:?}").into()),
     }
     Ok(())
+}
+
+/// Refuse a TIME past 24:00:00, or before midnight, which DuckDB prints as garbage.
+pub fn check_time_of_day(value: i64, unit: TimeUnit) -> WcolResult<()> {
+    if (0..=ticks_per_day(unit)).contains(&value) {
+        return Ok(());
+    }
+    let why = format!("TIME {value} in {unit} is not a time of day");
+    Err(WcolError::new(ErrorClass::BadInput, why))
 }
 
 /// A day in `unit`.

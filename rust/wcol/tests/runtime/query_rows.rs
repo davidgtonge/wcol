@@ -225,6 +225,30 @@ fn a_reader_that_fails_ends_the_query_with_its_own_error() {
     assert_eq!(ran.unwrap_err(), why);
 }
 
+/// A TIME outside the day ends the query as it ends the JSON, whoever reads the rows.
+#[test]
+fn a_time_outside_the_day_is_refused() {
+    for (file, time) in [
+        (
+            "invalid_time/time_neg.parquet",
+            "TIME -3600000000 in MICROS",
+        ),
+        (
+            "invalid_time/timens_h100.parquet",
+            "TIME 360000000000000 in NANOS",
+        ),
+        ("negative-timetz.parquet", "TIME -13899000 in MILLIS"),
+    ] {
+        let file = format!("tests/fixtures/duckdb/parquet-testing/{file}");
+        let query = open(&file, "SELECT * FROM hits").unwrap();
+        let json = query.json(Executor::Threads(Threads::new(THREADS)));
+        let (json, rows) = (json.err().unwrap(), rows(&query).err().unwrap());
+        assert_eq!([json.class(), rows.class()], [ErrorClass::BadInput; 2]);
+        assert_eq!(rows.as_str(), format!("{time} is not a time of day"));
+        assert!(json.as_str().ends_with(rows.as_str()), "{json}");
+    }
+}
+
 /// A table is all its files, more than there are scans included, up to the most WCOL reads. A
 /// file that is not there is named.
 #[test]

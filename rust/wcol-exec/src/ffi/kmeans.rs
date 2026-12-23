@@ -14,7 +14,7 @@
 use super::memory::{bytes_at, clear_last_error, fail, FfiSymbol};
 use std::cell::RefCell;
 
-use crate::kernels::kmeans::{IterativeKernel, KMeansConfig, KMeansKernel};
+use crate::kernels::kmeans::{standardize, KMeansConfig, KMeansKernel};
 
 use wcol_data::error::{ErrorClass, WcolError};
 
@@ -91,18 +91,7 @@ pub unsafe extern "C" fn wcol_iterative_kmeans_prepare(
         ));
     }
     let (means, scales) = moments.normalization();
-    let normalized: Vec<f32> = sample
-        .chunks_exact(dims)
-        .flat_map(|row| {
-            row.iter().enumerate().map(|(column, value)| {
-                if value.is_nan() || scales[column] == 0.0 {
-                    0.0
-                } else {
-                    ((value - means[column]) / scales[column]) as f32
-                }
-            })
-        })
-        .collect();
+    let normalized = standardize(&sample, &means, &scales);
     let kernel = KMeansKernel {
         config: KMeansConfig {
             clusters: clusters as usize,

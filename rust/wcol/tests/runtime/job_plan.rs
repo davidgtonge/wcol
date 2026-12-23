@@ -692,7 +692,7 @@ fn create_model_plans_its_select_as_a_row_graph() {
 #[cfg(feature = "kmeans")]
 #[test]
 fn resident_graph_retains_rows_and_resumes_through_the_stream_pool() {
-    use wcol_exec::kernels::kmeans::{wire, IterativeKernel, KMeansConfig, KMeansKernel};
+    use wcol_exec::kernels::kmeans::{standardize, wire, KMeansConfig, KMeansKernel};
     use wcol_exec::transport::stream_pool::{StreamPoolSession, STEP_RESIDENT_READY};
     let file = fixture();
     let body = r#"{"sources":{"t":{"key":"http://x/t.parquet"}},"sql":"CREATE MODEL m OPTIONS (model_type='kmeans', num_clusters=2) AS SELECT d, p FROM t WHERE d > 0"}"#;
@@ -750,7 +750,7 @@ fn resident_graph_retains_rows_and_resumes_through_the_stream_pool() {
         },
     };
     let state = kernel
-        .seeded_centroids(&moments.standardize(&sample).unwrap(), 42)
+        .seeded_centroids(&standardize(&sample, &means, &scales), 42)
         .unwrap();
     pool.resident_command(1, &wire::encode_kmeans_normalization(&means, &scales))
         .unwrap();

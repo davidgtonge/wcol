@@ -200,7 +200,7 @@ pub(super) fn nested_mut<'s, 'a>(query: &'s mut Written<'a>) -> Vec<Nested<'s, '
                     found.push((Some(id), query));
                 }
             }
-            for on in &mut join.on {
+            if let Some(on) = &mut join.on {
                 subqueries(on, &mut found);
             }
         }

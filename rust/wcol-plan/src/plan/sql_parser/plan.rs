@@ -112,7 +112,7 @@ fn settled<'a>(mut query: Query<'a>, columns: &[Column<'_>]) -> Query<'a> {
     };
     visit_all(&mut query, &mut settle);
     if let Reads::Join(join) = &mut query.from {
-        for on in &mut join.on {
+        if let Some(on) = &mut join.on {
             visit_mut(on, &mut settle);
         }
     }

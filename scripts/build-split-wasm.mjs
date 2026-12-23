@@ -172,10 +172,14 @@ if (which === "node") {
   //
   // The default's gzip ceiling was raised to 655,000 with the user's approval on 2026-12-23, for
   // scans that stop at a LIMIT and grow their page room: main measured 646,400 on CI before.
+  //
+  // Then the default's were raised to 1,800,000 / 680,000, and zstd's gzip ceiling to 717,000,
+  // with the user's approval on 2026-12-23, for the join task on Workers: measured
+  // 1,788,033 / 674,121, zstd 1,891,430 / 710,665.
   const ceilings = {
-    "": [1_784_000, 655_000],
+    "": [1_800_000, 680_000],
     gzip: [1_829_000, 676_000],
-    zstd: [1_912_000, 690_000],
+    zstd: [1_912_000, 717_000],
     "gzip,zstd": [1_958_000, 719_000],
   };
   const [budget, gzipBudget] = ceilings[codecKey];

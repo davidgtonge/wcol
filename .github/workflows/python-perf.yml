@@ -17,6 +17,7 @@ jobs:
     env:
       CARGO_PROFILE_RELEASE_DEBUG: line-tables-only
       CARGO_PROFILE_RELEASE_STRIP: none
+      RUSTFLAGS: -C force-frame-pointers=yes
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -44,14 +45,16 @@ jobs:
           sudo apt-get update -q >/dev/null; sudo apt-get install -yq linux-tools-common "linux-tools-$(uname -r)" >/dev/null
           sudo sysctl -q kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0
           cat > "$RUNNER_TEMP/load.py" <<'P'
-          import sys, time, wcol
+          import sys, time, wcol, pyarrow
           SQL = "SELECT UserID, EventTime, RegionID, ResolutionWidth FROM hits"
-          for _ in range(4):
+          for _ in range(12):
               t = time.perf_counter()
-              for batch in wcol.query({"hits": sys.argv[1]}, SQL, threads=4): pass
+              for batch in pyarrow.RecordBatchReader.from_stream(wcol.query({"hits": sys.argv[1]}, SQL, threads=int(sys.argv[2]))): pass
               print("take and drop", round((time.perf_counter() - t) * 1e3), "ms")
           P
-          cd "$RUNNER_TEMP"; python load.py data/hits.parquet
-          perf record -q -e cpu-clock -F 1999 --call-graph fp -o perf.data python load.py data/hits.parquet
-          perf report -i perf.data --no-children --stdio -g none --sort tid 2>/dev/null | grep -v '^#' | head -30
-          echo INCLUSIVE; perf report -i perf.data --children --stdio -g none --sort sym 2>/dev/null | grep -v '^#' | grep -E 'wcol|mem|page|madvise|munmap' | head -60
+          cd "$RUNNER_TEMP"
+          for threads in 1 4; do
+            perf record -q -e cpu-clock -F 1999 --call-graph fp -o perf.data python load.py data/hits.parquet $threads
+            perf script -i perf.data --no-inline -F comm,tid,ip,sym 2>/dev/null > stacks.txt
+            echo "THREADS $threads"; python "$GITHUB_WORKSPACE/python/bench/stacks.py" stacks.txt
+          done

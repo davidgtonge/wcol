@@ -1,6 +1,8 @@
 //! Query planning and placement (Rust-owned).
 
 mod column_types;
+#[cfg(feature = "csv")]
+pub mod csv;
 mod derived_keys;
 mod distributed;
 pub mod execution_graph;
@@ -21,6 +23,7 @@ pub mod result;
 mod scans;
 mod sql_parser;
 mod subquery;
+mod table_files;
 mod union_table;
 
 pub use execution_graph::{
@@ -31,8 +34,7 @@ pub use physical_plan::{
     lower_to_physical, CrossSlot, Exchange, HashKeys, KeyHash, Merge, ParquetMetadataCatalog,
     Partitioning, Payload, PhysicalPlannerConfig, ScanPlan, Shape, Sink, Tables, WcolPhysicalPlan,
 };
-pub use query_dispatch::{
-    catalog_from_footers, plan_query_graph, plan_query_job, plan_sql, PlannedQuery,
-};
+pub use query_dispatch::{plan_query_graph, plan_query_job, plan_sql, PlannedQuery};
 #[cfg(feature = "native")]
 pub use sql_parser::ResultType;
+pub use table_files::TableFile;

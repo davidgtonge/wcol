@@ -7,7 +7,7 @@
 use super::{
     cast_to, column_id, expr_to_literal, function, number_text, scaled, Columns, PlanError, Print,
 };
-use crate::plan::sql_parser::{AggFn, BinOp, Expr};
+use crate::plan::sql_parser::{AggFn, BinOp, Expr, Number};
 use wcol_exec::program::compute::CastTo;
 use wcol_predicate::Literal;
 
@@ -101,16 +101,23 @@ impl Columns<'_, '_> {
         let scaled = kinds.iter().any(|(_, kind)| *kind == Scaled);
         // A literal beside a DECIMAL held by its digits is held so too.
         let kinds = kinds.into_iter().filter(|(digits, _)| !(scaled && *digits));
-        kinds.map(|(_, kind)| kind).max().unwrap_or(Integer)
+        match kinds.map(|(_, kind)| kind).max().unwrap_or(Integer) {
+            // Beside one in a double, it is the double nearest it.
+            Decimal if scaled => Nearest,
+            kind => kind,
+        }
     }
 
     /// What `expr` is as a number: of one that is none, [`Integer`].
     pub(super) fn number_kind(&self, expr: &Expr<'_>) -> NumberKind {
         match expr {
-            // DuckDB reads a number with an exponent as a DOUBLE.
-            Expr::Number(text) if text.contains(['e', 'E']) => Double,
-            Expr::Number(text) if held(text) => Decimal,
-            Expr::Number(_) => Nearest,
+            Expr::Number(number) => match number {
+                number if number.is_double() => Double,
+                Number::Written(text) if held(text) => Decimal,
+                Number::Scaled { .. } if number.scaled().is_some() => Scaled,
+                Number::Written(_) | Number::Scaled { .. } => Nearest,
+                Number::Double(_, kind) => *kind,
+            },
             // A literal negated.
             Expr::Binary {
                 op: BinOp::Sub,

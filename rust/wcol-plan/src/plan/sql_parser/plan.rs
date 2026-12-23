@@ -6,7 +6,7 @@ use super::fold;
 use super::inline::has_window;
 use super::lower::same_name;
 use super::walk::{children, visit_all, visit_mut};
-use super::{AggFn, BinOp, Expr, Ident, Query, Reads};
+use super::{AggFn, BinOp, Expr, Ident, Number, Query, Reads};
 use crate::plan::logical::{Body, Limit, WcolLogicalPlan};
 use wcol_aggregate::CountBound;
 use wcol_exec::kernels::compute::{parses, Regex, Replace};
@@ -20,6 +20,7 @@ use wcol_predicate::{CmpOp, Literal, Predicate};
 
 pub use decimal::NumberKind;
 use wcol_data::catalog::{ColumnKind, TimeUnit};
+use wcol_data::date::days_from_text;
 
 mod case;
 mod compare;
@@ -495,9 +496,7 @@ pub(super) fn output_name(expr: &Expr<'_>) -> String {
         Expr::Ident(Ident(name)) => name.to_string(),
         Expr::Qualified { table, column } => format!("{}.{}", table.0, column.0),
         Expr::Int(value) => value.to_string(),
-        Expr::Number(text) => text
-            .parse::<f64>()
-            .map_or(text.to_string(), |v| v.to_string()),
+        Expr::Number(number) => number.double().unwrap_or_default().to_string(),
         Expr::Str(value) => format!("'{value}'"),
         Expr::Agg {
             func: AggFn::Count,
@@ -630,9 +629,13 @@ impl<'q, 'a> Columns<'q, 'a> {
 
     /// The column `expr` is: a table column, or the column computing it, added if new.
     fn resolve(&mut self, expr: &Expr<'_>) -> Result<u32, PlanError> {
+        if let Expr::Number(number @ Number::Scaled { .. }) = expr {
+            let (units, scale) = number.scaled().ok_or(scaled::PAST)?;
+            return self.add_scaled(ColumnExpr::Constant(Value::Int(units)), Some(scale));
+        }
         // A negated literal is the literal: `-1` is no arithmetic on a constant column. A
-        // float is DuckDB's DOUBLE, as a subquery's float answer is; DuckDB reads one written
-        // with a point as a DECIMAL, which agrees with it to about 15 digits.
+        // float is DuckDB's DOUBLE; DuckDB reads one written with a point as a DECIMAL, which
+        // agrees with it to about 15 digits.
         match (expr, expr_to_literal(expr)) {
             (Expr::Binary { .. }, Some(Literal::Int(value))) => {
                 return self.resolve(&Expr::Int(value))
@@ -658,8 +661,9 @@ impl<'q, 'a> Columns<'q, 'a> {
                     BinOp::Rem => ArithOp::Rem,
                     BinOp::Concat => return self.concat(expr),
                 };
-                if op == ArithOp::Rem {
-                    self.jumping([&**left, &**right])?;
+                if op == ArithOp::Rem && self.jumping([&**left, &**right])? == NumberKind::Decimal {
+                    // By 0 it is NULL, of a DECIMAL held in a double too, not the double's NaN.
+                    return self.arithmetic(op, left, &null_if(right, &Expr::Int(0)));
                 }
                 return self.arithmetic(op, left, right);
             }
@@ -1092,7 +1096,7 @@ fn column_id(expr: &Expr<'_>, columns: &[Column<'_>]) -> Result<u32, PlanError> 
 pub(super) fn expr_to_literal(expr: &Expr<'_>) -> Option<Literal> {
     match expr {
         Expr::Int(value) => Some(Literal::Int(*value)),
-        Expr::Number(text) => text.parse().ok().map(Literal::float),
+        Expr::Number(number) => number.double().map(Literal::float),
         Expr::Str(value) => Some(Literal::Text(value.to_string())),
         Expr::Binary {
             op: BinOp::Sub,
@@ -1100,8 +1104,11 @@ pub(super) fn expr_to_literal(expr: &Expr<'_>) -> Option<Literal> {
             right,
         } => match (left.as_ref(), right.as_ref()) {
             (Expr::Int(0), Expr::Int(value)) => value.checked_neg().map(Literal::Int),
-            (Expr::Int(0), Expr::Number(text)) => {
-                text.parse::<f64>().ok().map(|v| Literal::float(-v))
+            // A subquery's DECIMAL negated is a DECIMAL's arithmetic.
+            (Expr::Int(0), Expr::Number(number)) if !matches!(number, Number::Scaled { .. }) => {
+                // Only a DOUBLE's zero has a sign.
+                let zero = if number.is_double() { -0.0 } else { 0.0 };
+                number.double().map(|value| Literal::float(zero - value))
             }
             _ => None,
         },
@@ -1334,6 +1341,11 @@ fn group_operand(
         (cols.find(expr)).and_then(|id| groups.agg.group_by.iter().position(|&k| k == id))
     {
         return Ok(Operand::Key(key as u32));
+    }
+    if let Expr::Number(number) = expr {
+        if let Some((units, scale)) = number.scaled() {
+            return Ok(groups.add(GroupValue::Constant(units), Held::Decimal(scale)));
+        }
     }
     match expr_to_literal(expr) {
         Some(Literal::Int(value)) => return Ok(Operand::Int(value)),
@@ -1836,7 +1848,7 @@ fn literal_for_column(
             if float_text_literal(text).is_some() {
                 return Ok(value);
             }
-            date_days(text)
+            days_from_text(text.as_bytes())
                 .map(Literal::Int)
                 .ok_or(PlanError::TextForNumber)
         }
@@ -1892,7 +1904,7 @@ fn column_literal(
             }
             let days = match date {
                 Some(days) => Some(days),
-                None => date_days(text(EXPECTED)?),
+                None => days_from_text(text(EXPECTED)?.as_bytes()),
             };
             typed(days.map(Exact::integer), 0, EXPECTED)
         }
@@ -2050,7 +2062,7 @@ impl Exact {
 pub(super) fn exact_number(value: &Expr<'_>) -> Option<Exact> {
     match value {
         Expr::Int(value) => Some(Exact::integer(*value)),
-        Expr::Number(text) => number_text(text),
+        Expr::Number(number) => exact(*number),
         Expr::Binary { op, left, right } => {
             let (left, right) = (exact_number(left)?, exact_number(right)?);
             let frac = left.frac.max(right.frac);
@@ -2072,6 +2084,22 @@ pub(super) fn exact_number(value: &Expr<'_>) -> Option<Exact> {
             })
         }
         _ => None,
+    }
+}
+
+/// `number` by its digits, a double's as few as tell it from the next.
+fn exact(number: Number<'_>) -> Option<Exact> {
+    match number {
+        Number::Written(text) => number_text(text),
+        Number::Scaled { units, scale } => Some(Exact {
+            digits: units,
+            frac: scale.into(),
+        }),
+        Number::Double(value, _) => {
+            let Exact { digits, frac } = number_text(&format!("{:e}", value.abs()))?;
+            let digits = if value < 0.0 { -digits } else { digits };
+            Some(Exact { digits, frac })
+        }
     }
 }
 
@@ -2135,7 +2163,7 @@ fn time_of_day(text: &str) -> Option<Exact> {
 /// fraction of a second. An instant's (`utc`) may end in its offset from UTC, `Z` or
 /// `±HH[:MM]`; without one it is UTC.
 pub(super) fn timestamp(text: &str, utc: bool) -> Option<Exact> {
-    let days = date_days(text.get(..10)?)?;
+    let days = days_from_text(text.as_bytes().get(..10)?)?;
     let seconds = i128::from(days) * 86_400;
     let Some(rest) = text.get(10..).filter(|rest| !rest.is_empty()) else {
         return Some(Exact {
@@ -2167,33 +2195,6 @@ pub(super) fn timestamp(text: &str, utc: bool) -> Option<Exact> {
         digits: (seconds - offset) * unit + time.digits,
         frac: time.frac,
     })
-}
-
-/// Days since 1970-01-01 for an ISO `YYYY-MM-DD` date.
-pub(in crate::plan) fn date_days(text: &str) -> Option<i64> {
-    let bytes = text.as_bytes();
-    if bytes.len() != 10 || bytes[4] != b'-' || bytes[7] != b'-' {
-        return None;
-    }
-    let digits = |range: std::ops::Range<usize>| -> Option<i64> {
-        let part = text.get(range)?;
-        part.bytes()
-            .all(|b| b.is_ascii_digit())
-            .then(|| part.parse().ok())?
-    };
-    let (year, month, day) = (digits(0..4)?, digits(5..7)?, digits(8..10)?);
-    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
-    let month_days = match month {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 if leap => 29,
-        2 => 28,
-        _ => return None,
-    };
-    if !(1..=month_days).contains(&day) {
-        return None;
-    }
-    Some(wcol_data::date::days_from_civil(year, month, day))
 }
 
 #[cfg(test)]
@@ -2948,12 +2949,6 @@ mod tests {
 
     #[test]
     fn date_literals_become_days_for_numeric_columns() {
-        assert_eq!(date_days("1970-01-01"), Some(0));
-        assert_eq!(date_days("2013-07-01"), Some(15_887));
-        assert_eq!(date_days("2000-02-29"), Some(11_016));
-        assert_eq!(date_days("1969-12-31"), Some(-1));
-        assert_eq!(date_days("2013-02-29"), None);
-        assert_eq!(date_days("2013-7-1"), None);
         let plan = plan(
             "SELECT COUNT(*) FROM hits WHERE CounterID >= '2013-07-01' AND URL = '2013-07-01'",
         )

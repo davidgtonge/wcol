@@ -19,6 +19,7 @@ use wcol::run_native::{check_budget, Executor, Order, Source, Threads};
 use wcol_parquet::Plan;
 use wcol_plan::plan::job::PlannerHints;
 use wcol_plan::plan::job_plan::{JobPlan, PlanRequest};
+use wcol_plan::plan::TableFile;
 
 /// Rows an answer may hold, so no answer is cut short.
 const ROW_CAP: u32 = 100_000;
@@ -40,7 +41,7 @@ fn request(sql: &str, footer: &Arc<Plan>) -> PlanRequest {
             ROW_CAP,
             PlannerHints::native(None),
         ),
-        footers: vec![footer.clone()],
+        files: vec![TableFile::Parquet(footer.clone())],
         min_bytes_per_node: None,
         hash_reducers: None,
     }

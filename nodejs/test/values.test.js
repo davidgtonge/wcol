@@ -1,6 +1,8 @@
 // What each type is in JavaScript, in both forms, and that it follows from the type alone.
 
 import assert from 'node:assert/strict';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { query } from '../index.js';
@@ -174,6 +176,22 @@ test('a file may be told which integers are dates', async () => {
   assert.match(row[0], /^2013-07-\d\d$/);
   assert.match(row[1], /^2013-07-\d\d \d\d:\d\d:\d\d$/);
   assert.deepStrictEqual(named, ['date', 'timestamp']);
+});
+
+test('a CSV file is a table, and may be told which columns are text', async () => {
+  const folder = await mkdtemp(join(tmpdir(), 'wcol-csv-'));
+  try {
+    const files = join(folder, 't.csv');
+    await writeFile(files, 'id,code,day,price\n1,10,2020-01-02,1.5\n2,20,,-3\n');
+    const all = 'SELECT * FROM t ORDER BY id';
+    const second = { id: 2n, code: 20n, day: null, price: -3 };
+    assert.deepStrictEqual((await query({ t: files }, all).all())[1], second);
+    const tables = { t: { files, types: { code: /** @type {const} */ ('VARCHAR') } } };
+    const first = { id: 1n, code: '10', day: '2020-01-02', price: 1.5 };
+    assert.deepStrictEqual((await query(tables, all).all())[0], first);
+  } finally {
+    await rm(folder, { recursive: true });
+  }
 });
 
 test('columns of one name are kept apart, and any name is a property', async () => {

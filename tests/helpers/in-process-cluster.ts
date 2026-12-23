@@ -34,10 +34,10 @@ export function installWorkerWasm(): void {
 export const SOURCE = "t.parquet";
 
 /** A Parquet file of `select`'s rows, in many small row groups so each scan makes many reads. */
-export async function parquetOf(select: string, dir: string): Promise<Uint8Array> {
+export async function parquetOf(select: string, dir: string, codec = "SNAPPY"): Promise<Uint8Array> {
   const file = path.join(dir, SOURCE);
   const duck = await (await DuckDBInstance.create(":memory:")).connect();
-  await duck.run(`COPY (${select}) TO '${file}' (FORMAT PARQUET, ROW_GROUP_SIZE 2048)`);
+  await duck.run(`COPY (${select}) TO '${file}' (FORMAT PARQUET, COMPRESSION ${codec}, ROW_GROUP_SIZE 2048)`);
   return new Uint8Array(fs.readFileSync(file));
 }
 

@@ -10,6 +10,6 @@
     "lib": ["es2023"],
     "types": ["node"]
   },
-  "include": ["*.js", "index.d.ts", "test/types.ts"],
+  "include": ["*.js", "examples/*.js", "index.d.ts", "test/types.ts"],
   "exclude": ["pack.js"]
 }

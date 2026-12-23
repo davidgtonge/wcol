@@ -5,15 +5,16 @@
 //! DOUBLE, a DECIMAL is the double nearest it. A row's result past 64 bits, or a group's past
 //! 128, fails the query.
 
-use super::{exact_number, fold, group_operand, Columns, OutputSource, PlanError, TYPED};
+use super::{exact_number, group_operand, Columns, OutputSource, PlanError, TYPED};
 use crate::plan::logical::Aggregate;
-use crate::plan::sql_parser::Expr;
+use crate::plan::sql_parser::{Expr, Number};
 use wcol_data::catalog::ColumnKind;
 use wcol_exec::program::compute::{ArithOp, CastTo, ColumnExpr, Type, Value};
 use wcol_exec::program::types::{AggExpr, AggKind, Apply, GroupValue, Operand, ValueOp};
 use wcol_exec::tasks::finalise::json::Print;
+use wcol_predicate::CmpOp;
 
-const PAST: PlanError =
+pub(super) const PAST: PlanError =
     PlanError::Unsupported("a DECIMAL of more than 18 digits after its point, or past 64 bits");
 
 /// Why a DECIMAL is not rounded: no kernel rounds an integer by its digits.
@@ -28,15 +29,25 @@ fn units(scale: u8) -> Result<i64, PlanError> {
     10i64.checked_pow(scale.into()).ok_or(PAST)
 }
 
-/// `expr` as DuckDB reads a number beside a DECIMAL, its units and their scale: an integer or a
-/// number written with a point, or arithmetic of them; not one with an exponent, a DOUBLE.
+/// `expr` as DuckDB reads a number the query writes beside a DECIMAL, its units and their scale:
+/// an integer or a number with a point, or arithmetic of them; not one with an exponent, a
+/// DOUBLE. What a subquery gave is held as it was computed.
 pub(in crate::plan::sql_parser) fn literal(expr: &Expr<'_>) -> Option<(i64, u8)> {
-    if fold::is_double(expr) {
+    if !is_written(expr) {
         return None;
     }
     let exact = exact_number(expr)?;
     let scale = u8::try_from(exact.frac).ok().filter(|&s| s <= MAX_SCALE)?;
     Some((i64::try_from(exact.digits).ok()?, scale))
+}
+
+fn is_written(expr: &Expr<'_>) -> bool {
+    match expr {
+        Expr::Int(_) => true,
+        Expr::Number(number) => matches!(number, Number::Written(_)) && !number.is_double(),
+        Expr::Binary { left, right, .. } => is_written(left) && is_written(right),
+        _ => false,
+    }
 }
 
 /// The scale of a result of `op` on DECIMALs of `scales`, and the scale each is brought to first.
@@ -136,9 +147,16 @@ impl Columns<'_, '_> {
         // A literal is a column of what it is beside, so it is resolved last.
         let mut ids = Vec::with_capacity(exprs.len());
         for expr in exprs {
-            ids.push(match literal(expr) {
-                Some(_) => None,
-                None => Some(resolve(self, expr)?),
+            ids.push(match (literal(expr), expr) {
+                (Some(_), _) => None,
+                // A subquery's SUM past 64 bits: the double nearest it.
+                (None, Expr::Number(number @ Number::Scaled { .. }))
+                    if number.scaled().is_none() =>
+                {
+                    let value = number.double().ok_or(PAST)?;
+                    Some(self.add(ColumnExpr::Constant(Value::Float(value.to_bits())))?)
+                }
+                (None, _) => Some(resolve(self, expr)?),
             });
         }
         let decimal = ids.iter().flatten().any(|&id| self.scale(id).is_some());
@@ -442,10 +460,16 @@ impl Groups {
             Held::Float => None,
         };
         let (false, [Some(a), Some(b)]) = (op == ValueOp::Div, both.map(scale)) else {
-            let left = self.float(left, both[0])?;
+            let first = self.float(left, both[0])?;
             let right = self.float(right, both[1])?;
-            let held = Held::result(op, [Held::Float; 2]);
-            return Ok(self.apply(op, left, right, held));
+            let result = self.apply(op, first, right, Held::result(op, [Held::Float; 2]));
+            let (ValueOp::NullIf, Held::Decimal(_)) = (op, both[0]) else {
+                return Ok(result);
+            };
+            // The DECIMAL by its digits, times 1, or NULL where the double beside it is equal.
+            let same = ValueOp::Compare(CmpOp::Eq);
+            let kept = self.apply(same, result, result, Held::Int);
+            return Ok(self.apply(ValueOp::Mul, left, kept, both[0]));
         };
         let (scale, [to_a, to_b]) = result_scale(op == ValueOp::Mul, [a, b])?;
         let left = self.rescaled(left, a, to_a)?;

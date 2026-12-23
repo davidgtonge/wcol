@@ -406,7 +406,13 @@ pub fn schema(
             }?;
             Ok(AggSpec {
                 kind: kind_tag(agg.kind),
-                column: agg.column.unwrap_or(u32::MAX),
+                // Frames do not say which column a COUNT counts, and no reader compares it: a
+                // scan pads its partials to another reducer's distinct count with a COUNT of an
+                // always-NULL column, and both are a number of rows of the group.
+                column: match kind {
+                    Agg::Count => u32::MAX,
+                    _ => agg.column.unwrap_or(u32::MAX),
+                },
                 agg: kind,
             })
         })

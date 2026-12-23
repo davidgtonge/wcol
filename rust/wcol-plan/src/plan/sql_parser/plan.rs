@@ -234,23 +234,19 @@ pub fn plan_lowered_join<'a>(
         Some(having) => {
             let (mut bounded, mut aggregates, mut bound) =
                 (cols.clone(), agg.aggregates.clone(), None);
-            // A COUNT(DISTINCT)'s groups fold only as they are output, where no bound on their
-            // counts applies: HAVING keeps them by its truth.
-            let distinct = (agg.aggregates.iter()).any(|a| a.kind == AggKind::CountDistinct);
-            let bounded_count = match distinct {
-                true => Err(PlanError::Unsupported("HAVING beside a COUNT(DISTINCT)")),
-                false => count_bound(having, &mut bounded, &mut aggregates, &mut bound),
-            };
-            match bounded_count {
+            match count_bound(having, &mut bounded, &mut aggregates, &mut bound) {
                 Ok(()) => (cols, agg.aggregates, agg.having) = (bounded, aggregates, bound),
-                // Any other HAVING keeps a group by its truth, once the group's values are final.
-                Err(PlanError::Unsupported(_)) => {
-                    agg.keep = match group_operand(having, &mut cols, &mut agg)? {
-                        Operand::Computed(at) => Some(at),
-                        _ => return Err(PlanError::Unsupported("HAVING is not a comparison")),
-                    };
-                }
+                Err(PlanError::Unsupported(_)) => {}
                 Err(other) => return Err(other),
+            }
+            // Any other HAVING keeps a group by its truth, once the group's values are final. So
+            // does one beside a COUNT(DISTINCT), whose partials are pairs that no bound applies to.
+            let distinct = (agg.aggregates.iter()).any(|a| a.kind == AggKind::CountDistinct);
+            if agg.having.is_none() || distinct {
+                agg.keep = match group_operand(having, &mut cols, &mut agg)? {
+                    Operand::Computed(at) => Some(at),
+                    _ => return Err(PlanError::Unsupported("HAVING is not a comparison")),
+                };
             }
         }
     }

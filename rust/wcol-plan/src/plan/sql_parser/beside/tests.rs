@@ -113,10 +113,39 @@ fn a_set_too_large_to_list_is_joined() {
         assert_eq!(set_joined(&read, 0), Some(expected.clone()), "{listed}");
         assert_eq!(excluded(&expected, 0), listed.contains("NOT IN"));
     }
-    for elsewhere in [
-        format!("SELECT k FROM t WHERE a = 1 OR u IN ({set})"),
-        format!("SELECT CASE WHEN u IN ({set}) THEN 1 END FROM t"),
+}
+
+/// A test in a condition that is no conjunct asks whether a LEFT JOIN found the value, once.
+#[test]
+fn a_set_tested_within_a_condition_is_left_joined() {
+    let rows = "SELECT u AS w FROM t GROUP BY u HAVING COUNT(*) > 1";
+    let on = format!("LEFT JOIN ({rows}) AS \"#s\" (\"#v\") ON u = \"#s\".\"#v\"");
+    for (listed, expected) in [
+        (
+            format!("SELECT SUM(CASE WHEN u IN ({rows}) AND a = 1 THEN 1 ELSE 0 END) AS n FROM t"),
+            format!("SELECT SUM(CASE WHEN \"#s\".\"#v\" IS NOT NULL AND a = 1 THEN 1 ELSE 0 END) AS n FROM t t {on}"),
+        ),
+        (
+            format!("SELECT k FROM t o WHERE a = 1 OR u IN ({rows})"),
+            format!("SELECT k FROM t o {on} WHERE a = 1 OR \"#s\".\"#v\" IS NOT NULL"),
+        ),
+        (
+            format!("SELECT CASE WHEN u NOT IN ({rows}) THEN 1 END AS n FROM t"),
+            format!("SELECT CASE WHEN u IS NOT NULL AND \"#s\".\"#v\" IS NULL THEN 1 END AS n FROM t t {on}"),
+        ),
     ] {
-        assert_eq!(set_joined(&unnested(&elsewhere).expect("parses"), 0), None);
+        let expected = unnested(&expected).expect("parses");
+        let read = unnested(&listed).expect("parses");
+        assert_eq!(set_joined(&read, 0), Some(expected.clone()), "{listed}");
+        assert_eq!(excluded(&expected, 0), listed.contains("NOT IN"));
+    }
+    for elsewhere in [
+        "SELECT CASE WHEN NOT (u IN (SELECT u FROM t)) THEN 1 END AS n FROM t",
+        "SELECT CASE WHEN u IN (SELECT u FROM t GROUP BY u, k) THEN 1 END AS n FROM t",
+        "SELECT CASE WHEN u IN (SELECT u FROM t LIMIT 9) THEN 1 END AS n FROM t",
+        "SELECT CASE WHEN o.u IN (SELECT u FROM t) THEN 1 END AS n FROM t o JOIN t p ON o.k = p.k",
+    ] {
+        let read = unnested(elsewhere).expect("parses");
+        assert_eq!(set_joined(&read, 0), None, "{elsewhere}");
     }
 }

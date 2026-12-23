@@ -36,6 +36,8 @@ pub enum Value {
         negative: bool,
     },
     Text(String),
+    /// A day, as `YYYY-MM-DD`.
+    Date(String),
     Null,
 }
 
@@ -59,6 +61,10 @@ impl Value {
                 },
             },
             Self::Text(text) => Expr::Str(Cow::Borrowed(text)),
+            Self::Date(day) => Expr::Cast {
+                expr: Box::new(Expr::Str(Cow::Borrowed(day))),
+                to: Ident("date"),
+            },
             Self::Null => Expr::Null,
         }
     }
@@ -303,7 +309,7 @@ fn inline_in<'s, 'a>(
     let read = Read::Join {
         sides: &sides,
         kind: join.kind,
-        on: &join.on,
+        on: join.on.as_ref(),
     };
     lower(query, &read, answers)
 }

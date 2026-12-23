@@ -11,7 +11,7 @@ use super::scalar::{Lookup, FIRST_GROUPS};
 use super::unnest::{
     correlate, derived, nests, outer_column, reads, resolve, source_name, Correlated, Ctes,
 };
-use super::walk::{nested, nested_mut, visit_mut};
+use super::walk::{children, exprs, nested, nested_mut, visit_all, visit_mut};
 use super::{
     Expr, Ident, Join, JoinKind, Joined, Names, PlanError, SelectItem, Source, Subquery, Written,
 };
@@ -136,9 +136,10 @@ pub(super) fn exists_join<'a>(query: &mut Written<'a>, names: &'a Names) -> Resu
     Ok(())
 }
 
-/// `query`, or the query in it, whose WHERE has a conjunct `x [NOT] IN` nested query `id`, as its
-/// SEMI JOIN, or ANTI JOIN, with that query's distinct values: for a set too large to list, and so
-/// not empty. `None` where it is read in no such place. A set that NOT IN tests must turn out to
+/// `query`, or the query in it that tests `x [NOT] IN` nested query `id`, joined to that query's
+/// distinct values instead: for a set too large to list, and so not empty. A conjunct of WHERE is
+/// a SEMI JOIN, or ANTI JOIN; a test elsewhere in a condition, whether a LEFT JOIN found `x`
+/// ([`mark`]). `None` where it is read in no such place. A set that NOT IN tests must turn out to
 /// have no NULL ([`excluded`]), where it would hold of no row.
 pub fn set_joined<'a>(query: &Written<'a>, id: usize) -> Option<Written<'a>> {
     let mut query = query.clone();
@@ -146,13 +147,19 @@ pub fn set_joined<'a>(query: &Written<'a>, id: usize) -> Option<Written<'a>> {
 }
 
 /// Whether nested query `id` is a set that `query`, or a query in it, tests by NOT IN and reads by
-/// an ANTI JOIN ([`set_joined`]).
+/// a join ([`set_joined`]).
 pub fn excluded(query: &Written<'_>, id: usize) -> bool {
+    let missed = Expr::IsNull {
+        left: Box::new(value()),
+        negated: false,
+    };
     let set = match &query.from.source {
-        Source::Join(join) if join.kind == JoinKind::Anti => match &join.right.source {
+        Source::Join(join) => match &join.right.source {
             Source::Nested {
                 id: own, columns, ..
-            } => *own == id && *columns == [VALUE],
+            } if *own == id && *columns == [VALUE] => {
+                join.kind == JoinKind::Anti || exprs(query).into_iter().any(|e| holds(e, &missed))
+            }
             _ => false,
         },
         _ => false,
@@ -160,11 +167,22 @@ pub fn excluded(query: &Written<'_>, id: usize) -> bool {
     set || nested(query).into_iter().any(|nested| excluded(nested, id))
 }
 
+/// Whether `expr` is `part` or has it in it.
+fn holds<'a>(expr: &Expr<'a>, part: &Expr<'a>) -> bool {
+    expr == part || children(expr).into_iter().any(|child| holds(child, part))
+}
+
+/// A set's value, as the join with it reads it.
+fn value<'a>() -> Expr<'a> {
+    Expr::Qualified {
+        table: BESIDE,
+        column: VALUE,
+    }
+}
+
 /// [`set_joined`], in place, the query half rewritten where it is not.
 fn join_set(query: &mut Written<'_>, id: usize) -> Option<()> {
-    let all = query.where_.clone().map_or_else(Vec::new, conjuncts);
-    let found = |(at, conjunct)| Some((at, listed(conjunct, id)?));
-    let Some((at, (left, set, kind))) = all.iter().enumerate().find_map(found) else {
+    let Some((kind, left, mut rows)) = take_conjunct(query, id).or_else(|| mark(query, id)) else {
         let mut nested = nested_mut(query).into_iter();
         return nested.find_map(|(_, nested)| join_set(nested, id));
     };
@@ -172,34 +190,94 @@ fn join_set(query: &mut Written<'_>, id: usize) -> Option<()> {
         return None;
     }
     let outer = query.alias.or(source_name(&query.from.source));
-    let mut rest = all.clone();
-    // NOT IN holds of no NULL; `x IS NULL OR x NOT IN (...)`, as an ANTI JOIN, of each.
-    if matches!(rest.remove(at), Expr::InQuery { negated: true, .. }) {
-        rest.push(Expr::IsNull {
-            left: Box::new(left.clone()),
-            negated: true,
-        });
-    }
-    let mut rows = set.clone();
     if !grouped(&rows) && rows.limit.is_none() && rows.offset.is_none() {
         (rows.distinct, rows.order_by) = (true, Vec::new());
     }
+    // A LEFT JOIN gives a row again for each it finds.
+    let once = rows.distinct || matches!(&rows.group_by[..], [key] if *key == rows.select[0].expr);
+    if kind == JoinKind::Left && !once {
+        return None;
+    }
     let on = Expr::Compare {
         op: CmpOp::Eq,
-        left: Box::new(left.clone()),
-        right: Box::new(Expr::Qualified {
-            table: BESIDE,
-            column: VALUE,
-        }),
+        left: Box::new(left),
+        right: Box::new(value()),
     };
     let source = Source::Nested {
         id,
         query: Box::new(rows),
         columns: vec![VALUE],
     };
-    query.where_ = conjunction(rest);
     joined(query, outer.unwrap_or(READ), kind, source, vec![on]);
     Some(())
+}
+
+/// Takes from `query`'s WHERE the conjunct that tests `x [NOT] IN` nested query `id`: the join it
+/// is, `x`, and the set.
+fn take_conjunct<'a>(
+    query: &mut Written<'a>,
+    id: usize,
+) -> Option<(JoinKind, Expr<'a>, Written<'a>)> {
+    let mut all = query.where_.clone().map_or_else(Vec::new, conjuncts);
+    let found = |(at, conjunct)| Some((at, listed(conjunct, id)?));
+    let (at, (left, set, kind)) = all.iter().enumerate().find_map(found)?;
+    let (left, set) = (left.clone(), set.clone());
+    // NOT IN holds of no NULL; `x IS NULL OR x NOT IN (...)`, as an ANTI JOIN, of each.
+    if matches!(all.remove(at), Expr::InQuery { negated: true, .. }) {
+        all.push(not_null(left.clone()));
+    }
+    query.where_ = conjunction(all);
+    Some((kind, left, set))
+}
+
+/// Puts in place of `x [NOT] IN` nested query `id`, in a condition of `query`'s, whether a LEFT
+/// JOIN with the set found `x`: that join, `x`, and the set. Conditions are WHERE's and a CASE's
+/// WHENs, which take NULL as false, so that only where the test is true matters.
+fn mark<'a>(query: &mut Written<'a>, id: usize) -> Option<(JoinKind, Expr<'a>, Written<'a>)> {
+    let mut found = (query.where_.as_mut()).and_then(|condition| mark_in(condition, id));
+    visit_all(query, &mut |expr| {
+        if let (None, Expr::Case { branches, .. }) = (&found, expr) {
+            found = (branches.iter_mut()).find_map(|(when, _)| mark_in(when, id));
+        }
+        found.is_none()
+    });
+    found.map(|(left, set)| (JoinKind::Left, left, set))
+}
+
+/// [`mark`], of one condition: `x` and the set.
+fn mark_in<'a>(condition: &mut Expr<'a>, id: usize) -> Option<(Expr<'a>, Written<'a>)> {
+    match condition {
+        Expr::And(left, right) | Expr::Or(left, right) => {
+            mark_in(left, id).or_else(|| mark_in(right, id))
+        }
+        Expr::InQuery {
+            left,
+            query,
+            negated,
+        } if query.id == id => {
+            let (left, set) = ((**left).clone(), (*query.query).clone());
+            *condition = match negated {
+                false => not_null(value()),
+                true => Expr::And(
+                    Box::new(not_null(left.clone())),
+                    Box::new(Expr::IsNull {
+                        left: Box::new(value()),
+                        negated: false,
+                    }),
+                ),
+            };
+            Some((left, set))
+        }
+        _ => None,
+    }
+}
+
+/// `expr IS NOT NULL`.
+fn not_null(expr: Expr<'_>) -> Expr<'_> {
+    Expr::IsNull {
+        left: Box::new(expr),
+        negated: true,
+    }
 }
 
 /// What `conjunct` tests by IN of nested query `id`, that query, and the join it is.
@@ -281,9 +359,6 @@ fn joined<'a>(
     rows: Source<'a>,
     on: Vec<Expr<'a>>,
 ) {
-    let Some(on) = conjunction(on) else {
-        return;
-    };
     let source = std::mem::replace(&mut query.from.source, Source::OneRow);
     let side = |source, alias| Joined {
         source,
@@ -293,7 +368,7 @@ fn joined<'a>(
         kind,
         left: side(source, outer),
         right: side(rows, BESIDE),
-        on,
+        on: conjunction(on),
     }));
     query.alias = None;
 }

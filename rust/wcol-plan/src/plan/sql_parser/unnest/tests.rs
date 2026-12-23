@@ -1,9 +1,17 @@
-use super::super::{parse_query, unnest, Expr, Ident, PlanError, SetOpKind, Source, Written};
+use super::super::plan::output_name;
+use super::super::{
+    parse_query, unnest, Expr, Ident, PlanError, SelectItem, SetOpKind, Source, Written,
+};
 
-/// `sql` parsed and rewritten.
+/// `sql` parsed and rewritten, no name a rewrite makes up among its result's columns.
 pub fn unnested(sql: &str) -> Result<Written<'_>, PlanError> {
     let names = Box::leak(Box::default());
-    unnest(parse_query(sql).expect("parses"), names)
+    let query = unnest(parse_query(sql).expect("parses"), names)?;
+    for SelectItem { expr, alias } in &query.select {
+        let name = alias.map_or_else(|| output_name(expr), |alias| alias.0.to_string());
+        assert!(!name.contains('#'), "{sql}: a column named {name}");
+    }
+    Ok(query)
 }
 
 /// Whether `sql` rewrites to what `expected` parses to, its nested queries numbered alike.
@@ -205,6 +213,7 @@ fn a_left_join_gives_what_is_null_where_the_right_side_is_absent() {
         )
     };
     assert!(fuses(&read("l.k, r.s, COALESCE(s, 0) AS o")));
+    assert!(fuses(&read("l.k + 1, COALESCE(r.s, 0)")));
     // A key is the left side's; a count of no row is 0, and so is this COALESCE: a hash join
     // gives them.
     for column in [
@@ -333,8 +342,8 @@ fn rewrites_a_join_to_a_query_of_one_key_as_in() {
              h.b, d.u"
         ),
         &format!(
-            "{with} SELECT h.b AS b, h.k AS u, COUNT(*) FROM t h WHERE h.k IN (SELECT u FROM d) \
-             AND h.c = 0 GROUP BY h.b, h.k"
+            "{with} SELECT h.b AS b, h.k AS u, COUNT(*) AS \"count_star()\" FROM t h WHERE h.k IN \
+             (SELECT u FROM d) AND h.c = 0 GROUP BY h.b, h.k"
         ),
     );
 }
@@ -555,7 +564,7 @@ fn a_constant_beside_aggregates_alone_is_selected_from_their_group() {
 }
 
 /// A JOIN that is a side of another is nested as that side, selecting each column the rest reads
-/// of its tables once, the SELECT list keeping its names; so inward, for three; and the WHERE's
+/// of its tables once, the SELECT list keeping its names, an expression's too; so inward, for three; and the WHERE's
 /// conjuncts of its tables alone go with it, but where the outer JOIN pads them.
 #[test]
 fn nests_a_join_of_a_join() {
@@ -563,15 +572,16 @@ fn nests_a_join_of_a_join() {
         "SELECT a.x, b.y AS z, COUNT(*) FROM t a JOIN u b ON a.k = b.k LEFT JOIN v c ON c.x = \
          a.x AND b.k > 1 WHERE a.w = 1 AND b.w IN (1, 2) AND c.w = a.w AND a.w < 5 GROUP BY a.x, \
          b.y ORDER BY z, a.x",
-        "SELECT \"#j\".\"#j0\" AS x, \"#j\".\"#j1\" AS z, COUNT(*) FROM (SELECT a.x AS \"#j0\", \
+        "SELECT \"#j\".\"#j0\" AS x, \"#j\".\"#j1\" AS z, COUNT(*) AS \"count_star()\" FROM (SELECT a.x AS \"#j0\", \
          b.y AS \"#j1\", b.k AS \"#j2\", a.w AS \"#j3\" FROM t a JOIN u b ON a.k = b.k WHERE \
          a.w = 1 AND b.w IN (1, 2) AND a.w < 5) \"#j\" LEFT JOIN v c ON c.x = \"#j\".\"#j0\" AND \
          \"#j\".\"#j2\" > 1 WHERE c.w = \"#j\".\"#j3\" GROUP BY \"#j\".\"#j0\", \"#j\".\"#j1\" \
          ORDER BY z, \"#j\".\"#j0\"",
     );
     rewrites(
-        "SELECT d.x FROM t a JOIN u b ON a.k = b.k JOIN v c ON c.k = b.j JOIN w d ON d.k = a.i",
-        "SELECT d.x AS x FROM (SELECT \"#j\".\"#j0\" AS \"#j0\" FROM (SELECT a.i AS \"#j0\", b.j \
+        "SELECT d.x + a.i FROM t a JOIN u b ON a.k = b.k JOIN v c ON c.k = b.j JOIN w d ON d.k = \
+         a.i",
+        "SELECT d.x + \"#j\".\"#j0\" AS \"(d.x + a.i)\" FROM (SELECT \"#j\".\"#j0\" AS \"#j0\" FROM (SELECT a.i AS \"#j0\", b.j \
          AS \"#j1\" FROM t a JOIN u b ON a.k = b.k) \"#j\" JOIN v c ON c.k = \"#j\".\"#j1\") \
          \"#j\" JOIN w d ON d.k = \"#j\".\"#j0\"",
     );

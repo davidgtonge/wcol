@@ -1,5 +1,6 @@
 //! Recursive-descent parser from tokens to the syntax tree.
 
+use super::fold::is_number;
 use super::*;
 use std::borrow::Cow;
 use wcol_predicate::CmpOp;
@@ -744,8 +745,8 @@ impl<'a> Parser<'a> {
             TokKind::Le => CmpOp::LtEq,
             TokKind::Gt => CmpOp::Gt,
             TokKind::Ge => CmpOp::GtEq,
-            // A call no operator follows is a predicate of its own: `regexp_matches(URL, 'x')`.
-            _ if matches!(left, Expr::Call { .. }) => return Ok(left),
+            // A value no operator follows is a predicate of its own: `regexp_matches(URL, 'x')`.
+            _ if stands_alone(&left) => return Ok(left),
             _ => {
                 return Err(ParseError {
                     msg: "expected comparison operator",
@@ -776,9 +777,9 @@ impl<'a> Parser<'a> {
             self.parse_or_predicate()
                 .and_then(|predicate| self.expect(TokKind::RParen).map(|_| predicate))
                 .ok()
-                // A call alone may be an operand, as in `(length(URL)) > 2`: it is read as an
+                // A value alone may be an operand, as in `(length(URL)) > 2`: it is read as an
                 // expression, a predicate where no operator follows it.
-                .filter(|predicate| !matches!(predicate, Expr::Call { .. }))
+                .filter(|predicate| !stands_alone(predicate))
         };
         self.depth = depth;
         if nested.is_none() {
@@ -930,8 +931,11 @@ impl<'a> Parser<'a> {
             }
             TokKind::Ident => {
                 let id = self.parse_ident()?;
-                // `DATE '2020-01-02'` is its string cast to a DATE.
-                if id.0.eq_ignore_ascii_case("date") && self.cur.kind == TokKind::Str {
+                // `DATE '2020-01-02'` is its string cast to a DATE, and so of a TIMESTAMP.
+                let typed = ["date", "timestamp", "timestamptz"];
+                if self.cur.kind == TokKind::Str
+                    && typed.iter().any(|ty| id.0.eq_ignore_ascii_case(ty))
+                {
                     let expr = Box::new(self.parse_primary()?);
                     return Ok(Expr::Cast { expr, to: id });
                 }
@@ -982,6 +986,15 @@ impl<'a> Parser<'a> {
             TokKind::KwNull => {
                 self.bump()?;
                 Ok(Expr::Null)
+            }
+            // A BOOLEAN is its number cast, which `fold` reads.
+            TokKind::KwTrue | TokKind::KwFalse => {
+                let value = Expr::Int(i64::from(self.cur.kind == TokKind::KwTrue));
+                self.bump()?;
+                Ok(Expr::Cast {
+                    expr: Box::new(value),
+                    to: Ident("BOOLEAN"),
+                })
             }
 
             // Aggregates as keywords
@@ -1286,6 +1299,11 @@ fn operands<'a>(op: SetOpKind, query: Written<'a>) -> Vec<Subquery<'a>> {
             }]
         }
     }
+}
+
+/// Whether `expr`, which no operator follows, may be a condition: a function, or a number.
+fn stands_alone(expr: &Expr<'_>) -> bool {
+    matches!(expr, Expr::Call { .. }) || is_number(expr)
 }
 
 /// The function `name` of `args`, a pattern's match, or its NOT.

@@ -70,10 +70,6 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
         &["T12", "S19", "S255", "J30"],
     ),
     (
-        "boolean literals and columns in WHERE",
-        &["F76", "F77", "F84"],
-    ),
-    (
         "GROUP BY ALL, GROUPING SETS, ROLLUP and CUBE",
         &["G06", "G21", "G22", "G23"],
     ),

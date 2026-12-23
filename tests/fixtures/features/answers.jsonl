@@ -592,6 +592,18 @@
 {"id":"F440","ordered":true,"rows":[["abby hotel",4],["amersantasy planet.ru/catellite 2 сериал",4],["anged by j,kfcnbybwe drive and silvanian sunto ships",4],["aurorab mattel hd vdl 1200х80х6000 на за",4],["advento take thout of",2]]}
 {"id":"F441","ordered":true,"rows":[[1,8],[2,null],[5,null],[6,null]]}
 {"id":"F442","ordered":true,"rows":[["b",2],["c",1]]}
+{"id":"F443","ordered":true,"rows":[[1,"yes"],[2,"no"],[3,null],[4,"yes"],[5,"no"],[6,"yes"],[7,"no"],[8,"yes"]]}
+{"id":"F444","ordered":true,"rows":[[4],[5],[6],[7]]}
+{"id":"F445","ordered":true,"rows":[[1],[4],[6],[8]]}
+{"id":"F446","rows":[[0,null]]}
+{"id":"F447","ordered":true,"rows":[[1,0,0],[2,0,0],[5,0,1],[6,1,0],[7,1,0],[8,0,0]]}
+{"id":"F448","ordered":true,"rows":[[1,1],[2,null],[5,null],[7,null]]}
+{"id":"F449","ordered":true,"rows":[[1]]}
+{"id":"F450","ordered":true,"rows":[[1,1,1,1,1],[2,1,0,0,1]]}
+{"id":"F451","ordered":true,"rows":[[2]]}
+{"id":"F452","ordered":true,"rows":[[1,1,0,1],[2,0,1,1]]}
+{"id":"F453","ordered":true,"rows":[["a",1],["c",0],[null,1]]}
+{"id":"F454","ordered":true,"rows":[[1,null],[4,null],[6,null],[8,null]]}
 {"id":"F93","error":"Binder Error: Cannot compare values of type VARCHAR and type INTEGER_LITERAL - an explicit cast is required"}
 {"id":"P07b","rows":[[99.525,"def"]]}
 {"id":"P10b","rows":[[100,-99.45230102539062,98.98346963218356,90]]}

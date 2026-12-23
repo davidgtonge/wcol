@@ -68,7 +68,7 @@ Options come before or after the file and the query, which are always in that or
 | `--target-row-group-rows N` | 122,880 | With `--output`, the most rows of a [row group](transform.md#what-is-in-a-file) |
 | `--threads N` | one a core | How many threads work on the query |
 | `--share N` | 1 | How many copies of `wcol` run at once. Each then takes its share of the memory and threads |
-| `--nodes N` | one a thread, up to 128 | The most scans to split the file between. There is rarely a reason to set it |
+| `--nodes N` | one a thread, up to 128 | The most scans to split the file between. There is rarely a reason to set it, but `--nodes 1` reads a [CSV file with long quoted text](csv.md#how-it-is-read) that is refused without it |
 
 ## What it prints
 

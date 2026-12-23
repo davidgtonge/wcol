@@ -118,6 +118,7 @@ fn table((name, Files { files, types }): (&String, &Files)) -> WcolResult<Table>
         name: name.clone(),
         files: files.clone(),
         types: types.iter().map(typed).collect::<WcolResult<_>>()?,
+        uncut: false,
     })
 }
 

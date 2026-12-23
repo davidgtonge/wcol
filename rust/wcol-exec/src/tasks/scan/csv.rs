@@ -36,8 +36,11 @@ const TICKETS: u32 = 1 << 16;
 /// The bytes first copied from the next window to finish a row.
 const FINISH_BYTES: usize = 4 << 10;
 
-const PAST_SPLIT: &str = "a row runs past the end of its split: a quoted field holds what looks \
-                          like rows, or a quote does not close";
+const PAST_SPLIT: &str = "a row runs past the end of its split, or a quote does not close";
+
+/// What an error adds where the file has several splits.
+const ONE_SPLIT: &str = ". A split may start inside quoted text whose lines look like rows: \
+                         --nodes 1 reads the file as one split";
 
 /// The most bytes of a field an error shows.
 const SHOWN_BYTES: usize = 64;
@@ -74,6 +77,8 @@ struct Window {
     start: u64,
     /// Whether its split ends with it.
     last: bool,
+    /// Whether its split is the only one.
+    alone: bool,
     /// Its bytes, with room after them for the rest of the row it ends in; `None` while lent to
     /// the host.
     buffer: Option<Box<[u8]>>,
@@ -242,6 +247,7 @@ impl CsvScan {
             split,
             start,
             last,
+            alone: self.splits.len() == 1,
             buffer: self.free.pop(),
             len: len as usize,
             landed: 0,
@@ -301,12 +307,8 @@ impl CsvScan {
         for (k, column) in columns.iter().enumerate() {
             let starts = &mut batch.spans.starts[k][..found.rows];
             let lengths = &mut batch.spans.lengths[k][..found.rows];
-            let bytes = window.unparsed_mut()?;
-            if column.id + 1 == dialect.columns {
-                trim_returns(bytes, starts, lengths);
-            }
-            unquote(bytes, starts, lengths)
-                .map_err(|at| window.malformed(Malformed::Quote { at }, dialect))?;
+            bare(window.unparsed_mut()?, dialect, column.id, starts, lengths)
+                .map_err(|why| window.malformed(why, dialect))?;
             for (present, &length) in batch.present[k].iter_mut().zip(&*lengths) {
                 *present = u8::from(length != 0);
             }
@@ -424,7 +426,8 @@ impl Window {
     /// An error at byte `at` of the unparsed bytes.
     fn bad(&self, at: usize, what: impl std::fmt::Display) -> WcolError {
         let place = self.start + (self.parsed + at) as u64;
-        let message = format!("CSV: byte {place} of the file: {what}");
+        let help = if self.alone { "" } else { ONE_SPLIT };
+        let message = format!("CSV: byte {place} of the file: {what}{help}");
         WcolError::new(ErrorClass::BadInput, message)
     }
 
@@ -445,6 +448,21 @@ impl Window {
         let what = format!("column {name} is {kind}, but holds {field:?}{help}");
         self.bad(start, what)
     }
+}
+
+/// Take off `column`'s fields what is around their values: the carriage return of a CRLF, and
+/// quotes.
+pub fn bare(
+    bytes: &mut [u8],
+    dialect: &Dialect,
+    column: u32,
+    starts: &mut [u32],
+    lengths: &mut [u32],
+) -> Result<(), Malformed> {
+    if column + 1 == dialect.columns {
+        trim_returns(bytes, starts, lengths);
+    }
+    unquote(bytes, starts, lengths).map_err(|at| Malformed::Quote { at })
 }
 
 /// Take the carriage return of a CRLF off a row's last fields.

@@ -49,9 +49,15 @@ fn names_and_types_come_from_the_rows() {
         (",2\n1,2", "column0 BIGINT, column1 BIGINT"),
         ("2019,2020\n1,2\n", "column0 BIGINT, column1 BIGINT"),
         ("\u{FEFF}a\r\n1\r\n", "a BIGINT"),
-        ("a\n2020-01-02\n2020-01-02 03:04\n", "a TIMESTAMP"),
+        (
+            "a_1,a,a,column3,\n1,2,3,4,5\n",
+            "a_1 BIGINT, a BIGINT, a_1_1 BIGINT, column3 BIGINT, column4 BIGINT",
+        ),
+        ("a, b\n1, 1.5\n", "a BIGINT, b DOUBLE"),
         ("a,b\n1,\n2,\n", "a BIGINT, b VARCHAR"),
-        // Unlike DuckDB, which skips the first and unquotes the second.
+        // Unlike DuckDB, which types the first as text, skips a row of the second and unquotes the
+        // third.
+        ("a\n2020-01-02\n2020-01-02 03:04\n", "a TIMESTAMP"),
         ("a,b\n1,2\n#3,4\n", "a VARCHAR, b BIGINT"),
         ("a,b\n1,'2'\n3,'4'\n", "a BIGINT, b VARCHAR"),
         ("1", "column0 BIGINT"),
@@ -59,6 +65,68 @@ fn names_and_types_come_from_the_rows() {
     ] {
         assert_eq!(columns(text), expected, "{text:?}");
     }
+}
+
+/// Each as DuckDB 2.0.1 takes it: the columns, and the first row.
+#[test]
+fn a_first_row_that_does_not_read_as_the_rest_is_titles() {
+    let row = |text: &str| {
+        let csv = cut(text.as_bytes(), 1 << 20).unwrap();
+        let split = csv.splits.first().expect("a row");
+        text[split.start as usize..].lines().next().unwrap().into()
+    };
+    for (text, expected) in [
+        // Values of a type that WCOL reads as text.
+        ("Bob,12:30\nAnn,13:45\nCy,09:15\n", "Bob,12:30"),
+        ("Bob,01/02/2020\nAnn,02/02/2020\n", "Bob,01/02/2020"),
+        ("Bob,2020/01/02\nAnn,2020/01/03\n", "Bob,2020/01/02"),
+        (
+            "Bob,2020-01-02 3:04:05\nAnn,2020-01-02 3:04:06\n",
+            "Bob,2020-01-02 3:04:05",
+        ),
+        (
+            "Bob,2020-01-02T03:04:05Z\nAnn,2020-01-02T03:04:06Z\n",
+            "Bob,2020-01-02T03:04:05Z",
+        ),
+        ("Bob, 1.5\nAnn, 2.5\n", "Bob, 1.5"),
+        ("Bob,0x10\nAnn,0x11\n", "Bob,0x10"),
+        ("time,b\n12:30,c\n", "12:30,c"),
+        ("country,1/22/20,1/23/20\nItaly,0,1\n", "Italy,0,1"),
+        ("team,2019\nA,3-1\n", "A,3-1"),
+        // Columns without a value.
+        (",notes\n0,\n1,\n", "0,"),
+        ("2019,2020,note\n1,2,\n3,4,\n", "1,2,"),
+        ("1,2,\n3,4,\n", "1,2,"),
+        ("a,\nb,\n", "a,"),
+        ("x,\n", "x,"),
+        // Blank lines and rows before the titles.
+        ("\nid\n5\n10\n", "5"),
+        ("\n\n5\n6\n", "5"),
+        ("\n\na,b\n1,2\n", "1,2"),
+        (",\n1,2\n", "1,2"),
+        // Unlike DuckDB, which names a column 1.5.
+        ("1.5\n1\n2\n", "1.5"),
+    ] {
+        let first: String = row(text);
+        assert_eq!(first, expected, "{text:?}");
+    }
+}
+
+/// DuckDB samples as many rows.
+#[test]
+fn a_column_is_typed_by_the_first_value_of_twenty_thousand_rows() {
+    let text = format!("id,x\n{}2,9\n3,10\n", "1,\n".repeat(20_000));
+    assert_eq!(columns(&text), "id BIGINT, x BIGINT");
+}
+
+/// Of as many columns as rows, and of blank lines: neither takes the square of its bytes.
+#[test]
+fn planning_takes_no_longer_than_its_file_is() {
+    let wide = format!("{}a\n", "a,".repeat(50_000)).repeat(2);
+    let last = columns(&wide).rsplit_once(", ").unwrap().1.to_owned();
+    assert_eq!(last, "a_50000 VARCHAR");
+    let blank = format!("a,b\n{}1,2\n", "\n".repeat(1 << 20));
+    assert_eq!(cut(blank.as_bytes(), 100 << 10).unwrap().splits.len(), 2);
 }
 
 #[test]
@@ -69,6 +137,18 @@ fn what_is_not_read_is_refused_by_name() {
         (
             b"a,b\r1,2\r",
             "rows that end in a carriage return alone are not read",
+        ),
+        (
+            b"name,note\rAnn,\"line 1\nline 2\"\rCyd,z\r",
+            "rows that end in a carriage return alone are not read",
+        ),
+        (
+            b"id\r1\r2\r3\n",
+            "rows that end in a carriage return alone are not read",
+        ),
+        (
+            b"\"id\" ,b\n1,2\n",
+            "byte 0 of the file: a quote inside a field, neither doubled nor around it",
         ),
         (
             b"a,b\n# a comment\n1,2\n",

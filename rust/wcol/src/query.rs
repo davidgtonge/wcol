@@ -1,7 +1,7 @@
-//! One SQL query over tables of Parquet or CSV files on this machine's disk, for the `wcol` command and
-//! for a program that has WCOL inside it. Its answer is the JSON a caller gets ([`Query::json`]),
-//! Parquet files ([`Query::export`]), or its rows as they are made, a batch of typed columns at
-//! a time ([`Query::rows`]).
+//! One SQL query over tables of Parquet or CSV files on this machine's disk, for the `wcol`
+//! command and for a program that has WCOL inside it. Its answer is the JSON a caller gets
+//! ([`Query::json`]), Parquet files ([`Query::export`]), or its rows as they are made, a batch of
+//! typed columns at a time ([`Query::rows`]).
 
 use std::fs::File;
 use std::io;
@@ -35,6 +35,8 @@ pub struct Table {
     /// What columns hold that the files do not say, or their samples say wrong
     /// ([`source_type`](wcol_plan::plan::job::source_type)), by name.
     pub types: Vec<(String, Logical)>,
+    /// Whether a CSV file of it is read as one split ([`TableFile::uncut`]).
+    pub uncut: bool,
 }
 
 /// How much of the machine a query's graphs take.
@@ -83,9 +85,12 @@ impl Query {
     pub fn open(tables: &[Table], sql: &str, limits: Limits) -> WcolResult<Self> {
         check_table_names(tables.iter().map(|table| table.name.as_str()))
             .map_err(|why| WcolError::new(ErrorClass::BadInput, why))?;
-        let paths = tables.iter().flat_map(|table| &table.files);
+        let paths = tables.iter().flat_map(|table| {
+            let paths = table.files.iter();
+            paths.map(|path| (path, table.uncut))
+        });
         let (files, read) = paths
-            .map(|path| open_file(path))
+            .map(|(path, uncut)| open_file(path, uncut))
             .collect::<WcolResult<(Vec<_>, Vec<_>)>>()?;
         Ok(Self {
             tables: tables.to_vec(),
@@ -207,12 +212,12 @@ impl Query {
 }
 
 /// `path`'s file and what planning reads of it.
-fn open_file(path: &Path) -> WcolResult<(File, TableFile)> {
+fn open_file(path: &Path, uncut: bool) -> WcolResult<(File, TableFile)> {
     let file = File::open(path).map_err(|err| {
         WcolError::new(ErrorClass::BadInput, err.to_string()).context(path.display())
     })?;
     let read = table_file(path, &file).map_err(|why| why.context(path.display()))?;
-    Ok((file, read))
+    Ok((file, if uncut { read.uncut() } else { read }))
 }
 
 /// `columns`, each with its type.

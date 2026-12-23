@@ -34,6 +34,7 @@ fn table(name: &str, files: &[&str]) -> Table {
         name: name.into(),
         files: files.iter().map(|file| root().join(file)).collect(),
         types: Vec::new(),
+        uncut: false,
     }
 }
 

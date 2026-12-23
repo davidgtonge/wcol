@@ -29,6 +29,15 @@ impl TableFile {
         }
     }
 
+    /// The file, a CSV one not cut into splits.
+    pub fn uncut(self) -> Self {
+        match self {
+            Self::Parquet(footer) => Self::Parquet(footer),
+            #[cfg(feature = "csv")]
+            Self::Csv(csv) => Self::Csv(Arc::new(Arc::unwrap_or_clone(csv).uncut())),
+        }
+    }
+
     /// Its rows, or of a CSV file about as many.
     pub(crate) fn rows(&self) -> u64 {
         match self {
@@ -151,7 +160,7 @@ impl<'a> TableFiles<'a> {
                 .fold(0, |sum, chunk| sum.saturating_add(chunk.pages.uncompressed)),
             #[cfg(feature = "csv")]
             Self::Csv(_, csv) => {
-                let columns = csv.leaves.len() as u64;
+                let columns = csv.leaves.len().max(1) as u64;
                 let share = (0..csv.leaves.len() as u32).filter(|&column| read(column));
                 csv.bytes() / columns * share.count() as u64
             }

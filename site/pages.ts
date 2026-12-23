@@ -38,7 +38,7 @@ export function page(route: Route, title: string, body: string): string {
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>${route === "/" ? title : `${title} · WCOL`}</title>
-<meta name="description" content="A SQL engine for Parquet files, written in Rust. It runs natively, in the browser and on Cloudflare.">
+<meta name="description" content="A SQL engine for Parquet, CSV and Iceberg, written in Rust. It runs natively, in the browser and on Cloudflare.">
 <link rel="icon" href="data:,">
 ${NAV_HEAD}
 <link rel="stylesheet" href="/playground/theme.css">

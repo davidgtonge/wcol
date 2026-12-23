@@ -45,7 +45,7 @@
  *   file cache skips local files). Its first execution reads and parses the footer; later ones
  *   reuse it while the file's device, inode, size and modification time are unchanged.
  * - **WCOL's `native_bench`** reads and parses the footer once, before its counted run, and its
- *   timed runs take it from its footer cache (`native_job::FooterCache`).
+ *   timed runs plan from that one.
  *
  * So with `RUNS` of 2 or more the fastest execution is a warm one for both; with 1, DuckDB's
  * only execution reads its metadata and WCOL's does not. WCOL's answer is checked against

@@ -174,10 +174,7 @@ export function plannerWasm(wasm: WcolStreamWasm, what: string): PlannerWasm {
 export type StreamRunStats = {
   /** Epoch ms when every input had ended; the rest of the run is finish work (eg. spill merge). */
   inputsEndedAt?: number;
-  /** Bytes the host wrote into ingress ports. */
-  inputBytes: number;
   outputBytes: number;
-  maxWasmMemoryBytes: number;
   /** Spill runs the host committed. */
   spillRuns: number;
   /** Spill driver totals; absent when the host has no spill bucket. */

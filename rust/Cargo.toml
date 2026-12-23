@@ -45,7 +45,3 @@ opt-level = 1
 opt-level = 1
 [profile.dev.package.wcol-predicate]
 opt-level = 1
-
-# SIMD kernels in wcol-predicate: cargo +nightly-2026-05-01 test -p wcol-predicate --features simd
-[workspace.metadata.wcol-predicate]
-simd-nightly = "nightly-2026-05-01"

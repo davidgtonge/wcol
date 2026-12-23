@@ -1,10 +1,9 @@
 //! A job of rows on the native host (`docs/native-host.md` stage 3): its hints ask for a native
 //! plan, so edges between slots move between threads; its graphs run through `run_native`, each
 //! step's before the next is planned from its rows or the table it wrote ([`StepTables`]); and
-//! its answer is the JSON a caller gets. The bench and the `wcol` command share it, and a
-//! host that answers many jobs keeps its files' parsed footers in a
-//! [`FooterCache`](crate::footer_cache::FooterCache). A job whose answer is Parquet files runs
-//! its steps here too, and its last graph in [`export`](crate::export).
+//! its answer is the JSON a caller gets. The bench and the `wcol` command share it. A job
+//! whose answer is Parquet files runs its steps here too, and its last graph in
+//! [`export`](crate::export).
 
 use std::fs::File;
 use std::io::{self, Write};

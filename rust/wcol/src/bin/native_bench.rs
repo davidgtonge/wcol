@@ -5,16 +5,16 @@
 //! ```text
 //! cargo run --release -p wcol --features native,alloc-track-native --bin native_bench -- \
 //!     data/hits_subset_500k.parquet --runs 3 --nodes 1 [--threads 4] [--io 2] \
-//!     [--hints '{"hashReducers": 4}'] [--memory BYTES] [--footer-cache BYTES]
+//!     [--hints '{"hashReducers": 4}'] [--memory BYTES] [--reread-footer]
 //! ```
 //! `--threads N` runs the threaded executor on N workers, its reads and spill ops on `--io`
 //! I/O threads (the executor's default without it); without `--threads`, or with 0, the
 //! single-thread executor runs. `--hints` adds planner hints to each job's body, as a job
 //! request would carry them. With `--memory`, a graph runs within it: refused before any task
 //! opens if its tasks' floors exceed it, and its reducers grow from the rest or spill.
-//! `--footer-cache` sizes the parsed footers the process keeps, as a long-lived host does
-//! (`footer_cache::FooterCache`, [`FOOTER_CACHE_BYTES`] unless set); with 0 it keeps none, and
-//! every run reads and parses the footer again, as a process started for each run would.
+//! The process reads and parses the file's footer once and keeps it for every run, as a
+//! long-lived host does; with `--reread-footer` every run reads and parses it again, as a
+//! process started for each run would.
 //! Queries come on stdin, one `{"name": …, "sql": …}` a line, and each prints one JSON line:
 //! its answer, the refusal, or the error that stopped it.
 //!
@@ -39,9 +39,9 @@
 //!   on their spill puts and reads, workers' idle time,
 //!   and where the time went: taking the footer and planning, opening the sessions, steps by
 //!   task kind, the host's copies on edges, and the rest (scheduling, reads, spill, sinks).
-//!   Each run plans, and takes the footer from the cache, which the process filled when it
-//!   started: the footer was read and parsed once, before any run, as DuckDB's executions in
-//!   one process share their Parquet metadata under `parquet_metadata_cache`.
+//!   Each run plans, from the footer the process read and parsed when it started, before any
+//!   run, as DuckDB's executions in one process share their Parquet metadata under
+//!   `parquet_metadata_cache`.
 //!
 //! `scripts/native-bench.ts` checks the answers against DuckDB and times it.
 
@@ -53,8 +53,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Map, Value};
 use wcol::alloc_track;
-use wcol::footer_cache::{FooterCache, FOOTER_CACHE_BYTES};
-use wcol::native_job::{json_job, plan, run_job, GraphRun, NativeTable, Out};
+use wcol::native_job::{footer, json_job, plan, run_job, GraphRun, NativeTable, Out};
 use wcol::run_native::{Executor, Memory, NativeRun, Order, Source, Threads};
 use wcol::usage::usage;
 use wcol_data::error::ErrorClass;
@@ -95,7 +94,7 @@ struct Args {
     /// The jobs' hints: the native host's, its budget, and what `--hints` adds.
     hints: PlannerHints,
     budget: Option<u64>,
-    footer_cache: u64,
+    reread_footer: bool,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -107,7 +106,7 @@ fn parse_args() -> Result<Args, String> {
     let mut io = None;
     let mut hints = PlannerHints::default();
     let mut budget = None;
-    let mut footer_cache = FOOTER_CACHE_BYTES;
+    let mut reread_footer = false;
     let number = |value: Option<String>, flag: &str| {
         value
             .and_then(|v| v.parse().ok())
@@ -116,11 +115,14 @@ fn parse_args() -> Result<Args, String> {
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--runs" => runs = number(args.next(), "--runs")?,
-            "--nodes" => nodes = number(args.next(), "--nodes")? as u32,
+            "--nodes" => {
+                nodes = u32::try_from(number(args.next(), "--nodes")?)
+                    .map_err(|_| format!("--nodes is at most {}", u32::MAX))?;
+            }
             "--threads" => workers = number(args.next(), "--threads")?,
             "--io" => io = Some(number(args.next(), "--io")?),
             "--memory" => budget = Some(number(args.next(), "--memory")? as u64),
-            "--footer-cache" => footer_cache = number(args.next(), "--footer-cache")? as u64,
+            "--reread-footer" => reread_footer = true,
             "--hints" => {
                 let given: Map<String, Value> = args
                     .next()
@@ -137,7 +139,7 @@ fn parse_args() -> Result<Args, String> {
     }
     let path = path.ok_or(
         "usage: native_bench <file.parquet> [--runs N] [--nodes N] [--threads N] [--io N] \
-         [--hints JSON] [--memory BYTES] [--footer-cache BYTES]",
+         [--hints JSON] [--memory BYTES] [--reread-footer]",
     )?;
     let executor = match workers {
         0 => Executor::Single(Order::Tiers),
@@ -160,7 +162,7 @@ fn parse_args() -> Result<Args, String> {
             ..hints
         },
         budget,
-        footer_cache,
+        reread_footer,
     })
 }
 
@@ -174,11 +176,11 @@ fn main() {
         eprintln!("{}: {err}", args.path);
         std::process::exit(2);
     });
-    let mut footers = FooterCache::new(args.footer_cache);
-    if let Err(why) = footers.footer(&file) {
+    let first = footer(&file).unwrap_or_else(|why| {
         eprintln!("{}: {why}", args.path);
         std::process::exit(2);
-    }
+    });
+    let kept = (!args.reread_footer).then_some(first);
     let queries: Vec<Query> = std::io::stdin()
         .lock()
         .lines()
@@ -189,13 +191,13 @@ fn main() {
     // Every query's counted run comes first: once counting stops, it cannot start again.
     let counted: Vec<_> = queries
         .iter()
-        .map(|query| counted(&file, &mut footers, &query.sql, &args))
+        .map(|query| counted(&file, kept.as_ref(), &query.sql, &args))
         .collect();
     alloc_track::stop_counting();
     let mut out = std::io::stdout().lock();
     for (query, counted) in queries.iter().zip(counted) {
         let (mut report, answer) = match counted {
-            Ok(counted) => timed(&file, &mut footers, counted, &args),
+            Ok(counted) => timed(&file, kept.as_ref(), counted, &args),
             Err(report) => (report, None),
         };
         report.insert("name".into(), json!(query.name));
@@ -236,18 +238,21 @@ fn request(job: Job, footer: Arc<Plan>, args: &Args) -> PlanRequest {
     }
 }
 
-/// Plan `sql` over `file`, whose footer `footers` keeps, and run it once, counting its
+/// The footer a run plans from: the one `kept`, else read from `file` again.
+fn run_footer(file: &File, kept: Option<&Arc<Plan>>) -> Result<Arc<Plan>, String> {
+    kept.map_or_else(|| footer(file), |kept| Ok(Arc::clone(kept)))
+}
+
+/// Plan `sql` over `file`, whose footer is `kept` or read again, and run it once, counting its
 /// allocations; or the report of why it did not run.
 fn counted(
     file: &File,
-    footers: &mut FooterCache,
+    kept: Option<&Arc<Plan>>,
     sql: &str,
     args: &Args,
 ) -> Result<Counted, Map<String, Value>> {
     let job = json_job(&[NativeTable::one("hits")], sql, ROW_CAP, args.hints);
-    let footer = footers
-        .footer(file)
-        .map_err(|why| report("run failed", why))?;
+    let footer = run_footer(file, kept).map_err(|why| report("run failed", why))?;
     let request = request(job, footer, args);
     let planning = Instant::now();
     let planned = plan(&request);
@@ -306,18 +311,18 @@ fn counted(
     })
 }
 
-/// Run a counted query `args.runs` times more, counting off, each run taking the footer from
-/// `footers` and planning: the report, and the answer's JSON.
+/// Run a counted query `args.runs` times more, counting off, each run taking the footer
+/// ([`run_footer`]) and planning: the report, and the answer's JSON.
 fn timed(
     file: &File,
-    footers: &mut FooterCache,
+    kept: Option<&Arc<Plan>>,
     counted: Counted,
     args: &Args,
 ) -> (Map<String, Value>, Option<String>) {
     let mut runs = Vec::with_capacity(args.runs);
     for _ in 0..args.runs {
         let (started, cpu, paged) = (Instant::now(), usage().cpu, paging());
-        let footer = match footers.footer(file) {
+        let footer = match run_footer(file, kept) {
             Ok(footer) => footer,
             Err(why) => return (report("run failed", why), None),
         };

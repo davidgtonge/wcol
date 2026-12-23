@@ -1,57 +1,89 @@
 /** Streams into and out of a stream pool's ports. */
 import type { StreamPool } from "./stream-pool.ts";
 
-/** Queue attach/seal until `bind(pool)` (scan edges may arrive before `runStreamPool` opens the pool). */
+/**
+ * The inputs of one attempt of a task, which can arrive before its pool opens. Each port takes
+ * one stream, or is completed without one. The latch refuses what does not fit itself, since
+ * the pool checks only once bound.
+ */
 export type PoolInputLatch = {
-  attachInput(port: number, stream: ReadableStream<Uint8Array>): void;
-  sealInput(port: number): void;
-  abort(reason?: unknown): void;
-  bind(pool: StreamPool): void;
+  /** How many input ports the task has. */
+  readonly ports: number;
+  accept(port: number, stream: ReadableStream<Uint8Array>): void;
+  /** The port's producer has finished: a port that took no stream carries nothing. */
+  complete(port: number): void;
+  /** Take no more streams, and complete every port. */
+  seal(): void;
+  /**
+   * Fail the attempt: its streams are cancelled, and a pool bound later starts failed instead of
+   * waiting for inputs. The first error stays.
+   */
+  abort(error: unknown): void;
+  bind(pool: InputPool): void;
 };
 
-/**
- * An abort reaches the pool whenever it comes: before `bind` it is held and applied on bind,
- * so a pool opened after its attempt failed starts failed instead of waiting for inputs.
- */
-export function createPoolInputLatch(): PoolInputLatch {
-  type Pending = { kind: "attach"; port: number; stream: ReadableStream<Uint8Array> } | { kind: "seal"; port: number };
-  const pending: Pending[] = [];
-  let pool: StreamPool | null = null;
-  let aborted: { reason: unknown } | undefined;
+type InputPool = Pick<StreamPool, "attachInput" | "sealInput" | "abort">;
 
-  const dropPending = (reason: unknown): void => {
-    for (const op of pending.splice(0)) {
-      if (op.kind === "attach") void op.stream.cancel(reason).catch(() => undefined);
-    }
+type PoolInput =
+  | { readonly kind: "waiting" }
+  | { readonly kind: "accepted"; readonly stream: ReadableStream<Uint8Array> }
+  | { readonly kind: "absent" };
+
+export function createPoolInputLatch(ports: number): PoolInputLatch {
+  if (ports < 1) throw new Error("a task that takes edges needs at least one input");
+  const inputs = Array.from({ length: ports }, (): PoolInput => ({ kind: "waiting" }));
+  let pool: InputPool | undefined;
+  let sealed = false;
+  let failure: { readonly error: unknown } | undefined;
+
+  /** What `port` holds, unless the attempt failed or has no such port. */
+  const inputAt = (port: number): PoolInput => {
+    const input = inputs[port];
+    if (!input) throw new Error(`scan index ${port} is outside 0..${ports - 1}`);
+    if (failure) throw failure.error;
+    return input;
+  };
+  const complete = (port: number): void => {
+    if (inputAt(port).kind !== "waiting") return;
+    inputs[port] = { kind: "absent" };
+    pool?.sealInput(port);
   };
 
   return {
-    attachInput(port, stream) {
-      if (aborted) throw aborted.reason;
-      if (pool) pool.attachInput(port, stream);
-      else pending.push({ kind: "attach", port, stream });
+    ports,
+    accept(port, stream) {
+      const { kind } = inputAt(port);
+      if (sealed) throw new Error("acceptScanEdge after seal");
+      if (kind === "accepted") throw new Error(`duplicate acceptScanEdge for scan ${port}`);
+      if (kind === "absent") throw new Error(`acceptScanEdge for completed scan ${port}`);
+      inputs[port] = { kind: "accepted", stream };
+      pool?.attachInput(port, stream);
     },
-    sealInput(port) {
-      if (aborted) return;
-      if (pool) pool.sealInput(port);
-      else pending.push({ kind: "seal", port });
+    complete,
+    seal() {
+      if (failure) throw failure.error;
+      sealed = true;
+      for (const port of inputs.keys()) complete(port);
     },
-    abort(reason) {
-      if (aborted) return;
-      aborted = { reason: reason ?? new Error("pool input latch aborted") };
-      dropPending(aborted.reason);
-      pool?.abort(aborted.reason);
+    abort(error) {
+      if (failure) return;
+      failure = { error };
+      for (const input of inputs) {
+        // A stream the pool is reading is locked: the pool's own abort cancels it.
+        if (input.kind === "accepted") void input.stream.cancel(error).catch(() => undefined);
+      }
+      pool?.abort(error);
     },
     bind(next) {
       if (pool) throw new Error("pool input latch is already bound");
       pool = next;
-      if (aborted) {
-        next.abort(aborted.reason);
+      if (failure) {
+        next.abort(failure.error);
         return;
       }
-      for (const op of pending.splice(0)) {
-        if (op.kind === "attach") next.attachInput(op.port, op.stream);
-        else next.sealInput(op.port);
+      for (const [port, input] of inputs.entries()) {
+        if (input.kind === "accepted") next.attachInput(port, input.stream);
+        else if (input.kind === "absent") next.sealInput(port);
       }
     },
   };

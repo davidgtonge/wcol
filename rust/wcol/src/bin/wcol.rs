@@ -313,7 +313,9 @@ fn run(args: &Args, out: &mut impl Write) -> Result<(), String> {
             let signals = hold_signals();
             let to = Unfinished::begin(target.clone()).map_err(|why| why.to_string())?;
             #[cfg(unix)]
-            remove_if_stopped(signals, to.folder().to_path_buf());
+            if let Some(signals) = signals {
+                remove_if_stopped(signals, to.folder().to_path_buf());
+            }
             let ran = run_export(&sources, &request, &job, executor, memory, to)
                 .map_err(|why| why.to_string())?;
             let wrote = ran.written;
@@ -335,19 +337,37 @@ fn run(args: &Args, out: &mut impl Write) -> Result<(), String> {
 }
 
 /// Block the signals that stop the process, as Ctrl-C does, in this thread and those it starts:
-/// what [`remove_if_stopped`] waits for.
+/// what [`remove_if_stopped`] waits for. None if the process ignores them all.
+///
+/// One it ignores, as SIGHUP under `nohup`, stops nothing and is not held: Linux keeps a blocked
+/// signal for `sigwait` even then.
 #[cfg(unix)]
-fn hold_signals() -> libc::sigset_t {
+fn hold_signals() -> Option<libc::sigset_t> {
+    let stops = [libc::SIGINT, libc::SIGTERM, libc::SIGHUP];
+    let mut stops = stops.into_iter().filter(|&stop| !ignored(stop)).peekable();
+    stops.peek()?;
     // SAFETY: an all-zero `sigset_t` is a valid place for `sigemptyset` to fill, and the calls
     // touch only the set and this thread's mask.
     unsafe {
         let mut signals: libc::sigset_t = std::mem::zeroed();
         libc::sigemptyset(&mut signals);
-        for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+        for signal in stops {
             libc::sigaddset(&mut signals, signal);
         }
         libc::pthread_sigmask(libc::SIG_BLOCK, &signals, std::ptr::null_mut());
-        signals
+        Some(signals)
+    }
+}
+
+/// Whether the process ignores `signal`, as whatever started it may have set.
+#[cfg(unix)]
+fn ignored(signal: libc::c_int) -> bool {
+    // SAFETY: an all-zero `sigaction` is a valid place for the call to fill, and with no new
+    // action it changes nothing.
+    unsafe {
+        let mut action: libc::sigaction = std::mem::zeroed();
+        libc::sigaction(signal, std::ptr::null(), &mut action);
+        action.sa_sigaction == libc::SIG_IGN
     }
 }
 

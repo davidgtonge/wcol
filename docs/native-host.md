@@ -469,8 +469,9 @@ A panic in a task, as it opens, steps or ends (its sink's flush included), is th
   - **Whole or not there.** Each task that writes has its own file, in a hidden folder beside
     the target (`.<name>.wcol-<pid>`, `Unfinished`). Only a whole export gets its target's name:
     a folder by a rename, a file by a hard link, which fails on a name taken. A failure removes
-    the hidden folder, and so do Ctrl-C, SIGTERM and SIGHUP in the command; SIGKILL and a power
-    cut leave it. Nothing is synced, so a power cut soon after may still lose a finished export.
+    the hidden folder, and so do Ctrl-C, SIGTERM and SIGHUP in the command, but for one that it
+    was started to ignore, as SIGHUP under `nohup`. SIGKILL and a power cut leave the folder.
+    Nothing is synced, so a power cut soon after may still lose a finished export.
   - **A folder's files** are `part-00000.parquet` on, in the order of a sorted export's rows, or
     in a folder for each `partitionBy` value (`export/split.rs`). It has no manifest: once it has
     its name, every file in it is whole.

@@ -523,6 +523,40 @@ fn a_stopped_command_leaves_nothing() {
     }
 }
 
+/// Under `nohup`, a closed terminal ends neither the command nor what it writes. Only Linux keeps
+/// an ignored signal that is blocked, so only there could the command have taken it.
+#[cfg(unix)]
+#[test]
+fn an_ignored_signal_stops_nothing() {
+    use std::process::Stdio;
+    let folder = Folder::new("ignored");
+    let source = folder.join("source.parquet");
+    fs::write(&source, many_rows()).unwrap();
+    let mut child = Command::new("nohup")
+        .arg(env!("CARGO_BIN_EXE_wcol"))
+        .args([source.to_str().unwrap(), "SELECT a FROM t", "--table", "t"])
+        .args(["--output", "out.parquet"])
+        .current_dir(&folder.0)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    while folder.names().len() == 1 {
+        assert!(child.try_wait().unwrap().is_none(), "it ended too soon");
+    }
+    // SAFETY: the child is not waited for yet, so its id is its own.
+    unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGHUP) };
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success(), "{}", said(&output).1);
+    assert_eq!(folder.names(), ["out.parquet", "source.parquet"]);
+    let sums = "SELECT COUNT(*) AS c, SUM(a) AS s FROM t";
+    assert_eq!(
+        read_back(&folder.join("out.parquet"), sums),
+        read_back(&source, sums)
+    );
+}
+
 /// A Parquet file of four million rows, which take a while to export.
 #[cfg(unix)]
 fn many_rows() -> Vec<u8> {

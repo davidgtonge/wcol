@@ -1,15 +1,15 @@
-/* The links across the top, and the toggle between light and dark. The playground is a page with its own styles, so these stand apart. */
-.site-nav {
+/* The links across the top, the toggle between light and dark, and the footer. The playground is a page with its own styles, so these stand apart. */
+.site-nav, .site-footer {
   display: flex;
   flex-wrap: wrap;
   gap: 0.3rem 1.2rem;
   padding: 0.75rem 1.25rem;
-  background: var(--bg);
-  border-bottom: 1px solid var(--line);
   font: 15px/1.4 var(--sans);
 }
-.site-nav a { color: var(--muted); text-decoration: none; }
-.site-nav a:hover { text-decoration: underline; }
+.site-nav { background: var(--bg); border-bottom: 1px solid var(--line); }
+.site-footer { justify-content: center; border-top: 1px solid var(--line); color: var(--muted); font-size: 14px; }
+:is(.site-nav, .site-footer) a { color: var(--muted); text-decoration: none; }
+:is(.site-nav, .site-footer) a:hover { text-decoration: underline; }
 .site-nav a[aria-current="page"] { color: var(--ink); font-weight: 600; }
 
 theme-toggle { margin: -0.35rem -0.35rem -0.35rem auto; } /* the button's padding adds nothing to the row */

@@ -30,6 +30,7 @@ html { scroll-padding-top: 3.5rem; }
 
 /* Two panels a row where they fit, one on a phone. */
 .panels { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 19rem), 1fr)); gap: 1.75rem 1.5rem; }
+@media (min-width: 77rem) { .panels { margin-right: -14rem; } } /* wider than the text */
 .panels p { margin: 0; align-self: center; }
 .panels svg { display: block; width: 100%; overflow: visible; }
 .chart text, .panels text { font: 11px var(--sans); fill: var(--muted); font-variant-numeric: tabular-nums; }

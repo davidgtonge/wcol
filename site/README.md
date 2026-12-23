@@ -36,4 +36,4 @@ Where two files measured an engine with the same threads and memory, the later o
 gh workflow run pages.yml --ref main
 ```
 
-Nothing else publishes the site: merging to main does not.
+Nothing else publishes the site: merging to main does not. After a release, set `RELEASE` in `pages.ts`, which the footer shows.

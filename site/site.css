@@ -27,7 +27,7 @@ ul { padding-left: 1.25rem; }
 .home h1 { font-size: clamp(2rem, 6vw, 2.9rem); letter-spacing: -0.015em; margin-top: 1rem; }
 .lead { font-size: 1.2rem; color: var(--muted); }
 .home .actions { margin: 1rem 0; }
-.home .actions span { flex-basis: 100%; }
+.downloads { display: flex; flex-wrap: wrap; column-gap: 0.85rem; font: 0.95rem/1.8 var(--sans); }
 
 .points { list-style: none; padding: 0; margin: 2.5rem 0; display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 19rem), 1fr)); gap: 1.75rem 2.5rem; }
 .points li { border-top: 2px solid var(--accent); padding-top: 0.75rem; }
@@ -38,7 +38,7 @@ ul { padding-left: 1.25rem; }
 .race h3 { font-size: 1rem; margin: 1.25rem 0 0.4rem; }
 .race dl { display: grid; grid-template-columns: 6rem 1fr; gap: 0.4rem 0.5rem; align-items: center; margin: 0; }
 .race dd { display: flex; align-items: center; gap: 0.5rem; margin: 0; white-space: nowrap; }
-.race i { flex: none; width: calc((100% - 3.5rem) * var(--share)); height: 1.1rem; border-radius: 0 4px 4px 0; }
+.race i { flex: none; width: calc((100% - 4.5rem) * var(--share)); height: 1.1rem; border-radius: 0 4px 4px 0; }
 .race .wcol { background: var(--wcol); }
 .race .duckdb { background: var(--duckdb); }
 .race .clickhouse { background: var(--clickhouse); }

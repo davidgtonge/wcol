@@ -15,6 +15,7 @@ export type BenchRow = {
 /** One bench.yml run on one CPU architecture. */
 export type BenchRun = {
   readonly file: string;
+  readonly date: string;
   readonly run: string;
   readonly commit: string;
   readonly cpu: string;
@@ -22,7 +23,7 @@ export type BenchRun = {
 };
 
 /** The columns read here; bench-csv.ts writes them. */
-type RunColumn = "run" | "commit" | "arch" | "machine" | "query" | "wcol_ms" | "duckdb_ms" | "wcol_answer";
+type RunColumn = "date" | "run" | "commit" | "arch" | "machine" | "query" | "wcol_ms" | "duckdb_ms" | "wcol_answer";
 
 export function parseCsv<Name extends string>(text: string): Record<Name, string>[] {
   const cells = (line: string) => [...line.matchAll(/(?:^|,)(?:"([^"]*)"|([^,]*))/g)].map((m) => m[1] ?? m[2] ?? "");
@@ -40,6 +41,7 @@ function runOf(file: string, arch: string, all: readonly Record<RunColumn, strin
   if (!first) throw new Error(`no ${arch} rows in ${file}`);
   return {
     file,
+    date: first.date,
     run: first.run,
     commit: first.commit,
     cpu: first.machine.split(", ")[1] ?? first.machine,
@@ -204,9 +206,12 @@ function coldScores(cells: readonly Cell[], startup: "with startup" | "without s
 export const fasterOn = (one: Cell, other: Cell) => one.answers.filter((answer, i) => answer.ms < other.answers[i]!.ms).length;
 export const listed = (items: readonly string[]) => (items.length < 2 ? items.join() : `${items.slice(0, -1).join(", ")} and ${items.at(-1)}`);
 
+/** Such as "20 December". */
+export const dayText = (date: string) => new Date(date).toLocaleDateString("en-GB", { day: "numeric", month: "long", timeZone: "UTC" });
+
 /** The days the cells were measured, such as "20 and 21 December". */
 export function daysOf(cells: readonly Cell[]): string {
-  const days = [...new Set(cells.flatMap((cell) => cell.dates))].sort().map((date) => new Date(date).toLocaleDateString("en-GB", { day: "numeric", month: "long", timeZone: "UTC" }));
+  const days = [...new Set(cells.flatMap((cell) => cell.dates))].sort().map(dayText);
   const month = days[0]!.split(" ")[1]!;
   return days.every((day) => day.endsWith(month)) ? `${listed(days.map((day) => day.split(" ")[0]!))} ${month}` : listed(days);
 }

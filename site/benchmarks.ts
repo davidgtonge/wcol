@@ -2,7 +2,7 @@
 
 import { type Axis, finishedPanel, heatPanel, heatScale, legend, linePanel, lookOf, type Measure, ratioChart, type Row, rowsPanel, type Scale, secondsText, startupPanel } from "./charts.ts";
 import { GITHUB, MAIN, snippet } from "./pages.ts";
-import { type Answer, type BenchRow, type BenchRun, bestScored, type Cell, cellAt, CORES, costliest, daysOf, distinct, type Engine, ENGINES, fasterOn, type Grid, listed, meanRatio, memoryName, middleStartup, NAME, scoresAt, threadsName, timesAsFast, totalSeconds } from "./results.ts";
+import { type Answer, type BenchRow, type BenchRun, bestScored, type Cell, cellAt, CORES, costliest, daysOf, dayText, distinct, type Engine, ENGINES, fasterOn, type Grid, listed, meanRatio, memoryName, middleStartup, NAME, scoresAt, threadsName, timesAsFast, totalSeconds } from "./results.ts";
 
 /** The runner and its method are on a branch of their own, in draft pull request #75. */
 const METHOD = `${GITHUB}/blob/ff5251f5/docs/matrix.md`;
@@ -59,6 +59,7 @@ const configurations = (cells: readonly Cell[]) =>
 export function benchmarks({ x86, arm }: { readonly x86: BenchRun; readonly arm: BenchRun }, { machine, cells }: Grid): string {
   const meanText = (rows: readonly BenchRow[]) => `${meanRatio(rows).toFixed(2)}×`;
   const runLink = (run: string, text: string) => `<a href="${GITHUB}/actions/runs/${run}">${text}</a>`;
+  const commitLink = (commit: string) => `<a href="${GITHUB}/commit/${commit}">${commit}</a>`;
   const ofRun = (arch: string, run: BenchRun) => [`${arch} (${run.cpu})`, totalSeconds(run, "wcolMs"), totalSeconds(run, "duckdbMs"), meanText(run.rows), `${run.rows.filter((row) => row.ratio < 1).length} of ${run.rows.length}`];
   const matched = (run: BenchRun) => run.rows.filter((row) => row.matched);
   const slower = x86.rows.filter((row) => row.ratio > 1).map((row) => row.query);
@@ -241,7 +242,7 @@ export function benchmarks({ x86, arm }: { readonly x86: BenchRun; readonly arm:
       body: `${table(["CPU", "WCOL", "DuckDB", "WCOL / DuckDB", "WCOL faster on"], [ofRun("x86-64", x86), ofRun("arm64", arm)])}
 <p>The ratio is the geometric mean over the queries, with 10 ms added to each time, as ClickBench does. Each engine had 4 threads and 12 GiB of memory on a 4-vCPU GitHub machine. Times are the fastest of five runs, with the file's footer already read.</p>
 <p>WCOL's answers matched DuckDB's on ${matched(x86).length} queries. Q17 has a <code>LIMIT</code> without an <code>ORDER BY</code>, so it has many right answers and was only timed. It is also WCOL's largest lead: without it the ratios are ${meanText(matched(x86))} and ${meanText(matched(arm))}.</p>
-<p>From ${runLink(x86.run, "this CI run")} of commit <a href="${GITHUB}/commit/${x86.commit}">${x86.commit}</a>. The numbers are in <a href="${MAIN}/docs/results/${x86.file}">one CSV file</a>.</p>`,
+<p>From ${runLink(x86.run, "this CI run")} on ${dayText(x86.date)}, of commit ${commitLink(x86.commit)}. The numbers are in <a href="${MAIN}/docs/results/${x86.file}">one CSV file</a>.</p>`,
       parts: [
         {
           id: "queries",
@@ -258,14 +259,14 @@ ${timings}
         {
           id: "less-memory",
           title: "With 1 GiB or less",
-          body: `<p>On 20 December an older build ran the same queries with 1 GiB for each engine. Both finished all 43, and WCOL took 0.64× DuckDB's time on x86-64 and 0.65× on arm64. With 0.5 GiB WCOL refused 6 of the queries, and with 0.25 GiB it refused 28, because they need more than that to start. GitHub marks ${runLink("50595273163", "the run")} as failed for that reason.</p>`,
+          body: `<p>On 20 December an older build, commit ${commitLink("8c1dd409")}, ran the same queries with 1 GiB for each engine. Both finished all 43, and WCOL took 0.64× DuckDB's time on x86-64 and 0.65× on arm64. With 0.5 GiB WCOL refused 6 of the queries, and with 0.25 GiB it refused 28, because they need more than that to start. GitHub marks ${runLink("50595273163", "the run")} as failed for that reason.</p>`,
         },
       ],
     },
     {
       id: "one-machine",
       title: "On one machine",
-      body: `<p>How long do ClickBench's 43 queries take as an engine gets more memory and more cores, and which engines still finish when it has little? We ran WCOL, DuckDB and ClickHouse on one machine, under the same limits.</p>
+      body: `<p>How long do ClickBench's 43 queries take as an engine gets more memory and more cores, and which engines still finish when it has little? On ${daysOf(cells)} we ran WCOL, at commit ${commitLink(wcol[0]!.version)}, DuckDB and ClickHouse on one machine, under the same limits.</p>
 <p>With plenty of memory, ClickHouse is the fastest. On 6 cores with 32 GiB it took ${seconds("clickhouse", 6, 32768)}, WCOL ${seconds("wcol", 6, 32768)} and DuckDB ${seconds("duckdb", 6, 32768)}. With less memory, WCOL slows down the least. On 6 cores with 2 GiB it took ${seconds("wcol", 6, 2048)}, ClickHouse ${seconds("clickhouse", 6, 2048)} and DuckDB ${seconds("duckdb", 6, 2048)}.</p>
 ${legend(ENGINES, (engine) => NAME[engine])}`,
       parts: [
@@ -291,7 +292,7 @@ ${timesTable}
           body: `<p>ClickHouse's total was lower than WCOL's in ${clickhouseAhead.length} of the ${wcol.length} configurations: ${configurations(clickhouseAhead)}.</p>
 <p>On 6 cores with 32 GiB, ClickHouse was faster than WCOL on ${fasterOn(clickhouseMost, wcolMost)} of the 43 queries. ${gap.queries.length} of them, ${listed(gap.queries)}, make up ${gap.seconds.toFixed(0)} of the ${(wcolMost.seconds! - clickhouseMost.seconds!).toFixed(0)} seconds between the two. Most of them group or count columns with many different values, such as URLs and user IDs.</p>
 <p>A few slow queries decide a total. On 6 cores with 4 GiB WCOL's total is lower than ClickHouse's, yet ClickHouse was still faster on ${fasterOn(at("clickhouse", 6, 4096), at("wcol", 6, 4096))} of the 43.</p>
-<p>On 19 December we ran ClickHouse 27.1 and an older WCOL build on the GitHub machines. WCOL took 2.0× ClickHouse's time on x86-64 and 1.6× on arm64, and was slower on 41 and 39 of the 43 queries. It is furthest behind on queries with many groups and on exact distinct counts. <a href="${MAIN}/docs/benchmarks.md#against-clickhouse-in-a-lab-run">Setup and results</a>.</p>`,
+<p>On 19 December we ran ClickHouse 27.1 and an older WCOL build, commit ${commitLink("dbf2467")}, on the GitHub machines. WCOL took 2.0× ClickHouse's time on x86-64 and 1.6× on arm64, and was slower on 41 and 39 of the 43 queries. It is furthest behind on queries with many groups and on exact distinct counts. <a href="${MAIN}/docs/benchmarks.md#against-clickhouse-in-a-lab-run">Setup and results</a>.</p>`,
         },
         {
           id: "startup",
@@ -310,7 +311,7 @@ ${rowsPanel("All 43 queries, cold", coldRows, coldScale)}
 </div>
 <figcaption>Total time for the 43 queries run cold: the first try of each, with the data file not yet in memory. Further left is faster. A hollow mark is an engine that did not finish every query, so it has no total. 12 threads are two on each of the ${CORES} cores.</figcaption>
 </figure>
-<p>ClickBench's cold score adds the time to start to the first try of every query, and then counts every query the same. By that score WCOL came first in ${scoredFirst === wcol.length ? "all" : `${scoredFirst} of the`} ${wcol.length} configurations. Without the time to start, ClickHouse would come first in ${clickhouseBest.length} of them, all with ${memoryName(Math.min(...clickhouseBest.map((cell) => cell.memoryMib)))} or more.</p>
+<p>Unlike that total, ClickBench's cold score adds the time to start to the first try of every query, and then counts every query the same. By that score WCOL came first in ${scoredFirst === wcol.length ? "all" : `${scoredFirst} of the`} ${wcol.length} configurations. Without the time to start, ClickHouse would come first in ${clickhouseBest.length} of them, all with ${memoryName(Math.min(...clickhouseBest.map((cell) => cell.memoryMib)))} or more.</p>
 <details>
 <summary>The numbers in a table</summary>
 <p>Time to start:</p>
@@ -423,7 +424,7 @@ ${byConfiguration((cell) => sizeText(cell.writtenMib))}
       body: `<p>This is how we ran the engines on one machine. How we ran WCOL against DuckDB 2.0.1 is <a href="#duckdb">beside its results</a>.</p>
 <ul>
 <li>The machine: ${machine} of memory.</li>
-<li>WCOL is commit <a href="${GITHUB}/commit/${wcol[0]!.version}">${wcol[0]!.version}</a>, DuckDB is ${versionOf(cells, "duckdb")} and ClickHouse is ${versionOf(cells, "clickhouse")}. We measured all three on ${daysOf(cells)}.</li>
+<li>DuckDB is ${versionOf(cells, "duckdb")} and ClickHouse is ${versionOf(cells, "clickhouse")}.</li>
 <li>Each engine ran one thread a core, or two with 12 threads, and had no swap. The memory limit is a hard one, and it covers the engine's file cache too. We told each engine to use ${budgets(cells)}.</li>
 <li>Each query ran three times, the first with the file out of the cache. We show the faster of the second and third. A run was stopped after 300 seconds.</li>
 <li>We ran one query in every configuration on every engine, in an order drawn at random, and then the next query. So a change in the machine touches them all alike. The configurations with 32 GiB and 1, 2, 4 or 12 threads ran the same way, right after the rest. Before and after them we ran eight queries with 32 GiB on 6 cores again, and each engine's total came out within 2% of the first.</li>

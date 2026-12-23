@@ -4,6 +4,9 @@ import { shellHtml } from "../src/browser/highlight.ts";
 
 export const GITHUB = "https://github.com/davidgtonge/wcol";
 export const MAIN = `${GITHUB}/blob/main`;
+export const LATEST = `${GITHUB}/releases/latest/download`;
+/** The latest release, for the footer. */
+const RELEASE = "v0.1.2";
 
 const NAV = [
   ["/", "WCOL"],
@@ -19,6 +22,8 @@ function nav(current: Route): string {
   const links = NAV.map(([href, label]) => `<a href="${href}"${href === current ? ' aria-current="page"' : ""}>${label}</a>`);
   return `<nav class="site-nav" aria-label="Site">${links.join("")}<theme-toggle></theme-toggle></nav>`;
 }
+
+const FOOTER = `<footer class="site-footer"><a href="${GITHUB}">GitHub</a><a href="${MAIN}/LICENSE">MIT licence</a><a href="${GITHUB}/releases/tag/${RELEASE}">${RELEASE}</a><a href="${MAIN}/ROADMAP.md">Roadmap</a><span>Dave Tonge</span></footer>`;
 
 /** What the links and their toggle need. The script comes before anything is drawn. */
 const NAV_HEAD = `<script src="/theme.js"></script>
@@ -43,20 +48,20 @@ ${nav(route)}
 <main${route === "/" ? ' class="home"' : ""}>
 ${body}
 </main>
+${FOOTER}
 </body>
 </html>
 `;
 }
 
-/** The browser demo's own page, with the site's links above it. */
+/** The browser demo's own page, between the site's links and its footer. */
 export function playground(app: string): string {
   return app
     .replace("</head>", `${NAV_HEAD}\n</head>`)
     .replace("<body>", `<body>\n${nav("/playground/")}`)
+    .replace("</body>", `${FOOTER}\n</body>`)
     .replace(/<title>.*<\/title>/, "<title>Playground · WCOL</title>");
 }
-
-export const LATEST = `${GITHUB}/releases/latest/download`;
 
 export const snippet = (commands: string) => `<div class="snippet"><pre><code>${shellHtml(commands)}</code></pre></div>`;
 
@@ -72,14 +77,22 @@ export function howItWorks(diagram: string): string {
 <p>WCOL turns a query into small tasks that pass data to one another. A large <code>GROUP BY</code> looks like this:</p>
 <figure>${diagram}</figure>
 
-<h2>Planning</h2>
-<p>WCOL first reads the file's footer, which holds the schema and statistics for each row group (a slice of the table's rows). From these it works out which columns to read, which row groups cannot match the <code>WHERE</code> clause, and how many tasks to run. The footer alone can answer a plain <code>COUNT(*)</code>.</p>
+<h2>Four ideas</h2>
+<ul>
+<li><strong>The same kernels on every host.</strong> The tasks, and the kernels that do their computing, are the same Rust code on your machine, in the browser and on Cloudflare.</li>
+<li><strong>One memory budget.</strong> On your machine, all the tasks of a query draw their memory from it.</li>
+<li><strong>Partitioned streams.</strong> A hash of the group key decides which reducer a group goes to, so reducers never talk to each other.</li>
+<li><strong>Fused column operations.</strong> A scan checks simple filters while it decodes a column, and lends the decoded columns to its combiner instead of copying them.</li>
+</ul>
+
+<h2>Planner</h2>
+<p>The planner reads the file's footer, which holds the schema and statistics for each row group (a slice of the table's rows). From these it works out which columns to read, which row groups cannot match the <code>WHERE</code> clause, and how many tasks to run. The footer alone can answer a plain <code>COUNT(*)</code>.</p>
 
 <h2>Scans</h2>
-<p>Scans read the row groups in parallel. When a scan finishes one, it takes the next, so one slow scan does not hold up the rest. Each scan decodes the columns the query needs, filters them, and starts grouping at once. It then passes on partial totals instead of rows. Repeated text stays as short dictionary numbers for as long as possible, which is cheaper to compare than the text.</p>
+<p>Scans read the row groups in parallel. When a scan finishes one, it takes the next, so one slow scan does not hold up the rest. Each scan decodes the columns the query needs, filters them, and starts grouping at once, in its combiner. It then passes on partial totals instead of rows. Repeated text stays as short dictionary numbers for as long as possible, which is cheaper to compare than the text.</p>
 
-<h2>Hash partitioning</h2>
-<p>Every partial total is sent to a reducer chosen by a hash of its group key. All the parts of one group therefore meet in the same reducer, and reducers never need to talk to each other. If the planner expects few groups, it skips this step and one task merges everything.</p>
+<h2>Reducers and finaliser</h2>
+<p>All the partial totals of one group meet in the same reducer, which merges them. The finaliser then sorts, limits and formats the answer. If the planner expects few groups, it leaves the reducers out, and the finaliser merges everything.</p>
 
 <h2>Memory and spill</h2>
 <p>A query runs inside a memory budget. Before it starts, WCOL sets aside the least memory each task can work with, and refuses the query if that does not fit. Tasks get more as they need it, while there is some left. A reducer that runs out writes its groups out in partitions, to disk or to R2 storage on Cloudflare, then merges one partition at a time. A slow task makes the tasks that feed it wait, so data does not pile up between them.</p>

@@ -12,11 +12,12 @@ const read = (file: string) => fs.readFileSync(path.join(ROOT, file), "utf8");
 const THEME = "src/browser/theme.css";
 const COLOUR = /#(?:[0-9a-f]{3,4}){1,2}\b|\b(?:rgb|hsl|hwb|lab|lch|oklab|oklch)a?\(/i;
 
-test("every page has the toggle, and the script before its body", () => {
+test("every page has the toggle, the script before its body, and the footer", () => {
   for (const html of [page("/docs/", "Docs", "<h1>Docs</h1>"), playground(read("src/browser/index.html"))]) {
     assert.match(html, /<script src="\/theme\.js"><\/script>[^]*<\/head>/);
     assert.match(html, /<link rel="stylesheet" href="[^"]*theme\.css">/);
     assert.match(html, /<nav class="site-nav"[^]*<theme-toggle><\/theme-toggle><\/nav>/);
+    assert.match(html, /<footer class="site-footer">[^]*<\/footer>\s*<\/body>/);
   }
 });
 

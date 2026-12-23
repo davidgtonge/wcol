@@ -377,6 +377,9 @@ fn remove_if_stopped(signals: libc::sigset_t, folder: std::path::PathBuf) {
 fn main() {
     let ran = parse_args().and_then(|args| {
         alloc_track::fit_pages_to_budget(Some(args.budget));
+        if args.output.is_some() {
+            alloc_track::free_at_once(args.budget);
+        }
         run(&args, &mut std::io::stdout().lock())
     });
     if let Err(why) = ran {

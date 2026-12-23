@@ -672,6 +672,14 @@ A panic in a task, as it opens, steps or ends (its sink's flush included), is th
   (`purge_delay` 0) saved another 10 to 20 MiB but cost 1.41x over those nine queries, 1.6 to
   1.8x on the short ones, which fault their pages in again every run; CI's bench, with both,
   went from 0.63 to 0.80 of DuckDB's time on arm64.
+- **An export under a budget below 256 MiB gives freed pages back at once** (2026-12-23,
+  `alloc_track::free_at_once`). It frees batches and encoded pages all the time, so mimalloc's
+  second of kept pages holds 50 to 130 MB of them however small the budget. Converting 105
+  columns of CSV on six threads at a 72 MB budget took 145 MB of anonymous memory, and takes 43
+  now; at 192 MB and up the budget covers them. Under a cgroup's 96 MiB with four threads, the
+  kernel stopped the conversion before and does not now. It costs an export 10 to 30% of its
+  time (arm64 container), so larger budgets keep the pages. A query's tables stay until it ends,
+  and `purge_delay` 0 cost short queries more, as above: they keep them at any budget.
 - **Spill is on disk, not in engine memory.** It is reported as bytes spilled, apart from the
   budget. It goes under `TMPDIR`: where that is a tmpfs, as `/tmp` is on many Linux hosts,
   spill is memory after all, charged to a cgroup as shared memory, so such a host needs

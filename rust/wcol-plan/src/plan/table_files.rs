@@ -151,7 +151,7 @@ impl<'a> TableFiles<'a> {
                 .fold(0, |sum, chunk| sum.saturating_add(chunk.pages.uncompressed)),
             #[cfg(feature = "csv")]
             Self::Csv(_, csv) => {
-                let columns = csv.leaves.len() as u64;
+                let columns = csv.leaves.len().max(1) as u64;
                 let share = (0..csv.leaves.len() as u32).filter(|&column| read(column));
                 csv.bytes() / columns * share.count() as u64
             }

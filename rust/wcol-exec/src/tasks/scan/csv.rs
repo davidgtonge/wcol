@@ -301,12 +301,8 @@ impl CsvScan {
         for (k, column) in columns.iter().enumerate() {
             let starts = &mut batch.spans.starts[k][..found.rows];
             let lengths = &mut batch.spans.lengths[k][..found.rows];
-            let bytes = window.unparsed_mut()?;
-            if column.id + 1 == dialect.columns {
-                trim_returns(bytes, starts, lengths);
-            }
-            unquote(bytes, starts, lengths)
-                .map_err(|at| window.malformed(Malformed::Quote { at }, dialect))?;
+            bare(window.unparsed_mut()?, dialect, column.id, starts, lengths)
+                .map_err(|why| window.malformed(why, dialect))?;
             for (present, &length) in batch.present[k].iter_mut().zip(&*lengths) {
                 *present = u8::from(length != 0);
             }
@@ -445,6 +441,21 @@ impl Window {
         let what = format!("column {name} is {kind}, but holds {field:?}{help}");
         self.bad(start, what)
     }
+}
+
+/// Take off `column`'s fields what is around their values: the carriage return of a CRLF, and
+/// quotes.
+pub fn bare(
+    bytes: &mut [u8],
+    dialect: &Dialect,
+    column: u32,
+    starts: &mut [u32],
+    lengths: &mut [u32],
+) -> Result<(), Malformed> {
+    if column + 1 == dialect.columns {
+        trim_returns(bytes, starts, lengths);
+    }
+    unquote(bytes, starts, lengths).map_err(|at| Malformed::Quote { at })
 }
 
 /// Take the carriage return of a CRLF off a row's last fields.

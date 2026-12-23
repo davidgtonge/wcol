@@ -3,7 +3,7 @@
  * or `text` block, right under it is an example, and what is under it is what it printed:
  *
  * - `sql` runs on the sample, with the native command.
- * - `sh` and `js` run in data/, beside the sample. `WCOL_URL` leads to both Workers on a local
+ * - `sh` and `js` run in a folder of their own, beside the sample. `WCOL_URL` leads to both Workers on a local
  *   Miniflare, and what they ask of R2 with `wrangler --remote` goes to its bucket.
  *
  * tests/docs-examples.test.ts holds the pages to this. After a change, write the answers anew:
@@ -13,7 +13,6 @@
 
 import { execFile } from "node:child_process";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { ROOT } from "./harness.ts";
@@ -53,9 +52,9 @@ export function table(json: string): string {
   return line(columns.map(cell)) + line(columns.map((_, at) => (isNumbers(at) ? "---:" : "---"))) + rows.map((row) => line(row.map(cell))).join("");
 }
 
-const outputOf = (command: string, args: readonly string[], env: NodeJS.ProcessEnv): Promise<Output> =>
+const outputOf = (command: string, args: readonly string[], cwd: string, env: NodeJS.ProcessEnv): Promise<Output> =>
   new Promise((resolve) => {
-    execFile(command, args, { cwd: DATA, env, timeout: 60_000 }, (error, stdout, stderr) => resolve(error ? { ok: false, text: stderr } : { ok: true, text: stdout }));
+    execFile(command, args, { cwd, env, timeout: 60_000 }, (error, stdout, stderr) => resolve(error ? { ok: false, text: stderr } : { ok: true, text: stdout }));
   });
 
 /** What the wrangler file sets for the coordinator. */
@@ -75,7 +74,9 @@ export const missing = (): string | undefined => (fs.existsSync(COMMAND) ? undef
 
 /** The native command, and both Workers with the sample in their bucket. */
 export async function openHost(): Promise<Host> {
-  const stored = fs.mkdtempSync(path.join(os.tmpdir(), "wcol-docs-"));
+  // In the checkout, where `npx` finds its wrangler.
+  const stored = fs.mkdtempSync(path.join(DATA, "docs-"));
+  fs.symlinkSync(path.join(DATA, SAMPLE), path.join(stored, SAMPLE));
   const secrets = { WCOL_API_TOKEN: "local", WCOL_SHUTDOWN_SECRET: "local" };
   const workers = localWorkers(
     { ...shippedSettings(), ...secrets },
@@ -87,7 +88,7 @@ export async function openHost(): Promise<Host> {
   const url = await workers.ready;
   await (await workers.getR2Bucket("OUTPUT")).put("hits.parquet", fs.readFileSync(path.join(DATA, SAMPLE)));
   const env = { ...process.env, ...secrets, WCOL_URL: url.origin, PATH: `${path.dirname(COMMAND)}:${process.env.PATH}` };
-  const query = (sql: string) => outputOf(COMMAND, [SAMPLE, sql], env);
+  const query = (sql: string) => outputOf(COMMAND, [SAMPLE, sql], stored, env);
   return {
     query,
     run: async (language, code, format) => {
@@ -97,8 +98,8 @@ export async function openHost(): Promise<Host> {
       }
       const { text } =
         language === "js"
-          ? await outputOf("node", ["--input-type=module", "-e", code], env)
-          : await outputOf("bash", ["-o", "pipefail", "-c", code.replaceAll("--remote", `--persist-to ${stored}`)], env);
+          ? await outputOf("node", ["--input-type=module", "-e", code], stored, env)
+          : await outputOf("bash", ["-o", "pipefail", "-c", code.replaceAll("--remote", `--persist-to ${stored}`)], stored, env);
       return block(text, format);
     },
     close: async () => {

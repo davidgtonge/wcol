@@ -11,6 +11,7 @@ fn columns() -> Vec<Column<'static>> {
         integer: kind == ColumnKind::Number,
         float: None,
         print,
+        narrow: false,
         side: None,
     };
     vec![

@@ -73,6 +73,8 @@ impl RowHashes {
         self.heads.extend_from_slice(rows);
         self.words.resize(n, 0);
         self.folds.resize(n, Fold::START);
+        // Exactly: a task asks its host for one copy of the text (`RowSink::text_copies`).
+        self.keys.reserve_exact(end.saturating_sub(self.keys.len()));
         self.keys.resize(end, 0);
         self.hashes.resize(n, 0);
         let scratch = build::Scratch {

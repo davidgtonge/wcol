@@ -481,16 +481,16 @@ fn row_span(
         Ok(_) => Err(WcolError::from("projection row range produced no rows")),
         // Decided from the row itself, not the error text: one row that cannot fit any
         // frame fails the same way on every retry.
-        Err(err) if start < view.row_count && single_row_body_len(view, start)? > budget => {
+        Err(err) if start < view.row_count => match single_row_body_len(view, start)? {
             // A row no frame holds is WCOL's limit on valid data.
-            Err(WcolError::new(
+            row if row > budget => Err(WcolError::new(
                 ErrorClass::Refused,
                 format!(
-                    "wcs: single_row_too_large (dict_scope={} rows=1 max={max_payload}): {err}",
-                    view.dict_scope
+                    "a row takes {row} bytes, more than the {budget} WCOL can send in one frame"
                 ),
-            ))
-        }
+            )),
+            _ => Err(err),
+        },
         Err(err) => Err(err),
     }
 }

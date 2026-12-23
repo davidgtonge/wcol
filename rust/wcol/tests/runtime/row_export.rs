@@ -6,8 +6,10 @@
 mod temp;
 
 use std::io::Write;
+use wcol_exec::tasks::finalise::coordinator::ExportFormat;
 
 use temp::TempPath;
+use wcol_data::catalog::Logical;
 use wcol_data::OwnedWcolBatch;
 use wcol_parquet::{open_plan, ParquetEncode, ParquetEncodeConfig, ParquetSinkColumn};
 use wcol_plan::plan::{plan_query_graph, PhysicalPlannerConfig, ScanPlan, Shape, WcolPhysicalPlan};
@@ -33,11 +35,12 @@ fn source_bytes() -> Vec<u8> {
             optional: false,
             physical: 2,
             type_length: 0,
-            date: false,
+            logical: Logical::None,
         }],
         ParquetEncodeConfig {
             max_row_group_rows: 10,
             max_row_groups: 8,
+            ..ParquetEncodeConfig::default()
         },
     )
     .unwrap();
@@ -58,7 +61,7 @@ fn ordered_export_on_two_nodes_range_partitions_our_own_file() {
     let source = write_temp("src-range", &source_bytes());
     let (_, footer) = open_plan(&source).unwrap();
     let config = PhysicalPlannerConfig {
-        parquet_row_group_rows: Some(8),
+        parquet: Some(ExportFormat::plain(8)),
         ..PhysicalPlannerConfig::default()
     };
     let (_, physical) = plan_query_graph(

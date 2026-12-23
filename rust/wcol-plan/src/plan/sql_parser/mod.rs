@@ -16,13 +16,16 @@ mod cut;
 mod fold;
 mod fuse;
 mod inline;
+mod kept_rows;
 mod lexer;
 mod lift;
 mod lower;
 mod nest_join;
 mod one_row;
+mod order_joins;
 mod over_groups;
 mod parser;
+mod qualify;
 mod ranks;
 mod scalar;
 mod split;
@@ -39,6 +42,28 @@ use lexer::*;
 pub use lower::one_value;
 use parser::*;
 pub use unnest::unnest;
+
+/// What a query's rewrites know of a table before it is planned: its columns' names, its rows,
+/// and, by a column's place, a bound on how many values it has, where the footers give one.
+pub struct TableShape<'t> {
+    pub name: &'t str,
+    pub columns: Vec<&'t str>,
+    pub rows: u64,
+    /// Asked of a join's keys alone, as it reads the statistics of every row group.
+    pub values: Box<dyn Fn(usize) -> Option<u64> + 't>,
+}
+
+/// `query`, as parsed, of `tables`: each column named with its table ([`qualify`]) and its JOINs
+/// in the order they run ([`order_joins`]). The names it makes up are kept in `names`.
+pub fn arrange<'a>(
+    query: &mut Written<'a>,
+    tables: &[TableShape<'_>],
+    names: &'a Names,
+) -> Result<(), PlanError> {
+    qualify::qualify(query, tables, names)?;
+    order_joins::order_joins(query, tables);
+    Ok(())
+}
 
 pub fn parse_query(input: &str) -> PResult<Written<'_>> {
     Parser::new(input)?.parse_query()

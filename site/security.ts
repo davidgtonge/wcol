@@ -1,0 +1,116 @@
+/** The Security page. Its table of dependencies is read from Cargo.lock as the site is built. */
+
+import { execFileSync } from "node:child_process";
+import path from "node:path";
+import { GITHUB, MAIN, snippet } from "./pages.ts";
+import { unsafeTable } from "./unsafe.ts";
+
+const RUST = path.join(import.meta.dirname, "../rust");
+
+/** What each crate does here. A crate with no entry stops the build, so none is added unseen. */
+const USES: Readonly<Record<string, string>> = {
+  "cfg-if": "Picks code for each platform, for dlmalloc",
+  "compact-parquet-thrift": "Reads Parquet's metadata. Written by WCOL's author",
+  cty: "C's types, for mimalloc",
+  dlmalloc: "Allocates memory in WebAssembly and in the container",
+  httparse: "Reads HTTP requests in the container",
+  itoa: "Writes integers as text, for serde_json",
+  libc: "Asks the system about memory and CPU time",
+  "libmimalloc-sys": "mimalloc itself, which is C",
+  lz4_flex: "Compresses groups that spill",
+  memchr: "Searches text",
+  mimalloc: "Allocates memory",
+  "regex-automata": "Runs regular expressions",
+  "regex-syntax": "Parses regular expressions",
+  "rustc-hash": "Hashes the values in a filter's list",
+  serde_core: "What serde_json is built on",
+  serde_json: "Reads and writes JSON",
+  thiserror: "Defines error messages",
+  "xxhash-rust": "Hashes group keys and distinct values",
+  zmij: "Writes decimals as text, for serde_json",
+  "zstd-sys": "Reads ZSTD pages with Facebook's zstd, which is C",
+};
+
+type Crate = { readonly name: string; readonly version: string; readonly licence: string; readonly source: string };
+
+/** The crates from outside this repository inside a build. Macros run only in the compiler, so they are left out. */
+function crates(...build: readonly string[]): readonly Crate[] {
+  const tree = execFileSync("cargo", ["tree", "--locked", "--edges=normal,no-proc-macro", "--prefix=none", "--no-dedupe", "--format={p}|{l}|{r}", ...build], { cwd: RUST, encoding: "utf8" });
+  return [...new Set(tree.split("\n"))]
+    .filter((line) => line !== "" && !line.includes(`(${RUST}`))
+    .map((line) => {
+      const [crate, licence, source] = line.split("|");
+      const [name, version] = crate!.split(" ");
+      return { name: name!, version: version!.slice(1), licence: licence!, source: source! };
+    });
+}
+
+const RELEASED = ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", "aarch64-apple-darwin", "x86_64-pc-windows-msvc"];
+
+function dependencyTable(): string {
+  const machine = crates("--package=wcol", ...RELEASED.map((target) => `--target=${target}`));
+  const browser = crates("--package=wcol-node-wasm", "--package=wcol-coordinator-wasm", "--target=wasm32-unknown-unknown");
+  const container = crates("--package=wcol-reducer-server", "--target=x86_64-unknown-linux-musl");
+  const hosts = [machine, browser, [...browser, ...container]].map((host) => new Set(host.map(({ name }) => name)));
+  const all = new Map([...machine, ...browser, ...container].map((crate) => [`${crate.name} ${crate.version}`, crate]));
+  const rows = [...all.values()]
+    .sort((a, b) => a.name.localeCompare(b.name))
+    .map(({ name, version, licence, source }) => {
+      const use = USES[name];
+      if (use === undefined) throw new Error(`${name} is a new dependency: say what it does in site/security.ts`);
+      const cells = hosts.map((host) => (host.has(name) ? `<td class="yes">Yes</td>` : `<td class="no">No</td>`));
+      return `<tr><th scope="row"><a href="${source}">${name}</a> ${version}<small>${use}. ${licence}</small></th>${cells.join("")}</tr>`;
+    });
+  return `<table class="features">
+<thead><tr><td></td><th scope="col">Your machine</th><th scope="col">Browser</th><th scope="col">Cloudflare</th></tr></thead>
+<tbody>
+${rows.join("\n")}
+</tbody>
+</table>`;
+}
+
+export function security(): string {
+  return `<h1>Security</h1>
+
+<h2>Your data</h2>
+<ul>
+<li><strong>On your machine,</strong> the <code>wcol</code> command makes no network connections. It reads the file you name and never changes it. Some queries write temporary files, which hold your data unencrypted and are deleted when the query ends, even if it crashes.</li>
+<li><strong>In the browser,</strong> a file you open stays on your computer. If you enter a URL, your browser fetches the file straight from that server.</li>
+<li><strong>On Cloudflare,</strong> WCOL runs in your own account and reads from your own R2 storage.</li>
+</ul>
+
+<h2 id="verify">Verify a download</h2>
+<p>Releases after v0.1.3 carry a signed record of the commit and workflow that built each archive. Check one with the <a href="https://cli.github.com/">GitHub CLI</a> before you unpack it:</p>
+${snippet(`gh attestation verify wcol-linux-x86_64.tar.gz \\
+  --repo davidgtonge/wcol \\
+  --signer-workflow davidgtonge/wcol/.github/workflows/release.yml`)}
+<p>This shows that GitHub built the file from WCOL's public code, and that nobody has changed it since. It does not show that the code is free of bugs.</p>
+
+<h2 id="dependencies">Dependencies</h2>
+<p>These are all the outside Rust libraries that WCOL includes, with their licences. The browser build has no JavaScript libraries.</p>
+${dependencyTable()}
+<p>The versions are those in <a href="${MAIN}/rust/Cargo.lock">Cargo.lock</a> when this page was built. Each release has its own list, with the full licences, in the <code>THIRD-PARTY-LICENSES</code> file in its archive. Tools that only build or test WCOL are not listed.</p>
+
+<h2 id="unsafe">Unsafe Rust</h2>
+<p>Rust checks that a program uses memory correctly. Code marked <code>unsafe</code> does something the compiler cannot check, so its author has to get it right. These are all the places WCOL uses it:</p>
+${unsafeTable()}
+<p>Code that only tests or benchmarks WCOL is not counted, except where the table says so. Some of the libraries above have <code>unsafe</code> code of their own.</p>
+
+<h3>The WebAssembly calls</h3>
+<p>Most of the uses are these. They are many small functions that do the same thing: take a number from JavaScript and turn it back into data.</p>
+<ul>
+<li><strong>What Rust checks:</strong> when JavaScript fills or empties one of WCOL's own buffers, Rust checks which buffer it is and how many bytes it holds. A wrong number gives an error.</li>
+<li><strong>What it trusts:</strong> the addresses themselves. Only WCOL's own JavaScript passes them, never your query or your file. A mistake there could crash a query or give a wrong answer.</li>
+<li><strong>What contains a mistake:</strong> WebAssembly can only reach its own memory, not the rest of the page or your computer. In the browser each query starts with fresh memory, and on Cloudflare each attempt at a job does.</li>
+</ul>
+
+<h2>What to know</h2>
+<ul>
+<li>WCOL is young, and nobody outside the project has audited it.</li>
+<li>mimalloc and zstd are written in C, which has none of Rust's checks. WCOL's <code>unsafe</code> code is <a href="#unsafe">listed above</a>. We do not yet run Miri, which finds mistakes in such code, or fuzz tests.</li>
+<li>The <code>wcol</code> command does not isolate itself from your system. Take care with Parquet files from people you do not trust. The playground runs inside your browser's sandbox.</li>
+</ul>
+
+<h2>Report a vulnerability</h2>
+<p><a href="${GITHUB}/security/advisories/new">Report it privately on GitHub</a>, not in a public issue. Fixes go into the next release.</p>`;
+}

@@ -2,6 +2,7 @@ use super::*;
 use crate::program::stream_program::plan_operator;
 use crate::program::types::{AggKind, SortTarget};
 use crate::tasks::scan::program::scanner::fixtures::{catalog, two_row_groups};
+use wcol_data::catalog::Logical;
 use wcol_predicate::{CmpOp, Literal};
 
 const SIZED: ScannerSettings = ScannerSettings {
@@ -95,7 +96,7 @@ fn int64(column: u32) -> ExportColumn {
         optional: column == 0,
         physical: 2,
         type_length: 0,
-        date: false,
+        logical: Logical::None,
     }
 }
 
@@ -200,7 +201,7 @@ fn every_output_round_trips() {
         splits: vec![vec![Literal::Int(0)], vec![Literal::Int(1)]],
     };
     let parquet = RowSend::Parquet {
-        row_group_rows: 1000,
+        format: ExportFormat::plain(1000),
         columns: [2, 0].map(int64).to_vec(),
         partition_columns: vec![1],
     };

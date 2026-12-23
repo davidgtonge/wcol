@@ -51,6 +51,13 @@ cargo install --git https://github.com/davidgtonge/wcol --locked wcol
 wcol file.parquet 'SELECT COUNT(*) FROM t' --table t
 ```
 
+A query of several tables, or of a table of several files, names them with `--source`:
+
+```bash
+wcol --source orders=o1.parquet,o2.parquet --source customer=customer.parquet \
+  'SELECT c.name, COUNT(*) AS orders FROM orders o JOIN customer c ON o.custkey = c.custkey GROUP BY c.name'
+```
+
 `cargo install` does not read this repository's build settings. On an x86-64 CPU with AVX2, set
 `RUSTFLAGS='-C target-cpu=x86-64-v3'` for the instructions the released binaries use.
 
@@ -61,8 +68,8 @@ quarters of the memory, or all but 1 GiB on a machine with more than 4 GiB. `--t
 ## What it runs
 
 `GROUP BY`, `HAVING`, `ORDER BY`, `DISTINCT`, `WITH`, subqueries, set operations, window functions,
-and joins of a file with itself. Files are Parquet, uncompressed or with Snappy, and on your machine
-with ZSTD too. Joins of several files, CSV and Iceberg are on the [roadmap](ROADMAP.md).
+and on your machine, joins of several files. Files are Parquet, uncompressed or with Snappy, and on
+your machine with ZSTD too. CSV and Iceberg are on the [roadmap](ROADMAP.md).
 
 [What is supported](https://wcol.dev/docs/#features) lists this for each place WCOL runs, and
 [SQL in full](docs/sql.md) has the detail. WCOL is young, and refuses what it cannot run

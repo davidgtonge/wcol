@@ -1,6 +1,6 @@
 use super::*;
 use crate::program::types::{AggExpr, AggKind, SortKey, SortTarget};
-use crate::tasks::finalise::coordinator::ExportColumn;
+use crate::tasks::finalise::coordinator::{ExportColumn, ExportFormat};
 use crate::tasks::output::{Combines, Kept, RowOutput};
 use crate::tasks::reduce::Unsupported;
 use crate::tasks::row_sink::RowSink;
@@ -135,7 +135,7 @@ fn file(ids: &[u32]) -> Vec<ExportColumn> {
         optional: column.optional,
         physical: column.physical,
         type_length: column.type_length,
-        date: column.date,
+        logical: column.logical,
     });
     columns.collect()
 }
@@ -144,7 +144,7 @@ fn file(ids: &[u32]) -> Vec<ExportColumn> {
 #[test]
 fn row_outputs_write_their_ports() {
     let parquet = |partition_columns| RowSend::Parquet {
-        row_group_rows: 100,
+        format: ExportFormat::plain(100),
         columns: file(&[0, 2]),
         partition_columns,
     };
@@ -508,7 +508,7 @@ fn parquet_bytes_wait_on_the_port_as_rows_arrive() {
             vec![0, 1]
         };
         let send = RowSend::Parquet {
-            row_group_rows: 2,
+            format: ExportFormat::plain(2),
             columns: file(&columns),
             partition_columns: partition_columns.clone(),
         };

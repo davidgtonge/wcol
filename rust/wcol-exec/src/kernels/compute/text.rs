@@ -73,16 +73,20 @@ impl Regex {
     }
 
     /// `pattern` compiled with the groups `captures` names. A pattern `regex-automata` cannot
-    /// compile is an error, as is one past [`PATTERN_BYTES`]. Built without Unicode's classes,
-    /// the compiler refuses `\w`, `\d`, `\s` and `\b`, which RE2 reads as ASCII and those
-    /// classes would read as Unicode; `.` matches a codepoint and `(?i)` folds Unicode's simple
+    /// compile is an error, as is one past [`PATTERN_BYTES`]. `\w`, `\d` and `\s` are ASCII's,
+    /// as in RE2 ([`ascii_classes`]); built without Unicode's classes, the compiler refuses
+    /// `\b` and `\p`. `.` matches a codepoint and `(?i)` folds Unicode's simple
     /// case, as in RE2. The caches are made here; their stacks and the backtracker's visited
     /// set grow, doubling, to what the longest value searched needs, within [`REGEX_BYTES`].
     fn compiled(pattern: &str, captures: WhichCaptures) -> Result<Self, String> {
         let error = |err: &dyn std::fmt::Display| format!("regular expression {pattern:?}: {err}");
         // Worded as the NFA compiler words it: formatting the syntax error itself links its
         // notation, about 17 KB of each Wasm.
-        let hir = syntax::parse(pattern).map_err(|_| error(&"error parsing pattern"))?;
+        let unparsed = || error(&"error parsing pattern");
+        if !parses(pattern) {
+            return Err(unparsed());
+        }
+        let hir = syntax::parse(&ascii_classes(pattern)).map_err(|_| unparsed())?;
         let config = (thompson::Config::new())
             .nfa_size_limit(Some(PATTERN_BYTES))
             .which_captures(captures);
@@ -180,8 +184,32 @@ fn before_dot_star_end(hir: &Hir) -> Option<Hir> {
     (*dot_star == any && *end == Hir::look(Look::End)).then(|| Hir::concat(head.to_vec()))
 }
 
+/// `pattern`, which [`parses`], with `\d`, `\w`, `\s` and their negations written as the ASCII
+/// sets RE2 reads them as, in a bracketed class too, which may hold another. Only a pattern that
+/// parses may be rewritten: in `[!-\d]`, no range, the set's `[` would end one.
+fn ascii_classes(pattern: &str) -> String {
+    let mut out = String::with_capacity(pattern.len());
+    let mut chars = pattern.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('d') => out.push_str("[0-9]"),
+            Some('D') => out.push_str("[^0-9]"),
+            Some('w') => out.push_str("[0-9A-Za-z_]"),
+            Some('W') => out.push_str("[^0-9A-Za-z_]"),
+            Some('s') => out.push_str(r"[\t\n\f\r ]"),
+            Some('S') => out.push_str(r"[^\t\n\f\r ]"),
+            escaped => out.extend(['\\'].into_iter().chain(escaped)),
+        }
+    }
+    out
+}
+
 /// Whether `pattern` is a regular expression: one that is not, DuckDB refuses too, where one
-/// [`Regex::new`] refuses may use a class this build leaves out, as `\d` and `\pL`.
+/// [`Regex::new`] refuses may use a class this build leaves out, as `\b` and `\pL`.
 pub fn parses(pattern: &str) -> bool {
     regex_syntax::ast::parse::Parser::new()
         .parse(pattern)

@@ -131,9 +131,14 @@ pub(crate) fn plan_join(
     let mut side_scans = [Vec::new(), Vec::new()];
     for at in [build, probe] {
         let config = PhysicalPlannerConfig {
-            max_nodes: sources.nodes(&places[at], config.max_nodes.min(MAX_SIDE_SCANS)),
+            max_nodes: sources.nodes(
+                &places[at],
+                config.max_nodes,
+                MAX_SIDE_SCANS,
+                config.cross_slot,
+            ),
             scans_memory: config.scans_memory.map(|memory| memory / 2),
-            parquet_row_group_rows: None,
+            parquet: None,
             partition_columns: Vec::new(),
             ..config.clone()
         };

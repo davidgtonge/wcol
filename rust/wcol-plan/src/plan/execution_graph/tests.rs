@@ -9,6 +9,7 @@ use wcol_exec::program::stream_program::{
     OP_FINALISE, OP_HASH_REDUCER, OP_JOIN, OP_SCAN, PROGRAM_TAG,
 };
 use wcol_exec::program::types::NodeId;
+use wcol_exec::tasks::finalise::coordinator::ExportFormat;
 use wcol_exec::tasks::finalise::FinaliseInput;
 use wcol_exec::tasks::reduce::program::{HashReducerProgram, SpillTarget};
 use wcol_exec::tasks::scan::program::ScanOutput;
@@ -191,7 +192,7 @@ fn ordered_parquet_range_graph_has_one_writer_per_partition() {
     let (_, footer) = open_plan(&path).unwrap();
     let config = PhysicalPlannerConfig {
         min_bytes_per_node: 1,
-        parquet_row_group_rows: Some(4096),
+        parquet: Some(ExportFormat::plain(4096)),
         ..PhysicalPlannerConfig::for_coordinator(4)
     };
     let (exec, plan, _) = crate::plan::plan_query_job(
@@ -650,7 +651,7 @@ fn built(
 ) {
     let mut config = PhysicalPlannerConfig::default();
     config.hash_aggregate.reducers = Some(reducers);
-    config.parquet_row_group_rows = export_rows;
+    config.parquet = export_rows.map(ExportFormat::plain);
     let (exec, plan) = plan_query_graph(sql, "flat", &flat_footer(), 2, 8, &config).unwrap();
     let steps = crate::plan::result::finalize_steps(merge(&plan)).unwrap();
     (exec, steps)
@@ -758,10 +759,7 @@ fn a_hash_shard_export_is_a_finaliser_of_one_reducer() {
         assert_eq!(export.input, FinaliseInput::Stream);
         assert!(matches!(
             export.steps.last(),
-            Some(CoordinatorStep::Parquet {
-                target_row_group_rows: 4096,
-                ..
-            })
+            Some(CoordinatorStep::Parquet { format, .. }) if *format == ExportFormat::plain(4096)
         ));
     }
 }
@@ -953,7 +951,7 @@ fn a_having_of_no_one_count_is_written_in_shards_of_many_groups() {
     let planned = |sql: &str, memory: u64| {
         let mut config = PhysicalPlannerConfig {
             cross_slot: CrossSlot::Thread,
-            parquet_row_group_rows: Some(4096),
+            parquet: Some(ExportFormat::plain(4096)),
             ..PhysicalPlannerConfig::for_coordinator(1)
         };
         config.within(memory);
@@ -1110,7 +1108,7 @@ fn a_native_export_of_complementary_families_is_a_shard_a_partition_of_many_grou
     let footer = open_plan(&path).unwrap().1;
     let mut config = PhysicalPlannerConfig {
         cross_slot: CrossSlot::Thread,
-        parquet_row_group_rows: Some(4096),
+        parquet: Some(ExportFormat::plain(4096)),
         ..Default::default()
     };
     config.hash_aggregate.reducers = Some(2);

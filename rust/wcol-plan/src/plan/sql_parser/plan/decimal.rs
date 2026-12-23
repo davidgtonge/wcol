@@ -4,7 +4,9 @@
 //! are exact there, such as `x * 0.5`, but `3 * 0.35` lies just short of 1.05, a tie. A jump of
 //! such a one is refused, never answered wrong. `CAST(x AS DOUBLE) * 0.35` is a DOUBLE in both.
 
-use super::{cast_to, column_id, expr_to_literal, function, number_text, Columns, PlanError};
+use super::{
+    cast_to, column_id, expr_to_literal, function, number_text, scaled, Columns, PlanError, Print,
+};
 use crate::plan::sql_parser::{AggFn, BinOp, Expr};
 use wcol_exec::program::compute::CastTo;
 use wcol_predicate::Literal;
@@ -18,7 +20,9 @@ const NOT_HELD: &str = "ROUND, FLOOR, CEIL, SIGN, % or a cast to an integer of a
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum NumberKind {
     Integer,
-    /// A DECIMAL, and the same value.
+    /// A DECIMAL, held as an integer of its digits ([`super::scaled`]).
+    Scaled,
+    /// A DECIMAL, held in a double of the same value.
     Decimal,
     /// A DECIMAL, and the double nearest it: a literal such as 0.35.
     Nearest,
@@ -27,7 +31,7 @@ pub enum NumberKind {
     /// value nor the nearest to it.
     Near,
 }
-use NumberKind::{Decimal, Double, Integer, Near, Nearest};
+use NumberKind::{Decimal, Double, Integer, Near, Nearest, Scaled};
 
 impl NumberKind {
     /// The kind of a result computed from this one, otherwise of its kind.
@@ -80,7 +84,7 @@ impl Columns<'_, '_> {
         let places = places.ok_or(PlanError::Unsupported("ROUND to places but a whole number"))?;
         match self.jumping([value])? {
             // DuckDB fails where an integer's passes its type, which WCOL does not know.
-            Integer | Decimal if places < 0 => Err(PlanError::Unsupported(
+            Integer | Scaled | Decimal if places < 0 => Err(PlanError::Unsupported(
                 "ROUND of a number but a DOUBLE to places before its point",
             )),
             _ => Ok((value, places)),
@@ -89,8 +93,15 @@ impl Columns<'_, '_> {
 
     /// The kind of a value that is one of `values`.
     fn greatest_kind<'e>(&self, values: impl IntoIterator<Item = &'e Expr<'e>>) -> NumberKind {
-        let kinds = values.into_iter().map(|value| self.number_kind(value));
-        kinds.max().unwrap_or(Integer)
+        let kinds = values.into_iter().map(|value| {
+            let digits = scaled::literal(value).is_some();
+            (digits, self.number_kind(value))
+        });
+        let kinds: Vec<_> = kinds.collect();
+        let scaled = kinds.iter().any(|(_, kind)| *kind == Scaled);
+        // A literal beside a DECIMAL held by its digits is held so too.
+        let kinds = kinds.into_iter().filter(|(digits, _)| !(scaled && *digits));
+        kinds.map(|(_, kind)| kind).max().unwrap_or(Integer)
     }
 
     /// What `expr` is as a number: of one that is none, [`Integer`].
@@ -160,8 +171,10 @@ impl Columns<'_, '_> {
 
     /// What the numbers of table column `id` are.
     pub(super) fn held_as(&self, id: u32) -> NumberKind {
-        let column = self.table.get(id as usize);
-        column.and_then(|column| column.float).unwrap_or(Integer)
+        match self.table.get(id as usize) {
+            Some(column) if matches!(column.print, Print::Decimal { .. }) => Scaled,
+            column => column.and_then(|column| column.float).unwrap_or(Integer),
+        }
     }
 }
 
@@ -190,6 +203,7 @@ mod tests {
             integer: float.is_none(),
             float,
             print: Print::Plain,
+            narrow: false,
             side: None,
         };
         let step = |name, kind| column(name, Some(kind));

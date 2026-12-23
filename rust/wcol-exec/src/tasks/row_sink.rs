@@ -3,8 +3,10 @@
 //! feature). The scan task's row output and the finaliser's row tail both write through it,
 //! so both write the same bytes for the same rows.
 
+use std::collections::VecDeque;
+
 use crate::kernels::range::{split_owned_batch, split_rows, RangePartitionPlan};
-use crate::tasks::finalise::coordinator::export_sink_columns;
+use crate::tasks::finalise::coordinator::{export_sink_columns, ExportFormat};
 #[cfg(feature = "coordinator")]
 use crate::tasks::finalise::json::{JsonSink, ResultColumn};
 use crate::tasks::row_sink::partitioned::PartitionedParquetEncode;
@@ -22,19 +24,19 @@ use crate::tasks::scan::program::RowSend;
 /// task's projection, steps and decoded program.
 pub(crate) const SINK_BYTES: usize = 32 << 10;
 
-/// The rows a Parquet sink holds for its row groups before it writes the largest out, whatever
-/// a row group's row count: across every file a partitioned sink has open, or its one file. A
-/// held cell takes about 9 bytes, so a row group of the default 65,536 rows of 105 columns
-/// would hold 60 MiB, and a client may ask for any `u32` of rows.
-pub(crate) const PARQUET_HELD_BYTES: usize = 16 << 20;
-
-/// What a Parquet sink keeps past [`SINK_BYTES`], given batches of at most `batch` bytes. It
-/// writes its held rows out once a batch takes them past [`PARQUET_HELD_BYTES`], so they reach
-/// that and one batch. Writing them holds their columns at up to twice their length, the
-/// encoded row group, and that row group again as it moves to the port: five times the held
-/// bytes, as measured for 105 BIGINT columns (`wcol/tests/runtime/export_memory.rs`).
-pub(crate) fn parquet_sink_bytes(batch: usize) -> Option<usize> {
-    PARQUET_HELD_BYTES.checked_add(batch)?.checked_mul(5)
+/// What a Parquet sink writing `format` keeps past [`SINK_BYTES`], given batches of at most
+/// `batch` bytes. It encodes its held rows once a batch takes them past the format's
+/// `held_bytes`, across every file a partitioned sink has open, so they reach that and one batch.
+/// Without that limit a row group of 65,536 rows of 105 columns would hold 60 MiB, at about 9
+/// bytes a cell, and a client may ask for any `u32` of rows. Encoding them holds their columns at
+/// up to twice their length, the encoded pages, and those again as they move to the port: five
+/// times the held bytes, as measured for 105 BIGINT columns
+/// (`wcol/tests/runtime/export_memory.rs`). A row group of several pages a column holds those up
+/// to its own bytes, and dictionary ids as many until it ends.
+pub(crate) fn parquet_sink_bytes(format: ExportFormat, batch: usize) -> Option<usize> {
+    let held = (format.held_bytes as usize).checked_add(batch)?;
+    let row_group = (format.row_group_bytes as usize).checked_mul(2)?;
+    held.checked_mul(5)?.checked_add(row_group)
 }
 
 /// Where rows go (`RowSend`), each holding what waits for its ports.
@@ -56,7 +58,8 @@ pub(crate) enum RowSink {
     /// Parquet bytes on port 0: one file, or `partitioned.rs`'s frames for several.
     Parquet {
         file: ParquetFile,
-        bytes: Vec<u8>,
+        /// The bytes to send, none of them empty, and how many of the first have gone.
+        pieces: VecDeque<Vec<u8>>,
         sent: usize,
     },
     /// Client JSON on port 0, printed as the port drains. Only the coordinator build links the
@@ -81,17 +84,9 @@ pub(crate) enum ParquetFile {
 }
 
 impl ParquetFile {
-    /// Push `batch`'s rows, then write held rows out past [`PARQUET_HELD_BYTES`]: one file's
-    /// whole row group, as a partitioned sink writes its largest file's.
     fn push_rows(&mut self, batch: &OwnedWcolBatch) -> WcolResult<()> {
         match self {
-            Self::One(encode) => {
-                encode.push_rows(batch)?;
-                if encode.held_bytes() > PARQUET_HELD_BYTES {
-                    encode.write_held_rows()?;
-                }
-                Ok(())
-            }
+            Self::One(encode) => Ok(encode.push_rows(batch)?),
             Self::Partitioned(encode) => encode.push_rows(batch),
         }
     }
@@ -103,10 +98,15 @@ impl ParquetFile {
         }
     }
 
-    fn take_output(&mut self, out: &mut Vec<u8>) {
+    /// The bytes not yet taken, in pieces that follow each other: none of them empty.
+    fn take_pieces(&mut self) -> Vec<Vec<u8>> {
         match self {
-            Self::One(encode) => encode.take_output(out),
-            Self::Partitioned(encode) => encode.take_output(out),
+            Self::One(encode) => encode.take_pieces(),
+            Self::Partitioned(encode) => {
+                let mut frames = Vec::new();
+                encode.take_output(&mut frames);
+                Vec::from_iter((!frames.is_empty()).then_some(frames))
+            }
         }
     }
 }
@@ -114,11 +114,14 @@ impl ParquetFile {
 /// The most row groups one Parquet output holds; a task reaches it only past 8,192 row groups.
 const MAX_ROW_GROUPS: usize = 8_192;
 
-/// The encoder's config: row groups of at most `row_group_rows`.
-fn config(row_group_rows: u32) -> ParquetEncodeConfig {
+/// The encoder's config for a file of `format`.
+fn config(format: ExportFormat) -> ParquetEncodeConfig {
     ParquetEncodeConfig {
-        max_row_group_rows: row_group_rows as usize,
+        max_row_group_rows: format.row_group_rows as usize,
         max_row_groups: MAX_ROW_GROUPS,
+        codec: format.codec,
+        held_bytes: format.held_bytes as usize,
+        row_group_bytes: format.row_group_bytes as usize,
     }
 }
 
@@ -128,15 +131,15 @@ impl RowSink {
         Self::Coordinator(RowBatchWcsEgress::with_frame_bytes(slot_bytes))
     }
 
-    /// One Parquet file of `columns` on port 0, its row groups at most `row_group_rows`.
+    /// One Parquet file of `columns` on port 0.
     pub(crate) fn parquet(
         columns: Vec<ParquetSinkColumn>,
-        row_group_rows: u32,
+        format: ExportFormat,
     ) -> Result<Self, String> {
-        let file = ParquetFile::One(ParquetEncode::open_typed(columns, config(row_group_rows))?);
+        let file = ParquetFile::One(ParquetEncode::open_typed(columns, config(format))?);
         Ok(Self::Parquet {
             file,
-            bytes: Vec::new(),
+            pieces: VecDeque::new(),
             sent: 0,
         })
     }
@@ -175,26 +178,26 @@ impl RowSink {
                 ports: part_ports(*partitions, slot_bytes),
             },
             RowSend::Parquet {
-                row_group_rows,
+                format,
                 columns: file,
                 partition_columns,
             } => {
                 let sink = export_sink_columns(file);
                 if partition_columns.is_empty() {
-                    return Self::parquet(sink, *row_group_rows);
+                    return Self::parquet(sink, *format);
                 }
                 let file = ParquetFile::Partitioned(
                     PartitionedParquetEncode::open(
                         sink,
                         columns,
                         partition_columns,
-                        config(*row_group_rows),
+                        config(*format),
                     )
                     .map_err(|why| why.to_string())?,
                 );
                 Self::Parquet {
                     file,
-                    bytes: Vec::new(),
+                    pieces: VecDeque::new(),
                     sent: 0,
                 }
             }
@@ -251,9 +254,9 @@ impl RowSink {
                 }
                 Ok(())
             }
-            Self::Parquet { file, bytes, .. } => {
+            Self::Parquet { file, pieces, .. } => {
                 file.push_rows(&batch)?;
-                file.take_output(bytes);
+                pieces.extend(file.take_pieces());
                 Ok(())
             }
             #[cfg(feature = "coordinator")]
@@ -277,9 +280,9 @@ impl RowSink {
                 }
                 Ok(())
             }
-            Self::Parquet { file, bytes, .. } => {
+            Self::Parquet { file, pieces, .. } => {
                 file.finish()?;
-                file.take_output(bytes);
+                pieces.extend(file.take_pieces());
                 Ok(())
             }
             #[cfg(feature = "coordinator")]
@@ -300,7 +303,7 @@ impl RowSink {
                 .iter()
                 .position(|port| port.egress.has_pending_output())
                 .map(|port| port as u32),
-            Self::Parquet { bytes, sent, .. } => (*sent < bytes.len()).then_some(0),
+            Self::Parquet { pieces, .. } => (!pieces.is_empty()).then_some(0),
             #[cfg(feature = "coordinator")]
             Self::Json(json) => json.pending().then_some(0),
             #[cfg(feature = "kmeans")]
@@ -316,15 +319,20 @@ impl RowSink {
             {
                 ports[port as usize].egress.poll_write(out)
             }
-            Self::Parquet { bytes, sent, .. } if port == 0 => {
-                let n = (bytes.len() - *sent).min(out.len());
-                out[..n].copy_from_slice(&bytes[*sent..*sent + n]);
-                *sent += n;
-                if *sent == bytes.len() {
-                    bytes.clear();
+            Self::Parquet { pieces, sent, .. } if port == 0 => {
+                let mut written = 0;
+                while let Some(piece) = pieces.front() {
+                    let n = (piece.len() - *sent).min(out.len() - written);
+                    out[written..written + n].copy_from_slice(&piece[*sent..*sent + n]);
+                    written += n;
+                    *sent += n;
+                    if *sent < piece.len() {
+                        break;
+                    }
+                    pieces.pop_front();
                     *sent = 0;
                 }
-                Ok(n)
+                Ok(written)
             }
             #[cfg(feature = "coordinator")]
             Self::Json(json) if port == 0 => json.write(out),

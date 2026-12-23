@@ -16,19 +16,22 @@ use crate::plan::distributed::ParquetOutputPolicy;
 use crate::plan::execution_graph::{ExecutionPlan, TaskProgram};
 use crate::plan::job_plan::take_footers;
 use crate::plan::join_plan::plan_join;
-use crate::plan::physical_plan::{GroupBytes, PhysicalPlannerConfig, WcolPhysicalPlan};
+use crate::plan::physical_plan::{
+    CrossSlot, GroupBytes, PhysicalPlannerConfig, WcolPhysicalPlan, MAX_SCANS,
+};
 use crate::plan::query_dispatch::{
     catalog_from_footers, plan_inlined, plan_logical_job, same_schema, sql_error,
 };
 use crate::plan::result::row_frames;
 use crate::plan::sql_parser::{
     excluded, one_value, set_joined, subquery, Answer, Expr, Inlined, Nesting, NumberKind,
-    OutputItem, Reads, Source, Value, Written,
+    OutputItem, Reads, Source, TableShape, Value, Written,
 };
 use crate::plan::union_table::{cast_floats, union_columns, written_columns};
 use wcol_data::catalog::CatalogColumn;
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_data::{Entry, OwnedWcolBatch, RowBatchWcsIngress};
+use wcol_exec::tasks::finalise::coordinator::ExportFormat;
 use wcol_exec::tasks::finalise::json::{cell, Print, ResultColumn};
 use wcol_parquet::Plan;
 
@@ -39,12 +42,28 @@ const MAX_SET_BYTES: usize = 4 << 20;
 /// The most values a list within [`MAX_SET_BYTES`] holds: as many numbers.
 const MAX_VALUES: u64 = (MAX_SET_BYTES / wcol_predicate::in_value_bytes(None)) as u64;
 
-/// The tables a job's graphs read, each a run of objects: its own, then each table step's, in
-/// the order the steps ran. An object's place among them all is the ReadAt source its scans
-/// read, so a host lists the objects it keeps in the same order, after the job's sources.
+/// The tables a job's graphs read, each a run of objects: its own, in its request's order, then
+/// each table step's, in the order the steps ran. An object's place among them all is the ReadAt
+/// source its scans read, so a host lists the objects it keeps in the same order, after the job's
+/// sources.
+#[derive(Default)]
 pub struct Sources {
     objects: Vec<(String, Arc<Plan>)>,
     tables: Vec<SourceTable>,
+    /// How many of the objects are the job's own, the first.
+    own: usize,
+}
+
+/// How many integers there are from the least to the greatest of column `leaf` in `objects`, where
+/// every row group's statistics have both.
+fn integers_between(objects: &[(String, Arc<Plan>)], leaf: usize) -> Option<u64> {
+    let chunks = objects.iter().flat_map(|(_, footer)| &footer.chunks);
+    let (mut least, mut most) = (i64::MAX, i64::MIN);
+    for chunk in chunks.filter(|chunk| chunk.leaf as usize == leaf) {
+        least = least.min(chunk.min_i64?);
+        most = most.max(chunk.max_i64?);
+    }
+    (least <= most).then(|| most.abs_diff(least).saturating_add(1))
 }
 
 struct SourceTable {
@@ -70,17 +89,41 @@ impl StepColumns {
 }
 
 impl Sources {
-    /// The job's table `table`, its objects `ids` with their `footers`.
-    pub fn new(table: &str, ids: Vec<String>, footers: &[Arc<Plan>]) -> Self {
-        let objects: Vec<_> = ids.into_iter().zip(footers.iter().cloned()).collect();
-        Self {
-            tables: vec![SourceTable {
-                name: table.to_string(),
-                places: 0..objects.len(),
-                numbers: Vec::new(),
-            }],
-            objects,
-        }
+    /// The job's next table, `table`, its objects `ids` with their `footers`: each before any
+    /// step's.
+    pub fn add_own(&mut self, table: &str, ids: Vec<String>, footers: Vec<Arc<Plan>>) {
+        let start = self.objects.len();
+        self.objects.extend(ids.into_iter().zip(footers));
+        self.own = self.objects.len();
+        self.tables.push(SourceTable {
+            name: table.to_string(),
+            places: start..self.own,
+            numbers: Vec::new(),
+        });
+    }
+
+    /// What a query's rewrites know of the job's own tables.
+    pub fn shapes(&self) -> Vec<TableShape<'_>> {
+        let own = self
+            .tables
+            .iter()
+            .filter(|table| self.is_own(&table.places));
+        own.filter_map(|table| {
+            let objects = &self.objects[table.places.clone()];
+            let (_, first) = objects.first()?;
+            Some(TableShape {
+                name: &table.name,
+                columns: first.leaves.iter().map(|leaf| leaf.name.as_str()).collect(),
+                rows: objects.iter().map(|(_, footer)| footer.rows).sum(),
+                values: Box::new(|leaf| integers_between(objects, leaf)),
+            })
+        })
+        .collect()
+    }
+
+    /// Whether the objects at `places` are a table of the job's own, not one a step wrote.
+    pub fn is_own(&self, places: &Range<usize>) -> bool {
+        places.start < self.own
     }
 
     /// The places of the objects of table `from`.
@@ -109,14 +152,22 @@ impl Sources {
             .collect()
     }
 
-    /// The scan nodes a plan over the objects at `places` takes at most, of the job's
-    /// `max_nodes`. A scan reads one object, and a table step's are as many as the tasks that
-    /// wrote them, which may be more: its reducers, say.
-    pub fn nodes(&self, places: &Range<usize>, max_nodes: u32) -> u32 {
-        match places.start {
-            0 => max_nodes,
-            _ => max_nodes.max(places.len() as u32),
+    /// The scan nodes a plan over the objects at `places` takes at most, of `max_nodes`. A scan
+    /// reads one object, so a table of more objects takes one each, up to `most`, the input
+    /// streams of the task that reads them all: a step's, which are as many as the tasks that
+    /// wrote them, and on the native host, whose nodes are only tasks, the job's own too.
+    pub fn nodes(
+        &self,
+        places: &Range<usize>,
+        max_nodes: u32,
+        most: u32,
+        cross_slot: CrossSlot,
+    ) -> u32 {
+        if self.is_own(places) && cross_slot != CrossSlot::Thread {
+            return max_nodes.min(most);
         }
+        let objects = u32::try_from(places.len()).unwrap_or(u32::MAX);
+        max_nodes.max(objects).min(most)
     }
 
     /// The table nested query `id` wrote of its `columns`, from `step`, the footers its
@@ -317,7 +368,7 @@ fn plan_nested(
         }
         Nesting::Table | Nesting::Merged | Nesting::Operand { .. } => {
             let rows = ParquetOutputPolicy::default().target_row_group_rows;
-            config.parquet_row_group_rows = Some(rows as u32);
+            config.parquet = Some(ExportFormat::plain(rows as u32));
             config.share_files(match nesting {
                 Nesting::Operand { count, .. } => count,
                 _ => 1,
@@ -329,7 +380,8 @@ fn plan_nested(
         Reads::Table(table) => {
             let places = sources.read(table.0)?;
             let objects = sources.objects(places.clone());
-            config.max_nodes = sources.nodes(&places, config.max_nodes);
+            config.max_nodes =
+                sources.nodes(&places, config.max_nodes, MAX_SCANS, config.cross_slot);
             let numbers = sources.numbers(table.0);
             let planned = plan_inlined(query, &written, same_schema(&objects)?, numbers)?;
             let output = planned.1.clone();
@@ -359,11 +411,8 @@ fn values(
     let date = match column.print {
         Print::Plain => false,
         Print::Date => true,
-        _ => {
-            return Err(refused(
-                "a subquery of a TIME, TIMESTAMP, DECIMAL or UUID column",
-            ))
-        }
+        Print::Decimal { .. } => false,
+        _ => return Err(refused("a subquery of a TIME, TIMESTAMP or UUID column")),
     };
     let mut ingress = RowBatchWcsIngress::new();
     ingress.feed(rows)?;
@@ -386,13 +435,23 @@ fn values(
                     }
                     Value::Date(format!("{year:04}-{month:02}-{day:02}"))
                 }
-                Some(Entry::Int(value)) => Value::Int(value),
+                Some(Entry::Int(value)) => match column.print {
+                    Print::Decimal { scale } => Value::decimal(value.into(), scale),
+                    _ => Value::Int(value),
+                },
                 Some(Entry::Float(value)) => Value::float(value, number)
                     .ok_or_else(|| refused("a subquery's NaN or infinity"))?,
                 Some(Entry::Bytes(bytes)) => {
                     let text = std::str::from_utf8(bytes)
                         .map_err(|_| refused("a subquery's text that is not UTF-8"))?;
-                    Value::Text(text.to_owned())
+                    match column.print {
+                        // A SUM past `i64`, as the finaliser writes it.
+                        Print::Decimal { scale } => {
+                            let units = text.parse().map_err(|_| "a subquery's DECIMAL")?;
+                            Value::decimal(units, scale)
+                        }
+                        _ => Value::Text(text.to_owned()),
+                    }
                 }
             };
             let text = match &value {
@@ -430,12 +489,29 @@ pub fn one_row(
         let Some(Answer::Values(values)) = answers.get(subquery.id) else {
             return Err("a subquery used as a value has no answer".into());
         };
+        let mut print = Print::Plain;
         match one_value(values).map_err(sql_error)? {
             Some(Value::Int(value)) => batch.push_i64_column(column, vec![*value], vec![1]),
             Some(Value::Float { text, negative }) => {
                 let value: f64 = text.parse().map_err(|_| "a subquery's float")?;
                 let value = if *negative { -value } else { value };
                 batch.push_f64_column(column, vec![value], vec![1]);
+            }
+            Some(Value::Decimal {
+                text,
+                scale,
+                negative,
+            }) => {
+                print = Print::Decimal { scale: *scale };
+                let digits: i128 = (text.replace('.', "").parse()).map_err(|_| "a DECIMAL")?;
+                let units = if *negative { -digits } else { digits };
+                match i64::try_from(units) {
+                    Ok(units) => batch.push_i64_column(column, vec![units], vec![1]),
+                    Err(_) => {
+                        let text = units.to_string().into_bytes();
+                        batch.push_utf8_column(column, vec![0, text.len() as u32], text, vec![1]);
+                    }
+                }
             }
             Some(Value::Text(text) | Value::Date(text)) => {
                 let offsets = vec![0, text.len() as u32];
@@ -446,7 +522,7 @@ pub fn one_row(
         columns.push(ResultColumn {
             name: item.alias.map_or("?column?", |alias| alias.0).to_string(),
             column,
-            print: Print::Plain,
+            print,
         });
     }
     batch.set_row_count(1)?;
@@ -461,6 +537,34 @@ fn refused(why: impl Into<String>) -> WcolError {
 mod tests {
     use super::*;
     use crate::plan::sql_parser::parse_sql_v0;
+
+    /// A table of more files than the job's nodes takes a scan a file on the native host, up to
+    /// what its reader takes; elsewhere only a table a step wrote does.
+    #[test]
+    fn a_table_of_many_files_takes_a_scan_for_each() {
+        let empty = Arc::new(Plan {
+            rows: 0,
+            leaves: Vec::new(),
+            row_groups: Vec::new(),
+            chunks: Vec::new(),
+            min_bytes: Default::default(),
+            max_bytes: Default::default(),
+        });
+        let mut sources = Sources::default();
+        for (table, files) in [("a", 1), ("b", 70)] {
+            let footers = vec![Arc::clone(&empty); files];
+            sources.add_own(table, vec![String::new(); files], footers);
+        }
+        // A step's objects follow the job's own.
+        let (one, many, step) = (0..1, 1..71, 71..111);
+        assert!(sources.is_own(&many) && !sources.is_own(&step));
+        let nodes = |places, most, cross_slot| sources.nodes(places, 8, most, cross_slot);
+        assert_eq!(nodes(&one, MAX_SCANS, CrossSlot::Thread), 8);
+        assert_eq!(nodes(&many, MAX_SCANS, CrossSlot::Thread), 70);
+        assert_eq!(nodes(&many, 64, CrossSlot::Thread), 64);
+        assert_eq!(nodes(&many, MAX_SCANS, CrossSlot::DoRpcWcs), 8);
+        assert_eq!(nodes(&step, MAX_SCANS, CrossSlot::DoRpcWcs), 40);
+    }
 
     /// More than one row for a value is the request's mistake without FROM, as it is with one.
     #[test]

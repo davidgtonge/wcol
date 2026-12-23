@@ -91,7 +91,6 @@ ${race("Total time with 32 GiB, on 6 cores", plenty!, longest)}
 <p>On Linux, this fetches WCOL and a 60 MB sample file, and runs a query:</p>
 ${quickstart()}
 <p class="small">For a Mac or Windows, or to build it yourself, see <a href="/docs/install/">Install</a>.</p>
-<p class="small">Releases after v0.1.3 carry a signed record of how they were built: <a href="${MAIN}/SECURITY.md#verify-a-download">verify a download</a>.</p>
 
 <h2>When WCOL fits</h2>
 <ul>
@@ -102,7 +101,7 @@ ${quickstart()}
 
 <h2>When it does not</h2>
 <ul>
-<li>You need to join two files. Each query reads one table, and SQL that WCOL cannot run is refused with an error. <a href="/docs/#features">What is supported</a></li>
+<li>You need SQL that WCOL does not run. It is refused with an error. <a href="/docs/#features">What is supported</a></li>
 <li>You need a database to write to. WCOL does not change the files it reads.</li>
 <li>You have plenty of memory and want the most speed. ClickHouse is faster then.</li>
 </ul>

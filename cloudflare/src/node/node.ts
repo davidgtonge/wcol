@@ -215,11 +215,10 @@ export class WcolNode extends DurableObject {
   }
 
   /**
-   * The runtime can give this object a new instance while the one that was prepared runs on, so
-   * its caller sees nothing break. The session went with it, and nobody prepares an attempt's
-   * object twice: an edge that waited here would hold its scan until the attempt stalls. A
-   * claim arms the lease alarm, and storage outlives the instance, so an alarm found before
-   * this instance's first claim says there was another.
+   * If this object's instance was replaced after it was prepared, the session went with it, and
+   * nobody prepares an attempt's object twice: an edge would wait here for nothing. A claim arms
+   * the lease alarm, and storage outlives the instance, so an alarm found before this instance's
+   * first claim is an earlier one's.
    */
   private async refuseLostSession(params: { jobId: string; executionAttempt: number }): Promise<void> {
     const claimed = () => this.execution !== null || this.lastEnd !== null;

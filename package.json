@@ -42,8 +42,5 @@
     "typescript": "^5.9.3",
     "wasm-bindgen-lite": "*",
     "wrangler": "^4.166.0"
-  },
-  "dependencies": {
-    "p-map": "^7.1.1"
   }
 }

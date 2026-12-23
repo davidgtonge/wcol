@@ -11,7 +11,7 @@ use crate::plan::execution_graph::{
 use crate::plan::logical::WcolLogicalPlan;
 use crate::plan::physical_plan::{
     lower_to_physical, row_id_column, rows_kept, ChunkMeta, Merge, ParquetMetadataCatalog,
-    PhysicalPlannerConfig, ScanPlan, Shape, Sink, WcolPhysicalPlan, WINDOW_BUFFERS,
+    PhysicalPlannerConfig, ScanPlan, Shape, Sink, WcolPhysicalPlan, MAX_SCANS, WINDOW_BUFFERS,
 };
 use crate::plan::refusal::Refusal;
 use crate::plan::result::{
@@ -20,8 +20,8 @@ use crate::plan::result::{
 };
 use crate::plan::scans::{best_units_first, node_scans, scan_output, top_k_ranges};
 use crate::plan::sql_parser::{
-    break_ties_at_limit, inline, parse_query, plan_lowered, unnest, Column, Names, NumberKind,
-    OutputItem, PlanError, Query, SelectItem, Written,
+    arrange, break_ties_at_limit, inline, parse_query, plan_lowered, unnest, Column, Names,
+    NumberKind, OutputItem, PlanError, Query, SelectItem, TableShape, Written,
 };
 use wcol_data::catalog::{CatalogColumn, ColumnKind, Logical};
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
@@ -268,16 +268,21 @@ pub(crate) fn lower_rows(
 
 const UNSUPPORTED: &str = "sql is not supported by the planner";
 
-/// `sql` parsed, or why the planner does not read it.
-/// `sql` parsed, its joins, set operations and EXISTS rewritten ([`unnest`]); the names the
-/// rewrites make up kept in `names`.
-pub(crate) fn parse_sql<'s>(sql: &'s str, names: &'s Names) -> WcolResult<Written<'s>> {
-    let written = parse_query(sql).map_err(|err| {
+/// `sql`, of `tables`, parsed, its columns named and joins ordered ([`arrange`]), and its joins,
+/// set operations and EXISTS rewritten ([`unnest`]); the names the rewrites make up kept in
+/// `names`.
+pub(crate) fn parse_sql<'s>(
+    sql: &'s str,
+    tables: &[TableShape<'_>],
+    names: &'s Names,
+) -> WcolResult<Written<'s>> {
+    let mut written = parse_query(sql).map_err(|err| {
         WcolError::new(
             ErrorClass::Refused,
             format!("{UNSUPPORTED}: {} at {}", err.msg, err.at),
         )
     })?;
+    arrange(&mut written, tables, names).map_err(sql_error)?;
     unnest(written, names).map_err(sql_error)
 }
 
@@ -297,7 +302,7 @@ pub type PlannedQuery = (WcolLogicalPlan, Vec<OutputItem>);
 /// `sql`, none of whose nested queries runs first, planned against `footer`'s columns.
 pub fn plan_sql(sql: &str, footer: &Plan) -> WcolResult<PlannedQuery> {
     let names = Names::default();
-    let (query, written) = inline(&parse_sql(sql, &names)?, &[]).map_err(sql_error)?;
+    let (query, written) = inline(&parse_sql(sql, &[], &names)?, &[]).map_err(sql_error)?;
     plan_inlined(query, &written, footer, &[])
 }
 
@@ -326,6 +331,7 @@ pub(crate) fn footer_columns<'a>(footer: &'a Plan, numbers: &[NumberKind]) -> Ve
                 ColumnKind::Number
             },
             integer: wcol_parquet::physical_type::is_integer(leaf.physical),
+            narrow: leaf.physical == wcol_parquet::physical_type::INT32,
             float: wcol_parquet::physical_type::is_float(leaf.physical).then(|| number(at)),
             print: print(leaf.logical),
             side: None,
@@ -384,8 +390,8 @@ fn size_groups(
 }
 
 /// Whether the scanner scans `logical`, a row query, in one pass with room for each page and
-/// dictionary bound: whether one node scanning every row group it reads gets the footer's
-/// bounds within the limit. A plan over more nodes needs no more on any node, and the node
+/// dictionary bound: whether one node an object, scanning every row group it reads of it, gets
+/// the footer's bounds within the limit. A plan over more nodes needs no more on any node, and the node
 /// holding the row group that needs the most needs as much. `false` too when the scanner cannot scan it, which
 /// planning the scan reports.
 pub(crate) fn scans_whole(
@@ -394,7 +400,12 @@ pub(crate) fn scans_whole(
     batch_rows: u32,
     config: &PhysicalPlannerConfig,
 ) -> WcolResult<bool> {
-    let plan = lower_rows(logical, table, 1, config)?;
+    let nodes = (table.objects.len() as u32).clamp(1, MAX_SCANS);
+    let config = &PhysicalPlannerConfig {
+        max_nodes: nodes,
+        ..config.clone()
+    };
+    let plan = lower_rows(logical, table, nodes, config)?;
     // One pass returns rows, and a rows scan copies its dictionaries.
     let held = Dictionaries::Copied;
     let batch_rows = batch_kept(&plan, batch_rows);

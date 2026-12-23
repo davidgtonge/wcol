@@ -1,0 +1,200 @@
+use super::super::{plan_query, Column, Literal, OutputItem, Predicate};
+use super::*;
+use crate::plan::logical::WcolLogicalPlan;
+use crate::plan::sql_parser::parse_sql_v0;
+use wcol_predicate::CmpOp;
+
+/// A DECIMAL(15, 2), a DECIMAL(9, 1) of 32 bits, an integer and a DOUBLE; a row id follows.
+fn columns() -> Vec<Column<'static>> {
+    let column = |name, print, narrow, float: bool| Column {
+        name,
+        kind: ColumnKind::Number,
+        integer: !float,
+        narrow,
+        float: float.then_some(crate::plan::sql_parser::NumberKind::Double),
+        print,
+        side: None,
+    };
+    vec![
+        column("m", Print::Decimal { scale: 2 }, false, false),
+        column("s", Print::Decimal { scale: 1 }, true, false),
+        column("n", Print::Plain, false, false),
+        column("x", Print::Plain, false, true),
+    ]
+}
+
+fn plan(sql: &str) -> Result<(WcolLogicalPlan, Vec<OutputItem>), PlanError> {
+    plan_query(&parse_sql_v0(sql).unwrap(), &columns())
+}
+
+/// What `value` prints as, and the columns computing it.
+fn value(value: &str) -> (Print, Vec<ColumnExpr>) {
+    let (plan, output) = plan(&format!("SELECT {value} AS v FROM t")).expect(value);
+    let exprs = plan.computed.into_iter().map(|column| column.expr);
+    (output[0].print, exprs.collect())
+}
+
+fn int(value: i64) -> ColumnExpr {
+    ColumnExpr::Constant(Value::Int(value))
+}
+
+fn arith(op: ArithOp, left: u32, right: u32, of: Type) -> ColumnExpr {
+    ColumnExpr::Arith {
+        op,
+        left,
+        right,
+        of,
+    }
+}
+
+/// Sums are in the smaller unit, a product's scales add, and a literal is its digits.
+#[test]
+fn decimals_are_computed_by_their_digits() {
+    use ArithOp::{Add, Mul, Sub};
+    let decimal = |scale| Print::Decimal { scale };
+    let of = Type::Int;
+    assert_eq!(value("m + m"), (decimal(2), vec![arith(Add, 0, 0, of)]));
+    assert_eq!(value("m * n"), (decimal(2), vec![arith(Mul, 0, 2, of)]));
+    assert_eq!(
+        value("1 - m"),
+        (decimal(2), vec![int(1), int(100), arith(Sub, 6, 0, of)])
+    );
+    assert_eq!(
+        value("m * 0.05"),
+        (decimal(4), vec![int(5), arith(Mul, 0, 5, of)])
+    );
+    assert_eq!(value("m * (1 - m) * (1 + m)").0, decimal(6));
+    assert_eq!(value("m % 0.125").0, decimal(3));
+}
+
+/// Two INT32s are computed in 64 bits, as their digits need not fit 32.
+#[test]
+fn a_decimal_of_32_bits_is_widened() {
+    let cast = ColumnExpr::Cast {
+        column: 1,
+        to: CastTo::Int64,
+    };
+    let product = arith(ArithOp::Mul, 5, 1, Type::Int);
+    let decimal = Print::Decimal { scale: 2 };
+    assert_eq!(value("s * s"), (decimal, vec![cast, product]));
+}
+
+/// Divided, cast, or beside a DOUBLE, a DECIMAL is the double nearest it.
+#[test]
+fn a_decimal_beside_a_double_is_one() {
+    let float = |op| arith(op, 0, 5, Type::Float);
+    let nearest = float(ArithOp::Div);
+    assert_eq!(
+        value("CAST(m AS DOUBLE)"),
+        (Print::Plain, vec![int(100), nearest])
+    );
+    for of in [
+        "m / 2",
+        "m / m",
+        "m * x",
+        "x - m",
+        "m * 1e0",
+        "CASE WHEN n > 1 THEN m ELSE x END",
+    ] {
+        let (print, exprs) = value(of);
+        assert_eq!(print, Print::Plain, "{of}");
+        assert_eq!(exprs.last().map(ColumnExpr::ty), Some(Type::Float), "{of}");
+    }
+}
+
+/// The values of a `CASE`, GREATEST and ABS are DECIMALs of one unit, a literal's too.
+#[test]
+fn values_beside_a_decimal_are_of_its_unit() {
+    let decimal = |scale| Print::Decimal { scale };
+    for (of, scale) in [
+        ("CASE WHEN n > 1 THEN m ELSE 0 END", 2),
+        ("CASE WHEN n > 1 THEN 0.125 ELSE m END", 3),
+        ("CASE WHEN n > 1 THEN n ELSE s END", 1),
+        ("COALESCE(m * m, 0.0)", 4),
+        ("GREATEST(m, s)", 2),
+        ("ABS(m)", 2),
+        ("ROUND(m, 2)", 2),
+    ] {
+        assert_eq!(value(of).0, decimal(scale), "{of}");
+    }
+}
+
+/// A comparison with a number, arithmetic of literals too, is one of integers a row group's
+/// statistics may answer; one of two DECIMALs is in the smaller unit.
+#[test]
+fn a_decimal_is_compared_by_its_digits() {
+    let filter = |filter: &str| {
+        let (plan, _) = plan(&format!("SELECT COUNT(*) FROM t WHERE {filter}")).expect(filter);
+        (plan.filter, plan.computed)
+    };
+    let compare = |op, value| Predicate::Compare {
+        column: 0,
+        op,
+        value: Literal::Int(value),
+    };
+    assert_eq!(filter("m <= 0.06 + 0.01").0, [compare(CmpOp::LtEq, 7)]);
+    assert_eq!(filter("0.06 - 0.01 <= m").0, [compare(CmpOp::GtEq, 5)]);
+    let (_, computed) = filter("m > s");
+    let exprs: Vec<_> = computed.into_iter().map(|column| column.expr).collect();
+    assert_eq!(exprs[0], int(10));
+    assert!(
+        matches!(exprs.last(), Some(ColumnExpr::Compare { left: 0, .. })),
+        "{exprs:?}"
+    );
+}
+
+/// Of groups too: a sum compared in HAVING, a ratio of sums, and an average, a double.
+#[test]
+fn a_groups_decimals_are_computed_by_their_digits() {
+    let (planned, output) = plan(
+        "SELECT n, SUM(m) * 0.5 AS a, 100.00 * SUM(m) / SUM(s) AS b, AVG(m) AS c, ROUND(SUM(m), 2) \
+         AS d FROM t GROUP BY n HAVING SUM(m) > 300",
+    )
+    .unwrap();
+    let prints: Vec<_> = output.iter().map(|item| item.print).collect();
+    let decimal = |scale| Print::Decimal { scale };
+    assert_eq!(
+        prints,
+        [
+            Print::Plain,
+            decimal(3),
+            Print::Plain,
+            Print::Plain,
+            decimal(2)
+        ]
+    );
+    let agg = planned.aggregate().unwrap();
+    let Some(GroupValue::Apply(kept)) = agg.keep.map(|at| agg.computed[at as usize]) else {
+        panic!("{agg:?}");
+    };
+    assert_eq!(kept.right, Operand::Int(30_000));
+}
+
+/// What no kernel computes by its digits is refused, not answered in a double.
+#[test]
+fn a_decimal_is_never_rounded_in_a_double() {
+    for sql in [
+        "SELECT ROUND(m, 1) FROM t",
+        "SELECT FLOOR(m) FROM t",
+        "SELECT CAST(m AS INTEGER) FROM t",
+        "SELECT ROUND(SUM(m), 1) FROM t",
+        "SELECT m * 0.0000000001 * 0.0000000001 FROM t",
+    ] {
+        assert!(matches!(plan(sql), Err(PlanError::Unsupported(_))), "{sql}");
+    }
+}
+
+#[test]
+fn nested_arithmetic_plans_on_half_the_wasm_stack() {
+    let nested = format!("{}m{}", "(1 + ".repeat(30), ")".repeat(30));
+    for value in [
+        nested.clone(),
+        format!("SUM({nested})"),
+        nested.replace('m', "SUM(m)"),
+    ] {
+        let sql = format!("SELECT {value} AS v FROM t");
+        let small = std::thread::Builder::new().stack_size(512 << 10);
+        let planned = small.spawn(move || plan(&sql).map(|_| ()));
+        assert_eq!(planned.unwrap().join().unwrap(), Ok(()));
+    }
+}

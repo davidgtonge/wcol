@@ -49,14 +49,14 @@ fn main() {
         );
         // A query not timed says why, so that a total never drops one unseen.
         let skip = |why: &str| println!("{label:<5} skipped: {why}");
-        let request = match job_sources(&body) {
-            Ok((request, _)) => request,
+        let job = match job_sources(&body) {
+            Ok((job, _)) => job,
             Err(error) => {
                 skip(error.as_str());
                 continue;
             }
         };
-        let (exec, late) = match plan_job(&request, &footers, nodes, 1024, None, None, &body) {
+        let (exec, late) = match plan_job(&job, &footers, nodes, 1024, None, None) {
             Ok(JobPlan::Json { exec, .. }) => (exec, false),
             // A first step, such as rows picked by id then read back: only it is planned here,
             // since the next graph is planned from the rows it prints.

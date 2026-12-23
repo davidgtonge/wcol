@@ -1,5 +1,5 @@
 //! A query as written, rewritten as what planning runs, by each rewrite in turn ([`rewrite`]).
-//! Windows over groups or inside expressions are nested apart ([`super::split`], [`super::lift`]).
+//! A QUALIFY becomes the WHERE of a reader ([`super::kept_rows`]). Windows over groups or inside expressions are nested apart ([`super::split`], [`super::lift`]).
 //! Joins, INTERSECT, EXCEPT, EXISTS, IN and correlated subqueries ([`super::scalar`]) become
 //! fusion ([`super::fuse`]) where the queries they combine group one source by the keys they are
 //! combined on. Otherwise a join stays, for a hash join to run, and a correlated subquery becomes
@@ -17,9 +17,10 @@ use super::fuse::{
     conjunction, conjuncts, fuse, names_key, null_where_absent, Branch, Keep, Nulls,
 };
 use super::inline::grouped;
+use super::kept_rows::kept_rows;
 use super::lift::lift;
 use super::lower::same_name;
-use super::nest_join::nest_join;
+use super::nest_join::{nest_join, rows_apart};
 use super::one_row::one_row;
 use super::over_groups::expressions_apart;
 use super::plan::output_name;
@@ -66,6 +67,10 @@ fn rewrite<'a>(
     outer: &Ctes<'a>,
     names: &'a Names,
 ) -> Result<(), PlanError> {
+    if let Some(reader) = kept_rows(query, names)? {
+        *query = reader;
+    }
+    rows_apart(query, names)?;
     one_row(query, outer, names)?;
     for apart in [split, lift, groups_apart] {
         if let Some(apart) = apart(query, names) {
@@ -149,7 +154,7 @@ fn join<'a>(query: &mut Written<'a>, ctes: &Ctes<'a>, names: &'a Names) {
     let Source::Join(join) = &query.from.source else {
         return;
     };
-    if query.select.iter().any(|item| item.expr == Expr::Star) {
+    if query.select.iter().any(|item| item.expr.is_star()) {
         return;
     }
     let mut reader = query.clone();
@@ -727,7 +732,7 @@ pub(super) fn nests(expr: &Expr<'_>) -> bool {
 /// Each item of `select` but a `*` under the name its column has as written, whatever its
 /// expression becomes.
 pub(super) fn keep_names<'a>(select: &mut [SelectItem<'a>], names: &'a Names) {
-    for item in select.iter_mut().filter(|item| item.expr != Expr::Star) {
+    for item in select.iter_mut().filter(|item| !item.expr.is_star()) {
         let name = item.name();
         item.alias = name.or_else(|| Some(names.add(output_name(&item.expr))));
     }
@@ -756,11 +761,12 @@ fn branch_through<'a>(query: &Written<'a>, ctes: &Ctes<'a>) -> Option<Branch<'a>
         where_,
         group_by,
         having,
+        qualify,
         order_by: _,
         offset,
         limit,
     } = query;
-    let clauses = where_.is_some() || !group_by.is_empty() || having.is_some();
+    let clauses = where_.is_some() || !group_by.is_empty() || having.is_some() || qualify.is_some();
     let cut = limit.is_some() || offset.is_some();
     if clauses || cut || *distinct || !from.with.is_empty() {
         return None;

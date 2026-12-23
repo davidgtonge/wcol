@@ -3,7 +3,7 @@ import type { PoolWasm } from "./wasm-stream.ts";
 import type { WcolHost } from "./host-types.ts";
 import type { R2MultipartUpload, R2OutputBucket, R2UploadedPart } from "./ports/r2-bucket.ts";
 import { decodeRunPutOpen, decodeRunReadOpen, type RunPutPart } from "./ports/r2-spill-put.ts";
-import { wasmLastError } from "./wasm.ts";
+import { wasmLastError, wasmMemoryU8 } from "./wasm.ts";
 import { createLimiter } from "../concurrency.ts";
 
 export const SPILL_OP_RUN_PUT = 5;
@@ -16,14 +16,10 @@ export type PoolSpillDriver = {
   settle(): Promise<void>;
 };
 
-function viewAt(memory: WebAssembly.Memory, ptr: number, len: number): Uint8Array {
-  return new Uint8Array(memory.buffer, ptr, len);
-}
-
 function readSpillAppend(wasm: PoolWasm, handle: number): Uint8Array {
   const len = wasm.wcs_sp_spill_append_len(handle);
   if (len <= 0) return new Uint8Array(0);
-  return viewAt(wasm.memory, wasm.wcs_sp_spill_append_ptr(handle), len).slice();
+  return wasmMemoryU8(wasm, wasm.wcs_sp_spill_append_ptr(handle), len).slice();
 }
 
 function completeSpill(wasm: PoolWasm, handle: number, ok: boolean): void {
@@ -336,7 +332,7 @@ export function createPoolSpillDriver(
         const putStarted = Date.now();
         try {
           // The copy is taken inside `accept`, once a slot is free and before Wasm resumes.
-          await uploads.accept(plan, () => viewAt(wasm.memory, wasmPtr, wasmLen).slice());
+          await uploads.accept(plan, () => wasmMemoryU8(wasm, wasmPtr, wasmLen).slice());
           if (io) {
             io.puts += 1;
             io.putBytes += wasmLen;
@@ -366,7 +362,7 @@ export function createPoolSpillDriver(
           // fragmented linear memory during the merge. Fill it before any other Wasm call.
           const slot = wasm.wcs_sp_spill_read_slot(handle, bytes.byteLength);
           if (!slot) throw wasmLastError(wasm, "spill read slot failed");
-          viewAt(wasm.memory, slot, bytes.byteLength).set(bytes);
+          wasmMemoryU8(wasm, slot, bytes.byteLength).set(bytes);
           completeSpill(wasm, handle, true);
         } catch (error) {
           completeSpill(wasm, handle, false);

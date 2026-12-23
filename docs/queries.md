@@ -155,7 +155,7 @@ ORDER BY RegionID, place
 | 229 | 1 | ведомосквы вместу | 2711 |
 | 229 | 2 | ведомосквиталия страции | 961 |
 
-`RANK`, `LAG`, `LEAD`, running totals and moving averages work too.
+`QUALIFY` keeps rows by a window function without the query around it. `RANK`, `LAG`, `LEAD`, running totals and moving averages work too.
 
 ## Several queries in one answer
 
@@ -174,7 +174,7 @@ SELECT 'adverts', COUNT(*) FROM hits WHERE AdvEngineID <> 0
 
 ## Joins
 
-A query reads one file, so a join is of that file with itself, or of two queries that read it. This compares all views with those from tablets:
+On your machine, a query can join [several files](command.md#several-files), and a file with itself. This joins two queries of one file, to compare all views with those from tablets:
 
 ```sql
 SELECT everyone.RegionID, everyone.views, tablets.views AS tablet_views
@@ -201,16 +201,11 @@ WCOL refuses the SQL on the left. The SQL on the right gives the same answer.
 
 | Refused | Runs |
 |---|---|
-| `COUNT(*) FILTER (WHERE IsRefresh = 1)` | `COUNT(CASE WHEN IsRefresh = 1 THEN 1 END)` |
-| `CASE IsRefresh WHEN 1 THEN 'yes' ELSE 'no' END` | `CASE WHEN IsRefresh = 1 THEN 'yes' ELSE 'no' END` |
 | `RegionID = 229` as a column | `CASE WHEN RegionID = 229 THEN 1 ELSE 0 END` |
-| `REGEXP_REPLACE(URL, '\d+', 'N')` | `REGEXP_REPLACE(URL, '[0-9]+', 'N')` |
 | `COUNT(*) FROM hits WHERE RegionID = '229'` | `COUNT(*) FROM hits WHERE RegionID = 229` |
 | `COUNT(DISTINCT (OS, UserAgent)) FROM hits` | `COUNT(*) FROM (SELECT DISTINCT OS, UserAgent FROM hits) AS pairs` |
 | `RegionID, COUNT(*) FROM hits GROUP BY ALL` | `RegionID, COUNT(*) FROM hits GROUP BY RegionID` |
 | `COUNT(*) FROM hits AS a JOIN hits AS b USING (WatchID)` | `COUNT(*) FROM hits AS a JOIN hits AS b ON a.WatchID = b.WatchID` |
-
-For `QUALIFY`, put the window function in a query in `FROM` and filter outside it, as [above](#window-functions).
 
 Some things have no other way to write them yet: medians and percentiles, `STDDEV`, `STRING_AGG`, `INTERVAL`, `PIVOT`, `ROLLUP` and recursive queries.
 
@@ -218,7 +213,7 @@ Some things have no other way to write them yet: medians and percentiles, `STDDE
 
 In three places the answer is not DuckDB's:
 
-- A number with a point, such as `0.35`, is a float. DuckDB makes it an exact decimal. So `x * 0.35 = 1.05` is false for `x = 3`, where DuckDB finds it true. Compare with a range instead. For the same reason WCOL refuses `ROUND(x * 0.35)`, and runs `ROUND(CAST(x AS DOUBLE) * 0.35)`. A `DECIMAL` column does compare exactly.
+- A number with a point, such as `0.35`, is a float, unless it is next to a `DECIMAL`. DuckDB always makes it an exact decimal. So `x * 0.35 = 1.05` is false for `x = 3`, where DuckDB finds it true. Compare with a range instead. For the same reason WCOL refuses `ROUND(x * 0.35)`, and runs `ROUND(CAST(x AS DOUBLE) * 0.35)`. A `DECIMAL` column does compare and compute exactly.
 - Next to such a number, as in `UserID + 0.5`, a whole number past 2⁵³ loses its last digits. DuckDB keeps them.
 - A whole number `% 0` is `NULL`. DuckDB stops the query with an error.
 

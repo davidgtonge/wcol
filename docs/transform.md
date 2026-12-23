@@ -46,7 +46,7 @@ npx wrangler r2 object get my-bucket/exports/totals/_manifest.json --pipe --remo
   "parts": [
     {
       "objectKey": "_jobs/totals/1200000000000000/1/part.parquet",
-      "bytes": 9313
+      "bytes": 9323
     }
   ]
 }
@@ -116,8 +116,8 @@ do sleep 1; done
 ```
 
 ```json
-{"objectKey":"_jobs/sorted/0200000000000000/1/part.parquet","bytes":25519761}
-{"objectKey":"_jobs/sorted/0300000000000000/1/part.parquet","bytes":22719215}
+{"objectKey":"_jobs/sorted/0200000000000000/1/part.parquet","bytes":25519829}
+{"objectKey":"_jobs/sorted/0300000000000000/1/part.parquet","bytes":22719273}
 ```
 
 ## Join small files
@@ -146,7 +146,7 @@ do sleep 1; done
 ```
 
 ```json
-{"objectKey":"_jobs/joined/finalizer/1/result.parquet","bytes":48237744}
+{"objectKey":"_jobs/joined/finalizer/1/result.parquet","bytes":48237862}
 ```
 
 `"targetFileBytes": 1` is there because each source file needs a scan of its own, and WCOL starts fewer scans when it expects little output. Without it, small files can be refused with `the table has more objects than scan nodes`. Any Parquet job that reads several small files needs it, with `sql` or without.
@@ -195,7 +195,7 @@ In names, letters, digits and `- _ .` stay as they are, and other characters are
 ## What is in a file
 
 - **Row groups.** A row group is a slice of rows that a reader can take on its own. It has 65,536 rows, or as many as `"targetRowGroupRows"` in `output` says. It ends earlier if a text column in it reaches 2 MiB.
-- **Types.** Whole numbers, floats, booleans, text and dates keep their types. Times, decimals and UUIDs cannot be written yet. Such a query is refused.
+- **Types.** Whole numbers, floats, booleans, text, dates and timestamps keep their types. Times of day, decimals, UUIDs and timestamps [in whole seconds](command.md#dates-kept-as-numbers) cannot be written yet. Such a query is refused.
 - **No compression, and no statistics.** Files are larger than those from other writers, and a reader cannot skip row groups by their lowest and highest values.
 
 A join cannot be written yet either.

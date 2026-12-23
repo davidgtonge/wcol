@@ -166,7 +166,7 @@ pub(super) fn named<'a>(
 ) -> Result<Vec<SelectItem<'a>>, PlanError> {
     let mut items = Vec::with_capacity(select.len());
     for item in select {
-        if item.expr == Expr::Star {
+        if let Some(own) = item.expr.star_of(own) {
             for column in own {
                 let expr = column.name().map(Expr::Ident);
                 let expr = expr.ok_or(PlanError::Unsupported(
@@ -399,7 +399,7 @@ fn in_full<'a>(order: &[OrderItem<'a>], select: &[SelectItem<'a>]) -> Option<Vec
         let expr = match item.expr {
             Expr::Int(place) => {
                 let upto = select.get(..usize::try_from(place).ok()?)?;
-                let star = upto.iter().any(|item| item.expr == Expr::Star);
+                let star = upto.iter().any(|item| item.expr.is_star());
                 upto.last().filter(|_| !star)?.expr.clone()
             }
             Expr::Ident(name) if is_alias(&item.expr, select) => {

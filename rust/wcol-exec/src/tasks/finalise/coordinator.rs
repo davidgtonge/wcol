@@ -9,12 +9,14 @@ use crate::program::codec::{
     decode_sort_key, decode_window, encode_sort_key, encode_window, push_str, push_u32, push_u64,
     read_list, read_str, read_u32, read_u64, read_u8, LogicalWireError,
 };
+use crate::program::stream_program::{encode_logical, PlanCursor};
 use crate::program::types::{SortKey, Window};
 #[cfg(feature = "coordinator")]
 use crate::tasks::finalise::json::{push_result_columns, read_result_columns, ResultColumn};
+use wcol_data::catalog::Logical;
 
-/// 5: a window may take its value from a row of its frame.
-const COORDINATOR_WIRE_VERSION: u8 = 5;
+/// 6: an exported column carries its logical type.
+const COORDINATOR_WIRE_VERSION: u8 = 6;
 
 /// One column of a Parquet file a task writes, in output order.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -23,8 +25,8 @@ pub struct ExportColumn {
     pub optional: bool,
     pub physical: i32,
     pub type_length: i32,
-    /// An INT32 of days, annotated DATE.
-    pub date: bool,
+    /// What its values mean: the file says so of a DATE and a TIMESTAMP.
+    pub logical: Logical,
 }
 
 /// The sink columns a task's Parquet file names, in order.
@@ -36,7 +38,7 @@ pub fn export_sink_columns(columns: &[ExportColumn]) -> Vec<wcol_parquet::Parque
             optional: column.optional,
             physical: column.physical,
             type_length: column.type_length,
-            date: column.date,
+            logical: column.logical,
         })
         .collect()
 }
@@ -48,7 +50,7 @@ pub(crate) fn push_export_columns(out: &mut Vec<u8>, columns: &[ExportColumn]) {
         out.push(u8::from(column.optional));
         out.extend_from_slice(&column.physical.to_le_bytes());
         out.extend_from_slice(&column.type_length.to_le_bytes());
-        out.push(u8::from(column.date));
+        encode_logical(out, column.logical);
     }
 }
 
@@ -61,7 +63,7 @@ pub(crate) fn read_export_columns(
             optional: read_u8(bytes)? != 0,
             physical: read_i32(bytes)?,
             type_length: read_i32(bytes)?,
-            date: read_u8(bytes)? != 0,
+            logical: read_logical(bytes)?,
         })
     })
 }
@@ -185,6 +187,13 @@ pub fn decode_coordinator_steps(
 
 fn read_i32(bytes: &mut &[u8]) -> Result<i32, LogicalWireError> {
     Ok(read_u32(bytes)? as i32)
+}
+
+fn read_logical(bytes: &mut &[u8]) -> Result<Logical, LogicalWireError> {
+    let mut cursor = PlanCursor::new(bytes);
+    let logical = cursor.logical();
+    *bytes = cursor.rest();
+    logical.map_err(|_| LogicalWireError::UnknownTag)
 }
 
 fn decode_coordinator_step(bytes: &mut &[u8]) -> Result<CoordinatorStep, LogicalWireError> {

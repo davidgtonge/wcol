@@ -1,11 +1,13 @@
 //! Query planning against a column list. No file format, dictionaries, or execution state.
 
+use std::ops::Range;
+
 use super::fold;
 use super::inline::has_window;
 use super::lower::same_name;
 use super::walk::{children, visit_all, visit_mut};
 use super::{AggFn, BinOp, Expr, Ident, Query, Reads};
-use crate::plan::logical::{Aggregate, Body, Limit, WcolLogicalPlan};
+use crate::plan::logical::{Body, Limit, WcolLogicalPlan};
 use wcol_aggregate::CountBound;
 use wcol_exec::kernels::compute::{parses, Regex, Replace};
 use wcol_exec::program::compute::{
@@ -24,6 +26,7 @@ mod compare;
 mod day;
 mod decimal;
 mod function;
+mod scaled;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Column<'a> {
@@ -31,12 +34,14 @@ pub struct Column<'a> {
     pub kind: ColumnKind,
     /// Whether it holds integers, whose sums are exact.
     pub integer: bool,
+    /// Whether those integers are of 32 bits, in which two of them are computed.
+    pub narrow: bool,
     /// What DuckDB computes the floats it holds as, which arithmetic reads as they are: a
     /// file's as a DOUBLE, a step's as what it wrote them of. `None` of other than floats.
     pub float: Option<NumberKind>,
     /// How its values print, which says too what a literal compared with them means. Any
     /// other than plain is a type that no function, and no aggregate but a count, MIN or
-    /// MAX (and a DECIMAL's SUM and AVG), takes.
+    /// MAX, takes; but a DECIMAL is a number ([`scaled`]).
     pub print: Print,
     /// In a join, the name of the side whose column it is ([`super::Reads::Join`]).
     pub side: Option<&'a str>,
@@ -63,8 +68,9 @@ pub enum OutputSource {
     Column(u32),
 }
 
+use scaled::{literal, Groups, Held};
 use wcol_data::catalog::MAX_GROUP_KEYS;
-use wcol_exec::program::types::{AddMultiple, Apply, GroupValue, Operand, ValueOp};
+use wcol_exec::program::types::{AddMultiple, GroupValue, Operand, ValueOp};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum PlanError {
@@ -183,15 +189,10 @@ pub fn plan_lowered_join<'a>(
         Some(pred) => collect_filters(pred, &mut cols)?,
         None => Vec::new(),
     };
-    let mut agg = Aggregate {
-        group_by: Vec::new(),
-        aggregates: Vec::new(),
-        computed: Vec::new(),
-        having: None,
-        keep: None,
-    };
+    let mut groups = Groups::new();
     for expr in &query.group_by {
         let id = cols.resolve(expr)?;
+        let agg = &mut groups.agg;
         if agg.group_by.contains(&id) {
             continue;
         }
@@ -201,7 +202,7 @@ pub fn plan_lowered_join<'a>(
         agg.group_by.push(id);
     }
 
-    let grouped = !agg.group_by.is_empty();
+    let grouped = !groups.agg.group_by.is_empty();
     let aggregate_query = grouped || query.select.iter().any(|item| has_aggregate(&item.expr));
     if aggregate_query && query.select.iter().any(|item| has_window(&item.expr)) {
         return Err(PlanError::Unsupported(
@@ -211,21 +212,24 @@ pub fn plan_lowered_join<'a>(
     // What each SELECT item, HAVING and each ORDER BY key read of a group. An aggregate's
     // index among the aggregates and values is known once every one of them has joined.
     let mut selected = Vec::new();
-    // A row query's windows, and the column each SELECT item is (none for `*`).
+    // A row query's windows, and the columns each SELECT item is.
     let mut windows = Vec::new();
     let mut picked = Vec::with_capacity(query.select.len());
     for item in &query.select {
         if aggregate_query {
-            selected.push(group_operand(&item.expr, &mut cols, &mut agg)?);
+            selected.push(group_operand(&item.expr, &mut cols, &mut groups)?);
             continue;
         }
         picked.push(match &item.expr {
-            Expr::Star => None,
+            star if star.is_star() => {
+                let given = star.star_of(columns);
+                Picked::First(given.map_or(0, <[_]>::len))
+            }
             Expr::Window(window) => {
                 windows.push(window::plan_window(window, &mut cols)?);
-                Some(RowColumn::Window(windows.len() - 1))
+                Picked::One(RowColumn::Window(windows.len() - 1))
             }
-            expr => Some(RowColumn::Read(cols.resolve(expr)?)),
+            expr => Picked::One(RowColumn::Read(cols.resolve(expr)?)),
         });
     }
     match &query.having {
@@ -233,17 +237,19 @@ pub fn plan_lowered_join<'a>(
         Some(_) if !grouped => return Err(PlanError::Unsupported("HAVING without GROUP BY")),
         Some(having) => {
             let (mut bounded, mut aggregates, mut bound) =
-                (cols.clone(), agg.aggregates.clone(), None);
+                (cols.clone(), groups.agg.aggregates.clone(), None);
             match count_bound(having, &mut bounded, &mut aggregates, &mut bound) {
-                Ok(()) => (cols, agg.aggregates, agg.having) = (bounded, aggregates, bound),
+                Ok(()) => {
+                    (cols, groups.agg.aggregates, groups.agg.having) = (bounded, aggregates, bound)
+                }
                 Err(PlanError::Unsupported(_)) => {}
                 Err(other) => return Err(other),
             }
             // Any other HAVING keeps a group by its truth, once the group's values are final. So
             // does one beside a COUNT(DISTINCT), whose partials are pairs that no bound applies to.
-            let distinct = (agg.aggregates.iter()).any(|a| a.kind == AggKind::CountDistinct);
-            if agg.having.is_none() || distinct {
-                agg.keep = match group_operand(having, &mut cols, &mut agg)? {
+            let distinct = (groups.agg.aggregates.iter()).any(|a| a.kind == AggKind::CountDistinct);
+            if groups.agg.having.is_none() || distinct {
+                groups.agg.keep = match group_operand(having, &mut cols, &mut groups)? {
                     Operand::Computed(at) => Some(at),
                     _ => return Err(PlanError::Unsupported("HAVING is not a comparison")),
                 };
@@ -260,17 +266,17 @@ pub fn plan_lowered_join<'a>(
     let (mut ordered, mut ordered_rows) = (Vec::new(), Vec::new());
     for item in order_by {
         if grouped {
-            ordered.push((group_operand(&item.expr, &mut cols, &mut agg)?, item.desc));
+            ordered.push((group_operand(&item.expr, &mut cols, &mut groups)?, item));
             continue;
         }
         // A SELECT item orders by its column; any other expression, by the column it is.
         let column = match (query.select.iter().zip(&picked))
             .find(|(selected, _)| selected.expr == item.expr)
         {
-            Some((_, Some(column))) => *column,
+            Some((_, Picked::One(column))) => *column,
             _ => RowColumn::Read(cols.resolve(&item.expr)?),
         };
-        ordered_rows.push((column, item.desc));
+        ordered_rows.push((column, item));
     }
     // A window's column follows every column the query computes.
     let first_window = (columns.len() + 1 + cols.computed.len()) as u32;
@@ -281,40 +287,40 @@ pub fn plan_lowered_join<'a>(
     for (at, window) in windows.iter_mut().enumerate() {
         window.column = id(RowColumn::Window(at));
     }
-    sort.extend(
-        ordered_rows
-            .into_iter()
-            .map(|(column, descending)| SortKey {
-                target: SortTarget::Column(id(column)),
-                descending,
-                nulls_first: false,
-            }),
-    );
-    let picked: Vec<Option<u32>> = picked.into_iter().map(|c| c.map(id)).collect();
+    sort.extend(ordered_rows.into_iter().map(|(column, item)| SortKey {
+        target: SortTarget::Column(id(column)),
+        descending: item.desc,
+        nulls_first: item.nulls_first,
+    }));
+    let picked: Vec<Range<u32>> = (picked.into_iter())
+        .map(|picked| match picked {
+            Picked::First(columns) => 0..columns as u32,
+            Picked::One(column) => id(column)..id(column) + 1,
+        })
+        .collect();
     let mut select = Vec::new();
-    for id in (picked.iter()).flat_map(|item| item.map_or(0..columns.len() as u32, |id| id..id + 1))
-    {
+    for id in picked.iter().cloned().flatten() {
         if !select.contains(&id) {
             select.push(id);
         }
     }
-    let aggregates = agg.aggregates.len() as u32;
+    let aggregates = groups.agg.aggregates.len() as u32;
     let source = |operand| match operand {
         Operand::Key(at) => Some(OutputSource::Key(at)),
         Operand::Aggregate(at) => Some(OutputSource::Aggregate(at)),
         Operand::Computed(at) => Some(OutputSource::Aggregate(aggregates + at)),
         Operand::Int(_) | Operand::Float(_) => None,
     };
-    for (operand, descending) in ordered {
+    for (operand, item) in ordered {
         let target = match source(operand) {
-            Some(OutputSource::Key(at)) => SortTarget::Column(agg.group_by[at as usize]),
+            Some(OutputSource::Key(at)) => SortTarget::Column(groups.agg.group_by[at as usize]),
             Some(OutputSource::Aggregate(at)) => SortTarget::Aggregate(at),
             _ => return Err(PlanError::Unsupported("ORDER BY a constant")),
         };
         sort.push(SortKey {
             target,
-            descending,
-            nulls_first: false,
+            descending: item.desc,
+            nulls_first: item.nulls_first,
         });
     }
     let selected = aggregate_query
@@ -325,7 +331,7 @@ pub fn plan_lowered_join<'a>(
                 .into_iter()
                 .map(|operand| {
                     let source = source(operand).ok_or(not_grouped)?;
-                    Ok((source, source_print(source, &cols, &agg)))
+                    Ok((source, groups.print(source, &cols)))
                 })
                 .collect()
         })
@@ -335,9 +341,10 @@ pub fn plan_lowered_join<'a>(
         .flat_map(Predicate::columns)
         .chain(on.keys.iter().flat_map(|key| key.columns))
         .collect();
+    let agg = groups.agg;
     scanned.extend(&agg.group_by);
     scanned.extend(agg.aggregates.iter().filter_map(|agg| agg.column));
-    scanned.extend(cols.computed.iter().flat_map(|column| column.expr.inputs()));
+    scanned.extend((cols.computed.iter()).flat_map(|(column, _)| column.expr.inputs()));
     scanned.extend(&select);
     scanned.extend(windows.iter().flat_map(types::Window::inputs));
     scanned.extend(sort.iter().filter_map(|key| match key.target {
@@ -355,10 +362,11 @@ pub fn plan_lowered_join<'a>(
         let project = (!select.is_empty() && select != scanned).then_some(select);
         Body::Rows { project, windows }
     };
+    let computed = cols.computed.into_iter().map(|(column, _)| column);
     let logical = WcolLogicalPlan {
         table: (query.from.table()).map_or_else(String::new, |table| table.0.to_string()),
         columns: scanned,
-        computed: cols.computed,
+        computed: computed.collect(),
         filter,
         body,
         sort,
@@ -409,7 +417,7 @@ fn output_items(
     written: &[super::SelectItem<'_>],
     cols: &Columns<'_, '_>,
     grouped: Option<Vec<(OutputSource, Print)>>,
-    picked: &[Option<u32>],
+    picked: &[Range<u32>],
     windows: &[types::Window],
 ) -> Result<Vec<OutputItem>, PlanError> {
     let columns = cols.table;
@@ -420,18 +428,20 @@ fn output_items(
             sources
                 .next()
                 .ok_or(PlanError::Unsupported("a SELECT item has no value"))?
-        } else if let Some(Some(id)) = picked.get(at) {
-            (OutputSource::Column(*id), window::print(*id, windows, cols))
-        } else {
-            for (id, column) in columns.iter().enumerate() {
+        } else if item.expr.is_star() {
+            for id in picked[at].clone() {
+                let column = &columns[id as usize];
                 out.push(OutputItem {
                     name: column.name.to_string(),
-                    source: OutputSource::Column(id as u32),
+                    source: OutputSource::Column(id),
                     print: column.print,
-                    number: cols.held_as(id as u32),
+                    number: cols.held_as(id),
                 });
             }
             continue;
+        } else {
+            let id = picked[at].start;
+            (OutputSource::Column(id), window::print(id, windows, cols))
         };
         let name = match (written.alias, &written.expr) {
             (Some(alias), _) => alias.0.to_string(),
@@ -456,26 +466,6 @@ fn output_items(
         });
     }
     Ok(out)
-}
-
-/// How result column `source` prints: as the column it is, or the column a SUM, AVG, MIN or
-/// MAX aggregates; anything else, a count or a value computed from them, plain.
-fn source_print(source: OutputSource, cols: &Columns<'_, '_>, agg: &Aggregate) -> Print {
-    let column = match source {
-        OutputSource::Column(id) => Some(id),
-        OutputSource::Key(key) => agg.group_by.get(key as usize).copied(),
-        OutputSource::Aggregate(index) => agg
-            .aggregates
-            .get(index as usize)
-            .filter(|agg| {
-                matches!(
-                    agg.kind,
-                    AggKind::Sum | AggKind::Avg | AggKind::Min | AggKind::Max
-                )
-            })
-            .and_then(|agg| agg.column),
-    };
-    column.map_or(Print::Plain, |id| cols.print(id))
 }
 
 /// DuckDB's column name for an unaliased expression: `count_star()`, `sum(a)`,
@@ -579,12 +569,19 @@ enum RowColumn {
     Window(usize),
 }
 
+/// What a row query's SELECT item picks: one column, or the table's first so many, a `*`.
+enum Picked {
+    One(RowColumn),
+    First(usize),
+}
+
 /// The columns a query reads, and those it computes from them ([`ColumnExpr`]): one for each
 /// expression, numbered after the table's columns and the row id that follows them.
 #[derive(Clone)]
 struct Columns<'q, 'a> {
     table: &'q [Column<'a>],
-    computed: Vec<Computed>,
+    /// Each with the scale of the DECIMAL that its arithmetic gives, if it is one.
+    computed: Vec<(Computed, Option<u8>)>,
 }
 
 impl<'q, 'a> Columns<'q, 'a> {
@@ -606,9 +603,8 @@ impl<'q, 'a> Columns<'q, 'a> {
     fn constant_text(&self, expr: &Expr<'_>) -> Option<String> {
         let mut probe = self.clone();
         let id = probe.resolve(expr).ok()?;
-        let column = probe.computed.into_iter().find(|column| column.id == id)?;
-        match column.expr {
-            ColumnExpr::Constant(Value::Text(text)) => Some(text),
+        match probe.expr(id)? {
+            ColumnExpr::Constant(Value::Text(text)) => Some(text.clone()),
             _ => None,
         }
     }
@@ -646,20 +642,7 @@ impl<'q, 'a> Columns<'q, 'a> {
                 if op == ArithOp::Rem {
                     self.jumping([&**left, &**right])?;
                 }
-                let (left, right) = (self.number(left)?, self.number(right)?);
-                // DuckDB's `/` gives a float, of integers too.
-                let of = match (op, self.ty(left), self.ty(right)) {
-                    (ArithOp::Div, ..) | (_, Some(Type::Float), _) | (_, _, Some(Type::Float)) => {
-                        Type::Float
-                    }
-                    _ => Type::Int,
-                };
-                ColumnExpr::Arith {
-                    op,
-                    left,
-                    right,
-                    of,
-                }
+                return self.arithmetic(op, left, right);
             }
             // A truth as a value: 1 or 0.
             Expr::Compare { op, left, right } => {
@@ -681,7 +664,13 @@ impl<'q, 'a> Columns<'q, 'a> {
                 let to = cast_to(*to).ok_or(PlanError::Unsupported(
                     "a cast but of a number to INTEGER, BIGINT or DOUBLE",
                 ))?;
-                let mut column = self.number(expr)?;
+                let mut column = match to {
+                    CastTo::Float => self.operand(expr)?,
+                    _ => self.number(expr)?,
+                };
+                if self.scale(column).is_some() {
+                    return self.float(column);
+                }
                 // DuckDB rounds a DECIMAL's tie away from zero, a DOUBLE's to even, as a cast does.
                 if to != CastTo::Float && self.jumping([&**expr])? == NumberKind::Decimal {
                     column = self.add(ColumnExpr::Round { column, places: 0 })?;
@@ -709,9 +698,12 @@ impl<'q, 'a> Columns<'q, 'a> {
                 // DuckDB's ROUND of an integer is the integer.
                 ("round", args) => {
                     let (value, places) = self.rounded(args)?;
-                    let column = self.number(value)?;
-                    if self.ty(column) == Some(Type::Int) {
-                        return Ok(column);
+                    let column = self.operand(value)?;
+                    match self.scale(column) {
+                        Some(scale) if i32::from(scale) <= places => return Ok(column),
+                        Some(_) => return Err(PlanError::Unsupported(scaled::ROUNDED)),
+                        None if self.ty(column) == Some(Type::Int) => return Ok(column),
+                        None => {}
                     }
                     ColumnExpr::Round { column, places }
                 }
@@ -778,13 +770,28 @@ impl<'q, 'a> Columns<'q, 'a> {
 
     /// The column computing `expr`, added if new.
     fn add(&mut self, expr: ColumnExpr) -> Result<u32, PlanError> {
-        if let Some(found) = self.computed.iter().find(|column| column.expr == expr) {
+        self.add_scaled(expr, None)
+    }
+
+    /// [`Self::add`], of integers in units of 10^-`scale` if of any.
+    fn add_scaled(&mut self, expr: ColumnExpr, scale: Option<u8>) -> Result<u32, PlanError> {
+        let same = |(column, has): &&(Computed, _)| column.expr == expr && *has == scale;
+        if let Some((found, _)) = self.computed.iter().find(same) {
             return Ok(found.id);
         }
         let id = u32::try_from(self.table.len() + 1 + self.computed.len())
             .map_err(|_| PlanError::Unsupported("too many columns"))?;
-        self.computed.push(Computed { id, expr });
+        self.computed.push((Computed { id, expr }, scale));
         Ok(id)
+    }
+
+    /// What computes column `id`, and the scale it was added with.
+    fn added(&self, id: u32) -> Option<&(Computed, Option<u8>)> {
+        self.computed.iter().find(|(column, _)| column.id == id)
+    }
+
+    fn expr(&self, id: u32) -> Option<&ColumnExpr> {
+        self.added(id).map(|(column, _)| &column.expr)
     }
 
     /// The text `expr` joins with `||`, or an integer it casts to text: one text column
@@ -950,9 +957,7 @@ impl<'q, 'a> Columns<'q, 'a> {
             Some(column) if column.kind == ColumnKind::Text => Some(Type::Text),
             Some(column) if column.float.is_some() => Some(Type::Float),
             Some(column) => column.integer.then_some(Type::Int),
-            None => (self.computed.iter())
-                .find(|column| column.id == id)
-                .map(|column| column.expr.ty()),
+            None => self.expr(id).map(ColumnExpr::ty),
         }
     }
 
@@ -964,8 +969,10 @@ impl<'q, 'a> Columns<'q, 'a> {
         if let Some(column) = self.table.get(id as usize) {
             return column.print;
         }
-        let expr = self.computed.iter().find(|column| column.id == id);
-        match expr.map(|column| &column.expr) {
+        if let Some(&(_, Some(scale))) = self.added(id) {
+            return Print::Decimal { scale };
+        }
+        match self.expr(id) {
             Some(&ColumnExpr::DateTrunc { column, .. }) => match self.print(column) {
                 Print::Date => Print::Timestamp {
                     unit: TimeUnit::Seconds,
@@ -991,12 +998,7 @@ impl<'q, 'a> Columns<'q, 'a> {
 
     /// What column `id` holds, a table's or a computed one.
     fn kind(&self, id: u32) -> Option<ColumnKind> {
-        column_kind(id, self.table).or_else(|| {
-            self.computed
-                .iter()
-                .find(|column| column.id == id)
-                .map(|column| column.expr.kind())
-        })
+        column_kind(id, self.table).or_else(|| self.expr(id).map(ColumnExpr::kind))
     }
 }
 
@@ -1120,10 +1122,9 @@ fn aggregate_of(
     } else {
         agg_kind(func)
     };
-    // A constant added to a typed value, or a sum of dates, means nothing its integer does.
+    // A sum of dates means nothing its integer does.
     match (cols.print(column), kind) {
         (Print::Plain, _) => {}
-        _ if offset != 0 => return Err(PlanError::Unsupported(TYPED)),
         (Print::Decimal { .. }, _) | (_, AggKind::Min | AggKind::Max) => {}
         (_, AggKind::Sum | AggKind::Avg) => return Err(PlanError::Unsupported(TYPED)),
         (_, AggKind::Count | AggKind::CountDistinct | AggKind::CountStar) => {}
@@ -1250,8 +1251,10 @@ fn sum_and_count(column: u32) -> [AggExpr; 2] {
 /// or `SUM(x + 1)` of a float `x`, adds it to the result, where a computed column per offset
 /// would not): a computed column, added if new, when it is any other expression.
 fn agg_arg(expr: &Expr, cols: &mut Columns<'_, '_>) -> Result<Option<(u32, i8)>, PlanError> {
-    if let Some(found) = offset_arg(expr, cols.table) {
-        return Ok(Some(found));
+    if let Some((column, offset)) = offset_arg(expr, cols.table) {
+        if offset == 0 || cols.print(column) == Print::Plain {
+            return Ok(Some((column, offset)));
+        }
     }
     match expr {
         Expr::Star => Ok(None),
@@ -1283,7 +1286,7 @@ fn offset_arg(expr: &Expr, columns: &[Column<'_>]) -> Option<(u32, i8)> {
 fn group_operand(
     expr: &Expr<'_>,
     cols: &mut Columns<'_, '_>,
-    agg: &mut Aggregate,
+    groups: &mut Groups,
 ) -> Result<Operand, PlanError> {
     if let Expr::Agg {
         func,
@@ -1293,17 +1296,24 @@ fn group_operand(
     {
         let Some((column, offset)) = sum_plus(*func, arg, cols.table) else {
             let aggregate = aggregate_of(*func, arg, *distinct, cols)?;
-            return Ok(Operand::Aggregate(add_new(&mut agg.aggregates, aggregate)));
+            let operand = Operand::Aggregate(add_new(&mut groups.agg.aggregates, aggregate));
+            // The average of a DECIMAL's units is a double, and so is that of its values.
+            return match (func, aggregate.column.and_then(|id| cols.scale(id))) {
+                (AggFn::Avg, Some(scale @ 1..)) => groups.float(operand, Held::Decimal(scale)),
+                _ => Ok(operand),
+            };
         };
-        let [base, times] = sum_and_count(column).map(|a| add_new(&mut agg.aggregates, a));
+        let [base, times] = sum_and_count(column).map(|a| add_new(&mut groups.agg.aggregates, a));
         let value = GroupValue::AddMultiple(AddMultiple {
             base,
             times,
             factor: offset.into(),
         });
-        return Ok(Operand::Computed(add_new(&mut agg.computed, value)));
+        return Ok(groups.add(value, Held::Int));
     }
-    if let Some(key) = (cols.find(expr)).and_then(|id| agg.group_by.iter().position(|&k| k == id)) {
+    if let Some(key) =
+        (cols.find(expr)).and_then(|id| groups.agg.group_by.iter().position(|&k| k == id))
+    {
         return Ok(Operand::Key(key as u32));
     }
     match expr_to_literal(expr) {
@@ -1328,48 +1338,53 @@ fn group_operand(
             };
             (op, left, right)
         }
-        // A number times 1.0 is the float it casts to.
         Expr::Cast { expr: value, to } => {
             if cast_to(*to) != Some(CastTo::Float) {
                 return Err(PlanError::Unsupported(
                     "a cast over aggregates but to DOUBLE",
                 ));
             }
-            let value = group_operand(value, cols, agg)?;
-            let one = Operand::Float(1f64.to_bits());
-            return apply(ValueOp::Mul, value, one, cols, agg);
+            let value = group_operand(value, cols, groups)?;
+            return groups.cast_float(value, cols);
         }
         Expr::Compare { op, left, right } => (ValueOp::Compare(*op), left, right),
-        Expr::And(left, right) => (ValueOp::And, left, right),
-        Expr::Or(left, right) => (ValueOp::Or, left, right),
+        Expr::And(..) | Expr::Or(..) => {
+            // In a loop: a HAVING may have a thousand terms.
+            let and = matches!(expr, Expr::And(..));
+            let terms = chain(expr, |expr| match expr {
+                Expr::And(left, right) if and => Some((left, right)),
+                Expr::Or(left, right) if !and => Some((left, right)),
+                _ => None,
+            });
+            let op = if and { ValueOp::And } else { ValueOp::Or };
+            let mut all = group_operand(terms[0], cols, groups)?;
+            for term in &terms[1..] {
+                let operands = [all, group_operand(term, cols, groups)?];
+                all = groups.combine(op, operands, [None; 2], cols)?;
+            }
+            return Ok(all);
+        }
         Expr::Call { name, args } if name.0.eq_ignore_ascii_case("round") => {
             let (value, places) = cols.rounded(args)?;
-            let value = group_operand(value, cols, agg)?;
-            return apply(
-                ValueOp::Round,
-                value,
-                Operand::Int(places.into()),
-                cols,
-                agg,
-            );
+            let value = group_operand(value, cols, groups)?;
+            return groups.round(value, places, cols);
         }
         Expr::Call { name, args } if name.0.eq_ignore_ascii_case("nullif") => {
             let [value, other] = &args[..] else {
                 return Err(PlanError::Invalid("NULLIF of other than two values"));
             };
-            let value = group_operand(value, cols, agg)?;
-            let other = group_operand(other, cols, agg)?;
-            return apply(ValueOp::NullIf, value, other, cols, agg);
+            return groups.compute(ValueOp::NullIf, value, other, cols);
         }
         // COALESCE(a, b, c) is COALESCE(a, COALESCE(b, c)).
         Expr::Call { name, args } if name.0.eq_ignore_ascii_case("coalesce") => {
             let Some((last, values)) = args.split_last() else {
                 return Err(PlanError::Invalid("COALESCE of no value"));
             };
-            let mut rest = group_operand(last, cols, agg)?;
+            let (mut rest, mut written) = (group_operand(last, cols, groups)?, literal(last));
             for value in values.iter().rev() {
-                let value = group_operand(value, cols, agg)?;
-                rest = apply(ValueOp::Coalesce, value, rest, cols, agg)?;
+                let operands = [group_operand(value, cols, groups)?, rest];
+                let literals = [literal(value), written.take()];
+                rest = groups.combine(ValueOp::Coalesce, operands, literals, cols)?;
             }
             return Ok(rest);
         }
@@ -1384,46 +1399,7 @@ fn group_operand(
             ))
         }
     };
-    let left = group_operand(left, cols, agg)?;
-    let right = group_operand(right, cols, agg)?;
-    apply(op, left, right, cols, agg)
-}
-
-/// `left op right` as a value of `agg`'s groups, added if new. The parser reads comparisons,
-/// AND and OR only in HAVING, so a truth is never a number's operand nor a number a truth's.
-fn apply(
-    op: ValueOp,
-    left: Operand,
-    right: Operand,
-    cols: &Columns<'_, '_>,
-    agg: &mut Aggregate,
-) -> Result<Operand, PlanError> {
-    let text = |column: Option<u32>| column.and_then(|id| cols.kind(id)) == Some(ColumnKind::Text);
-    let is_text = |operand| match operand {
-        Operand::Key(at) => text(agg.group_by.get(at as usize).copied()),
-        Operand::Aggregate(at) => (agg.aggregates.get(at as usize))
-            .is_some_and(|a| matches!(a.kind, AggKind::Min | AggKind::Max) && text(a.column)),
-        Operand::Computed(_) | Operand::Int(_) | Operand::Float(_) => false,
-    };
-    if is_text(left) || is_text(right) {
-        return Err(PlanError::Unsupported(
-            "text in an expression over aggregates",
-        ));
-    }
-    // A typed key or aggregate holds its stored integer, not the value it prints.
-    let typed = |operand| {
-        let source = match operand {
-            Operand::Key(at) => OutputSource::Key(at),
-            Operand::Aggregate(at) => OutputSource::Aggregate(at),
-            Operand::Computed(_) | Operand::Int(_) | Operand::Float(_) => return false,
-        };
-        source_print(source, cols, agg) != Print::Plain
-    };
-    if typed(left) || typed(right) {
-        return Err(PlanError::Unsupported(TYPED));
-    }
-    let value = GroupValue::Apply(Apply { op, left, right });
-    Ok(Operand::Computed(add_new(&mut agg.computed, value)))
+    groups.compute(op, left, right, cols)
 }
 
 /// Whether `expr` aggregates: a SELECT item that does is a value of the one group of an
@@ -2041,32 +2017,41 @@ impl Exact {
     /// How it stands to `other`; `None` where `i128` does not hold both in one unit.
     pub(super) fn order(self, other: Self) -> Option<std::cmp::Ordering> {
         let frac = self.frac.max(other.frac);
-        let digits = |number: Self| {
-            let power = 10i128.checked_pow(u32::try_from(frac - number.frac).ok()?)?;
-            number.digits.checked_mul(power)
-        };
-        Some(digits(self)?.cmp(&digits(other)?))
+        Some(self.digits_at(frac)?.cmp(&other.digits_at(frac)?))
+    }
+
+    /// Its digits × 10^-`frac`, no smaller than its own.
+    fn digits_at(self, frac: i32) -> Option<i128> {
+        let power = 10i128.checked_pow(u32::try_from(frac - self.frac).ok()?)?;
+        self.digits.checked_mul(power)
     }
 }
 
-/// A number literal, or one negated, exact.
+/// A number literal, or a sum, difference or product of them, exact.
 pub(super) fn exact_number(value: &Expr<'_>) -> Option<Exact> {
-    let negate = |exact: Exact| Exact {
-        digits: -exact.digits,
-        ..exact
-    };
     match value {
         Expr::Int(value) => Some(Exact::integer(*value)),
         Expr::Number(text) => number_text(text),
-        Expr::Binary {
-            op: BinOp::Sub,
-            left,
-            right,
-        } => match (left.as_ref(), right.as_ref()) {
-            (Expr::Int(0), Expr::Int(value)) => Some(negate(Exact::integer(*value))),
-            (Expr::Int(0), Expr::Number(text)) => number_text(text).map(negate),
-            _ => None,
-        },
+        Expr::Binary { op, left, right } => {
+            let (left, right) = (exact_number(left)?, exact_number(right)?);
+            let frac = left.frac.max(right.frac);
+            let (a, b) = (left.digits_at(frac)?, right.digits_at(frac)?);
+            Some(match op {
+                BinOp::Add => Exact {
+                    digits: a.checked_add(b)?,
+                    frac,
+                },
+                BinOp::Sub => Exact {
+                    digits: a.checked_sub(b)?,
+                    frac,
+                },
+                BinOp::Mul => Exact {
+                    digits: left.digits.checked_mul(right.digits)?,
+                    frac: left.frac.checked_add(right.frac)?,
+                },
+                BinOp::Div | BinOp::Rem | BinOp::Concat => return None,
+            })
+        }
         _ => None,
     }
 }
@@ -2199,8 +2184,10 @@ mod window;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::plan::logical::Aggregate;
     use crate::plan::sql_parser::parse_sql_v0;
     use wcol_exec::program::compute::Branch;
+    use wcol_exec::program::types::Apply;
     use wcol_predicate::CmpOp;
 
     fn columns() -> Vec<Column<'static>> {
@@ -2211,6 +2198,7 @@ mod tests {
                 integer: true,
                 float: None,
                 print: Print::Plain,
+                narrow: false,
                 side: None,
             },
             Column {
@@ -2219,6 +2207,7 @@ mod tests {
                 integer: true,
                 float: None,
                 print: Print::Plain,
+                narrow: false,
                 side: None,
             },
             Column {
@@ -2227,6 +2216,7 @@ mod tests {
                 integer: false,
                 float: None,
                 print: Print::Plain,
+                narrow: false,
                 side: None,
             },
         ]
@@ -2426,6 +2416,7 @@ mod tests {
             integer: true,
             float: None,
             print: Print::Plain,
+            narrow: false,
             side: None,
         });
         for sql in [
@@ -2685,11 +2676,11 @@ mod tests {
             pattern: "%.html%".into(),
             negated: false,
         };
-        let short = compare(6, CmpOp::LtEq, Literal::Int(10));
+        let short = compare(5, CmpOp::LtEq, Literal::Int(10));
         let branches = vec![
             Branch {
                 when: vec![like],
-                then: 5,
+                then: 6,
             },
             Branch {
                 when: vec![short],
@@ -2746,14 +2737,14 @@ mod tests {
         assert_eq!(
             exprs[..8],
             [
-                int(-1),
                 ColumnExpr::CharLength { text: 2 },
-                cast(5, CastTo::Float),
+                cast(4, CastTo::Float),
                 int(50),
-                arith(ArithOp::Div, 6, 7, Type::Float),
-                ColumnExpr::Floor { column: 8 },
-                cast(9, CastTo::Int32),
-                arith(ArithOp::Mul, 10, 7, Type::Int),
+                arith(ArithOp::Div, 5, 6, Type::Float),
+                ColumnExpr::Floor { column: 7 },
+                cast(8, CastTo::Int32),
+                arith(ArithOp::Mul, 9, 6, Type::Int),
+                int(-1),
             ]
         );
         assert_eq!(exprs[9..], [int(10), arith(ArithOp::Rem, 1, 13, Type::Int)]);
@@ -2801,6 +2792,7 @@ mod tests {
             integer: false,
             float: Some(NumberKind::Double),
             print: Print::Plain,
+            narrow: false,
             side: None,
         });
         let plan = |sql| parse_sql_v0(sql).map(|query| plan_query(&query, &table));
@@ -2929,7 +2921,7 @@ mod tests {
             "SELECT REGEXP_REPLACE(URL, URL, 'b') AS k FROM hits GROUP BY k",
             "SELECT REGEXP_REPLACE(URL, '(', 'b') AS k FROM hits GROUP BY k",
             "SELECT REGEXP_REPLACE(URL, 'a', '\\1') AS k FROM hits GROUP BY k",
-            "SELECT REGEXP_REPLACE(URL, '\\w', 'b') AS k FROM hits GROUP BY k",
+            "SELECT REGEXP_REPLACE(URL, '\\b', 'b') AS k FROM hits GROUP BY k",
         ] {
             assert!(plan(sql).is_err(), "{sql}");
         }
@@ -3152,6 +3144,7 @@ mod tests {
             ),
             ("URL NOT ILIKE 'a%'", regex("(?is)^(?:a.*)$", true)),
             ("NOT URL !~ 'a.'", regex("a.", false)),
+            (r"URL ~ '\d+'", regex(r"\d+", false)),
         ] {
             assert_eq!(filter(sql).map(|plan| plan.filter), Ok(vec![want]), "{sql}");
         }
@@ -3164,7 +3157,7 @@ mod tests {
             assert!(matches!(filter(sql), Err(PlanError::Invalid(_))), "{sql}");
         }
         for sql in [
-            r"regexp_matches(URL, '\d+')",
+            r"regexp_matches(URL, '\b1')",
             r"regexp_matches(URL, '\pL')",
             "URL GLOB 'a?b'",
             "regexp_matches(URL, 'a', URL)",
@@ -3499,6 +3492,7 @@ mod tests {
                 integer: false,
                 float: None,
                 print: Print::Plain,
+                narrow: false,
                 side: None,
             },
             columns()[1],

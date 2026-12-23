@@ -1,4 +1,5 @@
 use super::*;
+use wcol_data::catalog::Logical;
 use wcol_parquet::ParquetSinkColumn;
 
 /// A sink holding one Parquet file of ten rows in row groups of four.
@@ -8,7 +9,7 @@ fn ended_file() -> RowSink {
         optional: false,
         physical: 2,
         type_length: 0,
-        date: false,
+        logical: Logical::None,
     };
     let mut sink = RowSink::parquet(vec![column], 4).unwrap();
     let mut batch = OwnedWcolBatch::empty();
@@ -59,7 +60,10 @@ fn a_row_no_frame_holds_keeps_its_class() {
     batch.set_row_count(1).unwrap();
     let mut sink = RowSink::rows(1024);
     let error = sink.push(batch).unwrap_err();
-    assert!(error.as_str().contains("single_row_too_large"), "{error}");
+    assert!(
+        error.as_str().contains("WCOL can send in one frame"),
+        "{error}"
+    );
     assert_eq!(error.class(), wcol_data::error::ErrorClass::Refused);
 }
 
@@ -70,7 +74,7 @@ fn a_partition_column_wcol_cannot_split_on_is_refused() {
         optional: false,
         physical,
         type_length: 0,
-        date: false,
+        logical: Logical::None,
     };
     // `p` is a DOUBLE, `v` an INT64.
     let columns = vec![column("p", 5), column("v", 2)];
@@ -93,7 +97,7 @@ fn a_partition_column_wcol_cannot_split_on_is_refused() {
 /// to one partition, and drops the rows the selection drops.
 #[test]
 fn a_hash_split_sends_each_key_to_one_partition() {
-    use wcol_data::catalog::{ColumnKind, Logical};
+    use wcol_data::catalog::ColumnKind;
     use wcol_data::{IntValues, SelectionMask, WcolColumn};
     let catalog = vec![CatalogColumn {
         name: "k".into(),

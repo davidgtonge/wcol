@@ -208,10 +208,7 @@ fn more_objects_than_scan_nodes_is_refused() {
         &nodes(4),
         &PhysicalPlannerConfig::for_coordinator(16),
     );
-    assert!(
-        matches!(err, Err(PlanError::Unsupported(msg)) if msg.contains("more objects than scan nodes")),
-        "{err:?}"
-    );
+    assert_eq!(err, Err(PlanError::TooManyFiles { files: 5, scans: 4 }));
 }
 
 #[test]

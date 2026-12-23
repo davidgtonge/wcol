@@ -137,7 +137,10 @@ fn column_names<'a>(
     let mut columns = Vec::new();
     for item in &query.select {
         match (&item.expr, item.name()) {
-            (Expr::Star, _) => columns.extend(source_names(&query.from.source, &ctes, names)?),
+            (star, _) if star.is_star() => {
+                let own = source_names(&query.from.source, &ctes, names)?;
+                columns.extend(star.star_of(&own)?);
+            }
             (_, Some(name)) => columns.push(name),
             (expr, None) => columns.push(names.add(output_name(expr))),
         }
@@ -193,7 +196,7 @@ fn only_read<'a>(query: &Written<'a>) -> Option<Written<'a>> {
 
 /// Whether `query`'s rows are its source's that pass its filter, each its SELECT list.
 fn only_filters(query: &Written<'_>) -> bool {
-    let whole = |item: &SelectItem<'_>| has_window(&item.expr) || item.expr == Expr::Star;
+    let whole = |item: &SelectItem<'_>| has_window(&item.expr) || item.expr.is_star();
     let cut = query.limit.is_some() || query.offset.is_some();
     !grouped(query) && !cut && !query.select.iter().any(whole)
 }

@@ -376,6 +376,39 @@ fn a_query_that_cannot_run_is_refused_before_its_answer() {
     assert_eq!(refused.unwrap().class(), ErrorClass::BadInput);
 }
 
+/// Scans send their rows in frames of 64 KiB, which fill batches of at most 65,536 rows or
+/// 4 MiB: only a scan's last is much smaller.
+#[test]
+fn rows_come_in_large_batches() {
+    const ROWS: usize = 65_536;
+    const MIB: usize = 1 << 20;
+    const FILES: usize = 2;
+    for columns in ["CounterID, EventTime", "URL, Title, Referer"] {
+        let sql = format!("SELECT {columns} FROM hits");
+        let (_, batches) =
+            answer(query(vec![table("hits", [HITS; FILES])], &sql).unwrap()).unwrap();
+        let sizes: Vec<(usize, usize)> = (batches.iter())
+            .map(|batch| (batch.num_rows(), batch.get_array_memory_size()))
+            .collect();
+        assert_eq!(
+            sizes.iter().map(|size| size.0).sum::<usize>(),
+            FILES * 500_000
+        );
+        assert!(
+            sizes.iter().all(|size| size.0 <= ROWS && size.1 < 5 * MIB),
+            "{columns}: {sizes:?}"
+        );
+        let small = |size: &&(usize, usize)| size.0 < ROWS / 2 && size.1 < 2 * MIB;
+        // The first, which tells the schema, and each scan's last.
+        let most = 1 + LIMITS.scans as usize * FILES;
+        assert!(
+            sizes.iter().filter(small).count() <= most,
+            "{columns}: {sizes:?}"
+        );
+        assert!(sizes.len() > most, "{columns}: {sizes:?}");
+    }
+}
+
 /// Set from another thread, its flag ends a query that has given no rows yet.
 #[test]
 fn a_cancelled_query_ends_with_an_error() {

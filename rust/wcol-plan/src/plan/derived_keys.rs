@@ -159,7 +159,7 @@ mod tests {
                 name,
                 kind,
                 integer: kind == ColumnKind::Number,
-                float: false,
+                float: None,
                 print: wcol_exec::tasks::finalise::json::Print::Plain,
                 side: None,
             })

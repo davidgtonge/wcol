@@ -54,7 +54,7 @@ impl Columns<'_, '_> {
     }
 
     /// The type every one of `values` is, or is cast to.
-    fn common_type(&self, values: &[u32]) -> Result<Type, PlanError> {
+    pub(super) fn common_type(&self, values: &[u32]) -> Result<Type, PlanError> {
         let print = values.first().map(|&value| self.print(value));
         let one_print = values.iter().all(|&value| Some(self.print(value)) == print);
         let all = |of: &[Type]| {
@@ -74,7 +74,7 @@ impl Columns<'_, '_> {
     }
 
     /// Column `value` as a column of type `of`, an integer cast where that is a float.
-    fn as_type(&mut self, value: u32, of: Type) -> Result<u32, PlanError> {
+    pub(super) fn as_type(&mut self, value: u32, of: Type) -> Result<u32, PlanError> {
         if of != Type::Float || self.ty(value) == Some(Type::Float) {
             return Ok(value);
         }

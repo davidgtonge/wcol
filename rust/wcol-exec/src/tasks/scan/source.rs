@@ -274,13 +274,13 @@ struct RowIds {
 }
 
 /// The units a claiming scan may be given.
-struct Claims {
+pub(super) struct Claims {
     /// Each unit's row groups, by footer index.
-    units: BTreeMap<u32, Vec<usize>>,
-    asking: Option<u32>,
-    next_ticket: u32,
+    pub(super) units: BTreeMap<u32, Vec<usize>>,
+    pub(super) asking: Option<u32>,
+    pub(super) next_ticket: u32,
     /// The coordinator said no unit is left.
-    ended: bool,
+    pub(super) ended: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -744,7 +744,7 @@ fn more(claims: Option<&Claims>) -> More {
 
 impl Claims {
     /// `units` by footer index: each names row groups of the file, `row_groups` by footer index.
-    fn new(units: &[ClaimUnit], row_groups: &[u32]) -> Result<Self, String> {
+    pub(super) fn new(units: &[ClaimUnit], row_groups: &[u32]) -> Result<Self, String> {
         let index: BTreeMap<u32, usize> = row_groups
             .iter()
             .enumerate()

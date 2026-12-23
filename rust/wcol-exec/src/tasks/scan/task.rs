@@ -16,6 +16,7 @@ use wcol_data::{emptied_views, WcolBatch, WcolColumn};
 use wcol_predicate::{CmpOp, Literal, Predicate};
 
 use super::combine::{self, ROW_HASH_BYTES};
+use super::input::Input;
 use super::program::ingest::{IngestGroup, IngestGroupChunk};
 use super::program::{predicates_bytes, RowSend, Rows, ScanOutput, ScanProgram, ScanSource};
 use super::source::{skipping_bytes, Next, ParquetScan};
@@ -108,7 +109,7 @@ impl fmt::Display for ScanTaskError {
 impl std::error::Error for ScanTaskError {}
 
 pub struct ScanTask {
-    source: ParquetScan,
+    source: Input,
     /// The predicates the scanner does not fuse. Its mask is the lent batch's selection until
     /// the next batch: an output that stopped in the batch goes on in it by that mask, and the
     /// filter does not run again ([`lent_selection`]).
@@ -147,10 +148,29 @@ impl ScanTask {
     /// Open `program`, its output ports' slots `slot_bytes` each: its frames are at most a
     /// slot.
     pub fn open(program: &ScanProgram, slot_bytes: usize) -> Result<Self, ScanTaskError> {
+        let scan = ParquetScan::open(program, program.output.dictionaries());
+        let source = Input::Parquet(scan.map_err(ScanTaskError::open)?);
+        Self::over(source, program, slot_bytes)
+    }
+
+    /// Open `program` over `table`, a table in memory in place of the file it reads.
+    #[cfg(feature = "native")]
+    pub fn open_held(
+        program: &ScanProgram,
+        slot_bytes: usize,
+        table: super::memory::HeldTable,
+    ) -> Result<Self, ScanTaskError> {
+        let scan = super::memory::MemoryScan::open(program, table).map_err(ScanTaskError::open)?;
+        Self::over(Input::Memory(scan), program, slot_bytes)
+    }
+
+    fn over(
+        mut source: Input,
+        program: &ScanProgram,
+        slot_bytes: usize,
+    ) -> Result<Self, ScanTaskError> {
         let catalog = &program.catalog;
         let batch_rows = program.batch_rows as usize;
-        let dictionaries = program.output.dictionaries();
-        let mut source = ParquetScan::open(program, dictionaries).map_err(ScanTaskError::open)?;
         let planned = source.planned_columns();
         let bounded = match &program.output {
             ScanOutput::Rows(rows) => bound_column(rows, catalog, planned),
@@ -180,7 +200,17 @@ impl ScanTask {
             None
         } else {
             let (planned, row_id) = (source.planned_columns(), program.row_id());
-            let read = |id: u32| planned.contains(&id) || row_id == Some(id);
+            // A table in memory plans no column for a scanner, and lends those its program reads.
+            #[cfg(feature = "native")]
+            let held = match source {
+                Input::Parquet(_) => Vec::new(),
+                Input::Memory(_) => {
+                    crate::tasks::scan::program::scanner::chunk_columns(&program.source.groups)
+                }
+            };
+            #[cfg(not(feature = "native"))]
+            let held: [u32; 0] = [];
+            let read = |id: u32| planned.contains(&id) || row_id == Some(id) || held.contains(&id);
             let limits = computed_limits(program);
             let computing =
                 Computing::open(&after, catalog, read, limits).map_err(ScanTaskError::open)?;
@@ -192,12 +222,14 @@ impl ScanTask {
             let planned = source.planned_columns();
             let split = split_fusion(program, planned, source.row_id_column())
                 .map_err(ScanTaskError::open)?;
-            let fused = wcol_parquet::Fusion {
-                rows: split.row_ids.map(|ids| source.rows_named(ids)),
-                ..split.fused
-            };
-            if !fused.specs.is_empty() || fused.rows.is_some() {
-                source.set_fusion(fused).map_err(ScanTaskError::open)?;
+            if let Some(scanner) = source.parquet_mut() {
+                let fused = wcol_parquet::Fusion {
+                    rows: split.row_ids.map(|ids| scanner.rows_named(ids)),
+                    ..split.fused
+                };
+                if !fused.specs.is_empty() || fused.rows.is_some() {
+                    scanner.set_fusion(fused).map_err(ScanTaskError::open)?;
+                }
             }
             split.remaining
         };

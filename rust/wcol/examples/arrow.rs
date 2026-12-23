@@ -3,21 +3,28 @@
 //! ```text
 //! cargo run --release -p wcol --features arrow --example arrow -- FILE TABLE SQL
 //! cargo run --release -p wcol --features arrow --example arrow -- check ROOT CASES.jsonl...
+//! cargo run --release -p wcol --features arrow --example arrow -- held ROOT CASES.jsonl...
 //! ```
 //!
 //! The first prints the schema and the rows. The second runs each case's `sql` over its `file`
 //! (from `ROOT`) both ways, and compares the record batches with the JSON answer, value for
 //! value: each Arrow value is read with Arrow's own accessors and written as JSON prints it.
+//! The third reads each case's whole file into record batches, cuts them so that some start at
+//! an offset, makes every other text column a dictionary, and compares the case's answer over
+//! them with its answer over the file.
 
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::fs::File;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use arrow_array::cast::AsArray;
 use arrow_array::types::*;
-use arrow_array::{Array, ArrowPrimitiveType, RecordBatch};
-use arrow_schema::{DataType, TimeUnit};
+use arrow_array::{
+    Array, ArrayRef, ArrowPrimitiveType, Int32Array, Int32DictionaryArray, RecordBatch, StringArray,
+};
+use arrow_schema::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use serde_json::{json, Map, Value};
 use wcol::native_job::{footer, json_body, plan, run_job};
 use wcol::run_native::{Executor, Source, Threads};
@@ -30,7 +37,13 @@ type Failure = Box<dyn Error>;
 fn main() -> Result<(), Failure> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match &args[..] {
-        [check, root, cases @ ..] if check == "check" => check_all(Path::new(root), cases),
+        [check, root, cases @ ..] if check == "check" => check_all(Path::new(root), cases, out),
+        [held, root, cases @ ..] if held == "held" => {
+            let mut tables = Tables::new();
+            check_all(Path::new(root), cases, |file, table, sql, covered| {
+                held_in(&mut tables, file, table, sql, covered)
+            })
+        }
         [file, table, sql] => print(file, table, sql),
         _ => Err("usage: arrow FILE TABLE SQL | arrow check ROOT CASES.jsonl...".into()),
     }
@@ -57,7 +70,14 @@ struct Covered {
     batches: usize,
 }
 
-fn check_all(root: &Path, cases: &[String]) -> Result<(), Failure> {
+type End = Result<&'static str, String>;
+
+/// Run every case of the files `cases` through `check`, and say how they ended.
+fn check_all(
+    root: &Path,
+    cases: &[String],
+    mut check: impl FnMut(&Path, &str, &str, &mut Covered) -> End,
+) -> Result<(), Failure> {
     let mut covered = Covered::default();
     let mut wrong = 0;
     for path in cases {
@@ -104,12 +124,7 @@ const THREADS: usize = 2;
 const MEMORY: u64 = 1 << 30;
 
 /// Run `sql` both ways and compare: how it ended, or how the answers differ.
-fn check(
-    file: &Path,
-    table: &str,
-    sql: &str,
-    covered: &mut Covered,
-) -> Result<&'static str, String> {
+fn out(file: &Path, table: &str, sql: &str, covered: &mut Covered) -> End {
     let json = json_answer(file, table, sql);
     let arrow = Session::parquet(table, file)
         .and_then(|session| session.threads(THREADS).memory(MEMORY).query(sql))
@@ -138,19 +153,25 @@ fn check(
     if let Some(odd) = batches.iter().find(|batch| batch.schema() != schema) {
         return Err(format!("a batch of schema {}", odd.schema()));
     }
-    for batch in &batches {
-        for column in batch.columns() {
-            let (values, nulls) = covered
-                .values
-                .entry(column.data_type().to_string())
-                .or_default();
+    covered.count(&batches);
+    let wanted: Vec<Vec<Value>> = serde_json::from_value(json["rows"].clone()).unwrap();
+    same(sql, wanted, batches.iter().flat_map(rows).collect())
+}
+
+impl Covered {
+    fn count(&mut self, batches: &[RecordBatch]) {
+        for column in batches.iter().flat_map(RecordBatch::columns) {
+            let ty = column.data_type().to_string();
+            let (values, nulls) = self.values.entry(ty).or_default();
             *values += column.len();
             *nulls += column.null_count();
         }
+        self.batches += batches.len();
     }
-    covered.batches += batches.len();
-    let mut wanted: Vec<Vec<Value>> = serde_json::from_value(json["rows"].clone()).unwrap();
-    let mut given: Vec<Vec<Value>> = batches.iter().flat_map(rows).collect();
+}
+
+/// Whether two answers to `sql` are the same rows, and in the same order.
+fn same(sql: &str, mut wanted: Vec<Vec<Value>>, mut given: Vec<Vec<Value>>) -> End {
     if wanted == given {
         return Ok("equal in order");
     }
@@ -158,11 +179,8 @@ fn check(
     let key = |row: &Vec<Value>| Value::Array(row.clone()).to_string();
     wanted.sort_by_cached_key(key);
     given.sort_by_cached_key(key);
-    match wanted
-        .iter()
-        .zip(&given)
-        .find(|(wanted, given)| wanted != given)
-    {
+    let odd = (wanted.iter().zip(&given)).find(|(wanted, given)| wanted != given);
+    match odd {
         _ if wanted.len() != given.len() => Err(format!(
             "{} rows, and {} in Arrow",
             wanted.len(),
@@ -173,6 +191,94 @@ fn check(
         Some(_) if sql.to_uppercase().contains("LIMIT") => Ok("as many rows of a LIMIT with ties"),
         Some((wanted, given)) => Err(format!("{wanted:?}, and in Arrow {given:?}")),
     }
+}
+
+/// Each file's rows as a table in memory, `None` where WCOL does not read them all.
+type Tables = BTreeMap<PathBuf, Option<Session>>;
+
+/// Run `sql` over `file` and over its rows held as Arrow, and compare.
+fn held_in(tables: &mut Tables, file: &Path, table: &str, sql: &str, covered: &mut Covered) -> End {
+    let fail = |why: wcol_data::error::WcolError| why.to_string();
+    let stored = Session::parquet(table, file).map_err(fail)?;
+    let stored = stored.threads(THREADS).memory(MEMORY);
+    let key = file.with_extension(table);
+    let held = tables.entry(key).or_insert_with(|| {
+        let answer = stored.query(&format!("SELECT * FROM {table}")).ok()?;
+        let schema = answer.schema().clone();
+        let batches = answer.collect::<Result<Vec<_>, _>>().ok()?;
+        let (schema, batches) = recut(&schema, &batches);
+        covered.count(&batches);
+        let held = Session::arrow(table, &schema, &batches).expect("a table WCOL made");
+        Some(held.threads(THREADS).memory(MEMORY))
+    });
+    let Some(held) = held else {
+        return Ok("a file WCOL does not read whole");
+    };
+    let answer = |session: &Session| {
+        let answer = session.query(sql)?.collect::<Result<Vec<_>, _>>()?;
+        Ok(answer.iter().flat_map(rows).collect::<Vec<_>>())
+    };
+    match (answer(&stored), answer(held)) {
+        (Err(_), Err(_)) => Ok("refused both ways"),
+        (Ok(_), Err(why)) => Err(format!("held, failed: {}", fail(why))),
+        (Err(why), Ok(_)) => Err(format!("stored, failed: {}", fail(why))),
+        (Ok(stored), Ok(held)) => same(sql, stored, held),
+    }
+}
+
+/// `batches` cut in two, so that a second half starts at an offset, every other text column as
+/// 32-bit keys of a dictionary, with a key past it under each NULL.
+fn recut(schema: &SchemaRef, batches: &[RecordBatch]) -> (SchemaRef, Vec<RecordBatch>) {
+    let mut text = 0;
+    let keyed: Vec<bool> = (schema.fields().iter())
+        .map(|field| {
+            let is_text = *field.data_type() == DataType::Utf8;
+            text += usize::from(is_text);
+            is_text && text % 2 == 0
+        })
+        .collect();
+    let keys = DataType::Dictionary(DataType::Int32.into(), DataType::Utf8.into());
+    let fields = schema
+        .fields()
+        .iter()
+        .zip(&keyed)
+        .map(|(field, keyed)| match keyed {
+            true => Field::new(field.name(), keys.clone(), true),
+            false => field.as_ref().clone(),
+        });
+    let schema = Arc::new(Schema::new(fields.collect::<Vec<_>>()));
+    let cut = batches.iter().flat_map(|batch| {
+        let columns = batch
+            .columns()
+            .iter()
+            .zip(&keyed)
+            .map(|(column, keyed)| match keyed {
+                true => dictionary(column.as_string::<i32>()),
+                false => Arc::clone(column),
+            });
+        let batch = RecordBatch::try_new(Arc::clone(&schema), columns.collect()).unwrap();
+        let half = batch.num_rows() / 3;
+        [
+            batch.slice(0, half),
+            batch.slice(half, batch.num_rows() - half),
+        ]
+    });
+    let cut = cut.collect();
+    (schema, cut)
+}
+
+fn dictionary(text: &StringArray) -> ArrayRef {
+    let mut entries: Vec<&str> = text.iter().flatten().collect();
+    entries.sort_unstable();
+    entries.dedup();
+    let key = |value: Option<&str>| match value {
+        Some(value) => entries.binary_search(&value).unwrap() as i32,
+        None => i32::MAX,
+    };
+    let keys: Vec<i32> = text.iter().map(key).collect();
+    let keys = Int32Array::new(keys.into(), text.nulls().cloned());
+    let values = Arc::new(StringArray::from_iter_values(&entries));
+    Arc::new(Int32DictionaryArray::try_new(keys, values).unwrap())
 }
 
 fn json_answer(file: &Path, table: &str, sql: &str) -> Result<Value, String> {

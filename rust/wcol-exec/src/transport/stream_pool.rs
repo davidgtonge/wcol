@@ -311,6 +311,43 @@ const _: () = {
 };
 
 impl StreamPoolSession {
+    /// Open the scan `program` runs over `table`, which its bytes cannot name.
+    #[cfg(feature = "native")]
+    pub fn open_held_scan(
+        program: &[u8],
+        output_ports: u32,
+        input_bytes: u32,
+        output_bytes: u32,
+        table: crate::tasks::scan::memory::HeldTable,
+    ) -> WcolResult<Self> {
+        let (_, mut body) = plan_operator(program)?;
+        let program = decode_scan_program(&mut body)?;
+        let task = ScanTask::open_held(&program, output_bytes as usize, table)?;
+        Self::open_scan(task, 0, output_ports, input_bytes, output_bytes)
+    }
+
+    fn open_scan(
+        task: ScanTask,
+        input_ports: u32,
+        output_ports: u32,
+        input_bytes: u32,
+        output_bytes: u32,
+    ) -> WcolResult<Self> {
+        if task.ports() > output_ports {
+            return Err(WcolError::from(format!(
+                "the scan writes {} ports but the pool has {output_ports} output ports",
+                task.ports()
+            )));
+        }
+        Self::open(
+            input_ports,
+            output_ports,
+            input_bytes,
+            output_bytes,
+            Driver::Scan(Reading::new(task)),
+        )
+    }
+
     /// Open the task `program` runs, on a host whose spill runs take `parts`.
     pub fn open_graph(
         program: &[u8],
@@ -364,19 +401,7 @@ impl StreamPoolSession {
         if op == OP_SCAN {
             let program = decode_scan_program(&mut body)?;
             let task = ScanTask::open(&program, output_bytes as usize)?;
-            if task.ports() > output_ports {
-                return Err(WcolError::from(format!(
-                    "the scan writes {} ports but the pool has {output_ports} output ports",
-                    task.ports()
-                )));
-            }
-            return Self::open(
-                input_ports,
-                output_ports,
-                input_bytes,
-                output_bytes,
-                Driver::Scan(Reading::new(task)),
-            );
+            return Self::open_scan(task, input_ports, output_ports, input_bytes, output_bytes);
         }
         #[cfg(feature = "native")]
         if op == crate::program::stream_program::OP_JOIN {

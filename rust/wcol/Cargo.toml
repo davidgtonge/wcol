@@ -140,3 +140,8 @@ required-features = ["native", "alloc-track-native"]
 [[test]]
 name = "feature_matrix"
 path = "tests/runtime/feature_matrix.rs"
+
+[[test]]
+name = "session"
+path = "tests/runtime/session.rs"
+required-features = ["arrow"]

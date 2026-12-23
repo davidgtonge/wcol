@@ -53,6 +53,7 @@ use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_exec::program::types::{CLAIM_SOURCE, NO_UNIT};
 use wcol_exec::tasks::reduce::frame_bytes;
 use wcol_exec::tasks::reduce::program::SpillTarget;
+use wcol_exec::tasks::scan::memory::HeldTable;
 use wcol_exec::tasks::{finalise, join, reduce, scan};
 use wcol_exec::transport::port_budget::Slots;
 use wcol_exec::transport::spill::{
@@ -278,12 +279,14 @@ impl From<Threads> for Executor {
 
 /// Where a source's reads come from. Each read is a byte range, read into the scan's own
 /// buffer, so no source is ever held whole.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy)]
 pub enum Source<'a> {
     /// A file, read in place by any thread ([`file_at`](crate::file_at)).
     File(&'a File),
     /// Bytes already in memory: a test fake for fixtures. Production callers read files.
     Memory(&'a [u8]),
+    /// A table in memory, whose columns its scans read where they lie: nothing reads its bytes.
+    Table(&'a HeldTable),
 }
 
 impl Source<'_> {
@@ -311,6 +314,7 @@ impl Source<'_> {
                 buf.copy_from_slice(bytes);
                 Ok(())
             }
+            Source::Table(_) => Err("a read of a table in memory".into()),
         }
     }
 }
@@ -352,7 +356,8 @@ pub fn run_until_stopped<W: Write + Send>(
     stop: &AtomicBool,
     sink: impl FnMut(u32) -> W,
 ) -> Result<NativeRun<W>, NativeError> {
-    let prepared = prepare(exec, budget, Executor::Threads(threads), sink)?;
+    let mut prepared = prepare(exec, budget, Executor::Threads(threads), sink)?;
+    prepared.give_tables(exec, sources);
     run_prepared(prepared, sources, threads, None, stop)
 }
 
@@ -624,6 +629,23 @@ pub struct Prepared<W> {
     pool: Pool,
 }
 
+impl<W> Prepared<W> {
+    /// Give each scan of a table in memory its table: no program's bytes can.
+    fn give_tables(&mut self, exec: &ExecutionPlan, sources: &[Source<'_>]) {
+        let ExecutionPlan::Graph { tasks, .. } = exec else {
+            return;
+        };
+        for (slot, task) in self.tasks.iter_mut().zip(tasks) {
+            if let (Slot::Unopened(unopened), TaskProgram::Scan(scan)) = (slot, &task.program) {
+                let source = sources.get(usize::from(scan.source.source));
+                if let Some(Source::Table(table)) = source {
+                    unopened.table = Some(HeldTable::clone(table));
+                }
+            }
+        }
+    }
+}
+
 /// Which end of a crossing edge is in this process.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Here {
@@ -660,6 +682,7 @@ fn prepare<W: Write>(
             spill: Spill::default(),
             sink: ports.sink.then(|| sink(task.id)),
             ports,
+            table: None,
         })
         .collect();
     for wire in &wiring.wires {
@@ -744,6 +767,7 @@ pub fn alone(
         ins,
         spill: Spill::default(),
         sink: None,
+        table: None,
     };
     let prepared = Prepared {
         tasks: vec![Slot::Unopened(unopened)],
@@ -979,6 +1003,8 @@ struct Unopened<W> {
     ins: Vec<In>,
     spill: Spill,
     sink: Option<W>,
+    /// The table in memory a scan reads, if it reads one.
+    table: Option<HeldTable>,
 }
 
 impl<W> Unopened<W> {
@@ -990,15 +1016,25 @@ impl<W> Unopened<W> {
         let mut measured = Measured::default();
         let session = measured
             .heap(|| {
-                StreamPoolSession::open_graph(
-                    &self.program,
-                    self.ports.inputs,
-                    self.ports.outputs,
-                    self.slots.input as u32,
-                    self.slots.output as u32,
-                    BUDGET_SHARE,
-                    RUN_PARTS,
-                )
+                let (input, output) = (self.slots.input as u32, self.slots.output as u32);
+                match &self.table {
+                    None => StreamPoolSession::open_graph(
+                        &self.program,
+                        self.ports.inputs,
+                        self.ports.outputs,
+                        input,
+                        output,
+                        BUDGET_SHARE,
+                        RUN_PARTS,
+                    ),
+                    Some(table) => StreamPoolSession::open_held_scan(
+                        &self.program,
+                        self.ports.outputs,
+                        input,
+                        output,
+                        HeldTable::clone(table),
+                    ),
+                }
             })
             .map_err(|error| NativeError::Open {
                 task: self.id,

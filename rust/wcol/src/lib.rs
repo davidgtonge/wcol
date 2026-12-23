@@ -11,6 +11,8 @@
 pub mod alloc_track;
 #[cfg(feature = "arrow")]
 pub mod arrow;
+#[cfg(feature = "arrow")]
+pub mod arrow_table;
 mod file_at;
 #[cfg(unix)]
 pub mod footer_cache;

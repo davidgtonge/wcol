@@ -2,6 +2,9 @@
 //! the task that runs them.
 
 pub mod combine;
+pub mod input;
+#[cfg(feature = "native")]
+pub mod memory;
 pub mod program;
 pub mod scan_memory;
 pub mod source;

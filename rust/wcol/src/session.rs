@@ -15,12 +15,14 @@ use serde_json::{Map, Value};
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_data::{OwnedWcolBatch, RowBatchWcsIngress};
 use wcol_exec::tasks::finalise::json::ResultColumn;
+use wcol_exec::tasks::scan::memory::HeldTable;
 use wcol_parquet::Plan;
 use wcol_plan::plan::job_plan::{plan_next, JobPlan, PlanRequest};
 use wcol_plan::plan::result_types::ResultType;
 use wcol_plan::plan::ExecutionPlan;
 
 use crate::arrow::{record_batch, schema};
+use crate::arrow_table::ArrowTable;
 use crate::native_job::{default_scans, footer, json_body, run_steps, GraphRun, StepTables};
 use crate::run_native::{run_until_stopped, Source, Threads};
 
@@ -38,8 +40,23 @@ pub struct Session {
 }
 
 struct Table {
-    file: File,
+    held: Held,
     footer: Arc<Plan>,
+}
+
+/// Where a table's rows are.
+enum Held {
+    File(File),
+    Memory(HeldTable),
+}
+
+impl Held {
+    fn source(&self) -> Source<'_> {
+        match self {
+            Self::File(file) => Source::File(file),
+            Self::Memory(table) => Source::Table(table),
+        }
+    }
 }
 
 impl Session {
@@ -51,12 +68,25 @@ impl Session {
         };
         let file = File::open(path).map_err(|err| bad(err.to_string()))?;
         let footer = footer(&file).map_err(bad)?;
-        Ok(Self {
+        let held = Held::File(file);
+        Ok(Self::over(name, Table { held, footer }))
+    }
+
+    /// `batches`, each of `schema`, as table `name`: read where they lie, and held until the
+    /// session and its queries are dropped.
+    pub fn arrow(name: &str, schema: &SchemaRef, batches: &[RecordBatch]) -> WcolResult<Self> {
+        let ArrowTable { plan, batches, .. } = ArrowTable::new(schema, batches)?;
+        let (held, footer) = (Held::Memory(batches), plan);
+        Ok(Self::over(name, Table { held, footer }))
+    }
+
+    fn over(name: &str, table: Table) -> Self {
+        Self {
             name: name.to_string(),
-            table: Arc::new(Table { file, footer }),
+            table: Arc::new(table),
             threads: std::thread::available_parallelism().map_or(1, |cores| cores.get()),
             memory: 1 << 30,
-        })
+        }
     }
 
     /// Run each query on `threads` threads, at least one.
@@ -203,7 +233,7 @@ impl Run {
             hash_reducers: None,
         };
         let workers = Threads::new(*threads);
-        let own = Source::File(&table.file);
+        let own = table.held.source();
         let job = plan_next(&request, &[])?;
         let mut tables = StepTables::default();
         let last = run_steps(

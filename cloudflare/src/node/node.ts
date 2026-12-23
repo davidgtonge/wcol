@@ -5,7 +5,7 @@
 
 import { DurableObject } from "cloudflare:workers";
 import { coloOnce } from "../colo.ts";
-import { errorReceipt, type ErrorReceipt } from "../../../src/runtime/error-class.ts";
+import { errorReceipt, WcolError, type ErrorReceipt } from "../../../src/runtime/error-class.ts";
 import type { ResidentGraph, ResidentMemoryStats } from "../../../src/runtime/host/resident-graph.ts";
 import {
   abortHashAttemptOnNode,
@@ -202,6 +202,7 @@ export class WcolNode extends DurableObject {
    * ended here will not come back.
    */
   private async awaitSession(params: { jobId: string; executionAttempt: number }): Promise<void> {
+    await this.refuseLostSession(params);
     await this.whenReady(
       () =>
         (this.execution !== null && sameNodeAttempt(this.execution, params) && this.hashIngress.session !== null) ||
@@ -211,6 +212,20 @@ export class WcolNode extends DurableObject {
     );
     this.refuseSuperseded(params);
     this.requireActive(params);
+  }
+
+  /**
+   * If this object's instance was replaced after it was prepared, the session went with it, and
+   * nobody prepares an attempt's object twice: an edge would wait here for nothing. A claim arms
+   * the lease alarm, and storage outlives the instance, so an alarm found before this instance's
+   * first claim is an earlier one's.
+   */
+  private async refuseLostSession(params: { jobId: string; executionAttempt: number }): Promise<void> {
+    const claimed = () => this.execution !== null || this.lastEnd !== null;
+    if (claimed()) return;
+    const armed = await this.nodeState.storage.getAlarm();
+    if (armed === null || claimed()) return;
+    throw new WcolError("retryable", `this node object restarted and lost its session of ${params.jobId} attempt ${params.executionAttempt}`);
   }
 
   private refuseSuperseded(params: { jobId: string; executionAttempt: number }): void {
@@ -252,7 +267,7 @@ export class WcolNode extends DurableObject {
     releaseHashIngress(this.hashIngress);
     if (!this.residentKMeans) releaseNodeSession(this.sessionLease);
     if (this.residentKMeans) void this.nodeState.storage.setAlarm(this.residentKMeans.expiresAt).catch(() => undefined);
-    else void this.nodeState.storage.deleteAlarm().catch(() => undefined);
+    else void this.disarm();
     this.stateChanged();
   }
 
@@ -269,11 +284,17 @@ export class WcolNode extends DurableObject {
   private readonly background = (write: Promise<unknown>): void => this.nodeState.waitUntil(write);
 
   /**
-   * The lease alarm only backstops a hung node. `allowUnconfirmed` lets the RPC reply
-   * without waiting for that storage write to be confirmed (the output gate).
+   * The lease alarm only backstops a hung node. `allowUnconfirmed` lets an RPC reply without
+   * waiting for these storage writes to be confirmed (the output gate). Without it on the
+   * delete, a finished reducer's answer to its seal waits on any write of the object that is
+   * stuck, and is lost when the platform resets the object for that write.
    */
   private async arm(execution: NodeExecution): Promise<void> {
     await this.nodeState.storage.setAlarm(execution.expiresAt, { allowUnconfirmed: true });
+  }
+
+  private async disarm(): Promise<void> {
+    await this.nodeState.storage.deleteAlarm({ allowUnconfirmed: true }).catch(() => undefined);
   }
 
   private requireActive(params: { jobId: string; executionAttempt: number }): void {
@@ -395,7 +416,7 @@ export class WcolNode extends DurableObject {
     const session = this.residentKMeans;
     if (!session || session.jobId !== params.jobId || session.attempt !== params.executionAttempt || session.sessionId !== params.sessionId) return;
     await this.dropResidentKMeans();
-    if (!this.execution && !this.residentKMeans) await this.nodeState.storage.deleteAlarm().catch(() => undefined);
+    if (!this.execution && !this.residentKMeans) await this.disarm();
   }
 
   private async dropResidentKMeans(): Promise<void> {
@@ -525,10 +546,10 @@ export class WcolNode extends DurableObject {
       this.releaseOwned(this.execution.id, "abortHashAttempt");
     }
     else if (this.residentKMeans) await this.nodeState.storage.setAlarm(this.residentKMeans.expiresAt).catch(() => undefined);
-    else await this.nodeState.storage.deleteAlarm().catch(() => undefined);
+    else await this.disarm();
     if (this.residentKMeans?.jobId === params.jobId && this.residentKMeans.attempt === params.executionAttempt) {
       await this.dropResidentKMeans();
-      if (!this.execution && !this.residentKMeans) await this.nodeState.storage.deleteAlarm().catch(() => undefined);
+      if (!this.execution && !this.residentKMeans) await this.disarm();
     }
     return this.failure;
   }
@@ -541,7 +562,7 @@ export class WcolNode extends DurableObject {
         return;
       }
       await this.dropResidentKMeans();
-      if (!this.execution && !this.residentKMeans) await this.nodeState.storage.deleteAlarm().catch(() => undefined);
+      if (!this.execution && !this.residentKMeans) await this.disarm();
       return;
     }
     if (!nodeLeaseExpired(execution)) {
@@ -556,7 +577,7 @@ export class WcolNode extends DurableObject {
     this.releaseOwned(execution.id, "lease expired");
     if (this.residentKMeans?.jobId === execution.jobId && this.residentKMeans.attempt === execution.executionAttempt) {
       await this.dropResidentKMeans();
-      if (!this.execution && !this.residentKMeans) await this.nodeState.storage.deleteAlarm().catch(() => undefined);
+      if (!this.execution && !this.residentKMeans) await this.disarm();
     }
   }
 
@@ -568,7 +589,7 @@ export class WcolNode extends DurableObject {
     } catch {
       tablesBefore = -2;
     }
-    await this.nodeState.storage.deleteAlarm().catch(() => undefined);
+    await this.disarm();
     await this.dropResidentKMeans();
     await this.nodeState.storage.deleteAll();
     this.execution = null;

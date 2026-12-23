@@ -6,6 +6,7 @@
 
 use super::inline::{grouped, has_window};
 use super::lower::same_name;
+use super::nest_join::{nests_reader, tables_of};
 use super::plan::output_name;
 use super::split::{is_alias, nest};
 use super::walk::{children_mut, visit_mut};
@@ -22,11 +23,28 @@ pub(super) fn kept_rows<'a>(
     if !has_window(&keep) && !query.select.iter().any(|item| has_window(&item.expr)) {
         return Err(PlanError::Invalid("a QUALIFY without a window function"));
     }
+    // What they read of the row would be the reader's columns, not the table's.
+    let tables = tables_of(&query.from.source, query.alias);
+    let ordered = query.order_by.iter().map(|item| &item.expr);
+    if (ordered.chain([&keep])).any(|expr| nests_reader(expr, &tables)) {
+        return Err(PlanError::Unsupported(
+            "an EXISTS, or a subquery that reads the outer row, in QUALIFY or in the ORDER BY \
+             beside one",
+        ));
+    }
     let mut select = query.select.clone();
+    let star = select.iter().any(|item| item.expr == Expr::Star);
+    let mut written: Vec<Ident<'a>> = Vec::new();
     for item in select.iter_mut().filter(|item| item.expr != Expr::Star) {
-        if item.name().is_none() {
-            item.alias = Some(names.add(output_name(&item.expr)));
+        let name = (item.name()).unwrap_or_else(|| names.add(output_name(&item.expr)));
+        // The reader tells two of one name apart.
+        let twice = !star && written.iter().any(|before| same_name(*before, name));
+        if twice {
+            item.alias = Some(names.add(format!("#s{}", written.len())));
+        } else if item.name().is_none() {
+            item.alias = Some(name);
         }
+        written.push(name);
     }
     let mut rows = Rows {
         query,
@@ -54,14 +72,19 @@ pub(super) fn kept_rows<'a>(
     }
     let inner = rows.finish();
     let (own, added) = inner.split_at(query.select.len());
-    let outer = match own.iter().any(|item| item.expr == Expr::Star) {
-        true => vec![Expr::StarBut(added.len())],
-        false => (own.iter())
-            .filter_map(|item| item.name().map(Expr::Ident))
+    let outer = match star {
+        true => vec![SelectItem {
+            expr: Expr::StarBut(added.len()),
+            alias: None,
+        }],
+        false => (own.iter().filter_map(SelectItem::name))
+            .zip(written)
+            .map(|(name, written)| SelectItem {
+                expr: Expr::Ident(name),
+                alias: (name != written).then_some(written),
+            })
             .collect(),
     };
-    let outer = outer.into_iter();
-    let outer = outer.map(|expr| SelectItem { expr, alias: None }).collect();
     let mut reader = nest(query.clone(), inner, outer, order);
     reader.where_ = Some(keep);
     Ok(Some(reader))

@@ -76,7 +76,7 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
     ),
     (
         "joins, PIVOT, UNNEST, recursive CTEs, EXISTS and correlated subqueries",
-        &["S07", "S14", "S23", "S35", "S314", "S318"],
+        &["S07", "S14", "S23", "S35", "S314", "S318", "S528"],
     ),
     (
         "USING SAMPLE, * EXCLUDE, * REPLACE and read_parquet",

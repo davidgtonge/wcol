@@ -57,13 +57,12 @@ fn order<'a: 's, 's>(query: &mut Written<'a>, known: &[Known<'s>]) -> f64 {
         ons.into_iter().chain(&mut query.where_).for_each(factor);
     }
     let star = query.select.iter().any(|item| item.expr == Expr::Star);
-    let rows = match leaves(&query.from.source) {
-        3.. if !star => reorder(query, &known),
-        _ => {
-            let filter = query.where_.clone().map_or_else(Vec::new, conjuncts);
-            rows_of(&mut query.from.source, &known) * filter.iter().map(keeps).product::<f64>()
-        }
-    };
+    let several = !star && leaves(&query.from.source) > 2;
+    let reordered = several.then(|| reorder(query, &known)).flatten();
+    let rows = reordered.unwrap_or_else(|| {
+        let filter = query.where_.clone().map_or_else(Vec::new, conjuncts);
+        rows_of(&mut query.from.source, &known) * filter.iter().map(keeps).product::<f64>()
+    });
     let rows = match (grouped(query), query.group_by.is_empty()) {
         (true, true) => 1.0,
         (true, false) => rows * GROUPS,
@@ -187,13 +186,16 @@ struct Link<'a> {
 
 /// `query`'s INNER JOINs, three or more leaves, as one after another: first the two leaves whose
 /// join has the fewest rows, then each time the leaf that leaves the fewest. Each equality of two
-/// leaves is in the ON of the join that first has both, every other predicate in the WHERE. A
-/// leaf that nothing equates with those before it comes last. The rows it is estimated to have.
-fn reorder<'a: 's, 's>(query: &mut Written<'a>, known: &[Known<'s>]) -> f64 {
-    let mut predicates = query.where_.take().map_or_else(Vec::new, conjuncts);
+/// leaves is in the ON of the join that first has both, every other predicate in the WHERE. An
+/// outer join comes first, as [`super::nest_join`] nests one side of a join. A leaf that nothing
+/// equates with those before it comes last, unless every join has an ON as written, which may
+/// equate it with several: `None` then, and `query` as it was. The rows it is estimated to have.
+fn reorder<'a: 's, 's>(query: &mut Written<'a>, known: &[Known<'s>]) -> Option<f64> {
+    let on_each = on_each(&query.from.source);
+    let mut predicates = query.where_.clone().map_or_else(Vec::new, conjuncts);
     let mut leaves = Vec::new();
     let joined = Joined {
-        source: std::mem::replace(&mut query.from.source, Source::OneRow),
+        source: query.from.source.clone(),
         alias: None,
     };
     flatten(joined, known, &mut leaves, &mut predicates);
@@ -233,14 +235,19 @@ fn reorder<'a: 's, 's>(query: &mut Written<'a>, known: &[Known<'s>]) -> f64 {
         let [a, b] = link.leaves;
         (a, joined_rows(leaves[a].kept, &[a], b).unwrap_or(f64::MAX))
     });
-    let first = pairs
-        .min_by(|a, b| a.1.total_cmp(&b.1))
-        .map_or(0, |(at, _)| at);
+    let fewest = pairs.min_by(|a, b| a.1.total_cmp(&b.1));
+    let outer = |leaf: &Leaf<'_, '_>| matches!(leaf.joined.source, Source::Join(_));
+    let first = (leaves.iter().position(outer))
+        .or(fewest.map(|(at, _)| at))
+        .unwrap_or(0);
     let (mut sequence, mut rows) = (vec![first], leaves[first].kept);
     while sequence.len() < leaves.len() {
         let left = || (0..leaves.len()).filter(|at| !sequence.contains(at));
         let linked = left().filter_map(|at| Some((at, joined_rows(rows, &sequence, at)?)));
         let next = linked.min_by(|a, b| a.1.total_cmp(&b.1));
+        if next.is_none() && on_each {
+            return None;
+        }
         let next = next.or_else(|| left().next().map(|at| (at, rows * leaves[at].kept)));
         let Some((at, joined)) = next else { break };
         sequence.push(at);
@@ -276,7 +283,17 @@ fn reorder<'a: 's, 's>(query: &mut Written<'a>, known: &[Known<'s>]) -> f64 {
         query.from.source = joined.source;
     }
     query.where_ = conjunction(rest);
-    rows
+    Some(rows)
+}
+
+/// Whether each of the INNER JOINs at the top of `source` has an ON.
+fn on_each(source: &Source<'_>) -> bool {
+    match source {
+        Source::Join(join) if join.kind == JoinKind::Inner => {
+            join.on.is_some() && on_each(&join.left.source) && on_each(&join.right.source)
+        }
+        _ => true,
+    }
 }
 
 /// The leaves of the INNER JOINs at the top of `joined`, in the order written, onto `found`, and

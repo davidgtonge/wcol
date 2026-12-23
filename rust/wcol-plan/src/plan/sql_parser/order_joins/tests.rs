@@ -109,6 +109,32 @@ fn other_joins_stay_as_written() {
     }
 }
 
+/// An outer join is the left side of the first join, however few rows another pair has.
+#[test]
+fn an_outer_join_comes_first() {
+    let names = Names::default();
+    let sql = "SELECT COUNT(*) FROM region JOIN nation ON nr = rk \
+               JOIN (SELECT ck, cn FROM customer) c ON cn = nk, \
+               lineitem LEFT JOIN orders ON lo = ok WHERE oc = ck";
+    let query = arranged(sql, &names);
+    let (order, on) = sequence(&query.from.source);
+    assert_eq!(order[..2], ["lineitem", "orders"]);
+    assert!(on, "{order:?}");
+}
+
+/// Joins with an ON each stay as written where another order would leave one without: here the
+/// ON of `supplier` reads two tables.
+#[test]
+fn joins_by_an_expression_of_two_tables_stay_as_written() {
+    let names = Names::default();
+    let sql = "SELECT COUNT(*) FROM lineitem JOIN orders ON lo = ok \
+               JOIN supplier ON lp + oc = sk JOIN nation ON nk = sn";
+    let query = arranged(sql, &names);
+    let (order, on) = sequence(&query.from.source);
+    assert_eq!(order, ["lineitem", "orders", "supplier", "nation"]);
+    assert!(on && query.where_.is_none());
+}
+
 /// A table that nothing equates with another comes last, joined on nothing.
 #[test]
 fn a_table_joined_by_nothing_comes_last() {

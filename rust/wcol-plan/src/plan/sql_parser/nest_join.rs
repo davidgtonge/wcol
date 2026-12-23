@@ -117,7 +117,7 @@ pub(super) fn rows_apart<'a>(query: &mut Written<'a>, names: &'a Names) -> Resul
 }
 
 /// Whether `expr` holds an EXISTS, or a subquery that reads a column of `tables`, its reader's.
-fn nests_reader(expr: &Expr<'_>, tables: &[Ident<'_>]) -> bool {
+pub(super) fn nests_reader(expr: &Expr<'_>, tables: &[Ident<'_>]) -> bool {
     let reads = match expr {
         Expr::Exists { .. } => true,
         Expr::Subquery(query) | Expr::InQuery { query, .. } => {
@@ -229,7 +229,7 @@ pub(super) fn tables<'a>(side: &Joined<'a>) -> Vec<Ident<'a>> {
 }
 
 /// The names of the tables and queries `source` joins, or its own, `alias` if it has one.
-fn tables_of<'a>(source: &Source<'a>, alias: Option<Ident<'a>>) -> Vec<Ident<'a>> {
+pub(super) fn tables_of<'a>(source: &Source<'a>, alias: Option<Ident<'a>>) -> Vec<Ident<'a>> {
     match source {
         Source::Join(join) => [tables(&join.left), tables(&join.right)].concat(),
         source => alias.or(source_name(source)).into_iter().collect(),

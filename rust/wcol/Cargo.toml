@@ -17,6 +17,12 @@ libc = "0.2"
 # The native binaries' allocator (`alloc_track`), C built by `cc` as libzstd is.
 mimalloc = { version = "0.1.52", optional = true }
 libmimalloc-sys = { version = "0.1.49", features = ["extended"], optional = true }
+# An answer as Arrow record batches (`docs/arrow.md`).
+arrow-array = { version = "60.2", features = ["ffi"], default-features = false, optional = true }
+arrow-buffer = { version = "60.2", optional = true }
+arrow-data = { version = "60.2", optional = true }
+arrow-schema = { version = "60.2", default-features = false, optional = true }
+simdutf8 = { version = "0.1.5", optional = true }
 
 [dev-dependencies]
 # The scan-split example reads its combiner stats.
@@ -37,6 +43,15 @@ gzip = ["wcol-exec/gzip"]
 # reducer server, built for musl without the default features, leaves it off, as it does mimalloc.
 zstd = ["wcol-exec/zstd"]
 native = ["zstd", "dep:mimalloc", "dep:libmimalloc-sys"]
+# `Query::record_batches`. Off by default, so that the `wcol` command builds without Arrow.
+arrow = [
+    "native",
+    "dep:arrow-array",
+    "dep:arrow-buffer",
+    "dep:arrow-data",
+    "dep:arrow-schema",
+    "dep:simdutf8",
+]
 # Portable SIMD in scanner v2. Requires nightly-2026-05-01.
 simd = ["wcol-exec/simd"]
 # `CREATE MODEL`'s k-means, which the native binaries leave out; the tests turn it on.
@@ -135,6 +150,16 @@ path = "tests/runtime/feature_matrix.rs"
 name = "query_rows"
 path = "tests/runtime/query_rows.rs"
 required-features = ["native"]
+
+[[test]]
+name = "record_batches"
+path = "tests/runtime/record_batches.rs"
+required-features = ["arrow"]
+
+[[test]]
+name = "record_batch_memory"
+path = "tests/runtime/record_batch_memory.rs"
+required-features = ["arrow", "alloc-track-native"]
 
 [[example]]
 name = "memory_fuzz"

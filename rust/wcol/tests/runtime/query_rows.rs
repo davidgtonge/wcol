@@ -187,7 +187,10 @@ fn fits(ty: ResultType, column: &OwnedColumn, rows: usize) -> bool {
         }
         OwnedColumn::Utf8 { offsets, nulls, .. } => {
             let text = match ty {
-                ResultType::Text | ResultType::IntegerSum | ResultType::Decimal { .. } => true,
+                ResultType::Text
+                | ResultType::Bytes
+                | ResultType::IntegerSum
+                | ResultType::Decimal { .. } => true,
                 ResultType::Uuid => {
                     holds_null(nulls) || offsets.windows(2).all(|w| w[1] - w[0] == 16)
                 }

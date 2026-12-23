@@ -131,8 +131,8 @@ npm run test:rust
 Run `npm run build:browser && npm run serve:browser` after the build to open the local browser
 demo at [localhost:8790](http://localhost:8790/). Drop in a Parquet file or enter its URL.
 
-See the [contributor guidelines](AGENTS.md), and [codec support](rust/wcol-parquet/docs/pages-and-codecs.md)
-for the Parquet codecs that are optional.
+See the [contributor guidelines](AGENTS.md), [WCOL in a Rust program](docs/arrow.md), and
+[codec support](rust/wcol-parquet/docs/pages-and-codecs.md) for the Parquet codecs that are optional.
 
 ## License
 

@@ -38,7 +38,7 @@ production lines, counted correctly.
 | `wcol-aggregate` | `wcol-reducer-v2`, plus count-distinct input hashing and the HLL estimate | Group table, aggregates, sketches, combiner, partial frames, spill and merge |
 | `wcol-exec` | `wcol-engine-v2`, plus `wcol-engine` `program/`, `spill.rs`, row kernels, k-means, the JSON writer | Tasks (scan, reduce, finalise, page copy, and with the `kmeans` feature iterative), their state, events and backpressure; the kernels they call; task programs; transport; FFI. The finaliser chooses its output encoding: JSON and Parquet are siblings there |
 | `wcol-plan` | as now, minus the native runner, the frame decoder and the JSON writer | SQL → logical → physical → task graph; the output it wants, not how to encode it |
-| `wcol` | as now, plus `run_native` and `alloc_track` | Native entry point: bench and sizing binaries, the native single-thread host, integration tests |
+| `wcol` | as now, plus `run_native` and `alloc_track` | Native entry point: bench and sizing binaries, the native single-thread host, integration tests; with the `arrow` feature, a query's answer as Arrow record batches ([arrow.md](arrow.md)) |
 | `wcol-node-wasm`, `wcol-coordinator-wasm` | as now | Wasm entry points: which exports each build keeps |
 | `wcol-reducer-server` | `wcol-reducer` | The container reducer: an HTTP server over `wcol`'s native host, which runs the reducer alone (`run_native::alone`) with its spill on local disk; the routes are its edges' transport. No reduction, scheduling or spill logic of its own |
 | `wcol-nodejs` | none | The Node.js add-on of the `wcol` npm package (`nodejs/`): `wcol::query`'s typed rows as JavaScript values, and the `wcol` command. All of its `unsafe` is in `napi.rs` |

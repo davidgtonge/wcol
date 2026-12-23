@@ -27,6 +27,13 @@ use crate::run_native::{run_until_stopped, Executor, Source, Threads};
 /// Rows of a scan's batches (`plan-dispatch.ts`), but for an export's ([`export::BATCH_ROWS`]).
 const BATCH_ROWS: u32 = 32_768;
 
+/// The most rows of a batch [`Query::rows`] gives, and bytes, where its memory allows them: a
+/// library that reads batches takes about as long for a small one as for a large one.
+const ANSWER_ROWS: usize = 65_536;
+const ANSWER_BYTES: u64 = 4 << 20;
+/// The most of its memory that all of an answer's batches take, as one part of so many.
+const ANSWER_PART: u64 = 8;
+
 /// A table a query reads.
 #[derive(Clone, Debug)]
 pub struct Table {
@@ -218,7 +225,9 @@ impl Query {
         })?;
         let last = last_graph(steps.last.as_ref().unwrap_or(&job))?;
         let types = answer_types(&request, last.columns)?;
+        let batch_bytes = answer_batch_bytes(memory, sinks(last.exec));
         let answer = Reader {
+            batch_bytes: batch_bytes as usize,
             to: begin(named(last.columns, &types))?,
             ids: last.columns.iter().map(|column| column.column).collect(),
             types: (types.into_iter().zip(last.columns))
@@ -228,12 +237,17 @@ impl Query {
         };
         let rows = || Rows {
             frames: RowBatchWcsIngress::new(),
+            filling: None,
             answer: &answer,
         };
         let ran = match last.exec {
-            ExecutionPlan::Footer(frames) => rows().take(frames),
+            ExecutionPlan::Footer(frames) => {
+                let mut rows = rows();
+                rows.take(frames).and_then(|()| rows.hand_over())
+            }
             graph => {
                 let sources: Vec<Source> = self.sources().chain(steps.tables.sources()).collect();
+                let memory = memory - 2 * batch_bytes * sinks(graph);
                 run_until_stopped(graph, &sources, threads, memory, stop, |_| rows())
                     .map(drop)
                     .map_err(WcolError::from)
@@ -275,8 +289,27 @@ fn named(columns: &[ResultColumn], types: &[ResultType]) -> Vec<Column> {
     columns.iter().zip(types).map(named).collect()
 }
 
+/// How many of `exec`'s tasks send their rows to its caller: those no other reads.
+fn sinks(exec: &ExecutionPlan) -> u64 {
+    match exec {
+        ExecutionPlan::Footer(_) => 1,
+        ExecutionPlan::Graph { tasks, edges, .. } => {
+            let unread = |id| edges.iter().all(|edge| edge.from != id);
+            tasks.iter().filter(|task| unread(task.id)).count() as u64
+        }
+    }
+}
+
+/// The most bytes of a batch, of an answer in `memory` that `sinks` make: each has one it fills
+/// and one that waits for the reader, within [`ANSWER_PART`] of the memory.
+fn answer_batch_bytes(memory: u64, sinks: u64) -> u64 {
+    ANSWER_BYTES.min(memory / (ANSWER_PART * 2 * sinks.max(1)))
+}
+
 /// Where a graph's sinks' rows go.
 struct Reader<To> {
+    /// The most bytes of a batch, unless one frame has more.
+    batch_bytes: usize,
     to: To,
     /// The answer's columns, by the ids their rows carry. One may be there twice.
     ids: Vec<u32>,
@@ -286,39 +319,70 @@ struct Reader<To> {
     failed: OnceLock<WcolError>,
 }
 
-/// Where a sink writes its row frames: each batch goes on as soon as its last byte is here.
+/// Where a sink writes its row frames, which fill one batch after another.
 struct Rows<'a, To> {
     frames: RowBatchWcsIngress,
+    filling: Option<OwnedWcolBatch>,
     answer: &'a Reader<To>,
 }
 
 impl<To: Fn(Batch) -> WcolResult<()>> Rows<'_, To> {
     fn take(&mut self, frames: &[u8]) -> WcolResult<()> {
-        let Reader { to, ids, types, .. } = self.answer;
         self.frames.feed(frames)?;
-        for batch in self.frames.take_batches() {
-            let Batch { rows, columns } = in_order(batch, ids)?;
-            let columns = (columns.into_iter().zip(types))
-                .map(|(column, (ty, print))| typed(column, *ty, *print))
-                .collect::<WcolResult<_>>()?;
-            to(Batch { rows, columns })?;
+        for frame in self.frames.take_batches() {
+            let fits = |filling: &OwnedWcolBatch| {
+                filling.row_count() + frame.row_count() <= ANSWER_ROWS
+                    && filling.plain_bytes() + frame.plain_bytes() <= self.answer.batch_bytes
+            };
+            if !self.filling.as_ref().is_some_and(fits) {
+                self.hand_over()?;
+            }
+            let filling = match &mut self.filling {
+                Some(filling) => filling,
+                None => {
+                    let row = (frame.plain_bytes() / frame.row_count().max(1)).max(1);
+                    let rows = ANSWER_ROWS.min(self.answer.batch_bytes / row);
+                    self.filling.insert(frame.with_room(rows)?)
+                }
+            };
+            filling.append(&frame)?;
         }
         Ok(())
+    }
+
+    /// Give the reader the batch that was filling, if it has rows.
+    fn hand_over(&mut self) -> WcolResult<()> {
+        let Reader { to, ids, types, .. } = self.answer;
+        let Some(mut batch) = self.filling.take().filter(|batch| batch.row_count() > 0) else {
+            return Ok(());
+        };
+        batch.shrink();
+        let Batch { rows, columns } = in_order(batch, ids)?;
+        let columns = (columns.into_iter().zip(types))
+            .map(|(column, (ty, print))| typed(column, *ty, *print))
+            .collect::<WcolResult<_>>()?;
+        to(Batch { rows, columns })
+    }
+
+    /// Keep why it took no more, if it is the first to: the run's own error says it in words.
+    fn told(&self, done: WcolResult<()>) -> io::Result<()> {
+        done.map_err(|why| {
+            // Only the first is kept.
+            let _ = self.answer.failed.set(why.clone());
+            io::Error::other(why)
+        })
     }
 }
 
 impl<To: Fn(Batch) -> WcolResult<()>> io::Write for Rows<'_, To> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.take(bytes).map_err(|why| {
-            // Only the first is kept.
-            let _ = self.answer.failed.set(why.clone());
-            io::Error::other(why)
-        })?;
-        Ok(bytes.len())
+        let taken = self.take(bytes);
+        self.told(taken).map(|()| bytes.len())
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        Ok(())
+        let handed = self.hand_over();
+        self.told(handed)
     }
 }
 
@@ -396,10 +460,9 @@ fn check(column: &OwnedColumn, ty: ResultType, print: Print) -> WcolResult<()> {
         .try_for_each(|(value, _)| check_time_of_day(value, unit))
 }
 
-/// `batch`'s columns in the order of `ids`, with their dictionaries' entries in place.
-fn in_order(mut batch: OwnedWcolBatch, ids: &[u32]) -> WcolResult<Batch> {
+/// `batch`'s columns in the order of `ids`.
+fn in_order(batch: OwnedWcolBatch, ids: &[u32]) -> WcolResult<Batch> {
     let rows = batch.row_count();
-    batch.expand_dicts(ids)?;
     let mut held = batch.into_columns();
     let columns = ids.iter().enumerate().map(|(at, id)| {
         let found = held.iter().position(|column| column.column() == *id);

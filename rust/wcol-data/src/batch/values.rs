@@ -129,10 +129,38 @@ impl IntVec {
             (Self::I32(v), IntValues::I32(from)) => gather(v, from, rows),
             (Self::Bools(v), IntValues::Bools(from)) => gather(v, from, rows),
             (Self::I64(v), from) => v.extend(rows.iter().map(|&row| from.get(row))),
-            (own, from) => {
-                *own = Self::I64(own.widened());
-                own.gather(from, rows);
+            (_, from) => {
+                self.widen();
+                self.gather(from, rows);
             }
+        }
+    }
+
+    /// Append `values`, all of them, as [`Self::gather`] does.
+    pub fn append(&mut self, values: IntValues<'_>) {
+        match (&mut *self, values) {
+            (Self::I64(v), IntValues::I64(from)) => v.extend_from_slice(from),
+            (Self::I32(v), IntValues::I32(from)) => v.extend_from_slice(from),
+            (Self::Bools(v), IntValues::Bools(from)) => v.extend_from_slice(from),
+            (Self::I64(v), from) => v.extend(from.iter()),
+            (_, from) => {
+                self.widen();
+                self.append(from);
+            }
+        }
+    }
+
+    /// Hold its values at 64 bits.
+    pub fn widen(&mut self) {
+        *self = Self::I64(self.widened());
+    }
+
+    /// Give back the room its values do not fill.
+    pub fn shrink(&mut self) {
+        match self {
+            Self::I64(v) => v.shrink_to_fit(),
+            Self::I32(v) => v.shrink_to_fit(),
+            Self::Bools(v) => v.shrink_to_fit(),
         }
     }
 
@@ -231,10 +259,36 @@ impl FloatVec {
             (Self::F64(v), FloatValues::F64(from)) => gather(v, from, rows),
             (Self::F32(v), FloatValues::F32(from)) => gather(v, from, rows),
             (Self::F64(v), from) => v.extend(rows.iter().map(|&row| from.get(row))),
-            (own, from) => {
-                *own = Self::F64(own.widened());
-                own.gather(from, rows);
+            (_, from) => {
+                self.widen();
+                self.gather(from, rows);
             }
+        }
+    }
+
+    /// Append `values`, all of them, as [`Self::gather`] does.
+    pub fn append(&mut self, values: FloatValues<'_>) {
+        match (&mut *self, values) {
+            (Self::F64(v), FloatValues::F64(from)) => v.extend_from_slice(from),
+            (Self::F32(v), FloatValues::F32(from)) => v.extend_from_slice(from),
+            (Self::F64(v), from) => v.extend(from.iter()),
+            (_, from) => {
+                self.widen();
+                self.append(from);
+            }
+        }
+    }
+
+    /// Hold its values at 64 bits.
+    pub fn widen(&mut self) {
+        *self = Self::F64(self.widened());
+    }
+
+    /// Give back the room its values do not fill.
+    pub fn shrink(&mut self) {
+        match self {
+            Self::F64(v) => v.shrink_to_fit(),
+            Self::F32(v) => v.shrink_to_fit(),
         }
     }
 

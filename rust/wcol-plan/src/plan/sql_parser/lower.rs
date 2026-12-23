@@ -2,7 +2,7 @@
 //! syntax, which knows nothing of the table's columns. Each rewrite gives what the query asked,
 //! NULLs included, in a form the planner already runs: no rewrite adds work per row.
 
-use super::fold::{cast, joined};
+use super::fold::{cast, condition, is_number, joined, operand};
 use super::fuse::names_key;
 use super::walk::visit_mut;
 use super::{
@@ -244,6 +244,7 @@ pub(super) fn lower<'a, From>(
         written.push(written_item(item, read));
     }
     let lowered = |expr: &Expr<'a>, aliases| lower_expr(expr, names(aliases));
+    let truth = |expr: &Expr<'a>, aliases| lowered(expr, aliases).map(condition);
     let key = |expr: &Expr<'a>, aliases| match expr {
         Expr::Int(ordinal) => select_ordinal(*ordinal, &select),
         expr => lowered(expr, aliases),
@@ -266,10 +267,10 @@ pub(super) fn lower<'a, From>(
     });
     let order_by = order_by.collect::<Result<_, PlanError>>()?;
     let having = (query.having.as_ref())
-        .map(|expr| lowered(expr, Aliases::First(&select, &group_by)))
+        .map(|expr| truth(expr, Aliases::First(&select, &group_by)))
         .transpose()?;
     let where_ = (query.where_.as_ref())
-        .map(|expr| lowered(expr, Aliases::None))
+        .map(|expr| truth(expr, Aliases::None))
         .transpose()?;
     let and = |inner: Option<Expr<'a>>, outer: Option<Expr<'a>>| match (inner, outer) {
         (Some(inner), Some(outer)) => Some(Expr::And(Box::new(inner), Box::new(outer))),
@@ -289,7 +290,7 @@ pub(super) fn lower<'a, From>(
         // the WHERE, the right side's the ON, which a join that keeps unmatched rows applies
         // before it pairs them.
         Read::Join { sides, kind, on } => {
-            let on = on.map(|on| lowered(on, Aliases::None)).transpose()?;
+            let on = on.map(|on| truth(on, Aliases::None)).transpose()?;
             let mut filters = [where_, on];
             let mut tables = [(Ident(""), Ident("")); 2];
             for (at, ((name, read), table)) in sides.iter().zip(&mut tables).enumerate() {
@@ -398,12 +399,13 @@ fn lower_expr<'a>(expr: &Expr<'a>, names: Names<'_, 'a>) -> Result<Expr<'a>, Pla
         links.push(link);
         first = left;
     }
+    let truth = |side: Box<Expr<'a>>| Box::new(condition(*side));
     let first = lower_term(first, names)?;
     links.into_iter().rev().try_fold(first, |left, link| {
         let left = Box::new(left);
         Ok(match link {
-            Link::And(right) => Expr::And(left, lower(right)?),
-            Link::Or(right) => Expr::Or(left, lower(right)?),
+            Link::And(right) => Expr::And(truth(left), truth(lower(right)?)),
+            Link::Or(right) => Expr::Or(truth(left), truth(lower(right)?)),
             Link::Binary(op, right) => {
                 let right = lower(right)?;
                 let text = (op == BinOp::Concat).then(|| joined(&left, &right));
@@ -507,8 +509,8 @@ fn lower_term<'a>(expr: &Expr<'a>, names: Names<'_, 'a>) -> Result<Expr<'a>, Pla
         },
         Expr::Compare { op, left, right } => Expr::Compare {
             op: *op,
-            left: boxed(left)?,
-            right: boxed(right)?,
+            left: Box::new(operand(lower(left)?)),
+            right: Box::new(operand(lower(right)?)),
         },
         Expr::Like {
             left,
@@ -548,7 +550,7 @@ fn lower_term<'a>(expr: &Expr<'a>, names: Names<'_, 'a>) -> Result<Expr<'a>, Pla
             otherwise,
         } => Expr::Case {
             branches: (branches.iter())
-                .map(|(when, then)| Ok((lower(when)?, lower(then)?)))
+                .map(|(when, then)| Ok((condition(lower(when)?), lower(then)?)))
                 .collect::<Result<_, PlanError>>()?,
             otherwise: otherwise.as_deref().map(boxed).transpose()?,
         },
@@ -589,8 +591,9 @@ fn between<'a>(left: Expr<'a>, low: Expr<'a>, high: Expr<'a>, negated: bool) -> 
 
 /// `NOT predicate`, pushed into it as far as SQL's three-valued logic lets it go: a comparison
 /// is its opposite, LIKE, IN and IS NULL are negated, and De Morgan's laws turn AND into OR and
-/// back, as they hold for NULL as for TRUE and FALSE. Any other stays `NOT`, for the planner:
-/// of a pattern's function, such as `regexp_matches`, it plans the match negated.
+/// back, as they hold for NULL as for TRUE and FALSE. A number is its comparison with 0. Any
+/// other stays `NOT`, for the planner: of a pattern's function, such as `regexp_matches`, it
+/// plans the match negated.
 fn negate<'a>(predicate: Expr<'a>) -> Expr<'a> {
     let not = |predicate: Box<Expr<'a>>| Box::new(negate(*predicate));
     match predicate {
@@ -624,6 +627,7 @@ fn negate<'a>(predicate: Expr<'a>) -> Expr<'a> {
         Expr::And(left, right) => Expr::Or(not(left), not(right)),
         Expr::Or(left, right) => Expr::And(not(left), not(right)),
         Expr::Not(predicate) => *predicate,
+        number if is_number(&number) => negate(condition(number)),
         other => Expr::Not(Box::new(other)),
     }
 }
@@ -703,7 +707,8 @@ mod tests {
         }
     }
 
-    /// NOT goes into the predicate it negates, through AND and OR by De Morgan's laws.
+    /// NOT goes into the predicate it negates, through AND and OR by De Morgan's laws, and a
+    /// number is a condition that is its comparison with 0.
     #[test]
     fn not_is_pushed_into_its_predicate() {
         for (sql, pushed) in [
@@ -725,6 +730,17 @@ mod tests {
             (
                 "NOT (a = 1 AND (b = 2 OR NOT c = 3))",
                 "a <> 1 OR (b <> 2 AND c = 3)",
+            ),
+            (
+                "NOT a AND NOT (b OR a - 1)",
+                "a = 0 AND (b = 0 AND a - 1 = 0)",
+            ),
+            ("a = TRUE OR FALSE <> b", "a = 1 OR 0 <> b"),
+            ("NOT TRUE", "1 = 0"),
+            ("a AND (b + 1 OR c = 2)", "a <> 0 AND (b + 1 <> 0 OR c = 2)"),
+            (
+                "a = 1 GROUP BY a HAVING MAX(b) AND a",
+                "a = 1 GROUP BY a HAVING MAX(b) <> 0 AND a <> 0",
             ),
         ] {
             let query = |predicate| format!("SELECT COUNT(*) FROM t WHERE {predicate}");

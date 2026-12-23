@@ -66,6 +66,45 @@ fn compare(filter: &str) -> Result<(u32, CmpOp, Literal), PlanError> {
     }
 }
 
+/// A literal of a type compares as the text it holds, with a column that holds it; a DATE is
+/// its midnight beside a TIMESTAMP.
+#[test]
+fn a_typed_literal_compares_as_its_time() {
+    use CmpOp::{Eq, Gt, GtEq, Lt, LtEq};
+    let int = Literal::Int;
+    const SECOND: i64 = 1_000_000;
+    for (filter, expected) in [
+        (
+            "ts >= TIMESTAMP '1970-01-01 00:00:01'",
+            (TS, GtEq, int(SECOND)),
+        ),
+        (
+            "ts < CAST('1970-01-02' AS TIMESTAMP)",
+            (TS, Lt, int(86_400 * SECOND)),
+        ),
+        (
+            "tz = TIMESTAMPTZ '1970-01-01 01:00:00+01'",
+            (TZ, Eq, int(0)),
+        ),
+        ("d <= TIMESTAMP '1970-01-02 00:00:00'", (D, LtEq, int(1))),
+        ("d < TIMESTAMP '1970-01-02 00:00:00.5'", (D, LtEq, int(1))),
+        ("d > TIMESTAMP '1969-12-31 12:00:00'", (D, Gt, int(-1))),
+    ] {
+        assert_eq!(compare(filter), Ok(expected), "{filter}");
+    }
+    for filter in [
+        "tz > TIMESTAMP '1970-01-01 00:00:00'",
+        "ts > TIMESTAMPTZ '1970-01-01 00:00:00'",
+        "d > TIMESTAMPTZ '1970-01-01 00:00:00'",
+        "n > TIMESTAMP '1970-01-01 00:00:00'",
+        "ts > TIMESTAMP '1970-01-32 00:00:00'",
+        "ts > TRUE",
+        "ts",
+    ] {
+        assert!(compare(filter).is_err(), "{filter}");
+    }
+}
+
 /// A literal compares as the integer it is in the column's units; one between two integers as
 /// the rows on its side of it; one past `i64` as every row or none.
 #[test]
@@ -104,8 +143,8 @@ fn a_literal_compares_in_its_columns_units() {
         ("ts >= '1970-01-01'", (TS, GtEq, int(0))),
         ("ts > '1970-01-01 00:00:01.5'", (TS, Gt, int(1_500_000))),
         (
-            "ts < '1969-12-31T23:59:59.000000001'",
-            (TS, LtEq, int(-1_000_000)),
+            "ts < '1969-12-31T23:59:59.0000019'",
+            (TS, Lt, int(-999_999)),
         ),
         ("tz < '1970-01-01 01:00:00+01'", (TZ, Lt, int(0))),
         ("tz = '1970-01-01 00:00:00.25Z'", (TZ, Eq, int(250))),

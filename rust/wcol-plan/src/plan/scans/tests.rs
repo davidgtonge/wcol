@@ -288,6 +288,7 @@ fn hashed(keys: HashKeys, group_by: Vec<u32>, aggregates: Vec<AggExpr>) -> Shape
             sort: Vec::new(),
             limit: None,
             sink: Sink::Rows,
+            shards: false,
         },
     }
 }

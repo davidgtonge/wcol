@@ -24,13 +24,17 @@ use wcol_aggregate::stream::{FrameKind, HEADER_BYTES};
 use wcol_data::error::{ErrorClass, WcolError};
 
 use crate::kernels::sort::SORT_ROW_BYTES;
-use crate::program::types::{AggExpr, AggKind, SortKey, SortTarget, Window, WindowFunction};
+use crate::program::types::{
+    AggExpr, AggKind, Apply, GroupValue, Operand, SortKey, SortTarget, ValueOp, Window,
+    WindowFunction,
+};
 use crate::tasks::finalise::coordinator::CoordinatorStep;
 use crate::tasks::finalise::coordinator::ExportColumn;
 use crate::transport::spill::{GrowPlan, Room, RunParts, RUN_PART_BYTES};
 use wcol_data::wcs::{encode_frame, FRAME_END};
 use wcol_data::{utf8_span, DictEntries, DictionaryValues, IntValues, OwnedWcolBatch, WcolColumn};
 use wcol_data::{RowBatchWcsEgress, RowBatchWcsIngress, DECODED_PER_FRAME_BYTE};
+use wcol_predicate::CmpOp;
 
 /// Workers' runs, in R2's equal parts.
 const R2: RunParts = RunParts::Equal(RUN_PART_BYTES);
@@ -920,6 +924,43 @@ fn a_stream_far_larger_than_any_table_keeps_every_group() {
         .collect();
     expected.sort_unstable();
     assert_eq!(sorted_rows(&rows), expected);
+}
+
+/// A stream keeps the groups a merge does, by a truth after the key and the aggregates: all of
+/// them, some with the NULL key among them, or none.
+#[test]
+fn a_stream_keeps_the_groups_a_merge_does() {
+    let q = query(&[USER], || vec![agg(AggKind::Sum, Some(REGION))]);
+    // Each USER once, and its REGION: 0, 1, 2, 0, ... by row.
+    let user = |r: usize| (r != 2).then_some(r as i64);
+    let input = vec![stream_of(q, std::iter::once(batch(BATCH_ROWS, user)))];
+    let merge = FinaliseProgram {
+        producer_count: 1,
+        ..program(q)
+    };
+    for least in 0..4 {
+        let mut expected: Vec<_> = (0..BATCH_ROWS)
+            .map(|r| vec![user(r), Some((r % 3) as i64)])
+            .filter(|row| row[1] >= Some(least))
+            .collect();
+        expected.sort_unstable();
+        for p in [stream_program(q), merge.clone()] {
+            let p = FinaliseProgram {
+                computed: vec![GroupValue::Apply(Apply {
+                    op: ValueOp::Compare(CmpOp::GtEq),
+                    left: Operand::Aggregate(0),
+                    right: Operand::Int(least),
+                })],
+                steps: vec![
+                    CoordinatorStep::Keep(2),
+                    CoordinatorStep::Project(vec![0, 1]),
+                ],
+                ..p
+            };
+            let rows = v2_rows_of(&p, &input, no_spill).unwrap();
+            assert_eq!(sorted_rows(&rows), expected, "{:?}, {least}", p.input);
+        }
+    }
 }
 
 const STREAM_BATCHES: usize = 400;

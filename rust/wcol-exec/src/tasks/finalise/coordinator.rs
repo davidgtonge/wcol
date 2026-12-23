@@ -69,8 +69,8 @@ pub(crate) fn read_export_columns(
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CoordinatorStep {
     Project(Vec<u32>),
-    /// The groups whose truth in this column is true, as HAVING keeps them: a merge's final
-    /// values drop the rest as they land ([`GroupOrder`](super::values::GroupOrder)).
+    /// The groups whose truth in this column is true, as HAVING keeps them: the final values
+    /// drop the rest as they land ([`GroupOrder`](super::values::GroupOrder)).
     Keep(u32),
     Sort(Vec<SortKey>),
     /// Each row with a column for each window, once every row is in (`kernels::window`).

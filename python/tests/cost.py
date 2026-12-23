@@ -7,6 +7,7 @@ used on all of its threads, the query's included.
 """
 
 import json
+import os
 import subprocess
 import sys
 import time
@@ -21,6 +22,7 @@ QUERIES = {
     "numbers": "SELECT WatchID, UserID, EventTime, RegionID, CounterID, ResolutionWidth FROM hits",
     "text": "SELECT WatchID, EventTime, RegionID, URL, Title FROM hits",
 }
+RUST = {"Rust, the engine's own rows": "rows", "Rust, record batches": "batches"}
 READ = {
     "pyarrow, a batch at a time": lambda answer: sum(
         batch.num_rows for batch in pyarrow.RecordBatchReader.from_stream(answer)
@@ -41,10 +43,12 @@ def one(way, name):
 
 def every(rounds):
     for name in QUERIES:
-        runs = {way: [] for way in READ}
+        runs = {way: [] for way in [*RUST, *READ]}
         for _ in range(rounds):
-            for way in READ:
+            for way in runs:
                 asked = [sys.executable, __file__, "--one", way, name]
+                if way in RUST:
+                    asked = [os.environ["ROWS_COST"], RUST[way], QUERIES[name], HITS, HITS]
                 runs[way].append(json.loads(subprocess.check_output(asked)))
         print(f"{name}, 1,000,000 rows, the middle of {rounds} runs:")
         for way, spent in runs.items():

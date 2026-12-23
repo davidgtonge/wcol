@@ -1896,6 +1896,9 @@ fn column_literal(
         Print::Decimal { scale } => typed(exact_number(value), scale, "a DECIMAL takes a number"),
         Print::Date => {
             const EXPECTED: &str = "a DATE takes 'YYYY-MM-DD'";
+            if let Some(time) = fold::time(value, false) {
+                return Ok(ColumnLiteral::Scaled(time.days()));
+            }
             let days = match date {
                 Some(days) => Some(days),
                 None => date_days(text(EXPECTED)?),
@@ -1904,15 +1907,17 @@ fn column_literal(
         }
         Print::Time { unit, .. } => {
             const EXPECTED: &str = "a TIME takes 'HH:MM:SS' and any fraction of a second";
-            typed(time_of_day(text(EXPECTED)?), unit.digits(), EXPECTED)
+            let time = time_of_day(text(EXPECTED)?).map(|time| time.read_in(unit));
+            typed(time, unit.digits(), EXPECTED)
         }
         Print::Timestamp { unit, utc } => {
             const EXPECTED: &str =
                 "a TIMESTAMP takes 'YYYY-MM-DD HH:MM:SS', any fraction of a second, and an offset from UTC only if adjusted to UTC";
-            let time = match date {
-                Some(_) if utc => return Err(PlanError::Unsupported(TYPED)),
-                Some(days) => Some(Exact::integer(days * 86_400)),
-                None => timestamp(text(EXPECTED)?, utc),
+            let time = match (date, fold::time(value, utc)) {
+                (Some(_), _) if utc => return Err(PlanError::Unsupported(TYPED)),
+                (Some(days), _) => Some(Exact::integer(days * 86_400)),
+                (None, Some(time)) => Some(time),
+                (None, None) => timestamp(text(EXPECTED)?, utc).map(|time| time.read_in(unit)),
             };
             typed(time, unit.digits(), EXPECTED)
         }
@@ -2013,6 +2018,27 @@ impl Exact {
                 floor: if self.digits < 0 { -1 } else { 0 },
                 exact: false,
             },
+        }
+    }
+
+    /// These seconds as DuckDB reads them beside a column of `unit`: of all but nanoseconds it
+    /// drops the digits past a microsecond, which before 1970 too is the time just below.
+    pub(super) fn read_in(self, unit: TimeUnit) -> Self {
+        if unit == TimeUnit::Nanos || self.frac <= 6 {
+            return self;
+        }
+        Self {
+            digits: self.digits.div_euclid(10i128.pow(self.frac as u32 - 6)),
+            frac: 6,
+        }
+    }
+
+    /// Seconds in days, each its midnight.
+    fn days(self) -> Scaled {
+        let day = 86_400 * 10i128.pow(self.frac as u32);
+        Scaled {
+            floor: self.digits.div_euclid(day),
+            exact: self.digits % day == 0,
         }
     }
 

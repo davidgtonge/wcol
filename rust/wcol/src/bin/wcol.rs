@@ -36,10 +36,11 @@ use std::io::Write;
 use std::path::Path;
 use std::time::Instant;
 
-use serde_json::{Map, Value};
 use wcol::alloc_track;
-use wcol::native_job::{default_scans, footer, json_body, plan, run_job, NativeTable};
+use wcol::native_job::{default_scans, footer, json_job, plan, run_job, NativeTable};
 use wcol::run_native::{Executor, Order, Source, Threads};
+use wcol_data::catalog::Logical;
+use wcol_plan::plan::job::{check_table_names, source_type, PlannerHints};
 use wcol_plan::plan::job_plan::PlanRequest;
 
 /// mimalloc, which `native_bench` measures; built with `alloc-track-native`, the counting
@@ -66,7 +67,7 @@ struct Args {
     nodes: u32,
     budget: u64,
     row_cap: u32,
-    types: Map<String, Value>,
+    types: BTreeMap<String, Logical>,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -79,7 +80,7 @@ fn parse_args() -> Result<Args, String> {
     let mut nodes = None;
     let mut budget = None;
     let mut row_cap = ROW_CAP;
-    let mut types = Map::new();
+    let mut types = BTreeMap::new();
     let number = |value: Option<String>, flag: &str| {
         value
             .and_then(|v| v.parse::<usize>().ok())
@@ -115,10 +116,14 @@ fn parse_args() -> Result<Args, String> {
         (Err(positional), false) if positional.len() == 1 => positional.concat(),
         _ => return Err(USAGE.to_string()),
     };
+    check_table_names(tables.keys().map(String::as_str))?;
     if !types.is_empty() && !tables.contains_key(&table) {
         return Err(format!(
             "--types types table {table}, which no --source names"
         ));
+    }
+    if sql.trim().is_empty() {
+        return Err("the query is empty".into());
     }
     let cores = || std::thread::available_parallelism().map_or(1, |n| n.get());
     let threads = threads.unwrap_or_else(|| (cores() / share).max(1));
@@ -151,13 +156,15 @@ fn parse_source(source: &str) -> Result<(String, Vec<String>), String> {
     Ok((name.into(), files.split(',').map(str::to_string).collect()))
 }
 
-/// `EventDate=DATE,EventTime=TIMESTAMP_S` as a source's `types`, which the planner checks.
-fn parse_types(list: &str) -> Result<Map<String, Value>, String> {
+/// `EventDate=DATE,EventTime=TIMESTAMP_S` as a source's `types`.
+fn parse_types(list: &str) -> Result<BTreeMap<String, Logical>, String> {
     let typed = |item: &str| {
         let (column, ty) = item
             .split_once('=')
             .ok_or_else(|| format!("--types takes COLUMN=TYPE, not {item:?}"))?;
-        Ok((column.to_string(), Value::from(ty)))
+        let ty = source_type(ty)
+            .ok_or_else(|| format!("--types: {column} must be DATE or TIMESTAMP_S"))?;
+        Ok((column.to_string(), ty))
     };
     list.split(',').map(typed).collect()
 }
@@ -252,27 +259,27 @@ fn run(args: &Args, out: &mut impl Write) -> Result<(), String> {
     let footers = (paths().zip(&files))
         .map(|(path, file)| footer(file).map_err(|why| format!("{path}: {why}")))
         .collect::<Result<_, _>>()?;
+    let types = args.types.clone().into_iter().collect::<Vec<_>>();
     let tables: Vec<_> = (args.tables.iter())
         .map(|(name, files)| NativeTable {
             name,
             files: files.len(),
             types: match *name == args.table {
-                true => args.types.clone(),
-                false => Map::new(),
+                true => types.clone(),
+                false => Vec::new(),
             },
         })
         .collect();
-    let body = json_body(
+    let job = json_job(
         &tables,
         &args.sql,
         args.row_cap,
-        Some(args.budget),
-        &Map::new(),
+        PlannerHints::native(Some(args.budget)),
     );
     let request = PlanRequest {
         max_nodes: args.nodes,
         batch_rows: BATCH_ROWS,
-        body: &body,
+        job,
         footers,
         min_bytes_per_node: None,
         hash_reducers: None,
@@ -313,7 +320,7 @@ fn main() {
 mod tests {
     use std::path::Path;
 
-    use super::{budget_of, least_limit, parse_source, parse_types};
+    use super::{budget_of, least_limit, parse_source, parse_types, source_type};
 
     const GIB: u64 = 1 << 30;
 
@@ -369,8 +376,9 @@ mod tests {
     #[test]
     fn types_are_a_list_of_columns_and_their_types() {
         let types = parse_types("EventDate=DATE,EventTime=TIMESTAMP_S").unwrap();
-        assert_eq!(types["EventDate"], "DATE");
-        assert_eq!(types["EventTime"], "TIMESTAMP_S");
+        assert_eq!(types["EventDate"], source_type("DATE").unwrap());
+        assert_eq!(types["EventTime"], source_type("TIMESTAMP_S").unwrap());
         assert!(parse_types("EventDate").is_err());
+        assert!(parse_types("EventDate=TIME").is_err());
     }
 }

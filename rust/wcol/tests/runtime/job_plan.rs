@@ -186,17 +186,9 @@ fn export_plan(
         r#"{{"sources":{{"t":{{"bucket":"output","key":"t.parquet"}}}},{sql}"output":{{"format":"parquet","bucket":"output","prefix":"out/","targetRowGroupRows":4096,"targetFileBytes":{target_file_bytes}{output}}}{hints}}}"#
     );
     let body = for_native(&body);
-    let (request, _) = job_sources(&body).unwrap();
+    let (job, _) = job_sources(&body).unwrap();
     let footers = [footer(file)];
-    let plan = plan_job(
-        &request,
-        &footers,
-        nodes,
-        1024,
-        min_bytes_per_node,
-        None,
-        &body,
-    );
+    let plan = plan_job(&job, &footers, nodes, 1024, min_bytes_per_node, None);
     let Ok(JobPlan::Parquet { exec, prefix, .. }) = plan else {
         panic!("expected a parquet plan");
     };
@@ -535,8 +527,8 @@ fn a_date_exports_as_a_date_and_other_typed_columns_are_refused() {
         let body = for_native(&format!(
             r#"{{"sources":{{"t":{{"bucket":"output","key":"t.parquet"}}}},"sql":{sql:?},"output":{{"format":"parquet","bucket":"output","prefix":"out/"}}}}"#
         ));
-        let (request, _) = job_sources(&body).unwrap();
-        let err = plan_job(&request, &[footer(&file)], 2, 1024, None, None, &body)
+        let (job, _) = job_sources(&body).unwrap();
+        let err = plan_job(&job, &[footer(&file)], 2, 1024, None, None)
             .err()
             .unwrap_or_else(|| panic!("{sql} was planned"));
         let message = err.as_str();
@@ -547,8 +539,8 @@ fn a_date_exports_as_a_date_and_other_typed_columns_are_refused() {
     let body = for_native(
         r#"{"sources":{"t":{"bucket":"output","key":"t.parquet"}},"sql":"SELECT i, d FROM t","output":{"format":"parquet","bucket":"output","prefix":"out/","partitionBy":["d"]}}"#,
     );
-    let (request, _) = job_sources(&body).unwrap();
-    let err = plan_job(&request, &[footer(&file)], 2, 1024, None, None, &body).err();
+    let (job, _) = job_sources(&body).unwrap();
+    let err = plan_job(&job, &[footer(&file)], 2, 1024, None, None).err();
     assert!(err.is_some_and(|err| err.as_str().contains("partitionBy d is a DATE")));
 }
 
@@ -594,10 +586,9 @@ fn distinct_group_job_plans_hash_reducers() {
     let file = fixture();
     let body = r#"{"sources":{"t":{"key":"http://x/t.parquet"}},"sql":"SELECT d, COUNT(DISTINCT p) AS c FROM t GROUP BY d","output":{"format":"json"},"hashReducers":2,"groupSpill":true}"#;
     let body = &for_native(body);
-    let (request, _) = job_sources(body).unwrap();
+    let (job, _) = job_sources(body).unwrap();
     let footers = vec![footer(&file)];
-    let JobPlan::Json { exec, .. } =
-        plan_job(&request, &footers, 2, 1024, Some(1), Some(2), body).unwrap()
+    let JobPlan::Json { exec, .. } = plan_job(&job, &footers, 2, 1024, Some(1), Some(2)).unwrap()
     else {
         panic!("expected json");
     };
@@ -1030,9 +1021,9 @@ fn picks(row_id_column: u32, row_group: impl Fn(u32) -> u32) -> Vec<u8> {
 #[test]
 #[ignore = "needs data/hits.footer.bin (full ClickBench footer, gitignored)"]
 fn full_hits_plans_within_256_mib() {
-    use serde_json::Map;
     use std::sync::Arc;
-    use wcol::native_job::{json_body as native_body, plan, NativeTable};
+    use wcol::native_job::{json_job as native_job, plan, NativeTable};
+    use wcol_plan::plan::job::PlannerHints;
     const MEMORY: u64 = 256 << 20;
     let footer = Arc::new(full_hits_footer());
     let tsv = std::fs::read_to_string(
@@ -1049,17 +1040,16 @@ fn full_hits_plans_within_256_mib() {
             continue;
         }
         let sql = sql.trim().trim_end_matches(';');
-        let body = native_body(
+        let job = native_job(
             &[NativeTable::one("hits")],
             sql,
             100_000,
-            Some(MEMORY),
-            &Map::new(),
+            PlannerHints::native(Some(MEMORY)),
         );
         let request = PlanRequest {
             max_nodes: 4,
             batch_rows: 32_768,
-            body: &body,
+            job,
             footers: vec![Arc::clone(&footer)],
             min_bytes_per_node: None,
             hash_reducers: None,
@@ -1136,21 +1126,20 @@ fn q23_read_back(
     memory: u64,
     row_group: impl Fn(u32) -> u32,
 ) -> ExecutionPlan {
-    use serde_json::Map;
     use std::sync::Arc;
-    use wcol::native_job::{json_body as native_body, plan, NativeTable};
+    use wcol::native_job::{json_job as native_job, plan, NativeTable};
+    use wcol_plan::plan::job::PlannerHints;
     let sql = "SELECT * FROM hits WHERE URL LIKE '%google%' ORDER BY EventTime LIMIT 10";
-    let body = native_body(
+    let job = native_job(
         &[NativeTable::one("hits")],
         sql,
         100_000,
-        Some(memory),
-        &Map::new(),
+        PlannerHints::native(Some(memory)),
     );
     let request = PlanRequest {
         max_nodes: 4,
         batch_rows: 32_768,
-        body: &body,
+        job,
         footers: vec![Arc::new(footer)],
         min_bytes_per_node: None,
         hash_reducers: None,
@@ -1798,16 +1787,9 @@ fn late_answer(
     let body = &for_native(body);
     let request = late_request(file, body, nodes);
     let (job, _) = job_sources(body).unwrap();
-    let JobPlan::StepJson { exec, .. } = plan_job(
-        &job,
-        &request.footers,
-        nodes,
-        LATE_BATCH_ROWS,
-        None,
-        None,
-        body,
-    )
-    .unwrap() else {
+    let JobPlan::StepJson { exec, .. } =
+        plan_job(&job, &request.footers, nodes, LATE_BATCH_ROWS, None, None).unwrap()
+    else {
         panic!("{body}: rows are not read late");
     };
     let JobPlan::Json {
@@ -1827,11 +1809,11 @@ fn late_answer(
 /// `READ_BACK_BATCH_ROWS`.
 const LATE_BATCH_ROWS: u32 = 32_768;
 
-fn late_request<'a>(file: &[u8], body: &'a str, nodes: u32) -> PlanRequest<'a> {
+fn late_request(file: &[u8], body: &str, nodes: u32) -> PlanRequest {
     PlanRequest {
         max_nodes: nodes,
         batch_rows: LATE_BATCH_ROWS,
-        body,
+        job: job_sources(body).unwrap().0,
         footers: vec![footer(file)],
         min_bytes_per_node: None,
         hash_reducers: None,
@@ -1913,15 +1895,7 @@ fn late_export(file: &[u8], sql: &str, order: Order) -> (ExecutionPlan, Vec<u8>)
     let body = for_native(&body);
     let request = late_request(file, &body, 4);
     let (job, _) = job_sources(&body).unwrap();
-    let plan = plan_job(
-        &job,
-        &request.footers,
-        4,
-        LATE_BATCH_ROWS,
-        None,
-        None,
-        &body,
-    );
+    let plan = plan_job(&job, &request.footers, 4, LATE_BATCH_ROWS, None, None);
     let Ok(JobPlan::StepParquet { exec, prefix, .. }) = plan else {
         panic!("{sql}: not exported late");
     };
@@ -2237,13 +2211,13 @@ fn run_native_runs_a_hash_job_to_its_gathers_rows() {
             r#"{{"sources":{{"t":{{"key":"http://x/t.parquet"}}}},"sql":{sql:?},"output":{{"format":"json"}}{hints}}}"#
         );
         let body = for_native(&body);
-        let (request, _) = job_sources(&body).unwrap();
+        let (job, _) = job_sources(&body).unwrap();
         let JobPlan::Json {
             exec,
             columns,
             row_cap,
             ..
-        } = plan_job(&request, &[footer(&file)], 3, 1024, Some(1), None, &body).unwrap()
+        } = plan_job(&job, &[footer(&file)], 3, 1024, Some(1), None).unwrap()
         else {
             panic!("expected json");
         };
@@ -2279,9 +2253,9 @@ fn run_native_fails_a_graph_missing_a_producer() {
         r#"{{"sources":{{"t":{{"key":"http://x/t.parquet"}}}},"sql":{sql:?},"output":{{"format":"json"}},"hashReducers":2}}"#
     );
     let body = for_native(&body);
-    let (request, _) = job_sources(&body).unwrap();
+    let (job, _) = job_sources(&body).unwrap();
     let JobPlan::Json { mut exec, .. } =
-        plan_job(&request, &[footer(&file)], 3, 1024, Some(1), None, &body).unwrap()
+        plan_job(&job, &[footer(&file)], 3, 1024, Some(1), None).unwrap()
     else {
         panic!("expected json");
     };
@@ -2322,9 +2296,9 @@ fn a_native_plan_moves_edges_between_slots_on_threads() {
         r#"{{"sources":{{"t":{{"key":"http://x/t.parquet"}}}},"sql":{sql:?},"output":{{"format":"json"}},"hashReducers":2}}"#
     );
     let planned = |body: &str| {
-        let (request, _) = job_sources(body).unwrap();
+        let (job, _) = job_sources(body).unwrap();
         let JobPlan::Json { exec, .. } =
-            plan_job(&request, &[footer(&file)], 3, 1024, Some(1), None, body).unwrap()
+            plan_job(&job, &[footer(&file)], 3, 1024, Some(1), None).unwrap()
         else {
             panic!("expected json");
         };
@@ -2371,10 +2345,8 @@ fn a_native_plan_moves_edges_between_slots_on_threads() {
         }
     }
     let mars = body.replacen('{', r#"{"host":"mars","#, 1);
-    let (request, _) = job_sources(&mars).unwrap();
-    let refused = plan_job(&request, &[footer(&file)], 3, 1024, Some(1), None, &mars);
     assert!(matches!(
-        refused,
+        job_sources(&mars),
         Err(why) if why.as_str().contains("unknown host") && why.class() == ErrorClass::BadInput
     ));
 }
@@ -2519,7 +2491,8 @@ fn a_group_key_a_frame_holds_arrives_whole_and_a_longer_one_fails() {
 /// with what it lacked. Eight scans growing at once stay within the budget together.
 #[test]
 fn a_page_past_its_room_grows_by_a_grant_within_the_budget() {
-    use wcol::native_job::{json_body as native_body, NativeTable};
+    use wcol::native_job::{json_job as native_job, NativeTable};
+    use wcol_plan::plan::job::PlannerHints;
     let rows = 1 << 20;
     let sum = |n: u64| (0..n).sum::<u64>();
     // The sum of a column of eight row groups that cycles through `n` values.
@@ -2550,17 +2523,16 @@ fn a_page_past_its_room_grows_by_a_grant_within_the_budget() {
     ];
     for (file, sql, nodes, row) in cases {
         let plan_within = |mib: u64| {
-            let body = native_body(
+            let job = native_job(
                 &[NativeTable::one("t")],
                 sql,
                 100,
-                Some(mib << 20),
-                &serde_json::Map::new(),
+                PlannerHints::native(Some(mib << 20)),
             );
             wcol::native_job::plan(&PlanRequest {
                 max_nodes: nodes,
                 batch_rows: 32_768,
-                body: &body,
+                job,
                 footers: vec![footer(&file)],
                 min_bytes_per_node: Some(1),
                 hash_reducers: None,
@@ -2744,16 +2716,8 @@ fn rows_over_an_empty_dictionary_reach_their_root_and_ranges() {
     every.sort();
     for nodes in [1, 4] {
         let body = for_native(&json_body("SELECT s FROM t", ""));
-        let (request, _) = job_sources(&body).unwrap();
-        let plan = plan_job(
-            &request,
-            &[footer(&file)],
-            nodes,
-            1024,
-            Some(1),
-            None,
-            &body,
-        );
+        let (job, _) = job_sources(&body).unwrap();
+        let plan = plan_job(&job, &[footer(&file)], nodes, 1024, Some(1), None);
         let plan = plan.unwrap();
         assert_eq!(scan_programs(&plan), nodes as usize);
         for order in executors() {
@@ -3110,13 +3074,13 @@ fn run_native_grows_each_table_to_its_share_and_spills_past_it() {
         r#"{{"sources":{{"t":{{"key":"http://x/t.parquet"}}}},"sql":{sql:?},"output":{{"format":"json"}},"hashReducers":2,"groupSpill":true}}"#
     );
     let body = for_native(&body);
-    let (request, _) = job_sources(&body).unwrap();
+    let (job, _) = job_sources(&body).unwrap();
     let JobPlan::Json {
         exec,
         columns,
         row_cap,
         ..
-    } = plan_job(&request, &[footer(&file)], 1, 1024, Some(1), None, &body).unwrap()
+    } = plan_job(&job, &[footer(&file)], 1, 1024, Some(1), None).unwrap()
     else {
         panic!("expected json");
     };
@@ -3197,13 +3161,13 @@ fn run_native_reads_long_spill_runs_back() {
         r#"{{"sources":{{"t":{{"key":"http://x/t.parquet"}}}},"sql":{sql:?},"output":{{"format":"json"}},"hashReducers":2,"groupSpill":true,"targetGroupBytes":1048576}}"#
     );
     let body = for_native(&body);
-    let (request, _) = job_sources(&body).unwrap();
+    let (job, _) = job_sources(&body).unwrap();
     let JobPlan::Json {
         exec,
         columns,
         row_cap,
         ..
-    } = plan_job(&request, &[footer(&file)], 1, 1024, Some(1), None, &body).unwrap()
+    } = plan_job(&job, &[footer(&file)], 1, 1024, Some(1), None).unwrap()
     else {
         panic!("expected json");
     };

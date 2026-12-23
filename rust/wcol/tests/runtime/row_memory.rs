@@ -13,10 +13,11 @@ mod jobs;
 use std::fs::File;
 
 use jobs::{hits_subset_path, table_answer, FileRun};
-use serde_json::{Map, Value};
-use wcol::native_job::{footer, json_body, plan, run_job, JobRun, NativeTable};
+use serde_json::Value;
+use wcol::native_job::{footer, json_job, plan, run_job, JobRun, NativeTable};
 use wcol::run_native::{Executor, Order, Source, Threads};
 use wcol_data::error::{ErrorClass, WcolResult};
+use wcol_plan::plan::job::PlannerHints;
 use wcol_plan::plan::job_plan::PlanRequest;
 
 /// The native binaries' batch rows.
@@ -57,11 +58,16 @@ fn run_batches(
 ) -> Result<String, String> {
     let file = File::open(hits_subset_path()).unwrap();
     let footer = footer(&file).unwrap();
-    let body = json_body(&[NativeTable::one("hits")], sql, ROW_CAP, None, &Map::new());
+    let job = json_job(
+        &[NativeTable::one("hits")],
+        sql,
+        ROW_CAP,
+        PlannerHints::native(None),
+    );
     let request = PlanRequest {
         max_nodes: nodes,
         batch_rows,
-        body: &body,
+        job,
         footers: vec![footer],
         min_bytes_per_node: None,
         hash_reducers: None,
@@ -159,13 +165,17 @@ fn row_queries_stay_within_what_their_tasks_hold() {
 #[test]
 fn a_merged_step_holds_its_parquet_sink_within_its_floor() {
     let file = File::open(hits_subset_path()).unwrap();
-    let hints = serde_json::from_str(r#"{"hashReducers":4,"targetGroupBytes":65536}"#).unwrap();
+    let hints = PlannerHints {
+        hash_reducers: Some(4),
+        target_group_bytes: Some(65536),
+        ..PlannerHints::native(None)
+    };
     let rows = |sql: &str| -> Result<Value, String> {
-        let body = json_body(&[NativeTable::one("hits")], sql, ROW_CAP, None, &hints);
+        let job = json_job(&[NativeTable::one("hits")], sql, ROW_CAP, hints);
         let request = PlanRequest {
             max_nodes: 1,
             batch_rows: BATCH_ROWS,
-            body: &body,
+            job,
             footers: vec![footer(&file).unwrap()],
             min_bytes_per_node: None,
             hash_reducers: None,
@@ -204,17 +214,16 @@ fn answer_of(
     (executor, tasks): (Executor, Option<u32>),
 ) -> WcolResult<JobRun> {
     let file = File::open(hits_subset_path()).unwrap();
-    let body = json_body(
+    let job = json_job(
         &[NativeTable::one("hits")],
         sql,
         ROW_CAP,
-        budget,
-        &Map::new(),
+        PlannerHints::native(budget),
     );
     let request = PlanRequest {
         max_nodes: nodes,
         batch_rows: BATCH_ROWS,
-        body: &body,
+        job,
         footers: vec![footer(&file).unwrap()],
         min_bytes_per_node: None,
         hash_reducers: tasks,

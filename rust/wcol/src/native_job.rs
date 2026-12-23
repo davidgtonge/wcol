@@ -1,4 +1,4 @@
-//! A JSON job on the native host (`docs/native-host.md` stage 3): its body asks for a native
+//! A job of rows on the native host (`docs/native-host.md` stage 3): its hints ask for a native
 //! plan, so edges between slots move between threads; its graphs run through `run_native`, each
 //! step's before the next is planned from its rows or the table it wrote ([`StepTables`]); and
 //! its answer is the JSON a caller gets. The bench and the `wcol` command share it, and a
@@ -9,13 +9,14 @@ use std::fs::File;
 use std::io::{self, Write};
 use std::sync::Arc;
 
-use serde_json::{json, Map, Value};
+use wcol_data::catalog::Logical;
 use wcol_data::error::WcolResult;
 use wcol_exec::tasks::finalise::json::rows_json;
 use wcol_exec::transport::stream_pool::MAX_STREAM_INPUT_PORTS;
 use wcol_parquet::{plan_footer, Plan};
 use wcol_plan::plan::execution_graph::result_json;
 use wcol_plan::plan::execution_graph::RootOutputKind;
+use wcol_plan::plan::job::{Job, JobRequest, NamedObject, ObjectLocation, PlannerHints};
 use wcol_plan::plan::job_plan::{plan_next, JobPlan, PlanRequest};
 use wcol_plan::plan::{ExecutionPlan, TaskProgram};
 
@@ -134,12 +135,11 @@ pub struct JobRun {
 }
 
 /// A table of a native job: its name, how many Parquet files it has, and its integer columns
-/// read as other types, as a job's source `types` name them. A job's files are listed table by
-/// table in the order of the tables' names.
+/// read as other types. A job's files are listed table by table, in the tables' order.
 pub struct NativeTable<'a> {
     pub name: &'a str,
     pub files: usize,
-    pub types: Map<String, Value>,
+    pub types: Vec<(String, Logical)>,
 }
 
 impl<'a> NativeTable<'a> {
@@ -148,44 +148,36 @@ impl<'a> NativeTable<'a> {
         Self {
             name,
             files: 1,
-            types: Map::new(),
+            types: Vec::new(),
+        }
+    }
+
+    /// The table as a job names it. Its files' names are for the request alone: the host opens
+    /// them itself.
+    fn source(&self) -> NamedObject {
+        let file = |at| ObjectLocation::Url(format!("http://x/{}/{at}.parquet", self.name));
+        NamedObject {
+            table: self.name.into(),
+            locations: (0..self.files).map(file).collect(),
+            types: self.types.clone(),
         }
     }
 }
 
-/// The body of a JSON job of `sql` over `tables`, of at most `row_cap` rows, planned for the
-/// native host, with planner `hints` (`hashReducers`, `targetGroupBytes`, ...). A host
-/// that runs each graph within `memory` bytes (none: no limit) plans its graphs' floors to fit
-/// it (`memoryBytes`), and sizes its reducers' tables to it when it opens each graph.
-pub fn json_body(
-    tables: &[NativeTable<'_>],
-    sql: &str,
-    row_cap: u32,
-    memory: Option<u64>,
-    hints: &Map<String, Value>,
-) -> String {
-    // The planner reads only the footers it is given, so the keys name files it never opens.
-    let source = |table: &NativeTable<'_>| {
-        let key = |file| format!("http://x/{}/{file}.parquet", table.name);
-        let keys: Vec<String> = (0..table.files).map(key).collect();
-        let source = json!({"keys": keys, "types": table.types});
-        (table.name.to_string(), source)
-    };
-    let mut body = hints.clone();
-    body.extend(memory.map(|bytes| ("memoryBytes".into(), json!(bytes))));
-    body.extend([
-        ("host".into(), json!("native")),
-        (
-            "sources".into(),
-            Value::Object(tables.iter().map(source).collect()),
-        ),
-        ("sql".into(), json!(sql)),
-        (
-            "output".into(),
-            json!({"format": "json", "rowCap": row_cap}),
-        ),
-    ]);
-    Value::Object(body).to_string()
+/// The job of `sql`'s rows, at most `row_cap` of them, over `tables`, whose names
+/// [`check_table_names`](wcol_plan::plan::job::check_table_names) allows. A host that runs each
+/// graph within a budget hints it ([`PlannerHints::native`]), so that the graphs' floors are
+/// planned to fit.
+pub fn json_job(tables: &[NativeTable<'_>], sql: &str, row_cap: u32, hints: PlannerHints) -> Job {
+    Job {
+        request: JobRequest::Json {
+            idempotency_key: None,
+            sources: tables.iter().map(NativeTable::source).collect(),
+            sql: sql.into(),
+            row_cap,
+        },
+        hints,
+    }
 }
 
 /// A Parquet file's footer, read from its tail and parsed: its length and magic, then the
@@ -226,7 +218,7 @@ pub fn default_scans(threads: usize) -> u32 {
 }
 
 /// Plan `request`'s job.
-pub fn plan(request: &PlanRequest<'_>) -> WcolResult<JobPlan> {
+pub fn plan(request: &PlanRequest) -> WcolResult<JobPlan> {
     plan_next(request, &[])
 }
 
@@ -235,7 +227,7 @@ pub fn plan(request: &PlanRequest<'_>) -> WcolResult<JobPlan> {
 /// keeps its class ([`crate::run_native::NativeError::class`]).
 pub fn run_job(
     sources: &[Source],
-    request: &PlanRequest<'_>,
+    request: &PlanRequest,
     job: &JobPlan,
     executor: Executor,
     budget: Option<u64>,
@@ -249,7 +241,7 @@ pub fn run_job(
 /// its steps wrote so far: each step, and the graph [`plan_next`] plans from the rows it
 /// printed or the table it wrote, until the job's last.
 pub fn run_job_on(
-    request: &PlanRequest<'_>,
+    request: &PlanRequest,
     job: &JobPlan,
     mut run_graph: impl FnMut(&ExecutionPlan, &mut StepTables) -> WcolResult<GraphRun>,
 ) -> WcolResult<JobRun> {

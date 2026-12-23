@@ -33,13 +33,13 @@ use std::process::{Child, Command, ExitCode, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use serde_json::Map;
 use wcol::alloc_track;
-use wcol::native_job::{json_body, plan, run_job, Out};
+use wcol::native_job::{json_job, plan, run_job, NativeTable, Out};
 use wcol::run_native::{Executor, Order, Source, Threads};
 use wcol_data::error::{ErrorClass, WcolResult};
 use wcol_data::{DictEntries, DictionaryValues, OwnedWcolBatch};
 use wcol_parquet::{ParquetEncode, ParquetEncodeConfig, ParquetSinkColumn, Plan};
+use wcol_plan::plan::job::PlannerHints;
 use wcol_plan::plan::job_plan::PlanRequest;
 
 /// The most live heap a case may reach before it is stopped: far past what its data needs, and
@@ -237,11 +237,16 @@ fn answer(
     executor: Executor,
     budget: Option<u64>,
 ) -> WcolResult<Ran> {
-    let body = json_body("t", sql, ROW_CAP, budget, &Map::new());
+    let job = json_job(
+        &[NativeTable::one("t")],
+        sql,
+        ROW_CAP,
+        PlannerHints::native(budget),
+    );
     let request = PlanRequest {
         max_nodes: nodes,
         batch_rows,
-        body: &body,
+        job,
         footers: vec![footer.clone()],
         min_bytes_per_node: None,
         hash_reducers: None,

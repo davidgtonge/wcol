@@ -85,9 +85,9 @@ fn a_wide_single_file_export_stays_within_its_floors() {
             let body = format!(
                 r#"{{"host":"native","sources":{{"t":{{"key":"http://x/t.parquet"}}}},"sql":{sql:?},"output":{{"format":"parquet","bucket":"output","prefix":"out/"}}}}"#
             );
-            let (request, _) = job_sources(&body).unwrap();
+            let (job, _) = job_sources(&body).unwrap();
             let footers = [footer(&file)];
-            let plan = plan_job(&request, &footers, 1, batch_rows, None, None, &body).unwrap();
+            let plan = plan_job(&job, &footers, 1, batch_rows, None, None).unwrap();
             let JobPlan::Parquet { exec, .. } = plan else {
                 panic!("{sql}: not a parquet plan");
             };

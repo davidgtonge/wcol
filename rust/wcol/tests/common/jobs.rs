@@ -20,6 +20,7 @@ use wcol_exec::transport::stream_pool::{
 };
 use wcol_parquet::{plan_footer, Plan};
 use wcol_plan::plan::execution_graph::result_json;
+use wcol_plan::plan::job::{source_type, PlannerHints};
 use wcol_plan::plan::job_plan::{job_sources, plan_job, JobPlan, PlanRequest};
 use wcol_plan::plan::ExecutionPlan;
 
@@ -58,10 +59,10 @@ pub fn for_native(body: &str) -> String {
 /// scans of `batch_rows` rows.
 pub fn plan(body: &str, files: &[&[u8]], nodes: u32, batch_rows: u32) -> WcolResult<JobPlan> {
     let body = &for_native(body);
-    let (request, sources) = job_sources(body)?;
+    let (job, sources) = job_sources(body)?;
     assert_eq!(sources.len(), files.len());
     let footers: Vec<_> = files.iter().map(|file| footer(file)).collect();
-    plan_job(&request, &footers, nodes, batch_rows, None, None, body)
+    plan_job(&job, &footers, nodes, batch_rows, None, None)
 }
 
 pub fn job(body: &str, files: &[&[u8]], nodes: u32) -> JobPlan {
@@ -201,16 +202,16 @@ pub fn staged_tables_answer<'a>(
         name,
         files: paths.len(),
         types: (types(name).iter())
-            .map(|&(column, ty)| (column.into(), ty.into()))
+            .map(|&(column, ty)| (column.into(), source_type(ty).expect("a source's type")))
             .collect(),
     };
     let tables: Vec<_> = tables.iter().map(named).collect();
-    let hints = serde_json::Map::new();
-    let body = native_job::json_body(&tables, sql, 100_000, run.budget, &hints);
+    let hints = PlannerHints::native(run.budget);
+    let job = native_job::json_job(&tables, sql, 100_000, hints);
     let request = PlanRequest {
         max_nodes: run.nodes,
         batch_rows: run.batch_rows,
-        body: &body,
+        job,
         footers,
         min_bytes_per_node: None,
         hash_reducers: run.hash_reducers,

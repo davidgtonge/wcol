@@ -137,7 +137,7 @@ A value that WCOL cannot read makes every query fail with a message that names t
 
 ## Iceberg catalogs
 
-Jobs can read [Iceberg tables](job-api.md#iceberg-tables) from R2 Data Catalog, or from another REST catalog whose tables are in R2. To set one up:
+Jobs can read [Iceberg tables](job-api.md#iceberg-tables), and [append to them](job-api.md#append-to-a-table), from R2 Data Catalog, or from another REST catalog whose tables are in R2. To set one up:
 
 1. Add the bucket of the tables to both `wrangler` files. Its `binding` starts with `R2_`:
 
@@ -153,7 +153,7 @@ Jobs can read [Iceberg tables](job-api.md#iceberg-tables) from R2 Data Catalog, 
    WCOL_ICEBERG_CATALOGS = '{ "main": { "uri": "https://catalog.cloudflarestorage.com/ACCOUNT-ID/my-lake", "warehouse": "ACCOUNT-ID_my-lake", "buckets": { "my-lake": "lake" } } }'
    ```
 
-3. Paste a token that may read the catalog. The secret's name ends in the catalog's:
+3. Paste a token that may read the catalog, and write to it if jobs append to tables. The secret's name ends in the catalog's:
 
    ```sh
    npx wrangler secret put WCOL_ICEBERG_TOKEN_MAIN --config cloudflare/wrangler.toml
@@ -166,7 +166,7 @@ Jobs can read [Iceberg tables](job-api.md#iceberg-tables) from R2 Data Catalog, 
    npm run deploy
    ```
 
-A job can also read plain files from such a bucket, as `"bucket": "lake"`. WCOL writes only to `output`.
+A job can also read plain files from such a bucket, as `"bucket": "lake"`. WCOL writes only to `output`, and to the folders of a table that a job appends to.
 
 ## Get a newer version
 

@@ -70,7 +70,7 @@ quarters of the memory, or all but 1 GiB on a machine with more than 4 GiB. `--t
 `GROUP BY`, `HAVING`, `ORDER BY`, `DISTINCT`, `WITH`, subqueries, set operations, window functions,
 and joins of several files. Files are Parquet, uncompressed or with Snappy or ZSTD. On your
 machine they can also be [CSV](docs/csv.md), which one command turns into Parquet. On Cloudflare a
-build option reads [Iceberg tables](docs/job-api.md#iceberg-tables).
+build option reads [Iceberg tables](docs/job-api.md#iceberg-tables) and appends to them.
 
 [What is supported](https://wcol.dev/docs/#features) lists this for each place WCOL runs, and
 [SQL in full](docs/sql.md) has the detail. WCOL is young, and refuses what it cannot run

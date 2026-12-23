@@ -1,0 +1,139 @@
+# The command
+
+```sh
+wcol hits_subset_500k.parquet \
+  "SELECT RegionID, COUNT(*) AS n FROM hits GROUP BY RegionID ORDER BY n DESC LIMIT 3"
+```
+
+```json
+{"columns":["RegionID","n"],"rows":[[229,235008],[2,89540],[1,21015]]}
+```
+
+`wcol` reads one Parquet file, or [several](#several-files), answers one query, and stops. It never changes a file. These examples use the sample file from the [install](install.md) page.
+
+In the query, the file is a table called `hits`. Use `--table` to give it a better name:
+
+```sh
+wcol hits_subset_500k.parquet "SELECT COUNT(*) AS views FROM visits" --table visits
+```
+
+```json
+{"columns":["views"],"rows":[[500000]]}
+```
+
+## Several files
+
+To read several tables, or a table of several files with the same columns, name each with `--source` in place of the file:
+
+```sh
+wcol --source orders=o1.parquet,o2.parquet --source customer=customer.parquet \
+  "SELECT c.name, COUNT(*) AS orders FROM orders o JOIN customer c ON o.custkey = c.custkey GROUP BY c.name"
+```
+
+[The rules for joins](sql.md#from-and-joins) say what runs.
+
+## Options
+
+Options come before or after the file and the query, which are always in that order. Put a space between an option and its value, not `=`.
+
+| Option | Without it | Meaning |
+|---|---|---|
+| `--source NAME=FILE,…` | the one file | A table and its files. Give it once for each table |
+| `--table NAME` | `hits` | What the query calls the one file. With `--source`, the table that `--types` is for |
+| `--types COLUMN=TYPE,…` | the file's own types | Reads whole numbers [as dates or times](#dates-kept-as-numbers) |
+| `--row-cap N` | 100,000 | The most rows to print. `0` prints them all |
+| `--memory BYTES` | most of the machine's memory | [The memory budget](#memory-and-threads), in bytes |
+| `--threads N` | one a core | How many threads work on the query |
+| `--share N` | 1 | How many copies of `wcol` run at once. Each then takes its share of the memory and threads |
+| `--nodes N` | one a thread, up to 128 | The most scans to split the file between. There is rarely a reason to set it |
+
+## What it prints
+
+The answer goes to standard output, as one line of JSON:
+
+- `columns` holds the names of the columns.
+- `rows` holds the rows, each a list of values in the same order.
+- `truncated` is there, and `true`, only if `--row-cap` cut the answer short.
+
+When the query is done, the time and the number of tasks go to standard error, as in `4.9 ms, 6 tasks on 10 workers`. Add `2>/dev/null` to hide them.
+
+Most values look as you would expect. A few need care:
+
+- A whole number past 2⁵³ is text, because many JSON readers would round it. IDs are often this large.
+- Dates and times are text, as in `"2013-07-15"`.
+- `NULL` is `null`. The floats that JSON has no number for are text, such as `"Infinity"`.
+
+[Column types](sql.md#column-types) has the full list.
+
+JSON is easy to turn into something else. With [jq](https://jqlang.org), this prints CSV:
+
+```sh
+wcol hits_subset_500k.parquet \
+  "SELECT UserID, COUNT(*) AS views FROM hits GROUP BY UserID ORDER BY views DESC LIMIT 3" |
+  jq -r '.columns, .rows[] | @csv'
+```
+
+```text
+"UserID","views"
+"5705194083846317709",532
+"1257144732630861346",524
+"4885305169967046117",516
+```
+
+## Dates kept as numbers
+
+Some files keep dates as plain whole numbers. The sample is one: `EventDate` counts days, and `EventTime` counts seconds, both since 1970. `--types` tells WCOL what they are:
+
+```sh
+wcol hits_subset_500k.parquet \
+  "SELECT MIN(EventTime) AS first, MAX(EventTime) AS last FROM hits" \
+  --types EventDate=DATE,EventTime=TIMESTAMP_S
+```
+
+```json
+{"columns":["first","last"],"rows":[["2013-07-14 20:00:00","2013-07-15 19:59:59"]]}
+```
+
+`DATE` is for days and `TIMESTAMP_S` is for seconds. There are no others. A column that the file already calls a date or a time needs nothing.
+
+## Memory and threads
+
+A query keeps to a memory budget. It is three quarters of the machine's memory, or all but 1 GiB of it on a machine with more than 4 GiB. In a container, the container's limit counts as the machine's memory. What does not fit in the budget goes to temporary files, which are gone when the command ends.
+
+To leave more for other programs, set a smaller budget. This is 256 MiB, on two threads:
+
+```sh
+wcol hits_subset_500k.parquet \
+  "SELECT COUNT(DISTINCT UserID) AS users FROM hits" --memory 268435456 --threads 2
+```
+
+```json
+{"columns":["users"],"rows":[[34565]]}
+```
+
+The budget covers the query's own data. The program needs up to about 125 MiB on top of it, so set `--memory` lower than the limit you want to stay under.
+
+A query that cannot run in its budget is refused before it starts, with a message that says how much it needs. Fewer threads need less.
+
+Temporary files go to the folder that `TMPDIR` names, or `/tmp`.
+
+## Errors
+
+`wcol` exits with 0 when it has printed the answer. For any problem it exits with 1, prints nothing to standard output, and says what is wrong on standard error:
+
+```sh
+wcol hits_subset_500k.parquet "SELECT Region FROM hits"
+```
+
+```text
+unknown column
+```
+
+| Message | What to do |
+|---|---|
+| `usage: wcol <file.parquet> \| --source NAME=FILE,... <sql> …` | The file or the query is missing, or an option is misspelled |
+| `not a Parquet file` | Check the path. WCOL reads only Parquet |
+| `unknown column` | Check the name. Case does not matter |
+| `FROM … is not a table in sources` | Call the table `hits`, or name it with `--table` or `--source` |
+| `sql is not supported by the planner: …` | WCOL [does not run this SQL](queries.md#write-this-instead). The rest of the message says which part |
+| `… over the host's budget of …` | Raise `--memory`, or lower `--threads` |

@@ -1,4 +1,4 @@
-/** What each host runs, as the Docs page shows it. Each cell was tried on the release; the finer rules are in `docs/job-api.md`. */
+/** What each host runs, as the Docs page shows it. Each cell was tried on the release; the finer rules are in `docs/sql.md`. */
 
 type Status = "yes" | "soon" | "no";
 

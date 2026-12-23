@@ -4,8 +4,6 @@ What WCOL runs and what it refuses. For a gentler start, read [Queries](queries.
 
 WCOL runs DuckDB's SQL and gives the answer that DuckDB 2.0.1 gives, but for three [differences](queries.md#differences-from-duckdb). It refuses what it cannot run or cannot prove right, with a message that says why. What no list here names is refused too.
 
-"On your machine only" marks what the [command](command.md) runs, but Cloudflare and the browser refuse.
-
 ## `FROM` and joins
 
 A query reads the tables that the [command](command.md#several-files) or the [job](job-api.md#request) names, each of one file or several. In the browser there is one table, of one file. Two tables' names may not differ by case alone, and none may start with `#`.
@@ -13,10 +11,9 @@ A query reads the tables that the [command](command.md#several-files) or the [jo
 Runs:
 
 - The table, a `WITH` query, or a query in brackets, `(SELECT …) AS t (a, b)`.
-- `INNER`, `LEFT`, `RIGHT`, `FULL`, `SEMI` and `ANTI JOIN … ON`, several in one query, on your machine only. `ON` needs an equality of the two sides, and may add conditions with `AND`. With `OR`, each branch needs the equality: `(a.k = b.k AND …) OR (a.k = b.k AND …)`.
-- Tables separated by commas, `FROM a, b WHERE a.k = b.k`, on your machine only. A comma is a `CROSS JOIN`, which binds less than a `JOIN`.
-- `INNER` and `LEFT JOIN` everywhere, where both sides group one table by the join's keys, or an inner join's one side selects only the one column it groups by.
-- `CROSS JOIN` with a query of one row, or, on your machine only, with an equality of the two sides in `WHERE`.
+- `INNER`, `LEFT`, `RIGHT`, `FULL`, `SEMI` and `ANTI JOIN … ON`, several in one query. `ON` needs an equality of the two sides, and may add conditions with `AND`. With `OR`, each branch needs the equality: `(a.k = b.k AND …) OR (a.k = b.k AND …)`.
+- Tables separated by commas, `FROM a, b WHERE a.k = b.k`. A comma is a `CROSS JOIN`, which binds less than a `JOIN`.
+- `CROSS JOIN` with a query of one row, or with an equality of the two sides in `WHERE`.
 
 In a join, a column needs no table's name if only one table has it. If two have it, name the table. In a subquery, a column that its own tables lack is the outer query's.
 
@@ -54,8 +51,6 @@ Runs:
 - `x [NOT] IN (SELECT …)` in a condition, and a value `(SELECT …)` in `SELECT`, `WHERE` or `HAVING`. A value of no rows is NULL, and one of several is an error.
 - A value that depends on the outer row by equalities, if it is an aggregate: `(SELECT MAX(n) FROM hits b WHERE b.k = a.k)`.
 - `[NOT] EXISTS` that depends on the outer row by equalities, and by inequalities beside them; `EXISTS` by one inequality alone.
-
-The last two run on your machine only, unless the outer query groups by the columns compared, or an `EXISTS` compares only one column.
 
 Refused:
 

@@ -174,7 +174,7 @@ SELECT 'adverts', COUNT(*) FROM hits WHERE AdvEngineID <> 0
 
 ## Joins
 
-On your machine, a query can join [several files](command.md#several-files), and a file with itself. This joins two queries of one file, to compare all views with those from tablets:
+A query can join several tables, each of one or more files: name them in [the command](command.md#several-files) or in [the job](job-api.md#request). In the browser there is one file, which can be joined with itself. This joins two queries of one file, to compare all views with those from tablets:
 
 ```sql
 SELECT everyone.RegionID, everyone.views, tablets.views AS tablet_views
@@ -193,7 +193,7 @@ LIMIT 3
 | 2 | 89540 | 2102 |
 | 1 | 21015 | 228 |
 
-Joins like this one, where both sides group by the join's column, run everywhere. The others, such as a join of single rows, run only on your machine for now. [The rules for joins](sql.md#from-and-joins) say which.
+[The rules for joins](sql.md#from-and-joins) say what a join may be.
 
 ## Write this instead
 

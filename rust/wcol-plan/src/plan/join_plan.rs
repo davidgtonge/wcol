@@ -2,16 +2,15 @@
 //! columns the join reads by their key's hash to the join's tasks, which join each partition
 //! and run the rest of the query over the joined rows through a scan's output stage, into the
 //! shape a scan's rows would feed. An INNER or FULL JOIN builds its smaller side; a LEFT, SEMI
-//! or ANTI JOIN its right side, and probes with the left, whose rows it keeps. Only the native
-//! host runs a join's tasks.
+//! or ANTI JOIN its right side, and probes with the left, whose rows it keeps.
 
 use std::collections::BTreeSet;
 
 use crate::plan::execution_graph::{build_join_graph, ExecutionPlan};
 use crate::plan::logical::{Body, WcolLogicalPlan};
 use crate::plan::physical_plan::{
-    join_shape, join_task_count, row_id_column, CrossSlot, ParquetMetadataCatalog,
-    PhysicalPlannerConfig, ScanPlan, WcolPhysicalPlan, MAX_SIDE_SCANS,
+    join_shape, join_task_count, row_id_column, ParquetMetadataCatalog, PhysicalPlannerConfig,
+    ScanPlan, WcolPhysicalPlan, MAX_SIDE_SCANS,
 };
 use crate::plan::query_dispatch::{
     computed_catalog_column, footer_columns, lower_rows, node_programs, row_id_catalog_column,
@@ -46,9 +45,6 @@ pub(crate) fn plan_join(
         return Err("a join's plan of a query of one table".into());
     };
     let (kind, sides) = (join.kind, join.sides);
-    if config.cross_slot != CrossSlot::Thread {
-        return Err(refused("a JOIN, which only the native host runs"));
-    }
     let places = [sources.read(sides[0].0 .0)?, sources.read(sides[1].0 .0)?];
     let objects = places.clone().map(|places| sources.objects(places));
     let tables = [

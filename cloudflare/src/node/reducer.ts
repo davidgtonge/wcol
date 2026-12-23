@@ -1,9 +1,11 @@
 /**
- * Tasks that take edges (hash reducers, range workers, a gather's root): hold the ingress
+ * Tasks that take edges (hash reducers, joins, range workers, a gather's root): hold the ingress
  * session, accept scan edges, and run the program into the task's output.
  */
 import { createReducerIngressSession } from "../../../src/runtime/host/scan-edge-session.ts";
 import { createHostBytes } from "../../../src/runtime/host/host-bytes.ts";
+import { createScanEdges } from "../../../src/runtime/host/scan-edges.ts";
+import { portCount } from "../../../src/runtime/coordinator/run-graph.ts";
 import { drainReadable } from "../../../src/runtime/host/ports/rpc.ts";
 import { createPoolInputLatch } from "../../../src/runtime/host/pool-streams.ts";
 import { EDGE_READ_AHEAD, portBytes } from "../../../src/runtime/host/port-budget.ts";
@@ -12,20 +14,67 @@ import {
   type AcceptScanEdgeParams,
   type HashAttemptParams,
   type HashIngressHolder,
+  type PreparedOutput,
+  type PrepareReducerParams,
   type PrepareReducerHandle,
   type PrepareReducerOnNodeOptions,
+  type GraphTaskEnv,
   type RunProgramOptions,
   type RunTaskParams,
 } from "./types.ts";
 import { traceObjectKey } from "./records.ts";
 import { runProgram, streamed } from "./program.ts";
 import { exportReducerOutput } from "./reducer-export.ts";
+import { acceptHashPartition, destinationForPort } from "./scan.ts";
 
 function requireHashSession(holder: HashIngressHolder, params: HashAttemptParams) {
   const session = holder.session;
   if (!session) throw new Error("reducer ingress session is missing");
   session.assertAttempt(params.jobId, params.executionAttempt);
   return session;
+}
+
+/** Where a task's output ports go, and how many chunks they have taken. */
+type OutputPorts = Pick<RunProgramOptions, "write" | "closePort" | "chunks">;
+
+/** Run a task whose output ports are edges, until the tasks they reach have taken all of them. */
+async function runIntoEdges(
+  env: GraphTaskEnv,
+  params: PrepareReducerParams,
+  holder: HashIngressHolder,
+  output: Extract<PreparedOutput, { kind: "edges" }>,
+  run: (ports: OutputPorts, outputs: number) => Promise<unknown>,
+): Promise<void> {
+  // Releasing the task cuts these edges with those it takes, so no accept is left open.
+  const abort = new AbortController();
+  holder.edges ??= new Set();
+  const held = holder.edges.add(abort);
+  const edges = createScanEdges(`task-${params.taskId}`, abort, (partition, stream) =>
+    acceptHashPartition(env, {
+      jobId: params.jobId,
+      executionAttempt: params.executionAttempt,
+      scanTaskId: params.taskId,
+      scanIndex: output.input,
+      dest: destinationForPort(output.destinations, partition),
+      partition,
+      stream,
+      reducerRuntime: output.reducerRuntime,
+    }),
+  );
+  try {
+    let sent = 0;
+    const write = async (partition: number, chunk: Uint8Array): Promise<void> => {
+      await edges.write(partition, chunk);
+      sent += 1;
+    };
+    await run({ write, closePort: edges.close, chunks: () => sent }, portCount(output.destinations));
+    await edges.settled();
+  } catch (error) {
+    abort.abort(error);
+    throw error;
+  } finally {
+    held.delete(abort);
+  }
 }
 
 export async function prepareReducerOnNode(options: PrepareReducerOnNodeOptions): Promise<PrepareReducerHandle> {
@@ -80,24 +129,28 @@ export async function prepareReducerOnNode(options: PrepareReducerOnNodeOptions)
           JSON.stringify({ durableObjectId, slot: params.slot, taskId: params.taskId, hashReducer: true }),
         );
       }
-      const runReducer = (writePort: RunProgramOptions["write"]) =>
+      const runTask = (ports: OutputPorts, outputs: number) =>
         runProgram({
           wasm: options.wasm,
           env,
           params: runParams,
-          write: writePort,
-          chunks,
+          ...ports,
           onActivity: hooks?.onActivity,
           onFailure: hooks?.onFailure,
           background,
           inputLatch,
           hostBytes,
-          poolLayout: { inputs: session.expectedScans, outputs: 1 },
+          poolLayout: { inputs: session.expectedScans, outputs },
         });
+      const runReducer = (writePort: RunProgramOptions["write"]) => runTask({ write: writePort, chunks }, 1);
       try {
         const output = params.output ?? { kind: "body" };
         if (output.kind === "body") {
           await runReducer(async (_port, chunk) => write(chunk));
+          return;
+        }
+        if (output.kind === "edges") {
+          await runIntoEdges(env, params, holder, output, runTask);
           return;
         }
         const objects = await exportReducerOutput(env, () => options.wasm.load(), params.taskId, output, runReducer);

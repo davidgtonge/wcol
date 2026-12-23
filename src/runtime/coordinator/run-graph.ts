@@ -2,7 +2,8 @@
  * The graph runner: every graph the planner makes for a query job, through one narrow adapter
  * per host (`GraphRemote`). Scans (tasks without inputs) run in a window and open their own
  * edges; the tasks they feed (reducers, range workers, a gather's root) are prepared to take
- * those edges; a finalizer fed by those tasks takes their output streams through the runner.
+ * those edges; a join's tasks open edges of their own, to a second tier of such tasks; and a
+ * finalizer fed by those tasks takes their output streams through the runner.
  * What each task runs and where its output goes is the plan's; where a task runs and how an
  * edge moves its bytes is the adapter's.
  */
@@ -69,8 +70,13 @@ export type RunnableTask = {
   program: Uint8Array;
 };
 
-/** One of a scan's edges: its output port `partition` (0 for a whole stream) into `taskId` on `slot`. */
-export type ScanDestination = { partition: number; slot: number; taskId: number };
+/** One of a task's edges: its output port `partition` (0 for a whole stream) into `taskId` on `slot`. */
+export type EdgeDestination = { partition: number; slot: number; taskId: number };
+
+/** The output ports of a task whose edges go to `destinations`: a partition's id is its port. */
+export function portCount(destinations: readonly { partition: number }[]): number {
+  return Math.max(...destinations.map((destination) => destination.partition)) + 1;
+}
 
 /** One object a sink uploaded. */
 export type SinkObject = {
@@ -89,7 +95,7 @@ export type ObjectPart = SinkObject & { parts: number; taskId?: number };
 export type SinkOutput = { kind: "bytes"; bytes: Uint8Array } | { kind: "objects"; objects: SinkObject[] };
 
 /** Where a scan's output goes: along its edges, which the scan's host opens, or into its sink. */
-export type ScanOutput = { kind: "edges"; destinations: readonly ScanDestination[] } | { kind: "sink" };
+export type ScanOutput = { kind: "edges"; destinations: readonly EdgeDestination[] } | { kind: "sink" };
 
 export type ScanResult =
   /** `sentBytes`: what the scan sent along all its edges. */
@@ -97,16 +103,18 @@ export type ScanResult =
   | { kind: "sink"; output: SinkOutput; invokedSlots: number[] };
 
 /**
- * Where a prepared task's output goes: to the finalizer, as a stream the runner attaches; into
- * its sink; or through the shard export the plan puts after it on its slot, into that export's
+ * Where a prepared task's output goes: to the finalizer, as a stream the runner attaches; along
+ * its edges, which its host opens, into input `input` of each task they reach; into its sink; or
+ * through the shard export the plan puts after it on its slot, into that export's
  * sink (task `taskId`).
  */
 export type TaskOutput =
   | { kind: "stream"; attach(body: ReadableStream<Uint8Array>): void }
+  | { kind: "edges"; input: number; destinations: readonly EdgeDestination[] }
   | { kind: "sink" }
   | { kind: "export"; taskId: number; program: Uint8Array };
 
-/** A task that takes edges. Input `i` is scan `i`'s edge, or for the finalizer its `i`th producer's. */
+/** A task that takes edges. Input `i` is its `i`th producer's: a scan, or a task the scans feed. */
 export type PreparedTask = {
   accept(input: number, stream: ReadableStream<Uint8Array>): Promise<void>;
   /** Input `input` carries nothing. */
@@ -143,17 +151,23 @@ export type GraphRemote = {
 
 /**
  * One adapter from two: `here` runs the tasks the plan puts on the coordinator's own slot,
- * `nodes` every other. No host carries an edge from one side's scan to the other's task, and
+ * `nodes` every other. No host carries an edge from one side's task to the other's, and
  * the plans have none.
  */
 export function bySlot(here: GraphRemote, nodes: GraphRemote): GraphRemote {
   const side = (task: { slot: number }) => (task.slot === COORDINATOR_SLOT ? here : nodes);
+  const oneSide = (task: RunnableTask, output: ScanOutput | TaskOutput): void => {
+    if (output.kind === "edges" && output.destinations.some((destination) => side(destination) !== side(task))) {
+      throw new Error(`task ${task.taskId} on slot ${task.slot} sends to another host's task`);
+    }
+  };
   return {
-    prepareTask: (task, inputs, output) => side(task).prepareTask(task, inputs, output),
+    prepareTask: async (task, inputs, output) => {
+      oneSide(task, output);
+      return side(task).prepareTask(task, inputs, output);
+    },
     runScan: async (task, scanIndex, output, open) => {
-      if (output.kind === "edges" && output.destinations.some((destination) => side(destination) !== side(task))) {
-        throw new Error(`scan ${task.taskId} on slot ${task.slot} sends to another host's task`);
-      }
+      oneSide(task, output);
       return side(task).runScan(task, scanIndex, output, open);
     },
     abortTask: async (task, error) => {
@@ -205,19 +219,25 @@ export type GraphRunOptions = {
 };
 
 type Scan = { task: RunnableTask; output: ScanOutput };
-/** A task fed by every scan; `port` is its input on the finalizer when it streams there. */
+/** A task fed by `inputs` producers; `port` is its input on the finalizer when it streams there. */
 type Consumer = {
   task: RunnableTask;
-  output: { kind: "finalizer"; port: number } | { kind: "sink" } | { kind: "export"; taskId: number; program: Uint8Array };
+  inputs: number;
+  output:
+    | { kind: "finalizer"; port: number }
+    | { kind: "edges"; input: number; destinations: readonly EdgeDestination[] }
+    | { kind: "sink" } | { kind: "export"; taskId: number; program: Uint8Array };
 };
-type GraphShape = { scans: Scan[]; consumers: Consumer[]; finalizer: { task: RunnableTask; inputs: number } | null };
+/** `tiers`: the tasks every scan feeds, then those that every one of them feeds, if any do. */
+type GraphShape = { scans: Scan[]; tiers: Consumer[][]; finalizer: { task: RunnableTask; inputs: number } | null };
 
 /**
  * The graph as the runner drives it, read once from the plan. Pure. Scans are the tasks
- * without inputs, in task order. A consumer takes one edge from every scan, input `i` from scan
- * `i`. A task fed by consumers is a shard export on its producer's slot, run there as that
- * producer's output, or the one finalizer, taking each producer's stream on the port of its
- * edge. Any other shape is refused: no host here runs it.
+ * without inputs, in task order. A consumer takes one edge from every task of the tier before
+ * it, the scans or, for the partitions a join's tasks send, those; input `i` from its `i`th
+ * task. A task fed whole streams by the last tier is a shard export on its producer's slot, run
+ * there as that producer's output, or the one finalizer, taking each producer's stream on the
+ * port of its edge. Any other shape is refused: no host here runs it.
  */
 export function graphShape(plan: GraphPlan): GraphShape {
   const byId = new Map(plan.tasks.map((task) => [task.id, task]));
@@ -230,20 +250,28 @@ export function graphShape(plan: GraphPlan): GraphShape {
   const outOf = (id: number) => plan.edges.filter((edge) => edge.from === id);
   const ids = plan.tasks.map((task) => task.id).sort((left, right) => left - right);
   const scanIds = ids.filter((id) => into(id).length === 0);
-  const scanSet = new Set(scanIds);
-  const consumerIds = ids.filter((id) => !scanSet.has(id) && into(id).every((edge) => scanSet.has(edge.from)));
-  for (const id of consumerIds) {
-    const from = new Set(into(id).map((edge) => edge.from));
-    if (into(id).length !== scanIds.length || from.size !== scanIds.length) {
-      throw new Error(`task ${id} takes ${into(id).length} edges from ${scanIds.length} scans; a consumer takes one from each`);
+  /** The tasks that take one edge from each of `producers`, and none from another. */
+  const fedBy = (producers: readonly number[], fed: (id: number) => boolean): number[] => {
+    const from = new Set(producers);
+    const tier = ids.filter((id) => into(id).length > 0 && into(id).every((edge) => from.has(edge.from)) && fed(id));
+    for (const id of tier) {
+      const edges = into(id);
+      if (edges.length !== producers.length || new Set(edges.map((edge) => edge.from)).size !== producers.length) {
+        throw new Error(`task ${id} takes ${edges.length} edges from ${producers.length} tasks; a consumer takes one from each`);
+      }
     }
-  }
-  const consumerSet = new Set(consumerIds);
+    return tier;
+  };
+  const first = fedBy(scanIds, () => true);
+  const second = fedBy(first, (id) => into(id).every((edge) => edge.partition !== undefined));
+  const tierIds = second.length > 0 ? [first, second] : [first];
+  const last = new Set(tierIds.at(-1));
+  const placed = new Set([...scanIds, ...tierIds.flat()]);
   const exports = new Map<number, { taskId: number; program: Uint8Array }>();
   let finalizer: GraphShape["finalizer"] = null;
-  for (const id of ids.filter((item) => !scanSet.has(item) && !consumerSet.has(item))) {
+  for (const id of ids.filter((item) => !placed.has(item))) {
     const edges = into(id);
-    if (outOf(id).length > 0 || edges.some((edge) => !consumerSet.has(edge.from))) {
+    if (outOf(id).length > 0 || edges.some((edge) => !last.has(edge.from))) {
       throw new Error(`task ${id} is deeper than scans, the tasks they feed and one finalizer`);
     }
     const task = runnable(id);
@@ -259,23 +287,29 @@ export function graphShape(plan: GraphPlan): GraphShape {
     finalizer = { task, inputs: edges.length };
   }
   const finalizerEdges = finalizer ? into(finalizer.task.taskId) : [];
-  const scans = scanIds.map((id): Scan => {
+  const destinationsOf = (id: number): EdgeDestination[] => {
     const edges = outOf(id);
-    if (edges.length === 0) return { task: runnable(id), output: { kind: "sink" } };
     if (edges.length > 1 && edges.some((edge) => edge.partition === undefined)) {
       throw new Error(`task ${id} streams to ${edges.length} tasks; a whole stream has one consumer`);
     }
-    const destinations = edges.map((edge) => ({ partition: edge.partition ?? 0, slot: runnable(edge.to).slot, taskId: edge.to }));
-    return { task: runnable(id), output: { kind: "edges", destinations } };
+    return edges.map((edge) => ({ partition: edge.partition ?? 0, slot: runnable(edge.to).slot, taskId: edge.to }));
+  };
+  const scans = scanIds.map((id): Scan => {
+    const destinations = destinationsOf(id);
+    return { task: runnable(id), output: destinations.length === 0 ? { kind: "sink" } : { kind: "edges", destinations } };
   });
-  const consumers = consumerIds.map((id): Consumer => {
+  const outputOf = (id: number, input: number): Consumer["output"] => {
     const shard = exports.get(id);
-    if (shard) return { task: runnable(id), output: { kind: "export", ...shard } };
+    if (shard) return { kind: "export", ...shard };
     const port = finalizerEdges.findIndex((edge) => edge.from === id);
-    if (port >= 0) return { task: runnable(id), output: { kind: "finalizer", port } };
-    return { task: runnable(id), output: { kind: "sink" } };
-  });
-  return { scans, consumers, finalizer };
+    if (port >= 0) return { kind: "finalizer", port };
+    const destinations = destinationsOf(id);
+    return destinations.length === 0 ? { kind: "sink" } : { kind: "edges", input, destinations };
+  };
+  const tiers = tierIds.map((tier) =>
+    tier.map((id, input): Consumer => ({ task: runnable(id), inputs: into(id).length, output: outputOf(id, input) })),
+  );
+  return { scans, tiers, finalizer };
 }
 
 /** The best failure seen so far (see `preferHashFailure`), and a promise that wakes on the first. */
@@ -308,7 +342,8 @@ function sinkOf(taskId: number, output: SinkOutput | null): { taskId: number; ou
 export async function runGraph(options: GraphRunOptions): Promise<GraphResult> {
   const { plan, remote } = options;
   const timeline = options.timeline ?? createStageTimeline();
-  const { scans, consumers, finalizer } = graphShape(plan);
+  const { scans, tiers, finalizer } = graphShape(plan);
+  const consumers = tiers.flat();
   const openLimit = createLimiter(options.openingConcurrency ?? DEFAULT_LIMITS.openingConcurrency);
   // The window bounds the inputs a consumer has open at once; scans that send nothing on have none.
   const scanWindow = consumers.length > 0 || finalizer ? Math.max(1, options.maxActiveIngress ?? DEFAULT_LIMITS.maxActiveIngress) : scans.length;
@@ -403,6 +438,8 @@ export async function runGraph(options: GraphRunOptions): Promise<GraphResult> {
     switch (consumer.output.kind) {
       case "finalizer":
         return { kind: "stream", attach: attachToFinalizer(consumer.task, consumer.output.port) };
+      case "edges":
+        return consumer.output;
       case "sink":
         return { kind: "sink" };
       case "export":
@@ -418,7 +455,7 @@ export async function runGraph(options: GraphRunOptions): Promise<GraphResult> {
   const prepareConsumers = (): Promise<PreparedTask[]> => {
     if (preparing) return preparing;
     const openStarted = performance.now();
-    preparing = Promise.all(consumers.map((consumer) => prepare(consumer.task, scans.length, outputOf(consumer))));
+    preparing = Promise.all(consumers.map((consumer) => prepare(consumer.task, consumer.inputs, outputOf(consumer))));
     preparing.then(
       () => {
         reducerOpenMs = performance.now() - openStarted;
@@ -515,7 +552,16 @@ export async function runGraph(options: GraphRunOptions): Promise<GraphResult> {
     const scanStartedAt = performance.now();
     const scheduled = await scheduleScans();
     const prepared = await gate(prepareConsumers());
-    const sealed = await gate(timeline.span("seal", {}, () => Promise.all(prepared.map((handle) => handle.seal()))));
+    // A tier at a time: once one has ended, no more edges reach the next.
+    const sealTiers = async (): Promise<(SinkOutput | null)[]> => {
+      const sealed: (SinkOutput | null)[] = [];
+      for (const tier of tiers) {
+        const handles = prepared.slice(sealed.length, sealed.length + tier.length);
+        sealed.push(...(await Promise.all(handles.map((handle) => handle.seal()))));
+      }
+      return sealed;
+    };
+    const sealed = await gate(timeline.span("seal", {}, sealTiers));
     consumers.forEach((consumer, index) => {
       if (consumer.output.kind === "sink") sinks.push(sinkOf(consumer.task.taskId, sealed[index] ?? null));
       if (consumer.output.kind === "export") sinks.push(sinkOf(consumer.output.taskId, sealed[index] ?? null));

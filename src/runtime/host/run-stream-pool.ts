@@ -11,6 +11,12 @@ import {
 
 export type { RunStreamPoolOptions, WcolHost } from "./host-types.ts";
 
+/**
+ * The rows the tasks sharing an isolate hold before they spill, in a join or a sort: a quarter
+ * of its 128 MB, whose rest holds their tables, ports and pipes, and the module itself.
+ */
+const ROW_MEMORY_BYTES = 32 * 1024 * 1024;
+
 function wirePoolOutputs(pool: StreamPool, host: WcolHost, outputs: number): Promise<void>[] {
   return Array.from({ length: outputs }, async (_, port) => {
     const reader = pool.outputStreams[port]!.getReader();
@@ -48,6 +54,7 @@ export async function runStreamPool(options: RunStreamPoolOptions): Promise<Stre
     graph: { program: options.plan, budgetShare: options.budgetShare },
     hostBytes: options.hostBytes,
     readAt: options.readAt ?? host.readAt,
+    rowMemoryBytes: host.spillR2Bucket ? (options.rowMemoryBytes ?? ROW_MEMORY_BYTES) / (options.budgetShare ?? 1) : undefined,
     yieldToEventLoop: options.yieldToEventLoop ?? (() => host.yield()),
     onSpillExec: host.spillR2Bucket
       ? async (handle) => {

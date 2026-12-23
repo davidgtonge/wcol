@@ -11,7 +11,7 @@ import {
   type GraphRemote,
   type PreparedTask,
   type RunnableTask,
-  type ScanDestination,
+  type EdgeDestination,
   type TaskOutput,
 } from "../../../src/runtime/coordinator/run-graph.ts";
 import { receiptError, type WcolError } from "../../../src/runtime/error-class.ts";
@@ -154,8 +154,8 @@ export function createNodeRemote(context: NodeRemoteContext): GraphRemote {
   const outputBucket = prepared.descriptor.bucket ?? "";
   const layout = graph.output?.layout ?? "single_file";
   const programs = new Map(graph.tasks.map((task) => [task.id, task.program]));
-  /** Where a scan's destinations take its edges: the job's reducers, or nodes. */
-  const runtimeOf = (destinations: readonly ScanDestination[]): ReducerRuntime =>
+  /** Where a task's destinations take its edges: the job's reducers, or nodes. */
+  const runtimeOf = (destinations: readonly EdgeDestination[]): ReducerRuntime =>
     destinations.some((destination) => isHashReducer(programs.get(destination.taskId) ?? new Uint8Array()))
       ? (job.reducerRuntime ?? "node")
       : "node";
@@ -171,6 +171,13 @@ export function createNodeRemote(context: NodeRemoteContext): GraphRemote {
     switch (output.kind) {
       case "stream":
         return { kind: "body" };
+      case "edges":
+        return {
+          kind: "edges",
+          input: output.input,
+          destinations: [...output.destinations],
+          reducerRuntime: runtimeOf(output.destinations),
+        };
       case "sink":
         return graph.rootOutput === "parquet" ? parquetOutput(task.taskId) : { kind: "body" };
       case "export":
@@ -248,6 +255,18 @@ export function createNodeRemote(context: NodeRemoteContext): GraphRemote {
         failure: Promise.resolve(null),
         seal: async () => {
           await seal();
+          return null;
+        },
+      };
+    }
+    if (output.kind === "edges") {
+      const ended = readBytes(handle.body, stalled);
+      return {
+        ...calls,
+        failure: ended.then(() => null, (error: unknown) => ({ error })),
+        seal: async () => {
+          await seal();
+          await ended;
           return null;
         },
       };

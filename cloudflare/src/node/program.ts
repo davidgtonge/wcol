@@ -245,7 +245,7 @@ export async function runProgram(options: RunProgramOptions): Promise<TaskTiming
           const wrote = write(port, chunk);
           const done = (): void => {
             writeWaitMs += performance.now() - wait;
-            if (params.failTaskId === params.taskId && chunks() === 1) {
+            if (params.failTaskId === params.taskId && chunks() >= 1) {
               throw new Error("injected mid-stream task failure");
             }
           };

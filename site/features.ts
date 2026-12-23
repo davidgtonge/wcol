@@ -31,7 +31,7 @@ const FEATURES: readonly { readonly group: string; readonly rows: readonly Featu
     rows: [
       ["<code>WHERE</code>, <code>GROUP BY</code>, <code>HAVING</code>, <code>ORDER BY</code> with <code>NULLS FIRST</code> or <code>LAST</code>, <code>LIMIT</code>, <code>DISTINCT</code>", EVERYWHERE],
       ["<code>WITH</code>, queries in <code>FROM</code>, <code>UNION</code>, <code>INTERSECT</code>, <code>EXCEPT</code>, <code>IN (SELECT …)</code>, and subqueries of one value", EVERYWHERE],
-      ["<code>EXISTS</code>, and subqueries that refer to the outer row", ["yes", "soon", "soon"], "In the browser and on Cloudflare, only some forms run today."],
+      ["<code>EXISTS</code>, and subqueries that refer to the outer row", EVERYWHERE],
       ["More groups than fit in memory", ["yes", "no", "yes"], "They go to disk, or to R2 on Cloudflare."],
       ["<code>WITH RECURSIVE</code>, <code>ROLLUP</code>, <code>CUBE</code>, <code>PIVOT</code>", NOWHERE],
     ],
@@ -41,10 +41,9 @@ const FEATURES: readonly { readonly group: string; readonly rows: readonly Featu
     rows: [
       [
         "<code>INNER</code>, <code>LEFT</code>, <code>RIGHT</code>, <code>FULL</code>, <code>SEMI</code> and <code>ANTI JOIN</code>, and tables listed by commas",
-        ["yes", "soon", "soon"],
-        "In the browser and on Cloudflare, only some forms run today.",
+        EVERYWHERE,
       ],
-      ["Joins of several files", ["yes", "soon", "soon"], "What does not fit in memory goes to disk."],
+      ["Joins of several files", ["yes", "soon", "yes"], "What does not fit in memory goes to disk, or to R2 on Cloudflare."],
       ["Joins with no equality in <code>ON</code>, and <code>USING</code>", NOWHERE],
     ],
   },

@@ -68,7 +68,7 @@ quarters of the memory, or all but 1 GiB on a machine with more than 4 GiB. `--t
 ## What it runs
 
 `GROUP BY`, `HAVING`, `ORDER BY`, `DISTINCT`, `WITH`, subqueries, set operations, window functions,
-and on your machine, joins of several files. Files are Parquet, uncompressed or with Snappy, and on
+and joins of several files. Files are Parquet, uncompressed or with Snappy, and on
 your machine with ZSTD too. CSV and Iceberg are on the [roadmap](ROADMAP.md).
 
 [What is supported](https://wcol.dev/docs/#features) lists this for each place WCOL runs, and

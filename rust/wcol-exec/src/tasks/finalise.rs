@@ -14,7 +14,6 @@ mod task;
 mod values;
 
 pub(crate) use tail::Tail;
-#[cfg(feature = "native")]
 pub(crate) use task::Scopes;
 pub use task::{config, task_bytes, FinaliseError};
 pub(crate) use task::{FinaliseTask, Input, Merge, Rows, Streamed};

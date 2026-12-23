@@ -3560,6 +3560,36 @@ const FILES_QUERIES: [&str; 6] = [
     "SELECT * FROM t WHERE Title <> '' ORDER BY EventTime, WatchID LIMIT 5",
 ];
 
+/// A large file beside three small ones answers as the whole file does, whether its scans read it
+/// alone or the small files too.
+#[test]
+fn a_large_file_beside_a_few_small_ones_answers_as_one_file() {
+    let whole = hits_subset();
+    let kept = |rows: &str| {
+        let sql = format!("SELECT * FROM t WHERE {rows}");
+        let (_, mut parts) = export_sized(&whole, Some(&sql), 1, u64::MAX);
+        assert_eq!(parts.len(), 1);
+        parts.remove(0)
+    };
+    let parts = [
+        "RegionID = 2",
+        "RegionID NOT IN (2, 3, 4)",
+        "RegionID = 3",
+        "RegionID = 4",
+    ]
+    .map(kept);
+    let files: Vec<_> = (parts.iter())
+        .map(|part| (part.as_slice(), footer(part)))
+        .collect();
+    for sql in FILES_QUERIES {
+        let expected = files_answer(&[(&whole, footer(&whole))], sql, 1);
+        for nodes in [4, 5] {
+            let answer = files_answer(&files, sql, nodes);
+            assert!(same_answer(&answer, &expected, true), "{sql} on {nodes}");
+        }
+    }
+}
+
 /// A table split into files answers as the whole file does, whether each file gets a scan or a
 /// scan reads several.
 #[test]

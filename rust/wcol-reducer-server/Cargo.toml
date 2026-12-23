@@ -8,7 +8,7 @@ publish = false
 
 [dependencies]
 # The native host: the reducer runs on its executor as a task alone.
-wcol = { path = "../wcol" }
+wcol = { path = "../wcol", default-features = false }
 wcol-data = { path = "../wcol-data" }
 wcol-exec = { path = "../wcol-exec" }
 httparse = "1"

@@ -150,8 +150,8 @@ ${QUICKSTART}
 <p>To build from source instead, with <a href="https://rustup.rs">Rust</a> installed:</p>
 ${snippet(`git clone ${GITHUB}.git
 cd wcol/rust
-cargo build --release --locked -p wcol --features native --bin native_run
-target/release/native_run ../data/hits_subset_500k.parquet "SELECT COUNT(*) FROM hits"`)}
+cargo build --release --locked -p wcol --bin wcol
+target/release/wcol ../data/hits_subset_500k.parquet "SELECT COUNT(*) FROM hits"`)}
 
 <h2>Supported SQL</h2>
 <div class="scroll"><table>
@@ -169,7 +169,7 @@ target/release/native_run ../data/hits_subset_500k.parquet "SELECT COUNT(*) FROM
 <h2>Supported files</h2>
 <ul>
 <li><strong>Types:</strong> booleans, integers, floats, text, dates, times, timestamps, UUIDs, and decimals of up to 18 digits. Columns cannot be nested.</li>
-<li><strong>Compression:</strong> none or Snappy everywhere, and ZSTD in the native program. GZIP needs a build from source with <code>--features native,gzip</code>.</li>
+<li><strong>Compression:</strong> none or Snappy everywhere, and ZSTD in the native program. GZIP needs a build from source with <code>--features gzip</code>.</li>
 </ul>
 
 <h2>Reference</h2>

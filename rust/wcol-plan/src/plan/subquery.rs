@@ -318,10 +318,11 @@ fn plan_nested(
         Nesting::Table | Nesting::Merged | Nesting::Operand { .. } => {
             let rows = ParquetOutputPolicy::default().target_row_group_rows;
             config.parquet_row_group_rows = Some(rows as u32);
+            config.share_files(match nesting {
+                Nesting::Operand { count, .. } => count,
+                _ => 1,
+            });
         }
-    }
-    if let Nesting::Operand { count, .. } = nesting {
-        config.share_files(count);
     }
     let (exec, plan, columns) = match query.from {
         Reads::Join(_) => plan_join(query, &written, sources, batch_rows, &config)?,

@@ -10,7 +10,7 @@ use crate::plan::execution_graph::{
 };
 use crate::plan::logical::WcolLogicalPlan;
 use crate::plan::physical_plan::{
-    lower_to_physical, row_id_column, ChunkMeta, Merge, ParquetMetadataCatalog,
+    lower_to_physical, row_id_column, rows_kept, ChunkMeta, Merge, ParquetMetadataCatalog,
     PhysicalPlannerConfig, ScanPlan, Shape, Sink, WcolPhysicalPlan, WINDOW_BUFFERS,
 };
 use crate::plan::refusal::Refusal;
@@ -36,7 +36,7 @@ use wcol_exec::tasks::scan::program::scanner::{
     SCAN_BYTES_LIMIT,
 };
 use wcol_exec::tasks::scan::program::{
-    lent_columns, row_id_of, RowSend, ScanOutput, ScanProgram, ScanSource,
+    lent_columns, row_id_of, Keep, RowSend, ScanOutput, ScanProgram, ScanSource,
 };
 use wcol_exec::tasks::scan::task::task_bytes;
 use wcol_exec::transport::port_budget::Slots;
@@ -397,6 +397,7 @@ pub(crate) fn scans_whole(
     let plan = lower_rows(logical, table, 1, config)?;
     // One pass returns rows, and a rows scan copies its dictionaries.
     let held = Dictionaries::Copied;
+    let batch_rows = batch_kept(&plan, batch_rows);
     Ok(plan.scans.values().all(|scan| {
         let groups = &scan.groups;
         let reads = scan_reads(config, groups);
@@ -410,6 +411,25 @@ pub(crate) fn scans_whole(
 /// shrinks, so a flush's peak is the scan's: at 16 MiB, scans combining URLs ran out of memory
 /// beside their pipes.
 pub(crate) const COMBINER_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Rows in the batches of `plan`'s scans, at most `most`: few where a scan ends after a few rows,
+/// all of which pass, as it holds a batch of every column it reads.
+fn batch_kept(plan: &ScanPlan, most: u32) -> u32 {
+    const FEWEST: u64 = 1024;
+    let keep = match &plan.shape {
+        Shape::Rows {
+            windows,
+            sort,
+            limit,
+            ..
+        } if plan.filter.is_empty() => rows_kept(windows, sort, *limit),
+        _ => Keep::All,
+    };
+    match keep {
+        Keep::Any(n) => u32::try_from(n.max(FEWEST)).map_or(most, |rows| rows.min(most)),
+        Keep::All | Keep::Top(_) => most,
+    }
+}
 
 /// The scan task program for `source`, `node`'s scan of `plan`, or why the task cannot run it.
 /// A job it cannot run fails here, before its graph is built. The source is sized here: its
@@ -429,6 +449,7 @@ fn scan_program(
 ) -> WcolResult<ScanProgram> {
     let lent = lent_columns(&source.groups, computed);
     let output = scan_output(&plan.shape, &lent, computed, catalog, COMBINER_BYTES)?;
+    let batch_rows = batch_kept(plan, batch_rows);
     let size = |limit: usize| {
         // At most the window given, so it fits in a u32.
         let window = (reads.window as usize * limit / SCAN_BYTES_LIMIT).max(1) as u32;

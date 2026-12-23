@@ -76,8 +76,8 @@ pub use catalog::*;
 pub use config::*;
 pub use exchange::*;
 use fetch::*;
-pub(crate) use shape::smallest_groups;
 use shape::*;
+pub(crate) use shape::{rows_kept, smallest_groups};
 pub use shape::{HashKeys, Merge, Shape, Sink};
 use units::*;
 use wcol_exec::program::compute::Computed;
@@ -192,6 +192,7 @@ pub fn lower_to_physical(
     }
 
     let mut units = resolve(logical, metadata)?;
+    units.truncate(units_read(logical, &units));
     for unit in units.iter_mut() {
         unit.weight = unit_cost(&unit.chunks, config);
     }

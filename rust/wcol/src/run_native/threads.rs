@@ -1,6 +1,9 @@
 //! The threaded executor (`docs/native-host.md` sections 2, 3 and 5): workers that each run a
 //! task until it is blocked, and the I/O pool, threads that run its reads and spill ops.
 //!
+//! - **It starts the threads its work needs:** a worker a task at most, the calling thread one
+//!   of them, and an I/O thread when an op finds none idle ([`IoThreads`]). A query over a small
+//!   file is done in less time than twenty threads take to start.
 //! - **One mutex guards the scheduling state:** the run states, the ready queue, each task's
 //!   completions, the claim queues, and the I/O submission queue with its places. A state
 //!   change and its queue insertion happen under it together. It is never held while a task
@@ -52,7 +55,7 @@ use super::{
 /// widest read windows (`WINDOW_BUFFERS`).
 pub const IO_PLACES: usize = 64;
 
-/// I/O threads by default. Measured on full hits with four workers on an M4 (2026-12-12): one,
+/// The most I/O threads by default. Measured on full hits, four workers on an M4 (2026-12-12): one,
 /// two and four threads gave the spilling queries 35.5, 33.9 and 32.7 s at 1 GiB, and Q33's
 /// workers sat idle 19.2, 11.2 and 6.8 s, waiting on spill puts and reads. With partitioned
 /// spill (2026-12-14, 2 GiB, five runs each, interleaved): four, eight and sixteen threads gave
@@ -65,9 +68,9 @@ pub const IO_THREADS: usize = 16;
 /// The threaded executor's settings.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Threads {
-    /// Workers that run tasks.
+    /// The most workers that run tasks.
     pub workers: usize,
-    /// I/O threads that run reads and spill ops: the I/O pool.
+    /// The most I/O threads that run reads and spill ops: the I/O pool.
     pub io: usize,
     /// Places in the I/O submission queue: reads and spill ops reserved, queued or in flight.
     pub io_places: usize,
@@ -77,7 +80,7 @@ pub struct Threads {
 }
 
 impl Threads {
-    /// `workers` workers, with I/O on [`IO_THREADS`] threads and [`IO_PLACES`] places.
+    /// `workers` workers, with I/O on at most [`IO_THREADS`] threads and [`IO_PLACES`] places.
     pub fn new(workers: usize) -> Self {
         Self {
             workers,
@@ -183,6 +186,7 @@ pub(super) fn run<W: Write + Send>(
             submitted: VecDeque::with_capacity(places),
             free_places: places,
             waiting_for_room: Vec::new(),
+            io: IoThreads::default(),
             running: 0,
             unfinished: count,
             held,
@@ -198,17 +202,18 @@ pub(super) fn run<W: Write + Send>(
         passes,
         own,
         places,
+        threads,
         sources,
     };
     std::thread::scope(|scope| {
         // A run with no task is over before it starts, so nothing would stop a thread that
         // reads events.
         let events = events.filter(|_| count > 0);
-        if let Err(why) = start_threads(scope, &shared, threads, events) {
+        if let Err(why) = start_threads(scope, &shared, count, events) {
             // The threads already started see the run is over, and leave.
-            let error = NativeError::Host(format!("start a thread: {why}"));
-            shared.fail(&mut shared.lock(), error);
+            shared.fail(&mut shared.lock(), refused(&why));
         }
+        work(scope, &shared);
     });
     let state = shared
         .state
@@ -226,27 +231,39 @@ pub(super) fn run<W: Write + Send>(
     Ok((ended(state.tasks)?, waited, state.pool.memory()))
 }
 
-/// Start the run's threads in `scope`: the one that applies `events`, the I/O pool and the
-/// workers. An error if the OS refuses one, as a container's process limit does.
+/// Start the threads a run of `tasks` tasks begins with in `scope`: the one that applies
+/// `events`, and the workers besides the calling thread. An error if the OS refuses one, as a
+/// container's process limit does.
 fn start_threads<'scope, W: Write + Send>(
     scope: &'scope Scope<'scope, '_>,
     shared: &'scope Shared<W>,
-    threads: Threads,
+    tasks: usize,
     events: Option<Receiver<Message>>,
 ) -> io::Result<()> {
     if let Some(events) = events {
         start_thread(scope, move || from_outside(shared, events))?;
     }
-    for thread in 0..threads.io.max(1) {
-        let jitter = threads
-            .io_jitter
-            .map(|(seed, most)| (SplitMix(seed.wrapping_add(thread as u64)), most));
-        start_thread(scope, move || io(shared, jitter))?;
-    }
-    for _ in 0..threads.workers.max(1) {
-        start_thread(scope, move || work(shared))?;
+    for _ in 1..shared.threads.workers.min(tasks) {
+        start_thread(scope, move || work(scope, shared))?;
     }
     Ok(())
+}
+
+/// Start I/O thread `thread` of the run in `scope`.
+fn start_io<'scope, W: Send>(
+    scope: &'scope Scope<'scope, '_>,
+    shared: &'scope Shared<W>,
+    thread: usize,
+) -> io::Result<()> {
+    let jitter = shared
+        .threads
+        .io_jitter
+        .map(|(seed, most)| (SplitMix(seed.wrapping_add(thread as u64)), most));
+    start_thread(scope, move || io(shared, jitter))
+}
+
+fn refused(why: &io::Error) -> NativeError {
+    NativeError::Host(format!("start a thread: {why}"))
 }
 
 /// Start a thread of `scope` that runs `run`, once the allocator is ready for it.
@@ -281,7 +298,23 @@ struct Shared<'a, W> {
     own: Option<SyncSender<Message>>,
     tiers: Vec<u32>,
     places: usize,
+    threads: Threads,
     sources: &'a [Source<'a>],
+}
+
+/// The I/O pool's threads: those started, and those of them that wait for an op.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct IoThreads {
+    started: usize,
+    idle: usize,
+}
+
+impl IoThreads {
+    /// Whether the pool, of at most `most` threads, starts one more for the `queued` ops: when
+    /// they are more than its idle threads, each of which takes one.
+    fn grows(self, queued: usize, most: usize) -> bool {
+        queued > self.idle && self.started < most.max(1)
+    }
 }
 
 /// Everything the mutex guards.
@@ -298,6 +331,7 @@ struct State<W> {
     free_places: usize,
     /// Tasks that found no place: a freed place wakes them all.
     waiting_for_room: Vec<usize>,
+    io: IoThreads,
     running: usize,
     unfinished: usize,
     /// Crossing ends that may still wake a task: the run is not stalled while any is held.
@@ -354,7 +388,7 @@ impl<W> Shared<'_, W> {
 
 /// A worker: take the ready task of the earliest tier, run it until it is blocked, put it
 /// back; wait when none is ready, and fail the run when nothing can ever be.
-fn work<W: Write>(shared: &Shared<W>) {
+fn work<'scope, W: Write + Send>(scope: &'scope Scope<'scope, '_>, shared: &'scope Shared<W>) {
     let mut state = shared.lock();
     loop {
         if state.over {
@@ -422,7 +456,7 @@ fn work<W: Write>(shared: &Shared<W>) {
                 continue;
             }
         };
-        state = run_task(shared, at, &mut task);
+        state = run_task(scope, shared, at, &mut task);
         if state.run[at] == Run::Finished {
             drop(state);
             let end = caught(task.id, || task.end());
@@ -458,14 +492,15 @@ fn take_task<W>(slot: &mut Slot<W>) -> Result<Task<W>, NativeError> {
 
 /// Run task `at` until it is blocked, again while an event came as it ran, and set its run
 /// state: the scheduling state, locked. A finished task is the caller's to end.
-fn run_task<'s, W: Write>(
-    shared: &'s Shared<W>,
+fn run_task<'scope, W: Write + Send>(
+    scope: &'scope Scope<'scope, '_>,
+    shared: &'scope Shared<W>,
     at: usize,
     task: &mut Task<W>,
-) -> MutexGuard<'s, State<W>> {
+) -> MutexGuard<'scope, State<W>> {
     loop {
         let ran = caught(task.id, || {
-            task.run_until_blocked(at, &mut Worker { shared })
+            task.run_until_blocked(at, &mut Worker { scope, shared })
         });
         let mut state = shared.lock();
         let run = state.run[at];
@@ -508,10 +543,12 @@ fn io<W>(shared: &Shared<W>, mut jitter: Option<(SplitMix, Duration)>) {
             return;
         }
         let Some((at, job)) = state.submitted.pop_front() else {
+            state.io.idle += 1;
             state = shared
                 .io
                 .wait(state)
                 .unwrap_or_else(PoisonError::into_inner);
+            state.io.idle -= 1;
             continue;
         };
         drop(state);
@@ -571,11 +608,13 @@ fn from_outside<W>(shared: &Shared<W>, events: Receiver<Message>) {
 }
 
 /// What a worker's task asks of the run, each answer under the lock.
-struct Worker<'s, 'a, W> {
-    shared: &'s Shared<'a, W>,
+struct Worker<'scope, 'env, 'a, W> {
+    /// Where it starts the I/O threads its reads and spill ops need.
+    scope: &'scope Scope<'scope, 'env>,
+    shared: &'scope Shared<'a, W>,
 }
 
-impl<W> Host for Worker<'_, '_, W> {
+impl<W: Send> Host for Worker<'_, '_, '_, W> {
     fn completions(&mut self, at: usize) -> VecDeque<Completion> {
         if !self.shared.pending[at].load(Ordering::Acquire) {
             return VecDeque::new();
@@ -613,8 +652,21 @@ impl<W> Host for Worker<'_, '_, W> {
     }
 
     fn submit(&mut self, at: usize, job: Io) {
-        self.shared.lock().submitted.push_back((at, job));
-        self.shared.io.notify_one();
+        let mut state = self.shared.lock();
+        state.submitted.push_back((at, job));
+        if !state
+            .io
+            .grows(state.submitted.len(), self.shared.threads.io)
+        {
+            self.shared.io.notify_one();
+            return;
+        }
+        let thread = state.io.started;
+        state.io.started += 1;
+        drop(state);
+        if let Err(why) = start_io(self.scope, self.shared, thread) {
+            self.shared.fail(&mut self.shared.lock(), refused(&why));
+        }
     }
 
     /// The op needs no I/O, so it is done: its task, running, applies the completion at its
@@ -653,7 +705,7 @@ mod tests {
 
     use mimalloc::MiMalloc;
 
-    use super::start_thread;
+    use super::{start_thread, IoThreads};
 
     /// Without [`crate::alloc_track::init_thread`] this crashes on macOS and Windows, each time.
     #[test]
@@ -673,5 +725,16 @@ mod tests {
         });
         // SAFETY: the block is `fitted`'s since the thread ended.
         unsafe { MiMalloc.dealloc(block.into_inner(), fitted) };
+    }
+
+    #[test]
+    fn an_io_thread_starts_only_for_an_op_no_idle_one_takes() {
+        let pool = |started, idle| IoThreads { started, idle };
+        assert!(pool(0, 0).grows(1, 16));
+        assert!(!pool(1, 1).grows(1, 16));
+        // The idle one takes the first op, and has yet to wake.
+        assert!(pool(1, 1).grows(2, 16));
+        assert!(!pool(16, 0).grows(1, 16));
+        assert!(pool(0, 0).grows(1, 0), "a pool of none runs its ops on one");
     }
 }

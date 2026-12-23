@@ -69,6 +69,8 @@ export type JobSources = {
   kind: "json" | "parquet" | "model";
   sources: JobSource[];
   idempotencyKey?: string;
+  /** The Iceberg table a `parquet` job appends its files to. */
+  appendTo?: IcebergName;
   modelName?: string;
   modelOptions?: { numClusters: number; maxIterations: number; seed: number; tolerance: number };
 };
@@ -102,7 +104,7 @@ export type JobPlan =
     };
 
 /** Planner calls that take one request buffer and answer at `wcol_plan_output_ptr`. */
-type PlannerCall = "wcol_job_sources" | "wcol_iceberg_table" | "wcol_plan_job" | "wcol_concat_program";
+type PlannerCall = "wcol_job_sources" | "wcol_iceberg_table" | "wcol_iceberg_append" | "wcol_plan_job" | "wcol_concat_program";
 
 function callPlanner(module: WcolStreamWasm, call: PlannerCall, input: Uint8Array): Uint8Array {
   const wasm: PlannerWasm = plannerWasm(module, call);
@@ -159,12 +161,34 @@ export function readIcebergTable(
   return JSON.parse(new TextDecoder().decode(callPlanner(wasm, "wcol_iceberg_table", input)));
 }
 
+/**
+ * One step of an append to an Iceberg table (`iceberg_append.rs`): `step` names it, `parts`
+ * are what it reads. Its answer, and the file it made, empty when it made none.
+ */
+export function icebergAppendStep<Answer>(wasm: WcolStreamWasm, step: object, parts: readonly Uint8Array[] = []): { answer: Answer; file: Uint8Array } {
+  const all = [encoder.encode(JSON.stringify(step)), ...parts];
+  const input = new Uint8Array(4 + all.reduce((n, part) => n + 4 + part.byteLength, 0));
+  const view = new DataView(input.buffer);
+  view.setUint32(0, all.length, true);
+  let at = 4;
+  for (const part of all) {
+    view.setUint32(at, part.byteLength, true);
+    input.set(part, at + 4);
+    at += 4 + part.byteLength;
+  }
+  const out = callPlanner(wasm, "wcol_iceberg_append", input);
+  const length = new DataView(out.buffer, out.byteOffset, 4).getUint32(0, true);
+  return { answer: JSON.parse(new TextDecoder().decode(out.subarray(4, 4 + length))) as Answer, file: out.subarray(4 + length) };
+}
+
 /** Plan a job from its body and one footer per [`jobSources`] entry. */
 export type JobPlanRequest = {
   body: string;
   footers: { fileSize: number; footer: Uint8Array }[];
   /** The job's Iceberg tables, in its order and the planner's own text (`readIcebergTable`). */
   icebergTables?: readonly string[];
+  /** The table the job appends to, as `icebergAppendStep`'s `target` gave it. */
+  appendTarget?: string;
   maxNodes: number;
   batchRows?: number;
   /** Planned-read floor per scan node. Omitted keeps the coordinator default (64 KiB). */
@@ -180,11 +204,13 @@ export type JobPlanRequest = {
 function encodeJobPlanRequest(options: JobPlanRequest, steps: readonly Uint8Array[]): Uint8Array {
   const body = encoder.encode(options.body);
   const tables = (options.icebergTables ?? []).map((table) => encoder.encode(table));
+  const append = encoder.encode(options.appendTarget ?? "");
   const extra = options.hashReducers != null ? 8 : options.minBytesPerNode != null ? 4 : 0;
   const size =
     4 + steps.reduce((n, step) => n + 4 + step.byteLength, 0) +
     12 + body.byteLength + 4 + options.footers.reduce((n, f) => n + 12 + f.footer.byteLength, 0) +
-    4 + tables.reduce((n, table) => n + 4 + table.byteLength, 0) + extra;
+    4 + tables.reduce((n, table) => n + 4 + table.byteLength, 0) +
+    4 + append.byteLength + extra;
   const input = new Uint8Array(size);
   const view = new DataView(input.buffer);
   let at = 0;
@@ -210,6 +236,7 @@ function encodeJobPlanRequest(options: JobPlanRequest, steps: readonly Uint8Arra
   }
   u32(tables.length);
   for (const table of tables) bytes(table);
+  bytes(append);
   if (options.minBytesPerNode != null || options.hashReducers != null) {
     u32(options.minBytesPerNode ?? 0);
   }

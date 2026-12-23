@@ -40,6 +40,15 @@ pub enum TableLocation {
     Iceberg(IcebergName),
 }
 
+/// Where an export's Parquet files go.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ExportTo {
+    /// Under `prefix` of `bucket`, named by a manifest published there.
+    Prefix { bucket: String, prefix: String },
+    /// Into an Iceberg table's own location, appended to it by a commit to its catalog.
+    Append(IcebergName),
+}
+
 /// A table a job reads. A job's objects are its tables' in the tables' order, each one's in the
 /// order listed.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -69,8 +78,7 @@ pub enum JobRequest {
         idempotency_key: Option<String>,
         sources: Vec<NamedObject>,
         sql: Option<String>,
-        bucket: String,
-        prefix: String,
+        to: ExportTo,
         partition_by: Vec<String>,
         /// The files the job asks for; `None` leaves them to the planner.
         layout: Option<OutputLayout>,
@@ -256,6 +264,7 @@ fn parse_request(value: &Value) -> Result<JobRequest, String> {
     match format {
         "json" => parse_json(idempotency_key, sql, sources, output),
         "parquet" => parse_parquet(idempotency_key, sql, sources, output),
+        "iceberg" => parse_append(idempotency_key, sql, sources, output),
         other => Err(format!("unknown output format {other}")),
     }
 }
@@ -327,9 +336,6 @@ fn parse_parquet(
     sources: Vec<NamedObject>,
     output: &Value,
 ) -> Result<JobRequest, String> {
-    if sql.is_none() && sources.len() > 1 {
-        return Err("an export of several tables needs sql".into());
-    }
     let bucket = required_string(output, "bucket")?;
     let prefix = required_string(output, "prefix")?;
     if prefix.is_empty() {
@@ -358,6 +364,76 @@ fn parse_parquet(
         Some("partitioned") => Some(OutputLayout::Partitioned),
         Some(_) => return Err("output.layout must be single-file or partitioned".into()),
     };
+    let to = ExportTo::Prefix { bucket, prefix };
+    let export = export_request(idempotency_key, sql, sources, output, to)?;
+    Ok(match export {
+        JobRequest::Parquet {
+            idempotency_key,
+            sources,
+            sql,
+            to,
+            target_file_bytes,
+            target_row_group_rows,
+            ..
+        } => JobRequest::Parquet {
+            idempotency_key,
+            sources,
+            sql,
+            to,
+            partition_by,
+            layout,
+            target_file_bytes,
+            target_row_group_rows,
+        },
+        other => other,
+    })
+}
+
+/// `{"format": "iceberg", "iceberg": {"catalog", "namespace", "table"}, "mode": "append"}`: the
+/// table is named as a source names one.
+fn parse_append(
+    idempotency_key: Option<String>,
+    sql: Option<String>,
+    sources: Vec<NamedObject>,
+    output: &Value,
+) -> Result<JobRequest, String> {
+    const FIELDS: [&str; 5] = [
+        "format",
+        "iceberg",
+        "mode",
+        "targetFileBytes",
+        "targetRowGroupRows",
+    ];
+    let fields = output.as_object().into_iter().flatten();
+    if let Some((field, _)) = fields
+        .into_iter()
+        .find(|(field, _)| !FIELDS.contains(&field.as_str()))
+    {
+        return Err(format!("an Iceberg output takes no {field}"));
+    }
+    if output.get("mode").and_then(Value::as_str) != Some("append") {
+        return Err(
+            "output.mode must be \"append\": WCOL does not create, replace or overwrite an \
+             Iceberg table"
+                .into(),
+        );
+    }
+    let name = parse_iceberg_name(&output["iceberg"], "output")?;
+    let to = ExportTo::Append(name);
+    export_request(idempotency_key, sql, sources, output, to)
+}
+
+/// An export to `to`, of files sized as `output` asks, laid out as the planner chooses.
+fn export_request(
+    idempotency_key: Option<String>,
+    sql: Option<String>,
+    sources: Vec<NamedObject>,
+    output: &Value,
+    to: ExportTo,
+) -> Result<JobRequest, String> {
+    if sql.is_none() && sources.len() > 1 {
+        return Err("an export of several tables needs sql".into());
+    }
     let defaults = ParquetOutputPolicy::default();
     let target_file_bytes = optional_u64(output.get("targetFileBytes"), "targetFileBytes")?
         .unwrap_or(defaults.target_file_bytes);
@@ -373,10 +449,9 @@ fn parse_parquet(
         idempotency_key,
         sources,
         sql,
-        bucket,
-        prefix,
-        partition_by,
-        layout,
+        to,
+        partition_by: Vec::new(),
+        layout: None,
         target_file_bytes,
         target_row_group_rows,
     })
@@ -448,6 +523,11 @@ fn parse_iceberg(name: &Value, source: &Value, what: &str) -> Result<IcebergName
     if source.as_object().is_none_or(|fields| fields.len() != 1) {
         return Err(format!("{what} takes iceberg and nothing else"));
     }
+    parse_iceberg_name(name, what)
+}
+
+/// `{"catalog": .., "namespace": .. | [.., ..], "table": ..}`, of `what`'s `iceberg`.
+fn parse_iceberg_name(name: &Value, what: &str) -> Result<IcebergName, String> {
     let text = |value: &Value, field: &str| {
         let text = value.as_str().filter(|text| !text.is_empty());
         text.map(str::to_owned)

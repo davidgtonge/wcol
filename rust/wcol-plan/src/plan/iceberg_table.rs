@@ -349,7 +349,7 @@ fn table_read_json(read: &TableRead) -> String {
     .to_string()
 }
 
-fn classed(error: Error) -> WcolError {
+pub(crate) fn classed(error: Error) -> WcolError {
     let class = match error {
         Error::Malformed(_) => ErrorClass::BadInput,
         Error::Unsupported(_) => ErrorClass::Refused,

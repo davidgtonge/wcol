@@ -158,6 +158,7 @@ impl Query {
                 .map(|open| open.read.clone())
                 .collect(),
             iceberg: Vec::new(),
+            append: None,
             min_bytes_per_node: None,
             hash_reducers: None,
         }

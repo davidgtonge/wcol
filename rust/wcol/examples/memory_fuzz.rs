@@ -250,6 +250,7 @@ fn answer(
         job,
         files: vec![TableFile::Parquet(footer.clone())],
         iceberg: Vec::new(),
+        append: None,
         min_bytes_per_node: None,
         hash_reducers: None,
     };

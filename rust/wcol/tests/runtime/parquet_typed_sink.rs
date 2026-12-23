@@ -37,6 +37,7 @@ fn col(
         physical,
         type_length,
         logical,
+        field_id: None,
     }
 }
 

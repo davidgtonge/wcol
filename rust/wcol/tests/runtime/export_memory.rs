@@ -32,6 +32,7 @@ fn wide_file(logical: Logical, group_rows: usize) -> Vec<u8> {
             physical: if texts { 6 } else { 2 },
             type_length: 0,
             logical,
+            field_id: None,
         })
         .collect();
     let config = ParquetEncodeConfig {

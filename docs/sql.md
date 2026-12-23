@@ -167,7 +167,7 @@ A query reads each column as its Parquet file declares it. WCOL reads flat colum
 - `CAST(x AS DATE)` of a `TIMESTAMP` that is not in UTC is its day. A text column cannot be cast to a `DATE`.
 - Arithmetic, `LIKE` and other functions of a date, time or `UUID` are errors.
 - A query in `FROM` or `WITH` may hold every type.
-- [Written to Parquet](transform.md), a `DATE` stays a `DATE` and a `TIMESTAMP` a `TIMESTAMP`, unless it was declared `TIMESTAMP_S`. `TIME`, `DECIMAL` and `UUID` cannot be written, and a [model](job-api.md#create-model) cannot be trained on them.
+- [Written to Parquet](transform.md), a `DATE` stays a `DATE` and a `TIMESTAMP` a `TIMESTAMP`, unless it was declared `TIMESTAMP_S`. `TIME`, `DECIMAL` and `UUID` cannot be written yet, and a [model](job-api.md#create-model) cannot be trained on them.
 
 ### Columns it cannot read
 

@@ -11,7 +11,7 @@ use std::sync::{Arc, OnceLock};
 
 use wcol_data::catalog::Logical;
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
-use wcol_data::{FloatVec, IntVec, OwnedColumn, OwnedWcolBatch, RowBatchWcsIngress};
+use wcol_data::{FloatVec, IntVec, OwnedColumn, OwnedData, OwnedWcolBatch, RowBatchWcsIngress};
 use wcol_exec::tasks::finalise::json::{check_time_of_day, Print, ResultColumn};
 use wcol_plan::plan::job::{check_table_names, Job, PlannerHints};
 use wcol_plan::plan::job_plan::{answer_types, plan_rows, PlanRequest};
@@ -390,47 +390,29 @@ impl<To: Fn(Batch) -> WcolResult<()>> io::Write for Rows<'_, To> {
 /// NULL of no type to the plan, which holds an integer beside it as one.
 fn typed(column: OwnedColumn, ty: ResultType, print: Print) -> WcolResult<OwnedColumn> {
     let past = || WcolError::new(ErrorClass::Refused, PAST);
-    match (column, ty) {
-        (
-            OwnedColumn::I64 {
-                column,
-                values,
-                nulls,
-            },
-            ResultType::Float64,
-        ) => {
+    let data = match (&column.data, ty) {
+        (OwnedData::I64(values), ResultType::Float64) => {
             let values = values.view().iter().map(|value| value as f64);
-            Ok(OwnedColumn::F64 {
-                column,
-                values: FloatVec::F64(values.collect()),
-                nulls,
-            })
+            OwnedData::F64(FloatVec::F64(values.collect()))
         }
-        (
-            OwnedColumn::I64 {
-                column,
-                values,
-                nulls,
-            },
-            ResultType::Decimal { scale, .. },
-        ) if print == Print::Plain => {
+        (OwnedData::I64(values), ResultType::Decimal { scale, .. }) if print == Print::Plain => {
             let units = 10i64.checked_pow(scale.into()).ok_or_else(past)?;
             let scaled = |(value, valid): (i64, &u8)| match valid {
                 0 => Ok(0),
                 _ => value.checked_mul(units).ok_or_else(past),
             };
-            let values = values.view().iter().zip(&nulls).map(scaled);
-            Ok(OwnedColumn::I64 {
-                column,
-                values: IntVec::I64(values.collect::<WcolResult<_>>()?),
-                nulls,
-            })
+            let values = values.view().iter().zip(&column.nulls).map(scaled);
+            OwnedData::I64(IntVec::I64(values.collect::<WcolResult<_>>()?))
         }
-        (OwnedColumn::F64 { nulls, .. }, ResultType::Decimal { .. }) if has_value(&nulls) => {
-            Err(past())
+        (OwnedData::F64(_), ResultType::Decimal { .. }) if has_value(&column.nulls) => {
+            return Err(past())
         }
-        (column, _) => check(&column, ty, print).map(|()| column),
-    }
+        _ => {
+            check(&column, ty, print)?;
+            return Ok(column);
+        }
+    };
+    Ok(OwnedColumn { data, ..column })
 }
 
 /// Why a DECIMAL that JSON prints as the double nearest it is no typed value.
@@ -445,17 +427,13 @@ fn has_value(nulls: &[u8]) -> bool {
 /// time outside the day, as the JSON does, and, of a type that is not what the plan prints, any
 /// but NULL.
 fn check(column: &OwnedColumn, ty: ResultType, print: Print) -> WcolResult<()> {
-    let (OwnedColumn::I64 { nulls, .. }
-    | OwnedColumn::F64 { nulls, .. }
-    | OwnedColumn::Utf8 { nulls, .. }
-    | OwnedColumn::DictId { nulls, .. }) = column;
-    if ty.print() != print && has_value(nulls) {
+    if ty.print() != print && has_value(&column.nulls) {
         return Err(format!("a column of {ty:?} has values that print as {print:?}").into());
     }
-    let (ResultType::Time { unit, .. }, OwnedColumn::I64 { values, .. }) = (ty, column) else {
+    let (ResultType::Time { unit, .. }, OwnedData::I64(values)) = (ty, &column.data) else {
         return Ok(());
     };
-    (values.view().iter().zip(nulls))
+    (values.view().iter().zip(&column.nulls))
         .filter(|(_, valid)| **valid != 0)
         .try_for_each(|(value, _)| check_time_of_day(value, unit))
 }
@@ -465,7 +443,7 @@ fn in_order(batch: OwnedWcolBatch, ids: &[u32]) -> WcolResult<Batch> {
     let rows = batch.row_count();
     let mut held = batch.into_columns();
     let columns = ids.iter().enumerate().map(|(at, id)| {
-        let found = held.iter().position(|column| column.column() == *id);
+        let found = held.iter().position(|column| column.column == *id);
         let found = found.ok_or_else(|| format!("the rows have no column {id}"))?;
         Ok(match ids[at + 1..].contains(id) {
             true => held[found].clone(),

@@ -654,6 +654,7 @@ pub fn sink_columns(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use compact_parquet_thrift::Reader;
     use wcol_data::catalog::TimeUnit;
 
     fn column(name: &str, optional: bool, physical: i32) -> ParquetSinkColumn {
@@ -733,6 +734,72 @@ mod tests {
         assert_eq!(read, logicals);
         assert!(open([1, 2, 2, 2, 2]).is_err());
         assert!(open([1, 1, 2, 1, 2]).is_err());
+    }
+
+    /// A `RowGroup` says where its first page starts, here a dictionary's (field 5,
+    /// `file_offset`), and what its chunks take compressed (field 6, `total_compressed_size`).
+    #[test]
+    fn each_row_group_says_where_it_starts_and_what_it_takes() {
+        let config = ParquetEncodeConfig {
+            max_row_group_rows: 2,
+            ..ParquetEncodeConfig::default()
+        };
+        let schema = vec![column("d", false, 6), column("n", true, 2)];
+        let mut file = ParquetEncode::open_typed(schema, config).unwrap();
+        let dictionary = wcol_data::DictionaryValues {
+            scope: 0,
+            column: 0,
+            entries: DictEntries::byte_arrays(&["one", "two", "three"]),
+        };
+        let mut batch = OwnedWcolBatch::empty();
+        batch.push_dict_id_column(0, vec![0, 1, 2], vec![1; 3], dictionary);
+        batch.push_i64_column(1, vec![7, 0, 9], vec![1, 0, 1]);
+        batch.set_row_count(3).unwrap();
+        file.push_rows(&batch).unwrap();
+        file.finish_file().unwrap();
+        let mut bytes = Vec::new();
+        file.take_output(&mut bytes);
+        let footer_len = u32::from_le_bytes(bytes[bytes.len() - 8..][..4].try_into().unwrap());
+        let footer = &bytes[bytes.len() - 8 - footer_len as usize..bytes.len() - 8];
+
+        let plan = crate::plan_footer(footer, bytes.len() as u64).unwrap();
+        let expected: Vec<_> = [0, 1]
+            .map(|group| {
+                let chunks = plan.chunks.iter().filter(|chunk| chunk.row_group == group);
+                let pages: Vec<_> = chunks.map(|chunk| chunk.pages).collect();
+                assert!(pages[0].dictionary.is_some());
+                let taken: u64 = pages.iter().map(|pages| pages.len).sum();
+                (Some(pages[0].start as i64), Some(taken as i64))
+            })
+            .into();
+        assert_eq!(row_group_places(footer).unwrap(), expected);
+    }
+
+    /// Fields 5 and 6 of each `RowGroup` in `footer`.
+    fn row_group_places(
+        footer: &[u8],
+    ) -> Result<Vec<(Option<i64>, Option<i64>)>, compact_parquet_thrift::Error> {
+        let mut reader = Reader::new(footer);
+        let mut file = reader.structure()?;
+        let mut places = Vec::new();
+        while let Some(field) = file.next_field()? {
+            if field.id != 4 {
+                file.skip(field.kind)?;
+                continue;
+            }
+            for _ in 0..file.list_header()?.len {
+                let (mut group, mut start, mut taken) = (file.structure()?, None, None);
+                while let Some(field) = group.next_field()? {
+                    match field.id {
+                        5 => start = Some(group.i64()?),
+                        6 => taken = Some(group.i64()?),
+                        _ => group.skip(field.kind)?,
+                    }
+                }
+                places.push((start, taken));
+            }
+        }
+        Ok(places)
     }
 
     /// A shard export opens its sink when the reducer starts, long before its first row:

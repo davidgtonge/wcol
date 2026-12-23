@@ -50,7 +50,9 @@ impl FileFooter {
             }
             w.field_i64(2, total(|place| place.uncompressed_size)?)?;
             w.field_i64(3, rows)?;
-            w.field_i64(5, total(|place| place.compressed_size)?)
+            // Where its first page starts, a dictionary's if it has one.
+            w.field_i64(5, long(places.first().map_or(0, |place| place.offset))?)?;
+            w.field_i64(6, total(|place| place.compressed_size)?)
         })?;
         self.groups.push(group);
         self.rows = self.rows.checked_add(rows).ok_or("row count overflow")?;

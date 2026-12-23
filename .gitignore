@@ -36,6 +36,11 @@ pkg-web/
 *.wasm
 *.zip
 *.tsbuildinfo
+__pycache__/
+/python/wcol/_native.*
+!/python/wcol/_native.pyi
+/python/wheels/
+/python/THIRD-PARTY-LICENSES
 
 # Local benchmarks
 perf/

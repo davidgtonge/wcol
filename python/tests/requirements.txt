@@ -1,0 +1,6 @@
+duckdb==2.0.1
+mypy==2.5.0
+pandas==3.1.2
+polars==2.2.0
+pyarrow==27.0.0
+pytest==9.2.0

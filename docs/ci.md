@@ -10,6 +10,7 @@ on one of them: 4 vCPUs and 16 GB, on x86-64 (`ubuntu-24.04`) or arm64 (`ubuntu-
 | `speed-gate` | `ci.yml` | every PR and push to main | x86-64 | a counter or instruction count past its slack |
 | `answers` | `ci.yml` | every PR and push to main | x86-64, arm64 | a wrong answer, a refusal, a crash |
 | `add-on`, `install` | `npm.yml` | PRs that change the npm package, a release's tag | x86-64, arm64, Windows; macOS for a tag | a value unlike the JSON's, a leak, an older CPU or C library |
+| `wheel` | `pypi.yml` | PRs that change the Python package, a release's tag | x86-64, arm64, Windows; macOS for a tag | an answer unlike DuckDB's, a leak, an older CPU or C library |
 | `full hits` | `bench.yml` | push to main, by hand (at any budget), PRs labelled `bench` | x86-64, arm64 | a wrong answer, a refusal, a crash; never speed |
 | `build` | `pages.yml` | PRs that change the docs or the site, by hand | x86-64 | a docs example that prints something else, a broken link, a type error |
 
@@ -91,6 +92,25 @@ JavaScript each way. `install` runs the packages alone on clean images: Node.js 
 2.28, and Alpine, where it expects the message that WCOL needs glibc.
 
 Publishing to npm is in the workflow and off, until the repository variable `NPM_PUBLISH` is `on`.
+
+## `wheel`
+
+The `wcol` Python package (`python/`): one wheel for each platform, for every CPython from 3.10, as
+it uses only the stable ABI. On Linux it is built against glibc 2.28. The wheel is kept as an
+artifact and installed into two new environments, where the tests run:
+
+- on the newest Python, with pyarrow, Polars, DuckDB and pandas: every query of the feature matrix
+  and the randomized ClickBench list against DuckDB's cached answers, in rows and as Arrow; what each
+  library makes of each type; and what a query holds when it is unread, left early or interrupted;
+- on Python 3.10 with pytest alone: the same but for Arrow.
+
+As for npm, it also runs on glibc 2.28, and under an emulated CPU without AVX2 where it must say so.
+On a PR, `python/tests/cost.py` measures what an answer of a million rows costs each way.
+
+On your machine, in a virtual environment with `maturin` and what `python/tests/requirements.txt`
+names, `npm run test:python` builds the package and runs its tests.
+
+Publishing to PyPI is in the workflow and off, until the repository variable `PYPI_PUBLISH` is `on`.
 
 ## `full hits`
 

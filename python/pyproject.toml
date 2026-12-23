@@ -1,0 +1,31 @@
+[build-system]
+requires = ["maturin>=1.17,<2"]
+build-backend = "maturin"
+
+[project]
+name = "wcol"
+version = "0.0.0" # A release's tag names it (.github/workflows/pypi.yml).
+description = "SQL over Parquet files on disk, run inside Python by WCOL's native engine"
+readme = "README.md"
+requires-python = ">=3.10"
+license = "MIT"
+license-files = ["*LICENSE*"]
+keywords = ["sql", "parquet", "arrow", "olap", "analytics"]
+classifiers = [
+  "Operating System :: MacOS",
+  "Operating System :: Microsoft :: Windows",
+  "Operating System :: POSIX :: Linux",
+  "Programming Language :: Python :: 3 :: Only",
+  "Programming Language :: Python :: Implementation :: CPython",
+  "Typing :: Typed",
+]
+
+[project.urls]
+Homepage = "https://wcol.dev"
+Repository = "https://github.com/davidgtonge/wcol"
+
+[tool.maturin]
+manifest-path = "../rust/wcol-python/Cargo.toml"
+module-name = "wcol._native"
+# The CPU the engine is built for: cargo itself looks for this only above where it runs.
+config = ["../rust/.cargo/config.toml"]

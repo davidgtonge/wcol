@@ -56,7 +56,8 @@ for batch in answer {
 - **An error** is the answer's last item, an `ArrowError::ExternalError` that holds WCOL's own
   `WcolError`.
 
-For Python, C, or another version of the `arrow` crates, pass the answer on through Arrow's
+Python has [a package](../python/README.md) of its own. For C, or another version of the `arrow`
+crates, pass the answer on through Arrow's
 [C stream interface](https://arrow.apache.org/docs/format/CStreamInterface.html):
 
 ```rust
@@ -107,7 +108,5 @@ The feature adds 25 crates to the build. Without it there are none.
 
 ## Next
 
-- **Arrow in:** record batches as a table that a query reads where they are. It follows the CSV
-  source, as one more kind of scan input.
-- **Python:** a package whose answers have `__arrow_c_stream__`, which `pyarrow`, Polars and DuckDB
-  read. It follows Arrow in.
+- **Arrow in:** record batches as a table that a query reads where they are, in Rust and in Python.
+  It follows the CSV source, as one more kind of scan input.

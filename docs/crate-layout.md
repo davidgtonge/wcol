@@ -42,6 +42,7 @@ production lines, counted correctly.
 | `wcol-node-wasm`, `wcol-coordinator-wasm` | as now | Wasm entry points: which exports each build keeps |
 | `wcol-reducer-server` | `wcol-reducer` | The container reducer: an HTTP server over `wcol`'s native host, which runs the reducer alone (`run_native::alone`) with its spill on local disk; the routes are its edges' transport. No reduction, scheduling or spill logic of its own |
 | `wcol-nodejs` | none | The Node.js add-on of the `wcol` npm package (`nodejs/`): `wcol::query`'s typed rows as JavaScript values, and the `wcol` command. All of its `unsafe` is in `napi.rs` |
+| `wcol-python` | none | The extension module of the `wcol` Python package (`python/`): `wcol::arrow`'s record batches as Arrow's C stream, or as Python's values |
 
 Dependencies, all one way:
 
@@ -55,6 +56,7 @@ wcol-plan        → wcol-exec, wcol-parquet, wcol-aggregate, wcol-predicate, wc
 entry points     → wcol-exec, and wcol-plan where they plan
 wcol-reducer-server → wcol (the native host it runs its reducer on)
 wcol-nodejs      → wcol (`query`), and wcol-exec, wcol-plan, wcol-data for the values it converts
+wcol-python      → wcol (`query`, `arrow`), and wcol-data for its errors
 ```
 
 `wcol-data` has to be its own crate because the Parquet writer reads batches and `wcol-exec`

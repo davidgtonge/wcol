@@ -223,6 +223,7 @@ fn run(args: &Args, out: &mut impl Write) -> Result<(), String> {
         batch_rows: BATCH_ROWS,
         body: &body,
         footers: vec![footer(&file).map_err(|why| format!("{}: {why}", args.path))?],
+        columns: None,
         min_bytes_per_node: None,
         hash_reducers: None,
     };

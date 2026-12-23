@@ -4,7 +4,7 @@
 use std::path::PathBuf;
 
 use serde_json::Value;
-use wcol_iceberg::{manifests, Table, TableFiles};
+use wcol_iceberg::{columns, manifests, Table, TableFiles};
 
 fn read(name: &str) -> Vec<u8> {
     let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/iceberg");
@@ -18,7 +18,8 @@ fn a_table_gives_the_columns_and_live_files_pyiceberg_does() {
 
     let table = Table::parse(&read("metadata.json")).unwrap();
     assert_eq!(Table::parse(&read("metadata.json.gz")).unwrap(), table);
-    let columns: Vec<_> = (table.columns.iter())
+    let columns = columns(&table.schema).unwrap();
+    let columns: Vec<_> = (columns.iter())
         .map(|column| (column.id, column.name.as_str()))
         .collect();
     assert_eq!(columns, [(1, "id"), (2, "user_name"), (3, "country")]);

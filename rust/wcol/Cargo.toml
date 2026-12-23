@@ -21,7 +21,6 @@ mimalloc = { version = "0.1.52", optional = true }
 libmimalloc-sys = { version = "0.1.49", features = ["extended"], optional = true }
 
 [dev-dependencies]
-wcol-iceberg = { path = "../wcol-iceberg" }
 # The scan-split example reads its combiner stats.
 wcol-aggregate = { path = "../wcol-aggregate" }
 compact-parquet-thrift = "0.4.0"

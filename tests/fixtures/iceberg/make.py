@@ -38,7 +38,9 @@ if __name__ == "__main__":
     catalog = load_catalog("local", type="sql", uri="sqlite://", warehouse="s3://warehouse",
                            **{"py-io-impl": "make.LocalIO"})
     catalog.create_namespace("db")
-    table = catalog.create_table("db.events", schema=rows(0).schema)
+    # PyIceberg writes ZSTD, which the default Wasm builds leave out.
+    table = catalog.create_table("db.events", schema=rows(0).schema,
+                                 properties={"write.parquet.compression-codec": "snappy"})
     for start in (0, 100, 200):
         table.append(rows(start))
     with table.update_schema() as update:

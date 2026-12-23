@@ -17,8 +17,7 @@ wcol-exec = { path = "../wcol-exec" }
 dlmalloc = { version = "0.2", features = ["global"] }
 
 [features]
-# `node scripts/build-split-wasm.mjs node gzip`, `node zstd` or `node gzip,zstd`. The
-# coordinator Wasm does not scan.
+# `node scripts/build-split-wasm.mjs node gzip`, `node zstd` or `node gzip,zstd`.
 gzip = ["wcol-exec/gzip"]
 zstd = ["wcol-exec/zstd"]
 # The resident k-means sink and its stream-pool exports, for `CREATE MODEL`.

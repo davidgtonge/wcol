@@ -15,6 +15,27 @@
 3. `npm run deploy`. Before it uploads anything it checks for buildx and runs `npm run build:reducer` (`cloudflare/reducer/build.sh`), which cross-compiles `rust/wcol-reducer-server` for linux/amd64 in Docker into `cloudflare/reducer/bin/wcol-reducer-server`: about 90 s the first time, 15 s after. Like every native x86-64 Linux build it targets x86-64-v3 (AVX2; `rust/.cargo/config.toml`), though Cloudflare's docs promise only `linux/amd64`, not the CPU's features. Wrangler then builds the image from `cloudflare/reducer/Dockerfile`, pushes it, and the node Worker's reducer containers run it. If either step fails, deploy stops there, says why, and has deployed nothing.
 4. `npx wrangler secret put WCOL_API_TOKEN --config cloudflare/wrangler.toml`, once. `/jobs` requires `Authorization: Bearer <token>` and refuses every job until the secret is set: one request can start hundreds of Durable Objects and containers on your account. Deploy warns while it is unset.
 
+### Iceberg catalogs
+
+To let jobs read [Iceberg tables](job-api.md#iceberg-tables) from R2 Data Catalog, or another REST catalog whose tables are in R2:
+
+1. Bind each bucket the tables lie in, in **both** wrangler files, under a name that starts with `R2_`:
+
+   ```toml
+   [[r2_buckets]]
+   binding = "R2_LAKE"
+   bucket_name = "my-lake"
+   ```
+
+2. Name the catalog in `cloudflare/wrangler.toml`. `buckets` maps each bucket to its binding, lower case and without the prefix; a table with a file in any other bucket is refused.
+
+   ```toml
+   WCOL_ICEBERG_CATALOGS = '{ "main": { "uri": "https://catalog.cloudflarestorage.com/<account>/my-lake", "warehouse": "<account>_my-lake", "buckets": { "my-lake": "lake" } } }'
+   ```
+
+3. `npx wrangler secret put WCOL_ICEBERG_TOKEN_MAIN --config cloudflare/wrangler.toml`: a token that may read the catalog. Only the coordinator holds it, and files are read through the bindings.
+4. Build with `npm run build:wasm:zstd`: Iceberg writers compress with ZSTD unless told otherwise, and the default build does not read it. It needs a clang with the WebAssembly backend (`scripts/build-split-wasm.mjs`).
+
 To check the wrangler files without deploying, once `npm run build:workers` has written `cloudflare/dist` and `npm run build:reducer` the reducer binary (the dry run builds the image locally, without pushing it):
 
 ```bash

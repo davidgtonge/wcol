@@ -31,7 +31,7 @@ use wcol_exec::transport::stream_pool::{
 };
 use wcol_parquet::{plan_footer, Plan};
 use wcol_plan::plan::execution_graph::{result_json, EdgeTransport};
-use wcol_plan::plan::iceberg_files::as_table;
+use wcol_plan::plan::iceberg_table::{read_table, schema_columns, TableRead};
 use wcol_plan::plan::job_plan::{job_sources, plan_job, plan_next, JobPlan, PlanRequest};
 use wcol_plan::plan::{
     concat_program_from_footers, ExecutionPlan, ExecutionTask, RootOutputKind, TaskProgram,
@@ -1057,6 +1057,7 @@ fn full_hits_plans_within_256_mib() {
             batch_rows: 32_768,
             body: &body,
             footers: vec![Arc::clone(&footer)],
+            columns: None,
             min_bytes_per_node: None,
             hash_reducers: None,
         };
@@ -1142,6 +1143,7 @@ fn q23_read_back(
         batch_rows: 32_768,
         body: &body,
         footers: vec![Arc::new(footer)],
+        columns: None,
         min_bytes_per_node: None,
         hash_reducers: None,
     };
@@ -1816,6 +1818,7 @@ fn late_request<'a>(file: &[u8], body: &'a str, nodes: u32) -> PlanRequest<'a> {
         batch_rows: LATE_BATCH_ROWS,
         body,
         footers: vec![footer(file)],
+        columns: None,
         min_bytes_per_node: None,
         hash_reducers: None,
     }
@@ -2538,6 +2541,7 @@ fn a_page_past_its_room_grows_by_a_grant_within_the_budget() {
                 batch_rows: 32_768,
                 body: &body,
                 footers: vec![footer(&file)],
+                columns: None,
                 min_bytes_per_node: Some(1),
                 hash_reducers: None,
             })
@@ -3571,35 +3575,54 @@ fn files_written_before_a_column_was_added_read_it_as_null() {
     }
 }
 
-/// The table PyIceberg wrote (`tests/fixtures/iceberg/make.py`), from its metadata to answers:
+/// The answer to `sql` over an Iceberg table `t` of `schema`, as [`read_table`] gives it, whose
+/// data files are `data`, on at most `nodes` scans.
+fn iceberg_answer(schema: &str, data: &[Vec<u8>], sql: &str, nodes: u32) -> serde_json::Value {
+    let body = serde_json::json!({
+        "host": "native",
+        "sources": {"t": {"iceberg": {"catalog": "c", "namespace": "db", "table": "events"}}},
+        "sql": sql,
+        "output": {"format": "json"},
+    });
+    let body = body.to_string();
+    let request = PlanRequest {
+        max_nodes: nodes,
+        batch_rows: 1024,
+        body: &body,
+        footers: data.iter().map(|file| footer(file)).collect(),
+        columns: Some(schema_columns(schema.as_bytes()).unwrap()),
+        min_bytes_per_node: None,
+        hash_reducers: None,
+    };
+    let sources: Vec<Source<'_>> = data.iter().map(|file| Source::Memory(file)).collect();
+    let job = plan_next(&request, &[]).unwrap_or_else(|err| panic!("{sql}: {err}"));
+    let ran = run_job(&sources, &request, &job, Order::Tiers.into(), None);
+    let json = ran.unwrap_or_else(|err| panic!("{sql}: {err}")).json;
+    serde_json::from_str::<serde_json::Value>(&json).unwrap()["rows"].clone()
+}
+
+/// The table PyIceberg wrote (`tests/fixtures/iceberg/make.py`), read from its metadata alone:
 /// ids 100 to 399 but 150, a column renamed and one added after the file of 200 to 299.
 #[test]
 fn an_iceberg_table_of_renamed_and_added_columns_answers() {
     let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/iceberg");
     let read = |name: &str| std::fs::read(fixtures.join(name)).unwrap();
     let expected: serde_json::Value = serde_json::from_slice(&read("expected.json")).unwrap();
-    let at = |path: &str| read(expected["names"][path].as_str().unwrap());
+    let at = |path: &String| read(expected["names"][path].as_str().unwrap());
 
-    let table = wcol_iceberg::Table::parse(&read("metadata.json")).unwrap();
-    let mut files = wcol_iceberg::TableFiles::default();
-    let list = at(table.manifest_list.as_ref().unwrap());
-    for manifest in wcol_iceberg::manifests(&list).unwrap() {
-        files.read(&manifest, &at(&manifest.path)).unwrap();
-    }
-    let data: Vec<Vec<u8>> = files.data.iter().map(|file| at(&file.path)).collect();
-    let footers: Vec<Arc<Plan>> = data.iter().map(|file| footer(file)).collect();
-    let footers: Vec<&Plan> = footers.iter().map(AsRef::as_ref).collect();
-    let footers = as_table(&table.columns, &footers).unwrap();
-    let files: Vec<(&[u8], Arc<Plan>)> = (data.iter().map(Vec::as_slice))
-        .zip(footers.into_iter().map(Arc::new))
-        .collect();
+    let mut metadata = vec![read("metadata.json")];
+    let (schema, files) = loop {
+        let so_far: Vec<&[u8]> = metadata.iter().map(Vec::as_slice).collect();
+        match read_table(&so_far).unwrap() {
+            TableRead::Next(paths) => metadata.extend(paths.iter().map(at)),
+            TableRead::Whole { schema, files } => break (schema, files),
+        }
+    };
+    let data: Vec<Vec<u8>> = files.iter().map(at).collect();
 
     let ids = || (100..400).filter(|id| *id != 150);
     for nodes in [1, 2, 3] {
-        let rows = |sql: &str| {
-            let answer = files_answer(&files, sql, nodes);
-            serde_json::from_str::<serde_json::Value>(&answer).unwrap()["rows"].clone()
-        };
+        let rows = |sql: &str| iceberg_answer(&schema, &data, sql, nodes);
         assert_eq!(
             rows("SELECT COUNT(*), SUM(id), COUNT(country) FROM t"),
             serde_json::json!([[299, ids().sum::<i64>(), 100]])
@@ -3621,4 +3644,36 @@ fn an_iceberg_table_of_renamed_and_added_columns_answers() {
             ])
         );
     }
+}
+
+/// A table without data files has its columns and no rows, and the tables its steps write are
+/// the host's first sources.
+#[test]
+fn an_iceberg_table_without_files_answers() {
+    let schema = r#"{"fields": [
+        {"id": 1, "name": "id", "type": "long", "required": true},
+        {"id": 2, "name": "name", "type": "string", "required": false}
+    ]}"#;
+    let rows = |sql: &str| iceberg_answer(schema, &[], sql, 3);
+    let none = serde_json::json!([]);
+    assert_eq!(
+        rows("SELECT COUNT(*), SUM(id), MAX(name) FROM t"),
+        serde_json::json!([[0, null, null]])
+    );
+    assert_eq!(rows("SELECT * FROM t ORDER BY id LIMIT 5"), none);
+    assert_eq!(rows("SELECT name, COUNT(*) FROM t GROUP BY name"), none);
+    assert_eq!(
+        rows(
+            "SELECT COUNT(*), MAX(c) FROM \
+             (SELECT name, COUNT(*) AS c FROM t GROUP BY name) WHERE c > 1"
+        ),
+        serde_json::json!([[0, null]])
+    );
+    assert_eq!(
+        rows(
+            "WITH n AS (SELECT name, COUNT(*) AS c FROM t GROUP BY name) \
+             SELECT t.id, n.c FROM t JOIN n ON t.name = n.name"
+        ),
+        none
+    );
 }

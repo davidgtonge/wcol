@@ -560,7 +560,6 @@ dependencies = [
  "wcol-aggregate",
  "wcol-data",
  "wcol-exec",
- "wcol-iceberg",
  "wcol-parquet",
  "wcol-plan",
 ]

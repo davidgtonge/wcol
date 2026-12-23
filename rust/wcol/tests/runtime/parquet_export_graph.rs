@@ -5,7 +5,7 @@ use std::sync::Arc;
 use wcol_exec::tasks::finalise::FinaliseInput;
 use wcol_parquet::{open_plan, plan_footer, Plan};
 use wcol_plan::plan::execution_graph::{ExecutionPlan, RootOutputKind, WHOLE_STREAM};
-use wcol_plan::plan::job::{JobRequest, NamedObject, ObjectLocation};
+use wcol_plan::plan::job::{JobRequest, NamedObject, ObjectLocation, TableLocation};
 use wcol_plan::plan::job_plan::{plan_job, JobPlan};
 use wcol_plan::plan::{PhysicalPlannerConfig, ScanPlan, Shape, TaskProgram, WcolPhysicalPlan};
 
@@ -26,7 +26,9 @@ fn parquet_export(sql: &str) -> ExecutionPlan {
     let request = JobRequest::Parquet {
         source: NamedObject {
             table: "t".into(),
-            locations: vec![ObjectLocation::Url("http://x/t.parquet".into())],
+            location: TableLocation::Objects(vec![ObjectLocation::Url(
+                "http://x/t.parquet".into(),
+            )]),
             types: vec![],
         },
         sql: Some(sql.into()),

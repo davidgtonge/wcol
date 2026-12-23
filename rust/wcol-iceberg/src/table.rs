@@ -9,8 +9,8 @@ use crate::Error::{self, Malformed, Unsupported};
 /// this.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Table {
-    /// The current schema's top-level columns, in order.
-    pub columns: Vec<Column>,
+    /// The current schema, as the file holds it: [`columns`] reads it.
+    pub schema: Value,
     /// The current snapshot's manifest list; none for a table without a snapshot, which has no
     /// rows.
     pub manifest_list: Option<String>,
@@ -71,8 +71,10 @@ impl Table {
             Some(version) => return Err(Unsupported(format!("format version {version}"))),
             None => return Err(Malformed("no format version")),
         }
+        let schema = current_schema(&json)?;
+        columns(schema)?;
         Ok(Self {
-            columns: columns(current_schema(&json)?)?,
+            schema: schema.clone(),
             manifest_list: manifest_list(&json)?,
         })
     }
@@ -94,7 +96,8 @@ fn current_schema(json: &Value) -> Result<&Value, Error> {
         .ok_or(Malformed("the current schema is not among the schemas"))
 }
 
-fn columns(schema: &Value) -> Result<Vec<Column>, Error> {
+/// A schema's top-level columns, in order.
+pub fn columns(schema: &Value) -> Result<Vec<Column>, Error> {
     let fields = schema["fields"]
         .as_array()
         .ok_or(Malformed("a schema without fields"))?;
@@ -217,11 +220,8 @@ mod tests {
             ],
         }))
         .unwrap();
-        let types: Vec<_> = table
-            .columns
-            .iter()
-            .map(|c| (c.id, c.column_type))
-            .collect();
+        let columns = columns(&table.schema).unwrap();
+        let types: Vec<_> = columns.iter().map(|c| (c.id, c.column_type)).collect();
         let price = ColumnType::Decimal {
             precision: 9,
             scale: 2,
@@ -235,7 +235,7 @@ mod tests {
                 (9, ColumnType::Other)
             ]
         );
-        assert_eq!(table.columns[1].initial_default, Some(json!("00")));
+        assert_eq!(columns[1].initial_default, Some(json!("00")));
         assert_eq!(table.manifest_list.as_deref(), Some("new"));
     }
 
@@ -250,7 +250,10 @@ mod tests {
         };
         for none in [Value::Null, json!(-1)] {
             let table = table(none).unwrap();
-            assert_eq!((table.columns.len(), table.manifest_list), (1, None));
+            assert_eq!(
+                (columns(&table.schema).unwrap().len(), table.manifest_list),
+                (1, None)
+            );
         }
         assert!(matches!(table(json!(5)), Err(Malformed(_))));
     }

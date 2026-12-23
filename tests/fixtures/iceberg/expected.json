@@ -1,30 +1,30 @@
 {
  "names": {
-  "s3://warehouse/db/events/metadata/00007-34a78466-76d0-45f6-bbf3-413f65517e16.metadata.json": "metadata.json",
-  "s3://warehouse/db/events/metadata/snap-1847456766401000851-0-9696ba2f-358f-48a5-b992-0e047b51c075.avro": "manifest-list.avro",
-  "s3://warehouse/db/events/metadata/9696ba2f-358f-48a5-b992-0e047b51c075-m0.avro": "manifest-0.avro",
-  "s3://warehouse/db/events/metadata/9696ba2f-358f-48a5-b992-0e047b51c075-m1.avro": "manifest-1.avro",
-  "s3://warehouse/db/events/metadata/0350f519-66ab-4d8c-850b-784106d8dffb-m0.avro": "manifest-2.avro",
-  "s3://warehouse/db/events/metadata/83bdf6d0-f8dc-4df7-bc13-f37f0c2c469c-m0.avro": "manifest-3.avro",
-  "s3://warehouse/db/events/metadata/ee4c8607-77c2-442d-9cc8-0bca887cb5aa-m0.avro": "manifest-4.avro",
-  "s3://warehouse/db/events/data/00000-0-83bdf6d0-f8dc-4df7-bc13-f37f0c2c469c.parquet": "data-0.parquet",
-  "s3://warehouse/db/events/data/00000-0-9696ba2f-358f-48a5-b992-0e047b51c075.parquet": "data-1.parquet",
-  "s3://warehouse/db/events/data/00000-0-ee4c8607-77c2-442d-9cc8-0bca887cb5aa.parquet": "data-2.parquet"
+  "s3://warehouse/db/events/metadata/00007-deadd369-eccf-4aa1-9e54-a4ee6421d6bd.metadata.json": "metadata.json",
+  "s3://warehouse/db/events/metadata/snap-2912659048641627059-0-9403bd94-25a1-4b68-945f-93493a44dc63.avro": "manifest-list.avro",
+  "s3://warehouse/db/events/metadata/9403bd94-25a1-4b68-945f-93493a44dc63-m1.avro": "manifest-0.avro",
+  "s3://warehouse/db/events/metadata/9403bd94-25a1-4b68-945f-93493a44dc63-m0.avro": "manifest-1.avro",
+  "s3://warehouse/db/events/metadata/244b595d-c0ce-460f-ac7b-dcc4c96ce05a-m0.avro": "manifest-2.avro",
+  "s3://warehouse/db/events/metadata/e3a96089-84de-4e1d-9203-8298df62c5c1-m0.avro": "manifest-3.avro",
+  "s3://warehouse/db/events/metadata/fc39715f-355a-47e8-a2ab-51f7fa7616d0-m0.avro": "manifest-4.avro",
+  "s3://warehouse/db/events/data/00000-0-9403bd94-25a1-4b68-945f-93493a44dc63.parquet": "data-0.parquet",
+  "s3://warehouse/db/events/data/00000-0-e3a96089-84de-4e1d-9203-8298df62c5c1.parquet": "data-1.parquet",
+  "s3://warehouse/db/events/data/00000-0-fc39715f-355a-47e8-a2ab-51f7fa7616d0.parquet": "data-2.parquet"
  },
  "files": [
   [
-   "s3://warehouse/db/events/data/00000-0-83bdf6d0-f8dc-4df7-bc13-f37f0c2c469c.parquet",
-   1520,
-   100
-  ],
-  [
-   "s3://warehouse/db/events/data/00000-0-9696ba2f-358f-48a5-b992-0e047b51c075.parquet",
-   1531,
+   "s3://warehouse/db/events/data/00000-0-9403bd94-25a1-4b68-945f-93493a44dc63.parquet",
+   1753,
    99
   ],
   [
-   "s3://warehouse/db/events/data/00000-0-ee4c8607-77c2-442d-9cc8-0bca887cb5aa.parquet",
-   1259,
+   "s3://warehouse/db/events/data/00000-0-e3a96089-84de-4e1d-9203-8298df62c5c1.parquet",
+   1772,
+   100
+  ],
+  [
+   "s3://warehouse/db/events/data/00000-0-fc39715f-355a-47e8-a2ab-51f7fa7616d0.parquet",
+   1454,
    100
   ]
  ]

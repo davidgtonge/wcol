@@ -34,6 +34,7 @@ fn request<'a>(body: &'a str, footer: &Arc<Plan>) -> PlanRequest<'a> {
         batch_rows: BATCH_ROWS,
         body,
         footers: vec![footer.clone()],
+        columns: None,
         min_bytes_per_node: None,
         hash_reducers: None,
     }

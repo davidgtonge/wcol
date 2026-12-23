@@ -19,12 +19,31 @@ pub enum ObjectLocation {
     Url(String),
 }
 
-/// The single table a json or parquet job reads: one object, or several with one schema
-/// (`"keys": [...]` in one bucket, or http(s) URLs with no bucket). Order is the job's source order.
+/// An Iceberg table, as a catalog the host knows by name names it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IcebergName {
+    pub catalog: String,
+    /// Its levels, outermost first.
+    pub namespace: Vec<String>,
+    pub table: String,
+}
+
+/// Where a table's rows are.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TableLocation {
+    /// One object, or several with one schema (`"keys": [...]` in one bucket, or http(s) URLs
+    /// with no bucket). Order is the job's source order.
+    Objects(Vec<ObjectLocation>),
+    /// The data files of its current snapshot, which the host finds
+    /// ([`read_table`](crate::plan::iceberg_table::read_table)).
+    Iceberg(IcebergName),
+}
+
+/// The single table a json or parquet job reads.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NamedObject {
     pub table: String,
-    pub locations: Vec<ObjectLocation>,
+    pub location: TableLocation,
     /// Its integer columns read as another type ([`parse_types`]).
     pub types: Vec<(String, Logical)>,
 }
@@ -59,6 +78,14 @@ pub enum JobRequest {
 }
 
 impl JobRequest {
+    pub fn source(&self) -> &NamedObject {
+        match self {
+            JobRequest::Json { source, .. }
+            | JobRequest::CreateModel { source, .. }
+            | JobRequest::Parquet { source, .. } => source,
+        }
+    }
+
     pub fn idempotency_key(&self) -> Option<&str> {
         match self {
             JobRequest::Json {
@@ -284,8 +311,11 @@ fn parse_sources(value: Option<&Value>) -> Result<BTreeMap<String, NamedObject>,
         let what = format!("sources.{table}");
         let source = NamedObject {
             table: table.clone(),
-            locations: parse_table_objects(location, &what)?,
             types: parse_types(location.get("types"), &what)?,
+            location: match location.get("iceberg") {
+                Some(name) => TableLocation::Iceberg(parse_iceberg(name, location, &what)?),
+                None => TableLocation::Objects(parse_table_objects(location, &what)?),
+            },
         };
         sources.insert(table.clone(), source);
     }
@@ -321,6 +351,31 @@ fn parse_types(value: Option<&Value>, what: &str) -> Result<Vec<(String, Logical
         Ok((column.clone(), logical))
     };
     types.iter().map(typed).collect()
+}
+
+/// `{"iceberg": {"catalog": .., "namespace": .. | [.., ..], "table": ..}}`, alone in `source`:
+/// the table's own schema types its columns.
+fn parse_iceberg(name: &Value, source: &Value, what: &str) -> Result<IcebergName, String> {
+    if source.as_object().is_none_or(|fields| fields.len() != 1) {
+        return Err(format!("{what} takes iceberg and nothing else"));
+    }
+    let text = |value: &Value, field: &str| {
+        let text = value.as_str().filter(|text| !text.is_empty());
+        text.map(str::to_owned)
+            .ok_or_else(|| format!("{what}.iceberg.{field} is required"))
+    };
+    let namespace = match &name["namespace"] {
+        Value::Array(levels) if !levels.is_empty() => levels
+            .iter()
+            .map(|level| text(level, "namespace"))
+            .collect::<Result<_, _>>()?,
+        level => vec![text(level, "namespace")?],
+    };
+    Ok(IcebergName {
+        catalog: text(&name["catalog"], "catalog")?,
+        namespace,
+        table: text(&name["table"], "table")?,
+    })
 }
 
 /// `{bucket, key}`, `{key: url}`, `{bucket, keys: [...]}`, or `{keys: [url, ...]}`.
@@ -536,8 +591,8 @@ mod tests {
             panic!("not json");
         };
         assert_eq!(
-            source.locations,
-            vec![
+            source.location,
+            TableLocation::Objects(vec![
                 ObjectLocation::Bucket {
                     bucket: "b".into(),
                     key: "p/0.parquet".into()
@@ -546,7 +601,7 @@ mod tests {
                     bucket: "b".into(),
                     key: "p/1.parquet".into()
                 },
-            ]
+            ])
         );
         let JobRequest::Json { source, .. } = parse_job_request(&body(
             r#"{"keys":["https://data.example/a.parquet","http://data.example/b.parquet"]}"#,
@@ -555,13 +610,31 @@ mod tests {
             panic!("not json");
         };
         assert_eq!(
-            source.locations,
-            vec![
+            source.location,
+            TableLocation::Objects(vec![
                 ObjectLocation::Url("https://data.example/a.parquet".into()),
                 ObjectLocation::Url("http://data.example/b.parquet".into()),
-            ]
+            ])
+        );
+        let JobRequest::Json { source, .. } = parse_job_request(&body(
+            r#"{"iceberg":{"catalog":"c","namespace":["a","b"],"table":"t"}}"#,
+        ))
+        .unwrap() else {
+            panic!("not json");
+        };
+        assert_eq!(
+            source.location,
+            TableLocation::Iceberg(IcebergName {
+                catalog: "c".into(),
+                namespace: vec!["a".into(), "b".into()],
+                table: "t".into(),
+            })
         );
         for bad in [
+            r#"{"iceberg":{"catalog":"c","namespace":[],"table":"t"}}"#,
+            r#"{"iceberg":{"catalog":"c","namespace":"a"}}"#,
+            r#"{"iceberg":{"catalog":"c","namespace":"a","table":"t"},"types":{"d":"DATE"}}"#,
+            r#"{"iceberg":"t"}"#,
             r#"{"bucket":"b","keys":[]}"#,
             r#"{"keys":["p/0.parquet"]}"#,
             r#"{"bucket":"b","key":"a","keys":["c"]}"#,

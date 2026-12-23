@@ -37,6 +37,18 @@ export function r2Bucket(env: R2Env, name: string) {
   return env.OUTPUT;
 }
 
+/**
+ * The R2 binding a source names as `bucket`: `output`, or a bucket jobs only read, `lake` being
+ * the binding `R2_LAKE`. The prefix keeps a job from naming any other binding.
+ */
+export function sourceBucket(env: R2Env, name: string): R2OutputBucket {
+  if (parseR2BindingName(name)) return r2Bucket(env, name);
+  const binding = `R2_${name.toUpperCase()}`;
+  const bucket = (env as Readonly<Record<string, unknown>>)[binding];
+  if (!/^[a-z0-9_]+$/.test(name) || !bucket) throw new Error(`unknown bucket ${name}`);
+  return bucket as R2OutputBucket;
+}
+
 type SourceReader = {
   read(offset: number, length: number): Uint8Array | Promise<Uint8Array>;
 };
@@ -59,7 +71,7 @@ export function sourceReader(env: GraphTaskEnv, source: GraphJobSource, etag: st
     };
   }
   if (!validateObjectKey(source.key)) throw new Error("object key rejected");
-  const bucket = r2Bucket(env, source.bucket);
+  const bucket = sourceBucket(env, source.bucket);
   const range = new R2RangeSource(bucket, source.key, etag || undefined);
   return {
     read(offset, length) {

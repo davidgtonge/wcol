@@ -12,7 +12,7 @@ mod manifest;
 mod table;
 
 pub use manifest::{manifests, DataFile, DeleteFile, Deletes, Manifest, TableFiles};
-pub use table::{Column, ColumnType, Table};
+pub use table::{columns, Column, ColumnType, Table};
 
 /// Why a table's metadata could not be read.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]

@@ -27,10 +27,25 @@ The sync budget is `WCOL_JOB_SYNC_MS` (10 s by default). With `0`, every job is 
 }
 ```
 
-- `sources` names the job's one table and maps it to its data: `{ "bucket", "key" }`, `{ "bucket", "keys": [...] }` (several objects with one schema, read as one table), one URL `{ "key": "https://..." }`, or several URLs `{ "keys": ["https://...", ...] }`. A prefix or a glob is not a source. `bucket` names an R2 binding: Workers have one, `output`. A source may also declare `"types": { "EventDate": "DATE", "EventTime": "TIMESTAMP_S" }`: a plain INT32 of days read as a DATE, a plain INT64 of seconds as a TIMESTAMP, as a view's casts would ([Column types](#column-types)).
+- `sources` names the job's one table and maps it to its data: `{ "bucket", "key" }`, `{ "bucket", "keys": [...] }` (several objects with one schema, read as one table), one URL `{ "key": "https://..." }`, or several URLs `{ "keys": ["https://...", ...] }`. A prefix or a glob is not a source. `bucket` names an R2 binding: `output`, or one jobs only read, `lake` being the binding `R2_LAKE` ([deploy](deploy.md#iceberg-catalogs)). Exports go to `output` alone. A source may also declare `"types": { "EventDate": "DATE", "EventTime": "TIMESTAMP_S" }`: a plain INT32 of days read as a DATE, a plain INT64 of seconds as a TIMESTAMP, as a view's casts would ([Column types](#column-types)).
+- A source may instead be an [Iceberg table](#iceberg-tables): `{ "iceberg": { "catalog": "main", "namespace": "sales", "table": "orders" } }`.
 - `sql` is the query. What it may hold is under [Queries](#queries). It is optional for a Parquet export, which without it copies every row and column. `FROM` names the table in `sources`.
 - `idempotencyKey` is optional. A repeated key with the same body returns the first job as `GET /jobs/{jobId}` does, with `"idempotent": true` (and a finished `json` job's rows under `result`), instead of starting another; with a different body it answers `409`.
 - `jobId` is optional and names the job (it must match `[A-Za-z0-9_-]{1,64}`, or the request gets `400`). Without it, the job id comes from `idempotencyKey`, or is random. Reusing a `jobId` with a different body answers `409`.
+
+### Iceberg tables
+
+`catalog` is a name the deployment gives an Iceberg REST catalog, such as R2 Data Catalog ([deploy](deploy.md#iceberg-catalogs)); a request never holds a catalog's URL or token. `namespace` is a name, or a list of them for a nested one, outermost first. The source takes no other field: the table types its own columns.
+
+A job reads the snapshot that is current when it is submitted, to its end: its data files are pinned as any source is. Columns are matched to the files by field id, so a renamed column reads under its name now, and a column added after a file was written is NULL there.
+
+WCOL refuses a table, saying why, rather than answer from part of it:
+
+- one with deleted rows (position deletes, deletion vectors, equality deletes);
+- one whose data files are not Parquet, are encrypted, hold no field ids, or lie in a bucket the catalog does not list;
+- one with a column whose type was widened after some files were written, or whose default fills older files.
+
+A column of a nested type is refused only when a query reads it.
 
 ### Tuning
 

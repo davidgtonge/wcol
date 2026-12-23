@@ -45,6 +45,9 @@ const MAX_VALUES: u64 = (MAX_SET_BYTES / wcol_predicate::in_value_bytes(None)) a
 pub struct Sources {
     objects: Vec<(String, Arc<Plan>)>,
     tables: Vec<SourceTable>,
+    /// Objects before the steps' that the host has none for: the one, of no rows, that stands
+    /// for the job's table where it has no data files.
+    unhosted: usize,
 }
 
 struct SourceTable {
@@ -80,6 +83,16 @@ impl Sources {
                 numbers: Vec::new(),
             }],
             objects,
+            unhosted: 0,
+        }
+    }
+
+    /// The job's table `table`, which has no data files, and `columns`' schema: a footer of no
+    /// rows.
+    pub fn without_files(table: &str, columns: Plan) -> Self {
+        Self {
+            unhosted: 1,
+            ..Self::new(table, vec![table.to_string()], &[Arc::new(columns)])
         }
     }
 
@@ -137,9 +150,14 @@ impl Sources {
     }
 }
 
-/// `exec`'s scans reading the objects of their table where they stand among a job's, the first
-/// at `start`: planned over that table's alone, they read from 0.
-pub(crate) fn shift_sources(exec: &mut ExecutionPlan, start: usize) -> WcolResult<()> {
+/// `exec`'s scans reading the objects of their table, at `places`, where they stand among a
+/// job's: planned over that table's alone, they read from 0.
+pub(crate) fn shift_sources(
+    exec: &mut ExecutionPlan,
+    sources: &Sources,
+    places: &Range<usize>,
+) -> WcolResult<()> {
+    let start = places.start.saturating_sub(sources.unhosted);
     let ExecutionPlan::Graph { tasks, .. } = exec else {
         return Ok(());
     };
@@ -322,7 +340,7 @@ fn plan_nested(
             let output = planned.1.clone();
             let (mut exec, plan, results) =
                 plan_logical_job(planned, &objects, config.max_nodes, batch_rows, &config)?;
-            shift_sources(&mut exec, places.start)?;
+            shift_sources(&mut exec, sources, &places)?;
             (exec, plan, StepColumns::new(results, &output))
         }
     };

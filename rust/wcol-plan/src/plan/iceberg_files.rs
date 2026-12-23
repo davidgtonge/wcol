@@ -33,6 +33,19 @@ pub fn as_table(columns: &[Column], files: &[&Plan]) -> WcolResult<Vec<Plan>> {
         .collect())
 }
 
+/// The footer of a table of `columns` without data files.
+pub fn without_rows(columns: &[Column]) -> Plan {
+    Plan {
+        rows: 0,
+        leaves: columns.iter().map(unwritten).collect(),
+        field_ids: columns.iter().map(|column| Some(column.id)).collect(),
+        row_groups: Vec::new(),
+        chunks: Vec::new(),
+        min_bytes: Vec::new(),
+        max_bytes: Vec::new(),
+    }
+}
+
 /// Each of a file's leaves by its field id.
 fn places(file: &Plan) -> WcolResult<BTreeMap<i32, usize>> {
     let ids = file.field_ids.iter().enumerate();

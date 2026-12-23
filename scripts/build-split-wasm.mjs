@@ -7,9 +7,11 @@
  *   node scripts/build-split-wasm.mjs node zstd
  *   node scripts/build-split-wasm.mjs node gzip,zstd
  *   node scripts/build-split-wasm.mjs coordinator
+ *   node scripts/build-split-wasm.mjs coordinator zstd
  *
- * `gzip` and `zstd` enable the scanner's gzip and ZSTD page decoders. They apply to the node
- * Wasm only: the coordinator does not scan pages. The default node build leaves them off.
+ * `gzip` and `zstd` enable the scanner's gzip and ZSTD page decoders. The coordinator runs a
+ * small job's scan itself, so a deployment builds both modules with the same ones. The default
+ * builds leave them off.
  *
  * Both builds always turn on `kmeans` (`CREATE MODEL`), which native builds leave out: the
  * hosts drive the resident k-means through exports only it links.
@@ -30,9 +32,9 @@ import { NODE_ENTRY_EXPORT, PLANNER_EXPORTS, wasmExportNames } from "./node-wasm
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const rustDir = path.join(root, "rust");
 const which = process.argv[2];
-const NODE_CODECS = ["gzip", "zstd"];
+const CODECS = ["gzip", "zstd"];
 
-function nodeFeatures(arg) {
+function codecs(arg) {
   if (arg === undefined) return [];
   const names = arg
     .split(",")
@@ -42,20 +44,16 @@ function nodeFeatures(arg) {
   if (
     names.length === 0 ||
     unique.size !== names.length ||
-    names.some((name) => !NODE_CODECS.includes(name))
+    names.some((name) => !CODECS.includes(name))
   ) {
     return null;
   }
   return names;
 }
 
-const features = nodeFeatures(process.argv[3]);
+const features = codecs(process.argv[3]);
 if ((which !== "node" && which !== "coordinator") || features === null) {
   console.error("usage: build-split-wasm.mjs node|coordinator [gzip|zstd|gzip,zstd]");
-  process.exit(2);
-}
-if (features.length && which !== "node") {
-  console.error("page codecs are a node wasm feature: the coordinator does not scan parquet");
   process.exit(2);
 }
 

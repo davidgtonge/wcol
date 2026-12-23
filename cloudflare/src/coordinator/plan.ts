@@ -14,7 +14,7 @@ import { WcolError } from "../../../src/runtime/error-class.ts";
 import { HttpRangeSource } from "../../../src/runtime/host/ports/http-range.ts";
 import { R2RangeSource } from "../../../src/runtime/host/ports/r2-read.ts";
 import { sha256Hex } from "../digest.ts";
-import { r2Bucket, type GraphJobSource } from "../node/node.ts";
+import { sourceBucket, type GraphJobSource } from "../node/node.ts";
 import type { R2OutputBucket } from "../r2.ts";
 import { jobLimits, parseJobRequest, type JobRequest } from "./job-request.ts";
 import {
@@ -68,7 +68,7 @@ export async function readFooter(
     const footer = await readParquetFooter((offset, length) => http.read(offset, length), fileSize);
     return { fileSize, footer, etag: http.validator() ?? "" };
   }
-  const bucket = r2Bucket(env, location.bucket);
+  const bucket = sourceBucket(env, location.bucket);
   const head = await objectHead(bucket, location.key);
   if (!head) throw new WcolError("bad_input", `object not found: ${location.bucket}/${location.key}`);
   const { size: fileSize, etag } = head;
@@ -118,20 +118,24 @@ export async function pinSources(env: GraphJobEnv, locations: readonly JobSource
   );
 }
 
+/** A job's sources as it planned them: the objects, and the schema of the Iceberg table they hold. */
+export type PinnedTable = { objects: readonly PinnedFooter[]; icebergSchema?: string };
+
 /** Plan `request` over its pinned sources. No I/O beyond loading the planner. */
 export async function planPinned(
   wasm: WcolStreamWasm,
   settings: JobSettings,
   request: JobRequest,
-  pinned: readonly PinnedFooter[],
+  { objects, icebergSchema }: PinnedTable,
   fingerprint: string,
 ): Promise<Prepared> {
-  const plan = planJob(wasm, planRequest(request, pinned.map((item) => ({ fileSize: item.size, footer: item.footer }))));
+  const plan = planJob(wasm, planRequest(request, objects.map((item) => ({ fileSize: item.size, footer: item.footer })), icebergSchema));
   const graph = plan.graph.kind === "graph" ? plan.graph : null;
   if (graph) assertNoStreamFanOut(graph);
   const descriptor: JobDescriptor = {
     fingerprint,
-    sources: pinned.map(({ location, etag, size }) => ({ location, etag, size })),
+    sources: objects.map(({ location, etag, size }) => ({ location, etag, size })),
+    icebergSchema,
     rowCap: plan.kind === "json" ? plan.rowCap : 0,
     byteCap: settings.jsonMaxBytes,
     kind: plan.kind,
@@ -141,7 +145,7 @@ export async function planPinned(
     modelOptions: plan.kind === "model" ? plan.options : undefined,
     stepBody: plan.kind !== "model" && plan.step ? request.body : undefined,
   };
-  return { plan, graph, graphWire: plan.graphWire, descriptor, sources: pinned.map((item) => toTaskSource(item.location)) };
+  return { plan, graph, graphWire: plan.graphWire, descriptor, sources: objects.map((item) => toTaskSource(item.location)) };
 }
 
 export function unpinned(descriptor: JobDescriptor): boolean {
@@ -212,7 +216,7 @@ export async function pinsMatch(ctx: GraphJobContext, descriptor: JobDescriptor)
       const size = await http.contentLength();
       if (http.validator() !== source.etag || size !== source.size) return false;
     } else {
-      const head = await r2Bucket(ctx.env, source.location.bucket).get(source.location.key, {
+      const head = await sourceBucket(ctx.env, source.location.bucket).get(source.location.key, {
         range: { suffix: 1 },
         onlyIf: { etagMatches: source.etag },
       });
@@ -261,7 +265,7 @@ export function readSources(env: GraphJobEnv, pinned: PinnedSource[]) {
       const http = new HttpRangeSource(source.location.url, { rangeOnly: true, etag: source.etag || null });
       return (offset: number, length: number) => http.read(offset, length);
     }
-    const range = new R2RangeSource(r2Bucket(env, source.location.bucket), source.location.key, source.etag || undefined);
+    const range = new R2RangeSource(sourceBucket(env, source.location.bucket), source.location.key, source.etag || undefined);
     return (offset: number, length: number) => range.read(offset, length);
   });
   return (source: number, offset: bigint | number, length: number) => {
@@ -275,10 +279,12 @@ export function readSources(env: GraphJobEnv, pinned: PinnedSource[]) {
 export function planRequest(
   request: Pick<JobRequest, "body" | "maxNodes" | "minBytesPerNode" | "hashReducers">,
   footers: { fileSize: number; footer: Uint8Array }[],
+  icebergSchema: string | undefined,
 ): JobPlanRequest {
   return {
     body: request.body,
     footers,
+    icebergSchema,
     maxNodes: request.maxNodes,
     minBytesPerNode: request.minBytesPerNode,
     hashReducers: request.hashReducers,
@@ -304,7 +310,7 @@ export async function planNext(ctx: GraphJobContext, prepared: Prepared, steps: 
   const job = parseJobRequest(stepBody, jobLimits(ctx.env));
   if (job.kind === "invalid") throw new Error(`stored job request is invalid: ${job.error}`);
   const footers = await pinnedFooters(ctx.env, prepared.descriptor.sources);
-  const plan = planJob(await ctx.wasm.load(), planRequest(job.request, footers), steps);
+  const plan = planJob(await ctx.wasm.load(), planRequest(job.request, footers, prepared.descriptor.icebergSchema), steps);
   if (plan.kind !== prepared.plan.kind) throw new Error(`a ${prepared.plan.kind} job planned a ${plan.kind} graph`);
   if (plan.kind === "model") throw new Error("a model runs no steps");
   if (plan.graph.kind === "graph") assertNoStreamFanOut(plan.graph);

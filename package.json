@@ -12,6 +12,7 @@
     "build:node-wasm:gzip": "node scripts/build-split-wasm.mjs node gzip",
     "build:node-wasm:zstd": "node scripts/build-split-wasm.mjs node zstd",
     "build:coordinator-wasm": "node scripts/build-split-wasm.mjs coordinator",
+    "build:wasm:zstd": "npm run build:node-wasm:zstd && node scripts/build-split-wasm.mjs coordinator zstd",
     "build:workers": "tsx scripts/build-workers.ts",
     "build:browser": "tsx scripts/build-browser.ts",
     "serve:browser": "tsx scripts/serve-browser.ts",

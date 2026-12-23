@@ -56,6 +56,7 @@ fn run(sql: &str, nodes: u32, executor: Executor) -> Result<String, String> {
         batch_rows: BATCH_ROWS,
         body: &body,
         footers: vec![footer],
+        columns: None,
         min_bytes_per_node: None,
         hash_reducers: None,
     };
@@ -132,6 +133,7 @@ fn a_merged_step_holds_its_parquet_sink_within_its_floor() {
             batch_rows: BATCH_ROWS,
             body: &body,
             footers: vec![footer(&file).unwrap()],
+            columns: None,
             min_bytes_per_node: None,
             hash_reducers: None,
         };
@@ -175,6 +177,7 @@ fn answer_of(
         batch_rows: BATCH_ROWS,
         body: &body,
         footers: vec![footer(&file).unwrap()],
+        columns: None,
         min_bytes_per_node: None,
         hash_reducers: tasks,
     };

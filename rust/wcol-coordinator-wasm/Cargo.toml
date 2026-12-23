@@ -18,6 +18,10 @@ wcol-plan = { path = "../wcol-plan" }
 dlmalloc = { version = "0.2", features = ["global"] }
 
 [features]
+# `node scripts/build-split-wasm.mjs coordinator gzip`, `zstd` or both, as the node Wasm: the
+# coordinator runs a small job's scan itself.
+gzip = ["wcol-exec/gzip"]
+zstd = ["wcol-exec/zstd"]
 # `CREATE MODEL`: its planning, the resident k-means and the coordinator's k-means exports.
 # `scripts/build-split-wasm.mjs` always turns it on.
 kmeans = ["wcol-exec/kmeans", "wcol-plan/kmeans"]

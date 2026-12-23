@@ -23,11 +23,12 @@ import {
   pinSources,
   pinsMatch,
   planPinned,
-  type PinnedFooter,
+  type PinnedTable,
   type Prepared,
   unpinned,
   writeImmutable,
 } from "./plan.ts";
+import { icebergTable } from "./iceberg.ts";
 import { finishPublication, publicationOf } from "./publish.ts";
 import { type Committed, finishPrepared, readResult, SUPERSEDED } from "./finish.ts";
 import { recordFailure, updateAttempt } from "./ledger.ts";
@@ -291,7 +292,7 @@ async function readAttemptTiming(ctx: GraphJobContext, jobId: string): Promise<A
 async function planReducers(
   ctx: GraphJobContext,
   request: JobRequest,
-  pinned: readonly PinnedFooter[],
+  pinned: PinnedTable,
   fingerprint: string,
 ): Promise<{ prepared: Prepared; reducers: ReducerChoice }> {
   const wasm = await ctx.wasm.load();
@@ -333,7 +334,8 @@ export async function submitGraphJob(ctx: GraphJobContext, request: JobRequest):
   let reducers: ReducerChoice;
   const planStartMs = Date.now();
   try {
-    const pinned = await pinSources(ctx.env, sources.sources);
+    const table = sources.iceberg && (await icebergTable(ctx.env, await ctx.wasm.load(), sources.iceberg));
+    const pinned = { objects: await pinSources(ctx.env, table?.sources ?? sources.sources), icebergSchema: table?.schema };
     ({ prepared, reducers } = await planReducers(ctx, request, pinned, fingerprint));
   } catch (error) {
     ctx.wasm.reset();

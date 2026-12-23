@@ -21,16 +21,16 @@ use wcol_plan::plan::job::{Job, JobRequest, PlannerHints};
 use wcol_plan::plan::job_plan::{plan_next, JobPlan, PlanRequest};
 use wcol_plan::plan::output_plan::OutputLayout;
 use wcol_plan::plan::ExecutionPlan;
-use wcol_plan::plan::ParquetOutputPolicy;
 
 use crate::file_at::storage_failed;
 use crate::native_job::{footer, run_graph, run_steps, sinks, NativeTable};
 use crate::run_native::{run_native, Executor, Source};
 use split::SplitFiles;
 
-/// Rows of a scan's batches, a quarter of a JSON job's: a scan that writes Parquet holds six
-/// batches' room from the start (`parquet_sink_bytes`). One thread exports ClickBench's 105
-/// columns within 320 MiB, not 768, and in 2% fewer instructions.
+/// Rows of a scan's batches, a quarter of a JSON job's: a scan that writes Parquet holds five
+/// batches' room from the start (`parquet_sink_bytes`), so they decide how little memory a wide
+/// export runs in. One thread exports ClickBench's 105 columns from Parquet within 320 MiB, most
+/// of it the reader's.
 pub const BATCH_ROWS: u32 = 8192;
 
 /// Where an export goes: a name that nothing has yet.
@@ -39,6 +39,10 @@ pub enum Target {
     File(PathBuf),
     Folder(PathBuf),
 }
+
+/// The rows a row group has at most without `target_row_group_rows`: as DuckDB's, which reads a
+/// file a row group to a thread.
+const ROW_GROUP_ROWS: u32 = 122_880;
 
 /// The options of a job's `parquet` output, by its names for them. No size is 0.
 #[derive(Clone, Debug, Default)]
@@ -62,7 +66,6 @@ pub fn parquet_job(
         Target::File(_) => OutputLayout::SingleFile,
         Target::Folder(_) => OutputLayout::Partitioned,
     };
-    let rows = ParquetOutputPolicy::default().target_row_group_rows as u32;
     Job {
         request: JobRequest::Parquet {
             idempotency_key: None,
@@ -74,7 +77,7 @@ pub fn parquet_job(
             layout: Some(layout),
             // The planner takes as many scans as files of this size need. One byte needs them all.
             target_file_bytes: options.target_file_bytes.unwrap_or(1),
-            target_row_group_rows: options.target_row_group_rows.unwrap_or(rows),
+            target_row_group_rows: options.target_row_group_rows.unwrap_or(ROW_GROUP_ROWS),
         },
         hints,
     }

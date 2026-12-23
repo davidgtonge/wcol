@@ -23,7 +23,6 @@ mod sql_parser;
 mod subquery;
 mod union_table;
 
-pub use distributed::ParquetOutputPolicy;
 pub use execution_graph::{
     ExecutionPlan, ExecutionTask, RootOutputKind, SlotId, TaskProgram, COORDINATOR_SLOT,
 };

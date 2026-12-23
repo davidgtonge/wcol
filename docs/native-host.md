@@ -480,9 +480,12 @@ A panic in a task, as it opens, steps or ends (its sink's flush included), is th
     one footer places every row group, by the plan of a bucket export's concat
     (`concat_program`). It keeps each chunk's statistics. Until it ends, the disk holds the
     other tasks' pages twice.
-  - **Memory:** a scan's sink holds at most 16 MiB of rows and a batch, so an unordered export
-    needs no more memory for more rows. Its scans take turns where they do not fit together, and
-    wait for room for a large page or long text, which a small budget may still refuse
+  - **Memory:** a scan's sink holds at most a row group's encoded pages, 16 MiB, and a quarter as
+    much of rows and a batch: less within a small budget (`export_format`), and in a partitioned
+    export 16 MiB of rows. So an unordered export needs no more memory for more rows, but for the
+    file's footer, which grows with each row group's columns and is held until the end, uncounted.
+    Its scans take turns where they do not fit together, and wait for room for a large page or
+    long text, which a small budget may still refuse
     (section 6). A sort holds its rows, as it does for a JSON answer, and spills none.
 - **Spill:** reducer v2's three spill ops (run put, commit, read) go to files. They use the
   same op codes as the R2 pool driver, so v2 sees no difference. A file takes parts of any

@@ -83,7 +83,7 @@ fn a_partition_column_wcol_cannot_split_on_is_refused() {
             .unwrap();
     let mut sink = RowSink::Parquet {
         file: ParquetFile::Partitioned(file),
-        bytes: Vec::new(),
+        pieces: VecDeque::new(),
         sent: 0,
     };
     let mut batch = OwnedWcolBatch::empty();

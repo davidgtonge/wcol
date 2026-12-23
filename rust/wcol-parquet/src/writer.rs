@@ -1,12 +1,13 @@
 //! WCOL row-batch stream → incremental Parquet file bytes (format sink only).
 //!
-//! [`ParquetEncode`] holds each column's rows ([`Held`]) until its row group is full, then has
-//! [`FileOut`] encode them.
+//! [`ParquetEncode`] holds each column's rows ([`Held`]), and encodes them as a page of the
+//! column's chunk ([`Pages`]). [`FileOut`] places the chunks of a row group once it is full.
 
 mod footer;
 
 use compact_parquet_thrift::encode::{
-    scratch_len, write_magic, write_row_group, ChunkPlace, Column, ColumnValues, EncodeError,
+    scratch_len, write_row_group, ChunkPlace, ChunkStats, Column, ColumnValues, EncodeError,
+    ValueRange, MAGIC_LEN,
 };
 
 use wcol_data::catalog::Logical;
@@ -29,14 +30,16 @@ pub struct ParquetSinkColumn {
     pub logical: Logical,
 }
 
-/// Value bytes a typed row group may hold before it is written, whatever its row count.
-/// Writing one holds its values, page scratch and output at once, about 4-5x the value
+/// Value bytes the rows held may have before they are encoded, whatever their count.
+/// Encoding them holds their values, page scratch and output at once, about 4-5x the value
 /// bytes: 65,536 Title strings took a reducer's shard export from 46 MiB to 105 MiB of Wasm
 /// memory, an 8 MiB cap to 82 MiB, and this cap to 54 MiB (its ingest peak).
 const MAX_ROW_GROUP_VALUE_BYTES: usize = 2 << 20;
 
 /// What a held byte array takes besides its bytes: its end, and its slice as it is encoded.
 const BYTE_ARRAY_OVERHEAD: usize = size_of::<usize>() + size_of::<&[u8]>();
+/// What a held cell counts as, its byte array apart: a value or a dictionary id, and its presence.
+const CELL_BYTES: usize = 9;
 
 /// Slots of the table Snappy finds repeats with: a page of 64 KiB, its window, fills it.
 const SNAPPY_SLOTS: usize = 1 << 14;
@@ -47,6 +50,12 @@ pub struct ParquetEncodeConfig {
     pub max_row_groups: usize,
     /// What the pages are compressed with: Snappy, or nothing.
     pub codec: Codec,
+    /// The most bytes of rows to hold before they are encoded, as [`ParquetEncode::held_bytes`]
+    /// counts them.
+    pub held_bytes: usize,
+    /// The bytes a row group gathers, over as many pages a column as they take, before it ends
+    /// short of its rows. At 0 it ends with its first pages.
+    pub row_group_bytes: usize,
 }
 
 impl Default for ParquetEncodeConfig {
@@ -55,6 +64,8 @@ impl Default for ParquetEncodeConfig {
             max_row_group_rows: 8192,
             max_row_groups: 256,
             codec: Codec::Uncompressed,
+            held_bytes: 16 << 20,
+            row_group_bytes: 0,
         }
     }
 }
@@ -65,6 +76,8 @@ impl ParquetEncodeConfig {
         max_row_group_rows: 65_536,
         max_row_groups: 8_192,
         codec: Codec::Uncompressed,
+        held_bytes: 16 << 20,
+        row_group_bytes: 0,
     };
 }
 
@@ -74,9 +87,11 @@ impl ParquetEncodeConfig {
 pub struct ParquetEncode {
     schema: Vec<ParquetSinkColumn>,
     config: ParquetEncodeConfig,
-    /// The next row group: a column's rows each, how many, and what they take.
-    held: Vec<Held>,
+    /// The next row group: how many rows it has, each column's pages of the first of them, and
+    /// its rows not yet encoded.
     rows: usize,
+    pages: Vec<Pages>,
+    held: Vec<Held>,
     /// Bytes of the byte-array values held, with their overhead.
     value_bytes: usize,
     /// Bytes of the dictionaries held. Kept apart from `value_bytes`: a dictionary is written
@@ -121,6 +136,7 @@ impl ParquetEncode {
         }
         Ok(Self {
             held: schema.iter().map(Held::new).collect(),
+            pages: schema.iter().map(|_| Pages::default()).collect(),
             schema,
             config,
             rows: 0,
@@ -153,12 +169,12 @@ impl ParquetEncode {
                 self.schema.len()
             ));
         }
-        // Held rows and these go in one row group when each column is plain in both, or ids of
-        // one dictionary. Batches that share a dictionary are told so without reading it.
+        // The row group goes on with these rows when each column is plain in both, or ids of one
+        // dictionary. Batches that share a dictionary are told so without reading it.
         let goes_on = (self.held.iter().zip(columns))
             .all(|(held, column)| held.dictionary == shared_entries(column));
         if !goes_on {
-            self.write_held_rows()?;
+            self.end_row_group()?;
         }
         let mask = batch.effective_selection_mask();
         let rows: Vec<usize> = (0..batch.row_count())
@@ -171,15 +187,21 @@ impl ParquetEncode {
             }
             let (now, later) = rows.split_at(self.rows_until_full(columns, rows));
             for ((held, schema), column) in self.held.iter_mut().zip(&self.schema).zip(columns) {
-                self.value_bytes += held.extend(schema, column, now, self.rows)?;
+                self.value_bytes += held.extend(schema, column, now)?;
             }
             self.rows += now.len();
-            if self.rows >= self.config.max_row_group_rows
-                || self.value_bytes >= MAX_ROW_GROUP_VALUE_BYTES
-            {
+            if self.rows >= self.config.max_row_group_rows {
+                self.end_row_group()?;
+            } else if self.value_bytes >= MAX_ROW_GROUP_VALUE_BYTES {
                 self.write_held_rows()?;
             }
             rows = later;
+        }
+        let most = self.config.held_bytes;
+        if self.row_group_bytes() > most.max(self.config.row_group_bytes) {
+            self.end_row_group()?;
+        } else if self.plain_bytes() > most {
+            self.write_held_rows()?;
         }
         Ok(())
     }
@@ -213,49 +235,94 @@ impl ParquetEncode {
         self.dictionary_bytes = dictionaries.map(DictEntries::byte_len).sum();
     }
 
-    /// Write the rows held as a row group now, to release their memory.
+    /// Encode the plain values held, to release their memory, and end the row group if it then has
+    /// its bytes. Dictionary ids wait for that end: a chunk has one dictionary, which holds the
+    /// entries all of its ids use.
     pub fn write_held_rows(&mut self) -> Result<(), String> {
+        self.encode_held(|held| held.dictionary.is_none())?;
+        match self.row_group_bytes() >= self.config.row_group_bytes {
+            true => self.end_row_group(),
+            false => Ok(()),
+        }
+    }
+
+    fn end_row_group(&mut self) -> Result<(), String> {
         if self.rows == 0 {
             return Ok(());
         }
         if self.out.footer.row_groups() >= self.config.max_row_groups {
             return Err("max_row_groups exceeded".to_string());
         }
-        let empty = self.schema.iter().map(Held::new).collect();
-        let held = std::mem::replace(&mut self.held, empty);
+        self.encode_held(|_| true)?;
+        self.dictionary_bytes = 0;
         let rows = std::mem::take(&mut self.rows);
-        (self.value_bytes, self.dictionary_bytes) = (0, 0);
-        let chunks = (held.into_iter().zip(&self.schema))
-            .map(|(held, schema)| held.into_chunk(schema))
-            .collect::<Result<Vec<_>, _>>()?;
-        (self.out).write_group(&self.schema, &chunks, rows, self.config.codec)
+        let pages = self.pages.iter_mut().map(std::mem::take);
+        (self.out).write_group(&self.schema, pages, rows, self.config.codec)
+    }
+
+    /// Encode the rows held of the columns that `which` picks, a column at a time.
+    fn encode_held(&mut self, which: fn(&Held) -> bool) -> Result<(), String> {
+        let mut encoder = PageEncoder::new(self.config.codec);
+        let columns = self.held.iter_mut().zip(&self.schema).zip(&mut self.pages);
+        for ((held, schema), pages) in columns {
+            if held.rows > 0 && which(held) {
+                let held = std::mem::replace(held, Held::new(schema));
+                pages.push(encoder.encode(schema, held)?);
+            }
+        }
+        self.value_bytes = 0;
+        Ok(())
     }
 
     /// Write the last row group and the footer.
     pub fn finish_file(&mut self) -> Result<(), String> {
         self.out.begin()?;
-        self.write_held_rows()?;
+        self.end_row_group()?;
         self.out.finish(&self.schema)
     }
 
     /// Move the encoded bytes not yet taken onto the end of `out`.
     pub fn take_output(&mut self, out: &mut Vec<u8>) {
-        // Freed rather than cleared: a sink with several files open would otherwise keep
-        // each one's largest row group allocated while it waits for rows.
-        out.extend_from_slice(&std::mem::take(&mut self.out.pending));
+        self.take_pieces()
+            .iter()
+            .for_each(|piece| out.extend(piece));
     }
 
-    /// Bytes the held rows occupy: byte-array values and dictionaries as counted, every other
-    /// cell as 8, and its presence as 1.
+    /// The encoded bytes not yet taken, in pieces that follow each other: none of them empty.
+    pub fn take_pieces(&mut self) -> Vec<Vec<u8>> {
+        std::mem::take(&mut self.out.pending)
+    }
+
+    /// Bytes the held rows occupy: byte-array values and dictionaries as counted, an id as 4,
+    /// every other cell as 8, and its presence as 1.
     pub fn held_bytes(&self) -> usize {
-        self.value_bytes
+        let coded = self.held.iter().filter(|held| held.dictionary.is_some());
+        let ids: usize = coded.map(|held| held.rows).sum();
+        self.plain_bytes()
             .saturating_add(self.dictionary_bytes)
-            .saturating_add(self.rows.saturating_mul(self.schema.len() * 9))
+            .saturating_add(ids.saturating_mul(size_of::<u32>() + 1))
+    }
+
+    /// Those of them that plain values occupy.
+    fn plain_bytes(&self) -> usize {
+        let plain = self.held.iter().filter(|held| held.dictionary.is_none());
+        let cells: usize = plain.map(|held| held.rows).sum();
+        self.value_bytes
+            .saturating_add(cells.saturating_mul(CELL_BYTES))
+    }
+
+    /// Bytes the row group occupies: its pages, and the rows held for more.
+    fn row_group_bytes(&self) -> usize {
+        let pages: u64 = (self.pages.iter())
+            .map(|pages| pages.place.compressed_size)
+            .sum();
+        self.held_bytes().saturating_add(pages as usize)
     }
 }
 
-/// A column's rows held for the next row group.
+/// A column's rows of the next row group not yet encoded.
 struct Held {
+    rows: usize,
     /// A bit a row, set where it has a value; none for a required column.
     present: Vec<u8>,
     /// The rows' values, unless their batches gave `ids`.
@@ -266,7 +333,7 @@ struct Held {
     ids: Vec<u32>,
 }
 
-/// A column of a full row group, ready to encode.
+/// A column's rows, ready to encode.
 struct Chunk {
     present: Vec<u8>,
     /// The rows' values, or the dictionary entries `ids` index.
@@ -277,6 +344,7 @@ struct Chunk {
 impl Held {
     fn new(schema: &ParquetSinkColumn) -> Self {
         Self {
+            rows: 0,
             present: Vec::new(),
             values: Values::new(schema.physical),
             dictionary: None,
@@ -284,15 +352,16 @@ impl Held {
         }
     }
 
-    /// Append `column`'s rows `rows`, the first as the group's row `at`. Returns the bytes
-    /// their byte arrays now hold, 0 for any other values.
+    /// Append `column`'s rows `rows`. Returns the bytes their byte arrays now hold, 0 for any
+    /// other values.
     fn extend(
         &mut self,
         schema: &ParquetSinkColumn,
         column: &WcolColumn<'_>,
         rows: &[usize],
-        at: usize,
     ) -> Result<usize, String> {
+        let at = self.rows;
+        self.rows += rows.len();
         let nulls = column.nulls();
         if schema.optional {
             self.present.resize((at + rows.len()).div_ceil(8), 0);
@@ -520,17 +589,127 @@ fn with_ids<'a>(values: ColumnValues<'a>, ids: &'a [u32]) -> Result<ColumnValues
     })
 }
 
+/// A column's pages in the row group being written, and their place, as if their chunk began the
+/// file.
+#[derive(Default)]
+struct Pages {
+    encoded: Vec<Vec<u8>>,
+    place: ChunkPlace,
+}
+
+impl Pages {
+    /// Add `pages`, those of the chunk's next rows, which are at `place` in a chunk of their own.
+    /// Only the first may begin with a dictionary's.
+    fn push(&mut self, (pages, place): (Vec<u8>, ChunkPlace)) {
+        self.place = match self.encoded.is_empty() {
+            true => place,
+            false => ChunkPlace {
+                compressed_size: self.place.compressed_size + place.compressed_size,
+                uncompressed_size: self.place.uncompressed_size + place.uncompressed_size,
+                stats: both(self.place.stats, place.stats),
+                ..self.place
+            },
+        };
+        self.encoded.push(pages);
+    }
+}
+
+/// What two runs of a column's rows say of their values together. A run has no range if it has no
+/// values, or if its type has none: then neither has the other.
+fn both(a: ChunkStats, b: ChunkStats) -> ChunkStats {
+    use ValueRange::{Bool, I32, I64};
+    ChunkStats {
+        null_count: a.null_count.zip(b.null_count).map(|(a, b)| a + b),
+        range: match (a.range, b.range) {
+            (Some(Bool { min: a, max: b }), Some(Bool { min: c, max: d })) => {
+                let (min, max) = (a.min(c), b.max(d));
+                Some(Bool { min, max })
+            }
+            (Some(I32 { min: a, max: b }), Some(I32 { min: c, max: d })) => {
+                let (min, max) = (a.min(c), b.max(d));
+                Some(I32 { min, max })
+            }
+            (Some(I64 { min: a, max: b }), Some(I64 { min: c, max: d })) => {
+                let (min, max) = (a.min(c), b.max(d));
+                Some(I64 { min, max })
+            }
+            (a, b) => a.or(b),
+        },
+    }
+}
+
+/// Room to encode columns in, one after another.
+struct PageEncoder {
+    codec: Codec,
+    out: Vec<u8>,
+    scratch: Vec<u8>,
+    snappy_table: Vec<u32>,
+}
+
+impl PageEncoder {
+    fn new(codec: Codec) -> Self {
+        Self {
+            codec,
+            out: Vec::new(),
+            scratch: Vec::new(),
+            snappy_table: match codec {
+                Codec::Snappy => vec![0; SNAPPY_SLOTS],
+                _ => Vec::new(),
+            },
+        }
+    }
+
+    /// `held`'s rows as a data page, after a dictionary's if they are ids, and its place.
+    fn encode(
+        &mut self,
+        schema: &ParquetSinkColumn,
+        held: Held,
+    ) -> Result<(Vec<u8>, ChunkPlace), String> {
+        let rows = held.rows;
+        let num_rows = i64::try_from(rows).map_err(|_| "row count overflow")?;
+        let chunk = held.into_chunk(schema)?;
+        let slices = chunk.values.slices();
+        let values = chunk.values.encoded(schema, &slices);
+        let column = Column {
+            name: &schema.name,
+            rows,
+            codec: self.codec.code(),
+            present: schema.optional.then_some(&chunk.present[..]),
+            values: match &chunk.ids {
+                Some(ids) => with_ids(values, ids)?,
+                None => values,
+            },
+        };
+        let mut places = [ChunkPlace::default()];
+        // Doubled on each retry.
+        for slack in (0..6).map(|retry| 1usize << retry) {
+            let room = scratch_len(rows, chunk.encoded_bytes().saturating_mul(slack));
+            let room = room.ok_or("scratch overflow")?;
+            self.scratch.resize(self.scratch.len().max(room), 0);
+            self.out.resize(self.out.len().max(room + PAGE_HEADERS), 0);
+            let (out, scratch) = (&mut self.out, &mut self.scratch);
+            let table = &mut self.snappy_table;
+            match write_row_group(out, num_rows, &[column], &mut places, scratch, table) {
+                Ok(len) => return Ok((out[..len].to_vec(), places[0])),
+                Err(EncodeError::OutputFull) => {}
+                Err(err) => return Err(format!("parquet encode: {err:?}")),
+            }
+        }
+        Err("parquet page did not fit the encode buffer".to_string())
+    }
+}
+
+/// Room for the headers of a data page and a dictionary's.
+const PAGE_HEADERS: usize = 4096;
+
 /// A file's bytes: those encoded and not yet taken, and what its footer needs of the rest.
 #[derive(Default)]
 struct FileOut {
-    pending: Vec<u8>,
+    pending: Vec<Vec<u8>>,
     /// Bytes encoded so far: 0 until the magic is.
     len: u64,
     footer: FileFooter,
     finished: bool,
-    /// Sized by the first row group that needs it: a typed sink of short rows never needs the
-    /// full-group worst case, and a shard export opens before its first row.
-    page_scratch: Vec<u8>,
 }
 
 impl FileOut {
@@ -539,74 +718,38 @@ impl FileOut {
         if self.len > 0 {
             return Ok(());
         }
-        let len = queue(&mut self.pending, 4, write_magic)?.ok_or("no room for the magic")?;
-        self.advance(len)
+        self.pending.push(b"PAR1".to_vec());
+        self.advance(MAGIC_LEN as u64)
     }
 
-    fn advance(&mut self, len: usize) -> Result<(), String> {
-        let end = self.len.checked_add(len as u64);
-        self.len = end.ok_or("file size overflow")?;
+    fn advance(&mut self, len: u64) -> Result<(), String> {
+        self.len = self.len.checked_add(len).ok_or("file size overflow")?;
         Ok(())
     }
 
+    /// Write a row group of `rows` rows: a chunk of each column's `pages`.
     fn write_group(
         &mut self,
         schema: &[ParquetSinkColumn],
-        chunks: &[Chunk],
+        pages: impl Iterator<Item = Pages>,
         rows: usize,
         codec: Codec,
     ) -> Result<(), String> {
-        let num_rows = i64::try_from(rows).map_err(|_| "row count overflow")?;
-        let slices: Vec<_> = chunks.iter().map(|chunk| chunk.values.slices()).collect();
-        let columns = (schema.iter().zip(chunks).zip(&slices))
-            .map(|((schema, chunk), slices)| {
-                let values = chunk.values.encoded(schema, slices);
-                let values = match &chunk.ids {
-                    Some(ids) => with_ids(values, ids)?,
-                    None => values,
-                };
-                Ok(Column {
-                    name: &schema.name,
-                    rows,
-                    codec: codec.code(),
-                    present: schema.optional.then_some(&chunk.present[..]),
-                    values,
-                })
-            })
-            .collect::<Result<Vec<_>, String>>()?;
-        let mut places = vec![ChunkPlace::default(); columns.len()];
-        let mut snappy_table = match codec {
-            Codec::Snappy => vec![0; SNAPPY_SLOTS],
-            _ => Vec::new(),
-        };
-        // Doubled on each retry. The page scratch holds the widest column; the group holds
-        // every column, so it is the sum of their needs, not the widest one times the count.
-        for slack in (0..6).map(|retry| 1usize << retry) {
-            let needs = (chunks.iter())
-                .map(|chunk| scratch_len(rows, chunk.encoded_bytes().saturating_mul(slack)))
-                .collect::<Option<Vec<_>>>()
-                .ok_or("scratch overflow")?;
-            let widest = needs.iter().copied().max().unwrap_or(0);
-            if self.page_scratch.len() < widest {
-                self.page_scratch.resize(widest, 0);
-            }
-            let room = needs.into_iter().fold(4096, usize::saturating_add);
-            let written = queue(&mut self.pending, room, |out| {
-                let (scratch, table) = (&mut self.page_scratch, &mut snappy_table);
-                write_row_group(out, num_rows, &columns, &mut places, scratch, table)
-            })?;
-            let Some(len) = written else { continue };
+        let mut places = Vec::with_capacity(schema.len());
+        for Pages { encoded, place } in pages {
             let start = self.len;
-            self.advance(len)?;
-            // Each place is within the group, whose end was just checked.
-            for place in &mut places {
-                place.offset += start;
-                place.data_page_offset += start;
-                place.dictionary_page_offset = place.dictionary_page_offset.map(|at| at + start);
-            }
-            return self.footer.push(schema, codec.code(), num_rows, &places);
+            self.advance(place.compressed_size)?;
+            // Each is within the chunk, whose end was just checked.
+            places.push(ChunkPlace {
+                offset: start + place.offset,
+                data_page_offset: start + place.data_page_offset,
+                dictionary_page_offset: place.dictionary_page_offset.map(|at| start + at),
+                ..place
+            });
+            self.pending.extend(encoded);
         }
-        Err("parquet row group did not fit the encode buffer".to_string())
+        let rows = i64::try_from(rows).map_err(|_| "row count overflow")?;
+        self.footer.push(schema, codec.code(), rows, &places)
     }
 
     /// Write the footer, once.
@@ -615,30 +758,11 @@ impl FileOut {
             return Ok(());
         }
         for piece in std::mem::take(&mut self.footer).finish(schema)? {
-            self.advance(piece.len())?;
-            self.pending.extend_from_slice(&piece);
+            self.advance(piece.len() as u64)?;
+            self.pending.push(piece);
         }
         self.finished = true;
         Ok(())
-    }
-}
-
-/// Encode with `write` onto the end of `pending`, after any bytes not yet taken, in `room`
-/// bytes: how many it wrote, or none if they did not fit. A buffer apart and a copy out of it
-/// held each row group three times.
-fn queue(
-    pending: &mut Vec<u8>,
-    room: usize,
-    write: impl FnOnce(&mut [u8]) -> Result<usize, EncodeError>,
-) -> Result<Option<usize>, String> {
-    let queued = pending.len();
-    pending.resize(queued.saturating_add(room), 0);
-    let written = write(&mut pending[queued..]);
-    pending.truncate(queued + written.as_ref().map_or(0, |&len| len));
-    match written {
-        Ok(len) => Ok(Some(len)),
-        Err(EncodeError::OutputFull) => Ok(None),
-        Err(err) => Err(format!("parquet encode: {err:?}")),
     }
 }
 
@@ -712,8 +836,8 @@ mod tests {
             values: wcol_data::IntValues::I64(&[0, 1, 2, 3, 4, 5, 6]),
             nulls: &[1, 0, 1, 1, 0, 1, 1],
         };
-        held.extend(&schema, &batch, &[0, 1, 2, 3, 4], 0).unwrap();
-        held.extend(&schema, &batch, &[5, 1, 6, 0, 4], 5).unwrap();
+        held.extend(&schema, &batch, &[0, 1, 2, 3, 4]).unwrap();
+        held.extend(&schema, &batch, &[5, 1, 6, 0, 4]).unwrap();
         assert_eq!(held.present, [0b1010_1101, 0b01]);
         assert!(matches!(held.values, Values::I64(values) if values == [0, 2, 3, 5, 6, 0]));
     }
@@ -848,7 +972,8 @@ mod tests {
             ParquetEncodeConfig::FULL_FILE,
         )
         .unwrap();
-        assert_eq!(sink.out.page_scratch.capacity(), 0);
+        assert_eq!(sink.out.pending.capacity(), 0);
+        assert!((sink.pages.iter()).all(|pages| pages.encoded.capacity() == 0));
         for held in &sink.held {
             assert_eq!((held.present.capacity(), held.ids.capacity()), (0, 0));
             match &held.values {

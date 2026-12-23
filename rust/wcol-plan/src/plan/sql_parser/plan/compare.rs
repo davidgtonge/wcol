@@ -20,9 +20,7 @@ impl Columns<'_, '_> {
         left: &Expr<'_>,
         right: &Expr<'_>,
     ) -> Result<Vec<Predicate>, PlanError> {
-        let literal =
-            |expr: &Expr<'_>| expr_to_literal(expr).is_some() || fold::date(expr).is_some();
-        let (operand, value, op) = match (literal(left), literal(right)) {
+        let (operand, value, op) = match (fold::is_constant(left), fold::is_constant(right)) {
             // `literal op operand` is the comparison mirrored.
             (false, true) => (left, right, op),
             (true, false) => (right, left, op.mirror()),

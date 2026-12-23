@@ -1,10 +1,12 @@
 //! What the planner knows of a query's constants before any row: the text two of them join
-//! into, the day a text is as a DATE, and whether a comparison of two holds.
+//! into, the day or time a text is as a DATE or TIMESTAMP, the number a BOOLEAN is, and whether
+//! a comparison of two holds.
 
-use super::plan::{casts_to_text, date_days, exact_number, expr_to_literal, timestamp};
+use super::plan::{casts_to_text, date_days, exact_number, expr_to_literal, timestamp, Exact};
 use super::{BinOp, Expr, Ident, PlanError};
 use std::borrow::Cow;
 use std::cmp::Ordering;
+use wcol_data::catalog::TimeUnit;
 use wcol_predicate::{CmpOp, Literal};
 
 /// `left || right` of two texts, or NULL beside one or another NULL.
@@ -38,6 +40,66 @@ pub(super) fn date(expr: &Expr<'_>) -> Option<i64> {
             _ => None,
         },
         _ => None,
+    }
+}
+
+/// The seconds from 1970-01-01 that `expr` is: a text cast to a TIMESTAMPTZ if `utc`, and to a
+/// TIMESTAMP if not.
+pub(super) fn time(expr: &Expr<'_>, utc: bool) -> Option<Exact> {
+    let ty = if utc { "timestamptz" } else { "timestamp" };
+    match expr {
+        Expr::Cast { expr, to } if to.0.eq_ignore_ascii_case(ty) => match expr.as_ref() {
+            Expr::Str(text) => Some(timestamp(text, utc)?.read_in(TimeUnit::Micros)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Whether `expr` is one value for every row, and none that is NULL.
+pub(super) fn is_constant(expr: &Expr<'_>) -> bool {
+    expr_to_literal(expr).is_some()
+        || date(expr).is_some()
+        || [false, true].iter().any(|&utc| time(expr, utc).is_some())
+}
+
+/// `expr` as a comparison reads it: `TRUE` is 1 and `FALSE` 0, as a BOOLEAN column holds them.
+pub(super) fn operand(expr: Expr<'_>) -> Expr<'_> {
+    match &expr {
+        Expr::Cast { expr: value, to } if to.0.eq_ignore_ascii_case("boolean") => match **value {
+            Expr::Int(value @ (0 | 1)) => Expr::Int(value),
+            _ => expr,
+        },
+        _ => expr,
+    }
+}
+
+/// Whether `expr` may be a number that is a condition: neither a condition already, nor a
+/// function, which may be either.
+pub(super) fn is_number(expr: &Expr<'_>) -> bool {
+    matches!(
+        expr,
+        Expr::Ident(_)
+            | Expr::Qualified { .. }
+            | Expr::ColumnOr { .. }
+            | Expr::Int(_)
+            | Expr::Number(_)
+            | Expr::Binary { .. }
+            | Expr::Case { .. }
+            | Expr::Cast { .. }
+            | Expr::Agg { .. }
+    )
+}
+
+/// `expr` as a condition: DuckDB casts a number to a BOOLEAN, true where it is not 0.
+pub(super) fn condition(expr: Expr<'_>) -> Expr<'_> {
+    match is_number(&expr) {
+        true => Expr::Compare {
+            op: CmpOp::NotEq,
+            left: Box::new(operand(expr)),
+            right: Box::new(Expr::Int(0)),
+        },
+        false => expr,
     }
 }
 

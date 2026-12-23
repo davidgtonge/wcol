@@ -45,7 +45,7 @@ fn plan_on(
         max_nodes,
         ..PhysicalPlannerConfig::default()
     };
-    let (exec, _, _) = plan_join(query, &written, &sources, 8192, &config)?;
+    let (exec, _, _) = plan_join(query, &written, &sources)?.place(8192, &config)?;
     Ok(exec)
 }
 

@@ -533,17 +533,22 @@ fn parse_iceberg_name(name: &Value, what: &str) -> Result<IcebergName, String> {
         text.map(str::to_owned)
             .ok_or_else(|| format!("{what}.iceberg.{field} is required"))
     };
+    // Both are parts of a URL of the catalog, which these would make another of.
+    let name_in_url = |value: &Value, field: &str| match text(value, field)?.as_str() {
+        dots @ ("." | "..") => Err(format!("{what}.iceberg.{field} cannot be {dots}")),
+        name => Ok(name.to_owned()),
+    };
     let namespace = match &name["namespace"] {
         Value::Array(levels) if !levels.is_empty() => levels
             .iter()
-            .map(|level| text(level, "namespace"))
+            .map(|level| name_in_url(level, "namespace"))
             .collect::<Result<_, _>>()?,
-        level => vec![text(level, "namespace")?],
+        level => vec![name_in_url(level, "namespace")?],
     };
     Ok(IcebergName {
         catalog: text(&name["catalog"], "catalog")?,
         namespace,
-        table: text(&name["table"], "table")?,
+        table: name_in_url(&name["table"], "table")?,
     })
 }
 
@@ -890,6 +895,9 @@ mod tests {
             r#"{"iceberg":{"catalog":"c","namespace":[],"table":"t"}}"#,
             r#"{"iceberg":{"catalog":"c","namespace":"a"}}"#,
             r#"{"iceberg":{"catalog":"c","namespace":"a","table":"t"},"types":{"d":"DATE"}}"#,
+            r#"{"iceberg":{"catalog":"c","namespace":"..","table":"t"}}"#,
+            r#"{"iceberg":{"catalog":"c","namespace":["a","."],"table":"t"}}"#,
+            r#"{"iceberg":{"catalog":"c","namespace":"a","table":".."}}"#,
             r#"{"iceberg":"t"}"#,
             r#"{"bucket":"b","keys":[]}"#,
             r#"{"keys":["p/0.parquet"]}"#,

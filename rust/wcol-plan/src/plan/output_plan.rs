@@ -3,12 +3,6 @@
 use crate::plan::physical_plan::Shape;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum OutputFormat {
-    Json,
-    Parquet,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OutputLayout {
     SingleFile,
     /// One object per writing task.
@@ -23,13 +17,11 @@ pub struct OutputDestination {
     pub bucket: String,
     /// Public prefix for parquet jobs (`{prefix}_manifest.json` pointer).
     pub prefix: String,
-    /// When set, the final single object is written at this key (concat jobs).
-    pub object_key: Option<String>,
 }
 
+/// Where and how a Parquet job writes its files.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OutputPlan {
-    pub format: OutputFormat,
     pub destination: OutputDestination,
     pub layout: OutputLayout,
 }
@@ -41,22 +33,12 @@ pub enum OutputFinalizer {
     ConcatParquet {
         partition_order: Vec<u32>,
     },
-    /// Reserved; not implemented.
-    #[allow(dead_code)]
-    ConcatJson {
-        partition_order: Vec<u32>,
-    },
 }
 
 impl OutputPlan {
     pub fn parquet(bucket: String, prefix: String, layout: OutputLayout) -> Self {
         Self {
-            format: OutputFormat::Parquet,
-            destination: OutputDestination {
-                bucket,
-                prefix,
-                object_key: None,
-            },
+            destination: OutputDestination { bucket, prefix },
             layout,
         }
     }

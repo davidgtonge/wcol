@@ -1,13 +1,12 @@
 /**
- * Tasks that take edges (hash reducers, joins, range workers, a gather's root): hold the ingress
- * session, accept scan edges, and run the program into the task's output.
+ * Tasks that take edges (hash reducers, joins, range workers, a gather's root): hold the
+ * attempt's inputs, accept scan edges, and run the program into the task's output.
  */
-import { createReducerIngressSession } from "../../../src/runtime/host/scan-edge-session.ts";
 import { createHostBytes } from "../../../src/runtime/host/host-bytes.ts";
 import { createScanEdges } from "../../../src/runtime/host/scan-edges.ts";
 import { portCount } from "../../../src/runtime/coordinator/run-graph.ts";
 import { drainReadable } from "../../../src/runtime/host/ports/rpc.ts";
-import { createPoolInputLatch } from "../../../src/runtime/host/pool-streams.ts";
+import { createPoolInputLatch, type PoolInputLatch } from "../../../src/runtime/host/pool-streams.ts";
 import { EDGE_READ_AHEAD, portBytes } from "../../../src/runtime/host/port-budget.ts";
 import {
   releaseHashIngress,
@@ -27,11 +26,14 @@ import { runProgram, streamed } from "./program.ts";
 import { exportReducerOutput } from "./reducer-export.ts";
 import { acceptHashPartition, destinationForPort } from "./scan.ts";
 
-function requireHashSession(holder: HashIngressHolder, params: HashAttemptParams) {
+/** The inputs of the attempt `params` names; a stale attempt is refused. */
+function requireLatch(holder: HashIngressHolder, { jobId, executionAttempt }: HashAttemptParams): PoolInputLatch {
   const session = holder.session;
   if (!session) throw new Error("reducer ingress session is missing");
-  session.assertAttempt(params.jobId, params.executionAttempt);
-  return session;
+  if (jobId !== session.jobId || executionAttempt !== session.executionAttempt) {
+    throw new Error(`stale hash attempt ${jobId}@${executionAttempt}; have ${session.jobId}@${session.executionAttempt}`);
+  }
+  return session.latch;
 }
 
 /** Where a task's output ports go, and how many chunks they have taken. */
@@ -53,6 +55,7 @@ async function runIntoEdges(
     acceptHashPartition(env, {
       jobId: params.jobId,
       executionAttempt: params.executionAttempt,
+      step: params.step,
       scanTaskId: params.taskId,
       scanIndex: output.input,
       dest: destinationForPort(output.destinations, partition),
@@ -79,18 +82,13 @@ async function runIntoEdges(
 
 export async function prepareReducerOnNode(options: PrepareReducerOnNodeOptions): Promise<PrepareReducerHandle> {
   const { env, params, holder, durableObjectId, waitUntil, background, hooks } = options;
-  if (holder.session) holder.session.assertAttempt(params.jobId, params.executionAttempt);
-  else {
-    holder.session = createReducerIngressSession({
-      jobId: params.jobId,
-      executionAttempt: params.executionAttempt,
-      expectedScans: params.expectedScans,
-    });
-  }
-  const session = holder.session;
+  if (holder.session) requireLatch(holder, params);
+  const latch = createPoolInputLatch(params.expectedScans);
+  holder.session = { jobId: params.jobId, executionAttempt: params.executionAttempt, latch };
   const runParams: RunTaskParams = {
     jobId: params.jobId,
     executionAttempt: params.executionAttempt,
+    step: params.step,
     deployId: params.deployId,
     heartbeatMs: params.heartbeatMs,
     taskId: params.taskId,
@@ -101,21 +99,15 @@ export async function prepareReducerOnNode(options: PrepareReducerOnNodeOptions)
     trace: params.trace,
     etags: params.etags,
   };
-  const inputLatch = createPoolInputLatch();
-  holder.stream = inputLatch;
   const hostBytes = createHostBytes();
   holder.hostBytes = hostBytes;
-  session.readyToAccept();
   const meta = { env, wasm: options.wasm, jobId: params.jobId, attempt: params.executionAttempt, taskId: params.taskId, slot: params.slot };
   const owns = hooks?.ownsSession ?? (() => true);
-  const releaseOwned = () => {
-    if (owns()) releaseHashIngress(holder);
-  };
   if (params.program.byteLength === 0) {
     return {
       ready: true,
       invokedSlots: [params.slot],
-      body: streamed(waitUntil, meta, async () => undefined, releaseOwned, owns),
+      body: streamed(waitUntil, meta, async () => undefined, owns),
     };
   }
   const body = streamed(
@@ -138,9 +130,9 @@ export async function prepareReducerOnNode(options: PrepareReducerOnNodeOptions)
           onActivity: hooks?.onActivity,
           onFailure: hooks?.onFailure,
           background,
-          inputLatch,
+          inputLatch: latch,
           hostBytes,
-          poolLayout: { inputs: session.expectedScans, outputs },
+          poolLayout: { inputs: latch.ports, outputs },
         });
       const runReducer = (writePort: RunProgramOptions["write"]) => runTask({ write: writePort, chunks }, 1);
       try {
@@ -160,7 +152,6 @@ export async function prepareReducerOnNode(options: PrepareReducerOnNodeOptions)
         throw error;
       }
     },
-    releaseOwned,
     owns,
   );
   return { ready: true, invokedSlots: [params.slot], body };
@@ -176,7 +167,7 @@ export async function acceptScanEdgeOnNode(
   holder: HashIngressHolder,
   params: AcceptScanEdgeParams,
 ): Promise<{ accepted: true }> {
-  const session = requireHashSession(holder, params);
+  const latch = requireLatch(holder, params);
   const hostBytes = holder.hostBytes;
   const relay = new TransformStream<Uint8Array, Uint8Array>(
     {
@@ -187,7 +178,7 @@ export async function acceptScanEdgeOnNode(
       },
     },
     undefined,
-    new ByteLengthQueuingStrategy({ highWaterMark: portBytes(EDGE_READ_AHEAD, session.expectedScans) }),
+    new ByteLengthQueuingStrategy({ highWaterMark: portBytes(EDGE_READ_AHEAD, latch.ports) }),
   );
   // Released with the reducer: a stalled or orphaned edge must not hold this RPC open.
   const edge = new AbortController();
@@ -197,8 +188,7 @@ export async function acceptScanEdgeOnNode(
     // The caller cancels nothing on failure: `refuseScanEdge` reads the stream to its end.
     const consumed = params.stream.pipeTo(relay.writable, { signal: edge.signal, preventCancel: true });
     try {
-      session.acceptScanEdge(params.scanIndex, relay.readable);
-      holder.stream?.attachInput(params.scanIndex, relay.readable);
+      latch.accept(params.scanIndex, relay.readable);
     } catch (error) {
       edge.abort(error);
       await consumed.catch(() => undefined);
@@ -222,23 +212,13 @@ export function refuseScanEdge(stream: ReadableStream<Uint8Array>): void {
   void drainReadable(stream).catch(() => undefined);
 }
 
-
-export function waitConsumeReadyOnNode(holder: HashIngressHolder, params: HashAttemptParams): Promise<void> {
-  if (params.scanIndex == null) throw new Error("waitConsumeReady needs scanIndex");
-  return requireHashSession(holder, params).waitConsumeReady(params.scanIndex);
-}
-
 export function completeScanOnNode(holder: HashIngressHolder, params: HashAttemptParams): void {
   if (params.scanIndex == null) throw new Error("completeScan needs scanIndex");
-  const session = requireHashSession(holder, params);
-  session.completeScan(params.scanIndex);
-  holder.stream?.sealInput(params.scanIndex);
+  requireLatch(holder, params).complete(params.scanIndex);
 }
 
 export function sealReducerOnNode(holder: HashIngressHolder, params: HashAttemptParams): void {
-  const session = requireHashSession(holder, params);
-  session.seal();
-  for (let index = 0; index < session.expectedScans; index++) holder.stream?.sealInput(index);
+  requireLatch(holder, params).seal();
 }
 
 export function abortHashAttemptOnNode(holder: HashIngressHolder, params: HashAttemptParams & { error?: string }): void {

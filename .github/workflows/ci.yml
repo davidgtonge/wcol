@@ -82,12 +82,17 @@ jobs:
       # sample, with DuckDB as the oracle.
       - name: ClickBench on Miniflare
         run: npm run clickbench:local
-      # Last, as it puts another coordinator in the default one's place. No ZSTD, whose C needs a
-      # compiler for Wasm: the fixtures are Snappy or uncompressed.
+      # Last, as it puts another coordinator in the default one's place.
       - name: Iceberg jobs
         run: |
           node scripts/build-split-wasm.mjs coordinator iceberg
           npx tsx --test tests/iceberg-job.test.ts
+      # On the Wasm of the step above, as one of its models reads an Iceberg table.
+      - name: dbt adapter
+        run: |
+          python3 -m venv dbt/.venv
+          dbt/.venv/bin/pip install --quiet -e 'dbt[test]'
+          dbt/.venv/bin/pytest -rs dbt/tests
 
   # The native host's own tests, spilling included, on Windows. macOS runs them before a
   # release (release.yml): GitHub has too few of its runners for every PR to wait for one.

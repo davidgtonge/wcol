@@ -30,12 +30,12 @@ ClickBench has a language model write new queries over its data, so that no engi
 
 ## 5. Read Iceberg tables directly
 
-- **Today:** on Cloudflare, a job can name a table in a REST catalog whose files are in R2. It reads the current snapshot, with renamed and added columns and without deleted rows, and skips files by column statistics. A job can append its result to an unpartitioned table.
-- **Next:** the same on your machine and from S3, a chosen snapshot, skipping by partition, equality deletes and widened columns, and appends to partitioned tables.
+- **Today:** on Cloudflare, with a build option, a job can name a table in a REST catalog whose files are in R2. It reads the current snapshot, with renamed and added columns and without deleted rows, and skips files by their partitions and column statistics. A job can append its result to an unpartitioned table.
+- **Next:** the same on your machine and from S3, a chosen snapshot, equality deletes and widened columns, and appends to partitioned tables.
 - **Done when:** a query can name an Iceberg table in object storage or a REST catalog, and gives the same answer as another engine, deleted rows included.
 
 ## 6. Run dbt models
 
-- **Today:** nothing yet.
-- **Next:** a dbt adapter, so that chosen models of an existing project run on WCOL and not on the warehouse. It needs joins, and a way to write results as Parquet or Iceberg tables. It starts with `table` models and dbt's own tests.
+- **Today:** a first [dbt adapter](dbt/README.md), tried on Cloudflare with one small project. It builds `table` models, joins too, from declared Parquet or Iceberg sources and from other models, writes them as Parquet, and runs dbt's four generic tests.
+- **Next:** tables that WCOL itself keeps and names, so that the adapter needs no keys to the bucket, and `incremental` models. Writing Iceberg tables comes after.
 - **Done when:** `dbt build --target wcol --select ...` builds part of a real project, and its tables match the warehouse's.

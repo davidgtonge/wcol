@@ -11,7 +11,8 @@ use std::collections::VecDeque;
 
 use crate::tasks::page_copy::program::PageCopyProgram;
 use compact_parquet_thrift::encode::{ChunkPlace, ChunkStats, MAGIC_LEN};
-use wcol_parquet::{sink_columns, FileFooter};
+use wcol_data::catalog::CatalogColumn;
+use wcol_parquet::{sink_columns, FileFooter, ParquetSinkColumn};
 
 use crate::tasks::scan::task::Action;
 
@@ -59,7 +60,7 @@ impl PageCopy {
                 bytes: Some(b"PAR1".to_vec()),
             }]),
             written: 0,
-            footer: Some(footer(program, std::iter::repeat(ChunkStats::default()))?),
+            footer: Some(footer(program)?),
         })
     }
 
@@ -158,41 +159,77 @@ fn reads(program: &PageCopyProgram) -> Vec<Read> {
     reads
 }
 
-/// The footer and trailer for chunks laid one after another from the end of the magic, in
-/// plan order. Each chunk keeps its pages' sizes and where its dictionary ends, and has the next
-/// of `stats`: the plan carries no statistics, so the task's footer claims none.
-pub fn footer(
-    program: &PageCopyProgram,
-    mut stats: impl Iterator<Item = ChunkStats>,
-) -> Result<Vec<u8>, String> {
-    let ids: Vec<u32> = (0..).take(program.columns.len()).collect();
-    let columns = sink_columns(&program.columns, &ids)?;
-    let mut footer = FileFooter::default();
-    let mut at = MAGIC_LEN as u64;
-    for group in &program.row_groups {
-        let mut places = Vec::with_capacity(group.chunks.len());
-        for chunk in &group.chunks {
-            let end = (at.checked_add(chunk.compressed)).ok_or("the copied file is too large")?;
-            places.push(ChunkPlace {
-                offset: at,
-                data_page_offset: at + chunk.dictionary,
-                dictionary_page_offset: (chunk.dictionary > 0).then_some(at),
-                compressed_size: chunk.compressed,
-                uncompressed_size: chunk.uncompressed,
-                stats: stats.next().unwrap_or_default(),
-            });
-            at = end;
+/// The footer and trailer of `program`'s copy. The plan carries no statistics, so it claims none.
+fn footer(program: &PageCopyProgram) -> Result<Vec<u8>, String> {
+    let mut footer = CopiedFooter::default();
+    footer.push(program, std::iter::empty())?;
+    Ok(footer.finish()?.concat())
+}
+
+/// The footer of a file whose chunks are laid one after another from the end of the magic: those
+/// of one program, or of several in turn. Each chunk keeps its pages' sizes and where its
+/// dictionary ends.
+#[derive(Default)]
+pub struct CopiedFooter {
+    /// The programs', once there is one.
+    columns: Vec<CatalogColumn>,
+    row_groups: FileFooter,
+    /// The bytes of the chunks so far.
+    copied: u64,
+}
+
+impl CopiedFooter {
+    /// Add the row groups of `program`, which has the columns of those before it. Each chunk has
+    /// the next of `stats`, and none once they end.
+    pub fn push(
+        &mut self,
+        program: &PageCopyProgram,
+        mut stats: impl Iterator<Item = ChunkStats>,
+    ) -> Result<(), String> {
+        if self.columns.is_empty() {
+            self.columns.clone_from(&program.columns);
+        } else if self.columns != program.columns {
+            return Err("the copied files have different columns".into());
         }
-        footer.push(&columns, program.codec.code(), group.rows, &places)?;
+        let columns = self.sink_columns()?;
+        for group in &program.row_groups {
+            let mut places = Vec::with_capacity(group.chunks.len());
+            for chunk in &group.chunks {
+                let at = MAGIC_LEN as u64 + self.copied;
+                let end = at.checked_add(chunk.compressed);
+                self.copied = end.ok_or("the copied file is too large")? - MAGIC_LEN as u64;
+                places.push(ChunkPlace {
+                    offset: at,
+                    data_page_offset: at + chunk.dictionary,
+                    dictionary_page_offset: (chunk.dictionary > 0).then_some(at),
+                    compressed_size: chunk.compressed,
+                    uncompressed_size: chunk.uncompressed,
+                    stats: stats.next().unwrap_or_default(),
+                });
+            }
+            let codec = program.codec.code();
+            (self.row_groups).push(&columns, codec, group.rows, &places)?;
+        }
+        Ok(())
     }
-    Ok(footer.finish(&columns)?.concat())
+
+    /// The last bytes of the file, in pieces.
+    pub fn finish(self) -> Result<Vec<Vec<u8>>, String> {
+        let columns = self.sink_columns()?;
+        self.row_groups.finish(&columns)
+    }
+
+    fn sink_columns(&self) -> Result<Vec<ParquetSinkColumn>, String> {
+        let ids: Vec<u32> = (0..).take(self.columns.len()).collect();
+        sink_columns(&self.columns, &ids)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::tasks::page_copy::program::{CopiedChunk, CopiedRowGroup};
-    use wcol_data::catalog::{CatalogColumn, ColumnKind};
+    use wcol_data::catalog::ColumnKind;
     use wcol_parquet::codec::Codec;
 
     /// Two inputs' one-chunk row groups: input 1's chunk takes two reads.
@@ -264,7 +301,7 @@ mod tests {
 
     #[test]
     fn chunks_go_out_in_plan_order_whichever_read_completes_first() {
-        let footer = footer(&program(), std::iter::empty()).unwrap();
+        let footer = footer(&program()).unwrap();
         let answers: [fn(&[Read]) -> usize; 2] = [|_| 0, |held| held.len() - 1];
         for answer in answers {
             let mut copy = PageCopy::open(&program()).unwrap();
@@ -291,9 +328,25 @@ mod tests {
     fn a_footer_is_as_long_as_its_row_groups_need() {
         let mut program = program();
         program.row_groups = vec![program.row_groups[0].clone(); 250_000];
-        let footer = footer(&program, std::iter::empty()).unwrap();
+        let footer = footer(&program).unwrap();
         assert!(footer.len() > 8 << 20, "{} bytes", footer.len());
         assert!(footer.ends_with(b"PAR1"));
+    }
+
+    /// Shards of no rows have no row groups, and neither has the file they make.
+    #[test]
+    fn inputs_of_no_rows_make_a_file_of_none() {
+        use crate::program::PlanCursor;
+        use crate::tasks::page_copy::program::{decode_page_copy, encode_page_copy};
+        let mut program = program();
+        program.row_groups.clear();
+        let wire = encode_page_copy(&program).unwrap();
+        let decoded = decode_page_copy(&mut PlanCursor::new(&wire[6..])).unwrap();
+        let (file, asked) = run(&mut PageCopy::open(&decoded).unwrap(), |_| 0);
+        assert!(asked.is_empty());
+        let footer = &file[4..file.len() - 8];
+        let plan = wcol_parquet::plan_footer(footer, file.len() as u64).unwrap();
+        assert_eq!((plan.rows, plan.leaves.len()), (0, 1));
     }
 
     #[test]

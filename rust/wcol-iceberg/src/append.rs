@@ -8,6 +8,7 @@ use serde_json::{json, Map, Value as Json};
 
 use crate::avro::{for_each_record, Record as Read, Value};
 use crate::avro_write::{container, Record};
+use crate::room::{json_bytes, Room};
 use crate::table::{columns, Column};
 use crate::Error::{self, Malformed, Unsupported};
 
@@ -47,8 +48,9 @@ pub struct Head {
 pub struct Loaded(Json);
 
 impl Loaded {
-    /// The answer to a REST catalog's load-table request.
-    pub fn parse(response: &[u8]) -> Result<Self, Error> {
+    /// The answer to a REST catalog's load-table request, kept in `room`.
+    pub fn parse(response: &[u8], room: &mut Room) -> Result<Self, Error> {
+        *room = room.less(json_bytes(response))?;
         let mut answer: Json = serde_json::from_slice(response)
             .map_err(|_| Malformed("the catalog's answer is not JSON"))?;
         match answer.get_mut("metadata").map(Json::take) {
@@ -508,6 +510,22 @@ fn entry(record: &Read<'_>) -> Result<Entry, Error> {
     })
 }
 
+/// What `entry` takes while a list that has it is written: in a vector that grows by doubling,
+/// then as its record, in a buffer that does, and in the file made of that and its copy for
+/// the host.
+fn entry_bytes(entry: &Entry) -> u64 {
+    /// The most a record's numbers take.
+    const NUMBERS: usize = 160;
+    let length = |bytes: &Option<Vec<u8>>| bytes.as_ref().map_or(0, Vec::len);
+    let partitions = entry.partitions.iter().flatten();
+    let (summaries, bounds) = partitions.fold((0, 0), |(count, bytes), one| {
+        (count + 1, bytes + length(&one.lower) + length(&one.upper))
+    });
+    let held = entry.path.len() + length(&entry.key_metadata) + bounds;
+    let written = held + NUMBERS + summaries * NUMBERS / 4;
+    (2 * size_of::<Entry>() + 2 * summaries * size_of::<Partition>() + held + 4 * written) as u64
+}
+
 fn list_schema(format_version: u8) -> String {
     let summary = json!({"type": "record", "name": "r508", "fields": [
         required(509, "contains_null", json!("boolean")),
@@ -567,20 +585,22 @@ fn write_entry(records: &mut Record, entry: &Entry, format_version: u8) {
     }
 }
 
-/// The manifest list of snapshot `snapshot_id` on `head`, and, of a version 3 table, the rows
-/// it gives ids: the new manifest, then those of `base`, the head's own list, as they were.
+/// A manifest list, and, of a version 3 table, the rows its snapshot gives ids.
 pub struct ManifestList {
     pub file: Vec<u8>,
     /// The first id given, and how many were.
     pub row_ids: Option<(i64, i64)>,
 }
 
+/// The manifest list of snapshot `snapshot_id` on `head`: the new manifest, then those of
+/// `base`, the head's own list, as they were. It is made in `room`.
 pub fn manifest_list(
     target: &Target,
     head: &Head,
     snapshot_id: i64,
     added: &Added,
     base: Option<&[u8]>,
+    mut room: Room,
 ) -> Result<ManifestList, Error> {
     let sequence_number = head.sequence_number + 1;
     let mut entries = vec![Entry {
@@ -598,9 +618,11 @@ pub fn manifest_list(
     }];
     match (head.parent, base) {
         (None, None) => {}
-        (Some(_), Some(base)) => for_each_record(base, &listed::ALL, |record| {
-            entries.push(entry(record)?);
-            Ok(())
+        (Some(_), Some(base)) => for_each_record(base, &listed::ALL, &mut room, |record| {
+            let entry = entry(record)?;
+            let bytes = entry_bytes(&entry);
+            entries.push(entry);
+            Ok(bytes)
         })?,
         _ => return Err(Malformed("a head and its manifest list do not agree")),
     }

@@ -7,6 +7,7 @@
 import { createLimiter } from "../../../src/runtime/concurrency.ts";
 import { type IcebergName, type IcebergRead, type JobSource, type JobSourceLocation, readIcebergTable } from "../../../src/runtime/coordinator/plan-dispatch.ts";
 import { WcolError } from "../../../src/runtime/error-class.ts";
+import { concatBytes } from "../../../src/runtime/host/bytes.ts";
 import type { WcolStreamWasm } from "../../../src/runtime/host/wasm-stream.ts";
 import { sourceBucket } from "../node/node.ts";
 import { validateObjectKey } from "../r2.ts";
@@ -25,8 +26,12 @@ type R2Location = Extract<JobSourceLocation, { bucket: string }>;
 const CATALOG_TIMEOUT_MS = 15_000;
 /** Metadata files read at once. */
 const METADATA_READS = 16;
-/** Metadata one table may have, its deleted rows included: it is held in memory while its files are listed. */
-const METADATA_MAX_BYTES = 48 * 1024 * 1024;
+/**
+ * Metadata one table may have, its deleted rows included. While its files are listed this Worker,
+ * of 128 MB, holds it twice, here and in the planner's memory, beside what the planner makes of it
+ * (`Room::MAX_BYTES`, 40 MiB) and the list of files, up to 30 MiB.
+ */
+const METADATA_MAX_MIB = 16;
 
 /** The catalog this deployment calls `name`. A setting it cannot read fails the job, naming it. */
 export function icebergCatalog(env: Pick<GraphJobEnv, "WCOL_ICEBERG_CATALOGS">, name: string): IcebergCatalog {
@@ -72,13 +77,37 @@ export function catalogError(status: number, what: string): WcolError {
   return new WcolError(transient ? "retryable" : "bad_input", `the Iceberg catalog answered ${status} for ${what}`);
 }
 
+const METADATA_MAX_BYTES = METADATA_MAX_MIB * 1024 * 1024;
+
+function metadataTooLarge(): WcolError {
+  return new WcolError("refused", `an Iceberg table's metadata is more than ${METADATA_MAX_MIB} MiB; expiring old snapshots, rewriting manifests and compacting deletes make it smaller`);
+}
+
+/** `body`, whole: refused once it passes `METADATA_MAX_MIB`, as an answer need not say its size. */
+async function readMetadata(body: ReadableStream<Uint8Array>): Promise<Uint8Array> {
+  const reader = body.getReader();
+  const chunks: Uint8Array[] = [];
+  let held = 0;
+  for (;;) {
+    const next = await reader.read();
+    if (next.done) return concatBytes(chunks);
+    held += next.value.byteLength;
+    if (held > METADATA_MAX_BYTES) {
+      await reader.cancel().catch(() => undefined);
+      throw metadataTooLarge();
+    }
+    chunks.push(next.value);
+  }
+}
+
 /** The answer to a `GET`, read whole. */
 async function catalogGet(url: string, token: string, what: string): Promise<Uint8Array> {
   let response: Response;
   try {
     response = await catalogFetch(url, token);
-    if (response.ok) return new Uint8Array(await response.arrayBuffer());
+    if (response.ok) return response.body ? await readMetadata(response.body) : new Uint8Array();
   } catch (error) {
+    if (error instanceof WcolError) throw error;
     throw new WcolError("retryable", `the Iceberg catalog did not answer for ${what}: ${error instanceof Error ? error.message : String(error)}`);
   }
   await response.body?.cancel();
@@ -128,7 +157,7 @@ async function metadataLocation(table: CatalogTable): Promise<string> {
 }
 
 /**
- * A reader of files of `catalog`'s tables, whole or in part: at most `METADATA_MAX_BYTES` of
+ * A reader of files of `catalog`'s tables, whole or in part: at most `METADATA_MAX_MIB` of
  * them in all, and `METADATA_READS` at once.
  */
 export function metadataReader(env: GraphJobEnv, catalog: IcebergCatalog): (file: IcebergRead) => Promise<Uint8Array> {
@@ -143,7 +172,7 @@ export function metadataReader(env: GraphJobEnv, catalog: IcebergCatalog): (file
       held += range?.length ?? object.size ?? 0;
       if (held > METADATA_MAX_BYTES) {
         await object.body?.cancel();
-        throw new WcolError("refused", `an Iceberg table's metadata is more than ${METADATA_MAX_BYTES} bytes`);
+        throw metadataTooLarge();
       }
       return new Uint8Array(await object.arrayBuffer());
     });
@@ -178,7 +207,7 @@ export async function withIcebergFiles(
 ): Promise<{ sources: JobSourceLocation[]; tables: string[] }> {
   const found: JobSourceLocation[] = [];
   const tables: string[] = [];
-  // One at a time: each may hold METADATA_MAX_BYTES.
+  // One at a time: each may hold METADATA_MAX_MIB.
   for (const source of sources) {
     if (!("iceberg" in source)) {
       found.push(source);

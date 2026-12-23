@@ -47,7 +47,7 @@ fn long(name: &str) -> Leaf {
 }
 
 fn error(columns: &[Column], files: &[&Plan]) -> String {
-    as_table(columns, files).unwrap_err().to_string()
+    as_table(columns, files, &[]).unwrap_err().to_string()
 }
 
 #[test]
@@ -59,7 +59,7 @@ fn columns_are_found_by_id_whatever_their_name_and_place() {
         column(1, "b", ColumnType::Long),
         column(3, "a", ColumnType::Long),
     ];
-    let table = as_table(&columns, &[&old, &new]).unwrap();
+    let table = as_table(&columns, &[&old, &new], &[]).unwrap();
     for file in &table {
         assert_eq!(file.leaves, [long("b"), long("a")]);
         assert_eq!((file.rows, &file.row_groups[..]), (30, &[10, 20][..]));
@@ -89,7 +89,7 @@ fn a_column_no_file_has_yet_and_a_nested_one_are_the_tables() {
         column(5, "day", ColumnType::Date),
         column(6, "tags", ColumnType::Other),
     ];
-    let table = as_table(&columns, &[&file(vec![(Some(1), long("a"))])]).unwrap();
+    let table = as_table(&columns, &[&file(vec![(Some(1), long("a"))])], &[]).unwrap();
     assert_eq!(table[0].leaves[1].logical, Logical::Date);
     assert!(table[0].leaves[1].is_flat() && !table[0].leaves[2].is_flat());
 }
@@ -125,10 +125,28 @@ fn what_would_read_wrong_is_refused() {
         ..column(1, "a", ColumnType::Long)
     };
     assert!(error(std::slice::from_ref(&defaulted), &[&lacking]).contains("default"));
-    assert!(as_table(&[defaulted], &[&optional]).is_ok());
+    assert!(as_table(&[defaulted], &[&optional], &[]).is_ok());
     let must = Column {
         required: true,
         ..column(1, "a", ColumnType::Long)
     };
     assert!(error(&[must], &[&lacking]).contains("required column a"));
+}
+
+#[test]
+fn a_column_left_to_its_partition_is_refused() {
+    let whole = file(vec![(Some(1), long("a")), (Some(2), long("b"))]);
+    let lacks = file(vec![(Some(1), long("a"))]);
+    let columns = [
+        column(1, "a", ColumnType::Long),
+        column(2, "b", ColumnType::Long),
+    ];
+    let read = |partitioned: [Vec<i32>; 2]| as_table(&columns, &[&whole, &lacks], &partitioned);
+    let refused = read([vec![2], vec![2]]).unwrap_err();
+    assert_eq!(refused.class(), ErrorClass::Refused);
+    assert!(refused
+        .to_string()
+        .contains("column b, whose value a data file leaves to its partition"));
+    // The file that lacks it is of no such partition, or of the NULL one.
+    assert!(read([vec![2], Vec::new()]).is_ok());
 }

@@ -7,6 +7,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { gzipSync } from "node:zlib";
+import esbuild from "esbuild";
 import { benchmarks } from "./benchmarks.ts";
 import { docsPages } from "./docs.ts";
 import { home } from "./home.ts";
@@ -51,7 +52,7 @@ const engineBytes = fs
   .readdirSync(APP)
   .filter((file) => file.endsWith(".wasm"))
   .reduce((sum, file) => sum + gzipSync(fs.readFileSync(path.join(APP, file))).length, 0);
-write("index.html", page("/", "WCOL: SQL for Parquet files", home(run, grid, engineBytes)));
+write("index.html", page("/", "WCOL: SQL on Parquet, CSV and Iceberg", home(run, grid, engineBytes)));
 write("how-it-works/index.html", page("/how-it-works/", "How it works", howItWorks(fs.readFileSync(path.join(SITE, "query.svg"), "utf8"))));
 for (const { route, title, body } of walkthroughs(await record(fs.readFileSync(path.join(ROOT, SAMPLE))))) write(`${route.slice(1)}index.html`, page("/how-it-works/", title, body));
 write("benchmarks/index.html", page("/benchmarks/", "Benchmarks", benchmarks(run, grid)));
@@ -63,6 +64,7 @@ write("playground/index.html", playground(fs.readFileSync(path.join(APP, "index.
 fs.cpSync(path.join(ROOT, SAMPLE), path.join(DIST, "playground", SAMPLE));
 
 for (const file of ["site.css", "nav.css", "contents.css", "benchmarks.css", "docs.css", "walkthroughs.css", "walkthroughs.js", "theme.js", "copy.js", "contents.js"]) fs.copyFileSync(path.join(SITE, file), path.join(DIST, file));
+await esbuild.build({ entryPoints: [path.join(SITE, "run.ts")], outdir: DIST, bundle: true, format: "esm", target: "es2022", minify: true, logLevel: "warning" });
 for (const [file, to] of MOVED) {
   write(
     file,

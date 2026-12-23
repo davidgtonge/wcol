@@ -13,6 +13,9 @@ pub const FRAME_PARTIAL: u8 = 4;
 pub const FRAME_END: u8 = 5;
 /// Dictionary installed once per `(dict_scope, column)` before the batches that use it.
 pub const FRAME_DICTIONARY: u8 = 6;
+/// The end of a source that sent dictionaries, of a stream several share, which its header's partition names: the
+/// reader lets its dictionaries go. The stream's own `END` still follows.
+pub const FRAME_SOURCE_END: u8 = 7;
 
 /// A `DATA_BATCH` payload's prefix: kind, dict scope, chunk id, projection body length.
 pub const DATA_BATCH_PREFIX: usize = 13;

@@ -85,3 +85,11 @@ next-steps.md
 /archive/
 /cloudflare/celld/
 /scripts/create-publish-history.sh
+
+# The dbt adapter's macros and test models are SQL files, and its virtualenv stays out
+!dbt/**/*.sql
+dbt/.venv/
+
+# Python
+__pycache__/
+.pytest_cache/

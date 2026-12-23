@@ -127,6 +127,7 @@ Other programs can read them too. They are ordinary Parquet files.
 | The query | It writes |
 |---|---|
 | Picks rows and columns | A file for each scan |
+| Picks rows and columns from a `JOIN` | A file for each task that joins |
 | Has `GROUP BY` or an aggregate | One file. If WCOL expects a large result, a file for each reducer |
 | Has `ORDER BY` or `LIMIT` | One file |
 
@@ -237,7 +238,6 @@ In names, letters, digits and `- _ .` stay as they are, and other characters are
 
 - **Row groups.** A row group is a slice of rows that a reader can take on its own. From the command it has up to 122,880 rows, and ends earlier once it holds 16 MiB, or less under a small `--memory`. On Cloudflare it has up to 65,536, and ends earlier if a text column in it reaches 2 MiB. To set the rows yourself, use `--target-row-group-rows`, or `"targetRowGroupRows"` in `output`.
 - **Types.** Whole numbers, floats, booleans, text, dates and timestamps keep their types. Times of day, decimals, UUIDs and timestamps [in whole seconds](command.md#dates-kept-as-numbers) cannot be written yet. Such a query is refused.
+- **Dictionaries.** Where a column's values repeat enough, the command writes each distinct value once and a short number per row, which makes text columns much smaller. It does not with `--partition-by`. Cloudflare does so only for columns that the source file stores that way.
 - **Compression.** The command compresses with Snappy. Cloudflare does not compress, so its files are larger than those from other writers.
 - **Statistics.** A row group has the lowest and highest value of each column of whole numbers, booleans, dates or timestamps, so a reader can skip the row groups it does not need. Text and floats have none, and neither has a file that Cloudflare joins from several.
-
-A join cannot be written yet.

@@ -23,11 +23,6 @@ export class R2RangeSource {
     private readonly etag?: string,
   ) {}
 
-  /** Not loaded ahead: always null, so callers read through `read`. */
-  readIfLoaded(_offset: number, _length: number): null {
-    return null;
-  }
-
   async read(offset: number, length: number): Promise<Uint8Array> {
     if (length <= 0) return new Uint8Array(0);
     const obj = await this.bucket.get(this.key, {

@@ -30,7 +30,7 @@ pub enum Shape {
     },
     /// Rows whose windows all partition by the exchange's keys, at least one column: the scans
     /// send each row by its keys' hash ([`RowSend::Hash`](wcol_exec::tasks::scan::program::RowSend),
-    /// a rows [`Exchange`]) to the window task of its partition, each computing the windows
+    /// a hash exchange) to the window task of its partition, each computing the windows
     /// over the whole partitions it holds and, under a LIMIT, keeping its first `skip + fetch`
     /// rows; one root then sorts, limits, projects and sends them to `sink`, as
     /// [`Shape::Rows`]'s does. Native only.
@@ -53,31 +53,13 @@ pub enum Shape {
     },
     /// The scans combine, and send their partials to one finaliser.
     Gather(Merge),
-    /// The scans combine, and partition their partials through a partials [`Exchange`] over
+    /// The scans combine, and partition their partials through a hash exchange over
     /// at least two reducers (one reducer's aggregate is a gather), which a finaliser, or one
     /// for each partition's shard of an export, merges.
     Hash {
         partitioning: Partitioning,
         merge: Merge,
     },
-}
-
-impl Shape {
-    /// The hash exchange after the scans, if the shape has one: a partials exchange to an
-    /// aggregate's reducers, or a rows exchange to window tasks.
-    pub fn exchange(&self) -> Option<Exchange> {
-        let (partitioning, payload) = match self {
-            Self::Hash { partitioning, .. } => (partitioning, Payload::Partials),
-            Self::HashWindows { partitioning, .. } => (partitioning, Payload::Rows),
-            Self::Parts { .. } | Self::Rows { .. } | Self::RangeSort { .. } | Self::Gather(_) => {
-                return None
-            }
-        };
-        Some(Exchange {
-            partitioning: partitioning.clone(),
-            payload,
-        })
-    }
 }
 
 /// What a hash exchange partitions an aggregate's partials by.

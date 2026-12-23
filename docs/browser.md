@@ -2,7 +2,7 @@
 
 WCOL runs in a browser tab, so a page of yours can query a Parquet file without a server. To try that first, open the [playground](https://wcol.dev/playground/).
 
-There is no package to install yet. You build the files once, from a clone, with the tools that [build and test](../README.md#build-and-test) lists:
+There is no package to install yet. You build the files once, from a clone, with the tools that [build and test](../CONTRIBUTING.md#build-and-test) lists:
 
 ```sh
 git clone https://github.com/davidgtonge/wcol.git

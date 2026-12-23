@@ -11,7 +11,7 @@ use wcol_exec::tasks::finalise::json::{rows_json, ResultColumn};
 use wcol_exec::tasks::finalise::{encode_finalise_program, FinaliseInput, FinaliseProgram};
 use wcol_exec::tasks::join::{encode_join_program, JoinProgram};
 use wcol_exec::tasks::reduce::program::{HashReducerProgram, SpillTarget};
-use wcol_exec::tasks::scan::program::{encode_scan_program, ScanProgram};
+use wcol_exec::tasks::scan::program::{encode_scan_program, RowSend, ScanOutput, ScanProgram};
 use wcol_exec::transport::stream_pool::{MAX_STREAM_INPUT_PORTS, MAX_STREAM_OUTPUT_PORTS};
 
 /// One node isolate may attach at most this many ingress/egress streams (`createStreamPool`):
@@ -114,6 +114,20 @@ pub struct ExecutionTask {
     pub fetched_bytes: u64,
     /// A scan that takes units of work at run time: its queue on the coordinator.
     pub work: Option<TaskWork>,
+}
+
+impl ExecutionTask {
+    /// A task that reads its input edges alone: no source, and no work to take at run time.
+    fn fed_by_edges(id: u32, slot: SlotId, program: TaskProgram) -> Self {
+        Self {
+            id,
+            slot,
+            program,
+            request_count: 0,
+            fetched_bytes: 0,
+            work: None,
+        }
+    }
 }
 
 /// One scan's run-time work: the units planned for it, and the group (the object's source
@@ -247,6 +261,35 @@ pub fn write_json_at_root(
     Ok(())
 }
 
+/// Drop a root that would only pass its producers' rows on: each of them is then a sink, whose
+/// rows a host that reads several streams at once reads beside the others'.
+#[cfg(feature = "native")]
+pub fn write_rows_at_producers(exec: &mut ExecutionPlan) {
+    let ExecutionPlan::Graph {
+        tasks,
+        edges,
+        root_task_id,
+        ..
+    } = exec
+    else {
+        return;
+    };
+    let root = *root_task_id;
+    let idle = tasks.iter().any(|task| match &task.program {
+        TaskProgram::Finaliser(program) if task.id == root => {
+            program.input == FinaliseInput::Rows && program.steps.is_empty()
+        }
+        _ => false,
+    });
+    let producer = edges.iter().find(|edge| edge.to == root);
+    let Some(first) = producer.filter(|_| idle).map(|edge| edge.from) else {
+        return;
+    };
+    tasks.retain(|task| task.id != root);
+    edges.retain(|edge| edge.to != root);
+    *root_task_id = first;
+}
+
 /// The client JSON of a JSON job, from its root's bytes: as the root wrote it, or printed from
 /// its row frames (a root on a node, or the footer's row for a footer answer).
 pub fn result_json(
@@ -283,11 +326,19 @@ pub fn edge_transport(from: SlotId, to: SlotId, config: &PhysicalPlannerConfig) 
     }
 }
 
-/// Whether `program` is a finaliser that writes Parquet from merged groups or rows: not a hash
-/// shard export, which streams one reducer's groups (`FinaliseInput::Stream`).
+/// Whether `program` writes a Parquet file: a scan or a join of its own rows, or a finaliser of
+/// groups or rows.
 fn writes_parquet_file(program: &TaskProgram) -> bool {
-    matches!(program, TaskProgram::Finaliser(finaliser)
-        if finaliser.input != FinaliseInput::Stream && exports_parquet(&finaliser.steps))
+    let sends_parquet = |output: &ScanOutput| match output {
+        ScanOutput::Rows(rows) => matches!(rows.send, RowSend::Parquet { .. }),
+        _ => false,
+    };
+    match program {
+        TaskProgram::Scan(scan) => sends_parquet(&scan.output),
+        TaskProgram::Join(join) => sends_parquet(&join.output),
+        TaskProgram::Finaliser(finaliser) => exports_parquet(&finaliser.steps),
+        TaskProgram::Reducer(_) => false,
+    }
 }
 
 fn exports_parquet(steps: &[CoordinatorStep]) -> bool {
@@ -296,10 +347,10 @@ fn exports_parquet(steps: &[CoordinatorStep]) -> bool {
         .any(|step| matches!(step, CoordinatorStep::Parquet { .. }))
 }
 
-/// Tasks that each write one Parquet attempt object: every finaliser that writes Parquet and
-/// sends nothing on, as `run_native` finds its sinks. A gather's root is one; a range sort has
-/// one per range. A hash export's shard exports are not counted: the node uploads their parts
-/// tagged with their reducer's task id (`node/reducer.ts`).
+/// Tasks that each write one Parquet attempt object, ascending: every task that writes Parquet
+/// and sends nothing on, as `run_native` finds its sinks. A gather's root is one; a range sort
+/// has one per range, a hash export one per reducer, and an export of rows as they come one per
+/// scan or join task.
 pub fn parquet_export_shard_task_ids(tasks: &[ExecutionTask], edges: &[ExecutionEdge]) -> Vec<u32> {
     let mut ids: Vec<u32> = tasks
         .iter()

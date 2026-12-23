@@ -7,11 +7,11 @@ use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use wcol_data::catalog::Logical;
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
-use wcol_data::{FloatVec, IntVec, OwnedColumn, OwnedWcolBatch, RowBatchWcsIngress};
+use wcol_data::{FloatVec, IntVec, OwnedColumn, OwnedData, OwnedWcolBatch, RowBatchWcsIngress};
 use wcol_exec::tasks::finalise::json::{check_time_of_day, Print, ResultColumn};
 use wcol_plan::plan::job::{check_table_names, Job, PlannerHints};
 use wcol_plan::plan::job_plan::{answer_types, plan_rows, PlanRequest};
@@ -26,6 +26,13 @@ use crate::run_native::{run_until_stopped, Executor, Source, Threads};
 
 /// Rows of a scan's batches (`plan-dispatch.ts`), but for an export's ([`export::BATCH_ROWS`]).
 const BATCH_ROWS: u32 = 32_768;
+
+/// The most rows of a batch [`Query::rows`] gives, and bytes, where its memory allows them: a
+/// library that reads batches takes about as long for a small one as for a large one.
+const ANSWER_ROWS: usize = 65_536;
+const ANSWER_BYTES: u64 = 4 << 20;
+/// The most of its memory that all of an answer's batches take, as one part of so many.
+const ANSWER_PART: u64 = 8;
 
 /// A table a query reads.
 #[derive(Clone, Debug)]
@@ -71,12 +78,6 @@ pub struct Query {
     pub tables: Arc<Tables>,
     pub sql: String,
     pub limits: Limits,
-}
-
-/// What [`Query::rows`] gives: the columns, once and first, then the rows in order.
-pub enum Answer {
-    Columns(Vec<Column>),
-    Rows(Batch),
 }
 
 /// A column of an answer. Its type never depends on the rows ([`ResultType`]).
@@ -201,15 +202,17 @@ impl Query {
         run_export(&sources, &request, &job, executor, memory, to)
     }
 
-    /// Run it on `threads`, giving `to` the answer as it is made, from one thread at a time. The
-    /// run waits while `to` does, holding no more than its memory, and ends early, with an
-    /// error, once `stop` is set or `to` fails. As it may last, it ends with an error too if one
-    /// of its files was written to since it was opened.
-    pub fn rows(
+    /// Run it on `threads`. `begin` is given the answer's columns, once they are known, and what
+    /// it returns each batch of its rows as it is made: in order, from one thread at a time, if
+    /// the query orders them, else from several at once. A thread waits while its call does, the
+    /// run holding no more than its memory, and it ends early, with an error, once `stop` is set
+    /// or a call fails. As it may last, it ends with an error too if one of its files was written
+    /// to since it was opened.
+    pub fn rows<To: Fn(Batch) -> WcolResult<()> + Sync>(
         &self,
         threads: Threads,
         stop: &AtomicBool,
-        mut to: impl FnMut(Answer) -> WcolResult<()> + Send,
+        begin: impl FnOnce(Vec<Column>) -> WcolResult<To>,
     ) -> WcolResult<()> {
         let request = self.request(self.rows_job(0), BATCH_ROWS);
         let memory = self.limits.memory;
@@ -223,28 +226,35 @@ impl Query {
         })?;
         let last = last_graph(steps.last.as_ref().unwrap_or(&job))?;
         let types = answer_types(&request, last.columns)?;
-        to(Answer::Columns(named(last.columns, &types)))?;
-        let mut failed = None;
-        let mut rows = Some(Rows {
-            frames: RowBatchWcsIngress::new(),
+        let batch_bytes = answer_batch_bytes(memory, sinks(last.exec));
+        let answer = Reader {
+            batch_bytes: batch_bytes as usize,
+            to: begin(named(last.columns, &types))?,
             ids: last.columns.iter().map(|column| column.column).collect(),
             types: (types.into_iter().zip(last.columns))
                 .map(|(ty, column)| (ty, column.print))
                 .collect(),
-            to,
-            failed: &mut failed,
-        });
-        let mut root = || rows.take().expect("a graph has one root");
+            failed: OnceLock::new(),
+        };
+        let rows = || Rows {
+            frames: RowBatchWcsIngress::new(),
+            filling: None,
+            answer: &answer,
+        };
         let ran = match last.exec {
-            ExecutionPlan::Footer(frames) => root().take(frames),
+            ExecutionPlan::Footer(frames) => {
+                let mut rows = rows();
+                rows.take(frames).and_then(|()| rows.hand_over())
+            }
             graph => {
                 let sources: Vec<Source> = self.sources().chain(steps.tables.sources()).collect();
-                run_until_stopped(graph, &sources, threads, memory, stop, |_| root())
+                let memory = memory - 2 * batch_bytes * sinks(graph);
+                run_until_stopped(graph, &sources, threads, memory, stop, |_| rows())
                     .map(drop)
                     .map_err(WcolError::from)
             }
         };
-        match failed {
+        match answer.failed.into_inner() {
             Some(why) => Err(why),
             // First, as it is why what was read of such a file made no sense.
             None => self.tables.check_unwritten().and(ran),
@@ -280,43 +290,100 @@ fn named(columns: &[ResultColumn], types: &[ResultType]) -> Vec<Column> {
     columns.iter().zip(types).map(named).collect()
 }
 
-/// Where the root writes its row frames: each batch goes on as soon as its last byte is here.
-struct Rows<'a, To> {
-    frames: RowBatchWcsIngress,
+/// How many of `exec`'s tasks send their rows to its caller: those no other reads.
+fn sinks(exec: &ExecutionPlan) -> u64 {
+    match exec {
+        ExecutionPlan::Footer(_) => 1,
+        ExecutionPlan::Graph { tasks, edges, .. } => {
+            let unread = |id| edges.iter().all(|edge| edge.from != id);
+            tasks.iter().filter(|task| unread(task.id)).count() as u64
+        }
+    }
+}
+
+/// The most bytes of a batch, of an answer in `memory` that `sinks` make: each has one it fills
+/// and one that waits for the reader, within [`ANSWER_PART`] of the memory.
+fn answer_batch_bytes(memory: u64, sinks: u64) -> u64 {
+    ANSWER_BYTES.min(memory / (ANSWER_PART * 2 * sinks.max(1)))
+}
+
+/// Where a graph's sinks' rows go.
+struct Reader<To> {
+    /// The most bytes of a batch, unless one frame has more.
+    batch_bytes: usize,
+    to: To,
     /// The answer's columns, by the ids their rows carry. One may be there twice.
     ids: Vec<u32>,
     /// The type of each, and how its plan prints it.
     types: Vec<(ResultType, Print)>,
-    to: To,
-    /// Why it took no more, which the run's own error says only in words.
-    failed: &'a mut Option<WcolError>,
+    /// Why it first took no more, which the run's own error says only in words.
+    failed: OnceLock<WcolError>,
 }
 
-impl<To: FnMut(Answer) -> WcolResult<()>> Rows<'_, To> {
+/// Where a sink writes its row frames, which fill one batch after another.
+struct Rows<'a, To> {
+    frames: RowBatchWcsIngress,
+    filling: Option<OwnedWcolBatch>,
+    answer: &'a Reader<To>,
+}
+
+impl<To: Fn(Batch) -> WcolResult<()>> Rows<'_, To> {
     fn take(&mut self, frames: &[u8]) -> WcolResult<()> {
         self.frames.feed(frames)?;
-        for batch in self.frames.take_batches() {
-            let Batch { rows, columns } = in_order(batch, &self.ids)?;
-            let columns = (columns.into_iter().zip(&self.types))
-                .map(|(column, (ty, print))| typed(column, *ty, *print))
-                .collect::<WcolResult<_>>()?;
-            (self.to)(Answer::Rows(Batch { rows, columns }))?;
+        for frame in self.frames.take_batches() {
+            let fits = |filling: &OwnedWcolBatch| {
+                filling.row_count() + frame.row_count() <= ANSWER_ROWS
+                    && filling.plain_bytes() + frame.plain_bytes() <= self.answer.batch_bytes
+            };
+            if !self.filling.as_ref().is_some_and(fits) {
+                self.hand_over()?;
+            }
+            let filling = match &mut self.filling {
+                Some(filling) => filling,
+                None => {
+                    let row = (frame.plain_bytes() / frame.row_count().max(1)).max(1);
+                    let rows = ANSWER_ROWS.min(self.answer.batch_bytes / row);
+                    self.filling.insert(frame.with_room(rows)?)
+                }
+            };
+            filling.append(&frame)?;
         }
         Ok(())
     }
+
+    /// Give the reader the batch that was filling, if it has rows.
+    fn hand_over(&mut self) -> WcolResult<()> {
+        let Reader { to, ids, types, .. } = self.answer;
+        let Some(mut batch) = self.filling.take().filter(|batch| batch.row_count() > 0) else {
+            return Ok(());
+        };
+        batch.shrink();
+        let Batch { rows, columns } = in_order(batch, ids)?;
+        let columns = (columns.into_iter().zip(types))
+            .map(|(column, (ty, print))| typed(column, *ty, *print))
+            .collect::<WcolResult<_>>()?;
+        to(Batch { rows, columns })
+    }
+
+    /// Keep why it took no more, if it is the first to: the run's own error says it in words.
+    fn told(&self, done: WcolResult<()>) -> io::Result<()> {
+        done.map_err(|why| {
+            // Only the first is kept.
+            let _ = self.answer.failed.set(why.clone());
+            io::Error::other(why)
+        })
+    }
 }
 
-impl<To: FnMut(Answer) -> WcolResult<()>> io::Write for Rows<'_, To> {
+impl<To: Fn(Batch) -> WcolResult<()>> io::Write for Rows<'_, To> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.take(bytes).map_err(|why| {
-            *self.failed = Some(why.clone());
-            io::Error::other(why)
-        })?;
-        Ok(bytes.len())
+        let taken = self.take(bytes);
+        self.told(taken).map(|()| bytes.len())
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        Ok(())
+        let handed = self.hand_over();
+        self.told(handed)
     }
 }
 
@@ -324,47 +391,29 @@ impl<To: FnMut(Answer) -> WcolResult<()>> io::Write for Rows<'_, To> {
 /// NULL of no type to the plan, which holds an integer beside it as one.
 fn typed(column: OwnedColumn, ty: ResultType, print: Print) -> WcolResult<OwnedColumn> {
     let past = || WcolError::new(ErrorClass::Refused, PAST);
-    match (column, ty) {
-        (
-            OwnedColumn::I64 {
-                column,
-                values,
-                nulls,
-            },
-            ResultType::Float64,
-        ) => {
+    let data = match (&column.data, ty) {
+        (OwnedData::I64(values), ResultType::Float64) => {
             let values = values.view().iter().map(|value| value as f64);
-            Ok(OwnedColumn::F64 {
-                column,
-                values: FloatVec::F64(values.collect()),
-                nulls,
-            })
+            OwnedData::F64(FloatVec::F64(values.collect()))
         }
-        (
-            OwnedColumn::I64 {
-                column,
-                values,
-                nulls,
-            },
-            ResultType::Decimal { scale, .. },
-        ) if print == Print::Plain => {
+        (OwnedData::I64(values), ResultType::Decimal { scale, .. }) if print == Print::Plain => {
             let units = 10i64.checked_pow(scale.into()).ok_or_else(past)?;
             let scaled = |(value, valid): (i64, &u8)| match valid {
                 0 => Ok(0),
                 _ => value.checked_mul(units).ok_or_else(past),
             };
-            let values = values.view().iter().zip(&nulls).map(scaled);
-            Ok(OwnedColumn::I64 {
-                column,
-                values: IntVec::I64(values.collect::<WcolResult<_>>()?),
-                nulls,
-            })
+            let values = values.view().iter().zip(&column.nulls).map(scaled);
+            OwnedData::I64(IntVec::I64(values.collect::<WcolResult<_>>()?))
         }
-        (OwnedColumn::F64 { nulls, .. }, ResultType::Decimal { .. }) if has_value(&nulls) => {
-            Err(past())
+        (OwnedData::F64(_), ResultType::Decimal { .. }) if has_value(&column.nulls) => {
+            return Err(past())
         }
-        (column, _) => check(&column, ty, print).map(|()| column),
-    }
+        _ => {
+            check(&column, ty, print)?;
+            return Ok(column);
+        }
+    };
+    Ok(OwnedColumn { data, ..column })
 }
 
 /// Why a DECIMAL that JSON prints as the double nearest it is no typed value.
@@ -379,28 +428,23 @@ fn has_value(nulls: &[u8]) -> bool {
 /// time outside the day, as the JSON does, and, of a type that is not what the plan prints, any
 /// but NULL.
 fn check(column: &OwnedColumn, ty: ResultType, print: Print) -> WcolResult<()> {
-    let (OwnedColumn::I64 { nulls, .. }
-    | OwnedColumn::F64 { nulls, .. }
-    | OwnedColumn::Utf8 { nulls, .. }
-    | OwnedColumn::DictId { nulls, .. }) = column;
-    if ty.print() != print && has_value(nulls) {
+    if ty.print() != print && has_value(&column.nulls) {
         return Err(format!("a column of {ty:?} has values that print as {print:?}").into());
     }
-    let (ResultType::Time { unit, .. }, OwnedColumn::I64 { values, .. }) = (ty, column) else {
+    let (ResultType::Time { unit, .. }, OwnedData::I64(values)) = (ty, &column.data) else {
         return Ok(());
     };
-    (values.view().iter().zip(nulls))
+    (values.view().iter().zip(&column.nulls))
         .filter(|(_, valid)| **valid != 0)
         .try_for_each(|(value, _)| check_time_of_day(value, unit))
 }
 
-/// `batch`'s columns in the order of `ids`, with their dictionaries' entries in place.
-fn in_order(mut batch: OwnedWcolBatch, ids: &[u32]) -> WcolResult<Batch> {
+/// `batch`'s columns in the order of `ids`.
+fn in_order(batch: OwnedWcolBatch, ids: &[u32]) -> WcolResult<Batch> {
     let rows = batch.row_count();
-    batch.expand_dicts(ids)?;
     let mut held = batch.into_columns();
     let columns = ids.iter().enumerate().map(|(at, id)| {
-        let found = held.iter().position(|column| column.column() == *id);
+        let found = held.iter().position(|column| column.column == *id);
         let found = found.ok_or_else(|| format!("the rows have no column {id}"))?;
         Ok(match ids[at + 1..].contains(id) {
             true => held[found].clone(),

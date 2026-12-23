@@ -18,6 +18,15 @@ pub enum Bounds {
 /// Bounds of columns, by field id.
 pub type Ranges = Vec<(i32, Bounds)>;
 
+/// What `ranges` take.
+pub(crate) fn range_bytes(ranges: &Ranges) -> u64 {
+    let texts = ranges.iter().map(|(_, bounds)| match bounds {
+        Bounds::Int(..) => 0,
+        Bounds::Text(least, greatest) => least.capacity() + greatest.capacity(),
+    });
+    (ranges.capacity() * size_of::<(i32, Bounds)>() + texts.sum::<usize>()) as u64
+}
+
 /// A partition spec: how a table's files were partitioned when they were written.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Spec {
@@ -124,6 +133,15 @@ impl Spec {
             Some((column.id, bounds))
         });
         bounds.collect()
+    }
+
+    /// The columns whose one value in a file `partition`, the file's, holds: NULLs aside.
+    pub(crate) fn columns_held(&self, partition: &Record<'_>) -> Vec<i32> {
+        (self.fields.iter())
+            .filter(|field| field.transform == Transform::Identity)
+            .filter(|field| partition.get(field.id).is_some())
+            .map(|field| field.source)
+            .collect()
     }
 
     /// The bounds that `partition`, a file's, gives each of `ranged`'s columns.

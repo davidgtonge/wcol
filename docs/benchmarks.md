@@ -1,6 +1,6 @@
 # Benchmark notes
 
-The [README](../README.md#performance) summarizes a recent run. This page records earlier
+[The website](https://wcol.dev/benchmarks/) summarizes a recent run. This page records earlier
 measurements, including their methods and per-query results. See [CI](ci.md#full-hits) for the
 current benchmark command and [workflow runs](https://github.com/davidgtonge/wcol/actions/workflows/bench.yml)
 for newer measurements.

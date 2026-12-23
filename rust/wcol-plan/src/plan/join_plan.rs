@@ -19,10 +19,10 @@ use crate::plan::query_dispatch::{
 use crate::plan::result::result_columns;
 use crate::plan::scans::scan_output;
 use crate::plan::sql_parser::{
-    break_ties_at_limit, plan_lowered_join, Column, JoinKind as Kind, JoinOn, Query, Reads,
-    SelectItem,
+    break_ties_at_limit, plan_lowered_join, Column, JoinKind as Kind, JoinOn, OutputItem, Query,
+    Reads, SelectItem,
 };
-use crate::plan::subquery::{Sources, StepColumns};
+use crate::plan::subquery::{SourceTable, Sources, StepColumns};
 use crate::plan::table_files::TableFiles;
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_exec::program::compute::{ColumnExpr, Computed};
@@ -33,149 +33,195 @@ use wcol_exec::tasks::scan::program::{
 };
 use wcol_predicate::{CmpOp, Literal, Predicate};
 
-/// The graph of `query`, a JOIN of two of `sources`' tables, whose result columns
-/// `written` names; its downstream's physical plan; and its result columns.
-pub(crate) fn plan_join(
+/// A JOIN of two of a job's tables, planned but for where it runs and what takes its rows.
+pub(crate) struct PlannedJoin<'s> {
+    kind: Kind,
+    pub read: [&'s SourceTable; 2],
+    tables: [Table<'s>; 2],
+    /// The columns the whole query computes, those of its sides' keys too.
+    computed: Vec<Computed>,
+    split: Split,
+    /// Its result columns, as its SQL names them.
+    pub output: Vec<OutputItem>,
+}
+
+/// `query`, a JOIN of two of `sources`' tables, whose result columns `written` names.
+pub(crate) fn plan_join<'s>(
     query: Query<'_>,
     written: &[SelectItem<'_>],
-    sources: &Sources,
-    batch_rows: u32,
-    config: &PhysicalPlannerConfig,
-) -> WcolResult<(ExecutionPlan, WcolPhysicalPlan, StepColumns)> {
+    sources: &'s Sources,
+) -> WcolResult<PlannedJoin<'s>> {
     let Reads::Join(join) = &query.from else {
         return Err("a join's plan of a query of one table".into());
     };
     let (kind, sides) = (join.kind, join.sides);
-    let places = [sources.read(sides[0].0 .0)?, sources.read(sides[1].0 .0)?];
-    let [left, right] = places.clone().map(|places| sources.files(places));
+    let read = [sources.table(sides[0].0 .0)?, sources.table(sides[1].0 .0)?];
     let tables = [
-        Table::new(sides[0].0 .0, left)?,
-        Table::new(sides[1].0 .0, right)?,
+        Table::new(sides[0].0 .0, read[0].files())?,
+        Table::new(sides[1].0 .0, read[1].files())?,
     ];
     let leaves = [tables[0].files.leaves()?, tables[1].files.leaves()?];
-    let columns: Vec<Column<'_>> = (sides.iter().zip(leaves))
-        .flat_map(|((table, name), leaves)| {
+    let columns: Vec<Column<'_>> = (sides.iter().zip(read).zip(leaves))
+        .flat_map(|(((_, name), table), leaves)| {
             let named = |column| Column {
                 side: Some(name.0),
                 ..column
             };
-            leaf_columns(leaves, sources.numbers(table.0))
-                .into_iter()
-                .map(named)
+            leaf_columns(leaves, table.numbers()).into_iter().map(named)
         })
         .collect();
     let (logical, output, on) = plan_lowered_join(query, written, &columns).map_err(sql_error)?;
     let logical = break_ties_at_limit(logical, &output).map_err(sql_error)?;
-    let widths = tables.each_ref().map(|table| table.catalog.len() as u32);
-    let split = split(&logical, &on, kind, widths, sides.map(|(table, _)| table.0))?;
+    let split = split(
+        &logical,
+        &on,
+        kind,
+        catalog_widths(&tables),
+        sides.map(|(table, _)| table.0),
+    )?;
     for (side, table) in split.sides.iter().zip(&tables) {
         crate::plan::column_types::check_read(&side.plan.columns, &table.files)?;
     }
-    let bytes = [0, 1].map(|at| sent_bytes(&tables[at].files, &split.sides[at].plan));
-    let rows = tables.each_ref().map(|table| table.files.rows());
-    // The join holds its build side's rows: the smaller side of an INNER or a FULL JOIN, which
-    // treat both alike, else the right, whose rows match or not, while the left's are kept
-    // either way.
-    let build = match kind {
-        Kind::Inner | Kind::Full => usize::from(bytes[1] < bytes[0]),
-        Kind::Left | Kind::Semi | Kind::Anti => 1,
-    };
-    let probe = 1 - build;
-    let tasks = join_task_count(bytes[build], rows[probe], &config.hash_aggregate);
+    Ok(PlannedJoin {
+        kind,
+        read,
+        tables,
+        computed: logical.computed,
+        split,
+        output,
+    })
+}
 
-    let mut catalog = [&tables[0].catalog[..], &tables[1].catalog[..]].concat();
-    let (left, right) = catalog.split_at_mut(widths[0] as usize);
-    for (padded, columns) in kind.pads().into_iter().zip([left, right]) {
-        for column in columns.iter_mut().filter(|_| padded) {
-            column.max_def = column.max_def.max(1);
-            column.null_free = false;
-        }
-    }
-    catalog.push(row_id_catalog_column());
-    for column in &logical.computed {
-        let entry = computed_catalog_column(column, &catalog)?;
-        catalog.push(entry);
-    }
-    // Each again, as a side that computes it for its key sends it ([`Joining::sent`]).
-    catalog.extend_from_within(catalog.len() - logical.computed.len()..);
-    let metadata = joined_metadata(&tables, widths);
-    let joined = &split.joined;
-    let (shape, group_bytes) = join_shape(joined, &metadata, tasks as usize, rows[probe], config)?;
-    let plan = ScanPlan {
-        shape,
-        scans: Default::default(),
-        columns: joined.columns.clone(),
-        filter: joined.filter.clone(),
-        computed: joined.computed.clone(),
-        estimated_group_bytes: group_bytes,
-    };
-    let result = result_columns(&WcolPhysicalPlan::Scans(plan.clone()), &output)?;
-    let lent: Vec<u32> = (joined.columns.iter().copied())
-        .chain(joined.computed.iter().map(|column| column.id))
-        .collect();
-    let stage = scan_output(
-        &plan.shape,
-        &lent,
-        &joined.computed,
-        &catalog,
-        COMBINER_BYTES,
-    )?;
-    let producers = (0..tasks)
-        .map(|task| producer(task, batch_rows, &catalog, joined, stage.clone()))
-        .collect();
-    let exec = shape_graph(&plan, producers, config, &result)?;
-
-    // Each side's scans, which share the memory of a table's scans.
-    let mut side_scans = [Vec::new(), Vec::new()];
-    for at in [build, probe] {
-        let config = PhysicalPlannerConfig {
-            max_nodes: config.max_nodes.min(MAX_SIDE_SCANS),
-            scans_memory: config.scans_memory.map(|memory| memory / 2),
-            parquet: None,
-            partition_columns: Vec::new(),
-            ..config.clone()
+impl PlannedJoin<'_> {
+    /// Its graph, its downstream's physical plan, and its result columns.
+    pub(crate) fn place(
+        &self,
+        batch_rows: u32,
+        config: &PhysicalPlannerConfig,
+    ) -> WcolResult<(ExecutionPlan, WcolPhysicalPlan, StepColumns)> {
+        let Self {
+            kind,
+            read,
+            tables,
+            computed,
+            split,
+            output,
+        } = self;
+        let kind = *kind;
+        let widths = catalog_widths(tables);
+        let bytes = [0, 1].map(|at| sent_bytes(&tables[at].files, &split.sides[at].plan));
+        let rows = tables.each_ref().map(|table| table.files.rows());
+        // The join holds its build side's rows: the smaller side of an INNER or a FULL JOIN, which
+        // treat both alike, else the right, whose rows match or not, while the left's are kept
+        // either way.
+        let build = match kind {
+            Kind::Inner | Kind::Full => usize::from(bytes[1] < bytes[0]),
+            Kind::Left | Kind::Semi | Kind::Anti => 1,
         };
-        let side = &split.sides[at];
-        let planned = lower_rows(&side.plan, &tables[at], config.max_nodes, &config)?;
-        let mut programs = node_programs(&planned, &tables[at], batch_rows, &config)?;
-        for program in &mut programs {
-            let sent = side
-                .plan
-                .project()
-                .ok_or("a join side's scan sends its columns")?;
-            sent_by_key(program, sent, &side.hashed, tasks, places[at].start, at)?;
+        let probe = 1 - build;
+        let tasks = join_task_count(bytes[build], rows[probe], &config.hash_aggregate);
+
+        let mut catalog = [&tables[0].catalog[..], &tables[1].catalog[..]].concat();
+        let (left, right) = catalog.split_at_mut(widths[0] as usize);
+        for (padded, columns) in kind.pads().into_iter().zip([left, right]) {
+            for column in columns.iter_mut().filter(|_| padded) {
+                column.max_def = column.max_def.max(1);
+                column.null_free = false;
+            }
         }
-        side_scans[usize::from(at == probe)] = programs;
+        catalog.push(row_id_catalog_column());
+        for column in computed {
+            let entry = computed_catalog_column(column, &catalog)?;
+            catalog.push(entry);
+        }
+        // Each again, as a side that computes it for its key sends it ([`Joining::sent`]).
+        catalog.extend_from_within(catalog.len() - computed.len()..);
+        let metadata = joined_metadata(tables, widths);
+        let joined = &split.joined;
+        let (shape, group_bytes) =
+            join_shape(joined, &metadata, tasks as usize, rows[probe], config)?;
+        let plan = ScanPlan {
+            shape,
+            scans: Default::default(),
+            columns: joined.columns.clone(),
+            filter: joined.filter.clone(),
+            computed: joined.computed.clone(),
+            estimated_group_bytes: group_bytes,
+        };
+        let result = result_columns(&WcolPhysicalPlan::Scans(plan.clone()), output)?;
+        let lent: Vec<u32> = (joined.columns.iter().copied())
+            .chain(joined.computed.iter().map(|column| column.id))
+            .collect();
+        let stage = scan_output(
+            &plan.shape,
+            &lent,
+            &joined.computed,
+            &catalog,
+            COMBINER_BYTES,
+        )?;
+        let producers = (0..tasks)
+            .map(|task| producer(task, batch_rows, &catalog, joined, stage.clone()))
+            .collect();
+        let exec = shape_graph(&plan, producers, config, &result)?;
+
+        // Each side's scans, which share the memory of a table's scans.
+        let mut side_scans = [Vec::new(), Vec::new()];
+        for at in [build, probe] {
+            let config = PhysicalPlannerConfig {
+                max_nodes: config.max_nodes.min(MAX_SIDE_SCANS),
+                scans_memory: config.scans_memory.map(|memory| memory / 2),
+                parquet: None,
+                partition_columns: Vec::new(),
+                ..config.clone()
+            };
+            let side = &split.sides[at];
+            let planned = lower_rows(&side.plan, &tables[at], config.max_nodes, &config)?;
+            let mut programs = node_programs(&planned, &tables[at], batch_rows, &config)?;
+            for program in &mut programs {
+                let sent = side
+                    .plan
+                    .project()
+                    .ok_or("a join side's scan sends its columns")?;
+                let start = read[at].places().start;
+                sent_by_key(program, sent, &side.hashed, tasks, start, at)?;
+            }
+            side_scans[usize::from(at == probe)] = programs;
+        }
+        let ports = side_scans.each_ref().map(|scans| scans.len() as u32);
+        let join = |scan: ScanProgram| JoinProgram {
+            kind: match kind {
+                Kind::Inner => JoinKind::Inner,
+                Kind::Left => JoinKind::Left,
+                Kind::Full => JoinKind::Full,
+                Kind::Semi => JoinKind::Semi,
+                Kind::Anti => JoinKind::Anti,
+            },
+            build_ports: ports[0],
+            probe_ports: ports[1],
+            sides: [build, probe].map(|at| split.sides[at].renamed.clone()),
+            keys: (split.keys.iter())
+                .map(|key| KeyPair {
+                    build: key.sent[build],
+                    probe: key.sent[probe],
+                    null_safe: key.null_safe,
+                })
+                .collect(),
+            residual: split.residual.clone(),
+            batch_rows: scan.batch_rows,
+            catalog: scan.catalog,
+            computed: scan.computed,
+            filter: scan.filter,
+            output: scan.output,
+        };
+        let exec = build_join_graph(exec, side_scans, join, config)?;
+        let columns = StepColumns::new(result, output);
+        Ok((exec, WcolPhysicalPlan::Scans(plan), columns))
     }
-    let ports = side_scans.each_ref().map(|scans| scans.len() as u32);
-    let join = |scan: ScanProgram| JoinProgram {
-        kind: match kind {
-            Kind::Inner => JoinKind::Inner,
-            Kind::Left => JoinKind::Left,
-            Kind::Full => JoinKind::Full,
-            Kind::Semi => JoinKind::Semi,
-            Kind::Anti => JoinKind::Anti,
-        },
-        build_ports: ports[0],
-        probe_ports: ports[1],
-        sides: [build, probe].map(|at| split.sides[at].renamed.clone()),
-        keys: (split.keys.iter())
-            .map(|key| KeyPair {
-                build: key.sent[build],
-                probe: key.sent[probe],
-                null_safe: key.null_safe,
-            })
-            .collect(),
-        residual: split.residual.clone(),
-        batch_rows: scan.batch_rows,
-        catalog: scan.catalog,
-        computed: scan.computed,
-        filter: scan.filter,
-        output: scan.output,
-    };
-    let exec = build_join_graph(exec, side_scans, join, config)?;
-    let columns = StepColumns::new(result, &output);
-    Ok((exec, WcolPhysicalPlan::Scans(plan), columns))
+}
+
+/// How many columns each side's table has.
+fn catalog_widths(tables: &[Table<'_>; 2]) -> [u32; 2] {
+    tables.each_ref().map(|table| table.catalog.len() as u32)
 }
 
 /// A JOIN's plan split where it runs.

@@ -7,7 +7,7 @@ use std::sync::Arc;
 use serde_json::Value;
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_iceberg::{
-    manifests, vector_rows, Bounds, Column, Deletes, Error, Ranges, Table, TableFiles,
+    manifests, vector_rows, Bounds, Column, Deletes, Error, Ranges, Room, Table, TableFiles,
 };
 use wcol_parquet::footer_plan::Plan;
 use wcol_predicate::Predicate;
@@ -23,9 +23,9 @@ use crate::plan::sql_parser::{
 };
 use crate::plan::TableFile;
 
-/// The deleted rows a table may have: the coordinator holds them all, and plans each scan with
-/// those of the row groups it reads.
-const MAX_DELETED_ROWS: u64 = 4 << 20;
+/// What a deleted row takes until the host has them all: its number, in a list that grows by
+/// doubling, then its text, which is copied into the table's and the host's.
+const DELETED_ROW_BYTES: u64 = 32;
 
 /// What a table's metadata, as far as it was read, says to do.
 #[derive(Debug, PartialEq)]
@@ -56,6 +56,9 @@ pub struct IcebergTable {
     /// The deleted rows of each data file, by their index in it, ascending. Empty when the
     /// table has none.
     pub deleted: Vec<Vec<u64>>,
+    /// The columns of each data file, by field id, whose value its partition holds. Empty when no
+    /// file has one.
+    pub partitioned: Vec<Vec<i32>>,
 }
 
 /// The table whose metadata file, then manifest list, then manifests, then files of deleted
@@ -65,7 +68,8 @@ pub fn read_table(name: &str, sql: Option<&str>, read: &[&[u8]]) -> WcolResult<T
     let Some((metadata, read)) = read.split_first() else {
         return Err("no table metadata".into());
     };
-    let table = Table::parse(metadata).map_err(classed)?;
+    let mut room = Room::WHOLE;
+    let table = Table::parse(metadata, &mut room).map_err(classed)?;
     let Some(list) = &table.manifest_list else {
         return Ok(whole(&table.schema, TableFiles::default(), &[]));
     };
@@ -89,7 +93,7 @@ pub fn read_table(name: &str, sql: Option<&str>, read: &[&[u8]]) -> WcolResult<T
                 .iter()
                 .all(|filter| no_row_can_pass(filter, &ruled_out))
     };
-    let mut named = manifests(&table, named, &tested).map_err(classed)?;
+    let mut named = manifests(&table, named, &tested, &mut room).map_err(classed)?;
     named.retain(|manifest| manifest.deletes || may_hold_rows(&manifest.ranges));
     if read.is_empty() && !named.is_empty() {
         let manifests = named.into_iter().map(|manifest| all_of(manifest.path));
@@ -100,22 +104,15 @@ pub fn read_table(name: &str, sql: Option<&str>, read: &[&[u8]]) -> WcolResult<T
     };
     let mut files = TableFiles::default();
     for (manifest, bytes) in named.iter().zip(manifests) {
-        (files.read(&table, manifest, bytes, &tested)).map_err(classed)?;
+        (files.read(&table, manifest, bytes, &tested, &mut room)).map_err(classed)?;
         files.data.retain(|file| may_hold_rows(&file.ranges));
     }
     // Of files skipped, and of files gone: writers leave their deletes behind.
     let data = &files.data;
     (files.deletes).retain(|deletes| data.iter().any(|file| deletes.applies(file)));
     let records = files.deletes.iter().map(|deletes| deletes.records);
-    if records.fold(0, u64::saturating_add) > MAX_DELETED_ROWS {
-        return Err(WcolError::new(
-            ErrorClass::Refused,
-            format!(
-                "WCOL cannot read this Iceberg table: it has more than {MAX_DELETED_ROWS} deleted \
-                 rows, which compacting it removes"
-            ),
-        ));
-    }
+    let rows = records.fold(0, u64::saturating_add);
+    let room = (room.less(rows.saturating_mul(DELETED_ROW_BYTES))).map_err(classed)?;
     if read.is_empty() && !files.deletes.is_empty() {
         let deletes = files.deletes.into_iter().map(|file| MetadataFile {
             path: file.path,
@@ -129,7 +126,7 @@ pub fn read_table(name: &str, sql: Option<&str>, read: &[&[u8]]) -> WcolResult<T
     if read.len() != files.deletes.len() {
         return Err("a table's deleted rows were not all read".into());
     }
-    let deleted = deleted_rows(&files, read)?;
+    let deleted = deleted_rows(&files, read, room)?;
     Ok(whole(&table.schema, files, &deleted))
 }
 
@@ -202,8 +199,8 @@ fn all_of(path: String) -> MetadataFile {
 }
 
 /// The rows of each of `files`' data files that its delete files, whose bytes are `read`,
-/// delete: ascending, each once.
-fn deleted_rows(files: &TableFiles, read: &[&[u8]]) -> WcolResult<Vec<Vec<u64>>> {
+/// delete: ascending, each once. Reading a file takes from `room`.
+fn deleted_rows(files: &TableFiles, read: &[&[u8]], room: Room) -> WcolResult<Vec<Vec<u64>>> {
     let mut deleted = vec![Vec::new(); files.data.len()];
     for (deletes, bytes) in files.deletes.iter().zip(read) {
         let applied: Vec<bool> = (files.data.iter())
@@ -222,7 +219,7 @@ fn deleted_rows(files: &TableFiles, read: &[&[u8]]) -> WcolResult<Vec<Vec<u64>>>
                     .filter(|(_, (_, applied))| **applied)
                     .map(|(at, (file, _))| (file.path.as_bytes(), at))
                     .collect();
-                position_rows(bytes, deletes.records, &paths, &mut deleted)
+                position_rows(bytes, deletes.records, &paths, room, &mut deleted)
                     .map_err(|err| err.context(format!("deleted rows of {}", deletes.path)))?;
             }
         }
@@ -238,6 +235,10 @@ fn whole(schema: &Value, files: TableFiles, deleted: &[Vec<u64>]) -> TableRead {
     let mut table = serde_json::json!({ "schema": schema, "files": files.data.len() });
     if deleted.iter().any(|rows| !rows.is_empty()) {
         table["deleted"] = deleted.iter().map(|rows| gaps(rows)).collect();
+    }
+    if files.data.iter().any(|file| !file.partitioned.is_empty()) {
+        let partitioned = files.data.iter().map(|file| file.partitioned.as_slice());
+        table["partitioned"] = partitioned.collect();
     }
     TableRead::Whole {
         table: table.to_string(),
@@ -270,7 +271,7 @@ fn rows_of_gaps(text: &str) -> Option<Vec<u64>> {
 impl IcebergTable {
     /// The table of `text`, which [`read_table`] gave.
     pub fn parse(text: &[u8]) -> WcolResult<Self> {
-        let table: Value = serde_json::from_slice(text).map_err(|_| "a table is not JSON")?;
+        let mut table: Value = serde_json::from_slice(text).map_err(|_| "a table is not JSON")?;
         let deleted = match table.get("deleted") {
             None => Some(Vec::new()),
             Some(deleted) => deleted.as_array().and_then(|files| {
@@ -285,8 +286,17 @@ impl IcebergTable {
         if !deleted.is_empty() && deleted.len() as u64 != files {
             return Err("an Iceberg table's deleted rows are not of its files".into());
         }
+        let partitioned: Vec<Vec<i32>> = match table.get_mut("partitioned") {
+            None => Vec::new(),
+            Some(files) => serde_json::from_value(files.take())
+                .map_err(|_| "a table's partitioned columns are not its planner's")?,
+        };
+        if !partitioned.is_empty() && partitioned.len() as u64 != files {
+            return Err("an Iceberg table's partitioned columns are not of its files".into());
+        }
         Ok(Self {
             files: files as usize,
+            partitioned,
             columns: wcol_iceberg::columns(&table["schema"]).map_err(classed)?,
             deleted,
         })
@@ -306,7 +316,7 @@ impl IcebergTable {
         let footers: Option<Vec<_>> = files.iter().map(TableFile::footer).collect();
         let footers = footers.ok_or("an Iceberg table's data file is not Parquet")?;
         let deleted = self.deleted.iter().map(Vec::as_slice);
-        as_table(&self.columns, &footers)?
+        as_table(&self.columns, &footers, &self.partitioned)?
             .into_iter()
             .zip(deleted.chain(std::iter::repeat(&[][..])))
             .map(|(file, rows)| Ok(TableFile::Parquet(Arc::new(with_deleted(file, rows)?))))

@@ -30,7 +30,6 @@ import { runScanStreamPool } from "./run-scan-stream-pool.ts";
 import { runStreamPool } from "./run-stream-pool.ts";
 import { createScanEdges, type ScanEdges } from "./scan-edges.ts";
 import { startTaskExport, type Sink } from "./task-export.ts";
-import { createReducerIngressSession } from "./scan-edge-session.ts";
 import { createSharedBytePool } from "./shared-byte-pool.ts";
 import type { SourceReadAt } from "./stream-pool.ts";
 import type { PoolWasm } from "./wasm-stream.ts";
@@ -260,9 +259,7 @@ export function createInProcessRemote(options: InProcessOptions): InProcessRemot
     const ready = preparedTask(task.taskId);
     try {
       const wasm = await instanceFor(task.slot);
-      const session = createReducerIngressSession({ jobId: "in-process", executionAttempt: 1, expectedScans: inputs });
-      session.readyToAccept();
-      const latch = createPoolInputLatch();
+      const latch = createPoolInputLatch(inputs);
       const out = outputFor(task, output, wasm);
       const running = runStreamPool({
         wasm,
@@ -279,29 +276,22 @@ export function createInProcessRemote(options: InProcessOptions): InProcessRemot
           await out.end();
         },
         async (error: unknown) => {
-          session.abort(error);
+          // A pool that never opened leaves the streams accepted for it to be cancelled here.
+          latch.abort(error);
           await out.fail(error);
           throw error;
         },
       );
       running.catch(() => undefined);
       const handle: PreparedTask = {
-        accept: async (input, stream) => {
-          session.acceptScanEdge(input, stream);
-          latch.attachInput(input, stream);
-        },
-        completeInput: async (input) => {
-          session.completeScan(input);
-          latch.sealInput(input);
-        },
+        accept: async (input, stream) => latch.accept(input, stream),
+        completeInput: async (input) => latch.complete(input),
         seal: async () => {
-          session.seal();
-          for (let input = 0; input < inputs; input++) latch.sealInput(input);
+          latch.seal();
           await running;
           return out.result();
         },
         abort: async (error) => {
-          session.abort(error);
           latch.abort(error);
           await out.fail(error);
           await running.catch(() => undefined);

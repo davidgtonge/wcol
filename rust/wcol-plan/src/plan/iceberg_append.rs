@@ -11,7 +11,7 @@ use wcol_exec::tasks::finalise::coordinator::ExportColumn;
 use wcol_iceberg::append::{
     commit_request, manifest, manifest_list, Added, FileColumn, Loaded, NewFile, Snapshot, Target,
 };
-use wcol_iceberg::{Column, ColumnType};
+use wcol_iceberg::{Column, ColumnType, Room};
 use wcol_parquet::footer_plan::{plan_footer, Plan};
 use wcol_parquet::physical_type::{BOOLEAN, BYTE_ARRAY, DOUBLE, FLOAT, INT32, INT64};
 
@@ -266,12 +266,15 @@ pub fn append_wire(input: &[u8]) -> WcolResult<Vec<u8>> {
     let step: Value = serde_json::from_slice(step).map_err(|_| "an append step is not JSON")?;
     let (answer, file) = match step["op"].as_str() {
         Some("target") => {
-            let loaded = loaded(rest.first())?;
+            let loaded = loaded(rest.first(), &mut Room::WHOLE.clone())?;
             let target = loaded.target().map_err(classed)?;
             (json!({ "target": target.to_json() }), Vec::new())
         }
         Some("manifest") => manifest_step(&step, rest)?,
-        Some("head") => (head_step(&step, &loaded(rest.first())?)?, Vec::new()),
+        Some("head") => {
+            let loaded = loaded(rest.first(), &mut Room::WHOLE.clone())?;
+            (head_step(&step, &loaded)?, Vec::new())
+        }
         Some("commit") => commit_step(&step, rest)?,
         _ => return Err("an unknown append step".into()),
     };
@@ -280,8 +283,8 @@ pub fn append_wire(input: &[u8]) -> WcolResult<Vec<u8>> {
     Ok([&length.to_le_bytes()[..], answer.as_bytes(), &file].concat())
 }
 
-fn loaded(response: Option<&&[u8]>) -> WcolResult<Loaded> {
-    Loaded::parse(response.ok_or("no answer of the catalog's")?).map_err(classed)
+fn loaded(response: Option<&&[u8]>, room: &mut Room) -> WcolResult<Loaded> {
+    Loaded::parse(response.ok_or("no answer of the catalog's")?, room).map_err(classed)
 }
 
 fn text<'a>(json: &'a Value, key: &str) -> WcolResult<&'a str> {
@@ -358,7 +361,8 @@ fn commit_step(step: &Value, rest: &[&[u8]]) -> WcolResult<(Value, Vec<u8>)> {
     let [response, base] = rest else {
         return Err("a commit takes the catalog's answer and the manifest list".into());
     };
-    let loaded = loaded(Some(response))?;
+    let mut room = Room::WHOLE;
+    let loaded = loaded(Some(response), &mut room)?;
     let target = Target::parse(&step["target"]).map_err(classed)?;
     unchanged(&target, &loaded)?;
     let head = loaded.head().map_err(classed)?;
@@ -372,7 +376,7 @@ fn commit_step(step: &Value, rest: &[&[u8]]) -> WcolResult<(Value, Vec<u8>)> {
     };
     let id = snapshot_id(step)?;
     let base = Some(*base).filter(|base| !base.is_empty());
-    let list = manifest_list(&target, &head, id, &added, base).map_err(classed)?;
+    let list = manifest_list(&target, &head, id, &added, base, room).map_err(classed)?;
     let now_ms = i64::try_from(number(step, "nowMs")?).map_err(|_| "a time past 63 bits")?;
     let snapshot = Snapshot {
         id,

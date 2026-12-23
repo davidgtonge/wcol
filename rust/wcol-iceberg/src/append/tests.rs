@@ -26,7 +26,7 @@ fn metadata(format_version: u8) -> Json {
 
 fn loaded(metadata: &Json) -> Loaded {
     let answer = json!({"metadata-location": "s3://lake/m.json", "metadata": metadata});
-    Loaded::parse(answer.to_string().as_bytes()).unwrap()
+    Loaded::parse(answer.to_string().as_bytes(), &mut Room::WHOLE.clone()).unwrap()
 }
 
 fn file(name: &str, records: u64) -> NewFile {
@@ -61,7 +61,7 @@ fn append(
         records: files.iter().map(|file| file.records).sum(),
         bytes: files.iter().map(|file| file.length).sum(),
     };
-    let list = manifest_list(&target, &head, id, &added, base).unwrap();
+    let list = manifest_list(&target, &head, id, &added, base, Room::WHOLE).unwrap();
     let request: Json = serde_json::from_str(&commit_request(
         &target,
         &head,
@@ -123,12 +123,13 @@ fn a_second_append_keeps_the_first_and_counts_on_from_it() {
         }
 
         // Read back with this crate's own reader.
-        let read = Table::parse(table.to_string().as_bytes()).unwrap();
-        let named = manifests(&read, &list_2, &[]).unwrap();
+        let room = &mut Room::WHOLE.clone();
+        let read = Table::parse(table.to_string().as_bytes(), room).unwrap();
+        let named = manifests(&read, &list_2, &[], room).unwrap();
         let mut files = TableFiles::default();
         for (of, bytes) in named.iter().zip([&manifest_2, &manifest_1]) {
             assert_eq!(of.length, bytes.len() as u64);
-            files.read(&read, of, bytes, &[]).unwrap();
+            files.read(&read, of, bytes, &[], room).unwrap();
         }
         let read: Vec<_> = files
             .data
@@ -161,6 +162,24 @@ fn tables_an_append_does_not_keep_are_refused() {
         |t| t["properties"]["encryption.key-id"] = "k".into(),
         "encrypted",
     );
+}
+
+#[test]
+fn metadata_past_a_tables_memory_is_refused() {
+    // An empty list of a few bytes stands for one of room for 4 values.
+    let lists = vec!["[]"; 400_000].join(",");
+    let answer = format!(r#"{{"metadata": {{"snapshots": [{lists}]}}}}"#);
+    let error = Loaded::parse(answer.as_bytes(), &mut Room::WHOLE.clone()).unwrap_err();
+    assert!(error.to_string().contains("40 MiB of memory"), "{error}");
+
+    let mut table = metadata(2);
+    let (_, list, _) = append(&mut table, 1, &[file("a", 10)], None);
+    let (loaded, added) = (loaded(&table), Added::default());
+    let (target, head) = (loaded.target().unwrap(), loaded.head().unwrap());
+    let within = |room| manifest_list(&target, &head, 2, &added, Some(&list), room).map(|_| ());
+    assert_eq!(within(Room::WHOLE), Ok(()));
+    let error = within(Room::WHOLE.less(Room::MAX_BYTES - 64).unwrap()).unwrap_err();
+    assert!(error.to_string().contains("40 MiB of memory"), "{error}");
 }
 
 #[test]

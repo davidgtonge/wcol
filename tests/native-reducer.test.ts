@@ -13,15 +13,17 @@ import { DuckDBInstance } from "@duckdb/node-api";
 import type { ExecutionPlan } from "../src/runtime/coordinator/execution-graph.ts";
 import { planJob, readParquetFooter, resultJson } from "../src/runtime/coordinator/plan-dispatch.ts";
 import { bySlot, rootBytes, runGraph, type GraphRemote, type PreparedTask } from "../src/runtime/coordinator/run-graph.ts";
-import { claimingReadAt, localWork } from "../src/runtime/coordinator/unit-claims.ts";
+import { localWork } from "../src/runtime/coordinator/unit-claims.ts";
 import { createInProcessRemote } from "../src/runtime/host/in-process.ts";
-import { runScanStreamPool } from "../src/runtime/host/run-scan-stream-pool.ts";
 import { instantiateCoordinatorWasm, instantiateNodeWasm, slotWasm } from "../src/runtime/host/wasm-node.ts";
+import { createEdgeScans } from "./helpers/edge-scans.ts";
+import { reducerBin } from "./helpers/in-process-cluster.ts";
 import { createMemoryR2SpillBucket } from "./helpers/memory-r2-spill-bucket.ts";
+import { fileRangeReader } from "./helpers/streams.ts";
 
 const root = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");
-const reducerBin = path.join(root, "rust/target/debug/wcol-reducer-server");
 const parquet = path.join(root, "data/hits_subset_500k.parquet");
+const readAt = fileRangeReader(parquet);
 const SQL = "SELECT UserID, COUNT(*) AS c FROM hits GROUP BY UserID ORDER BY c DESC, UserID LIMIT 10";
 
 type Graph = Extract<ExecutionPlan, { kind: "graph" }>;
@@ -69,13 +71,6 @@ function checkedOutput(base: string, statuses: string[]): ReadableStream<Uint8Ar
 
 describe("native hash reducers", { skip: (!fs.existsSync(reducerBin) && "build wcol-reducer-server first") || (!fs.existsSync(parquet) && "hits subset missing") }, () => {
   it("answer a spilling GROUP BY like the Wasm reducers do", { timeout: 120_000 }, async () => {
-    const fd = fs.openSync(parquet, "r");
-    const readAt = async (offset: number, length: number) => {
-      const out = new Uint8Array(length);
-      fs.readSync(fd, out, 0, length, offset);
-      return out;
-    };
-    const node = await instantiateNodeWasm();
     const coordinator = await instantiateCoordinatorWasm();
     const size = fs.statSync(parquet).size;
     const planned = planJob(coordinator, {
@@ -100,18 +95,7 @@ describe("native hash reducers", { skip: (!fs.existsSync(reducerBin) && "build w
     const spillRoot = fs.mkdtempSync(path.join(os.tmpdir(), "wcol-native-spill-"));
     const children: ChildProcess[] = [];
     const statuses: string[] = [];
-    // Scans start while reducers are still being prepared: each waits for its reducer.
-    const ready = new Map<number, { promise: Promise<PreparedTask>; resolve: (r: PreparedTask) => void }>();
-    const reducerFor = (taskId: number) => {
-      let entry = ready.get(taskId);
-      if (!entry) {
-        let resolve!: (r: PreparedTask) => void;
-        const promise = new Promise<PreparedTask>((done) => (resolve = done));
-        entry = { promise, resolve };
-        ready.set(taskId, entry);
-      }
-      return entry;
-    };
+    const scans = createEdgeScans({ wasm: await instantiateNodeWasm(), readAt, nextUnit });
     let port = 20_000 + Math.floor(Math.random() * 20_000);
 
     const reducers: GraphRemote = {
@@ -146,28 +130,10 @@ describe("native hash reducers", { skip: (!fs.existsSync(reducerBin) && "build w
           // A failed reducer fails its output stream, and with it the finalizer.
           failure: Promise.resolve(null),
         };
-        reducerFor(task.taskId).resolve(reducer);
+        scans.ready(task.taskId, reducer);
         return reducer;
       },
-      runScan: async (task, scanIndex, output) => {
-        if (output.kind !== "edges") throw new Error("a hash scan sends edges");
-        const destinations = output.destinations;
-        const opened: number[] = [];
-        const edges: Promise<void>[] = [];
-        await runScanStreamPool({
-          wasm: node,
-          program: task.program,
-          partitionCount: Math.max(...destinations.map((d) => d.partition)) + 1,
-          readAt: claimingReadAt((_source, offset, length) => readAt(Number(offset), length), () => nextUnit(task.taskId)),
-          onPartitionStream: (partition, body) => {
-            const dest = destinations.find((d) => d.partition === partition)!;
-            opened.push(partition);
-            edges.push(reducerFor(dest.taskId).promise.then((reducer) => reducer.accept(scanIndex, body)));
-          },
-        });
-        await Promise.all(edges);
-        return { kind: "edges", openedPartitions: opened, sentBytes: 0, invokedSlots: [task.slot] };
-      },
+      runScan: scans.runScan,
     };
 
     try {
@@ -190,7 +156,6 @@ describe("native hash reducers", { skip: (!fs.existsSync(reducerBin) && "build w
       assert.equal(statuses.filter((status) => /spilledBytes=[1-9]/.test(status)).length, 2, statuses.join("\n"));
     } finally {
       for (const child of children) child.kill();
-      fs.closeSync(fd);
       fs.rmSync(spillRoot, { recursive: true, force: true });
     }
   });

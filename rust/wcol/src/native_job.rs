@@ -1,16 +1,16 @@
 //! A job of rows on the native host (`docs/native-host.md` stage 3): its hints ask for a native
 //! plan, so edges between slots move between threads; its graphs run through `run_native`, each
 //! step's before the next is planned from its rows or the table it wrote ([`StepTables`]); and
-//! its answer is the JSON a caller gets. The bench and the `wcol` command share it, and a
-//! host that answers many jobs keeps its files' parsed footers in a
-//! [`FooterCache`](crate::footer_cache::FooterCache). A job whose answer is Parquet files runs
-//! its steps here too, and its last graph in [`export`](crate::export).
+//! its answer is the JSON a caller gets. The bench and the `wcol` command share it. A job
+//! whose answer is Parquet files runs its steps here too, and its last graph in
+//! [`export`](crate::export).
 
 use std::fs::File;
 use std::io::{self, Write};
 use std::path::Path;
 use std::sync::Arc;
 
+use compact_parquet_thrift::parquet::scan_footer;
 use wcol_data::catalog::Logical;
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_exec::tasks::finalise::json::{rows_json, ResultColumn};
@@ -230,6 +230,26 @@ pub fn footer(file: &File) -> Result<Arc<Plan>, String> {
     let (n, bytes) = footer_bytes(file).map_err(|err| err.to_string())?;
     let plan = plan_footer(&bytes, n).map_err(|err| format!("{err:?}"))?;
     Ok(Arc::new(plan))
+}
+
+/// What a Parquet file's footer counts.
+pub(crate) struct FooterCounts {
+    pub rows: u64,
+    pub chunks: u64,
+    /// The footer's own bytes.
+    pub bytes: u64,
+}
+
+/// What the footer of `file` counts, without its plan, which takes several times its bytes.
+pub(crate) fn footer_counts(file: &File) -> WcolResult<FooterCounts> {
+    let (_, bytes) = footer_bytes(file)?;
+    let footer = scan_footer(&bytes, |_| Ok(())).map_err(|err| format!("footer: {err}"))?;
+    let rows = footer.num_rows.and_then(|rows| u64::try_from(rows).ok());
+    Ok(FooterCounts {
+        rows: rows.ok_or("a footer without its rows")?,
+        chunks: footer.columns,
+        bytes: bytes.len() as u64,
+    })
 }
 
 /// A Parquet file's size and footer bytes, read from its tail.

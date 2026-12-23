@@ -2,7 +2,7 @@
 //! backed by one bounded egress buffer per logical output port.
 
 use crate::program::stream_program::{
-    plan_operator, OP_FINALISE, OP_HASH_REDUCER, OP_PAGE_COMPACT, OP_SCAN,
+    plan_operator, OP_FINALISE, OP_HASH_REDUCER, OP_JOIN, OP_PAGE_COMPACT, OP_SCAN,
 };
 use crate::program::types::CLAIM_TICKETS;
 use crate::tasks::finalise::{
@@ -320,104 +320,75 @@ impl StreamPoolSession {
     ) -> WcolResult<Self> {
         Self::validate_counts(input_ports, output_ports)?;
         let (op, mut body) = plan_operator(program)?;
-        if op == OP_HASH_REDUCER {
-            if output_ports == 0 {
-                return Err(WcolError::from("the reducer needs an output port"));
+        let driver = match op {
+            OP_HASH_REDUCER => {
+                if output_ports == 0 {
+                    return Err(WcolError::from("the reducer needs an output port"));
+                }
+                Driver::Reduce(Box::new(ReduceTask::open(
+                    &mut body,
+                    input_ports,
+                    budget_share,
+                    output_bytes as usize,
+                    parts,
+                )?))
             }
-            let reducer = ReduceTask::open(
-                &mut body,
-                input_ports,
-                budget_share,
-                output_bytes as usize,
-                parts,
-            )?;
-            return Self::open(
-                input_ports,
-                output_ports,
-                input_bytes,
-                output_bytes,
-                Driver::Reduce(Box::new(reducer)),
-            );
-        }
-        if op == OP_FINALISE {
-            if output_ports == 0 {
-                return Err(WcolError::from("a finaliser needs an output port"));
+            OP_FINALISE => {
+                if output_ports == 0 {
+                    return Err(WcolError::from("a finaliser needs an output port"));
+                }
+                Driver::Finalise(Box::new(FinaliseTask::open(
+                    &decode_finalise_program(program)?,
+                    input_ports,
+                    budget_share,
+                    output_bytes as usize,
+                    parts,
+                )?))
             }
-            let finaliser = FinaliseTask::open(
-                &decode_finalise_program(program)?,
-                input_ports,
-                budget_share,
-                output_bytes as usize,
-                parts,
-            )?;
-            return Self::open(
-                input_ports,
-                output_ports,
-                input_bytes,
-                output_bytes,
-                Driver::Finalise(Box::new(finaliser)),
-            );
-        }
-        if op == OP_SCAN {
-            let program = decode_scan_program(&mut body)?;
-            let task = ScanTask::open(&program, output_bytes as usize)?;
-            if task.ports() > output_ports {
+            OP_SCAN => {
+                let program = decode_scan_program(&mut body)?;
+                let task = ScanTask::open(&program, output_bytes as usize)?;
+                if task.ports() > output_ports {
+                    return Err(WcolError::from(format!(
+                        "the scan writes {} ports but the pool has {output_ports} output ports",
+                        task.ports()
+                    )));
+                }
+                Driver::Scan(Reading::new(task))
+            }
+            OP_JOIN => {
+                let program = decode_join_program(&mut body)?;
+                if program.input_ports() != input_ports {
+                    return Err(WcolError::from(format!(
+                        "the join reads {} ports but the pool has {input_ports} input ports",
+                        program.input_ports()
+                    )));
+                }
+                let task = JoinTask::open(&program, output_bytes as usize, parts)?;
+                if task.ports() > output_ports {
+                    return Err(WcolError::from(format!(
+                        "the join writes {} ports but the pool has {output_ports} output ports",
+                        task.ports()
+                    )));
+                }
+                Driver::Join(Box::new(Joining {
+                    task,
+                    finished: false,
+                }))
+            }
+            OP_PAGE_COMPACT => {
+                if output_ports == 0 {
+                    return Err(WcolError::from("a page copy needs an output port"));
+                }
+                Driver::PageCopy(Reading::new(PageCopy::open(&decode_page_copy(&mut body)?)?))
+            }
+            _ => {
                 return Err(WcolError::from(format!(
-                    "the scan writes {} ports but the pool has {output_ports} output ports",
-                    task.ports()
-                )));
+                    "the stream pool runs no opcode {op}"
+                )))
             }
-            return Self::open(
-                input_ports,
-                output_ports,
-                input_bytes,
-                output_bytes,
-                Driver::Scan(Reading::new(task)),
-            );
-        }
-        if op == crate::program::stream_program::OP_JOIN {
-            let program = decode_join_program(&mut body)?;
-            if program.input_ports() != input_ports {
-                return Err(WcolError::from(format!(
-                    "the join reads {} ports but the pool has {input_ports} input ports",
-                    program.input_ports()
-                )));
-            }
-            let task = JoinTask::open(&program, output_bytes as usize, parts)?;
-            if task.ports() > output_ports {
-                return Err(WcolError::from(format!(
-                    "the join writes {} ports but the pool has {output_ports} output ports",
-                    task.ports()
-                )));
-            }
-            let joining = Joining {
-                task,
-                finished: false,
-            };
-            return Self::open(
-                input_ports,
-                output_ports,
-                input_bytes,
-                output_bytes,
-                Driver::Join(Box::new(joining)),
-            );
-        }
-        if op == OP_PAGE_COMPACT {
-            if output_ports == 0 {
-                return Err(WcolError::from("a page copy needs an output port"));
-            }
-            let copy = PageCopy::open(&decode_page_copy(&mut body)?).map_err(WcolError::from)?;
-            return Self::open(
-                input_ports,
-                output_ports,
-                input_bytes,
-                output_bytes,
-                Driver::PageCopy(Reading::new(copy)),
-            );
-        }
-        Err(WcolError::from(format!(
-            "the stream pool runs no opcode {op}"
-        )))
+        };
+        Self::open(input_ports, output_ports, input_bytes, output_bytes, driver)
     }
 
     fn open(

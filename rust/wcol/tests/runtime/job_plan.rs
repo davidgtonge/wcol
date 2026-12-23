@@ -31,7 +31,9 @@ use wcol_exec::transport::stream_pool::{
 };
 use wcol_parquet::{plan_footer, Plan};
 use wcol_plan::plan::execution_graph::{result_json, EdgeTransport};
-use wcol_plan::plan::job_plan::{job_sources, plan_job, plan_next, JobPlan, PlanRequest};
+use wcol_plan::plan::job_plan::{
+    job_sources, plan_job, plan_next, plan_rows, JobPlan, PlanRequest,
+};
 use wcol_plan::plan::{
     concat_program_from_footers, ExecutionPlan, ExecutionTask, RootOutputKind, TableFile,
     TaskProgram,
@@ -83,6 +85,51 @@ fn scan_sends(exec: &ExecutionPlan) -> Vec<wcol_exec::tasks::scan::program::RowS
             ScanOutput::Combine(_) => panic!("a scan combines"),
         })
         .collect()
+}
+
+/// The graph whose sinks give the rows of `sql` over the hits sample.
+fn rows_graph(sql: &str) -> ExecutionPlan {
+    use wcol::native_job::{json_job as native_job, NativeTable};
+    use wcol_plan::plan::job::PlannerHints;
+
+    let request = PlanRequest {
+        max_nodes: 2,
+        batch_rows: 1024,
+        job: native_job(&[NativeTable::one("t")], sql, 0, PlannerHints::native(None)),
+        files: vec![TableFile::Parquet(footer(&hits_subset()))],
+        iceberg: Vec::new(),
+        append: None,
+        min_bytes_per_node: None,
+        hash_reducers: None,
+    };
+    let JobPlan::Json { exec, .. } = plan_rows(&request, &[]).unwrap() else {
+        panic!("one graph gives the rows");
+    };
+    exec
+}
+
+/// Rows whose scans send just the columns asked for, whatever their order, need no root: each
+/// scan is a sink, for its host to read beside the others. What takes every scan's rows
+/// together has a root.
+#[test]
+fn rows_in_no_order_have_no_root() {
+    for sql in [
+        "SELECT UserID, EventTime, RegionID FROM t",
+        "SELECT UserID, UserID AS u, EventTime FROM t WHERE RegionID = 229",
+    ] {
+        let ExecutionPlan::Graph { tasks, edges, .. } = rows_graph(sql) else {
+            panic!("{sql}: a metadata answer");
+        };
+        assert_eq!((tasks.len(), edges.len()), (2, 0), "{sql}");
+        let scan = |task: &ExecutionTask| matches!(task.program, TaskProgram::Scan(_));
+        assert!(tasks.iter().all(scan), "{sql}");
+    }
+    let sorted = root_steps(&rows_graph("SELECT UserID FROM t ORDER BY EventTime"));
+    let projects = |step: &CoordinatorStep| matches!(step, CoordinatorStep::Project(_));
+    assert!(sorted.iter().any(projects), "{sorted:?}");
+    let limited = root_steps(&rows_graph("SELECT UserID FROM t LIMIT 5"));
+    let limits = |step: &CoordinatorStep| matches!(step, CoordinatorStep::Limit { .. });
+    assert!(limited.iter().any(limits), "{limited:?}");
 }
 
 /// How many of `exec`'s tasks run a scan program.
@@ -646,7 +693,7 @@ fn create_model_plans_its_select_as_a_row_graph() {
 #[cfg(feature = "kmeans")]
 #[test]
 fn resident_graph_retains_rows_and_resumes_through_the_stream_pool() {
-    use wcol_exec::kernels::kmeans::{wire, IterativeKernel, KMeansConfig, KMeansKernel};
+    use wcol_exec::kernels::kmeans::{standardize, wire, KMeansConfig, KMeansKernel};
     use wcol_exec::transport::stream_pool::{StreamPoolSession, STEP_RESIDENT_READY};
     let file = fixture();
     let body = r#"{"sources":{"t":{"key":"http://x/t.parquet"}},"sql":"CREATE MODEL m OPTIONS (model_type='kmeans', num_clusters=2) AS SELECT d, p FROM t WHERE d > 0"}"#;
@@ -704,7 +751,7 @@ fn resident_graph_retains_rows_and_resumes_through_the_stream_pool() {
         },
     };
     let state = kernel
-        .seeded_centroids(&moments.standardize(&sample).unwrap(), 42)
+        .seeded_centroids(&standardize(&sample, &means, &scales), 42)
         .unwrap();
     pool.resident_command(1, &wire::encode_kmeans_normalization(&means, &scales))
         .unwrap();
@@ -1734,9 +1781,8 @@ fn range_scans_send_each_row_to_one_range() {
 }
 
 /// The tasks that write a single-file export's shards are its Parquet sinks: a gather's
-/// root or a range sort's range workers, never a hash reducer, which sends on. A hash
-/// export finds none: the node tags a shard export's parts with its reducer's id, not the
-/// shard export task's (`node/reducer.ts`), so a concat over them would miss the parts.
+/// root, a range sort's range workers or a hash export's shard exports, never a hash reducer,
+/// which sends on.
 #[test]
 fn shard_writers_are_the_parquet_sinks() {
     use wcol_plan::plan::execution_graph::parquet_export_shard_task_ids;
@@ -1745,7 +1791,7 @@ fn shard_writers_are_the_parquet_sinks() {
     let group = "SELECT d, COUNT(*) AS c FROM t GROUP BY d";
     for (sql, hints, nodes, writers) in [
         (group, "", 3, 1),
-        (group, r#","hashReducers":2"#, 3, 0),
+        (group, r#","hashReducers":2"#, 3, 2),
         ("SELECT d, p FROM t ORDER BY p, d", "", 2, 2),
         ("SELECT d, p FROM t ORDER BY p, d", "", 3, 2),
     ] {
@@ -1777,9 +1823,6 @@ fn shard_writers_are_the_parquet_sinks() {
             );
             let task = tasks.iter().find(|task| task.id == *id).unwrap();
             assert!(!is_reducer(task), "{sql}: a reducer writes");
-        }
-        if writers == 0 {
-            continue;
         }
         if writers == 1 {
             assert_eq!(shards, [*root_task_id], "{sql}: the gather's root");
@@ -3527,6 +3570,36 @@ const FILES_QUERIES: [&str; 6] = [
     "SELECT * FROM t WHERE Title <> '' ORDER BY EventTime, WatchID LIMIT 5",
 ];
 
+/// A large file beside three small ones answers as the whole file does, whether its scans read it
+/// alone or the small files too.
+#[test]
+fn a_large_file_beside_a_few_small_ones_answers_as_one_file() {
+    let whole = hits_subset();
+    let kept = |rows: &str| {
+        let sql = format!("SELECT * FROM t WHERE {rows}");
+        let (_, mut parts) = export_sized(&whole, Some(&sql), 1, u64::MAX);
+        assert_eq!(parts.len(), 1);
+        parts.remove(0)
+    };
+    let parts = [
+        "RegionID = 2",
+        "RegionID NOT IN (2, 3, 4)",
+        "RegionID = 3",
+        "RegionID = 4",
+    ]
+    .map(kept);
+    let files: Vec<_> = (parts.iter())
+        .map(|part| (part.as_slice(), footer(part)))
+        .collect();
+    for sql in FILES_QUERIES {
+        let expected = files_answer(&[(&whole, footer(&whole))], sql, 1);
+        for nodes in [4, 5] {
+            let answer = files_answer(&files, sql, nodes);
+            assert!(same_answer(&answer, &expected, true), "{sql} on {nodes}");
+        }
+    }
+}
+
 /// A table split into files answers as the whole file does, whether each file gets a scan or a
 /// scan reads several.
 #[test]
@@ -3954,6 +4027,8 @@ mod iceberg {
     #[test]
     fn an_iceberg_table_is_read_without_the_partitions_a_filter_rules_out() {
         let (whole, all, _) = iceberg_fixture("partitioned/metadata.json", None);
+        let read = IcebergTable::parse(whole.as_bytes()).unwrap();
+        assert_eq!(read.partitioned, vec![vec![3]; all.len()]);
         assert_eq!(all.len(), 6);
         let cases = [
             ("country = 'DE'", 3),

@@ -11,6 +11,7 @@ wcol-parquet = { path = "../wcol-parquet", default-features = false }
 wcol-data = { path = "../wcol-data" }
 wcol-exec = { path = "../wcol-exec", features = ["coordinator", "native"] }
 wcol-plan = { path = "../wcol-plan", features = ["native"] }
+compact-parquet-thrift = "0.4.0"
 serde_json = "1"
 # The process's CPU time and resident peak (`getrusage`), and the machine's memory.
 libc = "0.2"
@@ -27,7 +28,6 @@ simdutf8 = { version = "0.1.5", optional = true }
 [dev-dependencies]
 # The scan-split example reads its combiner stats.
 wcol-aggregate = { path = "../wcol-aggregate" }
-compact-parquet-thrift = "0.4.0"
 serde = { version = "1", features = ["derive"] }
 # Tests read answers back exactly: WCOL writes a double in all its digits, and serde_json's
 # default parser overflows on f64::MAX's 309.
@@ -54,8 +54,6 @@ arrow = [
     "dep:arrow-schema",
     "dep:simdutf8",
 ]
-# Portable SIMD in scanner v2. Requires nightly-2026-05-01.
-simd = ["wcol-exec/simd"]
 # `CREATE MODEL`'s k-means, which the native binaries leave out; the tests turn it on.
 kmeans = ["wcol-exec/kmeans", "wcol-plan/kmeans"]
 # Iceberg tables in a job, which no native host reads yet; the tests turn it on.
@@ -131,6 +129,11 @@ path = "tests/runtime/job_plan.rs"
 [[test]]
 name = "limit_ties"
 path = "tests/runtime/limit_ties.rs"
+
+[[test]]
+name = "iceberg"
+path = "tests/runtime/iceberg.rs"
+required-features = ["native"]
 
 [[test]]
 name = "csv"

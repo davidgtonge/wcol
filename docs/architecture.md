@@ -12,7 +12,7 @@ WCOL runs a SQL query over Parquet in R2 as a graph of tasks spread over Durable
 | Container reducers | `WcolReducer` DO and container, `rust/wcol-reducer-server` | A hash reducer with the instance's memory and local-disk spill, for large group state |
 | R2 | one bucket, bound as `OUTPUT` | Source Parquet, spill runs, async results, Parquet output and manifests |
 
-The node Wasm has no planner, so it stays small. The coordinator Wasm can scan too: a job of one scan runs it there. The build script (`scripts/build-split-wasm.mjs`) fails if the default node Wasm grows past 1,912,000 bytes or 690,000 gzipped, or exports a planner symbol.
+The node Wasm has no planner, so it stays small. The coordinator Wasm can scan too: a job of one scan runs it there. The build script (`scripts/build-split-wasm.mjs`) fails if the default node Wasm grows past 1,960,000 bytes or 740,000 gzipped, or exports a planner symbol.
 
 ## A query, end to end
 
@@ -27,7 +27,7 @@ The node Wasm has no planner, so it stays small. The coordinator Wasm can scan t
    - **Hash windows.** Scans send each row by a hash of the columns all the query's windows partition by, to one of several window tasks, and one root sorts and limits what they compute. Native only.
    - **Parts.** An unordered Parquet export: each scan writes its own part.
    - **Range sort.** A sorted Parquet export on several nodes: scans split their rows by key range, and each range's worker sorts and writes its slice.
-5. The coordinator runs the graph. Scans claim row groups at run time. The planner deals each scan a queue of units by cost, heaviest first, and every claim hands out the front of the fullest queue in the scan's group (its own on a tie). Heavy units start early on whichever scan has room, and the last units handed out are the lightest, so a slow scan finishes on light work. Only scans of one same file share units: a table of more files than scans is split into runs of row groups by cost, and each scan reads its own run, which may span files. A row top-k's scan instead queues its units by the best first key their footer statistics allow, best first, and gives its scanner one row group until its first bound: the bound tightens on its first units, and the scan passes over unread every later row group whose statistics leave no row the bound keeps.
+5. The coordinator runs the graph. Scans claim row groups at run time. The planner deals each scan a queue of units by cost, heaviest first, and every claim hands out the front of the fullest queue in the scan's group (its own on a tie). Heavy units start early on whichever scan has room, and the last units handed out are the lightest, so a slow scan finishes on light work. Only scans of one same file share units. A table of more files than scans is split into runs of row groups by cost, and each scan reads its own run, which may span files. So is a table where one scan would otherwise read far more than an even share: a large file beside a few small ones. A row top-k's scan instead queues its units by the best first key their footer statistics allow, best first, and gives its scanner one row group until its first bound: the bound tightens on its first units, and the scan passes over unread every later row group whose statistics leave no row the bound keeps.
 6. The finalizer sorts, limits and formats. A `json` job answers inline if it finishes within the sync budget, and otherwise stores the result in R2 for `GET /jobs/{id}`. Parquet output is committed by publishing a manifest.
 
 ## Inside a task

@@ -95,9 +95,7 @@ export async function runStreamPool(options: RunStreamPoolOptions): Promise<Stre
     const { profile } = pool.stats();
     return {
       inputsEndedAt: pool.inputsEndedAt(),
-      inputBytes: profile.inputBytes,
       outputBytes: profile.outputBytes,
-      maxWasmMemoryBytes: wasm.memory.buffer.byteLength,
       // The host counts the runs it commits.
       spillRuns: spillIo?.commits ?? 0,
       spillDiag: spillIo && { pollIterations, io: spillIo },

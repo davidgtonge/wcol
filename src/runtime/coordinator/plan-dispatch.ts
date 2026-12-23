@@ -103,26 +103,41 @@ export type JobPlan =
       graphWire: Uint8Array;
     };
 
-/** Planner calls that take one request buffer and answer at `wcol_plan_output_ptr`. */
+/** Planner calls that take one request, `parts` one after another, and answer at `wcol_plan_output_ptr`. */
 type PlannerCall = "wcol_job_sources" | "wcol_iceberg_table" | "wcol_iceberg_append" | "wcol_plan_job" | "wcol_concat_program";
 
-function callPlanner(module: WcolStreamWasm, call: PlannerCall, input: Uint8Array): Uint8Array {
+function callPlanner(module: WcolStreamWasm, call: PlannerCall, parts: readonly Uint8Array[]): Uint8Array {
   const wasm: PlannerWasm = plannerWasm(module, call);
-  const ptr = wasm.wcs_alloc(input.byteLength);
-  if (!ptr) throw new Error(`wcs_alloc failed for a ${input.byteLength}-byte ${call} request`);
+  const length = parts.reduce((n, part) => n + part.byteLength, 0);
+  const ptr = wasm.wcs_alloc(length);
+  if (!ptr) throw new Error(`wcs_alloc failed for a ${length}-byte ${call} request`);
   try {
-    wasmMemoryU8(wasm, ptr, input.byteLength).set(input);
-    const n = wasm[call](ptr, input.byteLength);
+    const input = wasmMemoryU8(wasm, ptr, length);
+    let at = 0;
+    for (const part of parts) {
+      input.set(part, at);
+      at += part.byteLength;
+    }
+    const n = wasm[call](ptr, length);
     if (!n) throw wasmLastError(wasm, `${call} failed`);
     return wasmMemoryU8(wasm, wasm.wcol_plan_output_ptr(), n).slice();
   } finally {
-    wasm.wcs_dealloc(ptr, input.byteLength);
+    wasm.wcs_dealloc(ptr, length);
   }
 }
 
+function u32(value: number): Uint8Array {
+  const bytes = new Uint8Array(4);
+  new DataView(bytes.buffer).setUint32(0, value, true);
+  return bytes;
+}
+
+/** `value` after its length. */
+const lengthPrefixed = (value: Uint8Array): Uint8Array[] => [u32(value.byteLength), value];
+
 /** Validate a `POST /jobs` body; returns its kind and the sources to read footers from. */
 export function jobSources(wasm: WcolStreamWasm, body: string): JobSources {
-  const out = callPlanner(wasm, "wcol_job_sources", encoder.encode(body));
+  const out = callPlanner(wasm, "wcol_job_sources", [encoder.encode(body)]);
   return JSON.parse(new TextDecoder().decode(out)) as JobSources;
 }
 
@@ -141,24 +156,9 @@ export function readIcebergTable(
   table: number,
   files: readonly Uint8Array[],
 ): { read: IcebergRead[] } | { table: string; files: string[] } {
-  const job = encoder.encode(body);
-  const input = new Uint8Array(12 + job.byteLength + files.reduce((n, file) => n + 4 + file.byteLength, 0));
-  const view = new DataView(input.buffer);
-  let at = 0;
-  const bytes = (value: Uint8Array) => {
-    view.setUint32(at, value.byteLength, true);
-    input.set(value, at + 4);
-    at += 4 + value.byteLength;
-  };
-  const u32 = (value: number) => {
-    view.setUint32(at, value, true);
-    at += 4;
-  };
-  bytes(job);
-  u32(table);
-  u32(files.length);
-  for (const file of files) bytes(file);
-  return JSON.parse(new TextDecoder().decode(callPlanner(wasm, "wcol_iceberg_table", input)));
+  // Each file goes straight to the planner's memory: together they are megabytes, held twice as it is.
+  const out = callPlanner(wasm, "wcol_iceberg_table", [...lengthPrefixed(encoder.encode(body)), u32(table), u32(files.length), ...files.flatMap(lengthPrefixed)]);
+  return JSON.parse(new TextDecoder().decode(out));
 }
 
 /**
@@ -167,16 +167,7 @@ export function readIcebergTable(
  */
 export function icebergAppendStep<Answer>(wasm: WcolStreamWasm, step: object, parts: readonly Uint8Array[] = []): { answer: Answer; file: Uint8Array } {
   const all = [encoder.encode(JSON.stringify(step)), ...parts];
-  const input = new Uint8Array(4 + all.reduce((n, part) => n + 4 + part.byteLength, 0));
-  const view = new DataView(input.buffer);
-  view.setUint32(0, all.length, true);
-  let at = 4;
-  for (const part of all) {
-    view.setUint32(at, part.byteLength, true);
-    input.set(part, at + 4);
-    at += 4 + part.byteLength;
-  }
-  const out = callPlanner(wasm, "wcol_iceberg_append", input);
+  const out = callPlanner(wasm, "wcol_iceberg_append", [u32(all.length), ...all.flatMap(lengthPrefixed)]);
   const length = new DataView(out.buffer, out.byteOffset, 4).getUint32(0, true);
   return { answer: JSON.parse(new TextDecoder().decode(out.subarray(4, 4 + length))) as Answer, file: out.subarray(4 + length) };
 }
@@ -246,7 +237,7 @@ function encodeJobPlanRequest(options: JobPlanRequest, steps: readonly Uint8Arra
 
 /** The job's next graph, after its steps run so far gave `steps`, their root rows in order. */
 export function planJob(wasm: WcolStreamWasm, options: JobPlanRequest, steps: readonly Uint8Array[] = []): JobPlan {
-  const out = callPlanner(wasm, "wcol_plan_job", encodeJobPlanRequest(options, steps));
+  const out = callPlanner(wasm, "wcol_plan_job", [encodeJobPlanRequest(options, steps)]);
   const outView = new DataView(out.buffer, out.byteOffset, out.byteLength);
   let pos = 1;
   const read32 = () => {
@@ -301,7 +292,7 @@ export function planJob(wasm: WcolStreamWasm, options: JobPlanRequest, steps: re
 
 /** Build the opcode-11 concat program from shard footers (row groups are kept as written). */
 export function planConcatProgram(wasm: WcolStreamWasm, footers: { fileSize: number; footer: Uint8Array }[]): Uint8Array {
-  return callPlanner(wasm, "wcol_concat_program", encodeFooters(footers));
+  return callPlanner(wasm, "wcol_concat_program", [encodeFooters(footers)]);
 }
 
 /**

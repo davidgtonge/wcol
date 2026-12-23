@@ -208,6 +208,7 @@ export async function commitAppend(
     );
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
-    throw new WcolError(classOf(error), `appending snapshot ${append.snapshotId}: ${message}`);
+    // Whatever failed, a commit sent before it may have applied, or yet apply.
+    throw new WcolError(classOf(error), `appending snapshot ${append.snapshotId}: ${message}; if the table has that snapshot, it has the job's rows`);
   }
 }

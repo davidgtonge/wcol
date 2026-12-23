@@ -125,17 +125,17 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
             .and_then(|v| v.parse::<usize>().ok())
             .ok_or(format!("{flag} needs a number"))
     };
+    let small = |value: Option<String>, flag: &str| {
+        u32::try_from(number(value, flag)?).map_err(|_| format!("{flag} is at most {}", u32::MAX))
+    };
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--threads" => threads = Some(number(args.next(), "--threads")?),
             "--share" => share = number(args.next(), "--share")?.max(1),
-            "--nodes" => nodes = Some(number(args.next(), "--nodes")? as u32),
+            "--nodes" => nodes = Some(small(args.next(), "--nodes")?),
             "--table" => table = args.next().ok_or("--table needs a name")?,
             "--memory" => budget = Some(number(args.next(), "--memory")? as u64),
-            "--row-cap" => {
-                row_cap = u32::try_from(number(args.next(), "--row-cap")?)
-                    .map_err(|_| format!("--row-cap is at most {}", u32::MAX))?;
-            }
+            "--row-cap" => row_cap = small(args.next(), "--row-cap")?,
             "--timeout" => {
                 let seconds = number(args.next(), "--timeout")? as u64;
                 if seconds == 0 {
@@ -161,11 +161,8 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
                     Some(number(args.next(), "--target-file-bytes")? as u64);
             }
             "--target-row-group-rows" => {
-                let rows = number(args.next(), "--target-row-group-rows")?;
-                options.target_row_group_rows = Some(
-                    u32::try_from(rows)
-                        .map_err(|_| format!("--target-row-group-rows is at most {}", u32::MAX))?,
-                );
+                options.target_row_group_rows =
+                    Some(small(args.next(), "--target-row-group-rows")?);
             }
             _ => positional.push(arg),
         }
@@ -456,7 +453,16 @@ pub fn run(args: impl Iterator<Item = String>) -> u8 {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_source, parse_types, source_type};
+    use super::{parse_args, parse_source, parse_types, source_type};
+
+    #[test]
+    fn a_count_past_32_bits_is_refused() {
+        for flag in ["--nodes", "--row-cap", "--target-row-group-rows"] {
+            let args = ["a.parquet", "SELECT 1", flag, "4294967297"].map(String::from);
+            let why = parse_args(args.into_iter()).err();
+            assert_eq!(why, Some(format!("{flag} is at most 4294967295")));
+        }
+    }
 
     #[test]
     fn a_source_is_a_table_and_its_files() {

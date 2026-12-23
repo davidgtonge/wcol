@@ -39,8 +39,8 @@ pub use execution_graph::{
 };
 pub use parquet_concat::{chunk_stats, concat_program, concat_program_from_footers};
 pub use physical_plan::{
-    lower_to_physical, CrossSlot, Exchange, HashKeys, KeyHash, Merge, ParquetMetadataCatalog,
-    Partitioning, Payload, PhysicalPlannerConfig, ScanPlan, Shape, Sink, Tables, WcolPhysicalPlan,
+    lower_to_physical, CrossSlot, HashKeys, Merge, ParquetMetadataCatalog, Partitioning,
+    PhysicalPlannerConfig, ScanPlan, Shape, Sink, Tables, WcolPhysicalPlan,
 };
 pub use query_dispatch::{plan_query_graph, plan_query_job, plan_sql, PlannedQuery};
 #[cfg(feature = "native")]

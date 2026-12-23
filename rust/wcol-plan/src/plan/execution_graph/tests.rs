@@ -1340,22 +1340,24 @@ fn every_clickbench_task_program_decodes_to_itself() {
 
 #[test]
 fn an_export_encodes_with_its_output_trailer() {
-    use crate::plan::output_plan::{OutputDestination, OutputFormat, OutputLayout};
+    use crate::plan::output_plan::OutputLayout;
     let (exec, _) = built("SELECT a, COUNT(DISTINCT b) FROM flat GROUP BY a", 2, None);
-    let output = OutputPlan {
-        format: OutputFormat::Parquet,
-        destination: OutputDestination {
-            bucket: "bucket".into(),
-            prefix: "jobs/1/".into(),
-            object_key: Some("jobs/1/out.parquet".into()),
-        },
-        layout: OutputLayout::SingleFile,
-    };
+    let output = OutputPlan::parquet("bucket".into(), "jobs/1/".into(), OutputLayout::SingleFile);
     let finalizer = OutputFinalizer::ConcatParquet {
         partition_order: vec![3, 1, 2],
     };
     let mut trailer = Vec::new();
     encode_output_trailer(&mut trailer, Some(&output), &finalizer);
+    // Stored graphs hold these bytes: output, Parquet, single file, bucket, prefix, no object key,
+    // concat, its order.
+    let stored = [
+        &[1, 1, 0][..],
+        b"\x06\0\0\0bucket",
+        b"\x07\0\0\0jobs/1/",
+        &[0, 1],
+        &[3, 0, 0, 0, 3, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0],
+    ];
+    assert_eq!(trailer, stored.concat());
     let export = attach_output_plan(exec, output, finalizer).unwrap();
     let wire = encode_execution_plan_wire(&export);
     assert_eq!(wire[0], WIRE_TAG_EXECUTION_GRAPH_V3);

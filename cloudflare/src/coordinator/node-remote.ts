@@ -242,6 +242,7 @@ export function createNodeRemote(context: NodeRemoteContext): GraphRemote {
       stub.prepareReducer({
         jobId: job.jobId,
         executionAttempt: attempt,
+        step,
         deployId: ctx.env.WCOL_DEPLOY_ID ?? "",
         heartbeatMs: beatMs,
         taskId: task.taskId,
@@ -263,23 +264,23 @@ export function createNodeRemote(context: NodeRemoteContext): GraphRemote {
     );
     const rpc = <T>(method: string, work: () => Promise<T>) =>
       callRpc(method, { taskId: null, scanIndex: null }, target, Date.now(), work);
-    const attemptParams = { jobId: job.jobId, executionAttempt: attempt };
+    const graphParams = { jobId: job.jobId, executionAttempt: attempt, step };
     const calls = {
       invokedSlots: handle.invokedSlots,
       accept: async (input: number, stream: ReadableStream<Uint8Array>) => {
         await rpc("acceptScanEdge", () =>
-          stub.acceptScanEdge({ ...attemptParams, scanTaskId: task.taskId, scanIndex: input, partition: 0, stream }),
+          stub.acceptScanEdge({ ...graphParams, scanTaskId: task.taskId, scanIndex: input, partition: 0, stream }),
         );
       },
       completeInput: async (input: number) => {
-        await rpc("completeScan", () => stub.completeScan({ ...attemptParams, scanIndex: input }));
+        await rpc("completeScan", () => stub.completeScan({ ...graphParams, scanIndex: input }));
       },
       abort: async (error: unknown) => {
-        const failed = await rpc("abortHashAttempt", () => stub.abortHashAttempt({ ...attemptParams, error: message(error) }));
+        const failed = await rpc("abortHashAttempt", () => stub.abortHashAttempt({ ...graphParams, error: message(error) }));
         return failed && receiptError(failed);
       },
     };
-    const seal = () => rpc("sealReducer", () => stub.sealReducer(attemptParams));
+    const seal = () => rpc("sealReducer", () => stub.sealReducer(graphParams));
     if (output.kind === "stream") {
       // A failed task fails its body, and with it the task that body streams into.
       output.attach(handle.body);
@@ -340,6 +341,7 @@ export function createNodeRemote(context: NodeRemoteContext): GraphRemote {
       const params = {
         jobId: job.jobId,
         executionAttempt: attempt,
+        step,
         deployId: ctx.env.WCOL_DEPLOY_ID ?? "",
         heartbeatMs: beatMs,
         taskId: task.taskId,

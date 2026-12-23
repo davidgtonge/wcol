@@ -21,7 +21,7 @@ for (const name of WASM) {
   if (!fs.existsSync(file)) throw new Error(`missing ${file}: run npm run build:wasm first`);
   fs.copyFileSync(file, path.join(browserDir, name));
 }
-fs.copyFileSync(path.join(ROOT, "src/browser/index.html"), path.join(browserDir, "index.html"));
+for (const file of ["index.html", "theme.css"]) fs.copyFileSync(path.join(ROOT, "src/browser", file), path.join(browserDir, file));
 await esbuild.build({
   // `wcol.js` is the client alone, for other pages to import (`createWcol`).
   entryPoints: {

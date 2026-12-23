@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2021"
 description = "Native entry points: run_native, the bench and CLI binaries, the allocator probe and the end-to-end tests"
 license = "MIT"
+default-run = "wcol"
 
 [dependencies]
 wcol-parquet = { path = "../wcol-parquet", default-features = false }
@@ -34,11 +35,12 @@ serde_json = { version = "1", features = ["float_roundtrip"] }
 # Reads exported Parquet files back in tests, as jobs read them.
 
 [features]
-default = []
+# So that `cargo install` gives the `wcol` command with no flags.
+default = ["native"]
 alloc-track-native = ["dep:mimalloc"]
 gzip = ["wcol-exec/gzip"]
 # Parquet ZSTD pages, libzstd's C. On in every native build, which has a C compiler at hand; the
-# reducer server, built for musl from no features, leaves it off, as it does mimalloc.
+# reducer server, built for musl without the default features, leaves it off, as it does mimalloc.
 zstd = ["wcol-exec/zstd"]
 # The library's sessions and their Arrow batches. Native only: no Wasm crate depends on `wcol`.
 arrow = ["native", "dep:arrow-array", "dep:arrow-buffer", "dep:arrow-schema", "dep:simdutf8"]
@@ -93,14 +95,13 @@ required-features = ["native"]
 name = "arrow"
 required-features = ["arrow"]
 
-[[bin]]
+[[example]]
 name = "scan_sizes"
-path = "src/bin/scan_sizes.rs"
 required-features = ["native"]
 
 [[bin]]
-name = "native_run"
-path = "src/bin/native_run.rs"
+name = "wcol"
+path = "src/bin/wcol.rs"
 required-features = ["native"]
 
 [[bin]]

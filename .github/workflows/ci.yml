@@ -68,7 +68,7 @@ jobs:
         with:
           workspaces: rust
       - working-directory: rust
-        run: cargo test --locked -p wcol --features native --lib --bin native_run
+        run: cargo test --locked -p wcol --lib --bin wcol
 
   # native_bench's work counters and instruction counts on the 500k sample, against
   # scripts/speed-gate-baseline.json (docs/speed-gate.md). Its own job, beside `check`.
@@ -95,6 +95,34 @@ jobs:
         with:
           name: speed-gate
           path: data/speed-gate.json
+
+  # The lab's own (docs/arrow.md): answers as Arrow against JSON, and record batches as a table
+  # against the same rows in Parquet, value for value.
+  arrow:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
+      - name: Lint and tests
+        working-directory: rust
+        run: |
+          cargo clippy -p wcol --features arrow --all-targets -- -D warnings
+          cargo test -p wcol --features arrow,kmeans --test session --test job_plan --test limit_stream --test feature_matrix
+          cargo build --release -p wcol --features arrow --example arrow
+      - name: Feature matrix as Arrow
+        run: rust/target/release/examples/arrow check . tests/fixtures/features/cases.jsonl
+      # Each ends with an error for the differences docs/arrow.md lists; the log counts them.
+      - name: DuckDB's files as Arrow
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        run: rust/target/release/examples/arrow check . tests/fixtures/duckdb/answers.jsonl
+      - name: Feature matrix over record batches
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        run: rust/target/release/examples/arrow held . tests/fixtures/features/cases.jsonl
 
   # Every ClickBench answer natively on the 500k sample, against DuckDB under the ladder's
   # oracle rules, on x86-64 and arm64: one thread, four, and four spilling (docs/ci.md).

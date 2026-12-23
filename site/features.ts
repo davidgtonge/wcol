@@ -1,0 +1,97 @@
+/** What each host runs, as the Docs page shows it. Each cell was tried on the release; the finer rules are in `docs/job-api.md`. */
+
+type Status = "yes" | "soon" | "no";
+
+/** On your machine, in the browser and on Cloudflare. "soon" is only for what `ROADMAP.md` has. */
+type Feature = readonly [name: string, hosts: readonly [Status, Status, Status], note?: string];
+
+const HOSTS = ["Your machine", "Browser", "Cloudflare"];
+const STATUS: Record<Status, string> = { yes: "Supported", soon: "Coming soon", no: "Not supported" };
+
+const EVERYWHERE = ["yes", "yes", "yes"] as const;
+const NOWHERE = ["no", "no", "no"] as const;
+
+const FEATURES: readonly { readonly group: string; readonly rows: readonly Feature[] }[] = [
+  {
+    group: "Files",
+    rows: [
+      ["Parquet, with Snappy or no compression", EVERYWHERE],
+      ["Parquet with ZSTD", ["yes", "no", "no"]],
+      ["Parquet with GZIP, LZ4 or Brotli", NOWHERE, "On your machine, GZIP needs a build from source with <code>--features gzip</code>."],
+      ["Numbers, booleans, text, dates, times, UUIDs, and decimals of up to 18 digits", EVERYWHERE],
+      ["Nested columns, wider decimals, intervals and INT96 timestamps", NOWHERE],
+      ["A file at a URL", ["no", "yes", "yes"], "Its server must answer range requests."],
+      ["Several files read as one table", ["no", "no", "yes"]],
+      ["CSV", ["soon", "no", "no"]],
+      ["Iceberg tables", ["soon", "soon", "soon"]],
+    ],
+  },
+  {
+    group: "Queries",
+    rows: [
+      ["<code>WHERE</code>, <code>GROUP BY</code>, <code>HAVING</code>, <code>ORDER BY</code>, <code>LIMIT</code>, <code>DISTINCT</code>", EVERYWHERE],
+      ["<code>WITH</code>, queries in <code>FROM</code>, <code>UNION</code>, <code>INTERSECT</code>, <code>EXCEPT</code>, <code>IN (SELECT …)</code>, and subqueries of one value", EVERYWHERE],
+      ["<code>EXISTS</code>, and subqueries that refer to the outer row", ["yes", "soon", "soon"], "In the browser and on Cloudflare, only some forms run today."],
+      ["More groups than fit in memory", ["yes", "no", "yes"], "They go to disk, or to R2 on Cloudflare."],
+      ["<code>WITH RECURSIVE</code>, <code>ROLLUP</code>, <code>CUBE</code>, <code>PIVOT</code>", NOWHERE],
+    ],
+  },
+  {
+    group: "Joins",
+    rows: [
+      [
+        "<code>INNER</code>, <code>LEFT</code>, <code>RIGHT</code>, <code>FULL</code>, <code>SEMI</code> and <code>ANTI JOIN</code> of a file with itself",
+        ["yes", "soon", "soon"],
+        "In the browser and on Cloudflare, only some forms run today.",
+      ],
+      ["Joins of several files", ["soon", "soon", "soon"]],
+      ["Joins with no equality in <code>ON</code>, <code>USING</code>, and tables listed by commas", NOWHERE],
+    ],
+  },
+  {
+    group: "Aggregates",
+    rows: [
+      ["<code>COUNT</code>, <code>SUM</code>, <code>AVG</code>, <code>MIN</code>, <code>MAX</code>", EVERYWHERE],
+      ["<code>COUNT(DISTINCT x)</code> and, of numbers, <code>APPROX_COUNT_DISTINCT</code>", EVERYWHERE, "In the browser, <code>COUNT(DISTINCT x)</code> of one column a query."],
+      ["Medians, percentiles, <code>STDDEV</code>, <code>STRING_AGG</code>, <code>FILTER</code>", NOWHERE],
+    ],
+  },
+  {
+    group: "Window functions",
+    rows: [
+      ["<code>ROW_NUMBER</code>, <code>RANK</code>, <code>DENSE_RANK</code>, and <code>COUNT</code>, <code>SUM</code>, <code>AVG</code> with <code>ROWS</code> frames", EVERYWHERE],
+      ["<code>LAG</code>, <code>LEAD</code>, <code>FIRST_VALUE</code>, <code>LAST_VALUE</code>, <code>MIN</code>, <code>MAX</code>", EVERYWHERE, "Not of text."],
+      ["<code>NTILE</code>, <code>PERCENT_RANK</code>, <code>QUALIFY</code>, and <code>RANGE</code> frames by a distance", NOWHERE],
+    ],
+  },
+  {
+    group: "Expressions",
+    rows: [
+      ["Arithmetic, <code>CASE WHEN</code>, <code>COALESCE</code>, <code>ROUND</code>, casts of numbers", EVERYWHERE],
+      ["<code>LIKE</code>, regular expressions and common text functions", EVERYWHERE, "Without <code>\\d</code>, <code>\\w</code> and <code>\\s</code>: write <code>[0-9]</code> and the like."],
+      ["<code>EXTRACT</code>, <code>DATE_TRUNC</code>, <code>DATE_DIFF</code>, and comparing dates", EVERYWHERE],
+      ["<code>CASE x WHEN</code>, <code>INTERVAL</code>, <code>TRY_CAST</code>, <code>SQRT</code>, <code>SPLIT_PART</code>, <code>STRFTIME</code>", NOWHERE],
+    ],
+  },
+  {
+    group: "Output and tools",
+    rows: [
+      ["Rows as JSON", EVERYWHERE],
+      ["Results as Parquet files", ["soon", "no", "yes"], "On your machine, converting CSV comes first."],
+      ["A dbt adapter", ["soon", "no", "no"]],
+    ],
+  },
+];
+
+export function featureTable(): string {
+  const cell = (status: Status) => `<td class="${status}">${STATUS[status]}</td>`;
+  const row = ([name, hosts, note]: Feature) => `<tr><th scope="row">${name}${note ? `<small>${note}</small>` : ""}</th>${hosts.map(cell).join("")}</tr>`;
+  const group = ({ group, rows }: (typeof FEATURES)[number]) => `<tbody>
+<tr><th scope="rowgroup" colspan="${HOSTS.length + 1}">${group}</th></tr>
+${rows.map(row).join("\n")}
+</tbody>`;
+  return `<table class="features">
+<thead><tr><td></td>${HOSTS.map((host) => `<th scope="col">${host}</th>`).join("")}</tr></thead>
+${FEATURES.map(group).join("\n")}
+</table>`;
+}

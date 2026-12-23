@@ -165,18 +165,18 @@ pub fn row_export(
     columns.collect()
 }
 
-/// The Parquet column of `window`, which [`row_export`] names: a rank or count is INT64, an
-/// integer SUM too, other SUMs and AVG are DOUBLE, and a SUM or AVG of no value is NULL. One
-/// that takes a column's values is typed as it, a plain number's as its SUM is, and NULL where
-/// it takes none.
+/// The Parquet column of `window`, which [`row_export`] names: a rank or count is INT64, a
+/// SUM of integers or booleans too, other SUMs and AVG are DOUBLE, and a SUM or AVG of no value
+/// is NULL. One that takes a column's values is typed as it, a plain number's as its SUM is,
+/// and NULL where it takes none.
 fn window_export(window: &Window, catalog: &[CatalogColumn]) -> WcolResult<ExportColumn> {
-    use wcol_parquet::physical_type::{is_integer, DOUBLE, INT64};
+    use wcol_parquet::physical_type::{is_float, DOUBLE, FLOAT, INT32, INT64};
     if let Some(column) = window.function.picks() {
         let column = export_column(column, catalog)?;
-        let physical = match column.date {
-            true => column.physical,
-            false if is_integer(column.physical) => INT64,
-            false => DOUBLE,
+        let physical = match column.physical {
+            INT32 if !column.date => INT64,
+            FLOAT => DOUBLE,
+            physical => physical,
         };
         return Ok(ExportColumn {
             optional: true,
@@ -184,13 +184,13 @@ fn window_export(window: &Window, catalog: &[CatalogColumn]) -> WcolResult<Expor
             ..column
         });
     }
-    let integer = |column: u32| catalog.get(column as usize).map(|c| is_integer(c.physical));
+    let float = |column: u32| (catalog.get(column as usize)).is_none_or(|c| is_float(c.physical));
     let (physical, optional) = match window.function {
         WindowFunction::Aggregate {
             kind: AggKind::Sum,
             column: Some(column),
             ..
-        } if integer(column) == Some(true) => (INT64, true),
+        } if !float(column) => (INT64, true),
         WindowFunction::Aggregate {
             kind: AggKind::Sum | AggKind::Avg,
             ..
@@ -243,12 +243,11 @@ pub fn finalize_steps(merge: &Merge) -> Result<Vec<CoordinatorStep>, String> {
 
 /// An aggregate export's finalizer steps: [`finalize_steps`], then the result columns in
 /// `SELECT` order, then one Parquet file. Columns are typed from the source: group keys keep
-/// their Parquet type (floats widen to DOUBLE, as the finalizer does); counts and integer
-/// `SUM` / `MIN` / `MAX` are INT64; `AVG` and float aggregates are DOUBLE; a text's `MIN` or
-/// `MAX` is text. A computed value is
-/// typed as its base, an expression as the finaliser types it ([`floats`]). A DATE key, `MIN`
-/// or `MAX` is an INT32 annotated DATE; any other type the writer does not annotate is as it is
-/// stored ([`check_exported`]).
+/// their Parquet type (floats widen to DOUBLE, as the finalizer does); counts, a `SUM` of
+/// integers or booleans, and integer `MIN` / `MAX` are INT64; `AVG` and float aggregates are
+/// DOUBLE; a text's `MIN` or `MAX` is text. A computed value is typed as its base, an expression
+/// as the finaliser types it ([`floats`]). A DATE key, `MIN` or `MAX` is an INT32 annotated DATE;
+/// any other type the writer does not annotate is as it is stored ([`check_exported`]).
 pub fn export_steps(
     merge: &Merge,
     columns: &[ResultColumn],
@@ -280,7 +279,7 @@ pub(crate) fn merge_export(
             .ok_or_else(|| format!("column {column} is not in the catalog"))
     };
     use wcol_parquet::physical_type;
-    use wcol_parquet::physical_type::{DOUBLE, INT32, INT64};
+    use wcol_parquet::physical_type::{DOUBLE, FLOAT, INT32, INT64};
     let float = physical_type::is_float;
     let mut export = Vec::with_capacity(columns.len());
     for result in columns {
@@ -332,12 +331,11 @@ pub(crate) fn merge_export(
                 AggKind::Sum | AggKind::Min | AggKind::Max => {
                     let column = agg.column.ok_or("aggregate has no column")?;
                     let source = leaf(column)?;
-                    if float(source.physical) {
-                        (DOUBLE, 0, true)
-                    } else if physical_type::is_integer(source.physical) {
-                        (INT64, 0, true)
-                    } else {
-                        (source.physical, source.type_length, true)
+                    match source.physical {
+                        FLOAT | DOUBLE => (DOUBLE, 0, true),
+                        INT32 | INT64 => (INT64, 0, true),
+                        _ if agg.kind == AggKind::Sum => (INT64, 0, true),
+                        physical => (physical, source.type_length, true),
                     }
                 }
             }

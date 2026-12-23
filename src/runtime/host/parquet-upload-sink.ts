@@ -56,19 +56,3 @@ export async function finishParquetShard(
     partitionValues: [],
   };
 }
-
-/** Upload a complete Parquet blob via multipart (attempt shards and small outputs). */
-export async function uploadParquetBuffer(
-  session: R2MultipartSession,
-  objectKey: string,
-  bytes: Uint8Array,
-): Promise<number> {
-  const sink = new ParquetUploadSink(session, objectKey);
-  try {
-    if (bytes.byteLength > 0) await sink.writePort(0, bytes);
-    return await sink.finish();
-  } catch (error) {
-    await sink.abort(error);
-    throw error;
-  }
-}

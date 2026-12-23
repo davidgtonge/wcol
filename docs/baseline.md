@@ -93,6 +93,9 @@ of a job of one, has ZSTD too. Built with nightly-2026-05-01, not the pinned too
 | Node | 1,671,919 / 635,092 | 1,775,965 / 670,028 |
 | Coordinator | 2,865,365 / 1,110,025 | 2,969,393 / 1,146,073 |
 
+With the joins and decimals that main then had, CI measured the node at 1,842,605 / 692,138, over
+its budget. Leaving out libzstd's second decoder, for long histories only, saves 3,911 gzipped.
+
 ## Native bench
 
 Summed over all 33 queries:

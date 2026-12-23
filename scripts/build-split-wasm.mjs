@@ -52,6 +52,12 @@ const cargo = [
   "--offline",
 ];
 cargo.push("--features", ["kmeans", ...(codec ? [codec] : [])].join(","));
+/**
+ * libzstd without its second decoder, which saves 3.9 KB gzipped. It is only ever used for blocks
+ * with over 16 MB of their frame before them, and Parquet's pages are far smaller. The first
+ * decodes those too.
+ */
+const ZSTD_CFLAGS = "-DZSTD_FORCE_DECOMPRESS_SEQUENCES_SHORT=1";
 /** The C toolchain for libzstd: the environment's, or on macOS Homebrew's LLVM. */
 function wasmC() {
   if (process.env.CC_wasm32_unknown_unknown) return {};
@@ -79,6 +85,7 @@ execFileSync("cargo", cargo, {
   env: {
     ...process.env,
     ...wasmC(),
+    CFLAGS_wasm32_unknown_unknown: ZSTD_CFLAGS,
     RUSTFLAGS: '-C panic=abort -C target-feature=+simd128',
   },
 });

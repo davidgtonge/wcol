@@ -172,7 +172,7 @@ The files made at 64 and 48 MB were not compared.
 
 All 105 columns of those rows are 78.49 GB of CSV. On an x86-64 Xeon 6975P-C, one thread converted
 them within 128 MB in 516.5 s, with 76 MiB resident, and DuckDB found every row in the file, with
-the same hashes. **At 96 MB the kernel killed the command**, on one thread and on four, though 96 MB
+the same hashes. The CSV lay on a compressed disk, so there was less than that to read. **At 96 MB the kernel killed the command**, on one thread and on four, though 96 MB
 is enough for 8 million of these rows. That was at the very end, after more than 8 minutes, and with
 no error that names the budget. So for a very large file with many columns, allow 128 MB or more. On
 four threads no limit is known to be enough: the runs at 128 MB and more ended when the disk was

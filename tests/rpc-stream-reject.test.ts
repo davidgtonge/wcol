@@ -3,7 +3,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, it } from "node:test";
 import { build } from "esbuild";
-import { Miniflare } from "miniflare";
+import { convertV4MiniflareOptions, Miniflare } from "miniflare";
 import { LOCAL_COMPATIBILITY } from "../scripts/build-workers.ts";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -26,7 +26,7 @@ describe("Durable Object RPC", () => {
       platform: "neutral",
       external: ["cloudflare:workers"],
     });
-    const mf = new Miniflare({
+    const mf = new Miniflare(convertV4MiniflareOptions({
       modulesRoot: path.join(root, "cloudflare", "dist"),
       modules: [{ type: "ESModule", path: outfile }],
       ...LOCAL_COMPATIBILITY,
@@ -34,7 +34,7 @@ describe("Durable Object RPC", () => {
         CALLEE: { className: "Callee", useSQLite: true },
         CALLER: { className: "Caller", useSQLite: true },
       },
-    });
+    }));
     try {
       const outcome = async (mode: string) => (await (await mf.dispatchFetch(`http://rpc.test/${mode}`)).json()) as {
         settled: boolean;

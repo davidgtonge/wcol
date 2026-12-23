@@ -161,7 +161,8 @@ pub(crate) fn stored_type(leaf: &Leaf) -> ResultType {
         (_, INT64) => ResultType::Int64,
         (_, FLOAT) => ResultType::Float32,
         (_, DOUBLE) => ResultType::Float64,
-        _ => ResultType::Text,
+        (Logical::String | Logical::Enum | Logical::Json, _) => ResultType::Text,
+        _ => ResultType::Bytes,
     }
 }
 

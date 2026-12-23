@@ -19,8 +19,9 @@ it starts neither `ci.yml` nor `bench.yml`.
 
 ## `rust`
 
-Lint and the Rust tests, with the optional `kmeans` feature on as the Wasm builds have it,
-then the native default without it (`npm run test:rust:no-kmeans`: clippy over `wcol-exec`,
+Lint and the Rust tests, with the optional `kmeans` feature on as the Wasm builds have it, and
+with `arrow` ([arrow.md](arrow.md)) for lint and for the tests of memory and of record batches.
+Then the native default without either (`npm run test:rust:no-kmeans`: clippy over `wcol-exec`,
 `wcol-plan` and `wcol`, and `wcol-plan`'s unit tests, one of which checks `CREATE MODEL` is
 refused).
 

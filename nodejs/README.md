@@ -1,8 +1,8 @@
 # wcol
 
-SQL over Parquet files on disk, inside Node.js. The [WCOL](https://wcol.dev) engine is written in
-Rust and runs on every core of your machine, in the same process as your code. There is no server
-and no database file.
+SQL over Parquet and CSV files on disk, inside Node.js. The [WCOL](https://wcol.dev) engine is
+written in Rust and runs on every core of your machine, in the same process as your code. There is
+no server and no database file.
 
 ```sh
 npm install wcol
@@ -99,6 +99,9 @@ query(tables, sql, {
 - A table has at most 128 files. Each is read on its own, so more files need more memory.
 - Integer columns that hold dates can be named:
   `{ hits: { files: 'hits.parquet', types: { EventDate: 'DATE', EventTime: 'TIMESTAMP_S' } } }`.
+- A table can be one CSV file, whose name ends in `.csv`. Its columns' types come from samples of
+  it, and `types: { Code: 'VARCHAR' }` reads a column as text instead. See
+  [how CSV is read](https://github.com/davidgtonge/wcol/blob/main/docs/csv.md).
 - For TypeScript, `query<{ RegionID: number; visits: number }>(…)` types the rows.
 
 ## Errors
@@ -106,7 +109,7 @@ query(tables, sql, {
 A query that fails throws a `WcolError` with a `code`:
 
 - `WCOL_REFUSED`: WCOL does not support this SQL, or cannot run it in this much memory.
-- `WCOL_BAD_INPUT`: a file or column that is not there, or a file that is not valid Parquet.
+- `WCOL_BAD_INPUT`: a file or column that is not there, or a file that is not valid Parquet or CSV.
 - `WCOL_RETRYABLE`: the machine failed, such as a full disk.
 - `WCOL_BUG`: a fault in WCOL. Please [report it](https://github.com/davidgtonge/wcol/issues).
 

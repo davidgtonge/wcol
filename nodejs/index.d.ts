@@ -1,5 +1,5 @@
 /**
- * Ask `sql` of tables of Parquet files. Nothing runs until the answer is read, and it can be
+ * Ask `sql` of tables of Parquet or CSV files. Nothing runs until the answer is read, and it can be
  * read once: as rows, all at once, or as columns.
  *
  * ```js
@@ -18,8 +18,11 @@ export interface Tables {
 export interface Table {
   /** Paths of its files, at most 128, which have the same columns. */
   files: string | readonly string[];
-  /** Integer columns that hold days or seconds since 1970, where the file does not say so. */
-  types?: { [column: string]: 'DATE' | 'TIMESTAMP_S' };
+  /**
+   * Integer columns that hold days or seconds since 1970, where the file does not say so. Of a
+   * CSV file, only columns to read as text, `VARCHAR`.
+   */
+  types?: { [column: string]: 'DATE' | 'TIMESTAMP_S' | 'VARCHAR' };
 }
 
 export interface Options {
@@ -92,7 +95,7 @@ export class WcolError extends Error {
   code:
     /** WCOL does not run this query, or not within this memory. */
     | 'WCOL_REFUSED'
-    /** A file that is not there or not Parquet, or data that is not valid. */
+    /** A file that is not there, or not Parquet or CSV, or data that is not valid. */
     | 'WCOL_BAD_INPUT'
     /** The machine failed it, such as a full disk: it may work another time. */
     | 'WCOL_RETRYABLE'

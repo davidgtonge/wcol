@@ -12,6 +12,7 @@ import { runLocalGraph } from "./helpers/in-process.ts";
 import { instantiateCoordinatorWasm } from "../src/runtime/host/wasm-node.ts";
 import { expectedSql, oracleFor, rowsMatch } from "../scripts/clickbench-oracle.ts";
 import { asText, localDuckDb } from "../scripts/harness.ts";
+import { fileRangeReader } from "./helpers/streams.ts";
 
 const parquet = path.join(process.cwd(), "data/hits_subset_500k.parquet");
 /** As the ladder's: past every answer here, so none is cut short. */
@@ -43,16 +44,7 @@ async function runSuite(options: {
   const queries = loadQueries();
   const coordinator = await instantiateCoordinatorWasm();
   const size = fs.statSync(parquet).size;
-  const readAt = async (offset: number, length: number) => {
-    const fh = await fs.promises.open(parquet, "r");
-    try {
-      const out = new Uint8Array(length);
-      await fh.read(out, 0, length, offset);
-      return out;
-    } finally {
-      await fh.close();
-    }
-  };
+  const readAt = fileRangeReader(parquet);
   const footer = await readParquetFooter(readAt, size);
   const duckRows = await localDuckDb(parquet);
 

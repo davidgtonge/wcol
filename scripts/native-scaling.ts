@@ -25,33 +25,13 @@
  * threads at once), with the process's footprint and resident memory as the OS counts them, apart
  * from engine memory. The report's `fields` says which run each of WCOL's fields comes from.
  */
-import { execFileSync, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { catalogQueries, clickbenchQueries } from "./clickbench-catalog.ts";
 import { duckSql, expectedSql, oracleFor, rowsMatch } from "./clickbench-oracle.ts";
 import { asText, assert, localDuckDb, ROOT } from "./harness.ts";
-
-/** The process's memory over the counted run, as the OS counts it (`null` where it does not say). */
-type Process = {
-  footprint_start_bytes: number;
-  footprint_peak_bytes: number;
-  engine_at_footprint_peak_bytes: number;
-  resident_start_bytes: number;
-  resident_peak_bytes: number;
-  reclaimable_at_resident_peak_bytes: number;
-};
-
-/** What `native_bench`'s counted run measured. */
-type Counted = {
-  peak_bytes: number;
-  allocations: number;
-  task_open_bytes: number[];
-  task_heap_bytes: number[];
-  task_held_bytes: number[];
-  process: Process | null;
-};
+import { buildNativeBench, checkBenchFile, type Counted, FIELDS, runNativeBench } from "./native-bench-run.ts";
 
 /** A timed run. */
 type WcolRun = {
@@ -64,10 +44,6 @@ type WcolRun = {
   pipeline?: { copy?: { edge_moves: number; read_bytes: number; input_bytes: number } };
 };
 
-type Reported =
-  | { name: string; status: "ok"; counted: Counted; runs: WcolRun[]; answer: { rows: unknown[][]; truncated?: boolean } }
-  | { name: string; status: "refused" | "plan failed" | "run failed"; why: string };
-
 type Timed = { ms: number; cpuMs: number };
 
 type Cell =
@@ -76,29 +52,12 @@ type Cell =
 
 type Block = { file: string; threads: number; load: { before: number[]; after: number[] }; cells: Cell[] };
 
-/** Which of `native_bench`'s runs each of WCOL's fields comes from, for the report. */
-const FIELDS = {
-  counted:
-    "peak_bytes (engine memory, within what its graphs reserved or the run fails), allocations, task_open_bytes, " +
-    "task_heap_bytes and task_held_bytes (each task's most heap, within the floor and grants it held or the run fails), " +
-    "and process (footprint and resident as the OS counts them, " +
-    "sampled every millisecond; the margin is footprint less engine bytes at the footprint peak): one run before the timed " +
-    "ones, counting every allocation",
-  timed: "every other field: the fastest of the timed runs, with counting off",
-};
-
-/** A DuckDB run on full hits once took the machine: anything near its size needs the user's OK. */
-const MAX_FILE_BYTES = 1 << 30;
-
 const files = process.argv.slice(2).map((file) => path.resolve(ROOT, file));
 const threadCounts = (process.env.THREADS ?? "1,2,4,8").split(",").map(Number);
 const runs = Number(process.env.RUNS ?? 3);
 const only = new Set((process.env.ONLY ?? "").split(",").filter((name) => name.length > 0));
 assert(files.length > 0, "usage: native-scaling.ts file.parquet [file.parquet ...]");
-for (const file of files) {
-  assert(fs.existsSync(file), `missing ${file}`);
-  assert(fs.statSync(file).size <= MAX_FILE_BYTES, `${file} is over 1 GiB: ask before running DuckDB on it`);
-}
+for (const file of files) checkBenchFile(file);
 assert(runs > 0 && threadCounts.every((t) => Number.isInteger(t) && t > 0), "RUNS and THREADS must be positive");
 
 const catalog = only.size === 0 ? clickbenchQueries(ROOT) : catalogQueries(ROOT);
@@ -109,26 +68,12 @@ const queries = catalog
 assert(queries.length > 0, "no queries selected");
 const sqlOf = new Map(queries.map((query) => [query.name, query.sql]));
 
-const rust = path.join(ROOT, "rust");
-execFileSync("cargo", ["build", "--release", "-p", "wcol", "--features", "native,alloc-track-native", "--bin", "native_bench"], {
-  cwd: rust,
-  stdio: "inherit",
-});
-const bench = path.join(process.env.CARGO_TARGET_DIR ?? path.join(rust, "target"), "release/native_bench");
+const bench = buildNativeBench();
 
 /** WCOL's report of every query on `threads` workers and as many scans. */
-function wcol(file: string, threads: number): Reported[] {
+function wcol(file: string, threads: number) {
   const args = [file, "--runs", String(runs), "--nodes", String(threads), "--threads", String(threads)];
-  const ran = spawnSync(bench, args, {
-    input: queries.map((query) => JSON.stringify(query)).join("\n"),
-    maxBuffer: 256 << 20,
-    encoding: "utf8",
-  });
-  assert(ran.status === 0, `native_bench exited ${ran.status}: ${ran.stderr}`);
-  return ran.stdout
-    .trim()
-    .split("\n")
-    .map((line) => JSON.parse(line) as Reported);
+  return runNativeBench<WcolRun>(bench, args, queries);
 }
 
 /** The fastest of `runs` DuckDB runs of `sql`, with that run's CPU time. */

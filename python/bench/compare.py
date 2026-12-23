@@ -280,7 +280,7 @@ def data(millions, folder):
         TO '{folder}/regions.parquet' (FORMAT parquet)""")
     for part in parts:
         os.remove(part)
-    rows = duckdb.sql(f"SELECT COUNT(*) FROM '{folder}/hits.parquet'").fetchone()[0]
+    rows = duckdb.sql(f"SELECT COUNT(*) FROM '{folder}/hits.parquet'").fetchall()[0][0]
     print(f"{rows} rows, {os.path.getsize(f'{folder}/hits.parquet') / 1e9:.2f} GB")
 
 

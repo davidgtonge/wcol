@@ -1,0 +1,400 @@
+//! Node-API behind a safe surface: every `unsafe` of the crate is here.
+//!
+//! Node.js calls what is here on one JavaScript thread for each environment, the process's main
+//! thread or a worker's, and an environment's values stay on its thread. Only a [`Callback`]
+//! leaves it. Two things keep that sound that no type says:
+//! - `nodejs/` is the only code that loads the add-on, and gives [`Call::gate`] nothing but what
+//!   `start` returned;
+//! - a query's thread has ended before its environment has ([`leave`]).
+
+use std::cell::Cell;
+use std::ffi::{c_char, c_void};
+use std::mem::MaybeUninit;
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::ptr::{null, null_mut};
+use std::sync::{Arc, Once};
+use std::thread::{Builder, JoinHandle};
+
+use napi_sys::{self as sys, napi_callback_info, napi_env, napi_value};
+use wcol::alloc_track;
+
+use crate::gate::Gate;
+
+/// A value for JavaScript.
+pub enum Js {
+    Undefined,
+    Number(f64),
+    Text(String),
+    /// An `ArrayBuffer` over these numbers where they are.
+    Numbers(Box<dyn Numbers>),
+    /// A query, whose opaque value stops it once it is garbage.
+    Query(Arc<Gate>),
+}
+
+impl From<&str> for Js {
+    fn from(text: &str) -> Self {
+        Self::Text(text.to_string())
+    }
+}
+
+/// Numbers an `ArrayBuffer` can hold: a vector of plain values.
+pub trait Numbers: Send {
+    /// Where its values are, which stays so while it lives, and how many bytes they take.
+    fn span(&mut self) -> (*mut c_void, usize);
+}
+
+macro_rules! numbers {
+    ($($plain:ty),*) => {$(
+        impl Numbers for Vec<$plain> {
+            fn span(&mut self) -> (*mut c_void, usize) {
+                (self.as_mut_ptr().cast(), size_of_val(self.as_slice()))
+            }
+        }
+        impl From<Vec<$plain>> for Js {
+            fn from(values: Vec<$plain>) -> Self {
+                Self::Numbers(Box::new(values))
+            }
+        }
+    )*};
+}
+numbers!(u8, i32, u32, i64, f64);
+
+/// An exported function.
+pub type Function = fn(&Call) -> Result<Js, String>;
+
+/// One call of an exported function.
+pub struct Call {
+    env: napi_env,
+    args: [napi_value; 2],
+}
+
+impl Call {
+    /// Argument `at`, a string.
+    pub fn text(&self, at: usize) -> Result<String, String> {
+        let (env, value) = (self.env, self.args[at]);
+        let read = |to: *mut c_char, room| {
+            // SAFETY: `to` is null, or has `room` bytes.
+            given("a string", |length| unsafe {
+                sys::napi_get_value_string_utf8(env, value, to, room, length)
+            })
+        };
+        // Its bytes, and the NUL Node-API ends them with.
+        let mut bytes = vec![0u8; read(null_mut(), 0)? + 1];
+        let length = read(bytes.as_mut_ptr().cast(), bytes.len())?;
+        bytes.truncate(length);
+        String::from_utf8(bytes).map_err(|err| err.to_string())
+    }
+
+    /// Argument `at`, what `start` returned.
+    pub fn gate(&self, at: usize) -> Result<&Gate, String> {
+        // SAFETY: `events.js` passes what `external` made, which lives while JavaScript holds it,
+        // as this call's arguments do.
+        unsafe {
+            let gate = given("a query", |to| {
+                sys::napi_get_value_external(self.env, self.args[at], to)
+            })?;
+            Ok(&*gate.cast::<Arc<Gate>>())
+        }
+    }
+
+    /// Run `work` on a thread of its own, giving it argument `at`, a function, to call. `gate`
+    /// ends it early, should the environment end before it does.
+    pub fn spawn(
+        &self,
+        at: usize,
+        gate: &Arc<Gate>,
+        work: impl FnOnce(Callback) + Send + 'static,
+    ) -> Result<(), String> {
+        let env = self.env;
+        // SAFETY: `env` is this call's.
+        let name = unsafe { text(env, "wcol".into())? };
+        let running = Box::into_raw(Box::new(Running {
+            env,
+            gate: Arc::clone(gate),
+            thread: Cell::new(None),
+        }));
+        // SAFETY: `running` lives until `ended` frees it: the function calls that once, when its
+        // last holder, the `Callback`, has let it go and every call of it is done. `spawn`
+        // drops `work`, and the `Callback` in it, if it cannot start a thread.
+        unsafe {
+            let function = given("a callback", |to| {
+                sys::napi_create_threadsafe_function(
+                    env,
+                    self.args[at],
+                    null_mut(),
+                    name,
+                    0,
+                    1,
+                    running.cast(),
+                    Some(ended),
+                    null_mut(),
+                    Some(deliver),
+                    to,
+                )
+            })
+            .inspect_err(|_| drop(Box::from_raw(running)))?;
+            // `events.js` keeps the process up while it waits for an event, and only then.
+            sys::napi_unref_threadsafe_function(env, function);
+            sys::napi_add_env_cleanup_hook(env, Some(leave), running.cast());
+            let callback = Callback(function);
+            let thread = Builder::new().spawn(move || {
+                alloc_track::init_thread();
+                work(callback);
+            });
+            let thread = thread.map_err(|err| format!("start a thread: {err}"))?;
+            (*running).thread.set(Some(thread));
+        }
+        Ok(())
+    }
+}
+
+/// A JavaScript function that the thread holding this may call.
+pub struct Callback(sys::napi_threadsafe_function);
+
+// SAFETY: a thread-safe function is made to be called and released from any thread.
+unsafe impl Send for Callback {}
+// SAFETY: as above.
+unsafe impl Sync for Callback {}
+
+impl Callback {
+    /// Call it with `args` once JavaScript's thread is free, after the calls before this one.
+    pub fn call(&self, args: Vec<Js>) {
+        let args = Box::into_raw(Box::new(args));
+        // SAFETY: `deliver` takes the box back, unless the call was not queued.
+        unsafe {
+            let mode = sys::ThreadsafeFunctionCallMode::nonblocking;
+            if sys::napi_call_threadsafe_function(self.0, args.cast(), mode) != sys::Status::napi_ok
+            {
+                drop(Box::from_raw(args));
+            }
+        }
+    }
+}
+
+impl Drop for Callback {
+    fn drop(&mut self) {
+        // SAFETY: this is the function's one holder, and does not call it again.
+        unsafe {
+            let mode = sys::ThreadsafeFunctionReleaseMode::release;
+            sys::napi_release_threadsafe_function(self.0, mode);
+        }
+    }
+}
+
+/// A query's thread, as its environment holds it.
+struct Running {
+    env: napi_env,
+    gate: Arc<Gate>,
+    thread: Cell<Option<JoinHandle<()>>>,
+}
+
+impl Running {
+    fn join(&self) {
+        // A panic was told as the query's error.
+        let _ = self.thread.take().map(JoinHandle::join);
+    }
+}
+
+/// The environment ends, as at `process.exit`: end the query first. Node.js runs these hooks last
+/// one first, so the function the query calls is still there.
+unsafe extern "C" fn leave(running: *mut c_void) {
+    // SAFETY: `ended` frees it, and removes this hook first.
+    let running = unsafe { &*running.cast::<Running>() };
+    running.gate.stop();
+    running.join();
+}
+
+/// The query has let its function go, and its thread has nothing left to do but end.
+unsafe extern "C" fn ended(_: napi_env, running: *mut c_void, _: *mut c_void) {
+    // SAFETY: made by `spawn`, and called once.
+    unsafe {
+        let env = (*running.cast::<Running>()).env;
+        sys::napi_remove_env_cleanup_hook(env, Some(leave), running);
+        Box::from_raw(running.cast::<Running>()).join();
+    }
+}
+
+/// Call `function` with the arguments boxed in `args`, on JavaScript's thread.
+unsafe extern "C" fn deliver(
+    env: napi_env,
+    function: napi_value,
+    _: *mut c_void,
+    args: *mut c_void,
+) {
+    // SAFETY: boxed by `Callback::call`, and given here once.
+    let args = unsafe { Box::from_raw(args.cast::<Vec<Js>>()) };
+    // An environment that is ending only gives them back.
+    if env.is_null() {
+        return;
+    }
+    // SAFETY: Node.js calls this with a scope for the values it makes.
+    unsafe {
+        let made: Result<Vec<napi_value>, String> =
+            args.into_iter().map(|value| js(env, value)).collect();
+        // An event of no known name is an error (`events.js`): why this one could not be made.
+        let args = made.or_else(|why| Ok::<_, String>(vec![text(env, why)?]));
+        let this = given("undefined", |to| sys::napi_get_undefined(env, to));
+        if let (Ok(args), Ok(this)) = (args, this) {
+            sys::napi_call_function(env, this, function, args.len(), args.as_ptr(), null_mut());
+        }
+    }
+}
+
+/// `call`'s result, `what` of which it writes to where it is told.
+fn given<T>(what: &str, call: impl FnOnce(*mut T) -> sys::napi_status) -> Result<T, String> {
+    let mut result = MaybeUninit::uninit();
+    match call(result.as_mut_ptr()) {
+        // SAFETY: Node-API writes the result of a call that it says is done.
+        sys::Status::napi_ok => Ok(unsafe { result.assume_init() }),
+        status => Err(format!("Node-API did not give {what}: status {status}")),
+    }
+}
+
+/// # Safety
+/// On the thread of `env`, in a scope for values.
+unsafe fn js(env: napi_env, value: Js) -> Result<napi_value, String> {
+    // SAFETY: the caller's.
+    unsafe {
+        match value {
+            Js::Undefined => given("undefined", |to| sys::napi_get_undefined(env, to)),
+            Js::Number(value) => given("a number", |to| sys::napi_create_double(env, value, to)),
+            Js::Text(value) => text(env, value),
+            Js::Numbers(values) => numbers(env, values),
+            Js::Query(gate) => external(env, gate),
+        }
+    }
+}
+
+/// # Safety
+/// As [`js`].
+unsafe fn text(env: napi_env, value: String) -> Result<napi_value, String> {
+    let (at, length) = (value.as_ptr().cast(), value.len() as isize);
+    // SAFETY: the caller's, and `at` has `length` bytes, which are copied.
+    given("a string", |to| unsafe {
+        match value.is_ascii() {
+            true => sys::napi_create_string_latin1(env, at, length, to),
+            false => sys::napi_create_string_utf8(env, at, length, to),
+        }
+    })
+}
+
+/// # Safety
+/// As [`js`].
+unsafe fn numbers(env: napi_env, mut values: Box<dyn Numbers>) -> Result<napi_value, String> {
+    let (at, bytes) = values.span();
+    let values = Box::into_raw(Box::new(values));
+    unsafe extern "C" fn free(_: napi_env, _: *mut c_void, values: *mut c_void) {
+        // SAFETY: boxed below, and freed once, when the ArrayBuffer is garbage.
+        drop(unsafe { Box::from_raw(values.cast::<Box<dyn Numbers>>()) });
+    }
+    // SAFETY: the caller's; the values stay where they are until `free`.
+    unsafe {
+        given("an ArrayBuffer", |to| {
+            sys::napi_create_external_arraybuffer(env, at, bytes, Some(free), values.cast(), to)
+        })
+        .inspect_err(|_| drop(Box::from_raw(values)))
+    }
+}
+
+/// # Safety
+/// As [`js`].
+unsafe fn external(env: napi_env, gate: Arc<Gate>) -> Result<napi_value, String> {
+    unsafe extern "C" fn unread(_: napi_env, gate: *mut c_void, _: *mut c_void) {
+        // SAFETY: boxed below, and freed once.
+        unsafe { Box::from_raw(gate.cast::<Arc<Gate>>()) }.stop();
+    }
+    let gate = Box::into_raw(Box::new(gate));
+    // SAFETY: the caller's.
+    given("a query", |to| unsafe {
+        sys::napi_create_external(env, gate.cast(), Some(unread), null_mut(), to)
+    })
+}
+
+/// Every exported function's way in: `data` is the [`Function`].
+unsafe extern "C" fn enter(env: napi_env, info: napi_callback_info) -> napi_value {
+    let (mut count, mut args, mut data) = (2, [null_mut(); 2], null_mut());
+    // SAFETY: Node.js passes the call's own `info`, and `data` as `register` gave it. An argument
+    // left out is undefined.
+    unsafe {
+        let (this, args_at) = (null_mut(), args.as_mut_ptr());
+        sys::napi_get_cb_info(env, info, &mut count, args_at, this, &mut data);
+        let Some(function) = data.cast::<Function>().as_ref() else {
+            return null_mut();
+        };
+        let ran = catch_unwind(AssertUnwindSafe(|| function(&Call { env, args })));
+        let ran = ran.unwrap_or_else(|_| Err("a panic, whose message is on stderr".into()));
+        let made = ran.and_then(|value| js(env, value));
+        made.unwrap_or_else(|why| {
+            let why = why.replace('\0', "") + "\0";
+            sys::napi_throw_error(env, null(), why.as_ptr().cast());
+            null_mut()
+        })
+    }
+}
+
+/// Node.js's way in, once for each environment that loads the add-on. The add-on is built for
+/// CPUs with AVX2 (`.cargo/config.toml`), and one without ends the process at the first such
+/// instruction. So this looks first, and exports nothing there, which `native.js` tells.
+#[no_mangle]
+unsafe extern "C" fn napi_register_module_v1(env: napi_env, exports: napi_value) -> napi_value {
+    if cpu_runs_this() {
+        // SAFETY: Node.js's own call.
+        unsafe { register(env, exports) };
+    }
+    exports
+}
+
+/// # Safety
+/// As [`js`].
+#[inline(never)]
+unsafe fn register(env: napi_env, exports: napi_value) {
+    static NODE: Once = Once::new();
+    // SAFETY: the process is Node.js, whose functions these are, and it is never closed.
+    NODE.call_once(|| std::mem::forget(unsafe { sys::setup() }));
+    alloc_track::init_thread();
+    for (name, function) in crate::FUNCTIONS {
+        let (name, length) = (name.as_ptr().cast::<c_char>(), name.len() as isize);
+        let data = (function as *const Function).cast_mut().cast();
+        // SAFETY: the caller's; `enter` only reads the `Function`, which is static.
+        unsafe {
+            let made = given("a function", |to| {
+                sys::napi_create_function(env, name, length, Some(enter), data, to)
+            });
+            if let Ok(made) = made {
+                let mut key = null_mut();
+                sys::napi_create_string_latin1(env, name, length, &mut key);
+                sys::napi_set_property(env, exports, key, made);
+            }
+        }
+    }
+}
+
+/// Whether the CPU and the OS run x86-64-v3. `is_x86_feature_detected` would say yes unasked: the
+/// build assumes the features it asks about.
+#[cfg(target_arch = "x86_64")]
+fn cpu_runs_this() -> bool {
+    use std::arch::x86_64::__cpuid_count;
+    let has = |register: u32, bits: &[u32]| bits.iter().all(|bit| register >> bit & 1 == 1);
+    // SAFETY: every x86-64 CPU has `cpuid`, and `xgetbv` where bit 27 says the OS uses it.
+    unsafe {
+        let (basic, extended) = (__cpuid_count(0, 0).eax, __cpuid_count(1 << 31, 0).eax);
+        // FMA, MOVBE, OSXSAVE, AVX, F16C; then BMI1, AVX2, BMI2; then LZCNT.
+        let listed = basic >= 7
+            && extended > 1 << 31
+            && has(__cpuid_count(1, 0).ecx, &[12, 22, 27, 28, 29])
+            && has(__cpuid_count(7, 0).ebx, &[3, 5, 8])
+            && has(__cpuid_count((1 << 31) + 1, 0).ecx, &[5]);
+        // The OS saves the registers AVX uses.
+        listed && {
+            let saved: u32;
+            std::arch::asm!("xgetbv", in("ecx") 0, out("eax") saved, out("edx") _);
+            has(saved, &[1, 2])
+        }
+    }
+}
+
+/// Every CPU of the other architectures runs what the add-on is built for.
+#[cfg(not(target_arch = "x86_64"))]
+fn cpu_runs_this() -> bool {
+    true
+}

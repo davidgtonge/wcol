@@ -31,8 +31,7 @@ pub enum Print {
     /// Integers, floats and text as they are.
     Plain,
     /// An integer counting units of 10^-scale, with its digits exact: a number while the
-    /// integer is within ±(2^53 − 1), as plain integers are, else a string. A float (an
-    /// average) is divided by 10^scale.
+    /// integer is within ±(2^53 − 1), as plain integers are, else a string.
     Decimal { scale: u8 },
     /// Days since 1970-01-01, as `"YYYY-MM-DD"`, and a year before 1 as DuckDB prints it,
     /// `"0001-12-31 (BC)"`.
@@ -361,7 +360,7 @@ pub fn cell<'c>(column: &WcolColumn<'c>, row: usize) -> WcolResult<Option<Entry<
 }
 
 /// One value, printed as `print` says.
-fn write_value(out: &mut String, value: Entry<'_>, print: Print) -> WcolResult<()> {
+pub fn write_value(out: &mut String, value: Entry<'_>, print: Print) -> WcolResult<()> {
     match (print, value) {
         (Print::Plain, Entry::Int(value)) => write_i64(out, value),
         (Print::Plain, Entry::Float(value)) => write_f64(out, value),
@@ -389,11 +388,7 @@ fn write_value(out: &mut String, value: Entry<'_>, print: Print) -> WcolResult<(
             out.push('"');
         }
         (Print::Time { unit, utc }, Entry::Int(value)) => {
-            // DuckDB prints a time past 24:00:00, or before midnight, as garbage.
-            if !(0..=ticks_per_day(unit)).contains(&value) {
-                let why = format!("TIME {value} in {unit} is not a time of day");
-                return Err(WcolError::new(ErrorClass::BadInput, why));
-            }
+            check_time_of_day(value, unit)?;
             out.push('"');
             write_time_of_day(out, value, unit);
             if utc {
@@ -425,6 +420,15 @@ fn write_value(out: &mut String, value: Entry<'_>, print: Print) -> WcolResult<(
         (print, value) => return Err(format!("{value:?} cannot print as {print:?}").into()),
     }
     Ok(())
+}
+
+/// Refuse a TIME past 24:00:00, or before midnight, which DuckDB prints as garbage.
+pub fn check_time_of_day(value: i64, unit: TimeUnit) -> WcolResult<()> {
+    if (0..=ticks_per_day(unit)).contains(&value) {
+        return Ok(());
+    }
+    let why = format!("TIME {value} in {unit} is not a time of day");
+    Err(WcolError::new(ErrorClass::BadInput, why))
 }
 
 /// A day in `unit`.

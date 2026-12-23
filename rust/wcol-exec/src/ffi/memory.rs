@@ -19,7 +19,7 @@ use std::slice;
 
 use wcol_data::error::{ErrorClass, WcolError};
 
-#[no_mangle]
+#[cfg_attr(target_arch = "wasm32", no_mangle)]
 pub extern "C" fn wcs_alloc(len: u32) -> *mut u8 {
     if len == 0 {
         return ptr::null_mut();
@@ -35,7 +35,7 @@ pub extern "C" fn wcs_alloc(len: u32) -> *mut u8 {
     p
 }
 
-#[no_mangle]
+#[cfg_attr(target_arch = "wasm32", no_mangle)]
 pub unsafe extern "C" fn wcs_dealloc(p: *mut u8, len: u32) {
     if p.is_null() || len == 0 {
         return;
@@ -59,20 +59,20 @@ pub unsafe fn bytes_at<'a>(ptr: *const u8, len: u32) -> Option<&'a [u8]> {
     }
 }
 
-#[no_mangle]
+#[cfg_attr(target_arch = "wasm32", no_mangle)]
 pub extern "C" fn wcs_last_error_ptr() -> *const u8 {
     last_error_bytes()
         .map(|(ptr, _)| ptr)
         .unwrap_or(ptr::null())
 }
 
-#[no_mangle]
+#[cfg_attr(target_arch = "wasm32", no_mangle)]
 pub extern "C" fn wcs_last_error_len() -> u32 {
     last_error_bytes().map(|(_, len)| len).unwrap_or(0)
 }
 
 /// The last error's [`ErrorClass::code`]; 0 when there is none.
-#[no_mangle]
+#[cfg_attr(target_arch = "wasm32", no_mangle)]
 pub extern "C" fn wcs_last_error_class() -> u32 {
     LAST_ERROR.with_borrow(|last| last.as_ref().map_or(0, |(class, _)| class.code()))
 }

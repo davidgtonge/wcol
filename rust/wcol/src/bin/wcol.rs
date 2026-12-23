@@ -1,4 +1,5 @@
-//! Run one SQL query over Parquet files on the native host (`docs/native-host.md` stage 3).
+//! Run one SQL query over Parquet or CSV files on the native host (`docs/native-host.md` stage 3,
+//! `docs/csv.md`). A file whose name ends in `.csv` or `.tsv` is read as CSV.
 //!
 //! ```text
 //! cargo run --release -p wcol -- \
@@ -13,7 +14,7 @@
 //! ```
 //! `--source NAME=FILE,...` names a table and its files, of one schema, and may be given for
 //! several tables; `<file.parquet>` is the one file of the table `--table` names, whose columns
-//! `--types` types. A query reads either.
+//! `--types` types. A query reads either. A table of CSV has one file.
 //!
 //! The query is planned for the native host on at most `--nodes` scans (default:
 //! `native_job::default_scans`, one a worker up to the host's 128 input streams; a table of more
@@ -24,8 +25,9 @@
 //! that N such processes run at once: the default workers and budget are then one's share.
 //!
 //! `--types` reads integer columns as `DATE` (days) or `TIMESTAMP_S` (seconds), as a job's
-//! source `types` do: a file such as ClickBench's stores them without a logical type. An answer
-//! of more than `--row-cap` rows (default: 100,000; 0: no cap) is cut there and marked truncated.
+//! source `types` do: a file such as ClickBench's stores them without a logical type. It reads a
+//! column of a CSV file as `VARCHAR`, where the rows sampled make it another type. An answer of
+//! more than `--row-cap` rows (default: 100,000; 0: no cap) is cut there and marked truncated.
 //!
 //! `--output` writes the answer as Parquet instead of printing it (`wcol::export`): to one file,
 //! or to a folder of files, a name that ends in `/`. Nothing may have the name yet, and nothing
@@ -45,10 +47,10 @@ use std::time::Instant;
 
 use wcol::alloc_track;
 use wcol::export::{self, parquet_job, run_export, Options, Target, Unfinished};
-use wcol::native_job::{default_scans, footer, json_job, plan, run_job, NativeTable};
+use wcol::native_job::{default_scans, json_job, plan, run_job, table_file, NativeTable};
 use wcol::run_native::{Executor, Order, Source, Threads};
 use wcol_data::catalog::Logical;
-use wcol_plan::plan::job::{check_table_names, source_type, PlannerHints};
+use wcol_plan::plan::job::{check_table_names, source_type, PlannerHints, SOURCE_TYPES};
 use wcol_plan::plan::job_plan::PlanRequest;
 
 /// mimalloc, which `native_bench` measures; built with `alloc-track-native`, the counting
@@ -61,7 +63,7 @@ static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 const BATCH_ROWS: u32 = 32_768;
 /// Rows an answer may hold before it is cut short and marked truncated, unless `--row-cap` says.
 const ROW_CAP: u32 = 100_000;
-const USAGE: &str = "usage: wcol <file.parquet> | --source NAME=FILE,... <sql> \
+const USAGE: &str = "usage: wcol <file.parquet | file.csv> | --source NAME=FILE,... <sql> \
                      [--threads N] [--nodes N] [--table NAME] [--memory BYTES] [--share N] \
                      [--row-cap N] [--types COLUMN=TYPE,...] \
                      [--output FILE | --output FOLDER/ [--partition-by COLUMN,...] \
@@ -225,8 +227,8 @@ fn parse_types(list: &str) -> Result<BTreeMap<String, Logical>, String> {
         let (column, ty) = item
             .split_once('=')
             .ok_or_else(|| format!("--types takes COLUMN=TYPE, not {item:?}"))?;
-        let ty = source_type(ty)
-            .ok_or_else(|| format!("--types: {column} must be DATE or TIMESTAMP_S"))?;
+        let ty =
+            source_type(ty).ok_or_else(|| format!("--types: {column} must be {SOURCE_TYPES}"))?;
         Ok((column.to_string(), ty))
     };
     list.split(',').map(typed).collect()
@@ -320,8 +322,8 @@ fn run(args: &Args, out: &mut impl Write) -> Result<(), String> {
     let open = |path: &String| File::open(path).map_err(|err| format!("{path}: {err}"));
     let paths = || args.tables.values().flatten();
     let files = paths().map(open).collect::<Result<Vec<File>, _>>()?;
-    let footers = (paths().zip(&files))
-        .map(|(path, file)| footer(file).map_err(|why| format!("{path}: {why}")))
+    let read = (paths().zip(&files))
+        .map(|(path, file)| table_file(path, file).map_err(|why| format!("{path}: {why}")))
         .collect::<Result<_, _>>()?;
     let types = args.types.clone().into_iter().collect::<Vec<_>>();
     let tables: Vec<_> = (args.tables.iter())
@@ -347,7 +349,7 @@ fn run(args: &Args, out: &mut impl Write) -> Result<(), String> {
         max_nodes: args.nodes,
         batch_rows,
         job,
-        footers,
+        files: read,
         min_bytes_per_node: None,
         hash_reducers: None,
     };
@@ -454,6 +456,9 @@ fn remove_if_stopped(signals: libc::sigset_t, folder: std::path::PathBuf) {
 fn main() {
     let ran = parse_args().and_then(|args| {
         alloc_track::fit_pages_to_budget(Some(args.budget));
+        if args.output.is_some() {
+            alloc_track::free_at_once(args.budget);
+        }
         run(&args, &mut std::io::stdout().lock())
     });
     if let Err(why) = ran {

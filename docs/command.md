@@ -9,7 +9,7 @@ wcol hits_subset_500k.parquet \
 {"columns":["RegionID","n"],"rows":[[229,235008],[2,89540],[1,21015]]}
 ```
 
-`wcol` reads Parquet files, answers one query, and stops. It never changes a file. It prints the answer, or [writes it to Parquet files](transform.md#on-your-machine). These examples use the sample file from the [install](install.md) page.
+`wcol` reads Parquet and [CSV](#csv-files) files, answers one query, and stops. It never changes a file. It prints the answer, or [writes it to Parquet files](transform.md#on-your-machine). These examples use the sample file from the [install](install.md) page.
 
 In the query, the file is a table called `hits`. Use `--table` to give it a better name:
 
@@ -31,7 +31,24 @@ wcol --source orders=o1.parquet,o2.parquet --source customer=customer.parquet \
    JOIN customer AS c ON o.custkey = c.custkey GROUP BY c.name"
 ```
 
-Here `orders` is the rows of both its files. The files of a table need the same columns.
+Here `orders` is the rows of both its files. The files of a table need the same columns. A table of CSV has one file.
+
+## CSV files
+
+A file whose name ends in `.csv` or `.tsv` is read as CSV:
+
+```sh
+printf 'name,city,joined\nAda,London,2024-03-01\nLin,Taipei,2025-07-19\n' > people.csv
+wcol people.csv "SELECT city, joined FROM people WHERE name = 'Lin'" --table people
+```
+
+```json
+{"columns":["city","joined"],"rows":[["Taipei","2025-07-19"]]}
+```
+
+WCOL finds the delimiter, the names and the types from samples of the file. If a later value does not fit its column's type, the query fails and names the value and the column. To read that column as text, add `--types COLUMN=VARCHAR`.
+
+[CSV files](csv.md) says what is read and what is refused, and how to [turn a CSV file into Parquet](transform.md#from-csv).
 
 ## Options
 
@@ -41,7 +58,7 @@ Options come before or after the file and the query, which are always in that or
 |---|---|---|
 | `--table NAME` | `hits` | What the query calls the file |
 | `--source NAME=FILE,…` | the file before the query | A table's name and [its files](#several-files), once for each table |
-| `--types COLUMN=TYPE,…` | the file's own types | Reads whole numbers [as dates or times](#dates-kept-as-numbers). With `--source`, these are columns of the table that `--table` names |
+| `--types COLUMN=TYPE,…` | the file's own types | Reads whole numbers [as dates or times](#dates-kept-as-numbers), or a [CSV](#csv-files) column as text. With `--source`, these are columns of the table that `--table` names |
 | `--row-cap N` | 100,000 | The most rows to print. `0` prints them all |
 | `--memory BYTES` | most of the machine's memory | [The memory budget](#memory-and-threads), in bytes |
 | `--output FILE` or `FOLDER/` | the answer is printed | [Writes the answer](transform.md#on-your-machine) as a Parquet file, or a folder of them. It replaces nothing |
@@ -99,7 +116,7 @@ wcol hits_subset_500k.parquet \
 {"columns":["first","last"],"rows":[["2013-07-14 20:00:00","2013-07-15 19:59:59"]]}
 ```
 
-`DATE` is for days and `TIMESTAMP_S` is for seconds. There are no others. A column that the file already calls a date or a time needs nothing.
+`DATE` is for days and `TIMESTAMP_S` is for seconds. The only other type is `VARCHAR`, for [CSV](#csv-files). A column that the file already calls a date or a time needs nothing.
 
 ## Memory and threads
 
@@ -136,9 +153,9 @@ unknown column
 
 | Message | What to do |
 |---|---|
-| `usage: wcol <file.parquet> …` | The file or the query is missing, or an option is misspelled |
+| `usage: wcol <file.parquet \| file.csv> …` | The file or the query is missing, or an option is misspelled |
 | `…: exists, and an export replaces nothing` | Give `--output` another name, or delete what is there |
-| `not a Parquet file` | Check the path. WCOL reads only Parquet |
+| `not a Parquet file` | Check the path. WCOL reads Parquet, and CSV if the name ends in `.csv` or `.tsv` |
 | `unknown column` | Check the name. Case does not matter |
 | `FROM … is not a table in sources` | Call the table `hits`, or name it with `--table` or `--source` |
 | `sql is not supported by the planner: …` | WCOL [does not run this SQL](queries.md#write-this-instead). The rest of the message says which part |

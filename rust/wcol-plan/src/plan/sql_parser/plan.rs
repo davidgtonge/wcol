@@ -20,6 +20,7 @@ use wcol_predicate::{CmpOp, Literal, Predicate};
 
 pub use decimal::NumberKind;
 use wcol_data::catalog::{ColumnKind, TimeUnit};
+use wcol_data::date::days_from_text;
 
 mod case;
 mod compare;
@@ -1817,7 +1818,7 @@ fn literal_for_column(
             if float_text_literal(text).is_some() {
                 return Ok(value);
             }
-            date_days(text)
+            days_from_text(text.as_bytes())
                 .map(Literal::Int)
                 .ok_or(PlanError::TextForNumber)
         }
@@ -1873,7 +1874,7 @@ fn column_literal(
             }
             let days = match date {
                 Some(days) => Some(days),
-                None => date_days(text(EXPECTED)?),
+                None => days_from_text(text(EXPECTED)?.as_bytes()),
             };
             typed(days.map(Exact::integer), 0, EXPECTED)
         }
@@ -2116,7 +2117,7 @@ fn time_of_day(text: &str) -> Option<Exact> {
 /// fraction of a second. An instant's (`utc`) may end in its offset from UTC, `Z` or
 /// `±HH[:MM]`; without one it is UTC.
 pub(super) fn timestamp(text: &str, utc: bool) -> Option<Exact> {
-    let days = date_days(text.get(..10)?)?;
+    let days = days_from_text(text.as_bytes().get(..10)?)?;
     let seconds = i128::from(days) * 86_400;
     let Some(rest) = text.get(10..).filter(|rest| !rest.is_empty()) else {
         return Some(Exact {
@@ -2148,33 +2149,6 @@ pub(super) fn timestamp(text: &str, utc: bool) -> Option<Exact> {
         digits: (seconds - offset) * unit + time.digits,
         frac: time.frac,
     })
-}
-
-/// Days since 1970-01-01 for an ISO `YYYY-MM-DD` date.
-pub(super) fn date_days(text: &str) -> Option<i64> {
-    let bytes = text.as_bytes();
-    if bytes.len() != 10 || bytes[4] != b'-' || bytes[7] != b'-' {
-        return None;
-    }
-    let digits = |range: std::ops::Range<usize>| -> Option<i64> {
-        let part = text.get(range)?;
-        part.bytes()
-            .all(|b| b.is_ascii_digit())
-            .then(|| part.parse().ok())?
-    };
-    let (year, month, day) = (digits(0..4)?, digits(5..7)?, digits(8..10)?);
-    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
-    let month_days = match month {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 if leap => 29,
-        2 => 28,
-        _ => return None,
-    };
-    if !(1..=month_days).contains(&day) {
-        return None;
-    }
-    Some(wcol_data::date::days_from_civil(year, month, day))
 }
 
 #[cfg(test)]
@@ -2929,12 +2903,6 @@ mod tests {
 
     #[test]
     fn date_literals_become_days_for_numeric_columns() {
-        assert_eq!(date_days("1970-01-01"), Some(0));
-        assert_eq!(date_days("2013-07-01"), Some(15_887));
-        assert_eq!(date_days("2000-02-29"), Some(11_016));
-        assert_eq!(date_days("1969-12-31"), Some(-1));
-        assert_eq!(date_days("2013-02-29"), None);
-        assert_eq!(date_days("2013-7-1"), None);
         let plan = plan(
             "SELECT COUNT(*) FROM hits WHERE CounterID >= '2013-07-01' AND URL = '2013-07-01'",
         )

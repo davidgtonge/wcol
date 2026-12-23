@@ -11,15 +11,19 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 use duckdb::duckdb_answers;
-use jobs::{fixture_path, json_rows, same_answer, staged_answer, thread_counts, FileRun};
+use jobs::{
+    fixture_path, json_rows, same_answer, staged_answer, table_answer, thread_counts, FileRun,
+};
 use wcol::export::{parquet_job, run_export, Exported, Options, Target, Unfinished, Written};
-use wcol::native_job::{footer, plan, NativeTable};
+use wcol::native_job::{footer, plan, table_file, NativeTable};
 use wcol::run_native::{Executor, Order, Source, Threads};
+use wcol_data::catalog::{Logical, TimeUnit};
 use wcol_data::error::WcolResult;
 use wcol_parquet::footer_plan::Chunk;
 use wcol_parquet::Plan;
 use wcol_plan::plan::job::PlannerHints;
 use wcol_plan::plan::job_plan::PlanRequest;
+use wcol_plan::plan::TableFile;
 
 const RANGES: &str = "ranges/duckdb_ranges.parquet";
 const NULLS: &str = "duckdb_nulls.parquet";
@@ -87,7 +91,7 @@ fn export(
         max_nodes: 3,
         batch_rows: 1024,
         job,
-        footers: vec![footer(&file)?],
+        files: vec![table_file(source.to_str().unwrap(), &file)?],
         min_bytes_per_node: None,
         hash_reducers: None,
     };
@@ -266,6 +270,84 @@ fn chunks_of<'a>(plan: &'a Plan, name: &str) -> Vec<&'a Chunk> {
     plan.chunks.iter().filter(named).collect()
 }
 
+/// A CSV file's columns keep their types as Parquet, and its rows their values, within a budget
+/// that holds little of them as within one that holds them all.
+#[test]
+fn a_csv_file_converts_to_parquet() {
+    let folder = Folder::new("csv");
+    let (csv, path) = (folder.join("t.csv"), folder.join("t.parquet"));
+    let mut text = String::from("id,name,price,day,at,ok,gone\n");
+    for id in 0..200_000 {
+        let name = match id % 4 {
+            0 => String::new(),
+            1 => format!("\"a, {id}\""),
+            2 => format!("\"line\nbreak {}\"", id % 9),
+            _ => "\"say \"\"hi\"\"\"".into(),
+        };
+        let (day, second) = (1 + id % 28, id % 60);
+        text += &format!(
+            "{},{name},{}.25,2024-02-{day:02},2024-02-{day:02} 10:11:{second:02},{},\n",
+            id * 40_000_000_000_i64,
+            id % 100,
+            id % 3 == 0,
+        );
+    }
+    fs::write(&csv, text).unwrap();
+    let single = Executor::Single(Order::Tiers);
+    let queries = [
+        "SELECT COUNT(*), COUNT(name), COUNT(gone), COUNT(DISTINCT name), SUM(id), SUM(price) FROM t",
+        "SELECT name, day, at, ok, COUNT(*) AS c, MAX(id) FROM t WHERE price > 50 GROUP BY name, day, at, ok ORDER BY c DESC, name, day, at, ok LIMIT 50",
+        "SELECT * FROM t WHERE id < 800000000000 ORDER BY id",
+    ];
+    for (executor, budget) in [(single, 64 << 20), (threads(), BUDGET)] {
+        let target = Target::File(path.clone());
+        let options = Options::default();
+        let exported = export(&csv, "SELECT * FROM t", target, &options, executor, budget).unwrap();
+        assert_eq!(exported.written.rows, 200_000);
+        let leaves = &footer(&File::open(&path).unwrap()).unwrap().leaves;
+        let types: Vec<_> = leaves
+            .iter()
+            .map(|leaf| (leaf.physical, leaf.logical))
+            .collect();
+        let timestamp = Logical::Timestamp {
+            unit: TimeUnit::Micros,
+            utc: false,
+        };
+        let text = (6, Logical::String);
+        assert_eq!(
+            types,
+            [
+                (2, Logical::None),
+                text,
+                (5, Logical::None),
+                (1, Logical::Date),
+                (2, timestamp),
+                (0, Logical::None),
+                text
+            ]
+        );
+        let run = FileRun {
+            table: "t",
+            types: &[],
+            batch_rows: 4096,
+            nodes: 3,
+            executor,
+            budget: Some(BUDGET),
+            hash_reducers: None,
+        };
+        for sql in queries {
+            let [expected, answer] =
+                [&csv, &path].map(|file| table_answer(file, sql, &run).unwrap());
+            assert_eq!(
+                json_rows(&answer, false),
+                json_rows(&expected, false),
+                "{sql}"
+            );
+        }
+        fs::remove_file(&path).unwrap();
+    }
+}
+
 /// `partitionBy` gives each value its folder, and a value's rows are all there: NULL's, the
 /// empty text's and those of texts a disk may take for one another.
 #[test]
@@ -393,7 +475,7 @@ fn a_name_taken_meanwhile_is_kept() {
         max_nodes: 3,
         batch_rows: 1024,
         job,
-        footers: vec![footer(&source).unwrap()],
+        files: vec![TableFile::Parquet(footer(&source).unwrap())],
         min_bytes_per_node: None,
         hash_reducers: None,
     };

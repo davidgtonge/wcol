@@ -13,8 +13,6 @@ publish = false
 default = ["gzip", "zstd"]
 gzip = ["dep:miniz_oxide", "dep:crc32fast"]
 zstd = ["dep:zstd-sys"]
-# Portable SIMD kernels in wcol-predicate. Requires nightly-2026-05-01.
-simd = ["wcol-predicate/simd"]
 
 [dependencies]
 # gzip pages: the core inflate only, which writes into the caller's buffer. Without its default

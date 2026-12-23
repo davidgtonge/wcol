@@ -553,6 +553,10 @@ A panic in a task, as it opens, steps or ends (its sink's flush included), is th
   `native_bench` fails a job whose engine peak passes what its graphs reserved, and reports
   each task's heap and holding (`task_heap_bytes`, `task_held_bytes`). Timed runs count
   nothing.
+  `memory_fuzz` (`rust/wcol/examples/memory_fuzz.rs`) holds random queries over random files to
+  the same checks, each at about the least budget that answers it, and to their answers with no
+  budget: `cargo run --release -p wcol --example memory_fuzz --features
+  native,alloc-track-native -- --seconds 60`, then `--seed N` to run a failure again.
 - **The planner sizes a graph to the host's budget** when the job carries it (`memoryBytes`,
   which `native_bench` and `wcol --memory` set; `PhysicalPlannerConfig::within`): no more
   reducers than the budget holds tables of their 16 MiB target, no more partitions written as

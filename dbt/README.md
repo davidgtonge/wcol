@@ -2,7 +2,7 @@
 
 A [dbt](https://docs.getdbt.com/) adapter for WCOL. It runs `table` models on your [Cloudflare deployment](../docs/deploy.md), writes each as Parquet to your bucket, and runs dbt's tests on them.
 
-This is a first version. It has run against a local WCOL only, never against Cloudflare, and it is not on PyPI. It needs WCOL newer than 0.2.0 for models that join.
+This is a first version. It has built one small project on Cloudflare, on 23 December 2026, but for its Iceberg model. It is not on PyPI. It needs WCOL newer than 0.2.0 for models that join.
 
 ## Install
 
@@ -77,7 +77,7 @@ dbt/catalog/analytics/orders.json          the files that are analytics.orders n
 dbt/tables/analytics/orders/<job id>/      one build's Parquet files
 ```
 
-A build is a job, which writes its files under `_jobs/`. When it has completed, the adapter has the bucket copy them to a new folder of the table, writes the catalog entry in one write, and deletes the files under `_jobs/`. That write is the replacement: a query reads either the old files or the new ones, never some of each. If a build fails, the entry stays as it was.
+A build is a job, which writes its files under `_jobs/`. When it has completed, the adapter has the bucket copy them to a new folder of the table, writes the catalog entry in one write, and deletes those files under `_jobs/`. What else a job leaves there, its records and the tables between its steps, stays. That write is the replacement: a query reads either the old files or the new ones, never some of each. If a build fails, the entry stays as it was.
 
 What follows from this:
 
@@ -128,4 +128,4 @@ dbt/.venv/bin/pip install -e 'dbt[test]'
 dbt/.venv/bin/pytest dbt/tests
 ```
 
-`tests/unit` needs neither. The model of an Iceberg source is tested if the Wasm was built with `npm run build:wasm:iceberg`. `tests/e2e` runs `dbt build` and `dbt test` on a small project, against the real coordinator and nodes in one process (`tests/e2e/coordinator.ts`). The Worker's front, R2 and its S3 API, and the Iceberg catalog are stand-ins there, so nothing checks the S3 signatures or R2's behaviour.
+`tests/unit` needs neither. The model of an Iceberg source is tested if the Wasm was built with `npm run build:wasm:iceberg`. `tests/e2e` runs `dbt build` and `dbt test` on a small project, against the real coordinator and nodes in one process (`tests/e2e/coordinator.ts`). The Worker's front, R2 and its S3 API, and the Iceberg catalog are stand-ins there, so these tests check neither the S3 signatures nor R2's behaviour.

@@ -2,6 +2,9 @@
 //! the task that runs them.
 
 pub mod combine;
+#[cfg(feature = "csv")]
+pub mod csv;
+pub mod input;
 pub mod program;
 pub mod scan_memory;
 pub mod source;

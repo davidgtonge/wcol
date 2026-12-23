@@ -30,8 +30,10 @@ use wcol_exec::transport::stream_pool::{
 use wcol_parquet::plan_footer;
 use wcol_plan::plan::execution_graph::{result_json, EdgeTransport};
 use wcol_plan::plan::job_plan::{job_sources, plan_job, plan_next, JobPlan, PlanRequest};
+
 use wcol_plan::plan::{
-    concat_program_from_footers, ExecutionPlan, ExecutionTask, RootOutputKind, TaskProgram,
+    concat_program_from_footers, ExecutionPlan, ExecutionTask, RootOutputKind, TableFile,
+    TaskProgram,
 };
 
 const NULLS: &str = "duckdb_nulls.parquet";
@@ -808,7 +810,7 @@ fn scans_are_sized_at_dispatch_or_refused() {
     let sized = scans(q1);
     assert!(!sized.is_empty());
     for scan in &sized {
-        let scan = scan.source.scan;
+        let scan = scan.source.input.parquet().unwrap().scan;
         assert!(scan.page_bytes > 0);
         // AdvEngineID holds numbers: the scan needs no string buffer.
         assert_eq!(scan.string_bytes, 0);
@@ -822,7 +824,7 @@ fn scans_are_sized_at_dispatch_or_refused() {
     let q = "SELECT SearchPhrase, COUNT(*) FROM hits WHERE AdvEngineID <> 0 GROUP BY SearchPhrase";
     let mut dictionaries = 0;
     for scan in scans(q) {
-        for group in &scan.source.groups {
+        for group in scan.source.input.row_groups() {
             for read in &group.chunks {
                 let name = &scan.catalog[read.column as usize].name;
                 let leaf = footer
@@ -1060,7 +1062,7 @@ fn full_hits_plans_within_256_mib() {
             max_nodes: 4,
             batch_rows: 32_768,
             job,
-            footers: vec![Arc::clone(&footer)],
+            files: vec![TableFile::Parquet(Arc::clone(&footer))],
             min_bytes_per_node: None,
             hash_reducers: None,
         };
@@ -1098,7 +1100,7 @@ fn a_read_back_plans_each_scan_as_if_alone() {
         let scans = scan_tasks(&exec);
         assert!(scans.len() > 1);
         (scans.into_iter())
-            .map(|(_, program)| program.source.scan)
+            .map(|(_, program)| program.source.input.parquet().unwrap().scan)
             .collect::<Vec<_>>()
     };
     assert_eq!(scans(128 << 20), scans(12 << 30));
@@ -1150,7 +1152,7 @@ fn q23_read_back(
         max_nodes: 4,
         batch_rows: 32_768,
         job,
-        footers: vec![Arc::new(footer)],
+        files: vec![TableFile::Parquet(Arc::new(footer))],
         min_bytes_per_node: None,
         hash_reducers: None,
     };
@@ -1796,10 +1798,7 @@ fn late_answer(
 ) -> String {
     let body = &for_native(body);
     let request = late_request(file, body, nodes);
-    let (job, _) = job_sources(body).unwrap();
-    let JobPlan::StepJson { exec, .. } =
-        plan_job(&job, &request.footers, nodes, LATE_BATCH_ROWS, None, None).unwrap()
-    else {
+    let JobPlan::StepJson { exec, .. } = plan_next(&request, &[]).unwrap() else {
         panic!("{body}: rows are not read late");
     };
     let JobPlan::Json {
@@ -1824,7 +1823,7 @@ fn late_request(file: &[u8], body: &str, nodes: u32) -> PlanRequest {
         max_nodes: nodes,
         batch_rows: LATE_BATCH_ROWS,
         job: job_sources(body).unwrap().0,
-        footers: vec![footer(file)],
+        files: vec![TableFile::Parquet(footer(file))],
         min_bytes_per_node: None,
         hash_reducers: None,
     }
@@ -1904,9 +1903,7 @@ fn late_export(file: &[u8], sql: &str, order: Order) -> (ExecutionPlan, Vec<u8>)
     );
     let body = for_native(&body);
     let request = late_request(file, &body, 4);
-    let (job, _) = job_sources(&body).unwrap();
-    let plan = plan_job(&job, &request.footers, 4, LATE_BATCH_ROWS, None, None);
-    let Ok(JobPlan::StepParquet { exec, prefix, .. }) = plan else {
+    let Ok(JobPlan::StepParquet { exec, prefix, .. }) = plan_next(&request, &[]) else {
         panic!("{sql}: not exported late");
     };
     assert_eq!(prefix, "out/");
@@ -2543,7 +2540,7 @@ fn a_page_past_its_room_grows_by_a_grant_within_the_budget() {
                 max_nodes: nodes,
                 batch_rows: 32_768,
                 job,
-                footers: vec![footer(&file)],
+                files: vec![TableFile::Parquet(footer(&file))],
                 min_bytes_per_node: Some(1),
                 hash_reducers: None,
             })
@@ -2828,7 +2825,7 @@ fn a_wide_rows_scan_reads_ahead_less_rather_than_cut_its_pages() {
     let footer = scan.footer().unwrap();
     let columns: Vec<usize> = (0..footer.columns.len()).collect();
     let bound = wcol_parquet::footer_budgets(&footer.footer, &columns).unwrap();
-    let settings = scan.source.scan;
+    let settings = scan.source.input.parquet().unwrap().scan;
     assert_eq!(settings.page_bytes, bound.page_bytes as u64);
     assert_eq!(settings.dictionary_bytes, bound.dictionary_bytes as u64);
     // Less read ahead than R2's eight reads of 2 MiB, in however many buffers.
@@ -3344,7 +3341,13 @@ fn a_grouping_cte_is_a_step_whose_table_the_query_reads() {
     let scans = scan_tasks(&exec);
     assert!(!scans.is_empty());
     assert!(scans.iter().all(|(_, scan)| {
-        let rows: u64 = scan.source.groups.iter().map(|group| group.rows).sum();
+        let rows: u64 = scan
+            .source
+            .input
+            .row_groups()
+            .iter()
+            .map(|group| group.rows)
+            .sum();
         scan.source.source >= 1 && rows == 0
     }));
 }
